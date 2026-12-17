@@ -1085,8 +1085,8 @@ typedef struct {
   femu_config_t config;
   bool has_config;
   bool config_discovered;
-  uint8_t *discovered_json;
-  size_t discovered_len;
+  bool discovered_json;
+  femu_hosting_config_t hosting;
   bool no_config_discovery;
   /* Hash the exact bytes accepted at startup, before releasing temporary sources. */
   uint8_t database_digest[FEMU_FIREBASE_JSON_MAX_DATABASES][32];
@@ -1133,7 +1133,7 @@ static void up_owned_free(up_owned_t *o) {
     femu_arena_destroy(&o->text_files[i].arena);
   femu_arena_destroy(&o->text_arena);
   if (o->has_config) femu_config_destroy(&o->config);
-  free(o->discovered_json);
+  femu_arena_destroy(&o->hosting.arena);
   free(o->firestore_rules);
   free(o->storage_rules);
   if (o->storage_targets != NULL) {
@@ -1211,26 +1211,25 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   }
   size_t cap = (firebase ? FEMU_FIREBASE_JSON_MAX_BYTES : FEMU_CONFIG_MAX_BYTES) + 1;
   uint8_t *data = malloc(cap);
-  char err[512] = "out of memory";
+  char err[1400] = "out of memory";
   bool ok = false;
   if (data) {
     size_t n = femu_read_regular(data, cap, fp);
     if (ferror(fp)) snprintf(err, sizeof err, "cannot read: I/O error");
     else if (firebase) {
-      ok = femu_firebase_json_parse(femu_slice_from_bytes(data, n), name, base, &o->firebase_json,
+      ok = femu_firebase_json_parse_selected(false, &o->hosting, femu_slice_from_bytes(data, n), name, base, &o->firebase_json,
                                     print_config_note, (void *)(uintptr_t)name, err, sizeof err);
       if (ok) {
-        o->discovered_json = data;
-        o->discovered_len = n;
+        o->discovered_json = true;
         o->config_discovered = true;
-        data = NULL;
       }
     } else ok = femu_config_parse(femu_slice_from_bytes(data, n), toml != NULL, toml ? "" : name, &o->config,
                                 print_config_note, (void *)(uintptr_t)name, err, sizeof err);
   }
   free(data);
   fclose(fp);
-  if (!ok) femu_config_discovery_error(name, toml != NULL, err);
+  if (!ok && o->hosting.invalid) fprintf(stderr, "error: %s%s\n", err, femu_discovered_hint);
+  else if (!ok) femu_config_discovery_error(name, toml != NULL, err);
   else if (!firebase) *path = name;
   return ok;
 }
@@ -1308,12 +1307,14 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     return false;
   }
   if (!o->discovered_json) memcpy(o->firebase_json_path, path, strlen(path) + 1U);
-  if (!o->discovered_json && !femu_firebase_json_load_network(o->firebase_json_path, o->config.allow_non_loopback_hosts, &o->firebase_json, print_config_note,
+  if (!o->discovered_json && !femu_firebase_json_load_selected(o->firebase_json_path, o->config.allow_non_loopback_hosts, &o->hosting, &o->firebase_json, print_config_note,
                                (void *)(uintptr_t)o->firebase_json_path, err, sizeof(err))) {
-    femu_diagnostic_line("error: %s", err);
+    if (o->hosting.invalid) fprintf(stderr, "error: %s\n", err);
+    else femu_diagnostic_line("error: %s", err);
     return false;
   }
   o->has_firebase_json = true;
+  if (*o->firebase_json.hosting_reason) femu_hosting_print_note(o->firebase_json_path, o->firebase_json.hosting_reason);
   const femu_firebase_json_t *fb = &o->firebase_json;
   cfg->hosts = fb->hosts;
   cfg->http_port = femu_config_overlay_port(cfg->http_port, fb->has_http_port, fb->http_port);
@@ -1356,7 +1357,8 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
   if (!femu_firebase_json_resolve_startup(firebase_path, fb, discovered, requested_project, o->config.auth_project,
                                          o->project, sizeof(o->project), o->storage_targets,
                                          start_database ? &o->rtdb : NULL, err, sizeof(err))) {
-    femu_diagnostic_line("error: %s", err);
+    if (o->hosting.target_error) fprintf(stderr, "error: %s\n", err);
+    else femu_diagnostic_line("error: %s", err);
     return false;
   }
   cfg->project_id = o->project;
@@ -1802,6 +1804,8 @@ static int cmd_up(int argc, char **argv) {
       ++i;
     }
   }
+  owned.hosting.given = selection.given;
+  owned.hosting.named = selection.hosting;
   if (config_path) {
     if (!femu_config_load_cli(config_path, &owned.config, print_config_note, (void *)(uintptr_t)config_path, NULL, NULL)) {
       up_owned_free(&owned);
@@ -1824,7 +1828,6 @@ static int cmd_up(int argc, char **argv) {
   {
     char referenced[FEMU_FIREBASE_JSON_MAX_PATH];
     const char *firebase_json = owned.discovered_json ? owned.firebase_json_path : firebase_json_flag;
-    cfg.hosting_document = femu_slice_from_bytes(owned.discovered_json, owned.discovered_len);
     if (firebase_json == NULL && config_path != NULL && owned.config.firebase_json[0] != '\0') {
       if (!femu_firebase_json_join(config_path, owned.config.firebase_json, referenced, sizeof(referenced))) {
         femu_diagnostic_line("error: %s: firebaseJson: the path is too long", config_path);
@@ -2023,8 +2026,9 @@ static int cmd_up(int argc, char **argv) {
                         owned.config.has_database_port || owned.firebase_json.has_database || product_flag_given[FEMU_PRODUCT_DATABASE];
   if (!apply_up_project(&cfg, &owned, requested_project, discovered, start_database)) {
     free(appcheck_config);
+    int status = discovered || owned.hosting.target_error ? 1 : 2;
     up_owned_free(&owned);
-    return discovered ? 1 : 2;
+    return status;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
   cfg.extended_appcheck_clock = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_APPCHECK &&
@@ -2032,8 +2036,10 @@ static int cmd_up(int argc, char **argv) {
   for (size_t i = 0U; i < FEMU_PRODUCT_COUNT; i++) {
     if (selection.named[i]) cfg.extended_appcheck_clock = false;
   }
-  if ((!selection.given || selection.hosting) && owned.firebase_json.has_hosting)
+  if (owned.firebase_json.has_hosting) {
     cfg.hosting_config = owned.firebase_json_path;
+    cfg.hosting_sites = owned.firebase_json.hosting;
+  }
   if (selection.hosting && !cfg.hosting_config) {
     fprintf(stderr, "error: --only hosting requires hosting.public in firebase.json\n");
     free(appcheck_config);
@@ -2060,7 +2066,8 @@ static int cmd_up(int argc, char **argv) {
   if (cfg.functions_dir == NULL && !owned.has_firebase_json && !owned.no_config_discovery && functions_selected) {
     char error[512];
     if (!access("firebase.json", F_OK) &&
-        !femu_firebase_json_load("firebase.json", &owned.firebase_json, NULL, NULL, error, sizeof error)) {
+        !femu_firebase_json_load_selected("firebase.json", false, &(femu_hosting_config_t){.given = true},
+                                          &owned.firebase_json, NULL, NULL, error, sizeof error)) {
       femu_diagnostic_line("error: %s", error);
       free(appcheck_config);
       up_owned_free(&owned);

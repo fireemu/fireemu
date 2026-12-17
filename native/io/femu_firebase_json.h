@@ -11,6 +11,7 @@
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_json.h"
+#include "femu_hosting_config.h"
 
 /* The Firebase project configuration (`firebase.json`), the part this build reads (reference
  * `crates/fireemu/src/config.rs` `apply_firebase_json` 3956 and `apply_firestore` 4172; `main.rs`
@@ -90,7 +91,8 @@ typedef struct {
   char functions_runtime[64];
   char functions_ignore[8192];
   bool has_hosting;
-  bool valid_hosting_public;
+  char hosting_reason[1024];
+  femu_hosting_config_t *hosting;
   char functions_source[FEMU_FIREBASE_JSON_MAX_PATH]; /* empty: no `functions` section */
   /* Each emulator entry records its presence separately from an explicit port. */
   bool has_database, has_database_port;
@@ -118,9 +120,6 @@ void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_fl
 /* Receives one note, without a prefix. */
 typedef void (*femu_firebase_json_note_fn_t)(void *ctx, const char *text);
 
-/* Validate a selected Hosting emulator separately so lint can report a skipped service. */
-bool femu_firebase_json_check_hosting(const femu_json_val_t *entry, bool allow, char *err, size_t cap);
-
 /* Reject Fireemu-only keys in a document without schemaVersion. */
 bool femu_firebase_json_check_keys(const femu_json_val_t *root, const char *label, char *err, size_t err_cap);
 
@@ -131,11 +130,14 @@ bool femu_firebase_json_check_keys(const femu_json_val_t *root, const char *labe
 bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
                                       femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
                                       char *err, size_t err_cap);
-/* Same as `femu_firebase_json_parse_network`, but skips `emulators.hosting` validation so lint/capabilities can
- * validate Hosting separately according to `--only` selection and report `skippedServices`. */
-bool femu_firebase_json_parse_network_for_lint(bool allow, femu_slice_t text, const char *label, const char *base_dir,
-                                               femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
-                                               void *note_ctx, char *err, size_t err_cap);
+/* A selection starts as zero except for `given` and `named`, may be used again, and keeps an arena to destroy. `NULL`:
+ * Hosting is judged as without --only, and its sites are not kept. `out->hosting_reason` says why Hosting is left out:
+ * the caller prints it (femu_hosting_print_note). */
+bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *selected, femu_slice_t text, const char *label,
+                                       const char *base_dir, femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
+                                       void *note_ctx, char *err, size_t err_cap);
+bool femu_firebase_json_load_selected(const char *path, bool allow, femu_hosting_config_t *selected, femu_firebase_json_t *out,
+                                      femu_firebase_json_note_fn_t note, void *note_ctx, char *err, size_t err_cap);
 bool femu_firebase_json_parse(femu_slice_t text,
                               const char *label,
                               const char *base_dir,
@@ -159,7 +161,7 @@ bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_fi
 
 /* Resolve aliases and check selected Hosting and Storage targets without starting a listener. */
 bool femu_firebase_json_inspect_project(const char *path, const femu_firebase_json_t *fb, bool discovered,
-                                         const char *requested, femu_slice_t configured, const femu_json_val_t *hosting,
+                                         const char *requested, femu_slice_t configured,
                                          char *err, size_t err_cap);
 
 /* Reads and parses the file at `path`, joining its paths to the file's directory. */

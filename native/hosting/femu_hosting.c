@@ -88,16 +88,6 @@ static char *serialize(femu_arena_t *a, const json *v) {
   return femu_json_write(v, a, &s) == FEMU_JSON_OK ? copy(a, s) : NULL;
 }
 
-static bool document(femu_arena_t *a, const char *path, json *out) {
-  FILE *f = fopen(path, "rb");
-  if (!f) return false;
-  char *data = femu_arena_alloc(a, FEMU_FIREBASE_JSON_MAX_BYTES + 1);
-  size_t n = data ? fread(data, 1, FEMU_FIREBASE_JSON_MAX_BYTES + 1, f) : 0;
-  bool ok = !ferror(f) && n && n <= FEMU_FIREBASE_JSON_MAX_BYTES;
-  fclose(f);
-  return ok && femu_json_parse(femu_slice_from_bytes((uint8_t *)data, n), a, out) == FEMU_JSON_OK;
-}
-
 static bool ui_config(hosting *h, const site *s, const char *path) {
   static const char *keys[] = {"public", "cleanUrls", "trailingSlash", "rewrites", "redirects",
                                "headers", "i18n", "ignore", "appAssociation"};
@@ -126,68 +116,53 @@ static bool rule_string(femu_arena_t *a, const json *v, const char **out) {
   return !femu_hosting_copy_failed(a->allocation_failed, *out != NULL, valid);
 }
 
-static bool valid_config(const json *v) {
-  if ((get(v, "cleanUrls") && flag(v, "cleanUrls") < 0) ||
-      (get(v, "trailingSlash") && flag(v, "trailingSlash") < 0)) return false;
-  const char *keys[] = {"headers", "rewrites", "redirects"};
-  for (size_t i = 0; i < 3; i++) {
-    const json *rules = get(v, keys[i]);
-    if (rules && rules->kind != FEMU_JSON_ARRAY) return false;
-    for (size_t j = 0; j < count(rules); j++) {
-      const json *rule = item(rules, j);
-      if (rule->kind != FEMU_JSON_OBJECT) return false;
-      const json *regex = get(rule, "regex");
-      if (regex) {
-        if (regex->kind != FEMU_JSON_STRING) return false;
-        femu_re2_prog_t re;
-        if (femu_re2_compile(regex->u.str_val, &re) != FEMU_RE2_OK) return false;
-        femu_re2_destroy(&re);
-      }
-    }
-  }
-  return true;
-}
-
 bool femu_hosting_prepare(femu_server_t *srv, const femu_server_config_t *cfg) {
   if (!cfg->hosting_config) return true;
   hosting *h = calloc(1, sizeof(*h));
   if (!h) return false;
   srv->hosting = h;
   femu_arena_t *a = &h->arena;
-  json doc, rc = {0};
-  if (!femu_arena_init(a, 65536)) return false;
-  if (cfg->hosting_document.ptr) {
-    if (femu_json_parse(cfg->hosting_document, a, &doc) != FEMU_JSON_OK) return false;
-  } else if (!document(a, cfg->hosting_config, &doc)) return false;
-  const json *sites = get(&doc, "hosting");
-  bool multi = sites && sites->kind == FEMU_JSON_ARRAY;
+  if (!femu_arena_init(a, 65536) || !cfg->hosting_sites) return false;
+  const json *sites = cfg->hosting_sites->sites;
+  if (!sites) return false;
+  bool multi = sites->kind == FEMU_JSON_ARRAY;
   size_t n = multi ? count(sites) : 1;
   if (!n) return false;
   h->sites = femu_arena_alloc(a, n * sizeof(site));
   h->descriptor = femu_arena_alloc(a, 65536);
   if (!h->sites || !h->descriptor) return false;
   char base[4096];
-  if (!femu_firebase_json_join(cfg->hosting_config, ".firebaserc", base, sizeof(base))) return false;
-  if (access(base, F_OK) == 0 && !document(a, base, &rc)) return false;
-  const json *targets = get(get(get(&rc, "targets"), srv->project_id), "hosting");
   for (size_t i = 0; i < n; i++) {
     site *s = &h->sites[i];
     const json *v = multi ? item(sites, i) : sites;
     *s = (site){.config = v, .root = -1, .listener = -1};
     h->count++;
-    char *pub = str(a, get(v, "public"));
-    const json *id = get(v, "site"), *target = get(v, "target");
-    if (!pub || !*pub || !valid_config(v) || (multi && !id && !target) || (id && target)) return false;
-    if (target) {
-      char *key = str(a, target);
-      const json *list = key && *key ? get(targets, key) : NULL;
-      if (count(list) != 1) return false;
-      id = item(list, 0);
+    const json *path = get(v, "public");
+    char *pub = str(a, path);
+    if (!pub) {
+      if (!a->allocation_failed) {
+        fprintf(stderr, "error: hosting.public: file name contained an unexpected NUL byte\n");
+        srv->bind_failure_reported = true;
+      }
+      return false;
     }
-    if (id && (!str(a, id) || !id->u.str_val.len)) return false;
-    if (!femu_firebase_json_join(cfg->hosting_config, pub, base, sizeof(base))) return false;
+    const json *id = get(v, "site");
+    if (get(v, "target")) {
+      if (!cfg->hosting_sites->resolved) return false;
+      id = &cfg->hosting_sites->resolved[i];
+    }
+    if (!femu_firebase_json_join(cfg->hosting_config, pub, base, sizeof(base))) {
+      fprintf(stderr, "error: hosting.public: %s (os error %d)\n", strerror(ENAMETOOLONG), ENAMETOOLONG);
+      srv->bind_failure_reported = true;
+      return false;
+    }
     s->root = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (s->root < 0 && errno != ENOENT) return false;
+    if (s->root < 0 && errno != ENOENT) {
+      int error = errno;
+      fprintf(stderr, "error: hosting.public: %s (os error %d)\n", strerror(error), error);
+      srv->bind_failure_reported = true;
+      return false;
+    }
     json project = {.kind = FEMU_JSON_STRING};
     project.u.str_val = femu_slice_from_cstr(srv->project_id);
     s->name_json = serialize(a, id ? id : &project);

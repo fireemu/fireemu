@@ -21,12 +21,19 @@ static void hosting_config(int root, const char *tmp) {
   char path[4096];
   CHECK((size_t)snprintf(path, sizeof(path), "%s/firebase.json", tmp) < sizeof(path));
   cfg.hosting_config = path;
+  femu_hosting_config_t selected = {.given = true, .named = true};
+  cfg.hosting_sites = &selected;
+  femu_firebase_json_t *fb = calloc(1, sizeof(*fb));
+  CHECK(fb);
+  char error[1024], project[128];
   int rc = openat(root, ".firebaserc", O_CREAT | O_WRONLY | O_EXCL, 0600);
   CHECK(rc >= 0 && dprintf(rc, "{\"targets\":{\"demo-hosting\":{\"hosting\":{\"web\":[\"first\"]}}}}") > 0);
   close(rc);
   FILE *file = fopen(path, "w");
   CHECK(file && fputs("{\"hosting\":[{\"public\":\".\",\"target\":\"web\",\"cleanUrls\":true},{\"public\":\"missing\",\"site\":\"second\"}]}", file) >= 0);
   fclose(file);
+  CHECK(femu_firebase_json_load_selected(path, false, &selected, fb, NULL, NULL, error, sizeof(error)));
+  CHECK(femu_firebase_json_resolve_project(path, fb, false, srv->project_id, (femu_slice_t){0}, project, sizeof(project), NULL, error, sizeof(error)));
   CHECK(femu_hosting_prepare(srv, &cfg));
   CHECK(srv->hosting->count == 2 && srv->hosting->sites[1].root == -1);
   srv->hosting->sites[0].port = 5000;
@@ -36,21 +43,42 @@ static void hosting_config(int root, const char *tmp) {
   CHECK(strstr(srv->hosting->ui, "\"publicExists\":true") && strstr(srv->hosting->ui, "\"cleanUrls\":true"));
   CHECK(!strstr(srv->hosting->ui, "target"));
   femu_hosting_stop(srv);
+  femu_arena_destroy(&selected.arena);
+  selected.resolved = NULL;
   file = fopen(path, "w");
   CHECK(file && fputs("{\"hosting\":{\"public\":\".\"}}", file) >= 0);
   fclose(file);
+  CHECK(femu_firebase_json_load_selected(path, false, &selected, fb, NULL, NULL, error, sizeof(error)));
+  CHECK(femu_firebase_json_resolve_project(path, fb, false, srv->project_id, (femu_slice_t){0}, project, sizeof(project), NULL, error, sizeof(error)));
   CHECK(femu_hosting_prepare(srv, &cfg));
   CHECK(!strcmp(srv->hosting->sites[0].name_json, "\"demo-hosting\""));
   femu_hosting_stop(srv);
-  cfg.hosting_document = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"redirects\":[{\"glob\":\"/g\",\"regex\":\"[\",\"destination\":\"/hit\"}]}}");
-  CHECK(!femu_hosting_prepare(srv, &cfg));
-  femu_hosting_stop(srv);
-  cfg.hosting_document = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"redirects\":[{\"source\":\"/g\",\"regex\":false,\"destination\":\"/hit\"}]}}");
-  CHECK(!femu_hosting_prepare(srv, &cfg));
-  femu_hosting_stop(srv);
-  cfg.hosting_document = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"redirects\":[{\"source\":\"\",\"regex\":\"[\",\"destination\":\"/hit\"}]}}");
-  CHECK(!femu_hosting_prepare(srv, &cfg));
-  femu_hosting_stop(srv);
+  femu_arena_destroy(&selected.arena);
+  const char *invalid[] = {
+    "{\"hosting\":{\"public\":\".\",\"redirects\":[{\"glob\":\"/g\",\"regex\":\"[\",\"destination\":\"/hit\"}]}}",
+    "{\"hosting\":{\"public\":\".\",\"redirects\":[{\"source\":\"/g\",\"regex\":false,\"destination\":\"/hit\"}]}}",
+    "{\"hosting\":{\"public\":\".\",\"redirects\":[{\"source\":\"\",\"regex\":\"[\",\"destination\":\"/hit\"}]}}",
+  };
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+    CHECK(!femu_firebase_json_parse_selected(false, &selected, femu_slice_from_cstr(invalid[i]), path, tmp, fb, NULL, NULL, error, sizeof(error)));
+    CHECK(strstr(error, "hosting regex"));
+  }
+  /* A selection that is used again keeps nothing of the file before. */
+  CHECK(selected.invalid && !selected.sites);
+  CHECK(!femu_firebase_json_parse_selected(false, &selected, femu_slice_from_cstr("{\"hosting\":{\"public\":\".\"},\"emulators\":\"bad\"}"), path, tmp, fb, NULL, NULL, error, sizeof(error)));
+  CHECK(!selected.invalid && !selected.sites && !selected.arena.head);
+  for (int i = 0; i < 2; i++)
+    CHECK(femu_firebase_json_parse_selected(false, &selected, femu_slice_from_cstr("{\"hosting\":{\"public\":\".\"}}"), path, tmp, fb, NULL, NULL, error, sizeof(error)));
+  CHECK(selected.sites && !selected.resolved);
+  femu_arena_destroy(&selected.arena);
+  /* The reference prints embedded newlines verbatim. A target must not forge another diagnostic. */
+  selected = (femu_hosting_config_t){0};
+  femu_slice_t text = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"target\":\"a\\nb\"}}");
+  CHECK(femu_firebase_json_parse_selected(false, &selected, text, path, tmp, fb, NULL, NULL, error, sizeof(error)));
+  CHECK(!femu_firebase_json_resolve_project(path, fb, false, srv->project_id, (femu_slice_t){0}, project, sizeof(project), NULL, error, sizeof(error)));
+  CHECK(strstr(error, "Deploy target a\\nb not configured"));
+  femu_arena_destroy(&selected.arena);
+  free(fb);
   CHECK(unlinkat(root, ".firebaserc", 0) == 0 && unlink(path) == 0);
   free(srv);
 }
@@ -66,6 +94,15 @@ void test_hosting(void) {
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"hosting\":{\"public\":\"www\"},\"emulators\":{\"hosting\":{\"port\":0,\"host\":\"::1\"}}}"),
                                  "firebase.json", ".", &fb, NULL, NULL, error, sizeof(error)));
   CHECK(fb.has_hosting && fb.has_hosting_port && !fb.hosting_port && !strcmp(fb.hosts.hosting, "::1"));
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"hosting\":{\"public\":\"\",\"headers\":[{\"regex\":\"x{bad}\"}]}}"),
+                                 "firebase.json", ".", &fb, NULL, NULL, error, sizeof(error)));
+  CHECK(!fb.has_hosting && strstr(fb.hosting_reason, "repetition quantifier expects a valid decimal"));
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"hosting\":{\"public\":\"\",\"headers\":[{\"regex\":\"x{2,4}\"}]}}"),
+                                 "firebase.json", ".", &fb, NULL, NULL, error, sizeof(error)));
+  CHECK(fb.has_hosting && !*fb.hosting_reason);
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"rewrites\":[{\"regex\":\"x{2\"}]}}"),
+                                 "firebase.json", ".", &fb, NULL, NULL, error, sizeof(error)));
+  CHECK(!fb.has_hosting && strstr(fb.hosting_reason, "x{2\n     ^^\nerror: unclosed counted repetition"));
   CHECK(femu_hosting_match("/api/**", false, "/api", NULL, NULL, 0));
   CHECK(!femu_hosting_match("/api/**", false, "/apis", NULL, NULL, 0));
   CHECK(femu_hosting_match("^/(?:foo|bar)$", true, "/bar", NULL, NULL, 0));
