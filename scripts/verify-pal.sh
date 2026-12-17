@@ -51,6 +51,14 @@ run_kernel() {
     mod_cache="$FEMU_SCRATCH/checked_$label"
   fi
   mkdir -p "$mod_cache"
+  # F* checks only the modules named on its command line and loads their dependencies unchecked. The plan
+  # (`check-pal-diagnostics.py --plan`) lists every generated module the kernels depend on, in F*'s order, apart from
+  # callees' interfaces that another registered kernel proves; they are checked here first.
+  while IFS= read -r module; do
+    # shellcheck disable=SC2086
+    "$fstar" $FSTAR_FLAGS --include "$pal_root/pulse" --include "$out" \
+      --cache_checked_modules --cache_dir "$mod_cache" "$out/$module"
+  done < "$out/.dependencies"
   for fn in "$@"; do
     verified=0
     for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
@@ -93,16 +101,30 @@ verify_kernel() {
     cp proof/fstar/Utf16.fst "$out/"
     "$fstar" --report_assumes error "$out/Utf16.fst"
   fi
-  digest=$(
-    {
-      printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$*"
-      for fst in "$out"/*.fst; do
-        basename "$fst"
-        cat "$fst"
-      done
-    } | femu_sha256_stdin
-  )
-  femu_schedule "$label" "$digest" run_kernel "$label" "$@"
+  printf '%s\t%s\t%s\n' "$label" "$src" "$*" >> "$FEMU_SCRATCH/kernels.tsv"
+}
+
+# schedule_kernels: once every kernel is translated, plan what each may depend on (it needs all the translations, to
+# find the kernel that proves a callee's contract), then schedule one job per translation unit. The cache key is the
+# generated Pulse modules with the plan: what is checked first and which kernels vouch for the callees, so removing
+# or changing a callee's registration reruns its callers.
+schedule_kernels() {
+  python3 -I scripts/check-pal-diagnostics.py --plan "$FEMU_SCRATCH" "$fstar" "$pal_root/pulse" "$FEMU_CACHE_DIR/dependencies" "$FEMU_JOBS"
+  while IFS="$(printf '\t')" read -r label src fns; do
+    out="$FEMU_SCRATCH/$label"
+    digest=$(
+      {
+        printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nsrc=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$src" "$fns"
+        for fst in "$out"/*.fst "$out"/*.fsti "$out/.dependencies" "$out/.trust"; do
+          [ -f "$fst" ] || continue
+          basename "$fst"
+          cat "$fst"
+        done
+      } | femu_sha256_stdin
+    )
+    # shellcheck disable=SC2086
+    femu_schedule "$label" "$digest" run_kernel "$label" $fns
+  done < "$FEMU_SCRATCH/kernels.tsv"
 }
 
 FEMU_SUMMARY_RE='^pal-summary:'
@@ -473,5 +495,11 @@ verify_kernel "femu_fs_number" "native/services/femu_fs_number.h" femu_fs_is_dig
 verify_kernel "femu_fs_pipeline_args" "native/services/femu_fs_pipeline_args.h" femu_fs_arity_problem femu_fs_two_digits femu_fs_gmt_offset
 verify_kernel "femu_fs_admin_text" "native/services/femu_fs_admin_text.h" femu_fs_trim_start femu_fs_trim_end femu_fs_last_segment_start
 verify_kernel "femu_fs_partition_token" "native/services/femu_fs_partition_token.h" femu_fs_partition_token
+# Auth and Storage request checks (lane prove-auth-storage).
+verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
+verify_kernel "femu_svc_ascii" "native/services/femu_svc_ascii.h" femu_svc_lower femu_svc_ieq femu_svc_prefix femu_svc_find femu_svc_after_last femu_svc_blank_end femu_svc_blank_start
+verify_kernel "femu_storage_scan" "native/services/femu_storage_scan.h" femu_storage_bucket_name_ok femu_storage_header_safe femu_storage_empty_segment femu_storage_unreadable_name femu_storage_no_control femu_storage_object_name_ok femu_storage_object_name_violation femu_storage_plus_decimal femu_storage_range_window femu_storage_range femu_storage_star femu_storage_any_case_unit femu_storage_declared_total femu_storage_span femu_storage_content_spec femu_storage_content_range femu_storage_open_range femu_storage_csv_count
+verify_kernel "femu_auth_scan" "native/services/femu_auth_scan.h" auth_is_ascii_space auth_sat_add_i64 auth_sat_sub_i64 auth_millis_whole_second auth_keypad_digit femu_auth_phone_byte auth_js_space_len femu_auth_control_at femu_auth_has_control femu_auth_utf8_chars femu_auth_utf16_units femu_auth_uid_refusal femu_auth_password_refusal femu_auth_email_identifier femu_auth_http_uri femu_auth_scheme_rest femu_auth_uri_absolute femu_auth_refresh_number femu_auth_key_at femu_auth_query_has_key
 # femu-registry-end
+schedule_kernels
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

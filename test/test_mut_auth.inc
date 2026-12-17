@@ -6,6 +6,7 @@
   X(test_mut_auth_boundaries)         \
   X(test_mut_auth_admin_routes)       \
   X(test_mut_auth_emulator_routes)    \
+  X(test_mut_auth_code_order)         \
   X(test_mut_auth_admin_listing)      \
   X(test_mut_auth_sign_up_fields)     \
   X(test_mut_auth_refresh_epoch)      \
@@ -255,6 +256,19 @@ static FEMU_TEST_NOINLINE void test_mut_auth_emulator_routes(void) {
   CHECK(mauth_req(m, false, "DELETE", "/emulator/v1/projects/p/tenants/t/accounts", "") == 200U);
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{}") == 200U);
   CHECK(mauth_has(m, "\"recordsCount\":\"0\""));
+  mauth_close(m);
+}
+
+/* Codes are listed by the number their session names. A number past 2^64 - 1 sorts last; it once wrapped to 0. */
+static FEMU_TEST_NOINLINE void test_mut_auth_code_order(void) {
+  mauth_t *m = mauth_open();
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:sendVerificationCode", "{\"phoneNumber\":\"+15555550101\"}") == 200U);
+  CHECK(femu_btree_upsert(&m->svc.auth_store, femu_slice_from_cstr("vcode/vsess-18446744073709551616-00000000"),
+                          femu_slice_from_cstr("{\"state\":1,\"phoneNumber\":\"+15555550188\",\"code\":\"111111\"}"),
+                          NULL) == FEMU_STORE_OK);
+  CHECK(mauth_req(m, false, "GET", "/emulator/v1/projects/p/verificationCodes", "") == 200U);
+  const char *real = strstr(m->body, "+15555550101"), *huge = strstr(m->body, "+15555550188");
+  CHECK(real != NULL && huge != NULL && real < huge);
   mauth_close(m);
 }
 

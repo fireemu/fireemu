@@ -32,6 +32,60 @@ class Functions(unittest.TestCase):
         const char *t = "int d(void) {";"""
         self.assertEqual(functions(source), [])
 
+    def test_a_pulse_block_is_no_definition(self):
+        source = """_include_pulse(Spec,
+          let rec value (s: Seq.seq int) (hi: nat) : Tot int (decreases hi) = if hi = 0 then 0 else value s (hi - 1)
+          let lemma () : Lemma (ensures True) = ()
+        )
+        _let(bool small(int x), x < 3)
+        static inline int a(int x) _ensures(return == x) { return x; }"""
+        self.assertEqual(functions(source), ["a"])
+
+    def test_a_parenthesis_in_an_fstar_comment_hides_nothing(self):
+        source = """_include_pulse(Spec,
+          (* a stray ( parenthesis, (* nested *) here *)
+          let lemma () : Lemma (ensures True) = ()
+        )
+        int a(int x) { return x; }"""
+        self.assertEqual(functions(source), ["a"])
+
+    def test_an_unbalanced_pulse_block_fails(self):
+        for source in ("_include_pulse(Spec, let x = (1\nint a(int x) { return x; }",
+                       "_let(bool small(int x), (* open *)\nint a(int x) { return x; }"):
+            with self.assertRaises(SystemExit):
+                functions(source)
+
+    def test_a_function_named_like_a_pulse_form(self):
+        self.assertEqual(functions("static int _type(int x) { return x; }\nint b(void) { return _type(1); }"),
+                         ["_type", "b"])
+        self.assertEqual(functions("static int\n_let(int x)\n{ return x; }"), ["_let"])
+        self.assertEqual(functions("int a(void) {\n  _let(1, 2);\n  return 0;\n}\nint b(void) { return 1; }"),
+                         ["a", "b"])
+
+    def test_a_pulse_block_after_a_declaration(self):
+        source = """#include "pal.h"
+        int a(void);
+          _include_pulse (Spec, let x = 1)
+        #ifdef C2PULSE
+        _let(bool small(int x), x < 3)
+        #endif
+        int b(void) { return 1; }"""
+        self.assertEqual(functions(source), ["b"])
+
+    def test_a_pulse_block_that_a_conditional_opens_fails(self):
+        source = "#if 0\n_let(\n#endif\nstatic int hidden(int x) { return x; }\n#if 0\n)\n#endif"
+        with self.assertRaises(SystemExit):
+            functions(source)
+
+    def test_a_dereference_in_a_c_pulse_block_is_no_comment(self):
+        source = ("_let(int deref(int *p), (*p))\nstatic int hidden(int x) { return x; }\n"
+                  "static void after(void *q) { use((int*)q); }")
+        self.assertEqual(functions(source), ["hidden", "after"])
+
+    def test_a_conditional_between_the_type_and_a_pulse_named_function(self):
+        source = "static int\n#ifdef FOO\n_type(int x) { return x; }\n#else\nother(int x) { return x; }\n#endif"
+        self.assertEqual(functions(source), ["_type", "other"])
+
     def test_returning_a_function_pointer(self):
         self.assertEqual(functions("int (*a(int x))(int) { return f(x); }\nint b(int (*f)(int)) {}"), ["a", "b"])
 
