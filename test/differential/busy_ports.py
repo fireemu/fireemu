@@ -144,20 +144,25 @@ def compare(native, reference, root, row):
     return expected
 
 
-def check_configured_port_is_kept(native, root):
-    """A moved default port leaves the ports alone that other services are configured on. The reference takes them."""
+def check_configured_port_is_kept(native, reference, root):
+    """A moved default port leaves the ports alone that other services are configured on.
+
+    This differs from the reference on purpose: its Eventarc takes the port that Pub/Sub or Database is configured on, and
+    that service then cannot start. The reference's answer is checked too, to notice when it changes."""
     entries = {name: {"port": free_port()} for name in SERVICES if name != "eventarc"}
     entries["database"]["port"] = DEFAULTS["eventarc"] + 1
     (root / "firebase.json").write_text(json.dumps({"emulators": entries, "functions": {"source": "functions"}}))
     held = hold("127.0.0.1", DEFAULTS["eventarc"])
     try:
-        lines = start(native, root, "none")["lines"]
+        lines, theirs = (start(binary, root, "none")["lines"] for binary in (native, reference))
     finally:
         if held:
             held.close()
     moved = "warning: Eventarc emulator unable to start on port 9299, starting on 9301 instead"
     if lines != [moved]:
         raise AssertionError(lines)
+    if theirs[:1] != [moved.replace("9301", "9300")] or not any("9300" in line and line.startswith("error:") for line in theirs[1:]):
+        raise AssertionError(("the reference answers otherwise now", theirs))
 
 
 def main():
@@ -187,7 +192,7 @@ def main():
                 continue
             refusals += seen["failed"]
             moves += any("unable to start" in line for line in seen["lines"])
-        check_configured_port_is_kept(native, root)
+        check_configured_port_is_kept(native, reference, root)
     if not refusals or not moves:
         raise AssertionError("no row reached a refusal or a move")
     print(f"busy ports: {total} starts compared, {refusals} refused, {moves} moved, {failures} differ")

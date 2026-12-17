@@ -56,6 +56,13 @@ static inline size_t femu_hosting_repetition(_array const uint8_t *s, size_t n, 
   return end;
 }
 
+/* The letters whose escape may go on with a name or a number in braces: \p{Greek}, \P{Greek}, \x{41}. */
+static inline bool femu_hosting_braced_escape(uint8_t c)
+  _ensures(return == (c == 112 || c == 80 || c == 120))
+{
+  return c == 112U || c == 80U || c == 120U;
+}
+
 /* RE2 accepts malformed counted repetitions as literals. */
 static inline int femu_hosting_braces(_array const uint8_t *s, size_t n, _out size_t *pos)
   _requires(n <= s._length)
@@ -72,17 +79,23 @@ static inline int femu_hosting_braces(_array const uint8_t *s, size_t n, _out si
   bool escaped = false;
   bool inside = false;
   bool atom = false;
+  bool named = false;
   while (i < n)
     _invariant(i <= n && n <= s._length)
-    _invariant(i == 0 ==> (!escaped && !inside && !atom))
+    _invariant(i == 0 ==> (!escaped && !inside && !atom && !named))
     _invariant(i > 0 ==> s[0] != 123)
     _decreases(n - i)
   {
     uint8_t c = s[i];
     size_t at = i;
     i++;
+    bool braced = named && c == 123U;
+    named = escaped && femu_hosting_braced_escape(c);
     if (escaped) {
       escaped = false;
+    } else if (braced) {
+      /* The name is RE2's to judge, and holds no other brace. */
+      atom = true;
     } else if (c == 92U) {
       escaped = true;
       if (!inside) atom = true;

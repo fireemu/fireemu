@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_hosting.h"
+#include "femu_hosting_config.h"
 #include "femu_hosting_date.h"
 #include "femu_listener_policy.h"
 #include "femu_crypto.h"

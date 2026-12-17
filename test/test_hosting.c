@@ -1,6 +1,7 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "test_check.h"
+#include "femu_hosting_config.h"
 #include "femu_functions_runtime.h"
 #include "femu_hosting.h"
 #include "femu_firebase_json.h"

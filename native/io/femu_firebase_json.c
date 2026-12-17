@@ -1,4 +1,5 @@
 #include "femu_firebase_json.h"
+#include "femu_hosting_config.h"
 #include "femu_hosting_scan.h"
 #include "femu_regular_file.h"
 #include "femu_source_display.h"

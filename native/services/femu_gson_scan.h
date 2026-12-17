@@ -95,6 +95,7 @@ static inline size_t femu_gson_comment_end(_array const uint8_t *text, size_t le
 static inline size_t femu_gson_line_end(_array const uint8_t *text, size_t len, size_t at)
   _requires(text._length == len && at <= len)
   _ensures(return >= at && return <= len)
+  _ensures(at < len ==> return > at)
   _ensures(_forall(size_t k, at <= k && k + 1 < return ==> text[k] != 10 && text[k] != 13))
 {
   size_t i = at;
