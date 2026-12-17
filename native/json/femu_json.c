@@ -51,6 +51,7 @@ static size_t scan_json_plain_run(_array const uint8_t *src, size_t len, size_t 
 {
   size_t p = at;
 #ifndef C2PULSE
+  /* Outside the PAL proof. verification/smt/verify_simd_equiv.smt2 proves the two steps equal to the loop below. */
   while (len - p >= 16U) {
     if (femu_simd_any_json_special16(src + p)) {
       return p + femu_simd_first_json_special16(src + p);

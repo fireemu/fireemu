@@ -109,7 +109,9 @@ static inline bool femu_utf8_c1_pair(uint8_t lead, uint8_t next)
 static inline bool femu_utf8_has_control(_array const uint8_t *text, size_t size)
   _requires(size <= text._length)
   _ensures(!return ==> _forall(size_t j, j < size ==> (text[j] >= 32 && text[j] != 127)))
-  _ensures(_forall(size_t j, j < size ==> (text[j] >= 32 && text[j] < 127)) ==> !return)
+  _ensures(!return ==> _forall(size_t j, (0 < j && j < size) ==> !(text[j - 1] == 194 && text[j] >= 128 && text[j] <= 159)))
+  _ensures((_forall(size_t j, j < size ==> (text[j] >= 32 && text[j] != 127)) &&
+            _forall(size_t j, (0 < j && j < size) ==> !(text[j - 1] == 194 && text[j] >= 128 && text[j] <= 159))) ==> !return)
 {
   uint8_t before = 0U;
   size_t at = 0U;
@@ -117,6 +119,7 @@ static inline bool femu_utf8_has_control(_array const uint8_t *text, size_t size
     _invariant(at <= size && size <= text._length)
     _invariant(at == 0 ? before == 0 : before == text[at - 1])
     _invariant(_forall(size_t j, j < at ==> (text[j] >= 32 && text[j] != 127)))
+    _invariant(_forall(size_t j, (0 < j && j < at) ==> !(text[j - 1] == 194 && text[j] >= 128 && text[j] <= 159)))
     _decreases(size - at)
   {
     uint8_t c = text[at];
@@ -157,6 +160,7 @@ static inline bool femu_kebab_id(_array const uint8_t *text, size_t size)
   _requires(size <= text._length)
   _ensures(return ==> (size > 0 && text[0] != 45 && text[size - 1] != 45))
   _ensures(return ==> _forall(size_t j, j < size ==> FEMU_KEBAB(text[j])))
+  _ensures((size > 0 && text[0] != 45 && text[size - 1] != 45 && _forall(size_t j, j < size ==> FEMU_KEBAB(text[j]))) ==> return)
 {
   if (size == 0U || text[0] == 45U || text[size - 1U] == 45U) return false;
   size_t at = 0U;
@@ -175,6 +179,7 @@ static inline bool femu_kebab_id(_array const uint8_t *text, size_t size)
 static inline bool femu_bytes_at(_array const uint8_t *text, size_t at, _array const uint8_t *needle, size_t len)
   _requires(len <= needle._length && at <= text._length && len <= text._length - at)
   _ensures(return ==> _forall(size_t j, j < len ==> text[at + j] == needle[j]))
+  _ensures(_forall(size_t j, j < len ==> text[at + j] == needle[j]) ==> return)
 {
   size_t i = 0U;
   while (i < len)
@@ -194,10 +199,12 @@ static inline size_t femu_bytes_find(_array const uint8_t *text, size_t size, _a
   _ensures(return <= size)
   _ensures(return < size ==> len <= size - return)
   _ensures(return < size ==> _forall(size_t j, j < len ==> text[return + j] == needle[j]))
+  _ensures(_forall(size_t p, (p < return && len <= size - p) ==> !_forall(size_t j, j < len ==> text[p + j] == needle[j])))
 {
   size_t at = 0U;
   while (at < size && len <= size - at)
     _invariant(at <= size && size <= text._length && len <= needle._length && len > 0)
+    _invariant(_forall(size_t p, (p < at && len <= size - p) ==> !_forall(size_t j, j < len ==> text[p + j] == needle[j])))
     _decreases(size - at)
   {
     if (femu_bytes_at(text, at, needle, len)) return at;
@@ -288,6 +295,7 @@ femu_path_err_t femu_firestore_validate_field_name(femu_slice_t name, bool allow
 }
 
 static bool find_subslice(femu_slice_t hay, const char *needle, size_t needle_len, size_t *out_pos) {
+  if (needle_len == 0U) return false;
   *out_pos = femu_bytes_find(hay.ptr, hay.len, (const uint8_t *)needle, needle_len);
   return *out_pos < hay.len;
 }
