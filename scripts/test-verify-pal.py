@@ -207,6 +207,18 @@ def exercise_unchecked():
     headed = table.replace("module Global_kT\n", "module Global_kT\n#lang-pulse\nopen Pulse\nmodule Seq = FStar.Seq\n"
                                                 "#set-options \"--z3rlimit 40\"\nopen Struct_box\n")
     assert diagnostics.unchecked(headed, "Global_kT.fst") is None, diagnostics.unchecked(headed, "Global_kT.fst")
+    # PAL's release of an element: a checked ghost function that drops the permission, in exactly PAL's shape.
+    element = "int_pts_to (addr_var_kT +! elem_off_var_kT i) p (Seq.index var_kT (SizeT.v i))"
+    release = ("\nghost fn release_elem_var_kT (i: SizeT.t { SizeT.v i < 2 })\n  requires exists* (p: perm). " + element +
+               "\n  ensures  emp\n{\n  drop_ (exists* (p: perm). " + element + ")\n}\n")
+    assert diagnostics.unchecked(table + release, "Global_kT.fst") is None, diagnostics.unchecked(table + release,
+                                                                                                    "Global_kT.fst")
+    for bad in (release.replace("ensures  emp", "ensures  pure False"), release + "let ptr = 1\n",
+                release.replace("\n}\n", "\n}\nlet x = 1 in ()\n}\n"), release.replace("drop_ (", "drop_ (pure False ** "),
+                release.replace("release_elem_var_kT", "release_elem_var_kU"),
+                release.replace("(SizeT.v i))\n  ensures", "(SizeT.v 0))\n  ensures"),
+                release.replace("drop_ (exists* (p: perm). int_pts_to", "drop_ (exists* (p: perm). bool_pts_to")):
+        assert diagnostics.unchecked(table + bad, "Global_kT.fst"), bad
     # gate-fixes Neon review: an offset past 2^32 bytes, and a fake constant value inside a string, give nothing.
     huge = table.replace("SizeT.v o == 4 * SizeT.v i", "SizeT.v o == 18446744073709551616 * SizeT.v i")
     assert diagnostics.unchecked(huge, "Global_kT.fst"), huge
