@@ -142,6 +142,102 @@ uint32_t femu_grpc_read_nanos_class(uint32_t nanos)
   return nanos % 1000U != 0U ? 2U : 0U;
 }
 
+static uint8_t ascii_tolower(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) ? c + 32 : c))
+{
+  return (c >= (uint8_t)'A' && c <= (uint8_t)'Z') ? (uint8_t)(c + 32U) : c;
+}
+
+static bool host_hexdig(uint8_t c)
+  _ensures(return == ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)))
+{
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* RFC 3986 section 2.3 unreserved and section 2.2 sub-delims. */
+static bool host_reg_char(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+                      c == 33 || c == 36 || (c >= 38 && c <= 46) || c == 59 || c == 61 || c == 95 || c == 126))
+{
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+         c == '_' || c == '~' || c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' || c == '*' ||
+         c == '+' || c == ',' || c == ';' || c == '=';
+}
+
+#define FEMU_HTTP_TCHAR(c) \
+  ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || \
+   c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 || \
+   (c >= 94 && c <= 96) || c == 124 || c == 126)
+
+static bool is_tchar(uint8_t c)
+  _ensures(return == FEMU_HTTP_TCHAR(c))
+{
+  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+    return true;
+  }
+  switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int hex_digit_value(uint8_t c)
+  _ensures(return == ((c >= 48 && c <= 57) ? c - 48 : ((c >= 97 && c <= 102) ? c - 87 : ((c >= 65 && c <= 70) ? c - 55 : -1))))
+{
+  if (c >= (uint8_t)'0' && c <= (uint8_t)'9') return (int)(c - (uint8_t)'0');
+  if (c >= (uint8_t)'a' && c <= (uint8_t)'f') return (int)(c - (uint8_t)'a') + 10;
+  if (c >= (uint8_t)'A' && c <= (uint8_t)'F') return (int)(c - (uint8_t)'A') + 10;
+  return -1;
+}
+
+static int hex_val(uint8_t c)
+  _ensures(return == ((c >= 48 && c <= 57) ? c - 48 : ((c >= 97 && c <= 102) ? c - 87 : ((c >= 65 && c <= 70) ? c - 55 : -1))))
+{
+  if (c >= '0' && c <= '9') return (int)(c - '0');
+  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+  return -1;
+}
+
+static size_t http1_skip_ows(_array const uint8_t *p, size_t n, size_t start)
+  _requires(start <= n && n <= p._length)
+  _ensures(start <= return && return <= n)
+  _ensures(return < n ==> !(p[return] == 32 || p[return] == 9))
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> (p[j] == 32 || p[j] == 9)))
+{
+  size_t i = start;
+  while (i < n)
+    _invariant(start <= i && i <= n && n <= p._length)
+    _invariant(_forall(size_t j, (start <= j && j < i) ==> (p[j] == 32 || p[j] == 9)))
+    _decreases(n - i)
+  {
+    if (p[i] != 32U && p[i] != 9U) return i;
+    i++;
+  }
+  return i;
+}
+
+static size_t http1_token_end(_array const uint8_t *p, size_t n, size_t start)
+  _requires(start <= n && n <= p._length)
+  _ensures(start <= return && return <= n)
+  _ensures(return < n ==> !FEMU_HTTP_TCHAR(p[return]))
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> FEMU_HTTP_TCHAR(p[j])))
+{
+  size_t i = start;
+  while (i < n)
+    _invariant(start <= i && i <= n && n <= p._length)
+    _invariant(_forall(size_t j, (start <= j && j < i) ==> FEMU_HTTP_TCHAR(p[j])))
+    _decreases(n - i)
+  {
+    if (!is_tchar(p[i])) return i;
+    i++;
+  }
+  return i;
+}
+
 #ifndef C2PULSE
 
 #include <string.h>
@@ -165,10 +261,6 @@ static size_t write_u64_dec(uint8_t *dst, uint64_t val) {
 static const uint8_t kH2Preface[24] = {
     'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2',
     '.', '0', '\r', '\n', '\r', '\n', 'S', 'M', '\r', '\n', '\r', '\n'};
-
-static uint8_t ascii_tolower(uint8_t c) {
-  return (c >= (uint8_t)'A' && c <= (uint8_t)'Z') ? (uint8_t)(c + 32U) : c;
-}
 
 static bool slice_ieq_cstr(femu_slice_t s, const char *lit) {
   size_t n = strlen(lit);
@@ -399,17 +491,6 @@ static bool femu_host_guard_admits_ex(bool is_http2,
   return femu_host_policy_admits_name(&fallback, lower, lower_len);
 }
 
-static bool host_hexdig(uint8_t c) {
-  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-}
-
-/* RFC 3986 section 2.3 unreserved and section 2.2 sub-delims. */
-static bool host_reg_char(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' ||
-         c == '_' || c == '~' || c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' || c == '*' ||
-         c == '+' || c == ',' || c == ';' || c == '=';
-}
-
 bool femu_http1_host_syntax_ok(femu_slice_t value) {
   const uint8_t *p = value.ptr;
   size_t n = value.len;
@@ -600,19 +681,6 @@ bool femu_origin_is_loopback(femu_slice_t origin) {
 
 /* --- Zero-Copy HTTP/1.1 Parser & Formatter --- */
 
-static bool is_tchar(uint8_t c) {
-  if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-    return true;
-  }
-  switch (c) {
-    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
-    case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
-      return true;
-    default:
-      return false;
-  }
-}
-
 static femu_slice_t trim_ows(const uint8_t *p, size_t n) {
   size_t s = 0U;
   while (s < n && (p[s] == (uint8_t)' ' || p[s] == (uint8_t)'\t')) s++;
@@ -651,7 +719,6 @@ static bool http1_parse_content_length(femu_slice_t s, uint64_t *out) {
   return true;
 }
 
-static size_t http1_token_end(const uint8_t *p, size_t n, size_t i);
 static size_t http1_quoted_string_end(const uint8_t *p, size_t n, size_t i);
 static bool http1_parameters_valid(const uint8_t *p, size_t n, bool require_value);
 
@@ -705,16 +772,6 @@ static size_t http1_quoted_string_end(const uint8_t *p, size_t n, size_t i) {
     }
   }
   return 0U;
-}
-
-static size_t http1_skip_ows(const uint8_t *p, size_t n, size_t i) {
-  while (i < n && (p[i] == (uint8_t)' ' || p[i] == (uint8_t)'\t')) i++;
-  return i;
-}
-
-static size_t http1_token_end(const uint8_t *p, size_t n, size_t i) {
-  while (i < n && is_tchar(p[i])) i++;
-  return i;
 }
 
 /* RFC 9112 section 7.1.1, the bytes after the chunk size:
@@ -774,13 +831,6 @@ static bool http1_absolute_form(const uint8_t *t, size_t n, femu_slice_t *author
 
 /* Longest chunk-size line (size, extensions, CRLF) accepted. */
 #define FEMU_HTTP1_MAX_CHUNK_LINE_BYTES 256U
-
-static int hex_digit_value(uint8_t c) {
-  if (c >= (uint8_t)'0' && c <= (uint8_t)'9') return (int)(c - (uint8_t)'0');
-  if (c >= (uint8_t)'a' && c <= (uint8_t)'f') return (int)(c - (uint8_t)'a') + 10;
-  if (c >= (uint8_t)'A' && c <= (uint8_t)'F') return (int)(c - (uint8_t)'A') + 10;
-  return -1;
-}
 
 /* Find the CRLF ending the line that starts at `p`. `FEMU_WIRE_NEED_MORE` while it may still arrive within
  * `max_line` bytes; a bare CR or LF, or a line longer than `max_line`, is malformed. */
@@ -1329,13 +1379,6 @@ bool femu_http1_format_response_head(femu_arena_t *arena,
 }
 
 /* --- Firestore REST Path `:customMethod` Splitter & Segment Percent-Decoder --- */
-
-static int hex_val(uint8_t c) {
-  if (c >= '0' && c <= '9') return (int)(c - '0');
-  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
-  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-  return -1;
-}
 
 femu_wire_err_t femu_rest_split_and_decode_path_into(femu_slice_t raw_path,
                                                      uint8_t *dec_slab,

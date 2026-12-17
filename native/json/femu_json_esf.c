@@ -5,11 +5,15 @@
 #include <string.h>
 
 /* Production JsonStreamParser and the official emulator profile (rest/json_syntax.rs). */
-static inline bool femu_json_esf_bare_letter(uint8_t byte) {
+static inline bool femu_json_esf_bare_letter(uint8_t byte)
+  _ensures(return == ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 || byte == 36))
+{
   return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || byte == '_' || byte == '$';
 }
 
-static inline bool femu_json_esf_digit(uint8_t byte) {
+static inline bool femu_json_esf_digit(uint8_t byte)
+  _ensures(return == (byte >= 48 && byte <= 57))
+{
   return byte >= '0' && byte <= '9';
 }
 
@@ -169,7 +173,9 @@ typedef struct fs_js_arr_node {
   femu_json_val_t val;
 } fs_js_arr_node_t;
 
-static inline bool fs_js_is_alnum(uint8_t byte) {
+static inline bool fs_js_is_alnum(uint8_t byte)
+  _ensures(return == ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 || byte == 36 || (byte >= 48 && byte <= 57)))
+{
   return femu_json_esf_bare_letter(byte) || femu_json_esf_digit(byte);
 }
 

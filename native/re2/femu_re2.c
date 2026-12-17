@@ -12,6 +12,22 @@ void femu_re2_bitset256_invert(_array uint64_t *words)
   }
 }
 
+static bool is_ascii_punct_cp(uint32_t cp)
+  _ensures(return == ((cp >= 33 && cp <= 47) || (cp >= 58 && cp <= 64) ||
+                      (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)))
+{
+  return (cp >= 0x21U && cp <= 0x2FU) ||
+         (cp >= 0x3AU && cp <= 0x40U) ||
+         (cp >= 0x5BU && cp <= 0x60U) ||
+         (cp >= 0x7BU && cp <= 0x7EU);
+}
+
+static bool re2_is_pair(uint32_t elem)
+  _ensures(return == (elem >= 65536 && elem <= 1114111))
+{
+  return elem > 0xFFFFU && elem <= 0x10FFFFU;
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>
@@ -99,13 +115,6 @@ static size_t encode_utf8_cp(uint32_t cp, uint8_t out[4]) {
   out[2] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
   out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
   return 4U;
-}
-
-static bool is_ascii_punct_cp(uint32_t cp) {
-  return (cp >= 0x21U && cp <= 0x2FU) ||
-         (cp >= 0x3AU && cp <= 0x40U) ||
-         (cp >= 0x5BU && cp <= 0x60U) ||
-         (cp >= 0x7BU && cp <= 0x7EU);
 }
 
 /* Character properties and case mappings of Rust's `char` (generated/femu_re2_unicode.h), which the reference's
@@ -2597,10 +2606,6 @@ typedef struct {
   size_t index;
   bool mid;
 } re2_split_pos_t;
-
-static bool re2_is_pair(uint32_t elem) {
-  return elem > 0xFFFFU && elem <= 0x10FFFFU;
-}
 
 static void re2_surrogate_halves(uint32_t cp, uint16_t *out_hi, uint16_t *out_lo) {
   uint32_t v = cp - 0x10000U;

@@ -63,6 +63,15 @@ static inline size_t femu_rtdb_union_width(size_t width)
   return width / 2U + width % 2U;
 }
 
+static int hex_value(uint8_t c)
+  _ensures(return == ((c >= 48 && c <= 57) ? c - 48 : ((c >= 97 && c <= 102) ? c - 87 : ((c >= 65 && c <= 70) ? c - 55 : -1))))
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
 #ifndef C2PULSE
 
 size_t femu_rtdb_java_double_layout(bool negative, const char *digits, size_t digit_count, int32_t exponent,
@@ -438,13 +447,6 @@ static size_t put_scalar(uint8_t *out, uint32_t cp) {
   out[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
   out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
   return 4U;
-}
-
-static int hex_value(uint8_t c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
 }
 
 static bool hex4(parser_t *p, uint32_t *out) {

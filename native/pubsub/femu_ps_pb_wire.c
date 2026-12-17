@@ -93,6 +93,46 @@ static uint64_t rust_byte_capacity(uint32_t capacity, uint32_t length)
   return grown;
 }
 
+enum { WT_VARINT = 0, WT_64 = 1, WT_LEN = 2, WT_SGROUP = 3, WT_EGROUP = 4, WT_32 = 5 };
+
+static bool kind_is_varint(uint8_t kind)
+  _ensures(return == (kind <= 3))
+{
+  return kind == FEMU_PS_PB_KIND_INT32 || kind == FEMU_PS_PB_KIND_INT64 || kind == FEMU_PS_PB_KIND_BOOL ||
+         kind == FEMU_PS_PB_KIND_ENUM;
+}
+
+static uint8_t kind_wire(uint8_t kind)
+  _ensures(return == (kind == 4 ? 1 : (kind <= 3 ? 0 : 2)))
+{
+  if (kind == FEMU_PS_PB_KIND_DOUBLE) return WT_64;
+  return kind_is_varint(kind) ? WT_VARINT : WT_LEN;
+}
+
+static bool card_is_list(uint8_t card)
+  _ensures(return == (card == 2 || card == 3))
+{
+  return card == FEMU_PS_PB_CARD_REPEATED || card == FEMU_PS_PB_CARD_MAP;
+}
+
+static bool kind_is_bytes(uint8_t kind)
+  _ensures(return == (kind == 5 || kind == 6))
+{
+  return kind == FEMU_PS_PB_KIND_STRING || kind == FEMU_PS_PB_KIND_BYTES;
+}
+
+static bool kind_is_number(uint8_t kind)
+  _ensures(return == (kind <= 4))
+{
+  return kind_is_varint(kind) || kind == FEMU_PS_PB_KIND_DOUBLE;
+}
+
+static bool kind_is_message(uint8_t kind)
+  _ensures(return == (kind == 7))
+{
+  return kind == FEMU_PS_PB_KIND_MESSAGE;
+}
+
 #ifndef C2PULSE
 
 #include <stdio.h>
@@ -102,7 +142,6 @@ static uint64_t rust_byte_capacity(uint32_t capacity, uint32_t length)
 #include "FemuPbWire.h"
 #include "generated/femu_ps_pb_schema.h"
 
-enum { WT_VARINT = 0, WT_64 = 1, WT_LEN = 2, WT_SGROUP = 3, WT_EGROUP = 4, WT_32 = 5 };
 
 /* `{:?}` of prost's `WireType`. */
 static const char *const kWireNames[6] = {"Varint", "SixtyFourBit", "LengthDelimited", "StartGroup", "EndGroup",
@@ -364,11 +403,6 @@ static bool dec_map_entry(dec_t *d, const femu_ps_pb_field_t *field, femu_ps_pb_
   if (d->pos != end) return dec_fail(d, "delimited length exceeded");
   uint32_t value_slack = field->kind == FEMU_PS_PB_KIND_MESSAGE ? 0U : value_cap - (uint32_t)value.bytes.len;
   return slot_push_entry(d->arena, slot, key, value, key_cap - (uint32_t)key.len, value_slack) || dec_oom(d);
-}
-
-static bool kind_is_varint(uint8_t kind) {
-  return kind == FEMU_PS_PB_KIND_INT32 || kind == FEMU_PS_PB_KIND_INT64 || kind == FEMU_PS_PB_KIND_BOOL ||
-         kind == FEMU_PS_PB_KIND_ENUM;
 }
 
 static bool dec_repeated(dec_t *d, const femu_ps_pb_field_t *field, femu_ps_pb_slot_t *slot, uint8_t wire,
@@ -652,11 +686,6 @@ static void put_key(femu_ps_buf_t *out, uint32_t number, uint8_t wire) {
   put_varint(out, ((uint64_t)number << 3U) | wire);
 }
 
-static uint8_t kind_wire(uint8_t kind) {
-  if (kind == FEMU_PS_PB_KIND_DOUBLE) return WT_64;
-  return kind_is_varint(kind) ? WT_VARINT : WT_LEN;
-}
-
 static void put_message(femu_ps_buf_t *out, const femu_ps_pb_msg_t *msg);
 
 static void put_value(femu_ps_buf_t *out, uint8_t kind, const femu_ps_pb_value_t *value) {
@@ -743,27 +772,11 @@ static const femu_ps_pb_field_t *field_of(const femu_ps_pb_msg_t *msg, uint32_t 
   return &msg->desc->fields[index];
 }
 
-static bool card_is_list(uint8_t card) {
-  return card == FEMU_PS_PB_CARD_REPEATED || card == FEMU_PS_PB_CARD_MAP;
-}
-
-static bool kind_is_bytes(uint8_t kind) {
-  return kind == FEMU_PS_PB_KIND_STRING || kind == FEMU_PS_PB_KIND_BYTES;
-}
-
-static bool kind_is_number(uint8_t kind) {
-  return kind_is_varint(kind) || kind == FEMU_PS_PB_KIND_DOUBLE;
-}
-
 /* The slot of a non-list field of the wanted family, or NULL. */
 static femu_ps_pb_slot_t *single_slot(const femu_ps_pb_msg_t *msg, uint32_t index, bool (*family)(uint8_t)) {
   const femu_ps_pb_field_t *field = field_of(msg, index);
   if (field == NULL || card_is_list(field->card) || !family(field->kind)) return NULL;
   return &msg->slots[index];
-}
-
-static bool kind_is_message(uint8_t kind) {
-  return kind == FEMU_PS_PB_KIND_MESSAGE;
 }
 
 static femu_ps_pb_slot_t *list_slot(const femu_ps_pb_msg_t *msg, uint32_t index, uint8_t card,

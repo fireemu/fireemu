@@ -1,4 +1,5 @@
 #include "femu_pwhash.h"
+#include "femu_pwhash_scan.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -55,14 +56,6 @@ static void pw_put_be32(uint8_t *p, uint32_t v) {
   p[1] = (uint8_t)(v >> 16);
   p[2] = (uint8_t)(v >> 8);
   p[3] = (uint8_t)v;
-}
-
-static uint64_t pw_rotr64(uint64_t x, unsigned n) {
-  return (x >> n) | (x << (64U - n));
-}
-
-static uint32_t pw_rotl32(uint32_t x, unsigned n) {
-  return (x << n) | (x >> (32U - n));
 }
 
 /* `a || b` in fresh memory (`*out_len` bytes, at least 1 allocated); NULL when it cannot be allocated. */
@@ -925,16 +918,6 @@ bool femu_pwhash_bcrypt_verify(femu_slice_t password, femu_slice_t hash) {
 }
 
 /* --- Base64 as proto3 JSON Reads `bytes` --- */
-
-/* The value of one character of either alphabet, or 64. */
-static uint32_t pw_base64_value(uint8_t c) {
-  if (c >= 'A' && c <= 'Z') return (uint32_t)(c - 'A');
-  if (c >= 'a' && c <= 'z') return 26U + (uint32_t)(c - 'a');
-  if (c >= '0' && c <= '9') return 52U + (uint32_t)(c - '0');
-  if (c == '+' || c == '-') return 62U;
-  if (c == '/' || c == '_') return 63U;
-  return 64U;
-}
 
 bool femu_pwhash_base64_valid(femu_slice_t text) {
   size_t len = text.len;

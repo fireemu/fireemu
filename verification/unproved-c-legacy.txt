@@ -26,13 +26,8 @@ native/base/femu_unicode.h	fu_break
 native/base/femu_unicode.h	fu_cased
 native/base/femu_unicode.h	fu_compose
 native/base/femu_unicode.h	fu_encode
-native/base/femu_unicode.h	fu_group
-native/base/femu_unicode.h	fu_ignore
-native/base/femu_unicode.h	fu_letter
-native/base/femu_unicode.h	fu_line
 native/base/femu_unicode.h	fu_lookup
 native/base/femu_unicode.h	fu_map
-native/base/femu_unicode.h	fu_mid
 native/base/femu_unicode.h	fu_next
 native/base/femu_unicode.h	fu_normalize
 native/base/femu_unicode.h	fu_prop
@@ -164,7 +159,6 @@ native/codec/femu_order_key.c	femu_pb_decode_firestore_value
 native/codec/femu_order_key.c	femu_pb_decode_firestore_value_ex
 native/codec/femu_order_key.c	femu_pb_decode_raw_value
 native/codec/femu_order_key.c	femu_pipeline_order_key
-native/codec/femu_order_key.c	map_wire_status
 native/codec/femu_order_key.c	max_key_budget
 native/codec/femu_order_key.c	measure_escaped_bytes_checked
 native/codec/femu_order_key.c	measure_reference_segments_checked
@@ -176,7 +170,6 @@ native/codec/femu_order_key.c	pb_merge_raw_value
 native/codec/femu_order_key.c	pb_merge_timestamp_wire
 native/codec/femu_order_key.c	pb_validate_function_or_stage_wire
 native/codec/femu_order_key.c	pb_validate_pipeline_wire
-native/codec/femu_order_key.c	raw_f64_is_nan
 native/codec/femu_order_key.c	raw_u64_to_f64
 native/codec/femu_order_key.c	read_le64
 native/codec/femu_order_key.h	femu_compare_order_keys
@@ -240,7 +233,6 @@ native/crypto/femu_crypto.c	femu_sha256_hw_block_count
 native/crypto/femu_crypto.c	femu_sha256_init
 native/crypto/femu_crypto.c	femu_sha256_update
 native/crypto/femu_crypto.c	md5_compress_block
-native/crypto/femu_crypto.c	md5_rotl32
 native/crypto/femu_crypto.c	rsa_emsa_pkcs1_sha256
 native/crypto/femu_crypto.c	rsa_generate
 native/crypto/femu_crypto.c	rsa_generate_prime
@@ -267,7 +259,6 @@ native/crypto/femu_crypto.c	secure_zero_mem
 native/crypto/femu_crypto.c	sha1_compress_block
 native/crypto/femu_crypto.c	sha1_final
 native/crypto/femu_crypto.c	sha1_init
-native/crypto/femu_crypto.c	sha1_rotl32
 native/crypto/femu_crypto.c	sha1_update
 native/crypto/femu_crypto.c	sha256_arm
 native/crypto/femu_crypto.h	femu_base64url_decode
@@ -294,7 +285,6 @@ native/crypto/femu_pwhash.c	pw_argon2_long_hash
 native/crypto/femu_pwhash.c	pw_argon2_next_addresses
 native/crypto/femu_pwhash.c	pw_argon2_round
 native/crypto/femu_pwhash.c	pw_argon2_spec
-native/crypto/femu_pwhash.c	pw_base64_value
 native/crypto/femu_pwhash.c	pw_bcrypt_base64_decode
 native/crypto/femu_pwhash.c	pw_bcrypt_raw
 native/crypto/femu_pwhash.c	pw_bcrypt_tokens
@@ -325,8 +315,6 @@ native/crypto/femu_pwhash.c	pw_put_be32
 native/crypto/femu_pwhash.c	pw_put_be64
 native/crypto/femu_pwhash.c	pw_put_le32
 native/crypto/femu_pwhash.c	pw_put_le64
-native/crypto/femu_pwhash.c	pw_rotl32
-native/crypto/femu_pwhash.c	pw_rotr64
 native/crypto/femu_pwhash.c	pw_salsa20_8
 native/crypto/femu_pwhash.c	pw_scrypt_blockmix
 native/crypto/femu_pwhash.c	pw_scrypt_romix
@@ -1722,12 +1710,10 @@ native/json/femu_json.c	jw_reserve
 native/json/femu_json.c	jw_write_escaped_str
 native/json/femu_json.c	jw_write_str
 native/json/femu_json.c	jw_write_val_rec
-native/json/femu_json.c	map_escape_status
 native/json/femu_json.c	parse_document
 native/json/femu_json.c	parse_number_value
 native/json/femu_json.c	parse_string_slice
 native/json/femu_json.c	parse_value_rec
-native/json/femu_json.c	scan_json_plain_run
 native/json/femu_json.h	femu_json_parse
 native/json/femu_json_esf.c	esf_buf_finish_arena
 native/json/femu_json_esf.c	esf_buf_free
@@ -1747,7 +1733,6 @@ native/json/femu_json_esf.c	fs_js_fail_depth
 native/json/femu_json_esf.c	fs_js_fail_pos
 native/json/femu_json_esf.c	fs_js_finish_array
 native/json/femu_json_esf.c	fs_js_hex4
-native/json/femu_json_esf.c	fs_js_is_alnum
 native/json/femu_json_esf.c	fs_js_next_token
 native/json/femu_json_esf.c	fs_js_number
 native/json/femu_json_esf.c	fs_js_object
@@ -2204,7 +2189,6 @@ native/pubsub/femu_ps_pb_resource.c	slice_is
 native/pubsub/femu_ps_pb_resource.c	text
 native/pubsub/femu_ps_pb_resource.c	unsupported_subscription_field
 native/pubsub/femu_ps_pb_resource.c	unsupported_topic_field
-native/pubsub/femu_ps_pb_wire.c	card_is_list
 native/pubsub/femu_ps_pb_wire.c	dec_bytes
 native/pubsub/femu_ps_pb_wire.c	dec_check_wire
 native/pubsub/femu_ps_pb_wire.c	dec_fail
@@ -2255,11 +2239,6 @@ native/pubsub/femu_ps_pb_wire.c	femu_ps_pb_sub
 native/pubsub/femu_ps_pb_wire.c	field_len
 native/pubsub/femu_ps_pb_wire.c	field_of
 native/pubsub/femu_ps_pb_wire.c	key_len
-native/pubsub/femu_ps_pb_wire.c	kind_is_bytes
-native/pubsub/femu_ps_pb_wire.c	kind_is_message
-native/pubsub/femu_ps_pb_wire.c	kind_is_number
-native/pubsub/femu_ps_pb_wire.c	kind_is_varint
-native/pubsub/femu_ps_pb_wire.c	kind_wire
 native/pubsub/femu_ps_pb_wire.c	list_slot
 native/pubsub/femu_ps_pb_wire.c	map_normalize
 native/pubsub/femu_ps_pb_wire.c	map_value_is_default
@@ -2858,7 +2837,6 @@ native/re2/femu_re2.c	filter_row
 native/re2/femu_re2.c	finalize_class
 native/re2/femu_re2.c	free_heap_scratch
 native/re2/femu_re2.c	inst_consumes_cp
-native/re2/femu_re2.c	is_ascii_punct_cp
 native/re2/femu_re2.c	is_full_match_with_scratch_mode
 native/re2/femu_re2.c	is_unicode_alpha
 native/re2/femu_re2.c	is_unicode_control
@@ -2886,7 +2864,6 @@ native/re2/femu_re2.c	posix_contains_ascii
 native/re2/femu_re2.c	posix_contains_folded
 native/re2/femu_re2.c	re2_cause
 native/re2/femu_re2.c	re2_encode_elem
-native/re2/femu_re2.c	re2_is_pair
 native/re2/femu_re2.c	re2_lone_unit_at
 native/re2/femu_re2.c	re2_split_match_end_at
 native/re2/femu_re2.c	re2_step_elem
@@ -2974,7 +2951,6 @@ native/rtdb/femu_rtdb_json.c	femu_rtdb_text_append
 native/rtdb/femu_rtdb_json.c	femu_rtdb_text_free
 native/rtdb/femu_rtdb_json.c	find_entry
 native/rtdb/femu_rtdb_json.c	hex4
-native/rtdb/femu_rtdb_json.c	hex_value
 native/rtdb/femu_rtdb_json.c	in_authvar
 native/rtdb/femu_rtdb_json.c	indexed
 native/rtdb/femu_rtdb_json.c	integer_value
@@ -7342,7 +7318,6 @@ native/ui/femu_ui_assets.c	femu_ui_render_index
 native/ui/femu_ui_assets.c	put
 native/wire/femu_grpc_diag.c	femu_grpc_diagnose
 native/wire/femu_grpc_diag.c	femu_grpc_render
-native/wire/femu_wire.c	ascii_tolower
 native/wire/femu_wire.c	authority_is_loopback_strict
 native/wire/femu_wire.c	chunked_line_end
 native/wire/femu_wire.c	chunked_walk
@@ -7380,11 +7355,7 @@ native/wire/femu_wire.c	format_response
 native/wire/femu_wire.c	grpc_encode_message
 native/wire/femu_wire.c	grpc_encode_unary_response
 native/wire/femu_wire.c	h2_request_field
-native/wire/femu_wire.c	hex_digit_value
-native/wire/femu_wire.c	hex_val
-native/wire/femu_wire.c	host_hexdig
 native/wire/femu_wire.c	host_port_ok
-native/wire/femu_wire.c	host_reg_char
 native/wire/femu_wire.c	hpack_decode_block_impl
 native/wire/femu_wire.c	hpack_decode_string
 native/wire/femu_wire.c	hpack_dyn_evict_to
@@ -7398,13 +7369,10 @@ native/wire/femu_wire.c	http1_parameters_valid
 native/wire/femu_wire.c	http1_parse_content_length
 native/wire/femu_wire.c	http1_parse_request_impl
 native/wire/femu_wire.c	http1_quoted_string_end
-native/wire/femu_wire.c	http1_skip_ows
-native/wire/femu_wire.c	http1_token_end
 native/wire/femu_wire.c	http1_transfer_codings
 native/wire/femu_wire.c	is_ipv6_loopback_literal
 native/wire/femu_wire.c	is_strict_ipv4
 native/wire/femu_wire.c	is_strict_ipv6
-native/wire/femu_wire.c	is_tchar
 native/wire/femu_wire.c	origin_port_ok
 native/wire/femu_wire.c	parse_u64_strict
 native/wire/femu_wire.c	record_h2_header
