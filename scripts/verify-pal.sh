@@ -473,5 +473,11 @@ verify_kernel "femu_fs_number" "native/services/femu_fs_number.h" femu_fs_is_dig
 verify_kernel "femu_fs_pipeline_args" "native/services/femu_fs_pipeline_args.h" femu_fs_arity_problem femu_fs_two_digits femu_fs_gmt_offset
 verify_kernel "femu_fs_admin_text" "native/services/femu_fs_admin_text.h" femu_fs_trim_start femu_fs_trim_end femu_fs_last_segment_start
 verify_kernel "femu_fs_partition_token" "native/services/femu_fs_partition_token.h" femu_fs_partition_token
+# lane prove-pubsub-all: Pub/Sub protobuf values and REST text, CEL, TOML
+verify_kernel "femu_ps_pb_wire_values" "native/pubsub/femu_ps_pb_wire.c" pb_le64 pb_le64_put pb_varint_scalar pb_scalar_is_default pb_slot_room pb_fixed_len pb_key_value pb_spare pb_order pb_common_len
+verify_kernel "femu_ps_rest_text" "native/pubsub/femu_ps_rest_text.h" femu_ps_starts_with femu_ps_fraction_nanos
+verify_kernel "femu_toml_value" "native/toml/femu_toml_value.h" femu_toml_magnitude femu_toml_signed femu_toml_radix femu_toml_decimal_end femu_toml_float_mark femu_toml_bad_digit femu_toml_bad_separator femu_toml_digit_group femu_toml_simple_escape femu_toml_unicode_digits femu_toml_scalar_value femu_toml_utf8_put femu_toml_next_column femu_toml_line_col
+verify_kernel "femu_cel_text" "native/cel/femu_cel_text.h" femu_cel_trivia_at femu_cel_block_resume femu_cel_decimal_value femu_cel_hex_digits femu_cel_lone_unit_find femu_cel_split_pair_at femu_cel_split_pair_find femu_cel_cut_unit femu_cel_day_split femu_cel_document_path_count femu_cel_kleene4_of femu_cel_joins_high
+# lane prove-pubsub-all end
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

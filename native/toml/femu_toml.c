@@ -2,6 +2,7 @@
 #include "femu_toml_buffer.h"
 #include "femu_toml_scan.h"
 #include "femu_toml_lex.h"
+#include "femu_toml_value.h"
 #include "femu_json.h"
 #include <inttypes.h>
 #include <stdarg.h>
@@ -46,15 +47,9 @@ static bool toml_fail_at(toml_t *t, size_t at, const char *fmt, ...) {
   femu_toml_diag_t *d = t->diag;
   if (!d) return false;
   d->stage = t->stage;
-  d->line = d->column = 1U;
-  for (size_t i = 0U; i < at && i < t->len; i++) {
-    if (t->s[i] == '\n') {
-      d->line++;
-      d->column = 1U;
-    } else if ((t->s[i] & 0xc0U) != 0x80U) {
-      d->column++;
-    }
-  }
+  size_t column = 0U;
+  d->line = femu_toml_line_col(t->s, t->len, at, &column) + 1U;
+  d->column = column + 1U;
   if (!d->unexpected.present) d->unexpected = span(at, at);
   va_list ap;
   va_start(ap, fmt);
@@ -154,28 +149,10 @@ static bool toml_skip_blank(toml_t *t) {
   return true;
 }
 
+/* `cp` is a scalar value (femu_toml_scalar_value). */
 static void put_utf8(toml_buf_t *b, uint32_t cp) {
-  uint8_t u[4];
-  size_t n;
-  if (cp < 0x80U) {
-    u[0] = (uint8_t)cp;
-    n = 1U;
-  } else if (cp < 0x800U) {
-    u[0] = (uint8_t)(0xC0U | (cp >> 6));
-    u[1] = (uint8_t)(0x80U | (cp & 0x3FU));
-    n = 2U;
-  } else if (cp < 0x10000U) {
-    u[0] = (uint8_t)(0xE0U | (cp >> 12));
-    u[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-    u[2] = (uint8_t)(0x80U | (cp & 0x3FU));
-    n = 3U;
-  } else {
-    u[0] = (uint8_t)(0xF0U | (cp >> 18));
-    u[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
-    u[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-    u[3] = (uint8_t)(0x80U | (cp & 0x3FU));
-    n = 4U;
-  }
+  uint8_t u[4] = {0U, 0U, 0U, 0U};
+  size_t n = femu_toml_utf8_put(u, cp);
   tb_put(b, u, n);
 }
 
@@ -245,7 +222,7 @@ static bool toml_string(toml_t *t, femu_slice_t *out, bool value) {
       if (run >= 3U) break;
       continue;
     }
-    if ((ch < 0x20U && ch != '\t') || ch == 0x7FU) {
+    if (!femu_toml_comment_byte(ch)) {
       free(b.buf);
       if (multi && ch == '\r')
         return report(t, span(t->pos + 1U, t->pos + 1U), span(t->pos, t->pos + 1U), "carriage return must be followed by newline", EXPECT(LIT("\n")));
@@ -274,11 +251,9 @@ static bool toml_string(toml_t *t, femu_slice_t *out, bool value) {
         t->pos = slash;
       }
       int e = t->pos + 1U < end ? toml_peek(t, 1U) : -1;
-      static const char k_simple[] = "betnfr\"\\";
-      static const char k_value[] = "\b\033\t\n\f\r\"\\";
-      const char *hit = e > 0 ? strchr(k_simple, e) : NULL;
-      if (hit != NULL) {
-        char v = k_value[hit - k_simple];
+      int simple = femu_toml_simple_escape(e);
+      if (simple >= 0) {
+        char v = (char)simple;
         tb_put(&b, &v, 1U);
         t->pos += 2U;
         continue;
@@ -289,16 +264,12 @@ static bool toml_string(toml_t *t, femu_slice_t *out, bool value) {
         free(b.buf);
         return report(t, span(t->pos + 1U, t->pos + 1U), NO_CONTEXT, "missing escaped value", EXPECT(LIT("b"), LIT("e"), LIT("f"), LIT("n"), LIT("r"), LIT("\\"), LIT("\""), LIT("x"), LIT("u"), LIT("U")));
       }
-      for (size_t i = 0U; i < digits; i++) {
-        size_t at = t->pos + 2U + i;
-        int h = at < end ? hex_value(t->s[at]) : -1;
-        if (h < 0) {
-          free(b.buf);
-          return report(t, span(at, at), NO_CONTEXT, "too few unicode value digits", EXPECT(DESC("unicode hexadecimal value")));
-        }
-        cp = (cp << 4) | (uint32_t)h;
+      size_t stop = femu_toml_unicode_digits(t->s, t->pos + 2U, end, digits, &cp);
+      if (stop != t->pos + 2U + digits) {
+        free(b.buf);
+        return report(t, span(stop, stop), NO_CONTEXT, "too few unicode value digits", EXPECT(DESC("unicode hexadecimal value")));
       }
-      if (cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+      if (!femu_toml_scalar_value(cp)) {
         free(b.buf);
         return report(t, span(t->pos + 2U, t->pos + 2U), NO_CONTEXT, "invalid value", EXPECT(DESC("unicode hexadecimal value")));
       }
@@ -566,32 +537,28 @@ static bool toml_wide_integer(toml_t *t, toml_node_t *out, size_t at, size_t fir
 static bool toml_integer(toml_t *t, toml_node_t *out, size_t at, size_t first, uint32_t radix, bool negative) {
   out->value_kind = TOML_V_INTEGER;
   uint64_t n = 0;
-  for (size_t i = first; i < t->pos; ++i) {
-    if (t->s[i] == '_') continue;
-    if (!femu_toml_append(n, radix, femu_toml_digit(t->s[i]), &n)) return toml_wide_integer(t, out, at, first, radix, negative);
-  }
-  if (negative && n > (uint64_t)INT64_MAX + 1U) return toml_wide_integer(t, out, at, first, radix, true);
-  if (!negative && n > INT64_MAX && !out->conversion_error) {
+  if (!femu_toml_magnitude(t->s, first, t->pos, radix, &n)) return toml_wide_integer(t, out, at, first, radix, negative);
+  int64_t value = 0;
+  uint8_t fit = femu_toml_signed(negative, n, &value);
+  if (fit == 1U) return toml_wide_integer(t, out, at, first, radix, true);
+  if (fit == 2U && !out->conversion_error) {
     if (!toml_defer_conversion(t, out, at, "u64 value was too large")) return false;
     out->conversion_error->integer_suffix = "";
     snprintf(out->conversion_error->integer, sizeof(out->conversion_error->integer), "%" PRIu64, n);
   } else {
-    out->as.integer = negative && n ? -(int64_t)(n - 1U) - 1 : (int64_t)n;
+    out->as.integer = fit == 0U ? value : (int64_t)n;
   }
   return true;
 }
 
 /* Validate all float groups before checking separators, as in ensure_float. */
 static bool toml_float_digits(toml_t *t, size_t *cursor, const char *part, bool mantissa) {
-  size_t first = *cursor, digits = 0U;
-  while (*cursor < t->pos) {
-    uint8_t c = t->s[*cursor];
-    if (femu_toml_digit(c) < 10U) digits++;
-    else if (c != '_') break;
-    (*cursor)++;
-  }
-  if (digits == 0U) return report(t, span(first, first), NO_CONTEXT, part, EXPECT(DESC("digits")));
-  if (mantissa && digits > 1U && t->s[first] == '0')
+  size_t first = *cursor;
+  size_t one = t->pos;
+  size_t two = t->pos;
+  *cursor = femu_toml_digit_group(t->s, first, t->pos, &one, &two);
+  if (one == t->pos) return report(t, span(first, first), NO_CONTEXT, part, EXPECT(DESC("digits")));
+  if (mantissa && two != t->pos && t->s[first] == '0')
     return report(t, span(first, first + 1U), NO_CONTEXT, "unexpected leading zero", NOTHING);
   return true;
 }
@@ -608,10 +575,8 @@ static bool toml_float(toml_t *t, toml_node_t *out, size_t at, size_t i) {
     if (!toml_float_digits(t, &i, "invalid exponent", false)) return false;
   }
   if (i != t->pos) return report(t, span(i, t->pos), NO_CONTEXT, "invalid float", NOTHING);
-  for (size_t k = at; k < t->pos; k++) {
-    if (t->s[k] == '_' && (k == at || k + 1U == t->pos || femu_toml_digit(t->s[k - 1U]) >= 10U ||
-                           femu_toml_digit(t->s[k + 1U]) >= 10U)) return toml_separator_error(t, k);
-  }
+  size_t separator = femu_toml_bad_separator(t->s, at, at, t->pos, 10U);
+  if (separator < t->pos) return toml_separator_error(t, separator);
   char *token = femu_arena_alloc(t->arena, t->pos - at + 1U);
   if (!token) return toml_oom(t, at);
   size_t length = 0;
@@ -646,26 +611,17 @@ static bool toml_number(toml_t *t, toml_node_t *out, size_t at) {
   if (s[first] == 'i' || s[first] == 'I') return report(t, span(first, t->pos), NO_CONTEXT, "invalid float", EXPECT(LIT("inf")));
   if (s[first] == 'n' || s[first] == 'N') return report(t, span(first, t->pos), NO_CONTEXT, "invalid float", EXPECT(LIT("nan")));
   if (s[first] == '.') return report(t, span(at, at), NO_CONTEXT, "invalid mantissa", EXPECT(DESC("digits")));
-  uint32_t radix = 10U;
-  if (s[first] == '0' && end - first >= 2U) {
+  uint32_t radix = femu_toml_radix(s, first, end);
+  if (radix != 10U) {
     uint8_t next = s[first + 1U];
-    switch (next) {
-      case 'X': case 'x': radix = 16U; break;
-      case 'O': case 'o': radix = 8U; break;
-      case 'B': case 'b': radix = 2U; break;
-      default: break;
-    }
-    if (radix != 10U) {
-      if (first != at) return report(t, span(at, at + 1U), NO_CONTEXT, "integers with a radix cannot be signed", NOTHING);
-      if (next < 'a') return report(t, span(at, at + 2U), NO_CONTEXT, "radix must be lowercase", EXPECT(LIT(next == 'X' ? "0x" : next == 'B' ? "0b" : "0o")));
-      first += 2U;
-    }
+    if (first != at) return report(t, span(at, at + 1U), NO_CONTEXT, "integers with a radix cannot be signed", NOTHING);
+    if (next < 'a') return report(t, span(at, at + 2U), NO_CONTEXT, "radix must be lowercase", EXPECT(LIT(next == 'X' ? "0x" : next == 'B' ? "0b" : "0o")));
+    first += 2U;
   }
   if (radix == 10U) {
-    size_t rest = first;
-    while (rest < end && femu_toml_digit(s[rest]) < 10U) rest++;
+    size_t rest = femu_toml_decimal_end(s, first, end);
     if (rest == first && s[first] != '_') return toml_invalid_scalar(t, at, end);
-    if (memchr(s + rest, '.', end - rest) || memchr(s + rest, 'e', end - rest) || memchr(s + rest, 'E', end - rest))
+    if (femu_toml_float_mark(s, rest, end) < end)
       return toml_float(t, out, at, first);
     if (rest < end && s[rest] != '_') return toml_invalid_scalar(t, at, end);
     if (s[first] == '0' && end - first > 1U) return report(t, span(first, first + 1U), NO_CONTEXT, "unexpected leading zero", NOTHING);
@@ -674,15 +630,11 @@ static bool toml_number(toml_t *t, toml_node_t *out, size_t at) {
   if (i == end && first != end) return toml_integer(t, out, at, first, radix, negative);
   if (radix != 10U && i < end) {
     if (i == first && (s[i] == '+' || s[i] == '-')) return report(t, span(i, i + 1U), NO_CONTEXT, "unexpected sign", NOTHING);
-    for (size_t k = i; k < end; ++k) {
-      if (s[k] != '_' && femu_toml_digit(s[k]) >= radix)
-        return toml_fail_at(t, k, "invalid %s number", radix == 2U ? "binary" : radix == 8U ? "octal" : "hexadecimal");
-    }
+    size_t k = femu_toml_bad_digit(s, i, end, radix);
+    if (k < end) return toml_fail_at(t, k, "invalid %s number", radix == 2U ? "binary" : radix == 8U ? "octal" : "hexadecimal");
   }
-  for (size_t k = i; k < end; ++k) {
-    if (s[k] == '_' && (k == first || k + 1U == end || femu_toml_digit(s[k - 1U]) >= 16U ||
-                         femu_toml_digit(s[k + 1U]) >= 16U)) return toml_separator_error(t, k);
-  }
+  size_t separator = femu_toml_bad_separator(s, first, i, end, 16U);
+  if (separator < end) return toml_separator_error(t, separator);
   out->value_kind = TOML_V_INTEGER;
   return toml_defer_conversion(t, out, at, "integer number overflowed");
 }

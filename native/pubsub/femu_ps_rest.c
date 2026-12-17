@@ -15,6 +15,7 @@
 #include "femu_ps_pb_resource.h"
 #include "femu_ps_rest_json.h"
 #include "femu_ps_rest_scan.h"
+#include "femu_ps_rest_text.h"
 #include "femu_config_scan.h"
 #include "generated/femu_ps_pb_schema.h"
 #include "pal.h"
@@ -365,10 +366,7 @@ static bool parse_duration(rest_ctx_t *c, jval_t *v, femu_ps_duration_t *out) {
       return fail_invalid(c, dot > 38U ? "duration seconds are out of range" : "duration is out of range");
     }
   }
-  int32_t nanos = 0;
-  for (size_t i = 0U; i < 9U; i++) {
-    nanos = nanos * 10 + (i < frac_len ? raw.ptr[dot + 1U + i] - '0' : 0);
-  }
+  int32_t nanos = femu_ps_fraction_nanos(raw.ptr, dot + 1U, frac_len);
   out->seconds = (int64_t)seconds;
   out->nanos = nanos;
   return true;
@@ -1903,21 +1901,22 @@ static bool dispatch_snapshot(rest_ctx_t *c, femu_slice_t method, const femu_sli
 
 static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu_slice_t query, jval_t *body,
                      femu_slice_t raw) {
-  if (path.len < 4U || memcmp(path.ptr, "/v1/", 4U) != 0) {
+  if (!femu_ps_starts_with(path.ptr, path.len, (const uint8_t *)"/v1/", 4U)) {
     return fail_not_found(c, "Pub/Sub REST paths must start with /v1/");
   }
   femu_slice_t parts[MAX_PARTS];
   size_t n = 0U;
   size_t start = 4U;
   bool too_many = false;
-  for (size_t i = 4U; i <= path.len; i++) {
-    if (i < path.len && path.ptr[i] != '/') continue;
+  for (;;) {
+    size_t end = femu_ps_byte_end(path.ptr, path.len, start, '/');
     if (n < MAX_PARTS) {
-      parts[n++] = femu_slice_from_bytes(path.ptr + start, i - start);
+      parts[n++] = femu_slice_from_bytes(path.ptr + start, end - start);
     } else {
       too_many = true;
     }
-    start = i + 1U;
+    if (end == path.len) break;
+    start = end + 1U;
   }
   if (n < 3U || !cstr_eq(parts[0], "projects") || parts[1].len == 0U) {
     return fail_not_found(c, "invalid Pub/Sub REST resource path");
@@ -1926,15 +1925,14 @@ static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu
   bool subscriptions = cstr_eq(parts[2], "subscriptions");
   if (n == 4U && !too_many && (topics || subscriptions)) {
     femu_slice_t leaf = parts[3];
-    for (size_t i = 0U; i < leaf.len; i++) {
-      if (leaf.ptr[i] != ':') continue;
+    size_t i = femu_ps_byte_end(leaf.ptr, leaf.len, 0U, ':');
+    if (i < leaf.len) {
       femu_slice_t operation = femu_slice_from_bytes(leaf.ptr + i + 1U, leaf.len - i - 1U);
       if (cstr_eq(operation, "getIamPolicy") || cstr_eq(operation, "setIamPolicy")) {
         femu_slice_t resource;
         if (!resource_name(c, topics, parts[1], femu_slice_from_bytes(leaf.ptr, i), &resource)) return false;
         return resource_policy(c, method, operation, resource, query, body);
       }
-      break;
     }
   }
   /* Rust's split keeps every segment; past MAX_PARTS the count only needs to exceed every route's. */
@@ -1989,20 +1987,16 @@ femu_ps_auth_t femu_ps_authenticate(const femu_ps_service_t *svc, const femu_sli
 /* `recorded_auth_method`: the topic routes production names in its `ErrorInfo`. */
 static const char *recorded_auth_method(femu_slice_t method, femu_slice_t path) {
   static const char k_prefix[] = "/v1/projects/";
-  if (path.len < sizeof(k_prefix) - 1U || memcmp(path.ptr, k_prefix, sizeof(k_prefix) - 1U) != 0) return NULL;
+  if (!femu_ps_starts_with(path.ptr, path.len, (const uint8_t *)k_prefix, sizeof(k_prefix) - 1U)) return NULL;
   femu_slice_t rest = femu_slice_from_bytes(path.ptr + sizeof(k_prefix) - 1U, path.len - (sizeof(k_prefix) - 1U));
-  size_t slash = 0U;
-  while (slash < rest.len && rest.ptr[slash] != '/') slash++;
+  size_t slash = femu_ps_byte_end(rest.ptr, rest.len, 0U, '/');
   if (slash == 0U || slash >= rest.len) return NULL;
   femu_slice_t resource = femu_slice_from_bytes(rest.ptr + slash + 1U, rest.len - slash - 1U);
-  if (resource.len < 7U || memcmp(resource.ptr, "topics/", 7U) != 0) return NULL;
+  if (!femu_ps_starts_with(resource.ptr, resource.len, (const uint8_t *)"topics/", 7U)) return NULL;
   femu_slice_t leaf = femu_slice_from_bytes(resource.ptr + 7U, resource.len - 7U);
   if (leaf.len == 0U) return NULL;
-  size_t colon = leaf.len;
-  for (size_t i = 0U; i < leaf.len; i++) {
-    if (leaf.ptr[i] == '/') return NULL;
-    if (leaf.ptr[i] == ':' && colon == leaf.len) colon = i;
-  }
+  if (femu_ps_byte_end(leaf.ptr, leaf.len, 0U, '/') != leaf.len) return NULL;
+  size_t colon = femu_ps_byte_end(leaf.ptr, leaf.len, 0U, ':');
   if (colon == leaf.len) {
     if (cstr_eq(method, "GET")) return "GetTopic";
     if (cstr_eq(method, "PUT")) return "CreateTopic";

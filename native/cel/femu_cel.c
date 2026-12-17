@@ -37,6 +37,7 @@ uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
 #include "FemuCelSpec.h"
 #include "femu_crypto.h"
 #include "femu_cel_lex.h"
+#include "femu_cel_text.h"
 
 /* --- Namespace IDs --- */
 enum {
@@ -435,20 +436,20 @@ static femu_slice_t arena_dup_slice(femu_arena_t *arena, const uint8_t *ptr, siz
 
 static bool skip_trivia(cel_parser_t *p) {
   while (p->pos < p->len) {
-    uint8_t b = p->src[p->pos];
-    if (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+    uint8_t trivia = femu_cel_trivia_at(p->src, p->len, p->pos);
+    if (trivia == 1U) {
       p->pos++;
       continue;
     }
-    if (b == '/' && p->pos + 1U < p->len && p->src[p->pos + 1U] == '/') {
+    if (trivia == 2U) {
       p->pos = femu_cel_line_end(p->src, p->len, p->pos + 2U);
       continue;
     }
-    if (b == '/' && p->pos + 1U < p->len && p->src[p->pos + 1U] == '*') {
+    if (trivia == 3U) {
       size_t start = p->pos;
       size_t close = femu_cel_block_end(p->src, p->len, p->pos + 2U);
       bool closed = close < p->len;
-      p->pos = closed ? close + 2U : (p->len > start + 2U ? p->len - 1U : start + 2U);
+      p->pos = femu_cel_block_resume(close, p->len, start);
       if (!closed) {
         if (p->report) report_text(p->report, "%.*s", femu_slice_from_cstr("unterminated block comment"));
         return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
@@ -465,7 +466,7 @@ static bool skip_trivia(cel_parser_t *p) {
  * (matching `fireemu_core_rules::value::string_from_pieces`). */
 static void append_wtf8_cp(uint8_t *buf, size_t *blen_io, uint32_t cp) {
   size_t blen = *blen_io;
-  if (cp >= 0xDC00U && cp <= 0xDFFFU && femu_cel_ends_with_high_unit(buf, blen)) {
+  if (femu_cel_joins_high(buf, blen, cp)) {
     uint32_t hi = femu_cel_lone_unit_value(buf, blen - 3U);
     uint32_t pair_cp = femu_cel_surrogate_pair(hi, cp);
     blen -= 3U;
@@ -513,15 +514,13 @@ static bool lex_string(cel_parser_t *p, uint8_t quote, cel_tok_t *out) {
       if (simple >= 0) buf[blen++] = (uint8_t)simple;
       else if (width != 0U) {
         uint32_t cp = 0U;
-        for (uint32_t k = 0U; k < width; k++) {
-          uint32_t hv = 0U;
-          if (p->pos >= p->len || !femu_cel_hex_val(p->src[p->pos], &hv)) {
-            free(buf);
-            return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
-          }
-          p->pos++;
-          cp = femu_cel_hex_step(cp, hv);
+        size_t stop = femu_cel_hex_digits(p->src, p->pos, p->len, width, &cp);
+        if (stop != p->pos + width) {
+          p->pos = stop;
+          free(buf);
+          return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
         }
+        p->pos = stop;
         /* Both profiles preserve lone surrogates as UTF-16 units in WTF-8 (`ED A0..BF 80..BF`) and pair
          * adjacent high+low surrogates into one supplementary scalar (`parse.rs:667-714`). */
         if (cp > 0x10FFFFU) {
@@ -599,11 +598,7 @@ static bool next_token(cel_parser_t *p, cel_tok_t *out) {
     } else {
       uint64_t acc = 0ULL;
       /* At most `-(i64::MIN)` (femu_cel_int_step). */
-      for (size_t i = start; i < end; i++) {
-        if (!femu_cel_int_step(acc, (uint64_t)(p->src[i] - '0'), &acc)) {
-          return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
-        }
-      }
+      if (!femu_cel_decimal_value(p->src, start, end, &acc)) return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
       out->kind = TOK_INT_U64;
       out->u64_v = acc;
       return true;
@@ -782,17 +777,7 @@ static bool parse_path_segments(cel_parser_t *p,
 /* Normalize WTF-8 by pairing any adjacent high (`0xD800..0xDBFF`) + low (`0xDC00..0xDFFF`) surrogates
  * into a 4-byte UTF-8 character (`value.rs:350` `string_from_pieces`). Returns `false` on OOM. */
 static bool cel_normalize_wtf8(femu_slice_t s, femu_arena_t *arena, femu_slice_t *out) {
-  bool need = false;
-  for (size_t at = 0U; at + 6U <= s.len; at++) {
-    if (s.ptr[at] == 0xEDU && s.ptr[at + 1U] >= 0xA0U && s.ptr[at + 1U] <= 0xAFU &&
-        s.ptr[at + 2U] >= 0x80U && s.ptr[at + 2U] <= 0xBFU &&
-        s.ptr[at + 3U] == 0xEDU && s.ptr[at + 4U] >= 0xB0U && s.ptr[at + 4U] <= 0xBFU &&
-        s.ptr[at + 5U] >= 0x80U && s.ptr[at + 5U] <= 0xBFU) {
-      need = true;
-      break;
-    }
-  }
-  if (!need) {
+  if (femu_cel_split_pair_find(s.ptr, s.len) == s.len) {
     *out = s;
     return true;
   }
@@ -834,10 +819,7 @@ static bool cel_text_utf16_units(femu_slice_t s, size_t *out_units) {
 
 /* Whether `s` holds a lone surrogate unit (reference `RulesValue::IllFormed`). */
 static bool cel_text_has_lone_unit(femu_slice_t s) {
-  for (size_t at = 0U; at + 3U <= s.len; at++) {
-    if (femu_cel_lone_unit_at(s.ptr, s.len, at)) return true;
-  }
-  return false;
+  return femu_cel_lone_unit_find(s.ptr, s.len) < s.len;
 }
 
 static int32_t register_precompiled_regex(femu_cel_ruleset_t *rs, femu_slice_t pat) {
@@ -2557,9 +2539,9 @@ static femu_cel_val_t make_fragment_val(uint16_t unit) {
 }
 
 static uint8_t val_to_kleene4(const femu_cel_val_t *v) {
-  if (v->kind == FEMU_CEL_VAL_HARD_ERR) return 3U;
-  if (v->kind == FEMU_CEL_VAL_BOOL) return v->u.bool_v ? 1U : 0U;
-  return 2U; /* `SOFT_ERR` or non-boolean type error */
+  /* `SOFT_ERR` or a non-boolean type error is 2. */
+  bool boolean = v->kind == FEMU_CEL_VAL_BOOL;
+  return femu_cel_kleene4_of(v->kind == FEMU_CEL_VAL_HARD_ERR, boolean, boolean && v->u.bool_v);
 }
 
 static femu_cel_val_t kleene4_to_val(uint8_t k4) {
@@ -2782,14 +2764,7 @@ static femu_cel_val_t cel_utf16_slice_op(femu_slice_t s,
     if (next_u16 > want_lo) {
       if (uw == 2U && (cur_u16 < want_lo || next_u16 > want_hi)) {
         /* Cutting a surrogate pair at either endpoint (`eval.rs:6433-6458`). */
-        uint32_t cp = ((uint32_t)(s.ptr[at] & 0x07U) << 18U) |
-                      ((uint32_t)(s.ptr[at + 1U] & 0x3FU) << 12U) |
-                      ((uint32_t)(s.ptr[at + 2U] & 0x3FU) << 6U) |
-                      (uint32_t)(s.ptr[at + 3U] & 0x3FU);
-        uint32_t v = cp - 0x10000U;
-        uint16_t half = (cur_u16 < want_lo)
-            ? (uint16_t)(0xDC00U + (v & 0x3FFU))
-            : (uint16_t)(0xD800U + (v >> 10U));
+        uint16_t half = femu_cel_cut_unit(s.ptr, at, cur_u16 < want_lo);
         cut_pair = true;
         cut_unit = half;
         out_len += femu_cel_utf8_put(out + out_len, (uint32_t)half);
@@ -2858,8 +2833,8 @@ static void split_timestamp_utc(femu_i128_t ns,
     q -= 1;
   }
   int64_t secs = (int64_t)q;
-  int64_t days = secs >= 0 ? (secs / 86400LL) : ((secs - 86399LL) / 86400LL);
-  int64_t sod = secs - days * 86400LL;
+  int64_t sod = 0;
+  int64_t days = femu_cel_day_split(secs, &sod);
   femu_civil_from_days(days, out_year, out_month, out_day);
   *out_hour = (uint32_t)(sod / 3600LL);
   *out_min = (uint32_t)((sod % 3600LL) / 60LL);
@@ -3101,7 +3076,7 @@ typedef struct {
 static bool cel_is_request_database_document(const femu_cel_eval_req_t *req, const femu_cel_val_t *path) {
   const femu_slice_t *segs = path->u.path_v.segs;
   size_t count = path->u.path_v.count;
-  if (count < 5U || (count - 3U) % 2U != 0U) return false;
+  if (!femu_cel_document_path_count(count)) return false;
   if (req->path_segs == NULL || req->path_seg_count < 2U) return false;
   return femu_slice_eq(segs[0], femu_slice_from_cstr("databases")) &&
          femu_slice_eq(segs[2], femu_slice_from_cstr("documents")) && femu_slice_eq(segs[1], req->path_segs[1]);
