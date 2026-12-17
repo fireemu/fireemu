@@ -8,6 +8,7 @@ pub mod base32;
 pub mod claims;
 pub mod config_members;
 pub mod federation;
+pub mod gson_lenient;
 pub mod jwt;
 pub mod mfa;
 pub mod mfa_config;

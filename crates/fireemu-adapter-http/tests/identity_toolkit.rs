@@ -18172,9 +18172,18 @@ fn malformed_admin_custom_attributes_diagnostics_are_bounded_and_do_not_echo_inp
     let control_message = diagnostic(control_character);
     assert_eq!(
         control_message,
-        "INVALID_CLAIMS : customAttributes must be a JSON object"
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 7 path $.not\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
     );
+    assert!(!control_message.contains('\0'));
     assert!(!control_message.contains(control_character));
+
+    let escaped_ctrl_key = "{\"a\\u0001\" 1}";
+    let escaped_ctrl_msg = diagnostic(escaped_ctrl_key);
+    assert_eq!(
+        escaped_ctrl_msg,
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 13 path $.a\\u0001\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+    );
+    assert!(!escaped_ctrl_msg.contains('\x01'));
 }
 
 /// Production keeps a hash imported without `hashAlgorithm`, or with a three-byte Argon2
@@ -25088,11 +25097,8 @@ fn custom_attributes_gson_acceptance_and_diagnostics_match_production() {
         )
     };
 
-    // Lenient unquoted object keys accepted and readable back as valid JSON.
-    for (valid, expected_json) in [
-        ("{x:1}", json!({"x": 1})),
-        ("{x:1, y:\"ok\"}", json!({"x": 1, "y": "ok"})),
-    ] {
+    // Lenient unquoted object keys are accepted and stored verbatim as sent (2026-12-17 recording).
+    for valid in ["{x:1}", "{x:1, y:\"ok\"}"] {
         let (st, body) = update(valid);
         assert_eq!(st, 200, "{valid}: {body}");
         let (lst, lookup) = admin(
@@ -25103,10 +25109,19 @@ fn custom_attributes_gson_acceptance_and_diagnostics_match_production() {
         );
         assert_eq!(lst, 200, "{lookup}");
         let stored = lookup["users"][0]["customAttributes"].as_str().unwrap();
-        let parsed: Value =
-            serde_json::from_str(stored).expect("lookup customAttributes must be valid JSON");
-        assert_eq!(parsed, expected_json);
+        assert_eq!(stored, valid);
     }
+    // The 1,000-byte cap applies to the raw input string, not a re-quoted form: `{x:"..."}` of
+    // 1,000 bytes succeeds (whereas quoting `x` would make it 1,002 bytes), and 1,001 bytes fails.
+    let raw_1000 = format!("{{x:\"{}\"}}", "a".repeat(1_000 - 6));
+    assert_eq!(raw_1000.len(), 1_000);
+    let (st, body) = update(&raw_1000);
+    assert_eq!(st, 200, "1000B lenient: {body}");
+    let raw_1001 = format!("{{x:\"{}\"}}", "a".repeat(1_001 - 6));
+    assert_eq!(raw_1001.len(), 1_001);
+    let (st, body) = update(&raw_1001);
+    assert_eq!(st, 400);
+    assert_eq!(body["error"]["message"], "CLAIMS_TOO_LARGE");
 
     // Empty string -> Not a JSON Object: null.
     let (st, body) = update("");
@@ -25331,11 +25346,11 @@ const BARE_WORD_CASES: &[(&str, &str)] = &[
     ),
     (
         ":foo",
-        "INVALID_CLAIMS : customAttributes must be a JSON object",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected value at line 1 column 1 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
     ),
     (
         "'foo'",
-        "INVALID_CLAIMS : customAttributes must be a JSON object",
+        "INVALID_CLAIMS : Not a JSON Object: \"foo\"",
     ),
     (
         "true foo",
@@ -25367,7 +25382,7 @@ const BARE_WORD_CASES: &[(&str, &str)] = &[
     ),
     (
         "foo\x01bar",
-        "INVALID_CLAIMS : customAttributes must be a JSON object",
+        "INVALID_CLAIMS : Not a JSON Object: \"foo\\u0001bar\"",
     ),
 ];
 
@@ -25426,6 +25441,7 @@ fn custom_attributes_bare_word_diagnostics_match_production_gson() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn custom_attributes_bare_word_pict_matrix() {
     let s = strict_state();
     let (created_status, _) = admin(
@@ -25483,9 +25499,35 @@ fn custom_attributes_bare_word_pict_matrix() {
             "pict row ({lead_ws}, {token_kind}, {trailing}, {ctrl})"
         );
         let msg = body["error"]["message"].as_str().unwrap();
-        if ctrl == "forbidden_ctrl" {
+        assert!(
+            !msg.contains('\x01'),
+            "raw control byte leaked for ({lead_ws}, {token_kind}, {trailing}, {ctrl}): {msg}"
+        );
+        if ctrl == "forbidden_ctrl" && trailing == "none" {
+            let escaped_tok = token.replace('"', "\\\"");
             assert_eq!(
-                msg, "INVALID_CLAIMS : customAttributes must be a JSON object",
+                msg,
+                format!("INVALID_CLAIMS : Not a JSON Object: \"{escaped_tok}\\u0001\""),
+                "pict row ({lead_ws}, {token_kind}, {trailing}, {ctrl})"
+            );
+        } else if token_kind == "null_upper" {
+            // Gson 2.11.0's JsonParser.parseReader skips the trailing-token check when the
+            // parsed element is JsonNull (`!element.isJsonNull()`), so `NULL ...` always yields
+            // `Not a JSON Object: null`.
+            assert_eq!(
+                msg, "INVALID_CLAIMS : Not a JSON Object: null",
+                "pict row ({lead_ws}, {token_kind}, {trailing}, {ctrl})"
+            );
+        } else if ctrl == "forbidden_ctrl" && trailing == "ws_only" {
+            let lead_lines = usize::from(lead_ws == "newline");
+            let lead_cols = if lead_ws == "spaces" { 2 } else { 0 };
+            let exp_col = lead_cols + token.len() + 2 + 2;
+            assert_eq!(
+                msg,
+                format!(
+                    "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line {} column {exp_col} path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+                    1 + lead_lines
+                ),
                 "pict row ({lead_ws}, {token_kind}, {trailing}, {ctrl})"
             );
         } else if matches!(trailing, "none" | "ws_only") {
@@ -25512,4 +25554,183 @@ fn custom_attributes_bare_word_pict_matrix() {
             );
         }
     }
+}
+
+/// Replay all 45 production recordings from `auth-custom-attrs-lenient-20261217` (2 rounds, 0 diffs)
+/// and verify verbatim storage on `accounts:lookup`, exact Gson 2.11.0 diagnostics, and import round-trip.
+#[test]
+fn custom_attributes_matches_all_45_production_lenient_recordings() {
+    const MALFORMED: &str = "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: ";
+    const SEE: &str =
+        "\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json";
+    let cases: &[(&str, &str, u16, Option<&str>)] = &[
+        ("strict-spaces", " { \"b\": 1.0,  \"a\" : 1e2 } ", 200, None),
+        ("strict-duplicate", "{\"a\":1,\"a\":2}", 200, None),
+        ("strict-escape", "{\"a\":\"\\u0041\\/\"}", 200, None),
+        ("key-bare", "{x:1}", 200, None),
+        ("key-single-quote", "{'a':1}", 200, None),
+        ("key-number", "{1:2}", 200, None),
+        ("key-dotted", "{a.b:1}", 200, None),
+        ("key-null", "{null:1}", 200, None),
+        ("key-two-words", "{a b:1}", 400, Some("Expected ':' at line 1 column 5 path $.a")),
+        ("key-duplicate-bare", "{a:1,a:2}", 200, None),
+        ("reserved-bare", "{sub:1}", 400, Some("FORBIDDEN_CLAIM : sub")),
+        ("reserved-single-quote", "{'sub':1}", 400, Some("FORBIDDEN_CLAIM : sub")),
+        ("value-word", "{\"a\":yes}", 200, None),
+        ("value-dots", "{\"a\":1.2.3}", 200, None),
+        ("value-upper-true", "{\"a\":TRUE}", 200, None),
+        ("value-upper-null", "{\"a\":Null}", 200, None),
+        ("value-digit-word", "{\"a\":1x}", 200, None),
+        ("value-minus", "{\"a\":-}", 200, None),
+        ("value-plus", "{\"a\":+1}", 200, None),
+        ("value-leading-zero", "{\"a\":01}", 200, None),
+        ("value-leading-dot", "{\"a\":.5}", 200, None),
+        ("value-trailing-dot", "{\"a\":1.}", 200, None),
+        ("value-overflow", "{\"a\":1e400}", 200, None),
+        ("value-nan", "{\"a\":NaN}", 200, None),
+        ("value-non-ascii", "{\"a\":あ}", 200, None),
+        ("value-two-words", "{\"a\":yes no}", 400, Some("Unterminated object at line 1 column 11 path $.a")),
+        ("value-single-quote", "{\"a\":'x\"y'}", 200, None),
+        ("value-raw-newline", "{\"a\":\"x\ny\"}", 200, None),
+        ("value-escaped-single", "{\"a\":\"\\'\"}", 200, None),
+        ("value-missing", "{\"a\":}", 400, Some("Expected value at line 1 column 6 path $.a")),
+        ("value-missing-comma", "{\"a\":,\"b\":1}", 400, Some("Unexpected value at line 1 column 7 path $.a")),
+        ("colon-equals", "{\"a\"=11}", 200, None),
+        ("colon-arrow", "{\"a\"=>12}", 200, None),
+        ("comma-semicolon", "{\"a\":1;\"b\":2}", 200, None),
+        ("comma-trailing", "{\"a\":1,}", 400, Some("Expected name at line 1 column 9 path $.a")),
+        ("comma-double", "{\"a\":1,,\"b\":2}", 400, Some("Expected name at line 1 column 8 path $.a")),
+        ("comma-only", "{,}", 400, Some("Expected name at line 1 column 2 path $.")),
+        ("comment-block", "/*c*/{\"a\":13}", 200, None),
+        ("comment-line", "{\"a\":14}//c", 400, Some("Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 10 path $")),
+        ("comment-hash", "{\"a\":15 #c\n}", 200, None),
+        ("prefix-xssi", ")]}'\n{\"a\":16}", 200, None),
+        ("array-trailing", "{\"a\":[1,]}", 200, None),
+        ("array-comma-only", "{\"a\":[,]}", 200, None),
+        ("array-semicolon", "{\"a\":[1;2]}", 200, None),
+        ("nested-bare", "{\"a\":{b:yes}}", 200, None),
+    ];
+
+    let s = strict_state();
+    let (created, _) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts"),
+        &json!({"localId": "lenient45", "email": "lenient45@example.com", "password": "password123"}),
+    );
+    assert_eq!(created, 200);
+
+    for &(label, input, expected_status, expected_err) in cases {
+        let (st, body) = admin(
+            &s,
+            "POST",
+            &format!("{ADMIN}/accounts:update"),
+            &json!({"localId": "lenient45", "customAttributes": input}),
+        );
+        assert_eq!(st, expected_status, "{label}: {body}");
+        if expected_status == 200 {
+            let (lst, lookup) = admin(
+                &s,
+                "POST",
+                &format!("{ADMIN}/accounts:lookup"),
+                &json!({"localId": ["lenient45"]}),
+            );
+            assert_eq!(lst, 200, "{label}: {lookup}");
+            assert_eq!(
+                lookup["users"][0]["customAttributes"].as_str(),
+                Some(input),
+                "{label}: stored text must be verbatim"
+            );
+            // Export/import round-trip via CustomClaims::parse_attributes must also accept it.
+            let imported = fireemu_core_auth::claims::CustomClaims::parse_attributes(input)
+                .unwrap_or_else(|e| panic!("{label}: parse_attributes failed: {e}"));
+            assert_eq!(
+                imported.attributes_text().as_deref(),
+                Some(input),
+                "{label}"
+            );
+        } else {
+            let msg = body["error"]["message"].as_str().unwrap();
+            let err = expected_err.unwrap();
+            let want = if err.starts_with("FORBIDDEN_CLAIM") {
+                err.to_owned()
+            } else {
+                format!("{MALFORMED}{err}{SEE}")
+            };
+            assert_eq!(msg, want, "{label}");
+        }
+    }
+}
+
+#[test]
+fn custom_attributes_deep_nesting_survives_id_token_and_session_cookie() {
+    let s = state();
+    let (st, signup) = post(
+        &s,
+        &format!("{V1}/accounts:signUp"),
+        &json!({"email": "deep@example.com", "password": "password123"}),
+    );
+    assert_eq!(st, 200, "{signup}");
+    let uid = signup["localId"].as_str().unwrap();
+
+    // 70 levels of array nesting (148 bytes, well under 1,000 bytes, exceeds default json::MAX_DEPTH=64).
+    let deep = format!("{{\"nested\":{}{}}}", "[".repeat(70), "]".repeat(70));
+    assert!(deep.len() < 1_000);
+    let (ust, ubody) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts:update"),
+        &json!({"localId": uid, "customAttributes": deep}),
+    );
+    assert_eq!(ust, 200, "{ubody}");
+
+    // Sign in again to get a fresh ID token containing the 70-level custom claim.
+    let (sst, sbody) = post(
+        &s,
+        &format!("{V1}/accounts:signInWithPassword"),
+        &json!({"email": "deep@example.com", "password": "password123", "returnSecureToken": true}),
+    );
+    assert_eq!(sst, 200, "{sbody}");
+    let id_token = sbody["idToken"].as_str().unwrap();
+
+    // Verify the emulator's own JWT decoder accepts the issued ID token when creating a session cookie.
+    let (cst, cbody) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}:createSessionCookie"),
+        &json!({"idToken": id_token, "validDuration": 3600}),
+    );
+    assert_eq!(cst, 200, "{cbody}");
+    assert!(cbody["sessionCookie"].as_str().is_some());
+}
+
+#[test]
+fn custom_attributes_input_lf_in_key_is_escaped_in_http_diagnostic() {
+    let s = state();
+    let (created, _) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts"),
+        &json!({"localId": "lfkey", "email": "lfkey@example.com"}),
+    );
+    assert_eq!(created, 200);
+
+    let (st, body) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts:update"),
+        &json!({"localId": "lfkey", "customAttributes": "{\"a\\nb\" 1}"}),
+    );
+    assert_eq!(st, 400, "{body}");
+    let msg = body["error"]["message"].as_str().unwrap();
+    // Only the fixed Gson "\nSee https://..." suffix may contain a raw LF.
+    let (head, tail) = msg
+        .split_once("\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#")
+        .expect("expected fixed Gson See suffix");
+    assert!(!head.contains('\n'), "input LF leaked into head: {msg:?}");
+    assert!(!tail.contains('\n'), "unexpected LF in tail: {msg:?}");
+    assert!(
+        head.contains("path $.a\\u000ab"),
+        "expected escaped LF in path: {msg:?}"
+    );
 }

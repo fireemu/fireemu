@@ -765,7 +765,10 @@ pub fn decode_token(
         .to_owned();
     let payload_json =
         String::from_utf8(base64url_decode(payload)?).map_err(|_| JwtError::Malformed)?;
-    let parsed = parse(&payload_json).map_err(|_| JwtError::Malformed)?;
+    // Custom attributes up to 1,000 bytes can nest ~500 levels deep in Gson 2.11.0; allow
+    // JWT payload verification to accept any token emitted with valid custom claims.
+    let parsed = fireemu_core_types::json::parse_with_max_depth(&payload_json, 512)
+        .map_err(|_| JwtError::Malformed)?;
     if !matches!(parsed, JsonValue::Object(_)) {
         return Err(JwtError::Malformed);
     }

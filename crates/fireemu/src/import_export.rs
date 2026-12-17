@@ -4176,7 +4176,6 @@ fn exported_account(
             )),
         });
     }
-    let claims = user.custom_claims.canonical_json();
     UserRecord {
         local_id: user.local_id.as_str().to_owned(),
         email: user.email.clone(),
@@ -4198,7 +4197,7 @@ fn exported_account(
         last_refresh_at: user
             .last_refresh_at
             .and_then(|t| LogicalInstant::to_rfc3339(t).ok()),
-        custom_attributes: (claims != "{}").then_some(claims),
+        custom_attributes: user.custom_claims.attributes_text(),
         tenant_id: tenant_id.map(str::to_owned),
         provider_user_info: providers,
         mfa_info,

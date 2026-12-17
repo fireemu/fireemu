@@ -266,14 +266,11 @@ impl CustomClaims {
     /// artifact that smuggled `sub` or `iss` into the claims would otherwise silently change
     /// what every ID token of that account says.
     pub fn parse_attributes(text: &str) -> Result<Self, CustomClaimsError> {
-        let parsed =
-            fireemu_core_types::json::parse(text).map_err(|_| CustomClaimsError::NotAnObject)?;
-        let fireemu_core_types::json::JsonValue::Object(members) = parsed else {
-            return Err(CustomClaimsError::NotAnObject);
-        };
+        let entries = crate::gson_lenient::parse_json_object(text)
+            .map_err(|_| CustomClaimsError::NotAnObject)?;
         let mut claims = Self::default();
-        for (name, value) in &members {
-            claims.insert(name, ClaimValue::from_json(value))?;
+        for (name, value) in entries {
+            claims.insert(&name, value)?;
         }
         claims.source = Some(text.to_owned());
         Ok(claims)
