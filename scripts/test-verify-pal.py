@@ -228,6 +228,27 @@ def exercise_plan(root):
     assert "no registered kernel proves" in scenario("stronger", stronger, callee, deps)
     # No kernel proves g any more: the caller cannot go on trusting it.
     assert "no registered kernel proves" in scenario("unregistered", caller, callee, deps, registered=False)
+    # The kernel proves g in FuncImpl_g.fst, which also opens the interface of g's own callee h (proved in the same
+    # kernel): still the same contract.
+    def opening_kernels(open_line, interface_h=None):
+        files = {"FuncImpl_g.fst": "module FuncImpl_g\n" + HEADER + open_line + "\n" + CONTRACT + "{\n  ()\n}",
+                 "FuncImpl_h.fst": "module FuncImpl_h\n" + contract("h", "True") + "{\n  ()\n}",
+                 "Func_h.fsti": interface_h or "module Func_h\n" + contract("h", "True"),
+                 "Spec.fst": "module Spec\nlet v = 1"}
+        rules = {"FuncImpl_g.fst": ["Func_h.fsti", "Spec.fst"], "FuncImpl_h.fst": [], "Func_h.fsti": []}
+        return [("caller", "a.c", ["f"], caller, {"FuncImpl_f.fst": ["Func_g.fsti"]}, deps),
+                ("callee", "b.c", ["g", "h"], files, rules, None)]
+    found = run_plan("opens-callee", opening_kernels("open Func_h"))
+    assert found is None, found
+    # Any other open still counts: the interfaces then differ.
+    assert "no registered kernel proves" in run_plan("opens-other", opening_kernels("open Spec"))
+    # An opened Func_h that declares more than func_h could change what a name in the contract means: it counts,
+    # whether the extra declaration follows the signature, precedes it, or is indented.
+    for name, extra in (("after", "\nlet x = 0"), ("indented", "\n  val x : int")):
+        loaded = "module Func_h\n" + contract("h", "True") + extra
+        assert "no registered kernel proves" in run_plan(f"opens-{name}", opening_kernels("open Func_h", loaded))
+    before = "module Func_h\nlet x = 0\n" + contract("h", "True")
+    assert "no registered kernel proves" in run_plan("opens-before", opening_kernels("open Func_h", before))
     # An `_include_pulse(Func_g, ...)` module is an implementation the caller does not prove.
     injected = dict(caller, **{"Func_g.fst": "module Func_g\nlet boom () : Lemma False = admit ()"})
     assert "does not prove" in scenario("injected", injected, callee, deps + ["Func_g.fst"])

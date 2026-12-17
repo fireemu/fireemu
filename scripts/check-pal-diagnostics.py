@@ -314,18 +314,46 @@ def generated_closure(directory, rules, start):
     return seen
 
 
-def interface_text(text, function):
-    """The interface of `func_<function>` as a module states it: no module line, no comments, the body cut off.
-    Returns the text and whether it says `divergent`."""
+def interface_text(text, function, bare=()):
+    """The interface of `func_<function>` as a module states it: no module line, no comments, the body cut off, and
+    no `open` of the modules in `bare` (see bare_interfaces). Returns the text and whether it says `divergent`."""
     code = lexed(text)[0]
     code = re.sub(r"^module [^\n]*\n", "", code, count=1)
     head = re.search(rf"^fn func_{re.escape(function)}\s*\(", code, re.MULTILINE)
     if head:
         body = re.compile(r"^\{\s*$", re.MULTILINE).search(code, head.end())
         code = code[:body.start()] if body else code
+    for module in bare:
+        code = re.sub(rf"^open {re.escape(module)}\s*$", "", code, flags=re.MULTILINE)
     divergent = bool(re.search(r"^divergent\s*$", code, re.MULTILINE))
     code = re.sub(r"^divergent\s*$", "", code, flags=re.MULTILINE)
     return re.sub(r"\s+", " ", code).strip(), divergent
+
+
+HEADER_LINE = re.compile(r"\s*(?:module [\w.]+(?: = [\w.]+)?|open [\w.]+|#lang-pulse|#(?:set|push)-options \"[^\"\n]*\"|"
+                         r"#pop-options)?\s*")
+DECLARES = re.compile(r"^\s*(?:[#\[]|(?:let|val|type|assume|include|instance|class|effect|new_effect|layered_effect|"
+                      r"exception|friend|fn|ghost|noextract|inline_for_extraction|irreducible|unfold|private|abstract|"
+                      r"open|module|and|rec)\b)", re.MULTILINE)
+
+
+def bare_interfaces(directory, text):
+    """The modules `text` opens that are a generated interface declaring one `fn func_<h>` and nothing else. A kernel
+    that proves a function from its own callees opens their interfaces; such a module brings only `func_<h>` into
+    scope, which a contract cannot name, so opening it does not change what the contract says. Every line before the
+    declaration must be a module line, an open, an abbreviation or an option, and nothing after its first line may
+    start another declaration; any other module opened is kept in the comparison."""
+    found = set()
+    for module in re.findall(r"^open (Func_\w+)\s*$", lexed(text)[0], re.MULTILINE):
+        path = directory / f"{module}.fsti"
+        if not path.is_file():
+            continue
+        code = lexed(path.read_text())[0]
+        head = re.search(rf"^(?:divergent\s+)?fn func_{re.escape(module[len('Func_'):])}\s*\(", code, re.MULTILINE)
+        if head and all(HEADER_LINE.fullmatch(line) for line in code[:head.start()].split("\n")) \
+                and not DECLARES.search(code, code.index("\n", head.start()) if "\n" in code[head.start():] else len(code)):
+            found.add(module)
+    return found
 
 
 def proved_interface(directory, function):
@@ -347,7 +375,8 @@ def vouching_kernel(kernels, caller, function):
     for the caller's interface, .fst and .fsti, must be one that F* loads for the kernel's proof, byte for byte."""
     name = f"Func_{function}.fsti"
     callee = caller["out"] / name
-    wanted, weaker = interface_text(callee.read_text(), function)
+    text = callee.read_text()
+    wanted, weaker = interface_text(text, function, bare_interfaces(caller["out"], text))
     modules = generated_closure(caller["out"], caller["rules"], name) - {name}
     for kernel in kernels:
         if function not in kernel["functions"] or kernel is caller:
@@ -355,7 +384,8 @@ def vouching_kernel(kernels, caller, function):
         proved = proved_interface(kernel["out"], function)
         if proved is None:
             continue
-        stated, divergent = interface_text(proved.read_text(), function)
+        text = proved.read_text()
+        stated, divergent = interface_text(text, function, bare_interfaces(kernel["out"], text))
         if stated != wanted or (divergent and not weaker):
             continue
         loaded = generated_closure(kernel["out"], kernel["rules"], proved.name)
