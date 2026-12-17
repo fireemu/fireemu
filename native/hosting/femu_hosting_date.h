@@ -8,7 +8,26 @@
 #include <xlocale.h>
 #endif
 
+#include "pal.h"
+
 #define HOSTING_IMF "%a, %d %b %Y %H:%M:%S GMT"
+
+/* The `tm_year` of a date read with format `format`: httpdate maps the two-digit year 69 of the RFC 850 form (format
+ * 1) to 2069, unlike POSIX %y. */
+static inline int hosting_http_year(size_t format, int year)
+  _ensures(return == ((format == 1 && year == 69) ? 169 : year))
+{
+  return (format == 1U && year == 69) ? 169 : year;
+}
+
+/* IMF-fixdate writes four digits: years 0 to 9999, that is `tm_year` -1900 to 8099. */
+static inline bool hosting_year_ok(int year)
+  _ensures(return == (year >= -1900 && year <= 8099))
+{
+  return year >= -1900 && year <= 8099;
+}
+
+#ifndef C2PULSE
 
 /* Keep LC_TIME local to this thread, including on systems without strptime_l. */
 static bool hosting_parse_date(const char *since, time_t *date) {
@@ -24,9 +43,9 @@ static bool hosting_parse_date(const char *since, time_t *date) {
     char *end = strptime(since, formats[i], &parsed);
     if (!end || end[strspn(end, space)]) continue;
     /* httpdate maps 69 to 2069, unlike POSIX %y. */
-    if (i == 1 && parsed.tm_year == 69) parsed.tm_year = 169;
+    parsed.tm_year = hosting_http_year(i, parsed.tm_year);
     /* IMF-fixdate uses four digits. Pre-epoch dates, including time_t -1, can be emitted as Last-Modified. */
-    if (parsed.tm_year < -1900 || parsed.tm_year > 8099) continue;
+    if (!hosting_year_ok(parsed.tm_year)) continue;
     char canonical[64];
     /* Darwin timegm rejects years before 1900. Shift by five complete Gregorian cycles, then undo the shift in seconds. */
     bool shift = parsed.tm_year < 0;
@@ -49,12 +68,13 @@ static bool hosting_parse_date(const char *since, time_t *date) {
 
 static bool hosting_format_date(time_t value, char out[64]) {
   struct tm tm;
-  if (!gmtime_r(&value, &tm) || tm.tm_year < -1900 || tm.tm_year > 8099) return false;
+  if (!gmtime_r(&value, &tm) || !hosting_year_ok(tm.tm_year)) return false;
   locale_t english = newlocale(LC_TIME_MASK, "C", (locale_t)0);
   if (!english) return false;
   size_t n = strftime_l(out, 64, HOSTING_IMF, &tm, english);
   freelocale(english);
   return n != 0;
 }
+#endif /* !C2PULSE */
 #undef HOSTING_IMF
 #endif

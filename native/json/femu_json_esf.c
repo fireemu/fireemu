@@ -1,5 +1,6 @@
 #include "femu_decimal_scan.h"
 #include "femu_json_esf.h"
+#include "femu_json_text_scan.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -88,20 +89,12 @@ static inline void esf_buf_free(esf_buf_t *b) {
 static inline bool esf_buf_put(esf_buf_t *b, const void *src, size_t n) {
   if (b->oom) return false;
   if (n == 0U) return true;
-  if (n > SIZE_MAX - b->len) {
+  size_t ncap = b->cap;
+  if (!femu_text_grown_capacity(b->len, b->cap, n, 256U, SIZE_MAX, &ncap)) {
     b->oom = true;
     return false;
   }
-  size_t need = b->len + n;
-  if (need > b->cap) {
-    size_t ncap = b->cap == 0U ? 256U : b->cap;
-    while (ncap < need) {
-      if (ncap > SIZE_MAX / 2U) {
-        ncap = need;
-        break;
-      }
-      ncap *= 2U;
-    }
+  if (b->len + n > b->cap) {
     uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
     if (nb == NULL) {
       b->oom = true;
@@ -180,6 +173,326 @@ static inline bool fs_js_is_alnum(uint8_t byte)
   return femu_json_esf_bare_letter(byte) || femu_json_esf_digit(byte);
 }
 
+/* --- Scans of the stream parser, proved against the specs below --- */
+
+_include_pulse(FemuEsfGrammar,
+  module S = FStar.Seq
+  let byte (s: S.seq FStar.UInt8.t) (i: nat) : int = if i < S.length s then FStar.UInt8.v (S.index s i) else 256
+  let digit (b: int) = b >= 48 && b <= 57
+  let nibble (b: int) : int = if b >= 48 && b <= 57 then b - 48 else if b >= 97 && b <= 102 then b - 87 else if b >= 65 && b <= 70 then b - 55 else 16
+  let hex4_ok (s: S.seq FStar.UInt8.t) (i: nat) = nibble (byte s i) < 16 && nibble (byte s (i + 1)) < 16 && nibble (byte s (i + 2)) < 16 && nibble (byte s (i + 3)) < 16
+  let hex4 (s: S.seq FStar.UInt8.t) (i: nat) : int = ((nibble (byte s i) * 16 + nibble (byte s (i + 1))) * 16 + nibble (byte s (i + 2))) * 16 + nibble (byte s (i + 3))
+  let rec digits_end (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) : Tot nat (decreases (if i < n then n - i else 0)) =
+    if i < n && digit (byte s i) then digits_end s n (i + 1) else i
+  let sign (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) : nat = if i < n && (byte s i = 43 || byte s i = 45) then i + 1 else i
+  let frac_end (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) : nat =
+    if i < n && byte s i = 46 then digits_end s n (i + 1) else i
+  (* Rust str::parse::<f64> on decimal text: sign, digits, an optional fraction, at least one digit, an optional
+     exponent with digits, and nothing after. *)
+  let rust_float (s: S.seq FStar.UInt8.t) (n: nat) =
+    let i0 = sign s n 0 in
+    let i1 = digits_end s n i0 in
+    let i2 = frac_end s n i1 in
+    let some = i1 > i0 || (i1 < n && byte s i1 = 46 && i2 > i1 + 1) in
+    if not some then 0 = 1
+    else if i2 < n && (byte s i2 = 101 || byte s i2 = 69) then
+      (let e0 = sign s n (i2 + 1) in let e1 = digits_end s n e0 in e1 > e0 && e1 = n)
+    else i2 = n
+  (* A backslash-u escape at `at`: its status (see fs_js_escape_decode), the bytes it takes and its scalar. *)
+  let escape (s: S.seq FStar.UInt8.t) (n: nat) (at: nat) : (nat & nat & int) =
+    if n < at + 6 then (1, 0, 0)
+    else if not (hex4_ok s (at + 2)) then (2, 0, 0)
+    else let c = hex4 s (at + 2) in
+    if c >= 55296 && c <= 56319 then
+      (if n < at + 12 then (3, 0, 0)
+       else if byte s (at + 6) <> 92 || byte s (at + 7) <> 117 then (4, 0, 0)
+       else if not (hex4_ok s (at + 8)) then (2, 0, 0)
+       else let l = hex4 s (at + 8) in
+       if l < 56320 || l > 57343 then (5, 0, 0)
+       else (0, 12, (c - 55296) * 1024 + (l - 56320) + 65536))
+    else if c >= 56320 && c <= 57343 then (6, 0, 0)
+    else (0, 6, c)
+  let rec value (s: S.seq FStar.UInt8.t) (to: nat) : Tot int (decreases to) =
+    if to = 0 then 0 else value s (to - 1) * 10 + (byte s (to - 1) - 48)
+  let rec all_digits (s: S.seq FStar.UInt8.t) (to: nat) : Tot nat (decreases to) =
+    if to = 0 then 1 else if digit (byte s (to - 1)) then all_digits s (to - 1) else 0
+  let rec digits_stop (s: S.seq FStar.UInt8.t) (i: nat) (to: nat) : Lemma
+    (ensures (i < to /\ not (digit (byte s i))) ==> all_digits s to = 0) (decreases to) =
+    if to > 0 then digits_stop s i (to - 1)
+  let rec value_nonneg (s: S.seq FStar.UInt8.t) (to: nat) : Lemma (ensures all_digits s to = 1 ==> value s to >= 0) (decreases to) =
+    if to > 0 then value_nonneg s (to - 1)
+  let rec value_stop (s: S.seq FStar.UInt8.t) (k: nat) (to: nat) : Lemma
+    (ensures (k <= to /\ all_digits s to = 1) ==> value s k <= value s to) (decreases to) =
+    if to > 0 then (value_stop s k (to - 1); value_nonneg s (to - 1))
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The token that starts at `at` (after the whitespace). */
+static uint8_t fs_js_token_at(_array const uint8_t *body, size_t len, size_t at)
+  _requires(at <= len && len <= body._length)
+  _ensures(return <= 12)
+  _ensures(return == (at >= len ? 0 :
+                      (body[at] == 34 || body[at] == 39) ? 1 :
+                      (body[at] == 45 || (body[at] >= 48 && body[at] <= 57)) ? 2 :
+                      (len - at >= 4 && body[at] == 116 && body[at + 1] == 114 && body[at + 2] == 117 && body[at + 3] == 101) ? 3 :
+                      (len - at >= 5 && body[at] == 102 && body[at + 1] == 97 && body[at + 2] == 108 && body[at + 3] == 115 && body[at + 4] == 101) ? 4 :
+                      (len - at >= 4 && body[at] == 110 && body[at + 1] == 117 && body[at + 2] == 108 && body[at + 3] == 108) ? 5 :
+                      body[at] == 123 ? 6 : body[at] == 125 ? 7 : body[at] == 91 ? 8 : body[at] == 93 ? 9 : body[at] == 58 ? 10 : body[at] == 44 ? 11 :
+                      ((body[at] >= 65 && body[at] <= 90) || (body[at] >= 97 && body[at] <= 122) || body[at] == 95 || body[at] == 36) ? 12 : 0))
+{
+  if (at >= len) return 0U;
+  uint8_t first = body[at];
+  size_t rem = len - at;
+  if (first == 34U || first == 39U) return 1U;
+  if (first == 45U || femu_json_esf_digit(first)) return 2U;
+  if (rem >= 4U && first == 116U && body[at + 1U] == 114U && body[at + 2U] == 117U && body[at + 3U] == 101U) return 3U;
+  if (rem >= 5U && first == 102U && body[at + 1U] == 97U && body[at + 2U] == 108U && body[at + 3U] == 115U && body[at + 4U] == 101U) return 4U;
+  if (rem >= 4U && first == 110U && body[at + 1U] == 117U && body[at + 2U] == 108U && body[at + 3U] == 108U) return 5U;
+  if (first == 123U) return 6U;
+  if (first == 125U) return 7U;
+  if (first == 91U) return 8U;
+  if (first == 93U) return 9U;
+  if (first == 58U) return 10U;
+  if (first == 44U) return 11U;
+  if (femu_json_esf_bare_letter(first)) return 12U;
+  return 0U;
+}
+
+static uint8_t fs_js_nibble(uint8_t b)
+  _ensures((_Bool)_inline_pulse(UInt8.v $(return) == FemuEsfGrammar.nibble (UInt8.v $(b))))
+{
+  if (b >= 48U && b <= 57U) return (uint8_t)(b - 48U);
+  if (b >= 97U && b <= 102U) return (uint8_t)(b - 87U);
+  if (b >= 65U && b <= 70U) return (uint8_t)(b - 55U);
+  return 16U;
+}
+
+/* Four hex digits at `at`: false when fewer are left or one is not a hex digit. */
+static bool fs_js_hex4_value(_array const uint8_t *body, size_t len, size_t at, _out uint32_t *out)
+  _requires(at <= len && len <= body._length)
+  _ensures(return == (len - at >= 4 && (_Bool)_inline_pulse(FemuEsfGrammar.hex4_ok (reveal val_body) (SizeT.v $(at)))))
+  _ensures(return ==> (_Bool)_inline_pulse(UInt32.v $(*out) == FemuEsfGrammar.hex4 (reveal val_body) (SizeT.v $(at))))
+{
+  *out = 0U;
+  if (len - at < 4U) return false;
+  uint8_t a = fs_js_nibble(body[at]);
+  uint8_t b = fs_js_nibble(body[at + 1U]);
+  uint8_t c = fs_js_nibble(body[at + 2U]);
+  uint8_t d = fs_js_nibble(body[at + 3U]);
+  if (a >= 16U || b >= 16U || c >= 16U || d >= 16U) return false;
+  *out = (((uint32_t)a * 16U + (uint32_t)b) * 16U + (uint32_t)c) * 16U + (uint32_t)d;
+  return true;
+}
+
+/* A `\u` escape at `at` (the backslash): 0 with the scalar and the bytes it takes, or what is wrong: 1 fewer than six
+ * bytes left, 2 a bad hex digit, 3 a high surrogate with fewer than twelve bytes left, 4 a high surrogate without
+ * `\u` after it, 5 a high surrogate before something other than a low one, 6 a lone low surrogate. */
+static uint8_t fs_js_escape_decode(_array const uint8_t *body, size_t len, size_t at, _out uint32_t *cp, _out size_t *consumed)
+  _requires(at <= len && len <= body._length)
+  _ensures(*consumed <= len - at)
+  _ensures((_Bool)_inline_pulse(FemuEsfGrammar.escape (reveal val_body) (SizeT.v $(len)) (SizeT.v $(at)) ==
+                                (UInt8.v $(return), SizeT.v $(*consumed), UInt32.v $(*cp))))
+{
+  *cp = 0U;
+  *consumed = 0U;
+  if (len - at < 6U) return 1U;
+  uint32_t code = 0U;
+  if (!fs_js_hex4_value(body, len, at + 2U, &code)) return 2U;
+  if (code >= 55296U && code <= 56319U) {
+    if (len - at < 12U) return 3U;
+    if (body[at + 6U] != 92U || body[at + 7U] != 117U) return 4U;
+    uint32_t low = 0U;
+    if (!fs_js_hex4_value(body, len, at + 8U, &low)) return 2U;
+    if (low < 56320U || low > 57343U) return 5U;
+    *cp = (code - 55296U) * 1024U + (low - 56320U) + 65536U;
+    *consumed = 12U;
+    return 0U;
+  }
+  if (code >= 56320U && code <= 57343U) return 6U;
+  *cp = code;
+  *consumed = 6U;
+  return 0U;
+}
+
+/* The UTF-8 encoding of the scalar `cp` in `out`, and its length. */
+static size_t fs_js_encode_utf8(uint32_t cp, _array uint8_t *out)
+  _requires(cp <= 1114111 && out._length >= 4)
+  _ensures(out._length >= 4)
+  _ensures(return == (cp <= 127 ? 1 : (cp <= 2047 ? 2 : (cp <= 65535 ? 3 : 4))))
+  _ensures(return == 1 ==> out[0] == cp)
+  _ensures(return == 2 ==> (out[0] == 192 + cp / 64 && out[1] == 128 + cp % 64))
+  _ensures(return == 3 ==> (out[0] == 224 + cp / 4096 && out[1] == 128 + (cp / 64) % 64 && out[2] == 128 + cp % 64))
+  _ensures(return == 4 ==> (out[0] == 240 + cp / 262144 && out[1] == 128 + (cp / 4096) % 64 &&
+                            out[2] == 128 + (cp / 64) % 64 && out[3] == 128 + cp % 64))
+{
+  if (cp <= 127U) {
+    out[0] = (uint8_t)cp;
+    return 1U;
+  }
+  if (cp <= 2047U) {
+    out[0] = (uint8_t)(192U + cp / 64U);
+    out[1] = (uint8_t)(128U + cp % 64U);
+    return 2U;
+  }
+  if (cp <= 65535U) {
+    out[0] = (uint8_t)(224U + cp / 4096U);
+    out[1] = (uint8_t)(128U + (cp / 64U) % 64U);
+    out[2] = (uint8_t)(128U + cp % 64U);
+    return 3U;
+  }
+  out[0] = (uint8_t)(240U + cp / 262144U);
+  out[1] = (uint8_t)(128U + (cp / 4096U) % 64U);
+  out[2] = (uint8_t)(128U + (cp / 64U) % 64U);
+  out[3] = (uint8_t)(128U + cp % 64U);
+  return 4U;
+}
+
+/* The byte that the escape `\e` stands for inside a string quoted with `quote`, or 256 when the official profile
+ * refuses it. */
+static uint32_t fs_js_escape_byte(uint8_t e, uint8_t quote, bool official)
+  _ensures(return == (e == 98 ? 8 : e == 102 ? 12 : e == 110 ? 10 : e == 114 ? 13 : e == 116 ? 9 :
+                      e == 118 ? (official ? 256 : 11) :
+                      (e == 34 || e == 92 || e == 47 || e == quote || !official) ? e : 256))
+{
+  if (e == 98U) return 8U;
+  if (e == 102U) return 12U;
+  if (e == 110U) return 10U;
+  if (e == 114U) return 13U;
+  if (e == 116U) return 9U;
+  if (e == 118U) return official ? 256U : 11U;
+  if (e == 34U || e == 92U || e == 47U || e == quote || !official) return e;
+  return 256U;
+}
+
+#define FEMU_ESF_ALNUM(b) (((b) >= 65 && (b) <= 90) || ((b) >= 97 && (b) <= 122) || (b) == 95 || (b) == 36 || ((b) >= 48 && (b) <= 57))
+
+/* The end of a bare key from `at`: letters, digits, `_` and `$`. */
+static size_t fs_js_alnum_end(_array const uint8_t *body, size_t len, size_t at)
+  _requires(at <= len && len <= body._length)
+  _ensures(at <= return && return <= len)
+  _ensures(return < len ==> !FEMU_ESF_ALNUM(body[return]))
+  _ensures(_forall(size_t j, (at <= j && j < return) ==> FEMU_ESF_ALNUM(body[j])))
+{
+  size_t i = at;
+  while (i < len && fs_js_is_alnum(body[i]))
+    _invariant(at <= i && i <= len && len <= body._length)
+    _invariant(_forall(size_t j, (at <= j && j < i) ==> FEMU_ESF_ALNUM(body[j])))
+    _decreases(len - i)
+  {
+    i = i + 1U;
+  }
+  return i;
+}
+
+#define FEMU_ESF_NUMBER_BYTE(b) (((b) >= 48 && (b) <= 57) || (b) == 43 || (b) == 45 || (b) == 120 || (b) == 46 || (b) == 101 || (b) == 69)
+#define FEMU_ESF_FLOAT_BYTE(b) ((b) == 46 || (b) == 101 || (b) == 69)
+
+/* The end of a number token from `at` (digits, `+ - x . e E`), and whether it holds `.`, `e` or `E`. */
+static size_t fs_js_number_end(_array const uint8_t *body, size_t len, size_t at, _out bool *floating)
+  _requires(at <= len && len <= body._length)
+  _ensures(at <= return && return <= len)
+  _ensures(return < len ==> !FEMU_ESF_NUMBER_BYTE(body[return]))
+  _ensures(_forall(size_t j, (at <= j && j < return) ==> FEMU_ESF_NUMBER_BYTE(body[j])))
+  _ensures(*floating == _exists(size_t j, at <= j && j < return && FEMU_ESF_FLOAT_BYTE(body[j])))
+{
+  size_t i = at;
+  bool any = false;
+  while (i < len && FEMU_ESF_NUMBER_BYTE(body[i]))
+    _invariant(at <= i && i <= len && len <= body._length)
+    _invariant(_forall(size_t j, (at <= j && j < i) ==> FEMU_ESF_NUMBER_BYTE(body[j])))
+    _invariant(any == _exists(size_t j, at <= j && j < i && FEMU_ESF_FLOAT_BYTE(body[j])))
+    _decreases(len - i)
+  {
+    any = any || FEMU_ESF_FLOAT_BYTE(body[i]);
+    i = i + 1U;
+  }
+  *floating = any;
+  return i;
+}
+
+/* The decimal digits of `text` as an integer no greater than `limit`: false when a byte is not a digit, when there is
+ * none, or when the value exceeds the limit. */
+static bool fs_js_parse_strict_u64(_array const uint8_t *text, size_t len, uint64_t limit, _out uint64_t *out)
+  _requires(len <= text._length && limit >= 9)
+  _ensures(return == (len > 0 && (_Bool)_inline_pulse(FemuEsfGrammar.all_digits (reveal val_text) (SizeT.v $(len)) == 1 /\ FemuEsfGrammar.value (reveal val_text) (SizeT.v $(len)) <= UInt64.v $(limit))))
+  _ensures(return ==> (_Bool)_inline_pulse(UInt64.v $(*out) == FemuEsfGrammar.value (reveal val_text) (SizeT.v $(len))))
+{
+  *out = 0U;
+  if (len == 0U) return false;
+  uint64_t acc = 0U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= text._length && acc <= limit)
+    _invariant((_Bool)_inline_pulse(FemuEsfGrammar.all_digits (reveal val_text) (SizeT.v $(i)) == 1 /\ UInt64.v $(acc) == FemuEsfGrammar.value (reveal val_text) (SizeT.v $(i))))
+    _decreases(len - i)
+  {
+    if (!femu_json_esf_digit(text[i])) {
+      _ghost_stmt(FemuEsfGrammar.digits_stop (reveal val_text) (SizeT.v $(i)) (SizeT.v $(len)));
+      return false;
+    }
+    uint64_t next = 0U;
+    if (!femu_json_decimal_append(acc, limit, (uint8_t)(text[i] - 48U), &next)) {
+      _ghost_stmt(FemuEsfGrammar.value_stop (reveal val_text) (SizeT.v $(i) + 1) (SizeT.v $(len)));
+      return false;
+    }
+    acc = next;
+    i = i + 1U;
+  }
+  *out = acc;
+  return true;
+}
+
+static size_t fs_js_digits_end(_array const uint8_t *text, size_t len, size_t at)
+  _requires(at <= len && len <= text._length)
+  _ensures(at <= return && return <= len)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuEsfGrammar.digits_end (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at))))
+{
+  size_t i = at;
+  while (i < len && femu_json_esf_digit(text[i]))
+    _invariant(at <= i && i <= len && len <= text._length)
+    _invariant((_Bool)_inline_pulse(FemuEsfGrammar.digits_end (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at)) ==
+                                    FemuEsfGrammar.digits_end (reveal val_text) (SizeT.v $(len)) (SizeT.v $(i))))
+    _decreases(len - i)
+  {
+    i = i + 1U;
+  }
+  return i;
+}
+
+static size_t fs_js_sign_end(_array const uint8_t *text, size_t len, size_t at)
+  _requires(at <= len && len <= text._length)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuEsfGrammar.sign (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at))))
+  _ensures(at <= return && return <= len)
+{
+  return (at < len && (text[at] == 43U || text[at] == 45U)) ? at + 1U : at;
+}
+
+static size_t fs_js_fraction_end(_array const uint8_t *text, size_t len, size_t at)
+  _requires(at <= len && len <= text._length)
+  _ensures(at <= return && return <= len)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuEsfGrammar.frac_end (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at))))
+{
+  if (at < len && text[at] == 46U) return fs_js_digits_end(text, len, at + 1U);
+  return at;
+}
+
+/* Rust's `str::parse::<f64>()` decimal grammar (FemuEsfGrammar.rust_float) for a token drawn from `[0-9+-x.eE]`. */
+static bool fs_js_valid_rust_decimal_float(_array const uint8_t *text, size_t len)
+  _requires(len <= text._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuEsfGrammar.rust_float (reveal val_text) (SizeT.v $(len))))
+{
+  size_t i0 = fs_js_sign_end(text, len, 0U);
+  size_t i1 = fs_js_digits_end(text, len, i0);
+  size_t i2 = fs_js_fraction_end(text, len, i1);
+  bool some = i1 > i0 || (i1 < len && text[i1] == 46U && i2 > i1 + 1U);
+  if (!some) return false;
+  if (i2 < len && (text[i2] == 101U || text[i2] == 69U)) {
+    size_t e0 = fs_js_sign_end(text, len, i2 + 1U);
+    size_t e1 = fs_js_digits_end(text, len, e0);
+    return e1 > e0 && e1 == len;
+  }
+  return i2 == len;
+}
+
 static void fs_js_stop_first_pass(fs_js_parser_t *p, size_t at) {
   if (!p->finishing) {
     p->finishing = true;
@@ -248,10 +561,7 @@ bool femu_json_esf_render(const femu_json_esf_error_t *err, femu_slice_t body,
     if (key.len <= FEMU_JSON_ESF_MAX_ECHO) {
       if (key.len > 0U) (void)esf_buf_put(&b, key.ptr, key.len);
     } else {
-      size_t cut = FEMU_JSON_ESF_MAX_ECHO;
-      while (cut > 0U && (key.ptr[cut] & 0xC0U) == 0x80U) {
-        cut--;
-      }
+      size_t cut = femu_utf8_cut(key.ptr, FEMU_JSON_ESF_MAX_ECHO);
       if (cut > 0U) (void)esf_buf_put(&b, key.ptr, cut);
       (void)esf_buf_puts(&b, "...");
     }
@@ -295,62 +605,13 @@ static femu_json_esf_status_t fs_js_unknown(fs_js_parser_t *p, femu_json_esf_kin
   return fs_js_fail_pos(p, p->at == p->len, kind, p->at);
 }
 
+_Static_assert(FS_JS_TOK_STRING == 1 && FS_JS_TOK_NUMBER == 2 && FS_JS_TOK_TRUE == 3 && FS_JS_TOK_FALSE == 4 && FS_JS_TOK_NULL == 5 &&
+               FS_JS_TOK_BEGIN_OBJECT == 6 && FS_JS_TOK_END_OBJECT == 7 && FS_JS_TOK_BEGIN_ARRAY == 8 && FS_JS_TOK_END_ARRAY == 9 &&
+               FS_JS_TOK_COLON == 10 && FS_JS_TOK_COMMA == 11 && FS_JS_TOK_KEY == 12, "the tokens that fs_js_token_at returns");
+
 static fs_js_tok_t fs_js_next_token(fs_js_parser_t *p) {
   p->at = femu_json_esf_frontend_ws(p->body, p->len, p->at);
-  if (p->at >= p->len) return FS_JS_TOK_UNKNOWN;
-  uint8_t first = p->body[p->at];
-  size_t rem = p->len - p->at;
-  if (first == '"' || first == '\'') return FS_JS_TOK_STRING;
-  if (first == '-' || femu_json_esf_digit(first)) return FS_JS_TOK_NUMBER;
-  if (rem >= 4U && memcmp(p->body + p->at, "true", 4U) == 0) return FS_JS_TOK_TRUE;
-  if (rem >= 5U && memcmp(p->body + p->at, "false", 5U) == 0) return FS_JS_TOK_FALSE;
-  if (rem >= 4U && memcmp(p->body + p->at, "null", 4U) == 0) return FS_JS_TOK_NULL;
-  switch (first) {
-    case '{': return FS_JS_TOK_BEGIN_OBJECT;
-    case '}': return FS_JS_TOK_END_OBJECT;
-    case '[': return FS_JS_TOK_BEGIN_ARRAY;
-    case ']': return FS_JS_TOK_END_ARRAY;
-    case ':': return FS_JS_TOK_COLON;
-    case ',': return FS_JS_TOK_COMMA;
-    default:
-      if (femu_json_esf_bare_letter(first)) return FS_JS_TOK_KEY;
-      return FS_JS_TOK_UNKNOWN;
-  }
-}
-
-static bool fs_js_hex4(const fs_js_parser_t *p, size_t at, uint32_t *out) {
-  if (p->len - at < 4U) return false;
-  uint32_t acc = 0U;
-  for (size_t i = 0U; i < 4U; i++) {
-    uint8_t nib = femu_json_esf_hex_nibble(p->body[at + i]);
-    if (nib >= 16U) return false;
-    acc = (acc << 4U) | (uint32_t)nib;
-  }
-  *out = acc;
-  return true;
-}
-
-static size_t fs_js_encode_utf8(uint32_t cp, uint8_t out[4]) {
-  if (cp <= 0x7FU) {
-    out[0] = (uint8_t)cp;
-    return 1U;
-  }
-  if (cp <= 0x7FFU) {
-    out[0] = (uint8_t)(0xC0U | (cp >> 6U));
-    out[1] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 2U;
-  }
-  if (cp <= 0xFFFFU) {
-    out[0] = (uint8_t)(0xE0U | (cp >> 12U));
-    out[1] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 3U;
-  }
-  out[0] = (uint8_t)(0xF0U | (cp >> 18U));
-  out[1] = (uint8_t)(0x80U | ((cp >> 12U) & 0x3FU));
-  out[2] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
-  out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
-  return 4U;
+  return (fs_js_tok_t)fs_js_token_at(p->body, p->len, p->at);
 }
 
 static femu_json_esf_status_t fs_js_unicode_escape(fs_js_parser_t *p,
@@ -358,46 +619,18 @@ static femu_json_esf_status_t fs_js_unicode_escape(fs_js_parser_t *p,
                                                          size_t start,
                                                          uint32_t *out_cp,
                                                          size_t *out_consumed) {
-  if (p->len - at < 6U) {
-    fs_js_stop_first_pass(p, start);
-    return fs_js_fail_pos(p, false, FEMU_JSON_ESF_HEX, at);
-  }
-  uint32_t code = 0U;
-  if (!fs_js_hex4(p, at + 2U, &code)) {
-    return fs_js_fail_pos(p, false, FEMU_JSON_ESF_ESCAPE, at);
-  }
-  if (code >= 0xD800U && code <= 0xDBFFU) {
-    if (p->len - at < 12U) {
-      fs_js_stop_first_pass(p, start);
-      return fs_js_fail_pos(p, false, FEMU_JSON_ESF_MISSING_LOW, at);
-    }
-    if (p->body[at + 6U] != '\\' || p->body[at + 7U] != 'u') {
-      return fs_js_fail_pos(p, false, FEMU_JSON_ESF_MISSING_LOW, at);
-    }
-    uint32_t low = 0U;
-    if (!fs_js_hex4(p, at + 8U, &low)) {
-      return fs_js_fail_pos(p, false, FEMU_JSON_ESF_ESCAPE, at);
-    }
-    if (low < 0xDC00U || low > 0xDFFFU) {
-      return fs_js_fail_pos(p, false, FEMU_JSON_ESF_LOW_SURROGATE, at);
-    }
-    *out_cp = (((code & 0x3FFU) << 10U) | (low & 0x3FFU)) + 0x10000U;
-    *out_consumed = 12U;
-    return FEMU_JSON_ESF_OK;
-  }
-  if (code >= 0xDC00U && code <= 0xDFFFU) {
-    return fs_js_fail_pos(p, false, FEMU_JSON_ESF_CODE_POINT, at);
-  }
-  *out_cp = code;
-  *out_consumed = 6U;
-  return FEMU_JSON_ESF_OK;
+  static const femu_json_esf_kind_t kinds[7] = {FEMU_JSON_ESF_HEX, FEMU_JSON_ESF_HEX, FEMU_JSON_ESF_ESCAPE, FEMU_JSON_ESF_MISSING_LOW,
+                                                FEMU_JSON_ESF_MISSING_LOW, FEMU_JSON_ESF_LOW_SURROGATE, FEMU_JSON_ESF_CODE_POINT};
+  uint8_t status = fs_js_escape_decode(p->body, p->len, at, out_cp, out_consumed);
+  if (status == 0U) return FEMU_JSON_ESF_OK;
+  /* Running out of input stops the first pass: more bytes could still complete the escape. */
+  if (status == 1U || status == 3U) fs_js_stop_first_pass(p, start);
+  return fs_js_fail_pos(p, false, kinds[status], at);
 }
 
 static femu_slice_t fs_js_bare_key(fs_js_parser_t *p) {
   size_t start = p->at;
-  while (p->at < p->len && fs_js_is_alnum(p->body[p->at])) {
-    p->at++;
-  }
+  p->at = fs_js_alnum_end(p->body, p->len, p->at);
   if (p->at == p->len) {
     fs_js_stop_first_pass(p, start);
   }
@@ -452,37 +685,12 @@ static femu_json_esf_status_t fs_js_string(fs_js_parser_t *p, femu_slice_t *out_
       i += consumed;
       continue;
     }
-    uint8_t mapped = 0U;
-    switch (escaped) {
-      case 'b': mapped = 0x08U; break;
-      case 'f': mapped = 0x0cU; break;
-      case 'n': mapped = '\n'; break;
-      case 'r': mapped = '\r'; break;
-      case 't': mapped = '\t'; break;
-      case 'v':
-        if (p->official) {
-          esf_buf_free(&out);
-          return fs_js_fail_pos(p, false, FEMU_JSON_ESF_ESCAPE, i);
-        }
-        mapped = 0x0bU;
-        break;
-      case '"':
-      case '\\':
-      case '/':
-        mapped = escaped;
-        break;
-      default:
-        if (escaped == quote) {
-          mapped = escaped;
-        } else if (p->official) {
-          esf_buf_free(&out);
-          return fs_js_fail_pos(p, false, FEMU_JSON_ESF_ESCAPE, i);
-        } else {
-          mapped = escaped;
-        }
-        break;
+    uint32_t mapped = fs_js_escape_byte(escaped, quote, p->official);
+    if (mapped > 255U) {
+      esf_buf_free(&out);
+      return fs_js_fail_pos(p, false, FEMU_JSON_ESF_ESCAPE, i);
     }
-    if (!esf_buf_put_byte(&out, mapped)) {
+    if (!esf_buf_put_byte(&out, (uint8_t)mapped)) {
       esf_buf_free(&out);
       return FEMU_JSON_ESF_ERR_OOM;
     }
@@ -498,29 +706,6 @@ static femu_json_esf_status_t fs_js_string(fs_js_parser_t *p, femu_slice_t *out_
     return FEMU_JSON_ESF_ERR_OOM;
   }
   return FEMU_JSON_ESF_OK;
-}
-
-/* Validate Rust's `str::parse::<f64>()` decimal grammar for a token drawn from `[0-9+-x.eE]`. */
-static bool fs_js_valid_rust_decimal_float(const uint8_t *text, size_t len) {
-  size_t i = 0U;
-  if (i < len && (text[i] == '-' || text[i] == '+')) i++;
-  size_t int_digits = femu_decimal_end(text, len, i) - i;
-  i += int_digits;
-  size_t frac_digits = 0U;
-  if (i < len && text[i] == '.') {
-    i++;
-    frac_digits = femu_decimal_end(text, len, i) - i;
-    i += frac_digits;
-  }
-  if (int_digits + frac_digits == 0U) return false;
-  if (i < len && (text[i] == 'e' || text[i] == 'E')) {
-    i++;
-    if (i < len && (text[i] == '+' || text[i] == '-')) i++;
-    size_t exp_digits = femu_decimal_end(text, len, i) - i;
-    i += exp_digits;
-    if (exp_digits == 0U) return false;
-  }
-  return i == len;
 }
 
 static femu_json_esf_status_t fs_js_double(fs_js_parser_t *p,
@@ -556,33 +741,10 @@ static femu_json_esf_status_t fs_js_double(fs_js_parser_t *p,
   return FEMU_JSON_ESF_OK;
 }
 
-static bool fs_js_parse_strict_u64(const uint8_t *text, size_t len, uint64_t limit, uint64_t *out) {
-  if (len == 0U) return false;
-  uint64_t acc = 0ULL;
-  for (size_t i = 0U; i < len; i++) {
-    if (!femu_json_esf_digit(text[i])) return false;
-    uint8_t d = (uint8_t)(text[i] - '0');
-    if (!femu_json_decimal_append(acc, limit, d, &acc)) return false;
-  }
-  *out = acc;
-  return true;
-}
-
 static femu_json_esf_status_t fs_js_number(fs_js_parser_t *p, femu_json_val_t *out_val) {
   size_t start = p->at;
-  size_t end = start;
   bool floating = false;
-  while (end < p->len) {
-    uint8_t byte = p->body[end];
-    if (femu_json_esf_digit(byte) || byte == '+' || byte == '-' || byte == 'x') {
-      /* part of token */
-    } else if (byte == '.' || byte == 'e' || byte == 'E') {
-      floating = true;
-    } else {
-      break;
-    }
-    end++;
-  }
+  size_t end = fs_js_number_end(p->body, p->len, start, &floating);
   if (end == p->len) {
     fs_js_stop_first_pass(p, start);
   }

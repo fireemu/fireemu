@@ -5,6 +5,84 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "pal.h"
+
+/* The scalar scans of 16 bytes, proved; every backend below is equal to them (`verification/smt/verify_simd_equiv.smt2`,
+ * `verification/pequiv.json`), and the scalar build uses them as they are. */
+#define FEMU_SCAN_NON_ASCII(b) ((b) >= 128)
+#define FEMU_SCAN_ZERO_OR_SLASH(b) ((b) == 0 || (b) == 47)
+#define FEMU_SCAN_JSON_SPECIAL(b) ((b) < 32 || (b) == 34 || (b) == 92)
+
+static inline uint32_t femu_scalar_first_non_ascii16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures(return <= 16 && (return < 16 ==> FEMU_SCAN_NON_ASCII(p[return])))
+  _ensures(_forall(uint32_t j, j < return ==> !FEMU_SCAN_NON_ASCII(p[j])))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(_forall(uint32_t j, j < i ==> !FEMU_SCAN_NON_ASCII(p[j])))
+    _decreases(16 - i)
+  {
+    if (FEMU_SCAN_NON_ASCII(p[i])) return i;
+    i = i + 1U;
+  }
+  return 16U;
+}
+
+static inline uint32_t femu_scalar_first_zero16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures(return <= 16 && (return < 16 ==> p[return] == 0))
+  _ensures(_forall(uint32_t j, j < return ==> p[j] != 0))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(_forall(uint32_t j, j < i ==> p[j] != 0))
+    _decreases(16 - i)
+  {
+    if (p[i] == 0U) return i;
+    i = i + 1U;
+  }
+  return 16U;
+}
+
+static inline uint32_t femu_scalar_first_zero_or_slash16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures(return <= 16 && (return < 16 ==> FEMU_SCAN_ZERO_OR_SLASH(p[return])))
+  _ensures(_forall(uint32_t j, j < return ==> !FEMU_SCAN_ZERO_OR_SLASH(p[j])))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(_forall(uint32_t j, j < i ==> !FEMU_SCAN_ZERO_OR_SLASH(p[j])))
+    _decreases(16 - i)
+  {
+    if (FEMU_SCAN_ZERO_OR_SLASH(p[i])) return i;
+    i = i + 1U;
+  }
+  return 16U;
+}
+
+static inline uint32_t femu_scalar_first_json_special16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures(return <= 16 && (return < 16 ==> FEMU_SCAN_JSON_SPECIAL(p[return])))
+  _ensures(_forall(uint32_t j, j < return ==> !FEMU_SCAN_JSON_SPECIAL(p[j])))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(_forall(uint32_t j, j < i ==> !FEMU_SCAN_JSON_SPECIAL(p[j])))
+    _decreases(16 - i)
+  {
+    if (FEMU_SCAN_JSON_SPECIAL(p[i])) return i;
+    i = i + 1U;
+  }
+  return 16U;
+}
+
+#ifndef C2PULSE
+
 #if !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__) && \
     !defined(__AARCH64EB__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
 #include <arm_neon.h>
@@ -30,12 +108,7 @@ static inline uint32_t femu_simd_first_non_ascii16(const uint8_t *p) {
   int mask = _mm_movemask_epi8(v);
   return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
 #else
-  for (uint32_t i = 0; i < 16U; i++) {
-    if (p[i] >= 0x80U) {
-      return i;
-    }
-  }
-  return 16U;
+  return femu_scalar_first_non_ascii16(p);
 #endif
 }
 
@@ -56,12 +129,7 @@ static inline uint32_t femu_simd_first_zero16(const uint8_t *p) {
   int mask = _mm_movemask_epi8(hits);
   return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
 #else
-  for (uint32_t i = 0; i < 16U; i++) {
-    if (p[i] == 0U) {
-      return i;
-    }
-  }
-  return 16U;
+  return femu_scalar_first_zero16(p);
 #endif
 }
 
@@ -83,12 +151,7 @@ static inline uint32_t femu_simd_first_zero_or_slash16(const uint8_t *p) {
   int mask = _mm_movemask_epi8(hits);
   return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
 #else
-  for (uint32_t i = 0; i < 16U; i++) {
-    if (p[i] == 0U || p[i] == 0x2FU) {
-      return i;
-    }
-  }
-  return 16U;
+  return femu_scalar_first_zero_or_slash16(p);
 #endif
 }
 
@@ -117,13 +180,7 @@ static inline uint32_t femu_simd_first_json_special16(const uint8_t *p) {
   int mask = _mm_movemask_epi8(hits);
   return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
 #else
-  for (uint32_t i = 0; i < 16U; i++) {
-    uint8_t b = p[i];
-    if (b < 0x20U || b == 0x22U || b == 0x5CU) {
-      return i;
-    }
-  }
-  return 16U;
+  return femu_scalar_first_json_special16(p);
 #endif
 }
 
@@ -189,5 +246,7 @@ static inline uint32_t femu_simd_any_json_special16(const uint8_t *p) {
   return femu_simd_first_json_special16(p) != 16U ? 1U : 0U;
 #endif
 }
+
+#endif /* !C2PULSE */
 
 #endif

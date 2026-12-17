@@ -473,5 +473,13 @@ verify_kernel "femu_fs_number" "native/services/femu_fs_number.h" femu_fs_is_dig
 verify_kernel "femu_fs_pipeline_args" "native/services/femu_fs_pipeline_args.h" femu_fs_arity_problem femu_fs_two_digits femu_fs_gmt_offset
 verify_kernel "femu_fs_admin_text" "native/services/femu_fs_admin_text.h" femu_fs_trim_start femu_fs_trim_end femu_fs_last_segment_start
 verify_kernel "femu_fs_partition_token" "native/services/femu_fs_partition_token.h" femu_fs_partition_token
+# lane prove-base-all: JSON, wire, RE2, crypto, codec, store, base, os, runtime and hosting
+verify_kernel "femu_json_grammar_lane" "native/json/femu_json.c" json_escape_step json_plain_skip json_close_step json_string_close json_digits_end json_exponent json_is_exponent_mark json_number_scan json_digits_value json_word_at json_item_follow encode_utf8_scalar json_short_escape json_escape_text json_grown_capacity
+verify_kernel "femu_serde_json_lane" "native/json/femu_serde_json.c" sj_ws_end sj_hex sj_hex4_value sj_simple_escape sj_unit_width sj_ident_byte sj_ident_rest sj_digits_end sj_fraction sj_exponent_digits sj_after_fraction sj_number_scan sj_utf8_width sj_utf8_valid_up_to sj_newlines_before sj_line_begin
+verify_kernel "femu_json_esf_lane" "native/json/femu_json_esf.c" fs_js_token_at fs_js_nibble fs_js_hex4_value fs_js_escape_decode fs_js_encode_utf8 fs_js_escape_byte fs_js_alnum_end fs_js_number_end fs_js_parse_strict_u64 fs_js_digits_end fs_js_sign_end fs_js_fraction_end fs_js_valid_rust_decimal_float
+verify_kernel "femu_json_text_scan" "native/json/femu_json_text_scan.h" femu_text_grown_capacity femu_utf8_cut femu_text_fit femu_text_json_escape
+verify_kernel "femu_wire_http1_lane" "native/wire/femu_wire.c" wire_ows_end wire_token_end wire_qs_step http1_quoted_string_end wire_param_step http1_parameters_valid wire_crlf_line wire_hex_end wire_chunk_size wire_digits_end wire_decimal_u64 origin_port_ok wire_ows_trim_end wire_ascii_ieq wire_octet_value wire_ipv4_octet wire_ipv4_ok wire_all_hex wire_ipv6_group_end wire_ipv6_final wire_ipv6_step is_strict_ipv6 wire_ipv6_text_is_one is_ipv6_loopback_literal
+verify_kernel "femu_simd_scalar_lane" "native/runtime/femu_simd_scan.h" femu_scalar_first_non_ascii16 femu_scalar_first_zero16 femu_scalar_first_zero_or_slash16 femu_scalar_first_json_special16
+verify_kernel "femu_hosting_date_lane" "native/hosting/femu_hosting_date.h" hosting_http_year hosting_year_ok
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"
