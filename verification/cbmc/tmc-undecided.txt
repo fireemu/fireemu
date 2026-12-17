@@ -22,6 +22,7 @@ proof_auth_saml_config_atomic_create
 proof_auth_signin_config
 proof_auth_tenant_page_size_short
 proof_blocking_seed_stream
+proof_calendar_duration
 proof_cel_kleene_and_budget
 proof_chunk_ext
 proof_cli_auth_artifact_totp
@@ -68,6 +69,7 @@ proof_functions_outbox_stage_commit
 proof_functions_outbox_stage_commit_append
 proof_functions_outbox_stage_truncate
 proof_functions_retry_idle
+proof_functions_schedule_order
 proof_functions_task_cancel_pending
 proof_functions_task_deadline_ms
 proof_functions_task_lookup
@@ -87,6 +89,7 @@ proof_gson_path
 proof_gson_step
 proof_hosting_date
 proof_json_decimal_append
+proof_json_esf_lex
 proof_listen_backlog
 proof_listen_filter
 proof_listen_ids
@@ -123,6 +126,7 @@ proof_pubsub_snapshot_clock
 proof_pwhash_base64
 proof_pwhash_bcrypt_parse
 proof_pwhash_work_bounds
+proof_query_parameter_count
 proof_re2_sparse_and_nfa
 proof_rest_json_positions
 proof_rest_path_and_pct_safety
@@ -141,12 +145,14 @@ proof_rtdb_param_capacity
 proof_rtdb_regex_empty_match
 proof_rtdb_regex_optional_range_chain
 proof_rtdb_regex_optional_range_shape
+proof_rtdb_regex_table_lookup
 proof_rtdb_regex_utf8_units
 proof_rtdb_rules_eval_read
 proof_rtdb_rules_eval_write
 proof_rtdb_rules_unit_escape
 proof_rtdb_runs_targets
 proof_rtdb_sse_filter_query_copy
+proof_rtdb_sse_filter_query_copy_numerical_end
 proof_rtdb_sse_patch_values
 proof_rtdb_tail_failure
 proof_rtdb_tail_step
