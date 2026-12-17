@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "femu_json.h"
+#include "femu_rtdb_json_scan.h"
 #include "femu_rtdb_key.h"
 #include "femu_slice.h"
 
@@ -62,15 +63,6 @@ static inline size_t femu_rtdb_union_width(size_t width)
   _ensures(return == width / 2 + width % 2)
 {
   return width / 2U + width % 2U;
-}
-
-static int hex_value(uint8_t c)
-  _ensures(return == ((c >= 48 && c <= 57) ? c - 48 : ((c >= 97 && c <= 102) ? c - 87 : ((c >= 65 && c <= 70) ? c - 55 : -1))))
-{
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
 }
 
 /* --- Keys and integers, proved (the rest of the file uses them) --- */
@@ -531,101 +523,31 @@ static bool in_authvar(const parser_t *p) { return path_is(p, "authvar"); }
 
 /* The line and column of the byte at `p->at`. */
 static void position(parser_t *p, size_t *line, size_t *column) {
-  for (size_t i = p->mark_at; i < p->at; i++) {
-    uint8_t byte = p->text[i];
-    if (byte == '\n') {
-      p->mark_line++;
-      p->mark_column = 1U;
-    } else if ((byte & 0xC0U) != 0x80U) {
-      /* Columns count characters: every byte that starts one. */
-      p->mark_column++;
-    }
-  }
+  uint64_t line_at;
+  uint64_t column_at;
+  /* The counts never pass the length of the text, so they stay far below UINT64_MAX. */
+  femu_rtdb_json_position(p->text, p->mark_at, p->at, p->mark_line, p->mark_column, &line_at, &column_at);
+  p->mark_line = (size_t)line_at;
+  p->mark_column = (size_t)column_at;
   p->mark_at = p->at;
   *line = p->mark_line;
   *column = p->mark_column;
 }
 
-static size_t put_scalar(uint8_t *out, uint32_t cp) {
-  if (cp < 0x80U) {
-    out[0] = (uint8_t)cp;
-    return 1U;
-  }
-  if (cp < 0x800U) {
-    out[0] = (uint8_t)(0xC0U | (cp >> 6));
-    out[1] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 2U;
-  }
-  if (cp < 0x10000U) {
-    out[0] = (uint8_t)(0xE0U | (cp >> 12));
-    out[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 3U;
-  }
-  out[0] = (uint8_t)(0xF0U | ((cp >> 18) & 0x07U));
-  out[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
-  out[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-  out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
-  return 4U;
-}
+typedef enum {
+  ESCAPE_BAD = FEMU_RTDB_JSON_ESCAPE_BAD,
+  ESCAPE_CHAR = FEMU_RTDB_JSON_ESCAPE_CHAR,
+  ESCAPE_LONE = FEMU_RTDB_JSON_ESCAPE_LONE
+} escape_t;
 
-static bool hex4(parser_t *p, uint32_t *out) {
-  uint32_t value = 0U;
-  if (p->len - p->at < 4U) {
-    return false;
-  }
-  for (size_t i = 0U; i < 4U; i++) {
-    int digit = hex_value(p->text[p->at + i]);
-    if (digit < 0) {
-      return false;
-    }
-    value = value << 4 | (uint32_t)digit;
-  }
-  p->at += 4U;
-  *out = value;
-  return true;
-}
-
-typedef enum { ESCAPE_BAD = 0, ESCAPE_CHAR, ESCAPE_LONE } escape_t;
-
-/* What the escape after a backslash stands for. */
+/* What the escape after a backslash stands for; `*cp` is written only for a character. */
 static escape_t read_escape(parser_t *p, uint32_t *cp) {
-  if (at_end(p)) {
-    return ESCAPE_BAD;
-  }
-  uint8_t c = p->text[p->at++];
-  switch (c) {
-    case '"':
-    case '\\':
-    case '/': *cp = c; return ESCAPE_CHAR;
-    case 'b': *cp = 0x08U; return ESCAPE_CHAR;
-    case 'f': *cp = 0x0CU; return ESCAPE_CHAR;
-    case 'n': *cp = 0x0AU; return ESCAPE_CHAR;
-    case 'r': *cp = 0x0DU; return ESCAPE_CHAR;
-    case 't': *cp = 0x09U; return ESCAPE_CHAR;
-    case 'u': break;
-    default: return ESCAPE_BAD;
-  }
-  uint32_t first = 0U;
-  if (!hex4(p, &first)) {
-    return ESCAPE_BAD;
-  }
-  if (first >= 0xD800U && first < 0xDC00U) {
-    size_t after_first = p->at;
-    uint32_t second = 0U;
-    if (expect(p, "\\u") && hex4(p, &second) && second >= 0xDC00U && second < 0xE000U) {
-      *cp = 0x10000U + ((first - 0xD800U) << 10) + (second - 0xDC00U);
-      return ESCAPE_CHAR;
-    }
-    /* A high surrogate without its low one; what follows is read afresh. */
-    p->at = after_first;
-    return ESCAPE_LONE;
-  }
-  if (first >= 0xDC00U && first < 0xE000U) {
-    return ESCAPE_LONE;
-  }
-  *cp = first;
-  return ESCAPE_CHAR;
+  uint32_t value;
+  size_t next;
+  int kind = femu_rtdb_json_escape(p->text, p->len, p->at, &value, &next);
+  p->at = next;
+  if (kind == FEMU_RTDB_JSON_ESCAPE_CHAR) *cp = value;
+  return (escape_t)kind;
 }
 
 /* What a lone surrogate is read as in a key or a value: false when it refuses the text. */
@@ -681,7 +603,7 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
       if (escape == ESCAPE_BAD || (escape == ESCAPE_LONE && !lone_replacement(p, key, &cp))) {
         return false;
       }
-      n += put_scalar(bytes + n, cp);
+      n += femu_rtdb_json_put_scalar(bytes + n, cp);
       continue;
     }
     size_t width = femu_utf8_step(p->text, p->len, p->at);

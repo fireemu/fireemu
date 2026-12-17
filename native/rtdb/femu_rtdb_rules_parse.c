@@ -17,17 +17,32 @@
 #include <string.h>
 
 #include "femu_rtdb_rules_java_chars.h"
+#include "femu_rtdb_rules_lex_scan.h"
 
 /* --- Character classes --- */
 
-static bool unit_in_ranges(const femu_rtdb_rules_unit_range_t *ranges, size_t count, uint32_t cp) {
+/* Whether `cp` lies in one of the `count` ranges, which are sorted and apart. */
+static bool unit_in_ranges(_array const femu_rtdb_rules_unit_range_t *ranges, size_t count, uint32_t cp)
+  _requires(ranges._length == count)
+  _requires(_forall(size_t i, i < count ==> ranges[i].lo <= ranges[i].hi))
+  _requires(_forall(size_t i, _forall(size_t j, (i < j && j < count) ==> ranges[i].hi < ranges[j].lo)))
+  _ensures(return == _exists(size_t i, i < count && ranges[i].lo <= cp && cp <= ranges[i].hi))
+{
   if (cp > 0xFFFFU) return false;
-  size_t lo = 0U, hi = count;
-  while (lo < hi) {
+  size_t lo = 0U;
+  size_t hi = count;
+  while (lo < hi)
+    _invariant(lo <= hi && hi <= count && ranges._length == count)
+    _invariant(_forall(size_t i, i < lo ==> ranges[i].hi < cp))
+    _invariant(_forall(size_t i, (hi <= i && i < count) ==> cp < ranges[i].lo))
+    _decreases(hi - lo)
+  {
     size_t mid = lo + (hi - lo) / 2U;
     if (ranges[mid].hi < cp) {
+      _assert(_forall(size_t i, i <= mid ==> ranges[i].hi < cp));
       lo = mid + 1U;
     } else if (ranges[mid].lo > cp) {
+      _assert(_forall(size_t i, (mid <= i && i < count) ==> cp < ranges[i].lo));
       hi = mid;
     } else {
       return true;
@@ -57,17 +72,6 @@ static bool is_line_terminator(uint32_t c)
   _ensures(return == (c == 10 || c == 13 || c == 8232 || c == 8233))
 {
   return c == '\n' || c == '\r' || c == 0x2028U || c == 0x2029U;
-}
-
-/* The format characters the reader drops from names and regular-expression literals and skips between tokens:
- * Java's FORMAT characters above U+007F, U+FEFF aside (white space there). A string literal keeps them. */
-static bool is_format(uint32_t c) { return c > 0x7FU && c != 0xFEFFU && femu_rtdb_rules_java_format(c); }
-
-/* Whether `c` separates tokens: tab, vertical tab, form feed, space, U+00A0, U+FEFF, Java's space separators, the
- * line terminators and the format characters. U+0085 is none of these there (it is part of a name). */
-static bool is_space(uint32_t c) {
-  return c == '\t' || c == 0x0BU || c == 0x0CU || c == ' ' || c == 0xA0U || c == 0xFEFFU ||
-         femu_rtdb_rules_java_space_separator(c) || is_line_terminator(c) || is_format(c);
 }
 
 static bool is_ascii_digit(uint32_t c)
@@ -339,65 +343,36 @@ static bool scratch_push(parser_t *p, size_t *len, uint32_t c) {
 static bool has_char(const parser_t *p, size_t at) { return at < p->n; }
 
 /* The first index from `i` on that holds no format character. */
-static size_t past_format(const parser_t *p, size_t i) {
-  while (i < p->n && is_format(p->chars[i])) i++;
-  return i;
-}
+static size_t past_format(const parser_t *p, size_t i) { return femu_rtdb_lex_past_format(p->chars, p->n, i); }
 
 static void skip_format(parser_t *p) { p->at = past_format(p, p->at); }
 
 /* Skips white space and comments, which JavaScript reads anywhere: `//` to the end of the line and block comments.
  * The reader skips format characters while it reads the comment marks too. */
 static bool skip_space(parser_t *p) {
-  for (;;) {
-    if (!has_char(p, p->at)) return true;
-    uint32_t c = p->chars[p->at];
-    if (is_space(c)) {
-      if (is_line_terminator(c)) p->newline = true;
-      p->at++;
-      continue;
-    }
-    size_t second = past_format(p, p->at + 1U);
-    if (c != '/' || !has_char(p, second)) return true;
-    if (p->chars[second] == '/') {
-      p->at = second;
-      while (has_char(p, p->at) && !is_line_terminator(p->chars[p->at])) p->at++;
-    } else if (p->chars[second] == '*') {
-      size_t i = second + 1U;
-      for (;;) {
-        if (!has_char(p, i)) {
-          fail_at(p, p->n, "unterminated comment");
-          return false;
-        }
-        if (p->chars[i] == '*') {
-          size_t after = past_format(p, i + 1U);
-          if (has_char(p, after) && p->chars[after] == '/') {
-            p->at = after + 1U;
-            break;
-          }
-        }
-        i++;
-      }
-    } else {
-      return true;
-    }
+  bool newline;
+  bool closed;
+  size_t end = femu_rtdb_lex_space_end(p->chars, p->n, p->at, &newline, &closed);
+  if (!closed) {
+    fail_at(p, p->n, "unterminated comment");
+    return false;
   }
+  if (newline) p->newline = true;
+  p->at = end;
+  return true;
 }
 
 /* Whether the character `ahead` places on, format characters skipped, is a digit. */
-static bool peek_digit(const parser_t *p, size_t ahead) {
-  size_t at = past_format(p, p->at + ahead);
-  return has_char(p, at) && is_ascii_digit(p->chars[at]);
-}
+static bool peek_digit(const parser_t *p, size_t ahead) { return femu_rtdb_lex_digit_ahead(p->chars, p->n, p->at + ahead); }
 
 /* Where the official emulator's parser stands after a token that ends at `end` and needed a character of lookahead
  * to end: one past it, unless that is the end of the text. */
-static size_t after_lookahead(const parser_t *p, size_t end) {
-  size_t next = past_format(p, end);
-  return next < p->n ? next + 1U : next;
-}
+static size_t after_lookahead(const parser_t *p, size_t end) { return femu_rtdb_lex_after_lookahead(p->chars, p->n, end); }
 
-static bool is_radix_digit(uint32_t c, uint32_t radix) {
+static bool is_radix_digit(uint32_t c, uint32_t radix)
+  _ensures(radix == 16 ==> return == ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)))
+  _ensures(radix != 16 ==> return == (c >= 48 && c <= 57))
+{
   if (radix == 16U) return femu_rtdb_rules_hex_value(c) < 16U;
   return is_ascii_digit(c);
 }
@@ -421,11 +396,9 @@ static size_t lex_digits(parser_t *p, uint32_t radix) {
 
 /* Takes the next character, read past format characters, when it is `a` or `b`; 0 otherwise. */
 static uint32_t lex_next_is(parser_t *p, uint32_t a, uint32_t b) {
-  size_t saved = p->at;
-  skip_format(p);
-  if (has_char(p, p->at) && (p->chars[p->at] == a || p->chars[p->at] == b)) return p->chars[p->at++];
-  p->at = saved;
-  return 0U;
+  uint32_t taken;
+  p->at = femu_rtdb_lex_next_is(p->chars, p->n, p->at, a, b, &taken);
+  return taken;
 }
 
 /* The value of `len` digits in `radix`, accumulated in a double as the JavaScript reader does. */
@@ -1093,7 +1066,7 @@ static bool lex_regex(parser_t *p, size_t start, token_t *out) {
       return false;
     }
     uint32_t c = p->chars[p->at++];
-    if (is_format(c)) continue; /* Dropped from the pattern, as there. */
+    if (femu_rtdb_lex_is_format(c)) continue; /* Dropped from the pattern, as there. */
     if (is_line_terminator(c)) {
       fail_at(p, p->at, "unterminated regular expression literal");
       return false;
@@ -1208,7 +1181,7 @@ static bool lex_name(parser_t *p, size_t start, bool escaped, token_t *out) {
     }
     if (!has_char(p, p->at)) break;
     uint32_t c = p->chars[p->at];
-    if (is_format(c)) {
+    if (femu_rtdb_lex_is_format(c)) {
       p->at++; /* Dropped from the name (`tr<U+200B>ue` is `true`). */
     } else if (c == '\\') {
       p->at++;

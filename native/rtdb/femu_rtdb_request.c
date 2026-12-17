@@ -736,25 +736,81 @@ static size_t java_space_width(const uint8_t *text, size_t len, size_t at) {
   return 0U;
 }
 
-static bool is_digit(uint8_t b) { return b >= (uint8_t)'0' && b <= (uint8_t)'9'; }
-static bool is_alpha(uint8_t b) { return (b >= (uint8_t)'a' && b <= (uint8_t)'z') || (b >= (uint8_t)'A' && b <= (uint8_t)'Z'); }
+static bool is_digit(uint8_t b)
+  _ensures(return == (b >= 48 && b <= 57))
+{
+  return b >= (uint8_t)'0' && b <= (uint8_t)'9';
+}
+
+static bool is_alpha(uint8_t b)
+  _ensures(return == ((b >= 97 && b <= 122) || (b >= 65 && b <= 90)))
+{
+  return (b >= (uint8_t)'a' && b <= (uint8_t)'z') || (b >= (uint8_t)'A' && b <= (uint8_t)'Z');
+}
+
+/* Rust's `f64::from_str` grammar for an unsigned decimal, as a function for the contract of decimal_grammar: 1 when the
+ * whole text is digits with an optional point (a digit on at least one side) and an optional exponent with digits. */
+_include_pulse(RtdbRequestDecimal,
+  module S = FStar.Seq
+  let ch (s: S.seq FStar.UInt8.t) (j: nat) : int = if j < S.length s then FStar.UInt8.v (S.index s j) else (-1)
+  let digit (c: int) = 48 <= c && c <= 57
+  let rec digits_end (s: S.seq FStar.UInt8.t) (i: nat)
+    : Tot (r: nat{i <= r /\ (i <= S.length s ==> r <= S.length s)}) (decreases (if i < S.length s then S.length s - i else 0)) =
+    if i < S.length s && digit (ch s i) then digits_end s (i + 1) else i
+  let after_fraction (s: S.seq FStar.UInt8.t) : nat =
+    let a = digits_end s 0 in if a < S.length s && ch s a = 46 then digits_end s (a + 1) else a
+  let digit_count (s: S.seq FStar.UInt8.t) : int =
+    let a = digits_end s 0 in if a < S.length s && ch s a = 46 then a + (digits_end s (a + 1) - (a + 1)) else a
+  let accepted (s: S.seq FStar.UInt8.t) : nat =
+    let n = S.length s in
+    let b = after_fraction s in
+    if digit_count s = 0 then 0
+    else if b < n && (ch s b = 101 || ch s b = 69) then
+      (let c = if b + 1 < n && (ch s (b + 1) = 43 || ch s (b + 1) = 45) then b + 2 else b + 1 in
+       let d = digits_end s c in
+       if d = c then 0 else if d = n then 1 else 0)
+    else if b = n then 1 else 0
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The end of the ASCII digits of `text` from `i`. */
+static size_t digits_end(_array const uint8_t *text, size_t len, size_t i)
+  _requires(text._length == len && i <= len)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbRequestDecimal.digits_end (reveal val_text) (SizeT.v $(i))))
+  _ensures(i <= return && return <= len)
+{
+  size_t at = i;
+  while (at < len && is_digit(text[at]))
+    _invariant(i <= at && at <= len && text._length == len)
+    _invariant((_Bool)_inline_pulse(RtdbRequestDecimal.digits_end (reveal val_text) (SizeT.v $(i)) =
+                                    RtdbRequestDecimal.digits_end (reveal val_text) (SizeT.v $(at))))
+    _decreases(len - at)
+  {
+    at++;
+  }
+  return at;
+}
 
 /* Rust's `f64::from_str` grammar for an unsigned ASCII text without letters other than the exponent's: digits with
  * an optional point (a digit on at least one side) and an optional exponent. */
-static bool decimal_grammar(const uint8_t *text, size_t len) {
-  size_t i = 0U, digits = 0U;
-  while (i < len && is_digit(text[i])) i++, digits++;
+static bool decimal_grammar(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(return == (_Bool)_inline_pulse(RtdbRequestDecimal.accepted (reveal val_text) = 1))
+{
+  size_t whole = digits_end(text, len, 0U);
+  size_t i = whole;
+  size_t digits = whole;
   if (i < len && text[i] == (uint8_t)'.') {
-    i++;
-    while (i < len && is_digit(text[i])) i++, digits++;
+    size_t end = digits_end(text, len, i + 1U);
+    digits = whole + (end - (i + 1U));
+    i = end;
   }
   if (digits == 0U) return false;
   if (i < len && (text[i] == (uint8_t)'e' || text[i] == (uint8_t)'E')) {
-    i++;
-    if (i < len && (text[i] == (uint8_t)'+' || text[i] == (uint8_t)'-')) i++;
-    size_t exponent = 0U;
-    while (i < len && is_digit(text[i])) i++, exponent++;
-    if (exponent == 0U) return false;
+    size_t sign = i + 1U;
+    size_t start = sign < len && (text[sign] == (uint8_t)'+' || text[sign] == (uint8_t)'-') ? sign + 1U : sign;
+    size_t exponent_end = digits_end(text, len, start);
+    if (exponent_end == start) return false;
+    i = exponent_end;
   }
   return i == len;
 }

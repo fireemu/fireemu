@@ -34,6 +34,11 @@ size_t femu_rtdb_key_find_forbidden(_array const uint8_t *key, size_t len)
 
 bool femu_rtdb_key_int_value(_array const uint8_t *key, size_t len, _out int64_t *out_value)
   _requires(key._length == len)
+  _ensures(return == (len >= 1 + FEMU_RTDB_KEY_SIGN_LEN(key, len) &&
+                      _forall(size_t k, (FEMU_RTDB_KEY_SIGN_LEN(key, len) <= k && k < len) ==> FEMU_RTDB_DIGIT_SPEC(key[k])) &&
+                      _forall(size_t k, k <= len ==> FEMU_RTDB_KEY_VALUE(k) <= 9999999999)))
+  _ensures(return ==> (_specint)*out_value == (FEMU_RTDB_KEY_SIGN_LEN(key, len) == 1 ? -FEMU_RTDB_KEY_VALUE(len) : FEMU_RTDB_KEY_VALUE(len)))
+  _ensures(return ==> FEMU_RTDB_KEY_VALUE(len) >= 0)
   _ensures(return ==> len >= 1)
   _ensures(return ==> *out_value >= -9999999999 && *out_value <= 9999999999)
   _ensures(return ==> _forall(size_t k, (k < len && !(k == 0 && key[0] == 45)) ==> FEMU_RTDB_DIGIT_SPEC(key[k])))
@@ -53,8 +58,11 @@ bool femu_rtdb_key_int_value(_array const uint8_t *key, size_t len, _out int64_t
   }
   /* Leading zeros are free. */
   while (at < len && key[at] == 48U)
-    _invariant(at <= len && (negative ==> (len >= 2 && key[0] == 45 && at >= 1)) && (!negative ==> key[0] != 45))
-    _invariant(_forall(size_t k, (k < at && !(k == 0 && negative)) ==> FEMU_RTDB_DIGIT_SPEC(key[k])))
+    _invariant(at <= len && key._length == len && (negative ==> (len >= 2 && key[0] == 45 && at >= 1)) && (!negative ==> (key[0] != 45 || len == 0)))
+    _invariant(at >= FEMU_RTDB_KEY_SIGN_LEN(key, len))
+    _invariant(_forall(size_t k, (FEMU_RTDB_KEY_SIGN_LEN(key, len) <= k && k < at) ==> FEMU_RTDB_DIGIT_SPEC(key[k])))
+    _invariant(_forall(size_t k, k <= at ==> FEMU_RTDB_KEY_VALUE(k) == 0))
+    _decreases(len - at)
   {
     at = at + 1U;
   }
@@ -62,12 +70,22 @@ bool femu_rtdb_key_int_value(_array const uint8_t *key, size_t len, _out int64_t
      exceeds 999999999: one more digit would be the eleventh. */
   int64_t value = 0;
   while (at < len)
-    _invariant(at <= len && value >= 0 && value <= 9999999999)
+    _invariant(at <= len && key._length == len && value >= 0 && value <= 9999999999)
     _invariant((negative ==> (len >= 2 && key[0] == 45 && at >= 1)) && (!negative ==> key[0] != 45))
-    _invariant(_forall(size_t k, (k < at && !(k == 0 && negative)) ==> FEMU_RTDB_DIGIT_SPEC(key[k])))
+    _invariant(at >= FEMU_RTDB_KEY_SIGN_LEN(key, len) && negative == (FEMU_RTDB_KEY_SIGN_LEN(key, len) == 1))
+    _invariant(_forall(size_t k, (FEMU_RTDB_KEY_SIGN_LEN(key, len) <= k && k < at) ==> FEMU_RTDB_DIGIT_SPEC(key[k])))
+    _invariant((_specint)value == FEMU_RTDB_KEY_VALUE(at))
+    _invariant(_forall(size_t k, k <= at ==> FEMU_RTDB_KEY_VALUE(k) <= 9999999999))
+    _decreases(len - at)
   {
     uint8_t c = key[at];
-    if (c < 48U || c > 57U || value > 999999999) {
+    if (c < 48U || c > 57U) {
+      _assert(!FEMU_RTDB_DIGIT_SPEC(key[at]));
+      *out_value = 0;
+      return false;
+    }
+    if (value > 999999999) {
+      _assert(_exists(size_t k, k == at + 1 && FEMU_RTDB_KEY_VALUE(k) > 9999999999));
       *out_value = 0;
       return false;
     }
@@ -153,9 +171,33 @@ static size_t decode_at(_array const uint8_t *s, size_t len, size_t at, _out uin
   return width;
 }
 
+/* The 32-bit integer a key spells (`-?0*\d{1,10}` within the i32 range). */
+bool femu_rtdb_key_int32(_array const uint8_t *key, size_t len, _out int32_t *out)
+  _requires(key._length == len)
+  _ensures(return == (len >= 1 + FEMU_RTDB_KEY_SIGN_LEN(key, len) &&
+                      _forall(size_t k, (FEMU_RTDB_KEY_SIGN_LEN(key, len) <= k && k < len) ==> FEMU_RTDB_DIGIT_SPEC(key[k])) &&
+                      _forall(size_t k, k <= len ==> FEMU_RTDB_KEY_VALUE(k) <= 9999999999) &&
+                      (FEMU_RTDB_KEY_SIGN_LEN(key, len) == 1 ? FEMU_RTDB_KEY_VALUE(len) <= 2147483648 : FEMU_RTDB_KEY_VALUE(len) <= 2147483647)))
+  _ensures(return ==> (_specint)*out == (FEMU_RTDB_KEY_SIGN_LEN(key, len) == 1 ? -FEMU_RTDB_KEY_VALUE(len) : FEMU_RTDB_KEY_VALUE(len)))
+{
+  *out = 0;
+  int64_t value = 0;
+  if (!femu_rtdb_key_int_value(key, len, &value)) return false;
+  if (value < -2147483648 || value > 2147483647) return false;
+  *out = (int32_t)value;
+  return true;
+}
+
 #ifndef C2PULSE
 
 /* --- Key API --- */
+
+bool femu_rtdb_key_as_int(const uint8_t *key, size_t len, int32_t *out) {
+  int32_t value;
+  if (key == NULL || !femu_rtdb_key_int32(key, len, &value)) return false;
+  *out = value; /* `*out` stays as it was when the key is no integer */
+  return true;
+}
 
 femu_rtdb_err_t femu_rtdb_validate_key(const uint8_t *key, size_t len) {
   if (key == NULL || len == 0U) {
@@ -165,18 +207,6 @@ femu_rtdb_err_t femu_rtdb_validate_key(const uint8_t *key, size_t len) {
     return FEMU_RTDB_ERR_INVALID_KEY;
   }
   return FEMU_RTDB_OK;
-}
-
-bool femu_rtdb_key_as_int(const uint8_t *key, size_t len, int32_t *out) {
-  int64_t value = 0;
-  if (key == NULL || !femu_rtdb_key_int_value(key, len, &value)) {
-    return false;
-  }
-  if (value < (int64_t)INT32_MIN || value > (int64_t)INT32_MAX) {
-    return false;
-  }
-  *out = (int32_t)value;
-  return true;
 }
 
 int femu_rtdb_utf16_cmp(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {

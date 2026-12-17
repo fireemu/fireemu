@@ -171,4 +171,105 @@ static inline bool femu_rtdb_rest_opaque_token_shape(_array const uint8_t *token
   return true;
 }
 
+/* The value of the decimal digits of a key from `lo` up to `hi`, as a function for the contracts below. */
+_include_pulse(RtdbRestDecimal,
+  let rec value (s: Seq.seq FStar.UInt8.t) (lo: nat) (hi: nat) : Tot int (decreases (if hi > lo then hi - lo else 0)) =
+    if hi <= lo || hi > Seq.length s then 0
+    else 10 * value s lo (hi - 1) + (FStar.UInt8.v (Seq.index s (hi - 1)) - 48)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_RTDB_REST_DIGIT(b) ((b) >= 48 && (b) <= 57)
+#define FEMU_RTDB_REST_KEY_VALUE(hi) (_specint)_inline_pulse(RtdbRestDecimal.value (reveal val_key) 0 (SizeT.v $(hi)))
+#define FEMU_RTDB_REST_U64_MAX 18446744073709551615
+
+/* `acc * 10 + digit` when that is at most 2^64 - 1; `*fits` says whether. */
+static inline uint64_t femu_rtdb_rest_decimal_step(uint64_t acc, uint64_t digit, _out bool *fits)
+  _requires(digit <= 9)
+  _ensures(*fits == ((_specint)acc * 10 + digit <= FEMU_RTDB_REST_U64_MAX))
+  _ensures(*fits ==> (_specint)return == (_specint)acc * 10 + digit)
+{
+  *fits = acc <= (UINT64_MAX - digit) / 10U;
+  return *fits ? acc * 10U + digit : acc;
+}
+
+/* Whether a key is a canonical array index: digits without a leading zero (`0` itself is one), worth at most 2^64 - 1
+ * at every prefix; then its value. */
+static inline bool femu_rtdb_rest_index_key(_array const uint8_t *key, size_t len, _out uint64_t *value)
+  _requires(key._length == len)
+  _ensures(return == (len >= 1 && (len == 1 || key[0] != 48) && _forall(size_t j, j < len ==> FEMU_RTDB_REST_DIGIT(key[j])) &&
+                      _forall(size_t k, k <= len ==> FEMU_RTDB_REST_KEY_VALUE(k) <= FEMU_RTDB_REST_U64_MAX)))
+  _ensures(return ==> (_specint)*value == FEMU_RTDB_REST_KEY_VALUE(len))
+{
+  *value = 0U;
+  if (len == 0U || (len > 1U && key[0] == 48U)) return false;
+  uint64_t acc = 0U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && key._length == len)
+    _invariant(_forall(size_t j, j < i ==> FEMU_RTDB_REST_DIGIT(key[j])))
+    _invariant((_specint)acc == FEMU_RTDB_REST_KEY_VALUE(i))
+    _invariant(_forall(size_t k, k <= i ==> FEMU_RTDB_REST_KEY_VALUE(k) <= FEMU_RTDB_REST_U64_MAX))
+    _decreases(len - i)
+  {
+    uint8_t b = key[i];
+    if (b < 48U || b > 57U) {
+      _assert(!FEMU_RTDB_REST_DIGIT(key[i]));
+      return false;
+    }
+    bool fits;
+    uint64_t next = femu_rtdb_rest_decimal_step(acc, (uint64_t)(b - 48U), &fits);
+    if (!fits) {
+      _assert(_exists(size_t k, k == i + 1 && FEMU_RTDB_REST_KEY_VALUE(k) > FEMU_RTDB_REST_U64_MAX));
+      return false;
+    }
+    acc = next;
+    i = i + 1U;
+  }
+  *value = acc;
+  return true;
+}
+
+/* The array length selected children render as: one past the largest index `max` of `count` children, when it is below
+ * twice their number. */
+static inline bool femu_rtdb_rest_array_length(uint64_t max, uint64_t count, _out uint64_t *length)
+  _ensures(return == ((_specint)count * 2 <= FEMU_RTDB_REST_U64_MAX && (_specint)max < (_specint)count * 2))
+  _ensures(return ==> (_specint)*length == (_specint)max + 1)
+{
+  *length = 0U;
+  if (count > UINT64_MAX / 2U || max >= count * 2U) return false;
+  *length = max + 1U;
+  return true;
+}
+
+#define FEMU_RTDB_REST_FRAME_VALUE(hi) (_specint)_inline_pulse(RtdbRestDecimal.value (reveal val_frame) 0 (SizeT.v $(hi)))
+
+/* Whether a WebSocket frame announces how many frames a message comes in: 1 to 6 ASCII digits; then that number. */
+static inline bool femu_rtdb_ws_fragment_count(_array const uint8_t *frame, size_t len, _out uint32_t *count)
+  _requires(frame._length == len)
+  _ensures(return == (len >= 1 && len <= 6 && _forall(size_t j, j < len ==> FEMU_RTDB_REST_DIGIT(frame[j]))))
+  _ensures(return ==> (_specint)*count == FEMU_RTDB_REST_FRAME_VALUE(len))
+{
+  *count = 0U;
+  if (len < 1U || len > 6U) return false;
+  uint32_t acc = 0U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= 6 && frame._length == len)
+    _invariant(_forall(size_t j, j < i ==> FEMU_RTDB_REST_DIGIT(frame[j])))
+    _invariant((_specint)acc == FEMU_RTDB_REST_FRAME_VALUE(i))
+    _invariant(acc < 1000000 && (i == 0 ==> acc == 0) && (i == 1 ==> acc < 10) && (i == 2 ==> acc < 100) && (i == 3 ==> acc < 1000) && (i == 4 ==> acc < 10000) && (i == 5 ==> acc < 100000))
+    _decreases(len - i)
+  {
+    uint8_t b = frame[i];
+    if (b < 48U || b > 57U) {
+      _assert(!FEMU_RTDB_REST_DIGIT(frame[i]));
+      return false;
+    }
+    acc = acc * 10U + (uint32_t)(b - 48U);
+    i = i + 1U;
+  }
+  *count = acc;
+  return true;
+}
+
 #endif

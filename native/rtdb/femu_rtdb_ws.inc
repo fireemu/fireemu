@@ -1339,11 +1339,9 @@ int femu_rtdb_ws_receive(ws_t *ws, femu_slice_t frame, int64_t now, const femu_r
     if (frame.len && !femu_rtdb_text_append(&ws->joined, frame.ptr, frame.len)) return -1;
     if (--ws->remaining) return 0;
     frame = femu_slice_from_bytes(ws->joined.bytes, ws->joined.len);
-  } else if (frame.len && frame.len <= 6) {
-    uint32_t count = 0;
-    size_t i = 0;
-    while (i < frame.len && frame.ptr[i] >= '0' && frame.ptr[i] <= '9') count = count * 10U + frame.ptr[i++] - '0';
-    if (i == frame.len) {
+  } else {
+    uint32_t count;
+    if (femu_rtdb_ws_fragment_count(frame.ptr, frame.len, &count)) {
       ws->remaining = count;
       return 0;
     }

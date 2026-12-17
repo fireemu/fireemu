@@ -217,6 +217,7 @@ static void key_at(_array const uint8_t *text, size_t len, uint32_t index, _out 
 #ifndef C2PULSE
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_coverage.h"
+#include "femu_rtdb_rules_eval_scan.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -364,42 +365,13 @@ static size_t text_len(const val_t *v) { return v->kind == V_STR || v->kind == V
 
 /* --- Text --- */
 
-/* The next code point of UTF-8 (or WTF-8: a surrogate as three bytes) `s` at `*at`. */
-static uint32_t utf8_next(const uint8_t *s, size_t len, size_t *at) {
-  uint8_t b = s[*at];
-  if (b < 0x80U) {
-    *at += 1U;
-    return b;
-  }
-  if (b < 0xE0U && *at + 1U < len) {
-    uint32_t c = ((uint32_t)(b & 0x1FU) << 6) | (s[*at + 1U] & 0x3FU);
-    *at += 2U;
-    return c;
-  }
-  if (b < 0xF0U && *at + 2U < len) {
-    uint32_t c = ((uint32_t)(b & 0x0FU) << 12) | ((uint32_t)(s[*at + 1U] & 0x3FU) << 6) | (s[*at + 2U] & 0x3FU);
-    *at += 3U;
-    return c;
-  }
-  if (*at + 3U < len) {
-    uint32_t c = ((uint32_t)(b & 0x07U) << 18) | ((uint32_t)(s[*at + 1U] & 0x3FU) << 12) |
-                 ((uint32_t)(s[*at + 2U] & 0x3FU) << 6) | (s[*at + 3U] & 0x3FU);
-    *at += 4U;
-    return c;
-  }
-  *at = len;
-  return 0xFFFDU;
-}
-
-
-
 /* The UTF-16 units of UTF-8 (or WTF-8) text, in the arena. */
 static bool units_of_utf8(eval_t *ev, const uint8_t *s, size_t len, uint16_t **out, size_t *out_len) {
   uint16_t *units = (uint16_t *)ev_alloc(ev, (len * 2U + 1U) * sizeof(uint16_t) / 2U * 2U);
   if (units == NULL) return false;
   size_t n = 0U;
   for (size_t at = 0U; at < len;) {
-    uint32_t c = utf8_next(s, len, &at);
+    uint32_t c = femu_rtdb_eval_utf8_next(s, len, &at);
     if (c >= 0x10000U) {
       units[n++] = (uint16_t)(0xD800U + ((c - 0x10000U) >> 10));
       units[n++] = (uint16_t)(0xDC00U + ((c - 0x10000U) & 0x3FFU));
@@ -512,7 +484,7 @@ bool femu_rtdb_rules_java_int(const uint8_t *text, size_t len, int32_t *out) {
   if (at == len) return false;
   int64_t value = 0;
   while (at < len) {
-    int digit = decimal_digit(utf8_next(text, len, &at));
+    int digit = decimal_digit(femu_rtdb_eval_utf8_next(text, len, &at));
     if (digit < 0) return false;
     if (value > (INT64_MAX - digit) / 10) return false;
     value = value * 10 + digit;
@@ -521,23 +493,6 @@ bool femu_rtdb_rules_java_int(const uint8_t *text, size_t len, int32_t *out) {
   if (value < INT32_MIN || value > INT32_MAX) return false;
   *out = (int32_t)value;
   return true;
-}
-
-/* Code points whose case Java 21 maps otherwise than the reference's newer tables (eval.rs:588 `CASE_DIFFERS`): a
- * case change of a string holding one is an error. */
-static const uint32_t kCaseDiffers[22][2] = {
-    {0x019B, 0x019B}, {0x0264, 0x0264}, {0x0277, 0x0277}, {0x027C, 0x027C}, {0x1C89, 0x1C8A},
-    {0xA7CB, 0xA7CF}, {0xA7D2, 0xA7D5}, {0xA7DA, 0xA7DD}, {0xA7E2, 0xA7E2}, {0xAB4B, 0xAB4C},
-    {0xAB6C, 0xAB6D}, {0x10D50, 0x10D65}, {0x10D70, 0x10D85}, {0x16EA0, 0x16EB8}, {0x16EBB, 0x16ED3},
-    {0x1DF40, 0x1DF41}, {0x1DF48, 0x1DF4B}, {0x1DF4D, 0x1DF4E}, {0x1DF51, 0x1DF52}, {0x1DF68, 0x1DF6F},
-    {0x1DF72, 0x1DF7F}, {0x1DF95, 0x1DF95},
-};
-
-static bool case_differs(uint32_t c) {
-  for (size_t i = 0U; i < 22U; i++) {
-    if (c >= kCaseDiffers[i][0] && c <= kCaseDiffers[i][1]) return true;
-  }
-  return false;
 }
 
 static const femu_rtdb_rules_case_entry_t *case_find(const femu_rtdb_rules_case_entry_t *table, size_t count,
@@ -608,7 +563,7 @@ static size_t case_map(const uint32_t *cps, size_t n, size_t i, bool lower, uint
 static bool case_measure(const uint32_t *cps, size_t n, bool lower, size_t room, bool utf16, size_t *size,
                          size_t *count) {
   for (size_t i = 0U; i < n; i++) {
-    if (case_differs(cps[i])) return false;
+    if (femu_rtdb_eval_case_differs(cps[i])) return false;
     if (lower && cps[i] == 0x03A3U) {
       bool before = i == 0U || cps[i - 1U] == ' ' || plain_letter(cps[i - 1U]);
       bool after = i + 1U == n || cps[i + 1U] == ' ' || plain_letter(cps[i + 1U]);
@@ -633,7 +588,7 @@ bool femu_rtdb_rules_java_case(const uint8_t *text, size_t len, bool lower, size
   uint32_t *cps = (uint32_t *)malloc((len + 1U) * sizeof(uint32_t));
   if (cps == NULL) return false;
   size_t n = 0U;
-  for (size_t at = 0U; at < len;) cps[n++] = utf8_next(text, len, &at);
+  for (size_t at = 0U; at < len;) cps[n++] = femu_rtdb_eval_utf8_next(text, len, &at);
   size_t size = 0U, count = 0U;
   bool ok = case_measure(cps, n, lower, room, false, &size, &count);
   uint8_t *result = ok ? (uint8_t *)malloc(size + 1U) : NULL;
@@ -1106,19 +1061,6 @@ static femu_rtdb_rules_method_t method_named(const uint8_t *name, size_t len) {
   return FEMU_RTDB_RULES_M_NONE;
 }
 
-static bool is_string_method(femu_rtdb_rules_method_t m) {
-  return m == FEMU_RTDB_RULES_M_CONTAINS || m == FEMU_RTDB_RULES_M_BEGINS_WITH || m == FEMU_RTDB_RULES_M_ENDS_WITH ||
-         m == FEMU_RTDB_RULES_M_REPLACE || m == FEMU_RTDB_RULES_M_TO_LOWER_CASE ||
-         m == FEMU_RTDB_RULES_M_TO_UPPER_CASE || m == FEMU_RTDB_RULES_M_MATCHES;
-}
-
-static bool is_snapshot_method(femu_rtdb_rules_method_t m) {
-  return m == FEMU_RTDB_RULES_M_VAL || m == FEMU_RTDB_RULES_M_CHILD || m == FEMU_RTDB_RULES_M_PARENT ||
-         m == FEMU_RTDB_RULES_M_HAS_CHILD || m == FEMU_RTDB_RULES_M_HAS_CHILDREN || m == FEMU_RTDB_RULES_M_EXISTS ||
-         m == FEMU_RTDB_RULES_M_GET_PRIORITY || m == FEMU_RTDB_RULES_M_IS_NUMBER || m == FEMU_RTDB_RULES_M_IS_STRING ||
-         m == FEMU_RTDB_RULES_M_IS_BOOLEAN;
-}
-
 static bool method_value(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, val_t *out) {
   val_t *receiver = (val_t *)ev_alloc(ev, sizeof(val_t));
   if (receiver == NULL) return false;
@@ -1165,17 +1107,17 @@ static bool member(eval_t *ev, const val_t *object, const uint8_t *name, size_t 
         *out = v_num((double)utf16_count(object->text, object->len));
         return true;
       }
-      if (!is_string_method(method_named(name, len))) return false;
+      if (!femu_rtdb_eval_is_string_method(method_named(name, len))) return false;
       return method_value(ev, object, method_named(name, len), out);
     case V_UNITS:
       if (name_is(name, len, "length")) {
         *out = v_num((double)object->len);
         return true;
       }
-      if (!is_string_method(method_named(name, len))) return false;
+      if (!femu_rtdb_eval_is_string_method(method_named(name, len))) return false;
       return method_value(ev, object, method_named(name, len), out);
     case V_SNAP:
-      if (!is_snapshot_method(method_named(name, len))) return false;
+      if (!femu_rtdb_eval_is_snapshot_method(method_named(name, len))) return false;
       return method_value(ev, object, method_named(name, len), out);
     case V_QUERY:
       if (name_is(name, len, "isOrderByChild")) return method_value(ev, object, FEMU_RTDB_RULES_M_IS_ORDER_BY_CHILD, out);
@@ -1298,27 +1240,6 @@ static bool ordering_path(eval_t *ev, const uint8_t *text, size_t len, val_t *ou
 
 /* --- Calls (eval.rs `call`, `units_call`, `snapshot_call`) --- */
 
-/* Whether a method called through a value takes `n` arguments (eval.rs `takes_arguments`). */
-static bool takes_arguments(femu_rtdb_rules_method_t m, size_t n) {
-  switch (m) {
-    case FEMU_RTDB_RULES_M_REPLACE:
-      return n == 2U;
-    case FEMU_RTDB_RULES_M_HAS_CHILDREN:
-      return n <= 1U;
-    case FEMU_RTDB_RULES_M_VAL:
-    case FEMU_RTDB_RULES_M_PARENT:
-    case FEMU_RTDB_RULES_M_EXISTS:
-    case FEMU_RTDB_RULES_M_GET_PRIORITY:
-    case FEMU_RTDB_RULES_M_IS_NUMBER:
-    case FEMU_RTDB_RULES_M_IS_STRING:
-    case FEMU_RTDB_RULES_M_IS_BOOLEAN:
-    case FEMU_RTDB_RULES_M_TO_LOWER_CASE:
-    case FEMU_RTDB_RULES_M_TO_UPPER_CASE:
-      return n == 0U;
-    default:
-      return n == 1U;
-  }
-}
 
 static bool snapshot_call(eval_t *ev, const val_t *snap, femu_rtdb_rules_method_t m, const val_t *args, size_t n,
                           val_t *out) {
@@ -1641,7 +1562,7 @@ static bool str_replace(eval_t *ev, const uint8_t *s, size_t n, const uint8_t *f
       w += to_len;
       if (at == n) break;
       size_t next = at;
-      (void)utf8_next(s, n, &next);
+      (void)femu_rtdb_eval_utf8_next(s, n, &next);
       memcpy(result + w, s + at, next - at);
       w += next - at;
       at = next;
@@ -1702,7 +1623,7 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
       size_t count_cp = 0;
       bool escaped = false, in_class = false;
       for (size_t i = 0; i < len;) {
-        uint32_t c = utf8_next(src, len, &i);
+        uint32_t c = femu_rtdb_eval_utf8_next(src, len, &i);
         /* The strict profile has no emulator-specific escapes, literal operators
          * at the start of alternatives, POSIX classes or non-ASCII folding. */
         if (!ev->who->jar_dialect) {
@@ -1797,7 +1718,7 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
           uint32_t *cps = (uint32_t *)ev_alloc(ev, (n + 1U) * sizeof(uint32_t));
           if (cps == NULL) return false;
           size_t points = 0U;
-          for (size_t at = 0U; at < n;) cps[points++] = utf8_next(s, n, &at);
+          for (size_t at = 0U; at < n;) cps[points++] = femu_rtdb_eval_utf8_next(s, n, &at);
           void *converted = NULL;
           size_t converted_len = 0U;
           if (!case_change(ev, cps, points, m == FEMU_RTDB_RULES_M_TO_LOWER_CASE, FEMU_RTDB_RULES_MAX_STRING_UNITS,
@@ -2110,7 +2031,7 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
         if (!eval(ev, callee, &method) || method.kind != V_METHOD) return false;
         if (!eval_arguments(ev, node, callee, &args, &count)) return false;
         femu_rtdb_rules_method_t m = (femu_rtdb_rules_method_t)method.method;
-        if (!takes_arguments(m, count)) return false;
+        if (!femu_rtdb_eval_takes_arguments(m, count)) return false;
         return call(ev, method.inner, m, args, count, out);
       }
       val_t object;

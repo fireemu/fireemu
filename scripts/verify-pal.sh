@@ -112,7 +112,6 @@ verify_kernel "femu_wire_scalar" "native/wire/femu_wire.c" ascii_tolower host_he
 verify_kernel "femu_ps_pb_wire_scalar" "native/pubsub/femu_ps_pb_wire.c" kind_is_varint kind_wire card_is_list kind_is_bytes kind_is_number kind_is_message pb_field_end
 verify_kernel "femu_json_esf_scalar" "native/json/femu_json_esf.c" fs_js_is_alnum
 verify_kernel "femu_json_scalar" "native/json/femu_json.c" map_escape_status scan_json_plain_run
-verify_kernel "femu_rtdb_json_scalar" "native/rtdb/femu_rtdb_json.c" hex_value
 verify_kernel "femu_unicode_scalar" "native/base/femu_unicode.h" fu_ignore fu_line fu_letter fu_mid fu_group
 verify_kernel "femu_order_key_scalar" "native/codec/femu_order_key.c" map_wire_status raw_f64_is_nan stuff_byte
 verify_kernel "femu_crypto_scalar" "native/crypto/femu_crypto.c" md5_rotl32 sha1_rotl32
@@ -473,5 +472,14 @@ verify_kernel "femu_fs_number" "native/services/femu_fs_number.h" femu_fs_is_dig
 verify_kernel "femu_fs_pipeline_args" "native/services/femu_fs_pipeline_args.h" femu_fs_arity_problem femu_fs_two_digits femu_fs_gmt_offset
 verify_kernel "femu_fs_admin_text" "native/services/femu_fs_admin_text.h" femu_fs_trim_start femu_fs_trim_end femu_fs_last_segment_start
 verify_kernel "femu_fs_partition_token" "native/services/femu_fs_partition_token.h" femu_fs_partition_token
+# lane prove-rtdb-all: Realtime Database rules reader (white space, comments, format characters, lookahead), evaluator (UTF-8 decoding, case exceptions, methods), REST (array indexes, WebSocket fragment counts), request numbers
+verify_kernel "femu_rtdb_lex_scan" "native/rtdb/femu_rtdb_rules_lex_scan.h" femu_rtdb_lex_is_format femu_rtdb_lex_is_line_terminator femu_rtdb_lex_is_space femu_rtdb_lex_past_format femu_rtdb_lex_line_end femu_rtdb_lex_closes_at femu_rtdb_lex_close_star femu_rtdb_lex_digit_ahead femu_rtdb_lex_after_lookahead femu_rtdb_lex_next_is femu_rtdb_lex_space_step femu_rtdb_lex_space_end
+verify_kernel "femu_rtdb_rules_parse_all" "native/rtdb/femu_rtdb_rules_parse.c" unit_in_ranges is_radix_digit
+verify_kernel "femu_rtdb_rules_eval_scan" "native/rtdb/femu_rtdb_rules_eval_scan.h" femu_rtdb_eval_utf8_next femu_rtdb_eval_case_differs femu_rtdb_eval_is_string_method femu_rtdb_eval_is_snapshot_method femu_rtdb_eval_takes_arguments
+verify_kernel "femu_rtdb_rest_scan_all" "native/rtdb/femu_rtdb_rest_scan.h" femu_rtdb_rest_decimal_step femu_rtdb_rest_index_key femu_rtdb_rest_array_length femu_rtdb_ws_fragment_count
+verify_kernel "femu_rtdb_request_all" "native/rtdb/femu_rtdb_request.c" is_digit is_alpha digits_end decimal_grammar
+verify_kernel "femu_rtdb_rules_file_all" "native/rtdb/femu_rtdb_rules_file.c" index_name_trimmed_end index_name_segment_start index_name_is_priority valid_index_name lossy_lead_bits lossy_byte_ok lossy_scalar_at decode_lossy
+verify_kernel "femu_rtdb_key_all" "native/rtdb/femu_rtdb_key.c" femu_rtdb_key_int32
+verify_kernel "femu_rtdb_json_scan" "native/rtdb/femu_rtdb_json_scan.h" femu_rtdb_json_hex_digit femu_rtdb_json_hex4 femu_rtdb_json_simple_escape femu_rtdb_json_low_at femu_rtdb_json_escape femu_rtdb_json_put_scalar femu_rtdb_json_position
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

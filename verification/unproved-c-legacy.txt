@@ -2913,7 +2913,6 @@ native/rtdb/femu_rtdb_json.c	femu_rtdb_json_written_priority_at
 native/rtdb/femu_rtdb_json.c	femu_rtdb_text_append
 native/rtdb/femu_rtdb_json.c	femu_rtdb_text_free
 native/rtdb/femu_rtdb_json.c	find_entry
-native/rtdb/femu_rtdb_json.c	hex4
 native/rtdb/femu_rtdb_json.c	in_authvar
 native/rtdb/femu_rtdb_json.c	indexed
 native/rtdb/femu_rtdb_json.c	is_container
@@ -2934,17 +2933,14 @@ native/rtdb/femu_rtdb_json.c	parser_alloc
 native/rtdb/femu_rtdb_json.c	path_is
 native/rtdb/femu_rtdb_json.c	peek_digit
 native/rtdb/femu_rtdb_json.c	peek_is
-native/rtdb/femu_rtdb_json.c	position
 native/rtdb/femu_rtdb_json.c	push_entry
 native/rtdb/femu_rtdb_json.c	push_key
 native/rtdb/femu_rtdb_json.c	put
 native/rtdb/femu_rtdb_json.c	put_indent
 native/rtdb/femu_rtdb_json.c	put_number
-native/rtdb/femu_rtdb_json.c	put_scalar
 native/rtdb/femu_rtdb_json.c	put_string
 native/rtdb/femu_rtdb_json.c	puts_text
 native/rtdb/femu_rtdb_json.c	read_array
-native/rtdb/femu_rtdb_json.c	read_escape
 native/rtdb/femu_rtdb_json.c	read_number
 native/rtdb/femu_rtdb_json.c	read_object
 native/rtdb/femu_rtdb_json.c	read_string
@@ -2975,7 +2971,6 @@ native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_puts
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_read
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_run
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_tree
-native/rtdb/femu_rtdb_key.c	femu_rtdb_key_as_int
 native/rtdb/femu_rtdb_key.c	femu_rtdb_name_compare
 native/rtdb/femu_rtdb_key.c	femu_rtdb_utf16_cmp
 native/rtdb/femu_rtdb_key.c	femu_rtdb_validate_key
@@ -3096,7 +3091,6 @@ native/rtdb/femu_rtdb_query_script.h	femu_rtdb_query_script_order
 native/rtdb/femu_rtdb_query_script.h	femu_rtdb_query_script_put_hash
 native/rtdb/femu_rtdb_query_script.h	femu_rtdb_query_script_run
 native/rtdb/femu_rtdb_request.c	ascii_ieq
-native/rtdb/femu_rtdb_request.c	decimal_grammar
 native/rtdb/femu_rtdb_request.c	femu_rtdb_callback_is_safe
 native/rtdb/femu_rtdb_request.c	femu_rtdb_check_ambiguity
 native/rtdb/femu_rtdb_request.c	femu_rtdb_check_disable_triggers
@@ -3118,8 +3112,6 @@ native/rtdb/femu_rtdb_request.c	femu_rtdb_split_target
 native/rtdb/femu_rtdb_request.c	first_segment_is_settings
 native/rtdb/femu_rtdb_request.c	has_param
 native/rtdb/femu_rtdb_request.c	hex_double
-native/rtdb/femu_rtdb_request.c	is_alpha
-native/rtdb/femu_rtdb_request.c	is_digit
 native/rtdb/femu_rtdb_request.c	java_parse_double
 native/rtdb/femu_rtdb_request.c	java_space_width
 native/rtdb/femu_rtdb_request.c	lossy_malformed_len
@@ -3202,7 +3194,6 @@ native/rtdb/femu_rtdb_rest.c	handle_put
 native/rtdb/femu_rtdb_rest.c	handle_settings
 native/rtdb/femu_rtdb_rest.c	header_is
 native/rtdb/femu_rtdb_rest.c	index_declared
-native/rtdb/femu_rtdb_rest.c	index_of_key
 native/rtdb/femu_rtdb_rest.c	is_opaque_auth
 native/rtdb/femu_rtdb_rest.c	is_unauthorized_token
 native/rtdb/femu_rtdb_rest.c	json_headers
@@ -3268,7 +3259,6 @@ native/rtdb/femu_rtdb_rules_eval.c	auth_cost_of
 native/rtdb/femu_rtdb_rules_eval.c	call
 native/rtdb/femu_rtdb_rules_eval.c	cascade
 native/rtdb/femu_rtdb_rules_eval.c	case_change
-native/rtdb/femu_rtdb_rules_eval.c	case_differs
 native/rtdb/femu_rtdb_rules_eval.c	case_find
 native/rtdb/femu_rtdb_rules_eval.c	case_map
 native/rtdb/femu_rtdb_rules_eval.c	case_measure
@@ -3295,8 +3285,6 @@ native/rtdb/femu_rtdb_rules_eval.c	femu_rtdb_rules_number_text
 native/rtdb/femu_rtdb_rules_eval.c	from_json
 native/rtdb/femu_rtdb_rules_eval.c	from_json_uncharged
 native/rtdb/femu_rtdb_rules_eval.c	from_units
-native/rtdb/femu_rtdb_rules_eval.c	is_snapshot_method
-native/rtdb/femu_rtdb_rules_eval.c	is_string_method
 native/rtdb/femu_rtdb_rules_eval.c	java_alphabetic
 native/rtdb/femu_rtdb_rules_eval.c	json_cost
 native/rtdb/femu_rtdb_rules_eval.c	json_equal
@@ -3328,14 +3316,12 @@ native/rtdb/femu_rtdb_rules_eval.c	same_result
 native/rtdb/femu_rtdb_rules_eval.c	snap_child
 native/rtdb/femu_rtdb_rules_eval.c	snapshot_call
 native/rtdb/femu_rtdb_rules_eval.c	str_replace
-native/rtdb/femu_rtdb_rules_eval.c	takes_arguments
 native/rtdb/femu_rtdb_rules_eval.c	text_len
 native/rtdb/femu_rtdb_rules_eval.c	units_call
 native/rtdb/femu_rtdb_rules_eval.c	units_case
 native/rtdb/femu_rtdb_rules_eval.c	units_of
 native/rtdb/femu_rtdb_rules_eval.c	units_of_utf8
 native/rtdb/femu_rtdb_rules_eval.c	units_replace
-native/rtdb/femu_rtdb_rules_eval.c	utf8_next
 native/rtdb/femu_rtdb_rules_eval.c	v_bool
 native/rtdb/femu_rtdb_rules_eval.c	v_num
 native/rtdb/femu_rtdb_rules_eval.c	v_of
@@ -3357,7 +3343,6 @@ native/rtdb/femu_rtdb_rules_file.c	collect_diagnostics
 native/rtdb/femu_rtdb_rules_file.c	compare_children
 native/rtdb/femu_rtdb_rules_file.c	compile_level
 native/rtdb/femu_rtdb_rules_file.c	compile_rule
-native/rtdb/femu_rtdb_rules_file.c	decode_lossy
 native/rtdb/femu_rtdb_rules_file.c	detail_put
 native/rtdb/femu_rtdb_rules_file.c	encode_text
 native/rtdb/femu_rtdb_rules_file.c	fail_at
@@ -3406,9 +3391,7 @@ native/rtdb/femu_rtdb_rules_file.c	siblings_seen
 native/rtdb/femu_rtdb_rules_file.c	skip_space
 native/rtdb/femu_rtdb_rules_file.c	string_free
 native/rtdb/femu_rtdb_rules_file.c	string_push
-native/rtdb/femu_rtdb_rules_file.c	valid_index_name
 native/rtdb/femu_rtdb_rules_parse.c	add_child
-native/rtdb/femu_rtdb_rules_parse.c	after_lookahead
 native/rtdb/femu_rtdb_rules_parse.c	after_next
 native/rtdb/femu_rtdb_rules_parse.c	assignable
 native/rtdb/femu_rtdb_rules_parse.c	binary_level
@@ -3428,14 +3411,10 @@ native/rtdb/femu_rtdb_rules_parse.c	femu_rtdb_rules_parse
 native/rtdb/femu_rtdb_rules_parse.c	format_message
 native/rtdb/femu_rtdb_rules_parse.c	has_char
 native/rtdb/femu_rtdb_rules_parse.c	is_assignment
-native/rtdb/femu_rtdb_rules_parse.c	is_format
-native/rtdb/femu_rtdb_rules_parse.c	is_radix_digit
-native/rtdb/femu_rtdb_rules_parse.c	is_space
 native/rtdb/femu_rtdb_rules_parse.c	lex_digits
 native/rtdb/femu_rtdb_rules_parse.c	lex_hex
 native/rtdb/femu_rtdb_rules_parse.c	lex_name
 native/rtdb/femu_rtdb_rules_parse.c	lex_next
-native/rtdb/femu_rtdb_rules_parse.c	lex_next_is
 native/rtdb/femu_rtdb_rules_parse.c	lex_number
 native/rtdb/femu_rtdb_rules_parse.c	lex_regex
 native/rtdb/femu_rtdb_rules_parse.c	lex_string
@@ -3456,9 +3435,7 @@ native/rtdb/femu_rtdb_rules_parse.c	parse_ternary
 native/rtdb/femu_rtdb_rules_parse.c	parse_unary
 native/rtdb/femu_rtdb_rules_parse.c	parse_unary_operand
 native/rtdb/femu_rtdb_rules_parse.c	parse_xml_attribute
-native/rtdb/femu_rtdb_rules_parse.c	past_format
 native/rtdb/femu_rtdb_rules_parse.c	peek
-native/rtdb/femu_rtdb_rules_parse.c	peek_digit
 native/rtdb/femu_rtdb_rules_parse.c	peek_is
 native/rtdb/femu_rtdb_rules_parse.c	pool_push_byte
 native/rtdb/femu_rtdb_rules_parse.c	pool_push_cp
@@ -3473,12 +3450,10 @@ native/rtdb/femu_rtdb_rules_parse.c	scratch_push
 native/rtdb/femu_rtdb_rules_parse.c	shape_fail
 native/rtdb/femu_rtdb_rules_parse.c	shape_scan
 native/rtdb/femu_rtdb_rules_parse.c	skip_format
-native/rtdb/femu_rtdb_rules_parse.c	skip_space
 native/rtdb/femu_rtdb_rules_parse.c	starting_at
 native/rtdb/femu_rtdb_rules_parse.c	tok_is
 native/rtdb/femu_rtdb_rules_parse.c	tok_name_is
 native/rtdb/femu_rtdb_rules_parse.c	tree_depth
-native/rtdb/femu_rtdb_rules_parse.c	unit_in_ranges
 native/rtdb/femu_rtdb_rules_parse.c	units_push
 native/rtdb/femu_rtdb_rules_parse.c	units_push_cp
 native/rtdb/femu_rtdb_rules_parse.c	units_to_pool

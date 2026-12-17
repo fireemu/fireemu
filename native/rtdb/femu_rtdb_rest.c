@@ -929,28 +929,24 @@ static bool refuse_write(rest_call_t *call, write_verdict_t verdict) {
 /* `array_length`: the array length the selected children render as, when every key is a canonical index and the
  * largest is below twice their number. */
 static bool selection_array_length(const femu_slice_t *keys, size_t count, size_t *length) {
-  size_t max = 0U;
+  _Static_assert(SIZE_MAX == UINT64_MAX, "the index scans count in 64 bits");
+  uint64_t max = 0U;
   for (size_t i = 0U; i < count; i++) {
-    femu_slice_t key = keys[i];
-    if (key.len == 0U || (key.len > 1U && key.ptr[0] == (uint8_t)'0')) return false;
-    size_t value = 0U;
-    for (size_t k = 0U; k < key.len; k++) {
-      if (key.ptr[k] < (uint8_t)'0' || key.ptr[k] > (uint8_t)'9') return false;
-      size_t digit = (size_t)(key.ptr[k] - (uint8_t)'0');
-      if (value > (SIZE_MAX - digit) / 10U) return false;
-      value = value * 10U + digit;
-    }
+    uint64_t value;
+    if (!femu_rtdb_rest_index_key(keys[i].ptr, keys[i].len, &value)) return false;
     if (value > max) max = value;
   }
-  if (count > SIZE_MAX / 2U || max >= count * 2U) return false;
-  *length = max + 1U;
+  uint64_t fitted;
+  if (!femu_rtdb_rest_array_length(max, count, &fitted)) return false;
+  *length = (size_t)fitted;
   return true;
 }
 
+/* The index a key that selection_array_length took stands for. */
 static size_t index_of_key(femu_slice_t key) {
-  size_t value = 0U;
-  for (size_t k = 0U; k < key.len; k++) value = value * 10U + (size_t)(key.ptr[k] - (uint8_t)'0');
-  return value;
+  uint64_t value = 0U;
+  (void)femu_rtdb_rest_index_key(key.ptr, key.len, &value);
+  return (size_t)value;
 }
 
 /* The answers of the selected children, one per key (`output_json` of each). */
