@@ -209,7 +209,11 @@ void femu_h2_write_frame_header(_array uint8_t *out,
 /* Write a 5-byte gRPC length-prefixed message header */
 void femu_grpc_write_frame_header(_array uint8_t *out, uint8_t compressed, uint32_t msg_len)
   _requires(out._length == 5 && compressed <= 1U)
-  _ensures(out[0] == compressed);
+  _ensures(out[0] == compressed)
+  _ensures(out[1] == (msg_len / 16777216) % 256)
+  _ensures(out[2] == (msg_len / 65536) % 256)
+  _ensures(out[3] == (msg_len / 256) % 256)
+  _ensures(out[4] == msg_len % 256);
 
 /* --- Connection Preface Sniffer, Host Guard, HTTP/1.1, REST Path, & gRPC/h2c APIs --- */
 

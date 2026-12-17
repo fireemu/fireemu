@@ -34,11 +34,14 @@ bool femu_utf8_validate(_array const uint8_t *text, size_t size)
 static inline size_t femu_utf8_count_utf16_units(_array const uint8_t *text, size_t size)
   _requires(text._length == size)
   _ensures(return <= size)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == Utf16.count (reveal val_text) 0 0))
 {
   size_t at = 0U;
   size_t units = 0U;
   while (at < size)
     _invariant(at <= size && units <= at && (at == 0 || units > 0))
+    _invariant((_Bool)_inline_pulse(Utf16.count (reveal val_text) 0 0 == Utf16.count (reveal val_text) (SizeT.v $(at)) (SizeT.v $(units))))
+    _decreases(size - at)
   {
 #ifndef C2PULSE
     /* A character outside ASCII at once would only pay for the scan. */
@@ -71,6 +74,7 @@ static inline size_t femu_utf8_count_utf16_units(_array const uint8_t *text, siz
 bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t *out_units)
   _requires(text._length == size)
   _ensures(return == (size == 0 || *out_units > 0))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(*out_units) == Utf16.count (reveal val_text) 0 0))
   _ensures(!return ==> *out_units == 0)
   _ensures(return ==> *out_units <= size)
 {
@@ -82,8 +86,7 @@ bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t 
 /* PAL-verified check for reserved `__.*__` identifier pattern (`len >= 4 && starts_with("__") && ends_with("__")`) */
 bool femu_is_dunder_reserved(_array const uint8_t *seg, size_t len)
   _requires(seg._length == len)
-  _ensures(return ==> len >= 4)
-  _ensures(len < 4 ==> !return)
+  _ensures(return == (len >= 4 && seg[0] == 95 && seg[1] == 95 && seg[len - 2] == 95 && seg[len - 1] == 95))
 {
   if (len < 4U) {
     return false;

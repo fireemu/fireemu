@@ -173,13 +173,13 @@ bool femu_utf8_validate(_array const uint8_t *text, size_t size)
 bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t *out_units)
   _requires(text._length == size)
   _ensures(return == (size == 0 || *out_units > 0))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(*out_units) == Utf16.count (reveal val_text) 0 0))
   _ensures(!return ==> *out_units == 0)
   _ensures(return ==> *out_units <= size);
 
 bool femu_is_dunder_reserved(_array const uint8_t *seg, size_t len)
   _requires(seg._length == len)
-  _ensures(return ==> len >= 4)
-  _ensures(len < 4 ==> !return);
+  _ensures(return == (len >= 4 && seg[0] == 95 && seg[1] == 95 && seg[len - 2] == 95 && seg[len - 1] == 95));
 
 /* Firestore identifier, field name, and document resource path validation.
  * Note: ProjectId (`1..=63` `[a-z0-9-]`, no leading/trailing `'-'`) and DatabaseId (`"(default)"`

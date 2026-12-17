@@ -59,7 +59,8 @@ def generate():
     previous = {cp: orbit for orbit in folds for cp in orbit}
     latest = {cp: orbit for orbit in current for cp in orbit}
     changed = {cp for cp in previous.keys() | latest.keys() if previous.get(cp) != latest.get(cp)}
-    fixture = {"orbits": [orbit for orbit in folds if len(orbit) >= 3], "fold_delta": ranges(changed)}
+    fixture = {"orbits": [orbit for orbit in folds if len(orbit) >= 3], "fold_delta": ranges(changed),
+               "changed_orbits": [orbit for orbit in folds if not changed.isdisjoint(orbit)]}
     Path("test/conformance/re2_fold.json").write_text(json.dumps(fixture) + "\n")
     # Go with Unicode 17 includes unassigned characters in C, whereas RE2 only reads explicit UnicodeData entries.
     unassigned = set(range(0x110000))

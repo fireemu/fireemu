@@ -89,6 +89,10 @@ verify_kernel() {
   "$pal" -q --portable $INC $PAL_CPP $only_args "$src" -o "$out"
   # PAL can exit successfully even when a contract was dropped or a body was replaced.
   python3 -I scripts/check-pal-diagnostics.py "$out" "$@"
+  if [ "$label" = femu_utf8 ]; then
+    cp proof/fstar/Utf16.fst "$out/"
+    "$fstar" --report_assumes error "$out/Utf16.fst"
+  fi
   digest=$(
     {
       printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$*"
