@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "femu_diagnostic.h"
+#include "femu_hosting_config.h"
 #include "femu_cli_help.h"
 #include "femu_cli_doctor.h"
 #include "femu_cli_init.h"

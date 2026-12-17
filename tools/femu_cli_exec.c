@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "femu_process_group.h"
+#include "femu_hosting_config.h"
 #include "femu_cli_exec.h"
 #include "femu_cli_hub_clients.h"
 #include "femu_appcheck.h"

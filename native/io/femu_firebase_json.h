@@ -11,7 +11,6 @@
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_json.h"
-#include "femu_hosting_config.h"
 
 /* The Firebase project configuration (`firebase.json`), the part this build reads (reference
  * `crates/fireemu/src/config.rs` `apply_firebase_json` 3956 and `apply_firestore` 4172; `main.rs`
@@ -49,6 +48,8 @@ typedef struct femu_fn_codebase {
   char source[FEMU_FIREBASE_JSON_MAX_PATH];
   char ignore[8192];
 } femu_fn_codebase_t;
+
+typedef struct femu_hosting_config femu_hosting_config_t;
 
 typedef struct {
   char database[FEMU_FIREBASE_JSON_DATABASE_MAX]; /* `(default)` when the entry names none */
