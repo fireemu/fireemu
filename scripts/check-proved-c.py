@@ -26,23 +26,52 @@ DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
 LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re.M)
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
-PAL_TOP_LEVEL = re.compile(r"\b(?:_include_pulse|_let|_let_rec|_letimpure|_type)[ \t]*\(")
+PAL_TOP_LEVEL = {"_include_pulse", "_let", "_let_rec", "_letimpure", "_type"}
+TOP_LEVEL_TOKEN = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*|[A-Za-z_]\w*|[{}();]", re.M)
 
 
-def without_pal_blocks(text):
-    """The text without PAL's top-level blocks (`_include_pulse(Module, ...)`, `_let(...)`): they hold F* or Pulse, not C."""
-    kept, position = [], 0
-    for block in PAL_TOP_LEVEL.finditer(text):
-        if block.start() < position:
+def pal_block_end(text, start, path):
+    """The end of the parenthesised PAL block that opens at `start`, skipping F* comments `(* ... *)`, which nest."""
+    depth, comments, at = 0, 0, start
+    while at < len(text):
+        pair = text[at:at + 2]
+        if pair == "(*":
+            comments, at = comments + 1, at + 2
             continue
-        depth, end = 0, block.end() - 1
-        while end < len(text):
-            depth += {"(": 1, ")": -1}.get(text[end], 0)
-            end += 1
-            if depth == 0:
-                break
-        kept.append(text[position:block.start()])
-        position = end
+        if pair == "*)" and comments:
+            comments, at = comments - 1, at + 2
+            continue
+        if not comments:
+            depth += {"(": 1, ")": -1}.get(text[at], 0)
+        at += 1
+        if depth == 0 and not comments:
+            return at
+    sys.exit(f"check-proved-c: a PAL block in {path} does not close (an unbalanced parenthesis or F* comment)")
+
+
+def without_pal_blocks(text, path="the source"):
+    """The text without PAL's top-level blocks (`_include_pulse(Module, ...)`, `_let(...)`): they hold F* or Pulse, not C.
+
+    A block is recognised only where a declaration begins: outside braces and parentheses, after the start of the file,
+    a `;`, a `}`, a directive or another block. A C function named like one (`int _type(int x)`) stays."""
+    kept, position, braces, parens, boundary = [], 0, 0, 0, True
+    tokens = TOP_LEVEL_TOKEN.finditer(text)
+    for token in tokens:
+        if token.start() < position:
+            continue
+        word = token[0]
+        if word.lstrip().startswith("#"):
+            boundary = boundary or (braces == 0 and parens == 0)
+            continue
+        opening = re.compile(r"[ \t\n]*\(").match(text, token.end())
+        if word in PAL_TOP_LEVEL and boundary and braces == 0 and parens == 0 and opening:
+            kept.append(text[position:token.start()])
+            position = pal_block_end(text, opening.end() - 1, path)
+            boundary = True
+            continue
+        braces += {"{": 1, "}": -1}.get(word, 0)
+        parens += {"(": 1, ")": -1}.get(word, 0)
+        boundary = braces == 0 and parens == 0 and word in (";", "}")
     kept.append(text[position:])
     return " ".join(kept)
 
@@ -92,7 +121,7 @@ def branch(text, chosen, inner=None):
 
 def functions(source, path="the source"):
     """The names of the functions that a C file defines, in order, in any branch of its conditionals."""
-    text = without_pal_blocks(re.sub(COMMENTS, " ", source, flags=re.S))
+    text = without_pal_blocks(re.sub(COMMENTS, " ", source, flags=re.S), path)
     places = conditionals(text)[1]
     views = [(chosen, None) for chosen in range(1 + max((index for _, index, _ in places.values()), default=0))]
     views += [(index, start) for start, (_, index, outer) in places.items() if outer is not None]

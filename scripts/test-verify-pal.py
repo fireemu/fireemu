@@ -2,6 +2,7 @@
 """Exercise the real PAL launcher with a translator that exits zero even on diagnostics."""
 
 import csv
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -39,6 +40,9 @@ if body != "Missing":
 '''
 FSTAR = """#!/bin/sh
 if [ "$1" = --version ]; then echo fixture; exit 0; fi
+for arg in "$@"; do
+  if [ "$arg" = --dep ]; then printf 'ALL_FST_FILES= \\\n\tFuncImpl_example.fst\n'; exit 0; fi
+done
 echo checked >> calls
 """
 
@@ -88,6 +92,27 @@ def exercise(root):
         print(f"PAL diagnostics: {index} cases passed")
 
 
+def exercise_unchecked():
+    """The constructs that let F* accept a module without proving it, and lookalikes that do not."""
+    spec = importlib.util.spec_from_file_location("diagnostics", ROOT / "scripts/check-pal-diagnostics.py")
+    diagnostics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(diagnostics)
+    refused = ["let f () : Lemma False = admit ()", "let f () : Lemma False = admitP False", "assume val x : False",
+               "let f () : Lemma False = assume False", "let f = magic ()", "let f : False = unsafe_coerce ()",
+               "let f () : Lemma False = _ by (tadmit ())", "#push-options \"--admit_smt_queries true\"",
+               "#set-options \"--lax\"", "#reset-options \"--z3rlimit 10 --warn_error -19\"",
+               "#push-options \"--report_assumes warn\"", "(* contract dropped: unsupported *)"]
+    accepted = ["#push-options \"--z3rlimit 80 --fuel 2\"\nlet f () : Lemma True = ()\n#pop-options",
+                "let assumption_free = 1", "let relaxed = 2",
+                "fn func_femu_stream_keepalive_admit () { true }"]
+    for source in refused:
+        assert diagnostics.unchecked(source), source
+    for source in accepted:
+        assert diagnostics.unchecked(source) is None, source
+    print(f"Unchecked F*: {len(refused) + len(accepted)} cases passed")
+
+
 if __name__ == "__main__":
+    exercise_unchecked()
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(directory))

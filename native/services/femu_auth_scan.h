@@ -78,10 +78,14 @@ static inline int64_t auth_millis_whole_second(int64_t ms)
 }
 
 /* The digit of an upper-case letter on a phone keypad. */
+/* The digit of the telephone keypad key that carries the upper-case letter `upper` (ABC 2, DEF 3, ... WXYZ 9). */
+#define FEMU_AUTH_KEYPAD(upper) \
+  ((upper) <= 67 ? 50 : ((upper) <= 70 ? 51 : ((upper) <= 73 ? 52 : ((upper) <= 76 ? 53 : \
+   ((upper) <= 79 ? 54 : ((upper) <= 83 ? 55 : ((upper) <= 86 ? 56 : 57)))))))
+
 static inline uint8_t auth_keypad_digit(uint8_t upper)
   _requires(upper >= 65 && upper <= 90)
-  _ensures(return == (upper <= 67 ? 50 : (upper <= 70 ? 51 : (upper <= 73 ? 52 : (upper <= 76 ? 53 :
-                      (upper <= 79 ? 54 : (upper <= 83 ? 55 : (upper <= 86 ? 56 : 57))))))))
+  _ensures(return == FEMU_AUTH_KEYPAD(upper))
 {
   if (upper <= 67U) return 50U;
   if (upper <= 70U) return 51U;
@@ -97,8 +101,8 @@ static inline uint8_t auth_keypad_digit(uint8_t upper)
  * for a separator it drops, and 1 for a byte that makes the number none. */
 static inline uint8_t femu_auth_phone_byte(uint8_t c)
   _ensures(FEMU_SVC_DIGIT(c) ==> return == c)
-  _ensures(c >= 65 && c <= 90 ==> (return >= 50 && return <= 57))
-  _ensures(c >= 97 && c <= 122 ==> (return >= 50 && return <= 57))
+  _ensures(c >= 65 && c <= 90 ==> return == FEMU_AUTH_KEYPAD(c))
+  _ensures(c >= 97 && c <= 122 ==> (_specint)return == FEMU_AUTH_KEYPAD((_specint)c - 32))
   _ensures((return == 0) == (c == 32 || c == 45 || c == 40 || c == 41 || c == 46 || c == 47))
   _ensures((return == 1) == (!FEMU_SVC_DIGIT(c) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) &&
                              c != 32 && c != 45 && c != 40 && c != 41 && c != 46 && c != 47))

@@ -144,13 +144,24 @@ static inline uint32_t femu_storage_object_name_violation(_array const uint8_t *
   return 0U;
 }
 
-/* The bytes from `lo` to `hi` spell an optional plus sign, then digits of at most `limit`. */
-#define FEMU_STORAGE_PLUS_DECIMAL(s, lo, hi, limit) \
-  (((lo) < (hi) && s[lo] == 43 && (lo) + 1 < (hi) && \
-    _forall(size_t k, ((lo) + 1 <= k && k < (hi)) ==> FEMU_SVC_DIGIT(s[k])) && \
-    FEMU_SVC_DECIMAL(s, (lo) + 1, hi) <= (_specint)(limit)) || \
-   ((lo) < (hi) && s[lo] != 43 && _forall(size_t k, ((lo) <= k && k < (hi)) ==> FEMU_SVC_DIGIT(s[k])) && \
-    FEMU_SVC_DECIMAL(s, lo, hi) <= (_specint)(limit)))
+/* The header starts with `bytes` and then `sep` (`=` for Range, a space for Content-Range). */
+#define FEMU_STORAGE_BYTES_UNIT(s, sep) \
+  (s[0] == 98 && s[1] == 121 && s[2] == 116 && s[3] == 101 && s[4] == 115 && s[5] == (sep))
+
+/* The bytes from `lo` to `hi` are decimal digits, at least one, of a number that fits in 64 bits. */
+#define FEMU_STORAGE_U64_DIGITS(s, lo, hi) \
+  ((lo) < (hi) && _forall(_specint k, ((lo) <= k && k < (hi)) ==> FEMU_SVC_DIGIT(s[k])) && \
+   FEMU_SVC_DECIMAL(s, lo, hi) <= (_specint)FEMU_STORAGE_U64_MAX)
+
+/* `FIRST-LAST/TOTAL` from `lo` to `hi`, the dash at `d` and the slash at `slash`, all three numbers decimal digits. */
+#define FEMU_STORAGE_SPAN_FORM(s, lo, d, slash, hi) \
+  ((lo) < (d) && (d) + 1 < (slash) && (slash) + 1 < (hi) && s[d] == 45 && s[slash] == 47 && \
+   FEMU_STORAGE_U64_DIGITS(s, lo, d) && FEMU_STORAGE_U64_DIGITS(s, (d) + 1, slash) && \
+   FEMU_STORAGE_U64_DIGITS(s, (slash) + 1, hi))
+
+/* `STAR/TOTAL` from `lo` to `hi`, the slash at `slash`, TOTAL decimal digits. */
+#define FEMU_STORAGE_PROBE_FORM(s, lo, slash, hi) \
+  ((slash) == (lo) + 1 && (slash) + 1 < (hi) && s[lo] == 42 && s[slash] == 47 && FEMU_STORAGE_U64_DIGITS(s, (slash) + 1, hi))
 
 /* An optional plus sign, then decimal digits of at most `limit`, from `lo` to `hi` (Rust's `usize::from_str`). */
 static inline bool femu_storage_plus_decimal(_array const uint8_t *s, size_t lo, size_t hi, uint64_t limit,
@@ -212,6 +223,21 @@ static inline uint32_t femu_storage_range(_array const uint8_t *header, size_t l
   _ensures(return == 3 ==> size == 0)
   _ensures(_forall(size_t j, j < len ==> header[j] != 45) ==> return == 0)
   _ensures(_exists(size_t j, j < len && header[j] == 44) ==> return == 0)
+  /* `bytes=FIRST-LAST` and `bytes=FIRST-` are read: what is asked is what `femu_storage_range_window` answers. */
+  _ensures(_forall(size_t d, (6 < d && d < len && FEMU_STORAGE_BYTES_UNIT(header, 61) && header[d] == 45 &&
+                              FEMU_STORAGE_U64_DIGITS(header, 6, d) &&
+                              (d + 1 == len || FEMU_STORAGE_U64_DIGITS(header, d + 1, len))) ==>
+                             (return == ((d + 1 < len && FEMU_SVC_DECIMAL(header, d + 1, len) < FEMU_SVC_DECIMAL(header, 6, d)) ? 0 :
+                                         (FEMU_SVC_DECIMAL(header, 6, d) >= (_specint)size ? 2 : 1)) &&
+                              (return == 1 ==> ((_specint)*start == FEMU_SVC_DECIMAL(header, 6, d) &&
+                                                (_specint)*end == ((d + 1 < len && FEMU_SVC_DECIMAL(header, d + 1, len) < (_specint)size) ?
+                                                                   FEMU_SVC_DECIMAL(header, d + 1, len) : (_specint)size - 1))))))
+  /* `bytes=-SUFFIX` is read: the last SUFFIX bytes. */
+  _ensures((7 < len && FEMU_STORAGE_BYTES_UNIT(header, 61) && header[6] == 45 && FEMU_STORAGE_U64_DIGITS(header, 7, len)) ==>
+           (return == (FEMU_SVC_DECIMAL(header, 7, len) == 0 ? 2 : (size == 0 ? 3 : 1)) &&
+            (return == 1 ==> ((_specint)*start == (FEMU_SVC_DECIMAL(header, 7, len) >= (_specint)size ? 0 :
+                                                   (_specint)size - FEMU_SVC_DECIMAL(header, 7, len)) &&
+                              (_specint)*end == (_specint)size - 1))))
 {
   *start = 0U;
   *end = 0U;
@@ -246,10 +272,100 @@ static inline bool femu_storage_star(_array const uint8_t *s, size_t lo, size_t 
   return hi - lo == 1U && s[lo] == 42U;
 }
 
+/* The total of a `Content-Range` from `lo` to `hi`: `*` for an unknown one, or decimal digits. */
+static inline bool femu_storage_declared_total(_array const uint8_t *header, size_t lo, size_t hi, _out bool *has_total,
+                                               _out uint64_t *total)
+  _requires(lo <= hi && hi <= header._length)
+  _ensures(return == ((hi == lo + 1 && header[lo] == 42) ||
+                      (lo < hi && _forall(size_t k, (lo <= k && k < hi) ==> FEMU_SVC_DIGIT(header[k])) &&
+                       FEMU_SVC_DECIMAL(header, lo, hi) <= (_specint)FEMU_STORAGE_U64_MAX)))
+  _ensures(*has_total == (return && !(hi == lo + 1 && header[lo] == 42)))
+  _ensures((_specint)*total == (*has_total ? FEMU_SVC_DECIMAL(header, lo, hi) : 0))
+  _ensures(FEMU_STORAGE_U64_DIGITS(header, lo, hi) ==> (return && *has_total))
+{
+  *has_total = false;
+  *total = 0U;
+  if (femu_storage_star(header, lo, hi)) return true;
+  uint64_t declared = 0U;
+  if (!femu_svc_decimal_bounded(header, lo, hi, FEMU_STORAGE_U64_MAX, &declared)) return false;
+  *has_total = true;
+  *total = declared;
+  return true;
+}
+
+/* `FIRST-LAST` from `lo` to `hi`, both numbers decimal digits. */
+static inline bool femu_storage_span(_array const uint8_t *header, size_t lo, size_t hi, _out uint64_t *start,
+                                     _out uint64_t *end)
+  _requires(lo <= hi && hi <= header._length)
+  _ensures(!return ==> (*start == 0 && *end == 0))
+  _ensures(_forall(size_t d, (lo < d && d + 1 < hi && header[d] == 45 && FEMU_STORAGE_U64_DIGITS(header, lo, d) &&
+                              FEMU_STORAGE_U64_DIGITS(header, d + 1, hi)) ==>
+                             (return && (_specint)*start == FEMU_SVC_DECIMAL(header, lo, d) &&
+                              (_specint)*end == FEMU_SVC_DECIMAL(header, d + 1, hi))))
+{
+  *start = 0U;
+  *end = 0U;
+  size_t dash = femu_svc_find(header, lo, hi, 45U);
+  if (dash == lo || hi - dash < 2U) return false;
+  uint64_t first = 0U;
+  uint64_t last = 0U;
+  if (!femu_svc_decimal_bounded(header, lo, dash, FEMU_STORAGE_U64_MAX, &first)) return false;
+  if (!femu_svc_decimal_bounded(header, dash + 1U, hi, FEMU_STORAGE_U64_MAX, &last)) return false;
+  *start = first;
+  *end = last;
+  return true;
+}
+
+/* What follows the unit of a `Content-Range`, from `lo` to `hi`: `STAR/TOTAL` (1 a status probe, 2 the close of an
+ * empty upload when TOTAL is 0), `FIRST-LAST/TOTAL` (3 a span from `*start` to `*end`), or 0 neither. TOTAL is `*` or
+ * decimal digits, and `*has_total` says which. */
+static inline uint32_t femu_storage_content_spec(_array const uint8_t *header, size_t lo, size_t hi, _out uint64_t *start,
+                                                 _out uint64_t *end, _out bool *has_total, _out uint64_t *total)
+  _requires(lo <= hi && hi <= header._length)
+  _ensures(return <= 3)
+  _ensures(return == 2 ==> (*has_total && *total == 0))
+  _ensures(return == 1 ==> !(*has_total && *total == 0))
+  _ensures(!*has_total ==> *total == 0)
+  _ensures(return != 3 ==> (*start == 0 && *end == 0))
+  _ensures(_forall(size_t j, (lo <= j && j < hi) ==> header[j] != 47) ==> return == 0)
+  _ensures(_forall(size_t d, _forall(size_t slash, FEMU_STORAGE_SPAN_FORM(header, lo, d, slash, hi) ==>
+             (return == 3 && (_specint)*start == FEMU_SVC_DECIMAL(header, lo, d) &&
+              (_specint)*end == FEMU_SVC_DECIMAL(header, d + 1, slash) && *has_total &&
+              (_specint)*total == FEMU_SVC_DECIMAL(header, slash + 1, hi)))))
+  /* The slash is named so that the prover has its position. */
+  _ensures(_forall(size_t slash, FEMU_STORAGE_PROBE_FORM(header, lo, slash, hi) ==>
+             (return == (FEMU_SVC_DECIMAL(header, slash + 1, hi) == 0 ? 2 : 1) && *has_total &&
+              (_specint)*total == FEMU_SVC_DECIMAL(header, slash + 1, hi))))
+{
+  *start = 0U;
+  *end = 0U;
+  *has_total = false;
+  *total = 0U;
+  size_t slash = femu_svc_find(header, lo, hi, 47U);
+  if (slash == lo || hi - slash < 2U) return 0U;
+  _assert(lo <= slash && slash < hi);
+  _assert(header[slash] == 47);
+  _assert(_exists(size_t j, lo <= j && j < hi && header[j] == 47));
+  bool declared = false;
+  uint64_t size = 0U;
+  if (!femu_storage_declared_total(header, slash + 1U, hi, &declared, &size)) return 0U;
+  *has_total = declared;
+  *total = size;
+  /* Hints for the probe: the slash found is the one after a leading star, and its total was read. */
+  _assert(_forall(size_t at, (at == lo + 1 && at < hi && header[lo] == 42 && header[at] == 47) ==> at == slash));
+  _assert(FEMU_STORAGE_U64_DIGITS(header, slash + 1, hi) ==>
+          (declared && (_specint)size == FEMU_SVC_DECIMAL(header, slash + 1, hi)));
+  if (femu_storage_star(header, lo, slash)) return (declared && size == 0U) ? 2U : 1U;
+  uint64_t first = 0U;
+  uint64_t last = 0U;
+  if (!femu_storage_span(header, lo, slash, &first, &last)) return 0U;
+  *start = first;
+  *end = last;
+  return 3U;
+}
+
 /* A resumable upload's `Content-Range: bytes FIRST-LAST/TOTAL` (the unit in any case, `*` for an unknown total) with
- * spaces and tabs around the header and after the unit: 0 it is none, 1 a status probe (`bytes STAR/TOTAL`), 2 the
- * close of an empty upload (`bytes STAR/0`), 3 a span from `*start` to `*end`. `*has_total` says whether a total was
- * given. */
+ * spaces and tabs around the header and after the unit: what `femu_storage_content_spec` answers for the rest. */
 static inline uint32_t femu_storage_content_range(_array const uint8_t *header, size_t len, _out uint64_t *start,
                                                   _out uint64_t *end, _out bool *has_total, _out uint64_t *total)
   _requires(len <= header._length)
@@ -259,6 +375,16 @@ static inline uint32_t femu_storage_content_range(_array const uint8_t *header, 
   _ensures(!*has_total ==> *total == 0)
   _ensures(return != 3 ==> (*start == 0 && *end == 0))
   _ensures(_forall(size_t j, j < len ==> header[j] != 47) ==> return == 0)
+  /* `bytes FIRST-LAST/TOTAL` is read as a span with its numbers. */
+  _ensures(_forall(size_t d, _forall(size_t slash,
+             (FEMU_STORAGE_BYTES_UNIT(header, 32) && FEMU_STORAGE_SPAN_FORM(header, 6, d, slash, len)) ==>
+             (return == 3 && (_specint)*start == FEMU_SVC_DECIMAL(header, 6, d) &&
+              (_specint)*end == FEMU_SVC_DECIMAL(header, d + 1, slash) && *has_total &&
+              (_specint)*total == FEMU_SVC_DECIMAL(header, slash + 1, len)))))
+  /* `bytes STAR/TOTAL` is read as a probe, or as the close of an empty upload when TOTAL is 0. */
+  _ensures(_forall(size_t slash, (FEMU_STORAGE_BYTES_UNIT(header, 32) && FEMU_STORAGE_PROBE_FORM(header, 6, slash, len)) ==>
+             (return == (FEMU_SVC_DECIMAL(header, slash + 1, len) == 0 ? 2 : 1) && *has_total &&
+              (_specint)*total == FEMU_SVC_DECIMAL(header, slash + 1, len))))
 {
   *start = 0U;
   *end = 0U;
@@ -273,38 +399,32 @@ static inline uint32_t femu_storage_content_range(_array const uint8_t *header, 
   }
   size_t rest = femu_svc_blank_end(header, lo + 6U, hi);
   size_t rest_end = femu_svc_blank_start(header, rest, hi);
-  size_t slash = femu_svc_find(header, rest, rest_end, 47U);
-  if (slash == rest || slash + 1U >= rest_end) return 0U;
-  if (!femu_storage_star(header, slash + 1U, rest_end)) {
-    uint64_t declared = 0U;
-    if (!femu_svc_decimal_bounded(header, slash + 1U, rest_end, FEMU_STORAGE_U64_MAX, &declared)) return 0U;
-    *has_total = true;
-    *total = declared;
-  }
-  if (femu_storage_star(header, rest, slash)) return (*has_total && *total == 0U) ? 2U : 1U;
-  size_t dash = femu_svc_find(header, rest, slash, 45U);
-  if (dash == rest || dash + 1U >= slash) return 0U;
-  uint64_t first = 0U;
-  uint64_t last = 0U;
-  if (!femu_svc_decimal_bounded(header, rest, dash, FEMU_STORAGE_U64_MAX, &first)) return 0U;
-  if (!femu_svc_decimal_bounded(header, dash + 1U, slash, FEMU_STORAGE_U64_MAX, &last)) return 0U;
-  *start = first;
-  *end = last;
-  return 3U;
+  /* Hints: a header with no blanks around it or after the unit is read whole. */
+  _assert(_forall(size_t d, _forall(size_t slash,
+            (FEMU_STORAGE_BYTES_UNIT(header, 32) && FEMU_STORAGE_SPAN_FORM(header, 6, d, slash, len)) ==>
+            (lo == 0 && hi == len && rest == 6 && rest_end == len))));
+  _assert(_forall(size_t slash, (FEMU_STORAGE_BYTES_UNIT(header, 32) && FEMU_STORAGE_PROBE_FORM(header, 6, slash, len)) ==>
+                                (lo == 0 && hi == len && rest == 6 && rest_end == len)));
+  return femu_storage_content_spec(header, rest, rest_end, start, end, has_total, total);
 }
 
 /* `Content-Range: bytes FIRST-STAR/STAR` or `bytes FIRST-STAR/TOTAL`, the unit in lower case, spaces and tabs allowed
- * around the header, FIRST and TOTAL: a span with no stated end, which carries the rest of the object. */
-static inline bool femu_storage_open_range(_array const uint8_t *header, size_t len, _out uint64_t *start,
-                                           _out bool *has_total, _out uint64_t *total)
+ * around the header, FIRST and TOTAL: a span with no stated end, which carries the rest of the object. The outputs are
+ * written only when it is one. */
+static inline bool femu_storage_open_range(_array const uint8_t *header, size_t len, uint64_t *start, bool *has_total,
+                                           uint64_t *total)
   _requires(len <= header._length)
-  _ensures(!return ==> (*start == 0 && !*has_total && *total == 0))
-  _ensures(!*has_total ==> *total == 0)
+  _ensures(!return ==> (*start == _old(*start) && *has_total == _old(*has_total) && *total == _old(*total)))
+  _ensures((return && !*has_total) ==> *total == 0)
   _ensures(return ==> _exists(size_t j, j + 2 < len && header[j] == 45 && header[j + 1] == 42 && header[j + 2] == 47))
+  /* `bytes FIRST-STAR/TOTAL` is read with its numbers. */
+  _ensures(_forall(size_t slash, (8 < slash && slash + 1 < len && FEMU_STORAGE_BYTES_UNIT(header, 32) &&
+                                  header[slash - 2] == 45 && header[slash - 1] == 42 && header[slash] == 47 &&
+                                  FEMU_STORAGE_U64_DIGITS(header, 6, slash - 2) &&
+                                  FEMU_STORAGE_U64_DIGITS(header, slash + 1, len)) ==>
+                                 (return && (_specint)*start == FEMU_SVC_DECIMAL(header, 6, slash - 2) && *has_total &&
+                                  (_specint)*total == FEMU_SVC_DECIMAL(header, slash + 1, len))))
 {
-  *start = 0U;
-  *has_total = false;
-  *total = 0U;
   size_t lo = femu_svc_blank_end(header, 0U, len);
   size_t hi = femu_svc_blank_start(header, lo, len);
   if (hi - lo < 7U || header[lo] != 98U || header[lo + 1U] != 121U || header[lo + 2U] != 116U ||
@@ -313,7 +433,7 @@ static inline bool femu_storage_open_range(_array const uint8_t *header, size_t 
   }
   size_t span = lo + 6U;
   size_t slash = femu_svc_find(header, span, hi, 47U);
-  if (slash - span < 3U || slash + 1U >= hi || header[slash - 1U] != 42U || header[slash - 2U] != 45U) return false;
+  if (slash - span < 3U || hi - slash < 2U || header[slash - 1U] != 42U || header[slash - 2U] != 45U) return false;
   uint64_t first = 0U;
   size_t first_lo = femu_svc_blank_end(header, span, slash - 2U);
   size_t first_hi = femu_svc_blank_start(header, first_lo, slash - 2U);

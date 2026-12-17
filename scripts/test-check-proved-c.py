@@ -41,6 +41,37 @@ class Functions(unittest.TestCase):
         static inline int a(int x) _ensures(return == x) { return x; }"""
         self.assertEqual(functions(source), ["a"])
 
+    def test_a_parenthesis_in_an_fstar_comment_hides_nothing(self):
+        source = """_include_pulse(Spec,
+          (* a stray ( parenthesis, (* nested *) here *)
+          let lemma () : Lemma (ensures True) = ()
+        )
+        int a(int x) { return x; }"""
+        self.assertEqual(functions(source), ["a"])
+
+    def test_an_unbalanced_pulse_block_fails(self):
+        for source in ("_include_pulse(Spec, let x = (1\nint a(int x) { return x; }",
+                       "_let(bool small(int x), (* open *)\nint a(int x) { return x; }"):
+            with self.assertRaises(SystemExit):
+                functions(source)
+
+    def test_a_function_named_like_a_pulse_form(self):
+        self.assertEqual(functions("static int _type(int x) { return x; }\nint b(void) { return _type(1); }"),
+                         ["_type", "b"])
+        self.assertEqual(functions("static int\n_let(int x)\n{ return x; }"), ["_let"])
+        self.assertEqual(functions("int a(void) {\n  _let(1, 2);\n  return 0;\n}\nint b(void) { return 1; }"),
+                         ["a", "b"])
+
+    def test_a_pulse_block_after_a_declaration(self):
+        source = """#include "pal.h"
+        int a(void);
+          _include_pulse (Spec, let x = 1)
+        #ifdef C2PULSE
+        _let(bool small(int x), x < 3)
+        #endif
+        int b(void) { return 1; }"""
+        self.assertEqual(functions(source), ["b"])
+
     def test_returning_a_function_pointer(self):
         self.assertEqual(functions("int (*a(int x))(int) { return f(x); }\nint b(int (*f)(int)) {}"), ["a", "b"])
 

@@ -97,6 +97,7 @@ static inline size_t femu_svc_blank_end(_array const uint8_t *s, size_t lo, size
   _ensures(lo <= return && return <= hi)
   _ensures(return < hi ==> !FEMU_SVC_BLANK(s[return]))
   _ensures(_forall(size_t j, (lo <= j && j < return) ==> FEMU_SVC_BLANK(s[j])))
+  _ensures((lo < hi && !FEMU_SVC_BLANK(s[lo])) ==> return == lo)
 {
   size_t i = lo;
   while (i < hi)
@@ -116,11 +117,13 @@ static inline size_t femu_svc_blank_start(_array const uint8_t *s, size_t lo, si
   _ensures(lo <= return && return <= hi)
   _ensures(return > lo ==> !FEMU_SVC_BLANK(s[return - 1]))
   _ensures(_forall(size_t j, (return <= j && j < hi) ==> FEMU_SVC_BLANK(s[j])))
+  _ensures((lo < hi && !FEMU_SVC_BLANK(s[hi - 1])) ==> return == hi)
 {
   size_t i = hi;
   while (i > lo)
     _invariant(lo <= i && i <= hi && hi <= s._length)
     _invariant(_forall(size_t j, (i <= j && j < hi) ==> FEMU_SVC_BLANK(s[j])))
+    _invariant(i < hi ==> FEMU_SVC_BLANK(s[hi - 1]))
     _decreases(i)
   {
     if (s[i - 1U] != 32U && s[i - 1U] != 9U) return i;
