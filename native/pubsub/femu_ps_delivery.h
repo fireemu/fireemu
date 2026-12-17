@@ -112,11 +112,17 @@ void femu_ps_sub_set_push_minimum(femu_ps_sub_state_t *state, int64_t nanos);
 int64_t femu_ps_sub_push_minimum(const femu_ps_sub_state_t *state);
 
 /* `lease_clock`: logical while the subscription has a push endpoint, delivery time otherwise. */
-uint8_t femu_ps_sub_lease_clock(const femu_ps_subscription_config_t *config);
+uint8_t femu_ps_sub_lease_clock(const femu_ps_subscription_config_t *config)
+  _ensures(return == (config->push_endpoint.len != 0 ? 0 : 1));
 /* `redelivery_backoff` (subscription.rs:222): the retry policy's backoff, or without one the push minimum for a push
  * subscription and zero for a pull subscription. */
 int64_t femu_ps_sub_redelivery_backoff(const femu_ps_subscription_config_t *config, uint32_t delivery_attempt,
-                                       int64_t push_minimum_nanos);
+                                       int64_t push_minimum_nanos)
+  _ensures(!config->has_retry_policy ==> return == (config->push_endpoint.len != 0 ? push_minimum_nanos : 0))
+  _ensures(config->has_retry_policy ==> (_Bool)_inline_pulse(Int64.v $(return) == PsClock.retry
+    (PsClock.duration_nanos (Int64.v $(config->retry_minimum_backoff.seconds)) (Int32.v $(config->retry_minimum_backoff.nanos)))
+    (PsClock.duration_nanos (Int64.v $(config->retry_maximum_backoff.seconds)) (Int32.v $(config->retry_maximum_backoff.nanos)))
+    (UInt32.v $(delivery_attempt))));
 
 /* `ensure_enqueue_capacity` (subscription.rs:575): whether the messages of `batch` that `filter` admits (NULL: all)
  * fit, counting the acknowledged entries as reclaimable. Changes nothing. */
@@ -260,10 +266,19 @@ typedef struct femu_ps_broker {
 /* Frees what the broker owns (the project numbers). */
 void femu_ps_broker_free(femu_ps_broker_t *broker);
 
+/* The tag that separates the ack id stream from the message id stream of one seed. */
+#define FEMU_PS_ACK_STREAM_TAG 0x5053554241434b5fULL
+
 /* state.rs:284: the ack stream is the seed mixed with a fixed tag. */
-void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed);
+void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed)
+  _ensures(broker->seed == seed && broker->message_counter == 0 && broker->ack_rng == (seed ^ FEMU_PS_ACK_STREAM_TAG) &&
+           broker->push_minimum_nanos == 0 && broker->dead_letter_iam == _old(broker->dead_letter_iam) &&
+           broker->dead_letter_grants_required == _old(broker->dead_letter_grants_required) && broker->project_numbers == _old(broker->project_numbers));
 /* `clear` (state.rs:693): the identifier generators start again; the seed and the push minimum stay. */
-void femu_ps_broker_reset(femu_ps_broker_t *broker);
+void femu_ps_broker_reset(femu_ps_broker_t *broker)
+  _ensures(broker->seed == _old(broker->seed) && broker->message_counter == 0 && broker->ack_rng == (_old(broker->seed) ^ FEMU_PS_ACK_STREAM_TAG) &&
+           broker->push_minimum_nanos == _old(broker->push_minimum_nanos) && broker->dead_letter_iam == _old(broker->dead_letter_iam) &&
+           broker->dead_letter_grants_required == _old(broker->dead_letter_grants_required) && broker->project_numbers == _old(broker->project_numbers));
 /* The next ack id: "ack-%016x" of the next SplitMix64 output. `out` gets FEMU_PS_ACK_ID_LEN bytes and a terminator. */
 void femu_ps_broker_next_ack_id(femu_ps_broker_t *broker, char out[FEMU_PS_ACK_ID_LEN + 1U]);
 

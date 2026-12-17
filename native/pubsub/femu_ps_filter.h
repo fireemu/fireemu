@@ -60,7 +60,8 @@ typedef struct {
 } femu_ps_filter_t;
 
 /* The always-true filter (no `filter` on the subscription). */
-void femu_ps_filter_init_always(femu_ps_filter_t *f);
+void femu_ps_filter_init_always(femu_ps_filter_t *f)
+  _ensures(f->source_len == 0 && f->strings_len == 0 && f->node_count == 0 && f->root == 0);
 
 /* `Filter::parse`: refuses a filter over 256 bytes, treats a whitespace-only one (Unicode `White_Space`, like Rust's
  * `str::trim`) as always-true, otherwise lexes and parses it with the reference's diagnostics. Bytes that are not

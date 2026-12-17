@@ -1,4 +1,5 @@
 #include "femu_ps_registry.h"
+#include "femu_ps_numbers.h"
 #include "femu_snapshot_bytes.h"
 
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
@@ -57,6 +58,8 @@ int32_t femu_ps_duration_cmp(int64_t a_seconds, int32_t a_nanos, int64_t b_secon
   _ensures((a_seconds == b_seconds && a_nanos == b_nanos) ==> return == 0)
   _ensures(a_seconds < b_seconds ==> return == -1)
   _ensures(a_seconds > b_seconds ==> return == 1)
+  _ensures((a_seconds == b_seconds && a_nanos < b_nanos) ==> return == -1)
+  _ensures((a_seconds == b_seconds && a_nanos > b_nanos) ==> return == 1)
 {
   if (a_seconds < b_seconds) {
     return -1;
@@ -144,7 +147,57 @@ uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
   return 47U;
 }
 
-#ifndef C2PULSE
+/* A duration's whole seconds and nanosecond fraction as written after its sign: a negative duration with a fraction
+ * has one second less, and the fraction is what is left to the next whole second. */
+static void femu_ps_duration_parts(int64_t seconds, int32_t nanos, _out uint64_t *whole, _out uint32_t *fraction)
+  _requires(nanos >= 0 && nanos <= 999999999)
+  _ensures(seconds >= 0 ==> ((_specint)*whole == (_specint)seconds && *fraction == nanos))
+  _ensures((seconds < 0 && nanos > 0) ==> ((_specint)*whole == -(_specint)seconds - 1 && *fraction == 1000000000 - nanos))
+  _ensures((seconds < 0 && nanos == 0) ==> ((_specint)*whole == -(_specint)seconds && *fraction == 0))
+{
+  if (seconds >= 0) {
+    *whole = (uint64_t)seconds;
+    *fraction = (uint32_t)nanos;
+    return;
+  }
+  uint64_t magnitude = femu_ps_i64_magnitude(seconds);
+  *whole = nanos > 0 ? magnitude - 1U : magnitude;
+  *fraction = nanos > 0 ? 1000000000U - (uint32_t)nanos : 0U;
+}
+
+#define FEMU_PS_DIGIT9(f, k) ((f) / FEMU_PS_P10N(8 - (k)) % 10)
+#define FEMU_PS_P10N(e) (e == 0 ? 1 : (e == 1 ? 10 : (e == 2 ? 100 : (e == 3 ? 1000 : (e == 4 ? 10000 : (e == 5 ? 100000 : (e == 6 ? 1000000 : (e == 7 ? 10000000 : 100000000))))))))
+
+/* The nine decimal digits of a fraction of a second, and how many are left once trailing zeros are dropped. */
+static size_t femu_ps_fraction_digits(uint32_t fraction, _array uint8_t *digits)
+  _requires(fraction > 0 && fraction <= 999999999 && digits._length == 9)
+  _ensures(digits._length == 9 && _forall(size_t k, k < 9 ==> digits[k] == 48 + FEMU_PS_DIGIT9(fraction, k)))
+  _ensures(return >= 1 && return <= 9 && (return == 1 || digits[return - 1] != 48) && _forall(size_t k, return <= k && k < 9 ==> digits[k] == 48))
+{
+  uint32_t divisor = 100000000U;
+  size_t k = 0U;
+  while (k < 9U)
+    _invariant(k <= 9 && digits._length == 9 && fraction > 0 && fraction <= 999999999)
+    _invariant(k < 9 ==> divisor == FEMU_PS_P10N(8 - k))
+    _invariant(_forall(size_t j, j < k ==> digits[j] == 48 + FEMU_PS_DIGIT9(fraction, j)))
+    _decreases(9 - k)
+  {
+    digits[k] = (uint8_t)(48U + fraction / divisor % 10U);
+    divisor /= 10U;
+    k++;
+  }
+  size_t n = 9U;
+  while (n > 1U && digits[n - 1U] == 48U)
+    _invariant(n >= 1 && n <= 9 && digits._length == 9 && _forall(size_t k, k < 9 ==> digits[k] == 48 + FEMU_PS_DIGIT9(fraction, k)))
+    _invariant(_forall(size_t k, n <= k && k < 9 ==> digits[k] == 48))
+    _decreases(n)
+  {
+    n--;
+  }
+  return n;
+}
+
+/* The rest of the file is visible to PAL too: functions with a contract here are proved in place. */
 
 #include <stdlib.h>
 #include <string.h>
@@ -222,12 +275,8 @@ static femu_slice_t sentinel_topic(void) {
 }
 
 static void buf_i64(femu_ps_buf_t *b, int64_t v) {
-  if (v < 0) {
-    femu_ps_buf_bytes(b, "-", 1U);
-    femu_ps_buf_u64(b, (uint64_t)(-(v + 1)) + 1U);
-  } else {
-    femu_ps_buf_u64(b, (uint64_t)v);
-  }
+  if (v < 0) femu_ps_buf_bytes(b, "-", 1U);
+  femu_ps_buf_u64(b, femu_ps_i64_magnitude(v));
 }
 
 /* "<a><name><b>" as an error of `code`. Returns false. */
@@ -254,30 +303,27 @@ static bool fail_limit(femu_ps_error_t *err, uint64_t limit, const char *what) {
 
 /* --- Durations (configuration.rs:9-78) --- */
 
-static femu_ps_duration_t seconds_of(int64_t seconds) {
+static femu_ps_duration_t seconds_of(int64_t seconds)
+  _ensures(return.seconds == seconds && return.nanos == 0)
+{
   femu_ps_duration_t d = {seconds, 0};
   return d;
 }
 
-static int32_t duration_cmp(femu_ps_duration_t a, femu_ps_duration_t b) {
+static int32_t duration_cmp(femu_ps_duration_t a, femu_ps_duration_t b)
+  _requires(a.nanos >= 0 && a.nanos <= 999999999 && b.nanos >= 0 && b.nanos <= 999999999)
+  _ensures(return == (a.seconds < b.seconds ? -1 : (a.seconds > b.seconds ? 1 : (a.nanos < b.nanos ? -1 : (a.nanos > b.nanos ? 1 : 0)))))
+{
   return femu_ps_duration_cmp(a.seconds, a.nanos, b.seconds, b.nanos);
 }
 
 /* The duration in whole seconds, truncated toward zero as the reference's `as_nanos() / 1_000_000_000`. */
 
 void femu_ps_human_duration(femu_ps_buf_t *out, femu_ps_duration_t d) {
-  bool negative = d.seconds < 0;
-  uint64_t seconds;
-  uint32_t fraction;
-  if (negative) {
-    uint64_t magnitude = (uint64_t)(-(d.seconds + 1)) + 1U;
-    seconds = d.nanos > 0 ? magnitude - 1U : magnitude;
-    fraction = d.nanos > 0 ? 1000000000U - (uint32_t)d.nanos : 0U;
-    femu_ps_buf_bytes(out, "-", 1U);
-  } else {
-    seconds = (uint64_t)d.seconds;
-    fraction = (uint32_t)d.nanos;
-  }
+  uint64_t seconds = 0U;
+  uint32_t fraction = 0U;
+  femu_ps_duration_parts(d.seconds, d.nanos, &seconds, &fraction);
+  if (d.seconds < 0) femu_ps_buf_bytes(out, "-", 1U);
   uint64_t hours = seconds / 3600U;
   uint64_t minutes = seconds % 3600U / 60U;
   uint64_t rest = seconds % 60U;
@@ -290,17 +336,11 @@ void femu_ps_human_duration(femu_ps_buf_t *out, femu_ps_duration_t d) {
     femu_ps_buf_bytes(out, "m", 1U);
   }
   if (fraction > 0U) {
-    char digits[9];
-    size_t n = 9U;
-    uint32_t f = fraction;
-    for (size_t i = 0U; i < 9U; i++) {
-      digits[8U - i] = (char)('0' + (int)(f % 10U));
-      f /= 10U;
-    }
-    while (digits[n - 1U] == '0') n--;
+    uint8_t digits[9];
+    size_t n = femu_ps_fraction_digits(fraction, digits);
     femu_ps_buf_u64(out, rest);
     femu_ps_buf_bytes(out, ".", 1U);
-    femu_ps_buf_bytes(out, digits, n);
+    femu_ps_buf_bytes(out, (const char *)digits, n);
     femu_ps_buf_bytes(out, "s", 1U);
   } else if (rest > 0U || (hours == 0U && minutes == 0U)) {
     femu_ps_buf_u64(out, rest);
@@ -1287,7 +1327,11 @@ static bool fail_no_sub(femu_ps_error_t *err, femu_slice_t key) {
   return fail_named(err, FEMU_PS_NOT_FOUND, "subscription ", key, " not found");
 }
 
-static bool is_push(const femu_ps_subscription_config_t *c) { return c->push_endpoint.len != 0U; }
+static bool is_push(const femu_ps_subscription_config_t *c)
+  _ensures(return == (c->push_endpoint.len != 0))
+{
+  return c->push_endpoint.len != 0U;
+}
 
 bool femu_ps_registry_create_subscription(femu_ps_registry_t *reg, const femu_ps_subscription_config_t *config,
                                           femu_ps_error_t *err) {
@@ -2445,6 +2489,4 @@ bool femu_ps_registry_debug_set_policy_revision(femu_ps_registry_t *reg, femu_sl
 void femu_ps_registry_debug_set_snapshot_counter(femu_ps_registry_t *reg, uint64_t value) {
   reg->snapshot_counter = value;
 }
-#endif
-
 #endif

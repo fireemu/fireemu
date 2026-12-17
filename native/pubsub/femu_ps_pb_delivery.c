@@ -1,4 +1,5 @@
 #include "femu_ps_pb_delivery.h"
+#include "femu_ps_numbers.h"
 
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
 
@@ -376,8 +377,11 @@ static bool read_expiration(const femu_ps_pb_msg_t *sub, bool *has_policy, bool 
 /* The ack deadline of a `Subscription`: 0 means the default (convert.rs:632, subscriber.rs:139). */
 static bool read_ack_deadline(const femu_ps_pb_msg_t *sub, uint32_t *out, femu_ps_error_t *err) {
   int64_t seconds = femu_ps_pb_i64(sub, FEMU_PS_PB_SUBSCRIPTION__ACK_DEADLINE_SECONDS);
-  if (seconds < 0) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "ackDeadlineSeconds must be positive");
-  *out = seconds == 0 ? FEMU_PS_DEFAULT_ACK_DEADLINE_SECONDS : (uint32_t)seconds;
+  uint32_t value = 0U;
+  if (!femu_ps_ack_deadline_value(seconds, FEMU_PS_DEFAULT_ACK_DEADLINE_SECONDS, &value)) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "ackDeadlineSeconds must be positive");
+  }
+  *out = value;
   return true;
 }
 
@@ -717,12 +721,8 @@ static bool fail_ack_deadline(femu_ps_error_t *err, int64_t value) {
   femu_ps_buf_t m;
   femu_ps_buf_init(&m);
   femu_ps_buf_str(&m, "Invalid ack deadline given (ack_deadline=");
-  if (value < 0) {
-    femu_ps_buf_bytes(&m, "-", 1U);
-    femu_ps_buf_u64(&m, (uint64_t)(-(value + 1)) + 1U);
-  } else {
-    femu_ps_buf_u64(&m, (uint64_t)value);
-  }
+  if (value < 0) femu_ps_buf_bytes(&m, "-", 1U);
+  femu_ps_buf_u64(&m, femu_ps_i64_magnitude(value));
   femu_ps_buf_str(&m, "). The ack deadline must be between 0 and 600 seconds.");
   return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
 }

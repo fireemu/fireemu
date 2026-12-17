@@ -478,6 +478,12 @@ verify_kernel "femu_ps_pb_wire_values" "native/pubsub/femu_ps_pb_wire.c" pb_le64
 verify_kernel "femu_ps_rest_text" "native/pubsub/femu_ps_rest_text.h" femu_ps_starts_with femu_ps_fraction_nanos
 verify_kernel "femu_toml_value" "native/toml/femu_toml_value.h" femu_toml_magnitude femu_toml_signed femu_toml_radix femu_toml_decimal_end femu_toml_float_mark femu_toml_bad_digit femu_toml_bad_separator femu_toml_digit_group femu_toml_simple_escape femu_toml_unicode_digits femu_toml_scalar_value femu_toml_utf8_put femu_toml_next_column femu_toml_line_col
 verify_kernel "femu_cel_text" "native/cel/femu_cel_text.h" femu_cel_trivia_at femu_cel_block_resume femu_cel_decimal_value femu_cel_hex_digits femu_cel_lone_unit_find femu_cel_split_pair_at femu_cel_split_pair_find femu_cel_cut_unit femu_cel_day_split femu_cel_document_path_count femu_cel_kleene4_of femu_cel_joins_high
+verify_kernel "femu_ps_clock_readings" "native/pubsub/femu_ps_clock.c" femu_ps_times femu_ps_times_logical femu_ps_times_at femu_ps_stamp_now femu_ps_stamp_after femu_ps_stamp_due femu_ps_stamp_on femu_ps_stamp_eq femu_ps_retry_backoff femu_ps_delivery_clock_init femu_ps_delivery_clock_observe femu_ps_delivery_clock_offset femu_ps_delivery_clock_times
+verify_kernel "femu_ps_delivery_config" "native/pubsub/femu_ps_delivery.c" duration_nanos is_push femu_ps_sub_lease_clock femu_ps_sub_redelivery_backoff retention_applies femu_ps_broker_init femu_ps_broker_reset
+verify_kernel "femu_ps_push_backoff" "native/pubsub/femu_ps_push.c" femu_ps_push_is_ack femu_ps_push_backoff_nanos
+verify_kernel "femu_ps_registry_durations" "native/pubsub/femu_ps_registry.c" femu_ps_duration_parts femu_ps_fraction_digits seconds_of duration_cmp is_push femu_ps_subscription_resolved_retention
+verify_kernel "femu_ps_numbers" "native/pubsub/femu_ps_numbers.h" femu_ps_i64_magnitude femu_ps_ack_deadline_value
+verify_kernel "femu_ps_filter_chars" "native/pubsub/femu_ps_filter.c" is_unicode_whitespace femu_ps_filter_init_always
 # lane prove-pubsub-all end
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

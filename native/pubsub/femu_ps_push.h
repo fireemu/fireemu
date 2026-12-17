@@ -35,10 +35,19 @@ typedef struct {
 bool femu_ps_push_endpoint_parse(femu_slice_t value, femu_ps_push_endpoint_t *out, const char **why);
 
 /* `PushAckPolicy::is_ack`: strict acknowledges on 102, 200, 201, 202 and 204 only; the emulator on any 2xx. */
-bool femu_ps_push_is_ack(bool strict, uint16_t status);
+bool femu_ps_push_is_ack(bool strict, uint16_t status)
+  _ensures(return == (strict ? (status == 102 || status == 200 || status == 201 || status == 202 || status == 204)
+                             : (status >= 200 && status < 300)));
+
+_include_pulse(PsPush,
+  let rec doubled (m: int) (k: nat) : Tot int (decreases k) = if k = 0 || m >= 60000 then m else doubled (m * 2) (k - 1)
+);
 
 /* `push_backoff_after`: 0 after no failure, else 100 ms doubling per further failure, at most 60 s, in nanoseconds. */
-int64_t femu_ps_push_backoff_nanos(uint32_t consecutive_failures);
+int64_t femu_ps_push_backoff_nanos(uint32_t consecutive_failures)
+  _ensures(consecutive_failures == 0 ==> return == 0)
+  _ensures(consecutive_failures > 0 ==> (_Bool)_inline_pulse(Int64.v $(return) ==
+    (let m = PsPush.doubled 100 (UInt32.v $(consecutive_failures) - 1) in if m > 60000 then 60000 else m) * 1000000));
 
 /* `push_body` (push.rs:522): the JSON a push endpoint receives. `report_attempt` adds `deliveryAttempt` (only a
  * subscription with a dead-letter policy). */

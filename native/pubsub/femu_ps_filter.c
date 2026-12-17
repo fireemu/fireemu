@@ -38,6 +38,25 @@ size_t femu_ps_filter_ident_end(_array const uint8_t *src, size_t len, size_t at
   return i;
 }
 
+/* --- C-with-PAL kernels --- */
+
+/* Rust's `char::is_whitespace`: the White_Space code points. */
+static bool is_unicode_whitespace(uint32_t c)
+  _ensures(return == ((c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+                      c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288))
+{
+  return (c >= 0x09U && c <= 0x0DU) || c == 0x20U || c == 0x85U || c == 0xA0U || c == 0x1680U ||
+         (c >= 0x2000U && c <= 0x200AU) || c == 0x2028U || c == 0x2029U || c == 0x202FU || c == 0x205FU ||
+         c == 0x3000U;
+}
+
+void femu_ps_filter_init_always(femu_ps_filter_t *f) {
+  f->source_len = 0U;
+  f->strings_len = 0U;
+  f->node_count = 0U;
+  f->root = 0U;
+}
+
 #ifndef C2PULSE
 
 #include <string.h>
@@ -85,23 +104,12 @@ static const char *tok_debug_name(tok_kind_t kind) {
   }
 }
 
-void femu_ps_filter_init_always(femu_ps_filter_t *f) {
-  f->source_len = 0U;
-  f->strings_len = 0U;
-  f->node_count = 0U;
-  f->root = 0U;
-}
 
 femu_slice_t femu_ps_filter_source(const femu_ps_filter_t *f) {
   return femu_slice_from_bytes(f->source, f->source_len);
 }
 
 /* `char::is_whitespace` (Unicode White_Space), which `str::trim` strips. */
-static bool is_unicode_whitespace(uint32_t c) {
-  return (c >= 0x09U && c <= 0x0DU) || c == 0x20U || c == 0x85U || c == 0xA0U || c == 0x1680U ||
-         (c >= 0x2000U && c <= 0x200AU) || c == 0x2028U || c == 0x2029U || c == 0x202FU || c == 0x205FU ||
-         c == 0x3000U;
-}
 
 static bool only_whitespace(const uint8_t *src, size_t len) {
   for (size_t at = 0U; at < len;) {

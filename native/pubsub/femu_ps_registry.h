@@ -87,7 +87,9 @@ int32_t femu_ps_duration_cmp(int64_t a_seconds, int32_t a_nanos, int64_t b_secon
   _ensures(return >= -1 && return <= 1)
   _ensures((a_seconds == b_seconds && a_nanos == b_nanos) ==> return == 0)
   _ensures(a_seconds < b_seconds ==> return == -1)
-  _ensures(a_seconds > b_seconds ==> return == 1);
+  _ensures(a_seconds > b_seconds ==> return == 1)
+  _ensures((a_seconds == b_seconds && a_nanos < b_nanos) ==> return == -1)
+  _ensures((a_seconds == b_seconds && a_nanos > b_nanos) ==> return == 1);
 /* `validate_retention` (configuration.rs:71): 10 minutes ..= 31 days. */
 bool femu_ps_retention_in_bounds(int64_t seconds, int32_t nanos)
   _requires(nanos >= 0 && nanos <= 999999999)
@@ -155,7 +157,9 @@ bool femu_ps_subscription_config_validate(const femu_ps_subscription_config_t *c
 bool femu_ps_subscription_config_validate_production(const femu_ps_subscription_config_t *config,
                                                      femu_ps_error_t *err);
 /* `resolved_retention`: the requested window, or seven days. */
-femu_ps_duration_t femu_ps_subscription_resolved_retention(const femu_ps_subscription_config_t *config);
+femu_ps_duration_t femu_ps_subscription_resolved_retention(const femu_ps_subscription_config_t *config)
+  _ensures(return.seconds == (config->has_message_retention ? config->message_retention.seconds : 604800))
+  _ensures(return.nanos == (config->has_message_retention ? config->message_retention.nanos : 0));
 
 /* The fields one `UpdateSubscription` replaces (`SubscriptionUpdate`, subscription.rs:88). A field whose `set_*` is
  * false keeps its stored value. */

@@ -116,8 +116,18 @@ bool femu_ps_push_is_ack(bool strict, uint16_t status) {
 
 int64_t femu_ps_push_backoff_nanos(uint32_t consecutive_failures) {
   if (consecutive_failures == 0U) return 0;
-  uint32_t doublings = consecutive_failures - 1U < 20U ? consecutive_failures - 1U : 20U;
-  int64_t millis = (int64_t)FEMU_PS_PUSH_BACKOFF_MIN_MS << doublings;
+  int64_t millis = FEMU_PS_PUSH_BACKOFF_MIN_MS;
+  uint32_t i = 1U;
+  /* Doubling stops once the cap is reached, so the value never leaves int64. */
+  while (i < consecutive_failures && millis < FEMU_PS_PUSH_BACKOFF_MAX_MS)
+    _invariant(1 <= i && i <= consecutive_failures && millis >= 100 && millis < 120000)
+    _invariant((_Bool)_inline_pulse(PsPush.doubled (Int64.v $(millis)) (UInt32.v $(consecutive_failures) - UInt32.v $(i)) ==
+                                    PsPush.doubled 100 (UInt32.v $(consecutive_failures) - 1)))
+    _decreases(consecutive_failures - i)
+  {
+    millis = millis * 2;
+    i++;
+  }
   if (millis > FEMU_PS_PUSH_BACKOFF_MAX_MS) millis = FEMU_PS_PUSH_BACKOFF_MAX_MS;
   return millis * 1000000LL;
 }
