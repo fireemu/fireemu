@@ -26,6 +26,9 @@ DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
 LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re.M)
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
+# Names PAL gives the modules it generates. The PAL checker trusts their shape (a global's address and elements, a
+# struct's representation), so a hand-written `_include_pulse` module must not take one.
+GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors", re.IGNORECASE)
 PAL_TOP_LEVEL = {"_include_pulse", "_let", "_let_rec", "_letimpure", "_type"}
 TOP_LEVEL_TOKEN = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*|[A-Za-z_]\w*|[{}();]", re.M)
 
@@ -85,6 +88,9 @@ def without_pal_blocks(text, path="the source"):
         if word in PAL_TOP_LEVEL and boundary and braces == 0 and parens == 0 and opening:
             if any(opened):
                 sys.exit(f"check-proved-c: a PAL block in {path} is inside a preprocessor conditional")
+            named = re.compile(r"\s*([A-Za-z_][\w.]*)").match(text, opening.end())
+            if word == "_include_pulse" and named and GENERATED_MODULE.fullmatch(named[1]):
+                sys.exit(f"check-proved-c: {path} writes a module named like one PAL generates: {named[1]}")
             kept.append(text[position:token.start()])
             position = pal_block_end(text, opening.end() - 1, path, word == "_include_pulse")
             boundary = True

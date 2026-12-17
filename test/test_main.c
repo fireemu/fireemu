@@ -31496,6 +31496,7 @@ void test_google_json(void);
   X(test_fs_field_path_escapes_transform) \
   X(test_fs_field_path_escapes_query) \
   X(test_fs_field_path_escapes_long) \
+  X(test_fs_field_path_fits_linear) \
   X(test_fs_rest_write_preconditions) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \

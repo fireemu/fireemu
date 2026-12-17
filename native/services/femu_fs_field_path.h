@@ -297,11 +297,16 @@ static inline bool femu_fs_fp_fits(_array const uint8_t *s, size_t n, size_t lim
     size_t hi;
     size_t next;
     bool quoted = femu_fs_fp_segment(s, n, position, &lo, &hi, &next);
-    size_t escapes;
-    size_t control_at;
-    size_t control_escapes;
-    (void)femu_fs_fp_quoted_scan(s, n, lo, &escapes, &control_at, &control_escapes);
-    size_t decoded = quoted ? (hi - lo) - escapes : hi - lo;
+    /* Only a quoted segment is scanned for escapes: scanning an unquoted one would read to the end of the path, and
+     * the loop would take time proportional to the path's length times its number of segments. */
+    size_t decoded = hi - lo;
+    if (quoted) {
+      size_t escapes;
+      size_t control_at;
+      size_t control_escapes;
+      (void)femu_fs_fp_quoted_scan(s, n, lo, &escapes, &control_at, &control_escapes);
+      decoded = (hi - lo) - escapes;
+    }
     size_t dot = position > 0U ? 1U : 0U;
     if (decoded > limit - total) return false;
     if (dot > limit - total - decoded) return false;
