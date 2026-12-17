@@ -121,6 +121,7 @@ def exercise_include_names():
         'int a [[clang::annotate("pal\\055includes", "Struct_s", 0)]];': ["Struct_s"],
         'int a [[clang::annotate("pal-" u8"includes", u8"Func_" "g", 0)]];': ["Func_g"],
         'int a [[clang::annotate("pal-includes", "Glo\\142al_kT", 0)]];': ["Global_kT"],
+        'int a [[clang::annotate("pal-includes",u8"global_kT", 0)]];': ["global_kT"],
     }
     with tempfile.TemporaryDirectory() as directory:
         for body, refused in cases.items():
@@ -142,7 +143,7 @@ def exercise_include_names():
         except ValueError:
             continue
         raise AssertionError(text)
-    print(f"PAL include names: {len(cases) + 4} cases passed")
+    print(f"PAL include names: {len(cases) + 6} cases passed")
 
 
 def exercise_unchecked():
@@ -330,6 +331,11 @@ def exercise_plan(root):
     inner = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + quoted.replace("CLAIM", "False")})
     proved = dict(callee, **{"Func_g.fst": "module Func_g\n" + HEADER + quoted.replace("CLAIM", "True") + "{\n  ()\n}"})
     assert "no registered kernel proves" in scenario("quoted-stronger", inner, proved, deps)
+    # A proof marked divergent on the line of its declaration vouches only for a caller that is divergent too.
+    looping = dict(callee, **{"Func_g.fst": "module Func_g\n" + HEADER + "divergent " + CONTRACT + "{\n  ()\n}"})
+    assert "no registered kernel proves" in scenario("divergent-proof", caller, looping, deps)
+    weak = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + "divergent\n" + CONTRACT})
+    assert scenario("divergent-both", weak, looping, deps) is None
     # No kernel proves g any more: the caller cannot go on trusting it.
     assert "no registered kernel proves" in scenario("unregistered", caller, callee, deps, registered=False)
     # The kernel proves g in FuncImpl_g.fst, which also opens the interface of g's own callee h (proved in the same

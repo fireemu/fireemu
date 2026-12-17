@@ -267,7 +267,8 @@ def check(directory, functions):
 
 # Names PAL gives the modules it generates. The plan trusts their shape (a global's layout axioms, a struct's
 # representation, a function's interface), so a hand-written `_include_pulse` module must not take one.
-GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors")
+GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors",
+                              re.IGNORECASE)  # a case-insensitive file system would mix them up
 C_STRINGS = re.compile(r'(?:(?:u8|u|U|L)?"(?:\\.|[^"\\\n])*"\s*)+')
 C_TOKEN = re.compile(r"'(?:\\.|[^'\\\n])*'|" + C_STRINGS.pattern + r"|(?:(?!(?<![\w])(?:u8|u|U|L)\")[^'\"])+", re.DOTALL)
 

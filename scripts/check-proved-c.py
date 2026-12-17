@@ -28,7 +28,7 @@ INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
 # Names PAL gives the modules it generates. The PAL checker trusts their shape (a global's address and elements, a
 # struct's representation), so a hand-written `_include_pulse` module must not take one.
-GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors")
+GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors", re.IGNORECASE)
 PAL_TOP_LEVEL = {"_include_pulse", "_let", "_let_rec", "_letimpure", "_type"}
 TOP_LEVEL_TOKEN = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*|[A-Za-z_]\w*|[{}();]", re.M)
 
