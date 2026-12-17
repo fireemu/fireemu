@@ -104,6 +104,55 @@ uint32_t femu_crc32c_byte_sw(uint32_t crc, uint8_t b)
   return c;
 }
 
+_include_pulse(FemuSha256Sched,
+  module U32 = FStar.UInt32
+  (* FIPS 180-4 section 6.2.2 step 1: the message schedule recurrence for t from 16 to 63. *)
+  let rotr (x: U32.t) (n: nat) : U32.t =
+    if 0 < n && n < 32 then U32.uint_to_t (FStar.UInt.logor #32 (FStar.UInt.shift_right #32 (U32.v x) n) (FStar.UInt.shift_left #32 (U32.v x) (32 - n))) else x
+  let sig0 (x: U32.t) : U32.t = U32.logxor (U32.logxor (rotr x 7) (rotr x 18)) (U32.shift_right x 3ul)
+  let sig1 (x: U32.t) : U32.t = U32.logxor (U32.logxor (rotr x 17) (rotr x 19)) (U32.shift_right x 10ul)
+  let next (w16 w15 w7 w2: U32.t) : U32.t =
+    Pulse.Lib.C.UInt32.add_wrap (Pulse.Lib.C.UInt32.add_wrap (Pulse.Lib.C.UInt32.add_wrap w16 (sig0 w15)) w7) (sig1 w2)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The small sigma functions of FIPS 180-4 section 4.1.2. */
+static inline uint32_t femu_sha256_sig0(uint32_t x)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Sched.sig0 $(x)))
+{
+  return femu_sha256_rotr32(x, 7U) ^ femu_sha256_rotr32(x, 18U) ^ (x >> 3U);
+}
+
+static inline uint32_t femu_sha256_sig1(uint32_t x)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Sched.sig1 $(x)))
+{
+  return femu_sha256_rotr32(x, 17U) ^ femu_sha256_rotr32(x, 19U) ^ (x >> 10U);
+}
+
+/* Expand the 16 message words in w[0..16) into the whole SHA-256 schedule, as FemuSha256Sched.next. */
+static void femu_sha256_schedule(_array uint32_t *w)
+  _requires(w._length == 64)
+  _ensures(w._length == 64)
+  _ensures(_forall(size_t k, k < 16 ==> w[k] == _old(w[k])))
+  _ensures(_forall(size_t k, (k >= 16 && k < 64) ==>
+                   (_Bool)_inline_pulse($(w[k]) == FemuSha256Sched.next $(w[k - 16]) $(w[k - 15]) $(w[k - 7]) $(w[k - 2]))))
+{
+  size_t i = 16U;
+  while (i < 64U)
+    _invariant(i >= 16U && i <= 64U && w._length == 64)
+    _invariant(_forall(size_t k, k < 16 ==> w[k] == _old(w[k])))
+    _invariant(_forall(size_t k, (k >= 16 && k < i) ==>
+                   (_Bool)_inline_pulse($(w[k]) == FemuSha256Sched.next $(w[k - 16]) $(w[k - 15]) $(w[k - 7]) $(w[k - 2]))))
+  {
+    uint32_t w16 = w[i - 16U];
+    uint32_t s0 = femu_sha256_sig0(w[i - 15U]);
+    uint32_t w7 = w[i - 7U];
+    uint32_t s1 = femu_sha256_sig1(w[i - 2U]);
+    /* Unsigned 32-bit modular addition (FIPS 180-4 section 6.2.2) */
+    w[i] = w16 + s0 + w7 + s1;
+    i = i + 1U;
+  }
+}
+
 void femu_sha256_compress_block(_array uint32_t *state,
                                 _array const uint8_t *block,
                                 _array const uint32_t *k_tbl,
@@ -129,17 +178,7 @@ void femu_sha256_compress_block(_array uint32_t *state,
     i = i + 1U;
   }
 
-  while (i < 64U)
-    _invariant(i >= 16U && i <= 64U && state._length == 8 && w._length == 64)
-  {
-    uint32_t x15 = w[i - 15U];
-    uint32_t x2  = w[i - 2U];
-    uint32_t s0 = femu_sha256_rotr32(x15, 7U) ^ femu_sha256_rotr32(x15, 18U) ^ (x15 >> 3U);
-    uint32_t s1 = femu_sha256_rotr32(x2, 17U) ^ femu_sha256_rotr32(x2, 19U) ^ (x2 >> 10U);
-    /* Unsigned 32-bit modular addition (FIPS 180-4 §6.2.2) */
-    w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
-    i = i + 1U;
-  }
+  femu_sha256_schedule(w);
 
   uint32_t a = state[0U];
   uint32_t b = state[1U];

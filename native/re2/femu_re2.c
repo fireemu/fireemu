@@ -453,6 +453,132 @@ static bool re2_nesting_too_deep(_array const uint32_t *cps, size_t len, uint32_
   return deep;
 }
 
+/* --- Parser decisions --- */
+
+/* What the code point after a backslash starts: 1 \d, 2 \D, 3 \w, 4 \W, 5 \s, 6 \S, 7 a control letter
+ * (n t r f v a), 8 an octal escape (0), 9 a backreference (1 to 9, refused), 10 \x, 11 \p, 12 \P,
+ * 13 an assertion (b B A z), 14 a literal punctuation character or space, 0 an unknown escape. */
+static uint32_t re2_escape_kind(uint32_t e)
+  _ensures(return == (e == 100 ? 1 : (e == 68 ? 2 : (e == 119 ? 3 : (e == 87 ? 4 : (e == 115 ? 5 : (e == 83 ? 6 :
+                     ((e == 110 || e == 116 || e == 114 || e == 102 || e == 118 || e == 97) ? 7 : (e == 48 ? 8 :
+                     ((e >= 49 && e <= 57) ? 9 : (e == 120 ? 10 : (e == 112 ? 11 : (e == 80 ? 12 :
+                     ((e == 98 || e == 66 || e == 65 || e == 122) ? 13 :
+                     (((e >= 33 && e <= 47) || (e >= 58 && e <= 64) || (e >= 91 && e <= 96) || (e >= 123 && e <= 126) || e == 32) ? 14 : 0)))))))))))))))
+{
+  if (e == 100U) return 1U;
+  if (e == 68U) return 2U;
+  if (e == 119U) return 3U;
+  if (e == 87U) return 4U;
+  if (e == 115U) return 5U;
+  if (e == 83U) return 6U;
+  if (e == 110U || e == 116U || e == 114U || e == 102U || e == 118U || e == 97U) return 7U;
+  if (e == 48U) return 8U;
+  if (e >= 49U && e <= 57U) return 9U;
+  if (e == 120U) return 10U;
+  if (e == 112U) return 11U;
+  if (e == 80U) return 12U;
+  if (e == 98U || e == 66U || e == 65U || e == 122U) return 13U;
+  if (is_ascii_punct_cp(e) || e == 32U) return 14U;
+  return 0U;
+}
+
+/* The character a control-letter escape names: \n 10, \t 9, \r 13, \f 12, \v 11, \a 7. */
+static uint32_t re2_escape_control(uint32_t e)
+  _ensures(return == (e == 110 ? 10 : (e == 116 ? 9 : (e == 114 ? 13 : (e == 102 ? 12 : (e == 118 ? 11 : (e == 97 ? 7 : 0)))))))
+{
+  if (e == 110U) return 10U;
+  if (e == 116U) return 9U;
+  if (e == 114U) return 13U;
+  if (e == 102U) return 12U;
+  if (e == 118U) return 11U;
+  if (e == 97U) return 7U;
+  return 0U;
+}
+
+/* The assertion an escape names, as femu_re2_assert_kind_t: \b word boundary (4), \B not a word boundary (5),
+ * \A text start (0), \z text end (1). */
+static uint32_t re2_escape_assert(uint32_t e)
+  _ensures(return == (e == 98 ? 4 : (e == 66 ? 5 : (e == 65 ? 0 : 1))))
+{
+  if (e == 98U) return 4U;
+  if (e == 66U) return 5U;
+  if (e == 65U) return 0U;
+  return 1U;
+}
+
+_include_pulse(FemuRe2Count,
+  module S = FStar.Seq
+  let max64 : nat = 18446744073709551615
+  (* The decimal value of the digits from i up to before j. *)
+  let rec dec (s: S.seq FStar.UInt32.t) (i j: nat) : Tot nat (decreases (if j > i then j - i else 0)) =
+    if j <= i || j > S.length s then 0 else dec s i (j - 1) * 10 + (FStar.UInt32.v (S.index s (j - 1)) - 48 + 0) % 10
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The repeat count written by the digits from `start` up to before `end`, held at UINT64_MAX once it passes
+ * it; the result says whether it did (`bad repeat`). */
+static bool re2_count_run(_array const uint32_t *cps, size_t start, size_t end, _out uint64_t *value)
+  _requires(start <= end && end <= cps._length)
+  _requires(_forall(size_t k, (start <= k && k < end) ==> (cps[k] >= 48 && cps[k] <= 57)))
+  _ensures((_Bool)_inline_pulse($(return) == (FemuRe2Count.dec (reveal val_cps) (SizeT.v $(start)) (SizeT.v $(end)) > FemuRe2Count.max64)))
+  _ensures((_Bool)_inline_pulse(UInt64.v $(*value) == (if FemuRe2Count.dec (reveal val_cps) (SizeT.v $(start)) (SizeT.v $(end)) > FemuRe2Count.max64 then FemuRe2Count.max64 else FemuRe2Count.dec (reveal val_cps) (SizeT.v $(start)) (SizeT.v $(end)))))
+{
+  uint64_t v = 0U;
+  bool overflow = false;
+  size_t k = start;
+  while (k < end)
+    _invariant(start <= k && k <= end && end <= cps._length)
+    _invariant((_Bool)_inline_pulse($(overflow) == (FemuRe2Count.dec (reveal val_cps) (SizeT.v $(start)) (SizeT.v $(k)) > FemuRe2Count.max64)))
+    _invariant((_Bool)_inline_pulse(UInt64.v $(v) == (if FemuRe2Count.dec (reveal val_cps) (SizeT.v $(start)) (SizeT.v $(k)) > FemuRe2Count.max64 then FemuRe2Count.max64 else FemuRe2Count.dec (reveal val_cps) (SizeT.v $(start)) (SizeT.v $(k)))))
+  {
+    uint64_t next = 0U;
+    bool fits = re2_repeat_step(v, (uint64_t)(cps[k] - 48U), &next);
+    overflow = overflow || !fits;
+    v = next;
+    k = k + 1U;
+  }
+  *value = v;
+  return overflow;
+}
+
+/* A repeat count as the program stores it: at most 10000, which femu_re2_repeat_bounds_valid then refuses. */
+static uint32_t re2_repeat_clamp(uint64_t count)
+  _ensures(return == (count > 10000 ? 10000 : count))
+{
+  return count > 10000U ? 10000U : (uint32_t)count;
+}
+
+/* What follows `(?`: 0 a non-capturing group (:), 1 a lookaround or named group RE2 refuses (= ! < > P), 2 flags. */
+static uint32_t re2_group_opener(uint32_t c)
+  _ensures(return == (c == 58 ? 0 : ((c == 61 || c == 33 || c == 60 || c == 62 || c == 80) ? 1 : 2)))
+{
+  if (c == 58U) return 0U;
+  if (c == 61U || c == 33U || c == 60U || c == 62U || c == 80U) return 1U;
+  return 2U;
+}
+
+/* A character of `(?flags)` or `(?flags:`: 1 i, 2 s, 3 m, 4 U (accepted, no effect), 5 the negation -,
+ * 6 the colon that opens the group, 7 the parenthesis that ends a flag-only group, 0 refused. */
+static uint32_t re2_flag_kind(uint32_t c)
+  _ensures(return == (c == 105 ? 1 : (c == 115 ? 2 : (c == 109 ? 3 : (c == 85 ? 4 : (c == 45 ? 5 : (c == 58 ? 6 : (c == 41 ? 7 : 0))))))))
+{
+  if (c == 105U) return 1U;
+  if (c == 115U) return 2U;
+  if (c == 109U) return 3U;
+  if (c == 85U) return 4U;
+  if (c == 45U) return 5U;
+  if (c == 58U) return 6U;
+  if (c == 41U) return 7U;
+  return 0U;
+}
+
+/* Whether a class item at `pos` is the start of a range: a dash that is not the last item before `]`. */
+static bool re2_class_dash(_array const uint32_t *cps, size_t len, size_t pos)
+  _requires(cps._length == len)
+  _ensures(return == (pos < len && len - pos >= 2 && cps[pos] == 45 && cps[pos + 1] != 93))
+{
+  return pos < len && len - pos >= 2U && cps[pos] == 45U && cps[pos + 1U] != 93U;
+}
+
 /* The names RE2 knows inside `[:...:]`. */
 #define RE2_POSIX_NAME_ALNUM (n == 5 && cps[0] == 97 && cps[1] == 108 && cps[2] == 110 && cps[3] == 117 && cps[4] == 109)
 #define RE2_POSIX_NAME_ALPHA (n == 5 && cps[0] == 97 && cps[1] == 108 && cps[2] == 112 && cps[3] == 104 && cps[4] == 97)
@@ -753,20 +879,15 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
   }
   uint32_t e = p->cps[p->pos++];
   memset(out, 0, sizeof(*out));
-  switch (e) {
-    case 'd': out->kind = ESC_PERL_DIGIT; out->positive = true; return true;
-    case 'D': out->kind = ESC_PERL_DIGIT; out->positive = false; return true;
-    case 'w': out->kind = ESC_PERL_WORD;  out->positive = true; return true;
-    case 'W': out->kind = ESC_PERL_WORD;  out->positive = false; return true;
-    case 's': out->kind = ESC_PERL_SPACE; out->positive = true; return true;
-    case 'S': out->kind = ESC_PERL_SPACE; out->positive = false; return true;
-    case 'n': out->kind = ESC_CHAR; out->val = '\n'; return true;
-    case 't': out->kind = ESC_CHAR; out->val = '\t'; return true;
-    case 'r': out->kind = ESC_CHAR; out->val = '\r'; return true;
-    case 'f': out->kind = ESC_CHAR; out->val = 0x0CU; return true;
-    case 'v': out->kind = ESC_CHAR; out->val = 0x0BU; return true;
-    case 'a': out->kind = ESC_CHAR; out->val = 0x07U; return true;
-    case '0': {
+  switch (re2_escape_kind(e)) {
+    case 1U: out->kind = ESC_PERL_DIGIT; out->positive = true; return true;
+    case 2U: out->kind = ESC_PERL_DIGIT; out->positive = false; return true;
+    case 3U: out->kind = ESC_PERL_WORD;  out->positive = true; return true;
+    case 4U: out->kind = ESC_PERL_WORD;  out->positive = false; return true;
+    case 5U: out->kind = ESC_PERL_SPACE; out->positive = true; return true;
+    case 6U: out->kind = ESC_PERL_SPACE; out->positive = false; return true;
+    case 7U: out->kind = ESC_CHAR; out->val = re2_escape_control(e); return true;
+    case 8U: {
       uint32_t val = 0U;
       for (uint32_t k = 0U; k < 2U && p->pos < p->len; k++) {
         uint32_t d = p->cps[p->pos];
@@ -777,11 +898,10 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
       out->val = val;
       return true;
     }
-    case '1': case '2': case '3': case '4': case '5':
-    case '6': case '7': case '8': case '9':
+    case 9U:
       p->err = FEMU_RE2_ERR_BACKREF_UNSUPPORTED;
       return false;
-    case 'x': {
+    case 10U: {
       uint64_t val = 0ULL;
       size_t count = 0U;
       if (p->pos < p->len && p->cps[p->pos] == '{') {
@@ -825,8 +945,8 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
       out->val = (uint32_t)val;
       return true;
     }
-    case 'p':
-    case 'P': {
+    case 11U:
+    case 12U: {
       size_t name_start = p->pos;
       size_t name_len = 0U;
       if (p->pos < p->len && p->cps[p->pos] == '{') {
@@ -864,25 +984,21 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
       out->val = bit;
       return true;
     }
-    case 'b': case 'B': case 'A': case 'z': {
+    case 13U: {
       if (in_class) {
         p->err = FEMU_RE2_ERR_SYNTAX;
         if (p->detail != NULL) p->detail->prefix = "invalid escape in class";
         return false;
       }
       out->kind = ESC_ASSERT;
-      if (e == 'b') out->val = FEMU_RE2_ASSERT_WORD_BOUNDARY;
-      else if (e == 'B') out->val = FEMU_RE2_ASSERT_NOT_WORD_BOUNDARY;
-      else if (e == 'A') out->val = FEMU_RE2_ASSERT_TEXT_START;
-      else out->val = FEMU_RE2_ASSERT_TEXT_END;
+      out->val = re2_escape_assert(e);
       return true;
     }
+    case 14U:
+      out->kind = ESC_CHAR;
+      out->val = e;
+      return true;
     default:
-      if (is_ascii_punct_cp(e) || e == ' ') {
-        out->kind = ESC_CHAR;
-        out->val = e;
-        return true;
-      }
       p->err = FEMU_RE2_ERR_SYNTAX;
       re2_cause(p->detail, "unknown escape \\", p->cps + p->pos - 1U, 1U, "");
       return false;
@@ -1074,7 +1190,7 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
       return NULL;
     }
 
-    if (p->pos + 1U < p->len && p->cps[p->pos] == '-' && p->cps[p->pos + 1U] != ']') {
+    if (re2_class_dash(p->cps, p->len, p->pos)) {
       p->pos++;
       uint32_t hi_c = p->cps[p->pos++];
       uint32_t hi = hi_c;
@@ -1134,10 +1250,10 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
       p->depth--;
       return NULL;
     }
-    uint32_t nxt = p->cps[p->pos];
-    if (nxt == ':') {
+    uint32_t opener = re2_group_opener(p->cps[p->pos]);
+    if (opener == 0U) {
       p->pos++;
-    } else if (nxt == '=' || nxt == '!' || nxt == '<' || nxt == '>' || nxt == 'P') {
+    } else if (opener == 1U) {
       p->err = FEMU_RE2_ERR_LOOKAROUND_UNSUPPORTED;
       p->depth--;
       return NULL;
@@ -1150,22 +1266,22 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
           p->depth--;
           return NULL;
         }
-        uint32_t fc = p->cps[p->pos++];
-        if (fc == 'i') {
+        uint32_t flag = re2_flag_kind(p->cps[p->pos++]);
+        if (flag == 1U) {
           if (negate) p->flags &= (uint8_t)~FEMU_RE2_FLAG_ICASE;
           else p->flags |= FEMU_RE2_FLAG_ICASE;
-        } else if (fc == 's') {
+        } else if (flag == 2U) {
           if (negate) p->flags &= (uint8_t)~FEMU_RE2_FLAG_DOT_ALL;
           else p->flags |= FEMU_RE2_FLAG_DOT_ALL;
-        } else if (fc == 'm') {
+        } else if (flag == 3U) {
           p->multi_line = !negate;
-        } else if (fc == 'U') {
+        } else if (flag == 4U) {
           /* Accepted flag in `regex.rs` */
-        } else if (fc == '-') {
+        } else if (flag == 5U) {
           negate = true;
-        } else if (fc == ':') {
+        } else if (flag == 6U) {
           break;
-        } else if (fc == ')') {
+        } else if (flag == 7U) {
           /* Inline `(?flags)` keeps modified flags active in enclosing scope (`regex.rs:614`) */
           p->depth--;
           return alloc_ast(p, RE2_AST_EMPTY);
@@ -1299,15 +1415,11 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
   } else if (c == '{') {
     size_t save = p->pos;
     p->pos++;
-    bool overflow = false;
     uint64_t mn = 0ULL;
     size_t end1 = re2_digits_end(p->cps, p->len, p->pos);
     bool empty1 = end1 == p->pos;
-    while (p->pos < end1) {
-      uint64_t digit = p->cps[p->pos] - '0';
-      if (!re2_repeat_step(mn, digit, &mn)) overflow = true;
-      p->pos++;
-    }
+    bool overflow = re2_count_run(p->cps, p->pos, end1, &mn);
+    p->pos = end1;
     if (empty1) {
       /* Literal `'{'` when not followed by digits (`regex.rs:494`) */
       p->pos = save;
@@ -1319,12 +1431,9 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
       p->pos++;
       size_t end2 = re2_digits_end(p->cps, p->len, p->pos);
       bool empty2 = end2 == p->pos;
-      mx = 0ULL;
-      while (p->pos < end2) {
-        uint64_t digit = p->cps[p->pos] - '0';
-        if (!re2_repeat_step(mx, digit, &mx)) overflow = true;
-        p->pos++;
-      }
+      bool overflow2 = re2_count_run(p->cps, p->pos, end2, &mx);
+      overflow = overflow || overflow2;
+      p->pos = end2;
       if (empty2) {
         has_max = false;
       }
@@ -1335,8 +1444,8 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
       return NULL;
     }
     p->pos++;
-    uint32_t min32 = mn > 10000ULL ? 10000U : (uint32_t)mn;
-    uint32_t max32 = mx > 10000ULL ? 10000U : (uint32_t)mx;
+    uint32_t min32 = re2_repeat_clamp(mn);
+    uint32_t max32 = re2_repeat_clamp(mx);
     if (!femu_re2_repeat_bounds_valid(min32, max32, has_max)) {
       p->err = FEMU_RE2_ERR_REPEAT_RANGE;
       if (p->detail != NULL) p->detail->prefix = overflow ? "bad repeat" : "repeat out of range";

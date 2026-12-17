@@ -171,4 +171,128 @@ static inline uint32_t hosting_seg_dots(_array const uint8_t *p, size_t n)
   return 0U;
 }
 
+/* --- Header list items (If-None-Match, Accept-Language) --- */
+
+#define FEMU_HOSTING_BLANK(c) ((c) == 32 || (c) == 9)
+#define FEMU_HOSTING_SPACE(c) ((c) == 32 || ((c) >= 9 && (c) <= 13))
+
+/* The first index in [lo, hi) holding `c`, or `hi`. */
+static inline size_t hosting_find_byte(_array const uint8_t *s, size_t lo, size_t hi, uint8_t c)
+  _requires(lo <= hi && hi <= s._length)
+  _ensures(lo <= return && return <= hi)
+  _ensures(return < hi ==> s[return] == c)
+  _ensures(_forall(size_t k, (lo <= k && k < return) ==> s[k] != c))
+{
+  size_t at = lo;
+  while (at < hi && s[at] != c)
+    _invariant(lo <= at && at <= hi && hi <= s._length)
+    _invariant(_forall(size_t k, (lo <= k && k < at) ==> s[k] != c))
+  {
+    at++;
+  }
+  return at;
+}
+
+/* The first index in [lo, hi) that is not a space or tab, or `hi`. */
+static inline size_t hosting_skip_blank(_array const uint8_t *s, size_t lo, size_t hi)
+  _requires(lo <= hi && hi <= s._length)
+  _ensures(lo <= return && return <= hi)
+  _ensures(return < hi ==> !FEMU_HOSTING_BLANK(s[return]))
+  _ensures(_forall(size_t k, (lo <= k && k < return) ==> FEMU_HOSTING_BLANK(s[k])))
+{
+  size_t at = lo;
+  while (at < hi && FEMU_HOSTING_BLANK(s[at]))
+    _invariant(lo <= at && at <= hi && hi <= s._length)
+    _invariant(_forall(size_t k, (lo <= k && k < at) ==> FEMU_HOSTING_BLANK(s[k])))
+  {
+    at++;
+  }
+  return at;
+}
+
+/* The end of [lo, hi) once trailing spaces and tabs are dropped. */
+static inline size_t hosting_trim_blank(_array const uint8_t *s, size_t lo, size_t hi)
+  _requires(lo <= hi && hi <= s._length)
+  _ensures(lo <= return && return <= hi)
+  _ensures(return > lo ==> !FEMU_HOSTING_BLANK(s[return - 1]))
+  _ensures(_forall(size_t k, (return <= k && k < hi) ==> FEMU_HOSTING_BLANK(s[k])))
+{
+  size_t at = hi;
+  while (at > lo && FEMU_HOSTING_BLANK(s[at - 1U]))
+    _invariant(lo <= at && at <= hi && hi <= s._length)
+    _invariant(_forall(size_t k, (at <= k && k < hi) ==> FEMU_HOSTING_BLANK(s[k])))
+  {
+    at--;
+  }
+  return at;
+}
+
+/* The end of [lo, hi) once trailing white space (C isspace: space and 9 to 13) is dropped. */
+static inline size_t hosting_trim_space(_array const uint8_t *s, size_t lo, size_t hi)
+  _requires(lo <= hi && hi <= s._length)
+  _ensures(lo <= return && return <= hi)
+  _ensures(return > lo ==> !FEMU_HOSTING_SPACE(s[return - 1]))
+  _ensures(_forall(size_t k, (return <= k && k < hi) ==> FEMU_HOSTING_SPACE(s[k])))
+{
+  size_t at = hi;
+  while (at > lo && FEMU_HOSTING_SPACE(s[at - 1U]))
+    _invariant(lo <= at && at <= hi && hi <= s._length)
+    _invariant(_forall(size_t k, (at <= k && k < hi) ==> FEMU_HOSTING_SPACE(s[k])))
+  {
+    at--;
+  }
+  return at;
+}
+
+/* Where an entity tag starts when its item, past leading blanks, starts at `at`: after a weak marker W/. */
+static inline size_t hosting_etag_unweak(_array const uint8_t *s, size_t at, size_t hi)
+  _requires(at <= hi && hi <= s._length)
+  _ensures(return == (hi - at >= 2 && s[at] == 87 && s[at + 1] == 47 ? at + 2 : at))
+{
+  if (hi - at >= 2U && s[at] == 87U && s[at + 1U] == 47U) return at + 2U;
+  return at;
+}
+
+/* Whether the entity tag [lo, hi) is the wildcard or equals `tag` (which is not empty). */
+static inline bool hosting_etag_is(_array const uint8_t *s, size_t lo, size_t hi, _array const uint8_t *tag, size_t tag_len)
+  _requires(lo <= hi && hi <= s._length && tag._length == tag_len)
+  _ensures(return == ((hi - lo == 1 && s[lo] == 42) ||
+                      (hi > lo && hi - lo == tag_len && _forall(size_t k, k < tag_len ==> s[lo + k] == tag[k]))))
+{
+  if (hi - lo == 1U && s[lo] == 42U) return true;
+  if (hi == lo || hi - lo != tag_len) return false;
+  size_t k = 0U;
+  while (k < tag_len)
+    _invariant(k <= tag_len && hi - lo == tag_len && hi <= s._length && tag._length == tag_len)
+    _invariant(_forall(size_t j, j < k ==> s[lo + j] == tag[j]))
+  {
+    if (s[lo + k] != tag[k]) return false;
+    k++;
+  }
+  return true;
+}
+
+/* Whether an Accept-Language range of `len` bytes from `at` names a language: not empty and not the wildcard. */
+static inline bool hosting_lang_named(_array const uint8_t *s, size_t at, size_t len)
+  _requires(at <= s._length && len <= s._length - at)
+  _ensures(return == (len > 0 && !(len == 1 && s[at] == 42)))
+{
+  return len > 0U && !(len == 1U && s[at] == 42U);
+}
+
+/* Whether the parameter [lo, hi) is a quality value (q=). */
+static inline bool hosting_is_q_param(_array const uint8_t *s, size_t lo, size_t hi)
+  _requires(lo <= hi && hi <= s._length)
+  _ensures(return == (hi - lo >= 2 && s[lo] == 113 && s[lo + 1] == 61))
+{
+  return hi - lo >= 2U && s[lo] == 113U && s[lo + 1U] == 61U;
+}
+
+/* A character of a route parameter name: an ASCII letter or digit (isalnum in the C locale) or `_`. */
+static inline bool hosting_name_char(uint8_t c)
+  _ensures(return == ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95))
+{
+  return (c >= 48U && c <= 57U) || (c >= 65U && c <= 90U) || (c >= 97U && c <= 122U) || c == 95U;
+}
+
 #endif

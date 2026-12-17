@@ -1505,6 +1505,371 @@ static uint32_t wire_error_status(femu_wire_err_t error, bool uri_too_long)
   return 400U;
 }
 
+/* A symbol of the HPACK Huffman code: its code in the low `nbits` bits. */
+typedef struct {
+  uint32_t code;
+  uint8_t nbits;
+} hpack_huff_sym_t;
+
+_include_pulse(FemuHpackHuff,
+  module U = FStar.UInt
+  module U32 = FStar.UInt32
+  module U64 = FStar.UInt64
+  (* The `s` bits of `b` that end `n` bits from the bottom: bits n-1 down to n-s. *)
+  let top (b: nat) (n s: nat) : nat = if s <= n then (b / pow2 (n - s)) % pow2 s else 0
+  let top_bits (b: U64.t) (n s: U32.t) : Lemma
+    (requires U32.v s <= U32.v n /\ U32.v n < 64)
+    (ensures U64.v (U64.logand (U64.shift_right b (Pulse.Lib.C.UInt32.sub_wrap n s)) (Pulse.Lib.C.UInt64.sub_wrap (U64.shift_left 1UL s) 1UL)) =
+             top (U64.v b) (U32.v n) (U32.v s) /\ top (U64.v b) (U32.v n) (U32.v s) < pow2 (U32.v s)
+             /\ (U32.v s <= 32 ==> top (U64.v b) (U32.v n) (U32.v s) < pow2 32)) =
+    U.shift_right_value_lemma #64 (U64.v b) (U32.v (Pulse.Lib.C.UInt32.sub_wrap n s));
+    (if U32.v s <= 32 then FStar.Math.Lemmas.pow2_le_compat 32 (U32.v s));
+    U.shift_left_value_lemma #64 1 (U32.v s);
+    FStar.Math.Lemmas.pow2_lt_compat 64 (U32.v s);
+    FStar.Math.Lemmas.small_mod (pow2 (U32.v s)) (pow2 64);
+    if U32.v s = 0 then U.logand_lemma_1 #64 (U64.v (U64.shift_right b (Pulse.Lib.C.UInt32.sub_wrap n s)))
+    else U.logand_mask #64 (U64.v (U64.shift_right b (Pulse.Lib.C.UInt32.sub_wrap n s))) (U32.v s)
+  let low_bits (b: U64.t) (n: U32.t) : Lemma
+    (requires U32.v n < 64)
+    (ensures U64.v (Pulse.Lib.C.UInt64.sub_wrap (U64.shift_left 1UL n) 1UL) = pow2 (U32.v n) - 1
+             /\ U64.v (U64.logand b (Pulse.Lib.C.UInt64.sub_wrap (U64.shift_left 1UL n) 1UL)) = U64.v b % pow2 (U32.v n)) =
+    U.shift_left_value_lemma #64 1 (U32.v n);
+    FStar.Math.Lemmas.pow2_lt_compat 64 (U32.v n);
+    FStar.Math.Lemmas.small_mod (pow2 (U32.v n)) (pow2 64);
+    if U32.v n = 0 then U.logand_lemma_1 #64 (U64.v b) else U.logand_mask #64 (U64.v b) (U32.v n)
+  (* The low `n` bits of `b` are all ones. *)
+  let ones (b: nat) (n: nat) = b % pow2 n = pow2 n - 1
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The `slen` bits of `bitbuf` that end `nbits` bits from the bottom, as FemuHpackHuff.top. */
+static uint32_t hpack_huff_top(uint64_t bitbuf, uint32_t nbits, uint32_t slen)
+  _requires(slen <= nbits && nbits < 64 && slen <= 32)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) == FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt32.v $(slen))))
+{
+  _ghost_stmt(FemuHpackHuff.top_bits $(bitbuf) $(nbits) $(slen));
+  return (uint32_t)((bitbuf >> (nbits - slen)) & ((1ULL << slen) - 1ULL));
+}
+
+/* The first symbol of the 257-entry table whose code ends the `nbits` buffered bits, or 257 for none. */
+static uint32_t hpack_huff_find(_array const hpack_huff_sym_t *tab, uint64_t bitbuf, uint32_t nbits)
+  _requires(tab._length == 257 && nbits < 64)
+  _requires(_forall(size_t k, k < 257 ==> tab[k].nbits <= 30))
+  _ensures(return <= 257)
+  _ensures(return < 257 ==> (tab[return].nbits <= nbits &&
+                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[return].nbits)) = UInt32.v $(tab[return].code))))
+  _ensures(_forall(size_t k, k < return ==> !(tab[k].nbits <= nbits &&
+                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[k].nbits)) = UInt32.v $(tab[k].code)))))
+{
+  uint32_t sym = 0U;
+  while (sym < 257U)
+    _invariant(sym <= 257 && tab._length == 257)
+    _invariant(_forall(size_t k, k < sym ==> !(tab[k].nbits <= nbits &&
+                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[k].nbits)) = UInt32.v $(tab[k].code)))))
+  {
+    uint32_t slen = tab[sym].nbits;
+    if (slen <= nbits && hpack_huff_top(bitbuf, nbits, slen) == tab[sym].code) return sym;
+    sym = sym + 1U;
+  }
+  return 257U;
+}
+
+/* Whether the bits left after the last symbol are valid padding (RFC 7541 section 5.2): at most 7 bits,
+ * all ones, the start of EOS. */
+static bool hpack_huff_padding_ok(uint64_t bitbuf, uint32_t nbits)
+  _requires(nbits < 64)
+  _ensures(return == (nbits <= 7 && (_Bool)_inline_pulse(FemuHpackHuff.ones (UInt64.v $(bitbuf)) (UInt32.v $(nbits)))))
+{
+  if (nbits > 7U) return false;
+  _ghost_stmt(FemuHpackHuff.low_bits $(bitbuf) $(nbits));
+  uint64_t ones = (1ULL << nbits) - 1ULL;
+  return (bitbuf & ones) == ones;
+}
+
+_include_pulse(FemuHpackInt,
+  (* RFC 7541 section 5.1 integers: the bytes after a full prefix carry 7 bits each, low groups first, and
+     every byte but the last has its top bit set. *)
+  let rec tail_len (v: nat) : Tot pos (decreases v) = if v < 128 then 1 else 1 + tail_len (v / 128)
+  let tail_byte (v k: nat) : nat = (v / pow2 (7 * k)) % 128 + (if k + 1 < tail_len v then 128 else 0)
+  (* The length of `v` with a 7-bit prefix. *)
+  let len7 (v: nat) : nat = if v < 127 then 1 else 1 + tail_len (v - 127)
+  let rec tail_len_bound (v: nat) (n: pos) : Lemma (requires v < pow2 (7 * n)) (ensures tail_len v <= n) (decreases n) =
+    assert_norm (pow2 7 = 128);
+    if v < 128 then ()
+    else if n = 1 then ()
+    else (FStar.Math.Lemmas.lemma_div_lt_nat v (7 * n) 7; tail_len_bound (v / 128) (n - 1))
+  let step (r k: nat) : Lemma (r / pow2 (7 * k) / 128 = r / pow2 (7 * (k + 1))) =
+    assert_norm (pow2 7 = 128);
+    FStar.Math.Lemmas.division_multiplication_lemma r (pow2 (7 * k)) 128;
+    FStar.Math.Lemmas.pow2_plus (7 * k) 7
+  let start (r: nat) : Lemma (requires r < pow2 64) (ensures tail_len r <= 10 /\ r / pow2 0 = r) =
+    FStar.Math.Lemmas.pow2_le_compat 70 64; tail_len_bound r 10
+  (* Total forms for the C contracts, whose arguments are integers. *)
+  let tl (v: int) : nat = if v >= 0 then tail_len v else 0
+  let tb (v k: int) : nat = if v >= 0 && k >= 0 then tail_byte v k else 0
+  let group (v k: int) : int = if v >= 0 && k >= 0 then v / pow2 (7 * k) else 0
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* Write `val` as an HPACK integer with a 7-bit prefix and the top bit clear (a string length without Huffman
+ * coding), as FemuHpackInt: 1 to 11 bytes. */
+static size_t hpack_write_int7(_array uint8_t *dst, size_t val)
+  _requires(dst._length >= 11)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuHpackInt.len7 (SizeT.v $(val))))
+  _ensures(dst[0] == (val < 127 ? val : 127))
+  _ensures(_forall(size_t k, (k >= 1 && k < return) ==>
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuHpackInt.tb (SizeT.v $(val) - 127) (SizeT.v $(k) - 1))))
+  _ensures(_forall(size_t k, (k >= return && k < dst._length) ==> dst[k] == _old(dst[k])))
+{
+  if (val < 127U) {
+    dst[0] = (uint8_t)val;
+    return 1U;
+  }
+  dst[0] = 127U;
+  size_t rest = val - 127U;
+  _ghost_stmt(FemuHpackInt.start (SizeT.v $(rest)));
+  size_t pos = 1U;
+  while (rest >= 128U)
+    _invariant(pos >= 1 && pos <= 10 && dst._length >= 11 && dst[0] == 127 && val >= 127)
+    _invariant((_Bool)_inline_pulse(SizeT.v $(rest) == FemuHpackInt.group (SizeT.v $(val) - 127) (SizeT.v $(pos) - 1)))
+    _invariant((_Bool)_inline_pulse(FemuHpackInt.tl (SizeT.v $(val) - 127) == SizeT.v $(pos) - 1 + FemuHpackInt.tl (SizeT.v $(rest))))
+    _invariant(_forall(size_t k, (k >= 1 && k < pos) ==>
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuHpackInt.tb (SizeT.v $(val) - 127) (SizeT.v $(k) - 1))))
+    _invariant(_forall(size_t k, (k >= pos && k < dst._length) ==> dst[k] == _old(dst[k])))
+  {
+    _ghost_stmt(FemuHpackInt.step (SizeT.v $(val) - 127) (SizeT.v $(pos) - 1));
+    dst[pos] = (uint8_t)(128U + rest % 128U);
+    rest = rest / 128U;
+    pos = pos + 1U;
+  }
+  dst[pos] = (uint8_t)rest;
+  return pos + 1U;
+}
+
+_include_pulse(FemuWireDec,
+  let rec pow10 (k: nat) : pos = if k = 0 then 1 else 10 * pow10 (k - 1)
+  (* The number of decimal digits of `v`. *)
+  let rec dlen (v: nat) : Tot pos (decreases v) = if v < 10 then 1 else 1 + dlen (v / 10)
+  (* The digit `k` places from the right. *)
+  let digit (v k: nat) : nat = (v / pow10 k) % 10
+  let rec dlen_bound (v: nat) (k: pos) : Lemma (requires v < pow10 k) (ensures dlen v <= k) (decreases k) =
+    if v < 10 then () else if k = 1 then () else dlen_bound (v / 10) (k - 1)
+  let shift (v k: nat) : Lemma (v / pow10 k / 10 = v / pow10 (k + 1)) =
+    FStar.Math.Lemmas.division_multiplication_lemma v (pow10 k) 10
+  let fits (v: nat) : Lemma (requires v < pow2 64) (ensures dlen v <= 20) =
+    assert_norm (pow2 64 < pow10 20); dlen_bound v 20
+  (* Total forms for the C contracts. *)
+  let dg (v k: int) : int = if v >= 0 && k >= 0 then 48 + digit v k else 0
+  let quot (v k: int) : int = if v >= 0 && k >= 0 then v / pow10 k else 0
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The number of decimal digits of `val`, as FemuWireDec.dlen. */
+static size_t wire_dec_len(uint64_t val)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuWireDec.dlen (UInt64.v $(val))))
+  _ensures(return >= 1 && return <= 20)
+{
+  _ghost_stmt(FemuWireDec.fits (UInt64.v $(val)));
+  size_t n = 1U;
+  uint64_t v = val;
+  while (v >= 10U)
+    _invariant(n >= 1 && n <= 20)
+    _invariant((_Bool)_inline_pulse(FemuWireDec.dlen (UInt64.v $(val)) == SizeT.v $(n) - 1 + FemuWireDec.dlen (UInt64.v $(v))))
+  {
+    v = v / 10U;
+    n = n + 1U;
+  }
+  return n;
+}
+
+/* Write `val` in decimal without leading zeros: FemuWireDec.dlen bytes, the most significant digit first. */
+static size_t wire_write_dec(_array uint8_t *dst, uint64_t val)
+  _requires(dst._length >= 20)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuWireDec.dlen (UInt64.v $(val))))
+  _ensures(_forall(size_t k, k < return ==>
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuWireDec.dg (UInt64.v $(val)) (SizeT.v $(return) - 1 - SizeT.v $(k)))))
+  _ensures(_forall(size_t k, (k >= return && k < dst._length) ==> dst[k] == _old(dst[k])))
+{
+  size_t n = wire_dec_len(val);
+  size_t i = n;
+  uint64_t v = val;
+  while (i > 0U)
+    _invariant(i <= n && n <= 20 && dst._length >= 20)
+    _invariant((_Bool)_inline_pulse(SizeT.v $(n) == FemuWireDec.dlen (UInt64.v $(val))))
+    _invariant((_Bool)_inline_pulse(UInt64.v $(v) == FemuWireDec.quot (UInt64.v $(val)) (SizeT.v $(n) - SizeT.v $(i))))
+    _invariant(_forall(size_t k, (k >= i && k < n) ==>
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuWireDec.dg (UInt64.v $(val)) (SizeT.v $(n) - 1 - SizeT.v $(k)))))
+    _invariant(_forall(size_t k, (k >= n && k < dst._length) ==> dst[k] == _old(dst[k])))
+  {
+    _ghost_stmt(FemuWireDec.shift (UInt64.v $(val)) (SizeT.v $(n) - SizeT.v $(i)));
+    i = i - 1U;
+    dst[i] = (uint8_t)(48U + v % 10U);
+    v = v / 10U;
+  }
+  return n;
+}
+
+/* --- HPACK and HTTP/2 field decisions (RFC 7541, RFC 9113 section 8.2) --- */
+
+/* The field representation a first byte starts (RFC 7541 section 6): 0 indexed, 1 dynamic table size update,
+ * 2 literal with incremental indexing, 3 literal without indexing or never indexed. */
+static uint32_t hpack_opcode(uint8_t b)
+  _ensures(return == (b >= 128 ? 0 : (b >= 64 ? 2 : (b >= 32 ? 1 : 3))))
+{
+  if (b >= 128U) return 0U;
+  if (b >= 64U) return 2U;
+  if (b >= 32U) return 1U;
+  return 3U;
+}
+
+/* The integer prefix of each representation: 7, 5, 6 and 4 bits. */
+static uint8_t hpack_prefix_bits(uint32_t op)
+  _ensures(return == (op == 0 ? 7 : (op == 1 ? 5 : (op == 2 ? 6 : 4))))
+{
+  if (op == 0U) return 7U;
+  if (op == 1U) return 5U;
+  if (op == 2U) return 6U;
+  return 4U;
+}
+
+/* Where index `idx` points with `count` dynamic entries: 0 nowhere, 1 the static table (entry idx),
+ * 2 the dynamic table (entry idx - 62). */
+static uint32_t hpack_index_kind(uint32_t idx, size_t count)
+  _ensures(return == (idx == 0 ? 0 : (idx <= 61 ? 1 : (idx - 62 < count ? 2 : 0))))
+{
+  if (idx == 0U) return 0U;
+  if (idx <= 61U) return 1U;
+  if ((size_t)(idx - 62U) < count) return 2U;
+  return 0U;
+}
+
+/* The size an entry adds to the dynamic table (RFC 7541 section 4.4), or 0 when it is larger than
+ * `max_bytes` (or than 4096 bytes, the entry buffer), which empties the table. */
+static uint32_t hpack_entry_fit(size_t name_len, size_t val_len, uint32_t max_bytes)
+  _ensures(return == ((name_len > 4096 || val_len > 4096 - name_len || 32 + name_len + val_len > max_bytes) ? 0 : 32 + name_len + val_len))
+{
+  if (name_len > 4096U || val_len > 4096U - name_len) return 0U;
+  uint32_t size = 32U + (uint32_t)name_len + (uint32_t)val_len;
+  if (size > max_bytes) return 0U;
+  return size;
+}
+
+/* The table size after dropping an entry of `size` bytes, never below zero. */
+static uint32_t hpack_drop_bytes(uint32_t used, uint32_t size)
+  _ensures(return == (used >= size ? used - size : 0))
+{
+  return used >= size ? used - size : 0U;
+}
+
+/* Whether a decoded field still fits the header list limit `max`: each field counts 32 bytes more than its
+ * name and value (RFC 9113 section 6.5.2), so a small block cannot expand without bound. */
+static bool h2_list_admits(size_t used, size_t name_len, size_t val_len, size_t max)
+  _requires(used <= max && max <= 1048576)
+  _ensures(return == (name_len <= max && val_len <= max && 32 + name_len + val_len <= max - used))
+{
+  if (name_len > max || val_len > max) return false;
+  return 32U + name_len + val_len <= max - used;
+}
+
+/* Whether no byte of a field name is an uppercase letter (RFC 9113 section 8.2.1). */
+static bool h2_name_lowercase(_array const uint8_t *name, size_t n)
+  _requires(n <= name._length)
+  _ensures(return == _forall(size_t i, i < n ==> !(name[i] >= 65 && name[i] <= 90)))
+{
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= name._length)
+    _invariant(_forall(size_t j, j < i ==> !(name[j] >= 65 && name[j] <= 90)))
+  {
+    if (name[i] >= 65U && name[i] <= 90U) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+/* Whether every byte of a regular field name is an HTTP token character. */
+static bool h2_name_token(_array const uint8_t *name, size_t n)
+  _requires(n <= name._length)
+  _ensures(return == _forall(size_t i, i < n ==> FEMU_HTTP_TCHAR(name[i])))
+{
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= name._length)
+    _invariant(_forall(size_t j, j < i ==> FEMU_HTTP_TCHAR(name[j])))
+  {
+    if (!is_tchar(name[i])) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+/* The field names HTTP/2 request decoding treats apart. */
+#define H2_NAME_METHOD(p, n) ((n) == 7 && (p)[0] == 58 && (p)[1] == 109 && (p)[2] == 101 && (p)[3] == 116 && (p)[4] == 104 && (p)[5] == 111 && (p)[6] == 100)
+#define H2_NAME_SCHEME(p, n) ((n) == 7 && (p)[0] == 58 && (p)[1] == 115 && (p)[2] == 99 && (p)[3] == 104 && (p)[4] == 101 && (p)[5] == 109 && (p)[6] == 101)
+#define H2_NAME_PATH(p, n) ((n) == 5 && (p)[0] == 58 && (p)[1] == 112 && (p)[2] == 97 && (p)[3] == 116 && (p)[4] == 104)
+#define H2_NAME_AUTHORITY(p, n) ((n) == 10 && (p)[0] == 58 && (p)[1] == 97 && (p)[2] == 117 && (p)[3] == 116 && (p)[4] == 104 && (p)[5] == 111 && (p)[6] == 114 && (p)[7] == 105 && (p)[8] == 116 && (p)[9] == 121)
+#define H2_NAME_CONNECTION(p, n) ((n) == 10 && (p)[0] == 99 && (p)[1] == 111 && (p)[2] == 110 && (p)[3] == 110 && (p)[4] == 101 && (p)[5] == 99 && (p)[6] == 116 && (p)[7] == 105 && (p)[8] == 111 && (p)[9] == 110)
+#define H2_NAME_PROXY_CONNECTION(p, n) ((n) == 16 && (p)[0] == 112 && (p)[1] == 114 && (p)[2] == 111 && (p)[3] == 120 && (p)[4] == 121 && (p)[5] == 45 && (p)[6] == 99 && (p)[7] == 111 && (p)[8] == 110 && (p)[9] == 110 && (p)[10] == 101 && (p)[11] == 99 && (p)[12] == 116 && (p)[13] == 105 && (p)[14] == 111 && (p)[15] == 110)
+#define H2_NAME_TRANSFER_ENCODING(p, n) ((n) == 17 && (p)[0] == 116 && (p)[1] == 114 && (p)[2] == 97 && (p)[3] == 110 && (p)[4] == 115 && (p)[5] == 102 && (p)[6] == 101 && (p)[7] == 114 && (p)[8] == 45 && (p)[9] == 101 && (p)[10] == 110 && (p)[11] == 99 && (p)[12] == 111 && (p)[13] == 100 && (p)[14] == 105 && (p)[15] == 110 && (p)[16] == 103)
+#define H2_NAME_KEEP_ALIVE(p, n) ((n) == 10 && (p)[0] == 107 && (p)[1] == 101 && (p)[2] == 101 && (p)[3] == 112 && (p)[4] == 45 && (p)[5] == 97 && (p)[6] == 108 && (p)[7] == 105 && (p)[8] == 118 && (p)[9] == 101)
+#define H2_NAME_UPGRADE(p, n) ((n) == 7 && (p)[0] == 117 && (p)[1] == 112 && (p)[2] == 103 && (p)[3] == 114 && (p)[4] == 97 && (p)[5] == 100 && (p)[6] == 101)
+#define H2_NAME_TE(p, n) ((n) == 2 && (p)[0] == 116 && (p)[1] == 101)
+#define H2_NAME_CONTENT_LENGTH(p, n) ((n) == 14 && (p)[0] == 99 && (p)[1] == 111 && (p)[2] == 110 && (p)[3] == 116 && (p)[4] == 101 && (p)[5] == 110 && (p)[6] == 116 && (p)[7] == 45 && (p)[8] == 108 && (p)[9] == 101 && (p)[10] == 110 && (p)[11] == 103 && (p)[12] == 116 && (p)[13] == 104)
+#define H2_NAME_GRPC_ENCODING(p, n) ((n) == 13 && (p)[0] == 103 && (p)[1] == 114 && (p)[2] == 112 && (p)[3] == 99 && (p)[4] == 45 && (p)[5] == 101 && (p)[6] == 110 && (p)[7] == 99 && (p)[8] == 111 && (p)[9] == 100 && (p)[10] == 105 && (p)[11] == 110 && (p)[12] == 103)
+#define H2_NAME_CONTENT_TYPE(p, n) ((n) == 12 && (p)[0] == 99 && (p)[1] == 111 && (p)[2] == 110 && (p)[3] == 116 && (p)[4] == 101 && (p)[5] == 110 && (p)[6] == 116 && (p)[7] == 45 && (p)[8] == 116 && (p)[9] == 121 && (p)[10] == 112 && (p)[11] == 101)
+#define H2_NAME_AUTHORIZATION(p, n) ((n) == 13 && (p)[0] == 97 && (p)[1] == 117 && (p)[2] == 116 && (p)[3] == 104 && (p)[4] == 111 && (p)[5] == 114 && (p)[6] == 105 && (p)[7] == 122 && (p)[8] == 97 && (p)[9] == 116 && (p)[10] == 105 && (p)[11] == 111 && (p)[12] == 110)
+#define H2_NAME_ORIGIN(p, n) ((n) == 6 && (p)[0] == 111 && (p)[1] == 114 && (p)[2] == 105 && (p)[3] == 103 && (p)[4] == 105 && (p)[5] == 110)
+
+/* The pseudo-header a name is: 1 :method, 2 :scheme, 3 :path, 4 :authority, 0 another. */
+static uint32_t h2_pseudo_kind(_array const uint8_t *name, size_t n)
+  _requires(n <= name._length)
+  _ensures(return == (H2_NAME_METHOD(name, n) ? 1 : (H2_NAME_SCHEME(name, n) ? 2 : (H2_NAME_PATH(name, n) ? 3 : (H2_NAME_AUTHORITY(name, n) ? 4 : 0)))))
+{
+  if (n < 5U || n > 10U) return 0U;
+  if (H2_NAME_METHOD(name, n)) return 1U;
+  if (H2_NAME_SCHEME(name, n)) return 2U;
+  if (H2_NAME_PATH(name, n)) return 3U;
+  if (H2_NAME_AUTHORITY(name, n)) return 4U;
+  return 0U;
+}
+
+/* The connection-specific field of RFC 9113 section 8.2.2 a name is: 5 connection, 6 proxy-connection,
+ * 7 transfer-encoding, 8 keep-alive, 9 upgrade, 0 another. */
+static uint32_t h2_hop_kind(_array const uint8_t *name, size_t n)
+  _requires(n <= name._length)
+  _ensures(return == (H2_NAME_CONNECTION(name, n) ? 5 : (H2_NAME_PROXY_CONNECTION(name, n) ? 6 : (H2_NAME_TRANSFER_ENCODING(name, n) ? 7 : (H2_NAME_KEEP_ALIVE(name, n) ? 8 : (H2_NAME_UPGRADE(name, n) ? 9 : 0))))))
+{
+  if (n < 7U || n > 17U) return 0U;
+  if (H2_NAME_CONNECTION(name, n)) return 5U;
+  if (H2_NAME_PROXY_CONNECTION(name, n)) return 6U;
+  if (H2_NAME_TRANSFER_ENCODING(name, n)) return 7U;
+  if (H2_NAME_KEEP_ALIVE(name, n)) return 8U;
+  if (H2_NAME_UPGRADE(name, n)) return 9U;
+  return 0U;
+}
+
+/* The request field a call reads a name is: 10 te, 11 content-length, 12 grpc-encoding, 13 content-type,
+ * 14 authorization, 15 origin, 0 another. */
+static uint32_t h2_call_kind(_array const uint8_t *name, size_t n)
+  _requires(n <= name._length)
+  _ensures(return == (H2_NAME_TE(name, n) ? 10 : (H2_NAME_CONTENT_LENGTH(name, n) ? 11 : (H2_NAME_GRPC_ENCODING(name, n) ? 12 : (H2_NAME_CONTENT_TYPE(name, n) ? 13 : (H2_NAME_AUTHORIZATION(name, n) ? 14 : (H2_NAME_ORIGIN(name, n) ? 15 : 0)))))))
+{
+  if (n < 2U || n > 14U) return 0U;
+  if (H2_NAME_TE(name, n)) return 10U;
+  if (H2_NAME_CONTENT_LENGTH(name, n)) return 11U;
+  if (H2_NAME_GRPC_ENCODING(name, n)) return 12U;
+  if (H2_NAME_CONTENT_TYPE(name, n)) return 13U;
+  if (H2_NAME_AUTHORIZATION(name, n)) return 14U;
+  if (H2_NAME_ORIGIN(name, n)) return 15U;
+  return 0U;
+}
+
+/* Whether a value is exactly `trailers`, the only value `te` may have. */
+static bool h2_is_trailers(_array const uint8_t *val, size_t n)
+  _requires(n <= val._length)
+  _ensures(return == (n == 8 && val[0] == 116 && val[1] == 114 && val[2] == 97 && val[3] == 105 && val[4] == 108 && val[5] == 101 && val[6] == 114 && val[7] == 115))
+{
+  return n == 8U && val[0] == 116U && val[1] == 114U && val[2] == 97U && val[3] == 105U && val[4] == 108U &&
+         val[5] == 101U && val[6] == 114U && val[7] == 115U;
+}
+
 #ifndef C2PULSE
 #include "femu_wire_scan.h"
 
@@ -1519,19 +1884,6 @@ _Static_assert(FEMU_WIRE_ERR_OOM == 2 && FEMU_WIRE_ERR_CONTROL_CHAR == 4 && FEMU
                FEMU_WIRE_ERR_UNSUPPORTED_CODING == 19 && FEMU_CONN_PROTO_NEED_MORE == 0 && FEMU_CONN_PROTO_H2C == 1 &&
                FEMU_CONN_PROTO_HTTP1 == 2 && FEMU_CONN_PROTO_INVALID == 3, "proved kernels return these codes");
 _Static_assert(FEMU_WIRE_OK == 0 && FEMU_WIRE_NEED_MORE == 1 && FEMU_WIRE_ERR_BAD_REQUEST == 5, "wire_crlf_line codes");
-
-static size_t write_u64_dec(uint8_t *dst, uint64_t val) {
-  uint8_t rev[20];
-  size_t n = 0U;
-  do {
-    rev[n++] = (uint8_t)('0' + (val % 10ULL));
-    val /= 10ULL;
-  } while (val > 0ULL);
-  for (size_t i = 0U; i < n; i++) {
-    dst[i] = rev[n - 1U - i];
-  }
-  return n;
-}
 
 static const uint8_t kH2Preface[24] = {
     'P', 'R', 'I', ' ', '*', ' ', 'H', 'T', 'T', 'P', '/', '2',
@@ -2108,7 +2460,7 @@ static bool format_response(femu_arena_t *arena,
   size_t pos = 0U;
   memcpy(dst + pos, "HTTP/1.1 ", 9U);
   pos += 9U;
-  pos += write_u64_dec(dst + pos, (uint64_t)status_code);
+  pos += wire_write_dec(dst + pos, (uint64_t)status_code);
   dst[pos++] = ' ';
   memcpy(dst + pos, reason_phrase, rlen);
   pos += rlen;
@@ -2119,7 +2471,7 @@ static bool format_response(femu_arena_t *arena,
   if (!omit_cl) {
     memcpy(dst + pos, "\r\nContent-Length: ", 18U);
     pos += 18U;
-    pos += write_u64_dec(dst + pos, (uint64_t)body.len);
+    pos += wire_write_dec(dst + pos, (uint64_t)body.len);
   }
   if (keep_alive) {
     memcpy(dst + pos, "\r\nConnection: keep-alive\r\n", 26U);
@@ -2430,10 +2782,6 @@ static const hpack_static_entry_t kHpackStatic[62] = {
     {"www-authenticate", ""}};
 
 /* RFC 7541 Appendix B Canonical Huffman Table (256 byte symbols + EOS 256) */
-typedef struct {
-  uint32_t code;
-  uint8_t nbits;
-} hpack_huff_sym_t;
 
 static const hpack_huff_sym_t kHpackHuff[257] = {
     {0x1ff8U, 13}, {0x7fffd8U, 23}, {0xfffffe2U, 28}, {0xfffffe3U, 28},
@@ -2517,46 +2865,30 @@ static bool hpack_huffman_decode(femu_slice_t src, femu_arena_t *arena, femu_sli
     bitbuf = (bitbuf << 8U) | (uint64_t)src.ptr[i];
     nbits += 8U;
     while (nbits >= 5U) {
-      bool matched = false;
-      for (uint32_t sym = 0U; sym <= 256U; sym++) {
-        uint8_t slen = kHpackHuff[sym].nbits;
-        if (slen <= nbits) {
-          uint32_t top = (uint32_t)((bitbuf >> (nbits - slen)) & ((1ULL << slen) - 1ULL));
-          if (top == kHpackHuff[sym].code) {
-            if (sym == 256U) {
-              /* Explicit EOS inside stream is a COMPRESSION_ERROR per RFC 7541 §5.2 */
-              return false;
-            }
-            dst[out_len++] = (uint8_t)sym;
-            nbits -= slen;
-            if (nbits == 0U) {
-              bitbuf = 0ULL;
-            } else {
-              bitbuf &= (1ULL << nbits) - 1ULL;
-            }
-            matched = true;
-            break;
-          }
-        }
+      uint32_t sym = hpack_huff_find(kHpackHuff, bitbuf, nbits);
+      if (sym == 256U) {
+        /* Explicit EOS inside stream is a COMPRESSION_ERROR per RFC 7541 §5.2 */
+        return false;
       }
-      if (!matched) {
+      if (sym == 257U) {
         if (nbits > 30U) {
           return false;
         }
         break;
       }
+      dst[out_len++] = (uint8_t)sym;
+      nbits -= kHpackHuff[sym].nbits;
+      if (nbits == 0U) {
+        bitbuf = 0ULL;
+      } else {
+        bitbuf &= (1ULL << nbits) - 1ULL;
+      }
     }
   }
 
   /* Remaining padding bits MUST be <= 7 bits and all `'1'`s (prefix of EOS) per RFC 7541 §5.2 */
-  if (nbits > 7U) {
+  if (!hpack_huff_padding_ok(bitbuf, nbits)) {
     return false;
-  }
-  if (nbits > 0U) {
-    uint64_t ones = (1ULL << nbits) - 1ULL;
-    if ((bitbuf & ones) != ones) {
-      return false;
-    }
   }
   *out_str = femu_slice_from_bytes(dst, out_len);
   return true;
@@ -2604,7 +2936,7 @@ static void hpack_dyn_evict_to(femu_hpack_table_t *dyn, uint32_t target_bytes) {
   while (dyn->count > 0U && dyn->used_bytes > target_bytes) {
     size_t last = dyn->count - 1U;
     uint32_t esz = 32U + (uint32_t)dyn->entries[last].name_len + (uint32_t)dyn->entries[last].val_len;
-    dyn->used_bytes = dyn->used_bytes >= esz ? (dyn->used_bytes - esz) : 0U;
+    dyn->used_bytes = hpack_drop_bytes(dyn->used_bytes, esz);
     dyn->count -= 1U;
   }
 }
@@ -2614,18 +2946,16 @@ static bool hpack_lookup_index(uint32_t idx,
                                femu_arena_t *arena,
                                femu_slice_t *out_name,
                                femu_slice_t *out_val) {
-  if (idx == 0U) {
+  uint32_t kind = hpack_index_kind(idx, dyn == NULL ? 0U : dyn->count);
+  if (kind == 0U) {
     return false;
   }
-  if (idx <= 61U) {
+  if (kind == 1U) {
     *out_name = femu_slice_from_cstr(kHpackStatic[idx].name);
     *out_val = femu_slice_from_cstr(kHpackStatic[idx].value);
     return true;
   }
   size_t didx = (size_t)(idx - 62U);
-  if (dyn == NULL || didx >= dyn->count) {
-    return false;
-  }
   /* Copy out of `dyn` into `arena` so subsequent dynamic-table insertions/evictions in the same
    * header block can never invalidate returned slices! */
   const femu_hpack_entry_t *ent = &dyn->entries[didx];
@@ -2644,15 +2974,10 @@ static bool hpack_lookup_index(uint32_t idx,
 
 static void hpack_dyn_insert(femu_hpack_table_t *dyn, femu_slice_t name, femu_slice_t val) {
   if (dyn == NULL) return;
-  if (name.len > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES ||
-      val.len > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES - name.len) {
+  _Static_assert(FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES == 4096U, "hpack_entry_fit assumes 4096-byte entries");
+  uint32_t entry_sz = hpack_entry_fit(name.len, val.len, dyn->max_bytes);
+  if (entry_sz == 0U) {
     /* Entry larger than `max_bytes`: RFC 7541 §4.4 empties dynamic table without error */
-    dyn->count = 0U;
-    dyn->used_bytes = 0U;
-    return;
-  }
-  uint32_t entry_sz = 32U + (uint32_t)name.len + (uint32_t)val.len;
-  if (entry_sz > dyn->max_bytes) {
     dyn->count = 0U;
     dyn->used_bytes = 0U;
     return;
@@ -2661,7 +2986,7 @@ static void hpack_dyn_insert(femu_hpack_table_t *dyn, femu_slice_t name, femu_sl
   if (dyn->count >= FEMU_HPACK_MAX_ENTRIES) {
     size_t last = dyn->count - 1U;
     uint32_t esz = 32U + (uint32_t)dyn->entries[last].name_len + (uint32_t)dyn->entries[last].val_len;
-    dyn->used_bytes = dyn->used_bytes >= esz ? (dyn->used_bytes - esz) : 0U;
+    dyn->used_bytes = hpack_drop_bytes(dyn->used_bytes, esz);
     dyn->count -= 1U;
   }
   if (dyn->count > 0U) {
@@ -2700,38 +3025,36 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
     return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
   /* Cap expanded header list size (`SETTINGS_MAX_HEADER_LIST_SIZE = 32 KiB`) against HPACK bombs */
-  if (name.len > FEMU_HTTP1_MAX_HEADER_BYTES || val.len > FEMU_HTTP1_MAX_HEADER_BYTES ||
-      32U + name.len + val.len > FEMU_HTTP1_MAX_HEADER_BYTES - st->decoded_list_bytes) {
+  if (!h2_list_admits(st->decoded_list_bytes, name.len, val.len, FEMU_HTTP1_MAX_HEADER_BYTES)) {
     return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
   st->decoded_list_bytes += 32U + name.len + val.len;
 
   /* RFC 9113 §8.2.1: HTTP/2 field names MUST be lowercase */
-  for (size_t i = 0U; i < name.len; i++) {
-    if (name.ptr[i] >= 'A' && name.ptr[i] <= 'Z') {
-      return FEMU_WIRE_ERR_H2_PROTOCOL;
-    }
+  if (!h2_name_lowercase(name.ptr, name.len)) {
+    return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
   if (name.ptr[0] == ':') {
     /* RFC 9113 §8.1.1: pseudo-headers MUST NOT appear in trailer sections or after regular fields */
     if (st->is_trailers || st->seen_regular) {
       return FEMU_WIRE_ERR_H2_PROTOCOL;
     }
-    if (femu_slice_eq(name, femu_slice_from_cstr(":method"))) {
+    uint32_t pseudo = h2_pseudo_kind(name.ptr, name.len);
+    if (pseudo == 1U) {
       if (st->seen_method || val.len == 0U) return FEMU_WIRE_ERR_H2_PROTOCOL;
       st->seen_method = true;
       out->method = val;
-    } else if (femu_slice_eq(name, femu_slice_from_cstr(":scheme"))) {
+    } else if (pseudo == 2U) {
       if (st->seen_scheme || val.len == 0U) return FEMU_WIRE_ERR_H2_PROTOCOL;
       st->seen_scheme = true;
       out->scheme = val;
-    } else if (femu_slice_eq(name, femu_slice_from_cstr(":path"))) {
+    } else if (pseudo == 3U) {
       if (st->seen_path || val.len == 0U || femu_wire_has_strict_ctl(val.ptr, val.len)) {
         return FEMU_WIRE_ERR_H2_PROTOCOL;
       }
       st->seen_path = true;
       out->path = val;
-    } else if (femu_slice_eq(name, femu_slice_from_cstr(":authority"))) {
+    } else if (pseudo == 4U) {
       if (st->seen_authority) return FEMU_WIRE_ERR_H2_PROTOCOL;
       st->seen_authority = true;
       out->authority = val;
@@ -2743,22 +3066,18 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
 
   st->seen_regular = true;
   /* RFC 9113 §8.2.1: regular field names MUST be lowercase HTTP `tchar` tokens */
-  for (size_t i = 0U; i < name.len; i++) {
-    if (!is_tchar(name.ptr[i])) {
-      return FEMU_WIRE_ERR_H2_PROTOCOL;
-    }
+  if (!h2_name_token(name.ptr, name.len)) {
+    return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
   /* RFC 9113 §8.2.2: connection-specific headers forbidden in HTTP/2 (`te` may only be `"trailers"`
    * on request headers, and `proxy-connection` is forbidden alongside `connection` / `upgrade`) */
-  if (femu_slice_eq(name, femu_slice_from_cstr("connection")) ||
-      femu_slice_eq(name, femu_slice_from_cstr("proxy-connection")) ||
-      femu_slice_eq(name, femu_slice_from_cstr("transfer-encoding")) ||
-      femu_slice_eq(name, femu_slice_from_cstr("keep-alive")) ||
-      femu_slice_eq(name, femu_slice_from_cstr("upgrade"))) {
+  uint32_t kind = h2_hop_kind(name.ptr, name.len);
+  if (kind == 0U) kind = h2_call_kind(name.ptr, name.len);
+  if (kind >= 5U && kind <= 9U) {
     return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
-  if (femu_slice_eq(name, femu_slice_from_cstr("te"))) {
-    if (st->is_trailers || !femu_slice_eq(val, femu_slice_from_cstr("trailers"))) {
+  if (kind == 10U) {
+    if (st->is_trailers || !h2_is_trailers(val.ptr, val.len)) {
       return FEMU_WIRE_ERR_H2_PROTOCOL;
     }
     out->te = val;
@@ -2766,17 +3085,17 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
   }
   if (st->is_trailers) {
     /* Disallow framing headers like `content-length` in trailer sections (`RFC 9110 §6.5.1`) */
-    if (femu_slice_eq(name, femu_slice_from_cstr("content-length"))) {
+    if (kind == 11U) {
       return FEMU_WIRE_ERR_H2_PROTOCOL;
     }
     return FEMU_WIRE_OK;
   }
-  if (!out->grpc_encoding.ptr && femu_slice_eq(name, femu_slice_from_cstr("grpc-encoding"))) {
+  if (!out->grpc_encoding.ptr && kind == 12U) {
     out->grpc_encoding = val;
   }
-  if (femu_slice_eq(name, femu_slice_from_cstr("content-type"))) {
+  if (kind == 13U) {
     out->content_type = val;
-  } else if (femu_slice_eq(name, femu_slice_from_cstr("content-length"))) {
+  } else if (kind == 11U) {
     uint64_t cl = 0ULL;
     if (!parse_u64_strict(trim_ows(val.ptr, val.len), &cl)) {
       return FEMU_WIRE_ERR_H2_PROTOCOL;
@@ -2786,9 +3105,9 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
     }
     out->has_content_length = true;
     out->content_length = cl;
-  } else if (femu_slice_eq(name, femu_slice_from_cstr("authorization"))) {
+  } else if (kind == 14U) {
     out->authorization = val;
-  } else if (femu_slice_eq(name, femu_slice_from_cstr("origin"))) {
+  } else if (kind == 15U) {
     /* Counted apart from `extras` so no number of other fields can hide one; with more than one the request is
      * refused, so which value is kept does not matter. */
     out->origin = val;
@@ -2829,23 +3148,24 @@ femu_wire_err_t femu_hpack_decode_fields(femu_slice_t block,
     femu_slice_t name, val;
     bool emit = true;
 
-    if ((b & 0x80U) != 0U) {
+    uint32_t op = hpack_opcode(b);
+    if (op == 0U) {
       uint32_t idx = 0U, next = 0U;
       if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 7U, &idx, &next) != 0U) {
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, hpack_prefix_bits(op), &idx, &next) != 0U) {
         return FEMU_WIRE_ERR_HPACK;
       }
       pos = next;
       if (!hpack_lookup_index(idx, dyn, arena, &name, &val)) {
         return FEMU_WIRE_ERR_HPACK;
       }
-    } else if ((b & 0xE0U) == 0x20U) {
+    } else if (op == 1U) {
       if (seen_any_header) {
         return FEMU_WIRE_ERR_HPACK;
       }
       uint32_t new_sz = 0U, next = 0U;
       if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 5U, &new_sz, &next) != 0U ||
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, hpack_prefix_bits(op), &new_sz, &next) != 0U ||
           new_sz > dyn->protocol_max_bytes) {
         return FEMU_WIRE_ERR_HPACK;
       }
@@ -2855,10 +3175,10 @@ femu_wire_err_t femu_hpack_decode_fields(femu_slice_t block,
       emit = false;
     } else {
       /* `01xxxxxx` adds to the table with a 6-bit index; `0000xxxx` and `0001xxxx` do not, with a 4-bit index. */
-      bool incremental = (b & 0xC0U) == 0x40U;
+      bool incremental = op == 2U;
       uint32_t idx = 0U, next = 0U;
       if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, incremental ? 6U : 4U, &idx, &next) != 0U) {
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, hpack_prefix_bits(op), &idx, &next) != 0U) {
         return FEMU_WIRE_ERR_HPACK;
       }
       pos = next;
@@ -2954,30 +3274,13 @@ femu_wire_err_t femu_hpack_decode_request_headers(femu_slice_t block,
 
 /* --- gRPC HTTP/2 Unary Response Encoder (`HEADERS` + `DATA` + `TRAILERS`) --- */
 
-static size_t hpack_write_prefix_int(uint8_t *dst, uint8_t first_mask_bits, uint8_t pbits, size_t val) {
-  size_t max_p = (1ULL << pbits) - 1U;
-  if (val < max_p) {
-    dst[0] = (uint8_t)(first_mask_bits | (uint8_t)val);
-    return 1U;
-  }
-  dst[0] = (uint8_t)(first_mask_bits | (uint8_t)max_p);
-  size_t pos = 1U;
-  val -= max_p;
-  while (val >= 128U) {
-    dst[pos++] = (uint8_t)(0x80U | (val & 0x7FU));
-    val >>= 7U;
-  }
-  dst[pos++] = (uint8_t)val;
-  return pos;
-}
-
 static size_t hpack_write_literal_without_index(uint8_t *dst, femu_slice_t name, femu_slice_t val) {
   size_t pos = 0U;
   dst[pos++] = 0x00U; /* Literal header field without indexing -- new name */
-  pos += hpack_write_prefix_int(dst + pos, 0x00U, 7U, name.len);
+  pos += hpack_write_int7(dst + pos, name.len);
   memcpy(dst + pos, name.ptr, name.len);
   pos += name.len;
-  pos += hpack_write_prefix_int(dst + pos, 0x00U, 7U, val.len);
+  pos += hpack_write_int7(dst + pos, val.len);
   if (val.len > 0U) {
     memcpy(dst + pos, val.ptr, val.len);
     pos += val.len;
@@ -3018,7 +3321,7 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
     if (headers_cap == 0U) return false;
   }
   uint8_t status_buf[20];
-  size_t slen = write_u64_dec(status_buf, (uint64_t)grpc_status);
+  size_t slen = wire_write_dec(status_buf, (uint64_t)grpc_status);
   femu_slice_t status_slice = femu_slice_from_bytes(status_buf, slen);
 
   size_t body_wire_len = opt_pb_body != NULL ? (5U + opt_pb_body->len) : 0U;
@@ -3043,7 +3346,7 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
       buf[hp++] = 0x88U; /* Indexed `:status: 200` (static index 8) */
       buf[hp++] = 0x0FU; /* Literal without indexing, static index 31 (`content-type`) */
       buf[hp++] = 0x10U;
-      hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
+      hp += hpack_write_int7(buf + hp, kContentTypeVal.len);
       memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
       hp += kContentTypeVal.len;
     }
@@ -3067,7 +3370,7 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
     buf[hp++] = 0x88U;
     buf[hp++] = 0x0FU;
     buf[hp++] = 0x10U;
-    hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
+    hp += hpack_write_int7(buf + hp, kContentTypeVal.len);
     memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
     hp += kContentTypeVal.len;
     femu_h2_write_frame_header(
@@ -3174,16 +3477,16 @@ bool femu_grpc_encode_response_headers_with_metadata(femu_arena_t *arena,
   buf[hp++] = 0x88U;
   buf[hp++] = 0x0FU;
   buf[hp++] = 0x10U;
-  hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
+  hp += hpack_write_int7(buf + hp, kContentTypeVal.len);
   memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
   hp += kContentTypeVal.len;
   for (size_t i = 0U; i < header_count; i++) {
     if (headers[i].name.len == 0U) continue;
     buf[hp++] = 0x00U;
-    hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, headers[i].name.len);
+    hp += hpack_write_int7(buf + hp, headers[i].name.len);
     memcpy(buf + hp, headers[i].name.ptr, headers[i].name.len);
     hp += headers[i].name.len;
-    hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, headers[i].value.len);
+    hp += hpack_write_int7(buf + hp, headers[i].value.len);
     memcpy(buf + hp, headers[i].value.ptr, headers[i].value.len);
     hp += headers[i].value.len;
   }

@@ -59,6 +59,50 @@ uint32_t femu_btree_prefix_lower_bound(_array const uint64_t *prefixes,
   return lo;
 }
 
+/* Copy the `c` prefixes of `src` into `dst` with `pfx` inserted at `idx` (a node gaining a key). */
+static void btree_prefixes_insert(_array uint64_t *dst, _array const uint64_t *src, uint32_t c, uint32_t idx,
+                                  uint64_t pfx)
+  _requires(idx <= c && c < dst._length && c <= src._length)
+  _ensures(_forall(size_t k, k < idx ==> dst[k] == src[k]))
+  _ensures(dst[idx] == pfx)
+  _ensures(_forall(size_t k, (k > idx && k <= c) ==> dst[k] == src[k - 1]))
+  _ensures(_forall(size_t k, (k > c && k < dst._length) ==> dst[k] == _old(dst[k])))
+{
+  uint32_t i = 0U;
+  while (i < idx)
+    _invariant(i <= idx && idx <= c && c < dst._length && c <= src._length)
+    _invariant(_forall(size_t k, k < i ==> dst[k] == src[k]))
+    _invariant(_forall(size_t k, (k >= i && k < dst._length) ==> dst[k] == _old(dst[k])))
+  {
+    dst[i] = src[i];
+    i = i + 1U;
+  }
+  dst[idx] = pfx;
+  uint32_t j = idx;
+  while (j < c)
+    _invariant(idx <= j && j <= c && c < dst._length && c <= src._length)
+    _invariant(_forall(size_t k, k < idx ==> dst[k] == src[k]))
+    _invariant(dst[idx] == pfx)
+    _invariant(_forall(size_t k, (k > idx && k <= j) ==> dst[k] == src[k - 1]))
+    _invariant(_forall(size_t k, (k > j && k < dst._length) ==> dst[k] == _old(dst[k])))
+  {
+    dst[j + 1U] = src[j];
+    j = j + 1U;
+  }
+}
+
+/* Where a full node that gained one item (FEMU_BTREE_MAX_KEYS + 1 of them) splits: the left node keeps the first
+ * `return` items; a leaf's right node keeps the rest, an internal node's right node all but the separator that
+ * moves up. Both halves hold at least FEMU_BTREE_MIN_KEYS items and fit in a node. */
+static uint32_t btree_split_mid(uint32_t total)
+  _requires(total == FEMU_BTREE_MAX_KEYS + 1U)
+  _ensures(return == total / 2U)
+  _ensures(return >= FEMU_BTREE_MIN_KEYS && return <= FEMU_BTREE_MAX_KEYS)
+  _ensures(total - return - 1U >= FEMU_BTREE_MIN_KEYS && total - return <= FEMU_BTREE_MAX_KEYS)
+{
+  return total / 2U;
+}
+
 #ifndef C2PULSE
 
 _Static_assert(FEMU_BTREE_MAX_KEYS >= 2U && (FEMU_BTREE_MAX_KEYS % 2U) == 0U &&
@@ -387,14 +431,12 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
         return FEMU_STORE_ERR_OOM;
       }
       leaf->count = (uint16_t)(c + 1U);
+      btree_prefixes_insert(leaf->prefixes, cur->prefixes, c, idx, pfx);
       for (uint32_t i = 0U; i < idx; i++) {
-        leaf->prefixes[i] = cur->prefixes[i];
         leaf->keys[i] = kv_retain(cur->keys[i]);
       }
-      leaf->prefixes[idx] = pfx;
       leaf->keys[idx] = kv_retain(new_kv);
       for (uint32_t i = idx; i < c; i++) {
-        leaf->prefixes[i + 1U] = cur->prefixes[i];
         leaf->keys[i + 1U] = kv_retain(cur->keys[i]);
       }
       out->left = leaf;
@@ -404,19 +446,17 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
     /* Split full leaf (`MAX_KEYS + 1` items) into `left` (`mid`) and `right` (`total - mid`) */
     femu_btree_kv_t *tmp_keys[FEMU_BTREE_MAX_KEYS + 1U];
     uint64_t tmp_pfx[FEMU_BTREE_MAX_KEYS + 1U];
+    btree_prefixes_insert(tmp_pfx, cur->prefixes, c, idx, pfx);
     for (uint32_t i = 0U; i < idx; i++) {
       tmp_keys[i] = cur->keys[i];
-      tmp_pfx[i] = cur->prefixes[i];
     }
     tmp_keys[idx] = new_kv;
-    tmp_pfx[idx] = pfx;
     for (uint32_t i = idx; i < c; i++) {
       tmp_keys[i + 1U] = cur->keys[i];
-      tmp_pfx[i + 1U] = cur->prefixes[i];
     }
 
     uint32_t total = c + 1U;
-    uint32_t mid = total / 2U;
+    uint32_t mid = btree_split_mid(total);
     femu_btree_node_t *left = node_alloc(true, 1U);
     femu_btree_node_t *right = node_alloc(true, 1U);
     if (left == NULL || right == NULL) {
@@ -478,17 +518,15 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
       return FEMU_STORE_ERR_OOM;
     }
     inode->count = (uint16_t)(c + 1U);
+    btree_prefixes_insert(inode->prefixes, cur->prefixes, c, ci, sub.sep->key_prefix_be);
     for (uint32_t i = 0U; i < ci; i++) {
-      inode->prefixes[i] = cur->prefixes[i];
       inode->keys[i] = kv_retain(cur->keys[i]);
       inode->children[i] = node_retain(cur->children[i]);
     }
     inode->children[ci] = sub.left;
-    inode->prefixes[ci] = sub.sep->key_prefix_be;
     inode->keys[ci] = sub.sep;
     inode->children[ci + 1U] = sub.right;
     for (uint32_t i = ci; i < c; i++) {
-      inode->prefixes[i + 1U] = cur->prefixes[i];
       inode->keys[i + 1U] = kv_retain(cur->keys[i]);
       inode->children[i + 2U] = node_retain(cur->children[i + 1U]);
     }
@@ -501,23 +539,21 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
   uint64_t tmp_pfx[FEMU_BTREE_MAX_KEYS + 1U];
   femu_btree_node_t *tmp_ch[FEMU_BTREE_MAX_KEYS + 2U];
 
+  btree_prefixes_insert(tmp_pfx, cur->prefixes, c, ci, sub.sep->key_prefix_be);
   for (uint32_t i = 0U; i < ci; i++) {
     tmp_keys[i] = cur->keys[i];
-    tmp_pfx[i] = cur->prefixes[i];
     tmp_ch[i] = cur->children[i];
   }
   tmp_ch[ci] = sub.left;
   tmp_keys[ci] = sub.sep;
-  tmp_pfx[ci] = sub.sep->key_prefix_be;
   tmp_ch[ci + 1U] = sub.right;
   for (uint32_t i = ci; i < c; i++) {
     tmp_keys[i + 1U] = cur->keys[i];
-    tmp_pfx[i + 1U] = cur->prefixes[i];
     tmp_ch[i + 2U] = cur->children[i + 1U];
   }
 
   uint32_t total = c + 1U;
-  uint32_t mid = total / 2U;
+  uint32_t mid = btree_split_mid(total);
   femu_btree_node_t *left = node_alloc(false, cur->height);
   femu_btree_node_t *right = node_alloc(false, cur->height);
   if (left == NULL || right == NULL) {

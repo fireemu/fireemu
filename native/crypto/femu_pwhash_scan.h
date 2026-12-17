@@ -2,6 +2,7 @@
 #define FEMU_PWHASH_SCAN_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "pal.h"
 
@@ -125,6 +126,53 @@ static uint64_t pw_bla(uint64_t x, uint64_t y)
   _ensures(return == (x + y + 2 * (x % 4294967296) * (y % 4294967296)) % 18446744073709551616)
 {
   return x + y + 2ULL * (x % 4294967296ULL) * (y % 4294967296ULL);
+}
+
+_include_pulse(FemuSha512Sched,
+  module U64 = FStar.UInt64
+  (* FIPS 180-4 section 6.4.2 step 1: the SHA-512 message schedule recurrence for t from 16 to 79. *)
+  let rotr (x: U64.t) (n: nat) : U64.t =
+    if 0 < n && n < 64 then U64.uint_to_t (FStar.UInt.logor #64 (FStar.UInt.shift_right #64 (U64.v x) n) (FStar.UInt.shift_left #64 (U64.v x) (64 - n))) else x
+  let sig0 (x: U64.t) : U64.t = U64.logxor (U64.logxor (rotr x 1) (rotr x 8)) (U64.shift_right x 7ul)
+  let sig1 (x: U64.t) : U64.t = U64.logxor (U64.logxor (rotr x 19) (rotr x 61)) (U64.shift_right x 6ul)
+  let next (w16 w15 w7 w2: U64.t) : U64.t =
+    Pulse.Lib.C.UInt64.add_wrap (Pulse.Lib.C.UInt64.add_wrap (Pulse.Lib.C.UInt64.add_wrap w16 (sig0 w15)) w7) (sig1 w2)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+static inline uint64_t pw_sha512_sig0(uint64_t x)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha512Sched.sig0 $(x)))
+{
+  return pw_rotr64(x, 1U) ^ pw_rotr64(x, 8U) ^ (x >> 7U);
+}
+
+static inline uint64_t pw_sha512_sig1(uint64_t x)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha512Sched.sig1 $(x)))
+{
+  return pw_rotr64(x, 19U) ^ pw_rotr64(x, 61U) ^ (x >> 6U);
+}
+
+/* Expand the 16 message words in w[0..16) into the whole SHA-512 schedule, as FemuSha512Sched.next. */
+static inline void pw_sha512_schedule(_array uint64_t *w)
+  _requires(w._length == 80)
+  _ensures(w._length == 80)
+  _ensures(_forall(size_t k, k < 16 ==> w[k] == _old(w[k])))
+  _ensures(_forall(size_t k, (k >= 16 && k < 80) ==>
+                   (_Bool)_inline_pulse($(w[k]) == FemuSha512Sched.next $(w[k - 16]) $(w[k - 15]) $(w[k - 7]) $(w[k - 2]))))
+{
+  size_t i = 16U;
+  while (i < 80U)
+    _invariant(i >= 16U && i <= 80U && w._length == 80)
+    _invariant(_forall(size_t k, k < 16 ==> w[k] == _old(w[k])))
+    _invariant(_forall(size_t k, (k >= 16 && k < i) ==>
+                   (_Bool)_inline_pulse($(w[k]) == FemuSha512Sched.next $(w[k - 16]) $(w[k - 15]) $(w[k - 7]) $(w[k - 2]))))
+  {
+    uint64_t w16 = w[i - 16U];
+    uint64_t s0 = pw_sha512_sig0(w[i - 15U]);
+    uint64_t w7 = w[i - 7U];
+    uint64_t s1 = pw_sha512_sig1(w[i - 2U]);
+    w[i] = w16 + s0 + w7 + s1;
+    i = i + 1U;
+  }
 }
 
 #endif

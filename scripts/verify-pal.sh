@@ -483,12 +483,15 @@ verify_kernel "femu_ws_lane" "native/wire/femu_ws.c" femu_ws_close_code_for ws_k
 verify_kernel "femu_grpc_diag_lane" "native/wire/femu_grpc_diag.c" grpc_failure_cause grpc_raw_code
 verify_kernel "femu_simd_scalar_lane" "native/runtime/femu_simd_scan.h" femu_scalar_first_non_ascii16 femu_scalar_first_zero16 femu_scalar_first_zero_or_slash16 femu_scalar_first_json_special16
 verify_kernel "femu_hosting_date_lane" "native/hosting/femu_hosting_date.h" hosting_http_year hosting_year_ok
-verify_kernel "femu_hosting_request_scan_lane" "native/hosting/femu_hosting_request_scan.h" hosting_hex_value hosting_token_ok hosting_field_ok hosting_plain_host hosting_range_resolve hosting_seg_elem hosting_seg_dots
-verify_kernel "femu_pwhash_scan_lane" "native/crypto/femu_pwhash_scan.h" pw_le32 pw_put_le32 pw_le64 pw_put_le64 pw_be64 pw_put_be32 pw_put_be64 pw_bla
-verify_kernel "femu_re2_posix_lane" "native/re2/femu_re2.c" posix_class_width_cps re2_posix_kind re2_surrogate_halves re2_class_body_start re2_nest_next re2_nest_depth re2_nest_deep re2_nest_in_class re2_nest_first re2_nesting_too_deep
-verify_kernel "femu_arena_lane" "native/base/femu_arena.c" is_valid_align
-verify_kernel "femu_pwhash_lane" "native/crypto/femu_pwhash.c" femu_pwhash_digest_len
+verify_kernel "femu_hosting_request_scan_lane" "native/hosting/femu_hosting_request_scan.h" hosting_hex_value hosting_token_ok hosting_field_ok hosting_plain_host hosting_range_resolve hosting_seg_elem hosting_seg_dots hosting_find_byte hosting_skip_blank hosting_trim_blank hosting_trim_space hosting_etag_unweak hosting_etag_is hosting_lang_named hosting_is_q_param hosting_name_char
+verify_kernel "femu_pwhash_scan_lane" "native/crypto/femu_pwhash_scan.h" pw_le32 pw_put_le32 pw_le64 pw_put_le64 pw_be64 pw_put_be32 pw_put_be64 pw_bla pw_sha512_sig0 pw_sha512_sig1 pw_sha512_schedule
+verify_kernel "femu_re2_posix_lane" "native/re2/femu_re2.c" posix_class_width_cps re2_posix_kind re2_surrogate_halves re2_class_body_start re2_nest_next re2_nest_depth re2_nest_deep re2_nest_in_class re2_nest_first re2_nesting_too_deep re2_escape_kind re2_escape_control re2_escape_assert re2_count_run re2_repeat_clamp re2_group_opener re2_flag_kind re2_class_dash
+verify_kernel "femu_arena_lane" "native/base/femu_arena.c" is_valid_align arena_product_fits arena_chunk_fit
+verify_kernel "femu_pwhash_lane" "native/crypto/femu_pwhash.c" femu_pwhash_digest_len pw_xtime
 verify_kernel "femu_pb_groups_lane" "native/codec/femu_pb_groups.h" femu_pb_group_field
 verify_kernel "femu_crypto_scan_lane" "native/crypto/femu_crypto_scan.h" rsa_select_into rsa_limbs_equal
+verify_kernel "femu_wire_hpack_lane" "native/wire/femu_wire.c" hpack_opcode hpack_prefix_bits hpack_index_kind hpack_entry_fit hpack_drop_bytes h2_list_admits h2_name_lowercase h2_name_token h2_pseudo_kind h2_hop_kind h2_call_kind h2_is_trailers hpack_huff_top hpack_huff_find hpack_huff_padding_ok hpack_write_int7 wire_dec_len wire_write_dec
+verify_kernel "femu_cow_btree_lane" "native/store/femu_cow_btree.c" btree_prefixes_insert btree_split_mid
+verify_kernel "femu_crypto_lane" "native/crypto/femu_crypto.c" femu_sha256_sig0 femu_sha256_sig1 femu_sha256_schedule
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

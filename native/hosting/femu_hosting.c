@@ -320,9 +320,6 @@ int femu_hosting_open(int root, const char *path) {
   return fd;
 }
 
-static bool identifier(char c) {
-  return isalnum((unsigned char)c) || c == '_';
-}
 
 /* Compile pathname globs to anchored RE2 patterns. Only named parameters capture. */
 /* Return -1 on OOM so routing cannot continue past an unevaluated rule. */
@@ -350,9 +347,9 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
           p++;
         }
       } else if (*p == '?') part = "[^/]";
-      else if (*p == ':' && identifier(p[1]) && dest) {
+      else if (*p == ':' && hosting_name_char((uint8_t)p[1]) && dest) {
         const char *start = ++p;
-        while (identifier(p[1])) p++;
+        while (hosting_name_char((uint8_t)p[1])) p++;
         size_t len = (size_t)(p - start) + 1;
         if (++groups > FEMU_RE2_MAX_GROUPS || len >= sizeof(names[0])) return false;
         memcpy(names[groups], start, len);
@@ -417,7 +414,7 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
     if (*dest == ':' || *dest == '$') {
       const char *token = dest + 1;
       size_t k = 0;
-      while (identifier(token[k])) k++;
+      while (hosting_name_char((uint8_t)token[k])) k++;
       for (size_t i = 1; i <= FEMU_RE2_MAX_GROUPS && k; i++) {
         if ((regex ? (k == 1 && *token == '0' + (int)i) :
              (strlen(names[i]) == k && !memcmp(names[i], token, k))) && matches[i].ptr) {
@@ -570,14 +567,16 @@ static bool strict(const request *r) {
 }
 
 static bool etag_matches(const char *list, const char *tag) {
-  while (*list) {
-    while (*list == ' ' || *list == '\t') list++;
-    if (!strncmp(list, "W/", 2)) list += 2;
-    size_t n = strcspn(list, ",");
-    const char *next = list + n;
-    while (n && isspace((unsigned char)list[n-1])) n--;
-    if ((n == 1 && *list == '*') || (n && n == strlen(tag) && !memcmp(list, tag, n))) return true;
-    list = *next ? next + 1 : next;
+  const uint8_t *s = (const uint8_t *)list;
+  size_t len = strlen(list);
+  size_t tag_len = strlen(tag);
+  size_t pos = 0U;
+  while (pos < len) {
+    size_t comma = hosting_find_byte(s, pos, len, ',');
+    size_t lo = hosting_etag_unweak(s, hosting_skip_blank(s, pos, comma), comma);
+    size_t hi = hosting_trim_space(s, lo, comma);
+    if (hosting_etag_is(s, lo, hi, (const uint8_t *)tag, tag_len)) return true;
+    pos = comma < len ? comma + 1U : len;
   }
   return false;
 }
@@ -946,38 +945,32 @@ typedef struct {
 } hosting_lang_t;
 
 static size_t parse_accept_languages(const char *hdr, hosting_lang_t *out, size_t max_out) {
+  const uint8_t *s = (const uint8_t *)hdr;
+  size_t len = strlen(hdr);
   size_t count = 0U;
   size_t idx = 0U;
-  const char *p = hdr;
-  while (*p && count < max_out) {
-    size_t n = strcspn(p, ",");
-    const char *end = p + n;
-    const char *semi = memchr(p, ';', n);
-    const char *ts = p;
-    const char *te = semi ? semi : end;
-    while (ts < te && (*ts == ' ' || *ts == '\t')) ts++;
-    while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) te--;
-    const char *dash = memchr(ts, '-', (size_t)(te - ts));
-    size_t tlen = dash ? (size_t)(dash - ts) : (size_t)(te - ts);
-    if (tlen > 0U && !(tlen == 1U && ts[0] == '*')) {
+  size_t pos = 0U;
+  while (pos < len && count < max_out) {
+    size_t end = hosting_find_byte(s, pos, len, ',');
+    size_t semi = hosting_find_byte(s, pos, end, ';');
+    size_t ts = hosting_skip_blank(s, pos, semi);
+    size_t te = hosting_trim_blank(s, ts, semi);
+    size_t tlen = hosting_find_byte(s, ts, te, '-') - ts;
+    if (hosting_lang_named(s, ts, tlen)) {
       double q = 1.0;
       bool valid = true;
-      const char *param = semi;
-      while (param && param < end) {
-        param++;
-        while (param < end && (*param == ' ' || *param == '\t')) param++;
-        const char *next = memchr(param, ';', (size_t)(end - param));
-        const char *pe = next ? next : end;
-        if ((size_t)(pe - param) >= 2U && param[0] == 'q' && param[1] == '=') {
-          const char *qs = param + 2;
-          while (qs < pe && (*qs == ' ' || *qs == '\t')) qs++;
+      size_t param = semi;
+      while (param < end) {
+        size_t lo = hosting_skip_blank(s, param + 1U, end);
+        size_t pe = hosting_find_byte(s, lo, end, ';');
+        if (hosting_is_q_param(s, lo, pe)) {
+          size_t qs = hosting_skip_blank(s, lo + 2U, pe);
+          size_t qlen = hosting_trim_blank(s, qs, pe) - qs;
           char qbuf[32];
-          size_t qlen = (size_t)(pe - qs);
-          while (qlen > 0U && (qs[qlen - 1U] == ' ' || qs[qlen - 1U] == '\t')) qlen--;
           if (qlen == 0U || qlen >= sizeof(qbuf)) {
             valid = false;
           } else {
-            memcpy(qbuf, qs, qlen);
+            memcpy(qbuf, hdr + qs, qlen);
             qbuf[qlen] = '\0';
             char *qe = NULL;
             q = strtod(qbuf, &qe);
@@ -985,15 +978,14 @@ static size_t parse_accept_languages(const char *hdr, hosting_lang_t *out, size_
           }
           break;
         }
-        param = next;
+        param = pe;
       }
       if (valid) {
-        out[count++] = (hosting_lang_t){q, idx, ts, tlen};
+        out[count++] = (hosting_lang_t){q, idx, hdr + ts, tlen};
       }
     }
     idx++;
-    p = end;
-    if (*p) p++;
+    pos = end < len ? end + 1U : len;
   }
   /* Insertion sort descending by q, ties preserve header order. */
   for (size_t i = 1U; i < count; i++) {

@@ -37,11 +37,7 @@ static uint8_t *pw_concat(femu_slice_t a, femu_slice_t b, size_t *out_len) {
 static void pw_sha512_block(uint64_t h[8], const uint8_t block[128]) {
   uint64_t w[80];
   for (size_t i = 0U; i < 16U; i++) w[i] = pw_be64(block + 8U * i);
-  for (size_t i = 16U; i < 80U; i++) {
-    uint64_t s0 = pw_rotr64(w[i - 15U], 1U) ^ pw_rotr64(w[i - 15U], 8U) ^ (w[i - 15U] >> 7);
-    uint64_t s1 = pw_rotr64(w[i - 2U], 19U) ^ pw_rotr64(w[i - 2U], 61U) ^ (w[i - 2U] >> 6);
-    w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
-  }
+  pw_sha512_schedule(w);
   uint64_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
   for (size_t i = 0U; i < 80U; i++) {
     uint64_t big1 = pw_rotr64(e, 14U) ^ pw_rotr64(e, 18U) ^ pw_rotr64(e, 41U);
@@ -315,8 +311,14 @@ bool femu_pwhash_scrypt(femu_slice_t password, femu_slice_t salt, uint8_t log_n,
 
 /* --- AES-256 in Counter Mode (FIPS 197, SP 800-38A) --- */
 
-static uint8_t pw_xtime(uint8_t x) {
-  return (uint8_t)((x << 1) ^ ((x & 0x80U) != 0U ? 0x1BU : 0x00U));
+/* Multiplication by x in GF(2^8) modulo the AES polynomial (FIPS 197 section 4.2.1). */
+static uint8_t pw_xtime(uint8_t x)
+  _ensures((_Bool)_inline_pulse(UInt8.v $(return) == (if UInt8.v $(x) < 128 then 2 * UInt8.v $(x)
+                                 else UInt32.v (UInt32.logxor (UInt32.uint_to_t (2 * UInt8.v $(x) - 256)) 27ul) % 256)))
+{
+  uint32_t doubled = (uint32_t)x * 2U;
+  uint32_t reduced = (doubled >= 256U ? (doubled - 256U) ^ 27U : doubled);
+  return (uint8_t)(reduced % 256U);
 }
 
 /* The 15 round keys of a 256-bit key. */

@@ -73,6 +73,7 @@ static inline bool femu_b64url_decoded_len(uint64_t enc_len, _out uint64_t *out_
 
 static inline uint32_t femu_sha256_rotr32(uint32_t x, uint32_t n)
   _requires(n >= 1U && n <= 31U)
+  _ensures(return == ((x >> n) | (x << (32U - n))))
 {
   return (x >> n) | (x << (32U - n));
 }
