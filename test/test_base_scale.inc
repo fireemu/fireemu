@@ -51,9 +51,11 @@ static void bs_put(bs_text_t *text, const char *piece) { bs_put_bytes(text, piec
 /* Whether another `piece` bytes and a closing tail of `tail` bytes still fit in `n`. */
 static bool bs_room(const bs_text_t *text, size_t n, size_t piece, size_t tail) { return text->len + piece + tail <= n; }
 
+/* Process CPU time (user and system), so other jobs on a loaded machine do not count; the work measured here runs
+   in this process, the server's socket reads and writes included. */
 static double bs_now(void) {
   struct timespec at;
-  clock_gettime(CLOCK_MONOTONIC, &at);
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &at);
   return (double)at.tv_sec + (double)at.tv_nsec / 1e9;
 }
 

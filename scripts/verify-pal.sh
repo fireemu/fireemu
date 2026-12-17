@@ -524,6 +524,15 @@ verify_kernel "femu_crypto_scan_lane" "native/crypto/femu_crypto_scan.h" rsa_sel
 verify_kernel "femu_wire_hpack_lane" "native/wire/femu_wire.c" hpack_opcode hpack_prefix_bits hpack_index_kind hpack_entry_fit hpack_drop_bytes h2_list_admits h2_name_lowercase h2_name_token h2_pseudo_kind h2_hop_kind h2_call_kind h2_is_trailers hpack_huff_top hpack_huff_find hpack_huff_padding_ok hpack_write_int7 wire_dec_len wire_write_dec
 verify_kernel "femu_cow_btree_lane" "native/store/femu_cow_btree.c" btree_prefixes_insert btree_split_mid
 verify_kernel "femu_crypto_lane" "native/crypto/femu_crypto.c" femu_sha256_sig0 femu_sha256_sig1 femu_sha256_schedule
+verify_kernel "femu_server_io_lane" "native/io/femu_server.c" server_project_id_ok buf_projected_cap h2_priority_stream h2_gap_low h2_gap_next h2_sid_in_gap grpc_content_type_rest_ok server_write_limit server_rbuf_after pb_write_varint
+verify_kernel "femu_appcheck_text_lane" "native/io/femu_appcheck_text.h" femu_appcheck_colon_at femu_appcheck_digits
+verify_kernel "femu_toml_text_lane" "native/io/femu_toml_text.h" femu_toml_quotes
+verify_kernel "femu_toml_datetime_lane" "native/io/femu_toml_datetime.h" femu_toml_fraction_step
+verify_kernel "femu_product_stream_policy_lane" "native/io/femu_product_stream_policy.h" femu_product_stream_policy
+verify_kernel "femu_clock_i128_lane" "native/io/femu_clock.h" femu_i128_cmp_limbs femu_i128_zero femu_i128_from_i64 femu_i128_cmp femu_i128_eq
+verify_kernel "femu_fault_plan_lane" "native/io/femu_fault_plan.c" femu_fault_increment
+verify_kernel "femu_clock_euclid_lane" "native/io/femu_clock.c" u64_to_i64_bits div_euclid_i64 rem_euclid_i64
+verify_kernel "femu_control_sessions_lane" "native/io/femu_control_sessions.c" session_id_ok session_api_key_ok session_bucket_bad_at
 # Auth and Storage request checks (lane prove-auth-storage).
 verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
 verify_kernel "femu_svc_ascii" "native/services/femu_svc_ascii.h" femu_svc_lower femu_svc_ieq femu_svc_prefix femu_svc_find femu_svc_after_last femu_svc_blank_end femu_svc_blank_start

@@ -1,3 +1,70 @@
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "pal.h"
+
+/* Session, project and bucket names: lowercase letters and digits, plus '-' (IDs), '-', '_' and '.' (buckets), or
+ * letters of both cases, digits, '-', '_' and '.' (API keys). */
+#define FEMU_SESSION_ID_BYTE(c) (((c) >= 97 && (c) <= 122) || ((c) >= 48 && (c) <= 57) || (c) == 45)
+#define FEMU_SESSION_BUCKET_BYTE(c) (FEMU_SESSION_ID_BYTE(c) || (c) == 95 || (c) == 46)
+#define FEMU_SESSION_KEY_BYTE(c) (FEMU_SESSION_BUCKET_BYTE(c) || ((c) >= 65 && (c) <= 90))
+
+/* Whether `s[0..len)` is an ID: 1 to `max` ID bytes, not starting with '-'. */
+static bool session_id_ok(_array const uint8_t *s, size_t len, size_t max)
+  _requires(len <= s._length)
+  _ensures(return == (len >= 1 && len <= max && s[0] != 45 && !_exists(size_t j, j < len && !FEMU_SESSION_ID_BYTE(s[j]))))
+{
+  if (len < 1U || len > max || s[0] == 45U) return false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= s._length)
+    _invariant(!_exists(size_t j, j < i && !FEMU_SESSION_ID_BYTE(s[j])))
+    _decreases(len - i)
+  {
+    if (!FEMU_SESSION_ID_BYTE(s[i])) return false;
+    i++;
+  }
+  return true;
+}
+
+/* Whether `s[0..len)` is an API key: 1 to `max` key bytes. */
+static bool session_api_key_ok(_array const uint8_t *s, size_t len, size_t max)
+  _requires(len <= s._length)
+  _ensures(return == (len >= 1 && len <= max && !_exists(size_t j, j < len && !FEMU_SESSION_KEY_BYTE(s[j]))))
+{
+  if (len < 1U || len > max) return false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= s._length)
+    _invariant(!_exists(size_t j, j < i && !FEMU_SESSION_KEY_BYTE(s[j])))
+    _decreases(len - i)
+  {
+    if (!FEMU_SESSION_KEY_BYTE(s[i])) return false;
+    i++;
+  }
+  return true;
+}
+
+/* The first byte of `s[0..len)` that a bucket name may not hold, or `len`. */
+static size_t session_bucket_bad_at(_array const uint8_t *s, size_t len)
+  _requires(len <= s._length)
+  _ensures(return <= len)
+  _ensures(return < len ==> !FEMU_SESSION_BUCKET_BYTE(s[return]))
+  _ensures(_forall(size_t j, j < return ==> FEMU_SESSION_BUCKET_BYTE(s[j])))
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= s._length)
+    _invariant(_forall(size_t j, j < i ==> FEMU_SESSION_BUCKET_BYTE(s[j])))
+    _decreases(len - i)
+  {
+    if (!FEMU_SESSION_BUCKET_BYTE(s[i])) return i;
+    i++;
+  }
+  return i;
+}
+
+#ifndef C2PULSE
 #include "femu_control_sessions.h"
 #include "femu_control_diagnostics.h"
 
@@ -156,37 +223,19 @@ static uint16_t refuse(char *message, size_t cap, uint16_t status, const char *f
 
 /* The reference's `valid_id`: 1 to 63 lowercase letters, digits and dashes, not starting with a dash. */
 static bool valid_id(femu_slice_t s) {
-  if (s.len < 1U || s.len > FEMU_SESSION_ID_MAX || s.ptr[0] == '-') return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t ch = s.ptr[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) return false;
-  }
-  return true;
+  return session_id_ok(s.ptr, s.len, FEMU_SESSION_ID_MAX);
 }
 
 /* `BucketName::try_new`: why `bucket` is not a name (`NULL`: it is one). */
 static const char *bucket_name_error(femu_slice_t bucket) {
   if (bucket.len == 0U) return "name is empty";
   if (bucket.len > FEMU_SESSION_BUCKET_MAX) return "name is too long";
-  for (size_t i = 0U; i < bucket.len; i++) {
-    uint8_t ch = bucket.ptr[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')) {
-      return "bucket name contains an invalid character";
-    }
-  }
+  if (session_bucket_bad_at(bucket.ptr, bucket.len) < bucket.len) return "bucket name contains an invalid character";
   return NULL;
 }
 
 static bool valid_api_key(femu_slice_t key) {
-  if (key.len < 1U || key.len > FEMU_SESSION_API_KEY_MAX) return false;
-  for (size_t i = 0U; i < key.len; i++) {
-    uint8_t ch = key.ptr[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
-          ch == '.')) {
-      return false;
-    }
-  }
-  return true;
+  return session_api_key_ok(key.ptr, key.len, FEMU_SESSION_API_KEY_MAX);
 }
 
 /* The refusal for a session name or project that is already taken (`conflicting_session`); 0 when neither is. */
@@ -1786,3 +1835,5 @@ bool femu_control_sessions_route(femu_server_t *srv,
   }
   return route_error(srv, reply, 404U, "NOT_FOUND");
 }
+
+#endif /* !C2PULSE */

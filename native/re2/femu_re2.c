@@ -308,7 +308,7 @@ _include_pulse(FemuRe2Posix,
   module S = FStar.Seq
   let cp (s: S.seq FStar.UInt32.t) (i: nat) : int = if i < S.length s then FStar.UInt32.v (S.index s i) else 1114112
   let alnum (c: int) = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
-  let rec alnum_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat) : Tot nat (decreases (if i < n then n - i else 0)) =
+  let rec alnum_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat) : Tot (r: nat{r >= i}) (decreases (if i < n then n - i else 0)) =
     if i < n && alnum (cp s i) then alnum_end s n (i + 1) else i
   let rec alnum_end_at (s: S.seq FStar.UInt32.t) (n i k: nat) : Lemma
     (requires i <= k /\ k <= n /\ FStar.SizeT.fits k /\ (forall (j: FStar.SizeT.t). i <= FStar.SizeT.v j /\ FStar.SizeT.v j < k ==> alnum (cp s (FStar.SizeT.v j)))

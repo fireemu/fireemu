@@ -1,3 +1,16 @@
+#include "pal.h"
+#include <stdint.h>
+
+/* Count one more, saturating at the largest uint64. */
+uint64_t femu_fault_increment(uint64_t value)
+  _ensures(value < 18446744073709551615ULL ==> return == value + 1)
+  _ensures(value == 18446744073709551615ULL ==> return == value)
+{
+  if (value < 18446744073709551615ULL) return value + 1U;
+  return value;
+}
+
+#ifndef C2PULSE
 #include "femu_fault_plan.h"
 #include "femu_server.h"
 #include "femu_control_diagnostics.h"
@@ -70,10 +83,6 @@ femu_fault_plan_t *femu_fault_create(const char *json) {
   return p;
 }
 
-uint64_t femu_fault_increment(uint64_t value) {
-  if (value < UINT64_MAX) return value + 1;
-  return value;
-}
 
 static counter_t *counter(femu_fault_plan_t *p, const char *key) {
   counter_t **slot = &p->counters;
@@ -297,3 +306,5 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
     femu_server_fault_delay(srv, (int64_t)out.delay);
   return out;
 }
+
+#endif /* !C2PULSE */

@@ -52,19 +52,69 @@ static inline uint32_t clock_pair(uint8_t tens, uint8_t units)
   return ((uint32_t)tens - 48U) * 10U + ((uint32_t)units - 48U);
 }
 
-#ifndef C2PULSE
-
-#include <string.h>
-#include <inttypes.h>
-#include <stdio.h>
-
 /* Portable unsigned -> two's-complement signed 64-bit bit-reinterpretation */
-static int64_t u64_to_i64_bits(uint64_t u) {
+static int64_t u64_to_i64_bits(uint64_t u)
+  _ensures(u <= 9223372036854775807 ==> return == u)
+  _ensures(u > 9223372036854775807 ==> return == u - 18446744073709551616)
+{
   if (u <= 9223372036854775807ULL) {
     return (int64_t)u;
   }
   return (int64_t)(u - 9223372036854775808ULL) - 9223372036854775807LL - 1LL;
 }
+
+/* Floor division and its remainder for a positive divisor: `a == q * b + r` with `0 <= r < b`. */
+_include_pulse(FemuClockEuclid,
+  (* Total forms of the floor division and remainder of F*, which C contracts can name for any divisor. *)
+  let fdiv (a b: int) : int = if b > 0 then a / b else 0
+  let fmod (a b: int) : int = if b > 0 then a % b else 0
+  let uniq (a b q r: int) : Lemma (requires b > 0 /\ a == q * b + r /\ 0 <= r /\ r < b) (ensures a / b == q /\ a % b == r) =
+    FStar.Math.Lemmas.lemma_div_plus r q b; FStar.Math.Lemmas.small_div r b;
+    FStar.Math.Lemmas.lemma_mod_plus r q b; FStar.Math.Lemmas.small_mod r b
+  (* C division truncates toward zero; one step down from a negative remainder gives the floor. *)
+  let split (a b: int) : Lemma (requires b > 0)
+      (ensures (let q = FStar.Int.(a /- b) in let r = a - q * b in
+                (r + b > 0) /\ (r < b) /\ ((r < 0) ==> ((fdiv a b == q - 1) /\ (fmod a b == r + b)))
+                /\ ((r >= 0) ==> ((fdiv a b == q) /\ (fmod a b == r))))) =
+    let m = abs a in
+    FStar.Math.Lemmas.euclidean_division_definition m b;
+    FStar.Math.Lemmas.modulo_range_lemma m b;
+    if a >= 0 then uniq a b (m / b) (m % b)
+    else if m % b = 0 then uniq a b (- (m / b)) 0
+    else uniq a b (- (m / b) - 1) (b - m % b)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+static int64_t div_euclid_i64(int64_t a, int64_t b)
+  _requires(b > 0)
+  _ensures((_Bool)_inline_pulse(Int64.v $(return) == FemuClockEuclid.fdiv (Int64.v $(a)) (Int64.v $(b))))
+{
+  _ghost_stmt(FemuClockEuclid.split (Int64.v $(a)) (Int64.v $(b)));
+  int64_t q = a / b;
+  int64_t r = a % b;
+  if (r < 0LL) {
+    q -= 1LL;
+  }
+  return q;
+}
+
+static int64_t rem_euclid_i64(int64_t a, int64_t b)
+  _requires(b > 0)
+  _ensures(return >= 0 && return < b)
+  _ensures((_Bool)_inline_pulse(Int64.v $(return) == FemuClockEuclid.fmod (Int64.v $(a)) (Int64.v $(b))))
+{
+  _ghost_stmt(FemuClockEuclid.split (Int64.v $(a)) (Int64.v $(b)));
+  int64_t r = a % b;
+  if (r < 0LL) {
+    r += b;
+  }
+  return r;
+}
+
+#ifndef C2PULSE
+
+#include <string.h>
+#include <inttypes.h>
+#include <stdio.h>
 
 /* Exact 128-bit checked signed addition (proved equivalent to 129-bit `bvadd` in Z3 `QF_BV`) */
 bool femu_i128_checked_add(femu_i128_t a, femu_i128_t b, femu_i128_t *out) {
@@ -159,22 +209,7 @@ bool femu_i128_from_millis_checked(int64_t millis, femu_i128_t *out) {
   return true;
 }
 
-static int64_t div_euclid_i64(int64_t a, int64_t b) {
-  int64_t q = a / b;
-  int64_t r = a % b;
-  if (r < 0LL) {
-    q -= 1LL;
-  }
-  return q;
-}
 
-static int64_t rem_euclid_i64(int64_t a, int64_t b) {
-  int64_t r = a % b;
-  if (r < 0LL) {
-    r += b;
-  }
-  return r;
-}
 
 /* Howard Hinnant proleptic Gregorian algorithm (`time.rs:154-195` exact parity) */
 int64_t femu_days_from_civil(int64_t year, uint32_t month, uint32_t day) {

@@ -38,6 +38,164 @@ static inline size_t request_method_end(_array const uint8_t *s, size_t n, size_
   return i;
 }
 
+/* A project ID byte: a lowercase letter, a digit or '-'. */
+#define FEMU_PROJECT_ID_BYTE(c) (((c) >= 97 && (c) <= 122) || ((c) >= 48 && (c) <= 57) || (c) == 45)
+
+/* Whether `s[0..len)` is a project ID: 1 to 63 bytes of lowercase letters, digits and '-', not starting or ending
+ * with '-'. */
+static inline bool server_project_id_ok(_array const uint8_t *s, size_t len)
+  _requires(len <= s._length)
+  _ensures(return == (len >= 1 && len <= 63 && s[0] != 45 && s[len - 1] != 45 &&
+                      !_exists(size_t j, j < len && !FEMU_PROJECT_ID_BYTE(s[j]))))
+{
+  if (len == 0U || len > 63U || s[0] == 45U || s[len - 1U] == 45U) return false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= s._length)
+    _invariant(!_exists(size_t j, j < i && !FEMU_PROJECT_ID_BYTE(s[j])))
+    _decreases(len - i)
+  {
+    if (!FEMU_PROJECT_ID_BYTE(s[i])) return false;
+    i++;
+  }
+  return true;
+}
+
+/* The capacity a growing buffer takes to hold `need` bytes: the current one when it already does; otherwise the
+ * current one (4096 when empty) doubled until it holds `need`, or `max_cap` as soon as doubling would pass it. */
+static size_t buf_projected_cap(size_t cur_cap, size_t need, size_t max_cap)
+  _ensures(need <= cur_cap ==> return == cur_cap)
+  _ensures(need > cur_cap ==> (return >= need || return == max_cap))
+  _ensures(need > cur_cap ==> (return <= max_cap || (cur_cap == 0 && return == 4096)))
+  _ensures(need > cur_cap && return != max_cap ==> (return < 2 * need || (cur_cap == 0 && return == 4096) || return == cur_cap))
+{
+  if (need <= cur_cap) return cur_cap;
+  size_t ncap = cur_cap == 0U ? 4096U : cur_cap;
+  while (ncap < need)
+    _invariant(ncap >= 1 && need > cur_cap)
+    _invariant(ncap == (cur_cap == 0 ? 4096 : cur_cap) || (ncap <= max_cap && ncap < 2 * need))
+    _decreases(need > ncap ? need - ncap : 0)
+  {
+    if (ncap > max_cap / 2U) return max_cap;
+    ncap = ncap * 2U;
+  }
+  return ncap;
+}
+
+/* The stream a PRIORITY block depends on: the first four bytes, big-endian, without the exclusive bit. */
+static inline uint32_t h2_priority_stream(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3)
+  _ensures(return == (b0 % 128) * 16777216 + b1 * 65536 + b2 * 256 + b3)
+  _ensures(return <= 2147483647)
+{
+  return (uint32_t)(b0 % 128U) * 16777216U + (uint32_t)b1 * 65536U + (uint32_t)b2 * 256U + (uint32_t)b3;
+}
+
+/* The first stream ID a client may open after `last_sid` (0 when it has opened none): client streams are odd. */
+static inline uint32_t h2_gap_low(uint32_t last_sid)
+  _requires(last_sid <= 2147483647)
+  _ensures(return == (last_sid == 0 ? 1 : last_sid + 2))
+{
+  return last_sid == 0U ? 1U : last_sid + 2U;
+}
+
+/* The ring slot after `slot` among `FEMU_H2_CLIENT_SID_GAPS` (8) gap records. */
+static inline uint8_t h2_gap_next(uint8_t slot)
+  _requires(slot < 8)
+  _ensures(return < 8 && return == (slot == 7 ? 0 : slot + 1))
+{
+  return slot == 7U ? 0U : (uint8_t)(slot + 1U);
+}
+
+/* Whether `sid` is in the skipped range [lo, hi]. */
+static inline bool h2_sid_in_gap(uint32_t sid, uint32_t lo, uint32_t hi)
+  _ensures(return == (sid >= lo && sid <= hi))
+{
+  return sid >= lo && sid <= hi;
+}
+
+/* After the 16 bytes "application/grpc" of a `len`-byte content type, whose byte 16 is `at16` when there is one:
+ * the type is gRPC when it ends there or goes on with '+' or ';'. */
+static inline bool grpc_content_type_rest_ok(size_t len, uint8_t at16)
+  _requires(len >= 16)
+  _ensures(return == (len == 16 || at16 == 43 || at16 == 59))
+{
+  return len == 16U || at16 == 43U || at16 == 59U;
+}
+
+/* The bytes a connection may queue: 64 MiB for a function's answer, else the larger of the Storage object limit
+ * and 16 MiB, each with 256 KiB for the head (FEMU_FN_MAX_RESPONSE_BYTES and FEMU_MAX_STORAGE_OBJ_BYTES, checked
+ * below). */
+static inline uint64_t server_write_limit(bool functions_port, uint64_t storage_cap)
+  _requires(storage_cap <= 18446744073709289471ULL)
+  _ensures(functions_port ==> return == 67371008)
+  _ensures(!functions_port ==> return == (storage_cap > 16777216 ? storage_cap : 16777216) + 262144)
+{
+  if (functions_port) return 67371008U;
+  return (storage_cap > 16777216U ? storage_cap : 16777216U) + 262144U;
+}
+
+/* What happens to the read buffer of a connection after a request leaves `rest` bytes in it: 0 keeps it, 1 frees
+ * it, 2 shrinks it to `retained`. Only Storage connections give a large buffer back, and only when what is left
+ * fits the smaller one. */
+static inline uint32_t server_rbuf_after(bool storage, size_t rcap, size_t rest, size_t retained)
+  _ensures(return <= 2)
+  _ensures(return == 0 == (!storage || rcap <= retained || rest > retained))
+  _ensures(return == 1 == (storage && rcap > retained && rest == 0))
+{
+  if (!storage || rcap <= retained || rest > retained) return 0U;
+  return rest == 0U ? 1U : 2U;
+}
+
+_include_pulse(FemuServerVarint,
+  (* Protobuf base-128 varints: 7 bits a byte, low groups first, the top bit set on every byte but the last. *)
+  let rec vlen (v: nat) : Tot pos (decreases v) = if v < 128 then 1 else 1 + vlen (v / 128)
+  let vbyte (v k: nat) : nat = (v / pow2 (7 * k)) % 128 + (if k + 1 < vlen v then 128 else 0)
+  let rec vlen_bound (v: nat) (n: pos) : Lemma (requires v < pow2 (7 * n)) (ensures vlen v <= n) (decreases n) =
+    assert_norm (pow2 7 = 128);
+    if v < 128 then ()
+    else if n = 1 then ()
+    else (FStar.Math.Lemmas.lemma_div_lt_nat v (7 * n) 7; vlen_bound (v / 128) (n - 1))
+  let step (r k: nat) : Lemma (r / pow2 (7 * k) / 128 = r / pow2 (7 * (k + 1))) =
+    assert_norm (pow2 7 = 128);
+    FStar.Math.Lemmas.division_multiplication_lemma r (pow2 (7 * k)) 128;
+    FStar.Math.Lemmas.pow2_plus (7 * k) 7
+  let start (r: nat) : Lemma (requires r < pow2 64) (ensures vlen r <= 10 /\ r / pow2 0 = r) =
+    FStar.Math.Lemmas.pow2_le_compat 70 64; vlen_bound r 10
+  (* Total forms for the C contracts, whose arguments are integers. *)
+  let vl (v: int) : nat = if v >= 0 then vlen v else 0
+  let vb (v k: int) : nat = if v >= 0 && k >= 0 then vbyte v k else 0
+  let group (v k: int) : int = if v >= 0 && k >= 0 then v / pow2 (7 * k) else 0
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* Write `v` as a protobuf varint at `dst` (room for 10 bytes) and return its length, as FemuServerVarint. */
+static size_t pb_write_varint(_array uint8_t *dst, uint64_t v)
+  _requires(dst._length >= 10)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuServerVarint.vlen (UInt64.v $(v))))
+  _ensures(return >= 1 && return <= 10)
+  _ensures(_forall(size_t k, k < return ==>
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuServerVarint.vb (UInt64.v $(v)) (SizeT.v $(k)))))
+  _ensures(_forall(size_t k, (k >= return && k < dst._length) ==> dst[k] == _old(dst[k])))
+{
+  uint64_t rest = v;
+  _ghost_stmt(FemuServerVarint.start (UInt64.v $(v)));
+  size_t n = 0U;
+  while (rest >= 128U)
+    _invariant(n <= 9 && dst._length >= 10)
+    _invariant((_Bool)_inline_pulse(UInt64.v $(rest) == FemuServerVarint.group (UInt64.v $(v)) (SizeT.v $(n))))
+    _invariant((_Bool)_inline_pulse(FemuServerVarint.vl (UInt64.v $(v)) == SizeT.v $(n) + FemuServerVarint.vl (UInt64.v $(rest))))
+    _invariant(_forall(size_t k, k < n ==>
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuServerVarint.vb (UInt64.v $(v)) (SizeT.v $(k)))))
+    _invariant(_forall(size_t k, (k >= n && k < dst._length) ==> dst[k] == _old(dst[k])))
+  {
+    _ghost_stmt(FemuServerVarint.step (UInt64.v $(v)) (SizeT.v $(n)));
+    dst[n] = (uint8_t)(128U + rest % 128U);
+    rest = rest / 128U;
+    n = n + 1U;
+  }
+  dst[n] = (uint8_t)rest;
+  return n + 1U;
+}
+
 #ifndef C2PULSE
 #include "femu_server_scan.h"
 
@@ -118,16 +276,7 @@ femu_i128_t femu_server_config_clock_start(const femu_server_config_t *cfg) {
 
 /* Validate Fireemu `ProjectId` syntax (`ids.rs`: `1..=63` `[a-z0-9-]`, no leading/trailing `'-'`) */
 static bool is_valid_project_id(const char *s, size_t len) {
-  if (s == NULL || len == 0U || len > 63U || s[0] == '-' || s[len - 1U] == '-') {
-    return false;
-  }
-  for (size_t i = 0U; i < len; i++) {
-    char c = s[i];
-    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
-      return false;
-    }
-  }
-  return true;
+  return s != NULL && server_project_id_ok((const uint8_t *)s, len);
 }
 
 static bool is_rfc3339_representable(femu_i128_t inst) {
@@ -201,18 +350,6 @@ typedef enum {
   APPEND_OOM
 } append_res_t;
 
-static size_t buf_projected_cap(size_t cur_cap, size_t need, size_t max_cap) {
-  if (need <= cur_cap) return cur_cap;
-  size_t ncap = cur_cap == 0U ? 4096U : cur_cap;
-  while (ncap < need) {
-    if (ncap > max_cap / 2U) {
-      ncap = max_cap;
-      break;
-    }
-    ncap *= 2U;
-  }
-  return ncap;
-}
 
 static append_res_t buf_reserve_extra(uint8_t **buf,
                                   size_t *len,
@@ -478,11 +615,10 @@ void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
+_Static_assert(FEMU_FN_MAX_RESPONSE_BYTES == 67108864U && FEMU_MAX_STORAGE_OBJ_BYTES == 16777216U,
+               "server_write_limit spells these limits out");
 size_t femu_server_conn_write_limit(const femu_conn_t *c) {
-  return c->is_functions_port ? ((size_t)FEMU_FN_MAX_RESPONSE_BYTES + 262144U)
-                              : (c->storage_response_cap > FEMU_MAX_STORAGE_OBJ_BYTES
-                                     ? c->storage_response_cap + 262144U
-                                     : (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
+  return (size_t)server_write_limit(c->is_functions_port, (uint64_t)c->storage_response_cap);
 }
 
 bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t head, femu_slice_t body) {
@@ -2723,15 +2859,6 @@ static bool pb_extract_field1_string(femu_slice_t pb,
   return true;
 }
 
-static size_t pb_write_varint(uint8_t *dst, uint64_t v) {
-  size_t n = 0U;
-  while (v >= 0x80ULL) {
-    dst[n++] = (uint8_t)(0x80U | (v & 0x7FU));
-    v >>= 7U;
-  }
-  dst[n++] = (uint8_t)v;
-  return n;
-}
 
 /* Encode a stored top-level JSON object into `google.firestore.v1.Document` (`1: name`, `2: fields`
  * map of scalar `Value`s). Returns `false` if the JSON contains nested arrays/objects (reserved for
@@ -3451,8 +3578,7 @@ static bool is_valid_grpc_content_type(const char *ct, size_t len) {
   if (len < 16U || memcmp(ct, "application/grpc", 16U) != 0) {
     return false;
   }
-  if (len == 16U) return true;
-  return ct[16] == '+' || ct[16] == ';';
+  return grpc_content_type_rest_ok(len, len > 16U ? (uint8_t)ct[16] : 0U);
 }
 
 /* The stream-level refusals of what a bidi stream received (an exhausted buffer, an oversized
@@ -4205,26 +4331,26 @@ static bool h2_discard_field_block(femu_server_t *srv, femu_conn_t *c, uint32_t 
 
 /* `FEMU_H2_CLIENT_SID_GAPS` ranges of client stream ids the client skipped (never opened) are remembered, so a HEADERS
  * frame that tries to open one of them late is told from one on a stream that has closed. */
+_Static_assert(FEMU_H2_CLIENT_SID_GAPS == 8U, "h2_gap_next steps a ring of 8 records");
 static void h2_note_skipped_sids(femu_conn_t *c, uint32_t new_sid) {
-  uint32_t lo = c->h2_last_client_sid == 0U ? 1U : c->h2_last_client_sid + 2U;
+  uint32_t lo = h2_gap_low(c->h2_last_client_sid);
   if (new_sid <= lo) return;
   c->h2_sid_gaps[c->h2_sid_gap_next].lo = lo;
   c->h2_sid_gaps[c->h2_sid_gap_next].hi = new_sid - 2U;
-  c->h2_sid_gap_next = (uint8_t)((c->h2_sid_gap_next + 1U) % FEMU_H2_CLIENT_SID_GAPS);
+  c->h2_sid_gap_next = h2_gap_next(c->h2_sid_gap_next);
   if (c->h2_sid_gap_count < FEMU_H2_CLIENT_SID_GAPS) c->h2_sid_gap_count++;
 }
 
 static bool h2_sid_never_opened(const femu_conn_t *c, uint32_t sid) {
   for (uint8_t i = 0U; i < c->h2_sid_gap_count; i++) {
-    if (sid >= c->h2_sid_gaps[i].lo && sid <= c->h2_sid_gaps[i].hi) return true;
+    if (h2_sid_in_gap(sid, c->h2_sid_gaps[i].lo, c->h2_sid_gaps[i].hi)) return true;
   }
   return false;
 }
 
 /* The stream a HEADERS or PRIORITY frame's priority fields make `sid` depend on (the exclusive bit dropped). */
 static uint32_t h2_priority_dependency(const uint8_t *fields) {
-  return (((uint32_t)(fields[0] & 0x7FU)) << 24U) | (((uint32_t)fields[1]) << 16U) | (((uint32_t)fields[2]) << 8U) |
-         (uint32_t)fields[3];
+  return h2_priority_stream(fields[0], fields[1], fields[2], fields[3]);
 }
 
 static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
@@ -4716,8 +4842,9 @@ static void consume_http1_request(femu_conn_t *c, size_t consumed, bool storage)
   if (rest > 0U) memmove(c->rbuf, c->rbuf + consumed, rest);
   c->rlen = rest;
   const size_t retained_cap = 65536U;
-  if (!storage || c->rcap <= retained_cap || rest > retained_cap) return;
-  if (rest == 0U) {
+  uint32_t action = server_rbuf_after(storage, c->rcap, rest, retained_cap);
+  if (action == 0U) return;
+  if (action == 1U) {
     free(c->rbuf);
     c->rbuf = NULL;
     c->rcap = 0U;

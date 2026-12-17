@@ -88,6 +88,8 @@ static inline int32_t femu_i128_cmp_limbs(int64_t hi_a, uint64_t lo_a, int64_t h
   _ensures((hi_a == hi_b && lo_a == lo_b) ==> return == 0)
   _ensures(hi_a < hi_b ==> return == -1)
   _ensures(hi_a > hi_b ==> return == 1)
+  _ensures((hi_a == hi_b && lo_a < lo_b) ==> return == -1)
+  _ensures((hi_a == hi_b && lo_a > lo_b) ==> return == 1)
 {
   if (hi_a < hi_b) {
     return -1;
@@ -157,23 +159,34 @@ bool femu_valid_rfc3339_fields(uint32_t year,
 
 /* --- Public 128-bit `LogicalInstant` / `LogicalDuration` Helpers --- */
 
-static inline femu_i128_t femu_i128_zero(void) {
+static inline femu_i128_t femu_i128_zero(void)
+  _ensures(return.hi == 0 && return.lo == 0)
+{
   femu_i128_t z = {0LL, 0ULL};
   return z;
 }
 
-static inline femu_i128_t femu_i128_from_i64(int64_t v) {
+static inline femu_i128_t femu_i128_from_i64(int64_t v)
+  _ensures(return.hi == (v < 0 ? -1 : 0))
+  _ensures(return.lo == (v < 0 ? v + 18446744073709551616 : v))
+{
   femu_i128_t r;
   r.hi = v < 0LL ? -1LL : 0LL;
   r.lo = (uint64_t)v;
   return r;
 }
 
-static inline int32_t femu_i128_cmp(femu_i128_t a, femu_i128_t b) {
+static inline int32_t femu_i128_cmp(femu_i128_t a, femu_i128_t b)
+  _ensures(return >= -1 && return <= 1)
+  _ensures(return == 0 == (a.hi == b.hi && a.lo == b.lo))
+  _ensures(return == -1 == (a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)))
+{
   return femu_i128_cmp_limbs(a.hi, a.lo, b.hi, b.lo);
 }
 
-static inline bool femu_i128_eq(femu_i128_t a, femu_i128_t b) {
+static inline bool femu_i128_eq(femu_i128_t a, femu_i128_t b)
+  _ensures(return == (a.hi == b.hi && a.lo == b.lo))
+{
   return a.hi == b.hi && a.lo == b.lo;
 }
 

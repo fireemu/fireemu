@@ -46,11 +46,22 @@ static inline size_t femu_toml_break_width(uint8_t first, uint8_t second)
   return first == '\r' && second == '\n' ? 2U : 0U;
 }
 
-#ifndef C2PULSE
-static inline size_t femu_toml_quotes(const uint8_t *s, size_t length, uint8_t quote) {
+/* The run of `quote` bytes at the start of `s[0..length)`, counted up to 5. */
+static inline size_t femu_toml_quotes(_array const uint8_t *s, size_t length, uint8_t quote)
+  _requires(length <= s._length)
+  _ensures(return <= 5 && return <= length)
+  _ensures(_forall(size_t j, j < return ==> s[j] == quote))
+  _ensures((return < 5 && return < length) ==> s[return] != quote)
+{
   size_t run = 0U;
-  while (run < length && run < 5U && s[run] == quote) run++;
+  while (run < length && run < 5U)
+    _invariant(run <= 5 && run <= length && length <= s._length)
+    _invariant(_forall(size_t j, j < run ==> s[j] == quote))
+    _decreases(5 - run)
+  {
+    if (s[run] != quote) return run;
+    run++;
+  }
   return run;
 }
-#endif
 #endif
