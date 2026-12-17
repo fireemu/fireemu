@@ -975,7 +975,6 @@ native/hosting/femu_hosting.c	custom
 native/hosting/femu_hosting.c	decode
 native/hosting/femu_hosting.c	digest_file
 native/hosting/femu_hosting.c	digest_tag
-native/hosting/femu_hosting.c	document
 native/hosting/femu_hosting.c	dot_segment_target
 native/hosting/femu_hosting.c	etag_matches
 native/hosting/femu_hosting.c	femu_hosting_describe
@@ -1024,7 +1023,6 @@ native/hosting/femu_hosting.c	static_route
 native/hosting/femu_hosting.c	str
 native/hosting/femu_hosting.c	strict
 native/hosting/femu_hosting.c	ui_config
-native/hosting/femu_hosting.c	valid_config
 native/hosting/femu_hosting_date.h	hosting_format_date
 native/hosting/femu_hosting_date.h	hosting_parse_date
 native/io/femu_appcheck_fields.h	femu_appcheck_parse_mode
@@ -1345,17 +1343,14 @@ native/io/femu_firebase_json.c	fbj_function_entry
 native/io/femu_firebase_json.c	fbj_functions
 native/io/femu_firebase_json.c	fbj_has_control
 native/io/femu_firebase_json.c	fbj_host
-native/io/femu_firebase_json.c	fbj_hosting_public
 native/io/femu_firebase_json.c	fbj_ipv4_spelling
 native/io/femu_firebase_json.c	fbj_join
 native/io/femu_firebase_json.c	fbj_member
 native/io/femu_firebase_json.c	fbj_note
 native/io/femu_firebase_json.c	fbj_open_project_file
-native/io/femu_firebase_json.c	fbj_parse_network_impl
 native/io/femu_firebase_json.c	fbj_path
 native/io/femu_firebase_json.c	fbj_select_project
 native/io/femu_firebase_json.c	fbj_storage
-native/io/femu_firebase_json.c	femu_firebase_json_check_hosting
 native/io/femu_firebase_json.c	femu_firebase_json_check_keys
 native/io/femu_firebase_json.c	femu_firebase_json_check_profile
 native/io/femu_firebase_json.c	femu_firebase_json_database
@@ -1366,7 +1361,6 @@ native/io/femu_firebase_json.c	femu_firebase_json_load
 native/io/femu_firebase_json.c	femu_firebase_json_load_network
 native/io/femu_firebase_json.c	femu_firebase_json_parse
 native/io/femu_firebase_json.c	femu_firebase_json_parse_network
-native/io/femu_firebase_json.c	femu_firebase_json_parse_network_for_lint
 native/io/femu_firebase_json.c	femu_firebase_json_resolve_project
 native/io/femu_firebase_json.c	femu_firebase_json_resolve_startup
 native/io/femu_firebase_json.c	femu_firebase_json_storage_port
@@ -7717,8 +7711,6 @@ tools/femu_config_show.c	discovery_warning
 tools/femu_config_show.c	femu_cli_config_show
 tools/femu_config_show.c	femu_config_discovery_error
 tools/femu_config_show.c	finish_inspection_output
-tools/femu_config_show.c	hosting_error
-tools/femu_config_show.c	hosting_site
 tools/femu_config_show.c	inspect_command
 tools/femu_config_show.c	inspect_read
 tools/femu_config_show.c	io_error

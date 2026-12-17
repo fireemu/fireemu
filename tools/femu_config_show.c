@@ -22,7 +22,7 @@
 #include "femu_firestore_admin.h"
 #include "femu_product_registry.h"
 #include "femu_ps_rest_json.h"
-#include "femu_re2.h"
+#include "femu_hosting_config.h"
 #include "femu_services_internal.h"
 #include "femu_storage_config.h"
 
@@ -1342,7 +1342,7 @@ static int report_inspection(const inspect_options_t *o, femu_arena_t *arena, co
     ++count;
   }
   if (o->manifest) {
-    if (skip) fprintf(stderr, "note: %s: hosting: %s; Hosting is not started (name it in --only to make this an error)\n", firebase, skip);
+    if (skip) fprintf(stderr, "note: %s: " FEMU_HOSTING_NOTE "\n", firebase, skip);
     femu_sbuf_free(&out);
     return print_manifest(arena, profile) ? finish_inspection_output() : 1;
   }
@@ -1386,160 +1386,6 @@ static int report_inspection(const inspect_options_t *o, femu_arena_t *arena, co
     fprintf(stderr, "); remove %s, or allow %s with --allow <key> or --allow-file <path>\n", pronoun, pronoun);
   } else fprintf(stderr, "error: configured service was skipped due to configuration errors (hosting); fix the configuration or exclude with --only\n");
   return 1;
-}
-
-static const char *hosting_site(const femu_json_val_t *site, char *message, size_t cap, bool *oom) {
-  if (site->kind != FEMU_JSON_OBJECT) return "hosting site must be an object";
-  const femu_json_val_t *pub = show_member(site, "public");
-  if (!pub || pub->kind != FEMU_JSON_STRING) return "hosting.public must be a string";
-  const char *fields[] = {"site", "target", "cleanUrls", "trailingSlash", "rewrites", "redirects", "headers"};
-  const char *errors[] = {"hosting.site must be a string", "hosting.target must be a string",
-    "hosting.cleanUrls must be a boolean", "hosting.trailingSlash must be a boolean",
-    "hosting.rewrites must be an array", "hosting.redirects must be an array", "hosting.headers must be an array"};
-  for (size_t i = 0; i < sizeof(fields)/sizeof(fields[0]); ++i) {
-    const femu_json_val_t *value = show_member(site, fields[i]);
-    if (!value) continue;
-    if (i < 2) {
-      if (value->kind != FEMU_JSON_STRING || !value->u.str_val.len) return errors[i];
-    } else if (i < 4) {
-      if (value->kind != FEMU_JSON_BOOL) return errors[i];
-    } else {
-      if (value->kind != FEMU_JSON_ARRAY) return errors[i];
-      for (size_t j = 0; j < value->u.array_val.count; ++j) {
-        const femu_json_val_t *rule = &value->u.array_val.items[j];
-        if (rule->kind != FEMU_JSON_OBJECT) {
-          return i == 4 ? "hosting.rewrites entries must be objects" : i == 5 ?
-                 "hosting.redirects entries must be objects" : "hosting.headers entries must be objects";
-        }
-        const femu_json_val_t *regex = show_member(rule, "regex");
-        if (!regex) continue;
-        if (regex->kind != FEMU_JSON_STRING) return "hosting regex must be a string";
-        femu_slice_t pattern = regex->u.str_val;
-        /* Rust regex crate rejects unescaped '{...}' outside character classes unless it is a valid {m}, {m,}, or {m,n}
-         * quantifier attached to a preceding atom (unlike RE2 which treats malformed '{no}' as literal). */
-        const char *brace_err = NULL;
-        size_t brace_pos = 0;
-        {
-          bool in_class = false;
-          bool has_atom = false;
-          for (size_t k = 0; k < pattern.len; ++k) {
-            uint8_t ch = pattern.ptr[k];
-            if (ch == '\\') {
-              if (k + 1U < pattern.len) ++k;
-              if (!in_class) has_atom = true;
-              continue;
-            }
-            if (in_class) {
-              if (ch == ']') {
-                in_class = false;
-                has_atom = true;
-              }
-              continue;
-            }
-            if (ch == '[') {
-              in_class = true;
-              continue;
-            }
-            if (ch == '(' || ch == '|') {
-              has_atom = false;
-              continue;
-            }
-            if (ch == '{') {
-              size_t p = k + 1U;
-              size_t d1 = 0U;
-              while (p < pattern.len && pattern.ptr[p] >= '0' && pattern.ptr[p] <= '9') { ++p; ++d1; }
-              bool valid = false;
-              if (d1 > 0U && p < pattern.len && pattern.ptr[p] == '}') {
-                valid = true;
-              } else if (d1 > 0U && p < pattern.len && pattern.ptr[p] == ',') {
-                ++p;
-                while (p < pattern.len && pattern.ptr[p] >= '0' && pattern.ptr[p] <= '9') ++p;
-                if (p < pattern.len && pattern.ptr[p] == '}') valid = true;
-              }
-              if (!valid) {
-                if (p < pattern.len && (d1 == 0U || pattern.ptr[p] != '}')) {
-                  brace_pos = p;
-                  brace_err = "repetition quantifier expects a valid decimal";
-                } else {
-                  brace_pos = k;
-                  brace_err = "unclosed counted repetition";
-                }
-                break;
-              }
-              if (!has_atom) {
-                brace_pos = k;
-                brace_err = "repetition operator missing expression";
-                break;
-              }
-              k = p;
-              continue;
-            }
-            has_atom = true;
-          }
-        }
-        if (brace_err) {
-          snprintf(message, cap, "hosting regex: regex parse error:\n    %.*s\n    %*s^\nerror: %s",
-                   (int)pattern.len, (const char *)pattern.ptr, (int)brace_pos, "", brace_err);
-          return message;
-        }
-        femu_re2_prog_t prog;
-        femu_re2_err_t status = femu_re2_compile(pattern, &prog);
-        if (status == FEMU_RE2_OK) femu_re2_destroy(&prog);
-        else if (status == FEMU_RE2_ERR_OOM) {
-          *oom = true;
-          return "hosting regex: out of memory";
-        } else {
-          const char *why = "invalid regular expression";
-          size_t pos = 0;
-          for (size_t k = 0; k < pattern.len; ++k) {
-            if (pattern.ptr[k] == '\\') { ++k; continue; }
-            if (k == 0 && (pattern.ptr[k] == '*' || pattern.ptr[k] == '+' || pattern.ptr[k] == '?')) {
-              why = "repetition operator missing expression";
-              break;
-            }
-            if (pattern.ptr[k] == '(' || pattern.ptr[k] == '[') {
-              pos = k;
-              why = pattern.ptr[k] == '(' ? "unclosed group" : "unclosed character class";
-            }
-          }
-          snprintf(message, cap, "hosting regex: regex parse error:\n    %.*s\n    %*s^\nerror: %s",
-                     (int)pattern.len, (const char *)pattern.ptr, (int)pos, "", why);
-          return message;
-        }
-      }
-    }
-  }
-  return NULL;
-}
-
-static const char *hosting_error(const femu_json_val_t *root, bool allow, char *err, size_t cap, bool *oom) {
-  const femu_json_val_t *hosting = show_member(root, "hosting");
-  if (hosting) {
-    bool array = hosting->kind == FEMU_JSON_ARRAY;
-    if (!array && hosting->kind != FEMU_JSON_OBJECT) return "hosting must be an object or an array of site objects";
-    size_t n = array ? hosting->u.array_val.count : 1;
-    if (!n) return "hosting must contain at least one site";
-    for (size_t i = 0; i < n; ++i) {
-      const femu_json_val_t *site = array ? &hosting->u.array_val.items[i] : hosting;
-      char message[768];
-      const char *reason = hosting_site(site, message, sizeof(message), oom);
-      if (reason) {
-        if (!array && reason != message) return reason;
-        if (!array) { snprintf(err, cap, "%s", reason); return err; }
-        snprintf(err, cap, "hosting[%zu]: %s", i, reason);
-        return err;
-      }
-      bool named = show_member(site, "site") != NULL, targeted = show_member(site, "target") != NULL;
-      if (named == targeted && (array || named)) {
-        if (!array) return "hosting must specify either site or target, not both";
-        snprintf(err, cap, "hosting[%zu] must specify %s", i, named ? "either site or target, not both" : "site or target");
-        return err;
-      }
-    }
-  }
-  const femu_json_val_t *entry = show_setting(root, "emulators.hosting");
-  if (entry && !femu_firebase_json_check_hosting(entry, allow, err, cap)) return err;
-  return NULL;
 }
 
 static bool regular_file(const char *path) {
@@ -1589,11 +1435,11 @@ static bool discover_inspection(inspect_options_t *o, char *parent, size_t cap) 
   return true;
 }
 
-static const char discovered_hint[] = " (this file was found by searching from the working directory, not named on the command line; pass --config or --firebase-json to choose the file, or --no-config-discovery to use none)";
+const char femu_discovered_hint[] = " (this file was found by searching from the working directory, not named on the command line; pass --config or --firebase-json to choose the file, or --no-config-discovery to use none)";
 
 void femu_config_discovery_error(const char *name, bool toml, const char *message) {
   const char *separator = toml && message[0] == ':' ? "" : ": ";
-  femu_diagnostic_line("error: %s%s%s%s", name, separator, message, toml ? discovered_hint : "");
+  femu_diagnostic_line("error: %s%s%s%s", name, separator, message, toml ? femu_discovered_hint : "");
 }
 
 static bool inspect_read(const char *path, bool discovered, femu_arena_t *arena, femu_slice_t *text) {
@@ -1631,7 +1477,7 @@ static bool inspect_read(const char *path, bool discovered, femu_arena_t *arena,
   }
   if (!femu_utf8_validate(buf, n)) {
     char *label = femu_config_display_path(path);
-    fprintf(stderr, "error: cannot read %s: stream did not contain valid UTF-8%s\n", label ? label : "", discovered ? discovered_hint : "");
+    fprintf(stderr, "error: cannot read %s: stream did not contain valid UTF-8%s\n", label ? label : "", discovered ? femu_discovered_hint : "");
     free(label);
     return false;
   }
@@ -1805,6 +1651,7 @@ static int report_show(const inspect_options_t *o, femu_arena_t *arena, const fe
 }
 
 static int inspect_command(int argc, char **argv, bool manifest) {
+  femu_hosting_config_t selected = {0};
   inspect_options_t o = {.manifest = manifest, .discovery = true, .show = !manifest && !strcmp(argv[2], "show")};
   femu_product_selection_t selection;
   if (!parse_inspection(argc, argv, &o) ||
@@ -1813,7 +1660,7 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   const char *source = discovery ? "discovered" : "explicit (--firebase-json)";
   char parent[PATH_MAX];
   if (discovery && !discover_inspection(&o, parent, sizeof(parent))) return 1;
-  const char *hint = discovery && (o.config || o.firebase) ? discovered_hint : "";
+  const char *hint = discovery && (o.config || o.firebase) ? femu_discovered_hint : "";
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 16384U)) return 1;
   femu_config_t cfg = {0};
@@ -1822,7 +1669,7 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   femu_profile_set_production_exact(&cfg.profile, false);
   femu_json_val_t doc = {0}, fb_root = {0};
   femu_slice_t fb_text = {0};
-  char err[1024] = {0}, reference[PATH_MAX], reason[1024];
+  char err[1024] = {0}, reference[PATH_MAX];
   const char *skip = NULL;
   char *path = NULL, *fb_label = NULL;
   int result = 1;
@@ -1876,19 +1723,14 @@ static int inspect_command(int argc, char **argv, bool manifest) {
       base[n] = 0;
     }
     if (!fb_label) goto done;
-    bool parsed = (o.show ? femu_firebase_json_parse_network : femu_firebase_json_parse_network_for_lint)(
-        cfg.allow_non_loopback_hosts, fb_text, fb_label, base, &fb, NULL, NULL, err, sizeof(err));
-    if (!parsed) goto done;
+    selected.given = selection.given;
+    selected.named = selection.hosting;
+    if (!femu_firebase_json_parse_selected(cfg.allow_non_loopback_hosts, &selected, fb_text, fb_label, base, &fb, NULL, NULL, err, sizeof(err))) goto done;
     if (femu_json_parse(fb_text, &arena, &fb_root) != FEMU_JSON_OK || !check_firebase_keys(&fb_root, fb_label, hint)) goto done;
-    bool oom = false;
-    if (!selection.given || selection.hosting) skip = hosting_error(&fb_root, cfg.allow_non_loopback_hosts, reason, sizeof(reason), &oom);
-    if (skip && (selection.given || oom)) {
-      fprintf(stderr, "error: %s%s\n", skip, hint);
-      goto done;
-    }
+    if (*fb.hosting_reason) skip = fb.hosting_reason;
+    if (skip && o.show) fprintf(stderr, "note: %s: " FEMU_HOSTING_NOTE "\n", fb_label, skip);
   }
-  const femu_json_val_t *hosting = o.firebase && !skip && (!selection.given || selection.hosting) ? show_member(&fb_root, "hosting") : NULL;
-  if (!femu_firebase_json_inspect_project(o.firebase, &fb, discovery, o.project, cfg.auth_project, hosting, err, sizeof(err))) goto done;
+  if (!femu_firebase_json_inspect_project(o.firebase, &fb, discovery, o.project, cfg.auth_project, err, sizeof(err))) goto done;
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1901,6 +1743,7 @@ static int inspect_command(int argc, char **argv, bool manifest) {
 done:
   if (result && err[0]) fprintf(stderr, "error: %s%s\n", err, hint);
   free(path);
+  femu_arena_destroy(&selected.arena);
   free(fb_label);
   femu_config_destroy(&cfg);
   femu_arena_destroy(&arena);

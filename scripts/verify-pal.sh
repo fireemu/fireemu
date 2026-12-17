@@ -405,6 +405,7 @@ verify_kernel "femu_config_show_filter" "tools/femu_config_show_filter.h" femu_c
 verify_kernel "femu_cli_doctor" "tools/femu_cli_doctor.h" femu_doctor_ok
 verify_kernel "femu_cli_init" "tools/femu_cli_init.h" femu_init_reference_only
 verify_kernel "femu_win32_poll_policy" "native/os/femu_win32_poll_policy.h" femu_win_pipe_events
+verify_kernel "femu_hosting_scan" "native/hosting/femu_hosting_scan.h" femu_hosting_action femu_hosting_digits femu_hosting_upper_bound femu_hosting_repetition femu_hosting_braces femu_hosting_group
 verify_kernel "femu_listener_policy" "native/io/femu_listener_policy.h" femu_control_port_match femu_peer_loopback femu_next_unconfigured_port
 verify_kernel "femu_cli_port_parser" "native/io/femu_cli_port_parser.h" femu_cli_port_step
 verify_kernel "femu_auth_mfa_batch" "native/services/femu_auth_mfa_batch.h" femu_auth_mfa_batch_error femu_auth_batch_shape_error femu_auth_batch_byte_count femu_auth_account_json_issue

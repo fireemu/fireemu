@@ -45,7 +45,7 @@ static bool sf2_parse(const char *doc, const char *base, femu_firebase_json_t *f
 
 /* Reference `config.rs` `apply_firestore` (4172): the object form names the default database; the array form names
  * one database per entry; `index` stands for `indexes`; paths join the file's directory unless absolute; the deploy
- * hooks are accepted. `functions` gives the default codebase's source; every other section is reported. */
+ * hooks are accepted. `functions` gives the default codebase's source. Unsupported sections and skipped Hosting sites are reported. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void) {
   femu_firebase_json_t fb;
   char err[512] = {0}, notes[4096] = {0};
@@ -102,8 +102,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void
   /* Every other section is named once, in key order. */
   notes[0] = '\0';
   CHECK(sf2_parse("{\"storage\":{\"rules\":\"s\"},\"emulators\":{},\"hosting\":{},\"extensions\":{}}", "/w", &fb, notes, err, sizeof(err)));
-  /* `emulators` and `hosting` are read now; an ignored section like `extensions` is noted once. */
-  CHECK(strcmp(notes, "extensions in firebase.json is not read by femu_cli and is ignored\n") == 0);
+  CHECK(strcmp(notes, "hosting: hosting.public must be a string; Hosting is not started (name it in --only to make this an error)\n"
+                      "extensions in firebase.json is not read by femu_cli and is ignored\n") == 0);
   CHECK(fb.storage_count == 1U && fb.storage[0].target[0] == '\0' && strcmp(fb.storage[0].rules, "/w/s") == 0);
 
   /* `firebaseJson` names a file beside the configuration (reference `main.rs` 2733). */

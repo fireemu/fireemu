@@ -91,6 +91,8 @@ typedef struct {
   function_plan *plans;
   size_t plan_count;
   bool function_error;
+  femu_hosting_config_t hosting;
+  char hosting_skip[1100];
   const char *hosting_error;
   char discovered_firebase[FEMU_FIREBASE_JSON_MAX_PATH];
 } execution;
@@ -338,11 +340,12 @@ static bool discover(execution *x, const char **config, const char **firebase) {
     femu_slice_t input = femu_slice_from_bytes(data, n);
     if (!ferror(f)) ok = *config ?
       femu_config_parse(input, toml != NULL, toml ? "" : name, &x->cfg, NULL, NULL, error, sizeof(error)) :
-      femu_firebase_json_parse(input, name, base, x->fb, NULL, NULL, error, sizeof(error));
+      femu_firebase_json_parse_selected(false, &x->hosting, input, name, base, x->fb, NULL, NULL, error, sizeof(error));
     free(data);
   }
   fclose(f);
-  if (!ok) femu_config_discovery_error(name, toml != NULL, error);
+  if (!ok && x->hosting.invalid) fprintf(stderr, "error: %s%s\n", error, femu_discovered_hint);
+  else if (!ok) femu_config_discovery_error(name, toml != NULL, error);
   return ok;
 }
 
@@ -372,6 +375,10 @@ static int load_configuration(execution *x) {
   femu_profile_set_production_exact(&cfg->profile, false);
   const char *config = x->config, *firebase = x->firebase;
   bool implicit = !config && !firebase && !x->no_discovery;
+  femu_product_selection_t selection;
+  femu_product_selection_parse(x->only, &selection, NULL, 0);
+  x->hosting.given = selection.given;
+  x->hosting.named = selection.hosting;
   if (implicit && !discover(x, &config, &firebase)) return 1;
   char joined[FEMU_FIREBASE_JSON_MAX_PATH], error[1400] = "";
   if (config) {
@@ -389,10 +396,13 @@ static int load_configuration(execution *x) {
     }
   }
   if (firebase) {
-    if ((!implicit || config) && !femu_firebase_json_load_network(firebase, cfg->allow_non_loopback_hosts, fb, NULL, NULL, error, sizeof(error))) {
-      fprintf(stderr, "error: %s: %s\n", firebase, error);
+    if ((!implicit || config) && !femu_firebase_json_load_selected(firebase, cfg->allow_non_loopback_hosts, &x->hosting, fb, NULL, NULL, error, sizeof(error))) {
+      if (x->hosting.invalid) fprintf(stderr, "error: %s\n", error);
+      else fprintf(stderr, "error: %s: %s\n", firebase, error);
       return 1;
     }
+    if (x->plan && !x->quiet && *fb->hosting_reason)
+      fprintf(stderr, "note: %s: " FEMU_HOSTING_NOTE "\n", firebase, fb->hosting_reason);
     x->firebase_path = absolute_path(firebase);
   }
   const char *found = " (found in the working directory)";
@@ -410,6 +420,10 @@ static int load_configuration(execution *x) {
   bool ok = femu_firebase_json_resolve_project(firebase, fb, implicit,
       x->project, cfg->auth_project, x->id, sizeof(x->id), targets, error, sizeof(error));
   free(targets);
+  if (!ok && x->hosting.target_error) {
+    fprintf(stderr, "error: %s\n", error);
+    return 1;
+  }
   if (!ok) return usage(error);
   if (x->project) strcpy(x->source, strcmp(x->project, x->id) ? "--project alias in .firebaserc" : "--project");
   else if (config && cfg->auth_project.len) {
@@ -440,11 +454,8 @@ static bool resolve(execution *x) {
   femu_product_selection_t sel;
   femu_product_selection_parse(x->only, &sel, NULL, 0);
   unsigned mask = sel.appcheck_targets;
-  bool hosting = sel.hosting || (!sel.given && fb->has_hosting);
-  if (hosting && !fb->valid_hosting_public)
-    x->hosting_error = sel.hosting ? "--only hosting requires hosting.public in firebase.json"
-                                   : "hosting.public must be a non-empty string for each site in firebase.json";
-  x->started[HOSTING] = hosting && fb->valid_hosting_public;
+  if (sel.hosting && !fb->has_hosting) x->hosting_error = "--only hosting requires hosting.public in firebase.json";
+  x->started[HOSTING] = fb->has_hosting;
   x->started[FS] = mask & FEMU_APPCHECK_TARGET_FIRESTORE;
   x->started[AUTH] = mask & FEMU_APPCHECK_TARGET_AUTH;
   x->started[STORAGE] = mask & FEMU_APPCHECK_TARGET_STORAGE;
@@ -452,7 +463,8 @@ static bool resolve(execution *x) {
     char message[512];
     const femu_fn_codebase_t *bases = NULL;
     if (!x->functions && !*cfg->functions_source && !x->firebase_path && !x->no_discovery &&
-        !access("firebase.json", F_OK) && !femu_firebase_json_load("firebase.json", x->fb, NULL, NULL, message, sizeof message)) {
+        !access("firebase.json", F_OK) && !femu_firebase_json_load_selected("firebase.json", false, &(femu_hosting_config_t){.given = true},
+                                          x->fb, NULL, NULL, message, sizeof message)) {
       fprintf(stderr, "error: %s\n", message);
       return false;
     }
@@ -510,7 +522,8 @@ static bool resolve(execution *x) {
   if (x->started[UI] && !x->port[UI] && !cfg->has_ui_port && !fb->has_ui_port)
     x->note[UI] = "best effort unless the port was asked for";
   x->reason[FUNCTIONS] = "no Functions codebase is configured (functions in firebase.json, or --functions <dir>)";
-  x->reason[HOSTING] = "firebase.json has no hosting.public";
+  snprintf(x->hosting_skip, sizeof(x->hosting_skip), "skipped due to configuration error: %s", fb->hosting_reason);
+  x->reason[HOSTING] = *fb->hosting_reason ? x->hosting_skip : "firebase.json has no hosting.public";
   x->reason[EVENTARC] = x->reason[TASKS] = "starts only with a loaded Functions codebase";
   x->reason[PUBSUB] = "not configured (emulators.pubsub in firebase.json, daemon.pubsubPort, or --pubsub-port)";
   x->reason[DATABASE] = "not configured (emulators.database in firebase.json, daemon.databasePort, or --database-port)";
@@ -1661,6 +1674,7 @@ int femu_cli_exec(int argc, char **argv) {
   for (size_t i = 0; x.plans && i < x.plan_count; ++i) free(x.plans[i].function_error);
   free(x.plans);
   free(x.import_error);
+  femu_arena_destroy(&x.hosting.arena);
   free(x.fb);
   free(x.canonical);
   free(x.firebase_path);
