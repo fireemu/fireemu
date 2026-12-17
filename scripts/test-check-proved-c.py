@@ -63,14 +63,45 @@ class Functions(unittest.TestCase):
                          ["a", "b"])
 
     def test_a_pulse_block_after_a_declaration(self):
-        source = """#include "pal.h"
+        source = """#ifndef A_H
+        #define A_H
+        #include "pal.h"
         int a(void);
           _include_pulse (Spec, let x = 1)
-        #ifdef C2PULSE
         _let(bool small(int x), x < 3)
-        #endif
-        int b(void) { return 1; }"""
+        int b(void) { return 1; }
+        #endif"""
         self.assertEqual(functions(source), ["b"])
+
+    def test_a_pulse_block_inside_a_conditional_fails(self):
+        # The include guard is no conditional, but any other one could hide what the block is (third review, M4).
+        for source in ("#ifdef C2PULSE\n_let(bool small(int x), x < 3)\n#endif\nint b(void) { return 1; }",
+                       "#ifndef A_H\n#define A_H\n#if X\n_type(t, int)\n#endif\n#endif\n",
+                       "#ifndef A_H\n#define A_H\n#endif\n#if X\n_type(t, int)\n#endif\n",
+                       "#ifndef A_H\n#define B_H\n_type(t, int)\n#endif\n"):
+            with self.assertRaises(SystemExit):
+                functions(source)
+
+    def test_a_conditional_brace_does_not_hide_a_pulse_block(self):
+        # Third review, M4: both branches open a brace, so the unexpanded text never returns to the top level.
+        source = """#ifdef FOO
+void a(void) {
+#else
+void b(void) {
+#endif
+  return;
+}
+#if 0
+_let(
+#endif
+static int hidden(int x) { return x; }
+#if 0
+)
+#endif"""
+        try:
+            self.assertIn("hidden", functions(source))
+        except SystemExit:
+            pass
 
     def test_a_pulse_block_that_a_conditional_opens_fails(self):
         source = "#if 0\n_let(\n#endif\nstatic int hidden(int x) { return x; }\n#if 0\n)\n#endif"

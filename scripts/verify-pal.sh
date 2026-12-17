@@ -105,7 +105,11 @@ verify_kernel() {
 # generated Pulse modules with the plan: what is checked first and which kernels vouch for the callees, so removing
 # or changing a callee's registration reruns its callers.
 schedule_kernels() {
-  python3 -I scripts/check-pal-diagnostics.py --plan "$FEMU_SCRATCH" "$fstar" "$pal_root/pulse" "$FEMU_CACHE_DIR/dependencies" "$FEMU_JOBS"
+  dependency_cache="$FEMU_CACHE_DIR/dependencies"
+  if [ "$FEMU_NO_CACHE" = "1" ]; then
+    dependency_cache="$FEMU_SCRATCH/dependencies"
+  fi
+  python3 -I scripts/check-pal-diagnostics.py --plan "$FEMU_SCRATCH" "$fstar" "$pal_root/pulse" "$dependency_cache" "$FEMU_JOBS"
   while IFS="$(printf '\t')" read -r label src fns; do
     out="$FEMU_SCRATCH/$label"
     digest=$(

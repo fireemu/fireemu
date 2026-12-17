@@ -8,10 +8,11 @@ it decides what each one may be:
 
   the kernel's own Func_/FuncImpl_ modules   checked by the kernel's job
   a callee's interface Func_<g>.fsti         trusted only when a registered kernel proves the same contract, read
-                                             against the same generated specification modules
+                                             against the same generated modules (by F*'s dependency rules)
   any other generated module                 checked by the kernel's job before its own modules
 
-and refuses any of them that switches checking off. It writes `<out>/.dependencies` (the modules to check, in F*'s
+and refuses any of them that switches checking off. It refuses a cycle of trust too: proofs in different kernels
+that assume each other's contracts, directly or through other kernels. It writes `<out>/.dependencies` (the modules to check, in F*'s
 order) and `<out>/.trust` (the kernels that vouch for the callees) for the cache key.
 """
 
@@ -41,44 +42,73 @@ HARMLESS_OPTIONS = {"z3rlimit", "z3rlimit_factor", "fuel", "ifuel", "initial_fue
 OPTION_VALUE = re.compile(r"[A-Za-z0-9_.]+")
 
 
+# F*'s character literals, as its lexer reads them: one character other than a backslash or a newline (a double quote
+# and a single quote too), or an escape. F* reads `'a'` as a character, not as a type variable.
+CHARACTER = re.compile(r"""'(?:[^\\\n]|\\(?:[ntbrvf0\\'"]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}))'""")
+IDENTIFIER = re.compile(r"[A-Za-z0-9_][\w']*")
+STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+
+
 def lexed(source):
     """The source with F* comments (`(* *)`, which nest, and `//` to the end of the line) blanked, and the same with
-    string literals blanked too. A comment opener inside a string is no comment."""
-    code, bare, at, depth = [], [], 0, 0
+    string and character literals blanked too. Both are as long as the source, so a place in one is the same place in
+    the other. A comment opener inside a literal is no comment.
+
+    Returns (code, bare, problem). `problem` names a part that F* could read otherwise than this lexer does: an
+    unclosed comment or string, or a quote that starts neither a character literal nor a type variable. Such a module
+    is refused rather than guessed at."""
+    code, bare, at, depth, problem = [], [], 0, 0, None
+
+    def keep(text, blank):
+        code.append(text)
+        bare.append(" " * len(text) if blank else text)
+
     while at < len(source):
         pair = source[at:at + 2]
         if depth:
-            if pair == "(*":
-                depth, at = depth + 1, at + 2
-            elif pair == "*)":
-                depth, at = depth - 1, at + 2
-            else:
-                at += 1
-            code.append(" ")
-            bare.append(" ")
+            step = 2 if pair in ("(*", "*)") else 1
+            depth += {"(*": 1, "*)": -1}.get(pair, 0)
+            keep(" " * step, False)
+            at += step
         elif pair == "(*" and source[at + 2:at + 3] != ")":
             depth, at = 1, at + 2
-            code.append(" ")
-            bare.append(" ")
+            keep("  ", False)
         elif pair == "//":
             end = source.find("\n", at)
             end = len(source) if end < 0 else end
-            code.append(" ")
-            bare.append(" ")
+            keep(" " * (end - at), False)
             at = end
         elif source[at] == '"':
-            string = re.compile(r'"(?:\\.|[^"\\])*"', re.S).match(source, at)
+            string = STRING_LITERAL.match(source, at)
+            if not string:
+                problem = problem or "an unclosed string"
             text = string.group(0) if string else source[at:]
-            code.append(text)
-            bare.append(" ")
+            keep(text, True)
             at += len(text)
+        elif source[at] == "'":
+            # Not after an identifier, which takes its primes along (`x'`): a character literal or a type variable.
+            character = CHARACTER.match(source, at)
+            variable = IDENTIFIER.match(source, at + 1)
+            if character:
+                keep(character.group(0), True)
+                at = character.end()
+            elif variable:
+                keep(source[at:variable.end()], False)
+                at = variable.end()
+            else:
+                problem = problem or f"a quote that F* may read otherwise: {source[at:at + 8]!r}"
+                keep(source[at], False)
+                at += 1
+        elif IDENTIFIER.match(source, at):
+            word = IDENTIFIER.match(source, at).group(0)
+            keep(word, False)
+            at += len(word)
         else:
-            code.append(source[at])
-            bare.append(source[at])
+            keep(source[at], False)
             at += 1
     if depth:
-        code.append(" (* unclosed comment")
-    return "".join(code), "".join(bare)
+        problem = problem or "an unclosed comment"
+    return "".join(code), "".join(bare), problem
 
 
 def harmless_options(options):
@@ -98,15 +128,16 @@ def harmless_options(options):
 
 def unchecked(source):
     """The first construct in an F* module that lets a false statement through, or None."""
-    code, bare = lexed(source)
-    if code.endswith(" (* unclosed comment"):
-        return "an unclosed comment"
+    code, bare, problem = lexed(source)
+    if problem:
+        return problem
     found = UNCHECKED_WORD.search(bare)
     if found:
         return found.group(0)
     if "contract dropped" in source:
         return "contract dropped"
-    for pragma in PRAGMA.finditer(code):
+    # Pragmas are looked for outside literals; their options are read from the string that follows.
+    for pragma in PRAGMA.finditer(bare):
         name = pragma.group(0).strip()
         if name in HARMLESS_PRAGMAS:
             continue
@@ -170,15 +201,39 @@ def fstar_library(fstar):
     return Path(located)
 
 
-def dependency_listing(directory, functions, fstar, pulse, cache):
-    """F*'s `--dep full` listing of the files the kernels' own modules need, kept under the hash of the translation."""
-    digest = hashlib.sha256(str(Path(fstar).resolve()).encode())
+def tool_identity(fstar, pulse, library):
+    """What F*'s dependency analysis depends on besides the translation: F* and its library, and PAL's Pulse library."""
+    digest = hashlib.sha256()
+    version = subprocess.run([fstar, "--version"], capture_output=True, text=True)
+    digest.update(f"{Path(fstar).resolve()}\0{version.stdout}\0{library.resolve()}\0{Path(pulse).resolve()}\0".encode())
+    for path in sorted(Path(pulse).rglob("*.fst*")):
+        digest.update(str(path).encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def dependency_rules(output):
+    """The direct dependencies of every file in F*'s `--dep full` output, from its `<file>.checked:` rules."""
+    rules = {}
+    for line in output.replace("\\\n", " ").splitlines():
+        rule = re.match(r"(\S+)\.checked:(.*)", line)
+        if rule:
+            needs = [token[:-len(".checked")] if token.endswith(".checked") else token for token in rule.group(2).split()]
+            rules.setdefault(rule.group(1), [])
+            rules[rule.group(1)] += [need for need in needs if need != rule.group(1) and need not in rules[rule.group(1)]]
+    return rules
+
+
+def dependency_listing(directory, functions, fstar, pulse, cache, tool):
+    """F*'s `--dep full` analysis of the kernels' own modules, kept under the hash of the translation and the tools:
+    the files F* loads, in its order, and the direct dependencies of each."""
+    digest = hashlib.sha256(tool.encode())
     for path in sorted(directory.glob("*.fst*")):
         digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
     digest.update(" ".join(functions).encode())
-    stored = cache / f"{digest.hexdigest()}.dep"
+    stored = cache / f"{digest.hexdigest()}.json"
     if stored.is_file():
-        return stored.read_text().split("\n")
+        listing = json.loads(stored.read_text())
+        return listing["files"], listing["rules"]
     own = [module for module in own_modules(directory, functions) if module.endswith(".fst")]
     result = subprocess.run([fstar, "--include", str(pulse), "--include", ".", "--dep", "full", *own], cwd=directory,
                             capture_output=True, text=True)
@@ -189,19 +244,26 @@ def dependency_listing(directory, functions, fstar, pulse, cache):
         files += [token for token in listing.replace("\\", " ").split() if token not in files]
     if not files:
         raise ValueError("F* dependency analysis listed no modules")
+    rules = dependency_rules(result.stdout)
     cache.mkdir(parents=True, exist_ok=True)
-    stored.write_text("\n".join(files))
-    return files
+    stored.write_text(json.dumps({"files": files, "rules": rules}))
+    return files, rules
 
 
 LIBRARY_NAMES = {}
 
 
 def library_names(library):
-    """The file names in F*'s library, read once."""
+    """The file names in a library, read once."""
     if library not in LIBRARY_NAMES:
         LIBRARY_NAMES[library] = {path.name for path in library.rglob("*.fst*")}
     return LIBRARY_NAMES[library]
+
+
+def generated_name(directory, token):
+    """The name of a file of F*'s listing when the translation generated it, else None."""
+    path = (directory / token).resolve()
+    return path.name if path.parent == directory.resolve() else None
 
 
 def generated_files(directory, listing, pulse, library):
@@ -210,15 +272,33 @@ def generated_files(directory, listing, pulse, library):
     inside, errors = [], []
     roots = [Path(pulse).resolve(), library.resolve()]
     for token in listing:
-        path = (directory / token).resolve()
-        if path.parent == directory.resolve():
-            inside.append(path.name)
-        elif not any(path.is_relative_to(root) for root in roots):
+        name = generated_name(directory, token)
+        if name:
+            inside.append(name)
+        elif not any((directory / token).resolve().is_relative_to(root) for root in roots):
             errors.append(f"{token}: a module from outside the translation and the libraries")
     for name in inside:
-        if (roots[0] / name).exists() or name in library_names(library):
+        if any(name in library_names(root) for root in roots):
             errors.append(f"{name}: a generated module named like a library module")
     return inside, errors
+
+
+def generated_closure(directory, rules, start):
+    """The generated files that F* loads for `start`, directly or not, by F*'s own dependency rules. The
+    implementation of every interface in it is in it too: its text is part of what the interface means."""
+    seen, waiting = set(), [start]
+    while waiting:
+        name = waiting.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if name.endswith(".fsti") and (directory / name[:-1]).is_file():
+            waiting.append(name[:-1])
+        for token in rules.get(name, ()):
+            inner = generated_name(directory, token)
+            if inner and inner not in seen:
+                waiting.append(inner)
+    return seen
 
 
 def interface_text(text, function):
@@ -235,15 +315,6 @@ def interface_text(text, function):
     return re.sub(r"\s+", " ", code).strip(), divergent
 
 
-def referenced_modules(directory, text, seen):
-    """The generated modules that a text names, and the ones they name in turn."""
-    for name in set(re.findall(r"\b([A-Z]\w*)\.", lexed(text)[1])) | set(re.findall(r"^open (\w+)", text, re.M)):
-        if name not in seen and (directory / f"{name}.fst").is_file() and not name.startswith("Func"):
-            seen.add(name)
-            referenced_modules(directory, (directory / f"{name}.fst").read_text(), seen)
-    return seen
-
-
 def proved_interface(directory, function):
     """The interface under which a kernel's own job proves `function`."""
     for name in (f"Func_{function}.fsti", f"Func_{function}.fst", f"FuncImpl_{function}.fst"):
@@ -255,10 +326,12 @@ def proved_interface(directory, function):
 
 def vouching_kernel(kernels, caller, function):
     """A registered kernel, other than the caller, that proves the contract the caller's interface `Func_<function>.fsti`
-    states, read against identical generated modules, as (label, source); or None."""
-    callee = caller["out"] / f"Func_{function}.fsti"
+    states, as (label, source), or None. The interfaces must say the same, and every generated module that F* loads
+    for the caller's interface, .fst and .fsti, must be one that F* loads for the kernel's proof, byte for byte."""
+    name = f"Func_{function}.fsti"
+    callee = caller["out"] / name
     wanted, weaker = interface_text(callee.read_text(), function)
-    modules = referenced_modules(caller["out"], callee.read_text(), set())
+    modules = generated_closure(caller["out"], caller["rules"], name) - {name}
     for kernel in kernels:
         if function not in kernel["functions"] or kernel is caller:
             continue
@@ -268,20 +341,19 @@ def vouching_kernel(kernels, caller, function):
         stated, divergent = interface_text(proved.read_text(), function)
         if stated != wanted or (divergent and not weaker):
             continue
-        same = all((kernel["out"] / f"{name}.fst").is_file() and
-                   (kernel["out"] / f"{name}.fst").read_bytes() == (caller["out"] / f"{name}.fst").read_bytes()
-                   for name in modules)
-        if same:
+        loaded = generated_closure(kernel["out"], kernel["rules"], proved.name)
+        if all(module in loaded and (kernel["out"] / module).read_bytes() == (caller["out"] / module).read_bytes()
+               for module in modules):
             return kernel["label"], kernel["source"]
     return None
 
 
-def plan_kernel(kernel, kernels, fstar, pulse, cache, library):
+def plan_kernel(kernel, kernels, pulse, library):
+    """Decide what a kernel's job checks and which kernels it trusts. Returns (errors, trusted callees)."""
     directory, functions = kernel["out"], kernel["functions"]
-    listing = dependency_listing(directory, functions, fstar, pulse, cache)
-    files, errors = generated_files(directory, listing, pulse, library)
+    files, errors = generated_files(directory, kernel["files"], pulse, library)
     own = set(own_modules(directory, functions))
-    check, trust = [], []
+    check, trust = [], {}
     for name in files:
         stem, suffix = name.rsplit(".", 1)
         if name in own:
@@ -295,32 +367,108 @@ def plan_kernel(kernel, kernels, fstar, pulse, cache, library):
             if vouch is None:
                 errors.append(f"{name}: no registered kernel proves this contract of {generated.group(2)}")
             else:
-                trust.append(f"{generated.group(2)} {vouch[0]} {vouch[1]}")
+                trust[generated.group(2)] = vouch
             continue
         construct = unchecked((directory / name).read_text())
         if construct:
             errors.append(f"{name}: {construct} switches checking off")
         if suffix == "fsti" and not (directory / f"{stem}.fst").is_file():
             errors.append(f"{name}: an interface without an implementation")
-        elif suffix == "fst":
+        else:
             check.append(name)
-    if errors:
-        return kernel["label"], errors
-    (directory / ".dependencies").write_text("".join(f"{name}\n" for name in check))
-    (directory / ".trust").write_text("".join(f"{line}\n" for line in trust))
-    return kernel["label"], []
+    if not errors:
+        (directory / ".dependencies").write_text("".join(f"{name}\n" for name in check))
+        (directory / ".trust").write_text("".join(f"{g} {label} {source}\n" for g, (label, source) in trust.items()))
+    return errors, trust
+
+
+def contract_edges(kernel, trust):
+    """Whose contract each of the kernel's proofs assumes: (label, function) -> (label, function), from the callee
+    interfaces that F* loads for the function's own modules."""
+    directory, functions, label = kernel["out"], kernel["functions"], kernel["label"]
+    edges = []
+    for function in functions:
+        loaded = set()
+        for name in own_modules(directory, [function]):
+            loaded |= generated_closure(directory, kernel["rules"], name)
+        for name in loaded:
+            callee = re.fullmatch(r"Func_(\w+)\.fsti", name)
+            if not callee or callee.group(1) == function:
+                continue
+            if callee.group(1) in functions:
+                edges.append(((label, function), (label, callee.group(1))))
+            elif callee.group(1) in trust:
+                edges.append(((label, function), (trust[callee.group(1)][0], callee.group(1))))
+    return edges
+
+
+def trust_cycles(edges):
+    """The groups of proofs that assume one another's contracts through more than one kernel.
+
+    Each kernel proves its functions assuming the contracts of the functions they call. Inside one translation PAL
+    sees a cycle of calls and marks its functions divergent, so their contracts claim nothing about returning. Across
+    kernels nobody sees it: k1 proving f from g's contract and k2 proving g from f's would prove anything."""
+    graph = {}
+    for source, target in edges:
+        graph.setdefault(source, []).append(target)
+        graph.setdefault(target, [])
+    index, low, stack, on_stack, groups = {}, {}, [], set(), []
+    for root in graph:
+        if root in index:
+            continue
+        work = [(root, iter(graph[root]))]
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            node, targets = work[-1]
+            target = next(targets, None)
+            if target is None:
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[node])
+                if low[node] == index[node]:
+                    group = []
+                    while True:
+                        member = stack.pop()
+                        on_stack.discard(member)
+                        group.append(member)
+                        if member == node:
+                            break
+                    if len({label for label, _ in group}) > 1:
+                        groups.append(sorted(group))
+            elif target not in index:
+                index[target] = low[target] = len(index)
+                stack.append(target)
+                on_stack.add(target)
+                work.append((target, iter(graph[target])))
+            elif target in on_stack:
+                low[node] = min(low[node], index[target])
+    return groups
 
 
 def plan(scratch, fstar, pulse, cache, jobs):
     library = fstar_library(fstar)
     library_names(library)
+    library_names(Path(pulse).resolve())
+    tool = tool_identity(fstar, pulse, library)
     kernels = []
     for line in (scratch / "kernels.tsv").read_text().splitlines():
         label, source, names = line.split("\t")
         kernels.append({"label": label, "source": source, "functions": names.split(), "out": scratch / label})
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        results = list(pool.map(lambda kernel: plan_kernel(kernel, kernels, fstar, pulse, cache, library), kernels))
-    failures = [f"[pal] {label}: {error}" for label, errors in results for error in errors]
+        listings = list(pool.map(
+            lambda kernel: dependency_listing(kernel["out"], kernel["functions"], fstar, pulse, cache, tool), kernels))
+    for kernel, (files, rules) in zip(kernels, listings):
+        kernel["files"], kernel["rules"] = files, rules
+    failures, edges = [], []
+    for kernel in kernels:
+        errors, trust = plan_kernel(kernel, kernels, pulse, library)
+        failures += [f"[pal] {kernel['label']}: {error}" for error in errors]
+        edges += contract_edges(kernel, trust)
+    for group in trust_cycles(edges):
+        failures.append("[pal] a cycle of trust between kernels, each proof assuming the next one's contract: " +
+                        ", ".join(f"{function} ({label})" for label, function in group))
     if failures:
         raise ValueError("\n".join(failures))
 
