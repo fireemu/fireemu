@@ -20,10 +20,11 @@
   (a) == 44 || (a) == 59 || (a) == 58 || (a) == 46 || (a) == 63 || (a) == 47 || (a) == 61 || (a) == 60 || \
   (a) == 62 || (a) == 33 || (a) == 43 || (a) == 45 || (a) == 42 || (a) == 37)
 
-/* The value of a hexadecimal digit in `*out`. */
+/* The value of a hexadecimal digit in `*out`; 0 there when `c` is not one. */
 static inline bool femu_cel_hex_val(uint8_t c, _out uint32_t *out)
   _ensures(return == FEMU_CEL_HEX(c))
   _ensures(return ==> (_specint)*out == FEMU_CEL_HEX_VALUE(c))
+  _ensures(!return ==> *out == 0)
 {
   *out = 0U;
   if (c >= '0' && c <= '9') { *out = (uint32_t)(c - '0'); return true; }

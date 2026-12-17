@@ -75,6 +75,7 @@ static inline bool femu_ps_signed_i32(bool negative, uint64_t magnitude, _out in
   _requires(magnitude <= 2147483648ULL)
   _ensures(return == (negative || magnitude <= 2147483647ULL))
   _ensures(return ==> ((_specint)*out == (negative ? 0 - (_specint)magnitude : (_specint)magnitude)))
+  _ensures(!return ==> *out == 0)
 {
   *out = 0;
   if (negative) {
@@ -93,43 +94,81 @@ static inline bool femu_ps_signed_i32(bool negative, uint64_t magnitude, _out in
 #define FEMU_PS_SIGN(c) ((c) == 43 || (c) == 45)
 #define FEMU_PS_I32_SHAPE(s, n) (n > 0 && (FEMU_PS_DIGIT(s[0]) || (FEMU_PS_SIGN(s[0]) && n > 1)) && \
   _forall(size_t j, (1 <= j && j < n) ==> FEMU_PS_DIGIT(s[j])))
-/* The magnitude read so far is below 10^k after k digits, up to nine. */
-#define FEMU_PS_BELOW_POWER(v, k) ((k == 1 ==> v < 10) && (k == 2 ==> v < 100) && (k == 3 ==> v < 1000) && \
-  (k == 4 ==> v < 10000) && (k == 5 ==> v < 100000) && (k == 6 ==> v < 1000000) && (k == 7 ==> v < 10000000) && \
-  (k == 8 ==> v < 100000000) && (k == 9 ==> v < 1000000000))
+/* The value of the `k` decimal digits at `s[z..)`, for `k` up to ten (Horner's rule written out). */
+#define FEMU_PS_DV(s, k) ((_specint)s[k] - 48)
+#define FEMU_PS_D1(s, z) FEMU_PS_DV(s, z)
+#define FEMU_PS_D2(s, z) (FEMU_PS_D1(s, z) * 10 + FEMU_PS_DV(s, z + 1))
+#define FEMU_PS_D3(s, z) (FEMU_PS_D2(s, z) * 10 + FEMU_PS_DV(s, z + 2))
+#define FEMU_PS_D4(s, z) (FEMU_PS_D3(s, z) * 10 + FEMU_PS_DV(s, z + 3))
+#define FEMU_PS_D5(s, z) (FEMU_PS_D4(s, z) * 10 + FEMU_PS_DV(s, z + 4))
+#define FEMU_PS_D6(s, z) (FEMU_PS_D5(s, z) * 10 + FEMU_PS_DV(s, z + 5))
+#define FEMU_PS_D7(s, z) (FEMU_PS_D6(s, z) * 10 + FEMU_PS_DV(s, z + 6))
+#define FEMU_PS_D8(s, z) (FEMU_PS_D7(s, z) * 10 + FEMU_PS_DV(s, z + 7))
+#define FEMU_PS_D9(s, z) (FEMU_PS_D8(s, z) * 10 + FEMU_PS_DV(s, z + 8))
+#define FEMU_PS_D10(s, z) (FEMU_PS_D9(s, z) * 10 + FEMU_PS_DV(s, z + 9))
+#define FEMU_PS_DEC(s, z, k) (k == 1 ? FEMU_PS_D1(s, z) : k == 2 ? FEMU_PS_D2(s, z) : k == 3 ? FEMU_PS_D3(s, z) : \
+  k == 4 ? FEMU_PS_D4(s, z) : k == 5 ? FEMU_PS_D5(s, z) : k == 6 ? FEMU_PS_D6(s, z) : k == 7 ? FEMU_PS_D7(s, z) : \
+  k == 8 ? FEMU_PS_D8(s, z) : k == 9 ? FEMU_PS_D9(s, z) : k == 10 ? FEMU_PS_D10(s, z) : 0)
+/* `z` is where the significant digits of `page_size` text start: after the sign and the leading zeros. */
+#define FEMU_PS_I32_FIRST(s) (FEMU_PS_SIGN(s[0]) ? 1 : 0)
+#define FEMU_PS_SIGNIFICANT_AT(s, n, z) (n > 0 && FEMU_PS_I32_FIRST(s) <= z && z <= n && \
+  _forall(size_t j, (FEMU_PS_I32_FIRST(s) <= j && j < z) ==> s[j] == 48) && (z == n || s[z] != 48))
+
+/* The end of the leading zeros at `start`. */
+static inline size_t femu_ps_zeros_end(_array const uint8_t *s, size_t n, size_t start)
+  _requires(start <= n && n <= s._length)
+  _ensures(start <= return && return <= n)
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> s[j] == 48))
+  _ensures(return == n || s[return] != 48)
+{
+  size_t i = start;
+  while (i < n)
+    _invariant(start <= i && i <= n && n <= s._length)
+    _invariant(_forall(size_t j, (start <= j && j < i) ==> s[j] == 48))
+    _decreases(n - i)
+  {
+    if (s[i] != '0') return i;
+    i++;
+  }
+  return i;
+}
 
 /* `page_size` text: an optional sign and decimal digits, as an `i32`. Refused when the shape is wrong or the value
- * does not fit; nine digits or fewer always fit. The value is built by femu_ps_decimal_step. */
+ * does not fit; `*out` is the value, or 0 when refused. Leading zeros do not count towards the ten digits. */
 static inline bool femu_ps_parse_i32(_array const uint8_t *s, size_t n, _out int32_t *out)
   _requires(n <= s._length)
   _ensures(return ==> FEMU_PS_I32_SHAPE(s, n))
-  _ensures((FEMU_PS_I32_SHAPE(s, n) && n - (FEMU_PS_SIGN(s[0]) ? 1 : 0) <= 9) ==> return)
+  _ensures(!return ==> *out == 0)
+  _ensures(_forall(size_t z, FEMU_PS_SIGNIFICANT_AT(s, n, z) ==>
+    (return == (FEMU_PS_I32_SHAPE(s, n) && n - z <= 10 &&
+                FEMU_PS_DEC(s, z, n - z) <= (s[0] == 45 ? 2147483648 : 2147483647)))))
+  _ensures(_forall(size_t z, (return && FEMU_PS_SIGNIFICANT_AT(s, n, z)) ==>
+    (_specint)*out == (s[0] == 45 ? 0 - FEMU_PS_DEC(s, z, n - z) : FEMU_PS_DEC(s, z, n - z))))
 {
   *out = 0;
-  size_t i = 0U;
-  bool negative = false;
-  if (n > 0U && (s[0] == '+' || s[0] == '-')) {
-    negative = s[0] == '-';
-    i = 1U;
-  }
-  size_t first = i;
+  if (n == 0U) return false;
+  bool negative = s[0] == '-';
+  size_t first = (s[0] == '+' || s[0] == '-') ? 1U : 0U;
   if (first == n) return false;
+  size_t z = femu_ps_zeros_end(s, n, first);
+  /* Eleven significant digits or more never fit, whatever else the text holds. */
+  if (n - z > 10U) return false;
   uint64_t v = 0U;
+  size_t i = z;
   while (i < n)
-    _invariant(first <= i && i <= n && n <= s._length && n > 0 && v <= 2147483648ULL)
-    _invariant(first == (FEMU_PS_SIGN(s[0]) ? 1 : 0) && negative == (s[0] == 45))
-    _invariant(i >= 1 ==> _forall(size_t j, (1 <= j && j < i) ==> FEMU_PS_DIGIT(s[j])))
-    _invariant(i >= 1 ==> (FEMU_PS_DIGIT(s[0]) || (FEMU_PS_SIGN(s[0]) && n > 1)))
-    _invariant(FEMU_PS_BELOW_POWER(v, i - first))
-    _invariant(i == first ==> v == 0)
+    _invariant(first <= z && z <= i && i <= n && n <= s._length && n - z <= 10)
+    _invariant(first == FEMU_PS_I32_FIRST(s) && negative == (s[0] == 45) && first < n)
+    _invariant(_forall(size_t j, (first <= j && j < z) ==> s[j] == 48) && (z == n || s[z] != 48))
+    _invariant(_forall(size_t j, (z <= j && j < i) ==> FEMU_PS_DIGIT(s[j])))
+    _invariant(i == z ==> v == 0)
+    _invariant(i > z ==> (_specint)v == FEMU_PS_DEC(s, z, i - z))
     _decreases(n - i)
   {
     if (s[i] < '0' || s[i] > '9') return false;
-    uint64_t next = 0U;
-    if (!femu_ps_decimal_step(v, (uint8_t)(s[i] - '0'), 2147483648ULL, &next)) return false;
-    v = next;
+    v = v * 10U + (uint64_t)(s[i] - '0');
     i++;
   }
+  if (v > 2147483648ULL) return false;
   return femu_ps_signed_i32(negative, v, out);
 }
 
@@ -153,27 +192,10 @@ static inline bool femu_ps_lower_equals(_array const uint8_t *s, size_t n, _arra
   return true;
 }
 
-/* How many of the `n` bytes at `a[from_a..)` and `b[from_b..)` differ, read without a branch on their values. */
-static inline size_t femu_ps_mismatches(_array const uint8_t *a, size_t from_a, _array const uint8_t *b, size_t from_b, size_t n)
-  _requires(from_a <= a._length && n <= a._length - from_a && from_b <= b._length && n <= b._length - from_b)
-  _ensures(return <= n)
-  _ensures((return == 0) == _forall(size_t j, j < n ==> a[from_a + j] == b[from_b + j]))
-{
-  size_t count = 0U;
-  size_t i = 0U;
-  while (i < n)
-    _invariant(i <= n && count <= i)
-    _invariant(from_a <= a._length && n <= a._length - from_a && from_b <= b._length && n <= b._length - from_b)
-    _invariant((count == 0) == _forall(size_t j, j < i ==> a[from_a + j] == b[from_b + j]))
-    _decreases(n - i)
-  {
-    count = count + (size_t)(a[from_a + i] != b[from_b + i]);
-    i++;
-  }
-  return count;
-}
-
-/* A constant-time comparison of a credential with `Bearer <token>`. */
+/* A constant-time comparison of a credential with `Bearer <token>`: once the lengths agree, every byte is read and
+ * the differences are only counted, with no branch on the bytes. Outside the proof an empty `asm` makes the count
+ * opaque after each byte, so the compiler cannot turn the loop into an early exit (the old `diff |=` loop relied on
+ * the compiler not doing so). */
 static inline bool femu_ps_bearer_matches(_array const uint8_t *value, size_t n, _array const uint8_t *token, size_t tn)
   _requires(n <= value._length && tn <= token._length)
   _ensures(return == (n >= 7 && n - 7 == tn && value[0] == 66 && value[1] == 101 && value[2] == 97 && value[3] == 114 &&
@@ -184,8 +206,25 @@ static inline bool femu_ps_bearer_matches(_array const uint8_t *value, size_t n,
   size_t prefix = (size_t)(value[0] != 'B') + (size_t)(value[1] != 'e') + (size_t)(value[2] != 'a') +
                   (size_t)(value[3] != 'r') + (size_t)(value[4] != 'e') + (size_t)(value[5] != 'r') +
                   (size_t)(value[6] != ' ');
-  size_t rest = femu_ps_mismatches(value, 7U, token, 0U, tn);
-  return prefix + rest == 0U;
+  size_t count = prefix;
+  size_t i = 0U;
+  while (i < tn)
+    _invariant(i <= tn && n == tn + 7 && n <= value._length && tn <= token._length && prefix <= 7 && count <= prefix + i)
+    _invariant((prefix == 0) == (value[0] == 66 && value[1] == 101 && value[2] == 97 && value[3] == 114 &&
+                                 value[4] == 101 && value[5] == 114 && value[6] == 32))
+    _invariant((count == 0) == (prefix == 0 && _forall(size_t j, j < i ==> value[7 + j] == token[j])))
+    _decreases(tn - i)
+  {
+#ifndef C2PULSE
+    __asm__ volatile("" : "+r"(count));
+#endif
+    count = count + (size_t)(value[7U + i] != token[i]);
+    i++;
+  }
+#ifndef C2PULSE
+  __asm__ volatile("" : "+r"(count));
+#endif
+  return count == 0U;
 }
 
 #endif

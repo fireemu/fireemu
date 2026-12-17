@@ -35,11 +35,13 @@ static inline size_t femu_toml_atom_end(_array const uint8_t *s, size_t n, size_
   _ensures(_forall(size_t j, (start <= j && j < return) ==> FEMU_TOML_ATOM(s[j])))
   _ensures(return > start ==> FEMU_TOML_ATOM(s[return - 1]))
   _ensures((start < n && FEMU_TOML_ATOM(s[start])) ==> return > start)
+  _ensures(_forall(size_t j, (start < j && j < return) ==> FEMU_TOML_ATOM(s[j - 1])))
 {
   size_t i = start;
   while (i < n)
     _invariant(start <= i && i <= n && n <= s._length)
     _invariant(_forall(size_t j, (start <= j && j < i) ==> FEMU_TOML_ATOM(s[j])))
+    _invariant(_forall(size_t j, (start < j && j < i) ==> FEMU_TOML_ATOM(s[j - 1])))
     _invariant(i > start ==> FEMU_TOML_ATOM(s[i - 1]))
     _decreases(n - i)
   {
@@ -56,11 +58,13 @@ static inline size_t femu_toml_blank_end(_array const uint8_t *s, size_t n, size
   _ensures(return < n ==> !FEMU_TOML_BLANK(s[return]))
   _ensures(_forall(size_t j, (start <= j && j < return) ==> FEMU_TOML_BLANK(s[j])))
   _ensures(return > start ==> FEMU_TOML_BLANK(s[return - 1]))
+  _ensures(_forall(size_t j, (start <= j && j + 1 < return) ==> FEMU_TOML_BLANK(s[j + 1])))
 {
   size_t i = start;
   while (i < n)
     _invariant(start <= i && i <= n && n <= s._length)
     _invariant(_forall(size_t j, (start <= j && j < i) ==> FEMU_TOML_BLANK(s[j])))
+    _invariant(_forall(size_t j, (start <= j && j + 1 < i) ==> FEMU_TOML_BLANK(s[j + 1])))
     _invariant(i > start ==> FEMU_TOML_BLANK(s[i - 1]))
     _decreases(n - i)
   {
@@ -95,12 +99,28 @@ static inline size_t femu_toml_line_end(_array const uint8_t *s, size_t n, size_
   (FEMU_TOML_BLANK((s)[i]) ==> _forall(size_t k, ((i) < k && k < (n) && FEMU_TOML_ATOM_START((s)[k])) ==> \
                                        !_forall(size_t m, ((i) <= m && m < k) ==> FEMU_TOML_BLANK((s)[m])))))
 
-/* One piece of an unquoted scalar at `i`: a `.`, an atom, or blanks with the atom after them; `i` when none. */
+/* A quote inside a scalar only continues an atom; a blank inside a scalar leads, through more blanks, to an atom. */
+#define FEMU_TOML_QUOTE_OK(s, from, j) ((FEMU_TOML_ATOM(s[j]) && !FEMU_TOML_ATOM_START(s[j])) ==> \
+  (j > from && FEMU_TOML_ATOM(s[j - 1])))
+#define FEMU_TOML_BLANK_OK(s, n, j) (FEMU_TOML_BLANK(s[j]) ==> \
+  (j + 1 < n && (FEMU_TOML_BLANK(s[j + 1]) || FEMU_TOML_ATOM_START(s[j + 1]))))
+
+/* One piece of an unquoted scalar at `i`: a `.`, an atom, or blanks with the atom after them; `i` when none. Each
+ * case fixes the result: a quote, another byte that no piece starts with, or blanks with no atom after them give `i`. */
 static inline size_t femu_toml_scalar_step(_array const uint8_t *s, size_t n, size_t i)
   _requires(i <= n && n <= s._length)
   _ensures(i <= return && return <= n)
+  _ensures((i < n && s[i] == 46) ==> return == i + 1)
+  _ensures((i < n && FEMU_TOML_ATOM_START(s[i])) ==>
+           (return > i && (return == n || !FEMU_TOML_ATOM(s[return])) &&
+            _forall(size_t j, (i <= j && j < return) ==> FEMU_TOML_ATOM(s[j]))))
+  _ensures((i < n && FEMU_TOML_BLANK(s[i]) && return > i) ==>
+           (return < n && FEMU_TOML_ATOM_START(s[return]) && _forall(size_t j, (i <= j && j < return) ==> FEMU_TOML_BLANK(s[j]))))
+  _ensures((i < n && s[i] != 46 && !FEMU_TOML_ATOM_START(s[i]) && !FEMU_TOML_BLANK(s[i])) ==> return == i)
   _ensures((return == i && i < n) ==> FEMU_TOML_SCALAR_STOP(s, n, i))
   _ensures(_forall(size_t j, (i <= j && j < return) ==> FEMU_TOML_SCALAR_BYTE(s[j])))
+  _ensures(_forall(size_t j, (i <= j && j < return) ==> FEMU_TOML_QUOTE_OK(s, i, j)))
+  _ensures(_forall(size_t j, (i <= j && j < return) ==> FEMU_TOML_BLANK_OK(s, n, j)))
   _ensures(return > i ==> (!FEMU_TOML_BLANK(s[return - 1]) || (return < n && FEMU_TOML_ATOM_START(s[return]))))
   _ensures((return > i && return < n && FEMU_TOML_ATOM(s[return])) ==> !FEMU_TOML_ATOM(s[return - 1]))
 {
@@ -115,11 +135,14 @@ static inline size_t femu_toml_scalar_step(_array const uint8_t *s, size_t n, si
 }
 
 /* The end of the unquoted scalar at `at` (toml_parser 1.1.5): atoms, `.` tokens, and blanks that another atom
- * follows. It holds only atom bytes, dots and blanks, does not end in a blank, and stops where it cannot go on. */
+ * follows. Inside it a quote only continues an atom and every blank leads to an atom; it does not end in a blank and
+ * stops where no piece starts. These fix the end: an earlier or later end would break one of them. */
 static inline size_t femu_toml_scalar_end(_array const uint8_t *s, size_t n, size_t at)
   _requires(at <= n && n <= s._length)
   _ensures(at <= return && return <= n)
   _ensures(_forall(size_t j, (at <= j && j < return) ==> FEMU_TOML_SCALAR_BYTE(s[j])))
+  _ensures(_forall(size_t j, (at <= j && j < return) ==> FEMU_TOML_QUOTE_OK(s, at, j)))
+  _ensures(_forall(size_t j, (at <= j && j < return) ==> FEMU_TOML_BLANK_OK(s, n, j)))
   _ensures(return > at ==> !FEMU_TOML_BLANK(s[return - 1]))
   _ensures(return < n ==> FEMU_TOML_SCALAR_STOP(s, n, return))
   _ensures((return > at && return < n && FEMU_TOML_ATOM(s[return])) ==> !FEMU_TOML_ATOM(s[return - 1]))
@@ -129,6 +152,8 @@ static inline size_t femu_toml_scalar_end(_array const uint8_t *s, size_t n, siz
   while (next > i)
     _invariant(at <= i && i <= next && next <= n && n <= s._length)
     _invariant(_forall(size_t j, (at <= j && j < next) ==> FEMU_TOML_SCALAR_BYTE(s[j])))
+    _invariant(_forall(size_t j, (at <= j && j < next) ==> FEMU_TOML_QUOTE_OK(s, at, j)))
+    _invariant(_forall(size_t j, (at <= j && j < next) ==> FEMU_TOML_BLANK_OK(s, n, j)))
     _invariant((next == i && i < n) ==> FEMU_TOML_SCALAR_STOP(s, n, i))
     _invariant(next > at ==> (!FEMU_TOML_BLANK(s[next - 1]) || (next < n && FEMU_TOML_ATOM_START(s[next]))))
     _invariant((next > at && next < n && FEMU_TOML_ATOM(s[next])) ==> !FEMU_TOML_ATOM(s[next - 1]))
