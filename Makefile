@@ -1000,6 +1000,7 @@ check-cbmc-sources:
 # New C needs a PAL contract, or a reason in verification/unproved-c.tsv.
 check-proved-c:
 	python3 -B scripts/test-check-proved-c.py -q
+	python3 -B scripts/test-verify-pal.py
 	python3 -B scripts/check-proved-c.py
 
 .PHONY: verify-own-grammars
