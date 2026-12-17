@@ -582,4 +582,81 @@ static inline bool femu_cel_float_tie_candidate(int32_t exp10, uint32_t digit_co
   return k < 0 && -k <= 1074 && last == '2';
 }
 
+/* `lines s i e l` / `cols s i e c`: the zero-based line and column at `e` when position `i` is at line `l`, column `c`.
+ * A newline starts a line; every byte that does not continue a UTF-8 sequence is a column. */
+_include_pulse(CelLineCol,
+  module S = FStar.Seq
+  let starts_col (b: FStar.UInt8.t) = FStar.UInt8.v b < 128 || FStar.UInt8.v b >= 192
+  let rec lines (s: S.seq FStar.UInt8.t) (i e: nat) (l: int) : Tot int (decreases (if i < e then e - i else 0)) =
+    if i >= e || i >= S.length s then l
+    else lines s (i + 1) e (if S.index s i = 10uy then l + 1 else l)
+  let rec cols (s: S.seq FStar.UInt8.t) (i e: nat) (c: int) : Tot int (decreases (if i < e then e - i else 0)) =
+    if i >= e || i >= S.length s then c
+    else cols s (i + 1) e (if S.index s i = 10uy then 0 else (if starts_col (S.index s i) then c + 1 else c))
+)
+
+/* The zero-based line and column at `to` of `s`, counted on from `from` at line `line`, column `col`: the parser asks
+ * for positions in order, so each byte is counted once. */
+static inline void femu_cel_line_col(_array const uint8_t *s, size_t from, size_t to, uint32_t line, uint32_t col,
+                                     _out uint32_t *out_line, _out uint32_t *out_col)
+  _requires(from <= to && to <= s._length)
+  _requires((_specint)line + ((_specint)to - (_specint)from) <= 4294967295 &&
+            (_specint)col + ((_specint)to - (_specint)from) <= 4294967295)
+  _ensures((_specint)*out_line <= (_specint)line + ((_specint)to - (_specint)from) &&
+           (_specint)*out_col <= (_specint)col + ((_specint)to - (_specint)from))
+  _ensures((_Bool)_inline_pulse(UInt32.v $(*out_line) == CelLineCol.lines (reveal val_s) (SizeT.v $(from)) (SizeT.v $(to)) (UInt32.v $(line))))
+  _ensures((_Bool)_inline_pulse(UInt32.v $(*out_col) == CelLineCol.cols (reveal val_s) (SizeT.v $(from)) (SizeT.v $(to)) (UInt32.v $(col))))
+{
+  uint32_t l = line;
+  uint32_t c = col;
+  for (size_t i = from; i < to; i++)
+    _invariant(from <= i && i <= to && to <= s._length)
+    _invariant((_specint)l <= (_specint)line + ((_specint)i - (_specint)from) &&
+               (_specint)c <= (_specint)col + ((_specint)i - (_specint)from))
+    _invariant((_Bool)_inline_pulse(CelLineCol.lines (reveal val_s) (SizeT.v $(from)) (SizeT.v $(to)) (UInt32.v $(line)) ==
+                                    CelLineCol.lines (reveal val_s) (SizeT.v $(i)) (SizeT.v $(to)) (UInt32.v $(l))))
+    _invariant((_Bool)_inline_pulse(CelLineCol.cols (reveal val_s) (SizeT.v $(from)) (SizeT.v $(to)) (UInt32.v $(col)) ==
+                                    CelLineCol.cols (reveal val_s) (SizeT.v $(i)) (SizeT.v $(to)) (UInt32.v $(c))))
+  {
+    if (s[i] == 10U) {
+      l = l + 1U;
+      c = 0U;
+    } else if (s[i] < 0x80U || s[i] >= 0xC0U) {
+      c = c + 1U;
+    }
+  }
+  *out_line = l;
+  *out_col = c;
+}
+
+/* --- The compiled depth of one AST node, given its children's (the walk over the tree stays in femu_cel.c) --- */
+
+#define FEMU_CEL_SAT32(x) ((x) > 4294967295 ? 4294967295 : (x))
+/* Leaves (kinds 0..5) take one level; member, index and slice (6..8) none of their own; a call (9) the deeper of
+ * its callee and one more than its arguments; the rest one more than their deepest child. Then the parentheses. */
+#define FEMU_CEL_NODE_OWN(kind, children, callee) \
+  ((kind) <= 5 ? 1 : ((kind) <= 8 ? (_specint)(children) : \
+   ((kind) == 9 ? ((_specint)(callee) > FEMU_CEL_SAT32(1 + (_specint)(children)) ? (_specint)(callee) : FEMU_CEL_SAT32(1 + (_specint)(children))) : \
+    FEMU_CEL_SAT32(1 + (_specint)(children)))))
+
+/* The depth of a node of `kind` whose deepest child (the arguments, for a call) is `children` deep, whose callee is
+ * `callee` deep, inside `parens` parentheses; saturating at 2^32 - 1. */
+static inline uint32_t femu_cel_node_depth(uint32_t kind, uint32_t children, uint32_t callee, uint32_t parens)
+  _ensures(return == FEMU_CEL_SAT32(FEMU_CEL_NODE_OWN(kind, children, callee) + (_specint)parens))
+{
+  uint32_t more = children == 4294967295U ? children : children + 1U;
+  uint32_t own = more;
+  if (kind <= 5U) own = 1U;
+  else if (kind <= 8U) own = children;
+  else if (kind == 9U) own = callee > more ? callee : more;
+  return own > 4294967295U - parens ? 4294967295U : own + parens;
+}
+
+/* The deeper of two depths. */
+static inline uint32_t femu_cel_deeper(uint32_t a, uint32_t b)
+  _ensures(return == (a > b ? a : b))
+{
+  return a > b ? a : b;
+}
+
 #endif

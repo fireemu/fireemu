@@ -157,4 +157,78 @@ static inline bool femu_ps_status_code(_array const uint8_t *rest, size_t n, _ou
   return true;
 }
 
+/* --- Reading a reply that grows: where the next terminator is, and what one step of the reader decides --- */
+
+/* A CR LF at `i` of `p[0..n)`; a blank line (CR LF CR LF) at `i` when `blank`. */
+#define FEMU_PS_CRLF_AT(p, n, i) (i + 2 <= n && p[i] == 13 && p[i + 1] == 10)
+#define FEMU_PS_TERM_AT(p, n, i, blank) (FEMU_PS_CRLF_AT(p, n, i) && (!(blank) || (i + 4 <= n && p[i + 2] == 13 && p[i + 3] == 10)))
+
+/* Whether the terminator (CR LF, or CR LF CR LF when `blank`) starts at `i`. */
+static inline bool femu_ps_term_at(_array const uint8_t *p, size_t n, size_t i, bool blank)
+  _requires(i <= n && n <= p._length)
+  _ensures(return == FEMU_PS_TERM_AT(p, n, i, blank))
+{
+  if (n - i < 2U || p[i] != 13U || p[i + 1U] != 10U) return false;
+  if (!blank) return true;
+  return n - i >= 4U && p[i + 2U] == 13U && p[i + 3U] == 10U;
+}
+
+/* The first position from `from` where the terminator starts, `n` when there is none. */
+static inline size_t femu_ps_find_term(_array const uint8_t *p, size_t n, size_t from, bool blank)
+  _requires(from <= n && n <= p._length)
+  _ensures(from <= return && return <= n)
+  _ensures(return < n ==> FEMU_PS_TERM_AT(p, n, return, blank))
+  _ensures(_forall(size_t j, from <= j && j < return ==> !FEMU_PS_TERM_AT(p, n, j, blank)))
+{
+  for (size_t i = from; i < n; i++)
+    _invariant(from <= i && i <= n && n <= p._length)
+    _invariant(_forall(size_t j, from <= j && j < i ==> !FEMU_PS_TERM_AT(p, n, j, blank)))
+  {
+    if (femu_ps_term_at(p, n, i, blank)) return i;
+  }
+  return n;
+}
+
+/* Where the next search for a terminator of `width` bytes may start when `p[from..len)` holds none: only a match
+ * that ends in bytes not yet received can be new. */
+static inline size_t femu_ps_rescan_from(size_t from, size_t len, size_t width)
+  _requires(from <= len && 1 <= width)
+  _ensures(return == (len - from >= width ? len - (width - 1) : from))
+  _ensures(from <= return && return <= len)
+{
+  return len - from >= width ? len - (width - 1U) : from;
+}
+
+/* After a 1xx response that ended at `at` of the `len` bytes received: 0 wait for more, 1 done (102 and the stream
+ * closed there), 2 failed (closed after another 1xx), 3 read the next response's headers. */
+static inline uint32_t femu_ps_after_informational(size_t at, size_t len, bool eof, uint16_t code)
+  _ensures(return == (at != len ? 3 : (!eof ? 0 : (code == 102 ? 1 : 2))))
+{
+  if (at != len) return 3U;
+  if (!eof) return 0U;
+  return code == 102U ? 1U : 2U;
+}
+
+/* A body of `length` bytes from `at` of the `len` received: 1 done, 0 wait for more, 2 failed (closed short). */
+static inline uint32_t femu_ps_length_step(size_t at, size_t len, uint64_t length, bool eof)
+  _requires(at <= len)
+  _ensures(return == ((_specint)len - (_specint)at >= (_specint)length ? 1 : (eof ? 2 : 0)))
+{
+  if ((uint64_t)(len - at) >= length) return 1U;
+  return eof ? 2U : 0U;
+}
+
+/* A chunk of `size` bytes and its CR LF from `at` of `p[0..len)`: 0 wait for more, 1 failed (closed short), 2 failed
+ * (no CR LF after the data), 3 read: the next chunk starts at `at + size + 2`. */
+static inline uint32_t femu_ps_chunk_step(_array const uint8_t *p, size_t len, size_t at, uint64_t size, bool eof)
+  _requires(at <= len && len <= p._length && size <= 18446744073709551613ULL)
+  _ensures(return == ((_specint)len - (_specint)at < (_specint)size + 2 ? (eof ? 1 : 0) :
+                      (FEMU_PS_CRLF_AT(p, len, at + size) ? 3 : 2)))
+{
+  if ((uint64_t)(len - at) < size + 2U) return eof ? 1U : 0U;
+  size_t end = at + (size_t)size;
+  if (p[end] != 13U || p[end + 1U] != 10U) return 2U;
+  return 3U;
+}
+
 #endif

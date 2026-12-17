@@ -27,6 +27,7 @@
 #include "femu_storage_optional_text.h"
 #include "femu_storage_list_cursor.h"
 #include "femu_storage_form.h"
+#include "femu_storage_scan.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -170,33 +171,10 @@ static st_path_kind_t classify_storage_path(femu_slice_t path_raw,
   return ST_PATH_NONE;
 }
 
-static bool valid_bucket_name(femu_slice_t bucket) {
-  if (bucket.len == 0U || bucket.len > 222U) return false;
-  for (size_t i = 0U; i < bucket.len; i++) {
-    uint8_t c = bucket.ptr[i];
-    if (c == '/' || c <= 0x20U || c == 0x7FU) return false;
-  }
-  return true;
-}
-
+/* Valid UTF-8 is checked only for a name of an allowed length, as before the checks moved to femu_storage_scan.h. */
 static bool valid_object_name(femu_slice_t obj) {
   if (obj.len == 0U || obj.len > 1024U) return false;
-  if (obj.ptr[0] == '/' || obj.ptr[obj.len - 1U] == '/') return false;
-  if (!femu_utf8_validate(obj.ptr, obj.len)) return false;
-  for (size_t i = 0U; i < obj.len; i++) {
-    uint8_t c = obj.ptr[i];
-    if (c < 0x20U || c == 0x7FU) return false;
-    if (c == '/' && i + 1U < obj.len && obj.ptr[i + 1U] == '/') return false;
-  }
-  return true;
-}
-
-static bool valid_header_meta_value(femu_slice_t v) {
-  for (size_t i = 0U; i < v.len; i++) {
-    uint8_t c = v.ptr[i];
-    if ((c < 0x20U && c != '\t') || c == 0x7FU) return false;
-  }
-  return true;
+  return femu_storage_object_name_ok(obj.ptr, obj.len, femu_utf8_validate(obj.ptr, obj.len));
 }
 
 /* A metadata string from a JSON body: the reference's `header_safe` refuses any char::is_control, so a tab and the
@@ -206,23 +184,13 @@ static bool valid_json_meta_value(femu_slice_t v) {
 }
 
 static femu_slice_t trim_ascii_ws(femu_slice_t s) {
-  size_t a = 0U, b = s.len;
-  while (a < b && (s.ptr[a] == ' ' || s.ptr[a] == '\t')) a++;
-  while (b > a && (s.ptr[b - 1U] == ' ' || s.ptr[b - 1U] == '\t')) b--;
+  size_t a = femu_svc_blank_end(s.ptr, 0U, s.len);
+  size_t b = femu_svc_blank_start(s.ptr, a, s.len);
   return femu_slice_from_bytes(s.ptr + a, b - a);
 }
 
 static bool ascii_ieq_cstr(femu_slice_t s, const char *lit) {
-  size_t n = strlen(lit);
-  if (s.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t a = s.ptr[i];
-    uint8_t b = (uint8_t)lit[i];
-    if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32U);
-    if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + 32U);
-    if (a != b) return false;
-  }
-  return true;
+  return femu_svc_ieq(s.ptr, s.len, (const uint8_t *)lit, strlen(lit));
 }
 
 static bool ascii_istarts_with(femu_slice_t s, const char *pfx) {
@@ -886,7 +854,7 @@ static bool parse_incoming_meta_json(const femu_json_val_t *jin,
                                      femu_slice_t *out_name_from_json) {
   if (out_name_from_json != NULL) *out_name_from_json = femu_slice_from_cstr("");
   io_meta->content_type = fallback_ct.len > 0U ? fallback_ct : femu_slice_from_cstr("application/octet-stream");
-  if (!valid_header_meta_value(io_meta->content_type)) return false;
+  if (!femu_storage_header_safe(io_meta->content_type.ptr, io_meta->content_type.len)) return false;
   if (jin == NULL) return true;
   if (jin->kind != FEMU_JSON_OBJECT) return false;
 
@@ -1858,59 +1826,10 @@ static bool parse_gcs_content_range(femu_slice_t cr,
                                     uint64_t *out_end,
                                     bool *out_has_total,
                                     uint64_t *out_total) {
-  *out_is_probe = false;
-  *out_is_star_zero = false;
-  *out_start = 0ULL;
-  *out_end = 0ULL;
-  *out_has_total = false;
-  *out_total = 0ULL;
-
-  cr = trim_ascii_ws(cr);
-  if (cr.len < 7U || !ascii_istarts_with(cr, "bytes ")) return false;
-  femu_slice_t rest = trim_ascii_ws(femu_slice_from_bytes(cr.ptr + 6U, cr.len - 6U));
-  size_t sl = 0U;
-  while (sl < rest.len && rest.ptr[sl] != '/') sl++;
-  if (sl == 0U || sl + 1U >= rest.len) return false;
-  femu_slice_t lhs = femu_slice_from_bytes(rest.ptr, sl);
-  femu_slice_t rhs = femu_slice_from_bytes(rest.ptr + sl + 1U, rest.len - sl - 1U);
-
-  if (!femu_slice_eq(rhs, femu_slice_from_cstr("*"))) {
-    if (!femu_svc_parse_u64_strict(rhs, out_total)) return false;
-    *out_has_total = true;
-  }
-  if (femu_slice_eq(lhs, femu_slice_from_cstr("*"))) {
-    if (*out_has_total && *out_total == 0ULL) {
-      *out_is_star_zero = true;
-    } else {
-      *out_is_probe = true;
-    }
-    return true;
-  }
-  size_t dash = 0U;
-  while (dash < lhs.len && lhs.ptr[dash] != '-') dash++;
-  if (dash == 0U || dash + 1U >= lhs.len) return false;
-  return femu_svc_parse_u64_strict(femu_slice_from_bytes(lhs.ptr, dash), out_start) &&
-         femu_svc_parse_u64_strict(femu_slice_from_bytes(lhs.ptr + dash + 1U, lhs.len - dash - 1U), out_end);
-}
-
-/* `bytes START-*`/`*` or `bytes START-*`/`TOTAL`: a span with no stated end, which carries the rest of the object. */
-static bool parse_gcs_open_ended_range(femu_slice_t cr, uint64_t *out_start, bool *out_has_total,
-                                       uint64_t *out_total) {
-  cr = trim_ascii_ws(cr);
-  if (cr.len < 7U || memcmp(cr.ptr, "bytes ", 6U) != 0) return false;
-  const uint8_t *p = cr.ptr + 6U;
-  size_t n = cr.len - 6U, slash = 0U;
-  while (slash < n && p[slash] != '/') slash++;
-  if (slash < 3U || slash + 1U >= n || p[slash - 1U] != '*' || p[slash - 2U] != '-') return false;
-  uint64_t start = 0ULL, total = 0ULL;
-  if (!femu_svc_parse_u64_strict(trim_ascii_ws(femu_slice_from_bytes(p, slash - 2U)), &start)) return false;
-  femu_slice_t rhs = femu_slice_from_bytes(p + slash + 1U, n - slash - 1U);
-  bool has_total = !femu_slice_eq(rhs, femu_slice_from_cstr("*"));
-  if (has_total && !femu_svc_parse_u64_strict(trim_ascii_ws(rhs), &total)) return false;
-  *out_start = start;
-  *out_has_total = has_total;
-  *out_total = total;
-  return true;
+  uint32_t kind = femu_storage_content_range(cr.ptr, cr.len, out_start, out_end, out_has_total, out_total);
+  *out_is_probe = kind == 1U;
+  *out_is_star_zero = kind == 2U;
+  return kind != 0U;
 }
 
 static bool token_matches_comma_list(femu_slice_t csv, femu_slice_t tok) {
@@ -1992,7 +1911,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     return femu_services_reply_svc_err(
         FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
   }
-  if (!valid_bucket_name(bucket)) {
+  if (!femu_storage_bucket_name_ok(bucket.ptr, bucket.len)) {
     return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
                              "Invalid bucket name", out_status, out_reason, out_content_type, out_body);
   }
@@ -2120,7 +2039,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       if (h_ct.len > 0U) {
-        if (!valid_header_meta_value(h_ct) || h_ct.len >= sizeof(((femu_storage_upload_t *)0)->content_type)) {
+        if (!femu_storage_header_safe(h_ct.ptr, h_ct.len) || h_ct.len >= sizeof(((femu_storage_upload_t *)0)->content_type)) {
           return reply_storage_err(false, arena, 400U, "Bad Request", "invalid",
                                    "Invalid X-Goog-Upload-Header-Content-Type",
                                    out_status, out_reason, out_content_type, out_body);
@@ -2864,7 +2783,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     } else {
       ct = trim_ascii_ws(ct);
     }
-    if (!valid_header_meta_value(ct)) {
+    if (!femu_storage_header_safe(ct.ptr, ct.len)) {
       return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
                                "Invalid Content-Type",
                                out_status, out_reason, out_content_type, out_body);
@@ -3498,47 +3417,25 @@ static bool se_fb_denied(se_ctx_t *c, femu_cel_method_t method) {
 /* Mirrors the reference's `ObjectName::try_new`, and additionally refuses every C0 control
  * character, DEL and malformed UTF-8 (the reference refuses CR, LF and NUL only). */
 static const char *se_object_name_violation(femu_slice_t name) {
-  if (name.len == 0U) return "name is empty";
-  if (name.len > SE_MAX_OBJECT_NAME_BYTES) return "name is too long";
-  if (!femu_utf8_validate(name.ptr, name.len)) return "name contains a control character";
-  for (size_t i = 0U; i < name.len; i++) {
-    uint8_t ch = name.ptr[i];
-    if (ch < 0x20U || ch == 0x7FU) return "name contains a control character";
-  }
-  if (femu_slice_eq(name, femu_slice_from_cstr(".")) || femu_slice_eq(name, femu_slice_from_cstr(".."))) {
-    return "name is '.' or '..'";
-  }
   static const char k_reserved[] = ".well-known/acme-challenge/";
-  if (name.len >= sizeof(k_reserved) - 1U && memcmp(name.ptr, k_reserved, sizeof(k_reserved) - 1U) == 0) {
-    return "name uses the reserved .well-known/acme-challenge/ prefix";
+  bool utf8 = name.len == 0U || name.len > SE_MAX_OBJECT_NAME_BYTES || femu_utf8_validate(name.ptr, name.len);
+  switch (femu_storage_object_name_violation(name.ptr, name.len, utf8, (const uint8_t *)k_reserved,
+                                             sizeof(k_reserved) - 1U)) {
+    case 1U: return "name is empty";
+    case 2U: return "name is too long";
+    case 3U: return "name contains a control character";
+    case 4U: return "name is '.' or '..'";
+    case 5U: return "name uses the reserved .well-known/acme-challenge/ prefix";
+    default: return NULL;
   }
-  return NULL;
 }
 
 static bool se_has_empty_path_segment(femu_slice_t path) {
-  if (path.len == 0U) return false;
-  if (path.ptr[0] == '/' || path.ptr[path.len - 1U] == '/') return true;
-  for (size_t i = 0U; i + 1U < path.len; i++) {
-    if (path.ptr[i] == '/' && path.ptr[i + 1U] == '/') return true;
-  }
-  return false;
-}
-
-/* A name no stored object can have, so a read of it is answered as an absent object. */
-static bool se_is_unreadable_name(femu_slice_t name) {
-  if (name.len > SE_MAX_OBJECT_NAME_BYTES) return true;
-  for (size_t i = 0U; i < name.len; i++) {
-    if (name.ptr[i] == '\n') return true;
-  }
-  return false;
+  return femu_storage_empty_segment(path.ptr, path.len);
 }
 
 static bool se_header_safe(femu_slice_t v) {
-  for (size_t i = 0U; i < v.len; i++) {
-    uint8_t ch = v.ptr[i];
-    if ((ch < 0x20U && ch != '\t') || ch == 0x7FU) return false;
-  }
-  return true;
+  return femu_storage_header_safe(v.ptr, v.len);
 }
 
 /* `HeaderValue::to_str`: visible ASCII and tab only. A value that is not text is left out, as the reference does. */
@@ -3793,12 +3690,7 @@ static bool se_csv_contains(femu_slice_t csv, femu_slice_t tok, bool constant_ti
 }
 
 static size_t se_csv_count(femu_slice_t csv) {
-  if (csv.len == 0U) return 0U;
-  size_t n = 1U;
-  for (size_t i = 0U; i < csv.len; i++) {
-    if (csv.ptr[i] == ',') n++;
-  }
-  return n;
+  return (size_t)femu_storage_csv_count(csv.ptr, csv.len);
 }
 
 /* Moves the reserved download-token key out of the custom metadata into the token list: empty and
@@ -5027,8 +4919,10 @@ static bool se_strict_bearer_refused(se_ctx_t *c, bool owner_credential, bool ha
 
 /* Rust's `usize::from_str` on a 64-bit target: an optional `+`, then at least one decimal digit, within range. */
 static bool se_parse_usize(femu_slice_t s, uint64_t *out) {
-  if (s.len > 1U && s.ptr[0] == '+') s = femu_slice_from_bytes(s.ptr + 1U, s.len - 1U);
-  return femu_svc_parse_u64_strict(s, out);
+  uint64_t value = 0ULL;
+  if (!femu_storage_plus_decimal(s.ptr, 0U, s.len, UINT64_MAX, &value)) return false;
+  *out = value;
+  return true;
 }
 
 enum { SE_SURFACE_NONE = 0, SE_SURFACE_FIREBASE, SE_SURFACE_JSON, SE_SURFACE_XML };
@@ -5539,33 +5433,13 @@ static void se_object_headers(se_ctx_t *c, const se_obj_meta_t *m) {
 typedef enum { SE_RANGE_NONE, SE_RANGE_OK, SE_RANGE_UNSATISFIABLE, SE_RANGE_EMPTY_SUFFIX } se_range_kind_t;
 
 static se_range_kind_t se_parse_range(femu_slice_t hdr, uint64_t len, uint64_t *out_start, uint64_t *out_end) {
-  hdr = trim_ascii_ws(hdr);
-  if (hdr.len < 6U || memcmp(hdr.ptr, "bytes=", 6U) != 0) return SE_RANGE_NONE;
-  femu_slice_t spec = femu_slice_from_bytes(hdr.ptr + 6U, hdr.len - 6U);
-  size_t dash = 0U;
-  for (size_t i = 0U; i < spec.len; i++) {
-    if (spec.ptr[i] == ',') return SE_RANGE_NONE;
+  uint64_t start = 0ULL, end = 0ULL;
+  se_range_kind_t kind = (se_range_kind_t)femu_storage_range(hdr.ptr, hdr.len, len, &start, &end);
+  if (kind == SE_RANGE_OK) {
+    *out_start = start;
+    *out_end = end;
   }
-  while (dash < spec.len && spec.ptr[dash] != '-') dash++;
-  if (dash >= spec.len) return SE_RANGE_NONE;
-  femu_slice_t lo = trim_ascii_ws(femu_slice_from_bytes(spec.ptr, dash));
-  femu_slice_t hi = trim_ascii_ws(femu_slice_from_bytes(spec.ptr + dash + 1U, spec.len - dash - 1U));
-  uint64_t a = 0ULL, b = 0ULL;
-  if (lo.len == 0U) {
-    if (!femu_svc_parse_u64_strict(hi, &b)) return SE_RANGE_NONE;
-    if (b == 0ULL) return SE_RANGE_UNSATISFIABLE;
-    if (len == 0U) return SE_RANGE_EMPTY_SUFFIX;
-    *out_start = b >= len ? 0ULL : len - b;
-    *out_end = len - 1ULL;
-    return SE_RANGE_OK;
-  }
-  if (!femu_svc_parse_u64_strict(lo, &a)) return SE_RANGE_NONE;
-  if (hi.len > 0U && (!femu_svc_parse_u64_strict(hi, &b) || b < a)) return SE_RANGE_NONE;
-  if (a >= len) return SE_RANGE_UNSATISFIABLE;
-  if (hi.len == 0U) b = len - 1ULL;
-  *out_start = a;
-  *out_end = b >= len ? len - 1ULL : b;
-  return SE_RANGE_OK;
+  return kind;
 }
 
 /* Which dialect's production answer a media read takes under strict (`RangeStyle`); `EMULATOR` keeps the official
@@ -6343,7 +6217,7 @@ static bool se_mint_token(se_ctx_t *c, se_obj_meta_t *m) {
 }
 
 static bool se_fb_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
-  if (se_is_unreadable_name(name)) return se_fb_object_not_found(c);
+  if (femu_storage_unreadable_name(name.ptr, name.len)) return se_fb_object_not_found(c);
   if (se_has_empty_path_segment(name)) return se_fb_empty_path_segment(c);
   se_obj_meta_t m;
   bool found = false;
@@ -7036,21 +6910,9 @@ typedef enum { SE_PRE_OK, SE_PRE_NOT_MODIFIED, SE_PRE_FAILED } se_pre_outcome_t;
 
 /* Rust's `i64::from_str`: an optional sign, then decimal digits, within range. */
 static bool se_parse_i64(femu_slice_t s, int64_t *out) {
-  size_t i = 0U;
-  bool neg = false;
-  if (s.len > 0U && (s.ptr[0] == '+' || s.ptr[0] == '-')) {
-    neg = s.ptr[0] == '-';
-    i = 1U;
-  }
-  if (i >= s.len) return false;
-  uint64_t limit = neg ? (uint64_t)INT64_MAX + 1ULL : (uint64_t)INT64_MAX, v = 0ULL;
-  for (; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    uint64_t d = (uint64_t)(s.ptr[i] - '0');
-    if (v > (limit - d) / 10ULL) return false;
-    v = v * 10ULL + d;
-  }
-  *out = neg ? (v == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)v) : (int64_t)v;
+  int64_t value = 0;
+  if (!femu_svc_decimal_i64(s.ptr, 0U, s.len, &value)) return false;
+  *out = value;
   return true;
 }
 
@@ -7633,7 +7495,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   uint64_t gen = 0ULL;
   se_pre_t pre;
   bool get = se_is(method, "GET"), del = se_is(method, "DELETE"), patch = se_is(method, "PATCH");
-  if (get && se_is_unreadable_name(name)) return se_gcs_no_such_object(c, bucket, name, media);
+  if (get && femu_storage_unreadable_name(name.ptr, name.len)) return se_gcs_no_such_object(c, bucket, name, media);
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
   const femu_json_val_t *doc = NULL;
   if (!get && !del && !se_gcs_object_document(c, patch, &doc)) return true;
@@ -8203,7 +8065,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   bool probe = false, star_zero = false, has_total = false;
   uint64_t start = 0ULL, end = 0ULL, total = 0ULL;
   /* `bytes START-*`/`*` is how `@google-cloud/storage` streams an object of unknown length in one request. */
-  bool open_ended = has_range && parse_gcs_open_ended_range(range, &start, &has_total, &total);
+  bool open_ended = has_range && femu_storage_open_range(range.ptr, range.len, &start, &has_total, &total);
   femu_slice_t trimmed = trim_ascii_ws(range);
   if (has_range && !open_ended &&
       (trimmed.len < 6U || memcmp(trimmed.ptr, "bytes ", 6U) != 0 ||
@@ -8737,18 +8599,11 @@ static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
 
 /* Rust's `u64::from_str` on a trimmed text. */
 static bool se_parse_u64_trimmed(femu_slice_t s, uint64_t *out) {
-  s = trim_ascii_ws(s);
-  size_t i = 0U;
-  if (i < s.len && s.ptr[i] == '+') i++;
-  if (i == s.len) return false;
-  uint64_t v = 0ULL;
-  for (; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    uint64_t d = (uint64_t)(s.ptr[i] - '0');
-    if (v > (UINT64_MAX - d) / 10ULL) return false;
-    v = v * 10ULL + d;
-  }
-  *out = v;
+  size_t first = femu_svc_blank_end(s.ptr, 0U, s.len);
+  size_t last = femu_svc_blank_start(s.ptr, first, s.len);
+  uint64_t value = 0ULL;
+  if (!femu_storage_plus_decimal(s.ptr, first, last, UINT64_MAX, &value)) return false;
+  *out = value;
   return true;
 }
 

@@ -51,6 +51,14 @@ run_kernel() {
     mod_cache="$FEMU_SCRATCH/checked_$label"
   fi
   mkdir -p "$mod_cache"
+  # F* checks only the modules named on its command line and loads their dependencies unchecked. The plan
+  # (`check-pal-diagnostics.py --plan`) lists every generated module the kernels depend on, in F*'s order, apart from
+  # callees' interfaces that another registered kernel proves; they are checked here first.
+  while IFS= read -r module; do
+    # shellcheck disable=SC2086
+    "$fstar" $FSTAR_FLAGS --include "$pal_root/pulse" --include "$out" \
+      --cache_checked_modules --cache_dir "$mod_cache" "$out/$module"
+  done < "$out/.dependencies"
   for fn in "$@"; do
     verified=0
     for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
@@ -93,16 +101,34 @@ verify_kernel() {
     cp proof/fstar/Utf16.fst "$out/"
     "$fstar" --report_assumes error "$out/Utf16.fst"
   fi
-  digest=$(
-    {
-      printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$*"
-      for fst in "$out"/*.fst; do
-        basename "$fst"
-        cat "$fst"
-      done
-    } | femu_sha256_stdin
-  )
-  femu_schedule "$label" "$digest" run_kernel "$label" "$@"
+  printf '%s\t%s\t%s\n' "$label" "$src" "$*" >> "$FEMU_SCRATCH/kernels.tsv"
+}
+
+# schedule_kernels: once every kernel is translated, plan what each may depend on (it needs all the translations, to
+# find the kernel that proves a callee's contract), then schedule one job per translation unit. The cache key is the
+# generated Pulse modules with the plan: what is checked first and which kernels vouch for the callees, so removing
+# or changing a callee's registration reruns its callers.
+schedule_kernels() {
+  dependency_cache="$FEMU_CACHE_DIR/dependencies"
+  if [ "$FEMU_NO_CACHE" = "1" ]; then
+    dependency_cache="$FEMU_SCRATCH/dependencies"
+  fi
+  python3 -I scripts/check-pal-diagnostics.py --plan "$FEMU_SCRATCH" "$fstar" "$pal_root/pulse" "$dependency_cache" "$FEMU_JOBS"
+  while IFS="$(printf '\t')" read -r label src fns; do
+    out="$FEMU_SCRATCH/$label"
+    digest=$(
+      {
+        printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nsrc=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$src" "$fns"
+        for fst in "$out"/*.fst "$out"/*.fsti "$out/.dependencies" "$out/.trust"; do
+          [ -f "$fst" ] || continue
+          basename "$fst"
+          cat "$fst"
+        done
+      } | femu_sha256_stdin
+    )
+    # shellcheck disable=SC2086
+    femu_schedule "$label" "$digest" run_kernel "$label" $fns
+  done < "$FEMU_SCRATCH/kernels.tsv"
 }
 
 FEMU_SUMMARY_RE='^pal-summary:'
@@ -462,7 +488,7 @@ verify_kernel "femu_rtdb_rest_scan" "native/rtdb/femu_rtdb_rest_scan.h" femu_rtd
 verify_kernel "femu_ps_rest_scan" "native/pubsub/femu_ps_rest_scan.h" femu_ps_hex_value femu_ps_percent_escape_at femu_ps_percent_byte femu_ps_byte_end femu_ps_decimal_step femu_ps_signed_i32 femu_ps_zeros_end femu_ps_parse_i32 femu_ps_lower_equals femu_ps_bearer_matches
 verify_kernel "femu_ps_registry_scan" "native/pubsub/femu_ps_registry_scan.h" femu_ps_projects_prefix femu_ps_snapshots_separator femu_ps_whole_seconds
 verify_kernel "femu_ps_pb_wire_key" "native/pubsub/femu_ps_pb_wire.c" key_len
-verify_kernel "femu_cel_lex" "native/cel/femu_cel_lex.h" femu_cel_hex_val femu_cel_hex_step femu_cel_escape_width femu_cel_simple_escape femu_cel_ident_end femu_cel_digit_after femu_cel_number_end femu_cel_int_step femu_cel_line_end femu_cel_block_end femu_cel_punct_len femu_cel_lone_unit_at femu_cel_lone_unit_value femu_cel_utf8_put femu_cel_surrogate_pair femu_cel_ends_with_high_unit femu_cel_lower femu_cel_method_mask femu_cel_digits_end femu_cel_word_tail
+verify_kernel "femu_cel_lex" "native/cel/femu_cel_lex.h" femu_cel_hex_val femu_cel_string_stop femu_cel_hex_step femu_cel_escape_width femu_cel_simple_escape femu_cel_ident_end femu_cel_digit_after femu_cel_number_end femu_cel_int_step femu_cel_line_end femu_cel_block_end femu_cel_punct_len femu_cel_lone_unit_at femu_cel_lone_unit_value femu_cel_utf8_put femu_cel_surrogate_pair femu_cel_ends_with_high_unit femu_cel_lower femu_cel_method_mask femu_cel_digits_end femu_cel_word_tail
 verify_kernel "femu_toml_lex" "native/toml/femu_toml_lex.h" femu_toml_atom_char femu_toml_atom_start femu_toml_atom_end femu_toml_blank_end femu_toml_line_end femu_toml_scalar_step femu_toml_scalar_end femu_toml_space_at femu_toml_scalar_is_datetime femu_toml_dt_number
 verify_kernel "femu_config_scan" "native/io/femu_config_scan.h" femu_config_text_alpha femu_config_limit_id femu_config_override_id femu_config_https_url femu_config_ends_with_toml femu_config_first femu_config_iam_at femu_config_appspot_at femu_config_service_account femu_config_digits femu_config_duration_shape femu_config_utf8_value
 # lane prove-firestore: Firestore ids, field paths, value and request limits
@@ -477,25 +503,34 @@ verify_kernel "femu_fs_partition_token" "native/services/femu_fs_partition_token
 verify_kernel "femu_ps_pb_wire_values" "native/pubsub/femu_ps_pb_wire.c" pb_le64 pb_le64_put pb_varint_scalar pb_scalar_is_default pb_slot_room pb_fixed_len pb_key_value pb_spare pb_order pb_common_len
 verify_kernel "femu_ps_rest_text" "native/pubsub/femu_ps_rest_text.h" femu_ps_starts_with femu_ps_fraction_nanos
 verify_kernel "femu_toml_value" "native/toml/femu_toml_value.h" femu_toml_magnitude femu_toml_signed femu_toml_radix femu_toml_decimal_end femu_toml_float_mark femu_toml_bad_digit femu_toml_bad_separator femu_toml_digit_group femu_toml_simple_escape femu_toml_unicode_digits femu_toml_scalar_value femu_toml_utf8_put femu_toml_next_column femu_toml_line_col
-verify_kernel "femu_cel_text" "native/cel/femu_cel_text.h" femu_cel_trivia_at femu_cel_block_resume femu_cel_decimal_value femu_cel_hex_digits femu_cel_lone_unit_find femu_cel_split_pair_at femu_cel_split_pair_find femu_cel_cut_unit femu_cel_day_split femu_cel_document_path_count femu_cel_kleene4_of femu_cel_joins_high
-verify_kernel "femu_ps_clock_readings" "native/pubsub/femu_ps_clock.c" femu_ps_times femu_ps_times_logical femu_ps_times_at femu_ps_stamp_now femu_ps_stamp_after femu_ps_stamp_due femu_ps_stamp_on femu_ps_stamp_eq femu_ps_retry_backoff femu_ps_delivery_clock_init femu_ps_delivery_clock_observe femu_ps_delivery_clock_offset femu_ps_delivery_clock_times
-verify_kernel "femu_ps_delivery_config" "native/pubsub/femu_ps_delivery.c" duration_nanos is_push femu_ps_sub_lease_clock femu_ps_sub_redelivery_backoff retention_applies femu_ps_broker_init femu_ps_broker_reset
+verify_kernel "femu_cel_text" "native/cel/femu_cel_text.h" femu_cel_trivia_at femu_cel_line_col femu_cel_node_depth femu_cel_deeper femu_cel_block_resume femu_cel_decimal_value femu_cel_hex_digits femu_cel_lone_unit_find femu_cel_split_pair_at femu_cel_split_pair_find femu_cel_cut_unit femu_cel_day_split femu_cel_document_path_count femu_cel_kleene4_of femu_cel_joins_high
+verify_kernel "femu_ps_clock_readings" "native/pubsub/femu_ps_clock.c" femu_ps_time_add femu_ps_backoff_double femu_ps_backoff_steps femu_ps_times femu_ps_times_logical femu_ps_times_at femu_ps_stamp_now femu_ps_stamp_after femu_ps_stamp_due femu_ps_stamp_on femu_ps_stamp_eq femu_ps_retry_backoff femu_ps_delivery_clock_init femu_ps_delivery_clock_observe femu_ps_delivery_clock_offset femu_ps_delivery_clock_times
+verify_kernel "femu_ps_delivery_config" "native/pubsub/femu_ps_delivery.c" duration_nanos femu_ps_lease_clock_of femu_ps_redelivery_backoff_of femu_ps_retention_window femu_ps_ack_stream_seed
 verify_kernel "femu_ps_push_backoff" "native/pubsub/femu_ps_push.c" femu_ps_push_is_ack femu_ps_push_backoff_nanos
-verify_kernel "femu_ps_registry_durations" "native/pubsub/femu_ps_registry.c" femu_ps_duration_parts femu_ps_fraction_digits seconds_of duration_cmp is_push femu_ps_subscription_resolved_retention
+verify_kernel "femu_ps_registry_durations" "native/pubsub/femu_ps_registry.c" femu_ps_duration_parts femu_ps_fraction_digits seconds_of duration_cmp femu_ps_resolved_retention_of
 verify_kernel "femu_ps_numbers" "native/pubsub/femu_ps_numbers.h" femu_ps_i64_magnitude femu_ps_ack_deadline_value
 verify_kernel "femu_ps_filter_chars" "native/pubsub/femu_ps_filter.c" is_unicode_whitespace femu_ps_filter_init_always
 verify_kernel "femu_cel_decisions" "native/cel/femu_cel_text.h" femu_cel_type_word_0 femu_cel_type_word_1 femu_cel_type_word_2 femu_cel_type_word_3 femu_cel_type_word_4 femu_cel_type_word_5 femu_cel_type_word_6 femu_cel_type_word_7 femu_cel_type_word_8 femu_cel_type_word_9 femu_cel_type_word_10 femu_cel_type_word_11 femu_cel_type_word_12 femu_cel_is_type_code femu_cel_order_class femu_cel_i64_order femu_cel_sign femu_cel_key_class femu_cel_abstract_pos femu_cel_grown_cap
 verify_kernel "femu_toml_datetime_checks" "native/toml/femu_toml_value.h" femu_toml_fraction9 femu_toml_time_check femu_toml_offset_value femu_toml_date_check femu_toml_comment_stop femu_toml_dt_kind
-verify_kernel "femu_toml_reader" "native/toml/femu_toml.c" toml_peek toml_line_break dt_next
-verify_kernel "femu_ps_delivery_entries" "native/pubsub/femu_ps_delivery.c" entry_deliverable lease_stamp replay_entry is_retention_expired
+verify_kernel "femu_toml_reader" "native/toml/femu_toml.c" toml_byte_at toml_break_at dt_token_at
+verify_kernel "femu_ps_delivery_entries" "native/pubsub/femu_ps_delivery.c" femu_ps_lease_stamp_of femu_ps_entry_due femu_ps_lease_clock_of
 verify_kernel "femu_ps_snapshot_lifetime" "native/pubsub/femu_ps_numbers.h" femu_ps_snapshot_lifetime
 verify_kernel "femu_ps_rest_numbers" "native/pubsub/femu_ps_rest.c" femu_ps_rest_natural femu_ps_rest_ack_seconds
 verify_kernel "femu_ps_registry_alloc" "native/pubsub/femu_ps_registry.c" alloc_allowed
-verify_kernel "femu_ps_push_scan" "native/pubsub/femu_ps_push_scan.h" femu_ps_digit_of femu_ps_append_digit femu_ps_parse_unsigned femu_ps_ows_start femu_ps_ows_end femu_ps_name_eq femu_ps_status_code
+verify_kernel "femu_ps_push_scan" "native/pubsub/femu_ps_push_scan.h" femu_ps_digit_of femu_ps_append_digit femu_ps_parse_unsigned femu_ps_ows_start femu_ps_ows_end femu_ps_name_eq femu_ps_status_code femu_ps_term_at femu_ps_find_term femu_ps_rescan_from femu_ps_after_informational femu_ps_length_step femu_ps_chunk_step
 verify_kernel "femu_ps_push_whitespace" "native/pubsub/femu_ps_push.c" whitespace_at
-verify_kernel "femu_ps_table_sizes" "native/pubsub/femu_ps_numbers.h" femu_ps_vec_grown femu_ps_vec_target femu_ps_align_up femu_ps_next_cap
+verify_kernel "femu_ps_table_sizes" "native/pubsub/femu_ps_numbers.h" femu_ps_vec_grown femu_ps_vec_target femu_ps_align_up femu_ps_earlier_deadline femu_ps_nonnegative_nanos femu_ps_resume_at femu_ps_ipv4_is_loopback femu_ps_bisect_mid femu_ps_bisect_step femu_ps_blob_span femu_ps_next_cap
 verify_kernel "femu_ps_query_step" "native/pubsub/femu_ps_rest_text.h" femu_ps_query_step
 verify_kernel "femu_cel_float_text" "native/cel/femu_cel_text.h" femu_cel_float_render_fraction femu_cel_float_render_integer femu_cel_float_render_point femu_cel_trim_zeros femu_cel_float_tie_candidate
+verify_kernel "femu_key_index" "native/cel/femu_key_index.h" femu_key_index_hash femu_key_index_room femu_key_index_slot
+verify_kernel "femu_cel_positions" "native/cel/femu_cel.c" compute_line_col
+verify_kernel "femu_ps_backoff_table" "native/pubsub/femu_ps_backoff_table.h" femu_ps_bytes_order
 # lane prove-pubsub-all end
+# Auth and Storage request checks (lane prove-auth-storage).
+verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
+verify_kernel "femu_svc_ascii" "native/services/femu_svc_ascii.h" femu_svc_lower femu_svc_ieq femu_svc_prefix femu_svc_find femu_svc_after_last femu_svc_blank_end femu_svc_blank_start
+verify_kernel "femu_storage_scan" "native/services/femu_storage_scan.h" femu_storage_bucket_name_ok femu_storage_header_safe femu_storage_empty_segment femu_storage_unreadable_name femu_storage_no_control femu_storage_object_name_ok femu_storage_object_name_violation femu_storage_plus_decimal femu_storage_range_window femu_storage_range femu_storage_star femu_storage_any_case_unit femu_storage_declared_total femu_storage_span femu_storage_content_spec femu_storage_content_range femu_storage_open_range femu_storage_csv_count
+verify_kernel "femu_auth_scan" "native/services/femu_auth_scan.h" auth_is_ascii_space auth_sat_add_i64 auth_sat_sub_i64 auth_millis_whole_second auth_keypad_digit femu_auth_phone_byte auth_js_space_len femu_auth_control_at femu_auth_has_control femu_auth_utf8_chars femu_auth_utf16_units femu_auth_uid_refusal femu_auth_password_refusal femu_auth_email_identifier femu_auth_http_uri femu_auth_scheme_rest femu_auth_uri_absolute femu_auth_refresh_number femu_auth_key_at femu_auth_query_has_key
 # femu-registry-end
+schedule_kernels
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

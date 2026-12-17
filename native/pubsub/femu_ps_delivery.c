@@ -55,10 +55,7 @@ bool femu_ps_ct_equal(_array const uint8_t *a, _array const uint8_t *b, size_t l
 /* --- C-with-PAL kernels: durations, push or pull, the broker's counters --- */
 
 /* For the contracts: the clock leases are written in, a duration in nanoseconds, and when retention applies. */
-#define FEMU_PS_LEASE_CLOCK(config) (config->push_endpoint.len != 0 ? 0 : 1)
 #define FEMU_PS_DURATION_NANOS(d) FEMU_PS_SAT64(FEMU_PS_SECONDS_NANOS(d.seconds) + (_specint)d.nanos)
-#define FEMU_PS_RETENTION_APPLIES(config) (!config->enable_message_ordering && config->push_endpoint.len == 0 && \
-  config->has_message_retention && FEMU_PS_DURATION_NANOS(config->message_retention) > 0)
 
 /* A duration in nanoseconds, saturating at both ends of int64. */
 static int64_t duration_nanos(femu_ps_duration_t d)
@@ -67,45 +64,79 @@ static int64_t duration_nanos(femu_ps_duration_t d)
   return femu_ps_time_add(femu_ps_seconds_to_nanos(d.seconds), (int64_t)d.nanos);
 }
 
-/* Whether a subscription pushes (it has an endpoint). */
-static bool is_push(const femu_ps_subscription_config_t *config)
-  _ensures(return == (config->push_endpoint.len != 0))
+/* The decisions below take a subscription's flags and durations, not the configuration: it holds pointers, and PAL
+ * --portable cannot check the layout of a struct with pointer fields. The wrappers after them only read the fields. */
+
+/* The clock a subscription's leases run on: the logical clock for push, the delivery clock for pull. */
+static uint8_t femu_ps_lease_clock_of(bool push)
+  _ensures(return == (push ? 0 : 1))
 {
+  return push ? FEMU_PS_CLOCK_LOGICAL : FEMU_PS_CLOCK_DELIVERY;
+}
+
+/* `redelivery_backoff` (subscription.rs:222): the retry policy's backoff, or without one the push minimum for a push
+ * subscription and zero for a pull subscription. */
+static int64_t femu_ps_redelivery_backoff_of(bool has_retry, bool push, int64_t push_minimum_nanos,
+                                             femu_ps_duration_t minimum, femu_ps_duration_t maximum, uint32_t attempt)
+  _ensures(!has_retry ==> return == (push ? push_minimum_nanos : 0))
+  _ensures(has_retry ==> (_Bool)_inline_pulse(Int64.v $(return) == PsClock.retry
+    (PsClock.duration_nanos (Int64.v $(minimum.seconds)) (Int32.v $(minimum.nanos)))
+    (PsClock.duration_nanos (Int64.v $(maximum.seconds)) (Int32.v $(maximum.nanos)))
+    (UInt32.v $(attempt))))
+{
+  if (!has_retry) return push ? push_minimum_nanos : 0;
+  return femu_ps_retry_backoff(duration_nanos(minimum), duration_nanos(maximum), attempt);
+}
+
+/* The retention window that applies to a pull subscription without ordering: the duration when it is positive. */
+static bool femu_ps_retention_window(bool ordering, bool push, bool has_retention, femu_ps_duration_t retention,
+                                     _out int64_t *window)
+  _ensures(return == (!ordering && !push && has_retention && FEMU_PS_DURATION_NANOS(retention) > 0))
+  _ensures(return ==> (_specint)*window == FEMU_PS_DURATION_NANOS(retention))
+{
+  *window = 0;
+  if (ordering || push || !has_retention) return false;
+  *window = duration_nanos(retention);
+  return *window > 0;
+}
+
+/* state.rs:284: the ack stream starts at the seed mixed with a fixed tag. */
+static uint64_t femu_ps_ack_stream_seed(uint64_t seed)
+  _ensures(return == (seed ^ FEMU_PS_ACK_STREAM_TAG))
+{
+  return seed ^ FEMU_PS_ACK_STREAM_TAG;
+}
+
+/* Whether a subscription pushes (it has an endpoint). */
+static bool is_push(const femu_ps_subscription_config_t *config) {
   return config->push_endpoint.len != 0U;
 }
 
 uint8_t femu_ps_sub_lease_clock(const femu_ps_subscription_config_t *config) {
-  return is_push(config) ? FEMU_PS_CLOCK_LOGICAL : FEMU_PS_CLOCK_DELIVERY;
+  return femu_ps_lease_clock_of(is_push(config));
 }
 
 int64_t femu_ps_sub_redelivery_backoff(const femu_ps_subscription_config_t *config, uint32_t delivery_attempt,
                                        int64_t push_minimum_nanos) {
-  if (!config->has_retry_policy) return is_push(config) ? push_minimum_nanos : 0;
-  return femu_ps_retry_backoff(duration_nanos(config->retry_minimum_backoff),
-                               duration_nanos(config->retry_maximum_backoff), delivery_attempt);
+  return femu_ps_redelivery_backoff_of(config->has_retry_policy, is_push(config), push_minimum_nanos,
+                                       config->retry_minimum_backoff, config->retry_maximum_backoff, delivery_attempt);
 }
 
-/* The retention window that applies to a pull subscription without ordering: the duration when it is positive. */
-static bool retention_applies(const femu_ps_subscription_config_t *config, int64_t *window)
-  _ensures(return == (!config->enable_message_ordering && config->push_endpoint.len == 0 && config->has_message_retention &&
-                      FEMU_PS_SAT64(FEMU_PS_SECONDS_NANOS(config->message_retention.seconds) + (_specint)config->message_retention.nanos) > 0))
-  _ensures(return ==> (_specint)*window == FEMU_PS_SAT64(FEMU_PS_SECONDS_NANOS(config->message_retention.seconds) + (_specint)config->message_retention.nanos))
-{
-  if (config->enable_message_ordering || is_push(config) || !config->has_message_retention) return false;
-  *window = duration_nanos(config->message_retention);
-  return *window > 0;
+static bool retention_applies(const femu_ps_subscription_config_t *config, int64_t *window) {
+  return femu_ps_retention_window(config->enable_message_ordering, is_push(config), config->has_message_retention,
+                                  config->message_retention, window);
 }
 
 void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed) {
   broker->seed = seed;
   broker->message_counter = 0U;
-  broker->ack_rng = seed ^ FEMU_PS_ACK_STREAM_TAG;
+  broker->ack_rng = femu_ps_ack_stream_seed(seed);
   broker->push_minimum_nanos = 0;
 }
 
 void femu_ps_broker_reset(femu_ps_broker_t *broker) {
   broker->message_counter = 0U;
-  broker->ack_rng = broker->seed ^ FEMU_PS_ACK_STREAM_TAG;
+  broker->ack_rng = femu_ps_ack_stream_seed(broker->seed);
 }
 
 /* The rest of the file is visible to PAL too: functions with a contract here are proved in place. */
@@ -336,11 +367,16 @@ int64_t femu_ps_sub_push_minimum(const femu_ps_sub_state_t *state) { return stat
 
 
 /* A stamp `after` from now on the subscription's lease clock. */
-static femu_ps_stamp_t lease_stamp(const femu_ps_subscription_config_t *config, femu_ps_times_t times, int64_t after)
-  _ensures(return.clock == FEMU_PS_LEASE_CLOCK(config))
-  _ensures((_specint)return.at == FEMU_PS_SAT64((_specint)FEMU_PS_AT(times, FEMU_PS_LEASE_CLOCK(config)) + (_specint)after))
+/* A lease of `after` nanoseconds from now on the subscription's lease clock (see femu_ps_lease_clock_of). */
+static femu_ps_stamp_t femu_ps_lease_stamp_of(bool push, femu_ps_times_t times, int64_t after)
+  _ensures(return.clock == (push ? 0 : 1))
+  _ensures((_specint)return.at == FEMU_PS_SAT64((_specint)FEMU_PS_AT(times, (push ? 0 : 1)) + (_specint)after))
 {
-  return femu_ps_stamp_after(times, femu_ps_sub_lease_clock(config), after);
+  return femu_ps_stamp_after(times, femu_ps_lease_clock_of(push), after);
+}
+
+static femu_ps_stamp_t lease_stamp(const femu_ps_subscription_config_t *config, femu_ps_times_t times, int64_t after) {
+  return femu_ps_lease_stamp_of(is_push(config), times, after);
 }
 
 /* --- The ack-id index --- */
@@ -734,10 +770,7 @@ bool femu_ps_sub_oldest_unacked_publish_time(const femu_ps_sub_state_t *state, i
 /* `is_retention_expired` (subscription.rs:776): only an unordered pull subscription with an explicit window drops
  * unacknowledged messages, and never one a snapshot seek restored. */
 
-static bool is_retention_expired(const femu_ps_subscription_config_t *config, const entry_t *entry, int64_t now)
-  _ensures(return == (!entry->exempt && FEMU_PS_RETENTION_APPLIES(config) &&
-                      FEMU_PS_LAPSED(now, entry->stored->publish_nanos, FEMU_PS_DURATION_NANOS(config->message_retention))))
-{
+static bool is_retention_expired(const femu_ps_subscription_config_t *config, const entry_t *entry, int64_t now) {
   if (entry->exempt) return false;
   int64_t window = 0;
   if (!retention_applies(config, &window)) return false;
@@ -805,10 +838,15 @@ void femu_ps_pull_result_free(femu_ps_pull_result_t *result) {
   femu_ps_pull_result_init(result);
 }
 
-static bool entry_deliverable(const entry_t *entry, femu_ps_times_t times)
-  _ensures(return == (entry->state == 0 && entry->stamp.at <= FEMU_PS_AT(times, entry->stamp.clock)))
+/* Whether an entry in `state` stamped `stamp` can be delivered at `times`: available and due. */
+static bool femu_ps_entry_due(uint8_t state, femu_ps_stamp_t stamp, femu_ps_times_t times)
+  _ensures(return == (state == 0 && stamp.at <= FEMU_PS_AT(times, stamp.clock)))
 {
-  return entry->state == ST_AVAILABLE && femu_ps_stamp_due(entry->stamp, times);
+  return state == ST_AVAILABLE && femu_ps_stamp_due(stamp, times);
+}
+
+static bool entry_deliverable(const entry_t *entry, femu_ps_times_t times) {
+  return femu_ps_entry_due(entry->state, entry->stamp, times);
 }
 
 bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config, femu_ps_times_t times,
@@ -1086,10 +1124,7 @@ static void rebuild_after_seek(femu_ps_sub_state_t *state) {
 }
 
 /* The entry becomes deliverable now with a fresh attempt budget. */
-static void replay_entry(entry_t *entry, femu_ps_times_t times)
-  _ensures(entry->state == 0 && entry->stamp.at == times.logical && entry->stamp.clock == 0 && entry->attempt == 0)
-  _ensures(entry->stored == _old(entry->stored) && entry->exempt == _old(entry->exempt) && entry->ack_len == _old(entry->ack_len))
-{
+static void replay_entry(entry_t *entry, femu_ps_times_t times) {
   entry->state = ST_AVAILABLE;
   entry->stamp = femu_ps_stamp_now(times);
   entry->attempt = 0U;

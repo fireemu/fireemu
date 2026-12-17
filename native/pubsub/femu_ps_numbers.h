@@ -112,6 +112,101 @@ static inline uint64_t femu_ps_align_up(uint64_t used, uint64_t align)
   return over == 0U ? used : used + (align - over);
 }
 
+/* FEMU_PS_ALIGNED with the alignment as a variable, one case per alignment so the solver need not divide by it. */
+#define FEMU_PS_ALIGNED_TO(used, a) (a == 2 ? FEMU_PS_ALIGNED(used, 2) : (a == 4 ? FEMU_PS_ALIGNED(used, 4) : \
+  (a == 8 ? FEMU_PS_ALIGNED(used, 8) : (a == 16 ? FEMU_PS_ALIGNED(used, 16) : used))))
+
+/* One step of a binary search over `[lo, hi)` (lo < hi) after comparing the probe `femu_ps_bisect_mid(lo, hi)` with
+ * the key (`order`: below 0 the probe sorts first, above 0 after): true when found, else the half left to search, which
+ * is shorter, so the search stops. */
+static inline size_t femu_ps_bisect_mid(size_t lo, size_t hi)
+  _requires(lo < hi)
+  _ensures(return == (_specint)lo + ((_specint)hi - (_specint)lo) / 2 && lo <= return && return < hi)
+{
+  return lo + (hi - lo) / 2U;
+}
+
+static inline bool femu_ps_bisect_step(size_t lo, size_t hi, int32_t order, _out size_t *next_lo, _out size_t *next_hi)
+  _requires(lo < hi)
+  _ensures(return == (order == 0))
+  _ensures(order == 0 ==> *next_lo == lo && *next_hi == hi)
+  _ensures(order < 0 ==> *next_lo == (_specint)lo + ((_specint)hi - (_specint)lo) / 2 + 1 && *next_hi == hi)
+  _ensures(order > 0 ==> *next_lo == lo && *next_hi == (_specint)lo + ((_specint)hi - (_specint)lo) / 2)
+  _ensures(lo <= *next_lo && *next_lo <= *next_hi && *next_hi <= hi && (order != 0 ==> *next_hi - *next_lo < hi - lo))
+{
+  size_t mid = femu_ps_bisect_mid(lo, hi);
+  *next_lo = lo;
+  *next_hi = hi;
+  if (order == 0) return true;
+  if (order < 0) *next_lo = mid + 1U;
+  else *next_hi = mid;
+  return false;
+}
+
+/* When a push subscription that failed at `now` may be tried again after waiting `wait` nanoseconds: `now + wait`, or
+ * INT64_MAX when that passes it. */
+static inline int64_t femu_ps_resume_at(int64_t now, int64_t wait)
+  _requires(wait >= 0)
+  _ensures(return == ((_specint)now + (_specint)wait > 9223372036854775807 ? 9223372036854775807 : (_specint)now + (_specint)wait))
+{
+  return now > INT64_MAX - wait ? INT64_MAX : now + wait;
+}
+
+/* Whether an IPv4 address (host byte order) is in 127.0.0.0/8. */
+static inline bool femu_ps_ipv4_is_loopback(uint32_t host)
+  _ensures(return == ((_specint)host / 16777216 == 127))
+{
+  return (host >> 24U) == 127U;
+}
+
+/* The earlier of the deadline found so far (`found`: there is one, `earliest`) and `at`. */
+static inline int64_t femu_ps_earlier_deadline(bool found, int64_t earliest, int64_t at)
+  _ensures(return == ((!found || at < earliest) ? at : earliest))
+{
+  return (!found || at < earliest) ? at : earliest;
+}
+
+/* A redelivery interval in nanoseconds, negative ones taken as zero. */
+static inline int64_t femu_ps_nonnegative_nanos(int64_t nanos)
+  _ensures(return == (nanos < 0 ? 0 : nanos))
+{
+  return nanos < 0 ? 0 : nanos;
+}
+
+/* `count` items of `width` bytes fit in `room` exactly when `count` is at most `room / width`. */
+_include_pulse(PsBlobSpan,
+  let div_bound (room width count: nat) : Lemma (requires width > 0) (ensures ((count > room / width) == (count * width > room))) =
+    FStar.Math.Lemmas.lemma_div_mod room width;
+    if count > room / width then FStar.Math.Lemmas.lemma_mult_le_right width (room / width + 1) count
+    else FStar.Math.Lemmas.lemma_mult_le_right width count (room / width)
+)
+
+/* Where `count` items of `width` bytes aligned to `align` go after `used` bytes of an entry body: false when the end
+ * passes 2^64 - 17 (then nothing is reserved), else `*at` the aligned start and `*end` the bytes used after them. */
+static inline bool femu_ps_blob_span(uint64_t used, uint64_t count, uint64_t width, uint64_t align, _out uint64_t *at,
+                                     _out uint64_t *end)
+  _requires(align == 1 || align == 2 || align == 4 || align == 8 || align == 16)
+  _ensures(return == (used <= 18446744073709551599 &&
+                      FEMU_PS_ALIGNED_TO((_specint)used, align) + (_specint)count * (_specint)width <=
+                          18446744073709551599))
+  _ensures(return ==> *at == FEMU_PS_ALIGNED_TO((_specint)used, align) &&
+                      *end == *at + (_specint)count * (_specint)width)
+{
+  *at = 0U;
+  *end = 0U;
+  if (used > 18446744073709551599ULL) return false;
+  uint64_t start = femu_ps_align_up(used, align);
+  if (start > 18446744073709551599ULL) return false;
+  uint64_t room = 18446744073709551599ULL - start;
+  if (width != 0U) {
+    _ghost_stmt(PsBlobSpan.div_bound (UInt64.v $(room)) (UInt64.v $(width)) (UInt64.v $(count)));
+    if (count > room / width) return false;
+  }
+  *at = start;
+  *end = start + count * width;
+  return true;
+}
+
 /* A table's next capacity: `first` when empty, else twice `cap` (modulo 2^64, as the table code computed it), but
  * never above `limit`. */
 static inline uint64_t femu_ps_next_cap(uint64_t cap, uint64_t first, uint64_t limit)

@@ -230,12 +230,10 @@ void femu_ps_push_request(femu_ps_buf_t *out, const femu_ps_push_endpoint_t *end
 
 /* --- The response --- */
 
-static size_t find(const uint8_t *bytes, size_t len, const char *needle, size_t from) {
-  size_t n = strlen(needle);
-  for (size_t i = from; i + n <= len; i++) {
-    if (memcmp(bytes + i, needle, n) == 0) return i;
-  }
-  return SIZE_MAX;
+/* The first CR LF (CR LF CR LF when `blank`) at or after `from`, SIZE_MAX when there is none. */
+static size_t find(const uint8_t *bytes, size_t len, bool blank, size_t from) {
+  size_t at = femu_ps_find_term(bytes, len, from, blank);
+  return at < len ? at : SIZE_MAX;
 }
 
 /* The width of one Unicode whitespace character (Rust's `char::is_whitespace`) starting at `p`, or 0. */
@@ -317,7 +315,7 @@ static bool parse_framing(femu_slice_t headers, bool *has_length, uint64_t *leng
   size_t at = 0U;
   bool first = true;
   while (at < headers.len) {
-    size_t crlf = find(headers.ptr, headers.len, "\r\n", at);
+    size_t crlf = find(headers.ptr, headers.len, false, at);
     size_t end = crlf == SIZE_MAX ? headers.len : crlf;
     femu_slice_t line = femu_slice_from_bytes(headers.ptr + at, end - at);
     at = crlf == SIZE_MAX ? headers.len : crlf + 2U;
@@ -362,103 +360,188 @@ static bool parse_framing(femu_slice_t headers, bool *has_length, uint64_t *leng
   return true;
 }
 
-/* `read_chunked_body` (push.rs:324) from `at`. */
-static femu_ps_push_response_t read_chunked(const uint8_t *bytes, size_t len, size_t at, bool eof, const char **why) {
-  for (;;) {
-    size_t line_end = find(bytes, len, "\r\n", at);
-    if (line_end == SIZE_MAX) {
-      if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
-      *why = "push endpoint closed before completing chunked response";
-      return FEMU_PS_PUSH_RESPONSE_ERROR;
-    }
-    femu_slice_t size_line = femu_slice_from_bytes(bytes + at, line_end - at);
-    if (!femu_utf8_validate(size_line.ptr, size_line.len)) {
-      *why = "push endpoint returned invalid chunk size";
-      return FEMU_PS_PUSH_RESPONSE_ERROR;
-    }
-    const uint8_t *semi = (const uint8_t *)memchr(size_line.ptr, ';', size_line.len);
-    femu_slice_t hex = trim_unicode(
-        femu_slice_from_bytes(size_line.ptr, semi != NULL ? (size_t)(semi - size_line.ptr) : size_line.len));
-    uint64_t size = 0U;
-    if (!parse_unsigned(hex, 16U, UINT64_MAX, &size)) {
-      *why = "push endpoint returned invalid chunk size";
-      return FEMU_PS_PUSH_RESPONSE_ERROR;
-    }
-    at = line_end + 2U;
-    if (size == 0U) {
-      if (len - at >= 2U && bytes[at] == '\r' && bytes[at + 1U] == '\n') return FEMU_PS_PUSH_RESPONSE_DONE;
-      if (find(bytes, len, "\r\n\r\n", at) != SIZE_MAX) return FEMU_PS_PUSH_RESPONSE_DONE;
-      if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
-      *why = "push endpoint closed before terminating chunked response";
-      return FEMU_PS_PUSH_RESPONSE_ERROR;
-    }
-    if (size > UINT64_MAX - 2U) {
+enum {
+  PUSH_HEADERS = 0,     /* the header block starting at `at` (round `round`) */
+  PUSH_INFORMATIONAL,   /* a 1xx header block ended at `at`; `status` is its code */
+  PUSH_LENGTH,          /* the body starts at `at`, `length` bytes long */
+  PUSH_CLOSE,           /* the body runs to the close */
+  PUSH_CHUNK_SIZE,      /* the chunk-size line starting at `at` (`read_chunked_body`, push.rs:324) */
+  PUSH_CHUNK_DATA,      /* a chunk of `length` bytes and its CRLF start at `at` */
+  PUSH_CHUNK_TRAILER,   /* the trailer after the last chunk starts at `at` */
+};
+
+
+/* The final response's headers in `block` (code `code`), its body from `at`. */
+static femu_ps_push_response_t push_final_headers(femu_ps_push_cursor_t *c, femu_slice_t block, uint16_t code,
+                                                  size_t at, const char **why) {
+  bool has_length = false, chunked = false;
+  uint64_t length = 0U;
+  if (!parse_framing(block, &has_length, &length, &chunked, why)) return FEMU_PS_PUSH_RESPONSE_ERROR;
+  c->status = code;
+  /* 204 and 304 carry no body (RFC 9112): done without waiting for the close. */
+  if (code == 204U || code == 304U) return FEMU_PS_PUSH_RESPONSE_DONE;
+  c->at = at;
+  c->scan = at;
+  if (chunked) {
+    c->phase = PUSH_CHUNK_SIZE;
+  } else if (has_length) {
+    if (length > FEMU_PS_PUSH_MAX_RESPONSE_BYTES) {
       *why = "push endpoint response is too large";
       return FEMU_PS_PUSH_RESPONSE_ERROR;
     }
-    if ((uint64_t)(len - at) < size + 2U) {
-      if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
+    c->length = length;
+    c->phase = PUSH_LENGTH;
+  } else {
+    c->phase = PUSH_CLOSE; /* close-delimited */
+  }
+  return FEMU_PS_PUSH_RESPONSE_MORE;
+}
+
+static femu_ps_push_response_t push_headers(femu_ps_push_cursor_t *c, const uint8_t *bytes, size_t len, bool eof,
+                                            const char **why) {
+  if (c->round > FEMU_PS_PUSH_MAX_INFORMATIONAL) {
+    *why = "push endpoint sent too many informational responses";
+    return FEMU_PS_PUSH_RESPONSE_ERROR;
+  }
+  size_t header_end = find(bytes, len, true, c->scan > c->at ? c->scan : c->at);
+  if (header_end == SIZE_MAX) {
+    c->scan = femu_ps_rescan_from(c->at, len, 4U);
+    if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
+    *why = "push endpoint returned an incomplete HTTP response";
+    return FEMU_PS_PUSH_RESPONSE_ERROR;
+  }
+  femu_slice_t block = femu_slice_from_bytes(bytes + c->at, header_end - c->at);
+  size_t line_end = find(block.ptr, block.len, false, 0U);
+  if (line_end == SIZE_MAX) line_end = block.len;
+  uint16_t code = 0U;
+  if (!parse_status_line(femu_slice_from_bytes(block.ptr, line_end), &code, why)) {
+    return FEMU_PS_PUSH_RESPONSE_ERROR;
+  }
+  size_t at = header_end + 4U;
+  if (code >= 100U && code < 200U) {
+    c->phase = PUSH_INFORMATIONAL;
+    c->status = code;
+    c->at = at;
+    return FEMU_PS_PUSH_RESPONSE_MORE;
+  }
+  return push_final_headers(c, block, code, at, why);
+}
+
+/* After a 1xx response: the end of the stream there, or the next header block. */
+static femu_ps_push_response_t push_informational(femu_ps_push_cursor_t *c, size_t len, bool eof, uint16_t *status,
+                                                  const char **why) {
+  switch (femu_ps_after_informational(c->at, len, eof, c->status)) {
+    case 0U: return FEMU_PS_PUSH_RESPONSE_MORE;
+    case 1U:
+      *status = 102U;
+      return FEMU_PS_PUSH_RESPONSE_DONE;
+    case 2U:
+      *why = "push endpoint closed after an informational response";
+      return FEMU_PS_PUSH_RESPONSE_ERROR;
+    default: break;
+  }
+  c->round++;
+  c->scan = c->at;
+  c->phase = PUSH_HEADERS;
+  return FEMU_PS_PUSH_RESPONSE_MORE;
+}
+
+static femu_ps_push_response_t push_chunk_size(femu_ps_push_cursor_t *c, const uint8_t *bytes, size_t len, bool eof,
+                                               const char **why) {
+  size_t line_end = find(bytes, len, false, c->scan > c->at ? c->scan : c->at);
+  if (line_end == SIZE_MAX) {
+    c->scan = femu_ps_rescan_from(c->at, len, 2U);
+    if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
+    *why = "push endpoint closed before completing chunked response";
+    return FEMU_PS_PUSH_RESPONSE_ERROR;
+  }
+  femu_slice_t size_line = femu_slice_from_bytes(bytes + c->at, line_end - c->at);
+  if (!femu_utf8_validate(size_line.ptr, size_line.len)) {
+    *why = "push endpoint returned invalid chunk size";
+    return FEMU_PS_PUSH_RESPONSE_ERROR;
+  }
+  const uint8_t *semi = (const uint8_t *)memchr(size_line.ptr, ';', size_line.len);
+  femu_slice_t hex = trim_unicode(
+      femu_slice_from_bytes(size_line.ptr, semi != NULL ? (size_t)(semi - size_line.ptr) : size_line.len));
+  uint64_t size = 0U;
+  if (!parse_unsigned(hex, 16U, UINT64_MAX, &size)) {
+    *why = "push endpoint returned invalid chunk size";
+    return FEMU_PS_PUSH_RESPONSE_ERROR;
+  }
+  c->at = line_end + 2U;
+  c->scan = c->at;
+  if (size == 0U) {
+    c->phase = PUSH_CHUNK_TRAILER;
+    return FEMU_PS_PUSH_RESPONSE_MORE;
+  }
+  if (size > UINT64_MAX - 2U) {
+    *why = "push endpoint response is too large";
+    return FEMU_PS_PUSH_RESPONSE_ERROR;
+  }
+  c->length = size;
+  c->phase = PUSH_CHUNK_DATA;
+  return FEMU_PS_PUSH_RESPONSE_MORE;
+}
+
+static femu_ps_push_response_t push_chunk_data(femu_ps_push_cursor_t *c, const uint8_t *bytes, size_t len, bool eof,
+                                               const char **why) {
+  switch (femu_ps_chunk_step(bytes, len, c->at, c->length, eof)) {
+    case 0U: return FEMU_PS_PUSH_RESPONSE_MORE;
+    case 1U:
       *why = "push endpoint closed before completing chunked response";
       return FEMU_PS_PUSH_RESPONSE_ERROR;
-    }
-    if (bytes[at + size] != '\r' || bytes[at + size + 1U] != '\n') {
+    case 2U:
       *why = "push endpoint returned malformed chunk framing";
       return FEMU_PS_PUSH_RESPONSE_ERROR;
+    default: break;
+  }
+  c->at += (size_t)c->length + 2U;
+  c->scan = c->at;
+  c->phase = PUSH_CHUNK_SIZE;
+  return FEMU_PS_PUSH_RESPONSE_MORE;
+}
+
+static femu_ps_push_response_t push_chunk_trailer(femu_ps_push_cursor_t *c, const uint8_t *bytes, size_t len,
+                                                  bool eof, const char **why) {
+  if (femu_ps_term_at(bytes, len, c->at, false)) return FEMU_PS_PUSH_RESPONSE_DONE;
+  if (find(bytes, len, true, c->scan > c->at ? c->scan : c->at) != SIZE_MAX) return FEMU_PS_PUSH_RESPONSE_DONE;
+  c->scan = femu_ps_rescan_from(c->at, len, 4U);
+  if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
+  *why = "push endpoint closed before terminating chunked response";
+  return FEMU_PS_PUSH_RESPONSE_ERROR;
+}
+
+femu_ps_push_response_t femu_ps_push_response_resume(femu_ps_push_cursor_t *cursor, const uint8_t *bytes, size_t len,
+                                                     bool eof, uint16_t *status, const char **why) {
+  for (;;) {
+    femu_ps_push_cursor_t before = *cursor;
+    femu_ps_push_response_t r = FEMU_PS_PUSH_RESPONSE_MORE;
+    switch (cursor->phase) {
+      case PUSH_HEADERS: r = push_headers(cursor, bytes, len, eof, why); break;
+      case PUSH_INFORMATIONAL: r = push_informational(cursor, len, eof, status, why); break;
+      case PUSH_LENGTH: {
+        uint32_t step = femu_ps_length_step(cursor->at, len, cursor->length, eof);
+        if (step == 1U) r = FEMU_PS_PUSH_RESPONSE_DONE;
+        if (step == 2U) {
+          *why = "push endpoint closed before completing response body";
+          r = FEMU_PS_PUSH_RESPONSE_ERROR;
+        }
+        break;
+      }
+      case PUSH_CLOSE: r = eof ? FEMU_PS_PUSH_RESPONSE_DONE : FEMU_PS_PUSH_RESPONSE_MORE; break;
+      case PUSH_CHUNK_SIZE: r = push_chunk_size(cursor, bytes, len, eof, why); break;
+      case PUSH_CHUNK_DATA: r = push_chunk_data(cursor, bytes, len, eof, why); break;
+      default: r = push_chunk_trailer(cursor, bytes, len, eof, why); break;
     }
-    at += (size_t)size + 2U;
+    if (r == FEMU_PS_PUSH_RESPONSE_DONE && cursor->phase != PUSH_INFORMATIONAL) *status = cursor->status;
+    if (r != FEMU_PS_PUSH_RESPONSE_MORE) return r;
+    /* MORE: either more bytes are needed, or a step moved on and the next phase reads on. */
+    if (cursor->phase == before.phase && cursor->at == before.at && cursor->round == before.round) return r;
   }
 }
 
 femu_ps_push_response_t femu_ps_push_response_read(const uint8_t *bytes, size_t len, bool eof, uint16_t *status,
                                                    const char **why) {
-  size_t at = 0U;
-  for (unsigned round = 0U; round <= FEMU_PS_PUSH_MAX_INFORMATIONAL; round++) {
-    size_t header_end = find(bytes, len, "\r\n\r\n", at);
-    if (header_end == SIZE_MAX) {
-      if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
-      *why = "push endpoint returned an incomplete HTTP response";
-      return FEMU_PS_PUSH_RESPONSE_ERROR;
-    }
-    femu_slice_t block = femu_slice_from_bytes(bytes + at, header_end - at);
-    size_t line_end = find(block.ptr, block.len, "\r\n", 0U);
-    if (line_end == SIZE_MAX) line_end = block.len;
-    uint16_t code = 0U;
-    if (!parse_status_line(femu_slice_from_bytes(block.ptr, line_end), &code, why)) {
-      return FEMU_PS_PUSH_RESPONSE_ERROR;
-    }
-    at = header_end + 4U;
-    if (code >= 100U && code < 200U) {
-      if (at == len) {
-        if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
-        if (code == 102U) {
-          *status = 102U;
-          return FEMU_PS_PUSH_RESPONSE_DONE;
-        }
-        *why = "push endpoint closed after an informational response";
-        return FEMU_PS_PUSH_RESPONSE_ERROR;
-      }
-      continue;
-    }
-    bool has_length = false, chunked = false;
-    uint64_t length = 0U;
-    if (!parse_framing(block, &has_length, &length, &chunked, why)) return FEMU_PS_PUSH_RESPONSE_ERROR;
-    *status = code;
-    /* 204 and 304 carry no body (RFC 9112): done without waiting for the close. */
-    if (code == 204U || code == 304U) return FEMU_PS_PUSH_RESPONSE_DONE;
-    if (chunked) return read_chunked(bytes, len, at, eof, why);
-    if (has_length) {
-      if (length > FEMU_PS_PUSH_MAX_RESPONSE_BYTES) {
-        *why = "push endpoint response is too large";
-        return FEMU_PS_PUSH_RESPONSE_ERROR;
-      }
-      if ((uint64_t)(len - at) >= length) return FEMU_PS_PUSH_RESPONSE_DONE;
-      if (!eof) return FEMU_PS_PUSH_RESPONSE_MORE;
-      *why = "push endpoint closed before completing response body";
-      return FEMU_PS_PUSH_RESPONSE_ERROR;
-    }
-    /* Close-delimited. */
-    return eof ? FEMU_PS_PUSH_RESPONSE_DONE : FEMU_PS_PUSH_RESPONSE_MORE;
-  }
-  *why = "push endpoint sent too many informational responses";
-  return FEMU_PS_PUSH_RESPONSE_ERROR;
+  femu_ps_push_cursor_t cursor = {0};
+  return femu_ps_push_response_resume(&cursor, bytes, len, eof, status, why);
 }

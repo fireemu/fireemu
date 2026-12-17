@@ -42,7 +42,6 @@ native/cel/femu_cel.c	add_const
 native/cel/femu_cel.c	add_str_const
 native/cel/femu_cel.c	alloc_expr
 native/cel/femu_cel.c	alloc_scope
-native/cel/femu_cel.c	ast_compiled_depth
 native/cel/femu_cel.c	build_dedup_set
 native/cel/femu_cel.c	cel_format_float
 native/cel/femu_cel.c	cel_is_request_database_document
@@ -61,7 +60,6 @@ native/cel/femu_cel.c	compile_body
 native/cel/femu_cel.c	compile_expr_bc
 native/cel/femu_cel.c	compile_match_blocks_bc
 native/cel/femu_cel.c	compile_source
-native/cel/femu_cel.c	compute_line_col
 native/cel/femu_cel.c	dfs_call_graph
 native/cel/femu_cel.c	emit_bc
 native/cel/femu_cel.c	eval_binop_values
@@ -96,7 +94,6 @@ native/cel/femu_cel.c	parse_path_segments
 native/cel/femu_cel.c	parse_postfix
 native/cel/femu_cel.c	parse_primary
 native/cel/femu_cel.c	parse_unary
-native/cel/femu_cel.c	parser_line_col
 native/cel/femu_cel.c	peek_token
 native/cel/femu_cel.c	register_precompiled_regex
 native/cel/femu_cel.c	report_text
@@ -2207,12 +2204,10 @@ native/pubsub/femu_ps_push.c	femu_ps_push_body
 native/pubsub/femu_ps_push.c	femu_ps_push_endpoint_parse
 native/pubsub/femu_ps_push.c	femu_ps_push_request
 native/pubsub/femu_ps_push.c	femu_ps_push_response_read
-native/pubsub/femu_ps_push.c	find
 native/pubsub/femu_ps_push.c	has_byte
 native/pubsub/femu_ps_push.c	json_escape
 native/pubsub/femu_ps_push.c	parse_framing
 native/pubsub/femu_ps_push.c	parse_port
-native/pubsub/femu_ps_push.c	read_chunked
 native/pubsub/femu_ps_push.c	slice_is
 native/pubsub/femu_ps_push.c	trim_unicode
 native/pubsub/femu_ps_push.c	whitespace_before
@@ -2238,10 +2233,6 @@ native/pubsub/femu_ps_pusher.c	still_current
 native/pubsub/femu_ps_pusher.c	worker_free
 native/pubsub/femu_ps_pusher.c	worker_name
 native/pubsub/femu_ps_pusher.c	worker_run
-native/pubsub/femu_ps_registry.c	blob_attrs
-native/pubsub/femu_ps_registry.c	blob_build
-native/pubsub/femu_ps_registry.c	blob_slices
-native/pubsub/femu_ps_registry.c	blob_str
 native/pubsub/femu_ps_registry.c	buf_i64
 native/pubsub/femu_ps_registry.c	capture_scope
 native/pubsub/femu_ps_registry.c	clone_context
@@ -2375,9 +2366,6 @@ native/pubsub/femu_ps_registry.c	topic_key
 native/pubsub/femu_ps_registry.c	topic_owner_key
 native/pubsub/femu_ps_registry.c	topic_snapshots
 native/pubsub/femu_ps_registry.c	validate_labels_in_key_order
-native/pubsub/femu_ps_registry.c	vec_find
-native/pubsub/femu_ps_registry.c	vec_insert
-native/pubsub/femu_ps_registry.c	vec_remove
 native/pubsub/femu_ps_registry_diff.c	answer
 native/pubsub/femu_ps_registry_diff.c	femu_ps_registry_diff_end
 native/pubsub/femu_ps_registry_diff.c	femu_ps_registry_diff_handle
@@ -3952,7 +3940,6 @@ native/services/femu_auth.c	auth_imported_password_refusal
 native/services/femu_auth.c	auth_index_names
 native/services/femu_auth.c	auth_instant_millis
 native/services/femu_auth.c	auth_is_anonymous_provider
-native/services/femu_auth.c	auth_is_ascii_space
 native/services/femu_auth.c	auth_is_end_user_route
 native/services/femu_auth.c	auth_is_project_method
 native/services/femu_auth.c	auth_is_project_route
@@ -3960,7 +3947,6 @@ native/services/femu_auth.c	auth_is_v2_mfa_route
 native/services/femu_auth.c	auth_issue_legacy_token
 native/services/femu_auth.c	auth_js_number
 native/services/femu_auth.c	auth_js_number_text
-native/services/femu_auth.c	auth_js_space_len
 native/services/femu_auth.c	auth_js_string_number
 native/services/femu_auth.c	auth_js_stringify_len
 native/services/femu_auth.c	auth_json_array_count
@@ -3971,7 +3957,6 @@ native/services/femu_auth.c	auth_json_path2
 native/services/femu_auth.c	auth_json_str_member
 native/services/femu_auth.c	auth_json_text_len
 native/services/femu_auth.c	auth_key_in_default_list
-native/services/femu_auth.c	auth_keypad_digit
 native/services/femu_auth.c	auth_live_pending_count
 native/services/femu_auth.c	auth_live_pending_signins_count
 native/services/femu_auth.c	auth_load_pending
@@ -3995,7 +3980,6 @@ native/services/femu_auth.c	auth_mfa_session
 native/services/femu_auth.c	auth_mfa_sign_in_finalize
 native/services/femu_auth.c	auth_mfa_sign_in_finalize_phone
 native/services/femu_auth.c	auth_mfa_sign_in_start
-native/services/femu_auth.c	auth_millis_whole_second
 native/services/femu_auth.c	auth_new_account_kept_without_session
 native/services/femu_auth.c	auth_new_enrollment_id
 native/services/femu_auth.c	auth_next_owner
@@ -4072,7 +4056,6 @@ native/services/femu_auth.c	auth_query_matches
 native/services/femu_auth.c	auth_quota_prune_project
 native/services/femu_auth.c	auth_quota_temp_active
 native/services/femu_auth.c	auth_quota_window_start
-native/services/femu_auth.c	auth_raw_query_has_key
 native/services/femu_auth.c	auth_read_artifact_accounts
 native/services/femu_auth.c	auth_read_artifact_row
 native/services/femu_auth.c	auth_read_import_display
@@ -4106,8 +4089,6 @@ native/services/femu_auth.c	auth_resolve_api_key
 native/services/femu_auth.c	auth_run_before_sign_in_with_ctx
 native/services/femu_auth.c	auth_run_blocking_hook
 native/services/femu_auth.c	auth_run_blocking_hook_classified
-native/services/femu_auth.c	auth_sat_add_i64
-native/services/femu_auth.c	auth_sat_sub_i64
 native/services/femu_auth.c	auth_scan_cb
 native/services/femu_auth.c	auth_second_factor_required
 native/services/femu_auth.c	auth_selector_list
@@ -4153,9 +4134,7 @@ native/services/femu_auth.c	auth_totp_step
 native/services/femu_auth.c	auth_totp_ttl_secs
 native/services/femu_auth.c	auth_totp_window
 native/services/femu_auth.c	auth_uid_key
-native/services/femu_auth.c	auth_uri_is_absolute
 native/services/femu_auth.c	auth_utf16_units
-native/services/femu_auth.c	auth_utf8_chars
 native/services/femu_auth.c	auth_uuid4
 native/services/femu_auth.c	auth_vcode_key
 native/services/femu_auth.c	auth_verify_account_token
@@ -4197,8 +4176,6 @@ native/services/femu_auth.c	resolve_account_uid
 native/services/femu_auth.c	serialize_auth_event_user_record
 native/services/femu_auth.c	serialize_stored_user
 native/services/femu_auth.c	user_has_idp_provider
-native/services/femu_auth.c	valid_email_identifier
-native/services/femu_auth.c	valid_http_uri
 native/services/femu_auth.c	verify_id_token_uid
 native/services/femu_auth_config.c	auth_artifact_is_project_config_key
 native/services/femu_auth_config.c	auth_config_allows_tenants
@@ -6290,7 +6267,6 @@ native/services/femu_storage.c	handle_storage_list
 native/services/femu_storage.c	list_contains_trimmed_token
 native/services/femu_storage.c	merge_download_tokens_csv
 native/services/femu_storage.c	parse_gcs_content_range
-native/services/femu_storage.c	parse_gcs_open_ended_range
 native/services/femu_storage.c	parse_incoming_meta_json
 native/services/femu_storage.c	parse_multipart_two_parts
 native/services/femu_storage.c	parse_storage_preconds
@@ -6437,7 +6413,6 @@ native/services/femu_storage.c	se_invalid_long
 native/services/femu_storage.c	se_is
 native/services/femu_storage.c	se_is_cors_name
 native/services/femu_storage.c	se_is_recorded_text_plain
-native/services/femu_storage.c	se_is_unreadable_name
 native/services/femu_storage.c	se_is_vary_name
 native/services/femu_storage.c	se_json_api_cors
 native/services/femu_storage.c	se_json_api_preflight
@@ -6601,8 +6576,6 @@ native/services/femu_storage.c	storage_upload_object_limit
 native/services/femu_storage.c	token_matches_comma_list
 native/services/femu_storage.c	trim_ascii_ws
 native/services/femu_storage.c	upload_append_bytes
-native/services/femu_storage.c	valid_bucket_name
-native/services/femu_storage.c	valid_header_meta_value
 native/services/femu_storage.c	valid_json_meta_value
 native/services/femu_storage.c	valid_object_name
 native/services/femu_storage_config.c	femu_storage_bucket_name_violation

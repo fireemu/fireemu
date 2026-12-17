@@ -1,3 +1,4 @@
+#include "femu_ps_numbers.h"
 #include "femu_ps_delivery.h"
 #include "femu_ps_dead_letter.h"
 #include "femu_ps_snapshot.h"
@@ -50,7 +51,7 @@ void femu_ps_set_seed(femu_ps_registry_t *reg, uint64_t seed) {
 }
 
 void femu_ps_set_push_minimum_redelivery_interval(femu_ps_registry_t *reg, int64_t nanos) {
-  if (nanos < 0) nanos = 0;
+  nanos = femu_ps_nonnegative_nanos(nanos);
   femu_ps_registry_broker(reg)->push_minimum_nanos = nanos;
   size_t count = femu_ps_registry_subscription_count(reg);
   for (size_t i = 0U; i < count; i++) {
@@ -501,7 +502,7 @@ bool femu_ps_next_deadline(const femu_ps_registry_t *reg, femu_ps_times_t times,
     next.clock = femu_ps_sub_lease_clock(ref.config);
     if (!femu_ps_sub_next_pull_deadline(ref.state, ref.config, times, &next.at)) continue;
     int64_t at = femu_ps_stamp_on(next, times, FEMU_PS_CLOCK_DELIVERY);
-    if (!found || at < earliest) earliest = at;
+    earliest = femu_ps_earlier_deadline(found, earliest, at);
     found = true;
   }
   if (found) *delivery_nanos = earliest;

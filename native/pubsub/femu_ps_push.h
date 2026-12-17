@@ -69,4 +69,21 @@ typedef enum {
 femu_ps_push_response_t femu_ps_push_response_read(const uint8_t *bytes, size_t len, bool eof, uint16_t *status,
                                                    const char **why);
 
+/* How far femu_ps_push_response_resume has read a response: what it decided about the bytes before `at`, and where
+ * its search for the next terminator may start (`scan`: the bytes before it were searched). Zero it before the first
+ * call. */
+typedef struct {
+  uint8_t phase;
+  uint8_t round;   /* informational responses read */
+  uint16_t status; /* the final status, once its headers are read */
+  size_t at, scan;
+  uint64_t length; /* the Content-Length, or the size of the chunk being read */
+} femu_ps_push_cursor_t;
+
+/* femu_ps_push_response_read for a response that grows between calls, without reading again what earlier calls read:
+ * the same `bytes` with more appended, the same `cursor`. Each call answers what femu_ps_push_response_read would
+ * answer for the bytes so far. Stop calling after DONE or ERROR. */
+femu_ps_push_response_t femu_ps_push_response_resume(femu_ps_push_cursor_t *cursor, const uint8_t *bytes, size_t len,
+                                                     bool eof, uint16_t *status, const char **why);
+
 #endif

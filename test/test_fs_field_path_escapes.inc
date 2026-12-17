@@ -1,6 +1,8 @@
 /* A quoted segment with escapes names one field: `a\`b`.c is the field c inside the field a`b, and `a\\b` the field
  * a\b. Masks, update masks, field transforms and query fields must decode the escapes before they look a field up. */
 
+#include "femu_fs_field_path.h"
+
 #define FS_ESC_PATH "%60a%5C%60b%60.c"
 
 static void fs_esc_seed(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now) {
@@ -135,3 +137,20 @@ static void fs_esc_long_distance_field(femu_services_t *svc, femu_arena_t *arena
 }
 
 static FEMU_TEST_NOINLINE void test_fs_field_path_escapes_long(void) { fs_esc_run(fs_esc_long_distance_field); }
+
+/* Deciding whether a long unquoted path fits reads it once: a.a.a... of 4 MiB is refused in well under a second (the
+ * check once rescanned the rest of the path at every segment, which took seconds here and about 13 s for a 16 MiB body). */
+static FEMU_TEST_NOINLINE void test_fs_field_path_fits_linear(void) {
+  size_t n = (size_t)4U << 20U;
+  uint8_t *path = malloc(n);
+  CHECK(path != NULL);
+  for (size_t i = 0U; i < n; i++) path[i] = (i % 2U) ? (uint8_t)'.' : (uint8_t)'a';
+  path[n - 1U] = (uint8_t)'a';
+  clock_t start = clock();
+  CHECK(!femu_fs_fp_fits(path, n, n - 1U));
+  CHECK(femu_fs_fp_fits(path, n, n));
+  CHECK(!femu_fs_fp_fits(path, n, 1500U));
+  double seconds = (double)(clock() - start) / CLOCKS_PER_SEC;
+  CHECK(seconds < 1.0);
+  free(path);
+}

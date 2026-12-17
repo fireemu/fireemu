@@ -51,7 +51,7 @@ static void check_rows(void) {
   toml_node_t *apps = root.first->first;
   assert(apps->kind == TOML_TABLE_ARRAY && apps->first == first && first == apps->last && first->header_defined);
   toml_node_t one = {.key = femu_slice_from_cstr("i"), .kind = TOML_VALUE, .value_kind = TOML_V_INTEGER, .as.integer = 1};
-  node_append(first, &one);
+  node_append(&parser, first, &one);
   toml_node_t *second = new_row(&parser);
   if (second == NULL) {
     assert(capacity == 3U && apps->last == first && first->next == NULL);
@@ -62,7 +62,7 @@ static void check_rows(void) {
   assert(apps->first == first && first->first == &one && first->last == &one);
   assert(apps->last == second && first->next == second && second->first == NULL && second->next == NULL);
   toml_node_t two = {.key = one.key, .kind = TOML_VALUE, .value_kind = TOML_V_INTEGER, .as.integer = 2};
-  node_append(second, &two);
+  node_append(&parser, second, &two);
   toml_buf_t out = {0};
   bool serialized = toml_serialize(&root, &out);
   assert(serialized == !out.oom);
@@ -104,8 +104,8 @@ static void check_conflict(toml_kind_t kind) {
   toml_node_t old = {.key = path.parts[1], .kind = kind};
   toml_node_t parent = {.key = path.parts[0], .kind = TOML_TABLE};
   toml_node_t root = {.kind = TOML_TABLE, .value_kind = TOML_V_TABLE};
-  node_append(&root, &parent);
-  node_append(&parent, &old);
+  node_append_item(&root, &parent); /* the parser below has no key index, so lookups walk the children */
+  node_append_item(&parent, &old);
   femu_toml_diag_t diag = {0};
   toml_t parser = {.s = (const uint8_t *)"[[appCheck.apps]]", .len = 17U, .diag = &diag, .stage = FEMU_TOML_TABLE};
   toml_node_t row = {.kind = TOML_TABLE, .header_defined = true};

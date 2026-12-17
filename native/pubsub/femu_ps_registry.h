@@ -157,9 +157,7 @@ bool femu_ps_subscription_config_validate(const femu_ps_subscription_config_t *c
 bool femu_ps_subscription_config_validate_production(const femu_ps_subscription_config_t *config,
                                                      femu_ps_error_t *err);
 /* `resolved_retention`: the requested window, or seven days. */
-femu_ps_duration_t femu_ps_subscription_resolved_retention(const femu_ps_subscription_config_t *config)
-  _ensures(return.seconds == (config->has_message_retention ? config->message_retention.seconds : 604800))
-  _ensures(return.nanos == (config->has_message_retention ? config->message_retention.nanos : 0));
+femu_ps_duration_t femu_ps_subscription_resolved_retention(const femu_ps_subscription_config_t *config);
 
 /* The fields one `UpdateSubscription` replaces (`SubscriptionUpdate`, subscription.rs:88). A field whose `set_*` is
  * false keeps its stored value. */

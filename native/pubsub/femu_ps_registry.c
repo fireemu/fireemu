@@ -429,8 +429,17 @@ bool femu_ps_subscription_config_validate(const femu_ps_subscription_config_t *c
   return true;
 }
 
+/* The retention a subscription keeps: its own, or seven days when it sets none. It takes the flag and the duration, not
+ * the configuration, whose pointers PAL --portable cannot lay out. */
+static femu_ps_duration_t femu_ps_resolved_retention_of(bool has_retention, femu_ps_duration_t retention)
+  _ensures(return.seconds == (has_retention ? retention.seconds : 604800))
+  _ensures(return.nanos == (has_retention ? retention.nanos : 0))
+{
+  return has_retention ? retention : seconds_of(604800);
+}
+
 femu_ps_duration_t femu_ps_subscription_resolved_retention(const femu_ps_subscription_config_t *c) {
-  return c->has_message_retention ? c->message_retention : seconds_of(604800);
+  return femu_ps_resolved_retention_of(c->has_message_retention, c->message_retention);
 }
 
 /* `validate_labels` over a map: pair by pair in key byte order (the reference iterates a `BTreeMap`). A sorted input
@@ -612,17 +621,25 @@ bool femu_ps_paginate(const femu_slice_t *names, size_t count, int32_t page_size
 typedef struct {
   uint8_t *base; /* NULL while measuring */
   size_t used;
+  bool too_big; /* a body would pass 2^64 - 17 bytes: blob_build refuses it */
 } blob_t;
 
-_Static_assert(_Alignof(femu_slice_t) <= 16 && _Alignof(femu_ps_attr_t) <= 16, "femu_ps_align_up takes alignments up to 16");
-static void *blob_take(blob_t *b, size_t size, size_t align) {
-  size_t at = femu_ps_align_up(b->used, align); /* align is 1 or the alignment of a slice or an attribute, at most 16 */
-  b->used = at + size;
+_Static_assert(_Alignof(femu_slice_t) <= 16 && _Alignof(femu_ps_attr_t) <= 16 && _Alignof(femu_ps_filter_t) <= 16 &&
+                   _Alignof(femu_ps_binding_t) <= 16 && sizeof(size_t) == sizeof(uint64_t),
+               "femu_ps_blob_span takes alignments of 1, 2, 4, 8 or 16 and 64-bit sizes");
+/* Room for `count` items of `width` bytes; NULL while measuring and once the body is too big. */
+static void *blob_take(blob_t *b, size_t count, size_t width, size_t align) {
+  uint64_t at = 0U, end = 0U;
+  if (b->too_big || !femu_ps_blob_span(b->used, count, width, align, &at, &end)) {
+    b->too_big = true;
+    return NULL;
+  }
+  b->used = (size_t)end;
   return b->base != NULL ? b->base + at : NULL;
 }
 
 static femu_slice_t blob_str(blob_t *b, femu_slice_t s) {
-  uint8_t *p = blob_take(b, s.len + 1U, 1U);
+  uint8_t *p = blob_take(b, s.len + 1U, 1U, 1U);
   if (p != NULL) {
     if (s.len > 0U) memcpy(p, s.ptr, s.len);
     p[s.len] = 0U;
@@ -636,7 +653,7 @@ static int attr_key_cmp(const void *a, const void *b) {
 
 /* Copies a map and sorts it by key (the reference keeps a `BTreeMap`). */
 static const femu_ps_attr_t *blob_attrs(blob_t *b, const femu_ps_attr_t *src, size_t count) {
-  femu_ps_attr_t *dst = blob_take(b, count * sizeof(femu_ps_attr_t), _Alignof(femu_ps_attr_t));
+  femu_ps_attr_t *dst = blob_take(b, count, sizeof(femu_ps_attr_t), _Alignof(femu_ps_attr_t));
   for (size_t i = 0U; i < count; i++) {
     femu_slice_t key = blob_str(b, src[i].key);
     femu_slice_t value = blob_str(b, src[i].value);
@@ -650,7 +667,7 @@ static const femu_ps_attr_t *blob_attrs(blob_t *b, const femu_ps_attr_t *src, si
 }
 
 static const femu_slice_t *blob_slices(blob_t *b, const femu_slice_t *src, size_t count) {
-  femu_slice_t *dst = blob_take(b, count * sizeof(femu_slice_t), _Alignof(femu_slice_t));
+  femu_slice_t *dst = blob_take(b, count, sizeof(femu_slice_t), _Alignof(femu_slice_t));
   for (size_t i = 0U; i < count; i++) {
     femu_slice_t item = blob_str(b, src[i]);
     if (dst != NULL) dst[i] = item;
@@ -662,8 +679,9 @@ static const femu_slice_t *blob_slices(blob_t *b, const femu_slice_t *src, size_
 typedef void (*blob_copier_t)(blob_t *b, const void *src, void *view);
 
 static void *blob_build(blob_copier_t copy, const void *src, void *view) {
-  blob_t b = {NULL, 0U};
+  blob_t b = {NULL, 0U, false};
   copy(&b, src, view);
+  if (b.too_big) return NULL;
   uint8_t *base = ps_alloc(b.used);
   if (base == NULL) return NULL;
   b.base = base;
@@ -704,7 +722,7 @@ static void copy_subscription(blob_t *b, const void *src_, void *view_) {
   v.config = *c;
   v.filter = NULL;
   if (src->filter != NULL) {
-    femu_ps_filter_t *f = blob_take(b, sizeof(femu_ps_filter_t), _Alignof(femu_ps_filter_t));
+    femu_ps_filter_t *f = blob_take(b, 1U, sizeof(femu_ps_filter_t), _Alignof(femu_ps_filter_t));
     if (f != NULL) memcpy(f, src->filter, sizeof(femu_ps_filter_t));
     v.filter = f;
   }
@@ -737,7 +755,7 @@ typedef struct {
 /* Bindings keep the caller's order, repeats included (iam.rs:19). */
 static void copy_bindings(blob_t *b, const void *src_, void *view_) {
   const bindings_t *src = src_;
-  femu_ps_binding_t *dst = blob_take(b, src->count * sizeof(femu_ps_binding_t), _Alignof(femu_ps_binding_t));
+  femu_ps_binding_t *dst = blob_take(b, src->count, sizeof(femu_ps_binding_t), _Alignof(femu_ps_binding_t));
   for (size_t i = 0U; i < src->count; i++) {
     femu_slice_t role = blob_str(b, src->bindings[i].role);
     const femu_slice_t *members = blob_slices(b, src->bindings[i].members, src->bindings[i].member_count);
@@ -862,16 +880,11 @@ static bool vec_find(const vec_t *v, key_of_t key_of, femu_slice_t key, size_t *
   size_t lo = 0U;
   size_t hi = v->count;
   while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
+    size_t mid = femu_ps_bisect_mid(lo, hi);
     int c = slice_cmp(key_of(v->items[mid]), key);
-    if (c == 0) {
+    if (femu_ps_bisect_step(lo, hi, c < 0 ? -1 : (c > 0 ? 1 : 0), &lo, &hi)) {
       *at = mid;
       return true;
-    }
-    if (c < 0) {
-      lo = mid + 1U;
-    } else {
-      hi = mid;
     }
   }
   *at = lo;
@@ -1336,9 +1349,7 @@ static bool fail_no_sub(femu_ps_error_t *err, femu_slice_t key) {
   return fail_named(err, FEMU_PS_NOT_FOUND, "subscription ", key, " not found");
 }
 
-static bool is_push(const femu_ps_subscription_config_t *c)
-  _ensures(return == (c->push_endpoint.len != 0))
-{
+static bool is_push(const femu_ps_subscription_config_t *c) {
   return c->push_endpoint.len != 0U;
 }
 

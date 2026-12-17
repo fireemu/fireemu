@@ -55,8 +55,9 @@ def sample(binary, reference, sdk, root, row, count=None):
     ready, log = root / "ready.json", root / "daemon.log"
     args = [binary, "up", "--only", "functions", "--project", PROJECT, "--config", "settings.json",
             "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
-            "--functions-port", "0", "--tasks-port", "0", "--ui-port", "auto"]
-    args += (["--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"] if reference else
+            "--functions-port", "0", "--tasks-port", "0", "--eventarc-port", "0", "--ui-port", "auto"]
+    # Both get a free Eventarc port: on the default one, a busy 9299 makes the native warn and the outputs differ.
+    args += (["--hub-port", "auto", "--logging-port", "0"] if reference else
              ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"])
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "TMPDIR": str(root)}
     # A reference built outside a release package finds its Node runner only through this variable.

@@ -3,6 +3,7 @@
 #include "femu_toml_scan.h"
 #include "femu_toml_lex.h"
 #include "femu_toml_value.h"
+#include "femu_key_index.h"
 #include "femu_json.h"
 #include <inttypes.h>
 #include <stdarg.h>
@@ -35,7 +36,29 @@ typedef struct {
   femu_arena_t *arena;
   bool failed;
   bool has_private;
+  struct toml_index *index; /* shared by copies of the parser; NULL: lookups walk the children */
 } toml_t;
+
+/* One entry of the key index: `child` is the child of `parent` whose key hashes to `hash`. */
+typedef struct {
+  const toml_node_t *parent;
+  toml_node_t *child;
+  uint64_t hash;
+} toml_slot_t;
+
+/* Keyed children a document has before the index is built: small documents (configuration files) walk the
+ * children, which is cheaper than hashing. */
+#define TOML_INDEX_FROM 32U
+
+/* The key index: open addressing, at most half full. Until `early_count` reaches TOML_INDEX_FROM, children are only
+ * listed in `early` and lookups walk the children. `off`: a growth failed, so lookups walk the children. */
+struct toml_index {
+  toml_slot_t *slots;
+  uint64_t cap, count;
+  bool off;
+  size_t early_count;
+  toml_slot_t early[TOML_INDEX_FROM];
+};
 
 static femu_toml_span_t span(size_t start, size_t end) {
   return (femu_toml_span_t){true, start, end};
@@ -98,14 +121,29 @@ void femu_toml_message(const femu_toml_diag_t *d, char *out, size_t cap) {
 }
 
 /* For the contracts: the byte `k` places after `pos`, or -1 past the end, as toml_peek reads it. */
-#define TOML_PEEK_AT(t, pos, k) ((_specint)pos + k < (_specint)t->len ? (int)t->s[pos + k] : -1)
+#define TOML_BYTE_AT(s, len, pos, k) ((_specint)pos + k < (_specint)len ? (int)s[pos + k] : -1)
 
-static int toml_peek(const toml_t *t, size_t ahead)
-  _requires(t->len <= t->s._length)
-  _ensures(return == TOML_PEEK_AT(t, t->pos, ahead))
+/* The byte `ahead` after `pos` in `s[0..len)`, -1 past the end. The parser state holds pointers, so the decisions take
+ * the bytes and positions themselves (PAL --portable cannot check struct layouts with pointer fields). */
+static int toml_byte_at(_array const uint8_t *s, size_t len, size_t pos, size_t ahead)
+  _requires(len <= s._length)
+  _ensures(return == TOML_BYTE_AT(s, len, pos, ahead))
 {
   /* `pos < len` first, so `len - pos` cannot wrap; the same answer as `pos + ahead < len`. */
-  return t->pos < t->len && ahead < t->len - t->pos ? (int)t->s[t->pos + ahead] : -1;
+  return pos < len && ahead < len - pos ? (int)s[pos + ahead] : -1;
+}
+
+/* The width of the line break at `pos` of `s[0..len)`: 1 for LF, 2 for CR LF, else 0. */
+static size_t toml_break_at(_array const uint8_t *s, size_t len, size_t pos)
+  _requires(len <= s._length)
+  _ensures(return == (TOML_BYTE_AT(s, len, pos, 0) == 10 ? 1 :
+                      ((TOML_BYTE_AT(s, len, pos, 0) == 13 && TOML_BYTE_AT(s, len, pos, 1) == 10) ? 2 : 0)))
+{
+  return femu_toml_break_width((uint8_t)toml_byte_at(s, len, pos, 0U), (uint8_t)toml_byte_at(s, len, pos, 1U));
+}
+
+static int toml_peek(const toml_t *t, size_t ahead) {
+  return toml_byte_at(t->s, t->len, t->pos, ahead);
 }
 
 
@@ -139,15 +177,8 @@ static bool toml_end_of_line(toml_t *t) {
   return true;
 }
 
-static bool toml_line_break(toml_t *t)
-  _requires(t->len <= t->s._length)
-  _ensures(t->len == _old(t->len))
-  _ensures((_specint)t->pos == (_specint)_old(t->pos) +
-           (TOML_PEEK_AT(t, _old(t->pos), 0) == 10 ? 1 :
-            ((TOML_PEEK_AT(t, _old(t->pos), 0) == 13 && TOML_PEEK_AT(t, _old(t->pos), 1) == 10) ? 2 : 0)))
-  _ensures(return == (t->pos != _old(t->pos)))
-{
-  size_t width = femu_toml_break_width((uint8_t)toml_peek(t, 0U), (uint8_t)toml_peek(t, 1U));
+static bool toml_line_break(toml_t *t) {
+  size_t width = toml_break_at(t->s, t->len, t->pos);
   t->pos += width;
   return width != 0U;
 }
@@ -364,17 +395,100 @@ static toml_node_t *node_new(toml_t *t, femu_slice_t key, toml_kind_t kind) {
   return n;
 }
 
-static toml_node_t *node_child(toml_node_t *table, femu_slice_t key) {
-  for (toml_node_t *n = table->first; n != NULL; n = n->next) {
-    if (femu_slice_eq(n->key, key)) return n;
+static uint64_t index_hash(const toml_node_t *parent, femu_slice_t key) {
+  uint64_t seed = 14695981039346656037ULL ^ ((uint64_t)(uintptr_t)parent * 0x9E3779B97F4A7C15ULL);
+  return femu_key_index_hash(seed, key.ptr, key.len);
+}
+
+/* Puts an entry in slots known to have room. */
+static void index_place(toml_slot_t *slots, uint64_t cap, toml_slot_t entry) {
+  for (uint64_t step = 0U; step < cap; step++) {
+    toml_slot_t *slot = &slots[femu_key_index_slot(entry.hash, step, cap)];
+    if (slot->child == NULL) {
+      *slot = entry;
+      return;
+    }
+  }
+}
+
+static void index_insert(struct toml_index *ix, const toml_node_t *parent, toml_node_t *child);
+
+/* Records `child` under `parent`; a failed growth turns the index off rather than failing the parse. */
+static void index_add(toml_t *t, const toml_node_t *parent, toml_node_t *child) {
+  struct toml_index *ix = t->index;
+  if (ix == NULL || ix->off) return;
+  if (ix->early_count < TOML_INDEX_FROM) {
+    ix->early[ix->early_count++] = (toml_slot_t){parent, child, 0U};
+    if (ix->early_count < TOML_INDEX_FROM) return;
+    /* The last early child: record them all. A failure turns the index off part way, and lookups then walk. */
+    for (size_t i = 0U; i < TOML_INDEX_FROM && !ix->off; i++) index_insert(ix, ix->early[i].parent, ix->early[i].child);
+    return;
+  }
+  index_insert(ix, parent, child);
+}
+
+/* Records `child` under `parent` in the hash slots; a failed growth turns the index off. */
+static void index_insert(struct toml_index *ix, const toml_node_t *parent, toml_node_t *child) {
+  uint64_t cap = 0U;
+  uint32_t room = femu_key_index_room(ix->count, ix->cap, &cap);
+  if (room == 2U) {
+    ix->off = true;
+    return;
+  }
+  if (room == 1U) {
+    toml_slot_t *grown = (toml_slot_t *)calloc((size_t)cap, sizeof(toml_slot_t));
+    if (grown == NULL) {
+      ix->off = true;
+      return;
+    }
+    for (uint64_t i = 0U; i < ix->cap; i++) {
+      if (ix->slots[i].child != NULL) index_place(grown, cap, ix->slots[i]);
+    }
+    free(ix->slots);
+    ix->slots = grown;
+    ix->cap = cap;
+  }
+  index_place(ix->slots, ix->cap, (toml_slot_t){parent, child, index_hash(parent, child->key)});
+  ix->count++;
+}
+
+static void index_free(toml_t *t) {
+  if (t->index == NULL) return;
+  free(t->index->slots);
+  t->index->slots = NULL;
+  t->index = NULL;
+}
+
+/* The child of `table` named `key`. Keys are unique among a table's children (a second one is refused before it is
+ * added), so the index answers what walking the children would. */
+static toml_node_t *node_child(toml_t *t, toml_node_t *table, femu_slice_t key) {
+  const struct toml_index *ix = t->index;
+  if (ix == NULL || ix->off || ix->early_count < TOML_INDEX_FROM) {
+    for (toml_node_t *n = table->first; n != NULL; n = n->next) {
+      if (femu_slice_eq(n->key, key)) return n;
+    }
+    return NULL;
+  }
+  uint64_t hash = index_hash(table, key);
+  for (uint64_t step = 0U; step < ix->cap; step++) {
+    const toml_slot_t *slot = &ix->slots[femu_key_index_slot(hash, step, ix->cap)];
+    if (slot->child == NULL) return NULL;
+    if (slot->hash == hash && slot->parent == table && femu_slice_eq(slot->child->key, key)) return slot->child;
   }
   return NULL;
 }
 
-static void node_append(toml_node_t *table, toml_node_t *child) {
-  if (table->last == NULL) table->first = child;
-  else table->last->next = child;
-  table->last = child;
+/* Appends an array item or a row of a table of arrays: these are never looked up by key. */
+static void node_append_item(toml_node_t *list, toml_node_t *item) {
+  if (list->last == NULL) list->first = item;
+  else list->last->next = item;
+  list->last = item;
+}
+
+/* Appends a keyed child of a table and records it in the key index. */
+static void node_append(toml_t *t, toml_node_t *table, toml_node_t *child) {
+  node_append_item(table, child);
+  index_add(t, table, child);
 }
 
 
@@ -395,7 +509,7 @@ static bool toml_cannot_extend(toml_t *t, const toml_node_t *value, size_t at) {
 static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const toml_key_t *key, size_t count, bool dotted, bool in_inline) {
   toml_node_t *cur = root;
   for (size_t i = 0U; i < count; i++) {
-    toml_node_t *next = node_child(cur, key->parts[i]);
+    toml_node_t *next = node_child(t, cur, key->parts[i]);
     if (next == NULL) {
       next = node_new(t, key->parts[i], TOML_TABLE);
       if (next == NULL) {
@@ -405,7 +519,7 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const toml_key_t *ke
       next->at = key->at[i];
       if (t->has_private) next->end = token_end(t, next->at);
       next->dotted = dotted;
-      node_append(cur, next);
+      node_append(t, cur, next);
     } else if (next->kind == TOML_VALUE) {
       if (in_inline && next->value_kind == TOML_V_TABLE) (void)toml_duplicate_key(t, key->at[i]);
       else (void)toml_cannot_extend(t, next, key->at[i]);
@@ -428,10 +542,10 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const toml_key_t *ke
 /* Store the value just read as the leaf `key->parts[count - 1]` of `table`. */
 static bool toml_put_leaf(toml_t *t, toml_node_t *table, const toml_key_t *key, size_t start, toml_node_t *leaf) {
   size_t last = key->count - 1U;
-  if (node_child(table, key->parts[last]) != NULL) return toml_duplicate_key(t, key->at[last]);
+  if (node_child(t, table, key->parts[last]) != NULL) return toml_duplicate_key(t, key->at[last]);
   leaf->at = start;
   leaf->end = t->pos;
-  node_append(table, leaf);
+  node_append(t, table, leaf);
   return true;
 }
 
@@ -485,7 +599,7 @@ static bool toml_array(toml_t *t, toml_node_t *out, uint32_t depth) {
     item->at = t->pos;
     if (!toml_value(t, item, depth)) return false;
     item->end = t->pos;
-    node_append(out, item);
+    node_append_item(out, item);
     if (!toml_skip_blank(t)) return false;
     if (t->pos >= t->len) return toml_fail_at(t, t->pos, "unterminated array");
     if (t->s[t->pos] == ',') {
@@ -809,25 +923,33 @@ typedef struct {
 _Static_assert(DT_DIGITS == 0 && DT_DASH == 1 && DT_COLON == 2 && DT_DOT == 3 && DT_T == 4 && DT_SPACE == 5 &&
                DT_Z == 6 && DT_PLUS == 7 && DT_UNKNOWN == 8, "femu_toml_dt_kind numbers the kinds in this order");
 
-static bool dt_next(toml_dt_lexer_t *lx, toml_dt_token_t *tk)
-  _requires(lx->end <= lx->s._length)
-  _ensures(lx->end == _old(lx->end))
-  _ensures(return == (_old(lx->pos) < lx->end))
-  _ensures(!return ==> lx->pos == _old(lx->pos))
-  _ensures(return ==> (tk->at == _old(lx->pos) && tk->at < lx->pos && lx->pos <= lx->end &&
-                       (_specint)lx->pos == (_specint)tk->at + (_specint)tk->len))
-  _ensures(return ==> (uint32_t)tk->kind == FEMU_TOML_DT_KIND(lx->s[tk->at]))
-  _ensures((return && (uint32_t)tk->kind == 0) ==>
-           (_forall(size_t j, (tk->at <= j && j < lx->pos) ==> (lx->s[j] >= 48 && lx->s[j] <= 57)) &&
-            (lx->pos < lx->end ==> (lx->s[lx->pos] < 48 || lx->s[lx->pos] > 57))))
-  _ensures((return && (uint32_t)tk->kind >= 1 && (uint32_t)tk->kind <= 7) ==> tk->len == 1)
-  _ensures((return && (uint32_t)tk->kind == 8) ==> lx->pos == lx->end)
+/* One token of toml_datetime's Lexer at `pos` of `s[0..end)`: its kind and length; false at the end. */
+static bool dt_token_at(_array const uint8_t *s, size_t end, size_t pos, _out uint32_t *kind, _out size_t *len)
+  _requires(end <= s._length)
+  _ensures(return == (pos < end))
+  _ensures(return ==> (*kind == FEMU_TOML_DT_KIND(s[pos]) && 1 <= *len && (_specint)pos + *len <= end))
+  _ensures((return && *kind == 0) ==>
+           (_forall(size_t j, (pos <= j && j < pos + *len) ==> (s[j] >= 48 && s[j] <= 57)) &&
+            ((_specint)pos + *len < end ==> (s[pos + *len] < 48 || s[pos + *len] > 57))))
+  _ensures((return && *kind >= 1 && *kind <= 7) ==> *len == 1)
+  _ensures((return && *kind == 8) ==> (_specint)pos + *len == end)
 {
-  if (lx->pos >= lx->end) return false;
-  uint32_t kind = femu_toml_dt_kind(lx->s[lx->pos]);
-  size_t len = 1U;
-  if (kind == 0U) len = femu_decimal_end(lx->s, lx->end, lx->pos + 1U) - lx->pos;
-  if (kind == 8U) len = lx->end - lx->pos;
+  *kind = 8U;
+  *len = 0U;
+  if (pos >= end) return false;
+  uint32_t k = femu_toml_dt_kind(s[pos]);
+  size_t n = 1U;
+  if (k == 0U) n = femu_decimal_end(s, end, pos + 1U) - pos;
+  if (k == 8U) n = end - pos;
+  *kind = k;
+  *len = n;
+  return true;
+}
+
+static bool dt_next(toml_dt_lexer_t *lx, toml_dt_token_t *tk) {
+  uint32_t kind = 0U;
+  size_t len = 0U;
+  if (!dt_token_at(lx->s, lx->end, lx->pos, &kind, &len)) return false;
   tk->at = lx->pos;
   tk->kind = (toml_dt_kind_t)kind;
   tk->len = len;
@@ -1104,16 +1226,16 @@ static bool toml_append_table(toml_t *t, toml_node_t *root, const toml_key_t *ke
   toml_node_t *parent = toml_walk(t, root, key, key->count - 1U, false, false);
   if (parent == NULL) return false;
   size_t last = key->count - 1U;
-  toml_node_t *array = node_child(parent, key->parts[last]);
+  toml_node_t *array = node_child(t, parent, key->parts[last]);
   if (array != NULL && array->kind != TOML_TABLE_ARRAY) return toml_duplicate_key(t, key->at[last]);
   if (array == NULL) {
     array = node_new(t, key->parts[last], TOML_TABLE_ARRAY);
     if (array == NULL) return toml_oom(t, key->at[0]);
     array->at = key->header_at;
     array->end = key->header_end;
-    node_append(parent, array);
+    node_append(t, parent, array);
   }
-  node_append(array, row);
+  node_append_item(array, row);
   return true;
 }
 
@@ -1122,11 +1244,11 @@ static bool toml_define_table(toml_t *t, toml_node_t *root, const toml_key_t *ke
   toml_node_t *parent = toml_walk(t, root, key, key->count - 1U, false, false);
   if (parent == NULL) return false;
   size_t last = key->count - 1U;
-  toml_node_t *table = node_child(parent, key->parts[last]);
+  toml_node_t *table = node_child(t, parent, key->parts[last]);
   if (table == NULL) {
     table = node_new(t, key->parts[last], TOML_TABLE);
     if (table == NULL) return toml_oom(t, key->at[0]);
-    node_append(parent, table);
+    node_append(t, parent, table);
   } else if (table->kind != TOML_TABLE || table->header_defined || table->dotted) {
     return toml_duplicate_key(t, key->at[last]);
   }
@@ -1220,7 +1342,15 @@ femu_toml_status_t femu_toml_parse(femu_slice_t text, femu_arena_t *arena, femu_
   size_t start = text.len >= 3U && memcmp(text.ptr, "\xef\xbb\xbf", 3U) == 0 ? 3U : 0U;
   toml_t parser = {.pos = start, .s = text.ptr, .len = text.len, .arena = arena,
                    .diag = &result->primary, .stage = FEMU_TOML_TABLE};
-  if (toml_convert(&parser, &result->root)) return FEMU_TOML_OK;
+  struct toml_index index; /* `early` is written before it is read */
+  index.slots = NULL;
+  index.cap = index.count = 0U;
+  index.off = false;
+  index.early_count = 0U;
+  parser.index = &index;
+  bool converted = toml_convert(&parser, &result->root);
+  index_free(&parser);
+  if (converted) return FEMU_TOML_OK;
   if (parser.oom) return FEMU_TOML_OOM;
   toml_t scan = {.pos = start, .s = text.ptr, .len = text.len, .diag = &result->structure, .stage = FEMU_TOML_STRUCTURE};
   (void)toml_scan_document(&scan);
