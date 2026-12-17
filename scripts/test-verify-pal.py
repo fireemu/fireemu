@@ -136,6 +136,34 @@ def exercise_unchecked():
                 "let utf = 'é' let s = \"(* not a comment\" let t = \"it's\"",
                 # A pragma's name inside a string is no pragma (third review, S1).
                 "let tag = \"#set-options\" let alias = \"#utf-8\""]
+    # PAL's module of a constant global: its layout axioms only, and the element axiom only beside a constant value.
+    table = ("module Global_kT\nassume val addr_var_kT : ptr\n"
+             "assume val addr_var_kT_not_null : squash (not (is_null addr_var_kT))\n"
+             "let var_kT : (s: Seq.seq int { Seq.length s == 2 }) = (const_seq_with_len [1; 2])\n"
+             "assume val elem_off_var_kT : (i: SizeT.t { SizeT.v i < 2 }) -> (o: SizeT.t { SizeT.v o == 4 * SizeT.v i })\n"
+             "assume val acquire_elem_var_kT : (i: SizeT.t { SizeT.v i < 2 }) -> stt_ghost unit emp_inames emp\n"
+             "  (fun _ -> exists* (p: perm). int_pts_to (addr_var_kT +! elem_off_var_kT i) p (Seq.index var_kT (SizeT.v i)))\n")
+    assert diagnostics.unchecked(table, "Global_kT.fst") is None, diagnostics.unchecked(table, "Global_kT.fst")
+    for bad in (table.replace("squash (not (is_null addr_var_kT))", "squash False"),
+                table + "assume val boom : squash False\n",
+                table.replace("let var_kT", "let other_kT"),
+                table.replace("Seq.index var_kT", "Seq.index other_kT")):
+        assert diagnostics.unchecked(bad, "Global_kT.fst"), bad
+    assert diagnostics.unchecked(table, "Global_kU.fst") and diagnostics.unchecked(table, "Spec.fst")
+    scalar = ("module Global_kS\nassume val addr_var_kS : ptr\n"
+              "assume val addr_var_kS_not_null : squash (not (is_null addr_var_kS))\n"
+              "assume val var_kS : struct_json\n"
+              "assume val acquire_var_kS : unit -> stt_ghost unit emp_inames emp\n"
+              "  (fun _ -> exists* (p: perm). struct_json_pts_to addr_var_kS p var_kS)\n")
+    assert diagnostics.unchecked(scalar, "Global_kS.fst") is None, diagnostics.unchecked(scalar, "Global_kS.fst")
+    for bad in (scalar.replace(": struct_json\n", ": False\n"), scalar.replace(": struct_json\n", ": empty\n"),
+                scalar.replace("assume val var_kS : struct_json\n", ""),
+                scalar.replace("addr_var_kS p var_kS", "addr_var_kS p other")):
+        assert diagnostics.unchecked(bad, "Global_kS.fst"), bad
+    # Options that only remove facts are harmless; adding facts or naming no `*` is not.
+    assert diagnostics.unchecked("#push-options \"--using_facts_from '* -S.t_repr -S.u'\"") is None
+    for options in ("'* +S.t'", "'S.t'", "'* -S.t' --lax", "'*'"):
+        assert diagnostics.unchecked(f"#push-options \"--using_facts_from {options}\""), options
     for source in refused:
         assert diagnostics.unchecked(source), source
     for source in accepted:
@@ -230,18 +258,45 @@ def exercise_plan(root):
     assert "no registered kernel proves" in scenario("unregistered", caller, callee, deps, registered=False)
     # The kernel proves g in FuncImpl_g.fst, which also opens the interface of g's own callee h (proved in the same
     # kernel): still the same contract.
-    def opening_kernels(open_line, interface_h=None):
+    def opening_kernels(open_line, interface_h=None, spec="module Spec\nlet v = 1"):
         files = {"FuncImpl_g.fst": "module FuncImpl_g\n" + HEADER + open_line + "\n" + CONTRACT + "{\n  ()\n}",
                  "FuncImpl_h.fst": "module FuncImpl_h\n" + contract("h", "True") + "{\n  ()\n}",
                  "Func_h.fsti": interface_h or "module Func_h\n" + contract("h", "True"),
-                 "Spec.fst": "module Spec\nlet v = 1"}
+                 "Spec.fst": spec}
         rules = {"FuncImpl_g.fst": ["Func_h.fsti", "Spec.fst"], "FuncImpl_h.fst": [], "Func_h.fsti": []}
         return [("caller", "a.c", ["f"], caller, {"FuncImpl_f.fst": ["Func_g.fsti"]}, deps),
                 ("callee", "b.c", ["g", "h"], files, rules, None)]
     found = run_plan("opens-callee", opening_kernels("open Func_h"))
     assert found is None, found
-    # Any other open still counts: the interfaces then differ.
-    assert "no registered kernel proves" in run_plan("opens-other", opening_kernels("open Spec"))
+    # Another module opened on one side only is left out when it declares no name the contract uses unqualified
+    # (PAL opens every earlier specification module of the translation unit), and counts when it may.
+    assert run_plan("opens-unrelated", opening_kernels("open Spec")) is None
+    for shadow in ("let emp = True", "let pure (p: prop) = True", "type int = bool", "include FStar.Mul"):
+        assert "no registered kernel proves" in run_plan(
+            f"opens-shadow-{len(shadow)}", opening_kernels("open Spec", spec=f"module Spec\n{shadow}")), shadow
+    # The caller's interface opens a module the prover's does not, and loads it only for that: harmless when it declares
+    # nothing the contract uses (a PAL struct module: names that start with its type's), refused otherwise.
+    for extra, harmless in (("module Extra\nlet w = 1", True),
+                            ("module Struct_s\nnoeq type struct_s = { fld_a : int }\nlet struct_s_pts_to = 1", True),
+                            ("module Struct_s\nnoeq type struct_s = { fld_a : int }\nlet emp = 1", False),
+                            ("module Extra\nlet emp = 1", False)):
+        module = extra.split("\n")[0].split()[1]
+        opened = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + f"open {module}\n" + CONTRACT,
+                                 f"{module}.fst": extra})
+        found = scenario(f"caller-opens-{len(extra)}", opened, callee, deps + [f"{module}.fst"],
+                         caller_rules={"FuncImpl_f.fst": ["Func_g.fsti"], "Func_g.fsti": [f"{module}.fst"],
+                                       f"{module}.fst": []})
+        assert (found is None) == harmless, (extra, found)
+    # A contract that uses a name of the struct module's own, or one of its fields: the open counts.
+    for name in ("struct_s_size", "fld_a"):
+        claim = CONTRACT.replace("x > 0", f"x > {name}")
+        struct = "module Struct_s\nnoeq type struct_s = { fld_a : int }\nlet struct_s_size = 1"
+        opened = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + "open Struct_s\n" + claim,
+                                 "Struct_s.fst": struct})
+        proving = dict(callee, **{"Func_g.fst": "module Func_g\n" + HEADER + claim + "{\n  ()\n}"})
+        assert "no registered kernel proves" in scenario(
+            f"struct-name-{name}", opened, proving, deps + ["Struct_s.fst"],
+            caller_rules={"FuncImpl_f.fst": ["Func_g.fsti"], "Func_g.fsti": ["Struct_s.fst"], "Struct_s.fst": []}), name
     # An opened Func_h that declares more than func_h could change what a name in the contract means: it counts,
     # whether the extra declaration follows the signature, precedes it, or is indented.
     for name, extra in (("after", "\nlet x = 0"), ("indented", "\n  val x : int"), ("noeq", "\nnoeq type t = | A"),

@@ -113,8 +113,12 @@ def lexed(source):
     return "".join(code), "".join(bare), problem
 
 
+# `--using_facts_from '* -A.b ...'`: every fact but the ones named. Fewer facts can only make a proof fail.
+FEWER_FACTS = re.compile(r"--using_facts_from\s+'\*(?:\s+-[A-Za-z_][\w.']*)+'")
+
+
 def harmless_options(options):
-    words = options.split()
+    words = FEWER_FACTS.sub(" ", options).split()
     at = 0
     while at < len(words):
         name = words[at]
@@ -128,8 +132,54 @@ def harmless_options(options):
     return True
 
 
-def unchecked(source):
-    """The first construct in an F* module that lets a false statement through, or None."""
+def global_axioms(variable):
+    """The axioms PAL states of a constant global `variable` in its module Global_<variable>.fst, whitespace collapsed:
+    the global has an address, not null; element i sits at a fixed multiple of i; and reading element i may take some
+    permission to the element the module defines. They describe C's layout of a constant table; nothing else."""
+    x = re.escape(f"var_{variable}")
+    index = r"\(i: SizeT\.t \{ SizeT\.v i < \d+ \}\)"
+    return [re.compile(pattern) for pattern in (
+        rf"assume val addr_{x} : ptr",
+        rf"assume val addr_{x}_not_null : squash \(not \(is_null addr_{x}\)\)",
+        rf"assume val elem_off_{x} : {index} -> \(o: SizeT\.t \{{ SizeT\.v o == \d+ \* SizeT\.v i \}}\)",
+        rf"assume val acquire_elem_{x} : {index} -> stt_ghost unit emp_inames emp \(fun _ -> exists\* \(p: perm\)\. "
+        rf"\w+_pts_to \(addr_{x} \+! elem_off_{x} i\) p \(Seq\.index {x} \(SizeT\.v i\)\)\)",
+        # A constant scalar or struct: some permission to the value it holds, fixed or (an initializer PAL does not
+        # translate) unknown. PAL states neither of a global C may write (checked by hand, PAL of 2026-12).
+        rf"assume val acquire_{x} : unit -> stt_ghost unit emp_inames emp \(fun _ -> exists\* \(p: perm\)\. "
+        rf"\w+_pts_to addr_{x} p {x}\)",
+        # Of a type PAL generates or a machine integer, every one inhabited: an axiom of an empty type would prove False.
+        rf"assume val {x} : (?:(?:struct|union)_\w+|(?:FStar\.)?U?Int(?:8|16|32|64)\.t|(?:FStar\.)?SizeT\.t|bool)")]
+
+
+def without_global_axioms(source, name):
+    """`source` without the axioms of global_axioms when `name` is PAL's module of a global, else `source`. A
+    declaration is a line at the margin and the indented lines after it; each `assume` must be one of those axioms."""
+    named = re.fullmatch(r"Global_(\w+)\.fst", name or "")
+    if not named:
+        return source
+    axioms = global_axioms(named[1])
+    code = lexed(source)[0]
+    # Reading an element takes permission out of nothing, which holds only of a table nothing writes: the module must
+    # give the global a fixed value, PAL's constant sequence.
+    constant = re.search(rf"^let var_{re.escape(named[1])} : [^\n]*= \(const_seq_with_len ", code, re.MULTILINE)
+    # A constant whose value PAL leaves unknown is declared by an axiom of its own, and only with its acquire axiom.
+    scalar = re.search(rf"^(?:let|assume val) var_{re.escape(named[1])} : [\w.]+(?: =|\s*$)", code, re.MULTILINE) and \
+        re.search(rf"^assume val acquire_var_{re.escape(named[1])} : unit ->", code, re.MULTILINE)
+    kept = []
+    for declaration in re.split(r"\n(?=\S)", code):
+        flat = re.sub(r"\s+", " ", declaration).strip()
+        allowed = axioms[:2] + (axioms[2:4] if constant else []) + (axioms[4:] if scalar else [])
+        if flat.startswith("assume ") and any(axiom.fullmatch(flat) for axiom in allowed):
+            continue
+        kept.append(declaration)
+    return "\n".join(kept)
+
+
+def unchecked(source, name=None):
+    """The first construct in an F* module that lets a false statement through, or None. In PAL's module of a constant
+    global (`name` Global_<v>.fst) the axioms of its layout are allowed; see global_axioms."""
+    source = without_global_axioms(source, name)
     code, bare, problem = lexed(source)
     if problem:
         return problem
@@ -291,7 +341,7 @@ def generated_files(directory, listing, pulse, library):
     return inside, errors
 
 
-def generated_closure(directory, rules, start):
+def generated_closure(directory, rules, start, skip=()):
     """The generated files that F* loads for `start`, directly or not, by F*'s own dependency rules. The
     implementation of every interface in it is in it too: its text is part of what the interface means.
 
@@ -309,7 +359,7 @@ def generated_closure(directory, rules, start):
             waiting.append((name[:-1], False))
         for token in rules.get(name, ()):
             inner = generated_name(directory, token)
-            if inner and inner not in seen:
+            if inner and inner not in seen and inner.rsplit(".", 1)[0] not in skip:
                 waiting.append((inner, True))
     return seen
 
@@ -333,15 +383,17 @@ def interface_text(text, function, bare=()):
 HEADER_LINE = re.compile(r"\s*(?:module [\w.]+(?: = [\w.]+)?|open [\w.]+|#lang-pulse|#(?:set|push)-options \"[^\"\n]*\"|"
                          r"#pop-options)?\s*")
 def signature(code, function):
-    """From `fn func_<function>` to the body or the end, whitespace collapsed; None when there is no such line."""
+    """From `fn func_<function>` to the body or the end, whitespace collapsed, without `divergent`; None when there is
+    no such line."""
     head = re.search(rf"^(?:divergent\s+)?fn func_{re.escape(function)}\s*\(", code, re.MULTILINE)
     if not head:
         return None
     body = re.compile(r"^\{\s*$", re.MULTILINE).search(code, head.end())
-    return re.sub(r"\s+", " ", code[head.start():body.start() if body else len(code)]).strip()
+    # Whether the function may diverge does not change what the module declares.
+    return re.sub(r"^divergent ", "", re.sub(r"\s+", " ", code[head.start():body.start() if body else len(code)]).strip())
 
 
-def bare_interfaces(directory, text, functions):
+def bare_interfaces(directory, text, functions, kernels=()):
     """The modules `text` opens that are the generated interface of a function `h` the same kernel proves, declaring
     `fn func_<h>` and nothing else. A kernel that proves a function from its own callees opens their interfaces; such
     a module brings only `func_<h>` into scope, which a contract cannot name, so opening it does not change what the
@@ -352,17 +404,70 @@ def bare_interfaces(directory, text, functions):
     for module in re.findall(r"^open (Func_\w+)\s*$", lexed(text)[0], re.MULTILINE):
         function = module[len("Func_"):]
         path = directory / f"{module}.fsti"
-        # The module F* checks for h: Func_<h>.fst against this very interface, or FuncImpl_<h>.fst without it.
-        proved = next((directory / name for name in (f"{module}.fst", f"FuncImpl_{function}.fst")
-                       if (directory / name).is_file()), None) if function in functions else None
-        if not path.is_file() or proved is None:
+        # The module F* checks for h: Func_<h>.fst against this very interface, or FuncImpl_<h>.fst without it; in
+        # this kernel when it proves h, else in another registered kernel that does.
+        proofs = [next((directory / name for name in (f"{module}.fst", f"FuncImpl_{function}.fst")
+                        if (directory / name).is_file()), None)] if function in functions else []
+        proofs += [proved_interface(kernel["out"], function) for kernel in kernels
+                   if function in kernel["functions"] and kernel["out"] != directory]
+        proofs = [proof for proof in proofs if proof is not None]
+        if not path.is_file() or not proofs:
             continue
         code = lexed(path.read_text())[0]
         head = re.search(rf"^(?:divergent\s+)?fn func_{re.escape(function)}\s*\(", code, re.MULTILINE)
         if head and all(HEADER_LINE.fullmatch(line) for line in code[:head.start()].split("\n")) \
-                and signature(code, function) == signature(lexed(proved.read_text())[0], function):
+                and any(signature(code, function) == signature(lexed(proof.read_text())[0], function)
+                        for proof in proofs):
             found.add(module)
     return found
+
+
+FSTAR_KEYWORDS = set("""attributes noeq unopteq and assert assume begin by calc class decreases Effect effect else end
+ensure exception exists false friend fun function if in include inline inline_for_extraction instance introduce irreducible
+let logic match returns as module new new_effect layered_effect polymonadic_bind polymonadic_subcomp noextract of open
+opaque private quote range_of rec reifiable reify reflectable requires set_range_of sub_effect synth then total true try
+type unfold unfoldable val when with _ Lemma forall fn ghost atomic preserves ensures divergent
+mut""".split())
+STRUCT_LINE = re.compile(r"(?:noeq type|let|ghost fn|fn) (\w+)\b.*|[{}]\s*|returns\b.*|open [\w.]+\s*|module \w+(?: = [\w.]+)?\s*|"
+                         r"#(?:set|push|pop)-options\b.*|#lang-pulse\s*")
+
+
+def contract_names(code, function):
+    """The names the signature of `func_<function>` uses unqualified and does not bind itself: those an `open` could
+    change. Over-approximated: a keyword is left out, any other word that is not a binder counts."""
+    text = signature(code, function) or ""
+    used = set(re.findall(r"(?<![\w.'])[A-Za-z_][\w']*(?![\w'])(?!\.)", text))
+    bound = set(re.findall(r"(?:\(|\blet |\bfun |\bforall |exists\* |#)\s*\(?\s*([A-Za-z_][\w']*)\s*[:=]", text))
+    return used - bound - FSTAR_KEYWORDS
+
+
+def harmless_open(directory, module, names):
+    """Whether opening the generated `module` cannot change what any of `names` refers to: it declares none of them.
+    A struct module of PAL's declares only names that start with its type's name, and its fields; any other module
+    is taken to declare every word it holds. A module that includes another, or that is not generated here (a
+    library), is not harmless."""
+    path = next((directory / f"{module}.{suffix}" for suffix in ("fsti", "fst") if (directory / f"{module}.{suffix}").is_file()),
+                None)
+    if path is None:
+        return False
+    code = lexed(path.read_text())[0]
+    if re.search(r"(?<![\w.])include\b", code):
+        return False
+    if module.startswith("Struct_"):
+        stem = "struct_" + module[len("Struct_"):]
+        for line in code.split("\n"):
+            if not line or line[0].isspace():
+                continue
+            shape = STRUCT_LINE.fullmatch(line)
+            if not shape or (shape.group(1) is not None and not shape.group(1).startswith(stem)):
+                return False
+        fields = set(re.findall(r"\b(?:fld|own)_\w+", code))
+        return not any(name.startswith(stem) or name in fields for name in names)
+    return not (names & set(re.findall(r"[A-Za-z_][\w']*", code)))
+
+
+def opens(code):
+    return set(re.findall(r"^open ([\w.]+)\s*$", code, re.MULTILINE))
 
 
 def proved_interface(directory, function):
@@ -381,22 +486,36 @@ def proved_interface(directory, function):
 def vouching_kernel(kernels, caller, function):
     """A registered kernel, other than the caller, that proves the contract the caller's interface `Func_<function>.fsti`
     states, as (label, source), or None. The interfaces must say the same, and every generated module that F* loads
-    for the caller's interface, .fst and .fsti, must be one that F* loads for the kernel's proof, byte for byte."""
+    for the caller's interface, .fst and .fsti, must be one that F* loads for the kernel's proof, byte for byte.
+
+    The two translations may open different modules: PAL opens in an interface every specification module its
+    translation unit defined earlier, and a kernel opens the interfaces of its callees. An `open` that only one side has
+    is left out of the comparison when it cannot change a name the contract uses (bare_interfaces, harmless_open);
+    a module the caller loads only through such an open is then not compared either (the caller's own job checks it)."""
     name = f"Func_{function}.fsti"
     callee = caller["out"] / name
     text = callee.read_text()
-    wanted, weaker = interface_text(text, function, bare_interfaces(caller["out"], text, caller["functions"]))
-    modules = generated_closure(caller["out"], caller["rules"], name) - {name}
+    code = lexed(text)[0]
+    names = contract_names(code, function)
+    bare = bare_interfaces(caller["out"], text, caller["functions"], kernels)
     for kernel in kernels:
         if function not in kernel["functions"] or kernel is caller:
             continue
         proved = proved_interface(kernel["out"], function)
         if proved is None:
             continue
-        text = proved.read_text()
-        stated, divergent = interface_text(text, function, bare_interfaces(kernel["out"], text, kernel["functions"]))
+        proof = proved.read_text()
+        proof_code = lexed(proof)[0]
+        theirs = opens(proof_code)
+        mine = opens(code)
+        dropped_mine = {m for m in mine - theirs if harmless_open(caller["out"], m, names)}
+        dropped_theirs = {m for m in theirs - mine if harmless_open(kernel["out"], m, names)}
+        wanted, weaker = interface_text(text, function, bare | dropped_mine)
+        stated, divergent = interface_text(
+            proof, function, bare_interfaces(kernel["out"], proof, kernel["functions"], kernels) | dropped_theirs)
         if stated != wanted or (divergent and not weaker):
             continue
+        modules = generated_closure(caller["out"], caller["rules"], name, dropped_mine) - {name}
         loaded = generated_closure(kernel["out"], kernel["rules"], proved.name)
         if all(module in loaded and (kernel["out"] / module).read_bytes() == (caller["out"] / module).read_bytes()
                for module in modules):
@@ -425,7 +544,7 @@ def plan_kernel(kernel, kernels, pulse, library):
             else:
                 trust[generated.group(2)] = vouch
             continue
-        construct = unchecked((directory / name).read_text())
+        construct = unchecked((directory / name).read_text(), name)
         if construct:
             errors.append(f"{name}: {construct} switches checking off")
         if suffix == "fsti" and not (directory / f"{stem}.fst").is_file():
