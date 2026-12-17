@@ -26,7 +26,8 @@ uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
   return 2U;
 }
 
-#ifndef C2PULSE
+/* The whole file is visible to PAL: scripts/verify-pal.sh translates only the functions it lists
+ * (--only-function), so the rest needs no guard. */
 
 #include <errno.h>
 #include <math.h>
@@ -155,7 +156,7 @@ struct cel_ast_expr {
     } slice_v;
     struct {
       cel_ast_expr_t *callee;
-      cel_ast_expr_t **args;
+      _array cel_ast_expr_t **args;
       uint32_t argc;
       int32_t regex_slot; /* `>= 0` when precompiled literal regex */
     } call_v;
@@ -171,15 +172,15 @@ struct cel_ast_expr {
       cel_ast_expr_t *else_e;
     } tern_v;
     struct {
-      cel_ast_expr_t **items;
+      _array cel_ast_expr_t **items;
       uint32_t count;
     } list_v;
     struct {
-      cel_ast_kv_t *entries;
+      _array cel_ast_kv_t *entries;
       uint32_t count;
     } map_v;
     struct {
-      cel_path_seg_t *segs;
+      _array cel_path_seg_t *segs;
       uint32_t count;
     } path_v;
     struct {
@@ -2878,7 +2879,7 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
     at++;
   }
   int exp10 = sci[at] == 'e' ? atoi(sci + at + 1U) : 0;
-  while (digit_count > 1U && digits[digit_count - 1U] == '0') digit_count--;
+  if (digit_count != 0U) digit_count = femu_cel_trim_zeros((const uint8_t *)digits, (uint32_t)digit_count);
   if (digit_count == 0U || exp10 < -330 || exp10 > 310) {
     /* Unreachable for a finite double; answer a well-formed zero rather than read past */
     out[0] = '0';
@@ -2889,33 +2890,25 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
    * half-integer iff scaling by 2^p gives a half-integer (ending in 2.5 or 7.5); only 2.5
    * differs between ties-to-even (2) and ties-away-from-zero (3) (same theorem as femu_json.c). */
   int k = (exp10 + 1) - (int)digit_count;
-  if (k < 0 && -k <= 1074 && digits[digit_count - 1U] == '2') {
+  if (femu_cel_float_tie_candidate((int32_t)exp10, (uint32_t)digit_count, (uint8_t)digits[digit_count - 1U])) {
     double whole = 0.0;
     if (modf(ldexp(fabs(f), -k), &whole) == 0.5) {
       digits[digit_count - 1U] = '3';
     }
   }
 
-  size_t pos = 0U;
-  if (negative) out[pos++] = '-';
   if (exp10 < 0) {
-    out[pos++] = '0';
-    out[pos++] = '.';
-    for (int z = -1; z > exp10; z--) out[pos++] = '0';
-    memcpy(out + pos, digits, digit_count);
-    pos += digit_count;
-    return pos;
+    return femu_cel_float_render_fraction(negative, (const uint8_t *)digits, (uint32_t)digit_count, (int32_t)exp10,
+                                          (uint8_t *)out);
   }
-  size_t whole_digits = (size_t)exp10 + 1U;
-  for (size_t i = 0U; i < whole_digits; i++) {
-    out[pos++] = i < digit_count ? digits[i] : '0';
+  if (digit_count <= (size_t)exp10 + 1U) {
+    return femu_cel_float_render_integer(negative, (const uint8_t *)digits, (uint32_t)digit_count, (int32_t)exp10,
+                                         (uint8_t *)out);
   }
-  if (digit_count > whole_digits) {
-    out[pos++] = '.';
-    memcpy(out + pos, digits + whole_digits, digit_count - whole_digits);
-    pos += digit_count - whole_digits;
-  }
-  return pos;
+  uint32_t end = femu_cel_float_render_point(negative ? 1U : 0U, (const uint8_t *)digits, (uint32_t)digit_count,
+                                             (int32_t)exp10, (uint8_t *)out);
+  if (negative) out[0] = '-';
+  return end;
 }
 
 static int cel_kv_ptr_cmp(const void *lhs, const void *rhs) {
@@ -5633,5 +5626,3 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
   free(vm);
   return FEMU_CEL_OK;
 }
-
-#endif /* C2PULSE */

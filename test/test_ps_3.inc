@@ -1724,6 +1724,20 @@ static FEMU_TEST_NOINLINE void test_ps_3_iam(void) {
 /* --- Limits --- */
 
 static FEMU_TEST_NOINLINE void test_ps_3_limits(void) {
+  {
+    /* Room for more entries than a table can hold is refused, not wrapped: `count + extra` past SIZE_MAX, and a
+     * capacity whose byte size passes SIZE_MAX, both fail like an allocation failure. */
+    femu_ps_registry_t *big = femu_ps_registry_new();
+    femu_ps_error_t berr;
+    memset(&berr, 0, sizeof(berr));
+    CHECK(big != NULL && ps3_create_topic(big, PS3_T, &berr));
+    CHECK(!femu_ps_registry_debug_reserve_topics(big, SIZE_MAX));
+    CHECK(!femu_ps_registry_debug_reserve_topics(big, (size_t)1 << 62));
+    CHECK(femu_ps_registry_debug_reserve_topics(big, 100U));
+    CHECK(ps3_create_topic(big, "projects/p/topics/u-0", &berr));
+    femu_ps_registry_free(big);
+  }
+
   femu_ps_registry_t *reg = femu_ps_registry_new();
   CHECK(reg != NULL);
   char name[64];

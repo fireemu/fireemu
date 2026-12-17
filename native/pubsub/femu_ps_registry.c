@@ -826,8 +826,12 @@ struct femu_ps_registry {
 };
 
 static bool vec_reserve(vec_t *v, size_t extra) {
-  if (v->count + extra <= v->cap) return true;
-  size_t cap = (size_t)femu_ps_vec_grown(v->cap, v->count + extra);
+  _Static_assert(sizeof(void *) <= 8 && sizeof(size_t) == 8, "femu_ps_vec_target bounds the byte size for 8-byte pointers");
+  uint64_t target = 0U;
+  uint32_t plan = femu_ps_vec_target(v->count, extra, v->cap, &target);
+  if (plan == 0U) return true;
+  if (plan == 2U) return false; /* more than a table can hold: refused like an allocation failure */
+  size_t cap = (size_t)target;
   void **grown = ps_realloc(v->items, cap * sizeof(void *));
   if (grown == NULL) return false;
   v->items = grown;
@@ -2489,5 +2493,9 @@ bool femu_ps_registry_debug_set_policy_revision(femu_ps_registry_t *reg, femu_sl
 
 void femu_ps_registry_debug_set_snapshot_counter(femu_ps_registry_t *reg, uint64_t value) {
   reg->snapshot_counter = value;
+}
+
+bool femu_ps_registry_debug_reserve_topics(femu_ps_registry_t *reg, size_t extra) {
+  return vec_reserve(&reg->topics, extra);
 }
 #endif

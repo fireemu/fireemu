@@ -56,6 +56,7 @@ _include_pulse(PsNumbers,
 static inline uint64_t femu_ps_vec_grown(uint64_t cap, uint64_t need)
   _requires(cap < need && need <= 9223372036854775807)
   _ensures(need <= return)
+  _ensures(return <= 8 || return < 2 * need)
   _ensures((_Bool)_inline_pulse(UInt64.v $(return) == PsNumbers.grow (if UInt64.v $(cap) < 8 then 8 else 2 * UInt64.v $(cap)) (UInt64.v $(need))))
 {
   uint64_t grown = cap < 8U ? 8U : cap + cap;
@@ -68,6 +69,28 @@ static inline uint64_t femu_ps_vec_grown(uint64_t cap, uint64_t need)
     grown = grown + grown;
   }
   return grown;
+}
+
+/* The most items a pointer vector may be asked to hold: its capacity then stays below 2^61, so the capacity's
+ * size in bytes (8 a pointer) cannot pass 2^64. */
+#define FEMU_PS_VEC_MAX_ITEMS 1152921504606846975
+
+/* How a vector of `count` items in `cap` slots takes `extra` more: 0 it already fits, 1 it grows to `*new_cap`
+ * (femu_ps_vec_grown's capacity), 2 refused because it would hold more than FEMU_PS_VEC_MAX_ITEMS. The sums are
+ * exact: `count + extra` never wraps. */
+static inline uint32_t femu_ps_vec_target(uint64_t count, uint64_t extra, uint64_t cap, _out uint64_t *new_cap)
+  _ensures(return == ((_specint)count + (_specint)extra <= (_specint)cap ? 0 :
+                      ((_specint)count + (_specint)extra > FEMU_PS_VEC_MAX_ITEMS ? 2 : 1)))
+  _ensures(return == 1 ==> ((_specint)count + (_specint)extra <= (_specint)*new_cap && *new_cap < 2305843009213693952))
+  _ensures(return == 1 ==> (_Bool)_inline_pulse(UInt64.v (reveal $(*new_cap)) ==
+    PsNumbers.grow (if UInt64.v $(cap) < 8 then 8 else 2 * UInt64.v $(cap)) (UInt64.v $(count) + UInt64.v $(extra))))
+  _ensures(return != 1 ==> *new_cap == cap)
+{
+  *new_cap = cap;
+  if (extra <= cap && count <= cap - extra) return 0U;
+  if (extra > FEMU_PS_VEC_MAX_ITEMS || count > FEMU_PS_VEC_MAX_ITEMS - extra) return 2U;
+  *new_cap = femu_ps_vec_grown(cap, count + extra);
+  return 1U;
 }
 
 /* `used` rounded up to a multiple of `align` (1, 2, 4, 8 or 16). */

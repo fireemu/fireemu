@@ -131,15 +131,15 @@ struct femu_cel_val {
     femu_geopoint_t latlng_v;
     uint8_t ns_id;
     struct {
-      const femu_slice_t *segs;
+      _array const femu_slice_t *segs;
       size_t count;
     } path_v;
     struct {
-      const femu_cel_val_t *items;
+      _array const femu_cel_val_t *items;
       size_t count;
     } list_v; /* Used by both `LIST` and deduplicated `SET` */
     struct {
-      const femu_cel_kv_t *entries;
+      _array const femu_cel_kv_t *entries;
       size_t count;
     } map_v;
     struct {

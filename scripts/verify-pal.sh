@@ -493,8 +493,9 @@ verify_kernel "femu_ps_rest_numbers" "native/pubsub/femu_ps_rest.c" femu_ps_rest
 verify_kernel "femu_ps_registry_alloc" "native/pubsub/femu_ps_registry.c" alloc_allowed
 verify_kernel "femu_ps_push_scan" "native/pubsub/femu_ps_push_scan.h" femu_ps_digit_of femu_ps_append_digit femu_ps_parse_unsigned femu_ps_ows_start femu_ps_ows_end femu_ps_name_eq femu_ps_status_code
 verify_kernel "femu_ps_push_whitespace" "native/pubsub/femu_ps_push.c" whitespace_at
-verify_kernel "femu_ps_table_sizes" "native/pubsub/femu_ps_numbers.h" femu_ps_vec_grown femu_ps_align_up femu_ps_next_cap
+verify_kernel "femu_ps_table_sizes" "native/pubsub/femu_ps_numbers.h" femu_ps_vec_grown femu_ps_vec_target femu_ps_align_up femu_ps_next_cap
 verify_kernel "femu_ps_query_step" "native/pubsub/femu_ps_rest_text.h" femu_ps_query_step
+verify_kernel "femu_cel_float_text" "native/cel/femu_cel_text.h" femu_cel_float_render_fraction femu_cel_float_render_integer femu_cel_float_render_point femu_cel_trim_zeros femu_cel_float_tie_candidate
 # lane prove-pubsub-all end
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

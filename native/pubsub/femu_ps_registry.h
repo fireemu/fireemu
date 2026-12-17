@@ -456,6 +456,8 @@ size_t femu_ps_registry_debug_allocs(void);
 void femu_ps_registry_debug_set_policy_incarnation(femu_ps_registry_t *reg, uint32_t value);
 bool femu_ps_registry_debug_set_policy_revision(femu_ps_registry_t *reg, femu_slice_t resource, uint64_t value);
 void femu_ps_registry_debug_set_snapshot_counter(femu_ps_registry_t *reg, uint64_t value);
+/* Reserves room for `extra` more topics, as creating them would; false when the room cannot be had. */
+bool femu_ps_registry_debug_reserve_topics(femu_ps_registry_t *reg, size_t extra);
 #endif
 
 #endif
