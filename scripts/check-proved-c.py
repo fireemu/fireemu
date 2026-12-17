@@ -30,17 +30,23 @@ PAL_TOP_LEVEL = {"_include_pulse", "_let", "_let_rec", "_letimpure", "_type"}
 TOP_LEVEL_TOKEN = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*|[A-Za-z_]\w*|[{}();]", re.M)
 
 
-def pal_block_end(text, start, path):
-    """The end of the parenthesised PAL block that opens at `start`, skipping F* comments `(* ... *)`, which nest."""
+def pal_block_end(text, start, path, fstar):
+    """The end of the parenthesised PAL block that opens at `start`.
+
+    In `_include_pulse` the block is F*, whose comments `(* ... *)` nest and may hold any parenthesis. The other forms
+    hold C, where `(*p)` is a dereference. A block that holds a preprocessor directive could close differently in each
+    branch of a conditional, so it is refused, as is one that does not close."""
     depth, comments, at = 0, 0, start
     while at < len(text):
         pair = text[at:at + 2]
-        if pair == "(*":
+        if fstar and pair == "(*":
             comments, at = comments + 1, at + 2
             continue
-        if pair == "*)" and comments:
+        if fstar and pair == "*)" and comments:
             comments, at = comments - 1, at + 2
             continue
+        if text[at] == "\n" and re.match(r"[ \t]*#", text[at + 1:]):
+            sys.exit(f"check-proved-c: a PAL block in {path} holds a preprocessor directive")
         if not comments:
             depth += {"(": 1, ")": -1}.get(text[at], 0)
         at += 1
@@ -53,7 +59,8 @@ def without_pal_blocks(text, path="the source"):
     """The text without PAL's top-level blocks (`_include_pulse(Module, ...)`, `_let(...)`): they hold F* or Pulse, not C.
 
     A block is recognised only where a declaration begins: outside braces and parentheses, after the start of the file,
-    a `;`, a `}`, a directive or another block. A C function named like one (`int _type(int x)`) stays."""
+    a `;`, a `}` or another block. A directive changes nothing, so a C function named like one (`int _type(int x)`,
+    with or without a conditional between the type and the name) stays."""
     kept, position, braces, parens, boundary = [], 0, 0, 0, True
     tokens = TOP_LEVEL_TOKEN.finditer(text)
     for token in tokens:
@@ -61,12 +68,11 @@ def without_pal_blocks(text, path="the source"):
             continue
         word = token[0]
         if word.lstrip().startswith("#"):
-            boundary = boundary or (braces == 0 and parens == 0)
             continue
         opening = re.compile(r"[ \t\n]*\(").match(text, token.end())
         if word in PAL_TOP_LEVEL and boundary and braces == 0 and parens == 0 and opening:
             kept.append(text[position:token.start()])
-            position = pal_block_end(text, opening.end() - 1, path)
+            position = pal_block_end(text, opening.end() - 1, path, word == "_include_pulse")
             boundary = True
             continue
         braces += {"{": 1, "}": -1}.get(word, 0)
@@ -121,13 +127,14 @@ def branch(text, chosen, inner=None):
 
 def functions(source, path="the source"):
     """The names of the functions that a C file defines, in order, in any branch of its conditionals."""
-    text = without_pal_blocks(re.sub(COMMENTS, " ", source, flags=re.S), path)
+    text = re.sub(COMMENTS, " ", source, flags=re.S)
+    without_pal_blocks(text, path)  # refuses a block that a conditional could open or close
     places = conditionals(text)[1]
     views = [(chosen, None) for chosen in range(1 + max((index for _, index, _ in places.values()), default=0))]
     views += [(index, start) for start, (_, index, outer) in places.items() if outer is not None]
     found = []
     for view in views:
-        found += [name for name in definitions(branch(text, *view), path) if name not in found]
+        found += [name for name in definitions(without_pal_blocks(branch(text, *view), path), path) if name not in found]
     return found
 
 

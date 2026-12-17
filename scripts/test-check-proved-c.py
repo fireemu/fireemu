@@ -72,6 +72,20 @@ class Functions(unittest.TestCase):
         int b(void) { return 1; }"""
         self.assertEqual(functions(source), ["b"])
 
+    def test_a_pulse_block_that_a_conditional_opens_fails(self):
+        source = "#if 0\n_let(\n#endif\nstatic int hidden(int x) { return x; }\n#if 0\n)\n#endif"
+        with self.assertRaises(SystemExit):
+            functions(source)
+
+    def test_a_dereference_in_a_c_pulse_block_is_no_comment(self):
+        source = ("_let(int deref(int *p), (*p))\nstatic int hidden(int x) { return x; }\n"
+                  "static void after(void *q) { use((int*)q); }")
+        self.assertEqual(functions(source), ["hidden", "after"])
+
+    def test_a_conditional_between_the_type_and_a_pulse_named_function(self):
+        source = "static int\n#ifdef FOO\n_type(int x) { return x; }\n#else\nother(int x) { return x; }\n#endif"
+        self.assertEqual(functions(source), ["_type", "other"])
+
     def test_returning_a_function_pointer(self):
         self.assertEqual(functions("int (*a(int x))(int) { return f(x); }\nint b(int (*f)(int)) {}"), ["a", "b"])
 
