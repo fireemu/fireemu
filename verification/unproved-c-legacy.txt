@@ -2842,15 +2842,12 @@ native/re2/femu_re2.c	replace_all_mode
 native/re2/femu_re2.c	run_pikevm
 native/re2/femu_re2.c	split_mode
 native/rtdb/femu_rtdb_body.c	body_key_is
-native/rtdb/femu_rtdb_body.c	decimal_digits
 native/rtdb/femu_rtdb_body.c	femu_rtdb_body_decode
 native/rtdb/femu_rtdb_body.c	femu_rtdb_body_extra_key_bytes
-native/rtdb/femu_rtdb_body.c	femu_rtdb_body_malformed_len
 native/rtdb/femu_rtdb_body.c	femu_rtdb_body_push_fits
 native/rtdb/femu_rtdb_body.c	femu_rtdb_body_read
 native/rtdb/femu_rtdb_body.c	femu_rtdb_json_key_diag
 native/rtdb/femu_rtdb_body.c	femu_rtdb_json_render_diag
-native/rtdb/femu_rtdb_body.c	is_continuation
 native/rtdb/femu_rtdb_coverage.inc	cov_append
 native/rtdb/femu_rtdb_coverage.inc	cov_append_bytes
 native/rtdb/femu_rtdb_coverage.inc	cov_at
@@ -2960,7 +2957,6 @@ native/rtdb/femu_rtdb_json.c	written_order
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_body
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_bytes
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_line
-native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_nibble
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_opts
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_put
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_put_hex
@@ -2983,7 +2979,6 @@ native/rtdb/femu_rtdb_lp.inc	lp_abandon
 native/rtdb/femu_rtdb_lp.inc	lp_answer
 native/rtdb/femu_rtdb_lp.inc	lp_answer_packet
 native/rtdb/femu_rtdb_lp.inc	lp_append
-native/rtdb/femu_rtdb_lp.inc	lp_base64
 native/rtdb/femu_rtdb_lp.inc	lp_collect
 native/rtdb/femu_rtdb_lp.inc	lp_commit
 native/rtdb/femu_rtdb_lp.inc	lp_decode
@@ -3005,7 +3000,6 @@ native/rtdb/femu_rtdb_lp.inc	lp_slot
 native/rtdb/femu_rtdb_lp.inc	lp_start
 native/rtdb/femu_rtdb_lp.inc	lp_take
 native/rtdb/femu_rtdb_lp.inc	lp_tick
-native/rtdb/femu_rtdb_lp.inc	lp_unsigned
 native/rtdb/femu_rtdb_namespace.c	femu_rtdb_namespace_project
 native/rtdb/femu_rtdb_namespace.c	femu_rtdb_namespace_route
 native/rtdb/femu_rtdb_namespace.c	host_label
@@ -3038,7 +3032,6 @@ native/rtdb/femu_rtdb_path.c	femu_rtdb_path_parse
 native/rtdb/femu_rtdb_path.c	femu_rtdb_path_root
 native/rtdb/femu_rtdb_path.c	femu_rtdb_paths_check_disjoint
 native/rtdb/femu_rtdb_path.c	last_key_start
-native/rtdb/femu_rtdb_path.c	next_segment
 native/rtdb/femu_rtdb_path.h	femu_rtdb_path_byte_len
 native/rtdb/femu_rtdb_path.h	femu_rtdb_path_depth
 native/rtdb/femu_rtdb_path.h	femu_rtdb_path_is_root
@@ -3091,19 +3084,16 @@ native/rtdb/femu_rtdb_query_script.h	femu_rtdb_query_script_order
 native/rtdb/femu_rtdb_query_script.h	femu_rtdb_query_script_put_hash
 native/rtdb/femu_rtdb_query_script.h	femu_rtdb_query_script_run
 native/rtdb/femu_rtdb_request.c	ascii_ieq
-native/rtdb/femu_rtdb_request.c	femu_rtdb_callback_is_safe
 native/rtdb/femu_rtdb_request.c	femu_rtdb_check_ambiguity
 native/rtdb/femu_rtdb_request.c	femu_rtdb_check_disable_triggers
 native/rtdb/femu_rtdb_request.c	femu_rtdb_check_timeout
 native/rtdb/femu_rtdb_request.c	femu_rtdb_check_write_size_limit
 native/rtdb/femu_rtdb_request.c	femu_rtdb_duration_nanos
-native/rtdb/femu_rtdb_request.c	femu_rtdb_escapes_well_formed
 native/rtdb/femu_rtdb_request.c	femu_rtdb_has_query
 native/rtdb/femu_rtdb_request.c	femu_rtdb_location
 native/rtdb/femu_rtdb_request.c	femu_rtdb_names_settings
 native/rtdb/femu_rtdb_request.c	femu_rtdb_output
 native/rtdb/femu_rtdb_request.c	femu_rtdb_param
-native/rtdb/femu_rtdb_request.c	femu_rtdb_parse_i64
 native/rtdb/femu_rtdb_request.c	femu_rtdb_percent_decode
 native/rtdb/femu_rtdb_request.c	femu_rtdb_request_query
 native/rtdb/femu_rtdb_request.c	femu_rtdb_required_index
@@ -3113,8 +3103,6 @@ native/rtdb/femu_rtdb_request.c	first_segment_is_settings
 native/rtdb/femu_rtdb_request.c	has_param
 native/rtdb/femu_rtdb_request.c	hex_double
 native/rtdb/femu_rtdb_request.c	java_parse_double
-native/rtdb/femu_rtdb_request.c	java_space_width
-native/rtdb/femu_rtdb_request.c	lossy_malformed_len
 native/rtdb/femu_rtdb_request.c	next_pair
 native/rtdb/femu_rtdb_request.c	param_capacity
 native/rtdb/femu_rtdb_request.c	parse_bound
@@ -3129,7 +3117,6 @@ native/rtdb/femu_rtdb_request.c	refuse_order
 native/rtdb/femu_rtdb_request.c	slice_is
 native/rtdb/femu_rtdb_request.c	split_query
 native/rtdb/femu_rtdb_request.c	strip_json_suffix
-native/rtdb/femu_rtdb_request.c	unicode_space_width
 native/rtdb/femu_rtdb_request.c	unit_nanos
 native/rtdb/femu_rtdb_rest.c	access_from_rest
 native/rtdb/femu_rtdb_rest.c	add_header
@@ -3181,8 +3168,6 @@ native/rtdb/femu_rtdb_rest.c	femu_rtdb_rest_handle
 native/rtdb/femu_rtdb_rest.c	femu_rtdb_rest_handle_observed
 native/rtdb/femu_rtdb_rest.c	femu_rtdb_rest_options_init
 native/rtdb/femu_rtdb_rest.c	femu_rtdb_rest_pending
-native/rtdb/femu_rtdb_rest.c	femu_rtdb_scala_hash
-native/rtdb/femu_rtdb_rest.c	femu_rtdb_scala_improve
 native/rtdb/femu_rtdb_rest.c	femu_rtdb_scala_order
 native/rtdb/femu_rtdb_rest.c	femu_rtdb_sse_event
 native/rtdb/femu_rtdb_rest.c	femu_rtdb_sse_view
@@ -3259,12 +3244,10 @@ native/rtdb/femu_rtdb_rules_eval.c	auth_cost_of
 native/rtdb/femu_rtdb_rules_eval.c	call
 native/rtdb/femu_rtdb_rules_eval.c	cascade
 native/rtdb/femu_rtdb_rules_eval.c	case_change
-native/rtdb/femu_rtdb_rules_eval.c	case_find
 native/rtdb/femu_rtdb_rules_eval.c	case_map
 native/rtdb/femu_rtdb_rules_eval.c	case_measure
 native/rtdb/femu_rtdb_rules_eval.c	charge
 native/rtdb/femu_rtdb_rules_eval.c	combine
-native/rtdb/femu_rtdb_rules_eval.c	decimal_digit
 native/rtdb/femu_rtdb_rules_eval.c	descend
 native/rtdb/femu_rtdb_rules_eval.c	encode_url
 native/rtdb/femu_rtdb_rules_eval.c	equal
@@ -3285,7 +3268,6 @@ native/rtdb/femu_rtdb_rules_eval.c	femu_rtdb_rules_number_text
 native/rtdb/femu_rtdb_rules_eval.c	from_json
 native/rtdb/femu_rtdb_rules_eval.c	from_json_uncharged
 native/rtdb/femu_rtdb_rules_eval.c	from_units
-native/rtdb/femu_rtdb_rules_eval.c	java_alphabetic
 native/rtdb/femu_rtdb_rules_eval.c	json_cost
 native/rtdb/femu_rtdb_rules_eval.c	json_equal
 native/rtdb/femu_rtdb_rules_eval.c	leaf_value
@@ -3544,10 +3526,8 @@ native/rtdb/femu_rtdb_rules_regex.c	interner_free
 native/rtdb/femu_rtdb_rules_regex.c	interner_key
 native/rtdb/femu_rtdb_rules_regex.c	interner_place
 native/rtdb/femu_rtdb_rules_regex.c	is_digit
-native/rtdb/femu_rtdb_rules_regex.c	java_alphabetic
 native/rtdb/femu_rtdb_rules_regex.c	java_alphabetic_run_end
 native/rtdb/femu_rtdb_rules_regex.c	java_lower
-native/rtdb/femu_rtdb_rules_regex.c	java_mapped
 native/rtdb/femu_rtdb_rules_regex.c	java_upper
 native/rtdb/femu_rtdb_rules_regex.c	mode_char
 native/rtdb/femu_rtdb_rules_regex.c	mode_range
@@ -3590,7 +3570,6 @@ native/rtdb/femu_rtdb_rules_script.h	femu_rtdb_rules_script_put
 native/rtdb/femu_rtdb_rules_script.h	femu_rtdb_rules_script_puts
 native/rtdb/femu_rtdb_rules_script.h	femu_rtdb_rules_script_types
 native/rtdb/femu_rtdb_rules_store.c	femu_rtdb_auth_from_claims
-native/rtdb/femu_rtdb_rules_store.c	femu_rtdb_claim_is_reserved
 native/rtdb/femu_rtdb_rules_store.c	femu_rtdb_rules_store_create
 native/rtdb/femu_rtdb_rules_store.c	femu_rtdb_rules_store_destroy
 native/rtdb/femu_rtdb_rules_store.c	femu_rtdb_rules_store_get
@@ -3598,12 +3577,10 @@ native/rtdb/femu_rtdb_rules_store.c	femu_rtdb_rules_store_set
 native/rtdb/femu_rtdb_rules_store.c	find
 native/rtdb/femu_rtdb_rules_store.c	free_histogram
 native/rtdb/femu_rtdb_rules_store.c	lossy
-native/rtdb/femu_rtdb_rules_store.c	malformed_len
 native/rtdb/femu_rtdb_rules_store.c	observations
 native/rtdb/femu_rtdb_rules_store.c	observations_complete
 native/rtdb/femu_rtdb_rules_store.c	string_value
 native/rtdb/femu_rtdb_script.h	femu_rtdb_script_destroy
-native/rtdb/femu_rtdb_script.h	femu_rtdb_script_hex
 native/rtdb/femu_rtdb_script.h	femu_rtdb_script_init
 native/rtdb/femu_rtdb_script.h	femu_rtdb_script_json
 native/rtdb/femu_rtdb_script.h	femu_rtdb_script_line
@@ -3689,7 +3666,6 @@ native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_checkpoint
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_child_count
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_debug_fail_at
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_debug_steps
-native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_decode_key
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_delete_checkpoint
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_depth_below
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_destroy

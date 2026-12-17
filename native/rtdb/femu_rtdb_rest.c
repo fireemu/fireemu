@@ -287,36 +287,25 @@ static bool index_declared(const femu_rtdb_db_t *db, femu_slice_t ns, const femu
 
 /* --- The Scala map order (scala_map.rs) --- */
 
-uint32_t femu_rtdb_scala_hash(const uint8_t *key, size_t len) {
+uint32_t femu_rtdb_scala_hash(_array const uint8_t *key, size_t len) {
   uint32_t hash = 0U;
-  for (size_t i = 0U; i < len;) {
-    size_t width = femu_utf8_step(key, len, i);
-    uint32_t cp;
-    if (width == 2U) {
-      cp = ((uint32_t)(key[i] & 0x1FU) << 6) | (uint32_t)(key[i + 1U] & 0x3FU);
-    } else if (width == 3U) {
-      cp = ((uint32_t)(key[i] & 0x0FU) << 12) | ((uint32_t)(key[i + 1U] & 0x3FU) << 6) | (uint32_t)(key[i + 2U] & 0x3FU);
-    } else if (width == 4U) {
-      cp = ((uint32_t)(key[i] & 0x07U) << 18) | ((uint32_t)(key[i + 1U] & 0x3FU) << 12) |
-           ((uint32_t)(key[i + 2U] & 0x3FU) << 6) | (uint32_t)(key[i + 3U] & 0x3FU);
-    } else {
-      cp = key[i]; /* ASCII, or a byte that is not UTF-8 (no key holds one) */
-      width = 1U;
-    }
-    if (cp >= 0x10000U) {
-      uint32_t v = cp - 0x10000U;
-      hash = hash * 31U + (0xD800U + (v >> 10));
-      hash = hash * 31U + (0xDC00U + (v & 0x3FFU));
-    } else {
-      hash = hash * 31U + cp;
-    }
-    i += width;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && key._length == len)
+    _invariant((_Bool)_inline_pulse(RtdbScalaHash.hash_from (reveal val_key) (SizeT.v $(len)) 0 0 =
+                                    RtdbScalaHash.hash_from (reveal val_key) (SizeT.v $(len)) (SizeT.v $(i)) (UInt32.v $(hash))))
+    _decreases(len - i)
+  {
+    size_t width;
+    uint32_t cp = femu_rtdb_scala_point(key, len, i, &width);
+    hash = femu_rtdb_scala_mix_point(hash, cp);
+    i = i + width;
   }
   return hash;
 }
 
 uint32_t femu_rtdb_scala_improve(uint32_t hash) {
-  uint32_t h = hash + ~(hash << 9);
+  uint32_t h = hash + (0xFFFFFFFFU - (hash << 9));
   h ^= h >> 14;
   h += h << 4;
   return h ^ (h >> 10);

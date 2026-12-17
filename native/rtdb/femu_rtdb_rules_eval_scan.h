@@ -8,6 +8,8 @@
 #include <stdint.h>
 
 #include "femu_rtdb_rules.h"
+#include "femu_rtdb_rules_unit_scan.h"
+#include "femu_rtdb_rules_string_case.h"
 #include "pal.h"
 
 /* The next code point of UTF-8 (or WTF-8: a surrogate as three bytes) `s` at `*at`. */
@@ -121,6 +123,68 @@ static inline bool femu_rtdb_eval_takes_arguments(femu_rtdb_rules_method_t m, si
     return n == 0U;
   }
   return n == 1U;
+}
+
+/* The index of the entry for `c` in the table sorted by strictly increasing `cp`, `count` when there is none. */
+static inline size_t femu_rtdb_eval_case_index(_array const femu_rtdb_rules_case_entry_t *table, size_t count, uint32_t c)
+  _requires(table._length == count)
+  _requires(_forall(size_t i, _forall(size_t j, (i < j && j < count) ==> table[i].cp < table[j].cp)))
+  _ensures(return <= count)
+  _ensures(return < count ==> table[return].cp == c)
+  _ensures(return == count ==> _forall(size_t i, i < count ==> table[i].cp != c))
+{
+  size_t lo = 0U;
+  size_t hi = count;
+  while (lo < hi)
+    _invariant(lo <= hi && hi <= count && table._length == count)
+    _invariant(_forall(size_t i, i < lo ==> table[i].cp < c))
+    _invariant(_forall(size_t i, (hi <= i && i < count) ==> c < table[i].cp))
+    _decreases(hi - lo)
+  {
+    size_t mid = lo + (hi - lo) / 2U;
+    if (table[mid].cp < c) {
+      _assert(_forall(size_t i, i <= mid ==> table[i].cp < c));
+      lo = mid + 1U;
+    } else if (table[mid].cp > c) {
+      _assert(_forall(size_t i, (mid <= i && i < count) ==> c < table[i].cp));
+      hi = mid;
+    } else {
+      return mid;
+    }
+  }
+  return count;
+}
+
+/* `Character.digit(c, 10)` over sorted, disjoint ranges of digits (`bounds[2i]..bounds[2i+1]`, each a run of tens):
+ * the digit, -1 when `c` is in none. */
+static inline int femu_rtdb_eval_decimal_digit(_array const uint32_t *bounds, size_t count, uint32_t c)
+  _requires(bounds._length == 2 * count && count < 1000)
+  _requires(_forall(size_t i, i < count ==> bounds[2 * i] <= bounds[2 * i + 1]))
+  _requires(_forall(size_t i, _forall(size_t j, (i < j && j < count) ==> bounds[2 * i + 1] < bounds[2 * j])))
+  _ensures(return == -1 || (return >= 0 && return <= 9))
+  _ensures(return == -1 ==> _forall(size_t i, i < count ==> (c < bounds[2 * i] || bounds[2 * i + 1] < c)))
+  _ensures(return >= 0 ==> _exists(size_t i, i < count && bounds[2 * i] <= c && c <= bounds[2 * i + 1] && return == (c - bounds[2 * i]) % 10))
+{
+  size_t lo = 0U;
+  size_t hi = count;
+  while (lo < hi)
+    _invariant(lo <= hi && hi <= count && bounds._length == 2 * count && count < 1000)
+    _invariant(_forall(size_t i, i < lo ==> bounds[2 * i + 1] < c))
+    _invariant(_forall(size_t i, (hi <= i && i < count) ==> c < bounds[2 * i]))
+    _decreases(hi - lo)
+  {
+    size_t mid = lo + (hi - lo) / 2U;
+    if (bounds[2U * mid + 1U] < c) {
+      _assert(_forall(size_t i, i <= mid ==> bounds[2 * i + 1] < c));
+      lo = mid + 1U;
+    } else if (bounds[2U * mid] > c) {
+      _assert(_forall(size_t i, (mid <= i && i < count) ==> c < bounds[2 * i]));
+      hi = mid;
+    } else {
+      return (int)((c - bounds[2U * mid]) % 10U);
+    }
+  }
+  return -1;
 }
 
 #endif

@@ -59,10 +59,7 @@ uint64_t femu_rtdb_tree_key_bound(uint64_t key_bytes, uint64_t depth)
 #define TREE_SEG_TEXT 0x02U
 #define TREE_SEG_INT_HEAD 7U
 
-/* The length of the key of an integer segment, from its two bytes of length. */
-#define FEMU_RTDB_TREE_INT_LEN(seg) ((seg)[5] * 256 + (seg)[6])
-/* What femu_rtdb_tree_lead_decode makes of a byte. */
-#define FEMU_RTDB_TREE_LEAD_DECODED(b) (((b) < 238 || (b) > 244) ? (b) : ((b) <= 242 ? (b) + 2 : (b) - 5))
+/* FEMU_RTDB_TREE_INT_LEN and FEMU_RTDB_TREE_LEAD_DECODED are in femu_rtdb_tree.h. */
 
 /* The decimal digits of a key from `from` to `to`, as a function for the contract of array_index. */
 _include_pulse(RtdbTreeDigits,
@@ -169,8 +166,68 @@ static size_t tree_decode_key(_array const uint8_t *seg, size_t seg_len, _array 
   return len + 2U;
 }
 
+/* What femu_rtdb_tree_lead_encode makes of a byte. */
+#define TREE_LEAD_ENCODED(b) (((b) < 238 || (b) > 244) ? (b) : ((b) >= 240 ? (b) - 2 : (b) + 5))
+
+/* The text segment of `key`: the tag, each byte lead-encoded, the terminator; its length. */
+static size_t tree_encode_text(_array const uint8_t *key, size_t len, _array uint8_t *out)
+  _requires(key._length == len && out._length >= len + 2)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == len + 2 && out[0] == 2 && out[len + 1] == 0)
+  _ensures(_forall(size_t j, j < len ==> out[1 + j] == TREE_LEAD_ENCODED(key[j])))
+  _ensures(_forall(size_t j, (j >= len + 2 && j < out._length) ==> out[j] == _old(out[j])))
+{
+  out[0] = 2U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && key._length == len && out._length == _old(out._length) && out[0] == 2)
+    _invariant(_forall(size_t j, j < i ==> out[1 + j] == TREE_LEAD_ENCODED(key[j])))
+    _invariant(_forall(size_t j, (j >= len + 2 && j < out._length) ==> out[j] == _old(out[j])))
+    _decreases(len - i)
+  {
+    out[1U + i] = femu_rtdb_tree_lead_encode(key[i]);
+    i = i + 1U;
+  }
+  out[1U + len] = 0U;
+  return len + 2U;
+}
+
+/* The integer segment of `key` (biased value `biased`): the tag, the value and the length big-endian, the key's bytes,
+ * the terminator; its length. */
+static size_t tree_encode_int(_array const uint8_t *key, size_t len, uint32_t biased, _array uint8_t *out)
+  _requires(key._length == len && len <= 65535 && out._length >= len + 8)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == len + 8 && out[0] == 1 && out[len + 7] == 0)
+  _ensures(out[1] == biased / 16777216 && out[2] == (biased / 65536) % 256 && out[3] == (biased / 256) % 256 &&
+           out[4] == biased % 256 && out[5] == len / 256 && out[6] == len % 256)
+  _ensures(_forall(size_t j, j < len ==> out[7 + j] == key[j]))
+  _ensures(_forall(size_t j, (j >= len + 8 && j < out._length) ==> out[j] == _old(out[j])))
+{
+  out[0] = 1U;
+  out[1] = (uint8_t)(biased / 16777216U);
+  out[2] = (uint8_t)((biased / 65536U) % 256U);
+  out[3] = (uint8_t)((biased / 256U) % 256U);
+  out[4] = (uint8_t)(biased % 256U);
+  out[5] = (uint8_t)(len / 256U);
+  out[6] = (uint8_t)(len % 256U);
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && key._length == len && out._length == _old(out._length) && len <= 65535)
+    _invariant(out[0] == 1 && out[1] == biased / 16777216 && out[2] == (biased / 65536) % 256 &&
+               out[3] == (biased / 256) % 256 && out[4] == biased % 256 && out[5] == len / 256 && out[6] == len % 256)
+    _invariant(_forall(size_t j, j < i ==> out[7 + j] == key[j]))
+    _invariant(_forall(size_t j, (j >= len + 8 && j < out._length) ==> out[j] == _old(out[j])))
+    _decreases(len - i)
+  {
+    out[7U + i] = key[i];
+    i = i + 1U;
+  }
+  out[7U + len] = 0U;
+  return len + 8U;
+}
+
 /* (The interface of femu_rtdb_tree.h; the proof is tree_decode_key's.) */
-size_t femu_rtdb_tree_decode_key(const uint8_t *seg, size_t seg_len, uint8_t *out, size_t *key_len) {
+size_t femu_rtdb_tree_decode_key(_array const uint8_t *seg, size_t seg_len, _array uint8_t *out, size_t *key_len) {
   return tree_decode_key(seg, seg_len, out, key_len);
 }
 
@@ -296,24 +353,10 @@ static bool bytes_equal(const uint8_t *a, size_t a_len, const char *lit) {
 size_t femu_rtdb_tree_encode_key(const uint8_t *key, size_t len, uint8_t *out) {
   int32_t value = 0;
   if (femu_rtdb_key_as_int(key, len, &value)) {
-    uint32_t biased = femu_rtdb_tree_int_bias(value);
-    out[0] = SEG_INT;
-    out[1] = (uint8_t)(biased >> 24);
-    out[2] = (uint8_t)(biased >> 16);
-    out[3] = (uint8_t)(biased >> 8);
-    out[4] = (uint8_t)biased;
-    out[5] = (uint8_t)(len >> 8);
-    out[6] = (uint8_t)len;
-    memcpy(out + SEG_INT_HEAD, key, len);
-    out[SEG_INT_HEAD + len] = 0U;
-    return SEG_INT_HEAD + len + 1U;
+    /* A stored key is within the path limit, so its length fits the two bytes of the segment. */
+    return tree_encode_int(key, len, femu_rtdb_tree_int_bias(value), out);
   }
-  out[0] = SEG_TEXT;
-  for (size_t i = 0U; i < len; i++) {
-    out[1U + i] = femu_rtdb_tree_lead_encode(key[i]);
-  }
-  out[1U + len] = 0U;
-  return len + 2U;
+  return tree_encode_text(key, len, out);
 }
 
 /* Appends the segment of `key` to the encoded path `buf`; false for an invalid key or one that does not fit. */

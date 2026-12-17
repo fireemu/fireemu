@@ -460,18 +460,8 @@ size_t femu_rtdb_rules_number_text(double n, char out[32]) {
 
 /* `Character.digit(c, 10)`, -1 when it is no decimal digit. */
 static int decimal_digit(uint32_t c) {
-  size_t lo = 0U, hi = sizeof(kFemuRtdbRulesDecimalDigit) / sizeof(kFemuRtdbRulesDecimalDigit[0]);
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
-    if (kFemuRtdbRulesDecimalDigit[mid][1] < c) {
-      lo = mid + 1U;
-    } else if (kFemuRtdbRulesDecimalDigit[mid][0] > c) {
-      hi = mid;
-    } else {
-      return (int)((c - kFemuRtdbRulesDecimalDigit[mid][0]) % 10U);
-    }
-  }
-  return -1;
+  return femu_rtdb_eval_decimal_digit(&kFemuRtdbRulesDecimalDigit[0][0],
+                                      sizeof(kFemuRtdbRulesDecimalDigit) / sizeof(kFemuRtdbRulesDecimalDigit[0]), c);
 }
 
 bool femu_rtdb_rules_java_int(const uint8_t *text, size_t len, int32_t *out) {
@@ -497,36 +487,16 @@ bool femu_rtdb_rules_java_int(const uint8_t *text, size_t len, int32_t *out) {
 
 static const femu_rtdb_rules_case_entry_t *case_find(const femu_rtdb_rules_case_entry_t *table, size_t count,
                                                      uint32_t c) {
-  size_t lo = 0U, hi = count;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
-    if (table[mid].cp < c) {
-      lo = mid + 1U;
-    } else if (table[mid].cp > c) {
-      hi = mid;
-    } else {
-      return &table[mid];
-    }
-  }
-  return NULL;
+  size_t at = femu_rtdb_eval_case_index(table, count, c);
+  return at < count ? &table[at] : NULL;
 }
 
 #define LOWER_COUNT (sizeof(kFemuRtdbRulesStringLower) / sizeof(kFemuRtdbRulesStringLower[0]))
 #define UPPER_COUNT (sizeof(kFemuRtdbRulesStringUpper) / sizeof(kFemuRtdbRulesStringUpper[0]))
 
 static bool java_alphabetic(uint32_t c) {
-  size_t lo = 0U, hi = sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]);
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
-    if (kFemuRtdbRulesJavaAlphabetic[mid].b < c) {
-      lo = mid + 1U;
-    } else if (kFemuRtdbRulesJavaAlphabetic[mid].a > c) {
-      hi = mid;
-    } else {
-      return true;
-    }
-  }
-  return false;
+  return femu_rtdb_unit_pair_find(kFemuRtdbRulesJavaAlphabetic,
+                                  sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]), c);
 }
 
 /* A Latin, Greek or Cyrillic letter that changes case (eval.rs `plain_sigma_neighbour`, the letter half). */

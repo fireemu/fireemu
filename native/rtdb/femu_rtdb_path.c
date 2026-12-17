@@ -1,6 +1,7 @@
 #include "femu_rtdb_path.h"
 
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_path_scan.h"
 
 /* --- C-with-PAL verified kernel --- */
 
@@ -22,6 +23,30 @@ uint32_t femu_rtdb_path_suffix_offset(uint16_t prefix_bytes)
   return prefix_bytes == 0U ? 0U : (uint32_t)prefix_bytes + 1U;
 }
 
+/* The next non-empty segment of `text` at or after `*at`: it starts at `*start` and is `*seg_len` bytes long, and
+ * `*at` moves past it; false, with `*at` at the end and the others untouched, when only slashes are left. */
+static bool next_segment(_array const uint8_t *text, size_t len, size_t *at, size_t *start, size_t *seg_len)
+  _requires(text._length == len && *at <= len)
+  _ensures(return ==> (_old(*at) <= *start && *start < len && text[*start] != 47 && *seg_len >= 1 &&
+                       *at == *start + *seg_len && *at <= len))
+  _ensures(return ==> _forall(size_t k, (_old(*at) <= k && k < *start) ==> text[k] == 47))
+  _ensures(return ==> _forall(size_t k, (*start <= k && k < *at) ==> text[k] != 47))
+  _ensures(return ==> (*at < len ==> text[*at] == 47))
+  _ensures(!return ==> (*at == len && *start == _old(*start) && *seg_len == _old(*seg_len)))
+  _ensures(!return ==> _forall(size_t k, (_old(*at) <= k && k < len) ==> text[k] == 47))
+{
+  size_t first;
+  size_t count;
+  size_t next;
+  bool found = femu_rtdb_path_next_segment(text, len, *at, &first, &count, &next);
+  *at = next;
+  if (found) {
+    *start = first;
+    *seg_len = count;
+  }
+  return found;
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>
@@ -37,25 +62,6 @@ void femu_rtdb_path_root(femu_rtdb_path_t *out) {
   out->depth = 0U;
 }
 
-/* The next non-empty segment of `text` at or after `*at`; false when none is left. */
-static bool next_segment(const uint8_t *text, size_t len, size_t *at, size_t *start, size_t *seg_len) {
-  size_t i = *at;
-  while (i < len && text[i] == '/') {
-    i++;
-  }
-  if (i >= len) {
-    *at = len;
-    return false;
-  }
-  size_t s = i;
-  while (i < len && text[i] != '/') {
-    i++;
-  }
-  *start = s;
-  *seg_len = i - s;
-  *at = i;
-  return true;
-}
 
 femu_rtdb_err_t femu_rtdb_path_parse(const uint8_t *text, size_t len, const femu_rtdb_limits_t *limits,
                                      femu_rtdb_path_t *out) {

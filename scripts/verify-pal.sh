@@ -475,11 +475,23 @@ verify_kernel "femu_fs_partition_token" "native/services/femu_fs_partition_token
 # lane prove-rtdb-all: Realtime Database rules reader (white space, comments, format characters, lookahead), evaluator (UTF-8 decoding, case exceptions, methods), REST (array indexes, WebSocket fragment counts), request numbers
 verify_kernel "femu_rtdb_lex_scan" "native/rtdb/femu_rtdb_rules_lex_scan.h" femu_rtdb_lex_is_format femu_rtdb_lex_is_line_terminator femu_rtdb_lex_is_space femu_rtdb_lex_past_format femu_rtdb_lex_line_end femu_rtdb_lex_closes_at femu_rtdb_lex_close_star femu_rtdb_lex_digit_ahead femu_rtdb_lex_after_lookahead femu_rtdb_lex_next_is femu_rtdb_lex_space_step femu_rtdb_lex_space_end
 verify_kernel "femu_rtdb_rules_parse_all" "native/rtdb/femu_rtdb_rules_parse.c" unit_in_ranges is_radix_digit
-verify_kernel "femu_rtdb_rules_eval_scan" "native/rtdb/femu_rtdb_rules_eval_scan.h" femu_rtdb_eval_utf8_next femu_rtdb_eval_case_differs femu_rtdb_eval_is_string_method femu_rtdb_eval_is_snapshot_method femu_rtdb_eval_takes_arguments
+verify_kernel "femu_rtdb_rules_eval_scan" "native/rtdb/femu_rtdb_rules_eval_scan.h" femu_rtdb_eval_utf8_next femu_rtdb_eval_case_differs femu_rtdb_eval_is_string_method femu_rtdb_eval_is_snapshot_method femu_rtdb_eval_takes_arguments femu_rtdb_eval_case_index femu_rtdb_eval_decimal_digit
 verify_kernel "femu_rtdb_rest_scan_all" "native/rtdb/femu_rtdb_rest_scan.h" femu_rtdb_rest_decimal_step femu_rtdb_rest_index_key femu_rtdb_rest_array_length femu_rtdb_ws_fragment_count
-verify_kernel "femu_rtdb_request_all" "native/rtdb/femu_rtdb_request.c" is_digit is_alpha digits_end decimal_grammar
+verify_kernel "femu_rtdb_request_all" "native/rtdb/femu_rtdb_request.c" is_digit is_alpha digits_end decimal_grammar femu_rtdb_escapes_well_formed unicode_space_width java_space_width femu_rtdb_parse_i64 femu_rtdb_callback_is_safe
 verify_kernel "femu_rtdb_rules_file_all" "native/rtdb/femu_rtdb_rules_file.c" index_name_trimmed_end index_name_segment_start index_name_is_priority valid_index_name lossy_lead_bits lossy_byte_ok lossy_scalar_at decode_lossy
 verify_kernel "femu_rtdb_key_all" "native/rtdb/femu_rtdb_key.c" femu_rtdb_key_int32
 verify_kernel "femu_rtdb_json_scan" "native/rtdb/femu_rtdb_json_scan.h" femu_rtdb_json_hex_digit femu_rtdb_json_hex4 femu_rtdb_json_simple_escape femu_rtdb_json_low_at femu_rtdb_json_escape femu_rtdb_json_put_scalar femu_rtdb_json_position
+verify_kernel "femu_rtdb_body_all" "native/rtdb/femu_rtdb_body.c" is_continuation femu_rtdb_body_malformed_len decimal_digits
+verify_kernel "femu_rtdb_request_scan" "native/rtdb/femu_rtdb_request_scan.h" femu_rtdb_utf8_error_len
+verify_kernel "femu_rtdb_path_scan" "native/rtdb/femu_rtdb_path_scan.h" femu_rtdb_path_slashes_end femu_rtdb_path_segment_end femu_rtdb_path_next_segment
+verify_kernel "femu_rtdb_rules_unit_scan" "native/rtdb/femu_rtdb_rules_unit_scan.h" femu_rtdb_unit_pair_find femu_rtdb_unit_mapped
+verify_kernel "femu_rtdb_scala_scan" "native/rtdb/femu_rtdb_scala_scan.h" femu_rtdb_scala_point femu_rtdb_scala_mix femu_rtdb_scala_mix_point
+verify_kernel "femu_rtdb_rest_all" "native/rtdb/femu_rtdb_rest.c" femu_rtdb_scala_hash femu_rtdb_scala_improve
+verify_kernel "femu_rtdb_lp_all" "native/rtdb/femu_rtdb_lp.h" femu_rtdb_lp_base64 femu_rtdb_lp_padding femu_rtdb_lp_unsigned
+verify_kernel "femu_rtdb_tree_all" "native/rtdb/femu_rtdb_tree.c" femu_rtdb_tree_decode_key tree_encode_text tree_encode_int
+verify_kernel "femu_rtdb_script_all" "native/rtdb/femu_rtdb_script.h" femu_rtdb_script_hex
+verify_kernel "femu_rtdb_json_script_all" "native/rtdb/femu_rtdb_json_script.h" femu_rtdb_json_script_nibble
+verify_kernel "femu_rtdb_rules_store_all" "native/rtdb/femu_rtdb_rules_store.c" femu_rtdb_claim_is_reserved
+verify_kernel "femu_rtdb_path_all" "native/rtdb/femu_rtdb_path.c" next_segment
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

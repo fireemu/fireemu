@@ -123,6 +123,7 @@ static bool femu_rtdb_rules_regex_count(_array const uint16_t *units, size_t cou
 
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_rules_java_case.h"
+#include "femu_rtdb_rules_unit_scan.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -2038,17 +2039,8 @@ static uint32_t ast_one(reader_t *r, ast_kind_t kind, uint32_t a) {
 }
 
 static bool java_alphabetic(uint16_t unit) {
-  size_t lo = 0U, hi = sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]);
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
-    if (kFemuRtdbRulesJavaAlphabetic[mid].b < unit) {
-      lo = mid + 1U;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo < sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]) &&
-         kFemuRtdbRulesJavaAlphabetic[lo].a <= unit;
+  return femu_rtdb_unit_pair_find(kFemuRtdbRulesJavaAlphabetic,
+                                  sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]), unit);
 }
 
 /* The last unit of the run of units that are all alphabetic or all not, the run `unit` is in. */
@@ -2072,27 +2064,14 @@ static uint32_t java_alphabetic_run_end(uint16_t unit) {
   return end;
 }
 
-static uint16_t java_mapped(const femu_rtdb_rules_unit_pair_t *table, size_t count, uint16_t unit) {
-  size_t lo = 0U, hi = count;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
-    if (table[mid].a < unit) {
-      lo = mid + 1U;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo < count && table[lo].a == unit ? table[lo].b : unit;
-}
-
 static uint16_t java_lower(uint16_t unit) {
-  return java_mapped(kFemuRtdbRulesJavaLower, sizeof(kFemuRtdbRulesJavaLower) / sizeof(kFemuRtdbRulesJavaLower[0]),
-                     unit);
+  return femu_rtdb_unit_mapped(kFemuRtdbRulesJavaLower,
+                               sizeof(kFemuRtdbRulesJavaLower) / sizeof(kFemuRtdbRulesJavaLower[0]), unit);
 }
 
 static uint16_t java_upper(uint16_t unit) {
-  return java_mapped(kFemuRtdbRulesJavaUpper, sizeof(kFemuRtdbRulesJavaUpper) / sizeof(kFemuRtdbRulesJavaUpper[0]),
-                     unit);
+  return femu_rtdb_unit_mapped(kFemuRtdbRulesJavaUpper,
+                               sizeof(kFemuRtdbRulesJavaUpper) / sizeof(kFemuRtdbRulesJavaUpper[0]), unit);
 }
 
 /* A character of the literal: with `i`, a letter is its lower and its upper case (`Ast::ascii_char`). */

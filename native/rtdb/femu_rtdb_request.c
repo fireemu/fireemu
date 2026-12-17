@@ -15,9 +15,7 @@
 
 /* --- C-with-PAL kernels --- */
 
-int femu_rtdb_percent_value(uint8_t hi, uint8_t lo)
-  _ensures(return >= -1 && return <= 255)
-{
+int femu_rtdb_percent_value(uint8_t hi, uint8_t lo) {
   int h = -1;
   int l = -1;
   if (hi >= 48U && hi <= 57U) {
@@ -91,48 +89,27 @@ static bool refuse_built(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, cons
 
 /* --- Percent escapes --- */
 
-bool femu_rtdb_escapes_well_formed(const uint8_t *text, size_t len) {
+bool femu_rtdb_escapes_well_formed(_array const uint8_t *text, size_t len) {
   size_t i = 0U;
-  while (i < len) {
-    if (text[i] == (uint8_t)'%') {
-      if (len - i < 3U || femu_rtdb_percent_value(text[i + 1U], text[i + 2U]) < 0) return false;
-      i += 3U;
+  bool ok = true;
+  while (i < len)
+    _invariant(i <= len && text._length == len)
+    _invariant(ok ==> (_Bool)_inline_pulse(RtdbRequestScan.escapes_ok (reveal val_text) (SizeT.v $(len)) 0 = RtdbRequestScan.escapes_ok (reveal val_text) (SizeT.v $(len)) (SizeT.v $(i))))
+    _invariant(!ok ==> (_Bool)_inline_pulse(RtdbRequestScan.escapes_ok (reveal val_text) (SizeT.v $(len)) 0 = 0))
+    _decreases(len - i)
+  {
+    if (text[i] != (uint8_t)'%') {
+      i = i + 1U;
+    } else if (len - i < 3U || femu_rtdb_percent_value(text[i + 1U], text[i + 2U]) < 0) {
+      ok = false;
+      i = len; /* stops the scan */
     } else {
-      i++;
+      i = i + 3U;
     }
   }
-  return true;
+  return ok;
 }
 
-/* The length of the malformed part `bytes` begins with, as Rust's `Utf8Error::error_len` reports it (the maximal
- * prefix of a well-formed sequence, at least one byte); 0 when `bytes` begins with a well-formed sequence. A sequence
- * cut by the end of the text is malformed to the end. */
-static size_t lossy_malformed_len(const uint8_t *bytes, size_t len) {
-  uint8_t lead = bytes[0];
-  if (lead < 0x80U) return 0U;
-  size_t need;
-  uint8_t lo = 0x80U, hi = 0xBFU;
-  if (lead >= 0xC2U && lead <= 0xDFU) {
-    need = 2U;
-  } else if (lead >= 0xE0U && lead <= 0xEFU) {
-    need = 3U;
-    if (lead == 0xE0U) lo = 0xA0U;
-    if (lead == 0xEDU) hi = 0x9FU;
-  } else if (lead >= 0xF0U && lead <= 0xF4U) {
-    need = 4U;
-    if (lead == 0xF0U) lo = 0x90U;
-    if (lead == 0xF4U) hi = 0x8FU;
-  } else {
-    return 1U;
-  }
-  if (len < 2U) return 1U;
-  if (bytes[1] < lo || bytes[1] > hi) return 1U;
-  for (size_t i = 2U; i < need; i++) {
-    if (i >= len) return i;
-    if (bytes[i] < 0x80U || bytes[i] > 0xBFU) return i;
-  }
-  return 0U;
-}
 
 bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_space, femu_arena_t *arena,
                               femu_slice_t *out) {
@@ -159,7 +136,7 @@ bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_spac
   if (fixed == NULL) return false;
   size_t fixed_len = 0U;
   for (size_t i = 0U; i < raw_len;) {
-    size_t bad = lossy_malformed_len(raw + i, raw_len - i);
+    size_t bad = femu_rtdb_utf8_error_len(raw + i, raw_len - i);
     if (bad > 0U) {
       fixed[fixed_len++] = 0xEFU;
       fixed[fixed_len++] = 0xBFU;
@@ -456,27 +433,48 @@ bool femu_rtdb_has_query(const femu_rtdb_params_t *params) {
 
 /* --- Limits --- */
 
-bool femu_rtdb_parse_i64(const uint8_t *text, size_t len, int64_t *out) {
-  size_t i = 0U;
-  bool negative = false;
-  if (len > 0U && (text[0] == (uint8_t)'+' || text[0] == (uint8_t)'-')) {
-    negative = text[0] == (uint8_t)'-';
-    i = 1U;
+bool femu_rtdb_parse_i64(_array const uint8_t *text, size_t len, int64_t *out) {
+  size_t start = 0U;
+  if (len > 0U && (text[0] == (uint8_t)'+' || text[0] == (uint8_t)'-')) start = 1U;
+  if (start == len) return false;
+  bool negative = text[0] == (uint8_t)'-';
+  /* The largest magnitude the sign allows (|INT64_MIN| for a minus) is 922337203685477580 tens and `last` more, so
+   * the test below needs no division. */
+  uint64_t last = negative ? 8U : 7U;
+  uint64_t magnitude = 0U;
+  bool digits = true;
+  bool over = false;
+  size_t i = start;
+  while (i < len)
+    _invariant(start <= i && i <= len && text._length == len && start == (_specint)_inline_pulse(RtdbRequestScan.sign_len (reveal val_text) (SizeT.v $(len))))
+    _invariant(negative == (_Bool)_inline_pulse(RtdbRequestScan.negative (reveal val_text) (SizeT.v $(len))))
+    _invariant(last == (negative ? 8 : 7) && *out == _old(*out))
+    _invariant(digits == (_Bool)_inline_pulse(RtdbRequestScan.all_digits (reveal val_text) (SizeT.v $(start)) (SizeT.v $(i)) = 1))
+    _invariant((digits && !over) ==> (magnitude <= 9223372036854775800ULL + last && (_Bool)_inline_pulse(UInt64.v $(magnitude) = RtdbRequestScan.decimal (reveal val_text) (SizeT.v $(start)) (SizeT.v $(i)))))
+    _invariant((digits && over) ==> (_Bool)_inline_pulse(RtdbRequestScan.decimal (reveal val_text) (SizeT.v $(start)) (SizeT.v $(i)) > 9223372036854775800 + UInt64.v $(last)))
+    _decreases(len - i)
+  {
+    uint8_t b = text[i];
+    if (b < (uint8_t)'0' || b > (uint8_t)'9') {
+      digits = false;
+    } else if (digits && !over) {
+      uint64_t digit = (uint64_t)b - 48U;
+      if (magnitude > 922337203685477580ULL || (magnitude == 922337203685477580ULL && digit > last)) {
+        over = true;
+      } else {
+        magnitude = magnitude * 10U + digit;
+      }
+    }
+    i = i + 1U;
   }
-  if (i == len) return false;
-  /* Accumulated as a negative number, whose range holds the magnitude of every i64. */
-  int64_t value = 0;
-  for (; i < len; i++) {
-    if (text[i] < (uint8_t)'0' || text[i] > (uint8_t)'9') return false;
-    int64_t digit = (int64_t)(text[i] - (uint8_t)'0');
-    if (value < (INT64_MIN + digit) / 10) return false;
-    value = value * 10 - digit;
-  }
+  if (!digits || over) return false;
   if (!negative) {
-    if (value == INT64_MIN) return false;
-    value = -value;
+    *out = (int64_t)magnitude;
+  } else if (magnitude == 9223372036854775808ULL) {
+    *out = INT64_MIN;
+  } else {
+    *out = -(int64_t)magnitude;
   }
-  *out = value;
   return true;
 }
 
@@ -535,7 +533,10 @@ static bool read_order(femu_slice_t text, femu_arena_t *arena, femu_rtdb_query_t
 }
 
 /* Rust's `char::is_whitespace` at `text[at]`: the width of the character when it is white space, else 0. */
-static size_t unicode_space_width(const uint8_t *text, size_t len, size_t at) {
+static size_t unicode_space_width(_array const uint8_t *text, size_t len, size_t at)
+  _requires(text._length == len && at < len)
+  _ensures((_specint)return == FEMU_RTDB_REQ_UNICODE_SPACE(text, len, at))
+{
   uint8_t b = text[at];
   if ((b >= 0x09U && b <= 0x0DU) || b == 0x20U) return 1U;
   if (b == 0xC2U && len - at >= 2U && (text[at + 1U] == 0x85U || text[at + 1U] == 0xA0U)) return 2U;
@@ -724,7 +725,10 @@ static int64_t unit_nanos(const uint8_t *unit, size_t len) {
 
 /* Java's `Character.isWhitespace` at `text[at]`: the width of the character when it is white space, else 0. Unlike
  * Rust's, it takes the separators U+001C..U+001F and leaves out the no-break spaces and U+0085. */
-static size_t java_space_width(const uint8_t *text, size_t len, size_t at) {
+static size_t java_space_width(_array const uint8_t *text, size_t len, size_t at)
+  _requires(text._length == len && at < len)
+  _ensures((_specint)return == FEMU_RTDB_REQ_JAVA_SPACE(text, len, at))
+{
   uint8_t b = text[at];
   if ((b >= 0x09U && b <= 0x0DU) || (b >= 0x1CU && b <= 0x1FU) || b == 0x20U) return 1U;
   if (len - at < 3U) return 0U;
@@ -982,19 +986,34 @@ bool femu_rtdb_check_timeout(const femu_rtdb_params_t *params, femu_rtdb_refusal
 
 /* --- JSONP --- */
 
-bool femu_rtdb_callback_is_safe(const uint8_t *name, size_t len) {
+bool femu_rtdb_callback_is_safe(_array const uint8_t *name, size_t len) {
   if (len == 0U || len > 128U) return false;
   bool start = true;
-  for (size_t i = 0U; i < len; i++) {
+  bool ok = true;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && name._length == len)
+    _invariant((ok && start) ==> (_Bool)_inline_pulse(RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) 0 1 = RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) (SizeT.v $(i)) 1))
+    _invariant((ok && !start) ==> (_Bool)_inline_pulse(RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) 0 1 = RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) (SizeT.v $(i)) 0))
+    _invariant(!ok ==> (_Bool)_inline_pulse(RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) 0 1 = 0))
+    _decreases(len - i)
+  {
     uint8_t b = name[i];
     if (b == (uint8_t)'.') {
-      if (start) return false;
-      start = true;
-      continue;
+      if (start) {
+        ok = false;
+        i = len; /* stops the scan */
+      } else {
+        start = true;
+        i = i + 1U;
+      }
+    } else if (is_alpha(b) || b == (uint8_t)'_' || b == (uint8_t)'$' || (is_digit(b) && !start)) {
+      start = false;
+      i = i + 1U;
+    } else {
+      ok = false;
+      i = len; /* stops the scan */
     }
-    bool word = is_alpha(b) || b == (uint8_t)'_' || b == (uint8_t)'$';
-    if (!word && !(is_digit(b) && !start)) return false;
-    start = false;
   }
-  return !start;
+  return ok && !start;
 }

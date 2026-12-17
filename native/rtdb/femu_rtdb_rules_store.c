@@ -3,6 +3,7 @@
 #include "femu_rtdb_rules_store.h"
 
 #include "femu_rtdb_coverage.h"
+#include "femu_rtdb_request_scan.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -97,34 +98,6 @@ const femu_rtdb_rules_t *femu_rtdb_rules_store_get(const femu_rtdb_rules_store_t
   return at->rules;
 }
 
-/* The length of the malformed part `bytes` begins with, as Rust's `Utf8Error::error_len` reports it; 0 when it
- * begins with a well-formed sequence (femu_rtdb_request.c `lossy_malformed_len`). */
-static size_t malformed_len(const uint8_t *bytes, size_t len) {
-  uint8_t lead = bytes[0];
-  if (lead < 0x80U) return 0U;
-  size_t need;
-  uint8_t lo = 0x80U, hi = 0xBFU;
-  if (lead >= 0xC2U && lead <= 0xDFU) {
-    need = 2U;
-  } else if (lead >= 0xE0U && lead <= 0xEFU) {
-    need = 3U;
-    if (lead == 0xE0U) lo = 0xA0U;
-    if (lead == 0xEDU) hi = 0x9FU;
-  } else if (lead >= 0xF0U && lead <= 0xF4U) {
-    need = 4U;
-    if (lead == 0xF0U) lo = 0x90U;
-    if (lead == 0xF4U) hi = 0x8FU;
-  } else {
-    return 1U;
-  }
-  if (len < 2U) return 1U;
-  if (bytes[1] < lo || bytes[1] > hi) return 1U;
-  for (size_t i = 2U; i < need; i++) {
-    if (i >= len) return i;
-    if (bytes[i] < 0x80U || bytes[i] > 0xBFU) return i;
-  }
-  return 0U;
-}
 
 /* `String::from_utf8_lossy` of `body`, malloc'ed. */
 static uint8_t *lossy(const uint8_t *body, size_t len, size_t *out_len) {
@@ -133,7 +106,7 @@ static uint8_t *lossy(const uint8_t *body, size_t len, size_t *out_len) {
   if (out == NULL) return NULL;
   size_t n = 0U;
   for (size_t i = 0U; i < len;) {
-    size_t bad = malformed_len(body + i, len - i);
+    size_t bad = femu_rtdb_utf8_error_len(body + i, len - i);
     if (bad > 0U) {
       out[n++] = 0xEFU;
       out[n++] = 0xBFU;
@@ -217,12 +190,25 @@ femu_rtdb_rules_set_t femu_rtdb_rules_store_set(femu_rtdb_rules_store_t *store, 
 
 /* --- `auth` --- */
 
-static const char *const kReserved[10] = {"sub", "uid", "iat", "exp", "nbf", "aud", "iss", "jti", "auth_time", "firebase"};
-
-bool femu_rtdb_claim_is_reserved(const uint8_t *name, size_t len) {
-  for (size_t i = 0U; i < 10U; i++) {
-    size_t n = strlen(kReserved[i]);
-    if (n == len && memcmp(name, kReserved[i], n) == 0) return true;
+bool femu_rtdb_claim_is_reserved(_array const uint8_t *name, size_t len) {
+  if (len == 3U) {
+    uint8_t a = name[0], b = name[1], c = name[2];
+    return (a == 115U && b == 117U && c == 98U) ||  /* sub */
+           (a == 117U && b == 105U && c == 100U) || /* uid */
+           (a == 105U && b == 97U && c == 116U) ||  /* iat */
+           (a == 101U && b == 120U && c == 112U) || /* exp */
+           (a == 110U && b == 98U && c == 102U) ||  /* nbf */
+           (a == 97U && b == 117U && c == 100U) ||  /* aud */
+           (a == 105U && b == 115U && c == 115U) || /* iss */
+           (a == 106U && b == 116U && c == 105U);   /* jti */
+  }
+  if (len == 9U) {
+    return name[0] == 97U && name[1] == 117U && name[2] == 116U && name[3] == 104U && name[4] == 95U &&
+           name[5] == 116U && name[6] == 105U && name[7] == 109U && name[8] == 101U; /* auth_time */
+  }
+  if (len == 8U) {
+    return name[0] == 102U && name[1] == 105U && name[2] == 114U && name[3] == 101U && name[4] == 98U &&
+           name[5] == 97U && name[6] == 115U && name[7] == 101U; /* firebase */
   }
   return false;
 }

@@ -76,7 +76,9 @@ static void femu_rtdb_json_script_put_size(femu_rtdb_json_script_out_t *out, siz
   femu_rtdb_json_script_puts(out, number);
 }
 
-static int femu_rtdb_json_script_nibble(char c) {
+static int femu_rtdb_json_script_nibble(char c)
+  _ensures(return == ((c >= 48 && c <= 57) ? c - 48 : ((c >= 97 && c <= 102) ? c - 87 : -1)))
+{
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
   return -1;

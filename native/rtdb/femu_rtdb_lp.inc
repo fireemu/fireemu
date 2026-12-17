@@ -204,35 +204,16 @@ static void lp_tick(femu_server_t *srv, void *ctx, uint64_t now) {
 }
 
 static bool lp_unsigned(femu_slice_t s, uint64_t *value) {
-  size_t i = s.len && s.ptr[0] == '+' ? 1U : 0U;
-  if (i == s.len) return false;
-  uint64_t n = 0;
-  for (; i < s.len; i++) {
-    unsigned digit = (unsigned)s.ptr[i] - '0';
-    if (digit > 9 || n > (UINT64_MAX - digit) / 10U) return false;
-    n = n * 10U + digit;
-  }
-  *value = n;
-  return true;
-}
-
-static int lp_base64(uint8_t c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+' || c == '-') return 62;
-  if (c == '/' || c == '_') return 63;
-  return -1;
+  return femu_rtdb_lp_unsigned(s.ptr, s.len, value);
 }
 
 /* Decode in place. Padding is optional, but a padded packet must end on a quartet boundary. */
 static bool lp_decode(lp_segment_t *message) {
-  size_t n = message->len, used = 0;
-  while (n && (message->bytes[n - 1] == '.' || message->bytes[n - 1] == '=')) n--;
-  if (message->len - n > 2 || (n != message->len && message->len % 4) || n % 4 == 1) return false;
+  size_t n, used = 0;
+  if (!femu_rtdb_lp_padding(message->bytes, message->len, &n)) return false;
   unsigned bits = 0, buffer = 0;
   for (size_t i = 0; i < n; i++) {
-    int digit = lp_base64(message->bytes[i]);
+    int digit = femu_rtdb_lp_base64(message->bytes[i]);
     if (digit < 0) return false;
     buffer = (buffer << 6) | (unsigned)digit;
     bits += 6;
