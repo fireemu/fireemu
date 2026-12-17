@@ -232,4 +232,203 @@ static inline uint8_t femu_cel_kleene4_of(bool hard, bool boolean, bool value)
   return value ? 1U : 0U;
 }
 
+/* The `is <type>` names (cel_is_type_t order: bool, bytes, duration, float, int, latlng, list, map, number, path, set,
+ * string, timestamp). */
+#define FEMU_CEL_TYPE_WORD_0(s, n) (n == 4 && s[0] == 98 && s[1] == 111 && s[2] == 111 && s[3] == 108)
+#define FEMU_CEL_TYPE_WORD_1(s, n) (n == 5 && s[0] == 98 && s[1] == 121 && s[2] == 116 && s[3] == 101 && s[4] == 115)
+#define FEMU_CEL_TYPE_WORD_2(s, n) (n == 8 && s[0] == 100 && s[1] == 117 && s[2] == 114 && s[3] == 97 && s[4] == 116 && s[5] == 105 && s[6] == 111 && s[7] == 110)
+#define FEMU_CEL_TYPE_WORD_3(s, n) (n == 5 && s[0] == 102 && s[1] == 108 && s[2] == 111 && s[3] == 97 && s[4] == 116)
+#define FEMU_CEL_TYPE_WORD_4(s, n) (n == 3 && s[0] == 105 && s[1] == 110 && s[2] == 116)
+#define FEMU_CEL_TYPE_WORD_5(s, n) (n == 6 && s[0] == 108 && s[1] == 97 && s[2] == 116 && s[3] == 108 && s[4] == 110 && s[5] == 103)
+#define FEMU_CEL_TYPE_WORD_6(s, n) (n == 4 && s[0] == 108 && s[1] == 105 && s[2] == 115 && s[3] == 116)
+#define FEMU_CEL_TYPE_WORD_7(s, n) (n == 3 && s[0] == 109 && s[1] == 97 && s[2] == 112)
+#define FEMU_CEL_TYPE_WORD_8(s, n) (n == 6 && s[0] == 110 && s[1] == 117 && s[2] == 109 && s[3] == 98 && s[4] == 101 && s[5] == 114)
+#define FEMU_CEL_TYPE_WORD_9(s, n) (n == 4 && s[0] == 112 && s[1] == 97 && s[2] == 116 && s[3] == 104)
+#define FEMU_CEL_TYPE_WORD_10(s, n) (n == 3 && s[0] == 115 && s[1] == 101 && s[2] == 116)
+#define FEMU_CEL_TYPE_WORD_11(s, n) (n == 6 && s[0] == 115 && s[1] == 116 && s[2] == 114 && s[3] == 105 && s[4] == 110 && s[5] == 103)
+#define FEMU_CEL_TYPE_WORD_12(s, n) (n == 9 && s[0] == 116 && s[1] == 105 && s[2] == 109 && s[3] == 101 && s[4] == 115 && s[5] == 116 && s[6] == 97 && s[7] == 109 && s[8] == 112)
+
+/* Whether the name is `bool`. */
+static inline bool femu_cel_type_word_0(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_0(s, n))
+{
+  return n == 4U && s[0] == 'b' && s[1] == 'o' && s[2] == 'o' && s[3] == 'l';
+}
+
+/* Whether the name is `bytes`. */
+static inline bool femu_cel_type_word_1(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_1(s, n))
+{
+  return n == 5U && s[0] == 'b' && s[1] == 'y' && s[2] == 't' && s[3] == 'e' && s[4] == 's';
+}
+
+/* Whether the name is `duration`. */
+static inline bool femu_cel_type_word_2(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_2(s, n))
+{
+  return n == 8U && s[0] == 'd' && s[1] == 'u' && s[2] == 'r' && s[3] == 'a' && s[4] == 't' && s[5] == 'i' && s[6] == 'o' && s[7] == 'n';
+}
+
+/* Whether the name is `float`. */
+static inline bool femu_cel_type_word_3(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_3(s, n))
+{
+  return n == 5U && s[0] == 'f' && s[1] == 'l' && s[2] == 'o' && s[3] == 'a' && s[4] == 't';
+}
+
+/* Whether the name is `int`. */
+static inline bool femu_cel_type_word_4(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_4(s, n))
+{
+  return n == 3U && s[0] == 'i' && s[1] == 'n' && s[2] == 't';
+}
+
+/* Whether the name is `latlng`. */
+static inline bool femu_cel_type_word_5(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_5(s, n))
+{
+  return n == 6U && s[0] == 'l' && s[1] == 'a' && s[2] == 't' && s[3] == 'l' && s[4] == 'n' && s[5] == 'g';
+}
+
+/* Whether the name is `list`. */
+static inline bool femu_cel_type_word_6(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_6(s, n))
+{
+  return n == 4U && s[0] == 'l' && s[1] == 'i' && s[2] == 's' && s[3] == 't';
+}
+
+/* Whether the name is `map`. */
+static inline bool femu_cel_type_word_7(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_7(s, n))
+{
+  return n == 3U && s[0] == 'm' && s[1] == 'a' && s[2] == 'p';
+}
+
+/* Whether the name is `number`. */
+static inline bool femu_cel_type_word_8(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_8(s, n))
+{
+  return n == 6U && s[0] == 'n' && s[1] == 'u' && s[2] == 'm' && s[3] == 'b' && s[4] == 'e' && s[5] == 'r';
+}
+
+/* Whether the name is `path`. */
+static inline bool femu_cel_type_word_9(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_9(s, n))
+{
+  return n == 4U && s[0] == 'p' && s[1] == 'a' && s[2] == 't' && s[3] == 'h';
+}
+
+/* Whether the name is `set`. */
+static inline bool femu_cel_type_word_10(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_10(s, n))
+{
+  return n == 3U && s[0] == 's' && s[1] == 'e' && s[2] == 't';
+}
+
+/* Whether the name is `string`. */
+static inline bool femu_cel_type_word_11(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_11(s, n))
+{
+  return n == 6U && s[0] == 's' && s[1] == 't' && s[2] == 'r' && s[3] == 'i' && s[4] == 'n' && s[5] == 'g';
+}
+
+/* Whether the name is `timestamp`. */
+static inline bool femu_cel_type_word_12(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == FEMU_CEL_TYPE_WORD_12(s, n))
+{
+  return n == 9U && s[0] == 't' && s[1] == 'i' && s[2] == 'm' && s[3] == 'e' && s[4] == 's' && s[5] == 't' && s[6] == 'a' && s[7] == 'm' && s[8] == 'p';
+}
+
+/* The cel_is_type_t of a type name, or 13 when it names none. */
+static inline uint32_t femu_cel_is_type_code(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == (FEMU_CEL_TYPE_WORD_0(s, n) ? 0 : (FEMU_CEL_TYPE_WORD_1(s, n) ? 1 : (FEMU_CEL_TYPE_WORD_2(s, n) ? 2 : (FEMU_CEL_TYPE_WORD_3(s, n) ? 3 : (FEMU_CEL_TYPE_WORD_4(s, n) ? 4 : (FEMU_CEL_TYPE_WORD_5(s, n) ? 5 : (FEMU_CEL_TYPE_WORD_6(s, n) ? 6 : (FEMU_CEL_TYPE_WORD_7(s, n) ? 7 : (FEMU_CEL_TYPE_WORD_8(s, n) ? 8 : (FEMU_CEL_TYPE_WORD_9(s, n) ? 9 : (FEMU_CEL_TYPE_WORD_10(s, n) ? 10 : (FEMU_CEL_TYPE_WORD_11(s, n) ? 11 : (FEMU_CEL_TYPE_WORD_12(s, n) ? 12 : (13)))))))))))))))
+{
+  if (femu_cel_type_word_0(s, n)) return 0U;
+  if (femu_cel_type_word_1(s, n)) return 1U;
+  if (femu_cel_type_word_2(s, n)) return 2U;
+  if (femu_cel_type_word_3(s, n)) return 3U;
+  if (femu_cel_type_word_4(s, n)) return 4U;
+  if (femu_cel_type_word_5(s, n)) return 5U;
+  if (femu_cel_type_word_6(s, n)) return 6U;
+  if (femu_cel_type_word_7(s, n)) return 7U;
+  if (femu_cel_type_word_8(s, n)) return 8U;
+  if (femu_cel_type_word_9(s, n)) return 9U;
+  if (femu_cel_type_word_10(s, n)) return 10U;
+  if (femu_cel_type_word_11(s, n)) return 11U;
+  if (femu_cel_type_word_12(s, n)) return 12U;
+  return 13U;
+}
+
+/* The order class of two CEL values by kind: 1 numbers (int or float on both sides), 2 strings, 3 bytes, 4 timestamps
+ * or durations of the same kind, 0 not ordered (other kinds, or different kinds). Kinds: int 2, float 3, string 4,
+ * bytes 6, timestamp 7, duration 8. */
+static inline uint32_t femu_cel_order_class(uint32_t ka, uint32_t kb)
+  _ensures(return == (((ka == 2 || ka == 3) && (kb == 2 || kb == 3)) ? 1 :
+                      (ka != kb ? 0 : (ka == 4 ? 2 : (ka == 6 ? 3 : ((ka == 7 || ka == 8) ? 4 : 0))))))
+{
+  if ((ka == 2U || ka == 3U) && (kb == 2U || kb == 3U)) return 1U;
+  if (ka != kb) return 0U;
+  if (ka == 4U) return 2U;
+  if (ka == 6U) return 3U;
+  if (ka == 7U || ka == 8U) return 4U;
+  return 0U;
+}
+
+/* -1, 0 or 1 as `a` is below, equal to or above `b`. */
+static inline int femu_cel_i64_order(int64_t a, int64_t b)
+  _ensures(return == (a < b ? -1 : (a > b ? 1 : 0)))
+{
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+/* The sign of a comparison result: -1, 0 or 1. */
+static inline int femu_cel_sign(int c)
+  _ensures(return == (c < 0 ? -1 : (c > 0 ? 1 : 0)))
+{
+  return c < 0 ? -1 : (c > 0 ? 1 : 0);
+}
+
+/* How a key differs between two maps (`MapDiff`): 0 in neither, 1 only on the left, 2 only on the right, 3 changed,
+ * 4 unchanged. */
+static inline int femu_cel_key_class(bool in_left, bool in_right, bool equal)
+  _ensures(return == (!in_left && !in_right ? 0 : (!in_right ? 1 : (!in_left ? 2 : (equal ? 4 : 3)))))
+{
+  if (!in_left && !in_right) return 0;
+  if (!in_right) return 1;
+  if (!in_left) return 2;
+  return equal ? 4 : 3;
+}
+
+/* Whether request path segment `idx` is the abstract position: any segment of an abstract path, but only the last one
+ * for Cloud Storage. */
+static inline bool femu_cel_abstract_pos(bool abstract, bool storage, size_t idx, size_t count)
+  _requires(idx < count)
+  _ensures(return == (abstract && (!storage || idx + 1 == count)))
+{
+  if (!abstract) return false;
+  if (storage) return idx + 1U == count;
+  return true;
+}
+
+/* The capacity a full statement list grows to: 8 at first, then twice the old one (in 32 bits). */
+static inline uint32_t femu_cel_grown_cap(uint32_t cap)
+  _ensures(return == (cap == 0 ? 8 : (cap * 2) % 4294967296))
+{
+  return cap == 0U ? 8U : cap * 2U;
+}
+
 #endif

@@ -30,4 +30,20 @@ static inline bool femu_ps_ack_deadline_value(int64_t seconds, uint32_t fallback
   return true;
 }
 
+/* A new snapshot's lifetime in nanoseconds: seven days, less the age of the oldest unacknowledged message when it
+ * was published before now, and 0 once that age reaches seven days. The age is exact even when `now - oldest`
+ * leaves the type. */
+static inline int64_t femu_ps_snapshot_lifetime(bool has_oldest, int64_t now, int64_t oldest)
+  _ensures(!(has_oldest && now > oldest) ==> return == 604800000000000)
+  _ensures((has_oldest && now > oldest && (_specint)now - (_specint)oldest >= 604800000000000) ==> return == 0)
+  _ensures((has_oldest && now > oldest && (_specint)now - (_specint)oldest < 604800000000000) ==>
+           (_specint)return == 604800000000000 - ((_specint)now - (_specint)oldest))
+{
+  const int64_t maximum = 604800000000000LL;
+  if (!has_oldest || now <= oldest) return maximum;
+  if (oldest < 0 && now > 9223372036854775807LL + oldest) return 0;
+  int64_t age = now - oldest;
+  return age >= maximum ? 0 : maximum - age;
+}
+
 #endif

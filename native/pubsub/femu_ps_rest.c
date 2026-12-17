@@ -311,14 +311,37 @@ static bool femu_ps_rest_unsigned_fits(uint64_t number, uint64_t limit)
   return number <= limit;
 }
 
+/* A JSON number as a non-negative integer: an unsigned one as it is, a signed one when not negative. */
+static bool femu_ps_rest_natural(bool is_unsigned, uint64_t unsigned_value, bool is_signed, int64_t signed_value,
+                                 _out uint64_t *number)
+  _ensures(return == (is_unsigned || (is_signed && signed_value >= 0)))
+  _ensures(is_unsigned ==> *number == unsigned_value)
+  _ensures((!is_unsigned && is_signed && signed_value >= 0) ==> *number == signed_value)
+  _ensures(!return ==> *number == 0)
+{
+  *number = 0U;
+  if (is_unsigned) {
+    *number = unsigned_value;
+    return true;
+  }
+  if (!is_signed || signed_value < 0) return false;
+  *number = (uint64_t)signed_value;
+  return true;
+}
+
+/* The ack deadline a subscription gets: the requested seconds, or the default when none or zero was asked for. */
+static uint32_t femu_ps_rest_ack_seconds(uint32_t seconds)
+  _ensures(return == (seconds == 0 ? 10 : seconds))
+{
+  return seconds == 0U ? 10U : seconds;
+}
+
 /* Preserve serde_json's integer kind check before narrowing to the caller's unsigned width. */
 static bool parse_unsigned(rest_ctx_t *c, const jval_t *v, uint64_t limit, uint64_t *out) {
-  uint64_t number;
-  if (v->kind == FEMU_JSON_UINT64) {
-    number = v->u.uint64_val;
-  } else if (v->kind == FEMU_JSON_INT64 && v->u.int64_val >= 0) {
-    number = (uint64_t)v->u.int64_val;
-  } else {
+  uint64_t number = 0U;
+  bool is_unsigned = v->kind == FEMU_JSON_UINT64, is_signed = v->kind == FEMU_JSON_INT64;
+  if (!femu_ps_rest_natural(is_unsigned, is_unsigned ? v->u.uint64_val : 0U, is_signed, is_signed ? v->u.int64_val : 0,
+                            &number)) {
     return fail_invalid(c, "number must be a non-negative integer");
   }
   if (!femu_ps_rest_unsigned_fits(number, limit)) return fail_invalid(c, "number is too large");
@@ -1281,7 +1304,8 @@ static bool parse_expiration_policy(rest_ctx_t *c, jval_t *value, bool *has_ttl,
 static bool parse_ack_deadline(rest_ctx_t *c, jval_t *value, uint32_t *out) {
   uint32_t seconds = 0U;
   if (value != NULL && !parse_u32(c, value, &seconds)) return false;
-  *out = seconds == 0U ? FEMU_PS_DEFAULT_ACK_DEADLINE_SECONDS : seconds;
+  _Static_assert(FEMU_PS_DEFAULT_ACK_DEADLINE_SECONDS == 10U, "the default in femu_ps_rest_ack_seconds");
+  *out = femu_ps_rest_ack_seconds(seconds);
   return true;
 }
 

@@ -226,7 +226,12 @@ static bool alloc_allowed(void) {
   return g_fail_at == 0U || g_allocs != g_fail_at;
 }
 #else
-static bool alloc_allowed(void) { return true; }
+/* Without the test hook every allocation is allowed. */
+static bool alloc_allowed(void)
+  _ensures(return)
+{
+  return true;
+}
 #endif
 
 void *femu_ps_alloc(size_t size) {
@@ -1623,14 +1628,10 @@ static bool fail_no_snapshot(femu_ps_error_t *err, femu_slice_t name) {
  * refused under an hour. */
 static bool snapshot_lifetime(const femu_ps_snapshot_source_t *source, int64_t now, int64_t *lifetime,
                               femu_ps_error_t *err) {
-  const int64_t maximum = FEMU_PS_SNAPSHOT_TTL_SECONDS * 1000000000LL;
+  _Static_assert(FEMU_PS_SNAPSHOT_TTL_SECONDS * 1000000000LL == 604800000000000LL, "seven days in femu_ps_snapshot_lifetime");
   const int64_t minimum = FEMU_PS_MIN_SNAPSHOT_TTL_SECONDS * 1000000000LL;
-  int64_t result = maximum;
-  if (source != NULL && source->has_oldest_unacked && now > source->oldest_unacked_publish_nanos) {
-    /* The age as an unsigned distance, so the extremes of the clock cannot overflow. */
-    uint64_t age = (uint64_t)now - (uint64_t)source->oldest_unacked_publish_nanos;
-    result = age >= (uint64_t)maximum ? 0 : maximum - (int64_t)age;
-  }
+  int64_t result = femu_ps_snapshot_lifetime(source != NULL && source->has_oldest_unacked, now,
+                                             source != NULL ? source->oldest_unacked_publish_nanos : 0);
   if (result < minimum) {
     return femu_ps_fail(err, FEMU_PS_FAILED_PRECONDITION, "snapshot lifetime must be at least 3600 seconds");
   }

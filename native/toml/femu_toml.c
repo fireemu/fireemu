@@ -26,7 +26,7 @@ static const char *const k_toml_value_kind_names[] = {"string", "integer", "floa
                                                        "inline table"};
 
 typedef struct {
-  const uint8_t *s;
+  _array const uint8_t *s; /* PAL: `len` bytes of it are the document (see toml_peek) */
   size_t len;
   size_t pos;
   femu_toml_diag_t *diag;
@@ -97,21 +97,25 @@ void femu_toml_message(const femu_toml_diag_t *d, char *out, size_t cap) {
   }
 }
 
-static int toml_peek(const toml_t *t, size_t ahead) {
-  return t->pos + ahead < t->len ? (int)t->s[t->pos + ahead] : -1;
+/* For the contracts: the byte `k` places after `pos`, or -1 past the end, as toml_peek reads it. */
+#define TOML_PEEK_AT(t, pos, k) ((_specint)pos + k < (_specint)t->len ? (int)t->s[pos + k] : -1)
+
+static int toml_peek(const toml_t *t, size_t ahead)
+  _requires(t->len <= t->s._length)
+  _ensures(return == TOML_PEEK_AT(t, t->pos, ahead))
+{
+  /* `pos < len` first, so `len - pos` cannot wrap; the same answer as `pos + ahead < len`. */
+  return t->pos < t->len && ahead < t->len - t->pos ? (int)t->s[t->pos + ahead] : -1;
 }
 
 
 static bool toml_comment(toml_t *t) {
   if (toml_peek(t, 0U) != '#') return true;
   size_t comment = t->pos++;
-  while (t->pos < t->len) {
-    uint8_t ch = t->s[t->pos];
-    if (ch == '\n' || ch == '\r') break;
-    if (!femu_toml_comment_byte(ch))
-      return report(t, span(t->pos, t->pos), span(comment, femu_toml_line_end(t->s, t->len, t->pos)), "invalid comment character", EXPECT(DESC("printable characters")));
-    t->pos++;
-  }
+  /* Line breaks are not comment bytes either: the comment ends cleanly there. */
+  t->pos = femu_toml_comment_stop(t->s, t->len, t->pos);
+  if (t->pos < t->len && t->s[t->pos] != '\n' && t->s[t->pos] != '\r')
+    return report(t, span(t->pos, t->pos), span(comment, femu_toml_line_end(t->s, t->len, t->pos)), "invalid comment character", EXPECT(DESC("printable characters")));
   return true;
 }
 
@@ -135,7 +139,14 @@ static bool toml_end_of_line(toml_t *t) {
   return true;
 }
 
-static bool toml_line_break(toml_t *t) {
+static bool toml_line_break(toml_t *t)
+  _requires(t->len <= t->s._length)
+  _ensures(t->len == _old(t->len))
+  _ensures((_specint)t->pos == (_specint)_old(t->pos) +
+           (TOML_PEEK_AT(t, _old(t->pos), 0) == 10 ? 1 :
+            ((TOML_PEEK_AT(t, _old(t->pos), 0) == 13 && TOML_PEEK_AT(t, _old(t->pos), 1) == 10) ? 2 : 0)))
+  _ensures(return == (t->pos != _old(t->pos)))
+{
   size_t width = femu_toml_break_width((uint8_t)toml_peek(t, 0U), (uint8_t)toml_peek(t, 1U));
   t->pos += width;
   return width != 0U;
@@ -784,7 +795,7 @@ static bool toml_invalid_scalar(toml_t *t, size_t at, size_t end) {
 typedef enum { DT_DIGITS, DT_DASH, DT_COLON, DT_DOT, DT_T, DT_SPACE, DT_Z, DT_PLUS, DT_UNKNOWN } toml_dt_kind_t;
 
 typedef struct {
-  const uint8_t *s;
+  _array const uint8_t *s; /* PAL: `end` bytes of it are the scalar's text (see dt_next) */
   size_t pos;
   size_t end;
 } toml_dt_lexer_t;
@@ -795,29 +806,30 @@ typedef struct {
   size_t len;
 } toml_dt_token_t;
 
-static bool dt_next(toml_dt_lexer_t *lx, toml_dt_token_t *tk) {
+_Static_assert(DT_DIGITS == 0 && DT_DASH == 1 && DT_COLON == 2 && DT_DOT == 3 && DT_T == 4 && DT_SPACE == 5 &&
+               DT_Z == 6 && DT_PLUS == 7 && DT_UNKNOWN == 8, "femu_toml_dt_kind numbers the kinds in this order");
+
+static bool dt_next(toml_dt_lexer_t *lx, toml_dt_token_t *tk)
+  _requires(lx->end <= lx->s._length)
+  _ensures(lx->end == _old(lx->end))
+  _ensures(return == (_old(lx->pos) < lx->end))
+  _ensures(!return ==> lx->pos == _old(lx->pos))
+  _ensures(return ==> (tk->at == _old(lx->pos) && tk->at < lx->pos && lx->pos <= lx->end &&
+                       (_specint)lx->pos == (_specint)tk->at + (_specint)tk->len))
+  _ensures(return ==> (uint32_t)tk->kind == FEMU_TOML_DT_KIND(lx->s[tk->at]))
+  _ensures((return && (uint32_t)tk->kind == 0) ==>
+           (_forall(size_t j, (tk->at <= j && j < lx->pos) ==> (lx->s[j] >= 48 && lx->s[j] <= 57)) &&
+            (lx->pos < lx->end ==> (lx->s[lx->pos] < 48 || lx->s[lx->pos] > 57))))
+  _ensures((return && (uint32_t)tk->kind >= 1 && (uint32_t)tk->kind <= 7) ==> tk->len == 1)
+  _ensures((return && (uint32_t)tk->kind == 8) ==> lx->pos == lx->end)
+{
   if (lx->pos >= lx->end) return false;
-  uint8_t ch = lx->s[lx->pos];
+  uint32_t kind = femu_toml_dt_kind(lx->s[lx->pos]);
   size_t len = 1U;
+  if (kind == 0U) len = femu_decimal_end(lx->s, lx->end, lx->pos + 1U) - lx->pos;
+  if (kind == 8U) len = lx->end - lx->pos;
   tk->at = lx->pos;
-  switch (ch) {
-    case '-': tk->kind = DT_DASH; break;
-    case ':': tk->kind = DT_COLON; break;
-    case '.': tk->kind = DT_DOT; break;
-    case 'T': case 't': tk->kind = DT_T; break;
-    case ' ': tk->kind = DT_SPACE; break;
-    case 'Z': case 'z': tk->kind = DT_Z; break;
-    case '+': tk->kind = DT_PLUS; break;
-    default:
-      if (ch >= '0' && ch <= '9') {
-        tk->kind = DT_DIGITS;
-        len = femu_decimal_end(lx->s, lx->end, lx->pos + 1U) - lx->pos;
-      } else {
-        tk->kind = DT_UNKNOWN;
-        len = lx->end - lx->pos;
-      }
-      break;
-  }
+  tk->kind = (toml_dt_kind_t)kind;
   tk->len = len;
   lx->pos += len;
   return true;
@@ -856,18 +868,19 @@ static bool dt_time(toml_t *t, size_t at, toml_dt_lexer_t *lx, femu_toml_datetim
     if (dt_peek_is(lx, DT_DOT)) {
       (void)dt_next(lx, &tk);
       if (!dt_take(lx, DT_DIGITS, &tk)) return dt_fail(t, at, "time", "nanosecond");
-      for (size_t i = 0; i < 9U; ++i) {
-        uint32_t digit = i < tk.len ? (uint32_t)(t->s[tk.at + i] - '0') : 0U;
-        date->nanosecond = femu_toml_fraction_step(date->nanosecond, digit);
-      }
+      /* The node is zeroed when made (node_new), so the fraction is the whole value. */
+      date->nanosecond = femu_toml_fraction9(t->s, tk.at, tk.len);
     }
   }
   if (hour.len != 2U) return dt_fail(t, at, "time", "a two-digit hour (HH)");
   if (minute.len != 2U) return dt_fail(t, at, "time", "a two-digit minute (MM)");
   if (has_second && second.len != 2U) return dt_fail(t, at, "time", "a two-digit second (SS)");
-  if (femu_toml_dt_number(t->s, hour.at, hour.len) > 23U) return dt_fail(t, at, "time", "hour between 00 and 23");
-  if (femu_toml_dt_number(t->s, minute.at, minute.len) > 59U) return dt_fail(t, at, "time", "minute between 00 and 59");
-  if (has_second && femu_toml_dt_number(t->s, second.at, second.len) > 60U) return dt_fail(t, at, "time", "second between 00 and 60");
+  uint32_t range = femu_toml_time_check(femu_toml_dt_number(t->s, hour.at, hour.len),
+                                        femu_toml_dt_number(t->s, minute.at, minute.len), has_second,
+                                        has_second ? femu_toml_dt_number(t->s, second.at, second.len) : 0U);
+  if (range == 1U) return dt_fail(t, at, "time", "hour between 00 and 23");
+  if (range == 2U) return dt_fail(t, at, "time", "minute between 00 and 59");
+  if (range == 3U) return dt_fail(t, at, "time", "second between 00 and 60");
   date->has_time = true;
   date->has_second = has_second;
   date->hour = femu_toml_dt_number(t->s, hour.at, hour.len);
@@ -890,10 +903,12 @@ static bool dt_offset(toml_t *t, size_t at, toml_dt_lexer_t *lx, femu_toml_datet
   if (!dt_take(lx, DT_DIGITS, &minutes)) return dt_fail(t, at, "offset", "minute");
   if (hours.len != 2U) return dt_fail(t, at, "offset", "a two-digit hour (HH)");
   if (minutes.len != 2U) return dt_fail(t, at, "offset", "a two-digit minute (MM)");
-  if (femu_toml_dt_number(t->s, hours.at, hours.len) > 23U) return dt_fail(t, at, "offset", "hours between 00 and 23");
-  if (femu_toml_dt_number(t->s, minutes.at, minutes.len) > 59U) return dt_fail(t, at, "offset", "minutes between 00 and 59");
-  int32_t minutes_east = (int32_t)(60U * femu_toml_dt_number(t->s, hours.at, hours.len) + femu_toml_dt_number(t->s, minutes.at, minutes.len));
-  date->offset_minutes = negative ? -minutes_east : minutes_east;
+  int32_t east = 0;
+  uint32_t range = femu_toml_offset_value(femu_toml_dt_number(t->s, hours.at, hours.len),
+                                          femu_toml_dt_number(t->s, minutes.at, minutes.len), negative, &east);
+  if (range == 1U) return dt_fail(t, at, "offset", "hours between 00 and 23");
+  if (range == 2U) return dt_fail(t, at, "offset", "minutes between 00 and 59");
+  date->offset_minutes = east;
   return true;
 }
 
@@ -915,9 +930,10 @@ static bool toml_datetime(toml_t *t, size_t at, size_t end, femu_toml_datetime_t
     if (month.len != 2U) return dt_fail(t, at, "date", "a two-digit month (MM)");
     if (day.len != 2U) return dt_fail(t, at, "date", "a two-digit day (DD)");
     uint32_t m = femu_toml_dt_number(t->s, month.at, month.len), d = femu_toml_dt_number(t->s, day.at, day.len);
-    if (m < 1U || m > 12U) return dt_fail(t, at, "date", "month between 01 and 12");
-    uint32_t last = femu_toml_month_days(femu_toml_dt_number(t->s, year.at, year.len), m);
-    if (d < 1U || d > last) {
+    uint32_t last = m >= 1U && m <= 12U ? femu_toml_month_days(femu_toml_dt_number(t->s, year.at, year.len), m) : 0U;
+    uint32_t range = femu_toml_date_check(m, d, last);
+    if (range == 1U) return dt_fail(t, at, "date", "month between 01 and 12");
+    if (range == 2U) {
       char expected[24];
       (void)snprintf(expected, sizeof(expected), "day between 01 and %02u", last);
       return dt_fail(t, at, "date", expected);

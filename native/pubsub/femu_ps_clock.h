@@ -31,6 +31,8 @@
 /* `at + delta`, saturating at both ends (`saturating_add`; a stamp's `checked_add(..).unwrap_or(MAX)`). */
 /* `seconds * 10^9`, saturating (femu_ps_seconds_to_nanos). */
 #define FEMU_PS_SECONDS_NANOS(s) (s > 9223372036 ? 9223372036854775807 : (s < -9223372036 ? -9223372036854775807 - 1 : (_specint)s * 1000000000))
+/* `femu_ps_retention_lapsed`: a positive window that has run out between publishing and now. */
+#define FEMU_PS_LAPSED(now, published, retention) (retention > 0 && now >= published && (_specint)now - (_specint)published >= retention)
 #define FEMU_PS_SAT64(x) ((x) > 9223372036854775807 ? 9223372036854775807 : ((x) < -9223372036854775807 - 1 ? -9223372036854775807 - 1 : (x)))
 /* The offset after a reading: the wall time since the last one added, saturating at 2^64 - 1. */
 #define FEMU_PS_OFFSET_ADD(o, before, now) (now <= before ? o : (now - before > 18446744073709551615ULL - o ? 18446744073709551615ULL : o + (now - before)))
@@ -70,7 +72,8 @@ uint32_t femu_ps_backoff_steps(uint32_t delivery_attempt)
 bool femu_ps_retention_lapsed(int64_t now, int64_t published, int64_t retention)
   _ensures(retention <= 0 ==> !return)
   _ensures((retention > 0 && now >= published && now - published >= retention) ==> return)
-  _ensures((retention > 0 && now >= published && now - published < retention) ==> !return);
+  _ensures((retention > 0 && now >= published && now - published < retention) ==> !return)
+  _ensures((retention > 0 && now < published) ==> !return);
 /* The delivery clock's offset after the wall clock went from `wall_before` to `wall_now` while the logical clock
  * stood still (delivery_clock.rs:64): saturating, and unchanged when the wall clock went back. */
 uint64_t femu_ps_clock_offset_add(uint64_t offset, uint64_t wall_before, uint64_t wall_now)

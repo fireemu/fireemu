@@ -484,6 +484,13 @@ verify_kernel "femu_ps_push_backoff" "native/pubsub/femu_ps_push.c" femu_ps_push
 verify_kernel "femu_ps_registry_durations" "native/pubsub/femu_ps_registry.c" femu_ps_duration_parts femu_ps_fraction_digits seconds_of duration_cmp is_push femu_ps_subscription_resolved_retention
 verify_kernel "femu_ps_numbers" "native/pubsub/femu_ps_numbers.h" femu_ps_i64_magnitude femu_ps_ack_deadline_value
 verify_kernel "femu_ps_filter_chars" "native/pubsub/femu_ps_filter.c" is_unicode_whitespace femu_ps_filter_init_always
+verify_kernel "femu_cel_decisions" "native/cel/femu_cel_text.h" femu_cel_type_word_0 femu_cel_type_word_1 femu_cel_type_word_2 femu_cel_type_word_3 femu_cel_type_word_4 femu_cel_type_word_5 femu_cel_type_word_6 femu_cel_type_word_7 femu_cel_type_word_8 femu_cel_type_word_9 femu_cel_type_word_10 femu_cel_type_word_11 femu_cel_type_word_12 femu_cel_is_type_code femu_cel_order_class femu_cel_i64_order femu_cel_sign femu_cel_key_class femu_cel_abstract_pos femu_cel_grown_cap
+verify_kernel "femu_toml_datetime_checks" "native/toml/femu_toml_value.h" femu_toml_fraction9 femu_toml_time_check femu_toml_offset_value femu_toml_date_check femu_toml_comment_stop femu_toml_dt_kind
+verify_kernel "femu_toml_reader" "native/toml/femu_toml.c" toml_peek toml_line_break dt_next
+verify_kernel "femu_ps_delivery_entries" "native/pubsub/femu_ps_delivery.c" entry_deliverable lease_stamp replay_entry is_retention_expired
+verify_kernel "femu_ps_snapshot_lifetime" "native/pubsub/femu_ps_numbers.h" femu_ps_snapshot_lifetime
+verify_kernel "femu_ps_rest_numbers" "native/pubsub/femu_ps_rest.c" femu_ps_rest_natural femu_ps_rest_ack_seconds
+verify_kernel "femu_ps_registry_alloc" "native/pubsub/femu_ps_registry.c" alloc_allowed
 # lane prove-pubsub-all end
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

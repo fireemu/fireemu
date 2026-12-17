@@ -54,6 +54,12 @@ bool femu_ps_ct_equal(_array const uint8_t *a, _array const uint8_t *b, size_t l
 
 /* --- C-with-PAL kernels: durations, push or pull, the broker's counters --- */
 
+/* For the contracts: the clock leases are written in, a duration in nanoseconds, and when retention applies. */
+#define FEMU_PS_LEASE_CLOCK(config) (config->push_endpoint.len != 0 ? 0 : 1)
+#define FEMU_PS_DURATION_NANOS(d) FEMU_PS_SAT64(FEMU_PS_SECONDS_NANOS(d.seconds) + (_specint)d.nanos)
+#define FEMU_PS_RETENTION_APPLIES(config) (!config->enable_message_ordering && config->push_endpoint.len == 0 && \
+  config->has_message_retention && FEMU_PS_DURATION_NANOS(config->message_retention) > 0)
+
 /* A duration in nanoseconds, saturating at both ends of int64. */
 static int64_t duration_nanos(femu_ps_duration_t d)
   _ensures((_specint)return == FEMU_PS_SAT64(FEMU_PS_SECONDS_NANOS(d.seconds) + (_specint)d.nanos))
@@ -102,7 +108,7 @@ void femu_ps_broker_reset(femu_ps_broker_t *broker) {
   broker->ack_rng = broker->seed ^ FEMU_PS_ACK_STREAM_TAG;
 }
 
-#ifndef C2PULSE
+/* The rest of the file is visible to PAL too: functions with a contract here are proved in place. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -330,7 +336,10 @@ int64_t femu_ps_sub_push_minimum(const femu_ps_sub_state_t *state) { return stat
 
 
 /* A stamp `after` from now on the subscription's lease clock. */
-static femu_ps_stamp_t lease_stamp(const femu_ps_subscription_config_t *config, femu_ps_times_t times, int64_t after) {
+static femu_ps_stamp_t lease_stamp(const femu_ps_subscription_config_t *config, femu_ps_times_t times, int64_t after)
+  _ensures(return.clock == FEMU_PS_LEASE_CLOCK(config))
+  _ensures((_specint)return.at == FEMU_PS_SAT64((_specint)FEMU_PS_AT(times, FEMU_PS_LEASE_CLOCK(config)) + (_specint)after))
+{
   return femu_ps_stamp_after(times, femu_ps_sub_lease_clock(config), after);
 }
 
@@ -725,10 +734,14 @@ bool femu_ps_sub_oldest_unacked_publish_time(const femu_ps_sub_state_t *state, i
 /* `is_retention_expired` (subscription.rs:776): only an unordered pull subscription with an explicit window drops
  * unacknowledged messages, and never one a snapshot seek restored. */
 
-static bool is_retention_expired(const femu_ps_subscription_config_t *config, const entry_t *entry, int64_t now) {
+static bool is_retention_expired(const femu_ps_subscription_config_t *config, const entry_t *entry, int64_t now)
+  _ensures(return == (!entry->exempt && FEMU_PS_RETENTION_APPLIES(config) &&
+                      FEMU_PS_LAPSED(now, entry->stored->publish_nanos, FEMU_PS_DURATION_NANOS(config->message_retention))))
+{
+  if (entry->exempt) return false;
   int64_t window = 0;
-  return !entry->exempt && retention_applies(config, &window) &&
-         femu_ps_retention_lapsed(now, entry->stored->publish_nanos, window);
+  if (!retention_applies(config, &window)) return false;
+  return femu_ps_retention_lapsed(now, entry->stored->publish_nanos, window);
 }
 
 /* `expire_retained_available` (subscription.rs:837). */
@@ -792,7 +805,9 @@ void femu_ps_pull_result_free(femu_ps_pull_result_t *result) {
   femu_ps_pull_result_init(result);
 }
 
-static bool entry_deliverable(const entry_t *entry, femu_ps_times_t times) {
+static bool entry_deliverable(const entry_t *entry, femu_ps_times_t times)
+  _ensures(return == (entry->state == 0 && entry->stamp.at <= FEMU_PS_AT(times, entry->stamp.clock)))
+{
   return entry->state == ST_AVAILABLE && femu_ps_stamp_due(entry->stamp, times);
 }
 
@@ -1071,7 +1086,10 @@ static void rebuild_after_seek(femu_ps_sub_state_t *state) {
 }
 
 /* The entry becomes deliverable now with a fresh attempt budget. */
-static void replay_entry(entry_t *entry, femu_ps_times_t times) {
+static void replay_entry(entry_t *entry, femu_ps_times_t times)
+  _ensures(entry->state == 0 && entry->stamp.at == times.logical && entry->stamp.clock == 0 && entry->attempt == 0)
+  _ensures(entry->stored == _old(entry->stored) && entry->exempt == _old(entry->exempt) && entry->ack_len == _old(entry->ack_len))
+{
   entry->state = ST_AVAILABLE;
   entry->stamp = femu_ps_stamp_now(times);
   entry->attempt = 0U;
@@ -1200,6 +1218,4 @@ void femu_ps_sub_debug_fingerprint(const femu_ps_sub_state_t *state, femu_ps_buf
     femu_ps_buf_str(out, "|");
   }
 }
-#endif
-
 #endif

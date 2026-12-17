@@ -85,6 +85,7 @@ bool femu_ps_retention_lapsed(int64_t now, int64_t published, int64_t retention)
   _ensures(retention <= 0 ==> !return)
   _ensures((retention > 0 && now >= published && now - published >= retention) ==> return)
   _ensures((retention > 0 && now >= published && now - published < retention) ==> !return)
+  _ensures((retention > 0 && now < published) ==> !return)
 {
   if (retention <= 0) {
     return false;

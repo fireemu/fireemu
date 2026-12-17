@@ -1200,20 +1200,10 @@ static cel_ast_expr_t *parse_unary(cel_parser_t *p) {
 }
 
 static bool parse_is_type_name(femu_slice_t s, cel_is_type_t *out) {
-  if (femu_slice_eq(s, femu_slice_from_cstr("bool")))      { *out = CEL_IS_BOOL; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("bytes")))     { *out = CEL_IS_BYTES; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("duration")))  { *out = CEL_IS_DURATION; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("float")))     { *out = CEL_IS_FLOAT; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("int")))       { *out = CEL_IS_INT; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("latlng")))    { *out = CEL_IS_LATLNG; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("list")))      { *out = CEL_IS_LIST; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("map")))       { *out = CEL_IS_MAP; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("number")))    { *out = CEL_IS_NUMBER; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("path")))      { *out = CEL_IS_PATH; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("set")))       { *out = CEL_IS_SET; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("string")))    { *out = CEL_IS_STRING; return true; }
-  if (femu_slice_eq(s, femu_slice_from_cstr("timestamp"))) { *out = CEL_IS_TIMESTAMP; return true; }
-  return false;
+  uint32_t code = femu_cel_is_type_code(s.ptr, s.len);
+  if (code == 13U) return false;
+  *out = (cel_is_type_t)code;
+  return true;
 }
 
 static cel_ast_expr_t *parse_binary(cel_parser_t *p, uint32_t level) {
@@ -1604,7 +1594,7 @@ static bool parse_allow_stmt(cel_parser_t *p, cel_allow_compiled_t *out) {
  * copies stay below the size of the final one. */
 static bool grow_stmt_list(femu_arena_t *arena, void **items, uint32_t *cap, uint32_t count, size_t elem_size) {
   if (count < *cap) return true;
-  uint32_t new_cap = *cap == 0U ? 8U : *cap * 2U;
+  uint32_t new_cap = femu_cel_grown_cap(*cap);
   void *grown = femu_arena_alloc(arena, (size_t)new_cap * elem_size);
   if (grown == NULL) return false;
   if (count > 0U) memcpy(grown, *items, (size_t)count * elem_size);
@@ -2569,7 +2559,7 @@ static bool cel_cmp_numbers(const femu_cel_val_t *a, const femu_cel_val_t *b, in
   if (a->kind == FEMU_CEL_VAL_FLOAT && isnan(a->u.float_v)) return false;
   if (b->kind == FEMU_CEL_VAL_FLOAT && isnan(b->u.float_v)) return false;
   if (a->kind == FEMU_CEL_VAL_INT && b->kind == FEMU_CEL_VAL_INT) {
-    *out_cmp = (a->u.int_v < b->u.int_v) ? -1 : (a->u.int_v > b->u.int_v ? 1 : 0);
+    *out_cmp = femu_cel_i64_order(a->u.int_v, b->u.int_v);
     return true;
   }
   uint8_t ka[10];
@@ -2578,8 +2568,7 @@ static bool cel_cmp_numbers(const femu_cel_val_t *a, const femu_cel_val_t *b, in
   else femu_encode_f64_number_key(a->u.float_v, ka);
   if (b->kind == FEMU_CEL_VAL_INT) femu_encode_i64_number_key(b->u.int_v, kb);
   else femu_encode_f64_number_key(b->u.float_v, kb);
-  int c = memcmp(ka, kb, 10U);
-  *out_cmp = c < 0 ? -1 : (c > 0 ? 1 : 0);
+  *out_cmp = femu_cel_sign(memcmp(ka, kb, 10U));
   return true;
 }
 
@@ -2588,10 +2577,7 @@ static int cel_map_diff_key_class(const femu_cel_val_t *lm,
                                   femu_slice_t key) {
   const femu_cel_val_t *lv = cel_map_lookup(lm, key);
   const femu_cel_val_t *rv = cel_map_lookup(rm, key);
-  if (lv == NULL && rv == NULL) return 0;
-  if (rv == NULL) return 1;
-  if (lv == NULL) return 2;
-  return cel_values_equal(lv, rv) ? 4 : 3;
+  return femu_cel_key_class(lv != NULL, rv != NULL, lv != NULL && rv != NULL && cel_values_equal(lv, rv));
 }
 
 static bool cel_map_diff_equal(const femu_cel_val_t *a, const femu_cel_val_t *b) {
@@ -2688,31 +2674,19 @@ static bool cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b) {
 }
 
 static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, int *out_cmp) {
-  if ((a->kind == FEMU_CEL_VAL_INT || a->kind == FEMU_CEL_VAL_FLOAT) &&
-      (b->kind == FEMU_CEL_VAL_INT || b->kind == FEMU_CEL_VAL_FLOAT)) {
-    return cel_cmp_numbers(a, b, out_cmp);
-  }
   /* Only numbers, strings, bytes, timestamps and durations are ordered: `[1, 2] < [1, 3]`
    * and `false < true` raise (`eval.rs:5782`, `comparison-018`). */
-  if (a->kind != b->kind) return false;
-  switch (a->kind) {
-    case FEMU_CEL_VAL_STRING:
-      /* Ordered comparison requires well-formed UTF-8 strings (`eval.rs:5787`). */
-      if (cel_text_has_lone_unit(a->u.slice_v) || cel_text_has_lone_unit(b->u.slice_v)) {
-        return false;
-      }
-      *out_cmp = femu_slice_cmp(a->u.slice_v, b->u.slice_v);
-      return true;
-    case FEMU_CEL_VAL_BYTES:
-      *out_cmp = femu_slice_cmp(a->u.slice_v, b->u.slice_v);
-      return true;
-    case FEMU_CEL_VAL_TIMESTAMP:
-    case FEMU_CEL_VAL_DURATION:
-      *out_cmp = (int)femu_i128_cmp(a->u.time_ns, b->u.time_ns);
-      return true;
-    default:
-      return false;
+  uint32_t order = femu_cel_order_class((uint32_t)a->kind, (uint32_t)b->kind);
+  if (order == 0U) return false;
+  if (order == 1U) return cel_cmp_numbers(a, b, out_cmp);
+  /* Ordered comparison requires well-formed UTF-8 strings (`eval.rs:5787`). */
+  if (order == 2U && (cel_text_has_lone_unit(a->u.slice_v) || cel_text_has_lone_unit(b->u.slice_v))) return false;
+  if (order == 4U) {
+    *out_cmp = (int)femu_i128_cmp(a->u.time_ns, b->u.time_ns);
+    return true;
   }
+  *out_cmp = femu_slice_cmp(a->u.slice_v, b->u.slice_v);
+  return true;
 }
 
 /* UTF-16 indexing & slicing (`FemuCelSpec_cel_valid_utf16_slice`, `eval.rs:6385-6459`). */
@@ -5084,11 +5058,8 @@ static uint8_t eval_match_tree(cel_vm_t *vm,
                                uint8_t rules_version);
 
 static bool cel_req_seg_is_abstract_pos(const cel_vm_t *vm, size_t req_idx) {
-  if (!vm->req->abstract_path) return false;
-  if (vm->req->service == FEMU_CEL_SERVICE_STORAGE) {
-    return req_idx + 1U == vm->req->path_seg_count;
-  }
-  return true;
+  return femu_cel_abstract_pos(vm->req->abstract_path, vm->req->service == FEMU_CEL_SERVICE_STORAGE, req_idx,
+                               vm->req->path_seg_count);
 }
 
 static bool cel_seg_is_any_prefix(femu_slice_t rseg) {

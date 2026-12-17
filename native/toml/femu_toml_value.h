@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "pal.h"
 #include "femu_toml_number.h"
+#include "femu_toml_lex.h"
 
 /* The value of a digit in any TOML radix, 16 for a byte that is no digit (femu_toml_digit). */
 #define FEMU_TOML_DV(c) (((c) >= 48 && (c) <= 57) ? (c) - 48 : (((c) >= 65 && (c) <= 70) ? (c) - 55 : \
@@ -24,6 +25,9 @@ _include_pulse(TomlValue,
     if acc > 18446744073709551615 || i >= e || i >= S.length s then acc
     else let b = FStar.UInt8.v (S.index s i) in
          digits s (i + 1) e radix (if b = 95 then acc else acc * radix + dv b)
+  let rec frac9 (s: S.seq FStar.UInt8.t) (at len i: nat) (acc: int) : Tot int (decreases (if i < 9 then 9 - i else 0)) =
+    if i >= 9 then acc
+    else frac9 s at len (i + 1) (acc * 10 + (if i < len && at + i < S.length s then FStar.UInt8.v (S.index s (at + i)) - 48 else 0))
   let rec lines (s: S.seq FStar.UInt8.t) (i e: nat) (acc: int) : Tot int (decreases (if i < e then e - i else 0)) =
     if i >= e || i >= S.length s then acc
     else lines s (i + 1) e (if FStar.UInt8.v (S.index s i) = 10 then acc + 1 else acc)
@@ -388,6 +392,103 @@ static inline size_t femu_toml_utf8_put(_array uint8_t *dst, uint32_t cp)
   dst[2] = (uint8_t)(0x80U + cp / 64U % 64U);
   dst[3] = (uint8_t)(0x80U + cp % 64U);
   return 4U;
+}
+
+/* 10^k for k in 0..9, for the contracts below. */
+#define FEMU_TOML_P10K(k) (k == 0 ? 1 : (k == 1 ? 10 : (k == 2 ? 100 : (k == 3 ? 1000 : (k == 4 ? 10000 : (k == 5 ? 100000 : (k == 6 ? 1000000 : (k == 7 ? 10000000 : (k == 8 ? 100000000 : 1000000000)))))))))
+
+/* The nanoseconds a fraction of a second spells: its first nine digits, missing ones read as zero. */
+static inline uint32_t femu_toml_fraction9(_array const uint8_t *s, size_t at, size_t len)
+  _requires(at <= s._length && len <= s._length - at)
+  _requires(_forall(size_t j, (at <= j && j < at + len) ==> FEMU_TOML_DIGIT(s[j])))
+  _ensures(return <= 999999999)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) == TomlValue.frac9 (reveal val_s) (SizeT.v $(at)) (SizeT.v $(len)) 0 0))
+{
+  uint32_t nanos = 0U;
+  size_t i = 0U;
+  while (i < 9U)
+    _invariant(i <= 9 && at <= s._length && len <= s._length - at && nanos < FEMU_TOML_P10K(i))
+    _invariant(_forall(size_t j, (at <= j && j < at + len) ==> FEMU_TOML_DIGIT(s[j])))
+    _invariant((_Bool)_inline_pulse(TomlValue.frac9 (reveal val_s) (SizeT.v $(at)) (SizeT.v $(len)) (SizeT.v $(i)) (UInt32.v $(nanos)) ==
+                                    TomlValue.frac9 (reveal val_s) (SizeT.v $(at)) (SizeT.v $(len)) 0 0))
+    _decreases(9 - i)
+  {
+    uint32_t digit = i < len ? (uint32_t)(s[at + i] - 48U) : 0U;
+    nanos = nanos * 10U + digit;
+    i++;
+  }
+  return nanos;
+}
+
+/* A time of day's range check: 0 valid, 1 hour above 23, 2 minute above 59, 3 second (when present) above 60. */
+static inline uint32_t femu_toml_time_check(uint32_t hour, uint32_t minute, bool has_second, uint32_t second)
+  _ensures(return == (hour > 23 ? 1 : (minute > 59 ? 2 : ((has_second && second > 60) ? 3 : 0))))
+{
+  if (hour > 23U) return 1U;
+  if (minute > 59U) return 2U;
+  if (has_second && second > 60U) return 3U;
+  return 0U;
+}
+
+/* An offset's range check and its value: 0 valid with `*minutes` east of UTC (negative west), 1 hours above 23,
+ * 2 minutes above 59. */
+static inline uint32_t femu_toml_offset_value(uint32_t hours, uint32_t minutes, bool negative, _out int32_t *east)
+  _requires(hours <= 99 && minutes <= 99)
+  _ensures(return == (hours > 23 ? 1 : (minutes > 59 ? 2 : 0)))
+  _ensures(return == 0 ==> *east == (negative ? -(60 * hours + minutes) : 60 * hours + minutes))
+{
+  *east = 0;
+  if (hours > 23U) return 1U;
+  if (minutes > 59U) return 2U;
+  int32_t value = (int32_t)(60U * hours + minutes);
+  *east = negative ? -value : value;
+  return 0U;
+}
+
+/* A calendar date's range check against the month's last day: 0 valid, 1 month outside 1..12, 2 day outside 1..last. */
+static inline uint32_t femu_toml_date_check(uint32_t month, uint32_t day, uint32_t last)
+  _ensures(return == ((month < 1 || month > 12) ? 1 : ((day < 1 || day > last) ? 2 : 0)))
+{
+  if (month < 1U || month > 12U) return 1U;
+  if (day < 1U || day > last) return 2U;
+  return 0U;
+}
+
+/* Where a comment's text stops: the first byte a comment may not hold (a line break is one of them), or `n`. */
+static inline size_t femu_toml_comment_stop(_array const uint8_t *s, size_t n, size_t start)
+  _requires(start <= n && n <= s._length)
+  _ensures(start <= return && return <= n)
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> (s[j] == 9 || (s[j] >= 32 && s[j] != 127))))
+  _ensures(return < n ==> !(s[return] == 9 || (s[return] >= 32 && s[return] != 127)))
+{
+  size_t i = start;
+  while (i < n && (s[i] == 9U || (s[i] >= 32U && s[i] != 127U)))
+    _invariant(start <= i && i <= n && n <= s._length)
+    _invariant(_forall(size_t j, (start <= j && j < i) ==> (s[j] == 9 || (s[j] >= 32 && s[j] != 127))))
+    _decreases(n - i)
+  {
+    i++;
+  }
+  return i;
+}
+
+/* The datetime token kind a byte starts: digits 0, `-` 1, `:` 2, `.` 3, `Tt` 4, space 5, `Zz` 6, `+` 7, else 8
+ * (toml_dt_kind_t's order). */
+#define FEMU_TOML_DT_KIND(c) (c == 45 ? 1 : (c == 58 ? 2 : (c == 46 ? 3 : ((c == 84 || c == 116) ? 4 : (c == 32 ? 5 : \
+  ((c == 90 || c == 122) ? 6 : (c == 43 ? 7 : ((c >= 48 && c <= 57) ? 0 : 8))))))))
+
+static inline uint32_t femu_toml_dt_kind(uint8_t c)
+  _ensures(return == FEMU_TOML_DT_KIND(c))
+{
+  if (c == 45U) return 1U;
+  if (c == 58U) return 2U;
+  if (c == 46U) return 3U;
+  if (c == 84U || c == 116U) return 4U;
+  if (c == 32U) return 5U;
+  if (c == 90U || c == 122U) return 6U;
+  if (c == 43U) return 7U;
+  if (c >= 48U && c <= 57U) return 0U;
+  return 8U;
 }
 
 #endif
