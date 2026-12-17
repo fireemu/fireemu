@@ -24,6 +24,7 @@ static uint32_t sha1_rotl32(uint32_t x, uint32_t n)
 #endif
 
 #include "FemuCrypto.h"
+#include "femu_crypto_scan.h"
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 _Thread_local bool femu_crypto_force_scalar;
@@ -1431,19 +1432,7 @@ static uint64_t rsa_sub(uint64_t *r, const uint64_t *a, const uint64_t *b, size_
 }
 
 /* r = mask ? a : b, for `mask` all ones or all zeroes; no branch on `mask`. */
-static void rsa_select(uint64_t *r, const uint64_t *a, const uint64_t *b, uint64_t mask, size_t k) {
-  for (size_t i = 0U; i < k; i++) {
-    r[i] = (a[i] & mask) | (b[i] & ~mask);
-  }
-}
 
-static bool rsa_limbs_equal(const uint64_t *a, const uint64_t *b, size_t k) {
-  uint64_t diff = 0ULL;
-  for (size_t i = 0U; i < k; i++) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff == 0ULL;
-}
 
 /* a = 2a mod n, for a < n. */
 static void rsa_mod_double(uint64_t *a, const uint64_t *n, size_t k) {
@@ -1455,7 +1444,7 @@ static void rsa_mod_double(uint64_t *a, const uint64_t *n, size_t k) {
   uint64_t reduced[RSA_MAX_LIMBS];
   uint64_t borrow = rsa_sub(reduced, a, n, k);
   uint64_t mask = 0ULL - (top | (1ULL - borrow));
-  rsa_select(a, reduced, a, mask, k);
+  rsa_select_into(a, reduced, mask, k);
 }
 
 /* `n` must be odd and greater than one. */
@@ -1510,7 +1499,8 @@ static void rsa_mont_mul(const rsa_mont_t *m, uint64_t *r, const uint64_t *a, co
   uint64_t reduced[RSA_MAX_LIMBS];
   uint64_t borrow = rsa_sub(reduced, t, m->n, k);
   uint64_t mask = 0ULL - (t[k] | (1ULL - borrow));
-  rsa_select(r, reduced, t, mask, k);
+  rsa_select_into(t, reduced, mask, k);
+  memcpy(r, t, k * sizeof(uint64_t));
   secure_zero_mem(t, sizeof(t));
   secure_zero_mem(reduced, sizeof(reduced));
 }
@@ -1532,7 +1522,7 @@ static void rsa_mont_pow(const rsa_mont_t *m,
     rsa_mont_mul(m, acc, acc, acc);
     rsa_mont_mul(m, product, acc, base_mont);
     uint64_t mask = 0ULL - ((exp[bit / 64U] >> (bit % 64U)) & 1ULL);
-    rsa_select(acc, product, acc, mask, k);
+    rsa_select_into(acc, product, mask, k);
   }
   memcpy(out_mont, acc, k * sizeof(uint64_t));
   secure_zero_mem(base_mont, sizeof(base_mont));

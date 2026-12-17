@@ -32,4 +32,99 @@ static uint32_t pw_base64_value(uint8_t c)
   return 64U;
 }
 
+
+/* Little-endian and big-endian words in and out of byte arrays. Multiplications and divisions by powers of two compile
+ * to the same shifts; none depends on secret data by branch or index. */
+static uint32_t pw_le32(_array const uint8_t *p)
+  _requires(p._length >= 4)
+  _ensures(return == p[0] + 256 * p[1] + 65536 * p[2] + 16777216 * p[3])
+{
+  return (uint32_t)p[0] + (uint32_t)p[1] * 256U + (uint32_t)p[2] * 65536U + (uint32_t)p[3] * 16777216U;
+}
+
+static void pw_put_le32(_array uint8_t *p, uint32_t v)
+  _requires(p._length >= 4)
+  _ensures(p._length == _old(p._length))
+  _ensures(p[0] == v % 256 && p[1] == (v / 256) % 256 && p[2] == (v / 65536) % 256 && p[3] == v / 16777216)
+  _ensures(_forall(size_t j, (4 <= j && j < p._length) ==> p[j] == _old(p[j])))
+{
+  p[0] = (uint8_t)(v % 256U);
+  p[1] = (uint8_t)((v / 256U) % 256U);
+  p[2] = (uint8_t)((v / 65536U) % 256U);
+  p[3] = (uint8_t)(v / 16777216U);
+}
+
+static uint64_t pw_le64(_array const uint8_t *p)
+  _requires(p._length >= 8)
+  _ensures(return == p[0] + 256 * p[1] + 65536 * p[2] + 16777216 * p[3] +
+                     4294967296 * (p[4] + 256 * p[5] + 65536 * p[6] + 16777216 * p[7]))
+{
+  return (uint64_t)pw_le32(p) + (uint64_t)pw_le32(p + 4) * 4294967296ULL;
+}
+
+static void pw_put_le64(_array uint8_t *p, uint64_t v)
+  _requires(p._length >= 8)
+  _ensures(p._length == _old(p._length))
+  _ensures(p[0] == v % 256 && p[1] == (v / 256) % 256 && p[2] == (v / 65536) % 256 && p[3] == (v / 16777216) % 256)
+  _ensures(p[4] == (v / 4294967296) % 256 && p[5] == (v / 1099511627776) % 256 &&
+           p[6] == (v / 281474976710656) % 256 && p[7] == v / 72057594037927936)
+  _ensures(_forall(size_t j, (8 <= j && j < p._length) ==> p[j] == _old(p[j])))
+{
+  p[0] = (uint8_t)(v % 256U);
+  p[1] = (uint8_t)((v / 256U) % 256U);
+  p[2] = (uint8_t)((v / 65536U) % 256U);
+  p[3] = (uint8_t)((v / 16777216U) % 256U);
+  p[4] = (uint8_t)((v / 4294967296ULL) % 256U);
+  p[5] = (uint8_t)((v / 1099511627776ULL) % 256U);
+  p[6] = (uint8_t)((v / 281474976710656ULL) % 256U);
+  p[7] = (uint8_t)(v / 72057594037927936ULL);
+}
+
+static uint64_t pw_be64(_array const uint8_t *p)
+  _requires(p._length >= 8)
+  _ensures(return == 72057594037927936 * p[0] + 281474976710656 * p[1] + 1099511627776 * p[2] + 4294967296 * p[3] +
+                     16777216 * p[4] + 65536 * p[5] + 256 * p[6] + p[7])
+{
+  return (uint64_t)p[0] * 72057594037927936ULL + (uint64_t)p[1] * 281474976710656ULL +
+         (uint64_t)p[2] * 1099511627776ULL + (uint64_t)p[3] * 4294967296ULL + (uint64_t)p[4] * 16777216ULL +
+         (uint64_t)p[5] * 65536ULL + (uint64_t)p[6] * 256ULL + (uint64_t)p[7];
+}
+
+static void pw_put_be32(_array uint8_t *p, uint32_t v)
+  _requires(p._length >= 4)
+  _ensures(p._length == _old(p._length))
+  _ensures(p[3] == v % 256 && p[2] == (v / 256) % 256 && p[1] == (v / 65536) % 256 && p[0] == v / 16777216)
+  _ensures(_forall(size_t j, (4 <= j && j < p._length) ==> p[j] == _old(p[j])))
+{
+  p[0] = (uint8_t)(v / 16777216U);
+  p[1] = (uint8_t)((v / 65536U) % 256U);
+  p[2] = (uint8_t)((v / 256U) % 256U);
+  p[3] = (uint8_t)(v % 256U);
+}
+
+static void pw_put_be64(_array uint8_t *p, uint64_t v)
+  _requires(p._length >= 8)
+  _ensures(p._length == _old(p._length))
+  _ensures(p[7] == v % 256 && p[6] == (v / 256) % 256 && p[5] == (v / 65536) % 256 && p[4] == (v / 16777216) % 256)
+  _ensures(p[3] == (v / 4294967296) % 256 && p[2] == (v / 1099511627776) % 256 &&
+           p[1] == (v / 281474976710656) % 256 && p[0] == v / 72057594037927936)
+  _ensures(_forall(size_t j, (8 <= j && j < p._length) ==> p[j] == _old(p[j])))
+{
+  p[0] = (uint8_t)(v / 72057594037927936ULL);
+  p[1] = (uint8_t)((v / 281474976710656ULL) % 256U);
+  p[2] = (uint8_t)((v / 1099511627776ULL) % 256U);
+  p[3] = (uint8_t)((v / 4294967296ULL) % 256U);
+  p[4] = (uint8_t)((v / 16777216U) % 256U);
+  p[5] = (uint8_t)((v / 65536U) % 256U);
+  p[6] = (uint8_t)((v / 256U) % 256U);
+  p[7] = (uint8_t)(v % 256U);
+}
+
+/* BLAKE2b's multiply-add of Argon2 (RFC 9106 section 3.5): x + y + 2 * lo32(x) * lo32(y), modulo 2^64. */
+static uint64_t pw_bla(uint64_t x, uint64_t y)
+  _ensures(return == (x + y + 2 * (x % 4294967296) * (y % 4294967296)) % 18446744073709551616)
+{
+  return x + y + 2ULL * (x % 4294967296ULL) * (y % 4294967296ULL);
+}
+
 #endif

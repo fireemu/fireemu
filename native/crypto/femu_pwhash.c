@@ -21,43 +21,6 @@ static void pw_free_wiped(void *p, size_t n) {
   free(p);
 }
 
-static uint32_t pw_le32(const uint8_t *p) {
-  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static void pw_put_le32(uint8_t *p, uint32_t v) {
-  p[0] = (uint8_t)v;
-  p[1] = (uint8_t)(v >> 8);
-  p[2] = (uint8_t)(v >> 16);
-  p[3] = (uint8_t)(v >> 24);
-}
-
-static uint64_t pw_le64(const uint8_t *p) {
-  return (uint64_t)pw_le32(p) | ((uint64_t)pw_le32(p + 4) << 32);
-}
-
-static void pw_put_le64(uint8_t *p, uint64_t v) {
-  pw_put_le32(p, (uint32_t)v);
-  pw_put_le32(p + 4, (uint32_t)(v >> 32));
-}
-
-static uint64_t pw_be64(const uint8_t *p) {
-  uint64_t v = 0ULL;
-  for (size_t i = 0U; i < 8U; i++) v = (v << 8) | p[i];
-  return v;
-}
-
-static void pw_put_be64(uint8_t *p, uint64_t v) {
-  for (size_t i = 0U; i < 8U; i++) p[i] = (uint8_t)(v >> (56U - 8U * i));
-}
-
-static void pw_put_be32(uint8_t *p, uint32_t v) {
-  p[0] = (uint8_t)(v >> 24);
-  p[1] = (uint8_t)(v >> 16);
-  p[2] = (uint8_t)(v >> 8);
-  p[3] = (uint8_t)v;
-}
-
 /* `a || b` in fresh memory (`*out_len` bytes, at least 1 allocated); NULL when it cannot be allocated. */
 static uint8_t *pw_concat(femu_slice_t a, femu_slice_t b, size_t *out_len) {
   if (a.len > SIZE_MAX - b.len - 1U) return NULL;
@@ -541,10 +504,6 @@ static void pw_argon2_long_hash(const uint8_t *input, size_t input_len, uint8_t 
   }
   femu_blake2b(femu_slice_from_bytes(v, 64U), out + done, out_len - done);
   pw_wipe(v, sizeof(v));
-}
-
-static uint64_t pw_bla(uint64_t x, uint64_t y) {
-  return x + y + 2ULL * (x & 0xFFFFFFFFULL) * (y & 0xFFFFFFFFULL);
 }
 
 #define PW_A2G(a, b, c, d)        \

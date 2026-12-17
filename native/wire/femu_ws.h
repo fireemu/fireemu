@@ -78,7 +78,8 @@ femu_ws_status_t femu_ws_decode_frame(uint8_t *buf, size_t len, uint64_t max_pay
 
 /* The close code to answer a violation with (reference `ProtocolError::close_code`): 1009 for a message too big
  * (or one that could not be buffered), 1007 for invalid UTF-8, 1002 for any other violation. */
-uint16_t femu_ws_close_code_for(femu_ws_status_t status);
+uint16_t femu_ws_close_code_for(femu_ws_status_t status)
+  _ensures(return == ((status == 6 || status == 11) ? 1009 : (status == 9 ? 1007 : 1002)));
 
 /* --- C-with-PAL verified kernels --- */
 

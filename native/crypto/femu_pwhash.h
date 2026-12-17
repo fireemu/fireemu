@@ -35,7 +35,8 @@ typedef enum {
 void femu_sha512(femu_slice_t data, uint8_t out_digest[FEMU_SHA512_DIGEST_BYTES]);
 
 /* The digest length of `family` in bytes (16, 20, 32 or 64). */
-size_t femu_pwhash_digest_len(femu_pwhash_family_t family);
+size_t femu_pwhash_digest_len(femu_pwhash_family_t family)
+  _ensures(return == (family == 0 ? 16 : (family == 1 ? 20 : (family == 2 ? 32 : 64))));
 
 /* RFC 2104 HMAC over `family`. `false` only when the scratch buffer for a long message cannot be allocated. */
 bool femu_pwhash_hmac(femu_pwhash_family_t family, femu_slice_t key, femu_slice_t message,

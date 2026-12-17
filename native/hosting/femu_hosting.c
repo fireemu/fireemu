@@ -13,6 +13,7 @@
 #include "femu_hosting.h"
 #include "femu_hosting_config.h"
 #include "femu_hosting_date.h"
+#include "femu_hosting_request_scan.h"
 #include "femu_listener_policy.h"
 #include "femu_crypto.h"
 #include "femu_firebase_json.h"
@@ -449,12 +450,8 @@ int femu_test_hosting_match(bool regex) {
 #endif
 
 bool femu_hosting_header_valid(const char *key, const char *value) {
-  if (!key || !*key || !value) return false;
-  for (; *key; key++)
-    if (!isalnum((unsigned char)*key) && !strchr("!#$%&'*+-.^_`|~", *key)) return false;
-  for (; *value; value++)
-    if (((unsigned char)*value < 32 && *value != '\t') || *value == 127) return false;
-  return true;
+  if (!key || !value) return false;
+  return hosting_token_ok((const uint8_t *)key, strlen(key)) && hosting_field_ok((const uint8_t *)value, strlen(value));
 }
 
 static int rule_matches(femu_arena_t *a, const json *rule, const char *path, char *out, size_t cap) {
@@ -610,14 +607,11 @@ static int byte_range(const char *s, size_t size, size_t *offset, size_t *length
   while (isspace((unsigned char)*s)) s++;
   if ((suffix || *s) && !number(&s, &last)) return 200;
   if (*s || last < first) return 200;
-  if (!size || first >= size || (suffix && !last)) return 416;
-  if (suffix) {
-    first = last >= size ? 0 : size - last;
-    last = size - 1;
-  }
-  if (last >= size) last = size - 1;
-  *offset = (size_t)first;
-  *length = (size_t)(last - first + 1);
+  uint64_t part_offset = 0, part_length = 0;
+  uint32_t status = hosting_range_resolve(first, last, suffix, (uint64_t)size, &part_offset, &part_length);
+  if (status != 206U) return (int)status;
+  *offset = (size_t)part_offset;
+  *length = (size_t)part_length;
   return 206;
 }
 
@@ -1293,39 +1287,14 @@ static void missing(request *r) {
 }
 
 static bool is_plain_host(const char *host) {
-  if (!host || !*host) return false;
-  for (const unsigned char *p = (const unsigned char *)host; *p; p++) {
-    if (*p <= 0x20U || *p == 0x7FU || *p == '/' || *p == '\\' || *p == '@' || *p == '?' || *p == '#' || *p == '%') {
-      return false;
-    }
-  }
-  return true;
-}
-
-static int hosting_hex(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
+  return host && hosting_plain_host((const uint8_t *)host, strlen(host));
 }
 
 static bool seg_is_dot(const char *seg, size_t len, int *out_dots) {
-  char dec[4];
-  size_t di = 0U;
-  for (size_t i = 0U; i < len; i++) {
-    if (di >= 3U) return false;
-    if (seg[i] == '%' && i + 2U < len) {
-      int hi = hosting_hex(seg[i + 1U]), lo = hosting_hex(seg[i + 2U]);
-      if (hi < 0 || lo < 0) return false;
-      dec[di++] = (char)((hi << 4) | lo);
-      i += 2U;
-    } else {
-      dec[di++] = seg[i];
-    }
-  }
-  if (di == 1U && dec[0] == '.') { *out_dots = 1; return true; }
-  if (di == 2U && dec[0] == '.' && dec[1] == '.') { *out_dots = 2; return true; }
-  return false;
+  uint32_t dots = hosting_seg_dots((const uint8_t *)seg, len);
+  if (dots == 0U) return false;
+  *out_dots = (int)dots;
+  return true;
 }
 
 static char *dot_segment_target(femu_arena_t *a, const char *path) {
@@ -1385,11 +1354,11 @@ static char *dot_segment_target(femu_arena_t *a, const char *path) {
   for (size_t i = 0U; i < kcnt; i++) {
     if (i > 0U) out[wi++] = '/';
     for (size_t j = 0U; j < klen[i]; j++) {
-      if (kept[i][j] == '%' && j + 2U < klen[i] && hosting_hex(kept[i][j + 1U]) >= 0 && hosting_hex(kept[i][j + 2U]) >= 0) {
+      if (kept[i][j] == '%' && j + 2U < klen[i] && hosting_hex_value((uint8_t)kept[i][j + 1U]) >= 0 && hosting_hex_value((uint8_t)kept[i][j + 2U]) >= 0) {
         static const char kHex[] = "0123456789ABCDEF";
         out[wi++] = '%';
-        out[wi++] = kHex[hosting_hex(kept[i][j + 1U])];
-        out[wi++] = kHex[hosting_hex(kept[i][j + 2U])];
+        out[wi++] = kHex[hosting_hex_value((uint8_t)kept[i][j + 1U])];
+        out[wi++] = kHex[hosting_hex_value((uint8_t)kept[i][j + 2U])];
         j += 2U;
       } else {
         out[wi++] = kept[i][j];

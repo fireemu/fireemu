@@ -43,6 +43,32 @@ static inline uint8_t grpc_header_bytes(size_t len)
   return len < 5U ? (uint8_t)len : 5U;
 }
 
+/* Why a body stopped at a frame that did not parse (`err` is not `FEMU_WIRE_OK`), as a `femu_grpc_cause_t`: a
+ * declared length past the limit, the compressed flag, another flag, more to come before the end of the stream, or
+ * at the end the class `femu_grpc_end_class` gave (2 a cut frame, 1 no frame at all, 0 complete). */
+static uint32_t grpc_failure_cause(femu_wire_err_t err, bool eof, uint32_t end)
+  _ensures(return == (err == 7 ? 5 : (err == 17 ? 3 : (err == 18 ? 4 : (!eof ? 1 : (end == 2 ? 7 : (end == 1 ? 6 : 0)))))))
+{
+  if (err == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) return FEMU_GRPC_DIAG_LIMIT;
+  if (err == FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL) return FEMU_GRPC_DIAG_COMPRESSED;
+  if (err == FEMU_WIRE_ERR_GRPC_BAD_FLAG) return FEMU_GRPC_DIAG_FLAG;
+  if (!eof) return FEMU_GRPC_DIAG_PENDING;
+  if (end == 2U) return FEMU_GRPC_DIAG_EOF;
+  if (end == 1U) return FEMU_GRPC_DIAG_MISSING;
+  return FEMU_GRPC_DIAG_COMPLETE;
+}
+
+/* The gRPC status code of a cause: OK when complete, UNIMPLEMENTED for an encoding, OUT_OF_RANGE past the limit,
+ * INTERNAL for the rest. */
+static uint32_t grpc_raw_code(femu_grpc_cause_t cause)
+  _ensures(return == (cause == 0 ? 0 : (cause == 2 ? 12 : (cause == 5 ? 11 : 13))))
+{
+  if (cause == FEMU_GRPC_DIAG_COMPLETE) return FEMU_GRPC_OK;
+  if (cause == FEMU_GRPC_DIAG_ENCODING) return FEMU_GRPC_UNIMPLEMENTED;
+  if (cause == FEMU_GRPC_DIAG_LIMIT) return FEMU_GRPC_OUT_OF_RANGE;
+  return FEMU_GRPC_INTERNAL;
+}
+
 #ifndef C2PULSE
 femu_grpc_diag_t femu_grpc_diagnose(femu_slice_t body, const char *encoding, bool eof) {
   femu_grpc_diag_t d = {.encoding = encoding, .eof = eof};
@@ -68,25 +94,18 @@ femu_grpc_diag_t femu_grpc_diagnose(femu_slice_t body, const char *encoding, boo
       body.len -= consumed;
       continue;
     }
-    if (err == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) d.cause = FEMU_GRPC_DIAG_LIMIT;
-    else if (err == FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL) d.cause = FEMU_GRPC_DIAG_COMPRESSED;
-    else if (err == FEMU_WIRE_ERR_GRPC_BAD_FLAG) d.cause = FEMU_GRPC_DIAG_FLAG;
-    else if (!eof) d.cause = FEMU_GRPC_DIAG_PENDING;
-    else {
-      uint32_t end = femu_grpc_end_class(body.len < 5U ? body.len : d.received, d.complete_frames);
-      d.cause = end == 2U ? FEMU_GRPC_DIAG_EOF : end == 1U ? FEMU_GRPC_DIAG_MISSING : FEMU_GRPC_DIAG_COMPLETE;
-    }
+    uint32_t end = eof ? femu_grpc_end_class(body.len < 5U ? body.len : d.received, d.complete_frames) : 0U;
+    d.cause = (femu_grpc_cause_t)grpc_failure_cause(err, eof, end);
     return d;
   }
 }
 
 bool femu_grpc_render(femu_grpc_diag_t d, femu_grpc_status_t *raw, femu_grpc_status_t *firestore) {
-  *raw = (femu_grpc_status_t){FEMU_GRPC_INTERNAL, ""};
+  *raw = (femu_grpc_status_t){grpc_raw_code(d.cause), ""};
   int n = 0;
   switch (d.cause) {
-    case FEMU_GRPC_DIAG_COMPLETE: raw->code = FEMU_GRPC_OK; break;
+    case FEMU_GRPC_DIAG_COMPLETE: break;
     case FEMU_GRPC_DIAG_ENCODING:
-      raw->code = FEMU_GRPC_UNIMPLEMENTED;
       n = snprintf(raw->message, sizeof(raw->message), "Content is compressed with `%s` which isn't supported", d.encoding);
       break;
     case FEMU_GRPC_DIAG_COMPRESSED:
@@ -98,7 +117,6 @@ bool femu_grpc_render(femu_grpc_diag_t d, femu_grpc_status_t *raw, femu_grpc_sta
                    (unsigned)d.flag);
       break;
     case FEMU_GRPC_DIAG_LIMIT:
-      raw->code = FEMU_GRPC_OUT_OF_RANGE;
       n = snprintf(raw->message, sizeof(raw->message),
                    "Error, decoded message length too large: found %u bytes, the limit is: %u bytes",
                    (unsigned)d.declared, FEMU_FIRESTORE_MAX_REQUEST_BYTES);

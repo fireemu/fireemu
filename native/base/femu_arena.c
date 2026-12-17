@@ -25,6 +25,13 @@ void femu_arena_zero_range(_array uint8_t *buf, uint32_t size, uint32_t first, u
   }
 }
 
+/* The alignments the arena hands out: powers of two up to 16. */
+static bool is_valid_align(size_t align)
+  _ensures(return == (align == 1 || align == 2 || align == 4 || align == 8 || align == 16))
+{
+  return align == 1U || align == 2U || align == 4U || align == 8U || align == 16U;
+}
+
 #ifndef C2PULSE
 
 static inline uint64_t arena_effective_max_bytes(void) {
@@ -34,9 +41,6 @@ static inline uint64_t arena_effective_max_bytes(void) {
              : smax_safe;
 }
 
-static bool is_valid_align(size_t align) {
-  return align == 1U || align == 2U || align == 4U || align == 8U || align == 16U;
-}
 
 #if FEMU_ARENA_ASAN
 /* ASan builds: each allocation is its own heap block of exactly `size` bytes, so ASan's heap redzones sit right

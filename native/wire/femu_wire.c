@@ -365,6 +365,9 @@ _include_pulse(FemuWireHttp1,
        else (let ve = token_end s n v in if ve <= i || ve = v then 0 else params s n ve need_value))
     else if need_value = 1 || ne <= i then 0
     else params s n ne need_value
+  (* `params` on the bytes from `t` up to before `n`. *)
+  let params_in (s: S.seq FStar.UInt8.t) (t: nat) (n: nat) (need_value: nat) : nat =
+    if t <= n && n <= S.length s then params (S.slice s t (S.length s)) (n - t) 0 need_value else 0
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
 #define FEMU_HTTP_NOT_QDTEXT(c) (((c) < 32 && (c) != 9) || (c) == 127)
@@ -496,6 +499,8 @@ _include_pulse(FemuWireText,
   module S = FStar.Seq
   let byte (s: S.seq FStar.UInt8.t) (i: nat) : int = if i < S.length s then FStar.UInt8.v (S.index s i) else 256
   let digit (b: int) = b >= 48 && b <= 57
+  (* The bytes from i up to before j, empty when out of range. *)
+  let sub (s: S.seq FStar.UInt8.t) (i j: nat) : S.seq FStar.UInt8.t = if i <= j && j <= S.length s then S.slice s i j else S.empty
   let hex (b: int) = digit b || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
   let dig (b: int) : nat = if digit b then b - 48 else if b >= 97 && b <= 102 then b - 87 else if b >= 65 && b <= 70 then b - 55 else 0
   (* The first `i` digits of `s` read in `base`, most significant first. *)
@@ -562,6 +567,114 @@ _include_pulse(FemuWireText,
     if n < 2 || n > 45 then 0
     else if byte s 0 = 58 then (if byte s 1 <> 58 then 0 else if n = 2 then 1 else v6 s n 2 0 1)
     else v6 s n 0 0 0
+  let rec zeros_or_colons (s: S.seq FStar.UInt8.t) (i: nat) (e: int) : Tot nat (decreases (if i < e then e - i else 0)) =
+    if i >= e then 1 else if byte s i = 48 || byte s i = 58 then zeros_or_colons s (i + 1) e else 0
+  (* The text `::1` written any way: zeros and colons, then a final `1`. *)
+  let one_text (s: S.seq FStar.UInt8.t) (n: nat) : nat = if n > 0 && byte s (n - 1) = 49 && zeros_or_colons s 0 (n - 1) = 1 then 1 else 0
+  let loop6 (s: S.seq FStar.UInt8.t) (n: nat) : nat = if ipv6 s n = 1 && one_text s n = 1 then 1 else 0
+  let loop6_in (s: S.seq FStar.UInt8.t) (i j: nat) : nat = if i <= j && j <= S.length s then loop6 (S.slice s i (S.length s)) (j - i) else 0
+  (* FemuWireText.ipv6 of the bytes from i up to before j. *)
+  let ipv6_in (s: S.seq FStar.UInt8.t) (i j: nat) : nat = if i <= j && j <= S.length s then ipv6 (S.slice s i (S.length s)) (j - i) else 0
+  (* The first byte `b` from `i` (or `n`). *)
+  let rec find (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) (b: int) : Tot nat (decreases (if i < n then n - i else 0)) =
+    if i < n && byte s i <> b then find s n (i + 1) b else i
+  (* RFC 3986 unreserved and sub-delims. *)
+  let reg_char (c: int) = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+                          c = 33 || c = 36 || (c >= 38 && c <= 46) || c = 59 || c = 61 || c = 95 || c = 126
+  let rec reg_or_colon (s: S.seq FStar.UInt8.t) (i: nat) (e: nat) : Tot nat (decreases (if i < e then e - i else 0)) =
+    if i >= e then 1 else if reg_char (byte s i) || byte s i = 58 then reg_or_colon s (i + 1) e else 0
+  (* IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ) in the bytes from a up to before e. *)
+  let ipvfuture (s: S.seq FStar.UInt8.t) (a: nat) (e: nat) : nat =
+    if e < a + 4 || (byte s a <> 118 && byte s a <> 86) then 0
+    else let k = hex_end s e (a + 1) in
+    if k = a + 1 || k + 1 >= e || byte s k <> 46 then 0
+    else reg_or_colon s (k + 1) e
+  (* A reg-name with percent-encodings from `pos`: where it stops (a colon or `n`), or -1 when refused. *)
+  let rec reg_name (s: S.seq FStar.UInt8.t) (n: nat) (pos: nat) : Tot int (decreases (if pos < n then n - pos else 0)) =
+    if pos >= n then pos
+    else let c = byte s pos in
+    if c = 58 then pos
+    else if c = 37 then (if pos + 3 > n || not (hex (byte s (pos + 1))) || not (hex (byte s (pos + 2))) then -1 else reg_name s n (pos + 3))
+    else if reg_char c then reg_name s n (pos + 1)
+    else -1
+  (* After the host at `pos`: nothing, or a colon and digits to the end. *)
+  let port_tail (s: S.seq FStar.UInt8.t) (n: nat) (pos: nat) : nat =
+    if pos = n then 1 else if pos > n || byte s pos <> 58 then 0 else if digits_end s n (pos + 1) = n then 1 else 0
+  (* A port from `i` up to before `j`: one or more digits worth at most 65535 (`origin_port_ok` on that part). *)
+  let port_in (s: S.seq FStar.UInt8.t) (i j: nat) : nat =
+    if i <= j && j <= S.length s then
+      (let t = S.slice s i (S.length s) in
+       if j - i > 0 && digits_end t (j - i) 0 = j - i && dval t 10 (j - i) <= 65535 then 1 else 0)
+    else 0
+  (* The DNS-rebinding guard on one Host value: 0 refused, 1 admitted as an IP literal, 2 a name to check (the bytes
+     before the first colon). *)
+  let guard (s: S.seq FStar.UInt8.t) (n: nat) : nat =
+    if byte s 0 = 91 then
+      (let e = find s n 1 93 in
+       if e >= n || ipv6_in s 1 e <> 1 then 0
+       else if e + 1 = n then 1
+       else if byte s (e + 1) = 58 && port_in s (e + 2) n = 1 then 1
+       else 0)
+    else
+      (let c = find s n 0 58 in
+       if c < n && port_in s (c + 1) n <> 1 then 0
+       else if ipv4_from s c 0 4 = 1 then 1
+       else 2)
+  let lower (b: int) : int = if b >= 65 && b <= 90 then b + 32 else b
+  let is_localhost (s: S.seq FStar.UInt8.t) : nat =
+    if lower (byte s 0) = 108 && lower (byte s 1) = 111 && lower (byte s 2) = 99 && lower (byte s 3) = 97 &&
+       lower (byte s 4) = 108 && lower (byte s 5) = 104 && lower (byte s 6) = 111 && lower (byte s 7) = 115 &&
+       lower (byte s 8) = 116 then 1 else 0
+  (* The reference `authority_is_loopback` on the `n` bytes of `s`: `localhost`, 127.0.0.0/8 or `[::1]`, with an
+     optional port and no userinfo. *)
+  let authority (s: S.seq FStar.UInt8.t) (n: nat) : nat =
+    if n = 0 || find s n 0 64 < n then 0
+    else if byte s 0 = 91 then
+      (let e = find s n 1 93 in
+       if e >= n || loop6_in s 1 e <> 1 then 0
+       else if e + 1 = n then 1
+       else if byte s (e + 1) = 58 && port_in s (e + 2) n = 1 then 1
+       else 0)
+    else
+      (let c = find s n 0 58 in
+       if c < n && port_in s (c + 1) n <> 1 then 0
+       else if c = 9 && is_localhost s = 1 then 1
+       else if ipv4_from s c 0 4 = 1 && c >= 4 && byte s 0 = 49 && byte s 1 = 50 && byte s 2 = 55 && byte s 3 = 46 then 1
+       else 0)
+  let authority_in (s: S.seq FStar.UInt8.t) (i j: nat) : nat = if i <= j && j <= S.length s then authority (S.slice s i (S.length s)) (j - i) else 0
+  let rec no_path (s: S.seq FStar.UInt8.t) (i: nat) (e: nat) : Tot nat (decreases (if i < e then e - i else 0)) =
+    if i >= e then 1 else if byte s i = 47 || byte s i = 63 || byte s i = 35 then 0 else no_path s (i + 1) e
+  (* Where the authority starts after an http or https scheme and its colon and two slashes (either case for the letters), or 0. *)
+  let scheme_end (s: S.seq FStar.UInt8.t) (n: nat) : nat =
+    if n >= 7 && lower (byte s 0) = 104 && lower (byte s 1) = 116 && lower (byte s 2) = 116 && lower (byte s 3) = 112 &&
+       byte s 4 = 58 && byte s 5 = 47 && byte s 6 = 47 then 7
+    else if n >= 8 && lower (byte s 0) = 104 && lower (byte s 1) = 116 && lower (byte s 2) = 116 && lower (byte s 3) = 112 &&
+       lower (byte s 4) = 115 && byte s 5 = 58 && byte s 6 = 47 && byte s 7 = 47 then 8
+    else 0
+  (* An http or https scheme, a loopback authority and at most one final slash. *)
+  let origin (s: S.seq FStar.UInt8.t) (n: nat) : nat =
+    let off = scheme_end s n in
+    if n < 8 || off = 0 then 0
+    else let e = (if n > off && byte s (n - 1) = 47 then n - 1 else n) in
+    if no_path s off e <> 1 then 0 else authority_in s off e
+  let rec field_ok (s: S.seq FStar.UInt8.t) (i: nat) (e: nat) : Tot nat (decreases (if i < e then e - i else 0)) =
+    if i >= e then 1 else if (byte s i < 32 && byte s i <> 9) || byte s i = 127 then 0 else field_ok s (i + 1) e
+  (* The last `b` from `lo` up to before `k`, or `hi`. *)
+  let rec back_find (s: S.seq FStar.UInt8.t) (lo: nat) (k: nat) (hi: nat) (b: int) : Tot nat (decreases k) =
+    if k <= lo then hi else if byte s (k - 1) = b then k - 1 else back_find s lo (k - 1) hi b
+  let hexv (c: int) : int = if c >= 48 && c <= 57 then c - 48 else if c >= 97 && c <= 102 then c - 87 else if c >= 65 && c <= 70 then c - 55 else -1
+  let is_chunked (s: S.seq FStar.UInt8.t) : nat =
+    if lower (byte s 0) = 99 && lower (byte s 1) = 104 && lower (byte s 2) = 117 && lower (byte s 3) = 110 &&
+       lower (byte s 4) = 107 && lower (byte s 5) = 101 && lower (byte s 6) = 100 then 1 else 0
+  (* An IP-literal closed at `e` and its port. *)
+  let bracket_host (s: S.seq FStar.UInt8.t) (n: nat) (e: nat) : nat =
+    if ipv6_in s 1 e <> 1 && ipvfuture s 1 e <> 1 then 0 else port_tail s n (e + 1)
+  (* RFC 9110 section 7.2 `uri-host [ ":" port ]`. *)
+  let host_syntax (s: S.seq FStar.UInt8.t) (n: nat) : nat =
+    if n > 0 && byte s 0 = 91 then
+      (let e = find s n 1 93 in
+       if e >= n then 0 else bracket_host s n e)
+    else (let r = reg_name s n 0 in if r < 0 then 0 else port_tail s n r)
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
 #define FEMU_WIRE_DIGIT(c) ((c) >= 48 && (c) <= 57)
@@ -914,13 +1027,13 @@ static bool is_strict_ipv6(_array const uint8_t *p, size_t n)
  * last a `1`, so that every group is 0 but the last, which is 1 and stands at position 7. */
 static bool wire_ipv6_text_is_one(_array const uint8_t *p, size_t n)
   _requires(n <= p._length)
-  _ensures(return == (n > 0 && p[n - 1] == 49 && _forall(size_t j, j + 1 < n ==> (p[j] == 48 || p[j] == 58))))
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.one_text (reveal val_p) (SizeT.v $(n)) = 1))
 {
   if (n == 0U || p[n - 1U] != 49U) return false;
   size_t i = 0U;
   while (i + 1U < n)
-    _invariant(i < n && n <= p._length)
-    _invariant(_forall(size_t j, j < i ==> (p[j] == 48 || p[j] == 58)))
+    _invariant(i < n && n <= p._length && p[n - 1] == 49)
+    _invariant((_Bool)_inline_pulse(FemuWireText.zeros_or_colons (reveal val_p) 0 (SizeT.v $(n) - 1) == FemuWireText.zeros_or_colons (reveal val_p) (SizeT.v $(i)) (SizeT.v $(n) - 1)))
     _decreases(n - i)
   {
     if (p[i] != 48U && p[i] != 58U) return false;
@@ -933,14 +1046,464 @@ static bool wire_ipv6_text_is_one(_array const uint8_t *p, size_t n)
  * dotted-quad tail such as `::ffff:127.0.0.1` is not, as in `Ipv6Addr::is_loopback`). */
 static bool is_ipv6_loopback_literal(_array const uint8_t *p, size_t n)
   _requires(n <= p._length)
-  _ensures(return == ((_Bool)_inline_pulse(FemuWireText.ipv6 (reveal val_p) (SizeT.v $(n)) = 1) &&
-                      n > 0 && p[n - 1] == 49 && _forall(size_t j, j + 1 < n ==> (p[j] == 48 || p[j] == 58))))
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.loop6 (reveal val_p) (SizeT.v $(n)) = 1))
 {
   if (!is_strict_ipv6(p, n)) return false;
   return wire_ipv6_text_is_one(p, n);
 }
 
-/* WIRE-BLOCK-5 */
+#define FEMU_WIRE_REG_CHAR(c) (((c) >= 65 && (c) <= 90) || ((c) >= 97 && (c) <= 122) || ((c) >= 48 && (c) <= 57) || \
+                               (c) == 33 || (c) == 36 || ((c) >= 38 && (c) <= 46) || (c) == 59 || (c) == 61 || (c) == 95 || (c) == 126)
+
+/* The first `b` from `start`, as FemuWireText.find. */
+static size_t wire_find(_array const uint8_t *p, size_t n, size_t start, uint8_t b)
+  _requires(start <= n && n <= p._length)
+  _ensures(start <= return && return <= n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuWireText.find (reveal val_p) (SizeT.v $(n)) (SizeT.v $(start)) (UInt8.v $(b))))
+{
+  size_t i = start;
+  while (i < n)
+    _invariant(start <= i && i <= n && n <= p._length)
+    _invariant((_Bool)_inline_pulse(FemuWireText.find (reveal val_p) (SizeT.v $(n)) (SizeT.v $(start)) (UInt8.v $(b)) == FemuWireText.find (reveal val_p) (SizeT.v $(n)) (SizeT.v $(i)) (UInt8.v $(b))))
+    _decreases(n - i)
+  {
+    if (p[i] == b) return i;
+    i = i + 1U;
+  }
+  return i;
+}
+
+/* Whether every byte from `i` up to before `e` is unreserved, a sub-delim or a colon. */
+static bool wire_reg_or_colon(_array const uint8_t *p, size_t i, size_t e)
+  _requires(i <= e && e <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.reg_or_colon (reveal val_p) (SizeT.v $(i)) (SizeT.v $(e)) = 1))
+{
+  size_t k = i;
+  while (k < e)
+    _invariant(i <= k && k <= e && e <= p._length)
+    _invariant((_Bool)_inline_pulse(FemuWireText.reg_or_colon (reveal val_p) (SizeT.v $(i)) (SizeT.v $(e)) == FemuWireText.reg_or_colon (reveal val_p) (SizeT.v $(k)) (SizeT.v $(e))))
+    _decreases(e - k)
+  {
+    if (!FEMU_WIRE_REG_CHAR(p[k]) && p[k] != 58U) return false;
+    k = k + 1U;
+  }
+  return true;
+}
+
+/* RFC 3986 IPvFuture in the bytes from `a` up to before `e`, as FemuWireText.ipvfuture. */
+static bool wire_ipvfuture_ok(_array const uint8_t *p, size_t a, size_t e)
+  _requires(a <= e && e <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.ipvfuture (reveal val_p) (SizeT.v $(a)) (SizeT.v $(e)) = 1))
+{
+  if (e - a < 4U || (p[a] != 118U && p[a] != 86U)) return false;
+  size_t k = wire_hex_end(p, e, a + 1U);
+  if (k == a + 1U || e - k < 2U || p[k] != 46U) return false;
+  return wire_reg_or_colon(p, k + 1U, e);
+}
+
+/* One step of a reg-name at `pos`: 0 when refused, 1 when it stops here, 2 and the next place to look. */
+static uint32_t wire_reg_name_step(_array const uint8_t *p, size_t n, size_t pos, _out size_t *next)
+  _requires(pos < n && n <= p._length)
+  _ensures(return <= 2 && *next <= n)
+  _ensures(return == 2 ==> (pos < *next && (_Bool)_inline_pulse(FemuWireText.reg_name (reveal val_p) (SizeT.v $(n)) (SizeT.v $(pos)) ==
+                                                               FemuWireText.reg_name (reveal val_p) (SizeT.v $(n)) (SizeT.v $(*next)))))
+  _ensures(return == 1 ==> (_Bool)_inline_pulse(FemuWireText.reg_name (reveal val_p) (SizeT.v $(n)) (SizeT.v $(pos)) == SizeT.v $(pos)))
+  _ensures(return == 0 ==> (_Bool)_inline_pulse(FemuWireText.reg_name (reveal val_p) (SizeT.v $(n)) (SizeT.v $(pos)) < 0))
+{
+  uint8_t c = p[pos];
+  *next = 0U;
+  if (c == 58U) return 1U;
+  if (c == 37U) {
+    if (n - pos < 3U || !host_hexdig(p[pos + 1U]) || !host_hexdig(p[pos + 2U])) return 0U;
+    *next = pos + 3U;
+    return 2U;
+  }
+  if (!host_reg_char(c)) return 0U;
+  *next = pos + 1U;
+  return 2U;
+}
+
+/* After the host at `pos`: nothing, or a colon and digits to the end, as FemuWireText.port_tail. */
+static bool wire_port_tail_ok(_array const uint8_t *p, size_t n, size_t pos)
+  _requires(pos <= n && n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.port_tail (reveal val_p) (SizeT.v $(n)) (SizeT.v $(pos)) = 1))
+{
+  if (pos == n) return true;
+  if (p[pos] != 58U) return false;
+  return wire_digits_end(p, n, pos + 1U) == n;
+}
+
+/* A reg-name host and its port, as FemuWireText.host_syntax outside brackets. */
+static bool wire_reg_host_ok(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.reg_name (reveal val_p) (SizeT.v $(n)) 0 >= 0 &&
+                                          FemuWireText.port_tail (reveal val_p) (SizeT.v $(n)) (FemuWireText.reg_name (reveal val_p) (SizeT.v $(n)) 0) = 1))
+{
+  size_t pos = 0U;
+  size_t next = 0U;
+  while (pos < n)
+    _invariant(pos <= n && n <= p._length)
+    _invariant((_Bool)_inline_pulse(FemuWireText.reg_name (reveal val_p) (SizeT.v $(n)) 0 == FemuWireText.reg_name (reveal val_p) (SizeT.v $(n)) (SizeT.v $(pos))))
+    _decreases(n - pos)
+  {
+    uint32_t r = wire_reg_name_step(p, n, pos, &next);
+    if (r == 0U) return false;
+    if (r == 1U) return wire_port_tail_ok(p, n, pos);
+    pos = next;
+  }
+  return wire_port_tail_ok(p, n, pos);
+}
+
+/* An IPv6 or IPvFuture literal from `p[1]` up to the `]` at `e`, then its port, as FemuWireText.bracket_host. */
+static bool wire_bracket_host_ok(_array const uint8_t *p, size_t n, size_t e)
+  _requires(1 <= e && e < n && n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.bracket_host (reveal val_p) (SizeT.v $(n)) (SizeT.v $(e)) = 1))
+{
+  bool literal = is_strict_ipv6(p + 1, e - 1U);
+  if (!literal) literal = wire_ipvfuture_ok(p, 1U, e);
+  if (!literal) return false;
+  return wire_port_tail_ok(p, n, e + 1U);
+}
+
+/* RFC 9110 section 7.2 and RFC 3986 section 3.2.2: whether the bytes are `uri-host [ ":" port ]`, as
+ * FemuWireText.host_syntax. */
+static bool wire_host_syntax_ok(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.host_syntax (reveal val_p) (SizeT.v $(n)) = 1))
+{
+  if (n == 0U || p[0] != 91U) return wire_reg_host_ok(p, n);
+  size_t e = wire_find(p, n, 1U, 93U);
+  if (e >= n) return false;
+  return wire_bracket_host_ok(p, n, e);
+}
+
+
+/* After `]` at `e`: nothing, or a colon and a port up to 65535 (the bracketed case of FemuWireText.guard). */
+static uint32_t wire_guard_bracket(_array const uint8_t *p, size_t n, size_t e)
+  _requires(1 <= e && e < n && n <= p._length)
+  _ensures(return <= 1)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) ==
+             (if FemuWireText.ipv6_in (reveal val_p) 1 (SizeT.v $(e)) <> 1 then 0
+              else if SizeT.v $(e) + 1 = SizeT.v $(n) then 1
+              else if FemuWireText.byte (reveal val_p) (SizeT.v $(e) + 1) = 58 && FemuWireText.port_in (reveal val_p) (SizeT.v $(e) + 2) (SizeT.v $(n)) = 1 then 1
+              else 0)))
+{
+  if (!is_strict_ipv6(p + 1, e - 1U)) return 0U;
+  if (n - e == 1U) return 1U;
+  if (p[e + 1U] != 58U) return 0U;
+  return origin_port_ok(p + (e + 2U), n - e - 2U) ? 1U : 0U;
+}
+
+/* The unbracketed case of FemuWireText.guard, with the colon at `c` (or `n`). */
+static uint32_t wire_guard_name(_array const uint8_t *p, size_t n, size_t c)
+  _requires(c <= n && n <= p._length)
+  _ensures(return <= 2)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) ==
+             (if SizeT.v $(c) < SizeT.v $(n) && FemuWireText.port_in (reveal val_p) (SizeT.v $(c) + 1) (SizeT.v $(n)) <> 1 then 0
+              else if FemuWireText.ipv4_from (reveal val_p) (SizeT.v $(c)) 0 4 = 1 then 1
+              else 2)))
+{
+  if (c < n && !origin_port_ok(p + (c + 1U), n - c - 1U)) return 0U;
+  if (wire_ipv4_ok(p, c, 0U)) return 1U;
+  return 2U;
+}
+
+/* The DNS-rebinding guard on one Host value, as FemuWireText.guard: 0 refused, 1 admitted as an IP literal, 2 a name
+ * whose `*host_len` bytes before the first colon the policy decides. */
+static uint32_t wire_host_guard_literal(_array const uint8_t *p, size_t n, _out size_t *host_len)
+  _requires(0 < n && n <= p._length)
+  _ensures(return <= 2)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) == FemuWireText.guard (reveal val_p) (SizeT.v $(n))))
+  _ensures(return == 2 ==> (_Bool)_inline_pulse(SizeT.v $(*host_len) == FemuWireText.find (reveal val_p) (SizeT.v $(n)) 0 58))
+{
+  *host_len = 0U;
+  if (p[0] == 91U) {
+    size_t e = wire_find(p, n, 1U, 93U);
+    if (e >= n) return 0U;
+    return wire_guard_bracket(p, n, e);
+  }
+  size_t c = wire_find(p, n, 0U, 58U);
+  *host_len = c;
+  return wire_guard_name(p, n, c);
+}
+
+
+#define FEMU_WIRE_LOWER_IS(c, l) (FEMU_WIRE_LOWER(c) == (l))
+
+/* Whether the first nine bytes are `localhost` in any case, as FemuWireText.is_localhost. */
+static bool wire_is_localhost(_array const uint8_t *p)
+  _requires(p._length >= 9)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.is_localhost (reveal val_p) = 1))
+{
+  return FEMU_WIRE_LOWER_IS(p[0], 108) && FEMU_WIRE_LOWER_IS(p[1], 111) && FEMU_WIRE_LOWER_IS(p[2], 99) &&
+         FEMU_WIRE_LOWER_IS(p[3], 97) && FEMU_WIRE_LOWER_IS(p[4], 108) && FEMU_WIRE_LOWER_IS(p[5], 104) &&
+         FEMU_WIRE_LOWER_IS(p[6], 111) && FEMU_WIRE_LOWER_IS(p[7], 115) && FEMU_WIRE_LOWER_IS(p[8], 116);
+}
+
+/* `[::1]` closed at `e`, then nothing or a port (the bracketed case of FemuWireText.authority). */
+static bool wire_loopback_bracket(_array const uint8_t *p, size_t n, size_t e)
+  _requires(1 <= e && e < n && n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(
+             FemuWireText.loop6_in (reveal val_p) 1 (SizeT.v $(e)) = 1 &&
+             (SizeT.v $(e) + 1 = SizeT.v $(n) ||
+              (FemuWireText.byte (reveal val_p) (SizeT.v $(e) + 1) = 58 && FemuWireText.port_in (reveal val_p) (SizeT.v $(e) + 2) (SizeT.v $(n)) = 1))))
+{
+  if (!is_ipv6_loopback_literal(p + 1, e - 1U)) return false;
+  if (n - e == 1U) return true;
+  if (p[e + 1U] != 58U) return false;
+  return origin_port_ok(p + (e + 2U), n - e - 2U);
+}
+
+/* `localhost` or 127.0.0.0/8 before the colon at `c` (or `n`), then nothing or a port. */
+static bool wire_loopback_name(_array const uint8_t *p, size_t n, size_t c)
+  _requires(c <= n && n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(
+             (SizeT.v $(c) = SizeT.v $(n) || FemuWireText.port_in (reveal val_p) (SizeT.v $(c) + 1) (SizeT.v $(n)) = 1) &&
+             ((SizeT.v $(c) = 9 && FemuWireText.is_localhost (reveal val_p) = 1) ||
+              (FemuWireText.ipv4_from (reveal val_p) (SizeT.v $(c)) 0 4 = 1 && SizeT.v $(c) >= 4 &&
+               FemuWireText.byte (reveal val_p) 0 = 49 && FemuWireText.byte (reveal val_p) 1 = 50 &&
+               FemuWireText.byte (reveal val_p) 2 = 55 && FemuWireText.byte (reveal val_p) 3 = 46))))
+{
+  if (c < n && !origin_port_ok(p + (c + 1U), n - c - 1U)) return false;
+  if (c == 9U && wire_is_localhost(p)) return true;
+  if (!wire_ipv4_ok(p, c, 0U)) return false;
+  return c >= 4U && p[0] == 49U && p[1] == 50U && p[2] == 55U && p[3] == 46U;
+}
+
+/* The reference's `authority_is_loopback`, as FemuWireText.authority. */
+static bool authority_is_loopback_strict(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.authority (reveal val_p) (SizeT.v $(n)) = 1))
+{
+  if (n == 0U || wire_find(p, n, 0U, 64U) < n) return false;
+  if (p[0] == 91U) {
+    size_t e = wire_find(p, n, 1U, 93U);
+    if (e >= n) return false;
+    return wire_loopback_bracket(p, n, e);
+  }
+  return wire_loopback_name(p, n, wire_find(p, n, 0U, 58U));
+}
+
+/* Whether no byte from `i` up to before `e` is `/`, `?` or `#`. */
+static bool wire_no_path(_array const uint8_t *p, size_t i, size_t e)
+  _requires(i <= e && e <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.no_path (reveal val_p) (SizeT.v $(i)) (SizeT.v $(e)) = 1))
+{
+  size_t k = i;
+  while (k < e)
+    _invariant(i <= k && k <= e && e <= p._length)
+    _invariant((_Bool)_inline_pulse(FemuWireText.no_path (reveal val_p) (SizeT.v $(i)) (SizeT.v $(e)) == FemuWireText.no_path (reveal val_p) (SizeT.v $(k)) (SizeT.v $(e))))
+    _decreases(e - k)
+  {
+    if (p[k] == 47U || p[k] == 63U || p[k] == 35U) return false;
+    k = k + 1U;
+  }
+  return true;
+}
+
+/* Where the authority of `http://` or `https://` starts, or 0, as FemuWireText.scheme_end. */
+static size_t wire_scheme_end(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuWireText.scheme_end (reveal val_p) (SizeT.v $(n))))
+{
+  if (n < 7U || !FEMU_WIRE_LOWER_IS(p[0], 104) || !FEMU_WIRE_LOWER_IS(p[1], 116) || !FEMU_WIRE_LOWER_IS(p[2], 116) ||
+      !FEMU_WIRE_LOWER_IS(p[3], 112)) return 0U;
+  if (p[4] == 58U && p[5] == 47U && p[6] == 47U) return 7U;
+  if (n >= 8U && FEMU_WIRE_LOWER_IS(p[4], 115) && p[5] == 58U && p[6] == 47U && p[7] == 47U) return 8U;
+  return 0U;
+}
+
+/* `http(s)://<loopback authority>[/]`, as FemuWireText.origin. */
+static bool wire_origin_loopback(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.origin (reveal val_p) (SizeT.v $(n)) = 1))
+{
+  size_t off = wire_scheme_end(p, n);
+  if (n < 8U || off == 0U) return false;
+  size_t e = (n > off && p[n - 1U] == 47U) ? n - 1U : n;
+  if (!wire_no_path(p, off, e)) return false;
+  return authority_is_loopback_strict(p + off, e - off);
+}
+
+
+/* Whether the first `n` bytes of `p` are the first `n` bytes of `pre`. */
+static bool wire_prefix_matches(_array const uint8_t *p, size_t n, _array const uint8_t *pre)
+  _requires(n <= p._length && n <= pre._length)
+  _ensures(return == _forall(size_t j, j < n ==> p[j] == pre[j]))
+{
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= p._length && n <= pre._length)
+    _invariant(_forall(size_t j, j < i ==> p[j] == pre[j]))
+    _decreases(n - i)
+  {
+    if (p[i] != pre[i]) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+/* What a connection's first bytes are (`femu_conn_proto_t`), given the 24-byte HTTP/2 preface `pre`: 0 when more
+ * is needed (nothing yet, or still a prefix of the preface), 1 the preface, 3 a refused `PRI *` or a first byte that
+ * is not an upper-case letter, 2 HTTP/1. */
+static uint32_t wire_sniff_proto(_array const uint8_t *p, size_t n, _array const uint8_t *pre)
+  _requires(n <= p._length && pre._length == 24)
+  _ensures(return <= 3)
+  _ensures(n == 0 ==> return == 0)
+  _ensures((n > 0 && _forall(size_t j, (j < n && j < 24) ==> p[j] == pre[j])) ==> return == (n >= 24 ? 1 : 0))
+  _ensures((n > 0 && !_forall(size_t j, (j < n && j < 24) ==> p[j] == pre[j])) ==>
+           ((n >= 5 && _forall(size_t j, j < 5 ==> p[j] == pre[j])) ==> return == 3))
+  _ensures((n > 0 && !_forall(size_t j, (j < n && j < 24) ==> p[j] == pre[j]) && n < 5) ==>
+           return == ((p[0] < 65 || p[0] > 90) ? 3 : 2))
+  _ensures((n >= 5 && !_forall(size_t j, (j < n && j < 24) ==> p[j] == pre[j]) && !_forall(size_t j, j < 5 ==> p[j] == pre[j])) ==>
+           return == ((p[0] < 65 || p[0] > 90) ? 3 : 2))
+{
+  if (n == 0U) return 0U;
+  size_t m = n < 24U ? n : 24U;
+  if (wire_prefix_matches(p, m, pre)) return n >= 24U ? 1U : 0U;
+  if (n >= 5U && wire_prefix_matches(p, 5U, pre)) return 3U;
+  if (p[0] < 65U || p[0] > 90U) return 3U;
+  return 2U;
+}
+
+/* Whether no byte from `i` up to before `e` is a control character other than tab (a field value, RFC 9110
+ * section 5.5). */
+static bool wire_field_value_ok(_array const uint8_t *p, size_t i, size_t e)
+  _requires(i <= e && e <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(FemuWireText.field_ok (reveal val_p) (SizeT.v $(i)) (SizeT.v $(e)) = 1))
+{
+  size_t k = i;
+  while (k < e)
+    _invariant(i <= k && k <= e && e <= p._length)
+    _invariant((_Bool)_inline_pulse(FemuWireText.field_ok (reveal val_p) (SizeT.v $(i)) (SizeT.v $(e)) == FemuWireText.field_ok (reveal val_p) (SizeT.v $(k)) (SizeT.v $(e))))
+    _decreases(e - k)
+  {
+    if ((p[k] < 32U && p[k] != 9U) || p[k] == 127U) return false;
+    k = k + 1U;
+  }
+  return true;
+}
+
+/* Whether a trailer field line of `n` bytes is `token ":" value` with a value free of control characters. */
+static bool wire_trailer_line_ok(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(
+             (let c = FemuWireText.find (reveal val_p) (SizeT.v $(n)) 0 58 in
+              c < SizeT.v $(n) && c > 0 && FemuWireHttp1.token_end (reveal val_p) (SizeT.v $(n)) 0 = c &&
+              FemuWireText.field_ok (reveal val_p) (c + 1) (SizeT.v $(n)) = 1)))
+{
+  size_t colon = wire_find(p, n, 0U, 58U);
+  if (colon >= n || colon == 0U) return false;
+  if (wire_token_end(p, n, 0U) != colon) return false;
+  return wire_field_value_ok(p, colon + 1U, n);
+}
+
+/* The last `b` from `lo` up to before `hi`, searched from the end, or `hi` when there is none, as
+ * FemuWireText.back_find. */
+static size_t wire_back_find(_array const uint8_t *p, size_t lo, size_t hi, uint8_t b)
+  _requires(lo <= hi && hi <= p._length)
+  _ensures(return == hi || (lo <= return && return < hi && p[return] == b))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuWireText.back_find (reveal val_p) (SizeT.v $(lo)) (SizeT.v $(hi)) (SizeT.v $(hi)) (UInt8.v $(b))))
+{
+  size_t k = hi;
+  while (k > lo)
+    _invariant(lo <= k && k <= hi && hi <= p._length)
+    _invariant((_Bool)_inline_pulse(FemuWireText.back_find (reveal val_p) (SizeT.v $(lo)) (SizeT.v $(hi)) (SizeT.v $(hi)) (UInt8.v $(b)) ==
+                                    FemuWireText.back_find (reveal val_p) (SizeT.v $(lo)) (SizeT.v $(k)) (SizeT.v $(hi)) (UInt8.v $(b))))
+    _decreases(k)
+  {
+    if (p[k - 1U] == b) return k - 1U;
+    k = k - 1U;
+  }
+  return hi;
+}
+
+/* One element of a path segment at `k` (before `e`): 0 with the byte and its width (1, or 3 for `%XX`), 10 for a
+ * cut or non-hex escape, 11 for an escaped slash, 4 for an escaped NUL. */
+static uint32_t wire_path_byte(_array const uint8_t *p, size_t k, size_t e, _out uint8_t *byte, _out size_t *width)
+  _requires(k < e && e <= p._length)
+  _ensures(return == 0 || return == 4 || return == 10 || return == 11)
+  _ensures(p[k] != 37 ==> (return == 0 && *byte == p[k] && *width == 1))
+  _ensures((p[k] == 37 && e - k <= 2) ==> return == 10)
+  _ensures((p[k] == 37 && e - k > 2) ==>
+           (_Bool)_inline_pulse(
+             (let h = FemuWireText.hexv (FemuWireText.byte (reveal val_p) (SizeT.v $(k) + 1)) in
+              let l = FemuWireText.hexv (FemuWireText.byte (reveal val_p) (SizeT.v $(k) + 2)) in
+              if h < 0 || l < 0 then UInt32.v $(return) = 10
+              else if h * 16 + l = 47 then UInt32.v $(return) = 11
+              else if h * 16 + l = 0 then UInt32.v $(return) = 4
+              else UInt32.v $(return) = 0 && UInt8.v $(*byte) = h * 16 + l && SizeT.v $(*width) = 3)))
+{
+  *byte = 0U;
+  *width = 1U;
+  uint8_t ch = p[k];
+  if (ch != 37U) {
+    *byte = ch;
+    return 0U;
+  }
+  if (e - k <= 2U) return 10U;
+  int decoded = percent_pair(hex_val(p[k + 1U]), hex_val(p[k + 2U]));
+  if (decoded < 0) return 10U;
+  if (decoded == 47) return 11U;
+  if (decoded == 0) return 4U;
+  *byte = (uint8_t)decoded;
+  *width = 3U;
+  return 0U;
+}
+
+/* RFC 9112 section 7.1: whether a transfer coding is `chunked` in any case. */
+static bool wire_is_chunked(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == (n == 7 && (_Bool)_inline_pulse(FemuWireText.is_chunked (reveal val_p) = 1)))
+{
+  return n == 7U && FEMU_WIRE_LOWER_IS(p[0], 99) && FEMU_WIRE_LOWER_IS(p[1], 104) && FEMU_WIRE_LOWER_IS(p[2], 117) &&
+         FEMU_WIRE_LOWER_IS(p[3], 110) && FEMU_WIRE_LOWER_IS(p[4], 107) && FEMU_WIRE_LOWER_IS(p[5], 101) &&
+         FEMU_WIRE_LOWER_IS(p[6], 100);
+}
+
+/* Whether one non-empty element of Transfer-Encoding is `token *( OWS ";" OWS transfer-parameter )` with parameters
+ * only after a coding other than `chunked`. */
+static bool wire_coding_ok(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(
+             (let t = FemuWireHttp1.token_end (reveal val_p) (SizeT.v $(n)) 0 in
+              t > 0 && (t = SizeT.v $(n) ||
+                        ((t <> 7 || FemuWireText.is_chunked (reveal val_p) <> 1) &&
+                         FemuWireHttp1.params_in (reveal val_p) t (SizeT.v $(n)) 1 = 1)))))
+{
+  size_t token = wire_token_end(p, n, 0U);
+  if (token == 0U) return false;
+  if (token == n) return true;
+  if (wire_is_chunked(p, token)) return false;
+  return http1_parameters_valid(p + token, n - token, true);
+}
+
+
+/* Whether a request head cut at `limit` bytes is still its request line, as hyper decides 414 over 431: a first space,
+ * no CR, and no second space. */
+static bool wire_uri_too_long(_array const uint8_t *p, size_t limit)
+  _requires(limit <= p._length)
+  _ensures(return == (_Bool)_inline_pulse(
+             (let sp = FemuWireText.find (reveal val_p) (SizeT.v $(limit)) 0 32 in
+              sp < SizeT.v $(limit) && FemuWireText.find (reveal val_p) (SizeT.v $(limit)) 0 13 = SizeT.v $(limit) &&
+              FemuWireText.find (reveal val_p) (SizeT.v $(limit)) (sp + 1) 32 = SizeT.v $(limit))))
+{
+  size_t space = wire_find(p, limit, 0U, 32U);
+  if (space >= limit) return false;
+  if (wire_find(p, limit, 0U, 13U) < limit) return false;
+  return wire_find(p, limit, space + 1U, 32U) == limit;
+}
+
+/* The status of a refused request head: 500 when memory ran out, 501 for an unsupported coding, 414 or 431 for a head
+ * too large, 400 for the rest. */
+static uint32_t wire_error_status(femu_wire_err_t error, bool uri_too_long)
+  _ensures(return == (error == 2 ? 500 : (error == 19 ? 501 : (error == 6 ? (uri_too_long ? 414 : 431) : 400))))
+{
+  if (error == FEMU_WIRE_ERR_OOM) return 500U;
+  if (error == FEMU_WIRE_ERR_UNSUPPORTED_CODING) return 501U;
+  if (error == FEMU_WIRE_ERR_HEADER_TOO_LARGE) return uri_too_long ? 414U : 431U;
+  return 400U;
+}
 
 #ifndef C2PULSE
 #include "femu_wire_scan.h"
@@ -951,6 +1514,10 @@ static bool is_ipv6_loopback_literal(_array const uint8_t *p, size_t n)
 #include "femu_grpc_diag.h"
 
 /* `wire_crlf_line` answers with these codes. */
+_Static_assert(FEMU_WIRE_ERR_OOM == 2 && FEMU_WIRE_ERR_CONTROL_CHAR == 4 && FEMU_WIRE_ERR_HEADER_TOO_LARGE == 6 &&
+               FEMU_WIRE_ERR_PERCENT_ENCODING == 10 && FEMU_WIRE_ERR_ENCODED_SLASH == 11 &&
+               FEMU_WIRE_ERR_UNSUPPORTED_CODING == 19 && FEMU_CONN_PROTO_NEED_MORE == 0 && FEMU_CONN_PROTO_H2C == 1 &&
+               FEMU_CONN_PROTO_HTTP1 == 2 && FEMU_CONN_PROTO_INVALID == 3, "proved kernels return these codes");
 _Static_assert(FEMU_WIRE_OK == 0 && FEMU_WIRE_NEED_MORE == 1 && FEMU_WIRE_ERR_BAD_REQUEST == 5, "wire_crlf_line codes");
 
 static size_t write_u64_dec(uint8_t *dst, uint64_t val) {
@@ -975,33 +1542,11 @@ static bool slice_ieq_cstr(femu_slice_t s, const char *lit) {
   return s.len == n && wire_ascii_ieq(s.ptr, (const uint8_t *)lit, n);
 }
 
-static bool slice_has_iprefix(femu_slice_t s, const char *prefix) {
-  size_t n = strlen(prefix);
-  return s.len >= n && wire_ascii_ieq(s.ptr, (const uint8_t *)prefix, n);
-}
-
 /* --- Connection Protocol Sniffer (`h2c` Prior Knowledge vs HTTP/1.x) --- */
 
 femu_conn_proto_t femu_wire_sniff_connection_proto(femu_slice_t buf) {
-  if (buf.len == 0U) {
-    return FEMU_CONN_PROTO_NEED_MORE;
-  }
-  if (buf.len >= 24U && femu_wire_is_h2_preface24(buf.ptr, buf.len)) {
-    return FEMU_CONN_PROTO_H2C;
-  }
-  /* Check whether `buf` is still a prefix of `"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"` */
-  size_t cmp_n = buf.len < 24U ? buf.len : 24U;
-  if (memcmp(buf.ptr, kH2Preface, cmp_n) == 0) {
-    return FEMU_CONN_PROTO_NEED_MORE;
-  }
-  /* Reserve the asterisk preface while allowing PRI as an HTTP/1 method. */
-  if (buf.len >= 5U && memcmp(buf.ptr, "PRI *", 5U) == 0) {
-    return FEMU_CONN_PROTO_INVALID;
-  }
-  if (buf.ptr[0] < (uint8_t)'A' || buf.ptr[0] > (uint8_t)'Z') {
-    return FEMU_CONN_PROTO_INVALID;
-  }
-  return FEMU_CONN_PROTO_HTTP1;
+  /* The preface, a prefix of it, `PRI *` refused while PRI stays an HTTP/1 method, or an upper-case first letter. */
+  return (femu_conn_proto_t)wire_sniff_proto(buf.ptr, buf.len, kH2Preface);
 }
 
 /* --- DNS-Rebinding `Host` Guard (`fireemu_core_session::host_guard` exact parity) --- */
@@ -1022,40 +1567,11 @@ static bool femu_host_guard_admits_ex(bool is_http2,
     return false;
   }
 
-  /* Case 1: Bracketed IPv6 literal `[addr]` or `[addr]:port` */
-  if (raw.ptr[0] == (uint8_t)'[') {
-    const uint8_t *ket = (const uint8_t *)memchr(raw.ptr + 1, ']', raw.len - 1U);
-    if (ket == NULL) {
-      return false;
-    }
-    size_t addr_len = (size_t)(ket - (raw.ptr + 1));
-    if (!is_strict_ipv6(raw.ptr + 1, addr_len)) {
-      return false;
-    }
-    size_t rem = raw.len - 1U - addr_len - 1U;
-    if (rem == 0U) {
-      return true;
-    }
-    const uint8_t *suf = ket + 1;
-    return suf[0] == (uint8_t)':' && femu_host_port_ok(suf + 1, rem - 1U);
-  }
-
-  /* Case 2: `host` or `host:port` */
-  const uint8_t *colon = (const uint8_t *)memchr(raw.ptr, ':', raw.len);
+  /* `[addr]` or `[addr]:port`, or `host` or `host:port`: an IP literal is decided here, a name goes to the policy. */
+  size_t host_len = 0U;
+  uint32_t literal = wire_host_guard_literal(raw.ptr, raw.len, &host_len);
+  if (literal != 2U) return literal == 1U;
   const uint8_t *host_ptr = raw.ptr;
-  size_t host_len = raw.len;
-  if (colon != NULL) {
-    host_len = (size_t)(colon - raw.ptr);
-    const uint8_t *port_ptr = colon + 1;
-    size_t port_len = raw.len - host_len - 1U;
-    if (!femu_host_port_ok(port_ptr, port_len)) {
-      return false;
-    }
-  }
-
-  if (wire_ipv4_ok(host_ptr, host_len, 0U)) {
-    return true;
-  }
 
   char lower[256];
   size_t lower_len = 0U;
@@ -1071,44 +1587,8 @@ static bool femu_host_guard_admits_ex(bool is_http2,
 }
 
 bool femu_http1_host_syntax_ok(femu_slice_t value) {
-  const uint8_t *p = value.ptr;
-  size_t n = value.len;
-  if (n > 0U && p == NULL) return false;
-  size_t pos = 0U;
-  if (n > 0U && p[0] == (uint8_t)'[') {
-    /* IP-literal = "[" ( IPv6address / IPvFuture ) "]" */
-    const uint8_t *ket = (const uint8_t *)memchr(p + 1, ']', n - 1U);
-    if (ket == NULL) return false;
-    size_t len = (size_t)(ket - (p + 1));
-    const uint8_t *lit = p + 1;
-    if (!is_strict_ipv6(lit, len)) {
-      /* IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ) */
-      size_t k = 1U;
-      if (len < 4U || (lit[0] != (uint8_t)'v' && lit[0] != (uint8_t)'V')) return false;
-      while (k < len && host_hexdig(lit[k])) k++;
-      if (k == 1U || k >= len - 1U || lit[k] != (uint8_t)'.') return false;
-      for (k++; k < len; k++) {
-        if (!host_reg_char(lit[k]) && lit[k] != (uint8_t)':') return false;
-      }
-    }
-    pos = len + 2U;
-  } else {
-    /* IPv4address and reg-name = *( unreserved / pct-encoded / sub-delims ); IPv4address is a reg-name too. */
-    while (pos < n && p[pos] != (uint8_t)':') {
-      if (p[pos] == (uint8_t)'%') {
-        if (n - pos < 3U || !host_hexdig(p[pos + 1U]) || !host_hexdig(p[pos + 2U])) return false;
-        pos += 3U;
-      } else if (host_reg_char(p[pos])) {
-        pos += 1U;
-      } else {
-        return false;
-      }
-    }
-  }
-  if (pos == n) return true;
-  if (p[pos] != (uint8_t)':') return false;
-  /* port = *DIGIT; its range is the policy's concern. */
-  return femu_decimal_end(p, n, pos + 1U) == n;
+  if (value.len > 0U && value.ptr == NULL) return false;
+  return wire_host_syntax_ok(value.ptr, value.len);
 }
 
 bool femu_host_guard_admits(bool is_http2,
@@ -1118,68 +1598,10 @@ bool femu_host_guard_admits(bool is_http2,
   return femu_host_guard_admits_ex(is_http2, host_headers, host_count, allow_single_label, NULL);
 }
 
-static bool authority_is_loopback_strict(const uint8_t *p, size_t n) {
-  if (n == 0U || memchr(p, '@', n) != NULL) {
-    return false;
-  }
-  if (p[0] == '[') {
-    const uint8_t *ket = (const uint8_t *)memchr(p + 1, ']', n - 1U);
-    if (ket == NULL) return false;
-    size_t alen = (size_t)(ket - (p + 1));
-    if (!is_ipv6_loopback_literal(p + 1, alen)) return false;
-    size_t rem = n - 1U - alen - 1U;
-    if (rem == 0U) return true;
-    return ket[1] == ':' && origin_port_ok(ket + 2, rem - 1U);
-  }
-  const uint8_t *colon = (const uint8_t *)memchr(p, ':', n);
-  size_t hlen = n;
-  if (colon != NULL) {
-    hlen = (size_t)(colon - p);
-    if (!origin_port_ok(colon + 1, n - hlen - 1U)) return false;
-  }
-  if (hlen == 9U && wire_ascii_ieq(p, (const uint8_t *)"localhost", 9U)) return true;
-  /* IPv4 loopback (`127.0.0.0/8`) */
-  if (wire_ipv4_ok(p, hlen, 0U) && hlen >= 4U && p[0] == '1' && p[1] == '2' && p[2] == '7' &&
-      p[3] == '.') {
-    return true;
-  }
-  return false;
-}
 
 bool femu_origin_is_loopback(femu_slice_t origin) {
-  if (origin.ptr == NULL || origin.len < 8U || !femu_utf8_validate(origin.ptr, origin.len)) {
-    return false;
-  }
-  size_t off = 0U;
-  if (origin.len >= 7U &&
-      (origin.ptr[0] == 'h' || origin.ptr[0] == 'H') &&
-      (origin.ptr[1] == 't' || origin.ptr[1] == 'T') &&
-      (origin.ptr[2] == 't' || origin.ptr[2] == 'T') &&
-      (origin.ptr[3] == 'p' || origin.ptr[3] == 'P') &&
-      origin.ptr[4] == ':' && origin.ptr[5] == '/' && origin.ptr[6] == '/') {
-    off = 7U;
-  } else if (origin.len >= 8U &&
-             (origin.ptr[0] == 'h' || origin.ptr[0] == 'H') &&
-             (origin.ptr[1] == 't' || origin.ptr[1] == 'T') &&
-             (origin.ptr[2] == 't' || origin.ptr[2] == 'T') &&
-             (origin.ptr[3] == 'p' || origin.ptr[3] == 'P') &&
-             (origin.ptr[4] == 's' || origin.ptr[4] == 'S') &&
-             origin.ptr[5] == ':' && origin.ptr[6] == '/' && origin.ptr[7] == '/') {
-    off = 8U;
-  } else {
-    return false;
-  }
-  const uint8_t *auth = origin.ptr + off;
-  size_t alen = origin.len - off;
-  if (alen > 0U && auth[alen - 1U] == '/') {
-    alen -= 1U;
-  }
-  for (size_t i = 0U; i < alen; i++) {
-    if (auth[i] == '/' || auth[i] == '?' || auth[i] == '#') {
-      return false;
-    }
-  }
-  return authority_is_loopback_strict(auth, alen);
+  if (origin.ptr == NULL || !femu_utf8_validate(origin.ptr, origin.len)) return false;
+  return wire_origin_loopback(origin.ptr, origin.len);
 }
 
 /* --- Zero-Copy HTTP/1.1 Parser & Formatter --- */
@@ -1230,11 +1652,8 @@ static size_t http1_transfer_codings(femu_slice_t value, bool *last_is_chunked, 
     if (element.len > 0U) {
       if (*last_is_chunked) *invalid = true;
       count++;
-      *last_is_chunked = slice_ieq_cstr(element, "chunked");
-      size_t token = http1_token_end(element.ptr, element.len, 0U);
-      if (token == 0U || (token < element.len &&
-          (slice_ieq_cstr(femu_slice_from_bytes(element.ptr, token), "chunked") ||
-           !http1_parameters_valid(element.ptr + token, element.len - token, true)))) *invalid = true;
+      *last_is_chunked = wire_is_chunked(element.ptr, element.len);
+      if (!wire_coding_ok(element.ptr, element.len)) *invalid = true;
     }
     start = end + 1U;
   }
@@ -1244,14 +1663,8 @@ static size_t http1_transfer_codings(femu_slice_t value, bool *last_is_chunked, 
 /* RFC 9112 section 3.2.2 absolute-form `http[s]://authority[path][?query]`: the authority, and the origin-form the
  * request is then routed by (`/` for an empty path). Userinfo is an error (RFC 9110 section 4.2.4), and the caller prepends a slash to a query-only suffix. */
 static bool http1_absolute_form(const uint8_t *t, size_t n, femu_slice_t *authority, femu_slice_t *origin) {
-  size_t scheme = 0U;
-  if (slice_has_iprefix(femu_slice_from_bytes(t, n), "http://")) {
-    scheme = 7U;
-  } else if (slice_has_iprefix(femu_slice_from_bytes(t, n), "https://")) {
-    scheme = 8U;
-  } else {
-    return false;
-  }
+  size_t scheme = wire_scheme_end(t, n);
+  if (scheme == 0U) return false;
   size_t end = wire_authority_end(t, n, scheme);
   if (end < n && t[end] == (uint8_t)'@') return false;
   *authority = femu_slice_from_bytes(t + scheme, end - scheme);
@@ -1314,13 +1727,7 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
     const uint8_t *line = p + pos;
     pos += line_len + 2U;
     if (line_len == 0U) break;
-    const uint8_t *colon = (const uint8_t *)memchr(line, ':', line_len);
-    if (colon == NULL || colon == line) return FEMU_WIRE_ERR_BAD_REQUEST;
-    size_t name_len = (size_t)(colon - line);
-    for (size_t i = 0U; i < name_len; i++) {
-      if (!is_tchar(line[i])) return FEMU_WIRE_ERR_BAD_REQUEST;
-    }
-    if (femu_wire_has_header_ctl(colon + 1U, line_len - name_len - 1U)) return FEMU_WIRE_ERR_BAD_REQUEST;
+    if (!wire_trailer_line_ok(line, line_len)) return FEMU_WIRE_ERR_BAD_REQUEST;
   }
   *out_consumed = pos;
   *out_decoded = decoded;
@@ -1335,33 +1742,17 @@ size_t femu_http1_dechunk(femu_slice_t raw, uint8_t *dst) {
 }
 
 uint16_t femu_http1_parse_error_status(femu_wire_err_t error, femu_slice_t input, const char **reason) {
-  if (error == FEMU_WIRE_ERR_OOM) {
-    /* The server could not allocate what the request needs (an origin-form): not the client's fault. */
-    *reason = "Internal Server Error";
-    return 500U;
-  }
-  if (error == FEMU_WIRE_ERR_UNSUPPORTED_CODING) {
-    *reason = "Not Implemented";
-    return 501U;
-  }
-  if (error == FEMU_WIRE_ERR_HEADER_TOO_LARGE) {
-    /* Only inspect the prefix the parser consumed, independently of socket read boundaries. */
-    if (input.len >= FEMU_HTTP1_MAX_HEADER_BYTES) {
-      size_t limit = FEMU_HTTP1_MAX_HEADER_BYTES;
-      const uint8_t *space = memchr(input.ptr, ' ', limit);
-      if (space != NULL && memchr(input.ptr, '\r', limit) == NULL) {
-        size_t start = (size_t)(space - input.ptr) + 1U;
-        if (memchr(input.ptr + start, ' ', limit - start) == NULL) {
-          *reason = "URI Too Long";
-          return 414U;
-        }
-      }
-    }
-    *reason = "Request Header Fields Too Large";
-    return 431U;
-  }
-  *reason = "Bad Request";
-  return 400U;
+  /* Out of memory for an origin-form is not the client's fault. For a head too large only the prefix the parser
+   * consumed is inspected, independently of socket read boundaries. */
+  bool uri_too_long = error == FEMU_WIRE_ERR_HEADER_TOO_LARGE && input.len >= FEMU_HTTP1_MAX_HEADER_BYTES &&
+                      wire_uri_too_long(input.ptr, FEMU_HTTP1_MAX_HEADER_BYTES);
+  uint32_t status = wire_error_status(error, uri_too_long);
+  *reason = status == 500U ? "Internal Server Error"
+          : status == 501U ? "Not Implemented"
+          : status == 414U ? "URI Too Long"
+          : status == 431U ? "Request Header Fields Too Large"
+          : "Bad Request";
+  return (uint16_t)status;
 }
 
 static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
@@ -1809,24 +2200,17 @@ femu_wire_err_t femu_rest_split_and_decode_path_into(femu_slice_t raw_path,
   }
 
   /* Split `:customMethod` on the raw path's last segment BEFORE percent-decoding (`rest/mod.rs:2456`) */
-  size_t last_slash = 0U;
-  for (size_t i = 0U; i < raw_path.len; i++) {
-    if (raw_path.ptr[i] == (uint8_t)'/') {
-      last_slash = i;
-    }
-  }
+  size_t slash = wire_back_find(raw_path.ptr, 0U, raw_path.len, (uint8_t)'/');
+  size_t last_slash = slash == raw_path.len ? 0U : slash;
   size_t path_len = raw_path.len;
-  for (size_t i = raw_path.len; i > last_slash + 1U; i--) {
-    if (raw_path.ptr[i - 1U] == (uint8_t)':') {
-      size_t colon_idx = i - 1U;
-      size_t mlen = raw_path.len - colon_idx - 1U;
-      if (mlen == 0U) {
-        return FEMU_WIRE_ERR_BAD_REQUEST;
-      }
-      out_path->custom_method = femu_slice_from_bytes(raw_path.ptr + colon_idx + 1U, mlen);
-      path_len = colon_idx;
-      break;
+  size_t colon_idx = wire_back_find(raw_path.ptr, last_slash + 1U, raw_path.len, (uint8_t)':');
+  if (colon_idx < raw_path.len) {
+    size_t mlen = raw_path.len - colon_idx - 1U;
+    if (mlen == 0U) {
+      return FEMU_WIRE_ERR_BAD_REQUEST;
     }
+    out_path->custom_method = femu_slice_from_bytes(raw_path.ptr + colon_idx + 1U, mlen);
+    path_len = colon_idx;
   }
 
   /* Decode `'/'`-delimited segments after leading `'/'` into one contiguous shrinking slab
@@ -1839,40 +2223,21 @@ femu_wire_err_t femu_rest_split_and_decode_path_into(femu_slice_t raw_path,
   }
   size_t slab_off = 0U;
   size_t pos = 1U;
+  uint8_t byte = 0U;
+  size_t width = 1U;
   while (pos <= path_len) {
     size_t seg_end = wire_delimiter(raw_path.ptr, path_len, pos, '/');
-    size_t raw_slen = seg_end - pos;
     if (out_path->segment_count >= FEMU_REST_MAX_SEGMENTS) {
       return FEMU_WIRE_ERR_BAD_REQUEST;
     }
     uint8_t *dec = dec_slab + slab_off;
     size_t dlen = 0U;
-    for (size_t k = 0U; k < raw_slen; k++) {
-      uint8_t ch = raw_path.ptr[pos + k];
-      if (ch == (uint8_t)'%') {
-        if (k + 2U >= raw_slen) {
-          return FEMU_WIRE_ERR_PERCENT_ENCODING;
-        }
-        int hi = hex_val(raw_path.ptr[pos + k + 1U]);
-        int lo = hex_val(raw_path.ptr[pos + k + 2U]);
-        int decoded = percent_pair(hi, lo);
-        if (decoded < 0) {
-          return FEMU_WIRE_ERR_PERCENT_ENCODING;
-        }
-        uint8_t byte = (uint8_t)decoded;
-        /* Encoded slash `%2F`/`%2f` inside a path segment is strictly rejected (`rest/mod.rs:628`) */
-        if (byte == (uint8_t)'/') {
-          return FEMU_WIRE_ERR_ENCODED_SLASH;
-        }
-        if (byte == 0U) {
-          return FEMU_WIRE_ERR_CONTROL_CHAR;
-        }
-        dec[dlen++] = byte;
-        k += 2U;
-      } else {
-        /* Note: `'+'` is preserved literally in URL path segments (NOT converted to space) */
-        dec[dlen++] = ch;
-      }
+    /* `%XX` decodes; an encoded slash `%2F`/`%2f` inside a path segment is strictly refused (`rest/mod.rs:628`), and
+     * `'+'` stays literal in path segments (not a space). */
+    for (size_t k = pos; k < seg_end; k += width) {
+      uint32_t st = wire_path_byte(raw_path.ptr, k, seg_end, &byte, &width);
+      if (st != 0U) return (femu_wire_err_t)st;
+      dec[dlen++] = byte;
     }
     if (!femu_utf8_validate(dec, dlen)) {
       return FEMU_WIRE_ERR_INVALID_UTF8;
@@ -2735,7 +3100,6 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
     pos = tp;
   }
 
-  (void)slice_has_iprefix;
   *out_frames = femu_slice_from_bytes(buf, pos);
   return true;
 }

@@ -304,6 +304,204 @@ static size_t re2_posix_name_end(_array const uint32_t *cps, size_t len, size_t 
   return at;
 }
 
+_include_pulse(FemuRe2Posix,
+  module S = FStar.Seq
+  let cp (s: S.seq FStar.UInt32.t) (i: nat) : int = if i < S.length s then FStar.UInt32.v (S.index s i) else 1114112
+  let alnum (c: int) = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+  let rec alnum_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat) : Tot nat (decreases (if i < n then n - i else 0)) =
+    if i < n && alnum (cp s i) then alnum_end s n (i + 1) else i
+  let rec alnum_end_at (s: S.seq FStar.UInt32.t) (n i k: nat) : Lemma
+    (requires i <= k /\ k <= n /\ FStar.SizeT.fits k /\ (forall (j: FStar.SizeT.t). i <= FStar.SizeT.v j /\ FStar.SizeT.v j < k ==> alnum (cp s (FStar.SizeT.v j)))
+              /\ (k = n \/ not (alnum (cp s k))))
+    (ensures alnum_end s n i == k) (decreases (k - i)) =
+    if i < k then (FStar.Pervasives.assert_spinoff (alnum (cp s (FStar.SizeT.v (FStar.SizeT.uint_to_t i)))); alnum_end_at s n (i + 1) k)
+  (* The width of a POSIX class `[:name:]` or `[:^name:]` at `start`, or 0. *)
+  let width (s: S.seq FStar.UInt32.t) (n: nat) (start: nat) : nat =
+    if n < start + 4 || cp s start <> 91 || cp s (start + 1) <> 58 then 0
+    else let a = (if start + 2 < n && cp s (start + 2) = 94 then start + 3 else start + 2) in
+    let e = alnum_end s n a in
+    if n < e + 2 || cp s e <> 58 || cp s (e + 1) <> 93 then 0 else e + 2 - start
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The width of a POSIX class `[:name:]` or `[:^name:]` at `start`, or 0, as FemuRe2Posix.width. */
+static size_t posix_class_width_cps(_array const uint32_t *cps, size_t len, size_t start)
+  _requires(cps._length == len && start <= len)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuRe2Posix.width (reveal val_cps) (SizeT.v $(len)) (SizeT.v $(start))))
+{
+  if (len - start < 4U || cps[start] != 91U || cps[start + 1U] != 58U) {
+    return 0U;
+  }
+  size_t idx = start + 2U;
+  if (idx < len && cps[idx] == 94U) {
+    idx++;
+  }
+  size_t end = re2_posix_name_end(cps, len, idx);
+  _ghost_stmt(FemuRe2Posix.alnum_end_at (reveal val_cps) (SizeT.v $(len)) (SizeT.v $(idx)) (SizeT.v $(end)));
+  if (len - end < 2U || cps[end] != 58U || cps[end + 1U] != 93U) {
+    return 0U;
+  }
+  return (end + 2U) - start;
+}
+
+_include_pulse(FemuRe2Nest,
+  module S = FStar.Seq
+  module P = FemuRe2Posix
+  (* Whether groups nest deeper than `limit`: escapes skip two code points, character classes hide
+     parentheses (POSIX classes inside them and a leading closing bracket are literal), and a stray
+     closing parenthesis is ignored. *)
+  (* The C boolean constants are macros in this text, so the spec spells them `yes` and `no`. *)
+  let yes = (0 = 0)
+  let no = (0 = 1)
+  let rec too_deep (s: S.seq FStar.UInt32.t) (n: nat) (limit: nat) (i: nat) (depth: nat) in_class first
+    : Tot _ (decreases (if i < n then n - i else 0)) =
+    if i >= n then no
+    else let ch = P.cp s i in
+    if ch = 92 then too_deep s n limit (if i + 1 < n then i + 2 else n) depth in_class (if in_class then no else first)
+    else if in_class then
+      (let pw = P.width s n i in
+       if pw > 0 then too_deep s n limit (i + pw) depth in_class no
+       else too_deep s n limit (i + 1) depth (not (ch = 93 && not first)) no)
+    else if ch = 91 then too_deep s n limit (if i + 1 < n && P.cp s (i + 1) = 94 then i + 2 else i + 1) depth yes yes
+    else if ch = 40 then (if depth + 1 > limit then yes else too_deep s n limit (i + 1) (depth + 1) in_class first)
+    else if ch = 41 && depth > 0 then too_deep s n limit (i + 1) (depth - 1) in_class first
+    else too_deep s n limit (i + 1) depth in_class first
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* Where the items of a character class opened at `at` start: after `[`, or after `[^`. */
+static size_t re2_class_body_start(_array const uint32_t *cps, size_t len, size_t at)
+  _requires(cps._length == len && at < len)
+  _ensures(return == (at + 1 < len && cps[at + 1] == 94 ? at + 2 : at + 1))
+{
+  if (at + 1U < len && cps[at + 1U] == 94U) return at + 2U;
+  return at + 1U;
+}
+
+/* One step of the nesting scan at code point `ch`: the next index. `pw` is the POSIX class width there and
+ * `open` where a class opened there would start. */
+static size_t re2_nest_next(uint32_t ch, size_t pw, size_t open, bool in_class, size_t idx, size_t len)
+  _requires(idx < len && idx + pw <= len && open <= len)
+  _ensures(return == (ch == 92 ? (idx + 1 < len ? idx + 2 : len) : (in_class ? (pw > 0 ? idx + pw : idx + 1) : (ch == 91 ? open : idx + 1))))
+{
+  if (ch == 92U) return idx + 1U < len ? idx + 2U : len;
+  if (in_class) return pw > 0U ? idx + pw : idx + 1U;
+  if (ch == 91U) return open;
+  return idx + 1U;
+}
+
+/* One step of the nesting scan: the group depth after `ch`, held at `limit` when it would pass it. */
+static uint32_t re2_nest_depth(uint32_t ch, bool in_class, uint32_t depth, uint32_t limit)
+  _requires(depth <= limit)
+  _ensures(return == ((ch == 92 || in_class || ch == 91) ? depth : (ch == 40 ? (depth >= limit ? depth : depth + 1) : ((ch == 41 && depth > 0) ? depth - 1 : depth))))
+{
+  if (ch == 92U || in_class || ch == 91U) return depth;
+  if (ch == 40U) return depth >= limit ? depth : depth + 1U;
+  if (ch == 41U && depth > 0U) return depth - 1U;
+  return depth;
+}
+
+/* One step of the nesting scan: whether `ch` opens a group past `limit`. */
+static bool re2_nest_deep(uint32_t ch, bool in_class, uint32_t depth, uint32_t limit)
+  _ensures(return == (ch != 92 && !in_class && ch == 40 && depth >= limit))
+{
+  return ch != 92U && !in_class && ch == 40U && depth >= limit;
+}
+
+/* One step of the nesting scan: whether a character class is open after `ch`. */
+static bool re2_nest_in_class(uint32_t ch, size_t pw, bool in_class, bool first)
+  _ensures(return == (ch == 92 ? in_class : (in_class ? (pw > 0 || !(ch == 93 && !first)) : ch == 91)))
+{
+  if (ch == 92U) return in_class;
+  if (in_class) return pw > 0U || !(ch == 93U && !first);
+  return ch == 91U;
+}
+
+/* One step of the nesting scan: whether the next code point is the first item of a class. */
+static bool re2_nest_first(uint32_t ch, bool in_class, bool first)
+  _ensures(return == (ch == 92 ? (first && !in_class) : (in_class ? false : (ch == 91 ? true : first))))
+{
+  if (ch == 92U) return first && !in_class;
+  if (in_class) return false;
+  if (ch == 91U) return true;
+  return first;
+}
+
+/* Whether the groups of a pattern nest deeper than `limit`, as FemuRe2Nest.too_deep. */
+static bool re2_nesting_too_deep(_array const uint32_t *cps, size_t len, uint32_t limit)
+  _requires(cps._length == len)
+  _ensures((_Bool)_inline_pulse($(return) == FemuRe2Nest.too_deep (reveal val_cps) (SizeT.v $(len)) (UInt32.v $(limit)) 0 0 FemuRe2Nest.no FemuRe2Nest.no))
+{
+  size_t idx = 0U;
+  uint32_t depth = 0U;
+  bool in_class = false;
+  bool class_first = false;
+  bool deep = false;
+  while (idx < len && !deep)
+    _invariant(idx <= len && depth <= limit)
+    _invariant((_Bool)_inline_pulse(FemuRe2Nest.too_deep (reveal val_cps) (SizeT.v $(len)) (UInt32.v $(limit)) 0 0 FemuRe2Nest.no FemuRe2Nest.no == (if $(deep) then FemuRe2Nest.yes else FemuRe2Nest.too_deep (reveal val_cps) (SizeT.v $(len)) (UInt32.v $(limit)) (SizeT.v $(idx)) (UInt32.v $(depth)) $(in_class) $(class_first))))
+  {
+    uint32_t ch = cps[idx];
+    size_t pw = posix_class_width_cps(cps, len, idx);
+    size_t open = re2_class_body_start(cps, len, idx);
+    size_t next = re2_nest_next(ch, pw, open, in_class, idx, len);
+    deep = re2_nest_deep(ch, in_class, depth, limit);
+    depth = re2_nest_depth(ch, in_class, depth, limit);
+    bool next_first = re2_nest_first(ch, in_class, class_first);
+    in_class = re2_nest_in_class(ch, pw, in_class, class_first);
+    class_first = next_first;
+    idx = next;
+  }
+  return deep;
+}
+
+/* The names RE2 knows inside `[:...:]`. */
+#define RE2_POSIX_NAME_ALNUM (n == 5 && cps[0] == 97 && cps[1] == 108 && cps[2] == 110 && cps[3] == 117 && cps[4] == 109)
+#define RE2_POSIX_NAME_ALPHA (n == 5 && cps[0] == 97 && cps[1] == 108 && cps[2] == 112 && cps[3] == 104 && cps[4] == 97)
+#define RE2_POSIX_NAME_ASCII (n == 5 && cps[0] == 97 && cps[1] == 115 && cps[2] == 99 && cps[3] == 105 && cps[4] == 105)
+#define RE2_POSIX_NAME_BLANK (n == 5 && cps[0] == 98 && cps[1] == 108 && cps[2] == 97 && cps[3] == 110 && cps[4] == 107)
+#define RE2_POSIX_NAME_CNTRL (n == 5 && cps[0] == 99 && cps[1] == 110 && cps[2] == 116 && cps[3] == 114 && cps[4] == 108)
+#define RE2_POSIX_NAME_DIGIT (n == 5 && cps[0] == 100 && cps[1] == 105 && cps[2] == 103 && cps[3] == 105 && cps[4] == 116)
+#define RE2_POSIX_NAME_GRAPH (n == 5 && cps[0] == 103 && cps[1] == 114 && cps[2] == 97 && cps[3] == 112 && cps[4] == 104)
+#define RE2_POSIX_NAME_LOWER (n == 5 && cps[0] == 108 && cps[1] == 111 && cps[2] == 119 && cps[3] == 101 && cps[4] == 114)
+#define RE2_POSIX_NAME_PRINT (n == 5 && cps[0] == 112 && cps[1] == 114 && cps[2] == 105 && cps[3] == 110 && cps[4] == 116)
+#define RE2_POSIX_NAME_PUNCT (n == 5 && cps[0] == 112 && cps[1] == 117 && cps[2] == 110 && cps[3] == 99 && cps[4] == 116)
+#define RE2_POSIX_NAME_SPACE (n == 5 && cps[0] == 115 && cps[1] == 112 && cps[2] == 97 && cps[3] == 99 && cps[4] == 101)
+#define RE2_POSIX_NAME_UPPER (n == 5 && cps[0] == 117 && cps[1] == 112 && cps[2] == 112 && cps[3] == 101 && cps[4] == 114)
+#define RE2_POSIX_NAME_WORD (n == 4 && cps[0] == 119 && cps[1] == 111 && cps[2] == 114 && cps[3] == 100)
+#define RE2_POSIX_NAME_XDIGIT (n == 6 && cps[0] == 120 && cps[1] == 100 && cps[2] == 105 && cps[3] == 103 && cps[4] == 105 && cps[5] == 116)
+
+/* The POSIX class a name of `n` code points names, as 1 + its re2_posix_kind_t, or 0 for an unknown name. */
+static uint32_t re2_posix_kind(_array const uint32_t *cps, size_t n)
+  _requires(n <= cps._length)
+  _ensures(return == (RE2_POSIX_NAME_ALNUM ? 1 : (RE2_POSIX_NAME_ALPHA ? 2 : (RE2_POSIX_NAME_ASCII ? 3 : (RE2_POSIX_NAME_BLANK ? 4 : (RE2_POSIX_NAME_CNTRL ? 5 : (RE2_POSIX_NAME_DIGIT ? 6 : (RE2_POSIX_NAME_GRAPH ? 7 : (RE2_POSIX_NAME_LOWER ? 8 : (RE2_POSIX_NAME_PRINT ? 9 : (RE2_POSIX_NAME_PUNCT ? 10 : (RE2_POSIX_NAME_SPACE ? 11 : (RE2_POSIX_NAME_UPPER ? 12 : (RE2_POSIX_NAME_WORD ? 13 : (RE2_POSIX_NAME_XDIGIT ? 14 : 0)))))))))))))))
+{
+  if (n < 4U || n > 6U) return 0U;
+  if (RE2_POSIX_NAME_ALNUM) return 1U;
+  if (RE2_POSIX_NAME_ALPHA) return 2U;
+  if (RE2_POSIX_NAME_ASCII) return 3U;
+  if (RE2_POSIX_NAME_BLANK) return 4U;
+  if (RE2_POSIX_NAME_CNTRL) return 5U;
+  if (RE2_POSIX_NAME_DIGIT) return 6U;
+  if (RE2_POSIX_NAME_GRAPH) return 7U;
+  if (RE2_POSIX_NAME_LOWER) return 8U;
+  if (RE2_POSIX_NAME_PRINT) return 9U;
+  if (RE2_POSIX_NAME_PUNCT) return 10U;
+  if (RE2_POSIX_NAME_SPACE) return 11U;
+  if (RE2_POSIX_NAME_UPPER) return 12U;
+  if (RE2_POSIX_NAME_WORD) return 13U;
+  if (RE2_POSIX_NAME_XDIGIT) return 14U;
+  return 0U;
+}
+
+/* The UTF-16 surrogate pair of a supplementary code point. */
+static void re2_surrogate_halves(uint32_t cp, uint16_t *out_hi, uint16_t *out_lo)
+  _requires(cp >= 65536 && cp <= 1114111)
+  _ensures(*out_hi == 55296 + (cp - 65536) / 1024 && *out_lo == 56320 + (cp - 65536) % 1024)
+{
+  uint32_t v = cp - 0x10000U;
+  *out_hi = (uint16_t)(0xD800U + v / 1024U);
+  *out_lo = (uint16_t)(0xDC00U + v % 1024U);
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>
@@ -486,89 +684,15 @@ static re2_ast_node_t *alloc_ast(re2_parser_t *p, re2_ast_kind_t kind) {
   return n;
 }
 
-static size_t posix_class_width_cps(const uint32_t *cps, size_t len, size_t start) {
-  if (len - start < 4U || cps[start] != '[' || cps[start + 1U] != ':') {
-    return 0U;
-  }
-  size_t idx = start + 2U;
-  if (idx < len && cps[idx] == '^') {
-    idx++;
-  }
-  idx = re2_posix_name_end(cps, len, idx);
-  if (len - idx < 2U || cps[idx] != ':' || cps[idx + 1U] != ']') {
-    return 0U;
-  }
-  return (idx + 2U) - start;
-}
-
 static femu_re2_err_t check_pattern_nesting_cps(const uint32_t *cps, size_t len) {
-  size_t idx = 0U;
-  uint32_t depth = 0U;
-  bool in_class = false;
-  bool class_first = false;
-  while (idx < len) {
-    uint32_t ch = cps[idx];
-    if (ch == '\\') {
-      if (in_class) class_first = false;
-      idx += 2U;
-      continue;
-    }
-    if (in_class) {
-      size_t pw = posix_class_width_cps(cps, len, idx);
-      if (pw > 0U) {
-        class_first = false;
-        idx += pw;
-        continue;
-      }
-      if (ch == ']' && !class_first) {
-        in_class = false;
-      }
-      class_first = false;
-      idx++;
-      continue;
-    }
-    if (ch == '[') {
-      in_class = true;
-      class_first = true;
-      if (idx + 1U < len && cps[idx + 1U] == '^') {
-        idx++;
-      }
-    } else if (ch == '(') {
-      depth++;
-      if (depth > FEMU_RE2_MAX_GROUP_DEPTH) {
-        return FEMU_RE2_ERR_NESTING_TOO_DEEP;
-      }
-    } else if (ch == ')' && depth > 0U) {
-      depth--;
-    }
-    idx++;
-  }
-  return FEMU_RE2_OK;
+  return re2_nesting_too_deep(cps, len, FEMU_RE2_MAX_GROUP_DEPTH) ? FEMU_RE2_ERR_NESTING_TOO_DEEP : FEMU_RE2_OK;
 }
 
 static bool parse_posix_name(const uint32_t *cps, size_t n, re2_posix_kind_t *out) {
-  char buf[16];
-  if (n == 0U || n >= sizeof(buf)) return false;
-  for (size_t i = 0U; i < n; i++) {
-    if (cps[i] == 0 || cps[i] >= 128U) return false;
-    buf[i] = (char)cps[i];
-  }
-  buf[n] = '\0';
-  if (strcmp(buf, "alnum") == 0)  { *out = RE2_POSIX_ALNUM; return true; }
-  if (strcmp(buf, "alpha") == 0)  { *out = RE2_POSIX_ALPHA; return true; }
-  if (strcmp(buf, "ascii") == 0)  { *out = RE2_POSIX_ASCII; return true; }
-  if (strcmp(buf, "blank") == 0)  { *out = RE2_POSIX_BLANK; return true; }
-  if (strcmp(buf, "cntrl") == 0)  { *out = RE2_POSIX_CNTRL; return true; }
-  if (strcmp(buf, "digit") == 0)  { *out = RE2_POSIX_DIGIT; return true; }
-  if (strcmp(buf, "graph") == 0)  { *out = RE2_POSIX_GRAPH; return true; }
-  if (strcmp(buf, "lower") == 0)  { *out = RE2_POSIX_LOWER; return true; }
-  if (strcmp(buf, "print") == 0)  { *out = RE2_POSIX_PRINT; return true; }
-  if (strcmp(buf, "punct") == 0)  { *out = RE2_POSIX_PUNCT; return true; }
-  if (strcmp(buf, "space") == 0)  { *out = RE2_POSIX_SPACE; return true; }
-  if (strcmp(buf, "upper") == 0)  { *out = RE2_POSIX_UPPER; return true; }
-  if (strcmp(buf, "word") == 0)   { *out = RE2_POSIX_WORD; return true; }
-  if (strcmp(buf, "xdigit") == 0) { *out = RE2_POSIX_XDIGIT; return true; }
-  return false;
+  uint32_t kind = re2_posix_kind(cps, n);
+  if (kind == 0U) return false;
+  *out = (re2_posix_kind_t)(kind - 1U);
+  return true;
 }
 
 static bool parse_named_unicode(const uint32_t *cps, size_t n, uint16_t *out_bit) {
@@ -2552,11 +2676,6 @@ typedef struct {
   bool mid;
 } re2_split_pos_t;
 
-static void re2_surrogate_halves(uint32_t cp, uint16_t *out_hi, uint16_t *out_lo) {
-  uint32_t v = cp - 0x10000U;
-  *out_hi = (uint16_t)(0xD800U + (v >> 10U));
-  *out_lo = (uint16_t)(0xDC00U + (v & 0x3FFU));
-}
 
 /* Reference `regex.rs` `match_end_at`: in the middle of a surrogate pair, the pattern sees the
  * high half before it and the low half after it as lone units. */
