@@ -4,6 +4,7 @@
 #include "femu_pipeline_option_names.h"
 #include "femu_pipeline_remove.h"
 #include "femu_pipeline_sort_name.h"
+#include "femu_fs_pipeline_args.h"
 
 static femu_slice_t fs_source_parent(femu_slice_t name, size_t id) {
   size_t pos = femu_pipeline_last_segment(name.ptr, id ? id - 1 : 0);
@@ -827,7 +828,7 @@ const femu_json_val_t *femu_pipeline_get(const femu_json_val_t *object, const ch
 
 static femu_slice_t fs_pipeline_echo(femu_slice_t input, uint8_t text[1027]) {
   bool cut;
-  size_t n = (size_t)fs_echo_len(input, &cut);
+  size_t n = femu_fs_echo_len(input.ptr, input.len, &cut);
   if (!cut) return input;
   memcpy(text, input.ptr, n);
   memcpy(text + n, "...", 3);
@@ -1203,13 +1204,15 @@ typedef struct fs_alias_scope {
 
 static femu_svc_err_t fs_check_function_arity(const fs_function_spec_t *spec, femu_slice_t op,
     size_t argc, bool strict, femu_arena_t *arena, femu_slice_t *message) {
-  if (!argc && fs_stage_is(op, "array_reverse")) {
+  uint32_t problem = femu_fs_arity_problem(argc, spec->low, spec->high, fs_stage_is(op, "array_reverse"),
+                                           fs_stage_is(op, "map"), fs_stage_is(op, "map_set"));
+  if (problem == 1U) {
     if (!strict) return fs_function_refusal(arena, op, false, message);
     *message = femu_slice_from_cstr("An internal error occurred.");
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   const char *error = NULL;
-  if (argc < spec->low || argc > spec->high) {
+  if (problem == 2U) {
     if (*spec->options)
       error = fs_fmt(arena, "The function '%s' does not accept %zu argument(s). Valid options are:%s",
                      spec->name, argc, spec->options);
@@ -1225,9 +1228,9 @@ static femu_svc_err_t fs_check_function_arity(const fs_function_spec_t *spec, fe
       error = fs_fail_allocation(10) ? NULL : fs_fmt(arena, "The function '%s' takes %s argument(s), but %zu %s provided.",
           spec->signature, range, argc, argc == 1 ? "was" : "were");
     }
-  } else if (fs_stage_is(op, "map") && argc % 2)
+  } else if (problem == 3U)
     error = "'map' function must have an even number of arguments";
-  else if (fs_stage_is(op, "map_set") && !(argc % 2))
+  else if (problem == 4U)
     error = "'map_set' function must have an odd number of arguments";
   else return FEMU_SVC_OK;
   if (!error) return FEMU_SVC_ERR_OOM;
@@ -1817,7 +1820,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   /* The recorded refusals have no consistency selector. gRPC keeps it outside the JSON body. */
   const femu_json_val_t *shape_root = producer && producer->input->kind != FS_READ_LATEST ? NULL : &root;
-  bool invalid_database = !producer && !fs_database_id_is_valid(db);
+  bool invalid_database = !producer && !femu_fs_database_id(db.ptr, db.len);
   if (has_options || problem || !valid_structure || root.kind != FEMU_JSON_OBJECT || root.u.object_val.count != 1U || invalid_database) {
     const femu_json_val_t *database = fs_pipeline_member(&root, "database", NULL);
     const femu_json_val_t *commit = fs_pipeline_member(&root, "autoCommitTransaction", "auto_commit_transaction");
