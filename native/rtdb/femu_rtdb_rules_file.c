@@ -73,7 +73,11 @@ static void *own_zeroed(owner_t *owner, size_t size) {
 
 /* --- Text --- */
 
-static bool is_continuation(uint8_t b) { return (b & 0xC0U) == 0x80U; }
+static bool is_continuation(uint8_t b)
+  _ensures(return == (b >= 128 && b <= 191))
+{
+  return b >= 0x80U && b <= 0xBFU;
+}
 
 /* Decodes one scalar value of `text` at `*at`, or U+FFFD for a maximal sequence that is not UTF-8 (as
  * `String::from_utf8_lossy` reads it); `*at` moves past what was read. */
@@ -115,39 +119,60 @@ static uint32_t decode_lossy(const uint8_t *text, size_t len, size_t *at) {
   return cp;
 }
 
-static size_t utf8_len(uint32_t cp) { return cp < 0x80U ? 1U : cp < 0x800U ? 2U : cp < 0x10000U ? 3U : 4U; }
+static size_t utf8_len(uint32_t cp)
+  _ensures(return == (cp < 128 ? 1 : (cp < 2048 ? 2 : (cp < 65536 ? 3 : 4))))
+{
+  return cp < 0x80U ? 1U : cp < 0x800U ? 2U : cp < 0x10000U ? 3U : 4U;
+}
 
-static size_t utf8_put(uint8_t *out, uint32_t cp) {
+/* The UTF-8 bytes of `cp` (WTF-8 for a surrogate) into `out`; their count, as utf8_len counts them. */
+static size_t utf8_put(_array uint8_t *out, uint32_t cp)
+  _requires(out._length >= (cp < 128 ? 1 : (cp < 2048 ? 2 : (cp < 65536 ? 3 : 4))) && cp <= 1114111)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == (cp < 128 ? 1 : (cp < 2048 ? 2 : (cp < 65536 ? 3 : 4))))
+  _ensures(return == 1 ==> out[0] == cp)
+  _ensures(return == 2 ==> (out[0] == 192 + cp / 64 && out[1] == 128 + cp % 64))
+  _ensures(return == 3 ==> (out[0] == 224 + cp / 4096 && out[1] == 128 + (cp / 64) % 64 && out[2] == 128 + cp % 64))
+  _ensures(return == 4 ==> (out[0] == 240 + cp / 262144 && out[1] == 128 + (cp / 4096) % 64 && out[2] == 128 + (cp / 64) % 64 && out[3] == 128 + cp % 64))
+  _ensures(_forall(size_t j, (j >= return && j < out._length) ==> out[j] == _old(out[j])))
+{
+  /* Arithmetic in place of shifts and masks: the same bytes, in a form the prover reads. */
   if (cp < 0x80U) {
     out[0] = (uint8_t)cp;
     return 1U;
   }
   if (cp < 0x800U) {
-    out[0] = (uint8_t)(0xC0U | (cp >> 6));
-    out[1] = (uint8_t)(0x80U | (cp & 0x3FU));
+    out[0] = (uint8_t)(0xC0U + cp / 64U);
+    out[1] = (uint8_t)(0x80U + cp % 64U);
     return 2U;
   }
   if (cp < 0x10000U) {
-    out[0] = (uint8_t)(0xE0U | (cp >> 12));
-    out[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+    out[0] = (uint8_t)(0xE0U + cp / 4096U);
+    out[1] = (uint8_t)(0x80U + (cp / 64U) % 64U);
+    out[2] = (uint8_t)(0x80U + cp % 64U);
     return 3U;
   }
-  out[0] = (uint8_t)(0xF0U | (cp >> 18));
-  out[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
-  out[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-  out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
+  out[0] = (uint8_t)(0xF0U + cp / 262144U);
+  out[1] = (uint8_t)(0x80U + (cp / 4096U) % 64U);
+  out[2] = (uint8_t)(0x80U + (cp / 64U) % 64U);
+  out[3] = (uint8_t)(0x80U + cp % 64U);
   return 4U;
 }
 
 /* `char::is_whitespace`: the Unicode White_Space property. */
-static bool is_whitespace(uint32_t c) {
+static bool is_whitespace(uint32_t c)
+  _ensures(return == ((c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288))
+{
   return (c >= 0x09U && c <= 0x0DU) || c == 0x20U || c == 0x85U || c == 0xA0U || c == 0x1680U ||
          (c >= 0x2000U && c <= 0x200AU) || c == 0x2028U || c == 0x2029U || c == 0x202FU || c == 0x205FU ||
          c == 0x3000U;
 }
 
-static bool is_ascii_control(uint32_t c) { return c < 0x20U || c == 0x7FU; }
+static bool is_ascii_control(uint32_t c)
+  _ensures(return == (c < 32 || c == 127))
+{
+  return c < 0x20U || c == 0x7FU;
+}
 
 /* --- Reader --- */
 
@@ -186,7 +211,12 @@ typedef struct {
   femu_rtdb_rules_error_t *error;
 } reader_t;
 
-static uint32_t clamp_u32(size_t value) { return value > UINT32_MAX ? UINT32_MAX : (uint32_t)value; }
+static uint32_t clamp_u32(size_t value)
+  _ensures(value > 4294967295 ==> return == 4294967295)
+  _ensures(value <= 4294967295 ==> return == value)
+{
+  return value > UINT32_MAX ? UINT32_MAX : (uint32_t)value;
+}
 
 static femu_rtdb_rules_error_t *new_error(owner_t *owner, size_t line, size_t column, const char *message,
                                           size_t len) {
@@ -600,7 +630,9 @@ static bool bytes_equal(const uint8_t *a, size_t a_len, const char *b) {
   return a_len == b_len && memcmp(a, b, b_len) == 0;
 }
 
-static bool index_segment_forbidden(uint8_t b) {
+static bool index_segment_forbidden(uint8_t b)
+  _ensures(return == (b == 46 || b == 36 || b == 35 || b == 91 || b == 93 || b < 32 || b == 127))
+{
   return b == '.' || b == '$' || b == '#' || b == '[' || b == ']' || b < 0x20U || b == 0x7FU;
 }
 
@@ -694,14 +726,27 @@ static bool read_index_on(reader_t *r, femu_rtdb_rules_level_t *level) {
 
 /* --- Levels --- */
 
+/* The characters a rules key may not hold: `.#$/[]` and the ASCII control characters. */
+#define FEMU_RTDB_RULES_KEY_REFUSED(c) \
+  ((c) == 46 || (c) == 35 || (c) == 36 || (c) == 47 || (c) == 91 || (c) == 93 || (c) < 32 || (c) == 127)
+
 #define INVALID_KEY "String can't contain \".\", \"#\", \"$\", \"/\", \"[\", or \"]\""
 
 /* Whether `key` may name a rules child: not empty, none of `.#$/[]`, and no ASCII control character. */
-static bool valid_key(const uint32_t *key, size_t len) {
+static bool valid_key(_array const uint32_t *key, size_t len)
+  _requires(key._length == len)
+  _ensures(return == (len > 0 && _forall(size_t j, j < len ==> !FEMU_RTDB_RULES_KEY_REFUSED(key[j]))))
+{
   if (len == 0U) return false;
-  for (size_t i = 0U; i < len; i++) {
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len == key._length)
+    _invariant(_forall(size_t j, j < i ==> !FEMU_RTDB_RULES_KEY_REFUSED(key[j])))
+    _decreases(len - i)
+  {
     uint32_t c = key[i];
     if (c == '.' || c == '#' || c == '$' || c == '/' || c == '[' || c == ']' || is_ascii_control(c)) return false;
+    i++;
   }
   return true;
 }

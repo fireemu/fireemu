@@ -1,5 +1,6 @@
 #include "femu_fs_pipeline.h"
 #include "femu_pipeline_pal.h"
+#include "femu_fs_pipeline_args.h"
 #include "femu_re2.h"
 #include "femu_rtdb_json.h"
 
@@ -169,19 +170,9 @@ static int week_start(femu_slice_t unit) {
   return 0;
 }
 
-static bool custom_gmt(femu_slice_t zone) {
-  if ((zone.len != 6 && zone.len != 9 && zone.len != 12) || memcmp(zone.ptr, "GMT", 3) ||
-      (zone.ptr[3] != '+' && zone.ptr[3] != '-')) return false;
-  for (size_t i = 4; i < zone.len; i += 3) {
-    int tens = zone.ptr[i] - '0', ones = zone.ptr[i + 1] - '0';
-    if ((i > 4 && zone.ptr[i-1] != ':') || tens < 0 || tens > 9 || ones < 0 || ones > 9 ||
-        tens * 10 + ones > (i == 4 ? 23 : 59)) return false;
-  }
-  return true;
-}
 
 static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_slice_t unit, femu_slice_t zone, Value *out) {
-  if (custom_gmt(zone)) return UNSUPPORTED;
+  if (femu_fs_gmt_offset(zone.ptr, zone.len)) return UNSUPPORTED;
   int start = week_start(unit);
   char name[256] = {0};
   if (zone.len && zone.len < sizeof(name) && !memchr(zone.ptr, 0, zone.len))

@@ -73,6 +73,137 @@ static int hex_value(uint8_t c)
   return -1;
 }
 
+/* --- Keys and integers, proved (the rest of the file uses them) --- */
+
+/* The value of decimal digits, for the contracts below. */
+_include_pulse(RtdbJsonDigits,
+  module S = FStar.Seq
+  let rec value (s: S.seq FStar.UInt8.t) (from: nat) (to: nat) : Tot int (decreases (if to > from then to - from else 0)) =
+    if to <= from || to > S.length s then 0
+    else value s from (to - 1) * 10 + (FStar.UInt8.v (S.index s (to - 1)) - 48)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_RTDB_JSON_DIGIT(c) ((c) >= 48 && (c) <= 57)
+
+/* The order of keys by their bytes, as the reference's map holds them: the first byte that differs, else the shorter
+ * first. */
+static int bytes_cmp(_array const uint8_t *a, size_t a_len, _array const uint8_t *b, size_t b_len)
+  _requires(a_len == a._length && b_len == b._length)
+  _ensures(return == -1 || return == 0 || return == 1)
+  _ensures((return == 0) == (a_len == b_len && _forall(size_t j, j < a_len ==> a[j] == b[j])))
+  _ensures((return == -1) == _exists(size_t k, k <= a_len && k <= b_len &&
+                                     _forall(size_t j, j < k ==> a[j] == b[j]) &&
+                                     ((k < a_len && k < b_len && a[k] < b[k]) || (k == a_len && k < b_len))))
+{
+  size_t shared = a_len < b_len ? a_len : b_len;
+  size_t i = 0U;
+  while (i < shared)
+    _invariant(i <= shared && shared <= a_len && shared <= b_len && (shared == a_len || shared == b_len))
+    _invariant(a_len == a._length && b_len == b._length)
+    _invariant(_forall(size_t j, j < i ==> a[j] == b[j]))
+    _decreases(shared - i)
+  {
+    if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    i = i + 1U;
+  }
+  return a_len == b_len ? 0 : (a_len < b_len ? -1 : 1);
+}
+
+/* The integer `text` (an optional `-` and digits) when it fits an i64. */
+static bool integer_value(_array const uint8_t *text, size_t len, _out int64_t *out)
+  _requires(len == text._length && len >= 1 && !(text[0] == 45 && len == 1))
+  _requires(_forall(size_t j, (j < len && !(j == 0 && text[0] == 45)) ==> FEMU_RTDB_JSON_DIGIT(text[j])))
+  _ensures(return ==> (text[0] == 45 ?
+                       (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 1 (SizeT.v $(len)) <= 9223372036854775808) :
+                       (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 0 (SizeT.v $(len)) <= 9223372036854775807)))
+  _ensures(!return ==> _exists(size_t k, k <= len &&
+                                (text[0] == 45 ?
+                                 (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 1 (SizeT.v $(k)) > 9223372036854775808) :
+                                 (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 0 (SizeT.v $(k)) > 9223372036854775807))))
+  _ensures(return ==> (text[0] == 45 ?
+                       (_Bool)_inline_pulse(Int64.v $(*out) == 0 - RtdbJsonDigits.value (reveal val_text) 1 (SizeT.v $(len))) :
+                       (_Bool)_inline_pulse(Int64.v $(*out) == RtdbJsonDigits.value (reveal val_text) 0 (SizeT.v $(len)))))
+{
+  *out = 0;
+  bool negative = text[0] == '-';
+  size_t first = negative ? 1U : 0U;
+  /* The value is gathered below zero, where the i64 range reaches one further. */
+  int64_t value = 0;
+  size_t i = first;
+  while (i < len)
+    _invariant(first <= i && i <= len && len == text._length && negative == (text[0] == 45) && first == (negative ? 1 : 0))
+    _invariant(value <= 0)
+    _invariant((_Bool)_inline_pulse(Int64.v $(value) == 0 - RtdbJsonDigits.value (reveal val_text) (SizeT.v $(first)) (SizeT.v $(i))))
+    _decreases(len - i)
+  {
+    int64_t digit = text[i] - '0';
+    if (value < INT64_MIN / 10) {
+      _assert(_exists(size_t k = i + 1, k <= len &&
+                      (text[0] == 45 ?
+                       (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 1 (SizeT.v $(k)) > 9223372036854775808) :
+                       (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 0 (SizeT.v $(k)) > 9223372036854775807))));
+      return false;
+    }
+    if (value * 10 < INT64_MIN + digit) {
+      _assert(_exists(size_t k = i + 1, k <= len &&
+                      (text[0] == 45 ?
+                       (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 1 (SizeT.v $(k)) > 9223372036854775808) :
+                       (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 0 (SizeT.v $(k)) > 9223372036854775807))));
+      return false;
+    }
+    value = value * 10 - digit;
+    i = i + 1U;
+  }
+  if (!negative && value == INT64_MIN) {
+    _assert(_exists(size_t k = len, k <= len &&
+                    (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_text) 0 (SizeT.v $(k)) > 9223372036854775807)));
+    return false;
+  }
+  *out = negative ? value : -value;
+  return true;
+}
+
+/* The index a key stands for when it is a canonical array index (`0`, or digits without a leading zero) below
+ * `limit`. */
+static bool array_index(_array const uint8_t *key, size_t key_len, uint64_t limit, uint64_t *out)
+  _requires(key_len == key._length && limit <= 1152921504606846976)
+  _ensures(return ==> (key_len >= 1 && !(key[0] == 48 && key_len > 1) &&
+                       _forall(size_t j, j < key_len ==> FEMU_RTDB_JSON_DIGIT(key[j])) &&
+                       (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_key) 0 (SizeT.v $(key_len)) < UInt64.v $(limit))))
+  _ensures((!return && key_len >= 1 && !(key[0] == 48 && key_len > 1) &&
+            _forall(size_t j, j < key_len ==> FEMU_RTDB_JSON_DIGIT(key[j]))) ==>
+           _exists(size_t k, k <= key_len &&
+                   (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_key) 0 (SizeT.v $(k)) >= UInt64.v $(limit))))
+  _ensures(return ==> (_Bool)_inline_pulse(UInt64.v $(*out) == RtdbJsonDigits.value (reveal val_key) 0 (SizeT.v $(key_len))))
+{
+  if (key_len == 0U || (key[0] == '0' && key_len > 1U)) {
+    return false;
+  }
+  uint64_t value = 0U;
+  size_t i = 0U;
+  while (i < key_len)
+    _invariant(i <= key_len && key_len == key._length && key_len >= 1 && !(key[0] == 48 && key_len > 1))
+    _invariant(_forall(size_t j, j < i ==> FEMU_RTDB_JSON_DIGIT(key[j])))
+    _invariant(i > 0 ==> value < limit)
+    _invariant((_Bool)_inline_pulse(UInt64.v $(value) == RtdbJsonDigits.value (reveal val_key) 0 (SizeT.v $(i))))
+    _decreases(key_len - i)
+  {
+    if (key[i] < '0' || key[i] > '9') {
+      return false;
+    }
+    value = value * 10U + (uint64_t)(key[i] - '0');
+    if (value >= limit) {
+      _assert((_Bool)_inline_pulse(UInt64.v $(value) == RtdbJsonDigits.value (reveal val_key) 0 (SizeT.v $(i) + 1)));
+      _assert(_exists(size_t k = i + 1, k <= key_len &&
+                      (_Bool)_inline_pulse(RtdbJsonDigits.value (reveal val_key) 0 (SizeT.v $(k)) >= UInt64.v $(limit))));
+      return false;
+    }
+    i = i + 1U;
+  }
+  *out = value;
+  return true;
+}
+
 #ifndef C2PULSE
 
 size_t femu_rtdb_java_double_layout(bool negative, const char *digits, size_t digit_count, int32_t exponent,
@@ -201,16 +332,6 @@ static const femu_rtdb_json_t JSON_FALSE = {FEMU_RTDB_JSON_BOOL, false, {false, 
 
 static bool key_is(const uint8_t *key, size_t key_len, const char *name) {
   return key_len == strlen(name) && memcmp(key, name, key_len) == 0;
-}
-
-/* The order of keys by their bytes, as the reference's map holds them. */
-static int bytes_cmp(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
-  size_t shared = a_len < b_len ? a_len : b_len;
-  int order = shared > 0U ? memcmp(a, b, shared) : 0;
-  if (order != 0) {
-    return order < 0 ? -1 : 1;
-  }
-  return a_len == b_len ? 0 : (a_len < b_len ? -1 : 1);
 }
 
 static femu_rtdb_json_t *json_new(femu_arena_t *arena, femu_rtdb_json_kind_t kind) {
@@ -575,24 +696,6 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
 
 static void skip_digits(parser_t *p) {
   p->at = femu_decimal_end(p->text, p->len, p->at);
-}
-
-/* The integer `text` (an optional `-` and digits) when it fits an i64. */
-static bool integer_value(const uint8_t *text, size_t len, int64_t *out) {
-  bool negative = text[0] == '-';
-  int64_t value = 0;
-  for (size_t i = negative ? 1U : 0U; i < len; i++) {
-    int64_t digit = text[i] - '0';
-    if (value < INT64_MIN / 10 || value * 10 < INT64_MIN + digit) {
-      return false;
-    }
-    value = value * 10 - digit;
-  }
-  if (!negative && value == INT64_MIN) {
-    return false;
-  }
-  *out = negative ? value : -value;
-  return true;
 }
 
 /* The significant digits kept of a number's text. A decimal halfway between two doubles has fewer than 800
@@ -1469,26 +1572,6 @@ bool femu_rtdb_json_render_ordered(const femu_rtdb_json_ordered_t *json, femu_rt
 }
 
 /* --- Answers from the tree --- */
-
-/* The index a key stands for when it is a canonical array index (`0`, or digits without a leading zero) below
- * `limit`. */
-static bool array_index(const uint8_t *key, size_t key_len, uint64_t limit, uint64_t *out) {
-  uint64_t value = 0U;
-  if (key_len == 0U || (key[0] == '0' && key_len > 1U)) {
-    return false;
-  }
-  for (size_t i = 0U; i < key_len; i++) {
-    if (key[i] < '0' || key[i] > '9') {
-      return false;
-    }
-    value = value * 10U + (uint64_t)(key[i] - '0');
-    if (value >= limit) {
-      return false;
-    }
-  }
-  *out = value;
-  return true;
-}
 
 /* `array_length`: the length the children render as an array with, 0 when they stay an object: every key is a
  * canonical index and the largest is below twice the number of children (the rule of the SDK's `val()`). */

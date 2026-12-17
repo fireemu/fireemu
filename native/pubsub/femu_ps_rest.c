@@ -14,6 +14,8 @@
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_pb_resource.h"
 #include "femu_ps_rest_json.h"
+#include "femu_ps_rest_scan.h"
+#include "femu_config_scan.h"
 #include "generated/femu_ps_pb_schema.h"
 #include "pal.h"
 
@@ -351,32 +353,23 @@ static bool parse_duration(rest_ctx_t *c, jval_t *v, femu_ps_duration_t *out) {
   if (raw.len == 0U || raw.ptr[raw.len - 1U] != 's') return fail_invalid(c, "duration must end in s");
   size_t n = raw.len - 1U;
   size_t dot = n;
-  for (size_t i = 0U; i < n; i++) {
-    if (raw.ptr[i] == '.') {
-      dot = i;
-      break;
-    }
+  if (!femu_config_duration_shape(raw.ptr, n, &dot)) {
+    return fail_invalid(c, "duration must be a non-negative protobuf duration");
   }
   size_t frac_len = dot < n ? n - dot - 1U : 0U;
-  bool ok = dot > 0U && frac_len <= 9U && !(dot < n && frac_len == 0U);
-  for (size_t i = 0U; i < dot && ok; i++) ok = raw.ptr[i] >= '0' && raw.ptr[i] <= '9';
-  for (size_t i = dot + 1U; i < n && ok; i++) ok = raw.ptr[i] >= '0' && raw.ptr[i] <= '9';
-  if (!ok) return fail_invalid(c, "duration must be a non-negative protobuf duration");
   /* The seconds are an `i128`; anything past `i64` seconds overflows the nanosecond count the core keeps. */
-  int64_t seconds = 0;
+  uint64_t seconds = 0U;
   for (size_t i = 0U; i < dot; i++) {
-    int64_t d = raw.ptr[i] - '0';
-    if (seconds > (INT64_MAX - d) / 10) {
+    if (!femu_ps_decimal_step(seconds, (uint8_t)(raw.ptr[i] - '0'), (uint64_t)INT64_MAX, &seconds)) {
       /* More than 39 digits overflow `i128` itself ("seconds are out of range"); fewer overflow the product. */
       return fail_invalid(c, dot > 38U ? "duration seconds are out of range" : "duration is out of range");
     }
-    seconds = seconds * 10 + d;
   }
   int32_t nanos = 0;
   for (size_t i = 0U; i < 9U; i++) {
     nanos = nanos * 10 + (i < frac_len ? raw.ptr[dot + 1U + i] - '0' : 0);
   }
-  out->seconds = seconds;
+  out->seconds = (int64_t)seconds;
   out->nanos = nanos;
   return true;
 }
@@ -547,12 +540,6 @@ static bool reply_empty(rest_ctx_t *c) {
 
 /* --- Queries and paging --- */
 
-static int hex_value(uint8_t ch) {
-  if (ch >= '0' && ch <= '9') return ch - '0';
-  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-  return -1;
-}
 
 bool femu_ps_decode_query(femu_arena_t *arena, femu_slice_t raw, femu_slice_t *out) {
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, raw.len + 1U, 1U);
@@ -561,11 +548,8 @@ bool femu_ps_decode_query(femu_arena_t *arena, femu_slice_t raw, femu_slice_t *o
   for (size_t i = 0U; i < raw.len; i++) {
     uint8_t ch = raw.ptr[i];
     if (ch == '%') {
-      if (i + 2U >= raw.len + 0U || hex_value(raw.ptr[i + 1U]) < 0 || hex_value(raw.ptr[i + 2U]) < 0) {
-        if (!(i + 2U < raw.len)) return false;
-        return false;
-      }
-      dst[o++] = (uint8_t)(hex_value(raw.ptr[i + 1U]) * 16 + hex_value(raw.ptr[i + 2U]));
+      if (!femu_ps_percent_escape_at(raw.ptr, raw.len, i)) return false;
+      dst[o++] = femu_ps_percent_byte(raw.ptr, i);
       i += 2U;
     } else {
       dst[o++] = ch == '+' ? (uint8_t)' ' : ch;
@@ -582,7 +566,7 @@ static bool decode_query(rest_ctx_t *c, femu_slice_t raw, femu_slice_t *out) {
   /* Tell a malformed escape from text that is not UTF-8. */
   for (size_t i = 0U; i < raw.len; i++) {
     if (raw.ptr[i] != '%') continue;
-    if (i + 2U >= raw.len || hex_value(raw.ptr[i + 1U]) < 0 || hex_value(raw.ptr[i + 2U]) < 0) {
+    if (!femu_ps_percent_escape_at(raw.ptr, raw.len, i)) {
       return fail_invalid(c, "invalid percent encoding in query");
     }
     i += 2U;
@@ -594,12 +578,10 @@ static bool decode_query(rest_ctx_t *c, femu_slice_t raw, femu_slice_t *out) {
 static bool next_pair(femu_slice_t query, size_t *at, femu_slice_t *key, femu_slice_t *value) {
   while (*at < query.len) {
     size_t start = *at;
-    size_t end = start;
-    while (end < query.len && query.ptr[end] != '&') end++;
+    size_t end = femu_ps_byte_end(query.ptr, query.len, start, '&');
     *at = end + 1U;
     if (end == start) continue;
-    size_t eq = start;
-    while (eq < end && query.ptr[eq] != '=') eq++;
+    size_t eq = femu_ps_byte_end(query.ptr, end, start, '=');
     *key = femu_slice_from_bytes(query.ptr + start, eq - start);
     *value = eq < end ? femu_slice_from_bytes(query.ptr + eq + 1U, end - eq - 1U) : femu_slice_from_bytes(NULL, 0U);
     return true;
@@ -608,26 +590,6 @@ static bool next_pair(femu_slice_t query, size_t *at, femu_slice_t *key, femu_sl
 }
 
 /* `str::parse::<i32>`: an optional sign and decimal digits, in range. */
-static bool parse_i32(femu_slice_t s, int32_t *out) {
-  size_t i = 0U;
-  bool negative = false;
-  if (s.len > 0U && (s.ptr[0] == '+' || s.ptr[0] == '-')) {
-    negative = s.ptr[0] == '-';
-    i = 1U;
-  }
-  if (i == s.len) return false;
-  int64_t v = 0;
-  for (; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    v = v * 10 + (s.ptr[i] - '0');
-    if (v > 2147483648LL) return false;
-  }
-  if (negative) v = -v;
-  if (v > INT32_MAX || v < INT32_MIN) return false;
-  *out = (int32_t)v;
-  return true;
-}
-
 /* `page_parameters`: the emulator skips a pair it cannot decode or a size it cannot read; strict refuses both. */
 static bool page_parameters(rest_ctx_t *c, femu_slice_t query, int32_t *size, femu_slice_t *token) {
   *size = 0;
@@ -645,7 +607,7 @@ static bool page_parameters(rest_ctx_t *c, femu_slice_t query, int32_t *size, fe
     }
     if (cstr_eq(key, "pageSize") || cstr_eq(key, "page_size")) {
       int32_t parsed;
-      if (parse_i32(value, &parsed)) {
+      if (femu_ps_parse_i32(value.ptr, value.len, &parsed)) {
         *size = parsed;
       } else if (c->strict) {
         return fail_invalid(c, "pageSize must be an integer");
@@ -1989,17 +1951,6 @@ static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu
 
 /* --- Authentication --- */
 
-static bool header_is(femu_slice_t name, const char *want) {
-  size_t n = strlen(want);
-  if (name.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t a = name.ptr[i];
-    if (a >= 'A' && a <= 'Z') a = (uint8_t)(a - 'A' + 'a');
-    if (a != (uint8_t)want[i]) return false;
-  }
-  return true;
-}
-
 /* `alternate_credential_present` without the header half: a query parameter named `access_token` or `key`. */
 static bool query_credential(femu_slice_t query) {
   femu_arena_t arena;
@@ -2008,11 +1959,9 @@ static bool query_credential(femu_slice_t query) {
   size_t at = 0U;
   while (!found && at < query.len) {
     size_t start = at;
-    size_t end = start;
-    while (end < query.len && query.ptr[end] != '&') end++;
+    size_t end = femu_ps_byte_end(query.ptr, query.len, start, '&');
     at = end + 1U;
-    size_t eq = start;
-    while (eq < end && query.ptr[eq] != '=') eq++;
+    size_t eq = femu_ps_byte_end(query.ptr, end, start, '=');
     femu_slice_t name;
     if (femu_ps_decode_query(&arena, femu_slice_from_bytes(query.ptr + start, eq - start), &name)) {
       found = cstr_eq(name, "access_token") || cstr_eq(name, "key");
@@ -2020,17 +1969,6 @@ static bool query_credential(femu_slice_t query) {
   }
   femu_arena_destroy(&arena);
   return found;
-}
-
-/* A constant-time comparison of a credential with `Bearer <token>`. */
-static bool bearer_matches(femu_slice_t value, const char *token) {
-  size_t n = strlen(token);
-  if (value.len != 7U + n) return false;
-  uint8_t diff = 0U;
-  static const char k_prefix[] = "Bearer ";
-  for (size_t i = 0U; i < 7U; i++) diff |= (uint8_t)(value.ptr[i] ^ (uint8_t)k_prefix[i]);
-  for (size_t i = 0U; i < n; i++) diff |= (uint8_t)(value.ptr[7U + i] ^ (uint8_t)token[i]);
-  return diff == 0U;
 }
 
 femu_ps_auth_t femu_ps_authenticate(const femu_ps_service_t *svc, const femu_slice_t *authorization,
@@ -2042,7 +1980,7 @@ femu_ps_auth_t femu_ps_authenticate(const femu_ps_service_t *svc, const femu_sli
   }
   const char *token = svc->local_bearer_token;
   if (token != NULL && token[0] != '\0' && !alternate && authorization_count == 1U &&
-      bearer_matches(authorization[0], token)) {
+      femu_ps_bearer_matches(authorization[0].ptr, authorization[0].len, (const uint8_t *)token, strlen(token))) {
     return FEMU_PS_AUTH_ACCEPTED;
   }
   return FEMU_PS_AUTH_INVALID;
@@ -2213,10 +2151,10 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
   size_t authorization_count = 0U;
   bool api_key = false;
   for (size_t i = 0U; i < request->header_count; i++) {
-    if (header_is(request->headers[i].name, "authorization")) {
+    if (femu_ps_lower_equals(request->headers[i].name.ptr, request->headers[i].name.len, (const uint8_t *)"authorization", 13U)) {
       if (authorization_count < 8U) authorization[authorization_count] = request->headers[i].value;
       authorization_count++;
-    } else if (header_is(request->headers[i].name, "x-goog-api-key")) {
+    } else if (femu_ps_lower_equals(request->headers[i].name.ptr, request->headers[i].name.len, (const uint8_t *)"x-goog-api-key", 14U)) {
       api_key = true;
     }
   }

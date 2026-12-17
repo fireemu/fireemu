@@ -10,6 +10,7 @@
 #include "femu_auth_blocking.h"
 #include "femu_auth_overrides.h"
 #include "femu_config.h"
+#include "femu_config_scan.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
 static inline bool femu_config_zone_input(_array const uint8_t *text, size_t len)
@@ -337,10 +338,6 @@ static bool text_choice(const femu_json_val_t *v, const char *const *choices, si
 
 #define TEXT_ARGS(...) (const char *const[]){__VA_ARGS__}, (sizeof((const char *const[]){__VA_ARGS__}) / sizeof(char *))
 
-static bool text_alpha(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
 static bool text_language(femu_slice_t tag) {
   if (!tag.len || femu_slice_eq(tag, femu_slice_from_cstr("auto"))) return true;
   size_t start = 0;
@@ -349,7 +346,7 @@ static bool text_language(femu_slice_t tag) {
       size_t n = i - start;
       if (start ? (!n || n > 8) : (n < 2 || n > 3)) return false;
       start = i + 1;
-    } else if (!text_alpha(tag.ptr[i]) && !(start && tag.ptr[i] >= '0' && tag.ptr[i] <= '9')) return false;
+    } else if (!femu_config_text_alpha(tag.ptr[i]) && !(start && tag.ptr[i] >= '0' && tag.ptr[i] <= '9')) return false;
   }
   return true;
 }
@@ -374,7 +371,7 @@ static bool text_identity(const femu_json_val_t *name, text_identity_t *out) {
       femu_firestore_validate_id(parts[5]) != FEMU_PATH_OK || parts[7].len > 128) return false;
   for (size_t i = 0; i < parts[7].len; i++) {
     uint8_t c = parts[7].ptr[i];
-    if (!text_alpha(c) && !(c >= '0' && c <= '9') && c != '-' && c != '_') return false;
+    if (!femu_config_text_alpha(c) && !(c >= '0' && c <= '9') && c != '-' && c != '_') return false;
   }
   out->scope = femu_slice_from_bytes(path.ptr, (size_t)(parts[4].ptr - path.ptr));
   out->id = parts[7];
@@ -758,16 +755,7 @@ static bool firestore_location_valid(femu_slice_t s) {
     }
     size_t step = femu_utf8_step(s.ptr, s.len, i);
     if (step == 0U) return false;
-    uint32_t cp = 0U;
-    if (step == 2U) {
-      cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(s.ptr[i + 1U] & 0x3FU);
-    } else if (step == 3U) {
-      cp = ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)(s.ptr[i + 1U] & 0x3FU) << 6) |
-           (uint32_t)(s.ptr[i + 2U] & 0x3FU);
-    } else {
-      cp = ((uint32_t)(b0 & 0x07U) << 18) | ((uint32_t)(s.ptr[i + 1U] & 0x3FU) << 12) |
-           ((uint32_t)(s.ptr[i + 2U] & 0x3FU) << 6) | (uint32_t)(s.ptr[i + 3U] & 0x3FU);
-    }
+    uint32_t cp = femu_config_utf8_value(s.ptr, i, step);
     if (!femu_firestore_location_cp_ok(cp)) return false;
     i += step;
   }
@@ -854,18 +842,10 @@ static bool read_hosting(cfg_ctx_t *c, const femu_json_val_t *root) {
   return true;
 }
 
-static bool limit_id(femu_slice_t s) {
-  for (size_t i = 0; i < s.len; i++) {
-    uint8_t b = s.ptr[i];
-    if ((b < 'A' || b > 'Z') && (b < '0' || b > '9') && b != '-') return false;
-  }
-  return s.len != 0;
-}
-
 static bool severity(cfg_ctx_t *c, const char *path, const femu_json_val_t *v, bool allow_id) {
   if (!v || v->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s must be a string", path);
   static const char *const names[] = {"notice", "warning", "critical"};
-  if (key_in(v->u.str_val, names, COUNT_OF(names)) || (allow_id && limit_id(v->u.str_val))) return true;
+  if (key_in(v->u.str_val, names, COUNT_OF(names)) || (allow_id && femu_config_limit_id(v->u.str_val.ptr, v->u.str_val.len))) return true;
   char quoted[160];
   debug_quote(v->u.str_val, quoted, sizeof(quoted));
   return cfg_fail(c, "%s has an unsupported value %s", path, quoted);
@@ -923,7 +903,7 @@ static bool read_limits(cfg_ctx_t *c, const femu_json_val_t *root) {
   for (size_t i = 0; v && i < v->u.object_val.count; i++) {
     femu_slice_t key = v->u.object_val.members[i].key;
     char path[384];
-    if (!limit_id(key)) {
+    if (!femu_config_limit_id(key.ptr, key.len)) {
       debug_quote(key, path, sizeof(path));
       return cfg_fail(c, "limits.perLimitWarningThresholds has an invalid limit id %s", path);
     }
@@ -1690,17 +1670,6 @@ static bool read_auth_api_keys(cfg_ctx_t *c, const femu_json_val_t *v) {
 
 /* The project of a service-account address (`service_account_project`, custom_token.rs 70-77):
  * `name@<project>.iam.gserviceaccount.com` or `<project>@appspot.gserviceaccount.com`. */
-static bool service_account_address(femu_slice_t address) {
-  const uint8_t *at = address.len > 0U ? (const uint8_t *)memchr(address.ptr, '@', address.len) : NULL;
-  if (at == NULL) return false;
-  size_t local = (size_t)(at - address.ptr);
-  femu_slice_t domain = femu_slice_from_bytes(at + 1U, address.len - local - 1U);
-  static const char kIam[] = ".iam.gserviceaccount.com";
-  size_t iam = sizeof(kIam) - 1U;
-  if (domain.len > iam && memcmp(domain.ptr + domain.len - iam, kIam, iam) == 0) return true;
-  return local > 0U && femu_slice_eq(domain, femu_slice_from_cstr("appspot.gserviceaccount.com"));
-}
-
 /* Preserve the diagnostic for invalid components even when the modulus is also too short. */
 static const char *auth_rsa_key_error(femu_slice_t n, femu_slice_t e) {
   /* rsa 0.9.10 limits normalized components to 4096 and 33 bits respectively. */
@@ -1756,7 +1725,7 @@ static bool read_custom_token_signers(cfg_ctx_t *c, const femu_json_val_t *v, fe
   size_t total = 0U;
   for (size_t i = 0U; i < v->u.object_val.count; i++) {
     femu_slice_t account = v->u.object_val.members[i].key;
-    if (!service_account_address(account)) {
+    if (!femu_config_service_account(account.ptr, account.len)) {
       char quoted[160];
       debug_quote(account, quoted, sizeof(quoted));
       return cfg_fail(c, "auth.customTokenSigners: %s is not a service-account address", quoted);
@@ -1790,18 +1759,6 @@ static bool read_custom_token_signers(cfg_ctx_t *c, const femu_json_val_t *v, fe
 
 
 /* `valid_issuer` (idp_signers.rs 300-305): `https://`, a non-empty host, no query, fragment or white space. */
-static bool idp_https_url(femu_slice_t s) {
-  static const char kScheme[] = "https://";
-  size_t p = sizeof(kScheme) - 1U;
-  if (s.len <= p || memcmp(s.ptr, kScheme, p) != 0 || s.ptr[p] == '/') return false;
-  for (size_t i = p; i < s.len; i++) {
-    uint8_t ch = s.ptr[i];
-    /* Rust's `char::is_whitespace` over ASCII; a non-ASCII space is let through (an issuer is compared exactly). */
-    if (ch == '?' || ch == '#' || ch == ' ' || (ch >= 0x09U && ch <= 0x0DU)) return false;
-  }
-  return true;
-}
-
 /* `valid_scopes` (idp_signers.rs 280-298): 1 to 32 scopes of 1 to 128 letters, digits and `._:/-`. */
 static bool read_idp_scopes(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_idp_issuer_t *out) {
   if (v->kind != FEMU_JSON_ARRAY || v->u.array_val.count == 0U || v->u.array_val.count > 32U) return false;
@@ -1900,7 +1857,7 @@ static bool read_idp_signers(cfg_ctx_t *c, const femu_json_val_t *v, femu_arena_
     femu_slice_t issuer = v->u.object_val.members[i].key;
     int il = (int)(issuer.len < 120U ? issuer.len : 120U);
     const char *ip = (const char *)issuer.ptr;
-    if (!idp_https_url(issuer)) {
+    if (!femu_config_https_url(issuer.ptr, issuer.len)) {
       char quoted[160];
       debug_quote(issuer, quoted, sizeof(quoted));
       return cfg_fail(c, "auth.idpSigners: %s is not an https issuer URL without a query or fragment", quoted);
@@ -1927,7 +1884,7 @@ static bool read_idp_signers(cfg_ctx_t *c, const femu_json_val_t *v, femu_arena_
     if (!auth_copy(c, issuer, &is->issuer)) return cfg_fail(c, "out of memory");
     const femu_json_val_t *endpoint = member(jwks, "authorization_endpoint");
     if (endpoint != NULL) {
-      if (endpoint->kind != FEMU_JSON_STRING || !idp_https_url(endpoint->u.str_val)) {
+      if (endpoint->kind != FEMU_JSON_STRING || !femu_config_https_url(endpoint->u.str_val.ptr, endpoint->u.str_val.len)) {
         return cfg_fail(c, "auth.idpSigners: %.*s: authorization_endpoint must be an https URL without a query or "
                            "fragment", il, ip);
       }
@@ -2171,12 +2128,7 @@ static bool read_auth_password_policy(cfg_ctx_t *c, const femu_json_val_t *polic
 }
 
 static bool valid_override_ns_id(cfg_ctx_t *c, femu_slice_t s, const char *path) {
-  if (s.len == 0U) return cfg_fail(c, "%s must be a non-empty project or tenant ID", path);
-  for (size_t i = 0U; i < s.len; i++) {
-    if (!femu_auth_override_id_byte_ok(s.ptr[i])) {
-      return cfg_fail(c, "%s must be a non-empty project or tenant ID", path);
-    }
-  }
+  if (!femu_config_override_id(s.ptr, s.len)) return cfg_fail(c, "%s must be a non-empty project or tenant ID", path);
   return true;
 }
 
@@ -2435,28 +2387,11 @@ static bool read_protobuf_duration(cfg_ctx_t *c, const femu_json_val_t *v, const
   }
   size_t body_len = s.len - 1U;
   size_t dot = body_len;
-  for (size_t i = 0U; i < body_len; i++) {
-    if (s.ptr[i] == '.') {
-      dot = i;
-      break;
-    }
+  if (!femu_config_duration_shape(s.ptr, body_len, &dot)) {
+    return cfg_fail(c, "%s must use a decimal protobuf duration such as 86400s", path);
   }
   size_t sec_len = dot;
   size_t frac_len = dot < body_len ? (body_len - dot - 1U) : 0U;
-  if ((dot < body_len && frac_len == 0U) || sec_len == 0U || frac_len > 9U) {
-    return cfg_fail(c, "%s must use a decimal protobuf duration such as 86400s", path);
-  }
-  for (size_t i = 0U; i < sec_len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') {
-      return cfg_fail(c, "%s must use a decimal protobuf duration such as 86400s", path);
-    }
-  }
-  for (size_t i = 0U; i < frac_len; i++) {
-    uint8_t ch = s.ptr[dot + 1U + i];
-    if (ch < '0' || ch > '9') {
-      return cfg_fail(c, "%s must use a decimal protobuf duration such as 86400s", path);
-    }
-  }
   __int128 secs = 0;
   const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
   for (size_t i = 0U; i < sec_len; i++) {
@@ -3578,19 +3513,6 @@ bool femu_config_parse(femu_slice_t text, bool is_toml, const char *label, femu_
   return config_parse_document(text, is_toml, label, &c, NULL, NULL);
 }
 
-static bool ends_with_toml(const char *path) {
-  size_t n = strlen(path);
-  if (n < 5U) return false;
-  const char *ext = path + n - 5U;
-  static const char k_ext[] = ".toml";
-  for (size_t i = 0U; i < 5U; i++) {
-    char ch = ext[i];
-    if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
-    if (ch != k_ext[i]) return false;
-  }
-  return true;
-}
-
 static bool config_load_document(const char *path, cfg_ctx_t *c, femu_arena_t *inspection_arena,
                                  femu_json_val_t *inspection_root) {
   if (c->cfg != NULL) {
@@ -3609,7 +3531,7 @@ static bool config_load_document(const char *path, cfg_ctx_t *c, femu_arena_t *i
   bool read_failed = ferror(fp) != 0;
   fclose(fp);
   bool ok = read_failed ? cfg_fail(c, "cannot read: I/O error")
-                        : config_parse_document(femu_slice_from_bytes((const uint8_t *)buf, n), ends_with_toml(path), path,
+                        : config_parse_document(femu_slice_from_bytes((const uint8_t *)buf, n), femu_config_ends_with_toml((const uint8_t *)path, strlen(path)), path,
                                             c, inspection_arena, inspection_root);
   free(buf);
   return ok;
@@ -3642,7 +3564,7 @@ static bool inspect_cli(const char *path, femu_config_t *out, femu_config_note_f
   femu_ps_buf_init(&detail);
   cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail, document != NULL};
   bool ok = input == NULL ? config_load_document(path, &c, arena, document)
-                          : config_parse_document(*input, ends_with_toml(path), path, &c, arena, document);
+                          : config_parse_document(*input, femu_config_ends_with_toml((const uint8_t *)path, strlen(path)), path, &c, arena, document);
   if (!ok) {
     char *label = femu_config_display_path(path);
     const char *message = detail.failed ? "out of memory" : (detail.ptr != NULL ? detail.ptr : err);

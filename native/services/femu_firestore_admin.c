@@ -6,6 +6,8 @@
 #include "femu_fs_index.h"
 #include "femu_fs_override_policy.h"
 #include "femu_fs_json_syntax.h"
+#include "femu_fs_ids.h"
+#include "femu_fs_admin_text.h"
 
 #include <inttypes.h>
 
@@ -235,16 +237,7 @@ static bool fsa_def_eq(const femu_fs_index_def_t *a, const femu_fs_index_def_t *
   return true;
 }
 
-bool femu_fs_database_id_creatable(femu_slice_t id) {
-  if (femu_slice_eq(id, femu_slice_from_cstr("(default)"))) return true;
-  if (id.len < 4U || id.len > 63U) return false;
-  if (!(id.ptr[0] >= 'a' && id.ptr[0] <= 'z') || id.ptr[id.len - 1U] == '-') return false;
-  for (size_t i = 0U; i < id.len; i++) {
-    uint8_t ch = id.ptr[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) return false;
-  }
-  return true;
-}
+bool femu_fs_database_id_creatable(femu_slice_t id) { return femu_fs_creatable_database_id(id.ptr, id.len); }
 
 /* --- Catalog life cycle --- */
 
@@ -566,10 +559,9 @@ static bool fsa_error_echo(fsa_reply_t *r, const char *code, const char *before,
 
 /* `str::trim` for the ASCII whitespace a query parameter can carry. */
 static femu_slice_t fsa_trim(femu_slice_t s) {
-  size_t a = 0U, z = s.len;
-  while (a < z && strchr(" \t\n\v\f\r", s.ptr[a]) != NULL && s.ptr[a] != '\0') a++;
-  while (z > a && strchr(" \t\n\v\f\r", s.ptr[z - 1U]) != NULL && s.ptr[z - 1U] != '\0') z--;
-  return femu_slice_from_bytes(s.ptr + a, z - a);
+  size_t start = femu_fs_trim_start(s.ptr, s.len);
+  size_t end = femu_fs_trim_end(s.ptr, start, s.len);
+  return femu_slice_from_bytes(s.ptr + start, end - start);
 }
 
 static bool fsa_errorf(fsa_reply_t *r, const char *code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -1132,18 +1124,6 @@ static fsa_view_t *fsa_view(femu_fs_admin_t *a, femu_slice_t project, femu_slice
   return out;
 }
 
-/* A collection id production accepts (`CollectionId::try_new`): 1..1500 bytes, no `/`, not `.` or `..`, not
- * `__.*__`. */
-static bool fsa_collection_id_ok(femu_slice_t id) {
-  if (id.len == 0U || id.len > 1500U) return false;
-  if (memchr(id.ptr, '/', id.len) != NULL) return false;
-  if ((id.len == 1U && id.ptr[0] == '.') || (id.len == 2U && id.ptr[0] == '.' && id.ptr[1] == '.')) return false;
-  if (id.len >= 4U && id.ptr[0] == '_' && id.ptr[1] == '_' && id.ptr[id.len - 2U] == '_' && id.ptr[id.len - 1U] == '_') {
-    return false;
-  }
-  return femu_utf8_validate(id.ptr, id.len);
-}
-
 /* The shape checks every profile applies (`check_capacity`), then `check_necessary` when asked. NULL: fine. */
 static const char *fsa_shape_refusal(const femu_fs_index_def_t *d, bool necessary) {
   if (d->field_count > FEMU_FS_INDEX_MAX_FIELDS) return "FS-LIMIT-FIELDS-PER-COMPOSITE-INDEX: maximum 100 fields";
@@ -1288,7 +1268,7 @@ static bool fsa_parse_index(femu_slice_t group, const femu_json_val_t *body, fem
       return fsa_error(r, "INTERNAL", "Out of memory") && false;
     }
   }
-  if (!fsa_collection_id_ok(group)) {
+  if (!femu_fs_collection_group_id(group.ptr, group.len, femu_utf8_validate(group.ptr, group.len))) {
     fsa_def_free(d);
     return fsa_error(r, "INVALID_ARGUMENT", "Invalid collection group id.") && false;
   }
@@ -1664,17 +1644,6 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
   return fsa_ok(&c->r, op);
 }
 
-static bool fsa_base64_ok(femu_slice_t s) {
-  if (s.len == 0U || s.len % 4U != 0U) return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t ch = s.ptr[i];
-    bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '+' || ch == '/' ||
-              ch == '=' || ch == '-' || ch == '_';
-    if (!ok) return false;
-  }
-  return true;
-}
-
 /* `IndexRegistry::drop_database` and `FieldRegistry::forget`: a database created again starts without them. */
 static void fsa_drop_indexes(femu_fs_admin_t *a, femu_slice_t project, femu_slice_t database) {
   size_t w = 0U;
@@ -1706,7 +1675,7 @@ static bool fsa_delete_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t
   fsa_db_t *d = fsa_get(c->svc, c->a, project, database);
   if (fsa_param(c, "etag", &etag)) {
     /* Production answers INTERNAL for an etag it cannot parse and ABORTED for a stale one. */
-    if (!fsa_base64_ok(etag)) return fsa_error(&c->r, "INTERNAL", "Internal error encountered.");
+    if (!femu_fs_base64_text(etag.ptr, etag.len)) return fsa_error(&c->r, "INTERNAL", "Internal error encountered.");
     if (d != NULL) return fsa_error(&c->r, "ABORTED", "There are concurrent database changes, please try again.");
   }
   if (d == NULL) return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
@@ -2384,8 +2353,7 @@ static bool fsa_collect_all_kv(femu_slice_t key, femu_slice_t val, void *ctx) {
 }
 
 static femu_slice_t fsa_export_last_seg(femu_slice_t prefix) {
-  size_t pos = prefix.len;
-  while (pos > 0U && prefix.ptr[pos - 1U] != (uint8_t)'/') pos--;
+  size_t pos = femu_fs_last_segment_start(prefix.ptr, prefix.len);
   return femu_slice_from_bytes(prefix.ptr + pos, prefix.len - pos);
 }
 
@@ -3666,7 +3634,7 @@ static bool fsa_fields(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project, 
   }
   bool wildcard = fsa_eq("*", path);
   if (project.len >= FSA_ID_MAX || database.len >= FSA_ID_MAX ||
-      (!fsa_collection_id_ok(group) && !(wildcard && !patch && fsa_eq("__default__", group))))
+      (!femu_fs_collection_group_id(group.ptr, group.len, femu_utf8_validate(group.ptr, group.len)) && !(wildcard && !patch && fsa_eq("__default__", group))))
     return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid field resource");
   fsa_fields_t f = {.project = project, .database = database, .group = group};
   if (!fsa_overlay(c->a, project, database, c->now, true, c->arena, &f.set))
@@ -4180,7 +4148,7 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
       else if (!fsa_eq("*", path) && !femu_services_config_field_path(path, arena, &canonical, reason, sizeof(reason)))
         ok = fsa_cfg_fail(err, cap, "%s", reason);
     } else if (ok) {
-      if (!fsa_collection_id_ok(group)) ok = fsa_cfg_fail(err, cap, "Invalid collection group id.");
+      if (!femu_fs_collection_group_id(group.ptr, group.len, femu_utf8_validate(group.ptr, group.len))) ok = fsa_cfg_fail(err, cap, "Invalid collection group id.");
       else if (!fsa_eq("*", path) && !femu_services_canonical_field_path(path, arena, &canonical))
         ok = fsa_cfg_fail(err, cap, "Invalid field path: %.*s", (int)(path.len > 400U ? 400U : path.len), (const char *)path.ptr);
     }
@@ -4280,7 +4248,7 @@ bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
         ok = fsa_cfg_field(f, &arena, &d, &search, err, err_cap);
       }
     }
-    if (ok && !fsa_collection_id_ok(group)) ok = fsa_cfg_fail(err, err_cap, "Invalid collection group id.");
+    if (ok && !femu_fs_collection_group_id(group.ptr, group.len, femu_utf8_validate(group.ptr, group.len))) ok = fsa_cfg_fail(err, err_cap, "Invalid collection group id.");
     if (ok && !search) {
       d.collection_group = fsa_strdup_slice(group);
       if (d.collection_group == NULL) ok = fsa_cfg_fail(err, err_cap, "%s: out of memory", path);
