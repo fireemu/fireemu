@@ -259,6 +259,29 @@ femu_wire_err_t femu_http1_parse_request_with_policy(femu_slice_t buf,
                                                      femu_http1_origin_t *origin,
                                                      femu_http1_req_t *out_req);
 
+/* Where the walk of a chunked body stopped when the last parse of a connection's input answered FEMU_WIRE_NEED_MORE.
+ * The next parse of the same input, grown at its end, takes the walk up there instead of walking every chunk again: a
+ * body of many small chunks read in small pieces would otherwise take time quadratic in its length. Start it zeroed;
+ * the parser keeps it, and every answer but FEMU_WIRE_NEED_MORE clears it. Between two parses with the same resume the
+ * caller only appends to the input, or zeroes the resume first. */
+typedef struct {
+  const uint8_t *input; /* The input's first byte then; NULL when there is nothing to take up. */
+  size_t seen;          /* The input's length then: the walk is taken up only for an input at least as long. */
+  size_t body_at;       /* Where the chunked body began in the input. */
+  size_t max_body;      /* The body limit then. */
+  size_t line;          /* Offset in the body of the chunk-size line the walk is taken up at. */
+  size_t decoded;       /* Payload bytes of the chunks before that line. */
+} femu_http1_chunk_resume_t;
+
+/* As `femu_http1_parse_request_with_policy`, taking up a chunked body's walk where `resume` (NULL: none) says. */
+femu_wire_err_t femu_http1_parse_request_resumable(femu_slice_t buf,
+                                                   size_t max_body_bytes,
+                                                   const femu_host_policy_t *host_policy,
+                                                   bool accept_chunked,
+                                                   femu_http1_origin_t *origin,
+                                                   femu_http1_chunk_resume_t *resume,
+                                                   femu_http1_req_t *out_req);
+
 /* Decode chunked framing that `femu_http1_parse_request_ex` accepted into `dst` (at least `chunked_decoded_len`
  * bytes; may be `raw.ptr` itself to decode in place). Returns the decoded length, 0 for framing that does not
  * validate. */

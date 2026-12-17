@@ -31109,6 +31109,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_fs_webchannel.inc"
 #include "test_fs_owner_reads.inc"
 #include "test_large_responses.inc"
+#include "test_base_scale.inc"
 
 /* A latest BatchGet returns a read time without reserving the next commit timestamp. */
 static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(void) {
@@ -31618,7 +31619,8 @@ void test_google_json(void);
   FEMU_TEST_SUITES_RTDB_12(X) \
   FEMU_TEST_SUITES_RTDB_12B(X) \
   FEMU_TEST_SUITES_RTDB_13(X) \
-  FEMU_TEST_SUITES_FS_JSON_SYNTAX(X)
+  FEMU_TEST_SUITES_FS_JSON_SYNTAX(X) \
+  FEMU_TEST_SUITES_BASE_SCALE(X)
 
 typedef struct {
   const char *name;

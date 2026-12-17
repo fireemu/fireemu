@@ -765,6 +765,21 @@ static bool wire_chunk_size(_array const uint8_t *line, size_t len, _out size_t 
   return true;
 }
 
+/* Where a chunked body's walk starts: the saved chunk-size line `line` when the resume was made for this same input
+ * (`same_input`: the same first byte; no longer then than now; the body at the same offset; the same limit) and that
+ * line lies within the body now, else 0, the body's start. */
+static size_t wire_chunk_resume_line(bool same_input, size_t seen, size_t len, size_t body_at_then, size_t body_at,
+                                     size_t max_then, size_t max_body, size_t line)
+  _requires(body_at <= len)
+  _ensures(return == ((same_input && seen <= len && body_at_then == body_at && max_then == max_body &&
+                       line <= len - body_at) ? line : 0))
+  _ensures(return <= len - body_at)
+{
+  if (!same_input || seen > len || body_at_then != body_at || max_then != max_body) return 0U;
+  if (line > len - body_at) return 0U;
+  return line;
+}
+
 /* The decimal digits from `start`, as FemuWireText.digits_end. */
 static inline size_t wire_digits_end(_array const uint8_t *p, size_t n, size_t start)
   _requires(start <= n && n <= p._length)
@@ -2034,11 +2049,18 @@ static bool http1_absolute_form(const uint8_t *t, size_t n, femu_slice_t *author
 /* Walk RFC 9112 section 7.1 chunked framing in `p[0..len)`: `chunk-size [;ext] CRLF data CRLF` repeated, a zero
  * chunk, optional trailer fields, and a final CRLF. Decoded bytes go to `dst` when it is not NULL (`dst` may be `p`:
  * the write position never passes the read position). The decoded size is refused past `max_body` as soon as a
- * chunk declares it, before that chunk's bytes are awaited. */
-static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_body, uint8_t *dst,
-                                    size_t *out_consumed, size_t *out_decoded) {
-  size_t pos = 0U, decoded = 0U;
+ * chunk declares it, before that chunk's bytes are awaited. The walk starts at the chunk-size line at `from`, after
+ * `from_decoded` payload bytes: 0 and 0, or a line an earlier walk of a prefix of the same bytes reached. The last
+ * chunk-size line reached, and the payload before it, go to `*out_line` and `*out_line_decoded`: on
+ * FEMU_WIRE_NEED_MORE a walk of the same bytes grown at their end may start there. */
+static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_body, uint8_t *dst, size_t from,
+                                    size_t from_decoded, size_t *out_consumed, size_t *out_decoded, size_t *out_line,
+                                    size_t *out_line_decoded) {
+  size_t pos = from, decoded = from_decoded;
+  *out_decoded = decoded;
   for (;;) {
+    *out_line = pos;
+    *out_line_decoded = decoded;
     size_t line_len = 0U;
     femu_wire_err_t le = (femu_wire_err_t)wire_crlf_line(p + pos, len - pos, FEMU_HTTP1_MAX_CHUNK_LINE_BYTES, &line_len);
     if (le != FEMU_WIRE_OK) return le;
@@ -2088,8 +2110,9 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
 
 size_t femu_http1_dechunk(femu_slice_t raw, uint8_t *dst) {
   if (raw.ptr == NULL || dst == NULL) return 0U;
-  size_t consumed = 0U, decoded = 0U;
-  if (chunked_walk(raw.ptr, raw.len, raw.len, dst, &consumed, &decoded) != FEMU_WIRE_OK) return 0U;
+  size_t consumed = 0U, decoded = 0U, line = 0U, line_decoded = 0U;
+  if (chunked_walk(raw.ptr, raw.len, raw.len, dst, 0U, 0U, &consumed, &decoded, &line, &line_decoded) != FEMU_WIRE_OK)
+    return 0U;
   return decoded;
 }
 
@@ -2113,13 +2136,14 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
                                                 const femu_host_policy_t *host_policy,
                                                 bool accept_chunked,
                                                 femu_http1_origin_t *origin,
+                                                femu_http1_chunk_resume_t *resume,
                                                 femu_http1_req_t *out_req);
 
 femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
                                          size_t max_body_bytes,
                                          bool allow_single_label_host,
                                          femu_http1_req_t *out_req) {
-  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, false, NULL, out_req);
+  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, false, NULL, NULL, out_req);
 }
 
 femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
@@ -2127,7 +2151,8 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
                                             bool allow_single_label_host,
                                             bool accept_chunked,
                                             femu_http1_req_t *out_req) {
-  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, accept_chunked, NULL, out_req);
+  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, accept_chunked, NULL, NULL,
+                                  out_req);
 }
 
 femu_wire_err_t femu_http1_parse_request_with_policy(femu_slice_t buf,
@@ -2136,7 +2161,17 @@ femu_wire_err_t femu_http1_parse_request_with_policy(femu_slice_t buf,
                                                      bool accept_chunked,
                                                      femu_http1_origin_t *origin,
                                                      femu_http1_req_t *out_req) {
-  return http1_parse_request_impl(buf, max_body_bytes, false, host_policy, accept_chunked, origin, out_req);
+  return http1_parse_request_impl(buf, max_body_bytes, false, host_policy, accept_chunked, origin, NULL, out_req);
+}
+
+femu_wire_err_t femu_http1_parse_request_resumable(femu_slice_t buf,
+                                                   size_t max_body_bytes,
+                                                   const femu_host_policy_t *host_policy,
+                                                   bool accept_chunked,
+                                                   femu_http1_origin_t *origin,
+                                                   femu_http1_chunk_resume_t *resume,
+                                                   femu_http1_req_t *out_req) {
+  return http1_parse_request_impl(buf, max_body_bytes, false, host_policy, accept_chunked, origin, resume, out_req);
 }
 
 static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
@@ -2145,7 +2180,14 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
                                                 const femu_host_policy_t *host_policy,
                                                 bool accept_chunked,
                                                 femu_http1_origin_t *origin,
+                                                femu_http1_chunk_resume_t *resume,
                                                 femu_http1_req_t *out_req) {
+  /* Any answer but FEMU_WIRE_NEED_MORE from the chunked walk leaves the resume cleared. */
+  femu_http1_chunk_resume_t saved = {NULL, 0U, 0U, 0U, 0U, 0U};
+  if (resume != NULL) {
+    saved = *resume;
+    memset(resume, 0, sizeof(*resume));
+  }
   if (out_req == NULL || (buf.len > 0U && buf.ptr == NULL)) {
     return FEMU_WIRE_ERR_INVALID_INPUT;
   }
@@ -2387,11 +2429,17 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   out_req->headers_complete = true;
   if (has_transfer_encoding) {
     size_t chunked_offset = hdr_end + 4U;
-    size_t chunked_consumed = 0U, chunked_decoded = 0U;
-    femu_wire_err_t ce = chunked_walk(buf.ptr + chunked_offset, buf.len - chunked_offset, max_body_bytes, NULL,
-                                      &chunked_consumed, &chunked_decoded);
+    size_t chunked_consumed = 0U, chunked_decoded = 0U, line = 0U, line_decoded = 0U;
+    size_t from = wire_chunk_resume_line(saved.input != NULL && saved.input == buf.ptr, saved.seen, buf.len,
+                                         saved.body_at, chunked_offset, saved.max_body, max_body_bytes, saved.line);
+    femu_wire_err_t ce = chunked_walk(buf.ptr + chunked_offset, buf.len - chunked_offset, max_body_bytes, NULL, from,
+                                      from != 0U ? saved.decoded : 0U, &chunked_consumed, &chunked_decoded, &line,
+                                      &line_decoded);
     out_req->chunked_decoded_len = chunked_decoded;
     out_req->body_chunked = true;
+    if (ce == FEMU_WIRE_NEED_MORE && resume != NULL) {
+      *resume = (femu_http1_chunk_resume_t){buf.ptr, buf.len, chunked_offset, max_body_bytes, line, line_decoded};
+    }
     if (ce != FEMU_WIRE_OK) return ce;
     out_req->body = femu_slice_from_bytes(buf.ptr + chunked_offset, chunked_consumed);
     out_req->consumed_bytes = chunked_offset + chunked_consumed;

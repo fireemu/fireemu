@@ -628,6 +628,88 @@ static void re2_surrogate_halves(uint32_t cp, uint16_t *out_hi, uint16_t *out_lo
   *out_lo = (uint16_t)(0xDC00U + v % 1024U);
 }
 
+/* The Pike VM's arithmetic. Its explicit stack holds at most `max_stack` entries: `need` more fit above `sp`. */
+static bool re2_dfs_room(uint32_t sp, uint32_t need, uint32_t max_stack)
+  _requires(sp <= max_stack)
+  _ensures(return == (need <= max_stack - sp))
+{
+  return need <= max_stack - sp;
+}
+
+/* Where the capture slots of thread `index` start in a thread list of `count` threads of `num_slots` slots each;
+ * they end within the list. A program has at most FEMU_RE2_MAX_STATES (8192) states and FEMU_RE2_MAX_CAPTURE_SLOTS
+ * (34) slots. */
+static size_t re2_caps_at(uint32_t index, uint32_t num_slots, uint32_t count)
+  _requires(index < count && count <= 8192 && num_slots <= 34)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == UInt32.v $(index) * UInt32.v $(num_slots)))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) + UInt32.v $(num_slots) <= UInt32.v $(count) * UInt32.v $(num_slots)))
+{
+  (void)count;
+  return (size_t)index * (size_t)num_slots;
+}
+
+/* Whether a thread list of `count` threads takes one more. */
+static bool re2_list_admits(uint32_t count, uint32_t num_states)
+  _ensures(return == (count < num_states))
+{
+  return count < num_states;
+}
+
+/* Whether the step at `pos` seeds a thread at the program start: the first position, and every later one while an
+ * unanchored search has found no match (an earlier start keeps priority over it). */
+static bool re2_seeds(size_t pos, size_t start_pos, bool unanchored, bool matched)
+  _ensures(return == (pos == start_pos || (unanchored && !matched)))
+{
+  return pos == start_pos || (unanchored && !matched);
+}
+
+/* Whether the run is over before a step: no thread is left and no start will be seeded. */
+static bool re2_run_over(uint32_t count, bool unanchored, bool matched)
+  _ensures(return == (count == 0 && (!unanchored || matched)))
+{
+  return count == 0U && (!unanchored || matched);
+}
+
+/* What a thread at MATCH does at `pos`: 0 nothing (a whole-text match is wanted and the text goes on), 1 the run
+ * answers it (a whole-text match at the end), 2 it is recorded and the lower-priority threads are dropped. */
+static uint32_t re2_match_action(bool require_full_end, size_t pos, size_t cp_len)
+  _ensures(return == (require_full_end ? (pos == cp_len ? 1 : 0) : 2))
+{
+  if (!require_full_end) return 2U;
+  return pos == cp_len ? 1U : 0U;
+}
+
+/* Whether the reverse filter is built: once the forward scan has passed three times the text and 64 more. */
+static bool re2_filter_due(size_t scanned, size_t len)
+  _requires(len <= 2147483647)
+  _ensures(return == (scanned / 3 > len + 64))
+{
+  return scanned / 3U > len + 64U;
+}
+
+_include_pulse(FemuRe2Width,
+  (* 1 when w is a power of two, else 0 (a nat: the C macro for the boolean type would rename it). *)
+  let rec pow2_ok (w: nat) : Tot nat (decreases w) =
+    if w = 1 then 1 else if w = 0 || w % 2 = 1 then 0 else pow2_ok (w / 2)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The largest power of two up to `dist`: the width of the aligned interval the filter builds next. */
+static size_t re2_filter_width(size_t dist)
+  _requires(dist >= 1)
+  _ensures(return <= dist && dist / 2 < return)
+  _ensures((_Bool)_inline_pulse(FemuRe2Width.pow2_ok (SizeT.v $(return)) = 1))
+{
+  size_t width = 1U;
+  while (width <= dist / 2U)
+    _invariant(width >= 1 && width <= dist)
+    _invariant((_Bool)_inline_pulse(FemuRe2Width.pow2_ok (SizeT.v $(width)) = 1))
+    _decreases(dist - width)
+  {
+    width = width * 2U;
+  }
+  return width;
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>
@@ -2017,7 +2099,7 @@ static uint32_t add_thread_eps(const femu_re2_prog_t *prog,
     const femu_re2_inst_t *inst = &prog->insts[pc];
     switch (inst->op) {
       case FEMU_RE2_OP_JMP:
-        if (sp < max_stack) {
+        if (re2_dfs_room(sp, 1U, max_stack)) {
           sc->dfs_kind[sp] = DFS_EXPLORE;
           sc->dfs_pc[sp] = inst->out;
           sp++;
@@ -2025,7 +2107,7 @@ static uint32_t add_thread_eps(const femu_re2_prog_t *prog,
         break;
       case FEMU_RE2_OP_SPLIT:
         /* Push `out1` first so `out` (higher priority) is popped and explored first */
-        if (sp + 2U <= max_stack) {
+        if (re2_dfs_room(sp, 2U, max_stack)) {
           sc->dfs_kind[sp] = DFS_EXPLORE;
           sc->dfs_pc[sp] = inst->out1;
           sp++;
@@ -2036,14 +2118,14 @@ static uint32_t add_thread_eps(const femu_re2_prog_t *prog,
         break;
       case FEMU_RE2_OP_SAVE: {
         uint32_t slot = inst->aux;
-        if (slot < num_slots && sp + 2U <= max_stack) {
+        if (slot < num_slots && re2_dfs_room(sp, 2U, max_stack)) {
           sc->dfs_kind[sp] = DFS_RESTORE_CAP;
           sc->dfs_slot[sp] = slot;
           sc->dfs_val[sp] = working_caps[slot];
           sp++;
           working_caps[slot] = (int32_t)pos;
         }
-        if (sp < max_stack) {
+        if (re2_dfs_room(sp, 1U, max_stack)) {
           sc->dfs_kind[sp] = DFS_EXPLORE;
           sc->dfs_pc[sp] = inst->out;
           sp++;
@@ -2052,7 +2134,7 @@ static uint32_t add_thread_eps(const femu_re2_prog_t *prog,
       }
       case FEMU_RE2_OP_EPS_ENTER: {
         uint32_t gpc = inst->aux;
-        if (gpc < prog->num_states && sp + 2U <= max_stack) {
+        if (gpc < prog->num_states && re2_dfs_room(sp, 2U, max_stack)) {
           sc->dfs_kind[sp] = DFS_RESTORE_EPS;
           sc->dfs_slot[sp] = gpc;
           sp++;
@@ -2064,14 +2146,14 @@ static uint32_t add_thread_eps(const femu_re2_prog_t *prog,
         break;
       }
       case FEMU_RE2_OP_EPS_GUARD:
-        if (sc->eps_blocked[pc] == 0U && sp < max_stack) {
+        if (sc->eps_blocked[pc] == 0U && re2_dfs_room(sp, 1U, max_stack)) {
           sc->dfs_kind[sp] = DFS_EXPLORE;
           sc->dfs_pc[sp] = inst->out;
           sp++;
         }
         break;
       case FEMU_RE2_OP_ASSERT:
-        if (eval_assertion(inst->aux, cps, cp_len, pos) && sp < max_stack) {
+        if (eval_assertion(inst->aux, cps, cp_len, pos) && re2_dfs_room(sp, 1U, max_stack)) {
           sc->dfs_kind[sp] = DFS_EXPLORE;
           sc->dfs_pc[sp] = inst->out;
           sp++;
@@ -2081,10 +2163,10 @@ static uint32_t add_thread_eps(const femu_re2_prog_t *prog,
       case FEMU_RE2_OP_ANY:
       case FEMU_RE2_OP_CLASS:
       case FEMU_RE2_OP_MATCH:
-        if (out_count < prog->num_states) {
+        if (re2_list_admits(out_count, prog->num_states)) {
           out_list[out_count] = pc;
           if (num_slots > 0U && out_caps != NULL) {
-            memcpy(&out_caps[(size_t)out_count * num_slots],
+            memcpy(&out_caps[re2_caps_at(out_count, num_slots, prog->num_states)],
                    working_caps,
                    (size_t)num_slots * sizeof(int32_t));
           }
@@ -2211,7 +2293,7 @@ static void filter_row(re2_filter_t *f, const femu_re2_prog_t *p, const uint32_t
 }
 
 static bool filter_prepare(re2_filter_t *f, const femu_re2_prog_t *p, const uint32_t *cps, size_t len) {
-  if (f->rows || f->scanned / 3U <= len + 64U) return true;
+  if (f->rows || !re2_filter_due(f->scanned, len)) return true;
   size_t n = p->num_states;
   f->heads = malloc(4U * n * sizeof(uint32_t));
   f->rows = malloc((RE2_LEVELS + 1U) * n);
@@ -2251,9 +2333,7 @@ static const uint8_t *filter_at(re2_filter_t *f, const femu_re2_prog_t *p,
     size_t right = f->boundary[f->depth];
     /* Decompose the distance from EOF into powers of two. Each aligned
      * interval is built at most once as requests advance. */
-    size_t width = 1U;
-    while (width <= (right - want) / 2U) width *= 2U;
-    size_t mid = right - width;
+    size_t mid = right - re2_filter_width(right - want);
     uint8_t *src = f->rows + f->depth * n;
     uint8_t *dst = src + n;
     f->boundary[++f->depth] = mid;
@@ -2293,12 +2373,12 @@ static bool run_pikevm(const femu_re2_prog_t *prog,
   for (size_t pos = start_pos; pos <= cp_len; pos++) {
     /* Earlier starts have priority. Append the fresh start to the same
      * closure so it cannot displace a surviving thread at the same PC. */
-    if (pos == start_pos || (unanchored && !matched)) {
+    if (re2_seeds(pos, start_pos, unanchored, matched)) {
       init_caps[0] = (int32_t)pos;
       ccount = add_thread_eps(prog, sc, sc->clist, ccount, sc->cur_caps, num_slots,
                               prog->start_pc, init_caps, &vis_cnt, gen, cps, cp_len, pos);
     }
-    if (ccount == 0U && (!unanchored || matched)) break;
+    if (re2_run_over(ccount, unanchored, matched)) break;
     if (filter && !filter->rows && filter->scanned < SIZE_MAX) ++filter->scanned;
     const uint8_t *viable = NULL;
     uint32_t ncount = 0U;
@@ -2309,29 +2389,21 @@ static bool run_pikevm(const femu_re2_prog_t *prog,
       uint32_t pc = sc->clist[ti];
       const femu_re2_inst_t *inst = &prog->insts[pc];
       if (inst->op == FEMU_RE2_OP_MATCH) {
-        if (require_full_end) {
-          if (pos == cp_len) {
-            best_end = pos;
-            if (num_slots > 0U && out_best_caps != NULL) {
-              memcpy(out_best_caps,
-                     &sc->cur_caps[(size_t)ti * num_slots],
-                     (size_t)num_slots * sizeof(int32_t));
-            }
-            *out_end = best_end;
-            return true;
-          }
-          continue;
-        } else {
-          matched = true;
-          best_end = pos;
-          if (num_slots > 0U && out_best_caps != NULL) {
-            memcpy(out_best_caps,
-                   &sc->cur_caps[(size_t)ti * num_slots],
-                   (size_t)num_slots * sizeof(int32_t));
-          }
-          /* Cut off all lower-priority threads at `pos`; higher-priority threads `0..ti-1` already advanced */
-          break;
+        uint32_t action = re2_match_action(require_full_end, pos, cp_len);
+        if (action == 0U) continue;
+        best_end = pos;
+        if (num_slots > 0U && out_best_caps != NULL) {
+          memcpy(out_best_caps,
+                 &sc->cur_caps[re2_caps_at(ti, num_slots, prog->num_states)],
+                 (size_t)num_slots * sizeof(int32_t));
         }
+        if (action == 1U) {
+          *out_end = best_end;
+          return true;
+        }
+        matched = true;
+        /* Cut off all lower-priority threads at `pos`; higher-priority threads `0..ti-1` already advanced */
+        break;
       }
 
       if (pos < cp_len && inst_consumes_cp(prog, inst, cps[pos])) {
@@ -2342,7 +2414,7 @@ static bool run_pikevm(const femu_re2_prog_t *prog,
         int32_t thread_caps[FEMU_RE2_MAX_CAPTURE_SLOTS];
         if (num_slots > 0U) {
           memcpy(thread_caps,
-                 &sc->cur_caps[(size_t)ti * num_slots],
+                 &sc->cur_caps[re2_caps_at(ti, num_slots, prog->num_states)],
                  (size_t)num_slots * sizeof(int32_t));
         }
         ncount = add_thread_eps(prog,

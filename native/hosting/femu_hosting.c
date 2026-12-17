@@ -331,6 +331,8 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
     expr[n++] = '^';
     if (!strncmp(pattern, "./", 2)) pattern += 2;
     bool alternatives = false;
+    /* A `[` opens a class when a `]` follows it somewhere: found once here, not searched again at each `[`. */
+    const char *last_close = strrchr(pattern, ']');
     for (const char *p = pattern; *p; p++) {
       if (n + 20 >= sizeof(expr)) return false;
       const char *part = NULL;
@@ -364,7 +366,7 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
         part = ")";
         alternatives = false;
       } else if (*p == ',' && alternatives) part = "|";
-      else if (*p == '[' && strchr(p, ']')) {
+      else if (*p == '[' && last_close != NULL && last_close > p) {
         const char *end = strchr(p, ']');
         size_t len = (size_t)(end - p) + 1;
         if (len >= sizeof(expr) - n - 2) return false;
