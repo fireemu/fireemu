@@ -51,6 +51,22 @@ class Functions(unittest.TestCase):
         self.assertEqual(functions("#if X\nint a(void) {}\n#elif Y\nint n(void) {}\n#else\nint b(void) {}\n#endif\nint c(void) {}"),
                          ["a", "c", "n", "b"])
 
+    def test_a_function_in_another_branch_than_the_conditional_around_it(self):
+        source = """#if A
+        #if B
+        int a(void) {}
+        #else
+        int b(void) {}
+        #endif
+        #elif C
+        int c(void) {}
+        #else
+        #ifdef D
+        int d(void) {}
+        #endif
+        #endif"""
+        self.assertEqual(sorted(functions(source)), ["a", "b", "c", "d"])
+
     def test_braces_that_do_not_match_stop_the_check(self):
         with self.assertRaises(SystemExit):
             functions("void a(void) { {\n}\nvoid b(void) {}")

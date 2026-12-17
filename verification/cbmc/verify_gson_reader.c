@@ -41,7 +41,7 @@ static size_t femu_gson_comment_end(const uint8_t *text, size_t len, size_t at) 
 static size_t femu_gson_line_end(const uint8_t *text, size_t len, size_t at) {
   requires_text(text, len);
   size_t end = between(at, len);
-  __CPROVER_assume(at == len || end > at); /* The first character, # or /, is no line break. */
+  __CPROVER_assume(at == len || end > at);
   return end;
 }
 static size_t femu_gson_line_start(const uint8_t *text, size_t from, size_t to) { requires_text(text, to); return between(from, to); }

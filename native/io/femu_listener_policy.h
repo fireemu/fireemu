@@ -39,10 +39,12 @@ static inline uint32_t femu_next_unconfigured_port(_array const uint16_t *ports,
   _requires(count <= ports._length && from <= 65536)
   _ensures(return >= from && return <= 65536)
   _ensures(return < 65536 ==> _forall(size_t k, k < count ==> ports[k] != return))
+  _ensures(_forall(uint32_t p, (from <= p && p < return) ==> !_forall(size_t k, k < count ==> ports[k] != p)))
 {
   uint32_t port = from;
   while (port < 65536U)
     _invariant(port >= from && port <= 65536 && count <= ports._length)
+    _invariant(_forall(uint32_t p, (from <= p && p < port) ==> !_forall(size_t k, k < count ==> ports[k] != p)))
     _decreases(65536 - port)
   {
     size_t match = femu_control_port_match(ports, count, (uint16_t)port);

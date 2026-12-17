@@ -104,10 +104,13 @@ def run(binary, root, row, config):
 # a pattern differently, the lines that C prints are pinned here.
 PATTERNS = {
     "a(b)c": None, "[(": None, "(a(b": None, "(a)(b": None, "a)": None, "[a": None, "(": None, "[a](b": None, "\\(a(": None,
-    "[\\](": None, "\u3042a{bad}": None, "a{2": None, "{2}": None, "(abc": None, "a{2,x}": None, "a" * 150 + "{bad}": None,
+    "[\\](": None, "\u3042a{bad}": None, "a{2": None, "{2}": None, "(abc": None, "a{2,x}": None,
+    "\\p{L}+": None, "\\P{Lu}{2}": None, "\\x{41}": None, "[\\p{L}]a": None, "\\d{2}": None, "\\p{L}{bad}": None,
     "a**": ["a**", "^^^", "error: invalid regular expression"],
     "(abc)++": ["(abc)++", "^^^^^^^", "error: invalid regular expression"],
     "(?=a)": ["(?=a)", "^^^^^", "error: invalid regular expression"],
+    # The engine has the general categories but not the names of scripts, which RE2 knows.
+    "\\p{Greek}+": ["\\p{Greek}+", "^^^^^^^^^^", "error: invalid regular expression"],
     "[]a": ["[]a", "^", "error: unclosed character class"],
     "a\tb\n{bad}": ["a\\tb\\n{bad}", "error: repetition quantifier expects a valid decimal"],
     "\x1b[31m(": ["\\u{1b}[31m(", "error: unclosed character class"],

@@ -23,49 +23,63 @@ EXCEPTIONS = "verification/unproved-c.tsv"
 LEGACY = "verification/unproved-c-legacy.txt"
 COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
 DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
+LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re.M)
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
 
 
-def branch(text, chosen):
-    """The text without directives, with one branch of every conditional (the last one when there are fewer): braces match."""
-    kept, open_conditionals, position = [], [], 0
-    directives = [m for m in re.finditer(r"^[ \t]*#(?:\\\n|[^\n])*", text, re.M)]
-    branches = {}  # start of a branch -> whether it is kept
-    stack = []
-    for m in directives:
-        word = DIRECTIVE.match(m[0])
-        word = word[1] if word else ""
+def conditionals(text):
+    """The directives, and for the start of every branch its place in its conditional: (conditional, index, outer branch)."""
+    directives = [(m.start(), m.end(), (DIRECTIVE.match(m[0]) or [0, ""])[1]) for m in LINE.finditer(text)]
+    places, sizes, stack = {}, {}, []
+    for start, _, word in directives:
         if word in ("if", "ifdef", "ifndef"):
-            stack.append([m.start()])
+            places[start] = (start, 0, stack[-1] if stack else None)
+            sizes[start] = 1
+            stack.append(start)
         elif word in ("elif", "else") and stack:
-            stack[-1].append(m.start())
+            group, index, outer = places[stack.pop()]
+            places[start] = (group, index + 1, outer)
+            sizes[group] += 1
+            stack.append(start)
         elif word == "endif" and stack:
-            starts = stack.pop()
-            for start in starts:
-                branches[start] = start == starts[min(chosen, len(starts) - 1)]
-    for m in directives:
-        if all(open_conditionals):
-            kept.append(text[position:m.start()])
-        position = m.end()
-        word = DIRECTIVE.match(m[0])
-        word = word[1] if word else ""
-        if word in ("if", "ifdef", "ifndef"):
-            open_conditionals.append(branches.get(m.start(), True))
-        elif word in ("elif", "else") and open_conditionals:
-            open_conditionals[-1] = branches.get(m.start(), True)
-        elif word == "endif" and open_conditionals:
-            open_conditionals.pop()
+            stack.pop()
+    return directives, places, sizes
+
+
+def branch(text, chosen, inner=None):
+    """The text without directives, with one branch of every conditional (the last one when there are fewer): braces match.
+    `inner` is the start of a branch to keep, whatever its place and those of the branches around it."""
+    directives, places, sizes = conditionals(text)
+    wanted = {}
+    while inner is not None:
+        group, index, inner = places[inner]
+        wanted[group] = index
+    kept, stack, position = [], [], 0
+    for start, end, word in directives:
+        if all(stack):
+            kept.append(text[position:start])
+        position = end
+        if word in ("if", "ifdef", "ifndef", "elif", "else") and start in places:
+            group, index, _ = places[start]
+            if group != start:
+                stack.pop()
+            stack.append(index == wanted.get(group, min(chosen, sizes[group] - 1)))
+        elif word == "endif" and stack:
+            stack.pop()
     kept.append(text[position:])
     return "\n".join(kept)
 
 
 def functions(source, path="the source"):
-    """The names of the functions that a C file defines, in order, in either branch of its conditionals."""
+    """The names of the functions that a C file defines, in order, in any branch of its conditionals."""
     text = re.sub(COMMENTS, " ", source, flags=re.S)
+    places = conditionals(text)[1]
+    views = [(chosen, None) for chosen in range(1 + max((index for _, index, _ in places.values()), default=0))]
+    views += [(index, start) for start, (_, index, outer) in places.items() if outer is not None]
     found = []
-    for chosen in range(1 + len(re.findall(r"^[ \t]*#[ \t]*(?:elif|else)\b", text, re.M))):
-        found += [name for name in definitions(branch(text, chosen), path) if name not in found]
+    for view in views:
+        found += [name for name in definitions(branch(text, *view), path) if name not in found]
     return found
 
 
