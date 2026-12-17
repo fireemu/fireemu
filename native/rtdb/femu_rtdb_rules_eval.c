@@ -20,6 +20,200 @@ bool femu_rtdb_coverage_fits(uint32_t count, uint32_t used, uint32_t bytes)
   return count < 64U && used <= 65536U && bytes <= 65536U - used;
 }
 
+/* --- Text and counters, proved (the rest of the file uses them) --- */
+
+#define FEMU_RTDB_RULES_UTF8_WIDTH(c) ((c) < 128 ? 1 : ((c) < 2048 ? 2 : ((c) < 65536 ? 3 : 4)))
+
+static size_t utf8_width(uint32_t c)
+  _ensures(return == FEMU_RTDB_RULES_UTF8_WIDTH(c))
+{
+  return c < 0x80U ? 1U : c < 0x800U ? 2U : c < 0x10000U ? 3U : 4U;
+}
+
+/* The (W)UTF-8 bytes of `c` into `out`, their count. Any value below 2^21 has its four-byte form. */
+static size_t utf8_put(_array uint8_t *out, uint32_t c)
+  _requires(out._length >= FEMU_RTDB_RULES_UTF8_WIDTH(c) && c < 2097152)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == FEMU_RTDB_RULES_UTF8_WIDTH(c))
+  _ensures(return == 1 ==> out[0] == c)
+  _ensures(return == 2 ==> (out[0] == 192 + c / 64 && out[1] == 128 + c % 64))
+  _ensures(return == 3 ==> (out[0] == 224 + c / 4096 && out[1] == 128 + (c / 64) % 64 && out[2] == 128 + c % 64))
+  _ensures(return == 4 ==> (out[0] == 240 + c / 262144 && out[1] == 128 + (c / 4096) % 64 && out[2] == 128 + (c / 64) % 64 && out[3] == 128 + c % 64))
+  _ensures(_forall(size_t j, (j >= return && j < out._length) ==> out[j] == _old(out[j])))
+{
+  /* Arithmetic in place of shifts and masks: the same bytes, in a form the prover reads. */
+  if (c < 0x80U) {
+    out[0] = (uint8_t)c;
+    return 1U;
+  }
+  if (c < 0x800U) {
+    out[0] = (uint8_t)(0xC0U + c / 64U);
+    out[1] = (uint8_t)(0x80U + c % 64U);
+    return 2U;
+  }
+  if (c < 0x10000U) {
+    out[0] = (uint8_t)(0xE0U + c / 4096U);
+    out[1] = (uint8_t)(0x80U + (c / 64U) % 64U);
+    out[2] = (uint8_t)(0x80U + c % 64U);
+    return 3U;
+  }
+  out[0] = (uint8_t)(0xF0U + c / 262144U);
+  out[1] = (uint8_t)(0x80U + (c / 4096U) % 64U);
+  out[2] = (uint8_t)(0x80U + (c / 64U) % 64U);
+  out[3] = (uint8_t)(0x80U + c % 64U);
+  return 4U;
+}
+
+/* The UTF-16 units UTF-8 bytes stand for, as a function for the contract of utf16_count: a lead byte of four bytes
+ * two, any other byte that is no continuation one. */
+_include_pulse(RtdbRulesUnits,
+  module S = FStar.Seq
+  let byte_units (b: nat) : nat = if b >= 128 && b < 192 then 0 else if b >= 240 then 2 else 1
+  let rec units (s: S.seq FStar.UInt8.t) (i acc: nat) : Tot nat (decreases (if i < S.length s then S.length s - i else 0)) =
+    if i >= S.length s then acc
+    else units s (i + 1) (acc + byte_units (FStar.UInt8.v (S.index s i)))
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The UTF-16 units a byte of UTF-8 starts: none for a continuation byte, two for the lead of four bytes. */
+static size_t utf16_units_of_byte(uint8_t b)
+  _ensures(return == ((b >= 128 && b < 192) ? 0 : (b >= 240 ? 2 : 1)))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbRulesUnits.byte_units (FStar.UInt8.v $(b))))
+{
+  if (b >= 0x80U && b < 0xC0U) return 0U;
+  return b >= 0xF0U ? 2U : 1U;
+}
+
+/* The UTF-16 length of UTF-8 text. */
+static size_t utf16_count(_array const uint8_t *s, size_t len)
+  _requires(len == s._length && len <= 1073741824) /* the charge of the call bounds it */
+  _ensures(return <= 2 * len)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbRulesUnits.units (reveal val_s) 0 0))
+{
+  size_t n = 0U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len == s._length && n <= 2 * i)
+    _invariant((_Bool)_inline_pulse(RtdbRulesUnits.units (reveal val_s) 0 0 == RtdbRulesUnits.units (reveal val_s) (SizeT.v $(i)) (SizeT.v $(n))))
+    _decreases(len - i)
+  {
+    n = n + utf16_units_of_byte(s[i]);
+    i = i + 1U;
+  }
+  return n;
+}
+
+/* Whether UTF-8 text holds a character beyond the Basic Multilingual Plane (a lead byte of four bytes). */
+static bool has_astral(_array const uint8_t *s, size_t len)
+  _requires(len == s._length)
+  _ensures(return == !_forall(size_t j, j < len ==> s[j] < 240))
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len == s._length)
+    _invariant(_forall(size_t j, j < i ==> s[j] < 240))
+    _decreases(len - i)
+  {
+    if (s[i] >= 0xF0U) return true;
+    i++;
+  }
+  return false;
+}
+
+/* The order of two strings of UTF-16 units: the first unit that differs, else the shorter first. */
+static int units_cmp(_array const uint16_t *a, size_t a_len, _array const uint16_t *b, size_t b_len)
+  _requires(a_len == a._length && b_len == b._length)
+  _ensures(return == -1 || return == 0 || return == 1)
+  _ensures((return == 0) == (a_len == b_len && _forall(size_t j, j < a_len ==> a[j] == b[j])))
+  _ensures((return == -1) == _exists(size_t k, k <= a_len && k <= b_len &&
+                                     _forall(size_t j, j < k ==> a[j] == b[j]) &&
+                                     ((k < a_len && k < b_len && a[k] < b[k]) || (k == a_len && k < b_len))))
+{
+  size_t n = a_len < b_len ? a_len : b_len;
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= a_len && n <= b_len && (n == a_len || n == b_len))
+    _invariant(a_len == a._length && b_len == b._length)
+    _invariant(_forall(size_t j, j < i ==> a[j] == b[j]))
+    _decreases(n - i)
+  {
+    if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    i++;
+  }
+  return a_len < b_len ? -1 : a_len > b_len ? 1 : 0;
+}
+
+/* Whether a key is `.priority`. */
+static bool is_priority_key(_array const uint8_t *key, size_t len)
+  _requires(len == key._length)
+  _ensures(return == (len == 9 && key[0] == 46 && key[1] == 112 && key[2] == 114 && key[3] == 105 && key[4] == 111 &&
+                      key[5] == 114 && key[6] == 105 && key[7] == 116 && key[8] == 121))
+{
+  return len == 9U && key[0] == '.' && key[1] == 'p' && key[2] == 'r' && key[3] == 'i' && key[4] == 'o' &&
+         key[5] == 'r' && key[6] == 'i' && key[7] == 't' && key[8] == 'y';
+}
+
+/* One more, short of the largest count. */
+static void increment_count(int64_t *count)
+  _ensures(*count == (_old(*count) < 9223372036854775807 ? _old(*count) + 1 : _old(*count)))
+{
+  if (*count < INT64_MAX) ++*count;
+}
+
+/* Where the keys of a location joined by `/` start and end, as functions for the contracts of key_at. */
+_include_pulse(RtdbRulesKeys,
+  module S = FStar.Seq
+  (* The first `/` from `at` on before `len`, or `at` itself once it is at `len` or past it. *)
+  let rec key_end (s: S.seq FStar.UInt8.t) (len: nat) (at: nat) : Tot nat (decreases (if at < len then len - at else 0)) =
+    if at >= len || at >= S.length s then at
+    else if FStar.UInt8.v (S.index s at) = 47 then at
+    else key_end s len (at + 1)
+  (* The start of key `k`: past `k` separators from `at`. *)
+  let rec key_start (s: S.seq FStar.UInt8.t) (len: nat) (at: nat) (k: nat) : Tot nat (decreases k) =
+    if k = 0 then at else key_start s len (key_end s len at + 1) (k - 1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The end of the key that starts at `at`: the next `/`, or the end of the text. */
+static size_t key_end(_array const uint8_t *text, size_t len, size_t at)
+  _requires(len == text._length)
+  _ensures(return >= at && (at <= len ==> return <= len))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbRulesKeys.key_end (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at))))
+{
+  size_t end = at;
+  while (end < len && text[end] != '/')
+    _invariant(at <= end && (at <= len ==> end <= len) && len == text._length)
+    _invariant((_Bool)_inline_pulse(RtdbRulesKeys.key_end (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at)) ==
+                                    RtdbRulesKeys.key_end (reveal val_text) (SizeT.v $(len)) (SizeT.v $(end))))
+    _decreases(len - end)
+  {
+    end = end + 1U;
+  }
+  return end;
+}
+
+/* The key `index` of joined keys: its start and length. */
+static void key_at(_array const uint8_t *text, size_t len, uint32_t index, _out size_t *start, _out size_t *key_len)
+  _requires(len == text._length && len + (_specint)index < 4294967295)
+  _ensures(*start <= len + (_specint)index)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(*start) == RtdbRulesKeys.key_start (reveal val_text) (SizeT.v $(len)) 0 (UInt32.v $(index))))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(*start) + SizeT.v $(*key_len) ==
+                                RtdbRulesKeys.key_end (reveal val_text) (SizeT.v $(len)) (SizeT.v $(*start))))
+{
+  size_t at = 0U;
+  uint32_t k = 0U;
+  while (k < index)
+    _invariant(k <= index && at <= len + (_specint)k && len == text._length && len + (_specint)index < 4294967295)
+    _invariant((_Bool)_inline_pulse(RtdbRulesKeys.key_start (reveal val_text) (SizeT.v $(len)) 0 (UInt32.v $(index)) ==
+                                    RtdbRulesKeys.key_start (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at)) (UInt32.v $(index) - UInt32.v $(k))))
+    _decreases(index - k)
+  {
+    at = key_end(text, len, at) + 1U;
+    k = k + 1U;
+  }
+  size_t end = key_end(text, len, at);
+  *start = at;
+  *key_len = end - at;
+}
+
 #ifndef C2PULSE
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_coverage.h"
@@ -197,30 +391,7 @@ static uint32_t utf8_next(const uint8_t *s, size_t len, size_t *at) {
   return 0xFFFDU;
 }
 
-static size_t utf8_width(uint32_t c) { return c < 0x80U ? 1U : c < 0x800U ? 2U : c < 0x10000U ? 3U : 4U; }
 
-static size_t utf8_put(uint8_t *out, uint32_t c) {
-  if (c < 0x80U) {
-    out[0] = (uint8_t)c;
-    return 1U;
-  }
-  if (c < 0x800U) {
-    out[0] = (uint8_t)(0xC0U | (c >> 6));
-    out[1] = (uint8_t)(0x80U | (c & 0x3FU));
-    return 2U;
-  }
-  if (c < 0x10000U) {
-    out[0] = (uint8_t)(0xE0U | (c >> 12));
-    out[1] = (uint8_t)(0x80U | ((c >> 6) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (c & 0x3FU));
-    return 3U;
-  }
-  out[0] = (uint8_t)(0xF0U | (c >> 18));
-  out[1] = (uint8_t)(0x80U | ((c >> 12) & 0x3FU));
-  out[2] = (uint8_t)(0x80U | ((c >> 6) & 0x3FU));
-  out[3] = (uint8_t)(0x80U | (c & 0x3FU));
-  return 4U;
-}
 
 /* The UTF-16 units of UTF-8 (or WTF-8) text, in the arena. */
 static bool units_of_utf8(eval_t *ev, const uint8_t *s, size_t len, uint16_t **out, size_t *out_len) {
@@ -239,24 +410,6 @@ static bool units_of_utf8(eval_t *ev, const uint8_t *s, size_t len, uint16_t **o
   *out = units;
   *out_len = n;
   return true;
-}
-
-/* The UTF-16 length of UTF-8 text. */
-static size_t utf16_count(const uint8_t *s, size_t len) {
-  size_t n = 0U;
-  for (size_t i = 0U; i < len; i++) {
-    uint8_t b = s[i];
-    if ((b & 0xC0U) != 0x80U) n += b >= 0xF0U ? 2U : 1U;
-  }
-  return n;
-}
-
-/* Whether UTF-8 text holds a character beyond the Basic Multilingual Plane. */
-static bool has_astral(const uint8_t *s, size_t len) {
-  for (size_t i = 0U; i < len; i++) {
-    if (s[i] >= 0xF0U) return true;
-  }
-  return false;
 }
 
 /* The units of a string value (eval.rs `units_of`); false for another value or when memory ran out. */
@@ -576,23 +729,6 @@ typedef struct {
   femu_rtdb_leaf_t leaf;      /* PRIORITY */
 } located_t;
 
-/* The key `index` of joined keys: its start and length. */
-static void key_at(const uint8_t *text, size_t len, uint32_t index, size_t *start, size_t *key_len) {
-  size_t at = 0U;
-  for (uint32_t k = 0U; k < index; k++) {
-    while (at < len && text[at] != '/') at++;
-    at++;
-  }
-  size_t end = at;
-  while (end < len && text[end] != '/') end++;
-  *start = at;
-  *key_len = end - at;
-}
-
-static bool is_priority_key(const uint8_t *key, size_t len) {
-  return len == 9U && memcmp(key, FEMU_RTDB_PRIORITY_KEY, 9U) == 0;
-}
-
 /* The node at the first `len` bytes (`depth` keys) of a location; absent past what a path can hold. */
 static bool node_at(const femu_rtdb_tree_t *tree, const uint8_t *text, size_t len, uint32_t depth,
                     femu_rtdb_node_info_t *info) {
@@ -828,14 +964,6 @@ static bool equal(const val_t *l, const val_t *r) {
     default:
       return false;
   }
-}
-
-static int units_cmp(const uint16_t *a, size_t a_len, const uint16_t *b, size_t b_len) {
-  size_t n = a_len < b_len ? a_len : b_len;
-  for (size_t i = 0U; i < n; i++) {
-    if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
-  }
-  return a_len < b_len ? -1 : a_len > b_len ? 1 : 0;
 }
 
 /* --- The text of a value added to a string --- */
@@ -1777,10 +1905,6 @@ static bool eval_arguments(eval_t *ev, const femu_rtdb_rules_expr_t *call_node, 
   *args = values;
   *count = i;
   return true;
-}
-
-static void increment_count(int64_t *count) {
-  if (*count < INT64_MAX) ++*count;
 }
 
 static bool same_result(const femu_rtdb_json_t *a, const femu_rtdb_json_t *b) {

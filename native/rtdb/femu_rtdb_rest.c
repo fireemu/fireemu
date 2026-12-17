@@ -10,6 +10,7 @@
 
 #include "femu_rtdb_root.h"
 #include "femu_rtdb_rest.h"
+#include "femu_rtdb_rest_scan.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -626,14 +627,7 @@ static const femu_rtdb_json_t k_empty_object = {.kind = FEMU_RTDB_JSON_OBJECT};
 /* --- Who a request is (access.rs) --- */
 
 static bool header_is(femu_slice_t name, const char *lower) {
-  size_t len = strlen(lower);
-  if (name.len != len) return false;
-  for (size_t i = 0U; i < len; i++) {
-    uint8_t b = name.ptr[i];
-    if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') b = (uint8_t)(b + 32U);
-    if (b != (uint8_t)lower[i]) return false;
-  }
-  return true;
+  return femu_rtdb_rest_name_is(name.ptr, name.len, (const uint8_t *)lower, strlen(lower));
 }
 
 /* The first header `lower` (compared without case). */
@@ -653,17 +647,7 @@ static bool slice_is(femu_slice_t s, const char *text) {
 }
 
 static bool slice_contains(femu_slice_t s, const char *needle, bool fold_case) {
-  size_t len = strlen(needle);
-  for (size_t at = 0U; at + len <= s.len; at++) {
-    size_t i = 0U;
-    for (; i < len; i++) {
-      uint8_t b = s.ptr[at + i];
-      if (fold_case && b >= (uint8_t)'A' && b <= (uint8_t)'Z') b = (uint8_t)(b + 32U);
-      if (b != (uint8_t)needle[i]) break;
-    }
-    if (i == len) return true;
-  }
-  return false;
+  return femu_rtdb_rest_contains(s.ptr, s.len, (const uint8_t *)needle, strlen(needle), fold_case);
 }
 
 static femu_rtdb_token_result_t rtdb_jwt_part_decode(femu_slice_t part, femu_arena_t *arena, femu_slice_t *decoded) {
@@ -674,22 +658,9 @@ static femu_rtdb_token_result_t rtdb_jwt_part_decode(femu_slice_t part, femu_are
   unsigned held = 0U;
   size_t n = 0U;
   for (size_t i = 0U; i < part.len; i++) {
-    uint8_t b = part.ptr[i];
-    uint32_t value;
-    if (b == (uint8_t)'=') continue;
-    if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') {
-      value = (uint32_t)(b - (uint8_t)'A');
-    } else if (b >= (uint8_t)'a' && b <= (uint8_t)'z') {
-      value = (uint32_t)(b - (uint8_t)'a') + 26U;
-    } else if (b >= (uint8_t)'0' && b <= (uint8_t)'9') {
-      value = (uint32_t)(b - (uint8_t)'0') + 52U;
-    } else if (b == (uint8_t)'-' || b == (uint8_t)'+') {
-      value = 62U;
-    } else if (b == (uint8_t)'_' || b == (uint8_t)'/') {
-      value = 63U;
-    } else {
-      return FEMU_RTDB_TOKEN_INVALID;
-    }
+    uint32_t value = femu_rtdb_rest_b64_value(part.ptr[i]);
+    if (value == FEMU_RTDB_REST_B64_PAD) continue;
+    if (value == FEMU_RTDB_REST_B64_INVALID) return FEMU_RTDB_TOKEN_INVALID;
     bits = (bits << 6) | value;
     held += 6U;
     if (held >= 8U) {
@@ -703,14 +674,8 @@ static femu_rtdb_token_result_t rtdb_jwt_part_decode(femu_slice_t part, femu_are
 }
 
 femu_rtdb_token_result_t femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_slice_t *claims) {
-  size_t dots = 0U, first = 0U, second = 0U;
-  for (size_t i = 0U; i < token.len; i++) {
-    if (token.ptr[i] != (uint8_t)'.') continue;
-    dots++;
-    if (dots == 1U) first = i;
-    if (dots == 2U) second = i;
-  }
-  if (dots != 2U) return FEMU_RTDB_TOKEN_INVALID;
+  size_t first = 0U, second = 0U;
+  if (femu_rtdb_rest_token_dots(token.ptr, token.len, &first, &second) != 2U) return FEMU_RTDB_TOKEN_INVALID;
   return rtdb_jwt_part_decode(femu_slice_from_bytes(token.ptr + first + 1U, second - first - 1U), arena, claims);
 }
 
@@ -805,13 +770,7 @@ static bool is_unauthorized_token(const rest_call_t *call, const femu_rtdb_param
 static bool is_opaque_auth(const rest_call_t *call, const femu_rtdb_params_t *params) {
   femu_slice_t unused, token;
   if (request_header(call->request, "authorization", &unused) || femu_rtdb_param(params, "access_token", &unused)) return false;
-  if (!femu_rtdb_param(params, "auth", &token) || token.len < 1U || token.len > 128U) return false;
-  for (size_t i = 0U; i < token.len; i++) {
-    uint8_t b = token.ptr[i];
-    bool alnum = (b >= (uint8_t)'0' && b <= (uint8_t)'9') || (b >= (uint8_t)'a' && b <= (uint8_t)'z') ||
-                 (b >= (uint8_t)'A' && b <= (uint8_t)'Z');
-    if (!alnum) return false;
-  }
+  if (!femu_rtdb_param(params, "auth", &token) || !femu_rtdb_rest_opaque_token_shape(token.ptr, token.len)) return false;
   return !slice_is(token, "null") && !slice_is(token, OWNER);
 }
 

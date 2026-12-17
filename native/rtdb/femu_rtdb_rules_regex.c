@@ -20,6 +20,7 @@
 
 #include "pal.h"
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 static uint64_t femu_rtdb_rules_regex_optional_subsets(uint32_t copies)
@@ -67,6 +68,55 @@ static bool femu_rtdb_regex_contains(uint16_t lo, uint16_t hi, uint16_t unit)
   _ensures(return == (lo <= unit && unit <= hi))
 {
   return lo <= unit && unit <= hi;
+}
+
+/* The value of the decimal digits from `from` to `to` of a pattern, as a function for the contracts below. */
+_include_pulse(RtdbRegexCount,
+  module S = FStar.Seq
+  let rec value (s: S.seq FStar.UInt16.t) (from: nat) (to: nat) : Tot int (decreases (if to > from then to - from else 0)) =
+    if to <= from || to > S.length s then 0
+    else value s from (to - 1) * 10 + (FStar.UInt16.v (S.index s (to - 1)) - 48)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_RTDB_REGEX_DIGIT(u) ((u) >= 48 && (u) <= 57)
+
+/* A count of `{}` at `at`, as Java's int: its digits and value. False when no digit is there, or when the digits
+ * read so far (to `*end`) exceed 2147483647. */
+static bool femu_rtdb_rules_regex_count(_array const uint16_t *units, size_t count, size_t at, _out uint32_t *value,
+                                        _out size_t *end)
+  _requires(at <= count && count == units._length)
+  _ensures(at <= *end && *end <= count)
+  _ensures(_forall(size_t j, (at <= j && j < *end) ==> FEMU_RTDB_REGEX_DIGIT(units[j])))
+  _ensures(return ==> (*end > at && (*end == count || !FEMU_RTDB_REGEX_DIGIT(units[*end]))))
+  _ensures(return ==> (_Bool)_inline_pulse(FStar.UInt32.v $(*value) == RtdbRegexCount.value (reveal val_units) (SizeT.v $(at)) (SizeT.v $(*end))))
+  _ensures(return ==> *value <= 2147483647)
+  _ensures((!return && at < count && FEMU_RTDB_REGEX_DIGIT(units[at])) ==>
+           (*end > at && (_Bool)_inline_pulse(RtdbRegexCount.value (reveal val_units) (SizeT.v $(at)) (SizeT.v $(*end)) > 2147483647)))
+  _ensures((at == count || !FEMU_RTDB_REGEX_DIGIT(units[at])) ==> (!return && *end == at))
+{
+  *value = 0U;
+  *end = at;
+  if (at >= count || units[at] < 48U || units[at] > 57U) return false;
+  uint64_t total = 0U;
+  size_t i = at;
+  while (i < count && units[i] >= 48U && units[i] <= 57U)
+    _invariant(at <= i && i <= count && count == units._length && total <= 2147483647)
+    _invariant(i == at ==> (at < count && FEMU_RTDB_REGEX_DIGIT(units[at])))
+    _invariant(_forall(size_t j, (at <= j && j < i) ==> FEMU_RTDB_REGEX_DIGIT(units[j])))
+    _invariant((_Bool)_inline_pulse(FStar.UInt64.v $(total) == RtdbRegexCount.value (reveal val_units) (SizeT.v $(at)) (SizeT.v $(i))))
+    _decreases(count - i)
+  {
+    uint64_t next = total * 10U + (uint64_t)(units[i] - 48U);
+    i++;
+    if (next > 0x7FFFFFFFU) {
+      *end = i;
+      return false;
+    }
+    total = next;
+  }
+  *value = (uint32_t)total;
+  *end = i;
+  return true;
 }
 
 #ifndef C2PULSE
@@ -2162,13 +2212,11 @@ static bool is_digit(const reader_t *r) { return r->at < r->count && r->units[r-
 
 /* A count of `{}`: Java's int. */
 static bool read_count(reader_t *r, uint32_t *out) {
-  if (!is_digit(r)) return fail(r->ctx, F_SYNTAX);
-  uint64_t value = 0U;
-  for (; is_digit(r); r->at++) {
-    value = value * 10U + (uint64_t)(r->units[r->at] - '0');
-    if (value > 0x7FFFFFFFU) return fail(r->ctx, F_SYNTAX);
-  }
-  *out = (uint32_t)value;
+  uint32_t value = 0U;
+  size_t end = r->at;
+  if (!femu_rtdb_rules_regex_count(r->units, r->count, r->at, &value, &end)) return fail(r->ctx, F_SYNTAX);
+  r->at = end;
+  *out = value;
   return true;
 }
 
