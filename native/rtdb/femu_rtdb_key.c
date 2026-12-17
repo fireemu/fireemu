@@ -1,4 +1,5 @@
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_key_scan.h"
 
 #include "femu_slice.h"
 
@@ -109,6 +110,49 @@ uint32_t femu_rtdb_utf16_rank(uint32_t cp)
   return cp + 1048576U;
 }
 
+/* The code point that starts at `s[at]` and its width, or 0 when the bytes there are not UTF-8. */
+static size_t decode_at(_array const uint8_t *s, size_t len, size_t at, _out uint32_t *cp)
+  _requires(s._length == len && at < len)
+  _ensures(return <= 4 && return <= len - at)
+  _ensures((return == 1) == (s[at] < 128))
+  _ensures(len - at >= 2 ==> ((return == 2) == FEMU_UTF8_IS2(s[at], s[at + 1])))
+  _ensures(len - at >= 3 ==> ((return == 3) == FEMU_UTF8_IS3(s[at], s[at + 1], s[at + 2])))
+  _ensures(len - at >= 4 ==> ((return == 4) == FEMU_UTF8_IS4(s[at], s[at + 1], s[at + 2], s[at + 3])))
+  _ensures(return == 0 ==> *cp == 0)
+  _ensures(return == 1 ==> *cp == s[at])
+  _ensures(return == 2 ==> *cp == (s[at + 0] % 32) * 64 + (s[at + 1] % 64))
+  _ensures(return == 3 ==> *cp == (s[at + 0] % 16) * 4096 + (s[at + 1] % 64) * 64 + (s[at + 2] % 64))
+  _ensures(return == 4 ==> *cp == (s[at + 0] % 8) * 262144 + (s[at + 1] % 64) * 4096 + (s[at + 2] % 64) * 64 + (s[at + 3] % 64))
+  _ensures(*cp <= 2097151)
+{
+  *cp = 0U;
+  size_t width = femu_utf8_step(s, len, at);
+  uint8_t b0 = s[at];
+  if (width == 1U) {
+    *cp = b0;
+    return width;
+  }
+  if (width == 2U) {
+    uint8_t b1 = s[at + 1U];
+    *cp = ((uint32_t)b0 % 32U) * 64U + ((uint32_t)b1 % 64U);
+    return width;
+  }
+  if (width == 3U) {
+    uint8_t b1 = s[at + 1U];
+    uint8_t b2 = s[at + 2U];
+    *cp = ((uint32_t)b0 % 16U) * 4096U + ((uint32_t)b1 % 64U) * 64U + ((uint32_t)b2 % 64U);
+    return width;
+  }
+  if (width == 4U) {
+    uint8_t b1 = s[at + 1U];
+    uint8_t b2 = s[at + 2U];
+    uint8_t b3 = s[at + 3U];
+    *cp = ((uint32_t)b0 % 8U) * 262144U + ((uint32_t)b1 % 64U) * 4096U + ((uint32_t)b2 % 64U) * 64U + ((uint32_t)b3 % 64U);
+    return width;
+  }
+  return width;
+}
+
 #ifndef C2PULSE
 
 /* --- Key API --- */
@@ -135,23 +179,6 @@ bool femu_rtdb_key_as_int(const uint8_t *key, size_t len, int32_t *out) {
   return true;
 }
 
-/* The code point that starts at `s[at]` and its width, or 0 when the bytes there are not UTF-8. */
-static size_t decode_at(const uint8_t *s, size_t len, size_t at, uint32_t *cp) {
-  size_t width = femu_utf8_step(s, len, at);
-  uint8_t b0 = s[at];
-  if (width == 1U) {
-    *cp = b0;
-  } else if (width == 2U) {
-    *cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(s[at + 1U] & 0x3FU);
-  } else if (width == 3U) {
-    *cp = ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)(s[at + 1U] & 0x3FU) << 6) | (uint32_t)(s[at + 2U] & 0x3FU);
-  } else if (width == 4U) {
-    *cp = ((uint32_t)(b0 & 0x07U) << 18) | ((uint32_t)(s[at + 1U] & 0x3FU) << 12) |
-          ((uint32_t)(s[at + 2U] & 0x3FU) << 6) | (uint32_t)(s[at + 3U] & 0x3FU);
-  }
-  return width;
-}
-
 int femu_rtdb_utf16_cmp(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
   size_t common = a_len < b_len ? a_len : b_len;
   size_t at = 0U;
@@ -163,10 +190,7 @@ int femu_rtdb_utf16_cmp(const uint8_t *a, size_t a_len, const uint8_t *b, size_t
   }
   /* Both strings share the bytes before `at`, so the character holding `at` starts at the same place in both: back up
      over continuation bytes. Equal code points precede it, so this one pair of code points decides. */
-  size_t start = at;
-  while (start > 0U && (a[start] & 0xC0U) == 0x80U && at - start < 3U) {
-    start--;
-  }
+  size_t start = rtdb_char_start(a, at);
   uint32_t ca = 0U, cb = 0U;
   if (decode_at(a, a_len, start, &ca) == 0U || decode_at(b, b_len, start, &cb) == 0U) {
     return a[at] < b[at] ? -1 : 1;

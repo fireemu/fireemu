@@ -1,3 +1,4 @@
+#include "femu_decimal_scan.h"
 #include "femu_rtdb_json.h"
 
 #include <math.h>
@@ -61,6 +62,15 @@ static inline size_t femu_rtdb_union_width(size_t width)
   _ensures(return == width / 2 + width % 2)
 {
   return width / 2U + width % 2U;
+}
+
+static int hex_value(uint8_t c)
+  _ensures(return == ((c >= 48 && c <= 57) ? c - 48 : ((c >= 97 && c <= 102) ? c - 87 : ((c >= 65 && c <= 70) ? c - 55 : -1))))
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
 }
 
 #ifndef C2PULSE
@@ -355,9 +365,7 @@ static bool peek_is(const parser_t *p, uint8_t byte) { return !at_end(p) && p->t
 static bool peek_digit(const parser_t *p) { return !at_end(p) && p->text[p->at] >= '0' && p->text[p->at] <= '9'; }
 
 static void skip_whitespace(parser_t *p) {
-  while (!at_end(p) && femu_json_is_ws(p->text[p->at])) {
-    p->at++;
-  }
+  p->at = femu_json_skip_ws(p->text, p->len, p->at);
 }
 
 static bool expect(parser_t *p, const char *literal) {
@@ -438,13 +446,6 @@ static size_t put_scalar(uint8_t *out, uint32_t cp) {
   out[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
   out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
   return 4U;
-}
-
-static int hex_value(uint8_t c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
 }
 
 static bool hex4(parser_t *p, uint32_t *out) {
@@ -573,9 +574,7 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
 }
 
 static void skip_digits(parser_t *p) {
-  while (peek_digit(p)) {
-    p->at++;
-  }
+  p->at = femu_decimal_end(p->text, p->len, p->at);
 }
 
 /* The integer `text` (an optional `-` and digits) when it fits an i64. */

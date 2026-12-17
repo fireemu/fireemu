@@ -219,13 +219,17 @@ tmc_eligible() {
   esac
 }
 
+# Proofs that tmc did not decide within its limit. CBMC decided them after that wait anyway, so they go to it at once.
+TMC_UNDECIDED=verification/cbmc/tmc-undecided.txt
+
 run_cbmc() {
   solver_flags=$1
   src=$2
   fn=$3
   extra_cpp=$4
   cbmc_args=$5
-  if [ -n "$tmc_bin" ] && tmc_eligible "$cbmc_args"; then
+  if [ -n "$tmc_bin" ] && tmc_eligible "$cbmc_args" &&
+    { [ "$checker_pref" = "tmc" ] || ! grep -qxF "$fn" "$TMC_UNDECIDED"; }; then
     tmc_uw=$(tmc_extract_unwind "$cbmc_args")
     tmc_extra=""
     case " $cbmc_args " in
@@ -256,7 +260,7 @@ run_cbmc() {
     else
       echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
     fi
-    echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
+    echo "$fn" >>"$FEMU_SCRATCH/tmc-undecided"
   fi
   if [ ! -x "$cbmc_bin" ]; then
     echo "cbmc binary not found for fallback on $fn" >&2
@@ -883,6 +887,9 @@ if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
   fi
 fi
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
+if [ -s "$FEMU_SCRATCH/tmc-undecided" ]; then
+  echo "[cbmc] tmc did not decide these; add them to $TMC_UNDECIDED to save its time limit: $(sort "$FEMU_SCRATCH/tmc-undecided" | tr '\n' ' ')" >&2
+fi
 # A selected run after an interrupted attempt leaves that attempt's other stamps unproved, so it records nothing.
 if [ -n "${FEMU_CBMC_ONLY:-}" ] && [ "$CBMC_STATE" != 0 ]; then
   echo "[cbmc] selected proofs only: the cache stays marked as interrupted" >&2

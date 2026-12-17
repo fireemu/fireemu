@@ -1,3 +1,4 @@
+#include "femu_decimal_scan.h"
 #include "femu_json_esf.h"
 
 #include <math.h>
@@ -5,11 +6,15 @@
 #include <string.h>
 
 /* Production JsonStreamParser and the official emulator profile (rest/json_syntax.rs). */
-static inline bool femu_json_esf_bare_letter(uint8_t byte) {
+static inline bool femu_json_esf_bare_letter(uint8_t byte)
+  _ensures(return == ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 || byte == 36))
+{
   return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || byte == '_' || byte == '$';
 }
 
-static inline bool femu_json_esf_digit(uint8_t byte) {
+static inline bool femu_json_esf_digit(uint8_t byte)
+  _ensures(return == (byte >= 48 && byte <= 57))
+{
   return byte >= '0' && byte <= '9';
 }
 
@@ -169,7 +174,9 @@ typedef struct fs_js_arr_node {
   femu_json_val_t val;
 } fs_js_arr_node_t;
 
-static inline bool fs_js_is_alnum(uint8_t byte) {
+static inline bool fs_js_is_alnum(uint8_t byte)
+  _ensures(return == ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 || byte == 36 || (byte >= 48 && byte <= 57)))
+{
   return femu_json_esf_bare_letter(byte) || femu_json_esf_digit(byte);
 }
 
@@ -497,28 +504,20 @@ static femu_json_esf_status_t fs_js_string(fs_js_parser_t *p, femu_slice_t *out_
 static bool fs_js_valid_rust_decimal_float(const uint8_t *text, size_t len) {
   size_t i = 0U;
   if (i < len && (text[i] == '-' || text[i] == '+')) i++;
-  size_t int_digits = 0U;
-  while (i < len && femu_json_esf_digit(text[i])) {
-    int_digits++;
-    i++;
-  }
+  size_t int_digits = femu_decimal_end(text, len, i) - i;
+  i += int_digits;
   size_t frac_digits = 0U;
   if (i < len && text[i] == '.') {
     i++;
-    while (i < len && femu_json_esf_digit(text[i])) {
-      frac_digits++;
-      i++;
-    }
+    frac_digits = femu_decimal_end(text, len, i) - i;
+    i += frac_digits;
   }
   if (int_digits + frac_digits == 0U) return false;
   if (i < len && (text[i] == 'e' || text[i] == 'E')) {
     i++;
     if (i < len && (text[i] == '+' || text[i] == '-')) i++;
-    size_t exp_digits = 0U;
-    while (i < len && femu_json_esf_digit(text[i])) {
-      exp_digits++;
-      i++;
-    }
+    size_t exp_digits = femu_decimal_end(text, len, i) - i;
+    i += exp_digits;
     if (exp_digits == 0U) return false;
   }
   return i == len;

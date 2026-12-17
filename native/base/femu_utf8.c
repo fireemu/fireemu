@@ -92,47 +92,149 @@ bool femu_is_dunder_reserved(_array const uint8_t *seg, size_t len)
          seg[len - 2U] == 95U && seg[len - 1U] == 95U;
 }
 
-#ifndef C2PULSE
+/* A C0 control character or DEL. */
+static inline bool femu_utf8_control_byte(uint8_t c)
+  _ensures(return == (c < 32 || c == 127))
+{
+  return c < 32U || c == 127U;
+}
 
-static bool has_unicode_control(const uint8_t *p, size_t len) {
+/* U+0080..U+009F are the bytes C2 80..C2 9F, and C2 never continues another character. */
+static inline bool femu_utf8_c1_pair(uint8_t lead, uint8_t next)
+  _ensures(return == (lead == 194 && next >= 128 && next <= 159))
+{
+  return lead == 194U && next >= 128U && next <= 159U;
+}
+
+static inline bool femu_utf8_has_control(_array const uint8_t *text, size_t size)
+  _requires(size <= text._length)
+  _ensures(!return ==> _forall(size_t j, j < size ==> (text[j] >= 32 && text[j] != 127)))
+  _ensures(!return ==> _forall(size_t j, (0 < j && j < size) ==> !(text[j - 1] == 194 && text[j] >= 128 && text[j] <= 159)))
+  _ensures((_forall(size_t j, j < size ==> (text[j] >= 32 && text[j] != 127)) &&
+            _forall(size_t j, (0 < j && j < size) ==> !(text[j - 1] == 194 && text[j] >= 128 && text[j] <= 159))) ==> !return)
+{
+  uint8_t before = 0U;
   size_t at = 0U;
-  while (at < len) {
-    uint8_t b0 = p[at];
-    if (b0 <= 0x1FU || b0 == 0x7FU) {
-      return true;
-    }
-    /* C1 control characters U+0080..U+009F encode as 0xC2 0x80..0x9F in UTF-8 */
-    if (b0 == 0xC2U && len - at >= 2U && p[at + 1U] >= 0x80U && p[at + 1U] <= 0x9FU) {
-      return true;
-    }
-    size_t step = femu_utf8_step(p, len, at);
-    at += step == 0U ? 1U : step;
+  while (at < size)
+    _invariant(at <= size && size <= text._length)
+    _invariant(at == 0 ? before == 0 : before == text[at - 1])
+    _invariant(_forall(size_t j, j < at ==> (text[j] >= 32 && text[j] != 127)))
+    _invariant(_forall(size_t j, (0 < j && j < at) ==> !(text[j - 1] == 194 && text[j] >= 128 && text[j] <= 159)))
+    _decreases(size - at)
+  {
+    uint8_t c = text[at];
+    if (femu_utf8_control_byte(c) || femu_utf8_c1_pair(before, c)) return true;
+    before = c;
+    at = at + 1U;
   }
   return false;
 }
+
+static inline bool femu_utf8_has_byte(_array const uint8_t *text, size_t size, uint8_t wanted)
+  _requires(size <= text._length)
+  _ensures(!return ==> _forall(size_t j, j < size ==> text[j] != wanted))
+  _ensures(_forall(size_t j, j < size ==> text[j] != wanted) ==> !return)
+{
+  size_t at = 0U;
+  while (at < size)
+    _invariant(at <= size && size <= text._length)
+    _invariant(_forall(size_t j, j < at ==> text[j] != wanted))
+    _decreases(size - at)
+  {
+    if (text[at] == wanted) return true;
+    at = at + 1U;
+  }
+  return false;
+}
+
+#define FEMU_KEBAB(c) ((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45)
+
+static inline bool femu_kebab_byte(uint8_t c)
+  _ensures(return == FEMU_KEBAB(c))
+{
+  return (c >= 97U && c <= 122U) || (c >= 48U && c <= 57U) || c == 45U;
+}
+
+/* A project or database id: lower case letters, digits and hyphens, with no hyphen at either end. */
+static inline bool femu_kebab_id(_array const uint8_t *text, size_t size)
+  _requires(size <= text._length)
+  _ensures(return ==> (size > 0 && text[0] != 45 && text[size - 1] != 45))
+  _ensures(return ==> _forall(size_t j, j < size ==> FEMU_KEBAB(text[j])))
+  _ensures((size > 0 && text[0] != 45 && text[size - 1] != 45 && _forall(size_t j, j < size ==> FEMU_KEBAB(text[j]))) ==> return)
+{
+  if (size == 0U || text[0] == 45U || text[size - 1U] == 45U) return false;
+  size_t at = 0U;
+  while (at < size)
+    _invariant(at <= size && size <= text._length)
+    _invariant(_forall(size_t j, j < at ==> FEMU_KEBAB(text[j])))
+    _decreases(size - at)
+  {
+    if (!femu_kebab_byte(text[at])) return false;
+    at = at + 1U;
+  }
+  return true;
+}
+
+/* `needle` is at `at`. */
+static inline bool femu_bytes_at(_array const uint8_t *text, size_t at, _array const uint8_t *needle, size_t len)
+  _requires(len <= needle._length && at <= text._length && len <= text._length - at)
+  _ensures(return ==> _forall(size_t j, j < len ==> text[at + j] == needle[j]))
+  _ensures(_forall(size_t j, j < len ==> text[at + j] == needle[j]) ==> return)
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= needle._length && at <= text._length && len <= text._length - at)
+    _invariant(_forall(size_t j, j < i ==> text[at + j] == needle[j]))
+    _decreases(len - i)
+  {
+    if (text[at + i] != needle[i]) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+/* The first place of `needle`, or `size`. */
+static inline size_t femu_bytes_find(_array const uint8_t *text, size_t size, _array const uint8_t *needle, size_t len)
+  _requires(size <= text._length && len <= needle._length && len > 0)
+  _ensures(return <= size)
+  _ensures(return < size ==> len <= size - return)
+  _ensures(return < size ==> _forall(size_t j, j < len ==> text[return + j] == needle[j]))
+  _ensures(_forall(size_t p, (p < return && len <= size - p) ==> !_forall(size_t j, j < len ==> text[p + j] == needle[j])))
+{
+  size_t at = 0U;
+  while (at < size && len <= size - at)
+    _invariant(at <= size && size <= text._length && len <= needle._length && len > 0)
+    _invariant(_forall(size_t p, (p < at && len <= size - p) ==> !_forall(size_t j, j < len ==> text[p + j] == needle[j])))
+    _decreases(size - at)
+  {
+    if (femu_bytes_at(text, at, needle, len)) return at;
+    at = at + 1U;
+  }
+  return size;
+}
+
+/* One segment more. Past the deepest path only odd or even is kept, so the count never wraps. */
+static inline uint32_t femu_path_segments_next(uint32_t count)
+  _requires(count <= 2 * FEMU_MAX_SUBCOLLECTION_DEPTH + 3)
+  _ensures(return <= 2 * FEMU_MAX_SUBCOLLECTION_DEPTH + 3)
+  _ensures(return % 2 != count % 2)
+  _ensures(count < 2 * FEMU_MAX_SUBCOLLECTION_DEPTH + 2 ==> return == count + 1)
+  _ensures(count >= 2 * FEMU_MAX_SUBCOLLECTION_DEPTH + 2 ==> return >= 2 * FEMU_MAX_SUBCOLLECTION_DEPTH + 2)
+{
+  return count < 2 * FEMU_MAX_SUBCOLLECTION_DEPTH + 3U ? count + 1U : 2 * FEMU_MAX_SUBCOLLECTION_DEPTH + 2U;
+}
+
+#ifndef C2PULSE
 
 bool femu_utf8_has_control_char(femu_slice_t s) {
   if (s.len == 0U || s.ptr == NULL) {
     return false;
   }
-  return has_unicode_control(s.ptr, s.len);
+  return femu_utf8_has_control(s.ptr, s.len);
 }
 
 static bool is_valid_kebab_ascii_id(femu_slice_t s) {
-  if (s.ptr == NULL || s.len == 0U || s.len > FEMU_MAX_PROJECT_DB_ID_BYTES) {
-    return false;
-  }
-  if (s.ptr[0U] == '-' || s.ptr[s.len - 1U] == '-') {
-    return false;
-  }
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t c = s.ptr[i];
-    bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
-    if (!ok) {
-      return false;
-    }
-  }
-  return true;
+  return s.ptr != NULL && s.len <= FEMU_MAX_PROJECT_DB_ID_BYTES && femu_kebab_id(s.ptr, s.len);
 }
 
 static bool is_valid_database_id(femu_slice_t s) {
@@ -150,12 +252,10 @@ femu_path_err_t femu_firestore_validate_id(femu_slice_t seg) {
   if (!femu_utf8_validate(seg.ptr, seg.len)) {
     return FEMU_PATH_ERR_INVALID_UTF8;
   }
-  for (size_t i = 0U; i < seg.len; i++) {
-    if (seg.ptr[i] == '/') {
-      return FEMU_PATH_ERR_SLASH_IN_ID;
-    }
+  if (femu_utf8_has_byte(seg.ptr, seg.len, '/')) {
+    return FEMU_PATH_ERR_SLASH_IN_ID;
   }
-  if (has_unicode_control(seg.ptr, seg.len)) {
+  if (femu_utf8_has_control(seg.ptr, seg.len)) {
     return FEMU_PATH_ERR_CONTROL_CHAR;
   }
   if (seg.len > FEMU_MAX_ID_UTF8_BYTES) {
@@ -178,7 +278,7 @@ femu_path_err_t femu_firestore_validate_field_name(femu_slice_t name, bool allow
   if (!femu_utf8_validate(name.ptr, name.len)) {
     return FEMU_PATH_ERR_INVALID_UTF8;
   }
-  if (has_unicode_control(name.ptr, name.len)) {
+  if (femu_utf8_has_control(name.ptr, name.len)) {
     return FEMU_PATH_ERR_CONTROL_CHAR;
   }
   if (name.len > FEMU_MAX_FIELD_NAME_BYTES) {
@@ -195,18 +295,9 @@ femu_path_err_t femu_firestore_validate_field_name(femu_slice_t name, bool allow
 }
 
 static bool find_subslice(femu_slice_t hay, const char *needle, size_t needle_len, size_t *out_pos) {
-  if (hay.len < needle_len || needle_len == 0U) {
-    return false;
-  }
-  const uint8_t first = (uint8_t)needle[0U];
-  const size_t limit = hay.len - needle_len;
-  for (size_t pos = 0U; pos <= limit; pos++) {
-    if (hay.ptr[pos] == first && memcmp(hay.ptr + pos, needle, needle_len) == 0) {
-      *out_pos = pos;
-      return true;
-    }
-  }
-  return false;
+  if (needle_len == 0U) return false;
+  *out_pos = femu_bytes_find(hay.ptr, hay.len, (const uint8_t *)needle, needle_len);
+  return *out_pos < hay.len;
 }
 
 femu_path_err_t femu_firestore_parse_document_path(femu_slice_t resource_name,
@@ -268,13 +359,7 @@ femu_path_err_t femu_firestore_parse_document_path(femu_slice_t resource_name,
       if (err != FEMU_PATH_OK) {
         return err;
       }
-      if (seg_count < FEMU_MAX_SUBCOLLECTION_DEPTH * 2U + 2U) {
-        seg_count += 1U;
-      } else {
-        seg_count = (seg_count == FEMU_MAX_SUBCOLLECTION_DEPTH * 2U + 2U)
-                        ? (FEMU_MAX_SUBCOLLECTION_DEPTH * 2U + 3U)
-                        : (FEMU_MAX_SUBCOLLECTION_DEPTH * 2U + 2U);
-      }
+      seg_count = femu_path_segments_next(seg_count);
       seg_start = i + 1U;
     }
   }

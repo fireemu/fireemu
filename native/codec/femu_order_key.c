@@ -34,6 +34,36 @@ void femu_write_be16(_array uint8_t *out, size_t cap, size_t off, uint16_t val)
   out[off + 1U] = (uint8_t)(val);
 }
 
+static femu_codec_err_t map_wire_status(uint8_t st)
+  _ensures(return == (st == 1 ? FEMU_CODEC_ERR_WIRE_EOF : (st == 2 ? FEMU_CODEC_ERR_WIRE_OVERFLOW :
+                      (st == 3 ? FEMU_CODEC_ERR_BAD_WIRE_TYPE : FEMU_CODEC_ERR_ZERO_FIELD_NO))))
+{
+  if (st == 1U) return FEMU_CODEC_ERR_WIRE_EOF;
+  if (st == 2U) return FEMU_CODEC_ERR_WIRE_OVERFLOW;
+  if (st == 3U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
+  return FEMU_CODEC_ERR_ZERO_FIELD_NO;
+}
+
+static inline bool raw_f64_is_nan(uint64_t bits)
+  _ensures(return == (((bits >> 52) & 2047) == 2047 && (bits & 4503599627370495ULL) != 0))
+{
+  uint64_t exp = (bits >> 52U) & 0x7FFULL;
+  uint64_t mant = bits & 0x000FFFFFFFFFFFFFULL;
+  return exp == 0x7FFULL && mant != 0ULL;
+}
+
+static inline size_t stuff_byte(_array uint8_t *dst, size_t at, uint8_t b)
+  _requires(at <= dst._length && dst._length - at >= 2)
+  _ensures(return == at + (b == 0 ? 2 : 1))
+  _ensures(dst[at] == b && (b == 0 ==> dst[at + 1] == 255))
+  _ensures(_forall(size_t j, (j < at || (j >= return && j < dst._length)) ==> dst[j] == _old(dst[j])))
+{
+  dst[at] = b;
+  if (b != 0U) return at + 1U;
+  dst[at + 1U] = 255U;
+  return at + 2U;
+}
+
 #ifndef C2PULSE
 #include "femu_pb_raw_value.h"
 
@@ -77,12 +107,6 @@ static inline double raw_u64_to_f64(uint64_t bits) {
   double d = 0.0;
   memcpy(&d, &bits, sizeof(d));
   return d;
-}
-
-static inline bool raw_f64_is_nan(uint64_t bits) {
-  uint64_t exp = (bits >> 52U) & 0x7FFULL;
-  uint64_t mant = bits & 0x000FFFFFFFFFFFFFULL;
-  return exp == 0x7FFULL && mant != 0ULL;
 }
 
 /* Order-preserving u64 for `cmp_doubles` where NaN < -Inf < finite < +Inf and -0.0 == +0.0 */
@@ -243,13 +267,7 @@ static size_t emit_escaped_bytes(uint8_t *dst, size_t cap, femu_slice_t s) {
   }
   while (at < s.len) {
     uint8_t b = s.ptr[at++];
-    if (b == 0U) {
-      dst[written] = 0x00U;
-      dst[written + 1U] = 0xFFU;
-      written += 2U;
-    } else {
-      dst[written++] = b;
-    }
+    written = stuff_byte(dst, written, b);
   }
   dst[written] = 0x00U;
   dst[written + 1U] = 0x00U;
@@ -605,13 +623,6 @@ femu_codec_err_t femu_pipeline_order_key(const femu_value_t *val, femu_arena_t *
  *     depth increment, `FEMU_MAX_NESTING_DEPTH = 20`, reserved field names,
  *     and Pipeline `19..22` rejection) solely to the final merged tree.
  * ========================================================================= */
-
-static femu_codec_err_t map_wire_status(uint8_t st) {
-  if (st == 1U) return FEMU_CODEC_ERR_WIRE_EOF;
-  if (st == 2U) return FEMU_CODEC_ERR_WIRE_OVERFLOW;
-  if (st == 3U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-  return FEMU_CODEC_ERR_ZERO_FIELD_NO;
-}
 
 static inline uint64_t read_le64(const uint8_t *p) {
   return ((uint64_t)p[0U]) |

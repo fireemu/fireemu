@@ -37,11 +37,17 @@ bool femu_grpc_tonic_escape(uint8_t b)
          b == '>' || b == '`' || b == '?' || b == '{' || b == '}';
 }
 
+static inline uint8_t grpc_header_bytes(size_t len)
+  _ensures(return == (len < 5 ? len : 5))
+{
+  return len < 5U ? (uint8_t)len : 5U;
+}
+
 #ifndef C2PULSE
 femu_grpc_diag_t femu_grpc_diagnose(femu_slice_t body, const char *encoding, bool eof) {
   femu_grpc_diag_t d = {.encoding = encoding, .eof = eof};
   for (;;) {
-    d.header_bytes = body.len < 5U ? (uint8_t)body.len : 5U;
+    d.header_bytes = grpc_header_bytes(body.len);
     d.flag = body.len ? body.ptr[0] : 0U;
     d.declared = body.len >= 5U ? FemuWireSpec_pack_be32(body.ptr[1], body.ptr[2], body.ptr[3], body.ptr[4]) : 0U;
     d.received = body.len - d.header_bytes;

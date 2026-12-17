@@ -149,19 +149,29 @@ static inline bool fu_map(femu_arena_t *arena, fu_text *text, fu_op op) {
   return op != FU_NFKC || fu_normalize(arena, text);
 }
 
-static inline bool fu_ignore(unsigned w) {
+static inline bool fu_ignore(unsigned w)
+  _ensures(return == (w == WB_Extend || w == WB_Format || w == WB_ZWJ))
+{
   return w == WB_Extend || w == WB_Format || w == WB_ZWJ;
 }
-static inline bool fu_line(unsigned w) {
+static inline bool fu_line(unsigned w)
+  _ensures(return == (w == WB_CR || w == WB_LF || w == WB_Newline))
+{
   return w == WB_CR || w == WB_LF || w == WB_Newline;
 }
-static inline bool fu_letter(unsigned w) {
+static inline bool fu_letter(unsigned w)
+  _ensures(return == (w == WB_ALetter || w == WB_Hebrew_Letter))
+{
   return w == WB_ALetter || w == WB_Hebrew_Letter;
 }
-static inline bool fu_mid(unsigned w) {
+static inline bool fu_mid(unsigned w)
+  _ensures(return == (w == WB_MidNumLet || w == WB_Single_Quote))
+{
   return w == WB_MidNumLet || w == WB_Single_Quote;
 }
-static inline bool fu_group(unsigned w) {
+static inline bool fu_group(unsigned w)
+  _ensures(return == (w == WB_ALetter || w == WB_Hebrew_Letter || w == WB_Numeric || w == WB_Katakana))
+{
   return fu_letter(w) || w == WB_Numeric || w == WB_Katakana;
 }
 

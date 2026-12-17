@@ -4,17 +4,21 @@
 #endif
 #endif
 
+#include "femu_decimal_scan.h"
 #include "femu_json.h"
 #include "femu_json_attributes.h"
 
 size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _requires(buf._length == len && start <= len)
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> FEMU_JSON_IS_WS(buf[j])))
   _ensures(return >= start && return <= len)
   _ensures(return < len ==> !FEMU_JSON_IS_WS(buf[return]))
 {
   size_t pos = start;
   while (pos < len)
     _invariant(pos >= start && pos <= len)
+    _invariant(_forall(size_t j, (start <= j && j < pos) ==> FEMU_JSON_IS_WS(buf[j])))
+    _decreases(len - pos)
   {
     if (!femu_json_is_ws(buf[pos])) {
       return pos;
@@ -22,6 +26,51 @@ size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
     pos = pos + 1U;
   }
   return pos;
+}
+
+static femu_json_err_t map_escape_status(uint8_t st)
+  _ensures(return == (st == 1 ? FEMU_JSON_ERR_EOF : (st == 4 ? FEMU_JSON_ERR_LONE_SURROGATE : FEMU_JSON_ERR_BAD_ESCAPE)))
+{
+  switch (st) {
+    case 1U: return FEMU_JSON_ERR_EOF;
+    case 2U: return FEMU_JSON_ERR_BAD_ESCAPE;
+    case 3U: return FEMU_JSON_ERR_BAD_ESCAPE;
+    case 4U: return FEMU_JSON_ERR_LONE_SURROGATE;
+    default: return FEMU_JSON_ERR_BAD_ESCAPE;
+  }
+}
+
+#include "femu_simd_scan.h"
+
+/* Scan forward from `at` up to the next JSON string special byte (`< 0x20`, `"`, or `\`). */
+static size_t scan_json_plain_run(_array const uint8_t *src, size_t len, size_t at)
+  _requires(at <= len && len <= src._length)
+  _ensures(at <= return && return <= len)
+  _ensures(return < len ==> (src[return] < 32 || src[return] == 34 || src[return] == 92))
+  _ensures(_forall(size_t j, (at <= j && j < return) ==> (src[j] >= 32 && src[j] != 34 && src[j] != 92)))
+{
+  size_t p = at;
+#ifndef C2PULSE
+  /* Outside the PAL proof. verification/smt/verify_simd_equiv.smt2 proves the two steps equal to the loop below. */
+  while (len - p >= 16U) {
+    if (femu_simd_any_json_special16(src + p)) {
+      return p + femu_simd_first_json_special16(src + p);
+    }
+    p += 16U;
+  }
+#endif
+  while (p < len)
+    _invariant(at <= p && p <= len && len <= src._length)
+    _invariant(_forall(size_t j, (at <= j && j < p) ==> (src[j] >= 32 && src[j] != 34 && src[j] != 92)))
+    _decreases(len - p)
+  {
+    uint8_t b = src[p];
+    if (b < 0x20U || b == 0x22U || b == 0x5CU) {
+      return p;
+    }
+    p += 1U;
+  }
+  return p;
 }
 
 #ifndef C2PULSE
@@ -44,7 +93,6 @@ static void init_femu_json_c_locale(void) {
 #endif
 
 #include "FemuJsonEscape.h"
-#include "femu_simd_scan.h"
 
 _Static_assert(FEMU_JSON_DEFAULT_MAX_DEPTH >= 1U &&
                    FEMU_JSON_DEFAULT_MAX_DEPTH <= FEMU_JSON_HARD_MAX_DEPTH,
@@ -277,35 +325,6 @@ static size_t encode_utf8_scalar(uint32_t cp, uint8_t out[4]) {
   return 4U;
 }
 
-/* Scan forward from `at` up to the next JSON string special byte (`< 0x20`, `"`, or `\`). */
-static size_t scan_json_plain_run(const uint8_t *src, size_t len, size_t at) {
-  size_t p = at;
-  while (len - p >= 16U) {
-    if (femu_simd_any_json_special16(src + p)) {
-      return p + femu_simd_first_json_special16(src + p);
-    }
-    p += 16U;
-  }
-  while (p < len) {
-    uint8_t b = src[p];
-    if (b < 0x20U || b == 0x22U || b == 0x5CU) {
-      return p;
-    }
-    p += 1U;
-  }
-  return p;
-}
-
-static femu_json_err_t map_escape_status(uint8_t st) {
-  switch (st) {
-    case 1U: return FEMU_JSON_ERR_EOF;
-    case 2U: return FEMU_JSON_ERR_BAD_ESCAPE;
-    case 3U: return FEMU_JSON_ERR_BAD_ESCAPE;
-    case 4U: return FEMU_JSON_ERR_LONE_SURROGATE;
-    default: return FEMU_JSON_ERR_BAD_ESCAPE;
-  }
-}
-
 static femu_json_err_t parse_string_slice(json_parser_t *p, femu_slice_t *out_str) {
   if (p->pos >= p->len || p->src[p->pos] != '"') {
     return FEMU_JSON_ERR_SYNTAX;
@@ -427,9 +446,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
     p->pos += 1U;
   }
   size_t digits_start = p->pos;
-  while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') {
-    p->pos += 1U;
-  }
+  p->pos = femu_decimal_end(p->src, p->len, p->pos);
   if (p->pos == digits_start) {
     return FEMU_JSON_ERR_SYNTAX;
   }
@@ -443,9 +460,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
     is_int = false;
     p->pos += 1U;
     size_t frac_start = p->pos;
-    while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') {
-      p->pos += 1U;
-    }
+    p->pos = femu_decimal_end(p->src, p->len, p->pos);
     if (p->pos == frac_start) {
       return FEMU_JSON_ERR_SYNTAX;
     }
@@ -457,9 +472,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
       p->pos += 1U;
     }
     size_t exp_start = p->pos;
-    while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') {
-      p->pos += 1U;
-    }
+    p->pos = femu_decimal_end(p->src, p->len, p->pos);
     if (p->pos == exp_start) {
       return FEMU_JSON_ERR_SYNTAX;
     }

@@ -45,6 +45,13 @@ bool femu_valid_rfc3339_fields(uint32_t year,
   return true;
 }
 
+static inline uint32_t clock_pair(uint8_t tens, uint8_t units)
+  _requires(tens >= 48 && tens <= 57 && units >= 48 && units <= 57)
+  _ensures(return == (tens - 48) * 10 + (units - 48) && return <= 99)
+{
+  return ((uint32_t)tens - 48U) * 10U + ((uint32_t)units - 48U);
+}
+
 #ifndef C2PULSE
 
 #include <string.h>
@@ -212,12 +219,13 @@ void femu_civil_from_days(int64_t days, int64_t *out_year, uint32_t *out_month, 
   }
 }
 
+/* `count` is 2 or 4: the fields of a date. */
 static bool parse_digits_u32(const uint8_t *b,
                              size_t len,
                              size_t *pos,
                              size_t count,
                              uint32_t *out_val) {
-  uint32_t acc = 0U;
+  size_t start = *pos;
   for (size_t i = 0U; i < count; i++) {
     if (*pos >= len) {
       return false;
@@ -226,10 +234,10 @@ static bool parse_digits_u32(const uint8_t *b,
     if (ch < (uint8_t)'0' || ch > (uint8_t)'9') {
       return false;
     }
-    acc = acc * 10U + (uint32_t)(ch - (uint8_t)'0');
     *pos += 1U;
   }
-  *out_val = acc;
+  uint32_t pair = clock_pair(b[start], b[start + 1U]);
+  *out_val = count == 2U ? pair : pair * 100U + clock_pair(b[start + 2U], b[start + 3U]);
   return true;
 }
 

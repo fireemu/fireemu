@@ -94,6 +94,15 @@ static inline int femu_slice_cmp(femu_slice_t a, femu_slice_t b) {
 
 /* --- C-with-PAL verified UTF-8 step kernel (RFC 3629) --- */
 
+#define FEMU_UTF8_CONT(b) ((b) >= 128 && (b) <= 191)
+/* The well-formed sequences of two, three and four bytes (RFC 3629, section 4). */
+#define FEMU_UTF8_IS2(a, b) ((a) >= 194 && (a) <= 223 && FEMU_UTF8_CONT(b))
+#define FEMU_UTF8_IS3(a, b, c) \
+  ((a) >= 224 && (a) <= 239 && FEMU_UTF8_CONT(b) && FEMU_UTF8_CONT(c) && ((a) != 224 || (b) >= 160) && ((a) != 237 || (b) <= 159))
+#define FEMU_UTF8_IS4(a, b, c, d) \
+  ((a) >= 240 && (a) <= 244 && FEMU_UTF8_CONT(b) && FEMU_UTF8_CONT(c) && FEMU_UTF8_CONT(d) && ((a) != 240 || (b) >= 144) && \
+   ((a) != 244 || (b) <= 143))
+
 /*
  * Inspect UTF-8 sequence starting at `text[at]` (`at < size`).
  * Returns byte width in [1..4] if valid RFC 3629 scalar, or 0 if invalid.
@@ -101,7 +110,10 @@ static inline int femu_slice_cmp(femu_slice_t a, femu_slice_t b) {
 static inline size_t femu_utf8_step(_array const uint8_t *text, size_t size, size_t at)
   _requires(text._length == size && at < size)
   _ensures(return <= 4 && return <= size - at)
-  _ensures(text[at] < 128 ==> return == 1)
+  _ensures((return == 1) == (text[at] < 128))
+  _ensures(size - at >= 2 ==> ((return == 2) == FEMU_UTF8_IS2(text[at], text[at + 1])))
+  _ensures(size - at >= 3 ==> ((return == 3) == FEMU_UTF8_IS3(text[at], text[at + 1], text[at + 2])))
+  _ensures(size - at >= 4 ==> ((return == 4) == FEMU_UTF8_IS4(text[at], text[at + 1], text[at + 2], text[at + 3])))
 {
   uint8_t b0 = text[at];
   if (b0 < 128U) {

@@ -2,6 +2,20 @@
 
 #include <string.h>
 
+static uint32_t md5_rotl32(uint32_t x, uint32_t n)
+  _requires(n > 0 && n < 32)
+  _ensures(return == ((x << n) | (x >> (32 - n))))
+{
+  return (x << n) | (x >> (32U - n));
+}
+
+static uint32_t sha1_rotl32(uint32_t x, uint32_t n)
+  _requires(n > 0 && n < 32)
+  _ensures(return == ((x << n) | (x >> (32 - n))))
+{
+  return (x << n) | (x >> (32U - n));
+}
+
 #ifndef C2PULSE
 #include <errno.h>
 #include <fcntl.h>
@@ -833,10 +847,6 @@ uint32_t femu_crc32_ieee(femu_slice_t data) {
 
 /* --- RFC 1321 MD5 (a checksum for the Rules `hashing.md5`; never a security primitive) --- */
 
-static uint32_t md5_rotl32(uint32_t x, uint32_t n) {
-  return (x << n) | (x >> (32U - n));
-}
-
 static void md5_compress_block(uint32_t state[4], const uint8_t block[64]) {
   static const uint8_t k_shift[64] = {
       7U, 12U, 17U, 22U, 7U, 12U, 17U, 22U, 7U, 12U, 17U, 22U, 7U, 12U, 17U, 22U,
@@ -962,10 +972,6 @@ typedef struct {
   size_t block_len;
   uint64_t total_len;
 } femu_sha1_ctx_t;
-
-static uint32_t sha1_rotl32(uint32_t x, uint32_t n) {
-  return (x << n) | (x >> (32U - n));
-}
 
 static void sha1_compress_block(uint32_t state[5], const uint8_t block[64]) {
   uint32_t w[80];
