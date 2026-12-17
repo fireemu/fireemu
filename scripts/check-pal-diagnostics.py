@@ -332,26 +332,35 @@ def interface_text(text, function, bare=()):
 
 HEADER_LINE = re.compile(r"\s*(?:module [\w.]+(?: = [\w.]+)?|open [\w.]+|#lang-pulse|#(?:set|push)-options \"[^\"\n]*\"|"
                          r"#pop-options)?\s*")
-DECLARES = re.compile(r"^\s*(?:[#\[]|(?:let|val|type|assume|include|instance|class|effect|new_effect|layered_effect|"
-                      r"exception|friend|fn|ghost|noextract|inline_for_extraction|irreducible|unfold|private|abstract|"
-                      r"open|module|and|rec)\b)", re.MULTILINE)
+def signature(code, function):
+    """From `fn func_<function>` to the body or the end, whitespace collapsed; None when there is no such line."""
+    head = re.search(rf"^(?:divergent\s+)?fn func_{re.escape(function)}\s*\(", code, re.MULTILINE)
+    if not head:
+        return None
+    body = re.compile(r"^\{\s*$", re.MULTILINE).search(code, head.end())
+    return re.sub(r"\s+", " ", code[head.start():body.start() if body else len(code)]).strip()
 
 
-def bare_interfaces(directory, text):
-    """The modules `text` opens that are a generated interface declaring one `fn func_<h>` and nothing else. A kernel
-    that proves a function from its own callees opens their interfaces; such a module brings only `func_<h>` into
-    scope, which a contract cannot name, so opening it does not change what the contract says. Every line before the
-    declaration must be a module line, an open, an abbreviation or an option, and nothing after its first line may
-    start another declaration; any other module opened is kept in the comparison."""
+def bare_interfaces(directory, text, functions):
+    """The modules `text` opens that are the generated interface of a function `h` the same kernel proves, declaring
+    `fn func_<h>` and nothing else. A kernel that proves a function from its own callees opens their interfaces; such
+    a module brings only `func_<h>` into scope, which a contract cannot name, so opening it does not change what the
+    contract says. An allowlist, not a search for declarations: every line before the declaration must be a module
+    line, an open, an abbreviation or an option, and from the declaration on the module must say exactly what the
+    kernel's own proof of `h` states, up to its body. Any other module opened is kept in the comparison."""
     found = set()
     for module in re.findall(r"^open (Func_\w+)\s*$", lexed(text)[0], re.MULTILINE):
+        function = module[len("Func_"):]
         path = directory / f"{module}.fsti"
-        if not path.is_file():
+        # The module F* checks for h: Func_<h>.fst against this very interface, or FuncImpl_<h>.fst without it.
+        proved = next((directory / name for name in (f"{module}.fst", f"FuncImpl_{function}.fst")
+                       if (directory / name).is_file()), None) if function in functions else None
+        if not path.is_file() or proved is None:
             continue
         code = lexed(path.read_text())[0]
-        head = re.search(rf"^(?:divergent\s+)?fn func_{re.escape(module[len('Func_'):])}\s*\(", code, re.MULTILINE)
+        head = re.search(rf"^(?:divergent\s+)?fn func_{re.escape(function)}\s*\(", code, re.MULTILINE)
         if head and all(HEADER_LINE.fullmatch(line) for line in code[:head.start()].split("\n")) \
-                and not DECLARES.search(code, code.index("\n", head.start()) if "\n" in code[head.start():] else len(code)):
+                and signature(code, function) == signature(lexed(proved.read_text())[0], function):
             found.add(module)
     return found
 
@@ -376,7 +385,7 @@ def vouching_kernel(kernels, caller, function):
     name = f"Func_{function}.fsti"
     callee = caller["out"] / name
     text = callee.read_text()
-    wanted, weaker = interface_text(text, function, bare_interfaces(caller["out"], text))
+    wanted, weaker = interface_text(text, function, bare_interfaces(caller["out"], text, caller["functions"]))
     modules = generated_closure(caller["out"], caller["rules"], name) - {name}
     for kernel in kernels:
         if function not in kernel["functions"] or kernel is caller:
@@ -385,7 +394,7 @@ def vouching_kernel(kernels, caller, function):
         if proved is None:
             continue
         text = proved.read_text()
-        stated, divergent = interface_text(text, function, bare_interfaces(kernel["out"], text))
+        stated, divergent = interface_text(text, function, bare_interfaces(kernel["out"], text, kernel["functions"]))
         if stated != wanted or (divergent and not weaker):
             continue
         loaded = generated_closure(kernel["out"], kernel["rules"], proved.name)

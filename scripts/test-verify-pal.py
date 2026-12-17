@@ -244,9 +244,15 @@ def exercise_plan(root):
     assert "no registered kernel proves" in run_plan("opens-other", opening_kernels("open Spec"))
     # An opened Func_h that declares more than func_h could change what a name in the contract means: it counts,
     # whether the extra declaration follows the signature, precedes it, or is indented.
-    for name, extra in (("after", "\nlet x = 0"), ("indented", "\n  val x : int")):
+    for name, extra in (("after", "\nlet x = 0"), ("indented", "\n  val x : int"), ("noeq", "\nnoeq type t = | A"),
+                        ("splice", "\n%splice[x] (fun () -> [])"), ("atomic", "\natomic fn x () requires emp ensures emp"),
+                        ("same-line", " let x = 0")):
         loaded = "module Func_h\n" + contract("h", "True") + extra
         assert "no registered kernel proves" in run_plan(f"opens-{name}", opening_kernels("open Func_h", loaded))
+    # The kernel does not prove h itself: its interface is not one the kernel vouches for.
+    unproved = opening_kernels("open Func_h")
+    unproved[1] = ("callee", "b.c", ["g"], unproved[1][3], unproved[1][4], None)
+    assert "no registered kernel proves" in run_plan("opens-unproved", unproved)
     before = "module Func_h\nlet x = 0\n" + contract("h", "True")
     assert "no registered kernel proves" in run_plan("opens-before", opening_kernels("open Func_h", before))
     # An `_include_pulse(Func_g, ...)` module is an implementation the caller does not prove.
