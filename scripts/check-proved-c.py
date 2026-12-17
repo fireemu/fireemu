@@ -26,6 +26,25 @@ DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
 LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re.M)
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
+PAL_TOP_LEVEL = re.compile(r"\b(?:_include_pulse|_let|_let_rec|_letimpure|_type)[ \t]*\(")
+
+
+def without_pal_blocks(text):
+    """The text without PAL's top-level blocks (`_include_pulse(Module, ...)`, `_let(...)`): they hold F* or Pulse, not C."""
+    kept, position = [], 0
+    for block in PAL_TOP_LEVEL.finditer(text):
+        if block.start() < position:
+            continue
+        depth, end = 0, block.end() - 1
+        while end < len(text):
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            end += 1
+            if depth == 0:
+                break
+        kept.append(text[position:block.start()])
+        position = end
+    kept.append(text[position:])
+    return " ".join(kept)
 
 
 def conditionals(text):
@@ -73,7 +92,7 @@ def branch(text, chosen, inner=None):
 
 def functions(source, path="the source"):
     """The names of the functions that a C file defines, in order, in any branch of its conditionals."""
-    text = re.sub(COMMENTS, " ", source, flags=re.S)
+    text = without_pal_blocks(re.sub(COMMENTS, " ", source, flags=re.S))
     places = conditionals(text)[1]
     views = [(chosen, None) for chosen in range(1 + max((index for _, index, _ in places.values()), default=0))]
     views += [(index, start) for start, (_, index, outer) in places.items() if outer is not None]

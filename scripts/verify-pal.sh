@@ -40,6 +40,8 @@ TOOL_ID=$(
 )
 
 KERNEL_TOTAL=0
+# The modules that `_include_pulse` defines in our sources (not the macro in pal.h).
+PAL_SPEC_MODULES=$(grep -rhoE --include='*.c' --include='*.h' '^_include_pulse\([A-Za-z0-9_]+' native tools | sed 's/^_include_pulse(//' | LC_ALL=C sort -u)
 
 run_kernel() {
   label=$1
@@ -51,6 +53,19 @@ run_kernel() {
     mod_cache="$FEMU_SCRATCH/checked_$label"
   fi
   mkdir -p "$mod_cache"
+  # F* checks only the modules named on its command line and loads their dependencies unverified, so the specification
+  # modules that our sources add with `_include_pulse(Module, ...)` are checked here.
+  for module in $PAL_SPEC_MODULES; do
+    spec="$out/$module.fst"
+    [ -f "$spec" ] || continue
+    if grep -qwE 'admit|assume' "$spec"; then
+      echo "[pal] ERROR: $spec admits or assumes" >&2
+      return 1
+    fi
+    # shellcheck disable=SC2086
+    "$fstar" $FSTAR_FLAGS --include "$pal_root/pulse" --include "$out" \
+      --cache_checked_modules --cache_dir "$mod_cache" "$spec"
+  done
   for fn in "$@"; do
     verified=0
     for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
@@ -446,5 +461,10 @@ verify_kernel "femu_toml_scan" "native/toml/femu_toml_scan.h" femu_toml_key_end 
 verify_kernel "femu_rtdb_key_scan" "native/rtdb/femu_rtdb_key_scan.h" rtdb_char_start
 verify_kernel "femu_wire_scan" "native/wire/femu_wire_scan.h" wire_authority_end
 verify_kernel "femu_server_scan" "native/io/femu_server_scan.h" hdr_name_prefix
+# Auth and Storage request checks (lane prove-auth-storage).
+verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
+verify_kernel "femu_svc_ascii" "native/services/femu_svc_ascii.h" femu_svc_lower femu_svc_ieq femu_svc_prefix femu_svc_find femu_svc_after_last femu_svc_blank_end femu_svc_blank_start
+verify_kernel "femu_storage_scan" "native/services/femu_storage_scan.h" femu_storage_bucket_name_ok femu_storage_header_safe femu_storage_empty_segment femu_storage_unreadable_name femu_storage_no_control femu_storage_object_name_ok femu_storage_object_name_violation femu_storage_plus_decimal femu_storage_range_window femu_storage_range femu_storage_star femu_storage_content_range femu_storage_open_range femu_storage_csv_count
+verify_kernel "femu_auth_scan" "native/services/femu_auth_scan.h" auth_is_ascii_space auth_sat_add_i64 auth_sat_sub_i64 auth_millis_whole_second auth_keypad_digit femu_auth_phone_byte auth_js_space_len femu_auth_control_at femu_auth_has_control femu_auth_utf8_chars femu_auth_utf16_units femu_auth_uid_refusal femu_auth_password_refusal femu_auth_email_identifier femu_auth_http_uri femu_auth_scheme_rest femu_auth_uri_absolute femu_auth_refresh_number femu_auth_key_at femu_auth_query_has_key
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

@@ -32,6 +32,15 @@ class Functions(unittest.TestCase):
         const char *t = "int d(void) {";"""
         self.assertEqual(functions(source), [])
 
+    def test_a_pulse_block_is_no_definition(self):
+        source = """_include_pulse(Spec,
+          let rec value (s: Seq.seq int) (hi: nat) : Tot int (decreases hi) = if hi = 0 then 0 else value s (hi - 1)
+          let lemma () : Lemma (ensures True) = ()
+        )
+        _let(bool small(int x), x < 3)
+        static inline int a(int x) _ensures(return == x) { return x; }"""
+        self.assertEqual(functions(source), ["a"])
+
     def test_returning_a_function_pointer(self):
         self.assertEqual(functions("int (*a(int x))(int) { return f(x); }\nint b(int (*f)(int)) {}"), ["a", "b"])
 
