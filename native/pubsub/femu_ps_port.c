@@ -78,9 +78,7 @@ static uint64_t monotonic_ns(void) {
 }
 
 static int64_t i128_to_i64(femu_i128_t v) {
-  if (v.hi > 0 || (v.hi == 0 && v.lo > (uint64_t)INT64_MAX)) return INT64_MAX;
-  if (v.hi < -1 || (v.hi == -1 && v.lo < (uint64_t)INT64_MAX + 1U)) return INT64_MIN;
-  return (int64_t)v.lo;
+  return femu_ps_i128_clamp(v.hi, v.lo);
 }
 
 /* One reading of the server's clocks. */
@@ -300,7 +298,9 @@ static void held_remove(ps_port_t *port, size_t index) {
   port->held[index] = port->held[--port->held_count];
 }
 
-static bool same_conn(femu_conn_ref_t a, femu_conn_ref_t b) { return a.index == b.index && a.gen == b.gen; }
+static bool same_conn(femu_conn_ref_t a, femu_conn_ref_t b) {
+  return femu_ps_same_conn(a.index, a.gen, b.index, b.gen);
+}
 
 /* --- gRPC --- */
 

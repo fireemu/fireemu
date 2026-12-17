@@ -147,6 +147,7 @@ void femu_ps_broker_reset(femu_ps_broker_t *broker) {
 
 #include "femu_ps_dead_letter.h"
 #include "femu_ps_snapshot.h"
+#include "femu_key_index.h"
 
 /* --- Small helpers --- */
 
@@ -160,13 +161,12 @@ static bool slice_eq(femu_slice_t a, femu_slice_t b) {
   return a.len == b.len && (a.len == 0U || memcmp(a.ptr, b.ptr, a.len) == 0);
 }
 
-static uint64_t fnv1a(const uint8_t *bytes, size_t len) {
-  uint64_t hash = 14695981039346656037ULL;
-  for (size_t i = 0U; i < len; i++) {
-    hash ^= bytes[i];
-    hash *= 1099511628211ULL;
-  }
-  return hash;
+/* FNV-1a (64 bits) of `bytes[0..len)` from the standard offset basis. */
+static uint64_t fnv1a(_array const uint8_t *bytes, size_t len)
+  _requires(len <= bytes._length)
+  _ensures((_Bool)_inline_pulse($(return) == KeyIndex.fnv (reveal val_bytes) 0 (SizeT.v $(len)) 14695981039346656037uL))
+{
+  return femu_key_index_hash(14695981039346656037ULL, bytes, len);
 }
 
 /* --- Messages --- */

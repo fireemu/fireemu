@@ -39,6 +39,7 @@ uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
 #include "femu_crypto.h"
 #include "femu_cel_lex.h"
 #include "femu_cel_text.h"
+_Static_assert(FEMU_CEL_MAX_FN_ARGS == 7U, "femu_cel_arity_over counts on 7 arguments");
 #include "femu_key_index.h"
 
 /* --- Namespace IDs --- */
@@ -1803,7 +1804,7 @@ static void collect_fn_edges(const femu_cel_ruleset_t *rs,
       if (e->u.call_v.callee->kind == CEL_AST_IDENT) {
         int32_t target = resolve_fn_in_scope(rs, scope_id, e->u.call_v.callee->u.str_v);
         if (target >= 0) {
-          if (e->u.call_v.argc > FEMU_CEL_MAX_FN_ARGS) {
+          if (femu_cel_arity_over(e->u.call_v.argc)) {
             *arity_err = true;
           }
           if (sink != NULL) edge_sink_add(sink, (uint32_t)target);
@@ -2062,8 +2063,9 @@ static bool emit_bc(femu_cel_ruleset_t *rs,
                     uint32_t b,
                     uint32_t *out_pc) {
   if (rs->code_count >= rs->code_cap) {
-    uint32_t ncap = rs->code_cap == 0U ? 128U : rs->code_cap * 2U;
-    cel_bc_inst_t *narr = (cel_bc_inst_t *)realloc(rs->code, ncap * sizeof(cel_bc_inst_t));
+    uint32_t ncap = femu_cel_doubled_cap(rs->code_cap, 128U);
+    if (ncap == 0U) return false;
+    cel_bc_inst_t *narr = (cel_bc_inst_t *)realloc(rs->code, (size_t)ncap * sizeof(cel_bc_inst_t));
     if (narr == NULL) return false;
     rs->code = narr;
     rs->code_cap = ncap;
@@ -2084,8 +2086,9 @@ static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_as
  * expression land on its observation, including short-circuit and conditional jumps. */
 static bool compile_expr_bc(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_ast_expr_t *e) {
   if (rs->expression_count == rs->position_cap) {
-    uint32_t cap = rs->position_cap ? rs->position_cap * 2U : 64U;
-    femu_cel_position_t *positions = realloc(rs->positions, cap * sizeof(*positions));
+    uint32_t cap = femu_cel_doubled_cap(rs->position_cap, 64U);
+    if (cap == 0U) return false;
+    femu_cel_position_t *positions = realloc(rs->positions, (size_t)cap * sizeof(*positions));
     if (!positions) return false;
     rs->positions = positions;
     rs->position_cap = cap;
@@ -2099,7 +2102,7 @@ static bool compile_expr_bc(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel
 }
 
 static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_ast_expr_t *e) {
-  if (!emit_bc(rs, BC_CHARGE, 0U, 0U, 1U + e->parens, 0U, NULL)) return false;
+  if (!emit_bc(rs, BC_CHARGE, 0U, 0U, femu_cel_node_charge(e->parens), 0U, NULL)) return false;
 
   switch (e->kind) {
     case CEL_AST_NULL:

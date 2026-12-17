@@ -1,6 +1,8 @@
 #include "femu_ps_registry.h"
 #include "femu_ps_numbers.h"
 #include "femu_snapshot_bytes.h"
+#include "femu_key_index.h"
+
 
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
 
@@ -124,7 +126,7 @@ uint64_t femu_ps_policy_next_revision(uint64_t current)
 
 uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
   _requires(six_bits < 64)
-  _ensures(return >= 43 && return <= 122)
+  _ensures(return == FEMU_PS_BASE64_CHAR(six_bits, url_safe))
 {
   if (six_bits < 26U) {
     return (uint8_t)(65U + six_bits);
@@ -324,14 +326,25 @@ static int32_t duration_cmp(femu_ps_duration_t a, femu_ps_duration_t b)
 
 /* The duration in whole seconds, truncated toward zero as the reference's `as_nanos() / 1_000_000_000`. */
 
+/* Whole seconds as hours, minutes under 60 and seconds under 60. */
+static void femu_ps_clock_parts(uint64_t seconds, _out uint64_t *hours, _out uint64_t *minutes, _out uint64_t *rest)
+  _ensures(*hours == seconds / 3600 && *minutes == seconds % 3600 / 60 && *rest == seconds % 60)
+  _ensures(*minutes < 60 && *rest < 60 && 3600 * (_specint)*hours + 60 * (_specint)*minutes + *rest == seconds)
+{
+  *hours = seconds / 3600U;
+  *minutes = seconds % 3600U / 60U;
+  *rest = seconds % 60U;
+}
+
 void femu_ps_human_duration(femu_ps_buf_t *out, femu_ps_duration_t d) {
   uint64_t seconds = 0U;
   uint32_t fraction = 0U;
   femu_ps_duration_parts(d.seconds, d.nanos, &seconds, &fraction);
   if (d.seconds < 0) femu_ps_buf_bytes(out, "-", 1U);
-  uint64_t hours = seconds / 3600U;
-  uint64_t minutes = seconds % 3600U / 60U;
-  uint64_t rest = seconds % 60U;
+  uint64_t hours = 0U;
+  uint64_t minutes = 0U;
+  uint64_t rest = 0U;
+  femu_ps_clock_parts(seconds, &hours, &minutes, &rest);
   if (hours > 0U) {
     femu_ps_buf_u64(out, hours);
     femu_ps_buf_bytes(out, "h", 1U);
@@ -506,46 +519,77 @@ bool femu_ps_subscription_config_validate_production(const femu_ps_subscription_
 
 /* Encodes `len` bytes three at a time; a trailing chunk of n bytes gives n + 1 characters, as both references do
  * (the etag only ever has whole chunks). Returns the characters written. */
-size_t femu_ps_base64_nopad(const uint8_t *bytes, size_t len, bool url_safe, char *out) {
+size_t femu_ps_base64_nopad(_array const uint8_t *bytes, size_t len, bool url_safe, _array char *out)
+  _requires(len <= bytes._length && FEMU_PS_BASE64_LEN(len) < out._length)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == FEMU_PS_BASE64_LEN(len) && out[return] == 0)
+{
   size_t n = 0U;
-  for (size_t at = 0U; at < len; at += 3U) {
+  size_t at = 0U;
+  while (at < len)
+    _invariant(at <= len && (at == len || at % 3 == 0) && len <= bytes._length)
+    _invariant(n == FEMU_PS_BASE64_LEN(at) && FEMU_PS_BASE64_LEN(len) < out._length && out._length == _old(out._length))
+  {
     size_t chunk = len - at < 3U ? len - at : 3U;
-    uint32_t bits = (uint32_t)bytes[at] << 16;
-    if (chunk > 1U) bits |= (uint32_t)bytes[at + 1U] << 8;
-    if (chunk > 2U) bits |= (uint32_t)bytes[at + 2U];
-    for (size_t index = 0U; index <= chunk; index++) {
-      out[n++] = (char)femu_ps_base64_char((bits >> (18U - index * 6U)) & 63U, url_safe);
+    uint32_t bits = (uint32_t)bytes[at] * 65536U;
+    if (chunk > 1U) bits += (uint32_t)bytes[at + 1U] * 256U;
+    if (chunk > 2U) bits += (uint32_t)bytes[at + 2U];
+    for (size_t index = 0U; index <= chunk; index++)
+      _invariant(index <= chunk + 1 && n == FEMU_PS_BASE64_LEN(at) + index && bits < 16777216)
+      _invariant(FEMU_PS_BASE64_LEN(len) < out._length && out._length == _old(out._length) && chunk >= 1 && chunk <= 3 && at + chunk <= len)
+      _invariant((at + chunk == len || chunk == 3) && at % 3 == 0 && at < len && len <= bytes._length)
+    {
+      out[n] = (char)femu_ps_base64_char((bits >> (18U - index * 6U)) % 64U, url_safe);
+      n++;
     }
+    at += chunk;
   }
-  out[n] = '\0';
+  out[n] = 0;
   return n;
 }
 
-static void put_be64(uint8_t *out, uint64_t v) {
-  for (size_t i = 0U; i < 8U; i++) out[i] = (uint8_t)(v >> (56U - 8U * i));
+/* Writes `v` as eight big-endian bytes. */
+static void femu_ps_be64_put(uint64_t v, _array uint8_t *out)
+  _requires(out._length == 8)
+  _ensures(out._length == 8)
+  _ensures(out[0] == v / 72057594037927936 && out[1] == v / 281474976710656 % 256 &&
+           out[2] == v / 1099511627776 % 256 && out[3] == v / 4294967296 % 256 &&
+           out[4] == v / 16777216 % 256 && out[5] == v / 65536 % 256 && out[6] == v / 256 % 256 && out[7] == v % 256)
+{
+  out[0] = (uint8_t)(v / 72057594037927936ULL);
+  out[1] = (uint8_t)(v / 281474976710656ULL % 256U);
+  out[2] = (uint8_t)(v / 1099511627776ULL % 256U);
+  out[3] = (uint8_t)(v / 4294967296ULL % 256U);
+  out[4] = (uint8_t)(v / 16777216U % 256U);
+  out[5] = (uint8_t)(v / 65536U % 256U);
+  out[6] = (uint8_t)(v / 256U % 256U);
+  out[7] = (uint8_t)(v % 256U);
 }
 
+/* `opaque_token`: three FNV-1a hashes of the name, each from its own seed (femu_key_index_hash), as big-endian bytes;
+ * the first 19 of them (two whole hashes and three bytes of the third) in URL-safe base64. */
 void femu_ps_page_token(const uint8_t *name, size_t len, char out[FEMU_PS_PAGE_TOKEN_LEN + 1U]) {
-  static const uint64_t kSeeds[3] = {0xcbf29ce484222325ULL, 0x84222325cbf29ce4ULL, 0x9e3779b97f4a7c15ULL};
   uint8_t bytes[24];
-  for (size_t s = 0U; s < 3U; s++) {
-    uint64_t hash = kSeeds[s];
-    for (size_t i = 0U; i < len; i++) {
-      hash = (hash ^ (uint64_t)name[i]) * 0x0100000001b3ULL;
-    }
-    put_be64(bytes + 8U * s, hash);
-  }
-  /* 19 bytes: two whole hashes and the first three bytes of the third. */
+  femu_ps_be64_put(femu_key_index_hash(0xcbf29ce484222325ULL, name, len), bytes);
+  femu_ps_be64_put(femu_key_index_hash(0x84222325cbf29ce4ULL, name, len), bytes + 8);
+  femu_ps_be64_put(femu_key_index_hash(0x9e3779b97f4a7c15ULL, name, len), bytes + 16);
   (void)femu_ps_base64_nopad(bytes, 19U, true, out);
 }
 
-void femu_ps_policy_etag(uint32_t incarnation, uint64_t revision, bool revised,
-                         char out[FEMU_PS_ETAG_MAX_LEN + 1U]) {
-  uint8_t bytes[9];
-  bytes[0] = (uint8_t)(incarnation >> 16);
-  bytes[1] = (uint8_t)(incarnation >> 8);
-  bytes[2] = (uint8_t)incarnation;
-  for (size_t i = 0U; i < 6U; i++) bytes[3U + i] = (uint8_t)(revision >> (40U - 8U * i));
+void femu_ps_policy_etag(uint32_t incarnation, uint64_t revision, bool revised, _array char *out)
+  _requires(FEMU_PS_ETAG_MAX_LEN < out._length)
+  _ensures(out._length == _old(out._length) && out[revised ? 12 : 4] == 0)
+{
+  uint8_t bytes[9] = {0};
+  bytes[0] = (uint8_t)(incarnation / 65536U % 256U);
+  bytes[1] = (uint8_t)(incarnation / 256U % 256U);
+  bytes[2] = (uint8_t)(incarnation % 256U);
+  bytes[3] = (uint8_t)(revision / 1099511627776ULL % 256U);
+  bytes[4] = (uint8_t)(revision / 4294967296ULL % 256U);
+  bytes[5] = (uint8_t)(revision / 16777216U % 256U);
+  bytes[6] = (uint8_t)(revision / 65536U % 256U);
+  bytes[7] = (uint8_t)(revision / 256U % 256U);
+  bytes[8] = (uint8_t)(revision % 256U);
   (void)femu_ps_base64_nopad(bytes, revised ? 9U : 3U, false, out);
 }
 

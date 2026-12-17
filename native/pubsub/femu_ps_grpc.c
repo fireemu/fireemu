@@ -710,12 +710,22 @@ static bool delete_snapshot(call_t *c, femu_ps_pb_msg_t *request) {
 
 /* `from_timestamp` (convert.rs) as i64 nanoseconds; an instant past the broker's range saturates (it is past every
  * stored stamp). */
-static int64_t timestamp_nanos(femu_ps_pb_time_t t) {
-  int64_t scaled;
-  if (__builtin_mul_overflow(t.seconds, (int64_t)1000000000, &scaled)) return t.seconds < 0 ? INT64_MIN : INT64_MAX;
-  int64_t total;
-  if (__builtin_add_overflow(scaled, (int64_t)t.nanos, &total)) return t.nanos < 0 ? INT64_MIN : INT64_MAX;
-  return total;
+/* A timestamp in nanoseconds: past the range of whole seconds that fit, the bound on that side; otherwise
+ * `seconds * 10^9 + nanos`, saturating at both ends. */
+static int64_t timestamp_nanos(int64_t seconds, int32_t nanos)
+  _ensures(seconds > 9223372036 ==> return == 9223372036854775807)
+  _ensures(seconds < -9223372036 ==> return == -9223372036854775807 - 1)
+  _ensures((-9223372036 <= seconds && seconds <= 9223372036) ==>
+           (_specint)return == ((_specint)seconds * 1000000000 + nanos > 9223372036854775807 ? 9223372036854775807 :
+                                ((_specint)seconds * 1000000000 + nanos < -9223372036854775808 ? -9223372036854775808 :
+                                 (_specint)seconds * 1000000000 + nanos)))
+{
+  if (seconds > 9223372036LL) return INT64_MAX;
+  if (seconds < -9223372036LL) return INT64_MIN;
+  int64_t scaled = seconds * 1000000000LL;
+  if (nanos > 0 && scaled > INT64_MAX - nanos) return INT64_MAX;
+  if (nanos < 0 && scaled < INT64_MIN - nanos) return INT64_MIN;
+  return scaled + nanos;
 }
 
 /* `seek` (subscriber.rs:823). */
@@ -726,7 +736,7 @@ static bool seek(call_t *c, femu_ps_pb_msg_t *request) {
   if (!femu_ps_pb_seek_request_read(request, c->strict, &target, &err)) return fail_core(c, &err);
   bool ok = target.to_snapshot
                 ? femu_ps_service_seek_to_snapshot(c->svc, target.subscription, target.snapshot, c->at, &err)
-                : femu_ps_service_seek_to_time(c->svc, target.subscription, timestamp_nanos(target.time), c->at, &err);
+                : femu_ps_service_seek_to_time(c->svc, target.subscription, timestamp_nanos(target.time.seconds, target.time.nanos), c->at, &err);
   if (!ok) return fail_core(c, &err);
   return empty_reply(c);
 }

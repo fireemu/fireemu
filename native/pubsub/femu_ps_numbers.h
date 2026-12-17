@@ -217,4 +217,24 @@ static inline uint64_t femu_ps_next_cap(uint64_t cap, uint64_t first, uint64_t l
   return doubled > limit ? limit : doubled;
 }
 
+/* A 128-bit instant `hi * 2^64 + lo` as int64_t, saturating at both ends. */
+#define FEMU_PS_I128(hi, lo) ((_specint)hi * 18446744073709551616 + (_specint)lo)
+static inline int64_t femu_ps_i128_clamp(int64_t hi, uint64_t lo)
+  _ensures((_specint)return == (FEMU_PS_I128(hi, lo) > 9223372036854775807 ? 9223372036854775807 :
+                                (FEMU_PS_I128(hi, lo) < -9223372036854775808 ? -9223372036854775808 : FEMU_PS_I128(hi, lo))))
+{
+  if (hi > 0 || (hi == 0 && lo > 9223372036854775807ULL)) return 9223372036854775807LL;
+  if (hi < -1 || (hi == -1 && lo < 9223372036854775808ULL)) return -9223372036854775807LL - 1;
+  if (hi == 0) return (int64_t)lo;
+  /* hi == -1 and lo >= 2^63: lo - 2^64, without converting an out-of-range unsigned value. */
+  return (int64_t)(lo - 9223372036854775808ULL) - 9223372036854775807LL - 1;
+}
+
+/* Two connection references (slot index and generation) name the same connection. */
+static inline bool femu_ps_same_conn(uint32_t a_index, uint64_t a_gen, uint32_t b_index, uint64_t b_gen)
+  _ensures(return == (a_index == b_index && a_gen == b_gen))
+{
+  return a_index == b_index && a_gen == b_gen;
+}
+
 #endif

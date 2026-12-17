@@ -659,4 +659,31 @@ static inline uint32_t femu_cel_deeper(uint32_t a, uint32_t b)
   return a > b ? a : b;
 }
 
+/* --- The compiler's per-node decisions (the walk over the tree stays in femu_cel.c) --- */
+
+/* The capacity a growing array of the compiler takes next: `first` while it has none, then twice `cap`; 0 when twice
+ * would pass 2^32 - 1, which the caller refuses instead of wrapping to a smaller array. */
+static inline uint32_t femu_cel_doubled_cap(uint32_t cap, uint32_t first)
+  _ensures(cap == 0 ==> return == first)
+  _ensures(cap != 0 ==> return == (2 * (_specint)cap <= 4294967295 ? 2 * (_specint)cap : 0))
+{
+  if (cap == 0U) return first;
+  if (cap > 2147483647U) return 0U;
+  return cap * 2U;
+}
+
+/* The steps a node charges when it runs: one for itself and one per pair of parentheses around it, saturating. */
+static inline uint32_t femu_cel_node_charge(uint32_t parens)
+  _ensures(return == FEMU_CEL_SAT32(1 + (_specint)parens))
+{
+  return parens == 4294967295U ? parens : parens + 1U;
+}
+
+/* A call passes more arguments than a rules function may declare (`RULES-FUNCTION-ARGUMENTS`, 7). */
+static inline bool femu_cel_arity_over(uint32_t argc)
+  _ensures(return == (argc > 7))
+{
+  return argc > 7U;
+}
+
 #endif

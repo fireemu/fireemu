@@ -107,12 +107,20 @@ uint64_t femu_ps_policy_next_revision(uint64_t current)
   _ensures(current < 281474976710655ULL ==> return == current + 1)
   _ensures(current >= 281474976710655ULL ==> return == 0);
 /* One character of the URL-safe (`-_`) or standard (`+/`) base64 alphabet for a 6-bit value. */
+#define FEMU_PS_BASE64_CHAR(v, url) \
+  ((_specint)v < 26 ? 65 + (_specint)v : ((_specint)v < 52 ? 71 + (_specint)v : \
+   ((_specint)v < 62 ? (_specint)v - 4 : ((_specint)v == 62 ? (url ? 45 : 43) : (url ? 95 : 47)))))
 uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
   _requires(six_bits < 64)
-  _ensures(return >= 43 && return <= 122);
+  _ensures(return == FEMU_PS_BASE64_CHAR(six_bits, url_safe));
 
-/* Unpadded base64 of `len` bytes into `out` (room for `(len * 4 + 2) / 3 + 1`), terminated. Returns the length. */
-size_t femu_ps_base64_nopad(const uint8_t *bytes, size_t len, bool url_safe, char *out);
+/* The characters unpadded base64 gives `len` bytes: four per whole chunk of three, n + 1 for a trailing chunk of n. */
+#define FEMU_PS_BASE64_LEN(len) ((_specint)(len) / 3 * 4 + ((len) % 3 == 0 ? 0 : (len) % 3 + 1))
+/* Unpadded base64 of `len` bytes into `out` (room for FEMU_PS_BASE64_LEN(len) + 1), terminated. Returns the length. */
+size_t femu_ps_base64_nopad(_array const uint8_t *bytes, size_t len, bool url_safe, _array char *out)
+  _requires(len <= bytes._length && FEMU_PS_BASE64_LEN(len) < out._length)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == FEMU_PS_BASE64_LEN(len) && out[return] == 0);
 
 /* --- Durations and configuration checks --- */
 
@@ -253,7 +261,9 @@ typedef struct {
 /* `opaque_token` (pagination.rs:107): 26 characters of `[A-Za-z0-9_-]` plus a terminator. */
 void femu_ps_page_token(const uint8_t *name, size_t len, char out[FEMU_PS_PAGE_TOKEN_LEN + 1U]);
 /* `etag` (iam.rs:92) of an incarnation alone (`revised` false, 4 characters) or with a revision (12). */
-void femu_ps_policy_etag(uint32_t incarnation, uint64_t revision, bool revised, char out[FEMU_PS_ETAG_MAX_LEN + 1U]);
+void femu_ps_policy_etag(uint32_t incarnation, uint64_t revision, bool revised, _array char *out)
+  _requires(FEMU_PS_ETAG_MAX_LEN < out._length)
+  _ensures(out._length == _old(out._length) && out[revised ? 12 : 4] == 0);
 
 typedef struct {
   size_t first; /* index of the first selected name */

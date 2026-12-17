@@ -530,6 +530,11 @@ verify_kernel "femu_cel_float_text" "native/cel/femu_cel_text.h" femu_cel_float_
 verify_kernel "femu_key_index" "native/cel/femu_key_index.h" femu_key_index_hash femu_key_index_room femu_key_index_slot
 verify_kernel "femu_cel_positions" "native/cel/femu_cel.c" compute_line_col
 verify_kernel "femu_ps_backoff_table" "native/pubsub/femu_ps_backoff_table.h" femu_ps_bytes_order
+verify_kernel "femu_ps_registry_tokens" "native/pubsub/femu_ps_registry.c" femu_ps_base64_char femu_ps_base64_nopad femu_ps_be64_put femu_ps_policy_etag femu_ps_clock_parts
+verify_kernel "femu_ps_grpc_time" "native/pubsub/femu_ps_grpc.c" timestamp_nanos
+verify_kernel "femu_cel_compile_steps" "native/cel/femu_cel_text.h" femu_cel_doubled_cap femu_cel_node_charge femu_cel_arity_over
+verify_kernel "femu_ps_ack_hash" "native/pubsub/femu_ps_delivery.c" femu_key_index_hash fnv1a
+verify_kernel "femu_ps_port_numbers" "native/pubsub/femu_ps_numbers.h" femu_ps_i128_clamp femu_ps_same_conn
 # lane prove-pubsub-all end
 # Auth and Storage request checks (lane prove-auth-storage).
 verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
