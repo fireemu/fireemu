@@ -21,50 +21,24 @@
 
 /* --- Character classes --- */
 
-/* Whether `cp` lies in one of the `count` ranges, which are sorted and apart. */
-static bool unit_in_ranges(_array const femu_rtdb_rules_unit_range_t *ranges, size_t count, uint32_t cp)
-  _requires(ranges._length == count)
-  _requires(_forall(size_t i, i < count ==> ranges[i].lo <= ranges[i].hi))
-  _requires(_forall(size_t i, _forall(size_t j, (i < j && j < count) ==> ranges[i].hi < ranges[j].lo)))
-  _ensures(return == _exists(size_t i, i < count && ranges[i].lo <= cp && cp <= ranges[i].hi))
-{
-  if (cp > 0xFFFFU) return false;
-  size_t lo = 0U;
-  size_t hi = count;
-  while (lo < hi)
-    _invariant(lo <= hi && hi <= count && ranges._length == count)
-    _invariant(_forall(size_t i, i < lo ==> ranges[i].hi < cp))
-    _invariant(_forall(size_t i, (hi <= i && i < count) ==> cp < ranges[i].lo))
-    _decreases(hi - lo)
-  {
-    size_t mid = lo + (hi - lo) / 2U;
-    if (ranges[mid].hi < cp) {
-      _assert(_forall(size_t i, i <= mid ==> ranges[i].hi < cp));
-      lo = mid + 1U;
-    } else if (ranges[mid].lo > cp) {
-      _assert(_forall(size_t i, (mid <= i && i < count) ==> cp < ranges[i].lo));
-      hi = mid;
-    } else {
-      return true;
-    }
-  }
-  return false;
-}
-
 bool femu_rtdb_rules_java_identifier_start(uint32_t cp) {
-  return unit_in_ranges(kFemuRtdbRulesJavaIdentifierStart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_START_COUNT, cp);
+  _ghost_stmt(RtdbJavaIdentifierStartRanges.apart ());
+  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaIdentifierStart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_START_COUNT, cp);
 }
 
 bool femu_rtdb_rules_java_identifier_part(uint32_t cp) {
-  return unit_in_ranges(kFemuRtdbRulesJavaIdentifierPart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, cp);
+  _ghost_stmt(RtdbJavaIdentifierPartRanges.apart ());
+  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaIdentifierPart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, cp);
 }
 
 bool femu_rtdb_rules_java_space_separator(uint32_t cp) {
-  return unit_in_ranges(kFemuRtdbRulesJavaSpaceSeparator, FEMU_RTDB_RULES_JAVA_SPACE_SEPARATOR_COUNT, cp);
+  _ghost_stmt(RtdbJavaSpaceSeparatorRanges.apart ());
+  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaSpaceSeparator, FEMU_RTDB_RULES_JAVA_SPACE_SEPARATOR_COUNT, cp);
 }
 
 bool femu_rtdb_rules_java_format(uint32_t cp) {
-  return unit_in_ranges(kFemuRtdbRulesJavaFormat, FEMU_RTDB_RULES_JAVA_FORMAT_COUNT, cp);
+  _ghost_stmt(RtdbJavaFormatRanges.apart ());
+  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaFormat, FEMU_RTDB_RULES_JAVA_FORMAT_COUNT, cp);
 }
 
 /* Whether `c` ends a line (and so a string literal or a `//` comment). */
@@ -138,7 +112,7 @@ typedef struct {
 } token_t;
 
 typedef struct {
-  const uint32_t *chars;
+  _array const uint32_t *chars;
   size_t n;
   size_t at;
   /* Whether a line ended in the space before the token read last. */
@@ -195,7 +169,9 @@ static char *format_message(const char *format, ...) {
   return text;
 }
 
-static void fail_oom(parser_t *p) {
+static void fail_oom(parser_t *p)
+  _ensures(p->failed && p->oom)
+{
   p->failed = true;
   p->oom = true;
 }
@@ -347,9 +323,24 @@ static bool has_char(const parser_t *p, size_t at)
 }
 
 /* The first index from `i` on that holds no format character. */
-static size_t past_format(const parser_t *p, size_t i) { return femu_rtdb_lex_past_format(p->chars, p->n, i); }
+/* The text the reader reads, as the F* specifications of femu_rtdb_rules_lex_scan.h see it. */
+#define PARSER_TEXT(p) (reveal own_##p).own_chars
 
-static void skip_format(parser_t *p) { p->at = past_format(p, p->at); }
+static size_t past_format(const parser_t *p, size_t i)
+  _requires(p->chars._length == p->n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(i))))
+  _ensures(i <= return && (i <= p->n ==> return <= p->n))
+{
+  return femu_rtdb_lex_past_format(p->chars, p->n, i);
+}
+
+static void skip_format(parser_t *p)
+  _requires(p->chars._length == p->n)
+  _ensures(p->n == _old(p->n) && p->chars._length == p->n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(p->at) = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(_old(p->at)))))
+{
+  p->at = past_format(p, p->at);
+}
 
 /* Skips white space and comments, which JavaScript reads anywhere: `//` to the end of the line and block comments.
  * The reader skips format characters while it reads the comment marks too. */
@@ -367,11 +358,24 @@ static bool skip_space(parser_t *p) {
 }
 
 /* Whether the character `ahead` places on, format characters skipped, is a digit. */
-static bool peek_digit(const parser_t *p, size_t ahead) { return femu_rtdb_lex_digit_ahead(p->chars, p->n, p->at + ahead); }
+static bool peek_digit(const parser_t *p, size_t ahead)
+  _requires(p->chars._length == p->n && p->at <= p->n && ahead <= 2 && (_specint)p->n + 2 <= 18446744073709551615)
+  _ensures(return == (_Bool)_inline_pulse(let a = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(p->at + ahead)) in
+                                          a < SizeT.v $(p->n) && 48 <= RtdbRulesLex.ch PARSER_TEXT(p) a && RtdbRulesLex.ch PARSER_TEXT(p) a <= 57))
+{
+  return femu_rtdb_lex_digit_ahead(p->chars, p->n, p->at + ahead);
+}
 
 /* Where the official emulator's parser stands after a token that ends at `end` and needed a character of lookahead
  * to end: one past it, unless that is the end of the text. */
-static size_t after_lookahead(const parser_t *p, size_t end) { return femu_rtdb_lex_after_lookahead(p->chars, p->n, end); }
+static size_t after_lookahead(const parser_t *p, size_t end)
+  _requires(p->chars._length == p->n && end <= p->n)
+  _ensures((_Bool)_inline_pulse(let a = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(end)) in
+                                SizeT.v $(return) = (if a < SizeT.v $(p->n) then a + 1 else a)))
+  _ensures(end <= return && return <= p->n)
+{
+  return femu_rtdb_lex_after_lookahead(p->chars, p->n, end);
+}
 
 static bool is_radix_digit(uint32_t c, uint32_t radix)
   _ensures(radix == 16 ==> return == ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)))
@@ -399,7 +403,15 @@ static size_t lex_digits(parser_t *p, uint32_t radix) {
 }
 
 /* Takes the next character, read past format characters, when it is `a` or `b`; 0 otherwise. */
-static uint32_t lex_next_is(parser_t *p, uint32_t a, uint32_t b) {
+static uint32_t lex_next_is(parser_t *p, uint32_t a, uint32_t b)
+  _requires(p->chars._length == p->n && p->at <= p->n)
+  _ensures(p->n == _old(p->n) && p->chars._length == p->n)
+  _ensures((_Bool)_inline_pulse(let q = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(_old(p->at))) in
+                                let c = RtdbRulesLex.ch PARSER_TEXT(p) q in
+                                if q < SizeT.v $(p->n) && (c = FStar.UInt32.v $(a) || c = FStar.UInt32.v $(b))
+                                then FStar.UInt32.v $(return) = c && SizeT.v $(p->at) = q + 1
+                                else FStar.UInt32.v $(return) = 0 && SizeT.v $(p->at) = SizeT.v $(_old(p->at))))
+{
   uint32_t taken;
   p->at = femu_rtdb_lex_next_is(p->chars, p->n, p->at, a, b, &taken);
   return taken;

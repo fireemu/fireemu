@@ -252,7 +252,7 @@ typedef struct {
 } json_string_t;
 
 typedef struct {
-  const uint32_t *chars;
+  _array const uint32_t *chars;
   size_t n;
   size_t at;
   size_t line;
@@ -287,7 +287,9 @@ static femu_rtdb_rules_error_t *new_error(owner_t *owner, size_t line, size_t co
   return error;
 }
 
-static void fail_oom(reader_t *r) {
+static void fail_oom(reader_t *r)
+  _ensures(r->failed && r->oom)
+{
   r->failed = true;
   r->oom = true;
 }
@@ -314,7 +316,12 @@ static bool has(const reader_t *r)
 }
 
 /* Whether the character at the reader's place is `c`. */
-static bool at_char(const reader_t *r, uint32_t c) { return r->at < r->n && r->chars[r->at] == c; }
+static bool at_char(const reader_t *r, uint32_t c)
+  _requires(r->chars._length == r->n)
+  _ensures(return == (r->at < r->n && r->chars[r->at] == c))
+{
+  return r->at < r->n && r->chars[r->at] == c;
+}
 
 static void bump(reader_t *r) {
   if (!has(r)) return;

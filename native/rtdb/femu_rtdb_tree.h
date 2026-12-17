@@ -120,7 +120,8 @@ void femu_rtdb_tree_destroy(femu_rtdb_tree_t *tree);
 static inline const femu_rtdb_limits_t *femu_rtdb_tree_limits(const femu_rtdb_tree_t *tree) { return &tree->limits; }
 
 /* Whether the tree holds nothing. */
-bool femu_rtdb_tree_is_empty(const femu_rtdb_tree_t *tree);
+bool femu_rtdb_tree_is_empty(const femu_rtdb_tree_t *tree)
+  _ensures(return == (tree->store.entry_count == 0));
 
 /* --- Reads --- */
 

@@ -294,6 +294,16 @@ static bool array_index(_array const uint8_t *key, size_t len, uint64_t bound, u
   return value < bound;
 }
 
+static bool is_object(const femu_rtdb_json_t *json)
+  _ensures(return == (json->kind == FEMU_RTDB_JSON_OBJECT))
+{
+  return json->kind == FEMU_RTDB_JSON_OBJECT;
+}
+
+bool femu_rtdb_tree_is_empty(const femu_rtdb_tree_t *tree) {
+  return tree->store.entry_count == 0U;
+}
+
 #ifndef C2PULSE
 
 /* --- Allocation steps (the test hook fails a chosen one) --- */
@@ -661,7 +671,6 @@ bool femu_rtdb_tree_init(femu_rtdb_tree_t *tree, const femu_rtdb_limits_t *limit
 
 void femu_rtdb_tree_destroy(femu_rtdb_tree_t *tree) { femu_btree_destroy(&tree->store); }
 
-bool femu_rtdb_tree_is_empty(const femu_rtdb_tree_t *tree) { return tree->store.entry_count == 0U; }
 
 /* --- Reads --- */
 
@@ -1022,7 +1031,6 @@ static const femu_rtdb_json_t *find_member(const femu_rtdb_json_t *object, const
   return NULL;
 }
 
-static bool is_object(const femu_rtdb_json_t *json) { return json->kind == FEMU_RTDB_JSON_OBJECT; }
 
 bool femu_rtdb_json_has_server_value(const femu_rtdb_json_t *json) {
   /* The walk keeps its own stack of at most FEMU_RTDB_JSON_MAX_NESTING levels; deeper values are not read. */

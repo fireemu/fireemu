@@ -817,7 +817,10 @@ static bool rules_mode_allows(const rest_call_t *call)
   return femu_rtdb_access_allowed((uint32_t)call->access, call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL);
 }
 
-static femu_rtdb_requester_t requester_of(const rest_call_t *call) {
+static femu_rtdb_requester_t requester_of(const rest_call_t *call)
+  _ensures(return.auth == call->auth && return.now == call->now_ms &&
+           return.jar_dialect == !call->db->options.core.production_shapes)
+{
   femu_rtdb_requester_t who;
   who.auth = call->auth;
   who.now = call->now_ms;
@@ -1086,10 +1089,23 @@ static bool answer_shallow(rest_call_t *call, const femu_rtdb_tree_t *tree, cons
 
 /* `ranged`: whether a query's answer comes in query order: a range without a limit. A `startAt(null)` alone selects
  * everything and answers like a query that only orders; a limit answers in key order. */
+static bool range_is_ranged(uint32_t limit_kind, bool start, bool start_selects_all, bool end)
+  _ensures(return == (limit_kind == FEMU_RTDB_LIMIT_NONE && (end || (start && !start_selects_all))))
+{
+  return limit_kind == (uint32_t)FEMU_RTDB_LIMIT_NONE && (end || (start && !start_selects_all));
+}
+
+/* Whether a start bound is `startAt(null)`: inclusive, at `null`, before every key. */
+static bool start_selects_all(bool inclusive, bool at_null, uint32_t key_kind)
+  _ensures(return == (inclusive && at_null && key_kind == FEMU_RTDB_BOUND_KEY_MIN))
+{
+  return inclusive && at_null && key_kind == (uint32_t)FEMU_RTDB_BOUND_KEY_MIN;
+}
+
 static bool query_is_ranged(const femu_rtdb_query_t *query) {
-  bool everything = query->start.present && query->start.inclusive && query->start.value != NULL &&
-                    query->start.value->kind == FEMU_RTDB_JSON_NULL && query->start.key_kind == FEMU_RTDB_BOUND_KEY_MIN;
-  return query->limit_kind == FEMU_RTDB_LIMIT_NONE && (query->end.present || (query->start.present && !everything));
+  bool at_null = query->start.value != NULL && query->start.value->kind == FEMU_RTDB_JSON_NULL;
+  bool everything = start_selects_all(query->start.inclusive, at_null, (uint32_t)query->start.key_kind);
+  return range_is_ranged((uint32_t)query->limit_kind, query->start.present, everything, query->end.present);
 }
 
 /* `read`: the answer to a `GET`. False when memory ran out. */
@@ -1662,9 +1678,16 @@ static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice
 
 #include "femu_rtdb_coverage_viewer.h"
 
+/* Whether appending `len` bytes to `have` passes `max_bytes` (0: no bound). */
+static bool coverage_over(size_t have, size_t len, size_t max_bytes)
+  _ensures(return == (max_bytes > 0 && (_specint)have + (_specint)len > (_specint)max_bytes))
+{
+  return max_bytes > 0U && (len > max_bytes || have > max_bytes - len);
+}
+
 static bool coverage_append_bounded(femu_rtdb_text_t *out, const uint8_t *src, size_t len, size_t max_bytes,
                                     bool *too_large) {
-  if (max_bytes > 0U && (len > max_bytes || out->len > max_bytes - len)) {
+  if (coverage_over(out->len, len, max_bytes)) {
     *too_large = true;
     return false;
   }

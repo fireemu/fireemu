@@ -374,10 +374,7 @@ uint64_t femu_rtdb_rules_regex_debug_load_work(void);
 void *femu_rtdb_rules_alloc(size_t size);
 void *femu_rtdb_rules_realloc(void *ptr, size_t size);
 
-/* The Java character classes of the official emulator's reader, false above the Basic Multilingual Plane. */
-bool femu_rtdb_rules_java_identifier_start(uint32_t cp);
-bool femu_rtdb_rules_java_identifier_part(uint32_t cp);
-bool femu_rtdb_rules_java_space_separator(uint32_t cp);
-bool femu_rtdb_rules_java_format(uint32_t cp);
+/* The Java character classes of the official emulator's reader. */
+#include "femu_rtdb_rules_java_class.h"
 
 #endif

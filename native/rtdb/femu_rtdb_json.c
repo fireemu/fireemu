@@ -196,6 +196,12 @@ static bool array_index(_array const uint8_t *key, size_t key_len, uint64_t limi
   return true;
 }
 
+static bool is_container(const femu_rtdb_json_t *json)
+  _ensures(return == (json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY))
+{
+  return json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY;
+}
+
 #ifndef C2PULSE
 
 size_t femu_rtdb_java_double_layout(bool negative, const char *digits, size_t digit_count, int32_t exponent,
@@ -334,9 +340,6 @@ static femu_rtdb_json_t *json_new(femu_arena_t *arena, femu_rtdb_json_kind_t kin
   return json;
 }
 
-static bool is_container(const femu_rtdb_json_t *json) {
-  return json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY;
-}
 
 const femu_rtdb_json_t *femu_rtdb_json_member(const femu_rtdb_json_t *json, const char *key) {
   if (json->kind != FEMU_RTDB_JSON_OBJECT) {

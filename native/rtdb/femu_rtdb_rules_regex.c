@@ -119,6 +119,21 @@ static bool femu_rtdb_rules_regex_count(_array const uint16_t *units, size_t cou
   return true;
 }
 
+/* Whether `count` states (or subsets) are more than the reference's guard of 5000 allows: `count - 1 > 5000` in
+ * unsigned arithmetic, so 0 is over the guard too. */
+static bool guard_exceeded(uint64_t count)
+  _ensures(return == (count == 0 || count > 5001))
+{
+  return count - 1U > 5000U;
+}
+
+/* Whether a single-word automaton is longer than the guard allows. */
+static bool word_exceeds_guard(bool singleton, size_t unit_count)
+  _ensures(return == (singleton && unit_count > 5001))
+{
+  return singleton && unit_count > 5001U;
+}
+
 #ifndef C2PULSE
 
 #include "femu_rtdb_rules.h"
@@ -130,6 +145,7 @@ static bool femu_rtdb_rules_regex_count(_array const uint16_t *units, size_t cou
 
 /* The official emulator's guard: a determinization may visit this many subsets and one more. */
 #define GUARD_THRESHOLD 5000U
+_Static_assert(GUARD_THRESHOLD == 5000U, "guard_exceeded and word_exceeds_guard spell the guard out");
 /* The reference's bound on a product of two automata (regex_admission.rs:11, PROTOTYPE_STATES). */
 #define PRODUCT_STATES 20000U
 /* The reference's bound on the edges a complement adds (PROTOTYPE_EDGES). */
@@ -768,7 +784,7 @@ static bool graph_remove_dead(ctx_t *ctx, graph_t *g) {
 
 /* Refuses when `count` subsets is past the guard (`guard_count`). */
 static bool guard(ctx_t *ctx, uint64_t count) {
-  return count - 1U > GUARD_THRESHOLD ? fail(ctx, F_RESOURCE) : true;
+  return guard_exceeded(count) ? fail(ctx, F_RESOURCE) : true;
 }
 
 /* A walk over numbered subsets that builds a deterministic graph: the shared part of the determinization and of
@@ -1358,7 +1374,7 @@ static bool automaton_expand(ctx_t *ctx, const automaton_t *a, graph_t *out) {
  * the subsets met while reading it each hold a state further along the chain than any before. It is refused
  * without building the chain. */
 static bool word_passes_guard(ctx_t *ctx, const automaton_t *a) {
-  return a->singleton && a->unit_count > (size_t)GUARD_THRESHOLD + 1U ? fail(ctx, F_RESOURCE) : true;
+  return word_exceeds_guard(a->singleton, a->unit_count) ? fail(ctx, F_RESOURCE) : true;
 }
 
 static bool automaton_set_word(ctx_t *ctx, automaton_t *out, const uint16_t *units, size_t count) {
