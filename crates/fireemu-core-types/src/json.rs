@@ -138,21 +138,14 @@ struct Parser<'a> {
     text: &'a str,
     src: &'a [u8],
     pos: usize,
-    max_depth: usize,
 }
 
-/// Parses a complete JSON document with the default [`MAX_DEPTH`] nesting limit.
+/// Parses a complete JSON document.
 pub fn parse(text: &str) -> Result<JsonValue, JsonError> {
-    parse_with_max_depth(text, MAX_DEPTH)
-}
-
-/// Parses a complete JSON document with an explicit nesting depth budget.
-pub fn parse_with_max_depth(text: &str, max_depth: usize) -> Result<JsonValue, JsonError> {
     let mut p = Parser {
         text,
         src: text.as_bytes(),
         pos: 0,
-        max_depth,
     };
     p.ws();
     let v = p.value(0)?;
@@ -191,7 +184,7 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
-        if depth > self.max_depth {
+        if depth > MAX_DEPTH {
             return Err(self.err("nesting within the depth budget"));
         }
         match self.src.get(self.pos) {

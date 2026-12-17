@@ -25663,7 +25663,7 @@ fn custom_attributes_matches_all_45_production_lenient_recordings() {
 }
 
 #[test]
-fn custom_attributes_deep_nesting_survives_id_token_and_session_cookie() {
+fn custom_attributes_deep_nesting_matches_jwt_depth_budget() {
     let s = state();
     let (st, signup) = post(
         &s,
@@ -25673,18 +25673,19 @@ fn custom_attributes_deep_nesting_survives_id_token_and_session_cookie() {
     assert_eq!(st, 200, "{signup}");
     let uid = signup["localId"].as_str().unwrap();
 
-    // 70 levels of array nesting (148 bytes, well under 1,000 bytes, exceeds default json::MAX_DEPTH=64).
-    let deep = format!("{{\"nested\":{}{}}}", "[".repeat(70), "]".repeat(70));
-    assert!(deep.len() < 1_000);
+    // 63 levels of array nesting around a scalar reaches depth 64 inside the JWT payload object
+    // (the exact fireemu_core_types::json::MAX_DEPTH budget) and must survive ID token + session cookie.
+    let at_budget = format!("{{\"nested\":{}0{}}}", "[".repeat(63), "]".repeat(63));
+    assert!(at_budget.len() < 1_000);
     let (ust, ubody) = admin(
         &s,
         "POST",
         &format!("{ADMIN}/accounts:update"),
-        &json!({"localId": uid, "customAttributes": deep}),
+        &json!({"localId": uid, "customAttributes": at_budget}),
     );
     assert_eq!(ust, 200, "{ubody}");
 
-    // Sign in again to get a fresh ID token containing the 70-level custom claim.
+    // Sign in again to get a fresh ID token containing the 63-level custom claim.
     let (sst, sbody) = post(
         &s,
         &format!("{V1}/accounts:signInWithPassword"),
@@ -25702,6 +25703,25 @@ fn custom_attributes_deep_nesting_survives_id_token_and_session_cookie() {
     );
     assert_eq!(cst, 200, "{cbody}");
     assert!(cbody["sessionCookie"].as_str().is_some());
+
+    // 64 levels around a scalar would produce depth 65 in the JWT payload (over MAX_DEPTH=64)
+    // and is rejected cleanly at update time instead of minting an unverifiable ID token.
+    let over_budget = format!("{{\"nested\":{}0{}}}", "[".repeat(64), "]".repeat(64));
+    assert!(over_budget.len() < 1_000);
+    let (ost, obody) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts:update"),
+        &json!({"localId": uid, "customAttributes": over_budget}),
+    );
+    assert_eq!(ost, 400, "{obody}");
+    assert!(
+        obody["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("INVALID_CLAIMS : "),
+        "{obody}"
+    );
 }
 
 #[test]

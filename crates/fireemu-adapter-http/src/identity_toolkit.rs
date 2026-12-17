@@ -11351,6 +11351,9 @@ fn parse_custom_claims(attrs: &str) -> Result<CustomClaims, JsonResponse> {
             return Err(error(400, &format!("FORBIDDEN_CLAIM : {k}")));
         }
     }
+    if claims.exceeds_jwt_depth_budget() {
+        return Err(error(400, "INVALID_CLAIMS : Nesting depth limit exceeded"));
+    }
     // Production stores the original text verbatim and returns it unchanged in accounts:lookup
     // (sandbox recording auth-custom-attrs-lenient-20261217).
     Ok(claims.with_source(attrs))

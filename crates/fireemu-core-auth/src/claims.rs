@@ -272,8 +272,42 @@ impl CustomClaims {
         for (name, value) in entries {
             claims.insert(&name, value)?;
         }
+        if claims.exceeds_jwt_depth_budget() {
+            return Err(CustomClaimsError::NotAnObject);
+        }
         claims.source = Some(text.to_owned());
         Ok(claims)
+    }
+
+    /// Returns `true` when embedding these custom claims into a JWT payload object would exceed
+    /// `fireemu_core_types::json::MAX_DEPTH`.
+    #[must_use]
+    pub fn exceeds_jwt_depth_budget(&self) -> bool {
+        let max_depth = fireemu_core_types::json::MAX_DEPTH;
+        let mut stack: Vec<(&ClaimValue, usize)> = self.entries.values().map(|v| (v, 1)).collect();
+        while let Some((val, depth)) = stack.pop() {
+            if depth > max_depth {
+                return true;
+            }
+            match val {
+                ClaimValue::List(items) => {
+                    for item in items {
+                        stack.push((item, depth + 1));
+                    }
+                }
+                ClaimValue::Map(map) => {
+                    for v in map.values() {
+                        stack.push((v, depth + 1));
+                    }
+                }
+                ClaimValue::Null
+                | ClaimValue::Bool(_)
+                | ClaimValue::Int(_)
+                | ClaimValue::Float(_)
+                | ClaimValue::String(_) => {}
+            }
+        }
+        false
     }
 
     /// The same claims, remembered as set from `text` (the `customAttributes` value the
