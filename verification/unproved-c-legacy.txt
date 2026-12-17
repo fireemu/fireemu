@@ -4888,7 +4888,6 @@ native/services/femu_firestore_admin.c	femu_fs_admin_sweep_database
 native/services/femu_firestore_admin.c	femu_fs_admin_ttl_catalogs
 native/services/femu_firestore_admin.c	femu_fs_database_id_creatable
 native/services/femu_firestore_admin.c	fsa_add_ns
-native/services/femu_firestore_admin.c	fsa_base64_ok
 native/services/femu_firestore_admin.c	fsa_bucket_owner_claim
 native/services/femu_firestore_admin.c	fsa_bucket_owner_permits
 native/services/femu_firestore_admin.c	fsa_bulk_delete_documents
@@ -4901,7 +4900,6 @@ native/services/femu_firestore_admin.c	fsa_cfg_ttl
 native/services/femu_firestore_admin.c	fsa_collect_all_kv
 native/services/femu_firestore_admin.c	fsa_collect_key
 native/services/femu_firestore_admin.c	fsa_collect_kv
-native/services/femu_firestore_admin.c	fsa_collection_id_ok
 native/services/femu_firestore_admin.c	fsa_concurrency_name
 native/services/femu_firestore_admin.c	fsa_configured_id
 native/services/femu_firestore_admin.c	fsa_configured_of
@@ -5248,7 +5246,6 @@ native/services/femu_fs_pipeline.c	comparable
 native/services/femu_fs_pipeline.c	compare
 native/services/femu_fs_pipeline.c	concatenate
 native/services/femu_fs_pipeline.c	constant_operand
-native/services/femu_fs_pipeline.c	custom_gmt
 native/services/femu_fs_pipeline.c	document_name
 native/services/femu_fs_pipeline.c	draw_below
 native/services/femu_fs_pipeline.c	edit_map
@@ -5938,7 +5935,6 @@ native/services/femu_services.c	fs_advance_commit_clock
 native/services/femu_services.c	fs_after_first
 native/services/femu_services.c	fs_all_counts_capped_at_zero
 native/services/femu_services.c	fs_append_normalized_field_path
-native/services/femu_services.c	fs_ascii_ieq
 native/services/femu_services.c	fs_batch_get_order
 native/services/femu_services.c	fs_batch_value_problem
 native/services/femu_services.c	fs_batch_write_apply
@@ -5965,7 +5961,6 @@ native/services/femu_services.c	fs_cursor_typed_bytes_problem
 native/services/femu_services.c	fs_cut_to_micros
 native/services/femu_services.c	fs_database_exists_unprompted
 native/services/femu_services.c	fs_database_generation
-native/services/femu_services.c	fs_database_id_is_valid
 native/services/femu_services.c	fs_db_ruleset_clear
 native/services/femu_services.c	fs_db_ruleset_find
 native/services/femu_services.c	fs_db_ruleset_store
@@ -5980,8 +5975,6 @@ native/services/femu_services.c	fs_doc_name_refusal
 native/services/femu_services.c	fs_doc_not_found_msg
 native/services/femu_services.c	fs_document_typed_bytes_problem
 native/services/femu_services.c	fs_document_value_problem
-native/services/femu_services.c	fs_document_within_size_limit
-native/services/femu_services.c	fs_echo_len
 native/services/femu_services.c	fs_effective_value_keys
 native/services/femu_services.c	fs_err_text
 native/services/femu_services.c	fs_explain_add_used
@@ -6038,7 +6031,6 @@ native/services/femu_services.c	fs_index_fragment
 native/services/femu_services.c	fs_index_gate
 native/services/femu_services.c	fs_index_mode_json
 native/services/femu_services.c	fs_invalid_nested_entity
-native/services/femu_services.c	fs_is_default_database
 native/services/femu_services.c	fs_is_known_custom_method
 native/services/femu_services.c	fs_is_sdk_mock_token
 native/services/femu_services.c	fs_is_streaming_custom_method
@@ -6050,7 +6042,6 @@ native/services/femu_services.c	fs_json_enum_unspecified
 native/services/femu_services.c	fs_json_explain
 native/services/femu_services.c	fs_json_geopoint_problem
 native/services/femu_services.c	fs_json_int32
-native/services/femu_services.c	fs_json_is_i32
 native/services/femu_services.c	fs_json_keys_within
 native/services/femu_services.c	fs_json_nonnull_field
 native/services/femu_services.c	fs_json_null_payload
@@ -6073,12 +6064,10 @@ native/services/femu_services.c	fs_list_query_scalar
 native/services/femu_services.c	fs_listed_doc_cmp
 native/services/femu_services.c	fs_live_budget_cb
 native/services/femu_services.c	fs_load_database_rules
-native/services/femu_services.c	fs_lowercase_hyphenated_id_is_valid
 native/services/femu_services.c	fs_managed_retarget_value
 native/services/femu_services.c	fs_map_key_refusal
 native/services/femu_services.c	fs_mask_paths_are_valid
 native/services/femu_services.c	fs_monotonic_ns
-native/services/femu_services.c	fs_name_is_reserved
 native/services/femu_services.c	fs_name_size
 native/services/femu_services.c	fs_next_field_segment
 native/services/femu_services.c	fs_note_request_time
@@ -6091,7 +6080,6 @@ native/services/femu_services.c	fs_page_token_decode
 native/services/femu_services.c	fs_page_token_encode
 native/services/femu_services.c	fs_page_token_is_ours
 native/services/femu_services.c	fs_parent_doc_is_valid
-native/services/femu_services.c	fs_parse_bool_param
 native/services/femu_services.c	fs_parse_doc_name
 native/services/femu_services.c	fs_parse_double_text
 native/services/femu_services.c	fs_parse_json_read_selector
@@ -6110,8 +6098,6 @@ native/services/femu_services.c	fs_partition_sample_cmp
 native/services/femu_services.c	fs_partition_schema_refusal
 native/services/femu_services.c	fs_partition_strict_order
 native/services/femu_services.c	fs_partition_token_bound
-native/services/femu_services.c	fs_partition_token_parse
-native/services/femu_services.c	fs_partition_token_u64
 native/services/femu_services.c	fs_pb_explain_options
 native/services/femu_services.c	fs_pb_put_msg
 native/services/femu_services.c	fs_pb_put_str
@@ -6144,7 +6130,6 @@ native/services/femu_services.c	fs_reply_query_parse_refusal
 native/services/femu_services.c	fs_reply_schema_refusal
 native/services/femu_services.c	fs_reply_transcoder_refusal
 native/services/femu_services.c	fs_report_missing
-native/services/femu_services.c	fs_resolve_page_size
 native/services/femu_services.c	fs_resource_database
 native/services/femu_services.c	fs_rest_convert_write
 native/services/femu_services.c	fs_rest_decode_writes
@@ -6182,12 +6167,10 @@ native/services/femu_services.c	fs_rules_log_denial
 native/services/femu_services.c	fs_rust_debug_escapes
 native/services/femu_services.c	fs_rust_parse_int
 native/services/femu_services.c	fs_scan_children
-native/services/femu_services.c	fs_segment_is_simple_ident
 native/services/femu_services.c	fs_set_default_rules
 native/services/femu_services.c	fs_size_cmp
 native/services/femu_services.c	fs_slice_qsort_cmp
 native/services/femu_services.c	fs_sorted_inequality_fields
-native/services/femu_services.c	fs_space_width
 native/services/femu_services.c	fs_split_segments
 native/services/femu_services.c	fs_stored_reference_error
 native/services/femu_services.c	fs_stored_reference_problem
@@ -6247,7 +6230,6 @@ native/services/femu_services.c	grpc_fail
 native/services/femu_services.c	grpc_list_collection_ids
 native/services/femu_services.c	grpc_list_documents
 native/services/femu_services.c	grpc_partition_query
-native/services/femu_services.c	grpc_pb_int32
 native/services/femu_services.c	grpc_pb_next_field
 native/services/femu_services.c	grpc_pb_next_field_depth
 native/services/femu_services.c	grpc_reply
