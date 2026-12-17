@@ -57,6 +57,24 @@ def lenient_texts(count, seed=20261217):
         yield text
 
 
+def boundary_texts():
+    """Every escape at the edges of its range, as a value, as a name in a path, and in the text that a refusal quotes.
+
+    A name without quotes sends the text past the strict parser, which answers first."""
+    units = [0x1F, 0x20, 0x7F, 0x80, 0x9F, 0xA0, 0x7FF, 0x800, 0x2027, 0x2028, 0x2029, 0x202A, 0xD7FF, 0xE000, 0xFFFF]
+    digits = [f"\\u123{chr(code)}" for code in range(0x21, 0x7F) if chr(code) not in "\"\\"]
+    pairs = [f"\\u{high:04x}\\u{low:04x}" for high in (0xD800, 0xD801, 0xDBFF) for low in (0xDC00, 0xDC01, 0xDFFF)]
+    letters = [f"\\{chr(code)}" for code in range(0x21, 0x7F)]
+    raw = ["\x7f", "\x80", "\x9f", "\xa0", "\u07ff", "\u0800", "\u2027", "\u2028", "\u2029", "\u202a", "\uffff", "\U00010000", "\U0010ffff"]
+    for piece in [f"\\u{unit:04x}" for unit in units] + [f"\\u{unit:04X}" for unit in units] + digits + pairs + letters + raw:
+        yield from ["{a:'" + piece + "'}", "'" + piece + "'", "{'" + piece + "':[1,}"]
+    for piece in raw:
+        yield from ["{a:" + piece + "}", "{" + piece + " x", "[1,/*" + piece, "{a:1 //" + piece, piece]
+    yield from ["/*", "/**", "/*/", "/***/1", "{a=", "{a=>", "{a=>1}", "{a=1}", "/", "{a:1}/", "#", "//", "{a:1}//", '{"":[1,}']
+    yield from [")]}'", ")]}'\n", ")]}'\n{a:1}", " )]}'\n{a:1", ")]}'\n\n{a:1", "\ufeff", "\ufeff{a", "{a:'" + "x" * 2042 + "'}"]
+    yield from ["1e", "1e+", "1e-", "1e+5", "1e-5", "e5", "1ee5"]
+
+
 def check_production(native):
     """Production's own answers. A reserved name is refused by the account, not by the reader."""
     rows = json.loads((HERE / "custom_attributes_production.json").read_text())
@@ -78,28 +96,38 @@ def check_production(native):
 def plain(answer):
     """Leave out what is a matter of writing: 1 and 1.0, the order of names, and a name repeated in a quoted array."""
     head, mark, shown = answer.get("message", "").partition("Not a JSON Object: ")
+    if shown.startswith('"'):
+        return head, mark, shown
     value = answer["value"] if "value" in answer else json.loads(shown) if mark else None
     # C writes a number outside the range of a double as null.
     value = json.loads(json.dumps(value), parse_int=float, parse_constant=lambda name: None)
     return head, mark, json.dumps(value, sort_keys=True).replace("-0.0", "0.0")
 
 
-def unsafe(text):
-    """C does not read a text with these as Gson does: it refuses them in its own words."""
-    return bool(re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\\u[dD][89a-fA-F]|\\u00|\\[bf]|\\u.{0,3}[\U00010000-\U0010ffff]", text, re.S))
+def unsafe(text, accepted):
+    """C does not read a text with these as Gson does: it refuses it in its own words."""
+    text = re.sub(r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}", "", text)
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\\u[dD][89a-fA-F]|\\u.{0,3}[\U00010000-\U0010ffff]", text, re.S):
+        return True
+    # An escaped control character is a value like any other. Only a message does not show it.
+    return not accepted and bool(re.search(r"\\u00|\\[bf]", text))
 
 
 def compare_auth(native):
     # A control character in what a refusal quotes: the message is neither cut nor passed on.
-    controls = ['{"a":"\\u12' + chr(code) + '4"}' for code in (0, 1, 27, 127, 133)]
+    controls = ['{"a":"\\u12' + chr(code) + '4"}' for code in (0, 1, 27, 31, 127, 128, 133, 159)]
+    controls += [f'{{a:{quote}{chr(code)}{quote}}}' for code in (0, 1, 8, 11, 12, 14, 31) for quote in ('"', "'")]
+    controls += ["{a:b\x1f}", "{a\x1f:1}", '{a:"' + "x" * 2043 + '"}']
+    halves = [r"\ud800", r"\udbff", r"\udc00", r"\udfff", r"\ud800x", r"\ud800\ud800\udc00", r"\ud800\u0041", r"\udc00\ud800", "\\ud800\U00010000"]
+    controls += ['{a:"' + half + '"}' for half in halves]
     for text, answer in zip(controls, run([native, "auth"], controls)):
         if answer != {"message": REFUSED}:
             raise ValueError(f"{text!r} is answered with {answer}")
-    texts = list(dict.fromkeys([*cases("auth"), *lenient_texts(30000)]))
+    texts = list(dict.fromkeys([*cases("auth"), *boundary_texts(), *lenient_texts(30000)]))
     objects = own = failures = 0
     for text, c, gson_answer in zip(texts, run([native, "auth"], texts), run(gson(), texts)):
         objects += "value" in gson_answer
-        if c.get("message") == REFUSED and unsafe(text):
+        if c.get("message") == REFUSED and unsafe(text, "value" in gson_answer):
             own += 1
         elif plain(c) != plain(gson_answer):
             print(json.dumps([text, c, gson_answer]))

@@ -200,7 +200,7 @@ static inline bool gson_character(gson_reader_t *r, uint32_t *high, bool name) {
   }
   bool second = unit >= 0xDC00U && unit <= 0xDFFFU;
   if (second && *high != 0U) {
-        width = femu_gson_encode(0x10000U + ((*high - 0xD800U) << 10U) + (unit - 0xDC00U), decoded);
+    width = femu_gson_encode(0x10000U + ((*high - 0xD800U) << 10U) + (unit - 0xDC00U), decoded);
   } else if (second || *high != 0U) {
     r->refused = true; /* one half alone */
   }
