@@ -4711,6 +4711,7 @@ static bool storage_reserve_body(femu_server_t *srv, femu_conn_t *c, const femu_
 
 /* Compact the pipeline before reclaiming storage that belonged to the consumed request. */
 static void consume_http1_request(femu_conn_t *c, size_t consumed, bool storage) {
+  memset(&c->http1_chunk_resume, 0, sizeof(c->http1_chunk_resume));
   size_t rest = c->rlen - consumed;
   if (rest > 0U) memmove(c->rbuf, c->rbuf + consumed, rest);
   c->rlen = rest;
@@ -4803,16 +4804,16 @@ static bool remote_control_path(femu_slice_t path) {
 femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
                                         femu_http1_req_t *req) {
   femu_slice_t input = femu_slice_from_bytes(c->rbuf, c->rlen);
-  femu_wire_err_t we = femu_http1_parse_request_with_policy(input, max_body_bytes, &srv->host_policy, accept_chunked,
-                                                            &c->http1_origin, req);
+  femu_wire_err_t we = femu_http1_parse_request_resumable(input, max_body_bytes, &srv->host_policy, accept_chunked,
+                                                          &c->http1_origin, &c->http1_chunk_resume, req);
   if (we != FEMU_WIRE_ERR_OOM || c->http1_origin.needed == 0U || c->http1_origin.bytes != NULL) return we;
   /* Allocated once at the head limit, which bounds every origin-form, so the bytes never move while a request parsed
    * from this connection, or a copy of one, still points into them. */
   c->http1_origin.bytes = malloc(FEMU_HTTP1_MAX_HEADER_BYTES);
   if (c->http1_origin.bytes == NULL) return FEMU_WIRE_ERR_OOM;
   c->http1_origin.cap = FEMU_HTTP1_MAX_HEADER_BYTES;
-  return femu_http1_parse_request_with_policy(input, max_body_bytes, &srv->host_policy, accept_chunked,
-                                              &c->http1_origin, req);
+  return femu_http1_parse_request_resumable(input, max_body_bytes, &srv->host_policy, accept_chunked,
+                                            &c->http1_origin, &c->http1_chunk_resume, req);
 }
 
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {

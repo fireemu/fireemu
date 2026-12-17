@@ -307,6 +307,9 @@ typedef struct {
   /* The origin-form an HTTP/1.1 request at the head of `rbuf` needs built (`femu_http1_origin_t`), allocated at the
    * first such request and freed with the connection, so a parsed request and its copies stay valid as rbuf does. */
   femu_http1_origin_t http1_origin;
+  /* Where the chunked body at the head of `rbuf` was last left incomplete (`femu_http1_chunk_resume_t`); cleared with
+   * every request consumed. */
+  femu_http1_chunk_resume_t http1_chunk_resume;
 
   uint8_t *wbuf;
   size_t wpos;
