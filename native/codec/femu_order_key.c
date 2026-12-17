@@ -56,6 +56,7 @@ static inline size_t stuff_byte(_array uint8_t *dst, size_t at, uint8_t b)
   _requires(at <= dst._length && dst._length - at >= 2)
   _ensures(return == at + (b == 0 ? 2 : 1))
   _ensures(dst[at] == b && (b == 0 ==> dst[at + 1] == 255))
+  _ensures(_forall(size_t j, j < at ==> dst[j] == _old(dst[j])))
 {
   dst[at] = b;
   if (b != 0U) return at + 1U;

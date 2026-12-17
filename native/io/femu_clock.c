@@ -219,6 +219,7 @@ void femu_civil_from_days(int64_t days, int64_t *out_year, uint32_t *out_month, 
   }
 }
 
+/* `count` is 2 or 4: the fields of a date. */
 static bool parse_digits_u32(const uint8_t *b,
                              size_t len,
                              size_t *pos,
