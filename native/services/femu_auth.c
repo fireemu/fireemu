@@ -6712,7 +6712,10 @@ static uint64_t auth_session_seq(femu_slice_t session) {
   uint64_t seq = 0U;
   for (size_t i = 6U; session.len > 6U && memcmp(session.ptr, "vsess-", 6U) == 0 && i < session.len && i < 26U; i++) {
     if (session.ptr[i] < (uint8_t)'0' || session.ptr[i] > (uint8_t)'9') break;
-    seq = seq * 10U + (uint64_t)(session.ptr[i] - (uint8_t)'0');
+    uint64_t digit = (uint64_t)(session.ptr[i] - (uint8_t)'0');
+    /* A number past 2^64 - 1 sorts last instead of wrapping to a small one. */
+    if (seq > (UINT64_MAX - digit) / 10U) return UINT64_MAX;
+    seq = seq * 10U + digit;
   }
   return seq;
 }
