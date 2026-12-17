@@ -8,3 +8,4 @@ test_base_scale_re2
 test_base_scale_json
 test_base_scale_hosting
 test_base_scale_codec
+test_base_scale_server_chunked

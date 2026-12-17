@@ -26,7 +26,8 @@
   X(test_base_scale_re2)               \
   X(test_base_scale_json)              \
   X(test_base_scale_hosting)           \
-  X(test_base_scale_codec)
+  X(test_base_scale_codec)            \
+  X(test_base_scale_server_chunked)
 
 /* --- Helpers --- */
 
@@ -656,4 +657,69 @@ static void test_base_scale_codec(void) {
   bs_linear("Firestore Value array decode and order key", bs_build_pb_array, bs_run_pb_decode);
   bs_linear("Firestore Value map decode and order key", bs_build_pb_map, bs_run_pb_decode);
   bs_linear("Firestore Value array fields merged", bs_build_pb_array_merged, bs_run_pb_decode);
+}
+
+/* --- A server connection receiving a chunked upload --- */
+
+/* The server the shape is sent to (one per check, so every run meets the same state). */
+static femu_server_t *bs_server;
+
+/* A Storage media upload whose body is 1-byte chunks, about `n` bytes of framing in all. */
+static void bs_build_storage_chunked(bs_text_t *text, size_t n) {
+  bs_put(text, "POST /upload/storage/v1/b/demo-app.appspot.com/o?uploadType=media&name=scale.bin HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Type: application/octet-stream\r\n"
+               "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+  size_t start = text->len;
+  while (bs_room(text, start + n, 6U, 5U)) bs_put(text, "1\r\nx\r\n");
+  bs_put(text, "0\r\n\r\n");
+}
+
+/* Sends the request in 16 KiB writes, letting the server read each before the next (as a client on a slow link
+   would), and waits for the answer. */
+static void bs_run_server_chunked(const bs_text_t *text) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  CHECK(femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(bs_server->bound_storage_port);
+  (void)connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+  size_t sent = 0U;
+  char answer[64];
+  size_t got = 0U;
+  uint64_t give_up = femu_product_now_ms() + 120000U;
+  while (got < 12U) {
+    CHECK(femu_product_now_ms() < give_up);
+    if (sent < text->len) {
+      size_t piece = text->len - sent < 16384U ? text->len - sent : 16384U;
+      ssize_t w = write(fd, text->bytes + sent, piece);
+      if (w > 0) sent += (size_t)w;
+    }
+    (void)femu_server_step(bs_server, 0);
+    ssize_t r = read(fd, answer + got, sizeof(answer) - 1U - got);
+    if (r > 0) got += (size_t)r;
+    CHECK(r != 0 || got >= 12U);
+  }
+  answer[got] = '\0';
+  CHECK(sent == text->len && strncmp(answer, "HTTP/1.1 200", 12U) == 0);
+  close(fd);
+  (void)femu_server_step(bs_server, 0);
+}
+
+static void test_base_scale_server_chunked(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-app";
+  cfg.storage_port_enabled = true;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t *srv = (femu_server_t *)calloc(1U, sizeof *srv);
+  CHECK(srv != NULL && femu_server_init(srv, &cfg));
+  bs_server = srv;
+  bs_linear("Server: chunked upload in 16 KiB writes", bs_build_storage_chunked, bs_run_server_chunked);
+  femu_server_destroy(srv);
+  free(srv);
+  bs_server = NULL;
 }
