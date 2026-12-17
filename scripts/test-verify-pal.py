@@ -116,6 +116,11 @@ def exercise_include_names():
         "_include_pulse\r\n(Func_g, let x = 1)": ["Func_g"],
         "_include_pulse(Spec, let x = 1)\n_include_pulse(GlobalSpec, let y = 2)": [],
         'int a [[clang::annotate("pal-includes", "Glo" "bal_kT", 0)]];': ["Global_kT"],
+        # Second review, M1: escapes and prefixes are read as the compiler reads them.
+        'int a [[clang::annotate("pal\\x2dincludes", "Global_kT", 0)]];': ["Global_kT"],
+        'int a [[clang::annotate("pal\\055includes", "Struct_s", 0)]];': ["Struct_s"],
+        'int a [[clang::annotate("pal-" u8"includes", u8"Func_" "g", 0)]];': ["Func_g"],
+        'int a [[clang::annotate("pal-includes", "Glo\\142al_kT", 0)]];': ["Global_kT"],
     }
     with tempfile.TemporaryDirectory() as directory:
         for body, refused in cases.items():
@@ -130,7 +135,8 @@ def exercise_include_names():
                 found = re.findall(r"generates: (\w+)", str(error))
             assert found == refused, (body, found)
     assert diagnostics.include_names('x "pal-includes", "A" "B", y') == ["AB"]
-    for text in ('"pal-includes", u8"Global_kT"', '"pal-includes", "Glo\\x62al"', '"pal-includes", M'):
+    for text in ('"pal-includes", " Global_kT"', '"pal-includes", "Global_kT.fst x"', '"pal-includes", M',
+                 '"pal-includes", \'G\'', '"pal-includes", "\\q"'):
         try:
             diagnostics.include_names(text)
         except ValueError:
@@ -189,6 +195,17 @@ def exercise_unchecked():
                 table.replace("Seq.index var_kT", "Seq.index other_kT")):
         assert diagnostics.unchecked(bad, "Global_kT.fst"), bad
     assert diagnostics.unchecked(table, "Global_kU.fst") and diagnostics.unchecked(table, "Spec.fst")
+    # Second review, M2: anything besides the header, the axioms and the global's value could redefine a name the
+    # axioms use, so then no axiom is allowed.
+    for extra in ("type ptr = False\n", "let is_null _ = true\n", "  let is_null _ = true\n", "  open X\n",
+                  "let var_kT2 = 1\n", "noeq type struct_bad = | A\n"):
+        assert diagnostics.unchecked(table + extra, "Global_kT.fst"), extra
+        assert diagnostics.unchecked(extra + table, "Global_kT.fst"), extra
+    assert diagnostics.unchecked(table.replace("(const_seq_with_len [1; 2])",
+                                               "(const_seq_with_len [1; 2]) type ptr = False"), "Global_kT.fst")
+    headed = table.replace("module Global_kT\n", "module Global_kT\n#lang-pulse\nopen Pulse\nmodule Seq = FStar.Seq\n"
+                                                "#set-options \"--z3rlimit 40\"\nopen Struct_box\n")
+    assert diagnostics.unchecked(headed, "Global_kT.fst") is None, diagnostics.unchecked(headed, "Global_kT.fst")
     # gate-fixes Neon review: an offset past 2^32 bytes, and a fake constant value inside a string, give nothing.
     huge = table.replace("SizeT.v o == 4 * SizeT.v i", "SizeT.v o == 18446744073709551616 * SizeT.v i")
     assert diagnostics.unchecked(huge, "Global_kT.fst"), huge
@@ -300,6 +317,19 @@ def exercise_plan(root):
     # The caller states a stronger contract than the callee proves.
     stronger = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + CONTRACT.replace("x > 0", "False")})
     assert "no registered kernel proves" in scenario("stronger", stronger, callee, deps)
+    # Second review, M3: a block on a line of its own inside the contract is no body; only the implementation's final
+    # block is cut, so what follows the inner block is compared.
+    braced = "fn func_g (x: int\n{\n  x > 0\n})\n  requires emp\n  ensures pure (CLAIM)\n"
+    inner = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + braced.replace("CLAIM", "False")})
+    proved = dict(callee, **{"Func_g.fst": "module Func_g\n" + HEADER + braced.replace("CLAIM", "True") + "{\n  ()\n}"})
+    assert "no registered kernel proves" in scenario("braced-stronger", inner, proved, deps)
+    same = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + braced.replace("CLAIM", "True")})
+    assert scenario("braced-same", same, proved, deps) is None
+    # A string that holds a brace does not end the interface either.
+    quoted = 'fn func_g (x: int)\n  requires pure (\"\n{\n\" == \"\n{\n\")\n  ensures pure (CLAIM)\n'
+    inner = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + quoted.replace("CLAIM", "False")})
+    proved = dict(callee, **{"Func_g.fst": "module Func_g\n" + HEADER + quoted.replace("CLAIM", "True") + "{\n  ()\n}"})
+    assert "no registered kernel proves" in scenario("quoted-stronger", inner, proved, deps)
     # No kernel proves g any more: the caller cannot go on trusting it.
     assert "no registered kernel proves" in scenario("unregistered", caller, callee, deps, registered=False)
     # The kernel proves g in FuncImpl_g.fst, which also opens the interface of g's own callee h (proved in the same
