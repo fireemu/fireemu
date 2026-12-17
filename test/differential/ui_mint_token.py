@@ -47,7 +47,9 @@ def run_scenario(binary: Path, workdir: Path) -> dict:
     cfg_path = workdir / "fireemu.json"
     cfg_path.write_text(json.dumps(cfg) + "\n", encoding="utf-8")
     proc = subprocess.Popen(
-        [str(binary), "up", "--ui-port", str(ui_port), "--config", str(cfg_path), "--project", "demo-app", "--ready-file", str(ready_file)],
+        # Storage starts by default; a free port keeps a busy 9199 from failing the comparison.
+        [str(binary), "up", "--ui-port", str(ui_port), "--storage-port", "0", "--config", str(cfg_path), "--project",
+         "demo-app", "--ready-file", str(ready_file)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,

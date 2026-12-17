@@ -51,6 +51,14 @@ run_kernel() {
     mod_cache="$FEMU_SCRATCH/checked_$label"
   fi
   mkdir -p "$mod_cache"
+  # F* checks only the modules named on its command line and loads their dependencies unchecked. The plan
+  # (`check-pal-diagnostics.py --plan`) lists every generated module the kernels depend on, in F*'s order, apart from
+  # callees' interfaces that another registered kernel proves; they are checked here first.
+  while IFS= read -r module; do
+    # shellcheck disable=SC2086
+    "$fstar" $FSTAR_FLAGS --include "$pal_root/pulse" --include "$out" \
+      --cache_checked_modules --cache_dir "$mod_cache" "$out/$module"
+  done < "$out/.dependencies"
   for fn in "$@"; do
     verified=0
     for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
@@ -93,16 +101,34 @@ verify_kernel() {
     cp proof/fstar/Utf16.fst "$out/"
     "$fstar" --report_assumes error "$out/Utf16.fst"
   fi
-  digest=$(
-    {
-      printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$*"
-      for fst in "$out"/*.fst; do
-        basename "$fst"
-        cat "$fst"
-      done
-    } | femu_sha256_stdin
-  )
-  femu_schedule "$label" "$digest" run_kernel "$label" "$@"
+  printf '%s\t%s\t%s\n' "$label" "$src" "$*" >> "$FEMU_SCRATCH/kernels.tsv"
+}
+
+# schedule_kernels: once every kernel is translated, plan what each may depend on (it needs all the translations, to
+# find the kernel that proves a callee's contract), then schedule one job per translation unit. The cache key is the
+# generated Pulse modules with the plan: what is checked first and which kernels vouch for the callees, so removing
+# or changing a callee's registration reruns its callers.
+schedule_kernels() {
+  dependency_cache="$FEMU_CACHE_DIR/dependencies"
+  if [ "$FEMU_NO_CACHE" = "1" ]; then
+    dependency_cache="$FEMU_SCRATCH/dependencies"
+  fi
+  python3 -I scripts/check-pal-diagnostics.py --plan "$FEMU_SCRATCH" "$fstar" "$pal_root/pulse" "$dependency_cache" "$FEMU_JOBS"
+  while IFS="$(printf '\t')" read -r label src fns; do
+    out="$FEMU_SCRATCH/$label"
+    digest=$(
+      {
+        printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nsrc=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$src" "$fns"
+        for fst in "$out"/*.fst "$out"/*.fsti "$out/.dependencies" "$out/.trust"; do
+          [ -f "$fst" ] || continue
+          basename "$fst"
+          cat "$fst"
+        done
+      } | femu_sha256_stdin
+    )
+    # shellcheck disable=SC2086
+    femu_schedule "$label" "$digest" run_kernel "$label" $fns
+  done < "$FEMU_SCRATCH/kernels.tsv"
 }
 
 FEMU_SUMMARY_RE='^pal-summary:'
@@ -474,7 +500,7 @@ verify_kernel "femu_fs_admin_text" "native/services/femu_fs_admin_text.h" femu_f
 verify_kernel "femu_fs_partition_token" "native/services/femu_fs_partition_token.h" femu_fs_partition_token
 # lane prove-rtdb-all: Realtime Database rules reader (white space, comments, format characters, lookahead), evaluator (UTF-8 decoding, case exceptions, methods), REST (array indexes, WebSocket fragment counts), request numbers
 verify_kernel "femu_rtdb_lex_scan" "native/rtdb/femu_rtdb_rules_lex_scan.h" femu_rtdb_lex_is_format femu_rtdb_lex_is_line_terminator femu_rtdb_lex_is_space femu_rtdb_lex_past_format femu_rtdb_lex_line_end femu_rtdb_lex_closes_at femu_rtdb_lex_close_star femu_rtdb_lex_digit_ahead femu_rtdb_lex_after_lookahead femu_rtdb_lex_next_is femu_rtdb_lex_space_step femu_rtdb_lex_space_end
-verify_kernel "femu_rtdb_rules_parse_all" "native/rtdb/femu_rtdb_rules_parse.c" femu_rtdb_rules_java_space_separator femu_rtdb_rules_java_format is_radix_digit has_char fail_oom past_format skip_format peek_digit after_lookahead lex_next_is
+verify_kernel "femu_rtdb_rules_parse_all" "native/rtdb/femu_rtdb_rules_parse.c" femu_rtdb_rules_java_space_separator femu_rtdb_rules_java_format is_radix_digit has_char fail_oom past_format skip_format peek_digit after_lookahead lex_next_is femu_rtdb_lex_past_format femu_rtdb_lex_digit_ahead femu_rtdb_lex_after_lookahead femu_rtdb_lex_next_is
 verify_kernel "femu_rtdb_rules_eval_scan" "native/rtdb/femu_rtdb_rules_eval_scan.h" femu_rtdb_eval_utf8_next femu_rtdb_eval_case_differs femu_rtdb_eval_is_string_method femu_rtdb_eval_is_snapshot_method femu_rtdb_eval_takes_arguments femu_rtdb_eval_case_index femu_rtdb_eval_decimal_digit femu_rtdb_eval_url_kept femu_rtdb_eval_unit_point femu_rtdb_eval_hex_upper
 verify_kernel "femu_rtdb_rest_scan_all" "native/rtdb/femu_rtdb_rest_scan.h" femu_rtdb_rest_decimal_step femu_rtdb_rest_index_key femu_rtdb_rest_array_length femu_rtdb_ws_fragment_count
 verify_kernel "femu_rtdb_request_all" "native/rtdb/femu_rtdb_request.c" is_digit is_alpha digits_end decimal_grammar femu_rtdb_escapes_well_formed unicode_space_width java_space_width femu_rtdb_parse_i64 femu_rtdb_callback_is_safe
@@ -504,7 +530,16 @@ verify_kernel "femu_rtdb_sse_query_all" "native/rtdb/femu_rtdb_sse_query.h" femu
 verify_kernel "femu_rtdb_push_id_all" "native/rtdb/femu_rtdb_push_id.c" femu_rtdb_split_mix
 verify_kernel "femu_rtdb_options_all" "native/rtdb/femu_rtdb_options.h" femu_rtdb_options_init
 verify_kernel "femu_rtdb_ws_order" "native/rtdb/femu_rtdb_ws_order.h" femu_rtdb_ws_order
-verify_kernel "femu_rtdb_regex_guard" "native/rtdb/femu_rtdb_rules_regex.c" guard_exceeded word_exceeds_guard
+verify_kernel "femu_rtdb_regex_guard" "native/rtdb/femu_rtdb_rules_regex.c" guard_exceeded word_exceeds_guard strings_adjacent_at_end
+verify_kernel "femu_rtdb_ws_index" "native/rtdb/femu_rtdb_ws_index.h" femu_rtdb_ws_index_room femu_rtdb_ws_index_capacity femu_rtdb_ws_index_next femu_rtdb_ws_index_home femu_rtdb_ws_probe_step femu_rtdb_ws_journal_room femu_rtdb_ws_journal_grow femu_rtdb_ws_hashed_after_add femu_rtdb_ws_hash_ordered femu_rtdb_ws_keys_room femu_rtdb_ws_window_full femu_rtdb_ws_window_holds femu_rtdb_ws_window_end_moves
+verify_kernel "femu_rtdb_ws_hash" "native/rtdb/femu_rtdb_ws_hash.h" femu_rtdb_sip_rotl13 femu_rtdb_sip_rotl16 femu_rtdb_sip_rotl17 femu_rtdb_sip_rotl21 femu_rtdb_sip_rotl32 femu_rtdb_sip_add femu_rtdb_sip_round femu_rtdb_sip_absorb femu_rtdb_sip_le64 femu_rtdb_sip_last
+verify_kernel "femu_rtdb_sorted" "native/rtdb/femu_rtdb_sorted.h" femu_rtdb_sorted_common femu_rtdb_sorted_then femu_rtdb_bisect_mid femu_rtdb_bisect_lo femu_rtdb_bisect_hi femu_rtdb_first_repeat_step femu_rtdb_credentials_ambiguous
 verify_kernel "femu_rtdb_json_kinds" "native/rtdb/femu_rtdb_json.c" is_container
+# Auth and Storage request checks (lane prove-auth-storage).
+verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
+verify_kernel "femu_svc_ascii" "native/services/femu_svc_ascii.h" femu_svc_lower femu_svc_ieq femu_svc_prefix femu_svc_find femu_svc_after_last femu_svc_blank_end femu_svc_blank_start
+verify_kernel "femu_storage_scan" "native/services/femu_storage_scan.h" femu_storage_bucket_name_ok femu_storage_header_safe femu_storage_empty_segment femu_storage_unreadable_name femu_storage_no_control femu_storage_object_name_ok femu_storage_object_name_violation femu_storage_plus_decimal femu_storage_range_window femu_storage_range femu_storage_star femu_storage_any_case_unit femu_storage_declared_total femu_storage_span femu_storage_content_spec femu_storage_content_range femu_storage_open_range femu_storage_csv_count
+verify_kernel "femu_auth_scan" "native/services/femu_auth_scan.h" auth_is_ascii_space auth_sat_add_i64 auth_sat_sub_i64 auth_millis_whole_second auth_keypad_digit femu_auth_phone_byte auth_js_space_len femu_auth_control_at femu_auth_has_control femu_auth_utf8_chars femu_auth_utf16_units femu_auth_uid_refusal femu_auth_password_refusal femu_auth_email_identifier femu_auth_http_uri femu_auth_scheme_rest femu_auth_uri_absolute femu_auth_refresh_number femu_auth_key_at femu_auth_query_has_key
 # femu-registry-end
+schedule_kernels
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

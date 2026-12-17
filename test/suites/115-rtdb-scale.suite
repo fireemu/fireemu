@@ -1,0 +1,9 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# MiB規模の入力で、主な入口の処理時間が線形に伸びることを確かめる（二乗で伸びると落ちる）。
+test_rtdb_scale_path
+test_rtdb_scale_query
+test_rtdb_scale_json
+test_rtdb_scale_body
+test_rtdb_scale_rules_file
+test_rtdb_scale_regex
+test_rtdb_scale_ws

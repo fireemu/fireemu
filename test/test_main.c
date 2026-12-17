@@ -31089,6 +31089,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_functions_database.inc"
 #include "test_functions_codebases.inc"
 #include "test_rtdb_13.inc"
+#include "test_rtdb_scale.inc"
 #include "test_fs_json_syntax.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
@@ -31618,6 +31619,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_RTDB_12(X) \
   FEMU_TEST_SUITES_RTDB_12B(X) \
   FEMU_TEST_SUITES_RTDB_13(X) \
+  FEMU_TEST_SUITES_RTDB_SCALE(X) \
   FEMU_TEST_SUITES_FS_JSON_SYNTAX(X)
 
 typedef struct {

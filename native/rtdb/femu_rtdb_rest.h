@@ -79,10 +79,13 @@ typedef struct {
   femu_slice_t value;
 } femu_rtdb_param_t;
 
-/* The decoded query parameters of a target, in first occurrence order, the last of a repeated name kept. */
+/* The decoded query parameters of a target, in first occurrence order, the last of a repeated name kept. When `count`
+ * is at least 16, `by_name` lists the items in the order of their names (bytes, then length) so that a lookup is a
+ * binary search; below that it is not set and not read, and a lookup scans. Only `femu_rtdb_split_target` fills it. */
 typedef struct {
   femu_rtdb_param_t *items;
   size_t count;
+  const size_t *by_name;
 } femu_rtdb_params_t;
 
 /* The value of `%XX` given its two digits, or -1 when either is not a hexadecimal digit. */

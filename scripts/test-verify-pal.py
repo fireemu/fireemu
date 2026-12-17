@@ -2,6 +2,7 @@
 """Exercise the real PAL launcher with a translator that exits zero even on diagnostics."""
 
 import csv
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -39,6 +40,10 @@ if body != "Missing":
 '''
 FSTAR = """#!/bin/sh
 if [ "$1" = --version ]; then echo fixture; exit 0; fi
+if [ "$1" = --locate_lib ]; then echo "$PWD/fstar-library"; exit 0; fi
+for arg in "$@"; do
+  if [ "$arg" = --dep ]; then printf 'ALL_FST_FILES= \\\n\tFuncImpl_example.fst\n\nFuncImpl_example.fst.checked: FuncImpl_example.fst\n'; exit 0; fi
+done
 echo checked >> calls
 """
 
@@ -88,6 +93,354 @@ def exercise(root):
         print(f"PAL diagnostics: {index} cases passed")
 
 
+def load_diagnostics():
+    spec = importlib.util.spec_from_file_location("diagnostics", ROOT / "scripts/check-pal-diagnostics.py")
+    diagnostics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(diagnostics)
+    return diagnostics
+
+
+def exercise_unchecked():
+    """The constructs that let F* accept a module without proving it, and lookalikes that do not."""
+    diagnostics = load_diagnostics()
+    refused = ["let f () : Lemma False = admit ()", "let f () : Lemma False = admitP False", "assume val x : False",
+               "let f () : Lemma False = assume False", "let f = magic ()", "let f : False = unsafe_coerce ()",
+               "let f () : Lemma False = _ by (tadmit ())", "#push-options \"--admit_smt_queries true\"",
+               "#set-options \"--lax\"", "#reset-options \"--z3rlimit 10 --warn_error -19\"",
+               "#push-options \"--report_assumes warn\"", "(* contract dropped: unsupported *)",
+               # A comment between the pragma and its options, and tactics that admit (second review).
+               "#push-options // bypass\n\"--report_assumes warn\"\nlet f () : Lemma False = assert False by (admit_all ())",
+               "#set-options (* c *) \"--warn_error -19\"", "let f () : Lemma False = assert False by (admit1 ())",
+               "let f () : Lemma False = FStar.Tactics.V2.admit_all ()", "#set-options \"--no_smt\"",
+               "#set-options \"--z3cliopt smt.timeout=1\"", "#push-options \"--unsafe_tactic_exec\"",
+               "friend FStar.Ghost", "#lang-fstar", "#reset-options", "#push-options \"--z3rlimit 1;--lax\"",
+               "(* never closed",
+               # Third review, M3: a character literal that holds a quote must not open a string that hides the rest.
+               "let _ = '\"'\nlet boom () : Lemma False = FStar.Pervasives.unsafe_coerce ()",
+               "let _ = '\"'\nfriend FStar.Ghost", "let _ = '\\''\nlet f () : Lemma False = admit ()",
+               "let _ = '\\\\' let s = \"\\\"\" let f () : Lemma False = admit ()",
+               "let _ = ''' let f () : Lemma False = admit () (* ' *)", "let s = \"never closed",
+               # A quote that starts neither a character literal nor a type variable: F* may read it otherwise.
+               "let _ = '\\q' \"", "let x = ' (* *)",
+               # Fourth review, 2: a number takes no prime, so `0'"'` is 0 and a character literal.
+               "let _ = (fun (_:int) (_:FStar.Char.char) -> ()) 0'\"'\nlet boom () : Lemma False = admit ()\n// \""]
+    accepted = ["#push-options \"--z3rlimit 80 --fuel 2\"\nlet f () : Lemma True = ()\n#pop-options",
+                "let assumption_free = 1", "let relaxed = 2",
+                "fn func_femu_stream_keepalive_admit () { true }", "#set-options \"--z3rlimit 40\"",
+                "#push-options \"--fuel 1 --ifuel 1 --split_queries always\"", "#restart-solver",
+                "(* an admit in a comment, (* nested *) too *) let x = 1", "let message = \"never admit\"",
+                "fn f (#perm_s: perm) (#val_s: erased int)\n  requires emp\n  ensures emp\n{ () }",
+                # Character literals, type variables and primes are neither strings nor comments.
+                "let quote = '\"' let paren = '(' let star = '*' let c = '\\'' let x' = 1 let x'' = x'",
+                "let id (x: 'a) : 'a = x let n = '\\n' let h = '\\x41' let u = '\\u0041' let q = '''",
+                "let utf = 'é' let s = \"(* not a comment\" let t = \"it's\"",
+                # A pragma's name inside a string is no pragma (third review, S1).
+                "let tag = \"#set-options\" let alias = \"#utf-8\""]
+    for source in refused:
+        assert diagnostics.unchecked(source), source
+    for source in accepted:
+        assert diagnostics.unchecked(source) is None, (source, diagnostics.unchecked(source))
+    print(f"Unchecked F*: {len(refused) + len(accepted)} cases passed")
+
+
+PLAN_FSTAR = """#!/bin/sh
+if [ "$1" = --locate_lib ]; then echo "$FIXTURE_LIBRARY"; exit 0; fi
+if [ "$1" = --version ]; then echo fixture; exit 0; fi
+cat deps.txt
+"""
+HEADER = "open Pulse\n"
+CONTRACT = "fn func_g (x: int)\n  requires emp\n  ensures pure (x > 0)\n"
+
+
+def dependency_output(files, rules, silent=()):
+    """What `fstar --dep full` prints: the files in F*'s order, and a rule with the direct dependencies of each (but
+    the `silent` ones)."""
+    text = "ALL_FST_FILES= \\\n" + "".join(f"\t{name} \\\n" for name in files) + "\n"
+    rules = dict(rules, **{name: [] for name in files if name not in rules})
+    for name, needs in rules.items():
+        if name in silent:
+            continue
+        text += f"{name}.checked: \\\n\t{name}" + "".join(f" \\\n\t{need}.checked" for need in needs) + "\n\n"
+    return text
+
+
+def contract(function, claim="x > 0"):
+    return f"fn func_{function} (x: int)\n  requires emp\n  ensures pure ({claim})\n"
+
+
+def exercise_plan(root):
+    """What `--plan` trusts: a callee's interface only when a registered kernel proves the same contract against the
+    same generated modules, by F*'s dependency rules, and never in a cycle of kernels; any other generated module is
+    checked, refused if it switches checking off, and must come from the translation or the libraries."""
+    diagnostics = load_diagnostics()
+    fstar = root / "fstar"
+    fstar.write_text(PLAN_FSTAR)
+    fstar.chmod(0o700)
+    (root / "pulse").mkdir()
+    (root / "pulse/Pulse.fst").write_text("module Pulse")
+    os.environ["FIXTURE_LIBRARY"] = str(root / "library")
+    cases = 0
+
+    def run_plan(name, kernels, silent=()):
+        """kernels: (label, source, functions, files, rules, listing or None for every file the rules name). The
+        caller's rules leave out the files in `silent`."""
+        nonlocal cases
+        cases += 1
+        scratch = root / name
+        rows = []
+        for label, source, functions, files, rules, listing in kernels:
+            (scratch / label).mkdir(parents=True)
+            for file, text in files.items():
+                (scratch / label / file).write_text(text)
+            if listing is None:
+                listing = list(dict.fromkeys([need for needs in rules.values() for need in needs] + list(rules)))
+            (scratch / label / "deps.txt").write_text(dependency_output(listing, rules, silent if label == "caller" else ()))
+            rows.append(f"{label}\t{source}\t{' '.join(functions)}")
+        (scratch / "kernels.tsv").write_text("\n".join(rows) + "\n")
+        try:
+            diagnostics.plan(scratch, str(fstar), str(root / "pulse"), scratch / "cache", 2)
+        except ValueError as error:
+            return str(error)
+        return None
+
+    def scenario(name, caller_files, callee_files, deps, registered=True, caller_rules=None, callee_rules=None,
+                 silent=()):
+        caller_rules = caller_rules or {"FuncImpl_f.fst": ["Func_g.fsti"]}
+        callee_rules = callee_rules or {"Func_g.fst": []}
+        kernels = [("caller", "a.c", ["f"], caller_files, caller_rules, deps)]
+        if registered:
+            kernels.append(("callee", "b.c", ["g"], callee_files, callee_rules, None))
+        else:
+            (root / name / "callee").mkdir(parents=True)
+            for file, text in callee_files.items():
+                (root / name / "callee" / file).write_text(text)
+        return run_plan(name, kernels, silent)
+
+    caller = {"FuncImpl_f.fst": "module FuncImpl_f\nfn func_f () { () }", "Spec.fst": "module Spec\nlet v = 1",
+              "Func_g.fsti": "module Func_g\n" + HEADER + CONTRACT}
+    callee = {"Func_g.fst": "module Func_g\n" + HEADER + CONTRACT + "{\n  ()\n}", "Spec.fst": "module Spec\nlet v = 1"}
+    deps = ["Spec.fst", "Func_g.fsti", "FuncImpl_f.fst"]
+    assert scenario("trusted", caller, callee, deps) is None
+    assert (root / "trusted/caller/.trust").read_text() == "g callee b.c\n"
+    assert (root / "trusted/caller/.dependencies").read_text() == "Spec.fst\n"
+    # The caller states a stronger contract than the callee proves.
+    stronger = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + CONTRACT.replace("x > 0", "False")})
+    assert "no registered kernel proves" in scenario("stronger", stronger, callee, deps)
+    # No kernel proves g any more: the caller cannot go on trusting it.
+    assert "no registered kernel proves" in scenario("unregistered", caller, callee, deps, registered=False)
+    # The kernel proves g in FuncImpl_g.fst, which also opens the interface of g's own callee h (proved in the same
+    # kernel): still the same contract.
+    def opening_kernels(open_line, interface_h=None):
+        files = {"FuncImpl_g.fst": "module FuncImpl_g\n" + HEADER + open_line + "\n" + CONTRACT + "{\n  ()\n}",
+                 "FuncImpl_h.fst": "module FuncImpl_h\n" + contract("h", "True") + "{\n  ()\n}",
+                 "Func_h.fsti": interface_h or "module Func_h\n" + contract("h", "True"),
+                 "Spec.fst": "module Spec\nlet v = 1"}
+        rules = {"FuncImpl_g.fst": ["Func_h.fsti", "Spec.fst"], "FuncImpl_h.fst": [], "Func_h.fsti": []}
+        return [("caller", "a.c", ["f"], caller, {"FuncImpl_f.fst": ["Func_g.fsti"]}, deps),
+                ("callee", "b.c", ["g", "h"], files, rules, None)]
+    found = run_plan("opens-callee", opening_kernels("open Func_h"))
+    assert found is None, found
+    # Any other open still counts: the interfaces then differ.
+    assert "no registered kernel proves" in run_plan("opens-other", opening_kernels("open Spec"))
+    # An opened Func_h that declares more than func_h could change what a name in the contract means: it counts,
+    # whether the extra declaration follows the signature, precedes it, or is indented.
+    for name, extra in (("after", "\nlet x = 0"), ("indented", "\n  val x : int")):
+        loaded = "module Func_h\n" + contract("h", "True") + extra
+        assert "no registered kernel proves" in run_plan(f"opens-{name}", opening_kernels("open Func_h", loaded))
+    before = "module Func_h\nlet x = 0\n" + contract("h", "True")
+    assert "no registered kernel proves" in run_plan("opens-before", opening_kernels("open Func_h", before))
+    # An `_include_pulse(Func_g, ...)` module is an implementation the caller does not prove.
+    injected = dict(caller, **{"Func_g.fst": "module Func_g\nlet boom () : Lemma False = admit ()"})
+    assert "does not prove" in scenario("injected", injected, callee, deps + ["Func_g.fst"])
+    # The contract reads a specification module whose text differs from the callee's.
+    spec = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + CONTRACT.replace("x > 0", "x > Spec.v")})
+    other = dict(callee, **{"Func_g.fst": callee["Func_g.fst"].replace("x > 0", "x > Spec.v"),
+                            "Spec.fst": "module Spec\nlet v = 0"})
+    uses_spec = {"FuncImpl_f.fst": ["Func_g.fsti"], "Func_g.fsti": ["Spec.fst"]}
+    assert "no registered kernel proves" in scenario("spec", spec, other, deps, caller_rules=uses_spec,
+                                                     callee_rules={"Func_g.fst": ["Spec.fst"]})
+    # An interface of a specification module is checked too.
+    fsti = dict(caller, **{"Spec.fsti": "module Spec\nassume val boom : unit -> Lemma False"})
+    assert "switches checking off" in scenario("fsti", fsti, callee, ["Spec.fsti"] + deps)
+    # A module from outside the translation and the libraries, and one that shadows a library module.
+    assert "outside the translation" in scenario("outside", caller, callee, ["../elsewhere/Evil.fst"] + deps)
+    shadow = dict(caller, **{"Pulse.fst": "module Pulse"})
+    assert "named like a library module" in scenario("shadow", shadow, callee, ["Pulse.fst"] + deps)
+
+    # Third review, M2: what the contract reads is F*'s dependency closure, not the names the interface spells out.
+    # `Spec` includes `Helper` (or names it through `module H = Helper`), and the two Helpers differ.
+    reads = CONTRACT.replace("x > 0", "Spec.p x")
+    included = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + reads,
+                               "Spec.fst": "module Spec\ninclude Helper", "Helper.fst": "module Helper\nlet p x = false"})
+    helper = dict(callee, **{"Func_g.fst": "module Func_g\n" + HEADER + reads + "{\n  ()\n}",
+                             "Spec.fst": "module Spec\ninclude Helper", "Helper.fst": "module Helper\nlet p x = x = x"})
+    through = {"FuncImpl_f.fst": ["Func_g.fsti"], "Func_g.fsti": ["Spec.fst"], "Spec.fst": ["Helper.fst"]}
+    proved_through = {"Func_g.fst": ["Spec.fst"], "Spec.fst": ["Helper.fst"]}
+    assert "no registered kernel proves" in scenario("include", included, helper, deps + ["Helper.fst"],
+                                                     caller_rules=through, callee_rules=proved_through)
+    same = dict(helper, **{"Helper.fst": included["Helper.fst"]})
+    assert scenario("include-same", included, same, deps + ["Helper.fst"], caller_rules=through,
+                    callee_rules=proved_through) is None
+    # Fourth review, 1: F* may spell a generated file `./Spec.fst`, on either side of a rule.
+    dotted = {"FuncImpl_f.fst": ["./Func_g.fsti"], "./Func_g.fsti": ["./Spec.fst"], "./Spec.fst": ["./Helper.fst"]}
+    dotted_deps = ["./Spec.fst", "./Func_g.fsti", "FuncImpl_f.fst", "./Helper.fst"]
+    assert "no registered kernel proves" in scenario("include-dotted", included, helper, dotted_deps,
+                                                     caller_rules=dotted, callee_rules=proved_through)
+    assert scenario("include-dotted-same", included, same, dotted_deps, caller_rules=dotted,
+                    callee_rules=proved_through) is None
+    # A file F* loads but prints no rule for: the output was not read as F* meant it, so nothing is compared silently.
+    assert "say nothing of Func_g.fsti" in scenario("silent", included, same, deps + ["Helper.fst"],
+                                                    caller_rules=through, callee_rules=proved_through,
+                                                    silent=("Func_g.fsti",))
+    # A specification module whose name starts with Func is compared like any other.
+    named = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + CONTRACT.replace("x > 0", "FunctionSpec.p x"),
+                            "FunctionSpec.fst": "module FunctionSpec\nlet p x = false"})
+    function_spec = dict(callee, **{"Func_g.fst": named["Func_g.fsti"] + "{\n  ()\n}",
+                                    "FunctionSpec.fst": "module FunctionSpec\nlet p x = x = x"})
+    assert "no registered kernel proves" in scenario(
+        "function-spec", named, function_spec, deps + ["FunctionSpec.fst"],
+        caller_rules={"FuncImpl_f.fst": ["Func_g.fsti"], "Func_g.fsti": ["FunctionSpec.fst"]},
+        callee_rules={"Func_g.fst": ["FunctionSpec.fst"]})
+    # The interfaces of specification modules count: the two Spec.fsti differ, the Spec.fst agree.
+    interfaced = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + reads,
+                                 "Spec.fsti": "module Spec\nval p : int -> prop", "Spec.fst": "module Spec\nlet p x = True"})
+    weaker_spec = dict(callee, **{"Func_g.fst": "module Func_g\n" + HEADER + reads + "{\n  ()\n}",
+                                  "Spec.fsti": "module Spec\nval p : int -> Type0", "Spec.fst": interfaced["Spec.fst"]})
+    assert "no registered kernel proves" in scenario(
+        "spec-interface", interfaced, weaker_spec, ["Spec.fsti"] + deps,
+        caller_rules={"FuncImpl_f.fst": ["Func_g.fsti"], "Func_g.fsti": ["Spec.fsti"], "Spec.fst": ["Spec.fsti"]},
+        callee_rules={"Func_g.fst": ["Spec.fsti"], "Spec.fst": ["Spec.fsti"]})
+
+    # Third review, M1: kernels that prove their functions from each other's contracts.
+    def kernel(label, source, function, calls):
+        """A kernel that proves `function`, whose body calls `calls`, each proved elsewhere."""
+        files = {f"FuncImpl_{function}.fst": f"module FuncImpl_{function}\n" + contract(function, "False") + "{\n  ()\n}"}
+        files.update({f"Func_{g}.fsti": f"module Func_{g}\n" + contract(g, "False") for g in calls})
+        return label, source, [function], files, {f"FuncImpl_{function}.fst": [f"Func_{g}.fsti" for g in calls]}, None
+
+    two = [kernel("k1", "c.c", "f", ["g"]), kernel("k2", "c.c", "g", ["f"])]
+    assert "a cycle of trust" in run_plan("cycle-two", two)
+    three = [kernel("k1", "a.c", "f", ["g"]), kernel("k2", "b.c", "g", ["h"]), kernel("k3", "c.c", "h", ["f"])]
+    found = run_plan("cycle-three", three)
+    assert "a cycle of trust" in found and all(f"{fn} ({label})" in found for fn, label in
+                                               (("f", "k1"), ("g", "k2"), ("h", "k3"))), found
+    # One kernel's function calls another's, whose function calls back a different one of the first: no cycle.
+    both = kernel("k1", "a.c", "f", ["g"])
+    both[2].append("h")
+    both[3]["FuncImpl_h.fst"] = "module FuncImpl_h\n" + contract("h", "False") + "{\n  ()\n}"
+    both[4]["FuncImpl_h.fst"] = []
+    assert run_plan("no-cycle", [both, kernel("k2", "b.c", "g", ["h"])]) is None
+    # A cycle through a function's own interface inside a kernel and a trusted callee.
+    inner = kernel("k1", "a.c", "f", ["g"])
+    inner[2].append("h")
+    inner[3]["FuncImpl_h.fst"] = "module FuncImpl_h\n" + contract("h", "False") + "{\n  ()\n}"
+    inner[3]["Func_h.fsti"] = "module Func_h\n" + contract("h", "False")
+    inner[4].update({"FuncImpl_h.fst": ["Func_f.fsti"], "Func_f.fsti": []})
+    inner[3]["Func_f.fsti"] = "module Func_f\n" + contract("f", "False")
+    assert "a cycle of trust" in run_plan("cycle-inner", [inner, kernel("k2", "b.c", "g", ["h"])])
+    print(f"PAL plan: {cases} cases passed")
+
+
+def exercise_real_dependencies(root):
+    """The plan reads the dependency rules of the F* that verifies the proofs: a callee's contract whose specification
+    reaches, through an `include`, a module that differs from the prover's is not trusted (fourth review, 1)."""
+    fstar = os.environ.get("FSTAR_EXE") or shutil.which("fstar.exe") or str(Path.home() / ".local/bin/fstar.exe")
+    pulse = Path(os.environ.get("PAL_ROOT", Path.home() / ".local/share/toolchains/pal")) / "pulse"
+    if not (os.access(fstar, os.X_OK) and pulse.is_dir()):
+        print("PAL plan with F*: skipped, no F* or PAL Pulse library here")
+        return
+    diagnostics = load_diagnostics()
+    interface = ("#lang-pulse\nopen Pulse\nfn func_g (x: int)\n  requires emp\n  returns r: int\n"
+                 "  ensures pure (Spec.p x)\n")
+    caller = {"FuncImpl_f.fst": "module FuncImpl_f\n#lang-pulse\nopen Pulse\nopen Func_g\nfn func_f (x: int)\n"
+                                "  requires emp\n  ensures emp\n{\n  let _ = func_g x;\n  ()\n}\n",
+              "Func_g.fsti": "module Func_g\n" + interface, "Spec.fst": "module Spec\ninclude Helper\n",
+              "Helper.fst": "module Helper\nlet p (x: int) : prop = False\n"}
+    callee = {"Func_g.fst": "module Func_g\n" + interface + "{\n  x\n}\n", "Spec.fst": caller["Spec.fst"],
+              "Helper.fst": "module Helper\nlet p (x: int) : prop = True\n"}
+
+    def plan(name, helper):
+        scratch = root / name
+        for label, files in (("caller", caller), ("callee", dict(callee, **{"Helper.fst": helper}))):
+            (scratch / label).mkdir(parents=True)
+            for file, text in files.items():
+                (scratch / label / file).write_text(text)
+        (scratch / "kernels.tsv").write_text("caller\ta.c\tf\ncallee\tb.c\tg\n")
+        try:
+            diagnostics.plan(scratch, fstar, str(pulse), scratch / "cache", 2)
+        except ValueError as error:
+            return str(error)
+        return None
+
+    refused = plan("differs", callee["Helper.fst"])
+    assert refused and "no registered kernel proves this contract of g" in refused, refused
+    assert plan("agrees", caller["Helper.fst"]) is None
+    assert (root / "agrees/caller/.trust").read_text() == "g callee b.c\n"
+    print("PAL plan with F*: 2 cases passed")
+
+
+def exercise_registration(root):
+    """Removing the registration of a callee reruns, and fails, a caller whose proof was cached."""
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (root / "pulse").mkdir()
+    for name in ("verify-lib.sh", "check-pal-diagnostics.py"):
+        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    (root / "pal").write_text(REGISTRATION_PAL)
+    (root / "fstar").write_text(REGISTRATION_FSTAR)
+    for name in ("pal", "fstar"):
+        (root / name).chmod(0o700)
+    launcher = (ROOT / "scripts/verify-pal.sh").read_text()
+    start = launcher.index("\n", launcher.index("# femu-registry-begin"))
+    end = launcher.index("# femu-registry-end", start)
+    env = dict(os.environ, PAL_EXE=str(root / "pal"), PAL_ROOT=str(root), FSTAR_EXE=str(root / "fstar"),
+               FEMU_VERIFY_JOBS="1", FEMU_VERIFY_NOCACHE="0")
+
+    def run(registry):
+        (scripts / "verify-pal.sh").write_text(launcher[:start] + "\n" + registry + launcher[end:])
+        return subprocess.run(["sh", "scripts/verify-pal.sh"], cwd=root, text=True, capture_output=True, env=env)
+
+    both = run("verify_kernel caller a.c f\nverify_kernel callee b.c g\n")
+    assert both.returncode == 0, both.stderr
+    again = run("verify_kernel caller a.c f\nverify_kernel callee b.c g\n")
+    assert again.returncode == 0 and again.stdout.count("CACHED") == 2, again.stdout
+    alone = run("verify_kernel caller a.c f\n")
+    assert alone.returncode != 0 and "no registered kernel proves" in alone.stderr, (alone.stdout, alone.stderr)
+    print("PAL registration: 3 cases passed")
+
+
+REGISTRATION_PAL = r'''#!/usr/bin/env python3
+import sys
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("-o") + 1])
+contract = "fn func_g (x: int)\n  requires emp\n  ensures pure (x > 0)\n"
+(out / "TranslationErrors.fst").write_text("module TranslationErrors\n")
+(out / "diagnostics.json").write_text("{}")
+if "f" in sys.argv:
+    (out / "FuncImpl_f.fst").write_text("module FuncImpl_f\nfn func_f () { () }")
+    (out / "Func_g.fsti").write_text("module Func_g\n" + contract)
+    (out / "deps.txt").write_text("\tFunc_g.fsti \\\n\tFuncImpl_f.fst\n\nFunc_g.fsti.checked: Func_g.fsti\n"
+                                  "FuncImpl_f.fst.checked: FuncImpl_f.fst Func_g.fsti.checked\n")
+else:
+    (out / "Func_g.fst").write_text("module Func_g\n" + contract + "{\n  ()\n}")
+    (out / "deps.txt").write_text("\tFunc_g.fst\n\nFunc_g.fst.checked: Func_g.fst\n")
+'''
+REGISTRATION_FSTAR = """#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; exit 0; fi
+if [ "$1" = --locate_lib ]; then echo "$PWD/fstar-library"; exit 0; fi
+for arg in "$@"; do
+  if [ "$arg" = --dep ]; then printf 'ALL_FST_FILES= \\\n'; cat deps.txt; exit 0; fi
+done
+"""
+
+
 if __name__ == "__main__":
+    exercise_unchecked()
+    with tempfile.TemporaryDirectory() as directory:
+        exercise_plan(Path(directory))
+    with tempfile.TemporaryDirectory() as directory:
+        exercise_real_dependencies(Path(directory))
+    with tempfile.TemporaryDirectory() as directory:
+        exercise_registration(Path(directory))
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(directory))

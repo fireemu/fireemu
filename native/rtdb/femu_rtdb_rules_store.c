@@ -1,9 +1,13 @@
 /* The rules loaded for each namespace, and `auth` (access.rs). See femu_rtdb_rules_store.h. */
 
+/* First, before any header that defines another `_include_pulse` spec module: PAL opens every spec module defined
+ * earlier in a translation unit inside the later ones, and this module must read the same here as in its own header's
+ * kernel. */
+#include "femu_rtdb_request_scan.h"
+
 #include "femu_rtdb_rules_store.h"
 
 #include "femu_rtdb_coverage.h"
-#include "femu_rtdb_request_scan.h"
 #include <stdlib.h>
 #include <string.h>
 

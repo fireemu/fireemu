@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_sorted.h"
 
 /* --- C-with-PAL kernels --- */
 
@@ -211,15 +212,42 @@ static size_t param_capacity(femu_slice_t query) {
   return count;
 }
 
-bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params) {
-  femu_slice_t query, raw_name, raw_value;
+/* The order of two names: their bytes, then the shorter first. */
+static int name_order(femu_slice_t a, femu_slice_t b) {
+  size_t common = femu_rtdb_sorted_common(a.len, b.len);
+  return femu_rtdb_sorted_then(common == 0U ? 0 : memcmp(a.ptr, b.ptr, common), a.len, b.len);
+}
+
+/* A decoded name and where it stands in the query. */
+typedef struct {
+  femu_slice_t name;
+  size_t at;
+} named_t;
+
+static int named_order(const void *a, const void *b) {
+  const named_t *x = a, *y = b;
+  return femu_rtdb_sorted_then(name_order(x->name, y->name), x->at, y->at);
+}
+
+/* From this many names on, a query's names are sorted to find the repeated ones and looked up by binary search; below,
+ * each name is compared with the ones before it, which is faster for the few names of an ordinary request. Comparing
+ * every pair made a target of many names quadratic (54 ms for 28 KiB of names). */
+#define PARAMS_SORTED_FROM 16U
+
+/* The names of a query sorted (each with its place), so that repeated names are neighbours. */
+static named_t *sorted_names(const femu_slice_t *names, size_t count, femu_arena_t *arena) {
+  named_t *sorted = (named_t *)femu_arena_calloc(arena, count == 0U ? 1U : count, sizeof(*sorted));
+  if (sorted == NULL) return NULL;
+  for (size_t i = 0U; i < count; i++) sorted[i] = (named_t){names[i], i};
+  if (count > 1U) qsort(sorted, count, sizeof(*sorted), named_order);
+  return sorted;
+}
+
+/* `femu_rtdb_split_target` for a few names: each is compared with the ones kept before it; lookups scan. */
+static bool params_by_scan(femu_slice_t query, size_t capacity, femu_arena_t *arena, femu_rtdb_params_t *params) {
+  femu_slice_t raw_name, raw_value;
   bool has_value;
   size_t at = 0U;
-  split_query(target, path, &query);
-  params->count = 0U;
-  params->items = NULL;
-  size_t capacity = param_capacity(query);
-  if (capacity == 0U) return true;
   params->items = (femu_rtdb_param_t *)femu_arena_calloc(arena, capacity, sizeof(*params->items));
   if (params->items == NULL) return false;
   while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
@@ -238,8 +266,86 @@ bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice
   return true;
 }
 
+bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params) {
+  femu_slice_t query, raw_name, raw_value;
+  bool has_value;
+  size_t at = 0U;
+  split_query(target, path, &query);
+  params->count = 0U;
+  params->items = NULL;
+  size_t capacity = param_capacity(query);
+  if (capacity == 0U) return true;
+  if (capacity < PARAMS_SORTED_FROM) return params_by_scan(query, capacity, arena, params);
+  femu_slice_t *names = (femu_slice_t *)femu_arena_calloc(arena, capacity, sizeof(*names));
+  femu_slice_t *values = (femu_slice_t *)femu_arena_calloc(arena, capacity, sizeof(*values));
+  if (names == NULL || values == NULL) return false;
+  size_t pairs = 0U;
+  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
+    femu_slice_t name, value;
+    if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return false;
+    /* A `+` stays a plus, except in `timeout`, which the official emulator reads with `+` as a space. */
+    if (!femu_rtdb_percent_decode(raw_value.ptr, raw_value.len, slice_is(name, "timeout"), arena, &value)) return false;
+    names[pairs] = name;
+    values[pairs] = value;
+    pairs++;
+  }
+  named_t *sorted = sorted_names(names, pairs, arena);
+  /* For each place: whether it is the first of its name, and then the value of the last of its name. */
+  bool *first = (bool *)femu_arena_calloc(arena, pairs == 0U ? 1U : pairs, sizeof(*first));
+  size_t *last = (size_t *)femu_arena_calloc(arena, pairs == 0U ? 1U : pairs, sizeof(*last));
+  size_t *item_of = (size_t *)femu_arena_calloc(arena, pairs == 0U ? 1U : pairs, sizeof(*item_of));
+  params->items = (femu_rtdb_param_t *)femu_arena_calloc(arena, capacity, sizeof(*params->items));
+  size_t *by_name = (size_t *)femu_arena_calloc(arena, capacity, sizeof(*by_name));
+  if (sorted == NULL || first == NULL || last == NULL || item_of == NULL || params->items == NULL || by_name == NULL)
+    return false;
+  for (size_t g = 0U; g < pairs;) {
+    size_t end = g + 1U;
+    while (end < pairs && name_order(sorted[end].name, sorted[g].name) == 0) end++;
+    first[sorted[g].at] = true;
+    last[sorted[g].at] = sorted[end - 1U].at;
+    g = end;
+  }
+  for (size_t i = 0U; i < pairs; i++) {
+    if (!first[i]) continue;
+    item_of[i] = params->count;
+    params->items[params->count++] = (femu_rtdb_param_t){names[last[i]], values[last[i]]};
+  }
+  size_t ranked = 0U;
+  for (size_t g = 0U; g < pairs; g++) {
+    if (first[sorted[g].at]) by_name[ranked++] = item_of[sorted[g].at];
+  }
+  params->by_name = by_name;
+  return true;
+}
+
+/* The sorted lookup of `femu_rtdb_param`, for a query of many names. Kept out of line: inlined, its registers were
+ * saved on every call, and the lookups of a request without a query took 40 % longer. */
+#if defined(__GNUC__) && !defined(C2PULSE)
+__attribute__((noinline))
+#endif
+static bool param_by_name(const femu_rtdb_params_t *params, const char *name, femu_slice_t *value) {
+  femu_slice_t wanted = femu_slice_from_cstr(name);
+  size_t lo = 0U, hi = params->count;
+  while (lo < hi) {
+    const femu_rtdb_param_t *item = &params->items[params->by_name[femu_rtdb_bisect_mid(lo, hi)]];
+    int cmp = name_order(item->name, wanted);
+    if (cmp == 0) {
+      if (value != NULL) *value = item->value;
+      return true;
+    }
+    size_t next_lo = femu_rtdb_bisect_lo(lo, hi, cmp);
+    hi = femu_rtdb_bisect_hi(lo, hi, cmp);
+    lo = next_lo;
+  }
+  return false;
+}
+
 bool femu_rtdb_param(const femu_rtdb_params_t *params, const char *name, femu_slice_t *value) {
-  for (size_t i = 0U; i < params->count; i++) {
+  /* A few names are scanned (`by_name` is set only for many). The choice sits inside the loop so that a request without
+   * a query tests `count` once and returns, as before `by_name` existed (measured: 5 lookups 5.2 ns, not 5.9 ns). */
+  size_t count = params->count;
+  for (size_t i = 0U; i < count; i++) {
+    if (i == 0U && count >= PARAMS_SORTED_FROM) return param_by_name(params, name, value);
     if (slice_is(params->items[i].name, name)) {
       if (value != NULL) *value = params->items[i].value;
       return true;
@@ -250,21 +356,26 @@ bool femu_rtdb_param(const femu_rtdb_params_t *params, const char *name, femu_sl
 
 static bool has_param(const femu_rtdb_params_t *params, const char *name) { return femu_rtdb_param(params, name, NULL); }
 
-bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, femu_arena_t *arena,
-                               femu_rtdb_refusal_t *refusal) {
-  femu_slice_t path, query, raw_name, raw_value;
+/* The place of the first name of `sorted` (`count` names) that repeats one before it, `count` when none does. */
+static size_t first_repeat(const named_t *sorted, size_t count) {
+  /* Within a run of one name, the second place is the first repeat of that name. */
+  size_t found = count;
+  bool same_prev = false;
+  for (size_t g = 1U; g < count; g++) {
+    bool same_here = name_order(sorted[g - 1U].name, sorted[g].name) == 0;
+    found = femu_rtdb_first_repeat_step(found, same_prev, same_here, sorted[g].at);
+    same_prev = same_here;
+  }
+  return found;
+}
+
+/* `femu_rtdb_check_ambiguity` for a few names: each is compared with the ones before it as it is read. */
+static bool ambiguity_by_scan(femu_slice_t query, femu_slice_t *names, size_t authorization_count, femu_arena_t *arena,
+                              femu_rtdb_refusal_t *refusal) {
+  femu_slice_t raw_name, raw_value;
   bool has_value;
   size_t at = 0U, seen = 0U;
   bool auth = false, access_token = false;
-  split_query(target, &path, &query);
-  /* A target is at most the request head, so its names are few: each is compared with the ones before it. */
-  femu_slice_t *names = NULL;
-  size_t pairs = 0U;
-  for (size_t i = 0U; i <= query.len; i++) {
-    if (i == query.len || query.ptr[i] == (uint8_t)'&') pairs++;
-  }
-  names = (femu_slice_t *)femu_arena_alloc(arena, pairs * sizeof(*names));
-  if (names == NULL) return refuse_oom(refusal);
   while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
     femu_slice_t name;
     if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return refuse_oom(refusal);
@@ -277,7 +388,52 @@ bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, 
     if (slice_is(name, "auth")) auth = true;
     if (slice_is(name, "access_token")) access_token = true;
   }
-  if ((auth ? 1U : 0U) + (access_token ? 1U : 0U) + authorization_count > 1U) {
+  if (femu_rtdb_credentials_ambiguous(auth, access_token, authorization_count)) {
+    return refuse(refusal, 400U,
+                  "Ambiguous request: more than one credential (auth, access_token or an Authorization header).");
+  }
+  return true;
+}
+
+bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, femu_arena_t *arena,
+                               femu_rtdb_refusal_t *refusal) {
+  femu_slice_t path, query, raw_name, raw_value;
+  bool has_value;
+  size_t at = 0U, seen = 0U;
+  split_query(target, &path, &query);
+  femu_slice_t *names = NULL;
+  size_t pairs = 0U;
+  for (size_t i = 0U; i <= query.len; i++) {
+    if (i == query.len || query.ptr[i] == (uint8_t)'&') pairs++;
+  }
+  names = (femu_slice_t *)femu_arena_alloc(arena, pairs * sizeof(*names));
+  if (names == NULL) return refuse_oom(refusal);
+  if (pairs < PARAMS_SORTED_FROM) return ambiguity_by_scan(query, names, authorization_count, arena, refusal);
+  /* The names are decoded first, then the first repeat is found by sorting them; a name that could not be decoded
+   * ends the scan as it did when each name was compared on reading, so a repeat before it is still refused first. */
+  bool decoded = true;
+  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
+    femu_slice_t name;
+    if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) {
+      decoded = false;
+      break;
+    }
+    names[seen++] = name;
+  }
+  named_t *sorted = sorted_names(names, seen, arena);
+  if (sorted == NULL) return refuse_oom(refusal);
+  size_t repeat = first_repeat(sorted, seen);
+  if (repeat < seen) {
+    return refuse_built(refusal, arena, "Ambiguous request: the query parameter '", names[repeat],
+                        "' is given more than once.");
+  }
+  if (!decoded) return refuse_oom(refusal);
+  bool auth = false, access_token = false;
+  for (size_t i = 0U; i < seen; i++) {
+    if (slice_is(names[i], "auth")) auth = true;
+    if (slice_is(names[i], "access_token")) access_token = true;
+  }
+  if (femu_rtdb_credentials_ambiguous(auth, access_token, authorization_count)) {
     return refuse(refusal, 400U,
                   "Ambiguous request: more than one credential (auth, access_token or an Authorization header).");
   }

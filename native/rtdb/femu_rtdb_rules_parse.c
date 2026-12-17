@@ -8,6 +8,11 @@
  * The parser recurses once per level of nesting, which `depth` bounds at FEMU_RTDB_RULES_MAX_EXPRESSION_DEPTH; the
  * tree lives in one array of nodes, so freeing it never recurses. */
 
+/* First, before any header that defines another `_include_pulse` spec module: PAL opens every spec module defined
+ * earlier in a translation unit inside the later ones, and this module must read the same here as in its own header's
+ * kernel. */
+#include "femu_rtdb_rules_lex_scan.h"
+
 #include "femu_rtdb_rules.h"
 
 #include <math.h>
@@ -17,7 +22,6 @@
 #include <string.h>
 
 #include "femu_rtdb_rules_java_chars.h"
-#include "femu_rtdb_rules_lex_scan.h"
 
 /* --- Character classes --- */
 

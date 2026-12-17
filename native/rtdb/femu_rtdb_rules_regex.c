@@ -134,6 +134,13 @@ static bool word_exceeds_guard(bool singleton, size_t unit_count)
   return singleton && unit_count > 5001U;
 }
 
+/* Whether the string at `b_at` (`b_len` units) starts where the one at `a_at` (`a_len` units) ends and ends the pool. */
+static bool strings_adjacent_at_end(uint32_t a_at, uint32_t a_len, uint32_t b_at, uint32_t b_len, size_t pool_len)
+  _ensures(return == ((_specint)a_at + a_len == b_at && (_specint)b_at + b_len == pool_len))
+{
+  return (uint64_t)a_at + a_len == b_at && (uint64_t)b_at + b_len == pool_len;
+}
+
 #ifndef C2PULSE
 
 #include "femu_rtdb_rules.h"
@@ -2153,6 +2160,13 @@ static uint32_t string_join(reader_t *r, uint32_t a, uint32_t b) {
   if (r->pool_len > UINT32_MAX / 2U) {
     fail(r->ctx, F_ALLOCATION);
     return NO_NODE;
+  }
+  if (r->nodes[a].kind == A_STRING && r->nodes[b].kind == A_STRING &&
+      strings_adjacent_at_end(r->nodes[a].a, r->nodes[a].b, r->nodes[b].a, r->nodes[b].b, r->pool_len)) {
+    /* The right string follows the left one at the end of the pool (a group's string read after the run before
+     * it): the left one takes it in place. Copying the left string here made `/aaaa(bc)(bc)…/` quadratic. */
+    r->nodes[a].b += r->nodes[b].b;
+    return a;
   }
   if (r->nodes[a].kind == A_STRING && (size_t)r->nodes[a].a + r->nodes[a].b == r->pool_len) {
     /* The left string ends the pool: it grows in place. */
