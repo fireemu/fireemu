@@ -176,7 +176,21 @@ def global_axiom_spans(code, bare, name):
         re.search(rf"^assume val acquire_var_{variable} : unit ->", bare, re.MULTILINE)
     allowed = axioms[:2] + (axioms[2:4] if constant else []) + (axioms[4:] if scalar else [])
     spans = []
-    declarations = list(re.finditer(r"^\S[^\n]*(?:\n[ \t]+[^\n]*)*", bare, re.MULTILINE))
+    # PAL also gives back the permission to an element it read: a checked ghost function that only drops it. It
+    # defines one name of its own and assumes nothing; allowed in exactly the shape PAL writes, from its header to the
+    # closing brace at the margin.
+    x = re.escape(f"var_{named[1]}")
+    element = (rf"\w+_pts_to \(addr_{x} \+! elem_off_{x} i\) p \(Seq\.index {x} \(SizeT\.v i\)\)")
+    release = re.compile(rf"ghost fn release_elem_{x} \(i: SizeT\.t \{{ SizeT\.v i < \d+ \}}\) "
+                         rf"requires exists\* \(p: perm\)\. (?P<held>{element}) ensures emp "
+                         rf"\{{ drop_ \(exists\* \(p: perm\)\. (?P<dropped>{element})\) \}}")
+    released = []
+    for block in re.finditer(rf"^ghost fn release_elem_{x}\b.*?^\}}[ \t]*$", bare, re.MULTILINE | re.DOTALL):
+        shape = release.fullmatch(re.sub(r"\s+", " ", block.group(0)).strip())
+        if constant and shape and shape["held"] == shape["dropped"]:
+            released.append(block.span())
+    declarations = [declaration for declaration in re.finditer(r"^\S[^\n]*(?:\n[ \t]+[^\n]*)*", bare, re.MULTILINE)
+                    if not any(start <= declaration.start() < end for start, end in released)]
     if declarations and bare[:declarations[0].start()].strip():
         return []  # text before the first declaration at the margin belongs to none of them
     for declaration in declarations:
