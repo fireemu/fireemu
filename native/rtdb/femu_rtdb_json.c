@@ -1,3 +1,4 @@
+#include "femu_decimal_scan.h"
 #include "femu_rtdb_json.h"
 
 #include <math.h>
@@ -364,9 +365,7 @@ static bool peek_is(const parser_t *p, uint8_t byte) { return !at_end(p) && p->t
 static bool peek_digit(const parser_t *p) { return !at_end(p) && p->text[p->at] >= '0' && p->text[p->at] <= '9'; }
 
 static void skip_whitespace(parser_t *p) {
-  while (!at_end(p) && femu_json_is_ws(p->text[p->at])) {
-    p->at++;
-  }
+  p->at = femu_json_skip_ws(p->text, p->len, p->at);
 }
 
 static bool expect(parser_t *p, const char *literal) {
@@ -575,9 +574,7 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
 }
 
 static void skip_digits(parser_t *p) {
-  while (peek_digit(p)) {
-    p->at++;
-  }
+  p->at = femu_decimal_end(p->text, p->len, p->at);
 }
 
 /* The integer `text` (an optional `-` and digits) when it fits an i64. */

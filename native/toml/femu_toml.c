@@ -1,4 +1,6 @@
+#include "femu_decimal_scan.h"
 #include "femu_toml_buffer.h"
+#include "femu_toml_scan.h"
 #include "femu_json.h"
 #include <inttypes.h>
 #include <stdarg.h>
@@ -158,13 +160,6 @@ static bool toml_skip_blank(toml_t *t) {
     if (!toml_skip_line_tail(t)) return false;
   } while (toml_line_break(t));
   return true;
-}
-
-static int hex_value(uint8_t ch) {
-  if (ch >= '0' && ch <= '9') return ch - '0';
-  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-  return -1;
 }
 
 static void put_utf8(toml_buf_t *b, uint32_t cp) {
@@ -360,7 +355,7 @@ static bool toml_key_parts(toml_t *t, femu_slice_t *parts, size_t *at, size_t *c
       if (!toml_string(t, &part, false)) return false;
     } else {
       size_t s = t->pos;
-      while (is_bare_key_char(toml_peek(t, 0U))) t->pos++;
+      t->pos = femu_toml_key_end(t->s, t->len, s);
       if (t->pos < t->len && toml_atom_char(t->s[t->pos])) {
         size_t end = t->pos + 1U;
         while (end < t->len && toml_atom_char(t->s[end]) && !is_bare_key_char(t->s[end])) ++end;
@@ -870,8 +865,7 @@ static bool toml_scalar_is_datetime(const uint8_t *s, size_t at, size_t end) {
     if (memchr(s + at, ' ', end - at) != NULL) return false;
     i++;
   }
-  size_t digits = i;
-  while (digits < end && s[digits] >= '0' && s[digits] <= '9') digits++;
+  size_t digits = femu_decimal_end(s, end, i);
   return digits > i && digits < end && (s[digits] == '-' || s[digits] == ':');
 }
 
@@ -918,7 +912,7 @@ static bool dt_next(toml_dt_lexer_t *lx, toml_dt_token_t *tk) {
     default:
       if (ch >= '0' && ch <= '9') {
         tk->kind = DT_DIGITS;
-        while (lx->pos + len < lx->end && lx->s[lx->pos + len] >= '0' && lx->s[lx->pos + len] <= '9') len++;
+        len = femu_decimal_end(lx->s, lx->end, lx->pos + 1U) - lx->pos;
       } else {
         tk->kind = DT_UNKNOWN;
         len = lx->end - lx->pos;

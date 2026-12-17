@@ -1,3 +1,4 @@
+#include "femu_decimal_scan.h"
 #include "femu_wire.h"
 
 /* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
@@ -238,7 +239,85 @@ static size_t http1_token_end(_array const uint8_t *p, size_t n, size_t start)
   return i;
 }
 
+static inline bool wire_append_10(uint64_t value, uint64_t digit, _out uint64_t *next)
+  _requires(digit <= 9)
+  _ensures(return == ((_specint)value * 10 + (_specint)digit <= 18446744073709551615))
+  _ensures((_specint)*next == (return ? (_specint)value * 10 + (_specint)digit : (_specint)value))
+{
+  if (value > (UINT64_MAX - digit) / 10ULL) {
+    *next = value;
+    return false;
+  }
+  *next = value * 10ULL + digit;
+  return true;
+}
+
+static inline bool wire_append_16(uint64_t value, uint64_t digit, _out uint64_t *next)
+  _requires(digit <= 15)
+  _ensures(return == ((_specint)value * 16 + (_specint)digit <= 18446744073709551615))
+  _ensures((_specint)*next == (return ? (_specint)value * 16 + (_specint)digit : (_specint)value))
+{
+  if (value > UINT64_MAX / 16ULL) {
+    *next = value;
+    return false;
+  }
+  *next = value * 16ULL + digit;
+  return true;
+}
+
+static inline size_t wire_delimiter(_array const uint8_t *s, size_t n, size_t start, uint8_t delim)
+  _requires(start <= n && n <= s._length)
+  _ensures(start <= return && return <= n)
+  _ensures(return < n ==> (s[return] == delim))
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> (s[j] != delim)))
+{
+  size_t i = start;
+  while (i < n)
+    _invariant(start <= i && i <= n && n <= s._length)
+    _invariant(_forall(size_t j, (start <= j && j < i) ==> (s[j] != delim)))
+    _decreases(n - i)
+  {
+    if (s[i] == delim) return i;
+    i++;
+  }
+  return i;
+}
+
+static inline size_t ipv6_group_end(_array const uint8_t *s, size_t n, size_t start)
+  _requires(start <= n && n <= s._length)
+  _ensures(start <= return && return <= n)
+  _ensures(return < n ==> (s[return] == 58 || s[return] == 46))
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> (s[j] != 58 && s[j] != 46)))
+{
+  size_t i = start;
+  while (i < n)
+    _invariant(start <= i && i <= n && n <= s._length)
+    _invariant(_forall(size_t j, (start <= j && j < i) ==> (s[j] != 58 && s[j] != 46)))
+    _decreases(n - i)
+  {
+    if (s[i] == 58 || s[i] == 46) return i;
+    i++;
+  }
+  return i;
+}
+
+static inline uint32_t ipv4_append(uint32_t prefix, uint8_t digit)
+  _requires(prefix <= 99 && digit >= 48 && digit <= 57)
+  _ensures(return == prefix * 10 + (digit - 48) && return <= 999)
+{
+  return prefix * 10U + (uint32_t)(digit - 48U);
+}
+
+static inline int percent_pair(int hi, int lo)
+  _requires(hi >= -1 && hi <= 15 && lo >= -1 && lo <= 15)
+  _ensures(return == ((hi < 0 || lo < 0) ? -1 : hi * 16 + lo))
+{
+  if (hi < 0 || lo < 0) return -1;
+  return hi * 16 + lo;
+}
+
 #ifndef C2PULSE
+#include "femu_wire_scan.h"
 
 #include <string.h>
 
@@ -331,7 +410,7 @@ static bool is_strict_ipv4(const uint8_t *p, size_t n) {
       if (pos - start >= 3U) {
         return false;
       }
-      val = val * 10U + (uint32_t)(p[pos] - (uint8_t)'0');
+      val = ipv4_append(val, p[pos]);
       pos += 1U;
     }
     if ((pos - start > 1U && p[start] == (uint8_t)'0') || val > 255U) {
@@ -371,20 +450,13 @@ static bool is_strict_ipv6(const uint8_t *p, size_t n) {
     if (groups >= 8U) {
       return false;
     }
-    /* Scan ahead to next `:` or end to check for trailing IPv4 dotted-quad */
-    size_t seg_end = pos;
-    bool has_dot = false;
-    while (seg_end < n && p[seg_end] != (uint8_t)':') {
-      if (p[seg_end] == (uint8_t)'.') {
-        has_dot = true;
-      }
-      seg_end++;
-    }
-    if (has_dot) {
-      if (seg_end != n || groups > 6U || (!seen_double_colon && groups != 6U)) {
+    /* A dot starts the IPv4 case. The dotted quad must consume the entire tail. */
+    size_t seg_end = ipv6_group_end(p, n, pos);
+    if (seg_end < n && p[seg_end] == (uint8_t)'.') {
+      if (groups > 6U || (!seen_double_colon && groups != 6U)) {
         return false;
       }
-      if (!is_strict_ipv4(p + pos, seg_end - pos)) {
+      if (!is_strict_ipv4(p + pos, n - pos)) {
         return false;
       }
       groups += 2U;
@@ -529,10 +601,7 @@ bool femu_http1_host_syntax_ok(femu_slice_t value) {
   if (pos == n) return true;
   if (p[pos] != (uint8_t)':') return false;
   /* port = *DIGIT; its range is the policy's concern. */
-  for (pos++; pos < n; pos++) {
-    if (p[pos] < (uint8_t)'0' || p[pos] > (uint8_t)'9') return false;
-  }
-  return true;
+  return femu_decimal_end(p, n, pos + 1U) == n;
 }
 
 bool femu_host_guard_admits(bool is_http2,
@@ -696,8 +765,7 @@ static bool parse_u64_strict(femu_slice_t s, uint64_t *out) {
     uint8_t c = s.ptr[i];
     if (c < (uint8_t)'0' || c > (uint8_t)'9') return false;
     uint64_t d = (uint64_t)(c - (uint8_t)'0');
-    if (acc > (UINT64_MAX - d) / 10ULL) return false;
-    acc = acc * 10ULL + d;
+    if (!wire_append_10(acc, d, &acc)) return false;
   }
   *out = acc;
   return true;
@@ -712,8 +780,7 @@ static bool http1_parse_content_length(femu_slice_t s, uint64_t *out) {
     uint8_t c = s.ptr[i];
     if (c < (uint8_t)'0' || c > (uint8_t)'9') return false;
     uint64_t d = (uint64_t)(c - (uint8_t)'0');
-    if (acc > (UINT64_MAX - d) / 10ULL) return false;
-    acc = acc * 10ULL + d;
+    if (!wire_append_10(acc, d, &acc)) return false;
   }
   *out = acc;
   return true;
@@ -815,11 +882,8 @@ static bool http1_absolute_form(const uint8_t *t, size_t n, femu_slice_t *author
   } else {
     return false;
   }
-  size_t end = scheme;
-  while (end < n && t[end] != (uint8_t)'/' && t[end] != (uint8_t)'?') {
-    if (t[end] == (uint8_t)'@') return false;
-    end++;
-  }
+  size_t end = wire_authority_end(t, n, scheme);
+  if (end < n && t[end] == (uint8_t)'@') return false;
   *authority = femu_slice_from_bytes(t + scheme, end - scheme);
   if (end == n) {
     *origin = femu_slice_from_cstr("/");
@@ -864,8 +928,7 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
     size_t digits = 0U;
     while (digits < line_len && hex_digit_value(line[digits]) >= 0) {
       /* `1*HEXDIG`: leading zeros are allowed however many; a value past 64 bits is refused. */
-      if (size > (UINT64_MAX >> 4U)) return FEMU_WIRE_ERR_BAD_REQUEST;
-      size = (size << 4U) | (uint64_t)hex_digit_value(line[digits]);
+      if (!wire_append_16(size, (uint64_t)hex_digit_value(line[digits]), &size)) return FEMU_WIRE_ERR_BAD_REQUEST;
       digits++;
     }
     if (digits == 0U) return FEMU_WIRE_ERR_BAD_REQUEST;
@@ -1177,8 +1240,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
     } else if (slice_ieq_cstr(hname, "connection")) {
       size_t tp = 0U;
       while (tp < hval.len) {
-        size_t te = tp;
-        while (te < hval.len && hval.ptr[te] != (uint8_t)',') te++;
+        size_t te = wire_delimiter(hval.ptr, hval.len, tp, ',');
         femu_slice_t tok = trim_ows(hval.ptr + tp, te - tp);
         if (slice_ieq_cstr(tok, "close")) {
           connection_close = true;
@@ -1427,10 +1489,7 @@ femu_wire_err_t femu_rest_split_and_decode_path_into(femu_slice_t raw_path,
   size_t slab_off = 0U;
   size_t pos = 1U;
   while (pos <= path_len) {
-    size_t seg_end = pos;
-    while (seg_end < path_len && raw_path.ptr[seg_end] != (uint8_t)'/') {
-      seg_end++;
-    }
+    size_t seg_end = wire_delimiter(raw_path.ptr, path_len, pos, '/');
     size_t raw_slen = seg_end - pos;
     if (out_path->segment_count >= FEMU_REST_MAX_SEGMENTS) {
       return FEMU_WIRE_ERR_BAD_REQUEST;
@@ -1445,10 +1504,11 @@ femu_wire_err_t femu_rest_split_and_decode_path_into(femu_slice_t raw_path,
         }
         int hi = hex_val(raw_path.ptr[pos + k + 1U]);
         int lo = hex_val(raw_path.ptr[pos + k + 2U]);
-        if (hi < 0 || lo < 0) {
+        int decoded = percent_pair(hi, lo);
+        if (decoded < 0) {
           return FEMU_WIRE_ERR_PERCENT_ENCODING;
         }
-        uint8_t byte = (uint8_t)((hi << 4) | lo);
+        uint8_t byte = (uint8_t)decoded;
         /* Encoded slash `%2F`/`%2f` inside a path segment is strictly rejected (`rest/mod.rs:628`) */
         if (byte == (uint8_t)'/') {
           return FEMU_WIRE_ERR_ENCODED_SLASH;

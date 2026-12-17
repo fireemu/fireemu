@@ -4,17 +4,21 @@
 #endif
 #endif
 
+#include "femu_decimal_scan.h"
 #include "femu_json.h"
 #include "femu_json_attributes.h"
 
 size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _requires(buf._length == len && start <= len)
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> FEMU_JSON_IS_WS(buf[j])))
   _ensures(return >= start && return <= len)
   _ensures(return < len ==> !FEMU_JSON_IS_WS(buf[return]))
 {
   size_t pos = start;
   while (pos < len)
     _invariant(pos >= start && pos <= len)
+    _invariant(_forall(size_t j, (start <= j && j < pos) ==> FEMU_JSON_IS_WS(buf[j])))
+    _decreases(len - pos)
   {
     if (!femu_json_is_ws(buf[pos])) {
       return pos;
@@ -441,9 +445,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
     p->pos += 1U;
   }
   size_t digits_start = p->pos;
-  while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') {
-    p->pos += 1U;
-  }
+  p->pos = femu_decimal_end(p->src, p->len, p->pos);
   if (p->pos == digits_start) {
     return FEMU_JSON_ERR_SYNTAX;
   }
@@ -457,9 +459,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
     is_int = false;
     p->pos += 1U;
     size_t frac_start = p->pos;
-    while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') {
-      p->pos += 1U;
-    }
+    p->pos = femu_decimal_end(p->src, p->len, p->pos);
     if (p->pos == frac_start) {
       return FEMU_JSON_ERR_SYNTAX;
     }
@@ -471,9 +471,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
       p->pos += 1U;
     }
     size_t exp_start = p->pos;
-    while (p->pos < p->len && p->src[p->pos] >= '0' && p->src[p->pos] <= '9') {
-      p->pos += 1U;
-    }
+    p->pos = femu_decimal_end(p->src, p->len, p->pos);
     if (p->pos == exp_start) {
       return FEMU_JSON_ERR_SYNTAX;
     }

@@ -3013,7 +3013,6 @@ native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_puts
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_read
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_run
 native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_tree
-native/rtdb/femu_rtdb_key.c	decode_at
 native/rtdb/femu_rtdb_key.c	femu_rtdb_key_as_int
 native/rtdb/femu_rtdb_key.c	femu_rtdb_name_compare
 native/rtdb/femu_rtdb_key.c	femu_rtdb_utf16_cmp
@@ -7143,7 +7142,6 @@ native/toml/femu_toml.c	dt_value
 native/toml/femu_toml.c	femu_toml_diagnostic
 native/toml/femu_toml.c	femu_toml_message
 native/toml/femu_toml.c	femu_toml_parse
-native/toml/femu_toml.c	hex_value
 native/toml/femu_toml.c	node_append
 native/toml/femu_toml.c	node_child
 native/toml/femu_toml.c	node_new

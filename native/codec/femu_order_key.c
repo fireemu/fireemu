@@ -52,6 +52,17 @@ static inline bool raw_f64_is_nan(uint64_t bits)
   return exp == 0x7FFULL && mant != 0ULL;
 }
 
+static inline size_t stuff_byte(_array uint8_t *dst, size_t at, uint8_t b)
+  _requires(at <= dst._length && dst._length - at >= 2)
+  _ensures(return == at + (b == 0 ? 2 : 1))
+  _ensures(dst[at] == b && (b == 0 ==> dst[at + 1] == 255))
+{
+  dst[at] = b;
+  if (b != 0U) return at + 1U;
+  dst[at + 1U] = 255U;
+  return at + 2U;
+}
+
 #ifndef C2PULSE
 #include "femu_pb_raw_value.h"
 
@@ -255,13 +266,7 @@ static size_t emit_escaped_bytes(uint8_t *dst, size_t cap, femu_slice_t s) {
   }
   while (at < s.len) {
     uint8_t b = s.ptr[at++];
-    if (b == 0U) {
-      dst[written] = 0x00U;
-      dst[written + 1U] = 0xFFU;
-      written += 2U;
-    } else {
-      dst[written++] = b;
-    }
+    written = stuff_byte(dst, written, b);
   }
   dst[written] = 0x00U;
   dst[written + 1U] = 0x00U;

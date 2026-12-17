@@ -133,6 +133,17 @@ static bool kind_is_message(uint8_t kind)
   return kind == FEMU_PS_PB_KIND_MESSAGE;
 }
 
+static inline bool pb_field_end(uint64_t len, uint32_t pos, uint32_t size, _out uint32_t *end)
+  _requires(pos <= size)
+  _ensures(return == ((_specint)pos + (_specint)len <= (_specint)size))
+  _ensures((_specint)*end == (return ? (_specint)pos + (_specint)len : (_specint)pos))
+{
+  *end = pos;
+  if (!femu_ps_pb_len_fits(len, pos, size)) return false;
+  *end = pos + (uint32_t)len;
+  return true;
+}
+
 #ifndef C2PULSE
 
 #include <stdio.h>
@@ -220,8 +231,9 @@ static bool dec_limit(dec_t *d, uint32_t budget) {
 static bool dec_length(dec_t *d, uint32_t *end) {
   uint64_t len = 0U;
   if (!dec_varint(d, &len)) return false;
-  if (!femu_ps_pb_len_fits(len, d->pos, d->size)) return dec_fail(d, "buffer underflow");
-  *end = d->pos + (uint32_t)len;
+  uint32_t next;
+  if (!pb_field_end(len, d->pos, d->size, &next)) return dec_fail(d, "buffer underflow");
+  *end = next;
   return true;
 }
 
@@ -258,8 +270,9 @@ static bool dec_skip(dec_t *d, uint8_t wire, uint32_t tag, uint32_t budget) {
     default:
       return dec_fail(d, "unexpected end group tag");
   }
-  if (!femu_ps_pb_len_fits(len, d->pos, d->size)) return dec_fail(d, "buffer underflow");
-  d->pos += (uint32_t)len;
+  uint32_t next;
+  if (!pb_field_end(len, d->pos, d->size, &next)) return dec_fail(d, "buffer underflow");
+  d->pos = next;
   return true;
 }
 

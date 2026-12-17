@@ -20,7 +20,26 @@
 #include "femu_grpc_appcheck_context.h"
 #include "femu_storage_http_budget.h"
 
+static inline size_t request_method_end(_array const uint8_t *s, size_t n, size_t start)
+  _requires(start <= n && n <= s._length)
+  _ensures(start <= return && return <= n)
+  _ensures(return < n ==> (s[return] == 32 || s[return] == 13 || s[return] == 10))
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> (s[j] != 32 && s[j] != 13 && s[j] != 10)))
+{
+  size_t i = start;
+  while (i < n)
+    _invariant(start <= i && i <= n && n <= s._length)
+    _invariant(_forall(size_t j, (start <= j && j < i) ==> (s[j] != 32 && s[j] != 13 && s[j] != 10)))
+    _decreases(n - i)
+  {
+    if (s[i] == 32 || s[i] == 13 || s[i] == 10) return i;
+    i++;
+  }
+  return i;
+}
+
 #ifndef C2PULSE
+#include "femu_server_scan.h"
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -850,12 +869,7 @@ void femu_server_send_conn_json(femu_server_t *srv,
 static bool hdr_name_ieq(femu_slice_t name, const char *lower) {
   size_t n = strlen(lower);
   if (name.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t c = name.ptr[i];
-    if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32U);
-    if (c != (uint8_t)lower[i]) return false;
-  }
-  return true;
+  return hdr_name_prefix(name.ptr, (const uint8_t *)lower, n) == n;
 }
 
 static bool request_token_matches(const femu_server_t *srv, const femu_http1_req_t *req) {
@@ -4721,8 +4735,7 @@ static void consume_http1_request(femu_conn_t *c, size_t consumed, bool storage)
 static bool is_storage_http1_head(const femu_server_t *srv, const uint8_t *buf, size_t len) {
   /* The shared listener must use its ordinary body budget and dispatch when Storage was excluded. */
   if (srv->services.storage_disabled) return false;
-  size_t sp = 0U;
-  while (sp < len && sp < 16U && buf[sp] != ' ' && buf[sp] != '\r' && buf[sp] != '\n') sp++;
+  size_t sp = request_method_end(buf, len < 16U ? len : 16U, 0U);
   if (sp >= len || buf[sp] != ' ') return false;
   const uint8_t *p = buf + sp + 1U;
   size_t rem = len - (sp + 1U);

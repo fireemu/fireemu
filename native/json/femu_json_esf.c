@@ -1,3 +1,4 @@
+#include "femu_decimal_scan.h"
 #include "femu_json_esf.h"
 
 #include <math.h>
@@ -503,28 +504,20 @@ static femu_json_esf_status_t fs_js_string(fs_js_parser_t *p, femu_slice_t *out_
 static bool fs_js_valid_rust_decimal_float(const uint8_t *text, size_t len) {
   size_t i = 0U;
   if (i < len && (text[i] == '-' || text[i] == '+')) i++;
-  size_t int_digits = 0U;
-  while (i < len && femu_json_esf_digit(text[i])) {
-    int_digits++;
-    i++;
-  }
+  size_t int_digits = femu_decimal_end(text, len, i) - i;
+  i += int_digits;
   size_t frac_digits = 0U;
   if (i < len && text[i] == '.') {
     i++;
-    while (i < len && femu_json_esf_digit(text[i])) {
-      frac_digits++;
-      i++;
-    }
+    frac_digits = femu_decimal_end(text, len, i) - i;
+    i += frac_digits;
   }
   if (int_digits + frac_digits == 0U) return false;
   if (i < len && (text[i] == 'e' || text[i] == 'E')) {
     i++;
     if (i < len && (text[i] == '+' || text[i] == '-')) i++;
-    size_t exp_digits = 0U;
-    while (i < len && femu_json_esf_digit(text[i])) {
-      exp_digits++;
-      i++;
-    }
+    size_t exp_digits = femu_decimal_end(text, len, i) - i;
+    i += exp_digits;
     if (exp_digits == 0U) return false;
   }
   return i == len;

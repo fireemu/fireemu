@@ -116,6 +116,7 @@ static inline bool femu_json_decimal_append(uint64_t accumulated, uint64_t limit
 
 size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _requires(buf._length == len && start <= len)
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> FEMU_JSON_IS_WS(buf[j])))
   _ensures(return >= start && return <= len)
   _ensures(return < len ==> !FEMU_JSON_IS_WS(buf[return]));
 
