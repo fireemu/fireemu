@@ -36,6 +36,13 @@ class SearchTables(unittest.TestCase):
                     self.assertLessEqual(offset + size, len(ranges))
                     self.check_ranges(ranges[offset:offset + size])
 
+    def test_fold_permutation(self):
+        table = rows((GENERATED / "femu_re2_groups.h").read_text(), "fold_next")
+        self.check_ranges((cp, cp) for cp, _ in table)
+        self.assertEqual(sorted(cp for _, cp in table), [cp for cp, _ in table])
+        self.assertTrue(all(cp != successor for cp, successor in table))
+        self.assertEqual({successor for cp, successor in table if cp < 128 <= successor}, {0x17F, 0x212A})
+
     def test_unicode_tables(self):
         source = (GENERATED / "femu_re2_unicode.h").read_text()
         names = re.findall(r"static const femu_re2_uni_(?:map|range)_t (\w+)\[\]", source)

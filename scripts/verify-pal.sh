@@ -114,7 +114,7 @@ verify_kernel "femu_order_key_scalar" "native/codec/femu_order_key.c" map_wire_s
 verify_kernel "femu_crypto_scalar" "native/crypto/femu_crypto.c" md5_rotl32 sha1_rotl32
 verify_kernel "femu_pwhash_scalar" "native/crypto/femu_pwhash_scan.h" pw_rotr64 pw_rotl32 pw_base64_value
 verify_kernel "femu_re2_scalar" "native/re2/femu_re2.c" is_ascii_punct_cp re2_is_pair posix_contains_ascii re2_class_ascii_item
-verify_kernel "femu_re2_search" "native/re2/femu_re2.c" uni_in uni_map_index
+verify_kernel "femu_re2_search" "native/re2/femu_re2.c" uni_in uni_fold_next
 verify_kernel "femu_re2_utf8" "native/re2/femu_re2.c" decode_utf8_cp encode_utf8_cp re2_lone_unit_at
 verify_kernel "femu_re2_escape" "native/re2/femu_re2.c" parse_hex_digit re2_hex_step re2_scalar re2_octal_step re2_digits_end
 verify_kernel "femu_re2_parser" "native/re2/femu_re2.c" re2_repeat_step re2_posix_name_end

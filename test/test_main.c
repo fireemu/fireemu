@@ -4999,18 +4999,18 @@ static FEMU_TEST_NOINLINE void test_re2_unicode_classes(void) {
       {"\\w", "\xC5\xB9", false},                /* \w is ASCII */
       {"\\p{L}", "\xE4\xB8\x80", true},          /* U+4E00 */
       {"\\p{N}", "\xD9\xA0", true},              /* U+0660 */
-      {"(?i)s", "\xC5\xBF", false},              /* long s: to_lowercase differs from s */
-      {"(?i)[a-z]", "\xC5\xBF", false},          /* to_uppercase is S, outside a-z */
-      {"(?i)[A-Z]", "\xC5\xBF", true},           /* to_uppercase is S */
+      {"(?i)s", "\xC5\xBF", true},
+      {"(?i)[a-z]", "\xC5\xBF", true},
+      {"(?i)[A-Z]", "\xC5\xBF", true},
       {"(?i)[[:lower:]]", "\xC5\xBF", true},     /* POSIX classes read it as s */
       {"(?i)[[:^alpha:]]", "\xC5\xBF", false},
       {"(?i)\\W", "\xE2\x84\xAA", false},        /* Kelvin sign reads as k */
-      {"(?i)[\\x{212A}]", "k", false},
-      {"(?i)\\x{212A}", "k", true},              /* the same to_lowercase */
-      {"(?i)\\x{3A3}", "\xCF\x82", false},       /* final sigma */
-      {"(?i)\\x{3C3}", "\xCF\x82", false},
+      {"(?i)[\\x{212A}]", "k", true},
+      {"(?i)\\x{212A}", "k", true},
+      {"(?i)\\x{3A3}", "\xCF\x82", true},
+      {"(?i)\\x{3C3}", "\xCF\x82", true},
       {"(?i)\\x{DF}", "\xE1\xBA\x9E", true},     /* sharp s and capital sharp s */
-      {"(?i)\\p{Lu}", "\xC2\xB5", true},         /* micro sign: to_uppercase is capital mu */
+      {"(?i)\\p{Lu}", "\xC2\xB5", true},
       {"(?i)[\\x{100}-\\x{17F}]", "\xC4\xB0", true},
   };
   for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {

@@ -58,12 +58,16 @@ static bool uni_in(_array const femu_re2_uni_range_t *table, uint32_t count, uin
   return false;
 }
 
-static uint32_t uni_map_index(_array const femu_re2_uni_map_t *table, uint32_t count, uint32_t cp)
+typedef struct {
+  uint32_t cp;
+  uint32_t next;
+} re2_fold_t;
+
+static uint32_t uni_fold_next(_array const re2_fold_t *table, uint32_t count, uint32_t cp)
   _requires(table._length == count)
   _requires(_forall(uint32_t i, _forall(uint32_t j, (i < j && j < count) ==> table[i].cp < table[j].cp)))
-  _ensures(return <= count)
-  _ensures(return < count ==> table[return].cp == cp)
-  _ensures(return == count ==> _forall(uint32_t i, i < count ==> cp != table[i].cp))
+  _ensures(_forall(uint32_t i, (i < count && table[i].cp == cp) ==> return == table[i].next))
+  _ensures(_forall(uint32_t i, i < count ==> table[i].cp != cp) ==> return == cp)
 {
   uint32_t lo = 0U;
   uint32_t hi = count;
@@ -80,9 +84,9 @@ static uint32_t uni_map_index(_array const femu_re2_uni_map_t *table, uint32_t c
     } else if (cp > table[mid].cp) {
       _assert(_forall(uint32_t i, i <= mid ==> table[i].cp < cp));
       lo = mid + 1U;
-    } else return mid;
+    } else return table[mid].next;
   }
-  return count;
+  return cp;
 }
 
 typedef enum {
@@ -313,45 +317,15 @@ static size_t re2_posix_name_end(_array const uint32_t *cps, size_t len, size_t 
 #include "femu_re2_groups.h"
 _Static_assert(sizeof(unicode_groups) / sizeof(unicode_groups[0]) <= 256U, "a class keeps its groups in 256 bits");
 
-static uint32_t uni_map(const femu_re2_uni_map_t *table, uint32_t count, uint32_t cp, uint32_t out[3]) {
-  uint32_t index = uni_map_index(table, count, cp);
-  if (index == count) {
-    out[0] = cp;
-    return 1U;
-  }
-  for (uint32_t i = 0U; i < table[index].len; i++) out[i] = table[index].to[i];
-  return table[index].len;
-}
-
-static uint32_t uni_lower(uint32_t cp, uint32_t out[3]) {
-  if (cp < 128U) {
-    out[0] = (cp >= 'A' && cp <= 'Z') ? (cp + 32U) : cp;
-    return 1U;
-  }
-  return uni_map(femu_re2_uni_lower_map, FEMU_RE2_UNI_LOWER_MAP_COUNT, cp, out);
-}
-
-static uint32_t uni_upper(uint32_t cp, uint32_t out[3]) {
-  if (cp < 128U) {
-    out[0] = (cp >= 'a' && cp <= 'z') ? (cp - 32U) : cp;
-    return 1U;
-  }
-  return uni_map(femu_re2_uni_upper_map, FEMU_RE2_UNI_UPPER_MAP_COUNT, cp, out);
-}
+#define RE2_FOLD_COUNT (sizeof(fold_next) / sizeof(fold_next[0]))
 
 static bool posix_contains_folded(re2_posix_kind_t k, uint32_t cp, bool icase) {
-  if (!icase) {
-    return posix_contains_ascii(k, cp);
-  }
-  uint32_t c = cp;
-  if (c == 0x017FU) c = 's';
-  else if (c == 0x212AU) c = 'k';
-  if (posix_contains_ascii(k, c)) return true;
-  if (c < 128U) {
-    uint32_t lo = (uint32_t)FemuRe2Spec_re2_ascii_lower((uint8_t)c);
-    uint32_t hi = (c >= 'a' && c <= 'z') ? (c - 32U) : c;
-    return posix_contains_ascii(k, lo) || posix_contains_ascii(k, hi);
-  }
+  uint32_t member = cp;
+  do {
+    if (member < 128U && posix_contains_ascii(k, member)) return true;
+    if (!icase) break;
+    member = uni_fold_next(fold_next, RE2_FOLD_COUNT, member);
+  } while (member != cp);
   return false;
 }
 
@@ -364,14 +338,10 @@ static bool named_item_matches(uint16_t group, bool positive, uint32_t cp, bool 
 static bool cp_in_range_folded(uint32_t lo, uint32_t hi, uint32_t cp, bool icase) {
   if (cp >= lo && cp <= hi) return true;
   if (!icase) return false;
-  uint32_t m[3];
-  uint32_t n = uni_lower(cp, m);
-  for (uint32_t i = 0U; i < n; i++) {
-    if (m[i] >= lo && m[i] <= hi) return true;
-  }
-  n = uni_upper(cp, m);
-  for (uint32_t i = 0U; i < n; i++) {
-    if (m[i] >= lo && m[i] <= hi) return true;
+  uint32_t member = uni_fold_next(fold_next, RE2_FOLD_COUNT, cp);
+  while (member != cp) {
+    if (member >= lo && member <= hi) return true;
+    member = uni_fold_next(fold_next, RE2_FOLD_COUNT, member);
   }
   return false;
 }
@@ -416,18 +386,9 @@ static size_t re2_encode_elem(uint32_t elem, bool allow_wtf8, uint8_t out[4]) {
   return encode_utf8_cp(elem, out);
 }
 
-/* `chars_equal`: equal, or under `(?i)` with the same `to_lowercase()` sequence. */
+/* A literal closes over the same simple fold orbit as a singleton range. */
 static bool cp_equals_folded(uint32_t actual, uint32_t expected, bool icase) {
-  if (actual == expected) return true;
-  if (!icase || actual >= FEMU_RE2_LONE_BASE || expected >= FEMU_RE2_LONE_BASE) return false;
-  uint32_t a[3], b[3];
-  uint32_t na = uni_lower(actual, a);
-  uint32_t nb = uni_lower(expected, b);
-  if (na != nb) return false;
-  for (uint32_t i = 0U; i < na; i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
+  return cp_in_range_folded(expected, expected, actual, icase);
 }
 
 static bool eval_class_match(const femu_re2_class_t *cls, uint32_t cp) {
@@ -769,11 +730,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
       }
       uint16_t bit = 0U;
       bool invert = name_len > 0 && p->cps[name_start] == '^';
-      if (invert) {
-        name_start++;
-        name_len--;
-      }
-      if (!parse_named_unicode(&p->cps[name_start], name_len, &bit)) {
+      if (!parse_named_unicode(&p->cps[name_start + invert], name_len - invert, &bit)) {
         p->err = FEMU_RE2_ERR_SYNTAX;
         re2_cause(p->detail, "unknown class \\p{", p->cps + name_start, name_len, "}");
         return false;
@@ -828,10 +785,10 @@ static bool add_class_range(femu_re2_class_t *cls, uint32_t lo, uint32_t hi, fem
 }
 
 /* Records whether a POSIX or `\w` item (`positive` false for its complement) holds U+017F and U+212A under `(?i)`,
- * where `AsciiClass::contains_folded` reads them as `s` and `k`. */
+ * the only non-ASCII members of orbits containing ASCII letters in Unicode 15.1. */
 static void class_note_ascii_fold(femu_re2_class_t *cls, re2_posix_kind_t pk, bool positive) {
-  if (posix_contains_folded(pk, 's', true) == positive) cls->fold_long_s = true;
-  if (posix_contains_folded(pk, 'k', true) == positive) cls->fold_kelvin = true;
+  if (posix_contains_folded(pk, 0x017FU, true) == positive) cls->fold_long_s = true;
+  if (posix_contains_folded(pk, 0x212AU, true) == positive) cls->fold_kelvin = true;
 }
 
 static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc) {

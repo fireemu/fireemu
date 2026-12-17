@@ -13,7 +13,15 @@ def records(version, file):
                 yield [field.strip() for field in data.split(";")]
 
 
-def groups(version):
+def orbits(version):
+    folds = defaultdict(set)
+    for code, status, target, _ in records(version, "CaseFolding"):
+        if status in ("C", "S"):
+            folds[int(target, 16)].update((int(code, 16), int(target, 16)))
+    return [sorted(orbit) for orbit in folds.values()]
+
+
+def groups(version, folds):
     result = defaultdict(set)
     for code, label, category, *_ in records(version, "UnicodeData"):
         end = int(code, 16)
@@ -24,15 +32,11 @@ def groups(version):
     for span, script in records(version, "Scripts"):
         ends = span.split("..")
         result[script].update(range(int(ends[0], 16), int(ends[-1], 16) + 1))
-    folds = defaultdict(set)
-    for code, status, target, _ in records(version, "CaseFolding"):
-        if status in ("C", "S"):
-            folds[int(target, 16)].update((int(code, 16), int(target, 16)))
     for name, points in sorted(result.items()):
         yield name, points
         closed = points.copy()
-        for orbit in folds.values():
-            if points & orbit:
+        for orbit in folds:
+            if not points.isdisjoint(orbit):
                 closed.update(orbit)
         yield name + "+", closed
 
@@ -48,8 +52,20 @@ def ranges(points):
 
 
 def generate():
-    old = dict(groups("15.1.0"))
-    new = dict(groups("17.0.0"))
+    folds = orbits("15.1.0")
+    current = orbits("17.0.0")
+    old = dict(groups("15.1.0", folds))
+    new = dict(groups("17.0.0", current))
+    assigned = set().union(*(old[key] for key in "LMNPSZC"))
+    previous = {cp: orbit for orbit in folds for cp in orbit}
+    latest = {cp: orbit for orbit in current for cp in orbit}
+    changed = {cp for cp in assigned if previous.get(cp) != latest.get(cp)}
+    # A cased letter can change category without acquiring a simple fold (U+0295).
+    for category in ("Lu", "Ll", "Lt"):
+        changed.update((old[category] ^ new[category]) & assigned)
+    fixture = {"orbits": [orbit for orbit in folds if len(orbit) >= 3],
+               "unassigned": ranges(set(range(0x110000)) - assigned), "changed": ranges(changed)}
+    Path("test/conformance/re2_fold.json").write_text(json.dumps(fixture) + "\n")
     # Go with Unicode 17 includes unassigned characters in C, whereas RE2 only reads explicit UnicodeData entries.
     unassigned = set(range(0x110000))
     for category in "LMNPSZC":
@@ -81,6 +97,11 @@ def generate():
             print(f"  {{0x{lo:X}, 0x{hi:X}}},", file=out)
         print("};\nstatic const struct { char name[32]; uint16_t start, count, folded_start, folded_count; } unicode_groups[] = {", file=out)
         print(*rows, sep="\n", file=out)
+        print("};", file=out)
+        print("static const re2_fold_t fold_next[] = {", file=out)
+        for cp, orbit in sorted(previous.items()):
+            successor = orbit[(orbit.index(cp) + 1) % len(orbit)]
+            print(f"  {{0x{cp:X}, 0x{successor:X}}},", file=out)
         print("};", file=out)
     entries = (f'  "{name}": {json.dumps(case)}' for name, case in cases.items())
     Path("test/conformance/re2_unicode.json").write_text("{\n" + ",\n".join(entries) + "\n}\n")

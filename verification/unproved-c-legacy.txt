@@ -2860,9 +2860,6 @@ native/re2/femu_re2.c	re2_validate_wtf8
 native/re2/femu_re2.c	replace_all_mode
 native/re2/femu_re2.c	run_pikevm
 native/re2/femu_re2.c	split_mode
-native/re2/femu_re2.c	uni_lower
-native/re2/femu_re2.c	uni_map
-native/re2/femu_re2.c	uni_upper
 native/rtdb/femu_rtdb_body.c	body_key_is
 native/rtdb/femu_rtdb_body.c	decimal_digits
 native/rtdb/femu_rtdb_body.c	femu_rtdb_body_decode

@@ -1,7 +1,8 @@
 {
  "why": {
   "unicode": "RE2 with Unicode 15.1 uses explicit general categories and simple fold closure before complement. Rust uses broader char predicates, Unicode 18 and aliases absent from RE2. Digests cover both scalar range lists or compilation errors.",
-  "property_syntax": "The Rust Rules engine rejects RE2 script names, Any and caret negation. Each digest covers the compile result and subsequent text results including Rust skips."
+  "property_syntax": "The Rust Rules engine rejects RE2 script names, Any and caret negation. Each digest covers the compile result and subsequent text results including Rust skips.",
+  "fold": "the reference folds with to_lowercase/to_uppercase; RE2 uses case-folding orbits"
  },
  "reference_differences": {
   "\\p{Greek}+": {
@@ -320,6 +321,32 @@
    "[^\\p{L}]": "0c8949cb689b987c0f5a55b0a4af443155f226330ecad2d64526c7d874096641",
    "(?i)[^\\p{Lu}]": "d1770a4d45345c844c0643ff1010f051871773ff9a9c5054ea98c031a313d86d",
    "(?i)[\\p{Lu}\\d]": "188ba458d20129f42492e895355287f3d19e5ec78b9f4edea0834521421a38e4"
+  }
+ },
+ "fold_differences": {
+  "why": "fold",
+  "patterns": {
+   "(?i)[^s]": "610ea9d16d41c555b4557ab8628acd4bf3c11eb5dcbbdf0643937c5c3a489a64",
+   "(?i)s": "b24cbbbba097d8d86cf09e865d37e383554143f42dd12545248b9ad8bc5c4b2d",
+   "(?i)S": "b24cbbbba097d8d86cf09e865d37e383554143f42dd12545248b9ad8bc5c4b2d",
+   "(?i)\\x{17F}": "295183e09134eb6a9036a2faf7c38cb41dacc4b7afb6fe9fa0ce15d8148f164c",
+   "(?i)\\x{3A3}": "81648877ec66f85cd419f3d35e7c507a8c9e3ca8beb5b62348128b6188f52a1b",
+   "(?i)\\x{3C2}": "d2d9a9b51c523093b847bfc055a93270e1693fe21eae082400dc3542c7983dd6",
+   "(?i)\\x{3C3}": "81648877ec66f85cd419f3d35e7c507a8c9e3ca8beb5b62348128b6188f52a1b",
+   "(?i)\\x{3B9}": "012dfc5adcf427857c4017bcd512770d2dea60f34f8da6d758af09a382c67d45",
+   "(?i)\\x{345}": "d30f75cf8e931b21a19c2f5d5f5355e19062f0d360ed7d310aee609b0c658320",
+   "(?i)\\x{1FBE}": "843357b6f7cd74695b7e6eb60f72a5a37bf3521588b0108a4265db214888d5e5",
+   "(?i)[a-z]": "1997cffe8ff89a5f24f4a33a4dd3bd0b535fa3a136efd151347408c371156219",
+   "(?i)[A-Z]": "bb4c8f7b069ed942b3db221fb2c5bbf49316b432038c66859ef35d941368bee1",
+   "(?i)[s]": "b24cbbbba097d8d86cf09e865d37e383554143f42dd12545248b9ad8bc5c4b2d",
+   "(?i)[\\x{17F}]": "295183e09134eb6a9036a2faf7c38cb41dacc4b7afb6fe9fa0ce15d8148f164c",
+   "(?i)[\\x{212A}]": "a4e022150046c555f20b4c63224b848b9bc9be02d5cc2bef53b436defb055b12",
+   "(?i)[\\x{100}-\\x{17F}]": "30dc466f4f218e5d3cbcb53fb7f1a8631297fef310799830507a694b41cc30b6",
+   "(?i)[\\x{391}-\\x{3A9}]": "f4095305b63aed82369b639fdc8068e36b7e108a8b38cd8b7ba223b1bf86c696",
+   "(?i)[\\x{3B1}-\\x{3C9}]": "225113a73579cad1183ef3ce559ebbc512b4702183f119eca792ffffbb098670",
+   "(?i)[\\x{1E9E}]": "81b57cc7da88674798e86af08a61e1f4b7b5fbf66587324b27629da5af5bc997",
+   "(?i)[^a-z]": "5555680169294bd67242b8550c94a7890f2fd2ac5037099fba4fbfa7aa1c05f5",
+   "(?i)[^\\x{100}-\\x{17F}]": "409d3e14f087b85c75b474035a6605b20f3f650788d6664b9f7a1a9eaccdd8ae"
   }
  }
 }
