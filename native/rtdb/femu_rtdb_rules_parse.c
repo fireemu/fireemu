@@ -697,6 +697,56 @@ typedef struct {
   bool failed;
 } shape_t;
 
+/* The shape checks below, as functions on the pattern `s` of `n` characters: each gives what the C function returns
+ * (a flag or an issue, the position a refusal names, and the end). Characters past the sequence read as -1. */
+_include_pulse(RtdbRegexShape,
+  module S = FStar.Seq
+  let ch (s: S.seq FStar.UInt32.t) (j: nat) : int = if j < S.length s then FStar.UInt32.v (S.index s j) else (-1)
+  let is_digit (c: int) : nat = if 48 <= c && c <= 57 then 1 else 0
+  let past_escape (s: S.seq FStar.UInt32.t) (n: nat) (i: nat) : nat = if i < n && ch s i = 92 then i + 1 else i
+  let names_class (c: int) : nat = if c = 100 || c = 115 || c = 119 || c = 68 || c = 83 || c = 87 then 1 else 0
+  (* (ok, end) of one class character at `i`. *)
+  let char_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat) : nat & nat =
+    let j = past_escape s n i in if j < n then (1, j + 1) else (0, j)
+  (* (ok, end) of the rest of a range after the first character, which ends at `i`. *)
+  let range_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat) : nat & nat =
+    if not (i < n && ch s i = 45) then (1, i)
+    else if i + 1 < n && ch s (i + 1) = 93 then (1, i + 1)
+    else char_end s n (i + 1)
+  (* (ok, end) of the class member at `i`. *)
+  let member_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat) : nat & nat =
+    if i + 1 < n && ch s i = 92 && names_class (ch s (i + 1)) = 1 then (1, i + 2)
+    else
+      let r = char_end s n (past_escape s n i) in
+      if fst r = 0 then r else range_end s n (snd r)
+  let rec digits_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat)
+    : Tot (r: nat{i <= r /\ (i <= n ==> r <= n)}) (decreases (if i < n then n - i else 0)) =
+    if i < n && is_digit (ch s i) = 1 then digits_end s n (i + 1) else i
+  (* (issue, at, end): issue 0 with the end past the closing brace, or 1 or 2 with the end `i` and the position the refusal names. *)
+  let count_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat)
+    : r: (int & nat & nat){let (_, _, e) = r in i <= e /\ (i < n ==> e <= n)} =
+    let after = digits_end s n (i + 1) in
+    if after = i + 1 then (1, i + 1, i)
+    else
+      let e = if after < n && ch s after = 44 then digits_end s n (after + 1) else after in
+      if e < n && ch s e = 125 then (0, 0, e + 1) else (2, e, i)
+  let rep_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat)
+    : r: (int & nat & nat){let (_, _, e) = r in i <= e /\ (i <= n ==> e <= n)} =
+    if i >= n then (0, 0, i)
+    else
+      let c = ch s i in
+      if c = 42 || c = 43 || c = 63 then (0, 0, i + 1)
+      else if c = 123 then count_end s n i
+      else (0, 0, i)
+  let issue (r: int & nat & nat) : int = let (a, _, _) = r in a
+  let place (r: int & nat & nat) : nat = let (_, b, _) = r in b
+  let stop (r: int & nat & nat) : nat = let (_, _, e) = r in e
+  let rec reps_end (s: S.seq FStar.UInt32.t) (n: nat) (i: nat)
+    : Tot (int & nat & nat) (decreases (if i <= n then n - i else 0)) =
+    let r = rep_end s n i in
+    if stop r = i || i > n then r else reps_end s n (stop r)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
 static bool shape_is(_array const uint32_t *chars, size_t n, size_t i, uint32_t c)
   _requires(n == chars._length)
   _ensures(return == (i < n && chars[i] == c))
@@ -720,6 +770,7 @@ static size_t shape_class_char_end(_array const uint32_t *chars, size_t n, size_
   _ensures(*ok ==> return == SHAPE_PAST_ESCAPE(chars, n, i) + 1)
   _ensures(!*ok ==> return == SHAPE_PAST_ESCAPE(chars, n, i))
   _ensures(return <= n)
+  _ensures((_Bool)_inline_pulse(RtdbRegexShape.char_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i)) = ((if $(*ok) then 1 else 0), SizeT.v $(return))))
 {
   if (shape_is(chars, n, i, '\\')) i++;
   if (i >= n) {
@@ -743,6 +794,7 @@ static size_t shape_range_end(_array const uint32_t *chars, size_t n, size_t i, 
   _ensures((i < n && chars[i] == 45 && !(i + 1 < n && chars[i + 1] == 93)) ==>
            (*ok == (SHAPE_PAST_ESCAPE(chars, n, i + 1) < n) &&
             return == SHAPE_PAST_ESCAPE(chars, n, i + 1) + (*ok ? 1 : 0)))
+  _ensures((_Bool)_inline_pulse(RtdbRegexShape.range_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i)) = ((if $(*ok) then 1 else 0), SizeT.v $(return))))
 {
   *ok = true;
   if (!shape_is(chars, n, i, '-')) return i;
@@ -763,6 +815,7 @@ static size_t shape_class_member_end(_array const uint32_t *chars, size_t n, siz
   _ensures(!(i + 1 < n && chars[i] == 92 && SHAPE_CLASS_NAME(chars[i + 1])) &&
            SHAPE_PAST_ESCAPE(chars, n, SHAPE_PAST_ESCAPE(chars, n, i)) < n ==>
            return > SHAPE_PAST_ESCAPE(chars, n, SHAPE_PAST_ESCAPE(chars, n, i)))
+  _ensures((_Bool)_inline_pulse(RtdbRegexShape.member_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i)) = ((if $(*ok) then 1 else 0), SizeT.v $(return))))
 {
   if (shape_is(chars, n, i, '\\')) {
     i++;
@@ -785,11 +838,13 @@ static size_t shape_digits_end(_array const uint32_t *chars, size_t n, size_t i)
   _ensures(i <= return && return <= n)
   _ensures(return < n ==> (chars[return] < 48 || chars[return] > 57))
   _ensures(_forall(size_t j, (i <= j && j < return) ==> (chars[j] >= 48 && chars[j] <= 57)))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbRegexShape.digits_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i))))
 {
   size_t at = i;
   while (at < n && is_ascii_digit(chars[at]))
     _invariant(i <= at && at <= n && n == chars._length)
     _invariant(_forall(size_t j, (i <= j && j < at) ==> (chars[j] >= 48 && chars[j] <= 57)))
+    _invariant((_Bool)_inline_pulse(RtdbRegexShape.digits_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i)) = RtdbRegexShape.digits_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(at))))
     _decreases(n - at)
   {
     at++;
@@ -820,6 +875,7 @@ static size_t shape_count_end(_array const uint32_t *chars, size_t n, size_t i, 
   _ensures(*issue == 2 ==> (i + 1 < *at && *at <= n && (*at == n || chars[*at] != 125)))
   _ensures(*issue == 2 ==> _forall(size_t j, (i < j && j < *at) ==> ((chars[j] >= 48 && chars[j] <= 57) || chars[j] == 44)))
   _ensures(*issue == 2 && *at < n ==> (chars[*at] < 48 || chars[*at] > 57))
+  _ensures((_Bool)_inline_pulse(RtdbRegexShape.count_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i)) = (Int32.v $(*issue), SizeT.v $(*at), SizeT.v $(return))))
 {
   size_t after = shape_digits_end(chars, n, i + 1U);
   if (after == i + 1U) {
@@ -850,6 +906,7 @@ static size_t shape_repetition_end(_array const uint32_t *chars, size_t n, size_
   _ensures(*issue != 0 ==> (return == i && i < n && chars[i] == 123))
   _ensures(*issue == 1 ==> (*at == i + 1 && (i + 1 == n || chars[i + 1] < 48 || chars[i + 1] > 57)))
   _ensures(*issue == 2 ==> (i + 1 < *at && *at <= n && (*at == n || chars[*at] != 125)))
+  _ensures((_Bool)_inline_pulse(RtdbRegexShape.rep_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i)) = (Int32.v $(*issue), SizeT.v $(*at), SizeT.v $(return))))
 {
   *at = 0U;
   *issue = SHAPE_REPEAT_OK;
@@ -872,6 +929,7 @@ static size_t shape_repetitions_end(_array const uint32_t *chars, size_t n, size
   _ensures(*issue != 0 ==> (return < n && chars[return] == 123))
   _ensures(*issue == 1 ==> (*at == return + 1 && (return + 1 == n || chars[return + 1] < 48 || chars[return + 1] > 57)))
   _ensures(*issue == 2 ==> (return + 1 < *at && *at <= n && (*at == n || chars[*at] != 125)))
+  _ensures((_Bool)_inline_pulse(RtdbRegexShape.reps_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i)) = (Int32.v $(*issue), SizeT.v $(*at), SizeT.v $(return))))
 {
   size_t pos = i;
   size_t next = shape_repetition_end(chars, n, pos, issue, at);
@@ -884,6 +942,8 @@ static size_t shape_repetitions_end(_array const uint32_t *chars, size_t n, size
     _invariant(*issue != 0 ==> (next == pos && pos < n && chars[pos] == 123))
     _invariant(*issue == 1 ==> (*at == pos + 1 && (pos + 1 == n || chars[pos + 1] < 48 || chars[pos + 1] > 57)))
     _invariant(*issue == 2 ==> (pos + 1 < *at && *at <= n && (*at == n || chars[*at] != 125)))
+    _invariant((_Bool)_inline_pulse(RtdbRegexShape.rep_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(pos)) = (Int32.v $(*issue), SizeT.v $(*at), SizeT.v $(next))))
+    _invariant((_Bool)_inline_pulse(RtdbRegexShape.reps_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(i)) = RtdbRegexShape.reps_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(pos))))
     _decreases(n - pos)
   {
     pos = next;

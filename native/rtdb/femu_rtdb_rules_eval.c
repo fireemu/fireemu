@@ -32,7 +32,7 @@ static size_t utf8_width(uint32_t c)
 
 /* The (W)UTF-8 bytes of `c` into `out`, their count. Any value below 2^21 has its four-byte form. */
 static size_t utf8_put(_array uint8_t *out, uint32_t c)
-  _requires(out._length >= 4 && c < 2097152)
+  _requires(out._length >= FEMU_RTDB_RULES_UTF8_WIDTH(c) && c < 2097152)
   _ensures(out._length == _old(out._length))
   _ensures(return == FEMU_RTDB_RULES_UTF8_WIDTH(c))
   _ensures(return == 1 ==> out[0] == c)

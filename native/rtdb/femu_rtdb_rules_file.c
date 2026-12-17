@@ -127,7 +127,7 @@ static size_t utf8_len(uint32_t cp)
 
 /* The UTF-8 bytes of `cp` (WTF-8 for a surrogate) into `out`; their count, as utf8_len counts them. */
 static size_t utf8_put(_array uint8_t *out, uint32_t cp)
-  _requires(out._length >= 4 && cp <= 1114111)
+  _requires(out._length >= (cp < 128 ? 1 : (cp < 2048 ? 2 : (cp < 65536 ? 3 : 4))) && cp <= 1114111)
   _ensures(out._length == _old(out._length))
   _ensures(return == (cp < 128 ? 1 : (cp < 2048 ? 2 : (cp < 65536 ? 3 : 4))))
   _ensures(return == 1 ==> out[0] == cp)

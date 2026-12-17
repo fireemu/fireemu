@@ -84,6 +84,8 @@ static size_t tree_decode_int_key(_array const uint8_t *seg, size_t seg_len, _ar
                        seg[7 + FEMU_RTDB_TREE_INT_LEN(seg)] == 0) ? 8 + FEMU_RTDB_TREE_INT_LEN(seg) : 0))
   _ensures(return != 0 ==> (*key_len == FEMU_RTDB_TREE_INT_LEN(seg) &&
                             _forall(size_t j, j < *key_len ==> out[j] == seg[7 + j])))
+  _ensures(_forall(size_t j, (j < out._length && (return == 0 || j >= *key_len)) ==> out[j] == _old(out[j])))
+  _ensures(_forall(size_t j, (j + 8 >= seg_len && j < out._length) ==> out[j] == _old(out[j])))
 {
   if (seg_len < TREE_SEG_INT_HEAD + 2U) {
     return 0U;
@@ -97,6 +99,7 @@ static size_t tree_decode_int_key(_array const uint8_t *seg, size_t seg_len, _ar
     _invariant(j <= len && len + 8 <= seg_len && seg_len == seg._length && out._length == _old(out._length) && out._length >= seg_len)
     _invariant(len == FEMU_RTDB_TREE_INT_LEN(seg) && len >= 1 && seg[7 + len] == 0)
     _invariant(_forall(size_t k, k < j ==> out[k] == seg[7 + k]))
+    _invariant(_forall(size_t k, (k >= j && k < out._length) ==> out[k] == _old(out[k])))
     _decreases(len - j)
   {
     out[j] = seg[TREE_SEG_INT_HEAD + j];
@@ -114,12 +117,14 @@ static size_t tree_decode_text_bytes(_array const uint8_t *seg, size_t seg_len, 
   _ensures(return + 1 < seg_len ==> seg[return + 1] == 0)
   _ensures(_forall(size_t j, j < return ==> (seg[1 + j] != 0 && out[j] == FEMU_RTDB_TREE_LEAD_DECODED(seg[1 + j]))))
   _ensures(_forall(size_t j, (1 <= j && j <= return) ==> seg[j] != 0))
+  _ensures(_forall(size_t j, (j >= return && j < out._length) ==> out[j] == _old(out[j])))
 {
   size_t len = 0U;
   while (1U + len < seg_len && seg[1U + len] != 0U)
     _invariant(len + 1 <= seg_len && seg_len == seg._length && out._length == _old(out._length) && out._length >= seg_len)
     _invariant(_forall(size_t j, (1 <= j && j <= len) ==> seg[j] != 0))
     _invariant(_forall(size_t j, j < len ==> (seg[1 + j] != 0 && out[j] == FEMU_RTDB_TREE_LEAD_DECODED(seg[1 + j]))))
+    _invariant(_forall(size_t j, (j >= len && j < out._length) ==> out[j] == _old(out[j])))
     _decreases(seg_len - len)
   {
     out[len] = femu_rtdb_tree_lead_decode(seg[1U + len]);
@@ -144,6 +149,8 @@ static size_t tree_decode_key(_array const uint8_t *seg, size_t seg_len, _array 
   _ensures((seg_len >= 3 && seg[0] == 2 && return != 0) ==>
            (return >= 3 && return <= seg_len && seg[return - 1] == 0 && *key_len == return - 2 &&
             _forall(size_t j, j < *key_len ==> (seg[1 + j] != 0 && out[j] == FEMU_RTDB_TREE_LEAD_DECODED(seg[1 + j])))))
+  _ensures(return != 0 ==> _forall(size_t j, (j >= *key_len && j < out._length) ==> out[j] == _old(out[j])))
+  _ensures(_forall(size_t j, (j + 1 >= seg_len && j < out._length) ==> out[j] == _old(out[j])))
 {
   if (seg_len < 3U) {
     return 0U;
