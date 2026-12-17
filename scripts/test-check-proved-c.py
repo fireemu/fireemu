@@ -73,6 +73,13 @@ class Functions(unittest.TestCase):
         #endif"""
         self.assertEqual(functions(source), ["b"])
 
+    def test_a_pulse_module_named_like_a_generated_one_fails(self):
+        # The PAL checker trusts the shape of PAL's Global_ and Struct_ modules; a hand-written one must not pose as one.
+        for name in ("Global_kT", "Struct_s", "Func_f", "FuncImpl_f", "TranslationErrors"):
+            with self.assertRaises(SystemExit):
+                functions(f"_include_pulse({name}, let x = 1)\nint b(void) {{ return 1; }}")
+        self.assertEqual(functions("_include_pulse(GlobalSpec, let x = 1)\nint b(void) { return 1; }"), ["b"])
+
     def test_a_pulse_block_inside_a_conditional_fails(self):
         # The include guard is no conditional, but any other one could hide what the block is (third review, M4).
         for source in ("#ifdef C2PULSE\n_let(bool small(int x), x < 3)\n#endif\nint b(void) { return 1; }",

@@ -95,6 +95,11 @@ verify_kernel() {
   done
   # shellcheck disable=SC2086
   "$pal" -q --portable $INC $PAL_CPP $only_args "$src" -o "$out"
+  # A hand-written _include_pulse module may not take a name PAL gives its own modules, whose shape the plan trusts.
+  # Read the names after the preprocessor, as PAL reads them: no macro, continuation or concatenation hides one.
+  # shellcheck disable=SC2086
+  clang -E -P $INC $PAL_CPP "$src" > "$out/.preprocessed"
+  python3 -I scripts/check-pal-diagnostics.py --include-names "$src" < "$out/.preprocessed"
   # PAL can exit successfully even when a contract was dropped or a body was replaced.
   python3 -I scripts/check-pal-diagnostics.py "$out" "$@"
   if [ "$label" = femu_utf8 ]; then
