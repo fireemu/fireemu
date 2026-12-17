@@ -153,6 +153,7 @@ uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
 #include "femu_ps_label.h"
 #include "femu_ps_name.h"
 #include "femu_ps_snapshot.h"
+#include "femu_ps_registry_scan.h"
 
 /* --- Allocation (the test hook fails a chosen one) --- */
 
@@ -263,9 +264,6 @@ static int32_t duration_cmp(femu_ps_duration_t a, femu_ps_duration_t b) {
 }
 
 /* The duration in whole seconds, truncated toward zero as the reference's `as_nanos() / 1_000_000_000`. */
-static int64_t whole_seconds(femu_ps_duration_t d) {
-  return d.seconds < 0 && d.nanos > 0 ? d.seconds + 1 : d.seconds;
-}
 
 void femu_ps_human_duration(femu_ps_buf_t *out, femu_ps_duration_t d) {
   bool negative = d.seconds < 0;
@@ -441,9 +439,9 @@ bool femu_ps_subscription_config_validate_production(const femu_ps_subscription_
     femu_ps_buf_t m;
     femu_ps_buf_init(&m);
     femu_ps_buf_str(&m, "The subscription's message retention duration (");
-    buf_i64(&m, whole_seconds(retention));
+    buf_i64(&m, femu_ps_whole_seconds(retention.seconds, retention.nanos));
     femu_ps_buf_str(&m, " seconds) cannot be greater than the TTL in the subscription's expiration policy (");
-    buf_i64(&m, whole_seconds(ttl));
+    buf_i64(&m, femu_ps_whole_seconds(ttl.seconds, ttl.nanos));
     femu_ps_buf_str(&m, " seconds), since messages cannot be retained past subscription expiration.");
     return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
   }
@@ -1536,21 +1534,13 @@ struct femu_ps_broker *femu_ps_registry_broker(const femu_ps_registry_t *reg) {
 /* `parse_snapshot_name`: `projects/{p}/snapshots/{s}`, split at the first `/snapshots/`. */
 static bool parse_snapshot_name(femu_slice_t name, femu_slice_t *project, femu_ps_error_t *err) {
   static const char kShape[] = "snapshot name must be projects/{p}/snapshots/{s}";
-  femu_slice_t prefix = lit("projects/");
-  femu_slice_t separator = lit("/snapshots/");
-  if (!slice_starts_with(name, prefix)) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, kShape);
-  femu_slice_t rest = femu_slice_from_bytes(name.ptr + prefix.len, name.len - prefix.len);
-  size_t at = 0U;
-  bool found = false;
-  for (; at + separator.len <= rest.len; at++) {
-    if (memcmp(rest.ptr + at, separator.ptr, separator.len) == 0) {
-      found = true;
-      break;
-    }
-  }
-  if (!found) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, kShape);
-  *project = femu_slice_from_bytes(rest.ptr, at);
-  femu_slice_t id = femu_slice_from_bytes(rest.ptr + at + separator.len, rest.len - at - separator.len);
+  const size_t prefix = 9U;     /* `projects/` */
+  const size_t separator = 11U; /* `/snapshots/` */
+  if (!femu_ps_projects_prefix(name.ptr, name.len)) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, kShape);
+  size_t at = femu_ps_snapshots_separator(name.ptr, name.len, prefix);
+  if (at == name.len) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, kShape);
+  *project = femu_slice_from_bytes(name.ptr + prefix, at - prefix);
+  femu_slice_t id = femu_slice_from_bytes(name.ptr + at + separator, name.len - at - separator);
   return femu_ps_validate_project(*project, err) && femu_ps_validate_resource_id(id, "snapshot", err);
 }
 

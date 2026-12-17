@@ -45,6 +45,18 @@ uint32_t femu_ps_pb_varint_len(uint64_t value)
   return n;
 }
 
+/* The bytes of a field's key (its number and a wire type) as a varint. */
+static uint64_t key_len(uint32_t number)
+  _ensures(return == (number < 16 ? 1 : (number < 2048 ? 2 : (number < 262144 ? 3 : (number < 33554432 ? 4 : 5)))))
+{
+  /* The varint of `number << 3`: a new byte at each seven bits, the first holding four bits of the number. */
+  if (number < 16U) return 1U;
+  if (number < 2048U) return 2U;
+  if (number < 262144U) return 3U;
+  if (number < 33554432U) return 4U;
+  return 5U;
+}
+
 uint32_t femu_ps_pb_varint_put(uint64_t value, _array uint8_t *out)
   _requires(out._length == 10)
   _ensures(out._length == 10)
@@ -617,10 +629,6 @@ bool femu_ps_pb_is_default(const femu_ps_pb_msg_t *msg) {
     }
   }
   return true;
-}
-
-static uint64_t key_len(uint32_t number) {
-  return femu_ps_pb_varint_len((uint64_t)number << 3U);
 }
 
 /* Length of a value without its key: the payload of a scalar, or the length prefix plus body. */
