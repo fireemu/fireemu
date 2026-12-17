@@ -7,6 +7,7 @@
 #include "femu_product_registry.h"
 #include "femu_ps_clock_poll.h"
 #include "femu_ps_grpc.h"
+#include "femu_ps_numbers.h"
 #include "femu_ps_rest.h"
 #include "femu_ps_pusher.h"
 #include "femu_ps_stream.h"
@@ -284,7 +285,7 @@ static held_pull_t *hold_copy(const femu_ps_rest_request_t *r, femu_conn_ref_t c
 
 static bool held_add(ps_port_t *port, held_pull_t *h) {
   if (port->held_count == port->held_cap) {
-    size_t cap = port->held_cap == 0U ? 8U : port->held_cap * 2U;
+    size_t cap = femu_ps_next_cap(port->held_cap, 8U, SIZE_MAX);
     held_pull_t **grown = (held_pull_t **)realloc(port->held, cap * sizeof(held_pull_t *));
     if (grown == NULL) return false;
     port->held = grown;
@@ -467,7 +468,7 @@ static void grpc_pull_half_close(femu_server_t *srv, femu_grpc_stream_ref_t ref,
   }
   ps_port_t *port = pull->port;
   if (port->pull_count == port->pull_cap) {
-    size_t cap = port->pull_cap == 0U ? 8U : port->pull_cap * 2U;
+    size_t cap = femu_ps_next_cap(port->pull_cap, 8U, SIZE_MAX);
     grpc_pull_t **grown = (grpc_pull_t **)realloc(port->pulls, cap * sizeof(grpc_pull_t *));
     if (grown == NULL) {
       (void)femu_server_grpc_stream_close(srv, ref, FEMU_PS_GRPC_RESOURCE_EXHAUSTED, "out of memory");
@@ -651,8 +652,7 @@ static void ps_neg_put(ps_port_t *port, femu_conn_ref_t conn, const char *key, s
     port->neg_count--;
   }
   if (port->neg_count == port->neg_cap) {
-    size_t ncap = port->neg_cap ? port->neg_cap * 2U : 16U;
-    if (ncap > PS_NEG_MAX_ENTRIES) ncap = PS_NEG_MAX_ENTRIES;
+    size_t ncap = femu_ps_next_cap(port->neg_cap, 16U, PS_NEG_MAX_ENTRIES);
     ps_neg_entry_t *nb = realloc(port->neg, ncap * sizeof(*nb));
     if (!nb) return;
     port->neg = nb;

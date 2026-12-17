@@ -2128,13 +2128,11 @@ native/pubsub/femu_ps_port.c	femu_ps_port_service
 native/pubsub/femu_ps_port.c	femu_ps_port_waiting_pulls
 native/pubsub/femu_ps_port.c	grpc_pull_end
 native/pubsub/femu_ps_port.c	grpc_pull_free
-native/pubsub/femu_ps_port.c	grpc_pull_half_close
 native/pubsub/femu_ps_port.c	grpc_pull_message
 native/pubsub/femu_ps_port.c	grpc_pull_open
 native/pubsub/femu_ps_port.c	grpc_pull_run
 native/pubsub/femu_ps_port.c	grpc_pull_unlist
 native/pubsub/femu_ps_port.c	grpc_pulls_tick
-native/pubsub/femu_ps_port.c	held_add
 native/pubsub/femu_ps_port.c	held_free
 native/pubsub/femu_ps_port.c	held_remove
 native/pubsub/femu_ps_port.c	held_request
@@ -2150,7 +2148,6 @@ native/pubsub/femu_ps_port.c	ps_neg_alive
 native/pubsub/femu_ps_port.c	ps_neg_find
 native/pubsub/femu_ps_port.c	ps_neg_parse_sub_path
 native/pubsub/femu_ps_port.c	ps_neg_prune
-native/pubsub/femu_ps_port.c	ps_neg_put
 native/pubsub/femu_ps_port.c	ps_on_close
 native/pubsub/femu_ps_port.c	ps_on_hold_expired
 native/pubsub/femu_ps_port.c	ps_on_request
@@ -2213,16 +2210,11 @@ native/pubsub/femu_ps_push.c	femu_ps_push_response_read
 native/pubsub/femu_ps_push.c	find
 native/pubsub/femu_ps_push.c	has_byte
 native/pubsub/femu_ps_push.c	json_escape
-native/pubsub/femu_ps_push.c	name_is
 native/pubsub/femu_ps_push.c	parse_framing
 native/pubsub/femu_ps_push.c	parse_port
-native/pubsub/femu_ps_push.c	parse_status_line
-native/pubsub/femu_ps_push.c	parse_unsigned
 native/pubsub/femu_ps_push.c	read_chunked
 native/pubsub/femu_ps_push.c	slice_is
-native/pubsub/femu_ps_push.c	trim_ows
 native/pubsub/femu_ps_push.c	trim_unicode
-native/pubsub/femu_ps_push.c	whitespace_at
 native/pubsub/femu_ps_push.c	whitespace_before
 native/pubsub/femu_ps_pusher.c	advance_request
 native/pubsub/femu_ps_pusher.c	backoff_fail
@@ -2250,7 +2242,6 @@ native/pubsub/femu_ps_registry.c	blob_attrs
 native/pubsub/femu_ps_registry.c	blob_build
 native/pubsub/femu_ps_registry.c	blob_slices
 native/pubsub/femu_ps_registry.c	blob_str
-native/pubsub/femu_ps_registry.c	blob_take
 native/pubsub/femu_ps_registry.c	buf_i64
 native/pubsub/femu_ps_registry.c	capture_scope
 native/pubsub/femu_ps_registry.c	clone_context
@@ -2387,7 +2378,6 @@ native/pubsub/femu_ps_registry.c	validate_labels_in_key_order
 native/pubsub/femu_ps_registry.c	vec_find
 native/pubsub/femu_ps_registry.c	vec_insert
 native/pubsub/femu_ps_registry.c	vec_remove
-native/pubsub/femu_ps_registry.c	vec_reserve
 native/pubsub/femu_ps_registry_diff.c	answer
 native/pubsub/femu_ps_registry_diff.c	femu_ps_registry_diff_end
 native/pubsub/femu_ps_registry_diff.c	femu_ps_registry_diff_handle
@@ -2428,7 +2418,6 @@ native/pubsub/femu_ps_rest.c	fail_resource_get
 native/pubsub/femu_ps_rest.c	fail_unknown_field
 native/pubsub/femu_ps_rest.c	fail_unknown_nested_field
 native/pubsub/femu_ps_rest.c	femu_ps_authenticate
-native/pubsub/femu_ps_rest.c	femu_ps_decode_query
 native/pubsub/femu_ps_rest.c	femu_ps_rest_handle
 native/pubsub/femu_ps_rest.c	filter_error_details
 native/pubsub/femu_ps_rest.c	full_name

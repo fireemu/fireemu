@@ -566,15 +566,12 @@ bool femu_ps_decode_query(femu_arena_t *arena, femu_slice_t raw, femu_slice_t *o
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, raw.len + 1U, 1U);
   if (dst == NULL) return false;
   size_t o = 0U;
-  for (size_t i = 0U; i < raw.len; i++) {
-    uint8_t ch = raw.ptr[i];
-    if (ch == '%') {
-      if (!femu_ps_percent_escape_at(raw.ptr, raw.len, i)) return false;
-      dst[o++] = femu_ps_percent_byte(raw.ptr, i);
-      i += 2U;
-    } else {
-      dst[o++] = ch == '+' ? (uint8_t)' ' : ch;
-    }
+  for (size_t i = 0U; i < raw.len;) {
+    uint8_t byte = 0U;
+    size_t width = 1U;
+    if (!femu_ps_query_step(raw.ptr, raw.len, i, &byte, &width)) return false;
+    dst[o++] = byte;
+    i += width;
   }
   if (!femu_utf8_validate(dst, o)) return false;
   *out = femu_slice_from_bytes(dst, o);

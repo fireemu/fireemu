@@ -5,6 +5,7 @@
  * (scripts/verify-pal.sh). */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "pal.h"
@@ -44,6 +45,58 @@ static inline int64_t femu_ps_snapshot_lifetime(bool has_oldest, int64_t now, in
   if (oldest < 0 && now > 9223372036854775807LL + oldest) return 0;
   int64_t age = now - oldest;
   return age >= maximum ? 0 : maximum - age;
+}
+
+_include_pulse(PsNumbers,
+  let rec grow (c: pos) (need: nat) : Tot pos (decreases (if c >= need then 0 else need - c)) =
+    if c >= need then c else grow (2 * c) need
+);
+
+/* A vector's capacity once it must hold `need` items and holds `cap`: 8 or twice `cap`, doubled until it fits. */
+static inline uint64_t femu_ps_vec_grown(uint64_t cap, uint64_t need)
+  _requires(cap < need && need <= 9223372036854775807)
+  _ensures(need <= return)
+  _ensures((_Bool)_inline_pulse(UInt64.v $(return) == PsNumbers.grow (if UInt64.v $(cap) < 8 then 8 else 2 * UInt64.v $(cap)) (UInt64.v $(need))))
+{
+  uint64_t grown = cap < 8U ? 8U : cap + cap;
+  while (grown < need)
+    _invariant(0 < grown && (grown <= 8 || grown < 2 * need) && need <= 9223372036854775807)
+    _invariant((_Bool)_inline_pulse(PsNumbers.grow (UInt64.v $(grown)) (UInt64.v $(need)) ==
+                                    PsNumbers.grow (if UInt64.v $(cap) < 8 then 8 else 2 * UInt64.v $(cap)) (UInt64.v $(need))))
+    _decreases(need - grown)
+  {
+    grown = grown + grown;
+  }
+  return grown;
+}
+
+/* `used` rounded up to a multiple of `align` (1, 2, 4, 8 or 16). */
+#define FEMU_PS_ALIGNED(used, a) (used % a == 0 ? used : used + (a - used % a))
+
+static inline uint64_t femu_ps_align_up(uint64_t used, uint64_t align)
+  _requires((align == 1 || align == 2 || align == 4 || align == 8 || align == 16) && used <= 18446744073709551599)
+  _ensures(align == 1 ==> return == used)
+  _ensures(align == 2 ==> return == FEMU_PS_ALIGNED(used, 2))
+  _ensures(align == 4 ==> return == FEMU_PS_ALIGNED(used, 4))
+  _ensures(align == 8 ==> return == FEMU_PS_ALIGNED(used, 8))
+  _ensures(align == 16 ==> return == FEMU_PS_ALIGNED(used, 16))
+{
+  uint64_t over = 0U;
+  if (align == 2U) over = used % 2U;
+  if (align == 4U) over = used % 4U;
+  if (align == 8U) over = used % 8U;
+  if (align == 16U) over = used % 16U;
+  return over == 0U ? used : used + (align - over);
+}
+
+/* A table's next capacity: `first` when empty, else twice `cap` (modulo 2^64, as the table code computed it), but
+ * never above `limit`. */
+static inline uint64_t femu_ps_next_cap(uint64_t cap, uint64_t first, uint64_t limit)
+  _ensures(return == (cap == 0 ? first : ((2 * cap) % 18446744073709551616 > limit ? limit : (2 * cap) % 18446744073709551616)))
+{
+  if (cap == 0U) return first;
+  uint64_t doubled = cap + cap;
+  return doubled > limit ? limit : doubled;
 }
 
 #endif

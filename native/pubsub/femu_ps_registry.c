@@ -614,8 +614,9 @@ typedef struct {
   size_t used;
 } blob_t;
 
+_Static_assert(_Alignof(femu_slice_t) <= 16 && _Alignof(femu_ps_attr_t) <= 16, "femu_ps_align_up takes alignments up to 16");
 static void *blob_take(blob_t *b, size_t size, size_t align) {
-  size_t at = (b->used + (align - 1U)) & ~(align - 1U);
+  size_t at = femu_ps_align_up(b->used, align); /* align is 1 or the alignment of a slice or an attribute, at most 16 */
   b->used = at + size;
   return b->base != NULL ? b->base + at : NULL;
 }
@@ -826,8 +827,7 @@ struct femu_ps_registry {
 
 static bool vec_reserve(vec_t *v, size_t extra) {
   if (v->count + extra <= v->cap) return true;
-  size_t cap = v->cap < 8U ? 8U : v->cap * 2U;
-  while (cap < v->count + extra) cap *= 2U;
+  size_t cap = (size_t)femu_ps_vec_grown(v->cap, v->count + extra);
   void **grown = ps_realloc(v->items, cap * sizeof(void *));
   if (grown == NULL) return false;
   v->items = grown;

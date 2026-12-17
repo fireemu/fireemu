@@ -1,4 +1,5 @@
 #include "femu_ps_push.h"
+#include "femu_ps_push_scan.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -15,25 +16,8 @@ static bool slice_is(femu_slice_t s, const char *text) { return femu_slice_eq(s,
 /* Rust's `str::parse` / `from_str_radix` for an unsigned type: an optional `+`, then at least one digit of the radix,
  * no overflow past `max`. */
 static bool parse_unsigned(femu_slice_t text, unsigned radix, uint64_t max, uint64_t *out) {
-  size_t i = 0U;
-  if (text.len > 1U && text.ptr[0] == '+') i = 1U;
-  if (i >= text.len) return false;
   uint64_t value = 0U;
-  for (; i < text.len; i++) {
-    uint8_t c = text.ptr[i];
-    unsigned digit;
-    if (c >= '0' && c <= '9') {
-      digit = (unsigned)(c - '0');
-    } else if (c >= 'a' && c <= 'z') {
-      digit = (unsigned)(c - 'a') + 10U;
-    } else if (c >= 'A' && c <= 'Z') {
-      digit = (unsigned)(c - 'A') + 10U;
-    } else {
-      return false;
-    }
-    if (digit >= radix || value > (max - digit) / radix) return false;
-    value = value * radix + digit;
-  }
+  if (!femu_ps_parse_unsigned(text.ptr, text.len, (uint32_t)radix, max, &value)) return false;
   *out = value;
   return true;
 }
@@ -255,7 +239,18 @@ static size_t find(const uint8_t *bytes, size_t len, const char *needle, size_t 
 }
 
 /* The width of one Unicode whitespace character (Rust's `char::is_whitespace`) starting at `p`, or 0. */
-static size_t whitespace_at(const uint8_t *p, size_t n) {
+/* For whitespace_at's contract: the width of the Unicode whitespace character `p[0..n)` starts with, or 0. */
+#define FEMU_PS_WS_WIDTH(p, n) ((n >= 1 && (p[0] == 32 || (p[0] >= 9 && p[0] <= 13))) ? 1 : \
+  ((n >= 2 && p[0] == 194 && (p[1] == 133 || p[1] == 160)) ? 2 : \
+  ((n >= 3 && p[0] == 225 && p[1] == 154 && p[2] == 128) ? 3 : \
+  ((n >= 3 && p[0] == 226 && p[1] == 128 && (p[2] <= 138 || p[2] == 168 || p[2] == 169 || p[2] == 175) && p[2] >= 128) ? 3 : \
+  ((n >= 3 && p[0] == 226 && p[1] == 129 && p[2] == 159) ? 3 : \
+  ((n >= 3 && p[0] == 227 && p[1] == 128 && p[2] == 128) ? 3 : 0))))))
+
+static size_t whitespace_at(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == FEMU_PS_WS_WIDTH(p, n))
+{
   if (n >= 1U && (p[0] == ' ' || (p[0] >= 0x09U && p[0] <= 0x0dU))) return 1U;
   if (n >= 2U && p[0] == 0xc2U && (p[1] == 0x85U || p[1] == 0xa0U)) return 2U;
   if (n >= 3U && p[0] == 0xe1U && p[1] == 0x9aU && p[2] == 0x80U) return 3U;
@@ -286,21 +281,13 @@ static femu_slice_t trim_unicode(femu_slice_t s) {
 
 /* `trim_ascii_ows`: spaces and tabs. */
 static femu_slice_t trim_ows(femu_slice_t s) {
-  size_t start = 0U, end = s.len;
-  while (start < end && (s.ptr[start] == ' ' || s.ptr[start] == '\t')) start++;
-  while (end > start && (s.ptr[end - 1U] == ' ' || s.ptr[end - 1U] == '\t')) end--;
+  size_t start = femu_ps_ows_start(s.ptr, s.len);
+  size_t end = femu_ps_ows_end(s.ptr, s.len, start);
   return femu_slice_from_bytes(s.ptr + start, end - start);
 }
 
 static bool name_is(femu_slice_t name, const char *want) {
-  size_t n = strlen(want);
-  if (name.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t c = name.ptr[i];
-    if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32U);
-    if (c != (uint8_t)want[i]) return false;
-  }
-  return true;
+  return femu_ps_name_eq(name.ptr, name.len, (const uint8_t *)want, strlen(want));
 }
 
 /* `parse_status_line` (push.rs:191). */
@@ -313,14 +300,12 @@ static bool parse_status_line(femu_slice_t line, uint16_t *status, const char **
     *why = "push endpoint returned an invalid HTTP status line";
     return false;
   }
-  const uint8_t *rest = line.ptr + 9U;
-  size_t n = line.len - 9U;
-  if (n < 3U || rest[0] < '0' || rest[0] > '9' || rest[1] < '0' || rest[1] > '9' || rest[2] < '0' || rest[2] > '9' ||
-      (n > 3U && rest[3] != ' ')) {
+  uint16_t code = 0U;
+  if (!femu_ps_status_code(line.ptr + 9U, line.len - 9U, &code)) {
     *why = "push endpoint returned an invalid status";
     return false;
   }
-  *status = (uint16_t)((rest[0] - '0') * 100 + (rest[1] - '0') * 10 + (rest[2] - '0'));
+  *status = code;
   return true;
 }
 

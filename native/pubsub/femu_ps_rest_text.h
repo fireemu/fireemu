@@ -62,4 +62,37 @@ static inline int32_t femu_ps_fraction_nanos(_array const uint8_t *s, size_t fro
   return v;
 }
 
+_include_pulse(PsRestQuery,
+  module S = FStar.Seq
+  let b (s: S.seq FStar.UInt8.t) (i: nat) : int = if i < S.length s then FStar.UInt8.v (S.index s i) else 0
+  let hex (c: int) = (48 <= c && c <= 57) || (97 <= c && c <= 102) || (65 <= c && c <= 70)
+  let hv (c: int) : int = if 48 <= c && c <= 57 then c - 48 else if 97 <= c && c <= 102 then c - 87 else c - 55
+  let width (s: S.seq FStar.UInt8.t) (i: nat) : pos = if b s i = 37 then 3 else 1
+  let byte (s: S.seq FStar.UInt8.t) (i: nat) : int =
+    if b s i = 37 then hv (b s (i + 1)) * 16 + hv (b s (i + 2)) else if b s i = 43 then 32 else b s i
+);
+
+/* One step of decoding a query at `raw[i]` (i < n): false for a `%` that does not start a full escape, else the
+ * decoded byte and how many input bytes it took. */
+static inline bool femu_ps_query_step(_array const uint8_t *raw, size_t n, size_t i, _out uint8_t *byte, _out size_t *width)
+  _requires(i < n && n <= raw._length)
+  _ensures((_Bool)_inline_pulse(($(return) == (PsRestQuery.b (reveal val_raw) (SizeT.v $(i)) <> 37 ||
+    (SizeT.v $(i) + 2 < SizeT.v $(n) && PsRestQuery.hex (PsRestQuery.b (reveal val_raw) (SizeT.v $(i) + 1)) &&
+     PsRestQuery.hex (PsRestQuery.b (reveal val_raw) (SizeT.v $(i) + 2)))))))
+  _ensures(return ==> (_Bool)_inline_pulse(UInt8.v (reveal $(*byte)) == PsRestQuery.byte (reveal val_raw) (SizeT.v $(i)) &&
+                                           SizeT.v (reveal $(*width)) == PsRestQuery.width (reveal val_raw) (SizeT.v $(i))))
+{
+  *byte = 0U;
+  *width = 1U;
+  uint8_t ch = raw[i];
+  if (ch != 37U) {
+    *byte = ch == 43U ? 32U : ch;
+    return true;
+  }
+  if (!femu_ps_percent_escape_at(raw, n, i)) return false;
+  *byte = femu_ps_percent_byte(raw, i);
+  *width = 3U;
+  return true;
+}
+
 #endif
