@@ -1322,17 +1322,11 @@ static bool encode_url(eval_t *ev, const uint16_t *units, size_t n, val_t *out) 
       if (text == NULL) return false;
     }
     size_t w = 0U;
-    for (size_t i = 0U; i < n; i++) {
-      uint32_t c = units[i];
-      if (c >= 0xD800U && c <= 0xDBFFU && i + 1U < n && units[i + 1U] >= 0xDC00U && units[i + 1U] <= 0xDFFFU) {
-        c = 0x10000U + ((c - 0xD800U) << 10) + ((uint32_t)units[i + 1U] - 0xDC00U);
-        i++;
-      } else if (c >= 0xD800U && c <= 0xDFFFU) {
-        c = '?';
-      }
-      bool kept = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' ||
-                  c == '-' || c == '*' || c == '_';
-      if (kept) {
+    for (size_t i = 0U; i < n;) {
+      size_t width;
+      uint32_t c = femu_rtdb_eval_unit_point(units, n, i, &width);
+      i += width;
+      if (femu_rtdb_eval_url_kept(c)) {
         if (text != NULL) text[w] = (uint8_t)c;
         w++;
       } else if (c == ' ') {
@@ -1343,10 +1337,9 @@ static bool encode_url(eval_t *ev, const uint16_t *units, size_t n, val_t *out) 
         size_t nb = utf8_put(bytes, c);
         for (size_t k = 0U; k < nb; k++) {
           if (text != NULL) {
-            static const char hex[] = "0123456789ABCDEF";
             text[w] = '%';
-            text[w + 1U] = (uint8_t)hex[bytes[k] >> 4];
-            text[w + 2U] = (uint8_t)hex[bytes[k] & 15U];
+            text[w + 1U] = femu_rtdb_eval_hex_upper(bytes[k] / 16U);
+            text[w + 2U] = femu_rtdb_eval_hex_upper(bytes[k] % 16U);
           }
           w += 3U;
         }

@@ -9,13 +9,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "pal.h"
+
 typedef struct {
   bool is_double;
   int64_t i; /* when !is_double */
   double d;  /* when is_double; always finite */
 } femu_rtdb_number_t;
 
-femu_rtdb_number_t femu_rtdb_number_int(int64_t value);
+femu_rtdb_number_t femu_rtdb_number_int(int64_t value)
+  _ensures(!return.is_double && return.i == value);
 
 /* `Number::from_f64`: false (and `*out` untouched) when `value` is not finite. */
 bool femu_rtdb_number_from_f64(double value, femu_rtdb_number_t *out);

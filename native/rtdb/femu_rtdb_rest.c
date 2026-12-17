@@ -410,7 +410,9 @@ typedef struct {
   femu_slice_t condition_tag;
 } rest_call_t;
 
-static bool response_within_limit(const rest_call_t *call) {
+static bool response_within_limit(const rest_call_t *call)
+  _ensures(return == (call->response->body.len <= call->db->options.response_max_bytes))
+{
   return call->response->body.len <= call->db->options.response_max_bytes;
 }
 
@@ -802,12 +804,16 @@ static bool request_access(rest_call_t *call, const femu_rtdb_params_t *params, 
 }
 
 /* `bypasses`: the owner, or an administrator while everything is allowed (`femu_rtdb_access_administers`). */
-static bool bypasses(const rest_call_t *call) {
+static bool bypasses(const rest_call_t *call)
+  _ensures(return == (call->access == 1 || (call->access == 2 && call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL)))
+{
   return femu_rtdb_access_administers((uint32_t)call->access, call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL);
 }
 
 /* What a request may do while its namespace has no rules (`RulesMode`). */
-static bool rules_mode_allows(const rest_call_t *call) {
+static bool rules_mode_allows(const rest_call_t *call)
+  _ensures(return == (call->access == 1 || call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL))
+{
   return femu_rtdb_access_allowed((uint32_t)call->access, call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL);
 }
 

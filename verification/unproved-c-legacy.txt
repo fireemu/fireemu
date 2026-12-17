@@ -2970,10 +2970,6 @@ native/rtdb/femu_rtdb_json_script.h	femu_rtdb_json_script_tree
 native/rtdb/femu_rtdb_key.c	femu_rtdb_name_compare
 native/rtdb/femu_rtdb_key.c	femu_rtdb_utf16_cmp
 native/rtdb/femu_rtdb_key.c	femu_rtdb_validate_key
-native/rtdb/femu_rtdb_limits.h	femu_rtdb_check_depth
-native/rtdb/femu_rtdb_limits.h	femu_rtdb_check_path_bytes
-native/rtdb/femu_rtdb_limits.h	femu_rtdb_check_string_bytes
-native/rtdb/femu_rtdb_limits.h	femu_rtdb_limits_production
 native/rtdb/femu_rtdb_limits.h	femu_rtdb_limits_valid
 native/rtdb/femu_rtdb_lp.inc	lp_abandon
 native/rtdb/femu_rtdb_lp.inc	lp_answer
@@ -3011,13 +3007,10 @@ native/rtdb/femu_rtdb_number.c	femu_rtdb_number_cmp
 native/rtdb/femu_rtdb_number.c	femu_rtdb_number_eq
 native/rtdb/femu_rtdb_number.c	femu_rtdb_number_from_f64
 native/rtdb/femu_rtdb_number.c	femu_rtdb_number_increment
-native/rtdb/femu_rtdb_number.c	femu_rtdb_number_int
 native/rtdb/femu_rtdb_number.c	femu_rtdb_number_same_form
-native/rtdb/femu_rtdb_options.h	femu_rtdb_options_init
 native/rtdb/femu_rtdb_path.c	bytes_equal
 native/rtdb/femu_rtdb_path.c	cmp_path_ptrs
 native/rtdb/femu_rtdb_path.c	femu_rtdb_path_child
-native/rtdb/femu_rtdb_path.c	femu_rtdb_path_cmp
 native/rtdb/femu_rtdb_path.c	femu_rtdb_path_contains
 native/rtdb/femu_rtdb_path.c	femu_rtdb_path_equal
 native/rtdb/femu_rtdb_path.c	femu_rtdb_path_format
@@ -3029,17 +3022,11 @@ native/rtdb/femu_rtdb_path.c	femu_rtdb_path_key
 native/rtdb/femu_rtdb_path.c	femu_rtdb_path_last
 native/rtdb/femu_rtdb_path.c	femu_rtdb_path_parent
 native/rtdb/femu_rtdb_path.c	femu_rtdb_path_parse
-native/rtdb/femu_rtdb_path.c	femu_rtdb_path_root
 native/rtdb/femu_rtdb_path.c	femu_rtdb_paths_check_disjoint
-native/rtdb/femu_rtdb_path.c	last_key_start
-native/rtdb/femu_rtdb_path.h	femu_rtdb_path_byte_len
-native/rtdb/femu_rtdb_path.h	femu_rtdb_path_depth
-native/rtdb/femu_rtdb_path.h	femu_rtdb_path_is_root
 native/rtdb/femu_rtdb_push_id.c	femu_rtdb_push_id_current
 native/rtdb/femu_rtdb_push_id.c	femu_rtdb_push_id_from_state
 native/rtdb/femu_rtdb_push_id.c	femu_rtdb_push_id_init
 native/rtdb/femu_rtdb_push_id.c	femu_rtdb_push_id_next
-native/rtdb/femu_rtdb_push_id.c	femu_rtdb_split_mix
 native/rtdb/femu_rtdb_push_id.c	fresh_random
 native/rtdb/femu_rtdb_query.c	bound_fits
 native/rtdb/femu_rtdb_query.c	candidate_cmp
@@ -3058,8 +3045,6 @@ native/rtdb/femu_rtdb_query.c	femu_rtdb_query_equal_to
 native/rtdb/femu_rtdb_query.c	femu_rtdb_query_in_range
 native/rtdb/femu_rtdb_query.c	femu_rtdb_query_index
 native/rtdb/femu_rtdb_query.c	femu_rtdb_query_init
-native/rtdb/femu_rtdb_query.c	femu_rtdb_query_limit_to_first
-native/rtdb/femu_rtdb_query.c	femu_rtdb_query_limit_to_last
 native/rtdb/femu_rtdb_query.c	femu_rtdb_query_result_destroy
 native/rtdb/femu_rtdb_query.c	femu_rtdb_query_run
 native/rtdb/femu_rtdb_query.c	femu_rtdb_query_start_after
@@ -3139,7 +3124,6 @@ native/rtdb/femu_rtdb_rest.c	answer_shallow
 native/rtdb/femu_rtdb_rest.c	answer_too_large
 native/rtdb/femu_rtdb_rest.c	answer_write_refusal
 native/rtdb/femu_rtdb_rest.c	answer_written
-native/rtdb/femu_rtdb_rest.c	bypasses
 native/rtdb/femu_rtdb_rest.c	check_index
 native/rtdb/femu_rtdb_rest.c	child_keys
 native/rtdb/femu_rtdb_rest.c	coverage_append_bounded
@@ -3197,12 +3181,10 @@ native/rtdb/femu_rtdb_rest.c	request_access
 native/rtdb/femu_rtdb_rest.c	request_header
 native/rtdb/femu_rtdb_rest.c	requester_of
 native/rtdb/femu_rtdb_rest.c	reset_answer
-native/rtdb/femu_rtdb_rest.c	response_within_limit
 native/rtdb/femu_rtdb_rest.c	rest_malloc
 native/rtdb/femu_rtdb_rest.c	rest_realloc
 native/rtdb/femu_rtdb_rest.c	rtdb_jwt_part_decode
 native/rtdb/femu_rtdb_rest.c	rtdb_scala_hash_order
-native/rtdb/femu_rtdb_rest.c	rules_mode_allows
 native/rtdb/femu_rtdb_rest.c	scala_members
 native/rtdb/femu_rtdb_rest.c	scala_trie_order
 native/rtdb/femu_rtdb_rest.c	selection_array_length
@@ -3234,11 +3216,6 @@ native/rtdb/femu_rtdb_rules_check.c	refuse_named
 native/rtdb/femu_rtdb_rules_check.c	snapshot_method
 native/rtdb/femu_rtdb_rules_check.c	string_method
 native/rtdb/femu_rtdb_rules_check.c	text_is
-native/rtdb/femu_rtdb_rules_check.c	types_is
-native/rtdb/femu_rtdb_rules_check.c	types_meets
-native/rtdb/femu_rtdb_rules_check.c	types_method
-native/rtdb/femu_rtdb_rules_check.c	types_of
-native/rtdb/femu_rtdb_rules_check.c	types_union
 native/rtdb/femu_rtdb_rules_eval.c	DEFINE_SEARCH
 native/rtdb/femu_rtdb_rules_eval.c	auth_cost_of
 native/rtdb/femu_rtdb_rules_eval.c	call
@@ -3341,7 +3318,6 @@ native/rtdb/femu_rtdb_rules_file.c	femu_rtdb_rules_free
 native/rtdb/femu_rtdb_rules_file.c	femu_rtdb_rules_load
 native/rtdb/femu_rtdb_rules_file.c	femu_rtdb_rules_realloc
 native/rtdb/femu_rtdb_rules_file.c	grow
-native/rtdb/femu_rtdb_rules_file.c	has
 native/rtdb/femu_rtdb_rules_file.c	hash_bytes
 native/rtdb/femu_rtdb_rules_file.c	index_push
 native/rtdb/femu_rtdb_rules_file.c	list_push
@@ -3353,7 +3329,6 @@ native/rtdb/femu_rtdb_rules_file.c	new_error
 native/rtdb/femu_rtdb_rules_file.c	own
 native/rtdb/femu_rtdb_rules_file.c	own_alloc
 native/rtdb/femu_rtdb_rules_file.c	own_zeroed
-native/rtdb/femu_rtdb_rules_file.c	place_before
 native/rtdb/femu_rtdb_rules_file.c	read_colon
 native/rtdb/femu_rtdb_rules_file.c	read_file
 native/rtdb/femu_rtdb_rules_file.c	read_index_name
@@ -3391,7 +3366,6 @@ native/rtdb/femu_rtdb_rules_parse.c	femu_rtdb_rules_java_identifier_start
 native/rtdb/femu_rtdb_rules_parse.c	femu_rtdb_rules_java_space_separator
 native/rtdb/femu_rtdb_rules_parse.c	femu_rtdb_rules_parse
 native/rtdb/femu_rtdb_rules_parse.c	format_message
-native/rtdb/femu_rtdb_rules_parse.c	has_char
 native/rtdb/femu_rtdb_rules_parse.c	is_assignment
 native/rtdb/femu_rtdb_rules_parse.c	lex_digits
 native/rtdb/femu_rtdb_rules_parse.c	lex_hex
@@ -3635,7 +3609,6 @@ native/rtdb/femu_rtdb_server_value.c	femu_rtdb_sv_parse
 native/rtdb/femu_rtdb_server_value.c	femu_rtdb_sv_resolve
 native/rtdb/femu_rtdb_server_value.c	femu_rtdb_sv_sibling_allowed
 native/rtdb/femu_rtdb_sse_query.h	femu_rtdb_query_copy_bounded
-native/rtdb/femu_rtdb_sse_query.h	femu_rtdb_sse_bound_key_len
 native/rtdb/femu_rtdb_sse_query.h	femu_rtdb_sse_bound_text_len
 native/rtdb/femu_rtdb_sse_query.h	femu_rtdb_sse_query_copy
 native/rtdb/femu_rtdb_sse_value.h	femu_rtdb_sse_equal

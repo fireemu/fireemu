@@ -1,6 +1,7 @@
 /* Firebase v5 messages, sharing the database's authorization and commit paths. RFC 6455 is handled by the product port. */
 #include "femu_rtdb_sse_query.h"
 #include "femu_rtdb_sse_value.h"
+#include "femu_rtdb_ws_order.h"
 
 typedef femu_rtdb_json_t ws_json_t;
 typedef femu_rtdb_text_t ws_text_t;
@@ -567,14 +568,9 @@ typedef struct {
 
 static int ws_hearing_order(const void *left, const void *right) {
   const ws_delivery_t *a = left, *b = right;
-  if (a->group != b->group) return a->group < b->group ? -1 : 1;
-  if (a->group == 1U) {
-    int cmp = femu_rtdb_path_cmp(&a->sub->path, &b->sub->path);
-    if (cmp) return cmp;
-  }
-  if (a->rank != b->rank) return a->rank < b->rank ? -1 : 1;
-  if (a->depth != b->depth) return a->depth < b->depth ? -1 : 1;
-  return (a->registration > b->registration) - (a->registration < b->registration);
+  int path_cmp = a->group == b->group && a->group == 1U ? femu_rtdb_path_cmp(&a->sub->path, &b->sub->path) : 0;
+  return femu_rtdb_ws_order(a->group, b->group, path_cmp, a->rank, b->rank, a->depth, b->depth, a->registration,
+                            b->registration);
 }
 
 static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_path_t *paths, size_t count,

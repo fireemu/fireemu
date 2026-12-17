@@ -137,10 +137,25 @@ void femu_rtdb_query_end_before(femu_rtdb_query_t *query, const femu_rtdb_json_t
 void femu_rtdb_query_equal_to(femu_rtdb_query_t *query, const femu_rtdb_json_t *value, const uint8_t *key,
                               size_t key_len);
 
+/* The parts of a query a limit setter leaves as they were. */
+#define FEMU_RTDB_QUERY_KEEPS_ORDER_AND_BOUNDS(q)                                                                   \
+  ((q)->order == _old((q)->order) && (q)->child.len == _old((q)->child.len) &&                                   \
+   (q)->child.depth == _old((q)->child.depth) && (q)->start.present == _old((q)->start.present) &&               \
+   (q)->start.value == _old((q)->start.value) && (q)->start.key_kind == _old((q)->start.key_kind) &&             \
+   (q)->start.key == _old((q)->start.key) && (q)->start.key_len == _old((q)->start.key_len) &&                   \
+   (q)->start.inclusive == _old((q)->start.inclusive) && (q)->end.present == _old((q)->end.present) &&           \
+   (q)->end.value == _old((q)->end.value) && (q)->end.key_kind == _old((q)->end.key_kind) &&                     \
+   (q)->end.key == _old((q)->end.key) && (q)->end.key_len == _old((q)->end.key_len) &&                           \
+   (q)->end.inclusive == _old((q)->end.inclusive))
+
 /* `limitToFirst(n)` and `limitToLast(n)`; any `n` is taken (0 selects nothing, a limit above the number of children
  * selects the whole range and reserves nothing for the excess). */
-void femu_rtdb_query_limit_to_first(femu_rtdb_query_t *query, uint32_t n);
-void femu_rtdb_query_limit_to_last(femu_rtdb_query_t *query, uint32_t n);
+void femu_rtdb_query_limit_to_first(femu_rtdb_query_t *query, uint32_t n)
+  _ensures(FEMU_RTDB_QUERY_KEEPS_ORDER_AND_BOUNDS(query))
+  _ensures(query->limit_kind == 1 && query->limit == n);
+void femu_rtdb_query_limit_to_last(femu_rtdb_query_t *query, uint32_t n)
+  _ensures(FEMU_RTDB_QUERY_KEEPS_ORDER_AND_BOUNDS(query))
+  _ensures(query->limit_kind == 2 && query->limit == n);
 
 /* `validate`: FEMU_RTDB_ERR_INVALID_QUERY unless every bound fits the order. A bound value is `null`, a boolean, a
  * number or a string; with FEMU_RTDB_ORDER_KEY it is a string without a key name; with FEMU_RTDB_ORDER_PRIORITY it

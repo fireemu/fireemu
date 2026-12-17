@@ -26,7 +26,20 @@ typedef struct {
   uint64_t rng;
 } femu_rtdb_push_id_gen_t;
 
-uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen);
+/* SplitMix64, as the reference draws random digits: the state moves by the golden-ratio constant and the output is
+ * the state mixed (multiplications and shifts modulo 2^64). */
+_include_pulse(RtdbSplitMix,
+  let step (r: FStar.UInt64.t) : FStar.UInt64.t = FStar.UInt64.add_mod r 0x9E3779B97F4A7C15uL
+  let mix (z: FStar.UInt64.t) : FStar.UInt64.t =
+    let open FStar.UInt64 in
+    let z1 = mul_mod (logxor z (shift_right z 30ul)) 0xBF58476D1CE4E5B9uL in
+    let z2 = mul_mod (logxor z1 (shift_right z1 27ul)) 0x94D049BB133111EBuL in
+    logxor z2 (shift_right z2 31ul)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen)
+  _ensures((_Bool)_inline_pulse($(gen->rng) = RtdbSplitMix.step $(_old(gen->rng))))
+  _ensures((_Bool)_inline_pulse($(return) = RtdbSplitMix.mix $(gen->rng)));
 
 /* --- C-with-PAL kernels --- */
 

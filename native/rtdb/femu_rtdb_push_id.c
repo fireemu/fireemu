@@ -43,6 +43,14 @@ void femu_rtdb_push_id_stamp_digits(uint64_t time, _array uint8_t *out, size_t o
   }
 }
 
+uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen) {
+  gen->rng += 0x9E3779B97F4A7C15ULL;
+  uint64_t z = gen->rng;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31);
+}
+
 #ifndef C2PULSE
 
 #include <string.h>
@@ -79,13 +87,6 @@ void femu_rtdb_push_id_current(const femu_rtdb_push_id_gen_t *gen, char out[FEMU
   }
 }
 
-uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen) {
-  gen->rng += 0x9E3779B97F4A7C15ULL;
-  uint64_t z = gen->rng;
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31);
-}
 
 static void fresh_random(femu_rtdb_push_id_gen_t *gen) {
   for (size_t i = 0U; i < FEMU_RTDB_PUSH_ID_RANDOM_LEN; i++) {

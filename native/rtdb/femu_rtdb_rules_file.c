@@ -307,7 +307,11 @@ static bool fail_at(reader_t *r, size_t line, size_t column, const char *message
 
 static bool fail_here(reader_t *r, const char *message) { return fail_at(r, r->line, r->column, message); }
 
-static bool has(const reader_t *r) { return r->at < r->n; }
+static bool has(const reader_t *r)
+  _ensures(return == (r->at < r->n))
+{
+  return r->at < r->n;
+}
 
 /* Whether the character at the reader's place is `c`. */
 static bool at_char(const reader_t *r, uint32_t c) { return r->at < r->n && r->chars[r->at] == c; }
@@ -1242,7 +1246,9 @@ static bool list_push(error_list_t *list, femu_rtdb_rules_error_t *error, diagno
   return true;
 }
 
-static bool place_before(const femu_rtdb_rules_error_t *a, const femu_rtdb_rules_error_t *b) {
+static bool place_before(const femu_rtdb_rules_error_t *a, const femu_rtdb_rules_error_t *b)
+  _ensures(return == (a->line < b->line || (a->line == b->line && a->column < b->column)))
+{
   return a->line < b->line || (a->line == b->line && a->column < b->column);
 }
 

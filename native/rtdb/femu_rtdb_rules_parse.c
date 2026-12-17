@@ -340,7 +340,11 @@ static bool scratch_push(parser_t *p, size_t *len, uint32_t c) {
 
 /* --- Lexer --- */
 
-static bool has_char(const parser_t *p, size_t at) { return at < p->n; }
+static bool has_char(const parser_t *p, size_t at)
+  _ensures(return == (at < p->n))
+{
+  return at < p->n;
+}
 
 /* The first index from `i` on that holds no format character. */
 static size_t past_format(const parser_t *p, size_t i) { return femu_rtdb_lex_past_format(p->chars, p->n, i); }

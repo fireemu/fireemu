@@ -187,4 +187,45 @@ static inline int femu_rtdb_eval_decimal_digit(_array const uint32_t *bounds, si
   return -1;
 }
 
+/* Whether `encodeURIComponent` as the reference writes it (`URLEncoder` with `%20`) keeps `c` as it is. */
+#define FEMU_RTDB_EVAL_URL_KEPT(c)                                                                                   \
+  (((c) >= 48 && (c) <= 57) || ((c) >= 65 && (c) <= 90) || ((c) >= 97 && (c) <= 122) || (c) == 46 || (c) == 45 ||   \
+   (c) == 42 || (c) == 95)
+
+/* Whether a high surrogate at `i` is followed by a low one. */
+#define FEMU_RTDB_EVAL_PAIR_AT(u, n, i)                                                                              \
+  ((u)[i] >= 55296 && (u)[i] <= 56319 && (i) + 1 < (n) && (u)[(i) + 1] >= 56320 && (u)[(i) + 1] <= 57343)
+
+static inline bool femu_rtdb_eval_url_kept(uint32_t c)
+  _ensures(return == FEMU_RTDB_EVAL_URL_KEPT(c))
+{
+  return (c >= 48U && c <= 57U) || (c >= 65U && c <= 90U) || (c >= 97U && c <= 122U) || c == 46U || c == 45U ||
+         c == 42U || c == 95U;
+}
+
+/* The code point of the UTF-16 units at `i`: a surrogate pair as one (`*width` 2), a lone surrogate as `?`. */
+static inline uint32_t femu_rtdb_eval_unit_point(_array const uint16_t *units, size_t n, size_t i, _out size_t *width)
+  _requires(units._length == n && i < n)
+  _ensures(FEMU_RTDB_EVAL_PAIR_AT(units, n, i) ==>
+           (*width == 2 && return == 65536 + (units[i] - 55296) * 1024 + (units[i + 1] - 56320)))
+  _ensures(!FEMU_RTDB_EVAL_PAIR_AT(units, n, i) ==>
+           (*width == 1 && return == ((units[i] >= 55296 && units[i] <= 57343) ? 63 : units[i])))
+{
+  uint32_t c = units[i];
+  if (c >= 55296U && c <= 56319U && n - i > 1U && units[i + 1U] >= 56320U && units[i + 1U] <= 57343U) {
+    *width = 2U;
+    return 65536U + (c - 55296U) * 1024U + ((uint32_t)units[i + 1U] - 56320U);
+  }
+  *width = 1U;
+  return (c >= 55296U && c <= 57343U) ? 63U : c;
+}
+
+/* The uppercase hex digit of `v` (below 16). */
+static inline uint8_t femu_rtdb_eval_hex_upper(uint32_t v)
+  _requires(v < 16)
+  _ensures(return == (v < 10 ? 48 + v : 55 + v))
+{
+  return (uint8_t)(v < 10U ? 48U + v : 55U + v);
+}
+
 #endif

@@ -52,24 +52,40 @@ typedef struct {
   bool oom;
 } checker_t;
 
-static types_t types_of(uint16_t values) {
+static types_t types_of(uint16_t values)
+  _ensures(return.values == values && return.first_method == 0 && return.methods == 0)
+{
   types_t types = {values, (uint8_t)FEMU_RTDB_RULES_M_NONE, 0U};
   return types;
 }
 
-static types_t types_method(femu_rtdb_rules_method_t method) {
+static types_t types_method(femu_rtdb_rules_method_t method)
+  _requires(method < 20)
+  _ensures(return.values == 0 && return.first_method == method && return.methods == (1U << method))
+{
   types_t types = {0U, (uint8_t)method, 1U << (unsigned)method};
   return types;
 }
 
 /* Whether the set is exactly `value`. */
-static bool types_is(types_t types, uint16_t value) { return types.values == value && types.methods == 0U; }
+static bool types_is(types_t types, uint16_t value)
+  _ensures(return == (types.values == value && types.methods == 0))
+{
+  return types.values == value && types.methods == 0U;
+}
 
 /* Whether the set holds one of `allowed`. */
-static bool types_meets(types_t types, uint16_t allowed) { return (types.values & allowed) != 0U; }
+static bool types_meets(types_t types, uint16_t allowed)
+  _ensures(return == ((types.values & allowed) != 0))
+{
+  return (types.values & allowed) != 0U;
+}
 
 /* The union, in the order built: the first method of `a` stays the first. */
-static types_t types_union(types_t a, types_t b) {
+static types_t types_union(types_t a, types_t b)
+  _ensures(return.values == (uint16_t)(a.values | b.values) && return.methods == (a.methods | b.methods))
+  _ensures(return.first_method == (a.first_method != 0 ? a.first_method : b.first_method))
+{
   types_t out = {(uint16_t)(a.values | b.values),
                  a.first_method != (uint8_t)FEMU_RTDB_RULES_M_NONE ? a.first_method : b.first_method,
                  a.methods | b.methods};
