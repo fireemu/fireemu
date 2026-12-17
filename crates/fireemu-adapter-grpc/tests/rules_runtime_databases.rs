@@ -238,3 +238,218 @@ fn a_runtime_database_takes_the_lone_surrogate_meaning_of_the_profile() {
         assert_eq!(world.anonymous_get("(default)"), allowed, "{literals:?}");
     }
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn named_database_only_rules_enforces_owner_only_surfaces_in_rest_and_grpc() {
+    use fireemu_adapter_grpc::rest::{json_syntax::KeyOrder, RestRequest, RestState};
+    use fireemu_adapter_grpc::service::GatewayService;
+    use fireemu_proto_firestore::google::firestore::v1::{
+        self as pb, firestore_server::Firestore as _,
+    };
+    use serde_json::json;
+    use tonic::Request;
+
+    for (strict, default_allowed_for_anon) in [(false, true), (true, false)] {
+        let gateway = Gateway {
+            enforce_limits: strict,
+            ctx: PlanningContext {
+                edition: FirestoreEdition::Enterprise,
+                api_mode: FirestoreApiMode::Native,
+                policy: if strict {
+                    IndexValidationPolicy::Production
+                } else {
+                    IndexValidationPolicy::Emulator
+                },
+            },
+            indexes: IndexSet::default(),
+        };
+        let clock = Arc::new(Mutex::new(VirtualClock::new(
+            LogicalInstant::from_unix_seconds(1_788_004_860),
+        )));
+        let backend = Arc::new(
+            LocalBackend::new(gateway.clone(), clock.clone(), 7)
+                .with_declared_databases(["named-one".to_owned()]),
+        );
+        let auth = Arc::new(Mutex::new(AuthStore::new(
+            "demo-app",
+            SplitMix64::new(3),
+            TotpPolicy::default(),
+        )));
+        // `(default)` has no rules; only `named-one` has deny rules.
+        let named = Arc::new(RulesetSlot::new(LoadedRules::from_source(CLOSED).unwrap()));
+        let primary = Arc::new(named.empty_like());
+        let enforcer = Arc::new(
+            RulesEnforcer::new(primary, auth, clock)
+                .with_database_rules(BTreeMap::from([("named-one".to_owned(), named)]))
+                .with_refusal_without_ruleset(strict),
+        );
+
+        assert_eq!(
+            enforcer
+                .require_owner(&Principal::Anonymous, "named-one", "ListCollectionIds")
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert!(enforcer
+            .require_owner(&Principal::Owner, "named-one", "ListCollectionIds")
+            .is_ok());
+        assert_eq!(
+            enforcer
+                .require_owner(&Principal::Anonymous, "(default)", "ListCollectionIds")
+                .is_ok(),
+            default_allowed_for_anon
+        );
+
+        let rest = RestState {
+            local: backend.clone(),
+            gateway: Arc::new(gateway.clone()),
+            rules: Some(enforcer.clone()),
+            control_token: None,
+            app_check: None,
+        };
+        let rest_call = |db: &str, suffix: &str, body: serde_json::Value, owner: bool| {
+            rest.handle(&RestRequest {
+                method: "POST".to_owned(),
+                path: format!("/v1/projects/demo-app/databases/{db}/documents{suffix}"),
+                query: String::new(),
+                authorization: owner.then(|| "Bearer owner".to_owned()),
+                origin: None,
+                remote_peer: false,
+                browser_metadata: false,
+                app_check: Vec::new(),
+                body,
+                batch_field_order: Vec::new(),
+                key_order: KeyOrder::default(),
+            })
+            .status
+        };
+        // Seed both databases so owner calls return 200.
+        for db in ["(default)", "named-one"] {
+            assert_eq!(
+                rest.handle(&RestRequest {
+                    method: "PATCH".to_owned(),
+                    path: format!("/v1/projects/demo-app/databases/{db}/documents/items/a"),
+                    query: String::new(),
+                    authorization: Some("Bearer owner".to_owned()),
+                    origin: None,
+                    remote_peer: false,
+                    browser_metadata: false,
+                    app_check: Vec::new(),
+                    body: json!({"fields": {"k": {"stringValue": "v"}}}),
+                    batch_field_order: Vec::new(),
+                    key_order: KeyOrder::default(),
+                })
+                .status,
+                200,
+                "seed {db} strict={strict}"
+            );
+        }
+        let rest_cases = [
+            (":listCollectionIds", json!({})),
+            (
+                ":partitionQuery",
+                json!({"structuredQuery": {"from": [{"collectionId": "items", "allDescendants": true}]}, "partitionCount": 2}),
+            ),
+            (":batchWrite", json!({"writes": []})),
+            (
+                ":executePipeline",
+                json!({"structuredPipeline": {"pipeline": {"stages": [{"name": "collection", "args": [{"referenceValue": "/items"}]}]}}}),
+            ),
+        ];
+        for (suffix, body) in &rest_cases {
+            assert_eq!(
+                rest_call("named-one", suffix, body.clone(), false),
+                403,
+                "REST anon named-one {suffix} strict={strict}"
+            );
+            assert_eq!(
+                rest_call("named-one", suffix, body.clone(), true),
+                200,
+                "REST owner named-one {suffix} strict={strict}"
+            );
+            let expected_default = if default_allowed_for_anon { 200 } else { 403 };
+            assert_eq!(
+                rest_call("(default)", suffix, body.clone(), false),
+                expected_default,
+                "REST anon (default) {suffix} strict={strict}"
+            );
+        }
+
+        let service = GatewayService::local(gateway, backend).with_rules(enforcer);
+        let named_db = "projects/demo-app/databases/named-one";
+        let named_docs = format!("{named_db}/documents");
+        assert_eq!(
+            service
+                .list_collection_ids(Request::new(pb::ListCollectionIdsRequest {
+                    parent: named_docs.clone(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .partition_query(Request::new(pb::PartitionQueryRequest {
+                    parent: named_docs.clone(),
+                    partition_count: 2,
+                    query_type: Some(pb::partition_query_request::QueryType::StructuredQuery(
+                        pb::StructuredQuery {
+                            from: vec![pb::structured_query::CollectionSelector {
+                                collection_id: "items".to_owned(),
+                                all_descendants: true,
+                            }],
+                            ..Default::default()
+                        }
+                    )),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .batch_write(Request::new(pb::BatchWriteRequest {
+                    database: named_db.to_owned(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            service
+                .execute_pipeline(Request::new(pb::ExecutePipelineRequest {
+                    database: named_db.to_owned(),
+                    ..Default::default()
+                }))
+                .await
+                .err()
+                .expect("expected permission denied")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        let mut owner_req = Request::new(pb::ListCollectionIdsRequest {
+            parent: named_docs,
+            ..Default::default()
+        });
+        owner_req
+            .metadata_mut()
+            .insert("authorization", "Bearer owner".parse().unwrap());
+        assert!(service.list_collection_ids(owner_req).await.is_ok());
+
+        let default_list = service
+            .list_collection_ids(Request::new(pb::ListCollectionIdsRequest {
+                parent: "projects/demo-app/databases/(default)/documents".to_owned(),
+                ..Default::default()
+            }))
+            .await;
+        assert_eq!(default_list.is_ok(), default_allowed_for_anon);
+    }
+}

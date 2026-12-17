@@ -417,3 +417,162 @@ proptest! {
         prop_assert_eq!(stats(&state).active, 0);
     }
 }
+
+fn pipeline_doc_names(body: &Value) -> Vec<String> {
+    let mut names = Vec::new();
+    for element in body.as_array().unwrap() {
+        if let Some(results) = element.get("results").and_then(Value::as_array) {
+            for doc in results {
+                if let Some(name) = doc.get("name").and_then(Value::as_str) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+#[test]
+fn rest_database_input_and_union_return_nested_documents() {
+    for strict in [false, true] {
+        let empty = state(strict);
+        let db_only =
+            json!({"structuredPipeline": {"pipeline": {"stages": [{"name": "database"}]}}});
+        let (status, body) = execute(&empty, db_only.clone());
+        assert_eq!(status, 200, "empty strict={strict}: {body}");
+        assert!(pipeline_doc_names(&body).is_empty());
+        assert!(
+            body[0]
+                .get("executionTime")
+                .and_then(Value::as_str)
+                .is_some(),
+            "empty database must still carry executionTime: {body}"
+        );
+
+        let s = state(strict);
+        for rel in ["c/a", "c/b", "p/a/c/z"] {
+            let (st, doc) = call(
+                &s,
+                "PATCH",
+                &format!("{DOCS}/{rel}"),
+                json!({"fields": {"k": {"stringValue": rel}}}),
+            );
+            assert_eq!(st, 200, "{doc}");
+        }
+        let want_all = vec![
+            "projects/demo-app/databases/(default)/documents/c/a".to_owned(),
+            "projects/demo-app/databases/(default)/documents/c/b".to_owned(),
+            "projects/demo-app/databases/(default)/documents/p/a/c/z".to_owned(),
+        ];
+
+        let (status, body) = execute(&s, db_only);
+        assert_eq!(status, 200, "database strict={strict}: {body}");
+        assert_eq!(pipeline_doc_names(&body), want_all);
+
+        // Scan order on REST preserves CRC-32 ordering within the root parent (`c/b` before `c/a`).
+        let db_limit_one = json!({
+            "structuredPipeline": {
+                "pipeline": {
+                    "stages": [
+                        {"name": "database"},
+                        {"name": "limit", "args": [{"integerValue": "1"}]}
+                    ]
+                }
+            }
+        });
+        let (status, body) = execute(&s, db_limit_one);
+        assert_eq!(status, 200, "database limit(1) strict={strict}: {body}");
+        assert_eq!(
+            pipeline_doc_names(&body),
+            vec!["projects/demo-app/databases/(default)/documents/c/b".to_owned()],
+            "database limit(1) scan order strict={strict}: {body}"
+        );
+
+        let union_branch = json!({
+            "structuredPipeline": {
+                "pipeline": {
+                    "stages": [
+                        {"name": "collection", "args": [{"referenceValue": "/c"}]},
+                        {"name": "union", "args": [{"pipelineValue": {"stages": [{"name": "database"}]}}]}
+                    ]
+                }
+            }
+        });
+        let (status, body) = execute(&s, union_branch);
+        assert_eq!(status, 200, "union branch strict={strict}: {body}");
+        let mut want_union = want_all.clone();
+        want_union.push("projects/demo-app/databases/(default)/documents/c/a".to_owned());
+        want_union.push("projects/demo-app/databases/(default)/documents/c/b".to_owned());
+        want_union.sort();
+        assert_eq!(pipeline_doc_names(&body), want_union);
+
+        let union_parent = json!({
+            "structuredPipeline": {
+                "pipeline": {
+                    "stages": [
+                        {"name": "database"},
+                        {"name": "union", "args": [{"pipelineValue": {"stages": [{"name": "collection", "args": [{"referenceValue": "/c"}]}]}}]}
+                    ]
+                }
+            }
+        });
+        let (status, body) = execute(&s, union_parent);
+        assert_eq!(status, 501, "union parent strict={strict}: {body}");
+    }
+}
+
+#[test]
+fn rest_where_equal_truncates_timestamp_literal_like_select() {
+    for strict in [false, true] {
+        let s = state(strict);
+        let (st, doc) = call(
+            &s,
+            "PATCH",
+            &format!("{DOCS}/w/a"),
+            json!({"fields": {"t": {"timestampValue": "2026-12-17T01:02:03.123456789Z"}}}),
+        );
+        assert_eq!(st, 200, "{doc}");
+
+        let eq_expr = json!({
+            "functionValue": {
+                "name": "equal",
+                "args": [
+                    {"fieldReferenceValue": "t"},
+                    {"timestampValue": "2026-12-17T01:02:03.123456789Z"}
+                ]
+            }
+        });
+        let select_body = json!({
+            "structuredPipeline": {
+                "pipeline": {
+                    "stages": [
+                        {"name": "collection", "args": [{"referenceValue": "/w"}]},
+                        {"name": "select", "args": [{"mapValue": {"fields": {"x": eq_expr}}}]}
+                    ]
+                }
+            }
+        });
+        let (st, body) = execute(&s, select_body);
+        assert_eq!(st, 200, "select strict={strict}: {body}");
+        assert_eq!(body[0]["results"][0]["fields"]["x"]["booleanValue"], true);
+
+        let where_body = json!({
+            "structuredPipeline": {
+                "pipeline": {
+                    "stages": [
+                        {"name": "collection", "args": [{"referenceValue": "/w"}]},
+                        {"name": "where", "args": [eq_expr]}
+                    ]
+                }
+            }
+        });
+        let (st, body) = execute(&s, where_body);
+        assert_eq!(st, 200, "where strict={strict}: {body}");
+        assert_eq!(
+            pipeline_doc_names(&body),
+            vec!["projects/demo-app/databases/(default)/documents/w/a".to_owned()],
+            "where strict={strict}: {body}"
+        );
+    }
+}

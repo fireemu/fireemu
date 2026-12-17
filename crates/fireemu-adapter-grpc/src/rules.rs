@@ -509,6 +509,21 @@ pub struct RulesEnforcer {
     noticed_without_ruleset: Mutex<NoticeLimit>,
 }
 
+/// Extracts the database id from a Firestore database (`projects/{p}/databases/{d}`) or
+/// document/parent (`projects/{p}/databases/{d}/documents...`) resource name, falling back to
+/// `(default)` when the resource name is malformed so downstream validation reports the 400.
+pub(crate) fn database_id_of(resource: &str) -> &str {
+    let mut parts = resource.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("projects"), Some(project), Some("databases"), Some(database))
+            if !project.is_empty() && !database.is_empty() =>
+        {
+            database
+        }
+        _ => fireemu_core_types::ids::DatabaseId::DEFAULT,
+    }
+}
+
 impl RulesEnforcer {
     /// Creates the enforcer over the shared rules, user store and clock.
     #[must_use]
@@ -1055,16 +1070,25 @@ impl RulesEnforcer {
         )
     }
 
-    /// Owner-only surfaces (collection enumeration) while rules are loaded.
-    pub fn require_owner(&self, principal: &Principal, what: &str) -> Result<(), Status> {
+    /// Owner-only surfaces (collection enumeration, batch writes, pipelines) while rules are
+    /// loaded for the target `database`.
+    pub fn require_owner(
+        &self,
+        principal: &Principal,
+        database: &str,
+        what: &str,
+    ) -> Result<(), Status> {
         if matches!(principal, Principal::Owner) {
             return Ok(());
         }
-        let rules = self.rules.snapshot().map_err(Status::internal)?;
+        let rules = self
+            .rules_for_database(database)
+            .snapshot()
+            .map_err(Status::internal)?;
         if !rules.is_loaded() {
             return self.without_ruleset(
                 &rules.diagnostics,
-                fireemu_core_types::ids::DatabaseId::DEFAULT,
+                database,
                 principal,
                 Method::List,
                 what.to_owned(),
@@ -1072,7 +1096,7 @@ impl RulesEnforcer {
         }
         // Production refuses an end user here with its usual Security Rules denial.
         Err(denied(
-            &self.sink(&rules, fireemu_core_types::ids::DatabaseId::DEFAULT),
+            &self.sink(&rules, database),
             principal,
             Method::List,
             what.to_owned(),

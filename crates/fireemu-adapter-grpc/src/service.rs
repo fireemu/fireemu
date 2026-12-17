@@ -721,7 +721,11 @@ impl Firestore for GatewayService {
             "ExecutePipeline",
         )?;
         if let Some(rules) = &self.rules {
-            rules.require_owner(&caller.principal, "ExecutePipeline")?;
+            rules.require_owner(
+                &caller.principal,
+                crate::rules::database_id_of(&request.get_ref().database),
+                "ExecutePipeline",
+            )?;
         }
         if self.gateway.ctx.edition != fireemu_core_types::edition::FirestoreEdition::Enterprise {
             // Production's refusal under the strict profile; the emulator profile keeps the
@@ -1175,7 +1179,11 @@ impl Firestore for GatewayService {
                 "PartitionQuery",
             )?;
             if let Some(rules) = &self.rules {
-                rules.require_owner(&caller.principal, "PartitionQuery")?;
+                rules.require_owner(
+                    &caller.principal,
+                    crate::rules::database_id_of(&request.get_ref().parent),
+                    "PartitionQuery",
+                )?;
             }
             let local = local.clone();
             let request = request.into_inner();
@@ -1226,7 +1234,11 @@ impl Firestore for GatewayService {
             )?;
             if let Some(rules) = &self.rules {
                 // Collection enumeration has no rules equivalent: admin-only under rules.
-                rules.require_owner(&caller.principal, "ListCollectionIds")?;
+                rules.require_owner(
+                    &caller.principal,
+                    crate::rules::database_id_of(&request.get_ref().parent),
+                    "ListCollectionIds",
+                )?;
             }
             let local = local.clone();
             let request = request.into_inner();
@@ -1251,7 +1263,11 @@ impl Firestore for GatewayService {
             )?;
             // End users may not call BatchWrite at all (FS-RULES, 2026-09-24).
             if let Some(rules) = &self.rules {
-                rules.require_owner(&caller.principal, "BatchWrite")?;
+                rules.require_owner(
+                    &caller.principal,
+                    crate::rules::database_id_of(&request.get_ref().database),
+                    "BatchWrite",
+                )?;
             }
             // The database lock is taken on the blocking pool, as every other write does.
             let local = local.clone();

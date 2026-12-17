@@ -3658,3 +3658,140 @@ async fn nested_sum_recorded_grpc_error_is_admitted_in_both_profiles() {
         assert!(!error.details().is_empty());
     }
 }
+
+#[tokio::test]
+async fn grpc_union_with_database_input_returns_nested_documents() {
+    let database = "projects/demo-app/databases/(default)";
+    let backend = test_backend();
+    backend
+        .commit(&pb::CommitRequest {
+            database: database.to_owned(),
+            writes: ["c/a", "c/b", "p/a/c/z"]
+                .into_iter()
+                .map(|rel| pb::Write {
+                    operation: Some(pb::write::Operation::Update(pb::Document {
+                        name: format!("{database}/documents/{rel}"),
+                        fields: [(
+                            "k".to_owned(),
+                            value(pb::value::ValueType::StringValue(rel.to_owned())),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut gateway = test_gateway();
+    gateway.ctx.edition = fireemu_core_types::edition::FirestoreEdition::Enterprise;
+    let service = GatewayService::local(gateway, backend);
+
+    let want = vec![
+        format!("{database}/documents/c/a"),
+        format!("{database}/documents/c/a"),
+        format!("{database}/documents/c/b"),
+        format!("{database}/documents/c/b"),
+        format!("{database}/documents/p/a/c/z"),
+    ];
+    let body = serde_json::json!({
+        "structuredPipeline": {
+            "pipeline": {
+                "stages": [
+                    {"name": "collection", "args": [{"referenceValue": "/c"}]},
+                    {"name": "union", "args": [{"pipelineValue": {"stages": [{"name": "database"}]}}]}
+                ]
+            }
+        }
+    });
+    let request = crate::rest::pipeline_json::request_from_json(database, &body).unwrap();
+    let mut stream = Firestore::execute_pipeline(&service, Request::new(request))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut names = Vec::new();
+    while let Some(item) = stream.next().await {
+        for doc in item.unwrap().results {
+            names.push(doc.name);
+        }
+    }
+    names.sort();
+    assert_eq!(names, want, "{body}");
+}
+
+#[tokio::test]
+async fn grpc_where_equal_truncates_timestamp_literal_like_select() {
+    let database = "projects/demo-app/databases/(default)";
+    for policy in [
+        fireemu_core_firestore::index::IndexValidationPolicy::Emulator,
+        fireemu_core_firestore::index::IndexValidationPolicy::Production,
+    ] {
+        let backend = test_backend();
+        backend
+            .commit(&pb::CommitRequest {
+                database: database.to_owned(),
+                writes: vec![pb::Write {
+                    operation: Some(pb::write::Operation::Update(pb::Document {
+                        name: format!("{database}/documents/w/a"),
+                        fields: [(
+                            "t".to_owned(),
+                            value(pb::value::ValueType::TimestampValue(
+                                prost_types::Timestamp {
+                                    seconds: 1_797_469_323,
+                                    nanos: 123_456_789,
+                                },
+                            )),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut gateway = test_gateway();
+        gateway.ctx.edition = fireemu_core_types::edition::FirestoreEdition::Enterprise;
+        gateway.ctx.policy = policy;
+        let service = GatewayService::local(gateway, backend);
+
+        let eq = serde_json::json!({
+            "functionValue": {
+                "name": "equal",
+                "args": [
+                    {"fieldReferenceValue": "t"},
+                    {"timestampValue": "2026-12-17T01:02:03.123456789Z"}
+                ]
+            }
+        });
+        let where_body = serde_json::json!({
+            "structuredPipeline": {
+                "pipeline": {
+                    "stages": [
+                        {"name": "collection", "args": [{"referenceValue": "/w"}]},
+                        {"name": "where", "args": [eq]}
+                    ]
+                }
+            }
+        });
+        let request = crate::rest::pipeline_json::request_from_json(database, &where_body).unwrap();
+        let mut stream = Firestore::execute_pipeline(&service, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut names = Vec::new();
+        while let Some(item) = stream.next().await {
+            for doc in item.unwrap().results {
+                names.push(doc.name);
+            }
+        }
+        assert_eq!(
+            names,
+            vec![format!("{database}/documents/w/a")],
+            "{policy:?}"
+        );
+    }
+}

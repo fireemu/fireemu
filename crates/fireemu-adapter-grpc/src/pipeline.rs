@@ -882,6 +882,8 @@ fn collection_query(
 pub struct UnionSource {
     /// Query authorized independently under the request's selected snapshot.
     pub input: pb::RunQueryRequest,
+    /// Whether this source reads every document of the database rather than one collection.
+    pub database: bool,
     /// Nested inputs that must be combined before a branch-wide stage.
     nested: Vec<(usize, Vec<UnionSource>)>,
     /// Stages in their original execution order.
@@ -1571,12 +1573,14 @@ fn flatten_union_sources(compiled: CompiledExecution) -> Result<Vec<UnionSource>
     if branch_wide {
         return Ok(vec![UnionSource {
             input: first,
+            database: compiled.database,
             stages: compiled.stages,
             nested: compiled.unions,
         }]);
     }
     let mut result = vec![UnionSource {
         input: first,
+        database: compiled.database,
         stages: Vec::new(),
         nested: Vec::new(),
     }];
@@ -2005,10 +2009,13 @@ pub(crate) fn has_subcollection_array(compiled: &CompiledExecution) -> bool {
     compiled.stages.iter().any(|stage| matches!(stage, Stage::Select { aliases, .. } if aliases.iter().any(|(_, expr)| matches!(expr, Expr::SubcollectionArray { .. }))))
 }
 
-fn union_requests(plans: &[(usize, Vec<UnionSource>)], requests: &mut Vec<pb::RunQueryRequest>) {
+fn union_requests<'a>(
+    plans: &'a [(usize, Vec<UnionSource>)],
+    requests: &mut Vec<(&'a pb::RunQueryRequest, bool)>,
+) {
     for (_, branches) in plans {
         for branch in branches {
-            requests.push(branch.input.clone());
+            requests.push((&branch.input, branch.database));
             union_requests(&branch.nested, requests);
         }
     }
@@ -2070,7 +2077,7 @@ pub(crate) fn execute_union(
             "union parent input is not a supported collection",
         ));
     }
-    let mut requests = vec![compiled.input.clone()];
+    let mut requests = vec![(&compiled.input, compiled.database)];
     union_requests(&compiled.unions, &mut requests);
     let mut results = local
         .map_pipeline_sources(&requests, guard, |docs, time, _| (docs, time))?
@@ -3581,10 +3588,13 @@ fn decode_condition(
             )
     };
     let pushdown = match (&args[..], &function.args[..]) {
-        ([Expr::Field(path), _], [_, literal])
+        ([Expr::Field(path), Expr::Constant(constant)], [_, literal])
             if def.name == "equal" && !path.is_document_name() && scalar_literal(literal) =>
         {
-            Some(equal_filter(path.canonical(), literal))
+            Some(equal_filter(
+                path.canonical(),
+                &crate::encode::encode_value(constant),
+            ))
         }
         _ => None,
     };
@@ -5004,6 +5014,17 @@ pub fn database_input(
     parent: &Parent,
     guard: crate::rules::ReadGuard<'_>,
 ) -> Result<Vec<pb::RunQueryResponse>, Status> {
+    database_input_with_read_time(local, parent, guard).map(|(responses, _)| responses)
+}
+
+/// Reads every live document of the requested database from one latest snapshot, returning the
+/// snapshot's `read_time` even when the database is empty.
+pub(crate) fn database_input_with_read_time(
+    local: &crate::local::LocalBackend,
+    parent: &Parent,
+    guard: crate::rules::ReadGuard<'_>,
+) -> Result<(Vec<pb::RunQueryResponse>, Option<prost_types::Timestamp>), Status> {
+    local.fault(parent.project.as_str(), "firestore.read")?;
     local.with_snapshot(parent, |db, version, read_time, _| {
         let read_time = Some(crate::encode::encode_instant(read_time));
         let documents: Vec<_> = db
@@ -5016,7 +5037,7 @@ pub fn database_input(
             Some(version),
             crate::rules::ReadCheck::Documents(&documents),
         )?;
-        Ok(documents
+        let responses = documents
             .into_iter()
             .filter_map(|(_, document)| document)
             .map(|document| pb::RunQueryResponse {
@@ -5024,7 +5045,8 @@ pub fn database_input(
                 read_time,
                 ..Default::default()
             })
-            .collect())
+            .collect();
+        Ok((responses, read_time))
     })?
 }
 

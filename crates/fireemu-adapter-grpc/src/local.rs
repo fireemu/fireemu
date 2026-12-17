@@ -4164,7 +4164,7 @@ impl LocalBackend {
 
     /// Applies `project`'s fault plan to `operation` (spec 18): an error action fails the
     /// request here, a delay moves the virtual clock before it runs.
-    fn fault(&self, project: &str, operation: &str) -> Result<(), Status> {
+    pub(crate) fn fault(&self, project: &str, operation: &str) -> Result<(), Status> {
         use fireemu_core_session::fault::FaultAction;
         let faults = self.faults.lock().ok().and_then(|f| f.clone());
         for action in
@@ -7412,7 +7412,8 @@ impl LocalBackend {
         requests: &[pb::RunQueryRequest],
         guard: ReadGuard<'_>,
     ) -> Result<Vec<Vec<pb::RunQueryResponse>>, Status> {
-        self.map_pipeline_sources(requests, guard, |docs, read_time, transaction| {
+        let sources: Vec<_> = requests.iter().map(|request| (request, false)).collect();
+        self.map_pipeline_sources(&sources, guard, |docs, read_time, transaction| {
             query_responses(&docs, read_time, transaction, 0)
         })
     }
@@ -7420,15 +7421,30 @@ impl LocalBackend {
     /// Reads each source under the same guarded snapshot, letting the consumer own the result.
     pub(crate) fn map_pipeline_sources<T>(
         &self,
-        requests: &[pb::RunQueryRequest],
+        sources: &[(&pb::RunQueryRequest, bool)],
         guard: ReadGuard<'_>,
         mut map: impl FnMut(Vec<Document>, Option<prost_types::Timestamp>, &[u8]) -> T,
     ) -> Result<Vec<T>, Status> {
-        let mut queries = Vec::with_capacity(requests.len());
-        for request in requests {
+        enum SourcePlan {
+            Query(Parent, Box<AcceptedQuery>),
+            Database(Parent),
+        }
+        impl SourcePlan {
+            fn parent(&self) -> &Parent {
+                match self {
+                    Self::Query(parent, _) | Self::Database(parent) => parent,
+                }
+            }
+        }
+        let mut plans = Vec::with_capacity(sources.len());
+        for &(request, is_database) in sources {
             let parent =
                 crate::query_messages::parse_query_parent(&request.parent).map_err(status)?;
             self.fault(parent.project.as_str(), "firestore.read")?;
+            if is_database {
+                plans.push(SourcePlan::Database(parent));
+                continue;
+            }
             let Some(pb::run_query_request::QueryType::StructuredQuery(query)) =
                 &request.query_type
             else {
@@ -7437,15 +7453,15 @@ impl LocalBackend {
                 ));
             };
             let accepted = self.accepted_query(&parent, query)?;
-            queries.push((parent, accepted));
+            plans.push(SourcePlan::Query(parent, Box::new(accepted)));
         }
-        let Some((first, _)) = queries.first() else {
+        let Some(first) = plans.first().map(SourcePlan::parent) else {
             return Ok(Vec::new());
         };
-        if queries
-            .iter()
-            .any(|(parent, _)| parent.project != first.project || parent.database != first.database)
-        {
+        if plans.iter().any(|plan| {
+            let parent = plan.parent();
+            parent.project != first.project || parent.database != first.database
+        }) {
             return Err(Status::unimplemented(
                 "union sources must use one database snapshot",
             ));
@@ -7453,21 +7469,42 @@ impl LocalBackend {
         let now = self.write_time();
         self.with_selected_snapshot(first, SnapshotSelector::Latest, now, |access| {
             let version = access.version()?;
-            for (parent, accepted) in &queries {
-                guard(
-                    access.db(),
-                    version,
-                    ReadCheck::Query {
-                        parent,
-                        query: &accepted.query,
-                    },
-                )?;
+            let mut database_docs: Option<Vec<Document>> = None;
+            for plan in &plans {
+                match plan {
+                    SourcePlan::Query(parent, accepted) => {
+                        guard(
+                            access.db(),
+                            version,
+                            ReadCheck::Query {
+                                parent,
+                                query: &accepted.query,
+                            },
+                        )?;
+                    }
+                    SourcePlan::Database(_) => {
+                        let docs = database_docs.get_or_insert_with(|| access.db().documents());
+                        let checked: Vec<_> = docs
+                            .iter()
+                            .map(|document| (document.path.clone(), Some(document.clone())))
+                            .collect();
+                        guard(access.db(), version, ReadCheck::Documents(&checked))?;
+                    }
+                }
             }
             let read_time = Some(encode_instant(access.read_time(now)?));
-            let mut result = Vec::with_capacity(queries.len());
-            for (_, accepted) in &queries {
-                let (docs, _) =
-                    access.run_query_with_stats(&accepted.query, &accepted.query, false)?;
+            let mut result = Vec::with_capacity(plans.len());
+            for plan in &plans {
+                let docs = match plan {
+                    SourcePlan::Query(_, accepted) => {
+                        access
+                            .run_query_with_stats(&accepted.query, &accepted.query, false)?
+                            .0
+                    }
+                    SourcePlan::Database(_) => database_docs
+                        .clone()
+                        .unwrap_or_else(|| access.db().documents()),
+                };
                 result.push(map(docs, read_time, access.report()));
             }
             Ok(result)

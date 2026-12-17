@@ -1625,7 +1625,11 @@ impl RestState {
         )
         .map_err(|e| bad(&e))?;
         if let Some(rules) = &self.rules {
-            rules.require_owner(principal, "listCollectionIds")?;
+            rules.require_owner(
+                principal,
+                crate::rules::database_id_of(resource),
+                "listCollectionIds",
+            )?;
         }
         let read_time = body
             .get("readTime")
@@ -1701,7 +1705,11 @@ impl RestState {
     ) -> Result<RestResponse, Status> {
         // Owner first, as over gRPC.
         if let Some(rules) = &self.rules {
-            rules.require_owner(principal, "ExecutePipeline")?;
+            rules.require_owner(
+                principal,
+                crate::rules::database_id_of(database),
+                "ExecutePipeline",
+            )?;
         }
         if self.gateway.ctx.edition != fireemu_core_types::edition::FirestoreEdition::Enterprise {
             return Err(crate::production_status::pipeline_requires_enterprise());
@@ -1836,15 +1844,25 @@ impl RestState {
                 refuse(error)
             }
         };
-        let (responses, new_transaction) = if let Some(names) = &compiled.documents {
-            crate::pipeline::documents_input_selected(
+        let (responses, new_transaction, fallback_read_time) = if compiled.database {
+            let (responses, read_time) =
+                crate::pipeline::database_input_with_read_time(&self.local, &parent, &*guard)
+                    .map_err(refuse_read)?;
+            (
+                crate::pipeline::in_scan_order(responses),
+                Vec::new(),
+                read_time,
+            )
+        } else if let Some(names) = &compiled.documents {
+            let (responses, token) = crate::pipeline::documents_input_selected(
                 &self.local,
                 database,
                 names,
                 &*guard,
                 selector.map(crate::pipeline::batch_get_selector),
             )
-            .map_err(refuse_read)?
+            .map_err(refuse_read)?;
+            (responses, token, None)
         } else {
             let mut query = compiled.input.clone();
             query.consistency_selector = selector.map(crate::pipeline::run_query_selector);
@@ -1858,7 +1876,7 @@ impl RestState {
                 .find(|response| !response.transaction.is_empty())
                 .map(|response| response.transaction.clone())
                 .unwrap_or_default();
-            (crate::pipeline::in_scan_order(responses), token)
+            (crate::pipeline::in_scan_order(responses), token, None)
         };
         // A transaction this request opened is rolled back unless it is handed to the caller
         // or consumed by the auto-commit; the caller's own transaction is never touched.
@@ -1872,7 +1890,10 @@ impl RestState {
             },
         };
         // Every element carries the input snapshot's read time as its execution time.
-        let execution_time = responses.iter().find_map(|r| r.read_time);
+        let execution_time = responses
+            .iter()
+            .find_map(|r| r.read_time)
+            .or(fallback_read_time);
         let recorded_select_first = unrecorded
             == fireemu_core_firestore::pipeline_exec::Unrecorded::Refuse
             && compiled.stages.len() == 1
@@ -1991,7 +2012,11 @@ impl RestState {
         )
         .map_err(|e| bad(&e))?;
         if let Some(rules) = &self.rules {
-            rules.require_owner(principal, "partitionQuery")?;
+            rules.require_owner(
+                principal,
+                crate::rules::database_id_of(resource),
+                "partitionQuery",
+            )?;
         }
         let Some(sq) = body.get("structuredQuery") else {
             return Err(Status::invalid_argument(
@@ -2113,7 +2138,11 @@ impl RestState {
         }
         // End users may not call batchWrite at all (FS-RULES, 2026-09-24).
         if let Some(rules) = &self.rules {
-            rules.require_owner(principal, "batchWrite")?;
+            rules.require_owner(
+                principal,
+                crate::rules::database_id_of(&req.database),
+                "batchWrite",
+            )?;
         }
         let guard = self.write_guard(principal);
         let response = self.local.batch_write_with(&req, &*guard)?;
