@@ -72,7 +72,7 @@ _include_pulse(FsQuoted,
     if byte s pos = 96 then stop_at s n (pos + 1) else dot_from s n pos
 
   let seg_len (s: Seq.seq FStar.UInt8.t) (n: nat) (pos: nat) : nat =
-    let v = if byte s pos = 96 then seg_end s n pos - (pos + 1) - escape_count s n (pos + 1) else seg_end s n pos - pos in
+    let v : int = if byte s pos = 96 then seg_end s n pos - (pos + 1) - escape_count s n (pos + 1) else seg_end s n pos - pos in
     if v < 0 then 0 else v
 
   let next_at (s: Seq.seq FStar.UInt8.t) (n: nat) (pos: nat) : nat =
