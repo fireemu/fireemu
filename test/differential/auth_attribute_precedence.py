@@ -2,11 +2,10 @@
 
 import argparse
 import csv
-import json
 from pathlib import Path
 import tempfile
 
-from auth_attributes_text import exercise
+from auth_attributes_text import exercise, replaced
 from cli_auth_file_roundtrip import ROOT
 
 TEXT = {
@@ -71,25 +70,23 @@ def main():
     with tempfile.TemporaryDirectory(prefix="auth-attribute-priority-") as tmp:
         rust = exercise(Path(tmp) / "rust", args.reference.resolve(), True, rows, observe)
         native = exercise(Path(tmp) / "native", args.native.resolve(), False, rows, observe)
-    # Gson keeps a number that is out of range as its text and names it. fireemu answers its general refusal.
-    general, named = "customAttributes must be a JSON object", "Not a JSON Object: 1e400"
-    differences, known = [], 0
+    # Gson keeps a number as its text, whatever its range, and has no limit of depth. The reference writes the number it
+    # read, and answers its general refusal beyond its limits.
+    general = "customAttributes must be a JSON object"
+    words = {"Overflow": (general, "Not a JSON Object: 1e400"), "NegativeZero": ("Object: -0.0", "Object: -0"),
+             **{name: (general, "Not a JSON Object: " + TEXT[name]) for name in ("Depth127", "Depth128")}}
+    differences, reworded = [], set()
     for i, row in enumerate(rows):
-        left, right = rust[i], native[i]
-        if left == right:
-            continue
-        if (row["Attributes"] == "Overflow" and general in json.dumps(left)
-                and json.loads(json.dumps(left).replace(general, named)) == json.loads(json.dumps(right))):
-            known += 1
-        else:
-            differences.append((row, left, right))
+        expected = replaced(rust[i], *words[row["Attributes"]]) if row["Attributes"] in words else rust[i]
+        if expected != rust[i]:
+            reworded.add(row["Attributes"])
+        if expected != native[i]:
+            differences.append((row, expected, native[i]))
     for difference in differences:
         print(difference)
     assert not differences, f"{len(differences)} of {len(rows)} attribute precedence cases differ"
-    # A long uid and an invalid phone number are refused before the attributes are read.
-    expected = sum(row["Attributes"] == "Overflow" and row["Condition"] not in ("LongId", "InvalidPhone") for row in rows)
-    assert known == expected, f"{known} known Gson number differences, expected {expected}"
-    print(f"{len(rows)} attribute precedence cases, {known} known Gson number differences, 0 unexplained")
+    assert reworded == set(words), f"the reference already answers as Gson does: {set(words) - reworded}"
+    print(f"{len(rows)} attribute precedence cases, 0 unexplained")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,5 @@
 use std::io::{self, BufRead};
 
-#[path = "own_auth.rs"]
-mod auth;
 #[path = "own_event.rs"]
 mod event;
 #[path = "own_rtdb.rs"]
@@ -9,7 +7,6 @@ mod rtdb;
 
 pub fn run(grammar: &str) {
     let parse = match grammar {
-        "auth" => auth::parse,
         "event" => event::parse,
         "rtdb" => rtdb::parse,
         _ => panic!("unknown grammar"),

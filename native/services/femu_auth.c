@@ -4639,11 +4639,8 @@ static const char *auth_account_claims(femu_slice_t text, femu_arena_t *arena, b
   femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(arena, text);
   if (claims == NULL || copy.ptr == NULL) return "";
-  femu_auth_attributes_diag_t diag = auth_management_attributes(&copy, arena, claims);
-  if (diag.kind != FEMU_ATTRIBUTES_OBJECT) {
-    const char *message = femu_auth_render_custom_attributes(diag, claims, arena);
-    return message != NULL ? message : "";
-  }
+  femu_auth_attributes_result_t read = femu_auth_read_attributes(copy, arena, claims);
+  if (read.kind != FEMU_ATTRIBUTES_OBJECT) return read.kind == FEMU_ATTRIBUTES_OOM ? "" : read.message;
   for (size_t i = 0U; i < claims->u.object_val.count; i++) {
     femu_slice_t name = claims->u.object_val.members[i].key;
     if (name.len == 0U) return "FORBIDDEN_CLAIM : ";
@@ -5537,11 +5534,10 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   if (action == 1U) {
     femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(*claims));
     if (claims == NULL) return "out of memory";
-    /* Rust accepts syntactically valid exponents outside the finite binary64 range. */
-    femu_json_parse_opts_t options = {FEMU_JSON_DEFAULT_MAX_DEPTH, true};
-    femu_json_err_t err = femu_json_parse_ex(attributes, arena, options, claims, NULL);
-    if (err == FEMU_JSON_ERR_OOM) return "out of memory";
-    if (err != FEMU_JSON_OK || claims->kind != FEMU_JSON_OBJECT) return invalid;
+    /* An export holds the text as it was sent, so whatever the management API accepts comes back here. */
+    femu_auth_attributes_kind_t kind = femu_auth_read_attributes(attributes, arena, claims).kind;
+    if (kind == FEMU_ATTRIBUTES_OOM) return "out of memory";
+    if (kind != FEMU_ATTRIBUTES_OBJECT) return invalid;
     for (size_t i = 0U; i < claims->u.object_val.count; i++) {
       femu_slice_t name = claims->u.object_val.members[i].key;
       if (!femu_auth_attributes_name(name.len, auth_custom_claim_name_reserved(name))) return invalid;
@@ -13306,12 +13302,6 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (femu_btree_get(&svc->auth_store, lk, &link_owner) && !femu_slice_eq(link_owner, uid)) {
         return auth_reply_invalid(arena, "FEDERATED_USER_ID_ALREADY_LINKED", AUTH_OUT);
       }
-    }
-
-    /* The store checks the normalized source after quoting lenient keys. */
-    if (attributes.ptr != NULL &&
-        femu_auth_attributes_input(urec.custom_attributes_text.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) == 2U) {
-      return auth_reply_invalid(arena, "CLAIMS_TOO_LARGE", AUTH_OUT);
     }
 
     /* A new password or address ends the sessions issued before it (`update`: `implicit_revocation`), and

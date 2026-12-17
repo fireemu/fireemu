@@ -2151,14 +2151,16 @@ static int cmd_up(int argc, char **argv) {
     bool eventarc_port_explicit = product_flag_given[FEMU_PRODUCT_EVENTARC] ||
                                   (owned.has_config && owned.config.has_eventarc_port) ||
                                   (owned.has_firebase_json && owned.firebase_json.has_eventarc_port);
+    bool tasks_port_explicit = product_flag_given[FEMU_PRODUCT_TASKS] ||
+                               (owned.has_config && owned.config.has_tasks_port) ||
+                               (owned.has_firebase_json && owned.firebase_json.has_tasks_port);
     requests[FEMU_PRODUCT_TASKS].configured = starts_functions;
     selection.named[FEMU_PRODUCT_TASKS] = starts_functions;
     requests[FEMU_PRODUCT_EVENTARC].configured = starts_functions;
     selection.named[FEMU_PRODUCT_EVENTARC] = starts_functions;
     femu_product_ports_apply(&cfg, &selection, requests);
-    if (cfg.product_ports[FEMU_PRODUCT_EVENTARC].enabled && !eventarc_port_explicit) {
-      cfg.product_ports[FEMU_PRODUCT_EVENTARC].relocatable = true;
-    }
+    if (!eventarc_port_explicit) cfg.product_ports[FEMU_PRODUCT_EVENTARC].relocatable = "Eventarc emulator";
+    if (!tasks_port_explicit) cfg.product_ports[FEMU_PRODUCT_TASKS].relocatable = "Cloud Tasks emulator";
     bool hub_config = owned.has_config && owned.config.has_hub_port;
     bool hub_firebase = owned.has_firebase_json && owned.firebase_json.has_hub;
     if (!has_hub_port_flag) {
@@ -2336,7 +2338,7 @@ static int cmd_up(int argc, char **argv) {
     if (destination.parent >= 0) (void)close(destination.parent);
     if (srv.refused_function_count) {
       fprintf(stderr, "error: the Functions codebase \"default\": functions.isolation \"function\" starts one runner process per function, and this codebase serves %" PRIu64 " (the limit is 64); set functions.isolation to \"codebase\" (the default) to serve this codebase from one process\n", srv.refused_function_count);
-    } else if (!suite.diagnosed) {
+    } else if (!suite.diagnosed && !srv.bind_failure_reported) {
       fprintf(stderr, "femu_cli up: failed to initialize server\n");
     }
     free(appcheck_config);

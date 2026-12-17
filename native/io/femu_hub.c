@@ -81,16 +81,52 @@ const char *femu_hub_temp_dir(char *user_tmp, size_t capacity) {
   return tmp;
 }
 
-/* Only the private, owner-readable file includes the control capability. */
-void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *env) {
+static bool locator_path(const char *project, char *path, size_t capacity) {
   char user_tmp[PATH_MAX];
   const char *tmp = femu_hub_temp_dir(user_tmp, sizeof(user_tmp));
+  if (!*project) project = "demo-no-project";
+  if (strchr(project, '/')) return false;
+  int n = snprintf(path, capacity, "%s%shub-%s.json", tmp, tmp[strlen(tmp)-1] == '/' ? "" : "/", project);
+  return n >= 0 && (size_t)n < capacity;
+}
+
+/* Reads at most `capacity` bytes of a private regular file of this user. 0 stands for any refusal. */
+static size_t read_private_file(const char *path, uint8_t *bytes, size_t capacity) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return 0U;
+  struct stat st;
+  ssize_t got = -1;
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022) &&
+      st.st_size > 0 && (size_t)st.st_size <= capacity) got = read(fd, bytes, (size_t)st.st_size);
+  close(fd);
+  return got > 0 ? (size_t)got : 0U;
+}
+
+long femu_hub_live_suite(const char *project) {
+  char path[1024];
+  femu_arena_t arena;
+  if (!locator_path(project, path, sizeof(path)) || !femu_arena_init(&arena, 4096)) return 0;
+  long live = 0;
+  uint8_t *bytes = femu_arena_alloc(&arena, 65536U);
+  size_t len = bytes != NULL ? read_private_file(path, bytes, 65536U) : 0U;
+  femu_json_val_t root;
+  if (len != 0U && femu_json_parse(femu_slice_from_bytes(bytes, len), &arena, &root) == FEMU_JSON_OK) {
+    const femu_json_val_t *token = femu_json_object_get(&root, femu_slice_from_cstr("fireemuControlToken"));
+    const femu_json_val_t *pid = femu_json_object_get(&root, femu_slice_from_cstr("pid"));
+    if (token != NULL && token->kind == FEMU_JSON_STRING && pid != NULL && pid->kind == FEMU_JSON_INT64 &&
+        pid->u.int64_val > 0 && pid->u.int64_val <= INT32_MAX &&
+        (kill((pid_t)pid->u.int64_val, 0) == 0 || errno == EPERM)) live = (long)pid->u.int64_val;
+  }
+  femu_arena_destroy(&arena);
+  return live;
+}
+
+/* Only the private, owner-readable file includes the control capability. */
+void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *env) {
   const char *project = *srv->project_id ? srv->project_id : "demo-no-project";
-  if (strchr(project, '/')) return;
   char path[1024], body[8192], address[64];
-  int n = snprintf(path, sizeof(path), "%s%shub-%s.json", tmp, tmp[strlen(tmp)-1] == '/' ? "" : "/", project);
-  if (n < 0 || (size_t)n >= sizeof(path)) return;
-  n = snprintf(body, sizeof(body),
+  if (!locator_path(project, path, sizeof(path))) return;
+  int n = snprintf(body, sizeof(body),
                "{\"version\":\"" HUB_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld,"
                "\"fireemuControlToken\":\"%s\",\"fireemuControlUrl\":\"http://%s:%u\","
                "\"fireemuEnvironment\":{\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",

@@ -1012,13 +1012,13 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   int lfd = srv.product_listen_fd[0];
   uint16_t port = srv.bound_product_port[0];
   CHECK(lfd >= 0 && port != 0U);
-  /* The same fixed port cannot be opened twice: the second server fails and frees its product context. */
+  /* The same fixed port cannot be opened twice: the second server says so before it makes a product context. */
   femu_server_t other;
   cfg.product_ports[0].port = port;
   CHECK(!femu_server_init(&other, &cfg));
-  CHECK(g_si.created == 2 && g_si.destroyed == 1);
+  CHECK(other.bind_failure_reported && g_si.created == 1 && g_si.destroyed == 0);
   femu_server_destroy(&srv);
-  CHECK(g_si.destroyed == 2 && ms_fd_closed(lfd));
+  CHECK(!srv.bind_failure_reported && g_si.destroyed == 1 && ms_fd_closed(lfd));
 
   /* Bounds, inclusive. */
   si_config(&cfg, NULL);

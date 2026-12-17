@@ -11,7 +11,13 @@ import sys
 
 HERE = Path(__file__).parent
 TABLE = Path("verification/pict/own-grammars.tsv")
-BARE_WORD = re.compile(r"[ \t\n\f\r]*[^\s/\\\\;#={}\[\]:,\"']")
+REFUSED = "customAttributes must be a JSON object"
+# Pieces of Gson's lenient grammar, whole and broken.
+PIECES = ["{", "}", "[", "]", ",", ";", ":", "=", "=>", '"a"', "'b'", "x", "1", "-0", "01", "1e400", "1.5", "true", "NULL",
+          "nul", "yes no", " ", "\n", "\r", "\t", "\f", "/*c*/", "/*\n*/", "//d\n", "#e\n", "/", "\\", r'"\u0041"',
+          r'"\ud83d\ude00"', r'"\q"', r'"\u12g4"', r'"\u1', '"\\\'"', '"\\\n"', '"\n"', "あ", "😀", '"', "'", "*", "-", ".",
+          "\ufeff", ")]}'\n", "\u2028", '"あ"', '{"k":', "[1,", "a:", '"a":']
+WORDS = ["1", "-2.5", "yes", '"s"', "'t'", "true", "Null", "/*c*/3", r'"\n"', "é", "1e5", "[]", "{}", ""]
 GSON_SHA = "57928d6e5a6edeb2abd3770a8f95ba44dce45f3b23b7a9dc2b309c581552a78b"
 
 
@@ -26,16 +32,76 @@ def gson():
     return ["java", "-cp", jar, "tools/OwnGson.java"]
 
 
-def check_source():
+def lenient_value(rng, depth):
+    """A text of Gson's lenient grammar."""
+    kind = rng.random()
+    if depth and kind < .3:
+        return "{" + rng.choice(",;").join(
+            rng.choice(["a", '"b"', "'c'", "1", "é"]) + rng.choice([":", "=", "=>", " : "]) + lenient_value(rng, depth - 1)
+            for _ in range(rng.randrange(4))) + "}"
+    if depth and kind < .5:
+        return "[" + rng.choice([",", ";", " , "]).join(lenient_value(rng, depth - 1) for _ in range(rng.randrange(4))) + "]"
+    return rng.choice(WORDS)
+
+
+def lenient_texts(count, seed=20261217):
+    rng = random.Random(seed)
+    for _ in range(count):
+        if rng.random() < .5:
+            yield "".join(rng.choice(PIECES) for _ in range(rng.randrange(1, 12)))
+            continue
+        text = lenient_value(rng, 4)
+        for _ in range(rng.randrange(3)):
+            at = rng.randrange(len(text) + 1)
+            text = text[:at] + rng.choice([*PIECES, ""]) + text[at + rng.randrange(2):]
+        yield text
+
+
+def check_production(native):
+    """Production's own answers. A reserved name is refused by the account, not by the reader."""
+    rows = json.loads((HERE / "custom_attributes_production.json").read_text())
     repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
-    source = (repo / "crates/fireemu-adapter-http/src/identity_toolkit.rs").read_text()
-    adapter = Path("tools/diff-oracle/src/own_auth.rs").read_text()
-    for function in ("parse_lenient_gson_object", "quote_lenient_gson_keys", "gson_line_col", "scan_object_key", "scan_json_string", "skip_json_ws", "scan_json_number", "scan_json_value", "malformed_custom_attributes_message"):
-        start = source.index(f"fn {function}(")
-        if source[start:source.index("\n}", start) + 2] not in adapter:
-            raise ValueError(f"Auth source changed for {function}")
-    recordings = json.loads((repo / "conformance/auth-account-production.json").read_text())
-    return recordings["programs"]["auth-account/admin/custom-attributes"]["steps"]
+    steps = json.loads((repo / "conformance/auth-account-production.json").read_text())
+    steps = steps["programs"]["auth-account/admin/custom-attributes"]["steps"]
+    for case, text in [("invalid-json", "{not json"), ("json-array", "[1,2]"), ("json-string", '"text"'), ("json-null", "null")]:
+        rows.append({"input": text, "status": 400, "message": steps[case]["body"]["error"]["message"]})
+    for row, answer in zip(rows, run([native, "auth"], [row["input"] for row in rows])):
+        message = "INVALID_CLAIMS : " + answer["message"] if "message" in answer else None
+        refused = None if row.get("message", "").startswith("FORBIDDEN_CLAIM") else row.get("message")
+        if message != refused:
+            raise ValueError(f"production answered {row}, C {answer}")
+        if row.get("stored", row["input"]) != row["input"]:
+            raise ValueError(f"production changed the stored text: {row}")
+    return len(rows)
+
+
+def plain(answer):
+    """Leave out what is a matter of writing: 1 and 1.0, the order of names, and a name repeated in a quoted array."""
+    head, mark, shown = answer.get("message", "").partition("Not a JSON Object: ")
+    value = answer["value"] if "value" in answer else json.loads(shown) if mark else None
+    # C writes a number outside the range of a double as null.
+    value = json.loads(json.dumps(value), parse_int=float, parse_constant=lambda name: None)
+    return head, mark, json.dumps(value, sort_keys=True).replace("-0.0", "0.0")
+
+
+def unsafe(text):
+    """C does not read a text with these as Gson does: it refuses them in its own words."""
+    return bool(re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\\u[dD][89a-fA-F]|\\u00|\\[bf]|\\u.{0,3}[\U00010000-\U0010ffff]", text, re.S))
+
+
+def compare_auth(native):
+    texts = list(dict.fromkeys([*cases("auth"), *lenient_texts(30000)]))
+    objects = own = failures = 0
+    for text, c, gson_answer in zip(texts, run([native, "auth"], texts), run(gson(), texts)):
+        objects += "value" in gson_answer
+        if c.get("message") == REFUSED and unsafe(text):
+            own += 1
+        elif plain(c) != plain(gson_answer):
+            print(json.dumps([text, c, gson_answer]))
+            failures += 1
+    print(f"auth: {len(texts)} inputs against Gson ({objects} objects, {own} refused in C's own words), "
+          f"{check_production(native)} production answers")
+    return len(texts), failures
 
 
 def cases(grammar):
@@ -85,7 +151,7 @@ def cases(grammar):
 def run(command, inputs):
     data = "".join(s.encode().hex() + "\n" for s in inputs)
     output = subprocess.run(command, input=data, capture_output=True, text=True, check=True)
-    lines = output.stdout.splitlines()
+    lines = output.stdout.split("\n")[:-1]  # splitlines() also splits at U+2028
     if len(lines) != len(inputs):
         raise ValueError(f"{command[0]} returned {len(lines)} rows for {len(inputs)} inputs")
     return [json.loads(line) for line in lines]
@@ -98,30 +164,17 @@ def same(left, right):
 
 
 def main(native, oracle):
-    recordings = check_source()
     known = json.loads((HERE / "own_grammars_known.json").read_text())
-    total = failures = matched = words = 0
-    for grammar in ("auth", "event", "rtdb"):
+    total, failures = compare_auth(native)
+    matched = 0
+    for grammar in ("event", "rtdb"):
         inputs = list(dict.fromkeys(cases(grammar)))
         total += len(inputs)
         actual = run([native, grammar], inputs)
         references = {"rust": run([oracle, "own-grammars", grammar], inputs)}
-        if grammar == "auth":
-            references["gson"] = run(gson(), inputs)
-            for case, raw in [("invalid-json", "{not json"), ("json-array", "[1,2]"),
-                              ("json-string", '"text"'), ("json-null", "null")]:
-                message = recordings[case]["body"]["error"]["message"]
-                if "INVALID_CLAIMS : " + actual[inputs.index(raw)]["message"] != message:
-                    raise ValueError(f"Firebase recording mismatch for {case}")
         for name, expected in references.items():
-            for n, (text, c, ref) in enumerate(zip(inputs, actual, expected)):
+            for text, c, ref in zip(inputs, actual, expected):
                 if same(c, ref):
-                    continue
-                # Production reads a bare word as Gson does. The reference calls it malformed, or trailing bytes
-                # after the JSON value it starts with. C follows Gson, which checks these inputs as well.
-                if (grammar == "auth" and name == "rust" and BARE_WORD.match(text) and ref["error"] == "malformed"
-                        and same(c, references["gson"][n])):
-                    words += 1
                     continue
                 key = f"{grammar}/{name}/{text}"
                 pin = known.pop(key, None)
@@ -131,13 +184,10 @@ def main(native, oracle):
                 print(json.dumps([key, c, ref], ensure_ascii=True))
                 failures += 1
         print(f"{grammar}: {len(inputs)} inputs against {', '.join(references)}")
-    if not words:
-        print("The reference now reads bare words as Gson does: drop BARE_WORD")
-        failures += 1
     for key in known:
         print("Stale difference", repr(key))
         failures += 1
-    print(f"Own grammars: {total} inputs, {matched} known, {words} bare words, {failures} unexplained")
+    print(f"Own grammars: {total} inputs, {matched} known, {failures} unexplained")
     return int(bool(failures))
 
 

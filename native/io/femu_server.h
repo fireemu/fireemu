@@ -58,8 +58,9 @@ typedef struct {
   const void *settings;
   /* When true (e.g. default UI port 4000), a busy listen port disables this product instead of failing startup. */
   bool best_effort;
-  /* When true (e.g. default Eventarc port 9299), a busy default port falls back to an OS-assigned free port. */
-  bool relocatable;
+  /* Names the emulator whose default port was not asked for (`NULL` = asked for): a busy one moves up to the next free
+   * port that no service is configured on, with a warning. */
+  const char *relocatable;
 } femu_server_product_port_t;
 
 #define FEMU_SERVER_DEFAULT_HTTP_PORT 9099U
@@ -340,6 +341,7 @@ typedef struct femu_server {
   int control_listen_fd;
   int firestore_listen_fd;
   int functions_listen_fd;
+  int logging_listen_fd; /* Until the log takes it over at the end of the start. */
   int storage_listen_fd;
   int owner_stdin_fd;
   bool auth_disabled;
@@ -419,6 +421,7 @@ typedef struct femu_server {
   char blocking_jwks[480];
   struct femu_fn_runtime *fn_rt;
   uint64_t refused_function_count; /* Startup diagnostic retained after the runtime is torn down. */
+  bool bind_failure_reported;      /* Retained likewise: standard error already says which address could not be bound. */
   bool functions_tasks_virtual;
   femu_scheduler_config_t scheduler;
   uint64_t functions_max_running;
@@ -464,6 +467,13 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
 /* Publishes the ready.json that `defer_ready` kept back. Returns 0, or the errno of the failure. */
 int femu_server_publish_ready(femu_server_t *srv, const char *path);
 void femu_server_destroy(femu_server_t *srv);
+
+/* Says on standard error which address could not be bound and why (`error` is an errno). `service` is NULL where the
+ * reference does not name it. */
+void femu_server_report_bind(femu_server_t *srv, const char *host, uint16_t port, const char *service, int error);
+/* Binds `port`, or the next free one above it that is not in `avoid`, and warns when it moved. */
+int femu_server_listen_upward(femu_server_t *srv, const char *emulator, const char *host, uint16_t port, uint16_t *avoid,
+                              size_t avoid_count, uint16_t *bound);
 
 /* Run one non-blocking reactor turn (`timeout_ms`: `0` = non-blocking, `>0` = bounded wait).
  * Returns `false` when shutdown has been requested (e.g., `--owner-stdin` EOF) or fatal error. */
