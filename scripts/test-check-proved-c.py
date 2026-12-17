@@ -82,6 +82,12 @@ class Functions(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 functions(source)
 
+    def test_a_pulse_block_after_a_conditional_with_two_branches(self):
+        # Fourth review, 3: dropping the inactive branch must leave #else and #endif on lines of their own.
+        source = "#ifdef FOO\nint a(void) { return 1; }\n#else\nint b(void) { return 2; }\n#endif\n" \
+                 "_include_pulse(Spec, let x = 1)\n"
+        self.assertEqual(functions(source), ["a", "b"])
+
     def test_a_conditional_brace_does_not_hide_a_pulse_block(self):
         # Third review, M4: both branches open a brace, so the unexpanded text never returns to the top level.
         source = """#ifdef FOO

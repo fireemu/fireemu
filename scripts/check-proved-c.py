@@ -126,8 +126,8 @@ def branch(text, chosen, inner=None):
         wanted[group] = index
     kept, stack, position = [], [], 0
     for start, end, word in directives:
-        if all(stack):
-            kept.append(text[position:start])
+        # The text before a directive ends with a newline; dropped, it leaves one, so each directive keeps its line.
+        kept.append(text[position:start] if all(stack) else "\n")
         kept.append(text[start:end])
         position = end
         if word in ("if", "ifdef", "ifndef", "elif", "else") and start in places:

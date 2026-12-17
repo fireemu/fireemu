@@ -42,7 +42,7 @@ FSTAR = """#!/bin/sh
 if [ "$1" = --version ]; then echo fixture; exit 0; fi
 if [ "$1" = --locate_lib ]; then echo "$PWD/fstar-library"; exit 0; fi
 for arg in "$@"; do
-  if [ "$arg" = --dep ]; then printf 'ALL_FST_FILES= \\\n\tFuncImpl_example.fst\n'; exit 0; fi
+  if [ "$arg" = --dep ]; then printf 'ALL_FST_FILES= \\\n\tFuncImpl_example.fst\n\nFuncImpl_example.fst.checked: FuncImpl_example.fst\n'; exit 0; fi
 done
 echo checked >> calls
 """
@@ -121,7 +121,9 @@ def exercise_unchecked():
                "let _ = '\\\\' let s = \"\\\"\" let f () : Lemma False = admit ()",
                "let _ = ''' let f () : Lemma False = admit () (* ' *)", "let s = \"never closed",
                # A quote that starts neither a character literal nor a type variable: F* may read it otherwise.
-               "let _ = '\\q' \"", "let x = ' (* *)"]
+               "let _ = '\\q' \"", "let x = ' (* *)",
+               # Fourth review, 2: a number takes no prime, so `0'"'` is 0 and a character literal.
+               "let _ = (fun (_:int) (_:FStar.Char.char) -> ()) 0'\"'\nlet boom () : Lemma False = admit ()\n// \""]
     accepted = ["#push-options \"--z3rlimit 80 --fuel 2\"\nlet f () : Lemma True = ()\n#pop-options",
                 "let assumption_free = 1", "let relaxed = 2",
                 "fn func_femu_stream_keepalive_admit () { true }", "#set-options \"--z3rlimit 40\"",
@@ -150,10 +152,14 @@ HEADER = "open Pulse\n"
 CONTRACT = "fn func_g (x: int)\n  requires emp\n  ensures pure (x > 0)\n"
 
 
-def dependency_output(files, rules):
-    """What `fstar --dep full` prints: the files in F*'s order, and a rule with the direct dependencies of each."""
+def dependency_output(files, rules, silent=()):
+    """What `fstar --dep full` prints: the files in F*'s order, and a rule with the direct dependencies of each (but
+    the `silent` ones)."""
     text = "ALL_FST_FILES= \\\n" + "".join(f"\t{name} \\\n" for name in files) + "\n"
+    rules = dict(rules, **{name: [] for name in files if name not in rules})
     for name, needs in rules.items():
+        if name in silent:
+            continue
         text += f"{name}.checked: \\\n\t{name}" + "".join(f" \\\n\t{need}.checked" for need in needs) + "\n\n"
     return text
 
@@ -175,8 +181,9 @@ def exercise_plan(root):
     os.environ["FIXTURE_LIBRARY"] = str(root / "library")
     cases = 0
 
-    def run_plan(name, kernels):
-        """kernels: (label, source, functions, files, rules, listing or None for every file the rules name)."""
+    def run_plan(name, kernels, silent=()):
+        """kernels: (label, source, functions, files, rules, listing or None for every file the rules name). The
+        caller's rules leave out the files in `silent`."""
         nonlocal cases
         cases += 1
         scratch = root / name
@@ -187,7 +194,7 @@ def exercise_plan(root):
                 (scratch / label / file).write_text(text)
             if listing is None:
                 listing = list(dict.fromkeys([need for needs in rules.values() for need in needs] + list(rules)))
-            (scratch / label / "deps.txt").write_text(dependency_output(listing, rules))
+            (scratch / label / "deps.txt").write_text(dependency_output(listing, rules, silent if label == "caller" else ()))
             rows.append(f"{label}\t{source}\t{' '.join(functions)}")
         (scratch / "kernels.tsv").write_text("\n".join(rows) + "\n")
         try:
@@ -196,7 +203,8 @@ def exercise_plan(root):
             return str(error)
         return None
 
-    def scenario(name, caller_files, callee_files, deps, registered=True, caller_rules=None, callee_rules=None):
+    def scenario(name, caller_files, callee_files, deps, registered=True, caller_rules=None, callee_rules=None,
+                 silent=()):
         caller_rules = caller_rules or {"FuncImpl_f.fst": ["Func_g.fsti"]}
         callee_rules = callee_rules or {"Func_g.fst": []}
         kernels = [("caller", "a.c", ["f"], caller_files, caller_rules, deps)]
@@ -206,7 +214,7 @@ def exercise_plan(root):
             (root / name / "callee").mkdir(parents=True)
             for file, text in callee_files.items():
                 (root / name / "callee" / file).write_text(text)
-        return run_plan(name, kernels)
+        return run_plan(name, kernels, silent)
 
     caller = {"FuncImpl_f.fst": "module FuncImpl_f\nfn func_f () { () }", "Spec.fst": "module Spec\nlet v = 1",
               "Func_g.fsti": "module Func_g\n" + HEADER + CONTRACT}
@@ -252,6 +260,17 @@ def exercise_plan(root):
     same = dict(helper, **{"Helper.fst": included["Helper.fst"]})
     assert scenario("include-same", included, same, deps + ["Helper.fst"], caller_rules=through,
                     callee_rules=proved_through) is None
+    # Fourth review, 1: F* may spell a generated file `./Spec.fst`, on either side of a rule.
+    dotted = {"FuncImpl_f.fst": ["./Func_g.fsti"], "./Func_g.fsti": ["./Spec.fst"], "./Spec.fst": ["./Helper.fst"]}
+    dotted_deps = ["./Spec.fst", "./Func_g.fsti", "FuncImpl_f.fst", "./Helper.fst"]
+    assert "no registered kernel proves" in scenario("include-dotted", included, helper, dotted_deps,
+                                                     caller_rules=dotted, callee_rules=proved_through)
+    assert scenario("include-dotted-same", included, same, dotted_deps, caller_rules=dotted,
+                    callee_rules=proved_through) is None
+    # A file F* loads but prints no rule for: the output was not read as F* meant it, so nothing is compared silently.
+    assert "say nothing of Func_g.fsti" in scenario("silent", included, same, deps + ["Helper.fst"],
+                                                    caller_rules=through, callee_rules=proved_through,
+                                                    silent=("Func_g.fsti",))
     # A specification module whose name starts with Func is compared like any other.
     named = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + CONTRACT.replace("x > 0", "FunctionSpec.p x"),
                             "FunctionSpec.fst": "module FunctionSpec\nlet p x = false"})
@@ -301,6 +320,44 @@ def exercise_plan(root):
     print(f"PAL plan: {cases} cases passed")
 
 
+def exercise_real_dependencies(root):
+    """The plan reads the dependency rules of the F* that verifies the proofs: a callee's contract whose specification
+    reaches, through an `include`, a module that differs from the prover's is not trusted (fourth review, 1)."""
+    fstar = os.environ.get("FSTAR_EXE") or shutil.which("fstar.exe") or str(Path.home() / ".local/bin/fstar.exe")
+    pulse = Path(os.environ.get("PAL_ROOT", Path.home() / ".local/share/toolchains/pal")) / "pulse"
+    if not (os.access(fstar, os.X_OK) and pulse.is_dir()):
+        print("PAL plan with F*: skipped, no F* or PAL Pulse library here")
+        return
+    diagnostics = load_diagnostics()
+    interface = ("#lang-pulse\nopen Pulse\nfn func_g (x: int)\n  requires emp\n  returns r: int\n"
+                 "  ensures pure (Spec.p x)\n")
+    caller = {"FuncImpl_f.fst": "module FuncImpl_f\n#lang-pulse\nopen Pulse\nopen Func_g\nfn func_f (x: int)\n"
+                                "  requires emp\n  ensures emp\n{\n  let _ = func_g x;\n  ()\n}\n",
+              "Func_g.fsti": "module Func_g\n" + interface, "Spec.fst": "module Spec\ninclude Helper\n",
+              "Helper.fst": "module Helper\nlet p (x: int) : prop = False\n"}
+    callee = {"Func_g.fst": "module Func_g\n" + interface + "{\n  x\n}\n", "Spec.fst": caller["Spec.fst"],
+              "Helper.fst": "module Helper\nlet p (x: int) : prop = True\n"}
+
+    def plan(name, helper):
+        scratch = root / name
+        for label, files in (("caller", caller), ("callee", dict(callee, **{"Helper.fst": helper}))):
+            (scratch / label).mkdir(parents=True)
+            for file, text in files.items():
+                (scratch / label / file).write_text(text)
+        (scratch / "kernels.tsv").write_text("caller\ta.c\tf\ncallee\tb.c\tg\n")
+        try:
+            diagnostics.plan(scratch, fstar, str(pulse), scratch / "cache", 2)
+        except ValueError as error:
+            return str(error)
+        return None
+
+    refused = plan("differs", callee["Helper.fst"])
+    assert refused and "no registered kernel proves this contract of g" in refused, refused
+    assert plan("agrees", caller["Helper.fst"]) is None
+    assert (root / "agrees/caller/.trust").read_text() == "g callee b.c\n"
+    print("PAL plan with F*: 2 cases passed")
+
+
 def exercise_registration(root):
     """Removing the registration of a callee reruns, and fails, a caller whose proof was cached."""
     scripts = root / "scripts"
@@ -341,10 +398,11 @@ contract = "fn func_g (x: int)\n  requires emp\n  ensures pure (x > 0)\n"
 if "f" in sys.argv:
     (out / "FuncImpl_f.fst").write_text("module FuncImpl_f\nfn func_f () { () }")
     (out / "Func_g.fsti").write_text("module Func_g\n" + contract)
-    (out / "deps.txt").write_text("\tFunc_g.fsti \\\n\tFuncImpl_f.fst\n")
+    (out / "deps.txt").write_text("\tFunc_g.fsti \\\n\tFuncImpl_f.fst\n\nFunc_g.fsti.checked: Func_g.fsti\n"
+                                  "FuncImpl_f.fst.checked: FuncImpl_f.fst Func_g.fsti.checked\n")
 else:
     (out / "Func_g.fst").write_text("module Func_g\n" + contract + "{\n  ()\n}")
-    (out / "deps.txt").write_text("\tFunc_g.fst\n")
+    (out / "deps.txt").write_text("\tFunc_g.fst\n\nFunc_g.fst.checked: Func_g.fst\n")
 '''
 REGISTRATION_FSTAR = """#!/bin/sh
 if [ "$1" = --version ]; then echo fixture; exit 0; fi
@@ -359,6 +417,8 @@ if __name__ == "__main__":
     exercise_unchecked()
     with tempfile.TemporaryDirectory() as directory:
         exercise_plan(Path(directory))
+    with tempfile.TemporaryDirectory() as directory:
+        exercise_real_dependencies(Path(directory))
     with tempfile.TemporaryDirectory() as directory:
         exercise_registration(Path(directory))
     with tempfile.TemporaryDirectory() as directory:

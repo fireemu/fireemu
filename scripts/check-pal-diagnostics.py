@@ -45,7 +45,9 @@ OPTION_VALUE = re.compile(r"[A-Za-z0-9_.]+")
 # F*'s character literals, as its lexer reads them: one character other than a backslash or a newline (a double quote
 # and a single quote too), or an escape. F* reads `'a'` as a character, not as a type variable.
 CHARACTER = re.compile(r"""'(?:[^\\\n]|\\(?:[ntbrvf0\\'"]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}))'""")
-IDENTIFIER = re.compile(r"[A-Za-z0-9_][\w']*")
+# F*'s identifiers and type variables start with a letter or an underscore; a number takes no prime (`0'"'` is 0 and
+# a character literal).
+IDENTIFIER = re.compile(r"[A-Za-z_][\w']*")
 STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
 
 
@@ -211,22 +213,28 @@ def tool_identity(fstar, pulse, library):
     return digest.hexdigest()
 
 
-def dependency_rules(output):
-    """The direct dependencies of every file in F*'s `--dep full` output, from its `<file>.checked:` rules."""
+def dependency_rules(output, directory):
+    """The direct dependencies of every file in F*'s `--dep full` output, from its `<file>.checked:` rules. A generated
+    file goes by its name, however F* spells its path (`Spec.fst`, `./Spec.fst`), on either side of a rule."""
+    def named(token):
+        return generated_name(directory, token) or token
+
     rules = {}
     for line in output.replace("\\\n", " ").splitlines():
         rule = re.match(r"(\S+)\.checked:(.*)", line)
         if rule:
-            needs = [token[:-len(".checked")] if token.endswith(".checked") else token for token in rule.group(2).split()]
-            rules.setdefault(rule.group(1), [])
-            rules[rule.group(1)] += [need for need in needs if need != rule.group(1) and need not in rules[rule.group(1)]]
+            target = named(rule.group(1))
+            needs = [named(token[:-len(".checked")] if token.endswith(".checked") else token)
+                     for token in rule.group(2).split()]
+            rules.setdefault(target, [])
+            rules[target] += [need for need in needs if need != target and need not in rules[target]]
     return rules
 
 
 def dependency_listing(directory, functions, fstar, pulse, cache, tool):
     """F*'s `--dep full` analysis of the kernels' own modules, kept under the hash of the translation and the tools:
     the files F* loads, in its order, and the direct dependencies of each."""
-    digest = hashlib.sha256(tool.encode())
+    digest = hashlib.sha256(f"rules by generated name\0{tool}".encode())
     for path in sorted(directory.glob("*.fst*")):
         digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
     digest.update(" ".join(functions).encode())
@@ -244,7 +252,7 @@ def dependency_listing(directory, functions, fstar, pulse, cache, tool):
         files += [token for token in listing.replace("\\", " ").split() if token not in files]
     if not files:
         raise ValueError("F* dependency analysis listed no modules")
-    rules = dependency_rules(result.stdout)
+    rules = dependency_rules(result.stdout, directory)
     cache.mkdir(parents=True, exist_ok=True)
     stored.write_text(json.dumps({"files": files, "rules": rules}))
     return files, rules
@@ -285,19 +293,24 @@ def generated_files(directory, listing, pulse, library):
 
 def generated_closure(directory, rules, start):
     """The generated files that F* loads for `start`, directly or not, by F*'s own dependency rules. The
-    implementation of every interface in it is in it too: its text is part of what the interface means."""
-    seen, waiting = set(), [start]
+    implementation of every interface in it is in it too: its text is part of what the interface means.
+
+    F* prints a rule for every file it loads, so `start` and every file reached through a rule must have one: a missing
+    rule means the output was not read as F* meant it, and an empty closure would compare nothing."""
+    seen, waiting = set(), [(start, True)]
     while waiting:
-        name = waiting.pop()
+        name, loaded = waiting.pop()
         if name in seen:
             continue
         seen.add(name)
+        if loaded and name not in rules:
+            raise ValueError(f"{directory.name}: F*'s dependency rules say nothing of {name}")
         if name.endswith(".fsti") and (directory / name[:-1]).is_file():
-            waiting.append(name[:-1])
+            waiting.append((name[:-1], False))
         for token in rules.get(name, ()):
             inner = generated_name(directory, token)
             if inner and inner not in seen:
-                waiting.append(inner)
+                waiting.append((inner, True))
     return seen
 
 
@@ -316,8 +329,12 @@ def interface_text(text, function):
 
 
 def proved_interface(directory, function):
-    """The interface under which a kernel's own job proves `function`."""
-    for name in (f"Func_{function}.fsti", f"Func_{function}.fst", f"FuncImpl_{function}.fst"):
+    """The interface under which a kernel's own job proves `function`: the module it checks, or that module's own
+    interface. A `Func_<function>.fsti` beside a `FuncImpl_<function>.fst` is no such interface: F* checks the
+    implementation without it."""
+    names = [f"Func_{function}.fsti", f"Func_{function}.fst"] if (directory / f"Func_{function}.fst").is_file() \
+        else [f"FuncImpl_{function}.fst"]
+    for name in names:
         path = directory / name
         if path.is_file() and re.search(rf"^fn func_{re.escape(function)}\s*\(", path.read_text(), re.MULTILINE):
             return path
@@ -390,7 +407,10 @@ def contract_edges(kernel, trust):
     for function in functions:
         loaded = set()
         for name in own_modules(directory, [function]):
-            loaded |= generated_closure(directory, kernel["rules"], name)
+            # F* loads the own .fst modules (they are on its command line) and any own interface it lists.
+            if name.endswith(".fst") or name in kernel["rules"] or \
+                    name in {generated_name(directory, token) for token in kernel["files"]}:
+                loaded |= generated_closure(directory, kernel["rules"], name)
         for name in loaded:
             callee = re.fullmatch(r"Func_(\w+)\.fsti", name)
             if not callee or callee.group(1) == function:
