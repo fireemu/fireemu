@@ -26,6 +26,80 @@ DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
 LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re.M)
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
+# Names PAL gives the modules it generates. The PAL checker trusts their shape (a global's address and elements, a
+# struct's representation), so a hand-written `_include_pulse` module must not take one.
+GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors", re.IGNORECASE)
+PAL_TOP_LEVEL = {"_include_pulse", "_let", "_let_rec", "_letimpure", "_type"}
+TOP_LEVEL_TOKEN = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*|[A-Za-z_]\w*|[{}();]", re.M)
+
+
+def pal_block_end(text, start, path, fstar):
+    """The end of the parenthesised PAL block that opens at `start`.
+
+    In `_include_pulse` the block is F*, whose comments `(* ... *)` nest and may hold any parenthesis. The other forms
+    hold C, where `(*p)` is a dereference. A block that holds a preprocessor directive could close differently in each
+    branch of a conditional, so it is refused, as is one that does not close."""
+    depth, comments, at = 0, 0, start
+    while at < len(text):
+        pair = text[at:at + 2]
+        if fstar and pair == "(*":
+            comments, at = comments + 1, at + 2
+            continue
+        if fstar and pair == "*)" and comments:
+            comments, at = comments - 1, at + 2
+            continue
+        if text[at] == "\n" and re.match(r"[ \t]*#", text[at + 1:]):
+            sys.exit(f"check-proved-c: a PAL block in {path} holds a preprocessor directive")
+        if not comments:
+            depth += {"(": 1, ")": -1}.get(text[at], 0)
+        at += 1
+        if depth == 0 and not comments:
+            return at
+    sys.exit(f"check-proved-c: a PAL block in {path} does not close (an unbalanced parenthesis or F* comment)")
+
+
+GUARD = re.compile(r"\s*#[ \t]*ifndef[ \t]+(\w+)[ \t]*\n[ \t]*#[ \t]*define[ \t]+\1\b")
+
+
+def without_pal_blocks(text, path="the source"):
+    """The text of one configuration, its directives kept, without PAL's top-level blocks (`_include_pulse(Module,
+    ...)`, `_let(...)`): they hold F* or Pulse, not C.
+
+    A block is recognised only where a declaration begins: outside braces and parentheses, after the start of the file,
+    a `;`, a `}` or another block. A directive changes nothing, so a C function named like one (`int _type(int x)`,
+    with or without a conditional between the type and the name) stays. A block inside a conditional, the include
+    guard apart, is refused: another configuration could read it, or what surrounds it, otherwise."""
+    kept, position, braces, parens, boundary = [], 0, 0, 0, True
+    opened = []  # for every open conditional, whether it counts: the include guard, first in the file, does not
+    guard = GUARD.match(text)
+    tokens = TOP_LEVEL_TOKEN.finditer(text)
+    for token in tokens:
+        if token.start() < position:
+            continue
+        word = token[0]
+        if word.lstrip().startswith("#"):
+            directive = (DIRECTIVE.match(word) or [0, ""])[1]
+            if directive in ("if", "ifdef", "ifndef"):
+                opened.append(not (guard and token.start() < guard.end()))
+            elif directive == "endif" and opened:
+                opened.pop()
+            continue
+        opening = re.compile(r"[ \t\n]*\(").match(text, token.end())
+        if word in PAL_TOP_LEVEL and boundary and braces == 0 and parens == 0 and opening:
+            if any(opened):
+                sys.exit(f"check-proved-c: a PAL block in {path} is inside a preprocessor conditional")
+            named = re.compile(r"\s*([A-Za-z_][\w.]*)").match(text, opening.end())
+            if word == "_include_pulse" and named and GENERATED_MODULE.fullmatch(named[1]):
+                sys.exit(f"check-proved-c: {path} writes a module named like one PAL generates: {named[1]}")
+            kept.append(text[position:token.start()])
+            position = pal_block_end(text, opening.end() - 1, path, word == "_include_pulse")
+            boundary = True
+            continue
+        braces += {"{": 1, "}": -1}.get(word, 0)
+        parens += {"(": 1, ")": -1}.get(word, 0)
+        boundary = braces == 0 and parens == 0 and word in (";", "}")
+    kept.append(text[position:])
+    return " ".join(kept)
 
 
 def conditionals(text):
@@ -48,8 +122,9 @@ def conditionals(text):
 
 
 def branch(text, chosen, inner=None):
-    """The text without directives, with one branch of every conditional (the last one when there are fewer): braces match.
-    `inner` is the start of a branch to keep, whatever its place and those of the branches around it."""
+    """The text with one branch of every conditional (the last one when there are fewer): braces match. The directives
+    stay, each on its own line. `inner` is the start of a branch to keep, whatever its place and those of the branches
+    around it."""
     directives, places, sizes = conditionals(text)
     wanted = {}
     while inner is not None:
@@ -57,8 +132,9 @@ def branch(text, chosen, inner=None):
         wanted[group] = index
     kept, stack, position = [], [], 0
     for start, end, word in directives:
-        if all(stack):
-            kept.append(text[position:start])
+        # The text before a directive ends with a newline; dropped, it leaves one, so each directive keeps its line.
+        kept.append(text[position:start] if all(stack) else "\n")
+        kept.append(text[start:end])
         position = end
         if word in ("if", "ifdef", "ifndef", "elif", "else") and start in places:
             group, index, _ = places[start]
@@ -68,7 +144,7 @@ def branch(text, chosen, inner=None):
         elif word == "endif" and stack:
             stack.pop()
     kept.append(text[position:])
-    return "\n".join(kept)
+    return "".join(kept)
 
 
 def functions(source, path="the source"):
@@ -79,7 +155,8 @@ def functions(source, path="the source"):
     views += [(index, start) for start, (_, index, outer) in places.items() if outer is not None]
     found = []
     for view in views:
-        found += [name for name in definitions(branch(text, *view), path) if name not in found]
+        code = LINE.sub("", without_pal_blocks(branch(text, *view), path))
+        found += [name for name in definitions(code, path) if name not in found]
     return found
 
 
