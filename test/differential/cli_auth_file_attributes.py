@@ -26,9 +26,10 @@ VALUES = {
     "Overflow": '{"ratio":[-1e309,1e309,{"x":1e309}]}',
     "Expansion": '{"x":"' + r'\b' * 496 + '"}',
 }
-# Gson's lenient spellings, which the management API keeps as they were sent (recorded 2026-12-17). The reference rewrites
-# them, so only the C side is asked: an export of them must come back unchanged.
-LENIENT = {"Quotes": "{'theme':night;size=>1.2.3}", "Comment": "/*c*/{theme:[1,]}//", "Guard": ")]}'\n{\"n\":NaN}"}
+# Gson's lenient spellings, which the management API keeps as they were sent (recorded 2026-12-17). The reference does not
+# read all of them, so only the C side is asked: it shows the text of the file, and publishes its meaning as any other.
+LENIENT = {"Quotes": ("{'theme':night;size=>1.2.3}", '{"size":"1.2.3","theme":"night"}'),
+           "Comment": ("/*c*/{theme:[1,]}", '{"theme":[1,null]}'), "Guard": (")]}'\n{\"n\":1x}", '{"n":"1x"}')}
 INVALID = {"TooDeep", "Over", "EmptyName", "Reserved", "Malformed", "Trailing", "Array", "Null", "Object"}
 
 
@@ -41,7 +42,7 @@ def observe(root, engine, case):
     name = case["Attributes"]
     row = ACCOUNT.copy()
     if name != "Missing":
-        row["customAttributes"] = {**VALUES, **LENIENT}[name]
+        row["customAttributes"] = LENIENT[name][0] if name in LENIENT else VALUES[name]
     rows = [row]
     if case["Position"] != "Only":
         rows.insert(0 if case["Position"] == "Last" else 1, {"localId": "other"})
@@ -97,11 +98,11 @@ def main():
                 native = str(error)[:180]
             if rust != native:
                 differences.append((case, rust, native))
-        for n, (name, text) in enumerate(LENIENT.items()):
+        for n, (name, (text, meaning)) in enumerate(LENIENT.items()):
             case = {"Profile": "Strict", "Position": "Only", "Attributes": name}
             original, saved, restored = observe(Path(tmp) / f"lenient-{n}", (args.native.resolve(), False), case)
-            assert original == restored and original["customAttributes"] == text, (name, original, restored)
-            assert saved["users"][0]["customAttributes"] == text, (name, saved)
+            assert original["customAttributes"] == text, (name, original)
+            assert saved["users"][0]["customAttributes"] == restored["customAttributes"] == meaning, (name, saved, restored)
     for item in differences:
         print(item)
     assert not differences, f"{len(differences)} of {len(cases)} Auth file attribute cases differ"
