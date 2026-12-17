@@ -150,21 +150,6 @@ static inline void gson_put_char(gson_reader_t *r, const uint8_t *c, size_t widt
   }
 }
 
-static inline size_t gson_encode(uint32_t code, uint8_t out[4]) {
-  if (code < 0x80U) {
-    out[0] = (uint8_t)code;
-    return 1U;
-  }
-  size_t width = code < 0x800U ? 2U : code < 0x10000U ? 3U : 4U;
-  static const uint8_t lead[] = {0U, 0U, 0xC0U, 0xE0U, 0xF0U};
-  for (size_t i = width - 1U; i > 0U; i--) {
-    out[i] = (uint8_t)(0x80U | (code & 0x3FU));
-    code >>= 6U;
-  }
-  out[0] = (uint8_t)(lead[width] | code);
-  return width;
-}
-
 /* The four digits after \u, with `pos` on the first one. */
 static inline bool gson_unicode(gson_reader_t *r, uint32_t *unit) {
   size_t end = r->pos;
@@ -213,11 +198,11 @@ static inline bool gson_quoted(gson_reader_t *r, uint8_t quote, bool name) {
       width = 1U;
       if (c == 'u') {
         if (!gson_unicode(r, &unit)) return false;
-        width = gson_encode(unit, decoded);
+        width = femu_gson_encode(unit, decoded);
       }
     }
     if (unit >= 0xDC00U && unit <= 0xDFFFU && high != 0U) {
-      width = gson_encode(0x10000U + ((high - 0xD800U) << 10U) + (unit - 0xDC00U), decoded);
+      width = femu_gson_encode(0x10000U + ((high - 0xD800U) << 10U) + (unit - 0xDC00U), decoded);
       high = 0U;
     } else if (high != 0U || (unit >= 0xDC00U && unit <= 0xDFFFU)) {
       r->refused = true;

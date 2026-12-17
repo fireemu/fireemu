@@ -376,7 +376,7 @@ test-cli-hub-clients: build/femu_cli
 test-random-sources:
 	sh scripts/check-random-sources.sh
 
-test: test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: check-proved-c test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
@@ -982,6 +982,12 @@ conformance-own-grammars: build/conformance/own_grammars_driver
 	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_own_grammars.py $< @oracle@
 
 OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
+.PHONY: check-proved-c
+# New C needs a PAL contract, or a reason in verification/unproved-c.tsv.
+check-proved-c:
+	python3 -B scripts/test-check-proved-c.py 2>/dev/null
+	python3 -B scripts/check-proved-c.py
+
 .PHONY: verify-own-grammars
 verify-own-grammars:
 	$(OWN_CBMC) verification/cbmc/verify_gson_reader.c --function proof_gson_begin --unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula

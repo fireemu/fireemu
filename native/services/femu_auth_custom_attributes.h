@@ -16,16 +16,6 @@ typedef struct {
   const char *message; /* REFUSED: the whole error message */
 } femu_auth_attributes_result_t;
 
-/* A message may quote the input. A control character that could disturb a log or a terminal is not quoted. */
-static inline bool auth_safe_message(const char *text, size_t len) {
-  for (size_t i = 0U; i < len; ++i) {
-    uint8_t c = (uint8_t)text[i];
-    if ((c < 32U && c != '\n' && c != '\r' && c != '\t') || c == 127U ||
-        (c == 0xC2U && i + 1U < len && ((uint8_t)text[i + 1U] & 0xE0U) == 0x80U)) return false;
-  }
-  return true;
-}
-
 static inline const char *auth_gson_message(const femu_gson_result_t *read, femu_arena_t *arena) {
   static const char generic[] = "INVALID_CLAIMS : customAttributes must be a JSON object";
   if (read->kind == FEMU_GSON_REFUSED) return generic;
@@ -46,7 +36,7 @@ static inline const char *auth_gson_message(const femu_gson_result_t *read, femu
     len += snprintf(message + len, cap - (size_t)len, "%s",
                     eof ? "" : "\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json");
   }
-  return auth_safe_message(message, (size_t)len) ? message : generic;
+  return femu_gson_printable((const uint8_t *)message, (size_t)len) ? message : generic;
 }
 
 /* `claims` may borrow from `text` and `arena`. */

@@ -204,6 +204,35 @@ static inline uint8_t femu_gson_unescape(uint8_t c)
   return c == 10U || c == 34U || c == 39U || c == 47U || c == 92U ? c : 0U;
 }
 
+/* Writes a character as UTF-8. A surrogate takes three bytes: the reader refuses one that stays alone. */
+static inline size_t femu_gson_encode(uint32_t code, _array uint8_t *out)
+  _requires(code <= 0x10FFFF && out._length == 4)
+  _preserves_value(out._length)
+  _ensures(return == (code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4))
+  _ensures(code < 0x80 ==> out[0] == code)
+{
+  if (code < 0x80U) {
+    out[0] = (uint8_t)code;
+    return 1U;
+  }
+  if (code < 0x800U) {
+    out[0] = (uint8_t)(0xC0U + code / 64U);
+    out[1] = (uint8_t)(0x80U + code % 64U);
+    return 2U;
+  }
+  if (code < 0x10000U) {
+    out[0] = (uint8_t)(0xE0U + code / 4096U);
+    out[1] = (uint8_t)(0x80U + code / 64U % 64U);
+    out[2] = (uint8_t)(0x80U + code % 64U);
+    return 3U;
+  }
+  out[0] = (uint8_t)(0xF0U + code / 262144U);
+  out[1] = (uint8_t)(0x80U + code / 4096U % 64U);
+  out[2] = (uint8_t)(0x80U + code / 64U % 64U);
+  out[3] = (uint8_t)(0x80U + code % 64U);
+  return 4U;
+}
+
 /* Whether `c` is the lower-case `letter`, in either case. */
 #define FEMU_GSON_LETTER(c, letter) ((c) == (letter) || (c) == (letter) - 32)
 
@@ -229,6 +258,64 @@ static inline uint32_t femu_gson_keyword(_array const uint8_t *word, size_t len)
   if (FEMU_GSON_LETTER(word[0], 110U) && FEMU_GSON_LETTER(word[1], 117U) && FEMU_GSON_LETTER(word[2], 108U) &&
       FEMU_GSON_LETTER(word[3], 108U)) return 3U;
   return 0U;
+}
+
+/* DEL, the C0 controls other than tab, LF and CR, and the first byte of a C1 control: not for a message or a log. */
+#define FEMU_GSON_CONTROL(c) (((c) < 32 && (c) != 9 && (c) != 10 && (c) != 13) || (c) == 127)
+#define FEMU_GSON_C1(first, second) ((first) == 194 && (second) >= 128 && (second) < 160)
+
+static inline bool femu_gson_control(uint8_t c)
+  _ensures(return == FEMU_GSON_CONTROL(c))
+{
+  if (c == 127U) return true;
+  return c < 32U && c != 9U && c != 10U && c != 13U;
+}
+
+/* The first control character, or `len`. */
+static inline size_t femu_gson_control_at(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(return <= len)
+  _ensures(_forall(size_t k, k < return ==> !FEMU_GSON_CONTROL(text[k])))
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && text._length == len)
+    _invariant(_forall(size_t k, k < i ==> !FEMU_GSON_CONTROL(text[k])))
+    _decreases(len - i)
+  {
+    bool control = femu_gson_control(text[i]);
+    if (control) return i;
+    i = i + 1U;
+  }
+  return len;
+}
+
+/* The first C1 control character, or `len`. */
+static inline size_t femu_gson_c1_at(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(return <= len)
+  _ensures(_forall(size_t k, k < return && k + 1 < len ==> !FEMU_GSON_C1(text[k], text[k + 1])))
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && text._length == len)
+    _invariant(_forall(size_t k, k < i && k + 1 < len ==> !FEMU_GSON_C1(text[k], text[k + 1])))
+    _decreases(len - i)
+  {
+    if (len - i > 1U && text[i] == 194U && text[i + 1U] >= 128U && text[i + 1U] < 160U) return i;
+    i = i + 1U;
+  }
+  return len;
+}
+
+static inline bool femu_gson_printable(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(return ==> _forall(size_t k, k < len ==> !FEMU_GSON_CONTROL(text[k])))
+  _ensures(return ==> _forall(size_t k, k + 1 < len ==> !FEMU_GSON_C1(text[k], text[k + 1])))
+{
+  size_t control = femu_gson_control_at(text, len);
+  size_t c1 = femu_gson_c1_at(text, len);
+  return control == len && c1 == len;
 }
 
 /* Whether the whole word is a JSON number. */

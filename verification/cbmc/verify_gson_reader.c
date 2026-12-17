@@ -48,6 +48,11 @@ static uint8_t femu_gson_short_escape(uint8_t c) {
   return letter;
 }
 static uint8_t femu_gson_unescape(uint8_t c) { (void)c; return nondet_byte(); }
+static size_t femu_gson_encode(uint32_t code, uint8_t *bytes) {
+  assert(code <= 0x10FFFFU && __CPROVER_w_ok(bytes, 4U));
+  for (size_t i = 0U; i < 4U; i++) bytes[i] = nondet_byte();
+  return code < 0x80U ? 1U : code < 0x800U ? 2U : code < 0x10000U ? 3U : 4U;
+}
 static uint32_t femu_gson_keyword(const uint8_t *word, size_t len) {
   (void)word;
   uint32_t keyword = (uint32_t)between(0U, 3U);
