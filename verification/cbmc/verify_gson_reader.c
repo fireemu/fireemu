@@ -8,15 +8,23 @@ uint8_t nondet_byte(void);
 size_t nondet_size(void);
 bool nondet_bool(void);
 
+/* Every stub asserts what the contract requires: `low <= high` says it of the positions it is given. */
 static size_t between(size_t low, size_t high) {
+  assert(low <= high);
   size_t at = nondet_size();
   __CPROVER_assume(at >= low && at <= high);
   return at;
 }
 static bool starts(const uint8_t *text, size_t len, size_t at, uint8_t c) { return at < len && text[at] == c; }
 
-static uint32_t femu_gson_hex(uint8_t c) { (void)c; return (uint32_t)between(0U, 16U); }
+static uint32_t femu_gson_hex(uint8_t c) {
+  uint32_t digit = (uint32_t)between(0U, 16U);
+  __CPROVER_assume((digit == 16U) == !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')));
+  return digit;
+}
+static void requires_text(const uint8_t *text, size_t len) { assert(len == 0U || __CPROVER_r_ok(text, len)); }
 static size_t femu_gson_word_end(const uint8_t *text, size_t len, size_t at) {
+  requires_text(text, len);
   size_t end = between(at, len);
   __CPROVER_assume(end != at || at == len || starts(text, len, at, '/') || starts(text, len, at, '\\') ||
                    starts(text, len, at, ':') || starts(text, len, at, '=') || starts(text, len, at, '}') ||
@@ -25,19 +33,31 @@ static size_t femu_gson_word_end(const uint8_t *text, size_t len, size_t at) {
   return end;
 }
 static size_t femu_gson_comment_end(const uint8_t *text, size_t len, size_t at) {
+  requires_text(text, len);
   size_t end = between(at, len);
   __CPROVER_assume(end == len || (end + 1U < len && text[end] == '*' && text[end + 1U] == '/'));
   return end;
 }
 static size_t femu_gson_line_end(const uint8_t *text, size_t len, size_t at) {
+  requires_text(text, len);
   size_t end = between(at, len);
   __CPROVER_assume(at == len || end > at); /* The first character, # or /, is no line break. */
   return end;
 }
-static size_t femu_gson_line_start(const uint8_t *text, size_t from, size_t to) { (void)text; return between(from, to); }
-static size_t femu_gson_newlines(const uint8_t *text, size_t from, size_t to) { (void)text; return between(0U, to - from); }
-static size_t femu_gson_units(const uint8_t *text, size_t from, size_t to) { (void)text; return between(0U, 2U * (to - from)); }
+static size_t femu_gson_line_start(const uint8_t *text, size_t from, size_t to) { requires_text(text, to); return between(from, to); }
+static size_t femu_gson_newlines(const uint8_t *text, size_t from, size_t to) { requires_text(text, to); assert(from <= to); return between(0U, to - from); }
+static size_t femu_gson_units(const uint8_t *text, size_t from, size_t to) {
+  requires_text(text, to);
+  assert(from <= to);
+  size_t units = between(0U, 2U * (to - from));
+  bool ascii = true;
+  for (size_t i = from; i < to; i++) ascii = ascii && text[i] < 128U;
+  __CPROVER_assume(!ascii || units == to - from);
+  return units;
+}
 static size_t femu_gson_width(const uint8_t *text, size_t len, size_t at) {
+  requires_text(text, len);
+  assert(at < len);
   size_t width = between(1U, len - at < 4U ? len - at : 4U);
   __CPROVER_assume(text[at] >= 128U || width == 1U);
   return width;
@@ -54,12 +74,12 @@ static size_t femu_gson_encode(uint32_t code, uint8_t *bytes) {
   return code < 0x80U ? 1U : code < 0x800U ? 2U : code < 0x10000U ? 3U : 4U;
 }
 static uint32_t femu_gson_keyword(const uint8_t *word, size_t len) {
-  (void)word;
+  requires_text(word, len);
   uint32_t keyword = (uint32_t)between(0U, 3U);
   __CPROVER_assume(keyword == 0U || len == (keyword == 2U ? 5U : 4U));
   return keyword;
 }
-static bool femu_gson_number(const uint8_t *word, size_t len) { (void)word; return len != 0U && nondet_bool(); }
+static bool femu_gson_number(const uint8_t *word, size_t len) { requires_text(word, len); return len != 0U && nondet_bool(); }
 
 /* What the buffers hold decides nothing but the test for a null document, so a copy into them is only checked for room.
  * `decoded`, of 4 bytes, is judged by the reader and is really copied. */
@@ -130,7 +150,7 @@ static bool frames_hold(const gson_reader_t *r) {
 
 /* A separator, or the opening, has been paid for with one character. A value may then be `null` without taking one. */
 static bool reader_holds(const gson_reader_t *r) {
-  if (r->pos > r->in.len || r->origin > r->pos || r->guard_end > r->pos || r->names_len > r->pos) return false;
+  if (r->pos > r->in.len || r->origin > r->pos || r->guard_end > r->pos || (r->guard_end != 0U && r->guard_end <= r->origin) || r->names_len > r->pos) return false;
   if (r->depth < 1U || r->depth > openings(r->pos) + 1U) return false;
   bool fresh = r->depth > 1U && !frames[r->depth - 1U].started;
   if (r->out_len > FEMU_GSON_GROWTH * r->pos + 4U) return false;
@@ -209,4 +229,28 @@ void proof_gson_path(void) {
   femu_arena_t arena;
   if (!gson_path(&r, &arena)) return;
   assert(r.result.path.len >= 1U && r.result.path.ptr[0] == '$');
+}
+
+/* One character of a string, with the first half of a surrogate pair before it or not. That half took six bytes and gave
+ * none, so the pair has its room. With 12 bytes the text holds both halves. */
+static bool string_holds(const gson_reader_t *r, uint32_t high) {
+  size_t owed = high != 0U ? 6U : 0U;
+  return (high == 0U || (high >= 0xD800U && high <= 0xDBFFU)) && r->pos <= r->in.len && owed <= r->pos &&
+         r->names_len <= r->pos - owed && r->out_len <= FEMU_GSON_GROWTH * (r->pos - owed) + 2U;
+}
+
+void proof_gson_character(void) {
+  gson_reader_t r = any_text();
+  r.pos = between(0U, r.in.len);
+  r.names_len = between(0U, r.in.len);
+  r.out_len = between(0U, r.out_cap);
+  uint32_t high = (uint32_t)nondet_size();
+  __CPROVER_assume(r.pos < r.in.len && string_holds(&r, high));
+  size_t pos = r.pos;
+  if (gson_character(&r, &high, nondet_bool())) {
+    assert(!r.failed && r.pos > pos && string_holds(&r, high));
+    return;
+  }
+  assert(r.failed && r.result.kind == FEMU_GSON_MALFORMED && r.result.column >= 1U);
+  assert(r.result.quoted.len == 0U || (r.result.quoted.ptr >= text && r.result.quoted.ptr + r.result.quoted.len <= text + r.in.len));
 }

@@ -21,38 +21,87 @@ ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = "scripts/verify-pal.sh"
 EXCEPTIONS = "verification/unproved-c.tsv"
 LEGACY = "verification/unproved-c-legacy.txt"
-SKIPPED = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|^[ \t]*#(?:\\\n|[^\n])*', re.S | re.M)
+COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
+DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re.M)
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
 
 
-def functions(source):
-    """The names of the functions that a C file defines, in order."""
-    text = SKIPPED.sub(" ", source)
-    braces = parens = 0
-    name, candidate, found, assigned = None, None, [], False
-    for token in re.finditer(r"[A-Za-z_]\w*|[{}();=]", text):
+def branch(text, chosen):
+    """The text without directives, with one branch of every conditional (the last one when there are fewer): braces match."""
+    kept, open_conditionals, position = [], [], 0
+    directives = [m for m in re.finditer(r"^[ \t]*#(?:\\\n|[^\n])*", text, re.M)]
+    branches = {}  # start of a branch -> whether it is kept
+    stack = []
+    for m in directives:
+        word = DIRECTIVE.match(m[0])
+        word = word[1] if word else ""
+        if word in ("if", "ifdef", "ifndef"):
+            stack.append([m.start()])
+        elif word in ("elif", "else") and stack:
+            stack[-1].append(m.start())
+        elif word == "endif" and stack:
+            starts = stack.pop()
+            for start in starts:
+                branches[start] = start == starts[min(chosen, len(starts) - 1)]
+    for m in directives:
+        if all(open_conditionals):
+            kept.append(text[position:m.start()])
+        position = m.end()
+        word = DIRECTIVE.match(m[0])
+        word = word[1] if word else ""
+        if word in ("if", "ifdef", "ifndef"):
+            open_conditionals.append(branches.get(m.start(), True))
+        elif word in ("elif", "else") and open_conditionals:
+            open_conditionals[-1] = branches.get(m.start(), True)
+        elif word == "endif" and open_conditionals:
+            open_conditionals.pop()
+    kept.append(text[position:])
+    return "\n".join(kept)
+
+
+def functions(source, path="the source"):
+    """The names of the functions that a C file defines, in order, in either branch of its conditionals."""
+    text = re.sub(COMMENTS, " ", source, flags=re.S)
+    found = []
+    for chosen in range(1 + len(re.findall(r"^[ \t]*#[ \t]*(?:elif|else)\b", text, re.M))):
+        found += [name for name in definitions(branch(text, chosen), path) if name not in found]
+    return found
+
+
+def definitions(text, path):
+    braces = parens = groups = 0  # groups: the parentheses opened so far at the top of this definition
+    name, candidate, found, assigned, previous = None, None, [], False, ""
+    for token in re.finditer(r"[A-Za-z_]\w*|[{}();=*]", text):
         word = token[0]
         if word == "{":
             if braces == 0 and parens == 0 and name and not assigned:
                 found.append(name)
             braces += 1
         elif word == "}":
-            braces = max(0, braces - 1)
+            braces -= 1
+            if braces < 0:
+                sys.exit(f"check-proved-c: the braces of {path} do not match")
         if braces or word in "{};":
             if not braces:
-                name = candidate = None
-                assigned = False
-            continue
-        if word == "(":
-            if parens == 0 and name is None and candidate not in NOT_A_NAME:
+                name, candidate, groups, assigned = None, None, 0, False
+        elif word == "(":
+            if name is None and candidate not in NOT_A_NAME and (parens == 0 or (parens == 1 and candidate)):
                 name = candidate
+            groups += parens == 0
             parens += 1
         elif word == ")":
             parens -= 1
+            candidate = None if parens else candidate
+        elif word == "*" and previous == "(" and parens == 1 and groups == 1:
+            name = candidate = None  # `int (*name(int))(void)`: the name is inside
         elif word == "=":
             assigned = assigned or parens == 0
-        elif parens == 0:
+        elif word != "*" and (parens == 0 or name is None):
             candidate = word
+        previous = word
+    if braces:
+        sys.exit(f"check-proved-c: the braces of {path} do not match")
     return found
 
 
@@ -60,25 +109,42 @@ def defined():
     files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "native", "tools"], cwd=ROOT, text=True)
     return {(path, name) for path in files.splitlines()
             if path.endswith((".c", ".h", ".inc")) and "/generated/" not in path and (ROOT / path).is_file()
-            for name in functions((ROOT / path).read_text(errors="replace"))}
+            for name in functions((ROOT / path).read_text(errors="replace"), path)}
+
+
+def included(path):
+    """The names of the headers that a file includes, directly or not."""
+    by_name = {}
+    for header in subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "*.h"], cwd=ROOT, text=True).split():
+        by_name.setdefault(Path(header).name, []).append(header)
+    seen, waiting = set(), [path]
+    while waiting:
+        file = ROOT / waiting.pop()
+        for name in INCLUDE.findall(file.read_text(errors="replace")) if file.is_file() else ():
+            for header in by_name.get(name, ()):
+                if header not in seen:
+                    seen.add(header)
+                    waiting.append(header)
+    return seen
 
 
 def proved(all_functions):
     """What the registry names. A kernel registered with a .c file may lie in a header that the file includes."""
-    registered = set()
-    text = (ROOT / REGISTRY).read_text().replace("\\\n", " ")
+    found, headers = set(), {}
+    text = re.sub(r"(?m)(^|[ \t])#.*$", "", (ROOT / REGISTRY).read_text().replace("\\\n", " "))
     for path, names in re.findall(r'^verify_kernel "[^"]*" "([^"]+)"([^\n]*)', text, re.M):
-        if path.startswith(("native/", "tools/")):
-            registered |= {(path, name) for name in names.split()}
-    headers = {}
-    for path, name in all_functions:
-        if path.endswith(".h"):
-            headers.setdefault(name, []).append((path, name))
-    found = registered & all_functions
-    for path, name in registered - all_functions:
-        if listed("registered for PAL but not found", [] if len(headers.get(name, [])) == 1 else [(path, name)]):
-            sys.exit(1)
-        found |= set(headers[name])
+        if not path.startswith(("native/", "tools/")):
+            continue
+        for name in names.split():
+            if (path, name) in all_functions:
+                found.add((path, name))
+                continue
+            if path not in headers:
+                headers[path] = included(path)
+            places = {(header, name) for header in headers[path]} & all_functions
+            if not places:
+                sys.exit(f"check-proved-c: registered for PAL but not found: {path}: {name}")
+            found |= places
     return found
 
 
@@ -87,11 +153,20 @@ def read_legacy(text):
 
 
 def legacy_before():
-    """The list where this branch left main, or None when there is none."""
-    base = subprocess.run(["git", "merge-base", "HEAD", "main"], cwd=ROOT, capture_output=True, text=True)
-    if base.returncode:
-        return None
-    shown = subprocess.run(["git", "show", f"{base.stdout.strip()}:{LEGACY}"], cwd=ROOT, capture_output=True, text=True)
+    """The list where this branch left main, or before the last commit on main itself. None when there was no list yet."""
+    def git(*command):
+        return subprocess.run(["git", *command], cwd=ROOT, capture_output=True, text=True)
+
+    for main in ("main", "origin/main"):
+        base = git("merge-base", "HEAD", main)
+        if base.returncode == 0:
+            break
+    else:
+        sys.exit("check-proved-c: neither main nor origin/main is here, so nothing shows whether the legacy list grew. Fetch it.")
+    commit = base.stdout.strip()
+    if commit == git("rev-parse", "HEAD").stdout.strip():
+        commit += "^"
+    shown = git("show", f"{commit}:{LEGACY}")
     return None if shown.returncode else read_legacy(shown.stdout)
 
 

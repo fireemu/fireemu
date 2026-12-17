@@ -170,48 +170,56 @@ static inline bool gson_unicode(gson_reader_t *r, uint32_t *unit) {
   return true;
 }
 
-/* A string after its opening quote. `high` holds the first half of a surrogate pair until the second one follows. */
+/* An escape, with `pos` after its backslash: its character in `decoded`, and its UTF-16 unit when it was written as one. */
+static inline bool gson_escape(gson_reader_t *r, uint8_t decoded[4], size_t *width, uint32_t *unit) {
+  if (r->pos >= r->in.len) return gson_malformed(r, "Unterminated escape sequence", 0U);
+  uint8_t c = r->in.ptr[r->pos];
+  decoded[0] = femu_gson_unescape(c);
+  *width = 1U;
+  if (c != 'u' && decoded[0] == 0U) return gson_malformed(r, "Invalid escape sequence", 1U);
+  r->pos++;
+  if (c != 'u') return true;
+  if (!gson_unicode(r, unit)) return false;
+  *width = femu_gson_encode(*unit, decoded);
+  return true;
+}
+
+/* One character of a string. `high` holds the first half of a surrogate pair until the second one follows. */
+static inline bool gson_character(gson_reader_t *r, uint32_t *high, bool name) {
+  uint8_t c = r->in.ptr[r->pos];
+  size_t width = femu_gson_width(r->in.ptr, r->in.len, r->pos);
+  uint8_t decoded[4] = {c};
+  uint32_t unit = 0U;
+  if (c != '\\') {
+    if (c < 32U && c != '\t' && c != '\n' && c != '\r') r->refused = true;
+    memcpy(decoded, r->in.ptr + r->pos, width);
+    r->pos += width;
+  } else {
+    r->pos++;
+    if (!gson_escape(r, decoded, &width, &unit)) return false;
+  }
+  bool second = unit >= 0xDC00U && unit <= 0xDFFFU;
+  if (second && *high != 0U) {
+        width = femu_gson_encode(0x10000U + ((*high - 0xD800U) << 10U) + (unit - 0xDC00U), decoded);
+  } else if (second || *high != 0U) {
+    r->refused = true; /* one half alone */
+  }
+  *high = unit >= 0xD800U && unit <= 0xDBFFU ? unit : 0U;
+  if (*high == 0U) gson_put_char(r, decoded, width, name);
+  return true;
+}
+
+/* A string after its opening quote. */
 static inline bool gson_quoted(gson_reader_t *r, uint8_t quote, bool name) {
   uint32_t high = 0U;
   gson_put_text(r, "\"");
-  while (r->pos < r->in.len) {
-    uint8_t c = r->in.ptr[r->pos];
-    size_t width = femu_gson_width(r->in.ptr, r->in.len, r->pos);
-    uint8_t decoded[4] = {c};
-    uint32_t unit = 0U;
-    if (c == quote) {
-      r->pos++;
-      if (high != 0U) r->refused = true;
-      gson_put_text(r, "\"");
-      return true;
-    }
-    if (c != '\\') {
-      if (c < 32U && c != '\t' && c != '\n' && c != '\r') r->refused = true;
-      memcpy(decoded, r->in.ptr + r->pos, width);
-      r->pos += width;
-    } else {
-      if (++r->pos >= r->in.len) return gson_malformed(r, "Unterminated escape sequence", 0U);
-      c = r->in.ptr[r->pos];
-      decoded[0] = femu_gson_unescape(c);
-      if (c != 'u' && decoded[0] == 0U) return gson_malformed(r, "Invalid escape sequence", 1U);
-      r->pos++;
-      width = 1U;
-      if (c == 'u') {
-        if (!gson_unicode(r, &unit)) return false;
-        width = femu_gson_encode(unit, decoded);
-      }
-    }
-    if (unit >= 0xDC00U && unit <= 0xDFFFU && high != 0U) {
-      width = femu_gson_encode(0x10000U + ((high - 0xD800U) << 10U) + (unit - 0xDC00U), decoded);
-      high = 0U;
-    } else if (high != 0U || (unit >= 0xDC00U && unit <= 0xDFFFU)) {
-      r->refused = true;
-      high = 0U;
-    }
-    if (unit >= 0xD800U && unit <= 0xDBFFU) high = unit;
-    else gson_put_char(r, decoded, width, name);
-  }
-  return gson_malformed(r, "Unterminated string", 0U);
+  while (r->pos < r->in.len && r->in.ptr[r->pos] != quote)
+    if (!gson_character(r, &high, name)) return false;
+  if (r->pos == r->in.len) return gson_malformed(r, "Unterminated string", 0U);
+  r->pos++;
+  if (high != 0U) r->refused = true;
+  gson_put_text(r, "\"");
+  return true;
 }
 
 static inline femu_slice_t gson_word(gson_reader_t *r) {

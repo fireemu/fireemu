@@ -5401,15 +5401,14 @@ static int listen_service(femu_server_t *srv, const char *service, const char *h
 int femu_server_listen_upward(femu_server_t *srv, const char *emulator, const char *host, uint16_t port, uint16_t *avoid,
                               size_t avoid_count, uint16_t *bound) {
   /* The reference takes a port that another service is configured on, and that service then fails to start. */
-  for (uint16_t candidate = port;; candidate = femu_next_unconfigured_port(avoid, avoid_count, (uint16_t)(candidate + 1U))) {
-    int fd = femu_tcp_listen_host(host, candidate, bound);
-    if (fd >= 0) {
-      if (candidate != port)
-        fprintf(stderr, "warning: %s unable to start on port %u, starting on %u instead\n", emulator, (unsigned)port,
-                (unsigned)candidate);
-      return fd;
-    }
-    if (candidate == UINT16_MAX) break;
+  for (uint32_t candidate = port; candidate <= UINT16_MAX;
+       candidate = femu_next_unconfigured_port(avoid, avoid_count, candidate + 1U)) {
+    int fd = femu_tcp_listen_host(host, (uint16_t)candidate, bound);
+    if (fd < 0) continue;
+    if (candidate != port)
+      fprintf(stderr, "warning: %s unable to start on port %u, starting on %u instead\n", emulator, (unsigned)port,
+              (unsigned)candidate);
+    return fd;
   }
   femu_server_report_bind(srv, host, UINT16_MAX, NULL, errno);
   return -1;
@@ -5612,6 +5611,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
                                        bool (*restore)(femu_server_t *, void *), void *context) {
   if (srv == NULL || cfg == NULL) return false;
+  memset(srv, 0, sizeof(*srv));
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
@@ -5630,7 +5630,6 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     (void)sigaction(SIGQUIT, &sa_term, NULL);
   }
 #endif
-  memset(srv, 0, sizeof(*srv));
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
   srv->control_listen_fd = -1;

@@ -985,14 +985,15 @@ OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-
 .PHONY: check-proved-c
 # New C needs a PAL contract, or a reason in verification/unproved-c.tsv.
 check-proved-c:
-	python3 -B scripts/test-check-proved-c.py 2>/dev/null
+	python3 -B scripts/test-check-proved-c.py -q
 	python3 -B scripts/check-proved-c.py
 
 .PHONY: verify-own-grammars
 verify-own-grammars:
-	$(OWN_CBMC) verification/cbmc/verify_gson_reader.c --function proof_gson_begin --unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
+	$(OWN_CBMC) -DGSON_BYTES=6 verification/cbmc/verify_gson_reader.c --function proof_gson_begin --unwind 9 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
 	$(OWN_CBMC) verification/cbmc/verify_gson_reader.c --function proof_gson_step --unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
 	$(OWN_CBMC) verification/cbmc/verify_gson_reader.c --function proof_gson_finish --unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
+	$(OWN_CBMC) -DGSON_BYTES=12 verification/cbmc/verify_gson_reader.c --function proof_gson_character --unwind 14 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
 	$(OWN_CBMC) verification/cbmc/verify_gson_reader.c --function proof_gson_path --unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
 	$(OWN_CBMC) verification/cbmc/verify_own_rtdb.c --function proof_own_rtdb --unwind 4 --unwindset strlen.0:10,__builtin___vsnprintf_chk.1:201 --slice-formula
 	$(OWN_CBMC) verification/cbmc/own_event.c --unwind 5 --unwindset __builtin___strcpy_chk.0:32 --drop-unused-functions --object-bits 12 --slice-formula

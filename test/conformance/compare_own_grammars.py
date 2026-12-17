@@ -90,6 +90,11 @@ def unsafe(text):
 
 
 def compare_auth(native):
+    # A control character in what a refusal quotes: the message is neither cut nor passed on.
+    controls = ['{"a":"\\u12' + chr(code) + '4"}' for code in (0, 1, 27, 127, 133)]
+    for text, answer in zip(controls, run([native, "auth"], controls)):
+        if answer != {"message": REFUSED}:
+            raise ValueError(f"{text!r} is answered with {answer}")
     texts = list(dict.fromkeys([*cases("auth"), *lenient_texts(30000)]))
     objects = own = failures = 0
     for text, c, gson_answer in zip(texts, run([native, "auth"], texts), run(gson(), texts)):

@@ -26,6 +26,9 @@ VALUES = {
     "Overflow": '{"ratio":[-1e309,1e309,{"x":1e309}]}',
     "Expansion": '{"x":"' + r'\b' * 496 + '"}',
 }
+# Gson's lenient spellings, which the management API keeps as they were sent (recorded 2026-12-17). The reference rewrites
+# them, so only the C side is asked: an export of them must come back unchanged.
+LENIENT = {"Quotes": "{'theme':night;size=>1.2.3}", "Comment": "/*c*/{theme:[1,]}//", "Guard": ")]}'\n{\"n\":NaN}"}
 INVALID = {"TooDeep", "Over", "EmptyName", "Reserved", "Malformed", "Trailing", "Array", "Null", "Object"}
 
 
@@ -38,7 +41,7 @@ def observe(root, engine, case):
     name = case["Attributes"]
     row = ACCOUNT.copy()
     if name != "Missing":
-        row["customAttributes"] = VALUES[name]
+        row["customAttributes"] = {**VALUES, **LENIENT}[name]
     rows = [row]
     if case["Position"] != "Only":
         rows.insert(0 if case["Position"] == "Last" else 1, {"localId": "other"})
@@ -94,10 +97,15 @@ def main():
                 native = str(error)[:180]
             if rust != native:
                 differences.append((case, rust, native))
+        for n, (name, text) in enumerate(LENIENT.items()):
+            case = {"Profile": "Strict", "Position": "Only", "Attributes": name}
+            original, saved, restored = observe(Path(tmp) / f"lenient-{n}", (args.native.resolve(), False), case)
+            assert original == restored and original["customAttributes"] == text, (name, original, restored)
+            assert saved["users"][0]["customAttributes"] == text, (name, saved)
     for item in differences:
         print(item)
     assert not differences, f"{len(differences)} of {len(cases)} Auth file attribute cases differ"
-    print(f"{len(cases)} account attribute file cases match")
+    print(f"{len(cases)} account attribute file cases match, and {len(LENIENT)} lenient texts come back")
 
 
 if __name__ == "__main__":

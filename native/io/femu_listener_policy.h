@@ -34,18 +34,18 @@ static inline size_t femu_control_port_match(_array const uint16_t *ports, size_
   return count;
 }
 
-/* The first port at or above `from` that no service is configured on, or the last port when all of them are. */
-static inline uint16_t femu_next_unconfigured_port(_array const uint16_t *ports, size_t count, uint16_t from)
-  _requires(count <= ports._length)
-  _ensures(return >= from)
-  _ensures(return < 65535 ==> _forall(size_t k, k < count ==> ports[k] != return))
+/* The first port at or above `from` that no service is configured on, or 65536 when all of them are. */
+static inline uint32_t femu_next_unconfigured_port(_array const uint16_t *ports, size_t count, uint32_t from)
+  _requires(count <= ports._length && from <= 65536)
+  _ensures(return >= from && return <= 65536)
+  _ensures(return < 65536 ==> _forall(size_t k, k < count ==> ports[k] != return))
 {
-  uint16_t port = from;
-  while (port < 65535U)
-    _invariant(port >= from && count <= ports._length)
-    _decreases(65535 - port)
+  uint32_t port = from;
+  while (port < 65536U)
+    _invariant(port >= from && port <= 65536 && count <= ports._length)
+    _decreases(65536 - port)
   {
-    size_t match = femu_control_port_match(ports, count, port);
+    size_t match = femu_control_port_match(ports, count, (uint16_t)port);
     if (match == count) return port;
     port = port + 1U;
   }
