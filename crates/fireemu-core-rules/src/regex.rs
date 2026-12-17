@@ -333,8 +333,8 @@ impl NamedClass {
             Self::Digit => c.is_numeric() && c.is_ascii_digit(),
             Self::Alnum => c.is_alphanumeric(),
             Self::Space => c.is_whitespace(),
-            Self::Upper => c.is_uppercase(),
-            Self::Lower => c.is_lowercase(),
+            Self::Upper => c.is_uppercase() && !is_other_uppercase(c),
+            Self::Lower => c.is_lowercase() && !is_other_lowercase(c),
             Self::Punct => c.is_ascii_punctuation(),
             Self::HexDigit => c.is_ascii_hexdigit(),
             Self::Word => c.is_alphanumeric() || c == '_',
@@ -346,6 +346,55 @@ impl NamedClass {
             Self::Blank => c == ' ' || c == '\t',
         }
     }
+}
+
+/// Unicode 17.0 `Other_Uppercase`: characters where `char::is_uppercase()` is true
+/// (derived `Uppercase` property) but General Category is not `Lu` (e.g. Roman numerals `Ⅰ`).
+fn is_other_uppercase(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2160}'..='\u{216F}'
+            | '\u{24B6}'..='\u{24CF}'
+            | '\u{1F130}'..='\u{1F149}'
+            | '\u{1F150}'..='\u{1F169}'
+            | '\u{1F170}'..='\u{1F189}'
+    )
+}
+
+/// Unicode 17.0 `Other_Lowercase`: characters where `char::is_lowercase()` is true
+/// (derived `Lowercase` property) but General Category is not `Ll` (e.g. Roman numerals `ⅰ`).
+fn is_other_lowercase(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AA}'
+            | '\u{00BA}'
+            | '\u{02B0}'..='\u{02B8}'
+            | '\u{02C0}'..='\u{02C1}'
+            | '\u{02E0}'..='\u{02E4}'
+            | '\u{0345}'
+            | '\u{037A}'
+            | '\u{10FC}'
+            | '\u{1D2C}'..='\u{1D6A}'
+            | '\u{1D78}'
+            | '\u{1D9B}'..='\u{1DBF}'
+            | '\u{2071}'
+            | '\u{207F}'
+            | '\u{2090}'..='\u{209C}'
+            | '\u{2170}'..='\u{217F}'
+            | '\u{24D0}'..='\u{24E9}'
+            | '\u{2C7C}'..='\u{2C7D}'
+            | '\u{A69C}'..='\u{A69D}'
+            | '\u{A770}'
+            | '\u{A7F1}'..='\u{A7F4}'
+            | '\u{A7F8}'..='\u{A7F9}'
+            | '\u{AB5C}'..='\u{AB5F}'
+            | '\u{AB69}'
+            | '\u{10780}'
+            | '\u{10783}'..='\u{10785}'
+            | '\u{10787}'..='\u{107B0}'
+            | '\u{107B2}'..='\u{107BA}'
+            | '\u{1E030}'..='\u{1E06D}'
+    )
 }
 
 /// A zero-width assertion written as an escape (RE2's, as the official emulator reads them,
@@ -1659,25 +1708,29 @@ fn class_matches(negated: bool, items: &[ClassItem], c: char, flags: Flags) -> b
         ClassItem::Digit(yes) => c.is_ascii_digit() == *yes,
         ClassItem::Word(yes) => AsciiClass::Word.contains_folded(c, flags.case_insensitive) == *yes,
         ClassItem::Space(yes) => matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C') == *yes,
-        // Keep the existing range / Unicode-property semantics separate. In
-        // particular, neither path is restricted to ASCII by the POSIX repair.
-        ClassItem::Range(lo, hi) => legacy_class_fold_hit(|c| (*lo..=*hi).contains(&c), c, flags),
+        // Expand ranges and Unicode properties across Unicode simple case-folding
+        // equivalence classes (CaseFolding.txt C/S) before applying negation.
+        ClassItem::Range(lo, hi) => {
+            if flags.case_insensitive {
+                crate::case_fold::orbit_any(c, |f| (*lo..=*hi).contains(&f))
+            } else {
+                (*lo..=*hi).contains(&c)
+            }
+        }
         ClassItem::Named(class, yes) => {
-            legacy_class_fold_hit(|c| class.contains(c) == *yes, c, flags)
+            let matched = if flags.case_insensitive {
+                crate::case_fold::orbit_any(c, |f| class.contains(f))
+            } else {
+                class.contains(c)
+            };
+            matched == *yes
         }
     });
     found != negated
 }
 
-fn legacy_class_fold_hit(hit: impl Fn(char) -> bool, c: char, flags: Flags) -> bool {
-    hit(c) || (flags.case_insensitive && (c.to_lowercase().any(&hit) || c.to_uppercase().any(hit)))
-}
-
 fn chars_equal(a: char, b: char, flags: Flags) -> bool {
-    a == b
-        || (flags.case_insensitive
-            && a.to_lowercase().eq(b.to_lowercase())
-            && a.to_lowercase().count() == b.to_lowercase().count())
+    a == b || (flags.case_insensitive && crate::case_fold::same_orbit(a, b))
 }
 
 /// `element` as a scalar, or `None` for a lone surrogate unit.

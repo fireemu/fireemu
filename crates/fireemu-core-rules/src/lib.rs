@@ -13,4 +13,5 @@ pub mod regex;
 pub mod runtime;
 pub mod value;
 
+mod case_fold;
 mod scope;

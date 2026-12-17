@@ -854,3 +854,116 @@ fn compiled_patterns_compare_their_flags_and_groups() {
     assert!(!format!("{:?}", compile("a.[b](?-i:c)")).contains("Flagged"));
     assert!(format!("{:?}", compile("(?i)a")).contains("Flagged"));
 }
+
+#[test]
+fn case_insensitive_uses_unicode_simple_case_folding_orbits() {
+    // Issue regression: S / s / long s (U+017F) equivalence class.
+    assert!(full("(?i)s", "\u{017f}"));
+    assert!(full("(?i)S", "\u{017f}"));
+    assert!(full("(?i)\u{017f}", "s"));
+    assert!(full("(?i)\u{017f}", "S"));
+    assert!(!full("(?i)[^s]", "\u{017f}"));
+    assert!(!full("(?i)[^S]", "\u{017f}"));
+    assert!(!full("(?i)[^\u{017f}]", "s"));
+    assert!(full("(?i)[a-z]", "\u{017f}"));
+    assert!(!full("(?i)[^a-z]", "\u{017f}"));
+
+    // K / k / Kelvin sign (U+212A) equivalence class.
+    assert!(full("(?i)k", "\u{212a}"));
+    assert!(full("(?i)\u{212a}", "k"));
+    assert!(full("(?i)\u{212a}", "K"));
+    assert!(!full("(?i)[^k]", "\u{212a}"));
+    assert!(full("(?i)[a-z]", "\u{212a}"));
+    assert!(!full("(?i)[^a-z]", "\u{212a}"));
+
+    // Alternating pair run (Latin Extended-A: Ā U+0100 / ā U+0101, distinct from Ă U+0102).
+    assert!(full("(?i)\u{0100}", "\u{0101}"));
+    assert!(full("(?i)\u{0101}", "\u{0100}"));
+    assert!(!full("(?i)\u{0100}", "\u{0102}"));
+    assert!(!full("(?i)\u{0101}", "\u{0102}"));
+
+    // Greek sigma 3-way orbit: Σ / σ / ς.
+    assert!(full("(?i)\u{03c2}", "\u{03a3}"));
+    assert!(full("(?i)\u{03c2}", "\u{03c3}"));
+    assert!(full("(?i)[\u{03c2}]", "\u{03a3}"));
+    assert!(!full("(?i)[^\u{03c2}]", "\u{03a3}"));
+
+    // Full folding (status F: ß -> "SS") is NOT part of RE2 simple case folding.
+    assert!(!full("(?i)[S]", "\u{00df}"));
+    assert!(!full("(?i)[s]", "\u{00df}"));
+    assert!(full("(?i)[^s]", "\u{00df}"));
+    assert!(full("(?i)\u{00df}", "\u{1e9e}"));
+    assert!(!full("(?i)[^\u{00df}]", "\u{1e9e}"));
+
+    // Negated Unicode named classes fold the positive set before negating, matching RE2.
+    assert!(full(r"(?i)\p{Lu}", "a"));
+    assert!(!full(r"(?i)\P{Lu}", "a"));
+    assert!(!full(r"(?i)\P{Lu}", "A"));
+    assert!(full(r"(?i)\p{Lu}", "\u{017f}"));
+    assert!(!full(r"(?i)\P{Lu}", "\u{017f}"));
+    assert!(full(r"(?i)\p{Ll}", "A"));
+    assert!(!full(r"(?i)\P{Ll}", "A"));
+    assert!(!full(r"(?i)\P{Ll}", "a"));
+
+    // General Category Lu/Ll excludes Other_Uppercase/Other_Lowercase (e.g. Roman numerals Ⅰ/ⅰ, category Nl).
+    assert!(!full(r"(?i)\p{Lu}", "\u{2160}"));
+    assert!(full(r"(?i)\P{Lu}", "\u{2160}"));
+    assert!(!full(r"(?i)\p{Lu}", "\u{2170}"));
+    assert!(full(r"(?i)\P{Lu}", "\u{2170}"));
+    assert!(!full(r"(?i)\p{Ll}", "\u{2160}"));
+    assert!(full(r"(?i)\P{Ll}", "\u{2160}"));
+    assert!(!full(r"(?i)\p{Ll}", "\u{2170}"));
+    assert!(full(r"(?i)\P{Ll}", "\u{2170}"));
+}
+
+#[test]
+fn case_folding_pict_matrix_matches_re2() {
+    // Derived from .coverage-ledger/fix+2026-12-17-issues/regex-case-folding.out.tsv (37 rows).
+    let cases: &[(&str, &str, bool)] = &[
+        // Required seeds + pairwise matrix rows:
+        ("(?i)s", "\u{017f}", true), // Literal, CI, AsciiCrossing3, OtherInOrbit
+        ("(?i)[^s]", "\u{017f}", false), // NegatedClass, CI, AsciiCrossing3, OtherInOrbit
+        ("(?i)[r-t]", "\u{017f}", true), // Range, CI, AsciiCrossing3, OtherInOrbit
+        ("(?i)[S-T]", "\u{00df}", false), // Range, CI, FullFoldTrap, OutsideOrbit
+        ("(?i)\u{00df}", "\u{1e9e}", true), // Literal, CI, FullFoldTrap, OtherInOrbit
+        (r"(?i)\p{Lu}", "\u{017f}", true), // NamedPos, CI, AsciiCrossing3, OtherInOrbit
+        (r"(?i)\P{Lu}", "\u{017f}", false), // NamedNeg, CI, AsciiCrossing3, OtherInOrbit
+        (r"(?i)\P{Lu}", "a", false), // NamedNeg, CI, AsciiPair, OtherInOrbit
+        ("(?i)[\u{03c1}-\u{03c2}]", "\u{03a3}", true), // Range, CI, NonAscii3, OtherInOrbit
+        ("s", "\u{017f}", false),    // Literal, CS, AsciiCrossing3, OtherInOrbit
+        ("[[:digit:]]", "1", true),  // PosixPos, CS, Singleton, SameChar
+        (r"\p{Ll}", "\u{00df}", true), // NamedPos, CS, FullFoldTrap, SameChar
+        ("[[:upper:]]", "\u{00df}", false), // PosixPos, CS, FullFoldTrap, OutsideOrbit
+        ("(?i)[[:alpha:]]", "\u{03c2}", false), // PosixPos, CI, NonAscii3, SameChar
+        ("[[:^alpha:]]", "\u{03c2}", true), // PosixNeg, CS, NonAscii3, OutsideOrbit
+        ("[0-2]", "9", false),       // Range, CS, Singleton, OutsideOrbit
+        ("(?i)[[:^lower:]]", "\u{1e9e}", true), // PosixNeg, CI, FullFoldTrap, OtherInOrbit
+        ("(?i)1", "2", false),       // Literal, CI, Singleton, OutsideOrbit
+        (r"\P{Ll}", "\u{03c2}", false), // NamedNeg, CS, NonAscii3, SameChar
+        ("a", "a", true),            // Literal, CS, AsciiPair, SameChar
+        (r"\P{Nd}", "a", true),      // NamedNeg, CS, Singleton, OutsideOrbit
+        ("(?i)[[:^lower:]]", "a", false), // PosixNeg, CI, AsciiPair, SameChar
+        ("[[:^digit:]]", "1", false), // PosixNeg, CS, Singleton, SameChar
+        (r"(?i)\p{Nd}", "a", false), // NamedPos, CI, Singleton, OutsideOrbit
+        ("[^\u{03c2}]", "x", true),  // NegatedClass, CS, NonAscii3, OutsideOrbit
+        ("[a-c]", "z", false),       // Range, CS, AsciiPair, OutsideOrbit
+        ("(?i)[^\u{00df}]", "\u{00df}", false), // NegatedClass, CI, FullFoldTrap, SameChar
+        ("(?i)[[:^lower:]]", "1", true), // PosixNeg, CI, AsciiCrossing3, OutsideOrbit
+        ("\u{03c2}", "\u{03a3}", false), // Literal, CS, NonAscii3, OtherInOrbit
+        ("(?i)[^1]", "2", true),     // NegatedClass, CI, Singleton, OutsideOrbit
+        (r"\p{Lu}", "a", false),     // NamedPos, CS, AsciiPair, OtherInOrbit
+        ("[[:upper:]]", "a", false), // PosixPos, CS, AsciiPair, OtherInOrbit
+        ("(?i)[^a]", "a", false),    // NegatedClass, CI, AsciiPair, SameChar
+        ("[[:lower:]]", "s", true),  // PosixPos, CS, AsciiCrossing3, SameChar
+        (r"\p{Lu}", "\u{03c2}", false), // NamedPos, CS, NonAscii3, OtherInOrbit
+        ("[0-2]", "1", true),        // Range, CS, Singleton, SameChar
+        (r"(?i)\P{Lu}", "1", true),  // NamedNeg, CI, FullFoldTrap, OutsideOrbit
+    ];
+    for &(pattern, input, expected) in cases {
+        assert_eq!(
+            full(pattern, input),
+            expected,
+            "pattern={pattern:?} input={input:?}"
+        );
+    }
+}
