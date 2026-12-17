@@ -1045,11 +1045,7 @@ static char *read_appcheck_config(const char *path) {
 /* --- `up --config` --- */
 
 static void print_config_note(void *ctx, const char *text) {
-  if (!strncmp(text, "hosting: ", 9)) {
-    fputs("note: ", stderr);
-    femu_diagnostic_text(ctx);
-    fprintf(stderr, ": %s\n", text);
-  } else femu_diagnostic_line("note: %s: %s", (const char *)ctx, text);
+  femu_diagnostic_line("note: %s: %s", (const char *)ctx, text);
 }
 
 /* A rules file a configuration names (read from the working directory when relative); `NULL` after printing
@@ -1215,7 +1211,7 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   }
   size_t cap = (firebase ? FEMU_FIREBASE_JSON_MAX_BYTES : FEMU_CONFIG_MAX_BYTES) + 1;
   uint8_t *data = malloc(cap);
-  char err[512] = "out of memory";
+  char err[1400] = "out of memory";
   bool ok = false;
   if (data) {
     size_t n = femu_read_regular(data, cap, fp);
@@ -1318,6 +1314,7 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     return false;
   }
   o->has_firebase_json = true;
+  if (*o->firebase_json.hosting_reason) femu_hosting_print_note(o->firebase_json_path, o->firebase_json.hosting_reason);
   const femu_firebase_json_t *fb = &o->firebase_json;
   cfg->hosts = fb->hosts;
   cfg->http_port = femu_config_overlay_port(cfg->http_port, fb->has_http_port, fb->http_port);

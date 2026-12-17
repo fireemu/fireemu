@@ -369,7 +369,7 @@ static bool fbj_check_hosting_targets(fbj_ctx_t *c, femu_hosting_config_t *confi
     if (!target || target->kind != FEMU_JSON_STRING) continue;
     femu_slice_t key = target->u.str_val;
     const femu_json_val_t *matches = femu_json_object_get(targets, key);
-    char text[1024];
+    char text[256];
     femu_hosting_display(key, text, sizeof(text));
     if (!matches || matches->kind != FEMU_JSON_ARRAY)
       return fbj_fail(c, "Deploy target %s not configured for project %s. Configure with:\n\n  firebase target:apply hosting %s <site>",
@@ -865,7 +865,6 @@ static bool fbj_hosting(fbj_ctx_t *c, const femu_json_val_t *root, bool allow, f
       return fbj_fail(c, "%s", reason);
     }
     snprintf(out->hosting_reason, sizeof(out->hosting_reason), "%s", reason);
-    fbj_note(c, FEMU_HOSTING_NOTE, reason);
     return true;
   }
   memcpy(out->hosts.hosting, host, sizeof(host));
@@ -881,6 +880,10 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
                                    const char *base_dir, femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
                                    void *note_ctx, char *err, size_t err_cap) {
   memset(out, 0, sizeof(*out));
+  if (selected) {
+    femu_arena_destroy(&selected->arena);
+    *selected = (femu_hosting_config_t){.given = selected->given, .named = selected->named};
+  }
   fbj_ctx_t c = {out, base_dir, err, err_cap, note, note_ctx};
   if (text.len > FEMU_FIREBASE_JSON_MAX_BYTES) {
     return fbj_fail(&c, "%s: is larger than %u bytes", label, FEMU_FIREBASE_JSON_MAX_BYTES);
@@ -926,6 +929,7 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
   }
   if (ok && out->hosting) selected->arena = arena;
   else femu_arena_destroy(&arena);
+  if (!ok && selected) selected->sites = NULL;
   if (!ok) memset(out, 0, sizeof(*out));
   return ok;
 }

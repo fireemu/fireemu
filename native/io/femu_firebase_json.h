@@ -130,7 +130,9 @@ bool femu_firebase_json_check_keys(const femu_json_val_t *root, const char *labe
 bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
                                       femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
                                       char *err, size_t err_cap);
-/* A non-null selection must be zero-initialized except for given and named. Destroy its arena after use. */
+/* A selection starts as zero except for `given` and `named`, may be used again, and keeps an arena to destroy. `NULL`:
+ * Hosting is judged as without --only, and its sites are not kept. `out->hosting_reason` says why Hosting is left out:
+ * the caller prints it (femu_hosting_print_note). */
 bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *selected, femu_slice_t text, const char *label,
                                        const char *base_dir, femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
                                        void *note_ctx, char *err, size_t err_cap);

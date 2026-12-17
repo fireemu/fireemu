@@ -63,6 +63,14 @@ static void hosting_config(int root, const char *tmp) {
     CHECK(!femu_firebase_json_parse_selected(false, &selected, femu_slice_from_cstr(invalid[i]), path, tmp, fb, NULL, NULL, error, sizeof(error)));
     CHECK(strstr(error, "hosting regex"));
   }
+  /* A selection that is used again keeps nothing of the file before. */
+  CHECK(selected.invalid && !selected.sites);
+  CHECK(!femu_firebase_json_parse_selected(false, &selected, femu_slice_from_cstr("{\"hosting\":{\"public\":\".\"},\"emulators\":\"bad\"}"), path, tmp, fb, NULL, NULL, error, sizeof(error)));
+  CHECK(!selected.invalid && !selected.sites && !selected.arena.head);
+  for (int i = 0; i < 2; i++)
+    CHECK(femu_firebase_json_parse_selected(false, &selected, femu_slice_from_cstr("{\"hosting\":{\"public\":\".\"}}"), path, tmp, fb, NULL, NULL, error, sizeof(error)));
+  CHECK(selected.sites && !selected.resolved);
+  femu_arena_destroy(&selected.arena);
   /* The reference prints embedded newlines verbatim. A target must not forge another diagnostic. */
   selected = (femu_hosting_config_t){0};
   femu_slice_t text = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"target\":\"a\\nb\"}}");

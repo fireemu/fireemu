@@ -1,6 +1,7 @@
 #include "femu_hosting_config.h"
 #include "femu_hosting_scan.h"
 #include "femu_re2.h"
+#include "femu_diagnostic.h"
 #include "femu_ps_error.h"
 #include <stdio.h>
 #include <string.h>
@@ -9,53 +10,88 @@ static const femu_json_val_t *member(const femu_json_val_t *obj, const char *key
   return femu_json_object_get(obj, femu_slice_from_cstr(key));
 }
 
-/* Escape user input separately from the line breaks in the diagnostic. */
+static void copy_clipped(const uint8_t *text, size_t len, char *out, size_t cap) {
+  static const char more[] = "...";
+  size_t end = len < cap ? len : femu_hosting_clip(text, len, cap - sizeof(more));
+  if (end) memcpy(out, text, end);
+  strcpy(out + end, end < len ? more : "");
+}
+
+/* Escape user input separately from the line breaks in the diagnostic. A long one ends in `...`. */
 void femu_hosting_display(femu_slice_t value, char *out, size_t cap) {
   if (!femu_utf8_has_control_char(value)) {
-    snprintf(out, cap, "%.*s", (int)value.len, (const char *)value.ptr);
+    copy_clipped(value.ptr, value.len, out, cap);
     return;
   }
   femu_ps_buf_t quoted;
   femu_ps_buf_init(&quoted);
   femu_ps_buf_debug_str(&quoted, value.ptr, value.len);
   if (quoted.failed || quoted.len < 2) snprintf(out, cap, "<unprintable>");
-  else snprintf(out, cap, "%.*s", (int)quoted.len - 2, quoted.ptr + 1);
+  else copy_clipped((const uint8_t *)quoted.ptr + 1, quoted.len - 2, out, cap);
   femu_ps_buf_free(&quoted);
 }
 
-static const char *hosting_regex(femu_slice_t pattern, char *message, size_t cap, bool *oom) {
-  size_t pos = 0;
-  const char *errors[] = {"invalid regular expression", "repetition quantifier expects a valid decimal",
-                          "unclosed counted repetition", "repetition operator missing expression"};
-  int code = pattern.len ? femu_hosting_braces(pattern.ptr, pattern.len, &pos) : 0;
-  const char *why = errors[code];
-  if (!code) {
-    femu_re2_prog_t prog;
-    femu_re2_err_t status = femu_re2_compile(pattern, &prog);
-    if (status == FEMU_RE2_OK) {
-      femu_re2_destroy(&prog);
-      return NULL;
-    }
-    if (status == FEMU_RE2_ERR_OOM) {
-      *oom = true;
-      return "hosting regex: out of memory";
-    }
-    pos = pattern.len ? femu_hosting_group(pattern.ptr, pattern.len) : 0;
-    if (pattern.len && (pattern.ptr[0] == '*' || pattern.ptr[0] == '+' || pattern.ptr[0] == '?')) {
-      pos = 0;
-      why = errors[3];
-    } else if (pos < pattern.len) {
-      why = pattern.ptr[pos] == '(' ? "unclosed group" : "unclosed character class";
-    } else pos = 0;
-  }
-  char display[768];
+/* The underline appears only below a pattern that is shown as it is. */
+static const char *hosting_regex_error(femu_slice_t pattern, size_t start, size_t end, const char *why, char *message,
+                                       size_t cap) {
+  char display[200], underline[200];
   femu_hosting_display(pattern, display, sizeof(display));
-  char underline[768];
-  memset(underline, '^', sizeof(underline) - 1U);
-  underline[sizeof(underline) - 1U] = 0;
-  size_t width = code == 2 ? pattern.len - pos : 1U;
-  snprintf(message, cap, "hosting regex: regex parse error:\n    %s\n    %*s%.*s\nerror: %s", display, (int)pos, "", (int)width, underline, why);
+  if (pattern.len >= sizeof(display) || femu_utf8_has_control_char(pattern)) {
+    snprintf(message, cap, "hosting regex: regex parse error:\n    %s\nerror: %s", display, why);
+    return message;
+  }
+  size_t column = femu_hosting_columns(pattern.ptr, start);
+  size_t width = femu_hosting_columns(pattern.ptr, end) - column;
+  memset(underline, '^', sizeof(underline));
+  snprintf(message, cap, "hosting regex: regex parse error:\n    %s\n    %*s%.*s\nerror: %s", display, (int)column, "",
+           (int)width, underline, why);
   return message;
+}
+
+/* RE2 names its own errors. These are the reference's words for the common ones. */
+static const char *hosting_regex_refused(femu_slice_t pattern, char *message, size_t cap) {
+  const uint8_t *text = pattern.ptr;
+  size_t len = pattern.len, at = femu_hosting_unopened(text, len);
+  const char *why = "unopened group";
+  if (text[0] == '*' || text[0] == '+' || text[0] == '?') {
+    at = 0;
+    why = "repetition operator missing expression";
+  } else if (at == len) {
+    at = femu_hosting_open_class(text, len);
+    why = "unclosed character class";
+    if (at == len) {
+      at = femu_hosting_group_at(text, len, femu_hosting_open_groups(text, len));
+      why = "unclosed group";
+    }
+  }
+  if (at == len) return hosting_regex_error(pattern, 0, len, "invalid regular expression", message, cap);
+  return hosting_regex_error(pattern, at, at + 1U, why, message, cap);
+}
+
+static const char *hosting_regex(femu_slice_t pattern, char *message, size_t cap, bool *oom) {
+  static const char *const brace_errors[] = {NULL, "repetition quantifier expects a valid decimal",
+    "unclosed counted repetition", "repetition operator missing expression"};
+  if (!pattern.len) return NULL;
+  size_t at;
+  int brace = femu_hosting_braces(pattern.ptr, pattern.len, &at);
+  if (brace) return hosting_regex_error(pattern, at, brace == 2 ? pattern.len : at + 1U, brace_errors[brace], message, cap);
+  femu_re2_prog_t prog;
+  femu_re2_err_t status = femu_re2_compile(pattern, &prog);
+  if (status == FEMU_RE2_OK) {
+    femu_re2_destroy(&prog);
+    return NULL;
+  }
+  if (status == FEMU_RE2_ERR_OOM) {
+    *oom = true;
+    return "hosting regex: out of memory";
+  }
+  return hosting_regex_refused(pattern, message, cap);
+}
+
+void femu_hosting_print_note(const char *path, const char *reason) {
+  fputs("note: ", stderr);
+  femu_diagnostic_text(path);
+  fprintf(stderr, ": hosting: %s; Hosting is not started (name it in --only to make this an error)\n", reason);
 }
 
 static const char *hosting_rule(const femu_json_val_t *rule, const char *not_object, char *message, size_t cap, bool *oom) {

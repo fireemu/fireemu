@@ -333,7 +333,7 @@ static bool discover(execution *x, const char **config, const char **firebase) {
   const char *name = *config ? *config : *firebase;
   size_t cap = (*config ? FEMU_CONFIG_MAX_BYTES : FEMU_FIREBASE_JSON_MAX_BYTES) + 1U;
   uint8_t *data = malloc(cap);
-  char error[1024] = "cannot read configuration";
+  char error[1400] = "cannot read configuration";
   bool ok = false;
   if (data) {
     size_t n = fread(data, 1, cap, f);
@@ -397,12 +397,11 @@ static int load_configuration(execution *x) {
   }
   if (firebase) {
     if ((!implicit || config) && !femu_firebase_json_load_selected(firebase, cfg->allow_non_loopback_hosts, &x->hosting, fb, NULL, NULL, error, sizeof(error))) {
-      if (x->hosting.invalid) fprintf(stderr, "error: %s\n", error);
-      else fprintf(stderr, "error: %s: %s\n", firebase, error);
+      fprintf(stderr, "error: %s\n", error);
       return 1;
     }
     if (x->plan && !x->quiet && *fb->hosting_reason)
-      fprintf(stderr, "note: %s: " FEMU_HOSTING_NOTE "\n", firebase, fb->hosting_reason);
+      femu_hosting_print_note(firebase, fb->hosting_reason);
     x->firebase_path = absolute_path(firebase);
   }
   const char *found = " (found in the working directory)";
@@ -1482,6 +1481,14 @@ static void display(const char *arg) {
   free(escaped);
 }
 
+/* A table row stays one line when a reason has several. */
+static void print_one_line(const char *text) {
+  for (; *text; ++text) {
+    if (*text == '\n') fputs("\\n", stdout);
+    else putchar(*text);
+  }
+}
+
 static void plan_text(const execution *x, const char *cwd) {
   printf("fireemu plan (%s)\nproject:         %s (%s)\nprofile:         %s%s\nconfiguration:   %s\n",
          x->up_mode ? "up" : "exec", x->id, x->source, femu_profile_name(x->cfg.profile.kind), x->cfg.profile.production_exact ? ", productionExact" : "", summary(x));
@@ -1501,8 +1508,8 @@ static void plan_text(const execution *x, const char *cwd) {
   }
   puts("\nservices");
   for (int i = 0; i < DATACONNECT; ++i) {
-    printf("  %-10s %-5s %s", names[i], x->started[i] ? "start" : "off",
-           x->started[i] ? x->address[i] : x->reason[i]);
+    printf("  %-10s %-5s ", names[i], x->started[i] ? "start" : "off");
+    print_one_line(x->started[i] ? x->address[i] : x->reason[i]);
     if (x->note[i]) printf(" (%s)", x->note[i]);
     putchar('\n');
   }

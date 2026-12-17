@@ -13,5 +13,6 @@ typedef struct femu_hosting_config {
 
 void femu_hosting_display(femu_slice_t value, char *out, size_t cap);
 const char *femu_hosting_validate(const femu_json_val_t *hosting, char *err, size_t cap, bool *oom);
-#define FEMU_HOSTING_NOTE "hosting: %s; Hosting is not started (name it in --only to make this an error)"
+/* `reason` is already escaped and may have several lines. */
+void femu_hosting_print_note(const char *path, const char *reason);
 #endif

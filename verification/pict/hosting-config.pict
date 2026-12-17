@@ -1,6 +1,6 @@
 Defect: none, absent, number, rewrites, redirects, headers, rule, regex, string, emptyArray, unnamed, both, target, file, empty, missing, host, port
 Selection: default, hosting, mixed, others
 Form: object, array
-Command: up, plan, lint
+Command: up, plan, lint, show, capabilities
 IF [Defect] IN {"unnamed","emptyArray"} THEN [Form] = "array";
 IF [Defect] = "string" THEN [Form] = "object";
