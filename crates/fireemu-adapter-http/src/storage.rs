@@ -6305,9 +6305,10 @@ fn gcs_list(
     host: &str,
 ) -> Outcome {
     // Under strict the production filters change the answer and are honoured: `startOffset`
-    // (inclusive), `endOffset` (exclusive) and `matchGlob` apply to object names (recorded,
-    // lean-v5: the offsets `b.txt` and `zz.txt` list `b.txt`, `dir/c.txt`, `dir/d.txt` and
-    // `dir2/e.txt`; the glob `dir/*` lists `dir/c.txt` and `dir/d.txt`). The official emulator
+    // (inclusive) and `endOffset` (exclusive) apply to object names before folding, while
+    // `matchGlob` applies to each folded entry (an unfolded object name or its trailing-delimiter
+    // prefix; recorded, lean-v5: the offsets `b.txt` and `zz.txt` list `b.txt`, `dir/c.txt`,
+    // `dir/d.txt` and `dir2/e.txt`; the glob `dir/*` lists `dir/c.txt` and `dir/d.txt`). The official emulator
     // ignores all of them (measured, firebase-tools 15.28.2: the whole listing), as does the
     // emulator profile. Strict also follows the STORAGE-STRICTNESS-OBS v4.1 recording (2026-11-17):
     // `includeTrailingDelimiter=true` lists an object named like its own prefix as an item as well as
@@ -6490,14 +6491,49 @@ fn is_cancelled() -> bool {
     })
 }
 
+fn cancelled_response() -> StorageResponse {
+    // The client is gone: nobody reads the answer.
+    StorageResponse {
+        status: 499,
+        headers: Vec::new(),
+        body: bytes::Bytes::new(),
+    }
+}
+
+/// Evaluates `matcher` on the folded entry (`folded` prefix, or `name` when unfolded), reusing the
+/// cached verdict for repeated occurrences of the same prefix.
+fn matches_folded_entry(
+    matcher: &mut fireemu_core_storage::glob::Matcher<'_>,
+    folded: Option<&str>,
+    name: &str,
+    last_glob_prefix: &mut Option<(String, bool)>,
+) -> Result<bool, StorageResponse> {
+    if let Some(prefix) = folded {
+        if let Some((_, verdict)) = last_glob_prefix
+            .as_ref()
+            .filter(|(cached, _)| cached == prefix)
+        {
+            return Ok(*verdict);
+        }
+        let verdict = matcher
+            .matches_unless(prefix, &is_cancelled)
+            .ok_or_else(cancelled_response)?;
+        *last_glob_prefix = Some((prefix.to_owned(), verdict));
+        return Ok(verdict);
+    }
+    matcher
+        .matches_unless(name, &is_cancelled)
+        .ok_or_else(cancelled_response)
+}
+
 /// The entry a name belongs to under `delimiter`: the prefix it folds into, or `None` for an item.
-fn fold_entry(prefix: &str, delimiter: &str, name: &str) -> Option<String> {
+fn fold_entry<'a>(prefix: &str, delimiter: &str, name: &'a str) -> Option<&'a str> {
     if delimiter.is_empty() {
         return None;
     }
-    let rest = name.get(prefix.len()..)?;
+    let rest = name.strip_prefix(prefix)?;
     rest.find(delimiter)
-        .map(|index| format!("{prefix}{}{delimiter}", &rest[..index]))
+        .map(|index| &name[..prefix.len() + index + delimiter.len()])
 }
 
 /// Reads the names under the prefix from `token` (or the start) on, a batch per lock acquisition,
@@ -6518,6 +6554,7 @@ pub fn glob_scan(
         until: None,
     };
     let mut matcher = query.glob.matcher();
+    let mut last_prefix: Option<String> = None;
     loop {
         let batch = {
             let store = state.store()?;
@@ -6547,21 +6584,23 @@ pub fn glob_scan(
             if !(query.in_offsets)(name) {
                 continue;
             }
-            match matcher.matches_unless(name, &is_cancelled) {
+            let folded = fold_entry(query.prefix, query.delimiter, name);
+            if let Some(prefix) = folded {
+                if last_prefix.as_deref() == Some(prefix) {
+                    continue;
+                }
+                last_prefix = Some(prefix.to_owned());
+            }
+            let candidate = folded.unwrap_or(name.as_str());
+            match matcher.matches_unless(candidate, &is_cancelled) {
                 None => return gone(),
                 Some(false) => continue,
                 Some(true) => {}
             }
-            let folded = fold_entry(query.prefix, query.delimiter, name);
-            if let Some(prefix) = &folded {
-                if scan.entries.last().is_some_and(|last| &last.key == prefix) {
-                    continue;
-                }
-            }
             scan.entries.push(match folded {
                 Some(prefix) => GlobEntry {
-                    trailing_item: query.trailing && *name == prefix,
-                    key: prefix,
+                    trailing_item: query.trailing && name.as_str() == prefix,
+                    key: prefix.to_owned(),
                     is_item: false,
                 },
                 None => GlobEntry {
@@ -6653,11 +6692,12 @@ struct VersionsQuery<'a> {
 /// two pages never makes the listing skip or repeat an entry; a token that does not read is a 400
 /// (also unrecorded: the body is invented), where the live listing restarts at the top.
 ///
-/// The filters of the strict profile (`startOffset`, `endOffset`, `matchGlob`) apply to the names
-/// of the generations before they are folded at the delimiter, as they do for a plain listing.
-/// Under strict the page is always made by [`versions_scan`] (with or without a filter), which
-/// reads the store in batches and tests the names outside the lock; the emulator profile has no
-/// filter and makes the page under one acquisition of the store.
+/// Under strict, `startOffset` and `endOffset` apply to the generation names before folding, while
+/// `matchGlob` applies to each folded entry (an unfolded object name or its trailing-delimiter
+/// prefix), as they do for a plain listing. Under strict the page is always made by
+/// [`versions_scan`] (with or without a filter), which reads the store in batches and tests the
+/// names outside the lock; the emulator profile has no filter and makes the page under one
+/// acquisition of the store.
 fn list_versions_page(
     state: &StorageState,
     bucket: &BucketName,
@@ -6769,11 +6809,12 @@ fn versions_scan(
     let mut entries = Vec::new();
     let mut last_prefix = match from {
         Some(VersionsCursor::Item { name, .. }) if query.trailing => {
-            fold_entry(query.prefix, query.delimiter, name)
+            fold_entry(query.prefix, query.delimiter, name).map(str::to_owned)
         }
         _ => None,
     };
     let mut matcher = query.glob.map(fireemu_core_storage::glob::Glob::matcher);
+    let mut last_glob_prefix: Option<(String, bool)> = None;
     loop {
         let batch = {
             let store = state.store()?;
@@ -6791,42 +6832,30 @@ fn versions_scan(
         };
         for (name, generation) in &batch {
             if is_cancelled() {
-                // The client is gone: nobody reads the answer.
-                return Err(StorageResponse {
-                    status: 499,
-                    headers: Vec::new(),
-                    body: bytes::Bytes::new(),
-                });
+                return Err(cancelled_response());
             }
             if !(query.in_offsets)(name) {
                 continue;
             }
+            let folded = fold_entry(query.prefix, query.delimiter, name);
             if let Some(matcher) = &mut matcher {
-                match matcher.matches_unless(name, &is_cancelled) {
-                    None => {
-                        return Err(StorageResponse {
-                            status: 499,
-                            headers: Vec::new(),
-                            body: bytes::Bytes::new(),
-                        })
-                    }
-                    Some(false) => continue,
-                    Some(true) => {}
+                if !matches_folded_entry(matcher, folded, name, &mut last_glob_prefix)? {
+                    continue;
                 }
             }
-            let folded = fold_entry(query.prefix, query.delimiter, name);
             let mut emit_prefix = false;
             let cursor = match folded {
-                Some(prefix) if !query.trailing || *name != prefix => {
-                    if last_prefix.as_ref() == Some(&prefix) {
+                Some(prefix) if !query.trailing || name.as_str() != prefix => {
+                    if last_prefix.as_deref() == Some(prefix) {
                         continue;
                     }
-                    last_prefix = Some(prefix.clone());
-                    VersionsCursor::Prefix(prefix)
+                    let owned = prefix.to_owned();
+                    last_prefix = Some(owned.clone());
+                    VersionsCursor::Prefix(owned)
                 }
                 marker => {
-                    emit_prefix = marker.is_some() && marker != last_prefix;
-                    last_prefix = marker;
+                    emit_prefix = marker.is_some() && marker != last_prefix.as_deref();
+                    last_prefix = marker.map(str::to_owned);
                     VersionsCursor::Item {
                         name: name.clone(),
                         generation: *generation,

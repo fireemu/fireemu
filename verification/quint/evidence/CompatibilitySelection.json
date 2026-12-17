@@ -1133,7 +1133,7 @@
     },
     "crates/fireemu-adapter-http/src/storage.rs": {
       "kind": "sha256",
-      "value": "ad60dfbcaf9614238ed47483ce9de25e01cd7295f4b7590f363d99226c5a709a"
+      "value": "db1f0fbf577c360e2ae13257d5942f10db4b348f59669750e321bcd705dd508a"
     },
     "crates/fireemu-adapter-http/src/storage_cors.rs": {
       "kind": "sha256",

@@ -9728,6 +9728,7 @@ fn a_glob_listing_in_batches_equals_the_filtered_listing_page_by_page() {
         "top2.bin".to_owned(),
         "Z.txt".to_owned(),
     ]);
+    names.sort();
     put_names(&state, &names);
     let encode = |text: &str| -> String {
         text.bytes().fold(String::new(), |mut out, byte| {
@@ -9736,10 +9737,12 @@ fn a_glob_listing_in_batches_equals_the_filtered_listing_page_by_page() {
             out
         })
     };
-    let bucket = BucketName::try_new(BUCKET).unwrap();
     for (glob, prefix, delimiter, start, end) in [
         ("**", "", "", "", ""),
         ("**", "", "/", "", ""),
+        ("**/", "", "/", "", ""),
+        ("**?", "", "/", "", ""),
+        ("**.txt", "", "/", "", ""),
         ("dir/*", "", "", "", ""),
         ("*/f0[0-3].txt", "", "/", "", ""),
         ("{a,b}/**", "", "/", "", ""),
@@ -9749,22 +9752,62 @@ fn a_glob_listing_in_batches_equals_the_filtered_listing_page_by_page() {
         ("nothing*", "", "/", "", ""),
         ("*", "", "/", "", ""),
     ] {
-        for max in [1usize, 2, 3, 7, 50, 1000] {
-            let filter = |name: &str| {
-                fireemu_core_storage::glob::glob_matches(glob, name)
-                    && (start.is_empty() || name >= start)
-                    && (end.is_empty() || name < end)
+        // Independent reference listing: filter by prefix and offsets, fold at delimiter, then
+        // apply `matchGlob` to each folded entry (item name or trailing-delimiter prefix).
+        let mut all_entries: Vec<(String, bool)> = Vec::new();
+        for name in &names {
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            if (!start.is_empty() && name.as_str() < start)
+                || (!end.is_empty() && name.as_str() >= end)
+            {
+                continue;
+            }
+            let folded = (!delimiter.is_empty())
+                .then(|| {
+                    name[prefix.len()..].find(delimiter).map(|i| {
+                        format!(
+                            "{prefix}{}{delimiter}",
+                            &name[prefix.len()..prefix.len() + i]
+                        )
+                    })
+                })
+                .flatten();
+            let (key, is_item) = match folded {
+                Some(p) => (p, false),
+                None => (name.clone(), true),
             };
+            if all_entries
+                .last()
+                .is_some_and(|(last, last_is_item)| !*last_is_item && *last == key)
+            {
+                continue;
+            }
+            if !fireemu_core_storage::glob::glob_matches(glob, &key) {
+                continue;
+            }
+            all_entries.push((key, is_item));
+        }
+        for max in [1usize, 2, 3, 7, 50, 1000] {
             let mut token: Option<String> = None;
             for round in 0..300 {
-                let expected = state.store.lock().unwrap().list_matching(
-                    &bucket,
-                    prefix,
-                    Some(delimiter),
-                    token.as_deref(),
-                    Some(max),
-                    &filter,
-                );
+                let start_idx = token
+                    .as_deref()
+                    .map_or(0, |t| all_entries.partition_point(|(k, _)| k.as_str() < t));
+                let slice = &all_entries[start_idx..];
+                let shown = &slice[..slice.len().min(max)];
+                let expected_items: Vec<&str> = shown
+                    .iter()
+                    .filter(|(_, is_item)| *is_item)
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                let expected_prefixes: Vec<&str> = shown
+                    .iter()
+                    .filter(|(_, is_item)| !*is_item)
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                let expected_next = slice.get(max).map(|(k, _)| k.clone());
                 let mut query = format!(
                     "matchGlob={}&maxResults={max}&prefix={}&delimiter={}",
                     encode(glob),
@@ -9798,21 +9841,19 @@ fn a_glob_listing_in_batches_equals_the_filtered_listing_page_by_page() {
                     .as_array()
                     .map(|items| items.iter().map(|i| i["name"].as_str().unwrap()).collect())
                     .unwrap_or_default();
-                let want_items: Vec<&str> =
-                    expected.items.iter().map(|m| m.name.as_str()).collect();
                 let got_prefixes: Vec<&str> = body["prefixes"]
                     .as_array()
                     .map(|p| p.iter().map(|v| v.as_str().unwrap()).collect())
                     .unwrap_or_default();
                 let context = format!("{glob} {prefix:?} {delimiter:?} max {max} round {round}");
-                assert_eq!(got_items, want_items, "{context}");
-                assert_eq!(got_prefixes, expected.prefixes, "{context}");
+                assert_eq!(got_items, expected_items, "{context}");
+                assert_eq!(got_prefixes, expected_prefixes, "{context}");
                 assert_eq!(
                     body["nextPageToken"].as_str().map(str::to_owned),
-                    expected.next_page_token,
+                    expected_next,
                     "{context}"
                 );
-                token = expected.next_page_token;
+                token = expected_next;
                 if token.is_none() {
                     break;
                 }
@@ -10006,26 +10047,52 @@ proptest::proptest! {
                 .prop_map(|parts| parts.join("/")),
             1..=30,
         ),
-        glob in proptest::sample::select(vec!["**", "*", "a/**", "**.txt", "{a,b}/*", "*/*"]),
+        glob in proptest::sample::select(vec!["**", "*", "**/", "**?", "a/**", "**.txt", "{a,b}/*", "*/*"]),
         delimiter in proptest::sample::select(vec!["", "/"]),
         max in 1usize..=4,
         doomed in proptest::collection::vec(0usize..30, 0..=8),
     ) {
         // A name cannot be both an object and a prefix of another in the listing's folding, but the
-        // store allows it; the reference below uses the same store, so it holds either way.
+        // store allows it; the reference below folds first and matches the glob on each folded
+        // entry, matching GCS `matchGlob` + `delimiter` semantics.
         let state = state_with(Some(ALLOW_ALL_RULES), TokenAcceptance::Verified);
         let names: Vec<String> = leaves.iter().cloned().collect();
         put_names(&state, &names);
-        let bucket = BucketName::try_new(BUCKET).unwrap();
         let matcher = fireemu_core_storage::glob::Glob::new(glob);
-        let expected = state.store.lock().unwrap().list_matching(
-            &bucket, "", Some(delimiter), None, Some(max), &|name| matcher.matches(name),
-        );
+        let mut entries: Vec<(String, bool)> = Vec::new();
+        for name in &names {
+            let folded = (!delimiter.is_empty())
+                .then(|| name.find(delimiter).map(|i| &name[..i + delimiter.len()]))
+                .flatten();
+            let (key, is_item) = match folded {
+                Some(prefix) => (prefix, false),
+                None => (name.as_str(), true),
+            };
+            if entries.last().is_some_and(|(last, last_is_item)| !*last_is_item && last == key) {
+                continue;
+            }
+            if !matcher.matches(key) {
+                continue;
+            }
+            entries.push((key.to_owned(), is_item));
+        }
+        let expected_next = entries.get(max).map(|(key, _)| key.clone());
+        let shown = &entries[..entries.len().min(max)];
+        let expected_prefixes: Vec<String> = shown
+            .iter()
+            .filter(|(_, is_item)| !*is_item)
+            .map(|(key, _)| key.clone())
+            .collect();
         let deleted: Vec<&str> = doomed.iter().filter_map(|i| names.get(*i).map(String::as_str)).collect();
         let page = glob_page_after(&state, glob, delimiter, max, &deleted);
-        proptest::prop_assert_eq!(&page.prefixes, &expected.prefixes);
-        proptest::prop_assert_eq!(&page.next_page_token, &expected.next_page_token);
-        let want: Vec<&str> = expected.items.iter().map(|m| m.name.as_str()).filter(|n| !deleted.contains(n)).collect();
+        proptest::prop_assert_eq!(&page.prefixes, &expected_prefixes);
+        proptest::prop_assert_eq!(&page.next_page_token, &expected_next);
+        let want: Vec<&str> = shown
+            .iter()
+            .filter(|(_, is_item)| *is_item)
+            .map(|(key, _)| key.as_str())
+            .filter(|n| !deleted.contains(n))
+            .collect();
         let got: Vec<&str> = page.items.iter().map(|m| m.name.as_str()).collect();
         proptest::prop_assert_eq!(got, want);
     }

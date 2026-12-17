@@ -1019,10 +1019,30 @@ fn strict_versions_listing_honours_start_offset_end_offset_and_match_glob_on_eve
             "glob and offsets{paging}"
         );
     }
-    // The delimiter folds the names that passed the filters, and only those.
+    // With a delimiter, offsets filter object names before folding, and `matchGlob` filters the
+    // folded entries (unfolded item names and trailing-slash prefixes).
     let (items, prefixes) = versions_listing(&s, "&delimiter=/&matchGlob=dir/*");
     assert!(items.is_empty(), "{items:?}");
     assert_eq!(prefixes, vec!["dir/".to_owned()]);
+    let (items, prefixes) = versions_listing(&s, "&delimiter=/&matchGlob=**/");
+    assert!(items.is_empty(), "{items:?}");
+    assert_eq!(prefixes, vec!["dir/".to_owned(), "dir2/".to_owned()]);
+    let (items, prefixes) = versions_listing(&s, "&delimiter=/&matchGlob=**%3F");
+    assert_eq!(
+        items,
+        expected_versions(&generations, |n| !n.contains('/')),
+        "{items:?}"
+    );
+    assert!(prefixes.is_empty(), "{prefixes:?}");
+    let (items, prefixes) = versions_listing(&s, "&delimiter=/&matchGlob=**.txt");
+    assert_eq!(
+        items,
+        expected_versions(&generations, |n| {
+            !n.contains('/') && n.strip_suffix(".txt").is_some()
+        }),
+        "{items:?}"
+    );
+    assert!(prefixes.is_empty(), "{prefixes:?}");
     let (items, prefixes) = versions_listing(&s, "&delimiter=/&startOffset=dir2/");
     assert_eq!(prefixes, vec!["dir2/".to_owned()]);
     assert_eq!(
@@ -1126,9 +1146,12 @@ mod listing_properties {
     /// Glob patterns with a reference matcher written independently of the implementation:
     /// `*` stops at `/`, `**` does not.
     type Glob = (&'static str, fn(&str) -> bool);
-    const GLOBS: [Glob; 6] = [
+    const GLOBS: [Glob; 9] = [
         ("*", |n| !n.contains('/')),
         ("**", |_| true),
+        ("**/", |n| n.ends_with('/')),
+        ("**?", |n| n.chars().last().is_some_and(|c| c != '/')),
+        ("**.txt", |n| n.strip_suffix(".txt").is_some()),
         ("a*", |n| n.starts_with('a') && !n.contains('/')),
         ("dir/*", |n| {
             n.strip_prefix("dir/").is_some_and(|r| !r.contains('/'))
@@ -1200,24 +1223,37 @@ mod listing_properties {
             let mut parts = vec![format!("&maxResults={}", case.page)];
             parts.extend(case.start.map(|i| format!("&startOffset={}", POOL[i])));
             parts.extend(case.end.map(|i| format!("&endOffset={}", POOL[i])));
-            parts.extend(case.glob.map(|i| format!("&matchGlob={}", GLOBS[i].0.replace('*', "%2A"))));
+            parts.extend(case.glob.map(|i| {
+                format!(
+                    "&matchGlob={}",
+                    GLOBS[i].0.replace('*', "%2A").replace('?', "%3F")
+                )
+            }));
             parts.extend(case.folded.then(|| "&delimiter=/".to_owned()));
             let extra = parts.concat();
             let reference = |model: &BTreeMap<&str, Vec<u64>>, filtered: bool| {
                 let mut items = Vec::new();
                 let mut prefixes: Vec<String> = Vec::new();
                 for (name, gens) in model {
-                    let passes = !filtered
-                        || (case.start.is_none_or(|i| *name >= POOL[i])
-                            && case.end.is_none_or(|i| *name < POOL[i])
-                            && case.glob.is_none_or(|i| (GLOBS[i].1)(name)));
-                    if !passes { continue; }
-                    match name.find('/').filter(|_| case.folded) {
-                        Some(at) => {
-                            let prefix = name[..=at].to_owned();
-                            if prefixes.last() != Some(&prefix) { prefixes.push(prefix); }
+                    if filtered
+                        && !(case.start.is_none_or(|i| *name >= POOL[i])
+                            && case.end.is_none_or(|i| *name < POOL[i]))
+                    {
+                        continue;
+                    }
+                    if let Some(at) = name.find('/').filter(|_| case.folded) {
+                        let prefix = &name[..=at];
+                        if filtered && !case.glob.is_none_or(|i| (GLOBS[i].1)(prefix)) {
+                            continue;
                         }
-                        None => items.extend(gens.iter().map(|g| ((*name).to_owned(), *g))),
+                        if prefixes.last().map(String::as_str) != Some(prefix) {
+                            prefixes.push(prefix.to_owned());
+                        }
+                    } else {
+                        if filtered && !case.glob.is_none_or(|i| (GLOBS[i].1)(name)) {
+                            continue;
+                        }
+                        items.extend(gens.iter().map(|g| ((*name).to_owned(), *g)));
                     }
                 }
                 (items, prefixes)

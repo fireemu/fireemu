@@ -1003,7 +1003,8 @@ async fn strict_include_trailing_delimiter_works_with_a_match_glob() {
     let without = page(addr, &q(""), None).await;
     assert_eq!(names(&without, "items"), ["tl/f.txt"]);
     assert_eq!(names(&without, "prefixes"), ["tl/d1/", "tl/d2/"]);
-    // A glob that rejects the placeholder leaves its prefix but not its item.
+    // A glob that rejects the folded prefixes (`tl/d1/`, `tl/d2/`) and `tl/f.txt` returns nothing,
+    // even when child objects like `tl/d1/a.txt` would have matched before folding.
     let hidden = page(
         addr,
         "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true&matchGlob=tl%2F*%2F%3F*",
@@ -1011,7 +1012,17 @@ async fn strict_include_trailing_delimiter_works_with_a_match_glob() {
     )
     .await;
     assert!(names(&hidden, "items").is_empty());
-    assert_eq!(names(&hidden, "prefixes"), ["tl/d1/", "tl/d2/"]);
+    assert!(names(&hidden, "prefixes").is_empty());
+    // A glob matching a folder prefix returns that prefix, and includes the placeholder as an item
+    // only when the placeholder object exists (`tl/d1/` has one; `tl/d2/` does not).
+    let folders_only = page(
+        addr,
+        "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true&matchGlob=tl%2F*%2F",
+        None,
+    )
+    .await;
+    assert_eq!(names(&folders_only, "items"), ["tl/d1/"]);
+    assert_eq!(names(&folders_only, "prefixes"), ["tl/d1/", "tl/d2/"]);
     // Paged one entry at a time, the pair is one entry and the token continues after it.
     let first = page(
         addr,
@@ -1030,4 +1041,351 @@ async fn strict_include_trailing_delimiter_works_with_a_match_glob() {
     assert!(second.get("items").is_none());
     assert_eq!(names(&second, "prefixes"), ["tl/d2/"]);
     task.abort();
+}
+
+async fn enable_bucket_versioning(addr: std::net::SocketAddr) {
+    let answer = send_with(
+        addr,
+        "PATCH",
+        &format!("/storage/v1/b/{BUCKET}"),
+        &[("content-type", "application/json")],
+        Some(r#"{"versioning":{"enabled":true}}"#),
+    )
+    .await;
+    assert_eq!(answer.status, 200, "enable versioning");
+}
+
+async fn upload_text(addr: std::net::SocketAddr, name: &str, body: &str) -> String {
+    let encoded = name.replace('/', "%2F");
+    let answer = send_with(
+        addr,
+        "POST",
+        &format!("/upload/storage/v1/b/{BUCKET}/o?uploadType=media&name={encoded}"),
+        &[("content-type", "text/plain")],
+        Some(body),
+    )
+    .await;
+    assert_eq!(answer.status, 200, "upload {name}");
+    answer.json()["generation"].as_str().unwrap().to_owned()
+}
+
+fn folded_glob_reference(
+    raw: &[(&str, Vec<String>)],
+    versions: bool,
+    slash_delim: bool,
+    glob: Option<&str>,
+    trailing: bool,
+    start_off: Option<&str>,
+    end_off: Option<&str>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let compiled = glob.map(fireemu_core_storage::glob::Glob::new);
+    let mut want_items: Vec<(String, String)> = Vec::new();
+    let mut want_prefixes: Vec<String> = Vec::new();
+    for (name, gens) in raw {
+        if start_off.is_some_and(|s| *name < s) || end_off.is_some_and(|e| *name >= e) {
+            continue;
+        }
+        let folded = if slash_delim {
+            name.find('/').map(|i| &name[..=i])
+        } else {
+            None
+        };
+        let entry_key = folded.unwrap_or(name);
+        if let Some(ref g) = compiled {
+            if !g.matches(entry_key) {
+                continue;
+            }
+        }
+        let selected_gens: &[String] = if versions {
+            gens.as_slice()
+        } else {
+            &gens[gens.len() - 1..]
+        };
+        match folded {
+            Some(prefix) => {
+                if want_prefixes.last().map(String::as_str) != Some(prefix) {
+                    want_prefixes.push(prefix.to_owned());
+                }
+                if trailing && *name == prefix {
+                    for g in selected_gens {
+                        want_items.push(((*name).to_owned(), g.clone()));
+                    }
+                }
+            }
+            None => {
+                for g in selected_gens {
+                    want_items.push(((*name).to_owned(), g.clone()));
+                }
+            }
+        }
+    }
+    (want_items, want_prefixes)
+}
+
+/// With `delimiter=/`, `matchGlob` filters the folded entries (items and trailing-slash prefixes),
+/// matching GCS JSON API semantics for both live and `versions=true` listings.
+#[tokio::test]
+async fn strict_match_glob_with_delimiter_matches_folded_entries() {
+    let (addr, _s, task) = serve(state(TokenAcceptance::Verified)).await;
+    enable_bucket_versioning(addr).await;
+    for (name, body) in [
+        ("root.txt", "r1"),
+        ("sub/a.txt", "s1"),
+        ("other/b.csv", "o1"),
+    ] {
+        upload_text(addr, name, body).await;
+    }
+
+    for versions_q in ["", "&versions=true"] {
+        let base = format!("delimiter=%2F{versions_q}");
+        let all = page(addr, &base, None).await;
+        assert_eq!(names(&all, "items"), ["root.txt"], "{base}");
+        assert_eq!(names(&all, "prefixes"), ["other/", "sub/"], "{base}");
+
+        let folders = page(addr, &format!("{base}&matchGlob=**%2F"), None).await;
+        assert!(names(&folders, "items").is_empty(), "folders {base}");
+        assert_eq!(
+            names(&folders, "prefixes"),
+            ["other/", "sub/"],
+            "folders {base}"
+        );
+
+        let files = page(addr, &format!("{base}&matchGlob=**%3F"), None).await;
+        assert_eq!(names(&files, "items"), ["root.txt"], "files {base}");
+        assert!(names(&files, "prefixes").is_empty(), "files {base}");
+
+        let txt = page(addr, &format!("{base}&matchGlob=**.txt"), None).await;
+        assert_eq!(names(&txt, "items"), ["root.txt"], "txt {base}");
+        assert!(names(&txt, "prefixes").is_empty(), "txt {base}");
+    }
+    task.abort();
+}
+
+type PictFoldedGlobCase = (
+    bool,
+    bool,
+    Option<&'static str>,
+    bool,
+    bool,
+    &'static str,
+    bool,
+);
+
+const PICT_FOLDED_GLOB_CASES: [PictFoldedGlobCase; 29] = [
+    (false, true, None, false, false, "none", false),
+    (false, true, Some("**/"), false, false, "none", false),
+    (false, true, Some("**?"), false, false, "none", false),
+    (false, true, Some("**.txt"), false, false, "none", false),
+    (true, true, Some("**/"), false, false, "none", false),
+    (true, true, Some("**?"), false, false, "none", false),
+    (true, true, Some("**.txt"), false, false, "none", false),
+    (false, true, Some("**/"), true, true, "none", true),
+    (true, true, Some("**/"), true, true, "none", true),
+    (false, true, Some("**?"), true, true, "none", false),
+    (true, true, Some("**?"), true, true, "none", false),
+    (
+        false,
+        true,
+        Some("**/"),
+        true,
+        true,
+        "exclude_placeholder",
+        false,
+    ),
+    (
+        true,
+        true,
+        Some("**/"),
+        true,
+        true,
+        "exclude_placeholder",
+        false,
+    ),
+    (false, false, Some("**.txt"), false, false, "none", false),
+    (true, false, Some("**.txt"), false, false, "none", false),
+    (
+        false,
+        false,
+        Some("sub/*"),
+        false,
+        false,
+        "exclude_sub",
+        true,
+    ),
+    (
+        true,
+        false,
+        Some("**.txt"),
+        false,
+        true,
+        "exclude_placeholder",
+        true,
+    ),
+    (true, true, Some("sub/*"), true, true, "none", false),
+    (
+        true,
+        true,
+        Some("**"),
+        true,
+        false,
+        "exclude_placeholder",
+        true,
+    ),
+    (false, false, Some("**"), false, true, "none", false),
+    (true, true, Some("**/"), true, true, "exclude_sub", false),
+    (true, false, Some("**?"), false, false, "exclude_sub", true),
+    (
+        false,
+        true,
+        Some("**?"),
+        true,
+        false,
+        "exclude_placeholder",
+        false,
+    ),
+    (
+        true,
+        true,
+        Some("sub/*"),
+        false,
+        true,
+        "exclude_placeholder",
+        true,
+    ),
+    (false, true, Some("**.txt"), true, true, "exclude_sub", true),
+    (true, true, None, true, true, "exclude_placeholder", true),
+    (true, false, None, false, true, "exclude_sub", false),
+    (
+        false,
+        false,
+        Some("**/"),
+        false,
+        false,
+        "exclude_placeholder",
+        true,
+    ),
+    (true, false, Some("**"), false, false, "exclude_sub", false),
+];
+
+async fn collect_paged_listing(
+    addr: std::net::SocketAddr,
+    query: &str,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut got_items: Vec<(String, String)> = Vec::new();
+    let mut got_prefixes = Vec::new();
+    let mut tok: Option<String> = None;
+    for _ in 0..32 {
+        let p = page(addr, query, tok.as_deref()).await;
+        if let Some(items) = p.get("items").and_then(Value::as_array) {
+            for item in items {
+                got_items.push((
+                    item["name"].as_str().unwrap().to_owned(),
+                    item["generation"].as_str().unwrap().to_owned(),
+                ));
+            }
+        }
+        got_prefixes.extend(names(&p, "prefixes"));
+        tok = token_of(&p);
+        if tok.is_none() {
+            break;
+        }
+    }
+    assert!(tok.is_none(), "paging did not finish for {query}");
+    (got_items, got_prefixes)
+}
+
+/// PICT 2-way matrix (29 cases covering live/versions, delimiter, `matchGlob`,
+/// `includeTrailingDelimiter`, placeholder presence, offsets, and `maxResults=1` paging),
+/// checking exact `(name, generation)` pairs as well as prefixes.
+#[tokio::test]
+async fn strict_match_glob_with_delimiter_pict_matrix() {
+    let (addr_absent, _s1, task1) = serve(state(TokenAcceptance::Verified)).await;
+    enable_bucket_versioning(addr_absent).await;
+    let (addr_present, _s2, task2) = serve(state(TokenAcceptance::Verified)).await;
+    enable_bucket_versioning(addr_present).await;
+
+    let mut raw_absent: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut raw_present: Vec<(&str, Vec<String>)> = Vec::new();
+    for (target_addr, with_placeholder, raw) in [
+        (addr_absent, false, &mut raw_absent),
+        (addr_present, true, &mut raw_present),
+    ] {
+        raw.push((
+            "other/b.csv",
+            vec![upload_text(target_addr, "other/b.csv", "1").await],
+        ));
+        raw.push((
+            "root.txt",
+            vec![upload_text(target_addr, "root.txt", "1").await],
+        ));
+        if with_placeholder {
+            let p1 = upload_text(target_addr, "sub/", "p1").await;
+            let p2 = upload_text(target_addr, "sub/", "p2").await;
+            raw.push(("sub/", vec![p1, p2]));
+        }
+        let s1 = upload_text(target_addr, "sub/a.txt", "1").await;
+        let s2 = upload_text(target_addr, "sub/a.txt", "2").await;
+        raw.push(("sub/a.txt", vec![s1, s2]));
+    }
+
+    for (versions, slash_delim, glob, trailing, placeholder, offset_mode, page_one) in
+        PICT_FOLDED_GLOB_CASES
+    {
+        let (target_addr, raw) = if placeholder {
+            (addr_present, &raw_present)
+        } else {
+            (addr_absent, &raw_absent)
+        };
+        let mut q = Vec::new();
+        if versions {
+            q.push("versions=true".to_owned());
+        }
+        if slash_delim {
+            q.push("delimiter=%2F".to_owned());
+        }
+        if let Some(g) = glob {
+            let enc = g.replace('/', "%2F").replace('?', "%3F");
+            q.push(format!("matchGlob={enc}"));
+        }
+        if trailing {
+            q.push("includeTrailingDelimiter=true".to_owned());
+        }
+        let (start_off, end_off) = match offset_mode {
+            "exclude_placeholder" => (Some("sub/a.txt"), None),
+            "exclude_sub" => (None, Some("sub/")),
+            _ => (None, None),
+        };
+        if let Some(s) = start_off {
+            q.push(format!("startOffset={}", s.replace('/', "%2F")));
+        }
+        if let Some(e) = end_off {
+            q.push(format!("endOffset={}", e.replace('/', "%2F")));
+        }
+        if page_one {
+            q.push("maxResults=1".to_owned());
+        }
+        let query = q.join("&");
+        let (got_items, got_prefixes) = collect_paged_listing(target_addr, &query).await;
+
+        let (want_items, want_prefixes) = folded_glob_reference(
+            raw,
+            versions,
+            slash_delim,
+            glob,
+            trailing,
+            start_off,
+            end_off,
+        );
+        assert_eq!(
+            got_items, want_items,
+            "items mismatch for {query} (placeholder={placeholder})"
+        );
+        assert_eq!(
+            got_prefixes, want_prefixes,
+            "prefixes mismatch for {query} (placeholder={placeholder})"
+        );
+    }
+
+    task1.abort();
+    task2.abort();
 }
