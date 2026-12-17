@@ -42,21 +42,16 @@ native/cel/femu_cel.c	add_const
 native/cel/femu_cel.c	add_str_const
 native/cel/femu_cel.c	alloc_expr
 native/cel/femu_cel.c	alloc_scope
-native/cel/femu_cel.c	append_utf8_cp
 native/cel/femu_cel.c	append_wtf8_cp
 native/cel/femu_cel.c	arena_dup_slice
 native/cel/femu_cel.c	ast_compiled_depth
 native/cel/femu_cel.c	build_dedup_set
-native/cel/femu_cel.c	cel_ascii_ieq_tail
 native/cel/femu_cel.c	cel_cmp_numbers
 native/cel/femu_cel.c	cel_compare_ord
-native/cel/femu_cel.c	cel_decode_lone_unit
 native/cel/femu_cel.c	cel_format_float
-native/cel/femu_cel.c	cel_is_ascii_digit
 native/cel/femu_cel.c	cel_is_request_database_document
 native/cel/femu_cel.c	cel_is_rust_float_text
 native/cel/femu_cel.c	cel_kv_ptr_cmp
-native/cel/femu_cel.c	cel_lone_unit_at
 native/cel/femu_cel.c	cel_map_diff_equal
 native/cel/femu_cel.c	cel_map_diff_key_class
 native/cel/femu_cel.c	cel_map_entries_by_key
@@ -66,7 +61,6 @@ native/cel/femu_cel.c	cel_req_seg_is_abstract_pos
 native/cel/femu_cel.c	cel_seg_is_any_prefix
 native/cel/femu_cel.c	cel_strict_equal
 native/cel/femu_cel.c	cel_stringify
-native/cel/femu_cel.c	cel_text_byte
 native/cel/femu_cel.c	cel_text_has_lone_unit
 native/cel/femu_cel.c	cel_text_step
 native/cel/femu_cel.c	cel_text_utf16_units
@@ -102,7 +96,6 @@ native/cel/femu_cel.c	femu_cel_render_report
 native/cel/femu_cel.c	femu_cel_val_from_firestore
 native/cel/femu_cel.c	format_path_canonical
 native/cel/femu_cel.c	grow_stmt_list
-native/cel/femu_cel.c	hex_val
 native/cel/femu_cel.c	kleene4_to_val
 native/cel/femu_cel.c	lex_string
 native/cel/femu_cel.c	make_bool_val
@@ -114,7 +107,6 @@ native/cel/femu_cel.c	make_soft_err
 native/cel/femu_cel.c	make_str_val
 native/cel/femu_cel.c	match_pattern_step
 native/cel/femu_cel.c	method_to_str
-native/cel/femu_cel.c	method_word_to_mask
 native/cel/femu_cel.c	next_token
 native/cel/femu_cel.c	observe
 native/cel/femu_cel.c	p_fail
@@ -1090,7 +1082,6 @@ native/io/femu_config.c	config_load_document
 native/io/femu_config.c	config_parse_document
 native/io/femu_config.c	debug_quote
 native/io/femu_config.c	dup_arena_slice
-native/io/femu_config.c	ends_with_toml
 native/io/femu_config.c	femu_config_catalog_id
 native/io/femu_config.c	femu_config_destroy
 native/io/femu_config.c	femu_config_display_path
@@ -1106,11 +1097,9 @@ native/io/femu_config.c	femu_config_text_indexes
 native/io/femu_config.c	femu_config_toml_to_json
 native/io/femu_config.c	finish_notes
 native/io/femu_config.c	firestore_location_valid
-native/io/femu_config.c	idp_https_url
 native/io/femu_config.c	inspect_cli
 native/io/femu_config.c	key_in
 native/io/femu_config.c	kind_phrase
-native/io/femu_config.c	limit_id
 native/io/femu_config.c	member
 native/io/femu_config.c	note_unimplemented
 native/io/femu_config.c	project_toml
@@ -1179,10 +1168,8 @@ native/io/femu_config.c	read_task_retry_mode
 native/io/femu_config.c	read_unimplemented_section
 native/io/femu_config.c	scheduler_mode_matches
 native/io/femu_config.c	scheduler_modes
-native/io/femu_config.c	service_account_address
 native/io/femu_config.c	severity
 native/io/femu_config.c	storage_settings
-native/io/femu_config.c	text_alpha
 native/io/femu_config.c	text_choice
 native/io/femu_config.c	text_definition
 native/io/femu_config.c	text_identity
@@ -2238,7 +2225,6 @@ native/pubsub/femu_ps_pb_wire.c	femu_ps_pb_str
 native/pubsub/femu_ps_pb_wire.c	femu_ps_pb_sub
 native/pubsub/femu_ps_pb_wire.c	field_len
 native/pubsub/femu_ps_pb_wire.c	field_of
-native/pubsub/femu_ps_pb_wire.c	key_len
 native/pubsub/femu_ps_pb_wire.c	list_slot
 native/pubsub/femu_ps_pb_wire.c	map_normalize
 native/pubsub/femu_ps_pb_wire.c	map_value_is_default
@@ -2564,7 +2550,6 @@ native/pubsub/femu_ps_registry.c	vec_find
 native/pubsub/femu_ps_registry.c	vec_insert
 native/pubsub/femu_ps_registry.c	vec_remove
 native/pubsub/femu_ps_registry.c	vec_reserve
-native/pubsub/femu_ps_registry.c	whole_seconds
 native/pubsub/femu_ps_registry_diff.c	answer
 native/pubsub/femu_ps_registry_diff.c	femu_ps_registry_diff_end
 native/pubsub/femu_ps_registry_diff.c	femu_ps_registry_diff_handle
@@ -2591,7 +2576,6 @@ native/pubsub/femu_ps_registry_diff.c	unhex_field
 native/pubsub/femu_ps_rest.c	acknowledge
 native/pubsub/femu_ps_rest.c	add_push_version
 native/pubsub/femu_ps_rest.c	as_i64
-native/pubsub/femu_ps_rest.c	bearer_matches
 native/pubsub/femu_ps_rest.c	create_subscription
 native/pubsub/femu_ps_rest.c	create_topic
 native/pubsub/femu_ps_rest.c	cstr_eq
@@ -2620,8 +2604,6 @@ native/pubsub/femu_ps_rest.c	femu_ps_rest_reply_free
 native/pubsub/femu_ps_rest.c	femu_ps_rest_reply_init
 native/pubsub/femu_ps_rest.c	filter_error_details
 native/pubsub/femu_ps_rest.c	full_name
-native/pubsub/femu_ps_rest.c	header_is
-native/pubsub/femu_ps_rest.c	hex_value
 native/pubsub/femu_ps_rest.c	is_null
 native/pubsub/femu_ps_rest.c	is_proto_json_name
 native/pubsub/femu_ps_rest.c	jfield
@@ -2639,7 +2621,6 @@ native/pubsub/femu_ps_rest.c	parse_bool_field
 native/pubsub/femu_ps_rest.c	parse_dead_letter_policy
 native/pubsub/femu_ps_rest.c	parse_duration
 native/pubsub/femu_ps_rest.c	parse_expiration_policy
-native/pubsub/femu_ps_rest.c	parse_i32
 native/pubsub/femu_ps_rest.c	parse_push_config
 native/pubsub/femu_ps_rest.c	parse_retry_policy
 native/pubsub/femu_ps_rest.c	parse_u32
@@ -7115,14 +7096,12 @@ native/store/femu_cow_btree.c	node_retain
 native/store/femu_cow_btree.c	rebalance_underfull_child
 native/store/femu_cow_btree.c	remove_cow_rec
 native/store/femu_cow_btree.c	upsert_cow_rec
-native/toml/femu_toml.c	comment_end
 native/toml/femu_toml.c	dt_fail
 native/toml/femu_toml.c	dt_next
 native/toml/femu_toml.c	dt_offset
 native/toml/femu_toml.c	dt_peek_is
 native/toml/femu_toml.c	dt_take
 native/toml/femu_toml.c	dt_time
-native/toml/femu_toml.c	dt_value
 native/toml/femu_toml.c	femu_toml_diagnostic
 native/toml/femu_toml.c	femu_toml_message
 native/toml/femu_toml.c	femu_toml_parse
@@ -7135,8 +7114,6 @@ native/toml/femu_toml.c	span
 native/toml/femu_toml.c	token_end
 native/toml/femu_toml.c	toml_append_table
 native/toml/femu_toml.c	toml_array
-native/toml/femu_toml.c	toml_atom_char
-native/toml/femu_toml.c	toml_atom_start
 native/toml/femu_toml.c	toml_cannot_extend
 native/toml/femu_toml.c	toml_comment
 native/toml/femu_toml.c	toml_convert
@@ -7163,8 +7140,6 @@ native/toml/femu_toml.c	toml_peek
 native/toml/femu_toml.c	toml_private_value
 native/toml/femu_toml.c	toml_put_leaf
 native/toml/femu_toml.c	toml_resolve
-native/toml/femu_toml.c	toml_scalar_end
-native/toml/femu_toml.c	toml_scalar_is_datetime
 native/toml/femu_toml.c	toml_scan_container
 native/toml/femu_toml.c	toml_scan_document
 native/toml/femu_toml.c	toml_scan_key
@@ -7173,7 +7148,6 @@ native/toml/femu_toml.c	toml_scan_value
 native/toml/femu_toml.c	toml_separator_error
 native/toml/femu_toml.c	toml_skip_blank
 native/toml/femu_toml.c	toml_skip_line_tail
-native/toml/femu_toml.c	toml_skip_spaces
 native/toml/femu_toml.c	toml_string
 native/toml/femu_toml.c	toml_value
 native/toml/femu_toml.c	toml_walk

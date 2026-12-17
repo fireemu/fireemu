@@ -1,6 +1,7 @@
 #include "femu_decimal_scan.h"
 #include "femu_toml_buffer.h"
 #include "femu_toml_scan.h"
+#include "femu_toml_lex.h"
 #include "femu_json.h"
 #include <inttypes.h>
 #include <stdarg.h>
@@ -105,15 +106,6 @@ static int toml_peek(const toml_t *t, size_t ahead) {
   return t->pos + ahead < t->len ? (int)t->s[t->pos + ahead] : -1;
 }
 
-static void toml_skip_spaces(toml_t *t) {
-  while (t->pos < t->len && (t->s[t->pos] == ' ' || t->s[t->pos] == '\t')) t->pos++;
-}
-
-static size_t comment_end(const toml_t *t) {
-  size_t i = t->pos;
-  while (i < t->len && t->s[i] != '\r' && t->s[i] != '\n') ++i;
-  return i;
-}
 
 static bool toml_comment(toml_t *t) {
   if (toml_peek(t, 0U) != '#') return true;
@@ -122,14 +114,14 @@ static bool toml_comment(toml_t *t) {
     uint8_t ch = t->s[t->pos];
     if (ch == '\n' || ch == '\r') break;
     if (!femu_toml_comment_byte(ch))
-      return report(t, span(t->pos, t->pos), span(comment, comment_end(t)), "invalid comment character", EXPECT(DESC("printable characters")));
+      return report(t, span(t->pos, t->pos), span(comment, femu_toml_line_end(t->s, t->len, t->pos)), "invalid comment character", EXPECT(DESC("printable characters")));
     t->pos++;
   }
   return true;
 }
 
 static bool toml_skip_line_tail(toml_t *t) {
-  toml_skip_spaces(t);
+  t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
   if (!toml_comment(t)) return false;
   if (toml_peek(t, 0U) == '\r' && femu_toml_break_width('\r', (uint8_t)toml_peek(t, 1U)) == 0U)
     return report(t, span(t->pos + 1U, t->pos + 1U), span(t->pos, t->pos + 1U), "carriage return must be followed by newline", EXPECT(LIT("\n")));
@@ -268,10 +260,10 @@ static bool toml_string(toml_t *t, femu_slice_t *out, bool value) {
     if (ch == '\\' && quote == '"') {
       if (multi) {
         size_t slash = t->pos++;
-        toml_skip_spaces(t);
+        t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
         if (toml_line_break(t)) {
           do {
-            toml_skip_spaces(t);
+            t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
           } while (toml_line_break(t));
           continue;
         }
@@ -341,13 +333,11 @@ typedef struct {
   size_t count;
 } toml_key_t;
 
-static bool toml_atom_char(uint8_t ch);
-static size_t toml_scalar_end(const toml_t *t, size_t at);
 
 static bool toml_key_parts(toml_t *t, femu_slice_t *parts, size_t *at, size_t *count) {
   *count = 0U;
   for (;;) {
-    toml_skip_spaces(t);
+    t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
     int ch = toml_peek(t, 0U);
     femu_slice_t part;
     size_t part_at = t->pos;
@@ -356,9 +346,9 @@ static bool toml_key_parts(toml_t *t, femu_slice_t *parts, size_t *at, size_t *c
     } else {
       size_t s = t->pos;
       t->pos = femu_toml_key_end(t->s, t->len, s);
-      if (t->pos < t->len && toml_atom_char(t->s[t->pos])) {
+      if (t->pos < t->len && femu_toml_atom_char(t->s[t->pos])) {
         size_t end = t->pos + 1U;
-        while (end < t->len && toml_atom_char(t->s[end]) && !is_bare_key_char(t->s[end])) ++end;
+        while (end < t->len && femu_toml_atom_char(t->s[end]) && !is_bare_key_char(t->s[end])) ++end;
         return report(t, span(t->pos, end), NO_CONTEXT, "invalid unquoted key", EXPECT(DESC("letters"), DESC("numbers"), LIT("-"), LIT("_")));
       }
       if (t->pos == s) return report(t, span(s, s), NO_CONTEXT, "unquoted keys cannot be empty", EXPECT(DESC("letters"), DESC("numbers"), LIT("-"), LIT("_")));
@@ -371,7 +361,7 @@ static bool toml_key_parts(toml_t *t, femu_slice_t *parts, size_t *at, size_t *c
     }
     if (at != NULL) at[*count] = part_at;
     parts[(*count)++] = part;
-    toml_skip_spaces(t);
+    t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
     if (toml_peek(t, 0U) != '.') return true;
     t->pos++;
   }
@@ -697,36 +687,6 @@ static bool toml_number(toml_t *t, toml_node_t *out, size_t at) {
   return toml_defer_conversion(t, out, at, "integer number overflowed");
 }
 
-/* The reference (toml_parser 1.1.5) reads an unquoted value as one scalar: atoms (runs that stop at
- * `.=,[]{} \t#\r\n`), `.` tokens, and blanks followed by another atom. */
-static bool toml_atom_char(uint8_t ch) {
-  return ch != '.' && ch != '=' && ch != ',' && ch != '[' && ch != ']' && ch != '{' && ch != '}' && ch != ' ' &&
-         ch != '\t' && ch != '#' && ch != '\r' && ch != '\n';
-}
-
-static bool toml_atom_start(uint8_t ch) { return toml_atom_char(ch) && ch != '"' && ch != '\''; }
-
-/* The end of the scalar starting at `at`. */
-static size_t toml_scalar_end(const toml_t *t, size_t at) {
-  size_t i = at;
-  while (i < t->len) {
-    uint8_t ch = t->s[i];
-    if (ch == '.') {
-      i++;
-    } else if (toml_atom_start(ch)) {
-      while (i < t->len && toml_atom_char(t->s[i])) i++;
-    } else if (ch == ' ' || ch == '\t') {
-      size_t j = i;
-      while (j < t->len && (t->s[j] == ' ' || t->s[j] == '\t')) j++;
-      if (j == t->len || !toml_atom_start(t->s[j])) break;
-      i = j;
-    } else {
-      break;
-    }
-  }
-  return i;
-}
-
 static size_t token_end(const toml_t *t, size_t at) {
   if (at >= t->len) return t->len;
   if (t->s[at] == '"' || t->s[at] == '\'') {
@@ -735,22 +695,21 @@ static size_t token_end(const toml_t *t, size_t at) {
     toml_scan_string(&copy);
     return copy.pos;
   }
-  if (!toml_atom_char(t->s[at])) return at + 1U;
-  while (at < t->len && toml_atom_char(t->s[at])) ++at;
-  return at;
+  if (!femu_toml_atom_char(t->s[at])) return at + 1U;
+  return femu_toml_atom_end(t->s, t->len, at);
 }
 
 /* Empty key components are decoder errors. Return the end of the last component
  * before trailing whitespace, or zero if a component is missing. */
 static size_t toml_scan_key(toml_t *t) {
   for (;;) {
-    toml_skip_spaces(t);
+    t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
     size_t start = t->pos;
     int ch = toml_peek(t, 0U);
     if (ch == '"' || ch == '\'') toml_scan_string(t);
-    else while (t->pos < t->len && toml_atom_char(t->s[t->pos])) t->pos++;
+    else t->pos = femu_toml_atom_end(t->s, t->len, t->pos);
     size_t end = t->pos;
-    toml_skip_spaces(t);
+    t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
     if (toml_peek(t, 0U) != '.') return end == start ? 0U : end;
     t->pos++;
   }
@@ -819,7 +778,7 @@ static bool toml_scan_value(toml_t *t, unsigned depth) {
   if (ch == ']') return report(t, span(t->pos, t->pos), span(t->pos, t->pos + 1U), "missing array opening", EXPECT(LIT("[")));
   if (ch == '}') return report(t, span(t->pos, t->pos), span(t->pos, t->pos + 1U), "missing inline table opening", EXPECT(LIT("{")));
   if (ch == '"' || ch == '\'') toml_scan_string(t);
-  else t->pos = toml_scalar_end(t, t->pos);
+  else t->pos = femu_toml_scalar_end(t->s, t->len, t->pos);
   return true;
 }
 
@@ -849,24 +808,12 @@ static bool toml_scan_document(toml_t *t) {
       if (toml_peek(t, 0U) != '=')
         return report(t, span(t->pos, t->pos), span(t->pos, t->pos), ch == '.' ? "missing value for key" : "key with no value", EXPECT(LIT("=")));
       t->pos++;
-      toml_skip_spaces(t);
+      t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
       if (!toml_scan_value(t, 0U)) return false;
     }
     if (!toml_end_of_line(t)) return false;
   }
   return !t->failed;
-}
-
-/* Whether the reference decodes `s[at..end)` as a datetime: optional signs (only without a blank), then digits
- * followed by `-` or `:` (decode_unquoted_scalar and decode_datetime_or_float_or_integer). */
-static bool toml_scalar_is_datetime(const uint8_t *s, size_t at, size_t end) {
-  size_t i = at;
-  if (s[i] == '+' || s[i] == '-') {
-    if (memchr(s + at, ' ', end - at) != NULL) return false;
-    i++;
-  }
-  size_t digits = femu_decimal_end(s, end, i);
-  return digits > i && digits < end && (s[digits] == '-' || s[digits] == ':');
 }
 
 /* decode_invalid: an unquoted scalar that is no value, told by how it ends. */
@@ -936,16 +883,9 @@ static bool dt_peek_is(const toml_dt_lexer_t *lx, toml_dt_kind_t kind) {
   return dt_next(&peek, &tk) && tk.kind == kind;
 }
 
-/* A two- or four-digit token's value (the length is checked first). */
-static uint32_t dt_value(const uint8_t *s, const toml_dt_token_t *tk) {
-  uint32_t v = 0U;
-  for (size_t k = 0U; k < tk->len; k++) v = v * 10U + (uint32_t)(s[tk->at + k] - '0');
-  return v;
-}
-
 /* DatetimeParseError's text: `invalid <what>` (or `invalid datetime`), then `, expected <expected>` if any. */
 static bool dt_fail(toml_t *t, size_t at, const char *what, const char *expected) {
-  t->diag->unexpected = span(at, toml_scalar_end(t, at));
+  t->diag->unexpected = span(at, femu_toml_scalar_end(t->s, t->len, at));
   if (expected == NULL) return toml_fail_at(t, at, "invalid %s", what != NULL ? what : "datetime");
   return toml_fail_at(t, at, "invalid %s, expected %s", what != NULL ? what : "datetime", expected);
 }
@@ -973,14 +913,14 @@ static bool dt_time(toml_t *t, size_t at, toml_dt_lexer_t *lx, femu_toml_datetim
   if (hour.len != 2U) return dt_fail(t, at, "time", "a two-digit hour (HH)");
   if (minute.len != 2U) return dt_fail(t, at, "time", "a two-digit minute (MM)");
   if (has_second && second.len != 2U) return dt_fail(t, at, "time", "a two-digit second (SS)");
-  if (dt_value(t->s, &hour) > 23U) return dt_fail(t, at, "time", "hour between 00 and 23");
-  if (dt_value(t->s, &minute) > 59U) return dt_fail(t, at, "time", "minute between 00 and 59");
-  if (has_second && dt_value(t->s, &second) > 60U) return dt_fail(t, at, "time", "second between 00 and 60");
+  if (femu_toml_dt_number(t->s, hour.at, hour.len) > 23U) return dt_fail(t, at, "time", "hour between 00 and 23");
+  if (femu_toml_dt_number(t->s, minute.at, minute.len) > 59U) return dt_fail(t, at, "time", "minute between 00 and 59");
+  if (has_second && femu_toml_dt_number(t->s, second.at, second.len) > 60U) return dt_fail(t, at, "time", "second between 00 and 60");
   date->has_time = true;
   date->has_second = has_second;
-  date->hour = dt_value(t->s, &hour);
-  date->minute = dt_value(t->s, &minute);
-  date->second = has_second ? dt_value(t->s, &second) : 0U;
+  date->hour = femu_toml_dt_number(t->s, hour.at, hour.len);
+  date->minute = femu_toml_dt_number(t->s, minute.at, minute.len);
+  date->second = has_second ? femu_toml_dt_number(t->s, second.at, second.len) : 0U;
   return true;
 }
 
@@ -998,9 +938,9 @@ static bool dt_offset(toml_t *t, size_t at, toml_dt_lexer_t *lx, femu_toml_datet
   if (!dt_take(lx, DT_DIGITS, &minutes)) return dt_fail(t, at, "offset", "minute");
   if (hours.len != 2U) return dt_fail(t, at, "offset", "a two-digit hour (HH)");
   if (minutes.len != 2U) return dt_fail(t, at, "offset", "a two-digit minute (MM)");
-  if (dt_value(t->s, &hours) > 23U) return dt_fail(t, at, "offset", "hours between 00 and 23");
-  if (dt_value(t->s, &minutes) > 59U) return dt_fail(t, at, "offset", "minutes between 00 and 59");
-  int32_t minutes_east = (int32_t)(60U * dt_value(t->s, &hours) + dt_value(t->s, &minutes));
+  if (femu_toml_dt_number(t->s, hours.at, hours.len) > 23U) return dt_fail(t, at, "offset", "hours between 00 and 23");
+  if (femu_toml_dt_number(t->s, minutes.at, minutes.len) > 59U) return dt_fail(t, at, "offset", "minutes between 00 and 59");
+  int32_t minutes_east = (int32_t)(60U * femu_toml_dt_number(t->s, hours.at, hours.len) + femu_toml_dt_number(t->s, minutes.at, minutes.len));
   date->offset_minutes = negative ? -minutes_east : minutes_east;
   return true;
 }
@@ -1022,15 +962,15 @@ static bool toml_datetime(toml_t *t, size_t at, size_t end, femu_toml_datetime_t
     if (year.len != 4U) return dt_fail(t, at, "date", "a four-digit year (YYYY)");
     if (month.len != 2U) return dt_fail(t, at, "date", "a two-digit month (MM)");
     if (day.len != 2U) return dt_fail(t, at, "date", "a two-digit day (DD)");
-    uint32_t m = dt_value(t->s, &month), d = dt_value(t->s, &day);
+    uint32_t m = femu_toml_dt_number(t->s, month.at, month.len), d = femu_toml_dt_number(t->s, day.at, day.len);
     if (m < 1U || m > 12U) return dt_fail(t, at, "date", "month between 01 and 12");
-    uint32_t last = femu_toml_month_days(dt_value(t->s, &year), m);
+    uint32_t last = femu_toml_month_days(femu_toml_dt_number(t->s, year.at, year.len), m);
     if (d < 1U || d > last) {
       char expected[24];
       (void)snprintf(expected, sizeof(expected), "day between 01 and %02u", last);
       return dt_fail(t, at, "date", expected);
     }
-    date->year = dt_value(t->s, &year);
+    date->year = femu_toml_dt_number(t->s, year.at, year.len);
     date->month = m;
     date->day = d;
     date->has_date = has_date = true;
@@ -1066,8 +1006,9 @@ static bool toml_value(toml_t *t, toml_node_t *out, uint32_t depth) {
     out->value_kind = ch == '[' ? TOML_V_ARRAY : TOML_V_TABLE;
     return ok;
   }
-  size_t scalar_end = toml_scalar_end(t, start);
-  if (scalar_end > start && toml_scalar_is_datetime(t->s, start, scalar_end)) {
+  size_t scalar_end = femu_toml_scalar_end(t->s, t->len, start);
+  size_t digits = 0U;
+  if (scalar_end > start && femu_toml_scalar_is_datetime(t->s, start, scalar_end, &digits)) {
     if (!toml_datetime(t, start, scalar_end, &out->as.datetime)) return false;
     out->value_kind = TOML_V_DATETIME;
     return true;
@@ -1256,7 +1197,7 @@ static bool toml_key_value(toml_t *t, toml_node_t *current) {
   if (!toml_key(t, &key)) return false;
   if (toml_peek(t, 0U) != '=') return toml_fail_at(t, t->pos, "expected =");
   t->pos++;
-  toml_skip_spaces(t);
+  t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
   /* The decoder finishes the right-hand side before inserting the key. */
   size_t start = t->pos;
   toml_node_t *value = node_new(t, key.parts[key.count - 1U], TOML_VALUE);
@@ -1275,7 +1216,7 @@ static bool toml_convert(toml_t *t, const toml_node_t **result) {
   toml_node_t *current = root;
   toml_key_t pending = {0};
   while (t->pos < t->len) {
-    toml_skip_spaces(t);
+    t->pos = femu_toml_blank_end(t->s, t->len, t->pos);
     int ch = toml_peek(t, 0U);
     bool ok;
     if (ch == '#' || ch == '\n' || ch == '\r' || ch < 0) {
