@@ -1,0 +1,174 @@
+#ifndef FEMU_RTDB_REST_SCAN_H
+#define FEMU_RTDB_REST_SCAN_H
+/* The byte-level decisions of the REST layer (femu_rtdb_rest.c) on what a client sends: header names, the
+ * `Accept` header, the parts of an ID token and an opaque `auth` token. Each is proved with C-with-PAL. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "pal.h"
+
+/* An ASCII letter in lower case: what a header name is compared as. */
+#define FEMU_RTDB_REST_FOLD(b) (((b) >= 65 && (b) <= 90) ? (b) + 32 : (b))
+
+/* `b` with an ASCII capital letter lowered. */
+static inline uint8_t femu_rtdb_rest_fold(uint8_t b)
+  _ensures(return == FEMU_RTDB_REST_FOLD(b))
+{
+  return (b >= 65U && b <= 90U) ? (uint8_t)(b + 32U) : b;
+}
+
+/* Whether the name equals `lower` (written in lower case) with ASCII letters compared without case. */
+static inline bool femu_rtdb_rest_name_is(_array const uint8_t *name, size_t name_len, _array const uint8_t *lower,
+                                          size_t lower_len)
+  _requires(name._length == name_len && lower._length == lower_len)
+  _ensures(return == (name_len == lower_len && _forall(size_t j, j < name_len ==> FEMU_RTDB_REST_FOLD(name[j]) == lower[j])))
+{
+  if (name_len != lower_len) return false;
+  size_t i = 0U;
+  while (i < lower_len)
+    _invariant(i <= lower_len && name_len == lower_len && name._length == name_len && lower._length == lower_len)
+    _invariant(_forall(size_t j, j < i ==> FEMU_RTDB_REST_FOLD(name[j]) == lower[j]))
+    _decreases(lower_len - i)
+  {
+    if (femu_rtdb_rest_fold(name[i]) != lower[i]) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+/* The byte `text[at + i]`, lowered when `fold`. */
+#define FEMU_RTDB_REST_AT(text, at, i, fold) ((fold) ? FEMU_RTDB_REST_FOLD((text)[(at) + (i)]) : (text)[(at) + (i)])
+
+/* Whether `needle` stands in `text` at `at`, ASCII capitals of the text lowered when `fold`. */
+static inline bool femu_rtdb_rest_matches_at(_array const uint8_t *text, size_t at, _array const uint8_t *needle,
+                                             size_t needle_len, bool fold)
+  _requires(needle._length == needle_len && at + (_specint)needle_len <= text._length)
+  _ensures(return == _forall(size_t i, i < needle_len ==> FEMU_RTDB_REST_AT(text, at, i, fold) == needle[i]))
+{
+  size_t i = 0U;
+  while (i < needle_len)
+    _invariant(i <= needle_len && needle._length == needle_len)
+    _invariant(at + (_specint)needle_len <= text._length)
+    _invariant(_forall(size_t j, j < i ==> FEMU_RTDB_REST_AT(text, at, j, fold) == needle[j]))
+    _decreases(needle_len - i)
+  {
+    uint8_t b = fold ? femu_rtdb_rest_fold(text[at + i]) : text[at + i];
+    if (b != needle[i]) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+/* Whether `needle` stands anywhere in `text`, ASCII capitals of the text lowered when `fold`. */
+static inline bool femu_rtdb_rest_contains(_array const uint8_t *text, size_t text_len, _array const uint8_t *needle,
+                                           size_t needle_len, bool fold)
+  _requires(text._length == text_len && needle._length == needle_len)
+  _ensures(return == _exists(size_t at, at + (_specint)needle_len <= text_len &&
+                             _forall(size_t i, i < needle_len ==> FEMU_RTDB_REST_AT(text, at, i, fold) == needle[i])))
+{
+  if (needle_len > text_len) return false;
+  size_t at = 0U;
+  while (at <= text_len - needle_len)
+    _invariant(text._length == text_len && needle._length == needle_len && needle_len <= text_len)
+    _invariant(at <= text_len - needle_len + 1)
+    _invariant(_forall(size_t p, p < at ==> !_forall(size_t i, i < needle_len ==> FEMU_RTDB_REST_AT(text, p, i, fold) == needle[i])))
+    _decreases(text_len - needle_len + 1 - at)
+  {
+    if (femu_rtdb_rest_matches_at(text, at, needle, needle_len, fold)) return true;
+    at = at + 1U;
+  }
+  return false;
+}
+
+/* What a byte of a token's base64 stands for, as the reference reads it: both alphabets (`-` and `+` 62, `_` and `/`
+ * 63), FEMU_RTDB_REST_B64_PAD for the padding `=` it skips, FEMU_RTDB_REST_B64_INVALID for anything else. */
+#define FEMU_RTDB_REST_B64_PAD 64U
+#define FEMU_RTDB_REST_B64_INVALID 65U
+
+static inline uint32_t femu_rtdb_rest_b64_value(uint8_t b)
+  _ensures(b >= 65 && b <= 90 ==> return == b - 65)
+  _ensures(b >= 97 && b <= 122 ==> return == b - 71)
+  _ensures(b >= 48 && b <= 57 ==> return == b + 4)
+  _ensures((b == 45 || b == 43) ==> return == 62)
+  _ensures((b == 95 || b == 47) ==> return == 63)
+  _ensures(b == 61 ==> return == 64)
+  _ensures(!((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 43 || b == 95 ||
+             b == 47 || b == 61) ==> return == 65)
+{
+  if (b == 61U) return FEMU_RTDB_REST_B64_PAD;
+  if (b >= 65U && b <= 90U) return (uint32_t)b - 65U;
+  if (b >= 97U && b <= 122U) return (uint32_t)b - 97U + 26U;
+  if (b >= 48U && b <= 57U) return (uint32_t)b - 48U + 52U;
+  if (b == 45U || b == 43U) return 62U;
+  if (b == 95U || b == 47U) return 63U;
+  return FEMU_RTDB_REST_B64_INVALID;
+}
+
+/* How many dots a token holds, as a function for the contract below. */
+_include_pulse(RtdbRestDots,
+  module S = FStar.Seq
+  let rec dots (s: S.seq FStar.UInt8.t) (i acc: nat) : Tot nat (decreases (if i < S.length s then S.length s - i else 0)) =
+    if i >= S.length s then acc
+    else dots s (i + 1) (acc + (if FStar.UInt8.v (S.index s i) = 46 then 1 else 0))
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The dots of a token (an ID token is `header.claims.signature`): how many, and where the first two are. */
+static inline size_t femu_rtdb_rest_token_dots(_array const uint8_t *token, size_t len, _out size_t *first,
+                                               _out size_t *second)
+  _requires(token._length == len)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbRestDots.dots (reveal val_token) 0 0))
+  _ensures(return >= 1 ==> (*first < len && token[*first] == 46 && _forall(size_t j, j < *first ==> token[j] != 46)))
+  _ensures(return >= 2 ==> (*first < *second && *second < len && token[*second] == 46 &&
+                            _forall(size_t j, (*first < j && j < *second) ==> token[j] != 46)))
+  _ensures(return <= len)
+{
+  size_t dots = 0U;
+  size_t at_first = 0U;
+  size_t at_second = 0U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && token._length == len && dots <= i)
+    _invariant((_Bool)_inline_pulse(RtdbRestDots.dots (reveal val_token) 0 0 == RtdbRestDots.dots (reveal val_token) (SizeT.v $(i)) (SizeT.v $(dots))))
+    _invariant(dots == 0 ==> _forall(size_t j, j < i ==> token[j] != 46))
+    _invariant(dots >= 1 ==> (at_first < i && token[at_first] == 46 && _forall(size_t j, j < at_first ==> token[j] != 46)))
+    _invariant(dots == 1 ==> _forall(size_t j, (at_first < j && j < i) ==> token[j] != 46))
+    _invariant(dots >= 2 ==> (at_first < at_second && at_second < i && token[at_second] == 46 &&
+                              _forall(size_t j, (at_first < j && j < at_second) ==> token[j] != 46)))
+    _decreases(len - i)
+  {
+    bool dot = token[i] == 46U;
+    at_first = (dot && dots == 0U) ? i : at_first;
+    at_second = (dot && dots == 1U) ? i : at_second;
+    dots = dots + (dot ? 1U : 0U);
+    i = i + 1U;
+  }
+  *first = at_first;
+  *second = at_second;
+  return dots;
+}
+
+/* An ASCII letter or digit. */
+#define FEMU_RTDB_REST_ALNUM(b) (((b) >= 48 && (b) <= 57) || ((b) >= 97 && (b) <= 122) || ((b) >= 65 && (b) <= 90))
+
+/* Whether an `auth` parameter has the shape of an opaque token: 1 to 128 ASCII letters and digits. */
+static inline bool femu_rtdb_rest_opaque_token_shape(_array const uint8_t *token, size_t len)
+  _requires(token._length == len)
+  _ensures(return == (len >= 1 && len <= 128 && _forall(size_t j, j < len ==> FEMU_RTDB_REST_ALNUM(token[j]))))
+{
+  if (len < 1U || len > 128U) return false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= 128 && token._length == len)
+    _invariant(_forall(size_t j, j < i ==> FEMU_RTDB_REST_ALNUM(token[j])))
+    _decreases(len - i)
+  {
+    uint8_t b = token[i];
+    if (!((b >= 48U && b <= 57U) || (b >= 97U && b <= 122U) || (b >= 65U && b <= 90U))) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+#endif

@@ -53,6 +53,183 @@ uint64_t femu_rtdb_tree_key_bound(uint64_t key_bytes, uint64_t depth)
   return 1U + key_bytes + 8U * depth;
 }
 
+/* --- Stored keys and numbers, proved (the rest of the file uses them) --- */
+
+#define TREE_SEG_INT 0x01U
+#define TREE_SEG_TEXT 0x02U
+#define TREE_SEG_INT_HEAD 7U
+
+/* The length of the key of an integer segment, from its two bytes of length. */
+#define FEMU_RTDB_TREE_INT_LEN(seg) ((seg)[5] * 256 + (seg)[6])
+/* What femu_rtdb_tree_lead_decode makes of a byte. */
+#define FEMU_RTDB_TREE_LEAD_DECODED(b) (((b) < 238 || (b) > 244) ? (b) : ((b) <= 242 ? (b) + 2 : (b) - 5))
+
+/* The decimal digits of a key from `from` to `to`, as a function for the contract of array_index. */
+_include_pulse(RtdbTreeDigits,
+  module S = FStar.Seq
+  let rec value (s: S.seq FStar.UInt8.t) (from: nat) (to: nat) : Tot int (decreases (if to > from then to - from else 0)) =
+    if to <= from || to > S.length s then 0
+    else value s from (to - 1) * 10 + (FStar.UInt8.v (S.index s (to - 1)) - 48)
+  let rec pow10 (n: nat) : pos = if n = 0 then 1 else 10 * pow10 (n - 1)
+  let rec pow10_mono (a b: nat) : Lemma (requires a <= b) (ensures pow10 a <= pow10 b) (decreases b) =
+    if a = b then () else pow10_mono a (b - 1)
+  let pow10_18 () : Lemma (pow10 18 == 1000000000000000000) = assert_norm (pow10 18 == 1000000000000000000)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* Decodes the integer segment at the start of `seg` into `out`; its length, 0 when it is malformed. */
+static size_t tree_decode_int_key(_array const uint8_t *seg, size_t seg_len, _array uint8_t *out, size_t *key_len)
+  _requires(seg._length == seg_len && out._length >= seg_len && seg_len >= 3 && seg[0] == 1)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == ((seg_len >= 9 && FEMU_RTDB_TREE_INT_LEN(seg) >= 1 && FEMU_RTDB_TREE_INT_LEN(seg) <= seg_len - 8 &&
+                       seg[7 + FEMU_RTDB_TREE_INT_LEN(seg)] == 0) ? 8 + FEMU_RTDB_TREE_INT_LEN(seg) : 0))
+  _ensures(return != 0 ==> (*key_len == FEMU_RTDB_TREE_INT_LEN(seg) &&
+                            _forall(size_t j, j < *key_len ==> out[j] == seg[7 + j])))
+{
+  if (seg_len < TREE_SEG_INT_HEAD + 2U) {
+    return 0U;
+  }
+  size_t len = (size_t)seg[5] * 256U + (size_t)seg[6];
+  if (len == 0U || len > seg_len - TREE_SEG_INT_HEAD - 1U || seg[TREE_SEG_INT_HEAD + len] != 0U) {
+    return 0U;
+  }
+  size_t j = 0U;
+  while (j < len)
+    _invariant(j <= len && len + 8 <= seg_len && seg_len == seg._length && out._length == _old(out._length) && out._length >= seg_len)
+    _invariant(len == FEMU_RTDB_TREE_INT_LEN(seg) && len >= 1 && seg[7 + len] == 0)
+    _invariant(_forall(size_t k, k < j ==> out[k] == seg[7 + k]))
+    _decreases(len - j)
+  {
+    out[j] = seg[TREE_SEG_INT_HEAD + j];
+    j = j + 1U;
+  }
+  *key_len = len;
+  return TREE_SEG_INT_HEAD + len + 1U;
+}
+
+/* Decodes the bytes of a text segment from `seg[1]` up to its terminator into `out`; their count. */
+static size_t tree_decode_text_bytes(_array const uint8_t *seg, size_t seg_len, _array uint8_t *out)
+  _requires(seg._length == seg_len && out._length >= seg_len && seg_len >= 1)
+  _ensures(out._length == _old(out._length))
+  _ensures(return + 1 <= seg_len)
+  _ensures(return + 1 < seg_len ==> seg[return + 1] == 0)
+  _ensures(_forall(size_t j, j < return ==> (seg[1 + j] != 0 && out[j] == FEMU_RTDB_TREE_LEAD_DECODED(seg[1 + j]))))
+  _ensures(_forall(size_t j, (1 <= j && j <= return) ==> seg[j] != 0))
+{
+  size_t len = 0U;
+  while (1U + len < seg_len && seg[1U + len] != 0U)
+    _invariant(len + 1 <= seg_len && seg_len == seg._length && out._length == _old(out._length) && out._length >= seg_len)
+    _invariant(_forall(size_t j, (1 <= j && j <= len) ==> seg[j] != 0))
+    _invariant(_forall(size_t j, j < len ==> (seg[1 + j] != 0 && out[j] == FEMU_RTDB_TREE_LEAD_DECODED(seg[1 + j]))))
+    _decreases(seg_len - len)
+  {
+    out[len] = femu_rtdb_tree_lead_decode(seg[1U + len]);
+    len = len + 1U;
+  }
+  return len;
+}
+
+/* The key of the segment at the start of `seg`, decoded into `out`; the segment's length, 0 when it is malformed. */
+static size_t tree_decode_key(_array const uint8_t *seg, size_t seg_len, _array uint8_t *out, size_t *key_len)
+  _requires(seg._length == seg_len && out._length >= seg_len)
+  _ensures(out._length == _old(out._length))
+  _ensures(seg_len < 3 ==> return == 0)
+  _ensures((seg_len >= 3 && seg[0] != 1 && seg[0] != 2) ==> return == 0)
+  _ensures((seg_len >= 3 && seg[0] == 1) ==>
+           return == ((seg_len >= 9 && FEMU_RTDB_TREE_INT_LEN(seg) >= 1 && FEMU_RTDB_TREE_INT_LEN(seg) <= seg_len - 8 &&
+                       seg[7 + FEMU_RTDB_TREE_INT_LEN(seg)] == 0) ? 8 + FEMU_RTDB_TREE_INT_LEN(seg) : 0))
+  _ensures((seg_len >= 3 && seg[0] == 1 && return != 0) ==>
+           (*key_len == FEMU_RTDB_TREE_INT_LEN(seg) && _forall(size_t j, j < *key_len ==> out[j] == seg[7 + j])))
+  _ensures((seg_len >= 3 && seg[0] == 2) ==>
+           ((return == 0) == (seg[1] == 0 || _forall(size_t j, (1 <= j && j < seg_len) ==> seg[j] != 0))))
+  _ensures((seg_len >= 3 && seg[0] == 2 && return != 0) ==>
+           (return >= 3 && return <= seg_len && seg[return - 1] == 0 && *key_len == return - 2 &&
+            _forall(size_t j, j < *key_len ==> (seg[1 + j] != 0 && out[j] == FEMU_RTDB_TREE_LEAD_DECODED(seg[1 + j])))))
+{
+  if (seg_len < 3U) {
+    return 0U;
+  }
+  if (seg[0] == TREE_SEG_INT) {
+    return tree_decode_int_key(seg, seg_len, out, key_len);
+  }
+  if (seg[0] != TREE_SEG_TEXT) {
+    return 0U;
+  }
+  size_t len = tree_decode_text_bytes(seg, seg_len, out);
+  if (len == 0U || 1U + len >= seg_len) {
+    return 0U;
+  }
+  *key_len = len;
+  return len + 2U;
+}
+
+/* (The interface of femu_rtdb_tree.h; the proof is tree_decode_key's.) */
+size_t femu_rtdb_tree_decode_key(const uint8_t *seg, size_t seg_len, uint8_t *out, size_t *key_len) {
+  return tree_decode_key(seg, seg_len, out, key_len);
+}
+
+/* The length of the segment at the start of `seg` (a stored key, so well formed): an integer segment's from its
+ * length bytes, a text segment's up to and with its terminator (or one past the end when none is there). */
+static size_t seg_length(_array const uint8_t *seg, size_t seg_len)
+  _requires(seg._length == seg_len && seg_len < 4294967295)
+  _ensures((seg_len >= 7 && seg[0] == 1) ==> return == 8 + FEMU_RTDB_TREE_INT_LEN(seg))
+  _ensures(!(seg_len >= 7 && seg[0] == 1) ==>
+           (return >= 2 && (return <= seg_len + 1 || (seg_len == 0 && return == 2)) && _forall(size_t j, (1 <= j && j < return - 1) ==> seg[j] != 0) &&
+            (return - 1 >= seg_len || seg[return - 1] == 0)))
+{
+  if (seg_len >= TREE_SEG_INT_HEAD && seg[0] == TREE_SEG_INT) {
+    return TREE_SEG_INT_HEAD + ((size_t)seg[5] * 256U + (size_t)seg[6]) + 1U;
+  }
+  size_t len = 1U;
+  while (len < seg_len && seg[len] != 0U)
+    _invariant(len >= 1 && (len <= seg_len || (seg_len == 0 && len == 1)) && seg_len == seg._length)
+    _invariant(!(seg_len >= 7 && seg[0] == 1))
+    _invariant(_forall(size_t j, (1 <= j && j < len) ==> seg[j] != 0))
+    _decreases(seg_len + 1 - len)
+  {
+    len = len + 1U;
+  }
+  return len + 1U;
+}
+
+static uint64_t sat_add(uint64_t a, uint64_t b)
+  _ensures(a + (_specint)b > 18446744073709551615 ==> return == 18446744073709551615)
+  _ensures(a + (_specint)b <= 18446744073709551615 ==> return == a + b)
+{
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+/* The index a key spells when it is a canonical array index (`0|[1-9][0-9]*`) below `bound`; false otherwise. `*out`
+ * gets the value whenever the key is a canonical index of at most 19 digits. */
+static bool array_index(_array const uint8_t *key, size_t len, uint64_t bound, uint64_t *out)
+  _requires(key._length == len)
+  _ensures(return == (len >= 1 && len <= 19 && !(key[0] == 48 && len > 1) &&
+                      _forall(size_t j, j < len ==> (key[j] >= 48 && key[j] <= 57)) &&
+                      (_Bool)_inline_pulse(RtdbTreeDigits.value (reveal val_key) 0 (SizeT.v $(len)) < UInt64.v $(bound))))
+  _ensures(return ==> (_Bool)_inline_pulse(UInt64.v $(*out) == RtdbTreeDigits.value (reveal val_key) 0 (SizeT.v $(len))))
+{
+  if (len == 0U || len > 19U || (key[0] == '0' && len > 1U)) {
+    return false;
+  }
+  uint64_t value = 0U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= 19 && len == key._length)
+    _invariant(_forall(size_t j, j < i ==> (key[j] >= 48 && key[j] <= 57)))
+    _invariant((_Bool)_inline_pulse(UInt64.v $(value) == RtdbTreeDigits.value (reveal val_key) 0 (SizeT.v $(i))))
+    _invariant((_Bool)_inline_pulse(UInt64.v $(value) < RtdbTreeDigits.pow10 (SizeT.v $(i))))
+    _decreases(len - i)
+  {
+    if (key[i] < '0' || key[i] > '9') {
+      return false;
+    }
+    _ghost_stmt(RtdbTreeDigits.pow10_mono (SizeT.v $(i)) 18; RtdbTreeDigits.pow10_18 ());
+    value = value * 10U + (uint64_t)(key[i] - '0');
+    i = i + 1U;
+  }
+  *out = value;
+  return value < bound;
+}
+
 #ifndef C2PULSE
 
 /* --- Allocation steps (the test hook fails a chosen one) --- */
@@ -130,49 +307,6 @@ size_t femu_rtdb_tree_encode_key(const uint8_t *key, size_t len, uint8_t *out) {
   }
   out[1U + len] = 0U;
   return len + 2U;
-}
-
-size_t femu_rtdb_tree_decode_key(const uint8_t *seg, size_t seg_len, uint8_t *out, size_t *key_len) {
-  if (seg_len < 3U) {
-    return 0U;
-  }
-  if (seg[0] == SEG_INT) {
-    if (seg_len < SEG_INT_HEAD + 2U) {
-      return 0U;
-    }
-    size_t len = ((size_t)seg[5] << 8) | (size_t)seg[6];
-    if (len == 0U || len > seg_len - SEG_INT_HEAD - 1U || seg[SEG_INT_HEAD + len] != 0U) {
-      return 0U;
-    }
-    memcpy(out, seg + SEG_INT_HEAD, len);
-    *key_len = len;
-    return SEG_INT_HEAD + len + 1U;
-  }
-  if (seg[0] != SEG_TEXT) {
-    return 0U;
-  }
-  size_t len = 0U;
-  while (1U + len < seg_len && seg[1U + len] != 0U) {
-    out[len] = femu_rtdb_tree_lead_decode(seg[1U + len]);
-    len++;
-  }
-  if (len == 0U || 1U + len >= seg_len) {
-    return 0U;
-  }
-  *key_len = len;
-  return len + 2U;
-}
-
-/* The length of the segment at the start of `seg` (a stored key, so well formed). */
-static size_t seg_length(const uint8_t *seg, size_t seg_len) {
-  if (seg_len >= SEG_INT_HEAD && seg[0] == SEG_INT) {
-    return SEG_INT_HEAD + (((size_t)seg[5] << 8) | (size_t)seg[6]) + 1U;
-  }
-  size_t len = 1U;
-  while (len < seg_len && seg[len] != 0U) {
-    len++;
-  }
-  return len + 1U;
 }
 
 /* Appends the segment of `key` to the encoded path `buf`; false for an invalid key or one that does not fit. */
@@ -331,6 +465,7 @@ static void rec_read(femu_slice_t rec, femu_rtdb_node_info_t *out) {
   }
 }
 
+/* memcmp, not a byte loop: leaf strings run to megabytes. */
 static bool text_equal(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
   return a_len == b_len && (a_len == 0U || memcmp(a, b, a_len) == 0);
 }
@@ -553,8 +688,6 @@ size_t femu_rtdb_tree_child_count(const femu_rtdb_tree_t *tree, const femu_rtdb_
   return count;
 }
 
-static uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
-
 static uint64_t retained_at(const femu_cow_btree_t *store, uint8_t *key, size_t key_len) {
   femu_rtdb_node_info_t info;
   if (!info_at(store, key, key_len, &info)) {
@@ -664,22 +797,6 @@ static int member_cmp(const void *x, const void *y) {
   const femu_rtdb_member_t *a = (const femu_rtdb_member_t *)x;
   const femu_rtdb_member_t *b = (const femu_rtdb_member_t *)y;
   return femu_slice_cmp(femu_slice_from_bytes(a->key, a->key_len), femu_slice_from_bytes(b->key, b->key_len));
-}
-
-/* The index a key spells when it is a canonical array index (`0|[1-9][0-9]*`) below `bound`; false otherwise. */
-static bool array_index(const uint8_t *key, size_t len, uint64_t bound, uint64_t *out) {
-  uint64_t value = 0U;
-  if (len == 0U || len > 19U || (key[0] == '0' && len > 1U)) {
-    return false;
-  }
-  for (size_t i = 0U; i < len; i++) {
-    if (key[i] < '0' || key[i] > '9') {
-      return false;
-    }
-    value = value * 10U + (uint64_t)(key[i] - '0');
-  }
-  *out = value;
-  return value < bound;
 }
 
 /* `array_length` (node.rs:669): the length index-keyed children render as in the plain format, or 0 when they render

@@ -53,7 +53,11 @@ bool femu_rtdb_rules_java_format(uint32_t cp) {
 }
 
 /* Whether `c` ends a line (and so a string literal or a `//` comment). */
-static bool is_line_terminator(uint32_t c) { return c == '\n' || c == '\r' || c == 0x2028U || c == 0x2029U; }
+static bool is_line_terminator(uint32_t c)
+  _ensures(return == (c == 10 || c == 13 || c == 8232 || c == 8233))
+{
+  return c == '\n' || c == '\r' || c == 0x2028U || c == 0x2029U;
+}
 
 /* The format characters the reader drops from names and regular-expression literals and skips between tokens:
  * Java's FORMAT characters above U+007F, U+FEFF aside (white space there). A string literal keeps them. */
@@ -66,9 +70,23 @@ static bool is_space(uint32_t c) {
          femu_rtdb_rules_java_space_separator(c) || is_line_terminator(c) || is_format(c);
 }
 
-static bool is_ascii_digit(uint32_t c) { return c >= '0' && c <= '9'; }
-static bool is_ascii_alpha(uint32_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
-static bool is_octal_digit(uint32_t c) { return c >= '0' && c <= '7'; }
+static bool is_ascii_digit(uint32_t c)
+  _ensures(return == (c >= 48 && c <= 57))
+{
+  return c >= '0' && c <= '9';
+}
+
+static bool is_ascii_alpha(uint32_t c)
+  _ensures(return == ((c >= 97 && c <= 122) || (c >= 65 && c <= 90)))
+{
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool is_octal_digit(uint32_t c)
+  _ensures(return == (c >= 48 && c <= 55))
+{
+  return c >= '0' && c <= '7';
+}
 
 /* --- Tokens --- */
 
@@ -607,26 +625,68 @@ static bool lex_string(parser_t *p, size_t start, uint32_t quote, token_t *out) 
 #define REGEX_ILLEGAL "Illegal regular expression, "
 #define REGEX_ANCHOR REGEX_ILLEGAL "unescaped ^, ^ can only appear at the end of regular expressions"
 
+/* The scan of the anchors below, as a function on the pattern: whether a `^` past the start or a `$` stands outside a
+ * class before `len`, a `\` taking the character after it. */
+_include_pulse(RtdbRulesAnchors,
+  module S = FStar.Seq
+  (* 1 when misplaced, 0 otherwise; `cls` is 1 inside a class. (No `bool`: the C preprocessor would rewrite it.) *)
+  let rec misplaced (s: S.seq FStar.UInt32.t) (len: nat) (i: nat) (cls: nat)
+    : Tot nat (decreases (if i < len then len - i else 0)) =
+    if i >= len || len > S.length s then 0
+    else
+      let c = FStar.UInt32.v (S.index s i) in
+      if c = 92 then misplaced s len (i + 2) cls
+      else if c = 91 then misplaced s len (i + 1) 1
+      else if c = 93 then misplaced s len (i + 1) 0
+      else if (c = 94 && cls = 0 && i > 0) || (c = 36 && cls = 0) then 1
+      else misplaced s len (i + 1) cls
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* How many `\` end the first `len` characters of `pattern`. */
+static size_t regex_trailing_backslashes(_array const uint32_t *pattern, size_t len)
+  _requires(len <= pattern._length)
+  _ensures(return <= len)
+  _ensures(_forall(size_t j, j < return ==> pattern[len - 1 - j] == 92))
+  _ensures(return < len ==> pattern[len - 1 - return] != 92)
+{
+  size_t trailing = 0U;
+  while (trailing < len && pattern[len - 1U - trailing] == '\\')
+    _invariant(trailing <= len && len <= pattern._length)
+    _invariant(_forall(size_t j, j < trailing ==> pattern[len - 1 - j] == 92))
+    _decreases(len - trailing)
+  {
+    trailing++;
+  }
+  return trailing;
+}
+
+/* Whether a `^` past the start or a `$` stands outside a class in the first `len` characters of `pattern`. */
+static bool regex_anchor_misplaced(_array const uint32_t *pattern, size_t len)
+  _requires(len <= pattern._length)
+  _ensures(return == (_Bool)_inline_pulse(RtdbRulesAnchors.misplaced (reveal val_pattern) (SizeT.v $(len)) 0 0 = 1))
+{
+  bool in_class = false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len + 1 && len <= pattern._length)
+    _invariant((_Bool)_inline_pulse(RtdbRulesAnchors.misplaced (reveal val_pattern) (SizeT.v $(len)) 0 0 =
+                                    RtdbRulesAnchors.misplaced (reveal val_pattern) (SizeT.v $(len)) (SizeT.v $(i)) (if $(in_class) then 1 else 0)))
+    _decreases(len + 1 - i)
+  {
+    uint32_t c = pattern[i];
+    if (!in_class && (c == '$' || (c == '^' && i > 0U))) return true;
+    in_class = c == '[' ? true : (c == ']' ? false : in_class);
+    i += c == '\\' ? 2U : 1U; /* a `\` takes the character after it */
+  }
+  return false;
+}
+
 /* The anchors of a pattern, as the official emulator checks them: a final `$` is the end anchor (escaped or not, so
  * `/a\$/` leaves a dangling escape), and otherwise `^` may stand only first and `$` nowhere, outside a class. */
 static char *regex_check_anchors(const uint32_t *pattern, size_t len) {
   if (len > 0U && pattern[len - 1U] == '$') len--;
-  size_t trailing = 0U;
-  while (trailing < len && pattern[len - 1U - trailing] == '\\') trailing++;
-  if (trailing % 2U == 1U) return format_message(REGEX_ILLEGAL "unexpected end-of-string");
-  bool in_class = false;
-  for (size_t i = 0U; i < len; i++) {
-    uint32_t c = pattern[i];
-    if (c == '\\') {
-      i++;
-    } else if (c == '[') {
-      in_class = true;
-    } else if (c == ']') {
-      in_class = false;
-    } else if ((c == '^' && !in_class && i > 0U) || (c == '$' && !in_class)) {
-      return format_message(REGEX_ANCHOR);
-    }
-  }
+  if (regex_trailing_backslashes(pattern, len) % 2U == 1U) return format_message(REGEX_ILLEGAL "unexpected end-of-string");
+  if (regex_anchor_misplaced(pattern, len)) return format_message(REGEX_ANCHOR);
   return NULL;
 }
 
@@ -637,74 +697,206 @@ typedef struct {
   bool failed;
 } shape_t;
 
-static bool shape_is(const shape_t *s, size_t i, uint32_t c) { return i < s->n && s->chars[i] == c; }
+static bool shape_is(_array const uint32_t *chars, size_t n, size_t i, uint32_t c)
+  _requires(n == chars._length)
+  _ensures(return == (i < n && chars[i] == c))
+{
+  return i < n && chars[i] == c;
+}
 
 static void shape_fail(shape_t *s, char *message) {
   s->failed = true;
   s->error = message;
 }
 
-/* The end of one character of a class, which an optional `\` escapes. */
-static size_t shape_class_char_end(shape_t *s, size_t i) {
-  if (shape_is(s, i, '\\')) i++;
-  if (i >= s->n) {
-    shape_fail(s, format_message(REGEX_ILLEGAL "unexpected end-of-string"));
+/* Where the character at `i` stands once an escaping `\` before it is passed. */
+#define SHAPE_PAST_ESCAPE(chars, n, i) (((i) < (n) && (chars)[(i)] == 92) ? (i) + 1 : (i))
+
+/* The end of one character of a class, which an optional `\` escapes; `*ok` false (and the place of the missing
+ * character) at the end of the pattern. */
+static size_t shape_class_char_end(_array const uint32_t *chars, size_t n, size_t i, _out bool *ok)
+  _requires(n == chars._length && i <= n)
+  _ensures(*ok == (SHAPE_PAST_ESCAPE(chars, n, i) < n))
+  _ensures(*ok ==> return == SHAPE_PAST_ESCAPE(chars, n, i) + 1)
+  _ensures(!*ok ==> return == SHAPE_PAST_ESCAPE(chars, n, i))
+  _ensures(return <= n)
+{
+  if (shape_is(chars, n, i, '\\')) i++;
+  if (i >= n) {
+    *ok = false;
     return i;
   }
+  *ok = true;
   return i + 1U;
 }
 
+/* Whether `c`, after a `\` in a class, names a class: `d`, `s`, `w`, `D`, `S` or `W`. */
+#define SHAPE_CLASS_NAME(c) ((c) == 100 || (c) == 115 || (c) == 119 || (c) == 68 || (c) == 83 || (c) == 87)
+
+/* What follows the first character of a class member that ends at `i`: `-` and a second character make a range,
+ * unless `]` follows the `-`. `*ok` false when the pattern ends where the second character is wanted. */
+static size_t shape_range_end(_array const uint32_t *chars, size_t n, size_t i, _out bool *ok)
+  _requires(n == chars._length && i <= n)
+  _ensures(return <= n)
+  _ensures(!(i < n && chars[i] == 45) ==> (*ok && return == i))
+  _ensures((i < n && chars[i] == 45 && i + 1 < n && chars[i + 1] == 93) ==> (*ok && return == i + 1))
+  _ensures((i < n && chars[i] == 45 && !(i + 1 < n && chars[i + 1] == 93)) ==>
+           (*ok == (SHAPE_PAST_ESCAPE(chars, n, i + 1) < n) &&
+            return == SHAPE_PAST_ESCAPE(chars, n, i + 1) + (*ok ? 1 : 0)))
+{
+  *ok = true;
+  if (!shape_is(chars, n, i, '-')) return i;
+  if (shape_is(chars, n, i + 1U, ']')) return i + 1U;
+  return shape_class_char_end(chars, n, i + 1U, ok);
+}
+
 /* The end of the class member at `i`: after a `\`, `d`, `s`, `w`, `D`, `S` or `W` names a class; otherwise one
- * character follows, itself optionally escaped. `-` and a second character make a range, unless `]` follows. */
-static size_t shape_class_member_end(shape_t *s, size_t i) {
-  if (shape_is(s, i, '\\')) {
+ * character follows, itself optionally escaped, and then perhaps the rest of a range. `*ok` false when the pattern
+ * ends where a character is wanted. */
+static size_t shape_class_member_end(_array const uint32_t *chars, size_t n, size_t i, _out bool *ok)
+  _requires(n == chars._length && i <= n)
+  _ensures(return <= n)
+  _ensures((i + 1 < n && chars[i] == 92 && SHAPE_CLASS_NAME(chars[i + 1])) ==> (*ok && return == i + 2))
+  _ensures(!(i + 1 < n && chars[i] == 92 && SHAPE_CLASS_NAME(chars[i + 1])) &&
+           SHAPE_PAST_ESCAPE(chars, n, SHAPE_PAST_ESCAPE(chars, n, i)) >= n ==>
+           (!*ok && return == SHAPE_PAST_ESCAPE(chars, n, SHAPE_PAST_ESCAPE(chars, n, i))))
+  _ensures(!(i + 1 < n && chars[i] == 92 && SHAPE_CLASS_NAME(chars[i + 1])) &&
+           SHAPE_PAST_ESCAPE(chars, n, SHAPE_PAST_ESCAPE(chars, n, i)) < n ==>
+           return > SHAPE_PAST_ESCAPE(chars, n, SHAPE_PAST_ESCAPE(chars, n, i)))
+{
+  if (shape_is(chars, n, i, '\\')) {
     i++;
-    if (i < s->n) {
-      uint32_t c = s->chars[i];
-      if (c == 'd' || c == 's' || c == 'w' || c == 'D' || c == 'S' || c == 'W') return i + 1U;
+    if (i < n) {
+      uint32_t c = chars[i];
+      if (c == 'd' || c == 's' || c == 'w' || c == 'D' || c == 'S' || c == 'W') {
+        *ok = true;
+        return i + 1U;
+      }
     }
   }
-  i = shape_class_char_end(s, i);
-  if (s->failed) return i;
-  if (shape_is(s, i, '-')) {
-    i++;
-    if (!shape_is(s, i, ']')) i = shape_class_char_end(s, i);
-  }
-  return i;
+  i = shape_class_char_end(chars, n, i, ok);
+  if (!*ok) return i;
+  return shape_range_end(chars, n, i, ok);
 }
 
-/* The end of the repetitions (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) at `i`. */
-static size_t shape_repetitions_end(shape_t *s, size_t i) {
-  while (i < s->n) {
-    uint32_t c = s->chars[i];
-    if (c == '*' || c == '+' || c == '?') {
-      i++;
-    } else if (c == '{') {
-      size_t after = i + 1U;
-      while (after < s->n && is_ascii_digit(s->chars[after])) after++;
-      if (after == i + 1U) {
-        shape_fail(s, format_message(REGEX_ILLEGAL "integer expected at position %zu", i + 1U));
-        return i;
-      }
-      size_t at = after;
-      if (shape_is(s, at, ',')) {
-        at++;
-        while (at < s->n && is_ascii_digit(s->chars[at])) at++;
-      }
-      if (!shape_is(s, at, '}')) {
-        shape_fail(s, format_message(REGEX_ILLEGAL "expected '}' at position %zu", at));
-        return i;
-      }
-      i = at + 1U;
-    } else {
-      break;
-    }
+/* The first index from `i` on that holds no ASCII digit. */
+static size_t shape_digits_end(_array const uint32_t *chars, size_t n, size_t i)
+  _requires(n == chars._length && i <= n)
+  _ensures(i <= return && return <= n)
+  _ensures(return < n ==> (chars[return] < 48 || chars[return] > 57))
+  _ensures(_forall(size_t j, (i <= j && j < return) ==> (chars[j] >= 48 && chars[j] <= 57)))
+{
+  size_t at = i;
+  while (at < n && is_ascii_digit(chars[at]))
+    _invariant(i <= at && at <= n && n == chars._length)
+    _invariant(_forall(size_t j, (i <= j && j < at) ==> (chars[j] >= 48 && chars[j] <= 57)))
+    _decreases(n - at)
+  {
+    at++;
   }
-  return i;
+  return at;
 }
 
-static bool shape_names_whitespace(const shape_t *s, size_t i) {
-  return shape_is(s, i, '\\') && (shape_is(s, i + 1U, 's') || shape_is(s, i + 1U, 'S'));
+/* The ways the repetitions after an atom can be malformed. */
+#define SHAPE_REPEAT_OK 0
+#define SHAPE_REPEAT_NO_INTEGER 1 /* `{` without a digit after it */
+#define SHAPE_REPEAT_NO_CLOSE 2   /* `{n`, `{n,` or `{n,m` without `}` */
+
+/* Whether `c` starts a repetition: `*`, `+`, `?` or `{`. */
+#define SHAPE_REPEAT_START(c) ((c) == 42 || (c) == 43 || (c) == 63 || (c) == 123)
+
+/* The end of the counted repetition whose `{` is at `i` (`{n}`, `{n,}` or `{n,m}`), past its `}`. When it is malformed,
+ * `*issue` says how, the answer is `i` and `*at` is the position the refusal names. */
+static size_t shape_count_end(_array const uint32_t *chars, size_t n, size_t i, _out int *issue, _out size_t *at)
+  _requires(n == chars._length && i < n && chars[i] == 123)
+  _ensures(*issue == 0 || *issue == 1 || *issue == 2)
+  _ensures((*issue != 0) == (return == i))
+  _ensures(*issue == 0 ==> (i + 2 < return && return <= n))
+  _ensures(i <= return && return <= n)
+  _ensures(return > i ==> chars[return - 1] == 125)
+  _ensures(*issue == 0 ==> _forall(size_t j, (i < j && j < return - 1) ==> ((chars[j] >= 48 && chars[j] <= 57) || chars[j] == 44)))
+  _ensures((*issue == 1) == (i + 1 == n || chars[i + 1] < 48 || chars[i + 1] > 57))
+  _ensures(*issue == 1 ==> *at == i + 1)
+  _ensures(*issue == 2 ==> (i + 1 < *at && *at <= n && (*at == n || chars[*at] != 125)))
+  _ensures(*issue == 2 ==> _forall(size_t j, (i < j && j < *at) ==> ((chars[j] >= 48 && chars[j] <= 57) || chars[j] == 44)))
+  _ensures(*issue == 2 && *at < n ==> (chars[*at] < 48 || chars[*at] > 57))
+{
+  size_t after = shape_digits_end(chars, n, i + 1U);
+  if (after == i + 1U) {
+    *issue = SHAPE_REPEAT_NO_INTEGER;
+    *at = i + 1U;
+    return i;
+  }
+  size_t end = shape_is(chars, n, after, ',') ? shape_digits_end(chars, n, after + 1U) : after;
+  if (!shape_is(chars, n, end, '}')) {
+    *issue = SHAPE_REPEAT_NO_CLOSE;
+    *at = end;
+    return i;
+  }
+  *issue = SHAPE_REPEAT_OK;
+  *at = 0U;
+  return end + 1U;
+}
+
+/* The end of the one repetition at `i` (`*`, `+`, `?` or a counted one), `i` when none starts there. When a counted
+ * one is malformed, `*issue` says how, the answer is `i` and `*at` is the position the refusal names. */
+static size_t shape_repetition_end(_array const uint32_t *chars, size_t n, size_t i, _out int *issue, _out size_t *at)
+  _requires(n == chars._length && i <= n)
+  _ensures(i <= return && return <= n)
+  _ensures(*issue == 0 || *issue == 1 || *issue == 2)
+  _ensures(return > i ==> (*issue == 0 && (chars[i] == 42 || chars[i] == 43 || chars[i] == 63 || chars[i] == 123)))
+  _ensures(return > i ==> (chars[return - 1] == 42 || chars[return - 1] == 43 || chars[return - 1] == 63 || chars[return - 1] == 125))
+  _ensures((return == i && *issue == 0) == (i == n || !SHAPE_REPEAT_START(chars[i])))
+  _ensures(*issue != 0 ==> (return == i && i < n && chars[i] == 123))
+  _ensures(*issue == 1 ==> (*at == i + 1 && (i + 1 == n || chars[i + 1] < 48 || chars[i + 1] > 57)))
+  _ensures(*issue == 2 ==> (i + 1 < *at && *at <= n && (*at == n || chars[*at] != 125)))
+{
+  *at = 0U;
+  *issue = SHAPE_REPEAT_OK;
+  if (i >= n) return i;
+  uint32_t c = chars[i];
+  if (c == '*' || c == '+' || c == '?') return i + 1U;
+  if (c != '{') return i;
+  return shape_count_end(chars, n, i, issue, at);
+}
+
+/* The end of the repetitions (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) at `i`. When a counted one is malformed,
+ * `*issue` says how, the answer is where it starts (its `{`) and `*at` is the position the refusal names. */
+static size_t shape_repetitions_end(_array const uint32_t *chars, size_t n, size_t i, _out int *issue, _out size_t *at)
+  _requires(n == chars._length && i <= n)
+  _ensures(i <= return && return <= n)
+  _ensures(return > i ==> (chars[return - 1] == 42 || chars[return - 1] == 43 || chars[return - 1] == 63 ||
+                           chars[return - 1] == 125))
+  _ensures(*issue == 0 || *issue == 1 || *issue == 2)
+  _ensures(*issue == 0 ==> (return == n || !SHAPE_REPEAT_START(chars[return])))
+  _ensures(*issue != 0 ==> (return < n && chars[return] == 123))
+  _ensures(*issue == 1 ==> (*at == return + 1 && (return + 1 == n || chars[return + 1] < 48 || chars[return + 1] > 57)))
+  _ensures(*issue == 2 ==> (return + 1 < *at && *at <= n && (*at == n || chars[*at] != 125)))
+{
+  size_t pos = i;
+  size_t next = shape_repetition_end(chars, n, pos, issue, at);
+  while (next != pos)
+    _invariant(i <= pos && pos <= next && next <= n && n == chars._length)
+    _invariant(pos > i ==> (chars[pos - 1] == 42 || chars[pos - 1] == 43 || chars[pos - 1] == 63 || chars[pos - 1] == 125))
+    _invariant(next > pos ==> (chars[next - 1] == 42 || chars[next - 1] == 43 || chars[next - 1] == 63 || chars[next - 1] == 125))
+    _invariant(*issue == 0 || *issue == 1 || *issue == 2)
+    _invariant((next == pos && *issue == 0) == (pos == n || !SHAPE_REPEAT_START(chars[pos])))
+    _invariant(*issue != 0 ==> (next == pos && pos < n && chars[pos] == 123))
+    _invariant(*issue == 1 ==> (*at == pos + 1 && (pos + 1 == n || chars[pos + 1] < 48 || chars[pos + 1] > 57)))
+    _invariant(*issue == 2 ==> (pos + 1 < *at && *at <= n && (*at == n || chars[*at] != 125)))
+    _decreases(n - pos)
+  {
+    pos = next;
+    next = shape_repetition_end(chars, n, pos, issue, at);
+  }
+  return pos;
+}
+
+static bool shape_names_whitespace(_array const uint32_t *chars, size_t n, size_t i)
+  _requires(n == chars._length && i < n)
+  _ensures(return == (chars[i] == 92 && i + 1 < n && (chars[i + 1] == 115 || chars[i + 1] == 83)))
+{
+  return shape_is(chars, n, i, '\\') && (shape_is(chars, n, i + 1U, 's') || shape_is(chars, n, i + 1U, 'S'));
 }
 
 /* Reads the wrapped pattern as the official emulator's grammar does: an unclosed group is "expected ')' at position
@@ -726,11 +918,15 @@ static void shape_scan(shape_t *s) {
     uint32_t c = s->chars[i];
     if (c == '[') {
       i++;
-      if (shape_is(s, i, '^')) i++;
+      if (shape_is(s->chars, s->n, i, '^')) i++;
       for (;;) {
-        if (shape_names_whitespace(s, i)) whitespace_class = true;
-        i = shape_class_member_end(s, i);
-        if (s->failed) return;
+        if (i < s->n && shape_names_whitespace(s->chars, s->n, i)) whitespace_class = true;
+        bool ok;
+        i = shape_class_member_end(s->chars, s->n, i, &ok);
+        if (!ok) {
+          shape_fail(s, format_message(REGEX_ILLEGAL "unexpected end-of-string"));
+          return;
+        }
         if (i >= s->n || s->chars[i] == ']') break;
       }
       if (i >= s->n) {
@@ -738,7 +934,7 @@ static void shape_scan(shape_t *s) {
         return;
       }
       i++;
-    } else if (c == '(' && shape_is(s, i + 1U, ')')) {
+    } else if (c == '(' && shape_is(s->chars, s->n, i + 1U, ')')) {
       i += 2U;
     } else if (c == '(') {
       depth++;
@@ -749,7 +945,7 @@ static void shape_scan(shape_t *s) {
         shape_fail(s, format_message(REGEX_ILLEGAL "unexpected end-of-string"));
         return;
       }
-      if (shape_names_whitespace(s, i)) whitespace_class = true;
+      if (shape_names_whitespace(s->chars, s->n, i)) whitespace_class = true;
       i += 2U;
     } else {
       i++;
@@ -757,8 +953,17 @@ static void shape_scan(shape_t *s) {
     /* Its repetitions, then what follows: more of the concatenation, another alternative, the group's end (the group
      * is an atom: its repetitions follow) or the pattern's. */
     for (;;) {
-      i = shape_repetitions_end(s, i);
-      if (s->failed) return;
+      int issue;
+      size_t at;
+      i = shape_repetitions_end(s->chars, s->n, i, &issue, &at);
+      if (issue == SHAPE_REPEAT_NO_INTEGER) {
+        shape_fail(s, format_message(REGEX_ILLEGAL "integer expected at position %zu", at));
+        return;
+      }
+      if (issue == SHAPE_REPEAT_NO_CLOSE) {
+        shape_fail(s, format_message(REGEX_ILLEGAL "expected '}' at position %zu", at));
+        return;
+      }
       if (i >= s->n) {
         if (depth != 0U) {
           shape_fail(s, format_message(REGEX_ILLEGAL "expected ')' at position %zu", i));
