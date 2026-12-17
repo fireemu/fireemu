@@ -5,7 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "pal.h"
-#include "femu_decimal_scan.h"
 
 /* `0001-01-01T00:00:00Z` ..= `9999-12-31T23:59:59Z` in seconds. */
 static inline bool femu_fs_timestamp_seconds_ok(int64_t seconds)
@@ -72,7 +71,7 @@ static inline uint64_t femu_fs_name_charge(_array const uint8_t *s, size_t n, si
 }
 
 /* A list request's page size: none (zero) means 100, a negative one or one beyond `int32` is refused, and a positive
- * `max_page` caps it. */
+ * `max_page` caps it. `*out` is zero on failure, so pass a local and use it only on success. */
 static inline bool femu_fs_page_size(int64_t requested, size_t max_page, _out size_t *out)
   _ensures(return == (requested >= 0 && requested <= 2147483647))
   _ensures((return && requested == 0 && (max_page == 0 || max_page >= 100)) ==> *out == 100)
@@ -186,7 +185,8 @@ static inline bool femu_fs_ascii_ieq(_array const uint8_t *p, size_t len, _array
   return true;
 }
 
-/* A boolean query parameter: `true`, `t`, `yes`, `y`, `1` or `false`, `f`, `no`, `n`, `0`, in any case. */
+/* A boolean query parameter: `true`, `t`, `yes`, `y`, `1` or `false`, `f`, `no`, `n`, `0`, in any case. `*out` is
+ * false on failure, so pass a local and copy it only on success. */
 static inline bool femu_fs_bool_param(_array const uint8_t *s, size_t n, _out bool *out)
   _requires(n <= s._length)
   _ensures(return == (FEMU_FS_TRUE_WORD(s, n) || FEMU_FS_FALSE_WORD(s, n)))
@@ -251,21 +251,6 @@ static inline bool femu_fs_all_zeros(_array const uint8_t *s, size_t lo, size_t 
   return true;
 }
 
-/* Production's refusal of a timestamp text the strict decoder could not read: 0 none, 1 no `Z` and no `+hh:mm` or
- * `-hh:mm` at the end, 2 beyond its limits (a year of more than four bytes before the first `-`, the year zero, or more
- * than nine digits after the first `.`). */
-#define FEMU_FS_TS_OFFSET(s, n) ((n > 0 && (s)[n - 1] == 90) || (n > 6 && ((s)[n - 6] == 43 || (s)[n - 6] == 45) && (s)[n - 3] == 58))
-/* The count of digits right after the `.` at `dot`, or zero when `dot` is `n`. */
-static inline size_t femu_fs_fraction_len(_array const uint8_t *s, size_t n, size_t dot)
-  _requires(dot <= n && n <= s._length)
-  _ensures(dot == n ==> return == 0)
-  _ensures(dot < n ==> (dot + 1 + return <= n && (dot + 1 + return < n ==> (s[dot + 1 + return] < 48 || s[dot + 1 + return] > 57))))
-  _ensures(dot < n ==> _forall(size_t k, (dot < k && (_specint)k <= (_specint)dot + (_specint)return) ==> (s[k] >= 48 && s[k] <= 57)))
-{
-  if (dot == n) return 0U;
-  return femu_decimal_end(s, n, dot + 1U) - (dot + 1U);
-}
-
 /* Ten digits after `d`. */
 #define FEMU_FS_TS_DIGIT(c) ((c) >= 48 && (c) <= 57)
 #define FEMU_FS_TS_TEN_DIGITS(s, d) \
@@ -273,33 +258,50 @@ static inline size_t femu_fs_fraction_len(_array const uint8_t *s, size_t n, siz
    FEMU_FS_TS_DIGIT((s)[d + 4]) && FEMU_FS_TS_DIGIT((s)[d + 5]) && FEMU_FS_TS_DIGIT((s)[d + 6]) && \
    FEMU_FS_TS_DIGIT((s)[d + 7]) && FEMU_FS_TS_DIGIT((s)[d + 8]) && FEMU_FS_TS_DIGIT((s)[d + 9]) && \
    FEMU_FS_TS_DIGIT((s)[d + 10]))
-/* A four-byte year `1yyy` to `9yyy` followed by `-`. */
-#define FEMU_FS_TS_YEAR(s, n) \
-  (n > 4 && (s)[0] >= 49 && (s)[0] <= 57 && (s)[1] != 45 && (s)[2] != 45 && (s)[3] != 45 && (s)[4] == 45)
-static inline uint32_t femu_fs_timestamp_text_problem(_array const uint8_t *s, size_t n, _out size_t *dot)
+/* More than nine digits after the `.` at `d`. */
+#define FEMU_FS_TS_LONG_FRACTION(s, n, d) (d < n && n - d > 10 && FEMU_FS_TS_TEN_DIGITS(s, d))
+/* The year before the first `-` at `dash`, after an optional `+`, is made of zeros only. */
+#define FEMU_FS_TS_ZERO_YEAR(s, dash) \
+  (((dash > 0 && (s)[0] == 43) ==> (1 < dash && _forall(size_t j, (1 <= j && j < dash) ==> (s)[j] == 48))) && \
+   (!(dash > 0 && (s)[0] == 43) ==> (0 < dash && _forall(size_t j, j < dash ==> (s)[j] == 48))))
+
+/* Whether more than nine digits follow the `.` at `d` (`d == n` when there is none). */
+static inline bool femu_fs_long_fraction(_array const uint8_t *s, size_t n, size_t d)
+  _requires(d <= n && n <= s._length)
+  _ensures(return == FEMU_FS_TS_LONG_FRACTION(s, n, d))
+{
+  if (n - d <= 10U) return false;
+  return FEMU_FS_TS_TEN_DIGITS(s, d);
+}
+
+/* Production's refusal of a timestamp text the strict decoder could not read: 0 none, 1 no `Z` and no `+hh:mm` or
+ * `-hh:mm` at the end, 2 beyond its limits: a year of more than four bytes before the first `-`, the year zero (zeros
+ * only, after an optional `+`), or more than nine digits after the first `.`. `*dash` and `*dot` are the first `-` and
+ * the first `.` (or `n`). */
+#define FEMU_FS_TS_OFFSET(s, n) ((n > 0 && (s)[n - 1] == 90) || (n > 6 && ((s)[n - 6] == 43 || (s)[n - 6] == 45) && (s)[n - 3] == 58))
+static inline uint32_t femu_fs_timestamp_text_problem(_array const uint8_t *s, size_t n, _out size_t *dash, _out size_t *dot)
   _requires(n <= s._length)
   _ensures(return <= 2)
-  _ensures((return == 1) == !FEMU_FS_TS_OFFSET(s, n))
-  _ensures((FEMU_FS_TS_OFFSET(s, n) && n > 4 && _forall(size_t j, j < 5 ==> s[j] != 45)) ==> return == 2)
-  _ensures((FEMU_FS_TS_OFFSET(s, n) && n > 1 && s[0] == 48 && s[1] == 45) ==> return == 2)
-  _ensures(return == 0 ==> (n > 0 && s[0] != 45 && s[0] != 43) ==> _exists(size_t j, j < n && s[j] != 48))
+  _ensures(*dash <= n && (*dash < n ==> s[*dash] == 45) && _forall(size_t j, j < *dash ==> s[j] != 45))
   _ensures(*dot <= n && (*dot < n ==> s[*dot] == 46) && _forall(size_t j, j < *dot ==> s[j] != 46))
-  _ensures((FEMU_FS_TS_OFFSET(s, n) && *dot + 10 < n && FEMU_FS_TS_TEN_DIGITS(s, *dot)) ==> return == 2)
-  _ensures((FEMU_FS_TS_OFFSET(s, n) && FEMU_FS_TS_YEAR(s, n) && _forall(size_t j, j < n ==> s[j] != 46)) ==> return == 0)
+  _ensures((return == 1) == !FEMU_FS_TS_OFFSET(s, n))
+  _ensures((return == 2) == (FEMU_FS_TS_OFFSET(s, n) && (*dash > 4 || FEMU_FS_TS_ZERO_YEAR(s, *dash) ||
+                                                          FEMU_FS_TS_LONG_FRACTION(s, n, *dot))))
 {
+  size_t year_len = femu_fs_byte_at(s, n, 0U, 45U);
   size_t first_dot = femu_fs_byte_at(s, n, 0U, 46U);
+  *dash = year_len;
   *dot = first_dot;
   bool offset_ok = (n > 0U && s[n - 1U] == 90U) || (n > 6U && (s[n - 6U] == 43U || s[n - 6U] == 45U) && s[n - 3U] == 58U);
   if (!offset_ok) return 1U;
-  size_t year_len = femu_fs_byte_at(s, n, 0U, 45U);
   size_t first = (year_len > 0U && s[0] == 43U) ? 1U : 0U;
   /* Zeros are digits, so a year of zeros alone is the year zero. */
   bool zeros = femu_fs_all_zeros(s, first, year_len);
   bool year_zero = first < year_len && zeros;
-  size_t fraction = femu_fs_fraction_len(s, n, first_dot);
+  bool long_fraction = femu_fs_long_fraction(s, n, first_dot);
   if (year_len > 4U) return 2U;
   if (year_zero) return 2U;
-  if (fraction > 9U) return 2U;
+  if (long_fraction) return 2U;
   return 0U;
 }
 

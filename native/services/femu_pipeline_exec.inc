@@ -263,7 +263,7 @@ static bool fs_pipeline_remove_valid(const femu_json_val_t *params) {
 static bool fs_pipeline_split(femu_slice_t path, femu_slice_t *parts, size_t *count, femu_arena_t *arena) {
   *count = 0;
   if (!memchr(path.ptr, '\\', path.len)) {
-    *count = fs_split_segments(path, parts, FS_PIPELINE_PATH_PARTS);
+    *count = fs_split_segments(path, parts, FS_PIPELINE_PATH_PARTS, NULL, 0U);
     return true;
   }
   uint8_t *text = fs_fail_allocation(13) ? NULL : femu_arena_alloc(arena, path.len);
@@ -1029,7 +1029,7 @@ static bool fs_stage_problem(femu_services_t *svc, femu_arena_t *arena, const fe
         const femu_json_val_t *v = entry->value, *num = femu_pipeline_get(v, "integerValue");
         int64_t amount = 0;
         bool numeric = num && (num->kind == FEMU_JSON_INT64 ? (amount = num->u.int64_val, true) :
-            num->kind == FEMU_JSON_STRING && fs_rust_parse_int(num->u.str_val, INT64_MIN, INT64_MAX, &amount));
+            num->kind == FEMU_JSON_STRING && fs_rust_parse_int(num->u.str_val, true, &amount));
         if (nearest && fs_stage_is(key, "limit")) {
           if (numeric && amount > 0) continue;
           strcpy(msg, "stage \"find_nearest\": option \"limit\": must be a positive integer");

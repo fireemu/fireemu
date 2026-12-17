@@ -30974,6 +30974,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_firestore_2.inc"
 #include "test_strict_firestore_3.inc"
 #include "test_fs_rest_field_masks.inc"
+#include "test_fs_field_path_escapes.inc"
 #include "test_strict_firestore_4.inc"
 
 /* The document is absent. A permitted request reaches the lookup (404), a denied one stops at 403. */
@@ -31489,6 +31490,10 @@ void test_google_json(void);
   X(test_fs_create_document_diagnostic_oom) \
   X(test_fs_rest_value_errors) \
   X(test_fs_rest_field_masks) \
+  X(test_fs_field_path_escapes_mask) \
+  X(test_fs_field_path_escapes_update_mask) \
+  X(test_fs_field_path_escapes_transform) \
+  X(test_fs_field_path_escapes_query) \
   X(test_fs_rest_write_preconditions) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \

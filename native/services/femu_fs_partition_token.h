@@ -15,7 +15,8 @@
 #define FEMU_FS_U64_FIRST(hi) \
   (FEMU_FS_ALL_DIGITS(s, 0, hi) && _forall(size_t k, (0 < k && k <= hi) ==> FEMU_FS_VALUE_FROM(0, k) <= 18446744073709551615))
 
-/* Reads the three fields; `*first` and `*second` are the first two colons (or `n`). */
+/* Reads the three fields; `*first` and `*second` are the first two colons (or `n`). The three values are written even on
+ * failure (zero), so pass locals and use them only on success. */
 static inline bool femu_fs_partition_token(_array const uint8_t *s, size_t n, _out size_t *first, _out size_t *second,
                                            _out uint64_t *version, _out uint64_t *bound, _out uint64_t *index)
   _requires(n <= s._length)

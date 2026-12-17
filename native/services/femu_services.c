@@ -1360,7 +1360,7 @@ static bool parse_i64_decimal_slice(femu_slice_t s, int64_t *out) {
   return true;
 }
 
-static bool fs_rust_parse_int(femu_slice_t text, int64_t min, int64_t max, int64_t *out);
+static bool fs_rust_parse_int(femu_slice_t text, bool wide, int64_t *out);
 static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static size_t fs_after_first(femu_slice_t hay, size_t from, const char *needle);
 
@@ -1645,7 +1645,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     if (payload->kind != FEMU_JSON_STRING)
       return payload->kind == FEMU_JSON_DOUBLE ? "integerValue must be an int64" : "integerValue must be a string or number";
     int64_t parsed;
-    if (fs_rust_parse_int(payload->u.str_val, INT64_MIN, INT64_MAX, &parsed)) return NULL;
+    if (fs_rust_parse_int(payload->u.str_val, true, &parsed)) return NULL;
     if (path) return fs_json_value_refusal(arena, path, "integer_value", "TYPE_INT64", FEMU_GOOGLE_JSON, payload->u.str_val, out_oom);
     svc_buf_t buf;
     sbuf_init(&buf, arena, 128U);
@@ -1974,7 +1974,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
     int64_t iv = 0LL;
     if (pay->kind == FEMU_JSON_INT64) iv = pay->u.int64_val;
     else if (pay->kind == FEMU_JSON_STRING) {
-      if (!fs_rust_parse_int(pay->u.str_val, INT64_MIN, INT64_MAX, &iv)) return false;
+      if (!fs_rust_parse_int(pay->u.str_val, true, &iv)) return false;
     } else {
       return false;
     }
@@ -2358,38 +2358,48 @@ static bool plain_json_to_fs_value(const femu_json_val_t *jv,
 /* A valid segment costs at least one byte plus its separator. Pipeline aliases can be deeper than stored documents. */
 enum { FS_PIPELINE_PATH_PARTS = (FEMU_MAX_FIELD_PATH_BYTES + 1U) / 2U };
 
-static femu_slice_t fs_next_field_segment(femu_slice_t fp, size_t *position) {
-  size_t i = *position;
-  bool quoted = fp.ptr[i] == '`';
-  if (quoted) ++i;
-  size_t start = i;
-  while (i < fp.len && fp.ptr[i] != (quoted ? '`' : '.')) ++i;
-  femu_slice_t segment = femu_slice_from_bytes(fp.ptr + start, i - start);
-  if (quoted && i < fp.len) ++i;
-  if (i < fp.len && fp.ptr[i] == '.') ++i;
-  *position = i;
-  return segment;
+/* Room for the decoded segments of a field path. A path that passed the checks decodes to at most 1500 bytes, and a
+ * quoted segment holds at most twice its decoded bytes, so each of its escaped segments fits in what is left. */
+#define FS_PATH_SCRATCH 3072U
+
+/* The segment at `*position` with its escapes decoded, and `*position` moved to the next one. A segment with escapes
+ * is decoded into `scratch` when its raw bytes fit in `cap`; otherwise (no room, or a path that never passed the
+ * checks) the raw bytes stand for it. */
+static femu_slice_t fs_next_field_segment(femu_slice_t fp, size_t *position, uint8_t *scratch, size_t cap) {
+  size_t lo, hi, next;
+  bool quoted = femu_fs_fp_segment(fp.ptr, fp.len, *position, &lo, &hi, &next);
+  *position = next;
+  size_t raw = hi - lo;
+  if (quoted && scratch != NULL && raw <= cap && memchr(fp.ptr + lo, '\\', raw) != NULL) {
+    return femu_slice_from_bytes(scratch, femu_fs_fp_unescape(fp.ptr, lo, hi, scratch));
+  }
+  return femu_slice_from_bytes(fp.ptr + lo, raw);
 }
 
-static size_t fs_split_segments(femu_slice_t fp, femu_slice_t *segments, size_t capacity) {
-  size_t count = 0U, i = 0U;
+/* Splits `fp` into at most `capacity` segments, decoding the escaped ones into `scratch` (`cap` bytes, or NULL). */
+static size_t fs_split_segments(femu_slice_t fp, femu_slice_t *segments, size_t capacity, uint8_t *scratch, size_t cap) {
+  size_t count = 0U, i = 0U, used = 0U;
   while (i < fp.len && count < capacity) {
-    segments[count] = fs_next_field_segment(fp, &i);
+    uint8_t *room = scratch != NULL ? scratch + used : NULL;
+    femu_slice_t segment = fs_next_field_segment(fp, &i, room, cap - used);
+    if (room != NULL && segment.ptr == room) used += segment.len;
+    segments[count] = segment;
     ++count;
   }
   return count;
 }
 
-static size_t split_field_path(femu_slice_t fp, femu_slice_t out_segs[32]) {
-  return fs_split_segments(fp, out_segs, 32U);
+static size_t split_field_path(femu_slice_t fp, femu_slice_t out_segs[32], uint8_t scratch[FS_PATH_SCRATCH]) {
+  return fs_split_segments(fp, out_segs, 32U, scratch, FS_PATH_SCRATCH);
 }
 
 static const femu_value_t *lookup_field_path(const femu_value_t *fields_map, femu_slice_t fp) {
   if (!fp.len) return NULL;
   const femu_value_t *cur = fields_map;
   size_t position = 0;
+  uint8_t scratch[FS_PATH_SCRATCH];
   while (position < fp.len) {
-    femu_slice_t segment = fs_next_field_segment(fp, &position);
+    femu_slice_t segment = fs_next_field_segment(fp, &position, scratch, sizeof(scratch));
     if (cur == NULL || cur->kind != FEMU_VAL_MAP) return NULL;
     const femu_value_t *found = NULL;
     for (size_t i = 0U; i < cur->u.map_val.count; i++) {
@@ -2531,7 +2541,8 @@ static bool apply_projection_mask(const femu_value_t *src_map,
     const femu_value_t *v = lookup_field_path(src_map, mask->field_paths[i]);
     if (v != NULL) {
       femu_slice_t segs[32];
-      size_t scnt = split_field_path(mask->field_paths[i], segs);
+      uint8_t segs_scratch[FS_PATH_SCRATCH];
+      size_t scnt = split_field_path(mask->field_paths[i], segs, segs_scratch);
       if (scnt > 0U && !map_set_path(out_map, segs, scnt, v, arena)) return false;
     }
   }
@@ -4493,7 +4504,8 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
     }
     for (size_t i = 0U; i < update_mask->count; i++) {
       femu_slice_t segs[32];
-      size_t scnt = split_field_path(update_mask->field_paths[i], segs);
+      uint8_t segs_scratch[FS_PATH_SCRATCH];
+      size_t scnt = split_field_path(update_mask->field_paths[i], segs, segs_scratch);
       if (scnt == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
       for (size_t s = 0U; s < scnt; s++) {
         if (femu_firestore_validate_field_name(segs[s], false) != FEMU_PATH_OK) {
@@ -5497,9 +5509,10 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
 
 static int cmp_field_path_canonical(femu_slice_t a, femu_slice_t b) {
   size_t left = 0U, right = 0U;
+  uint8_t left_scratch[FS_PATH_SCRATCH], right_scratch[FS_PATH_SCRATCH];
   while (left < a.len && right < b.len) {
-    femu_slice_t x = fs_next_field_segment(a, &left);
-    femu_slice_t y = fs_next_field_segment(b, &right);
+    femu_slice_t x = fs_next_field_segment(a, &left, left_scratch, sizeof(left_scratch));
+    femu_slice_t y = fs_next_field_segment(b, &right, right_scratch, sizeof(right_scratch));
     int c = femu_slice_cmp(x, y);
     if (c != 0) return c;
   }
@@ -5629,7 +5642,8 @@ static femu_svc_err_t validate_find_nearest_clause(femu_services_t *svc, const f
     if (femu_slice_eq(fn->distance_result_field, femu_slice_from_cstr("__name__")))
       return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "The distanceResultField.property.name \"__name__\" is reserved.");
     femu_slice_t segs[32];
-    size_t scnt = split_field_path(fn->distance_result_field, segs);
+    uint8_t segs_scratch[FS_PATH_SCRATCH];
+    size_t scnt = split_field_path(fn->distance_result_field, segs, segs_scratch);
     if (scnt == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
     for (size_t s = 0U; s < scnt; s++) {
       if (femu_firestore_validate_field_name(segs[s], false) != FEMU_PATH_OK) {
@@ -6500,9 +6514,10 @@ static void fs_record_observed_limit_warning(femu_services_t *svc, uint8_t kind)
 
 static void fs_append_normalized_field_path(femu_sbuf_t *sb, femu_slice_t fp) {
   size_t position = 0U;
+  uint8_t scratch[FS_PATH_SCRATCH];
   while (position < fp.len) {
     if (position) (void)femu_sbuf_put_byte(sb, '.');
-    femu_slice_t segment = fs_next_field_segment(fp, &position);
+    femu_slice_t segment = fs_next_field_segment(fp, &position, scratch, sizeof(scratch));
     if (femu_fs_simple_ident(segment.ptr, segment.len)) {
       (void)femu_sbuf_put(sb, segment.ptr, segment.len);
     } else {
@@ -7057,8 +7072,10 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     }
 
     femu_slice_t dr_segs[32];
+
+    uint8_t dr_segs_scratch[FS_PATH_SCRATCH];
     size_t dr_scnt = fn->distance_result_field.len > 0U
-                         ? split_field_path(fn->distance_result_field, dr_segs)
+                         ? split_field_path(fn->distance_result_field, dr_segs, dr_segs_scratch)
                          : 0U;
     bool projects = apply_select && (query->select_mask.count > 0U || query->select_present);
     bool inject_dist = (dr_scnt > 0U);
@@ -7067,7 +7084,8 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       inject_dist = false;
       for (size_t m = 0U; m < query->select_mask.count; m++) {
         femu_slice_t msegs[32];
-        size_t msc = split_field_path(query->select_mask.field_paths[m], msegs);
+        uint8_t msegs_scratch[FS_PATH_SCRATCH];
+        size_t msc = split_field_path(query->select_mask.field_paths[m], msegs, msegs_scratch);
         if (msc > 0U && msc <= dr_scnt) {
           bool pfx_match = true;
           for (size_t s = 0U; s < msc; s++) {
@@ -8848,7 +8866,7 @@ static bool parse_json_cursor(const femu_json_val_t *jc,
   return true;
 }
 
-static bool fs_rust_parse_int(femu_slice_t text, int64_t min, int64_t max, int64_t *out);
+static bool fs_rust_parse_int(femu_slice_t text, bool wide, int64_t *out);
 
 /* A query's `offset` / `limit` as the reference reads it (`rest/json.rs` int32): a number, its
  * decimal text, or `{"value": ...}` of either. Absent and null are no value (`*present` false). */
@@ -8862,7 +8880,7 @@ static bool fs_json_query_count(const femu_json_val_t *v, bool *present, int64_t
     *out = v->u.int64_val;
     return true;
   }
-  return v->kind == FEMU_JSON_STRING && fs_rust_parse_int(v->u.str_val, INT32_MIN, INT32_MAX, out);
+  return v->kind == FEMU_JSON_STRING && fs_rust_parse_int(v->u.str_val, false, out);
 }
 
 typedef struct {
@@ -9612,9 +9630,11 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
   for (size_t t = 0U; t < cnt; t++) {
     const femu_field_transform_t *tf = &tfs[t];
     femu_slice_t segs[32];
-    size_t scnt = 0, pos = 0;
+    uint8_t segs_scratch[FS_PATH_SCRATCH];
+    size_t scnt = 0, pos = 0, used = 0;
     while (pos < tf->field_path.len) {
-      femu_slice_t part = fs_next_field_segment(tf->field_path, &pos);
+      femu_slice_t part = fs_next_field_segment(tf->field_path, &pos, segs_scratch + used, FS_PATH_SCRATCH - used);
+      if (part.ptr == segs_scratch + used) used += part.len;
       if (femu_firestore_validate_field_name(part, false) != FEMU_PATH_OK) {
         if (femu_slice_eq(part, femu_slice_from_cstr("__name__")))
           *out_problem = "field name '__name__' is reserved.";
@@ -11419,7 +11439,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         for (size_t m = 0U; m < op->update_mask.count; m++) {
           femu_slice_t fp = op->update_mask.field_paths[m];
           femu_slice_t segs[32];
-          size_t scnt = split_field_path(fp, segs);
+          uint8_t segs_scratch[FS_PATH_SCRATCH];
+          size_t scnt = split_field_path(fp, segs, segs_scratch);
           if (scnt == 0U) {
             femu_btree_destroy(out_final_tree);
             if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
@@ -12811,12 +12832,15 @@ static bool rest_list_documents(femu_services_t *svc,
       return fs_reply_list_diagnostic(&message, "page_size", out_status, out_reason, out_content_type, out_body);
     }
   }
-  if (fs_list_query_scalar(&params, "showMissing", strict ? "show_missing" : NULL, &v) && !femu_fs_bool_param(v.ptr, v.len, &lreq.show_missing)) {
+  bool show_missing = lreq.show_missing;
+  if (fs_list_query_scalar(&params, "showMissing", strict ? "show_missing" : NULL, &v) &&
+      !femu_fs_bool_param(v.ptr, v.len, &show_missing)) {
     svc_buf_t message;
     sbuf_init(&message, arena, 128U);
     fs_list_parameter_message(&message, "show_missing", "TYPE_BOOL", v);
     return fs_reply_list_diagnostic(&message, "show_missing", out_status, out_reason, out_content_type, out_body);
   }
+  lreq.show_missing = show_missing;
   lreq.order_by = femu_slice_from_cstr("");
   (void)fs_list_query_scalar(&params, "orderBy", strict ? "order_by" : NULL, &lreq.order_by);
   femu_fs_precond_t pc_unused;
@@ -14023,11 +14047,13 @@ static bool fs_jnull(const femu_json_val_t *v) {
   return v == NULL || v->kind == FEMU_JSON_NULL;
 }
 
-/* Rust's `str::parse` of a signed integer: an optional sign, then at least one ASCII digit,
- * within `min..=max`. */
-static bool fs_rust_parse_int(femu_slice_t text, int64_t min, int64_t max, int64_t *out) {
+/* Rust's `str::parse` of a signed integer: an optional sign, then at least one ASCII digit, within the range of `i64`
+ * when `wide`, else of `i32`. `*out` is written only on success. */
+static bool fs_rust_parse_int(femu_slice_t text, bool wide, int64_t *out) {
+  uint64_t negative = wide ? 9223372036854775808ULL : 2147483648ULL;
+  uint64_t positive = wide ? 9223372036854775807ULL : 2147483647ULL;
   int64_t value;
-  if (!femu_fs_parse_int(text.ptr, text.len, (uint64_t)0 - (uint64_t)min, (uint64_t)max, &value)) return false;
+  if (!femu_fs_parse_int(text.ptr, text.len, negative, positive, &value)) return false;
   *out = value;
   return true;
 }
@@ -14064,7 +14090,7 @@ static const char *fs_rq_int32(const femu_json_val_t *v, const char *refusal) {
   if (fs_jnull(v)) return NULL;
   int64_t n = 0;
   if (v->kind == FEMU_JSON_INT64) return femu_fs_int32_ok(v->u.int64_val) ? NULL : refusal;
-  if (v->kind == FEMU_JSON_STRING) return fs_rust_parse_int(v->u.str_val, INT32_MIN, INT32_MAX, &n) ? NULL : refusal;
+  if (v->kind == FEMU_JSON_STRING) return fs_rust_parse_int(v->u.str_val, false, &n) ? NULL : refusal;
   return refusal;
 }
 
@@ -14556,7 +14582,7 @@ static const char *fs_rq_aggregation_query(const femu_json_val_t *v, femu_arena_
         while (up_to != NULL && up_to->kind == FEMU_JSON_OBJECT) up_to = fs_jget(up_to, "value");
         int64_t n = 0;
         if (!fs_jnull(up_to) && up_to->kind != FEMU_JSON_INT64 &&
-            !(up_to->kind == FEMU_JSON_STRING && fs_rust_parse_int(up_to->u.str_val, INT64_MIN, INT64_MAX, &n))) {
+            !(up_to->kind == FEMU_JSON_STRING && fs_rust_parse_int(up_to->u.str_val, true, &n))) {
           return "count.upTo must be an int64";
         }
       } else if (sum != NULL) {
@@ -15024,7 +15050,7 @@ static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max, in
     if (d != floor(d) || fabs(d) >= 9.0e18) return false;
     n = (int64_t)d;
   } else if (v->kind == FEMU_JSON_STRING) {
-    if (!fs_rust_parse_int(v->u.str_val, INT64_MIN, INT64_MAX, &n)) return false;
+    if (!fs_rust_parse_int(v->u.str_val, true, &n)) return false;
   } else {
     return false;
   }
@@ -15066,8 +15092,8 @@ static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
 
 /* Why the transcoder refuses an RFC 3339 timestamp, if it does (`transcode.rs` timestamp_problem). */
 static const char *fs_tc_timestamp_problem(femu_slice_t text) {
-  size_t first_dot;
-  switch (femu_fs_timestamp_text_problem(text.ptr, text.len, &first_dot)) {
+  size_t first_dash, first_dot;
+  switch (femu_fs_timestamp_text_problem(text.ptr, text.len, &first_dash, &first_dot)) {
     case 1U: return "Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.";
     case 2U: return "Timestamp value exceeds limits";
     default: return NULL;
