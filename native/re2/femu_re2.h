@@ -84,8 +84,9 @@ typedef struct {
   uint64_t ascii_bits[4]; /* Precomputed 256-bit table for fast O(1) ASCII byte lookup */
   bool negated;
   bool case_insensitive;
-  uint16_t named_pos_mask; /* Bitmask of positive `NamedClass` predicates (`cp >= 128`) */
-  uint16_t named_neg_mask; /* Bitmask of negated `NamedClass` / POSIX / Perl complements (`cp >= 128`) */
+  uint64_t properties[2][4]; /* Separate sets of positive and complemented Unicode groups. */
+  bool has_properties;
+  bool ascii_complement;
   uint16_t range_count;
   /* Under `(?i)` the POSIX classes and `\w` / `\W` read U+017F as `s` and U+212A as `k` (reference
    * `AsciiClass::contains_folded`); whether those items hold each of the two, and whether a negated item that does not

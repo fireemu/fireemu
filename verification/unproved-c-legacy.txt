@@ -2838,16 +2838,9 @@ native/re2/femu_re2.c	finalize_class
 native/re2/femu_re2.c	free_heap_scratch
 native/re2/femu_re2.c	inst_consumes_cp
 native/re2/femu_re2.c	is_full_match_with_scratch_mode
-native/re2/femu_re2.c	is_unicode_alpha
-native/re2/femu_re2.c	is_unicode_control
-native/re2/femu_re2.c	is_unicode_lower
-native/re2/femu_re2.c	is_unicode_number
-native/re2/femu_re2.c	is_unicode_upper
-native/re2/femu_re2.c	is_unicode_whitespace
 native/re2/femu_re2.c	make_single_esc_class
 native/re2/femu_re2.c	make_split_span
 native/re2/femu_re2.c	materialize_split_span
-native/re2/femu_re2.c	named_class_raw_hit
 native/re2/femu_re2.c	named_item_matches
 native/re2/femu_re2.c	parse_alt
 native/re2/femu_re2.c	parse_atom

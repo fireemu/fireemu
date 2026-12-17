@@ -309,6 +309,7 @@ conformance-ws: build/conformance/ws_driver
 # patterns on every Unicode scalar value.
 conformance-re2: build/conformance/re2_driver
 	cd verification/pict && $(PICT_CHECK) re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
+	cd verification/pict && $(PICT_CHECK) re2_unicode.pict re2_unicode.seed.tsv re2_unicode.tsv
 	$(WITH_ORACLE) python3 -B test/conformance/compare_re2.py --exhaustive $(or $(RE2_EXHAUSTIVE),3000)
 
 # UTF-8 primitives against Python's strict decoder and Rust's std::str::from_utf8 (Utf8Error valid_up_to/error_len).
@@ -932,6 +933,7 @@ conformance-grpc-diag: build/conformance/grpc_diag_driver
 .PHONY: conformance-re2-exhaustive conformance-ws-autobahn
 conformance-re2-exhaustive: build/conformance/re2_driver
 	cd verification/pict && $(PICT_CHECK) re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
+	cd verification/pict && $(PICT_CHECK) re2_unicode.pict re2_unicode.seed.tsv re2_unicode.tsv
 	$(WITH_ORACLE) python3 -B test/conformance/compare_re2.py --exhaustive all
 
 conformance-ws-autobahn:

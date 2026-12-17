@@ -317,7 +317,7 @@
       ],
       "oracle_kind": "spec+library",
       "oracle_name": "Go/RE2 testdata (re2-search, re2-exhaustive) & fireemu-core-rules regex",
-      "oracle_version": "Go regexp/testdata, Unicode 18.0.0, fireemu 0.80.2",
+      "oracle_version": "Go regexp (Unicode 17.0.0), RE2 2026-12-08 (Unicode 15.1.0), fireemu 0.80.2",
       "requires": [],
       "parser": "conformance_re2"
     },
@@ -963,7 +963,7 @@
       ],
       "oracle_kind": "spec+library",
       "oracle_name": "Go/RE2 full re2-exhaustive.txt.bz2 (107,012 patterns) & fireemu-core-rules regex",
-      "oracle_version": "Go regexp/testdata, Unicode 18.0.0, fireemu 0.80.2",
+      "oracle_version": "Go regexp (Unicode 17.0.0), RE2 2026-12-08 (Unicode 15.1.0), fireemu 0.80.2",
       "requires": [],
       "parser": "conformance_re2_exhaustive"
     },

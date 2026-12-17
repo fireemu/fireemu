@@ -4972,15 +4972,25 @@ static FEMU_TEST_NOINLINE void test_re2_linear_search(void) {
   }
 }
 
-/* Unicode classes and case folding as the reference's Rules engine reads them (Rust's char properties and
- * to_lowercase / to_uppercase, generated/femu_re2_unicode.h). Expected values from tools/conformance-oracle `regex`;
- * test/conformance/compare_re2.py compares 281 such patterns on every code point. */
+/* RE2 Unicode properties and literal case folding. */
 static FEMU_TEST_NOINLINE void test_re2_unicode_classes(void) {
   static const struct {
     const char *pattern;
     const char *text;
     bool want;
   } cases[] = {
+      {"\\p{Greek}", "Ω", true},
+      {"[\\P{Han}]", "漢", false},
+      {"\\p{^Any}", "a", false},
+      {"\\pL", "Ⅲ", false},
+      {"\\p{Lu}", "Ⅰ", false},
+      {"\\p{Zs}", "\n", false},
+      {"\\p{Nd}", "٠", true},
+      {"(?i)\\P{Lu}", "a", false},
+      {"(?i)\\p{Greek}", "µ", true},
+      {"\\d", "٠", false},
+      {"\\s", "\v", false},
+      {"[[:space:]]", "\v", true},
       {"\\p{N}", "\xE2\x82\x80", true},          /* U+2080 subscript zero */
       {"\\p{N}", "\xE2\x82\x89", true},          /* U+2089 */
       {"\\p{L}", "\xC5\xB9", true},              /* U+0179 */

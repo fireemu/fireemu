@@ -279,18 +279,22 @@ def parse_conformance_re2(text: str):
     diagnostics = re.findall(r"^re2 diagnostics: (\d+) compile errors, (\d+) pinned runtime differences, (\d+) failures$", text, re.M)
     classes = re.findall(r"^re2 classes: (\d+) single-character patterns compared on every scalar value, (\d+) differ$", text, re.M)
     partial = re.findall(r"^re2 partial: (\d+) rows, (\d+) failures$", text, re.M)
-    if any(len(rows) != 1 for rows in (main, diagnostics, classes, partial)):
+    unicode_rows = re.findall(r"^re2 Unicode: (\d+) probes, (\d+) version differences, (\d+) Go Cn differences, (\d+) failures$", text, re.M)
+    class_pins = re.findall(r"^re2 class pins: (\d+)$", text, re.M)
+    if any(len(rows) != 1 for rows in (main, diagnostics, classes, partial, unicode_rows, class_pins)):
         return None, None, None, ""
     regexps, pairs, pins, lines, failures = map(int, main[0])
     errors, runtime_pins, diagnostic_failures = map(int, diagnostics[0])
     class_n, class_failures = map(int, classes[0])
     partial_n, partial_failures = map(int, partial[0])
-    # The final failure count already includes all three subsidiary summaries.
-    if (failures < partial_failures + class_failures + diagnostic_failures
+    probes, versions, cn, unicode_failures = map(int, unicode_rows[0])
+    if (probes, versions, cn, int(class_pins[0])) != (369236, 7792, 24640, 151):
+        return None, None, None, "inconsistent RE2 Unicode summaries"
+    if (failures < unicode_failures + partial_failures + class_failures + diagnostic_failures
             or (partial_n, class_n, errors, runtime_pins) != (16, 281, 41, 3)
             or not all((regexps, pairs, lines))):
         return None, None, None, "inconsistent RE2 summaries"
-    return pairs + lines, failures, pins + runtime_pins, f"{regexps} regexps, {class_n} Unicode classes, {runtime_pins} runtime pins"
+    return pairs + lines + probes, failures, pins + runtime_pins + int(class_pins[0]) + versions + cn, f"{regexps} regexps, {class_n} Unicode classes, {runtime_pins} runtime pins"
 
 
 def parse_conformance_utf8(text: str):

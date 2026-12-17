@@ -28,6 +28,8 @@ TTL reload: 37 cases, 2 known differences, 0 unexpected
 RTDB = "strict: 26 RTDB comparisons, 0 differences\nemulator: 28 RTDB comparisons, 0 differences\n"
 RE2 = """re2 partial: 16 rows, 0 failures
 re2 diagnostics: 41 compile errors, 3 pinned runtime differences, 0 failures
+re2 Unicode: 369236 probes, 7792 version differences, 24640 Go Cn differences, 0 failures
+re2 class pins: 151
 re2 classes: 281 single-character patterns compared on every scalar value, 0 differ
 re2: 3944 regexps (0 refused by both engines), 107792 pairs compared with RE2 (2 pinned differences, 0 non-UTF-8 texts skipped), 125832 lines compared with the reference; 0 failures
 """
@@ -234,7 +236,7 @@ for probe in (reload.check_ttl_reload,
 
     def test_re2(self):
         parse = report.parse_conformance_re2
-        self.assertEqual(parse(RE2)[1:3], (0, 5))
+        self.assertEqual(parse(RE2)[:3], (602860, 0, 32588))
         self.assertIsNone(parse(RE2.replace("3 pinned runtime", "1 pinned runtime"))[0])
         self.assertIsNone(parse(RE2 + RE2)[0])
         for line in RE2.splitlines(keepends=True):
