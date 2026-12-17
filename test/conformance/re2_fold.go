@@ -11,8 +11,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--unicode-version" {
+		fmt.Println(unicode.Version)
+		return
+	}
 	if unicode.Version != "17.0.0" {
-		panic("review the Unicode fold exclusions")
+		panic("review the Unicode fold expectations")
 	}
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {

@@ -55,17 +55,29 @@ class SearchTables(unittest.TestCase):
                 cp = successors[cp]
         self.assertEqual(visited - set(range(128)), {0x17F, 0x212A})
 
-    def test_fold_exclusions(self):
+    def test_fold_expectations(self):
         data = json.loads(Path(__file__).with_name("re2_fold.json").read_text())
-        exclusions, _ = compare_re2.fold_exclusions(data)
-        shared = (1 << (8 * 0x378)) | (1 << (8 * 0x10FFFF))
-        for pattern in compare_re2.fold_patterns(data["orbits"]):
-            mask, _ = exclusions(pattern)
-            self.assertFalse(mask & shared, pattern)
-        changed = 1 << (8 * 0x295)
-        self.assertFalse(exclusions("(?i)s")[0] & changed)
-        self.assertFalse(exclusions(r"(?i)\p{Greek}")[0] & changed)
-        self.assertTrue(exclusions(r"(?i)\P{Ll}")[0] & changed)
+        expected = compare_re2.fold_expectations(data)
+        # U+0295 was Ll in 15.1 and became Lo in 17.0.
+        for pattern, match in [(r"(?i)[^[:alpha:]]", True), (r"(?i)[^[:^upper:]]", False),
+                               (r"(?i)\P{Ll}", False), (r"(?i)[^K-L\p{Ll}]", False),
+                               (r"(?i)[K-L\p{Ll}]", True), (r"(?i)\p{Greek}", False)]:
+            mask = bytearray(0x110000)
+            mask[0x295] = not match
+            mask[0x378] = mask[0x10FFFF] = 1
+            expected(pattern, mask)
+            self.assertEqual(mask[0x295], match, pattern)
+            self.assertEqual((mask[0x378], mask[0x10FFFF]), (1, 1))
+
+    def test_changed_fold_mismatch(self):
+        for pattern, native, go in [("(?i)[K-L]", "19b-19b", ""),
+                                    (r"(?i)\p{Lu}", "19b-19b", "19b-19b")]:
+            output = io.StringIO()
+            with patch.object(compare_re2, "fold_patterns", return_value=[pattern]), \
+                    patch.object(compare_re2.subprocess, "run"), \
+                    patch.object(compare_re2, "run", side_effect=[[native], [go]]), redirect_stdout(output):
+                self.assertEqual(compare_re2.compare_folds(), 1, output.getvalue())
+            self.assertIn(f"FAIL {pattern} U+019B", output.getvalue())
 
     def test_unassigned_fold_mismatch(self):
         output = io.StringIO()

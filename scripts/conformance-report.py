@@ -266,12 +266,11 @@ def parse_conformance_ws(text: str):
 
 
 def parse_conformance_re2_exhaustive(text: str):
-    if not re.search(r"^re2:\s+107956\s+regexps\b", text, re.M):
-        return None, None, None, ""
-    return parse_conformance_re2(text)
+    return parse_conformance_re2(text, 107956)
 
 
-def parse_conformance_re2(text: str):
+# The search tests (944) and the first 3,000 regexps of the exhaustive corpus, as `make conformance-re2` runs them.
+def parse_conformance_re2(text: str, expected_regexps: int = 3944):
     main = re.findall(
         r"^re2: (\d+) regexps.*?, (\d+) pairs compared with RE2 \((\d+) pinned differences.*?, (\d+) lines compared with the reference; (\d+) failures$",
         text, re.M,
@@ -294,13 +293,12 @@ def parse_conformance_re2(text: str):
     patterns, fold_probes, fold_failures = map(int, folds[0])
     if (unicode_failures or pin_failures
             or (probes, versions, cn, pinned) != (369236, 7792, 24640, 172)
-            or (patterns, fold_probes) != (3140, 3491535291)
-            or sorted(exclusions) != [("Greek", "0"), ("Greek+", "0"), ("Ll+", "107"), ("Lt+", "0"),
-                                      ("Lu", "55"), ("Lu+", "110"), ("SimpleFold", "110")]):
+            or (patterns, fold_probes) != (3140, 3491880960)
+            or exclusions != [("total", "0")]):
         return None, None, None, "inconsistent RE2 Unicode summaries"
     if (failures < unicode_failures + fold_failures + partial_failures + class_failures + diagnostic_failures
             or (partial_n, class_n, errors, runtime_pins) != (16, 281, 42, 3)
-            or not all((regexps, pairs, lines))):
+            or regexps != expected_regexps or not pairs or not lines):
         return None, None, None, "inconsistent RE2 summaries"
     return pairs + lines + probes + fold_probes, failures, pins + runtime_pins + pinned + versions + cn, f"{regexps} regexps, {class_n} Unicode classes, {runtime_pins} runtime pins"
 
@@ -794,6 +792,20 @@ def reference_checkouts():
     return [reference_sources(root) for root in dict.fromkeys(p.resolve() for p in roots) if root.is_dir()]
 
 
+def go_identity():
+    executable = shutil.which("go")
+    if not executable:
+        raise FileNotFoundError("Go is required for RE2 evidence")
+    go = Path(executable).resolve()
+    probe = ROOT / "test/conformance/re2_fold.go"
+    return {
+        "executable": str(go),
+        "sha256": file_sha256(go),
+        "version": subprocess.check_output([executable, "version"], cwd=ROOT, text=True).strip(),
+        "unicode": subprocess.check_output([executable, "run", probe, "--unicode-version"], cwd=ROOT, text=True).strip(),
+    }
+
+
 def reference_info():
     ref = os.environ.get("FEMU_FIREEMU_REFERENCE", "")
     if not ref or not os.path.isfile(ref) or not os.access(ref, os.X_OK):
@@ -1003,6 +1015,19 @@ def main() -> int:
             results.append(row)
             continue
 
+        target_provenance = provenance
+        if name in ("conformance-re2", "conformance-re2-exhaustive"):
+            try:
+                row["go"] = go_identity()
+                target_provenance = {**provenance, "go": row["go"]}
+            except (OSError, subprocess.CalledProcessError) as err:
+                row["status"] = "fail"
+                row["detail"] = f"cannot identify Go toolchain: {err}"
+                print(f"FAIL {name:30} {row['detail']}", flush=True)
+                any_failed = True
+                results.append(row)
+                continue
+
         if args.from_logs:
             try:
                 meta = json.loads(log_meta_path(log_path).read_text(encoding="utf-8"))
@@ -1010,7 +1035,7 @@ def main() -> int:
                     raise ValueError("expected metadata object")
                 row["cached_reference"] = {k: meta.get(k) for k in provenance if k.startswith("reference_")}
                 out = log_path.read_text(encoding="utf-8")
-                for key, expected in {**provenance, "target": name, "log_sha256": log_sha256(out)}.items():
+                for key, expected in {**target_provenance, "target": name, "log_sha256": log_sha256(out)}.items():
                     if key not in meta or meta[key] != expected:
                         raise ValueError(f"cached {key} mismatch")
                 rc, elapsed = meta.get("exit_code"), meta.get("elapsed_seconds")
@@ -1025,7 +1050,7 @@ def main() -> int:
                 continue
         else:
             print(f"RUN  {name:30} ...", flush=True)
-            rc, out, elapsed = run_target(name, log_path, provenance)
+            rc, out, elapsed = run_target(name, log_path, target_provenance)
         inputs, diffs, known_diffs, detail = parser_fn(out)
         row["inputs"] = inputs
         row["diffs"] = diffs

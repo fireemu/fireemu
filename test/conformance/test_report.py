@@ -32,17 +32,11 @@ RTDB = "strict: 27 RTDB comparisons, 0 differences\nemulator: 29 RTDB comparison
 RE2 = """re2 partial: 16 rows, 0 failures
 re2 diagnostics: 42 compile errors, 3 pinned runtime differences, 0 failures
 re2 Unicode: 369236 probes, 7792 version differences, 24640 Go Cn differences, 0 failures
-re2 fold exclusions: Greek 0
-re2 fold exclusions: Greek+ 0
-re2 fold exclusions: Ll+ 107
-re2 fold exclusions: Lt+ 0
-re2 fold exclusions: Lu 55
-re2 fold exclusions: Lu+ 110
-re2 fold exclusions: SimpleFold 110
-re2 folds: 3140 patterns, 3491535291 probes, 0 failures
+re2 fold exclusions: total 0
+re2 folds: 3140 patterns, 3491880960 probes, 0 failures
 re2 class pins: 172, 0 failures
 re2 classes: 281 single-character patterns compared on every scalar value, 0 differ
-re2: 3944 regexps (400 refused by both engines), 107856 pairs compared with RE2 (96 pinned differences, 8 non-UTF-8 texts skipped), 125832 lines compared with the reference; 0 failures
+re2: 3944 regexps (52 refused by both engines), 1776 pairs compared with RE2 (96 pinned differences, 8 non-UTF-8 texts skipped), 2832 lines compared with the reference; 0 failures
 """
 
 
@@ -371,7 +365,10 @@ for probe in (reload.check_ttl_reload,
 
     def test_re2(self):
         parse = report.parse_conformance_re2
-        self.assertEqual(parse(RE2)[:3], (3492138215, 0, 32703))
+        for parser, count in [(parse, 3944), (report.parse_conformance_re2_exhaustive, 107956)]:
+            for n in (1, 944, 3943, 3944, 3945, 107955, 107956, 107957):
+                self.assertEqual(parser(RE2.replace("3944 regexps", f"{n} regexps"))[0] is not None, n == count)
+        self.assertEqual(parse(RE2)[:3], (3492254804, 0, 32703))
         self.assertIsNone(parse(RE2.replace("3 pinned runtime", "1 pinned runtime"))[0])
         self.assertIsNone(parse(RE2 + RE2)[0])
         for line in RE2.splitlines(keepends=True):
@@ -505,12 +502,23 @@ class CacheTests(unittest.TestCase):
             if cmd[0] == "make":
                 self.assertNotIn("PYTHONOPTIMIZE", kwargs["env"])
                 output = "schedule: 3 checks, 0 failures" if self.target == "conformance-schedule" else RELOAD
+                if self.target.startswith("conformance-re2"):
+                    output = RE2.replace("3944 regexps", "107956 regexps") if self.target.endswith("exhaustive") else RE2
                 return subprocess.CompletedProcess(cmd, 0, stdout=output)
             return original(cmd, *args, **kwargs)
 
         with patch.object(subprocess, "run", fake_make), patch.dict(os.environ, PYTHONOPTIMIZE="1"):
             self.assertEqual(self.invoke(), 0)
         self.assertEqual(self.invoke("--from-logs"), 0)
+
+    def test_go_cache(self):
+        identity = {"executable": "/go", "sha256": "abc", "version": "go1", "unicode": "17.0.0"}
+        for self.target in ("conformance-re2", "conformance-re2-exhaustive"):
+            with patch.object(report, "go_identity", return_value=identity):
+                self.seed()
+            for key in identity:
+                with patch.object(report, "go_identity", return_value={**identity, key: "changed"}):
+                    self.assertEqual(self.invoke("--from-logs"), 1, key)
 
     def test_missing_log(self):
         self.assertEqual(self.invoke("--from-logs"), 1)
