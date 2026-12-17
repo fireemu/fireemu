@@ -8,6 +8,14 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.5] - 2026-12-17
+
+### Fixed
+
+- Identity Toolkit (`accounts:update`, export/import): `customAttributes` is now parsed with a full Gson 2.11.0 `Strictness.LENIENT` grammar (supporting comments, single-quoted and unquoted tokens, `=` / `=>` / `;`, sparse arrays, trailing commas, duplicate keys, XSSI prefix, UTF-16 line/column/path diagnostics, and raw numeric lexemes) while preserving the accepted raw text across `accounts:lookup` and Auth export/import, and rejecting deeply nested claims that exceed the JWT JSON depth budget.
+- Security Rules: case-insensitive (`(?i)`) regex matching for literals, character class ranges, negated classes, and Unicode named classes (`\p{...}` / `\P{...}`) now expands across Unicode 17.0 simple case-folding equivalence orbits (CaseFolding.txt status `C`/`S`, such as `S`/`s`/`ſ` and `K`/`k`/`K`, without full multi-character folding like `ß` → `"SS"`) before applying negation, and restricts `\p{Lu}`/`\p{Ll}` to Unicode General Category `Lu`/`Ll` to match RE2.
+- CLI / daemon startup: relocatable default ports (Eventarc, Cloud Tasks, and Hosting primary) now skip ports configured for other services when relocating (while Hosting continues to skip `5001`), the Emulator UI listener and `--plan` now honor `emulators.ui.host` (such as `::1`) while enforcing loopback-only resolution on both fixed and `--ui-port auto` binds, and `daemon.uiPort` now rejects out-of-range and non-integer values at load time.
+
 ## [0.80.4] - 2026-12-17
 
 ### Fixed
@@ -1969,7 +1977,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.4...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.5...HEAD
+[0.80.5]: https://github.com/fireemu/fireemu/compare/v0.80.4...v0.80.5
 [0.80.4]: https://github.com/fireemu/fireemu/compare/v0.80.3...v0.80.4
 [0.80.3]: https://github.com/fireemu/fireemu/compare/v0.80.2...v0.80.3
 [0.80.2]: https://github.com/fireemu/fireemu/compare/v0.80.1...v0.80.2

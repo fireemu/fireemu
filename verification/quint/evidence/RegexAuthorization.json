@@ -34,6 +34,7 @@
     "crates/fireemu-core-limits/src/plan.rs",
     "crates/fireemu-core-rules/Cargo.toml",
     "crates/fireemu-core-rules/src/ast.rs",
+    "crates/fireemu-core-rules/src/case_fold.rs",
     "crates/fireemu-core-rules/src/civil.rs",
     "crates/fireemu-core-rules/src/coverage.rs",
     "crates/fireemu-core-rules/src/denial.rs",
@@ -140,6 +141,10 @@
       "kind": "sha256",
       "value": "d3c929a5d4b16c6f2e685bf5d1fa8b4059c10ad5f03e876167c8954e02c9b600"
     },
+    "crates/fireemu-core-rules/src/case_fold.rs": {
+      "kind": "sha256",
+      "value": "8a996e179025e3bcb317837505c214d930cfc191586e390517b06371c338651a"
+    },
     "crates/fireemu-core-rules/src/civil.rs": {
       "kind": "sha256",
       "value": "6b1b8f3af6917303d8a753870b59995405723c68f8bdd909a70712199d36f564"
@@ -162,7 +167,7 @@
     },
     "crates/fireemu-core-rules/src/lib.rs": {
       "kind": "sha256",
-      "value": "49054e1709ea78ce16e34ad877fb5287c55f3a15fa988c7f72e7bcb9f3278bea"
+      "value": "22194de7d0aa248532691a94529bbd2752b6319975c42952d3ef1a243737e0ee"
     },
     "crates/fireemu-core-rules/src/lint.rs": {
       "kind": "sha256",
@@ -174,7 +179,7 @@
     },
     "crates/fireemu-core-rules/src/regex.rs": {
       "kind": "sha256",
-      "value": "3edd6057fe0642dbf32b39de8bf90748eb85fc65281d6b1dce00c0b962322c47"
+      "value": "158cbdf1dc28d0992dae99ed1d7936cf8b07b642341f8862d210e44308197479"
     },
     "crates/fireemu-core-rules/src/runtime.rs": {
       "kind": "sha256",
