@@ -1,9 +1,15 @@
 """Check the generated inputs to the two verified binary searches."""
 
 import ast
+from contextlib import redirect_stdout
+import io
+import json
 from pathlib import Path
 import re
 import unittest
+from unittest.mock import patch
+
+import compare_re2
 
 
 GENERATED = Path(__file__).resolve().parents[2] / "native/re2/generated"
@@ -41,7 +47,33 @@ class SearchTables(unittest.TestCase):
         self.check_ranges((cp, cp) for cp, _ in table)
         self.assertEqual(sorted(cp for _, cp in table), [cp for cp, _ in table])
         self.assertTrue(all(cp != successor for cp, successor in table))
-        self.assertEqual({successor for cp, successor in table if cp < 128 <= successor}, {0x17F, 0x212A})
+        successors = dict(table)
+        visited = set()
+        for cp in range(128):
+            while cp in successors and cp not in visited:
+                visited.add(cp)
+                cp = successors[cp]
+        self.assertEqual(visited - set(range(128)), {0x17F, 0x212A})
+
+    def test_fold_exclusions(self):
+        data = json.loads(Path(__file__).with_name("re2_fold.json").read_text())
+        exclusions, _ = compare_re2.fold_exclusions(data)
+        shared = (1 << (8 * 0x378)) | (1 << (8 * 0x10FFFF))
+        for pattern in compare_re2.fold_patterns(data["orbits"]):
+            mask, _ = exclusions(pattern)
+            self.assertFalse(mask & shared, pattern)
+        changed = 1 << (8 * 0x295)
+        self.assertFalse(exclusions("(?i)s")[0] & changed)
+        self.assertFalse(exclusions(r"(?i)\p{Greek}")[0] & changed)
+        self.assertTrue(exclusions(r"(?i)\P{Ll}")[0] & changed)
+
+    def test_unassigned_fold_mismatch(self):
+        output = io.StringIO()
+        with patch.object(compare_re2, "fold_patterns", return_value=["(?i)s"]), \
+                patch.object(compare_re2.subprocess, "run"), \
+                patch.object(compare_re2, "run", side_effect=[["378-378"], [""]]), redirect_stdout(output):
+            self.assertEqual(compare_re2.compare_folds(), 1, output.getvalue())
+        self.assertIn("FAIL (?i)s U+0378", output.getvalue())
 
     def test_unicode_tables(self):
         source = (GENERATED / "femu_re2_unicode.h").read_text()

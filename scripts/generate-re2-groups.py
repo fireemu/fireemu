@@ -56,15 +56,10 @@ def generate():
     current = orbits("17.0.0")
     old = dict(groups("15.1.0", folds))
     new = dict(groups("17.0.0", current))
-    assigned = set().union(*(old[key] for key in "LMNPSZC"))
     previous = {cp: orbit for orbit in folds for cp in orbit}
     latest = {cp: orbit for orbit in current for cp in orbit}
-    changed = {cp for cp in assigned if previous.get(cp) != latest.get(cp)}
-    # A cased letter can change category without acquiring a simple fold (U+0295).
-    for category in ("Lu", "Ll", "Lt"):
-        changed.update((old[category] ^ new[category]) & assigned)
-    fixture = {"orbits": [orbit for orbit in folds if len(orbit) >= 3],
-               "unassigned": ranges(set(range(0x110000)) - assigned), "changed": ranges(changed)}
+    changed = {cp for cp in previous.keys() | latest.keys() if previous.get(cp) != latest.get(cp)}
+    fixture = {"orbits": [orbit for orbit in folds if len(orbit) >= 3], "fold_delta": ranges(changed)}
     Path("test/conformance/re2_fold.json").write_text(json.dumps(fixture) + "\n")
     # Go with Unicode 17 includes unassigned characters in C, whereas RE2 only reads explicit UnicodeData entries.
     unassigned = set(range(0x110000))

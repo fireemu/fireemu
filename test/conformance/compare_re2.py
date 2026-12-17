@@ -18,9 +18,11 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import bz2
 import csv
+from functools import lru_cache
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -176,6 +178,18 @@ CLASS_PATTERNS = (
 
 
 FOLD_REGRESSIONS = r"""(?i)[^s]
+(?i)𐐀
+(?i)𐐨
+(?i)𞤀
+(?i)𞤢
+(?i)ÿ
+(?i)Ÿ
+(?i)ƀ
+(?i)Ƀ
+(?i)[[:^upper:]s]
+(?i)[^[:^upper:]s]
+(?i)[\W\D]
+(?i)[[:^ascii:]]
 (?i)[^K]
 (?i)[^k]
 (?i)s
@@ -232,15 +246,42 @@ def matched_mask(line):
     return scalar_mask(tuple(int(end, 16) for end in span.split("-")) for span in line.split())
 
 
+def fold_exclusions(data):
+    with open(os.path.join(os.path.dirname(BASELINE), "re2_unicode.json")) as f:
+        groups = json.load(f)
+    deltas = {"SimpleFold": data["fold_delta"]}
+    surrogates = scalar_mask([(0xd800, 0xdfff)])
+
+    @lru_cache(None)
+    def combined(keys):
+        mask = surrogates
+        for key in keys:
+            if key not in deltas:
+                deltas[key] = groups[key]["version_delta"]
+            mask |= scalar_mask(deltas[key])
+        return mask, 0x110000 - bin(mask).count("1")
+
+    def exclusions(pattern):
+        # The generated patterns use only a leading flag and braced properties.
+        folded = pattern.startswith("(?i)")
+        keys = ["SimpleFold"] if folded else []
+        for name in re.findall(r"\\[pP]\{\^?(\w+)\}", pattern):
+            keys.append(name + ("+" if folded else ""))
+        return combined(tuple(keys))
+
+    return exclusions, deltas
+
+
 def compare_folds():
     here = os.path.dirname(BASELINE)
     with open(os.path.join(here, "re2_fold.json")) as f:
         data = json.load(f)
     patterns = fold_patterns(data["orbits"])
-    unassigned = scalar_mask(data["unassigned"])
-    changed = scalar_mask(data["changed"])
-    excluded = unassigned | changed | scalar_mask([(0xd800, 0xdfff)])
-    print(f"re2 fold exclusions: {bin(unassigned).count('1')} unassigned, {bin(changed).count('1')} case changes per pattern")
+    exclusions, deltas = fold_exclusions(data)
+    probes = sum(exclusions(pattern)[1] for pattern in patterns)
+    for key, spans in sorted(deltas.items()):
+        count = sum(hi - lo + 1 for lo, hi in spans)
+        print(f"re2 fold exclusions: {key} {count}")
     failures = 0
     with tempfile.TemporaryDirectory() as tmp:
         go = os.path.join(tmp, "fold")
@@ -251,7 +292,7 @@ def compare_folds():
             oracle = run([go], [p + "\n" for p in batch])
             for pattern, got, want in checked_rows(batch, native, oracle):
                 if got != want:
-                    diff = (matched_mask(got) ^ matched_mask(want)) & ~excluded
+                    diff = (matched_mask(got) ^ matched_mask(want)) & ~exclusions(pattern)[0]
                     if diff:
                         yield pattern, ((diff & -diff).bit_length() - 1) // 8
 
@@ -262,7 +303,6 @@ def compare_folds():
                     failures += 1
                     if failures <= 10:
                         print(f"FAIL {pattern} U+{cp:04X}")
-    probes = len(patterns) * (0x110000 - bin(excluded).count('1'))
     print(f"re2 folds: {len(patterns)} patterns, {probes} probes, {failures} failures")
     return failures
 
