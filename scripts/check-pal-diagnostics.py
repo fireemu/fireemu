@@ -113,8 +113,12 @@ def lexed(source):
     return "".join(code), "".join(bare), problem
 
 
+# `--using_facts_from '* -A.b ...'`: every fact but the ones named. Fewer facts can only make a proof fail.
+FEWER_FACTS = re.compile(r"(?<!\S)--using_facts_from\s+'\*(?:\s+-[A-Za-z_][\w.]*)+'(?!\S)")
+
+
 def harmless_options(options):
-    words = options.split()
+    words = FEWER_FACTS.sub(" ", options).split()
     at = 0
     while at < len(words):
         name = words[at]
@@ -128,11 +132,82 @@ def harmless_options(options):
     return True
 
 
-def unchecked(source):
-    """The first construct in an F* module that lets a false statement through, or None."""
+def global_axioms(variable):
+    """The axioms PAL states of a constant global `variable` in its module Global_<variable>.fst, whitespace collapsed:
+    the global has an address, not null; element i sits at a fixed multiple of i; and reading element i may take some
+    permission to the element the module defines. They describe C's layout of a constant table; nothing else."""
+    x = re.escape(f"var_{variable}")
+    index = r"\(i: SizeT\.t \{ SizeT\.v i < \d+ \}\)"
+    return [re.compile(pattern) for pattern in (
+        rf"assume val addr_{x} : ptr",
+        rf"assume val addr_{x}_not_null : squash \(not \(is_null addr_{x}\)\)",
+        rf"assume val elem_off_{x} : \(i: SizeT\.t \{{ SizeT\.v i < (?P<length>\d+) \}}\) -> "
+        rf"\(o: SizeT\.t \{{ SizeT\.v o == (?P<stride>\d+) \* SizeT\.v i \}}\)",
+        rf"assume val acquire_elem_{x} : {index} -> stt_ghost unit emp_inames emp \(fun _ -> exists\* \(p: perm\)\. "
+        rf"\w+_pts_to \(addr_{x} \+! elem_off_{x} i\) p \(Seq\.index {x} \(SizeT\.v i\)\)\)",
+        # A constant scalar or struct: some permission to the value it holds, fixed or (an initializer PAL does not
+        # translate) unknown. PAL states neither of a global C may write (checked by hand, PAL of 2026-12).
+        rf"assume val acquire_{x} : unit -> stt_ghost unit emp_inames emp \(fun _ -> exists\* \(p: perm\)\. "
+        rf"\w+_pts_to addr_{x} p {x}\)",
+        # Of a type PAL generates or a machine integer, every one inhabited: an axiom of an empty type would prove False.
+        rf"assume val {x} : (?:(?:struct|union)_\w+|(?:FStar\.)?U?Int(?:8|16|32|64)\.t|(?:FStar\.)?SizeT\.t|bool)")]
+
+
+GLOBAL_VALUE_KEYWORD = re.compile(r"(?<![\w'.])(?:let|rec|and|in|type|val|assume|noeq|unopteq|include|instance|class|"
+                                  r"effect|new_effect|open|module|friend|private|unfold|irreducible|"
+                                  r"inline_for_extraction|fn|ghost|atomic)(?![\w'])")
+
+
+def global_axiom_spans(code, bare, name):
+    """Where PAL's module of a global (`name` Global_<v>.fst) states the axioms of global_axioms, as (start, end)
+    spans of `bare` (the module with comments and literals blanked out; `code` is the same with only the comments
+    blanked, where a header's option string can be read); none for any other module. A declaration is a
+    line at the margin and the indented lines after it; each must match an axiom exactly."""
+    named = re.fullmatch(r"Global_(\w+)\.fst", name or "")
+    if not named:
+        return []
+    variable = re.escape(named[1])
+    axioms = global_axioms(named[1])
+    # Reading an element takes permission out of nothing, which holds only of a table nothing writes: the module must
+    # give the global a fixed value, PAL's constant sequence.
+    constant = re.search(rf"^let var_{variable} : [^\n]*= \(const_seq_with_len ", bare, re.MULTILINE)
+    # A constant whose value PAL leaves unknown is declared by an axiom of its own, and only with its acquire axiom.
+    scalar = re.search(rf"^(?:let|assume val) var_{variable} : [\w.]+(?: =|\s*$)", bare, re.MULTILINE) and \
+        re.search(rf"^assume val acquire_var_{variable} : unit ->", bare, re.MULTILINE)
+    allowed = axioms[:2] + (axioms[2:4] if constant else []) + (axioms[4:] if scalar else [])
+    spans = []
+    declarations = list(re.finditer(r"^\S[^\n]*(?:\n[ \t]+[^\n]*)*", bare, re.MULTILINE))
+    if declarations and bare[:declarations[0].start()].strip():
+        return []  # text before the first declaration at the margin belongs to none of them
+    for declaration in declarations:
+        flat = re.sub(r"\s+", " ", declaration.group(0)).strip()
+        if not flat.startswith("assume "):
+            # Besides the axioms PAL writes only its header and the global's value: anything else could redefine a
+            # name an axiom uses (`type ptr = False`), so then no axiom is allowed.
+            if all(HEADER_LINE.fullmatch(line) for line in code[declaration.start():declaration.end()].split("\n")):
+                continue
+            if re.match(rf"let var_{variable} : ", flat) and not GLOBAL_VALUE_KEYWORD.search(flat[len("let "):]):
+                continue
+            return []
+        matched = next((axiom.fullmatch(flat) for axiom in allowed if axiom.fullmatch(flat)), None)
+        if matched is None:
+            continue
+        # An element's offset is a multiple of its index below the length; past 2^32 bytes a size need not fit.
+        if matched.re is axioms[2] and (int(matched["length"]) - 1) * int(matched["stride"]) >= 2 ** 32:
+            continue
+        spans.append(declaration.span())
+    return spans
+
+
+def unchecked(source, name=None):
+    """The first construct in an F* module that lets a false statement through, or None. In PAL's module of a constant
+    global (`name` Global_<v>.fst) the axioms of its layout are allowed; see global_axioms."""
     code, bare, problem = lexed(source)
     if problem:
         return problem
+    for start, end in global_axiom_spans(code, bare, name):
+        code = code[:start] + " " * (end - start) + code[end:]
+        bare = bare[:start] + " " * (end - start) + bare[end:]
     found = UNCHECKED_WORD.search(bare)
     if found:
         return found.group(0)
@@ -177,13 +252,79 @@ def check(directory, functions):
         for module in modules:
             if module.is_file():
                 source = module.read_text()
-                definition = rf"^fn func_{re.escape(function)}\s*\("
+                definition = FN_HEAD.format(re.escape(function))
                 if not re.search(definition, source, re.MULTILINE):
                     errors.append(f"{module.name}: missing proof")
             for path in (module, module.with_suffix(".fsti")):
                 construct = path.is_file() and unchecked(path.read_text())
                 if construct:
                     errors.append(f"{path.name}: {construct} switches checking off")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+# --include-names
+
+# Names PAL gives the modules it generates. The plan trusts their shape (a global's layout axioms, a struct's
+# representation, a function's interface), so a hand-written `_include_pulse` module must not take one.
+GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors",
+                              re.IGNORECASE)  # a case-insensitive file system would mix them up
+C_STRINGS = re.compile(r'(?:(?:u8|u|U|L)?"(?:\\.|[^"\\\n])*"\s*)+')
+C_TOKEN = re.compile(r"'(?:\\.|[^'\\\n])*'|" + C_STRINGS.pattern + r"|(?:(?!(?<![\w])(?:u8|u|U|L)\")[^'\"])+", re.DOTALL)
+
+
+C_ESCAPE = re.compile(r"\\(?:([0-7]{1,3})|x([0-9A-Fa-f]+)|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))", re.DOTALL)
+C_SIMPLE_ESCAPES = {"'": "'", '"': '"', "?": "?", "\\": "\\", "a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r",
+                    "t": "\t", "v": "\v"}
+
+
+def string_value(literals):
+    """The value of adjacent C string literals, as the compiler joins and decodes them: every prefix and escape
+    read, so that no spelling of a name differs from the name. Raises ValueError for an escape C does not have."""
+    def decode(escape):
+        octal, hexadecimal, short, long, simple = escape.groups()
+        if simple is not None:
+            if simple not in C_SIMPLE_ESCAPES:
+                raise ValueError(f"an unknown escape in a C string: \\{simple}")
+            return C_SIMPLE_ESCAPES[simple]
+        return chr(int(octal, 8) if octal else int(hexadecimal or short or long, 16) % 0x110000)
+    parts = re.findall(r'(?:u8|u|U|L)?"((?:\\.|[^"\\\n])*)"', literals)
+    return "".join(C_ESCAPE.sub(decode, body) for body in parts)
+
+
+def include_names(preprocessed):
+    """The module names of the `_include_pulse` blocks in a preprocessed translation unit, read the way the compiler
+    reads them: pal.h turns a block into `annotate("pal-includes", "<name>", ...)`, after every macro, line
+    continuation and string concatenation. Raises ValueError where a name cannot be read so."""
+    names, waiting = [], False
+    for token in C_TOKEN.finditer(preprocessed):
+        text = token.group(0)
+        if text.startswith("'"):
+            if waiting:
+                raise ValueError(f"an _include_pulse annotation without a plain module name: {text.strip()[:60]}")
+            continue
+        if text.lstrip().startswith(('"', 'u8"', 'u"', 'U"', 'L"')):
+            value = string_value(text)
+            if waiting:
+                if not re.fullmatch(r"[A-Za-z_][\w.]*", value):
+                    raise ValueError(f"an _include_pulse module name PAL would read otherwise: {text.strip()[:60]}")
+                names.append(value)
+                waiting = False
+            elif value == "pal-includes":
+                waiting = "comma"
+            continue
+        if waiting == "comma":
+            if not re.fullmatch(r"\s*,\s*", text):
+                raise ValueError(f"an _include_pulse annotation without a plain module name: {text.strip()[:60]}")
+            waiting = True
+        elif waiting:
+            raise ValueError(f"an _include_pulse module name that is not a string: {text.strip()[:60]}")
+    return names
+
+
+def check_include_names(preprocessed, source):
+    errors = [f"{source}: an _include_pulse module named like one PAL generates: {name}"
+              for name in include_names(preprocessed) if GENERATED_MODULE.fullmatch(name)]
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -314,34 +455,59 @@ def generated_closure(directory, rules, start):
     return seen
 
 
-def interface_text(text, function, bare=()):
-    """The interface of `func_<function>` as a module states it: no module line, no comments, the body cut off, and
-    no `open` of the modules in `bare` (see bare_interfaces). Returns the text and whether it says `divergent`."""
+FN_HEAD = r"^(?:divergent\s+)?fn func_{}\s*\("
+
+
+def body_start(text, implementation):
+    """Where the body of the function an implementation module ends with begins: the `{` that matches the module's
+    final `}`, found on the text with comments and literals blanked. None for an interface, which has no body, and
+    for a module that does not end with a block; then nothing is cut, so everything is compared."""
+    if not implementation:
+        return None
+    bare = lexed(text)[1].rstrip()
+    if not bare.endswith("}"):
+        return None
+    depth = 0
+    for at in range(len(bare) - 1, -1, -1):
+        depth += {"}": 1, "{": -1}.get(bare[at], 0)
+        if depth == 0:
+            return at
+    return None
+
+
+def interface_text(text, function, bare=(), implementation=False):
+    """The interface of `func_<function>` as a module states it: no module line, no comments, the body of an
+    implementation cut off, and no `open` of the modules in `bare` (see bare_interfaces). Returns the text and whether
+    it says `divergent`."""
     code = lexed(text)[0]
+    head = re.search(FN_HEAD.format(re.escape(function)), code, re.MULTILINE)
+    body = body_start(text, implementation)
+    if head and body is not None and body > head.end():
+        code = code[:body]
     code = re.sub(r"^module [^\n]*\n", "", code, count=1)
-    head = re.search(rf"^fn func_{re.escape(function)}\s*\(", code, re.MULTILINE)
-    if head:
-        body = re.compile(r"^\{\s*$", re.MULTILINE).search(code, head.end())
-        code = code[:body.start()] if body else code
     for module in bare:
         code = re.sub(rf"^open {re.escape(module)}\s*$", "", code, flags=re.MULTILINE)
-    divergent = bool(re.search(r"^divergent\s*$", code, re.MULTILINE))
-    code = re.sub(r"^divergent\s*$", "", code, flags=re.MULTILINE)
+    divergent = bool(re.search(r"^divergent\b", code, re.MULTILINE))
+    code = re.sub(r"^divergent\b", "", code, flags=re.MULTILINE)
     return re.sub(r"\s+", " ", code).strip(), divergent
 
 
 HEADER_LINE = re.compile(r"\s*(?:module [\w.]+(?: = [\w.]+)?|open [\w.]+|#lang-pulse|#(?:set|push)-options \"[^\"\n]*\"|"
                          r"#pop-options)?\s*")
-def signature(code, function):
-    """From `fn func_<function>` to the body or the end, whitespace collapsed; None when there is no such line."""
-    head = re.search(rf"^(?:divergent\s+)?fn func_{re.escape(function)}\s*\(", code, re.MULTILINE)
+def signature(text, function, implementation):
+    """From `fn func_<function>` to the body (of an implementation) or the end, comments out, whitespace collapsed,
+    without `divergent`; None when there is no such line."""
+    code = lexed(text)[0]
+    head = re.search(FN_HEAD.format(re.escape(function)), code, re.MULTILINE)
     if not head:
         return None
-    body = re.compile(r"^\{\s*$", re.MULTILINE).search(code, head.end())
-    return re.sub(r"\s+", " ", code[head.start():body.start() if body else len(code)]).strip()
+    body = body_start(text, implementation)
+    end = body if body is not None and body > head.end() else len(code)
+    # Whether the function may diverge does not change what the module declares.
+    return re.sub(r"^divergent ", "", re.sub(r"\s+", " ", code[head.start():end]).strip())
 
 
-def bare_interfaces(directory, text, functions):
+def bare_interfaces(directory, text, functions, kernels=(), implementation=False):
     """The modules `text` opens that are the generated interface of a function `h` the same kernel proves, declaring
     `fn func_<h>` and nothing else. A kernel that proves a function from its own callees opens their interfaces; such
     a module brings only `func_<h>` into scope, which a contract cannot name, so opening it does not change what the
@@ -349,18 +515,31 @@ def bare_interfaces(directory, text, functions):
     line, an open, an abbreviation or an option, and from the declaration on the module must say exactly what the
     kernel's own proof of `h` states, up to its body. Any other module opened is kept in the comparison."""
     found = set()
-    for module in re.findall(r"^open (Func_\w+)\s*$", lexed(text)[0], re.MULTILINE):
+    code_text = lexed(text)[0]
+    body = body_start(text, implementation)
+    code_text = code_text[:body] if body is not None else code_text  # a body may call func_<h>; the interface may not
+    for module in re.findall(r"^open (Func_\w+)\s*$", code_text, re.MULTILINE):
         function = module[len("Func_"):]
-        path = directory / f"{module}.fsti"
-        # The module F* checks for h: Func_<h>.fst against this very interface, or FuncImpl_<h>.fst without it.
-        proved = next((directory / name for name in (f"{module}.fst", f"FuncImpl_{function}.fst")
-                       if (directory / name).is_file()), None) if function in functions else None
-        if not path.is_file() or proved is None:
+        # A text that names func_<h> anywhere but in its own open could mean another definition of it.
+        if len(re.findall(rf"(?<![\w'])func_{re.escape(function)}(?![\w'])", code_text)) > 0:
             continue
-        code = lexed(path.read_text())[0]
-        head = re.search(rf"^(?:divergent\s+)?fn func_{re.escape(function)}\s*\(", code, re.MULTILINE)
+        path = directory / f"{module}.fsti"
+        # The module F* checks for h: Func_<h>.fst against this very interface, or FuncImpl_<h>.fst without it; in
+        # this kernel when it proves h, else in another registered kernel that does.
+        proofs = [next((directory / name for name in (f"{module}.fst", f"FuncImpl_{function}.fst")
+                        if (directory / name).is_file()), None)] if function in functions else []
+        proofs += [proved_interface(kernel["out"], function) for kernel in kernels
+                   if function in kernel["functions"] and kernel["out"] != directory]
+        proofs = [proof for proof in proofs if proof is not None]
+        if not path.is_file() or not proofs:
+            continue
+        interface = path.read_text()
+        code = lexed(interface)[0]
+        head = re.search(FN_HEAD.format(re.escape(function)), code, re.MULTILINE)
         if head and all(HEADER_LINE.fullmatch(line) for line in code[:head.start()].split("\n")) \
-                and signature(code, function) == signature(lexed(proved.read_text())[0], function):
+                and any(signature(interface, function, False) == signature(proof.read_text(), function,
+                                                                           proof.suffix == ".fst")
+                        for proof in proofs):
             found.add(module)
     return found
 
@@ -373,7 +552,7 @@ def proved_interface(directory, function):
         else [f"FuncImpl_{function}.fst"]
     for name in names:
         path = directory / name
-        if path.is_file() and re.search(rf"^fn func_{re.escape(function)}\s*\(", path.read_text(), re.MULTILINE):
+        if path.is_file() and re.search(FN_HEAD.format(re.escape(function)), path.read_text(), re.MULTILINE):
             return path
     return None
 
@@ -381,11 +560,12 @@ def proved_interface(directory, function):
 def vouching_kernel(kernels, caller, function):
     """A registered kernel, other than the caller, that proves the contract the caller's interface `Func_<function>.fsti`
     states, as (label, source), or None. The interfaces must say the same, and every generated module that F* loads
-    for the caller's interface, .fst and .fsti, must be one that F* loads for the kernel's proof, byte for byte."""
+    for the caller's interface, .fst and .fsti, must be one that F* loads for the kernel's proof, byte for byte. The
+    opens of bare callee interfaces are left out of the comparison (bare_interfaces); every other open counts."""
     name = f"Func_{function}.fsti"
     callee = caller["out"] / name
     text = callee.read_text()
-    wanted, weaker = interface_text(text, function, bare_interfaces(caller["out"], text, caller["functions"]))
+    wanted, weaker = interface_text(text, function, bare_interfaces(caller["out"], text, caller["functions"], kernels))
     modules = generated_closure(caller["out"], caller["rules"], name) - {name}
     for kernel in kernels:
         if function not in kernel["functions"] or kernel is caller:
@@ -393,8 +573,10 @@ def vouching_kernel(kernels, caller, function):
         proved = proved_interface(kernel["out"], function)
         if proved is None:
             continue
-        text = proved.read_text()
-        stated, divergent = interface_text(text, function, bare_interfaces(kernel["out"], text, kernel["functions"]))
+        proof = proved.read_text()
+        implementation = proved.suffix == ".fst"
+        stated, divergent = interface_text(proof, function, bare_interfaces(kernel["out"], proof, kernel["functions"],
+                                                                            kernels, implementation), implementation)
         if stated != wanted or (divergent and not weaker):
             continue
         loaded = generated_closure(kernel["out"], kernel["rules"], proved.name)
@@ -425,7 +607,7 @@ def plan_kernel(kernel, kernels, pulse, library):
             else:
                 trust[generated.group(2)] = vouch
             continue
-        construct = unchecked((directory / name).read_text())
+        construct = unchecked((directory / name).read_text(), name)
         if construct:
             errors.append(f"{name}: {construct} switches checking off")
         if suffix == "fsti" and not (directory / f"{stem}.fst").is_file():
@@ -538,6 +720,12 @@ if __name__ == "__main__":
             plan(Path(sys.argv[2]), sys.argv[3], sys.argv[4], Path(sys.argv[5]), int(sys.argv[6]))
         except (OSError, ValueError) as error:
             sys.exit(str(error))
+        sys.exit(0)
+    if sys.argv[1] == "--include-names":
+        try:
+            check_include_names(sys.stdin.read(), sys.argv[2])
+        except ValueError as error:
+            sys.exit(f"[pal] {error}")
         sys.exit(0)
     location = Path(sys.argv[1])
     try:
