@@ -4,6 +4,7 @@
 import csv
 import importlib.util
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -59,6 +60,7 @@ def exercise(root):
     start = launcher.index("\n", launcher.index("# femu-registry-begin"))
     end = launcher.index("# femu-registry-end", start)
     (scripts / "verify-pal.sh").write_text(launcher[:start] + '\nverify_kernel example a.c example\n' + launcher[end:])
+    (root / "a.c").write_text("int x;\n")
     for name, code in (("pal", PAL), ("fstar", FSTAR)):
         (root / name).write_text(code)
         (root / name).chmod(0o700)
@@ -98,6 +100,43 @@ def load_diagnostics():
     diagnostics = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(diagnostics)
     return diagnostics
+
+
+def exercise_include_names():
+    """The names of hand-written modules, read from the preprocessed C as the compiler reads them (gate-fixes Neon
+    review, M5): a macro, a line continuation, an empty macro or string concatenation hides nothing."""
+    diagnostics = load_diagnostics()
+    pal_h = Path(__file__).resolve().parent.parent / "native/runtime"
+    clang = "/usr/bin/clang" if Path("/usr/bin/clang").exists() else "clang"
+    cases = {
+        "#define M Global_kT\n_include_pulse(M, let x = 1)": [],
+        "#define P _include_pulse\nP(Global_kT, let x = 1)": ["Global_kT"],
+        "_include_\\\npulse(Glo\\\nbal_kT, let x = 1)": ["Global_kT"],
+        "#define EMPTY\nEMPTY _include_pulse(Struct_s, let x = 1)": ["Struct_s"],
+        "_include_pulse\r\n(Func_g, let x = 1)": ["Func_g"],
+        "_include_pulse(Spec, let x = 1)\n_include_pulse(GlobalSpec, let y = 2)": [],
+        'int a [[clang::annotate("pal-includes", "Glo" "bal_kT", 0)]];': ["Global_kT"],
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        for body, refused in cases.items():
+            source = Path(directory) / "unit.c"
+            source.write_text(f'#include "pal.h"\n{body}\n')
+            text = subprocess.run([clang, "-E", "-P", "-DC2PULSE", f"-I{pal_h}", str(source)], capture_output=True,
+                                  text=True, check=True).stdout
+            try:
+                diagnostics.check_include_names(text, "unit.c")
+                found = []
+            except ValueError as error:
+                found = re.findall(r"generates: (\w+)", str(error))
+            assert found == refused, (body, found)
+    assert diagnostics.include_names('x "pal-includes", "A" "B", y') == ["AB"]
+    for text in ('"pal-includes", u8"Global_kT"', '"pal-includes", "Glo\\x62al"', '"pal-includes", M'):
+        try:
+            diagnostics.include_names(text)
+        except ValueError:
+            continue
+        raise AssertionError(text)
+    print(f"PAL include names: {len(cases) + 4} cases passed")
 
 
 def exercise_unchecked():
@@ -150,6 +189,13 @@ def exercise_unchecked():
                 table.replace("Seq.index var_kT", "Seq.index other_kT")):
         assert diagnostics.unchecked(bad, "Global_kT.fst"), bad
     assert diagnostics.unchecked(table, "Global_kU.fst") and diagnostics.unchecked(table, "Spec.fst")
+    # gate-fixes Neon review: an offset past 2^32 bytes, and a fake constant value inside a string, give nothing.
+    huge = table.replace("SizeT.v o == 4 * SizeT.v i", "SizeT.v o == 18446744073709551616 * SizeT.v i")
+    assert diagnostics.unchecked(huge, "Global_kT.fst"), huge
+    stringy = table.replace("let var_kT : (s: Seq.seq int { Seq.length s == 2 }) = (const_seq_with_len [1; 2])\n",
+                            "let s = \"\nlet var_kT : t = (const_seq_with_len \"\n")
+    assert diagnostics.unchecked(stringy, "Global_kT.fst"), stringy
+    assert diagnostics.unchecked(table + "(* never closed", "Global_kT.fst")
     scalar = ("module Global_kS\nassume val addr_var_kS : ptr\n"
               "assume val addr_var_kS_not_null : squash (not (is_null addr_var_kS))\n"
               "assume val var_kS : struct_json\n"
@@ -162,7 +208,7 @@ def exercise_unchecked():
         assert diagnostics.unchecked(bad, "Global_kS.fst"), bad
     # Options that only remove facts are harmless; adding facts or naming no `*` is not.
     assert diagnostics.unchecked("#push-options \"--using_facts_from '* -S.t_repr -S.u'\"") is None
-    for options in ("'* +S.t'", "'S.t'", "'* -S.t' --lax", "'*'"):
+    for options in ("'* +S.t'", "'S.t'", "'* -S.t' --lax", "'*'", "'* -A' -x -B''", "'* -A'x"):
         assert diagnostics.unchecked(f"#push-options \"--using_facts_from {options}\""), options
     for source in refused:
         assert diagnostics.unchecked(source), source
@@ -268,35 +314,13 @@ def exercise_plan(root):
                 ("callee", "b.c", ["g", "h"], files, rules, None)]
     found = run_plan("opens-callee", opening_kernels("open Func_h"))
     assert found is None, found
-    # Another module opened on one side only is left out when it declares no name the contract uses unqualified
-    # (PAL opens every earlier specification module of the translation unit), and counts when it may.
-    assert run_plan("opens-unrelated", opening_kernels("open Spec")) is None
-    for shadow in ("let emp = True", "let pure (p: prop) = True", "type int = bool", "include FStar.Mul"):
-        assert "no registered kernel proves" in run_plan(
-            f"opens-shadow-{len(shadow)}", opening_kernels("open Spec", spec=f"module Spec\n{shadow}")), shadow
-    # The caller's interface opens a module the prover's does not, and loads it only for that: harmless when it declares
-    # nothing the contract uses (a PAL struct module: names that start with its type's), refused otherwise.
-    for extra, harmless in (("module Extra\nlet w = 1", True),
-                            ("module Struct_s\nnoeq type struct_s = { fld_a : int }\nlet struct_s_pts_to = 1", True),
-                            ("module Struct_s\nnoeq type struct_s = { fld_a : int }\nlet emp = 1", False),
-                            ("module Extra\nlet emp = 1", False)):
-        module = extra.split("\n")[0].split()[1]
-        opened = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + f"open {module}\n" + CONTRACT,
-                                 f"{module}.fst": extra})
-        found = scenario(f"caller-opens-{len(extra)}", opened, callee, deps + [f"{module}.fst"],
-                         caller_rules={"FuncImpl_f.fst": ["Func_g.fsti"], "Func_g.fsti": [f"{module}.fst"],
-                                       f"{module}.fst": []})
-        assert (found is None) == harmless, (extra, found)
-    # A contract that uses a name of the struct module's own, or one of its fields: the open counts.
-    for name in ("struct_s_size", "fld_a"):
-        claim = CONTRACT.replace("x > 0", f"x > {name}")
-        struct = "module Struct_s\nnoeq type struct_s = { fld_a : int }\nlet struct_s_size = 1"
-        opened = dict(caller, **{"Func_g.fsti": "module Func_g\n" + HEADER + "open Struct_s\n" + claim,
-                                 "Struct_s.fst": struct})
-        proving = dict(callee, **{"Func_g.fst": "module Func_g\n" + HEADER + claim + "{\n  ()\n}"})
-        assert "no registered kernel proves" in scenario(
-            f"struct-name-{name}", opened, proving, deps + ["Struct_s.fst"],
-            caller_rules={"FuncImpl_f.fst": ["Func_g.fsti"], "Func_g.fsti": ["Struct_s.fst"], "Struct_s.fst": []}), name
+    # Any other module opened on one side only counts, even one that declares nothing the contract names: a qualified
+    # name, an operator or a transitive use can still reach it (gate-fixes Neon review, M1/M2).
+    assert "no registered kernel proves" in run_plan("opens-other", opening_kernels("open Spec"))
+    # A contract that names func_h itself keeps the open of Func_h: it could mean another definition.
+    named_h = opening_kernels("open Func_h")
+    named_h[1][3]["FuncImpl_g.fst"] = named_h[1][3]["FuncImpl_g.fst"].replace("x > 0", "x > 0 /\\ func_h == func_h")
+    assert "no registered kernel proves" in run_plan("opens-named", named_h)
     # An opened Func_h that declares more than func_h could change what a name in the contract means: it counts,
     # whether the extra declaration follows the signature, precedes it, or is indented.
     for name, extra in (("after", "\nlet x = 0"), ("indented", "\n  val x : int"), ("noeq", "\nnoeq type t = | A"),
@@ -447,6 +471,8 @@ def exercise_registration(root):
     (root / "pulse").mkdir()
     for name in ("verify-lib.sh", "check-pal-diagnostics.py"):
         shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    for source in ("a.c", "b.c"):
+        (root / source).write_text("int x;\n")
     (root / "pal").write_text(REGISTRATION_PAL)
     (root / "fstar").write_text(REGISTRATION_FSTAR)
     for name in ("pal", "fstar"):
@@ -497,6 +523,7 @@ done
 
 if __name__ == "__main__":
     exercise_unchecked()
+    exercise_include_names()
     with tempfile.TemporaryDirectory() as directory:
         exercise_plan(Path(directory))
     with tempfile.TemporaryDirectory() as directory:

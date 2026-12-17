@@ -114,7 +114,7 @@ def lexed(source):
 
 
 # `--using_facts_from '* -A.b ...'`: every fact but the ones named. Fewer facts can only make a proof fail.
-FEWER_FACTS = re.compile(r"--using_facts_from\s+'\*(?:\s+-[A-Za-z_][\w.']*)+'")
+FEWER_FACTS = re.compile(r"(?<!\S)--using_facts_from\s+'\*(?:\s+-[A-Za-z_][\w.]*)+'(?!\S)")
 
 
 def harmless_options(options):
@@ -141,7 +141,8 @@ def global_axioms(variable):
     return [re.compile(pattern) for pattern in (
         rf"assume val addr_{x} : ptr",
         rf"assume val addr_{x}_not_null : squash \(not \(is_null addr_{x}\)\)",
-        rf"assume val elem_off_{x} : {index} -> \(o: SizeT\.t \{{ SizeT\.v o == \d+ \* SizeT\.v i \}}\)",
+        rf"assume val elem_off_{x} : \(i: SizeT\.t \{{ SizeT\.v i < (?P<length>\d+) \}}\) -> "
+        rf"\(o: SizeT\.t \{{ SizeT\.v o == (?P<stride>\d+) \* SizeT\.v i \}}\)",
         rf"assume val acquire_elem_{x} : {index} -> stt_ghost unit emp_inames emp \(fun _ -> exists\* \(p: perm\)\. "
         rf"\w+_pts_to \(addr_{x} \+! elem_off_{x} i\) p \(Seq\.index {x} \(SizeT\.v i\)\)\)",
         # A constant scalar or struct: some permission to the value it holds, fixed or (an initializer PAL does not
@@ -152,37 +153,46 @@ def global_axioms(variable):
         rf"assume val {x} : (?:(?:struct|union)_\w+|(?:FStar\.)?U?Int(?:8|16|32|64)\.t|(?:FStar\.)?SizeT\.t|bool)")]
 
 
-def without_global_axioms(source, name):
-    """`source` without the axioms of global_axioms when `name` is PAL's module of a global, else `source`. A
-    declaration is a line at the margin and the indented lines after it; each `assume` must be one of those axioms."""
+def global_axiom_spans(bare, name):
+    """Where PAL's module of a global (`name` Global_<v>.fst) states the axioms of global_axioms, as (start, end)
+    spans of `bare` (the module with comments and literals blanked out); none for any other module. A declaration is a
+    line at the margin and the indented lines after it; each must match an axiom exactly."""
     named = re.fullmatch(r"Global_(\w+)\.fst", name or "")
     if not named:
-        return source
+        return []
+    variable = re.escape(named[1])
     axioms = global_axioms(named[1])
-    code = lexed(source)[0]
     # Reading an element takes permission out of nothing, which holds only of a table nothing writes: the module must
     # give the global a fixed value, PAL's constant sequence.
-    constant = re.search(rf"^let var_{re.escape(named[1])} : [^\n]*= \(const_seq_with_len ", code, re.MULTILINE)
+    constant = re.search(rf"^let var_{variable} : [^\n]*= \(const_seq_with_len ", bare, re.MULTILINE)
     # A constant whose value PAL leaves unknown is declared by an axiom of its own, and only with its acquire axiom.
-    scalar = re.search(rf"^(?:let|assume val) var_{re.escape(named[1])} : [\w.]+(?: =|\s*$)", code, re.MULTILINE) and \
-        re.search(rf"^assume val acquire_var_{re.escape(named[1])} : unit ->", code, re.MULTILINE)
-    kept = []
-    for declaration in re.split(r"\n(?=\S)", code):
-        flat = re.sub(r"\s+", " ", declaration).strip()
-        allowed = axioms[:2] + (axioms[2:4] if constant else []) + (axioms[4:] if scalar else [])
-        if flat.startswith("assume ") and any(axiom.fullmatch(flat) for axiom in allowed):
+    scalar = re.search(rf"^(?:let|assume val) var_{variable} : [\w.]+(?: =|\s*$)", bare, re.MULTILINE) and \
+        re.search(rf"^assume val acquire_var_{variable} : unit ->", bare, re.MULTILINE)
+    allowed = axioms[:2] + (axioms[2:4] if constant else []) + (axioms[4:] if scalar else [])
+    spans = []
+    for declaration in re.finditer(r"^\S[^\n]*(?:\n[ \t]+[^\n]*)*", bare, re.MULTILINE):
+        flat = re.sub(r"\s+", " ", declaration.group(0)).strip()
+        if not flat.startswith("assume "):
             continue
-        kept.append(declaration)
-    return "\n".join(kept)
+        matched = next((axiom.fullmatch(flat) for axiom in allowed if axiom.fullmatch(flat)), None)
+        if matched is None:
+            continue
+        # An element's offset is a multiple of its index below the length; past 2^32 bytes a size need not fit.
+        if matched.re is axioms[2] and (int(matched["length"]) - 1) * int(matched["stride"]) >= 2 ** 32:
+            continue
+        spans.append(declaration.span())
+    return spans
 
 
 def unchecked(source, name=None):
     """The first construct in an F* module that lets a false statement through, or None. In PAL's module of a constant
     global (`name` Global_<v>.fst) the axioms of its layout are allowed; see global_axioms."""
-    source = without_global_axioms(source, name)
     code, bare, problem = lexed(source)
     if problem:
         return problem
+    for start, end in global_axiom_spans(bare, name):
+        code = code[:start] + " " * (end - start) + code[end:]
+        bare = bare[:start] + " " * (end - start) + bare[end:]
     found = UNCHECKED_WORD.search(bare)
     if found:
         return found.group(0)
@@ -234,6 +244,60 @@ def check(directory, functions):
                 construct = path.is_file() and unchecked(path.read_text())
                 if construct:
                     errors.append(f"{path.name}: {construct} switches checking off")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+# --include-names
+
+# Names PAL gives the modules it generates. The plan trusts their shape (a global's layout axioms, a struct's
+# representation, a function's interface), so a hand-written `_include_pulse` module must not take one.
+GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors")
+C_STRINGS = re.compile(r'(?:(?:u8|u|U|L)?"(?:\\.|[^"\\\n])*"\s*)+')
+C_TOKEN = re.compile(r"'(?:\\.|[^'\\\n])*'|" + C_STRINGS.pattern + r"|[^'\"]+", re.DOTALL)
+
+
+def string_value(literals):
+    """The value of adjacent C string literals, as the compiler joins them; None for a prefix or an escape, which a
+    module name never needs."""
+    parts = re.findall(r'((?:u8|u|U|L)?)"((?:\\.|[^"\\\n])*)"', literals)
+    if any(prefix or "\\" in body for prefix, body in parts):
+        return None
+    return "".join(body for _, body in parts)
+
+
+def include_names(preprocessed):
+    """The module names of the `_include_pulse` blocks in a preprocessed translation unit, read the way the compiler
+    reads them: pal.h turns a block into `annotate("pal-includes", "<name>", ...)`, after every macro, line
+    continuation and string concatenation. Raises ValueError where a name cannot be read so."""
+    names, waiting = [], False
+    for token in C_TOKEN.finditer(preprocessed):
+        text = token.group(0)
+        if text.startswith("'"):
+            waiting = False
+            continue
+        if text.lstrip().startswith(('"', 'u8"', 'u"', 'U"', 'L"')):
+            value = string_value(text)
+            if waiting:
+                if value is None:
+                    raise ValueError(f"an _include_pulse module name PAL would read otherwise: {text.strip()[:60]}")
+                names.append(value)
+                waiting = False
+            elif value == "pal-includes":
+                waiting = "comma"
+            continue
+        if waiting == "comma":
+            if not re.fullmatch(r"\s*,\s*", text):
+                raise ValueError(f"an _include_pulse annotation without a plain module name: {text.strip()[:60]}")
+            waiting = True
+        elif waiting:
+            raise ValueError(f"an _include_pulse module name that is not a string: {text.strip()[:60]}")
+    return names
+
+
+def check_include_names(preprocessed, source):
+    errors = [f"{source}: an _include_pulse module named like one PAL generates: {name}"
+              for name in include_names(preprocessed) if GENERATED_MODULE.fullmatch(name)]
     if errors:
         raise ValueError("\n".join(errors))
 
@@ -341,7 +405,7 @@ def generated_files(directory, listing, pulse, library):
     return inside, errors
 
 
-def generated_closure(directory, rules, start, skip=()):
+def generated_closure(directory, rules, start):
     """The generated files that F* loads for `start`, directly or not, by F*'s own dependency rules. The
     implementation of every interface in it is in it too: its text is part of what the interface means.
 
@@ -359,7 +423,7 @@ def generated_closure(directory, rules, start, skip=()):
             waiting.append((name[:-1], False))
         for token in rules.get(name, ()):
             inner = generated_name(directory, token)
-            if inner and inner not in seen and inner.rsplit(".", 1)[0] not in skip:
+            if inner and inner not in seen:
                 waiting.append((inner, True))
     return seen
 
@@ -401,8 +465,14 @@ def bare_interfaces(directory, text, functions, kernels=()):
     line, an open, an abbreviation or an option, and from the declaration on the module must say exactly what the
     kernel's own proof of `h` states, up to its body. Any other module opened is kept in the comparison."""
     found = set()
-    for module in re.findall(r"^open (Func_\w+)\s*$", lexed(text)[0], re.MULTILINE):
+    code_text = lexed(text)[0]
+    body = re.compile(r"^\{\s*$", re.MULTILINE).search(code_text)
+    code_text = code_text[:body.start()] if body else code_text  # a body may call func_<h>; the interface may not
+    for module in re.findall(r"^open (Func_\w+)\s*$", code_text, re.MULTILINE):
         function = module[len("Func_"):]
+        # A text that names func_<h> anywhere but in its own open could mean another definition of it.
+        if len(re.findall(rf"(?<![\w'])func_{re.escape(function)}(?![\w'])", code_text)) > 0:
+            continue
         path = directory / f"{module}.fsti"
         # The module F* checks for h: Func_<h>.fst against this very interface, or FuncImpl_<h>.fst without it; in
         # this kernel when it proves h, else in another registered kernel that does.
@@ -422,54 +492,6 @@ def bare_interfaces(directory, text, functions, kernels=()):
     return found
 
 
-FSTAR_KEYWORDS = set("""attributes noeq unopteq and assert assume begin by calc class decreases Effect effect else end
-ensure exception exists false friend fun function if in include inline inline_for_extraction instance introduce irreducible
-let logic match returns as module new new_effect layered_effect polymonadic_bind polymonadic_subcomp noextract of open
-opaque private quote range_of rec reifiable reify reflectable requires set_range_of sub_effect synth then total true try
-type unfold unfoldable val when with _ Lemma forall fn ghost atomic preserves ensures divergent
-mut""".split())
-STRUCT_LINE = re.compile(r"(?:noeq type|let|ghost fn|fn) (\w+)\b.*|[{}]\s*|returns\b.*|open [\w.]+\s*|module \w+(?: = [\w.]+)?\s*|"
-                         r"#(?:set|push|pop)-options\b.*|#lang-pulse\s*")
-
-
-def contract_names(code, function):
-    """The names the signature of `func_<function>` uses unqualified and does not bind itself: those an `open` could
-    change. Over-approximated: a keyword is left out, any other word that is not a binder counts."""
-    text = signature(code, function) or ""
-    used = set(re.findall(r"(?<![\w.'])[A-Za-z_][\w']*(?![\w'])(?!\.)", text))
-    bound = set(re.findall(r"(?:\(|\blet |\bfun |\bforall |exists\* |#)\s*\(?\s*([A-Za-z_][\w']*)\s*[:=]", text))
-    return used - bound - FSTAR_KEYWORDS
-
-
-def harmless_open(directory, module, names):
-    """Whether opening the generated `module` cannot change what any of `names` refers to: it declares none of them.
-    A struct module of PAL's declares only names that start with its type's name, and its fields; any other module
-    is taken to declare every word it holds. A module that includes another, or that is not generated here (a
-    library), is not harmless."""
-    path = next((directory / f"{module}.{suffix}" for suffix in ("fsti", "fst") if (directory / f"{module}.{suffix}").is_file()),
-                None)
-    if path is None:
-        return False
-    code = lexed(path.read_text())[0]
-    if re.search(r"(?<![\w.])include\b", code):
-        return False
-    if module.startswith("Struct_"):
-        stem = "struct_" + module[len("Struct_"):]
-        for line in code.split("\n"):
-            if not line or line[0].isspace():
-                continue
-            shape = STRUCT_LINE.fullmatch(line)
-            if not shape or (shape.group(1) is not None and not shape.group(1).startswith(stem)):
-                return False
-        fields = set(re.findall(r"\b(?:fld|own)_\w+", code))
-        return not any(name.startswith(stem) or name in fields for name in names)
-    return not (names & set(re.findall(r"[A-Za-z_][\w']*", code)))
-
-
-def opens(code):
-    return set(re.findall(r"^open ([\w.]+)\s*$", code, re.MULTILINE))
-
-
 def proved_interface(directory, function):
     """The interface under which a kernel's own job proves `function`: the module it checks, or that module's own
     interface. A `Func_<function>.fsti` beside a `FuncImpl_<function>.fst` is no such interface: F* checks the
@@ -478,7 +500,8 @@ def proved_interface(directory, function):
         else [f"FuncImpl_{function}.fst"]
     for name in names:
         path = directory / name
-        if path.is_file() and re.search(rf"^fn func_{re.escape(function)}\s*\(", path.read_text(), re.MULTILINE):
+        if path.is_file() and re.search(rf"^(?:divergent\s+)?fn func_{re.escape(function)}\s*\(", path.read_text(),
+                                        re.MULTILINE):
             return path
     return None
 
@@ -486,18 +509,13 @@ def proved_interface(directory, function):
 def vouching_kernel(kernels, caller, function):
     """A registered kernel, other than the caller, that proves the contract the caller's interface `Func_<function>.fsti`
     states, as (label, source), or None. The interfaces must say the same, and every generated module that F* loads
-    for the caller's interface, .fst and .fsti, must be one that F* loads for the kernel's proof, byte for byte.
-
-    The two translations may open different modules: PAL opens in an interface every specification module its
-    translation unit defined earlier, and a kernel opens the interfaces of its callees. An `open` that only one side has
-    is left out of the comparison when it cannot change a name the contract uses (bare_interfaces, harmless_open);
-    a module the caller loads only through such an open is then not compared either (the caller's own job checks it)."""
+    for the caller's interface, .fst and .fsti, must be one that F* loads for the kernel's proof, byte for byte. The
+    opens of bare callee interfaces are left out of the comparison (bare_interfaces); every other open counts."""
     name = f"Func_{function}.fsti"
     callee = caller["out"] / name
     text = callee.read_text()
-    code = lexed(text)[0]
-    names = contract_names(code, function)
-    bare = bare_interfaces(caller["out"], text, caller["functions"], kernels)
+    wanted, weaker = interface_text(text, function, bare_interfaces(caller["out"], text, caller["functions"], kernels))
+    modules = generated_closure(caller["out"], caller["rules"], name) - {name}
     for kernel in kernels:
         if function not in kernel["functions"] or kernel is caller:
             continue
@@ -505,17 +523,10 @@ def vouching_kernel(kernels, caller, function):
         if proved is None:
             continue
         proof = proved.read_text()
-        proof_code = lexed(proof)[0]
-        theirs = opens(proof_code)
-        mine = opens(code)
-        dropped_mine = {m for m in mine - theirs if harmless_open(caller["out"], m, names)}
-        dropped_theirs = {m for m in theirs - mine if harmless_open(kernel["out"], m, names)}
-        wanted, weaker = interface_text(text, function, bare | dropped_mine)
-        stated, divergent = interface_text(
-            proof, function, bare_interfaces(kernel["out"], proof, kernel["functions"], kernels) | dropped_theirs)
+        stated, divergent = interface_text(proof, function,
+                                           bare_interfaces(kernel["out"], proof, kernel["functions"], kernels))
         if stated != wanted or (divergent and not weaker):
             continue
-        modules = generated_closure(caller["out"], caller["rules"], name, dropped_mine) - {name}
         loaded = generated_closure(kernel["out"], kernel["rules"], proved.name)
         if all(module in loaded and (kernel["out"] / module).read_bytes() == (caller["out"] / module).read_bytes()
                for module in modules):
@@ -657,6 +668,12 @@ if __name__ == "__main__":
             plan(Path(sys.argv[2]), sys.argv[3], sys.argv[4], Path(sys.argv[5]), int(sys.argv[6]))
         except (OSError, ValueError) as error:
             sys.exit(str(error))
+        sys.exit(0)
+    if sys.argv[1] == "--include-names":
+        try:
+            check_include_names(sys.stdin.read(), sys.argv[2])
+        except ValueError as error:
+            sys.exit(f"[pal] {error}")
         sys.exit(0)
     location = Path(sys.argv[1])
     try:
