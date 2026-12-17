@@ -1,6 +1,6 @@
 //! The Emulator UI listener (`--ui-port`, default 4000): the embedded app and its API.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use fireemu_adapter_functions::runtime::FunctionsRuntime;
 use fireemu_adapter_grpc::local::LocalBackend;
@@ -14,47 +14,91 @@ use fireemu_adapter_ui::{
 
 use crate::config::{AppCheckService, RuntimeConfig, Selection};
 
-/// Explicit listener selection: `None` disables the UI, `Some(0)` requests an OS-assigned port.
-static UI_PORT: OnceLock<Option<u16>> = OnceLock::new();
-
-/// The default port (the Firebase Emulator UI's).
-pub const DEFAULT_PORT: u16 = 4000;
-
-/// Records `--ui-port` (the first value wins).
-pub fn set_port(port: u16) {
-    let _ = UI_PORT.set((port != 0).then_some(port));
-}
-
-/// Requests an OS-assigned port without disabling the UI.
-pub fn set_auto_port() {
-    let _ = UI_PORT.set(Some(0));
-}
-
 /// The outcome of binding the UI listener.
 pub enum Ui {
     /// Bound; serve it.
     Bound(tokio::net::TcpListener),
-    /// `--ui-port 0`.
+    /// `--ui-port 0` or `emulators.ui.enabled: false`.
     Disabled,
     /// The default port is busy: the UI is off, with the note to print after the banner.
     Unavailable(String),
 }
 
-/// Binds the UI listener. Without `--ui-port` the default port is tried and a busy port
-/// only disables the UI; an explicit port that cannot be bound is an error.
-pub async fn bind() -> Result<Ui, String> {
-    let (port, explicit) = UI_PORT
-        .get()
-        .map_or((Some(DEFAULT_PORT), false), |p| (*p, true));
-    let Some(port) = port else {
+/// Binds the UI listener on `cfg.ui_addr`. Without an explicit UI address or port the default
+/// port is tried and a busy port only disables the UI; an explicit address that cannot be bound
+/// is an error.
+pub async fn bind(cfg: &RuntimeConfig, avoid: &[u16]) -> Result<Ui, String> {
+    bind_with(cfg, avoid, crate::kernel_pick).await
+}
+
+/// Filters resolved socket addresses to loopback only, preventing a hostname such as
+/// `localhost` from binding a non-loopback interface via host resolver overrides.
+pub(crate) fn filter_loopback_addrs(
+    addr: &str,
+    resolved: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    let loopback: Vec<std::net::SocketAddr> = resolved
+        .into_iter()
+        .filter(|sa| sa.ip().is_loopback())
+        .collect();
+    if loopback.is_empty() {
+        return Err(format!(
+            "bind {addr}: resolved to no loopback address; UI stays on loopback only"
+        ));
+    }
+    Ok(loopback)
+}
+
+async fn resolve_loopback_addrs(addr: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+    let resolved = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| format!("bind {addr}: {e}"))?;
+    filter_loopback_addrs(addr, resolved)
+}
+
+pub(crate) async fn bind_with(
+    cfg: &RuntimeConfig,
+    avoid: &[u16],
+    pick: crate::EphemeralPick,
+) -> Result<Ui, String> {
+    if !cfg.ui_enabled {
         return Ok(Ui::Disabled);
+    }
+    if cfg.ui_auto_port {
+        let loopback = resolve_loopback_addrs(&cfg.ui_addr).await?;
+        let mut last_err = None;
+        for target in loopback {
+            match crate::bind_ephemeral_avoiding(&target.to_string(), avoid, pick) {
+                Ok(listener) => return Ok(Ui::Bound(listener)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        return Err(
+            last_err.unwrap_or_else(|| format!("bind {}: no loopback address", cfg.ui_addr))
+        );
+    }
+    let port = cfg
+        .ui_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok());
+    if port == Some(0) {
+        return Ok(Ui::Disabled);
+    }
+    let loopback = match resolve_loopback_addrs(&cfg.ui_addr).await {
+        Ok(addrs) => addrs,
+        Err(e) if cfg.ui_addr_explicit => return Err(e),
+        Err(e) => {
+            return Ok(Ui::Unavailable(format!(
+                "  ui:               disabled ({e}; choose one with --ui-port <n>)"
+            )));
+        }
     };
-    let addr = format!("127.0.0.1:{port}");
-    match tokio::net::TcpListener::bind(&addr).await {
+    match tokio::net::TcpListener::bind(&loopback[..]).await {
         Ok(listener) => Ok(Ui::Bound(listener)),
-        Err(e) if explicit => Err(format!("bind {addr}: {e}")),
+        Err(e) if cfg.ui_addr_explicit => Err(format!("bind {}: {e}", cfg.ui_addr)),
         Err(e) => Ok(Ui::Unavailable(format!(
-            "  ui:               disabled (cannot bind {addr}: {e}; choose one with --ui-port <n>)"
+            "  ui:               disabled (cannot bind {}: {e}; choose one with --ui-port <n>)",
+            cfg.ui_addr
         ))),
     }
 }

@@ -2469,6 +2469,7 @@ fn apply_port_overrides(cfg: &mut RuntimeConfig, raw: &RawOptions) {
             AuxiliaryPort::Auto => (0, true),
             AuxiliaryPort::Fixed(port) => (port, port != 0),
         };
+        cfg.ui_auto_port = selection == AuxiliaryPort::Auto;
         cfg.ui_addr = with_port(&cfg.ui_addr, port);
         cfg.ui_enabled = enabled;
         cfg.ui_addr_explicit = true;
@@ -2878,6 +2879,9 @@ fn parse_options(
     // explicit fireemu `--ui-port` remains a stronger local override, including port zero.
     if context == OptionContext::Exec && raw.ui_port.is_none() {
         cfg.ui_enabled = raw.ui;
+        if raw.ui {
+            cfg.ui_addr_explicit = true;
+        }
     }
     if let Some(dir) = raw.functions_source {
         // `--functions <dir>` names exactly one codebase, whatever `firebase.json` declares.
@@ -2903,16 +2907,9 @@ fn parse_options(
     if raw.inspect_functions.is_some() || raw.inspect_functions_dynamic {
         apply_inspect_functions(&mut cfg, raw.inspect_functions)?;
     }
-    // The UI listener is configured through its own module when a port was asked for or when
-    // exec must apply its official opt-in default. Start otherwise keeps the best-effort
-    // default, where a busy 4000 disables the UI instead of failing the run.
+    // Record the UI selection for `--plan`. The UI listener itself binds `cfg.ui_addr`
+    // directly with `cfg.ui_enabled`, `cfg.ui_addr_explicit`, and `cfg.ui_auto_port`.
     let ui_selection = select_ui(&cfg, raw.ui_port, context);
-    match ui_selection {
-        UiSelection::Default => {}
-        UiSelection::Disabled => ui::set_port(0),
-        UiSelection::Auto => ui::set_auto_port(),
-        UiSelection::Fixed(port) => ui::set_port(port),
-    }
     // `--export-on-exit` without a directory means "where --import read from", exactly as
     // the official CLI resolves it (`commandUtils.ts` `setExportOnExitOptions`). A target
     // that is the working directory or one of its parents is refused there too, because an
@@ -4445,30 +4442,57 @@ async fn bind_service_listener(
     })
 }
 
-/// The ports every configured address names, whether or not the product is selected.
-fn configured_ports(cfg: &RuntimeConfig) -> Vec<u16> {
+/// Which configured address slot to exclude when collecting other services' ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfiguredPort {
+    Firestore,
+    Auth,
+    Storage,
+    Functions,
+    Hosting,
+    Eventarc,
+    Tasks,
+    Pubsub,
+    Database,
+    Hub,
+    Ui,
+    Logging,
+}
+
+/// The ports every configured address names (optionally excluding one service's own slot),
+/// whether or not the product is selected.
+pub(crate) fn configured_ports_excluding(
+    cfg: &RuntimeConfig,
+    exclude: Option<ConfiguredPort>,
+) -> Vec<u16> {
     [
-        &cfg.firestore_addr,
-        &cfg.http_addr,
-        &cfg.storage_addr,
-        &cfg.functions_addr,
-        &cfg.hosting_addr,
-        &cfg.eventarc_addr,
-        &cfg.tasks_addr,
-        &cfg.pubsub_addr,
-        &cfg.database_addr,
-        &cfg.hub_addr,
-        &cfg.ui_addr,
-        &cfg.logging_addr,
+        (ConfiguredPort::Firestore, &cfg.firestore_addr),
+        (ConfiguredPort::Auth, &cfg.http_addr),
+        (ConfiguredPort::Storage, &cfg.storage_addr),
+        (ConfiguredPort::Functions, &cfg.functions_addr),
+        (ConfiguredPort::Hosting, &cfg.hosting_addr),
+        (ConfiguredPort::Eventarc, &cfg.eventarc_addr),
+        (ConfiguredPort::Tasks, &cfg.tasks_addr),
+        (ConfiguredPort::Pubsub, &cfg.pubsub_addr),
+        (ConfiguredPort::Database, &cfg.database_addr),
+        (ConfiguredPort::Hub, &cfg.hub_addr),
+        (ConfiguredPort::Ui, &cfg.ui_addr),
+        (ConfiguredPort::Logging, &cfg.logging_addr),
     ]
     .into_iter()
-    .filter_map(|addr| addr.rsplit_once(':')?.1.parse::<u16>().ok())
+    .filter(|(slot, _)| exclude != Some(*slot))
+    .filter_map(|(_, addr)| addr.rsplit_once(':')?.1.parse::<u16>().ok())
     .filter(|port| *port != 0)
     .collect()
 }
 
+/// The ports every configured address names, whether or not the product is selected.
+fn configured_ports(cfg: &RuntimeConfig) -> Vec<u16> {
+    configured_ports_excluding(cfg, None)
+}
+
 /// How the kernel picks an ephemeral port; a test swaps it to force a collision.
-type EphemeralPick = fn(&str) -> std::io::Result<std::net::TcpListener>;
+pub(crate) type EphemeralPick = fn(&str) -> std::io::Result<std::net::TcpListener>;
 
 fn kernel_pick(addr: &str) -> std::io::Result<std::net::TcpListener> {
     std::net::TcpListener::bind(addr)
@@ -4480,7 +4504,7 @@ fn kernel_pick(addr: &str) -> std::io::Result<std::net::TcpListener> {
 /// running, or one a selected product has yet to bind, is taken often enough to matter: the
 /// unselected product would then be listening, or the selected one would fail to bind. Every
 /// rejected listener is held until a usable one is found, so the kernel cannot offer it again.
-fn bind_ephemeral_avoiding(
+pub(crate) fn bind_ephemeral_avoiding(
     addr: &str,
     avoid: &[u16],
     pick: EphemeralPick,
@@ -4557,11 +4581,13 @@ async fn bind_hosting_with(
         return Ok(Vec::new());
     }
     let configs = cfg.hosting.as_deref().unwrap_or_default();
+    let mut primary_avoid = configured_ports_excluding(cfg, Some(ConfiguredPort::Hosting));
+    primary_avoid.push(5001);
     let first = bind_relocatable_listener(
         &cfg.hosting_addr,
         cfg.hosting_addr_explicit,
         "Hosting emulator",
-        &[5001],
+        &primary_avoid,
     )
     .await?;
     let primary_port = first
@@ -4698,12 +4724,13 @@ async fn bind_listeners_with(
     // loaded, even if `--only` did not name them. Naming either one without Functions is an
     // accepted no-op and binds neither listener.
     let eventarc = if starts.eventarc {
+        let avoid = configured_ports_excluding(cfg, Some(ConfiguredPort::Eventarc));
         Some(
             bind_relocatable_listener(
                 &cfg.eventarc_addr,
                 cfg.eventarc_addr_explicit,
                 "Eventarc emulator",
-                &[],
+                &avoid,
             )
             .await?,
         )
@@ -4711,12 +4738,13 @@ async fn bind_listeners_with(
         None
     };
     let tasks = if starts.tasks {
+        let avoid = configured_ports_excluding(cfg, Some(ConfiguredPort::Tasks));
         Some(
             bind_relocatable_listener(
                 &cfg.tasks_addr,
                 cfg.tasks_addr_explicit,
                 "Cloud Tasks emulator",
-                &[],
+                &avoid,
             )
             .await?,
         )
@@ -8494,6 +8522,260 @@ mod ephemeral_bind_tests {
         let mut expected: Vec<u16> = (1..=11).collect();
         expected[1] = 12;
         assert_eq!(configured_ports(&bracketed), expected);
+    }
+
+    #[test]
+    fn configured_ports_excluding_keeps_duplicate_port_of_other_service() {
+        let mut cfg = no_hub_no_logging();
+        cfg.eventarc_addr = "127.0.0.1:9299".to_owned();
+        cfg.pubsub_addr = "127.0.0.1:9299".to_owned();
+        let avoid = super::configured_ports_excluding(&cfg, Some(super::ConfiguredPort::Eventarc));
+        assert!(
+            avoid.contains(&9299),
+            "another service's port 9299 must remain avoided even when it matches Eventarc's own default"
+        );
+    }
+
+    static PORT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Finds a base port `p` where `p`, `p + 1`, and `p + 2` are currently bindable on `host`.
+    fn free_port_triple(host: &str) -> u16 {
+        for _ in 0..64 {
+            let probe = std::net::TcpListener::bind(format!("{host}:0")).unwrap();
+            let base = probe.local_addr().unwrap().port();
+            drop(probe);
+            if base > u16::MAX - 3 {
+                continue;
+            }
+            if let (Ok(a), Ok(b), Ok(c)) = (
+                std::net::TcpListener::bind(format!("{host}:{base}")),
+                std::net::TcpListener::bind(format!("{host}:{}", base + 1)),
+                std::net::TcpListener::bind(format!("{host}:{}", base + 2)),
+            ) {
+                drop((a, b, c));
+                return base;
+            }
+        }
+        panic!("could not find three consecutive free ports on {host}");
+    }
+
+    #[tokio::test]
+    async fn relocatable_eventarc_skips_configured_pubsub_port_and_both_bind() {
+        let _guard = PORT_TEST_LOCK.lock().await;
+        let base = free_port_triple("127.0.0.1");
+        let blocker = std::net::TcpListener::bind(format!("127.0.0.1:{base}")).unwrap();
+        let mut cfg = no_hub_no_logging();
+        cfg.firestore_addr = "127.0.0.1:0".to_owned();
+        cfg.http_addr = "127.0.0.1:0".to_owned();
+        cfg.storage_addr = "127.0.0.1:0".to_owned();
+        cfg.functions_addr = "127.0.0.1:0".to_owned();
+        cfg.functions_source = Some("functions".to_owned());
+        cfg.tasks_addr = "127.0.0.1:0".to_owned();
+        cfg.eventarc_addr = format!("127.0.0.1:{base}");
+        cfg.eventarc_addr_explicit = false;
+        cfg.eventarc_enabled = true;
+        cfg.pubsub_addr = format!("127.0.0.1:{}", base + 1);
+        cfg.pubsub_enabled = true;
+        let only = Selection::parse("functions,pubsub").unwrap();
+        let listeners = bind_listeners(&cfg, &only).await.unwrap();
+        drop(blocker);
+        let eventarc_port = listeners.eventarc.unwrap().local_addr().unwrap().port();
+        let pubsub_port = listeners.pubsub.unwrap().local_addr().unwrap().port();
+        assert_eq!(pubsub_port, base + 1);
+        assert_ne!(eventarc_port, base);
+        assert_ne!(eventarc_port, base + 1);
+        assert!(eventarc_port >= base + 2);
+    }
+
+    #[tokio::test]
+    async fn relocatable_tasks_and_hosting_primary_skip_configured_ports() {
+        let _guard = PORT_TEST_LOCK.lock().await;
+        // Cloud Tasks skips Pub/Sub's configured port when its default port is busy.
+        let base = free_port_triple("127.0.0.1");
+        let blocker = std::net::TcpListener::bind(format!("127.0.0.1:{base}")).unwrap();
+        let mut cfg = no_hub_no_logging();
+        cfg.functions_addr = "127.0.0.1:0".to_owned();
+        cfg.functions_source = Some("functions".to_owned());
+        cfg.eventarc_addr = "127.0.0.1:0".to_owned();
+        cfg.tasks_addr = format!("127.0.0.1:{base}");
+        cfg.tasks_addr_explicit = false;
+        cfg.tasks_enabled = true;
+        cfg.pubsub_addr = format!("127.0.0.1:{}", base + 1);
+        cfg.pubsub_enabled = true;
+        let only = Selection::parse("functions,pubsub").unwrap();
+        let listeners = bind_listeners(&cfg, &only).await.unwrap();
+        drop(blocker);
+        let tasks_port = listeners.tasks.unwrap().local_addr().unwrap().port();
+        let pubsub_port = listeners.pubsub.unwrap().local_addr().unwrap().port();
+        assert_eq!(pubsub_port, base + 1);
+        assert!(tasks_port >= base + 2);
+
+        // Hosting primary skips Pub/Sub's configured port when its default port is busy.
+        let base_h = free_port_triple("127.0.0.1");
+        let blocker_h = std::net::TcpListener::bind(format!("127.0.0.1:{base_h}")).unwrap();
+        let mut cfg_h = no_hub_no_logging();
+        cfg_h.hosting_addr = format!("127.0.0.1:{base_h}");
+        cfg_h.hosting_addr_explicit = false;
+        cfg_h.hosting = Some(vec![crate::hosting::Config::parse(
+            &serde_json::json!({"public": "public"}),
+            std::path::Path::new("."),
+        )
+        .unwrap()]);
+        cfg_h.pubsub_addr = format!("127.0.0.1:{}", base_h + 1);
+        cfg_h.pubsub_enabled = true;
+        let only_h = Selection::parse("hosting,pubsub").unwrap();
+        let listeners_h = bind_listeners(&cfg_h, &only_h).await.unwrap();
+        drop(blocker_h);
+        let hosting_port = listeners_h.hosting[0].local_addr().unwrap().port();
+        let pubsub_port = listeners_h.pubsub.unwrap().local_addr().unwrap().port();
+        assert_eq!(pubsub_port, base_h + 1);
+        assert!(hosting_port >= base_h + 2);
+    }
+
+    #[tokio::test]
+    async fn relocatable_service_yields_when_other_service_configures_its_default_port() {
+        let _guard = PORT_TEST_LOCK.lock().await;
+        let base = free_port_triple("127.0.0.1");
+        let mut cfg = no_hub_no_logging();
+        cfg.functions_addr = "127.0.0.1:0".to_owned();
+        cfg.functions_source = Some("functions".to_owned());
+        cfg.tasks_addr = "127.0.0.1:0".to_owned();
+        cfg.eventarc_addr = format!("127.0.0.1:{base}");
+        cfg.eventarc_addr_explicit = false;
+        cfg.eventarc_enabled = true;
+        cfg.pubsub_addr = format!("127.0.0.1:{base}");
+        cfg.pubsub_enabled = true;
+        let only = Selection::parse("functions,pubsub").unwrap();
+        let listeners = bind_listeners(&cfg, &only).await.unwrap();
+        let eventarc_port = listeners.eventarc.unwrap().local_addr().unwrap().port();
+        let pubsub_port = listeners.pubsub.unwrap().local_addr().unwrap().port();
+        assert_eq!(pubsub_port, base);
+        assert_ne!(eventarc_port, base);
+    }
+
+    #[tokio::test]
+    async fn ui_bind_honours_ipv6_host_and_auto_port_avoids_configured_ports() {
+        // Explicit IPv6 loopback UI address binds on ::1, not 127.0.0.1.
+        let Ok(probe) = std::net::TcpListener::bind("[::1]:0") else {
+            return; // Skip IPv6-only assertions if IPv6 loopback is unavailable.
+        };
+        let free_v6_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut cfg = no_hub_no_logging();
+        cfg.ui_addr = format!("[::1]:{free_v6_port}");
+        cfg.ui_enabled = true;
+        cfg.ui_addr_explicit = true;
+        cfg.ui_auto_port = false;
+        let crate::ui::Ui::Bound(bound) = crate::ui::bind(&cfg, &[]).await.unwrap() else {
+            panic!("expected UI to bind on [::1]");
+        };
+        let local = bound.local_addr().unwrap();
+        assert_eq!(
+            local.ip(),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(local.port(), free_v6_port);
+        drop(bound);
+
+        // Auto port on IPv6 loopback binds on ::1, rejects the avoided offer, and adopts the next offered listener.
+        let avoided_listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let avoided_port = avoided_listener.local_addr().unwrap().port();
+        let accepted_listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let accepted_port = accepted_listener.local_addr().unwrap().port();
+        offer(vec![
+            avoided_listener.try_clone().unwrap(),
+            accepted_listener.try_clone().unwrap(),
+        ]);
+        let mut auto_cfg = no_hub_no_logging();
+        auto_cfg.ui_addr = "[::1]:0".to_owned();
+        auto_cfg.ui_enabled = true;
+        auto_cfg.ui_addr_explicit = true;
+        auto_cfg.ui_auto_port = true;
+        let crate::ui::Ui::Bound(auto_bound) =
+            crate::ui::bind_with(&auto_cfg, &[avoided_port], scripted_pick)
+                .await
+                .unwrap()
+        else {
+            panic!("expected auto UI to bind on [::1]:0");
+        };
+        let auto_local = auto_bound.local_addr().unwrap();
+        assert_eq!(
+            auto_local.ip(),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(auto_local.port(), accepted_port);
+        assert_ne!(auto_local.port(), avoided_port);
+        drop((auto_bound, avoided_listener, accepted_listener));
+    }
+
+    #[tokio::test]
+    async fn ui_bind_loopback_filter_disabled_and_busy_modes_work_without_ipv6() {
+        // Loopback resolver guard drops non-loopback addresses and refuses all-non-loopback results.
+        let mixed = crate::ui::filter_loopback_addrs(
+            "localhost:4000",
+            [
+                "192.0.2.10:4000".parse().unwrap(),
+                "[::1]:4000".parse().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(mixed, vec!["[::1]:4000".parse().unwrap()]);
+        assert!(crate::ui::filter_loopback_addrs(
+            "localhost:4000",
+            ["192.0.2.10:4000".parse().unwrap()],
+        )
+        .is_err());
+
+        // Disabled UI does not bind.
+        let mut disabled_cfg = no_hub_no_logging();
+        disabled_cfg.ui_enabled = false;
+        assert!(matches!(
+            crate::ui::bind(&disabled_cfg, &[]).await.unwrap(),
+            crate::ui::Ui::Disabled
+        ));
+
+        // Busy default UI returns Unavailable, while busy explicit UI returns Err.
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        let mut best_effort = no_hub_no_logging();
+        best_effort.ui_addr = format!("127.0.0.1:{busy_port}");
+        best_effort.ui_enabled = true;
+        best_effort.ui_addr_explicit = false;
+        assert!(matches!(
+            crate::ui::bind(&best_effort, &[]).await.unwrap(),
+            crate::ui::Ui::Unavailable(_)
+        ));
+        let mut explicit_busy = best_effort;
+        explicit_busy.ui_addr_explicit = true;
+        assert!(crate::ui::bind(&explicit_busy, &[]).await.is_err());
+        drop(busy);
+    }
+
+    #[test]
+    fn daemon_ui_port_rejects_out_of_range_and_non_integer_values() {
+        for (raw, expected) in [
+            ("0", Ok(("127.0.0.1:0", false))),
+            ("65535", Ok(("127.0.0.1:65535", true))),
+            ("65536", Err(())),
+            ("-1", Err(())),
+            ("4000.5", Err(())),
+            ("\"4000\"", Err(())),
+        ] {
+            let value: serde_json::Value = serde_json::from_str(&format!(
+                "{{\"schemaVersion\":1,\"daemon\":{{\"uiPort\":{raw}}}}}"
+            ))
+            .unwrap();
+            let result = RuntimeConfig::from_json(&value);
+            if let Ok((addr, enabled)) = expected {
+                let cfg = result.unwrap_or_else(|e| panic!("raw={raw}: {e}"));
+                assert_eq!(cfg.ui_addr, addr, "raw={raw}");
+                assert_eq!(cfg.ui_enabled, enabled, "raw={raw}");
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("daemon.uiPort"), "raw={raw}: {err}");
+            }
+        }
     }
 }
 

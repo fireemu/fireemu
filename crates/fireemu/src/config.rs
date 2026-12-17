@@ -1286,14 +1286,16 @@ pub struct RuntimeConfig {
     pub hub_addr_explicit: bool,
     /// CLI-only opt-in to an OS-assigned Hub port; numeric zero remains disabled.
     pub hub_auto_port: bool,
-    /// Emulator UI bind address (`emulators.ui`). Only the port is honoured; the UI listener
-    /// binds loopback.
+    /// Emulator UI bind address (`emulators.ui`, `--ui-port`). Stays on loopback like the Hub
+    /// and Logging emulator.
     pub ui_addr: String,
     /// `emulators.ui.enabled`.
     pub ui_enabled: bool,
     /// Whether `--ui-port`, `emulators.ui` or `daemon.uiPort` pinned the UI address. Like
     /// the Hub's, a busy default port only disables the UI; a busy explicit one is an error.
     pub ui_addr_explicit: bool,
+    /// Whether `--ui-port auto` requested an ephemeral free port.
+    pub ui_auto_port: bool,
     /// Logging emulator WebSocket bind address (`emulators.logging`, `daemon.loggingPort`,
     /// `--logging-port`). The official default port is 4500.
     pub logging_addr: String,
@@ -2138,6 +2140,7 @@ impl Default for RuntimeConfig {
             ui_addr: format!("127.0.0.1:{DEFAULT_UI_PORT}"),
             ui_enabled: true,
             ui_addr_explicit: false,
+            ui_auto_port: false,
             logging_addr: format!("127.0.0.1:{DEFAULT_LOGGING_PORT}"),
             logging_enabled: true,
             logging_addr_explicit: false,
@@ -5401,6 +5404,13 @@ impl RuntimeConfig {
         }
     }
 
+    fn parse_daemon_u16_port(value: &Value, key: &str) -> Result<u16, ConfigError> {
+        value
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| ConfigError(format!("{key} must be an integer from 0 to 65535")))
+    }
+
     fn parse_daemon(d: &serde_json::Map<String, Value>, cfg: &mut Self) -> Result<(), ConfigError> {
         for key in d.keys() {
             if !DAEMON_KEYS.contains(&key.as_str()) {
@@ -5411,7 +5421,8 @@ impl RuntimeConfig {
             cfg.hub_addr = format!("127.0.0.1:{port}");
             cfg.hub_addr_explicit = true;
         }
-        if let Some(port) = d.get("uiPort").and_then(Value::as_u64) {
+        if let Some(value) = d.get("uiPort") {
+            let port = Self::parse_daemon_u16_port(value, "daemon.uiPort")?;
             cfg.ui_addr = format!("127.0.0.1:{port}");
             cfg.ui_enabled = port != 0;
             cfg.ui_addr_explicit = true;

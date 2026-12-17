@@ -2776,7 +2776,8 @@ pub(super) fn run(options: Options, exec: Option<ExecPlan>) -> ExitCode {
             .and_then(|l| l.local_addr().ok());
         let hub_addr = hub_listener.as_ref().and_then(|l| l.local_addr().ok());
         let logging_addr = logging_listener.as_ref().and_then(|l| l.local_addr().ok());
-        let (ui_listener, ui_note) = match ui::bind().await? {
+        let ui_avoid = super::configured_ports_excluding(&cfg, Some(super::ConfiguredPort::Ui));
+        let (ui_listener, ui_note) = match ui::bind(&cfg, &ui_avoid).await? {
             ui::Ui::Bound(listener) => (Some(listener), None),
             ui::Ui::Disabled => (None, None),
             ui::Ui::Unavailable(note) => (None, Some(note)),

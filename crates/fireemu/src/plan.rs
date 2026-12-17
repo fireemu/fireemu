@@ -256,14 +256,14 @@ fn service_rows(
     let (ui_address, ui_note) = match ui {
         crate::UiSelection::Disabled => (None, None),
         crate::UiSelection::Auto => (
-            Some("127.0.0.1:0".to_owned()),
+            Some(cfg.ui_addr.clone()),
             Some("a free port is chosen at start"),
         ),
         crate::UiSelection::Default => (
-            Some(format!("127.0.0.1:{}", crate::config::DEFAULT_UI_PORT)),
+            Some(cfg.ui_addr.clone()),
             Some("best effort unless the port was asked for"),
         ),
-        crate::UiSelection::Fixed(port) => (Some(format!("127.0.0.1:{port}")), None),
+        crate::UiSelection::Fixed(_) => (Some(cfg.ui_addr.clone()), None),
     };
     rows.push(ServiceRow {
         name: "ui",

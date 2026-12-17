@@ -1689,6 +1689,16 @@ fn ui_plan_reflects_firebase_json_selection() {
             true,
             Some("127.0.0.1:4123"),
         ),
+        (
+            r#"{"emulators":{"ui":{"host":"::1","port":4123}}}"#,
+            true,
+            Some("[::1]:4123"),
+        ),
+        (
+            r#"{"emulators":{"ui":{"host":"::1"}}}"#,
+            true,
+            Some("[::1]:4000"),
+        ),
         (r#"{"emulators":{"ui":{"enabled":false}}}"#, false, None),
     ] {
         write(&dir, "firebase.json", config);
@@ -1697,6 +1707,15 @@ fn ui_plan_reflects_firebase_json_selection() {
         assert_eq!(row["start"], enabled);
         assert_eq!(row["address"].as_str(), address);
     }
+    write(
+        &dir,
+        "firebase.json",
+        r#"{"emulators":{"ui":{"host":"::1"}}}"#,
+    );
+    let auto_plan = json_plan(&dir, &["up", "--ui-port", "auto", "--plan", "--json"], &[]);
+    let auto_row = service(&auto_plan, "ui");
+    assert_eq!(auto_row["start"], true);
+    assert_eq!(auto_row["address"].as_str(), Some("[::1]:0"));
 }
 
 #[cfg(unix)]
