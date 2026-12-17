@@ -15,7 +15,7 @@ static inline bool femu_peer_loopback(bool ipv4, bool mapped, bool ipv6_loopback
 }
 
 /* Return a configured port's index, or the list length for a fresh candidate. */
-static inline size_t femu_control_port_match(_array uint16_t *ports, size_t count, uint16_t offered)
+static inline size_t femu_control_port_match(_array const uint16_t *ports, size_t count, uint16_t offered)
   _requires(count <= ports._length)
   _ensures(return <= count)
   _ensures(return < count ==> ports[return] == offered)
@@ -32,6 +32,26 @@ static inline size_t femu_control_port_match(_array uint16_t *ports, size_t coun
     i = previous;
   }
   return count;
+}
+
+/* The first port at or above `from` that no service is configured on, or 65536 when all of them are. */
+static inline uint32_t femu_next_unconfigured_port(_array const uint16_t *ports, size_t count, uint32_t from)
+  _requires(count <= ports._length && from <= 65536)
+  _ensures(return >= from && return <= 65536)
+  _ensures(return < 65536 ==> _forall(size_t k, k < count ==> ports[k] != return))
+  _ensures(_forall(uint32_t p, (from <= p && p < return) ==> !_forall(size_t k, k < count ==> ports[k] != p)))
+{
+  uint32_t port = from;
+  while (port < 65536U)
+    _invariant(port >= from && port <= 65536 && count <= ports._length)
+    _invariant(_forall(uint32_t p, (from <= p && p < port) ==> !_forall(size_t k, k < count ==> ports[k] != p)))
+    _decreases(65536 - port)
+  {
+    size_t match = femu_control_port_match(ports, count, (uint16_t)port);
+    if (match == count) return port;
+    port = port + 1U;
+  }
+  return port;
 }
 
 #ifndef C2PULSE

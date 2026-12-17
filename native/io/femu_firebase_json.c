@@ -1,4 +1,6 @@
 #include "femu_firebase_json.h"
+#include "femu_hosting_config.h"
+#include "femu_hosting_scan.h"
 #include "femu_regular_file.h"
 #include "femu_source_display.h"
 
@@ -354,9 +356,10 @@ static bool fbj_discovered_utf8_error(fbj_ctx_t *c, const char *path, const uint
   return fbj_fail(c, "cannot read %s: invalid utf-8", path);
 }
 
-static bool fbj_check_hosting_targets(fbj_ctx_t *c, const femu_json_val_t *hosting, const femu_json_val_t *rc,
+static bool fbj_check_hosting_targets(fbj_ctx_t *c, femu_hosting_config_t *config, const femu_json_val_t *rc,
                                        const char *project) {
-  if (!hosting) return true;
+  if (!config) return true;
+  const femu_json_val_t *hosting = config->sites;
   const femu_json_val_t *scope = fbj_member(fbj_member(rc, "targets"), project);
   const femu_json_val_t *targets = fbj_member(scope, "hosting");
   bool array = hosting->kind == FEMU_JSON_ARRAY;
@@ -367,16 +370,22 @@ static bool fbj_check_hosting_targets(fbj_ctx_t *c, const femu_json_val_t *hosti
     if (!target || target->kind != FEMU_JSON_STRING) continue;
     femu_slice_t key = target->u.str_val;
     const femu_json_val_t *matches = femu_json_object_get(targets, key);
-    int len = (int)key.len;
-    const char *text = (const char *)key.ptr;
+    char text[256];
+    femu_hosting_display(key, text, sizeof(text));
     if (!matches || matches->kind != FEMU_JSON_ARRAY)
-      return fbj_fail(c, "Deploy target %.*s not configured for project %s. Configure with:\n\n  firebase target:apply hosting %.*s <site>",
-                      len, text, project, len, text);
+      return fbj_fail(c, "Deploy target %s not configured for project %s. Configure with:\n\n  firebase target:apply hosting %s <site>",
+                      text, project, text);
     if (matches->u.array_val.count != 1U)
-      return fbj_fail(c, "Hosting target %.*s is linked to %zu sites; exactly one is required", len, text, matches->u.array_val.count);
+      return fbj_fail(c, "Hosting target %s is linked to %zu sites; exactly one is required", text, matches->u.array_val.count);
     const femu_json_val_t *name = matches->u.array_val.items;
     if (name->kind != FEMU_JSON_STRING || !name->u.str_val.len)
-      return fbj_fail(c, ".firebaserc: targets.%s.hosting.%.*s[0] must be a non-empty string", project, len, text);
+      return fbj_fail(c, ".firebaserc: targets.%s.hosting.%s[0] must be a non-empty string", project, text);
+    if (!config->resolved) config->resolved = femu_arena_calloc(&config->arena, count, sizeof(*name));
+    uint8_t *bytes = femu_arena_alloc(&config->arena, name->u.str_val.len);
+    if (!config->resolved || !bytes) return fbj_fail(c, "hosting: out of memory");
+    memcpy(bytes, name->u.str_val.ptr, name->u.str_val.len);
+    config->resolved[i] = *name;
+    config->resolved[i].u.str_val.ptr = bytes;
   }
   return true;
 }
@@ -418,7 +427,7 @@ static bool fbj_bind_rtdb(fbj_ctx_t *c, const femu_firebase_json_t *fb, const fe
 
 static bool resolve_project(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                             const char *requested, femu_slice_t configured, char *project, size_t project_cap,
-                            femu_storage_targets_t *targets, const femu_json_val_t *hosting,
+                            femu_storage_targets_t *targets,
                             bool inspect, femu_rtdb_bindings_t *bindings, char *err, size_t err_cap) {
   fbj_ctx_t c = {NULL, NULL, err, err_cap, NULL, NULL};
   if (targets != NULL) targets->count = 0U;
@@ -473,7 +482,10 @@ static bool resolve_project(const char *firebase_path, const femu_firebase_json_
     if (!ok) targets->count = 0U;
   }
   if (ok && bindings) ok = fbj_bind_rtdb(&c, fb, root, project, bindings);
-  if (ok) ok = fbj_check_hosting_targets(&c, hosting, root, project);
+  if (ok && fb && fb->hosting) {
+    ok = fbj_check_hosting_targets(&c, fb->hosting, root, project);
+    fb->hosting->target_error = !ok;
+  }
   femu_arena_destroy(&arena);
   return ok;
 }
@@ -481,17 +493,17 @@ static bool resolve_project(const char *firebase_path, const femu_firebase_json_
 bool femu_firebase_json_resolve_startup(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                                         const char *requested, femu_slice_t configured, char *project, size_t project_cap,
                                         femu_storage_targets_t *targets, femu_rtdb_bindings_t *bindings, char *err, size_t err_cap) {
-  return resolve_project(firebase_path, fb, discovered, requested, configured, project, project_cap, targets, NULL, false, bindings, err, err_cap);
+  return resolve_project(firebase_path, fb, discovered, requested, configured, project, project_cap, targets, false, bindings, err, err_cap);
 }
 
 bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                                         const char *requested, femu_slice_t configured, char *project, size_t project_cap,
                                         femu_storage_targets_t *targets, char *err, size_t err_cap) {
-  return resolve_project(firebase_path, fb, discovered, requested, configured, project, project_cap, targets, NULL, false, NULL, err, err_cap);
+  return resolve_project(firebase_path, fb, discovered, requested, configured, project, project_cap, targets, false, NULL, err, err_cap);
 }
 
 bool femu_firebase_json_inspect_project(const char *path, const femu_firebase_json_t *fb, bool discovered,
-                                         const char *requested, femu_slice_t configured, const femu_json_val_t *hosting,
+                                         const char *requested, femu_slice_t configured,
                                          char *err, size_t err_cap) {
   char project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
   bool targeted = fb->storage_count && fb->storage[0].target[0];
@@ -500,7 +512,7 @@ bool femu_firebase_json_inspect_project(const char *path, const femu_firebase_js
     snprintf(err, err_cap, "out of memory");
     return false;
   }
-  bool ok = resolve_project(path, fb, discovered, requested, configured, project, sizeof(project), targets, hosting, true, NULL, err, err_cap);
+  bool ok = resolve_project(path, fb, discovered, requested, configured, project, sizeof(project), targets, true, NULL, err, err_cap);
   free(targets);
   return ok;
 }
@@ -679,24 +691,16 @@ static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const 
   return true;
 }
 
-bool femu_firebase_json_check_hosting(const femu_json_val_t *entry, bool allow, char *err, size_t cap) {
-  fbj_ctx_t c = {NULL, ".", err, cap, NULL, NULL};
-  femu_bind_host_t host;
-  bool present = false;
-  uint16_t port = 0;
-  return fbj_host(&c, entry, "hosting", allow, host) && fbj_emulator_port(&c, entry, "hosting", &present, &port);
-}
-
-static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool allow, bool skip_hosting) {
+static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool allow) {
   if (section == NULL) return true;
   if (section->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: emulators must be an object");
   for (size_t i = 0U; i < section->u.object_val.count; i++) {
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *entry = section->u.object_val.members[i].value;
-    if (skip_hosting && femu_slice_eq(key, femu_slice_from_cstr("hosting"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("hosting"))) continue;
     femu_bind_hosts_t *hosts = &c->out->hosts;
     const struct { const char *name; char *dest; } bindings[] = {
-        {"auth", hosts->auth}, {"firestore", hosts->firestore}, {"functions", hosts->functions}, {"hosting", hosts->hosting},
+        {"auth", hosts->auth}, {"firestore", hosts->firestore}, {"functions", hosts->functions},
         {"storage", hosts->storage}, {"database", hosts->database}, {"pubsub", hosts->pubsub},
         {"tasks", hosts->tasks}, {"eventarc", hosts->eventarc}, {"hub", hosts->hub}, {"ui", hosts->ui}, {"logging", c->out->logging_host}};
     for (size_t j = 0; j < sizeof(bindings) / sizeof(bindings[0]); j++) {
@@ -709,8 +713,6 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
       if (!fbj_emulator_port(c, entry, "auth", &c->out->has_http_port, &c->out->http_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("firestore"))) {
       if (!fbj_emulator_port(c, entry, "firestore", &c->out->has_firestore_port, &c->out->firestore_port)) return false;
-    } else if (femu_slice_eq(key, femu_slice_from_cstr("hosting"))) {
-      if (!fbj_emulator_port(c, entry, "hosting", &c->out->has_hosting_port, &c->out->hosting_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("functions"))) {
       if (!fbj_emulator_port(c, entry, "functions", &c->out->has_functions_port, &c->out->functions_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("database"))) {
@@ -844,23 +846,45 @@ static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
   return true;
 }
 
-static bool fbj_hosting_public(const femu_json_val_t *section) {
-  if (!section) return false;
-  bool multi = section->kind == FEMU_JSON_ARRAY;
-  size_t count = multi ? section->u.array_val.count : 1U;
-  for (size_t i = 0; i < count; i++) {
-    const femu_json_val_t *site = multi ? &section->u.array_val.items[i] : section;
-    if (site->kind != FEMU_JSON_OBJECT) return false;
-    const femu_json_val_t *path = fbj_member(site, "public");
-    if (!path || path->kind != FEMU_JSON_STRING || !path->u.str_val.len) return false;
+static bool fbj_hosting(fbj_ctx_t *c, const femu_json_val_t *root, bool allow, femu_hosting_config_t *selected) {
+  bool given = selected && selected->given;
+  bool named = selected && selected->named;
+  if (!femu_hosting_action(given, named, false)) return true;
+  femu_firebase_json_t *out = c->out;
+  const femu_json_val_t *sites = fbj_member(root, "hosting");
+  const femu_json_val_t *entry = fbj_member(fbj_member(root, "emulators"), "hosting");
+  char message[sizeof(out->hosting_reason)];
+  bool oom = false;
+  const char *reason = femu_hosting_validate(sites, message, sizeof(message), &oom);
+  fbj_ctx_t address = {out, ".", message, sizeof(message), NULL, NULL};
+  femu_bind_host_t host = {0};
+  if (!reason && entry && (!fbj_host(&address, entry, "hosting", allow, host) ||
+      !fbj_emulator_port(&address, entry, "hosting", &out->has_hosting_port, &out->hosting_port))) reason = message;
+  if (reason) {
+    if (oom || femu_hosting_action(given, named, true) == 3) {
+      if (selected) selected->invalid = true;
+      return fbj_fail(c, "%s", reason);
+    }
+    snprintf(out->hosting_reason, sizeof(out->hosting_reason), "%s", reason);
+    return true;
   }
-  return count != 0;
+  memcpy(out->hosts.hosting, host, sizeof(host));
+  out->has_hosting = sites != NULL;
+  if (selected && sites) {
+    selected->sites = sites;
+    out->hosting = selected;
+  }
+  return true;
 }
 
-static bool fbj_parse_network_impl(bool allow, bool skip_hosting, femu_slice_t text, const char *label,
+bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *selected, femu_slice_t text, const char *label,
                                    const char *base_dir, femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
                                    void *note_ctx, char *err, size_t err_cap) {
   memset(out, 0, sizeof(*out));
+  if (selected) {
+    femu_arena_destroy(&selected->arena);
+    *selected = (femu_hosting_config_t){.given = selected->given, .named = selected->named};
+  }
   fbj_ctx_t c = {out, base_dir, err, err_cap, note, note_ctx};
   if (text.len > FEMU_FIREBASE_JSON_MAX_BYTES) {
     return fbj_fail(&c, "%s: is larger than %u bytes", label, FEMU_FIREBASE_JSON_MAX_BYTES);
@@ -871,6 +895,15 @@ static bool fbj_parse_network_impl(bool allow, bool skip_hosting, femu_slice_t t
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
   bool ok = true;
+  if (selected && (!selected->given || selected->named) && text.len) {
+    uint8_t *copy = femu_arena_alloc(&arena, text.len);
+    if (!copy) {
+      femu_arena_destroy(&arena);
+      return fbj_fail(&c, "%s: out of memory", label);
+    }
+    memcpy(copy, text.ptr, text.len);
+    text.ptr = copy;
+  }
   /* Emulator ports must be unsigned JSON integers. Serde treats a bare -0 as a float. */
   if (femu_json_parse_preserve_number_kinds_ex(text, &arena, opts, &root) != FEMU_JSON_OK) {
     ok = fbj_fail(&c, "%s: firebase.json does not parse", label);
@@ -882,12 +915,9 @@ static bool fbj_parse_network_impl(bool allow, bool skip_hosting, femu_slice_t t
   } else if (root.kind != FEMU_JSON_OBJECT) {
     ok = fbj_fail(&c, "%s: firebase.json must be an object", label);
   } else {
-    const femu_json_val_t *hosting = fbj_member(&root, "hosting");
-    out->has_hosting = hosting != NULL;
-    out->valid_hosting_public = fbj_hosting_public(hosting);
     ok = femu_firebase_json_check_keys(&root, label, err, err_cap) && fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_database(&c, fbj_member(&root, "database")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
-         fbj_emulators(&c, fbj_member(&root, "emulators"), allow, skip_hosting);
+         fbj_hosting(&c, &root, allow, selected) && fbj_emulators(&c, fbj_member(&root, "emulators"), allow);
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;
       if (femu_slice_eq(key, femu_slice_from_cstr("hosting")) || femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||
@@ -898,7 +928,9 @@ static bool fbj_parse_network_impl(bool allow, bool skip_hosting, femu_slice_t t
                (const char *)key.ptr);
     }
   }
-  femu_arena_destroy(&arena);
+  if (ok && out->hosting) selected->arena = arena;
+  else femu_arena_destroy(&arena);
+  if (!ok && selected) selected->sites = NULL;
   if (!ok) memset(out, 0, sizeof(*out));
   return ok;
 }
@@ -906,13 +938,7 @@ static bool fbj_parse_network_impl(bool allow, bool skip_hosting, femu_slice_t t
 bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
                                       femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
                                       char *err, size_t err_cap) {
-  return fbj_parse_network_impl(allow, false, text, label, base_dir, out, note, note_ctx, err, err_cap);
-}
-
-bool femu_firebase_json_parse_network_for_lint(bool allow, femu_slice_t text, const char *label, const char *base_dir,
-                                               femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
-                                               void *note_ctx, char *err, size_t err_cap) {
-  return fbj_parse_network_impl(allow, true, text, label, base_dir, out, note, note_ctx, err, err_cap);
+  return femu_firebase_json_parse_selected(allow, NULL, text, label, base_dir, out, note, note_ctx, err, err_cap);
 }
 
 bool femu_firebase_json_parse(femu_slice_t text, const char *label, const char *base_dir, femu_firebase_json_t *out,
@@ -927,6 +953,11 @@ bool femu_firebase_json_load(const char *path, femu_firebase_json_t *out, femu_f
 
 bool femu_firebase_json_load_network(const char *path, bool allow, femu_firebase_json_t *out,
                                      femu_firebase_json_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
+  return femu_firebase_json_load_selected(path, allow, NULL, out, note, note_ctx, err, err_cap);
+}
+
+bool femu_firebase_json_load_selected(const char *path, bool allow, femu_hosting_config_t *selected, femu_firebase_json_t *out,
+                                      femu_firebase_json_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
   memset(out, 0, sizeof(*out));
   fbj_ctx_t c = {out, ".", err, err_cap, note, note_ctx};
   char base[FEMU_FIREBASE_JSON_MAX_PATH];
@@ -951,7 +982,7 @@ bool femu_firebase_json_load_network(const char *path, bool allow, femu_firebase
   bool read_failed = ferror(fp) != 0;
   fclose(fp);
   bool ok = read_failed ? fbj_fail(&c, "%s: cannot read: I/O error", path)
-                        : femu_firebase_json_parse_network(allow, femu_slice_from_bytes((const uint8_t *)buf, n), path, base, out, note,
+                        : femu_firebase_json_parse_selected(allow, selected, femu_slice_from_bytes((const uint8_t *)buf, n), path, base, out, note,
                                                    note_ctx, err, err_cap);
   free(buf);
   return ok;

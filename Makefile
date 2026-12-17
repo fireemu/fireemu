@@ -163,7 +163,7 @@ LIB_SRCS += $(RTDB_SRCS)
 UI_SRCS := native/ui/femu_ui.c native/ui/femu_ui_assets.c native/ui/generated/femu_ui_bundle.c
 LIB_SRCS += $(UI_SRCS)
 CPPFLAGS += -Inative/ui -Inative/hosting
-LIB_SRCS += native/hosting/femu_hosting.c
+LIB_SRCS += native/hosting/femu_hosting.c native/hosting/femu_hosting_config.c
 
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test diff-test-firestore-pipeline diff-test-public-rest bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
@@ -376,7 +376,7 @@ test-cli-hub-clients: build/femu_cli
 test-random-sources:
 	sh scripts/check-random-sources.sh
 
-test: test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: check-proved-c check-cbmc-sources test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
@@ -544,7 +544,7 @@ public-rest-core: public-rest-ready
 	python3 scripts/gen-config-show-schema.py --reference "$$repo" --check; \
 	env -u MAKEFLAGS -u MFLAGS python3 -B scripts/gen-auth-lowercase.py --check --reference "$$repo"; \
 	python3 -B scripts/gen-pipeline-shapes.py --check --reference "$$repo"; \
-	{ for name in remote_config hosting cli_up_banner cli_output_all cli_hub_clients cli_doctor cli_init_help cli_exec cli_config cli_seed control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_read_floor firestore_rules_compile_errors firestore_http_boundaries firestore_rest_parse_errors firestore_rest_json_syntax rest_json_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors firestore_rest_path_escapes cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_disposition storage_form_upload storage_metadata_controls storage_xml_put_delete storage_raw_route storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock http1_rfc9112_errors auth_provider_configs_emulator functions_blocking_signer; do \
+	{ for name in remote_config hosting cli_up_banner cli_output_all cli_hub_clients cli_doctor cli_init_help cli_exec cli_config cli_seed control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_read_floor firestore_rules_compile_errors firestore_http_boundaries firestore_rest_parse_errors firestore_rest_json_syntax rest_json_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors firestore_rest_path_escapes cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_disposition storage_form_upload storage_metadata_controls storage_xml_put_delete storage_raw_route storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts busy_ports hosting_config firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock http1_rfc9112_errors auth_provider_configs_emulator functions_blocking_signer; do \
 		queue_pr "$$name.py" env FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
 	run_pr firestore_enterprise_pipeline.py#offset-only python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --offset-only; \
@@ -982,9 +982,23 @@ conformance-own-grammars: build/conformance/own_grammars_driver
 	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_own_grammars.py $< @oracle@
 
 OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
+.PHONY: check-proved-c check-cbmc-sources
+# A harness that lost a header would otherwise end verify-cbmc after 20 minutes.
+check-cbmc-sources:
+	python3 -B scripts/check-cbmc-sources.py
+
+# New C needs a PAL contract, or a reason in verification/unproved-c.tsv.
+check-proved-c:
+	python3 -B scripts/test-check-proved-c.py -q
+	python3 -B scripts/check-proved-c.py
+
 .PHONY: verify-own-grammars
 verify-own-grammars:
-	$(OWN_CBMC) verification/cbmc/verify_auth_custom_attributes.c --function proof_auth_custom_attributes --unwind 8 --unwindset __builtin___vsnprintf_chk.0:321,__builtin___vsnprintf_chk.1:321
+	$(OWN_CBMC) -DGSON_BYTES=6 verification/cbmc/verify_gson_reader.c --function proof_gson_begin --unwind 9 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
+	$(OWN_CBMC) verification/cbmc/verify_gson_reader.c --function proof_gson_step --unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
+	$(OWN_CBMC) verification/cbmc/verify_gson_reader.c --function proof_gson_finish --unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
+	$(OWN_CBMC) -DGSON_BYTES=12 verification/cbmc/verify_gson_reader.c --function proof_gson_character --unwind 14 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
+	$(OWN_CBMC) verification/cbmc/verify_gson_reader.c --function proof_gson_path --unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula
 	$(OWN_CBMC) verification/cbmc/verify_own_rtdb.c --function proof_own_rtdb --unwind 4 --unwindset strlen.0:10,__builtin___vsnprintf_chk.1:201 --slice-formula
 	$(OWN_CBMC) verification/cbmc/own_event.c --unwind 5 --unwindset __builtin___strcpy_chk.0:32 --drop-unused-functions --object-bits 12 --slice-formula
 	$(OWN_CBMC) verification/cbmc/own_event.c --function proof_eventarc_leaf --unwind 5 --unwindset __builtin___strcpy_chk.0:32,strchr.0:22 --drop-unused-functions --object-bits 12 --slice-formula

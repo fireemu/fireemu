@@ -5372,6 +5372,134 @@ static int hub_ipv6_listener(uint16_t requested, uint16_t *bound) {
   return femu_tcp_listen_host("::1", requested, bound);
 }
 
+void femu_server_report_bind(femu_server_t *srv, const char *host, uint16_t port, const char *service, int error) {
+  if (host == NULL || !*host) host = "127.0.0.1";
+  bool v6 = strchr(host, ':') != NULL;
+  srv->bind_failure_reported = true;
+  fprintf(stderr, "error: bind %s%s%s:%u", v6 ? "[" : "", host, v6 ? "]" : "", (unsigned)port);
+  if (error == 0) {
+    fprintf(stderr, ": every ephemeral port offered was a configured one\n");
+    return;
+  }
+  if (service == NULL || error != EADDRINUSE) {
+    fprintf(stderr, ": %s (os error %d)\n", strerror(error), error);
+    return;
+  }
+  fprintf(stderr, " (%s): %s (os error %d) — ", service, strerror(error), error);
+  long pid = femu_hub_live_suite(srv->project_id);
+  if (pid == 0) fprintf(stderr, "port is already in use by another process\n");
+  else fprintf(stderr, "another fireemu suite for project \"%s\" is already running (pid %ld); stop it, pass a different port, or run `fireemu env` / `fireemu exec --attach`\n",
+               srv->project_id, pid);
+}
+
+static int listen_service(femu_server_t *srv, const char *service, const char *host, uint16_t port, uint16_t *bound) {
+  int fd = femu_tcp_listen_host(host, port, bound);
+  if (fd < 0) femu_server_report_bind(srv, host, port, service, errno);
+  return fd;
+}
+
+int femu_server_listen_upward(femu_server_t *srv, const char *emulator, const char *host, uint16_t port, uint16_t *avoid,
+                              size_t avoid_count, uint16_t *bound) {
+  /* The reference takes a port that another service is configured on, and that service then fails to start. */
+  for (uint32_t candidate = port; candidate <= UINT16_MAX;
+       candidate = femu_next_unconfigured_port(avoid, avoid_count, candidate + 1U)) {
+    int fd = femu_tcp_listen_host(host, (uint16_t)candidate, bound);
+    if (fd < 0) continue;
+    if (candidate != port)
+      fprintf(stderr, "warning: %s unable to start on port %u, starting on %u instead\n", emulator, (unsigned)port,
+              (unsigned)candidate);
+    return fd;
+  }
+  femu_server_report_bind(srv, host, UINT16_MAX, NULL, errno);
+  return -1;
+}
+
+static int listen_product(femu_server_t *srv, const femu_server_config_t *cfg, size_t i, const char *service,
+                          uint16_t *configured, size_t count) {
+  const femu_server_product_port_t *pp = &cfg->product_ports[i];
+  const char *host = product_host(cfg, i);
+  if (pp->relocatable != NULL && pp->port != 0U)
+    return femu_server_listen_upward(srv, pp->relocatable, host, pp->port, configured, count, &srv->bound_product_port[i]);
+  return listen_service(srv, service, host, pp->port, &srv->bound_product_port[i]);
+}
+
+static bool open_hub(femu_server_t *srv, const femu_server_config_t *cfg, uint16_t *configured, size_t count) {
+  const femu_server_product_port_t *hub = &cfg->product_ports[FEMU_HUB_SLOT];
+  if (!hub->enabled || hub->ops != &femu_hub_ops || hub->best_effort) return true;
+  bool v6 = strchr(cfg->hosts.hub, ':') != NULL;
+  errno = 0;
+  int fd = femu_choose_control_listener(hub->port == 0U, hub->port, configured, count,
+                                        &srv->bound_product_port[FEMU_HUB_SLOT],
+                                        v6 ? hub_ipv6_listener : femu_tcp_listen_loopback, femu_fd_close_safe);
+  if (fd < 0) femu_server_report_bind(srv, v6 ? "::1" : "127.0.0.1", hub->port, NULL, errno);
+  srv->product_listen_fd[FEMU_HUB_SLOT] = fd;
+  return fd >= 0;
+}
+
+static bool open_control(femu_server_t *srv, const femu_server_config_t *cfg, uint16_t *configured, size_t count) {
+  if (!cfg->auth_disabled) {
+    srv->control_listen_fd = listen_service(srv, "auth", cfg->hosts.auth, cfg->http_port, &srv->bound_http_port);
+  } else {
+    errno = 0;
+    srv->control_listen_fd = femu_choose_control_listener(true, cfg->http_port, configured, count, &srv->bound_http_port,
+                                                          femu_tcp_listen_loopback, femu_fd_close_safe);
+    if (srv->control_listen_fd < 0) femu_server_report_bind(srv, NULL, 0U, NULL, errno);
+  }
+  return srv->control_listen_fd >= 0 &&
+         femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL);
+}
+
+/* A busy port stops the start only when it was asked for. */
+static bool open_logging(femu_server_t *srv, const femu_server_config_t *cfg) {
+  if (!cfg->logging_enabled) return true;
+  char host[64];
+  const char *name = femu_server_connect_host(cfg->logging_host, host);
+  if (strcmp(name, "127.0.0.1") && strcmp(name, "[::1]")) return false;
+  const char *bind = *name == '[' ? "::1" : "127.0.0.1";
+  srv->logging_listen_fd = femu_tcp_listen_host(bind, cfg->logging_port, &srv->bound_logging_port);
+  if (srv->logging_listen_fd >= 0 || !cfg->logging_pinned) return true;
+  femu_server_report_bind(srv, bind, cfg->logging_port, NULL, errno);
+  return false;
+}
+
+/* Opens every listener that must open, in the reference's order (`bind_listeners_with`), so that of two busy ports both
+ * name the same one. An explicit Hub port comes first: no product may obtain it as an ephemeral listener. */
+static bool open_listeners(femu_server_t *srv, const femu_server_config_t *cfg, uint16_t *configured, size_t count) {
+  if (!open_hub(srv, cfg, configured, count)) return false;
+  if (!cfg->firestore_disabled) {
+    srv->firestore_listen_fd = listen_service(srv, "firestore", cfg->hosts.firestore, cfg->firestore_port,
+                                              &srv->bound_firestore_port);
+    if (srv->firestore_listen_fd < 0 ||
+        !femu_event_loop_add(&srv->loop, srv->firestore_listen_fd, FEMU_EV_READ, TAG_LISTEN_FIRESTORE)) return false;
+  }
+  if (!open_control(srv, cfg, configured, count)) return false;
+  if (!cfg->storage_disabled && cfg->storage_port_enabled) {
+    srv->storage_listen_fd = listen_service(srv, "storage", cfg->hosts.storage, cfg->storage_port, &srv->bound_storage_port);
+    if (srv->storage_listen_fd < 0 ||
+        !femu_event_loop_add(&srv->loop, srv->storage_listen_fd, FEMU_EV_READ, TAG_LISTEN_STORAGE)) return false;
+  }
+  if (!femu_hosting_start(srv, cfg, configured, count)) return false;
+  if (cfg->functions_dir != NULL && cfg->functions_dir[0] != '\0') {
+    srv->functions_listen_fd = listen_service(srv, "functions", cfg->hosts.functions, cfg->functions_port,
+                                              &srv->bound_functions_port);
+    if (srv->functions_listen_fd < 0 ||
+        !femu_event_loop_add(&srv->loop, srv->functions_listen_fd, FEMU_EV_READ, TAG_LISTEN_FUNCTIONS)) return false;
+  }
+  /* A NULL service is one whose busy port the reference reports without a name. */
+  const struct { size_t slot; const char *service; } products[] = {
+      {FEMU_PRODUCT_EVENTARC, NULL}, {FEMU_PRODUCT_TASKS, NULL}, {FEMU_PRODUCT_PUBSUB, "pubsub"},
+      {FEMU_PRODUCT_DATABASE, "database"}, {FEMU_UI_PRODUCT_SLOT, NULL}};
+  for (size_t i = 0U; i < sizeof(products) / sizeof(products[0]); i++) {
+    size_t slot = products[i].slot;
+    if (slot == FEMU_UI_PRODUCT_SLOT && !open_logging(srv, cfg)) return false;
+    const femu_server_product_port_t *pp = &cfg->product_ports[slot];
+    if (!pp->enabled || pp->best_effort) continue;
+    srv->product_listen_fd[slot] = listen_product(srv, cfg, slot, products[i].service, configured, count);
+    if (srv->product_listen_fd[slot] < 0) return false;
+  }
+  return true;
+}
+
 static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *cfg, bool best_effort_pass) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     const femu_server_product_port_t *pp = &cfg->product_ports[i];
@@ -5384,8 +5512,6 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
     }
     if (srv->product_listen_fd[i] < 0)
       srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), pp->port, &srv->bound_product_port[i]);
-    if (srv->product_listen_fd[i] < 0 && pp->relocatable && pp->port != 0U)
-      srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), 0U, &srv->bound_product_port[i]);
     if (srv->product_listen_fd[i] < 0) {
       if (pp->best_effort) {
         if (pp->ops->destroy != NULL && srv->product_ctx[i] != NULL) pp->ops->destroy(srv->product_ctx[i]);
@@ -5485,6 +5611,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
                                        bool (*restore)(femu_server_t *, void *), void *context) {
   if (srv == NULL || cfg == NULL) return false;
+  memset(srv, 0, sizeof(*srv));
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
@@ -5503,13 +5630,13 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     (void)sigaction(SIGQUIT, &sa_term, NULL);
   }
 #endif
-  memset(srv, 0, sizeof(*srv));
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
   srv->control_listen_fd = -1;
   srv->firestore_listen_fd = -1;
   srv->functions_listen_fd = -1;
   srv->storage_listen_fd = -1;
+  srv->logging_listen_fd = -1;
   srv->owner_stdin_fd = -1;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) srv->product_listen_fd[i] = -1;
 
@@ -5682,57 +5809,17 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
       cfg->hosting_port, cfg->logging_port};
   const size_t configured_count = sizeof(configured) / sizeof(configured[0]);
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) configured[6U + i] = cfg->product_ports[i].port;
-  /* Reserve an explicit Hub port before any product can obtain it as an ephemeral listener. */
-  const femu_server_product_port_t *hub = &cfg->product_ports[FEMU_HUB_SLOT];
-  if (hub->enabled && hub->ops == &femu_hub_ops && !hub->best_effort) {
-    femu_listen_fn pick = strchr(cfg->hosts.hub, ':') ? hub_ipv6_listener : femu_tcp_listen_loopback;
-    srv->product_listen_fd[FEMU_HUB_SLOT] = femu_choose_control_listener(
-        hub->port == 0U, hub->port, configured, configured_count,
-        &srv->bound_product_port[FEMU_HUB_SLOT], pick, femu_fd_close_safe);
-    if (srv->product_listen_fd[FEMU_HUB_SLOT] < 0) {
-      int failure = errno;
-      fprintf(stderr, "error: bind %s:%u: %s\n", pick == hub_ipv6_listener ? "[::1]" : "127.0.0.1",
-              (unsigned)hub->port, failure ? strerror(failure) : "no available Hub port");
-      femu_server_destroy(srv);
-      return false;
-    }
+  srv->bind_hosts = cfg->hosts;
+  if (cfg->auth_disabled) srv->bind_hosts.auth[0] = '\0';
+  if (!open_listeners(srv, cfg, configured, configured_count)) {
+    femu_server_destroy(srv);
+    return false;
   }
   srv->ttl_sweep_interval_seconds = 86400U;
   srv->auth_disabled = cfg->auth_disabled;
-  if (!cfg->firestore_disabled) {
-    srv->firestore_listen_fd = femu_tcp_listen_host(cfg->hosts.firestore, cfg->firestore_port, &srv->bound_firestore_port);
-    if (srv->firestore_listen_fd < 0 ||
-        !femu_event_loop_add(&srv->loop, srv->firestore_listen_fd, FEMU_EV_READ, TAG_LISTEN_FIRESTORE)) {
-      femu_server_destroy(srv);
-      return false;
-    }
-  }
-
-  srv->bind_hosts = cfg->hosts;
-  if (cfg->auth_disabled) srv->bind_hosts.auth[0] = '\0';
-  srv->control_listen_fd = !cfg->auth_disabled
-      ? femu_tcp_listen_host(cfg->hosts.auth, cfg->http_port, &srv->bound_http_port)
-      : femu_choose_control_listener(true, cfg->http_port, configured, configured_count,
-                                     &srv->bound_http_port, femu_tcp_listen_loopback, femu_fd_close_safe);
-  if (srv->control_listen_fd < 0 ||
-      !femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL)) {
-    if (srv->control_listen_fd < 0) fprintf(stderr, "femu_server_init: control listener: %s\n", strerror(errno));
-    femu_server_destroy(srv);
-    return false;
-  }
-
   if (!init_product_ports(srv, cfg, false)) {
     femu_server_destroy(srv);
     return false;
-  }
-
-  if (!cfg->storage_disabled && cfg->storage_port_enabled) {
-    srv->storage_listen_fd = femu_tcp_listen_host(cfg->hosts.storage, cfg->storage_port, &srv->bound_storage_port);
-    if (srv->storage_listen_fd < 0 ||
-        !femu_event_loop_add(&srv->loop, srv->storage_listen_fd, FEMU_EV_READ, TAG_LISTEN_STORAGE)) {
-      femu_server_destroy(srv);
-      return false;
-    }
   }
 
   /* Let implicit App Check generation overlap Blocking Auth signing key generation. */
@@ -5749,72 +5836,34 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     femu_server_destroy(srv);
     return false;
   }
-  if (cfg->functions_dir != NULL && cfg->functions_dir[0] != '\0') {
-    srv->functions_listen_fd =
-        femu_tcp_listen_host(cfg->hosts.functions, cfg->functions_port, &srv->bound_functions_port);
-    if (srv->functions_listen_fd < 0 ||
-        !femu_event_loop_add(
-            &srv->loop, srv->functions_listen_fd, FEMU_EV_READ, TAG_LISTEN_FUNCTIONS)) {
-      if (srv->functions_listen_fd < 0) fprintf(stderr, "femu_server_init: Functions listener: %s\n", strerror(errno));
-      femu_server_destroy(srv);
-      return false;
-    }
-  }
-  int logging_fd = -1;
-  uint16_t logging_port = 0;
-  char logging_host_buf[64];
-  const char *logging_name = NULL;
-  if (cfg->logging_enabled) {
-    logging_name = connectable_host(cfg->logging_host, logging_host_buf);
-    if (strcmp(logging_name, "127.0.0.1") && strcmp(logging_name, "[::1]")) {
-      femu_server_destroy(srv);
-      return false;
-    }
-    if (cfg->logging_pinned) {
-      logging_fd = femu_tcp_listen_host(*logging_name == '[' ? "::1" : "127.0.0.1", cfg->logging_port, &logging_port);
-      if (logging_fd < 0) {
-        fprintf(stderr, "error: cannot bind %s:%u: %s\n", logging_name, (unsigned)cfg->logging_port, strerror(errno));
-        femu_server_destroy(srv);
-        return false;
-      }
-    }
-  }
-  if (!femu_hosting_start(srv, cfg, configured, configured_count)) {
-    if (logging_fd >= 0) close(logging_fd);
-    femu_server_destroy(srv);
-    return false;
-  }
-  if (cfg->logging_enabled) {
+  if (srv->logging_listen_fd >= 0) {
     char host[64];
-    if (logging_fd < 0)
-      logging_fd = femu_tcp_listen_host(*logging_name == '[' ? "::1" : "127.0.0.1", cfg->logging_port, &logging_port);
-    if (logging_fd >= 0) {
-      srv->services.logging = femu_log_create();
-      if (!srv->services.logging || !femu_log_start(srv->services.logging, logging_fd)) {
-        close(logging_fd);
-        femu_server_destroy(srv);
-        return false;
-      }
-      srv->bound_logging_port = logging_port;
-      snprintf(srv->logging_addr, sizeof(srv->logging_addr), "%s:%u", logging_name, (unsigned)logging_port);
-      const struct { const char *name, *host; uint16_t port; } started[] = {
-        {"firestore", cfg->hosts.firestore, srv->bound_firestore_port},
-        {"auth", cfg->hosts.auth, cfg->auth_disabled ? 0 : srv->bound_http_port},
-        {"storage", cfg->hosts.storage, srv->bound_storage_port},
-        {"functions", cfg->hosts.functions, srv->bound_functions_port},
-        {"tasks", cfg->hosts.tasks, srv->bound_product_port[FEMU_PRODUCT_TASKS]},
-        {"eventarc", cfg->hosts.eventarc, srv->bound_product_port[FEMU_PRODUCT_EVENTARC]},
-        {"pubsub", cfg->hosts.pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]},
-        {"database", cfg->hosts.database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]},
-      };
-      for (size_t i = 0; i < sizeof(started) / sizeof(started[0]); i++) {
-        if (!started[i].port) continue;
-        char message[160];
-        snprintf(message, sizeof(message), "%s emulator started on %s:%u", started[i].name,
-                 connectable_host(started[i].host, host), (unsigned)started[i].port);
-        int64_t ms = (int64_t)(femu_i128_to_native(server_auth_now(srv)) / 1000000);
-        femu_log_publish(srv->services.logging, &(femu_log_input_t){"info", femu_slice_from_cstr(message), ms, started[i].name, NULL, false, NULL});
-      }
+    const char *logging_name = connectable_host(cfg->logging_host, host);
+    uint16_t logging_port = srv->bound_logging_port;
+    srv->services.logging = femu_log_create();
+    if (!srv->services.logging || !femu_log_start(srv->services.logging, srv->logging_listen_fd)) {
+      femu_server_destroy(srv);
+      return false;
+    }
+    srv->logging_listen_fd = -1; /* The log owns it now. */
+    snprintf(srv->logging_addr, sizeof(srv->logging_addr), "%s:%u", logging_name, (unsigned)logging_port);
+    const struct { const char *name, *host; uint16_t port; } started[] = {
+      {"firestore", cfg->hosts.firestore, srv->bound_firestore_port},
+      {"auth", cfg->hosts.auth, cfg->auth_disabled ? 0 : srv->bound_http_port},
+      {"storage", cfg->hosts.storage, srv->bound_storage_port},
+      {"functions", cfg->hosts.functions, srv->bound_functions_port},
+      {"tasks", cfg->hosts.tasks, srv->bound_product_port[FEMU_PRODUCT_TASKS]},
+      {"eventarc", cfg->hosts.eventarc, srv->bound_product_port[FEMU_PRODUCT_EVENTARC]},
+      {"pubsub", cfg->hosts.pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]},
+      {"database", cfg->hosts.database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]},
+    };
+    for (size_t i = 0; i < sizeof(started) / sizeof(started[0]); i++) {
+      if (!started[i].port) continue;
+      char message[160];
+      snprintf(message, sizeof(message), "%s emulator started on %s:%u", started[i].name,
+               connectable_host(started[i].host, host), (unsigned)started[i].port);
+      int64_t ms = (int64_t)(femu_i128_to_native(server_auth_now(srv)) / 1000000);
+      femu_log_publish(srv->services.logging, &(femu_log_input_t){"info", femu_slice_from_cstr(message), ms, started[i].name, NULL, false, NULL});
     }
   }
   /* The first Functions worker inherits the bound Hub and Logging addresses. */
@@ -6064,6 +6113,7 @@ void femu_server_destroy(femu_server_t *srv) {
     femu_event_loop_del(&srv->loop, srv->functions_listen_fd);
     femu_fd_close_safe(&srv->functions_listen_fd);
   }
+  femu_fd_close_safe(&srv->logging_listen_fd);
   if (srv->storage_listen_fd >= 0) {
     femu_event_loop_del(&srv->loop, srv->storage_listen_fd);
     femu_fd_close_safe(&srv->storage_listen_fd);

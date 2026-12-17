@@ -1,0 +1,13 @@
+Service: firestore, auth, storage, functions, hosting, eventarc, tasks, pubsub, database, hub, ui, logging
+Fault: busy, busy_two, busy_run, no_address, none
+Port: named, default
+Host: v4, v6
+Locator: none, live, dead, tokenless, writable, foreign_json
+
+# A default port that moves or is optional has its own walk. A run of busy ports only matters there.
+IF [Fault] = "busy_run" THEN [Port] = "default";
+IF [Port] = "default" THEN [Service] IN {"hosting", "eventarc", "tasks", "firestore", "hub", "ui", "logging"};
+# The address that this machine does not have needs the non-loopback permission, which is for the products only.
+IF [Fault] = "no_address" THEN [Host] = "v4";
+IF [Fault] = "no_address" THEN [Service] NOT IN {"hosting", "hub", "ui", "logging"};
+IF [Service] = "ui" THEN [Host] = "v4";

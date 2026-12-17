@@ -1,0 +1,76 @@
+"""The function finder of check-proved-c.py on the shapes of C that this repository uses."""
+
+import importlib
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+functions = importlib.import_module("check-proved-c").functions
+
+
+class Functions(unittest.TestCase):
+    def test_definitions(self):
+        self.assertEqual(functions("int a(void) { if (x) { b(); } }\nstatic inline T *c(int d) {}"), ["a", "c"])
+
+    def test_contract_between_the_head_and_the_body(self):
+        self.assertEqual(functions("static bool a(_array const uint8_t *t, size_t n)\n  _requires(t._length == n)\n"
+                                   "  _ensures(return ==> _forall(size_t k, k < n ==> t[k] != 0))\n{ while (n) {} }"), ["a"])
+
+    def test_a_contract_on_what_a_pointer_holds(self):
+        self.assertEqual(functions("static void a(_out int *x)\n  _ensures(*x == 1)\n{ *x = 1; }"), ["a"])
+
+    def test_an_attribute_is_no_name(self):
+        self.assertEqual(functions("__attribute__((noinline)) static int a(void) {}"), ["a"])
+
+    def test_what_is_no_definition(self):
+        source = """int a(void); struct s { int (*f)(int); }; typedef int (*g)(void);
+        static const struct { int x; } rows[] = {{1}}; static int table[N(3)] = {1}; enum { A, B };
+        #define M(x) static int m_##x(void) { \\
+          return 1; }
+        /* int b(void) {} */ // int c(void) {}
+        const char *t = "int d(void) {";"""
+        self.assertEqual(functions(source), [])
+
+    def test_returning_a_function_pointer(self):
+        self.assertEqual(functions("int (*a(int x))(int) { return f(x); }\nint b(int (*f)(int)) {}"), ["a", "b"])
+
+    def test_braces_opened_in_both_branches_of_a_conditional(self):
+        source = """void a(void) {
+        #ifdef _WIN32
+          if (x) {
+        #else
+          if (y) {
+        #endif
+          }
+        }
+        void b(void) {}"""
+        self.assertEqual(functions(source), ["a", "b"])
+
+    def test_a_function_in_each_branch(self):
+        self.assertEqual(functions("#if X\nint a(void) {}\n#elif Y\nint n(void) {}\n#else\nint b(void) {}\n#endif\nint c(void) {}"),
+                         ["a", "c", "n", "b"])
+
+    def test_a_function_in_another_branch_than_the_conditional_around_it(self):
+        source = """#if A
+        #if B
+        int a(void) {}
+        #else
+        int b(void) {}
+        #endif
+        #elif C
+        int c(void) {}
+        #else
+        #ifdef D
+        int d(void) {}
+        #endif
+        #endif"""
+        self.assertEqual(sorted(functions(source)), ["a", "b", "c", "d"])
+
+    def test_braces_that_do_not_match_stop_the_check(self):
+        with self.assertRaises(SystemExit):
+            functions("void a(void) { {\n}\nvoid b(void) {}")
+
+
+if __name__ == "__main__":
+    unittest.main()

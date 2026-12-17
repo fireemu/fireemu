@@ -132,8 +132,7 @@ def startup_failure(driver, diagnostic):
         stage = "worker listener"
         reason = errno.errorcode.get(int(number), "unknown") if number.isdecimal() else "unknown"
     else:
-        stages = (("control listener:", "control listener"), ("Functions listener:", "Functions listener"),
-                  ("error: bind ", "daemon listener"), ("error: cannot bind ", "daemon listener"),
+        stages = (("error: bind ", "daemon listener"),
                   ("cannot prepare blocking key", "blocking key generation"),
                   ("App Check", "App Check initialization"),
                   ("failed starting Functions runtime", "Functions runtime"),

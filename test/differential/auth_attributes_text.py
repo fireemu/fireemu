@@ -44,9 +44,58 @@ VALUES = {
     "Sorted": '{"a":1,"b":2}',
 }
 
+# Production keeps the text as it was sent (recorded 2026-12-17), and its size is that of the text. The reference stores a
+# name without quotes with them, and counts them. It is given the quoted spelling of the same size, to be compared with.
+QUOTED = {
+    "QuotedLimit": '{"x":"' + "a" * 990 + '"}',
+    "QuotedOver": '{"x":"' + "a" * 991 + '"}',
+    "QuotedRawLimit": '{"x":"' + "a" * 992 + '"}',
+    "RawDEL": '{"a":"\x7f"}',
+    "RawC1": '{"a":"\u0080"}',
+}
+assert all(len(text) == len(VALUES[name]) for name, text in QUOTED.items() if name.startswith("Quoted"))
+GENERAL, BLANK = "customAttributes must be a JSON object", "Not a JSON Object: null"
+# Gson's words, and the reference's: Gson names every refusal, and only ASCII blanks are blank.
+WORDS = {
+    "Broken": ("java.io.EOFException: End of input at line 1 column 2 path $.", GENERAL),
+    "IdeographicSpace": ('Not a JSON Object: "\u3000"', BLANK),
+    "NoBreakSpace": ('Not a JSON Object: "\u00a0"', BLANK),
+    "AllSpaces": (GENERAL, BLANK),  # with a control character, which C refuses in its own words
+    "VerticalTab": (GENERAL, BLANK),
+    "ZeroWidthSpace": ('Not a JSON Object: "\u200b"', GENERAL),
+    "PrefixedObject": (
+        "com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed "
+        "JSON at line 1 column 3 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        GENERAL),
+}
 
-def observe(client, case, uid):
-    text = VALUES[case["Value"]]
+
+def replaced(answer, old, new):
+    if isinstance(answer, str):
+        return answer.replace(old, new)
+    if isinstance(answer, (list, tuple)):
+        return type(answer)(replaced(item, old, new) for item in answer)
+    if isinstance(answer, dict):
+        return {key: replaced(item, old, new) for key, item in answer.items()}
+    return answer
+
+
+def as_production(value, answer):
+    """The reference's answer to `value`, in production's words and spelling."""
+    if value in QUOTED:
+        return replaced(answer, QUOTED[value], VALUES[value])
+    if value in WORDS:
+        gson, reference = WORDS[value]
+        return replaced(answer, reference, gson)
+    return answer
+
+
+def observe_reference(client, case, uid):
+    return observe(client, case, uid, QUOTED.get(case["Value"]))
+
+
+def observe(client, case, uid, spelling=None):
+    text = spelling or VALUES[case["Value"]]
     row = {"localId": uid}
     if case["Route"] == "Batch" and case["Value"] != "Missing":
         row["customAttributes"] = text
@@ -100,15 +149,13 @@ def main():
     first = len(rows)
     rows.extend(dict(Profile="Emulator", Route="Update", Value=value, Next="Read") for value in boundaries)
     with tempfile.TemporaryDirectory(prefix="auth-attribute-text-") as tmp:
-        rust = exercise(Path(tmp) / "rust", args.reference.resolve(), True, rows)
+        rust = exercise(Path(tmp) / "rust", args.reference.resolve(), True, rows, observe_reference)
+        rust = {i: as_production(rows[i]["Value"], answer) for i, answer in rust.items()}
         native = exercise(Path(tmp) / "native", args.native.resolve(), False, rows)
     diagnostics = [
         "java.io.EOFException: End of input at line 1 column 11 path $.a",
         "com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 8 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
     ]
-    for i in range(first, first + 2):
-        normalized = VALUES[rows[i]["Value"]].replace("{a:", '{"a":')
-        assert native[i][1:] == [(200, None, None), (200, [(f"attr-{i}", True, normalized)])]
     for i in range(first + 2, len(rows)):
         for result in (native, rust):
             status, _, error = result[i][1]

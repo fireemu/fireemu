@@ -595,8 +595,8 @@ PARSERS = {
         r"HTTP/1 framing: (\d+) inputs, (\d+) known, (\d+) unexplained",
         lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2))),
     "conformance_own_grammars": _regex_parser(
-        r"Own grammars: (\d+) inputs, (\d+) known, (\d+) bare words, (\d+) unexplained",
-        lambda m: int(m.group(1)), lambda m: int(m.group(4)), lambda m: int(m.group(2)) + int(m.group(3))),
+        r"Own grammars: (\d+) inputs, (\d+) known, (\d+) unexplained",
+        lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2))),
     "conformance_urls": parse_conformance_urls,
     "conformance_origin": parse_conformance_origin,
     "checks_with_known": parse_checks_with_known,

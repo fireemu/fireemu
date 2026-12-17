@@ -1157,6 +1157,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
   /* Whitespace and member order are the caller's. */
   CHECK(sa3_set_attributes(&e, "{ \"b\": 1,  \"a\" : [ 2 ] }") == 200U);
   CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{ \\\"b\\\": 1,  \\\"a\\\" : [ 2 ] }\""));
+  /* Production keeps Gson's lenient spelling as it was sent, and the token carries what it means (recorded 2026-12-17). */
+  CHECK(sa3_set_attributes(&e, "{'a':yes;b=>1.2.3,/*c*/\"n\":1x, l:[1,]}") == 200U);
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{'a':yes;b=>1.2.3,/*c*/\\\"n\\\":1x, l:[1,]}\""));
+  CHECK(sa3_sign_in(&e, "ca", "password123", NULL) == 200U);
+  jwt = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
+  CHECK(strstr(jwt.claims, "\"a\":\"yes\"") != NULL && strstr(jwt.claims, "\"b\":\"1.2.3\"") != NULL &&
+        strstr(jwt.claims, "\"n\":\"1x\"") != NULL && strstr(jwt.claims, "\"l\":[1,null]") != NULL);
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, "{'sub':1}"), "FORBIDDEN_CLAIM : sub"));
   /* Exactly 1000 bytes are stored; one more is refused. */
   char *text = (char *)femu_arena_alloc(&e.arena, 1100U);
   CHECK(text != NULL);
@@ -1211,15 +1219,15 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
       {"TRUE", "INVALID_CLAIMS : Not a JSON Object: true"},
       {"False", "INVALID_CLAIMS : Not a JSON Object: false"},
       {"nULL", "INVALID_CLAIMS : Not a JSON Object: null"},
-      {"{", "INVALID_CLAIMS : customAttributes must be a JSON object"},
-      {"{ ", "INVALID_CLAIMS : customAttributes must be a JSON object"},
-      {"{1a b", "INVALID_CLAIMS : customAttributes must be a JSON object"},
-      {"{a", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{", "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 2 path $."},
+      {"{ ", "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 3 path $."},
+      {"{1a b", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 6 path $.1a\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
+      {"{a", "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 3 path $.a"},
       {"{a:1", "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 5 path $.a"},
-      {"{a ", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{a ", "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 4 path $.a"},
       {"{a 1", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 5 path $.a\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
       {"{a \"b\"", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 5 path $.a\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
-      {"{\"a\":1,}", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{\"a\":1,}", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected name at line 1 column 9 path $.a\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
       {"{\"a\":\"\x01\"}", "INVALID_CLAIMS : customAttributes must be a JSON object"},
       {"{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 69 path $.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
   };
@@ -1506,23 +1514,22 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_reader_edges(void) {
   sac_env_t e;
   sat_open(&e, SAC_EXACT);
   CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts", "{\"localId\":\"ca\"}") == 200U);
-  static const char kGeneric[] = "INVALID_CLAIMS : customAttributes must be a JSON object";
-  /* Name bytes: letters, `_`, `$`, and digits after the first; their neighbours in ASCII are not. */
+  /* A name without quotes ends at a delimiter, and at nothing else. */
   static const struct {
-    const char *attributes, *path;
+    const char *attributes, *path, *reason; /* NULL: a missing colon */
   } kNames[] = {
-      {"{a b", "column 5 path $.a\\n"},     {"{z b", "column 5 path $.z\\n"},     {"{A b", "column 5 path $.A\\n"},
-      {"{Z b", "column 5 path $.Z\\n"},     {"{_ b", "column 5 path $._\\n"},     {"{$ b", "column 5 path $.$\\n"},
-      {"{a0 b", "column 6 path $.a0\\n"},   {"{a9 b", "column 6 path $.a9\\n"},   {"{a z", "column 5 path $.a\\n"},
-      {"{a Z", "column 5 path $.a\\n"},     {"{a A", "column 5 path $.a\\n"},     {"{a a", "column 5 path $.a\\n"},
-      {"{a b\nc", "line 1 column 5 path $.a\\n"}, {"{a\nb\n", "line 2 column 2 path $.a\\n"},
-      {"{` b", NULL}, {"{{ b", NULL}, {"{@ b", NULL}, {"{[ b", NULL}, {"{0 b", NULL}, {"{a/ b", "column 4 path $.a\\n"}, {"{a: b", NULL},
-      {"{a `", "column 5 path $.a\\n"}, {"{a {", "column 5 path $.a\\n"}, {"{a @", "column 5 path $.a\\n"}, {"{a [", "column 5 path $.a\\n"}, {"{a 0", "column 5 path $.a\\n"},
+      {"{a b", "column 5 path $.a\\n", NULL},     {"{z b", "column 5 path $.z\\n", NULL},     {"{A b", "column 5 path $.A\\n", NULL},
+      {"{Z b", "column 5 path $.Z\\n", NULL},     {"{_ b", "column 5 path $._\\n", NULL},     {"{$ b", "column 5 path $.$\\n", NULL},
+      {"{a0 b", "column 6 path $.a0\\n", NULL},   {"{a9 b", "column 6 path $.a9\\n", NULL},   {"{a z", "column 5 path $.a\\n", NULL},
+      {"{a Z", "column 5 path $.a\\n", NULL},     {"{a A", "column 5 path $.a\\n", NULL},     {"{a a", "column 5 path $.a\\n", NULL},
+      {"{a b\nc", "line 1 column 5 path $.a\\n", NULL}, {"{a\nb\n", "line 2 column 2 path $.a\\n", NULL},
+      {"{` b", "column 5 path $.`\\n", NULL}, {"{{ b", "column 2 path $.\\n", "Expected name"}, {"{@ b", "column 5 path $.@\\n", NULL},
+      {"{[ b", "column 2 path $.\\n", "Expected name"}, {"{0 b", "column 5 path $.0\\n", NULL}, {"{a/ b", "column 4 path $.a\\n", NULL}, {"{a: b", "column 6 path $.a\"", "End of input"},
+      {"{a `", "column 5 path $.a\\n", NULL}, {"{a {", "column 5 path $.a\\n", NULL}, {"{a @", "column 5 path $.a\\n", NULL}, {"{a [", "column 5 path $.a\\n", NULL}, {"{a 0", "column 5 path $.a\\n", NULL},
   };
   for (size_t i = 0U; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
     uint16_t st = sa3_set_attributes(&e, kNames[i].attributes);
-    bool ok = kNames[i].path != NULL ? sac_is(&e, st, 400U, kNames[i].path) && sac_has(&e, "MalformedJsonException: Expected ':' at line")
-                                     : sa2_refused_with(&e, st, kGeneric);
+    bool ok = sac_is(&e, st, 400U, kNames[i].path) && sac_has(&e, kNames[i].reason != NULL ? kNames[i].reason : "Expected ':'");
     if (!ok) fprintf(stderr, "name row %zu\n", i);
     CHECK(ok);
   }
