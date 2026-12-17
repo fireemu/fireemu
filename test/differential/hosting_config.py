@@ -109,8 +109,7 @@ PATTERNS = {
     "a**": ["a**", "^^^", "error: invalid regular expression"],
     "(abc)++": ["(abc)++", "^^^^^^^", "error: invalid regular expression"],
     "(?=a)": ["(?=a)", "^^^^^", "error: invalid regular expression"],
-    # The engine has the general categories but not the names of scripts, which RE2 knows.
-    "\\p{Greek}+": ["\\p{Greek}+", "^^^^^^^^^^", "error: invalid regular expression"],
+    "\\p{Greek}+": None,
     "[]a": ["[]a", "^", "error: unclosed character class"],
     "a\tb\n{bad}": ["a\\tb\\n{bad}", "error: repetition quantifier expects a valid decimal"],
     "\x1b[31m(": ["\\u{1b}[31m(", "error: unclosed character class"],

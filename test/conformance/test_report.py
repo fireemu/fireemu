@@ -1,10 +1,13 @@
 """Fail-closed evidence tests for scripts/conformance-report.py."""
 
+import ast
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -23,19 +26,27 @@ Search notes: 13 PICT rows, 0 differences
 Enterprise text identifiers: 12 PICT rows, 0 differences
 Stable reload: 6 PICT rows and 5 search results, 0 differences
 Reload supervisor: 12 checks, 0 differences
-TTL reload: 37 cases, 2 known differences, 0 unexpected
+TTL reload: 39 cases, 2 known differences, 0 unexpected
 """
-RTDB = "strict: 26 RTDB comparisons, 0 differences\nemulator: 28 RTDB comparisons, 0 differences\n"
+RTDB = "strict: 27 RTDB comparisons, 0 differences\nemulator: 29 RTDB comparisons, 0 differences\n"
 RE2 = """re2 partial: 16 rows, 0 failures
-re2 diagnostics: 41 compile errors, 3 pinned runtime differences, 0 failures
+re2 diagnostics: 42 compile errors, 3 pinned runtime differences, 0 failures
+re2 Unicode: 369236 probes, 7792 version differences, 24640 Go Cn differences, 0 failures
+re2 fold exclusions: Greek 0
+re2 fold exclusions: Greek+ 0
+re2 fold exclusions: Ll+ 107
+re2 fold exclusions: Lt+ 0
+re2 fold exclusions: Lu 55
+re2 fold exclusions: Lu+ 110
+re2 fold exclusions: SimpleFold 110
+re2 folds: 3140 patterns, 3491535291 probes, 0 failures
+re2 class pins: 172, 0 failures
 re2 classes: 281 single-character patterns compared on every scalar value, 0 differ
-re2: 3944 regexps (0 refused by both engines), 107792 pairs compared with RE2 (2 pinned differences, 0 non-UTF-8 texts skipped), 125832 lines compared with the reference; 0 failures
+re2: 3944 regexps (400 refused by both engines), 107856 pairs compared with RE2 (96 pinned differences, 8 non-UTF-8 texts skipped), 125832 lines compared with the reference; 0 failures
 """
 
 
-DIFF = """Pipeline doubles: 10 cases, 0 differences, seed 1
-50 checks, 0 failures
-[diff-oracle] Verified 10 all-pairs Protobuf decode (0 divergences).
+DIFF = """[diff-oracle] Verified 10 all-pairs Protobuf decode (0 divergences).
 [diff-oracle] Verified 10 malformed/overwritten Proto3 wire (0 divergences).
 [diff-oracle] Verified 10 UTF-8, UTF-16 (0 divergences).
 [diff-oracle] Verified 10 stateful CoW B+Tree mutations (0 divergences).
@@ -63,10 +74,123 @@ RTDB counted expressions: 5 table rows and 5 seeded cases matched
 """
 
 
+def printed_summaries(source, **fields):
+    """Render print templates without importing drivers or evaluating their expressions."""
+    tree = ast.parse(Path(__file__).parent.joinpath(source + ".py").read_text())
+    lines = []
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "print" or not call.args:
+            continue
+        template = call.args[0]
+        if isinstance(template, ast.Constant) and isinstance(template.value, str):
+            lines.append(template.value)
+        if not isinstance(template, ast.JoinedStr):
+            continue
+        parts = []
+        for part in template.values:
+            if isinstance(part, ast.Constant):
+                parts.append(part.value)
+            else:
+                key = ast.unparse(part.value)
+                parts.append(fields.get(key, "{}" if key.startswith("dict(") else "1"))
+        if len(call.args) > 1 and isinstance(call.args[1], ast.Call) and ast.unparse(call.args[1].func) == "dict":
+            parts.append(" {}")
+        lines.append("".join(parts))
+    return "\n".join(lines)
+
+
+def oracle_summary(module, marker):
+    source = (script.parents[1] / "tools/diff-oracle/src" / (module + ".rs")).read_text()
+    template = next(line.split('"')[1] for line in source.splitlines() if marker in line and '"' in line)
+    return re.sub(r"\{[^}]*\}", "1", template)
+
+
+def manifest_samples():
+    sources = {
+        "checks_with_known": "compare_disposition",
+        "cases_differences": "compare_seeded",
+        "scenarios_failures": "grpc_interop",
+        "conformance_cel_programs": "compare_cel_programs",
+        "conformance_crypto": "compare_crypto",
+        "conformance_google_json": "compare_google_json",
+        "conformance_grpc_diag": "grpc_diag",
+        "conformance_h2frames": "h2_frames",
+        "conformance_h2spec": "check_h2spec",
+        "conformance_hpack": "compare_hpack",
+        "conformance_http1_framing": "http1_framing",
+        "conformance_json": "compare_json",
+        "conformance_json_esf": "compare_json_esf",
+        "conformance_jwt": "compare_jwt",
+        "conformance_misc": "compare_misc",
+        "conformance_oracle_deps": "check_oracle_deps",
+        "conformance_oracle_sources": "check_oracle_sources",
+        "conformance_origin": "compare_origin",
+        "conformance_own_grammars": "compare_own_grammars",
+        "conformance_proto_diag": "proto_diag",
+        "conformance_proto_priority": "proto_grpc_conformance",
+        "conformance_toml": "compare_toml",
+        "conformance_toml_spec": "compare_toml_spec",
+        "conformance_tz": "compare_tz",
+        "conformance_urls": "compare_urls",
+        "conformance_utf8": "compare_utf8",
+        "conformance_ws": "compare_ws",
+        "conformance_ws_autobahn": "check_ws_autobahn",
+        "diff_google_json": "../differential/google_json",
+        "diff_pipeline_double": "../differential/pipeline_double",
+        "diff_test_firestore_pipeline": "../differential/firestore_standard_pipeline",
+        "diff_test_firestore_rest_h2c": "../differential/firestore_rest_h2c",
+        "storage_xml_mpu_sdk": "../sdk/storage_xml_mpu",
+    }
+    samples = {name: printed_summaries(source) for name, source in sources.items()}
+    samples.update({
+        "conformance_data": printed_summaries("check_data_sources") + "\n" + printed_summaries("../../scripts/gen-content-types"),
+        "conformance_sdk": printed_summaries("sdk_interop", **{"len(native)": "17", "fixture_checks": "11"}),
+        "conformance_toml_library": printed_summaries("compare_toml_library"),
+        "conformance_re2": RE2,
+        "conformance_re2_exhaustive": RE2.replace("3944 regexps", "107956 regexps"),
+        "diff_reload_supervisor": RELOAD,
+        "diff_rtdb_0800": RTDB,
+        "diff_test": DIFF,
+        "diff_btree_fuzz": oracle_summary("main", "stateful CoW B+Tree mutations"),
+        "diff_order_fuzz": oracle_summary("order_fuzz", "order-fuzz seed {seed}:"),
+        "diff_cel_fuzz": oracle_summary("cel_fuzz", "total evaluations (hist:"),
+        "diff_proto_conformance": oracle_summary("proto_conformance", "proto-conformance seed="),
+        "diff_pipeline_refusals": pipeline_log(),
+        "diff_test_public_rest": public_rest_log(report.expected_public_rest_scripts()),
+    })
+    return samples
+
+
+def pipeline_log():
+    values = ("0.007814407348632812", "-0.007814407348632812", "1000000.0004882812", "-1000000.0004882812",
+              "1000000000000000.2", "5e-324", "5.960464477539063e-08", "10000000.0", "2.0", "-0.0")
+    return "".join(f"{profile} {value} match\n" for profile in ("emulator", "strict") for value in values)
+
+
+def public_rest_log(ids):
+    log = "Functions dotenv: 36 CLI matches, 1 known Rust differences\n"
+    log += "".join(f"[public-rest] ok {name}\n" for name in ids)
+    return log
+
+
 class ParserTests(unittest.TestCase):
+    def test_manifest_summaries(self):
+        samples = manifest_samples()
+        for entry in json.loads(report.DEFAULT_MANIFEST.read_text())["targets"]:
+            name = entry["parser"]
+            with self.subTest(target=entry["target"], parser=name):
+                parse = report.PARSERS[name]
+                inputs, differences, _, detail = parse(samples[name])
+                self.assertIsNotNone(inputs, detail)
+                self.assertGreater(inputs, 0)
+                self.assertIsNotNone(differences)
+                inputs, differences, _, detail = parse("unparsable")
+                self.assertIsNone(inputs)
+                self.assertEqual(report.evaluate_target_result(0, inputs, differences, detail)[0], "fail")
+
     def test_reload(self):
         parse = report.parse_diff_reload_supervisor
-        self.assertEqual(parse(RELOAD)[:3], (88, 0, 5))
+        self.assertEqual(parse(RELOAD)[:3], (90, 0, 5))
         for line in RELOAD.splitlines(True):
             with self.subTest(line=line):
                 self.assertIsNone(parse(RELOAD.replace(line, ""))[0])
@@ -74,7 +198,7 @@ class ParserTests(unittest.TestCase):
                 wrong = line.replace("0 ", "1 ").replace("passed", "failed")
                 self.assertIsNone(parse(RELOAD + wrong)[0])
                 self.assertIsNone(parse(RELOAD.replace(line, wrong))[0])
-        for count in ("3 known", "13 PICT", "12 PICT", "6 PICT", "5 search", "12 checks", "37 cases", "2 known"):
+        for count in ("3 known", "13 PICT", "12 PICT", "6 PICT", "5 search", "12 checks", "39 cases", "2 known"):
             self.assertIsNone(parse(RELOAD.replace(count, "99"))[0])
 
     def test_optimized_rtdb_comparison(self):
@@ -106,7 +230,14 @@ class Connection:
     def __init__(self, address, **kwargs):
         self.profile = address
     def request(self, method, path, body, headers):
-        if method == "PUT" and body == '{"old":1}':
+        self.data = b""
+        if method == "POST" and body == '{"sentinel":42}':
+            self.status = 200
+            self.data = b'{"name":"01234567890123456789"}'
+        elif method == "GET" and path.startswith(driver.ROWS.split(".json")[0]):
+            self.status = 200
+            self.data = b'{"sentinel":42}' if "01234567890123456789" in path else b'{"child":{"sentinel":42}}'
+        elif method == "PUT" and body == '{"old":1}':
             print(self.profile)
             self.status = 200
         elif method == "PUT" and path.startswith("/.json"):
@@ -116,7 +247,7 @@ class Connection:
     def getresponse(self):
         return self
     def read(self):
-        return b""
+        return self.data
     def close(self):
         pass
 http.client.HTTPConnection = Connection
@@ -148,11 +279,11 @@ sys.exit("daemon shutdown failed")
                                   cwd=script.parents[1], env=dict(os.environ, PYTHONOPTIMIZE="1"),
                                   capture_output=True, text=True, timeout=15)
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("AssertionError: daemon shutdown failed", proc.stderr)
+            self.assertIn("AssertionError: Daemon exited with status 1\ndaemon shutdown failed", proc.stderr)
 
     def test_linux_stage(self):
-        for fault in ("directory", "untracked", "git", "tar", "missing", "valid"):
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+        def stage_result(fault):
+            with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "scripts").mkdir()
                 stage = root / "scripts/verify-linux-gcc.sh"
@@ -187,8 +318,14 @@ sys.exit("daemon shutdown failed")
                 tmp.mkdir()
                 proc = subprocess.run(["sh", stage], cwd=root, capture_output=True,
                                       env=dict(os.environ, PATH=str(tools) + ":" + os.environ["PATH"], TMPDIR=str(tmp)))
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertEqual((root / "reached").exists(), fault == "valid", proc.stderr)
+                return fault, proc, (root / "reached").exists()
+
+        faults = ("directory", "untracked", "git", "tar", "missing", "valid")
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            for fault, proc, reached in workers.map(stage_result, faults):
+                with self.subTest(fault=fault):
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(reached, fault == "valid", proc.stderr)
 
     def test_optimized_reload_comparison(self):
         driver = script.parents[1] / "test/differential"
@@ -228,25 +365,33 @@ for probe in (reload.check_ttl_reload,
 
     def test_rtdb(self):
         parse = report.parse_diff_rtdb_0800
-        self.assertEqual(parse(RTDB)[:2], (54, 0))
-        self.assertIsNone(parse(RTDB.replace("26", "1").replace("28", "1"))[0])
+        self.assertEqual(parse(RTDB)[:2], (56, 0))
+        self.assertIsNone(parse(RTDB.replace("27", "1").replace("29", "1"))[0])
         self.assertIsNone(parse(RTDB + RTDB)[0])
 
     def test_re2(self):
         parse = report.parse_conformance_re2
-        self.assertEqual(parse(RE2)[1:3], (0, 5))
+        self.assertEqual(parse(RE2)[:3], (3492138215, 0, 32703))
         self.assertIsNone(parse(RE2.replace("3 pinned runtime", "1 pinned runtime"))[0])
         self.assertIsNone(parse(RE2 + RE2)[0])
         for line in RE2.splitlines(keepends=True):
             self.assertIsNone(parse(RE2.replace(line, ""))[0])
             self.assertIsNone(parse(RE2 + line)[0])
-        self.assertNotEqual(parse(RE2.replace("0 failures", "1 failures", 1))[1], 0)
+            if line.startswith(("re2 Unicode:", "re2 class pins:", "re2 fold exclusions:", "re2 folds:")):
+                for match in re.finditer(r"\b[0-9]+", line):
+                    changed = line[:match.start()] + str(int(match.group()) + 1) + line[match.end():]
+                    with self.subTest(changed=changed):
+                        self.assertIsNone(parse(RE2.replace(line, changed))[0])
+        for line in RE2.splitlines():
+            if line.startswith(("re2 partial:", "re2 folds:")):
+                inconsistent = RE2.replace(line, line.replace("0 failures", "1 failures"))
+                self.assertIsNone(parse(inconsistent)[1])
+                consistent = inconsistent.replace("; 0 failures", "; 1 failures")
+                self.assertEqual(parse(consistent)[1], 1)
 
     def test_pipeline_inventory(self):
         parse = report.parse_diff_pipeline_refusals
-        values = ("0.007814407348632812", "-0.007814407348632812", "1000000.0004882812", "-1000000.0004882812",
-                  "1000000000000000.2", "5e-324", "5.960464477539063e-08", "10000000.0", "2.0", "-0.0")
-        log = "".join(f"{profile} {value} match\n" for profile in ("emulator", "strict") for value in values)
+        log = pipeline_log()
         self.assertEqual(parse(log)[:2], (20, 0))
         self.assertIsNone(parse(log.replace("strict -0.0 match", "strict 2.0 match"))[0])
 
@@ -255,8 +400,7 @@ for probe in (reload.check_ttl_reload,
         self.assertEqual(len(ids), len(set(ids)))
         self.assertIn("hosting.py", ids)
         self.assertIn("hosting-functions-sdk", ids)
-        log = "Functions dotenv: 36 CLI matches, 1 known Rust differences\n"
-        log += "".join(f"[public-rest] ok {name}\n" for name in ids)
+        log = public_rest_log(ids)
         parse = report.parse_diff_test_public_rest
         self.assertEqual(parse(log)[:3], (len(ids), 0, 1))
         self.assertIsNone(parse(log.replace("[public-rest] ok hosting-functions-sdk\n", ""))[0])
@@ -472,6 +616,16 @@ class CacheTests(unittest.TestCase):
     def test_worktree_bytes(self):
         self.seed()
         self.source.write_text("int c;")
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_worktree_link_bytes(self):
+        external = self.root / "external"
+        external.mkdir()
+        linked = external / "input"
+        linked.write_text("before")
+        self.source.with_suffix(".link").symlink_to(external)
+        self.seed()
+        linked.write_text("after")
         self.assertEqual(self.invoke("--from-logs"), 1)
 
     def test_new_source(self):

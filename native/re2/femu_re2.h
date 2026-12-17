@@ -84,8 +84,9 @@ typedef struct {
   uint64_t ascii_bits[4]; /* Precomputed 256-bit table for fast O(1) ASCII byte lookup */
   bool negated;
   bool case_insensitive;
-  uint16_t named_pos_mask; /* Bitmask of positive `NamedClass` predicates (`cp >= 128`) */
-  uint16_t named_neg_mask; /* Bitmask of negated `NamedClass` / POSIX / Perl complements (`cp >= 128`) */
+  uint64_t properties[2][4]; /* Separate sets of positive and complemented Unicode groups. */
+  bool has_properties;
+  bool ascii_complement;
   uint16_t range_count;
   /* Under `(?i)` the POSIX classes and `\w` / `\W` read U+017F as `s` and U+212A as `k` (reference
    * `AsciiClass::contains_folded`); whether those items hold each of the two, and whether a negated item that does not
@@ -138,6 +139,7 @@ typedef struct {
 
 static inline bool femu_re2_bitset256_test(_array const uint64_t *words, uint8_t b)
   _requires(words._length == 4)
+  _ensures(return == (((words[b / 64] >> (b % 64)) & 1) != 0))
 {
   uint32_t idx = (uint32_t)b / 64U;
   uint32_t bit = (uint32_t)b % 64U;
@@ -146,6 +148,8 @@ static inline bool femu_re2_bitset256_test(_array const uint64_t *words, uint8_t
 
 static inline void femu_re2_bitset256_set(_array uint64_t *words, uint8_t b)
   _requires(words._length == 4)
+  _ensures(words[b / 64] == (_old(words[b / 64]) | (1ULL << (b % 64))))
+  _ensures(_forall(uint32_t i, (i < 4 && i != b / 64) ==> words[i] == _old(words[i])))
 {
   uint32_t idx = (uint32_t)b / 64U;
   uint32_t bit = (uint32_t)b % 64U;
@@ -179,7 +183,8 @@ static inline bool femu_re2_can_emit_states(uint32_t cur_states, uint32_t add_st
 }
 
 void femu_re2_bitset256_invert(_array uint64_t *words)
-  _requires(words._length == 4);
+  _requires(words._length == 4)
+  _ensures(_forall(uint32_t i, i < 4 ==> words[i] == ~_old(words[i])));
 
 /* --- Public Linear-Time Ken Thompson / PikeVM Sparse-Set Regex API --- */
 

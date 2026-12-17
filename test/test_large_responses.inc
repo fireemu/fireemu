@@ -595,8 +595,16 @@ static FEMU_TEST_NOINLINE void test_large_responses_websocket_bound(void) {
     CHECK(body);
     memset(body, 'z', LR_FRAME);
     const size_t bound = FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES;
+    /* Fixed buffers: the system would widen them under load and take bytes while the test counts. */
+    int buffer = 65536;
+    CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof(buffer)) && !setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer)));
     while (bound - (c->wlen - c->wpos) > 2U * LR_FRAME)
       CHECK(femu_product_ws_send(&srv, conn, FEMU_WS_OP_TEXT, femu_slice_from_bytes(body, LR_FRAME - LR_HEADER)));
+    for (size_t quiet = 0U, held = 0U; quiet < 50U; ++quiet) {
+      (void)femu_server_step(&srv, 1);
+      if (c->wlen - c->wpos != held) quiet = 0U;
+      held = c->wlen - c->wpos;
+    }
     /* The socket is full, so what is queued from here on stays. */
     while (c->wlen - c->wpos < bound) {
       size_t left = bound - (c->wlen - c->wpos), part = left > 70000U ? 65536U : left > 200U ? left - 100U - 4U : left - 2U;

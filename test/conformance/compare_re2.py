@@ -15,11 +15,14 @@ the reference's except for pinned Rust partial-match bugs. Each digest covers in
 usage: compare_re2.py [--exhaustive N|all]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import bz2
 import csv
+from functools import lru_cache
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -174,8 +177,195 @@ CLASS_PATTERNS = (
 )
 
 
+FOLD_REGRESSIONS = r"""(?i)[^s]
+(?i)𐐀
+(?i)𐐨
+(?i)𞤀
+(?i)𞤢
+(?i)ÿ
+(?i)Ÿ
+(?i)ƀ
+(?i)Ƀ
+(?i)[[:^upper:]s]
+(?i)[^[:^upper:]s]
+(?i)[\W\D]
+(?i)[[:^ascii:]]
+(?i)[^K]
+(?i)[^k]
+(?i)s
+(?i)k
+(?i)[^μ]
+(?i)[^a-z]
+(?i)[^A-Z]
+(?i)[s-t]
+(?i)[^ǅ]
+(?i)[^ß]
+(?i)[^ẞ]
+(?i)[^Σ]
+(?i)[^θ]
+(?i)[^\p{Lu}]
+(?i)\P{^Lu}
+(?i)[^\P{Lu}]
+(?i)[\P{^Lu}]
+(?i)[^\p{Greek}]
+(?i)\p{Ll}
+(?i)\P{Ll}
+(?i)[^\w]
+(?i)\W
+(?i)[^[:alpha:]]
+(?i)[^[:^upper:]]
+[^\P{Lu}]
+\P{^Greek}
+(?i)[^ı]
+(?i)[^İ]
+(?i)[^ﬀ]
+(?i)[^ᲀ]""".splitlines()
+
+
+def fold_patterns(orbits):
+    patterns = set(FOLD_REGRESSIONS)
+    for orbit in orbits:
+        for cp in orbit:
+            literal = chr(cp)
+            patterns.add("(?i)" + literal)
+            for item in (literal, literal + "-" + chr(cp + 1), chr(cp - 1) + "-" + literal):
+                for prefix in ("", "^"):
+                    for extra in ("", r"\p{Lu}", r"\p{Ll}", r"\p{Lt}", r"\p{Greek}", r"\w", "[:upper:]"):
+                        patterns.add(f"(?i)[{prefix}{item}{extra}]")
+    return sorted(patterns)
+
+
+def scalar_mask(spans):
+    mask = bytearray(0x110000)
+    for lo, hi in spans:
+        mask[lo:hi + 1] = b"\1" * (hi - lo + 1)
+    return int.from_bytes(mask, "little")
+
+
+def matched_mask(line):
+    return scalar_mask(tuple(int(end, 16) for end in span.split("-")) for span in line.split())
+
+
+def fold_exclusions(data):
+    with open(os.path.join(os.path.dirname(BASELINE), "re2_unicode.json")) as f:
+        groups = json.load(f)
+    deltas = {"SimpleFold": data["fold_delta"]}
+    surrogates = scalar_mask([(0xd800, 0xdfff)])
+
+    @lru_cache(None)
+    def combined(keys):
+        mask = surrogates
+        for key in keys:
+            if key not in deltas:
+                deltas[key] = groups[key]["version_delta"]
+            mask |= scalar_mask(deltas[key])
+        return mask, 0x110000 - bin(mask).count("1")
+
+    def exclusions(pattern):
+        # The generated patterns use only a leading flag and braced properties.
+        folded = pattern.startswith("(?i)")
+        keys = ["SimpleFold"] if folded else []
+        for name in re.findall(r"\\[pP]\{\^?(\w+)\}", pattern):
+            keys.append(name + ("+" if folded else ""))
+        return combined(tuple(keys))
+
+    return exclusions, deltas
+
+
+def compare_folds():
+    here = os.path.dirname(BASELINE)
+    with open(os.path.join(here, "re2_fold.json")) as f:
+        data = json.load(f)
+    patterns = fold_patterns(data["orbits"])
+    exclusions, deltas = fold_exclusions(data)
+    probes = sum(exclusions(pattern)[1] for pattern in patterns)
+    for key, spans in sorted(deltas.items()):
+        count = sum(hi - lo + 1 for lo, hi in spans)
+        print(f"re2 fold exclusions: {key} {count}")
+    failures = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        go = os.path.join(tmp, "fold")
+        subprocess.run(["go", "build", "-o", go, os.path.join(here, "re2_fold.go")], check=True)
+
+        def compare(batch):
+            native = run([DRIVER], [f"C {p.encode().hex()}\n" for p in batch])
+            oracle = run([go], [p + "\n" for p in batch])
+            for pattern, got, want in checked_rows(batch, native, oracle):
+                if got != want:
+                    diff = (matched_mask(got) ^ matched_mask(want)) & ~exclusions(pattern)[0]
+                    if diff:
+                        yield pattern, ((diff & -diff).bit_length() - 1) // 8
+
+        batches = [patterns[i:i + 32] for i in range(0, len(patterns), 32)]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for errors in pool.map(lambda batch: list(compare(batch)), batches):
+                for pattern, cp in errors:
+                    failures += 1
+                    if failures <= 10:
+                        print(f"FAIL {pattern} U+{cp:04X}")
+    print(f"re2 folds: {len(patterns)} patterns, {probes} probes, {failures} failures")
+    return failures
+
+
+def compare_unicode():
+    here = os.path.dirname(BASELINE)
+    with open(os.path.join(here, "re2_unicode.json")) as f:
+        groups = json.load(f)
+    with open(os.path.join(ROOT, "verification/pict/re2_unicode.tsv")) as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    if len({tuple(row.values()) for row in rows}) != 12:
+        raise ValueError("incomplete Unicode class matrix")
+    probes = []
+    requests = []
+    for key, group in groups.items():
+        name = key.rstrip("+")
+        folded = key.endswith("+")
+        points = {0x378, 0x10ffff, *(plane << 16 for plane in range(17))}
+        for spans in group.values():
+            for lo, hi in spans:
+                points.update((lo - 1, lo, hi, hi + 1))
+        points = sorted(cp for cp in points if 0 <= cp <= 0x10ffff and not 0xd800 <= cp <= 0xdfff)
+        delta = {cp for lo, hi in group["version_delta"] for cp in range(lo, hi + 1)}
+        cn = {cp for lo, hi in group.get("go_cn", []) for cp in range(lo, hi + 1)}
+        for row in rows:
+            if folded != (row["Fold"] == "folded"):
+                continue
+            escape = {"positive": r"\p", "negative": r"\P", "caret": r"\p"}[row["Escape"]]
+            prop = escape + "{" + ("^" if row["Escape"] == "caret" else "") + name + "}"
+            for item in [prop] + ([escape + name] if len(name) == 1 and row["Escape"] != "caret" else []):
+                pattern = ("(?i)" if folded else "") + (f"[{item}]" if row["Bracket"] == "bracket" else item)
+                requests.append(pattern + " " + " ".join(format(cp, "x") for cp in points) + "\n")
+                probes.append((pattern, points, delta, cn))
+    oracle = run(["go", "run", os.path.join(here, "re2_unicode.go")], requests)
+    if len(oracle) != len(probes):
+        raise ValueError("missing Go regexp results")
+    total = versions = unassigned = failures = 0
+    for start in range(0, len(probes), 100):
+        lines = []
+        for pattern, points, _, _ in probes[start:start + 100]:
+            lines.append("P " + pattern.encode().hex() + "\n")
+            lines.extend("T " + chr(cp).encode().hex() + "\n" for cp in points)
+        native = iter(run([DRIVER], lines))
+        for (pattern, points, delta, cn), bits in zip(probes[start:start + 100], oracle[start:start + 100]):
+            if next(native) != "compile ok" or len(bits) != len(points):
+                raise ValueError(pattern)
+            for cp, bit in zip(points, bits):
+                total += 1
+                versions += cp in delta
+                unassigned += cp in cn
+                expected = int(bit) ^ (cp in delta) ^ (cp in cn)
+                if not next(native).startswith(f"full={expected} "):
+                    failures += 1
+                    if failures <= 10:
+                        print(f"FAIL {pattern} U+{cp:04X} expected {expected}")
+        if next(native, None) is not None:
+            raise ValueError("extra native results")
+    print(f"re2 Unicode: {total} probes, {versions} version differences, {unassigned} Go Cn differences, {failures} failures")
+    return failures
+
+
 def compare_classes():
-    """The number of patterns whose match sets differ from the reference's, after printing them."""
+    """Check full scalar range lists against the reference and reject changed or stale exceptions."""
     with tempfile.TemporaryDirectory(prefix="re2-classes-") as tmp:
         path = os.path.join(tmp, "classes.txt")
         with open(path, "w", encoding="utf-8") as f:
@@ -184,32 +374,29 @@ def compare_classes():
         ref = json.loads(subprocess.run([ORACLE, "regex-classes", path], capture_output=True, text=True,
                                         check=True).stdout)["value"]
 
-    def expand(text):
-        if text == "compile error":
-            return None
-        out = set()
-        for r in text.split():
-            a, b = (int(x, 16) for x in r.split("-"))
-            out.update(range(a, b + 1))
-        return out
+    with open(BASELINE, encoding="utf-8") as f:
+        baseline = json.load(f)
+    pinned = baseline["unicode_differences"]
+    if not baseline["why"][pinned["why"]].strip():
+        raise ValueError("missing Unicode difference rationale")
+    folds = baseline["fold_differences"]
+    if not baseline["why"][folds["why"]].strip() or folds["patterns"].keys() & pinned["patterns"].keys():
+        raise ValueError("missing rationale or duplicate fold difference")
+    expected = {**pinned["patterns"], **folds["patterns"]}
+    actual = {pattern: hashlib.sha256((got + "\n" + want).encode()).hexdigest()
+              for pattern, got, want in checked_rows(CLASS_PATTERNS, native, ref) if got != want}
     bad = 0
-    for pattern, got, want in checked_rows(CLASS_PATTERNS, native, ref):
-        if got == want:
-            continue
-        bad += 1
-        a, b = expand(got), expand(want)
-        if a is None or b is None:
-            print(f"FAIL classes {pattern}: server {got[:30]} / reference {want[:30]}")
-            continue
-        print(f"FAIL classes {pattern}: {len(a - b)} code points only the server matches "
-              f"({', '.join(f'U+{c:04X}' for c in sorted(a - b)[:4])}), {len(b - a)} only the reference "
-              f"({', '.join(f'U+{c:04X}' for c in sorted(b - a)[:4])})")
+    for pattern in sorted(actual.keys() | expected.keys()):
+        if actual.get(pattern) != expected.get(pattern):
+            print(f"NEW/STALE/CHANGED Unicode difference {pattern!r}")
+            bad += 1
+    print(f"re2 class pins: {len(actual)}, {bad} failures")
     return bad
 
 
 def compare_diagnostics():
     patterns = [
-        "[", "[z-a]", r"[a-\d]", r"[\b]", "[[:nope:]]", r"\p{Nope}", r"\p{漢}", r"\p{", r"\p",
+        "[", "[z-a]", r"[a-\d]", r"[\b]", "[[:nope:]]", r"\p{Nope}", r"\p{^Unknown}", r"\p{漢}", r"\p{", r"\p",
         "\\", r"\x", r"\x{", r"\x{}", r"\x{d800}", r"\q", "\\\x00", r"\1", "(?", "(?i", "(?X)", "(",
         ")", "(?=a)", "*", "+", "?", "a{1", "a{1,0}", "a{1001}", "a{18446744073709551616}",
         "a{18446744073709551609}", "a{18446744073709551615}", "a{1,18446744073709551615}", "a{1,18446744073709551616}",
@@ -348,6 +535,11 @@ def main():
 
     with open(EXHAUSTIVE_BASELINE if args.exhaustive < 0 else BASELINE, encoding="utf-8") as f:
         base = json.load(f)
+    if args.exhaustive < 0:
+        with open(BASELINE, encoding="utf-8") as f:
+            common = json.load(f)
+        for group in ("why", "reference_differences"):
+            base[group].update(common[group])
     observed = {"reference_differences": {}, "re2_differences": {}}
 
     def record(group, pattern, text, got, want):
@@ -367,7 +559,9 @@ def main():
         for (pattern, case), got, want in checked_rows(index, native, ref):
             pat_str = pattern.decode("utf-8", "replace")
             if got != want:
-                if case is not None and got.split(" ", 1)[0] == want.split(" ", 1)[0]:
+                if pat_str in base["reference_differences"]:
+                    record("reference_differences", pat_str, b"" if case is None else case[0], got, want)
+                elif case is not None and got.split(" ", 1)[0] == want.split(" ", 1)[0]:
                     record("reference_differences", pat_str, case[0], got, want)
                 else:
                     failures += 1
@@ -430,6 +624,8 @@ def main():
                 print(f"NEW/STALE/CHANGED {group} {pattern!r}: {count} rows")
             pinned_total += count
         print(f"{group}: {len(results)} patterns, {sum(v[0] for v in results.values())} rows")
+    failures += compare_unicode()
+    failures += compare_folds()
     failures += check_partial()
     failures += compare_diagnostics()
     class_failures = compare_classes()
