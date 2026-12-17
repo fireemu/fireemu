@@ -99,3 +99,39 @@ static void fs_esc_query(femu_services_t *svc, femu_arena_t *arena, femu_i128_t 
 }
 
 static FEMU_TEST_NOINLINE void test_fs_field_path_escapes_query(void) { fs_esc_run(fs_esc_query); }
+
+/* findNearest's distanceResultField never meets the field path checks on its own: three quoted segments of escaped
+ * backticks decode to 1000, 1000 and 600 bytes, so the path is 2602 bytes long, beyond the 1500-byte limit. Production
+ * refuses it; the emulator must not write the distance under a key spelled with the raw escapes. */
+static void fs_esc_long_distance_field(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, bool strict) {
+  (void)strict;
+  static const char vector[] =
+      "{\"fields\":{\"emb\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},"
+      "\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}}}}";
+  femu_slice_t body;
+  CHECK(fsc_req(svc, arena, now, "PATCH", FSC_DOCS "/esc/vec", "", "owner", vector, &body) == 200U);
+  static const size_t counts[] = {1000U, 1000U, 600U};
+  size_t cap = 16384U;
+  char *query = malloc(cap);
+  CHECK(query != NULL);
+  int len = snprintf(query, cap,
+                     "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"esc\"}],\"findNearest\":{\"vectorField\":"
+                     "{\"fieldPath\":\"emb\"},\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":"
+                     "\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},"
+                     "\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":2,\"distanceResultField\":\"");
+  for (size_t s = 0U; s < 3U; s++) {
+    if (s) query[len++] = '.';
+    query[len++] = '`';
+    for (size_t k = 0U; k < counts[s]; k++) {
+      memcpy(query + len, "\\\\`", 3U); /* a JSON-escaped backslash, then the backtick it escapes */
+      len += 3;
+    }
+    query[len++] = '`';
+  }
+  (void)snprintf(query + len, cap - (size_t)len, "\"}}}");
+  CHECK(fsc_req(svc, arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", query, &body) == 400U);
+  CHECK(fsc_has(body, "INVALID_ARGUMENT"));
+  free(query);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_field_path_escapes_long(void) { fs_esc_run(fs_esc_long_distance_field); }

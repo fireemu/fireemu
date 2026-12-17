@@ -2358,30 +2358,41 @@ static bool plain_json_to_fs_value(const femu_json_val_t *jv,
 /* A valid segment costs at least one byte plus its separator. Pipeline aliases can be deeper than stored documents. */
 enum { FS_PIPELINE_PATH_PARTS = (FEMU_MAX_FIELD_PATH_BYTES + 1U) / 2U };
 
-/* Room for the decoded segments of a field path. A path that passed the checks decodes to at most 1500 bytes, and a
- * quoted segment holds at most twice its decoded bytes, so each of its escaped segments fits in what is left. */
+/* Longest string (UTF-8 bytes) or bytes value, and the largest document (reference `limits.rs`). */
+#define FEMU_FS_MAX_VALUE_BYTES 1048487U
+#define FEMU_FS_MAX_DOCUMENT_BYTES 1048576U
+/* Longest field path, in the bytes of its segments joined by dots (reference `field_path.rs`). */
+#define FEMU_FS_MAX_PATH_BYTES 1500U
+
+/* Room for the decoded segments of a field path. A path that decodes to at most 1500 bytes (`femu_fs_fp_fits`) has
+ * no quoted segment holding more than twice its decoded bytes, so each of its escaped segments fits in what is left. */
 #define FS_PATH_SCRATCH 3072U
 
-/* The segment at `*position` with its escapes decoded, and `*position` moved to the next one. A segment with escapes
- * is decoded into `scratch` when its raw bytes fit in `cap`; otherwise (no room, or a path that never passed the
- * checks) the raw bytes stand for it. */
-static femu_slice_t fs_next_field_segment(femu_slice_t fp, size_t *position, uint8_t *scratch, size_t cap) {
+/* The segment at `*position` with its escapes decoded into `*out`, and `*position` moved to the next one; `*raw` (when
+ * not NULL) is its content as written. A segment with escapes is decoded into `scratch`; false when its raw bytes do
+ * not fit in `cap`, so a caller never takes the raw spelling for the decoded name. */
+static bool fs_next_field_segment(femu_slice_t fp, size_t *position, uint8_t *scratch, size_t cap, femu_slice_t *out,
+                                  femu_slice_t *raw) {
   size_t lo, hi, next;
   bool quoted = femu_fs_fp_segment(fp.ptr, fp.len, *position, &lo, &hi, &next);
   *position = next;
-  size_t raw = hi - lo;
-  if (quoted && scratch != NULL && raw <= cap && memchr(fp.ptr + lo, '\\', raw) != NULL) {
-    return femu_slice_from_bytes(scratch, femu_fs_fp_unescape(fp.ptr, lo, hi, scratch));
-  }
-  return femu_slice_from_bytes(fp.ptr + lo, raw);
+  size_t raw_len = hi - lo;
+  if (raw != NULL) *raw = femu_slice_from_bytes(fp.ptr + lo, raw_len);
+  *out = femu_slice_from_bytes(fp.ptr + lo, raw_len);
+  if (!quoted || raw_len == 0U || memchr(fp.ptr + lo, '\\', raw_len) == NULL) return true;
+  if (scratch == NULL || raw_len > cap) return false;
+  *out = femu_slice_from_bytes(scratch, femu_fs_fp_unescape(fp.ptr, lo, hi, scratch));
+  return true;
 }
 
-/* Splits `fp` into at most `capacity` segments, decoding the escaped ones into `scratch` (`cap` bytes, or NULL). */
+/* Splits `fp` into at most `capacity` segments, decoding the escaped ones into `scratch` (`cap` bytes, or NULL).
+ * Zero when a segment cannot be decoded. */
 static size_t fs_split_segments(femu_slice_t fp, femu_slice_t *segments, size_t capacity, uint8_t *scratch, size_t cap) {
   size_t count = 0U, i = 0U, used = 0U;
   while (i < fp.len && count < capacity) {
     uint8_t *room = scratch != NULL ? scratch + used : NULL;
-    femu_slice_t segment = fs_next_field_segment(fp, &i, room, cap - used);
+    femu_slice_t segment;
+    if (!fs_next_field_segment(fp, &i, room, cap - used, &segment, NULL)) return 0U;
     if (room != NULL && segment.ptr == room) used += segment.len;
     segments[count] = segment;
     ++count;
@@ -2389,7 +2400,10 @@ static size_t fs_split_segments(femu_slice_t fp, femu_slice_t *segments, size_t 
   return count;
 }
 
+/* The decoded segments of `fp`; zero when it decodes to more than the 1500 bytes of the field path limit. Paths that
+ * reach a split without the field path checks (findNearest's distanceResultField, a direct update) meet the limit here. */
 static size_t split_field_path(femu_slice_t fp, femu_slice_t out_segs[32], uint8_t scratch[FS_PATH_SCRATCH]) {
+  if (!femu_fs_fp_fits(fp.ptr, fp.len, FEMU_FS_MAX_PATH_BYTES)) return 0U;
   return fs_split_segments(fp, out_segs, 32U, scratch, FS_PATH_SCRATCH);
 }
 
@@ -2399,7 +2413,8 @@ static const femu_value_t *lookup_field_path(const femu_value_t *fields_map, fem
   size_t position = 0;
   uint8_t scratch[FS_PATH_SCRATCH];
   while (position < fp.len) {
-    femu_slice_t segment = fs_next_field_segment(fp, &position, scratch, sizeof(scratch));
+    femu_slice_t segment;
+    if (!fs_next_field_segment(fp, &position, scratch, sizeof(scratch), &segment, NULL)) return NULL;
     if (cur == NULL || cur->kind != FEMU_VAL_MAP) return NULL;
     const femu_value_t *found = NULL;
     for (size_t i = 0U; i < cur->u.map_val.count; i++) {
@@ -3231,12 +3246,6 @@ static bool load_stored_doc(const femu_cow_btree_t *store,
   *out_exists = true;
   return true;
 }
-
-/* Longest string (UTF-8 bytes) or bytes value, and the largest document (reference `limits.rs`). */
-#define FEMU_FS_MAX_VALUE_BYTES 1048487U
-#define FEMU_FS_MAX_DOCUMENT_BYTES 1048576U
-/* Longest field path, in the bytes of its segments joined by dots (reference `field_path.rs`). */
-#define FEMU_FS_MAX_PATH_BYTES 1500U
 
 /* Stored-value rules of the reference (`store.rs` validate_value): no array directly inside an
  * array, timestamps within the representable years, strings and bytes within the value limit. */
@@ -5511,8 +5520,12 @@ static int cmp_field_path_canonical(femu_slice_t a, femu_slice_t b) {
   size_t left = 0U, right = 0U;
   uint8_t left_scratch[FS_PATH_SCRATCH], right_scratch[FS_PATH_SCRATCH];
   while (left < a.len && right < b.len) {
-    femu_slice_t x = fs_next_field_segment(a, &left, left_scratch, sizeof(left_scratch));
-    femu_slice_t y = fs_next_field_segment(b, &right, right_scratch, sizeof(right_scratch));
+    femu_slice_t x, y, x_raw, y_raw;
+    bool x_decoded = fs_next_field_segment(a, &left, left_scratch, sizeof(left_scratch), &x, &x_raw);
+    bool y_decoded = fs_next_field_segment(b, &right, right_scratch, sizeof(right_scratch), &y, &y_raw);
+    /* Callers pass paths that passed fs_field_path_is_valid, whose segments always decode; order any other path by its
+     * spelling so the order stays total. */
+    if (!x_decoded || !y_decoded) return femu_slice_cmp(a, b);
     int c = femu_slice_cmp(x, y);
     if (c != 0) return c;
   }
@@ -6517,7 +6530,14 @@ static void fs_append_normalized_field_path(femu_sbuf_t *sb, femu_slice_t fp) {
   uint8_t scratch[FS_PATH_SCRATCH];
   while (position < fp.len) {
     if (position) (void)femu_sbuf_put_byte(sb, '.');
-    femu_slice_t segment = fs_next_field_segment(fp, &position, scratch, sizeof(scratch));
+    femu_slice_t segment, raw;
+    if (!fs_next_field_segment(fp, &position, scratch, sizeof(scratch), &segment, &raw)) {
+      /* Its escapes are already the canonical ones: put it back as written. */
+      (void)femu_sbuf_put_byte(sb, '`');
+      (void)femu_sbuf_put(sb, raw.ptr, raw.len);
+      (void)femu_sbuf_put_byte(sb, '`');
+      continue;
+    }
     if (femu_fs_simple_ident(segment.ptr, segment.len)) {
       (void)femu_sbuf_put(sb, segment.ptr, segment.len);
     } else {
@@ -9632,8 +9652,12 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
     femu_slice_t segs[32];
     uint8_t segs_scratch[FS_PATH_SCRATCH];
     size_t scnt = 0, pos = 0, used = 0;
+    if (!femu_fs_fp_fits(tf->field_path.ptr, tf->field_path.len, FEMU_FS_MAX_PATH_BYTES)) return false;
     while (pos < tf->field_path.len) {
-      femu_slice_t part = fs_next_field_segment(tf->field_path, &pos, segs_scratch + used, FS_PATH_SCRATCH - used);
+      femu_slice_t part;
+      if (!fs_next_field_segment(tf->field_path, &pos, segs_scratch + used, FS_PATH_SCRATCH - used, &part, NULL)) {
+        return false;
+      }
       if (part.ptr == segs_scratch + used) used += part.len;
       if (femu_firestore_validate_field_name(part, false) != FEMU_PATH_OK) {
         if (femu_slice_eq(part, femu_slice_from_cstr("__name__")))

@@ -55,10 +55,47 @@ _include_pulse(FsQuoted,
     if i >= hi || j < 0 then 0
     else if j = 0 then byte s (i + step s hi i - 1)
     else decoded_byte s hi (i + step s hi i) (j - 1)
+  (* The first dot at or after i, or n *)
+  let rec dot_from (s: Seq.seq FStar.UInt8.t) (n: nat) (i: nat) : Tot nat (decreases (if n > i then n - i else 0)) =
+    if i >= n then i else if byte s i = 46 then i else dot_from s n (i + 1)
+
+  let rec stop_at_bounds (s: Seq.seq FStar.UInt8.t) (n: nat) (i: nat)
+    : Lemma (ensures i <= stop_at s n i /\ (i <= n ==> stop_at s n i <= n)) (decreases (if n > i then n - i else 0)) =
+    if i >= n || width s n i = 0 then () else stop_at_bounds s n (i + width s n i)
+
+  let rec dot_from_bounds (s: Seq.seq FStar.UInt8.t) (n: nat) (i: nat)
+    : Lemma (ensures i <= dot_from s n i /\ (i <= n ==> dot_from s n i <= n)) (decreases (if n > i then n - i else 0)) =
+    if i >= n || byte s i = 46 then () else dot_from_bounds s n (i + 1)
+
+  (* The segment at pos: where its content ends, its decoded length, and where the next segment starts *)
+  let seg_end (s: Seq.seq FStar.UInt8.t) (n: nat) (pos: nat) : nat =
+    if byte s pos = 96 then stop_at s n (pos + 1) else dot_from s n pos
+
+  let seg_len (s: Seq.seq FStar.UInt8.t) (n: nat) (pos: nat) : nat =
+    let v = if byte s pos = 96 then seg_end s n pos - (pos + 1) - escape_count s n (pos + 1) else seg_end s n pos - pos in
+    if v < 0 then 0 else v
+
+  let next_at (s: Seq.seq FStar.UInt8.t) (n: nat) (pos: nat) : nat =
+    let hi = seg_end s n pos in
+    if hi >= n then n
+    else if byte s pos = 96 then (if hi + 1 < n && byte s (hi + 1) = 46 then hi + 2 else hi + 1)
+    else hi + 1
+
+  (* The decoded length of the path from pos: its segments and the dot before each segment after the first *)
+  let rec path_len (s: Seq.seq FStar.UInt8.t) (n: nat) (pos: nat) : Tot nat (decreases (if n > pos then n - pos else 0)) =
+    if pos >= n then 0
+    else begin
+      stop_at_bounds s n (pos + 1);
+      dot_from_bounds s n pos;
+      seg_len s n pos + (if pos > 0 then 1 else 0) + path_len s n (next_at s n pos)
+    end
 );
 
 /* The scan of the quoted segment from `i` by the specification above. */
 #define FEMU_FS_FPQ(f, i) (_specint)_inline_pulse(FsQuoted.f (reveal val_s) (SizeT.v $(n)) (SizeT.v $(i)))
+/* The decoded length of the path from `i`. */
+#define FEMU_FS_FPQ_PATH(i) (_specint)_inline_pulse(FsQuoted.path_len (reveal val_s) (SizeT.v $(n)) (SizeT.v $(i)))
+#define FEMU_FS_FPQ_WHOLE_PATH (_specint)_inline_pulse(FsQuoted.path_len (reveal val_s) (SizeT.v $(n)) 0)
 /* The same from the byte after `at`. */
 #define FEMU_FS_FPQ_AFTER(f, at) (_specint)_inline_pulse(FsQuoted.f (reveal val_s) (SizeT.v $(n)) (SizeT.v $(at) + 1))
 /* The decoded content of `s[i..hi)`: its length, and its byte at `j - k`. */
@@ -144,7 +181,7 @@ static inline size_t femu_fs_fp_quoted_scan(_array const uint8_t *s, size_t n, s
   _requires(st <= n && n <= s._length)
   _ensures(st <= return && return <= n)
   _ensures((_specint)return == FEMU_FS_FPQ(stop_at, st))
-  _ensures((_specint)*escapes == FEMU_FS_FPQ(escape_count, st))
+  _ensures((_specint)*escapes == FEMU_FS_FPQ(escape_count, st) && 2 * *escapes + st <= return)
   _ensures((_specint)*control_at == FEMU_FS_FPQ(control_pos, st))
   _ensures(*control_at < n ==> (_specint)*control_escapes == FEMU_FS_FPQ(control_escape_count, st))
 {
@@ -192,11 +229,13 @@ static inline size_t femu_fs_fp_dot_at(_array const uint8_t *s, size_t n, size_t
   _ensures(pos <= return && return <= n)
   _ensures(return < n ==> s[return] == 46)
   _ensures(_forall(size_t j, (pos <= j && j < return) ==> s[j] != 46))
+  _ensures((_specint)return == FEMU_FS_FPQ(dot_from, pos))
 {
   size_t i = pos;
   while (i < n)
     _invariant(pos <= i && i <= n && n <= s._length)
     _invariant(_forall(size_t j, (pos <= j && j < i) ==> s[j] != 46))
+    _invariant(FEMU_FS_FPQ(dot_from, i) == FEMU_FS_FPQ(dot_from, pos))
     _decreases(n - i)
   {
     if (s[i] == 46U) return i;
@@ -219,6 +258,7 @@ static inline bool femu_fs_fp_segment(_array const uint8_t *s, size_t n, size_t 
   _ensures((return && *hi < n && !(*hi + 1 < n && s[*hi + 1] == 46)) ==> *next == *hi + 1)
   _ensures(!return ==> (*lo == pos && (*hi < n ==> s[*hi] == 46) && _forall(size_t j, (pos <= j && j < *hi) ==> s[j] != 46)))
   _ensures(!return ==> ((*hi == n ==> *next == n) && (*hi < n ==> *next == *hi + 1)))
+  _ensures((_specint)*hi == FEMU_FS_FPQ(seg_end, pos) && (_specint)*next == FEMU_FS_FPQ(next_at, pos))
 {
   *lo = pos;
   *hi = pos;
@@ -238,6 +278,36 @@ static inline bool femu_fs_fp_segment(_array const uint8_t *s, size_t n, size_t 
   if (end == n) return true;
   bool dot_after = end + 1U < n && s[end + 1U] == 46U;
   *next = dot_after ? end + 2U : end + 1U;
+  return true;
+}
+
+/* Whether the field path `s[0..n)` decodes to at most `limit` bytes, its segments and the dots between them. */
+static inline bool femu_fs_fp_fits(_array const uint8_t *s, size_t n, size_t limit)
+  _requires(n <= s._length)
+  _ensures(return == (FEMU_FS_FPQ_WHOLE_PATH <= (_specint)limit))
+{
+  size_t total = 0U;
+  size_t position = 0U;
+  while (position < n)
+    _invariant(position <= n && n <= s._length && total <= limit)
+    _invariant((_specint)total + FEMU_FS_FPQ_PATH(position) == FEMU_FS_FPQ_WHOLE_PATH)
+    _decreases(n - position)
+  {
+    size_t lo;
+    size_t hi;
+    size_t next;
+    bool quoted = femu_fs_fp_segment(s, n, position, &lo, &hi, &next);
+    size_t escapes;
+    size_t control_at;
+    size_t control_escapes;
+    (void)femu_fs_fp_quoted_scan(s, n, lo, &escapes, &control_at, &control_escapes);
+    size_t decoded = quoted ? (hi - lo) - escapes : hi - lo;
+    size_t dot = position > 0U ? 1U : 0U;
+    if (decoded > limit - total) return false;
+    if (dot > limit - total - decoded) return false;
+    total = total + decoded + dot;
+    position = next;
+  }
   return true;
 }
 
