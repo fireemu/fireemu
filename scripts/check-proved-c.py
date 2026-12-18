@@ -41,7 +41,9 @@ SYSCALL_CALL = re.compile(
     r"sysconf|sched_yield|setvbuf|fgets|getline|fseek|ftell|rewind|remove|system|popen|pclose|atexit|exit|_exit|abort|"
     r"raise|alarm|setitimer|getrlimit|setrlimit|sysctl\w*|mach_\w+|os_unfair_\w+|dispatch_\w+|atomic_\w+)\s*\(")
 VARIADIC = re.compile(r"\bva_(?:start|arg|end|copy|list)\b|\b(?:v?s?n?printf|v?f?printf)\s*\(")
-TEST_HOOK = re.compile(r"test|debug|hook|count|stat|peak|fault|inject|trace|probe|fixture", re.I)
+# A name or path that marks test-only code. native/*/*_diff.c are the drivers of `femu_cli diff-pubsub`, which only the
+# differential oracle (tools/diff-oracle) calls.
+TEST_HOOK = re.compile(r"test|debug|hook|count|stat|peak|fault|inject|trace|probe|fixture|_diff\.c$", re.I)
 TRIVIAL = re.compile(r"\s*\(?\s*(?:true|1)\s*\)?\s*|\s*\(?\s*(\w+)\s*==\s*\1\s*\)?\s*")
 TYPE_BOUND = re.compile(r"\s*\(?\s*return\s*(?:<=|<|>=)\s*\(?\s*(?:[A-Z0-9_]*MAX|[0-9]+[UL]*)\s*\)?\s*\)?\s*")
 COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
