@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_dec2flt.h"
+
 #include "femu_rtdb_key.h"
 
 /* --- C-with-PAL kernels --- */
@@ -829,13 +831,7 @@ static bool java_parse_double(const uint8_t *text, size_t len, double *out) {
     if (!hex_double(text + 2U, len - 2U, &magnitude)) return false;
   } else {
     if (!decimal_grammar(text, len)) return false; /* a second sign fails here too */
-    char stack[64];
-    char *copy = len < sizeof(stack) ? stack : (char *)malloc(len + 1U);
-    if (copy == NULL) return false;
-    if (len > 0U) memcpy(copy, text, len);
-    copy[len] = '\0';
-    magnitude = strtod(copy, NULL);
-    if (copy != stack) free(copy);
+    if (!femu_parse_f64(text, len, &magnitude)) return false;
   }
   *out = negative ? -magnitude : magnitude;
   return true;

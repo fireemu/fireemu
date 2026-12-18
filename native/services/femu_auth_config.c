@@ -5,6 +5,7 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_settings.h"
 #include "femu_auth_settings_pal.h"
+#include "femu_dec2flt.h"
 
 #include <math.h>
 
@@ -1484,36 +1485,8 @@ static bool cfg_parse_integer(const femu_json_val_t *v, bool bits32, int64_t *ou
 /* Rust's `str::parse::<f64>` of text that is a decimal number (`inf` and `nan` read as JSON null, as `json!` writes
  * them). */
 static bool cfg_parse_float_text(femu_slice_t s, femu_arena_t *arena, const femu_json_val_t **out) {
-  if (s.len == 0U) return false;
-  char *buf = (char *)femu_arena_alloc(arena, s.len + 1U);
-  if (buf == NULL) return false;
-  memcpy(buf, s.ptr, s.len);
-  buf[s.len] = 0;
-  for (size_t i = 0U; i < s.len; i++) {
-    char c = buf[i];
-    bool ok = (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-';
-    if (!ok) {
-      /* Rust reads `inf`, `infinity` and `nan` in any case, signed or not; `json!` writes them as null. */
-      static const char *const kWords[] = {"inf", "infinity", "nan"};
-      size_t at = (buf[0] == '+' || buf[0] == '-') ? 1U : 0U;
-      for (size_t k = 0U; k < CFG_N(kWords); k++) {
-        bool same = s.len - at == strlen(kWords[k]);
-        for (size_t j = 0U; same && j < s.len - at; j++) {
-          char lc = buf[at + j];
-          if (lc >= 'A' && lc <= 'Z') lc = (char)(lc + ('a' - 'A'));
-          same = lc == kWords[k][j];
-        }
-        if (same) {
-          *out = cj_new(arena, FEMU_JSON_NULL);
-          return *out != NULL;
-        }
-      }
-      return false;
-    }
-  }
-  char *end = NULL;
-  double d = strtod(buf, &end);
-  if (end == NULL || *end != 0 || end == buf) return false;
+  double d = 0.0;
+  if (!femu_parse_f64(s.ptr, s.len, &d)) return false;
   femu_json_val_t *v = cj_new(arena, isfinite(d) ? FEMU_JSON_DOUBLE : FEMU_JSON_NULL);
   if (v != NULL && isfinite(d)) v->u.double_val = d;
   *out = v;

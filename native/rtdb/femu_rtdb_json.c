@@ -1,4 +1,5 @@
 #include "femu_decimal_scan.h"
+#include "femu_dec2flt.h"
 #include "femu_rtdb_json.h"
 
 #include <math.h>
@@ -314,7 +315,8 @@ size_t femu_rtdb_java_double(double value, char out[FEMU_RTDB_JAVA_DOUBLE_MAX_BY
     (void)snprintf(two, sizeof(two), "%.1e", fabs(value));
     long two_exponent = strtol(two + 4, NULL, 10);
     (void)snprintf(reread, sizeof(reread), "%c%ce%ld", two[0], two[2], two_exponent - 1L);
-    if (two[2] != '0' && strtod(reread, NULL) == fabs(value)) {
+    double back = 0.0;
+    if (two[2] != '0' && femu_parse_f64((const uint8_t *)reread, strlen(reread), &back) && back == fabs(value)) {
       digits[0] = two[0];
       digits[1] = two[2];
       count = 2U;
@@ -698,71 +700,6 @@ static void skip_digits(parser_t *p) {
   p->at = femu_decimal_end(p->text, p->len, p->at);
 }
 
-/* The significant digits kept of a number's text. A decimal halfway between two doubles has fewer than 800
- * significant digits, so these digits and whether any digit dropped after them is not zero decide the rounding. */
-#define DECIMAL_DIGITS_KEPT 800U
-#define DECIMAL_EXPONENT_LIMIT 100000
-
-/* The correctly rounded double of the number `text` (JSON number syntax); an infinity beyond the range. */
-static double decimal_value(const uint8_t *text, size_t len) {
-  char digits[DECIMAL_DIGITS_KEPT + 32U];
-  size_t kept = 0U;
-  bool dropped_nonzero = false;
-  bool fraction = false;
-  bool negative = text[0] == '-';
-  /* The value is the kept digits, read as an integer, times ten to `shift` plus the written exponent. */
-  int64_t shift = 0;
-  size_t i = negative ? 1U : 0U;
-  for (; i < len && text[i] != 'e' && text[i] != 'E'; i++) {
-    uint8_t c = text[i];
-    if (c == '.') {
-      fraction = true;
-    } else if (kept == 0U && c == '0') {
-      shift -= fraction ? 1 : 0;
-    } else if (kept < DECIMAL_DIGITS_KEPT) {
-      digits[kept++] = (char)c;
-      shift -= fraction ? 1 : 0;
-    } else {
-      dropped_nonzero = dropped_nonzero || c != '0';
-      shift += fraction ? 0 : 1;
-    }
-  }
-  int64_t exponent = 0;
-  if (i < len) {
-    i++;
-    bool exponent_negative = text[i] == '-';
-    if (text[i] == '-' || text[i] == '+') {
-      i++;
-    }
-    for (; i < len; i++) {
-      if (exponent < 1000000000000LL) {
-        exponent = exponent * 10 + (text[i] - '0');
-      }
-    }
-    if (exponent_negative) {
-      exponent = -exponent;
-    }
-  }
-  if (kept == 0U) {
-    return negative ? -0.0 : 0.0;
-  }
-  if (dropped_nonzero) {
-    digits[kept++] = '1';
-    shift--;
-  }
-  exponent += shift;
-  if (exponent > DECIMAL_EXPONENT_LIMIT) {
-    exponent = DECIMAL_EXPONENT_LIMIT;
-  }
-  if (exponent < -DECIMAL_EXPONENT_LIMIT) {
-    exponent = -DECIMAL_EXPONENT_LIMIT;
-  }
-  /* Digits and an exponent without a point: the conversion does not depend on the locale. */
-  (void)snprintf(digits + kept, 32U, "e%lld", (long long)exponent);
-  double value = strtod(digits, NULL);
-  return negative ? -value : value;
-}
-
 static const femu_rtdb_json_t *string_json(parser_t *p, const uint8_t *text, size_t len) {
   femu_rtdb_json_t *json = json_new(p->arena, FEMU_RTDB_JSON_STRING);
   if (json == NULL) {
@@ -813,7 +750,11 @@ static const femu_rtdb_json_t *read_number(parser_t *p) {
   if (!is_integer) {
     /* Beyond the i64 range an integer is a double, as the server stores it. Beyond the double range the official
      * emulator stores the string "Infinity" or "-Infinity". */
-    value = decimal_value(p->text + start, p->at - start);
+    /* JSON's number syntax is a subset of Rust's float grammar: the parse reads it all, correctly rounded as the
+     * reference's `text.parse()`. */
+    if (!femu_parse_f64(p->text + start, p->at - start, &value)) {
+      return NULL;
+    }
     if (isinf(value)) {
       return value < 0.0 ? string_json(p, (const uint8_t *)"-Infinity", 9U)
                          : string_json(p, (const uint8_t *)"Infinity", 8U);

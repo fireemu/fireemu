@@ -20,6 +20,7 @@
 #include "femu_fs_segment.h"
 #include "femu_fn_event_format.h"
 #include "femu_fn_clock.h"
+#include "femu_dec2flt.h"
 #include "femu_source_display.h"
 #include "femu_fn_remote_config.h"
 #include "femu_fn_message_data.h"
@@ -3565,34 +3566,9 @@ static bool rt_accepts_callable_stream(const femu_http1_req_t *req) {
  * decimal digits with an optional fraction and exponent) whose value is not above zero. Text that does not parse is
  * `false`, so it never refuses anything. */
 static bool rt_q_not_positive(femu_slice_t v) {
-  size_t i = 0U;
-  bool negative = false;
-  if (i < v.len && (v.ptr[i] == '+' || v.ptr[i] == '-')) negative = v.ptr[i++] == '-';
-  femu_slice_t word = femu_slice_from_bytes(v.ptr + i, v.len - i);
-  if (rt_hdr_ieq(word, "inf") || rt_hdr_ieq(word, "infinity")) return negative;
-  size_t j = i;
-  size_t digits = 0U;
-  while (j < v.len && v.ptr[j] >= '0' && v.ptr[j] <= '9') j++, digits++;
-  if (j < v.len && v.ptr[j] == '.') {
-    j++;
-    while (j < v.len && v.ptr[j] >= '0' && v.ptr[j] <= '9') j++, digits++;
-  }
-  if (digits == 0U) return false; /* Includes `nan`, which is never `<= 0` */
-  if (j < v.len && (v.ptr[j] == 'e' || v.ptr[j] == 'E')) {
-    j++;
-    if (j < v.len && (v.ptr[j] == '+' || v.ptr[j] == '-')) j++;
-    size_t exp_digits = 0U;
-    while (j < v.len && v.ptr[j] >= '0' && v.ptr[j] <= '9') j++, exp_digits++;
-    if (exp_digits == 0U) return false;
-  }
-  if (j != v.len) return false;
-  char *text = (char *)malloc(v.len + 1U);
-  if (text == NULL) return false;
-  memcpy(text, v.ptr, v.len);
-  text[v.len] = '\0';
-  double q = strtod(text, NULL); /* The same decimal grammar; an underflow is zero, as in Rust */
-  free(text);
-  return q <= 0.0;
+  double q = 0.0;
+  /* Rust's float grammar, an underflow read as zero; `nan` is never `<= 0`. */
+  return femu_parse_f64(v.ptr, v.len, &q) && q <= 0.0;
 }
 
 /* Whether a caller of an HTTP function accepts an event stream (reference `http.rs` `accepts_event_stream`): some

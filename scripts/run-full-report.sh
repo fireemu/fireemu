@@ -8,6 +8,12 @@ if [ "${FEMU_PORT_LOCK_HELD:-}" != 1 ]; then
   echo "run-full-report: run this under scripts/with-port-lock.sh" >&2
   exit 1
 fi
+# Some targets start the servers with an empty HOME, where Volta's node shim never answers: put the real node first.
+if command -v node >/dev/null 2>&1; then
+  node_dir=$(dirname "$(node -p process.execPath)")
+  PATH=$node_dir:$PATH
+  export PATH
+fi
 # Library and specification comparisons over pipes. Everything else stays in the port lane.
 quiet="conformance-re2-exhaustive,conformance-re2,conformance-hpack,conformance-http-sig,conformance-seeded,conformance-proto-binary"
 quiet="$quiet,diff-query-fuzz,conformance-toml,conformance-utf8,conformance-crypto,conformance-ws,conformance-json-esf"

@@ -21,4 +21,5 @@ run_pict_crypto_jwt
 test_proto_grpc_decode
 test_proto_groups_and_deep_utf8
 test_serde_diagnostics
+test_dec2flt
 test_google_json

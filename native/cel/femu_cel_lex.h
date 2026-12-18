@@ -318,27 +318,4 @@ static inline uint8_t femu_cel_method_mask(_array const uint8_t *s, size_t n)
   return 0U;
 }
 
-/* A byte with bit 5 set (`c | 0x20`): an ASCII letter in lower case, and nothing else onto a lower-case letter. */
-#define FEMU_CEL_BIT5(c) ((c) % 64 >= 32 ? c : c + 32)
-
-/* Whether `s[at..n)` is the lower-case `word` with any letter case (`c | 0x20` compared). */
-static inline bool femu_cel_word_tail(_array const uint8_t *s, size_t n, size_t at, _array const uint8_t *word, size_t wn)
-  _requires(at <= n && n <= s._length && wn <= word._length)
-  _ensures(return == (n - at == wn && _forall(size_t j, j < wn ==> FEMU_CEL_BIT5(s[at + j]) == word[j])))
-{
-  if (n - at != wn) return false;
-  size_t i = 0U;
-  while (i < wn)
-    _invariant(i <= wn && n - at == wn && at <= n && n <= s._length && wn <= word._length)
-    _invariant(_forall(size_t j, j < i ==> FEMU_CEL_BIT5(s[at + j]) == word[j]))
-    _decreases(wn - i)
-  {
-    uint8_t c = s[at + i];
-    uint8_t low = (c % 64U >= 32U) ? c : (uint8_t)(c + 32U);
-    if (low != word[i]) return false;
-    i++;
-  }
-  return true;
-}
-
 #endif

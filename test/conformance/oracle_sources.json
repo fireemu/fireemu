@@ -157,6 +157,12 @@
     "review_revision": "33fe3b84d",
     "reference_sha256": "348bc0babde26a9d7c91b04fe24de2fd04b1c10c3bfe1ab3efcfddbfc3642a17",
     "files": {
+      "test/data/dec2flt/macos-strtod-abort-1.txt": {
+        "sha256": "87faa67cc46b5538ab161505cdc3a63af45e95caa2d8995f3af55603fbf52fe3"
+      },
+      "test/data/dec2flt/macos-strtod-abort-2.txt": {
+        "sha256": "d09322c0c6c081f31a5c1953368d92247993cf62899cc22acf4ae5884a0b7481"
+      },
       "test/data/firestore/fs-rules-main.rules": {
         "sha256": "b4ee29537b69d7a97178fe15083771dd2f66cddede3cc81af7bbd396e318c9c2"
       },

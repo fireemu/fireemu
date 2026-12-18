@@ -50,7 +50,6 @@ native/cel/femu_cel.c	cel_cmp_numbers
 native/cel/femu_cel.c	cel_compare_ord
 native/cel/femu_cel.c	cel_format_float
 native/cel/femu_cel.c	cel_is_request_database_document
-native/cel/femu_cel.c	cel_is_rust_float_text
 native/cel/femu_cel.c	cel_kv_ptr_cmp
 native/cel/femu_cel.c	cel_map_diff_equal
 native/cel/femu_cel.c	cel_map_diff_key_class
@@ -1670,8 +1669,6 @@ native/json/femu_google_json.c	femu_google_message
 native/json/femu_google_json.c	femu_google_quote
 native/json/femu_google_json.c	location
 native/json/femu_google_json.h	femu_google_description
-native/json/femu_json.c	c_locale_snprintf_e
-native/json/femu_json.c	c_locale_strtod
 native/json/femu_json.c	cmp_obj_sort_items
 native/json/femu_json.c	encode_utf8_scalar
 native/json/femu_json.c	f64_digits_read_back
@@ -1679,7 +1676,6 @@ native/json/femu_json.c	femu_json_finalize_object
 native/json/femu_json.c	femu_json_format_f64
 native/json/femu_json.c	femu_json_object_get
 native/json/femu_json.c	femu_json_parse_ex
-native/json/femu_json.c	femu_json_parse_f64_c_locale
 native/json/femu_json.c	femu_json_parse_preserve_number_kinds
 native/json/femu_json.c	femu_json_parse_preserve_number_kinds_ex
 native/json/femu_json.c	femu_json_parse_unsigned
@@ -1734,7 +1730,6 @@ native/json/femu_json_esf.c	fs_js_value
 native/json/femu_serde_json.c	femu_json_render_serde
 native/json/femu_serde_json.c	femu_serde_json_check
 native/json/femu_serde_json.c	femu_serde_json_validate
-native/json/femu_serde_json.c	sj_allocate_number
 native/json/femu_serde_json.c	sj_array
 native/json/femu_serde_json.c	sj_digit
 native/json/femu_serde_json.c	sj_error
@@ -2893,7 +2888,6 @@ native/rtdb/femu_rtdb_json.c	array_length
 native/rtdb/femu_rtdb_json.c	at_end
 native/rtdb/femu_rtdb_json.c	at_frame_path
 native/rtdb/femu_rtdb_json.c	copy_text
-native/rtdb/femu_rtdb_json.c	decimal_value
 native/rtdb/femu_rtdb_json.c	enter
 native/rtdb/femu_rtdb_json.c	entry_cmp
 native/rtdb/femu_rtdb_json.c	expect

@@ -22,6 +22,8 @@
 #include "femu_pwhash.h"
 #include "femu_session_scope.h"
 #include "femu_auth_scan.h"
+#include "femu_dec2flt.h"
+#include "femu_storage_form.h"
 
 #include <math.h>
 #include <time.h>
@@ -1982,13 +1984,13 @@ static size_t auth_js_number_text(double d, char out[40]) {
     out[1] = '\0';
     return 1U;
   }
-  char sci[40];
-  int prec = 0;
-  for (; prec < 17; prec++) {
-    snprintf(sci, sizeof(sci), "%.*e", prec, d);
-    if (strtod(sci, NULL) == d) break;
+  char sci[40] = {0}; /* Without a C locale it stays empty and the text is "0". */
+  /* 17 significant digits always read back. */
+  for (int prec = 0; prec < 17; prec++) {
+    if (femu_json_snprintf_e(sci, sizeof(sci), prec, d) < 0) break;
+    double back = 0.0;
+    if (femu_parse_f64((const uint8_t *)sci, strlen(sci), &back) && back == d) break;
   }
-  snprintf(sci, sizeof(sci), "%.*e", prec, d);
   /* sci = [-]D[.DDD]e[+-]XX */
   const char *p = sci;
   size_t o = 0U;
@@ -2618,40 +2620,14 @@ static bool auth_js_string_number(femu_slice_t text, double *out) {
     *out = v;
     return true;
   }
-  /* The decimal literal: a sign, digits with an optional fraction (at least one digit), an optional exponent. */
-  size_t i = 0U;
-  if (p[i] == '+' || p[i] == '-') i++;
-  size_t whole = 0U, frac = 0U;
-  while (i < n && p[i] >= '0' && p[i] <= '9') {
-    i++;
-    whole++;
+  /* The decimal literal (the reference's `mantissa_ok` and `text.parse::<f64>()`): a sign, digits with an optional
+   * fraction (at least one digit) and an optional exponent. A letter other than `e` is refused here, since Rust's
+   * parse also reads `inf`, `infinity` and `nan`. */
+  for (size_t i = 0U; i < n; i++) {
+    uint8_t c = p[i];
+    if (!((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-')) return false;
   }
-  if (i < n && p[i] == '.') {
-    i++;
-    while (i < n && p[i] >= '0' && p[i] <= '9') {
-      i++;
-      frac++;
-    }
-  }
-  if (whole + frac == 0U) return false;
-  if (i < n && (p[i] | 0x20U) == 'e') {
-    i++;
-    if (i < n && (p[i] == '+' || p[i] == '-')) i++;
-    size_t exp_digits = 0U;
-    while (i < n && p[i] >= '0' && p[i] <= '9') {
-      i++;
-      exp_digits++;
-    }
-    if (exp_digits == 0U) return false;
-  }
-  if (i != n) return false;
-  char *buf = (char *)malloc(n + 1U);
-  if (buf == NULL) return false;
-  memcpy(buf, p, n);
-  buf[n] = '\0';
-  *out = strtod(buf, NULL);
-  free(buf);
-  return true;
+  return femu_parse_f64(p, n, out);
 }
 
 /* ECMAScript `Number(value)` of a claim (`jwt.rs`, `js_number`); `false` for NaN. `null` is 0, a boolean 0 or 1,
@@ -6220,18 +6196,15 @@ static int64_t auth_session_cookie_duration(const femu_json_val_t *v) {
   if (v->kind == FEMU_JSON_INT64) number = (double)v->u.int64_val;
   else if (v->kind == FEMU_JSON_DOUBLE) number = v->u.double_val;
   else if (v->kind == FEMU_JSON_BOOL) number = v->u.bool_val ? 1.0 : 0.0;
-  else if (v->kind == FEMU_JSON_STRING && v->u.str_val.len > 0U && v->u.str_val.len < 40U) {
-    char text[40];
-    char *end = NULL;
-    memcpy(text, v->u.str_val.ptr, v->u.str_val.len);
-    text[v->u.str_val.len] = '\0';
-    number = strtod(text, &end);
-    while (end != NULL && auth_is_ascii_space((uint8_t)*end)) end++;
-    if (end == NULL || *end != '\0') number = 0.0;
+  else if (v->kind == FEMU_JSON_STRING) {
+    /* `text.trim().parse::<f64>()`: Rust's float grammar at any length, after trimming Unicode white space. */
+    femu_slice_t text = femu_storage_form_trim(v->u.str_val);
+    if (!femu_parse_f64(text.ptr, text.len, &number)) number = 0.0;
   }
-  if (number != number || number == 0.0) return FEMU_AUTH_SESSION_COOKIE_MAX_SECONDS;
-  if (number > 1e15) return INT64_MAX;
-  if (number < -1e15) return INT64_MIN;
+  if (!isfinite(number) || number == 0.0) return FEMU_AUTH_SESSION_COOKIE_MAX_SECONDS;
+  /* Rust's `as i64` saturates. */
+  if (number >= 9223372036854775808.0) return INT64_MAX;
+  if (number < -9223372036854775808.0) return INT64_MIN;
   return (int64_t)number;
 }
 

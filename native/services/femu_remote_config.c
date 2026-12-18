@@ -1,4 +1,5 @@
 #include "femu_remote_config.h"
+#include "femu_dec2flt.h"
 #include "femu_google_json.h"
 #include "femu_services_internal.h"
 #include "femu_crypto.h"
@@ -90,13 +91,9 @@ static size_t characters(femu_slice_t s) {
   return n;
 }
 
+/* The reference's `value.parse::<f64>().is_ok_and(f64::is_finite)`: Rust's float grammar at any length. */
 static bool numeric(femu_slice_t s, double *out) {
-  if (!s.len || s.len > 1024 || isspace(s.ptr[0])) return false;
-  char buf[1025], *end;
-  memcpy(buf, s.ptr, s.len);
-  buf[s.len] = 0;
-  *out = strtod(buf, &end);
-  return end == buf + s.len && isfinite(*out) && !strpbrk(buf, "xX");
+  return femu_parse_f64(s.ptr, s.len, out) && isfinite(*out);
 }
 
 static bool literal_ok(femu_arena_t *a, femu_slice_t type, femu_slice_t text) {

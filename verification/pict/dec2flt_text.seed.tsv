@@ -1,0 +1,6 @@
+Sign	Whole	Fraction	Exponent	Tail
+none	short	short	none	none
+none	long	long	upper_minus	none
+none	twenty	nonzero_last	to_overflow	none
+none	short	long	to_subnormal	none
+none	empty	bare_point	none	none

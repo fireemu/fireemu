@@ -1,4 +1,5 @@
 #include "femu_decimal_scan.h"
+#include "femu_dec2flt.h"
 #include "femu_json_esf.h"
 
 #include <math.h>
@@ -531,21 +532,8 @@ static femu_json_esf_status_t fs_js_double(fs_js_parser_t *p,
   if (!fs_js_valid_rust_decimal_float(text, tlen)) {
     return fs_js_fail_pos(p, false, FEMU_JSON_ESF_NUMBER, start);
   }
-  char stack_buf[256];
-  char *num_cstr = stack_buf;
-  if (tlen >= sizeof(stack_buf)) {
-    num_cstr = (char *)femu_arena_alloc_aligned(p->arena, tlen + 1U, 1U);
-    if (num_cstr == NULL) return FEMU_JSON_ESF_ERR_OOM;
-  }
-  memcpy(num_cstr, text, tlen);
-  num_cstr[tlen] = '\0';
-
-  char *endptr = NULL;
   double dv = 0.0;
-  if (!femu_json_parse_f64_c_locale(num_cstr, &endptr, &dv)) {
-    return FEMU_JSON_ESF_ERR_OOM;
-  }
-  if (endptr != num_cstr + tlen) {
+  if (!femu_parse_f64(text, tlen, &dv)) {
     return fs_js_fail_pos(p, false, FEMU_JSON_ESF_NUMBER, start);
   }
   if (!isfinite(dv)) {

@@ -36,6 +36,8 @@ uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
 
 #include "FemuCelSpec.h"
 #include "femu_crypto.h"
+#include "femu_dec2flt.h"
+#include "femu_json.h"
 #include "femu_cel_lex.h"
 
 /* --- Namespace IDs --- */
@@ -584,15 +586,9 @@ static bool next_token(cel_parser_t *p, cel_tok_t *out) {
     out->text = femu_slice_from_bytes(p->src + start, end - start);
     out->end_pos = end;
     if (is_float) {
-      char nbuf[128];
-      size_t nlen = end - start;
-      if (nlen >= sizeof(nbuf)) return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
-      memcpy(nbuf, p->src + start, nlen);
-      nbuf[nlen] = '\0';
-      char *ep = NULL;
-      errno = 0;
-      double dv = strtod(nbuf, &ep);
-      if (ep != nbuf + nlen) return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
+      /* `digits '.' digits`, a part of Rust's float grammar: the reference's `text.parse::<f64>()` at any length. */
+      double dv = 0.0;
+      if (!femu_parse_f64(p->src + start, end - start, &dv)) return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
       out->kind = TOK_FLOAT;
       out->f64_v = dv;
       return true;
@@ -2908,12 +2904,13 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
     memcpy(out, f < 0.0 ? "-inf" : "inf", n);
     return n;
   }
-  char sci[40];
+  char sci[40] = "";
   for (int precision = 0; precision <= 16; precision++) {
-    snprintf(sci, sizeof(sci), "%.*e", precision, f);
-    if (strtod(sci, NULL) == f) break;
+    if (femu_json_snprintf_e(sci, sizeof(sci), precision, f) < 0) break;
+    double back = 0.0;
+    if (femu_parse_f64((const uint8_t *)sci, strlen(sci), &back) && back == f) break;
   }
-  /* `sci` is `[-]d[<separator>ddd]e<sign>dd[d]`; the separator depends on the locale */
+  /* `sci` is `[-]d[.ddd]e<sign>dd[d]` */
   char digits[20];
   size_t digit_count = 0U;
   size_t at = 0U;
@@ -2931,7 +2928,7 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
   int exp10 = sci[at] == 'e' ? atoi(sci + at + 1U) : 0;
   while (digit_count > 1U && digits[digit_count - 1U] == '0') digit_count--;
   if (digit_count == 0U || exp10 < -330 || exp10 > 310) {
-    /* Unreachable for a finite double; answer a well-formed zero rather than read past */
+    /* Only when the C locale could not be selected; answer a well-formed zero rather than read past */
     out[0] = '0';
     return 1U;
   }
@@ -3173,35 +3170,6 @@ static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
   return exists ? dval : (femu_cel_val_t){.kind = FEMU_CEL_VAL_NULL};
 }
 
-/* The text Rust's `f64::from_str` accepts: one optional sign, then `inf`, `infinity` or `nan` in any letter
- * case, or digits with an optional `.` (digits on at least one side) and an optional exponent with digits. */
-static bool cel_is_rust_float_text(femu_slice_t s) {
-  size_t n = s.len;
-  size_t at = n > 0U && (s.ptr[0] == '+' || s.ptr[0] == '-') ? 1U : 0U;
-  if (femu_cel_word_tail(s.ptr, n, at, (const uint8_t *)"inf", 3U) ||
-      femu_cel_word_tail(s.ptr, n, at, (const uint8_t *)"infinity", 8U) ||
-      femu_cel_word_tail(s.ptr, n, at, (const uint8_t *)"nan", 3U)) {
-    return true;
-  }
-  size_t end = femu_cel_digits_end(s.ptr, n, at);
-  size_t digits = end - at;
-  at = end;
-  if (at < n && s.ptr[at] == '.') {
-    end = femu_cel_digits_end(s.ptr, n, at + 1U);
-    digits += end - (at + 1U);
-    at = end;
-  }
-  if (digits == 0U) return false;
-  if (at < n && (s.ptr[at] == 'e' || s.ptr[at] == 'E')) {
-    at++;
-    if (at < n && (s.ptr[at] == '+' || s.ptr[at] == '-')) at++;
-    end = femu_cel_digits_end(s.ptr, n, at);
-    if (end == at) return false;
-    at = end;
-  }
-  return at == n;
-}
-
 static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
                                           femu_slice_t name,
                                           const femu_cel_val_t *args,
@@ -3266,17 +3234,10 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
     if (args[0].kind == FEMU_CEL_VAL_FLOAT) return args[0];
     if (args[0].kind == FEMU_CEL_VAL_INT) return make_float_val((double)args[0].u.int_v);
     if (args[0].kind == FEMU_CEL_VAL_STRING) {
-      /* Only what Rust's `f64::from_str` reads (`eval.rs:5815`): `strtod` alone would also take leading
-       * blanks, hexadecimal and `nan(...)` */
+      /* What Rust's `f64::from_str` reads (`eval.rs:5815`) */
       femu_slice_t s = args[0].u.slice_v;
-      if (!cel_is_rust_float_text(s)) return make_soft_err();
-      char *nbuf = (char *)femu_arena_alloc(vm->arena, s.len + 1U);
-      if (nbuf == NULL) return make_hard_err();
-      memcpy(nbuf, s.ptr, s.len);
-      nbuf[s.len] = '\0';
-      char *ep = NULL;
-      double dv = strtod(nbuf, &ep);
-      if (ep != nbuf + s.len) return make_soft_err();
+      double dv = 0.0;
+      if (!femu_parse_f64(s.ptr, s.len, &dv)) return make_soft_err();
       return make_float_val(dv);
     }
     return make_soft_err();

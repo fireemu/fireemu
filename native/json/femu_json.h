@@ -164,9 +164,6 @@ femu_json_err_t femu_json_finalize_object(femu_json_obj_node_t *head,
                                           femu_arena_t *arena,
                                           femu_json_val_t *out_val);
 
-/* Fail-closed C-locale `strtod` (`false` if POSIX locale setup failed). */
-bool femu_json_parse_f64_c_locale(const char *num_cstr, char **out_endptr, double *out_dv);
-
 /* Compare copies of members from the same parsed object by the first occurrence of each key.
  * Only parser-owned values have the backing nodes required by this comparator. Never sort the lookup table itself. */
 int femu_json_parsed_member_source_cmp(const void *lhs, const void *rhs);
@@ -199,5 +196,9 @@ femu_json_err_t femu_json_write_string(femu_slice_t text, femu_arena_t *arena, f
  * `-0.0` keeps its sign. Returns the length written to `out` (NUL-terminated), or 0 for NaN, an
  * infinity, or a failed C-locale conversion. */
 size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]);
+
+/* `snprintf(dst, cap, "%.*e", prec, dv)` with a decimal point in every locale, so that femu_parse_f64 can read the text
+ * back. -1 when the C locale could not be selected. */
+int femu_json_snprintf_e(char *dst, size_t cap, int prec, double dv);
 
 #endif
