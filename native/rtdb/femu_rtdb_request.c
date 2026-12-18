@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_rest_scan.h"
 #include "femu_rtdb_sorted.h"
 
 /* --- C-with-PAL kernels --- */
@@ -569,7 +570,7 @@ bool femu_rtdb_check_disable_triggers(const femu_rtdb_params_t *params, bool wri
   if (!slice_is(value, "true") && !slice_is(value, "false")) {
     return refuse(refusal, 400U, "disableTriggers should be one of {true, false}");
   }
-  bool bearer = has_authorization && authorization.len >= 7U && memcmp(authorization.ptr, "Bearer ", 7U) == 0;
+  bool bearer = has_authorization && femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len);
   if (!bearer && !has_param(params, "access_token")) {
     return refuse(refusal, 400U,
                   "Only users with firebasedatabase.instances.update permissions are allowed to specify disableTriggers");

@@ -8,6 +8,7 @@
 #include "femu_json.h"
 #include "femu_rtdb_json_scan.h"
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_sorted.h"
 #include "femu_slice.h"
 
 /* --- C-with-PAL verified kernels: the layout of Java's `Double.toString` --- */
@@ -572,10 +573,7 @@ static bool lone_replacement(parser_t *p, bool key, uint32_t *cp) {
 static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_len) {
   /* The decoded text is never longer than the text between the quotes: an escape stands for fewer bytes than it
    * takes. The closing quote is the first one that no backslash precedes. */
-  size_t end = p->at + 1U;
-  while (end < p->len && p->text[end] != '"') {
-    end += p->text[end] == '\\' ? 2U : 1U;
-  }
+  size_t end = femu_rtdb_json_string_end(p->text, p->len, p->at);
   if (end >= p->len) {
     return false;
   }
@@ -776,11 +774,7 @@ static const femu_rtdb_json_t *read_array(parser_t *p, size_t depth) {
 static int entry_cmp(const void *x, const void *y) {
   const entry_t *a = (const entry_t *)x;
   const entry_t *b = (const entry_t *)y;
-  int order = bytes_cmp(a->key, a->key_len, b->key, b->key_len);
-  if (order != 0) {
-    return order;
-  }
-  return a->seq < b->seq ? -1 : (a->seq > b->seq ? 1 : 0);
+  return femu_rtdb_sorted_then(bytes_cmp(a->key, a->key_len, b->key, b->key_len), a->seq, b->seq);
 }
 
 static bool same_key(const entry_t *a, const entry_t *b) {

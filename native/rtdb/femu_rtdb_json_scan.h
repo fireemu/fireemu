@@ -245,6 +245,11 @@ _include_pulse(RtdbJsonNumber,
   let number_end (s: S.seq FStar.UInt8.t) (n: nat) (at: nat) : int = exp_end s n (frac_end s n (int_end s n at))
   let integral (s: S.seq FStar.UInt8.t) (n: nat) (at: nat) =
     let i = int_end s n at in i >= 0 && byte s n i <> 46 && byte s n i <> 101 && byte s n i <> 69
+  (* The first double quote from `e` on that no backslash escapes (a backslash takes the byte after it), or a place at or past
+   * `n` when there is none. *)
+  let rec quote_close (s: S.seq FStar.UInt8.t) (n: nat) (e: nat) : Tot nat (decreases (if e < n then n - e else 0)) =
+    if e >= n then e else if byte s n e = 34 then e else if byte s n e = 92 then quote_close s n (e + 2)
+    else quote_close s n (e + 1)
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
 #define FEMU_RTDB_JSON_DIGITS_END(text, len, i) \
@@ -308,6 +313,27 @@ static inline bool femu_rtdb_json_number_scan(_array const uint8_t *text, size_t
   *end = i;
   *integral = whole;
   return true;
+}
+
+/* Where the string opened by the quote at `at` closes: the first `"` after it that no backslash escapes; `len` when
+ * there is none. */
+static inline size_t femu_rtdb_json_string_end(_array const uint8_t *text, size_t len, size_t at)
+  _requires(at < len && len <= text._length)
+  _ensures(at < return && return <= len)
+  _ensures(return < len ==> (_specint)return == (_specint)_inline_pulse(RtdbJsonNumber.quote_close (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at) + 1)))
+  _ensures(return == len ==> (_specint)_inline_pulse(RtdbJsonNumber.quote_close (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at) + 1)) >= len)
+{
+  size_t e = at + 1U;
+  while (e < len && text[e] != 34U)
+    _invariant(at < e && e <= len && len <= text._length)
+    _invariant((_Bool)_inline_pulse(RtdbJsonNumber.quote_close (reveal val_text) (SizeT.v $(len)) (SizeT.v $(at) + 1) =
+                                    RtdbJsonNumber.quote_close (reveal val_text) (SizeT.v $(len)) (SizeT.v $(e))))
+    _decreases(len - e)
+  {
+    if (text[e] == 92U && len - e < 2U) return len;
+    e = e + (text[e] == 92U ? 2U : 1U);
+  }
+  return e;
 }
 
 #endif

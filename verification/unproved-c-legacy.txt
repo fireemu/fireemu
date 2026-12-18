@@ -2885,7 +2885,6 @@ native/rtdb/femu_rtdb_json.c	array_length
 native/rtdb/femu_rtdb_json.c	at_frame_path
 native/rtdb/femu_rtdb_json.c	decimal_value
 native/rtdb/femu_rtdb_json.c	enter
-native/rtdb/femu_rtdb_json.c	entry_cmp
 native/rtdb/femu_rtdb_json.c	export_answer
 native/rtdb/femu_rtdb_json.c	femu_rtdb_java_double
 native/rtdb/femu_rtdb_json.c	femu_rtdb_java_double_layout
@@ -2906,7 +2905,6 @@ native/rtdb/femu_rtdb_json.c	json_new
 native/rtdb/femu_rtdb_json.c	json_union
 native/rtdb/femu_rtdb_json.c	last_members
 native/rtdb/femu_rtdb_json.c	may_be_priority
-native/rtdb/femu_rtdb_json.c	member_cmp
 native/rtdb/femu_rtdb_json.c	member_open
 native/rtdb/femu_rtdb_json.c	object_close
 native/rtdb/femu_rtdb_json.c	object_open
@@ -2925,7 +2923,6 @@ native/rtdb/femu_rtdb_json.c	read_number
 native/rtdb/femu_rtdb_json.c	read_object
 native/rtdb/femu_rtdb_json.c	read_string
 native/rtdb/femu_rtdb_json.c	read_value
-native/rtdb/femu_rtdb_json.c	same_key
 native/rtdb/femu_rtdb_json.c	skip_whitespace
 native/rtdb/femu_rtdb_json.c	string_json
 native/rtdb/femu_rtdb_json.c	union_arrays

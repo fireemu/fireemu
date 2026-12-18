@@ -272,4 +272,15 @@ static inline bool femu_rtdb_ws_fragment_count(_array const uint8_t *frame, size
   return true;
 }
 
+/* Whether an Authorization value starts with the scheme `Bearer ` (case as sent, the space included); the token is
+ * the rest, empty when the value is just the scheme. */
+static inline bool femu_rtdb_rest_is_bearer(_array const uint8_t *value, size_t len)
+  _requires(value._length == len)
+  _ensures(return == (len >= 7 && value[0] == 66 && value[1] == 101 && value[2] == 97 && value[3] == 114 &&
+                      value[4] == 101 && value[5] == 114 && value[6] == 32))
+{
+  return len >= 7U && value[0] == 'B' && value[1] == 'e' && value[2] == 'a' && value[3] == 'r' && value[4] == 'e' &&
+         value[5] == 'r' && value[6] == ' ';
+}
+
 #endif

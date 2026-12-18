@@ -697,8 +697,8 @@ static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params
   bool strict = call->db->options.credentials_strict;
   femu_slice_t authorization, token, text;
   bool has_token = false;
-  if (request_header(call->request, "authorization", &authorization) && authorization.len >= 7U &&
-      memcmp(authorization.ptr, "Bearer ", 7U) == 0) {
+  if (request_header(call->request, "authorization", &authorization) &&
+      femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len)) {
     token = femu_slice_from_bytes(authorization.ptr + 7U, authorization.len - 7U);
     has_token = true;
   } else {
@@ -747,7 +747,7 @@ static bool is_unauthorized_token(const rest_call_t *call, const femu_rtdb_param
   femu_slice_t authorization, token;
   bool has = false;
   if (request_header(call->request, "authorization", &authorization) && authorization.len > 7U &&
-      memcmp(authorization.ptr, "Bearer ", 7U) == 0) {
+      femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len)) {
     token = femu_slice_from_bytes(authorization.ptr + 7U, authorization.len - 7U);
     has = true;
   } else {

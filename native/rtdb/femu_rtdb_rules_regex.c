@@ -141,6 +141,62 @@ static bool strings_adjacent_at_end(uint32_t a_at, uint32_t a_len, uint32_t b_at
   return (uint64_t)a_at + a_len == b_at && (uint64_t)b_at + b_len == pool_len;
 }
 
+/* `uniq s i`: the first `i` values of `s` with each run of equal neighbours kept once, which for ascending values is
+ * every value once in ascending order. */
+_include_pulse(RtdbRegexUnique,
+  module S = FStar.Seq
+  let rec uniq (s: S.seq FStar.UInt32.t) (i: nat) : Tot (S.seq FStar.UInt32.t) (decreases i) =
+    if i = 0 || i > S.length s then S.empty
+    else if i = 1 || FStar.UInt32.v (S.index s (i - 1)) <> FStar.UInt32.v (S.index s (i - 2)) then S.snoc (uniq s (i - 1)) (S.index s (i - 1))
+    else uniq s (i - 1)
+  let rec uniq_last (s: S.seq FStar.UInt32.t) (i: nat)
+    : Lemma (requires 1 <= i /\ i <= S.length s)
+            (ensures S.length (uniq s i) >= 1 /\ S.length (uniq s i) <= i
+                     /\ S.index (uniq s i) (S.length (uniq s i) - 1) == S.index s (i - 1)) (decreases i) =
+    if i = 1 then () else uniq_last s (i - 1)
+  let uniq_step (s: S.seq FStar.UInt32.t) (i: nat)
+    : Lemma (requires 1 <= i /\ i < S.length s)
+            (ensures uniq s (i + 1) == (if FStar.UInt32.v (S.index s i) <> FStar.UInt32.v (S.index s (i - 1))
+                                        then S.snoc (uniq s i) (S.index s i) else uniq s i)) = ()
+  let uniq_len (s: S.seq FStar.UInt32.t) (i: nat) : nat = S.length (uniq s i)
+  let uniq_at (s: S.seq FStar.UInt32.t) (i: nat) (k: nat) : int =
+    if k < S.length (uniq s i) then FStar.UInt32.v (S.index (uniq s i) k) else (-1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define REGEX_UNIQ_LEN(s, i) ((_specint)_inline_pulse(RtdbRegexUnique.uniq_len (reveal val_##s) (SizeT.v $(i))))
+#define REGEX_UNIQ_AT(s, i, k) \
+  ((_specint)_inline_pulse(RtdbRegexUnique.uniq_at (reveal val_##s) (SizeT.v $(i)) (SizeT.v $(k))))
+
+/* Drops the repeats of neighbours in `items` in place, as `uniq` says (for ascending values: every value once, in
+ * ascending order); the count kept. */
+static size_t u32_unique(_array uint32_t *items, size_t count)
+  _requires(items._length == count)
+  _ensures(items._length == count)
+  _ensures((_specint)return == REGEX_UNIQ_LEN(items, count))
+  _ensures(_forall(size_t k, k < return ==> (_specint)items[k] == REGEX_UNIQ_AT(items, count, k)))
+{
+  if (count == 0U) return 0U;
+  size_t last = 0U; /* where the last value kept is */
+  size_t i = 1U;
+  _ghost_stmt(RtdbRegexUnique.uniq_last (reveal val_items) 1);
+  while (i < count)
+    _invariant(last < i && i <= count && items._length == count)
+    _invariant(_forall(size_t j, (j >= i && j < count) ==> items[j] == _old(items[j])))
+    _invariant((_specint)last + 1 == REGEX_UNIQ_LEN(items, i))
+    _invariant(_forall(size_t k, k <= last ==> (_specint)items[k] == REGEX_UNIQ_AT(items, i, k)))
+    _decreases(count - i)
+  {
+    _ghost_stmt(RtdbRegexUnique.uniq_last (reveal val_items) (SizeT.v $(i));
+                RtdbRegexUnique.uniq_step (reveal val_items) (SizeT.v $(i)));
+    if (items[i] != items[last]) {
+      items[last + 1U] = items[i];
+      last = last + 1U;
+    }
+    i = i + 1U;
+  }
+  return last + 1U;
+}
+
 #ifndef C2PULSE
 
 #include "femu_rtdb_rules.h"
@@ -402,11 +458,7 @@ static int compare_u32(const void *a, const void *b) {
 static void u32s_sort_unique(ctx_t *ctx, u32s_t *list) {
   if (list->count < 2U) return;
   ctx_sort(ctx, list->items, list->count, sizeof(uint32_t), compare_u32);
-  size_t kept = 1U;
-  for (size_t i = 1U; i < list->count; i++) {
-    if (list->items[i] != list->items[kept - 1U]) list->items[kept++] = list->items[i];
-  }
-  list->count = kept;
+  list->count = u32_unique(list->items, list->count);
 }
 
 /* --- Sets of words of uint32_t, each with the number it was given --- */
