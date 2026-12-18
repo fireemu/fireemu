@@ -169,7 +169,7 @@ static bool mpu_put(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t raw) {
   if (bytes.len > 5368709120ULL || bytes.len > femu_storage_object_limit(&c->svc->profile))
     return mpu_bad(c, "EntityTooLarge");
   if (se_hdr(c, "x-goog-content-sha256", &sha) &&
-      (!se_fwd(c, "x-goog-content-sha256", &sha) || sha.len > 64 || !se_header_safe(sha) ||
+      (!se_fwd(c, "x-goog-content-sha256", &sha) || sha.len > 64 || !femu_storage_header_safe(sha.ptr, sha.len) ||
        !femu_storage_v4_body_matches(se_fmt(c, "\n%.*s", (int)sha.len, sha.ptr), bytes)))
     return mpu_bad(c, "XAmzContentSHA256Mismatch");
   se_hashes_t h;

@@ -87,6 +87,10 @@ struct femu_btree_node {
   uint64_t prefixes[FEMU_BTREE_MAX_KEYS];
   femu_btree_kv_t *keys[FEMU_BTREE_MAX_KEYS];
   femu_btree_node_t *children[FEMU_BTREE_MAX_KEYS + 1U];
+  /* femu_btree_weight_sum's cache: the sum of `weight_fn` over this subtree, valid while `weight_fn` is set. A node
+   * is not changed once shared; the in-place writes of an unshared path clear it along that path. */
+  femu_btree_weight_fn weight_fn;
+  uint64_t weight;
 };
 
 static inline femu_slice_t kv_key_slice(const femu_btree_kv_t *kv) {
@@ -300,6 +304,25 @@ static uint32_t internal_child_index(const femu_btree_node_t *node,
     }
   }
   return idx;
+}
+
+static uint64_t node_weight(femu_btree_node_t *n, uint64_t (*weight)(femu_slice_t key, femu_slice_t val)) {
+  if (n->weight_fn == weight) return n->weight;
+  uint64_t sum = 0U;
+  uint32_t c = (uint32_t)n->count;
+  if (n->is_leaf) {
+    for (uint32_t i = 0U; i < c; i++) sum = femu_btree_sat_add(sum, weight(kv_key_slice(n->keys[i]), kv_val_slice(n->keys[i])));
+  } else {
+    for (uint32_t i = 0U; i <= c; i++) sum = femu_btree_sat_add(sum, node_weight(n->children[i], weight));
+  }
+  n->weight = sum;
+  n->weight_fn = weight;
+  return sum;
+}
+
+uint64_t femu_btree_weight_sum(const femu_cow_btree_t *tree, uint64_t (*weight)(femu_slice_t key, femu_slice_t val)) {
+  /* The cache lives in the nodes, which the tree shares but does not let a reader change otherwise. */
+  return tree->root == NULL ? 0U : node_weight(tree->root, weight);
 }
 
 void femu_btree_init(femu_cow_btree_t *tree) {
@@ -596,12 +619,20 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
      2. Performs zero-node-allocation in-place mutation when `all_unique` holds and no split occurs! */
   bool all_unique = true;
   femu_btree_node_t *cur = tree->root;
+  femu_btree_node_t *path[FEMU_BTREE_MAX_HEIGHT + 1U];
+  uint32_t path_len = 0U;
   while (!cur->is_leaf) {
     if (cur->refcount != 1U) {
       all_unique = false;
     }
+    if (path_len < FEMU_BTREE_MAX_HEIGHT) {
+      path[path_len++] = cur;
+    } else {
+      all_unique = false; /* deeper than a valid tree: take the copy-on-write path, which needs no list */
+    }
     cur = cur->children[internal_child_index(cur, key, pfx)];
   }
+  path[path_len++] = cur;
   if (cur->refcount != 1U) {
     all_unique = false;
   }
@@ -616,6 +647,10 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
   femu_btree_kv_t *new_kv = kv_alloc(key, val, attachment);
   if (new_kv == NULL) {
     return FEMU_STORE_ERR_OOM;
+  }
+
+  if (all_unique && (exact || cur->count < FEMU_BTREE_MAX_KEYS)) {
+    for (uint32_t i = 0U; i < path_len; i++) path[i]->weight_fn = NULL; /* the path's sums change */
   }
 
   if (all_unique && exact) {

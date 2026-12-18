@@ -3,6 +3,7 @@
  * state of the program side by side (`Matcher`, `Threads`). */
 
 #include "femu_storage_glob.h"
+#include "femu_storage_glob_scan.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -57,32 +58,6 @@ static uint32_t *sg_chars(femu_slice_t s, femu_arena_t *arena, size_t *count) {
   return out;
 }
 
-/* `read_member`: the range a set member starting at `at` stands for and the index after it (`SG_NONE`: cut off). */
-static size_t sg_read_member(const uint32_t *chars, size_t len, size_t at, uint32_t *low, uint32_t *high) {
-  if (at >= len) return SG_NONE;
-  uint32_t lo = chars[at];
-  if (lo == '\\') {
-    if (at + 1U >= len) return SG_NONE;
-    lo = chars[at + 1U];
-    at += 2U;
-  } else {
-    at += 1U;
-  }
-  uint32_t hi = lo;
-  if (at + 1U < len && chars[at] == '-' && chars[at + 1U] != ']') {
-    hi = chars[at + 1U];
-    at += 2U;
-    if (hi == '\\') {
-      if (at >= len) return SG_NONE;
-      hi = chars[at];
-      at += 1U;
-    }
-  }
-  *low = lo;
-  *high = hi;
-  return at;
-}
-
 /* `Members`: where each member leads and where the set a member starts in closes, for the whole pattern at once. */
 typedef struct {
   size_t *next;  /* NULL when the pattern has no `[` */
@@ -100,7 +75,7 @@ static bool sg_members(const uint32_t *chars, size_t len, femu_arena_t *arena, s
   if (m->next == NULL || m->close == NULL) return false;
   for (size_t at = 0U; at < len; at++) {
     uint32_t lo, hi;
-    m->next[at] = sg_read_member(chars, len, at, &lo, &hi);
+    m->next[at] = femu_storage_glob_member(chars, len, at, SG_NONE, &lo, &hi);
   }
   for (size_t k = len; k > 0U; k--) {
     size_t at = k - 1U;
@@ -135,7 +110,7 @@ static size_t sg_class(const uint32_t *chars, size_t len, const sg_members_t *m,
     }
     first = false;
     uint32_t lo, hi;
-    size_t after = sg_read_member(chars, len, member, &lo, &hi);
+    size_t after = femu_storage_glob_member(chars, len, member, SG_NONE, &lo, &hi);
     if (after == SG_NONE) return SG_NONE;
     if (ranges != NULL) {
       ranges[n][0] = lo;
@@ -167,7 +142,7 @@ bool femu_st_glob_refusal(femu_slice_t pattern, char *msg, size_t cap) {
     m.close = close;
     for (size_t at = 0U; at < len; at++) {
       uint32_t lo, hi;
-      next[at] = sg_read_member(chars, len, at, &lo, &hi);
+      next[at] = femu_storage_glob_member(chars, len, at, SG_NONE, &lo, &hi);
     }
     for (size_t k = len; k > 0U; k--) {
       size_t at = k - 1U;

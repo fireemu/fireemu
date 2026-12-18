@@ -515,7 +515,7 @@ verify_kernel "femu_fs_segment_lane" "native/services/femu_fs_segment.h" femu_fs
 verify_kernel "femu_fs_aggregation_order_lane" "native/services/femu_fs_aggregation_order.h" femu_fs_path_order_bytes
 verify_kernel "femu_fs_create_bytes_lane" "native/services/femu_fs_create_bytes.h" femu_fs_create_bytes_text
 verify_kernel "femu_pipeline_value_wire_lane" "native/services/femu_pipeline_value_wire.h" femu_pipeline_unpadded femu_pipeline_first_kind femu_pipeline_digits_valid
-verify_kernel "femu_storage_quota_scan" "native/services/femu_storage_quota_scan.h" femu_storage_quota_admits femu_storage_quota_key_at femu_storage_quota_key_find femu_storage_quota_digits_end femu_storage_quota_size_value
+verify_kernel "femu_storage_quota_scan" "native/services/femu_storage_quota_scan.h" femu_storage_quota_admits femu_storage_quota_key_at femu_storage_quota_key_find femu_storage_quota_digits_end femu_storage_quota_size_value femu_storage_quota_counted
 verify_kernel "femu_storage_pal_lane" "native/services/femu_storage_pal.h" femu_storage_bucket_problem
 verify_kernel "femu_fs_json_syntax_lane" "native/services/femu_fs_json_syntax.h" femu_fs_json_syntax_ends_with
 verify_kernel "femu_storage_form_scan" "native/services/femu_storage_form_scan.h" femu_storage_form_space_len femu_storage_form_last_char_start femu_storage_form_char_len femu_storage_form_malformed_len femu_storage_form_lead_end femu_storage_form_trail_start femu_storage_form_at femu_storage_form_find
@@ -526,6 +526,19 @@ verify_kernel "femu_fs_webchannel_lane" "native/services/femu_fs_webchannel.c" c
 verify_kernel "femu_storage_config_lane" "native/services/femu_storage_config.c" sc_is_space sr_hex sr_is_json_api
 verify_kernel "femu_storage_xml_lane" "native/services/femu_storage_xml.c" sx_is_space sx_nibble sx_sat_add sx_unreserved
 verify_kernel "femu_storage_md5" "native/services/femu_storage_md5.h" st_md5_init
+verify_kernel "femu_storage_name_hash" "native/services/femu_storage_name_hash.h" femu_storage_name_hash
+verify_kernel "femu_cow_btree_sat_add" "native/store/femu_cow_btree.h" femu_btree_sat_add
+verify_kernel "femu_storage_cors_text" "native/services/femu_storage_cors_text.h" femu_storage_cors_method_ok femu_storage_cors_origin_ok femu_storage_cors_header_ok
+verify_kernel "femu_storage_escape_scan" "native/services/femu_storage_escape_scan.h" femu_storage_escapes_ok
+verify_kernel "femu_fs_text_scan" "native/services/femu_fs_text_scan.h" femu_fs_export_segment_ok femu_fs_admin_id_ok femu_fs_proper_suffix
+verify_kernel "femu_fs_webchannel_utf16" "native/services/femu_fs_webchannel.c" femu_wc_utf16_units femu_wc_decimal_digits
+verify_kernel "femu_storage_bytes_order" "native/services/femu_storage_bytes_order.h" femu_storage_bytes_cmp
+verify_kernel "femu_fs_utf16" "native/services/femu_fs_utf16.h" femu_fs_utf16_units
+verify_kernel "femu_storage_bucket_name" "native/services/femu_storage_bucket_name.h" femu_storage_bucket_chars_ok femu_storage_bucket_components_ok femu_storage_bucket_ip_shaped femu_storage_bucket_google femu_storage_bucket_rule
+verify_kernel "femu_fs_scalar" "native/services/femu_fs_scalar.h" femu_fs_splitmix64 femu_fs_decimal_digits femu_fs_budget_raise
+verify_kernel "femu_fs_index_id" "native/services/femu_fs_index_id.h" femu_fs_index_id_ok
+verify_kernel "femu_storage_glob_scan" "native/services/femu_storage_glob_scan.h" femu_storage_glob_member
+verify_kernel "femu_fs_duration" "native/services/femu_fs_duration.h" femu_fs_duration_parse
 # end lane prove-services-store
 # femu-registry-end
 schedule_kernels

@@ -2,6 +2,10 @@
  * `crates/fireemu-adapter-grpc/src/webchannel.rs`; line numbers below are that file's unless named otherwise. */
 
 #include "femu_fs_webchannel_policy.h"
+#include "femu_fs_utf16.h"
+#include "femu_fs_scalar.h"
+
+#include <stddef.h>
 
 /* The status-code table's index of `code` (an unknown code reads as UNKNOWN, 2). */
 static uint32_t code_index(uint32_t code)
@@ -15,6 +19,23 @@ static bool is_trim_space(uint8_t c)
   _ensures(return == (c == 32 || (c >= 9 && c <= 13)))
 {
   return c == 32U || (c >= 9U && c <= 13U);
+}
+
+/* The UTF-16 code units of UTF-8 `text` (femu_fs_utf16_units). */
+uint64_t femu_wc_utf16_units(_array const uint8_t *text, size_t len)
+  _requires(len <= text._length && (_specint)len <= 4611686018427387903)
+  _ensures((_specint)return == (_specint)_inline_pulse(FemuFsUtf16.units (reveal val_text) $((_specint)len)))
+{
+  return femu_fs_utf16_units(text, len);
+}
+
+/* The decimal digits of `value` (femu_fs_decimal_digits). */
+size_t femu_wc_decimal_digits(uint64_t value)
+  _ensures(return >= 1 && return <= 20)
+  _ensures((_specint)value < (_specint)_inline_pulse(FemuFsScalar.pow10 (SizeT.v $(return))))
+  _ensures(return == 1 || (_specint)_inline_pulse(FemuFsScalar.pow10 (SizeT.v $(return) - 1)) <= (_specint)value)
+{
+  return femu_fs_decimal_digits(value);
 }
 
 /* Only these, and the backchannel delivery policy, are registered for PAL translation. */
@@ -62,24 +83,7 @@ bool femu_wc_channel_path(femu_slice_t path, bool *is_listen) {
 }
 
 /* 1515: every leading byte is one unit, a four-byte scalar's leading byte one more. */
-size_t femu_wc_utf16_units(const uint8_t *text, size_t len) {
-  size_t units = 0U;
-  for (size_t i = 0U; i < len; i++) {
-    uint8_t b = text[i];
-    if ((b & 0xC0U) != 0x80U) units++;
-    if (b >= 0xF0U) units++;
-  }
-  return units;
-}
 
-size_t femu_wc_decimal_digits(uint64_t value) {
-  size_t digits = 1U;
-  while (value >= 10U) {
-    value /= 10U;
-    digits++;
-  }
-  return digits;
-}
 
 bool femu_wc_parse_u64(femu_slice_t text, uint64_t *out) {
   size_t i = 0U;
@@ -99,7 +103,7 @@ bool femu_wc_parse_u64(femu_slice_t text, uint64_t *out) {
 
 /* 1526 `chunk`. */
 bool femu_wc_frame(femu_slice_t text, femu_arena_t *arena, femu_slice_t *out) {
-  size_t units = femu_wc_utf16_units(text.ptr, text.len);
+  size_t units = (size_t)femu_wc_utf16_units(text.ptr, text.len);
   size_t digits = femu_wc_decimal_digits((uint64_t)units);
   if (text.len > SIZE_MAX - digits - 2U) return false;
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, digits + 1U + text.len + 1U);
@@ -592,7 +596,7 @@ static bool pending_batch(const femu_wc_session_t *s, uint64_t cursor, size_t *f
   for (size_t j = i; j < s->out_count; j++) {
     size_t sep = n != 0U ? 1U : 0U;
     size_t cand_bytes = body_bytes + sep + s->out[j].len;
-    size_t cand_units = body_units + sep + femu_wc_utf16_units(s->out[j].text, s->out[j].len);
+    size_t cand_units = body_units + sep + (size_t)femu_wc_utf16_units(s->out[j].text, s->out[j].len);
     if (cand_bytes + femu_wc_decimal_digits((uint64_t)cand_units) + 1U > FEMU_WC_MAX_BACKCHANNEL_BATCH_BYTES) break;
     body_bytes = cand_bytes;
     body_units = cand_units;

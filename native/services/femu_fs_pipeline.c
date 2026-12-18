@@ -1,3 +1,5 @@
+#include "femu_fs_scalar.h"
+#include "femu_fs_aggregation_order.h"
 #include "femu_fs_pipeline.h"
 #include "femu_pipeline_pal.h"
 #include "femu_fs_pipeline_args.h"
@@ -508,16 +510,10 @@ static Error replace_text(const Env *env, femu_slice_t x, femu_slice_t find, fem
   return FEMU_SVC_OK;
 }
 
-static uint64_t splitmix(uint64_t *state) {
-  uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
-  z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-  z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
-  return z ^ (z >> 31);
-}
 
 static uint64_t draw_below(uint64_t *rng, uint64_t bound) {
   uint64_t draw;
-  do { draw = splitmix(rng); } while (draw >= UINT64_MAX - UINT64_MAX % bound);
+  do { draw = femu_fs_splitmix64(rng); } while (draw >= UINT64_MAX - UINT64_MAX % bound);
   return draw % bound;
 }
 
@@ -1432,7 +1428,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     return FEMU_SVC_OK;
   }
   if (!n && is(op, "current_document")) { *out = row->fields_map; return FEMU_SVC_OK; }
-  if (!n && is(op, "rand")) { *out = real((double)(splitmix(env->expression_rng) >> 11) * 0x1p-53); return FEMU_SVC_OK; }
+  if (!n && is(op, "rand")) { *out = real((double)(femu_fs_splitmix64(env->expression_rng) >> 11) * 0x1p-53); return FEMU_SVC_OK; }
   if (!n && is(op, "autogen_document_id")) {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     uint8_t *id = femu_arena_alloc(env->arena, 20);
@@ -2110,7 +2106,7 @@ static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size
   if (!*started) {
     uint64_t state = (env->daemon_seed ^ UINT64_C(0x53414d504c45)) +
                      (*env->sample_requests)++ * UINT64_C(0x9e3779b97f4a7c15);
-    *seed = splitmix(&state);
+    *seed = femu_fs_splitmix64(&state);
     *started = true;
   }
   uint64_t rng = *seed ^ UINT64_C(0x53414d504c450000) ^ stage;
@@ -2126,7 +2122,7 @@ static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size
     size_t kept = 0;
     double threshold = number(size) * 0x1p53;
     for (size_t i = 0; threshold && i < *n; ++i)
-      if ((double)(splitmix(&rng) >> 11) < threshold) rows[kept++] = rows[i];
+      if ((double)(femu_fs_splitmix64(&rng) >> 11) < threshold) rows[kept++] = rows[i];
     *n = kept;
   }
   return FEMU_SVC_OK;
@@ -2310,14 +2306,7 @@ static bool language_tag(femu_slice_t tag) {
 }
 
 int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b) {
-  size_t n = a.len < b.len ? a.len : b.len;
-  for (size_t i = 0; i < n; ++i) {
-    if (a.ptr[i] == b.ptr[i]) continue;
-    if (a.ptr[i] == '/') return -1;
-    if (b.ptr[i] == '/') return 1;
-    return a.ptr[i] < b.ptr[i] ? -1 : 1;
-  }
-  return a.len < b.len ? -1 : a.len > b.len;
+  return femu_fs_path_order_bytes(a.ptr, a.len, b.ptr, b.len);
 }
 
 Error femu_pipeline_sort_value(const Env *env, const Row *row, const Json *expr, Value *out) {
@@ -2810,7 +2799,7 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
 
 uint64_t femu_pipeline_expression_seed(uint64_t seed, uint64_t request) {
   uint64_t state = (seed ^ UINT64_C(0x0045585052524e47)) + request * UINT64_C(0x9e3779b97f4a7c15);
-  return splitmix(&state);
+  return femu_fs_splitmix64(&state);
 }
 
 Error femu_pipeline_transform(const Env *env, const Json *stages, Row **rows, size_t *count) {

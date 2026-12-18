@@ -853,6 +853,13 @@ harness verification/cbmc/verify_http1_framing.c proof_transfer_parameters 0 "-D
 harness verification/cbmc/verify_http1_framing.c proof_quoted_string 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_chunk_ext 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_absolute_form 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 16"
+# lane prove-services-store: vector distances against the reference's checked forms, bit for bit (PAL cannot state floats)
+# The sqrt and division circuits are what cost: those harnesses take one component, the dot product two.
+harness verification/cbmc/verify_vector_distance.c proof_vector_dot 1 "" "--unwind 3"
+for fn in proof_vector_euclidean proof_vector_euclidean_symmetric proof_vector_cosine proof_vector_scale proof_vector_pipeline_cosine; do
+  harness verification/cbmc/verify_vector_distance.c "$fn" 1 "-DFEMU_VD_N=1U" "--unwind 2"
+done
+# end lane prove-services-store
 # femu-registry-end
 }
 

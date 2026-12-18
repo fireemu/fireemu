@@ -5,7 +5,8 @@
  * a local bound on the object data the Storage store retains, live and noncurrent generations of every bucket
  * together. The total is not kept beside the store: it is read from the store itself each time it is needed, so a
  * write that fails half-way (out of memory, a refused event) cannot leave it wrong, and a restore or a reset needs no
- * bookkeeping. */
+ * bookkeeping. The B-tree caches the sums of its nodes (femu_btree_weight_sum), so reading it costs the nodes written
+ * since the last read. */
 
 #include <stdbool.h>
 #include <stdint.h>

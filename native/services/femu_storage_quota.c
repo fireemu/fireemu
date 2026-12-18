@@ -11,22 +11,13 @@ uint64_t femu_storage_quota_key_size(const femu_cow_btree_t *store, femu_slice_t
   return femu_btree_get(store, key, &record) ? femu_storage_quota_record_size(record) : 0U;
 }
 
-static bool quota_sum_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
-  (void)key;
-  uint64_t *sum = (uint64_t *)ctx;
-  uint64_t size = femu_storage_quota_record_size(val);
-  *sum = size > UINT64_MAX - *sum ? UINT64_MAX : *sum + size;
-  return true;
+/* A record's share of the bound: its size when it is a live or noncurrent generation. */
+static uint64_t quota_weight(femu_slice_t key, femu_slice_t val) {
+  return femu_storage_quota_counted(key.ptr, key.len) ? femu_storage_quota_record_size(val) : 0U;
 }
 
 uint64_t femu_storage_quota_stored_bytes(const femu_cow_btree_t *store) {
-  /* Live records sort in `[obj/, obj0)`, noncurrent ones in `[ver/, ver0)` (`'0'` follows `'/'`). */
-  static const char *const k_ranges[2][2] = {{"obj/", "obj0"}, {"ver/", "ver0"}};
-  uint64_t sum = 0U;
-  for (size_t r = 0U; r < 2U; r++) {
-    (void)femu_btree_range_scan(store, (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr(k_ranges[r][0])},
-                                (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(k_ranges[r][1])}, false,
-                                0U, 0U, quota_sum_cb, &sum);
-  }
-  return sum;
+  /* Live records sort in `[obj/, obj0)`, noncurrent ones in `[ver/, ver0)`; the tree keeps the sums of its nodes, so
+   * a write costs the nodes on its path rather than a scan of the whole store. */
+  return femu_btree_weight_sum(store, quota_weight);
 }

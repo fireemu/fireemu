@@ -7,6 +7,8 @@
 #include "femu_services_internal.h"
 #include "femu_storage_scan.h"
 #include "femu_storage_versions_scan.h"
+#include "femu_storage_name_hash.h"
+#include "femu_crypto.h"
 
 /* --- Bucket configuration --- */
 
@@ -241,9 +243,15 @@ typedef struct {
   vs_mask_t *sub; /* NULL: the whole value */
 } vs_mask_entry_t;
 
+/* The entries in insertion order, and an open-addressing table of their positions (plus one; 0 is a free slot) keyed
+ * by femu_storage_name_hash under `base`, at most half full, so that finding a name takes constant time whatever the
+ * number of names a request lists. */
 struct vs_mask {
   vs_mask_entry_t *entries;
   size_t count, cap;
+  size_t *slots;
+  size_t nslots; /* a power of two, at least twice `cap`; 0 before the first name */
+  uint64_t base; /* below FEMU_STORAGE_NAME_HASH_PRIME */
 };
 
 static femu_slice_t vs_trim(femu_slice_t s) {
@@ -252,11 +260,26 @@ static femu_slice_t vs_trim(femu_slice_t s) {
   return femu_slice_from_bytes(s.ptr + start, end - start);
 }
 
-static vs_mask_entry_t *vs_mask_find(vs_mask_t *m, femu_slice_t name) {
-  for (size_t i = 0U; i < m->count; i++) {
-    if (femu_slice_eq(m->entries[i].name, name)) return &m->entries[i];
-  }
-  return NULL;
+/* The slot that holds `name`, or the free slot where it belongs. Needs `nslots > 0`. */
+static size_t vs_mask_slot(const vs_mask_t *m, femu_slice_t name) {
+  size_t mask = m->nslots - 1U;
+  size_t at = (size_t)femu_storage_name_hash(m->base, name.ptr, name.len) & mask;
+  while (m->slots[at] != 0U && !femu_slice_eq(m->entries[m->slots[at] - 1U].name, name)) at = (at + 1U) & mask;
+  return at;
+}
+
+static vs_mask_entry_t *vs_mask_find(const vs_mask_t *m, femu_slice_t name) {
+  if (m->nslots == 0U) return NULL;
+  size_t at = vs_mask_slot(m, name);
+  return m->slots[at] == 0U ? NULL : &m->entries[m->slots[at] - 1U];
+}
+
+static vs_mask_t *vs_mask_new(femu_arena_t *arena, uint64_t base) {
+  vs_mask_t *m = (vs_mask_t *)femu_arena_alloc(arena, sizeof(*m));
+  if (m == NULL) return NULL;
+  memset(m, 0, sizeof(*m));
+  m->base = base;
+  return m;
 }
 
 /* Inserts or replaces `name` (BTreeMap::insert). `false` when out of memory. */
@@ -269,14 +292,20 @@ static bool vs_mask_put(vs_mask_t *m, femu_slice_t name, vs_mask_t *sub, femu_ar
   if (m->count == m->cap) {
     size_t cap = m->cap == 0U ? 4U : m->cap * 2U;
     vs_mask_entry_t *n = (vs_mask_entry_t *)femu_arena_alloc(arena, cap * sizeof(*n));
-    if (n == NULL) return false;
+    size_t *slots = (size_t *)femu_arena_alloc(arena, 2U * cap * sizeof(*slots));
+    if (n == NULL || slots == NULL) return false;
     if (m->count > 0U) memcpy(n, m->entries, m->count * sizeof(*n));
+    memset(slots, 0, 2U * cap * sizeof(*slots));
     m->entries = n;
     m->cap = cap;
+    m->slots = slots;
+    m->nslots = 2U * cap;
+    for (size_t i = 0U; i < m->count; i++) m->slots[vs_mask_slot(m, m->entries[i].name)] = i + 1U;
   }
   m->entries[m->count].name = name;
   m->entries[m->count].sub = sub;
   m->count++;
+  m->slots[vs_mask_slot(m, name)] = m->count;
   return true;
 }
 
@@ -321,9 +350,8 @@ static bool vs_mask_add(vs_mask_t *m, femu_slice_t selector, femu_arena_t *arena
   if (existing != NULL && existing->sub == NULL) return true; /* A name selected whole stays whole. */
   vs_mask_t *sub = existing != NULL ? existing->sub : NULL;
   if (sub == NULL) {
-    sub = (vs_mask_t *)femu_arena_alloc(arena, sizeof(*sub));
+    sub = vs_mask_new(arena, m->base);
     if (sub == NULL) return false;
-    memset(sub, 0, sizeof(*sub));
   }
   if (rest.ptr[0] == '(') {
     femu_slice_t inner = femu_slice_from_bytes(rest.ptr + 1U, rest.len - 1U);
@@ -353,13 +381,14 @@ static bool vs_project(const femu_json_val_t *v, const vs_mask_t *mask, femu_are
     return true;
   }
   if (v->kind != FEMU_JSON_OBJECT) return true;
+  const vs_mask_entry_t *any = vs_mask_find(mask, femu_slice_from_cstr("*"));
   size_t n = v->u.object_val.count, kept = 0U;
   femu_json_member_t *members = (femu_json_member_t *)femu_arena_alloc(arena, (n + 1U) * sizeof(*members));
   if (members == NULL) return false;
   for (size_t i = 0U; i < n; i++) {
     const femu_json_member_t *mem = &v->u.object_val.members[i];
-    vs_mask_entry_t *sel = vs_mask_find((vs_mask_t *)mask, mem->key);
-    if (sel == NULL) sel = vs_mask_find((vs_mask_t *)mask, femu_slice_from_cstr("*"));
+    const vs_mask_entry_t *sel = vs_mask_find(mask, mem->key);
+    if (sel == NULL) sel = any;
     if (sel == NULL) continue;
     members[kept].key = mem->key;
     if (sel->sub == NULL) {
@@ -377,8 +406,16 @@ static bool vs_project(const femu_json_val_t *v, const vs_mask_t *mask, femu_are
 }
 
 bool femu_st_fields_project(femu_slice_t json, femu_slice_t spec, femu_arena_t *arena, femu_slice_t *out) {
+  uint8_t seed[8];
+  uint64_t base = 0U;
+  if (femu_crypto_random_bytes(seed, sizeof(seed))) {
+    for (size_t i = 0U; i < sizeof(seed); i++) base = (base << 8) | seed[i];
+  }
+  base %= FEMU_STORAGE_NAME_HASH_PRIME;
+  if (base < 2U) base = 131U; /* no entropy: still correct, only predictable */
   vs_mask_t mask;
   memset(&mask, 0, sizeof(mask));
+  mask.base = base;
   if (!vs_mask_add_all(&mask, spec, arena, 0U)) return false;
   femu_json_val_t root, projected;
   femu_slice_t copy = femu_svc_arena_dup(arena, json);

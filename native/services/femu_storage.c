@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "femu_storage_bucket_name.h"
 #include "femu_services_internal.h"
 #include "femu_fault_plan.h"
 #include "femu_appcheck.h"
@@ -3428,18 +3429,9 @@ static const char *se_object_name_violation(femu_slice_t name) {
   }
 }
 
-static bool se_has_empty_path_segment(femu_slice_t path) {
-  return femu_storage_empty_segment(path.ptr, path.len);
-}
 
-static bool se_header_safe(femu_slice_t v) {
-  return femu_storage_header_safe(v.ptr, v.len);
-}
 
 /* `HeaderValue::to_str`: visible ASCII and tab only. A value that is not text is left out, as the reference does. */
-static bool se_header_text(femu_slice_t v) {
-  return femu_storage_header_text(v.ptr, v.len, true);
-}
 
 /* Returns `false` (after writing the 400) when the bucket or the object name is refused. */
 static bool se_names_ok(se_ctx_t *c, femu_slice_t bucket, const femu_slice_t *opt_name) {
@@ -3687,9 +3679,6 @@ static bool se_csv_contains(femu_slice_t csv, femu_slice_t tok, bool constant_ti
   return matched;
 }
 
-static size_t se_csv_count(femu_slice_t csv) {
-  return (size_t)femu_storage_csv_count(csv.ptr, csv.len);
-}
 
 /* Moves the reserved download-token key out of the custom metadata into the token list: empty and
  * over-long entries are dropped, duplicates collapse and at most 32 tokens are kept. */
@@ -3701,7 +3690,7 @@ static bool se_extract_download_tokens(femu_arena_t *arena, se_obj_meta_t *m) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, m->download_tokens.len + joined.len + 2U);
   (void)femu_sbuf_put(&b, m->download_tokens.ptr, m->download_tokens.len);
-  size_t count = se_csv_count(m->download_tokens);
+  size_t count = (size_t)femu_storage_csv_count(m->download_tokens.ptr, m->download_tokens.len);
   size_t p = 0U;
   while (p <= joined.len) {
     size_t st = p;
@@ -4932,37 +4921,6 @@ static void se_gate(se_ctx_t *c, int surface, femu_slice_t bucket, femu_slice_t 
   c->gate_writes = writes;
 }
 
-/* Cloud Storage's naming rules (reference `name::bucket_name_violation`): `true` when the name breaks one. */
-static bool se_gcs_bucket_name_invalid(femu_slice_t name) {
-  if (name.len < 3U || name.len > FEMU_STORAGE_BUCKET_BYTES) return true;
-  for (size_t i = 0U; i < name.len; i++) {
-    uint8_t ch = name.ptr[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')) return true;
-  }
-  uint8_t first = name.ptr[0], last = name.ptr[name.len - 1U];
-  if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) ||
-      !((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9'))) {
-    return true;
-  }
-  /* Dot-separated components of 1 to 63 bytes; four components that each read as a `u8` look like an IP address. */
-  size_t start = 0U, parts = 0U;
-  bool all_u8 = true;
-  for (size_t i = 0U; i <= name.len; i++) {
-    if (i < name.len && name.ptr[i] != '.') continue;
-    size_t len = i - start;
-    if (len == 0U || len > 63U) return true;
-    uint64_t v = 0ULL;
-    if (!se_parse_usize(femu_slice_from_bytes(name.ptr + start, len), &v) || v > 255ULL) all_u8 = false;
-    parts++;
-    start = i + 1U;
-  }
-  if (name.len >= 4U && memcmp(name.ptr, "goog", 4U) == 0) return true;
-  for (size_t i = 0U; i + 6U <= name.len; i++) {
-    if (memcmp(name.ptr + i, "google", 6U) == 0) return true;
-  }
-  return parts == 4U && all_u8;
-}
-
 static bool se_first_key_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   (void)key;
   (void)val;
@@ -5048,7 +5006,7 @@ static bool se_bucket_gate(se_ctx_t *c) {
   size_t count = c->gate_dst.len > 0U ? 2U : 1U;
   for (size_t i = 0U; i < count; i++) {
     /* A name the store itself refuses is answered by the handlers as before. */
-    if (femu_storage_bucket_violation(named[i]) == NULL && se_gcs_bucket_name_invalid(named[i]) &&
+    if (femu_storage_bucket_violation(named[i]) == NULL && femu_storage_bucket_rule(named[i].ptr, named[i].len) != 0U &&
         !se_bucket_exists(c, named[i])) {
       c->invalid_bucket_refused = true;
       (void)se_invalid_bucket_answer(c, c->gate_surface, named[i]);
@@ -5352,9 +5310,9 @@ static const char *se_apply_patch(se_ctx_t *c,
     }
   }
   /* A JSON type stays in the metadata document, including when the document belongs to a resumable upload. */
-  if (!femu_storage_content_type_fits(true, m->content_type.len) || !se_header_safe(m->content_type) ||
-      !se_header_safe(m->content_disposition) || !se_header_safe(m->content_encoding) || !se_header_safe(m->content_language) ||
-      !se_header_safe(m->cache_control)) {
+  if (!femu_storage_content_type_fits(true, m->content_type.len) || !femu_storage_header_safe(m->content_type.ptr, m->content_type.len) ||
+      !femu_storage_header_safe(m->content_disposition.ptr, m->content_disposition.len) || !femu_storage_header_safe(m->content_encoding.ptr, m->content_encoding.len) || !femu_storage_header_safe(m->content_language.ptr, m->content_language.len) ||
+      !femu_storage_header_safe(m->cache_control.ptr, m->cache_control.len)) {
     return "invalid metadata: a header field holds a control character or is too long";
   }
   const char *custom_key = kind == SE_PATCH_RESTORE ? "customMetadata" : "metadata";
@@ -5518,7 +5476,7 @@ static void se_production_media_headers(se_ctx_t *c, const se_obj_meta_t *m, se_
   for (size_t i = 0U; i < m->custom_count; i++) {
     const char *name = (const char *)se_fmt(c, "x-goog-meta-%.*s", (int)m->custom[i].key.len,
                                             (const char *)m->custom[i].key.ptr).ptr;
-    if (name != NULL && se_header_safe(m->custom[i].key) && se_header_safe(m->custom[i].val)) {
+    if (name != NULL && femu_storage_header_safe(m->custom[i].key.ptr, m->custom[i].key.len) && femu_storage_header_safe(m->custom[i].val.ptr, m->custom[i].val.len)) {
       se_hdr_out(c, name, m->custom[i].val);
     }
   }
@@ -5589,13 +5547,13 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
                                         (const char *)m->crc32c_b64.ptr, (int)m->md5_b64.len,
                                         (const char *)m->md5_b64.ptr));
   const char *ct = (const char *)se_fmt(c, "%.*s", (int)m->content_type.len, (const char *)m->content_type.ptr).ptr;
-  if (ct == NULL || ct[0] == '\0' || !se_header_safe(m->content_type)) ct = "application/octet-stream";
+  if (ct == NULL || ct[0] == '\0' || !femu_storage_header_safe(m->content_type.ptr, m->content_type.len)) ct = "application/octet-stream";
   if (style != SE_MEDIA_EMULATOR) se_production_media_headers(c, m, style);
   else if (m->mpu_tag.len) {
     se_multipart_headers(c, m);
     for (size_t i = 0; i < m->custom_count; i++) {
       femu_slice_t key = m->custom[i].key;
-      if (se_header_safe(key) && se_header_safe(m->custom[i].val)) {
+      if (femu_storage_header_safe(key.ptr, key.len) && femu_storage_header_safe(m->custom[i].val.ptr, m->custom[i].val.len)) {
         const char *header = (const char *)se_fmt(c, "x-goog-meta-%.*s", (int)key.len, key.ptr).ptr;
         if (header != NULL) se_hdr_out(c, header, m->custom[i].val);
       }
@@ -5676,7 +5634,7 @@ static bool se_collect_listing(se_ctx_t *c,
     if (hide_empty_segments) {
       bool slash = entry.len > 0U && entry.ptr[entry.len - 1U] == '/';
       size_t length = femu_storage_entry_length(entry.len, folded, slash);
-      if (length == 0U || se_has_empty_path_segment(femu_slice_from_bytes(entry.ptr, length))) continue;
+      if (length == 0U || femu_storage_empty_segment(entry.ptr, length)) continue;
     }
     if (out->count > 0U && femu_slice_eq(out->entries[out->count - 1U], entry)) continue;
     out->entries[out->count] = entry;
@@ -5771,7 +5729,7 @@ static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
   }
   if (prefix.len > 0U) {
     femu_slice_t inner = femu_slice_from_bytes(prefix.ptr, prefix.len - 1U);
-    if (inner.len == 0U || se_has_empty_path_segment(inner)) return se_fb_empty_path_segment(c);
+    if (inner.len == 0U || femu_storage_empty_segment(inner.ptr, inner.len)) return se_fb_empty_path_segment(c);
   }
   femu_slice_t rule_path = prefix.len > 0U ? femu_slice_from_bytes(prefix.ptr, prefix.len - 1U) : prefix;
   /* Strict refuses a page size it cannot read and a page token that is no Base64 of a name instead of listing
@@ -6201,7 +6159,7 @@ static bool se_mint_token(se_ctx_t *c, se_obj_meta_t *m) {
     m->download_tokens = tok;
     return true;
   }
-  if (se_csv_count(m->download_tokens) >= SE_MAX_DOWNLOAD_TOKENS) return true;
+  if ((size_t)femu_storage_csv_count(m->download_tokens.ptr, m->download_tokens.len) >= SE_MAX_DOWNLOAD_TOKENS) return true;
   if (c->strict) {
     /* Production lists the newest token first (reference `add_download_token` with `production_order`). */
     m->download_tokens = se_fmt(c, "%.*s,%.*s", (int)tok.len, (const char *)tok.ptr, (int)m->download_tokens.len,
@@ -6215,7 +6173,7 @@ static bool se_mint_token(se_ctx_t *c, se_obj_meta_t *m) {
 
 static bool se_fb_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (femu_storage_unreadable_name(name.ptr, name.len)) return se_fb_object_not_found(c);
-  if (se_has_empty_path_segment(name)) return se_fb_empty_path_segment(c);
+  if (femu_storage_empty_segment(name.ptr, name.len)) return se_fb_empty_path_segment(c);
   se_obj_meta_t m;
   bool found = false;
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
@@ -6332,7 +6290,7 @@ static bool se_fb_token_command(se_ctx_t *c, femu_slice_t bucket, bool has_name,
   if (!found) return se_plain_status(c, 404U);
   if (creating) {
     if (!se_is(create, "true")) return se_plain_status(c, 400U);
-    if (c->strict && se_csv_count(m.download_tokens) >= SE_MAX_DOWNLOAD_TOKENS) {
+    if (c->strict && (size_t)femu_storage_csv_count(m.download_tokens.ptr, m.download_tokens.len) >= SE_MAX_DOWNLOAD_TOKENS) {
       return se_fb_err(c, 400U, femu_slice_from_cstr("custom metadata too large"));
     }
     m.metageneration++;
@@ -6584,7 +6542,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     if (!se_session_metadata_ok(c, doc, false, ct)) return true;
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     if (jct == NULL || jct->kind != FEMU_JSON_STRING) (void)se_fwd(c, "x-goog-upload-header-content-type", &ct);
-    if (!se_header_safe(ct) || ct.len > 255U) ct = femu_slice_from_cstr("");
+    if (!femu_storage_header_safe(ct.ptr, ct.len) || ct.len > 255U) ct = femu_slice_from_cstr("");
     se_hashes_t declared;
     if (!se_session_declared(c, doc, false, &declared)) return true;
     femu_storage_upload_t *u = se_open_session(c, false, bucket, name, ct, trim_ascii_ws(c->req->body));
@@ -6769,10 +6727,10 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     const femu_json_val_t *named = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     declared = named != NULL && named->kind == FEMU_JSON_STRING ? named->u.str_val : media_ct;
     if (c->strict && (named == NULL || named->kind != FEMU_JSON_STRING) &&
-        femu_storage_content_type_fits(true, media_ct.len) && se_header_safe(media_ct)) {
+        femu_storage_content_type_fits(true, media_ct.len) && femu_storage_header_safe(media_ct.ptr, media_ct.len)) {
       m.content_type = media_ct;
     }
-  } else if (content_type.len > 0U && content_type.len <= 255U && se_header_safe(content_type)) {
+  } else if (content_type.len > 0U && content_type.len <= 255U && femu_storage_header_safe(content_type.ptr, content_type.len)) {
     m.content_type = content_type;
   }
   /* Resolve the one-shot upload's type before rules and finalization see the incoming object. */
@@ -8243,7 +8201,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   if (resumable && !se_session_metadata_ok(c, doc, true, content_type)) return true;
   se_pre_t pre;
   if (!se_preconditions(c, "if", &pre)) return true;
-  if (!femu_storage_content_type_fits(from_data_part, content_type.len) || !se_header_safe(content_type)) {
+  if (!femu_storage_content_type_fits(from_data_part, content_type.len) || !femu_storage_header_safe(content_type.ptr, content_type.len)) {
     content_type = femu_slice_from_cstr("");
     from_data_part = false;
   }
@@ -8256,7 +8214,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     /* Strict keeps the starter's origin for the session's 499 (reference `set_upload_origin`); one that does not fit
      * is not kept. */
     femu_slice_t starter_origin = femu_slice_from_cstr("");
-    if (c->strict && se_hdr(c, "origin", &starter_origin) && se_header_safe(starter_origin)) {
+    if (c->strict && se_hdr(c, "origin", &starter_origin) && femu_storage_header_safe(starter_origin.ptr, starter_origin.len)) {
       (void)se_slot_set_text(u->origin, sizeof(u->origin), &u->origin_len, starter_origin);
     }
     se_hdr_out(c, "location",
@@ -8324,7 +8282,7 @@ static bool se_fwd_header(const se_ctx_t *c, femu_slice_t lower, femu_slice_t *o
   }
   bool kept_raw = se_is(lower, "authorization") || se_is(lower, "origin") || se_is(lower, "sec-fetch-site") ||
                   se_is(lower, "sec-fetch-dest") || se_is(lower, "referer") || se_is(lower, "cookie");
-  if (!kept_raw && !se_header_text(value)) return false;
+  if (!kept_raw && !femu_storage_header_text(value.ptr, value.len, true)) return false;
   *out = value;
   return true;
 }
@@ -8716,7 +8674,7 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   femu_slice_t content_type;
   /* The header's value becomes the object's type as sent, an empty one included (`req.header("content-type")`). */
   if (se_fwd(c, "content-type", &content_type) && femu_storage_content_type_fits(true, content_type.len) &&
-      se_header_safe(content_type)) {
+      femu_storage_header_safe(content_type.ptr, content_type.len)) {
     m.content_type = content_type;
   }
   m.custom_defined = true;
@@ -9299,8 +9257,8 @@ static bool se_route(se_ctx_t *c) {
                                se_find_session(c, false, id, bucket) != NULL;
         if (!se_principal(c, false)) return true;
         femu_slice_t query_name = femu_slice_from_cstr("");
-        if (has_name && !get && se_has_empty_path_segment(name)) return se_fb_empty_path_segment(c);
-        if (!has_name && !get && se_q(c, "name", &query_name) && se_has_empty_path_segment(query_name)) {
+        if (has_name && !get && femu_storage_empty_segment(name.ptr, name.len)) return se_fb_empty_path_segment(c);
+        if (!has_name && !get && se_q(c, "name", &query_name) && femu_storage_empty_segment(query_name.ptr, query_name.len)) {
           return se_fb_empty_path_segment(c);
         }
         if (femu_storage_bucket_violation(bucket) != NULL) {
@@ -9452,7 +9410,7 @@ static bool se_json_api_preflight(se_ctx_t *c, bool has_origin, femu_slice_t ori
   se_hdr_out(c, "access-control-max-age", femu_slice_from_cstr("3600"));
   if (has_origin) se_hdr_out(c, "access-control-allow-origin", origin);
   femu_slice_t requested;
-  if (se_hdr(c, "access-control-request-headers", &requested) && se_header_text(requested)) {
+  if (se_hdr(c, "access-control-request-headers", &requested) && femu_storage_header_text(requested.ptr, requested.len, true)) {
     /* `split(',').map(str::trim).join(",")`. */
     femu_sbuf_t b;
     femu_sbuf_init(&b, c->arena, requested.len + 1U);
@@ -9479,8 +9437,8 @@ static bool se_configured_preflight(se_ctx_t *c, const femu_storage_bucket_cors_
                                     femu_slice_t origin, bool firebase) {
   se_hdr_out(c, "cache-control", femu_slice_from_cstr("private, max-age=0"));
   femu_slice_t method, requested = femu_slice_from_cstr("");
-  bool has_method = se_hdr(c, "access-control-request-method", &method) && se_header_text(method);
-  bool has_requested = se_hdr(c, "access-control-request-headers", &requested) && se_header_text(requested);
+  bool has_method = se_hdr(c, "access-control-request-method", &method) && femu_storage_header_text(method.ptr, method.len, true);
+  bool has_requested = se_hdr(c, "access-control-request-headers", &requested) && femu_storage_header_text(requested.ptr, requested.len, true);
   if (has_origin && has_method) {
     femu_storage_cors_headers_t matched;
     if (femu_storage_cors_preflight(cors, origin, method, has_requested, requested, c->arena, &matched)) {
@@ -9673,7 +9631,7 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   *out_header_count = 0U;
   c.host = femu_slice_from_cstr("127.0.0.1");
   femu_slice_t host;
-  if (se_hdr(&c, "host", &host) && host.len > 0U && host.len <= 255U && se_header_safe(host)) c.host = host;
+  if (se_hdr(&c, "host", &host) && host.len > 0U && host.len <= 255U && femu_storage_header_safe(host.ptr, host.len)) c.host = host;
 
   femu_slice_t origin = femu_slice_from_cstr("");
   bool has_origin = se_hdr(&c, "origin", &origin);
@@ -9705,7 +9663,7 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
     se_hdr_out(&c, "vary", femu_slice_from_cstr("Origin, Access-Control-Request-Headers"));
     if (has_origin) se_hdr_out(&c, "access-control-allow-origin", origin);
-    if (se_hdr(&c, "access-control-request-headers", &requested) && se_header_safe(requested)) {
+    if (se_hdr(&c, "access-control-request-headers", &requested) && femu_storage_header_safe(requested.ptr, requested.len)) {
       se_hdr_out(&c, "access-control-allow-headers", requested);
     }
     return se_reply(&c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));

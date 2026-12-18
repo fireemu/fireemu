@@ -1,12 +1,8 @@
 #include <limits.h>
 
-/* Source diagnostics count UTF-16 units, while identifier limits count UTF-8 bytes. */
-static size_t fs_source_units(femu_slice_t s) {
-  size_t units = 0;
-  for (size_t i = 0; i < s.len; ++i)
-    if ((s.ptr[i] & 0xc0) != 0x80) units += s.ptr[i] >= 0xf0 ? 2U : 1U;
-  return units;
-}
+#include "femu_fs_utf16.h"
+
+/* Source diagnostics count UTF-16 units (femu_fs_utf16_units), while identifier limits count UTF-8 bytes. */
 
 static bool fs_source_reserved(femu_slice_t id) {
   return id.len >= 4 && !memcmp(id.ptr, "__", 2) && !memcmp(id.ptr + id.len - 2, "__", 2);
@@ -44,7 +40,7 @@ static bool fs_source_path(fs_check_t *c, femu_slice_t path, bool collection) {
                                          kind ? "Collection" : "Resource", (int)id.len, s + start));
     if (!large && id.len > 1500) large = kind ? "The kind / collection group can be at most 1,500 bytes." :
                                                 "Path element can be at most 1,500 bytes.";
-    units += fs_source_units(id) + 1;
+    units += (size_t)femu_fs_utf16_units(id.ptr, id.len) + 1;
     start = i + 1;
   }
   if (s[n - 1] == '/')

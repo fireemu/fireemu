@@ -28,9 +28,16 @@
   X(test_strict_storage7_denied_session_chunk) \
   X(test_strict_storage7_cancelled_query)      \
   X(test_strict_storage7_data_port_finalize_memory) \
-  X(test_strict_storage7_quota_matrix)
+  X(test_strict_storage7_quota_matrix)       \
+  X(test_strict_storage7_quota_cache_matches_scan) \
+  X(test_strict_storage7_quota_linear)       \
+  X(test_strict_storage7_fields_mask_linear) \
+  X(test_strict_storage7_signed_query_linear)
 
 #include "femu_storage_quota.h"
+#include "femu_storage_versions.h"
+#include "femu_storage_xml.h"
+#include <time.h>
 
 #define S7_OTHER_BUCKET "other-bucket"
 
@@ -925,4 +932,191 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_matrix(void) {
   fclose(fp);
   CHECK(rows >= 32U);
   CHECK(refused > 0U && refused < rows);
+}
+
+/* --- The stored total from the tree's cached sums (femu_btree_weight_sum) --- */
+
+static bool s7_scan_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
+  (void)key;
+  uint64_t *sum = (uint64_t *)ctx;
+  uint64_t size = femu_storage_quota_record_size(val);
+  *sum = size > UINT64_MAX - *sum ? UINT64_MAX : *sum + size;
+  return true;
+}
+
+/* The total as it was read before the cache: a scan of `[obj/, obj0)` and `[ver/, ver0)`. */
+static uint64_t s7_scan_total(const femu_cow_btree_t *store) {
+  static const char *const k_ranges[2][2] = {{"obj/", "obj0"}, {"ver/", "ver0"}};
+  uint64_t sum = 0U;
+  for (size_t r = 0U; r < 2U; r++) {
+    (void)femu_btree_range_scan(store, (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr(k_ranges[r][0])},
+                                (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(k_ranges[r][1])}, false,
+                                0U, 0U, s7_scan_cb, &sum);
+  }
+  return sum;
+}
+
+static uint64_t s7_rng = 0x9E3779B97F4A7C15ULL;
+static uint64_t s7_next(void) {
+  s7_rng ^= s7_rng << 13;
+  s7_rng ^= s7_rng >> 7;
+  s7_rng ^= s7_rng << 17;
+  return s7_rng;
+}
+
+/* Random writes, removals, checkpoints, restores and staged forks: the cached total equals the scan after each, in
+ * the live tree and in a fork (which shares the nodes and their sums). */
+static FEMU_TEST_NOINLINE void test_strict_storage7_quota_cache_matches_scan(void) {
+  static const char *const k_prefixes[] = {"obj/", "ver/", "obj", "ob/", "upl/", "verx", "o", ""};
+  femu_cow_btree_t tree, fork;
+  femu_btree_init(&tree);
+  for (unsigned step = 0U; step < 6000U; step++) {
+    uint64_t r = s7_next();
+    char key[32], val[64];
+    snprintf(key, sizeof(key), "%s%u", k_prefixes[r % 8U], (unsigned)((r >> 8) % 300U));
+    switch ((r >> 20) % 16U) {
+      case 0U:
+        (void)femu_btree_remove(&tree, femu_slice_from_cstr(key), NULL);
+        break;
+      case 1U:
+        (void)femu_btree_checkpoint(&tree, femu_slice_from_cstr((r >> 30) % 2U ? "a" : "b"));
+        break;
+      case 2U:
+        (void)femu_btree_restore(&tree, femu_slice_from_cstr((r >> 30) % 2U ? "a" : "b"));
+        break;
+      case 3U:
+        femu_btree_fork_view(&tree, &fork);
+        for (unsigned k = 0U; k < 5U; k++) {
+          snprintf(key, sizeof(key), "obj/%u", (unsigned)(s7_next() % 300U));
+          snprintf(val, sizeof(val), "{\"size\":\"%u\"}", (unsigned)(s7_next() % 1000U));
+          CHECK(femu_btree_upsert(&fork, femu_slice_from_cstr(key), femu_slice_from_cstr(val), NULL) == FEMU_STORE_OK);
+          CHECK(femu_storage_quota_stored_bytes(&fork) == s7_scan_total(&fork));
+          CHECK(femu_storage_quota_stored_bytes(&tree) == s7_scan_total(&tree));
+        }
+        if ((r >> 30) % 2U) {
+          femu_btree_adopt_fork(&tree, &fork);
+        } else {
+          femu_btree_destroy(&fork);
+        }
+        break;
+      default:
+        if ((r >> 40) % 7U == 0U) {
+          snprintf(val, sizeof(val), "{\"name\":\"x\"}");
+        } else if ((r >> 40) % 7U == 1U) {
+          snprintf(val, sizeof(val), "{\"size\":\"18446744073709551615\"}");
+        } else {
+          snprintf(val, sizeof(val), "{\"bucket\":\"b\",\"size\":\"%u\"}", (unsigned)((r >> 44) % 100000U));
+        }
+        CHECK(femu_btree_upsert(&tree, femu_slice_from_cstr(key), femu_slice_from_cstr(val), NULL) == FEMU_STORE_OK);
+        break;
+    }
+    CHECK(femu_storage_quota_stored_bytes(&tree) == s7_scan_total(&tree));
+  }
+  femu_btree_destroy(&tree);
+}
+
+static double s7_cpu_seconds(void) { return (double)clock() / CLOCKS_PER_SEC; }
+
+/* `n` objects written one by one, the total read after each write, as a store under `maxStoredBytes` does. */
+static double s7_quota_write_seconds(unsigned n) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  double start = s7_cpu_seconds();
+  uint64_t expected = 0U;
+  for (unsigned i = 0U; i < n; i++) {
+    char key[32];
+    snprintf(key, sizeof(key), "obj/bucket/%08u", (i * 2654435761U) % 100000000U);
+    CHECK(femu_btree_upsert(&tree, femu_slice_from_cstr(key), femu_slice_from_cstr("{\"size\":\"7\"}"), NULL) ==
+          FEMU_STORE_OK);
+    expected += 7U;
+    CHECK(femu_storage_quota_stored_bytes(&tree) == expected);
+  }
+  double seconds = s7_cpu_seconds() - start;
+  femu_btree_destroy(&tree);
+  return seconds;
+}
+
+/* Reading the total after each write costs the written path, not the store: four times the objects take about four
+ * times the CPU time (a scan per write took sixteen). */
+static FEMU_TEST_NOINLINE void test_strict_storage7_quota_linear(void) {
+  double small = s7_quota_write_seconds(32768U), large = s7_quota_write_seconds(131072U);
+  if (small < 0.005) small = 0.005;
+  fprintf(stderr, "quota_linear: %.3fs for 32768 writes, %.3fs for 131072 (ratio %.1f)\n", small, large, large / small);
+  CHECK(large / small < 10.0);
+}
+
+/* A `fields` list of distinct names, `bytes` long, projected from an object holding the same names. */
+static double s7_fields_seconds(size_t bytes) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 20));
+  char *spec = (char *)malloc(bytes + 32U), *json = (char *)malloc(2U * bytes + 64U);
+  CHECK(spec != NULL && json != NULL);
+  size_t sl = 0U, jl = 0U, names = 0U;
+  json[jl++] = '{';
+  while (sl + 16U < bytes) {
+    int n = snprintf(spec + sl, 32U, "%sf%zu", names > 0U ? "," : "", names);
+    sl += (size_t)n;
+    n = snprintf(json + jl, 48U, "%s\"f%zu\":1", names > 0U ? "," : "", names);
+    jl += (size_t)n;
+    names++;
+  }
+  json[jl++] = '}';
+  double start = s7_cpu_seconds();
+  femu_slice_t out = {0};
+  CHECK(femu_st_fields_project(femu_slice_from_bytes((const uint8_t *)json, jl),
+                               femu_slice_from_bytes((const uint8_t *)spec, sl), &arena, &out));
+  double seconds = s7_cpu_seconds() - start;
+  CHECK(out.len == jl); /* every member is kept */
+  free(spec);
+  free(json);
+  femu_arena_destroy(&arena);
+  return seconds;
+}
+
+/* Building the `fields` mask and projecting through it take time in proportion to the list (each name used to be
+ * compared with every earlier one). */
+static FEMU_TEST_NOINLINE void test_strict_storage7_fields_mask_linear(void) {
+  double small = s7_fields_seconds(1U << 20), large = s7_fields_seconds(4U << 20);
+  if (small < 0.005) small = 0.005;
+  fprintf(stderr, "fields_mask_linear: %.3fs for 1 MiB, %.3fs for 4 MiB (ratio %.1f)\n", small, large, large / small);
+  CHECK(large / small < 10.0);
+}
+
+static bool s7_host_header(void *ctx, femu_slice_t lower, femu_slice_t *out) {
+  (void)ctx;
+  if (!femu_slice_eq(lower, femu_slice_from_cstr("host"))) return false;
+  *out = femu_slice_from_cstr("storage.googleapis.com");
+  return true;
+}
+
+/* A signed URL whose query holds `bytes` of distinct parameters, in descending order, checked against one key. */
+static double s7_signed_query_seconds(size_t bytes) {
+  static femu_storage_settings_t keys;
+  memset(&keys, 0, sizeof(keys));
+  keys.key_count = 1U;
+  char *query = (char *)malloc(bytes + 64U);
+  CHECK(query != NULL);
+  size_t n = (size_t)snprintf(query, 64U, "X-Goog-Signature=00");
+  for (unsigned i = 9999999U; n + 16U < bytes; i--) n += (size_t)snprintf(query + n, 24U, "&p%07u=1", i);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 20));
+  femu_slice_t to_sign, canonical;
+  double start = s7_cpu_seconds();
+  femu_st_verdict_t verdict = femu_storage_verify_v4(&keys, femu_slice_from_cstr("GET"), femu_slice_from_cstr("/b/o"),
+                                                     femu_slice_from_bytes((const uint8_t *)query, n), s7_host_header, NULL,
+                                                     &arena, &to_sign, &canonical);
+  double seconds = s7_cpu_seconds() - start;
+  CHECK(verdict == FEMU_ST_VERDICT_MISMATCH);
+  CHECK(canonical.len > bytes / 2U);
+  free(query);
+  femu_arena_destroy(&arena);
+  return seconds;
+}
+
+/* The canonical query of a signed URL sorts its parameters in O(n log n) (an insertion sort took n squared). */
+static FEMU_TEST_NOINLINE void test_strict_storage7_signed_query_linear(void) {
+  double small = s7_signed_query_seconds(1U << 20), large = s7_signed_query_seconds(4U << 20);
+  if (small < 0.005) small = 0.005;
+  fprintf(stderr, "signed_query_linear: %.3fs for 1 MiB, %.3fs for 4 MiB (ratio %.1f)\n", small, large, large / small);
+  CHECK(large / small < 10.0);
 }

@@ -1,3 +1,4 @@
+#include "femu_fs_text_scan.h"
 #include "femu_fs_managed_export_codec.h"
 #include "femu_fs_managed_export.h"
 #include "femu_crypto.h"
@@ -1095,14 +1096,6 @@ static int me_cmp_map_entry(const void *a, const void *b) {
   return ea->key.len < eb->key.len ? -1 : (ea->key.len > eb->key.len ? 1 : 0);
 }
 
-static bool me_segment_valid(femu_slice_t s) {
-  if (s.len == 0U) return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] == (uint8_t)'/') return false;
-  }
-  return true;
-}
-
 static femu_fs_import_err_t me_decode_prop(femu_slice_t pdata, femu_arena_t *arena, me_prop_item_t *out,
                                            unsigned depth, const char **out_err) {
   memset(out, 0, sizeof(*out));
@@ -1228,7 +1221,7 @@ static femu_fs_import_err_t me_decode_prop(femu_slice_t pdata, femu_arena_t *are
             else if (ef == 17U && ew == 2U) { if (!pb_delim(&vr, &iseg)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; } }
             else if (!pb_skip(&vr, ef, ew, depth + 2U)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; }
           }
-          if (eperr || !eclosed || !me_segment_valid(cseg) || !me_segment_valid(iseg)) {
+          if (eperr || !eclosed || !femu_fs_export_segment_ok(cseg.ptr, cseg.len) || !femu_fs_export_segment_ok(iseg.ptr, iseg.len)) {
             me_buf_free(&rpath);
             return FEMU_FS_IMP_MALFORMED;
           }
@@ -1315,7 +1308,7 @@ static femu_fs_import_err_t me_decode_entity_map(femu_slice_t data, femu_arena_t
                 else if (ef == 4U && ew == 2U) { if (!pb_delim(&pr, &iseg)) { me_buf_free(&rp); return FEMU_FS_IMP_MALFORMED; } }
                 else if (!pb_skip(&pr, ef, ew, depth + 2U)) { me_buf_free(&rp); return FEMU_FS_IMP_MALFORMED; }
               }
-              if (eperr || !eclosed || !me_segment_valid(cseg) || !me_segment_valid(iseg)) {
+              if (eperr || !eclosed || !femu_fs_export_segment_ok(cseg.ptr, cseg.len) || !femu_fs_export_segment_ok(iseg.ptr, iseg.len)) {
                 me_buf_free(&rp);
                 *out_err = "The export names a document whose id is not a single path segment.";
                 return FEMU_FS_IMP_MALFORMED;

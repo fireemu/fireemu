@@ -93,4 +93,14 @@ static inline uint64_t femu_storage_quota_size_value(_array const uint8_t *recor
   return value;
 }
 
+/* Whether a record at `key` holds object data the bound counts: a live (`obj/`) or noncurrent (`ver/`) generation. */
+static inline bool femu_storage_quota_counted(_array const uint8_t *key, size_t len)
+  _requires(len <= key._length)
+  _ensures(return == (len >= 4 && key[3] == 47 &&
+                      ((key[0] == 111 && key[1] == 98 && key[2] == 106) || (key[0] == 118 && key[1] == 101 && key[2] == 114))))
+{
+  if (len < 4U || key[3] != 47U) return false;
+  return (key[0] == 111U && key[1] == 98U && key[2] == 106U) || (key[0] == 118U && key[1] == 101U && key[2] == 114U);
+}
+
 #endif

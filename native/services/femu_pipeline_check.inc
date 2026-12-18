@@ -94,15 +94,6 @@ static const femu_json_val_t *fs_alias_fields(const femu_json_val_t *step, size_
   return fields && fields->kind == FEMU_JSON_OBJECT ? fields : NULL;
 }
 
-static bool fs_identifier(femu_slice_t name) {
-  for (size_t i = 0; i < name.len; ++i) {
-    uint8_t c = name.ptr[i];
-    bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
-    if (!letter && (!i || c < '0' || c > '9')) return false;
-  }
-  return name.len != 0;
-}
-
 static bool fs_name_selection_recorded(const femu_json_val_t *fields) {
   size_t identities = 0;
   bool plain = true;
@@ -116,7 +107,7 @@ static bool fs_name_selection_recorded(const femu_json_val_t *fields) {
       if (fields->u.object_val.count == 1) return k || v;
       ++identities;
     }
-    plain = plain && fs_identifier(key) && fs_identifier(value);
+    plain = plain && femu_fs_segment_simple(key.ptr, key.len) && femu_fs_segment_simple(value.ptr, value.len);
   }
   return !identities || (identities == 1 && plain);
 }
@@ -374,7 +365,7 @@ static bool fs_canonical_path(const fs_alias_t *alias, femu_arena_t *arena, femu
   for (size_t i = 0; i < alias->depth; ++i) {
     femu_slice_t part = alias->path[i];
     if (i) (void)sbuf_put_byte(&text, '.');
-    if (fs_identifier(part)) {
+    if (femu_fs_segment_simple(part.ptr, part.len)) {
       (void)sbuf_put(&text, part.ptr, part.len);
       continue;
     }

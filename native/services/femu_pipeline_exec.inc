@@ -1,3 +1,5 @@
+#include "femu_fs_scalar.h"
+
 #include "femu_rtdb_json.h"
 #include "femu_fs_pipeline.h"
 #include "femu_pipeline_value_wire.h"
@@ -1634,9 +1636,6 @@ typedef struct {
   size_t ceiling; /* the arena's own limit while an evaluation has a lower one */
 } fs_pipeline_source_t;
 
-static size_t fs_pipeline_raise(size_t limit, uint64_t more, size_t ceiling) {
-  return more > ceiling || limit > ceiling - (size_t)more ? ceiling : limit + (size_t)more;
-}
 
 /* Reading a document raises the memory limit by its copy and by what stages may derive from it. */
 static femu_svc_err_t fs_pipeline_count_documents(fs_pipeline_source_t *src, const femu_fs_doc_t *docs, size_t count, uint64_t *size) {
@@ -1748,6 +1747,11 @@ static femu_svc_err_t fs_pipeline_read(fs_pipeline_source_t *src, const femu_jso
   return FEMU_SVC_OK;
 }
 
+/* A byte count in size_t, saturated. */
+static size_t fs_pipeline_bytes(uint64_t value) {
+  return value > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)value;
+}
+
 static femu_svc_err_t fs_pipeline_scan(void *context, const femu_json_val_t *stage, femu_fs_doc_t **docs, size_t *count) {
   fs_pipeline_source_t *src = context;
   size_t limit = src->arena->max_total_bytes, before = src->arena->total_used;
@@ -1755,8 +1759,8 @@ static femu_svc_err_t fs_pipeline_scan(void *context, const femu_json_val_t *sta
   src->arena->max_total_bytes = src->ceiling;
   femu_svc_err_t err = fs_pipeline_read(src, stage, docs, count);
   if (err == FEMU_SVC_OK) err = fs_pipeline_count_documents(src, *docs, *count, &size);
-  limit = fs_pipeline_raise(limit, src->arena->total_used - before, src->ceiling);
-  src->arena->max_total_bytes = fs_pipeline_raise(limit, size * FS_PIPELINE_MEMORY_RATIO, src->ceiling);
+  limit = femu_fs_budget_raise(limit, src->arena->total_used - before, src->ceiling);
+  src->arena->max_total_bytes = femu_fs_budget_raise(limit, fs_pipeline_bytes(size * FS_PIPELINE_MEMORY_RATIO), src->ceiling);
   return err;
 }
 
@@ -1987,7 +1991,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       .remove = fs_pipeline_remove_field, .sort = fs_pipeline_order_stage, .literal = fs_pipeline_literal
     };
     bool failed_before = arena->allocation_failed;
-    arena->max_total_bytes = fs_pipeline_raise(arena->total_used, FS_PIPELINE_BASE_MEMORY + source.read * FS_PIPELINE_MEMORY_RATIO,
+    arena->max_total_bytes = femu_fs_budget_raise(arena->total_used, fs_pipeline_bytes(FS_PIPELINE_BASE_MEMORY + source.read * FS_PIPELINE_MEMORY_RATIO),
                                                source.ceiling);
     if (extended) err = femu_pipeline_transform(&env, stages, &docs, &count);
     else if (plan.sort) err = fs_pipeline_order_rows(&env, docs, count, sort_cursor, width, projected ? selection : NULL);

@@ -2,6 +2,7 @@
  * reference's `storage_production.rs` (`frame`, `plan`, `layout_json`, `set_production_etags`, `http_date`) and
  * `storage.rs` (`production_framing`, `google_error_layout`), which come from production recordings. */
 
+#include "femu_svc_decimal.h"
 #include "femu_storage_production.h"
 
 #include "femu_services_internal.h"
@@ -116,19 +117,6 @@ static bool st_str_member(const femu_json_val_t *obj, const char *key, femu_slic
   return true;
 }
 
-static bool st_u64_text(femu_slice_t s, uint64_t *out) {
-  if (s.len == 0U || s.len > 20U) return false;
-  uint64_t v = 0ULL;
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    uint64_t d = (uint64_t)(s.ptr[i] - '0');
-    if (v > (UINT64_MAX - d) / 10ULL) return false;
-    v = v * 10ULL + d;
-  }
-  *out = v;
-  return true;
-}
-
 /* The production etag an object resource is given (`set_production_etags`), or `false` for an object that is not one:
  * a bucket, or one without `etag`, `generation` and `metageneration`. */
 static bool st_object_etag(const femu_json_val_t *obj, char out[40]) {
@@ -136,8 +124,8 @@ static bool st_object_etag(const femu_json_val_t *obj, char out[40]) {
   uint64_t gen = 0ULL, meta = 0ULL;
   if (st_str_member(obj, "kind", &kind) && femu_slice_eq(kind, femu_slice_from_cstr("storage#bucket"))) return false;
   if (femu_json_object_get(obj, femu_slice_from_cstr("etag")) == NULL) return false;
-  if (!st_str_member(obj, "generation", &gen_text) || !st_u64_text(gen_text, &gen)) return false;
-  if (!st_str_member(obj, "metageneration", &meta_text) || !st_u64_text(meta_text, &meta)) return false;
+  if (!st_str_member(obj, "generation", &gen_text) || !(gen_text.len <= 20U && femu_svc_decimal_bounded(gen_text.ptr, 0U, gen_text.len, UINT64_MAX, &gen))) return false;
+  if (!st_str_member(obj, "metageneration", &meta_text) || !(meta_text.len <= 20U && femu_svc_decimal_bounded(meta_text.ptr, 0U, meta_text.len, UINT64_MAX, &meta))) return false;
   (void)femu_storage_production_etag(gen, meta, out, 40U);
   return true;
 }

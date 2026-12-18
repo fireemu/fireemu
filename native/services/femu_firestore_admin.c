@@ -1,3 +1,6 @@
+#include "femu_fs_index_id.h"
+#include "femu_fs_scalar.h"
+#include "femu_fs_text_scan.h"
 #include "femu_firestore_admin.h"
 #include "femu_google_json.h"
 #include "femu_fs_bulk_delete.h"
@@ -360,17 +363,9 @@ static void fsa_start(femu_fs_admin_t *a, femu_i128_t now) {
 }
 
 /* `next_uid` (`catalog.rs`): a version-4 UUID drawn from a SplitMix64 sequence. */
-static uint64_t fsa_splitmix(uint64_t *seed) {
-  *seed += 0x9e3779b97f4a7c15ULL;
-  uint64_t z = *seed;
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
-}
-
 static void fsa_next_uid(femu_fs_admin_t *a, char out[FSA_UID_LEN + 1U]) {
-  uint64_t high = fsa_splitmix(&a->uid_seed);
-  uint64_t low = fsa_splitmix(&a->uid_seed);
+  uint64_t high = femu_fs_splitmix64(&a->uid_seed);
+  uint64_t low = femu_fs_splitmix64(&a->uid_seed);
   high = (high & 0xffffffffffff0fffULL) | 0x0000000000004000ULL;
   low = (low & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
   (void)snprintf(out, FSA_UID_LEN + 1U, "%08llx-%04llx-%04llx-%04llx-%012llx", (unsigned long long)(high >> 32),
@@ -410,43 +405,6 @@ static void fsa_encode_index_id(uint64_t seed, char out[16]) {
     if (i + 2U < n) out[o++] = k_b64[chunk & 63U];
   }
   out[o] = '\0';
-}
-
-/* `is_index_id`: URL-safe base64 of `0x08` and a terminated varint. */
-static bool fsa_is_index_id(femu_slice_t id) {
-  if (id.len == 0U) return false;
-  uint8_t first = 0U, last = 0U;
-  size_t n = 0U;
-  uint32_t acc = 0U;
-  unsigned bits = 0U;
-  for (size_t i = 0U; i < id.len; i++) {
-    uint8_t ch = id.ptr[i];
-    int v;
-    if (ch >= 'A' && ch <= 'Z') {
-      v = ch - 'A';
-    } else if (ch >= 'a' && ch <= 'z') {
-      v = ch - 'a' + 26;
-    } else if (ch >= '0' && ch <= '9') {
-      v = ch - '0' + 52;
-    } else if (ch == '-') {
-      v = 62;
-    } else if (ch == '_') {
-      v = 63;
-    } else {
-      return false;
-    }
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6U;
-    if (bits >= 8U) {
-      bits -= 8U;
-      last = (uint8_t)(acc >> bits);
-      if (n == 0U) first = last;
-      n++;
-      acc &= (1U << bits) - 1U;
-    }
-  }
-  if (id.len % 4U == 1U) return false;
-  return n >= 2U && first == 0x08U && (last & 0x80U) == 0U;
 }
 
 /* `opaque_id` (`operations.rs`): URL-safe base64 of SHA-256 digests of the seed and a counter, cut to `length`. */
@@ -1812,7 +1770,7 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
     return any ? fsa_ok(&c->r, out) : fsa_ok_cstr(&c->r, "{}");
   }
   if (rest_count == 1U && femu_slice_eq(method, femu_slice_from_cstr("GET"))) {
-    if (!fsa_is_index_id(id)) {
+    if (!(id.len <= 1000000000000U && femu_fs_index_id_ok(id.ptr, id.len))) {
       return fsa_error_echo(&c->r, "INVALID_ARGUMENT", "Invalid index resource id \"", id, "\".");
     }
     size_t n = 0U;
@@ -2369,17 +2327,15 @@ static femu_slice_t fsa_join_prefix(femu_arena_t *arena, femu_slice_t prefix, fe
   return femu_slice_from_bytes(buf, total);
 }
 
-static bool fsa_is_default_bucket_name(femu_slice_t bucket) {
-  static const char k_appspot[] = ".appspot.com";
-  static const char k_app[] = ".firebasestorage.app";
-  return (bucket.len > sizeof(k_appspot) - 1U &&
-          memcmp(bucket.ptr + bucket.len - (sizeof(k_appspot) - 1U), k_appspot, sizeof(k_appspot) - 1U) == 0) ||
-         (bucket.len > sizeof(k_app) - 1U &&
-          memcmp(bucket.ptr + bucket.len - (sizeof(k_app) - 1U), k_app, sizeof(k_app) - 1U) == 0);
-}
+/* A project's default bucket name: `<id>.appspot.com` or `<id>.firebasestorage.app`. */
+static const uint8_t k_fsa_appspot[] = ".appspot.com";
+static const uint8_t k_fsa_storage_app[] = ".firebasestorage.app";
+#define FSA_DEFAULT_BUCKET(b)                                                                    \
+  (femu_fs_proper_suffix((b).ptr, (b).len, k_fsa_appspot, sizeof(k_fsa_appspot) - 1U) ||          \
+   femu_fs_proper_suffix((b).ptr, (b).len, k_fsa_storage_app, sizeof(k_fsa_storage_app) - 1U))
 
 static bool fsa_bucket_owner_permits(const femu_fs_admin_t *a, femu_slice_t project, femu_slice_t bucket) {
-  if (fsa_is_default_bucket_name(bucket)) return true; /* default buckets are checked by femu_storage_managed_* */
+  if (FSA_DEFAULT_BUCKET(bucket)) return true; /* default buckets are checked by femu_storage_managed_* */
   for (size_t i = 0U; i < a->bucket_owner_count; i++) {
     if (femu_slice_eq(bucket, femu_slice_from_cstr(a->bucket_owners[i].bucket))) {
       return femu_slice_eq(project, femu_slice_from_cstr(a->bucket_owners[i].project));
@@ -2389,7 +2345,7 @@ static bool fsa_bucket_owner_permits(const femu_fs_admin_t *a, femu_slice_t proj
 }
 
 static bool fsa_bucket_owner_claim(femu_fs_admin_t *a, femu_slice_t project, femu_slice_t bucket) {
-  if (fsa_is_default_bucket_name(bucket)) return true;
+  if (FSA_DEFAULT_BUCKET(bucket)) return true;
   if (bucket.len >= 256U || project.len >= FSA_ID_MAX) return false;
   for (size_t i = 0U; i < a->bucket_owner_count; i++) {
     if (femu_slice_eq(bucket, femu_slice_from_cstr(a->bucket_owners[i].bucket))) {
@@ -2605,7 +2561,7 @@ static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
     if (obj_names[i].ptr == NULL) prep_ok = false;
   }
   /* Pre-reserve bucket_owners slot so claim cannot fail after atomic Storage adopt. */
-  if (prep_ok && !fsa_is_default_bucket_name(bucket)) {
+  if (prep_ok && !FSA_DEFAULT_BUCKET(bucket)) {
     if (bucket.len >= 256U || project.len >= FSA_ID_MAX ||
         !fsa_grow((void **)&c->a->bucket_owners, &c->a->bucket_owner_cap, c->a->bucket_owner_count,
                   sizeof(*c->a->bucket_owners), 1U << 20)) {

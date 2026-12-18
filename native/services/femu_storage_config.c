@@ -1,3 +1,6 @@
+#include "femu_storage_bucket_name.h"
+#include "femu_storage_cors_text.h"
+#include "femu_svc_ascii.h"
 #include "femu_storage_config.h"
 
 #include <errno.h>
@@ -97,39 +100,10 @@ const femu_storage_bucket_cors_t *femu_storage_settings_cors(const femu_storage_
 /* --- `storage.cors` --- */
 
 /* An origin is `*` or a non-empty string of printable ASCII without spaces or backslashes. */
-static bool sc_valid_origin(femu_slice_t s) {
-  if (femu_slice_eq(s, femu_slice_from_cstr("*"))) return true;
-  if (s.len == 0U) return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] < 0x21U || s.ptr[i] > 0x7EU || s.ptr[i] == '\\') return false;
-  }
-  return true;
-}
-
 /* A method is `*` or an upper-case HTTP method token. */
-static bool sc_valid_method(femu_slice_t s) {
-  if (femu_slice_eq(s, femu_slice_from_cstr("*"))) return true;
-  if (s.len == 0U) return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    if (!((s.ptr[i] >= 'A' && s.ptr[i] <= 'Z') || s.ptr[i] == '-')) return false;
-  }
-  return true;
-}
-
 /* A header name is `*` or an HTTP token. */
-static bool sc_valid_header_name(femu_slice_t s) {
-  if (femu_slice_eq(s, femu_slice_from_cstr("*"))) return true;
-  if (s.len == 0U) return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t b = s.ptr[i];
-    bool alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9');
-    if (!alnum && (b == 0U || strchr("!#$%&'*+-.^_`|~", (int)b) == NULL)) return false;
-  }
-  return true;
-}
-
 static bool sc_string_list(femu_arena_t *arena, const femu_json_val_t *obj, const char *field,
-                           bool (*valid)(femu_slice_t), femu_storage_names_t *out, char *err, size_t cap,
+                           bool (*valid)(const uint8_t *, size_t), femu_storage_names_t *out, char *err, size_t cap,
                            size_t index) {
   out->items = NULL;
   out->count = 0U;
@@ -152,7 +126,7 @@ static bool sc_string_list(femu_arena_t *arena, const femu_json_val_t *obj, cons
   }
   for (size_t i = 0U; i < n; i++) {
     const femu_json_val_t *e = &v->u.array_val.items[i];
-    if (e->kind != FEMU_JSON_STRING || e->u.str_val.len > FEMU_STORAGE_CORS_MAX_ENTRY_BYTES || !valid(e->u.str_val)) {
+    if (e->kind != FEMU_JSON_STRING || e->u.str_val.len > FEMU_STORAGE_CORS_MAX_ENTRY_BYTES || !valid(e->u.str_val.ptr, e->u.str_val.len)) {
       sc_fail(err, cap, "[%zu]: %s holds an entry that is not valid", index, field);
       return false;
     }
@@ -224,9 +198,9 @@ static bool sc_parse_rule(femu_arena_t *arena, const femu_json_val_t *rule, size
       return false;
     }
   }
-  if (!sc_string_list(arena, rule, "origin", sc_valid_origin, &out->origins, err, cap, index) ||
-      !sc_string_list(arena, rule, "method", sc_valid_method, &out->methods, err, cap, index) ||
-      !sc_string_list(arena, rule, "responseHeader", sc_valid_header_name, &out->response_headers, err, cap, index)) {
+  if (!sc_string_list(arena, rule, "origin", femu_storage_cors_origin_ok, &out->origins, err, cap, index) ||
+      !sc_string_list(arena, rule, "method", femu_storage_cors_method_ok, &out->methods, err, cap, index) ||
+      !sc_string_list(arena, rule, "responseHeader", femu_storage_cors_header_ok, &out->response_headers, err, cap, index)) {
     return false;
   }
   out->max_age_seconds = FEMU_STORAGE_CORS_DEFAULT_MAX_AGE;
@@ -287,17 +261,6 @@ bool femu_storage_settings_set_cors(femu_storage_settings_t *s,
 
 /* --- CORS decisions --- */
 
-static bool sc_ieq(femu_slice_t a, femu_slice_t b) {
-  if (a.len != b.len) return false;
-  for (size_t i = 0U; i < a.len; i++) {
-    uint8_t x = a.ptr[i], y = b.ptr[i];
-    if (x >= 'A' && x <= 'Z') x = (uint8_t)(x + 32U);
-    if (y >= 'A' && y <= 'Z') y = (uint8_t)(y + 32U);
-    if (x != y) return false;
-  }
-  return true;
-}
-
 static bool sc_has_star(const femu_storage_names_t *n) { return sc_names_have(n, femu_slice_from_cstr("*")); }
 
 static bool sc_rule_origin(const femu_storage_cors_rule_t *r, femu_slice_t origin) {
@@ -311,7 +274,7 @@ static bool sc_rule_method(const femu_storage_cors_rule_t *r, femu_slice_t metho
 static bool sc_rule_header(const femu_storage_cors_rule_t *r, femu_slice_t header) {
   for (size_t i = 0U; i < r->response_headers.count; i++) {
     if (femu_slice_eq(r->response_headers.items[i], femu_slice_from_cstr("*")) ||
-        sc_ieq(r->response_headers.items[i], header)) {
+        femu_svc_ieq(r->response_headers.items[i].ptr, r->response_headers.items[i].len, header.ptr, header.len)) {
       return true;
     }
   }
@@ -335,7 +298,7 @@ static femu_slice_t sc_join(femu_arena_t *arena, const femu_storage_names_t *nam
   size_t n = 0U;
   for (size_t i = 0U; i < names->count; i++) {
     bool keep = !filter;
-    for (size_t w = 0U; filter && w < wanted_count && !keep; w++) keep = sc_ieq(names->items[i], wanted[w]);
+    for (size_t w = 0U; filter && w < wanted_count && !keep; w++) keep = femu_svc_ieq(names->items[i].ptr, names->items[i].len, wanted[w].ptr, wanted[w].len);
     if (!keep) continue;
     if (n > 0U) buf[n++] = ',';
     memcpy(buf + n, names->items[i].ptr, names->items[i].len);
@@ -755,46 +718,17 @@ bool femu_storage_settings_load_keys(femu_storage_settings_t *s, char *err, size
 /* --- Bucket names --- */
 
 const char *femu_storage_bucket_name_violation(femu_slice_t name) {
-  static const char k_goog[] = "a bucket name does not start with 'goog' or contain 'google'";
-  if (name.len < 3U) return "a bucket name has at least 3 characters";
-  if (name.len > 222U) return "a bucket name has at most 222 characters";
-  for (size_t i = 0U; i < name.len; i++) {
-    uint8_t b = name.ptr[i];
-    if (!((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.')) {
-      return "a bucket name uses lowercase letters, digits, '-', '_' and '.' only";
-    }
-  }
-  uint8_t first = name.ptr[0], last = name.ptr[name.len - 1U];
-  if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) ||
-      !((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9'))) {
-    return "a bucket name starts and ends with a letter or a digit";
-  }
-  size_t start = 0U, parts = 0U;
-  bool all_u8 = true;
-  for (size_t i = 0U; i <= name.len; i++) {
-    if (i < name.len && name.ptr[i] != '.') continue;
-    size_t len = i - start;
-    if (len == 0U || len > 63U) return "each dot-separated component of a bucket name has 1 to 63 characters";
-    /* Rust's `u8::from_str`: decimal digits (the alphabet has no sign) with a value up to 255. */
-    unsigned value = 0U;
-    for (size_t k = start; k < i && all_u8; k++) {
-      uint8_t d = name.ptr[k];
-      if (d < '0' || d > '9') {
-        all_u8 = false;
-      } else {
-        value = value * 10U + (unsigned)(d - '0');
-        if (value > 255U) all_u8 = false;
-      }
-    }
-    parts++;
-    start = i + 1U;
-  }
-  if (name.len >= 4U && memcmp(name.ptr, "goog", 4U) == 0) return k_goog;
-  for (size_t i = 0U; i + 6U <= name.len; i++) {
-    if (memcmp(name.ptr + i, "google", 6U) == 0) return k_goog;
-  }
-  if (parts == 4U && all_u8) return "a bucket name is not shaped like an IP address";
-  return NULL;
+  static const char *const k_rule[8] = {
+      NULL,
+      "a bucket name has at least 3 characters",
+      "a bucket name has at most 222 characters",
+      "a bucket name uses lowercase letters, digits, '-', '_' and '.' only",
+      "a bucket name starts and ends with a letter or a digit",
+      "each dot-separated component of a bucket name has 1 to 63 characters",
+      "a bucket name does not start with 'goog' or contain 'google'",
+      "a bucket name is not shaped like an IP address",
+  };
+  return k_rule[femu_storage_bucket_rule(name.ptr, name.len)];
 }
 
 /* --- Which CORS policy a request falls under --- */

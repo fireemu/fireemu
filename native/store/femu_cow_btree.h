@@ -107,6 +107,14 @@ uint32_t femu_btree_prefix_lower_bound(_array const uint64_t *prefixes, uint32_t
   _ensures(return > 0U ==> prefixes[return - 1U] < target)
   _ensures(return < count ==> prefixes[return] >= target);
 
+/* `a + b`, or UINT64_MAX when the sum does not fit. */
+static inline uint64_t femu_btree_sat_add(uint64_t a, uint64_t b)
+  _ensures((_specint)a + (_specint)b <= 18446744073709551615 ==> (_specint)return == (_specint)a + (_specint)b)
+  _ensures((_specint)a + (_specint)b > 18446744073709551615 ==> return == 18446744073709551615)
+{
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
 /* --- Public CoW Persistent B+Tree Lifecycle, Point Ops, O(1) Snapshots & Range Scans --- */
 
 /* Optional ownership associated with a value. The tree retains it once per physical
@@ -123,6 +131,15 @@ bool femu_btree_get_attached(const femu_cow_btree_t *tree, femu_slice_t key, fem
 femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t key, femu_slice_t val,
                                             femu_btree_attachment_t *attachment, bool *out_changed);
 
+
+/* The weight of one entry, for femu_btree_weight_sum. It must depend on the key and value bytes only. */
+typedef uint64_t (*femu_btree_weight_fn)(femu_slice_t key, femu_slice_t val);
+
+/* The weights of every entry of `tree`, summed (saturating at UINT64_MAX). Each node keeps the sum of its subtree
+ * for the last `weight` asked, and a write rebuilds only the nodes on its path (a copy-on-write write makes new nodes;
+ * an in-place write forgets the sums on its path), so after the first call a sum costs O(MAX_KEYS * height) per
+ * write since the last one. Snapshots and forks share the nodes, and their sums with them. */
+uint64_t femu_btree_weight_sum(const femu_cow_btree_t *tree, femu_btree_weight_fn weight);
 
 void femu_btree_init(femu_cow_btree_t *tree);
 void femu_btree_destroy(femu_cow_btree_t *tree);
