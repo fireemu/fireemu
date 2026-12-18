@@ -55,9 +55,11 @@ static bool rs_room(const rs_text_t *text, size_t n, size_t piece_len, size_t ta
   return text->len + piece_len + tail <= n;
 }
 
+/* CPU time of this process, not wall time: on a loaded machine the wall time of one size can grow many times over while
+   the work does not, and the suite then failed at random. */
 static double rs_now(void) {
   struct timespec at;
-  clock_gettime(CLOCK_MONOTONIC, &at);
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &at);
   return (double)at.tv_sec + (double)at.tv_nsec / 1e9;
 }
 
