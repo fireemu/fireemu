@@ -98,81 +98,38 @@ static inline void femu_auth_owner_prefix_text(_array const uint8_t *digest, _ar
 /* Byte `k` of a version-4 UUID drawn from `mac`: the version nibble 4 in byte 6 and the variant bits 10 in byte 8. */
 #define FEMU_AUTH_UUID_BYTE(mac, k) \
   ((k) == 6 ? (mac[6] % 16) + 64 : ((k) == 8 ? (mac[8] % 64) + 128 : mac[k]))
-#define FEMU_AUTH_UUID_PAIR(mac, out, k, at)                                                     \
-  (out[at] == FEMU_AUTH_HEX_LOWER(FEMU_AUTH_UUID_BYTE(mac, k) / 16) &&                               \
-   out[(at) + 1] == FEMU_AUTH_HEX_LOWER(FEMU_AUTH_UUID_BYTE(mac, k) % 16))
+#define FEMU_AUTH_UUID_DASH(j) ((j) == 8 || (j) == 13 || (j) == 18 || (j) == 23)
+/* How many dashes stand before position `j` of the text; `j` less that is the hex digit's place among the 32. */
+#define FEMU_AUTH_UUID_DASHES(j) (((j) > 8 ? 1 : 0) + ((j) > 13 ? 1 : 0) + ((j) > 18 ? 1 : 0) + ((j) > 23 ? 1 : 0))
+/* Hex digit `d` of the 32: the high half of byte `d / 2` when `d` is even, its low half when odd. */
+#define FEMU_AUTH_UUID_DIGIT(mac, d)                                                                 \
+  FEMU_AUTH_HEX_LOWER((d) % 2 == 0 ? FEMU_AUTH_UUID_BYTE(mac, (d) / 2) / 16 : FEMU_AUTH_UUID_BYTE(mac, (d) / 2) % 16)
 
-/* Byte `i` of the UUID as two lowercase hex digits at `out[at]` and `out[at + 1]`. */
-#define FEMU_AUTH_UUID_PUT(i, at)                                                                              \
-    uint8_t b = (i) == 6U ? (uint8_t)(mac[6] % 16U + 64U) : ((i) == 8U ? (uint8_t)(mac[8] % 64U + 128U) : mac[i]); \
-    uint8_t hi = (uint8_t)(b / 16U);                                                                         \
-    uint8_t lo = (uint8_t)(b % 16U);                                                                         \
-    out[at] = hi < 10U ? (uint8_t)(hi + 48U) : (uint8_t)(hi + 87U);                                          \
-    out[(at) + 1U] = lo < 10U ? (uint8_t)(lo + 48U) : (uint8_t)(lo + 87U)
-
-#define FEMU_AUTH_UUID_G0(n) _forall(size_t k, k < (n) ==> FEMU_AUTH_UUID_PAIR(mac, out, k, 2 * k))
-#define FEMU_AUTH_UUID_G1(n) _forall(size_t k, (4 <= k && k < (n)) ==> FEMU_AUTH_UUID_PAIR(mac, out, k, 2 * k + 1))
-#define FEMU_AUTH_UUID_G2(n) _forall(size_t k, (6 <= k && k < (n)) ==> FEMU_AUTH_UUID_PAIR(mac, out, k, 2 * k + 2))
-#define FEMU_AUTH_UUID_G3(n) _forall(size_t k, (8 <= k && k < (n)) ==> FEMU_AUTH_UUID_PAIR(mac, out, k, 2 * k + 3))
-#define FEMU_AUTH_UUID_G4(n) _forall(size_t k, (10 <= k && k < (n)) ==> FEMU_AUTH_UUID_PAIR(mac, out, k, 2 * k + 4))
-#define FEMU_AUTH_UUID_DASHES (out[8] == 45 && out[13] == 45 && out[18] == 45 && out[23] == 45)
-#define FEMU_AUTH_UUID_FRAME (mac._length >= 16 && out._length == out_len && out_len == 36)
-
-/* The lowercase `8-4-4-4-12` text of the version-4 UUID made from the first 16 bytes of `mac`: bytes 0..3, 4..5,
- * 6..7, 8..9 and 10..15 as hex, with dashes between the groups. */
+/* The lowercase `8-4-4-4-12` text of the version-4 UUID made from the first 16 bytes of `mac`, position by position. */
 static inline void femu_auth_uuid4_text(_array const uint8_t *mac, _array uint8_t *out, size_t out_len)
   _requires(mac._length >= 16 && out._length == out_len && out_len == 36)
   _ensures(out._length == out_len)
-  _ensures(out[8] == 45 && out[13] == 45 && out[18] == 45 && out[23] == 45)
-  _ensures(FEMU_AUTH_UUID_G0(4) && FEMU_AUTH_UUID_G1(6) && FEMU_AUTH_UUID_G2(8) && FEMU_AUTH_UUID_G3(10) && FEMU_AUTH_UUID_G4(16))
+  _ensures(_forall(size_t j, j < 36 ==> out[j] == (FEMU_AUTH_UUID_DASH(j) ? 45 :
+                                                   FEMU_AUTH_UUID_DIGIT(mac, j - FEMU_AUTH_UUID_DASHES(j)))))
 {
 #ifndef C2PULSE
   (void)out_len;
 #endif
-  out[8] = 45U;
-  out[13] = 45U;
-  out[18] = 45U;
-  out[23] = 45U;
   size_t i = 0U;
-  while (i < 4U)
-    _invariant(i <= 4 && FEMU_AUTH_UUID_FRAME && FEMU_AUTH_UUID_DASHES)
-    _invariant(FEMU_AUTH_UUID_G0(i))
-    _decreases(4 - i)
+  while (i < 36U)
+    _invariant(i <= 36 && mac._length >= 16 && out._length == out_len && out_len == 36)
+    _invariant(_forall(size_t j, j < i ==> out[j] == (FEMU_AUTH_UUID_DASH(j) ? 45 :
+                                                      FEMU_AUTH_UUID_DIGIT(mac, j - FEMU_AUTH_UUID_DASHES(j)))))
+    _decreases(36 - i)
   {
-    FEMU_AUTH_UUID_PUT(i, 2U * i);
-    i++;
-  }
-  while (i < 6U)
-    _invariant(4 <= i && i <= 6 && FEMU_AUTH_UUID_FRAME && FEMU_AUTH_UUID_DASHES)
-    _invariant(FEMU_AUTH_UUID_G0(4) && FEMU_AUTH_UUID_G1(i))
-    _decreases(6 - i)
-  {
-    FEMU_AUTH_UUID_PUT(i, 2U * i + 1U);
-    i++;
-  }
-  while (i < 8U)
-    _invariant(6 <= i && i <= 8 && FEMU_AUTH_UUID_FRAME && FEMU_AUTH_UUID_DASHES)
-    _invariant(FEMU_AUTH_UUID_G0(4) && FEMU_AUTH_UUID_G1(6) && FEMU_AUTH_UUID_G2(i))
-    _decreases(8 - i)
-  {
-    FEMU_AUTH_UUID_PUT(i, 2U * i + 2U);
-    i++;
-  }
-  while (i < 10U)
-    _invariant(8 <= i && i <= 10 && FEMU_AUTH_UUID_FRAME && FEMU_AUTH_UUID_DASHES)
-    _invariant(FEMU_AUTH_UUID_G0(4) && FEMU_AUTH_UUID_G1(6) && FEMU_AUTH_UUID_G2(8) && FEMU_AUTH_UUID_G3(i))
-    _decreases(10 - i)
-  {
-    FEMU_AUTH_UUID_PUT(i, 2U * i + 3U);
-    i++;
-  }
-  while (i < 16U)
-    _invariant(10 <= i && i <= 16 && FEMU_AUTH_UUID_FRAME && FEMU_AUTH_UUID_DASHES)
-    _invariant(FEMU_AUTH_UUID_G0(4) && FEMU_AUTH_UUID_G1(6) && FEMU_AUTH_UUID_G2(8) && FEMU_AUTH_UUID_G3(10))
-    _invariant(FEMU_AUTH_UUID_G4(i))
-    _decreases(16 - i)
-  {
-    FEMU_AUTH_UUID_PUT(i, 2U * i + 4U);
+    size_t before = (i > 8U ? 1U : 0U) + (i > 13U ? 1U : 0U) + (i > 18U ? 1U : 0U) + (i > 23U ? 1U : 0U);
+    size_t d = i - before;
+    size_t k = d / 2U;
+    uint8_t m = k < 16U ? mac[k] : 0U;
+    uint8_t b = k == 6U ? (uint8_t)(m % 16U + 64U) : (k == 8U ? (uint8_t)(m % 64U + 128U) : m);
+    uint8_t half = d % 2U == 0U ? (uint8_t)(b / 16U) : (uint8_t)(b % 16U);
+    uint8_t digit = half < 10U ? (uint8_t)(half + 48U) : (uint8_t)(half + 87U);
+    out[i] = (i == 8U || i == 13U || i == 18U || i == 23U) ? 45U : digit;
     i++;
   }
 }

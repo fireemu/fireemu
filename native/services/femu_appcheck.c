@@ -4,6 +4,7 @@
 #include "femu_auth_text_scan.h"
 #include "femu_appcheck_scan.h"
 #include "femu_appcheck_text_out.h"
+#include "femu_appcheck_labels.h"
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
 #include "femu_appcheck_metadata_pal.h"
@@ -19,6 +20,13 @@
 #include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_services_internal.h"
+
+/* The numbers in femu_appcheck_labels.h. */
+_Static_assert(FEMU_APPCHECK_SVC_AUTH == 0 && FEMU_APPCHECK_SVC_FIRESTORE == 1 && FEMU_APPCHECK_SVC_STORAGE == 2 &&
+                   FEMU_APPCHECK_SVC_FUNCTIONS == 3 && FEMU_APPCHECK_SVC_EXCHANGE == 4, "service labels");
+_Static_assert(FEMU_APPCHECK_MODE_UNENFORCED == 1 && FEMU_APPCHECK_MODE_ENFORCED == 2, "mode labels");
+_Static_assert(FEMU_APPCHECK_CRED_BYPASS == 0 && FEMU_APPCHECK_CRED_MISSING == 1 && FEMU_APPCHECK_CRED_VALID == 2,
+               "category labels");
 
 /* --- State --- */
 
@@ -184,34 +192,6 @@ static void ac_split_instant(femu_i128_t instant, int64_t *out_seconds, uint32_t
   }
   *out_seconds = (int64_t)s;
   *out_nanos = (uint32_t)r;
-}
-
-static const char *ac_service_label(uint8_t service) {
-  switch ((femu_appcheck_service_t)service) {
-    case FEMU_APPCHECK_SVC_AUTH: return "auth";
-    case FEMU_APPCHECK_SVC_FIRESTORE: return "firestore";
-    case FEMU_APPCHECK_SVC_STORAGE: return "storage";
-    case FEMU_APPCHECK_SVC_FUNCTIONS: return "functions";
-    case FEMU_APPCHECK_SVC_EXCHANGE: return "app-check";
-    default: return "unknown";
-  }
-}
-
-static const char *ac_mode_label(uint8_t mode) {
-  switch ((femu_appcheck_mode_t)mode) {
-    case FEMU_APPCHECK_MODE_UNENFORCED: return "unenforced";
-    case FEMU_APPCHECK_MODE_ENFORCED: return "enforced";
-    default: return "off";
-  }
-}
-
-static const char *ac_category_label(uint8_t category) {
-  switch ((femu_appcheck_category_t)category) {
-    case FEMU_APPCHECK_CRED_BYPASS: return "bypass";
-    case FEMU_APPCHECK_CRED_MISSING: return "missing";
-    case FEMU_APPCHECK_CRED_VALID: return "valid";
-    default: return "invalid";
-  }
 }
 
 const char *femu_appcheck_failure_code(femu_appcheck_failure_t failure) {
@@ -1131,7 +1111,7 @@ static void ac_record(femu_appcheck_t *ac,
 static int ac_counter_cmp(const void *a, const void *b) {
   const ac_counter_t *x = (const ac_counter_t *)a;
   const ac_counter_t *y = (const ac_counter_t *)b;
-  int c = strcmp(ac_service_label(x->service), ac_service_label(y->service));
+  int c = strcmp(femu_appcheck_service_label(x->service), femu_appcheck_service_label(y->service));
   if (c != 0) return c;
   c = strcmp(x->app_id, y->app_id);
   if (c != 0) return c;
@@ -1173,14 +1153,14 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
       const ac_counter_t *c = &entry->counters[i];
       if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
       (void)femu_sbuf_puts(&b, "{\"service\":\"");
-      (void)femu_sbuf_puts(&b, ac_service_label(c->service));
+      (void)femu_sbuf_puts(&b, femu_appcheck_service_label(c->service));
       (void)femu_sbuf_puts(&b, "\",\"appId\":");
       (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(c->app_id));
       (void)femu_sbuf_puts(&b, ",\"function\":");
       if (c->has_function) (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(c->function));
       else (void)femu_sbuf_puts(&b, "null");
       (void)femu_sbuf_puts(&b, ",\"category\":\"");
-      (void)femu_sbuf_puts(&b, ac_category_label(c->category));
+      (void)femu_sbuf_puts(&b, femu_appcheck_category_label(c->category));
       (void)femu_sbuf_puts(&b, c->admitted ? "\",\"outcome\":\"admitted\",\"count\":" : "\",\"outcome\":\"denied\",\"count\":");
       ac_put_u64(&b, c->count);
       (void)femu_sbuf_put_byte(&b, '}');
@@ -1193,15 +1173,15 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
     (void)femu_format_rfc3339(o->at, false, at, NULL);
     if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
     (void)femu_sbuf_puts(&b, "{\"service\":\"");
-    (void)femu_sbuf_puts(&b, ac_service_label(o->service));
+    (void)femu_sbuf_puts(&b, femu_appcheck_service_label(o->service));
     (void)femu_sbuf_puts(&b, "\",\"transport\":\"");
     (void)femu_sbuf_puts(&b, o->transport != NULL ? o->transport : "http");
     (void)femu_sbuf_puts(&b, "\",\"operation\":");
     (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(o->operation));
     (void)femu_sbuf_puts(&b, ",\"mode\":\"");
-    (void)femu_sbuf_puts(&b, ac_mode_label(o->mode));
+    (void)femu_sbuf_puts(&b, femu_appcheck_mode_label(o->mode));
     (void)femu_sbuf_puts(&b, "\",\"category\":\"");
-    (void)femu_sbuf_puts(&b, ac_category_label(o->category));
+    (void)femu_sbuf_puts(&b, femu_appcheck_category_label(o->category));
     (void)femu_sbuf_puts(&b, "\",\"reason\":");
     if (o->failure != (uint8_t)FEMU_APPCHECK_FAIL_NONE) {
       (void)femu_sbuf_put_byte(&b, '"');
@@ -2137,21 +2117,16 @@ typedef struct {
   bool has_token_id;
 } ac_route_t;
 
-static bool ac_take_segment(femu_slice_t *rest, femu_slice_t *out_segment) {
-  size_t i = femu_svc_find(rest->ptr, 0U, rest->len, (uint8_t)'/');
-  if (i == 0U || i == rest->len) return false;
-  *out_segment = femu_slice_from_bytes(rest->ptr, i);
-  *rest = ac_tail(*rest, i + 1U);
-  return true;
-}
-
-
 static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
   memset(out, 0, sizeof(*out));
   femu_slice_t rest;
   if (femu_svc_prefix(path.ptr, path.len, (const uint8_t *)"/emulator/v1/projects/", sizeof("/emulator/v1/projects/") - 1U)) {
     rest = ac_tail(path, strlen("/emulator/v1/projects/"));
-    if (!ac_take_segment(&rest, &out->project) || !femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"apps/", sizeof("apps/") - 1U)) return false;
+    size_t cut = femu_svc_find(rest.ptr, 0U, rest.len, (uint8_t)'/');
+  if (cut == 0U || cut == rest.len) return false;
+  out->project = femu_slice_from_bytes(rest.ptr, cut);
+  rest = ac_tail(rest, cut + 1U);
+  if (!femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"apps/", sizeof("apps/") - 1U)) return false;
     rest = ac_tail(rest, 5U);
     size_t i = 0U;
     while (i < rest.len && rest.ptr[i] != '/') i++;
@@ -2178,7 +2153,11 @@ static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
   }
   if (!femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"projects/", sizeof("projects/") - 1U)) return false;
   rest = ac_tail(rest, 9U);
-  if (!ac_take_segment(&rest, &out->project) || !femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"apps/", sizeof("apps/") - 1U)) return false;
+  size_t cut = femu_svc_find(rest.ptr, 0U, rest.len, (uint8_t)'/');
+  if (cut == 0U || cut == rest.len) return false;
+  out->project = femu_slice_from_bytes(rest.ptr, cut);
+  rest = ac_tail(rest, cut + 1U);
+  if (!femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"apps/", sizeof("apps/") - 1U)) return false;
   rest = ac_tail(rest, 5U);
   if ((femu_svc_find(rest.ptr, 0U, rest.len, 47U) < rest.len)) return false;
   /* App IDs contain colons, so the verb is whatever follows the last one. */
@@ -2215,19 +2194,6 @@ static bool ac_percent_decode(femu_slice_t raw, femu_arena_t *arena, femu_slice_
   return true;
 }
 
-static const char *ac_http_reason(uint16_t status) {
-  switch (status) {
-    case 200U: return "OK";
-    case 400U: return "Bad Request";
-    case 403U: return "Forbidden";
-    case 404U: return "Not Found";
-    case 405U: return "Method Not Allowed";
-    case 429U: return "Too Many Requests";
-    case 501U: return "Not Implemented";
-    default: return "Internal Server Error";
-  }
-}
-
 static bool ac_reply_error_slice(femu_arena_t *arena,
                            uint16_t status,
                            const char *status_name,
@@ -2251,10 +2217,10 @@ static bool ac_reply_error_slice(femu_arena_t *arena,
   (void)femu_sbuf_puts(&b, status_name);
   (void)femu_sbuf_puts(&b, "\"}}");
   *out_status = status;
-  *out_reason = ac_http_reason(status);
+  *out_reason = femu_appcheck_http_reason(status);
   if (!femu_sbuf_finish_arena(&b, out_body)) {
     *out_status = 500U;
-    *out_reason = ac_http_reason(500U);
+    *out_reason = femu_appcheck_http_reason(500U);
     *out_body = femu_slice_from_cstr("{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}");
   }
   return true;
@@ -2441,7 +2407,7 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
   *out_status = 200U;
-  *out_reason = ac_http_reason(200U);
+  *out_reason = femu_appcheck_http_reason(200U);
   return true;
 }
 
@@ -2458,7 +2424,7 @@ static bool ac_handle_jwks(femu_appcheck_t *ac,
   femu_slice_t n64;
   if (!ac_ensure_key(ac)) {
     *out_status = 200U;
-    *out_reason = ac_http_reason(200U);
+    *out_reason = femu_appcheck_http_reason(200U);
     *out_body = femu_slice_from_cstr("{\"keys\":[]}");
     return true;
   }
@@ -2478,7 +2444,7 @@ static bool ac_handle_jwks(femu_appcheck_t *ac,
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
   *out_status = 200U;
-  *out_reason = ac_http_reason(200U);
+  *out_reason = femu_appcheck_http_reason(200U);
   return true;
 }
 
@@ -2606,7 +2572,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
   *out_status = 200U;
-  *out_reason = ac_http_reason(200U);
+  *out_reason = femu_appcheck_http_reason(200U);
   return true;
 }
 
@@ -2669,7 +2635,7 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
       (void)femu_sbuf_puts(&b, "\"}");
       if (!femu_sbuf_finish_arena(&b, out_body)) break;
       *out_status = 200U;
-      *out_reason = ac_http_reason(200U);
+      *out_reason = femu_appcheck_http_reason(200U);
       return true;
     }
     return ac_reply_error(arena, 404U, "NOT_FOUND", "no such debug token", NULL, out_status, out_reason, out_body);
@@ -2686,7 +2652,7 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
   *out_status = 200U;
-  *out_reason = ac_http_reason(200U);
+  *out_reason = femu_appcheck_http_reason(200U);
   return true;
 }
 

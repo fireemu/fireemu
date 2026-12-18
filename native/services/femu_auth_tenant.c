@@ -71,23 +71,16 @@ static femu_slice_t tn_key(femu_arena_t *arena, const char *prefix, femu_slice_t
   return femu_slice_from_bytes(buf, p + id.len + extra);
 }
 
-/* `<decimal>` (no sign, at most 20 digits) at the start of `text`; the rest after one space in `*rest`. */
-static bool tn_parse_u64(femu_slice_t text, uint64_t *out, femu_slice_t *rest) {
-  size_t end = 0U, next = 0U;
-  uint64_t v = 0U;
-  if (!femu_auth_u64_at(text.ptr, 0U, text.len, &v, &end, &next)) return false;
-  *out = v;
-  if (rest != NULL) *rest = femu_slice_from_bytes(text.ptr + next, text.len - next);
-  return true;
-}
-
 /* The tenant `id` of the project store: its incarnation and document. `false` when there is none. */
 static bool tn_load(const femu_cow_btree_t *store, femu_slice_t id, femu_arena_t *arena, uint64_t *out_inc,
                     const femu_json_val_t **out_doc) {
   if (!femu_auth_tenant_id_ok(id.ptr, id.len)) return false;
   femu_slice_t key = tn_key(arena, kRegPrefix, id, femu_slice_from_bytes(NULL, 0U));
-  femu_slice_t stored, doc_text;
-  if (key.ptr == NULL || !femu_btree_get(store, key, &stored) || !tn_parse_u64(stored, out_inc, &doc_text)) return false;
+  femu_slice_t stored;
+  size_t end = 0U, next = 0U;
+  if (key.ptr == NULL || !femu_btree_get(store, key, &stored) ||
+      !femu_auth_u64_at(stored.ptr, 0U, stored.len, out_inc, &end, &next)) return false;
+  femu_slice_t doc_text = femu_slice_from_bytes(stored.ptr + next, stored.len - next);
   if (out_doc != NULL) {
     *out_doc = auth_config_parse_stored(arena, doc_text);
     if (*out_doc == NULL) return false;
@@ -100,7 +93,9 @@ static bool tn_gone(const femu_cow_btree_t *store, femu_slice_t id, femu_arena_t
   if (!femu_auth_tenant_id_ok(id.ptr, id.len)) return false;
   femu_slice_t key = tn_key(arena, kGonePrefix, id, femu_slice_from_bytes(NULL, 0U));
   femu_slice_t stored;
-  return key.ptr != NULL && femu_btree_get(store, key, &stored) && tn_parse_u64(stored, out_inc, NULL);
+  size_t end = 0U, next = 0U;
+  return key.ptr != NULL && femu_btree_get(store, key, &stored) &&
+         femu_auth_u64_at(stored.ptr, 0U, stored.len, out_inc, &end, &next);
 }
 
 static bool tn_store_record(femu_cow_btree_t *store, femu_slice_t id, uint64_t inc, const femu_json_val_t *doc, femu_arena_t *arena) {
@@ -306,26 +301,13 @@ static size_t tn_list_page_size(femu_slice_t text) {
 }
 
 
-/* The Rust map keeps the last value for each decoded name. Scan the full query before decoding the selected values. */
-static void tn_list_select_query(femu_slice_t query, femu_slice_t *size_text, femu_slice_t *token) {
-  *size_text = femu_slice_from_cstr("");
-  *token = femu_slice_from_cstr("");
-  size_t at = 0U;
-  while (at < query.len) {
-    size_t key_end = at, value_start = at, value_end = at;
-    size_t next = femu_auth_query_pair(query.ptr, at, query.len, &key_end, &value_start, &value_end);
-    femu_slice_t key = femu_slice_from_bytes(query.ptr + at, key_end - at);
-    femu_slice_t value = femu_slice_from_bytes(query.ptr + value_start, value_end - value_start);
-    if (femu_auth_query_name_is(key.ptr, key.len, (const uint8_t *)"pageSize", sizeof("pageSize") - 1U)) *size_text = value;
-    else if (femu_auth_query_name_is(key.ptr, key.len, (const uint8_t *)"pageToken", sizeof("pageToken") - 1U)) *token = value;
-    at = next;
-  }
-}
-
 static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t project, bool strict, femu_arena_t *arena,
                     uint16_t *out_status, const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
-  femu_slice_t size_text, token;
-  tn_list_select_query(query, &size_text, &token);
+  size_t from = 0U, to = 0U;
+  (void)femu_auth_query_last(query.ptr, query.len, (const uint8_t *)"pageSize", sizeof("pageSize") - 1U, &from, &to);
+  femu_slice_t size_text = to > from ? femu_slice_from_bytes(query.ptr + from, to - from) : femu_slice_from_cstr("");
+  (void)femu_auth_query_last(query.ptr, query.len, (const uint8_t *)"pageToken", sizeof("pageToken") - 1U, &from, &to);
+  femu_slice_t token = to > from ? femu_slice_from_bytes(query.ptr + from, to - from) : femu_slice_from_cstr("");
   if (size_text.len != 0U) (void)femu_svc_percent_decode_ex(size_text, true, arena, &size_text);
   if (arena->allocation_failed ||
       (token.len != 0U && !femu_rtdb_percent_decode(token.ptr, token.len, true, arena, &token))) {
@@ -371,9 +353,10 @@ static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t
       more = true;
       break;
     }
-    uint64_t inc;
-    femu_slice_t doc_text;
-    if (!tn_parse_u64(s.vals[i], &inc, &doc_text)) continue;
+    uint64_t inc = 0U;
+    size_t end = 0U, next = 0U;
+    if (!femu_auth_u64_at(s.vals[i].ptr, 0U, s.vals[i].len, &inc, &end, &next)) continue;
+    femu_slice_t doc_text = femu_slice_from_bytes(s.vals[i].ptr + next, s.vals[i].len - next);
     const femu_json_val_t *doc = auth_config_parse_stored(arena, doc_text);
     femu_slice_t text;
     if (doc == NULL || !tn_answer_text(svc, project, id, doc, false, arena, &text)) return auth_reply_oom(arena, AUTH_OUT);
@@ -461,9 +444,10 @@ bool auth_tenant_live_matches(const femu_cow_btree_t *project_store, femu_slice_
   if (project_store == NULL || !femu_auth_tenant_id_ok(tenant.ptr, tenant.len)) return false;
   uint8_t key[FEMU_AUTH_TENANT_ID_MAX + 8U];
   femu_slice_t stored;
-  uint64_t live;
+  uint64_t live = 0U;
+  size_t end = 0U, next = 0U;
   return femu_btree_get(project_store, tn_fixed_key(key, kRegPrefix, tenant), &stored) &&
-         tn_parse_u64(stored, &live, NULL) && live == incarnation;
+         femu_auth_u64_at(stored.ptr, 0U, stored.len, &live, &end, &next) && live == incarnation;
 }
 
 /* Whether a reset or a restore removed tenant `id` (its ID is not handed out again). */
@@ -504,7 +488,8 @@ static bool tn_keep_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   if (!femu_auth_tenant_id_ok(id.ptr, id.len) || tn_has(k->to, kRegPrefix, id) || tn_has(k->to, kGonePrefix, id)) return true;
   uint8_t buf[FEMU_AUTH_TENANT_ID_MAX + 8U];
   uint64_t inc = 0ULL;
-  (void)tn_parse_u64(val, &inc, NULL);
+  size_t end = 0U, next = 0U;
+  (void)femu_auth_u64_at(val.ptr, 0U, val.len, &inc, &end, &next);
   char text[24];
   int n = snprintf(text, sizeof(text), "%" PRIu64, inc);
   if (!tn_history_put(k->to, tn_fixed_key(buf, k->as_prefix, id), femu_slice_from_bytes((const uint8_t *)text, (size_t)n))) {
@@ -515,10 +500,12 @@ static bool tn_keep_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
 }
 
 static uint64_t tn_stored_seq(const femu_cow_btree_t *store) {
-  uint64_t seq = 1ULL;
+  uint64_t seq = 0U;
+  size_t end = 0U, next = 0U;
   femu_slice_t stored;
-  if (femu_btree_get(store, femu_slice_from_cstr(kSeqKey), &stored)) (void)tn_parse_u64(stored, &seq, NULL);
-  return seq;
+  if (femu_btree_get(store, femu_slice_from_cstr(kSeqKey), &stored) &&
+      femu_auth_u64_at(stored.ptr, 0U, stored.len, &seq, &end, &next)) return seq;
+  return 1ULL;
 }
 
 /* Writes into `to` (the store that replaces `before`) what outlives the replacement: the creation sequence never
@@ -594,9 +581,7 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
 /* Draws the next sequence number and the ID of a new tenant (a taken or deleted ID moves on to the next one). */
 static bool tn_new_id(const femu_cow_btree_t *store, const femu_json_val_t *display, femu_arena_t *arena, femu_slice_t *out_id,
                       uint64_t *out_seq) {
-  uint64_t seq = 1ULL;
-  femu_slice_t stored;
-  if (femu_btree_get(store, femu_slice_from_cstr(kSeqKey), &stored)) (void)tn_parse_u64(stored, &seq, NULL);
+  uint64_t seq = tn_stored_seq(store);
   for (int tries = 0; tries < 1000; tries++, seq++) {
     femu_slice_t id = tn_generated_id(arena, display, seq);
     uint64_t inc;
@@ -871,9 +856,9 @@ static femu_slice_t tn_refresh_token(const femu_http1_req_t *req, femu_arena_t *
 
 /* `t.<base64url tenant>.<incarnation>.<inner>`: the tenant, the incarnation and the inner token. */
 static bool tn_split_refresh(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out_tenant, uint64_t *out_inc, femu_slice_t *out_inner) {
-  size_t dot = 0U, inner = 0U;
+  size_t dot = 0U, end = 0U, inner = 0U;
   uint64_t inc = 0U;
-  if (!femu_auth_tenant_refresh_split(token.ptr, token.len, &dot, &inc, &inner) ||
+  if (!femu_auth_tenant_refresh_split(token.ptr, token.len, &dot, &inc, &end, &inner) ||
       femu_base64url_decode(femu_slice_from_bytes(token.ptr + 2U, dot - 2U), arena, out_tenant) != FEMU_CRYPTO_OK ||
       !femu_auth_tenant_id_ok(out_tenant->ptr, out_tenant->len)) {
     return false;

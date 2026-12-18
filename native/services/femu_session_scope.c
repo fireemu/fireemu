@@ -162,16 +162,13 @@ static bool sel_project(const scope_sel_t *sel, femu_slice_t project) {
   return femu_sessions_named_serial(sel->reg, project, &serial);
 }
 
-/* Whether `key` starts with `family`, then a project of the selection, then `/`. */
-static bool sel_project_key(const scope_sel_t *sel, femu_slice_t key, const char *family, size_t n) {
-  if (!femu_svc_prefix(key.ptr, key.len, (const uint8_t *)family, n)) return false;
-  size_t end = femu_svc_find(key.ptr, n, key.len, (uint8_t)'/');
-  return end < key.len && sel_project(sel, femu_slice_from_bytes(key.ptr + n, end - n));
-}
-
 static bool sel_match(const scope_sel_t *sel, femu_slice_t key) {
   if (sel->tree == FEMU_SESSION_TREE_AUTH) return true; /* the session's own store (`femu_sessions_auth_store`) */
-  if (sel->tree == FEMU_SESSION_TREE_FIRESTORE) return sel_project_key(sel, key, "projects/", 9U);
+  if (sel->tree == FEMU_SESSION_TREE_FIRESTORE) { /* `projects/<project>/...` */
+    if (!femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"projects/", 9U)) return false;
+    size_t stop = femu_svc_find(key.ptr, 9U, key.len, (uint8_t)'/');
+    return stop < key.len && sel_project(sel, femu_slice_from_bytes(key.ptr + 9U, stop - 9U));
+  }
   /* Cloud Storage: `<family>/<bucket>[/...]`, the bucket's project (`project_of_bucket`). */
   size_t slash = femu_svc_find(key.ptr, 0U, key.len, (uint8_t)'/');
   if (slash + 1U >= key.len) return false;

@@ -182,28 +182,44 @@ static inline bool femu_auth_saml_row_ok(_array const uint8_t *p, size_t len)
   return len > 10U && p[8] == 123U && p[len - 1U] == 125U;
 }
 
+/* Where the text after the incarnation's digits goes on: past one space if one follows them. */
+#define FEMU_AUTH_TENANT_REST(p, len, end) ((end) < (len) && (p)[end] == 32 ? (end) + 1 : (end))
+
 /* The parts of a tenant refresh token `t.<tenant>.<incarnation>.<inner>`: the dot after the tenant (`*dot`), the
- * incarnation (a decimal as `femu_auth_u64_at` reads it) and where the non-empty inner token starts (`*inner`). */
+ * incarnation (`*inc`, a decimal as `femu_auth_u64_at` reads it, its digits stopping at `*end`) and where the non-empty
+ * inner token starts (`*inner`). `*dot` and `*end` say how far a refused token was read. */
 static inline bool femu_auth_tenant_refresh_split(_array const uint8_t *p, size_t len, _out size_t *dot,
-                                                  _out uint64_t *inc, _out size_t *inner)
+                                                  _out uint64_t *inc, _out size_t *end, _out size_t *inner)
   _requires(len <= p._length)
-  _ensures(return ==> (2 <= *dot && *dot < len && p[0] == 116 && p[1] == 46 && p[*dot] == 46 &&
-                       _forall(size_t j, (2 <= j && j < *dot) ==> p[j] != 46)))
-  _ensures(return ==> (*dot + 2 < *inner && *inner < len && p[*inner - 1] == 46))
   _ensures(!(len >= 2 && p[0] == 116 && p[1] == 46) ==> !return)
+  _ensures((len >= 2 && p[0] == 116 && p[1] == 46) ==>
+           (2 <= *dot && *dot <= len && (*dot < len ==> p[*dot] == 46) &&
+            _forall(size_t j, (2 <= j && j < *dot) ==> p[j] != 46)))
+  _ensures((len >= 2 && p[0] == 116 && p[1] == 46 && *dot < len) ==>
+           (*dot < *end && *end <= len && *end - *dot <= 21 &&
+            _forall(size_t j, (*dot < j && j < *end) ==> FEMU_SVC_DIGIT(p[j])) &&
+            (*end == len || *end - *dot == 21 || !FEMU_SVC_DIGIT(p[*end]))))
+  _ensures((len >= 2 && p[0] == 116 && p[1] == 46) ==>
+           return == (*dot < len && *dot + 1 < *end && FEMU_SVC_DECIMAL(p, *dot + 1, *end) <= 18446744073709551615 &&
+                      FEMU_AUTH_TENANT_REST(p, len, *end) + 1 < len && p[FEMU_AUTH_TENANT_REST(p, len, *end)] == 46))
+  _ensures(return ==> ((_specint)*inc == FEMU_SVC_DECIMAL(p, *dot + 1, *end) &&
+                       *inner == FEMU_AUTH_TENANT_REST(p, len, *end) + 1))
 {
   *dot = 0U;
   *inc = 0U;
+  *end = 0U;
   *inner = 0U;
   if (len < 2U || p[0] != 116U || p[1] != 46U) return false;
   size_t d = femu_svc_find(p, 2U, len, 46U);
+  *dot = d;
   if (d >= len) return false;
   size_t rest = d + 1U;
-  size_t end = d + 1U;
+  size_t stop = d + 1U;
   uint64_t v = 0U;
-  if (!femu_auth_u64_at(p, d + 1U, len, &v, &end, &rest)) return false;
+  bool number = femu_auth_u64_at(p, d + 1U, len, &v, &stop, &rest);
+  *end = stop;
+  if (!number) return false;
   if (rest >= len || p[rest] != 46U || len - rest < 2U) return false;
-  *dot = d;
   *inc = v;
   *inner = rest + 1U;
   return true;
