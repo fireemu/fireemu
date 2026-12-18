@@ -1001,6 +1001,7 @@ check-cbmc-sources:
 check-proved-c:
 	python3 -B scripts/test-check-proved-c.py -q
 	python3 -B scripts/test-verify-pal.py
+	python3 -B scripts/test-prove-kernel.py
 	python3 -B scripts/check-proved-c.py
 
 .PHONY: verify-own-grammars
