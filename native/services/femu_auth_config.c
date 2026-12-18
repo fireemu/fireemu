@@ -5,6 +5,7 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_value_scan.h"
 #include "femu_auth_field_scan.h"
+#include "femu_auth_shape_scan.h"
 #include "femu_auth_artifact_settings.h"
 #include "femu_auth_settings_pal.h"
 
@@ -147,16 +148,17 @@ typedef struct {
 } cfg_path_t;
 
 static bool cfg_split(femu_slice_t path, cfg_path_t *out) {
+  uint32_t ends[FEMU_AUTH_CFG_MAX_SEGMENTS];
+  size_t count = 0U;
   out->count = 0U;
-  size_t start = 0U;
-  for (size_t i = 0U; i <= path.len; i++) {
-    if (i == path.len || path.ptr[i] == (uint8_t)'.') {
-      if (out->count == FEMU_AUTH_CFG_MAX_SEGMENTS) return false;
-      out->seg[out->count++] = femu_slice_from_bytes(path.ptr + start, i - start);
-      start = i + 1U;
-    }
+  if (path.len > UINT32_MAX) return false;
+  bool ok = femu_auth_dot_segments(path.ptr, path.len, ends, FEMU_AUTH_CFG_MAX_SEGMENTS, &count);
+  for (size_t k = 0U; k < count; k++) {
+    size_t start = k == 0U ? 0U : ends[k - 1U] + 1U;
+    out->seg[k] = femu_slice_from_bytes(path.ptr + start, ends[k] - start);
   }
-  return true;
+  out->count = count;
+  return ok;
 }
 
 /* `lookup`: the value at `path` below `v`, NULL when absent or JSON null. */
@@ -1849,16 +1851,6 @@ static const femu_json_val_t *cfg_apply_stored_members(femu_arena_t *arena,
 /* --- Values Production Parsed but Will Not Take (`validate_values`) --- */
 
 
-/* `valid_authorized_domain`: DNS labels only (PAL/CBMC-verified `femu_auth_domain_label_ok`). */
-static bool cfg_valid_authorized_domain(femu_slice_t domain) {
-  size_t start = 0U;
-  for (size_t i = 0U; i <= domain.len; i++) {
-    if (i < domain.len && domain.ptr[i] != (uint8_t)'.') continue;
-    if (!femu_auth_domain_label_ok(domain.ptr, start, i)) return false;
-    start = i + 1U;
-  }
-  return true;
-}
 
 static const char kRegionCodes[] =
     "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA "
@@ -1922,7 +1914,7 @@ static bool cfg_validate_values(const femu_json_val_t *body, const femu_slice_t 
       const femu_json_val_t *d = &domains->u.array_val.items[i];
       if (d->kind != FEMU_JSON_STRING) continue;
       if (d->u.str_val.len == 0U) return cfg_fail_refusal_c(e, "INVALID_AUTHORIZED_DOMAIN : An authorized domain is empty.");
-      if (strict && !cfg_valid_authorized_domain(d->u.str_val)) {
+      if (strict && !femu_auth_authorized_domain(d->u.str_val.ptr, d->u.str_val.len)) {
         femu_slice_t parts[] = {CFG_S("INVALID_AUTHORIZED_DOMAIN : "), d->u.str_val, CFG_S(" should only contain the valid domain.")};
         return cfg_fail_refusal(e, cfg_concat(arena, parts, CFG_N(parts)));
       }

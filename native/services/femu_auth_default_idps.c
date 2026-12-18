@@ -136,12 +136,8 @@ static bool didp_reply(const femu_services_t *svc,
 /* Reads a stored value back; `false` when it is not one this file wrote. */
 static bool didp_read(femu_slice_t id, femu_slice_t value, femu_arena_t *arena, uint64_t *out_seq, didp_t *out) {
   memset(out, 0, sizeof(*out));
-  if (value.len < 22U || value.ptr[20] != (uint8_t)' ') return false;
   uint64_t seq = 0U;
-  for (size_t i = 0U; i < 20U; i++) {
-    if (value.ptr[i] < '0' || value.ptr[i] > '9') return false;
-    seq = seq * 10U + (uint64_t)(value.ptr[i] - '0');
-  }
+  if (!femu_auth_stored_seq(value.ptr, value.len, &seq)) return false;
   femu_json_val_t doc;
   if (femu_json_parse(femu_slice_from_bytes(value.ptr + 21U, value.len - 21U), arena, &doc) != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
     return false;

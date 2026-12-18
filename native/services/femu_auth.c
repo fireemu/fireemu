@@ -5,6 +5,9 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_value_scan.h"
 #include "femu_auth_field_scan.h"
+#include "femu_auth_byte_scan.h"
+#include "femu_auth_text_out.h"
+#include "femu_auth_shape_scan.h"
 #include "femu_auth_seen_set.h"
 #include "femu_auth_route_scan.h"
 #include "femu_auth_artifact_defaults.h"
@@ -215,20 +218,11 @@ static const char *const kAuthReservedClaims[] = {"acr",   "amr",        "at_has
 static const char *const kAuthBlockingReservedClaims[] = {"acr", "amr", "at_hash", "aud", "auth_time", "azp", "cnf", "c_hash",
                                           "exp", "iat",  "iss",     "jti", "nbf",       "nonce", "firebase"};
 
-/* File and store timestamps are signed decimal i64 values without surrounding whitespace. */
-static bool auth_parse_file_time(femu_slice_t s, int64_t *out) {
-  int64_t value = 0;
-  if (!femu_svc_decimal_i64(s.ptr, 0U, s.len, &value)) return false;
-  *out = value;
-  return true;
-}
 
-static int64_t auth_timestamp_millis(femu_timestamp_t ts) {
-  return ts.seconds * 1000LL + (int64_t)(ts.nanos / 1000000U);
-}
 
 static int64_t auth_instant_millis(femu_i128_t at) {
-  return auth_timestamp_millis(femu_services_i128_to_ts(at));
+  femu_timestamp_t ts = femu_services_i128_to_ts(at);
+  return femu_auth_millis_at(ts.seconds, ts.nanos);
 }
 
 static void auth_log_notice(femu_services_t *svc, const char *fmt, ...) {
@@ -256,7 +250,7 @@ static bool auth_decode_last_refresh_at(femu_slice_t text, auth_user_rec_t *u) {
   if (femu_parse_rfc3339(text, &at, NULL) != FEMU_CLOCK_OK) return false;
   femu_timestamp_t ts = femu_services_i128_to_ts(at);
   u->has_last_refresh_at = true;
-  u->last_refresh_at_ms = auth_timestamp_millis(ts);
+  u->last_refresh_at_ms = femu_auth_millis_at(ts.seconds, ts.nanos);
   u->last_refresh_sub_ms_ns = ts.nanos % 1000000U;
   return true;
 }
@@ -328,7 +322,7 @@ static void auth_mark_password_set(auth_user_rec_t *u, femu_i128_t now) {
 /* A token issuance never moves `lastRefreshAt` backwards (`store.rs`, `record_token_issuance`). */
 static void auth_mark_token_issued(auth_user_rec_t *u, femu_i128_t now) {
   femu_timestamp_t ts = femu_services_i128_to_ts(now);
-  int64_t ms = auth_timestamp_millis(ts);
+  int64_t ms = femu_auth_millis_at(ts.seconds, ts.nanos);
   uint32_t sub_ms = ts.nanos % 1000000U;
   if (!u->has_last_refresh_at || ms > u->last_refresh_at_ms ||
       (ms == u->last_refresh_at_ms && sub_ms > u->last_refresh_sub_ms_ns)) {
@@ -412,11 +406,11 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("createdAt"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
-    out->has_created_at = auth_parse_file_time(v->u.str_val, &out->created_at_ms);
+    out->has_created_at = femu_svc_decimal_i64(v->u.str_val.ptr, 0U, v->u.str_val.len, &out->created_at_ms);
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("lastLoginAt"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
-    out->has_last_login_at = auth_parse_file_time(v->u.str_val, &out->last_login_at_ms);
+    out->has_last_login_at = femu_svc_decimal_i64(v->u.str_val.ptr, 0U, v->u.str_val.len, &out->last_login_at_ms);
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("lastRefreshAt"));
   if (v != NULL) {
@@ -435,7 +429,7 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("validSince"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
-    out->has_valid_since = auth_parse_file_time(v->u.str_val, &out->valid_since_sec);
+    out->has_valid_since = femu_svc_decimal_i64(v->u.str_val.ptr, 0U, v->u.str_val.len, &out->valid_since_sec);
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("customAuth"));
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->custom_auth = v->u.bool_val;
@@ -834,7 +828,7 @@ static bool auth_factor_instant(const femu_json_val_t *factor, femu_i128_t *when
 static size_t auth_factor_export_time(femu_i128_t when, char out[FEMU_RFC3339_MAX_BYTES + 8U]) {
   femu_timestamp_t ts = femu_services_i128_to_ts(when);
   uint32_t edge = femu_auth_factor_edge(ts.seconds);
-  if (edge == 0U) return auth_format_millis_rfc3339(auth_timestamp_millis(ts), false, out);
+  if (edge == 0U) return auth_format_millis_rfc3339(femu_auth_millis_at(ts.seconds, ts.nanos), false, out);
   int64_t midnight = edge == 1U ? -62167305600LL : 253402300800LL;
   unsigned seconds = (unsigned)(ts.seconds - midnight);
   int n = snprintf(out, FEMU_RFC3339_MAX_BYTES + 8U, "%sT%02u:%02u:%02u.%03uZ",
@@ -1031,7 +1025,6 @@ bool load_user_by_uid(const femu_cow_btree_t *tree,
  * secret, so a uid cannot be predicted from earlier ones, and the n-th generated uid of an instance is the
  * same again after a snapshot restore rewinds the sequence. */
 static void auth_id28(femu_slice_t secret, const char *label, uint64_t seq, char out[FEMU_AUTH_GENERATED_UID_CHARS]) {
-  static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   uint8_t msg[40];
   uint8_t mac[32];
   size_t label_len = strlen(label);
@@ -1039,15 +1032,7 @@ static void auth_id28(femu_slice_t secret, const char *label, uint64_t seq, char
   memcpy(msg, label, label_len);
   femu_tx_pack_u64_be(msg + label_len, seq);
   femu_hmac_sha256(secret, femu_slice_from_bytes(msg, label_len + 8U), mac);
-  size_t n = 0U;
-  for (size_t w = 0U; w < 3U; w++) {
-    uint64_t word = 0ULL;
-    for (size_t i = 0U; i < 8U; i++) word = (word << 8U) | mac[w * 8U + i];
-    for (size_t d = 0U; d < 10U && n < FEMU_AUTH_GENERATED_UID_CHARS; d++) {
-      out[n++] = kAlphabet[word % 62ULL];
-      word /= 62ULL;
-    }
-  }
+  femu_auth_base62_id(mac, (uint8_t *)out, FEMU_AUTH_GENERATED_UID_CHARS);
 }
 
 static void auth_generated_uid(femu_slice_t secret, uint64_t seq, char out[FEMU_AUTH_GENERATED_UID_CHARS]) {
@@ -1065,17 +1050,9 @@ static bool auth_mfa_production(const femu_services_t *svc) {
 /* A version-4 UUID in lower case drawn from `msg` (store.rs `new_enrollment_id` 5826-5850): the first 16 bytes of
  * the service's HMAC of it, with the version and variant bits set. */
 static void auth_uuid4(femu_slice_t secret, femu_slice_t msg, char out[AUTH_ENROLLMENT_ID_MAX]) {
-  static const char kHex[] = "0123456789abcdef";
   uint8_t mac[32];
   femu_hmac_sha256(secret, msg, mac);
-  mac[6] = (uint8_t)((mac[6] & 0x0FU) | 0x40U);
-  mac[8] = (uint8_t)((mac[8] & 0x3FU) | 0x80U);
-  size_t n = 0U;
-  for (size_t i = 0U; i < 16U; i++) {
-    if (i == 4U || i == 6U || i == 8U || i == 10U) out[n++] = '-';
-    out[n++] = kHex[mac[i] >> 4U];
-    out[n++] = kHex[mac[i] & 0x0FU];
-  }
+  femu_auth_uuid4_text(mac, (uint8_t *)out, AUTH_ENROLLMENT_ID_MAX);
 }
 
 /* A new factor's enrollment ID for sequence number `seq`: a version-4 UUID under production's rules, else the
@@ -1338,14 +1315,8 @@ static bool auth_oidc_refresh_put(femu_cow_btree_t *staged, femu_slice_t key, fe
 /* The owner's SHA-256 in hex, followed by a delimiter. A binary credential digest completes an exact session key. */
 static void auth_oidc_refresh_owner_prefix(femu_slice_t uid, uint8_t key[AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES]) {
   uint8_t digest[32];
-  static const char hex[] = "0123456789abcdef";
   femu_sha256(uid, digest);
-  memcpy(key, "or/", 3U);
-  for (size_t i = 0U; i < sizeof(digest); i++) {
-    key[3U + 2U * i] = (uint8_t)hex[digest[i] >> 4U];
-    key[4U + 2U * i] = (uint8_t)hex[digest[i] & 15U];
-  }
-  key[AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES - 1U] = '/';
+  femu_auth_owner_prefix_text(digest, key, AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES);
 }
 
 static femu_slice_t auth_oidc_refresh_key(femu_slice_t uid, femu_slice_t credential, uint8_t key[AUTH_OIDC_REFRESH_KEY_BYTES]) {
@@ -3196,14 +3167,8 @@ static bool parse_idp_assertion(femu_slice_t raw_tok,
  * or carries a signature is not one: its claims are never read without the signature being checked, and no
  * signer is configured here. */
 static bool auth_decode_unsigned_jwt(femu_slice_t token, femu_arena_t *arena, femu_json_val_t *out_payload) {
-  size_t dots[2];
-  size_t dot_count = 0U;
-  for (size_t i = 0U; i < token.len; i++) {
-    if (token.ptr[i] != (uint8_t)'.') continue;
-    if (dot_count == 2U) return false;
-    dots[dot_count++] = i;
-  }
-  if (dot_count != 2U) return false;
+  size_t dots[2] = {0U, 0U};
+  if (!femu_auth_jwt_dots(token.ptr, token.len, &dots[0], &dots[1])) return false;
   femu_slice_t header_b64 = femu_slice_from_bytes(token.ptr, dots[0]);
   femu_slice_t payload_b64 = femu_slice_from_bytes(token.ptr + dots[0] + 1U, dots[1] - dots[0] - 1U);
   size_t signature_len = token.len - dots[1] - 1U;
@@ -3688,9 +3653,6 @@ bool auth_reply_backend_error(uint16_t *out_status,
 }
 
 
-static size_t auth_utf16_units(femu_slice_t s) {
-  return (size_t)femu_auth_utf16_units(s.ptr, s.len);
-}
 
 #define FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS 256U
 #define FEMU_AUTH_MAX_DISPLAY_NAME_UTF16_UNITS 256U
@@ -3753,10 +3715,6 @@ static const char *auth_parse_identity(const femu_json_val_t *v, femu_arena_t *a
 }
 #define FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES 4096U
 
-/* E.164 as `validate_phone_number` reads it: `+` and 7 to 15 digits. */
-static bool auth_phone_is_e164(femu_slice_t phone) {
-  return phone.len >= 8U && phone.len <= 16U && femu_auth_phone_digits(phone.ptr, (uint32_t)phone.len);
-}
 
 /* `normalize_phone_number`: a leading `+`, separators dropped, letters as their keypad digits, no leading
  * zero, and E.164 afterwards. Returns `false` for a number that is none; `*out` is arena memory. */
@@ -3777,7 +3735,7 @@ static bool auth_normalize_phone(femu_slice_t phone, femu_arena_t *arena, femu_s
   }
   *out = femu_slice_from_bytes(buf, n);
   // tmt:ignore[comparison-boundary,integer-threshold] a result of one or two bytes fails the E.164 check that follows (at least eight bytes)
-  return n > 1U && buf[1] != (uint8_t)'0' && auth_phone_is_e164(*out);
+  return n > 1U && buf[1] != (uint8_t)'0' && femu_auth_phone_e164(out->ptr, out->len);
 }
 
 /* A request member that must be a string when present: `*out` is NULL-pointed when absent or null. Returns
@@ -4230,26 +4188,17 @@ static const char *auth_delete_attributes(const femu_json_val_t *jda, unsigned *
 /* A string as Rust's `{:?}` writes it: quoted, with `"` and `\` escaped, `\0`, `\t`, `\r`, `\n`, and other
  * control characters as `\u{hex}`. */
 static void auth_put_rust_debug_str(femu_sbuf_t *b, femu_slice_t s) {
+  static const char *const kEscape[] = {"", "", "\\0", "\\t", "\\r", "\\n"};
   (void)femu_sbuf_put_byte(b, '"');
   for (size_t i = 0U; i < s.len; i++) {
     uint8_t c = s.ptr[i];
+    uint32_t kind = femu_auth_debug_escape(c);
     char esc[16];
-    if (c == '"' || c == '\\') {
-      (void)femu_sbuf_put_byte(b, '\\');
-      (void)femu_sbuf_put_byte(b, c);
-    } else if (c == 0U) {
-      (void)femu_sbuf_puts(b, "\\0");
-    } else if (c == '\t') {
-      (void)femu_sbuf_puts(b, "\\t");
-    } else if (c == '\r') {
-      (void)femu_sbuf_puts(b, "\\r");
-    } else if (c == '\n') {
-      (void)femu_sbuf_puts(b, "\\n");
-    } else if (c < 0x20U || c == 0x7FU) {
-      int n = snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)c);
-      (void)femu_sbuf_put(b, esc, (size_t)n);
-    } else {
-      (void)femu_sbuf_put_byte(b, c);
+    switch (kind) {
+      case 0U: (void)femu_sbuf_put_byte(b, c); break;
+      case 1U: (void)femu_sbuf_put_byte(b, '\\'); (void)femu_sbuf_put_byte(b, c); break;
+      case 6U: (void)femu_sbuf_put(b, esc, (size_t)snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)c)); break;
+      default: (void)femu_sbuf_puts(b, kEscape[kind]); break;
     }
   }
   (void)femu_sbuf_put_byte(b, '"');
@@ -4395,7 +4344,7 @@ static bool auth_admin_create(femu_services_t *svc,
                                      arena, &factors_json, &factor_count);
   if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
   if (refusal != NULL) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
-  if (auth_utf16_units(want.uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS) {
+  if ((size_t)femu_auth_utf16_units(want.uid.ptr, want.uid.len) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
   }
   if (femu_auth_has_control(want.uid.ptr, want.uid.len)) {
@@ -4533,13 +4482,6 @@ static bool auth_reply_proto_field_error(femu_arena_t *arena,
 }
 
 
-/* A decimal `i64` as Rust's `str::parse` reads it: an optional sign, then digits, no overflow. */
-static bool auth_text_i64(femu_slice_t text, int64_t *out) {
-  int64_t value = 0;
-  if (!femu_svc_decimal_i64(text.ptr, 0U, text.len, &value)) return false;
-  *out = value;
-  return true;
-}
 
 /* A row's millisecond timestamp (`createdAt`, `lastLoginAt`): an integer or its decimal text. `*present` is false
  * for an absent or null member; `false` for a value that is neither. */
@@ -4552,7 +4494,7 @@ static bool auth_batch_millis(const femu_json_val_t *row, const char *name, bool
     *out = v->u.int64_val;
     return true;
   }
-  return v->kind == FEMU_JSON_STRING && auth_text_i64(v->u.str_val, out);
+  return v->kind == FEMU_JSON_STRING && femu_svc_decimal_i64(v->u.str_val.ptr, 0U, v->u.str_val.len, out);
 }
 
 /* Decode timestamps in both profiles and byte fields only in strict. A malformed field
@@ -4847,18 +4789,14 @@ static void auth_put_stored_totp_factor(femu_sbuf_t *b,
 /* The reference accepts ASCII lowercase and stops decoding at the first padding character. Use the existing
  * base32 codec for the alphabet and decode, then store the normalized text privately in the account. */
 static const char *auth_import_totp_secret(femu_slice_t secret, femu_arena_t *arena, femu_slice_t *out) {
-  size_t len = 0U;
-  while (len < secret.len && secret.ptr[len] != '=') len++;
+  size_t len = femu_svc_find(secret.ptr, 0U, secret.len, (uint8_t)'=');
   if (len == 0U) {
     *out = femu_slice_from_cstr("");
     return NULL;
   }
   uint8_t *normalized = (uint8_t *)femu_arena_alloc_aligned(arena, len, 1U);
   if (normalized == NULL) return "";
-  for (size_t i = 0U; i < len; i++) {
-    uint8_t c = secret.ptr[i];
-    normalized[i] = c >= 'a' && c <= 'z' ? (uint8_t)(c - 'a' + 'A') : c;
-  }
+  femu_auth_ascii_upper_copy(secret.ptr, len, normalized, len);
   *out = femu_slice_from_bytes(normalized, len);
   size_t bytes = len / 8U * 5U + len % 8U * 5U / 8U;
   uint8_t *decoded = bytes == 0U ? NULL : (uint8_t *)femu_arena_alloc_aligned(arena, bytes, 1U);
@@ -4915,7 +4853,7 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
       return field_error;
     }
     femu_i128_t enrolled_at = auth_factor_time(svc, now, true);
-    if (phone.ptr != NULL && (!auth_phone_is_e164(phone) || femu_auth_has_control(enrollment_id.ptr, enrollment_id.len))) {
+    if (phone.ptr != NULL && (!femu_auth_phone_e164(phone.ptr, phone.len) || femu_auth_has_control(enrollment_id.ptr, enrollment_id.len))) {
       femu_sbuf_free(&b);
       return "Phone number format is invalid";
     }
@@ -4962,13 +4900,6 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
   return femu_sbuf_finish_arena(&b, &rec->mfa_factors_json) ? NULL : "";
 }
 
-/* `validate_imported_password`: production stores a raw password below the minimum length; the maximum and the
- * control-character refusal are local bounds. */
-static const char *auth_imported_password_refusal(femu_slice_t pw) {
-  if (auth_utf16_units(pw) > 4096U) return "PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Password cannot be longer than 4096 characters";
-  if (femu_auth_has_control(pw.ptr, pw.len)) return "WEAK_PASSWORD : Password should be at least 6 characters";
-  return NULL;
-}
 
 static const char *auth_batch_import_bytes(femu_slice_t text, bool strict, const char *error, femu_arena_t *arena,
                                             const femu_pwhash_spec_t **spec, femu_slice_t *bytes) {
@@ -5003,8 +4934,13 @@ static const char *auth_batch_row_password(const femu_services_t *svc,
   static const char kFake[] = "fakeHash:salt=";
   static const char kFakePassword[] = ":password=";
   if (raw.ptr != NULL) {
-    const char *refusal = auth_imported_password_refusal(raw);
-    if (refusal != NULL) return refusal;
+    /* `validate_imported_password`: production stores a raw password below the minimum length; the maximum and the
+     * control-character refusal are local bounds. */
+    switch (femu_auth_imported_password_code(raw.ptr, raw.len)) {
+      case 1U: return "PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Password cannot be longer than 4096 characters";
+      case 2U: return "WEAK_PASSWORD : Password should be at least 6 characters";
+      default: break;
+    }
     if (!auth_opt_str(row, "salt", &salt_text)) return "INVALID_ARGUMENT : salt must be a string";
     plain = raw;
   } else if (hash_text.ptr == NULL) {
@@ -5079,7 +5015,7 @@ static const char *auth_read_import_profile(const femu_json_val_t *row, auth_use
       memchr(rec->email.ptr, '@', rec->email.len) == NULL) return "email is invalid";
   if (rec->email.ptr == NULL) rec->email = femu_slice_from_cstr("");
   if (!auth_opt_str(row, "phoneNumber", &rec->phone_number)) return "INVALID_ARGUMENT : phoneNumber must be a string";
-  if (rec->phone_number.ptr != NULL && !auth_phone_is_e164(rec->phone_number)) return "phone number format is invalid";
+  if (rec->phone_number.ptr != NULL && !femu_auth_phone_e164(rec->phone_number.ptr, rec->phone_number.len)) return "phone number format is invalid";
   if (!auth_opt_str(row, "customAttributes", claims_text)) return "INVALID_ARGUMENT : customAttributes must be a string";
   return NULL;
 }
@@ -5095,7 +5031,7 @@ static const char *auth_read_import_display(const femu_json_val_t *row, auth_use
 
 static const char *auth_stored_import_profile(const auth_user_rec_t *rec) {
   static const char *const errors[] = {NULL, "invalid local id", "invalid email"};
-  bool invalid_uid = auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || femu_auth_has_control(rec->uid.ptr, rec->uid.len);
+  bool invalid_uid = (size_t)femu_auth_utf16_units(rec->uid.ptr, rec->uid.len) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || femu_auth_has_control(rec->uid.ptr, rec->uid.len);
   bool invalid_email = rec->email.len > 0U && !femu_auth_email_storable(rec->email.ptr, rec->email.len, femu_utf8_validate(rec->email.ptr, rec->email.len));
   bool invalid_text = femu_auth_has_control(rec->display_name.ptr, rec->display_name.len) || femu_auth_has_control(rec->photo_url.ptr, rec->photo_url.len);
   return errors[femu_auth_batch_profile_issue(invalid_uid, invalid_email, invalid_text)];
@@ -5296,7 +5232,7 @@ static const char *auth_artifact_read_factors(const femu_json_val_t *row, auth_u
 static const char *auth_artifact_read_activity(const femu_json_val_t *row, auth_user_rec_t *rec) {
   femu_slice_t login, refresh;
   if (!auth_artifact_optional_text(row, "lastLoginAt", &login) ||
-      (login.ptr != NULL && !auth_parse_file_time(login, &rec->last_login_at_ms))) return "invalid lastLoginAt";
+      (login.ptr != NULL && !femu_svc_decimal_i64(login.ptr, 0U, login.len, &rec->last_login_at_ms))) return "invalid lastLoginAt";
   if (!auth_artifact_optional_text(row, "lastRefreshAt", &refresh) ||
       (refresh.ptr != NULL && !auth_decode_last_refresh_at(refresh, rec))) return "invalid lastRefreshAt";
   rec->has_last_login_at = login.ptr != NULL;
@@ -5354,8 +5290,8 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
       rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES ||
       !auth_artifact_optional_text(row, "createdAt", &created) ||
       !auth_artifact_optional_text(row, "validSince", &since) ||
-      (created.ptr != NULL && !auth_parse_file_time(created, &rec->created_at_ms)) ||
-      (since.ptr != NULL && !auth_parse_file_time(since, &rec->valid_since_sec))) {
+      (created.ptr != NULL && !femu_svc_decimal_i64(created.ptr, 0U, created.len, &rec->created_at_ms)) ||
+      (since.ptr != NULL && !femu_svc_decimal_i64(since.ptr, 0U, since.len, &rec->valid_since_sec))) {
     return invalid;
   }
   uint32_t action = femu_auth_attributes_input(attributes.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES);
@@ -5763,7 +5699,7 @@ static const char *auth_admin_phone_factors(const femu_services_t *svc,
       }
       return "INVALID_ARGUMENT : only phone second factors (phoneInfo) can be enrolled by an admin";
     }
-    if (!auth_phone_is_e164(phone)) return "INVALID_PHONE_NUMBER : Invalid format.";
+    if (!femu_auth_phone_e164(phone.ptr, phone.len)) return "INVALID_PHONE_NUMBER : Invalid format.";
     femu_slice_t name;
     if (!auth_opt_str(item, "displayName", &name)) return "INVALID_ARGUMENT : displayName must be a string";
   }
@@ -6665,13 +6601,13 @@ static bool auth_pending_credential(femu_slice_t uid, femu_slice_t key, femu_are
 
 /* The account a credential names and its key; `false` for text that is no credential. */
 static bool auth_parse_pending_credential(femu_slice_t cred, femu_arena_t *arena, femu_slice_t *out_uid, femu_slice_t *out_key) {
-  if (cred.len == 0U || cred.len > FEMU_AUTH_MAX_PENDING_CREDENTIAL_BYTES) return false;
-  const uint8_t *dot = (const uint8_t *)memchr(cred.ptr, '.', cred.len);
-  if (dot == NULL || dot == cred.ptr) return false;
-  size_t uid_len = (size_t)(dot - cred.ptr);
-  *out_key = femu_slice_from_bytes(dot + 1, cred.len - uid_len - 1U);
-  if (out_key->len != FEMU_AUTH_PENDING_KEY_CHARS) return false;
-  return femu_base64url_decode(femu_slice_from_bytes(cred.ptr, uid_len), arena, out_uid) == FEMU_CRYPTO_OK &&
+  size_t dot = 0U;
+  if (!femu_auth_pending_credential_dot(cred.ptr, cred.len, FEMU_AUTH_MAX_PENDING_CREDENTIAL_BYTES,
+                                        FEMU_AUTH_PENDING_KEY_CHARS, &dot)) {
+    return false;
+  }
+  *out_key = femu_slice_from_bytes(cred.ptr + dot + 1U, cred.len - dot - 1U);
+  return femu_base64url_decode(femu_slice_from_bytes(cred.ptr, dot), arena, out_uid) == FEMU_CRYPTO_OK &&
          out_uid->len > 0U;
 }
 
@@ -7454,7 +7390,7 @@ static const char *auth_phone_enrollment_refusal(femu_slice_t provider,
     return "UNVERIFIED_EMAIL : Need to verify email first before enrolling second factors.";
   }
   if (phone != NULL) {
-    if (!auth_phone_is_e164(*phone)) return "INVALID_PHONE_NUMBER : Invalid format.";
+    if (!femu_auth_phone_e164(phone->ptr, phone->len)) return "INVALID_PHONE_NUMBER : Invalid format.";
     if (auth_has_phone_factor_number(u, *phone)) {
       return "SECOND_FACTOR_EXISTS : Phone number already enrolled as second factor for this account.";
     }
@@ -8331,13 +8267,6 @@ static femu_slice_t auth_project_number_or_id(const femu_services_t *svc, femu_s
   return project;
 }
 
-/* A decimal number of at most 20 digits within u64, with no leading zero (`0` itself only when `allow_zero`). */
-static bool auth_parse_refresh_number(femu_slice_t text, bool allow_zero, uint64_t *out) {
-  uint64_t value = 0U;
-  if (!femu_auth_refresh_number(text.ptr, text.len, allow_zero, &value)) return false;
-  *out = value;
-  return true;
-}
 
 typedef struct {
   femu_slice_t provider;
@@ -8359,8 +8288,8 @@ static auth_oidc_outcome_t auth_oidc_refresh_authenticate(const femu_services_t 
   if (inner.len < prefix || memcmp(inner.ptr, kOidcRefreshPrefix, prefix) != 0) return AUTH_OIDC_NOT_MINE;
   femu_slice_t parts[5], uid, nonce, mac;
   uint64_t epoch, issued;
-  if (!femu_oidc_refresh_split(inner, parts) || !auth_parse_refresh_number(parts[1], false, &epoch) ||
-      !auth_parse_refresh_number(parts[2], true, &issued) ||
+  if (!femu_oidc_refresh_split(inner, parts) || !femu_auth_refresh_number(parts[1].ptr, parts[1].len, false, &epoch) ||
+      !femu_auth_refresh_number(parts[2].ptr, parts[2].len, true, &issued) ||
       femu_base64url_decode_ex(parts[0], false, arena, &uid) != FEMU_CRYPTO_OK ||
       femu_base64url_decode_ex(parts[3], false, arena, &nonce) != FEMU_CRYPTO_OK || nonce.len != AUTH_OIDC_REFRESH_NONCE_BYTES ||
       femu_base64url_decode_ex(parts[4], false, arena, &mac) != FEMU_CRYPTO_OK || mac.len != 16U) {
@@ -8500,8 +8429,8 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
   }
   uint64_t epoch = 0ULL;
   uint64_t issued = 0ULL;
-  if (!shape_ok || !auth_parse_refresh_number(parts[1], false, &epoch) ||
-      (strict && !auth_parse_refresh_number(parts[2], true, &issued))) {
+  if (!shape_ok || !femu_auth_refresh_number(parts[1].ptr, parts[1].len, false, &epoch) ||
+      (strict && !femu_auth_refresh_number(parts[2].ptr, parts[2].len, true, &issued))) {
     return true;
   }
   femu_slice_t uid, mac_raw;
@@ -10787,7 +10716,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (jru == NULL || jru->kind != FEMU_JSON_STRING) {
       return auth_reply_invalid(arena, "MISSING_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
     }
-    if (!auth_idp_uri_is_absolute(jru->u.str_val)) {
+    if (!femu_auth_uri_absolute(jru->u.str_val.ptr, jru->u.str_val.len)) {
       return auth_reply_invalid(arena, "INVALID_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
     }
     /* Strict with signed assertions (AUTH-FEDERATION owner decision O4) verifies the ID token with the issuer keys
@@ -12838,7 +12767,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     /* Java string length, so UTF-16 units (`parse_update`: 257 is refused). */
     const femu_json_val_t *jlong_dn = femu_json_object_get(&jb, femu_slice_from_cstr("displayName"));
     if (strict_update && jlong_dn != NULL && jlong_dn->kind == FEMU_JSON_STRING &&
-        auth_utf16_units(jlong_dn->u.str_val) > FEMU_AUTH_MAX_DISPLAY_NAME_UTF16_UNITS) {
+        (size_t)femu_auth_utf16_units(jlong_dn->u.str_val.ptr, jlong_dn->u.str_val.len) > FEMU_AUTH_MAX_DISPLAY_NAME_UTF16_UNITS) {
       return auth_reply_invalid(arena, "INVALID_PROFILE_ATTRIBUTE : Display name too long.", AUTH_OUT);
     }
 
@@ -13262,19 +13191,10 @@ femu_auth_mint_err_t femu_auth_mint_id_token(femu_services_t *svc,
 #include "femu_auth_widget_templates.inc"
 
 static bool auth_widget_put_html(femu_sbuf_t *b, femu_slice_t s) {
+  static const char *const kEntity[] = {"", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;"};
   for (size_t i = 0U; i < s.len; i++) {
-    uint8_t ch = s.ptr[i];
-    const char *esc = NULL;
-    if (ch == '&') esc = "&amp;";
-    else if (ch == '<') esc = "&lt;";
-    else if (ch == '>') esc = "&gt;";
-    else if (ch == '"') esc = "&quot;";
-    else if (ch == '\'') esc = "&#39;";
-    if (esc != NULL) {
-      if (!femu_sbuf_puts(b, esc)) return false;
-    } else {
-      if (!femu_sbuf_put_byte(b, ch)) return false;
-    }
+    uint32_t entity = femu_auth_html_escape(s.ptr[i]);
+    if (!(entity != 0U ? femu_sbuf_puts(b, kEntity[entity]) : femu_sbuf_put_byte(b, s.ptr[i]))) return false;
   }
   return true;
 }
@@ -13282,21 +13202,11 @@ static bool auth_widget_put_html(femu_sbuf_t *b, femu_slice_t s) {
 static bool auth_widget_put_css_url_html(femu_sbuf_t *b, femu_slice_t s) {
   for (size_t i = 0U; i < s.len; i++) {
     uint8_t c = s.ptr[i];
-    bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                c == '-' || c == '_' || c == '.' || c == '~' || c == ':' || c == '/' || c == '?' ||
-                c == '#' || c == '[' || c == ']' || c == '@' || c == '!' || c == '$' || c == '&' ||
-                c == '*' || c == '+' || c == ',' || c == ';' || c == '=' || c == '%';
-    if (safe) {
-      if (c == '&') {
-        if (!femu_sbuf_puts(b, "&amp;")) return false;
-      } else {
-        if (!femu_sbuf_put_byte(b, c)) return false;
-      }
-    } else {
-      char esc[8];
-      int n = snprintf(esc, sizeof(esc), "\\%x ", (unsigned)c);
-      if (n <= 0 || !femu_sbuf_put(b, esc, (size_t)n)) return false;
-    }
+    char esc[8];
+    int n = femu_auth_css_url_safe(c) ? 0 : snprintf(esc, sizeof(esc), "\\%x ", (unsigned)c);
+    bool ok = femu_auth_css_url_safe(c) ? (c == '&' ? femu_sbuf_puts(b, "&amp;") : femu_sbuf_put_byte(b, c))
+                                        : (n > 0 && femu_sbuf_put(b, esc, (size_t)n));
+    if (!ok) return false;
   }
   return true;
 }
@@ -13305,15 +13215,8 @@ static bool auth_widget_put_uri_comp(femu_sbuf_t *b, femu_slice_t s) {
   static const char kHex[] = "0123456789ABCDEF";
   for (size_t i = 0U; i < s.len; i++) {
     uint8_t c = s.ptr[i];
-    bool unescaped = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                     c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' ||
-                     c == '\'' || c == '(' || c == ')';
-    if (unescaped) {
-      if (!femu_sbuf_put_byte(b, c)) return false;
-    } else {
-      char pct[3] = {'%', kHex[(c >> 4U) & 0x0FU], kHex[c & 0x0FU]};
-      if (!femu_sbuf_put(b, pct, 3U)) return false;
-    }
+    char pct[3] = {'%', kHex[(c >> 4U) & 0x0FU], kHex[c & 0x0FU]};
+    if (!(femu_auth_uri_comp_plain(c) ? femu_sbuf_put_byte(b, c) : femu_sbuf_put(b, pct, 3U))) return false;
   }
   return true;
 }

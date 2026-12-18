@@ -1,5 +1,6 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_tenant_scan.h"
+#include "femu_auth_pair_scan.h"
 #include "femu_rtdb_rest.h"
 
 #include <inttypes.h>
@@ -72,18 +73,11 @@ static femu_slice_t tn_key(femu_arena_t *arena, const char *prefix, femu_slice_t
 
 /* `<decimal>` (no sign, at most 20 digits) at the start of `text`; the rest after one space in `*rest`. */
 static bool tn_parse_u64(femu_slice_t text, uint64_t *out, femu_slice_t *rest) {
-  uint64_t v = 0ULL;
-  size_t i = 0U;
-  while (i < text.len && i < 20U && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
-    uint64_t d = (uint64_t)(text.ptr[i] - '0');
-    if (v > (UINT64_MAX - d) / 10ULL) return false;
-    v = v * 10ULL + d;
-    i++;
-  }
-  if (i == 0U) return false;
+  size_t end = 0U, next = 0U;
+  uint64_t v = 0U;
+  if (!femu_auth_u64_at(text.ptr, 0U, text.len, &v, &end, &next)) return false;
   *out = v;
-  if (rest != NULL) *rest = i < text.len && text.ptr[i] == ' ' ? femu_slice_from_bytes(text.ptr + i + 1U, text.len - i - 1U)
-                                                                : femu_slice_from_bytes(text.ptr + i, text.len - i);
+  if (rest != NULL) *rest = femu_slice_from_bytes(text.ptr + next, text.len - next);
   return true;
 }
 
@@ -311,24 +305,6 @@ static size_t tn_list_page_size(femu_slice_t text) {
   return wanted > 1000 ? 1000U : (size_t)wanted;
 }
 
-/* Compare the ASCII query name in place, including equivalent percent escapes. */
-static bool tn_list_key_is(femu_slice_t key, const char *name) {
-  size_t i = 0U;
-  for (; *name != '\0'; name++) {
-    if (i == key.len) return false;
-    uint8_t c = key.ptr[i++];
-    if (c == '%') {
-      if (key.len - i < 2U) return false;
-      int hi = femu_svc_hex_nibble(key.ptr[i]);
-      int lo = femu_svc_hex_nibble(key.ptr[i + 1U]);
-      if (hi < 0 || lo < 0) return false;
-      c = (uint8_t)(hi * 16 + lo);
-      i += 2U;
-    }
-    if (c != (uint8_t)*name) return false;
-  }
-  return i == key.len;
-}
 
 /* The Rust map keeps the last value for each decoded name. Scan the full query before decoding the selected values. */
 static void tn_list_select_query(femu_slice_t query, femu_slice_t *size_text, femu_slice_t *token) {
@@ -336,16 +312,13 @@ static void tn_list_select_query(femu_slice_t query, femu_slice_t *size_text, fe
   *token = femu_slice_from_cstr("");
   size_t at = 0U;
   while (at < query.len) {
-    size_t start = at;
-    while (at < query.len && query.ptr[at] != '&' && query.ptr[at] != '=') at++;
-    femu_slice_t key = femu_slice_from_bytes(query.ptr + start, at - start);
-    if (at < query.len && query.ptr[at] == '=') at++;
-    start = at;
-    while (at < query.len && query.ptr[at] != '&') at++;
-    femu_slice_t value = femu_slice_from_bytes(query.ptr + start, at - start);
-    if (tn_list_key_is(key, "pageSize")) *size_text = value;
-    else if (tn_list_key_is(key, "pageToken")) *token = value;
-    if (at < query.len) at++;
+    size_t key_end = at, value_start = at, value_end = at;
+    size_t next = femu_auth_query_pair(query.ptr, at, query.len, &key_end, &value_start, &value_end);
+    femu_slice_t key = femu_slice_from_bytes(query.ptr + at, key_end - at);
+    femu_slice_t value = femu_slice_from_bytes(query.ptr + value_start, value_end - value_start);
+    if (femu_auth_query_name_is(key.ptr, key.len, (const uint8_t *)"pageSize", sizeof("pageSize") - 1U)) *size_text = value;
+    else if (femu_auth_query_name_is(key.ptr, key.len, (const uint8_t *)"pageToken", sizeof("pageToken") - 1U)) *token = value;
+    at = next;
   }
 }
 
@@ -898,18 +871,15 @@ static femu_slice_t tn_refresh_token(const femu_http1_req_t *req, femu_arena_t *
 
 /* `t.<base64url tenant>.<incarnation>.<inner>`: the tenant, the incarnation and the inner token. */
 static bool tn_split_refresh(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out_tenant, uint64_t *out_inc, femu_slice_t *out_inner) {
-  if (token.len < 2U || token.ptr[0] != (uint8_t)'t' || token.ptr[1] != (uint8_t)'.') return false;
-  size_t d1 = 2U;
-  while (d1 < token.len && token.ptr[d1] != (uint8_t)'.') d1++;
-  if (d1 >= token.len) return false;
-  femu_slice_t inc_and_rest = femu_slice_from_bytes(token.ptr + d1 + 1U, token.len - d1 - 1U);
-  femu_slice_t rest;
-  if (!tn_parse_u64(inc_and_rest, out_inc, &rest) || rest.len == 0U || rest.ptr[0] != (uint8_t)'.' || rest.len < 2U) return false;
-  if (femu_base64url_decode(femu_slice_from_bytes(token.ptr + 2U, d1 - 2U), arena, out_tenant) != FEMU_CRYPTO_OK ||
+  size_t dot = 0U, inner = 0U;
+  uint64_t inc = 0U;
+  if (!femu_auth_tenant_refresh_split(token.ptr, token.len, &dot, &inc, &inner) ||
+      femu_base64url_decode(femu_slice_from_bytes(token.ptr + 2U, dot - 2U), arena, out_tenant) != FEMU_CRYPTO_OK ||
       !femu_auth_tenant_id_ok(out_tenant->ptr, out_tenant->len)) {
     return false;
   }
-  *out_inner = femu_slice_from_bytes(rest.ptr + 1U, rest.len - 1U);
+  *out_inc = inc;
+  *out_inner = femu_slice_from_bytes(token.ptr + inner, token.len - inner);
   return true;
 }
 
@@ -1085,15 +1055,12 @@ static bool tn_saml_query_tenant(femu_slice_t query, femu_arena_t *arena, femu_s
   *out = femu_slice_from_bytes(NULL, 0U);
   bool has_key = false;
   for (size_t at = 0U; at < query.len;) {
-    size_t start = at;
-    while (at < query.len && query.ptr[at] != '&' && query.ptr[at] != '=') at++;
-    femu_slice_t name = femu_slice_from_bytes(query.ptr + start, at - start);
-    bool has_value = at < query.len && query.ptr[at] == '=';
-    if (has_value) at++;
-    start = at;
-    while (at < query.len && query.ptr[at] != '&') at++;
-    femu_slice_t value = femu_slice_from_bytes(query.ptr + start, at - start);
-    if (at < query.len) at++;
+    size_t key_end = at, value_start = at, value_end = at;
+    size_t next = femu_auth_query_pair(query.ptr, at, query.len, &key_end, &value_start, &value_end);
+    femu_slice_t name = femu_slice_from_bytes(query.ptr + at, key_end - at);
+    bool has_value = value_start > key_end;
+    femu_slice_t value = femu_slice_from_bytes(query.ptr + value_start, value_end - value_start);
+    at = next;
     if (name.len <= max_encoded_name && memchr(name.ptr, '%', name.len) != NULL) {
       (void)femu_svc_percent_decode_ex(name, true, arena, &name);
     }

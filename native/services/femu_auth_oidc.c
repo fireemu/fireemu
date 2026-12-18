@@ -451,25 +451,6 @@ static bool oidc_param(const oidc_params_t *p, const char *name, femu_slice_t *o
   return found;
 }
 
-/* `uri_is_absolute`: a scheme of a letter and then letters, digits, `+`, `-` and `.`, before a `:`. */
-bool auth_idp_uri_is_absolute(femu_slice_t uri) {
-  size_t colon = uri.len;
-  for (size_t i = 0U; i < uri.len; i++) {
-    if (uri.ptr[i] == ':') {
-      colon = i;
-      break;
-    }
-  }
-  if (colon == 0U || colon == uri.len) return false;
-  uint8_t c0 = uri.ptr[0];
-  if (!((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z'))) return false;
-  for (size_t i = 1U; i < colon; i++) {
-    uint8_t c = uri.ptr[i];
-    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
-    if (!ok) return false;
-  }
-  return true;
-}
 
 /* --- The compact JWS --- */
 
@@ -661,7 +642,7 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
                                            femu_slice_t *out_message) {
   memset(out, 0, sizeof(*out));
   const femu_json_val_t *ru = femu_json_object_get(body, OIDC_S("requestUri"));
-  if (ru == NULL || ru->kind != FEMU_JSON_STRING || !auth_idp_uri_is_absolute(ru->u.str_val)) return AUTH_OIDC_NOT_MINE;
+  if (ru == NULL || ru->kind != FEMU_JSON_STRING || !femu_auth_uri_absolute(ru->u.str_val.ptr, ru->u.str_val.len)) return AUTH_OIDC_NOT_MINE;
   femu_slice_t request_uri = ru->u.str_val;
   const femu_json_val_t *pb = femu_json_object_get(body, OIDC_S("postBody"));
   femu_slice_t post_body = pb != NULL && pb->kind == FEMU_JSON_STRING ? pb->u.str_val : femu_slice_from_bytes(NULL, 0U);
@@ -789,7 +770,7 @@ auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_jso
                                             auth_idp_fixture_t *out, femu_slice_t *out_message) {
   *out = (auth_idp_fixture_t){0};
   const femu_json_val_t *ru = femu_json_object_get(body, OIDC_S("requestUri"));
-  if (ru == NULL || ru->kind != FEMU_JSON_STRING || !auth_idp_uri_is_absolute(ru->u.str_val)) return AUTH_OIDC_NOT_MINE;
+  if (ru == NULL || ru->kind != FEMU_JSON_STRING || !femu_auth_uri_absolute(ru->u.str_val.ptr, ru->u.str_val.len)) return AUTH_OIDC_NOT_MINE;
   const femu_json_val_t *pb = femu_json_object_get(body, OIDC_S("postBody"));
   femu_slice_t post_body = pb != NULL && pb->kind == FEMU_JSON_STRING ? pb->u.str_val : femu_slice_from_bytes(NULL, 0U);
   oidc_params_t params;
@@ -990,7 +971,7 @@ auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, const femu_j
   if (!found) return oidc_refuse(arena, kNotFound, out_message);
   femu_slice_t continue_uri = oidc_text(body, "continueUri");
   if (continue_uri.ptr == NULL || continue_uri.len == 0U) return oidc_refuse(arena, "MISSING_CONTINUE_URI", out_message);
-  if (!auth_idp_uri_is_absolute(continue_uri)) return oidc_refuse(arena, "INVALID_CONTINUE_URI", out_message);
+  if (!femu_auth_uri_absolute(continue_uri.ptr, continue_uri.len)) return oidc_refuse(arena, "INVALID_CONTINUE_URI", out_message);
   if (!enabled) return oidc_refuse(arena, kDisabled, out_message);
   if (saml) return AUTH_OIDC_NOT_MINE;
   /* Only an issuer with a configured authorization endpoint (no discovery document is fetched), and the ID-token

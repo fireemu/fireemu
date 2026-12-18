@@ -3,6 +3,7 @@
 #include "femu_auth_token_scan.h"
 #include "femu_auth_text_scan.h"
 #include "femu_appcheck_scan.h"
+#include "femu_appcheck_text_out.h"
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
 #include "femu_appcheck_metadata_pal.h"
@@ -172,14 +173,6 @@ static femu_slice_t ac_tail(femu_slice_t s, size_t from) {
 
 
 
-static void ac_hex(const uint8_t *bytes, size_t len, char *out) {
-  static const char k_hex[] = "0123456789abcdef";
-  for (size_t i = 0U; i < len; i++) {
-    out[2U * i] = k_hex[bytes[i] >> 4U];
-    out[2U * i + 1U] = k_hex[bytes[i] & 15U];
-  }
-  out[2U * len] = '\0';
-}
 
 static void ac_split_instant(femu_i128_t instant, int64_t *out_seconds, uint32_t *out_nanos) {
   __int128 v = femu_i128_to_native(instant);
@@ -831,7 +824,7 @@ bool femu_appcheck_project_epoch_text(const femu_appcheck_t *ac, femu_slice_t pr
   if (ac == NULL) return false;
   const ac_project_t *p = ac_project_by_id(&ac->reg, project_id);
   if (p == NULL) return false;
-  ac_hex(p->epoch, AC_EPOCH_BYTES, out);
+  femu_appcheck_hex(p->epoch, AC_EPOCH_BYTES, (uint8_t *)out, 33U);
   return true;
 }
 
@@ -997,16 +990,6 @@ bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char
 
 /* --- Observations --- */
 
-static void ac_copy_label(char *dst, size_t cap, femu_slice_t src) {
-  size_t n = src.len < cap - 1U ? src.len : cap - 1U;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t c = src.ptr[i];
-    bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
-                 c == '-' || c == ':';
-    dst[i] = plain ? (char)c : '_'; /* A request-chosen label never carries control or markup bytes */
-  }
-  dst[n] = '\0';
-}
 
 static ac_observed_project_t *ac_observed_find(femu_appcheck_t *ac, femu_slice_t project) {
   for (size_t i = 0U; i < ac->observed_count; i++) {
@@ -1124,7 +1107,7 @@ static void ac_record(femu_appcheck_t *ac,
   obs.failure = (uint8_t)failure;
   obs.admitted = admitted;
   obs.transport = transport;
-  ac_copy_label(obs.operation, sizeof(obs.operation), operation);
+  (void)femu_appcheck_copy_label(operation.ptr, operation.len, (uint8_t *)obs.operation, sizeof(obs.operation));
   if (app_id.len > 0U && app_id.len <= FEMU_APPCHECK_MAX_APP_ID_BYTES) {
     memcpy(obs.app_id, app_id.ptr, app_id.len);
   } else {
@@ -1255,7 +1238,7 @@ static bool ac_generate_key(femu_appcheck_t *ac) {
   uint8_t digest[AC_DIGEST_BYTES];
   femu_sha256(femu_slice_from_bytes(ac->modulus, sizeof(ac->modulus)), digest);
   memcpy(ac->kid, "fireemu-app-check-", 18U);
-  ac_hex(digest, 8U, ac->kid + 18U);
+  femu_appcheck_hex(digest, 8U, (uint8_t *)ac->kid + 18U, sizeof(ac->kid) - 18U);
   atomic_store_explicit(&ac->key_state, AC_KEY_READY, memory_order_release);
   return true;
 }
@@ -1340,7 +1323,7 @@ static bool ac_issue(femu_appcheck_t *ac,
                      femu_arena_t *arena,
                      femu_slice_t *out_token) {
   char epoch[2U * AC_EPOCH_BYTES + 1U];
-  ac_hex(project->epoch, AC_EPOCH_BYTES, epoch);
+  femu_appcheck_hex(project->epoch, AC_EPOCH_BYTES, (uint8_t *)epoch, sizeof(epoch));
   uint64_t counter = project->jti_counter + 1U;
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 512U);
@@ -1511,7 +1494,7 @@ static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
   }
   if (!app->enabled) return FEMU_APPCHECK_FAIL_APP_DISABLED;
   char epoch[2U * AC_EPOCH_BYTES + 1U];
-  ac_hex(project->epoch, AC_EPOCH_BYTES, epoch);
+  femu_appcheck_hex(project->epoch, AC_EPOCH_BYTES, (uint8_t *)epoch, sizeof(epoch));
   const femu_json_val_t *claimed_epoch = ac_member(&claims, "fireemu_epoch", FEMU_JSON_STRING);
   if (claimed_epoch == NULL || !femu_ct_slice_eq(claimed_epoch->u.str_val, femu_slice_from_cstr(epoch))) {
     return FEMU_APPCHECK_FAIL_WRONG_EPOCH;
@@ -2155,8 +2138,7 @@ typedef struct {
 } ac_route_t;
 
 static bool ac_take_segment(femu_slice_t *rest, femu_slice_t *out_segment) {
-  size_t i = 0U;
-  while (i < rest->len && rest->ptr[i] != '/') i++;
+  size_t i = femu_svc_find(rest->ptr, 0U, rest->len, (uint8_t)'/');
   if (i == 0U || i == rest->len) return false;
   *out_segment = femu_slice_from_bytes(rest->ptr, i);
   *rest = ac_tail(*rest, i + 1U);
@@ -2506,7 +2488,7 @@ static void ac_put_debug_token(femu_sbuf_t *b, const ac_dynamic_token_t *t, cons
   char prefix[9];
   /* The Rust record uses the canonical logical instant, or an empty string outside RFC 3339 range. */
   (void)femu_format_rfc3339(t->created_at, false, at, NULL);
-  ac_hex(t->digest, 4U, prefix);
+  femu_appcheck_hex(t->digest, 4U, (uint8_t *)prefix, sizeof(prefix));
   snprintf(text, sizeof(text), "{\"tokenId\":\"dbg-%llu\",\"displayName\":", (unsigned long long)t->seq);
   (void)femu_sbuf_puts(b, text);
   (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(t->display_name));
@@ -2588,7 +2570,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
     raw[6] = (uint8_t)((raw[6] & 0x0FU) | 0x40U);
     raw[8] = (uint8_t)((raw[8] & 0x3FU) | 0x80U);
     char hex[33];
-    ac_hex(raw, sizeof(raw), hex);
+    femu_appcheck_hex(raw, sizeof(raw), (uint8_t *)hex, sizeof(hex));
     snprintf(secret, sizeof(secret), "%.8s-%.4s-%.4s-%.4s-%.12s", hex, hex + 8, hex + 12, hex + 16, hex + 20);
     memset(raw, 0, sizeof(raw));
   } else {

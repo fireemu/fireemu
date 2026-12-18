@@ -155,10 +155,6 @@ typedef struct {
   femu_slice_t project;
 } scope_sel_t;
 
-static bool starts_with(femu_slice_t s, const char *prefix, size_t n) {
-  return s.len >= n && memcmp(s.ptr, prefix, n) == 0;
-}
-
 /* Whether `project` is the selection's (a named session's project, for the selection of every one). */
 static bool sel_project(const scope_sel_t *sel, femu_slice_t project) {
   if (sel->project.len > 0U) return femu_slice_eq(project, sel->project);
@@ -166,28 +162,21 @@ static bool sel_project(const scope_sel_t *sel, femu_slice_t project) {
   return femu_sessions_named_serial(sel->reg, project, &serial);
 }
 
-/* The segment of `key` after `skip` bytes, up to the next `/` (or the end). */
-static femu_slice_t segment_after(femu_slice_t key, size_t skip) {
-  size_t end = skip;
-  while (end < key.len && key.ptr[end] != '/') end++;
-  return femu_slice_from_bytes(key.ptr + skip, end - skip);
-}
-
 /* Whether `key` starts with `family`, then a project of the selection, then `/`. */
 static bool sel_project_key(const scope_sel_t *sel, femu_slice_t key, const char *family, size_t n) {
-  if (!starts_with(key, family, n)) return false;
-  femu_slice_t project = segment_after(key, n);
-  return n + project.len < key.len && sel_project(sel, project);
+  if (!femu_svc_prefix(key.ptr, key.len, (const uint8_t *)family, n)) return false;
+  size_t end = femu_svc_find(key.ptr, n, key.len, (uint8_t)'/');
+  return end < key.len && sel_project(sel, femu_slice_from_bytes(key.ptr + n, end - n));
 }
 
 static bool sel_match(const scope_sel_t *sel, femu_slice_t key) {
   if (sel->tree == FEMU_SESSION_TREE_AUTH) return true; /* the session's own store (`femu_sessions_auth_store`) */
   if (sel->tree == FEMU_SESSION_TREE_FIRESTORE) return sel_project_key(sel, key, "projects/", 9U);
   /* Cloud Storage: `<family>/<bucket>[/...]`, the bucket's project (`project_of_bucket`). */
-  size_t slash = 0U;
-  while (slash < key.len && key.ptr[slash] != '/') slash++;
+  size_t slash = femu_svc_find(key.ptr, 0U, key.len, (uint8_t)'/');
   if (slash + 1U >= key.len) return false;
-  femu_slice_t bucket = segment_after(key, slash + 1U);
+  size_t end = femu_svc_find(key.ptr, slash + 1U, key.len, (uint8_t)'/');
+  femu_slice_t bucket = femu_slice_from_bytes(key.ptr + slash + 1U, end - slash - 1U);
   return bucket.len > 0U && sel_project(sel, femu_slice_from_cstr(femu_sessions_project_of_bucket(sel->reg, bucket)));
 }
 
@@ -300,7 +289,7 @@ static bool scope_reset_keeps(const femu_services_t *svc, femu_slice_t key) {
     return femu_profile_effective_mfa_state(&svc->profile) == FEMU_MFA_STATE_UNSET;
   }
   for (size_t i = 0U; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
-    if (starts_with(key, kPrefixes[i], strlen(kPrefixes[i]))) return true;
+    if (femu_svc_prefix(key.ptr, key.len, (const uint8_t *)kPrefixes[i], strlen(kPrefixes[i]))) return true;
   }
   for (size_t i = 0U; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
     if (femu_slice_eq(key, femu_slice_from_cstr(kKeys[i]))) return true;

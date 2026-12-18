@@ -10,6 +10,8 @@
 
 #include "femu_pwhash.h"
 #include "femu_services_internal.h"
+#include "femu_auth_scan.h"
+#include "femu_auth_byte_scan.h"
 #include "femu_auth_oidc_scan.h"
 #include "femu_auth_token_scan.h"
 #include "femu_auth_text_scan.h"
@@ -126,7 +128,6 @@ bool auth_provider_transfer_prefixed(const femu_cow_btree_t *source, femu_cow_bt
 bool auth_tenant_drop_providers(femu_cow_btree_t *staged);
 bool auth_tenant_restore_providers(const femu_cow_btree_t *live, femu_cow_btree_t *staged);
 /* URL grammar shared by provider configuration payloads. */
-bool auth_idp_valid_url(femu_slice_t url, bool https_only);
 /* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */
 bool auth_default_idp_reply_supported(femu_arena_t *arena,
                                       uint16_t *out_status,
@@ -158,7 +159,6 @@ typedef enum { AUTH_OIDC_JWS_OK = 0, AUTH_OIDC_JWS_UNPARSABLE } auth_oidc_jws_t;
 auth_oidc_jws_t auth_oidc_split_jws(femu_slice_t token, femu_slice_t out_parts[3]);
 
 /* Whether an IdP callback URI starts with an absolute URI scheme. */
-bool auth_idp_uri_is_absolute(femu_slice_t uri);
 
 /* What a verified ID token says: the provider and token of the request, the claims (an object), whose identity it
  * is, its nonce and expiry, the configuration that verified it, and the key of the nonce-bearing credential. */

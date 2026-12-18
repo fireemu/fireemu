@@ -22,6 +22,7 @@ static bool saml_certificate_text_ok(_array const uint8_t *bytes, size_t len)
 #ifndef C2PULSE
 #include "femu_auth_internal.h"
 #include "femu_auth_saml_store.h"
+#include "femu_auth_pair_scan.h"
 #include "femu_rtdb_rest.h"
 
 /* Management configuration only. Certificates are stored as text, as in Rust's parse_saml and patch_saml. */
@@ -162,7 +163,7 @@ static bool saml_certificates(const femu_json_val_t *value, const femu_json_val_
 
 /* The Rust URL grammar excludes Unicode whitespace and control scalars from the part after the scheme. */
 static bool saml_valid_url(femu_slice_t url) {
-  if (!auth_idp_valid_url(url, false) || femu_utf8_has_control_char(url)) return false;
+  if (!femu_auth_valid_url(url.ptr, url.len, false) || femu_utf8_has_control_char(url)) return false;
   size_t at = 0U;
   while (at < url.len) {
     size_t width = femu_utf8_step(url.ptr, url.len, at);
@@ -247,14 +248,11 @@ static bool saml_apply_field(saml_config_t *config, const femu_json_val_t *body,
 static bool saml_query_params(femu_slice_t raw, bool patch, femu_arena_t *arena, femu_qparams_t *out) {
   memset(out, 0, sizeof(*out));
   for (size_t at = 0U; at < raw.len;) {
-    size_t start = at;
-    while (at < raw.len && raw.ptr[at] != '&' && raw.ptr[at] != '=') at++;
-    femu_slice_t key = femu_slice_from_bytes(raw.ptr + start, at - start);
-    if (at < raw.len && raw.ptr[at] == '=') at++;
-    start = at;
-    while (at < raw.len && raw.ptr[at] != '&') at++;
-    femu_slice_t value = femu_slice_from_bytes(raw.ptr + start, at - start);
-    if (at < raw.len) at++;
+    size_t key_end = at, value_start = at, value_end = at;
+    size_t next = femu_auth_query_pair(raw.ptr, at, raw.len, &key_end, &value_start, &value_end);
+    femu_slice_t key = femu_slice_from_bytes(raw.ptr + at, key_end - at);
+    femu_slice_t value = femu_slice_from_bytes(raw.ptr + value_start, value_end - value_start);
+    at = next;
     if (patch && (!femu_rtdb_escapes_well_formed(key.ptr, key.len) ||
                   !femu_rtdb_escapes_well_formed(value.ptr, value.len))) return false;
     if (key.len > 3U * (sizeof("inboundSamlConfigId") - 1U)) continue;
@@ -328,7 +326,7 @@ static bool saml_write_config(bool emulator, const saml_config_t *config, uint64
 }
 
 static bool saml_read_row(femu_slice_t id, femu_slice_t stored, saml_row_t *out) {
-  if (stored.len <= 10U || stored.ptr[8] != '{' || stored.ptr[stored.len - 1U] != '}') return false;
+  if (!femu_auth_saml_row_ok(stored.ptr, stored.len)) return false;
   *out = (saml_row_t){id, femu_slice_from_bytes(stored.ptr + 8U, stored.len - 8U), femu_tx_unpack_u64_be(stored.ptr)};
   return true;
 }

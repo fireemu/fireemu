@@ -134,25 +134,6 @@ static bool idp_route(const femu_rest_path_t *rp,
 }
 
 
-/* `valid_url` (8372-8381): `http` or `https`, `://`, and a host part with no white space or control character. */
-bool auth_idp_valid_url(femu_slice_t url, bool https_only) {
-  static const char kHttp[] = "http://";
-  static const char kHttps[] = "https://";
-  size_t skip = 0U;
-  if (url.len >= sizeof(kHttps) - 1U && memcmp(url.ptr, kHttps, sizeof(kHttps) - 1U) == 0) {
-    skip = sizeof(kHttps) - 1U;
-  } else if (!https_only && url.len >= sizeof(kHttp) - 1U && memcmp(url.ptr, kHttp, sizeof(kHttp) - 1U) == 0) {
-    skip = sizeof(kHttp) - 1U;
-  } else {
-    return false;
-  }
-  if (url.len == skip) return false;
-  for (size_t i = skip; i < url.len; i++) {
-    uint8_t c = url.ptr[i];
-    if (c <= 0x20U || c == 0x7FU) return false;
-  }
-  return true;
-}
 
 
 /* `optional_string` (8309-8315): absent or null is none; a string is kept; anything else is refused. */
@@ -207,7 +188,7 @@ static bool idp_parse_response_type(const femu_json_val_t *v, idp_oidc_t *c) {
 /* `validate_response_type` (8349-8357) and `validate_oidc` (8383-8390). */
 static bool idp_valid_config(const idp_oidc_t *c) {
   if (c->token || (!c->id_token && !c->code) || (c->id_token && c->code)) return false;
-  if (!auth_idp_valid_url(c->issuer, false)) return false;
+  if (!femu_auth_valid_url(c->issuer.ptr, c->issuer.len, false)) return false;
   return !(c->code && (!c->has_client_secret || c->client_secret.len == 0U));
 }
 
@@ -240,12 +221,8 @@ static bool idp_write_stored(const idp_oidc_t *c, uint64_t seq, femu_arena_t *ar
 /* Reads a stored value back; `false` when it is not one this file wrote. */
 static bool idp_read_stored(femu_slice_t id, femu_slice_t value, femu_arena_t *arena, uint64_t *out_seq, idp_oidc_t *out) {
   memset(out, 0, sizeof(*out));
-  if (value.len < 22U || value.ptr[20] != (uint8_t)' ') return false;
   uint64_t seq = 0U;
-  for (size_t i = 0U; i < 20U; i++) {
-    if (value.ptr[i] < '0' || value.ptr[i] > '9') return false;
-    seq = seq * 10U + (uint64_t)(value.ptr[i] - '0');
-  }
+  if (!femu_auth_stored_seq(value.ptr, value.len, &seq)) return false;
   femu_json_val_t doc;
   if (femu_json_parse(femu_slice_from_bytes(value.ptr + 21U, value.len - 21U), arena, &doc) != FEMU_JSON_OK ||
       doc.kind != FEMU_JSON_OBJECT) {
@@ -580,7 +557,7 @@ static bool idp_create_ex(femu_services_t *svc,
       return auth_idp_reply_error(svc, arena, 400U, "MISSING_OAUTH_CLIENT_ID : Client_id in OAuthIdpConfig cannot be empty.", AUTH_OUT);
     }
     const femu_json_val_t *jissuer = femu_json_object_get(&body, femu_slice_from_cstr("issuer"));
-    if (jissuer != NULL && jissuer->kind == FEMU_JSON_STRING && !auth_idp_valid_url(jissuer->u.str_val, true)) {
+    if (jissuer != NULL && jissuer->kind == FEMU_JSON_STRING && !femu_auth_valid_url(jissuer->u.str_val.ptr, jissuer->u.str_val.len, true)) {
       return auth_idp_reply_error(svc, arena, 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL.", AUTH_OUT);
     }
     const femu_json_val_t *jid = jtypes != NULL && jtypes->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jtypes, femu_slice_from_cstr("idToken")) : NULL;

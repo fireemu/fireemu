@@ -12,7 +12,7 @@ static inline bool femu_auth_domain_char_ok(uint8_t c)
   return (c >= 97U && c <= 122U) || (c >= 65U && c <= 90U) || (c >= 48U && c <= 57U) || c == 45U;
 }
 
-/* Matches `cfg_valid_authorized_domain` / Rust `valid_authorized_domain`: non-empty dot-separated DNS labels (1..=63 chars, no leading/trailing `-`, ASCII alnum or `-`). */
+/* Labels of `femu_auth_authorized_domain` (femu_auth_byte_scan.h) / Rust `valid_authorized_domain`: non-empty dot-separated DNS labels (1..=63 chars, no leading/trailing `-`, ASCII alnum or `-`). */
 static inline bool femu_auth_domain_label_ok(_array const uint8_t *buf, size_t start, size_t end)
   _requires(start <= end && end <= buf._length)
   _ensures(return ==> (end > start && end - start <= 63 && buf[start] != 45 && buf[end - 1] != 45))
