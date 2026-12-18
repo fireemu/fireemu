@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = "scripts/verify-pal.sh"
 EXCEPTIONS = "verification/unproved-c.tsv"
 LEGACY = "verification/unproved-c-legacy.txt"
+# Excused functions that branch like code that decides, call no proved function and no CBMC harness calls them, from
+# before that was checked. Like the legacy list it only shrinks.
+BRANCHING = "verification/unproved-c-branching.txt"
 COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
 DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
 LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
@@ -147,8 +150,9 @@ def branch(text, chosen, inner=None):
     return "".join(kept)
 
 
-def functions(source, path="the source"):
-    """The names of the functions that a C file defines, in order, in any branch of its conditionals."""
+def functions(source, path="the source", spans=None):
+    """The names of the functions that a C file defines, in order, in any branch of its conditionals. With `spans`,
+    also the bodies of each, from every branch (see definitions)."""
     text = re.sub(COMMENTS, " ", source, flags=re.S)
     places = conditionals(text)[1]
     views = [(chosen, None) for chosen in range(1 + max((index for _, index, _ in places.values()), default=0))]
@@ -156,23 +160,29 @@ def functions(source, path="the source"):
     found = []
     for view in views:
         code = LINE.sub("", without_pal_blocks(branch(text, *view), path))
-        found += [name for name in definitions(code, path) if name not in found]
+        found += [name for name in definitions(code, path, spans) if name not in found]
     return found
 
 
-def definitions(text, path):
+def definitions(text, path, spans=None):
+    """The names of the functions `text` defines. With `spans`, also each body's text: spans[name] gets it appended."""
     braces = parens = groups = 0  # groups: the parentheses opened so far at the top of this definition
-    name, candidate, found, assigned, previous = None, None, [], False, ""
+    name, candidate, found, assigned, previous, opened = None, None, [], False, "", None
     for token in re.finditer(r"[A-Za-z_]\w*|[{}();=*]", text):
         word = token[0]
         if word == "{":
             if braces == 0 and parens == 0 and name and not assigned:
                 found.append(name)
+                opened = (name, token.start())
             braces += 1
         elif word == "}":
             braces -= 1
             if braces < 0:
                 sys.exit(f"check-proved-c: the braces of {path} do not match")
+            if braces == 0 and opened and spans is not None:
+                spans.setdefault(opened[0], []).append(text[opened[1]:token.end()])
+            if braces == 0:
+                opened = None
         if braces or word in "{};":
             if not braces:
                 name, candidate, groups, assigned = None, None, 0, False
@@ -243,8 +253,9 @@ def read_legacy(text):
     return {tuple(line.split("\t")) for line in text.splitlines() if line and not line.startswith("#")}
 
 
-def legacy_before():
-    """The list where this branch left main, or before the last commit on main itself. None when there was no list yet."""
+def legacy_before(listing=None):
+    """The list (the legacy list unless `listing` names another) where this branch left main, or before the last commit
+    on main itself. None when there was no list yet."""
     def git(*command):
         return subprocess.run(["git", *command], cwd=ROOT, capture_output=True, text=True)
 
@@ -257,7 +268,7 @@ def legacy_before():
     commit = base.stdout.strip()
     if commit == git("rev-parse", "HEAD").stdout.strip():
         commit += "^"
-    shown = git("show", f"{commit}:{LEGACY}")
+    shown = git("show", f"{commit}:{listing or LEGACY}")
     return None if shown.returncode else read_legacy(shown.stdout)
 
 
@@ -271,6 +282,37 @@ def read_exceptions():
             sys.exit(f"{EXCEPTIONS}:{number}: say why there is no contract and what checks the function instead")
         rows.update({(path, name): reason for name in names.split()})
     return rows
+
+
+# An excused function may keep at most this many branches (if, switch, while, for, ?:) of its own without calling a proved
+# function: a NULL check after an allocation, a loop that frees. More means it decides something, and the rule is that
+# its decisions move into proved kernels first; then it calls them.
+GLUE_BRANCHES = 3
+BRANCH = re.compile(r"\b(?:if|switch|while|for)\b|\?")
+
+
+def undelegated(exceptions, contracts):
+    """The excused functions that branch more than glue does, call no proved function and no CBMC harness calls, with
+    their branch count."""
+    proved_names = {name for _, name in contracts}
+    # A function that a CBMC harness calls is checked there, for every branch, within the harness's bounds.
+    harnessed = set()
+    for harness in sorted((ROOT / "verification/cbmc").glob("*.c")):
+        harnessed |= set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", re.sub(COMMENTS, " ", harness.read_text(errors="replace"),
+                                                                       flags=re.S)))
+    bodies = {}
+    for path in {path for path, _ in exceptions}:
+        spans = {}
+        functions((ROOT / path).read_text(errors="replace"), path, spans)
+        bodies[path] = spans
+    found = {}
+    for path, name in exceptions:
+        body = " ".join(bodies.get(path, {}).get(name, []))
+        branches = len(BRANCH.findall(body))
+        calls = {called for called in re.findall(r"\b([A-Za-z_]\w*)\s*\(", body)} & proved_names
+        if branches > GLUE_BRANCHES and not calls and name not in harnessed:
+            found[(path, name)] = branches
+    return found
 
 
 def listed(title, rows):
@@ -297,6 +339,18 @@ def main():
     failed = listed("no PAL contract and no reason in " + EXCEPTIONS, open_functions - legacy - exceptions.keys())
     failed |= listed("proved or gone, run with --prune", legacy - open_functions)
     failed |= listed("the exception is proved or gone", exceptions.keys() - open_functions)
+    branching = set(undelegated(exceptions.keys() & open_functions, contracts))
+    allowed = read_legacy((ROOT / BRANCHING).read_text()) if (ROOT / BRANCHING).is_file() else set()
+    if args.prune:
+        header = [line for line in (ROOT / BRANCHING).read_text().splitlines() if line.startswith("#")]
+        allowed &= branching
+        (ROOT / BRANCHING).write_text("\n".join(header + ["\t".join(row) for row in sorted(allowed)]) + "\n")
+    failed |= listed(f"excused, branches more than {GLUE_BRANCHES} times, calls no proved function and no CBMC harness "
+                     "calls it (extract its decisions into a proved kernel first)", branching - allowed)
+    failed |= listed(f"left {BRANCHING}, run with --prune", allowed - branching)
+    branching_before = legacy_before(BRANCHING)
+    failed |= branching_before is not None and listed(f"added to {BRANCHING}, which only shrinks",
+                                                      allowed - branching_before)
     failed |= before is not None and listed("added to the legacy list, which only shrinks", legacy - before)
     if failed:
         sys.exit(1)

@@ -6,7 +6,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-functions = importlib.import_module("check-proved-c").functions
+lint = importlib.import_module("check-proved-c")
+functions = lint.functions
 
 
 class Functions(unittest.TestCase):
@@ -168,6 +169,44 @@ static int hidden(int x) { return x; }
     def test_braces_that_do_not_match_stop_the_check(self):
         with self.assertRaises(SystemExit):
             functions("void a(void) { {\n}\nvoid b(void) {}")
+
+
+
+
+class Undelegated(unittest.TestCase):
+    """An excused function that branches like code that decides must call a proved function or be called by a CBMC
+    harness."""
+
+    def run_on(self, source, harness=""):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "native").mkdir()
+            (Path(root) / "verification/cbmc").mkdir(parents=True)
+            (Path(root) / "native/a.c").write_text(source)
+            (Path(root) / "verification/cbmc/h.c").write_text(harness)
+            saved, lint.ROOT = lint.ROOT, Path(root)
+            try:
+                return lint.undelegated({("native/a.c", "glue")}, {("native/k.h", "kernel")})
+            finally:
+                lint.ROOT = saved
+
+    deciding = ("int glue(int x) { if (x) return 1; for (;;) {} while (x) {} switch (x) {} return x ? 1 : 2; }\n")
+
+    def test_deciding_without_a_proved_call_is_refused(self):
+        self.assertEqual(self.run_on(self.deciding), {("native/a.c", "glue"): 5})
+
+    def test_a_proved_call_or_a_harness_lets_it_through(self):
+        self.assertEqual(self.run_on(self.deciding.replace("return x ? 1 : 2;", "return kernel(x) ? 1 : 2;")), {})
+        self.assertEqual(self.run_on(self.deciding, "void h(void) { glue(1); }"), {})
+        self.assertEqual(self.run_on(self.deciding, "/* glue(1); */ void h(void) {}"), {("native/a.c", "glue"): 5})
+
+    def test_glue_with_few_branches_passes(self):
+        self.assertEqual(self.run_on("int glue(int x) { void *p = malloc(x); if (!p) return 1; while (x) {} "
+                                     "return x ? 1 : 0; }"), {})
+
+    def test_branches_in_another_function_do_not_count(self):
+        self.assertEqual(self.run_on("int other(int x) { if (x) {} if (x) {} if (x) {} if (x) {} return 0; }\n"
+                                     "int glue(int x) { return other(x); }"), {})
 
 
 if __name__ == "__main__":
