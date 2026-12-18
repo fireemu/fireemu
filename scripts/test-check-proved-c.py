@@ -265,14 +265,14 @@ class Weak(unittest.TestCase):
 class Category(unittest.TestCase):
     """An excuse's category must show in the excused function's code."""
 
-    def run_on(self, source, reason):
+    def run_on(self, source, reason, path="native/a.c"):
         import tempfile
         with tempfile.TemporaryDirectory() as root:
             (Path(root) / "native").mkdir()
-            (Path(root) / "native/a.c").write_text(source)
+            (Path(root) / path).write_text(source)
             saved, lint.ROOT = lint.ROOT, Path(root)
             try:
-                return lint.miscategorized({("native/a.c", "f"): reason})
+                return lint.miscategorized({(path, "f"): reason})
             finally:
                 lint.ROOT = saved
 
@@ -295,6 +295,18 @@ class Category(unittest.TestCase):
                          {("native/a.c", "f"): "fnptr"})
         self.assertEqual(self.run_on("int f(int n, ...) { va_list ap; va_start(ap, n); if (n) {} va_end(ap); return 0; }",
                                      "variadic: formats")[0], {})
+
+    def test_wrappers_and_calls_through_pointers_count(self):
+        both = lambda source, reason: self.run_on(source, reason)[0]
+        self.assertEqual(both("char *f(int n) { if (n) {} return femu_arena_alloc_aligned(n, 8); }", "alloc: copies"), {})
+        self.assertEqual(both("int f(const m_t *m, int x) { if (x) {} return m->handler(x); }", "fnptr: dispatch"), {})
+        self.assertEqual(both("int f(key_of_t key_of, int x) { if (x) {} return key_of(x); }", "fnptr: key"), {})
+        self.assertEqual(both("int f(int x) { if (x) {} return g(x); }", "fnptr: dispatch"), {("native/a.c", "f"): "fnptr"})
+
+    def test_a_diff_driver_is_a_test_hook(self):
+        deciding = "int f(int x) { if (x) return 1; return 0; }"
+        self.assertEqual(self.run_on(deciding, "test-hook: oracle driver")[0], {("native/a.c", "f"): "test-hook"})
+        self.assertEqual(self.run_on(deciding, "test-hook: oracle driver", "native/a_diff.c")[0], {})
 
     def test_branch_free_glue_passes_and_pal_bug_is_not_checked(self):
         self.assertEqual(self.run_on("int f(int x) { return g(x); }", "alloc: forwards")[0], {})

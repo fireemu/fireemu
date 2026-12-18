@@ -29,7 +29,7 @@ UNCATEGORIZED = "verification/unproved-c-uncategorized.txt"
 # An excuse names why PAL cannot hold the function. The first four are checked against the function's own code.
 CATEGORY = re.compile(r"\s*(syscall|alloc|fnptr|variadic|test-hook|pal-bug|debt)\s*:")
 ALLOC_CALL = re.compile(r"\b(?:malloc|calloc|realloc|reallocf|free|aligned_alloc|posix_memalign|strdup|strndup|"
-                        r"\w*_(?:alloc|calloc|realloc|free|release|destroy|reserve|grow|new|drop|dup|clone|own))\s*\(")
+                        r"\w*_(?:alloc|calloc|realloc|free|release|destroy|reserve|grow|new|drop|dup|clone|own)\w*)\s*\(")
 SYSCALL_CALL = re.compile(
     r"\b(?:pthread_\w+|clock_\w+|getrandom|getentropy|arc4random\w*|f?open|openat|f?read|pread|f?write|pwrite|f?close|"
     r"socket|bind|listen|accept4?|connect|send\w*|recv\w*|poll|epoll_\w+|kqueue|kevent|select|fcntl|ioctl|f?stat|lstat|"
@@ -41,7 +41,9 @@ SYSCALL_CALL = re.compile(
     r"sysconf|sched_yield|setvbuf|fgets|getline|fseek|ftell|rewind|remove|system|popen|pclose|atexit|exit|_exit|abort|"
     r"raise|alarm|setitimer|getrlimit|setrlimit|sysctl\w*|mach_\w+|os_unfair_\w+|dispatch_\w+|atomic_\w+)\s*\(")
 VARIADIC = re.compile(r"\bva_(?:start|arg|end|copy|list)\b|\b(?:v?s?n?printf|v?f?printf)\s*\(")
-TEST_HOOK = re.compile(r"test|debug|hook|count|stat|peak|fault|inject|trace|probe|fixture", re.I)
+# A name or path that marks test-only code. native/*/*_diff.c are the drivers of `femu_cli diff-pubsub`, which only the
+# differential oracle (tools/diff-oracle) calls.
+TEST_HOOK = re.compile(r"test|debug|hook|count|stat|peak|fault|inject|trace|probe|fixture|_diff\.c$", re.I)
 TRIVIAL = re.compile(r"\s*\(?\s*(?:true|1)\s*\)?\s*|\s*\(?\s*(\w+)\s*==\s*\1\s*\)?\s*")
 TYPE_BOUND = re.compile(r"\s*\(?\s*return\s*(?:<=|<|>=)\s*\(?\s*(?:[A-Z0-9_]*MAX|[0-9]+[UL]*)\s*\)?\s*\)?\s*")
 COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
@@ -372,16 +374,25 @@ def miscategorized(exceptions):
             return True  # no branch: it decides nothing, whatever it is called
         if kind == "test-hook":
             return bool(TEST_HOOK.search(name) or TEST_HOOK.search(path))
-        if kind == "fnptr":
-            params = re.findall(rf"\b{re.escape(name)}\s*\(([^;{{]*?)\)\s*\{{", text)
-            as_value = re.search(rf"[,(=]\s*&?\s*{re.escape(name)}\b(?!\s*\()", text)
-            return bool(as_value or any("(*" in p.replace(" ", "") or "void*" in p.replace(" ", "") for p in params))
-        if kind == "variadic":
-            params = re.findall(rf"\b{re.escape(name)}\s*\(([^;{{]*?)\)\s*\{{", text)
-            return any("..." in p for p in params) or any(VARIADIC.search(body) for body in views)
-        pattern = ALLOC_CALL if kind == "alloc" else SYSCALL_CALL
+        params = re.findall(rf"\b{re.escape(name)}\s*\(([^;{{]*?)\)\s*\{{", text)
         wrappers = by_category.get(kind, set()) - {name}
-        return any(pattern.search(body) or set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", body)) & wrappers for body in views)
+
+        def calls(body):
+            return set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", body))
+
+        if kind == "fnptr":
+            as_value = re.search(rf"[,(=]\s*&?\s*{re.escape(name)}\b(?!\s*\()", text)
+            # The last identifier of each parameter is its name; a body that calls one calls through a pointer.
+            param_names = {
+                found[-1] for p in params for piece in p.split(",") if (found := re.findall(r"[A-Za-z_]\w*", piece))}
+            return bool(as_value or any("(*" in p.replace(" ", "") or "void*" in p.replace(" ", "") for p in params)
+                        or any(re.search(r"(?:->|\.)\s*\w+\s*\(", body) or calls(body) & param_names
+                               for body in views))
+        if kind == "variadic":
+            return (any("..." in p for p in params)
+                    or any(VARIADIC.search(body) or calls(body) & wrappers for body in views))
+        pattern = ALLOC_CALL if kind == "alloc" else SYSCALL_CALL
+        return any(pattern.search(body) or calls(body) & wrappers for body in views)
 
     wrong = {key: kind for key, kind in category.items()
              if kind in ("alloc", "syscall", "fnptr", "variadic", "test-hook") and bodies[key[0]].get(key[1])
