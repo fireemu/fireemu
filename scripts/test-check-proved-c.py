@@ -3,6 +3,7 @@
 import importlib
 from pathlib import Path
 import sys
+import subprocess
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -220,11 +221,13 @@ class Undelegated(unittest.TestCase):
 class Weak(unittest.TestCase):
     """A registered kernel counts as proved only if its contract tells the caller something."""
 
-    def run_on(self, source):
+    def run_on(self, source, header=""):
         import tempfile
         with tempfile.TemporaryDirectory() as root:
             (Path(root) / "native").mkdir()
             (Path(root) / "native/a.c").write_text(source)
+            (Path(root) / "native/a.h").write_text(header)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             saved, lint.ROOT = lint.ROOT, Path(root)
             try:
                 return set(lint.weak({("native/a.c", "k")}))
@@ -246,6 +249,13 @@ class Weak(unittest.TestCase):
             with self.subTest(contract=contract):
                 self.assertEqual(self.run_on(f"uint32_t k(_array const uint8_t *a, size_t n) {contract} {{ return 0; }}"),
                                  set())
+
+    def test_a_contract_on_the_header_declaration_counts(self):
+        source = '#include "a.h"\nuint32_t k(size_t n) { return n; }'
+        self.assertEqual(self.run_on(source, "uint32_t k(size_t n) _ensures(return == n);"), set())
+        self.assertEqual(self.run_on(source, "uint32_t k(size_t n) _ensures(true);"), {("native/a.c", "k")})
+        self.assertEqual(self.run_on(source.replace('#include "a.h"', ""), "uint32_t k(size_t n) _ensures(return == n);"),
+                         {("native/a.c", "k")})
 
     def test_the_declaration_that_carries_the_contract_counts(self):
         self.assertEqual(self.run_on("uint32_t k(size_t n) _ensures(return == n);\nuint32_t k(size_t n) { return n; }"),

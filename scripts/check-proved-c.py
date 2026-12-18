@@ -366,11 +366,23 @@ def clauses(head, keyword):
 def weak(contracts):
     """Registered kernels whose proof says nothing a caller can rely on: no _ensures, only `true`/`x == x`, only a
     bound of the result by a constant, or a _requires that is false. Memory safety alone is not counted as proved."""
-    texts = {}
-    for path, name in contracts:
+    texts, headers = {}, {}
+
+    def text(path):
         if path not in texts:
             texts[path] = re.sub(COMMENTS, " ", (ROOT / path).read_text(errors="replace"), flags=re.S)
-        head = contract_of(texts[path], name)
+        return texts[path]
+
+    for path, name in contracts:
+        head = contract_of(text(path), name)
+        if "_ensures" not in head:
+            # The contract may sit on the declaration in a header that the file includes.
+            if path not in headers:
+                headers[path] = sorted(included(path))
+            for header in headers[path]:
+                if "_ensures" in (other := contract_of(text(header), name)):
+                    head = other
+                    break
         ensures = clauses(head, "_ensures")
         if (not ensures or all(TRIVIAL.fullmatch(e) or TYPE_BOUND.fullmatch(e) for e in ensures)
                 or any(re.fullmatch(r"\s*\(?\s*(?:false|0)\s*\)?\s*", r) for r in clauses(head, "_requires"))):
