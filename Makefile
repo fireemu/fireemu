@@ -998,8 +998,9 @@ conformance-own-grammars: build/conformance/own_grammars_driver
 
 OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
 .PHONY: check-proved-c check-cbmc-sources
-# A harness that lost a header would otherwise end verify-cbmc after 20 minutes.
+# A harness that lost a header, or a function it calls, would otherwise fail only when verify-cbmc reaches it.
 check-cbmc-sources:
+	python3 -B scripts/test-check-cbmc-sources.py
 	python3 -B scripts/check-cbmc-sources.py
 
 # New C needs a PAL contract, or a reason in verification/unproved-c.tsv.
