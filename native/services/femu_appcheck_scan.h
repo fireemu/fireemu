@@ -171,4 +171,86 @@ static inline bool femu_appcheck_octet_ok(_array const uint8_t *s, size_t lo, si
   return true;
 }
 
+/* The bytes from `a` to `b` are one octet of a dotted IPv4 address: one to three digits, at most 255, no leading 0. */
+#define FEMU_AC_OCTET(s, a, b)                                                                                       \
+  (a < b && b <= a + 3 && _forall(size_t j, (a <= j && j < b) ==> (s[j] >= 48 && s[j] <= 57)) &&                   \
+   FEMU_SVC_DECIMAL(s, a, b) <= 255 && (s[a] != 48 || b == a + 1))
+
+/* One dotted IPv4 address from `lo` to `len` as Rust's `Ipv4Addr::from_str` reads it: four octets split by the dots
+ * at `*d1`, `*d2` and `*d3`, their values in `out`. */
+static inline bool femu_appcheck_ipv4(_array const uint8_t *s, size_t lo, size_t len, _array uint8_t *out,
+                                      _out size_t *d1, _out size_t *d2, _out size_t *d3)
+  _requires(lo <= len && len <= s._length && out._length == 4)
+  _ensures(return ==> (lo < *d1 && *d1 < *d2 && *d2 < *d3 && *d3 < len && s[*d1] == 46 && s[*d2] == 46 &&
+                       s[*d3] == 46))
+  _ensures(return ==> (FEMU_AC_OCTET(s, lo, *d1) && FEMU_AC_OCTET(s, *d1 + 1, *d2) &&
+                       FEMU_AC_OCTET(s, *d2 + 1, *d3) && FEMU_AC_OCTET(s, *d3 + 1, len)))
+  _ensures(return ==> ((_specint)out[0] == FEMU_SVC_DECIMAL(s, lo, *d1) &&
+                       (_specint)out[1] == FEMU_SVC_DECIMAL(s, *d1 + 1, *d2) &&
+                       (_specint)out[2] == FEMU_SVC_DECIMAL(s, *d2 + 1, *d3) &&
+                       (_specint)out[3] == FEMU_SVC_DECIMAL(s, *d3 + 1, len)))
+{
+  *d1 = lo;
+  *d2 = lo;
+  *d3 = lo;
+  uint8_t v0 = 0U, v1 = 0U, v2 = 0U, v3 = 0U;
+  size_t e0 = femu_appcheck_octet_end(s, lo, len);
+  if (!femu_appcheck_octet_ok(s, lo, e0, &v0) || e0 == len || s[e0] != 46U) return false;
+  size_t e1 = femu_appcheck_octet_end(s, e0 + 1U, len);
+  if (!femu_appcheck_octet_ok(s, e0 + 1U, e1, &v1) || e1 == len || s[e1] != 46U) return false;
+  size_t e2 = femu_appcheck_octet_end(s, e1 + 1U, len);
+  if (!femu_appcheck_octet_ok(s, e1 + 1U, e2, &v2) || e2 == len || s[e2] != 46U) return false;
+  size_t e3 = femu_appcheck_octet_end(s, e2 + 1U, len);
+  if (!femu_appcheck_octet_ok(s, e2 + 1U, e3, &v3) || e3 != len) return false;
+  out[0] = v0;
+  out[1] = v1;
+  out[2] = v2;
+  out[3] = v3;
+  *d1 = e0;
+  *d2 = e1;
+  *d3 = e2;
+  return true;
+}
+
+/* A malformed percent escape at `i`: a `%` without two hexadecimal digits after it. */
+#define FEMU_AC_BAD_ESCAPE(s, len, i) (s[i] == 37 && !(i + 1 < len && i + 2 < len && FEMU_AC_HEX_CI(s[i + 1]) && FEMU_AC_HEX_CI(s[i + 2])))
+
+/* The escapes before `i` are complete: each `%` there has two hexadecimal digits after it, also before `i`. */
+#define FEMU_AC_ESCAPES_DONE(s, i)                                                                                    \
+  _forall(size_t j, (j < i && s[j] == 37) ==> (j + 1 < i && j + 2 < i && FEMU_AC_HEX_CI(s[j + 1]) && FEMU_AC_HEX_CI(s[j + 2])))
+
+/* The first malformed percent escape of `s[0..len)`, or `len` when every `%` has two hexadecimal digits after it. One
+ * pass that reads each byte once: `state` 1 follows a `%`, 2 its first digit. */
+static inline size_t femu_appcheck_bad_escape(_array const uint8_t *s, size_t len)
+  _requires(len <= s._length && len < 1073741824)
+  _ensures(return <= len)
+  _ensures(return == len ==> _forall(size_t i, i < len ==> !FEMU_AC_BAD_ESCAPE(s, len, i)))
+  _ensures(return < len ==> FEMU_AC_BAD_ESCAPE(s, len, return))
+{
+  size_t i = 0U;
+  uint32_t state = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= s._length && len < 1073741824 && state <= 2)
+    _invariant(state == 0 ==> FEMU_AC_ESCAPES_DONE(s, i))
+    _invariant(state == 1 ==> (i >= 1 && s[i - 1] == 37 && FEMU_AC_ESCAPES_DONE(s, i - 1)))
+    _invariant(state == 2 ==> (i >= 2 && s[i - 2] == 37 && FEMU_AC_HEX_CI(s[i - 1]) && FEMU_AC_ESCAPES_DONE(s, i - 2)))
+    _decreases(len - i)
+  {
+    uint8_t c = s[i];
+    if (state == 0U) {
+      if (c == 37U) state = 1U;
+    } else if (state == 1U) {
+      if (!FEMU_AC_HEX_CI(c)) return i - 1U;
+      state = 2U;
+    } else {
+      if (!FEMU_AC_HEX_CI(c)) return i - 2U;
+      state = 0U;
+    }
+    i++;
+  }
+  if (state == 1U) return len - 1U;
+  if (state == 2U) return len - 2U;
+  return len;
+}
+
 #endif

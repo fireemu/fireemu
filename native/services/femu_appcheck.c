@@ -1881,21 +1881,6 @@ static bool ac_header(const femu_http1_req_t *req, const char *lower_name, femu_
 }
 
 
-/* One dotted IPv4 address as Rust's `Ipv4Addr::from_str` reads it (four decimal octets, no leading zero). */
-static bool ac_parse_ipv4(femu_slice_t s, uint8_t out[4]) {
-  size_t i = 0U;
-  for (size_t octet = 0U; octet < 4U; octet++) {
-    if (octet > 0U) {
-      if (i == s.len || s.ptr[i] != '.') return false;
-      i++;
-    }
-    size_t end = femu_appcheck_octet_end(s.ptr, i, s.len);
-    if (!femu_appcheck_octet_ok(s.ptr, i, end, &out[octet])) return false;
-    i = end;
-  }
-  return i == s.len;
-}
-
 /* Rust's `Ipv6Addr::from_str` followed by `is_loopback`: the address is `::1` however it is spelled (groups of one to
  * four hexadecimal digits, at most one `::`, an optional dotted IPv4 tail). */
 static bool ac_ipv6_is_loopback(femu_slice_t s) {
@@ -1914,7 +1899,8 @@ static bool ac_ipv6_is_loopback(femu_slice_t s) {
     while (i < s.len && i - st < 4U && femu_appcheck_hex_digit(s.ptr[i]) != 16U) value = value * 16U + femu_appcheck_hex_digit(s.ptr[i++]);
     if (i < s.len && s.ptr[i] == '.') {
       uint8_t v4[4];
-      if (count > 6U || !ac_parse_ipv4(ac_tail(s, st), v4)) return false;
+      size_t d1 = 0U, d2 = 0U, d3 = 0U;
+      if (count > 6U || !femu_appcheck_ipv4(s.ptr, st, s.len, v4, &d1, &d2, &d3)) return false;
       groups[count++] = (uint16_t)((unsigned)v4[0] << 8U | v4[1]);
       groups[count++] = (uint16_t)((unsigned)v4[2] << 8U | v4[3]);
       break;
@@ -1963,7 +1949,8 @@ static bool ac_authority_is_loopback(femu_slice_t authority) {
     if (!femu_appcheck_port_ok((ac_tail(authority, at + 1U)).ptr, (ac_tail(authority, at + 1U)).len)) return false;
   }
   uint8_t v4[4];
-  return femu_svc_ieq(host.ptr, host.len, (const uint8_t *)"localhost", sizeof("localhost") - 1U) || (ac_parse_ipv4(host, v4) && v4[0] == 127U);
+  size_t d1 = 0U, d2 = 0U, d3 = 0U;
+  return femu_svc_ieq(host.ptr, host.len, (const uint8_t *)"localhost", sizeof("localhost") - 1U) || (femu_appcheck_ipv4(host.ptr, 0U, host.len, v4, &d1, &d2, &d3) && v4[0] == 127U);
 }
 
 /* Server-side JSON API traffic (the Admin SDK, `gcloud`): a loopback `Host`, no browser evidence and no
@@ -2228,22 +2215,16 @@ bool femu_appcheck_is_route(femu_slice_t path) {
 
 /* Percent-decodes one path segment (`+` stays a plus). `false` for a malformed escape. */
 static bool ac_percent_decode(femu_slice_t raw, femu_arena_t *arena, femu_slice_t *out) {
+  /* A path segment is far below 1 GiB (the request head is bounded); the bound is the kernel's. */
+  if (raw.len >= 1073741824U || femu_appcheck_bad_escape(raw.ptr, raw.len) != raw.len) return false;
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, raw.len + 1U);
   if (buf == NULL) return false;
   size_t n = 0U;
   for (size_t i = 0U; i < raw.len; i++) {
     uint8_t c = raw.ptr[i];
     if (c == '%') {
-      if (i + 2U >= raw.len) return false;
-      uint8_t v = 0U;
-      for (size_t k = 1U; k <= 2U; k++) {
-        uint8_t h = raw.ptr[i + k];
-        if (h >= '0' && h <= '9') v = (uint8_t)((v << 4U) | (h - '0'));
-        else if (h >= 'a' && h <= 'f') v = (uint8_t)((v << 4U) | (h - 'a' + 10U));
-        else if (h >= 'A' && h <= 'F') v = (uint8_t)((v << 4U) | (h - 'A' + 10U));
-        else return false;
-      }
-      c = v;
+      /* Every escape has its two digits (femu_appcheck_bad_escape). */
+      c = (uint8_t)(femu_appcheck_hex_digit(raw.ptr[i + 1U]) * 16U + femu_appcheck_hex_digit(raw.ptr[i + 2U]));
       i += 2U;
     }
     buf[n++] = c;

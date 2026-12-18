@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include "femu_auth_internal.h"
 #include "femu_auth_value_scan.h"
+#include "femu_auth_field_scan.h"
 #include "femu_auth_seen_set.h"
 #include "femu_auth_route_scan.h"
 #include "femu_auth_artifact_defaults.h"
@@ -1922,41 +1923,6 @@ static void auth_apply_blocking_delta(auth_user_rec_t *u, const auth_blocking_de
  * returns `false` and writes Identity Toolkit blocking error response if rejected or malformed. */
 #define FEMU_AUTH_BLOCKING_CLAIMS_MAX_CHARS 1000U
 
-/* The reference's `storable_email`: an `@`, and no control or whitespace character (Unicode `Cc` and
- * `White_Space`). A malformed UTF-8 sequence cannot be stored either. */
-static bool auth_email_storable(femu_slice_t email) {
-  bool has_at = false;
-  size_t i = 0U;
-  while (i < email.len) {
-    uint32_t c = email.ptr[i];
-    size_t n = 1U;
-    if (c >= 0xF0U) {
-      n = 4U;
-      c &= 0x07U;
-    } else if (c >= 0xE0U) {
-      n = 3U;
-      c &= 0x0FU;
-    } else if (c >= 0xC0U) {
-      n = 2U;
-      c &= 0x1FU;
-    } else if (c >= 0x80U) {
-      return false;
-    }
-    if (n > email.len - i) return false;
-    for (size_t k = 1U; k < n; k++) {
-      uint8_t b = email.ptr[i + k];
-      if ((b & 0xC0U) != 0x80U) return false;
-      c = (c << 6) | (uint32_t)(b & 0x3FU);
-    }
-    i += n;
-    if (c == (uint32_t)'@') has_at = true;
-    if (c <= 0x20U || (c >= 0x7FU && c <= 0xA0U) || c == 0x1680U || (c >= 0x2000U && c <= 0x200AU) ||
-        c == 0x2028U || c == 0x2029U || c == 0x202FU || c == 0x205FU || c == 0x3000U) {
-      return false;
-    }
-  }
-  return has_at;
-}
 
 /* The reference's `validate_password` for an end user's registration: 6 to 4096 UTF-16 units and no control
  * character. Returns the Identity Toolkit message of the refusal, or NULL when the password is acceptable. */
@@ -4396,7 +4362,7 @@ static const char *auth_admin_create_parse(const femu_services_t *svc,
   if (out->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || out->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) {
     return "INVALID_ARGUMENT : a profile member is too long";
   }
-  if (out->email.ptr != NULL && !auth_email_storable(out->email)) return "INVALID_EMAIL";
+  if (out->email.ptr != NULL && !femu_auth_email_storable(out->email.ptr, out->email.len, femu_utf8_validate(out->email.ptr, out->email.len))) return "INVALID_EMAIL";
   return NULL;
 }
 
@@ -5130,7 +5096,7 @@ static const char *auth_read_import_display(const femu_json_val_t *row, auth_use
 static const char *auth_stored_import_profile(const auth_user_rec_t *rec) {
   static const char *const errors[] = {NULL, "invalid local id", "invalid email"};
   bool invalid_uid = auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || femu_auth_has_control(rec->uid.ptr, rec->uid.len);
-  bool invalid_email = rec->email.len > 0U && !auth_email_storable(rec->email);
+  bool invalid_email = rec->email.len > 0U && !femu_auth_email_storable(rec->email.ptr, rec->email.len, femu_utf8_validate(rec->email.ptr, rec->email.len));
   bool invalid_text = femu_auth_has_control(rec->display_name.ptr, rec->display_name.len) || femu_auth_has_control(rec->photo_url.ptr, rec->photo_url.len);
   return errors[femu_auth_batch_profile_issue(invalid_uid, invalid_email, invalid_text)];
 }
@@ -6308,7 +6274,8 @@ static bool auth_create_session_cookie(const femu_services_t *svc,
 /* Whether the path is `[identitytoolkit.googleapis.com/]v1/projects/{p}:<method>` (FEMU_AR_M_QUERY_ACCOUNTS or
  * FEMU_AR_M_CREATE_SESSION_COOKIE); the project is written to `*out_project`. */
 static bool auth_is_project_method(const femu_rest_path_t *rp, uint8_t want, femu_slice_t *out_project) {
-  uint8_t codes[8], method;
+  uint8_t codes[8] = {0};
+  uint8_t method = 0U;
   auth_route_codes(rp, codes, &method);
   size_t at = femu_auth_route_project_method(codes, rp->segment_count, method, want);
   if (at == 0U) return false;
@@ -6323,7 +6290,8 @@ static bool auth_is_project_method(const femu_rest_path_t *rp, uint8_t want, fem
  * Firestore's, not Auth's. The decision is the proved femu_auth_route_admin. */
 bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
   if (rp == NULL) return false;
-  uint8_t codes[8], method;
+  uint8_t codes[8] = {0};
+  uint8_t method = 0U;
   auth_route_codes(rp, codes, &method);
   return femu_auth_route_admin(codes, rp->segment_count, method);
 }
@@ -6660,18 +6628,6 @@ typedef struct {
   uint64_t seq;
   size_t index;
 } auth_seq_order_t;
-
-static uint64_t auth_session_seq(femu_slice_t session) {
-  uint64_t seq = 0U;
-  for (size_t i = 6U; session.len > 6U && memcmp(session.ptr, "vsess-", 6U) == 0 && i < session.len && i < 26U; i++) {
-    if (session.ptr[i] < (uint8_t)'0' || session.ptr[i] > (uint8_t)'9') break;
-    uint64_t digit = (uint64_t)(session.ptr[i] - (uint8_t)'0');
-    /* A number past 2^64 - 1 sorts last instead of wrapping to a small one. */
-    if (seq > (UINT64_MAX - digit) / 10U) return UINT64_MAX;
-    seq = seq * 10U + digit;
-  }
-  return seq;
-}
 
 static int cmp_auth_seq_order(const void *a, const void *b) {
   const auth_seq_order_t *x = (const auth_seq_order_t *)a;
@@ -8245,7 +8201,8 @@ static bool auth_mfa_sign_in_finalize(femu_services_t *svc,
 
 /* `[identitytoolkit.googleapis.com/]v2/accounts/{mfaEnrollment,mfaSignIn}:<method>`: the resource. */
 static bool auth_is_v2_mfa_route(const femu_http1_req_t *req, const femu_rest_path_t *rp, femu_slice_t *out_resource) {
-  uint8_t codes[8], method;
+  uint8_t codes[8] = {0};
+  uint8_t method = 0U;
   auth_route_codes(rp, codes, &method);
   size_t at = femu_auth_route_v2_mfa(codes, rp->segment_count, method,
                                      femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", 4U));
@@ -8646,7 +8603,8 @@ void auth_route_codes(const femu_rest_path_t *rp, uint8_t codes[8], uint8_t *met
 
 /* Whether the path is one of the end-user routes (`routes.rs`, every `end_user` route, whatever its method). */
 static bool auth_is_end_user_route(const femu_rest_path_t *rp) {
-  uint8_t codes[8], method;
+  uint8_t codes[8] = {0};
+  uint8_t method = 0U;
   auth_route_codes(rp, codes, &method);
   return femu_auth_route_end_user(codes, rp->segment_count, method);
 }
@@ -9628,7 +9586,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       for (size_t i = 0U; i < sc.count; i++) {
-        order[i].seq = auth_session_seq(sc.keys[i]);
+        size_t seq_end = 0U;
+        order[i].seq = femu_auth_session_seq(sc.keys[i].ptr, sc.keys[i].len, &seq_end);
         order[i].index = i;
       }
       qsort(order, sc.count, sizeof(order[0]), cmp_auth_seq_order);
@@ -10067,7 +10026,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (pw_refusal != NULL) {
         return auth_reply_invalid(arena, pw_refusal, out_status, out_reason, out_content_type, out_body);
       }
-      if (email.len > 0U && !auth_email_storable(email)) {
+      if (email.len > 0U && !femu_auth_email_storable(email.ptr, email.len, femu_utf8_validate(email.ptr, email.len))) {
         return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
     }
@@ -10096,7 +10055,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         const char *pw_refusal = auth_registration_password_refusal(jpw->u.str_val);
         if (pw_refusal == NULL) pw_refusal = auth_policy_refusal(svc, jpw->u.str_val, false, arena);
         if (pw_refusal != NULL && pw_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
-        if (pw_refusal != NULL || !auth_email_storable(email)) {
+        if (pw_refusal != NULL || !femu_auth_email_storable(email.ptr, email.len, femu_utf8_validate(email.ptr, email.len))) {
           return auth_reply_invalid(arena, pw_refusal != NULL ? pw_refusal : "INVALID_EMAIL", out_status,
                                               out_reason, out_content_type, out_body);
         }
@@ -12915,7 +12874,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (jnew_em != NULL) {
       /* Reference `validate_email_update`: the same storability a sign-up requires, for an administrator too. */
       if (jnew_em->kind != FEMU_JSON_STRING || jnew_em->u.str_val.len == 0U ||
-          !auth_email_storable(jnew_em->u.str_val)) {
+          !femu_auth_email_storable(jnew_em->u.str_val.ptr, jnew_em->u.str_val.len, femu_utf8_validate(jnew_em->u.str_val.ptr, jnew_em->u.str_val.len))) {
         return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t nek = auth_email_key(arena, jnew_em->u.str_val);

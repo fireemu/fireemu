@@ -4,6 +4,7 @@
 #include "femu_auth_tenant_seed.h"
 #include "femu_auth_internal.h"
 #include "femu_auth_value_scan.h"
+#include "femu_auth_field_scan.h"
 #include "femu_auth_artifact_settings.h"
 #include "femu_auth_settings_pal.h"
 
@@ -1543,13 +1544,12 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
 
 /* `keypad_number`: letters read as the digits of a phone keypad. */
 static femu_slice_t cfg_keypad_number(femu_arena_t *arena, femu_slice_t number) {
-  static const char kKeypad[] = "22233344455566677778889999";
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, number.len + 1U);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < number.len; i++) {
-    uint8_t c = number.ptr[i];
-    uint8_t low = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32U) : c;
-    buf[i] = (low >= 'a' && low <= 'z') ? (uint8_t)kKeypad[low - 'a'] : c;
+    uint8_t upper = femu_svc_lower(number.ptr[i]) - 32U;
+    /* A letter becomes its keypad digit (the proved auth_keypad_digit); any other byte stays. */
+    buf[i] = (upper >= 65U && upper <= 90U) ? auth_keypad_digit(upper) : number.ptr[i];
   }
   return femu_slice_from_bytes(buf, number.len);
 }
@@ -1869,19 +1869,6 @@ static const char kRegionCodes[] =
     "RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW "
     "TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
 
-static bool cfg_region_code(femu_slice_t region) {
-  if (region.len != 2U) return false;
-  for (size_t i = 0U; i + 1U < sizeof(kRegionCodes); i += 3U) {
-    bool eq = true;
-    for (size_t k = 0U; k < 2U; k++) {
-      uint8_t c = region.ptr[k];
-      if (c >= 'a' && c <= 'z') c = (uint8_t)(c - 32U);
-      if (c != (uint8_t)kRegionCodes[i + k]) eq = false;
-    }
-    if (eq) return true;
-  }
-  return false;
-}
 
 /* `valid_score`: one of production's eleven values 0.0..=1.0. */
 static bool cfg_valid_score(const femu_json_val_t *v) {
@@ -1897,8 +1884,11 @@ static bool cfg_masked(const femu_slice_t *fields, size_t field_count, const cha
   size_t n = strlen(member);
   for (size_t i = 0U; i < field_count; i++) {
     femu_slice_t f = fields[i];
-    if (femu_auth_path_under(f.ptr, f.len, (const uint8_t *)member, strlen(member))) return true;
-    if (f.len < n && memcmp(member, f.ptr, f.len) == 0 && member[f.len] == '.') return true;
+    /* The field names the member or a path under it, or the member lies under the field. */
+    if (femu_auth_path_under(f.ptr, f.len, (const uint8_t *)member, n) ||
+        femu_auth_path_under((const uint8_t *)member, n, f.ptr, f.len)) {
+      return true;
+    }
   }
   return false;
 }
@@ -1946,7 +1936,7 @@ static bool cfg_validate_values(const femu_json_val_t *body, const femu_slice_t 
     for (size_t l = 0U; l < 2U; l++) {
       for (size_t i = 0U; lists[l] != NULL && lists[l]->kind == FEMU_JSON_ARRAY && i < lists[l]->u.array_val.count; i++) {
         const femu_json_val_t *r = &lists[l]->u.array_val.items[i];
-        if (r->kind == FEMU_JSON_STRING && !cfg_region_code(r->u.str_val)) {
+        if (r->kind == FEMU_JSON_STRING && !femu_auth_region_code((const uint8_t *)kRegionCodes, sizeof(kRegionCodes), r->u.str_val.ptr, r->u.str_val.len)) {
           return cfg_fail_refusal_c(e, "INVALID_REGION_CODE : Invalid region code.");
         }
       }
@@ -2212,35 +2202,31 @@ static cfg_quota_sim_t cfg_quota_sim_from_stored(const femu_json_val_t *stored) 
   return q;
 }
 
-static bool cfg_parse_duration_i128(const femu_json_val_t *v, femu_i128_t *out) {
-  if (v == NULL || v->kind != FEMU_JSON_STRING) return false;
-  femu_slice_t s = v->u.str_val;
-  if (s.len < 2U || s.ptr[s.len - 1U] != (uint8_t)'s') return false;
-  size_t end = s.len - 1U, i = 0U;
-  const __int128 max = (__int128)(((unsigned __int128)1U << 127U) - 1U);
-  __int128 seconds = 0;
-  while (i < end && s.ptr[i] >= '0' && s.ptr[i] <= '9') {
-    __int128 d = (__int128)(s.ptr[i] - '0');
-    if (seconds > (max - d) / 10) return false;
-    seconds = seconds * 10 + d;
-    i++;
+/* A protobuf duration string (`Ns` or `N.Fs`, 1..9 fraction digits, no sign) whose nanoseconds fit signed 128 bits,
+ * into `*out_ns`; zero only when `allow_zero` (`quota_duration_from_json` accepts it, a positive duration does not).
+ * The text is the proved femu_auth_duration_text and the bound the proved femu_auth_quota_duration_fits_i128. */
+static bool cfg_parse_duration_ns(femu_slice_t s, bool allow_zero, femu_i128_t *out_ns) {
+  size_t dot = 0U;
+  if (!femu_auth_duration_text(s.ptr, s.len, &dot)) return false;
+  size_t body = s.len - 1U;
+  size_t frac_len = dot < body ? (body - dot - 1U) : 0U;
+  __int128 secs = 0;
+  const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
+  for (size_t i = 0U; i < dot; i++) {
+    int d = (int)(s.ptr[i] - '0');
+    if (secs > (max_i128 - d) / 10) return false;
+    secs = secs * 10 + d;
   }
-  if (i == 0U) return false;
-  __int128 fraction = 0;
-  if (i < end) {
-    if (s.ptr[i] != (uint8_t)'.') return false;
-    size_t frac = end - i - 1U;
-    if (frac == 0U || frac > 9U) return false;
-    for (size_t k = i + 1U; k < end; k++) {
-      if (s.ptr[k] < '0' || s.ptr[k] > '9') return false;
-      fraction = fraction * 10 + (__int128)(s.ptr[k] - '0');
-    }
-    for (size_t k = frac; k < 9U; k++) fraction *= 10;
+  uint32_t frac = 0U;
+  for (size_t i = 0U; i < 9U; i++) {
+    uint32_t d = i < frac_len ? (uint32_t)(s.ptr[dot + 1U + i] - '0') : 0U;
+    frac = frac * 10U + d;
   }
-  if (seconds > (max - fraction) / 1000000000) return false;
-  __int128 total = seconds * 1000000000 + fraction;
-  if (total <= 0) return false;
-  *out = (femu_i128_t){.hi = (int64_t)((unsigned __int128)total >> 64), .lo = (uint64_t)(unsigned __int128)total};
+  unsigned __int128 usecs = (unsigned __int128)secs;
+  if (!femu_auth_quota_duration_fits_i128((uint64_t)(usecs >> 64), (uint64_t)usecs, frac)) return false;
+  if (!allow_zero && secs == 0 && frac == 0U) return false;
+  unsigned __int128 total_ns = usecs * 1000000000U + (unsigned __int128)frac;
+  *out_ns = (femu_i128_t){.hi = (int64_t)(total_ns >> 64), .lo = (uint64_t)total_ns};
   return true;
 }
 
@@ -2282,7 +2268,7 @@ bool auth_config_load_signup_quota(const femu_services_t *svc, femu_arena_t *are
         qn = qn * 10ULL + d;
       }
     }
-    if (q_ok && cfg_parse_duration_i128(jd, &dur)) {
+    if (q_ok && jd != NULL && jd->kind == FEMU_JSON_STRING && cfg_parse_duration_ns(jd->u.str_val, false, &dur)) {
       const femu_json_val_t *jsec = cj_get(tq, "_startSec");
       const femu_json_val_t *jnanos = cj_get(tq, "_startNanos");
       bool start_ok = false;
@@ -2307,35 +2293,6 @@ bool auth_config_load_signup_quota(const femu_services_t *svc, femu_arena_t *are
   return true;
 }
 
-/* `quota_duration_from_json`: `<seconds>[.<1-9 digits>]s`, its nanoseconds within i128. */
-static bool cfg_valid_duration(const femu_json_val_t *v) {
-  if (v == NULL || v->kind != FEMU_JSON_STRING) return false;
-  femu_slice_t s = v->u.str_val;
-  if (s.len < 2U || s.ptr[s.len - 1U] != (uint8_t)'s') return false;
-  size_t end = s.len - 1U, i = 0U;
-  const __int128 max = (__int128)(((unsigned __int128)1U << 127U) - 1U);
-  __int128 seconds = 0;
-  while (i < end && s.ptr[i] >= '0' && s.ptr[i] <= '9') {
-    __int128 d = (__int128)(s.ptr[i] - '0');
-    if (seconds > (max - d) / 10) return false;
-    seconds = seconds * 10 + d;
-    i++;
-  }
-  if (i == 0U) return false; /* no digit before the fraction, or a sign */
-  __int128 fraction = 0;
-  if (i < end) {
-    if (s.ptr[i] != (uint8_t)'.') return false;
-    size_t frac = end - i - 1U;
-    if (frac == 0U || frac > 9U) return false;
-    for (size_t k = i + 1U; k < end; k++) {
-      if (s.ptr[k] < '0' || s.ptr[k] > '9') return false;
-      fraction = fraction * 10 + (__int128)(s.ptr[k] - '0');
-    }
-    for (size_t k = frac; k < 9U; k++) fraction *= 10;
-  }
-  return seconds <= (max - fraction) / 1000000000;
-}
-
 /* `quota_config_from_json`: `*sim` updated with the simulation members given. */
 static bool cfg_quota_from_json(const femu_json_val_t *value, cfg_quota_sim_t *sim, cfg_err_t *e) {
   static const char *const kQuotaFields[] = {"signUpQuotaConfig", "quotaSimulation"};
@@ -2358,7 +2315,11 @@ static bool cfg_quota_from_json(const femu_json_val_t *value, cfg_quota_sim_t *s
       if (femu_parse_rfc3339(start->u.str_val, &at, NULL) != FEMU_CLOCK_OK) return cfg_fail(e, CFG_ERR_INVALID);
     }
     const femu_json_val_t *duration = cj_get(temp, "quotaDuration");
-    if (!cj_is_null(duration) && !cfg_valid_duration(duration)) return cfg_fail(e, CFG_ERR_INVALID);
+    femu_i128_t duration_ns;
+    if (!cj_is_null(duration) &&
+        !(duration != NULL && duration->kind == FEMU_JSON_STRING && cfg_parse_duration_ns(duration->u.str_val, true, &duration_ns))) {
+      return cfg_fail(e, CFG_ERR_INVALID);
+    }
   }
   const femu_json_val_t *s = cj_get(value, "quotaSimulation");
   if (!cj_is_null(s)) {
@@ -3094,13 +3055,9 @@ static bool cfg_update_mask(const femu_qparams_t *qp, femu_slice_t *fields, size
 static bool cfg_origin_is_local(const femu_http1_req_t *req) {
   for (size_t i = 0U; i < req->header_count; i++) {
     femu_slice_t name = req->headers[i].name;
-    bool is_origin = name.len == 6U;
-    for (size_t k = 0U; is_origin && k < 6U; k++) {
-      uint8_t ch = name.ptr[k];
-      if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + ('a' - 'A'));
-      is_origin = ch == (uint8_t)"origin"[k];
+    if (femu_svc_ieq(name.ptr, name.len, (const uint8_t *)"origin", 6U) && !femu_origin_is_loopback(req->headers[i].value)) {
+      return false;
     }
-    if (is_origin && !femu_origin_is_loopback(req->headers[i].value)) return false;
   }
   return true;
 }
@@ -3342,42 +3299,6 @@ static const femu_json_val_t *cfg_with_derived_members(femu_arena_t *arena, cons
   return members;
 }
 
-/* Parses a positive protobuf duration string (`Ns` or `N.Fs`, 1..9 fraction digits) into signed 128-bit nanos. */
-static bool cfg_parse_positive_duration_i128(femu_slice_t s, femu_i128_t *out_ns) {
-  if (s.len < 2U || s.ptr[s.len - 1U] != 's' || s.ptr[0] == '+' || s.ptr[0] == '-') return false;
-  size_t body = s.len - 1U;
-  size_t dot = body;
-  for (size_t i = 0U; i < body; i++) {
-    if (s.ptr[i] == '.') {
-      if (dot != body) return false;
-      dot = i;
-    } else if (s.ptr[i] < '0' || s.ptr[i] > '9') {
-      return false;
-    }
-  }
-  size_t sec_len = dot;
-  size_t frac_len = dot < body ? (body - dot - 1U) : 0U;
-  if (sec_len == 0U || (dot < body && (frac_len == 0U || frac_len > 9U))) return false;
-  __int128 secs = 0;
-  const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
-  for (size_t i = 0U; i < sec_len; i++) {
-    int d = (int)(s.ptr[i] - '0');
-    if (secs > (max_i128 - d) / 10) return false;
-    secs = secs * 10 + d;
-  }
-  uint32_t frac = 0U;
-  for (size_t i = 0U; i < 9U; i++) {
-    uint32_t d = i < frac_len ? (uint32_t)(s.ptr[dot + 1U + i] - '0') : 0U;
-    frac = frac * 10U + d;
-  }
-  unsigned __int128 usecs = (unsigned __int128)secs;
-  if (!femu_auth_quota_duration_fits_i128((uint64_t)(usecs >> 64), (uint64_t)usecs, frac)) return false;
-  if (secs == 0 && frac == 0U) return false;
-  unsigned __int128 total_ns = usecs * 1000000000U + (unsigned __int128)frac;
-  *out_ns = (femu_i128_t){.hi = (int64_t)(total_ns >> 64), .lo = (uint64_t)total_ns};
-  return true;
-}
-
 static bool cfg_temporary_quota_valid(const femu_json_val_t *sq, int64_t *out_quota, femu_i128_t *out_start,
                                       femu_i128_t *out_dur, femu_slice_t *out_dur_str) {
   if (!cj_is_obj(sq)) return false;
@@ -3412,7 +3333,7 @@ static bool cfg_temporary_quota_valid(const femu_json_val_t *sq, int64_t *out_qu
       return false;
     }
   }
-  if (!cfg_parse_positive_duration_i128(sq_d->u.str_val, &dur_ns)) return false;
+  if (!cfg_parse_duration_ns(sq_d->u.str_val, false, &dur_ns)) return false;
   const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
   if (femu_i128_to_native(start_ns) > max_i128 - femu_i128_to_native(dur_ns)) return false;
   *out_quota = (int64_t)qn;
@@ -3485,7 +3406,7 @@ static const femu_json_val_t *cfg_temporary_quota_from_patch(femu_arena_t *arena
   const femu_json_val_t *jd = cj_get(sq, "quotaDuration");
   if (jd == NULL || jd->kind != FEMU_JSON_STRING) return NULL;
   femu_i128_t dur_ns;
-  if (!cfg_parse_positive_duration_i128(jd->u.str_val, &dur_ns)) return NULL;
+  if (!cfg_parse_duration_ns(jd->u.str_val, false, &dur_ns)) return NULL;
   const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
   if (femu_i128_to_native(start_ns) > max_i128 - femu_i128_to_native(dur_ns)) return NULL;
   return cfg_build_temp_quota_obj(arena, qn, start_ns, dur_ns);
@@ -3571,7 +3492,7 @@ static bool cfg_artifact_restore_quota(const femu_json_val_t *raw_quota, femu_ar
     femu_i128_t parsed_ns, dur_ns;
     size_t at = 0U;
     if (femu_parse_rfc3339(ts->u.str_val, &parsed_ns, &at) != FEMU_CLOCK_OK) return false;
-    if (!cfg_parse_positive_duration_i128(td->u.str_val, &dur_ns)) return false;
+    if (!cfg_parse_duration_ns(td->u.str_val, false, &dur_ns)) return false;
     const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
     if (femu_i128_to_native(parsed_ns) > max_i128 - femu_i128_to_native(dur_ns)) return false;
     const femu_json_val_t *sq = cfg_build_temp_quota_obj(arena, (uint64_t)tq->u.int64_val, parsed_ns, dur_ns);
@@ -3917,7 +3838,8 @@ static bool cfg_admin_patch(femu_services_t *svc,
 }
 
 bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project) {
-  uint8_t codes[8], method;
+  uint8_t codes[8] = {0};
+  uint8_t method = 0U;
   auth_route_codes(rp, codes, &method);
   size_t at = femu_auth_route_admin_config(codes, rp->segment_count, method);
   if (at == 0U) return false;
@@ -4723,7 +4645,8 @@ static bool cfg_emulator_config(femu_services_t *svc,
 
 /* `[identitytoolkit.googleapis.com/]<version>/<leaf>` with no custom method (FEMU_AR_* codes). */
 static bool cfg_is_client_route(const femu_rest_path_t *rp, uint8_t version, uint8_t leaf) {
-  uint8_t codes[8], method;
+  uint8_t codes[8] = {0};
+  uint8_t method = 0U;
   auth_route_codes(rp, codes, &method);
   return femu_auth_route_client(codes, rp->segment_count, method, version, leaf);
 }
