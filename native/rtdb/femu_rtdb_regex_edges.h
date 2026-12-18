@@ -154,16 +154,54 @@ static inline bool femu_rtdb_regex_u32_eq(_array const uint32_t *a, size_t a_len
   return true;
 }
 
+/* Exact merged edge sequence for femu_rtdb_regex_edges_merge_sorted. */
+_include_pulse(RtdbRegexEdgeMerge,
+  module S = FStar.Seq
+  module U16 = FStar.UInt16
+  module U32 = FStar.UInt32
+  let ed = Struct_femu_rtdb_regex_edge_t_anon_1.struct_femu_rtdb_regex_edge_t_anon_1
+  let rec merged (s: S.seq ed) (i: nat) : Tot (S.seq ed) (decreases i) =
+    if i = 0 || i > S.length s then S.empty
+    else
+      let prev = merged s (i - 1) in
+      let e = S.index s (i - 1) in
+      let plen = S.length prev in
+      if plen >= 1 then
+        let last = S.index prev (plen - 1) in
+        if U32.v last.fld_to = U32.v e.fld_to && U16.v e.fld_lo <= U16.v last.fld_hi + 1 then
+          if U16.v e.fld_hi > U16.v last.fld_hi then
+            S.upd prev (plen - 1) ({ last with fld_hi = e.fld_hi })
+          else prev
+        else S.snoc prev e
+      else S.snoc prev e
+  let merged_len (s: S.seq ed) (i: nat) : nat = S.length (merged s i)
+  let merged_lo (s: S.seq ed) (i: nat) (k: nat) : int =
+    let m = merged s i in if k < S.length m then U16.v (S.index m k).fld_lo else (-1)
+  let merged_hi (s: S.seq ed) (i: nat) (k: nat) : int =
+    let m = merged s i in if k < S.length m then U16.v (S.index m k).fld_hi else (-1)
+  let merged_to (s: S.seq ed) (i: nat) (k: nat) : int =
+    let m = merged s i in if k < S.length m then U32.v (S.index m k).fld_to else (-1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define REGEX_EMERGE_LEN(e, i) ((_specint)_inline_pulse(RtdbRegexEdgeMerge.merged_len (reveal val_##e) (UInt32.v $(i))))
+#define REGEX_EMERGE_LO(e, i, k) \
+  ((_specint)_inline_pulse(RtdbRegexEdgeMerge.merged_lo (reveal val_##e) (UInt32.v $(i)) (SizeT.v $(k))))
+#define REGEX_EMERGE_HI(e, i, k) \
+  ((_specint)_inline_pulse(RtdbRegexEdgeMerge.merged_hi (reveal val_##e) (UInt32.v $(i)) (SizeT.v $(k))))
+#define REGEX_EMERGE_TO(e, i, k) \
+  ((_specint)_inline_pulse(RtdbRegexEdgeMerge.merged_to (reveal val_##e) (UInt32.v $(i)) (SizeT.v $(k))))
+
 /* In-place merge of sorted edges (by target, then lo): merges consecutive edges with the same target
  * whose ranges overlap or adjoin (edge.lo <= last.hi + 1). Returns the number of merged edges (graph_reduce_edges). */
 static inline uint32_t femu_rtdb_regex_edges_merge_sorted(_array femu_rtdb_regex_edge_t *edges, uint32_t count)
   _requires(edges._length == count)
   _ensures(edges._length == count)
   _ensures(count == 0 ==> return == 0)
-  _ensures(count > 0 ==>
-           (return >= 1 && return <= count && edges[0].to == _old(edges[0].to) && edges[0].lo == _old(edges[0].lo) &&
-            edges[0].hi >= _old(edges[0].hi) && edges[return - 1].to == _old(edges[count - 1].to) &&
-            edges[return - 1].hi >= _old(edges[count - 1].hi)))
+  _ensures((_specint)return == REGEX_EMERGE_LEN(edges, count))
+  _ensures(_forall(size_t k, k < return ==>
+                   ((_specint)edges[k].lo == REGEX_EMERGE_LO(edges, count, k) &&
+                    (_specint)edges[k].hi == REGEX_EMERGE_HI(edges, count, k) &&
+                    (_specint)edges[k].to == REGEX_EMERGE_TO(edges, count, k))))
   _ensures(_forall(size_t k, (k > 0 && k < return) ==>
                    (edges[k - 1].to != edges[k].to || (_specint)edges[k].lo > (_specint)edges[k - 1].hi + 1)))
 {
@@ -172,11 +210,14 @@ static inline uint32_t femu_rtdb_regex_edges_merge_sorted(_array femu_rtdb_regex
   uint32_t e = 1U;
   while (e < count)
     _invariant(1 <= kept && kept <= e && e <= count && edges._length == count)
-    _invariant(edges[0].to == _old(edges[0].to) && edges[0].lo == _old(edges[0].lo) && edges[0].hi >= _old(edges[0].hi))
-    _invariant(edges[kept - 1].to == _old(edges[e - 1].to) && edges[kept - 1].hi >= _old(edges[e - 1].hi))
     _invariant(_forall(size_t i, (i >= e && i < count) ==>
                        (edges[i].lo == _old(edges[i].lo) && edges[i].hi == _old(edges[i].hi) &&
                         edges[i].to == _old(edges[i].to))))
+    _invariant((_specint)kept == REGEX_EMERGE_LEN(edges, e))
+    _invariant(_forall(size_t k, k < kept ==>
+                       ((_specint)edges[k].lo == REGEX_EMERGE_LO(edges, e, k) &&
+                        (_specint)edges[k].hi == REGEX_EMERGE_HI(edges, e, k) &&
+                        (_specint)edges[k].to == REGEX_EMERGE_TO(edges, e, k))))
     _invariant(_forall(size_t k, (k > 0 && k < kept) ==>
                        (edges[k - 1].to != edges[k].to || (_specint)edges[k].lo > (_specint)edges[k - 1].hi + 1)))
     _decreases(count - e)
@@ -197,21 +238,52 @@ static inline uint32_t femu_rtdb_regex_edges_merge_sorted(_array femu_rtdb_regex
   return kept;
 }
 
-/* Compacts `edges[0..count)` in place, dropping edges whose target maps to UINT32_MAX and rewriting live targets
- * via `map` (graph_remove_dead). Returns the kept edge count. */
+/* Exact order-preserving remapped edge subsequence for femu_rtdb_regex_remap_edges. */
+_include_pulse(RtdbRegexEdgeRemap,
+  module S = FStar.Seq
+  module U16 = FStar.UInt16
+  module U32 = FStar.UInt32
+  let ed = Struct_femu_rtdb_regex_edge_t_anon_1.struct_femu_rtdb_regex_edge_t_anon_1
+  let rec remapped (s: S.seq ed) (m: S.seq U32.t) (i: nat) : Tot (S.seq ed) (decreases i) =
+    if i = 0 || i > S.length s then S.empty
+    else
+      let e = S.index s (i - 1) in
+      let t = U32.v e.fld_to in
+      if t < S.length m && U32.v (S.index m t) <> 4294967295 then
+        S.snoc (remapped s m (i - 1)) ({ e with fld_to = S.index m t })
+      else remapped s m (i - 1)
+  let remapped_len (s: S.seq ed) (m: S.seq U32.t) (i: nat) : nat = S.length (remapped s m i)
+  let remapped_lo (s: S.seq ed) (m: S.seq U32.t) (i: nat) (k: nat) : int =
+    let r = remapped s m i in if k < S.length r then U16.v (S.index r k).fld_lo else (-1)
+  let remapped_hi (s: S.seq ed) (m: S.seq U32.t) (i: nat) (k: nat) : int =
+    let r = remapped s m i in if k < S.length r then U16.v (S.index r k).fld_hi else (-1)
+  let remapped_to (s: S.seq ed) (m: S.seq U32.t) (i: nat) (k: nat) : int =
+    let r = remapped s m i in if k < S.length r then U32.v (S.index r k).fld_to else (-1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define REGEX_REMAP_LEN(e, m, i) \
+  ((_specint)_inline_pulse(RtdbRegexEdgeRemap.remapped_len (reveal val_##e) (reveal val_##m) (UInt32.v $(i))))
+#define REGEX_REMAP_LO(e, m, i, k) \
+  ((_specint)_inline_pulse(RtdbRegexEdgeRemap.remapped_lo (reveal val_##e) (reveal val_##m) (UInt32.v $(i)) (SizeT.v $(k))))
+#define REGEX_REMAP_HI(e, m, i, k) \
+  ((_specint)_inline_pulse(RtdbRegexEdgeRemap.remapped_hi (reveal val_##e) (reveal val_##m) (UInt32.v $(i)) (SizeT.v $(k))))
+#define REGEX_REMAP_TO(e, m, i, k) \
+  ((_specint)_inline_pulse(RtdbRegexEdgeRemap.remapped_to (reveal val_##e) (reveal val_##m) (UInt32.v $(i)) (SizeT.v $(k))))
+
+/* Compacts `edges[0..count)` in place in original order, dropping edges whose target maps to UINT32_MAX
+ * and rewriting live targets via `map` (graph_remove_dead). Returns the kept edge count. */
 static inline uint32_t femu_rtdb_regex_remap_edges(_array femu_rtdb_regex_edge_t *edges, uint32_t count,
                                                    _array const uint32_t *map, size_t n)
   _requires(edges._length == count && map._length == n)
   _requires(_forall(size_t i, i < count ==> edges[i].to < n))
   _ensures(edges._length == count && map._length == n)
   _ensures(return <= count)
-  _ensures(_forall(size_t k, k < return ==> edges[k].to < 4294967295))
+  _ensures((_specint)return == REGEX_REMAP_LEN(edges, map, count))
   _ensures(_forall(size_t k, k < return ==>
-                   _exists(size_t j, j < count && edges[k].lo == _old(edges[j].lo) && edges[k].hi == _old(edges[j].hi) &&
-                                     map[_old(edges[j].to)] != 4294967295 && edges[k].to == map[_old(edges[j].to)])))
-  _ensures(_forall(size_t j, (j < count && map[_old(edges[j].to)] != 4294967295) ==>
-                   _exists(size_t k, k < return && edges[k].lo == _old(edges[j].lo) && edges[k].hi == _old(edges[j].hi) &&
-                                     edges[k].to == map[_old(edges[j].to)])))
+                   ((_specint)edges[k].lo == REGEX_REMAP_LO(edges, map, count, k) &&
+                    (_specint)edges[k].hi == REGEX_REMAP_HI(edges, map, count, k) &&
+                    (_specint)edges[k].to == REGEX_REMAP_TO(edges, map, count, k) &&
+                    edges[k].to < 4294967295)))
 {
   (void)n;
   uint32_t kept = 0U;
@@ -222,13 +294,12 @@ static inline uint32_t femu_rtdb_regex_remap_edges(_array femu_rtdb_regex_edge_t
     _invariant(_forall(size_t i, (i >= e && i < count) ==>
                        (edges[i].lo == _old(edges[i].lo) && edges[i].hi == _old(edges[i].hi) &&
                         edges[i].to == _old(edges[i].to))))
-    _invariant(_forall(size_t k, k < kept ==> edges[k].to < 4294967295))
+    _invariant((_specint)kept == REGEX_REMAP_LEN(edges, map, e))
     _invariant(_forall(size_t k, k < kept ==>
-                       _exists(size_t j, j < e && edges[k].lo == _old(edges[j].lo) && edges[k].hi == _old(edges[j].hi) &&
-                                         map[_old(edges[j].to)] != 4294967295 && edges[k].to == map[_old(edges[j].to)])))
-    _invariant(_forall(size_t j, (j < e && map[_old(edges[j].to)] != 4294967295) ==>
-                       _exists(size_t k, k < kept && edges[k].lo == _old(edges[j].lo) && edges[k].hi == _old(edges[j].hi) &&
-                                         edges[k].to == map[_old(edges[j].to)])))
+                       ((_specint)edges[k].lo == REGEX_REMAP_LO(edges, map, e, k) &&
+                        (_specint)edges[k].hi == REGEX_REMAP_HI(edges, map, e, k) &&
+                        (_specint)edges[k].to == REGEX_REMAP_TO(edges, map, e, k) &&
+                        edges[k].to < 4294967295)))
     _decreases(count - e)
   {
     femu_rtdb_regex_edge_t edge = edges[e];
@@ -302,7 +373,14 @@ static inline bool femu_rtdb_regex_product_next_overlap(_array const femu_rtdb_r
             (*out_x > start_x || (*out_x == start_x && *out_y >= start_y)) &&
             *out_lo == (x_edges[*out_x].lo > y_edges[*out_y].lo ? x_edges[*out_x].lo : y_edges[*out_y].lo) &&
             *out_hi == (x_edges[*out_x].hi < y_edges[*out_y].hi ? x_edges[*out_x].hi : y_edges[*out_y].hi) &&
-            *out_lo <= *out_hi && *out_to_x == x_edges[*out_x].to && *out_to_y == y_edges[*out_y].to))
+            *out_lo <= *out_hi && *out_to_x == x_edges[*out_x].to && *out_to_y == y_edges[*out_y].to &&
+            _forall(size_t i, (i >= start_x && i < *out_x) ==>
+                    _forall(size_t j, (j < y_count && (i > start_x || j >= start_y)) ==>
+                            ((x_edges[i].lo > y_edges[j].lo ? x_edges[i].lo : y_edges[j].lo) >
+                             (x_edges[i].hi < y_edges[j].hi ? x_edges[i].hi : y_edges[j].hi)))) &&
+            _forall(size_t j, (j < *out_y && (*out_x > start_x || j >= start_y)) ==>
+                    ((x_edges[*out_x].lo > y_edges[j].lo ? x_edges[*out_x].lo : y_edges[j].lo) >
+                     (x_edges[*out_x].hi < y_edges[j].hi ? x_edges[*out_x].hi : y_edges[j].hi)))))
   _ensures(!return ==>
            (*out_x == x_count && *out_y == 0 && *out_lo == 0 && *out_hi == 0 && *out_to_x == 0 && *out_to_y == 0 &&
             _forall(size_t i, (i >= start_x && i < x_count) ==>

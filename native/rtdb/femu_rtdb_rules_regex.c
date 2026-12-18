@@ -243,6 +243,8 @@ static size_t graph_merge_runs(_array uint32_t *pairs, size_t len)
   _ensures(pairs._length == len && return <= len && return % 2 == 0)
   _ensures((len == 0) == (return == 0))
   _ensures(return > 0 ==> pairs[0] == _old(pairs[0]))
+  _ensures(return > 0 ==> pairs[return - 1] >= _old(pairs[len - 1]))
+  _ensures(_forall(size_t k, (k < return && k % 2 == 1) ==> pairs[k] < 4294967295))
   _ensures(_forall(size_t k, (k >= 2 && k < return && k % 2 == 0) ==> (_specint)pairs[k] > (_specint)pairs[k - 1] + 1))
 {
   size_t kept = 0U;
@@ -250,10 +252,10 @@ static size_t graph_merge_runs(_array uint32_t *pairs, size_t len)
   while (i < len)
     _invariant(kept <= i && i <= len && i % 2 == 0 && kept % 2 == 0 && pairs._length == len)
     _invariant(_forall(size_t j, (j >= i && j < len) ==> pairs[j] == _old(pairs[j])))
-    _invariant(_forall(size_t j, (j < len && j % 2 == 1) ==> _old(pairs[j]) < 4294967295))
     _invariant(_forall(size_t k, (k < kept && k % 2 == 1) ==> pairs[k] < 4294967295))
     _invariant((i == 0) == (kept == 0))
     _invariant(kept > 0 ==> pairs[0] == _old(pairs[0]))
+    _invariant(kept > 0 ==> pairs[kept - 1] >= _old(pairs[i - 1]))
     _invariant(_forall(size_t k, (k >= 2 && k < kept && k % 2 == 0) ==> (_specint)pairs[k] > (_specint)pairs[k - 1] + 1))
     _decreases(len - i)
   {
@@ -319,8 +321,32 @@ static uint8_t femu_rtdb_regex_parse_repeat(_array const uint16_t *units, size_t
   _ensures((at < count && units[at] == 43) ==> (return == 1 && *kind == 3 && *min == 1 && *end == at + 1))
   _ensures((at < count && units[at] != 63 && units[at] != 42 && units[at] != 43 && units[at] != 123) ==>
            (return == 0 && *end == at))
-  _ensures((return == 1 && *kind == 4 && strict) ==> *min <= *max)
-  _ensures((return == 1 && (*kind == 3 || *kind == 4)) ==> (*end > at && units[*end - 1] == (units[at] == 43 ? 43 : 125)))
+  _ensures((at < count && units[at] == 123) ==> (return == 1 || return == 2))
+  _ensures((return == 2) ==> (at < count && units[at] == 123 && *kind == 0 && *min == 0 && *max == 0))
+  _ensures((return == 1 && units[at] == 123) ==>
+           ((*kind == 3 || *kind == 4) && *end >= at + 3 && units[*end - 1] == 125 &&
+            FEMU_RTDB_REGEX_DIGIT(units[at + 1]) && *min <= 2147483647))
+  _ensures((return == 1 && units[at] == 123 && *kind == 3) ==>
+           (*max == *min && *end >= at + 4 && units[*end - 2] == 44 &&
+            (_Bool)_inline_pulse(FStar.UInt32.v $(*min) == RtdbRegexCount.value (reveal val_units) (SizeT.v $(at) + 1) (SizeT.v $(*end) - 2))))
+  _ensures((return == 1 && units[at] == 123 && *kind == 4) ==>
+           (*max <= 2147483647 && (!strict || *min <= *max) &&
+            _exists(size_t p1, at + 1 < p1 && p1 < *end &&
+                    (_Bool)_inline_pulse(FStar.UInt32.v $(*min) == RtdbRegexCount.value (reveal val_units) (SizeT.v $(at) + 1) (SizeT.v $(p1))) &&
+                    ((p1 + 1 == *end && *max == *min) ||
+                     (units[p1] == 44 && p1 + 2 < *end &&
+                      (_Bool)_inline_pulse(FStar.UInt32.v $(*max) == RtdbRegexCount.value (reveal val_units) (SizeT.v $(p1) + 1) (SizeT.v $(*end) - 1)))))))
+  _ensures((return == 2) ==>
+           (at + 1 == count || !FEMU_RTDB_REGEX_DIGIT(units[at + 1]) ||
+            _exists(size_t p1, at + 1 < p1 && p1 <= count &&
+                    ((_Bool)_inline_pulse(RtdbRegexCount.value (reveal val_units) (SizeT.v $(at) + 1) (SizeT.v $(p1)) > 2147483647) ||
+                     p1 == count || (units[p1] != 125 && units[p1] != 44) ||
+                     (units[p1] == 44 &&
+                      (p1 + 1 == count || (units[p1 + 1] != 125 && !FEMU_RTDB_REGEX_DIGIT(units[p1 + 1])) ||
+                       _exists(size_t p2, p1 + 1 < p2 && p2 <= count &&
+                               ((_Bool)_inline_pulse(RtdbRegexCount.value (reveal val_units) (SizeT.v $(p1) + 1) (SizeT.v $(p2)) > 2147483647) ||
+                                p2 == count || units[p2] != 125 ||
+                                (strict && (_Bool)_inline_pulse(RtdbRegexCount.value (reveal val_units) (SizeT.v $(at) + 1) (SizeT.v $(p1)) > RtdbRegexCount.value (reveal val_units) (SizeT.v $(p1) + 1) (SizeT.v $(p2))))))))))))
 {
   *kind = 0U;
   *min = 0U;
@@ -387,6 +413,7 @@ static uint8_t femu_rtdb_regex_parse_repeat(_array const uint16_t *units, size_t
 #include "femu_rtdb_regex_cmp.h"
 #include "femu_rtdb_regex_edges.h"
 #include "femu_rtdb_regex_logic.h"
+#include "femu_rtdb_regex_ops.h"
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_rules_java_case.h"
 #include "femu_rtdb_rules_unit_scan.h"
@@ -461,7 +488,7 @@ void femu_rtdb_rules_regex_debug_peaks(uint64_t out[3]) {
 }
 
 static bool fail(ctx_t *ctx, failure_t failure) {
-  if (ctx->failure == F_OK) ctx->failure = failure;
+  ctx->failure = (failure_t)femu_rtdb_regex_fail_transition((uint8_t)ctx->failure, (uint8_t)failure);
   return false;
 }
 
@@ -673,12 +700,13 @@ static void interner_free(ctx_t *ctx, interner_t *set) {
 static void interner_clear(interner_t *set) {
   set->pool_len = 0U;
   set->count = 0U;
-  if (set->slots != NULL) memset(set->slots, 0, set->slot_count * sizeof(uint32_t));
+  if (set->slots != NULL) femu_rtdb_regex_zero_u32s(set->slots, set->slot_count);
 }
 
 static const uint32_t *interner_key(const interner_t *set, uint32_t number, size_t *len) {
-  *len = set->starts[number + 1U] - set->starts[number];
-  return set->pool + set->starts[number];
+  size_t start = 0U;
+  femu_rtdb_regex_interner_span(set->starts, (size_t)set->count + 1U, (size_t)number, &start, len);
+  return set->pool + start;
 }
 
 /* The number of `key`, or UINT32_MAX when it is not in the set. */
@@ -826,7 +854,9 @@ static uint32_t graph_append(ctx_t *ctx, graph_t *dst, const graph_t *src) {
     ok = added != UINT32_MAX;
     for (uint32_t e = 0U; ok && e < src->states[i].count; e++) {
       edge_t edge = src->states[i].edges[e];
-      ok = graph_add_edge(ctx, dst, added, edge.lo, edge.hi, edge.to + (uint32_t)offset);
+      uint32_t shifted = 0U;
+      ok = femu_rtdb_regex_shift_edge_target(edge.to, (uint32_t)offset, &shifted) &&
+           graph_add_edge(ctx, dst, added, edge.lo, edge.hi, shifted);
     }
   }
   return ok ? (uint32_t)offset : UINT32_MAX;
@@ -858,18 +888,17 @@ static bool graph_reachable(ctx_t *ctx, const graph_t *g, u32s_t *out) {
   out->count = 0U;
   uint8_t *seen = (uint8_t *)ctx_realloc(ctx, NULL, g->count);
   if (seen == NULL) return false;
-  memset(seen, 0, g->count);
-  seen[g->initial] = 1U;
+  femu_rtdb_regex_init_seen(seen, g->count, g->initial);
   bool ok = u32s_push(ctx, out, g->initial);
   for (size_t cursor = 0U; ok && cursor < out->count; cursor++) {
     const state_t *state = &g->states[out->items[cursor]];
     ok = spend(ctx, (uint64_t)state->count + 1U);
-    for (uint32_t e = 0U; ok && e < state->count; e++) {
-      uint32_t to = state->edges[e].to;
-      if (seen[to] == 0U) {
-        seen[to] = 1U;
-        ok = u32s_push(ctx, out, to);
-      }
+    for (uint32_t e = 0U; ok;) {
+      uint32_t to = 0U;
+      e = femu_rtdb_regex_next_unseen_edge(state->edges, state->count, e, seen, g->count, &to);
+      if (e >= state->count) break;
+      ok = u32s_push(ctx, out, to);
+      e++;
     }
   }
   ctx_free(ctx, seen);
@@ -930,11 +959,12 @@ static bool graph_remove_dead(ctx_t *ctx, graph_t *g) {
   if (ok) {
     memset(heads, 0, (n + 2U) * sizeof(uint32_t));
     for (size_t i = 0U; i < n; i++) {
-      for (uint32_t e = 0U; e < g->states[i].count; e++) heads[g->states[i].edges[e].to + 2U]++;
+      femu_rtdb_regex_count_in_edges(g->states[i].edges, g->states[i].count, heads, n + 2U);
     }
     (void)femu_rtdb_regex_prefix_sum(heads, n + 2U);
-    for (size_t i = 0U; i < n; i++) {
-      for (uint32_t e = 0U; e < g->states[i].count; e++) sources[heads[g->states[i].edges[e].to + 1U]++] = (uint32_t)i;
+    for (size_t i = 0U; ok && i < n; i++) {
+      ok = femu_rtdb_regex_scatter_sources(g->states[i].edges, g->states[i].count, (uint32_t)i, heads, n + 2U, sources,
+                                           g->edge_count + 1U);
     }
     /* (heads[t] .. heads[t + 1] now holds the sources of t.) */
     memset(live, 0, n + 1U);
@@ -1315,9 +1345,8 @@ static bool partition_push(ctx_t *ctx, partition_t *p, uint32_t block, uint32_t 
 static void partition_remove(partition_t *p, uint32_t q) {
   u32s_t *items = &p->blocks[p->membership[q]];
   uint32_t last = items->items[items->count - 1U];
-  items->items[p->position[q]] = last;
-  p->position[last] = p->position[q];
-  items->count--;
+  size_t pos_len = (size_t)(q > last ? q : last) + 1U;
+  items->count = femu_rtdb_regex_swap_remove(items->items, items->count, p->position, pos_len, q);
 }
 
 static uint32_t partition_new_block(ctx_t *ctx, partition_t *p) {
@@ -1599,20 +1628,19 @@ static bool concat_optional_range(ctx_t *ctx, uint32_t count, const edge_t *rang
 static bool automaton_concat(ctx_t *ctx, const automaton_t *items, uint32_t count, automaton_t *out) {
   memset(out, 0, sizeof(*out));
   bool words = true;
-  size_t length = 0U;
+  uint64_t length = 0U;
   for (size_t i = 0U; i < count; i++) {
-    words = words && items[i].singleton;
-    if (items[i].singleton) length += items[i].unit_count;
+    femu_rtdb_regex_concat_words_step(words, length, items[i].singleton, (uint64_t)items[i].unit_count, &words, &length);
   }
   if (words) {
     out->singleton = true;
-    out->units = (uint16_t *)ctx_realloc(ctx, NULL, (length + 1U) * sizeof(uint16_t));
+    out->units = (uint16_t *)ctx_realloc(ctx, NULL, ((size_t)length + 1U) * sizeof(uint16_t));
     if (out->units == NULL) return false;
     for (size_t i = 0U; i < count; i++) {
       if (items[i].unit_count > 0U) {
-        memcpy(out->units + out->unit_count, items[i].units, items[i].unit_count * sizeof(uint16_t));
+        out->unit_count = femu_rtdb_regex_copy_units(out->units, (size_t)length + 1U, out->unit_count, items[i].units,
+                                                     items[i].unit_count);
       }
-      out->unit_count += items[i].unit_count;
     }
     return true;
   }
@@ -1627,7 +1655,10 @@ static bool automaton_concat(ctx_t *ctx, const automaton_t *items, uint32_t coun
     if (!word_passes_guard(ctx, &items[i])) return false;
     if (range != NULL && i != 0U) {
       const edge_t *edge = optional_range(&items[i]);
-      if (edge == NULL || edge->lo != range->lo || edge->hi != range->hi) range = NULL;
+      if (!femu_rtdb_regex_concat_optional_match(true, range->lo, range->hi, edge != NULL,
+                                                 edge != NULL ? edge->lo : 0U, edge != NULL ? edge->hi : 0U)) {
+        range = NULL;
+      }
     }
   }
   if (range != NULL) return concat_optional_range(ctx, count, range, &out->graph);
@@ -1638,10 +1669,10 @@ static bool automaton_concat(ctx_t *ctx, const automaton_t *items, uint32_t coun
     graph_t graph;
     ok = automaton_expand(ctx, &items[i], &graph);
     /* (The automaton of the empty word alone adds nothing.) */
-    if (ok && !(graph.states[graph.initial].accept && graph.states[graph.initial].count == 0U)) {
+    if (ok && !femu_rtdb_regex_is_empty_word_state(graph.states[graph.initial].accept, graph.states[graph.initial].count)) {
       uint32_t offset = graph_append(ctx, result, &graph);
       ok = offset != UINT32_MAX && graph_accepting(ctx, &graph, &next);
-      for (size_t k = 0U; ok && k < next.count; k++) next.items[k] += offset;
+      if (ok) femu_rtdb_regex_shift_u32s(next.items, next.count, offset);
       uint32_t initial = graph.initial + offset;
       for (size_t k = 0U; ok && k < accepting.count; k++) {
         uint32_t q = accepting.items[k];
@@ -1667,9 +1698,9 @@ static bool automaton_union(ctx_t *ctx, const automaton_t *items, size_t count, 
   graph_t *result = &out->graph;
   bool ok = graph_init_empty(ctx, result);
   for (size_t i = 0U; ok && i < count; i++) {
-    bool empty;
+    bool empty = false;
     ok = automaton_is_empty(ctx, &items[i], &empty);
-    if (!ok || empty) continue;
+    if (femu_rtdb_regex_union_step_action(ok, empty) != 2U) continue;
     graph_t graph;
     ok = word_passes_guard(ctx, &items[i]) && automaton_expand(ctx, &items[i], &graph);
     if (!ok) break;
@@ -1687,8 +1718,10 @@ static bool automaton_optional(ctx_t *ctx, const automaton_t *item, bool star, a
   graph_t *graph = &out->graph;
   u32s_t accepting = {NULL, 0U, 0U};
   bool ok = word_passes_guard(ctx, item) && automaton_expand(ctx, item, graph);
-  ok = ok && (!star || graph_accepting(ctx, graph, &accepting));
-  uint32_t initial = ok ? graph_add_state(ctx, graph, star) : UINT32_MAX;
+  bool collect_accepting = false, init_accept = false;
+  femu_rtdb_regex_optional_plan(ok, star, &collect_accepting, &init_accept);
+  if (collect_accepting) ok = graph_accepting(ctx, graph, &accepting);
+  uint32_t initial = ok ? graph_add_state(ctx, graph, init_accept) : UINT32_MAX;
   ok = ok && initial != UINT32_MAX && graph_copy_edges(ctx, graph, initial, graph->initial);
   if (ok) graph->states[initial].accept = true;
   for (size_t k = 0U; ok && k < accepting.count; k++) ok = graph_copy_edges(ctx, graph, accepting.items[k], initial);
@@ -2117,15 +2150,7 @@ typedef enum {
 } ast_kind_t;
 _Static_assert(A_LITERAL == 2 && A_STRING == 3, "femu_rtdb_regex_ast_is_simple spells out A_LITERAL and A_STRING");
 
-typedef struct {
-  uint8_t kind;
-  uint16_t lo; /* LITERAL: the unit; RANGE: its ends */
-  uint16_t hi;
-  uint32_t min;
-  uint32_t max;
-  uint32_t a; /* the children; STRING: where its units start, and how many */
-  uint32_t b;
-} ast_t;
+typedef femu_rtdb_regex_ast_t ast_t;
 
 typedef struct {
   uint32_t frame_start;  /* where the frame's branches start on the stack */
@@ -2169,16 +2194,13 @@ static uint32_t ast_new(reader_t *r, ast_kind_t kind, uint32_t a, uint32_t b) {
 
 static uint32_t ast_literal(reader_t *r, uint16_t unit) {
   uint32_t node = ast_new(r, A_LITERAL, 0U, 0U);
-  if (node != NO_NODE) r->nodes[node].lo = unit;
+  if (node != NO_NODE) femu_rtdb_regex_ast_init_literal(r->nodes, r->node_count, node, unit);
   return node;
 }
 
 static uint32_t ast_range(reader_t *r, uint16_t lo, uint16_t hi) {
   uint32_t node = ast_new(r, A_RANGE, 0U, 0U);
-  if (node != NO_NODE) {
-    r->nodes[node].lo = lo;
-    r->nodes[node].hi = hi;
-  }
+  if (node != NO_NODE) femu_rtdb_regex_ast_init_range(r->nodes, r->node_count, node, lo, hi);
   return node;
 }
 
@@ -2252,10 +2274,6 @@ static uint32_t mode_range(reader_t *r, uint16_t lo, uint16_t hi) {
   return result;
 }
 
-static bool ast_simple(const reader_t *r, uint32_t node) {
-  return femu_rtdb_regex_ast_is_simple(r->nodes[node].kind);
-}
-
 static bool pool_push_node(reader_t *r, uint32_t node) {
   const ast_t *from = &r->nodes[node];
   size_t count = from->kind == A_LITERAL ? 1U : from->b;
@@ -2323,18 +2341,17 @@ static uint32_t ast_concat(reader_t *r, uint32_t a, uint32_t b) {
 static bool peek_is(const reader_t *r, uint16_t unit) { return r->at < r->count && r->units[r->at] == unit; }
 
 static bool take(reader_t *r, uint16_t unit) {
-  if (!peek_is(r, unit)) return false;
-  r->at++;
-  return true;
+  return femu_rtdb_regex_take_unit(r->units, r->count, r->at, unit, &r->at);
 }
 
 /* The next unit, or a syntax failure at the end (`*ok` false). */
 static uint16_t next_unit(reader_t *r, bool *ok) {
-  if (r->at >= r->count) {
+  uint16_t unit = 0U;
+  if (!femu_rtdb_regex_next_unit(r->units, r->count, r->at, &unit, &r->at)) {
     *ok = fail(r->ctx, F_SYNTAX);
     return 0U;
   }
-  return r->units[r->at++];
+  return unit;
 }
 
 /* The repeat operators after `tree`. */
@@ -2419,7 +2436,7 @@ static uint32_t read_class_member(reader_t *r) {
 static uint32_t read_class(reader_t *r) {
   bool negate = take(r, '^');
   uint32_t tree = read_class_member(r);
-  while (tree != NO_NODE && r->at < r->count && r->units[r->at] != ']') {
+  while (tree != NO_NODE && femu_rtdb_regex_class_step(r->units, r->count, r->at) == 2U) {
     tree = ast_pair(r, A_UNION, tree, read_class_member(r));
   }
   if (tree == NO_NODE) return NO_NODE;
@@ -2460,8 +2477,9 @@ static uint32_t read_atom(reader_t *r) {
 
 /* Adds an item to the branch being read, joined to the item before it when both are simple (`Frame::push`). */
 static bool frame_push(reader_t *r, frame_t *frame, uint32_t tree) {
-  if (r->stack.count > frame->concat_start && ast_simple(r, r->stack.items[r->stack.count - 1U]) &&
-      ast_simple(r, tree)) {
+  if (r->stack.count > frame->concat_start &&
+      femu_rtdb_regex_frame_can_join(r->stack.count, frame->concat_start, r->nodes, r->node_count,
+                                     r->stack.items[r->stack.count - 1U], tree)) {
     uint32_t joined = string_join(r, r->stack.items[r->stack.count - 1U], tree);
     if (joined == NO_NODE) return false;
     r->stack.items[r->stack.count - 1U] = joined;
@@ -2472,9 +2490,11 @@ static bool frame_push(reader_t *r, frame_t *frame, uint32_t tree) {
 
 /* Ends the branch being read: its items become one tree, folded from the right (`Frame::branch`). */
 static bool frame_branch(reader_t *r, frame_t *frame) {
-  uint32_t tree = r->stack.items[--r->stack.count];
-  while (r->stack.count > frame->concat_start) {
-    tree = ast_concat(r, r->stack.items[--r->stack.count], tree);
+  uint32_t tree = 0U;
+  (void)femu_rtdb_regex_stack_pop(r->stack.items, r->stack.count, 0U, &tree, &r->stack.count);
+  uint32_t lhs = 0U;
+  while (femu_rtdb_regex_stack_pop(r->stack.items, r->stack.count, frame->concat_start, &lhs, &r->stack.count)) {
+    tree = ast_concat(r, lhs, tree);
     if (tree == NO_NODE) return false;
   }
   if (!u32s_push(r->ctx, &r->stack, tree)) return false;
@@ -2485,9 +2505,11 @@ static bool frame_branch(reader_t *r, frame_t *frame) {
 /* Ends the frame: the union of its branches, folded from the right (`Frame::finish`). */
 static uint32_t frame_finish(reader_t *r, frame_t *frame) {
   if (!frame_branch(r, frame)) return NO_NODE;
-  uint32_t tree = r->stack.items[--r->stack.count];
-  while (r->stack.count > frame->frame_start) {
-    tree = ast_new(r, A_UNION, r->stack.items[--r->stack.count], tree);
+  uint32_t tree = 0U;
+  (void)femu_rtdb_regex_stack_pop(r->stack.items, r->stack.count, 0U, &tree, &r->stack.count);
+  uint32_t lhs = 0U;
+  while (femu_rtdb_regex_stack_pop(r->stack.items, r->stack.count, frame->frame_start, &lhs, &r->stack.count)) {
+    tree = ast_new(r, A_UNION, lhs, tree);
     if (tree == NO_NODE) return NO_NODE;
   }
   return tree;
@@ -2533,10 +2555,7 @@ static uint32_t read_expression(reader_t *r) {
 
 /* --- The tree as an automaton (`Ast::compile`) --- */
 
-typedef struct {
-  uint32_t node;
-  uint32_t count; /* UINT32_MAX: the node is still to be visited; else: apply it to this many values */
-} task_t;
+typedef femu_rtdb_regex_task_t task_t;
 
 /* The leaves of a run of nested unions (or concatenations) below `node`, left to right. */
 static bool ast_leaves(reader_t *r, uint32_t node, u32s_t *pending, u32s_t *out) {
@@ -2544,12 +2563,13 @@ static bool ast_leaves(reader_t *r, uint32_t node, u32s_t *pending, u32s_t *out)
   pending->count = 0U;
   out->count = 0U;
   bool ok = u32s_push(r->ctx, pending, node);
-  while (ok && pending->count > 0U) {
-    uint32_t at = pending->items[--pending->count];
-    if (r->nodes[at].kind == kind) {
-      ok = u32s_push(r->ctx, pending, r->nodes[at].b) && u32s_push(r->ctx, pending, r->nodes[at].a);
+  uint32_t at = 0U;
+  while (ok && femu_rtdb_regex_stack_pop(pending->items, pending->count, 0U, &at, &pending->count)) {
+    uint32_t first = 0U, second = 0U;
+    if (femu_rtdb_regex_ast_leaf_step(r->nodes, r->node_count, at, kind, &first, &second)) {
+      ok = u32s_push(r->ctx, pending, first) && u32s_push(r->ctx, pending, second);
     } else {
-      ok = u32s_push(r->ctx, out, at);
+      ok = u32s_push(r->ctx, out, first);
     }
   }
   return ok;
@@ -2604,8 +2624,7 @@ static bool compile(reader_t *r, uint32_t root, const uint16_t *word, size_t n, 
       ok = ok && spend(ctx, (uint64_t)leaves.count + 1U) &&
            reserve(ctx, &tasks, &task_cap, task_count + leaves.count + 1U, sizeof(task_t));
       if (!ok) break;
-      tasks[task_count++] = (task_t){task.node, (uint32_t)leaves.count};
-      for (size_t i = leaves.count; i > 0U; i--) tasks[task_count++] = (task_t){leaves.items[i - 1U], UINT32_MAX};
+      task_count = femu_rtdb_regex_push_compile_tasks(tasks, task_cap, task_count, task.node, leaves.items, leaves.count);
       continue;
     }
     automaton_t *children = values + (value_count - task.count);

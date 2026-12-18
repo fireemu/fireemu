@@ -12,6 +12,9 @@
 # - tmtc の --test-cmd に使える: tmtc は変異ごとにプロジェクトの写しを作り、その根でこのコマンドを流す。
 #   --build-cmd には --translate-only（PALの変換と診断の検査だけ）を渡すと、PALが受け付けない変異を「ビルド不能」に
 #   分けられる（証明の失敗と混ぜない）。
+# - 終了コード: 0 証明できた、1 F*が証明を拒んだ（ログに `* Error N` がある）、3 それ以外で判定できなかった（メモリの
+#   見張り番に止められた、道具の不具合、ゲートの拒否など）、2 使い方の誤り。tmtc 0.21.0 以降は --test-killed-exit 1 を
+#   付けると、3 を「検出」に数えず error として分ける。
 #   並列は FEMU_VERIFY_JOBS（写し1つあたりのF*の数）と tmtc -j の積で決まる。
 set -eu
 cd "$(dirname "$0")/.."
@@ -23,6 +26,23 @@ fi
 if [ "$#" -eq 0 ]; then
   echo "usage: sh scripts/prove-kernel.sh [--translate-only] <label>..." >&2
   exit 2
+fi
+# 並行するレーンの証明でMacが過負荷にならないよう、機械全体で同時に走る証明の数を抑える（2026-12-18に、5つのレーンの
+# F*が16本重なって負荷平均が85になった）。空きが出るまで1秒ごとに待つ。ロックはlockfのプロセスが持つので、落ちても残らない。
+# 変換だけの実行は短いので数えない。lockfのない機械（Linux）では、枠は scripts/verify-pal-remote.sh が管理する。
+if [ -z "$mode" ] && [ -z "${FEMU_PROVE_SLOT_HELD:-}" ] && command -v lockf >/dev/null 2>&1; then
+  slots=/private/tmp/femu-prove-slots.$(id -u)
+  mkdir -p "$slots"
+  while :; do
+    n=0
+    while [ "$n" -lt "${FEMU_PROVE_SLOTS:-8}" ]; do
+      n=$((n + 1))
+      held=0
+      FEMU_PROVE_SLOT_HELD=$n lockf -s -k -t 0 "$slots/$n" sh scripts/prove-kernel.sh "$@" || held=$?
+      [ "$held" -eq 75 ] || exit "$held"
+    done
+    sleep 1
+  done
 fi
 mkdir -p build/prove-kernel build/pal-proof
 work=$(mktemp -d "$PWD/build/prove-kernel/run.XXXXXX")
@@ -77,5 +97,8 @@ for label do
 done
 if [ "$rc" -ne 0 ]; then
   status=1
+fi
+if [ "$status" -ne 0 ] && ! grep -Eq '^\* Error [0-9]+' "$work/log"; then
+  status=3
 fi
 exit "$status"

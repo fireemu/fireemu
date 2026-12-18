@@ -283,17 +283,43 @@ static inline size_t femu_rtdb_regex_encode_scalar(uint32_t c, _array uint16_t *
  * scalar values into UTF-16 code units in `units[0..cap)`. Returns the exact number of UTF-16 units written (regex_run). */
 _include_pulse(RtdbRegexEncode,
   module S = FStar.Seq
+  module U16 = FStar.UInt16
   module U32 = FStar.UInt32
-  let scalar_len (c: U32.t) : nat = if U32.v c >= 65536 then 2 else 1
-  let rec encoded_len (p: S.seq U32.t) (from: nat) (to: nat) : Tot nat (decreases (if to > from then to - from else 0)) =
-    if to <= from || to > S.length p then 0
-    else encoded_len p from (to - 1) + scalar_len (S.index p (to - 1))
-  let encoded_total (p: S.seq U32.t) : nat =
+  let scalar_units (c: U32.t) : S.seq U16.t =
+    let v = U32.v c in
+    if v >= 65536 && v <= 1114111 then
+      let d = v - 65536 in
+      S.cons (U16.uint_to_t (55296 + d / 1024)) (S.cons (U16.uint_to_t (56320 + d % 1024)) S.empty)
+    else if v < 65536 then
+      S.cons (U16.uint_to_t v) S.empty
+    else S.empty
+  let rec encoded_seq (p: S.seq U32.t) (from: nat) (to: nat) : Tot (S.seq U16.t) (decreases (if to > from then to - from else 0)) =
+    if to <= from || to > S.length p then S.empty
+    else S.append (encoded_seq p from (to - 1)) (scalar_units (S.index p (to - 1)))
+  let dot_star : S.seq U16.t = S.cons 46us (S.cons 42us S.empty)
+  let encoded_total_seq (p: S.seq U32.t) : S.seq U16.t =
     let len = S.length p in
     let s = if len > 0 && U32.v (S.index p 0) = 94 then 1 else 0 in
     let e = if len > s && U32.v (S.index p (len - 1)) = 36 then len - 1 else len in
-    (if s = 0 then 2 else 0) + encoded_len p s e + (if e = len then 2 else 0)
+    let pre = if s = 0 then dot_star else S.empty in
+    let mid = encoded_seq p s e in
+    let suf = if e = len then dot_star else S.empty in
+    S.append (S.append pre mid) suf
+  let encoded_len (p: S.seq U32.t) (from: nat) (to: nat) : nat = S.length (encoded_seq p from to)
+  let encoded_total (p: S.seq U32.t) : nat = S.length (encoded_total_seq p)
+  let encoded_at (p: S.seq U32.t) (from: nat) (to: nat) (k: nat) : int =
+    let s = encoded_seq p from to in
+    if k < S.length s then U16.v (S.index s k) else (-1)
+  let encoded_total_at (p: S.seq U32.t) (k: nat) : int =
+    let s = encoded_total_seq p in
+    if k < S.length s then U16.v (S.index s k) else (-1)
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define REGEX_ENC_TOTAL(p) ((_specint)_inline_pulse(RtdbRegexEncode.encoded_total (reveal val_##p)))
+#define REGEX_ENC_TOTAL_AT(p, k) ((_specint)_inline_pulse(RtdbRegexEncode.encoded_total_at (reveal val_##p) (SizeT.v $(k))))
+#define REGEX_ENC_AT(p, s, i, k, lead) \
+  ((_specint)_inline_pulse(RtdbRegexEncode.encoded_at (reveal val_##p) (SizeT.v $(s)) (SizeT.v $(i)) \
+    (if SizeT.v $(k) >= (if $(lead) then 2 else 0) then SizeT.v $(k) - (if $(lead) then 2 else 0) else 0)))
 
 static inline size_t femu_rtdb_regex_encode_pattern(_array const uint32_t *pattern, size_t len, _array uint16_t *units,
                                                     size_t cap)
@@ -304,7 +330,8 @@ static inline size_t femu_rtdb_regex_encode_pattern(_array const uint32_t *patte
   _ensures((!(len > 0 && pattern[0] == 94)) ==> (return >= 2 && units[0] == 46 && units[1] == 42))
   _ensures((!(len > ((len > 0 && pattern[0] == 94) ? 1 : 0) && pattern[len - 1] == 36)) ==>
            (return >= 2 && units[return - 2] == 46 && units[return - 1] == 42))
-  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbRegexEncode.encoded_total (reveal val_pattern)))
+  _ensures((_specint)return == REGEX_ENC_TOTAL(pattern))
+  _ensures(_forall(size_t k, k < return ==> (_specint)units[k] == REGEX_ENC_TOTAL_AT(pattern, k)))
 {
   size_t start = len > 0U && pattern[0] == 94U ? 1U : 0U;
   size_t end = len > start && pattern[len - 1U] == 36U ? len - 1U : len;
@@ -330,6 +357,8 @@ static inline size_t femu_rtdb_regex_encode_pattern(_array const uint32_t *patte
     _invariant(lead ==> (count >= 2 && units[0] == 46 && units[1] == 42))
     _invariant((_Bool)_inline_pulse(
       SizeT.v $(count) == (if $(lead) then 2 else 0) + RtdbRegexEncode.encoded_len (reveal val_pattern) (SizeT.v $(start)) (SizeT.v $(i))))
+    _invariant(_forall(size_t k, (k >= (lead ? 2 : 0) && k < count) ==>
+                       (_specint)units[k] == REGEX_ENC_AT(pattern, start, i, k, lead)))
     _decreases(end - i)
   {
     count = count + femu_rtdb_regex_encode_scalar(pattern[i], units, count, cap);
