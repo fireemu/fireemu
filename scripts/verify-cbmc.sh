@@ -834,7 +834,7 @@ harness verification/cbmc/verify_grpc_diag.c proof_grpc_diag 0 "" "--object-bits
 harness verification/cbmc/verify_grpc_diag.c proof_grpc_render 0 "" "--object-bits 12 --unwind 100 --unwindset __builtin___vsnprintf_chk.1:513"
 harness verification/cbmc/verify_pb_binary.c proof_pb_binary 0 "" "--unwind 4"
 harness verification/cbmc/verify_pb_binary.c proof_pb_fixed 0 "" "--unwind 9"
-harness verification/cbmc/verify_pb_binary.c proof_pb_merge 0 "" "--unwind 1 --unwindset merge.4:3,merge.1:2,emit.1:2"
+harness verification/cbmc/verify_pb_binary.c proof_pb_merge 0 "" "--unwind 1 --unwindset merge.4:3,merge.1:2,emit.1:2,put_number.1:2"
 harness verification/cbmc/verify_grpc_diag.c proof_grpc_message_escape 0 "" "--object-bits 12 --unwind 4 --unwindset femu_arena_init_bounded.0:17"
 harness verification/cbmc/verify_gson_reader.c proof_gson_step 0 "-DFEMU_SCALAR_SCANS" "--unwind 7 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_gson_reader.c proof_gson_begin 0 "-DFEMU_SCALAR_SCANS -DGSON_BYTES=6" "--unwind 9 --unwindset strlen.0:80 --object-bits 12 --drop-unused-functions --slice-formula"
