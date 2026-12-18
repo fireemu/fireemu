@@ -307,11 +307,13 @@ def undelegated(exceptions, contracts):
         bodies[path] = spans
     found = {}
     for path, name in exceptions:
-        body = " ".join(bodies.get(path, {}).get(name, []))
-        branches = len(BRANCH.findall(body))
-        calls = {called for called in re.findall(r"\b([A-Za-z_]\w*)\s*\(", body)} & proved_names
-        if branches > GLUE_BRANCHES and not calls and name not in harnessed:
-            found[(path, name)] = branches
+        # Each branch of the file's conditionals gives a view; a body that is the same in several views counts once,
+        # and each different body must pass on its own.
+        for body in dict.fromkeys(bodies.get(path, {}).get(name, [])):
+            branches = len(BRANCH.findall(body))
+            calls = {called for called in re.findall(r"\b([A-Za-z_]\w*)\s*\(", body)} & proved_names
+            if branches > GLUE_BRANCHES and not calls and name not in harnessed:
+                found[(path, name)] = max(branches, found.get((path, name), 0))
     return found
 
 
