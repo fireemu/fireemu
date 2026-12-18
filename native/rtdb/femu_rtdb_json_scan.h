@@ -336,4 +336,25 @@ static inline size_t femu_rtdb_json_string_end(_array const uint8_t *text, size_
   return e;
 }
 
+/* What a lone surrogate escape becomes under the policy `lone` (femu_rtdb_json_lone_t: 0 refuse, 1 replace in values,
+ * 2 replace everywhere, 3 as a WebSocket frame reads it): false when the text is refused (always under 0, in a key
+ * under 1, inside `d.b.authvar` under 3); else the character in `*cp`: under 3, U+0000 in a key or in the frame's
+ * path and `?` elsewhere, otherwise `lone_with`. */
+static inline bool femu_rtdb_json_lone_action(uint32_t lone, bool key, bool in_authvar, bool frame_path,
+                                              uint32_t lone_with, _out uint32_t *cp)
+  _requires(lone <= 3)
+  _ensures(return == !(lone == 0 || (lone == 1 && key) || (lone == 3 && in_authvar)))
+  _ensures(return ==> *cp == (lone == 3 ? ((key || frame_path) ? 0 : 63) : lone_with))
+  _ensures(!return ==> *cp == 0)
+{
+  *cp = 0U;
+  if (lone == 0U || (lone == 1U && key) || (lone == 3U && in_authvar)) return false;
+  if (lone == 3U) {
+    *cp = key || frame_path ? 0U : 63U;
+  } else {
+    *cp = lone_with;
+  }
+  return true;
+}
+
 #endif

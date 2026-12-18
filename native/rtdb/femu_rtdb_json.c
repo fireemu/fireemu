@@ -553,18 +553,13 @@ static escape_t read_escape(parser_t *p, uint32_t *cp) {
 
 /* What a lone surrogate is read as in a key or a value: false when it refuses the text. */
 static bool lone_replacement(parser_t *p, bool key, uint32_t *cp) {
-  femu_rtdb_json_lone_t lone = p->opts.lone;
-  if (lone == FEMU_RTDB_JSON_LONE_FRAME && in_authvar(p)) {
+  bool frame = p->opts.lone == FEMU_RTDB_JSON_LONE_FRAME;
+  uint32_t replaced = 0U;
+  if (!femu_rtdb_json_lone_action((uint32_t)p->opts.lone, key, frame && in_authvar(p), frame && !key && at_frame_path(p),
+                                  p->opts.lone_with, &replaced)) {
     return false;
   }
-  if (lone == FEMU_RTDB_JSON_LONE_REFUSE || (lone == FEMU_RTDB_JSON_LONE_REPLACE && key)) {
-    return false;
-  }
-  if (lone == FEMU_RTDB_JSON_LONE_FRAME) {
-    *cp = key || at_frame_path(p) ? 0U : (uint32_t)'?';
-  } else {
-    *cp = p->opts.lone_with;
-  }
+  *cp = replaced;
   p->replaced = true;
   return true;
 }

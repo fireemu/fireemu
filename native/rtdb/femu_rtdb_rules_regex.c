@@ -858,7 +858,10 @@ static uint32_t walk_subset(ctx_t *ctx, walk_t *walk, const uint32_t *key, size_
   uint32_t found = interner_find(&walk->subsets, key, len);
   if (found != UINT32_MAX) return found;
   /* Every subset found is visited later, so the visit's guard is applied now. */
-  if (!guard(ctx, (uint64_t)walk->subsets.count + 1U)) return UINT32_MAX;
+  if (guard_exceeded((uint64_t)walk->subsets.count + 1U)) {
+    (void)fail(ctx, F_RESOURCE);
+    return UINT32_MAX;
+  }
   uint32_t number = interner_add(ctx, &walk->subsets, key, len);
   if (number == UINT32_MAX) return UINT32_MAX;
   return graph_add_state(ctx, &walk->out, false) == UINT32_MAX ? UINT32_MAX : number;

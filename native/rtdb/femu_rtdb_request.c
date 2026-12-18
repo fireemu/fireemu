@@ -237,10 +237,11 @@ static int named_order(const void *a, const void *b) {
 
 /* The names of a query sorted (each with its place), so that repeated names are neighbours. */
 static named_t *sorted_names(const femu_slice_t *names, size_t count, femu_arena_t *arena) {
-  named_t *sorted = (named_t *)femu_arena_calloc(arena, count == 0U ? 1U : count, sizeof(*sorted));
+  /* (At least one entry, so that no count allocates nothing; qsort leaves one entry or none as it is.) */
+  named_t *sorted = (named_t *)femu_arena_calloc(arena, count + (size_t)(count == 0U), sizeof(*sorted));
   if (sorted == NULL) return NULL;
   for (size_t i = 0U; i < count; i++) sorted[i] = (named_t){names[i], i};
-  if (count > 1U) qsort(sorted, count, sizeof(*sorted), named_order);
+  qsort(sorted, count, sizeof(*sorted), named_order);
   return sorted;
 }
 
@@ -258,7 +259,7 @@ static bool params_by_scan(femu_slice_t query, size_t capacity, femu_arena_t *ar
     if (!femu_rtdb_percent_decode(raw_value.ptr, raw_value.len, slice_is(name, "timeout"), arena, &value)) return false;
     size_t slot = params->count;
     for (size_t i = 0U; i < params->count; i++) {
-      if (femu_slice_eq(params->items[i].name, name)) slot = i; /* the last of a repeated name wins */
+      slot = femu_rtdb_last_match_step(slot, i, femu_slice_eq(params->items[i].name, name)); /* the last one wins */
     }
     if (slot == params->count) params->count++;
     params->items[slot].name = name;

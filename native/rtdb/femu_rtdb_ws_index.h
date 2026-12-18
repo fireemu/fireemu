@@ -138,4 +138,29 @@ static inline bool femu_rtdb_ws_window_end_moves(int cmp, bool want_first)
   return want_first ? cmp < 0 : cmp > 0;
 }
 
+/* Where a pending write at `depth` of a path of `path_depth` keys goes: 0 at the node itself, 1 into the value the
+ * node stores, 2 down to a child. */
+static inline uint32_t femu_rtdb_ws_place_step(size_t depth, size_t path_depth, bool has_value)
+  _ensures(return == (depth == path_depth ? 0 : (has_value ? 1 : 2)))
+{
+  if (depth == path_depth) return 0U;
+  return has_value ? 1U : 2U;
+}
+
+/* Whether forgetting a location below a stored value leaves the value as it is: it is no object, is a prioritized
+ * leaf (`.value`), or has no child at the key. */
+static inline bool femu_rtdb_ws_forget_untouched(bool is_object, bool has_dot_value, bool has_child)
+  _ensures(return == (!is_object || has_dot_value || !has_child))
+{
+  return !is_object || has_dot_value || !has_child;
+}
+
+/* Whether a member of the stored value becomes a pending child when the value is spread: not null, and not the
+ * child at the key when the rest of the path vanishes from it. */
+static inline bool femu_rtdb_ws_forget_spreads(bool is_null, bool at_key, bool vanishes)
+  _ensures(return == (!is_null && !(at_key && vanishes)))
+{
+  return !is_null && !(at_key && vanishes);
+}
+
 #endif

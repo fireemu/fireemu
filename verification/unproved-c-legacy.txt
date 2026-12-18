@@ -3506,8 +3506,6 @@ native/rtdb/femu_rtdb_tree.c	femu_rtdb_json_has_server_value
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_json_sort_members
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_node_from_json
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_child_count
-native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_debug_fail_at
-native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_debug_steps
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_depth_below
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_encode_key
 native/rtdb/femu_rtdb_tree.c	femu_rtdb_tree_get
@@ -3525,12 +3523,8 @@ native/rtdb/femu_rtdb_tree.c	fits_path_limit
 native/rtdb/femu_rtdb_tree.c	has_descendants
 native/rtdb/femu_rtdb_tree.c	info_at
 native/rtdb/femu_rtdb_tree.c	json_leaf
-native/rtdb/femu_rtdb_tree.c	json_new
-native/rtdb/femu_rtdb_tree.c	json_number
 native/rtdb/femu_rtdb_tree.c	json_priority
-native/rtdb/femu_rtdb_tree.c	json_text
 native/rtdb/femu_rtdb_tree.c	key_push
-native/rtdb/femu_rtdb_tree.c	member_cmp
 native/rtdb/femu_rtdb_tree.c	member_priority
 native/rtdb/femu_rtdb_tree.c	merge_members
 native/rtdb/femu_rtdb_tree.c	next_child_seg
@@ -3549,13 +3543,7 @@ native/rtdb/femu_rtdb_tree.c	render_children
 native/rtdb/femu_rtdb_tree.c	render_path
 native/rtdb/femu_rtdb_tree.c	resolve_here
 native/rtdb/femu_rtdb_tree.c	retained_at
-native/rtdb/femu_rtdb_tree.c	st_remove
-native/rtdb/femu_rtdb_tree.c	st_upsert
-native/rtdb/femu_rtdb_tree.c	step_alloc
 native/rtdb/femu_rtdb_tree.c	subtree_equals
-native/rtdb/femu_rtdb_tree.c	visit_first_key
-native/rtdb/femu_rtdb_tree.c	visit_graft
-native/rtdb/femu_rtdb_tree.c	visit_subtree_cmp
 native/rtdb/femu_rtdb_tree.c	write_entry
 native/rtdb/femu_rtdb_tree.c	write_pending
 native/rtdb/femu_rtdb_update.c	echo_node

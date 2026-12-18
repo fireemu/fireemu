@@ -69,4 +69,11 @@ static inline bool femu_rtdb_credentials_ambiguous(bool auth, bool access_token,
   return (auth ? 1U : 0U) + (access_token ? 1U : 0U) + authorization_count > 1U;
 }
 
+/* One step of finding the last entry named like a new one: the place so far `slot`, entry `i` named alike or not. */
+static inline size_t femu_rtdb_last_match_step(size_t slot, size_t i, bool same)
+  _ensures(return == (same ? i : slot))
+{
+  return same ? i : slot;
+}
+
 #endif

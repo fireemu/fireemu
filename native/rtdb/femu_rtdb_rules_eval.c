@@ -862,32 +862,29 @@ static bool json_equal(const femu_rtdb_json_t *a, const femu_rtdb_json_t *b) {
 /* eval.rs `equal`: primitives and orderings by value, values of different kinds unequal, new objects equal nothing,
  * `auth`, `query` and `http` one object each, snapshots by version and location. */
 static bool equal(const val_t *l, const val_t *r) {
-  bool l_null = l->kind == V_NULL || l->kind == V_AUTH_EMPTY;
-  bool r_null = r->kind == V_NULL || r->kind == V_AUTH_EMPTY;
-  if (l_null || r_null) return l_null && r_null;
-  if (l->kind == V_LONG && r->kind == V_NUM) return (double)l->l == r->num;
-  if (l->kind == V_NUM && r->kind == V_LONG) return (double)r->l == l->num;
-  if (l->kind != r->kind) return false;
+  _Static_assert(V_NULL == 0 && V_BOOL == 1 && V_NUM == 2 && V_STR == 3 && V_UNITS == 4 && V_AUTH == 6 &&
+                     V_AUTH_EMPTY == 7 && V_ORDERING == 9 && V_LONG == 10 && V_SNAP == 11 && V_QUERY == 12 && V_HTTP == 13,
+                 "femu_rtdb_eval_equal_mode numbers the kinds so");
+  switch (femu_rtdb_eval_equal_mode((uint32_t)l->kind, (uint32_t)r->kind)) {
+    case 1: return true;
+    case 2: return (double)l->l == r->num;
+    case 3: return (double)r->l == l->num;
+    case 4: break;
+    default: return false;
+  }
   switch (l->kind) {
     case V_SNAP:
       return l->version == r->version && l->len == r->len && (l->len == 0U || memcmp(l->text, r->text, l->len) == 0);
-    case V_AUTH:
-    case V_QUERY:
-    case V_HTTP:
-      return true;
     case V_BOOL:
       return l->b == r->b;
     case V_NUM:
       return l->num == r->num;
     case V_LONG:
       return l->l == r->l;
-    case V_STR:
-    case V_ORDERING:
-      return l->len == r->len && (l->len == 0U || memcmp(l->text, r->text, l->len) == 0);
     case V_UNITS:
       return l->len == r->len && (l->len == 0U || memcmp(l->units, r->units, l->len * sizeof(uint16_t)) == 0);
-    default:
-      return false;
+    default: /* V_STR, V_ORDERING */
+      return l->len == r->len && (l->len == 0U || memcmp(l->text, r->text, l->len) == 0);
   }
 }
 

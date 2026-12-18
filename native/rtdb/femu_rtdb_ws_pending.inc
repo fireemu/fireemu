@@ -370,8 +370,9 @@ static bool ws_pending_remove_child(ws_pending_t *node, ws_pending_t *child, ws_
 
 static bool ws_pending_place(ws_pending_t *node, femu_arena_t *arena, const ws_path_t *path, size_t depth,
                              const ws_json_t *value, ws_journal_t *journal) {
-  if (depth == path->depth) return ws_pending_set_value(node, value, journal);
-  if (node->has_value) {
+  uint32_t step = femu_rtdb_ws_place_step(depth, path->depth, node->has_value);
+  if (step == 0U) return ws_pending_set_value(node, value, journal);
+  if (step == 1U) {
     femu_rtdb_json_read_t read;
     if (femu_rtdb_json_read(node->data.bytes, node->data.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
     const ws_json_t *edited = ws_edit(arena, read.json, path, depth, value);
@@ -386,7 +387,8 @@ static bool ws_pending_place(ws_pending_t *node, femu_arena_t *arena, const ws_p
 
 static bool ws_pending_forget(ws_pending_t *node, femu_arena_t *arena, const ws_path_t *path, size_t depth,
                               bool *empty_out, ws_journal_t *journal) {
-  if (depth == path->depth) {
+  uint32_t step = femu_rtdb_ws_place_step(depth, path->depth, node->has_value);
+  if (step == 0U) {
     if (!ws_pending_replace(node, (ws_text_t){0}, false, journal)) return false;
     *empty_out = true;
     return true;
@@ -394,11 +396,13 @@ static bool ws_pending_forget(ws_pending_t *node, femu_arena_t *arena, const ws_
   const uint8_t *key;
   size_t len;
   if (!femu_rtdb_path_key(path, depth, &key, &len)) return false;
-  if (node->has_value) {
+  if (step == 1U) {
     femu_rtdb_json_read_t read;
     if (femu_rtdb_json_read(node->data.bytes, node->data.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
     const ws_json_t *value = read.json;
-    if (value->kind != FEMU_RTDB_JSON_OBJECT || ws_get(value, ".value") || !ws_child(value, key, len)) {
+    bool is_object = value->kind == FEMU_RTDB_JSON_OBJECT;
+    bool dot_value = is_object && ws_get(value, ".value") != NULL;
+    if (femu_rtdb_ws_forget_untouched(is_object, dot_value, is_object && !dot_value && ws_child(value, key, len) != NULL)) {
       *empty_out = false;
       return true;
     }
@@ -411,8 +415,11 @@ static bool ws_pending_forget(ws_pending_t *node, femu_arena_t *arena, const ws_
     bool ok = ws_pending_replace(node, (ws_text_t){0}, false, journal);
     for (size_t i = 0U; ok && i < value->count; i++) {
       femu_rtdb_member_t m = ordered[i];
-      if (m.value->kind == FEMU_RTDB_JSON_NULL) continue;
-      if (m.key_len == len && !memcmp(m.key, key, len) && ws_vanishes(m.value, path, depth + 1U)) continue;
+      bool at_key = m.key_len == len && (len == 0U || memcmp(m.key, key, len) == 0);
+      if (!femu_rtdb_ws_forget_spreads(m.value->kind == FEMU_RTDB_JSON_NULL, at_key,
+                                       at_key && ws_vanishes(m.value, path, depth + 1U))) {
+        continue;
+      }
       ws_pending_t *child = ws_pending_child_or_add(node, m.key, m.key_len, journal);
       ok = child != NULL && ws_pending_set_value(child, m.value, journal);
     }

@@ -228,4 +228,28 @@ static inline uint8_t femu_rtdb_eval_hex_upper(uint32_t v)
   return (uint8_t)(v < 10U ? 48U + v : 55U + v);
 }
 
+/* Whether a value kind (vkind_t) equals null: null itself (0) and `auth` without a user (7). */
+#define EVAL_NULLISH(k) ((k) == 0 || (k) == 7)
+/* How `==` compares two values by their kinds (vkind_t): 0 unequal, 1 equal, 2 a long with a number, 3 a number with a
+ * long, 4 the payloads of one kind (bool 1, number 2, string 3, units 4, ordering 9, long 10, snapshot 11). Nulls equal
+ * each other only; `auth` (6), a query (12) and `http` (13) equal their own kind; the rest equal nothing. */
+static inline uint32_t femu_rtdb_eval_equal_mode(uint32_t l, uint32_t r)
+  _ensures(return == ((EVAL_NULLISH(l) || EVAL_NULLISH(r)) ? ((EVAL_NULLISH(l) && EVAL_NULLISH(r)) ? 1 : 0)
+                      : (l == 10 && r == 2) ? 2
+                      : (l == 2 && r == 10) ? 3
+                      : l != r ? 0
+                      : (l == 6 || l == 12 || l == 13) ? 1
+                      : (l == 1 || l == 2 || l == 3 || l == 4 || l == 9 || l == 10 || l == 11) ? 4 : 0))
+{
+  bool l_null = l == 0U || l == 7U;
+  bool r_null = r == 0U || r == 7U;
+  if (l_null || r_null) return l_null && r_null ? 1U : 0U;
+  if (l == 10U && r == 2U) return 2U;
+  if (l == 2U && r == 10U) return 3U;
+  if (l != r) return 0U;
+  if (l == 6U || l == 12U || l == 13U) return 1U;
+  if (l == 1U || l == 2U || l == 3U || l == 4U || l == 9U || l == 10U || l == 11U) return 4U;
+  return 0U;
+}
+
 #endif
