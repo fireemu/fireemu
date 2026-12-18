@@ -4,6 +4,7 @@
  * Everything decoded or built here lives in the request's arena. A check answers true when the request passes; false
  * with a status is the refusal, false with status 0 means the arena is exhausted. */
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_rest.h"
 
 #include <math.h>
@@ -156,10 +157,7 @@ bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_spac
   return true;
 }
 
-static bool slice_is(femu_slice_t s, const char *text) {
-  size_t len = strlen(text);
-  return s.len == len && (len == 0U || memcmp(s.ptr, text, len) == 0);
-}
+#define slice_is(s, text) femu_rtdb_bytes_is((s).ptr, (s).len, FEMU_RTDB_LIT(text))
 
 /* --- The target --- */
 
@@ -348,7 +346,7 @@ bool femu_rtdb_param(const femu_rtdb_params_t *params, const char *name, femu_sl
   size_t count = params->count;
   for (size_t i = 0U; i < count; i++) {
     if (i == 0U && count >= PARAMS_SORTED_FROM) return param_by_name(params, name, value);
-    if (slice_is(params->items[i].name, name)) {
+    if (femu_rtdb_bytes_is(params->items[i].name.ptr, params->items[i].name.len, (const uint8_t *)name, strlen(name))) {
       if (value != NULL) *value = params->items[i].value;
       return true;
     }

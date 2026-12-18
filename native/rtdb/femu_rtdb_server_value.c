@@ -1,11 +1,9 @@
 #include "femu_rtdb_server_value.h"
+#include "femu_rtdb_bytes.h"
 
 #include <string.h>
 
-static bool bytes_are(const uint8_t *text, size_t len, const char *lit) {
-  size_t n = strlen(lit);
-  return len == n && (n == 0U || memcmp(text, lit, n) == 0);
-}
+#define bytes_are(text, len, lit) femu_rtdb_bytes_is((text), (len), FEMU_RTDB_LIT(lit))
 
 femu_rtdb_err_t femu_rtdb_sv_parse(const femu_rtdb_sv_spec_t *spec, femu_rtdb_sv_t *out) {
   if (spec == NULL) {

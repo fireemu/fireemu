@@ -13,6 +13,7 @@
 #include "femu_crypto.h"
 #include "femu_product_port.h"
 #include "femu_functions_runtime.h"
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_lp.h"
 #include "femu_rtdb_rest.h"
 #include "femu_rtdb_ws.h"
@@ -224,10 +225,7 @@ static int64_t now_millis(femu_server_t *srv) {
   return (int64_t)(femu_i128_to_native(now) / 1000000);
 }
 
-static bool path_is(femu_slice_t path, const char *text) {
-  size_t len = strlen(text);
-  return path.len == len && memcmp(path.ptr, text, len) == 0;
-}
+#define path_is(path, text) femu_rtdb_bytes_is((path).ptr, (path).len, FEMU_RTDB_LIT(text))
 
 static bool rtdb_prepare_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format,
                                  const femu_rtdb_query_t *query, bool anonymous) {

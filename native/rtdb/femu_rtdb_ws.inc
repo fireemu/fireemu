@@ -54,7 +54,8 @@ static const ws_json_t *ws_get(const ws_json_t *j, const char *key) {
 }
 
 static bool ws_is(const ws_json_t *j, const char *s) {
-  return j && j->kind == FEMU_RTDB_JSON_STRING && slice_is(femu_slice_from_bytes(j->text, j->text_len), s);
+  return j && j->kind == FEMU_RTDB_JSON_STRING &&
+         femu_rtdb_bytes_is(j->text, j->text_len, (const uint8_t *)s, strlen(s));
 }
 
 static bool ws_integer(const ws_json_t *j) {

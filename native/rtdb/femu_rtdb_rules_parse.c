@@ -11,6 +11,7 @@
 /* First, before any header that defines another `_include_pulse` spec module: PAL opens every spec module defined
  * earlier in a translation unit inside the later ones, and this module must read the same here as in its own header's
  * kernel. */
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_rules_lex_scan.h"
 
 #include "femu_rtdb_rules.h"
@@ -1304,10 +1305,9 @@ static bool tok_is(const token_t *token, const char *punct) {
   return token->kind == TOK_PUNCT && strcmp(kPunct[token->punct], punct) == 0;
 }
 
-static bool tok_name_is(const parser_t *p, const token_t *token, const char *name) {
-  size_t len = strlen(name);
-  return token->kind == TOK_NAME && token->text_len == len && memcmp(p->pool + token->text_off, name, len) == 0;
-}
+#define tok_name_is(p, token, name) \
+  ((token)->kind == TOK_NAME &&       \
+   femu_rtdb_bytes_is((p)->pool + (token)->text_off, (token)->text_len, FEMU_RTDB_LIT(name)))
 
 static const token_t *peek(parser_t *p) {
   if (p->failed) return NULL;

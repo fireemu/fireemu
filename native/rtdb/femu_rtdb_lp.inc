@@ -442,7 +442,10 @@ static bool lp_answer(rtdb_server_t *server, femu_conn_ref_t conn, const femu_rt
   lp_session_t *lp = NULL;
   if (lp_unsigned(id, &client)) {
     for (lp = server->polls; lp; lp = lp->next) {
-      if (!lp->closed && lp->id == client && path_is(password, lp->password)) break;
+      if (!lp->closed && lp->id == client &&
+          femu_rtdb_bytes_is(password.ptr, password.len, (const uint8_t *)lp->password, strlen(lp->password))) {
+        break;
+      }
     }
   }
   if (femu_rtdb_param(params, "disconn", NULL)) {

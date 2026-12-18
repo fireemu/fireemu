@@ -5,6 +5,7 @@
  * Reading recurses once per level of nesting (at most FEMU_RTDB_RULES_MAX_LEVEL_DEPTH) and the expression parser
  * once per level of an expression; both run on a thread with a stack sized for those bounds. */
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_rules.h"
 
 #include <pthread.h>
@@ -691,10 +692,7 @@ static femu_rtdb_rules_rule_t *read_rule_value(reader_t *r, femu_rtdb_rules_kind
 
 /* --- `.indexOn` --- */
 
-static bool bytes_equal(const uint8_t *a, size_t a_len, const char *b) {
-  size_t b_len = strlen(b);
-  return a_len == b_len && memcmp(a, b, b_len) == 0;
-}
+#define bytes_equal(a, a_len, b) femu_rtdb_bytes_is((a), (a_len), FEMU_RTDB_LIT(b))
 
 static bool index_segment_forbidden(uint8_t b)
   _ensures(return == (b == 46 || b == 36 || b == 35 || b == 91 || b == 93 || b < 32 || b == 127))

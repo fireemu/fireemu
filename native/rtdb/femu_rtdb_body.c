@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_json.h"
 #include "femu_rtdb_key.h"
 #include "femu_slice.h"
@@ -95,9 +96,7 @@ bool femu_rtdb_body_decode(const uint8_t *bytes, size_t len, femu_arena_t *arena
   return true;
 }
 
-static bool body_key_is(const uint8_t *key, size_t key_len, const char *name) {
-  return key_len == strlen(name) && memcmp(key, name, key_len) == 0;
-}
+#define body_key_is(key, key_len, name) femu_rtdb_bytes_is((key), (key_len), FEMU_RTDB_LIT(name))
 
 /* `first_refused_key`: the first key that is not `.priority`, `.value` or `.sv` and is not a valid key. */
 femu_rtdb_json_diag_t femu_rtdb_json_key_diag(const femu_rtdb_json_key_at_t *keys, size_t count) {

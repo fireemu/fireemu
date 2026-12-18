@@ -1,4 +1,5 @@
 #include "femu_rtdb_path.h"
+#include "femu_rtdb_bytes.h"
 
 #include "femu_rtdb_key.h"
 #include "femu_rtdb_path_scan.h"
@@ -95,10 +96,7 @@ static size_t last_key_start(const femu_rtdb_path_t *path)
 #include <stdlib.h>
 #include <string.h>
 
-static bool bytes_equal(const uint8_t *a, size_t a_len, const char *lit) {
-  size_t n = strlen(lit);
-  return a_len == n && memcmp(a, lit, n) == 0;
-}
+#define bytes_equal(a, a_len, lit) femu_rtdb_bytes_is((a), (a_len), FEMU_RTDB_LIT(lit))
 
 bool femu_rtdb_path_contains(const femu_rtdb_path_t *ancestor, const femu_rtdb_path_t *path) {
   if (ancestor->len > path->len || memcmp(ancestor->text, path->text, ancestor->len) != 0) {

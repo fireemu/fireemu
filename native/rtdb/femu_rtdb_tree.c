@@ -1,4 +1,5 @@
 #include "femu_rtdb_tree.h"
+#include "femu_rtdb_bytes.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -696,10 +697,7 @@ static femu_rtdb_err_t st_remove(femu_cow_btree_t *store, const uint8_t *key, si
 #define SEG_AFTER 0x03U    /* above every segment tag: closes the range of the keys below a prefix */
 #define SEG_INT_HEAD 7U    /* tag, four bytes of value, two bytes of length */
 
-static bool bytes_equal(const uint8_t *a, size_t a_len, const char *lit) {
-  size_t n = strlen(lit);
-  return a_len == n && memcmp(a, lit, n) == 0;
-}
+#define bytes_equal(a, a_len, lit) femu_rtdb_bytes_is((a), (a_len), FEMU_RTDB_LIT(lit))
 
 size_t femu_rtdb_tree_encode_key(const uint8_t *key, size_t len, uint8_t *out) {
   int32_t value = 0;
@@ -1325,14 +1323,15 @@ femu_rtdb_err_t femu_rtdb_tree_shallow(const femu_rtdb_tree_t *tree, const femu_
 
 /* --- JSON in --- */
 
-static const femu_rtdb_json_t *find_member(const femu_rtdb_json_t *object, const char *name) {
+static const femu_rtdb_json_t *find_member(const femu_rtdb_json_t *object, const uint8_t *name, size_t name_len) {
   for (size_t i = 0U; i < object->count; i++) {
-    if (bytes_equal(object->members[i].key, object->members[i].key_len, name)) {
+    if (femu_rtdb_bytes_is(object->members[i].key, object->members[i].key_len, name, name_len)) {
       return object->members[i].value;
     }
   }
   return NULL;
 }
+#define find_member_lit(object, name) find_member((object), FEMU_RTDB_LIT(name))
 
 
 bool femu_rtdb_json_has_server_value(const femu_rtdb_json_t *json) {
@@ -1345,7 +1344,7 @@ bool femu_rtdb_json_has_server_value(const femu_rtdb_json_t *json) {
   for (;;) {
     const femu_rtdb_json_t *top = stack[depth];
     bool container = top->kind == FEMU_RTDB_JSON_OBJECT || top->kind == FEMU_RTDB_JSON_ARRAY;
-    if (next[depth] == 0U && is_object(top) && find_member(top, FEMU_RTDB_SERVER_VALUE_KEY) != NULL) {
+    if (next[depth] == 0U && is_object(top) && find_member_lit(top, FEMU_RTDB_SERVER_VALUE_KEY) != NULL) {
       return true;
     }
     if (!container || next[depth] >= top->count || depth >= FEMU_RTDB_JSON_MAX_NESTING) {
@@ -1370,7 +1369,7 @@ static femu_rtdb_err_t placeholder_of(const femu_rtdb_json_t *sv, femu_rtdb_sv_t
   spec.text = sv->text;
   spec.text_len = sv->text_len;
   if (is_object(sv)) {
-    const femu_rtdb_json_t *increment = find_member(sv, "increment");
+    const femu_rtdb_json_t *increment = find_member_lit(sv, "increment");
     spec.members = sv->count;
     spec.has_increment = increment != NULL;
     if (increment != NULL) {
@@ -1399,7 +1398,7 @@ static femu_rtdb_err_t check_server_values(const femu_rtdb_json_t *json, size_t 
   if (!is_object(json)) {
     return FEMU_RTDB_OK;
   }
-  const femu_rtdb_json_t *sv = find_member(json, FEMU_RTDB_SERVER_VALUE_KEY);
+  const femu_rtdb_json_t *sv = find_member_lit(json, FEMU_RTDB_SERVER_VALUE_KEY);
   if (sv != NULL) {
     femu_rtdb_sv_t parsed;
     for (size_t i = 0U; i < json->count; i++) {
@@ -1410,7 +1409,7 @@ static femu_rtdb_err_t check_server_values(const femu_rtdb_json_t *json, size_t 
     if (placeholder_of(sv, &parsed) != FEMU_RTDB_OK) {
       return FEMU_RTDB_ERR_INVALID_SERVER_VALUE;
     }
-    const femu_rtdb_json_t *priority = find_member(json, FEMU_RTDB_PRIORITY_KEY);
+    const femu_rtdb_json_t *priority = find_member_lit(json, FEMU_RTDB_PRIORITY_KEY);
     return priority != NULL ? check_server_values(priority, nesting + 1U) : FEMU_RTDB_OK;
   }
   for (size_t i = 0U; i < json->count; i++) {
@@ -1436,7 +1435,7 @@ static bool fits_path_limit(const femu_rtdb_json_t *json, size_t depth, size_t b
     }
     return true;
   }
-  if (!is_object(json) || find_member(json, FEMU_RTDB_SERVER_VALUE_KEY) != NULL) {
+  if (!is_object(json) || find_member_lit(json, FEMU_RTDB_SERVER_VALUE_KEY) != NULL) {
     return true;
   }
   for (size_t i = 0U; i < json->count; i++) {
@@ -1562,7 +1561,7 @@ static femu_rtdb_err_t priority_of(const build_t *b, const femu_rtdb_json_t *jso
     return FEMU_RTDB_OK;
   }
   if (resolving && is_object(json) && json->count == 1U) {
-    const femu_rtdb_json_t *sv = find_member(json, FEMU_RTDB_SERVER_VALUE_KEY);
+    const femu_rtdb_json_t *sv = find_member_lit(json, FEMU_RTDB_SERVER_VALUE_KEY);
     if (sv != NULL) {
       out->kind = FEMU_RTDB_PRIORITY_NUMBER;
       out->number = resolve_here(b, sv, true);
@@ -1652,9 +1651,9 @@ static femu_rtdb_err_t finish_children(build_t *b, size_t children, const femu_r
 /* `from_object` (node.rs:255) with the server values of `resolve` read in place. */
 static femu_rtdb_err_t build_object(build_t *b, const femu_rtdb_json_t *json, size_t depth, size_t bytes,
                                     bool *present) {
-  const femu_rtdb_json_t *sv = find_member(json, FEMU_RTDB_SERVER_VALUE_KEY);
-  const femu_rtdb_json_t *priority_json = find_member(json, FEMU_RTDB_PRIORITY_KEY);
-  const femu_rtdb_json_t *value = find_member(json, FEMU_RTDB_VALUE_KEY);
+  const femu_rtdb_json_t *sv = find_member_lit(json, FEMU_RTDB_SERVER_VALUE_KEY);
+  const femu_rtdb_json_t *priority_json = find_member_lit(json, FEMU_RTDB_PRIORITY_KEY);
+  const femu_rtdb_json_t *value = find_member_lit(json, FEMU_RTDB_VALUE_KEY);
   femu_rtdb_priority_t prio;
   if (sv != NULL && b->base == NULL) {
     return FEMU_RTDB_ERR_INVALID_SERVER_VALUE;
@@ -1672,7 +1671,7 @@ static femu_rtdb_err_t build_object(build_t *b, const femu_rtdb_json_t *json, si
     /* `.value` holds a leaf, with only `.priority` beside it. A placeholder there is a leaf unless it carries a
        priority of its own, which makes it an object once resolved. */
     const femu_rtdb_json_t *value_sv = is_object(value) && b->base != NULL
-                                         ? find_member(value, FEMU_RTDB_SERVER_VALUE_KEY) : NULL;
+                                         ? find_member_lit(value, FEMU_RTDB_SERVER_VALUE_KEY) : NULL;
     bool lone_placeholder = value_sv != NULL && value->count == 1U;
     if (json->count != (priority_json != NULL ? 2U : 1U) ||
         ((is_object(value) || value->kind == FEMU_RTDB_JSON_ARRAY) && !lone_placeholder)) {

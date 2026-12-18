@@ -5,6 +5,7 @@
  * take, a bound passed, an allocation that failed) makes the expression's value absent, and a rule is true only when
  * its value is the boolean `true`. */
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_rules_eval.h"
 
 /* The kernel is plain C for c2pulse; the rest only for the C compilers. */
@@ -1012,16 +1013,14 @@ static bool combine(eval_t *ev, femu_rtdb_rules_op_t op, const val_t *l, const v
 
 /* --- Members (eval.rs `member`) --- */
 
-static bool name_is(const uint8_t *name, size_t len, const char *literal) {
-  size_t n = strlen(literal);
-  return name != NULL && len == n && memcmp(name, literal, n) == 0;
-}
+#define name_is(name, len, literal) ((name) != NULL && femu_rtdb_bytes_is((name), (len), FEMU_RTDB_LIT(literal)))
 
 /* The method named `name`, FEMU_RTDB_RULES_M_NONE when none is. */
 static femu_rtdb_rules_method_t method_named(const uint8_t *name, size_t len) {
   if (name == NULL) return FEMU_RTDB_RULES_M_NONE;
   for (int m = FEMU_RTDB_RULES_M_VAL; m < (int)FEMU_RTDB_RULES_M_COUNT; m++) {
-    if (name_is(name, len, femu_rtdb_rules_method_name((femu_rtdb_rules_method_t)m))) {
+    const char *method = femu_rtdb_rules_method_name((femu_rtdb_rules_method_t)m);
+    if (femu_rtdb_bytes_is(name, len, (const uint8_t *)method, strlen(method))) {
       return (femu_rtdb_rules_method_t)m;
     }
   }

@@ -138,7 +138,9 @@ static bool word_exceeds_guard(bool singleton, size_t unit_count)
 static bool strings_adjacent_at_end(uint32_t a_at, uint32_t a_len, uint32_t b_at, uint32_t b_len, size_t pool_len)
   _ensures(return == ((_specint)a_at + a_len == b_at && (_specint)b_at + b_len == pool_len))
 {
-  return (uint64_t)a_at + a_len == b_at && (uint64_t)b_at + b_len == pool_len;
+  /* The end is tested by subtracting from pool_len after a guard, not by comparing a uint64_t sum with it: where
+   * size_t and uint64_t are one type (Linux), PAL reads that comparison in size_t and must prove the sum fits it. */
+  return (uint64_t)a_at + a_len == b_at && pool_len >= b_at && pool_len - b_at == b_len;
 }
 
 /* `uniq s i`: the first `i` values of `s` with each run of equal neighbours kept once, which for ascending values is

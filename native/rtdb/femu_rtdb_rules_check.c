@@ -8,6 +8,7 @@
  *
  * The check recurses once per level of the tree, which the parser bounds at FEMU_RTDB_RULES_MAX_EXPRESSION_DEPTH. */
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_rules.h"
 
 #include <stdio.h>
@@ -115,16 +116,17 @@ static bool refuse_at(checker_t *c, uint32_t at, const char *message) {
   return refuse_named(c, at, message, NULL, 0U, "");
 }
 
-static bool text_is(const checker_t *c, const femu_rtdb_rules_expr_t *node, const char *text) {
-  size_t len = strlen(text);
-  return node->text_len == len && memcmp(c->rule->pool + node->text_off, text, len) == 0;
-}
+#define text_is(c, node, text) \
+  femu_rtdb_bytes_is((c)->rule->pool + (node)->text_off, (node)->text_len, FEMU_RTDB_LIT(text))
 
 /* The method among `first..=last` that `node`'s text names, NONE when it names none. */
 static femu_rtdb_rules_method_t method_named(const checker_t *c, const femu_rtdb_rules_expr_t *node,
                                              femu_rtdb_rules_method_t first, femu_rtdb_rules_method_t last) {
   for (unsigned m = (unsigned)first; m <= (unsigned)last; m++) {
-    if (text_is(c, node, kMethodNames[m])) return (femu_rtdb_rules_method_t)m;
+    const char *name = kMethodNames[m];
+    if (femu_rtdb_bytes_is(c->rule->pool + node->text_off, node->text_len, (const uint8_t *)name, strlen(name))) {
+      return (femu_rtdb_rules_method_t)m;
+    }
   }
   return FEMU_RTDB_RULES_M_NONE;
 }

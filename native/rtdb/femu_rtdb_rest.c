@@ -8,6 +8,7 @@
  * strict profile refuses a credential that names no one instead of treating it as anonymous. A namespace is chosen by its validated name alone and every read and
  * write goes to that namespace's own tree. */
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_root.h"
 #include "femu_rtdb_rest.h"
 #include "femu_rtdb_rest_scan.h"
@@ -632,10 +633,7 @@ static bool request_header(const femu_rtdb_request_t *request, const char *lower
   return false;
 }
 
-static bool slice_is(femu_slice_t s, const char *text) {
-  size_t len = strlen(text);
-  return s.len == len && (len == 0U || memcmp(s.ptr, text, len) == 0);
-}
+#define slice_is(s, text) femu_rtdb_bytes_is((s).ptr, (s).len, FEMU_RTDB_LIT(text))
 
 static bool slice_contains(femu_slice_t s, const char *needle, bool fold_case) {
   return femu_rtdb_rest_contains(s.ptr, s.len, (const uint8_t *)needle, strlen(needle), fold_case);
@@ -1229,7 +1227,9 @@ static void handle_get(rest_call_t *call, bool has_query, const femu_rtdb_query_
   if (ok && (call->has_if_none_match || call->want_etag)) {
     ok = femu_rtdb_etag_at(tree, &call->path, current) == FEMU_RTDB_OK;
     etag = current;
-    if (ok && call->has_if_none_match && slice_is(call->condition_tag, current)) {
+    if (ok && call->has_if_none_match &&
+        femu_rtdb_bytes_is(call->condition_tag.ptr, call->condition_tag.len, (const uint8_t *)current,
+                           strlen(current))) {
       answer_not_modified(call, call->want_etag ? current : NULL);
       return;
     }
@@ -1325,7 +1325,8 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
       answer_out_of_memory(call->response);
       return;
     }
-    bool same = slice_is(call->condition_tag, current);
+    bool same =
+        femu_rtdb_bytes_is(call->condition_tag.ptr, call->condition_tag.len, (const uint8_t *)current, strlen(current));
     if (call->has_if_match ? !same : same) {
       /* A failed `if-match` answers the ETag; a failed `if-none-match` only when asked (X-Firebase-ETag). */
       if (!answer_precondition_failed(call, tree, call->has_if_match || call->want_etag)) answer_out_of_memory(call->response);
