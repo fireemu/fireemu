@@ -3,6 +3,7 @@
 import importlib
 from pathlib import Path
 import sys
+import subprocess
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -215,6 +216,105 @@ class Undelegated(unittest.TestCase):
         self.assertEqual(self.run_on("int other(int x) { if (x) {} if (x) {} if (x) {} if (x) {} return 0; }\n"
                                      "int glue(int x) { return other(x); }"), {})
 
+
+
+class Weak(unittest.TestCase):
+    """A registered kernel counts as proved only if its contract tells the caller something."""
+
+    def run_on(self, source, header=""):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "native").mkdir()
+            (Path(root) / "native/a.c").write_text(source)
+            (Path(root) / "native/a.h").write_text(header)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            saved, lint.ROOT = lint.ROOT, Path(root)
+            try:
+                return set(lint.weak({("native/a.c", "k")}))
+            finally:
+                lint.ROOT = saved
+
+    def test_memory_safety_only_or_trivial_is_weak(self):
+        for contract in ("_requires(a._length == n)", "_requires(a._length == n) _ensures(true)",
+                         "_ensures((1))", "_ensures(n == n)", "_ensures(return <= UINT32_MAX)",
+                         "_ensures(return < 16U) _ensures(return >= 0)", "_requires(false) _ensures(return == n)",
+                         "/* _ensures(return == n) */"):
+            with self.subTest(contract=contract):
+                self.assertEqual(self.run_on(f"uint32_t k(_array const uint8_t *a, size_t n) {contract} {{ return 0; }}"),
+                                 {("native/a.c", "k")})
+
+    def test_a_contract_about_the_result_is_not_weak(self):
+        for contract in ("_ensures(return == (n > 0U))", "_ensures(return <= n)",
+                         "_ensures(return < 16U) _ensures(*out == n)"):
+            with self.subTest(contract=contract):
+                self.assertEqual(self.run_on(f"uint32_t k(_array const uint8_t *a, size_t n) {contract} {{ return 0; }}"),
+                                 set())
+
+    def test_a_contract_on_the_header_declaration_counts(self):
+        source = '#include "a.h"\nuint32_t k(size_t n) { return n; }'
+        self.assertEqual(self.run_on(source, "uint32_t k(size_t n) _ensures(return == n);"), set())
+        self.assertEqual(self.run_on(source, "uint32_t k(size_t n) _ensures(true);"), {("native/a.c", "k")})
+        self.assertEqual(self.run_on(source.replace('#include "a.h"', ""), "uint32_t k(size_t n) _ensures(return == n);"),
+                         {("native/a.c", "k")})
+
+    def test_the_declaration_that_carries_the_contract_counts(self):
+        self.assertEqual(self.run_on("uint32_t k(size_t n) _ensures(return == n);\nuint32_t k(size_t n) { return n; }"),
+                         set())
+
+
+class Category(unittest.TestCase):
+    """An excuse's category must show in the excused function's code."""
+
+    def run_on(self, source, reason, path="native/a.c"):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "native").mkdir()
+            (Path(root) / path).write_text(source)
+            saved, lint.ROOT = lint.ROOT, Path(root)
+            try:
+                return lint.miscategorized({(path, "f"): reason})
+            finally:
+                lint.ROOT = saved
+
+    def test_alloc_must_allocate(self):
+        deciding = "int f(int x) { if (x > 3) return 1; return 0; }"
+        self.assertEqual(self.run_on(deciding, "alloc: grows a buffer")[0], {("native/a.c", "f"): "alloc"})
+        self.assertEqual(self.run_on("int f(int x) { char *p = malloc(x); if (!p) return 1; free(p); return 0; }",
+                                     "alloc: grows a buffer")[0], {})
+
+    def test_syscall_fnptr_variadic(self):
+        self.assertEqual(self.run_on("int f(int fd) { if (fd < 0) return -1; return close(fd); }", "syscall: closes")[0],
+                         {})
+        self.assertEqual(self.run_on("int f(int x) { return x ? 1 : 0; }", "syscall: closes")[0],
+                         {("native/a.c", "f"): "syscall"})
+        self.assertEqual(self.run_on("int f(const void *a, const void *b) { return a < b ? -1 : 1; }", "fnptr: qsort")[0],
+                         {})
+        self.assertEqual(self.run_on("int f(int a) { return a ? -1 : 1; }\nvoid g(void) { sort(f); }", "fnptr: callback")[0],
+                         {})
+        self.assertEqual(self.run_on("int f(int a) { return a ? -1 : 1; }", "fnptr: callback")[0],
+                         {("native/a.c", "f"): "fnptr"})
+        self.assertEqual(self.run_on("int f(int n, ...) { va_list ap; va_start(ap, n); if (n) {} va_end(ap); return 0; }",
+                                     "variadic: formats")[0], {})
+
+    def test_wrappers_and_calls_through_pointers_count(self):
+        both = lambda source, reason: self.run_on(source, reason)[0]
+        self.assertEqual(both("char *f(int n) { if (n) {} return femu_arena_alloc_aligned(n, 8); }", "alloc: copies"), {})
+        self.assertEqual(both("int f(const m_t *m, int x) { if (x) {} return m->handler(x); }", "fnptr: dispatch"), {})
+        self.assertEqual(both("int f(key_of_t key_of, int x) { if (x) {} return key_of(x); }", "fnptr: key"), {})
+        self.assertEqual(both("int f(int x) { if (x) {} return g(x); }", "fnptr: dispatch"), {("native/a.c", "f"): "fnptr"})
+
+    def test_a_diff_driver_is_a_test_hook(self):
+        deciding = "int f(int x) { if (x) return 1; return 0; }"
+        self.assertEqual(self.run_on(deciding, "test-hook: oracle driver")[0], {("native/a.c", "f"): "test-hook"})
+        self.assertEqual(self.run_on(deciding, "test-hook: oracle driver", "native/a_diff.c")[0], {})
+
+    def test_branch_free_glue_passes_and_pal_bug_is_not_checked(self):
+        self.assertEqual(self.run_on("int f(int x) { return g(x); }", "alloc: forwards")[0], {})
+        self.assertEqual(self.run_on("int f(int x) { if (x) return 1; return 0; }", "pal-bug: Error 19 at ...")[0], {})
+
+    def test_missing_category_is_reported(self):
+        self.assertEqual(self.run_on("int f(int x) { return x; }", "Opens sockets and more words here")[1],
+                         {("native/a.c", "f")})
 
 if __name__ == "__main__":
     unittest.main()
