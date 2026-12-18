@@ -27,6 +27,23 @@ if [ "$#" -eq 0 ]; then
   echo "usage: sh scripts/prove-kernel.sh [--translate-only] <label>..." >&2
   exit 2
 fi
+# 並行するレーンの証明でMacが過負荷にならないよう、機械全体で同時に走る証明の数を抑える（2026-12-18に、5つのレーンの
+# F*が16本重なって負荷平均が85になった）。空きが出るまで1秒ごとに待つ。ロックはlockfのプロセスが持つので、落ちても残らない。
+# 変換だけの実行は短いので数えない。lockfのない機械（Linux）では、枠は scripts/verify-pal-remote.sh が管理する。
+if [ -z "$mode" ] && [ -z "${FEMU_PROVE_SLOT_HELD:-}" ] && command -v lockf >/dev/null 2>&1; then
+  slots=/private/tmp/femu-prove-slots.$(id -u)
+  mkdir -p "$slots"
+  while :; do
+    n=0
+    while [ "$n" -lt "${FEMU_PROVE_SLOTS:-8}" ]; do
+      n=$((n + 1))
+      held=0
+      FEMU_PROVE_SLOT_HELD=$n lockf -s -k -t 0 "$slots/$n" sh scripts/prove-kernel.sh "$@" || held=$?
+      [ "$held" -eq 75 ] || exit "$held"
+    done
+    sleep 1
+  done
+fi
 mkdir -p build/prove-kernel build/pal-proof
 work=$(mktemp -d "$PWD/build/prove-kernel/run.XXXXXX")
 trap 'rm -rf "$work"' EXIT
