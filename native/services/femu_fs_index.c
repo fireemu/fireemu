@@ -2,6 +2,8 @@
  * reference's `index.rs` function by function; each function names its reference counterpart. */
 
 #include "femu_fs_index.h"
+#include "femu_fs_index_scalar.h"
+#include "femu_fs_segment.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +43,7 @@ static int fsi_path_cmp(const fsi_path_t *a, const fsi_path_t *b) {
     int c = femu_slice_cmp(a->segs[i], b->segs[i]);
     if (c != 0) return c;
   }
-  return a->nseg < b->nseg ? -1 : (a->nseg > b->nseg ? 1 : 0);
+  return femu_fs_count_order(a->nseg, b->nseg);
 }
 
 /* Reads a canonical field path (plain segments, or backticked with `\` escapes). */
@@ -118,7 +120,7 @@ static bool fsi_mode_ordered(femu_fs_index_mode_t m)
   return m == FEMU_FS_INDEX_ASCENDING || m == FEMU_FS_INDEX_DESCENDING; }
 
 static bool fsi_field_eq(const fsi_field_t *a, const fsi_field_t *b) {
-  return fsi_path_eq(a->path, b->path) && a->mode == b->mode && (a->mode != FEMU_FS_INDEX_VECTOR || a->dim == b->dim);
+  return fsi_path_eq(a->path, b->path) && femu_fs_index_mode_same((uint32_t)a->mode, a->dim, (uint32_t)b->mode, b->dim);
 }
 
 static bool fsi_index_eq(const fsi_index_t *a, const fsi_index_t *b) {
@@ -231,13 +233,9 @@ static fsi_modes_t fsi_single_field_modes(const fsi_set_t *set, femu_slice_t col
   return r;
 }
 
-static bool fsi_sf_mode_eq(const femu_fs_sf_mode_t *a, bool group, femu_fs_index_mode_t mode, uint32_t dim) {
-  return a->group == group && a->mode == mode && (mode != FEMU_FS_INDEX_VECTOR || a->dimension == dim);
-}
-
 static bool fsi_modes_have(fsi_modes_t m, bool group, femu_fs_index_mode_t mode, uint32_t dim) {
   for (size_t i = 0U; i < m.n; i++) {
-    if (fsi_sf_mode_eq(&m.m[i], group, mode, dim)) return true;
+    if (m.m[i].group == group && femu_fs_index_mode_same((uint32_t)m.m[i].mode, m.m[i].dimension, (uint32_t)mode, dim)) return true;
   }
   return false;
 }
@@ -390,11 +388,11 @@ static bool fsi_filter_eq(const fsi_filter_t *a, const fsi_filter_t *b) {
 
 /* `canonical_filter_cmp`. */
 static int fsi_filter_cmp(const fsi_filter_t *a, const fsi_filter_t *b) {
-  if (a->kind != b->kind) return a->kind < b->kind ? -1 : 1;
+  if (a->kind != b->kind) return femu_fs_count_order((size_t)a->kind, (size_t)b->kind);
   if (a->kind == FSI_FIELD || a->kind == FSI_UNARY) {
     int c = fsi_path_cmp(a->path, b->path);
     if (c != 0) return c;
-    if (a->op != b->op) return a->op < b->op ? -1 : 1;
+    if (a->op != b->op) return femu_fs_count_order((size_t)a->op, (size_t)b->op);
     return a->kind == FSI_FIELD ? femu_slice_cmp(a->vkey, b->vkey) : 0;
   }
   size_t n = a->n < b->n ? a->n : b->n;
@@ -402,7 +400,7 @@ static int fsi_filter_cmp(const fsi_filter_t *a, const fsi_filter_t *b) {
     int c = fsi_filter_cmp(a->kids[i], b->kids[i]);
     if (c != 0) return c;
   }
-  return a->n < b->n ? -1 : (a->n > b->n ? 1 : 0);
+  return femu_fs_count_order(a->n, b->n);
 }
 
 static int fsi_filter_qsort(const void *x, const void *y) {
@@ -2363,7 +2361,7 @@ static void fsi_implied_field(const femu_fs_index_def_t *d, size_t at, femu_fs_i
     *dim = 0U;
     return;
   }
-  size_t src = (at != SIZE_MAX && i > at) ? i - 1U : i;
+  size_t src = femu_fs_implied_source(i, at != SIZE_MAX, at);
   *path = d->fields[src].path;
   *m = d->fields[src].mode;
   *dim = d->fields[src].dimension;
@@ -2384,7 +2382,7 @@ bool femu_fs_index_same_with_implied_name(const femu_fs_index_def_t *a, const fe
     uint32_t da, db;
     fsi_implied_field(a, at_a, ma, i, &pa, &fa, &da);
     fsi_implied_field(b, at_b, mb, i, &pb, &fb, &db);
-    if (strcmp(pa, pb) != 0 || fa != fb || (fa == FEMU_FS_INDEX_VECTOR && da != db)) return false;
+    if (strcmp(pa, pb) != 0 || !femu_fs_index_mode_same((uint32_t)fa, da, (uint32_t)fb, db)) return false;
   }
   return true;
 }
@@ -2509,16 +2507,8 @@ static uint64_t fsu_indexed(const femu_value_t *v) {
 static uint64_t fsu_canonical_bytes(const femu_slice_t *segs, size_t n) {
   uint64_t total = n;
   for (size_t s = 0U; s < n; s++) {
-    femu_slice_t seg = segs[s];
-    bool simple = seg.len > 0U;
-    uint64_t escapes = 0U;
-    for (size_t i = 0U; i < seg.len; i++) {
-      uint8_t ch = seg.ptr[i];
-      bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
-      if (!alpha && !(i > 0U && ch >= '0' && ch <= '9')) simple = false;
-      if (ch == '`' || ch == '\\') escapes++;
-    }
-    total += (uint64_t)seg.len + (simple ? 0U : 2U + escapes);
+    bool simple = femu_fs_segment_simple(segs[s].ptr, segs[s].len);
+    total += (uint64_t)segs[s].len + (simple ? 0U : 2U + (uint64_t)femu_fs_segment_escapes(segs[s].ptr, segs[s].len));
   }
   return total;
 }

@@ -16,6 +16,7 @@
 
 #include "femu_appcheck.h"
 #include "femu_fs_webchannel.h"
+#include "femu_text_slice.h"
 #include "femu_server.h"
 #include "femu_fs_webchannel_write.h"
 #include "femu_http_drain_policy.h"
@@ -43,23 +44,18 @@ static uint64_t monotonic_ms(void) {
   return (uint64_t)ts.tv_sec * 1000U + (uint64_t)ts.tv_nsec / 1000000U;
 }
 
-static bool hdr_is(femu_slice_t name, const char *lower) {
-  size_t n = strlen(lower);
-  return name.len == n && strncasecmp((const char *)name.ptr, lower, n) == 0;
-}
-
 /* The one `Origin` of a request the gate let through (a loopback origin), or empty. */
 static femu_slice_t request_origin(const femu_http1_req_t *req) {
   femu_slice_t origin = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < req->header_count; i++) {
-    if (hdr_is(req->headers[i].name, "origin")) origin = req->headers[i].value;
+    if (ascii_ieq_cstr(req->headers[i].name, "origin")) origin = req->headers[i].value;
   }
   return origin;
 }
 
 static femu_slice_t request_header(const femu_http1_req_t *req, const char *lower) {
   for (size_t i = 0U; i < req->header_count; i++) {
-    if (hdr_is(req->headers[i].name, lower)) return req->headers[i].value;
+    if (ascii_ieq_cstr(req->headers[i].name, lower)) return req->headers[i].value;
   }
   return femu_slice_from_bytes(NULL, 0U);
 }
@@ -223,13 +219,6 @@ typedef struct {
   char epoch[33];
 } wc_listen_t;
 
-static femu_slice_t wc_header_trim(femu_slice_t text) {
-  size_t lo = 0U, hi = text.len;
-  while (lo < hi && (text.ptr[lo] == ' ' || (text.ptr[lo] >= '\t' && text.ptr[lo] <= '\r'))) lo++;
-  while (hi > lo && (text.ptr[hi - 1U] == ' ' || (text.ptr[hi - 1U] >= '\t' && text.ptr[hi - 1U] <= '\r'))) hi--;
-  return femu_slice_from_bytes(text.ptr + lo, hi - lo);
-}
-
 static void wc_appcheck_block(femu_slice_t block, femu_slice_t values[2], size_t *count) {
   for (size_t start = 0U; start < block.len && *count < 2U;) {
     size_t end = start;
@@ -237,9 +226,9 @@ static void wc_appcheck_block(femu_slice_t block, femu_slice_t values[2], size_t
     size_t colon = start;
     while (colon < end && block.ptr[colon] != ':') colon++;
     if (colon < end) {
-      femu_slice_t name = wc_header_trim(femu_slice_from_bytes(block.ptr + start, colon - start));
-      if (hdr_is(name, "x-firebase-appcheck"))
-        values[(*count)++] = wc_header_trim(femu_slice_from_bytes(block.ptr + colon + 1U, end - colon - 1U));
+      femu_slice_t name = femu_text_trim(femu_slice_from_bytes(block.ptr + start, colon - start));
+      if (ascii_ieq_cstr(name, "x-firebase-appcheck"))
+        values[(*count)++] = femu_text_trim(femu_slice_from_bytes(block.ptr + colon + 1U, end - colon - 1U));
     }
     start = end < block.len ? end + 2U : block.len;
   }
@@ -254,7 +243,7 @@ static bool wc_appcheck_values(const femu_wc_request_t *req, femu_arena_t *arena
   if (present) wc_appcheck_block(block, values, count);
   if (req->http) {
     for (size_t i = 0U; i < req->http->header_count && *count < 2U; i++) {
-      if (hdr_is(req->http->headers[i].name, "x-firebase-appcheck"))
+      if (ascii_ieq_cstr(req->http->headers[i].name, "x-firebase-appcheck"))
         values[(*count)++] = req->http->headers[i].value;
     }
   }

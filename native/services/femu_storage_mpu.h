@@ -64,7 +64,7 @@ static bool mpu_active(const femu_storage_upload_t *u, femu_slice_t bucket) {
          femu_slice_eq(femu_slice_from_bytes((const uint8_t *)u->bucket, u->bucket_len), bucket);
 }
 
-static bool mpu_text(femu_slice_t v) { return femu_utf8_validate(v.ptr, v.len) && valid_json_meta_value(v); }
+static bool mpu_text(femu_slice_t v) { return femu_utf8_validate(v.ptr, v.len) && !femu_utf8_has_control_char(v); }
 
 static const char *mpu_storage_class(se_ctx_t *c) {
   static const char *const classes[] = {"STANDARD", "NEARLINE", "COLDLINE", "ARCHIVE", "MULTI_REGIONAL", "REGIONAL"};

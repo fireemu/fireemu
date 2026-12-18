@@ -353,10 +353,6 @@ static bool form_as_u64(const femu_json_val_t *v, uint64_t *out) {
   return false;
 }
 
-static bool form_slice_eq(femu_slice_t a, femu_slice_t b) {
-  return a.len == b.len && (a.len == 0U || memcmp(a.ptr, b.ptr, a.len) == 0);
-}
-
 femu_st_policy_t femu_storage_check_post_policy(const femu_slice_t *names, const femu_slice_t *values, size_t count,
                                                 femu_slice_t bucket, uint64_t file_len, int64_t now_unix,
                                                 femu_arena_t *arena, femu_slice_t *detail) {
@@ -417,7 +413,7 @@ femu_st_policy_t femu_storage_check_post_policy(const femu_slice_t *names, const
           *detail = femu_slice_from_bytes(t, (size_t)n);
           return FEMU_ST_POLICY_MALFORMED;
         }
-        if (!form_slice_eq(form_value_of(&f, name), expected->u.str_val)) {
+        if (!femu_slice_eq(form_value_of(&f, name), expected->u.str_val)) {
           return form_condition_fault(FEMU_ST_POLICY_CONDITION, "", cond, arena, detail);
         }
       }
@@ -427,7 +423,7 @@ femu_st_policy_t femu_storage_check_post_policy(const femu_slice_t *names, const
       const femu_json_val_t *a = cond->u.array_val.items;
       bool strings = a[0].kind == FEMU_JSON_STRING && a[1].kind == FEMU_JSON_STRING && a[2].kind == FEMU_JSON_STRING;
       if (strings && form_ieq(a[0].u.str_val, femu_slice_from_cstr("eq"))) {
-        if (!form_slice_eq(form_value_of(&f, a[1].u.str_val), a[2].u.str_val)) {
+        if (!femu_slice_eq(form_value_of(&f, a[1].u.str_val), a[2].u.str_val)) {
           return form_condition_fault(FEMU_ST_POLICY_CONDITION, "", cond, arena, detail);
         }
         continue;

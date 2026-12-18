@@ -15620,7 +15620,7 @@ bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_
 
 /* Whether a database exists without a request having created it (reference `local.rs`
  * `database_exists_unprompted`): `(default)`, or one declared. */
-static bool fs_database_exists_unprompted(const femu_services_t *svc, femu_slice_t db) {
+bool fs_database_exists_unprompted(const femu_services_t *svc, femu_slice_t db) {
   if (femu_slice_eq(db, femu_slice_from_cstr("(default)"))) return true;
   for (size_t i = 0U; i < svc->fs_declared_db_count; i++) {
     if (femu_slice_eq(femu_slice_from_bytes((const uint8_t *)svc->fs_declared_db[i], svc->fs_declared_db_len[i]), db)) {

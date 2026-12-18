@@ -1,6 +1,7 @@
 #include "femu_storage_bucket_name.h"
 #include "femu_storage_cors_text.h"
 #include "femu_svc_ascii.h"
+#include "femu_text_slice.h"
 #include "femu_storage_config.h"
 
 #include <errno.h>
@@ -311,12 +312,6 @@ static bool sc_is_space(uint8_t b)
   _ensures(return == (b == 32 || (b >= 9 && b <= 13)))
 { return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0BU || b == 0x0CU; }
 
-static femu_slice_t sc_trim(femu_slice_t s) {
-  while (s.len > 0U && sc_is_space(s.ptr[0])) s = femu_slice_from_bytes(s.ptr + 1U, s.len - 1U);
-  while (s.len > 0U && sc_is_space(s.ptr[s.len - 1U])) s.len--;
-  return s;
-}
-
 bool femu_storage_cors_actual(const femu_storage_bucket_cors_t *cors,
                               femu_slice_t origin,
                               femu_slice_t method,
@@ -356,7 +351,7 @@ bool femu_storage_cors_preflight(const femu_storage_bucket_cors_t *cors,
     size_t st = 0U;
     for (size_t i = 0U; i <= request_headers.len; i++) {
       if (i < request_headers.len && request_headers.ptr[i] != ',') continue;
-      femu_slice_t part = sc_trim(femu_slice_from_bytes(request_headers.ptr + st, i - st));
+      femu_slice_t part = femu_text_trim(femu_slice_from_bytes(request_headers.ptr + st, i - st));
       st = i + 1U;
       if (part.len == 0U) continue;
       if (wanted_count == SC_MAX_WANTED) {
@@ -506,7 +501,7 @@ static sc_key_result_t sc_pem(femu_slice_t text, femu_arena_t *arena, femu_stora
     sc_key_result_t (*read)(sc_der_t, femu_storage_signer_key_t *);
   } k_forms[] = {{"PUBLIC KEY", sc_spki}, {"RSA PUBLIC KEY", sc_rsa_public}, {"PRIVATE KEY", sc_pkcs8},
                  {"RSA PRIVATE KEY", sc_rsa_private}};
-  text = sc_trim(text);
+  text = femu_text_trim(text);
   for (size_t f = 0U; f < sizeof(k_forms) / sizeof(k_forms[0]); f++) {
     char begin[48], end[48];
     (void)snprintf(begin, sizeof(begin), "-----BEGIN %s-----", k_forms[f].label);
@@ -652,7 +647,7 @@ bool femu_storage_settings_add_key(femu_storage_settings_t *s, femu_slice_t cont
   }
   femu_storage_signer_key_t key;
   memset(&key, 0, sizeof(key));
-  femu_slice_t trimmed = sc_trim(contents);
+  femu_slice_t trimmed = femu_text_trim(contents);
   bool ok;
   if (trimmed.len > 0U && trimmed.ptr[0] == '{') {
     ok = sc_json_key(trimmed, &scratch, &key, err, err_cap);

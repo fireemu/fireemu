@@ -14,13 +14,6 @@ static uint32_t code_index(uint32_t code)
   return code < 17U ? code : 2U;
 }
 
-/* `char::is_ascii_whitespace` with the vertical tab: what `trim` drops. */
-static bool is_trim_space(uint8_t c)
-  _ensures(return == (c == 32 || (c >= 9 && c <= 13)))
-{
-  return c == 32U || (c >= 9U && c <= 13U);
-}
-
 /* The UTF-16 code units of UTF-8 `text` (femu_fs_utf16_units). */
 uint64_t femu_wc_utf16_units(_array const uint8_t *text, size_t len)
   _requires(len <= text._length && (_specint)len <= 4611686018427387903)
@@ -42,6 +35,7 @@ size_t femu_wc_decimal_digits(uint64_t value)
 #ifndef C2PULSE
 
 #include "femu_fs_webchannel.h"
+#include "femu_text_slice.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -931,13 +925,6 @@ static bool request_sid(const femu_wc_request_t *req, femu_arena_t *arena, femu_
 
 /* Rust's `str::trim` on ASCII: space, tab, LF, VT, FF, CR. */
 
-static femu_slice_t trim(femu_slice_t s) {
-  size_t a = 0U, b = s.len;
-  while (a < b && is_trim_space(s.ptr[a])) a++;
-  while (b > a && is_trim_space(s.ptr[b - 1U])) b--;
-  return femu_slice_from_bytes(s.ptr + a, b - a);
-}
-
 /* 1560 `parse_header_block`: lines split at `\r\n`, each cut at its first `:`, name and value trimmed; the value of
  * the last `authorization` line (the name compared without case), as 1581 `init_header` reads it. */
 static bool header_block_authorization(femu_slice_t block, femu_slice_t *out) {
@@ -949,9 +936,9 @@ static bool header_block_authorization(femu_slice_t block, femu_slice_t *out) {
     size_t colon = start;
     while (colon < end && block.ptr[colon] != ':') colon++;
     if (colon < end) {
-      femu_slice_t name = trim(femu_slice_from_bytes(block.ptr + start, colon - start));
+      femu_slice_t name = femu_text_trim(femu_slice_from_bytes(block.ptr + start, colon - start));
       if (name.len == 13U && strncasecmp((const char *)name.ptr, "authorization", 13U) == 0) {
-        *out = trim(femu_slice_from_bytes(block.ptr + colon + 1U, end - colon - 1U));
+        *out = femu_text_trim(femu_slice_from_bytes(block.ptr + colon + 1U, end - colon - 1U));
         found = true;
       }
     }

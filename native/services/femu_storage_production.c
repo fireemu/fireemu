@@ -4,6 +4,7 @@
 
 #include "femu_svc_decimal.h"
 #include "femu_storage_production.h"
+#include "femu_text_slice.h"
 #include "femu_storage_base64.h"
 #include "femu_storage_varint.h"
 
@@ -90,7 +91,7 @@ static size_t st_rank(const st_order_t *order, femu_slice_t key) {
   return order->count;
 }
 
-static bool st_str_member(const femu_json_val_t *obj, const char *key, femu_slice_t *out) {
+bool st_str_member(const femu_json_val_t *obj, const char *key, femu_slice_t *out) {
   const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(key));
   if (v == NULL || v->kind != FEMU_JSON_STRING) return false;
   *out = v->u.str_val;
@@ -230,23 +231,11 @@ bool femu_storage_layout_json(femu_st_wire_t wire, femu_slice_t body, femu_arena
 
 /* --- `production_framing` --- */
 
-static bool st_ieq(femu_slice_t s, const char *lit) {
-  size_t n = strlen(lit);
-  if (s.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t a = s.ptr[i], b = (uint8_t)lit[i];
-    if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32U);
-    if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + 32U);
-    if (a != b) return false;
-  }
-  return true;
-}
-
 static bool st_istarts(const char *s, const char *prefix) {
   if (s == NULL) return false;
   size_t n = strlen(prefix);
   if (strlen(s) < n) return false;
-  return st_ieq(femu_slice_from_bytes((const uint8_t *)s, n), prefix);
+  return ascii_ieq_cstr(femu_slice_from_bytes((const uint8_t *)s, n), prefix);
 }
 
 /* `google_error_layout`: `{"error":{"code","message","errors":[{"message","domain","reason"}]}}` in the Google-fronted
@@ -316,7 +305,7 @@ typedef struct {
 
 static st_plan_t st_plan(const femu_st_shape_t *shape, uint16_t status, bool is_json, bool is_text) {
   st_plan_t p = {ST_CACHE_NONE, false, false, false, false};
-  bool get = st_ieq(shape->method, "GET");
+  bool get = ascii_ieq_cstr(shape->method, "GET");
   switch (shape->wire) {
     case FEMU_ST_WIRE_XML:
       p.cache = ST_CACHE_PRIVATE;
@@ -343,7 +332,7 @@ static st_plan_t st_plan(const femu_st_shape_t *shape, uint16_t status, bool is_
         return p;
       }
       if (is_text || !(is_json || status == 204U)) return p;
-      p.cache = (get || st_ieq(shape->method, "DELETE")) ? ST_CACHE_PRIVATE : ST_CACHE_NONE;
+      p.cache = (get || ascii_ieq_cstr(shape->method, "DELETE")) ? ST_CACHE_PRIVATE : ST_CACHE_NONE;
       p.firebase_cors = true;
       p.nosniff = status != 204U;
       return p;
@@ -357,11 +346,11 @@ static bool st_is_replaced(femu_slice_t name, bool is_media) {
   static const char *const k_always[] = {"cache-control", "expires", "pragma", "vary", "x-content-type-options",
                                          "x-gupload-uploadid"};
   for (size_t i = 0U; i < sizeof(k_always) / sizeof(k_always[0]); i++) {
-    if (st_ieq(name, k_always[i])) return true;
+    if (ascii_ieq_cstr(name, k_always[i])) return true;
   }
-  if (name.len >= 15U && st_ieq(femu_slice_from_bytes(name.ptr, 15U), "access-control-")) return true;
-  if (!is_media && (st_ieq(name, "content-disposition") || st_ieq(name, "content-encoding") ||
-                    st_ieq(name, "content-language"))) {
+  if (name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-")) return true;
+  if (!is_media && (ascii_ieq_cstr(name, "content-disposition") || ascii_ieq_cstr(name, "content-encoding") ||
+                    ascii_ieq_cstr(name, "content-language"))) {
     return true;
   }
   return false;
@@ -378,7 +367,7 @@ static void st_remove_where(femu_st_answer_t *a, bool is_media, bool access_cont
   size_t kept = 0U;
   for (size_t i = 0U; i < *a->hdr_cnt; i++) {
     femu_slice_t name = a->hdrs[i].name;
-    bool drop = access_control_only ? (name.len >= 15U && st_ieq(femu_slice_from_bytes(name.ptr, 15U), "access-control-"))
+    bool drop = access_control_only ? (name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-"))
                                     : st_is_replaced(name, is_media);
     if (!drop) a->hdrs[kept++] = a->hdrs[i];
   }
@@ -392,7 +381,7 @@ static void st_reflect_origin(const femu_st_shape_t *shape, femu_st_answer_t *a)
   st_add(a, "access-control-allow-origin", shape->origin);
   st_add(a, "access-control-expose-headers", femu_slice_from_cstr(FEMU_STORAGE_EXPOSED_HEADERS));
   for (size_t i = 0U; i < *a->hdr_cnt; i++) {
-    if (st_ieq(a->hdrs[i].name, "vary")) return;
+    if (ascii_ieq_cstr(a->hdrs[i].name, "vary")) return;
   }
   st_add(a, "vary", femu_slice_from_cstr("Origin"));
 }

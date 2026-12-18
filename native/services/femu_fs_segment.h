@@ -64,6 +64,27 @@ _include_pulse(FemuFsQuote,
 #define FEMU_FS_QUOTE_ESC(s, i) ((_specint)_inline_pulse(FemuFsQuote.escapes (reveal val_##s) $((_specint)(i))))
 #define FEMU_FS_QUOTE_AT(s, i, k) ((_specint)_inline_pulse(FemuFsQuote.at (reveal val_##s) $((_specint)(i)) $((_specint)(k))))
 
+/* The backslashes and backquotes among the `len` bytes of a segment: each takes one more byte when it is quoted. */
+static inline size_t femu_fs_segment_escapes(_array const uint8_t *seg, size_t len)
+  _requires(len <= seg._length)
+  _ensures((_specint)return == FEMU_FS_QUOTE_ESC(seg, len) && return <= len)
+{
+  size_t count = 0U;
+  size_t i = 0U;
+  _ghost_stmt(FemuFsQuote.prefix_length (reveal val_seg) 0);
+  while (i < len)
+    _invariant(i <= len && len <= seg._length && count <= i)
+    _invariant((_specint)count == FEMU_FS_QUOTE_ESC(seg, i))
+    _decreases(len - i)
+  {
+    _ghost_stmt(FemuFsQuote.step (reveal val_seg) (SizeT.v $(i)));
+    size_t more = femu_fs_segment_escape(seg[i]) ? 1U : 0U;
+    count = count + more;
+    i++;
+  }
+  return count;
+}
+
 /* `seg` in backquotes, a backslash before each backslash or backquote: `1 + len + escapes` bytes of the prefix, then
  * the closing backquote. A quoted segment needs at most two bytes per input byte plus two delimiters. */
 static inline size_t femu_fs_quote_segment(_array uint8_t *out, _array const uint8_t *seg, size_t len)
