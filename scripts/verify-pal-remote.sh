@@ -16,8 +16,8 @@ case "$name" in *[!A-Za-z0-9._-]*) echo "verify-pal-remote: bad lane name" >&2; 
 if [ "$(cat /private/tmp/femu-ubuntu-ok 2>/dev/null)" != "$(date -Idate)" ]; then
   echo "verify-pal-remote: Ubuntu機の使用連絡が今日の分として記録されていない。Macで流すこと" >&2; exit 2
 fi
-hour=$(expr "$(date +%H)" + 0)
-minute=$(expr "$(date +%M)" + 0)
+hour=$(date +%H | sed "s/^0//")  # "08" is not octal; expr would exit 1 on 0 under set -e
+minute=$(date +%M | sed "s/^0//")
 if [ "$hour" -ge 20 ]; then
   echo "verify-pal-remote: 20時を過ぎたのでUbuntu機は使わない" >&2; exit 2
 fi
@@ -51,8 +51,8 @@ while [ -z "$slot" ]; do
   fi
 done
 trap 'ssh -o BatchMode=yes "$host" "rm -rf $slot"' EXIT INT TERM
-hour=$(expr "$(date +%H)" + 0)
-minute=$(expr "$(date +%M)" + 0)
+hour=$(date +%H | sed "s/^0//")  # "08" is not octal; expr would exit 1 on 0 under set -e
+minute=$(date +%M | sed "s/^0//")
 if [ "$hour" -ge 20 ]; then
   echo "verify-pal-remote: 枠を待つ間に20時を過ぎた" >&2; exit 2
 fi
