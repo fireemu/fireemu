@@ -12,6 +12,7 @@
 
 #include "femu_cow_btree.h"
 #include "femu_slice.h"
+#include "femu_storage_quota_scan.h"
 
 /* The message and the JSON API reason of the refusal (`StorageError::StoredBytesLimit`, adapter `core_err`). */
 #define FEMU_STORAGE_QUOTA_MESSAGE "storage.maxStoredBytes limit exceeded"
@@ -20,7 +21,7 @@
 /* Whether a write of `size` bytes that frees `freed` (the object it replaces, when that one is not kept as a
  * noncurrent generation) may go ahead in a store holding `stored` bytes under `limit` (`0`: no bound). A write that
  * does not grow the total always may, even while the store is over the bound (after a restore or a lowered bound). */
-bool femu_storage_quota_admits(uint64_t limit, uint64_t stored, uint64_t freed, uint64_t size);
+/* femu_storage_quota_admits is in femu_storage_quota_scan.h, with its contract. */
 
 /* The `size` a stored object record names (its first `"size":"<digits>"` member; every member before it is a
  * string), `0` when it names none. */

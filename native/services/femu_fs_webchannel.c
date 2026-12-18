@@ -3,7 +3,21 @@
 
 #include "femu_fs_webchannel_policy.h"
 
-/* Only the backchannel delivery policy is registered for PAL translation. */
+/* The status-code table's index of `code` (an unknown code reads as UNKNOWN, 2). */
+static uint32_t code_index(uint32_t code)
+  _ensures(return == (code < 17 ? code : 2))
+{
+  return code < 17U ? code : 2U;
+}
+
+/* `char::is_ascii_whitespace` with the vertical tab: what `trim` drops. */
+static bool is_trim_space(uint8_t c)
+  _ensures(return == (c == 32 || (c >= 9 && c <= 13)))
+{
+  return c == 32U || (c >= 9U && c <= 13U);
+}
+
+/* Only these, and the backchannel delivery policy, are registered for PAL translation. */
 #ifndef C2PULSE
 
 #include "femu_fs_webchannel.h"
@@ -253,7 +267,6 @@ static const struct {
     {401U, "Unauthorized", "UNAUTHENTICATED"},
 };
 
-static uint32_t code_index(uint32_t code) { return code < 17U ? code : 2U; }
 
 /* `json` escaping of a message: quote, backslash and control characters. */
 static bool append_json_string(char *buf, size_t cap, size_t *at, const char *s) {
@@ -913,7 +926,6 @@ static bool request_sid(const femu_wc_request_t *req, femu_arena_t *arena, femu_
 }
 
 /* Rust's `str::trim` on ASCII: space, tab, LF, VT, FF, CR. */
-static bool is_trim_space(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 
 static femu_slice_t trim(femu_slice_t s) {
   size_t a = 0U, b = s.len;

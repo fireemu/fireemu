@@ -20,7 +20,10 @@ static int64_t sx_realtime_nanos(void) {
 
 int64_t (*femu_storage_wall_nanos)(void) = sx_realtime_nanos;
 
-static int sx_nibble(uint8_t c) {
+static int sx_nibble(uint8_t c)
+  _ensures(return == (c >= 48 && c <= 57 ? (_specint)c - 48 : c >= 65 && c <= 70 ? (_specint)c - 55 :
+                      c >= 97 && c <= 102 ? (_specint)c - 87 : -1))
+{
   if (c >= '0' && c <= '9') return (int)(c - '0');
   if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
   if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
@@ -169,7 +172,10 @@ bool femu_storage_parse_v4_date(femu_slice_t text, int64_t *out_unix) {
   return true;
 }
 
-static int64_t sx_sat_add(int64_t a, int64_t b) {
+static int64_t sx_sat_add(int64_t a, int64_t b)
+  _ensures((_specint)return == ((_specint)a + (_specint)b > 9223372036854775807 ? 9223372036854775807 :
+                                (_specint)a + (_specint)b < -9223372036854775808 ? -9223372036854775808 : (_specint)a + (_specint)b))
+{
   if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
   if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
   return a + b;
@@ -343,7 +349,10 @@ static void sx_put(sx_buf_t *b, const void *src, size_t n) {
 static void sx_puts(sx_buf_t *b, const char *s) { sx_put(b, s, strlen(s)); }
 static void sx_put_slice(sx_buf_t *b, femu_slice_t s) { sx_put(b, s.ptr, s.len); }
 
-static bool sx_unreserved(uint8_t c) {
+static bool sx_unreserved(uint8_t c)
+  _ensures(return == ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 ||
+                      c == 46 || c == 126))
+{
   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
          c == '.' || c == '~';
 }
@@ -406,7 +415,9 @@ static int sx_cmp(femu_slice_t a, femu_slice_t b) {
   return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
 }
 
-static bool sx_is_space(uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0BU || c == 0x0CU; }
+static bool sx_is_space(uint8_t c)
+  _ensures(return == (c == 32 || (c >= 9 && c <= 13)))
+{ return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0BU || c == 0x0CU; }
 
 /* `collapse_whitespace`: the words of `value` joined by one space. */
 static void sx_collapsed(sx_buf_t *b, femu_slice_t value) {

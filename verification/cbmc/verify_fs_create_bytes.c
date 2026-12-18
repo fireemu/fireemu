@@ -29,5 +29,5 @@ void proof_fs_create_bytes(void) {
   }
   size_t remainder = sextets % 4U;
   valid &= remainder != 1U && (equals == 0U || (remainder >= 2U && equals == 4U - remainder));
-  assert(femu_fs_create_bytes_valid(femu_slice_from_bytes(text, len)) == valid);
+  assert(femu_fs_create_bytes_text(text, len) == valid);
 }

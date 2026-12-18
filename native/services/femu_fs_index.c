@@ -99,7 +99,23 @@ typedef struct {
   fsi_field_t *f;
 } fsi_index_t;
 
-static bool fsi_mode_ordered(femu_fs_index_mode_t m) { return m == FEMU_FS_INDEX_ASCENDING || m == FEMU_FS_INDEX_DESCENDING; }
+#ifndef C2PULSE
+/* The numbers the contracts below use. */
+_Static_assert(FEMU_FS_INDEX_ASCENDING == 1 && FEMU_FS_INDEX_DESCENDING == 2, "index modes");
+_Static_assert(FEMU_FS_INDEX_POLICY_PRODUCTION == 0 && FEMU_FS_INDEX_POLICY_EMULATOR == 2, "index policies");
+_Static_assert(FEMU_QOP_LESS_THAN == 1 && FEMU_QOP_LESS_THAN_OR_EQUAL == 2 && FEMU_QOP_GREATER_THAN == 3 &&
+                   FEMU_QOP_GREATER_THAN_OR_EQUAL == 4 && FEMU_QOP_EQUAL == 5 && FEMU_QOP_NOT_EQUAL == 6 &&
+                   FEMU_QOP_ARRAY_CONTAINS == 7 && FEMU_QOP_IN == 8 && FEMU_QOP_ARRAY_CONTAINS_ANY == 9 &&
+                   FEMU_QOP_NOT_IN == 10,
+               "field operators");
+_Static_assert(FEMU_UOP_IS_NAN == 2 && FEMU_UOP_IS_NULL == 3 && FEMU_UOP_IS_NOT_NAN == 4 && FEMU_UOP_IS_NOT_NULL == 5,
+               "unary operators");
+#endif
+
+static bool fsi_mode_ordered(femu_fs_index_mode_t m)
+  _ensures(return == (m == 1 || m == 2))
+{
+  return m == FEMU_FS_INDEX_ASCENDING || m == FEMU_FS_INDEX_DESCENDING; }
 
 static bool fsi_field_eq(const fsi_field_t *a, const fsi_field_t *b) {
   return fsi_path_eq(a->path, b->path) && a->mode == b->mode && (a->mode != FEMU_FS_INDEX_VECTOR || a->dim == b->dim);
@@ -283,7 +299,10 @@ typedef struct {
   uint32_t dim;
 } fsi_query_t;
 
-static int fsi_map_op(femu_query_fop_t op) {
+static int fsi_map_op(femu_query_fop_t op)
+  _ensures(return == (op == 5 ? 0 : op == 6 ? 1 : op == 1 ? 2 : op == 2 ? 3 : op == 3 ? 4 : op == 4 ? 5 : op == 7 ? 6 :
+                      op == 8 ? 7 : op == 9 ? 8 : op == 10 ? 9 : -1))
+{
   switch (op) {
     case FEMU_QOP_EQUAL: return OP_EQ;
     case FEMU_QOP_NOT_EQUAL: return OP_NE;
@@ -299,7 +318,9 @@ static int fsi_map_op(femu_query_fop_t op) {
   }
 }
 
-static int fsi_map_uop(femu_query_uop_t op) {
+static int fsi_map_uop(femu_query_uop_t op)
+  _ensures(return == (op == 3 ? 0 : op == 2 ? 1 : op == 5 ? 2 : op == 4 ? 3 : -1))
+{
   switch (op) {
     case FEMU_UOP_IS_NULL: return UOP_NULL;
     case FEMU_UOP_IS_NAN: return UOP_NAN;
@@ -309,7 +330,9 @@ static int fsi_map_uop(femu_query_uop_t op) {
   }
 }
 
-static bool fsi_op_is_inequality(int op) {
+static bool fsi_op_is_inequality(int op)
+  _ensures(return == (op == 1 || op == 2 || op == 3 || op == 4 || op == 5 || op == 9))
+{
   return op == OP_NE || op == OP_LT || op == OP_LTE || op == OP_GT || op == OP_GTE || op == OP_NIN;
 }
 
@@ -786,7 +809,10 @@ static bool fsi_requirement_for_aggregation(fsi_ctx_t *c, const fsi_conj_t *d, c
   return true;
 }
 
-static femu_fs_index_mode_t fsi_mode_for(bool desc) { return desc ? FEMU_FS_INDEX_DESCENDING : FEMU_FS_INDEX_ASCENDING; }
+static femu_fs_index_mode_t fsi_mode_for(bool desc)
+  _ensures(return == (desc ? 2 : 1))
+{
+  return desc ? FEMU_FS_INDEX_DESCENDING : FEMU_FS_INDEX_ASCENDING; }
 
 static int fsi_path_ptr_cmp(const void *x, const void *y) {
   return fsi_path_cmp(*(const fsi_path_t *const *)x, *(const fsi_path_t *const *)y);
@@ -1237,8 +1263,14 @@ typedef struct {
   femu_fs_index_policy_t policy;
 } fsi_env_t;
 
-static bool fsi_production_rules(femu_fs_index_policy_t p) { return p != FEMU_FS_INDEX_POLICY_EMULATOR; }
-static bool fsi_assumes_missing(femu_fs_index_policy_t p) { return p != FEMU_FS_INDEX_POLICY_PRODUCTION; }
+static bool fsi_production_rules(femu_fs_index_policy_t p)
+  _ensures(return == (p != 2))
+{
+  return p != FEMU_FS_INDEX_POLICY_EMULATOR; }
+static bool fsi_assumes_missing(femu_fs_index_policy_t p)
+  _ensures(return == (p != 0))
+{
+  return p != FEMU_FS_INDEX_POLICY_PRODUCTION; }
 
 /* `unserved`. */
 static fsi_dd_t fsi_unserved(fsi_ctx_t *c, const fsi_req_t *r, const fsi_env_t *e) {

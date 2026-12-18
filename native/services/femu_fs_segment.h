@@ -12,28 +12,94 @@ static inline bool femu_fs_segment_escape(uint8_t byte)
   return byte == 92U || byte == 96U;
 }
 
-#ifndef C2PULSE
-static inline bool femu_fs_segment_simple(const uint8_t *seg, size_t len) {
+#define FEMU_FS_SEG_ALPHA(c) ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95)
+#define FEMU_FS_SEG_DIGIT(c) (c >= 48 && c <= 57)
+
+/* A segment that needs no backquotes: a letter or underscore, then letters, digits or underscores. */
+static inline bool femu_fs_segment_simple(_array const uint8_t *seg, size_t len)
+  _requires(len <= seg._length)
+  _ensures(return == (len > 0 && _forall(size_t k, k < len ==> (FEMU_FS_SEG_ALPHA(seg[k]) || (FEMU_FS_SEG_DIGIT(seg[k]) && k > 0)))))
+{
   if (len == 0U) return false;
-  for (size_t i = 0U; i < len; i++) {
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= seg._length)
+    _invariant(_forall(size_t k, k < i ==> (FEMU_FS_SEG_ALPHA(seg[k]) || (FEMU_FS_SEG_DIGIT(seg[k]) && k > 0))))
+    _decreases(len - i)
+  {
     uint8_t c = seg[i];
-    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-    bool digit = c >= '0' && c <= '9';
+    bool alpha = (c >= 97U && c <= 122U) || (c >= 65U && c <= 90U) || c == 95U;
+    bool digit = c >= 48U && c <= 57U;
     if (!(alpha || (digit && i > 0U))) return false;
+    i++;
   }
   return true;
 }
 
-/* A quoted segment needs at most two bytes per input byte plus two delimiters. */
-static inline size_t femu_fs_quote_segment(uint8_t *out, const uint8_t *seg, size_t len) {
-  size_t used = 0U;
-  out[used++] = '`';
-  for (size_t i = 0U; i < len; i++) {
-    if (femu_fs_segment_escape(seg[i])) out[used++] = '\\';
-    out[used++] = seg[i];
+_include_pulse(FemuFsQuote,
+  let esc (c: FStar.UInt8.t) : nat = if FStar.UInt8.v c = 92 || FStar.UInt8.v c = 96 then 1 else 0
+
+  let piece (c: FStar.UInt8.t) : Seq.seq FStar.UInt8.t =
+    if esc c = 1 then Seq.append (Seq.create 1 92uy) (Seq.create 1 c) else Seq.create 1 c
+
+  let rec prefix (s: Seq.seq FStar.UInt8.t) (i: nat) : Tot (Seq.seq FStar.UInt8.t) (decreases i) =
+    if i = 0 || i > Seq.length s then Seq.create 1 96uy else Seq.append (prefix s (i - 1)) (piece (Seq.index s (i - 1)))
+
+  let rec escapes (s: Seq.seq FStar.UInt8.t) (i: nat) : Tot nat (decreases i) =
+    if i = 0 || i > Seq.length s then 0 else escapes s (i - 1) + esc (Seq.index s (i - 1))
+
+  let rec prefix_length (s: Seq.seq FStar.UInt8.t) (i: nat)
+    : Lemma (ensures i <= Seq.length s ==> Seq.length (prefix s i) == 1 + i + escapes s i) (decreases i) =
+    if i = 0 || i > Seq.length s then () else prefix_length s (i - 1)
+
+  let at (s: Seq.seq FStar.UInt8.t) (i: nat) (k: nat) : nat =
+    if k < Seq.length (prefix s i) then FStar.UInt8.v (Seq.index (prefix s i) k) else 0
+
+  let step (s: Seq.seq FStar.UInt8.t) (i: nat)
+    : Lemma (requires i < Seq.length s)
+            (ensures prefix s (i + 1) == Seq.append (prefix s i) (piece (Seq.index s i))
+                     /\ escapes s (i + 1) == escapes s i + esc (Seq.index s i)) = ()
+)
+
+#define FEMU_FS_QUOTE_ESC(s, i) ((_specint)_inline_pulse(FemuFsQuote.escapes (reveal val_##s) $((_specint)(i))))
+#define FEMU_FS_QUOTE_AT(s, i, k) ((_specint)_inline_pulse(FemuFsQuote.at (reveal val_##s) $((_specint)(i)) $((_specint)(k))))
+
+/* `seg` in backquotes, a backslash before each backslash or backquote: `1 + len + escapes` bytes of the prefix, then
+ * the closing backquote. A quoted segment needs at most two bytes per input byte plus two delimiters. */
+static inline size_t femu_fs_quote_segment(_array uint8_t *out, _array const uint8_t *seg, size_t len)
+  _requires(len <= seg._length && (_specint)out._length >= 2 * (_specint)len + 2)
+  _ensures(out._length == _old(out._length))
+  _ensures((_specint)return == (_specint)len + 2 + FEMU_FS_QUOTE_ESC(seg, len))
+  _ensures(_forall(size_t k, k + 1 < return ==> (_specint)out[k] == FEMU_FS_QUOTE_AT(seg, len, k)))
+  _ensures(out[return - 1] == 96)
+  _ensures(_forall(size_t k, (return <= k && k < out._length) ==> out[k] == _old(out[k])))
+{
+  _ghost_stmt(FemuFsQuote.prefix_length (reveal val_seg) 0);
+  out[0] = 96U;
+  size_t used = 1U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= seg._length && (_specint)out._length >= 2 * (_specint)len + 2)
+    _invariant(out._length == _old(out._length))
+    _invariant((_specint)used == 1 + (_specint)i + FEMU_FS_QUOTE_ESC(seg, i) && FEMU_FS_QUOTE_ESC(seg, i) <= (_specint)i)
+    _invariant(_forall(size_t k, k < used ==> (_specint)out[k] == FEMU_FS_QUOTE_AT(seg, i, k)))
+    _invariant(_forall(size_t k, (used <= k && k < out._length) ==> out[k] == _old(out[k])))
+    _decreases(len - i)
+  {
+    _ghost_stmt(FemuFsQuote.step (reveal val_seg) (SizeT.v $(i)));
+    _ghost_stmt(FemuFsQuote.prefix_length (reveal val_seg) (SizeT.v $(i)));
+    _ghost_stmt(FemuFsQuote.prefix_length (reveal val_seg) (SizeT.v $(i) + 1));
+    uint8_t c = seg[i];
+    if (femu_fs_segment_escape(c)) {
+      out[used] = 92U;
+      used++;
+    }
+    out[used] = c;
+    used++;
+    i++;
   }
-  out[used++] = '`';
+  out[used] = 96U;
+  used++;
   return used;
 }
-#endif
 #endif

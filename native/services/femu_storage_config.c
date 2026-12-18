@@ -344,7 +344,9 @@ static femu_slice_t sc_join(femu_arena_t *arena, const femu_storage_names_t *nam
   return femu_slice_from_bytes(buf, n);
 }
 
-static bool sc_is_space(uint8_t b) { return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0BU || b == 0x0CU; }
+static bool sc_is_space(uint8_t b)
+  _ensures(return == (b == 32 || (b >= 9 && b <= 13)))
+{ return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0BU || b == 0x0CU; }
 
 static femu_slice_t sc_trim(femu_slice_t s) {
   while (s.len > 0U && sc_is_space(s.ptr[0])) s = femu_slice_from_bytes(s.ptr + 1U, s.len - 1U);
@@ -816,6 +818,12 @@ typedef enum {
   SR_XML_STYLE
 } sr_kind_t;
 
+#ifndef C2PULSE
+_Static_assert(SR_GCS_LIST_BUCKETS == 5 && SR_GCS_LIST == 6 && SR_GCS_BUCKET == 7 && SR_GCS_BUCKET_SHORT == 8 &&
+                   SR_GCS_OBJECT == 9 && SR_GCS_ACL == 10 && SR_GCS_ACL_ENTRY == 11 && SR_GCS_COPY == 12 && SR_GCS_UPLOAD == 13,
+               "the JSON API kinds are 5 to 13");
+#endif
+
 #define SR_MAX_SEGMENTS 12U
 
 typedef struct {
@@ -823,7 +831,10 @@ typedef struct {
   size_t count; /* The number of segments, though only the first SR_MAX_SEGMENTS are kept */
 } sr_segments_t;
 
-static int sr_hex(uint8_t c) {
+static int sr_hex(uint8_t c)
+  _ensures(return == (c >= 48 && c <= 57 ? (_specint)c - 48 : c >= 97 && c <= 102 ? (_specint)c - 87 :
+                      c >= 65 && c <= 70 ? (_specint)c - 55 : -1))
+{
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
   if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -1008,7 +1019,9 @@ static sr_kind_t sr_route(femu_slice_t method, femu_slice_t path, femu_arena_t *
   return kind;
 }
 
-static bool sr_is_json_api(sr_kind_t k) {
+static bool sr_is_json_api(sr_kind_t k)
+  _ensures(return == (k >= 5 && k <= 13))
+{
   return k == SR_GCS_LIST_BUCKETS || k == SR_GCS_LIST || k == SR_GCS_BUCKET || k == SR_GCS_BUCKET_SHORT ||
          k == SR_GCS_OBJECT || k == SR_GCS_COPY || k == SR_GCS_ACL || k == SR_GCS_ACL_ENTRY || k == SR_GCS_UPLOAD;
 }

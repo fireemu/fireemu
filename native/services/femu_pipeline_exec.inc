@@ -504,7 +504,7 @@ static bool fs_pipeline_bytes_problem(const femu_json_val_t *value) {
       if (item->kind == FEMU_JSON_STRING &&
           (femu_slice_eq(member->key, femu_slice_from_cstr("bytesValue")) ||
            femu_slice_eq(member->key, femu_slice_from_cstr("bytes_value"))) &&
-          !femu_pipeline_bytes_valid(item->u.str_val.ptr, item->u.str_val.len)) return true;
+          !femu_pipeline_digits_valid(item->u.str_val.ptr, femu_pipeline_unpadded(item->u.str_val.ptr, item->u.str_val.len))) return true;
       if (fs_pipeline_bytes_problem(item)) return true;
     }
   } else if (value->kind == FEMU_JSON_ARRAY) {
@@ -520,7 +520,7 @@ static const char *fs_pipeline_transaction_problem(const femu_json_val_t *option
   const femu_json_val_t *stamp = fs_pipeline_member(ro, "readTime", "read_time");
   if (stamp) return fs_json_timestamp_value_problem(arena, NULL, stamp, oom);
   const femu_json_val_t *retry = fs_pipeline_member(rw, "retryTransaction", "retry_transaction");
-  if (retry && retry->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_valid(retry->u.str_val)) {
+  if (retry && retry->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_text(retry->u.str_val.ptr, retry->u.str_val.len)) {
     svc_buf_t message;
     sbuf_init(&message, arena, 128U);
     fs_bytes_problem(&message, "new_transaction.read_write.retry_transaction", retry->u.str_val);
@@ -1833,7 +1833,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
         parse_database_resource_name(database->u.str_val, &project_id, &database_id) &&
         femu_slice_eq(project_id, proj) && femu_slice_eq(database_id, db));
     if (matches && !producer) {
-      if (!problem && existing && existing->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_valid(existing->u.str_val))
+      if (!problem && existing && existing->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_text(existing->u.str_val.ptr, existing->u.str_val.len))
         problem = "invalid base64";
       if (!problem && options_tx) problem = fs_pipeline_transaction_problem(options_tx, arena, &oom);
       if (!problem && read_time) problem = fs_json_timestamp_value_problem(arena, NULL, read_time, &oom);

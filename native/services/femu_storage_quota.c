@@ -1,30 +1,9 @@
 #include "femu_storage_quota.h"
 
-#include <string.h>
-
-bool femu_storage_quota_admits(uint64_t limit, uint64_t stored, uint64_t freed, uint64_t size) {
-  if (limit == 0U || size <= freed) return true;
-  uint64_t kept = stored > freed ? stored - freed : 0U;
-  uint64_t after = size > UINT64_MAX - kept ? UINT64_MAX : kept + size;
-  return after <= limit;
-}
 
 uint64_t femu_storage_quota_record_size(femu_slice_t record) {
-  static const char k_key[] = "\"size\":\"";
-  const size_t key_len = sizeof(k_key) - 1U;
-  for (size_t i = 0U; i + key_len <= record.len; i++) {
-    if (memcmp(record.ptr + i, k_key, key_len) != 0) continue;
-    uint64_t value = 0U;
-    size_t at = i + key_len;
-    size_t first = at;
-    for (; at < record.len && record.ptr[at] >= '0' && record.ptr[at] <= '9'; at++) {
-      uint64_t digit = (uint64_t)(record.ptr[at] - '0');
-      if (value > (UINT64_MAX - digit) / 10U) return 0U;
-      value = value * 10U + digit;
-    }
-    return at > first && at < record.len && record.ptr[at] == '"' ? value : 0U;
-  }
-  return 0U;
+  size_t at = femu_storage_quota_key_find(record.ptr, record.len);
+  return at < record.len ? femu_storage_quota_size_value(record.ptr, record.len, at + 8U) : 0U;
 }
 
 uint64_t femu_storage_quota_key_size(const femu_cow_btree_t *store, femu_slice_t key) {

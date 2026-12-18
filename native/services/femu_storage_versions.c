@@ -5,6 +5,8 @@
 #include "femu_storage_versions.h"
 
 #include "femu_services_internal.h"
+#include "femu_storage_scan.h"
+#include "femu_storage_versions_scan.h"
 
 /* --- Bucket configuration --- */
 
@@ -182,17 +184,10 @@ bool femu_st_version_range(femu_slice_t bucket, femu_arena_t *arena, femu_slice_
 }
 
 bool femu_st_version_key_split(femu_slice_t key, femu_slice_t bucket, femu_slice_t *name, uint64_t *generation) {
+  if (bucket.len > key.len) return false;
+  uint64_t g = 0U;
+  if (!femu_storage_version_key_shape(key.ptr, key.len, bucket.ptr, bucket.len, &g)) return false;
   size_t head = 4U + bucket.len + 1U;
-  if (key.len < head + 21U || memcmp(key.ptr, "ver/", 4U) != 0 || memcmp(key.ptr + 4U, bucket.ptr, bucket.len) != 0 ||
-      key.ptr[4U + bucket.len] != '/' || key.ptr[key.len - 21U] != 0U) {
-    return false;
-  }
-  uint64_t g = 0ULL;
-  for (size_t i = key.len - 20U; i < key.len; i++) {
-    uint8_t c = key.ptr[i];
-    if (c < '0' || c > '9') return false;
-    g = g * 10ULL + (uint64_t)(c - '0');
-  }
   *name = femu_slice_from_bytes(key.ptr + head, key.len - 21U - head);
   *generation = g;
   return true;
@@ -202,29 +197,21 @@ bool femu_st_version_key_split(femu_slice_t key, femu_slice_t bucket, femu_slice
 
 /* Rust's `u64::from_str`: an optional `+`, then decimal digits, within range. */
 static bool vs_parse_u64(femu_slice_t s, uint64_t *out) {
-  size_t i = s.len > 0U && s.ptr[0] == '+' ? 1U : 0U;
-  if (i >= s.len) return false;
-  uint64_t v = 0ULL;
-  for (; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    uint64_t d = (uint64_t)(s.ptr[i] - '0');
-    if (v > (UINT64_MAX - d) / 10ULL) return false;
-    v = v * 10ULL + d;
-  }
+  uint64_t v = 0U;
+  if (!femu_storage_plus_decimal(s.ptr, 0U, s.len, UINT64_MAX, &v)) return false;
   *out = v;
   return true;
 }
 
 bool femu_st_version_cursor_parse(femu_slice_t token, femu_st_version_cursor_t *out) {
   memset(out, 0, sizeof(*out));
-  if (token.len >= 2U && memcmp(token.ptr, "p:", 2U) == 0) {
+  if (femu_svc_prefix(token.ptr, token.len, (const uint8_t *)"p:", 2U)) {
     out->prefix = true;
     out->name = femu_slice_from_bytes(token.ptr + 2U, token.len - 2U);
     return true;
   }
-  if (token.len < 2U || memcmp(token.ptr, "i:", 2U) != 0) return false;
-  size_t colon = 2U;
-  while (colon < token.len && token.ptr[colon] != ':') colon++;
+  if (!femu_svc_prefix(token.ptr, token.len, (const uint8_t *)"i:", 2U)) return false;
+  size_t colon = femu_svc_find(token.ptr, 2U, token.len, ':');
   if (colon >= token.len) return false;
   if (!vs_parse_u64(femu_slice_from_bytes(token.ptr + 2U, colon - 2U), &out->generation)) return false;
   out->name = femu_slice_from_bytes(token.ptr + colon + 1U, token.len - colon - 1U);
@@ -260,14 +247,9 @@ struct vs_mask {
 };
 
 static femu_slice_t vs_trim(femu_slice_t s) {
-  while (s.len > 0U && (s.ptr[0] == ' ' || s.ptr[0] == '\t' || s.ptr[0] == '\n' || s.ptr[0] == '\r')) {
-    s = femu_slice_from_bytes(s.ptr + 1U, s.len - 1U);
-  }
-  while (s.len > 0U && (s.ptr[s.len - 1U] == ' ' || s.ptr[s.len - 1U] == '\t' || s.ptr[s.len - 1U] == '\n' ||
-                        s.ptr[s.len - 1U] == '\r')) {
-    s.len--;
-  }
-  return s;
+  size_t start = femu_storage_vs_blank_end(s.ptr, 0U, s.len);
+  size_t end = femu_storage_vs_blank_start(s.ptr, start, s.len);
+  return femu_slice_from_bytes(s.ptr + start, end - start);
 }
 
 static vs_mask_entry_t *vs_mask_find(vs_mask_t *m, femu_slice_t name) {
@@ -301,21 +283,14 @@ static bool vs_mask_put(vs_mask_t *m, femu_slice_t name, vs_mask_t *sub, femu_ar
 /* The next part of `spec` from `*at` up to a comma outside parentheses (`split_top_level`); `false` past the end. */
 static bool vs_next_part(femu_slice_t spec, size_t *at, bool *done, femu_slice_t *part) {
   if (*done) return false;
-  size_t depth = 0U, start = *at;
-  for (size_t i = start; i < spec.len; i++) {
-    uint8_t c = spec.ptr[i];
-    if (c == '(') {
-      depth++;
-    } else if (c == ')') {
-      if (depth > 0U) depth--;
-    } else if (c == ',' && depth == 0U) {
-      *part = femu_slice_from_bytes(spec.ptr + start, i - start);
-      *at = i + 1U;
-      return true;
-    }
+  size_t start = *at;
+  size_t comma = femu_storage_fields_comma(spec.ptr, start, spec.len);
+  *part = femu_slice_from_bytes(spec.ptr + start, comma - start);
+  if (comma < spec.len) {
+    *at = comma + 1U;
+  } else {
+    *done = true;
   }
-  *part = femu_slice_from_bytes(spec.ptr + start, spec.len - start);
-  *done = true;
   return true;
 }
 

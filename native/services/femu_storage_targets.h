@@ -12,12 +12,9 @@
 
 /* BucketName::try_new is also used at startup, before applying any stricter production naming checks. */
 static inline const char *femu_storage_bucket_violation(femu_slice_t bucket) {
-  if (bucket.len == 0U) return "name is empty";
-  if (bucket.len > FEMU_STORAGE_BUCKET_BYTES) return "name is too long";
-  for (size_t i = 0U; i < bucket.len; i++) {
-    if (!femu_storage_bucket_char(bucket.ptr[i])) return "bucket name contains an invalid character";
-  }
-  return NULL;
+  static const char *const k_problems[4] = {NULL, "name is empty", "name is too long",
+                                            "bucket name contains an invalid character"};
+  return k_problems[femu_storage_bucket_problem(bucket.ptr, bucket.len)];
 }
 
 typedef struct {

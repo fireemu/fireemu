@@ -10,6 +10,10 @@
 #include "femu_serde_json.h"
 #include "femu_json_esf.h"
 #include "femu_storage_quota.h"
+#include "femu_storage_multipart_scan.h"
+#include "femu_storage_form_scan.h"
+#include "femu_storage_versions_scan.h"
+#include "femu_storage_md5.h"
 #include "femu_storage_config.h"
 #include "femu_storage_xml.h"
 #include "femu_storage_disposition.h"
@@ -496,12 +500,6 @@ static bool serialize_storage_obj_json(const st_obj_meta_t *m,
   return femu_sbuf_finish_arena(&b, out_json);
 }
 
-static void st_md5_init(uint32_t st[4]) {
-  st[0] = 0x67452301U;
-  st[1] = 0xefcdab89U;
-  st[2] = 0x98badcfeU;
-  st[3] = 0x10325476U;
-}
 
 /* Folds one 64-byte block into the MD5 state. */
 static void st_md5_block(uint32_t st[4], const uint8_t block[64]) {
@@ -793,7 +791,7 @@ static bool list_contains_trimmed_token(femu_slice_t csv, femu_slice_t tok) {
   size_t p = 0U;
   while (p < csv.len) {
     size_t st = p;
-    while (p < csv.len && csv.ptr[p] != ',') p++;
+    p = femu_svc_find(csv.ptr, st, csv.len, ',');
     femu_slice_t item = trim_ascii_ws(femu_slice_from_bytes(csv.ptr + st, p - st));
     if (femu_slice_eq(item, tok)) return true;
     if (p < csv.len && csv.ptr[p] == ',') p++;
@@ -1837,7 +1835,7 @@ static bool token_matches_comma_list(femu_slice_t csv, femu_slice_t tok) {
   size_t p = 0U;
   while (p < csv.len) {
     size_t st = p;
-    while (p < csv.len && csv.ptr[p] != ',') p++;
+    p = femu_svc_find(csv.ptr, st, csv.len, ',');
     femu_slice_t item = femu_slice_from_bytes(csv.ptr + st, p - st);
     if (femu_ct_slice_eq(item, tok)) return true;
     if (p < csv.len && csv.ptr[p] == ',') p++;
@@ -3677,7 +3675,7 @@ static bool se_csv_contains(femu_slice_t csv, femu_slice_t tok, bool constant_ti
   size_t p = 0U;
   while (p <= csv.len) {
     size_t st = p;
-    while (p < csv.len && csv.ptr[p] != ',') p++;
+    p = femu_svc_find(csv.ptr, st, csv.len, ',');
     femu_slice_t item = femu_slice_from_bytes(csv.ptr + st, p - st);
     if (constant_time) {
       if (item.len == tok.len && femu_ct_slice_eq(item, tok)) matched = true;
@@ -4171,8 +4169,7 @@ static void se_put_rfc5987(femu_sbuf_t *b, femu_slice_t s) {
 }
 
 static femu_slice_t se_basename(femu_slice_t name) {
-  size_t st = name.len;
-  while (st > 0U && name.ptr[st - 1U] != '/') st--;
+  size_t st = femu_svc_after_last(name.ptr, 0U, name.len, '/');
   return femu_slice_from_bytes(name.ptr + st, name.len - st);
 }
 
@@ -5943,9 +5940,9 @@ typedef struct {
 /* The prefix `name` folds into under `delimiter` (the first delimiter after `prefix`), or an empty slice. */
 static femu_slice_t se_fold(femu_slice_t name, femu_slice_t prefix, femu_slice_t delimiter) {
   if (delimiter.len > 0U && name.len >= prefix.len + delimiter.len) {
-    for (size_t p = prefix.len; p + delimiter.len <= name.len; p++) {
-      if (memcmp(name.ptr + p, delimiter.ptr, delimiter.len) == 0) return femu_slice_from_bytes(name.ptr, p + delimiter.len);
-    }
+    size_t rest = name.len - prefix.len;
+    size_t at = femu_storage_form_find(name.ptr + prefix.len, rest, delimiter.ptr, delimiter.len);
+    if (at < rest) return femu_slice_from_bytes(name.ptr, prefix.len + at + delimiter.len);
   }
   return femu_slice_from_bytes(NULL, 0U);
 }
@@ -6846,17 +6843,10 @@ static bool se_gcs_patch_budget(se_ctx_t *c, const se_obj_meta_t *m) {
 /* The delimiter line at or after `from` that starts a line: the delimiter followed by a line break or the end, or by
  * `--`, optional blanks and a line break or the end (reference `find_delimiter`). */
 static bool se_find_delimiter(femu_slice_t body, size_t from, const uint8_t *delim, size_t dlen, size_t *out_pos) {
-  for (size_t pos = from; pos + dlen <= body.len; pos++) {
-    if (pos != 0U && body.ptr[pos - 1U] != '\n') continue;
-    if (memcmp(body.ptr + pos, delim, dlen) != 0) continue;
-    size_t after = pos + dlen;
-    bool line_end = after == body.len || body.ptr[after] == '\r' || body.ptr[after] == '\n';
-    if (!line_end && after + 2U <= body.len && body.ptr[after] == '-' && body.ptr[after + 1U] == '-') {
-      size_t q = after + 2U;
-      while (q < body.len && (body.ptr[q] == ' ' || body.ptr[q] == '\t')) q++;
-      line_end = q == body.len || body.ptr[q] == '\r' || body.ptr[q] == '\n';
-    }
-    if (line_end) {
+  if (from > body.len) return false;
+  for (size_t pos = from; pos <= body.len && dlen <= body.len - pos; pos++) {
+    if (!femu_storage_delim_candidate(body.ptr, body.len, pos, delim, dlen)) continue;
+    if (femu_storage_delim_tail(body.ptr, body.len, pos + dlen)) {
       *out_pos = pos;
       return true;
     }
