@@ -24,6 +24,9 @@ LEGACY = "verification/unproved-c-legacy.txt"
 # Excused functions that branch like code that decides, call no proved function and no CBMC harness calls them, from
 # before that was checked. Like the legacy list it only shrinks.
 BRANCHING = "verification/unproved-c-branching.txt"
+WEAK = "verification/weak-contracts.txt"
+TRIVIAL = re.compile(r"\s*\(?\s*(?:true|1)\s*\)?\s*|\s*\(?\s*(\w+)\s*==\s*\1\s*\)?\s*")
+TYPE_BOUND = re.compile(r"\s*\(?\s*return\s*(?:<=|<|>=)\s*\(?\s*(?:[A-Z0-9_]*MAX|[0-9]+[UL]*)\s*\)?\s*\)?\s*")
 COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
 DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
 LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
@@ -323,6 +326,57 @@ def listed(title, rows):
     return bool(rows)
 
 
+def contract_of(text, name):
+    """The text between a function's closing parenthesis and its body or ';', for the declaration that carries
+    _ensures if one does, else the definition."""
+    found = None
+    for match in re.finditer(rf"\b{re.escape(name)}\s*\(", text):
+        depth, at = 0, match.end() - 1
+        while at < len(text):
+            depth += {"(": 1, ")": -1}.get(text[at], 0)
+            if depth == 0:
+                break
+            at += 1
+        rest = text[at + 1:]
+        stop = re.search(r"[{;]", rest)
+        if not stop:
+            continue
+        head = rest[:stop.start()]
+        if "_ensures" in head:
+            return head
+        if rest[stop.start()] == "{" or "_requires" in head:
+            found = head
+    return found or ""
+
+
+def clauses(head, keyword):
+    """The argument of each `keyword(...)` in a contract."""
+    out = []
+    for match in re.finditer(rf"\b{keyword}\s*\(", head):
+        depth, at = 0, match.end() - 1
+        while at < len(head):
+            depth += {"(": 1, ")": -1}.get(head[at], 0)
+            if depth == 0:
+                break
+            at += 1
+        out.append(head[match.end():at])
+    return out
+
+
+def weak(contracts):
+    """Registered kernels whose proof says nothing a caller can rely on: no _ensures, only `true`/`x == x`, only a
+    bound of the result by a constant, or a _requires that is false. Memory safety alone is not counted as proved."""
+    texts = {}
+    for path, name in contracts:
+        if path not in texts:
+            texts[path] = re.sub(COMMENTS, " ", (ROOT / path).read_text(errors="replace"), flags=re.S)
+        head = contract_of(texts[path], name)
+        ensures = clauses(head, "_ensures")
+        if (not ensures or all(TRIVIAL.fullmatch(e) or TYPE_BOUND.fullmatch(e) for e in ensures)
+                or any(re.fullmatch(r"\s*\(?\s*(?:false|0)\s*\)?\s*", r) for r in clauses(head, "_requires"))):
+            yield path, name
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--prune", action="store_true", help="take out of the legacy list what is proved or gone")
@@ -353,6 +407,18 @@ def main():
     branching_before = legacy_before(BRANCHING)
     failed |= branching_before is not None and listed(f"added to {BRANCHING}, which only shrinks",
                                                       allowed - branching_before)
+    weak_now = set(weak(contracts))
+    weak_allowed = read_legacy((ROOT / WEAK).read_text()) if (ROOT / WEAK).is_file() else set()
+    if args.prune:
+        header = [line for line in (ROOT / WEAK).read_text().splitlines() if line.startswith("#")]
+        weak_allowed &= weak_now
+        (ROOT / WEAK).write_text("\n".join(header + ["\t".join(row) for row in sorted(weak_allowed)]) + "\n")
+    failed |= listed("registered for PAL, but the contract promises the caller nothing (no _ensures, only true or "
+                     "x == x, only a constant bound on the result, or _requires false); state what the result means",
+                     weak_now - weak_allowed)
+    failed |= listed(f"left {WEAK}, run with --prune", weak_allowed - weak_now)
+    weak_before = legacy_before(WEAK)
+    failed |= weak_before is not None and listed(f"added to {WEAK}, which only shrinks", weak_allowed - weak_before)
     failed |= before is not None and listed("added to the legacy list, which only shrinks", legacy - before)
     if failed:
         sys.exit(1)
