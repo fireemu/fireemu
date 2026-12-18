@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "femu_arena.h"
+#include "femu_dec2flt.h"
 #include "femu_json.h"
 #include "femu_tzdb_bundle.h"
 
@@ -2404,18 +2405,9 @@ static bool fn_manifest_cpu_capacity(const femu_json_val_t *item,
       *at_least_one = memory_mb >= 2048U;
       return true;
     }
-    char *text = malloc(raw.len + 1U);
-    if (text == NULL) {
-      fn_set_err(err, err_cap, "out of memory");
-      return false;
-    }
-    memcpy(text, raw.ptr, raw.len);
-    text[raw.len] = '\0';
-    char *end = text;
+    /* The reference's `cpu.parse::<f64>()`, then finite and above zero. */
     double cores = 0.0;
-    if (strspn(text, "0123456789.+-eE") == raw.len) cores = strtod(text, &end);
-    bool valid = end == text + raw.len && isfinite(cores) && cores > 0.0;
-    free(text);
+    bool valid = femu_parse_f64(raw.ptr, raw.len, &cores) && isfinite(cores) && cores > 0.0;
     if (valid) {
       *at_least_one = cores >= 1.0;
       return true;

@@ -92,13 +92,12 @@ static FEMU_TEST_NOINLINE void test_serde_diagnostics(void) {
   nested[255] = 0;
   CHECK(femu_serde_json_check(femu_slice_from_cstr(nested + 1), buf));
   CHECK(strcmp(buf, "exp") == 0);
-#ifdef FEMU_TEST_ALLOC_COUNTERS
+  /* The overflow check reads the number in place: no copy, so no length makes it fail open. */
   char number[401];
   memset(number, '9', 400);
   number[400] = 0;
   CHECK(!femu_serde_json_validate(femu_slice_from_cstr(number), &d));
   CHECK(d.code == FEMU_SERDE_NUMBER_OUT_OF_RANGE && d.column == 400);
-  femu_serde_test_fail_allocation = true;
   number[59] = 'e';
   number[63] = 0;
   CHECK(!femu_serde_json_validate(femu_slice_from_cstr(number), &d));
@@ -106,10 +105,10 @@ static FEMU_TEST_NOINLINE void test_serde_diagnostics(void) {
   number[60] = 'e';
   number[63] = '9';
   number[64] = 0;
+  CHECK(!femu_serde_json_validate(femu_slice_from_cstr(number), &d));
+  CHECK(d.code == FEMU_SERDE_NUMBER_OUT_OF_RANGE);
+  number[60] = '9';
+  number[61] = 'e';
+  number[62] = '-';
   CHECK(femu_serde_json_validate(femu_slice_from_cstr(number), &d));
-  memset(number, '9', 400);
-  bool accepted = femu_serde_json_check(femu_slice_from_cstr(number), buf);
-  femu_serde_test_fail_allocation = false;
-  CHECK(accepted);
-#endif
 }

@@ -39,6 +39,7 @@
 #include <string.h>
 
 #include "femu_arena.h"
+#include "femu_dec2flt.h"
 #include "femu_rtdb_tree.h"
 
 typedef struct {
@@ -205,7 +206,10 @@ static const femu_rtdb_json_t *femu_rtdb_script_read_json(femu_arena_t *arena, c
     }
     json->kind = FEMU_RTDB_JSON_NUMBER;
     if (is_double) {
-      if (!femu_rtdb_number_from_f64(strtod(p, &end), &json->number)) return NULL;
+      double parsed = 0.0;
+      if (!femu_parse_f64((const uint8_t *)p, n, &parsed) || !femu_rtdb_number_from_f64(parsed, &json->number))
+        return NULL;
+      end = (char *)p + n;
     } else {
       json->number = femu_rtdb_number_int(strtoll(p, &end, 10));
     }

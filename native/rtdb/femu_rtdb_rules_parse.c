@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_dec2flt.h"
+
 #include "femu_rtdb_rules_java_chars.h"
 
 /* --- Character classes --- */
@@ -486,11 +488,14 @@ static bool lex_number(parser_t *p, size_t start, token_t *out) {
       return false;
     }
   }
-  if (!pool_push_byte(p, 0U)) return false;
-  /* The text is digits, at most one point and an exponent with digits: strtod reads all of it, rounding to the
-   * nearest double as the reference's parser does. */
-  out->number = strtod((const char *)p->pool + mark, NULL);
+  /* The text is digits, at most one point and an exponent with digits, all of Rust's float grammar: femu_parse_f64
+   * reads it as the reference's `text.parse::<f64>()` does, correctly rounded. */
+  bool parsed = femu_parse_f64(p->pool + mark, p->pool_len - mark, &out->number);
   p->pool_len = mark;
+  if (!parsed) {
+    fail_at(p, after_lookahead(p, p->at), "invalid number");
+    return false;
+  }
   return true;
 }
 

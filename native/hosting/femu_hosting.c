@@ -15,6 +15,7 @@
 #include "femu_hosting_date.h"
 #include "femu_listener_policy.h"
 #include "femu_crypto.h"
+#include "femu_dec2flt.h"
 #include "femu_firebase_json.h"
 #include "femu_functions_runtime.h"
 #include "femu_json.h"
@@ -977,17 +978,15 @@ static size_t parse_accept_languages(const char *hdr, hosting_lang_t *out, size_
         if ((size_t)(pe - param) >= 2U && param[0] == 'q' && param[1] == '=') {
           const char *qs = param + 2;
           while (qs < pe && (*qs == ' ' || *qs == '\t')) qs++;
-          char qbuf[32];
           size_t qlen = (size_t)(pe - qs);
           while (qlen > 0U && (qs[qlen - 1U] == ' ' || qs[qlen - 1U] == '\t')) qlen--;
-          if (qlen == 0U || qlen >= sizeof(qbuf)) {
+          /* The reference's `q.parse::<f32>()`: Rust's float grammar (no hex, no inner space, any length), rounded
+           * to binary32. A header value holds no other whitespace than space and tab, so the trims agree. */
+          float quality = 0.0f;
+          if (!femu_parse_f32((const uint8_t *)qs, qlen, &quality) || !(quality > 0.0f && quality <= 1.0f)) {
             valid = false;
           } else {
-            memcpy(qbuf, qs, qlen);
-            qbuf[qlen] = '\0';
-            char *qe = NULL;
-            q = strtod(qbuf, &qe);
-            if (!qe || *qe != '\0' || !(q > 0.0 && q <= 1.0)) valid = false;
+            q = (double)quality;
           }
           break;
         }

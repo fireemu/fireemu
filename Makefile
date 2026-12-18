@@ -39,7 +39,7 @@ LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
 
-BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
+BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c native/base/femu_dec2flt.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
@@ -819,6 +819,11 @@ conformance-google-json: build/conformance/google_json.so
 diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-google-json)
 diff-google-json: build/femu_cli
 	python3 -B test/differential/google_json.py $< "$(PUBLIC_REST_REFERENCE)"
+# femu_parse_f64 and femu_parse_f32 against Rust's str::parse, bit for bit, under ASan and UBSan (scripts/dec2flt-diff.sh).
+.PHONY: dec2flt-diff
+dec2flt-diff:
+	sh scripts/dec2flt-diff.sh 12000000 1600000
+
 # ESF conformance uses only the base and JSON libraries.
 .PHONY: conformance-json-esf
 conformance: conformance-json-esf
