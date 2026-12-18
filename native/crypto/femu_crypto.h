@@ -78,13 +78,6 @@ static inline uint32_t femu_sha256_rotr32(uint32_t x, uint32_t n)
   return (x >> n) | (x << (32U - n));
 }
 
-void femu_sha256_compress_block(_array uint32_t *state,
-                                _array const uint8_t *block,
-                                _array const uint32_t *k_tbl,
-                                _array uint32_t *w)
-  _requires(state._length == 8 && block._length == 64 && k_tbl._length == 64 && w._length == 64);
-
-uint32_t femu_crc32c_byte_sw(uint32_t crc, uint8_t b);
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 uint64_t femu_sha256_hw_block_count(void);
 #endif

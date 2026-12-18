@@ -3,10 +3,13 @@
 
 bool femu_utf8_validate(_array const uint8_t *text, size_t size)
   _requires(text._length == size)
+  _ensures((_Bool)_inline_pulse($(return) == Utf16.valid (reveal val_text) 0))
 {
   size_t at = 0U;
   while (at < size)
     _invariant(at <= size)
+    _invariant((_Bool)_inline_pulse(Utf16.valid (reveal val_text) 0 == Utf16.valid (reveal val_text) (SizeT.v $(at))))
+    _decreases(size - at)
   {
 #ifndef C2PULSE
     /* A character outside ASCII at once would only pay for the scan. */

@@ -14,6 +14,55 @@ uint64_t femu_pb_scalar(uint8_t type, uint64_t bits)
   return bits;
 }
 
+/* The bytes a number takes on the wire: 8 for fixed64 (wire 1), 4 for fixed32 (wire 5), else its varint length. */
+static inline uint32_t pb_number_width(uint64_t n, uint8_t wire)
+  _ensures(return == (wire == 1 ? 8 : (wire == 5 ? 4 : (n < 128 ? 1 : (n < 16384 ? 2 : (n < 2097152 ? 3 :
+                      (n < 268435456 ? 4 : (n < 34359738368 ? 5 : (n < 4398046511104 ? 6 : (n < 562949953421312 ? 7 :
+                      (n < 72057594037927936 ? 8 : (n < 9223372036854775808 ? 9 : 10))))))))))))
+{
+  if (wire == 1U) return 8U;
+  if (wire == 5U) return 4U;
+  if (n < 128ULL) return 1U;
+  if (n < 16384ULL) return 2U;
+  if (n < 2097152ULL) return 3U;
+  if (n < 268435456ULL) return 4U;
+  if (n < 34359738368ULL) return 5U;
+  if (n < 4398046511104ULL) return 6U;
+  if (n < 562949953421312ULL) return 7U;
+  if (n < 72057594037927936ULL) return 8U;
+  if (n < 9223372036854775808ULL) return 9U;
+  return 10U;
+}
+
+/* Whether `need` more bytes fit after `pos` in a buffer of `capacity`. */
+static inline bool pb_room(uint32_t pos, uint32_t capacity, uint64_t need)
+  _requires(pos <= capacity)
+  _ensures(return == (need <= capacity - pos))
+{
+  return need <= (uint64_t)(capacity - pos);
+}
+
+/* How a node is written: 0 raw bytes (no field), 1 nothing (an absent singular scalar), 2 a length prefix written
+ * after the body (a message or a packed run), 3 a length-delimited byte span (wire 2), 4 a scalar. */
+static inline uint8_t pb_emit_kind(bool has_field, bool child, bool repeated, bool group, bool bits, bool len,
+                                   bool packed, uint8_t wire)
+  _ensures(return == (!has_field ? 0 : (!(child || repeated || group || bits || len) ? 1 :
+                      ((child || packed) ? 2 : (wire == 2 ? 3 : 4)))))
+{
+  if (!has_field) return 0U;
+  if (!(child || repeated || group || bits || len)) return 1U;
+  if (child || packed) return 2U;
+  if (wire == 2U) return 3U;
+  return 4U;
+}
+
+/* A field key: the tag times 8 plus the wire type (2 for a packed run). */
+static inline uint64_t pb_key(uint32_t tag, bool packed, uint8_t wire)
+  _ensures(return == tag * 8 + (packed ? 2 : wire))
+{
+  return (uint64_t)tag * 8U + (packed ? 2U : (uint64_t)wire);
+}
+
 #ifndef C2PULSE
 #include "femu_pb_groups.h"
 
@@ -145,16 +194,12 @@ typedef struct {
 } writer;
 
 static bool put_number(writer *w, uint64_t n, uint8_t wire) {
-  unsigned width = wire == 1 ? 8U : wire == 5 ? 4U : 0U;
-  if (width) {
-    if (width > w->capacity - w->pos) return false;
-    for (unsigned i = 0; i < width; ++i) w->out[w->pos++] = (uint8_t)(n >> (8U * i));
+  uint32_t width = pb_number_width(n, wire);
+  if (!pb_room(w->pos, w->capacity, width)) return false;
+  if (wire == 1U || wire == 5U) {
+    for (uint32_t i = 0; i < width; ++i) w->out[w->pos++] = (uint8_t)(n >> (8U * i));
   } else {
-    do {
-      if (w->pos == w->capacity) return false;
-      w->out[w->pos++] = (uint8_t)((n & 127U) | (n >= 128U ? 128U : 0U));
-      n >>= 7U;
-    } while (n);
+    for (uint32_t i = 0; i < width; ++i, n >>= 7U) w->out[w->pos++] = (uint8_t)((n & 127U) | (n >= 128U ? 128U : 0U));
   }
   return true;
 }
@@ -162,13 +207,16 @@ static bool put_number(writer *w, uint64_t n, uint8_t wire) {
 static bool emit(writer *w, const node *item) {
   while (item) {
     const femu_pb_member *f = item->field;
-    if (!f) {
-      if (item->len > w->capacity - w->pos) return false;
+    uint8_t kind = f ? pb_emit_kind(true, f->child != 0U, f->repeated, f->group != 0U, item->bits != 0U, item->len != 0U,
+                                    f->packed, f->wire)
+                     : 0U;
+    if (kind == 0U) {
+      if (!pb_room(w->pos, w->capacity, item->len)) return false;
       memcpy(w->out + w->pos, item->bytes, item->len);
       w->pos += item->len;
-    } else if (f->child || f->repeated || f->group || item->bits || item->len) {
-      if (!put_number(w, (uint64_t)f->tag * 8U + (f->packed ? 2U : f->wire), 0)) return false;
-      if (f->child || f->packed) {
+    } else if (kind != 1U) {
+      if (!put_number(w, pb_key(f->tag, f->packed, f->wire), 0)) return false;
+      if (kind == 2U) {
         uint32_t start = w->pos;
         if (f->child) {
           if (!emit(w, item->children)) return false;
@@ -182,12 +230,12 @@ static bool emit(writer *w, const node *item) {
         uint32_t length = w->pos - start;
         uint8_t prefix[5];
         writer tmp = {prefix, 0, sizeof prefix};
-        if (!put_number(&tmp, length, 0) || tmp.pos > w->capacity - w->pos) return false;
+        if (!put_number(&tmp, length, 0) || !pb_room(w->pos, w->capacity, tmp.pos)) return false;
         memmove(w->out + start + tmp.pos, w->out + start, length);
         memcpy(w->out + start, prefix, tmp.pos);
         w->pos += tmp.pos;
-      } else if (f->wire == 2) {
-        if (!put_number(w, item->len, 0) || item->len > w->capacity - w->pos) return false;
+      } else if (kind == 3U) {
+        if (!put_number(w, item->len, 0) || !pb_room(w->pos, w->capacity, item->len)) return false;
         memcpy(w->out + w->pos, item->bytes, item->len);
         w->pos += item->len;
       } else if (!put_number(w, item->bits, f->wire)) return false;

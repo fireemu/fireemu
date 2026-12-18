@@ -45,10 +45,10 @@ bool femu_google_quote(femu_google_buf_t *out, femu_google_quote_t mode, femu_sl
   if (mode == FEMU_GOOGLE_LITERAL) return append(out, key);
   if (!PUT("\"")) return false;
   switch (mode) {
-    default: return false;
     case FEMU_GOOGLE_JSON: return escaped(out, key) && PUT("\"");
     case FEMU_GOOGLE_BOUNDED: return femu_google_echo(out, key) && PUT("\"");
     case FEMU_GOOGLE_RAW: return append(out, key) && PUT("\"");
+    default: return false;
   }
 }
 

@@ -1,4 +1,5 @@
 #include "femu_arena.h"
+#include "femu_bytes_decide.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -62,10 +63,7 @@ static uint32_t arena_chunk_fit(uint64_t base, uint64_t used, uint64_t cap, uint
 #ifndef C2PULSE
 
 static inline uint64_t arena_effective_max_bytes(void) {
-  uint64_t smax_safe = (uint64_t)(SIZE_MAX - 16U);
-  return (uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES < smax_safe
-             ? (uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES
-             : smax_safe;
+  return femu_u64_min((uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES, (uint64_t)(SIZE_MAX - 16U));
 }
 
 
@@ -118,7 +116,7 @@ static void arena_asan_drop_from(femu_arena_t *arena, size_t target_off) {
 
 static femu_arena_chunk_t *alloc_chunk(size_t cap, size_t base_total) {
   uint64_t eff_max = arena_effective_max_bytes();
-  if (cap == 0U || (uint64_t)cap > eff_max) {
+  if (!femu_u64_within(cap, 1U, eff_max)) {
     return NULL;
   }
   femu_arena_chunk_t *chunk = (femu_arena_chunk_t *)malloc(sizeof(femu_arena_chunk_t));

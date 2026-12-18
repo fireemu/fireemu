@@ -12,40 +12,135 @@ typedef struct { uint32_t key, value; } fu_entry;
 #endif
 #define FU_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-/* Property ranges store the first scalar. Mapping tables store exact keys. */
-static inline uint32_t fu_lookup(const fu_entry *table, size_t n, uint32_t cp) {
+/* Property ranges store the first scalar (`ranges`: the last entry at or below `cp` answers). Mapping tables store
+ * exact keys (only an entry equal to `cp` answers). 0 when no entry answers. The keys are sorted. */
+static inline uint32_t fu_lookup(_array const fu_entry *table, size_t n, uint32_t cp, bool ranges)
+  _requires(n <= table._length)
+  _requires(_forall(size_t i, i < n ==> _forall(size_t j, (i <= j && j < n) ==> table[i].key <= table[j].key)))
+  _ensures((n == 0 || table[0].key > cp) ==> return == 0)
+  _ensures(_forall(size_t k, (k < n && table[k].key <= cp && _forall(size_t j, (k < j && j < n) ==> table[j].key > cp)) ==>
+                   return == ((ranges || table[k].key == cp) ? table[k].value : 0)))
+{
   size_t lo = 0;
-  while (lo < n) {
-    size_t mid = lo + (n - lo) / 2;
+  size_t hi = n;
+  while (lo < hi)
+    _invariant(lo <= hi && hi <= n && n <= table._length)
+    _invariant(_forall(size_t j, j < lo ==> table[j].key <= cp))
+    _invariant(_forall(size_t j, (hi <= j && j < n) ==> table[j].key > cp))
+    _decreases(hi - lo)
+  {
+    size_t mid = lo + (hi - lo) / 2;
     if (table[mid].key <= cp) lo = mid + 1;
-    else n = mid;
+    else hi = mid;
   }
-  return lo && (table == fu_props || table[lo-1].key == cp) ? table[lo-1].value : 0;
+  if (lo == 0) return 0;
+  if (ranges || table[lo - 1].key == cp) return table[lo - 1].value;
+  return 0;
 }
-#define FU_GET(table, cp) fu_lookup(table, FU_COUNT(table), cp)
+#define FU_GET(table, cp) fu_lookup(table, FU_COUNT(table), cp, (table) == fu_props)
 static inline uint32_t fu_prop(uint32_t cp) {
   return cp <= 0x10ffff ? FU_GET(fu_props, cp) : 0;
 }
 
-static inline int32_t fu_next(const uint8_t *s, int32_t *at, int32_t end) {
+/* Whether a well-formed sequence of two, three or four bytes starts at `i` of the `end` bytes of `s`. */
+#define FU_IS2(s, i, end) (end - i >= 2 && FEMU_UTF8_IS2(s[i], s[i + 1]))
+#define FU_IS3(s, i, end) (end - i >= 3 && FEMU_UTF8_IS3(s[i], s[i + 1], s[i + 2]))
+#define FU_IS4(s, i, end) (end - i >= 4 && FEMU_UTF8_IS4(s[i], s[i + 1], s[i + 2], s[i + 3]))
+
+/* Keeping the decoder out of line lets the ASCII path of fu_next be inlined at its callers, with the position in a
+ * register: ASCII text then scans in less than half the time. */
+#if defined(__GNUC__) && !defined(C2PULSE)
+#define FU_OUT_OF_LINE __attribute__((noinline, unused)) static
+#else
+#define FU_OUT_OF_LINE static inline
+#endif
+
+/* The scalar value of the character at `i` of `s`, and its width in `*width`; -1 and 1 on a malformed sequence. */
+FU_OUT_OF_LINE int32_t fu_decode(_array const uint8_t *s, size_t end, size_t i, _out size_t *width)
+  _requires(s._length == end && i < end)
+  _ensures(*width >= 1 && *width <= 4 && *width <= end - i)
+  _ensures(return >= -1 && return <= 1114111)
+  _ensures(s[i] < 128 ==> (*width == 1 && return == (int32_t)s[i]))
+  _ensures(FU_IS2(s, i, end) ==> (*width == 2 && return == ((int32_t)s[i] - 192) * 64 + ((int32_t)s[i + 1] - 128)))
+  _ensures(FU_IS3(s, i, end) ==> (*width == 3 && return == ((int32_t)s[i] - 224) * 4096 + ((int32_t)s[i + 1] - 128) * 64 +
+                                                           ((int32_t)s[i + 2] - 128)))
+  _ensures(FU_IS4(s, i, end) ==> (*width == 4 && return == ((int32_t)s[i] - 240) * 262144 + ((int32_t)s[i + 1] - 128) * 4096 +
+                                                           ((int32_t)s[i + 2] - 128) * 64 + ((int32_t)s[i + 3] - 128)))
+  _ensures((s[i] >= 128 && !FU_IS2(s, i, end) && !FU_IS3(s, i, end) && !FU_IS4(s, i, end)) ==> (*width == 1 && return == -1))
+{
+  int32_t lead = (int32_t)s[i];
+  *width = 1U;
+  if (lead < 128) return lead;
+  size_t step = femu_utf8_step(s, end, i);
+  if (step == 0U) return -1;
+  *width = step;
+  int32_t b1 = (int32_t)s[i + 1U] - 128;
+  if (step == 2U) return (lead - 192) * 64 + b1;
+  int32_t b2 = (int32_t)s[i + 2U] - 128;
+  if (step == 3U) return (lead - 224) * 4096 + b1 * 64 + b2;
+  return (lead - 240) * 262144 + b1 * 4096 + b2 * 64 + ((int32_t)s[i + 3U] - 128);
+}
+
+/* The character at `*at` in UTF-8 text of `end` bytes, moving `*at` past it; -1 at the end, before the start or on a
+ * malformed sequence (then `*at` moves one byte, so a scan always progresses). */
+#define FU_AT_IN(at, end) (at >= 0 && at < end)
+static inline int32_t fu_next(_array const uint8_t *s, int32_t *at, int32_t end)
+  _requires(end >= 0 && s._length == end)
+  _ensures(!FU_AT_IN(_old(*at), end) ==> (return == -1 && *at == _old(*at)))
+  _ensures(FU_AT_IN(_old(*at), end) ==> (*at > _old(*at) && *at <= end && *at - _old(*at) <= 4 && return >= -1 && return <= 1114111))
+  _ensures((FU_AT_IN(_old(*at), end) && s[_old(*at)] < 128) ==> (return == (int32_t)s[_old(*at)] && *at == _old(*at) + 1))
+  _ensures((FU_AT_IN(_old(*at), end) && FU_IS2(s, _old(*at), end)) ==>
+           (*at == _old(*at) + 2 && return == ((int32_t)s[_old(*at)] - 192) * 64 + ((int32_t)s[_old(*at) + 1] - 128)))
+  _ensures((FU_AT_IN(_old(*at), end) && FU_IS3(s, _old(*at), end)) ==>
+           (*at == _old(*at) + 3 && return == ((int32_t)s[_old(*at)] - 224) * 4096 + ((int32_t)s[_old(*at) + 1] - 128) * 64 +
+                                              ((int32_t)s[_old(*at) + 2] - 128)))
+  _ensures((FU_AT_IN(_old(*at), end) && FU_IS4(s, _old(*at), end)) ==>
+           (*at == _old(*at) + 4 && return == ((int32_t)s[_old(*at)] - 240) * 262144 + ((int32_t)s[_old(*at) + 1] - 128) * 4096 +
+                                              ((int32_t)s[_old(*at) + 2] - 128) * 64 + ((int32_t)s[_old(*at) + 3] - 128)))
+  _ensures((FU_AT_IN(_old(*at), end) && s[_old(*at)] >= 128 && !FU_IS2(s, _old(*at), end) && !FU_IS3(s, _old(*at), end) &&
+            !FU_IS4(s, _old(*at), end)) ==> (return == -1 && *at == _old(*at) + 1))
+{
   if (*at < 0 || *at >= end) return -1;
-  size_t width = femu_utf8_step(s, (size_t)end, (size_t)*at);
-  uint8_t first = s[(*at)++];
-  if (!width) return -1;
-  if (width == 1) return first;
-  int32_t cp = first & (0x7f >> width);
-  for (size_t j = 1; j < width; ++j) cp = (cp << 6) | (s[(*at)++] & 63);
+  uint8_t first = s[*at];
+  if (first < 128U) {
+    *at += 1;
+    return (int32_t)first;
+  }
+  size_t width = 1U;
+  int32_t cp = fu_decode(s, (size_t)end, (size_t)*at, &width);
+  *at += (int32_t)width;
   return cp;
 }
 
-static inline size_t fu_encode(uint32_t cp, uint8_t *out) {
-  size_t n = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
-  for (size_t i = n - 1; i; --i) {
-    out[i] = 128 | (cp & 63);
-    cp >>= 6;
+/* The UTF-8 bytes of `cp` (1 to 4 by its size); returns how many were written. */
+static inline size_t fu_encode(uint32_t cp, _array uint8_t *out)
+  _requires(out._length >= 4 && cp <= 1114111)
+  _ensures(return == (cp < 128 ? 1 : (cp < 2048 ? 2 : (cp < 65536 ? 3 : 4))))
+  _ensures(return == 1 ==> out[0] == cp)
+  _ensures(return == 2 ==> (out[0] == 192 + cp / 64 && out[1] == 128 + cp % 64))
+  _ensures(return == 3 ==> (out[0] == 224 + cp / 4096 && out[1] == 128 + (cp / 64) % 64 && out[2] == 128 + cp % 64))
+  _ensures(return == 4 ==> (out[0] == 240 + cp / 262144 && out[1] == 128 + (cp / 4096) % 64 && out[2] == 128 + (cp / 64) % 64 && out[3] == 128 + cp % 64))
+{
+  if (cp < 128U) {
+    out[0] = (uint8_t)cp;
+    return 1U;
   }
-  out[0] = (uint8_t)(cp | (n == 1 ? 0 : n == 2 ? 192 : n == 3 ? 224 : 240));
-  return n;
+  if (cp < 2048U) {
+    out[0] = (uint8_t)(192U + cp / 64U);
+    out[1] = (uint8_t)(128U + cp % 64U);
+    return 2U;
+  }
+  if (cp < 65536U) {
+    out[0] = (uint8_t)(224U + cp / 4096U);
+    out[1] = (uint8_t)(128U + (cp / 64U) % 64U);
+    out[2] = (uint8_t)(128U + cp % 64U);
+    return 3U;
+  }
+  out[0] = (uint8_t)(240U + cp / 262144U);
+  out[1] = (uint8_t)(128U + (cp / 4096U) % 64U);
+  out[2] = (uint8_t)(128U + (cp / 64U) % 64U);
+  out[3] = (uint8_t)(128U + cp % 64U);
+  return 4U;
 }
 
 typedef struct { uint32_t *s; size_t n; } fu_text;
@@ -59,11 +154,31 @@ static inline bool fu_cased(fu_text t, size_t i, bool forward) {
   return false;
 }
 
+/* The Hangul syllable that a leading jamo and a vowel, or an LV syllable and a trailing jamo, compose to (Unicode 3.12),
+ * or 0 when the pair is not such a Hangul pair. */
+static inline uint32_t fu_hangul_compose(uint32_t a, uint32_t b)
+  _ensures((a >= 4352 && a < 4371 && b >= 4449 && b < 4470) ==> return == 44032 + ((a - 4352) * 21 + b - 4449) * 28)
+  _ensures(!(a >= 4352 && a < 4371 && b >= 4449 && b < 4470) && a >= 44032 && a < 55204 && (a - 44032) % 28 == 0 &&
+           b > 4519 && b < 4547 ==> return == a + (b - 4519))
+  _ensures(!(a >= 4352 && a < 4371 && b >= 4449 && b < 4470) &&
+           !(a >= 44032 && a < 55204 && (a - 44032) % 28 == 0 && b > 4519 && b < 4547) ==> return == 0)
+{
+  if (a >= 4352U && a < 4371U && b >= 4449U && b < 4470U) return 44032U + ((a - 4352U) * 21U + b - 4449U) * 28U;
+  if (a >= 44032U && a < 55204U && (a - 44032U) % 28U == 0U && b > 4519U && b < 4547U) return a + (b - 4519U);
+  return 0U;
+}
+
+/* Whether a mark of combining class `cls` may compose with the last starter: one was seen (`n` output scalars) and
+ * no mark in between blocks it (the previous class `last` is 0 or lower). */
+static inline bool fu_may_compose(size_t n, uint32_t last, uint32_t cls)
+  _ensures(return == (n > 0 && (last == 0 || last < cls)))
+{
+  return n > 0U && (last == 0U || last < cls);
+}
+
 static inline uint32_t fu_compose(uint32_t a, uint32_t b) {
-  if (a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176)
-    return 0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28;
-  if (a >= 0xac00 && a < 0xd7a4 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3)
-    return a + (b - 0x11a7);
+  uint32_t hangul = fu_hangul_compose(a, b);
+  if (hangul) return hangul;
   uint64_t key = ((uint64_t)a << 21) | b;
   size_t lo = 0, hi = FU_COUNT(fu_pairs);
   while (lo < hi) {
@@ -101,7 +216,7 @@ static inline bool fu_normalize(femu_arena_t *arena, fu_text *t) {
   uint32_t last = 0;
   for (size_t i = 0; i < t->n; ++i) {
     uint32_t cp = s[i], cls = fu_prop(cp) >> 16;
-    uint32_t pair = n && (!last || last < cls) ? fu_compose(s[starter], cp) : 0;
+    uint32_t pair = fu_may_compose(n, last, cls) ? fu_compose(s[starter], cp) : 0;
     if (pair) s[starter] = pair;
     else {
       if (!cls) starter = n;

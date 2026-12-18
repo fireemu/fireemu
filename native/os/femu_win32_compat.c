@@ -1,5 +1,7 @@
 #include "femu_win32_compat.h"
 #include "femu_win32_poll_policy.h"
+#include "femu_win32_decide.h"
+#include "femu_bytes_decide.h"
 #include <bcrypt.h>
 #include <tlhelp32.h>
 
@@ -72,30 +74,11 @@ bool femu_win_is_socket(int fd) { return fd >= SOCKET_BASE && fd < SOCKET_BASE +
 SOCKET femu_win_socket_handle(int fd) { return femu_win_is_socket(fd) ? sockets[fd - SOCKET_BASE] : INVALID_SOCKET; }
 
 int femu_win_result(int rc) {
+  static const uint32_t codes[] = {WSAEWOULDBLOCK, WSAEINTR, WSAECONNRESET, WSAECONNREFUSED, WSAEADDRINUSE, WSAETIMEDOUT};
+  static const int errs[] = {EAGAIN, EINTR, ECONNRESET, ECONNREFUSED, EADDRINUSE, ETIMEDOUT, EIO};
   if (rc != SOCKET_ERROR)
     return rc;
-  switch (WSAGetLastError()) {
-  case WSAEWOULDBLOCK:
-    errno = EAGAIN;
-    break;
-  case WSAEINTR:
-    errno = EINTR;
-    break;
-  case WSAECONNRESET:
-    errno = ECONNRESET;
-    break;
-  case WSAECONNREFUSED:
-    errno = ECONNREFUSED;
-    break;
-  case WSAEADDRINUSE:
-    errno = EADDRINUSE;
-    break;
-  case WSAETIMEDOUT:
-    errno = ETIMEDOUT;
-    break;
-  default:
-    errno = EIO;
-  }
+  errno = errs[femu_win_code_index(codes, sizeof(codes) / sizeof(codes[0]), (uint32_t)WSAGetLastError())];
   return -1;
 }
 
@@ -138,18 +121,19 @@ int femu_win_close(int fd) {
 
 int fcntl(int fd, int op, ...) {
   HANDLE h = femu_win_is_socket(fd) ? (HANDLE)femu_win_socket_handle(fd) : handle(fd);
-  if (op == F_DUPFD_CLOEXEC) {
+  uint8_t kind = femu_win_fcntl_kind(op, F_DUPFD_CLOEXEC, F_SETFD, F_GETFD, F_GETFL, F_SETFL);
+  if (kind == 1U) {
     int copy = _dup(fd);
     if (copy < 0 || SetHandleInformation(handle(copy), HANDLE_FLAG_INHERIT, 0))
       return copy;
     _close(copy);
     return -1;
   }
-  if (op == F_SETFD)
+  if (kind == 2U)
     return SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) ? 0 : -1;
-  if (op == F_GETFD || op == F_GETFL)
+  if (kind == 3U)
     return 0;
-  if (op != F_SETFL) {
+  if (kind != 4U) {
     errno = EINVAL;
     return -1;
   }
@@ -177,12 +161,11 @@ ssize_t femu_win_read(int fd, void *buf, size_t n) {
       errno = EIO;
       return -1;
     }
-    if (!available) {
+    n = femu_win_pipe_take(n, available);
+    if (n == 0U) {
       errno = EAGAIN;
       return -1;
     }
-    if (n > available)
-      n = available;
   }
   int rc = _read(fd, buf, (unsigned)n);
   if (rc < 0 && GetLastError() == ERROR_NO_DATA)
@@ -286,22 +269,10 @@ int femu_win_poll(struct pollfd *fds, nfds_t count, int timeout, int(WSAAPI *wai
 }
 
 static int file_error(void) {
-  switch (GetLastError()) {
-  case ERROR_FILE_NOT_FOUND:
-  case ERROR_PATH_NOT_FOUND:
-    errno = ENOENT;
-    break;
-  case ERROR_ALREADY_EXISTS:
-  case ERROR_FILE_EXISTS:
-    errno = EEXIST;
-    break;
-  case ERROR_ACCESS_DENIED:
-  case ERROR_SHARING_VIOLATION:
-    errno = EACCES;
-    break;
-  default:
-    errno = EIO;
-  }
+  static const uint32_t codes[] = {ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_ALREADY_EXISTS,
+                                   ERROR_FILE_EXISTS, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+  static const int errs[] = {ENOENT, ENOENT, EEXIST, EEXIST, EACCES, EACCES, EIO};
+  errno = errs[femu_win_code_index(codes, sizeof(codes) / sizeof(codes[0]), (uint32_t)GetLastError())];
   return -1;
 }
 
@@ -311,17 +282,14 @@ static bool relative_path(int fd, const char *leaf, char path[PATH_MAX]) {
     errno = EBADF;
     return false;
   }
-  if (len >= 6 && !strncmp(path, "\\\\?\\", 4) && path[5] == ':') {
+  if (femu_win_verbatim_drive((const uint8_t *)path, len)) {
     memmove(path, path + 4, len - 3);
     len -= 4;
   }
   if (leaf) {
-    if (strpbrk(leaf, "/\\:")) {
-      errno = EINVAL;
-      return false;
-    }
-    if (strlen(leaf) + len + 2 > PATH_MAX) {
-      errno = ENAMETOOLONG;
+    uint8_t leaf_issue = femu_win_leaf((const uint8_t *)leaf, strlen(leaf), len, PATH_MAX);
+    if (leaf_issue != 0U) {
+      errno = leaf_issue == 1U ? EINVAL : ENAMETOOLONG;
       return false;
     }
     path[len++] = '\\';
@@ -333,8 +301,10 @@ static bool relative_path(int fd, const char *leaf, char path[PATH_MAX]) {
 int femu_win_open(const char *path, int flags, ...) {
   if (!strcmp(path, "/dev/null"))
     path = "NUL";
-  DWORD access = flags & O_RDWR ? GENERIC_READ | GENERIC_WRITE : flags & O_WRONLY ? GENERIC_WRITE : GENERIC_READ;
-  DWORD action = flags & O_CREAT ? (flags & O_EXCL ? CREATE_NEW : OPEN_ALWAYS) : OPEN_EXISTING;
+  static const DWORD accesses[] = {GENERIC_READ, GENERIC_WRITE, GENERIC_READ | GENERIC_WRITE};
+  static const DWORD actions[] = {OPEN_EXISTING, OPEN_ALWAYS, CREATE_NEW};
+  DWORD access = accesses[femu_win_open_access((flags & O_RDWR) != 0, (flags & O_WRONLY) != 0)];
+  DWORD action = actions[femu_win_open_action((flags & O_CREAT) != 0, (flags & O_EXCL) != 0)];
   DWORD attr = FILE_FLAG_BACKUP_SEMANTICS;
   if (flags & O_NOFOLLOW)
     attr |= FILE_FLAG_OPEN_REPARSE_POINT;
@@ -342,11 +312,11 @@ int femu_win_open(const char *path, int flags, ...) {
       CreateFileA(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, action, attr, NULL);
   if (h == INVALID_HANDLE_VALUE)
     return file_error();
-  BY_HANDLE_FILE_INFORMATION info;
-  if ((flags & (O_NOFOLLOW | O_DIRECTORY)) &&
-      (!GetFileInformationByHandle(h, &info) ||
-       ((flags & O_NOFOLLOW) && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) ||
-       ((flags & O_DIRECTORY) && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)))) {
+  BY_HANDLE_FILE_INFORMATION info = {0};
+  bool nofollow = (flags & O_NOFOLLOW) != 0, directory = (flags & O_DIRECTORY) != 0;
+  bool info_ok = (nofollow || directory) && GetFileInformationByHandle(h, &info);
+  if (femu_win_open_refused(nofollow, directory, info_ok, (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+                            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
     CloseHandle(h);
     errno = EACCES;
     return -1;
@@ -468,7 +438,7 @@ struct dirent *femu_win_readdir(DIR *dir) {
   }
   dir->first = false;
   size_t n = strlen(dir->data.cFileName);
-  if (n >= sizeof(dir->current.d_name)) {
+  if (!femu_u64_within(n, 0U, sizeof(dir->current.d_name) - 1U)) {
     errno = ENAMETOOLONG;
     return NULL;
   }
@@ -494,9 +464,7 @@ char *realpath(const char *path, char *out) {
   _close(fd);
   if (!ok)
     return NULL;
-  for (char *p = buf; *p; ++p)
-    if (*p == '\\')
-      *p = '/';
+  femu_win_forward_slashes((uint8_t *)buf, strlen(buf));
   return out ? strcpy(out, buf) : strdup(buf);
 }
 
@@ -530,8 +498,7 @@ static ssize_t positioned(int fd, void *buf, size_t len, off_t pos, bool writing
   ov.Offset = (DWORD)pos;
   ov.OffsetHigh = (DWORD)((uint64_t)pos >> 32);
   DWORD n;
-  if (len > INT_MAX)
-    len = INT_MAX;
+  len = (size_t)femu_win_pipe_take(len, INT_MAX);
   if (writing ? WriteFile(handle(fd), buf, (DWORD)len, &n, &ov) : ReadFile(handle(fd), buf, (DWORD)len, &n, &ov))
     return n;
   if (!writing && GetLastError() == ERROR_HANDLE_EOF)
@@ -547,9 +514,9 @@ ssize_t getline(char **line, size_t *cap, FILE *in) {
   int ch;
   while ((ch = fgetc(in)) != EOF) {
     if (!*line || n + 1 >= *cap) {
-      if (n > SIZE_MAX / 2 - 64)
+      uint64_t next = 0U;
+      if (!femu_win_line_next(n, &next))
         return -1;
-      size_t next = 2 * n + 128;
       char *p = realloc(*line, next);
       if (!p)
         return -1;
@@ -592,20 +559,18 @@ int asprintf(char **out, const char *format, ...) {
 char *strptime(const char *text, const char *fmt, struct tm *t) {
   if (strcmp(fmt, "%a, %d %b %Y %H:%M:%S GMT"))
     return NULL;
-  char month[4];
+  char month[4] = {0};
   int year, end = 0;
   if (sscanf(text, "%*3s, %2d %3s %4d %2d:%2d:%2d GMT%n", &t->tm_mday, month, &year, &t->tm_hour, &t->tm_min,
              &t->tm_sec, &end) != 6 ||
       !end)
     return NULL;
-  for (int i = 0; i < 12; ++i) {
-    if (!_strnicmp(month, &"JanFebMarAprMayJunJulAugSepOctNovDec"[3 * i], 3)) {
-      t->tm_year = year - 1900;
-      t->tm_mon = i;
-      return (char *)text + end;
-    }
-  }
-  return NULL;
+  uint32_t mon = femu_win_month((uint8_t)month[0], (uint8_t)month[1], (uint8_t)month[2]);
+  if (mon == 12U)
+    return NULL;
+  t->tm_year = year - 1900;
+  t->tm_mon = (int)mon;
+  return (char *)text + end;
 }
 
 bool femu_win_temp(char *dir, size_t cap) {
@@ -650,11 +615,7 @@ static bool append_arg(char **cursor, char *end, const char *arg) {
   while (true) {
     size_t slashes = strspn(arg, "\\");
     arg += slashes;
-    if (!*arg || *arg == '"')
-      slashes *= 2;
-    if (*arg == '"')
-      ++slashes;
-    if (slashes + 4 > (size_t)(end - p))
+    if (slashes > 32768U || !femu_win_quote_run(slashes, !*arg, *arg == '"', (size_t)(end - p), &slashes))
       return false;
     memset(p, '\\', slashes);
     p += slashes;
@@ -671,10 +632,10 @@ static bool append_arg(char **cursor, char *end, const char *arg) {
 static char *environment(char *const *env) {
   size_t len = 2;
   for (size_t i = 0; env[i]; ++i) {
-    size_t n = strlen(env[i]) + 1;
-    if (n > 32767 - len)
+    uint64_t next = 0U;
+    if (!femu_win_env_add(len, strlen(env[i]) + 1, &next))
       return NULL;
-    len += n;
+    len = (size_t)next;
   }
   char *block = calloc(1, len);
   if (!block)
@@ -692,10 +653,12 @@ pid_t femu_win_spawn(const char *program, char *const *args, char *const *env, c
                      int diagnostic) {
   char line[32768], *p = line;
   /* cmd.exe parses the /c tail itself, including embedded quotes. */
-  if (!strcmp(program, "cmd.exe") && args[1] && !strcmp(args[1], "/d") && args[2] && !strcmp(args[2], "/s") &&
-      args[3] && !strcmp(args[3], "/c") && args[4] && !args[5]) {
+  if (femu_bytes_eq((const uint8_t *)program, strlen(program), (const uint8_t *)"cmd.exe", 7U) && args[1] &&
+      femu_bytes_eq((const uint8_t *)args[1], strlen(args[1]), (const uint8_t *)"/d", 2U) && args[2] &&
+      femu_bytes_eq((const uint8_t *)args[2], strlen(args[2]), (const uint8_t *)"/s", 2U) && args[3] &&
+      femu_bytes_eq((const uint8_t *)args[3], strlen(args[3]), (const uint8_t *)"/c", 2U) && args[4] && !args[5]) {
     int n = snprintf(line, sizeof line, "cmd.exe /d /s /c \"%s\" ", args[4]);
-    if (n < 0 || (size_t)n >= sizeof line) {
+    if (!femu_text_fits(n, sizeof line, false)) {
       errno = E2BIG;
       return -1;
     }
@@ -802,7 +765,7 @@ pid_t waitpid(pid_t pid, int *status, int flags) {
     return -1;
   }
   if (status)
-    *status = code > INT_MAX ? 1 : (int)code;
+    *status = femu_win_exit_status(code);
   *slot = c->next;
   CloseHandle(c->process);
   CloseHandle(c->job);
@@ -824,7 +787,7 @@ int kill(pid_t pid, int sig) {
     }
   }
   for (child *c = children; c; c = c->next) {
-    if (pid != c->pid && pid != -c->pid)
+    if (!femu_win_child_matches(pid, c->pid))
       continue;
     if (!sig)
       return 0;

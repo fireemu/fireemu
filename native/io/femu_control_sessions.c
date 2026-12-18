@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "pal.h"
+#include "femu_control_decide.h"
 
 /* Session, project and bucket names: lowercase letters and digits, plus '-' (IDs), '-', '_' and '.' (buckets), or
  * letters of both cases, digits, '-', '_' and '.' (API keys). */
@@ -92,6 +93,9 @@ static size_t session_bucket_bad_at(_array const uint8_t *s, size_t len)
 #include "femu_session_lookup.inc"
 #include "femu_fault_plan.h"
 
+/* The saturating byte and capacity sums (femu_u64_sat_add) work in uint64_t and are stored in size_t. */
+_Static_assert(sizeof(size_t) == sizeof(uint64_t), "size_t is 64 bits");
+
 femu_fault_plan_t *femu_fault_lookup(femu_session_registry_t *reg, femu_slice_t project) {
   if (!reg) return NULL;
   const session_t *row = find_project(reg, project);
@@ -119,7 +123,7 @@ static void session_release(session_t *s) {
 
 femu_session_registry_t *femu_sessions_create(const char *default_project, bool require_demo_prefix) {
   size_t n = default_project != NULL ? strlen(default_project) : 0U;
-  if (n > FEMU_SESSION_ID_MAX) return NULL;
+  if (!femu_u64_within(n, 0U, FEMU_SESSION_ID_MAX)) return NULL;
   femu_session_registry_t *reg = (femu_session_registry_t *)calloc(1U, sizeof(*reg));
   if (reg == NULL) return NULL;
   if (n > 0U) memcpy(reg->default_project, default_project, n);
@@ -271,10 +275,10 @@ static bool copy_sorted_set(const femu_slice_t *items, size_t count, char ***out
     size_t at = 0U;
     bool present = false;
     for (; at < n; at++) {
+      const uint8_t *held = (const uint8_t *)set[at];
       size_t len = strlen(set[at]);
-      size_t common = len < items[i].len ? len : items[i].len;
-      int order = common > 0U ? memcmp(set[at], items[i].ptr, common) : 0;
-      if (order == 0) order = len < items[i].len ? -1 : (len > items[i].len ? 1 : 0);
+      size_t k = femu_bytes_common(held, len, items[i].ptr, items[i].len);
+      int order = femu_bytes_order(k, len, items[i].len, k < len ? held[k] : 0U, k < items[i].len ? items[i].ptr[k] : 0U);
       if (order == 0) present = true;
       if (order >= 0) break;
     }
@@ -301,7 +305,7 @@ static uint16_t sessions_add(femu_session_registry_t *reg, const femu_session_re
     return refuse(message, message_cap, 400U,
                   "INVALID_ARGUMENT : project must be lowercase letters, digits and dashes (1..=63)");
   }
-  if (reg->require_demo_prefix && (project.len < 5U || memcmp(project.ptr, "demo-", 5U) != 0)) {
+  if (reg->require_demo_prefix && !femu_bytes_prefix(project.ptr, project.len, (const uint8_t *)"demo-", 5U, 0U)) {
     return refuse(message, message_cap, 400U,
                   "INVALID_ARGUMENT : projects must start with demo- (projects.requireDemoPrefix)");
   }
@@ -405,7 +409,7 @@ uint16_t femu_sessions_remove(femu_session_registry_t *reg, femu_slice_t name) {
 }
 
 bool femu_sessions_consistent(const femu_session_registry_t *reg) {
-  if (reg->count < 1U || reg->count > FEMU_SESSIONS_MAX) return false;
+  if (!femu_u64_within(reg->count, 1U, FEMU_SESSIONS_MAX)) return false;
   bool has_default = false;
   for (size_t i = 0U; i < reg->count; i++) {
     const session_t *s = &reg->rows[i];
@@ -479,14 +483,9 @@ static bool route_reply(femu_server_route_reply_t *reply, uint16_t status, const
     return true;
   }
   reply->status = status;
-  reply->reason = status == 200U   ? "OK"
-                  : status == 400U ? "Bad Request"
-                  : status == 404U ? "Not Found"
-                  : status == 405U ? "Method Not Allowed"
-                  : status == 409U ? "Conflict"
-                  : status == 429U ? "Too Many Requests"
-                  : status == 501U ? "Not Implemented"
-                                   : "Internal Server Error";
+  static const char *const reasons[] = {"OK", "Bad Request", "Not Found", "Method Not Allowed", "Conflict",
+                                        "Too Many Requests", "Not Implemented", "Internal Server Error"};
+  reply->reason = reasons[femu_ctl_reason(status)];
   reply->body = femu_slice_from_bytes((const uint8_t *)o->buf, o->len);
   return true;
 }
@@ -521,13 +520,13 @@ static bool reply_session_clock(femu_server_t *srv, femu_server_route_reply_t *r
   if (femu_format_control_instant(now, rfc) != FEMU_CLOCK_OK) memcpy(rfc, "out-of-range", 13U);
   out_t o;
   (void)out_init(&o, &srv->scratch_arena, 256U + FEMU_RFC3339_MAX_BYTES);
+  static const char *const flags[] = {"false", "true"}, *const editions[] = {"standard", "enterprise"};
   char text[192 + FEMU_RFC3339_MAX_BYTES];
   (void)snprintf(text, sizeof(text),
                  "{\"clock\":{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s},\"edition\":\"%s\","
                  "\"requireDemoPrefix\":%s,\"session\":\"",
-                 (unsigned)srv->clock.backwards_sets, rfc, srv->clock.following ? "true" : "false",
-                 srv->services.profile.firestore_enterprise ? "enterprise" : "standard",
-                 reg->require_demo_prefix ? "true" : "false");
+                 (unsigned)srv->clock.backwards_sets, rfc, flags[srv->clock.following != 0],
+                 editions[srv->services.profile.firestore_enterprise != 0], flags[reg->require_demo_prefix != 0]);
   out_puts(&o, text);
   out_put(&o, (const char *)session.ptr, session.len);
   out_puts(&o, "\"}");
@@ -547,8 +546,8 @@ static void out_string_array(out_t *o, char *const *items, size_t count) {
 static bool reply_session_list(femu_server_t *srv, femu_server_route_reply_t *reply, const femu_session_registry_t *reg) {
   size_t cap = 32U;
   for (size_t i = 0U; i < reg->count; i++) {
-    cap += 64U + 2U * (FEMU_SESSION_ID_MAX + 1U);
-    for (size_t k = 0U; k < reg->rows[i].bucket_count; k++) cap += strlen(reg->rows[i].buckets[k]) + 3U;
+    cap = femu_u64_sat_add(cap, 64U + 2U * (FEMU_SESSION_ID_MAX + 1U));
+    for (size_t k = 0U; k < reg->rows[i].bucket_count; k++) cap = femu_u64_sat_add(cap, strlen(reg->rows[i].buckets[k]) + 3U);
   }
   out_t o;
   (void)out_init(&o, &srv->scratch_arena, cap);
@@ -574,7 +573,8 @@ static bool read_string_list(femu_arena_t *arena, const femu_json_val_t *body, c
   *is_string = NULL;
   *count = 0U;
   const femu_json_val_t *v = body != NULL ? femu_json_object_get(body, femu_slice_from_cstr(key)) : NULL;
-  if (v == NULL || v->kind != FEMU_JSON_ARRAY || v->u.array_val.count == 0U) return true;
+  if (!femu_ctl_list_present(v != NULL, v != NULL && v->kind == FEMU_JSON_ARRAY,
+                             v != NULL && v->kind == FEMU_JSON_ARRAY ? v->u.array_val.count : 0U)) return true;
   size_t n = v->u.array_val.count;
   femu_slice_t *slices = (femu_slice_t *)femu_arena_alloc(arena, n * sizeof(*slices));
   bool *flags = (bool *)femu_arena_alloc(arena, n * sizeof(*flags));
@@ -623,7 +623,7 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
   femu_ps_port_reset_scope(srv, &request.project);
   /* The answer repeats `buckets` as they were sent (order and repeats), the registry keeps the set. */
   size_t cap = 96U + 2U * (FEMU_SESSION_ID_MAX + 1U);
-  for (size_t i = 0U; i < request.bucket_count; i++) cap += request.buckets[i].len + 3U;
+  for (size_t i = 0U; i < request.bucket_count; i++) cap = femu_u64_sat_add(cap, request.buckets[i].len + 3U);
   femu_slice_t session = request.has_name ? request.name : request.project;
   out_t o;
   (void)out_init(&o, arena, cap);
@@ -687,9 +687,11 @@ static void append_snapshot_resources(femu_sbuf_t *buf, const femu_cow_btree_t *
   }
 
   (void)femu_sbuf_puts(buf, "{\"service\":\"snapshots\",\"gauges\":[");
-  append_resource_gauge(buf, "snapshots.retained", "logical", "count", count,
-                        store != NULL ? FEMU_BTREE_MAX_SNAPSHOTS : FEMU_SESSION_SNAPSHOTS_MAX);
-  if (named != NULL || count == 0U) {
+  uint64_t limit = 0U;
+  bool bytes_gauge = femu_ctl_snapshot_gauges(store != NULL, named != NULL, count, FEMU_BTREE_MAX_SNAPSHOTS,
+                                              FEMU_SESSION_SNAPSHOTS_MAX, &limit);
+  append_resource_gauge(buf, "snapshots.retained", "logical", "count", count, limit);
+  if (bytes_gauge) {
     (void)femu_sbuf_put_byte(buf, ',');
     append_resource_gauge(buf, "snapshots.retained_bytes", "estimate", "bytes",
                           named != NULL ? femu_session_snapshots_bytes(named) : 0U,
@@ -805,20 +807,20 @@ static void config_resources(femu_server_t *srv, resource_roots_t *rc) {
       const femu_rc_version_t *v = store->versions[j];
       if (!v) continue;
       count++;
-      bytes += sizeof(empty) - 1 + 128;
+      bytes = femu_u64_sat_add(bytes, sizeof(empty) - 1 + 128);
       femu_arena_reset_state(&arena);
       for (size_t k = 0; k < 3; k++) {
         const femu_json_val_t *field = femu_json_object_get(&v->root, femu_slice_from_cstr(fields[k]));
         if (!field || field->kind == FEMU_JSON_NULL) continue;
         femu_slice_t json;
         if (femu_json_write(field, &arena, &json) != FEMU_JSON_OK) rc->items.oom = true;
-        else bytes += json.len - 2;
+        else bytes = femu_u64_sat_add(bytes, json.len - 2);
       }
       const femu_json_val_t *version = femu_json_object_get(&v->root, femu_slice_from_cstr("version"));
       const femu_json_val_t *desc = femu_json_object_get(version, femu_slice_from_cstr("description"));
-      if (desc && desc->kind == FEMU_JSON_STRING) bytes += desc->u.str_val.len;
+      if (desc && desc->kind == FEMU_JSON_STRING) bytes = femu_u64_sat_add(bytes, desc->u.str_val.len);
     }
-    if (!count) bytes += sizeof(empty) - 1 + 128;
+    if (!count) bytes = femu_u64_sat_add(bytes, sizeof(empty) - 1 + 128);
     if (i) femu_sbuf_put_byte(&rc->gauges, ',');
     append_resource_gauge(&rc->gauges, i ? "server.versions" : "client.versions", "logical", "count", count, FEMU_RC_LIMIT);
   }
@@ -862,7 +864,7 @@ static bool history_document(femu_slice_t key, femu_slice_t value, void *context
   else usage->historical += size;
   for (size_t j = i + 1; j < usage->count; j++)
     if (femu_btree_get(usage->views[j], key, &other)) return !usage->failed;
-  usage->overhead += key.len + 32 + (i + 1 == usage->count ? 7 : 4) * 16;
+  usage->overhead = femu_u64_sat_add(usage->overhead, femu_ctl_history_overhead(key.len, i + 1 == usage->count));
   return !usage->failed;
 }
 
@@ -893,12 +895,11 @@ typedef struct {
 
 static bool bucket_object(femu_slice_t key, femu_slice_t value, void *context) {
   bucket_usage_t *usage = context;
-  if (key.len <= 4) return true;
-  bool live = !memcmp(key.ptr, "obj/", 4);
-  if (!live && memcmp(key.ptr, "ver/", 4)) return true;
-  const uint8_t *end = memchr(key.ptr + 4, '/', key.len - 4);
-  if (!end) return true;
-  femu_slice_t name = femu_slice_from_bytes(key.ptr + 4, (size_t)(end - key.ptr) - 4);
+  size_t name_end = 4U;
+  uint8_t key_kind = femu_ctl_bucket_key(key.ptr, key.len, &name_end);
+  if (key_kind == 0U) return true;
+  bool live = key_kind == 1U;
+  femu_slice_t name = femu_slice_from_bytes(key.ptr + 4, name_end - 4U);
   if (usage->sessions && !slice_is(usage->scope, femu_sessions_project_of_bucket(usage->sessions, name))) return true;
   uint64_t bytes = femu_storage_quota_record_size(value);
   usage->bytes += bytes;
@@ -1076,7 +1077,7 @@ static void collect_resources(femu_server_t *srv, femu_sbuf_t *buf, const char *
 }
 
 void femu_control_resources(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session, bool get) {
-  const bool is_default = slice_is(session, "default");
+  const bool is_default = femu_bytes_eq(session.ptr, session.len, (const uint8_t *)"default", 7U);
   const char *project = is_default ? srv->project_id :
                         srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
   if (project == NULL) {
@@ -1249,8 +1250,10 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
   }
   if (projected != 0U) return reply_snapshot_byte_budget(srv, reply, session, projected);
   const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
-  if (st == 429U) return reply_snapshot_budget(srv, reply, session, snaps != NULL ? snaps->count : 0U);
-  if (st != 200U || snaps == NULL) return route_error(srv, reply, st == 200U ? 500U : st, st == 400U ? kSnapshotNameRequired : "INTERNAL");
+  uint32_t reply_status = st;
+  uint8_t outcome = femu_ctl_snapshot_outcome(st, true, snaps != NULL, &reply_status);
+  if (outcome == 2U) return reply_snapshot_budget(srv, reply, session, snaps != NULL ? snaps->count : 0U);
+  if (outcome != 0U) return route_error(srv, reply, (uint16_t)reply_status, st == 400U ? kSnapshotNameRequired : "INTERNAL");
   uint64_t bytes = 0U;
   bool has_appcheck = false;
   for (size_t i = 0U; i < snaps->count; i++) {
@@ -1286,8 +1289,10 @@ static bool reply_snapshot_restore(femu_server_t *srv, femu_server_route_reply_t
     femu_ps_error_reset(&ps_error);
     return replied;
   }
-  if (st == 404U) return reply_no_snapshot(srv, reply, name);
-  if (st != 200U) return route_error(srv, reply, st, "INTERNAL");
+  uint32_t reply_status = st;
+  uint8_t outcome = femu_ctl_snapshot_outcome(st, false, true, &reply_status);
+  if (outcome == 1U) return reply_no_snapshot(srv, reply, name);
+  if (outcome != 0U) return route_error(srv, reply, (uint16_t)reply_status, "INTERNAL");
   reply->notify_listeners = true;
   if (pubsub != NULL) femu_ps_port_invalidate_delivery(srv);
   char text[256U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
@@ -1300,8 +1305,10 @@ static bool reply_snapshot_drop(femu_server_t *srv, femu_server_route_reply_t *r
                                 femu_slice_t session, femu_slice_t name) {
   size_t retained = 0U;
   uint16_t st = femu_session_snap_name_ok(name) ? femu_session_scope_drop(reg, session, name, &retained) : 404U;
-  if (st == 404U) return reply_no_snapshot(srv, reply, name);
-  if (st != 200U) return route_error(srv, reply, st, "INTERNAL");
+  uint32_t reply_status = st;
+  uint8_t outcome = femu_ctl_snapshot_outcome(st, false, true, &reply_status);
+  if (outcome == 1U) return reply_no_snapshot(srv, reply, name);
+  if (outcome != 0U) return route_error(srv, reply, (uint16_t)reply_status, "INTERNAL");
   const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
   char text[384U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
   (void)snprintf(text, sizeof(text),
@@ -1317,27 +1324,27 @@ static bool reply_snapshot_drop(femu_server_t *srv, femu_server_route_reply_t *r
 static bool named_session_route(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
                                 femu_session_registry_t *reg, femu_slice_t session, const char *project, femu_slice_t action,
                                 femu_i128_t now) {
-  femu_slice_t m = req->method;
-  if (slice_is(action, "/reset")) {
-    if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
+  uint8_t verb = femu_ctl_method(req->method.ptr, req->method.len);
+  if (femu_bytes_eq(action.ptr, action.len, (const uint8_t *)"/reset", 6U)) {
+    if (verb != FEMU_CTL_POST) return route_error(srv, reply, 404U, "NOT_FOUND");
     return reply_session_reset(srv, reply, reg, session, project);
   }
-  if (slice_is(action, "/snapshots")) {
-    if (slice_is(m, "GET")) return reply_snapshot_list(srv, reply, femu_session_scope_snapshots(reg, session), session);
-    if (slice_is(m, "POST")) return reply_snapshot_capture(srv, req, reply, reg, session, now);
+  if (femu_bytes_eq(action.ptr, action.len, (const uint8_t *)"/snapshots", 10U)) {
+    if (verb == FEMU_CTL_GET) return reply_snapshot_list(srv, reply, femu_session_scope_snapshots(reg, session), session);
+    if (verb == FEMU_CTL_POST) return reply_snapshot_capture(srv, req, reply, reg, session, now);
     return route_error(srv, reply, 404U, "NOT_FOUND");
   }
   static const char kItem[] = "/snapshots/";
   size_t n = sizeof(kItem) - 1U;
-  if (action.len > n && memcmp(action.ptr, kItem, n) == 0) {
+  if (femu_bytes_prefix(action.ptr, action.len, (const uint8_t *)kItem, n, 1U)) {
     femu_slice_t name = femu_slice_from_bytes(action.ptr + n, action.len - n);
     static const char kRestore[] = ":restore";
     size_t r = sizeof(kRestore) - 1U;
-    if (name.len > r && memcmp(name.ptr + name.len - r, kRestore, r) == 0) {
-      if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
+    if (femu_bytes_suffix(name.ptr, name.len, (const uint8_t *)kRestore, r, 1U)) {
+      if (verb != FEMU_CTL_POST) return route_error(srv, reply, 404U, "NOT_FOUND");
       return reply_snapshot_restore(srv, reply, reg, session, femu_slice_from_bytes(name.ptr, name.len - r));
     }
-    if (slice_is(m, "DELETE")) return reply_snapshot_drop(srv, reply, reg, session, name);
+    if (verb == FEMU_CTL_DELETE) return reply_snapshot_drop(srv, reply, reg, session, name);
     return route_error(srv, reply, 404U, "NOT_FOUND");
   }
   /* The asynchronous wait route is handled before dispatch to this table. */
@@ -1437,7 +1444,8 @@ static const char *put_fault_rule(femu_sbuf_t *buf, const femu_json_val_t *rule)
 static bool fault_plan_route(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
                              session_t *row) {
   char text[384];
-  if (slice_is(req->method, "GET")) {
+  uint8_t verb = femu_ctl_method(req->method.ptr, req->method.len);
+  if (verb == FEMU_CTL_GET) {
     femu_sbuf_t buf;
     femu_sbuf_init(&buf, &srv->scratch_arena, 256U);
     (void)femu_sbuf_puts(&buf, "{\"session\":");
@@ -1451,7 +1459,7 @@ static bool fault_plan_route(femu_server_t *srv, const femu_http1_req_t *req, fe
     return true;
   }
   femu_fault_plan_t *next = NULL;
-  if (slice_is(req->method, "PUT")) {
+  if (verb == FEMU_CTL_PUT) {
     femu_json_val_t body = {.kind = FEMU_JSON_OBJECT};
     if (req->body.len != 0U && femu_json_parse_preserve_number_kinds(req->body, &srv->scratch_arena, &body) != FEMU_JSON_OK)
       return route_error(srv, reply, 400U, "INVALID_JSON_PAYLOAD");
@@ -1481,7 +1489,7 @@ static bool fault_plan_route(femu_server_t *srv, const femu_http1_req_t *req, fe
     femu_sbuf_free(&buf);
     if (!next) return route_error(srv, reply, 500U, "INTERNAL");
     snprintf(text, sizeof(text), "{\"session\":\"%s\",\"installed\":true,\"rules\":%zu}", row->name, rules->u.array_val.count);
-  } else if (slice_is(req->method, "DELETE")) {
+  } else if (verb == FEMU_CTL_DELETE) {
     snprintf(text, sizeof(text), "{\"session\":\"%s\",\"installed\":false}", row->name);
   } else return route_error(srv, reply, 405U, "METHOD_NOT_ALLOWED");
   (void)reply_json(srv, reply, 200U, text);
@@ -1629,12 +1637,13 @@ static void put_database_name(femu_sbuf_t *buf, const femu_missing_report_t *r) 
 static bool missing_indexes_route(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t method,
                                   const char *project) {
   char text[256];
-  if (slice_is(method, "DELETE")) {
+  uint8_t verb = femu_ctl_method(method.ptr, method.len);
+  if (verb == FEMU_CTL_DELETE) {
     size_t cleared = femu_services_clear_missing(&srv->services, project);
     snprintf(text, sizeof(text), "{\"cleared\":%zu}", cleared);
     return reply_json(srv, reply, 200U, text);
   }
-  if (!slice_is(method, "GET"))
+  if (verb != FEMU_CTL_GET)
     return route_error(srv, reply, 400U, "INVALID_ARGUMENT : the missing-index reports are read with GET and cleared with DELETE");
   if (srv->services.profile.kind != FEMU_PROFILE_STRICT || srv->bound_firestore_port == 0U)
     return route_error(srv, reply, 409U, "FAILED_PRECONDITION : missing composite indexes (firestore.missingIndexes) are reported only under the strict profile with Firestore selected; the emulator profile assumes every index, and nothing is reported when Firestore is not selected");
@@ -1647,7 +1656,7 @@ static bool missing_indexes_route(femu_server_t *srv, femu_server_route_reply_t 
   for (const femu_missing_report_t *r = head; r != NULL; r = r->next) {
     if (project != NULL && strcmp(r->project, project) != 0) continue;
     if (r->dropped > 0U) {
-      dropped = r->dropped > UINT64_MAX - dropped ? UINT64_MAX : dropped + r->dropped;
+      dropped = femu_u64_sat_add(dropped, r->dropped);
       continue;
     }
     if (count++ > 0U) (void)femu_sbuf_put_byte(&buf, ',');

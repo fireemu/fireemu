@@ -4,8 +4,8 @@
 #include "femu_stream_initial.h"
 #include "femu_stream_keepalive.h"
 
-#ifndef C2PULSE
-#include <stdlib.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 /* The socket queue owns the copied bytes; this keeps the rest of an admitted stream body alive. */
 typedef struct {
@@ -30,6 +30,37 @@ typedef struct {
   uint32_t trailing_ticks;
   bool exhausted;
 } femu_stream_queue_t;
+
+/* Count the keepalive ticks due since the mark, admit as many as `limit` leaves room for, and mark the queue exhausted
+ * when some had no room. An exhausted queue does not change. */
+static inline void femu_stream_queue_tick(femu_stream_queue_t *queue, uint64_t now, uint32_t period, uint32_t limit)
+  _requires(period > 0 && queue->pending <= limit)
+  _ensures(queue->head == _old(queue->head) && queue->tail == _old(queue->tail))
+  _ensures((_old(queue->exhausted) || now < _old(queue->mark_ms) || (now - _old(queue->mark_ms)) / period == 0) ==>
+           (queue->exhausted == _old(queue->exhausted) && queue->mark_ms == _old(queue->mark_ms)
+            && queue->pending == _old(queue->pending) && queue->trailing_ticks == _old(queue->trailing_ticks)))
+  _ensures((!_old(queue->exhausted) && now >= _old(queue->mark_ms) && (now - _old(queue->mark_ms)) / period > 0) ==>
+           ((_specint)queue->pending - (_specint)_old(queue->pending)
+              == ((now - _old(queue->mark_ms)) / period <= limit - _old(queue->pending)
+                  ? (_specint)((now - _old(queue->mark_ms)) / period) : (_specint)limit - (_specint)_old(queue->pending))
+            && queue->exhausted == ((now - _old(queue->mark_ms)) / period > limit - _old(queue->pending))
+            && _old(queue->mark_ms) <= queue->mark_ms && queue->mark_ms <= now && now - queue->mark_ms < period
+            && (_specint)queue->trailing_ticks == ((_specint)_old(queue->trailing_ticks) + (_specint)queue->pending
+                                                   - (_specint)_old(queue->pending)) % 4294967296))
+  _ensures(queue->pending <= limit)
+{
+  if (queue->exhausted) return;
+  uint64_t due = femu_stream_keepalive_due(queue->mark_ms, now, period);
+  if (due == 0U) return;
+  uint32_t accepted = femu_stream_keepalive_admit(queue->pending, limit, due);
+  queue->mark_ms = femu_stream_keepalive_mark(queue->mark_ms, now, period);
+  queue->trailing_ticks += accepted;
+  queue->pending += accepted;
+  queue->exhausted = due > accepted;
+}
+
+#ifndef C2PULSE
+#include <stdlib.h>
 
 static inline bool femu_stream_queue_push(femu_stream_queue_t *queue, uint32_t limit, size_t *retained, size_t budget,
                                            uint8_t **owner, size_t len, size_t capacity) {
@@ -76,16 +107,6 @@ static inline void femu_stream_queue_discard(femu_stream_queue_t *queue, size_t 
   *queue = (femu_stream_queue_t){0};
 }
 
-static inline void femu_stream_queue_tick(femu_stream_queue_t *queue, uint64_t now, uint32_t period, uint32_t limit) {
-  if (queue->exhausted) return;
-  uint64_t due = femu_stream_keepalive_due(queue->mark_ms, now, period);
-  if (due == 0U) return;
-  uint32_t accepted = femu_stream_keepalive_admit(queue->pending, limit, due);
-  queue->mark_ms = femu_stream_keepalive_mark(queue->mark_ms, now, period);
-  queue->trailing_ticks += accepted;
-  queue->pending += accepted;
-  queue->exhausted = due > accepted;
-}
 
 #endif
 #endif

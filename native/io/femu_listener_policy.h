@@ -63,7 +63,8 @@ typedef int (*femu_listen_fn)(uint16_t, uint16_t *);
 typedef void (*femu_close_fn)(int *);
 
 static inline int femu_choose_control_listener(bool disabled, uint16_t requested, uint16_t *ports, size_t count,
-                                               uint16_t *bound, femu_listen_fn pick, femu_close_fn release) {
+                                               uint16_t *bound, int (*pick)(uint16_t, uint16_t *),
+                                               void (*release)(int *)) {
   if (!disabled) return pick(requested, bound);
   /* Hold rejected listeners until the search ends so the kernel cannot offer the same port again. */
   int held[FEMU_CONTROL_PICK_LIMIT];

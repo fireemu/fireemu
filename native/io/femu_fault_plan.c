@@ -1,4 +1,6 @@
 #include "pal.h"
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Count one more, saturating at the largest uint64. */
@@ -10,6 +12,36 @@ uint64_t femu_fault_increment(uint64_t value)
   return value;
 }
 
+/* The ring slot of the `i`-th fired record after `start` in a history of 1000 records. */
+static inline size_t femu_fault_slot(size_t start, size_t i)
+  _requires(start < 1000 && i < 1000)
+  _ensures(return < 1000 && return == (start + i) % 1000)
+{
+  return (start + i) % 1000U;
+}
+
+/* The words of an action type: "returnError", "delay", "duplicate". */
+#define FEMU_FAULT_RETURN_ERROR(s) ((s)[0] == 114 && (s)[1] == 101 && (s)[2] == 116 && (s)[3] == 117 && (s)[4] == 114 && \
+  (s)[5] == 110 && (s)[6] == 69 && (s)[7] == 114 && (s)[8] == 114 && (s)[9] == 111 && (s)[10] == 114)
+#define FEMU_FAULT_DELAY(s) ((s)[0] == 100 && (s)[1] == 101 && (s)[2] == 108 && (s)[3] == 97 && (s)[4] == 121)
+#define FEMU_FAULT_DUPLICATE(s) ((s)[0] == 100 && (s)[1] == 117 && (s)[2] == 112 && (s)[3] == 108 && (s)[4] == 105 && \
+  (s)[5] == 99 && (s)[6] == 97 && (s)[7] == 116 && (s)[8] == 101)
+
+/* How a fired action is labelled: 1 returnError (also for a missing or null type, which matches any word), 2 delay,
+ * 3 duplicate, 0 any other type, written as its text. */
+static inline uint8_t femu_fault_action_kind(bool any, _array const uint8_t *type, size_t len)
+  _requires(type._length == len)
+  _ensures(return <= 3)
+  _ensures(return == (any ? 1 : (len == 11 && FEMU_FAULT_RETURN_ERROR(type)) ? 1 :
+                      (len == 5 && FEMU_FAULT_DELAY(type)) ? 2 : (len == 9 && FEMU_FAULT_DUPLICATE(type)) ? 3 : 0))
+{
+  if (any) return 1U;
+  if (len == 11U && FEMU_FAULT_RETURN_ERROR(type)) return 1U;
+  if (len == 5U && FEMU_FAULT_DELAY(type)) return 2U;
+  if (len == 9U && FEMU_FAULT_DUPLICATE(type)) return 3U;
+  return 0U;
+}
+
 #ifndef C2PULSE
 #include "femu_fault_plan.h"
 #include "femu_server.h"
@@ -18,6 +50,7 @@ uint64_t femu_fault_increment(uint64_t value)
 #include <strings.h>
 
 #define HISTORY 1000U
+_Static_assert(HISTORY == 1000U, "femu_fault_slot assumes a history of 1000 records");
 
 typedef struct counter {
   struct counter *next;
@@ -118,7 +151,7 @@ bool femu_fault_clone(const femu_fault_plan_t *source, femu_fault_plan_t **out) 
   copy->dropped = source->dropped;
   /* Records borrow counter keys. Rebind both names, including the function suffix of op|fn. */
   for (size_t i = 0; i < source->count; i++) {
-    size_t slot = (source->start + i) % HISTORY;
+    size_t slot = femu_fault_slot(source->start, i);
     const record_t *r = &source->records[slot];
     record_t *dest = &copy->records[slot];
     *dest = *r;
@@ -156,7 +189,7 @@ uint64_t femu_fault_snapshot_bytes(const femu_fault_plan_t *p) {
   }
   for (const counter_t *c = p->counters; c; c = c->next) bytes += 128 + 32 + strlen(c->key);
   for (size_t i = 0; i < p->count; i++) {
-    const record_t *record = &p->records[(p->start + i) % HISTORY];
+    const record_t *record = &p->records[femu_fault_slot(p->start, i)];
     const femu_json_val_t *rule = &rules->u.array_val.items[record->rule_index];
     bytes += 96 + strlen(record->operation) + (record->function ? strlen(record->function) : 0) +
              string_bytes(field(rule, "action"), "code");
@@ -174,7 +207,7 @@ void femu_fault_report(const femu_fault_plan_t *p, femu_sbuf_t *b) {
   femu_sbuf_puts(b, ",\"fired\":[");
   char text[128];
   for (size_t i = 0; p && i < p->count; i++) {
-    const record_t *r = &p->records[(p->start + i) % HISTORY];
+    const record_t *r = &p->records[femu_fault_slot(p->start, i)];
     if (i) femu_sbuf_put_byte(b, ',');
     femu_sbuf_puts(b, "{\"operation\":");
     quote(b, r->operation);
@@ -188,7 +221,10 @@ void femu_fault_report(const femu_fault_plan_t *p, femu_sbuf_t *b) {
     const femu_json_val_t *rules = field(&p->root, "rules");
     const femu_json_val_t *action = field(&rules->u.array_val.items[r->rule_index], "action");
     const femu_json_val_t *type = field(action, "type");
-    if (matches(type, "returnError")) {
+    bool typed = type != NULL && type->kind == FEMU_JSON_STRING;
+    uint8_t kind = femu_fault_action_kind(type == NULL || type->kind == FEMU_JSON_NULL, typed ? type->u.str_val.ptr : NULL,
+                                          typed ? type->u.str_val.len : 0U);
+    if (kind == 1U) {
       femu_slice_t code = field(action, "code")->u.str_val;
       static const char prefix[] = "returnError ";
       size_t len = sizeof(prefix) - 1 + code.len;
@@ -197,10 +233,10 @@ void femu_fault_report(const femu_fault_plan_t *p, femu_sbuf_t *b) {
       memcpy(label, prefix, sizeof(prefix) - 1);
       memcpy(label + sizeof(prefix) - 1, code.ptr, code.len);
       femu_sbuf_put_json_str(b, femu_slice_from_bytes(label, len));
-    } else if (matches(type, "delay")) {
+    } else if (kind == 2U) {
       snprintf(text, sizeof(text), "delay %" PRIu64 "s", number(field(action, "seconds")));
       quote(b, text);
-    } else if (matches(type, "duplicate")) {
+    } else if (kind == 3U) {
       snprintf(text, sizeof(text), "duplicate x%" PRIu64, number(field(action, "count")));
       quote(b, text);
     } else femu_sbuf_put_json_str(b, type->u.str_val);
@@ -261,10 +297,10 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
     const femu_json_val_t *a = field(rule, "action"), *type = field(a, "type");
     uint64_t seconds = number(field(a, "seconds")), copies = number(field(a, "count"));
     if (p->count == HISTORY) {
-      p->start = (p->start + 1) % HISTORY;
+      p->start = femu_fault_slot(p->start, 1U);
       p->dropped = femu_fault_increment(p->dropped);
     } else p->count++;
-    record_t *r = &p->records[(p->start + p->count - 1) % HISTORY];
+    record_t *r = &p->records[femu_fault_slot(p->start, p->count - 1U)];
     r->operation = global->key;
     r->occurrence = global->value;
     r->local = local ? local->value : 0;

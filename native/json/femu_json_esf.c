@@ -226,6 +226,45 @@ _include_pulse(FemuEsfGrammar,
     if to > 0 then (value_stop s k (to - 1); value_nonneg s (to - 1))
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
+/* The token after a list entry (fs_js_token_at numbering, `close` 7 for an object and 9 for an array): 0 unknown, 1 the
+ * close, 2 a comma, 3 anything else. */
+static inline uint8_t fs_js_after_entry(uint8_t tok, uint8_t close)
+  _ensures(return == (tok == 0 ? 0 : (tok == close ? 1 : (tok == 11 ? 2 : 3))))
+{
+  if (tok == 0U) return 0U;
+  if (tok == close) return 1U;
+  if (tok == 11U) return 2U;
+  return 3U;
+}
+
+/* Whether the official parser refuses a close right after a comma (`count` entries already read). */
+static inline bool fs_js_close_refused(bool official, size_t count)
+  _ensures(return == (official && count > 0))
+{
+  return official && count > 0U;
+}
+
+/* The visitor's type letter for a value token: `{` an object (6), `[` an array (8), `v` any other. */
+static inline uint8_t fs_js_visit_type(uint8_t tok)
+  _ensures(return == (tok == 6 ? 123 : (tok == 8 ? 91 : 118)))
+{
+  if (tok == 6U) return 123U;
+  if (tok == 8U) return 91U;
+  return 118U;
+}
+
+/* Whether a bare object key is one of the words true, false and null, which may not be keys. */
+static inline bool fs_js_reserved_key(_array const uint8_t *k, size_t n)
+  _requires(k._length == n)
+  _ensures(return == ((n == 4 && k[0] == 116 && k[1] == 114 && k[2] == 117 && k[3] == 101) ||
+                      (n == 5 && k[0] == 102 && k[1] == 97 && k[2] == 108 && k[3] == 115 && k[4] == 101) ||
+                      (n == 4 && k[0] == 110 && k[1] == 117 && k[2] == 108 && k[3] == 108)))
+{
+  if (n == 4U && k[0] == 116U && k[1] == 114U && k[2] == 117U && k[3] == 101U) return true;
+  if (n == 5U && k[0] == 102U && k[1] == 97U && k[2] == 108U && k[3] == 115U && k[4] == 101U) return true;
+  return n == 4U && k[0] == 110U && k[1] == 117U && k[2] == 108U && k[3] == 108U;
+}
+
 /* The token that starts at `at` (after the whitespace). */
 static uint8_t fs_js_token_at(_array const uint8_t *body, size_t len, size_t at)
   _requires(at <= len && len <= body._length)
@@ -807,7 +846,7 @@ static femu_json_esf_status_t fs_js_object(fs_js_parser_t *p,
       case FS_JS_TOK_UNKNOWN:
         return fs_js_unknown(p, FEMU_JSON_ESF_KEY_OR_END);
       case FS_JS_TOK_END_OBJECT:
-        if (p->official && raw_count > 0U) {
+        if (fs_js_close_refused(p->official, raw_count)) {
           return fs_js_fail_pos(p, false, FEMU_JSON_ESF_KEY, p->at);
         }
         p->at++;
@@ -826,9 +865,7 @@ static femu_json_esf_status_t fs_js_object(fs_js_parser_t *p,
       case FS_JS_TOK_FALSE:
       case FS_JS_TOK_NULL:
         key = fs_js_bare_key(p);
-        if (femu_slice_eq(key, femu_slice_from_cstr("true")) ||
-            femu_slice_eq(key, femu_slice_from_cstr("false")) ||
-            femu_slice_eq(key, femu_slice_from_cstr("null"))) {
+        if (fs_js_reserved_key(key.ptr, key.len)) {
           return fs_js_fail_pos(p, false, FEMU_JSON_ESF_KEY_OR_END, p->at);
         }
         break;
@@ -863,20 +900,18 @@ static femu_json_esf_status_t fs_js_object(fs_js_parser_t *p,
     }
     raw_count++;
 
-    tok = fs_js_next_token(p);
-    if (tok == FS_JS_TOK_UNKNOWN) {
+    uint8_t after = fs_js_after_entry((uint8_t)fs_js_next_token(p), (uint8_t)FS_JS_TOK_END_OBJECT);
+    if (after == 0U) {
       return fs_js_unknown(p, FEMU_JSON_ESF_OBJECT_SEPARATOR);
     }
-    if (tok == FS_JS_TOK_END_OBJECT) {
-      p->at++;
+    if (after == 3U) {
+      return fs_js_fail_pos(p, false, FEMU_JSON_ESF_OBJECT_SEPARATOR, p->at);
+    }
+    p->at++;
+    if (after == 1U) {
       return femu_json_finalize_object(head, raw_count, p->arena, out_val) == FEMU_JSON_OK
                  ? FEMU_JSON_ESF_OK
                  : FEMU_JSON_ESF_ERR_OOM;
-    }
-    if (tok == FS_JS_TOK_COMMA) {
-      p->at++;
-    } else {
-      return fs_js_fail_pos(p, false, FEMU_JSON_ESF_OBJECT_SEPARATOR, p->at);
     }
   }
 }
@@ -914,7 +949,7 @@ static femu_json_esf_status_t fs_js_array(fs_js_parser_t *p,
       return fs_js_unknown(p, FEMU_JSON_ESF_ARRAY_VALUE);
     }
     if (tok == FS_JS_TOK_END_ARRAY) {
-      if (p->official && count > 0U) {
+      if (fs_js_close_refused(p->official, count)) {
         return fs_js_fail_pos(p, false, FEMU_JSON_ESF_VALUE, p->at);
       }
       p->at++;
@@ -936,18 +971,16 @@ static femu_json_esf_status_t fs_js_array(fs_js_parser_t *p,
     }
     count++;
 
-    tok = fs_js_next_token(p);
-    if (tok == FS_JS_TOK_UNKNOWN) {
+    uint8_t after = fs_js_after_entry((uint8_t)fs_js_next_token(p), (uint8_t)FS_JS_TOK_END_ARRAY);
+    if (after == 0U) {
       return fs_js_unknown(p, FEMU_JSON_ESF_ARRAY_SEPARATOR);
     }
-    if (tok == FS_JS_TOK_END_ARRAY) {
-      p->at++;
-      return fs_js_finish_array(head, count, p->arena, out_val);
-    }
-    if (tok == FS_JS_TOK_COMMA) {
-      p->at++;
-    } else {
+    if (after == 3U) {
       return fs_js_fail_pos(p, false, FEMU_JSON_ESF_ARRAY_SEPARATOR, p->at);
+    }
+    p->at++;
+    if (after == 1U) {
+      return fs_js_finish_array(head, count, p->arena, out_val);
     }
   }
 }
@@ -958,7 +991,7 @@ static femu_json_esf_status_t fs_js_value(fs_js_parser_t *p,
                                                 femu_json_val_t *out_val) {
   fs_js_tok_t tok = fs_js_next_token(p);
   if (p->visit != NULL) {
-    char type = tok == FS_JS_TOK_BEGIN_OBJECT ? '{' : tok == FS_JS_TOK_BEGIN_ARRAY ? '[' : 'v';
+    char type = (char)fs_js_visit_type((uint8_t)tok);
     p->visit(p->ctx, depth, key, type);
   }
   switch (tok) {

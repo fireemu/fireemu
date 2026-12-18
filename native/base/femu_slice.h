@@ -168,7 +168,8 @@ static inline size_t femu_utf8_step(_array const uint8_t *text, size_t size, siz
 
 /* Public UTF-8 & UTF-16 primitives */
 bool femu_utf8_validate(_array const uint8_t *text, size_t size)
-  _requires(text._length == size);
+  _requires(text._length == size)
+  _ensures((_Bool)_inline_pulse($(return) == Utf16.valid (reveal val_text) 0));
 
 bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t *out_units)
   _requires(text._length == size)

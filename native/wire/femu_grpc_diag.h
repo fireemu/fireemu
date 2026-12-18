@@ -33,7 +33,9 @@ bool femu_grpc_encoding_valid(_array const uint8_t *buf, size_t len, size_t capa
   _ensures(return ==> len < capacity)
   _ensures((len == 0 && capacity > 0) ==> return);
 
+/* tonic percent-encodes controls, space, DEL and above, and the bytes " # % < > ` ? { } of a grpc-message. */
 bool femu_grpc_tonic_escape(uint8_t b)
-  _ensures((b < 33 || b > 126 || b == 37) ==> return);
+  _ensures(return == (b < 33 || b > 126 || b == 34 || b == 35 || b == 37 || b == 60 || b == 62 || b == 63 || b == 96 ||
+                      b == 123 || b == 125));
 
 #endif

@@ -176,7 +176,7 @@ typedef struct {
   uint32_t protocol_max_bytes; /* Negotiated ceiling (`<= 4096`) */
   uint32_t max_bytes;          /* Current active limit updated by `001xxxxx` */
   uint32_t used_bytes;         /* Sum of `(32 + name_len + val_len)` across `[0..count)` */
-  size_t count;
+  uint32_t count;              /* Not size_t, whose width `pal --portable` leaves open: its struct layout proof fails */
   femu_hpack_entry_t entries[FEMU_HPACK_MAX_ENTRIES];
 } femu_hpack_table_t;
 
@@ -185,12 +185,12 @@ typedef struct {
 /* Strict ASCII control / NUL detector (`0x00..0x1F` or `0x7F`, `50-input-canonicalization.md`) */
 bool femu_wire_has_strict_ctl(_array const uint8_t *buf, size_t len)
   _requires(buf._length == len)
-  _ensures(len == 0 ==> !return);
+  _ensures(!return == _forall(size_t k, k < len ==> (buf[k] >= 32 && buf[k] != 127)));
 
 /* HTTP header field-value control detector: rejects `0x00..0x1F` (except HTAB `0x09`) and `0x7F` */
 bool femu_wire_has_header_ctl(_array const uint8_t *buf, size_t len)
   _requires(buf._length == len)
-  _ensures(len == 0 ==> !return);
+  _ensures(!return == _forall(size_t k, k < len ==> ((buf[k] >= 32 || buf[k] == 9) && buf[k] != 127)));
 
 /* Exact 24-byte HTTP/2 client connection preface check (`"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`) */
 bool femu_wire_is_h2_preface24(_array const uint8_t *buf, size_t len)
@@ -337,7 +337,9 @@ bool femu_grpc_percent_encode_message(femu_slice_t msg,
                                       femu_slice_t *out_encoded);
 
 /* Decode an HPACK request header block (RFC 7541 static + connection dynamic table + Huffman) */
-void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes);
+void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes)
+  _ensures(tbl->protocol_max_bytes == (protocol_max_bytes > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES ? FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES : protocol_max_bytes))
+  _ensures(tbl->max_bytes == tbl->protocol_max_bytes && tbl->used_bytes == 0 && tbl->count == 0);
 
 /* Decode every field of an HPACK block (RFC 7541) against the connection table `dyn`, calling `sink` with each
  * name and value in order. A field the sink refuses sets `*out_rejected`; decoding still runs to the end so `dyn`

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "pal.h"
+#include "femu_bytes_decide.h"
 
 /* DNS-rebinding Host-header guard (`network.allowedHosts`, `network.allowNonLoopbackHosts`),
  * matching Rust `fireemu_core_session::host_guard`. */
@@ -51,8 +52,9 @@ static inline void femu_host_policy_destroy(femu_host_policy_t *p) {
 
 static inline bool femu_host_policy_push(femu_host_policy_t *p, const femu_host_entry_t *entry) {
   if (p->count == p->cap) {
-    size_t ncap = p->cap == 0U ? 8U : p->cap * 2U;
-    if (ncap > (SIZE_MAX / sizeof(femu_host_entry_t))) return false;
+    uint64_t ncap = 0U;
+    if (!femu_cap_grow(p->cap, sizeof(femu_host_entry_t), &ncap) || ncap > SIZE_MAX / sizeof(femu_host_entry_t))
+      return false;
     femu_host_entry_t *ne = (femu_host_entry_t *)realloc(p->entries, ncap * sizeof(*ne));
     if (ne == NULL) return false;
     p->entries = ne;
@@ -76,76 +78,217 @@ static inline bool femu_host_policy_clone(femu_host_policy_t *dst, const femu_ho
 
 /* Pure PAL kernel: validates an ASCII decimal TCP port string (`0..=65535`, non-empty, digits only;
  * leading zeros allowed as in Rust `u16::from_str`). */
+_include_pulse(FemuHostGuard,
+  (* The decimal value of the first n bytes of s, each read as a digit (a byte below 48 counts as 0). *)
+  let rec dec (s: Seq.seq FStar.UInt8.t) (n: nat) : Tot nat (decreases n) =
+    if n = 0 || n > Seq.length s then 0
+    else dec s (n - 1) * 10 + (let b = FStar.UInt8.v (Seq.index s (n - 1)) in if b >= 48 then b - 48 else 0)
+  let dec_step (s: Seq.seq FStar.UInt8.t) (k: nat)
+    : Lemma (requires k < Seq.length s)
+            (ensures dec s (k + 1) == dec s k * 10 + (let b = FStar.UInt8.v (Seq.index s k) in if b >= 48 then b - 48 else 0)) = ()
+  (* The value only grows with more bytes. *)
+  let rec dec_grows (s: Seq.seq FStar.UInt8.t) (i: nat) (n: nat)
+    : Lemma (requires i <= n /\ n <= Seq.length s) (ensures dec s i <= dec s n) (decreases n - i) =
+    if i = n then () else dec_grows s i (n - 1)
+  (* IPv4 (Rust Ipv4Addr::from_str). Results that are truth values are 1 or 0: the name of the boolean type is a C
+     macro inside this block. *)
+  let is_dig (b: FStar.UInt8.t) = 48 <= FStar.UInt8.v b && FStar.UInt8.v b <= 57
+  (* The end of the run of digits that starts at i. *)
+  let rec run_end (s: Seq.seq FStar.UInt8.t) (i: nat) : Tot nat (decreases (if i >= Seq.length s then 0 else Seq.length s - i)) =
+    if i >= Seq.length s then i else if is_dig (Seq.index s i) then run_end s (i + 1) else i
+  (* The decimal value of the bytes from i up to j. *)
+  let rec decr (s: Seq.seq FStar.UInt8.t) (i: nat) (j: nat) : Tot nat (decreases j) =
+    if j <= i || j > Seq.length s then 0
+    else decr s i (j - 1) * 10 + (let b = FStar.UInt8.v (Seq.index s (j - 1)) in if b >= 48 then b - 48 else 0)
+  (* One octet from i up to j: 1 to 3 digits, no leading zero unless it is the only digit, at most 255. *)
+  let octet_ok (s: Seq.seq FStar.UInt8.t) (i: nat) (j: nat) : int =
+    if i + 1 <= j && j <= i + 3 && (j = i + 1 || (i < Seq.length s && FStar.UInt8.v (Seq.index s i) <> 48))
+       && decr s i j <= 255 then 1 else 0
+  (* k octets from i to the end, separated by dots. *)
+  let rec ip_from (s: Seq.seq FStar.UInt8.t) (i: nat) (k: nat) : Tot int (decreases k) =
+    if k = 0 then 0
+    else let j = run_end s i in
+      if octet_ok s i j <> 1 then 0
+      else if k = 1 then (if j = Seq.length s then 1 else 0)
+      else if j < Seq.length s && FStar.UInt8.v (Seq.index s j) = 46 then ip_from s (j + 1) (k - 1) else 0
+  let ip_step (s: Seq.seq FStar.UInt8.t) (i: nat) (k: nat) (j: nat)
+    : Lemma (requires k > 1 /\ j == run_end s i /\ octet_ok s i j == 1 /\ j < Seq.length s
+                      /\ FStar.UInt8.v (Seq.index s j) == 46)
+            (ensures ip_from s i k == ip_from s (j + 1) (k - 1)) = ()
+  (* Host names: optional single trailing dot dropped, 1 to 253 bytes, non-empty labels of A-Z a-z 0-9 - _ . *)
+  let name_char (b: FStar.UInt8.t) =
+    let v = FStar.UInt8.v b in (65 <= v && v <= 90) || (97 <= v && v <= 122) || (48 <= v && v <= 57) || v = 45 || v = 95
+  let good (s: Seq.seq FStar.UInt8.t) (k: nat{k < Seq.length s}) =
+    name_char (Seq.index s k) || (FStar.UInt8.v (Seq.index s k) = 46 && k > 0 && FStar.UInt8.v (Seq.index s (k - 1)) <> 46)
+  let rec all_good (s: Seq.seq FStar.UInt8.t) (n: nat) : Tot int (decreases n) =
+    if n = 0 then 1 else if n > Seq.length s then 0 else if all_good s (n - 1) = 1 && good s (n - 1) then 1 else 0
+  let name_len (s: Seq.seq FStar.UInt8.t) : nat =
+    if Seq.length s > 0 && FStar.UInt8.v (Seq.index s (Seq.length s - 1)) = 46 then Seq.length s - 1 else Seq.length s
+  let name_valid (s: Seq.seq FStar.UInt8.t) : int =
+    let n = name_len s in
+    if 1 <= n && n <= 253 && all_good s n = 1 && FStar.UInt8.v (Seq.index s (n - 1)) <> 46 then 1 else 0
+  let rec all_good_at (s: Seq.seq FStar.UInt8.t) (n: nat) (k: nat)
+    : Lemma (requires all_good s n = 1 /\ k < n) (ensures k < Seq.length s /\ good s k) (decreases n) =
+    if k = n - 1 then () else all_good_at s (n - 1) k
+  let all_good_step (s: Seq.seq FStar.UInt8.t) (k: nat)
+    : Lemma (requires all_good s k = 1 /\ k < Seq.length s /\ good s k) (ensures all_good s (k + 1) = 1) = ()
+  let all_good_stop (s: Seq.seq FStar.UInt8.t) (k: nat) (n: nat)
+    : Lemma (requires k < n /\ n <= Seq.length s /\ not (good s k)) (ensures all_good s n = 0) =
+    if all_good s n = 1 then all_good_at s n k else ()
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_HOST_DIGIT(c) ((c) >= 48 && (c) <= 57)
+#define FEMU_HOST_DEC(s, n) ((_specint)_inline_pulse(FemuHostGuard.dec (reveal val_##s) (SizeT.v $(n))))
+
+/* Pure PAL kernel: a decimal port 0..=65535 (leading zeros allowed, as Rust's u16 parse). */
 static inline bool femu_host_port_ok(_array const uint8_t *s, size_t len)
-  _requires(s._length == len) {
+  _requires(s._length == len)
+  _ensures(return == (len > 0 && _forall(size_t j, j < len ==> FEMU_HOST_DIGIT(s[j])) && FEMU_HOST_DEC(s, len) <= 65535))
+{
   if (len == 0U) return false;
   uint32_t v = 0U;
-  for (size_t i = 0U; i < len; i++) {
+  size_t i = 0U;
+  while (i < len)
+    _invariant(s._length == len && i <= len)
+    _invariant(_forall(size_t k, k < i ==> FEMU_HOST_DIGIT(s[k])))
+    _invariant((_specint)v == FEMU_HOST_DEC(s, i) && v <= 65535)
+    _decreases(len - i)
+  {
     uint8_t c = s[i];
     if (c < (uint8_t)'0' || c > (uint8_t)'9') return false;
+    _ghost_stmt(FemuHostGuard.dec_step (reveal val_s) (SizeT.v $(i)));
     v = v * 10U + (uint32_t)(c - (uint8_t)'0');
-    if (v > 65535U) return false;
+    if (v > 65535U) {
+      _ghost_stmt(FemuHostGuard.dec_grows (reveal val_s) (SizeT.v $(i) + 1) (SizeT.v $(len)));
+      return false;
+    }
+    i = i + 1U;
   }
   return true;
 }
 
-/* Pure PAL kernel: matches Rust `std::net::Ipv4Addr::from_str` (4 decimal octets 0..255, no leading zeros). */
-static inline bool femu_host_is_ipv4(_array const uint8_t *s, size_t len)
-  _requires(s._length == len) {
-  if (len < 7U || len > 15U) return false;
-  size_t pos = 0U;
-  for (uint32_t octet = 0U; octet < 4U; octet++) {
-    if (octet > 0U) {
-      if (pos >= len || s[pos] != (uint8_t)'.') return false;
-      pos++;
-    }
-    if (pos >= len) return false;
-    uint8_t first = s[pos];
-    if (first < (uint8_t)'0' || first > (uint8_t)'9') return false;
-    uint32_t val = (uint32_t)(first - (uint8_t)'0');
-    pos++;
-    uint32_t digits = 1U;
-    while (pos < len && s[pos] >= (uint8_t)'0' && s[pos] <= (uint8_t)'9') {
-      if (first == (uint8_t)'0') return false; /* leading zero forbidden by Rust Ipv4Addr */
-      if (digits >= 3U) return false;
-      val = val * 10U + (uint32_t)(s[pos] - (uint8_t)'0');
-      pos++;
-      digits++;
-    }
-    if (val > 255U) return false;
+#define FEMU_HOST_LOWER(b) ((b) >= 65 && (b) <= 90 ? (b) + 32 : (b))
+
+/* The end of the run of ASCII digits that starts at `at`. */
+static inline size_t femu_host_run_end(_array const uint8_t *s, size_t len, size_t at)
+  _requires(s._length == len && at <= len)
+  _ensures(at <= return && return <= len)
+  _ensures((_specint)return == (_specint)_inline_pulse(FemuHostGuard.run_end (reveal val_s) (SizeT.v $(at))))
+  _ensures(_forall(size_t t, at <= t && t < return ==> FEMU_HOST_DIGIT(s[t])))
+{
+  size_t k = at;
+  while (k < len && s[k] >= 48U && s[k] <= 57U)
+    _invariant(s._length == len && at <= k && k <= len)
+    _invariant(_forall(size_t t, at <= t && t < k ==> FEMU_HOST_DIGIT(s[t])))
+    _invariant((_specint)_inline_pulse(FemuHostGuard.run_end (reveal val_s) (SizeT.v $(at))) ==
+               (_specint)_inline_pulse(FemuHostGuard.run_end (reveal val_s) (SizeT.v $(k))))
+    _decreases(len - k)
+  {
+    k = k + 1U;
   }
-  return pos == len;
+  return k;
 }
 
-/* Pure PAL kernel: normalizes a DNS host name (lowercase, optional single trailing dot stripped,
- * 1..=253 bytes, non-empty labels of [A-Za-z0-9_-]). */
+/* Whether the digits from `i` up to `j` form one IPv4 octet. */
+static inline bool femu_host_octet_ok(_array const uint8_t *s, size_t i, size_t j)
+  _requires(i <= j && j <= s._length)
+  _requires(_forall(size_t t, i <= t && t < j ==> FEMU_HOST_DIGIT(s[t])))
+  _ensures(return == ((_specint)_inline_pulse(FemuHostGuard.octet_ok (reveal val_s) (SizeT.v $(i)) (SizeT.v $(j))) == 1))
+{
+  if (j - i == 0U || j - i > 3U) return false;
+  if (j - i > 1U && s[i] == 48U) return false;
+  uint32_t v = 0U;
+  size_t k = i;
+  while (k < j)
+    _invariant(i <= k && k <= j && j <= s._length && j - i <= 3)
+    _invariant(_forall(size_t t, i <= t && t < j ==> FEMU_HOST_DIGIT(s[t])))
+    _invariant((_specint)v == (_specint)_inline_pulse(FemuHostGuard.decr (reveal val_s) (SizeT.v $(i)) (SizeT.v $(k))))
+    _invariant((_specint)v < (_specint)_inline_pulse(pow2 (4 * (SizeT.v $(k) - SizeT.v $(i)))))
+    _decreases(j - k)
+  {
+    v = v * 10U + (uint32_t)(s[k] - 48U);
+    k = k + 1U;
+  }
+  return v <= 255U;
+}
+
+/* Pure PAL kernel: Rust `std::net::Ipv4Addr::from_str`: exactly four dot-separated octets of 1 to 3 decimal digits,
+ * no leading zero unless the octet is a single 0, each at most 255. */
+static inline bool femu_host_is_ipv4(_array const uint8_t *s, size_t len)
+  _requires(s._length == len)
+  _ensures(return == ((_specint)_inline_pulse(FemuHostGuard.ip_from (reveal val_s) 0 4) == 1))
+{
+  size_t pos = 0U;
+  size_t j = 0U;
+  uint32_t k = 0U;
+  while (k < 4U)
+    _invariant(s._length == len && pos <= len && k <= 4)
+    _invariant((_specint)_inline_pulse(FemuHostGuard.ip_from (reveal val_s) 0 4) ==
+               (_specint)_inline_pulse(FemuHostGuard.ip_from (reveal val_s) (SizeT.v $(pos)) (4 - UInt32.v $(k))))
+    _decreases(4 - k)
+  {
+    j = femu_host_run_end(s, len, pos);
+    if (!femu_host_octet_ok(s, pos, j)) return false;
+    if (k == 3U) return j == len;
+    if (j >= len || s[j] != 46U) return false;
+    _ghost_stmt(FemuHostGuard.ip_step (reveal val_s) (SizeT.v $(pos)) (4 - UInt32.v $(k)) (SizeT.v $(j)));
+    pos = j + 1U;
+    k = k + 1U;
+  }
+  return false;
+}
+
+/* Pure PAL kernel: normalizes a DNS host name. True iff, after dropping one trailing dot, the name is 1..=253 bytes of
+ * non-empty dot-separated labels of [A-Za-z0-9_-]; then out[0..n) is the input lowercased, out[n] is NUL and *out_len
+ * is n. On false *out_len is 0. */
 static inline bool femu_host_normalize_name(_array const uint8_t *in, size_t in_len, _array char *out, size_t out_cap,
                                             size_t *out_len)
   _requires(in._length == in_len)
   _requires(out._length == out_cap)
-  _requires(out_cap > FEMU_HOST_MAX_NAME_BYTES) {
+  _requires(out_cap > FEMU_HOST_MAX_NAME_BYTES)
+  _ensures(return == ((_specint)_inline_pulse(FemuHostGuard.name_valid (reveal val_in)) == 1))
+  _ensures(!return ==> *out_len == 0)
+  _ensures(return ==> ((_specint)*out_len == (_specint)_inline_pulse(FemuHostGuard.name_len (reveal val_in))
+                       && *out_len < out_cap && out[*out_len] == 0
+                       && _forall(size_t k, k < *out_len ==> (_specint)out[k] == (_specint)FEMU_HOST_LOWER(in[k]))))
+{
   *out_len = 0U;
   size_t n = in_len;
-  if (n > 0U && in[n - 1U] == (uint8_t)'.') n--;
+  if (n > 0U && in[n - 1U] == 46U) n--;
   if (n == 0U || n > FEMU_HOST_MAX_NAME_BYTES || n >= out_cap) return false;
   bool label_empty = true;
-  for (size_t i = 0U; i < n; i++)
-    _invariant(i <= n && n <= in_len && n < out_cap) {
+  size_t i = 0U;
+  while (i < n)
+    _invariant(in._length == in_len && out._length == out_cap && i <= n && n <= in_len && n < out_cap)
+    _invariant(n >= 1 && n <= 253 && *out_len == 0)
+    _invariant((_specint)n == (_specint)_inline_pulse(FemuHostGuard.name_len (reveal val_in)))
+    _invariant((_specint)_inline_pulse(FemuHostGuard.all_good (reveal val_in) (SizeT.v $(i))) == 1)
+    _invariant(label_empty == (i == 0 || in[i - 1] == 46))
+    _invariant(_forall(size_t k, k < i ==> (_specint)out[k] == (_specint)FEMU_HOST_LOWER(in[k])))
+    _decreases(n - i)
+  {
     uint8_t b = in[i];
-    if (b == (uint8_t)'.') {
-      if (label_empty) return false;
+    if (b == 46U) {
+      if (label_empty) {
+        _ghost_stmt(FemuHostGuard.all_good_stop (reveal val_in) (SizeT.v $(i)) (SizeT.v $(n)));
+        return false;
+      }
       out[i] = '.';
+      _ghost_stmt(FemuHostGuard.all_good_step (reveal val_in) (SizeT.v $(i)));
       label_empty = true;
-    } else if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') {
+    } else if (b >= 65U && b <= 90U) {
       out[i] = (char)(b + 32U);
+      _ghost_stmt(FemuHostGuard.all_good_step (reveal val_in) (SizeT.v $(i)));
       label_empty = false;
-    } else if ((b >= (uint8_t)'a' && b <= (uint8_t)'z') || (b >= (uint8_t)'0' && b <= (uint8_t)'9') ||
-               b == (uint8_t)'-' || b == (uint8_t)'_') {
+    } else if ((b >= 97U && b <= 122U) || (b >= 48U && b <= 57U) || b == 45U || b == 95U) {
       out[i] = (char)b;
+      _ghost_stmt(FemuHostGuard.all_good_step (reveal val_in) (SizeT.v $(i)));
       label_empty = false;
     } else {
+      _ghost_stmt(FemuHostGuard.all_good_stop (reveal val_in) (SizeT.v $(i)) (SizeT.v $(n)));
       return false;
     }
+    i = i + 1U;
   }
   if (label_empty) return false;
   out[n] = '\0';

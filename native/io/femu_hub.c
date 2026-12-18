@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "femu_hub_decide.h"
 #include "femu_diagnostic.h"
 #include <fcntl.h>
 #include <limits.h>
@@ -28,7 +29,8 @@ _Static_assert(FEMU_HUB_SLOT < FEMU_SERVER_MAX_PRODUCT_PORTS, "Hub needs a dedic
 #define HUB_VERSION "0.80.2"
 
 static const char *host(const char *bind) {
-  return *bind ? bind : "127.0.0.1";
+  const char *const choices[2] = {"127.0.0.1", bind};
+  return choices[bind[0] != '\0'];
 }
 
 /* Reclaim only a stale locator from this user. Recheck identity and bytes at removal. */
@@ -37,8 +39,9 @@ static void reclaim_locator(const char *path) {
   if (lstat(path, &st) || !S_ISREG(st.st_mode)) return;
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return;
-  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022) ||
-      st.st_size < 0 || st.st_size > 65536) {
+  bool stat_ok = fstat(fd, &st) == 0;
+  if (!stat_ok || !femu_hub_locator_trusted(S_ISREG(st.st_mode), st.st_uid == geteuid(), (uint32_t)st.st_mode,
+                                            (int64_t)st.st_size)) {
     close(fd);
     return;
   }
@@ -53,9 +56,11 @@ static void reclaim_locator(const char *path) {
     femu_json_val_t root;
     femu_json_err_t parsed = femu_json_parse(femu_slice_from_bytes(old.bytes, old.len), &arena, &root);
     const femu_json_val_t *pid = parsed == FEMU_JSON_OK ? femu_json_object_get(&root, femu_slice_from_cstr("pid")) : NULL;
-    if (parsed != FEMU_JSON_ERR_OOM && (!pid || pid->kind != FEMU_JSON_INT64 || pid->u.int64_val <= 0 ||
-        pid->u.int64_val > INT32_MAX || (kill((pid_t)pid->u.int64_val, 0) < 0 && errno == ESRCH)))
-      femu_ready_file_withdraw(&old);
+    bool plausible = femu_hub_pid_plausible(pid != NULL && pid->kind == FEMU_JSON_INT64,
+                                            pid != NULL && pid->kind == FEMU_JSON_INT64 ? pid->u.int64_val : 0);
+    /* Signal 0 only asks whether the process exists; nothing is sent. */
+    bool gone = plausible && parsed != FEMU_JSON_ERR_OOM && kill((pid_t)pid->u.int64_val, 0) < 0 && errno == ESRCH;
+    if (femu_hub_locator_stale(parsed == FEMU_JSON_ERR_OOM, plausible, gone)) femu_ready_file_withdraw(&old);
     femu_arena_destroy(&arena);
   }
   free(old.bytes);
@@ -133,7 +138,7 @@ void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *
                femu_server_connect_host(srv->bind_hosts.hub, address), srv->bound_product_port[FEMU_HUB_SLOT],
                (long)getpid(), srv->control_token, control_host, srv->bound_http_port,
                project, project, env);
-  if (n > 0 && (size_t)n < sizeof(body)) {
+  if (femu_text_fits(n, sizeof(body), true)) {
     reclaim_locator(path);
     if (!femu_ready_file_publish(&srv->hub_locator, path, femu_slice_from_cstr(body)))
       femu_diagnostic_line("note: cannot publish Hub locator at %s; discovery may point elsewhere", path);
@@ -147,9 +152,21 @@ static void emulator(femu_ps_buf_t *out, const char *name, const char *bind, uin
                    "%s\"%s\":{\"name\":\"%s\",\"host\":\"%s\",\"port\":%u,\"pid\":%ld,"
                    "\"listen\":[{\"address\":\"%s\",\"family\":\"%s\",\"port\":%u}]}",
                    out->len > 1 ? "," : "", name, name, host(bind), port, (long)getpid(),
-                   host(bind), strchr(bind, ':') ? "IPv6" : "IPv4", port);
-  if (n < 0 || (size_t)n >= sizeof(entry)) out->failed = true;
+                   host(bind), femu_bytes_contains((const uint8_t *)bind, strlen(bind), (uint8_t)':') ? "IPv6" : "IPv4", port);
+  if (!femu_text_fits(n, sizeof(entry), false)) out->failed = true;
   else femu_ps_buf_str(out, entry);
+}
+
+/* The ports of the Hosting sites after the first, appended to the Hosting object before its closing brace. */
+static void reserved_ports(const femu_server_t *srv, femu_ps_buf_t *out) {
+  if (!srv->hosting || srv->hosting->count <= 1 || out->failed) return;
+  out->len--;
+  femu_ps_buf_str(out, ",\"reservedPorts\":[");
+  for (size_t i = 1; i < srv->hosting->count; i++) {
+    if (i != 1) femu_ps_buf_str(out, ",");
+    femu_ps_buf_u64(out, srv->hosting->sites[i].port);
+  }
+  femu_ps_buf_str(out, "]}");
 }
 
 static void running(const femu_server_t *srv, femu_ps_buf_t *out) {
@@ -159,15 +176,7 @@ static void running(const femu_server_t *srv, femu_ps_buf_t *out) {
   if (!srv->auth_disabled) emulator(out, "auth", h->auth, srv->bound_http_port);
   emulator(out, "storage", h->storage, srv->bound_storage_port);
   emulator(out, "hosting", h->hosting, srv->bound_hosting_port);
-  if (srv->hosting && srv->hosting->count > 1 && !out->failed) {
-    out->len--; /* Append to the Hosting object before its closing brace. */
-    femu_ps_buf_str(out, ",\"reservedPorts\":[");
-    for (size_t i = 1; i < srv->hosting->count; i++) {
-      if (i != 1) femu_ps_buf_str(out, ",");
-      femu_ps_buf_u64(out, srv->hosting->sites[i].port);
-    }
-    femu_ps_buf_str(out, "]}");
-  }
+  reserved_ports(srv, out);
   emulator(out, "functions", h->functions, srv->bound_functions_port);
   emulator(out, "database", h->database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]);
   emulator(out, "pubsub", h->pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);
@@ -209,9 +218,11 @@ static bool fetch_allowed(const femu_http1_req_t *req) {
 }
 
 static void message(femu_ps_buf_t *out, bool error, const char *text) {
-  femu_ps_buf_str(out, error ? "{\n  \"error\": " : "{\n  \"message\": ");
+  static const char *const opening[2] = {"{\n  \"message\": ", "{\n  \"error\": "};
+  femu_ps_buf_str(out, opening[error]);
   femu_ps_jv_t value = {.kind = FEMU_PS_JV_STR, .s = femu_slice_from_cstr(text)};
-  if (!femu_ps_jv_write(&value, false, FEMU_PS_SCHEMA_MAP, out)) out->failed = true;
+  bool written = femu_ps_jv_write(&value, false, FEMU_PS_SCHEMA_MAP, out);
+  out->failed = out->failed || !written;
   femu_ps_buf_str(out, "\n}");
 }
 
@@ -219,7 +230,7 @@ static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omiss
   femu_ps_service_t *ps = femu_ps_port_service(srv);
   bool tasks = srv->bound_product_port[FEMU_PRODUCT_TASKS] != 0;
   bool appcheck = femu_appcheck_is_served(srv->services.appcheck) && !femu_appcheck_is_implicit(srv->services.appcheck);
-  bool storage = lost.noncurrent || lost.versioned || lost.labeled || lost.public_read;
+  bool storage = femu_hub_storage_lost(lost.noncurrent, lost.versioned, lost.labeled, lost.public_read);
   if (!ps && !tasks && !appcheck && !storage) {
     message(out, false, "OK");
     return;
@@ -316,7 +327,7 @@ static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu
     return 400;
   }
   /* The product listener dispatches refused framing with zero consumed bytes and closes after the reply. */
-  if (!req->consumed_bytes || req->body.len > FEMU_HUB_BODY_LIMIT || header(req, "transfer-encoding", NULL)) {
+  if (femu_hub_export_refused(req->consumed_bytes, req->body.len, FEMU_HUB_BODY_LIMIT, header(req, "transfer-encoding", NULL))) {
     message(out, false, "the export request body must be at most 65536 bytes");
     return 413;
   }
@@ -356,9 +367,10 @@ static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu
       if (s.len) memcpy(dest, s.ptr, s.len);
       dest[s.len] = 0;
       femu_hub_omissions_t lost = {0};
-      const char *why = !s.len ? "cannot resolve the export path: cannot make an empty path absolute" :
-                        !strcmp(dest, "/") ? "the export path has no parent directory" :
-                        memchr(dest, 0, s.len) ? "the export path contains a null byte" : (*runner)(srv, dest, &lost);
+      static const char *const refusals[] = {NULL, "cannot resolve the export path: cannot make an empty path absolute",
+                                             "the export path has no parent directory", "the export path contains a null byte"};
+      uint8_t refusal = femu_hub_export_path(s.ptr, s.len);
+      const char *why = refusal != 0U ? refusals[refusal] : (*runner)(srv, dest, &lost);
       if (!why) {
         status = 200;
         export_report(srv, out, lost);
@@ -377,25 +389,21 @@ static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu
 }
 
 static const char *preflight_headers(femu_slice_t names) {
-  const char *first = NULL;
-  size_t pos = 0;
+  static const char *const answers[] = {NULL, "authorization", "content-type", "authorization, content-type",
+                                        "content-type, authorization"};
+  uint8_t first = 0U;
+  size_t pos = 0U;
   for (;;) {
-    size_t start = pos;
-    while (pos < names.len && names.ptr[pos] != ',') ++pos;
-    size_t end = pos;
-    while (start < end && (names.ptr[start] == ' ' || names.ptr[start] == '\t')) ++start;
-    while (start < end && (names.ptr[end-1] == ' ' || names.ptr[end-1] == '\t')) --end;
-    const char *p = (const char *)names.ptr + start;
-    const char *name = end-start == 13 && !strncasecmp(p, "authorization", 13) ? "authorization" :
-                       end-start == 12 && !strncasecmp(p, "content-type", 12) ? "content-type" : NULL;
-    if (!name) return NULL;
-    if (first) {
-      if (pos != names.len || !strcmp(first, name)) return NULL;
-      return first[0] == 'a' ? "authorization, content-type" : "content-type, authorization";
-    }
-    if (pos == names.len) return name;
+    size_t comma = femu_hub_next_comma(names.ptr, names.len, pos);
+    size_t lo = pos, hi = comma;
+    femu_hub_trim(names.ptr, names.len, pos, comma, &lo, &hi);
+    uint8_t name = femu_hub_ci_eq(names.ptr, names.len, lo, hi, (const uint8_t *)"authorization", 13U)  ? 1U
+                   : femu_hub_ci_eq(names.ptr, names.len, lo, hi, (const uint8_t *)"content-type", 12U) ? 2U
+                                                                                                         : 0U;
+    uint8_t step = femu_hub_cors_step(first, name, comma == names.len);
+    if (step != 5U) return answers[step];
     first = name;
-    ++pos;
+    pos = comma + 1U;
   }
 }
 

@@ -404,6 +404,40 @@ static size_t sj_line_begin(_array const uint8_t *p, size_t at)
   return k;
 }
 
+/* The step of a list (array, or object when `keyed`) at the byte `peek` after white space: 0 the list closes (`close`),
+ * 1 the first entry starts, 2 a comma before the next entry, 3 neither a comma nor the close, 4 the first entry of an
+ * object is not a string key. */
+static inline uint8_t sj_list_step(bool first, uint8_t peek, uint8_t close, bool keyed)
+  _ensures(return <= 4)
+  _ensures(peek == close ==> return == 0)
+  _ensures((peek != close && first) ==> return == ((keyed && peek != 34) ? 4 : 1))
+  _ensures((peek != close && !first) ==> return == (peek == 44 ? 2 : 3))
+{
+  if (peek == close) return 0U;
+  if (first) {
+    if (keyed && peek != 34U) return 4U;
+    return 1U;
+  }
+  if (peek == 44U) return 2U;
+  return 3U;
+}
+
+/* What follows a comma in a list: 0 an entry, 1 the close (a trailing comma), 2 a non-string key in an object. */
+static inline uint8_t sj_after_comma(uint8_t c, uint8_t close, bool keyed)
+  _ensures(return == (c == close ? 1 : ((keyed && c != 34) ? 2 : 0)))
+{
+  if (c == close) return 1U;
+  if (keyed && c != 34U) return 2U;
+  return 0U;
+}
+
+/* Whether an array or object may open at this depth: one level must stay for its members. */
+static inline bool sj_nest_room(uint32_t depth)
+  _ensures(return == (depth > 1U))
+{
+  return depth > 1U;
+}
+
 #ifndef C2PULSE
 #include <math.h>
 #include <stdio.h>
@@ -561,20 +595,18 @@ static bool sj_array(sj_t *s, uint32_t depth) {
   for (;;) {
     sj_ws(s);
     if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_LIST);
-    uint8_t peek = s->p[s->i];
-    if (peek == ']') {
+    uint8_t step = sj_list_step(first, s->p[s->i], (uint8_t)']', false);
+    if (step == 0U) {
       s->i++;
       return true;
     }
-    if (first) {
-      first = false;
-    } else if (peek == ',') {
+    if (step == 3U) return sj_peek_error(s, FEMU_SERDE_EXPECTED_LIST_COMMA_OR_END);
+    first = false;
+    if (step == 2U) {
       s->i++;
       sj_ws(s);
       if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_VALUE);
-      if (s->p[s->i] == ']') return sj_peek_error(s, FEMU_SERDE_TRAILING_COMMA);
-    } else {
-      return sj_peek_error(s, FEMU_SERDE_EXPECTED_LIST_COMMA_OR_END);
+      if (sj_after_comma(s->p[s->i], (uint8_t)']', false) != 0U) return sj_peek_error(s, FEMU_SERDE_TRAILING_COMMA);
     }
     if (!sj_value(s, depth)) return false;
   }
@@ -586,22 +618,21 @@ static bool sj_object(sj_t *s, uint32_t depth) {
   for (;;) {
     sj_ws(s);
     if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_OBJECT);
-    uint8_t peek = s->p[s->i];
-    if (peek == '}') {
+    uint8_t step = sj_list_step(first, s->p[s->i], (uint8_t)'}', true);
+    if (step == 0U) {
       s->i++;
       return true;
     }
-    if (first) {
-      first = false;
-      if (peek != '"') return sj_peek_error(s, FEMU_SERDE_KEY_MUST_BE_A_STRING);
-    } else if (peek == ',') {
+    if (step == 4U) return sj_peek_error(s, FEMU_SERDE_KEY_MUST_BE_A_STRING);
+    if (step == 3U) return sj_peek_error(s, FEMU_SERDE_EXPECTED_OBJECT_COMMA_OR_END);
+    first = false;
+    if (step == 2U) {
       s->i++;
       sj_ws(s);
       if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_VALUE);
-      if (s->p[s->i] == '}') return sj_peek_error(s, FEMU_SERDE_TRAILING_COMMA);
-      if (s->p[s->i] != '"') return sj_peek_error(s, FEMU_SERDE_KEY_MUST_BE_A_STRING);
-    } else {
-      return sj_peek_error(s, FEMU_SERDE_EXPECTED_OBJECT_COMMA_OR_END);
+      uint8_t next = sj_after_comma(s->p[s->i], (uint8_t)'}', true);
+      if (next == 1U) return sj_peek_error(s, FEMU_SERDE_TRAILING_COMMA);
+      if (next == 2U) return sj_peek_error(s, FEMU_SERDE_KEY_MUST_BE_A_STRING);
     }
     s->i++;
     if (!sj_string(s)) return false;
@@ -627,7 +658,7 @@ static bool sj_value(sj_t *s, uint32_t depth) {
     case '"': s->i++; return sj_string(s);
     case '[':
     case '{':
-      if (depth <= 1U) return sj_peek_error(s, FEMU_SERDE_RECURSION_LIMIT_EXCEEDED);
+      if (!sj_nest_room(depth)) return sj_peek_error(s, FEMU_SERDE_RECURSION_LIMIT_EXCEEDED);
       s->i++;
       return c == '[' ? sj_array(s, depth - 1U) : sj_object(s, depth - 1U);
     default:

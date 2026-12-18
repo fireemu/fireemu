@@ -464,6 +464,7 @@ static bool json_grown_capacity(size_t len, size_t cap, size_t add, size_t max, 
 
 #ifndef C2PULSE
 
+#include "femu_bytes_decide.h"
 #include <errno.h>
 #include <locale.h>
 #include <math.h>
@@ -916,7 +917,8 @@ femu_json_err_t femu_json_finalize_object(femu_json_obj_node_t *head,
   /* Last-wins deduplication matching `BTreeMap::insert` (`json.rs:392`) */
   size_t unique_count = 0U;
   for (size_t i = 0U; i < raw_count; i++) {
-    if (i + 1U < raw_count && femu_slice_eq(sorted[i].key, sorted[i + 1U].key)) {
+    if (i + 1U < raw_count && femu_bytes_eq(sorted[i].key.ptr, sorted[i].key.len, sorted[i + 1U].key.ptr,
+                                            sorted[i + 1U].key.len)) {
       /* Keep the first position of a repeated key and the last value. */
       sorted[i + 1U].node->repeated = true;
       sorted[i + 1U].node->seq_order = sorted[i].node->seq_order;
@@ -1238,7 +1240,7 @@ bool femu_json_value_eq(const femu_json_val_t *a, const femu_json_val_t *b) {
     case FEMU_JSON_DOUBLE:
       return a->u.double_val == b->u.double_val;
     case FEMU_JSON_STRING:
-      return femu_slice_eq(a->u.str_val, b->u.str_val);
+      return femu_bytes_eq(a->u.str_val.ptr, a->u.str_val.len, b->u.str_val.ptr, b->u.str_val.len);
     case FEMU_JSON_ARRAY:
       if (a->u.array_val.count != b->u.array_val.count) return false;
       for (size_t i = 0U; i < a->u.array_val.count; i++) {
@@ -1250,7 +1252,8 @@ bool femu_json_value_eq(const femu_json_val_t *a, const femu_json_val_t *b) {
       for (size_t i = 0U; i < a->u.object_val.count; i++) {
         const femu_json_member_t *x = &a->u.object_val.members[i];
         const femu_json_member_t *y = &b->u.object_val.members[i];
-        if (!femu_slice_eq(x->key, y->key) || !femu_json_value_eq(x->value, y->value)) return false;
+        if (!femu_bytes_eq(x->key.ptr, x->key.len, y->key.ptr, y->key.len) || !femu_json_value_eq(x->value, y->value))
+          return false;
       }
       return true;
   }

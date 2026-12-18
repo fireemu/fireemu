@@ -618,6 +618,208 @@ static uint32_t re2_posix_kind(_array const uint32_t *cps, size_t n)
   return 0U;
 }
 
+/* The ASCII half of a finished class: a negated class inverts bits 0..127 and keeps 128..255 clear (a non-ASCII code
+ * point applies `found != negated` when it is matched); a class that is not negated keeps its bits. */
+static void re2_finish_ascii_bits(_array uint64_t *words, bool negated)
+  _requires(words._length == 4)
+  _ensures(words._length == 4)
+  _ensures(negated ==> (words[0] == ~_old(words[0]) && words[1] == ~_old(words[1]) && words[2] == 0 && words[3] == 0))
+  _ensures(!negated ==> (words[0] == _old(words[0]) && words[1] == _old(words[1]) && words[2] == _old(words[2]) &&
+                         words[3] == _old(words[3])))
+{
+  if (negated) {
+    words[0] = ~words[0];
+    words[1] = ~words[1];
+    words[2] = 0ULL;
+    words[3] = 0ULL;
+  }
+}
+
+/* Record lo..hi among the ranges of a class when it can match a non-ASCII code point (with case folding any range can,
+ * through U+017F and U+212A). False, with the error set, when the class holds no more ranges. */
+static bool re2_class_push_range(femu_re2_class_t *cls, uint32_t lo, uint32_t hi, femu_re2_err_t *err)
+  _requires(cls->range_count <= FEMU_RE2_MAX_CLASS_RANGES)
+  _ensures(return == (!(hi >= 128 || _old(cls->case_insensitive)) || _old(cls->range_count) < FEMU_RE2_MAX_CLASS_RANGES))
+  _ensures(*err == (return ? _old(*err) : FEMU_RE2_ERR_STATE_LIMIT))
+  _ensures(cls->range_count == _old(cls->range_count) + ((return && (hi >= 128 || _old(cls->case_insensitive))) ? 1 : 0))
+  _ensures((return && (hi >= 128 || _old(cls->case_insensitive))) ==>
+           (cls->ranges[_old(cls->range_count)].lo == lo && cls->ranges[_old(cls->range_count)].hi == hi))
+  /* Nothing else changes: the other ranges, the ASCII and group bits, and the flags. */
+  _ensures(_forall(size_t k, (k < FEMU_RE2_MAX_CLASS_RANGES && !(k == _old(cls->range_count) && cls->range_count != _old(cls->range_count))) ==>
+                             (cls->ranges[k].lo == _old(cls->ranges[k].lo) && cls->ranges[k].hi == _old(cls->ranges[k].hi))))
+  _ensures(_forall(size_t k, k < 4 ==> cls->ascii_bits[k] == _old(cls->ascii_bits[k])))
+  _ensures(cls->properties[0][0] == _old(cls->properties[0][0]) && cls->properties[0][1] == _old(cls->properties[0][1]))
+  _ensures(cls->properties[0][2] == _old(cls->properties[0][2]) && cls->properties[0][3] == _old(cls->properties[0][3]))
+  _ensures(cls->properties[1][0] == _old(cls->properties[1][0]) && cls->properties[1][1] == _old(cls->properties[1][1]))
+  _ensures(cls->properties[1][2] == _old(cls->properties[1][2]) && cls->properties[1][3] == _old(cls->properties[1][3]))
+  _ensures(cls->negated == _old(cls->negated) && cls->case_insensitive == _old(cls->case_insensitive))
+  _ensures(cls->has_properties == _old(cls->has_properties) && cls->ascii_complement == _old(cls->ascii_complement))
+  _ensures(cls->fold_long_s == _old(cls->fold_long_s) && cls->fold_kelvin == _old(cls->fold_kelvin))
+  _ensures(cls->unfolded_nonascii == _old(cls->unfolded_nonascii))
+{
+  if (hi < 128U && !cls->case_insensitive) return true;
+  uint16_t count = cls->range_count;
+  if (count >= FEMU_RE2_MAX_CLASS_RANGES) {
+    *err = FEMU_RE2_ERR_STATE_LIMIT;
+    return false;
+  }
+  cls->ranges[count].lo = lo;
+  cls->ranges[count].hi = hi;
+  cls->range_count = (uint16_t)(count + 1U);
+  return true;
+}
+
+/* An ASCII member of Perl `\s`: space, tab, newline, form feed and carriage return, but not `\v` (0x0B), as in the
+ * reference (`regex.rs:253 & 1636`). */
+static bool re2_perl_space(uint32_t cp)
+  _ensures(return == (cp == 32 || cp == 9 || cp == 10 || cp == 12 || cp == 13))
+{
+  return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0CU;
+}
+
+/* A split part between two positions (a code point index and whether it is in the middle of a surrogate pair): 2 when
+ * empty (the same position), 1 when it cuts a pair at either end, 0 otherwise. */
+static uint8_t re2_span_kind(size_t from_index, bool from_mid, size_t to_index, bool to_mid)
+  _ensures(return == ((from_index == to_index && from_mid == to_mid) ? 2 : ((from_mid || to_mid) ? 1 : 0)))
+{
+  if (from_index == to_index && from_mid == to_mid) return 2U;
+  if (from_mid || to_mid) return 1U;
+  return 0U;
+}
+
+/* Lone UTF-16 surrogate units (`0xD800..0xDFFF`) are modeled as distinct elements above U+10FFFF
+ * (matching `fireemu_core_rules::regex::LONE_ELEMENT_BASE`), so no scalar literal or range names them. */
+#define FEMU_RE2_LONE_BASE 0x110000U
+
+_include_pulse(FemuRe2Wtf8,
+  module S = FStar.Seq
+  let byte (s: S.seq FStar.UInt8.t) (i: nat) = if i < S.length s then FStar.UInt8.v (S.index s i) else 256
+  let cont (b: int) = b >= 128 && b <= 191
+  (* The width of the WTF-8 character at i, or 0: UTF-8 (RFC 3629), where ED may also be followed by A0..BF (a lone
+     surrogate). A missing byte reads as 256, which continues nothing. *)
+  let width (s: S.seq FStar.UInt8.t) (i: nat) : nat =
+    let a = byte s i in
+    let b = byte s (i + 1) in
+    if a < 128 then 1
+    else if not (cont b) then 0
+    else if a >= 194 && a <= 223 then 2
+    else if not (cont (byte s (i + 2))) then 0
+    else if a >= 224 && a <= 239 && (a <> 224 || b >= 160) then 3
+    else if a >= 240 && a <= 244 && (a <> 240 || b >= 144) && (a <> 244 || b <= 143) && cont (byte s (i + 3)) then 4
+    else 0
+  (* Every character from byte i to the end is well formed. *)
+  let rec valid (s: S.seq FStar.UInt8.t) (i: nat) : Tot _ (decreases (if i < S.length s then S.length s - i else 0)) =
+    if i >= S.length s then (0 = 0)
+    else let w = width s i in
+         if w = 0 then (0 = 1) else valid s (i + w)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The element of WTF-8 text at `at` and its byte width: with `allow_wtf8` a lone surrogate (ED A0..BF xx) becomes
+ * FEMU_RE2_LONE_BASE plus its offset from 0xD800; otherwise a UTF-8 scalar decodes as itself. 0 when no element
+ * starts at `at`; `*out_elem` is then 0. */
+static size_t re2_step_elem(_array const uint8_t *p, size_t len, size_t at, bool allow_wtf8, _out uint32_t *out_elem)
+  _requires(p._length == len && at < len)
+  _ensures(allow_wtf8 ==> (_Bool)_inline_pulse(SizeT.v $(return) == FemuRe2Wtf8.width (reveal val_p) (SizeT.v $(at))))
+  _ensures(return <= 4 && return <= len - at)
+  _ensures((return == 1) == (p[at] < 128))
+  _ensures(return == 1 ==> *out_elem == p[at])
+  _ensures(return == 0 ==> *out_elem == 0)
+  _ensures((allow_wtf8 && len - at >= 3 && p[at] == 237 && p[at + 1] >= 160 && p[at + 1] <= 191 && FEMU_UTF8_CONT(p[at + 2]))
+           ==> (return == 3 && *out_elem == 1114112 + (p[at + 1] - 160) * 64 + (p[at + 2] - 128)))
+  _ensures((len - at >= 2 && FEMU_UTF8_IS2(p[at], p[at + 1])) ==> (return == 2 && *out_elem == (p[at] - 192) * 64 + (p[at + 1] - 128)))
+  _ensures((len - at >= 3 && FEMU_UTF8_IS3(p[at], p[at + 1], p[at + 2])) ==>
+           (return == 3 && *out_elem == (p[at] - 224) * 4096 + (p[at + 1] - 128) * 64 + (p[at + 2] - 128)))
+  _ensures((len - at >= 4 && FEMU_UTF8_IS4(p[at], p[at + 1], p[at + 2], p[at + 3])) ==>
+           (return == 4 && *out_elem == (p[at] - 240) * 262144 + (p[at + 1] - 128) * 4096 + (p[at + 2] - 128) * 64 + (p[at + 3] - 128)))
+  _ensures((!allow_wtf8 && p[at] >= 128 && !(len - at >= 2 && FEMU_UTF8_IS2(p[at], p[at + 1])) &&
+            !(len - at >= 3 && FEMU_UTF8_IS3(p[at], p[at + 1], p[at + 2])) &&
+            !(len - at >= 4 && FEMU_UTF8_IS4(p[at], p[at + 1], p[at + 2], p[at + 3]))) ==> return == 0)
+{
+  *out_elem = 0U;
+  if (allow_wtf8) {
+    uint16_t lone = 0U;
+    if (re2_lone_unit_at(p, len, at, &lone)) {
+      *out_elem = FEMU_RE2_LONE_BASE + (uint32_t)(lone - 0xD800U);
+      return 3U;
+    }
+  }
+  size_t w = femu_utf8_step(p, len, at);
+  if (w == 0U) return 0U;
+  *out_elem = decode_utf8_cp(p + at, w);
+  return w;
+}
+
+/* Whether the whole text is WTF-8: UTF-8 that may hold lone surrogates. */
+static bool re2_validate_wtf8(_array const uint8_t *p, size_t len)
+  _requires(p._length == len)
+  _ensures((_Bool)_inline_pulse($(return) == FemuRe2Wtf8.valid (reveal val_p) 0))
+{
+  size_t at = 0U;
+  while (at < len)
+    _invariant(at <= len)
+    _invariant((_Bool)_inline_pulse(FemuRe2Wtf8.valid (reveal val_p) 0 == FemuRe2Wtf8.valid (reveal val_p) (SizeT.v $(at))))
+    _decreases(len - at)
+  {
+    uint32_t elem = 0U;
+    size_t w = re2_step_elem(p, len, at, true, &elem);
+    if (w == 0U) return false;
+    at += w;
+  }
+  return true;
+}
+
+/* The bytes of one element: a lone surrogate element as the three WTF-8 bytes of its unit with `allow_wtf8`, else
+ * as U+FFFD; a scalar value as UTF-8. Returns the number of bytes written. */
+static size_t re2_encode_elem(uint32_t elem, bool allow_wtf8, _array uint8_t *out)
+  _requires(out._length >= 4 && elem < 1116160 && (elem < 55296 || elem > 57343))
+  _ensures(elem >= 1114112 ==> return == 3)
+  _ensures(elem < 1114112 ==> return == (elem < 128 ? 1 : (elem < 2048 ? 2 : (elem < 65536 ? 3 : 4))))
+  _ensures((elem >= 1114112 && allow_wtf8) ==> (out[0] == 237 && out[1] == 160 + (elem - 1114112) / 64 && out[2] == 128 + (elem - 1114112) % 64))
+  _ensures((elem >= 1114112 && !allow_wtf8) ==> (out[0] == 239 && out[1] == 191 && out[2] == 189))
+  _ensures(elem < 128 ==> out[0] == elem)
+  _ensures((elem >= 128 && elem < 2048) ==> (out[0] == 192 + elem / 64 && out[1] == 128 + elem % 64))
+  _ensures((elem >= 2048 && elem < 65536) ==> (out[0] == 224 + elem / 4096 && out[1] == 128 + (elem / 64) % 64 && out[2] == 128 + elem % 64))
+  _ensures((elem >= 65536 && elem < 1114112) ==> (out[0] == 240 + elem / 262144 && out[1] == 128 + (elem / 4096) % 64 &&
+                                                  out[2] == 128 + (elem / 64) % 64 && out[3] == 128 + elem % 64))
+{
+  if (elem >= FEMU_RE2_LONE_BASE) {
+    uint32_t cp = allow_wtf8 ? (0xD800U + (elem - FEMU_RE2_LONE_BASE)) : 0xFFFDU;
+    /* cp < 0x10000, so these sums are the usual or-ed UTF-8 bytes. */
+    out[0] = (uint8_t)(0xE0U + cp / 4096U);
+    out[1] = (uint8_t)(0x80U + (cp / 64U) % 64U);
+    out[2] = (uint8_t)(0x80U + cp % 64U);
+    return 3U;
+  }
+  return encode_utf8_cp(elem, out);
+}
+
+/* The compile error for groups nested deeper than FEMU_RE2_MAX_GROUP_DEPTH, or FEMU_RE2_OK. */
+static femu_re2_err_t check_pattern_nesting_cps(_array const uint32_t *cps, size_t len)
+  _requires(cps._length == len)
+  _ensures(return == FEMU_RE2_OK || return == FEMU_RE2_ERR_NESTING_TOO_DEEP)
+  _ensures((return == FEMU_RE2_ERR_NESTING_TOO_DEEP) == (_Bool)_inline_pulse(FemuRe2Nest.too_deep (reveal val_cps) (SizeT.v $(len)) (UInt32.v $(FEMU_RE2_MAX_GROUP_DEPTH)) 0 0 FemuRe2Nest.no FemuRe2Nest.no))
+{
+  return re2_nesting_too_deep(cps, len, FEMU_RE2_MAX_GROUP_DEPTH) ? FEMU_RE2_ERR_NESTING_TOO_DEEP : FEMU_RE2_OK;
+}
+
+/* The POSIX class a bracket name of `n` code points names; false for an unknown name. */
+static bool parse_posix_name(_array const uint32_t *cps, size_t n, _out re2_posix_kind_t *out)
+  _requires(n <= cps._length)
+  _ensures(return == (RE2_POSIX_NAME_ALNUM || RE2_POSIX_NAME_ALPHA || RE2_POSIX_NAME_ASCII || RE2_POSIX_NAME_BLANK ||
+                      RE2_POSIX_NAME_CNTRL || RE2_POSIX_NAME_DIGIT || RE2_POSIX_NAME_GRAPH || RE2_POSIX_NAME_LOWER ||
+                      RE2_POSIX_NAME_PRINT || RE2_POSIX_NAME_PUNCT || RE2_POSIX_NAME_SPACE || RE2_POSIX_NAME_UPPER ||
+                      RE2_POSIX_NAME_WORD || RE2_POSIX_NAME_XDIGIT))
+  _ensures(return ==> *out <= 13)
+  _ensures(RE2_POSIX_NAME_ALNUM ==> *out == 0)
+  _ensures(RE2_POSIX_NAME_XDIGIT ==> *out == 13)
+{
+  *out = RE2_POSIX_ALNUM;
+  uint32_t kind = re2_posix_kind(cps, n);
+  if (kind == 0U) return false;
+  *out = (re2_posix_kind_t)(kind - 1U);
+  return true;
+}
+
 /* The UTF-16 surrogate pair of a supplementary code point. */
 static void re2_surrogate_halves(uint32_t cp, uint16_t *out_hi, uint16_t *out_lo)
   _requires(cp >= 65536 && cp <= 1114111)
@@ -721,6 +923,14 @@ static size_t re2_filter_width(size_t dist)
 #define FEMU_RE2_FLAG_DOT_ALL 2U
 
 #include "femu_re2_groups.h"
+#include "femu_re2_decide.h"
+_Static_assert(FEMU_RE2_ASSERT_TEXT_START == 0 && FEMU_RE2_ASSERT_TEXT_END == 1 && FEMU_RE2_ASSERT_LINE_START == 2 &&
+                   FEMU_RE2_ASSERT_LINE_END == 3 && FEMU_RE2_ASSERT_WORD_BOUNDARY == 4 &&
+                   FEMU_RE2_ASSERT_NOT_WORD_BOUNDARY == 5,
+               "re2_assertion_holds and re2_anchor number the assertions this way");
+_Static_assert(FEMU_RE2_OP_CHAR == 1 && FEMU_RE2_OP_ANY == 2 && FEMU_RE2_OP_CLASS == 3 && FEMU_RE2_OP_ASSERT == 7,
+               "re2_leaf_op numbers the instructions this way");
+_Static_assert(FEMU_RE2_MAX_GROUPS < 32768U, "re2_save_slot needs a slot within 16 bits");
 _Static_assert(sizeof(unicode_groups) / sizeof(unicode_groups[0]) <= 256U, "a class keeps its groups in 256 bits");
 
 #define RE2_FOLD_COUNT (sizeof(fold_next) / sizeof(fold_next[0]))
@@ -752,45 +962,6 @@ static bool cp_in_range_folded(uint32_t lo, uint32_t hi, uint32_t cp, bool icase
   return false;
 }
 
-/* Lone UTF-16 surrogate units (`0xD800..0xDFFF`) are modeled as distinct elements above U+10FFFF
- * (matching `fireemu_core_rules::regex::LONE_ELEMENT_BASE`), so no scalar literal or range names them. */
-#define FEMU_RE2_LONE_BASE 0x110000U
-
-static size_t re2_step_elem(const uint8_t *p, size_t len, size_t at, bool allow_wtf8, uint32_t *out_elem) {
-  if (allow_wtf8) {
-    uint16_t lone = 0U;
-    if (re2_lone_unit_at(p, len, at, &lone)) {
-      *out_elem = FEMU_RE2_LONE_BASE + (uint32_t)(lone - 0xD800U);
-      return 3U;
-    }
-  }
-  size_t w = femu_utf8_step(p, len, at);
-  if (w == 0U) return 0U;
-  *out_elem = decode_utf8_cp(p + at, w);
-  return w;
-}
-
-static bool re2_validate_wtf8(const uint8_t *p, size_t len) {
-  size_t at = 0U;
-  while (at < len) {
-    uint32_t elem = 0U;
-    size_t w = re2_step_elem(p, len, at, true, &elem);
-    if (w == 0U) return false;
-    at += w;
-  }
-  return true;
-}
-
-static size_t re2_encode_elem(uint32_t elem, bool allow_wtf8, uint8_t out[4]) {
-  if (elem >= FEMU_RE2_LONE_BASE) {
-    uint32_t cp = allow_wtf8 ? (0xD800U + (elem - FEMU_RE2_LONE_BASE)) : 0xFFFDU;
-    out[0] = (uint8_t)(0xE0U | (cp >> 12U));
-    out[1] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 3U;
-  }
-  return encode_utf8_cp(elem, out);
-}
 
 /* A literal closes over the same simple fold orbit as a singleton range. */
 static bool cp_equals_folded(uint32_t actual, uint32_t expected, bool icase) {
@@ -842,6 +1013,8 @@ typedef enum {
   RE2_AST_ALT,
   RE2_AST_REPEAT
 } re2_ast_kind_t;
+_Static_assert(RE2_AST_CHAR == 1 && RE2_AST_ANY == 2 && RE2_AST_CLASS == 3 && RE2_AST_ASSERT == 4,
+               "re2_leaf_op numbers the leaf nodes this way");
 
 typedef struct re2_ast_node re2_ast_node_t;
 
@@ -892,24 +1065,12 @@ static re2_ast_node_t *alloc_ast(re2_parser_t *p, re2_ast_kind_t kind) {
   return n;
 }
 
-static femu_re2_err_t check_pattern_nesting_cps(const uint32_t *cps, size_t len) {
-  return re2_nesting_too_deep(cps, len, FEMU_RE2_MAX_GROUP_DEPTH) ? FEMU_RE2_ERR_NESTING_TOO_DEEP : FEMU_RE2_OK;
-}
 
-static bool parse_posix_name(const uint32_t *cps, size_t n, re2_posix_kind_t *out) {
-  uint32_t kind = re2_posix_kind(cps, n);
-  if (kind == 0U) return false;
-  *out = (re2_posix_kind_t)(kind - 1U);
-  return true;
-}
 
 static bool parse_named_unicode(const uint32_t *cps, size_t n, uint16_t *out_bit) {
   char buf[32];
-  if (n == 0U || n >= sizeof(buf)) return false;
-  for (size_t i = 0U; i < n; i++) {
-    if (cps[i] == 0 || cps[i] >= 128U) return false;
-    buf[i] = (char)cps[i];
-  }
+  if (!re2_ascii_name_ok(cps, n)) return false;
+  for (size_t i = 0U; i < n; i++) buf[i] = (char)cps[i];
   buf[n] = '\0';
   for (uint16_t i = 0; i < sizeof(unicode_groups) / sizeof(unicode_groups[0]); i++) {
     if (strcmp(buf, unicode_groups[i].name) == 0) {
@@ -1088,36 +1249,23 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
 }
 
 static bool add_class_range(femu_re2_class_t *cls, uint32_t lo, uint32_t hi, femu_re2_err_t *err) {
-  for (uint32_t b = 0U; b < 128U; b++) {
-    if (cp_in_range_folded(lo, hi, b, cls->case_insensitive)) {
-      femu_re2_bitset256_set(cls->ascii_bits, (uint8_t)b);
-    }
-  }
-  /* Also record range if it can match any non-ASCII codepoint (incl. U+017F / U+212A under `(?i)`) */
-  if (hi >= 128U || cls->case_insensitive) {
-    if (cls->range_count >= FEMU_RE2_MAX_CLASS_RANGES) {
-      *err = FEMU_RE2_ERR_STATE_LIMIT;
-      return false;
-    }
-    cls->ranges[cls->range_count].lo = lo;
-    cls->ranges[cls->range_count].hi = hi;
-    cls->range_count++;
-  }
-  return true;
+  for (uint32_t b = 0U; b < 128U; b++)
+    cls->ascii_bits[b / 64U] |= (uint64_t)cp_in_range_folded(lo, hi, b, cls->case_insensitive) << (b % 64U);
+  return re2_class_push_range(cls, lo, hi, err);
 }
 
 /* Records whether a POSIX or `\w` item (`positive` false for its complement) holds U+017F and U+212A under `(?i)`,
  * the only non-ASCII members of orbits containing ASCII letters in Unicode 15.1. */
 static void class_note_ascii_fold(femu_re2_class_t *cls, re2_posix_kind_t pk, bool positive) {
-  if (posix_contains_folded(pk, 0x017FU, true) == positive) cls->fold_long_s = true;
-  if (posix_contains_folded(pk, 0x212AU, true) == positive) cls->fold_kelvin = true;
+  cls->fold_long_s |= posix_contains_folded(pk, 0x017FU, true) == positive;
+  cls->fold_kelvin |= posix_contains_folded(pk, 0x212AU, true) == positive;
 }
 
 static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc) {
   switch (esc->kind) {
     case ESC_PERL_DIGIT:
       for (uint32_t b = 0U; b < 128U; b++) {
-        bool is_d = (b >= '0' && b <= '9');
+        bool is_d = posix_contains_ascii(RE2_POSIX_DIGIT, b);
         if (is_d == esc->positive) femu_re2_bitset256_set(cls->ascii_bits, (uint8_t)b);
       }
       if (!esc->positive) {
@@ -1134,9 +1282,8 @@ static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc)
       class_note_ascii_fold(cls, RE2_POSIX_WORD, esc->positive);
       break;
     case ESC_PERL_SPACE:
-      /* Perl `\s` excludes `\v` (`0x0B`), matching `regex.rs:253 & 1636` */
       for (uint32_t b = 0U; b < 128U; b++) {
-        bool is_s = (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0CU);
+        bool is_s = re2_perl_space(b);
         if (is_s == esc->positive) femu_re2_bitset256_set(cls->ascii_bits, (uint8_t)b);
       }
       if (!esc->positive) {
@@ -1159,12 +1306,7 @@ static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc)
 }
 
 static void finalize_class(femu_re2_class_t *cls) {
-  if (cls->negated) {
-    /* Invert ASCII 0..127 bits; non-ASCII applies `found != cls->negated` at eval time */
-    femu_re2_bitset256_invert(cls->ascii_bits);
-    cls->ascii_bits[2] = 0ULL;
-    cls->ascii_bits[3] = 0ULL;
-  }
+  re2_finish_ascii_bits(cls->ascii_bits, cls->negated);
 }
 
 static re2_ast_node_t *parse_alt(re2_parser_t *p);
@@ -1414,38 +1556,27 @@ static re2_ast_node_t *parse_atom(re2_parser_t *p) {
     return NULL;
   }
   uint32_t c = p->cps[p->pos++];
-  switch (c) {
-    case '.': {
+  switch (re2_atom_kind(c)) {
+    case 1U: { /* . */
       re2_ast_node_t *n = alloc_ast(p, RE2_AST_ANY);
       if (n != NULL) n->flags = p->flags;
       return n;
     }
-    case '^': {
+    case 2U: /* ^ */
+    case 3U: { /* $ */
       re2_ast_node_t *n = alloc_ast(p, RE2_AST_ASSERT);
-      if (n != NULL) {
-        n->aux = p->multi_line ? FEMU_RE2_ASSERT_LINE_START : FEMU_RE2_ASSERT_TEXT_START;
-      }
+      if (n != NULL) n->aux = re2_anchor(c == '$', p->multi_line);
       return n;
     }
-    case '$': {
-      re2_ast_node_t *n = alloc_ast(p, RE2_AST_ASSERT);
-      if (n != NULL) {
-        n->aux = p->multi_line ? FEMU_RE2_ASSERT_LINE_END : FEMU_RE2_ASSERT_TEXT_END;
-      }
-      return n;
-    }
-    case '(':
+    case 4U: /* ( */
       return parse_group(p);
-    case ')':
-    case '*':
-    case '+':
-    case '?':
+    case 5U: /* ) * + ? */
       p->err = FEMU_RE2_ERR_SYNTAX;
       re2_cause(p->detail, "nothing to repeat before ", p->cps + p->pos - 1U, 1U, "");
       return NULL;
-    case '[':
+    case 6U: /* [ */
       return parse_bracket_class(p);
-    case '\\': {
+    case 7U: { /* \ */
       re2_esc_item_t esc;
       if (!parse_escape_item(p, false, &esc)) return NULL;
       if (esc.kind == ESC_CHAR) {
@@ -1558,9 +1689,7 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
 static re2_ast_node_t *parse_seq(re2_parser_t *p) {
   re2_ast_node_t *head = NULL;
   re2_ast_node_t *tail = NULL;
-  while (p->pos < p->len) {
-    uint32_t c = p->cps[p->pos];
-    if (c == '|' || c == ')') break;
+  while (!re2_seq_end(p->cps, p->len, p->pos)) {
     re2_ast_node_t *atom = parse_atom(p);
     if (atom == NULL) return NULL;
     re2_ast_node_t *item = parse_quantified(p, atom);
@@ -1588,7 +1717,7 @@ static re2_ast_node_t *parse_seq(re2_parser_t *p) {
 static re2_ast_node_t *parse_alt(re2_parser_t *p) {
   re2_ast_node_t *first = parse_seq(p);
   if (first == NULL) return NULL;
-  if (p->pos >= p->len || p->cps[p->pos] != '|') {
+  if (!re2_cp_is(p->cps, p->len, p->pos, '|')) {
     return first;
   }
   p->pos++;
@@ -1628,43 +1757,29 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
   switch (n->kind) {
     case RE2_AST_EMPTY:
       return true;
-    case RE2_AST_CHAR: {
-      uint32_t pc = 0U;
-      if (!emit_alloc(e, FEMU_RE2_OP_CHAR, &pc)) return false;
-      e->insts[pc].flags = n->flags;
-      e->insts[pc].cp = n->cp;
-      return true;
-    }
-    case RE2_AST_ANY: {
-      uint32_t pc = 0U;
-      if (!emit_alloc(e, FEMU_RE2_OP_ANY, &pc)) return false;
-      e->insts[pc].flags = n->flags;
-      return true;
-    }
-    case RE2_AST_CLASS: {
-      uint32_t pc = 0U;
-      if (!emit_alloc(e, FEMU_RE2_OP_CLASS, &pc)) return false;
-      e->insts[pc].flags = n->flags;
-      e->insts[pc].aux = n->aux;
-      return true;
-    }
+    case RE2_AST_CHAR:
+    case RE2_AST_ANY:
+    case RE2_AST_CLASS:
     case RE2_AST_ASSERT: {
+      /* A leaf is one instruction; ASSERT keeps no flags, CHAR its code point, CLASS and ASSERT their aux. */
       uint32_t pc = 0U;
-      if (!emit_alloc(e, FEMU_RE2_OP_ASSERT, &pc)) return false;
-      e->insts[pc].aux = n->aux;
+      if (!emit_alloc(e, re2_leaf_op((uint32_t)n->kind), &pc)) return false;
+      if (n->kind != RE2_AST_ASSERT) e->insts[pc].flags = n->flags;
+      if (n->kind == RE2_AST_CHAR) e->insts[pc].cp = n->cp;
+      if (n->kind == RE2_AST_CLASS || n->kind == RE2_AST_ASSERT) e->insts[pc].aux = n->aux;
       return true;
     }
     case RE2_AST_GROUP: {
       if (n->aux > 0U) {
         uint32_t s1 = 0U;
         if (!emit_alloc(e, FEMU_RE2_OP_SAVE, &s1)) return false;
-        e->insts[s1].aux = (uint16_t)(2U * n->aux);
+        e->insts[s1].aux = re2_save_slot(n->aux, false);
       }
       if (!emit_ast(e, n->left)) return false;
       if (n->aux > 0U) {
         uint32_t s2 = 0U;
         if (!emit_alloc(e, FEMU_RE2_OP_SAVE, &s2)) return false;
-        e->insts[s2].aux = (uint16_t)(2U * n->aux + 1U);
+        e->insts[s2].aux = re2_save_slot(n->aux, true);
       }
       return true;
     }
@@ -1702,8 +1817,8 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
           if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &split)) return false;
           body = e->count;
           if (!emit_ast(e, n->left)) return false;
-          e->insts[split].out = n->greedy ? body : e->count;
-          e->insts[split].out1 = n->greedy ? e->count : body;
+          e->insts[split].out = re2_split_first(n->greedy, body, e->count);
+          e->insts[split].out1 = re2_split_second(n->greedy, body, e->count);
         }
       } else {
         /* Compile x* as (x+)? and x{m,} as m-1 copies followed by x+.
@@ -1717,8 +1832,8 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
         }
         uint32_t loop;
         if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &loop)) return false;
-        e->insts[loop].out = n->greedy ? body : e->count;
-        e->insts[loop].out1 = n->greedy ? e->count : body;
+        e->insts[loop].out = re2_split_first(n->greedy, body, e->count);
+        e->insts[loop].out1 = re2_split_second(n->greedy, body, e->count);
         if (n->min_rep == 0U) e->insts[entry] = e->insts[loop];
       }
       return true;
@@ -1936,7 +2051,7 @@ static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_r
   if (tmp.num_classes > 0U) {
     shrunk_cls = (femu_re2_class_t *)malloc(tmp.num_classes * sizeof(femu_re2_class_t));
   }
-  if (shrunk_inst == NULL || (tmp.num_classes > 0U && shrunk_cls == NULL)) {
+  if (!re2_copies_ok(shrunk_inst != NULL, tmp.num_classes, shrunk_cls != NULL)) {
     free(shrunk_inst);
     free(shrunk_cls);
     free(inst_tmp);
@@ -2019,37 +2134,6 @@ enum {
   DFS_RESTORE_EPS = 2
 };
 
-static bool eval_assertion(uint16_t kind,
-                           const uint32_t *cps,
-                           size_t cp_len,
-                           size_t pos) {
-  bool has_before = (pos > 0U);
-  bool has_after = (pos < cp_len);
-  uint32_t before = has_before ? cps[pos - 1U] : 0U;
-  uint32_t after = has_after ? cps[pos] : 0U;
-  switch (kind) {
-    case FEMU_RE2_ASSERT_TEXT_START:
-      return !has_before;
-    case FEMU_RE2_ASSERT_TEXT_END:
-      return !has_after;
-    case FEMU_RE2_ASSERT_LINE_START:
-      return !has_before || before == '\n';
-    case FEMU_RE2_ASSERT_LINE_END:
-      return !has_after || after == '\n';
-    case FEMU_RE2_ASSERT_WORD_BOUNDARY: {
-      bool wb = has_before && before < 128U && FemuRe2Spec_re2_is_word_byte((uint8_t)before);
-      bool wa = has_after && after < 128U && FemuRe2Spec_re2_is_word_byte((uint8_t)after);
-      return FemuRe2Spec_re2_is_word_boundary(wb, wa);
-    }
-    case FEMU_RE2_ASSERT_NOT_WORD_BOUNDARY: {
-      bool wb = has_before && before < 128U && FemuRe2Spec_re2_is_word_byte((uint8_t)before);
-      bool wa = has_after && after < 128U && FemuRe2Spec_re2_is_word_byte((uint8_t)after);
-      return !FemuRe2Spec_re2_is_word_boundary(wb, wa);
-    }
-    default:
-      return false;
-  }
-}
 
 /* Iterative DFS epsilon-closure adding consuming states to `out_list` in strict priority order.
  * Uses Pulse-extracted `FemuRe2Spec_re2_sparse_add` so each NFA state is explored at most once
@@ -2153,7 +2237,7 @@ static uint32_t add_thread_eps(const femu_re2_prog_t *prog,
         }
         break;
       case FEMU_RE2_OP_ASSERT:
-        if (eval_assertion(inst->aux, cps, cp_len, pos) && re2_dfs_room(sp, 1U, max_stack)) {
+        if (re2_assertion_holds(inst->aux, cps, cp_len, pos) && re2_dfs_room(sp, 1U, max_stack)) {
           sc->dfs_kind[sp] = DFS_EXPLORE;
           sc->dfs_pc[sp] = inst->out;
           sp++;
@@ -2285,7 +2369,7 @@ static void filter_row(re2_filter_t *f, const femu_re2_prog_t *p, const uint32_t
     for (uint32_t e = f->heads[f->queue[k]]; e != UINT32_MAX; e = f->links[e]) {
       uint32_t pc = e / 2U;
       const femu_re2_inst_t *i = &p->insts[pc];
-      if (row[pc] || (i->op == FEMU_RE2_OP_ASSERT && !eval_assertion(i->aux, cps, len, pos))) continue;
+      if (row[pc] || (i->op == FEMU_RE2_OP_ASSERT && !re2_assertion_holds(i->aux, cps, len, pos))) continue;
       row[pc] = 1;
       f->queue[count++] = pc;
     }
@@ -2582,17 +2666,10 @@ typedef struct {
 
 static bool dyn_buf_append(re2_dyn_buf_t *b, const uint8_t *src, size_t n) {
   if (n == 0U) return true;
-  if (n > SIZE_MAX - b->len) return false;
+  if (!re2_append_fits((uint64_t)b->len, (uint64_t)n)) return false;
   size_t need = b->len + n;
   if (need > b->cap) {
-    size_t ncap = b->cap == 0U ? 64U : b->cap;
-    while (ncap < need) {
-      if (ncap > SIZE_MAX / 2U) {
-        ncap = need;
-        break;
-      }
-      ncap *= 2U;
-    }
+    size_t ncap = (size_t)re2_grow_cap((uint64_t)b->cap, (uint64_t)need);
     uint8_t *nbuf = (uint8_t *)realloc(b->buf, ncap);
     if (nbuf == NULL) return false;
     b->buf = nbuf;
@@ -2626,19 +2703,18 @@ static bool expand_replacement(re2_dyn_buf_t *out,
     } else if (i < rep.len && rep.ptr[i] >= '0' && rep.ptr[i] <= '9') {
       uint64_t n = 0ULL;
       while (i < rep.len && rep.ptr[i] >= '0' && rep.ptr[i] <= '9') {
-        if (n <= 1000ULL) {
-          n = n * 10ULL + (uint64_t)(rep.ptr[i] - '0');
-        }
+        n = re2_capped_digit(n, (uint32_t)(rep.ptr[i] - '0'));
         i++;
       }
-      if (n == 0ULL) {
+      uint8_t ref = re2_group_ref(n, num_groups);
+      if (ref == 0U) {
         size_t b0 = byte_offs[start_cp];
         size_t b1 = byte_offs[end_cp];
         if (!dyn_buf_append(out, text.ptr + b0, b1 - b0)) return false;
-      } else if (n <= (uint64_t)num_groups) {
+      } else if (ref == 1U) {
         int32_t c0 = caps[2U * (uint32_t)n];
         int32_t c1 = caps[2U * (uint32_t)n + 1U];
-        if (c0 >= 0 && c1 >= c0) {
+        if (re2_span_ok(c0, c1)) {
           size_t b0 = byte_offs[(size_t)c0];
           size_t b1 = byte_offs[(size_t)c1];
           if (!dyn_buf_append(out, text.ptr + b0, b1 - b0)) return false;
@@ -2677,7 +2753,7 @@ _Thread_local bool femu_test_fail_iter_alloc;
 
 femu_re2_err_t femu_re2_iter_init(const femu_re2_prog_t *prog, femu_slice_t text,
                                   size_t start_byte, femu_re2_iter_t **out) {
-  if (!out || !prog || prog->num_groups > FEMU_RE2_MAX_GROUPS || start_byte > text.len ||
+  if (!out || !prog || !re2_iter_args_ok(prog->num_groups, FEMU_RE2_MAX_GROUPS, start_byte, text.len) ||
       (text.len && !text.ptr)) return FEMU_RE2_ERR_SYNTAX;
   *out = NULL;
 #ifdef FEMU_TEST_ALLOC_COUNTERS
@@ -2715,9 +2791,9 @@ femu_re2_err_t femu_re2_iter_next(femu_re2_iter_t *it, femu_slice_t *groups, boo
     }
     /* Only a nonempty match leaves pos at the previous endpoint. */
     bool empty = end == (size_t)caps[0];
-    bool overlap = it->after_nonempty && end == it->pos;
+    bool overlap = re2_match_overlaps(it->after_nonempty, end, it->pos);
     it->after_nonempty = !empty;
-    it->pos = end + empty;
+    it->pos = (size_t)re2_next_pos((uint64_t)end, (uint64_t)(size_t)caps[0]);
     if (!overlap) break;
     *found = false;
   }
@@ -2728,7 +2804,7 @@ femu_re2_err_t femu_re2_iter_next(femu_re2_iter_t *it, femu_slice_t *groups, boo
     groups[k] = (femu_slice_t){0};
     /* An empty text may have no storage; its empty match still needs a non-null slice. */
     const uint8_t *base = it->text.ptr ? it->text.ptr : (const uint8_t *)"";
-    if (lo >= 0 && limit >= (size_t)lo && limit <= it->len)
+    if (re2_group_span_ok(lo, limit, it->len))
       groups[k] = femu_slice_from_bytes(base + it->offs[lo], it->offs[limit] - it->offs[lo]);
   }
   return FEMU_RE2_OK;
@@ -2934,13 +3010,9 @@ static re2_split_span_t make_split_span(re2_split_pos_t from, re2_split_pos_t to
   re2_split_span_t sp;
   sp.from = from;
   sp.to = to;
-  if (from.index == to.index && from.mid == to.mid) {
-    sp.cut = false;
-    sp.empty = true;
-  } else {
-    sp.cut = from.mid || to.mid;
-    sp.empty = false;
-  }
+  uint8_t kind = re2_span_kind(from.index, from.mid, to.index, to.mid);
+  sp.cut = kind == 1U;
+  sp.empty = kind == 2U;
   return sp;
 }
 

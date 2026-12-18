@@ -118,12 +118,13 @@ static size_t ws_trim_end(_array const uint8_t *p, size_t lo, size_t n)
 static uint32_t ws_frame_end(size_t header_len, uint64_t payload_len, size_t len, size_t limit, _out size_t *end)
   _requires(header_len <= limit)
   _ensures(return == 0 || return == 1 || return == 6)
-  _ensures((return == 6) == (payload_len > limit - header_len))
-  _ensures(return == 0 ==> (*end == header_len + payload_len && *end <= len))
-  _ensures(return == 1 ==> header_len + payload_len > len)
+  _ensures((return == 6) == ((_specint)payload_len > (_specint)limit - (_specint)header_len))
+  _ensures(return == 0 ==> ((_specint)*end == (_specint)header_len + (_specint)payload_len && *end <= len))
+  _ensures(return == 1 ==> (_specint)header_len + (_specint)payload_len > (_specint)len)
 {
   *end = 0U;
-  if (payload_len > (uint64_t)(limit - header_len)) return 6U;
+  uint64_t room = (uint64_t)(limit - header_len);
+  if (payload_len > room) return 6U;
   size_t e = header_len + (size_t)payload_len;
   if (len < e) return 1U;
   *end = e;

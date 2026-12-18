@@ -36,11 +36,13 @@ static inline uint64_t femu_http1_chunked_payload_progress(uint64_t decoded, uin
 
 bool femu_wire_has_strict_ctl(_array const uint8_t *buf, size_t len)
   _requires(buf._length == len)
-  _ensures(len == 0 ==> !return)
+  _ensures(!return == _forall(size_t k, k < len ==> (buf[k] >= 32 && buf[k] != 127)))
 {
   size_t i = 0U;
   while (i < len)
     _invariant(i <= len && buf._length == len)
+    _invariant(_forall(size_t k, k < i ==> (buf[k] >= 32 && buf[k] != 127)))
+    _decreases(len - i)
   {
     uint8_t b = buf[i];
     if (b < 32U || b == 127U) {
@@ -53,11 +55,13 @@ bool femu_wire_has_strict_ctl(_array const uint8_t *buf, size_t len)
 
 bool femu_wire_has_header_ctl(_array const uint8_t *buf, size_t len)
   _requires(buf._length == len)
-  _ensures(len == 0 ==> !return)
+  _ensures(!return == _forall(size_t k, k < len ==> ((buf[k] >= 32 || buf[k] == 9) && buf[k] != 127)))
 {
   size_t i = 0U;
   while (i < len)
     _invariant(i <= len && buf._length == len)
+    _invariant(_forall(size_t k, k < i ==> ((buf[k] >= 32 || buf[k] == 9) && buf[k] != 127)))
+    _decreases(len - i)
   {
     uint8_t b = buf[i];
     if ((b < 32U && b != 9U) || b == 127U) {
@@ -1520,6 +1524,18 @@ static uint32_t wire_error_status(femu_wire_err_t error, bool uri_too_long)
   return 400U;
 }
 
+/* Which reason phrase goes with an error status: 0 Internal Server Error (500), 1 Not Implemented (501), 2 URI Too
+ * Long (414), 3 Request Header Fields Too Large (431), 4 Bad Request (any other). */
+static uint8_t wire_status_reason(uint32_t status)
+  _ensures(return == (status == 500 ? 0 : (status == 501 ? 1 : (status == 414 ? 2 : (status == 431 ? 3 : 4)))))
+{
+  if (status == 500U) return 0U;
+  if (status == 501U) return 1U;
+  if (status == 414U) return 2U;
+  if (status == 431U) return 3U;
+  return 4U;
+}
+
 /* A symbol of the HPACK Huffman code: its code in the low `nbits` bits. */
 typedef struct {
   uint32_t code;
@@ -1885,6 +1901,50 @@ static bool h2_is_trailers(_array const uint8_t *val, size_t n)
          val[5] == 101U && val[6] == 114U && val[7] == 115U;
 }
 
+/* A gRPC message frame from its header status `st` (FemuWireSpec_grpc_read_frame_header: 0 read, 2 compressed,
+ * 3 bad flag, 4 too large, others incomplete), the bytes after the 5-byte header and the message length: 0 a whole
+ * message, 1 need more bytes, 2 compressed (unimplemented), 3 bad flag, 4 too large. */
+static inline uint8_t wire_grpc_frame(uint8_t st, size_t after_header, uint32_t mlen)
+  _ensures(return <= 4)
+  _ensures(st == 2 ==> return == 2)
+  _ensures(st == 3 ==> return == 3)
+  _ensures(st == 4 ==> return == 4)
+  _ensures((st != 0 && st != 2 && st != 3 && st != 4) ==> return == 1)
+  _ensures(st == 0 ==> return == (after_header < mlen ? 1 : 0))
+{
+  if (st == 2U) return 2U;
+  if (st == 3U) return 3U;
+  if (st == 4U) return 4U;
+  if (st != 0U) return 1U;
+  if (after_header < (size_t)mlen) return 1U;
+  return 0U;
+}
+
+/* Whether an HPACK string literal of `slen` bytes starting at `next` lies inside the block (`limit`) after its length
+ * prefix decoded (`st` 0). */
+static inline bool wire_hpack_string_inside(uint8_t st, uint32_t limit, uint32_t next, uint32_t slen)
+  _ensures(return == (st == 0 && next <= limit && slen <= limit - next))
+{
+  return st == 0U && next <= limit && slen <= limit - next;
+}
+
+/* Whether a decoded header block is complete: trailers need nothing, a request needs :method, :scheme and :path. */
+static inline bool wire_h2_request_complete(bool trailers, bool method, bool scheme, bool path)
+  _ensures(return == (trailers || (method && scheme && path)))
+{
+  return trailers || (method && scheme && path);
+}
+
+/* Every caller passes a table (a local, a struct member or a checked allocation). */
+void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes) {
+  uint32_t cap = protocol_max_bytes;
+  if (cap > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES) cap = FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES;
+  tbl->protocol_max_bytes = cap;
+  tbl->max_bytes = cap;
+  tbl->used_bytes = 0U;
+  tbl->count = 0U;
+}
+
 #ifndef C2PULSE
 #include "femu_wire_scan.h"
 
@@ -1954,8 +2014,7 @@ static bool femu_host_guard_admits_ex(bool is_http2,
 }
 
 bool femu_http1_host_syntax_ok(femu_slice_t value) {
-  if (value.len > 0U && value.ptr == NULL) return false;
-  return wire_host_syntax_ok(value.ptr, value.len);
+  return !(value.len > 0U && value.ptr == NULL) && wire_host_syntax_ok(value.ptr, value.len);
 }
 
 bool femu_host_guard_admits(bool is_http2,
@@ -1967,8 +2026,7 @@ bool femu_host_guard_admits(bool is_http2,
 
 
 bool femu_origin_is_loopback(femu_slice_t origin) {
-  if (origin.ptr == NULL || !femu_utf8_validate(origin.ptr, origin.len)) return false;
-  return wire_origin_loopback(origin.ptr, origin.len);
+  return origin.ptr != NULL && femu_utf8_validate(origin.ptr, origin.len) && wire_origin_loopback(origin.ptr, origin.len);
 }
 
 /* --- Zero-Copy HTTP/1.1 Parser & Formatter --- */
@@ -2122,11 +2180,9 @@ uint16_t femu_http1_parse_error_status(femu_wire_err_t error, femu_slice_t input
   bool uri_too_long = error == FEMU_WIRE_ERR_HEADER_TOO_LARGE && input.len >= FEMU_HTTP1_MAX_HEADER_BYTES &&
                       wire_uri_too_long(input.ptr, FEMU_HTTP1_MAX_HEADER_BYTES);
   uint32_t status = wire_error_status(error, uri_too_long);
-  *reason = status == 500U ? "Internal Server Error"
-          : status == 501U ? "Not Implemented"
-          : status == 414U ? "URI Too Long"
-          : status == 431U ? "Request Header Fields Too Large"
-          : "Bad Request";
+  static const char *const reasons[] = {"Internal Server Error", "Not Implemented", "URI Too Long",
+                                        "Request Header Fields Too Large", "Bad Request"};
+  *reason = reasons[wire_status_reason(status)];
   return (uint16_t)status;
 }
 
@@ -2467,8 +2523,10 @@ bool femu_http1_get_header(const femu_http1_req_t *req,
                            const char *lower_name,
                            femu_slice_t *out_val) {
   if (req == NULL || lower_name == NULL) return false;
+  size_t n = strlen(lower_name);
   for (size_t i = 0U; i < req->header_count; i++) {
-    if (slice_ieq_cstr(req->headers[i].name, lower_name)) {
+    femu_slice_t name = req->headers[i].name;
+    if (name.len == n && wire_ascii_ieq(name.ptr, (const uint8_t *)lower_name, n)) {
       if (out_val != NULL) *out_val = req->headers[i].value;
       return true;
     }
@@ -2703,20 +2761,11 @@ femu_wire_err_t femu_grpc_parse_message(femu_slice_t buf,
   uint32_t mlen = 0U, next = 0U;
   uint8_t st = FemuWireSpec_grpc_read_frame_header(
       (uint8_t *)(uintptr_t)buf.ptr, 5U, 0U, 5U, &mlen, &next);
-  if (st == 2U) {
-    return FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL;
-  }
-  if (st == 3U) {
-    return FEMU_WIRE_ERR_GRPC_BAD_FLAG;
-  }
-  if (st == 4U) {
-    return FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE;
-  }
-  if (st != 0U) {
-    return FEMU_WIRE_NEED_MORE;
-  }
-  if (buf.len - 5U < (size_t)mlen) {
-    return FEMU_WIRE_NEED_MORE;
+  static const femu_wire_err_t frames[] = {FEMU_WIRE_OK, FEMU_WIRE_NEED_MORE, FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL,
+                                           FEMU_WIRE_ERR_GRPC_BAD_FLAG, FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE};
+  uint8_t frame = wire_grpc_frame(st, buf.len - 5U, mlen);
+  if (frame != 0U) {
+    return frames[frame];
   }
   *out_payload = femu_slice_from_bytes(buf.ptr + 5U, (size_t)mlen);
   *out_consumed = 5U + (size_t)mlen;
@@ -2954,7 +3003,7 @@ static femu_wire_err_t hpack_decode_string(const uint8_t *buf,
   uint32_t slen = 0U, next = 0U;
   uint8_t st = FemuWireSpec_hpack_decode_prefix_u32(
       (uint8_t *)(uintptr_t)buf, limit, *pos, limit, 7U, &slen, &next);
-  if (st != 0U || limit - next < slen) {
+  if (!wire_hpack_string_inside(st, limit, next, slen)) {
     return FEMU_WIRE_ERR_HPACK;
   }
   femu_slice_t raw = femu_slice_from_bytes(buf + next, (size_t)slen);
@@ -2969,16 +3018,6 @@ static femu_wire_err_t hpack_decode_string(const uint8_t *buf,
   return FEMU_WIRE_OK;
 }
 
-void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes) {
-  if (tbl == NULL) return;
-  uint32_t cap = protocol_max_bytes > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES
-                     ? FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES
-                     : protocol_max_bytes;
-  tbl->protocol_max_bytes = cap;
-  tbl->max_bytes = cap;
-  tbl->used_bytes = 0U;
-  tbl->count = 0U;
-}
 
 static void hpack_dyn_evict_to(femu_hpack_table_t *dyn, uint32_t target_bytes) {
   while (dyn->count > 0U && dyn->used_bytes > target_bytes) {
@@ -3294,7 +3333,7 @@ static femu_wire_err_t hpack_decode_block_impl(femu_slice_t block,
   if (rejected) {
     return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
-  if (!is_trailers && (!rs.st.seen_method || !rs.st.seen_scheme || !rs.st.seen_path)) {
+  if (!wire_h2_request_complete(is_trailers, rs.st.seen_method, rs.st.seen_scheme, rs.st.seen_path)) {
     return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
   return FEMU_WIRE_OK;

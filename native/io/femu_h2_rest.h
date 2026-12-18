@@ -11,16 +11,10 @@
 #include <string.h>
 
 #include "femu_wire.h"
+#include "femu_bytes_decide.h"
 
 static inline bool femu_h2_rest_name_ieq(femu_slice_t name, const char *lower) {
-  size_t n = strlen(lower);
-  if (name.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t ch = name.ptr[i];
-    if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + 32U);
-    if (ch != (uint8_t)lower[i]) return false;
-  }
-  return true;
+  return femu_bytes_ieq_lower(name.ptr, name.len, (const uint8_t *)lower, strlen(lower));
 }
 
 /* RFC 9113 section 8.2.2: connection-specific headers and pseudo-headers are forbidden in HTTP/2 responses. */
@@ -95,9 +89,7 @@ static inline bool femu_h2_build_rest_request(const femu_h2_req_headers_t *hdrs,
 
   size_t total = hdrs->method.len + hdrs->path.len;
   for (size_t i = 0U; i < count; i++) {
-    if (list[i].name.len > 2U * FEMU_HTTP1_MAX_HEADER_BYTES ||
-        list[i].value.len > 2U * FEMU_HTTP1_MAX_HEADER_BYTES ||
-        list[i].name.len + list[i].value.len > 2U * FEMU_HTTP1_MAX_HEADER_BYTES - total) {
+    if (!femu_bytes_budget_fits(list[i].name.len, list[i].value.len, total, 2U * FEMU_HTTP1_MAX_HEADER_BYTES)) {
       return false;
     }
     total += list[i].name.len + list[i].value.len;
@@ -120,11 +112,10 @@ static inline bool femu_h2_build_rest_request(const femu_h2_req_headers_t *hdrs,
   req->target = femu_slice_from_bytes(blob + pos, hdrs->path.len);
   pos += hdrs->path.len;
 
-  const uint8_t *qmark = (const uint8_t *)memchr(req->target.ptr, '?', req->target.len);
-  if (qmark != NULL) {
-    size_t plen = (size_t)(qmark - req->target.ptr);
+  size_t plen = femu_bytes_find_byte(req->target.ptr, req->target.len, 0U, (uint8_t)'?');
+  if (plen < req->target.len) {
     req->path_raw = femu_slice_from_bytes(req->target.ptr, plen);
-    req->query_raw = femu_slice_from_bytes(qmark + 1U, req->target.len - plen - 1U);
+    req->query_raw = femu_slice_from_bytes(req->target.ptr + plen + 1U, req->target.len - plen - 1U);
   } else {
     req->path_raw = req->target;
     req->query_raw = femu_slice_from_bytes(NULL, 0U);
