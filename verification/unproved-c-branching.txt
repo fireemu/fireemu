@@ -5,12 +5,7 @@ native/hosting/femu_hosting_config.c	hosting_site
 native/io/femu_firebase_json.c	femu_firebase_json_load_selected
 native/io/femu_firebase_json.c	femu_firebase_json_parse_selected
 native/io/femu_hub.c	femu_hub_live_suite
-native/io/femu_hub.c	locator_path
-native/io/femu_hub.c	read_private_file
 native/io/femu_server.c	femu_server_report_bind
-native/io/femu_server.c	listen_product
-native/io/femu_server.c	listen_service
-native/io/femu_server.c	open_control
 native/io/femu_server.c	open_hub
 native/io/femu_server.c	open_listeners
 native/io/femu_server.c	open_logging
@@ -19,4 +14,3 @@ native/services/femu_gson_reader.h	femu_gson_read
 native/services/femu_gson_reader.h	gson_name
 native/services/femu_gson_reader.h	gson_quoted
 native/services/femu_gson_reader.h	gson_value
-tools/femu_cli_exec.c	print_one_line
