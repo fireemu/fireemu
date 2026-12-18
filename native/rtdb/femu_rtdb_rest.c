@@ -618,14 +618,14 @@ static const femu_rtdb_json_t k_empty_object = {.kind = FEMU_RTDB_JSON_OBJECT};
 
 /* --- Who a request is (access.rs) --- */
 
-static bool header_is(femu_slice_t name, const char *lower) {
-  return femu_rtdb_rest_name_is(name.ptr, name.len, (const uint8_t *)lower, strlen(lower));
-}
+/* A header name compared without case with a lower-case literal. */
+#define header_is_lit(name, lower) femu_rtdb_rest_name_is((name).ptr, (name).len, FEMU_RTDB_LIT(lower))
 
 /* The first header `lower` (compared without case). */
 static bool request_header(const femu_rtdb_request_t *request, const char *lower, femu_slice_t *value) {
   for (size_t i = 0U; i < request->header_count; i++) {
-    if (header_is(request->headers[i].name, lower)) {
+    femu_slice_t name = request->headers[i].name;
+    if (femu_rtdb_rest_name_is(name.ptr, name.len, (const uint8_t *)lower, strlen(lower))) {
       *value = request->headers[i].value;
       return true;
     }
@@ -635,9 +635,7 @@ static bool request_header(const femu_rtdb_request_t *request, const char *lower
 
 #define slice_is(s, text) femu_rtdb_bytes_is((s).ptr, (s).len, FEMU_RTDB_LIT(text))
 
-static bool slice_contains(femu_slice_t s, const char *needle, bool fold_case) {
-  return femu_rtdb_rest_contains(s.ptr, s.len, (const uint8_t *)needle, strlen(needle), fold_case);
-}
+#define slice_contains_lit(s, needle, fold_case) femu_rtdb_rest_contains((s).ptr, (s).len, FEMU_RTDB_LIT(needle), fold_case)
 
 static femu_rtdb_token_result_t rtdb_jwt_part_decode(femu_slice_t part, femu_arena_t *arena, femu_slice_t *decoded) {
   uint8_t *out = (uint8_t *)femu_arena_alloc(arena, part.len + 1U);
@@ -1895,7 +1893,7 @@ static void dispatch(rest_call_t *call) {
   femu_rtdb_refusal_t refusal = {0U, false, {NULL, 0U}};
   size_t authorization_count = 0U;
   for (size_t i = 0U; i < request->header_count; i++) {
-    if (header_is(request->headers[i].name, "authorization")) authorization_count++;
+    if (header_is_lit(request->headers[i].name, "authorization")) authorization_count++;
   }
   if (!femu_rtdb_check_ambiguity(request->target, authorization_count, call->arena, &refusal)) {
     answer_refusal(call->response, &refusal);
@@ -1951,10 +1949,10 @@ static void dispatch(rest_call_t *call) {
   bool writing = !is_get;
   femu_slice_t accept;
   bool has_accept = request_header(request, "accept", &accept);
-  bool streaming = has_accept && slice_contains(accept, "text/event-stream", false);
+  bool streaming = has_accept && slice_contains_lit(accept, "text/event-stream", false);
   /* The G10 answers cover a data read that is no event stream in any spelling of the media type (`streaming` itself
    * keeps its case-sensitive reading). */
-  bool event_stream_any_case = has_accept && slice_contains(accept, "text/event-stream", true);
+  bool event_stream_any_case = has_accept && slice_contains_lit(accept, "text/event-stream", true);
   femu_rtdb_location_t *location = (femu_rtdb_location_t *)femu_arena_alloc(call->arena, sizeof(*location));
   if (location == NULL) {
     answer_out_of_memory(call->response);
@@ -2047,7 +2045,7 @@ static void dispatch(rest_call_t *call) {
     answer_refusal(call->response, &refusal);
     return;
   }
-  call->want_etag = request_header(request, "x-firebase-etag", &value) && header_is(value, "true");
+  call->want_etag = request_header(request, "x-firebase-etag", &value) && header_is_lit(value, "true");
   if (is_get && streaming) {
     answer_initial_stream(call, has_query ? query : NULL);
     return;

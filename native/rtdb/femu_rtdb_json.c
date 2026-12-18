@@ -1,4 +1,5 @@
 #include "femu_rtdb_json.h"
+#include "femu_rtdb_text_cap.h"
 
 #include "femu_rtdb_bytes.h"
 
@@ -202,6 +203,81 @@ static bool is_container(const femu_rtdb_json_t *json)
   _ensures(return == (json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY))
 {
   return json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY;
+}
+
+#define DECIMAL_EXPONENT_LIMIT 100000
+
+/* The exponent a JSON number writes after its `e`, as functions for the contracts below: the digits accumulate while
+ * the value is below 10^12 (a larger exponent is beyond every double either way). `written s at` reads the exponent
+ * whose `e` is at `at`, 0 when `at` is the end. */
+_include_pulse(RtdbJsonExponent,
+  module S = FStar.Seq
+  let byte (s: S.seq FStar.UInt8.t) (j: nat) : int = if j < S.length s then FStar.UInt8.v (S.index s j) else 48
+  let rec capped (s: S.seq FStar.UInt8.t) (from: nat) (to: nat) : Tot int (decreases (if to > from then to - from else 0)) =
+    if to <= from then 0
+    else let e = capped s from (to - 1) in if e < 1000000000000 then e * 10 + (byte s (to - 1) - 48) else e
+  let digits_from (s: S.seq FStar.UInt8.t) (at: nat) : nat = if byte s (at + 1) = 43 || byte s (at + 1) = 45 then at + 2 else at + 1
+  let written (s: S.seq FStar.UInt8.t) (at: nat) : int =
+    if at >= S.length s then 0
+    else if byte s (at + 1) = 45 then 0 - capped s (digits_from s at) (S.length s)
+    else capped s (digits_from s at) (S.length s)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_RTDB_JSON_EXP_WRITTEN(text, at) ((_specint)_inline_pulse(RtdbJsonExponent.written (reveal val_text) (SizeT.v $(at))))
+
+/* The digits `text[from..len)` read as `RtdbJsonExponent.capped`: accumulated while below 10^12. */
+static int64_t decimal_exponent_digits(_array const uint8_t *text, size_t len, size_t from)
+  _requires(text._length == len && from <= len)
+  _requires(_forall(size_t j, (j >= from && j < len) ==> FEMU_RTDB_JSON_DIGIT(text[j])))
+  _ensures((_specint)return == (_specint)_inline_pulse(RtdbJsonExponent.capped (reveal val_text) (SizeT.v $(from)) (SizeT.v $(len))))
+  _ensures(return >= 0 && return < 10000000000000)
+{
+  int64_t exponent = 0;
+  for (size_t i = from; i < len; i++)
+    _invariant(from <= i && i <= len && text._length == len)
+    _invariant(exponent >= 0 && exponent < 10000000000000)
+    _invariant((_specint)exponent == (_specint)_inline_pulse(RtdbJsonExponent.capped (reveal val_text) (SizeT.v $(from)) (SizeT.v $(i))))
+  {
+    if (exponent < 1000000000000LL) {
+      exponent = exponent * 10 + (text[i] - '0');
+    }
+  }
+  return exponent;
+}
+
+/* The exponent written after the `e` at `text[at]` (an optional sign and digits to the end), 0 when `at` is `len`. */
+static int64_t decimal_exponent_written(_array const uint8_t *text, size_t len, size_t at)
+  _requires(text._length == len && at <= len && (at < len ==> at + 1 < len))
+  _requires(at < len ==> (FEMU_RTDB_JSON_DIGIT(text[at + 1]) || text[at + 1] == 43 || text[at + 1] == 45))
+  _requires(_forall(size_t j, (j > at + 1 && j < len) ==> FEMU_RTDB_JSON_DIGIT(text[j])))
+  _ensures((_specint)return == FEMU_RTDB_JSON_EXP_WRITTEN(text, at))
+  _ensures(return >= -10000000000000 && return <= 10000000000000)
+{
+  if (at == len) return 0;
+  uint8_t sign = text[at + 1U];
+  if (sign == '-') {
+    return -decimal_exponent_digits(text, len, at + 2U);
+  }
+  if (sign == '+') {
+    return decimal_exponent_digits(text, len, at + 2U);
+  }
+  return decimal_exponent_digits(text, len, at + 1U);
+}
+
+/* `written + shift` held within the exponents a double reads, -100000..100000. */
+static int64_t decimal_exponent_clamp(int64_t written, int64_t shift)
+  _requires(written >= -10000000000000 && written <= 10000000000000)
+  _requires(shift >= -4611686018427387904 && shift <= 4611686018427387904)
+  _ensures(return == (written + shift > 100000 ? 100000 : (written + shift < -100000 ? -100000 : written + shift)))
+{
+  int64_t exponent = written + shift;
+  if (exponent > DECIMAL_EXPONENT_LIMIT) {
+    exponent = DECIMAL_EXPONENT_LIMIT;
+  }
+  if (exponent < -DECIMAL_EXPONENT_LIMIT) {
+    exponent = -DECIMAL_EXPONENT_LIMIT;
+  }
+  return exponent;
 }
 
 #ifndef C2PULSE
@@ -609,7 +685,6 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
 /* The significant digits kept of a number's text. A decimal halfway between two doubles has fewer than 800
  * significant digits, so these digits and whether any digit dropped after them is not zero decide the rounding. */
 #define DECIMAL_DIGITS_KEPT 800U
-#define DECIMAL_EXPONENT_LIMIT 100000
 
 /* The correctly rounded double of the number `text` (JSON number syntax); an infinity beyond the range. */
 static double decimal_value(const uint8_t *text, size_t len) {
@@ -635,22 +710,8 @@ static double decimal_value(const uint8_t *text, size_t len) {
       shift += fraction ? 0 : 1;
     }
   }
-  int64_t exponent = 0;
-  if (i < len) {
-    i++;
-    bool exponent_negative = text[i] == '-';
-    if (text[i] == '-' || text[i] == '+') {
-      i++;
-    }
-    for (; i < len; i++) {
-      if (exponent < 1000000000000LL) {
-        exponent = exponent * 10 + (text[i] - '0');
-      }
-    }
-    if (exponent_negative) {
-      exponent = -exponent;
-    }
-  }
+  /* `i` is at the `e`, or the end. The shift moves by one per byte at most, so it is within the length. */
+  int64_t written = decimal_exponent_written(text, len, i);
   if (kept == 0U) {
     return negative ? -0.0 : 0.0;
   }
@@ -658,13 +719,7 @@ static double decimal_value(const uint8_t *text, size_t len) {
     digits[kept++] = '1';
     shift--;
   }
-  exponent += shift;
-  if (exponent > DECIMAL_EXPONENT_LIMIT) {
-    exponent = DECIMAL_EXPONENT_LIMIT;
-  }
-  if (exponent < -DECIMAL_EXPONENT_LIMIT) {
-    exponent = -DECIMAL_EXPONENT_LIMIT;
-  }
+  int64_t exponent = decimal_exponent_clamp(written, shift);
   /* Digits and an exponent without a point: the conversion does not depend on the locale. */
   (void)snprintf(digits + kept, 32U, "e%lld", (long long)exponent);
   double value = strtod(digits, NULL);
@@ -1224,18 +1279,20 @@ void femu_rtdb_text_free(femu_rtdb_text_t *text) {
   memset(text, 0, sizeof(*text));
 }
 
+_Static_assert(SIZE_MAX == UINT64_MAX, "the text capacity kernel counts in uint64_t");
+
 bool femu_rtdb_text_append(femu_rtdb_text_t *text, const uint8_t *bytes, size_t len) {
   if (text->cap - text->len < len) {
-    size_t cap = text->cap < 128U ? 128U : text->cap;
-    while (cap - text->len < len) {
-      cap *= 2U;
+    uint64_t cap = femu_rtdb_text_grown_cap(text->cap, text->len, len);
+    if (cap == 0U) {
+      return false;
     }
-    uint8_t *grown = (uint8_t *)realloc(text->bytes, cap);
+    uint8_t *grown = (uint8_t *)realloc(text->bytes, (size_t)cap);
     if (grown == NULL) {
       return false;
     }
     text->bytes = grown;
-    text->cap = cap;
+    text->cap = (size_t)cap;
   }
   if (len > 0U) {
     memcpy(text->bytes + text->len, bytes, len);

@@ -675,13 +675,34 @@ static bool regex_anchor_misplaced(_array const uint32_t *pattern, size_t len)
   return false;
 }
 
+/* What regex_check_anchors finds. */
+#define REGEX_ANCHORS_OK 0U
+#define REGEX_ANCHORS_DANGLING 1U  /* the pattern (its final `$` dropped) ends in an odd run of `\` */
+#define REGEX_ANCHORS_MISPLACED 2U /* a `^` past the start or a `$` stands outside a class */
+
+/* The pattern's length without its final `$`. */
+#define REGEX_ANCHOR_BODY(pattern, len) ((len > 0 && pattern[len - 1] == 36) ? len - 1 : len)
+/* `t` is the length of the run of `\` that ends the first `b` characters of `pattern`. */
+#define REGEX_BACKSLASH_RUN(pattern, b, t)                                                                         \
+  (t <= b && _forall(size_t j, j < t ==> pattern[b - 1 - j] == 92) && (t < b ==> pattern[b - 1 - t] != 92))
+
 /* The anchors of a pattern, as the official emulator checks them: a final `$` is the end anchor (escaped or not, so
- * `/a\$/` leaves a dangling escape), and otherwise `^` may stand only first and `$` nowhere, outside a class. */
-static char *regex_check_anchors(const uint32_t *pattern, size_t len) {
-  if (len > 0U && pattern[len - 1U] == '$') len--;
-  if (regex_trailing_backslashes(pattern, len) % 2U == 1U) return format_message(REGEX_ILLEGAL "unexpected end-of-string");
-  if (regex_anchor_misplaced(pattern, len)) return format_message(REGEX_ANCHOR);
-  return NULL;
+ * `/a\$/` leaves a dangling escape), and otherwise `^` may stand only first and `$` nowhere, outside a class. One of
+ * REGEX_ANCHORS_OK, REGEX_ANCHORS_DANGLING (checked first) and REGEX_ANCHORS_MISPLACED. */
+static uint32_t regex_check_anchors(_array const uint32_t *pattern, size_t len)
+  _requires(len <= pattern._length)
+  _ensures(return == 0 || return == 1 || return == 2)
+  _ensures(_forall(size_t t, REGEX_BACKSLASH_RUN(pattern, REGEX_ANCHOR_BODY(pattern, len), t) ==>
+                             ((return == 1) == (t % 2 == 1))))
+  _ensures((return != 1 && len > 0 && pattern[len - 1] == 36) ==>
+           ((return == 2) == (_Bool)_inline_pulse(RtdbRulesAnchors.misplaced (reveal val_pattern) (if SizeT.v $(len) > 0 then SizeT.v $(len) - 1 else 0) 0 0 = 1)))
+  _ensures((return != 1 && !(len > 0 && pattern[len - 1] == 36)) ==>
+           ((return == 2) == (_Bool)_inline_pulse(RtdbRulesAnchors.misplaced (reveal val_pattern) (SizeT.v $(len)) 0 0 = 1)))
+{
+  size_t body = len > 0U && pattern[len - 1U] == '$' ? len - 1U : len;
+  if (regex_trailing_backslashes(pattern, body) % 2U == 1U) return REGEX_ANCHORS_DANGLING;
+  if (regex_anchor_misplaced(pattern, body)) return REGEX_ANCHORS_MISPLACED;
+  return REGEX_ANCHORS_OK;
 }
 
 typedef struct {
@@ -1141,7 +1162,12 @@ static bool lex_regex(parser_t *p, size_t start, token_t *out) {
     refusal = format_message("regular expressions do not support flags other than i");
     oom = refusal == NULL;
   } else {
-    refusal = regex_check_anchors(p->scratch, len);
+    uint32_t anchors = regex_check_anchors(p->scratch, len);
+    if (anchors == REGEX_ANCHORS_DANGLING) {
+      refusal = format_message(REGEX_ILLEGAL "unexpected end-of-string");
+    } else if (anchors == REGEX_ANCHORS_MISPLACED) {
+      refusal = format_message(REGEX_ANCHOR);
+    }
     if (refusal == NULL) refusal = regex_check_shape(p->scratch, len, &oom);
     if (refusal == NULL && !oom) {
       const char *refused = femu_rtdb_rules_regex_admit(p->scratch, len, ignore_case, &oom);

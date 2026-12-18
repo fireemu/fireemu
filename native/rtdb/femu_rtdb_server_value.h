@@ -15,6 +15,7 @@
 
 #include "femu_rtdb_error.h"
 #include "femu_rtdb_number.h"
+#include "pal.h"
 
 #define FEMU_RTDB_SERVER_VALUE_KEY ".sv"
 
@@ -57,8 +58,17 @@ femu_rtdb_err_t femu_rtdb_sv_parse(const femu_rtdb_sv_spec_t *spec, femu_rtdb_sv
 /* `is_placeholder`: whether femu_rtdb_sv_parse accepts `spec`. */
 bool femu_rtdb_sv_is_placeholder(const femu_rtdb_sv_spec_t *spec);
 
-/* Whether `key` may stand beside `.sv` in a placeholder object: `.sv` itself or `.priority` (server_value.rs:38). */
-bool femu_rtdb_sv_sibling_allowed(const uint8_t *key, size_t len);
+/* The bytes of the array `key` (its whole length) spell `.sv` / `.priority`. */
+#define FEMU_RTDB_SV_IS_SV(key) (key._length == 3 && key[0] == 46 && key[1] == 115 && key[2] == 118)
+#define FEMU_RTDB_SV_IS_PRIORITY(key)                                                                         \
+  (key._length == 9 && key[0] == 46 && key[1] == 112 && key[2] == 114 && key[3] == 105 && key[4] == 111 && key[5] == 114 && \
+   key[6] == 105 && key[7] == 116 && key[8] == 121)
+
+/* Whether `key` may stand beside `.sv` in a placeholder object: `.sv` itself or `.priority` (server_value.rs:38). A
+ * NULL `key` is refused. */
+bool femu_rtdb_sv_sibling_allowed(_array const uint8_t *key, size_t len)
+  _requires(key._length == len)
+  _ensures(return == (key != NULL && (FEMU_RTDB_SV_IS_SV(key) || FEMU_RTDB_SV_IS_PRIORITY(key))));
 
 /* The value of `sv` where `existing` is the number stored at its location (NULL when it holds none, or holds
  * something other than a number). */
