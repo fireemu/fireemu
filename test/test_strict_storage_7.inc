@@ -1039,7 +1039,13 @@ static double s7_quota_write_seconds(unsigned n) {
 /* Reading the total after each write costs the written path, not the store: four times the objects take about four
  * times the CPU time (a scan per write took sixteen). */
 static FEMU_TEST_NOINLINE void test_strict_storage7_quota_linear(void) {
-  double small = s7_quota_write_seconds(32768U), large = s7_quota_write_seconds(131072U);
+  /* The best of three: on a machine under load the larger tree loses its cache and one run can look quadratic. */
+  double small = 1e9, large = 1e9;
+  for (int i = 0; i < 3; i++) {
+    double a = s7_quota_write_seconds(32768U), b = s7_quota_write_seconds(131072U);
+    if (a < small) small = a;
+    if (b < large) large = b;
+  }
   if (small < 0.005) small = 0.005;
   fprintf(stderr, "quota_linear: %.3fs for 32768 writes, %.3fs for 131072 (ratio %.1f)\n", small, large, large / small);
   CHECK(large / small < 10.0);

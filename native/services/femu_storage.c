@@ -39,6 +39,8 @@
 #include "femu_storage_conditions.h"
 #include "femu_storage_base64_loose.h"
 #include "femu_storage_percent.h"
+#include "femu_storage_requests.h"
+#include "femu_svc_text_out.h"
 #include "femu_text_slice.h"
 
 #include <ctype.h>
@@ -159,18 +161,11 @@ static st_path_kind_t classify_storage_path(femu_slice_t path_raw,
   for (size_t k = 0U; k < sizeof(k_routes) / sizeof(k_routes[0]); k++) {
     size_t pl = strlen(k_routes[k].pfx);
     if (path_raw.len <= pl || memcmp(path_raw.ptr, k_routes[k].pfx, pl) != 0) continue;
-    size_t b_start = pl;
-    size_t b_end = b_start;
-    while (b_end < path_raw.len && path_raw.ptr[b_end] != '/') b_end++;
-    if (b_end == b_start || b_end + 2U > path_raw.len ||
-        path_raw.ptr[b_end] != '/' || path_raw.ptr[b_end + 1U] != 'o') {
-      continue;
-    }
-    if (b_end + 2U < path_raw.len && path_raw.ptr[b_end + 2U] != '/') {
-      continue;
-    }
-    *out_bucket = femu_slice_from_bytes(path_raw.ptr + b_start, b_end - b_start);
-    if (b_end + 2U == path_raw.len) {
+    size_t b_end;
+    uint32_t form = femu_storage_bucket_path(path_raw.ptr, pl, path_raw.len, &b_end);
+    if (form == 0U) continue;
+    *out_bucket = femu_slice_from_bytes(path_raw.ptr + pl, b_end - pl);
+    if (form == 1U) {
       *out_obj_name = femu_slice_from_cstr("");
       return k_routes[k].kind;
     }
@@ -788,10 +783,10 @@ static bool merge_download_tokens_csv(femu_slice_t existing,
     femu_slice_t csv = sources[s];
     size_t p = 0U;
     while (p < csv.len) {
-      size_t st = p;
-      while (p < csv.len && csv.ptr[p] != ',') p++;
-      femu_slice_t tok = trim_ascii_ws(femu_slice_from_bytes(csv.ptr + st, p - st));
-      if (p < csv.len && csv.ptr[p] == ',') p++;
+      size_t lo, hi;
+      p = femu_storage_list_item(csv.ptr, p, csv.len, &lo, &hi);
+      femu_slice_t tok = femu_slice_from_bytes(csv.ptr + lo, hi - lo);
+      if (p < csv.len) p++;
       if (tok.len == 0U) continue;
       femu_slice_t cur = femu_slice_from_bytes(b.buf, b.len);
       if (list_contains_trimmed_token(cur, tok)) continue;
@@ -1705,14 +1700,7 @@ static upload_append_result_t upload_append_bytes(femu_services_t *svc, femu_sto
   if (next_received > max_capacity) return UPLOAD_BUDGET_EXHAUSTED;
   size_t need = (size_t)next_received;
   if (need > u->cap) {
-    size_t ncap = u->cap == 0U ? 4096U : u->cap;
-    while (ncap < need) {
-      if (ncap > max_capacity / 2U) {
-        ncap = max_capacity;
-        break;
-      }
-      ncap *= 2U;
-    }
+    size_t ncap = femu_storage_upload_capacity(u->cap, need, max_capacity);
     size_t delta = ncap - u->cap;
     if (delta > (size_t)FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES - svc->retained_upload_bytes) {
       return UPLOAD_BUDGET_EXHAUSTED;
@@ -1760,19 +1748,6 @@ static void push_extra_hdr(femu_http_header_t *hdrs, size_t *cnt, const char *na
   hdrs[*cnt].name = femu_slice_from_cstr(name_cstr);
   hdrs[*cnt].value = val;
   (*cnt)++;
-}
-
-static bool parse_gcs_content_range(femu_slice_t cr,
-                                    bool *out_is_probe,
-                                    bool *out_is_star_zero,
-                                    uint64_t *out_start,
-                                    uint64_t *out_end,
-                                    bool *out_has_total,
-                                    uint64_t *out_total) {
-  uint32_t kind = femu_storage_content_range(cr.ptr, cr.len, out_start, out_end, out_has_total, out_total);
-  *out_is_probe = kind == 1U;
-  *out_is_star_zero = kind == 2U;
-  return kind != 0U;
 }
 
 static bool token_matches_comma_list(femu_slice_t csv, femu_slice_t tok) {
@@ -2448,7 +2423,10 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     bool has_cr = femu_http1_get_header(req, "content-range", &cr_hdr);
     bool is_probe = false, is_star_zero = false, has_tot = false;
     uint64_t so = 0ULL, eo = 0ULL, tot = 0ULL;
-    if (has_cr && !parse_gcs_content_range(cr_hdr, &is_probe, &is_star_zero, &so, &eo, &has_tot, &tot)) {
+    uint32_t cr_form = has_cr ? femu_storage_content_range(cr_hdr.ptr, cr_hdr.len, &so, &eo, &has_tot, &tot) : 0U;
+    is_probe = cr_form == 1U;
+    is_star_zero = cr_form == 2U;
+    if (has_cr && cr_form == 0U) {
       return reply_storage_err(true, arena, 400U, "Bad Request", "invalid",
                                "Invalid Content-Range header",
                                out_status, out_reason, out_content_type, out_body);
@@ -3415,12 +3393,7 @@ static bool se_upload_name_ok(se_ctx_t *c, femu_slice_t bucket, femu_slice_t nam
                  (const char *)name.ptr);
   } else if (utf8 && units > SE_MAX_OBJECT_NAME_BYTES) {
     /* The first 77 characters (Unicode scalar values), then an ellipsis. */
-    size_t cut = 0U, chars = 0U;
-    while (cut < name.len && chars < 77U) {
-      cut++;
-      while (cut < name.len && (name.ptr[cut] & 0xC0U) == 0x80U) cut++;
-      chars++;
-    }
+    size_t cut = femu_storage_utf8_prefix(name.ptr, name.len, 77U);
     msg = se_fmt(c, "The maximum object length is 1024 characters, but got a name with %zu characters: '%.*s...'",
                  units, (int)cut, (const char *)name.ptr);
   }
@@ -4874,12 +4847,12 @@ static bool se_bucket_exists(se_ctx_t *c, femu_slice_t bucket) {
   const femu_storage_settings_t *settings = c->svc->storage_settings;
   femu_storage_default_buckets_t which =
       c->strict ? femu_storage_settings_default_buckets(settings) : FEMU_STORAGE_DEFAULT_BUCKETS_BOTH;
-  if (which != FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP && bucket.len == p.len + sizeof(k_appspot) - 1U &&
-      memcmp(bucket.ptr, p.ptr, p.len) == 0 && memcmp(bucket.ptr + p.len, k_appspot, sizeof(k_appspot) - 1U) == 0) {
+  if (which != FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP &&
+      femu_storage_joined(bucket.ptr, bucket.len, p.ptr, p.len, (const uint8_t *)k_appspot, sizeof(k_appspot) - 1U)) {
     return true;
   }
-  if (which != FEMU_STORAGE_DEFAULT_BUCKETS_APPSPOT_COM && bucket.len == p.len + sizeof(k_app) - 1U &&
-      memcmp(bucket.ptr, p.ptr, p.len) == 0 && memcmp(bucket.ptr + p.len, k_app, sizeof(k_app) - 1U) == 0) {
+  if (which != FEMU_STORAGE_DEFAULT_BUCKETS_APPSPOT_COM &&
+      femu_storage_joined(bucket.ptr, bucket.len, p.ptr, p.len, (const uint8_t *)k_app, sizeof(k_app) - 1U)) {
     return true;
   }
   if (c->strict && (femu_storage_settings_lists(settings, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, bucket) ||
@@ -5746,9 +5719,11 @@ typedef struct {
 } se_list_filter_t;
 
 static bool se_list_filter_accepts(se_list_filter_t *f, femu_slice_t name) {
-  if (name.len < f->prefix.len || memcmp(name.ptr, f->prefix.ptr, f->prefix.len) != 0) return false;
-  if (f->has_start && femu_slice_cmp(name, f->start) < 0) return false;
-  if (f->has_end && femu_slice_cmp(name, f->end) >= 0) return false;
+  if (!femu_svc_prefix(name.ptr, name.len, f->prefix.ptr, f->prefix.len)) return false;
+  if (!femu_storage_in_offsets(f->has_start, f->has_start ? femu_slice_cmp(name, f->start) : 0, f->has_end,
+                               f->has_end ? femu_slice_cmp(name, f->end) : 0)) {
+    return false;
+  }
   return f->glob == NULL || femu_st_glob_matches(f->glob, name);
 }
 
@@ -6230,9 +6205,7 @@ static bool se_fb_token_command(se_ctx_t *c, femu_slice_t bucket, bool has_name,
 /* --- Resumable Sessions --- */
 
 static bool se_slot_set_text(char *dst, size_t cap, size_t *out_len, femu_slice_t src) {
-  if (src.len >= cap) return false;
-  memcpy(dst, src.ptr, src.len);
-  dst[src.len] = '\0';
+  if (!femu_svc_copy_text((uint8_t *)dst, cap, src.ptr, src.len)) return false;
   *out_len = src.len;
   return true;
 }
@@ -6730,7 +6703,7 @@ static size_t se_multipart_part_count(femu_slice_t body, femu_slice_t boundary) 
   if (!se_find_delimiter(body, 0U, delim, dlen, &cursor)) return 0U;
   for (;;) {
     size_t after = cursor + dlen;
-    if (after + 2U <= body.len && body.ptr[after] == '-' && body.ptr[after + 1U] == '-') return count;
+    if (femu_storage_closing_delimiter(body.ptr, after, body.len)) return count;
     if (!se_find_delimiter(body, after, delim, dlen, &cursor)) return 0U;
     count++;
   }
@@ -6799,7 +6772,7 @@ static bool se_preconditions(se_ctx_t *c, const char *prefix, se_pre_t *out) {
       !se_guard(c, k4, true, &out->has_meta_not_match, &out->meta_not_match)) {
     return false;
   }
-  if ((out->has_gen_match && out->has_gen_not_match) || (out->has_meta_match && out->has_meta_not_match)) {
+  if (femu_storage_guards_conflict(out->has_gen_match, out->has_gen_not_match, out->has_meta_match, out->has_meta_not_match)) {
     (void)se_gcs_err(c, 400U,
                      se_fmt(c, "%s...Match and %s...NotMatch on the same field are mutually exclusive", prefix, prefix),
                      "invalid");
@@ -7872,10 +7845,14 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   /* `bytes START-*`/`*` is how `@google-cloud/storage` streams an object of unknown length in one request. */
   bool open_ended = has_range && femu_storage_open_range(range.ptr, range.len, &start, &has_total, &total);
   femu_slice_t trimmed = trim_ascii_ws(range);
-  if (has_range && !open_ended &&
-      (trimmed.len < 6U || memcmp(trimmed.ptr, "bytes ", 6U) != 0 ||
-       !parse_gcs_content_range(range, &probe, &star_zero, &start, &end, &has_total, &total) ||
-       end < start || end == UINT64_MAX)) {
+  bool ranged = has_range && !open_ended;
+  uint32_t form = 0U;
+  if (ranged && femu_svc_prefix(trimmed.ptr, trimmed.len, (const uint8_t *)"bytes ", 6U)) {
+    form = femu_storage_content_range(range.ptr, range.len, &start, &end, &has_total, &total);
+  }
+  probe = form == 1U;
+  star_zero = form == 2U;
+  if (ranged && (form == 0U || end < start || end == UINT64_MAX)) {
     femu_sbuf_t message;
     femu_sbuf_init(&message, c->arena, 128U);
     (void)femu_sbuf_puts(&message, "invalid Content-Range ");
@@ -8166,24 +8143,20 @@ static femu_slice_t se_debug_quote(se_ctx_t *c, femu_slice_t s) {
   for (size_t i = 0U; i < s.len; i++) {
     uint8_t ch = s.ptr[i];
     char esc[12];
-    if (ch == '"' || ch == '\\') {
-      (void)snprintf(esc, sizeof(esc), "\\%c", (char)ch);
-    } else if (ch == 0U) {
-      (void)snprintf(esc, sizeof(esc), "\\0");
-    } else if (ch == '\t') {
-      (void)snprintf(esc, sizeof(esc), "\\t");
-    } else if (ch == '\n') {
-      (void)snprintf(esc, sizeof(esc), "\\n");
-    } else if (ch == '\r') {
-      (void)snprintf(esc, sizeof(esc), "\\r");
-    } else if (ch < 0x20U || ch == 0x7FU) {
+    uint32_t class = femu_storage_debug_class(ch);
+    if (class == 0U && femu_storage_debug_c1(s.ptr, s.len, i)) {
+      class = 6U;
+      ch = s.ptr[++i];
+    }
+    if (class == 6U) {
       (void)snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)ch);
-    } else if (femu_storage_debug_c1(s.ptr, s.len, i)) {
-      i++;
-      (void)snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)s.ptr[i]);
     } else {
-      esc[0] = (char)ch;
-      esc[1] = '\0';
+      /* The character itself, or a backslash and its letter. */
+      static const char k_letters[] = {0, 0, '0', 't', 'n', 'r'};
+      size_t at = 0U;
+      if (class != 0U) esc[at++] = '\\';
+      esc[at++] = class > 1U ? k_letters[class] : (char)ch;
+      esc[at] = '\0';
     }
     (void)femu_sbuf_puts(&b, esc);
   }
@@ -8337,14 +8310,6 @@ static bool se_malformed_header(se_ctx_t *c, const char *reason, femu_slice_t he
                            se_fmt(c, "<ParameterName>%.*s</ParameterName>", (int)escaped.len, (const char *)escaped.ptr));
 }
 
-static femu_slice_t se_ascii_lower(se_ctx_t *c, femu_slice_t s) {
-  uint8_t *p = (uint8_t *)femu_arena_alloc(c->arena, s.len + 1U);
-  if (p == NULL) return femu_slice_from_cstr("");
-  for (size_t i = 0U; i < s.len; i++) p[i] = (s.ptr[i] >= 'A' && s.ptr[i] <= 'Z') ? (uint8_t)(s.ptr[i] + 32U) : s.ptr[i];
-  p[s.len] = '\0';
-  return femu_slice_from_bytes(p, s.len);
-}
-
 /* `check_signed_headers` (strict: every spelling of `X-Goog-SignedHeaders`, in the byte order of the spellings and
  * the query order within one). `false` after writing the refusal. */
 static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
@@ -8384,7 +8349,12 @@ static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
         (void)se_xml_error_text(c, 400U, "InvalidArgument", "Missing signed header.", NULL);
         return false;
       }
-      femu_slice_t lower = se_ascii_lower(c, header), unused;
+      femu_slice_t lower = femu_slice_from_cstr(""), unused;
+      uint8_t *small = (uint8_t *)femu_arena_alloc(c->arena, header.len);
+      if (small != NULL) {
+        femu_svc_lower_copy(header.ptr, header.len, small);
+        lower = femu_slice_from_bytes(small, header.len);
+      }
       names_range = names_range || se_is(lower, "x-goog-content-length-range");
       if (!se_is(header, "host") && !se_fwd_header(c, lower, &unused)) {
         (void)se_malformed_header(c, "Header was included in signedheaders, but not in the request.", lower);
@@ -8402,38 +8372,32 @@ static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
   return true;
 }
 
-/* Rust's `u64::from_str` on a trimmed text. */
-static bool se_parse_u64_trimmed(femu_slice_t s, uint64_t *out) {
-  size_t first = femu_svc_blank_end(s.ptr, 0U, s.len);
-  size_t last = femu_svc_blank_start(s.ptr, first, s.len);
-  uint64_t value = 0ULL;
-  if (!femu_storage_plus_decimal(s.ptr, first, last, UINT64_MAX, &value)) return false;
-  *out = value;
-  return true;
-}
-
 /* `check_content_length_range`: production's Policy Document wording for a body outside the range. `false` after
  * writing the refusal. */
 static bool se_content_length_in_range(se_ctx_t *c) {
   femu_slice_t range;
   if (!se_fwd(c, "x-goog-content-length-range", &range)) return true;
-  const uint8_t *comma = (const uint8_t *)memchr(range.ptr, ',', range.len);
   uint64_t min = 0ULL, max = 0ULL, length = (uint64_t)c->req->body.len;
-  bool parsed = comma != NULL &&
-                se_parse_u64_trimmed(femu_slice_from_bytes(range.ptr, (size_t)(comma - range.ptr)), &min) &&
-                se_parse_u64_trimmed(femu_slice_from_bytes(comma + 1, range.len - (size_t)(comma - range.ptr) - 1U), &max);
-  if (!parsed || min > max) {
+  size_t lo, hi, comma = femu_storage_list_item(range.ptr, 0U, range.len, &lo, &hi);
+  bool parsed = comma < range.len && femu_storage_plus_decimal(range.ptr, lo, hi, UINT64_MAX, &min);
+  if (parsed) {
+    lo = femu_svc_blank_end(range.ptr, comma + 1U, range.len);
+    hi = femu_svc_blank_start(range.ptr, lo, range.len);
+    parsed = femu_storage_plus_decimal(range.ptr, lo, hi, UINT64_MAX, &max);
+  }
+  uint32_t verdict = femu_storage_length_verdict(parsed, min, max, length);
+  if (verdict == 1U) {
     (void)se_xml_error_text(c, 400U, "InvalidArgument", "Invalid content length range.", NULL);
     return false;
   }
-  if (length > max) {
+  if (verdict == 2U) {
     (void)se_xml_error_text(c, 400U, "EntityTooLarge",
                             "Your proposed upload is larger than the maximum object size specified in your Policy "
                             "Document.",
                             "Content-length exceeds upper bound on range");
     return false;
   }
-  if (length < min) {
+  if (verdict == 3U) {
     (void)se_xml_error_text(c, 400U, "EntityTooSmall",
                             "Your proposed upload is smaller than the minimum object size specified in your Policy "
                             "Document.",
@@ -9231,14 +9195,10 @@ static void se_with_bucket_cors(se_ctx_t *c, const femu_storage_cors_headers_t *
       for (size_t h = 0U; h < *c->hdr_cnt && !repeated_vary; h++) {
         if (!ascii_ieq_cstr(c->hdrs[h].name, "vary")) continue;
         femu_slice_t v = c->hdrs[h].value;
-        size_t st = 0U;
-        for (size_t k = 0U; k <= v.len && !repeated_vary; k++) {
-          if (k < v.len && v.ptr[k] != ',') continue;
-          size_t a = st, b = k;
-          while (a < b && (v.ptr[a] == ' ' || v.ptr[a] == '\t')) a++;
-          while (b > a && (v.ptr[b - 1U] == ' ' || v.ptr[b - 1U] == '\t')) b--;
-          repeated_vary = b - a == 6U && memcmp(v.ptr + a, "Origin", 6U) == 0;
-          st = k + 1U;
+        for (size_t at = 0U; at <= v.len && !repeated_vary;) {
+          size_t lo, hi;
+          at = femu_storage_list_item(v.ptr, at, v.len, &lo, &hi) + 1U;
+          repeated_vary = se_is(femu_slice_from_bytes(v.ptr + lo, hi - lo), "Origin");
         }
       }
     }
@@ -9262,15 +9222,11 @@ static bool se_json_api_preflight(se_ctx_t *c, bool has_origin, femu_slice_t ori
     /* `split(',').map(str::trim).join(",")`. */
     femu_sbuf_t b;
     femu_sbuf_init(&b, c->arena, requested.len + 1U);
-    size_t st = 0U;
-    for (size_t k = 0U; k <= requested.len; k++) {
-      if (k < requested.len && requested.ptr[k] != ',') continue;
-      size_t a = st, e = k;
-      while (a < e && (requested.ptr[a] == ' ' || requested.ptr[a] == '\t')) a++;
-      while (e > a && (requested.ptr[e - 1U] == ' ' || requested.ptr[e - 1U] == '\t')) e--;
-      if (st > 0U) (void)femu_sbuf_put_byte(&b, ',');
-      (void)femu_sbuf_put(&b, requested.ptr + a, e - a);
-      st = k + 1U;
+    for (size_t at = 0U; at <= requested.len;) {
+      size_t lo, hi;
+      if (at > 0U) (void)femu_sbuf_put_byte(&b, ',');
+      at = femu_storage_list_item(requested.ptr, at, requested.len, &lo, &hi) + 1U;
+      (void)femu_sbuf_put(&b, requested.ptr + lo, hi - lo);
     }
     femu_slice_t joined;
     if (!femu_sbuf_finish_arena(&b, &joined)) return se_oom(c);
@@ -9408,29 +9364,25 @@ static void se_apply_bucket_cors(se_ctx_t *c, const femu_storage_bucket_cors_t *
   se_with_bucket_cors(c, hit ? &matched : NULL);
 }
 
+_Static_assert(ST_PATH_FB_V0 == 2 && ST_PATH_GCS_OBJ == 3 && ST_PATH_GCS_UPLOAD == 4 && ST_PATH_GCS_DOWNLOAD == 5, "path kinds");
+
 /* Use the Storage handler for metadata PUT before considering upload size or spill attachments. */
 bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, const femu_http1_req_t *req,
                                                 femu_arena_t *arena) {
-  bool put = se_is(req->method, "PUT");
-  bool upload = se_is(req->method, "POST") || put;
-  if (!upload && !se_is(req->method, "GET") && !se_is(req->method, "PATCH") && !se_is(req->method, "DELETE")) {
-    return false;
+  static const char *const k_methods[] = {"GET", "PATCH", "DELETE", "POST", "PUT"};
+  uint32_t method = 0U;
+  for (uint32_t i = 0U; i < 5U && method == 0U; i++) {
+    if (se_is(req->method, k_methods[i])) method = i + 1U;
   }
+  if (method == 0U) return false;
   femu_slice_t bucket, name;
   st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
-  if (femu_storage_shared_put(path == ST_PATH_GCS_OBJ, name.len, put)) return true;
+  if (femu_storage_shared_put(path == ST_PATH_GCS_OBJ, name.len, method == 5U)) return true;
   /* The upload collection's DELETE always addresses a session. The handler owns
    * the missing-ID and unknown-ID responses even when spilling is disabled. */
-  if (se_is(req->method, "DELETE") && path == ST_PATH_GCS_UPLOAD && name.len == 0U) return true;
-  if (upload) {
-    if (path == ST_PATH_FB_V0 || (path == ST_PATH_GCS_UPLOAD && name.len == 0U)) {
-      return svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_MAX_STORAGE_OBJ_BYTES;
-    }
-    if (path != ST_PATH_GCS_OBJ) return false;
-  } else if (path != ST_PATH_FB_V0 && path != ST_PATH_GCS_OBJ && path != ST_PATH_GCS_DOWNLOAD) {
-    return false;
-  }
-  if (name.len == 0U) return false;
+  bool large = svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_MAX_STORAGE_OBJ_BYTES;
+  uint32_t kind = femu_storage_handler_kind(method, (uint32_t)path, name.len == 0U, large);
+  if (kind != 2U) return kind == 1U;
   femu_slice_t key;
   femu_btree_attachment_t *attachment;
   const femu_cow_btree_t *store = &svc->storage_store;

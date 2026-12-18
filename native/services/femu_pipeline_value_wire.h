@@ -45,8 +45,6 @@ static inline size_t femu_pipeline_unpadded(_array const uint8_t *bytes, size_t 
   return 0U;
 }
 
-/* ExecutePipeline bytesValue strips all trailing padding (femu_pipeline_unpadded) and forbids mixed alphabets: the
- * `n` digits without padding: no length of 4k + 1, every byte a digit, and not both alphabets' own digits. */
 /* The first byte before `n` that `kind` names (1 standard, 2 URL-safe, 3 none of the digits), or `n`. */
 static inline size_t femu_pipeline_first_kind(_array const uint8_t *bytes, size_t n, uint32_t kind)
   _requires(n <= bytes._length && kind >= 1 && kind <= 3)
@@ -69,6 +67,8 @@ static inline size_t femu_pipeline_first_kind(_array const uint8_t *bytes, size_
   return n;
 }
 
+/* ExecutePipeline bytesValue strips all trailing padding (femu_pipeline_unpadded) and forbids mixed alphabets: the
+ * `n` digits without padding: no length of 4k + 1, every byte a digit, and not both alphabets' own digits. */
 static inline bool femu_pipeline_digits_valid(_array const uint8_t *bytes, size_t n)
   _requires(n <= bytes._length)
   _ensures(return == FEMU_PIPELINE_DIGITS_OK(bytes, n))

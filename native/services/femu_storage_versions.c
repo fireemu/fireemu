@@ -184,14 +184,6 @@ bool femu_st_version_key_split(femu_slice_t key, femu_slice_t bucket, femu_slice
 
 /* --- The page token of a versions listing --- */
 
-/* Rust's `u64::from_str`: an optional `+`, then decimal digits, within range. */
-static bool vs_parse_u64(femu_slice_t s, uint64_t *out) {
-  uint64_t v = 0U;
-  if (!femu_storage_plus_decimal(s.ptr, 0U, s.len, UINT64_MAX, &v)) return false;
-  *out = v;
-  return true;
-}
-
 bool femu_st_version_cursor_parse(femu_slice_t token, femu_st_version_cursor_t *out) {
   memset(out, 0, sizeof(*out));
   if (femu_svc_prefix(token.ptr, token.len, (const uint8_t *)"p:", 2U)) {
@@ -202,7 +194,7 @@ bool femu_st_version_cursor_parse(femu_slice_t token, femu_st_version_cursor_t *
   if (!femu_svc_prefix(token.ptr, token.len, (const uint8_t *)"i:", 2U)) return false;
   size_t colon = femu_svc_find(token.ptr, 2U, token.len, ':');
   if (colon >= token.len) return false;
-  if (!vs_parse_u64(femu_slice_from_bytes(token.ptr + 2U, colon - 2U), &out->generation)) return false;
+  if (!femu_storage_plus_decimal(token.ptr, 2U, colon, UINT64_MAX, &out->generation)) return false;
   out->name = femu_slice_from_bytes(token.ptr + colon + 1U, token.len - colon - 1U);
   return true;
 }

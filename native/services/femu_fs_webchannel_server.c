@@ -4,6 +4,7 @@
  * channel's response until the hub completes it. */
 
 #include "femu_wc_resume_policy.h"
+#include "femu_fs_webchannel_scan.h"
 
 /* Only the resume slot policy is registered for PAL translation. */
 #ifndef C2PULSE
@@ -221,10 +222,8 @@ typedef struct {
 
 static void wc_appcheck_block(femu_slice_t block, femu_slice_t values[2], size_t *count) {
   for (size_t start = 0U; start < block.len && *count < 2U;) {
-    size_t end = start;
-    while (end < block.len && !(block.ptr[end] == '\r' && end + 1U < block.len && block.ptr[end + 1U] == '\n')) end++;
-    size_t colon = start;
-    while (colon < end && block.ptr[colon] != ':') colon++;
+    size_t end = femu_wc_line_end(block.ptr, start, block.len);
+    size_t colon = femu_svc_find(block.ptr, start, end, ':');
     if (colon < end) {
       femu_slice_t name = femu_text_trim(femu_slice_from_bytes(block.ptr + start, colon - start));
       if (ascii_ieq_cstr(name, "x-firebase-appcheck"))
@@ -517,13 +516,8 @@ static femu_wc_hub_t *hub_of(femu_server_t *srv) {
 }
 
 bool femu_fs_webchannel_is_head(const uint8_t *buf, size_t len) {
-  size_t sp = 0U;
-  while (sp < len && sp < 16U && buf[sp] != ' ' && buf[sp] != '\r' && buf[sp] != '\n') sp++;
-  if (sp >= len || buf[sp] != ' ') return false;
-  size_t start = sp + 1U;
-  size_t end = start;
-  while (end < len && buf[end] != '?' && buf[end] != ' ' && buf[end] != '\r' && buf[end] != '\n') end++;
-  if (end >= len) return false; /* the path is not complete yet */
+  size_t start, end;
+  if (!femu_wc_head_path(buf, len, &start, &end)) return false;
   bool listen = false;
   return femu_wc_channel_path(femu_slice_from_bytes(buf + start, end - start), &listen);
 }
@@ -650,16 +644,14 @@ static bool start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_r
   uint64_t drain_end = commit ? 32ULL * 1024ULL * 1024ULL + 1U
                               : (uint64_t)FEMU_WC_MAX_FORM_DRAIN_BYTES + 1U;
   uint64_t target = femu_http_drain_take(declared, drain_end);
-  uint64_t first = rest && !commit && target > (uint64_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U
-      ? (uint64_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U : target;
-  c->wc_discard_after = rest && target > first ? target - first : 0U;
+  uint64_t first = femu_wc_discard_first(rest, commit, target, FEMU_FIRESTORE_MAX_REQUEST_BYTES);
+  c->wc_discard_after = femu_wc_discard_after(rest, target, first, arrived);
   c->wc_discard_listen = listen;
   c->wc_discard_rest = rest;
   c->wc_discard_query = req->query_raw;
   c->wc_discard_origin = request_origin(req);
   c->rlen = 0U; /* rbuf's backing bytes remain valid until the drain ends. */
   if (arrived >= first) {
-    if (rest) c->wc_discard_after = arrived < target ? target - arrived : 0U;
     femu_fs_webchannel_discarded(srv, c);
     if (!c->active || c->wc_discard_remaining == 0U) return false;
   } else {
@@ -688,11 +680,8 @@ int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms) {
     const femu_conn_t *c = &srv->conns[i];
     if (resume_ready(c)) return 0;
     if (!c->active || c->wc_discard_remaining == 0U) continue;
-    if (c->wc_discard_deadline_ms <= now_ms) return 0;
-    uint64_t remaining = c->wc_discard_deadline_ms - now_ms;
-    if (timeout_ms < 0 || remaining < (uint64_t)timeout_ms) {
-      timeout_ms = remaining > WC_BODY_READ_DEADLINE_MS ? (int)WC_BODY_READ_DEADLINE_MS : (int)remaining;
-    }
+    timeout_ms = femu_wc_poll_wait(timeout_ms, c->wc_discard_deadline_ms, now_ms, WC_BODY_READ_DEADLINE_MS);
+    if (timeout_ms == 0) return 0;
   }
   return timeout_ms;
 }

@@ -186,8 +186,8 @@ static bool fs_read_aliases(fs_check_t *c, const femu_json_val_t *step, bool sel
   femu_json_member_t *members = femu_arena_calloc(c->arena, total, sizeof(*members));
   if (!items || !members) return fs_check_error(c, FEMU_SVC_ERR_OOM);
   for (size_t m = 0, at = 0; m < 2; ++m) {
-    if (!maps[m]) continue;
-    size_t count = maps[m]->u.object_val.count;
+    size_t count = maps[m] ? maps[m]->u.object_val.count : 0U;
+    if (count == 0U) continue; /* an empty map has no members to copy */
     memcpy(members + at, maps[m]->u.object_val.members, count * sizeof(*members));
     qsort(members + at, count, sizeof(*members), c->grpc ? fs_member_key_cmp : femu_json_parsed_member_source_cmp);
     at += count;

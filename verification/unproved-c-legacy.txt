@@ -4864,7 +4864,6 @@ native/services/femu_firestore_admin.c	femu_fs_admin_configure_indexes
 native/services/femu_firestore_admin.c	femu_fs_admin_configure_indexes_counted
 native/services/femu_firestore_admin.c	femu_fs_admin_configured_indexes
 native/services/femu_firestore_admin.c	femu_fs_admin_data_route
-native/services/femu_firestore_admin.c	femu_fs_admin_database_state
 native/services/femu_firestore_admin.c	femu_fs_admin_deleted_index
 native/services/femu_firestore_admin.c	femu_fs_admin_destroy
 native/services/femu_firestore_admin.c	femu_fs_admin_http1
@@ -4889,9 +4888,7 @@ native/services/femu_firestore_admin.c	fsa_collect_all_kv
 native/services/femu_firestore_admin.c	fsa_collect_key
 native/services/femu_firestore_admin.c	fsa_collect_kv
 native/services/femu_firestore_admin.c	fsa_concurrency_name
-native/services/femu_firestore_admin.c	fsa_configured_id
 native/services/femu_firestore_admin.c	fsa_configured_of
-native/services/femu_firestore_admin.c	fsa_copy_id
 native/services/femu_firestore_admin.c	fsa_count_group
 native/services/femu_firestore_admin.c	fsa_create_database
 native/services/femu_firestore_admin.c	fsa_database_json
@@ -4945,7 +4942,6 @@ native/services/femu_firestore_admin.c	fsa_of
 native/services/femu_firestore_admin.c	fsa_ok
 native/services/femu_firestore_admin.c	fsa_ok_cstr
 native/services/femu_firestore_admin.c	fsa_op_free
-native/services/femu_firestore_admin.c	fsa_opaque_id
 native/services/femu_firestore_admin.c	fsa_operation_done
 native/services/femu_firestore_admin.c	fsa_operations
 native/services/femu_firestore_admin.c	fsa_overlay
@@ -4964,7 +4960,6 @@ native/services/femu_firestore_admin.c	fsa_prepare_override
 native/services/femu_firestore_admin.c	fsa_push_op
 native/services/femu_firestore_admin.c	fsa_put_field
 native/services/femu_firestore_admin.c	fsa_put_field_operation
-native/services/femu_firestore_admin.c	fsa_put_fields
 native/services/femu_firestore_admin.c	fsa_put_index
 native/services/femu_firestore_admin.c	fsa_put_index_name
 native/services/femu_firestore_admin.c	fsa_put_index_operation
@@ -4977,7 +4972,6 @@ native/services/femu_firestore_admin.c	fsa_reply_database
 native/services/femu_firestore_admin.c	fsa_start
 native/services/femu_firestore_admin.c	fsa_store_ttl
 native/services/femu_firestore_admin.c	fsa_str_member
-native/services/femu_firestore_admin.c	fsa_strdup_cstr
 native/services/femu_firestore_admin.c	fsa_strdup_slice
 native/services/femu_firestore_admin.c	fsa_ttl_clear
 native/services/femu_firestore_admin.c	fsa_ttl_drop
@@ -5044,7 +5038,6 @@ native/services/femu_fs_index.c	fsi_buf_varint
 native/services/femu_fs_index.c	fsi_canonicalize
 native/services/femu_fs_index.c	fsi_carrier
 native/services/femu_fs_index.c	fsi_catalog_matches
-native/services/femu_fs_index.c	fsi_collect_inequalities
 native/services/femu_fs_index.c	fsi_composite_serves
 native/services/femu_fs_index.c	fsi_conjunction_atoms
 native/services/femu_fs_index.c	fsi_count_only
@@ -5061,7 +5054,6 @@ native/services/femu_fs_index.c	fsi_filter_eq
 native/services/femu_fs_index.c	fsi_filter_leaves
 native/services/femu_fs_index.c	fsi_filter_qsort
 native/services/femu_fs_index.c	fsi_has_mode
-native/services/femu_fs_index.c	fsi_implied_name
 native/services/femu_fs_index.c	fsi_index_copy
 native/services/femu_fs_index.c	fsi_index_eq
 native/services/femu_fs_index.c	fsi_index_from_def
@@ -5092,23 +5084,18 @@ native/services/femu_fs_index.c	fsi_paths_has
 native/services/femu_fs_index.c	fsi_paths_insert
 native/services/femu_fs_index.c	fsi_paths_subset
 native/services/femu_fs_index.c	fsi_pb_field
-native/services/femu_fs_index.c	fsi_put_blob
 native/services/femu_fs_index.c	fsi_put_console
 native/services/femu_fs_index.c	fsi_put_scan
 native/services/femu_fs_index.c	fsi_query_dnf
 native/services/femu_fs_index.c	fsi_read_aggs
 native/services/femu_fs_index.c	fsi_read_query
 native/services/femu_fs_index.c	fsi_read_set
-native/services/femu_fs_index.c	fsi_recorded_array_suggestion
-native/services/femu_fs_index.c	fsi_recorded_equality_refusal
 native/services/femu_fs_index.c	fsi_recorded_merge
 native/services/femu_fs_index.c	fsi_recorded_merge_outcome
 native/services/femu_fs_index.c	fsi_recorded_merge_shape
 native/services/femu_fs_index.c	fsi_recorded_plan
-native/services/femu_fs_index.c	fsi_refuses_single_equality
 native/services/femu_fs_index.c	fsi_requested_name_desc
 native/services/femu_fs_index.c	fsi_required_index
-native/services/femu_fs_index.c	fsi_requirement_for
 native/services/femu_fs_index.c	fsi_requirement_for_aggregation
 native/services/femu_fs_index.c	fsi_single_field_index
 native/services/femu_fs_index.c	fsi_single_field_modes
@@ -5282,7 +5269,6 @@ native/services/femu_fs_webchannel.c	close_stream
 native/services/femu_fs_webchannel.c	deliver_form
 native/services/femu_fs_webchannel.c	deliver_one
 native/services/femu_fs_webchannel.c	drain_maps
-native/services/femu_fs_webchannel.c	draw_sid
 native/services/femu_fs_webchannel.c	dup_bytes
 native/services/femu_fs_webchannel.c	end_stream
 native/services/femu_fs_webchannel.c	error_chunk
@@ -5291,7 +5277,6 @@ native/services/femu_fs_webchannel.c	femu_wc_channel_path
 native/services/femu_fs_webchannel.c	femu_wc_conn_closed
 native/services/femu_fs_webchannel.c	femu_wc_form_get
 native/services/femu_fs_webchannel.c	femu_wc_form_get_checked
-native/services/femu_fs_webchannel.c	femu_wc_frame
 native/services/femu_fs_webchannel.c	femu_wc_handle
 native/services/femu_fs_webchannel.c	femu_wc_hub_create
 native/services/femu_fs_webchannel.c	femu_wc_hub_destroy
@@ -5321,18 +5306,13 @@ native/services/femu_fs_webchannel.c	forward
 native/services/femu_fs_webchannel.c	forward_ack
 native/services/femu_fs_webchannel.c	free_session
 native/services/femu_fs_webchannel.c	handshake
-native/services/femu_fs_webchannel.c	header_block_authorization
 native/services/femu_fs_webchannel.c	map_buffered
 native/services/femu_fs_webchannel.c	map_insert
-native/services/femu_fs_webchannel.c	map_key_index
 native/services/femu_fs_webchannel.c	map_remove_id
 native/services/femu_fs_webchannel.c	noop_reply
 native/services/femu_fs_webchannel.c	origin_eq
 native/services/femu_fs_webchannel.c	os_random
-native/services/femu_fs_webchannel.c	pending_batch
 native/services/femu_fs_webchannel.c	project_of
-native/services/femu_fs_webchannel.c	purge
-native/services/femu_fs_webchannel.c	push_array
 native/services/femu_fs_webchannel.c	query_get
 native/services/femu_fs_webchannel.c	request_sid
 native/services/femu_fs_webchannel.c	send_held
@@ -5347,10 +5327,8 @@ native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_abort
 native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_conn_closed
 native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_destroy
 native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_discarded
-native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_is_head
 native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_max_body
 native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_notify
-native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_poll_timeout
 native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_resume_pending
 native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_serve
 native/services/femu_fs_webchannel_server.c	femu_fs_webchannel_start_discard
@@ -5365,11 +5343,9 @@ native/services/femu_fs_webchannel_server.c	resume_ready
 native/services/femu_fs_webchannel_server.c	send_part
 native/services/femu_fs_webchannel_server.c	send_reply
 native/services/femu_fs_webchannel_server.c	send_rest_discard
-native/services/femu_fs_webchannel_server.c	start_discard
 native/services/femu_fs_webchannel_server.c	state_of
 native/services/femu_fs_webchannel_server.c	wc_abort_listen
 native/services/femu_fs_webchannel_server.c	wc_appcheck_admit
-native/services/femu_fs_webchannel_server.c	wc_appcheck_block
 native/services/femu_fs_webchannel_server.c	wc_appcheck_values
 native/services/femu_fs_webchannel_server.c	wc_listen_access
 native/services/femu_fs_webchannel_server.c	wc_listen_apply
@@ -6378,7 +6354,6 @@ native/services/femu_storage.c	alloc_upload_slot
 native/services/femu_storage.c	build_final_upload_media
 native/services/femu_storage.c	build_storage_cel_resource
 native/services/femu_storage.c	build_storage_key
-native/services/femu_storage.c	classify_storage_path
 native/services/femu_storage.c	cmp_list_entries
 native/services/femu_storage.c	commit_storage_object
 native/services/femu_storage.c	extract_stored_obj_meta
@@ -6390,12 +6365,9 @@ native/services/femu_storage.c	femu_storage_managed_bucket_exists
 native/services/femu_storage.c	femu_storage_managed_get
 native/services/femu_storage.c	femu_storage_managed_put_batch
 native/services/femu_storage.c	femu_storage_read_disposition
-native/services/femu_storage.c	femu_storage_request_needs_storage_handler
 native/services/femu_storage.c	femu_storage_restore_object
 native/services/femu_storage.c	femu_storage_serve_http1
 native/services/femu_storage.c	handle_storage_list
-native/services/femu_storage.c	merge_download_tokens_csv
-native/services/femu_storage.c	parse_gcs_content_range
 native/services/femu_storage.c	parse_incoming_meta_json
 native/services/femu_storage.c	parse_storage_preconds
 native/services/femu_storage.c	push_extra_hdr
@@ -6411,7 +6383,6 @@ native/services/femu_storage.c	se_append_refusal
 native/services/femu_storage.c	se_apply_bucket_cors
 native/services/femu_storage.c	se_apply_patch
 native/services/femu_storage.c	se_archive_deleted
-native/services/femu_storage.c	se_ascii_lower
 native/services/femu_storage.c	se_authorize
 native/services/femu_storage.c	se_blob_append
 native/services/femu_storage.c	se_blob_open
@@ -6423,7 +6394,6 @@ native/services/femu_storage.c	se_body_has_etag
 native/services/femu_storage.c	se_bucket_conf
 native/services/femu_storage.c	se_bucket_config_cb
 native/services/femu_storage.c	se_bucket_cors_for
-native/services/femu_storage.c	se_bucket_exists
 native/services/femu_storage.c	se_bucket_gate
 native/services/femu_storage.c	se_bucket_has_objects
 native/services/femu_storage.c	se_bucket_has_versions
@@ -6438,7 +6408,6 @@ native/services/femu_storage.c	se_cmp_bucket_names
 native/services/femu_storage.c	se_collect_bucket
 native/services/femu_storage.c	se_collect_listing
 native/services/femu_storage.c	se_configured_preflight
-native/services/femu_storage.c	se_content_length_in_range
 native/services/femu_storage.c	se_copy_crosses_projects_refused
 native/services/femu_storage.c	se_copy_source_generation
 native/services/femu_storage.c	se_copy_source_value
@@ -6446,7 +6415,6 @@ native/services/femu_storage.c	se_custom_find
 native/services/femu_storage.c	se_custom_remove
 native/services/femu_storage.c	se_custom_reserve
 native/services/femu_storage.c	se_custom_set
-native/services/femu_storage.c	se_debug_quote
 native/services/femu_storage.c	se_declared_hashes
 native/services/femu_storage.c	se_dialect_err
 native/services/femu_storage.c	se_drop_header
@@ -6524,12 +6492,10 @@ native/services/femu_storage.c	se_is
 native/services/femu_storage.c	se_is_cors_name
 native/services/femu_storage.c	se_is_vary_name
 native/services/femu_storage.c	se_json_api_cors
-native/services/femu_storage.c	se_json_api_preflight
 native/services/femu_storage.c	se_json_to_cel
 native/services/femu_storage.c	se_judged_post_policy
 native/services/femu_storage.c	se_judged_signed_url
 native/services/femu_storage.c	se_label_changes
-native/services/femu_storage.c	se_list_filter_accepts
 native/services/femu_storage.c	se_list_param
 native/services/femu_storage.c	se_list_query
 native/services/femu_storage.c	se_listed_json
@@ -6546,7 +6512,6 @@ native/services/femu_storage.c	se_metadata_diagnostic
 native/services/femu_storage.c	se_mint_token
 native/services/femu_storage.c	se_missing_bucket_answer
 native/services/femu_storage.c	se_multipart_headers
-native/services/femu_storage.c	se_multipart_part_count
 native/services/femu_storage.c	se_names_ok
 native/services/femu_storage.c	se_new_meta
 native/services/femu_storage.c	se_no_conflicting_signing_parameter
@@ -6561,14 +6526,12 @@ native/services/femu_storage.c	se_owner_project
 native/services/femu_storage.c	se_page_size
 native/services/femu_storage.c	se_parse_body_json
 native/services/femu_storage.c	se_parse_metadata_json
-native/services/femu_storage.c	se_parse_u64_trimmed
 native/services/femu_storage.c	se_parse_usize
 native/services/femu_storage.c	se_patch_text
 native/services/femu_storage.c	se_plain_status
 native/services/femu_storage.c	se_plain_text
 native/services/femu_storage.c	se_post_policy_refusal
 native/services/femu_storage.c	se_pre_refuse
-native/services/femu_storage.c	se_preconditions
 native/services/femu_storage.c	se_prepare_archive
 native/services/femu_storage.c	se_principal
 native/services/femu_storage.c	se_prod_err
@@ -6633,7 +6596,6 @@ native/services/femu_storage.c	se_signature_verifies
 native/services/femu_storage.c	se_signed_header_value
 native/services/femu_storage.c	se_signed_headers_present
 native/services/femu_storage.c	se_signed_url_refusal
-native/services/femu_storage.c	se_slot_set_text
 native/services/femu_storage.c	se_spill_refusal
 native/services/femu_storage.c	se_split_path
 native/services/femu_storage.c	se_stage_event
@@ -6647,9 +6609,7 @@ native/services/femu_storage.c	se_time_ms
 native/services/femu_storage.c	se_uniform_access
 native/services/femu_storage.c	se_unix_seconds
 native/services/femu_storage.c	se_upload_guard
-native/services/femu_storage.c	se_upload_name_ok
 native/services/femu_storage.c	se_versioned
-native/services/femu_storage.c	se_with_bucket_cors
 native/services/femu_storage.c	se_with_note
 native/services/femu_storage.c	se_xml_error
 native/services/femu_storage.c	se_xml_error_text
@@ -6671,7 +6631,6 @@ native/services/femu_storage.c	st_read_optional_headers
 native/services/femu_storage.c	st_rules_route_reply
 native/services/femu_storage.c	storage_free_upload_slot
 native/services/femu_storage.c	storage_release_upload_buf
-native/services/femu_storage.c	upload_append_bytes
 native/services/femu_storage.c	valid_object_name
 native/services/femu_storage_config.c	femu_storage_bucket_name_violation
 native/services/femu_storage_config.c	femu_storage_cors_actual
