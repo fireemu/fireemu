@@ -16,4 +16,3 @@ native/services/femu_fs_managed_export.h	femu_leveldb_mask_crc
 native/services/femu_fs_rest_json_syntax.h	femu_fs_json_bare_letter
 native/services/femu_fs_rest_json_syntax.h	femu_fs_json_digit
 native/services/femu_remote_config.h	femu_rc_slot
-native/wire/femu_grpc_diag.c	femu_grpc_tonic_escape
