@@ -30960,6 +30960,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 
 /* Mutation-testing regressions, one file per area (each defines its own suite list). */
 #include "test_mut_auth.inc"
+#include "test_auth_linear_inputs.inc"
 #include "test_mut_server.inc"
 #include "test_compat_infra.inc"
 #include "test_server_infra.inc"
@@ -31559,6 +31560,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_MUT_FIRESTORE(X) \
   FEMU_TEST_SUITES_MUT_STORAGE_APPCHECK(X) \
   FEMU_TEST_SUITES_MUT_AUTH(X) \
+  FEMU_TEST_SUITES_AUTH_LINEAR(X) \
   FEMU_TEST_SUITES_MUT_SERVER(X) \
   FEMU_TEST_SUITES_COMPAT_INFRA(X) \
   FEMU_TEST_SUITES_SERVER_INFRA(X) \

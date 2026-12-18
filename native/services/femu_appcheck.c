@@ -2,6 +2,7 @@
 #include "femu_appcheck.h"
 #include "femu_auth_token_scan.h"
 #include "femu_auth_text_scan.h"
+#include "femu_appcheck_scan.h"
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
 #include "femu_appcheck_metadata_pal.h"
@@ -170,17 +171,6 @@ static femu_slice_t ac_tail(femu_slice_t s, size_t from) {
 }
 
 
-/* Dynamic registrations, observation labels and display names exclude control characters. */
-static bool ac_text_ok(femu_slice_t s, size_t max_bytes) {
-  if (s.len == 0U || s.len > max_bytes) return false;
-  if (!femu_utf8_validate(s.ptr, s.len)) return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t c = s.ptr[i];
-    if (c < 0x20U || c == 0x7FU) return false;
-    if (c == 0xC2U && i + 1U < s.len && s.ptr[i + 1U] >= 0x80U && s.ptr[i + 1U] <= 0x9FU) return false;
-  }
-  return true;
-}
 
 static void ac_hex(const uint8_t *bytes, size_t len, char *out) {
   static const char k_hex[] = "0123456789abcdef";
@@ -323,7 +313,7 @@ typedef enum { AC_FROM_CONFIG, AC_FROM_EXCHANGE, AC_FROM_TEST_MINT } ac_registra
 
 static bool ac_source_id_ok(const ac_registry_t *reg, ac_registration_source_t source, femu_slice_t id, bool project) {
   if (source == AC_FROM_CONFIG) return ac_registration_id_ok(reg, id, project);
-  return ac_text_ok(id, project ? FEMU_APPCHECK_MAX_PROJECT_ID_BYTES : FEMU_APPCHECK_MAX_APP_ID_BYTES);
+  return femu_appcheck_text_ok(id.ptr, id.len, project ? FEMU_APPCHECK_MAX_PROJECT_ID_BYTES : FEMU_APPCHECK_MAX_APP_ID_BYTES, femu_utf8_validate(id.ptr, id.len));
 }
 
 /* The control plane's test mint allows an app ID without the project number or one already present in another project. A refusal leaves the registry unchanged. */
@@ -852,16 +842,6 @@ static bool ac_fail(char *err, size_t err_cap, const char *message) {
   return false;
 }
 
-static bool ac_parse_digest(femu_slice_t hex, uint8_t out[AC_DIGEST_BYTES]) {
-  if (hex.len != 2U * AC_DIGEST_BYTES) return false;
-  for (size_t i = 0U; i < hex.len; i++) {
-    uint8_t v = femu_appcheck_hex_value(hex.ptr[i]);
-    if (v == 16U) return false;
-    if ((i & 1U) == 0U) out[i / 2U] = (uint8_t)(v << 4U);
-    else out[i / 2U] |= v;
-  }
-  return true;
-}
 
 static const char *ac_configure_app(ac_registry_t *reg, const femu_json_val_t *entry) {
   if (entry->kind != FEMU_JSON_OBJECT) return "apps entries must be objects";
@@ -897,7 +877,7 @@ static const char *ac_configure_app(ac_registry_t *reg, const femu_json_val_t *e
   if (count > 0U && raw == NULL) return "out of memory";
   for (size_t i = 0U; i < count; i++) {
     const femu_json_val_t *d = &digests->u.array_val.items[i];
-    if (d->kind != FEMU_JSON_STRING || !ac_parse_digest(d->u.str_val, raw + i * AC_DIGEST_BYTES)) {
+    if (d->kind != FEMU_JSON_STRING || !femu_appcheck_digest(d->u.str_val.ptr, d->u.str_val.len, raw + i * AC_DIGEST_BYTES, AC_DIGEST_BYTES)) {
       free(raw);
       return "debugTokenSha256 entries are 64 lowercase hexadecimal characters";
     }
@@ -1038,7 +1018,7 @@ static ac_observed_project_t *ac_observed_find(femu_appcheck_t *ac, femu_slice_t
 /* The ring of one project, created on first use. The table is bounded: when it is full, a project the
  * registry knows displaces the least recently used ring of one it does not, and anything else is dropped. */
 static ac_observed_project_t *ac_observed_open(femu_appcheck_t *ac, femu_slice_t project) {
-  if (project.len == 0U || project.len > FEMU_APPCHECK_MAX_PROJECT_ID_BYTES || !ac_text_ok(project, project.len)) {
+  if (project.len == 0U || project.len > FEMU_APPCHECK_MAX_PROJECT_ID_BYTES || !femu_appcheck_text_ok(project.ptr, project.len, project.len, femu_utf8_validate(project.ptr, project.len))) {
     return NULL;
   }
   ac_observed_project_t *entry = ac_observed_find(ac, project);
@@ -1746,6 +1726,9 @@ static bool ac_required(const femu_appcheck_decision_t *d) {
   return d->category == FEMU_APPCHECK_CRED_MISSING;
 }
 
+/* The operation names by `femu_appcheck_rest_operation` code (0 is the custom method itself). */
+static const char *const kAcRestOperations[6] = {"", "get", "create", "patch", "delete", "request"};
+
 static bool ac_deny_http(const femu_appcheck_decision_t *d,
                          const char *required_message,
                          int shape, /* 0 Firestore, 1 Identity Toolkit, 2 Storage (Firebase), 3 Storage (JSON API) */
@@ -1781,15 +1764,6 @@ static bool ac_deny_http(const femu_appcheck_decision_t *d,
   return false;
 }
 
-static femu_slice_t ac_firestore_rest_operation(femu_slice_t method, femu_slice_t custom_method) {
-  if (custom_method.len > 0U) return custom_method;
-  if (femu_slice_eq(method, femu_slice_from_cstr("GET"))) return femu_slice_from_cstr("get");
-  if (femu_slice_eq(method, femu_slice_from_cstr("POST"))) return femu_slice_from_cstr("create");
-  if (femu_slice_eq(method, femu_slice_from_cstr("PATCH"))) return femu_slice_from_cstr("patch");
-  if (femu_slice_eq(method, femu_slice_from_cstr("DELETE"))) return femu_slice_from_cstr("delete");
-  return femu_slice_from_cstr("request");
-}
-
 bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
                                         const femu_http1_req_t *req,
                                         femu_slice_t project_id,
@@ -1803,8 +1777,9 @@ bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
                                         femu_slice_t *out_body) {
   if (femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_OFF) return true;
   femu_appcheck_decision_t d;
+  uint32_t operation = femu_appcheck_rest_operation(req->method.ptr, req->method.len, custom_method.len > 0U);
   femu_appcheck_admit_http1(ac, FEMU_APPCHECK_SVC_FIRESTORE, project_id,
-                            ac_firestore_rest_operation(req->method, custom_method),
+                            operation == 0U ? custom_method : femu_slice_from_cstr(kAcRestOperations[operation]),
                             owner ? FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER : FEMU_APPCHECK_BYPASS_NONE, req, now, arena, &d);
   if (d.allowed) return true;
   return ac_deny_http(&d, "App Check token is required by this project's Cloud Firestore enforcement.", 0, arena,
@@ -1914,20 +1889,11 @@ static bool ac_parse_ipv4(femu_slice_t s, uint8_t out[4]) {
       if (i == s.len || s.ptr[i] != '.') return false;
       i++;
     }
-    size_t st = i;
-    unsigned value = 0U;
-    while (i < s.len && s.ptr[i] >= '0' && s.ptr[i] <= '9' && i - st < 3U) value = value * 10U + (unsigned)(s.ptr[i++] - '0');
-    if (i == st || value > 255U || (s.ptr[st] == '0' && i - st > 1U)) return false;
-    out[octet] = (uint8_t)value;
+    size_t end = femu_appcheck_octet_end(s.ptr, i, s.len);
+    if (!femu_appcheck_octet_ok(s.ptr, i, end, &out[octet])) return false;
+    i = end;
   }
   return i == s.len;
-}
-
-static int ac_hex_digit(uint8_t ch) {
-  if (ch >= '0' && ch <= '9') return ch - '0';
-  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-  return -1;
 }
 
 /* Rust's `Ipv6Addr::from_str` followed by `is_loopback`: the address is `::1` however it is spelled (groups of one to
@@ -1945,7 +1911,7 @@ static bool ac_ipv6_is_loopback(femu_slice_t s) {
     if (count == 8U) return false;
     size_t st = i;
     uint32_t value = 0U;
-    while (i < s.len && i - st < 4U && ac_hex_digit(s.ptr[i]) >= 0) value = value * 16U + (uint32_t)ac_hex_digit(s.ptr[i++]);
+    while (i < s.len && i - st < 4U && femu_appcheck_hex_digit(s.ptr[i]) != 16U) value = value * 16U + femu_appcheck_hex_digit(s.ptr[i++]);
     if (i < s.len && s.ptr[i] == '.') {
       uint8_t v4[4];
       if (count > 6U || !ac_parse_ipv4(ac_tail(s, st), v4)) return false;
@@ -2210,12 +2176,6 @@ static bool ac_take_segment(femu_slice_t *rest, femu_slice_t *out_segment) {
   return true;
 }
 
-static bool ac_has_slash(femu_slice_t s) {
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] == '/') return true;
-  }
-  return false;
-}
 
 static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
   memset(out, 0, sizeof(*out));
@@ -2235,7 +2195,7 @@ static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
     }
     if (!femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"debugTokens/", sizeof("debugTokens/") - 1U)) return false;
     out->token_id = ac_tail(rest, strlen("debugTokens/"));
-    if (out->token_id.len == 0U || ac_has_slash(out->token_id)) return false;
+    if (out->token_id.len == 0U || (femu_svc_find(out->token_id.ptr, 0U, out->token_id.len, 47U) < out->token_id.len)) return false;
     out->has_token_id = true;
     out->kind = AC_ROUTE_DEBUG_TOKENS;
     return true;
@@ -2251,7 +2211,7 @@ static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
   rest = ac_tail(rest, 9U);
   if (!ac_take_segment(&rest, &out->project) || !femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"apps/", sizeof("apps/") - 1U)) return false;
   rest = ac_tail(rest, 5U);
-  if (ac_has_slash(rest)) return false;
+  if ((femu_svc_find(rest.ptr, 0U, rest.len, 47U) < rest.len)) return false;
   /* App IDs contain colons, so the verb is whatever follows the last one. */
   size_t colon = rest.len;
   while (colon > 0U && rest.ptr[colon - 1U] != ':') colon--;
@@ -2351,23 +2311,6 @@ static bool ac_reply_error(femu_arena_t *arena,
 
 #define AC_INVALID(msg) ac_reply_error(arena, 400U, "INVALID_ARGUMENT", (msg), NULL, out_status, out_reason, out_body)
 
-/* A canonical UUIDv4 in lower case into `out` (36 characters and a NUL), or `false`. */
-static bool ac_canonical_debug_token(femu_slice_t token, char out[37]) {
-  if (token.len != 36U) return false;
-  for (size_t i = 0U; i < 36U; i++) {
-    uint8_t c = token.ptr[i];
-    if (i == 8U || i == 13U || i == 18U || i == 23U) {
-      if (c != '-') return false;
-    } else if (c >= 'A' && c <= 'F') {
-      c = (uint8_t)(c + 32U);
-    } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-      return false;
-    }
-    out[i] = (char)c;
-  }
-  out[36] = '\0';
-  return out[14] == '4' && (out[19] == '8' || out[19] == '9' || out[19] == 'a' || out[19] == 'b');
-}
 
 /* Whether `digest` is one of the app's debug-token digests. Every comparison is constant-time and the
  * number of comparisons does not depend on the app or on where a match is. */
@@ -2472,10 +2415,10 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   femu_slice_t selector = femu_slice_from_cstr("");
   femu_slice_t app_id = selector;
   bool path_ok = ac_percent_decode(route->project, arena, &selector) && ac_percent_decode(route->app, arena, &app_id) &&
-                 ac_text_ok(selector, FEMU_APPCHECK_MAX_PROJECT_ID_BYTES) &&
-                 ac_text_ok(app_id, FEMU_APPCHECK_MAX_APP_ID_BYTES);
+                 femu_appcheck_text_ok(selector.ptr, selector.len, FEMU_APPCHECK_MAX_PROJECT_ID_BYTES, femu_utf8_validate(selector.ptr, selector.len)) &&
+                 femu_appcheck_text_ok(app_id.ptr, app_id.len, FEMU_APPCHECK_MAX_APP_ID_BYTES, femu_utf8_validate(app_id.ptr, app_id.len));
   char canonical[37];
-  bool well_formed = ac_canonical_debug_token(token->u.str_val, canonical);
+  bool well_formed = femu_appcheck_debug_token(token->u.str_val.ptr, token->u.str_val.len, (uint8_t *)canonical);
   ac_app_t *app = NULL;
   bool attested = false;
   if (path_ok && !limited_use) {
@@ -2643,7 +2586,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
   femu_slice_t display_name = femu_slice_from_cstr("debug token");
   if (name_field != NULL && name_field->kind == FEMU_JSON_STRING) {
     display_name = name_field->u.str_val;
-    if (!ac_text_ok(display_name, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES)) {
+    if (!femu_appcheck_text_ok(display_name.ptr, display_name.len, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES, femu_utf8_validate(display_name.ptr, display_name.len))) {
       return AC_INVALID("the display name must be non-empty and at most 128 UTF-8 bytes");
     }
   }
@@ -2655,7 +2598,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
   if (generate && supplied != NULL) return AC_INVALID("pass either debugToken or generate, not both");
   char secret[37];
   if (supplied != NULL) {
-    if (!ac_canonical_debug_token(supplied->u.str_val, secret)) return AC_INVALID("debugToken must be a canonical UUIDv4");
+    if (!femu_appcheck_debug_token(supplied->u.str_val.ptr, supplied->u.str_val.len, (uint8_t *)secret)) return AC_INVALID("debugToken must be a canonical UUIDv4");
   } else if (generate) {
     uint8_t raw[16];
     if (!femu_crypto_random_bytes(raw, sizeof(raw))) {

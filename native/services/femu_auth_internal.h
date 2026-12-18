@@ -13,6 +13,7 @@
 #include "femu_auth_oidc_scan.h"
 #include "femu_auth_token_scan.h"
 #include "femu_auth_text_scan.h"
+#include "femu_auth_route_scan.h"
 
 /* --- An Extra Route --- */
 
@@ -543,6 +544,8 @@ bool auth_config_allows_tenants(const femu_services_t *svc, femu_arena_t *arena)
 
 /* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
 bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project);
+/* Codes of a path's first eight segments and custom method for the route kernels of femu_auth_route_scan.h. */
+void auth_route_codes(const femu_rest_path_t *rp, uint8_t codes[8], uint8_t *method);
 bool auth_config_reply_invalid_project(femu_arena_t *arena, femu_slice_t project, bool v2, uint16_t *out_status,
                                        const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
 

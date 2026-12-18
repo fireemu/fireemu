@@ -3877,7 +3877,6 @@ native/services/femu_appcheck.c	ac_app_known_anywhere
 native/services/femu_appcheck.c	ac_array_has_string
 native/services/femu_appcheck.c	ac_authority_is_loopback
 native/services/femu_appcheck.c	ac_browser_evidence
-native/services/femu_appcheck.c	ac_canonical_debug_token
 native/services/femu_appcheck.c	ac_capture_app
 native/services/femu_appcheck.c	ac_capture_free
 native/services/femu_appcheck.c	ac_capture_read
@@ -3897,16 +3896,13 @@ native/services/femu_appcheck.c	ac_digest_registered
 native/services/femu_appcheck.c	ac_ensure_key
 native/services/femu_appcheck.c	ac_fail
 native/services/femu_appcheck.c	ac_find_app
-native/services/femu_appcheck.c	ac_firestore_rest_operation
 native/services/femu_appcheck.c	ac_frame_string
 native/services/femu_appcheck.c	ac_generate_key
 native/services/femu_appcheck.c	ac_handle_debug_tokens
 native/services/femu_appcheck.c	ac_handle_exchange
 native/services/femu_appcheck.c	ac_handle_jwks
-native/services/femu_appcheck.c	ac_has_slash
 native/services/femu_appcheck.c	ac_header
 native/services/femu_appcheck.c	ac_hex
-native/services/femu_appcheck.c	ac_hex_digit
 native/services/femu_appcheck.c	ac_http_reason
 native/services/femu_appcheck.c	ac_install_project_epoch
 native/services/femu_appcheck.c	ac_ipv6_is_loopback
@@ -3920,7 +3916,6 @@ native/services/femu_appcheck.c	ac_observations_clear
 native/services/femu_appcheck.c	ac_observed_find
 native/services/femu_appcheck.c	ac_observed_open
 native/services/femu_appcheck.c	ac_open_exchange_app
-native/services/femu_appcheck.c	ac_parse_digest
 native/services/femu_appcheck.c	ac_parse_ipv4
 native/services/femu_appcheck.c	ac_parse_route
 native/services/femu_appcheck.c	ac_percent_decode
@@ -3945,7 +3940,6 @@ native/services/femu_appcheck.c	ac_storage_capability_presented
 native/services/femu_appcheck.c	ac_storage_server_side_shape
 native/services/femu_appcheck.c	ac_tail
 native/services/femu_appcheck.c	ac_take_segment
-native/services/femu_appcheck.c	ac_text_ok
 native/services/femu_appcheck.c	ac_unknown_field
 native/services/femu_appcheck.c	ac_verify_token_with
 native/services/femu_appcheck.c	ac_wipe
@@ -4044,7 +4038,6 @@ native/services/femu_auth.c	auth_batch_stored_factor_refusal
 native/services/femu_auth.c	auth_begin_second_factor
 native/services/femu_auth.c	auth_begin_second_factor_staged
 native/services/femu_auth.c	auth_begin_second_factor_staged_ex
-native/services/femu_auth.c	auth_blocking_claim_name_reserved
 native/services/femu_auth.c	auth_blocking_claims
 native/services/femu_auth.c	auth_blocking_profile
 native/services/femu_auth.c	auth_blocking_string
@@ -4057,7 +4050,6 @@ native/services/femu_auth.c	auth_check_sign_in_code
 native/services/femu_auth.c	auth_check_temporary_proof
 native/services/femu_auth.c	auth_claim_i64
 native/services/femu_auth.c	auth_claims_are_legacy
-native/services/femu_auth.c	auth_cmp_optional_ms
 native/services/femu_auth.c	auth_cmp_optional_text
 native/services/femu_auth.c	auth_commit_and_reply_tokens
 native/services/femu_auth.c	auth_commit_user_event
@@ -4066,7 +4058,6 @@ native/services/femu_auth.c	auth_compute_refresh_session_mac
 native/services/femu_auth.c	auth_compute_scoped_refresh_mac
 native/services/femu_auth.c	auth_config_denial
 native/services/femu_auth.c	auth_create_session_cookie
-native/services/femu_auth.c	auth_custom_claim_name_reserved
 native/services/femu_auth.c	auth_custom_token_claims
 native/services/femu_auth.c	auth_custom_token_claims_hold
 native/services/femu_auth.c	auth_custom_token_developer_claims
@@ -4114,7 +4105,6 @@ native/services/femu_auth.c	auth_format_artifact_refresh
 native/services/femu_auth.c	auth_format_millis_rfc3339
 native/services/femu_auth.c	auth_format_whole_second
 native/services/femu_auth.c	auth_generated_uid
-native/services/femu_auth.c	auth_has_control_character
 native/services/femu_auth.c	auth_has_password
 native/services/femu_auth.c	auth_has_phone_factor_number
 native/services/femu_auth.c	auth_hash_password_hex
@@ -4130,11 +4120,7 @@ native/services/femu_auth.c	auth_import_totp_secret
 native/services/femu_auth.c	auth_imported_password_refusal
 native/services/femu_auth.c	auth_index_names
 native/services/femu_auth.c	auth_instant_millis
-native/services/femu_auth.c	auth_is_anonymous_provider
-native/services/femu_auth.c	auth_is_end_user_route
-native/services/femu_auth.c	auth_is_project_method
 native/services/femu_auth.c	auth_is_project_route
-native/services/femu_auth.c	auth_is_v2_mfa_route
 native/services/femu_auth.c	auth_issue_legacy_token
 native/services/femu_auth.c	auth_js_number
 native/services/femu_auth.c	auth_js_number_text
@@ -4152,7 +4138,6 @@ native/services/femu_auth.c	auth_live_pending_count
 native/services/femu_auth.c	auth_live_pending_signins_count
 native/services/femu_auth.c	auth_load_pending
 native/services/femu_auth.c	auth_log_notice
-native/services/femu_auth.c	auth_lookup_first_time
 native/services/femu_auth.c	auth_lookup_identifier_count
 native/services/femu_auth.c	auth_mark_created
 native/services/femu_auth.c	auth_mark_password_set
@@ -4242,7 +4227,6 @@ native/services/femu_auth.c	auth_put_strict_profile_claims
 native/services/femu_auth.c	auth_put_totp_code_entry
 native/services/femu_auth.c	auth_put_update_answer
 native/services/femu_auth.c	auth_query_emit
-native/services/femu_auth.c	auth_query_i64
 native/services/femu_auth.c	auth_query_matches
 native/services/femu_auth.c	auth_quota_prune_project
 native/services/femu_auth.c	auth_quota_temp_active
@@ -4291,7 +4275,6 @@ native/services/femu_auth.c	auth_sign_in_with_custom_token
 native/services/femu_auth.c	auth_signup_quota_commit
 native/services/femu_auth.c	auth_signup_quota_release
 native/services/femu_auth.c	auth_signup_quota_reserve
-native/services/femu_auth.c	auth_slice_in
 native/services/femu_auth.c	auth_sms_factors_enabled
 native/services/femu_auth.c	auth_stage_user_event
 native/services/femu_auth.c	auth_staged_put_user
@@ -4304,7 +4287,6 @@ native/services/femu_auth.c	auth_str_field
 native/services/femu_auth.c	auth_strict_claim_taken
 native/services/femu_auth.c	auth_text_i64
 native/services/femu_auth.c	auth_timestamp_millis
-native/services/femu_auth.c	auth_totp_code
 native/services/femu_auth.c	auth_totp_code_at
 native/services/femu_auth.c	auth_totp_digits_count
 native/services/femu_auth.c	auth_totp_enabled
@@ -4349,7 +4331,6 @@ native/services/femu_auth.c	femu_auth_artifact_import_accounts_at
 native/services/femu_auth.c	femu_auth_dispatch_http1
 native/services/femu_auth.c	femu_auth_extra_route_at
 native/services/femu_auth.c	femu_auth_extra_route_count
-native/services/femu_auth.c	femu_auth_is_admin_route
 native/services/femu_auth.c	femu_auth_mint_id_token
 native/services/femu_auth.c	femu_auth_preflight_emulator_api_key
 native/services/femu_auth.c	femu_auth_test_oidc_refresh_limits
@@ -4386,7 +4367,6 @@ native/services/femu_auth_config.c	auth_config_store_key_count
 native/services/femu_auth_config.c	auth_config_stored_text
 native/services/femu_auth_config.c	auth_config_tenant_answer
 native/services/femu_auth_config.c	auth_config_tenant_write
-native/services/femu_auth_config.c	auth_is_admin_project_config
 native/services/femu_auth_config.c	auth_load_mfa_config
 native/services/femu_auth_config.c	auth_load_project_config
 native/services/femu_auth_config.c	auth_load_sign_in_switches
@@ -4394,7 +4374,6 @@ native/services/femu_auth_config.c	auth_reply_malformed_json
 native/services/femu_auth_config.c	auth_test_phone_code
 native/services/femu_auth_config.c	cfg_admin_config
 native/services/femu_auth_config.c	cfg_admin_patch
-native/services/femu_auth_config.c	cfg_any_field
 native/services/femu_auth_config.c	cfg_apply_stored_members
 native/services/femu_auth_config.c	cfg_artifact_permissions
 native/services/femu_auth_config.c	cfg_artifact_restore_members
@@ -4433,11 +4412,8 @@ native/services/femu_auth_config.c	cfg_format_rfc3339_millis
 native/services/femu_auth_config.c	cfg_has_test_numbers
 native/services/femu_auth_config.c	cfg_hash_config
 native/services/femu_auth_config.c	cfg_header_present
-native/services/femu_auth_config.c	cfg_in_list
 native/services/femu_auth_config.c	cfg_initial_member
 native/services/femu_auth_config.c	cfg_initial_notification
-native/services/femu_auth_config.c	cfg_is_ascii_ws
-native/services/femu_auth_config.c	cfg_is_client_route
 native/services/femu_auth_config.c	cfg_keypad_number
 native/services/femu_auth_config.c	cfg_known_writable_path
 native/services/femu_auth_config.c	cfg_load_doc
@@ -4459,8 +4435,6 @@ native/services/femu_auth_config.c	cfg_parse_bool
 native/services/femu_auth_config.c	cfg_parse_config_body
 native/services/femu_auth_config.c	cfg_parse_duration_i128
 native/services/femu_auth_config.c	cfg_parse_float_text
-native/services/femu_auth_config.c	cfg_parse_i64_exact
-native/services/femu_auth_config.c	cfg_parse_i64_text
 native/services/femu_auth_config.c	cfg_parse_integer
 native/services/femu_auth_config.c	cfg_parse_positive_duration_i128
 native/services/femu_auth_config.c	cfg_parse_text
@@ -4488,20 +4462,16 @@ native/services/femu_auth_config.c	cfg_reply_refusal
 native/services/femu_auth_config.c	cfg_reply_refusal_c
 native/services/femu_auth_config.c	cfg_reply_value
 native/services/femu_auth_config.c	cfg_reply_violation
-native/services/femu_auth_config.c	cfg_rotr64
 native/services/femu_auth_config.c	cfg_save_project_flags
 native/services/femu_auth_config.c	cfg_seed_doc
 native/services/femu_auth_config.c	cfg_seed_doc_ex
 native/services/femu_auth_config.c	cfg_seed_password_policy_json
 native/services/femu_auth_config.c	cfg_seed_pw_policy_obj_json
-native/services/femu_auth_config.c	cfg_sha512
-native/services/femu_auth_config.c	cfg_sha512_block
 native/services/femu_auth_config.c	cfg_sign_in_emulator
 native/services/femu_auth_config.c	cfg_sign_in_from_update
 native/services/femu_auth_config.c	cfg_sign_in_of
 native/services/femu_auth_config.c	cfg_sign_in_providers
 native/services/femu_auth_config.c	cfg_sign_in_stored
-native/services/femu_auth_config.c	cfg_slice_eq_ascii_ci
 native/services/femu_auth_config.c	cfg_sources
 native/services/femu_auth_config.c	cfg_split
 native/services/femu_auth_config.c	cfg_strict
@@ -4509,7 +4479,6 @@ native/services/femu_auth_config.c	cfg_strict_document
 native/services/femu_auth_config.c	cfg_temporary_quota_from_patch
 native/services/femu_auth_config.c	cfg_temporary_quota_valid
 native/services/femu_auth_config.c	cfg_tenant_apply_field
-native/services/femu_auth_config.c	cfg_tenant_id_matches_generated
 native/services/femu_auth_config.c	cfg_tenant_member_of
 native/services/femu_auth_config.c	cfg_tenant_name_refusal
 native/services/femu_auth_config.c	cfg_tenant_policy_answer

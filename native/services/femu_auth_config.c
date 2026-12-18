@@ -3,6 +3,7 @@
 #include "femu_auth_quota.h"
 #include "femu_auth_tenant_seed.h"
 #include "femu_auth_internal.h"
+#include "femu_auth_value_scan.h"
 #include "femu_auth_artifact_settings.h"
 #include "femu_auth_settings_pal.h"
 
@@ -390,88 +391,6 @@ static femu_slice_t cfg_concat(femu_arena_t *arena, const femu_slice_t *parts, s
 }
 
 #define CFG_S(text) femu_slice_from_cstr(text)
-
-/* --- SHA-512 (FIPS 180-4), for the scrypt signer key production reports (`hash_config`) --- */
-
-static const uint64_t kSha512K[80] = {
-    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL, 0x3956c25bf348b538ULL,
-    0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL, 0xd807aa98a3030242ULL, 0x12835b0145706fbeULL,
-    0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL, 0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL,
-    0xc19bf174cf692694ULL, 0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
-    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL, 0x983e5152ee66dfabULL,
-    0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL, 0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL,
-    0x06ca6351e003826fULL, 0x142929670a0e6e70ULL, 0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL,
-    0x53380d139d95b3dfULL, 0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
-    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL, 0xd192e819d6ef5218ULL,
-    0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL, 0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL,
-    0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL, 0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL,
-    0x682e6ff3d6b2b8a3ULL, 0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
-    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL, 0xca273eceea26619cULL,
-    0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL, 0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL,
-    0x113f9804bef90daeULL, 0x1b710b35131c471bULL, 0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL,
-    0x431d67c49c100d4cULL, 0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL};
-
-static uint64_t cfg_rotr64(uint64_t x, unsigned n) {
-  return (x >> n) | (x << (64U - n));
-}
-
-static void cfg_sha512_block(uint64_t h[8], const uint8_t block[128]) {
-  uint64_t w[80];
-  for (size_t i = 0U; i < 16U; i++) {
-    uint64_t v = 0U;
-    for (size_t k = 0U; k < 8U; k++) v = (v << 8U) | block[i * 8U + k];
-    w[i] = v;
-  }
-  for (size_t i = 16U; i < 80U; i++) {
-    uint64_t s0 = cfg_rotr64(w[i - 15U], 1U) ^ cfg_rotr64(w[i - 15U], 8U) ^ (w[i - 15U] >> 7U);
-    uint64_t s1 = cfg_rotr64(w[i - 2U], 19U) ^ cfg_rotr64(w[i - 2U], 61U) ^ (w[i - 2U] >> 6U);
-    w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
-  }
-  uint64_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-  for (size_t i = 0U; i < 80U; i++) {
-    uint64_t t1 = hh + (cfg_rotr64(e, 14U) ^ cfg_rotr64(e, 18U) ^ cfg_rotr64(e, 41U)) + ((e & f) ^ (~e & g)) + kSha512K[i] + w[i];
-    uint64_t t2 = (cfg_rotr64(a, 28U) ^ cfg_rotr64(a, 34U) ^ cfg_rotr64(a, 39U)) + ((a & b) ^ (a & c) ^ (b & c));
-    hh = g;
-    g = f;
-    f = e;
-    e = d + t1;
-    d = c;
-    c = b;
-    b = a;
-    a = t1 + t2;
-  }
-  h[0] += a;
-  h[1] += b;
-  h[2] += c;
-  h[3] += d;
-  h[4] += e;
-  h[5] += f;
-  h[6] += g;
-  h[7] += hh;
-}
-
-/* SHA-512 of a message shorter than 2^61 bytes. */
-static void cfg_sha512(femu_slice_t msg, uint8_t out[64]) {
-  uint64_t h[8] = {0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
-                   0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
-  uint8_t block[128];
-  size_t full = msg.len / 128U;
-  for (size_t i = 0U; i < full; i++) cfg_sha512_block(h, msg.ptr + i * 128U);
-  size_t rest = msg.len - full * 128U;
-  memset(block, 0, sizeof(block));
-  if (rest > 0U) memcpy(block, msg.ptr + full * 128U, rest);
-  block[rest] = 0x80U;
-  if (rest >= 112U) {
-    cfg_sha512_block(h, block);
-    memset(block, 0, sizeof(block));
-  }
-  uint64_t bits = (uint64_t)msg.len * 8U;
-  for (size_t k = 0U; k < 8U; k++) block[127U - k] = (uint8_t)(bits >> (8U * k));
-  cfg_sha512_block(h, block);
-  for (size_t i = 0U; i < 8U; i++) {
-    for (size_t k = 0U; k < 8U; k++) out[i * 8U + k] = (uint8_t)(h[i] >> (56U - 8U * k));
-  }
-}
 
 /* --- The Stored Configuration ---
  * `cfg/doc` holds the written values, each member only once written:
@@ -1422,34 +1341,6 @@ static bool cfg_parse_bool(const femu_json_val_t *v, bool *out) {
   return false;
 }
 
-static bool cfg_is_ascii_ws(uint8_t c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
-
-/* Rust's `str::parse::<i64>` of trimmed text: an optional sign and decimal digits. */
-static bool cfg_parse_i64_text(femu_slice_t s, int64_t *out) {
-  size_t a = 0U, b = s.len;
-  while (a < b && cfg_is_ascii_ws(s.ptr[a])) a++;
-  while (b > a && cfg_is_ascii_ws(s.ptr[b - 1U])) b--;
-  bool neg = false;
-  if (a < b && (s.ptr[a] == '+' || s.ptr[a] == '-')) {
-    neg = s.ptr[a] == '-';
-    a++;
-  }
-  if (a == b) return false;
-  uint64_t mag = 0U;
-  for (size_t i = a; i < b; i++) {
-    uint8_t c = s.ptr[i];
-    if (c < '0' || c > '9') return false;
-    uint64_t d = (uint64_t)(c - '0');
-    if (mag > (UINT64_MAX - d) / 10U) return false;
-    mag = mag * 10U + d;
-  }
-  if (neg ? mag > (uint64_t)INT64_MAX + 1U : mag > (uint64_t)INT64_MAX) return false;
-  *out = neg ? (mag == (uint64_t)INT64_MAX + 1U ? INT64_MIN : -(int64_t)mag) : (int64_t)mag;
-  return true;
-}
-
 /* `parse_integer`: an integer, an integral float within i64, or decimal text; 32 bits when `bits32`. */
 static bool cfg_parse_integer(const femu_json_val_t *v, bool bits32, int64_t *out) {
   int64_t n;
@@ -1460,7 +1351,8 @@ static bool cfg_parse_integer(const femu_json_val_t *v, bool bits32, int64_t *ou
     if (f != floor(f) || !(fabs(f) < 9.2e18)) return false;
     n = (int64_t)f;
   } else if (v->kind == FEMU_JSON_STRING) {
-    if (!cfg_parse_i64_text(v->u.str_val, &n)) return false;
+    size_t lo, hi;
+    if (!femu_auth_i64_text(v->u.str_val.ptr, v->u.str_val.len, &lo, &hi, &n)) return false;
   } else {
     return false;
   }
@@ -2456,8 +2348,7 @@ static bool cfg_quota_from_json(const femu_json_val_t *value, cfg_quota_sim_t *s
     const femu_json_val_t *quota = cj_get(temp, "quota");
     if (!cj_is_null(quota)) {
       int64_t n;
-      bool ok = (quota->kind == FEMU_JSON_STRING && cfg_parse_i64_text(quota->u.str_val, &n) && quota->u.str_val.len > 0U &&
-                 !cfg_is_ascii_ws(quota->u.str_val.ptr[0]) && !cfg_is_ascii_ws(quota->u.str_val.ptr[quota->u.str_val.len - 1U])) ||
+      bool ok = (quota->kind == FEMU_JSON_STRING && femu_svc_decimal_i64(quota->u.str_val.ptr, 0U, quota->u.str_val.len, &n)) ||
                 quota->kind == FEMU_JSON_INT64;
       if (!ok) return cfg_fail(e, CFG_ERR_INVALID);
     }
@@ -2656,11 +2547,6 @@ static bool cfg_mfa_state_member(const femu_json_val_t *v, const char *field, bo
   return false;
 }
 
-/* Rust's `str::parse::<i64>` without trimming: an optional sign and decimal digits. */
-static bool cfg_parse_i64_exact(femu_slice_t s, int64_t *out) {
-  if (s.len == 0U || cfg_is_ascii_ws(s.ptr[0]) || cfg_is_ascii_ws(s.ptr[s.len - 1U])) return false;
-  return cfg_parse_i64_text(s, out);
-}
 
 /* `mfa_config_from_json_in`: null is the default; an object may name only `state`, `enabledProviders` and
  * `providerConfigs`; a provider entry without `totpProviderConfig` is dropped and the last TOTP entry wins. */
@@ -2709,7 +2595,7 @@ static bool cfg_mfa_from_json(const femu_json_val_t *v, bool strict, auth_mfa_co
         int64_t count;
         if (n->kind == FEMU_JSON_INT64) {
           count = n->u.int64_val;
-        } else if (!(strict && n->kind == FEMU_JSON_STRING && cfg_parse_i64_exact(n->u.str_val, &count))) {
+        } else if (!(strict && n->kind == FEMU_JSON_STRING && femu_svc_decimal_i64(n->u.str_val.ptr, 0U, n->u.str_val.len, &count))) {
           return cfg_mfa_shape(r);
         }
         if (count < 0 || count > FEMU_AUTH_MAX_ADJACENT_INTERVALS) {
@@ -2969,7 +2855,7 @@ static const femu_json_val_t *cfg_hash_config(femu_arena_t *arena, femu_slice_t 
   femu_slice_t seed = cfg_concat(arena, parts, 2U);
   if (seed.ptr == NULL) return NULL;
   uint8_t digest[64];
-  cfg_sha512(seed, digest);
+  femu_sha512(seed, digest);
   femu_slice_t key, separator;
   const uint8_t seven = 7U;
   if (femu_base64_std_encode(femu_slice_from_bytes(digest, 64U), arena, &key) != FEMU_CRYPTO_OK ||
@@ -4031,16 +3917,12 @@ static bool cfg_admin_patch(femu_services_t *svc,
 }
 
 bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project) {
-  if (rp->custom_method.len != 0U || rp->segment_count < 4U) return false;
-  size_t at = 0U;
-  if (femu_auth_text_is(rp->segments[0].ptr, rp->segments[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U)) at = 1U;
-  if (at < rp->segment_count && femu_auth_text_is(rp->segments[at].ptr, rp->segments[at].len, (const uint8_t *)"admin", sizeof("admin") - 1U)) at++;
-  if (rp->segment_count == at + 4U && femu_auth_text_is(rp->segments[at].ptr, rp->segments[at].len, (const uint8_t *)"v2", sizeof("v2") - 1U) && femu_auth_text_is((rp->segments[at + 1U]).ptr, (rp->segments[at + 1U]).len, (const uint8_t *)"projects", sizeof("projects") - 1U) &&
-      rp->segments[at + 2U].len > 0U && femu_auth_text_is((rp->segments[at + 3U]).ptr, (rp->segments[at + 3U]).len, (const uint8_t *)"config", sizeof("config") - 1U)) {
-    if (out_project != NULL) *out_project = rp->segments[at + 2U];
-    return true;
-  }
-  return false;
+  uint8_t codes[8], method;
+  auth_route_codes(rp, codes, &method);
+  size_t at = femu_auth_route_admin_config(codes, rp->segment_count, method);
+  if (at == 0U) return false;
+  if (out_project != NULL) *out_project = rp->segments[at];
+  return true;
 }
 
 /* `GET` and `PATCH [identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`, the administrator's: the control
@@ -4380,24 +4262,8 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
   return false;
 }
 
-static bool cfg_tenant_id_matches_generated(femu_slice_t id, femu_slice_t display_name) {
-  if (id.len != display_name.len + 6U) return false;
-  if (display_name.len > 0U && memcmp(id.ptr, display_name.ptr, display_name.len) != 0) return false;
-  if (id.ptr[display_name.len] != (uint8_t)'-') return false;
-  for (size_t i = 0U; i < 5U; i++) {
-    if (!femu_auth_tenant_gen_suffix_byte_ok(id.ptr[display_name.len + 1U + i])) return false;
-  }
-  return true;
-}
 
 
-static bool cfg_slice_eq_ascii_ci(femu_slice_t a, femu_slice_t b) {
-  if (a.len != b.len) return false;
-  for (size_t i = 0U; i < a.len; i++) {
-    if (femu_auth_tenant_ascii_lower(a.ptr[i]) != femu_auth_tenant_ascii_lower(b.ptr[i])) return false;
-  }
-  return true;
-}
 
 static femu_slice_t cfg_extract_error_msg(femu_slice_t resp_body, femu_arena_t *arena) {
   femu_json_val_t parsed;
@@ -4469,7 +4335,7 @@ bool femu_auth_parse_tenant_seeds(const femu_json_val_t *value,
     }
     femu_slice_t display_name = (jdn != NULL && jdn->kind == FEMU_JSON_STRING) ? jdn->u.str_val : femu_slice_from_bytes(NULL, 0U);
     if (profile->auth_tenant_id_format_generated) {
-      if (!cfg_tenant_id_matches_generated(id, display_name)) {
+      if (!femu_auth_generated_tenant_id(id.ptr, id.len, display_name.ptr, display_name.len)) {
         char *qid = femu_services_debug_string(id);
         char *qdn = femu_services_debug_string(display_name);
         (void)snprintf(err, err_cap,
@@ -4512,7 +4378,7 @@ bool femu_auth_parse_tenant_seeds(const femu_json_val_t *value,
       return false;
     }
     for (size_t j = 0U; j < i; j++) {
-      if (cfg_slice_eq_ascii_ci(rows[j].id, id)) {
+      if (femu_svc_ieq(rows[j].id.ptr, rows[j].id.len, id.ptr, id.len)) {
         char *qid = femu_services_debug_string(id);
         (void)snprintf(err, err_cap,
                        "auth.tenants[%zu]: tenantId %s repeats an earlier entry (ids are compared ignoring case)",
@@ -4855,11 +4721,11 @@ static bool cfg_emulator_config(femu_services_t *svc,
 
 /* --- The Client Reads (`client_project_config`, `password_policy_json`, `client_recaptcha_config`) --- */
 
-/* `[identitytoolkit.googleapis.com/]<version>/<leaf>` with no custom method. */
-static bool cfg_is_client_route(const femu_rest_path_t *rp, const char *version, const char *leaf) {
-  if (rp->custom_method.len != 0U) return false;
-  size_t at = rp->segment_count == 3U && femu_auth_text_is(rp->segments[0].ptr, rp->segments[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U) ? 1U : 0U;
-  return rp->segment_count == at + 2U && femu_auth_text_is(rp->segments[at].ptr, rp->segments[at].len, (const uint8_t *)version, strlen(version)) && femu_auth_text_is((rp->segments[at + 1U]).ptr, (rp->segments[at + 1U]).len, (const uint8_t *)leaf, strlen(leaf));
+/* `[identitytoolkit.googleapis.com/]<version>/<leaf>` with no custom method (FEMU_AR_* codes). */
+static bool cfg_is_client_route(const femu_rest_path_t *rp, uint8_t version, uint8_t leaf) {
+  uint8_t codes[8], method;
+  auth_route_codes(rp, codes, &method);
+  return femu_auth_route_client(codes, rp->segment_count, method, version, leaf);
 }
 
 /* `GET v1/projects`: the project and its authorized domains; the emulator profile keeps the official emulator's
@@ -5067,13 +4933,13 @@ bool femu_auth_config_route(femu_services_t *svc,
   }
   if (!femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"GET", sizeof("GET") - 1U)) return false;
   const femu_json_val_t *answer = NULL;
-  if (cfg_is_client_route(rp, "v1", "projects")) {
+  if (cfg_is_client_route(rp, FEMU_AR_V1, FEMU_AR_PROJECTS)) {
     answer = cfg_client_project(svc, default_project_id, arena);
-  } else if (cfg_is_client_route(rp, "v2", "passwordPolicy")) {
+  } else if (cfg_is_client_route(rp, FEMU_AR_V2, FEMU_AR_PASSWORD_POLICY)) {
     answer = cfg_client_password_policy(svc, arena);
-  } else if (cfg_is_client_route(rp, "v1", "recaptchaParams")) {
+  } else if (cfg_is_client_route(rp, FEMU_AR_V1, FEMU_AR_RECAPTCHA_PARAMS)) {
     answer = cfg_client_recaptcha_params(svc, arena);
-  } else if (cfg_is_client_route(rp, "v2", "recaptchaConfig")) {
+  } else if (cfg_is_client_route(rp, FEMU_AR_V2, FEMU_AR_RECAPTCHA_CONFIG)) {
     return cfg_client_recaptcha_config(svc, qp, arena, AUTH_OUT);
   } else {
     return false;
