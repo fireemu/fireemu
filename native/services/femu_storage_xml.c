@@ -6,6 +6,8 @@
 #include "femu_storage_scan.h"
 #include "femu_storage_escape_scan.h"
 #include "femu_storage_bytes_order.h"
+#include "femu_storage_path_scan.h"
+#include "femu_storage_digest_text.h"
 #include "femu_storage_xml.h"
 
 #include <stdio.h>
@@ -238,23 +240,9 @@ femu_slice_t femu_storage_v4_expiry_details(const femu_st_query_t *q, femu_arena
 }
 
 femu_slice_t femu_storage_host_without_port(femu_slice_t host) {
-  size_t colon = host.len;
-  for (size_t i = host.len; i > 0U; i--) {
-    if (host.ptr[i - 1U] == ':') {
-      colon = i - 1U;
-      break;
-    }
-  }
-  if (colon == host.len) return host;
-  femu_slice_t name = femu_slice_from_bytes(host.ptr, colon);
-  femu_slice_t port = femu_slice_from_bytes(host.ptr + colon + 1U, host.len - colon - 1U);
-  if (port.len == 0U) return host;
-  for (size_t i = 0U; i < port.len; i++) {
-    if (port.ptr[i] < '0' || port.ptr[i] > '9') return host;
-  }
-  bool name_has_colon = memchr(name.ptr, ':', name.len) != NULL;
-  if (name_has_colon && !(name.len > 0U && name.ptr[name.len - 1U] == ']')) return host;
-  return name;
+  size_t after = femu_svc_after_last(host.ptr, 0U, host.len, ':');
+  if (after == 0U || !femu_storage_host_port_ok(host.ptr, host.len, after - 1U)) return host;
+  return femu_slice_from_bytes(host.ptr, after - 1U);
 }
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
@@ -498,19 +486,15 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
 
 /* Use the exact payload field covered by RSA, including on the portless host retry. */
 bool femu_storage_v4_body_matches(femu_slice_t canonical, femu_slice_t body) {
-  size_t start = canonical.len;
-  while (start != 0U && canonical.ptr[start - 1U] != '\n') start--;
+  /* The payload hash is the canonical request's last line. */
+  size_t start = femu_svc_after_last(canonical.ptr, 0U, canonical.len, '\n');
   if (start == 0U) return false;
   femu_slice_t payload = femu_slice_from_bytes(canonical.ptr + start, canonical.len - start);
   if (femu_slice_eq(payload, femu_slice_from_cstr("UNSIGNED-PAYLOAD"))) return true;
   uint8_t digest[FEMU_SHA256_DIGEST_BYTES];
   if (payload.len != 2U * sizeof(digest)) return false;
   femu_sha256(body, digest);
-  for (size_t i = 0U; i < sizeof(digest); i++) {
-    if (!femu_storage_hex_matches(payload.ptr[2U * i], digest[i] >> 4U) ||
-        !femu_storage_hex_matches(payload.ptr[2U * i + 1U], digest[i] & 15U)) return false;
-  }
-  return true;
+  return femu_storage_hex_digest_eq(canonical.ptr, start, canonical.len, digest, sizeof(digest));
 }
 
 static femu_slice_t sx_string_to_sign(femu_slice_t date, femu_slice_t scope, femu_slice_t canonical, femu_arena_t *arena) {

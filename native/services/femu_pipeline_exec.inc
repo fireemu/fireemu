@@ -1,4 +1,5 @@
 #include "femu_fs_scalar.h"
+#include "femu_svc_ascii.h"
 
 #include "femu_rtdb_json.h"
 #include "femu_fs_pipeline.h"
@@ -161,14 +162,12 @@ static bool fs_pipeline_empty_options(const femu_json_val_t *object, size_t requ
 
 static bool fs_pipeline_plain_path(femu_slice_t path) {
   if (!path.ptr || path.len == 0U) return false;
-  size_t start = 0U;
-  for (size_t i = 0U; i <= path.len; i++) {
-    if (i == path.len || path.ptr[i] == '.') {
-      if (!femu_pipeline_plain_name(path.ptr + start, i - start)) return false;
-      start = i + 1U;
-    }
+  for (size_t start = 0U;;) {
+    size_t end = femu_svc_find(path.ptr, start, path.len, '.');
+    if (!femu_pipeline_plain_name(path.ptr + start, end - start)) return false;
+    if (end == path.len) return true;
+    start = end + 1U;
   }
-  return true;
 }
 
 static bool fs_pipeline_width_recorded(const femu_json_val_t *fields, const femu_json_val_t *stages) {

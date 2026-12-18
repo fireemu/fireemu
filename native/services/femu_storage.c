@@ -12,6 +12,9 @@
 #include "femu_json_esf.h"
 #include "femu_storage_quota.h"
 #include "femu_storage_multipart_scan.h"
+#include "femu_storage_boundary_scan.h"
+#include "femu_storage_path_scan.h"
+#include "femu_storage_part_split.h"
 #include "femu_storage_form_scan.h"
 #include "femu_storage_versions_scan.h"
 #include "femu_storage_md5.h"
@@ -196,12 +199,6 @@ static femu_slice_t trim_ascii_ws(femu_slice_t s) {
 
 static bool ascii_ieq_cstr(femu_slice_t s, const char *lit) {
   return femu_svc_ieq(s.ptr, s.len, (const uint8_t *)lit, strlen(lit));
-}
-
-static bool ascii_istarts_with(femu_slice_t s, const char *pfx) {
-  size_t n = strlen(pfx);
-  if (s.len < n) return false;
-  return ascii_ieq_cstr(femu_slice_from_bytes(s.ptr, n), pfx);
 }
 
 /* --- Preconditions Parser & Evaluator --- */
@@ -913,38 +910,29 @@ static bool parse_incoming_meta_json(const femu_json_val_t *jin,
 /* --- Multipart `multipart/related` 2-Part Parser (`RFC 2046`, `MAX_MULTIPART_BOUNDARY_LEN = 70`) --- */
 
 static bool extract_multipart_boundary(femu_slice_t ct_hdr, femu_slice_t *out_boundary) {
-  size_t semi = 0U;
-  while (semi < ct_hdr.len && ct_hdr.ptr[semi] != ';') semi++;
-  femu_slice_t mtype = trim_ascii_ws(femu_slice_from_bytes(ct_hdr.ptr, semi));
-  if (!ascii_istarts_with(mtype, "multipart/")) return false;
-  size_t p = semi < ct_hdr.len ? semi + 1U : ct_hdr.len;
-  while (p < ct_hdr.len) {
-    size_t st = p;
-    bool in_q = false;
-    while (p < ct_hdr.len && (in_q || ct_hdr.ptr[p] != ';')) {
-      if (ct_hdr.ptr[p] == '"') in_q = !in_q;
-      p++;
-    }
-    femu_slice_t param = trim_ascii_ws(femu_slice_from_bytes(ct_hdr.ptr + st, p - st));
-    if (p < ct_hdr.len && ct_hdr.ptr[p] == ';') p++;
-    size_t eq = 0U;
-    while (eq < param.len && param.ptr[eq] != '=') eq++;
-    if (eq < param.len) {
-      femu_slice_t pk = trim_ascii_ws(femu_slice_from_bytes(param.ptr, eq));
-      femu_slice_t pv = trim_ascii_ws(femu_slice_from_bytes(param.ptr + eq + 1U, param.len - eq - 1U));
-      if (ascii_ieq_cstr(pk, "boundary")) {
-        if (pv.len >= 2U && pv.ptr[0] == '"' && pv.ptr[pv.len - 1U] == '"') {
-          pv = femu_slice_from_bytes(pv.ptr + 1U, pv.len - 2U);
-        }
-        if (!femu_storage_boundary_len_valid((uint64_t)pv.len)) return false;
-        for (size_t k = 0U; k < pv.len; k++) {
-          uint8_t c = pv.ptr[k];
-          if (c < 0x20U || c >= 0x7FU) return false;
-        }
-        *out_boundary = pv;
-        return true;
-      }
-    }
+  const uint8_t *s = ct_hdr.ptr;
+  size_t len = ct_hdr.len;
+  size_t semi = femu_svc_find(s, 0U, len, ';');
+  size_t ta = femu_svc_blank_end(s, 0U, semi);
+  size_t tb = femu_svc_blank_start(s, ta, semi);
+  if (tb - ta < 10U || !femu_svc_ieq(s + ta, 10U, (const uint8_t *)"multipart/", 10U)) return false;
+  size_t p = semi < len ? semi + 1U : len;
+  while (p < len) {
+    size_t start = p;
+    p = femu_storage_param_end(s, start, len);
+    size_t pa = femu_svc_blank_end(s, start, p);
+    size_t pb = femu_svc_blank_start(s, pa, p);
+    if (p < len) p++; /* past the `;` */
+    size_t eq = femu_svc_find(s, pa, pb, '=');
+    if (eq == pb) continue;
+    size_t kb = femu_svc_blank_start(s, pa, eq);
+    if (!femu_svc_ieq(s + pa, kb - pa, (const uint8_t *)"boundary", 8U)) continue;
+    size_t va = femu_svc_blank_end(s, eq + 1U, pb);
+    size_t vb = femu_svc_blank_start(s, va, pb);
+    size_t lo = 0U, hi = 0U;
+    if (!femu_storage_boundary_value(s, va, vb, &lo, &hi)) return false;
+    *out_boundary = femu_slice_from_bytes(s + lo, hi - lo);
+    return true;
   }
   return false;
 }
@@ -974,32 +962,28 @@ static bool parse_multipart_two_parts(femu_slice_t body,
   size_t bcnt = 0U;
 
   size_t i = 0U;
-  while (i + dlen <= body.len) {
-    bool at_line_start = (i == 0U) || (body.ptr[i - 1U] == '\n');
-    if (at_line_start && memcmp(body.ptr + i, delim, dlen) == 0) {
-      size_t q = i + dlen;
-      bool close_mark = false;
-      if (q + 2U <= body.len && body.ptr[q] == '-' && body.ptr[q + 1U] == '-') {
-        close_mark = true;
-        q += 2U;
-      }
-      while (q < body.len && (body.ptr[q] == ' ' || body.ptr[q] == '\t')) q++;
-      bool line_ok = (q == body.len) || (body.ptr[q] == '\n') ||
-                     (q + 1U < body.len && body.ptr[q] == '\r' && body.ptr[q + 1U] == '\n');
-      if (line_ok) {
-        if (bcnt >= 4U) return false;
-        if (q < body.len && body.ptr[q] == '\r') q += 2U;
-        else if (q < body.len && body.ptr[q] == '\n') q += 1U;
-        bpos[bcnt] = i;
-        after_line[bcnt] = q;
-        is_closing[bcnt] = close_mark;
-        bcnt++;
-        if (close_mark) break;
-        i = q;
-        continue;
-      }
+  while (i <= body.len && dlen <= body.len - i) {
+    if (!femu_storage_delim_candidate(body.ptr, body.len, i, delim, dlen)) {
+      i++;
+      continue;
     }
-    i++;
+    size_t q = i + dlen;
+    bool close_mark = body.len - q >= 2U && body.ptr[q] == '-' && body.ptr[q + 1U] == '-';
+    q = femu_storage_mp_blank_end(body.ptr, body.len, close_mark ? q + 2U : q);
+    /* The line ends here: the end of the body, or a line break. */
+    uint8_t line_break = femu_storage_part_bare(body.ptr, q, body.len);
+    if (q != body.len && line_break == 0U) {
+      i++;
+      continue;
+    }
+    if (bcnt >= 4U) return false;
+    q += line_break == 1U ? 2U : line_break == 2U ? 1U : 0U;
+    bpos[bcnt] = i;
+    after_line[bcnt] = q;
+    is_closing[bcnt] = close_mark;
+    bcnt++;
+    if (close_mark) break;
+    i = q;
   }
   if (bcnt != 3U || is_closing[0] || is_closing[1] || !is_closing[2]) return false;
 
@@ -1008,43 +992,31 @@ static bool parse_multipart_two_parts(femu_slice_t body,
     size_t ps = after_line[pk];
     size_t pe = bpos[pk + 1U];
     if (pe < ps) return false;
-    /* Strip mandatory CRLF (or LF) preceding the next `--boundary` */
-    if (pe >= ps + 2U && body.ptr[pe - 2U] == '\r' && body.ptr[pe - 1U] == '\n') pe -= 2U;
-    else if (pe >= ps + 1U && body.ptr[pe - 1U] == '\n') pe -= 1U;
-    else return false;
+    pe = femu_storage_part_content_end(body.ptr, ps, pe, SIZE_MAX);
+    if (pe == SIZE_MAX) return false;
     raw_parts[pk] = femu_slice_from_bytes(body.ptr + ps, pe - ps);
   }
 
   bool typed[2] = {false, false};
   for (size_t pk = 0U; pk < 2U; pk++) {
     femu_slice_t rp = raw_parts[pk];
-    size_t hend = 0U, bstart = 0U;
-    bool found_sep = false;
-    if (rp.len >= 2U && rp.ptr[0] == '\r' && rp.ptr[1] == '\n') {
-      hend = 0U; bstart = 2U; found_sep = true;
-    } else if (rp.len >= 1U && rp.ptr[0] == '\n') {
-      hend = 0U; bstart = 1U; found_sep = true;
+    size_t hend = 0U, bstart = femu_storage_part_bare(rp.ptr, 0U, rp.len);
+    if (bstart != 0U) {
+      bstart = bstart == 1U ? 2U : 1U;
     } else {
-      for (size_t h = 0U; h < rp.len; h++) {
-        if (h + 4U <= rp.len && memcmp(rp.ptr + h, "\r\n\r\n", 4U) == 0) {
-          hend = h + 2U; bstart = h + 4U; found_sep = true; break;
-        }
-        if (h + 2U <= rp.len && memcmp(rp.ptr + h, "\n\n", 2U) == 0) {
-          hend = h + 1U; bstart = h + 2U; found_sep = true; break;
-        }
-      }
+      size_t blank = femu_storage_blank_line(rp.ptr, 0U, rp.len);
+      if (blank == rp.len) return false;
+      hend = rp.ptr[blank] == '\r' ? blank + 2U : blank + 1U;
+      bstart = rp.ptr[blank] == '\r' ? blank + 4U : blank + 2U;
     }
-    if (!found_sep) return false;
     /* Scan part headers for `Content-Type` */
     size_t hp = 0U;
     while (hp < hend) {
       size_t ls = hp;
-      while (hp < hend && rp.ptr[hp] != '\n') hp++;
-      size_t le = hp;
+      size_t le = femu_svc_find(rp.ptr, ls, hend, '\n');
+      hp = le < hend ? le + 1U : le;
       if (le > ls && rp.ptr[le - 1U] == '\r') le--;
-      if (hp < hend && rp.ptr[hp] == '\n') hp++;
-      size_t col = ls;
-      while (col < le && rp.ptr[col] != ':') col++;
+      size_t col = femu_svc_find(rp.ptr, ls, le, ':');
       if (col < le) {
         femu_slice_t hn = trim_ascii_ws(femu_slice_from_bytes(rp.ptr + ls, col - ls));
         femu_slice_t hv = trim_ascii_ws(femu_slice_from_bytes(rp.ptr + col + 1U, le - col - 1U));
@@ -6511,10 +6483,9 @@ static bool se_session_cancelled(se_ctx_t *c, const femu_storage_upload_t *u) {
 static bool se_has_command(femu_slice_t commands, const char *want) {
   size_t p = 0U;
   while (p <= commands.len) {
-    size_t st = p;
-    while (p < commands.len && commands.ptr[p] != ',') p++;
-    if (ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(commands.ptr + st, p - st)), want)) return true;
-    p++;
+    size_t end = femu_svc_find(commands.ptr, p, commands.len, ',');
+    if (ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(commands.ptr + p, end - p)), want)) return true;
+    p = end + 1U;
   }
   return false;
 }
@@ -6951,19 +6922,15 @@ static bool se_generation_param(se_ctx_t *c, bool *has, uint64_t *gen) {
 
 /* `is_recorded_text_plain`: `text/plain` exactly (any case, spaces around), with no parameter or one `charset=utf-8`. */
 static bool se_is_recorded_text_plain(femu_slice_t v) {
-  size_t semi = 0U;
-  while (semi < v.len && v.ptr[semi] != ';') semi++;
+  size_t semi = femu_svc_find(v.ptr, 0U, v.len, ';');
   if (!ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(v.ptr, semi)), "text/plain")) return false;
   if (semi == v.len) return true;
-  femu_slice_t param = femu_slice_from_bytes(v.ptr + semi + 1U, v.len - semi - 1U);
-  size_t eq = 0U;
-  for (size_t i = 0U; i < param.len; i++) {
-    if (param.ptr[i] == ';') return false;
-  }
-  while (eq < param.len && param.ptr[eq] != '=') eq++;
-  if (eq == param.len) return false;
-  return ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(param.ptr, eq)), "charset") &&
-         ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(param.ptr + eq + 1U, param.len - eq - 1U)), "utf-8");
+  /* One parameter: no second `;`, and `charset` = `utf-8` around its `=`. */
+  if (femu_svc_find(v.ptr, semi + 1U, v.len, ';') != v.len) return false;
+  size_t eq = femu_svc_find(v.ptr, semi + 1U, v.len, '=');
+  if (eq == v.len) return false;
+  return ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(v.ptr + semi + 1U, eq - semi - 1U)), "charset") &&
+         ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(v.ptr + eq + 1U, v.len - eq - 1U)), "utf-8");
 }
 
 static bool se_fwd(const se_ctx_t *c, const char *lower, femu_slice_t *out);
@@ -9003,18 +8970,17 @@ static void se_shape(se_ctx_t *c, femu_st_wire_t wire, bool list, bool object_re
  * slashes trimmed, starts with `internal`, `v0`, `storage/v1` or `upload/storage/v1` (and, for DELETE,
  * `download/storage/v1`) is the 501 catch-all, never the XML API. */
 static bool se_raw_reserved(femu_slice_t path_raw, bool del) {
-  size_t i = 0U;
-  while (i < path_raw.len && path_raw.ptr[i] == '/') i++;
-  femu_slice_t seg[3];
+  const uint8_t *s = path_raw.ptr;
+  size_t len = path_raw.len;
+  size_t i = femu_storage_slashes_end(s, 0U, len);
+  femu_slice_t seg[3] = {femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U)};
   size_t n = 0U;
   while (n < 3U) {
-    size_t start = i;
-    while (i < path_raw.len && path_raw.ptr[i] != '/' && path_raw.ptr[i] != '?') i++;
-    seg[n++] = femu_slice_from_bytes(path_raw.ptr + start, i - start);
-    if (i >= path_raw.len || path_raw.ptr[i] != '/') break;
-    i++;
+    size_t end = femu_storage_segment_end(s, i, len);
+    seg[n++] = femu_slice_from_bytes(s + i, end - i);
+    if (end == len || s[end] != '/') break;
+    i = end + 1U;
   }
-  for (size_t k = n; k < 3U; k++) seg[k] = femu_slice_from_bytes(NULL, 0U);
   bool storage_v1 = se_is(seg[1], "storage") && se_is(seg[2], "v1");
   if (n >= 1U && (se_is(seg[0], "internal") || se_is(seg[0], "v0"))) return true;
   if (n >= 2U && se_is(seg[0], "storage") && se_is(seg[1], "v1")) return true;

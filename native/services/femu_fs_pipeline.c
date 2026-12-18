@@ -1,4 +1,5 @@
 #include "femu_fs_scalar.h"
+#include "femu_fs_language_tag.h"
 #include "femu_fs_aggregation_order.h"
 #include "femu_fs_pipeline.h"
 #include "femu_pipeline_pal.h"
@@ -2290,21 +2291,6 @@ static bool score_call(const Json *value) {
          (!opts || (opts->kind == FEMU_JSON_OBJECT && !opts->u.object_val.count));
 }
 
-static bool language_tag(femu_slice_t tag) {
-  size_t start = 0;
-  for (size_t i = 0; i <= tag.len; ++i) {
-    if (i == tag.len || tag.ptr[i] == '-') {
-      size_t n = i - start;
-      if (start ? (!n || n > 8) : (n < 2 || n > 3)) return false;
-      start = i + 1;
-    } else {
-      uint8_t c = tag.ptr[i];
-      if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(start && c >= '0' && c <= '9')) return false;
-    }
-  }
-  return true;
-}
-
 int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b) {
   return femu_fs_path_order_bytes(a.ptr, a.len, b.ptr, b.len);
 }
@@ -2467,7 +2453,7 @@ static Error search_options(const Env *env, const Json *options, SearchOptions *
   if (language) {
     if (!get(language, "stringValue")) return invalid(env, "FS_TEXT_QUERY: language_code must be a language tag");
     femu_slice_t tag = str(language, "stringValue");
-    if (!language_tag(tag)) return invalid_suffix(env, "Unsupported language_code: ", tag);
+    if (!femu_fs_language_tag_ok(tag.ptr, tag.len)) return invalid_suffix(env, "Unsupported language_code: ", tag);
   }
   if (enhancement && !is(str(enhancement, "stringValue"), "disabled"))
     return unobserved(env, "FS_TEXT_UNSUPPORTED: query enhancement is not implemented; use disabled");

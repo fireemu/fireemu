@@ -4,43 +4,23 @@
 
 #include "femu_svc_decimal.h"
 #include "femu_storage_production.h"
+#include "femu_storage_base64.h"
+#include "femu_storage_varint.h"
 
 #include "femu_services_internal.h"
 
 /* --- Etags and Dates --- */
 
-static void st_varint(uint64_t value, uint8_t *out, size_t *len) {
-  while (value >= 0x80ULL) {
-    out[(*len)++] = (uint8_t)((value & 0x7FULL) | 0x80ULL);
-    value >>= 7U;
-  }
-  out[(*len)++] = (uint8_t)value;
-}
-
-static size_t st_base64(const uint8_t *raw, size_t n, char *out, size_t cap) {
-  static const char k_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  size_t o = 0U;
-  for (size_t i = 0U; i < n && o + 4U < cap; i += 3U) {
-    uint32_t v = (uint32_t)raw[i] << 16U;
-    if (i + 1U < n) v |= (uint32_t)raw[i + 1U] << 8U;
-    if (i + 2U < n) v |= (uint32_t)raw[i + 2U];
-    out[o++] = k_alphabet[(v >> 18U) & 0x3FU];
-    out[o++] = k_alphabet[(v >> 12U) & 0x3FU];
-    out[o++] = i + 1U < n ? k_alphabet[(v >> 6U) & 0x3FU] : '=';
-    out[o++] = i + 2U < n ? k_alphabet[v & 0x3FU] : '=';
-  }
+size_t femu_storage_production_etag(uint64_t generation, uint64_t metageneration, char *out, size_t cap) {
+  /* The base64 of a two-field message: field 1 (varint) = generation, field 2 (varint) = metageneration. */
+  uint8_t msg[24];
+  msg[0] = 0x08U;
+  size_t len = femu_storage_varint_put(generation, msg, 1U);
+  msg[len] = 0x10U;
+  len = femu_storage_varint_put(metageneration, msg, len + 1U);
+  size_t o = femu_storage_base64(msg, len, (uint8_t *)out, cap);
   out[o] = '\0';
   return o;
-}
-
-size_t femu_storage_production_etag(uint64_t generation, uint64_t metageneration, char *out, size_t cap) {
-  uint8_t msg[24];
-  size_t len = 0U;
-  msg[len++] = 0x08U;
-  st_varint(generation, msg, &len);
-  msg[len++] = 0x10U;
-  st_varint(metageneration, msg, &len);
-  return st_base64(msg, len, out, cap);
 }
 
 void femu_storage_http_date(int64_t unix_seconds, char out[32]) {

@@ -8,6 +8,8 @@
 #include "femu_storage_scan.h"
 #include "femu_storage_versions_scan.h"
 #include "femu_storage_name_hash.h"
+#include "femu_storage_base64.h"
+#include "femu_storage_varint.h"
 #include "femu_crypto.h"
 
 /* --- Bucket configuration --- */
@@ -129,27 +131,12 @@ bool femu_st_bucket_conf_label(femu_st_bucket_conf_t *conf, femu_slice_t key, fe
 }
 
 size_t femu_st_bucket_etag(uint64_t metageneration, char *out, size_t cap) {
-  static const char k_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  /* The etag is the base64 of a one-field message: field 1 (varint) = the metageneration. */
   uint8_t msg[12];
-  size_t n = 0U;
-  msg[n++] = 0x08U;
-  uint64_t v = metageneration;
-  while (v >= 0x80ULL) {
-    msg[n++] = (uint8_t)((v & 0x7FULL) | 0x80ULL);
-    v >>= 7;
-  }
-  msg[n++] = (uint8_t)v;
-  size_t w = 0U;
-  for (size_t i = 0U; i < n && w + 4U < cap; i += 3U) {
-    uint32_t chunk = (uint32_t)msg[i] << 16;
-    if (i + 1U < n) chunk |= (uint32_t)msg[i + 1U] << 8;
-    if (i + 2U < n) chunk |= (uint32_t)msg[i + 2U];
-    out[w++] = k_alphabet[(chunk >> 18) & 0x3FU];
-    out[w++] = k_alphabet[(chunk >> 12) & 0x3FU];
-    out[w++] = i + 1U < n ? k_alphabet[(chunk >> 6) & 0x3FU] : '=';
-    out[w++] = i + 2U < n ? k_alphabet[chunk & 0x3FU] : '=';
-  }
-  if (cap > 0U) out[w < cap ? w : cap - 1U] = '\0';
+  msg[0] = 0x08U;
+  size_t n = femu_storage_varint_put(metageneration, msg, 1U);
+  size_t w = femu_storage_base64(msg, n, (uint8_t *)out, cap);
+  if (cap > 0U) out[w] = '\0';
   return w;
 }
 

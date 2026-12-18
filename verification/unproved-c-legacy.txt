@@ -5160,7 +5160,6 @@ native/services/femu_fs_managed_export.c	me_buf_reserve
 native/services/femu_fs_managed_export.c	me_cmp_map_entry
 native/services/femu_fs_managed_export.c	me_decode_entity_map
 native/services/femu_fs_managed_export.c	me_decode_prop
-native/services/femu_fs_managed_export.c	me_doc_last_collection
 native/services/femu_fs_managed_export.c	me_encode_entity
 native/services/femu_fs_managed_export.c	me_leveldb_push
 native/services/femu_fs_managed_export.c	me_leveldb_read
@@ -5238,7 +5237,6 @@ native/services/femu_fs_pipeline.c	invalid
 native/services/femu_fs_pipeline.c	invalid_suffix
 native/services/femu_fs_pipeline.c	is
 native/services/femu_fs_pipeline.c	key
-native/services/femu_fs_pipeline.c	language_tag
 native/services/femu_fs_pipeline.c	length
 native/services/femu_fs_pipeline.c	literal
 native/services/femu_fs_pipeline.c	logarithm
@@ -5528,7 +5526,6 @@ native/services/femu_pipeline_exec.inc	fs_pipeline_option_refusal
 native/services/femu_pipeline_exec.inc	fs_pipeline_options_problem
 native/services/femu_pipeline_exec.inc	fs_pipeline_order_rows
 native/services/femu_pipeline_exec.inc	fs_pipeline_order_stage
-native/services/femu_pipeline_exec.inc	fs_pipeline_plain_path
 native/services/femu_pipeline_exec.inc	fs_pipeline_project
 native/services/femu_pipeline_exec.inc	fs_pipeline_read
 native/services/femu_pipeline_exec.inc	fs_pipeline_recorded_member
@@ -6396,8 +6393,6 @@ native/services/femu_session_scope.c	snap_find
 native/services/femu_session_scope.c	snap_free
 native/services/femu_session_scope.c	starts_with
 native/services/femu_storage.c	alloc_upload_slot
-native/services/femu_storage.c	ascii_ieq_cstr
-native/services/femu_storage.c	ascii_istarts_with
 native/services/femu_storage.c	build_final_upload_media
 native/services/femu_storage.c	build_storage_cel_resource
 native/services/femu_storage.c	build_storage_key
@@ -6405,7 +6400,6 @@ native/services/femu_storage.c	build_storage_rules_segs
 native/services/femu_storage.c	classify_storage_path
 native/services/femu_storage.c	cmp_list_entries
 native/services/femu_storage.c	commit_storage_object
-native/services/femu_storage.c	extract_multipart_boundary
 native/services/femu_storage.c	extract_stored_obj_meta
 native/services/femu_storage.c	femu_storage_clear_uploads
 native/services/femu_storage.c	femu_storage_default_disposition
@@ -6423,7 +6417,6 @@ native/services/femu_storage.c	handle_storage_list
 native/services/femu_storage.c	merge_download_tokens_csv
 native/services/femu_storage.c	parse_gcs_content_range
 native/services/femu_storage.c	parse_incoming_meta_json
-native/services/femu_storage.c	parse_multipart_two_parts
 native/services/femu_storage.c	parse_storage_preconds
 native/services/femu_storage.c	push_extra_hdr
 native/services/femu_storage.c	reply_storage_err
@@ -6548,7 +6541,6 @@ native/services/femu_storage.c	se_generation_param
 native/services/femu_storage.c	se_guard
 native/services/femu_storage.c	se_has_bearer_credential
 native/services/femu_storage.c	se_has_client_library_marker
-native/services/femu_storage.c	se_has_command
 native/services/femu_storage.c	se_hashes_verified
 native/services/femu_storage.c	se_hdr
 native/services/femu_storage.c	se_hdr_out
@@ -6558,7 +6550,6 @@ native/services/femu_storage.c	se_invalid_credentials
 native/services/femu_storage.c	se_invalid_long
 native/services/femu_storage.c	se_is
 native/services/femu_storage.c	se_is_cors_name
-native/services/femu_storage.c	se_is_recorded_text_plain
 native/services/femu_storage.c	se_is_vary_name
 native/services/femu_storage.c	se_json_api_cors
 native/services/femu_storage.c	se_json_api_preflight
@@ -6634,7 +6625,6 @@ native/services/femu_storage.c	se_put_version
 native/services/femu_storage.c	se_put_with_archive
 native/services/femu_storage.c	se_q
 native/services/femu_storage.c	se_query_last_is
-native/services/femu_storage.c	se_raw_reserved
 native/services/femu_storage.c	se_reason_phrase
 native/services/femu_storage.c	se_refuse_token
 native/services/femu_storage.c	se_remove
@@ -6718,7 +6708,6 @@ native/services/femu_storage.c	storage_free_upload_slot
 native/services/femu_storage.c	storage_release_upload_buf
 native/services/femu_storage.c	storage_requires_rules
 native/services/femu_storage.c	storage_upload_object_limit
-native/services/femu_storage.c	trim_ascii_ws
 native/services/femu_storage.c	upload_append_bytes
 native/services/femu_storage.c	valid_json_meta_value
 native/services/femu_storage.c	valid_object_name
@@ -6820,10 +6809,8 @@ native/services/femu_storage_mpu.h	mpu_text
 native/services/femu_storage_production.c	femu_storage_http_date
 native/services/femu_storage_production.c	femu_storage_layout_json
 native/services/femu_storage_production.c	femu_storage_production_charset
-native/services/femu_storage_production.c	femu_storage_production_etag
 native/services/femu_storage_production.c	femu_storage_production_frame
 native/services/femu_storage_production.c	st_add
-native/services/femu_storage_production.c	st_base64
 native/services/femu_storage_production.c	st_google_error_layout
 native/services/femu_storage_production.c	st_ieq
 native/services/femu_storage_production.c	st_indent
@@ -6837,7 +6824,6 @@ native/services/femu_storage_production.c	st_rank
 native/services/femu_storage_production.c	st_reflect_origin
 native/services/femu_storage_production.c	st_remove_where
 native/services/femu_storage_production.c	st_str_member
-native/services/femu_storage_production.c	st_varint
 native/services/femu_storage_production.c	st_write_object
 native/services/femu_storage_production.c	st_write_value
 native/services/femu_storage_versions.c	femu_st_bucket_conf_init
@@ -6846,7 +6832,6 @@ native/services/femu_storage_versions.c	femu_st_bucket_conf_known
 native/services/femu_storage_versions.c	femu_st_bucket_conf_label
 native/services/femu_storage_versions.c	femu_st_bucket_conf_parse
 native/services/femu_storage_versions.c	femu_st_bucket_conf_write
-native/services/femu_storage_versions.c	femu_st_bucket_etag
 native/services/femu_storage_versions.c	femu_st_fields_project
 native/services/femu_storage_versions.c	femu_st_version_cursor_format
 native/services/femu_storage_versions.c	femu_st_version_key
@@ -6859,10 +6844,8 @@ native/services/femu_storage_versions.c	vs_project
 native/services/femu_storage_versions.c	vs_tri
 native/services/femu_storage_xml.c	femu_storage_check_signed_url
 native/services/femu_storage_xml.c	femu_storage_conflicting_signing_parameter
-native/services/femu_storage_xml.c	femu_storage_host_without_port
 native/services/femu_storage_xml.c	femu_storage_parse_v4_date
 native/services/femu_storage_xml.c	femu_storage_query_occurrences
-native/services/femu_storage_xml.c	femu_storage_v4_body_matches
 native/services/femu_storage_xml.c	femu_storage_v4_expiry_details
 native/services/femu_storage_xml.c	femu_storage_v4_signature_missing
 native/services/femu_storage_xml.c	femu_storage_verify_v4

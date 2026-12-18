@@ -539,6 +539,14 @@ verify_kernel "femu_fs_scalar" "native/services/femu_fs_scalar.h" femu_fs_splitm
 verify_kernel "femu_fs_index_id" "native/services/femu_fs_index_id.h" femu_fs_index_id_ok
 verify_kernel "femu_storage_glob_scan" "native/services/femu_storage_glob_scan.h" femu_storage_glob_member
 verify_kernel "femu_fs_duration" "native/services/femu_fs_duration.h" femu_fs_duration_parse
+verify_kernel "femu_storage_boundary_scan" "native/services/femu_storage_boundary_scan.h" femu_storage_param_end femu_storage_boundary_text_ok femu_storage_boundary_value
+verify_kernel "femu_storage_path_scan" "native/services/femu_storage_path_scan.h" femu_storage_slashes_end femu_storage_segment_end femu_storage_host_port_ok
+verify_kernel "femu_storage_base64" "native/services/femu_storage_base64.h" femu_storage_b64_char femu_storage_b64_or_pad femu_storage_base64
+verify_kernel "femu_storage_varint" "native/services/femu_storage_varint.h" femu_storage_varint_put
+verify_kernel "femu_storage_digest_text" "native/services/femu_storage_digest_text.h" femu_storage_hex_digest_eq
+verify_kernel "femu_fs_language_tag" "native/services/femu_fs_language_tag.h" femu_fs_language_tag_ok
+verify_kernel "femu_fs_collection_scan" "native/services/femu_fs_collection_scan.h" femu_fs_last_collection
+verify_kernel "femu_storage_part_split" "native/services/femu_storage_part_split.h" femu_storage_part_bare femu_storage_blank_line femu_storage_part_content_end
 # end lane prove-services-store
 # femu-registry-end
 schedule_kernels

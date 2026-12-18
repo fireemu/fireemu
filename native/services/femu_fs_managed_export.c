@@ -1,4 +1,5 @@
 #include "femu_fs_text_scan.h"
+#include "femu_fs_collection_scan.h"
 #include "femu_fs_managed_export_codec.h"
 #include "femu_fs_managed_export.h"
 #include "femu_crypto.h"
@@ -535,18 +536,9 @@ static bool me_encode_entity(const femu_fs_managed_doc_t *doc, femu_slice_t data
 }
 
 static femu_slice_t me_doc_last_collection(femu_slice_t rel_path) {
-  const uint8_t *cur = rel_path.ptr;
-  const uint8_t *end = rel_path.ptr + rel_path.len;
-  femu_slice_t last = femu_slice_from_bytes(NULL, 0U);
-  while (cur < end) {
-    const uint8_t *s1 = (const uint8_t *)memchr(cur, '/', (size_t)(end - cur));
-    if (s1 == NULL) break;
-    last = femu_slice_from_bytes(cur, (size_t)(s1 - cur));
-    const uint8_t *id_start = s1 + 1U;
-    const uint8_t *s2 = (const uint8_t *)memchr(id_start, '/', (size_t)(end - id_start));
-    cur = s2 != NULL ? s2 + 1U : end;
-  }
-  return last;
+  size_t lo = 0U, hi = 0U;
+  if (!femu_fs_last_collection(rel_path.ptr, rel_path.len, &lo, &hi)) return femu_slice_from_bytes(NULL, 0U);
+  return femu_slice_from_bytes(rel_path.ptr + lo, hi - lo);
 }
 
 static femu_slice_t me_arena_dup_buf(femu_arena_t *arena, const me_buf_t *b) {
