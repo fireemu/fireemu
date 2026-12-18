@@ -3,6 +3,7 @@
 import importlib
 from pathlib import Path
 import sys
+import subprocess
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -215,6 +216,50 @@ class Undelegated(unittest.TestCase):
         self.assertEqual(self.run_on("int other(int x) { if (x) {} if (x) {} if (x) {} if (x) {} return 0; }\n"
                                      "int glue(int x) { return other(x); }"), {})
 
+
+
+class Weak(unittest.TestCase):
+    """A registered kernel counts as proved only if its contract tells the caller something."""
+
+    def run_on(self, source, header=""):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "native").mkdir()
+            (Path(root) / "native/a.c").write_text(source)
+            (Path(root) / "native/a.h").write_text(header)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            saved, lint.ROOT = lint.ROOT, Path(root)
+            try:
+                return set(lint.weak({("native/a.c", "k")}))
+            finally:
+                lint.ROOT = saved
+
+    def test_memory_safety_only_or_trivial_is_weak(self):
+        for contract in ("_requires(a._length == n)", "_requires(a._length == n) _ensures(true)",
+                         "_ensures((1))", "_ensures(n == n)", "_ensures(return <= UINT32_MAX)",
+                         "_ensures(return < 16U) _ensures(return >= 0)", "_requires(false) _ensures(return == n)",
+                         "/* _ensures(return == n) */"):
+            with self.subTest(contract=contract):
+                self.assertEqual(self.run_on(f"uint32_t k(_array const uint8_t *a, size_t n) {contract} {{ return 0; }}"),
+                                 {("native/a.c", "k")})
+
+    def test_a_contract_about_the_result_is_not_weak(self):
+        for contract in ("_ensures(return == (n > 0U))", "_ensures(return <= n)",
+                         "_ensures(return < 16U) _ensures(*out == n)"):
+            with self.subTest(contract=contract):
+                self.assertEqual(self.run_on(f"uint32_t k(_array const uint8_t *a, size_t n) {contract} {{ return 0; }}"),
+                                 set())
+
+    def test_a_contract_on_the_header_declaration_counts(self):
+        source = '#include "a.h"\nuint32_t k(size_t n) { return n; }'
+        self.assertEqual(self.run_on(source, "uint32_t k(size_t n) _ensures(return == n);"), set())
+        self.assertEqual(self.run_on(source, "uint32_t k(size_t n) _ensures(true);"), {("native/a.c", "k")})
+        self.assertEqual(self.run_on(source.replace('#include "a.h"', ""), "uint32_t k(size_t n) _ensures(return == n);"),
+                         {("native/a.c", "k")})
+
+    def test_the_declaration_that_carries_the_contract_counts(self):
+        self.assertEqual(self.run_on("uint32_t k(size_t n) _ensures(return == n);\nuint32_t k(size_t n) { return n; }"),
+                         set())
 
 if __name__ == "__main__":
     unittest.main()
