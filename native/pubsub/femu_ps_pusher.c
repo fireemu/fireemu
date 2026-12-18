@@ -1,6 +1,7 @@
 #include "femu_ps_pusher.h"
 #include "femu_ps_numbers.h"
 #include "femu_ps_backoff_table.h"
+#include "femu_ps_flow_rules.h"
 
 #ifdef _WIN32
 #define send femu_win_send
@@ -136,7 +137,7 @@ bool femu_ps_pusher_backoff(const femu_ps_pusher_t *pusher, femu_slice_t subscri
 /* `record_push_failure`: one more consecutive failure of this generation. */
 static void backoff_fail(femu_ps_pusher_t *pusher, const worker_t *w, int64_t now) {
   backoff_t *b = backoff_find(pusher, worker_name(w));
-  if (b != NULL && b->generation != w->generation) {
+  if (femu_ps_backoff_state(b != NULL, b != NULL && b->generation == w->generation, 0, 0) == 1U) {
     backoff_remove(pusher, b);
     b = NULL;
   }
@@ -146,7 +147,7 @@ static void backoff_fail(femu_ps_pusher_t *pusher, const worker_t *w, int64_t no
     b = femu_ps_backoff_insert(&pusher->backoffs, at, worker_name(w), w->generation);
     if (b == NULL) return;
   }
-  if (b->failures < UINT32_MAX) b->failures++;
+  b->failures = femu_ps_failures_next(b->failures);
   int64_t wait = femu_ps_push_backoff_nanos(b->failures);
   b->resume_at = femu_ps_resume_at(now, wait);
 }
@@ -158,8 +159,9 @@ static void backoff_fail(femu_ps_pusher_t *pusher, const worker_t *w, int64_t no
  * message reads the updated configuration. `config` receives it. */
 static bool still_current(const worker_t *w, femu_ps_subscription_config_t *config) {
   femu_ps_sub_ref_t ref;
-  if (!femu_ps_registry_sub_ref(w->owner->svc->reg, worker_name(w), &ref)) return false;
-  if (ref.generation != w->generation) return false;
+  memset(&ref, 0, sizeof(ref));
+  bool found = femu_ps_registry_sub_ref(w->owner->svc->reg, worker_name(w), &ref);
+  if (!femu_ps_push_current(found, ref.generation, w->generation)) return false;
   *config = *ref.config;
   return true;
 }
@@ -179,7 +181,7 @@ static bool is_loopback(const struct sockaddr *addr) {
 /* A non-blocking connection to the first loopback address of `endpoint` (`deliver_async`), or -1. */
 static int open_connection(const femu_ps_push_endpoint_t *endpoint) {
   char host[16];
-  if (endpoint->host.len >= sizeof(host)) return -1;
+  if (!femu_ps_host_fits(endpoint->host.len, sizeof(host))) return -1;
   memcpy(host, endpoint->host.ptr, endpoint->host.len);
   host[endpoint->host.len] = '\0';
   char port[8];
@@ -222,7 +224,8 @@ typedef enum { STEP_WAIT, STEP_ACKED, STEP_FAILED, STEP_GONE } step_t;
 static step_t start_request(worker_t *w, uint64_t now_ms) {
   femu_ps_subscription_config_t config;
   /* `push_target_if_current`: a subscription that stopped pushing ends the batch untouched. */
-  if (!still_current(w, &config) || config.push_endpoint.len == 0U) return STEP_GONE;
+  bool current = still_current(w, &config);
+  if (!femu_ps_push_target(current, current ? config.push_endpoint.len : 0U)) return STEP_GONE;
   femu_ps_push_endpoint_t endpoint;
   const char *why = NULL;
   if (!femu_ps_push_endpoint_parse(config.push_endpoint, &endpoint, &why)) return STEP_FAILED;
@@ -237,14 +240,13 @@ static step_t start_request(worker_t *w, uint64_t now_ms) {
   w->fd = open_connection(&endpoint);
   if (w->fd < 0) return STEP_FAILED;
   if (w->owner->loop != NULL) (void)femu_event_loop_add(w->owner->loop, w->fd, FEMU_EV_READ | FEMU_EV_WRITE, w);
-  uint32_t seconds = config.ack_deadline_seconds == 0U ? 10U : config.ack_deadline_seconds;
-  w->deadline_ms = now_ms + (uint64_t)seconds * 1000U;
+  w->deadline_ms = femu_ps_push_deadline_ms(now_ms, config.ack_deadline_seconds);
   return STEP_WAIT;
 }
 
 /* Writes what the socket takes, then reads the answer as far as it has come. */
 static step_t advance_request(worker_t *w, uint64_t now_ms) {
-  if (now_ms >= w->deadline_ms) return STEP_FAILED; /* "push endpoint deadline exceeded" */
+  if (femu_ps_push_expired(now_ms, w->deadline_ms)) return STEP_FAILED; /* "push endpoint deadline exceeded" */
   if (!w->connected) {
     struct pollfd p = {w->fd, POLLOUT, 0};
     if (poll(&p, 1, 0) <= 0) return STEP_WAIT;
@@ -255,33 +257,27 @@ static step_t advance_request(worker_t *w, uint64_t now_ms) {
   }
   while (w->sent < w->request.len) {
     ssize_t n = send(w->fd, w->request.ptr + w->sent, w->request.len - w->sent, SEND_FLAGS);
-    if (n > 0) {
-      w->sent += (size_t)n;
-      continue;
+    switch (femu_ps_send_step((int64_t)n, n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
+    case 0U: w->sent += (size_t)n; break;
+    case 1U: return STEP_WAIT;
+    default: return STEP_FAILED;
     }
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return STEP_WAIT;
-    return STEP_FAILED;
   }
   if (w->owner->loop != NULL) (void)femu_event_loop_mod(w->owner->loop, w->fd, FEMU_EV_READ, w);
   bool eof = false;
   for (;;) {
     uint8_t chunk[4096];
     ssize_t n = recv(w->fd, chunk, sizeof(chunk), MSG_DONTWAIT);
-    if (n == 0) {
-      eof = true;
-      break;
-    }
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-      return STEP_FAILED;
-    }
-    if (w->response_len + (size_t)n > FEMU_PS_PUSH_MAX_RESPONSE_BYTES) return STEP_FAILED; /* too large */
+    uint32_t got = femu_ps_recv_step((int64_t)n, n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+    eof = got == 1U;
+    if (got == 1U || got == 2U) break;
+    if (got == 3U) return STEP_FAILED;
+    if (!femu_ps_response_fits(w->response_len, (uint64_t)n, FEMU_PS_PUSH_MAX_RESPONSE_BYTES)) return STEP_FAILED; /* too large */
     if (w->response_len + (size_t)n > w->response_cap) {
       /* Doubling (the first chunk's size at first), so a response that arrives a byte at a time is copied O(n) times
        * in all; the bound above keeps it within FEMU_PS_PUSH_MAX_RESPONSE_BYTES. */
-      size_t cap = w->response_cap == 0U ? sizeof(chunk) : w->response_cap;
-      while (cap < w->response_len + (size_t)n) cap *= 2U;
-      if (cap > FEMU_PS_PUSH_MAX_RESPONSE_BYTES) cap = FEMU_PS_PUSH_MAX_RESPONSE_BYTES;
+      size_t cap = (size_t)femu_ps_response_cap(w->response_cap, w->response_len + (size_t)n, sizeof(chunk),
+                                                FEMU_PS_PUSH_MAX_RESPONSE_BYTES);
       uint8_t *grown = (uint8_t *)realloc(w->response, cap);
       if (grown == NULL) return STEP_FAILED;
       w->response = grown;
@@ -331,8 +327,9 @@ static bool worker_run(worker_t *w, femu_ps_reading_t at, uint64_t now_ms) {
     if (step == STEP_WAIT) step = advance_request(w, now_ms);
     if (step == STEP_WAIT) return false;
     close_request(w);
-    if (step == STEP_GONE || !still_current(w, &config)) return true; /* `Invalidated`: nothing is touched */
-    if (step == STEP_FAILED) {
+    uint32_t outcome = femu_ps_push_outcome((uint32_t)step, step != STEP_GONE && still_current(w, &config));
+    if (outcome == 0U) return true; /* `Invalidated`: nothing is touched */
+    if (outcome == 1U) {
       nack_rest(w, at);
       backoff_fail(w->owner, w, at.logical);
       return true;
@@ -362,12 +359,10 @@ static bool has_worker(const femu_ps_pusher_t *pusher, femu_slice_t name) {
 /* Whether a backoff of this generation is still in force at `now` (one of an older generation is dropped). */
 static bool held_back(femu_ps_pusher_t *pusher, femu_slice_t name, uint64_t generation, int64_t now) {
   backoff_t *b = backoff_find(pusher, name);
-  if (b == NULL) return false;
-  if (b->generation != generation) {
-    backoff_remove(pusher, b);
-    return false;
-  }
-  return b->resume_at > now;
+  uint32_t state = femu_ps_backoff_state(b != NULL, b != NULL && b->generation == generation,
+                                         b != NULL ? b->resume_at : 0, now);
+  if (state == 1U) backoff_remove(pusher, b);
+  return state == 2U;
 }
 
 /* Pulls a batch for `name` and starts its worker; false when there was nothing to deliver. */
@@ -383,7 +378,7 @@ static bool start_worker(femu_ps_pusher_t *pusher, femu_slice_t name, uint64_t g
   w->generation = generation;
   if (w->name != NULL) memcpy(w->name, name.ptr, name.len);
   if (pusher->worker_count == pusher->worker_cap) {
-    size_t cap = pusher->worker_cap == 0U ? 8U : pusher->worker_cap * 2U;
+    size_t cap = (size_t)femu_ps_next_cap(pusher->worker_cap, 8U, FEMU_PS_PUSH_MAX_WORKERS);
     worker_t **grown = (worker_t **)realloc(pusher->workers, cap * sizeof(worker_t *));
     if (grown != NULL) {
       pusher->workers = grown;
@@ -419,16 +414,18 @@ void femu_ps_pusher_tick(femu_ps_pusher_t *pusher, femu_ps_reading_t at, uint64_
   }
   if (!scan) return;
   size_t count = femu_ps_registry_subscription_count(pusher->svc->reg);
-  for (size_t i = 0U; i < count && pusher->worker_count < FEMU_PS_PUSH_MAX_WORKERS; i++) {
+  for (size_t i = 0U; femu_ps_scan_goes_on(i, count, pusher->worker_count, FEMU_PS_PUSH_MAX_WORKERS); i++) {
     femu_ps_sub_ref_t ref;
     femu_ps_registry_sub_ref_at(pusher->svc->reg, i, &ref);
     femu_ps_push_endpoint_t endpoint;
     const char *why = NULL;
-    if (ref.config->push_endpoint.len == 0U || !femu_ps_push_endpoint_parse(ref.config->push_endpoint, &endpoint, &why)) {
+    bool pushes = ref.config->push_endpoint.len != 0U &&
+                  femu_ps_push_endpoint_parse(ref.config->push_endpoint, &endpoint, &why);
+    femu_slice_t name = ref.config->name;
+    bool busy = pushes && has_worker(pusher, name);
+    if (!femu_ps_scan_starts(pushes, busy, pushes && !busy && held_back(pusher, name, ref.generation, at.logical))) {
       continue;
     }
-    femu_slice_t name = ref.config->name;
-    if (has_worker(pusher, name) || held_back(pusher, name, ref.generation, at.logical)) continue;
     /* Pulling changes no subscription, so the index still walks the same set. */
     if (start_worker(pusher, name, ref.generation, at)) {
       worker_t *w = pusher->workers[pusher->worker_count - 1U];

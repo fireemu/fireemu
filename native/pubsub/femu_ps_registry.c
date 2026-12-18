@@ -252,9 +252,7 @@ static void *ps_alloc(size_t size) { return femu_ps_alloc(size); }
 static void *ps_realloc(void *ptr, size_t size) { return femu_ps_realloc(ptr, size); }
 
 static bool fail_oom(femu_ps_error_t *err) {
-  femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
-  if (err != NULL) err->out_of_memory = true;
-  return false;
+  return femu_ps_fail_oom(err);
 }
 
 /* --- Small helpers --- */

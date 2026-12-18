@@ -1,17 +1,16 @@
 #include "femu_ps_push.h"
 #include "femu_ps_push_scan.h"
+#include "femu_ps_flow_rules.h"
+#include "femu_ps_pb_delivery_rules.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #include "femu_clock.h"
 #include "femu_ps_registry.h"
+#include "femu_ps_rest_json.h"
 
 /* --- The endpoint --- */
-
-static bool has_byte(femu_slice_t s, uint8_t b) { return s.len > 0U && memchr(s.ptr, b, s.len) != NULL; }
-
-static bool slice_is(femu_slice_t s, const char *text) { return femu_slice_eq(s, femu_slice_from_cstr(text)); }
 
 /* Rust's `str::parse` / `from_str_radix` for an unsigned type: an optional `+`, then at least one digit of the radix,
  * no overflow past `max`. */
@@ -22,74 +21,71 @@ static bool parse_unsigned(femu_slice_t text, unsigned radix, uint64_t max, uint
   return true;
 }
 
-static bool parse_port(femu_slice_t text, uint16_t *port) {
+/* The port in `s[from..to)`: a decimal u16 as Rust's `str::parse` reads it. */
+static bool port_at(const uint8_t *s, size_t from, size_t to, uint16_t *port) {
   uint64_t value = 0U;
-  if (!parse_unsigned(text, 10U, 65535U, &value)) return false;
+  if (!femu_ps_parse_unsigned(s + from, to - from, 10U, 65535U, &value)) return false;
   *port = (uint16_t)value;
   return true;
 }
 
+/* Every test is a proved scan of femu_ps_pb_delivery_rules.h or femu_ps_flow_rules.h over `value` (absolute
+ * offsets): the authority is `[7, a)` and the path `[a, n)` (`/` when empty). */
 bool femu_ps_push_endpoint_parse(femu_slice_t value, femu_ps_push_endpoint_t *out, const char **why) {
   static const uint8_t k_root[1] = {'/'};
   memset(out, 0, sizeof(*out));
-  if (value.len < 7U || memcmp(value.ptr, "http://", 7U) != 0) {
+  const uint8_t *s = value.ptr;
+  size_t n = value.len;
+  if (!femu_ps_http_prefix(s, n)) {
     *why = "push endpoint must use http://";
     return false;
   }
-  femu_slice_t rest = femu_slice_from_bytes(value.ptr + 7U, value.len - 7U);
-  if (rest.len == 0U || has_byte(rest, '\r') || has_byte(rest, '\n') || has_byte(rest, ' ') || has_byte(rest, '\t')) {
+  if (n == 7U || femu_ps_has_byte(s, 7U, n, '\r') || femu_ps_has_byte(s, 7U, n, '\n') ||
+      femu_ps_has_byte(s, 7U, n, ' ') || femu_ps_has_byte(s, 7U, n, '\t')) {
     *why = "push endpoint is malformed";
     return false;
   }
-  const uint8_t *slash = (const uint8_t *)memchr(rest.ptr, '/', rest.len);
-  femu_slice_t authority = slash != NULL ? femu_slice_from_bytes(rest.ptr, (size_t)(slash - rest.ptr)) : rest;
-  femu_slice_t path = slash != NULL ? femu_slice_from_bytes(slash, rest.len - authority.len)
-                                    : femu_slice_from_bytes(k_root, 1U);
-  if (authority.len == 0U || has_byte(authority, '@') || has_byte(path, '#')) {
+  size_t a = femu_ps_find_byte(s, 7U, n, '/');
+  if (a == 7U || femu_ps_has_byte(s, 7U, a, '@') || femu_ps_has_byte(s, a, n, '#')) {
     *why = "push endpoint is malformed";
     return false;
   }
-  femu_slice_t host;
+  size_t host_from = 7U, host_to = a;
   uint16_t port = 80U;
-  if (authority.ptr[0] == '[') {
-    femu_slice_t bracketed = femu_slice_from_bytes(authority.ptr + 1U, authority.len - 1U);
-    const uint8_t *end = (const uint8_t *)memchr(bracketed.ptr, ']', bracketed.len);
-    if (end == NULL) {
+  if (s[7] == '[') {
+    size_t close = femu_ps_find_byte(s, 8U, a, ']');
+    if (close == a) {
       *why = "push endpoint has an invalid IPv6 host";
       return false;
     }
-    host = femu_slice_from_bytes(bracketed.ptr, (size_t)(end - bracketed.ptr));
-    femu_slice_t suffix = femu_slice_from_bytes(end + 1U, bracketed.len - host.len - 1U);
-    if (suffix.len > 0U &&
-        (suffix.ptr[0] != ':' || !parse_port(femu_slice_from_bytes(suffix.ptr + 1U, suffix.len - 1U), &port))) {
+    host_from = 8U;
+    host_to = close;
+    if (close + 1U < a && (s[close + 1U] != ':' || !port_at(s, close + 2U, a, &port))) {
       *why = "push endpoint has an invalid port";
       return false;
     }
   } else {
-    size_t colon = authority.len;
-    while (colon > 0U && authority.ptr[colon - 1U] != ':') colon--;
-    if (colon > 0U) {
-      host = femu_slice_from_bytes(authority.ptr, colon - 1U);
-      if (has_byte(host, ':')) {
+    size_t colon = femu_ps_last_byte(s, 7U, a, ':');
+    if (colon != a) {
+      host_to = colon;
+      if (femu_ps_has_byte(s, 7U, colon, ':')) {
         *why = "IPv6 push endpoints must use brackets";
         return false;
       }
-      if (!parse_port(femu_slice_from_bytes(authority.ptr + colon, authority.len - colon), &port)) {
+      if (!port_at(s, colon + 1U, a, &port)) {
         *why = "push endpoint has an invalid port";
         return false;
       }
-    } else {
-      host = authority;
     }
   }
-  if (!slice_is(host, "127.0.0.1") && !slice_is(host, "localhost") && !slice_is(host, "::1")) {
+  if (!femu_ps_loopback_host(s, host_from, host_to)) {
     *why = "push endpoint must resolve to loopback";
     return false;
   }
-  out->host = host;
+  out->host = femu_slice_from_bytes(s + host_from, host_to - host_from);
   out->port = port;
-  out->authority = authority;
-  out->path = path;
+  out->authority = femu_slice_from_bytes(s + 7U, a - 7U);
+  out->path = a < n ? femu_slice_from_bytes(s + a, n - a) : femu_slice_from_bytes(k_root, 1U);
   return true;
 }
 
@@ -121,30 +117,20 @@ int64_t femu_ps_push_backoff_nanos(uint32_t consecutive_failures) {
 /* `json_escape_into` (push.rs:585): quote, backslash, \n, \r and \t by name; the other control characters (U+0000 to
  * U+001F and U+007F to U+009F, Rust's `char::is_control`) as \u00XX. */
 static void json_escape(femu_ps_buf_t *out, femu_slice_t value) {
+  static const char *const k_named[6] = {NULL, "\\\"", "\\\\", "\\n", "\\r", "\\t"};
   size_t i = 0U;
   while (i < value.len) {
     uint8_t c = value.ptr[i];
-    uint32_t control = 0x100U; /* none */
-    size_t width = 1U;
-    if (c == '"') {
-      femu_ps_buf_str(out, "\\\"");
-    } else if (c == '\\') {
-      femu_ps_buf_str(out, "\\\\");
-    } else if (c == '\n') {
-      femu_ps_buf_str(out, "\\n");
-    } else if (c == '\r') {
-      femu_ps_buf_str(out, "\\r");
-    } else if (c == '\t') {
-      femu_ps_buf_str(out, "\\t");
-    } else if (c < 0x20U || c == 0x7fU) {
-      control = c;
-    } else if (c == 0xc2U && i + 1U < value.len && value.ptr[i + 1U] >= 0x80U && value.ptr[i + 1U] <= 0x9fU) {
-      control = value.ptr[i + 1U];
-      width = 2U;
-    } else {
+    bool has_next = i + 1U < value.len;
+    uint32_t kind = femu_ps_push_escape(c, has_next, has_next ? value.ptr[i + 1U] : 0U);
+    uint32_t control = kind == 7U ? value.ptr[i + 1U] : c;
+    size_t width = kind == 7U ? 2U : 1U;
+    if (kind == 0U) {
       femu_ps_buf_bytes(out, &c, 1U);
+    } else if (kind <= 5U) {
+      femu_ps_buf_str(out, k_named[kind]);
     }
-    if (control != 0x100U) {
+    if (kind >= 6U) {
       char escaped[8];
       (void)snprintf(escaped, sizeof(escaped), "\\u%04x", (unsigned)control);
       femu_ps_buf_str(out, escaped);
@@ -153,37 +139,16 @@ static void json_escape(femu_ps_buf_t *out, femu_slice_t value) {
   }
 }
 
-/* Standard base64 with padding. */
-static void base64_padded(femu_ps_buf_t *out, femu_slice_t data) {
-  uint8_t quad[4];
-  size_t i = 0U;
-  for (; i + 3U <= data.len; i += 3U) {
-    uint32_t v = ((uint32_t)data.ptr[i] << 16U) | ((uint32_t)data.ptr[i + 1U] << 8U) | data.ptr[i + 2U];
-    for (int k = 0; k < 4; k++) quad[k] = femu_ps_base64_char((v >> (18U - 6U * (unsigned)k)) & 63U, false);
-    femu_ps_buf_bytes(out, quad, 4U);
-  }
-  size_t left = data.len - i;
-  if (left > 0U) {
-    uint32_t v = (uint32_t)data.ptr[i] << 16U;
-    if (left == 2U) v |= (uint32_t)data.ptr[i + 1U] << 8U;
-    quad[0] = femu_ps_base64_char((v >> 18U) & 63U, false);
-    quad[1] = femu_ps_base64_char((v >> 12U) & 63U, false);
-    quad[2] = left == 2U ? femu_ps_base64_char((v >> 6U) & 63U, false) : (uint8_t)'=';
-    quad[3] = '=';
-    femu_ps_buf_bytes(out, quad, 4U);
-  }
-}
-
 void femu_ps_push_body(femu_ps_buf_t *out, femu_slice_t subscription, const femu_ps_stored_t *stored,
                        uint32_t delivery_attempt, bool report_attempt) {
   femu_ps_buf_str(out, "{\"message\":{\"data\":\"");
-  base64_padded(out, stored->message.data);
+  femu_ps_base64_std(stored->message.data.ptr, stored->message.data.len, out);
   femu_ps_buf_str(out, "\",\"messageId\":\"");
   json_escape(out, stored->message_id);
   femu_ps_buf_str(out, "\",\"publishTime\":\"");
   char time[FEMU_RFC3339_MAX_BYTES];
   size_t time_len = 0U;
-  femu_i128_t instant = {stored->publish_nanos < 0 ? -1 : 0, (uint64_t)stored->publish_nanos};
+  femu_i128_t instant = {femu_ps_i64_high_word(stored->publish_nanos), (uint64_t)stored->publish_nanos};
   if (femu_format_rfc3339(instant, false, time, &time_len) == FEMU_CLOCK_OK) {
     femu_ps_buf_bytes(out, time, time_len);
   } else {
@@ -261,11 +226,45 @@ static size_t whitespace_at(_array const uint8_t *p, size_t n)
   return 0U;
 }
 
-/* Whether a whitespace character of width `w` ends exactly at `end` (its first byte is a lead byte). */
-static size_t whitespace_before(const uint8_t *p, size_t end) {
-  for (size_t w = 1U; w <= 3U && w <= end; w++) {
-    if (whitespace_at(p + end - w, w) == w) return w;
+/* FEMU_PS_WS_WIDTH of `p[at..n)`. */
+#define FEMU_PS_WS_WIDTH_AT(p, at, n) ((n - (at) >= 1 && (p[(at)] == 32 || (p[(at)] >= 9 && p[(at)] <= 13))) ? 1 : \
+  ((n - (at) >= 2 && p[(at)] == 194 && (p[1 + (at)] == 133 || p[1 + (at)] == 160)) ? 2 : \
+  ((n - (at) >= 3 && p[(at)] == 225 && p[1 + (at)] == 154 && p[2 + (at)] == 128) ? 3 : \
+  ((n - (at) >= 3 && p[(at)] == 226 && p[1 + (at)] == 128 && \
+    (p[2 + (at)] <= 138 || p[2 + (at)] == 168 || p[2 + (at)] == 169 || p[2 + (at)] == 175) && p[2 + (at)] >= 128) ? 3 : \
+  ((n - (at) >= 3 && p[(at)] == 226 && p[1 + (at)] == 129 && p[2 + (at)] == 159) ? 3 : \
+  ((n - (at) >= 3 && p[(at)] == 227 && p[1 + (at)] == 128 && p[2 + (at)] == 128) ? 3 : 0))))))
+
+/* whitespace_at over `p[at..n)`. */
+static size_t whitespace_from(_array const uint8_t *p, size_t at, size_t n)
+  _requires(at <= n && n <= p._length)
+  _ensures(return == FEMU_PS_WS_WIDTH_AT(p, at, n))
+{
+  size_t left = n - at;
+  if (left >= 1U && (p[at] == ' ' || (p[at] >= 0x09U && p[at] <= 0x0dU))) return 1U;
+  if (left >= 2U && p[at] == 0xc2U && (p[at + 1U] == 0x85U || p[at + 1U] == 0xa0U)) return 2U;
+  if (left >= 3U && p[at] == 0xe1U && p[at + 1U] == 0x9aU && p[at + 2U] == 0x80U) return 3U;
+  if (left >= 3U && p[at] == 0xe2U && p[at + 1U] == 0x80U &&
+      (p[at + 2U] <= 0x8aU || p[at + 2U] == 0xa8U || p[at + 2U] == 0xa9U || p[at + 2U] == 0xafU) &&
+      p[at + 2U] >= 0x80U) {
+    return 3U;
   }
+  if (left >= 3U && p[at] == 0xe2U && p[at + 1U] == 0x81U && p[at + 2U] == 0x9fU) return 3U;
+  if (left >= 3U && p[at] == 0xe3U && p[at + 1U] == 0x80U && p[at + 2U] == 0x80U) return 3U;
+  return 0U;
+}
+
+/* The width of the whitespace character that ends exactly at `end` and starts at or after `from` (the narrowest
+ * that does), or 0. */
+static size_t whitespace_before(_array const uint8_t *p, size_t from, size_t end)
+  _requires(from <= end && end <= p._length)
+  _ensures(return == ((end - from >= 1 && FEMU_PS_WS_WIDTH_AT(p, end - 1, end) == 1) ? 1 :
+                      ((end - from >= 2 && FEMU_PS_WS_WIDTH_AT(p, end - 2, end) == 2) ? 2 :
+                      ((end - from >= 3 && FEMU_PS_WS_WIDTH_AT(p, end - 3, end) == 3) ? 3 : 0))))
+{
+  if (end - from >= 1U && whitespace_from(p, end - 1U, end) == 1U) return 1U;
+  if (end - from >= 2U && whitespace_from(p, end - 2U, end) == 2U) return 2U;
+  if (end - from >= 3U && whitespace_from(p, end - 3U, end) == 3U) return 3U;
   return 0U;
 }
 
@@ -273,7 +272,7 @@ static size_t whitespace_before(const uint8_t *p, size_t end) {
 static femu_slice_t trim_unicode(femu_slice_t s) {
   size_t start = 0U, end = s.len;
   for (size_t w; start < end && (w = whitespace_at(s.ptr + start, end - start)) > 0U;) start += w;
-  for (size_t w; end > start && (w = whitespace_before(s.ptr + start, end - start)) > 0U;) end -= w;
+  for (size_t w; end > start && (w = whitespace_before(s.ptr, start, end)) > 0U;) end -= w;
   return femu_slice_from_bytes(s.ptr + start, end - start);
 }
 
@@ -318,17 +317,19 @@ static bool parse_framing(femu_slice_t headers, bool *has_length, uint64_t *leng
     size_t crlf = find(headers.ptr, headers.len, false, at);
     size_t end = crlf == SIZE_MAX ? headers.len : crlf;
     femu_slice_t line = femu_slice_from_bytes(headers.ptr + at, end - at);
+    size_t at_line = at;
     at = crlf == SIZE_MAX ? headers.len : crlf + 2U;
     if (first) {
       first = false;
       continue;
     }
     if (line.len == 0U) continue;
-    const uint8_t *colon = (const uint8_t *)memchr(line.ptr, ':', line.len);
-    if (colon == NULL) {
+    size_t colon_at = femu_ps_find_byte(headers.ptr, at_line, end, ':');
+    if (colon_at == end) {
       *why = "push endpoint returned a malformed HTTP header";
       return false;
     }
+    const uint8_t *colon = headers.ptr + colon_at;
     femu_slice_t name = trim_ows(femu_slice_from_bytes(line.ptr, (size_t)(colon - line.ptr)));
     femu_slice_t value = trim_ows(femu_slice_from_bytes(colon + 1U, line.len - (size_t)(colon - line.ptr) - 1U));
     if (name_is(name, "content-length")) {
@@ -337,7 +338,7 @@ static bool parse_framing(femu_slice_t headers, bool *has_length, uint64_t *leng
         *why = "push endpoint returned an invalid Content-Length";
         return false;
       }
-      if (*has_length && *length != parsed) {
+      if (femu_ps_length_header(*has_length, *length, parsed) == 1U) {
         *why = "push endpoint returned conflicting Content-Length headers";
         return false;
       }

@@ -156,9 +156,7 @@ void femu_ps_broker_reset(femu_ps_broker_t *broker) {
 /* --- Small helpers --- */
 
 static bool fail_oom(femu_ps_error_t *err) {
-  femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
-  if (err != NULL) err->out_of_memory = true;
-  return false;
+  return femu_ps_fail_oom(err);
 }
 
 static bool slice_eq(femu_slice_t a, femu_slice_t b) {
@@ -236,17 +234,7 @@ void femu_ps_stored_release(femu_ps_stored_t *stored) {
 }
 
 void femu_ps_message_id(uint64_t counter, char out[FEMU_PS_MESSAGE_ID_LEN + 1U]) {
-  /* 22250000000000000 + counter * 6180339887499 mod 10^13, by doubling so that no product leaves 64 bits. */
-  const uint64_t modulus = 10000000000000ULL;
-  uint64_t multiplier = 6180339887499ULL;
-  uint64_t addend = counter % modulus;
-  uint64_t product = 0U;
-  while (multiplier != 0U) {
-    if ((multiplier & 1U) != 0U) product = (product + addend) % modulus;
-    addend = (addend * 2U) % modulus;
-    multiplier >>= 1U;
-  }
-  snprintf(out, FEMU_PS_MESSAGE_ID_LEN + 1U, "%llu", (unsigned long long)(22250000000000000ULL + product));
+  snprintf(out, FEMU_PS_MESSAGE_ID_LEN + 1U, "%llu", (unsigned long long)(22250000000000000ULL + femu_ps_message_id_mix(counter)));
 }
 
 /* --- The broker-wide counters --- */

@@ -207,6 +207,44 @@ static inline bool femu_ps_blob_span(uint64_t used, uint64_t count, uint64_t wid
   return true;
 }
 
+/* One doubling step of femu_ps_message_id_mix keeps `(product + addend * multiplier) mod mm`. */
+_include_pulse(PsMessageId,
+  let step (p a m mm: nat) : Lemma (requires mm > 0)
+    (ensures (((if m % 2 = 1 then (p + a) % mm else p) + ((2 * a) % mm) * (m / 2)) % mm == (p + a * m) % mm)) =
+    let q = if m % 2 = 1 then (p + a) % mm else p in
+    FStar.Math.Lemmas.lemma_mod_mul_distr_l (2 * a) (m / 2) mm;
+    FStar.Math.Lemmas.lemma_mod_plus_distr_r q (((2 * a) % mm) * (m / 2)) mm;
+    FStar.Math.Lemmas.lemma_mod_plus_distr_r q ((2 * a) * (m / 2)) mm;
+    if m % 2 = 1 then FStar.Math.Lemmas.lemma_mod_plus_distr_l (p + a) ((2 * a) * (m / 2)) mm;
+    FStar.Math.Lemmas.lemma_div_mod m 2;
+    FStar.Math.Lemmas.paren_mul_right 2 a (m / 2);
+    FStar.Math.Lemmas.swap_mul a 2;
+    FStar.Math.Lemmas.paren_mul_right a 2 (m / 2);
+    FStar.Math.Lemmas.distributivity_add_right a (2 * (m / 2)) (m % 2)
+)
+
+/* The middle of a message ID (pubsub.rs `next_message_id`): `(counter mod 10^13) * 6180339887499 mod 10^13`,
+ * computed by doubling so that no product leaves 64 bits. */
+static inline uint64_t femu_ps_message_id_mix(uint64_t counter)
+  _ensures((_specint)return == ((_specint)counter % 10000000000000) * 6180339887499 % 10000000000000)
+{
+  uint64_t multiplier = 6180339887499ULL;
+  uint64_t addend = counter % 10000000000000ULL;
+  uint64_t product = 0U;
+  while (multiplier != 0U)
+    _invariant(addend < 10000000000000 && product < 10000000000000)
+    _invariant(((_specint)product + (_specint)addend * (_specint)multiplier) % 10000000000000 ==
+               ((_specint)counter % 10000000000000) * 6180339887499 % 10000000000000)
+    _decreases((_specint)multiplier)
+  {
+    _ghost_stmt(PsMessageId.step (UInt64.v $(product)) (UInt64.v $(addend)) (UInt64.v $(multiplier)) 10000000000000);
+    if (multiplier % 2U == 1U) product = (product + addend) % 10000000000000ULL;
+    addend = (addend * 2U) % 10000000000000ULL;
+    multiplier = multiplier / 2U;
+  }
+  return product;
+}
+
 /* A table's next capacity: `first` when empty, else twice `cap` (modulo 2^64, as the table code computed it), but
  * never above `limit`. */
 static inline uint64_t femu_ps_next_cap(uint64_t cap, uint64_t first, uint64_t limit)

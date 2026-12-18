@@ -3,6 +3,7 @@
 #include "femu_toml_scan.h"
 #include "femu_toml_lex.h"
 #include "femu_toml_value.h"
+#include "femu_toml_rules.h"
 #include "femu_key_index.h"
 #include "femu_json.h"
 #include <inttypes.h>
@@ -172,8 +173,9 @@ static bool toml_end_of_line(toml_t *t) {
   size_t tail = t->pos;
   if (!toml_skip_line_tail(t)) return false;
   if (toml_peek(t, 0U) == '\r') t->pos++;
-  if (t->pos < t->len && t->s[t->pos] != '\n') return report(t, span(t->pos, t->pos), span(tail, token_end(t, t->pos)), "unexpected key or value", EXPECT(LIT("\n"), LIT("#")));
-  if (t->pos < t->len) t->pos++;
+  uint32_t end = femu_toml_line_close(toml_peek(t, 0U));
+  if (end == 2U) return report(t, span(t->pos, t->pos), span(tail, token_end(t, t->pos)), "unexpected key or value", EXPECT(LIT("\n"), LIT("#")));
+  if (end == 1U) t->pos++;
   return true;
 }
 
@@ -207,15 +209,15 @@ static void toml_scan_string(toml_t *t) {
   if (multi) t->pos += 2U;
   while (t->pos < t->len) {
     uint8_t c = t->s[t->pos];
-    if (!multi && c == '\n') return;
-    if (multi && c == quote) {
+    uint32_t step = femu_toml_string_skip(multi, quote, c, toml_peek(t, 1U));
+    if (step == 0U) return;
+    if (step == 1U) {
       size_t run = femu_toml_quotes(t->s + t->pos, t->len - t->pos, quote);
       t->pos += run;
       if (run >= 3U) return;
     } else {
-      t->pos++;
-      if (c == quote) return;
-      if (quote == '"' && c == '\\' && (toml_peek(t, 0U) == '"' || toml_peek(t, 0U) == '\\')) t->pos++;
+      t->pos += step == 4U ? 2U : 1U;
+      if (step == 2U) return;
     }
   }
 }
@@ -511,7 +513,9 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const toml_key_t *ke
   toml_node_t *cur = root;
   for (size_t i = 0U; i < count; i++) {
     toml_node_t *next = node_child(t, cur, key->parts[i]);
-    if (next == NULL) {
+    uint32_t step = next == NULL ? 0U :
+        femu_toml_walk_step(true, (uint32_t)next->kind, next->value_kind == TOML_V_TABLE, in_inline, dotted, next->header_defined);
+    if (step == 0U) {
       next = node_new(t, key->parts[i], TOML_TABLE);
       if (next == NULL) {
         (void)toml_oom(t, key->at[i]);
@@ -521,19 +525,18 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const toml_key_t *ke
       if (t->has_private) next->end = token_end(t, next->at);
       next->dotted = dotted;
       node_append(t, cur, next);
-    } else if (next->kind == TOML_VALUE) {
-      if (in_inline && next->value_kind == TOML_V_TABLE) (void)toml_duplicate_key(t, key->at[i]);
-      else (void)toml_cannot_extend(t, next, key->at[i]);
+    } else if (step == 4U) {
+      (void)toml_cannot_extend(t, next, key->at[i]);
       return NULL;
-    } else if (next->kind == TOML_TABLE_ARRAY) {
-      next = next->last;
-    } else if (dotted && next->header_defined) {
+    } else if (step == 3U) {
       (void)toml_duplicate_key(t, key->at[i]);
       return NULL;
+    } else if (step == 2U) {
+      next = next->last;
     }
     cur = next;
   }
-  if (dotted && count > 0U && !cur->dotted) {
+  if (femu_toml_dotted_clash(dotted, count, cur->dotted)) {
     (void)toml_duplicate_key(t, key->at[count]);
     return NULL;
   }
@@ -558,11 +561,12 @@ static bool toml_inline_table(toml_t *t, toml_node_t *out, uint32_t depth) {
   for (;;) {
     size_t after_separator = t->pos;
     if (!toml_skip_blank(t)) return false;
-    if (toml_peek(t, 0U) == '}') {
+    uint32_t open = femu_toml_list_open(toml_peek(t, 0U), '}');
+    if (open == 1U) {
       t->pos++;
       return true;
     }
-    if (toml_peek(t, 0U) == -1) return report(t, span(after_separator, after_separator), NO_CONTEXT, "unclosed inline table", EXPECT(LIT("}")));
+    if (open == 0U) return report(t, span(after_separator, after_separator), NO_CONTEXT, "unclosed inline table", EXPECT(LIT("}")));
     toml_key_t key;
     if (!toml_key(t, &key)) return false;
     if (!toml_skip_blank(t)) return false;
@@ -579,10 +583,10 @@ static bool toml_inline_table(toml_t *t, toml_node_t *out, uint32_t depth) {
     if (!ok) return false;
     size_t after_value = t->pos;
     if (!toml_skip_blank(t)) return false;
-    int ch = toml_peek(t, 0U);
-    if (ch == -1) return report(t, span(after_value, after_value), NO_CONTEXT, "unclosed inline table", EXPECT(LIT("}")));
-    if (ch == ',') t->pos++;
-    else if (ch != '}') return toml_fail_at(t, t->pos, "expected , or }");
+    uint32_t after = femu_toml_list_after(toml_peek(t, 0U), '}');
+    if (after == 0U) return report(t, span(after_value, after_value), NO_CONTEXT, "unclosed inline table", EXPECT(LIT("}")));
+    if (after == 1U) t->pos++;
+    else if (after == 3U) return toml_fail_at(t, t->pos, "expected , or }");
   }
 }
 
@@ -590,8 +594,9 @@ static bool toml_array(toml_t *t, toml_node_t *out, uint32_t depth) {
   t->pos++;
   for (;;) {
     if (!toml_skip_blank(t)) return false;
-    if (t->pos >= t->len) return toml_fail_at(t, t->pos, "unterminated array");
-    if (t->s[t->pos] == ']') {
+    uint32_t open = femu_toml_list_open(toml_peek(t, 0U), ']');
+    if (open == 0U) return toml_fail_at(t, t->pos, "unterminated array");
+    if (open == 1U) {
       t->pos++;
       return true;
     }
@@ -602,12 +607,10 @@ static bool toml_array(toml_t *t, toml_node_t *out, uint32_t depth) {
     item->end = t->pos;
     node_append_item(out, item);
     if (!toml_skip_blank(t)) return false;
-    if (t->pos >= t->len) return toml_fail_at(t, t->pos, "unterminated array");
-    if (t->s[t->pos] == ',') {
-      t->pos++;
-    } else if (t->s[t->pos] != ']') {
-      return toml_fail_at(t, t->pos, "expected , or ]");
-    }
+    uint32_t after = femu_toml_list_after(toml_peek(t, 0U), ']');
+    if (after == 0U) return toml_fail_at(t, t->pos, "unterminated array");
+    if (after == 1U) t->pos++;
+    else if (after == 3U) return toml_fail_at(t, t->pos, "expected , or ]");
   }
 }
 
@@ -806,41 +809,46 @@ static bool toml_scan_container(toml_t *t, unsigned depth) {
     while (last && (t->s[last - 1U] == ' ' || t->s[last - 1U] == '\t')) last--;
     if (!toml_skip_blank(t)) return false;
     int ch = toml_peek(t, 0U);
-    if (ch < 0)
-      return report(t, span(last, last), opening, table ? "unclosed inline table" : "unclosed array", EXPECT(LIT(table ? "}" : "]")));
-    if (ch == close) {
-      t->pos++;
-      return true;
-    }
-    if (ch == ',') {
-      if (state != COMMA)
+    switch (femu_toml_container_step(table, (uint32_t)state, ch, close)) {
+      case 0U:
+        t->pos++;
+        return true;
+      case 1U:
+        return report(t, span(last, last), opening, table ? "unclosed inline table" : "unclosed array", EXPECT(LIT(table ? "}" : "]")));
+      case 2U:
         return report(t, span(t->pos, t->pos + !table), opening, table ? "extra comma in inline table" : "extra comma in array", &expected[state], 1U);
-      state = table ? KEY : VALUE;
-      t->pos++;
-    } else if (ch == '=') {
-      if (!table) return report(t, span(t->pos, t->pos + 1U), opening, "unexpected `=` in array", EXPECT(DESC("value"), LIT("]")));
-      if (state != KEY && state != ASSIGN)
+      case 3U:
+        state = table ? KEY : VALUE;
+        t->pos++;
+        break;
+      case 4U:
+        return report(t, span(t->pos, t->pos + 1U), opening, "unexpected `=` in array", EXPECT(DESC("value"), LIT("]")));
+      case 5U:
         return report(t, span(t->pos, t->pos), opening, "extra assignment between key-value pairs", &expected[state], 1U);
-      t->pos++;
-      state = VALUE;
-    } else if (ch == '}' || ch == ']') {
-      if (!table && state == COMMA)
+      case 6U:
+        t->pos++;
+        state = VALUE;
+        break;
+      case 7U:
         return report(t, span(t->pos, t->pos), opening, "missing comma between array elements", EXPECT(LIT(",")));
-      if (table && state != VALUE)
+      case 8U:
         return report(t, span(t->pos, t->pos), opening, "invalid inline table element", &expected[state], 1U);
-      return report(t, span(t->pos, t->pos), span(t->pos, t->pos + 1U), table ? "missing array opening" : "missing inline table opening", EXPECT(LIT(table ? "[" : "{")));
-    } else if (state == VALUE) {
-      if (!toml_scan_value(t, depth)) return false;
-      state = COMMA;
-    } else if (state == ASSIGN) {
-      return report(t, span(t->pos, t->pos), opening, "missing assignment between key-value pairs", EXPECT(LIT("=")));
-    } else if (table && (ch == '[' || ch == '{')) {
-      return report(t, span(t->pos, t->pos), opening, "missing key for inline table element", &expected[state], 1U);
-    } else if (state == KEY) {
-      (void)toml_scan_key(t);
-      state = ASSIGN;
-    } else {
-      return report(t, span(t->pos, t->pos), opening, table ? "missing comma between key-value pairs" : "missing comma between array elements", EXPECT(LIT(",")));
+      case 9U:
+        return report(t, span(t->pos, t->pos), span(t->pos, t->pos + 1U), table ? "missing array opening" : "missing inline table opening", EXPECT(LIT(table ? "[" : "{")));
+      case 10U:
+        if (!toml_scan_value(t, depth)) return false;
+        state = COMMA;
+        break;
+      case 11U:
+        return report(t, span(t->pos, t->pos), opening, "missing assignment between key-value pairs", EXPECT(LIT("=")));
+      case 12U:
+        return report(t, span(t->pos, t->pos), opening, "missing key for inline table element", &expected[state], 1U);
+      case 13U:
+        (void)toml_scan_key(t);
+        state = ASSIGN;
+        break;
+      default:
+        return report(t, span(t->pos, t->pos), opening, table ? "missing comma between key-value pairs" : "missing comma between array elements", EXPECT(LIT(",")));
     }
   }
 }
@@ -1137,8 +1145,8 @@ static void toml_float_display(double number, char out[352]) {
   if (point <= 0) {
     *out++ = '0';
     *out++ = '.';
-    for (int i = point; i < 0; i++) *out++ = '0';
   }
+  for (uint32_t i = femu_toml_zero_run(point, true); i > 0U; i--) *out++ = '0';
   for (; digits < e; digits++) {
     if (*digits == '.') continue;
     if (point == 0) *out++ = '.';
@@ -1146,7 +1154,7 @@ static void toml_float_display(double number, char out[352]) {
     point--;
   }
   if (point >= 0) {
-    while (point-- > 0) *out++ = '0';
+    for (uint32_t i = femu_toml_zero_run(point, false); i > 0U; i--) *out++ = '0';
     *out++ = '.';
     *out++ = '0';
   }
@@ -1160,16 +1168,16 @@ static bool toml_private_value(toml_t *t, toml_node_t *table, const toml_node_t 
   toml_t source = *t;
   source.pos = field->end;
   size_t at = field->at;
-  unsigned kind = field->kind == TOML_TABLE_ARRAY ? TOML_V_ARRAY :
-                  field->kind == TOML_TABLE ? TOML_V_TABLE : field->value_kind;
+  unsigned kind = femu_toml_field_kind((uint32_t)field->kind, (uint32_t)field->value_kind);
   const char *expected = "expected string containing a datetime";
-  if (kind == TOML_V_STRING) {
+  uint32_t shown = femu_toml_private_class(kind);
+  if (shown == 0U) {
     femu_slice_t decoded = field->as.string;
     femu_toml_diag_t diagnostic = {0};
     toml_t date = {.s = decoded.ptr, .len = decoded.len, .diag = &diagnostic};
     if (!toml_datetime(&date, 0U, decoded.len, &table->as.datetime))
       toml_defer_conversion(&source, &error, at, "%s", diagnostic.description);
-  } else if (kind == TOML_V_INTEGER || kind == TOML_V_BOOLEAN || kind == TOML_V_FLOAT) {
+  } else if (shown == 1U) {
     const char *type = k_toml_value_kind_names[kind];
     char decimal[352];
     const char *value = decimal;
@@ -1183,8 +1191,9 @@ static bool toml_private_value(toml_t *t, toml_node_t *table, const toml_node_t 
     else {
       type = "floating point";
       double number = field->as.floating.number;
-      if (isnan(number)) value = "NaN";
-      else if (isinf(number)) value = number < 0 ? "-inf" : "inf";
+      static const char *const words[3] = {"NaN", "-inf", "inf"};
+      uint32_t word = femu_toml_float_word(isnan(number), isinf(number), number < 0);
+      if (word < 3U) value = words[word];
       else toml_float_display(number, decimal);
     }
     toml_defer_conversion(&source, &error, at, "invalid type: %s `%s`%s, %s", type, value, suffix, expected);
@@ -1203,7 +1212,7 @@ static bool toml_private_value(toml_t *t, toml_node_t *table, const toml_node_t 
  * conversion failure in sorted table order or declaration order for arrays. */
 static bool toml_resolve(toml_t *t, toml_node_t *table) {
   bool array = table->value_kind == TOML_V_ARRAY;
-  if (!array && table->value_kind != TOML_V_TABLE) return true;
+  if (!femu_toml_resolves((uint32_t)table->value_kind)) return true;
   toml_node_t *first = table->first;
   if (!array && first && t->has_private) {
     for (toml_node_t *n = first->next; n; n = n->next)
@@ -1214,7 +1223,7 @@ static bool toml_resolve(toml_t *t, toml_node_t *table) {
   const toml_node_t *failed = NULL;
   for (toml_node_t *n = first; n; n = n->next) {
     if (!toml_resolve(t, n)) return false;
-    if (n->conversion_error && (!failed || (!array && femu_slice_cmp(n->key, failed->key) < 0)))
+    if (n->conversion_error && femu_toml_failure_wins(failed != NULL, array, failed != NULL && !array && femu_slice_cmp(n->key, failed->key) < 0))
       failed = n;
   }
   if (failed) table->conversion_error = failed->conversion_error;
@@ -1228,8 +1237,9 @@ static bool toml_append_table(toml_t *t, toml_node_t *root, const toml_key_t *ke
   if (parent == NULL) return false;
   size_t last = key->count - 1U;
   toml_node_t *array = node_child(t, parent, key->parts[last]);
-  if (array != NULL && array->kind != TOML_TABLE_ARRAY) return toml_duplicate_key(t, key->at[last]);
-  if (array == NULL) {
+  uint32_t step = femu_toml_append_step(array != NULL, array != NULL ? (uint32_t)array->kind : 0U);
+  if (step == 2U) return toml_duplicate_key(t, key->at[last]);
+  if (step == 0U) {
     array = node_new(t, key->parts[last], TOML_TABLE_ARRAY);
     if (array == NULL) return toml_oom(t, key->at[0]);
     array->at = key->header_at;
@@ -1246,11 +1256,12 @@ static bool toml_define_table(toml_t *t, toml_node_t *root, const toml_key_t *ke
   if (parent == NULL) return false;
   size_t last = key->count - 1U;
   toml_node_t *table = node_child(t, parent, key->parts[last]);
-  if (table == NULL) {
+  uint32_t step = table == NULL ? 0U : femu_toml_define_step(true, (uint32_t)table->kind, table->header_defined, table->dotted);
+  if (step == 0U) {
     table = node_new(t, key->parts[last], TOML_TABLE);
     if (table == NULL) return toml_oom(t, key->at[0]);
     node_append(t, parent, table);
-  } else if (table->kind != TOML_TABLE || table->header_defined || table->dotted) {
+  } else if (step == 2U) {
     return toml_duplicate_key(t, key->at[last]);
   }
   table->at = key->header_at;
@@ -1267,7 +1278,7 @@ static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current, tom
   t->pos += array ? 2U : 1U;
   if (!toml_key(t, pending)) return false;
   if (array) {
-    if (toml_peek(t, 0U) != ']' || toml_peek(t, 1U) != ']') return toml_fail_at(t, t->pos, "expected ]]");
+    if (!femu_toml_header_close(true, toml_peek(t, 0U), toml_peek(t, 1U))) return toml_fail_at(t, t->pos, "expected ]]");
     t->pos += 2U;
     pending->header_end = t->pos;
     if (!toml_end_of_line(t)) return false;
@@ -1276,7 +1287,7 @@ static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current, tom
     (*current)->header_defined = true;
     return true;
   }
-  if (toml_peek(t, 0U) != ']') return toml_fail_at(t, t->pos, "expected ]");
+  if (!femu_toml_header_close(false, toml_peek(t, 0U), -1)) return toml_fail_at(t, t->pos, "expected ]");
   t->pos++;
   if (!toml_define_table(t, root, pending, current)) return false;
   pending->count = 0U;

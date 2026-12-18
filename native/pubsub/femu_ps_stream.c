@@ -4,6 +4,8 @@
 #include <string.h>
 
 #include "femu_arena.h"
+#include "femu_ps_flow_rules.h"
+#include "femu_snapshot_bytes.h"
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_pb_wire.h"
 #include "generated/femu_ps_pb_schema.h"
@@ -13,6 +15,11 @@ typedef struct {
   char bytes[FEMU_PS_ACK_ID_LEN];
   size_t len;
 } outstanding_id_t;
+
+/* femu_ps_stream_list_cap refuses more than 2^58 ids, so the list's size in bytes stays below 2^64. */
+_Static_assert(sizeof(outstanding_id_t) <= 64U, "an outstanding id fits 64 bytes");
+/* femu_ps_stream_size_bound saturates in 64 bits, which is size_t's width. */
+_Static_assert(SIZE_MAX == UINT64_MAX, "size_t has 64 bits");
 
 struct femu_ps_stream {
   femu_ps_service_t *svc;
@@ -71,7 +78,7 @@ static bool open_stream(femu_ps_stream_t *stream, const femu_ps_pb_msg_t *reques
   if (open.refuse_without_deadline) {
     return fail_text(reply, FEMU_PS_GRPC_INTERNAL, FEMU_PS_PB_STREAM_NO_DEADLINE_MESSAGE);
   }
-  stream->subscription = (uint8_t *)malloc(open.subscription.len > 0U ? open.subscription.len : 1U);
+  stream->subscription = (uint8_t *)malloc((size_t)femu_ps_alloc_size(open.subscription.len));
   if (stream->subscription == NULL) return fail_text(reply, FEMU_PS_GRPC_RESOURCE_EXHAUSTED, "out of memory");
   if (open.subscription.len > 0U) memcpy(stream->subscription, open.subscription.ptr, open.subscription.len);
   stream->subscription_len = open.subscription.len;
@@ -93,7 +100,7 @@ static bool apply_request(femu_ps_stream_t *stream, femu_arena_t *arena, const f
   if (!femu_ps_pb_streaming_pull_frame_read(arena, request, stream->svc->strict, &frame, &err)) {
     return fail_core(reply, &err);
   }
-  if (frame.lease_seconds > 0U) stream->lease_seconds = frame.lease_seconds;
+  stream->lease_seconds = femu_ps_stream_lease_next(stream->lease_seconds, frame.lease_seconds);
   (void)femu_ps_service_apply_stream_frame(stream->svc, femu_ps_stream_subscription(stream), frame.ack_ids, frame.ack_id_count,
                                            frame.modify_ack_ids, frame.modify_seconds, frame.modify_count, at, &err);
   femu_ps_error_reset(&err);
@@ -106,7 +113,7 @@ bool femu_ps_stream_receive(femu_ps_stream_t *stream, femu_slice_t request, femu
   bool first = !stream->opened;
   /* tonic's decoder fails the read. The opener's failure is the call's status (`inbound.message().await?`); a later
    * one ends the response stream (`Err(_) => break`), which closes OK. */
-  if (request.len > FEMU_PS_GRPC_MAX_MESSAGE_BYTES) {
+  if (!femu_ps_grpc_within(request.len, FEMU_PS_GRPC_MAX_MESSAGE_BYTES)) {
     if (first) femu_ps_grpc_too_large(reply, "decoded", request.len, FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
     return false;
   }
@@ -118,7 +125,7 @@ bool femu_ps_stream_receive(femu_ps_stream_t *stream, femu_slice_t request, femu
   bool ok;
   if (decoded == NULL) {
     if (first) {
-      reply->status = perr.status == FEMU_PS_PB_ERR_DECODE ? FEMU_PS_GRPC_INTERNAL : FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
+      reply->status = femu_ps_stream_decode_status(perr.status == FEMU_PS_PB_ERR_DECODE);
       femu_ps_pb_error_format(&perr, &reply->message);
     }
     ok = false;
@@ -135,15 +142,15 @@ bool femu_ps_stream_half_close(femu_ps_stream_t *stream, femu_ps_grpc_reply_t *r
     return fail_text(reply, FEMU_PS_GRPC_INVALID_ARGUMENT, "streaming pull opened with no request");
   }
   /* A strict client that closes its side before anything arrived still gets its delivery. */
-  return stream->svc->strict && !stream->delivered;
+  return femu_ps_stream_half_close_delivers(stream->svc->strict, stream->delivered);
 }
 
 size_t femu_ps_stream_size_bound(femu_ps_stored_t *const *messages, size_t count) {
-  size_t total = 32U;
-#define SAT_ADD(a, b) ((a) > SIZE_MAX - (b) ? SIZE_MAX : (a) + (b))
+  uint64_t total = 32U;
+#define SAT_ADD(a, b) scope_bytes_add((a), (b))
   for (size_t i = 0U; i < count; i++) {
     const femu_ps_stored_t *stored = messages[i];
-    size_t attributes = 0U;
+    uint64_t attributes = 0U;
     for (size_t k = 0U; k < stored->message.attr_count; k++) {
       attributes = SAT_ADD(attributes, stored->message.attrs[k].key.len);
       attributes = SAT_ADD(attributes, stored->message.attrs[k].value.len);
@@ -156,7 +163,7 @@ size_t femu_ps_stream_size_bound(femu_ps_stored_t *const *messages, size_t count
     total = SAT_ADD(total, 512U);
   }
 #undef SAT_ADD
-  return total;
+  return (size_t)total;
 }
 
 /* `OutputBudget::try_reserve`: a batch is admitted when nothing is queued (so one larger than the budget still goes
@@ -164,15 +171,14 @@ size_t femu_ps_stream_size_bound(femu_ps_stored_t *const *messages, size_t count
 static bool admit_within_budget(void *ctx, femu_ps_stored_t *const *candidates, size_t count) {
   size_t queued = *(const size_t *)ctx;
   size_t bound = femu_ps_stream_size_bound(candidates, count);
-  if (queued == 0U) return true;
-  return bound <= FEMU_PS_STREAM_OUTPUT_BUDGET && queued <= FEMU_PS_STREAM_OUTPUT_BUDGET - bound;
+  return femu_ps_stream_budget_admits(queued, bound, FEMU_PS_STREAM_OUTPUT_BUDGET);
 }
 
 /* `stream_pull_max` (subscriber.rs:194): 100 without credit; otherwise the credit left after the ids whose lease is
  * still outstanding, at most 100. */
 static bool pull_max(femu_ps_stream_t *stream, femu_ps_reading_t at, size_t *max, femu_ps_grpc_reply_t *reply) {
   if (!stream->has_message_limit) {
-    *max = FEMU_PS_STREAM_BATCH_MAX;
+    *max = (size_t)femu_ps_stream_pull_max(false, 0U, 0U, FEMU_PS_STREAM_BATCH_MAX);
     return true;
   }
   size_t count = stream->outstanding_count;
@@ -194,16 +200,15 @@ static bool pull_max(femu_ps_stream_t *stream, femu_ps_reading_t at, size_t *max
   }
   stream->outstanding_count = count;
   free(ids);
-  uint64_t left = stream->message_limit > count ? stream->message_limit - count : 0U;
-  *max = left < FEMU_PS_STREAM_BATCH_MAX ? (size_t)left : FEMU_PS_STREAM_BATCH_MAX;
+  *max = (size_t)femu_ps_stream_pull_max(true, stream->message_limit, count, FEMU_PS_STREAM_BATCH_MAX);
   return true;
 }
 
 static bool remember_outstanding(femu_ps_stream_t *stream, const femu_ps_pull_result_t *result) {
   size_t need = stream->outstanding_count + result->received_count;
   if (need > stream->outstanding_cap) {
-    size_t cap = stream->outstanding_cap == 0U ? 16U : stream->outstanding_cap;
-    while (cap < need) cap *= 2U;
+    uint64_t cap = femu_ps_stream_list_cap(stream->outstanding_cap, need);
+    if (cap == 0U) return false;
     outstanding_id_t *grown = (outstanding_id_t *)realloc(stream->outstanding, cap * sizeof(outstanding_id_t));
     if (grown == NULL) return false;
     stream->outstanding = grown;
@@ -244,7 +249,7 @@ static bool encode_delivery(const femu_ps_stream_t *stream, const femu_ps_pull_r
   } else {
     femu_ps_pb_normalize(response);
     uint64_t size = femu_ps_pb_encoded_len(response);
-    if (size > FEMU_PS_GRPC_MAX_MESSAGE_BYTES) {
+    if (!femu_ps_grpc_within(size, FEMU_PS_GRPC_MAX_MESSAGE_BYTES)) {
       femu_ps_grpc_too_large(reply, "encoded", size, FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
       ok = false;
     } else if (!femu_ps_pb_encode(response, &reply->response) || reply->response.failed) {
@@ -266,7 +271,7 @@ bool femu_ps_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_rea
   memset(&request, 0, sizeof(request));
   request.max = max;
   request.has_ack_deadline = stream->lease_seconds > 0U;
-  request.ack_deadline_nanos = (int64_t)stream->lease_seconds * 1000000000LL;
+  request.ack_deadline_nanos = femu_ps_lease_nanos(stream->lease_seconds);
   request.admit = admit_within_budget;
   request.admit_ctx = &queued;
   femu_ps_pull_result_t result;
@@ -275,16 +280,15 @@ bool femu_ps_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_rea
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   bool ok = femu_ps_service_pull_admitted(stream->svc, femu_ps_stream_subscription(stream), &request, at, &result, &report, &err);
-  if (!ok) {
+  uint32_t after = femu_ps_stream_after_pull(ok, result.received_count, stream->has_message_limit);
+  if (after == 0U) {
     fail_core(reply, &err);
-  } else if (result.received_count > 0U) {
+  } else if (after == 2U && !remember_outstanding(stream, &result)) {
     /* The credit counts what was leased, whether or not the response could be sent. */
-    if (stream->has_message_limit && !remember_outstanding(stream, &result)) {
-      ok = fail_text(reply, FEMU_PS_GRPC_RESOURCE_EXHAUSTED, "out of memory");
-    } else {
-      ok = encode_delivery(stream, &result, report, reply);
-      if (ok) stream->delivered = true;
-    }
+    ok = fail_text(reply, FEMU_PS_GRPC_RESOURCE_EXHAUSTED, "out of memory");
+  } else if (after != 1U) {
+    ok = encode_delivery(stream, &result, report, reply);
+    if (ok) stream->delivered = true;
   }
   femu_ps_pull_result_free(&result);
   if (!ok) {

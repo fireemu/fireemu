@@ -32,10 +32,32 @@ bool femu_ps_snapshot_budget_fits(uint64_t retained, uint64_t extra)
   return extra <= 67108864ULL - retained;
 }
 
+/* `a + b`, or 2^64 - 1 when that passes it. */
+static uint64_t sat_add(uint64_t a, uint64_t b)
+  _ensures(return == ((_specint)a + b > 18446744073709551615ULL ? 18446744073709551615ULL : (_specint)a + b))
+{
+  if (a > 18446744073709551615ULL - b) return 18446744073709551615ULL;
+  return a + b;
+}
+
+/* `a - b`, or 0 when `b` is larger. */
+static uint64_t sat_sub(uint64_t a, uint64_t b)
+  _ensures(return == (a > b ? (_specint)a - b : 0))
+{
+  if (a > b) return a - b;
+  return 0U;
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>
 #include <string.h>
+
+#include "femu_key_index.h"
+#include "femu_ps_core_rules.h"
+#include "femu_ps_delivery_rules.h"
+#include "femu_ps_pb_delivery_rules.h"
+#include "femu_ps_registry_rules.h"
 
 /* The sizes of the reference's Rust types on a 64-bit target (std::mem::size_of, measured on its crate). */
 #define RUST_STORED_MESSAGE 112ULL
@@ -43,22 +65,16 @@ bool femu_ps_snapshot_budget_fits(uint64_t retained, uint64_t extra)
 #define RUST_USIZE 8ULL
 
 static bool fail_oom(femu_ps_error_t *err) {
-  femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
-  if (err != NULL) err->out_of_memory = true;
-  return false;
+  return femu_ps_fail_oom(err);
 }
 
 static bool fail_budget(femu_ps_error_t *err) {
   return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "snapshots retain at most 67108864 bytes");
 }
 
-static bool slice_eq(femu_slice_t a, femu_slice_t b) {
-  return a.len == b.len && (a.len == 0U || memcmp(a.ptr, b.ptr, a.len) == 0);
-}
+static bool slice_eq(femu_slice_t a, femu_slice_t b) { return femu_ps_bytes_equal(a.ptr, a.len, b.ptr, b.len); }
 
-static uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
 
-static uint64_t sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0U; }
 
 /* --- Byte accounting --- */
 
@@ -92,17 +108,10 @@ uint64_t femu_ps_snapshot_non_label_bytes(const femu_ps_snapshot_t *view, const 
 
 /* --- The id table --- */
 
-static uint64_t id_hash(femu_slice_t id) {
-  uint64_t hash = 14695981039346656037ULL;
-  for (size_t i = 0U; i < id.len; i++) {
-    hash ^= id.ptr[i];
-    hash *= 1099511628211ULL;
-  }
-  return hash;
-}
+static uint64_t id_hash(femu_slice_t id) { return femu_key_index_hash(14695981039346656037ULL, id.ptr, id.len); }
 
 static size_t id_home(const femu_ps_id_table_t *table, femu_slice_t id) {
-  return (size_t)(id_hash(id) & (uint64_t)(table->cap - 1U));
+  return (size_t)femu_ps_home_slot(id_hash(id), (uint64_t)(table->cap - 1U));
 }
 
 void femu_ps_id_table_init(femu_ps_id_table_t *table, bool owns) {
@@ -121,13 +130,12 @@ void femu_ps_id_table_free(femu_ps_id_table_t *table) {
 }
 
 bool femu_ps_id_table_reserve(femu_ps_id_table_t *table, size_t extra) {
-  if (extra > SIZE_MAX / 4U - table->count) return false;
-  size_t wanted = table->count + extra;
   /* At most half full, so every probe run ends at an empty slot. */
-  if (wanted * 2U <= table->cap) return true;
-  size_t cap = table->cap < 16U ? 16U : table->cap;
-  while (cap < wanted * 2U) cap *= 2U;
-  if (cap > SIZE_MAX / sizeof(femu_ps_id_slot_t)) return false;
+  uint64_t target = 0U;
+  uint32_t room = femu_ps_id_table_room((uint64_t)table->count, (uint64_t)table->cap, (uint64_t)extra,
+                                        (uint64_t)sizeof(femu_ps_id_slot_t), &target);
+  if (room != 2U) return room == 1U;
+  size_t cap = (size_t)target;
   femu_ps_id_slot_t *slots = femu_ps_alloc(cap * sizeof(femu_ps_id_slot_t));
   if (slots == NULL) return false;
   memset(slots, 0, cap * sizeof(femu_ps_id_slot_t));
@@ -135,7 +143,7 @@ bool femu_ps_id_table_reserve(femu_ps_id_table_t *table, size_t extra) {
   for (size_t i = 0U; i < table->cap; i++) {
     if (table->slots[i].owner == NULL) continue;
     size_t at = id_home(&grown, table->slots[i].owner->message_id);
-    while (slots[at].owner != NULL) at = (at + 1U) & (cap - 1U);
+    while (slots[at].owner != NULL) at = (size_t)femu_ps_next_slot(at, cap);
     slots[at] = table->slots[i];
   }
   free(table->slots);
@@ -145,7 +153,7 @@ bool femu_ps_id_table_reserve(femu_ps_id_table_t *table, size_t extra) {
 
 femu_ps_id_slot_t *femu_ps_id_table_find(const femu_ps_id_table_t *table, femu_slice_t id) {
   if (table->count == 0U) return NULL;
-  for (size_t at = id_home(table, id);; at = (at + 1U) & (table->cap - 1U)) {
+  for (size_t at = id_home(table, id);; at = (size_t)femu_ps_next_slot(at, table->cap)) {
     femu_ps_id_slot_t *slot = &table->slots[at];
     if (slot->owner == NULL) return NULL;
     if (slice_eq(slot->owner->message_id, id)) return slot;
@@ -156,7 +164,7 @@ femu_ps_id_slot_t *femu_ps_id_table_insert(femu_ps_id_table_t *table, femu_ps_st
   femu_ps_id_slot_t *found = femu_ps_id_table_find(table, owner->message_id);
   if (found != NULL) return found;
   size_t at = id_home(table, owner->message_id);
-  while (table->slots[at].owner != NULL) at = (at + 1U) & (table->cap - 1U);
+  while (table->slots[at].owner != NULL) at = (size_t)femu_ps_next_slot(at, table->cap);
   table->slots[at].owner = table->owns ? femu_ps_stored_retain(owner) : owner;
   table->slots[at].value = 0U;
   table->count++;
@@ -164,15 +172,14 @@ femu_ps_id_slot_t *femu_ps_id_table_insert(femu_ps_id_table_t *table, femu_ps_st
 }
 
 void femu_ps_id_table_remove(femu_ps_id_table_t *table, femu_ps_id_slot_t *slot) {
-  size_t mask = table->cap - 1U;
   size_t hole = (size_t)(slot - table->slots);
   if (table->owns) femu_ps_stored_release(table->slots[hole].owner);
   table->count--;
   /* Moves the entries of the probe run back so that every one stays reachable. */
-  for (size_t next = (hole + 1U) & mask; table->slots[next].owner != NULL; next = (next + 1U) & mask) {
+  for (size_t next = (size_t)femu_ps_next_slot(hole, table->cap); table->slots[next].owner != NULL;
+       next = (size_t)femu_ps_next_slot(next, table->cap)) {
     size_t home = id_home(table, table->slots[next].owner->message_id);
-    bool stays = hole <= next ? (home > hole && home <= next) : (home > hole || home <= next);
-    if (!stays) {
+    if (!femu_ps_probe_stays(hole, next, home)) {
       table->slots[hole] = table->slots[next];
       hole = next;
     }
@@ -198,11 +205,12 @@ void femu_ps_snap_capture_free(femu_ps_snap_capture_t *capture) {
 }
 
 bool femu_ps_snap_capture_reserve(femu_ps_snap_capture_t *capture, size_t extra) {
-  if (extra > SIZE_MAX / (2U * sizeof(femu_ps_stored_t *)) - capture->count) return false;
-  size_t wanted = capture->count + extra;
-  if (wanted > capture->cap) {
-    size_t cap = capture->cap < 8U ? 8U : capture->cap * 2U;
-    if (cap < wanted) cap = wanted;
+  uint64_t target = 0U;
+  uint32_t room = femu_ps_capture_room((uint64_t)capture->count, (uint64_t)capture->cap, (uint64_t)extra,
+                                       (uint64_t)(SIZE_MAX / (2U * sizeof(femu_ps_stored_t *))), &target);
+  if (room == 0U) return false;
+  if (room == 2U) {
+    size_t cap = (size_t)target;
     femu_ps_stored_t **grown = femu_ps_realloc(capture->messages, cap * sizeof(*grown));
     if (grown == NULL) return false;
     capture->messages = grown;
@@ -285,9 +293,7 @@ bool femu_ps_snap_store_publish_total(const femu_ps_snap_store_t *store, size_t 
       shared = sat_add(shared, femu_ps_snapshot_shared_message_bytes(published[i]));
     }
   }
-  uint64_t references = snapshots == 0U ? 0U
-                        : per_snapshot > UINT64_MAX / snapshots ? UINT64_MAX
-                                                                : per_snapshot * snapshots;
+  uint64_t references = femu_ps_sat_mul(per_snapshot, (uint64_t)snapshots);
   uint64_t extra = sat_add(references, shared);
   if (!femu_ps_snapshot_budget_fits(store->retained_bytes, extra)) return fail_budget(err);
   *total = store->retained_bytes + extra;
@@ -348,7 +354,8 @@ bool femu_ps_seek_to_snapshot(femu_ps_registry_t *reg, femu_slice_t subscription
   femu_ps_sub_ref_t ref;
   if (!parsed_sub(reg, subscription, &ref, err)) return false;
   femu_ps_topic_t topic;
-  bool same = slice_eq(ref.config->topic, view.topic) && femu_ps_registry_topic_exists(reg, ref.config->topic) &&
+  bool same = femu_ps_bytes_equal(ref.config->topic.ptr, ref.config->topic.len, view.topic.ptr, view.topic.len) &&
+              femu_ps_registry_topic_exists(reg, ref.config->topic) &&
               femu_ps_registry_get_topic(reg, ref.config->topic, &topic, NULL) &&
               topic.incarnation == view.topic_incarnation;
   if (!same) {

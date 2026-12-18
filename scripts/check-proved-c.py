@@ -25,6 +25,25 @@ LEGACY = "verification/unproved-c-legacy.txt"
 # before that was checked. Like the legacy list it only shrinks.
 BRANCHING = "verification/unproved-c-branching.txt"
 WEAK = "verification/weak-contracts.txt"
+UNCATEGORIZED = "verification/unproved-c-uncategorized.txt"
+# An excuse names why PAL cannot hold the function. The first four are checked against the function's own code.
+CATEGORY = re.compile(r"\s*(syscall|alloc|fnptr|variadic|test-hook|pal-bug|debt)\s*:")
+ALLOC_CALL = re.compile(r"\b(?:malloc|calloc|realloc|reallocf|free|aligned_alloc|posix_memalign|strdup|strndup|"
+                        r"\w*_(?:alloc|calloc|realloc|free|release|destroy|reserve|grow|new|drop|dup|clone|own)\w*)\s*\(")
+SYSCALL_CALL = re.compile(
+    r"\b(?:pthread_\w+|clock_\w+|getrandom|getentropy|arc4random\w*|f?open|openat|f?read|pread|f?write|pwrite|f?close|"
+    r"socket|bind|listen|accept4?|connect|send\w*|recv\w*|poll|epoll_\w+|kqueue|kevent|select|fcntl|ioctl|f?stat|lstat|"
+    r"unlink|rename|mkdir|rmdir|opendir|readdir|closedir|getenv|setenv|unsetenv|time|gettimeofday|nanosleep|usleep|sleep|"
+    r"fork|exec\w*|posix_spawn\w*|waitpid|wait|kill|signal|sigaction|sigprocmask|pipe2?|dup2?|mmap|munmap|getpid|getppid|"
+    r"fflush|fputs|fputc|fprintf|printf|puts|putchar|perror|dlopen|dlsym|realpath|getcwd|chdir|isatty|getaddrinfo|"
+    r"freeaddrinfo|getnameinfo|inet_\w+|setsockopt|getsockopt|getsockname|getpeername|shutdown|fsync|ftruncate|lseek|"
+    r"access|chmod|readlink|symlink|truncate|fdopen|fileno|tmpfile|mkstemp|mkdtemp|getuid|geteuid|gethostname|uname|"
+    r"sysconf|sched_yield|setvbuf|fgets|getline|fseek|ftell|rewind|remove|system|popen|pclose|atexit|exit|_exit|abort|"
+    r"raise|alarm|setitimer|getrlimit|setrlimit|sysctl\w*|mach_\w+|os_unfair_\w+|dispatch_\w+|atomic_\w+)\s*\(")
+VARIADIC = re.compile(r"\bva_(?:start|arg|end|copy|list)\b|\b(?:v?s?n?printf|v?f?printf)\s*\(")
+# A name or path that marks test-only code. native/*/*_diff.c are the drivers of `femu_cli diff-pubsub`, which only the
+# differential oracle (tools/diff-oracle) calls.
+TEST_HOOK = re.compile(r"test|debug|hook|count|stat|peak|fault|inject|trace|probe|fixture|_diff\.c$", re.I)
 TRIVIAL = re.compile(r"\s*\(?\s*(?:true|1)\s*\)?\s*|\s*\(?\s*(\w+)\s*==\s*\1\s*\)?\s*")
 TYPE_BOUND = re.compile(r"\s*\(?\s*return\s*(?:<=|<|>=)\s*\(?\s*(?:[A-Z0-9_]*MAX|[0-9]+[UL]*)\s*\)?\s*\)?\s*")
 COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
@@ -326,6 +345,61 @@ def listed(title, rows):
     return bool(rows)
 
 
+def miscategorized(exceptions):
+    """Excused functions whose category the code does not bear out: `alloc:` that allocates or frees nothing,
+    `syscall:` that calls no system interface, `fnptr:` neither taking a function pointer nor passed as one,
+    `variadic:` with no variadic call, `test-hook:` with no test or debug name. A body without a branch passes (it
+    decides nothing). A call to another excused function of the
+    same category counts (a wrapper). `pal-bug:` and `debt:` are not checked here. Also returns the uncategorized."""
+    texts, bodies = {}, {}
+    for path in {path for path, _ in exceptions}:
+        texts[path] = re.sub(COMMENTS, " ", (ROOT / path).read_text(errors="replace"), flags=re.S)
+        spans = {}
+        functions((ROOT / path).read_text(errors="replace"), path, spans)
+        bodies[path] = spans
+    category, uncategorized = {}, set()
+    for key, reason in exceptions.items():
+        match = CATEGORY.match(reason)
+        if match:
+            category[key] = match[1]
+        else:
+            uncategorized.add(key)
+    by_category = {}
+    for (path, name), kind in category.items():
+        by_category.setdefault(kind, set()).add(name)
+
+    def evident(path, name, kind):
+        text, views = texts[path], bodies[path].get(name, [])
+        if not any(BRANCH.search(body) for body in views):
+            return True  # no branch: it decides nothing, whatever it is called
+        if kind == "test-hook":
+            return bool(TEST_HOOK.search(name) or TEST_HOOK.search(path))
+        params = re.findall(rf"\b{re.escape(name)}\s*\(([^;{{]*?)\)\s*\{{", text)
+        wrappers = by_category.get(kind, set()) - {name}
+
+        def calls(body):
+            return set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", body))
+
+        if kind == "fnptr":
+            as_value = re.search(rf"[,(=]\s*&?\s*{re.escape(name)}\b(?!\s*\()", text)
+            # The last identifier of each parameter is its name; a body that calls one calls through a pointer.
+            param_names = {
+                found[-1] for p in params for piece in p.split(",") if (found := re.findall(r"[A-Za-z_]\w*", piece))}
+            return bool(as_value or any("(*" in p.replace(" ", "") or "void*" in p.replace(" ", "") for p in params)
+                        or any(re.search(r"(?:->|\.)\s*\w+\s*\(", body) or calls(body) & param_names
+                               for body in views))
+        if kind == "variadic":
+            return (any("..." in p for p in params)
+                    or any(VARIADIC.search(body) or calls(body) & wrappers for body in views))
+        pattern = ALLOC_CALL if kind == "alloc" else SYSCALL_CALL
+        return any(pattern.search(body) or calls(body) & wrappers for body in views)
+
+    wrong = {key: kind for key, kind in category.items()
+             if kind in ("alloc", "syscall", "fnptr", "variadic", "test-hook") and bodies[key[0]].get(key[1])
+             and not evident(key[0], key[1], kind)}
+    return wrong, uncategorized
+
+
 def contract_of(text, name):
     """The text between a function's closing parenthesis and its body or ';', for the declaration that carries
     _ensures if one does, else the definition."""
@@ -419,6 +493,25 @@ def main():
     branching_before = legacy_before(BRANCHING)
     failed |= branching_before is not None and listed(f"added to {BRANCHING}, which only shrinks",
                                                       allowed - branching_before)
+    wrong, uncategorized = miscategorized({key: reason for key, reason in exceptions.items() if key in open_functions})
+    for (path, name), kind in sorted(wrong.items()):
+        print(f"check-proved-c: excused as `{kind}:`, but its code shows no {kind} (move its decisions into a proved "
+              f"kernel, or name the real obstacle): {path}: {name}", file=sys.stderr)
+    failed |= bool(wrong)
+    uncategorized_allowed = (read_legacy((ROOT / UNCATEGORIZED).read_text()) if (ROOT / UNCATEGORIZED).is_file()
+                             else set())
+    if args.prune and (ROOT / UNCATEGORIZED).is_file():
+        header = [line for line in (ROOT / UNCATEGORIZED).read_text().splitlines() if line.startswith("#")]
+        uncategorized_allowed &= uncategorized
+        (ROOT / UNCATEGORIZED).write_text("\n".join(header + ["\t".join(row) for row in sorted(uncategorized_allowed)])
+                                          + "\n")
+    failed |= listed("excused without a category: start the reason with syscall:, alloc:, fnptr:, variadic:, "
+                     "test-hook:, pal-bug: (PAL tried, first error quoted) or debt: <obstacle>",
+                     uncategorized - uncategorized_allowed)
+    failed |= listed(f"left {UNCATEGORIZED}, run with --prune", uncategorized_allowed - uncategorized)
+    uncategorized_before = legacy_before(UNCATEGORIZED)
+    failed |= uncategorized_before is not None and listed(f"added to {UNCATEGORIZED}, which only shrinks",
+                                                          uncategorized_allowed - uncategorized_before)
     weak_now = set(weak(contracts))
     weak_allowed = read_legacy((ROOT / WEAK).read_text()) if (ROOT / WEAK).is_file() else set()
     if args.prune:
@@ -435,6 +528,8 @@ def main():
     if failed:
         sys.exit(1)
     per_part = Counter(path.rsplit("/", 1)[0] for path, _ in legacy)
+    kinds = Counter((CATEGORY.match(reason) or [None, "uncategorized"])[1] for reason in exceptions.values())
+    print(f"check-proved-c: excused by category: {', '.join(f'{k} {v}' for k, v in kinds.most_common())}")
     print(f"check-proved-c: {len(all_functions)} functions, {len(contracts)} with contracts, "
           f"{len(exceptions)} excepted, {len(legacy)} legacy ({', '.join(f'{k} {v}' for k, v in per_part.most_common(4))}, ...)")
 

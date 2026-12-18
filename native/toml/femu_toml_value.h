@@ -508,4 +508,65 @@ static inline uint32_t femu_toml_index_step(bool usable, uint64_t early_count, u
   return early_count + 1U < from ? 1U : 2U;
 }
 
+/* The capacity doubling from `c` reaches: the first of c, 2c, 4c, ... that holds `need`, or 0 when a doubling would
+ * pass `limit` first. */
+_include_pulse(TomlBufCap,
+  let rec grow (c need limit: int) : Tot int (decreases (if c >= 1 && c < need then need - c else 0)) =
+    if c < 1 || c >= need then c else if c > limit - c then 0 else grow (2 * c) need limit
+)
+#define FEMU_TOML_GROW(c, need, limit) \
+  ((_specint)_inline_pulse(TomlBufCap.grow (UInt64.v $(c)) (UInt64.v $(need)) (UInt64.v $(limit))))
+#define FEMU_TOML_GROW_FROM_CAP(cap, len, n, limit) \
+  ((_specint)_inline_pulse(TomlBufCap.grow (if UInt64.v $(cap) = 0 then 256 else UInt64.v $(cap)) \
+                                           (UInt64.v $(len) + UInt64.v $(n) + 1) (UInt64.v $(limit))))
+
+/* The output buffer's next capacity for `n` more bytes after `len` and a terminator: `cap` when they fit, else 256 or
+ * `cap` doubled until they fit; 0 when `len + n + 1` or a doubling would pass `limit` (the caller reports no memory). */
+static inline uint64_t femu_toml_buf_capacity(uint64_t cap, uint64_t len, uint64_t n, uint64_t limit)
+  _requires(limit >= 256 && cap <= limit)
+  _ensures((_specint)len + n + 1 > limit ==> return == 0)
+  _ensures((_specint)len + n + 1 <= limit && (_specint)len + n + 1 <= cap ==> return == cap)
+  _ensures((_specint)len + n + 1 <= limit && (_specint)len + n + 1 > cap && 2 * ((_specint)len + n + 1) <= limit + 1 ==>
+           return != 0)
+  _ensures(return != 0 ==> (return <= limit && (_specint)return >= (_specint)len + n + 1))
+  _ensures(return != 0 && (_specint)len + n + 1 > cap ==>
+           (return == (cap == 0 ? 256 : cap) || 2 * ((_specint)return / 2) == return && (_specint)return / 2 < (_specint)len + n + 1))
+  _ensures((_specint)len + n + 1 <= limit && (_specint)len + n + 1 > cap ==>
+           (_specint)return == FEMU_TOML_GROW_FROM_CAP(cap, len, n, limit))
+{
+  if (len > limit - 1U || n > limit - 1U - len) return 0U;
+  uint64_t need = len + n + 1U;
+  if (need <= cap) return cap;
+  uint64_t start = cap == 0U ? 256U : cap;
+  uint64_t c = start;
+  while (c < need)
+    _invariant(c >= 1 && need <= limit && (c == start || (2 * ((_specint)c / 2) == c && (_specint)c / 2 < (_specint)need)))
+    _invariant(c <= limit && (_specint)need == (_specint)len + n + 1 && need > cap && start == (cap == 0 ? 256 : cap))
+    _invariant(FEMU_TOML_GROW(c, need, limit) == FEMU_TOML_GROW_FROM_CAP(cap, len, n, limit))
+  {
+    if (c > limit - c) return 0U;
+    c = c * 2U;
+  }
+  return c;
+}
+
+/* How a byte goes into a JSON string: 0 as it is, 1 after a backslash (`"` and `\`), 2 as `\u00XX` (controls and
+ * DEL). */
+static inline uint32_t femu_toml_json_escape(uint8_t ch)
+  _ensures(return == ((ch == 34 || ch == 92) ? 1 : ((ch < 32 || ch == 127) ? 2 : 0)))
+{
+  if (ch == 34U || ch == 92U) return 1U;
+  if (ch < 32U || ch == 127U) return 2U;
+  return 0U;
+}
+
+/* A lower-case hexadecimal digit. */
+static inline uint8_t femu_toml_hex_lower(uint32_t v)
+  _requires(v < 16)
+  _ensures(return == (v < 10 ? 48 + v : 87 + v))
+{
+  if (v < 10U) return (uint8_t)(48U + v);
+  return (uint8_t)(87U + v);
+}
+
 #endif

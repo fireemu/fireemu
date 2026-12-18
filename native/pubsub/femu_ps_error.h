@@ -67,11 +67,25 @@ void femu_ps_buf_debug_str(femu_ps_buf_t *b, const uint8_t *text, size_t len);
 bool femu_ps_fail_buf(femu_ps_error_t *err, femu_ps_code_t code, femu_ps_buf_t *b);
 /* Sets `err` to `code` with a copy of the C string `message`. Returns false. */
 bool femu_ps_fail(femu_ps_error_t *err, femu_ps_code_t code, const char *message);
+/* RESOURCE_EXHAUSTED "out of memory", marking `err` as out of memory; returns false. */
+bool femu_ps_fail_oom(femu_ps_error_t *err);
 
 /* Whether `char::escape_debug` (in a `str`) writes `scalar` as `\u{...}` (generated/femu_ps_debug_table.c). */
 bool femu_ps_debug_escapes_scalar(uint32_t scalar);
 
-/* Decodes the UTF-8 scalar starting at `at` (the caller has validated `text`). `*step` receives its byte length. */
-uint32_t femu_ps_utf8_scalar_at(const uint8_t *text, size_t len, size_t at, size_t *step);
+/* Decodes the UTF-8 scalar starting at `at`: `*step` receives its byte length (as femu_utf8_step, 0 when the bytes there
+ * are not UTF-8, and then the byte itself is returned). */
+uint32_t femu_ps_utf8_scalar_at(_array const uint8_t *text, size_t len, size_t at, _out size_t *step)
+  _requires(text._length == len && at < len)
+  _ensures(*step <= 4 && *step <= len - at)
+  _ensures((*step == 1) == (text[at] < 128))
+  _ensures(len - at >= 2 ==> ((*step == 2) == FEMU_UTF8_IS2(text[at], text[at + 1])))
+  _ensures(len - at >= 3 ==> ((*step == 3) == FEMU_UTF8_IS3(text[at], text[at + 1], text[at + 2])))
+  _ensures(len - at >= 4 ==> ((*step == 4) == FEMU_UTF8_IS4(text[at], text[at + 1], text[at + 2], text[at + 3])))
+  _ensures((*step == 0 || *step == 1) ==> return == text[at])
+  _ensures(*step == 2 ==> return == (text[at] % 32) * 64 + text[at + 1] % 64)
+  _ensures(*step == 3 ==> return == (text[at] % 16) * 4096 + (text[at + 1] % 64) * 64 + text[at + 2] % 64)
+  _ensures(*step == 4 ==> return == (text[at] % 8) * 262144 + (text[at + 1] % 64) * 4096 + (text[at + 2] % 64) * 64 +
+                                    text[at + 3] % 64);
 
 #endif

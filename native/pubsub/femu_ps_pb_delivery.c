@@ -90,9 +90,7 @@ static bool fail_named(femu_ps_error_t *err, const char *a, femu_slice_t name, c
 }
 
 static bool fail_arena(femu_ps_error_t *err) {
-  femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
-  if (err != NULL) err->out_of_memory = true;
-  return false;
+  return femu_ps_fail_oom(err);
 }
 
 /* --- Push endpoints --- */
@@ -478,7 +476,7 @@ bool femu_ps_ack_token_seed(femu_slice_t id, uint64_t *seed) {
 }
 
 void femu_ps_ack_token_wire(femu_slice_t id, bool strict, bool compact, femu_ps_buf_t *out) {
-  uint64_t seed;
+  uint64_t seed = 0U;
   if (!strict || !femu_ps_ack_token_seed(id, &seed)) {
     femu_ps_buf_slice(out, id);
     return;

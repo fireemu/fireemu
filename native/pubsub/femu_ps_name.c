@@ -45,6 +45,8 @@ femu_ps_id_shape_t femu_ps_id_shape(_array const uint8_t *id, size_t len, _out s
 
 #include <string.h>
 
+#include "femu_ps_core_rules.h"
+
 static const char kInvalidResourcePrefix[] = "Invalid resource name given (name=";
 static const char kInvalidResourceSuffix[] =
     "). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.";
@@ -75,13 +77,14 @@ bool femu_ps_fail_invalid_resource_name(femu_ps_error_t *err, femu_slice_t full)
 }
 
 bool femu_ps_validate_project(femu_slice_t project, femu_ps_error_t *err) {
-  if (project.len == 0U) {
+  uint32_t shape = femu_ps_project_shape(project.ptr, project.len);
+  if (shape == 1U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "project id is empty");
   }
-  if (project.len > FEMU_PS_MAX_PROJECT_LEN) {
+  if (shape == 2U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "project id exceeds 255 bytes");
   }
-  if (memchr(project.ptr, '/', project.len) != NULL) {
+  if (shape == 3U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "project id must not contain '/'");
   }
   size_t at = 0U;
@@ -92,7 +95,7 @@ bool femu_ps_validate_project(femu_slice_t project, femu_ps_error_t *err) {
       return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "project id is not valid UTF-8");
     }
     /* `char::is_control`: the Unicode `Cc` category, U+0000..U+001F and U+007F..U+009F. */
-    if (c < 0x20U || (c >= 0x7FU && c <= 0x9FU)) {
+    if (femu_ps_is_control(c)) {
       femu_ps_buf_t b;
       femu_ps_buf_init(&b);
       femu_ps_buf_str(&b, "project id has a control character at byte ");
@@ -130,23 +133,12 @@ bool femu_ps_validate_resource_id(femu_slice_t id, const char *kind, femu_ps_err
 }
 
 bool femu_ps_name_split(femu_slice_t full, const char *collection, femu_slice_t *project, femu_slice_t *id) {
-  static const char kProjects[] = "projects/";
-  const size_t prefix_len = sizeof(kProjects) - 1U;
-  if (full.len < prefix_len || memcmp(full.ptr, kProjects, prefix_len) != 0) return false;
-  const uint8_t *rest = full.ptr + prefix_len;
-  size_t rest_len = full.len - prefix_len;
-  const uint8_t *slash = rest_len > 0U ? memchr(rest, '/', rest_len) : NULL;
-  if (slash == NULL) return false;
-  size_t project_len = (size_t)(slash - rest);
-  const uint8_t *tail = slash + 1;
-  size_t tail_len = rest_len - project_len - 1U;
   size_t coll_len = strlen(collection);
-  if (tail_len < coll_len + 1U || memcmp(tail, collection, coll_len) != 0 || tail[coll_len] != '/') return false;
-  const uint8_t *id_ptr = tail + coll_len + 1U;
-  size_t id_len = tail_len - coll_len - 1U;
-  if (project_len == 0U || id_len == 0U || memchr(id_ptr, '/', id_len) != NULL) return false;
-  *project = femu_slice_from_bytes(rest, project_len);
-  *id = femu_slice_from_bytes(id_ptr, id_len);
+  size_t project_end = 0U;
+  if (!femu_ps_name_split_at(full.ptr, full.len, (const uint8_t *)collection, coll_len, &project_end)) return false;
+  /* `projects/` is 9 bytes; the id follows `/{collection}/`. */
+  *project = femu_slice_from_bytes(full.ptr + 9U, project_end - 9U);
+  *id = femu_slice_from_bytes(full.ptr + project_end + coll_len + 2U, full.len - project_end - coll_len - 2U);
   return true;
 }
 

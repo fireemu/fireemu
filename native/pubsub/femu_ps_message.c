@@ -2,14 +2,16 @@
 
 #include <string.h>
 
+#include "femu_ps_core_rules.h"
+#include "femu_ps_registry_rules.h"
+
 static const char kQuotasRef[] = ". Refer to https://cloud.google.com/pubsub/quotas for more information.";
 
 /* Byte-wise order of two keys, as `BTreeMap<String, _>` iterates them. */
 static int key_cmp(femu_slice_t a, femu_slice_t b) {
   size_t n = a.len < b.len ? a.len : b.len;
   int c = n > 0U ? memcmp(a.ptr, b.ptr, n) : 0;
-  if (c != 0) return c;
-  return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+  return femu_ps_order_of((int32_t)c, (uint64_t)a.len, (uint64_t)b.len);
 }
 
 static bool has_nul(femu_slice_t s) {
@@ -51,43 +53,33 @@ static bool fail_nul(femu_ps_error_t *err, const char *before, femu_slice_t key)
 
 /* `validate_attribute` (message.rs:78-109). */
 static bool validate_attribute(femu_slice_t key, femu_slice_t value, femu_ps_error_t *err) {
-  if (key.len == 0U) {
-    return fail_invalid_key(err, key);
+  uint32_t refusal = femu_ps_attribute_check((uint64_t)key.len, femu_utf8_validate(key.ptr, key.len), (uint64_t)value.len,
+                                             femu_utf8_validate(value.ptr, value.len), femu_ps_goog_prefix(key.ptr, key.len),
+                                             has_nul(key), has_nul(value));
+  switch (refusal) {
+    case 0U: return true;
+    case 1U:
+    case 6U: return fail_invalid_key(err, key);
+    case 2U: return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "attribute key is not valid UTF-8");
+    case 3U: return fail_too_large(err, key, "key", key.len, FEMU_PS_MAX_ATTR_KEY_BYTES);
+    case 4U: return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "attribute value is not valid UTF-8");
+    case 5U: return fail_too_large(err, key, "value", value.len, FEMU_PS_MAX_ATTR_VALUE_BYTES);
+    case 7U: return fail_nul(err, "attribute key ", key);
+    default: return fail_nul(err, "attribute value for ", key);
   }
-  if (!femu_utf8_validate(key.ptr, key.len)) {
-    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "attribute key is not valid UTF-8");
-  }
-  if (key.len > FEMU_PS_MAX_ATTR_KEY_BYTES) {
-    return fail_too_large(err, key, "key", key.len, FEMU_PS_MAX_ATTR_KEY_BYTES);
-  }
-  if (!femu_utf8_validate(value.ptr, value.len)) {
-    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "attribute value is not valid UTF-8");
-  }
-  if (value.len > FEMU_PS_MAX_ATTR_VALUE_BYTES) {
-    return fail_too_large(err, key, "value", value.len, FEMU_PS_MAX_ATTR_VALUE_BYTES);
-  }
-  if (key.len >= 4U && memcmp(key.ptr, "goog", 4U) == 0) {
-    return fail_invalid_key(err, key);
-  }
-  if (has_nul(key)) {
-    return fail_nul(err, "attribute key ", key);
-  }
-  if (has_nul(value)) {
-    return fail_nul(err, "attribute value for ", key);
-  }
-  return true;
 }
 
 bool femu_ps_message_validate(const femu_ps_message_t *msg, femu_ps_error_t *err) {
-  if (msg->data.len == 0U && msg->attr_count == 0U) {
+  uint32_t shape = femu_ps_message_check((uint64_t)msg->data.len, (uint64_t)msg->attr_count);
+  if (shape == 1U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
                         "One or more messages in the publish request is empty. Each message must contain either "
                         "non-empty data, or at least one attribute.");
   }
-  if (msg->data.len > FEMU_PS_MAX_DATA_BYTES) {
+  if (shape == 2U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "message data exceeds 10000000 bytes");
   }
-  if (msg->attr_count > FEMU_PS_MAX_ATTRIBUTES) {
+  if (shape == 3U) {
     femu_ps_buf_t b;
     femu_ps_buf_init(&b);
     femu_ps_buf_str(&b, "There are too many attributes in the request. The request contains ");
@@ -114,10 +106,13 @@ bool femu_ps_message_validate(const femu_ps_message_t *msg, femu_ps_error_t *err
     }
     total += (uint64_t)a->key.len + (uint64_t)a->value.len;
   }
-  if (total > FEMU_PS_MAX_TOTAL_BYTES) {
+  uint32_t tail = femu_ps_message_tail_check(total, (uint64_t)msg->ordering_key.len,
+                                             femu_utf8_validate(msg->ordering_key.ptr, msg->ordering_key.len),
+                                             has_nul(msg->ordering_key));
+  if (tail == 1U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "message total size exceeds 10000000 bytes");
   }
-  if (msg->ordering_key.len > FEMU_PS_MAX_ORDERING_KEY_BYTES) {
+  if (tail == 2U) {
     femu_ps_buf_t b;
     femu_ps_buf_init(&b);
     femu_ps_buf_str(&b, "An ordering key in the request is too long. The length is ");
@@ -126,10 +121,10 @@ bool femu_ps_message_validate(const femu_ps_message_t *msg, femu_ps_error_t *err
     femu_ps_buf_str(&b, kQuotasRef);
     return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &b);
   }
-  if (!femu_utf8_validate(msg->ordering_key.ptr, msg->ordering_key.len)) {
+  if (tail == 3U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "ordering key is not valid UTF-8");
   }
-  if (has_nul(msg->ordering_key)) {
+  if (tail == 4U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "ordering key contains a NUL byte");
   }
   return true;

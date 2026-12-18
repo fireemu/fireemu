@@ -1,4 +1,8 @@
 #include "femu_ps_rest_json.h"
+#include "femu_ps_json_rules.h"
+#include "femu_ps_registry.h"
+#include "femu_ps_registry_rules.h"
+#include "femu_ps_rest_rules.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -47,12 +51,21 @@ femu_slice_t femu_ps_jv_copy(femu_arena_t *arena, femu_slice_t s) {
   return femu_slice_from_bytes(p, s.len);
 }
 
+/* The arguments of femu_ps_text_equals (proved) that compare two keys. */
+#define KEYS(a, b) (a).ptr, (a).len, (b).ptr, (b).len
+
+/* memcmp's sign over the shorter length, as -1, 0 or 1. */
+static int32_t memcmp_sign(femu_slice_t a, femu_slice_t b) {
+  size_t n = a.len < b.len ? a.len : b.len;
+  return femu_ps_order_of(n > 0U ? memcmp(a.ptr, b.ptr, n) : 0, 0U, 0U);
+}
+
 bool femu_ps_jv_put_slice(femu_ps_jv_t *obj, femu_slice_t key, femu_ps_jv_t *value) {
   if (obj == NULL || value == NULL || obj->kind != FEMU_PS_JV_OBJ) return false;
   value->key = key;
   femu_ps_jv_t *prev = NULL;
   for (femu_ps_jv_t *m = obj->first; m != NULL; prev = m, m = m->next) {
-    if (!femu_slice_eq(m->key, key)) continue;
+    if (!femu_ps_text_equals(KEYS(m->key, key))) continue;
     value->next = m->next;
     if (prev == NULL) {
       obj->first = value;
@@ -94,7 +107,7 @@ femu_ps_jv_t *femu_ps_jv_get(const femu_ps_jv_t *obj, const char *key) {
   if (obj == NULL || obj->kind != FEMU_PS_JV_OBJ) return NULL;
   femu_slice_t k = femu_slice_from_cstr(key);
   for (femu_ps_jv_t *m = obj->first; m != NULL; m = m->next) {
-    if (femu_slice_eq(m->key, k)) return m;
+    if (femu_ps_text_equals(KEYS(m->key, k))) return m;
   }
   return NULL;
 }
@@ -198,7 +211,8 @@ static femu_ps_schema_t schema_child(femu_ps_schema_t schema, femu_slice_t field
       {FEMU_PS_SCHEMA_ERROR_DETAIL, "fieldViolations", FEMU_PS_SCHEMA_FIELD_VIOLATION},
   };
   for (size_t i = 0U; i < sizeof(k_children) / sizeof(k_children[0]); i++) {
-    if (k_children[i].parent == schema && femu_slice_eq(field, femu_slice_from_cstr(k_children[i].field))) {
+    femu_slice_t name = femu_slice_from_cstr(k_children[i].field);
+    if (k_children[i].parent == schema && femu_ps_text_equals(KEYS(field, name))) {
       return k_children[i].child;
     }
   }
@@ -206,37 +220,18 @@ static femu_ps_schema_t schema_child(femu_ps_schema_t schema, femu_slice_t field
 }
 
 static void write_string(femu_ps_buf_t *out, femu_slice_t s) {
-  static const char k_hex[] = "0123456789abcdef";
+  static const char *const k_named[8] = {NULL, "\\\"", "\\\\", "\\b", "\\f", "\\n", "\\r", "\\t"};
   femu_ps_buf_bytes(out, "\"", 1U);
   size_t start = 0U;
   for (size_t i = 0U; i < s.len; i++) {
     uint8_t c = s.ptr[i];
-    const char *esc = NULL;
-    char u[6];
-    switch (c) {
-      case '"': esc = "\\\""; break;
-      case '\\': esc = "\\\\"; break;
-      case 0x08: esc = "\\b"; break;
-      case 0x0C: esc = "\\f"; break;
-      case '\n': esc = "\\n"; break;
-      case '\r': esc = "\\r"; break;
-      case '\t': esc = "\\t"; break;
-      default:
-        if (c < 0x20U) {
-          u[0] = '\\';
-          u[1] = 'u';
-          u[2] = '0';
-          u[3] = '0';
-          u[4] = k_hex[c >> 4];
-          u[5] = k_hex[c & 15U];
-        } else {
-          continue;
-        }
-    }
+    uint32_t kind = femu_ps_json_escape_kind(c);
+    if (kind == 0U) continue;
     if (i > start) femu_ps_buf_bytes(out, s.ptr + start, i - start);
-    if (esc != NULL) {
-      femu_ps_buf_str(out, esc);
+    if (kind < 8U) {
+      femu_ps_buf_str(out, k_named[kind]);
     } else {
+      char u[6] = {'\\', 'u', '0', '0', (char)femu_ps_hex_lower(c / 16U), (char)femu_ps_hex_lower(c % 16U)};
       femu_ps_buf_bytes(out, u, 6U);
     }
     start = i + 1U;
@@ -253,8 +248,9 @@ static size_t member_order(const femu_ps_jv_t *obj, femu_ps_schema_t schema, boo
   size_t field_count = 0U;
   const char *const *fields = use_schema ? schema_fields(schema, &field_count) : NULL;
   for (size_t f = 0U; f < field_count; f++) {
+    femu_slice_t field = femu_slice_from_cstr(fields[f]);
     for (const femu_ps_jv_t *m = obj->first; m != NULL; m = m->next) {
-      if (femu_slice_eq(m->key, femu_slice_from_cstr(fields[f]))) {
+      if (femu_ps_text_equals(KEYS(m->key, field))) {
         order[n++] = m;
         break;
       }
@@ -264,7 +260,8 @@ static size_t member_order(const femu_ps_jv_t *obj, femu_ps_schema_t schema, boo
   for (const femu_ps_jv_t *m = obj->first; m != NULL; m = m->next) {
     bool named = false;
     for (size_t f = 0U; f < field_count && !named; f++) {
-      named = femu_slice_eq(m->key, femu_slice_from_cstr(fields[f]));
+      femu_slice_t field = femu_slice_from_cstr(fields[f]);
+      named = femu_ps_text_equals(KEYS(m->key, field));
     }
     if (!named) order[n++] = m;
   }
@@ -272,7 +269,7 @@ static size_t member_order(const femu_ps_jv_t *obj, femu_ps_schema_t schema, boo
   for (size_t i = tail + 1U; i < n; i++) {
     const femu_ps_jv_t *v = order[i];
     size_t j = i;
-    while (j > tail && femu_slice_cmp(order[j - 1U]->key, v->key) > 0) {
+    while (j > tail && femu_ps_order_of(memcmp_sign(order[j - 1U]->key, v->key), order[j - 1U]->key.len, v->key.len) > 0) {
       order[j] = order[j - 1U];
       j--;
     }
@@ -287,7 +284,7 @@ static void write_indent(femu_ps_buf_t *out, size_t depth) {
 
 static bool write_value(const femu_ps_jv_t *v, bool pretty, femu_ps_schema_t schema, size_t depth,
                         femu_ps_buf_t *out) {
-  if (depth > 64U) return false;
+  if (!femu_ps_json_depth_ok(depth)) return false;
   switch (v->kind) {
     case FEMU_PS_JV_NULL: femu_ps_buf_str(out, "null"); return true;
     case FEMU_PS_JV_BOOL: femu_ps_buf_str(out, v->b ? "true" : "false"); return true;
@@ -320,7 +317,7 @@ static bool write_value(const femu_ps_jv_t *v, bool pretty, femu_ps_schema_t sch
     case FEMU_PS_JV_OBJ: {
       const femu_ps_jv_t *stack_order[32];
       const femu_ps_jv_t **order = stack_order;
-      if (v->count > 32U) {
+      if (femu_ps_members_on_heap(v->count)) {
         order = (const femu_ps_jv_t **)malloc(v->count * sizeof(*order));
         if (order == NULL) return false;
       }
@@ -358,38 +355,15 @@ bool femu_ps_jv_write(const femu_ps_jv_t *value, bool strict, femu_ps_schema_t s
 
 /* --- Base64 --- */
 
-static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
+/* Standard base64 with padding: femu_ps_base64_nopad (proved) over chunks of 768 bytes, then the padding. */
 void femu_ps_base64_std(const uint8_t *bytes, size_t len, femu_ps_buf_t *out) {
-  char quad[4];
-  size_t i = 0U;
-  for (; i + 3U <= len; i += 3U) {
-    uint32_t n = ((uint32_t)bytes[i] << 16) | ((uint32_t)bytes[i + 1U] << 8) | bytes[i + 2U];
-    quad[0] = k_b64[(n >> 18) & 63U];
-    quad[1] = k_b64[(n >> 12) & 63U];
-    quad[2] = k_b64[(n >> 6) & 63U];
-    quad[3] = k_b64[n & 63U];
-    femu_ps_buf_bytes(out, quad, 4U);
+  char text[1025];
+  for (size_t at = 0U; at < len;) {
+    size_t take = len - at < 768U ? len - at : 768U;
+    femu_ps_buf_bytes(out, text, femu_ps_base64_nopad(bytes + at, take, false, text));
+    at += take;
   }
-  size_t rest = len - i;
-  if (rest > 0U) {
-    uint32_t n = (uint32_t)bytes[i] << 16;
-    if (rest == 2U) n |= (uint32_t)bytes[i + 1U] << 8;
-    quad[0] = k_b64[(n >> 18) & 63U];
-    quad[1] = k_b64[(n >> 12) & 63U];
-    quad[2] = rest == 2U ? k_b64[(n >> 6) & 63U] : '=';
-    quad[3] = '=';
-    femu_ps_buf_bytes(out, quad, 4U);
-  }
-}
-
-static int b64_value(uint8_t c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+') return 62;
-  if (c == '/') return 63;
-  return -1;
+  femu_ps_buf_bytes(out, "==", (size_t)femu_ps_b64_pad_count(len));
 }
 
 static bool b64_fail(femu_ps_buf_t *err, const char *kind, size_t a, size_t b) {
@@ -413,21 +387,15 @@ static bool b64_fail(femu_ps_buf_t *err, const char *kind, size_t a, size_t b) {
 bool femu_ps_base64_std_decode(femu_arena_t *arena, femu_slice_t text, femu_slice_t *out, femu_ps_buf_t *out_err) {
   size_t len = text.len;
   const uint8_t *in = text.ptr;
-  size_t rem = len % 4U;
-  if (rem == 1U) {
-    uint8_t last = in[len - 1U];
-    if (last != '=' && b64_value(last) < 0) return b64_fail(out_err, "byte", len - 1U, last);
-  }
-  size_t quads = len;
-  quads = quads >= rem ? quads - rem : 0U;
-  quads = rem == 0U ? (quads >= 4U ? quads - 4U : 0U) : quads;
+  if (len > 0U && femu_ps_b64_last_invalid(len, in[len - 1U])) return b64_fail(out_err, "byte", len - 1U, in[len - 1U]);
+  size_t quads = (size_t)femu_ps_b64_quads(len);
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, len / 4U * 3U + 3U, 1U);
   if (dst == NULL) return false;
   size_t o = 0U;
   for (size_t q = 0U; q < quads; q += 4U) {
     uint32_t n = 0U;
     for (size_t k = 0U; k < 4U; k++) {
-      int v = b64_value(in[q + k]);
+      int32_t v = femu_ps_b64_std_value(in[q + k]);
       if (v < 0) return b64_fail(out_err, "byte", q + k, in[q + k]);
       n = (n << 6) | (uint32_t)v;
     }
@@ -440,24 +408,28 @@ bool femu_ps_base64_std_decode(femu_arena_t *arena, femu_slice_t text, femu_slic
   uint32_t m[4] = {0U, 0U, 0U, 0U};
   for (size_t k = 0U; quads + k < len; k++) {
     uint8_t c = in[quads + k];
-    if (c == '=') {
-      if (k < 2U) return b64_fail(out_err, "byte", quads + k, c);
+    switch (femu_ps_b64_suffix_action(c == '=', k, padding)) {
+    case 0U:
       if (padding == 0U) first_pad = k;
       padding++;
       continue;
+    case 1U: return b64_fail(out_err, "byte", quads + k, c);
+    case 2U: return b64_fail(out_err, "byte", quads + first_pad, '=');
+    default: break;
     }
-    if (padding > 0U) return b64_fail(out_err, "byte", quads + first_pad, '=');
     last_symbol = c;
-    int v = b64_value(c);
+    int32_t v = femu_ps_b64_std_value(c);
     if (v < 0) return b64_fail(out_err, "byte", quads + k, c);
     m[morsels++] = (uint32_t)v;
   }
-  if (len > 0U && morsels < 2U) return b64_fail(out_err, "length", quads + morsels, 0U);
-  if ((padding + morsels) % 4U != 0U) return b64_fail(out_err, "padding", 0U, 0U);
+  switch (femu_ps_b64_suffix_check(len, morsels, padding)) {
+  case 1U: return b64_fail(out_err, "length", quads + morsels, 0U);
+  case 2U: return b64_fail(out_err, "padding", 0U, 0U);
+  default: break;
+  }
   size_t append = morsels * 6U / 8U;
   uint32_t num = (m[0] << 26) | (m[1] << 20) | (m[2] << 14) | (m[3] << 8);
-  uint32_t mask = append >= 4U ? 0U : (0xFFFFFFFFU >> (append * 8U));
-  if ((num & mask) != 0U) return b64_fail(out_err, "last", quads + morsels - 1U, last_symbol);
+  if (!femu_ps_b64_tail_clean(num, append)) return b64_fail(out_err, "last", quads + morsels - 1U, last_symbol);
   for (size_t k = 0U; k < append; k++) {
     dst[o++] = (uint8_t)(num >> 24);
     num <<= 8;
@@ -469,24 +441,19 @@ bool femu_ps_base64_std_decode(femu_arena_t *arena, femu_slice_t text, femu_slic
 /* --- Durations and timestamps --- */
 
 static size_t fraction_text(int32_t fraction, char *out) {
-  if (fraction == 0) return 0U;
-  if (fraction % 1000000 == 0) return (size_t)snprintf(out, 12, ".%03d", fraction / 1000000);
-  if (fraction % 1000 == 0) return (size_t)snprintf(out, 12, ".%06d", fraction / 1000);
-  return (size_t)snprintf(out, 12, ".%09d", fraction);
+  switch (femu_ps_json_fraction_width(fraction)) {
+  case 0U: return 0U;
+  case 3U: return (size_t)snprintf(out, 12, ".%03d", fraction / 1000000);
+  case 6U: return (size_t)snprintf(out, 12, ".%06d", fraction / 1000);
+  default: return (size_t)snprintf(out, 12, ".%09d", fraction);
+  }
 }
 
 size_t femu_ps_duration_text(int64_t seconds, int32_t nanos, char out[FEMU_PS_DURATION_TEXT_MAX]) {
   /* `nanos.div_euclid(10^9)` on the whole count: a negative duration carries its fraction upward. */
-  int64_t s = seconds;
-  int32_t f = nanos;
-  while (f < 0) {
-    f += 1000000000;
-    s--;
-  }
-  while (f >= 1000000000) {
-    f -= 1000000000;
-    s++;
-  }
+  int64_t s = 0;
+  int32_t f = 0;
+  (void)femu_ps_duration_carry(seconds, nanos, &s, &f);
   int n = snprintf(out, FEMU_PS_DURATION_TEXT_MAX, "%lld", (long long)s);
   size_t len = (size_t)n;
   len += fraction_text(f, out + len);
@@ -496,18 +463,9 @@ size_t femu_ps_duration_text(int64_t seconds, int32_t nanos, char out[FEMU_PS_DU
 }
 
 size_t femu_ps_timestamp_text(int64_t nanos, char out[FEMU_PS_TIMESTAMP_TEXT_MAX]) {
-  int64_t seconds = nanos / 1000000000LL;
-  int64_t fraction = nanos % 1000000000LL;
-  if (fraction < 0) {
-    fraction += 1000000000LL;
-    seconds--;
-  }
-  int64_t days = seconds / 86400LL;
-  int64_t day_seconds = seconds % 86400LL;
-  if (day_seconds < 0) {
-    day_seconds += 86400LL;
-    days--;
-  }
+  int64_t seconds = 0, fraction = 0, days = 0, day_seconds = 0;
+  femu_ps_split_nanos(nanos, &seconds, &fraction);
+  femu_ps_split_day(seconds, &days, &day_seconds);
   /* Howard Hinnant's `civil_from_days`, as `timestamp_json` computes it. */
   int64_t z = days + 719468LL;
   int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;

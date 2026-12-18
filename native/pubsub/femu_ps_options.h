@@ -6,6 +6,8 @@
 
 #include <stdbool.h>
 
+#include "pal.h"
+
 typedef struct {
   /* Strict refuses topic and subscription labels outside the production pattern before a mutation
    * (`configuration::validate_labels`, called only under `PagingPolicy::Strict`: publisher.rs:67, rest.rs:697,
@@ -13,7 +15,9 @@ typedef struct {
   bool enforce_labels;
 } femu_ps_options_t;
 
-static inline void femu_ps_options_init(femu_ps_options_t *opts, bool strict) {
+static inline void femu_ps_options_init(femu_ps_options_t *opts, bool strict)
+  _ensures(opts->enforce_labels == strict)
+{
   opts->enforce_labels = strict;
 }
 

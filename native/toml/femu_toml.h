@@ -1,6 +1,7 @@
 #ifndef FEMU_TOML_H
 #define FEMU_TOML_H
 #include "femu_arena.h"
+#include "pal.h"
 #include "femu_slice.h"
 
 /* The decoder limits each dotted path and each chain of nested containers independently. */
@@ -85,6 +86,8 @@ typedef struct {
 /* Bare keys borrow the input. The arena owns nodes and decoded strings. Only success publishes a root.
  * Diagnostics own their descriptions and reference only static expectation strings. Byte ranges are half-open. */
 femu_toml_status_t femu_toml_parse(femu_slice_t text, femu_arena_t *arena, femu_toml_result_t *result);
-const femu_toml_diag_t *femu_toml_diagnostic(const femu_toml_result_t *result);
+const femu_toml_diag_t *femu_toml_diagnostic(const femu_toml_result_t *result)
+  _ensures(return == (result->structure.stage != FEMU_TOML_NONE ? &result->structure
+                      : (result->primary.stage == FEMU_TOML_NONE ? NULL : &result->primary)));
 void femu_toml_message(const femu_toml_diag_t *diag, char *out, size_t cap);
 #endif

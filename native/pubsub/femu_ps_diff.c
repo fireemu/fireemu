@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_ps_diff.h"
+#include "femu_ps_diff_rules.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -19,13 +20,6 @@ typedef struct {
   size_t len;
 } bytes_t;
 
-static int hex_val(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
 /* Decodes hex (or `*<n>`: n bytes of 'a') into a fresh allocation. */
 static bool decode(const char *field, bytes_t *out) {
   size_t n = strlen(field);
@@ -40,14 +34,9 @@ static bool decode(const char *field, bytes_t *out) {
   if (n % 2U != 0U) return false;
   out->ptr = malloc(n / 2U > 0U ? n / 2U : 1U);
   if (out->ptr == NULL) return false;
-  for (size_t i = 0U; i < n / 2U; i++) {
-    int hi = hex_val(field[2U * i]);
-    int lo = hex_val(field[2U * i + 1U]);
-    if (hi < 0 || lo < 0) {
-      free(out->ptr);
-      return false;
-    }
-    out->ptr[i] = (uint8_t)((hi << 4) | lo);
+  if (!femu_ps_diff_unhex((const uint8_t *)field, n, true, out->ptr)) {
+    free(out->ptr);
+    return false;
   }
   out->len = n / 2U;
   return true;
@@ -72,7 +61,7 @@ static void answer_err(FILE *out, const femu_ps_error_t *err) {
 static size_t split(char *line, char **fields) {
   size_t n = 0U;
   char *at = line;
-  while (n < DIFF_MAX_FIELDS) {
+  while (femu_ps_diff_field_room(n, DIFF_MAX_FIELDS)) {
     fields[n++] = at;
     char *tab = strchr(at, '\t');
     if (tab == NULL) break;
@@ -85,7 +74,7 @@ static size_t split(char *line, char **fields) {
 /* Parses "-" or `hexkey=hexvalue,...` into `attrs` (the bytes go to `store`, freed by the caller). */
 static bool parse_attrs(char *field, femu_ps_attr_t *attrs, size_t *count, bytes_t *store, size_t *nstore) {
   *count = 0U;
-  if (strcmp(field, "-") == 0) return true;
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(field, "-"))) return true;
   char *at = field;
   for (;;) {
     char *comma = strchr(at, ',');
@@ -124,9 +113,9 @@ static void handle_class(FILE *out, const char *first_hex, const char *last_hex)
   uint32_t first = (uint32_t)strtoul(first_hex, NULL, 16);
   uint32_t last = (uint32_t)strtoul(last_hex, NULL, 16);
   for (uint32_t c = first; c <= last; c++) {
-    unsigned bits = (femu_ps_is_lowercase_or_other_letter(c) ? 1U : 0U) |
-                    (femu_ps_is_lowercase_other_letter_or_number(c) ? 2U : 0U) |
-                    (femu_ps_is_label_value_char(c) ? 4U : 0U) | (femu_ps_debug_escapes_scalar(c) ? 8U : 0U);
+    uint32_t bits = femu_ps_diff_class_bits(femu_ps_is_lowercase_or_other_letter(c),
+                                            femu_ps_is_lowercase_other_letter_or_number(c),
+                                            femu_ps_is_label_value_char(c), femu_ps_debug_escapes_scalar(c));
     fputc("0123456789abcdef"[bits], out);
     if (c == UINT32_MAX) break;
   }
@@ -140,17 +129,17 @@ static bool handle(FILE *out, char **f, size_t nf) {
   size_t nstore = 0U;
   bool understood = true;
   const char *cmd = f[0];
-  if (strcmp(cmd, "PROJ") == 0 && nf == 2U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "PROJ")), nf, 2U)) {
     bytes_t p;
     if (!decode(f[1], &p)) return false;
     store[nstore++] = p;
     if (femu_ps_validate_project(sl(p), &err)) fputs("OK\n", out); else answer_err(out, &err);
-  } else if (strcmp(cmd, "RID") == 0 && nf == 3U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "RID")), nf, 3U)) {
     bytes_t id;
     if (!decode(f[2], &id)) return false;
     store[nstore++] = id;
     if (femu_ps_validate_resource_id(sl(id), f[1], &err)) fputs("OK\n", out); else answer_err(out, &err);
-  } else if ((strcmp(cmd, "TPARSE") == 0 || strcmp(cmd, "SPARSE") == 0) && nf == 2U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "TPARSE")) || femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "SPARSE")), nf, 2U)) {
     bytes_t full;
     if (!decode(f[1], &full)) return false;
     store[nstore++] = full;
@@ -159,7 +148,7 @@ static bool handle(FILE *out, char **f, size_t nf) {
     bool ok = topic ? femu_ps_topic_name_parse(sl(full), &name, &err)
                     : femu_ps_subscription_name_parse(sl(full), &name, &err);
     answer_name(out, ok, &name, topic ? "topics" : "subscriptions", &err);
-  } else if ((strcmp(cmd, "TNEW") == 0 || strcmp(cmd, "SNEW") == 0) && nf == 3U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "TNEW")) || femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "SNEW")), nf, 3U)) {
     bytes_t p;
     bytes_t id;
     if (!decode(f[1], &p)) return false;
@@ -174,7 +163,7 @@ static bool handle(FILE *out, char **f, size_t nf) {
     bool ok = topic ? femu_ps_topic_name_new(sl(p), sl(id), &name, &err)
                     : femu_ps_subscription_name_new(sl(p), sl(id), &name, &err);
     answer_name(out, ok, &name, topic ? "topics" : "subscriptions", &err);
-  } else if (strcmp(cmd, "FILTER") == 0 && nf == 3U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "FILTER")), nf, 3U)) {
     bytes_t src;
     femu_ps_attr_t attrs[DIFF_MAX_ATTRS];
     size_t count = 0U;
@@ -194,7 +183,7 @@ static bool handle(FILE *out, char **f, size_t nf) {
       }
       free(filter);
     }
-  } else if (strcmp(cmd, "MSG") == 0 && nf == 4U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "MSG")), nf, 4U)) {
     bytes_t data;
     bytes_t ord;
     femu_ps_attr_t attrs[DIFF_MAX_ATTRS];
@@ -207,7 +196,7 @@ static bool handle(FILE *out, char **f, size_t nf) {
       femu_ps_message_t msg = {sl(data), attrs, count, sl(ord), 0U};
       if (femu_ps_message_validate(&msg, &err)) fputs("OK\n", out); else answer_err(out, &err);
     }
-  } else if (strcmp(cmd, "LABEL") == 0 && nf == 3U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "LABEL")), nf, 3U)) {
     bytes_t k;
     bytes_t v;
     understood = decode(f[1], &k);
@@ -217,9 +206,9 @@ static bool handle(FILE *out, char **f, size_t nf) {
       store[nstore++] = v;
       if (femu_ps_label_validate(sl(k), sl(v), &err)) fputs("OK\n", out); else answer_err(out, &err);
     }
-  } else if (strcmp(cmd, "CLASS") == 0 && nf == 3U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "CLASS")), nf, 3U)) {
     handle_class(out, f[1], f[2]);
-  } else if (strcmp(cmd, "DBG") == 0 && nf == 2U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "DBG")), nf, 2U)) {
     bytes_t t;
     understood = decode(f[1], &t);
     if (understood) {

@@ -7,6 +7,7 @@
  *   PBDEC <type> <hex>            decodes and re-encodes -> OK <hex> | ERR <hex of prost's DecodeError text> | RES
  */
 #include "femu_ps_diff.h"
+#include "femu_ps_diff_rules.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@ static uint64_t rng_next(uint64_t *state) {
 }
 
 static uint32_t rng_below(uint64_t *state, uint32_t n) {
-  return (uint32_t)(rng_next(state) % n);
+  return femu_ps_diff_below(rng_next(state), n);
 }
 
 static const char kLong[] =
@@ -76,15 +77,15 @@ static int64_t gen_number(uint64_t *rng, uint8_t kind) {
                                      0xFFF0000000000000ULL, 0x0000000000000001ULL};
   switch (kind) {
     case FEMU_PS_PB_KIND_BOOL:
-      return (int64_t)rng_below(rng, 2U);
+      return (int64_t)femu_ps_diff_below(rng_next(rng), 2U);
     case FEMU_PS_PB_KIND_INT64:
-      return rng_below(rng, 4U) == 0U ? (int64_t)rng_next(rng) : kInt64[rng_below(rng, 9U)];
+      return femu_ps_diff_below(rng_next(rng), 4U) == 0U ? (int64_t)rng_next(rng) : kInt64[femu_ps_diff_below(rng_next(rng), 9U)];
     case FEMU_PS_PB_KIND_DOUBLE:
-      return (int64_t)(rng_below(rng, 4U) == 0U ? rng_next(rng) : kDouble[rng_below(rng, 6U)]);
+      return (int64_t)(femu_ps_diff_below(rng_next(rng), 4U) == 0U ? rng_next(rng) : kDouble[femu_ps_diff_below(rng_next(rng), 6U)]);
     case FEMU_PS_PB_KIND_ENUM:
-      return rng_below(rng, 4U) == 0U ? kInt32[rng_below(rng, 10U)] : (int64_t)rng_below(rng, 4U);
+      return femu_ps_diff_below(rng_next(rng), 4U) == 0U ? kInt32[femu_ps_diff_below(rng_next(rng), 10U)] : (int64_t)femu_ps_diff_below(rng_next(rng), 4U);
     default:
-      return rng_below(rng, 4U) == 0U ? (int64_t)(int32_t)(uint32_t)rng_next(rng) : kInt32[rng_below(rng, 10U)];
+      return femu_ps_diff_below(rng_next(rng), 4U) == 0U ? (int64_t)(int32_t)(uint32_t)rng_next(rng) : kInt32[femu_ps_diff_below(rng_next(rng), 10U)];
   }
 }
 
@@ -98,8 +99,10 @@ static bool gen_field(femu_arena_t *arena, femu_ps_pb_msg_t *msg, uint32_t index
                       bool exact) {
   const femu_ps_pb_field_t *field = &msg->desc->fields[index];
   bool is_message = field->kind == FEMU_PS_PB_KIND_MESSAGE;
-  if (is_message && depth == 0U) return true;
-  if (field->card == FEMU_PS_PB_CARD_MAP) {
+  _Static_assert(FEMU_PS_PB_CARD_MAP == 3 && FEMU_PS_PB_CARD_REPEATED == 2, "femu_ps_diff_gen_plan's cardinalities");
+  uint32_t plan = femu_ps_diff_gen_plan(is_message, depth, (uint32_t)field->card);
+  if (plan == 0U) return true;
+  if (plan == 1U) {
     uint32_t n = exact ? rng_below(rng, 2U) : rng_below(rng, 5U);
     for (uint32_t k = 0U; k < n; k++) {
       femu_slice_t key = gen_text(rng, false);
@@ -112,7 +115,7 @@ static bool gen_field(femu_arena_t *arena, femu_ps_pb_msg_t *msg, uint32_t index
     }
     return true;
   }
-  if (field->card == FEMU_PS_PB_CARD_REPEATED) {
+  if (plan == 2U) {
     uint32_t n = rng_below(rng, 4U);
     for (uint32_t k = 0U; k < n; k++) {
       if (is_message) {
@@ -126,7 +129,7 @@ static bool gen_field(femu_arena_t *arena, femu_ps_pb_msg_t *msg, uint32_t index
     }
     return true;
   }
-  if (is_message) {
+  if (plan == 3U) {
     femu_ps_pb_msg_t *sub = femu_ps_pb_mut_sub(arena, msg, index);
     return sub != NULL && gen_fill(arena, sub, rng, depth - 1U, exact);
   }
@@ -154,12 +157,6 @@ static void put_hex(FILE *out, const void *data, size_t len) {
   }
 }
 
-static int hex_val(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return -1;
-}
-
 static bool answer_encoded(FILE *out, femu_ps_pb_msg_t *msg) {
   femu_ps_buf_t b;
   femu_ps_buf_init(&b);
@@ -176,8 +173,8 @@ static bool answer_encoded(FILE *out, femu_ps_pb_msg_t *msg) {
 }
 
 bool femu_ps_pb_diff_handle(FILE *out, char **f, size_t nf) {
-  bool gen = strcmp(f[0], "PBGEN") == 0 && nf == 4U;
-  bool dec = strcmp(f[0], "PBDEC") == 0 && nf == 3U;
+  bool gen = femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[0], "PBGEN")), nf, 4U);
+  bool dec = femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[0], "PBDEC")), nf, 3U);
   if (!gen && !dec) return false;
   const femu_ps_pb_desc_t *desc = femu_ps_pb_desc_by_name(femu_slice_from_bytes((const uint8_t *)f[1], strlen(f[1])));
   if (desc == NULL) return false;
@@ -191,13 +188,7 @@ bool femu_ps_pb_diff_handle(FILE *out, char **f, size_t nf) {
   } else {
     size_t n = strlen(f[2]);
     uint8_t *bytes = malloc(n / 2U + 1U);
-    understood = bytes != NULL && n % 2U == 0U;
-    for (size_t i = 0U; understood && i < n / 2U; i++) {
-      int hi = hex_val(f[2][2U * i]);
-      int lo = hex_val(f[2][2U * i + 1U]);
-      understood = hi >= 0 && lo >= 0;
-      if (understood) bytes[i] = (uint8_t)((hi << 4) | lo);
-    }
+    understood = bytes != NULL && femu_ps_diff_unhex((const uint8_t *)f[2], n, false, bytes);
     if (understood) {
       femu_ps_pb_error_t err;
       femu_ps_pb_msg_t *msg = femu_ps_pb_decode(&arena, desc, bytes, n / 2U, &err);
