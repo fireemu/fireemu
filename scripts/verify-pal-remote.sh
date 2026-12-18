@@ -24,7 +24,38 @@ fi
 # 新しいレーンには、Ubuntu側で検証済みの印を種として写す（印は入力の内容で決まるので、変わったカーネルだけが流れる）。
 ssh -o BatchMode=yes "$host" "mkdir -p work/lanes/$name/build/pal-proof && \
   find work/fireemu-fstar-pal/build/pal-proof -maxdepth 1 -name '*.ok' -exec cp --update=none {} work/lanes/$name/build/pal-proof/ \\;"
-rsync -a --delete --exclude /build/ --exclude /docs.local/ --exclude /.git --exclude /.worktree/ ./ "$host:work/lanes/$name/"
+rsync -a --delete --exclude /build/ --exclude /docs.local/ --exclude /.git --exclude /.worktree/ --exclude target/ --exclude node_modules/ --exclude /tools/diff-oracle/ --exclude /tools/conformance-oracle-go/ --bwlimit=20000 ./ "$host:work/lanes/$name/"
+# Ubuntu機で同時に流すのは2本まで（12ジョブずつで32コアに収め、メモリの上限の合計を48GiBに抑える）。
+# 枠は ~/work/lanes/.slot-<n> のディレクトリで、持ち主（Macのホスト名とPID）を書く。持ち主が終わっていれば取り直す。
+me="$(hostname -s):$$"
+slot=""
+waited=0
+while [ -z "$slot" ]; do
+  for n in 1 2; do
+    lock="work/lanes/.slot-$n"
+    if ssh -o BatchMode=yes "$host" "mkdir $lock 2>/dev/null && echo '$me' > $lock/owner"; then
+      slot=$lock
+      break
+    fi
+    holder=$(ssh -o BatchMode=yes "$host" "cat $lock/owner 2>/dev/null" || true)
+    if [ "${holder%%:*}" = "$(hostname -s)" ] && ! kill -0 "${holder##*:}" 2>/dev/null; then
+      ssh -o BatchMode=yes "$host" "rm -rf $lock"
+    fi
+  done
+  if [ -z "$slot" ]; then
+    if [ "$waited" -ge 3600 ]; then
+      echo "verify-pal-remote: Ubuntu機の枠が1時間空かない。Macで流すこと" >&2; exit 3
+    fi
+    sleep 30
+    waited=$((waited + 30))
+  fi
+done
+trap 'ssh -o BatchMode=yes "$host" "rm -rf $slot"' EXIT INT TERM
+hour=$(expr "$(date +%H)" + 0)
+minute=$(expr "$(date +%M)" + 0)
+if [ "$hour" -ge 20 ]; then
+  echo "verify-pal-remote: 枠を待つ間に20時を過ぎた" >&2; exit 2
+fi
 # 終わり（20時）までに収まるよう、残り時間を上限にする。
 minutes=$(( (20 - hour) * 60 - minute - 5 ))
 ssh -o BatchMode=yes "$host" "cd work/lanes/$name && FEMU_UNIT=femu-pal-$name FEMU_TIMEOUT_MIN=$minutes \
