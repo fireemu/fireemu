@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_auth_token_scan.h"
 
 /* How Auth writes and reads the tokens of a session (ID tokens, session cookies and legacy Identity Toolkit tokens),
  * and how it verifies a custom token signed by a service account the configuration trusts.
@@ -35,19 +36,15 @@ bool auth_session_key_ensure(femu_services_t *svc) {
   return true;
 }
 
-/* Whether this session signs its tokens (and has its key). */
-static bool auth_session_signs(const femu_services_t *svc) {
-  return svc->profile.id_token_signing_session_rsa && svc->auth_session_key_ready;
-}
-
 bool auth_encode_session_jwt(const femu_services_t *svc,
                              bool typed,
                              femu_slice_t payload_json,
                              femu_arena_t *arena,
                              femu_slice_t *out) {
   /* A session configured to sign whose key could not be drawn issues nothing rather than an unsigned token. */
-  if (svc->profile.id_token_signing_session_rsa && !svc->auth_session_key_ready) return false;
-  bool sign = auth_session_signs(svc);
+  uint32_t mode = femu_auth_session_sign_mode(svc->profile.id_token_signing_session_rsa, svc->auth_session_key_ready);
+  if (mode == FEMU_AUTH_SIGN_REFUSE) return false;
+  bool sign = mode == FEMU_AUTH_SIGN_RS256;
   femu_sbuf_t hb;
   femu_sbuf_init(&hb, arena, 64U);
   if (sign) {
@@ -86,18 +83,6 @@ bool auth_encode_session_jwt(const femu_services_t *svc,
   return femu_sbuf_finish_arena(&tb, out);
 }
 
-/* The index of the `which`-th dot of `tok` (0-based), or `tok.len` when it has fewer. */
-static size_t auth_jwt_dot(femu_slice_t tok, size_t which) {
-  size_t seen = 0U;
-  for (size_t i = 0U; i < tok.len; i++) {
-    if (tok.ptr[i] == '.') {
-      if (seen == which) return i;
-      seen++;
-    }
-  }
-  return tok.len;
-}
-
 bool auth_decode_session_jwt(const femu_services_t *svc,
                              femu_slice_t tok,
                              femu_arena_t *arena,
@@ -106,15 +91,14 @@ bool auth_decode_session_jwt(const femu_services_t *svc,
     /* `alg: none`, an empty signature and an object of claims; anything else, a signed token included, is refused. */
     femu_jwt_verified_t jv;
     if (femu_jwt_decode_and_verify(tok, femu_slice_from_bytes(NULL, 0U), true, arena, &jv) != FEMU_CRYPTO_OK ||
-        !femu_slice_eq(jv.alg, femu_slice_from_cstr("none")) || jv.payload.kind != FEMU_JSON_OBJECT) {
+        !femu_auth_text_is(jv.alg.ptr, jv.alg.len, (const uint8_t *)"none", 4U) || jv.payload.kind != FEMU_JSON_OBJECT) {
       return false;
     }
     *out_claims = jv.payload;
     return true;
   }
-  size_t d1 = auth_jwt_dot(tok, 0U);
-  size_t d2 = auth_jwt_dot(tok, 1U);
-  if (d1 >= tok.len || d2 >= tok.len || auth_jwt_dot(tok, 2U) != tok.len) return false;
+  size_t d1, d2;
+  if (!femu_auth_jwt_dots(tok.ptr, tok.len, &d1, &d2)) return false;
   femu_slice_t header_raw, payload_raw;
   femu_json_val_t header;
   if (femu_base64url_decode_ex(femu_slice_from_bytes(tok.ptr, d1), false, arena, &header_raw) != FEMU_CRYPTO_OK ||
@@ -123,8 +107,9 @@ bool auth_decode_session_jwt(const femu_services_t *svc,
   }
   femu_slice_t alg = auth_json_str_member(&header, "alg");
   femu_slice_t sig_b64 = femu_slice_from_bytes(tok.ptr + d2 + 1U, tok.len - d2 - 1U);
-  if (!svc->auth_session_key_ready || !femu_slice_eq(alg, femu_slice_from_cstr("RS256")) ||
-      !femu_slice_eq(auth_json_str_member(&header, "kid"), femu_slice_from_cstr(svc->auth_session_kid))) {
+  femu_slice_t kid = auth_json_str_member(&header, "kid");
+  if (!svc->auth_session_key_ready || !femu_auth_text_is(alg.ptr, alg.len, (const uint8_t *)"RS256", 5U) ||
+      !femu_auth_text_is(kid.ptr, kid.len, (const uint8_t *)svc->auth_session_kid, strlen(svc->auth_session_kid))) {
     return false;
   }
   femu_slice_t sig;
@@ -148,24 +133,17 @@ bool auth_decode_session_jwt(const femu_services_t *svc,
  * `name@<project>.iam.gserviceaccount.com`, or the local part of the App Engine default
  * `<project>@appspot.gserviceaccount.com`. `false` for any other address. */
 static bool auth_service_account_project(femu_slice_t address, femu_slice_t *out_project) {
-  size_t at = address.len;
-  for (size_t i = 0U; i < address.len; i++) {
-    if (address.ptr[i] == '@') {
-      at = i;
-      break;
-    }
-  }
-  if (at == address.len) return false;
-  femu_slice_t local = femu_slice_from_bytes(address.ptr, at);
-  femu_slice_t domain = femu_slice_from_bytes(address.ptr + at + 1U, address.len - at - 1U);
   static const char kIam[] = ".iam.gserviceaccount.com";
-  const size_t iam_len = sizeof(kIam) - 1U;
-  if (domain.len >= iam_len && memcmp(domain.ptr + domain.len - iam_len, kIam, iam_len) == 0) {
-    *out_project = femu_slice_from_bytes(domain.ptr, domain.len - iam_len);
-    return out_project->len > 0U;
+  static const char kApp[] = "appspot.gserviceaccount.com";
+  size_t at = femu_svc_find(address.ptr, 0U, address.len, (uint8_t)'@');
+  uint32_t kind = femu_auth_service_account_kind(address.ptr, address.len, at, (const uint8_t *)kIam, sizeof(kIam) - 1U,
+                                                 (const uint8_t *)kApp, sizeof(kApp) - 1U);
+  if (kind == FEMU_AUTH_SA_IAM) {
+    *out_project = femu_slice_from_bytes(address.ptr + at + 1U, address.len - at - 1U - (sizeof(kIam) - 1U));
+  } else if (kind == FEMU_AUTH_SA_APPSPOT) {
+    *out_project = femu_slice_from_bytes(address.ptr, at);
   }
-  *out_project = local;
-  return femu_slice_eq(domain, femu_slice_from_cstr("appspot.gserviceaccount.com")) && local.len > 0U;
+  return kind != FEMU_AUTH_SA_NONE;
 }
 
 /* A base64url segment decoded as a JSON object (`decode_object`). */
@@ -182,18 +160,16 @@ const char *auth_verify_signed_custom_token(const femu_services_t *svc,
                                             femu_json_val_t *out_claims) {
   static const char kFormat[] = "INVALID_CUSTOM_TOKEN : Invalid assertion format. 3 dot separated segments required.";
   static const char kInvalid[] = "INVALID_CUSTOM_TOKEN";
-  size_t d1 = auth_jwt_dot(token, 0U);
-  size_t d2 = auth_jwt_dot(token, 1U);
-  if (d1 >= token.len || d2 >= token.len || auth_jwt_dot(token, 2U) != token.len) return kFormat;
+  size_t d1, d2;
+  if (!femu_auth_jwt_dots(token.ptr, token.len, &d1, &d2)) return kFormat;
   femu_slice_t header_b64 = femu_slice_from_bytes(token.ptr, d1);
   femu_slice_t payload_b64 = femu_slice_from_bytes(token.ptr + d1 + 1U, d2 - d1 - 1U);
   femu_slice_t sig_b64 = femu_slice_from_bytes(token.ptr + d2 + 1U, token.len - d2 - 1U);
   /* The algorithm is judged before the signature's presence. */
   femu_json_val_t header, claims;
-  if (!auth_decode_jwt_object(header_b64, arena, &header) ||
-      !femu_slice_eq(auth_json_str_member(&header, "alg"), femu_slice_from_cstr("RS256"))) {
-    return kInvalid;
-  }
+  if (!auth_decode_jwt_object(header_b64, arena, &header)) return kInvalid;
+  femu_slice_t alg = auth_json_str_member(&header, "alg");
+  if (!femu_auth_text_is(alg.ptr, alg.len, (const uint8_t *)"RS256", 5U)) return kInvalid;
   if (sig_b64.len == 0U) return "INVALID_CUSTOM_TOKEN : Missing signature.";
   if (!auth_decode_jwt_object(payload_b64, arena, &claims)) return kInvalid;
   femu_slice_t issuer = auth_json_str_member(&claims, "iss");
@@ -209,7 +185,8 @@ const char *auth_verify_signed_custom_token(const femu_services_t *svc,
     if (!femu_slice_eq(k->service_account, issuer)) continue;
     trusted_issuer = true;
     /* A `kid` on both sides picks the key; a key or token without one is tried. */
-    if (kid.ptr != NULL && k->kid.len > 0U && !femu_slice_eq(k->kid, kid)) continue;
+    bool both = kid.ptr != NULL && k->kid.len > 0U;
+    if (!femu_auth_signer_key_tried(kid.ptr != NULL, k->kid.len > 0U, both && femu_slice_eq(k->kid, kid))) continue;
     verified = femu_rsa_verify_pkcs1_sha256(k->n_be, k->e_be, signing_input, sig);
   }
   if (!trusted_issuer || !verified) return kInvalid;

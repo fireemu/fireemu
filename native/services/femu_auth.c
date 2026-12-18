@@ -177,9 +177,6 @@ static void auth_hash_password_hex(const femu_services_t *svc, femu_slice_t pw, 
   out_hex[64] = '\0';
 }
 
-static bool ascii_case_eq(femu_slice_t a, femu_slice_t b) {
-  return femu_svc_ieq(a.ptr, a.len, b.ptr, b.len);
-}
 
 /* --- User Account Model & Serializer --- */
 
@@ -4577,9 +4574,6 @@ static bool auth_reply_proto_field_error(femu_arena_t *arena,
   return true;
 }
 
-static bool auth_batch_has_prefix(femu_slice_t text, femu_slice_t prefix) {
-  return text.len >= prefix.len && memcmp(text.ptr, prefix.ptr, prefix.len) == 0;
-}
 
 /* A decimal `i64` as Rust's `str::parse` reads it: an optional sign, then digits, no overflow. */
 static bool auth_text_i64(femu_slice_t text, int64_t *out) {
@@ -4631,7 +4625,7 @@ static bool auth_batch_rows_undecodable(const femu_json_val_t *rows,
     }
     for (size_t k = 0U; k < byte_count && type == NULL; k++) {
       const femu_json_val_t *v = femu_json_object_get(row, femu_slice_from_cstr(kBytes[k][0]));
-      if (v == NULL || v->kind != FEMU_JSON_STRING || auth_batch_has_prefix(v->u.str_val, femu_slice_from_cstr("fakeHash:")) ||
+      if (v == NULL || v->kind != FEMU_JSON_STRING || femu_svc_prefix(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)"fakeHash:", sizeof("fakeHash:") - 1U) ||
           femu_pwhash_base64_valid(v->u.str_val)) {
         continue;
       }
@@ -5057,7 +5051,7 @@ static const char *auth_batch_row_password(const femu_services_t *svc,
     plain = raw;
   } else if (hash_text.ptr == NULL) {
     return NULL;
-  } else if (auth_batch_has_prefix(hash_text, femu_slice_from_cstr(kFake))) {
+  } else if (femu_svc_prefix(hash_text.ptr, hash_text.len, (femu_slice_from_cstr(kFake)).ptr, (femu_slice_from_cstr(kFake)).len)) {
     size_t at = sizeof(kFake) - 1U;
     size_t mark = sizeof(kFakePassword) - 1U;
     while (at + mark <= hash_text.len && memcmp(hash_text.ptr + at, kFakePassword, mark) != 0) at++;
@@ -5517,15 +5511,15 @@ static int auth_artifact_item_cmp(const void *a, const void *b) {
 
 static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void *opaque) {
   auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
-  if (auth_batch_has_prefix(key, femu_slice_from_cstr("phone/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("phoneown/")) ||
-      auth_batch_has_prefix(key, femu_slice_from_cstr("email/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("emailown/")) ||
-      auth_batch_has_prefix(key, femu_slice_from_cstr("idp/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("idpown/")) ||
-      auth_batch_has_prefix(key, femu_slice_from_cstr("oidc/")) || femu_slice_eq(key, femu_slice_from_cstr("oidcseq")) ||
-      auth_batch_has_prefix(key, femu_slice_from_cstr("saml/")) || femu_slice_eq(key, femu_slice_from_cstr("samlseq")) ||
-      auth_batch_has_prefix(key, femu_slice_from_cstr("didp/")) || femu_slice_eq(key, femu_slice_from_cstr("didpseq")) ||
+  if (femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"phone/", sizeof("phone/") - 1U) || femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"phoneown/", sizeof("phoneown/") - 1U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"email/", sizeof("email/") - 1U) || femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"emailown/", sizeof("emailown/") - 1U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"idp/", sizeof("idp/") - 1U) || femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"idpown/", sizeof("idpown/") - 1U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"oidc/", sizeof("oidc/") - 1U) || femu_slice_eq(key, femu_slice_from_cstr("oidcseq")) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"saml/", sizeof("saml/") - 1U) || femu_slice_eq(key, femu_slice_from_cstr("samlseq")) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"didp/", sizeof("didp/") - 1U) || femu_slice_eq(key, femu_slice_from_cstr("didpseq")) ||
       femu_slice_eq(key, femu_slice_from_cstr(kAuthEmailOwnerSeq)) || auth_artifact_is_project_config_key(key)) return true;
-  if (!auth_batch_has_prefix(key, femu_slice_from_cstr("uid/"))) {
-    export->error = auth_batch_has_prefix(key, femu_slice_from_cstr("cfg/"))
+  if (!femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"uid/", sizeof("uid/") - 1U)) {
+    export->error = femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"cfg/", sizeof("cfg/") - 1U)
                         ? "unsupported Auth project settings edited during the run" : "unsupported additional Auth state";
     return false;
   }
@@ -11251,7 +11245,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         target_u.email_verified = a_ev;
         claim_email = true;
       }
-    } else if (a_ev && a_email.len > 0U && ascii_case_eq(target_u.email, a_email)) {
+    } else if (a_ev && a_email.len > 0U && femu_svc_ieq(target_u.email.ptr, target_u.email.len, a_email.ptr, a_email.len)) {
       target_u.email_verified = true;
     }
     if (oidc_verified) {
@@ -11493,7 +11487,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       recycled_old_phone = femu_slice_from_cstr("");
       claim_email = false;
       if (email_recycled) {
-        if (live_u.email_verified || !ascii_case_eq(live_u.email, a_email)) {
+        if (live_u.email_verified || !femu_svc_ieq(live_u.email.ptr, live_u.email.len, a_email.ptr, a_email.len)) {
           return auth_reply_invalid(arena, "FEDERATED_USER_ID_ALREADY_LINKED", out_status, out_reason, out_content_type, out_body);
         }
         live_u.password_hash = femu_slice_from_cstr("");
@@ -11519,7 +11513,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
             live_u.email_verified = a_ev;
             claim_email = true;
           }
-        } else if (a_ev && a_email.len > 0U && ascii_case_eq(live_u.email, a_email)) {
+        } else if (a_ev && a_email.len > 0U && femu_svc_ieq(live_u.email.ptr, live_u.email.len, a_email.ptr, a_email.len)) {
           live_u.email_verified = true;
         }
       }
@@ -12117,7 +12111,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         if (!found || (oob_uid.len > 0U && !femu_slice_eq(chk_uid, oob_uid)) || urec.token_version != uid_tver ||
-            (o_kind == 4U && has_orig_email && !ascii_case_eq(urec.email, orig_email))) {
+            (o_kind == 4U && has_orig_email && !femu_svc_ieq(urec.email.ptr, urec.email.len, orig_email.ptr, orig_email.len))) {
           return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
         }
       }
@@ -12747,8 +12741,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       bool stale_email =
           (o_kind == 3U && (jem_oob == NULL || jem_oob->kind != FEMU_JSON_STRING || jem_oob->u.str_val.len == 0U ||
-                            !ascii_case_eq(urec.email, jem_oob->u.str_val))) ||
-          (o_kind == 4U && has_orig_email && !ascii_case_eq(urec.email, orig_email));
+                            !femu_svc_ieq(urec.email.ptr, urec.email.len, jem_oob->u.str_val.ptr, jem_oob->u.str_val.len))) ||
+          (o_kind == 4U && has_orig_email && !femu_svc_ieq(urec.email.ptr, urec.email.len, orig_email.ptr, orig_email.len));
       if ((has_uid_tver && urec.token_version != uid_tver) || stale_email) {
         femu_cow_btree_t staged_rm;
         femu_btree_fork_view(&svc->auth_store, &staged_rm);

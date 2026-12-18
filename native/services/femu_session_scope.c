@@ -395,14 +395,7 @@ uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t 
 }
 
 bool femu_session_snap_name_ok(femu_slice_t name) {
-  if (name.len < 1U || name.len > FEMU_SESSION_SNAPSHOT_NAME_MAX) return false;
-  for (size_t i = 0U; i < name.len; i++) {
-    uint8_t ch = name.ptr[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-')) {
-      return false;
-    }
-  }
-  return true;
+  return femu_auth_prefixed_id_ok(name.ptr, name.len, (const uint8_t *)"", 0U, FEMU_SESSION_SNAPSHOT_NAME_MAX);
 }
 
 /* The index of `name` in the sorted list, or where it goes (`*found` says which). */

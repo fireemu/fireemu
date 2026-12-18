@@ -3,6 +3,10 @@
 #include <string.h>
 
 #include "femu_control_sessions.h"
+#include "femu_auth_project_scan.h"
+#include "femu_auth_token_scan.h"
+
+_Static_assert(FEMU_PJ_EMPTY == FEMU_PJ_M_NONE && FEMU_PJ_OTHER == FEMU_PJ_M_OTHER, "one code for empty and other texts");
 
 /* Another project served by the same daemon (a session of the control API, `femu_control_sessions.h`; reference
  * `fireemu-core-session/src/tenancy.rs`, identity_toolkit.rs `request_project` 3388-3411 and `api_key_project`
@@ -15,15 +19,18 @@
  * Session registration copies the sign-in baseline before publishing the named store. A path naming an unregistered project keeps the daemon's store for route validation.
  * The scope lasts one request. Its fork keeps the nodes alive through a session reset, restore or removal. */
 
-static bool pj_is(femu_slice_t s, const char *text) {
-  return femu_slice_eq(s, femu_slice_from_cstr(text));
-}
+/* A word of the tables below and its code in femu_auth_project_scan.h. */
+typedef struct {
+  const char *text;
+  uint8_t code;
+} pj_word_t;
 
-/* The project the path names: `[identitytoolkit.googleapis.com/|securetoken.googleapis.com/]{v1,v2,admin/v2,
- * emulator/v1}/projects/{p}...` (`routes::scoped_target`). */
 static femu_slice_t pj_path_project(const femu_rest_path_t *rp) {
   for (size_t i = 0U; i + 1U < rp->segment_count && i <= 3U; i++) {
-    if (pj_is(rp->segments[i], "projects") && rp->segments[i + 1U].len > 0U) return rp->segments[i + 1U];
+    if (femu_auth_text_is(rp->segments[i].ptr, rp->segments[i].len, (const uint8_t *)"projects", 8U) &&
+        rp->segments[i + 1U].len > 0U) {
+      return rp->segments[i + 1U];
+    }
   }
   return femu_slice_from_bytes(NULL, 0U);
 }
@@ -42,7 +49,10 @@ static femu_slice_t pj_selected(const femu_services_t *svc, const femu_http1_req
     if (owner == NULL) return none;
     project = femu_slice_from_cstr(owner);
   }
-  if (femu_slice_eq(project, default_project_id) || !femu_sessions_has_project(reg, project)) return none;
+  if (femu_auth_text_is(project.ptr, project.len, default_project_id.ptr, default_project_id.len) ||
+      !femu_sessions_has_project(reg, project)) {
+    return none;
+  }
   return project;
 }
 
@@ -123,96 +133,52 @@ bool auth_project_has_named_sessions(const femu_services_t *svc) {
   return reg != NULL && femu_sessions_count(reg) > 1U;
 }
 
-static bool pj_known_accounts_method(femu_slice_t cm) {
-  if (cm.len == 0U) return true;
-  static const char *const k_cm[] = {
-      "lookup", "batchCreate", "batchGet", "batchDelete", "delete", "update", "query", "sendOobCode",
-  };
-  for (size_t i = 0U; i < sizeof(k_cm) / sizeof(k_cm[0]); i++) {
-    if (pj_is(cm, k_cm[i])) return true;
-  }
-  return false;
-}
+static const pj_word_t kPjSegments[] = {
+    {"emulator", FEMU_PJ_EMULATOR},
+    {"v1", FEMU_PJ_V1},
+    {"projects", FEMU_PJ_PROJECTS},
+    {"tenants", FEMU_PJ_TENANTS},
+    {"identitytoolkit.googleapis.com", FEMU_PJ_HOST},
+    {"v2", FEMU_PJ_V2},
+    {"admin", FEMU_PJ_ADMIN},
+    {"accounts", FEMU_PJ_ACCOUNTS},
+    {"config", FEMU_PJ_CONFIG},
+    {"oobCodes", FEMU_PJ_OOB_CODES},
+    {"verificationCodes", FEMU_PJ_VERIFICATION_CODES},
+    {"totpCodes", FEMU_PJ_TOTP_CODES},
+    {"oauthIdpConfigs", FEMU_PJ_OAUTH_IDP},
+    {"defaultSupportedIdpConfigs", FEMU_PJ_DEFAULT_IDP},
+    {"inboundSamlConfigs", FEMU_PJ_SAML},
+};
 
-static bool pj_known_v2_idp_collection(femu_slice_t seg) {
-  return pj_is(seg, "oauthIdpConfigs") || pj_is(seg, "defaultSupportedIdpConfigs") || pj_is(seg, "inboundSamlConfigs");
-}
-
-static bool pj_known_emulator_tenant_resource(femu_slice_t seg) {
-  return pj_is(seg, "accounts") || pj_is(seg, "oobCodes") ||
-         pj_is(seg, "verificationCodes") || pj_is(seg, "totpCodes");
-}
-
-static bool pj_known_emulator_resource(femu_slice_t seg) {
-  return pj_is(seg, "config") || pj_known_emulator_tenant_resource(seg);
-}
+static const pj_word_t kPjMethods[] = {
+    {"createSessionCookie", FEMU_PJ_M_SESSION_COOKIE}, {"queryAccounts", FEMU_PJ_M_QUERY_ACCOUNTS},
+    {"lookup", FEMU_PJ_M_ACCOUNTS},                    {"batchCreate", FEMU_PJ_M_ACCOUNTS},
+    {"batchGet", FEMU_PJ_M_ACCOUNTS},                  {"batchDelete", FEMU_PJ_M_ACCOUNTS},
+    {"delete", FEMU_PJ_M_ACCOUNTS},                    {"update", FEMU_PJ_M_ACCOUNTS},
+    {"query", FEMU_PJ_M_ACCOUNTS},                     {"sendOobCode", FEMU_PJ_M_ACCOUNTS},
+};
 
 /* Exact match for project/tenant-scoped routes in Rust `identity_toolkit/routes.rs` (Pattern::Project, Tenant,
  * ProjectResource, TenantResource) so unknown paths like `/v1/projects/p/noSuchRoute` or `/v1/projects/p/accounts:bad`
- * are NOT treated as project-scoped. */
+ * are NOT treated as project-scoped. The words are read here; the routes are the proved femu_auth_project_scoped. */
 bool auth_project_path_has_project(const femu_rest_path_t *rp) {
-  if (rp->segment_count < 4U) return false;
-  const femu_slice_t *s = rp->segments;
-  /* emulator/v1/projects/{p}... */
-  if (pj_is(s[0], "emulator") && pj_is(s[1], "v1") && pj_is(s[2], "projects") &&
-      s[3].len > 0U && rp->custom_method.len == 0U) {
-    if (rp->segment_count == 5U) return pj_known_emulator_resource(s[4]);
-    if (rp->segment_count == 7U && pj_is(s[4], "tenants") && s[5].len > 0U) return pj_known_emulator_tenant_resource(s[6]);
-    return false;
+  /* Each of the first eight segments, then the custom method, gets the code of the first word it equals (the proved
+   * femu_auth_text_is): empty and other texts have their own codes. */
+  uint8_t codes[8] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U}, method = FEMU_PJ_M_NONE;
+  size_t n = rp->segment_count < 8U ? rp->segment_count : 8U;
+  for (size_t i = 0U; i <= n; i++) {
+    femu_slice_t text = i < n ? rp->segments[i] : rp->custom_method;
+    const pj_word_t *table = i < n ? kPjSegments : kPjMethods;
+    size_t count = i < n ? sizeof(kPjSegments) / sizeof(kPjSegments[0]) : sizeof(kPjMethods) / sizeof(kPjMethods[0]);
+    uint8_t code = text.len == 0U ? FEMU_PJ_EMPTY : FEMU_PJ_OTHER; /* FEMU_PJ_M_NONE and FEMU_PJ_M_OTHER are the same */
+    for (size_t w = 0U; w < count && code == FEMU_PJ_OTHER; w++) {
+      if (femu_auth_text_is(text.ptr, text.len, (const uint8_t *)table[w].text, strlen(table[w].text))) code = table[w].code;
+    }
+    if (i < n) codes[i] = code;
+    else method = code;
   }
-  if (!pj_is(s[0], "identitytoolkit.googleapis.com")) return false;
-  /* v1/projects/{p}... */
-  if (pj_is(s[1], "v1") && pj_is(s[2], "projects") && s[3].len > 0U) {
-    if (rp->segment_count == 4U) {
-      return pj_is(rp->custom_method, "createSessionCookie") || pj_is(rp->custom_method, "queryAccounts");
-    }
-    if (rp->segment_count == 5U && pj_is(s[4], "accounts")) {
-      return pj_known_accounts_method(rp->custom_method);
-    }
-    if (rp->segment_count == 6U && pj_is(s[4], "tenants") && s[5].len > 0U) {
-      return pj_is(rp->custom_method, "createSessionCookie");
-    }
-    if (rp->segment_count == 7U && pj_is(s[4], "tenants") && s[5].len > 0U && pj_is(s[6], "accounts")) {
-      return pj_known_accounts_method(rp->custom_method);
-    }
-    return false;
-  }
-  /* v2/projects/{p}... */
-  if (pj_is(s[1], "v2") && pj_is(s[2], "projects") && s[3].len > 0U) {
-    if (rp->custom_method.len != 0U) return false;
-    if (rp->segment_count == 5U) {
-      return pj_is(s[4], "tenants") || pj_is(s[4], "config") || pj_known_v2_idp_collection(s[4]);
-    }
-    if (rp->segment_count == 6U) {
-      return (pj_is(s[4], "tenants") || pj_known_v2_idp_collection(s[4])) && s[5].len > 0U;
-    }
-    if (rp->segment_count == 7U && pj_is(s[4], "tenants") && s[5].len > 0U) {
-      return pj_known_v2_idp_collection(s[6]);
-    }
-    if (rp->segment_count == 8U && pj_is(s[4], "tenants") && s[5].len > 0U && s[7].len > 0U) {
-      return pj_known_v2_idp_collection(s[6]);
-    }
-    return false;
-  }
-  /* admin/v2/projects/{p}... */
-  if (rp->segment_count >= 5U && pj_is(s[1], "admin") && pj_is(s[2], "v2") && pj_is(s[3], "projects") &&
-      s[4].len > 0U && rp->custom_method.len == 0U) {
-    if (rp->segment_count == 6U) {
-      return pj_is(s[5], "config") || pj_known_v2_idp_collection(s[5]);
-    }
-    if (rp->segment_count == 7U) {
-      return pj_known_v2_idp_collection(s[5]) && s[6].len > 0U;
-    }
-    return false;
-  }
-  /* identitytoolkit.googleapis.com/emulator/v1/projects/{p}... */
-  if (rp->segment_count >= 5U && pj_is(s[1], "emulator") && pj_is(s[2], "v1") && pj_is(s[3], "projects") &&
-      s[4].len > 0U && rp->custom_method.len == 0U) {
-    if (rp->segment_count == 6U) return pj_known_emulator_resource(s[5]);
-    if (rp->segment_count == 8U && pj_is(s[5], "tenants") && s[6].len > 0U) return pj_known_emulator_tenant_resource(s[7]);
-    return false;
-  }
-  return false;
+  return femu_auth_project_scoped(codes, rp->segment_count, method);
 }
 
 const femu_cow_btree_t *auth_project_store_for_api_key(const femu_services_t *svc, femu_slice_t api_key) {

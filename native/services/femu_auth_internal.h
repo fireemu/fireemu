@@ -10,6 +10,9 @@
 
 #include "femu_pwhash.h"
 #include "femu_services_internal.h"
+#include "femu_auth_oidc_scan.h"
+#include "femu_auth_token_scan.h"
+#include "femu_auth_text_scan.h"
 
 /* --- An Extra Route --- */
 
@@ -88,8 +91,8 @@ bool auth_idp_reply_error(const femu_services_t *svc, femu_arena_t *arena,
 void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, auth_idp_collection_t collection, femu_slice_t id);
 /* `pageSize`: a whole number (else 20), within 1 to 1000. */
 size_t auth_idp_page_size(const femu_qparams_t *qp);
-/* Whether a member is one this build keeps: at most 4096 bytes, no control character. */
-bool auth_idp_text_ok(femu_slice_t s);
+/* Whether a member is one this build keeps: `femu_auth_plain_text_ok` with AUTH_IDP_MAX_TEXT. */
+#define AUTH_IDP_MAX_TEXT 4096U
 /* `defaultSupportedIdpConfigs` (`femu_auth_default_idps.c`): the route's project and ID are parsed by
  * `femu_auth_providers_route`, which has checked the owner's credential. */
 bool auth_default_idp_handle(femu_services_t *svc,
@@ -239,13 +242,7 @@ const femu_profile_idp_issuer_t *auth_oidc_issuer(const femu_services_t *svc, fe
 
 /* --- `pendingToken` continuations (strict: `IdpContinuationPolicy::LocalBounded`) --- */
 
-#define FEMU_OIDC_AUTHORITY_SIGNED 1U
-#define FEMU_OIDC_AUTHORITY_FIXTURE 2U
-
-/* The authority's name (`idp_continuation_authority`), whose length counts toward the bounds. */
-static inline size_t oidc_authority_len(uint8_t authority) {
-  return authority == FEMU_OIDC_AUTHORITY_SIGNED ? sizeof("strict-signed-oidc-v1") - 1U : sizeof("fixture-idp-v1") - 1U;
-}
+/* FEMU_OIDC_AUTHORITY_SIGNED, FEMU_OIDC_AUTHORITY_FIXTURE and `oidc_authority_len` are in femu_auth_oidc_scan.h. */
 #define FEMU_OIDC_PENDING_TOKEN_MAX 256U
 
 /* One `signInWithIdp` request's continuation and reserved credential, kept by `femu_auth_dispatch_http1` around the

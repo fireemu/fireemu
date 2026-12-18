@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "femu_auth_internal.h"
+#include "femu_auth_import_scan.h"
 #include "femu_crypto.h"
 #include "femu_pwhash.h"
 
@@ -30,7 +31,7 @@ static bool imp_put_bytes(femu_sbuf_t *b, const char *name, femu_slice_t raw, fe
 }
 
 bool auth_password_hash_is_imported(femu_slice_t stored) {
-  return stored.len > 0U && stored.ptr[0] == (uint8_t)'{';
+  return femu_auth_hash_text_imported(stored.ptr, stored.len);
 }
 
 bool auth_imported_hash_encode(const femu_pwhash_spec_t *spec,
@@ -46,7 +47,7 @@ bool auth_imported_hash_encode(const femu_pwhash_spec_t *spec,
   bool ok = true;
   if (spec != NULL) {
     imp_put_uint(&b, "f", (uint64_t)spec->family);
-    imp_put_uint(&b, "o", spec->salt_first ? 1ULL : 0ULL);
+    imp_put_uint(&b, "o", (uint64_t)spec->salt_first);
     imp_put_uint(&b, "r", spec->rounds);
     imp_put_uint(&b, "m", spec->memory_cost);
     imp_put_uint(&b, "n", spec->log_n);
@@ -71,14 +72,6 @@ bool auth_imported_hash_encode(const femu_pwhash_spec_t *spec,
   return femu_sbuf_finish_arena(&b, out_stored);
 }
 
-/* A stored number within `max`. */
-static bool imp_uint(const femu_json_val_t *obj, const char *name, uint64_t max, uint64_t *out) {
-  const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(name));
-  if (v == NULL || v->kind != FEMU_JSON_INT64 || v->u.int64_val < 0LL || (uint64_t)v->u.int64_val > max) return false;
-  *out = (uint64_t)v->u.int64_val;
-  return true;
-}
-
 /* Stored bytes: 1 when read, 0 when the member is not what `encode` writes, -1 when the arena is exhausted. */
 static int imp_bytes(const femu_json_val_t *obj, const char *name, femu_arena_t *arena, femu_slice_t *out) {
   const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(name));
@@ -98,19 +91,23 @@ static int imp_decode(femu_slice_t stored,
   femu_slice_t copy = femu_svc_arena_dup(arena, stored);
   if (copy.ptr == NULL) return -1;
   if (femu_json_parse(copy, arena, &doc) != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) return 0;
-  uint64_t n[14];
+  /* Each stored number within its `max` (`femu_auth_imported_number_ok`); the unspecified algorithm 0 matches no
+   * password. */
+  uint64_t n[15];
   static const struct {
     const char *name;
     uint64_t max;
-  } kNumbers[14] = {{"a", FEMU_PWHASH_ARGON2}, {"f", FEMU_PWHASH_FAMILY_SHA512}, {"o", 1U},          {"r", UINT32_MAX},
+  } kNumbers[15] = {{"a", FEMU_PWHASH_ARGON2}, {"f", FEMU_PWHASH_FAMILY_SHA512}, {"o", 1U},          {"r", UINT32_MAX},
                     {"m", UINT8_MAX},          {"n", UINT8_MAX},                 {"b", UINT32_MAX},  {"p", UINT32_MAX},
                     {"d", UINT32_MAX},         {"t", FEMU_ARGON2_ID},            {"w", UINT32_MAX},  {"i", UINT32_MAX},
-                    {"k", UINT32_MAX},         {"l", UINT32_MAX}};
-  uint64_t hash_len = 0ULL;
-  for (size_t i = 0U; i < 14U; i++) {
-    if (!imp_uint(&doc, kNumbers[i].name, kNumbers[i].max, &n[i])) return 0;
+                    {"k", UINT32_MAX},         {"l", UINT32_MAX},                {"h", UINT32_MAX}};
+  for (size_t i = 0U; i < 15U; i++) {
+    const femu_json_val_t *v = femu_json_object_get(&doc, femu_slice_from_cstr(kNumbers[i].name));
+    bool is_int = v != NULL && v->kind == FEMU_JSON_INT64;
+    if (!femu_auth_imported_number_ok(is_int, is_int ? v->u.int64_val : 0, kNumbers[i].max)) return 0;
+    n[i] = (uint64_t)v->u.int64_val;
   }
-  if (n[0] == 0ULL || !imp_uint(&doc, "h", UINT32_MAX, &hash_len)) return 0;
+  if (n[0] == 0ULL) return 0;
   memset(spec, 0, sizeof(*spec));
   spec->algorithm = (femu_pwhash_algorithm_t)n[0];
   spec->family = (femu_pwhash_family_t)n[1];
@@ -126,14 +123,17 @@ static int imp_decode(femu_slice_t stored,
   spec->iterations = (uint32_t)n[11];
   spec->memory_kib = (uint32_t)n[12];
   spec->parallelism = (uint32_t)n[13];
-  spec->hash_len = (uint32_t)hash_len;
-  int read = imp_bytes(&doc, "key", arena, &spec->key);
-  if (read == 1) read = imp_bytes(&doc, "sep", arena, &spec->separator);
-  if (read == 1) read = imp_bytes(&doc, "ad", arena, &spec->associated_data);
-  if (read == 1) read = imp_bytes(&doc, "hash", arena, hash);
-  if (read == 1) read = imp_bytes(&doc, "salt", arena, salt);
+  spec->hash_len = (uint32_t)n[14];
+  const char *names[5] = {"key", "sep", "ad", "hash", "salt"};
+  femu_slice_t *outs[5] = {&spec->key, &spec->separator, &spec->associated_data, hash, salt};
+  int read = 1;
+  for (size_t i = 0U; i < 5U && read == 1; i++) read = imp_bytes(&doc, names[i], arena, outs[i]);
   return read;
 }
+
+_Static_assert(AUTH_IMPORTED_NO_MATCH == FEMU_AUTH_IMPORTED_STEP_NO_MATCH && AUTH_IMPORTED_FAILURE == FEMU_AUTH_IMPORTED_STEP_FAILURE &&
+                   AUTH_IMPORTED_OOM == FEMU_AUTH_IMPORTED_STEP_OOM && FEMU_AUTH_IMPORTED_STEP_DERIVE > AUTH_IMPORTED_OOM,
+               "the steps of femu_auth_imported_step are verdicts");
 
 /* A test build counts the derivations: the service is single-threaded, so each one holds every other request for
  * its duration, and the tests pin how many a request can cause (`test_strict_auth_4_one_derivation`). */
@@ -148,12 +148,13 @@ auth_imported_verdict_t auth_imported_hash_check(bool strict, femu_slice_t store
   femu_pwhash_spec_t spec;
   femu_slice_t hash, salt;
   int read = imp_decode(stored, arena, &spec, &hash, &salt);
-  if (read < 0) return AUTH_IMPORTED_OOM;
-  if (read == 0) return AUTH_IMPORTED_NO_MATCH;
-  /* An HMAC without a key cannot be computed: production accepts HMAC_SHA512 so at import and fails the sign-in. */
-  if (spec.algorithm == FEMU_PWHASH_HMAC && spec.key.len == 0U) return AUTH_IMPORTED_FAILURE;
-  /* Outside the work bounds nothing is derived: strict fails the sign-in, the emulator profile answers no match. */
-  if (!femu_pwhash_within_work_bounds(&spec, hash)) return strict ? AUTH_IMPORTED_FAILURE : AUTH_IMPORTED_NO_MATCH;
+  /* An HMAC without a key cannot be computed: production accepts HMAC_SHA512 so at import and fails the sign-in.
+   * Outside the work bounds nothing is derived: strict fails the sign-in, the emulator profile answers no match.
+   * The spec is read only when it was decoded, and the bounds only when they decide. */
+  bool hmac_without_key = read == 1 && spec.algorithm == FEMU_PWHASH_HMAC && spec.key.len == 0U;
+  bool within = read == 1 && !hmac_without_key && femu_pwhash_within_work_bounds(&spec, hash);
+  uint32_t step = femu_auth_imported_step((int32_t)read, hmac_without_key, within, strict);
+  if (step != FEMU_AUTH_IMPORTED_STEP_DERIVE) return (auth_imported_verdict_t)step;
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   g_imp_derivations++;
 #endif
