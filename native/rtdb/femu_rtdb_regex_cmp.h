@@ -89,17 +89,4 @@ static inline bool femu_rtdb_regex_edge_can_join(uint32_t prev_to, uint16_t prev
   return prev_to == to && (uint32_t)prev_hi + 1U == lo;
 }
 
-/* Whether a sorted edge [edge_lo, *] -> edge_to overlaps or adjoins [*, last_hi] -> last_to (graph_reduce_edges). */
-static inline bool femu_rtdb_regex_edge_merges(uint32_t last_to, uint16_t last_hi, uint32_t edge_to, uint16_t edge_lo)
-  _ensures(return == (last_to == edge_to && (_specint)edge_lo <= (_specint)last_hi + 1))
-{
-  return last_to == edge_to && (uint32_t)edge_lo <= (uint32_t)last_hi + 1U;
-}
-
-static inline uint16_t femu_rtdb_regex_edge_max_hi(uint16_t a, uint16_t b)
-  _ensures(return == (a > b ? a : b))
-{
-  return a > b ? a : b;
-}
-
 #endif

@@ -1,6 +1,6 @@
 #ifndef FEMU_RTDB_REGEX_LOGIC_H
 #define FEMU_RTDB_REGEX_LOGIC_H
-/* Proved automata, minimization, counted-repeat, reader, and UTF-16 decisions for femu_rtdb_rules_regex.c. */
+/* Proved automata, counted-repeat, AST, reader, and pattern-encoding decisions for femu_rtdb_rules_regex.c. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,20 +29,6 @@ static inline uint32_t femu_rtdb_regex_sig_pack(uint16_t lo, uint16_t hi)
   return (uint32_t)lo * 65536U + (uint32_t)hi;
 }
 
-/* Whether a block has only one incoming signature covering all its states, so it does not split (graph_refine). */
-static inline bool femu_rtdb_regex_split_noop(size_t groups, size_t touched, size_t block_count)
-  _ensures(return == (groups == 1 && touched == block_count))
-{
-  return groups == 1U && touched == block_count;
-}
-
-/* Whether the untouched remainder stays as the original block during Hopcroft splitting (graph_refine). */
-static inline bool femu_rtdb_regex_split_rest_stays(size_t rest_count, size_t largest_len)
-  _ensures(return == (rest_count > largest_len))
-{
-  return rest_count > largest_len;
-}
-
 /* Early shortcut for automaton_counted: 0 = run symbolic walk, 1 = empty graph, 2 = empty word, 3 = minimize child. */
 static inline uint8_t femu_rtdb_regex_counted_shortcut(bool unbounded, uint32_t min, uint32_t max, bool no_word)
   _ensures(return <= 3)
@@ -59,6 +45,26 @@ static inline uint8_t femu_rtdb_regex_counted_shortcut(bool unbounded, uint32_t 
   if (min == 1U && max == 1U) return 3U;
   if (min > 1U && min == max && no_word) return 1U;
   return 0U;
+}
+
+/* Builds the initial counted-repeat subset key into `first[0..4)` and returns its length (2 or 4) (automaton_counted). */
+static inline size_t femu_rtdb_regex_counted_init_key(uint32_t min, bool nullable, uint32_t initial,
+                                                      _array uint32_t *first)
+  _requires(first._length == 4)
+  _ensures(first._length == 4)
+  _ensures((min == 0 || nullable) ==> (return == 2 && first[0] == 0 && first[1] == 0))
+  _ensures((min != 0 && !nullable) ==> (return == 4 && first[0] == 3 && first[1] == 1 && first[2] == 0 && first[3] == initial))
+{
+  if (min == 0U || nullable) {
+    first[0] = 0U;
+    first[1] = 0U;
+    return 2U;
+  }
+  first[0] = 3U;
+  first[1] = 1U;
+  first[2] = 0U;
+  first[3] = initial;
+  return 4U;
 }
 
 /* Whether KEY_ROOT accepts (counted_accepts). */
@@ -95,6 +101,49 @@ static inline uint8_t femu_rtdb_regex_counted_copy_action(uint32_t copy, uint32_
   return unbounded ? 2U : 0U;
 }
 
+/* Restart decision for KEY_NULLABLE in counted_next: whether to push (start_target, first_accept + 1) and/or tail. */
+static inline void femu_rtdb_regex_counted_nullable_restart(uint32_t first_accept, uint32_t bound, bool unbounded,
+                                                            uint32_t start_target, _out bool *add_pair,
+                                                            _out uint32_t *pair_copy, _out bool *add_tail)
+  _ensures(*add_pair == (first_accept < bound && start_target != 4294967295 && (_specint)first_accept + 1 < (_specint)bound))
+  _ensures(*add_pair ==> (_specint)*pair_copy == (_specint)first_accept + 1)
+  _ensures(!*add_pair ==> *pair_copy == 0)
+  _ensures(*add_tail == (first_accept < bound && start_target != 4294967295 && unbounded))
+{
+  *add_pair = false;
+  *pair_copy = 0U;
+  *add_tail = false;
+  if (first_accept < bound && start_target != 4294967295U) {
+    if (first_accept + 1U < bound) {
+      *add_pair = true;
+      *pair_copy = first_accept + 1U;
+    }
+    if (unbounded) {
+      *add_tail = true;
+    }
+  }
+}
+
+/* Extracts the child source state from a pair (p0, p1) in counted_points. Returns true iff the pair contributes one. */
+static inline bool femu_rtdb_regex_counted_pair_source(uint32_t kind, uint32_t bound, uint32_t p0, uint32_t p1,
+                                                       _out uint32_t *out_state)
+  _ensures(return == ((kind == 2 && p1 < bound) || kind == 3))
+  _ensures((kind == 2 && p1 < bound) ==> *out_state == p0)
+  _ensures(kind == 3 ==> *out_state == p1)
+  _ensures(!return ==> *out_state == 0)
+{
+  if (kind == 2U && p1 < bound) {
+    *out_state = p0;
+    return true;
+  }
+  if (kind == 3U) {
+    *out_state = p1;
+    return true;
+  }
+  *out_state = 0U;
+  return false;
+}
+
 /* End of the current alphabetic/non-alphabetic sub-range in mode_range. */
 static inline uint16_t femu_rtdb_regex_mode_range_end(uint32_t run, uint16_t hi)
   _requires(run <= 65535)
@@ -111,34 +160,43 @@ static inline bool femu_rtdb_regex_ast_is_simple(uint8_t kind)
   return kind == 2U || kind == 3U;
 }
 
+/* Dispatch for ast_concat: 0 = join(a, b), 1 = join(a.b, b) into a, 2 = join(a, b.a) into b, 3 = new A_CONCAT. */
+static inline uint8_t femu_rtdb_regex_ast_concat_action(uint8_t a_kind, uint8_t a_b_kind, uint8_t b_kind,
+                                                        uint8_t b_a_kind)
+  _ensures(return <= 3)
+  _ensures(((a_kind == 2 || a_kind == 3) && (b_kind == 2 || b_kind == 3)) ==> return == 0)
+  _ensures((!((a_kind == 2 || a_kind == 3) && (b_kind == 2 || b_kind == 3)) &&
+            a_kind == 6 && (a_b_kind == 2 || a_b_kind == 3) && (b_kind == 2 || b_kind == 3)) ==> return == 1)
+  _ensures((!((a_kind == 2 || a_kind == 3) && (b_kind == 2 || b_kind == 3)) &&
+            !(a_kind == 6 && (a_b_kind == 2 || a_b_kind == 3) && (b_kind == 2 || b_kind == 3)) &&
+            b_kind == 6 && (a_kind == 2 || a_kind == 3) && (b_a_kind == 2 || b_a_kind == 3)) ==> return == 2)
+  _ensures((!((a_kind == 2 || a_kind == 3) && (b_kind == 2 || b_kind == 3)) &&
+            !(a_kind == 6 && (a_b_kind == 2 || a_b_kind == 3) && (b_kind == 2 || b_kind == 3)) &&
+            !(b_kind == 6 && (a_kind == 2 || a_kind == 3) && (b_a_kind == 2 || b_a_kind == 3))) ==> return == 3)
+{
+  bool a_s = femu_rtdb_regex_ast_is_simple(a_kind);
+  bool b_s = femu_rtdb_regex_ast_is_simple(b_kind);
+  if (a_s && b_s) return 0U;
+  if (a_kind == 6U && femu_rtdb_regex_ast_is_simple(a_b_kind) && b_s) return 1U;
+  if (b_kind == 6U && a_s && femu_rtdb_regex_ast_is_simple(b_a_kind)) return 2U;
+  return 3U;
+}
+
+/* AST node arity for compile's worklist: 0 = leaf, 1 = unary, 2 = binary intersection, 3 = n-ary union/concat. */
+static inline uint8_t femu_rtdb_regex_ast_arity(uint8_t kind)
+  _ensures(return == ((kind == 5 || kind == 6) ? 3 : kind == 7 ? 2 : (kind >= 8 && kind <= 12) ? 1 : 0))
+{
+  if (kind == 5U || kind == 6U) return 3U;
+  if (kind == 7U) return 2U;
+  if (kind >= 8U && kind <= 12U) return 1U;
+  return 0U;
+}
+
 /* Whether a string at `a_at` of length `a_len` ends right at `pool_len` (string_join). */
 static inline bool femu_rtdb_regex_string_ends_pool(uint32_t a_at, uint32_t a_len, size_t pool_len)
   _ensures(return == ((_specint)a_at + a_len == pool_len))
 {
   return pool_len >= a_at && pool_len - a_at == a_len;
-}
-
-/* Whether `units[at]` exists and equals `unit` (peek_is). */
-static inline bool femu_rtdb_regex_peek_is(_array const uint16_t *units, size_t count, size_t at, uint16_t unit)
-  _requires(units._length == count)
-  _ensures(return == (at < count && units[at] == unit))
-{
-  return at < count && units[at] == unit;
-}
-
-/* Whether `units[at]` exists and is an ASCII decimal digit '0'..'9' (is_digit). */
-static inline bool femu_rtdb_regex_is_digit_at(_array const uint16_t *units, size_t count, size_t at)
-  _requires(units._length == count)
-  _ensures(return == (at < count && units[at] >= 48 && units[at] <= 57))
-{
-  return at < count && units[at] >= 48U && units[at] <= 57U;
-}
-
-/* Whether `{min,max}` bounds are rejected under strict mode (read_repeat). */
-static inline bool femu_rtdb_regex_repeat_bounds_bad(bool strict, bool bounded, uint32_t min, uint32_t max)
-  _ensures(return == (strict && bounded && min > max))
-{
-  return strict && bounded && min > max;
 }
 
 /* Shorthand escape classification: 0=none, 1='d', 2='D', 3='w', 4='W', 5='s'/'S' syntax error (read_shorthand). */
@@ -160,32 +218,35 @@ static inline bool femu_rtdb_regex_class_range_bad(bool strict, bool ignore_case
   return strict && !ignore_case && first > last;
 }
 
-/* Whether a unit is a disallowed bare metacharacter in strict mode (read_atom). */
-static inline bool femu_rtdb_regex_strict_atom_bad(uint16_t unit)
-  _ensures(return == (unit == 124 || unit == 41 || unit == 42 || unit == 43 || unit == 63 || unit == 123))
+/* Classifies the atom at `units[at]` (read_atom):
+ * 0 = syntax error (EOF, unescaped anchor '^'/'$', or strict bare metacharacter),
+ * 1 = '.' (A_ANY), 2 = '[' (class), 3 = '\\' (escape), 4 = plain literal unit. */
+static inline uint8_t femu_rtdb_regex_classify_atom(_array const uint16_t *units, size_t count, size_t at, bool strict)
+  _requires(units._length == count)
+  _ensures(return <= 4)
+  _ensures(at >= count ==> return == 0)
+  _ensures(at < count ==>
+           return == (units[at] == 46 ? 1 : units[at] == 91 ? 2 : units[at] == 92 ? 3 :
+                      (units[at] == 36 || units[at] == 94 ||
+                       (strict && (units[at] == 124 || units[at] == 41 || units[at] == 42 ||
+                                   units[at] == 43 || units[at] == 63 || units[at] == 123))) ? 0 : 4))
 {
-  return unit == 124U || unit == 41U || unit == 42U || unit == 43U || unit == 63U || unit == 123U;
+  if (at >= count) return 0U;
+  uint16_t u = units[at];
+  if (u == 46U) return 1U;
+  if (u == 91U) return 2U;
+  if (u == 92U) return 3U;
+  if (u == 36U || u == 94U) return 0U;
+  if (strict && (u == 124U || u == 41U || u == 42U || u == 43U || u == 63U || u == 123U)) return 0U;
+  return 4U;
 }
 
-/* Whether a unit is an unescaped anchor '^' (94) or '$' (36) (read_atom). */
-static inline bool femu_rtdb_regex_is_anchor(uint16_t unit)
-  _ensures(return == (unit == 36 || unit == 94))
+/* Whether `read_expression` has reached the end of the current group or pattern (`at >= count || units[at] == ')'`). */
+static inline bool femu_rtdb_regex_expr_stops(_array const uint16_t *units, size_t count, size_t at)
+  _requires(units._length == count)
+  _ensures(return == (at >= count || units[at] == 41))
 {
-  return unit == 36U || unit == 94U;
-}
-
-/* Strips leading '^' and trailing '$' from `pattern[0..len)` into `[start, end)` (regex_run). */
-static inline void femu_rtdb_regex_anchors(_array const uint32_t *pattern, size_t len, _out size_t *start,
-                                           _out size_t *end)
-  _requires(pattern._length == len)
-  _ensures(*start == ((len > 0 && pattern[0] == 94) ? 1 : 0))
-  _ensures(*end == ((len > *start && pattern[len - 1] == 36) ? len - 1 : len))
-  _ensures(*start <= *end && *end <= len)
-{
-  size_t s = len > 0U && pattern[0] == 94U ? 1U : 0U;
-  size_t e = len > s && pattern[len - 1U] == 36U ? len - 1U : len;
-  *start = s;
-  *end = e;
+  return at >= count || units[at] == 41U;
 }
 
 /* Whether `(2 * len + 8) * 2` bytes fit in `limit` without wrapping (regex_run). */
@@ -196,22 +257,90 @@ static inline bool femu_rtdb_regex_units_buf_fits(uint64_t len, uint64_t limit)
   return len <= (limit / 2U - 8U) / 2U;
 }
 
-/* High surrogate UTF-16 code unit for a supplementary scalar value c in [0x10000, 0x10FFFF] (regex_run). */
-static inline uint16_t femu_rtdb_regex_utf16_high(uint32_t c)
-  _requires(c >= 65536 && c <= 1114111)
-  _ensures((_specint)return == 55296 + ((_specint)c - 65536) / 1024)
-  _ensures(return >= 55296 && return <= 56319)
+/* Encodes one Unicode scalar value `c <= 0x10FFFF` into 1 or 2 UTF-16 code units at `units[at..]` and returns
+ * the number of units written (1 or 2). Called by femu_rtdb_regex_encode_pattern. */
+static inline size_t femu_rtdb_regex_encode_scalar(uint32_t c, _array uint16_t *units, size_t at, size_t cap)
+  _requires(c <= 1114111 && units._length == cap && at + 2 <= cap)
+  _ensures(units._length == cap)
+  _ensures(_forall(size_t k, (k < at || k >= at + return) && k < cap ==> units[k] == _old(units[k])))
+  _ensures(c < 65536 ==> (return == 1 && (_specint)units[at] == (_specint)c))
+  _ensures(c >= 65536 ==>
+           (return == 2 && (_specint)units[at] == 55296 + ((_specint)c - 65536) / 1024 &&
+            (_specint)units[at + 1] == 56320 + ((_specint)c - 65536) % 1024))
 {
-  return (uint16_t)(55296U + (c - 65536U) / 1024U);
+  (void)cap;
+  if (c >= 65536U) {
+    uint32_t v = c - 65536U;
+    units[at] = (uint16_t)(55296U + v / 1024U);
+    units[at + 1U] = (uint16_t)(56320U + v % 1024U);
+    return 2U;
+  }
+  units[at] = (uint16_t)c;
+  return 1U;
 }
 
-/* Low surrogate UTF-16 code unit for a supplementary scalar value c in [0x10000, 0x10FFFF] (regex_run). */
-static inline uint16_t femu_rtdb_regex_utf16_low(uint32_t c)
-  _requires(c >= 65536 && c <= 1114111)
-  _ensures((_specint)return == 56320 + ((_specint)c - 65536) % 1024)
-  _ensures(return >= 56320 && return <= 57343)
+/* Strips leading '^' and trailing '$' from `pattern[0..len)`, wraps unanchored ends with ".*", and encodes all
+ * scalar values into UTF-16 code units in `units[0..cap)`. Returns the exact number of UTF-16 units written (regex_run). */
+_include_pulse(RtdbRegexEncode,
+  module S = FStar.Seq
+  module U32 = FStar.UInt32
+  let scalar_len (c: U32.t) : nat = if U32.v c >= 65536 then 2 else 1
+  let rec encoded_len (p: S.seq U32.t) (from: nat) (to: nat) : Tot nat (decreases (if to > from then to - from else 0)) =
+    if to <= from || to > S.length p then 0
+    else encoded_len p from (to - 1) + scalar_len (S.index p (to - 1))
+  let encoded_total (p: S.seq U32.t) : nat =
+    let len = S.length p in
+    let s = if len > 0 && U32.v (S.index p 0) = 94 then 1 else 0 in
+    let e = if len > s && U32.v (S.index p (len - 1)) = 36 then len - 1 else len in
+    (if s = 0 then 2 else 0) + encoded_len p s e + (if e = len then 2 else 0)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+static inline size_t femu_rtdb_regex_encode_pattern(_array const uint32_t *pattern, size_t len, _array uint16_t *units,
+                                                    size_t cap)
+  _requires(pattern._length == len && units._length == cap)
+  _requires((_specint)cap >= 2 * (_specint)len + 4)
+  _requires(_forall(size_t i, i < len ==> pattern[i] <= 1114111))
+  _ensures(units._length == cap && return <= cap)
+  _ensures((!(len > 0 && pattern[0] == 94)) ==> (return >= 2 && units[0] == 46 && units[1] == 42))
+  _ensures((!(len > ((len > 0 && pattern[0] == 94) ? 1 : 0) && pattern[len - 1] == 36)) ==>
+           (return >= 2 && units[return - 2] == 46 && units[return - 1] == 42))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbRegexEncode.encoded_total (reveal val_pattern)))
 {
-  return (uint16_t)(56320U + (c - 65536U) % 1024U);
+  size_t start = len > 0U && pattern[0] == 94U ? 1U : 0U;
+  size_t end = len > start && pattern[len - 1U] == 36U ? len - 1U : len;
+  bool lead = start == 0U;
+  bool trail = end == len;
+  size_t count = 0U;
+  if (lead) {
+    units[0] = 46U;
+    units[1] = 42U;
+    count = 2U;
+  } else {
+    count = 0U;
+  }
+  size_t i = start;
+  while (i < end)
+    _invariant(start <= i && i <= end && end <= len && pattern._length == len && units._length == cap)
+    _invariant(start == (len > 0 && pattern[0] == 94 ? 1 : 0))
+    _invariant(end == (len > start && pattern[len - 1] == 36 ? len - 1 : len))
+    _invariant(lead == (start == 0) && trail == (end == len))
+    _invariant((_specint)cap >= 2 * (_specint)len + 4)
+    _invariant(_forall(size_t k, k < len ==> pattern[k] <= 1114111))
+    _invariant((_specint)count <= (lead ? 2 : 0) + 2 * (_specint)(i - start))
+    _invariant(lead ==> (count >= 2 && units[0] == 46 && units[1] == 42))
+    _invariant((_Bool)_inline_pulse(
+      SizeT.v $(count) == (if $(lead) then 2 else 0) + RtdbRegexEncode.encoded_len (reveal val_pattern) (SizeT.v $(start)) (SizeT.v $(i))))
+    _decreases(end - i)
+  {
+    count = count + femu_rtdb_regex_encode_scalar(pattern[i], units, count, cap);
+    i = i + 1U;
+  }
+  if (trail) {
+    units[count] = 46U;
+    units[count + 1U] = 42U;
+    return count + 2U;
+  }
+  return count;
 }
 
 #endif

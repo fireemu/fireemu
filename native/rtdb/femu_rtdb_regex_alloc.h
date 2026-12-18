@@ -151,14 +151,6 @@ static inline uint32_t femu_rtdb_regex_interval_hi(size_t idx, size_t count, uin
   return idx + 1U < count ? next_point - 1U : 65535U;
 }
 
-/* Upper end of a state interval clipped to a row run [*, next_start - 1] (graph_run_targets). */
-static inline uint32_t femu_rtdb_regex_run_hi(uint32_t end, uint32_t next_start)
-  _requires(next_start >= 1)
-  _ensures(return == (end < next_start ? end : next_start - 1))
-{
-  return end < next_start ? end : next_start - 1U;
-}
-
 /* Radix-sort byte key extraction for event_t.at at shift 0, 8, or 16 (events_sort). */
 static inline uint32_t femu_rtdb_regex_radix_byte(uint32_t at, uint32_t shift)
   _requires(shift == 0 || shift == 8 || shift == 16)
