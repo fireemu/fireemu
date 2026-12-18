@@ -35,11 +35,28 @@ _include_pulse(RtdbSplitMix,
     let z1 = mul_mod (logxor z (shift_right z 30ul)) 0xBF58476D1CE4E5B9uL in
     let z2 = mul_mod (logxor z1 (shift_right z1 27ul)) 0x94D049BB133111EBuL in
     logxor z2 (shift_right z2 31ul)
+  let rec steps (r: FStar.UInt64.t) (n: nat) : Tot FStar.UInt64.t (decreases n) =
+    if n = 0 then r else step (steps r (n - 1))
+  let digit (r: FStar.UInt64.t) : FStar.UInt8.t = FStar.Int.Cast.uint64_to_uint8 (FStar.UInt64.shift_right (mix r) 58ul)
+  let steps_succ (r: FStar.UInt64.t) (n: nat) : Lemma (steps r (n + 1) == step (steps r n)) [SMTPat (steps r (n + 1))] = ()
+  let digit_lt_64 (r: FStar.UInt64.t) : Lemma (FStar.UInt8.v (digit r) < 64) [SMTPat (digit r)] =
+    FStar.UInt.shift_right_value_lemma #64 (FStar.UInt64.v (mix r)) 58;
+    FStar.Math.Lemmas.lemma_div_lt_nat (FStar.UInt64.v (mix r)) 64 58;
+    assert_norm (pow2 6 == 64);
+    assert_norm (pow2 8 == 256);
+    FStar.Math.Lemmas.small_mod (FStar.UInt64.v (FStar.UInt64.shift_right (mix r) 58ul)) 256
+  let next_digit (r0: FStar.UInt64.t) (n: nat) (z: FStar.UInt64.t)
+    : Lemma (requires z == mix (step (steps r0 n)))
+            (ensures (FStar.Int.Cast.uint64_to_uint8 (FStar.UInt64.shift_right z 58ul) == digit (steps r0 (n + 1)))
+                     /\ (FStar.UInt8.v (digit (steps r0 (n + 1))) < 64) /\ (step (steps r0 n) == steps r0 (n + 1))) =
+    digit_lt_64 (steps r0 (n + 1))
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
 uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen)
   _ensures((_Bool)_inline_pulse($(gen->rng) = RtdbSplitMix.step $(_old(gen->rng))))
-  _ensures((_Bool)_inline_pulse($(return) = RtdbSplitMix.mix $(gen->rng)));
+  _ensures((_Bool)_inline_pulse($(return) = RtdbSplitMix.mix $(gen->rng)))
+  _ensures(gen->last_time == _old(gen->last_time))
+  _ensures((_Bool)_inline_pulse(Seq.equal $(gen->last_random) $(_old(gen->last_random))));
 
 /* --- C-with-PAL kernels --- */
 
@@ -61,7 +78,9 @@ void femu_rtdb_push_id_stamp_digits(uint64_t time, _array uint8_t *out, size_t o
 /* --- Generator API --- */
 
 /* A generator whose random characters come from `seed` (`PushIdGenerator::new`). */
-void femu_rtdb_push_id_init(femu_rtdb_push_id_gen_t *gen, uint64_t seed);
+void femu_rtdb_push_id_init(femu_rtdb_push_id_gen_t *gen, uint64_t seed)
+  _ensures(gen->last_time == 0 && gen->rng == seed)
+  _ensures(_forall(size_t k, k < 12 ==> gen->last_random[k] == 0));
 
 /* A generator that last produced an id at `last_time` with `last_random` (each digit below 64). False (and `*gen`
  * untouched) when a digit is 64 or more. */

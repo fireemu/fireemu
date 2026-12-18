@@ -539,7 +539,7 @@ verify_kernel "femu_rtdb_query_all" "native/rtdb/femu_rtdb_query.c" bound_kind_f
 verify_kernel "femu_rtdb_number_all" "native/rtdb/femu_rtdb_number.c" femu_rtdb_number_int i64_add_fits
 verify_kernel "femu_rtdb_rest_access" "native/rtdb/femu_rtdb_rest.c" response_within_limit rules_mode_allows bypasses range_is_ranged start_selects_all requester_of coverage_over
 verify_kernel "femu_rtdb_sse_query_all" "native/rtdb/femu_rtdb_sse_query.h" femu_rtdb_sse_bound_key_len
-verify_kernel "femu_rtdb_push_id_all" "native/rtdb/femu_rtdb_push_id.c" femu_rtdb_split_mix
+verify_kernel "femu_rtdb_push_id_all" "native/rtdb/femu_rtdb_push_id.c" femu_rtdb_split_mix femu_rtdb_push_id_init fresh_random
 verify_kernel "femu_rtdb_options_all" "native/rtdb/femu_rtdb_options.h" femu_rtdb_options_init
 verify_kernel "femu_rtdb_ws_order" "native/rtdb/femu_rtdb_ws_order.h" femu_rtdb_ws_order
 verify_kernel "femu_rtdb_regex_guard" "native/rtdb/femu_rtdb_rules_regex.c" guard_exceeded word_exceeds_guard strings_adjacent_at_end u32_unique

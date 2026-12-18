@@ -51,17 +51,53 @@ uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen) {
   return z ^ (z >> 31);
 }
 
+void femu_rtdb_push_id_init(femu_rtdb_push_id_gen_t *gen, uint64_t seed) {
+  gen->last_time = 0U;
+  gen->rng = seed;
+  size_t i = 0U;
+  while (i < FEMU_RTDB_PUSH_ID_RANDOM_LEN)
+    _invariant(i <= 12 && gen->last_time == 0 && gen->rng == seed)
+    _invariant(_forall(size_t k, k < i ==> gen->last_random[k] == 0))
+    _decreases(12 - i)
+  {
+    gen->last_random[i] = 0U;
+    i = i + 1U;
+  }
+}
+
+/* Twelve fresh digits: digit `k` is the top six bits of the SplitMix64 output after `k + 1` steps from the state, which
+ * ends twelve steps on (each digit below 64, as femu_rtdb_push_id_increment_random requires). */
+static void fresh_random(femu_rtdb_push_id_gen_t *gen)
+  _ensures((_Bool)_inline_pulse($(gen->rng) = RtdbSplitMix.steps $(_old(gen->rng)) 12))
+  _ensures((_Bool)_inline_pulse(Seq.length $(gen->last_random) = 12 /\ (forall (k: nat). k < 12 ==>
+             Seq.index $(gen->last_random) k = RtdbSplitMix.digit (RtdbSplitMix.steps $(_old(gen->rng)) (k + 1)))))
+  _ensures(_forall(size_t k, k < 12 ==> gen->last_random[k] < 64))
+  _ensures(gen->last_time == _old(gen->last_time))
+{
+  const uint64_t start = gen->rng; /* (ghost: names the old state inside the loop) */
+  (void)start;
+  size_t i = 0U;
+  while (i < FEMU_RTDB_PUSH_ID_RANDOM_LEN)
+    _invariant(i <= 12 && gen->last_time == _old(gen->last_time) && start == _old(gen->rng))
+    _invariant((_Bool)_inline_pulse($(gen->rng) = RtdbSplitMix.steps $(_old(gen->rng)) (SizeT.v $(i))))
+    _invariant(_forall(size_t k, k < i ==> gen->last_random[k] < 64))
+    _invariant((_Bool)_inline_pulse(Seq.length $(gen->last_random) = 12 /\ (forall (k: nat). k < SizeT.v $(i) ==>
+                 Seq.index $(gen->last_random) k = RtdbSplitMix.digit (RtdbSplitMix.steps $(_old(gen->rng)) (k + 1)))))
+    _decreases(12 - i)
+  {
+    /* The top six bits of a SplitMix64 output. */
+    uint64_t mixed = femu_rtdb_split_mix(gen);
+    _ghost_stmt(RtdbSplitMix.next_digit $(start) (SizeT.v $(i)) $(mixed));
+    gen->last_random[i] = (uint8_t)(mixed >> 58);
+    i = i + 1U;
+  }
+}
+
 #ifndef C2PULSE
 
 #include <string.h>
 
 static const char kPushChars[] = FEMU_RTDB_PUSH_CHARS;
-
-void femu_rtdb_push_id_init(femu_rtdb_push_id_gen_t *gen, uint64_t seed) {
-  gen->last_time = 0U;
-  memset(gen->last_random, 0, sizeof(gen->last_random));
-  gen->rng = seed;
-}
 
 bool femu_rtdb_push_id_from_state(femu_rtdb_push_id_gen_t *gen, uint64_t last_time,
                                   const uint8_t last_random[FEMU_RTDB_PUSH_ID_RANDOM_LEN], uint64_t rng) {
@@ -87,13 +123,6 @@ void femu_rtdb_push_id_current(const femu_rtdb_push_id_gen_t *gen, char out[FEMU
   }
 }
 
-
-static void fresh_random(femu_rtdb_push_id_gen_t *gen) {
-  for (size_t i = 0U; i < FEMU_RTDB_PUSH_ID_RANDOM_LEN; i++) {
-    /* The top six bits of a SplitMix64 output. */
-    gen->last_random[i] = (uint8_t)(femu_rtdb_split_mix(gen) >> 58);
-  }
-}
 
 void femu_rtdb_push_id_next(femu_rtdb_push_id_gen_t *gen, uint64_t now_millis, char out[FEMU_RTDB_PUSH_ID_LEN]) {
   if (now_millis > gen->last_time) {

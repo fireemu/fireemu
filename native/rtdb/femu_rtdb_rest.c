@@ -938,13 +938,6 @@ static bool selection_array_length(const femu_slice_t *keys, size_t count, size_
   return true;
 }
 
-/* The index a key that selection_array_length took stands for. */
-static size_t index_of_key(femu_slice_t key) {
-  uint64_t value = 0U;
-  (void)femu_rtdb_rest_index_key(key.ptr, key.len, &value);
-  return (size_t)value;
-}
-
 /* The answers of the selected children, one per key (`output_json` of each). */
 static bool selection_values(femu_arena_t *arena, const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *path,
                              const femu_slice_t *keys, size_t count,
@@ -972,7 +965,12 @@ static bool selection_json(femu_arena_t *arena, const femu_slice_t *keys, const 
     const femu_rtdb_json_t **items = (const femu_rtdb_json_t **)femu_arena_alloc(arena, length * sizeof(*items));
     if (items == NULL) return false;
     for (size_t i = 0U; i < length; i++) items[i] = &k_null;
-    for (size_t i = 0U; i < count; i++) items[index_of_key(keys[i])] = values[i];
+    for (size_t i = 0U; i < count; i++) {
+      /* (selection_array_length accepted every key, so each is an index below count) */
+      uint64_t at = 0U;
+      (void)femu_rtdb_rest_index_key(keys[i].ptr, keys[i].len, &at);
+      items[(size_t)at] = values[i];
+    }
     json->kind = FEMU_RTDB_JSON_ARRAY;
     json->items = items;
     json->count = length;
