@@ -423,6 +423,24 @@ def contract_of(text, name):
     return found or ""
 
 
+DETACHED = re.compile(r"[;{}]\s*(_(?:ensures|requires|preserves|decreases|invariant))\s*\(")
+
+
+def detached():
+    """Contract clauses that follow a `;`, `{` or `}`, so that they belong to no function and no loop: C expands them to
+    nothing and PAL drops them without a word, while the proof still passes for the contract without them."""
+    files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "native", "tools"], cwd=ROOT, text=True)
+    for path in files.splitlines():
+        if not path.endswith((".c", ".h", ".inc")) or "/generated/" in path or not (ROOT / path).is_file():
+            continue
+        # Keep the line count: a comment or a directive becomes its own newlines.
+        blank = lambda match: " " + "\n" * match[0].count("\n")
+        text = re.sub(COMMENTS, blank, (ROOT / path).read_text(errors="replace"), flags=re.S)
+        text = LINE.sub(blank, text)
+        for match in DETACHED.finditer(text):
+            yield path, text.count("\n", 0, match.start(1)) + 1, match[1]
+
+
 def clauses(head, keyword):
     """The argument of each `keyword(...)` in a contract."""
     out = []
@@ -512,6 +530,10 @@ def main():
     uncategorized_before = legacy_before(UNCATEGORIZED)
     failed |= uncategorized_before is not None and listed(f"added to {UNCATEGORIZED}, which only shrinks",
                                                           uncategorized_allowed - uncategorized_before)
+    for path, line, clause in detached():
+        print(f"check-proved-c: {path}:{line}: this {clause} follows a `;`, `{{` or `}}`, so it belongs to no function or "
+              "loop and PAL ignores it (remove the stray `;` before it)", file=sys.stderr)
+        failed = True
     weak_now = set(weak(contracts))
     weak_allowed = read_legacy((ROOT / WEAK).read_text()) if (ROOT / WEAK).is_file() else set()
     if args.prune:
