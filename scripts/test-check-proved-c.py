@@ -261,5 +261,60 @@ class Weak(unittest.TestCase):
         self.assertEqual(self.run_on("uint32_t k(size_t n) _ensures(return == n);\nuint32_t k(size_t n) { return n; }"),
                          set())
 
+
+class Category(unittest.TestCase):
+    """An excuse's category must show in the excused function's code."""
+
+    def run_on(self, source, reason, path="native/a.c"):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "native").mkdir()
+            (Path(root) / path).write_text(source)
+            saved, lint.ROOT = lint.ROOT, Path(root)
+            try:
+                return lint.miscategorized({(path, "f"): reason})
+            finally:
+                lint.ROOT = saved
+
+    def test_alloc_must_allocate(self):
+        deciding = "int f(int x) { if (x > 3) return 1; return 0; }"
+        self.assertEqual(self.run_on(deciding, "alloc: grows a buffer")[0], {("native/a.c", "f"): "alloc"})
+        self.assertEqual(self.run_on("int f(int x) { char *p = malloc(x); if (!p) return 1; free(p); return 0; }",
+                                     "alloc: grows a buffer")[0], {})
+
+    def test_syscall_fnptr_variadic(self):
+        self.assertEqual(self.run_on("int f(int fd) { if (fd < 0) return -1; return close(fd); }", "syscall: closes")[0],
+                         {})
+        self.assertEqual(self.run_on("int f(int x) { return x ? 1 : 0; }", "syscall: closes")[0],
+                         {("native/a.c", "f"): "syscall"})
+        self.assertEqual(self.run_on("int f(const void *a, const void *b) { return a < b ? -1 : 1; }", "fnptr: qsort")[0],
+                         {})
+        self.assertEqual(self.run_on("int f(int a) { return a ? -1 : 1; }\nvoid g(void) { sort(f); }", "fnptr: callback")[0],
+                         {})
+        self.assertEqual(self.run_on("int f(int a) { return a ? -1 : 1; }", "fnptr: callback")[0],
+                         {("native/a.c", "f"): "fnptr"})
+        self.assertEqual(self.run_on("int f(int n, ...) { va_list ap; va_start(ap, n); if (n) {} va_end(ap); return 0; }",
+                                     "variadic: formats")[0], {})
+
+    def test_wrappers_and_calls_through_pointers_count(self):
+        both = lambda source, reason: self.run_on(source, reason)[0]
+        self.assertEqual(both("char *f(int n) { if (n) {} return femu_arena_alloc_aligned(n, 8); }", "alloc: copies"), {})
+        self.assertEqual(both("int f(const m_t *m, int x) { if (x) {} return m->handler(x); }", "fnptr: dispatch"), {})
+        self.assertEqual(both("int f(key_of_t key_of, int x) { if (x) {} return key_of(x); }", "fnptr: key"), {})
+        self.assertEqual(both("int f(int x) { if (x) {} return g(x); }", "fnptr: dispatch"), {("native/a.c", "f"): "fnptr"})
+
+    def test_a_diff_driver_is_a_test_hook(self):
+        deciding = "int f(int x) { if (x) return 1; return 0; }"
+        self.assertEqual(self.run_on(deciding, "test-hook: oracle driver")[0], {("native/a.c", "f"): "test-hook"})
+        self.assertEqual(self.run_on(deciding, "test-hook: oracle driver", "native/a_diff.c")[0], {})
+
+    def test_branch_free_glue_passes_and_pal_bug_is_not_checked(self):
+        self.assertEqual(self.run_on("int f(int x) { return g(x); }", "alloc: forwards")[0], {})
+        self.assertEqual(self.run_on("int f(int x) { if (x) return 1; return 0; }", "pal-bug: Error 19 at ...")[0], {})
+
+    def test_missing_category_is_reported(self):
+        self.assertEqual(self.run_on("int f(int x) { return x; }", "Opens sockets and more words here")[1],
+                         {("native/a.c", "f")})
+
 if __name__ == "__main__":
     unittest.main()

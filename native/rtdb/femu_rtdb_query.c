@@ -117,14 +117,14 @@ static bool step_ok(void) {
   return g_fail_at == 0U || g_steps != g_fail_at;
 }
 
-static void note_held(size_t count) {
+static void debug_note_held(size_t count) {
   if (count > g_max_held) {
     g_max_held = count;
   }
 }
 #else
 static bool step_ok(void) { return true; }
-static void note_held(size_t count) { (void)count; }
+static void debug_note_held(size_t count) { (void)count; }
 #endif
 
 /* --- Building a query --- */
@@ -455,7 +455,7 @@ static bool held_offer(held_t *held, const uint8_t *key, size_t key_len, const f
   if (held->bounded) {
     heap_sift_up(held, held->count - 1U);
   }
-  note_held(held->count);
+  debug_note_held(held->count);
   return true;
 }
 

@@ -219,6 +219,8 @@ static void key_at(_array const uint8_t *text, size_t len, uint32_t index, _out 
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_coverage.h"
 #include "femu_rtdb_rules_eval_scan.h"
+#include "femu_rtdb_rules_java_int_scan.h"
+#include "femu_rtdb_rules_case_scan.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -459,75 +461,26 @@ size_t femu_rtdb_rules_number_text(double n, char out[32]) {
 
 /* --- Java's characters --- */
 
-/* `Character.digit(c, 10)`, -1 when it is no decimal digit. */
-static int decimal_digit(uint32_t c) {
-  return femu_rtdb_eval_decimal_digit(&kFemuRtdbRulesDecimalDigit[0][0],
-                                      sizeof(kFemuRtdbRulesDecimalDigit) / sizeof(kFemuRtdbRulesDecimalDigit[0]), c);
-}
-
 bool femu_rtdb_rules_java_int(const uint8_t *text, size_t len, int32_t *out) {
-  size_t at = 0U;
-  bool negative = false;
-  if (len > 0U && (text[0] == '-' || text[0] == '+')) {
-    negative = text[0] == '-';
-    at = 1U;
+  /* The proved femu_rtdb_rules_java_int_digits writes 0 on a refusal; `*out` stays untouched then, as before. */
+  int32_t value;
+  if (!femu_rtdb_rules_java_int_digits(&kFemuRtdbRulesDecimalDigit[0][0],
+                                       sizeof(kFemuRtdbRulesDecimalDigit) / sizeof(kFemuRtdbRulesDecimalDigit[0]), text,
+                                       len, &value)) {
+    return false;
   }
-  if (at == len) return false;
-  int64_t value = 0;
-  while (at < len) {
-    int digit = decimal_digit(femu_rtdb_eval_utf8_next(text, len, &at));
-    if (digit < 0) return false;
-    if (value > (INT64_MAX - digit) / 10) return false;
-    value = value * 10 + digit;
-  }
-  if (negative) value = -value;
-  if (value < INT32_MIN || value > INT32_MAX) return false;
-  *out = (int32_t)value;
+  *out = value;
   return true;
-}
-
-static const femu_rtdb_rules_case_entry_t *case_find(const femu_rtdb_rules_case_entry_t *table, size_t count,
-                                                     uint32_t c) {
-  size_t at = femu_rtdb_eval_case_index(table, count, c);
-  return at < count ? &table[at] : NULL;
 }
 
 #define LOWER_COUNT (sizeof(kFemuRtdbRulesStringLower) / sizeof(kFemuRtdbRulesStringLower[0]))
 #define UPPER_COUNT (sizeof(kFemuRtdbRulesStringUpper) / sizeof(kFemuRtdbRulesStringUpper[0]))
-
-static bool java_alphabetic(uint32_t c) {
-  return femu_rtdb_unit_pair_find(kFemuRtdbRulesJavaAlphabetic,
-                                  sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]), c);
-}
-
-/* A Latin, Greek or Cyrillic letter that changes case (eval.rs `plain_sigma_neighbour`, the letter half). */
-static bool plain_letter(uint32_t c) {
-  bool block = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0x00C0U && c <= 0x024FU) ||
-               (c >= 0x0370U && c <= 0x04FFU);
-  return block && java_alphabetic(c) &&
-         (case_find(kFemuRtdbRulesStringLower, LOWER_COUNT, c) != NULL ||
-          case_find(kFemuRtdbRulesStringUpper, UPPER_COUNT, c) != NULL);
-}
-
-/* What `c` (at `i` of `n`) becomes; `*out` holds up to 3 code points; the count. */
-static size_t case_map(const uint32_t *cps, size_t n, size_t i, bool lower, uint32_t out[3]) {
-  uint32_t c = cps[i];
-  if (lower && c == 0x03A3U) {
-    /* The neighbours are plain (checked before): final after a letter and before the end or a space. */
-    bool after_letter = i > 0U && cps[i - 1U] != ' ';
-    bool before_end = i + 1U == n || cps[i + 1U] == ' ';
-    out[0] = after_letter && before_end ? 0x03C2U : 0x03C3U;
-    return 1U;
-  }
-  const femu_rtdb_rules_case_entry_t *entry =
-      lower ? case_find(kFemuRtdbRulesStringLower, LOWER_COUNT, c) : case_find(kFemuRtdbRulesStringUpper, UPPER_COUNT, c);
-  if (entry == NULL) {
-    out[0] = c;
-    return 1U;
-  }
-  for (size_t k = 0U; k < entry->count; k++) out[k] = entry->to[k];
-  return entry->count;
-}
+/* The tables the proved femu_rtdb_rules_plain_letter and femu_rtdb_rules_case_map read (argument lists). */
+#define PLAIN_LETTER_TABLES                                                                                            \
+  kFemuRtdbRulesJavaAlphabetic, sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]),        \
+      kFemuRtdbRulesStringLower, LOWER_COUNT, kFemuRtdbRulesStringUpper, UPPER_COUNT
+#define CASE_TABLE_OF(lower) \
+  (lower) ? kFemuRtdbRulesStringLower : kFemuRtdbRulesStringUpper, (lower) ? LOWER_COUNT : UPPER_COUNT
 
 /* `java_case_within` over code points: whether the reference changes their case, and the size of the result (UTF-8
  * bytes, or UTF-16 units when `utf16`) within `room`, with the number of code points it has. */
@@ -536,15 +489,15 @@ static bool case_measure(const uint32_t *cps, size_t n, bool lower, size_t room,
   for (size_t i = 0U; i < n; i++) {
     if (femu_rtdb_eval_case_differs(cps[i])) return false;
     if (lower && cps[i] == 0x03A3U) {
-      bool before = i == 0U || cps[i - 1U] == ' ' || plain_letter(cps[i - 1U]);
-      bool after = i + 1U == n || cps[i + 1U] == ' ' || plain_letter(cps[i + 1U]);
+      bool before = i == 0U || cps[i - 1U] == ' ' || femu_rtdb_rules_plain_letter(PLAIN_LETTER_TABLES, cps[i - 1U]);
+      bool after = i + 1U == n || cps[i + 1U] == ' ' || femu_rtdb_rules_plain_letter(PLAIN_LETTER_TABLES, cps[i + 1U]);
       if (!before || !after) return false;
     }
   }
   size_t total = 0U, points = 0U;
   for (size_t i = 0U; i < n; i++) {
     uint32_t mapped[3];
-    size_t m = case_map(cps, n, i, lower, mapped);
+    size_t m = femu_rtdb_rules_case_map(cps, n, i, lower, CASE_TABLE_OF(lower), mapped);
     for (size_t k = 0U; k < m; k++) total += utf16 ? (mapped[k] >= 0x10000U ? 2U : 1U) : utf8_width(mapped[k]);
     points += m;
     if (total > room) return false;
@@ -567,7 +520,7 @@ bool femu_rtdb_rules_java_case(const uint8_t *text, size_t len, bool lower, size
     size_t w = 0U;
     for (size_t i = 0U; i < n; i++) {
       uint32_t mapped[3];
-      size_t m = case_map(cps, n, i, lower, mapped);
+      size_t m = femu_rtdb_rules_case_map(cps, n, i, lower, CASE_TABLE_OF(lower), mapped);
       for (size_t k = 0U; k < m; k++) w += utf8_put(result + w, mapped[k]);
     }
     *out = result;
@@ -587,7 +540,7 @@ static bool case_change(eval_t *ev, const uint32_t *cps, size_t n, bool lower, s
   size_t w = 0U;
   for (size_t i = 0U; i < n; i++) {
     uint32_t mapped[3];
-    size_t m = case_map(cps, n, i, lower, mapped);
+    size_t m = femu_rtdb_rules_case_map(cps, n, i, lower, CASE_TABLE_OF(lower), mapped);
     for (size_t k = 0U; k < m; k++) {
       uint32_t c = mapped[k];
       if (!utf16) {

@@ -6,6 +6,7 @@
  * once per level of an expression; both run on a thread with a stack sized for those bounds. */
 
 #include "femu_rtdb_bytes.h"
+#include "femu_rtdb_sorted.h"
 #include "femu_rtdb_rules.h"
 
 #include <pthread.h>
@@ -914,9 +915,25 @@ typedef struct {
   size_t wildcard;
 } siblings_t;
 
-static uint64_t hash_bytes(uint64_t seed, const uint8_t *bytes, size_t len) {
+/* FNV-1a over `bytes` from the state `h`, as the machine computes it (wrapping multiplication), for the contract of
+ * hash_bytes. */
+_include_pulse(RtdbRulesFnv,
+  module S = FStar.Seq
+  let rec fnv (h: FStar.UInt64.t) (s: S.seq FStar.UInt8.t) (i: nat) : Tot FStar.UInt64.t (decreases (if i < S.length s then S.length s - i else 0)) =
+    if i >= S.length s then h
+    else fnv (Pulse.Lib.C.UInt64.mul_wrap (FStar.UInt64.logxor h (FStar.Int.Cast.uint8_to_uint64 (S.index s i))) 1099511628211uL) s (i + 1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* FNV-1a of `bytes` with the offset basis xored with `seed`, its high half folded into the low half. */
+static uint64_t hash_bytes(uint64_t seed, _array const uint8_t *bytes, size_t len)
+  _requires(bytes._length == len)
+  _ensures((_Bool)_inline_pulse($(return) == (let h = RtdbRulesFnv.fnv (FStar.UInt64.logxor 14695981039346656037uL $(seed)) (reveal val_bytes) 0 in FStar.UInt64.logxor h (FStar.UInt64.shift_right h 32ul))))
+{
   uint64_t h = 0xCBF29CE484222325ULL ^ seed;
-  for (size_t i = 0U; i < len; i++) {
+  for (size_t i = 0U; i < len; i++)
+    _invariant(i <= len && bytes._length == len)
+    _invariant((_Bool)_inline_pulse(RtdbRulesFnv.fnv $(h) (reveal val_bytes) (SizeT.v $(i)) == RtdbRulesFnv.fnv (FStar.UInt64.logxor 14695981039346656037uL $(seed)) (reveal val_bytes) 0))
+  {
     h ^= bytes[i];
     h *= 0x100000001B3ULL;
   }
@@ -1018,10 +1035,8 @@ static bool siblings_add(reader_t *r, siblings_t *set, const json_string_t *key,
 static int compare_children(const void *a, const void *b) {
   const femu_rtdb_rules_child_t *x = (const femu_rtdb_rules_child_t *)a;
   const femu_rtdb_rules_child_t *y = (const femu_rtdb_rules_child_t *)b;
-  size_t shared = x->key_len < y->key_len ? x->key_len : y->key_len;
-  int order = shared == 0U ? 0 : memcmp(x->key, y->key, shared);
-  if (order != 0) return order;
-  return x->key_len < y->key_len ? -1 : x->key_len > y->key_len ? 1 : 0;
+  size_t shared = femu_rtdb_sorted_common(x->key_len, y->key_len);
+  return femu_rtdb_sorted_then(shared == 0U ? 0 : memcmp(x->key, y->key, shared), x->key_len, y->key_len);
 }
 
 /* Moves the collected children into the level, in the order of their keys' bytes (the reference keeps them in a

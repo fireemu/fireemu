@@ -81,9 +81,9 @@ static bool refuse_built(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, cons
   size_t before_len = strlen(before), after_len = strlen(after);
   uint8_t *text = (uint8_t *)femu_arena_alloc(arena, before_len + middle.len + after_len + 1U);
   if (text == NULL) return refuse_oom(refusal);
-  if (before_len > 0U) memcpy(text, before, before_len);
+  memcpy(text, before, before_len); /* (the literals are never NULL; an empty slice may be) */
   if (middle.len > 0U) memcpy(text + before_len, middle.ptr, middle.len);
-  if (after_len > 0U) memcpy(text + before_len + middle.len, after, after_len);
+  memcpy(text + before_len + middle.len, after, after_len);
   refusal->status = 400U;
   refusal->plain = false;
   refusal->message = femu_slice_from_bytes(text, before_len + middle.len + after_len);
@@ -855,27 +855,152 @@ bool femu_rtdb_required_index(const femu_rtdb_query_t *query, char *out, size_t 
 
 /* --- `timeout` --- */
 
+/* The duration units Scala's `Duration` knows, as conditions on the `n` bytes at `u` (byte values, for the contracts):
+ * each family is its short names and its long name with an optional plural `s`. */
+#define FEMU_RTDB_UNIT_DAY(u, n)                                                                                    \
+  ((n == 1 && u[0] == 100) ||                                                                                       \
+   ((n == 3 || n == 4) && u[0] == 100 && u[1] == 97 && u[2] == 121 && (n == 3 || u[3] == 115)))
+#define FEMU_RTDB_UNIT_HOUR(u, n)                                                                                   \
+  ((n == 1 && u[0] == 104) || ((n == 2 || n == 3) && u[0] == 104 && u[1] == 114 && (n == 2 || u[2] == 115)) ||      \
+   ((n == 4 || n == 5) && u[0] == 104 && u[1] == 111 && u[2] == 117 && u[3] == 114 && (n == 4 || u[4] == 115)))
+#define FEMU_RTDB_UNIT_MINUTE(u, n)                                                                                 \
+  ((n == 1 && u[0] == 109) ||                                                                                       \
+   ((n == 3 || n == 4) && u[0] == 109 && u[1] == 105 && u[2] == 110 && (n == 3 || u[3] == 115)) ||                  \
+   ((n == 6 || n == 7) && u[0] == 109 && u[1] == 105 && u[2] == 110 && u[3] == 117 && u[4] == 116 && u[5] == 101 &&  \
+    (n == 6 || u[6] == 115)))
+#define FEMU_RTDB_UNIT_SECOND(u, n)                                                                                 \
+  ((n == 1 && u[0] == 115) ||                                                                                       \
+   ((n == 3 || n == 4) && u[0] == 115 && u[1] == 101 && u[2] == 99 && (n == 3 || u[3] == 115)) ||                   \
+   ((n == 6 || n == 7) && u[0] == 115 && u[1] == 101 && u[2] == 99 && u[3] == 111 && u[4] == 110 && u[5] == 100 &&   \
+    (n == 6 || u[6] == 115)))
+#define FEMU_RTDB_UNIT_MILLI(u, n)                                                                                  \
+  ((n == 2 && u[0] == 109 && u[1] == 115) ||                                                                        \
+   ((n == 5 || n == 6) && u[0] == 109 && u[1] == 105 && u[2] == 108 && u[3] == 108 && u[4] == 105 &&                 \
+    (n == 5 || u[5] == 115)) ||                                                                                     \
+   ((n == 11 || n == 12) && u[0] == 109 && u[1] == 105 && u[2] == 108 && u[3] == 108 && u[4] == 105 &&               \
+    u[5] == 115 && u[6] == 101 && u[7] == 99 && u[8] == 111 && u[9] == 110 && u[10] == 100 && (n == 11 || u[11] == 115)))
+#define FEMU_RTDB_UNIT_MICRO(u, n)                                                                                  \
+  ((n == 3 && u[0] == 194 && u[1] == 181 && u[2] == 115) ||                                                         \
+   ((n == 5 || n == 6) && u[0] == 109 && u[1] == 105 && u[2] == 99 && u[3] == 114 && u[4] == 111 &&                  \
+    (n == 5 || u[5] == 115)) ||                                                                                     \
+   ((n == 11 || n == 12) && u[0] == 109 && u[1] == 105 && u[2] == 99 && u[3] == 114 && u[4] == 111 &&                \
+    u[5] == 115 && u[6] == 101 && u[7] == 99 && u[8] == 111 && u[9] == 110 && u[10] == 100 && (n == 11 || u[11] == 115)))
+#define FEMU_RTDB_UNIT_NANO(u, n)                                                                                   \
+  ((n == 2 && u[0] == 110 && u[1] == 115) ||                                                                        \
+   ((n == 4 || n == 5) && u[0] == 110 && u[1] == 97 && u[2] == 110 && u[3] == 111 && (n == 4 || u[4] == 115)) ||    \
+   ((n == 10 || n == 11) && u[0] == 110 && u[1] == 97 && u[2] == 110 && u[3] == 111 && u[4] == 115 &&                \
+    u[5] == 101 && u[6] == 99 && u[7] == 111 && u[8] == 110 && u[9] == 100 && (n == 10 || u[10] == 115)))
+/* The nanoseconds of the unit `u` names, 0 when it names none. */
+#define FEMU_RTDB_UNIT_NANOS(u, n)                                                                                  \
+  (FEMU_RTDB_UNIT_DAY(u, n) ? 86400000000000                                                                        \
+   : FEMU_RTDB_UNIT_HOUR(u, n) ? 3600000000000                                                                      \
+   : FEMU_RTDB_UNIT_MINUTE(u, n) ? 60000000000                                                                      \
+   : FEMU_RTDB_UNIT_SECOND(u, n) ? 1000000000                                                                       \
+   : FEMU_RTDB_UNIT_MILLI(u, n) ? 1000000                                                                           \
+   : FEMU_RTDB_UNIT_MICRO(u, n) ? 1000                                                                              \
+   : FEMU_RTDB_UNIT_NANO(u, n) ? 1                                                                                  \
+   : 0)
+
+/* `d`, `day`, `days`. */
+static bool unit_is_day(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_DAY(u, u._length))
+{
+  if (n == 1U) return u[0] == 'd';
+  if (n != 3U && n != 4U) return false;
+  if (u[0] != 'd' || u[1] != 'a' || u[2] != 'y') return false;
+  return n == 3U || u[3] == 's';
+}
+
+/* `h`, `hr`, `hrs`, `hour`, `hours`. */
+static bool unit_is_hour(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_HOUR(u, u._length))
+{
+  if (n == 0U || u[0] != 'h') return false;
+  if (n == 1U) return true;
+  if (n == 2U || n == 3U) return u[1] == 'r' && (n == 2U || u[2] == 's');
+  if (n != 4U && n != 5U) return false;
+  return u[1] == 'o' && u[2] == 'u' && u[3] == 'r' && (n == 4U || u[4] == 's');
+}
+
+/* `m`, `min`, `mins`, `minute`, `minutes`. */
+static bool unit_is_minute(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_MINUTE(u, u._length))
+{
+  if (n == 0U || u[0] != 'm') return false;
+  if (n == 1U) return true;
+  if (n < 3U || u[1] != 'i' || u[2] != 'n') return false;
+  if (n == 3U || n == 4U) return n == 3U || u[3] == 's';
+  if (n != 6U && n != 7U) return false;
+  return u[3] == 'u' && u[4] == 't' && u[5] == 'e' && (n == 6U || u[6] == 's');
+}
+
+/* `s`, `sec`, `secs`, `second`, `seconds`. */
+static bool unit_is_second(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_SECOND(u, u._length))
+{
+  if (n == 0U || u[0] != 's') return false;
+  if (n == 1U) return true;
+  if (n < 3U || u[1] != 'e' || u[2] != 'c') return false;
+  if (n == 3U || n == 4U) return n == 3U || u[3] == 's';
+  if (n != 6U && n != 7U) return false;
+  return u[3] == 'o' && u[4] == 'n' && u[5] == 'd' && (n == 6U || u[6] == 's');
+}
+
+/* `ms`, `milli`, `millis`, `millisecond`, `milliseconds`. */
+static bool unit_is_milli(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_MILLI(u, u._length))
+{
+  if (n == 2U) return u[0] == 'm' && u[1] == 's';
+  if (n < 5U || u[0] != 'm' || u[1] != 'i' || u[2] != 'l' || u[3] != 'l' || u[4] != 'i') return false;
+  if (n == 5U || n == 6U) return n == 5U || u[5] == 's';
+  if (n != 11U && n != 12U) return false;
+  return u[5] == 's' && u[6] == 'e' && u[7] == 'c' && u[8] == 'o' && u[9] == 'n' && u[10] == 'd' &&
+         (n == 11U || u[11] == 's');
+}
+
+/* `µs` (U+00B5 in UTF-8), `micro`, `micros`, `microsecond`, `microseconds`. */
+static bool unit_is_micro(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_MICRO(u, u._length))
+{
+  if (n == 3U) return u[0] == 0xC2U && u[1] == 0xB5U && u[2] == 's';
+  if (n < 5U || u[0] != 'm' || u[1] != 'i' || u[2] != 'c' || u[3] != 'r' || u[4] != 'o') return false;
+  if (n == 5U || n == 6U) return n == 5U || u[5] == 's';
+  if (n != 11U && n != 12U) return false;
+  return u[5] == 's' && u[6] == 'e' && u[7] == 'c' && u[8] == 'o' && u[9] == 'n' && u[10] == 'd' &&
+         (n == 11U || u[11] == 's');
+}
+
+/* `ns`, `nano`, `nanos`, `nanosecond`, `nanoseconds`. */
+static bool unit_is_nano(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_NANO(u, u._length))
+{
+  if (n == 2U) return u[0] == 'n' && u[1] == 's';
+  if (n < 4U || u[0] != 'n' || u[1] != 'a' || u[2] != 'n' || u[3] != 'o') return false;
+  if (n == 4U || n == 5U) return n == 4U || u[4] == 's';
+  if (n != 10U && n != 11U) return false;
+  return u[4] == 's' && u[5] == 'e' && u[6] == 'c' && u[7] == 'o' && u[8] == 'n' && u[9] == 'd' &&
+         (n == 10U || u[10] == 's');
+}
+
 /* The nanoseconds of a duration unit Scala's `Duration` knows; 0 for any other text. */
-static int64_t unit_nanos(const uint8_t *unit, size_t len) {
-  static const struct {
-    const char *name;
-    int64_t nanos;
-  } k_units[] = {
-      {"d", 86400000000000LL},     {"day", 86400000000000LL},    {"days", 86400000000000LL},
-      {"h", 3600000000000LL},      {"hr", 3600000000000LL},      {"hrs", 3600000000000LL},
-      {"hour", 3600000000000LL},   {"hours", 3600000000000LL},   {"m", 60000000000LL},
-      {"min", 60000000000LL},      {"mins", 60000000000LL},      {"minute", 60000000000LL},
-      {"minutes", 60000000000LL},  {"s", 1000000000LL},          {"sec", 1000000000LL},
-      {"secs", 1000000000LL},      {"second", 1000000000LL},     {"seconds", 1000000000LL},
-      {"ms", 1000000LL},           {"milli", 1000000LL},         {"millis", 1000000LL},
-      {"millisecond", 1000000LL},  {"milliseconds", 1000000LL},  {"\xC2\xB5s", 1000LL},
-      {"micro", 1000LL},           {"micros", 1000LL},           {"microsecond", 1000LL},
-      {"microseconds", 1000LL},    {"ns", 1LL},                  {"nano", 1LL},
-      {"nanos", 1LL},              {"nanosecond", 1LL},          {"nanoseconds", 1LL},
-  };
-  for (size_t i = 0U; i < sizeof(k_units) / sizeof(k_units[0]); i++) {
-    if (strlen(k_units[i].name) == len && memcmp(k_units[i].name, unit, len) == 0) return k_units[i].nanos;
-  }
+static int64_t unit_nanos(_array const uint8_t *unit, size_t len)
+  _requires(unit._length == len)
+  _ensures(return == FEMU_RTDB_UNIT_NANOS(unit, unit._length))
+{
+  if (unit_is_day(unit, len)) return 86400000000000LL;
+  if (unit_is_hour(unit, len)) return 3600000000000LL;
+  if (unit_is_minute(unit, len)) return 60000000000LL;
+  if (unit_is_second(unit, len)) return 1000000000LL;
+  if (unit_is_milli(unit, len)) return 1000000LL;
+  if (unit_is_micro(unit, len)) return 1000LL;
+  if (unit_is_nano(unit, len)) return 1LL;
   return 0;
 }
 
@@ -1057,6 +1182,77 @@ static bool java_parse_double(const uint8_t *text, size_t len, double *out) {
   return true;
 }
 
+/* Where the unit of a compacted duration starts: its trailing letters, the ASCII letters and the micro sign (C2 B5),
+ * read from the end, as functions for the contracts below. */
+_include_pulse(RtdbDurationUnit,
+  module S = FStar.Seq
+  let b (s: S.seq FStar.UInt8.t) (j: nat) : int = if j < S.length s then FStar.UInt8.v (S.index s j) else 256
+  let alpha (c: int) = (97 <= c && c <= 122) || (65 <= c && c <= 90)
+  let step (s: S.seq FStar.UInt8.t) (e: nat) : nat =
+    if e > 0 && alpha (b s (e - 1)) then 1
+    else if e > 1 && b s (e - 2) = 194 && b s (e - 1) = 181 then 2
+    else 0
+  let rec unit_start (s: S.seq FStar.UInt8.t) (e: nat) : Tot nat (decreases e) =
+    if step s e > 0 && step s e <= e then unit_start s (e - step s e) else e
+  let scale_bound (w p m: int) : Lemma (requires p > 0 /\ m >= 0) (ensures (w > m / p <==> w * p > m)) =
+    FStar.Math.Lemmas.euclidean_division_definition m p;
+    if w > m / p then FStar.Math.Lemmas.lemma_mult_le_right p (m / p + 1) w
+    else FStar.Math.Lemmas.lemma_mult_le_right p w (m / p)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* How many bytes the unit takes back from the end `at`: 1 for an ASCII letter, 2 for the micro sign, 0 for neither. */
+static size_t duration_unit_step(_array const uint8_t *compact, size_t at)
+  _requires(at <= compact._length)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbDurationUnit.step (reveal val_compact) (SizeT.v $(at))))
+{
+  if (at > 0U) {
+    if (is_alpha(compact[at - 1U])) return 1U;
+  }
+  if (at > 1U) {
+    if (compact[at - 2U] == 0xC2U && compact[at - 1U] == 0xB5U) return 2U;
+  }
+  return 0U;
+}
+
+/* The start of the unit in the first `n` bytes of `compact`: before it there is neither a letter nor a micro sign. */
+static size_t duration_unit_start(_array const uint8_t *compact, size_t n)
+  _requires(n <= compact._length)
+  _ensures(return <= n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbDurationUnit.unit_start (reveal val_compact) (SizeT.v $(n))))
+{
+  size_t at = n;
+  size_t w = duration_unit_step(compact, at);
+  while (w > 0U && w <= at)
+    _invariant(at <= n && n <= compact._length)
+    _invariant((_Bool)_inline_pulse(SizeT.v $(w) == RtdbDurationUnit.step (reveal val_compact) (SizeT.v $(at))))
+    _invariant((_Bool)_inline_pulse(RtdbDurationUnit.unit_start (reveal val_compact) (SizeT.v $(at)) ==
+                                    RtdbDurationUnit.unit_start (reveal val_compact) (SizeT.v $(n))))
+    _decreases(at)
+  {
+    at = at - w;
+    w = duration_unit_step(compact, at);
+  }
+  return at;
+}
+
+/* `new FiniteDuration(whole, unit)` in nanoseconds when it is within 2^63 - 1 ns either way: true with the product in
+ * `*out`; false (with `*out` 0) beyond it. */
+static bool duration_whole_nanos(int64_t whole, int64_t per, _out int64_t *out)
+  _requires(per > 0)
+  _ensures(return == ((_specint)whole * (_specint)per <= 9223372036854775807 &&
+                      (_specint)whole * (_specint)per >= -9223372036854775807))
+  _ensures(return ==> (_specint)*out == (_specint)whole * (_specint)per)
+  _ensures(!return ==> *out == 0)
+{
+  *out = 0;
+  int64_t bound = INT64_MAX / per;
+  _ghost_stmt(RtdbDurationUnit.scale_bound (Int64.v $(whole)) (Int64.v $(per)) 9223372036854775807);
+  _ghost_stmt(RtdbDurationUnit.scale_bound (- (Int64.v $(whole))) (Int64.v $(per)) 9223372036854775807);
+  if (whole > bound || whole < -bound) return false;
+  *out = whole * per;
+  return true;
+}
+
 femu_rtdb_duration_err_t femu_rtdb_duration_nanos(const uint8_t *text, size_t len, int64_t *out) {
   /* The largest magnitude a double reads exactly (2^53); Scala reads a longer length as a long. */
   static const double k_max_precise = 9007199254740992.0;
@@ -1076,16 +1272,7 @@ femu_rtdb_duration_err_t femu_rtdb_duration_nanos(const uint8_t *text, size_t le
   femu_rtdb_duration_err_t result = FEMU_RTDB_DURATION_FORMAT;
   /* The unit: the trailing letters. Of the letters beyond ASCII only the micro sign spells a unit, so any other
    * character beyond ASCII ends in a format error whichever side of the split it falls on. */
-  size_t unit_start = n;
-  for (;;) {
-    if (unit_start > 0U && is_alpha(compact[unit_start - 1U])) {
-      unit_start--;
-    } else if (unit_start > 1U && compact[unit_start - 2U] == 0xC2U && compact[unit_start - 1U] == 0xB5U) {
-      unit_start -= 2U;
-    } else {
-      break;
-    }
-  }
+  size_t unit_start = duration_unit_start(compact, n);
   int64_t per = unit_nanos(compact + unit_start, n - unit_start);
   double value;
   if (per != 0 && java_parse_double(compact, unit_start, &value)) {
@@ -1108,11 +1295,11 @@ femu_rtdb_duration_err_t femu_rtdb_duration_nanos(const uint8_t *text, size_t le
       /* A long length: `new FiniteDuration(length, unit)`, bounded by 2^63 - 1 ns. */
       int64_t whole;
       if (femu_rtdb_parse_i64(compact, unit_start, &whole)) {
-        int64_t bound = INT64_MAX / per;
-        if (whole > bound || whole < -bound) {
+        int64_t nanos = 0;
+        if (!duration_whole_nanos(whole, per, &nanos)) {
           result = FEMU_RTDB_DURATION_RANGE;
         } else {
-          *out = whole * per;
+          *out = nanos;
           result = FEMU_RTDB_DURATION_OK;
         }
       }
