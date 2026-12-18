@@ -204,6 +204,13 @@ class Undelegated(unittest.TestCase):
         self.assertEqual(self.run_on("int glue(int x) { void *p = malloc(x); if (!p) return 1; while (x) {} "
                                      "return x ? 1 : 0; }"), {})
 
+    def test_a_body_seen_in_several_views_counts_once(self):
+        glue = "int glue(int x) { if (x) {} if (x) {} return x ? 1 : 0; }\n"
+        self.assertEqual(self.run_on("#if A\nint a(void) { return 1; }\n#else\nint a(void) { return 2; }\n#endif\n" + glue),
+                         {})
+        deciding = "#if A\nint glue(int x) { return x; }\n#else\n" + self.deciding + "#endif\n"
+        self.assertEqual(self.run_on(deciding), {("native/a.c", "glue"): 5})
+
     def test_branches_in_another_function_do_not_count(self):
         self.assertEqual(self.run_on("int other(int x) { if (x) {} if (x) {} if (x) {} if (x) {} return 0; }\n"
                                      "int glue(int x) { return other(x); }"), {})
