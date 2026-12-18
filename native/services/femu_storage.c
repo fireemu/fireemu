@@ -2,6 +2,10 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_storage_bucket_name.h"
+#include "femu_fs_admin_scalar.h"
+#include "femu_fs_text_scan.h"
+#include "femu_storage_routes.h"
+#include "femu_svc_split.h"
 #include "femu_services_internal.h"
 #include "femu_fault_plan.h"
 #include "femu_appcheck.h"
@@ -499,8 +503,7 @@ static void st_md5_block(uint32_t st[4], const uint8_t block[64]) {
       0x6fa87e4fU, 0xfe2ce6e0U, 0xa3014314U, 0x4e0811a1U, 0xf7537e82U, 0xbd3af235U, 0x2ad7d2bbU, 0xeb86d391U};
   uint32_t m32[16];
   for (size_t j = 0U; j < 16U; j++) {
-    m32[j] = (uint32_t)block[j * 4U] | ((uint32_t)block[j * 4U + 1U] << 8U) |
-             ((uint32_t)block[j * 4U + 2U] << 16U) | ((uint32_t)block[j * 4U + 3U] << 24U);
+    m32[j] = femu_storage_le32_get(block, j * 4U);
   }
   uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
   /* Constant round indices let Clang emit immediate rotates and fixed message loads. */
@@ -546,23 +549,19 @@ static void st_md5_finish(const uint32_t st[4], const uint8_t *tail, size_t tail
   if (tail_len > 0U) memcpy(pad, tail, tail_len);
   pad[tail_len] = 0x80U;
   /* The length takes the last eight bytes of a block: a tail of 56 bytes or more needs a second one. */
-  size_t padded = tail_len < 56U ? 64U : 128U;
+  size_t padded = femu_storage_md5_padded(tail_len);
   uint64_t bit_len = total_len * 8ULL;
-  for (size_t j = 0U; j < 8U; j++) pad[padded - 8U + j] = (uint8_t)((bit_len >> (j * 8U)) & 0xFFU);
+  femu_storage_le32_put((uint32_t)bit_len, pad, padded - 8U);
+  femu_storage_le32_put((uint32_t)(bit_len >> 32U), pad, padded - 4U);
   st_md5_block(fin, pad);
   if (padded == 128U) st_md5_block(fin, pad + 64U);
-  for (size_t i = 0U; i < 4U; i++) {
-    out16[i * 4U] = (uint8_t)(fin[i] & 0xFFU);
-    out16[i * 4U + 1U] = (uint8_t)((fin[i] >> 8U) & 0xFFU);
-    out16[i * 4U + 2U] = (uint8_t)((fin[i] >> 16U) & 0xFFU);
-    out16[i * 4U + 3U] = (uint8_t)((fin[i] >> 24U) & 0xFFU);
-  }
+  for (size_t i = 0U; i < 4U; i++) femu_storage_le32_put(fin[i], out16, i * 4U);
 }
 
 static void st_md5_digest(const uint8_t *msg, size_t len, uint8_t out16[16]) {
   uint32_t st[4];
   st_md5_init(st);
-  size_t whole = len - (len % 64U);
+  size_t whole = femu_storage_md5_whole(len);
   for (size_t off = 0U; off < whole; off += 64U) st_md5_block(st, msg + off);
   st_md5_finish(st, len > whole ? msg + whole : NULL, len - whole, (uint64_t)len, out16);
 }
@@ -1299,9 +1298,7 @@ typedef struct {
 static int cmp_list_entries(const void *a, const void *b) {
   const st_list_entry_t *ea = (const st_list_entry_t *)a;
   const st_list_entry_t *eb = (const st_list_entry_t *)b;
-  int c = femu_slice_cmp(ea->key, eb->key);
-  if (c != 0) return c;
-  return (int)ea->is_prefix - (int)eb->is_prefix;
+  return femu_storage_entry_order(femu_slice_cmp(ea->key, eb->key), ea->is_prefix, eb->is_prefix);
 }
 
 static bool handle_storage_list(femu_services_t *svc,
@@ -4047,15 +4044,10 @@ static void se_time_ms(femu_slice_t ts, char out[40]) {
     return;
   }
   full[n] = '\0';
-  char *zed = strchr(full, 'Z');
-  if (zed != NULL) *zed = '\0';
-  char frac[4] = {'0', '0', '0', '\0'};
-  char *dot = strchr(full, '.');
-  if (dot != NULL) {
-    *dot = '\0';
-    for (size_t i = 0U; i < 3U && dot[1U + i] != '\0'; i++) frac[i] = dot[1U + i];
-  }
-  (void)snprintf(out, 40U, "%.30s.%sZ", full, frac);
+  uint8_t millis[3];
+  size_t zone;
+  size_t seconds = femu_storage_millis((const uint8_t *)full, n, &zone, millis);
+  (void)snprintf(out, 40U, "%.*s.%c%c%cZ", (int)(seconds < 30U ? seconds : 30U), full, millis[0], millis[1], millis[2]);
 }
 
 /* RFC 5987 `attr-char` encoding of a file name. */
@@ -4758,11 +4750,9 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
 /* Reference `looks_like_firebase_id_token`: three dot-separated parts whose middle one is unpadded Base64url of a JSON
  * object with a `firebase` object or an `iss` of Firebase Auth. */
 static bool se_looks_like_id_token(se_ctx_t *c, femu_slice_t token) {
-  size_t first = femu_svc_find(token.ptr, 0U, token.len, '.');
-  if (first == token.len) return false;
-  size_t second = femu_svc_find(token.ptr, first + 1U, token.len, '.');
-  if (second == token.len || femu_svc_find(token.ptr, second + 1U, token.len, '.') != token.len) return false;
-  femu_slice_t b64 = femu_slice_from_bytes(token.ptr + first + 1U, second - first - 1U), raw;
+  size_t from, to;
+  if (!femu_svc_token_middle(token.ptr, token.len, &from, &to)) return false;
+  femu_slice_t b64 = femu_slice_from_bytes(token.ptr + from, to - from), raw;
   if (femu_base64url_decode_ex(b64, false, c->arena, &raw) != FEMU_CRYPTO_OK) return false;
   femu_json_val_t root;
   femu_slice_t copy = femu_svc_arena_dup(c->arena, raw);
@@ -4810,14 +4800,6 @@ static bool se_strict_bearer_refused(se_ctx_t *c, bool owner_credential, bool ha
 }
 
 /* --- Strict Bucket Checks --- */
-
-/* Rust's `usize::from_str` on a 64-bit target: an optional `+`, then at least one decimal digit, within range. */
-static bool se_parse_usize(femu_slice_t s, uint64_t *out) {
-  uint64_t value = 0ULL;
-  if (!femu_storage_plus_decimal(s.ptr, 0U, s.len, UINT64_MAX, &value)) return false;
-  *out = value;
-  return true;
-}
 
 enum { SE_SURFACE_NONE = 0, SE_SURFACE_FIREBASE, SE_SURFACE_JSON, SE_SURFACE_XML };
 
@@ -5574,7 +5556,7 @@ static bool se_list_param(const se_list_query_t *q, const char *name, femu_slice
 static uint64_t se_page_size(const se_list_query_t *q) {
   femu_slice_t raw;
   uint64_t max = 0U;
-  bool parsed = se_list_param(q, "maxResults", &raw) && se_parse_usize(raw, &max);
+  bool parsed = se_list_param(q, "maxResults", &raw) && femu_storage_plus_decimal(raw.ptr, 0U, raw.len, UINT64_MAX, &max);
   return femu_storage_page_limit(parsed, max);
 }
 
@@ -5622,7 +5604,7 @@ static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t raw_max;
   uint64_t parsed_max = 0ULL;
   bool has_max = se_list_param(&query, "maxResults", &raw_max);
-  bool max_ok = has_max && se_parse_usize(raw_max, &parsed_max);
+  bool max_ok = has_max && femu_storage_plus_decimal(raw_max.ptr, 0U, raw_max.len, UINT64_MAX, &parsed_max);
   static const char k_positive[] = "Expect maxResults to be a positive number.";
   if (c->strict && has_max && !max_ok) return se_prod_err(c, 400U, k_positive);
   uint64_t max = femu_storage_page_limit(max_ok, parsed_max);
@@ -5698,7 +5680,8 @@ typedef struct {
 
 static bool se_found_push(femu_arena_t *arena, se_found_list_t *l, se_found_t f) {
   if (l->count == l->cap) {
-    size_t ncap = l->cap == 0U ? 32U : l->cap * 2U;
+    size_t ncap = femu_fs_next_capacity(l->cap, SIZE_MAX / sizeof(se_found_t));
+    if (ncap == l->cap) return false;
     se_found_t *n = (se_found_t *)femu_arena_alloc(arena, ncap * sizeof(se_found_t));
     if (n == NULL) return false;
     if (l->count > 0U) memcpy(n, l->items, l->count * sizeof(se_found_t));
@@ -6803,7 +6786,7 @@ static bool se_pre_refuse(se_ctx_t *c, se_pre_outcome_t outcome, bool media) {
 static bool se_generation_param(se_ctx_t *c, bool *has, uint64_t *gen) {
   femu_slice_t raw;
   *has = se_q(c, "generation", &raw);
-  if (!*has || se_parse_usize(raw, gen)) return true;
+  if (!*has || femu_storage_plus_decimal(raw.ptr, 0U, raw.len, UINT64_MAX, gen)) return true;
   (void)se_gcs_err(c, 400U, se_fmt(c, "invalid generation: \"%.*s\"", (int)raw.len, (const char *)raw.ptr), "invalid");
   return false;
 }
@@ -6991,18 +6974,18 @@ static bool se_declared_hashes(se_ctx_t *c, const femu_json_val_t *meta, se_hash
     size_t p = 0U;
     while (p <= h.len) {
       size_t st = p;
-      while (p < h.len && h.ptr[p] != ',') p++;
+      p = femu_svc_find(h.ptr, st, h.len, ',');
       femu_slice_t item = trim_ascii_ws(femu_slice_from_bytes(h.ptr + st, p - st));
       p++;
-      size_t eq = 0U;
-      while (eq < item.len && item.ptr[eq] != '=') eq++;
+      size_t eq = femu_svc_find(item.ptr, 0U, item.len, '=');
       if (eq == item.len) continue;
       femu_slice_t key = trim_ascii_ws(femu_slice_from_bytes(item.ptr, eq));
       femu_slice_t value = trim_ascii_ws(femu_slice_from_bytes(item.ptr + eq + 1U, item.len - eq - 1U));
-      if (ascii_ieq_cstr(key, "md5")) {
+      uint32_t digest = femu_storage_hash_name(key.ptr, key.len);
+      if (digest == 1U) {
         md5 = value;
         has_md5 = true;
-      } else if (ascii_ieq_cstr(key, "crc32c")) {
+      } else if (digest == 2U) {
         crc = value;
         has_crc = true;
       }
@@ -7399,7 +7382,7 @@ static bool se_copy_source_generation(se_ctx_t *c, bool *has, uint64_t *generati
   const femu_slice_t *value = se_copy_source_value(&query);
   if (value == NULL) return true;
   *has = true;
-  if (se_parse_usize(*value, generation)) return true;
+  if (femu_storage_plus_decimal(value->ptr, 0U, value->len, UINT64_MAX, generation)) return true;
   femu_slice_t quoted = se_debug_quote(c, *value);
   femu_slice_t message = se_fmt(c, "invalid sourceGeneration: %.*s", (int)quoted.len, (const char *)quoted.ptr);
   (void)se_gcs_err(c, 400U, message, "invalid");
@@ -8211,7 +8194,7 @@ static bool se_xml_error_with(se_ctx_t *c, uint16_t status, const char *code, co
 /* `has_bearer_credential`: an `Authorization: Bearer <token>` whose token is not blank. */
 static bool se_has_bearer_credential(const se_ctx_t *c) {
   femu_slice_t v;
-  if (!se_fwd(c, "authorization", &v) || v.len < 7U || memcmp(v.ptr, "Bearer ", 7U) != 0) return false;
+  if (!se_fwd(c, "authorization", &v) || !femu_svc_prefix(v.ptr, v.len, (const uint8_t *)"Bearer ", 7U)) return false;
   return trim_ascii_ws(femu_slice_from_bytes(v.ptr + 7U, v.len - 7U)).len > 0U;
 }
 
@@ -8792,10 +8775,9 @@ static bool se_split_path(se_ctx_t *c, se_path_t *out) {
   if (path.len > 0U && path.ptr[0] == '/') p = 1U;
   bool first = true;
   while (p < path.len) {
-    size_t st = p;
-    while (p < path.len && path.ptr[p] != '/') p++;
-    femu_slice_t raw = femu_slice_from_bytes(path.ptr + st, p - st);
-    if (p < path.len) p++;
+    size_t st = p, end;
+    p = femu_svc_split_next(path.ptr, st, path.len, '/', &end);
+    femu_slice_t raw = femu_slice_from_bytes(path.ptr + st, end - st);
     if (out->count < SE_MAX_ROUTE_SEGMENTS) {
       out->raw[out->count] = raw;
       if (!femu_svc_percent_decode_ex(raw, false, c->arena, &out->seg[out->count])) return false;
@@ -8902,8 +8884,7 @@ static void se_shape(se_ctx_t *c, femu_st_wire_t wire, bool list, bool object_re
   bool has_auth = se_hdr(c, "authorization", &authorization);
   c->shape.end_user_read =
       object_read && wire == FEMU_ST_WIRE_FIREBASE &&
-      (se_q(c, "token", &token) || (has_auth && authorization.len >= 9U && memcmp(authorization.ptr, "Firebase ", 9U) == 0 &&
-                                    !se_is(authorization, "Firebase owner")));
+      (se_q(c, "token", &token) || (has_auth && femu_storage_end_user(authorization.ptr, authorization.len)));
 }
 
 static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
@@ -8957,63 +8938,34 @@ typedef enum {
 } se_ac_route_t;
 
 static se_ac_route_t se_ac_route_of(se_ctx_t *c, const se_path_t *p) {
-  femu_slice_t m = c->req->method;
-  bool get = se_is(m, "GET"), post = se_is(m, "POST"), put = se_is(m, "PUT"), patch = se_is(m, "PATCH");
-  bool del = se_is(m, "DELETE");
+  uint32_t m = femu_storage_method_code(c->req->method.ptr, c->req->method.len);
   size_t n = p->count;
   bool long_b = se_seg_is(p, 0U, "storage") && se_seg_is(p, 1U, "v1") && se_seg_is(p, 2U, "b");
   bool short_b = se_seg_is(p, 0U, "b");
   size_t base = long_b ? 2U : 0U, k = n - base;
-  se_ac_route_t r = SE_AC_NOT_IMPLEMENTED;
-  bool matched = false;
+  bool object = k >= 3U && se_seg_is(p, base + 2U, "o");
+  bool acl = object && se_seg_is(p, base + 4U, "acl");
+  uint32_t r = 0U;
   if (se_seg_is(p, 0U, "v0")) {
-    bool fb_bucket = n >= 4U && se_seg_is(p, 1U, "b") && se_seg_is(p, 3U, "o");
-    if (get && n == 1U) r = SE_AC_FB_ROOT;
-    else if ((get || post || put) && n == 4U && fb_bucket) r = SE_AC_FB_BUCKET;
-    else if ((get || post || put || patch || del) && n == 5U && fb_bucket) r = SE_AC_FB_OBJECT;
-    matched = r != SE_AC_NOT_IMPLEMENTED;
-  } else if (get && n == 1U && short_b) {
-    r = SE_AC_LIST_BUCKETS;
-    matched = true;
+    r = femu_storage_ac_firebase(m, n, se_seg_is(p, 1U, "b") && se_seg_is(p, 3U, "o"));
   } else if (long_b || short_b) {
-    bool o = k >= 3U && se_seg_is(p, base + 2U, "o");
-    matched = true;
-    if (get && k == 3U && o) r = SE_AC_LIST;
-    else if ((get || patch) && k == 2U) r = long_b ? SE_AC_BUCKET : SE_AC_BUCKET_SHORT;
-    else if ((get || patch || put || del) && k == 4U && o) r = SE_AC_OBJECT;
-    else if (post && k == 5U && o && se_seg_is(p, base + 4U, "acl")) r = SE_AC_ACL;
-    else if (del && k == 6U && o && se_seg_is(p, base + 4U, "acl")) r = SE_AC_ACL_ENTRY;
-    else if (post && k == 9U && o && (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo")) &&
-             se_seg_is(p, base + 5U, "b") && se_seg_is(p, base + 7U, "o")) {
-      r = SE_AC_COPY;
-    } else {
-      matched = false;
-    }
+    bool copy = object && (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo")) &&
+                se_seg_is(p, base + 5U, "b") && se_seg_is(p, base + 7U, "o");
+    r = femu_storage_ac_resource(m, k, long_b, object, acl ? 1U : copy ? 2U : 0U);
   }
-  if (!matched && get && n == 7U && se_seg_is(p, 0U, "download") && se_seg_is(p, 1U, "storage") &&
+  if (r == 0U && m == 1U && n == 7U && se_seg_is(p, 0U, "download") && se_seg_is(p, 1U, "storage") &&
       se_seg_is(p, 2U, "v1") && se_seg_is(p, 3U, "b") && se_seg_is(p, 5U, "o")) {
     r = SE_AC_OBJECT;
-    matched = true;
   }
-  if (!matched && (post || put || del) && n == 6U && se_seg_is(p, 0U, "upload") && se_seg_is(p, 1U, "storage") &&
+  if (r == 0U && m >= 3U && n == 6U && se_seg_is(p, 0U, "upload") && se_seg_is(p, 1U, "storage") &&
       se_seg_is(p, 2U, "v1") && se_seg_is(p, 3U, "b") && se_seg_is(p, 5U, "o")) {
     r = SE_AC_UPLOAD;
-    matched = true;
   }
-  if (!matched) {
-    if ((put || del) && se_raw_reserved(c->req->path_raw, del)) r = SE_AC_NOT_IMPLEMENTED;
-    else if ((get || put || del) && n >= 2U) r = SE_AC_XML;
-    else if (post && n == 1U) r = SE_AC_FORM;
-  }
-  /* The strict remappings: the bucket creation and DELETE, and the ACL read of a uniform-access bucket. */
-  if (!c->strict && del && r == SE_AC_XML) r = SE_AC_NOT_IMPLEMENTED;
-  if (c->strict && post && n == 3U && long_b) r = SE_AC_LIST_BUCKETS;
-  if (c->strict && del && long_b && k == 2U) r = SE_AC_BUCKET;
-  if (c->strict && get && (long_b || short_b) && k == 5U && se_seg_is(p, base + 2U, "o") &&
-      se_seg_is(p, base + 4U, "acl") && se_uniform_access(c, p->seg[base + 1U])) {
-    r = SE_AC_ACL;
-  }
-  return r;
+  if (r == 0U) r = femu_storage_ac_xml(m, n, (m == 3U || m == 5U) && se_raw_reserved(c->req->path_raw, m == 3U));
+  r = femu_storage_ac_profile(c->strict, m, r, long_b, n, k);
+  /* Strict judges the ACL read of a uniform-access bucket as an ACL request. */
+  if (c->strict && m == 1U && (long_b || short_b) && k == 5U && acl && se_uniform_access(c, p->seg[base + 1U])) r = SE_AC_ACL;
+  return (se_ac_route_t)r;
 }
 
 /* Records the App Check classification of the request (`se_ac_gate` reads it). */
@@ -9095,17 +9047,16 @@ static bool se_route(se_ctx_t *c) {
   if (se_seg_is(&p, 0U, "storage") && se_seg_is(&p, 1U, "v1") && se_seg_is(&p, 2U, "b")) base = 2U;
   if (base != SIZE_MAX) {
     size_t n = p.count - base;
-    if (n == 1U && base == 0U && get) {
+    /* Both profiles serve canonical bucket reads and patches. Strict also accepts the short resource spelling. */
+    uint32_t asked = femu_storage_bucket_request(c->strict, base == 2U, femu_storage_method_code(method.ptr, method.len), n);
+    if (asked == 1U) {
       if (!se_principal(c, true)) return true;
       return se_gcs_buckets(c);
     }
-    /* Both profiles serve canonical bucket reads and patches. Strict also accepts the short resource spelling. */
-    bool bucket_resource = n == 2U && (get || patch) && (base == 2U || c->strict);
-    bool strict_bucket_write = c->strict && base == 2U && ((n == 2U && del) || (n == 1U && post));
-    if (bucket_resource || strict_bucket_write) {
+    if (asked != 0U) {
       se_shape(c, FEMU_ST_WIRE_GCS, false, get);
       if (!se_principal(c, true)) return true;
-      return n == 1U ? se_gcs_bucket_create(c) : se_gcs_bucket(c, p.seg[base + 1U], false);
+      return asked == 3U ? se_gcs_bucket_create(c) : se_gcs_bucket(c, p.seg[base + 1U], false);
     }
     if (n == 3U && get && se_seg_is(&p, base + 2U, "o")) {
       se_shape(c, FEMU_ST_WIRE_GCS, true, false);
@@ -9147,10 +9098,6 @@ static bool se_route(se_ctx_t *c) {
 
 /* --- Strict CORS (`storage_server.rs` `respond`, `bucket_cors_for`, `configured_preflight`, `with_bucket_cors`) --- */
 
-static bool se_is_cors_name(femu_slice_t name) {
-  return name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-");
-}
-
 /* `query_params(query).get(name)`: the last occurrence, form-decoded. */
 static bool se_query_last_is(se_ctx_t *c, const char *name, const char *want) {
   femu_st_query_t q;
@@ -9175,20 +9122,18 @@ static const femu_storage_bucket_cors_t *se_bucket_cors_for(se_ctx_t *c, const f
 }
 
 /* Removes every answer header `drop` selects. */
-static void se_drop_headers(se_ctx_t *c, bool (*drop)(femu_slice_t name)) {
+static void se_drop_headers(se_ctx_t *c, uint32_t kind) {
   size_t kept = 0U;
   for (size_t i = 0U; i < *c->hdr_cnt; i++) {
-    if (!drop(c->hdrs[i].name)) c->hdrs[kept++] = c->hdrs[i];
+    if (femu_storage_cors_header(c->hdrs[i].name.ptr, c->hdrs[i].name.len) != kind) c->hdrs[kept++] = c->hdrs[i];
   }
   *c->hdr_cnt = kept;
 }
 
-static bool se_is_vary_name(femu_slice_t name) { return ascii_ieq_cstr(name, "vary"); }
-
 /* `with_bucket_cors`: the answer's CORS headers replaced by `matched` (none when `count` is 0); a `Vary` already
  * naming `Origin` is not repeated. */
 static void se_with_bucket_cors(se_ctx_t *c, const femu_storage_cors_headers_t *matched) {
-  se_drop_headers(c, se_is_cors_name);
+  se_drop_headers(c, 1U);
   for (size_t i = 0U; matched != NULL && i < matched->count; i++) {
     bool repeated_vary = false;
     if (se_is(matched->name[i], "vary")) {
@@ -9332,7 +9277,7 @@ static void se_json_api_cors(se_ctx_t *c, femu_slice_t origin) {
     }
     if (!femu_sbuf_finish_arena(&b, &exposed)) exposed = femu_slice_from_cstr("");
   }
-  se_drop_headers(c, se_is_vary_name);
+  se_drop_headers(c, 2U);
   femu_storage_cors_headers_t h;
   memset(&h, 0, sizeof(h));
   h.name[0] = femu_slice_from_cstr("access-control-allow-origin");
@@ -9369,11 +9314,7 @@ _Static_assert(ST_PATH_FB_V0 == 2 && ST_PATH_GCS_OBJ == 3 && ST_PATH_GCS_UPLOAD 
 /* Use the Storage handler for metadata PUT before considering upload size or spill attachments. */
 bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, const femu_http1_req_t *req,
                                                 femu_arena_t *arena) {
-  static const char *const k_methods[] = {"GET", "PATCH", "DELETE", "POST", "PUT"};
-  uint32_t method = 0U;
-  for (uint32_t i = 0U; i < 5U && method == 0U; i++) {
-    if (se_is(req->method, k_methods[i])) method = i + 1U;
-  }
+  uint32_t method = femu_storage_method_code(req->method.ptr, req->method.len);
   if (method == 0U) return false;
   femu_slice_t bucket, name;
   st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
@@ -9579,16 +9520,11 @@ bool femu_storage_handle_rules_route(femu_services_t *svc,
 }
 
 static bool st_default_bucket_project(femu_slice_t bucket, femu_slice_t *out_proj) {
-  static const char k_appspot[] = ".appspot.com";
-  static const char k_app[] = ".firebasestorage.app";
-  if (bucket.len > sizeof(k_appspot) - 1U &&
-      memcmp(bucket.ptr + bucket.len - (sizeof(k_appspot) - 1U), k_appspot, sizeof(k_appspot) - 1U) == 0) {
-    *out_proj = femu_slice_from_bytes(bucket.ptr, bucket.len - (sizeof(k_appspot) - 1U));
-    return true;
-  }
-  if (bucket.len > sizeof(k_app) - 1U &&
-      memcmp(bucket.ptr + bucket.len - (sizeof(k_app) - 1U), k_app, sizeof(k_app) - 1U) == 0) {
-    *out_proj = femu_slice_from_bytes(bucket.ptr, bucket.len - (sizeof(k_app) - 1U));
+  static const char *const k_suffixes[] = {".appspot.com", ".firebasestorage.app"};
+  for (size_t i = 0U; i < sizeof(k_suffixes) / sizeof(k_suffixes[0]); i++) {
+    size_t n = strlen(k_suffixes[i]);
+    if (!femu_fs_proper_suffix(bucket.ptr, bucket.len, (const uint8_t *)k_suffixes[i], n)) continue;
+    *out_proj = femu_slice_from_bytes(bucket.ptr, bucket.len - n);
     return true;
   }
   return false;

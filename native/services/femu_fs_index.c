@@ -2,6 +2,9 @@
  * reference's `index.rs` function by function; each function names its reference counterpart. */
 
 #include "femu_fs_index.h"
+#include "femu_fs_merge_rules.h"
+#include "femu_storage_varint.h"
+#include "femu_svc_split.h"
 #include "femu_fs_index_scalar.h"
 #include "femu_fs_index_rules.h"
 #include "femu_svc_text_out.h"
@@ -654,16 +657,16 @@ typedef struct {
   const fsi_path_t **p;
 } fsi_paths_t;
 
-static bool fsi_paths_has(const fsi_paths_t *s, const fsi_path_t *p) {
-  for (size_t i = 0U; i < s->n; i++) {
-    if (fsi_path_eq(s->p[i], p)) return true;
+static bool fsi_list_has(const fsi_path_t *const *list, size_t n, const fsi_path_t *p) {
+  for (size_t i = 0U; i < n; i++) {
+    if (fsi_path_eq(list[i], p)) return true;
   }
   return false;
 }
 
 /* Inserts in path order unless present. `s->p` holds room for one more. */
 static void fsi_paths_insert(fsi_paths_t *s, const fsi_path_t *p) {
-  if (fsi_paths_has(s, p)) return;
+  if (fsi_list_has(s->p, s->n, p)) return;
   size_t at = s->n;
   while (at > 0U && fsi_path_cmp(s->p[at - 1U], p) > 0) {
     s->p[at] = s->p[at - 1U];
@@ -741,13 +744,6 @@ typedef struct {
   fsi_order_t *order;
   bool eq_ordered;
 } fsi_req_t;
-
-static bool fsi_list_has(const fsi_path_t *const *list, size_t n, const fsi_path_t *p) {
-  for (size_t i = 0U; i < n; i++) {
-    if (fsi_path_eq(list[i], p)) return true;
-  }
-  return false;
-}
 
 static bool fsi_requirement_for(fsi_ctx_t *c, const fsi_conj_t *d, const fsi_order_t *eff, size_t neff, size_t extra,
                                 fsi_req_t *r) {
@@ -899,21 +895,12 @@ static fsi_index_t *fsi_automatic_index(fsi_ctx_t *c, const fsi_req_t *r, const 
   for (size_t i = 0U; i < r->norder && ordered == NULL; i++) {
     if (fsi_path_eq(r->order[i].path, touched)) ordered = &r->order[i];
   }
-  femu_fs_index_mode_t mode;
-  if (r->contains != NULL) {
-    if (ordered != NULL) return NULL;
-    mode = FEMU_FS_INDEX_CONTAINS;
-  } else if (ordered != NULL) {
-    if (ordered->desc != name_desc) return NULL;
-    mode = fsi_mode_for(ordered->desc);
-  } else {
-    const femu_fs_index_mode_t prefs[3] = {name_mode, FEMU_FS_INDEX_ASCENDING, FEMU_FS_INDEX_DESCENDING};
-    size_t k = 0U;
-    while (k < 3U && !fsi_has_mode(set, collection, touched, group, prefs[k], 0U)) k++;
-    if (k == 3U) return NULL;
-    mode = prefs[k];
-  }
-  if (!fsi_has_mode(set, collection, touched, group, mode, 0U)) return NULL;
+  fsi_modes_t have = fsi_single_field_modes(set, collection, touched);
+  femu_fs_index_mode_t mode = (femu_fs_index_mode_t)femu_fs_automatic_mode(
+      r->contains != NULL, ordered != NULL, ordered != NULL && ordered->desc, name_desc,
+      fsi_modes_have(have, group, FEMU_FS_INDEX_CONTAINS, 0U), fsi_modes_have(have, group, FEMU_FS_INDEX_ASCENDING, 0U),
+      fsi_modes_have(have, group, FEMU_FS_INDEX_DESCENDING, 0U));
+  if ((uint32_t)mode == 0U) return NULL;
   return fsi_single_field_index(c, collection, group, touched, mode, name_mode);
 }
 
@@ -949,11 +936,10 @@ static bool fsi_composite_serves(const fsi_index_t *ix, const fsi_req_t *r, femu
   }
   while (next < r->norder && fsi_is_name(r->order[next].path)) next++;
   if (next < r->norder) return false;
-  femu_fs_index_mode_t wanted_name = fsi_mode_for(fsi_requested_name_desc(r));
-  for (size_t i = pos; i < ix->n; i++) {
-    if (fsi_is_name(ix->f[i].path)) return ix->f[i].mode == wanted_name;
-  }
-  return have_last ? last == wanted_name : true;
+  size_t name = pos;
+  while (name < ix->n && !fsi_is_name(ix->f[name].path)) name++;
+  return femu_fs_name_direction_ok(name < ix->n, name < ix->n ? (uint32_t)ix->f[name].mode : 0U, have_last, (uint32_t)last,
+                                   (uint32_t)fsi_mode_for(fsi_requested_name_desc(r)));
 }
 
 /* --- Merges --- */
@@ -965,7 +951,7 @@ typedef struct {
 
 static bool fsi_paths_subset(const fsi_paths_t *a, const fsi_paths_t *b) {
   for (size_t i = 0U; i < a->n; i++) {
-    if (!fsi_paths_has(b, a->p[i])) return false;
+    if (!fsi_list_has(b->p, b->n, a->p[i])) return false;
   }
   return true;
 }
@@ -1020,7 +1006,7 @@ static bool fsi_merged_indexes(fsi_ctx_t *c, const fsi_req_t *r, const fsi_set_t
     cd->fields.p = (const fsi_path_t **)femu_arena_alloc(c->arena, (served + 1U) * sizeof(fsi_path_t *));
     if (cd->fields.p == NULL) return !(c->oom = true);
     for (size_t k = 0U; k < served; k++) {
-      if (fsi_paths_has(&wanted, sub_eq[k])) fsi_paths_insert(&cd->fields, sub_eq[k]);
+      if (fsi_list_has(wanted.p, wanted.n, sub_eq[k])) fsi_paths_insert(&cd->fields, sub_eq[k]);
     }
     cd->index = ix;
     nc++;
@@ -1098,6 +1084,10 @@ typedef enum {
   RM_REVERSE_AUTOMATIC,
   RM_SHARED_ARRAY_PATH,
 } fsi_rmerge_t;
+_Static_assert(RM_DESCENDING == 1 && RM_DESCENDING_MEMBER == 2 && RM_GROUP_DESCENDING_PAIR == 3 && RM_DESCENDING_TRIPLE == 4 &&
+                   RM_COUNT_PAIR == 5 && RM_SHARED_ASCENDING == 6 && RM_CARRIER == 7 && RM_CARRIER_OR_REVERSE_AUTOMATIC == 8 &&
+                   RM_REVERSE_AUTOMATIC == 9 && RM_SHARED_ARRAY_PATH == 10,
+               "femu_fs_merge_shape and femu_fs_merge_stage");
 
 typedef struct {
   fsi_rmerge_t merge;
@@ -1105,7 +1095,8 @@ typedef struct {
 } fsi_shape_t;
 
 static bool fsi_ordinary_value(const femu_value_t *v) {
-  return v->kind != FEMU_VAL_NULL && !(v->kind == FEMU_VAL_DOUBLE && v->u.double_val != v->u.double_val);
+  return femu_fs_ordinary(v->kind == FEMU_VAL_NULL, v->kind == FEMU_VAL_DOUBLE,
+                          v->kind == FEMU_VAL_DOUBLE && v->u.double_val != v->u.double_val);
 }
 
 /* `conjunction_atoms`: the field filters of a conjunction (nested ands included). */
@@ -1150,57 +1141,28 @@ static fsi_rmerge_t fsi_recorded_merge_shape(fsi_ctx_t *c, const fsi_query_t *q,
   bool any = false;
   for (size_t i = 0U; i < natoms; i++) {
     const fsi_filter_t *a = atoms[i];
-    if (fsi_is_name(a->path) || !fsi_ordinary_value(a->value)) return RM_NONE;
-    if (a->op == OP_EQ) {
+    bool single = a->op == OP_ACA && a->value->kind == FEMU_VAL_ARRAY && a->value->u.array_val.count == 1U &&
+                  fsi_ordinary_value(&a->value->u.array_val.items[0]);
+    uint32_t role = femu_fs_atom_role(a->op, fsi_is_name(a->path), fsi_ordinary_value(a->value), single);
+    if (role == 0U) return RM_NONE;
+    if (role == 1U) {
       if (fsi_list_has(eq, neq, a->path)) return RM_NONE;
       eq_array[neq] = a->value->kind == FEMU_VAL_ARRAY;
       eq[neq++] = a->path;
-    } else if (a->op == OP_AC) {
-      if (member != NULL) return RM_NONE;
-      member = a->path;
-      any = false;
-    } else if (a->op == OP_ACA && a->value->kind == FEMU_VAL_ARRAY && a->value->u.array_val.count == 1U &&
-               fsi_ordinary_value(&a->value->u.array_val.items[0])) {
-      if (member != NULL) return RM_NONE;
-      member = a->path;
-      any = true;
     } else {
-      return RM_NONE;
+      if (member != NULL) return RM_NONE;
+      member = a->path;
+      any = role == 3U;
     }
   }
-  /* The explicit order: none, or `__name__` alone. 0 none, 1 ascending, 2 descending. */
-  int explicit_name = 0;
-  if (q->norder == 1U && fsi_is_name(q->order[0].path)) {
-    explicit_name = q->order[0].desc ? 2 : 1;
-  } else if (q->norder != 0U) {
-    return RM_NONE;
+  uint32_t order = femu_fs_explicit_name(q->norder, q->norder > 0U && fsi_is_name(q->order[0].path),
+                                         q->norder > 0U && q->order[0].desc);
+  if (order == 3U) return RM_NONE;
+  uint32_t shared = 0U;
+  for (size_t i = 0U; member != NULL && i < neq && shared == 0U; i++) {
+    if (fsi_path_eq(eq[i], member)) shared = eq_array[i] ? 1U : 2U;
   }
-  bool group = q->group;
-  if (member == NULL) {
-    return (!group && !count && neq == 2U && explicit_name == 1) ? RM_REVERSE_AUTOMATIC : RM_NONE;
-  }
-  if (neq == 0U) return RM_NONE;
-  for (size_t i = 0U; i < neq; i++) {
-    if (!fsi_path_eq(eq[i], member)) continue;
-    if (!eq_array[i] || group || count || any) return RM_NONE;
-    if (explicit_name == 1 && (neq == 1U || neq == 2U)) return RM_SHARED_ASCENDING;
-    if (explicit_name == 2 && neq == 2U) return RM_SHARED_ARRAY_PATH;
-    return RM_NONE;
-  }
-  if (explicit_name == 2 && !count) {
-    if (!group && !any && neq == 1U) return RM_DESCENDING_MEMBER;
-    if (!group && !any && neq == 3U) return RM_DESCENDING_TRIPLE;
-    if (group && !any && neq == 2U) return RM_GROUP_DESCENDING_PAIR;
-    if ((!group && !any) || (group && !any && neq == 1U) || (!group && any && neq == 1U)) return RM_DESCENDING;
-    return RM_NONE;
-  }
-  if (explicit_name == 0 && !count && !any && neq == 2U) return RM_CARRIER_OR_REVERSE_AUTOMATIC;
-  if (group) return RM_NONE;
-  if (explicit_name == 0 && count && !any && neq == 2U) return RM_COUNT_PAIR;
-  if (explicit_name == 0 && any && !count && neq == 2U) return RM_CARRIER;
-  if (count || any) return RM_NONE;
-  if (explicit_name == 1 && neq == 1U) return RM_REVERSE_AUTOMATIC;
-  return RM_CARRIER;
+  return (fsi_rmerge_t)femu_fs_merge_shape(order, q->group, count, any, neq, member != NULL, shared);
 }
 
 static const fsi_path_t *fsi_ordinary_equality_field(const fsi_filter_t *f) {
@@ -1462,17 +1424,14 @@ static fsi_index_t *fsi_carrier(fsi_ctx_t *c, femu_slice_t collection, bool cg, 
 
 /* `recorded_merge`. */
 static bool fsi_recorded_merge(fsi_ctx_t *c, const fsi_req_t *r, const fsi_env_t *e, fsi_rmerge_t kase, fsi_members_t *out) {
-  if (kase == RM_GROUP_DESCENDING_PAIR || kase == RM_SHARED_ARRAY_PATH || kase == RM_SHARED_ASCENDING ||
-      kase == RM_REVERSE_AUTOMATIC) {
-    return false;
-  }
   const fsi_path_t *contains = r->contains;
-  if (contains == NULL) return false;
+  uint32_t stage = femu_fs_merge_stage((uint32_t)kase, contains != NULL, r->neq);
+  if (stage == 0U) return false;
   bool group = e->group;
   static const femu_fs_sf_mode_t k_both_asc[2] = {{false, FEMU_FS_INDEX_ASCENDING, 0U}, {true, FEMU_FS_INDEX_ASCENDING, 0U}};
   const fsi_modes_t none = {0U, NULL};
   const fsi_modes_t builtin = {3U, k_builtin_modes};
-  if (kase == RM_DESCENDING_MEMBER) {
+  if (stage == 1U) {
     const fsi_path_t *equality = r->eq[0];
     const fsi_index_t *member =
         fsi_single_field_index(c, e->collection, false, equality, FEMU_FS_INDEX_ASCENDING, FEMU_FS_INDEX_DESCENDING);
@@ -1487,8 +1446,7 @@ static bool fsi_recorded_merge(fsi_ctx_t *c, const fsi_req_t *r, const fsi_env_t
       return !c->oom;
     }
   }
-  if (kase == RM_CARRIER_OR_REVERSE_AUTOMATIC || kase == RM_COUNT_PAIR) {
-    if (r->neq != 2U) return false;
+  if (stage == 2U) {
     const fsi_path_t *e1 = r->eq[0];
     const fsi_path_t *e2 = r->eq[1];
     fsi_index_t *asc = fsi_carrier(c, e->collection, false, e1, FEMU_FS_INDEX_ASCENDING, contains);
@@ -1863,8 +1821,11 @@ static const fsi_index_t *fsi_observation_2a(fsi_ctx_t *c, const fsi_query_t *q,
   if (req->n == 2U) {
     /* `descending_equality_suggestion` */
     const fsi_field_t *equality = &req->f[0];
-    if (req->cg || !no_aggs || equality->mode != FEMU_FS_INDEX_ASCENDING || name->mode != FEMU_FS_INDEX_DESCENDING) return NULL;
-    if (q->norder != 1U || !q->order[0].desc || !fsi_path_eq(q->order[0].path, equality->path)) return NULL;
+    if (!femu_fs_descending_pair(req->cg, no_aggs, (uint32_t)equality->mode, (uint32_t)name->mode, q->norder,
+                                 q->norder > 0U && q->order[0].desc) ||
+        !fsi_path_eq(q->order[0].path, equality->path)) {
+      return NULL;
+    }
     const fsi_filter_t *f = q->filter;
     if (f == NULL || f->kind != FSI_FIELD || f->op != OP_EQ || !fsi_path_eq(f->path, equality->path) ||
         !fsi_ordinary_value(f->value)) {
@@ -2074,10 +2035,10 @@ typedef struct {
 } fsi_buf_t;
 
 static void fsi_buf_put(fsi_buf_t *b, const void *data, size_t len) {
-  if (b->oom) return;
-  if (b->n + len > b->cap) {
-    size_t cap = b->cap * 2U + len + 64U;
-    uint8_t *p = (uint8_t *)realloc(b->p, cap);
+  if (b->oom || len == 0U) return;
+  if (len > b->cap - b->n) {
+    size_t cap = femu_svc_buffer_capacity(b->cap, b->n, len, SIZE_MAX);
+    uint8_t *p = cap != 0U ? (uint8_t *)realloc(b->p, cap) : NULL;
     if (p == NULL) {
       b->oom = true;
       return;
@@ -2094,11 +2055,8 @@ static void fsi_buf_str(fsi_buf_t *b, const char *s) { fsi_buf_put(b, s, strlen(
 static void fsi_buf_byte(fsi_buf_t *b, uint8_t v) { fsi_buf_put(b, &v, 1U); }
 
 static void fsi_buf_varint(fsi_buf_t *b, uint64_t v) {
-  while (v >= 0x80U) {
-    fsi_buf_byte(b, (uint8_t)(v | 0x80U));
-    v >>= 7;
-  }
-  fsi_buf_byte(b, (uint8_t)v);
+  uint8_t text[10];
+  fsi_buf_put(b, text, femu_storage_varint_put(v, text, 0U));
 }
 
 static const char *fsi_buf_finish(fsi_buf_t *b, femu_arena_t *arena) {
@@ -2121,12 +2079,10 @@ static void fsi_pb_field(fsi_buf_t *b, const char *path, femu_fs_index_mode_t mo
     fsi_buf_varint(&f, plen);
     fsi_buf_put(&f, path, plen);
   }
-  if (mode == FEMU_FS_INDEX_ASCENDING || mode == FEMU_FS_INDEX_DESCENDING) {
-    fsi_buf_byte(&f, 0x10U);
-    fsi_buf_varint(&f, mode == FEMU_FS_INDEX_ASCENDING ? 1U : 2U);
-  } else if (mode == FEMU_FS_INDEX_CONTAINS) {
-    fsi_buf_byte(&f, 0x18U);
-    fsi_buf_varint(&f, 1U);
+  uint32_t member = femu_fs_mode_member((uint32_t)mode);
+  if (member != 0U) {
+    fsi_buf_byte(&f, (uint8_t)(member / 256U));
+    fsi_buf_varint(&f, member % 256U);
   }
   fsi_buf_byte(b, 0x1AU);
   fsi_buf_varint(b, f.n);
@@ -2639,12 +2595,11 @@ static bool fsu_charge(fsu_ctx_t *u, const femu_fs_index_set_t *src, femu_slice_
   }
   /* The relative name ends `<collection>/<id>`; the parent document is what precedes them. */
   femu_slice_t rel = vw.relative_path;
-  size_t id_at = rel.len;
-  while (rel.ptr[id_at - 1U] != '/') id_at--;
-  size_t coll_at = id_at - 1U;
-  while (coll_at > 0U && rel.ptr[coll_at - 1U] != '/') coll_at--;
+  size_t id_at = femu_svc_after_last(rel.ptr, 0U, rel.len, '/');
+  if (id_at == 0U) return true; /* never: a valid document path has a collection */
+  size_t coll_at = femu_svc_after_last(rel.ptr, 0U, id_at - 1U, '/');
   u->collection = femu_slice_from_bytes(rel.ptr + coll_at, id_at - 1U - coll_at);
-  u->parent_bytes = coll_at > 0U ? u->name_bytes - (uint64_t)(rel.len - coll_at) - 1U : 0U;
+  u->parent_bytes = femu_fs_parent_bytes(u->name_bytes, rel.len - coll_at, coll_at > 0U);
   fsi_ctx_t c = {u->arena, false, false};
   fsi_set_t set;
   if (!fsi_read_set(&c, src, &set)) {

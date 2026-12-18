@@ -2,6 +2,9 @@
  * `crates/fireemu-adapter-grpc/src/webchannel.rs`; line numbers below are that file's unless named otherwise. */
 
 #include "femu_fs_webchannel_policy.h"
+#include "femu_fs_admin_scalar.h"
+#include "femu_fs_webchannel_form.h"
+#include "femu_svc_split.h"
 #include "femu_fs_utf16.h"
 #include "femu_fs_scalar.h"
 #include "femu_fs_webchannel_scan.h"
@@ -114,13 +117,10 @@ bool femu_wc_frame(femu_slice_t text, femu_arena_t *arena, femu_slice_t *out) {
 /* The next non-empty `&`-separated pair of `form` from `*at`: its raw key and raw value. */
 static bool form_next(femu_slice_t form, size_t *at, femu_slice_t *key, femu_slice_t *value) {
   while (*at < form.len) {
-    size_t start = *at;
-    size_t end = start;
-    while (end < form.len && form.ptr[end] != (uint8_t)'&') end++;
-    *at = end < form.len ? end + 1U : end;
+    size_t start = *at, end;
+    *at = femu_svc_split_next(form.ptr, start, form.len, '&', &end);
     if (end == start) continue;
-    size_t eq = start;
-    while (eq < end && form.ptr[eq] != (uint8_t)'=') eq++;
+    size_t eq = femu_svc_find(form.ptr, start, end, '=');
     *key = femu_slice_from_bytes(form.ptr + start, eq - start);
     *value = eq < end ? femu_slice_from_bytes(form.ptr + eq + 1U, end - eq - 1U) : femu_slice_from_bytes(NULL, 0U);
     return true;
@@ -138,7 +138,7 @@ static bool form_decode(femu_slice_t raw, femu_arena_t *arena, femu_slice_t *out
 
 /* Whether the raw key decodes to `key`: a key holding more than three raw bytes per decoded byte cannot. */
 static bool form_key_is(femu_slice_t raw, femu_slice_t key, femu_arena_t *arena, bool *oom) {
-  if (raw.len > 3U * key.len || raw.len < key.len) return false;
+  if (!femu_wc_key_fits(raw.len, key.len)) return false;
   femu_slice_t dk;
   if (!form_decode(raw, arena, &dk)) {
     *oom = true;
@@ -247,19 +247,11 @@ static const struct {
 /* `json` escaping of a message: quote, backslash and control characters. */
 static bool append_json_string(char *buf, size_t cap, size_t *at, const char *s) {
   for (const uint8_t *p = (const uint8_t *)s; *p != 0U; p++) {
-    char tmp[8];
-    int n;
-    if (*p == (uint8_t)'"' || *p == (uint8_t)'\\') {
-      n = snprintf(tmp, sizeof(tmp), "\\%c", (char)*p);
-    } else if (*p < 0x20U) {
-      n = snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)*p);
-    } else {
-      tmp[0] = (char)*p;
-      n = 1;
-    }
-    if (n < 0 || *at + (size_t)n >= cap) return false;
-    memcpy(buf + *at, tmp, (size_t)n);
-    *at += (size_t)n;
+    uint8_t text[6];
+    size_t n = femu_wc_json_escape(*p, text);
+    if (*at + n >= cap) return false;
+    memcpy(buf + *at, text, n);
+    *at += n;
   }
   return true;
 }
@@ -612,7 +604,8 @@ static bool noop_reply(uint64_t cursor, femu_arena_t *arena, femu_wc_reply_t *r)
 
 /* 1122 `acknowledge`. The terminal array acknowledged ends the session. */
 static bool acknowledge(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t aid, wc_status_t *err) {
-  if (aid > s->committed_aid) {
+  uint32_t verdict = femu_wc_ack_verdict(aid, s->committed_aid, s->acknowledged_aid, s->stream_ended, s->terminal_aid);
+  if (verdict == 0U) {
     err->code = FEMU_GRPC_INVALID_ARGUMENT;
     err->message = "AID acknowledges an array that was not committed";
     return false;
@@ -629,7 +622,7 @@ static bool acknowledge(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t aid, 
     s->out_count -= drop;
   }
   if (aid > s->acknowledged_aid) s->acknowledged_aid = aid;
-  if (s->stream_ended && s->acknowledged_aid >= s->terminal_aid) terminate_session(hub, s);
+  if (verdict == 2U) terminate_session(hub, s);
   return true;
 }
 
@@ -724,7 +717,8 @@ static bool map_buffered(const femu_wc_session_t *s, uint64_t id) {
 
 static bool map_insert(femu_wc_session_t *s, uint64_t id, uint8_t *raw, size_t len) {
   if (s->map_count == s->map_cap) {
-    size_t cap = s->map_cap == 0U ? 8U : s->map_cap * 2U;
+    size_t cap = femu_fs_next_capacity(s->map_cap, SIZE_MAX / sizeof(wc_map_t));
+    if (cap == s->map_cap) return false;
     wc_map_t *grown = (wc_map_t *)realloc(s->maps, cap * sizeof(*grown));
     if (grown == NULL) return false;
     s->maps = grown;
@@ -892,13 +886,9 @@ static bool deliver_form(femu_wc_hub_t *hub, femu_wc_session_t *s, const wc_form
 
 /* --- Requests --- */
 
-static bool query_get(const femu_wc_request_t *req, const char *key, femu_arena_t *arena, femu_slice_t *out) {
-  return femu_wc_form_get(req->query, key, arena, out);
-}
-
 /* The `SID` parameter, filtered as `.filter(|s| !s.is_empty() && s != "null")`. */
 static bool request_sid(const femu_wc_request_t *req, femu_arena_t *arena, femu_slice_t *sid) {
-  return query_get(req, "SID", arena, sid) && sid->len > 0U && !femu_slice_eq(*sid, femu_slice_from_cstr("null"));
+  return femu_wc_form_get(req->query, "SID", arena, sid) && femu_wc_sid_present(sid->ptr, sid->len);
 }
 
 /* Rust's `str::trim` on ASCII: space, tab, LF, VT, FF, CR. */
@@ -925,12 +915,9 @@ static bool header_block_authorization(femu_slice_t block, femu_slice_t *out) {
 
 /* `project_of_resource`: `projects/<p>/...` names `<p>`; anything else names nothing. */
 static femu_slice_t project_of(femu_slice_t database) {
-  static const char k_prefix[] = "projects/";
-  size_t n = sizeof(k_prefix) - 1U;
-  if (database.len < n || memcmp(database.ptr, k_prefix, n) != 0) return femu_slice_from_bytes(NULL, 0U);
-  size_t end = n;
-  while (end < database.len && database.ptr[end] != '/') end++;
-  return femu_slice_from_bytes(database.ptr + n, end - n);
+  size_t end = femu_wc_project_end(database.ptr, database.len);
+  if (end == 0U) return femu_slice_from_bytes(NULL, 0U);
+  return femu_slice_from_bytes(database.ptr + 9U, end - 9U);
 }
 
 static char *dup_bytes(femu_slice_t s) {
@@ -973,13 +960,13 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
   femu_slice_t authorization = req->authorization;
   femu_slice_t block;
   if (f->has_headers && form_decode(f->headers, arena, &block)) (void)header_block_authorization(block, &authorization);
-  if (query_get(req, "$httpHeaders", arena, &block)) (void)header_block_authorization(block, &authorization);
+  if (femu_wc_form_get(req->query, "$httpHeaders", arena, &block)) (void)header_block_authorization(block, &authorization);
   if (req->origin.len > FEMU_WC_MAX_ORIGIN_BYTES || authorization.len > FEMU_WC_MAX_AUTHORIZATION_BYTES) {
     *reply = text_reply(400U, "Bad Request", "channel request headers too large");
     return;
   }
   femu_slice_t database = femu_slice_from_bytes(NULL, 0U);
-  (void)query_get(req, "database", arena, &database);
+  (void)femu_wc_form_get(req->query, "database", arena, &database);
   femu_slice_t project = project_of(database);
 
   bool base64 = hub->strict && req->kind == FEMU_WC_LISTEN;
@@ -1058,7 +1045,7 @@ static void forward(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_requ
   femu_slice_t aid_text;
   uint64_t aid = 0U;
   wc_status_t err;
-  if (query_get(req, "AID", arena, &aid_text) && femu_wc_parse_u64(aid_text, &aid) && !acknowledge(hub, s, aid, &err)) {
+  if (femu_wc_form_get(req->query, "AID", arena, &aid_text) && femu_wc_parse_u64(aid_text, &aid) && !acknowledge(hub, s, aid, &err)) {
     *reply = error_chunk(err, arena);
     return;
   }
@@ -1081,7 +1068,7 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
                         void *conn, uint64_t conn_gen, bool keep_alive, bool admitted, femu_arena_t *arena, femu_wc_reply_t *reply) {
   femu_slice_t text;
   uint64_t requested = 0U;
-  if (query_get(req, "AID", arena, &text)) (void)femu_wc_parse_u64(text, &requested);
+  if (femu_wc_form_get(req->query, "AID", arena, &text)) (void)femu_wc_parse_u64(text, &requested);
   uint64_t acked = femu_wc_backchannel_cursor(admitted, requested);
   wc_status_t err;
   if (!acknowledge(hub, s, acked, &err)) {
@@ -1092,10 +1079,10 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
     if (!noop_reply(s->next_aid, arena, reply)) *reply = text_reply(500U, "Internal Server Error", "out of memory");
     return;
   }
-  bool long_poll = query_get(req, "CI", arena, &text) && femu_slice_eq(text, femu_slice_from_cstr("1"));
+  bool long_poll = femu_wc_form_get(req->query, "CI", arena, &text) && femu_slice_eq(text, femu_slice_from_cstr("1"));
   uint64_t wait = FEMU_WC_LONG_POLL_WAIT_MS;
   uint64_t to = 0U;
-  if (query_get(req, "TO", arena, &text) && femu_wc_parse_u64(text, &to)) wait = to;
+  if (femu_wc_form_get(req->query, "TO", arena, &text) && femu_wc_parse_u64(text, &to)) wait = to;
   if (wait < FEMU_WC_LONG_POLL_MIN_MS) wait = FEMU_WC_LONG_POLL_MIN_MS;
   if (wait > FEMU_WC_LONG_POLL_MAX_MS) wait = FEMU_WC_LONG_POLL_MAX_MS;
   /* A newer back channel replaces the held one, which ends without committing anything. */
@@ -1142,7 +1129,7 @@ void femu_wc_handle(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t n
   femu_slice_t sid;
   bool has_sid = request_sid(req, arena, &sid);
   femu_slice_t type;
-  if (query_get(req, "TYPE", arena, &type) && femu_slice_eq(type, femu_slice_from_cstr("terminate"))) {
+  if (femu_wc_form_get(req->query, "TYPE", arena, &type) && femu_slice_eq(type, femu_slice_from_cstr("terminate"))) {
     /* Sent as POST, or as a GET image request when the page unloads (1747). */
     if (has_sid) {
       femu_wc_session_t *s = find_session(hub, sid, req->kind, req->origin, now_ms);
@@ -1216,7 +1203,7 @@ void femu_wc_tick(femu_wc_hub_t *hub, uint64_t now_ms) {
     if (!s->used || !s->held) continue;
     // tmt:ignore[comparison-boundary,comparison-margin:s->held_cursor < ((unsigned long long)(s->next_aid) + 1ULL)] At equality pending_batch finds no later array and sends nothing.
     if (s->streaming && s->held_cursor < s->next_aid) serve_held(hub, s);
-    if (!s->held || now_ms < s->held_deadline_ms) continue;
+    if (!femu_wc_silence_due(s->held, now_ms, s->held_deadline_ms)) continue;
     femu_arena_t arena;
     if (!femu_arena_init(&arena, 256U)) continue;
     femu_wc_reply_t r;

@@ -1015,7 +1015,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_cache_matches_scan(voi
   femu_btree_destroy(&tree);
 }
 
-static double s7_cpu_seconds(void) { return (double)clock() / CLOCKS_PER_SEC; }
+/* CPU time of this process, not wall time, so that other work on the machine does not count. */
+static double s7_cpu_seconds(void) {
+  struct timespec at;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &at);
+  return (double)at.tv_sec + (double)at.tv_nsec / 1e9;
+}
 
 /* `n` objects written one by one, the total read after each write, as a store under `maxStoredBytes` does. */
 static double s7_quota_write_seconds(unsigned n) {
