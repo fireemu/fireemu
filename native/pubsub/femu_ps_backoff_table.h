@@ -12,6 +12,7 @@
 #include "pal.h"
 #include "femu_slice.h"
 #include "femu_ps_numbers.h"
+#include "femu_ps_registry_rules.h"
 
 /* `order a b i an bn`: how `a[0..an)` sorts against `b[0..bn)` given that they agree before `i`: -1, 0 or 1, bytes
  * first and then lengths (a prefix sorts first). */
@@ -78,8 +79,9 @@ static inline bool femu_ps_backoff_find(const femu_ps_backoff_table_t *t, femu_s
 static inline femu_ps_backoff_t *femu_ps_backoff_insert(femu_ps_backoff_table_t *t, size_t at, femu_slice_t name,
                                                         uint64_t generation) {
   if (t->count == t->cap) {
-    size_t cap = t->cap == 0U ? 8U : t->cap * 2U;
-    if (cap < t->cap || cap > SIZE_MAX / sizeof(femu_ps_backoff_t)) return NULL;
+    /* The capacity runs 8, 16, 32, ...; 0 refuses a doubling past the largest array. */
+    size_t cap = (size_t)femu_ps_doubled_cap(t->cap, 8U, (uint64_t)(SIZE_MAX / sizeof(femu_ps_backoff_t)));
+    if (cap == 0U) return NULL;
     femu_ps_backoff_t *grown = (femu_ps_backoff_t *)realloc(t->items, cap * sizeof(femu_ps_backoff_t));
     if (grown == NULL) return NULL;
     t->items = grown;

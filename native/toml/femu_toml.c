@@ -107,7 +107,7 @@ static bool report(toml_t *t, femu_toml_span_t unexpected, femu_toml_span_t cont
 void femu_toml_message(const femu_toml_diag_t *d, char *out, size_t cap) {
   if (!cap) return;
   int n = snprintf(out, cap, "%s%s", d->description, d->has_expected ? ", expected " : "");
-  if (!d->has_expected || n < 0 || (size_t)n >= cap) return;
+  if (!d->has_expected || !femu_toml_printed(n, cap)) return;
   size_t used = (size_t)n;
   if (!d->count) (void)snprintf(out + used, cap - used, "nothing");
   for (size_t i = 0; i < d->count && used < cap; ++i) {
@@ -416,10 +416,11 @@ static void index_insert(struct toml_index *ix, const toml_node_t *parent, toml_
 /* Records `child` under `parent`; a failed growth turns the index off rather than failing the parse. */
 static void index_add(toml_t *t, const toml_node_t *parent, toml_node_t *child) {
   struct toml_index *ix = t->index;
-  if (ix == NULL || ix->off) return;
-  if (ix->early_count < TOML_INDEX_FROM) {
+  uint32_t step = femu_toml_index_step(ix != NULL && !ix->off, ix != NULL ? ix->early_count : 0U, TOML_INDEX_FROM);
+  if (step == 0U) return;
+  if (step != 3U) {
     ix->early[ix->early_count++] = (toml_slot_t){parent, child, 0U};
-    if (ix->early_count < TOML_INDEX_FROM) return;
+    if (step == 1U) return;
     /* The last early child: record them all. A failure turns the index off part way, and lookups then walk. */
     for (size_t i = 0U; i < TOML_INDEX_FROM && !ix->off; i++) index_insert(ix, ix->early[i].parent, ix->early[i].child);
     return;

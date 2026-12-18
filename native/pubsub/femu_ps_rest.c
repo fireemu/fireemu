@@ -1,3 +1,5 @@
+/* The rules header defines a spec module, so it comes before every header that defines another (c-with-pal). */
+#include "femu_ps_rest_rules.h"
 #include "femu_ps_rest.h"
 #include "femu_google_json.h"
 
@@ -11,6 +13,7 @@
 #include "femu_ps_filter.h"
 #include "femu_ps_label.h"
 #include "femu_ps_name.h"
+#include "femu_ps_numbers.h"
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_pb_resource.h"
 #include "femu_ps_rest_json.h"
@@ -88,19 +91,14 @@ static bool fail_oom(rest_ctx_t *c) {
 
 /* `RestError::from_core`: the class decides the status; the message is the wire wording. */
 static bool fail_core(rest_ctx_t *c, femu_ps_error_t *err) {
-  static const struct {
-    femu_ps_code_t code;
-    uint16_t status;
-  } k_status[] = {{FEMU_PS_INVALID_ARGUMENT, 400U}, {FEMU_PS_NOT_FOUND, 404U},          {FEMU_PS_ALREADY_EXISTS, 409U},
-                  {FEMU_PS_FAILED_PRECONDITION, 400U}, {FEMU_PS_RESOURCE_EXHAUSTED, 429U}, {FEMU_PS_UNIMPLEMENTED, 501U}};
+  _Static_assert(FEMU_PS_INVALID_ARGUMENT == 1 && FEMU_PS_NOT_FOUND == 2 && FEMU_PS_ALREADY_EXISTS == 3 &&
+                     FEMU_PS_FAILED_PRECONDITION == 4 && FEMU_PS_RESOURCE_EXHAUSTED == 5 && FEMU_PS_UNIMPLEMENTED == 6,
+                 "the codes femu_ps_rest_status_of reads");
   if (err->out_of_memory) {
     femu_ps_error_reset(err);
     return fail_oom(c);
   }
-  uint16_t status = 500U;
-  for (size_t i = 0U; i < sizeof(k_status) / sizeof(k_status[0]); i++) {
-    if (k_status[i].code == err->code) status = k_status[i].status;
-  }
+  uint16_t status = (uint16_t)femu_ps_rest_status_of((uint32_t)err->code);
   c->failed = true;
   c->error.status = status;
   c->error.code = femu_ps_code_name(err->code);
@@ -122,7 +120,38 @@ static bool fail_resource_get(rest_ctx_t *c, femu_ps_error_t *err, femu_slice_t 
   return false;
 }
 
-static bool cstr_eq(femu_slice_t s, const char *c) { return femu_slice_eq(s, femu_slice_from_cstr(c)); }
+static bool slice_eq(femu_slice_t a, femu_slice_t b) { return femu_ps_text_equals(a.ptr, a.len, b.ptr, b.len); }
+
+static bool cstr_eq(femu_slice_t s, const char *c) { return slice_eq(s, femu_slice_from_cstr(c)); }
+
+static uint8_t http_method(femu_slice_t method) {
+  static const char *const k_methods[] = {"GET", "POST", "PUT", "PATCH", "DELETE"};
+  _Static_assert(FEMU_PS_HTTP_GET == 1 && FEMU_PS_HTTP_DELETE == 5, "the order of k_methods");
+  for (size_t i = 0U; i < sizeof(k_methods) / sizeof(k_methods[0]); i++) {
+    if (femu_ps_text_equals(method.ptr, method.len, (const uint8_t *)k_methods[i], strlen(k_methods[i]))) {
+      return (uint8_t)(i + 1U);
+    }
+  }
+  return FEMU_PS_HTTP_OTHER;
+}
+
+static uint8_t operation_code(femu_slice_t operation) {
+  static const char *const k_operations[] = {"publish", "pull", "acknowledge", "modifyAckDeadline", "modifyPushConfig",
+                                             "seek", "getIamPolicy", "setIamPolicy"};
+  _Static_assert(FEMU_PS_OP_PUBLISH == 1 && FEMU_PS_OP_SET_IAM_POLICY == 8, "the order of k_operations");
+  for (size_t i = 0U; i < sizeof(k_operations) / sizeof(k_operations[0]); i++) {
+    if (cstr_eq(operation, k_operations[i])) return (uint8_t)(i + 1U);
+  }
+  return FEMU_PS_OP_OTHER;
+}
+
+/* A resource leaf split at its first `:`; `*colon` is the leaf length when there is none. */
+static femu_slice_t leaf_operation(femu_slice_t leaf, femu_slice_t *id, size_t *colon) {
+  *colon = femu_ps_byte_end(leaf.ptr, leaf.len, 0U, ':');
+  *id = femu_slice_from_bytes(leaf.ptr, *colon);
+  if (*colon == leaf.len) return femu_slice_from_bytes(NULL, 0U);
+  return femu_slice_from_bytes(leaf.ptr + *colon + 1U, leaf.len - *colon - 1U);
+}
 
 /* --- JSON input helpers --- */
 
@@ -130,51 +159,23 @@ typedef const femu_json_val_t jval_t;
 
 /* `snake_case_field`: every ASCII upper-case letter becomes `_` and its lower case. */
 static femu_slice_t snake_case(femu_arena_t *arena, femu_slice_t field) {
-  size_t extra = 0U;
-  for (size_t i = 0U; i < field.len; i++) extra += field.ptr[i] >= 'A' && field.ptr[i] <= 'Z';
+  size_t extra = femu_ps_upper_count(field.ptr, field.len);
   if (extra == 0U) return field;
   uint8_t *out = (uint8_t *)femu_arena_alloc_aligned(arena, field.len + extra, 1U);
   if (out == NULL) return femu_slice_from_bytes(NULL, 0U);
-  size_t o = 0U;
-  for (size_t i = 0U; i < field.len; i++) {
-    uint8_t ch = field.ptr[i];
-    if (ch >= 'A' && ch <= 'Z') {
-      out[o++] = '_';
-      out[o++] = (uint8_t)(ch - 'A' + 'a');
-    } else {
-      out[o++] = ch;
-    }
-  }
-  return femu_slice_from_bytes(out, o);
+  femu_ps_snake_write(field.ptr, field.len, out, field.len + extra);
+  return femu_slice_from_bytes(out, field.len + extra);
 }
 
 /* `is_proto_json_name`: each dot segment is wholly `lowerCamelCase` or wholly `snake_case`. */
-static bool is_proto_json_name(femu_arena_t *arena, femu_slice_t name) {
+static bool is_proto_json_name(femu_slice_t name) {
   size_t start = 0U;
-  for (size_t i = 0U; i <= name.len; i++) {
-    if (i < name.len && name.ptr[i] != '.') continue;
-    femu_slice_t segment = femu_slice_from_bytes(name.ptr + start, i - start);
-    femu_slice_t snake = snake_case(arena, segment);
-    if (!femu_slice_eq(segment, snake)) {
-      /* `lower_camel_field(snake)`: each `_` upper-cases the next character and is dropped. */
-      bool same = true;
-      size_t k = 0U;
-      bool upper = false;
-      for (size_t j = 0U; j < snake.len && same; j++) {
-        uint8_t ch = snake.ptr[j];
-        if (ch == '_') {
-          upper = true;
-          continue;
-        }
-        uint8_t want = upper && ch >= 'a' && ch <= 'z' ? (uint8_t)(ch - 'a' + 'A') : ch;
-        upper = false;
-        same = k < segment.len && segment.ptr[k++] == want;
-      }
-      if (!same || k != segment.len) return false;
-    }
-    start = i + 1U;
+  for (;;) {
+    size_t end = femu_ps_byte_end(name.ptr, name.len, start, '.');
+    if (!femu_ps_json_name_segment(name.ptr, start, end)) return false;
+    if (end == name.len) return true;
+    start = end + 1U;
   }
-  return true;
 }
 
 static jval_t *obj_get(jval_t *obj, femu_slice_t key) {
@@ -187,9 +188,8 @@ static jval_t *jfield(rest_ctx_t *c, jval_t *obj, const char *camel) {
   femu_slice_t name = femu_slice_from_cstr(camel);
   jval_t *v = obj_get(obj, name);
   if (v != NULL) return v;
-  femu_slice_t snake = snake_case(&c->arena, name);
-  if (femu_slice_eq(snake, name)) return NULL;
-  return obj_get(obj, snake);
+  if (femu_ps_upper_count(name.ptr, name.len) == 0U) return NULL;
+  return obj_get(obj, snake_case(&c->arena, name));
 }
 
 static bool is_null(jval_t *v) { return v == NULL || v->kind == FEMU_JSON_NULL; }
@@ -202,7 +202,7 @@ static bool reject_duplicates(rest_ctx_t *c, const char *resource, jval_t *obj) 
     femu_slice_t si = snake_case(&c->arena, ki);
     for (size_t j = 0U; j < i; j++) {
       femu_slice_t kj = obj->u.object_val.members[j].key;
-      if (!femu_slice_eq(snake_case(&c->arena, kj), si)) continue;
+      if (!femu_ps_snake_equals(kj.ptr, kj.len, si.ptr, si.len)) continue;
       fail_invalid(c, resource);
       femu_ps_buf_str(&c->error.message, " names the same field twice: ");
       femu_ps_buf_slice(&c->error.message, kj);
@@ -260,7 +260,7 @@ static bool string_array(rest_ctx_t *c, jval_t *body, const char *name, femu_sli
     return false;
   }
   size_t n = v->u.array_val.count;
-  femu_slice_t *items = (femu_slice_t *)femu_arena_calloc(&c->arena, n == 0U ? 1U : n, sizeof(femu_slice_t));
+  femu_slice_t *items = (femu_slice_t *)femu_arena_calloc(&c->arena, (size_t)femu_ps_slots_nonzero(n), sizeof(femu_slice_t));
   if (items == NULL) return fail_oom(c);
   for (size_t i = 0U; i < n; i++) {
     jval_t *item = &v->u.array_val.items[i];
@@ -288,7 +288,7 @@ static bool object_strings(rest_ctx_t *c, jval_t *body, const char *name, femu_p
     return false;
   }
   size_t n = v->u.object_val.count;
-  femu_ps_attr_t *attrs = (femu_ps_attr_t *)femu_arena_calloc(&c->arena, n == 0U ? 1U : n, sizeof(femu_ps_attr_t));
+  femu_ps_attr_t *attrs = (femu_ps_attr_t *)femu_arena_calloc(&c->arena, (size_t)femu_ps_slots_nonzero(n), sizeof(femu_ps_attr_t));
   if (attrs == NULL) return fail_oom(c);
   for (size_t i = 0U; i < n; i++) {
     const femu_json_member_t *m = &v->u.object_val.members[i];
@@ -374,7 +374,7 @@ static bool as_i64(jval_t *v, int64_t *out) {
 static bool parse_duration(rest_ctx_t *c, jval_t *v, femu_ps_duration_t *out) {
   if (v->kind != FEMU_JSON_STRING) return fail_invalid(c, "duration must be a string");
   femu_slice_t raw = v->u.str_val;
-  if (raw.len == 0U || raw.ptr[raw.len - 1U] != 's') return fail_invalid(c, "duration must end in s");
+  if (!femu_ps_duration_suffix(raw.ptr, raw.len)) return fail_invalid(c, "duration must end in s");
   size_t n = raw.len - 1U;
   size_t dot = n;
   if (!femu_config_duration_shape(raw.ptr, n, &dot)) {
@@ -383,11 +383,9 @@ static bool parse_duration(rest_ctx_t *c, jval_t *v, femu_ps_duration_t *out) {
   size_t frac_len = dot < n ? n - dot - 1U : 0U;
   /* The seconds are an `i128`; anything past `i64` seconds overflows the nanosecond count the core keeps. */
   uint64_t seconds = 0U;
-  for (size_t i = 0U; i < dot; i++) {
-    if (!femu_ps_decimal_step(seconds, (uint8_t)(raw.ptr[i] - '0'), (uint64_t)INT64_MAX, &seconds)) {
-      /* More than 39 digits overflow `i128` itself ("seconds are out of range"); fewer overflow the product. */
-      return fail_invalid(c, dot > 38U ? "duration seconds are out of range" : "duration is out of range");
-    }
+  if (!femu_ps_duration_seconds(raw.ptr, dot, &seconds)) {
+    return fail_invalid(c, femu_ps_duration_overflow(dot) == 2U ? "duration seconds are out of range"
+                                                                 : "duration is out of range");
   }
   int32_t nanos = femu_ps_fraction_nanos(raw.ptr, dot + 1U, frac_len);
   out->seconds = (int64_t)seconds;
@@ -424,23 +422,25 @@ static femu_ps_jv_t *map_jv(rest_ctx_t *c, const femu_ps_attr_t *attrs, size_t c
 /* `topic_json` / `stored_topic_json`. */
 static femu_ps_jv_t *topic_jv(rest_ctx_t *c, const femu_ps_topic_t *t) {
   femu_ps_jv_t *v = femu_ps_jv_obj(&c->arena);
+  uint8_t fields = femu_ps_topic_fields(t->kms_key_name.len, t->tag_count, t->label_count, t->has_storage_policy,
+                                        t->region_count, t->enforce_in_transit, t->has_message_retention);
   bool ok = femu_ps_jv_put(v, "name", femu_ps_jv_str(&c->arena, t->name));
-  if (ok && t->kms_key_name.len > 0U) ok = femu_ps_jv_put(v, "kmsKeyName", femu_ps_jv_str(&c->arena, t->kms_key_name));
-  if (ok && t->tag_count > 0U) ok = femu_ps_jv_put(v, "tags", map_jv(c, t->tags, t->tag_count));
-  if (ok && t->label_count > 0U) ok = femu_ps_jv_put(v, "labels", map_jv(c, t->labels, t->label_count));
-  if (ok && t->has_storage_policy) {
+  if (ok && (fields & 1U) != 0U) ok = femu_ps_jv_put(v, "kmsKeyName", femu_ps_jv_str(&c->arena, t->kms_key_name));
+  if (ok && (fields & 2U) != 0U) ok = femu_ps_jv_put(v, "tags", map_jv(c, t->tags, t->tag_count));
+  if (ok && (fields & 4U) != 0U) ok = femu_ps_jv_put(v, "labels", map_jv(c, t->labels, t->label_count));
+  if (ok && (fields & 8U) != 0U) {
     femu_ps_jv_t *policy = femu_ps_jv_obj(&c->arena);
-    if (t->region_count > 0U) {
+    if ((fields & 16U) != 0U) {
       femu_ps_jv_t *regions = femu_ps_jv_arr(&c->arena);
       for (size_t i = 0U; i < t->region_count && ok; i++) {
         ok = femu_ps_jv_push(regions, femu_ps_jv_str(&c->arena, t->allowed_persistence_regions[i]));
       }
       ok = ok && femu_ps_jv_put(policy, "allowedPersistenceRegions", regions);
     }
-    if (ok && t->enforce_in_transit) ok = femu_ps_jv_put(policy, "enforceInTransit", femu_ps_jv_bool(&c->arena, true));
+    if (ok && (fields & 32U) != 0U) ok = femu_ps_jv_put(policy, "enforceInTransit", femu_ps_jv_bool(&c->arena, true));
     ok = ok && femu_ps_jv_put(v, "messageStoragePolicy", policy);
   }
-  if (ok && t->has_message_retention) {
+  if (ok && (fields & 64U) != 0U) {
     ok = femu_ps_jv_put(v, "messageRetentionDuration", duration_jv(c, t->message_retention));
   }
   return ok ? v : NULL;
@@ -468,37 +468,41 @@ static femu_ps_jv_t *subscription_jv(rest_ctx_t *c, const femu_ps_subscription_c
             femu_ps_jv_put(v, "messageRetentionDuration", femu_ps_jv_cstr(a, "604800s")) &&
             femu_ps_jv_put(expiration, "ttl", femu_ps_jv_cstr(a, "2678400s")) &&
             femu_ps_jv_put(v, "expirationPolicy", expiration) && femu_ps_jv_put(v, "state", femu_ps_jv_cstr(a, "ACTIVE"));
-  if (ok && config->enable_message_ordering) ok = femu_ps_jv_put(v, "enableMessageOrdering", femu_ps_jv_bool(a, true));
-  if (ok && config->retain_acked_messages) ok = femu_ps_jv_put(v, "retainAckedMessages", femu_ps_jv_bool(a, true));
-  if (ok && config->has_message_retention) {
+  uint32_t fields = femu_ps_subscription_fields(
+      config->enable_message_ordering, config->retain_acked_messages, config->has_message_retention, config->label_count,
+      config->has_expiration_policy, config->has_expiration_ttl, config->push_endpoint.len, config->filter.len,
+      config->has_dead_letter_policy, config->has_retry_policy);
+  if (ok && (fields & 1U) != 0U) ok = femu_ps_jv_put(v, "enableMessageOrdering", femu_ps_jv_bool(a, true));
+  if (ok && (fields & 2U) != 0U) ok = femu_ps_jv_put(v, "retainAckedMessages", femu_ps_jv_bool(a, true));
+  if (ok && (fields & 4U) != 0U) {
     ok = femu_ps_jv_put(v, "messageRetentionDuration", duration_jv(c, config->message_retention));
   }
-  if (ok && config->label_count > 0U) ok = femu_ps_jv_put(v, "labels", map_jv(c, config->labels, config->label_count));
-  if (ok && config->has_expiration_policy) {
+  if (ok && (fields & 8U) != 0U) ok = femu_ps_jv_put(v, "labels", map_jv(c, config->labels, config->label_count));
+  if (ok && (fields & 16U) != 0U) {
     femu_ps_jv_t *policy = femu_ps_jv_obj(a);
-    if (config->has_expiration_ttl) ok = femu_ps_jv_put(policy, "ttl", duration_jv(c, config->expiration_ttl));
+    if ((fields & 32U) != 0U) ok = femu_ps_jv_put(policy, "ttl", duration_jv(c, config->expiration_ttl));
     ok = ok && femu_ps_jv_put(v, "expirationPolicy", policy);
   }
-  if (ok && config->push_endpoint.len > 0U) {
+  if (ok && (fields & 64U) != 0U) {
     femu_ps_jv_t *push = femu_ps_jv_obj(a);
     ok = femu_ps_jv_put(push, "pushEndpoint", femu_ps_jv_str(a, config->push_endpoint));
     femu_ps_jv_t *attrs = femu_ps_jv_obj(a);
     for (size_t i = 0U; i < config->push_attribute_count && ok; i++) {
       const femu_ps_attr_t *attr = &config->push_attributes[i];
-      if (c->strict && cstr_eq(attr->key, "x-goog-version")) continue;
+      if (c->strict && femu_ps_text_equals(attr->key.ptr, attr->key.len, (const uint8_t *)"x-goog-version", 14U)) continue;
       ok = femu_ps_jv_put_slice(attrs, attr->key, femu_ps_jv_str(a, attr->value));
     }
     if (ok && attrs != NULL && attrs->count > 0U) ok = femu_ps_jv_put(push, "attributes", attrs);
     ok = ok && femu_ps_jv_put(v, "pushConfig", push);
   }
-  if (ok && config->filter.len > 0U) ok = femu_ps_jv_put(v, "filter", femu_ps_jv_str(a, config->filter));
-  if (ok && config->has_dead_letter_policy) {
+  if (ok && (fields & 128U) != 0U) ok = femu_ps_jv_put(v, "filter", femu_ps_jv_str(a, config->filter));
+  if (ok && (fields & 256U) != 0U) {
     femu_ps_jv_t *policy = femu_ps_jv_obj(a);
     ok = femu_ps_jv_put(policy, "deadLetterTopic", femu_ps_jv_str(a, config->dead_letter_topic)) &&
          femu_ps_jv_put(policy, "maxDeliveryAttempts", femu_ps_jv_int(a, config->max_delivery_attempts)) &&
          femu_ps_jv_put(v, "deadLetterPolicy", policy);
   }
-  if (ok && config->has_retry_policy) {
+  if (ok && (fields & 512U) != 0U) {
     femu_ps_jv_t *policy = femu_ps_jv_obj(a);
     ok = femu_ps_jv_put(policy, "minimumBackoff", duration_jv(c, config->retry_minimum_backoff)) &&
          femu_ps_jv_put(policy, "maximumBackoff", duration_jv(c, config->retry_maximum_backoff)) &&
@@ -535,22 +539,24 @@ static femu_ps_jv_t *received_jv(rest_ctx_t *c, const femu_ps_received_t *r, boo
   femu_ps_jv_t *message = femu_ps_jv_obj(a);
   bool ok = femu_ps_jv_put(message, "messageId", femu_ps_jv_str(a, m->message_id)) &&
             femu_ps_jv_put(message, "publishTime", timestamp_jv(c, m->publish_nanos));
-  if (ok && m->message.data.len > 0U) {
+  uint8_t fields = femu_ps_message_fields(m->message.data.len, m->message.attr_count, m->message.ordering_key.len,
+                                          report_attempt);
+  if (ok && (fields & 1U) != 0U) {
     femu_ps_buf_t b64;
     femu_ps_buf_init(&b64);
     femu_ps_base64_std(m->message.data.ptr, m->message.data.len, &b64);
     ok = !b64.failed && femu_ps_jv_put(message, "data", str_of(c, b64.ptr, b64.len));
     femu_ps_buf_free(&b64);
   }
-  if (ok && m->message.attr_count > 0U) {
+  if (ok && (fields & 2U) != 0U) {
     ok = femu_ps_jv_put(message, "attributes", map_jv(c, m->message.attrs, m->message.attr_count));
   }
-  if (ok && m->message.ordering_key.len > 0U) {
+  if (ok && (fields & 4U) != 0U) {
     ok = femu_ps_jv_put(message, "orderingKey", femu_ps_jv_str(a, m->message.ordering_key));
   }
   femu_ps_jv_t *v = femu_ps_jv_obj(a);
   ok = ok && femu_ps_jv_put(v, "ackId", ack_id) && femu_ps_jv_put(v, "message", message);
-  if (ok && report_attempt) ok = femu_ps_jv_put(v, "deliveryAttempt", femu_ps_jv_int(a, r->delivery_attempt));
+  if (ok && (fields & 8U) != 0U) ok = femu_ps_jv_put(v, "deliveryAttempt", femu_ps_jv_int(a, r->delivery_attempt));
   return ok ? v : NULL;
 }
 
@@ -582,14 +588,7 @@ bool femu_ps_decode_query(femu_arena_t *arena, femu_slice_t raw, femu_slice_t *o
 static bool decode_query(rest_ctx_t *c, femu_slice_t raw, femu_slice_t *out) {
   if (femu_ps_decode_query(&c->arena, raw, out)) return true;
   /* Tell a malformed escape from text that is not UTF-8. */
-  for (size_t i = 0U; i < raw.len; i++) {
-    if (raw.ptr[i] != '%') continue;
-    if (!femu_ps_percent_escape_at(raw.ptr, raw.len, i)) {
-      return fail_invalid(c, "invalid percent encoding in query");
-    }
-    i += 2U;
-  }
-  return fail_invalid(c, "query must be UTF-8");
+  return fail_invalid(c, femu_ps_bad_escape(raw.ptr, raw.len) ? "invalid percent encoding in query" : "query must be UTF-8");
 }
 
 /* The next `&`-separated, non-empty pair of a query, split at its first `=`. */
@@ -615,23 +614,20 @@ static bool page_parameters(rest_ctx_t *c, femu_slice_t query, int32_t *size, fe
   size_t at = 0U;
   femu_slice_t rk, rv;
   while (next_pair(query, &at, &rk, &rv)) {
-    femu_slice_t key, value;
-    if (!decode_query(c, rk, &key) || !decode_query(c, rv, &value)) {
-      if (!c->strict && !c->oom) {
-        c->failed = false;
-        continue;
-      }
-      return false;
-    }
-    if (cstr_eq(key, "pageSize") || cstr_eq(key, "page_size")) {
-      int32_t parsed;
-      if (femu_ps_parse_i32(value.ptr, value.len, &parsed)) {
-        *size = parsed;
-      } else if (c->strict) {
-        return fail_invalid(c, "pageSize must be an integer");
-      }
-    } else if (cstr_eq(key, "pageToken") || cstr_eq(key, "page_token")) {
-      *token = value;
+    femu_slice_t key = femu_slice_from_bytes(NULL, 0U), value = femu_slice_from_bytes(NULL, 0U);
+    bool decoded = decode_query(c, rk, &key) && decode_query(c, rv, &value);
+    uint8_t which = FEMU_PS_KEY_OTHER;
+    if (decoded && (cstr_eq(key, "pageSize") || cstr_eq(key, "page_size"))) which = FEMU_PS_KEY_PAGE_SIZE;
+    if (decoded && (cstr_eq(key, "pageToken") || cstr_eq(key, "page_token"))) which = FEMU_PS_KEY_PAGE_TOKEN;
+    int32_t parsed = 0;
+    bool size_ok = which == FEMU_PS_KEY_PAGE_SIZE && femu_ps_parse_i32(value.ptr, value.len, &parsed);
+    switch (femu_ps_page_param_action(c->strict, c->oom, decoded, which, size_ok)) {
+      case FEMU_PS_PAGE_SKIP: c->failed = false; break;
+      case FEMU_PS_PAGE_FAIL: return false;
+      case FEMU_PS_PAGE_SIZE: *size = parsed; break;
+      case FEMU_PS_PAGE_BAD_SIZE: return fail_invalid(c, "pageSize must be an integer");
+      case FEMU_PS_PAGE_TOKEN: *token = value; break;
+      default: break;
     }
   }
   return true;
@@ -653,7 +649,8 @@ static bool paged_names(rest_ctx_t *c, const char *field, femu_slice_t context, 
   }
   femu_ps_jv_t *response = femu_ps_jv_obj(&c->arena);
   if (response == NULL) return fail_oom(c);
-  if (page.count > 0U) {
+  uint8_t fields = femu_ps_page_fields(page.count, page.next_page_token.len);
+  if ((fields & 1U) != 0U) {
     femu_ps_jv_t *items = femu_ps_jv_arr(&c->arena);
     for (size_t i = 0U; i < page.count; i++) {
       femu_ps_jv_t *item = render != NULL ? render(c, names[page.first + i], &err)
@@ -666,7 +663,7 @@ static bool paged_names(rest_ctx_t *c, const char *field, femu_slice_t context, 
     }
     if (!femu_ps_jv_put(response, field, items)) return fail_oom(c);
   }
-  if (page.next_page_token.len > 0U) {
+  if ((fields & 2U) != 0U) {
     femu_slice_t copy = femu_ps_jv_copy(&c->arena, page.next_page_token);
     if (!femu_ps_jv_put(response, "nextPageToken", femu_ps_jv_str(&c->arena, copy))) return fail_oom(c);
   }
@@ -699,7 +696,9 @@ static femu_ps_jv_t *render_snapshot(rest_ctx_t *c, femu_slice_t name, femu_ps_e
 /* A full name in the arena, `projects/{p}/{collection}/{id}`. */
 static femu_slice_t full_name(rest_ctx_t *c, femu_slice_t project, const char *collection, femu_slice_t id) {
   size_t clen = strlen(collection);
-  size_t n = 9U + project.len + 1U + clen + 1U + id.len;
+  uint64_t total = 0U;
+  if (!femu_ps_full_name_len(project.len, clen, id.len, &total)) return femu_slice_from_bytes(NULL, 0U);
+  size_t n = (size_t)total;
   uint8_t *p = (uint8_t *)femu_arena_alloc_aligned(&c->arena, n, 1U);
   if (p == NULL) return femu_slice_from_bytes(NULL, 0U);
   memcpy(p, "projects/", 9U);
@@ -732,8 +731,9 @@ static bool policy_reply(rest_ctx_t *c, const femu_ps_policy_t *policy) {
   femu_arena_t *a = &c->arena;
   femu_ps_jv_t *v = femu_ps_jv_obj(a);
   bool ok = v != NULL;
-  if (ok && policy->has_version) ok = femu_ps_jv_put(v, "version", femu_ps_jv_int(a, policy->version));
-  if (ok && policy->binding_count > 0U) {
+  uint8_t fields = femu_ps_policy_fields(policy->has_version, policy->binding_count);
+  if (ok && (fields & 1U) != 0U) ok = femu_ps_jv_put(v, "version", femu_ps_jv_int(a, policy->version));
+  if (ok && (fields & 2U) != 0U) {
     femu_ps_jv_t *bindings = femu_ps_jv_arr(a);
     for (size_t i = 0U; i < policy->binding_count && ok; i++) {
       femu_ps_jv_t *b = femu_ps_jv_obj(a);
@@ -758,7 +758,8 @@ static bool resource_policy(rest_ctx_t *c, femu_slice_t method, femu_slice_t ope
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   femu_ps_policy_t policy;
-  if (cstr_eq(method, "GET") && cstr_eq(operation, "getIamPolicy")) {
+  uint8_t action = femu_ps_policy_action(http_method(method), operation_code(operation));
+  if (action == 1U) {
     size_t at = 0U;
     femu_slice_t rk, rv;
     while (next_pair(query, &at, &rk, &rv)) {
@@ -766,14 +767,14 @@ static bool resource_policy(rest_ctx_t *c, femu_slice_t method, femu_slice_t ope
       if (!decode_query(c, rk, &key)) return false;
       if (!cstr_eq(key, "options.requestedPolicyVersion")) return fail_invalid(c, "unsupported resource policy options");
       if (!decode_query(c, rv, &value)) return false;
-      if (!cstr_eq(value, "0") && !cstr_eq(value, "1") && !cstr_eq(value, "3")) {
+      if (!femu_ps_requested_policy_version(value.ptr, value.len)) {
         return fail_invalid(c, "unsupported resource policy options");
       }
     }
     if (!femu_ps_registry_get_policy(c->svc->reg, resource, &policy, &err)) return fail_core(c, &err);
     return policy_reply(c, &policy);
   }
-  if (!cstr_eq(method, "POST") || !cstr_eq(operation, "setIamPolicy")) return fail_method(c);
+  if (action != 2U) return fail_method(c);
   if (body->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "policy request must be an object");
   for (size_t i = 0U; i < body->u.object_val.count; i++) {
     if (!cstr_eq(body->u.object_val.members[i].key, "policy")) {
@@ -794,7 +795,7 @@ static bool resource_policy(rest_ctx_t *c, femu_slice_t method, femu_slice_t ope
   bool has_version = version != NULL;
   uint32_t version_value = 0U;
   if (has_version) {
-    if (version->kind != FEMU_JSON_INT64 || version->u.int64_val < 0 || version->u.int64_val > (int64_t)UINT32_MAX) {
+    if (version->kind != FEMU_JSON_INT64 || !femu_ps_policy_version_fits(version->u.int64_val)) {
       return fail_invalid(c, "policy.version must be an integer");
     }
     version_value = (uint32_t)version->u.int64_val;
@@ -852,9 +853,9 @@ static bool storage_policy_from_json(rest_ctx_t *c, jval_t *object, femu_ps_pb_m
   if (!reject_duplicates(c, "topic.messageStoragePolicy", value)) return false;
   for (size_t i = 0U; i < value->u.object_val.count; i++) {
     femu_slice_t key = value->u.object_val.members[i].key;
-    femu_slice_t snake = snake_case(&c->arena, key);
-    bool known = (cstr_eq(snake, "allowed_persistence_regions") || cstr_eq(snake, "enforce_in_transit")) &&
-                 is_proto_json_name(&c->arena, key);
+    bool known = (femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"allowed_persistence_regions", 27U) ||
+                  femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"enforce_in_transit", 18U)) &&
+                 is_proto_json_name(key);
     if (!known) return fail_unknown_nested_field(c, key, "message_storage_policy");
   }
   femu_ps_pb_msg_t *policy = femu_ps_pb_mut_sub(&c->arena, topic, FEMU_PS_PB_TOPIC__MESSAGE_STORAGE_POLICY);
@@ -894,7 +895,7 @@ static femu_ps_pb_msg_t *topic_from_json(rest_ctx_t *c, femu_slice_t name, jval_
   if (!reject_duplicates(c, "topic", body)) return NULL;
   for (size_t i = 0U; i < body->u.object_val.count; i++) {
     femu_slice_t key = body->u.object_val.members[i].key;
-    if (femu_ps_pb_is_declared_topic_field(snake_case(&c->arena, key)) && is_proto_json_name(&c->arena, key)) continue;
+    if (femu_ps_pb_is_declared_topic_field(snake_case(&c->arena, key)) && is_proto_json_name(key)) continue;
     fail_unknown_field(c, key);
     return NULL;
   }
@@ -904,7 +905,7 @@ static femu_ps_pb_msg_t *topic_from_json(rest_ctx_t *c, femu_slice_t name, jval_
       fail_invalid(c, "topic.name must be a string");
       return NULL;
     }
-    if (!route_precedence && !femu_slice_eq(body_name->u.str_val, name)) {
+    if (!route_precedence && !femu_ps_text_equals(body_name->u.str_val.ptr, body_name->u.str_val.len, name.ptr, name.len)) {
       fail_invalid(c, "topic.name must match the request path");
       return NULL;
     }
@@ -993,10 +994,11 @@ static bool create_topic(rest_ctx_t *c, femu_slice_t name, jval_t *body) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   femu_ps_topic_t options;
-  if (!femu_ps_topic_from_pb(&c->arena, topic, c->strict, &options, &err)) return fail_core(c, &err);
-  if (!femu_ps_registry_create_topic(c->svc->reg, &options, &err)) return fail_core(c, &err);
   femu_ps_jv_t *rendered;
-  if (!stored_topic(c, name, &rendered, &err)) return fail_core(c, &err);
+  if (!femu_ps_topic_from_pb(&c->arena, topic, c->strict, &options, &err) ||
+      !femu_ps_registry_create_topic(c->svc->reg, &options, &err) || !stored_topic(c, name, &rendered, &err)) {
+    return fail_core(c, &err);
+  }
   femu_ps_service_retry_dead_letters(c->svc, c->at);
   c->result = rendered;
   return true;
@@ -1020,14 +1022,15 @@ static bool update_topic(rest_ctx_t *c, femu_slice_t name, jval_t *body) {
       request != NULL ? femu_ps_pb_mut_sub(&c->arena, request, FEMU_PS_PB_UPDATE_TOPIC_REQUEST__UPDATE_MASK) : NULL;
   if (field_mask == NULL) return fail_oom(c);
   size_t start = 0U;
-  for (size_t i = 0U; i <= text.len; i++) {
-    if (i < text.len && text.ptr[i] != ',') continue;
-    femu_slice_t path = femu_slice_from_bytes(text.ptr + start, i - start);
-    if (!is_proto_json_name(&c->arena, path)) return fail_invalid3(c, "unknown update_mask path ", path, "");
+  for (;;) {
+    size_t end = femu_ps_byte_end(text.ptr, text.len, start, ',');
+    femu_slice_t path = femu_slice_from_bytes(text.ptr + start, end - start);
+    if (!is_proto_json_name(path)) return fail_invalid3(c, "unknown update_mask path ", path, "");
     if (!femu_ps_pb_add_str(&c->arena, field_mask, FEMU_PS_PB_FIELD_MASK__PATHS, snake_case(&c->arena, path))) {
       return fail_oom(c);
     }
-    start = i + 1U;
+    if (end == text.len) break;
+    start = end + 1U;
   }
   /* The request carries the topic as read; the update reads the selected fields of it. */
   femu_ps_pb_msg_t *slot = femu_ps_pb_mut_sub(&c->arena, request, FEMU_PS_PB_UPDATE_TOPIC_REQUEST__TOPIC);
@@ -1067,7 +1070,7 @@ static bool message_from_json(rest_ctx_t *c, jval_t *value, femu_ps_message_t *o
     }
     femu_ps_buf_free(&why);
     /* The reference allocates three bytes per base64 quad and keeps the allocation after truncating. */
-    out->reference_wire_slack = data->u.str_val.len / 4U * 3U - out->data.len;
+    out->reference_wire_slack = femu_ps_wire_slack(data->u.str_val.len, out->data.len);
   }
   if (jfield(c, value, "attributes") != NULL) {
     femu_ps_attr_t *attrs;
@@ -1085,7 +1088,9 @@ static bool publish(rest_ctx_t *c, femu_slice_t topic, jval_t *body) {
   jval_t *messages = jfield(c, body, "messages");
   if (messages == NULL || messages->kind != FEMU_JSON_ARRAY) return fail_invalid(c, "publish requires a messages array");
   size_t count = messages->u.array_val.count;
-  femu_ps_message_t *list = (femu_ps_message_t *)femu_arena_calloc(&c->arena, count + 1U, sizeof(femu_ps_message_t));
+  uint64_t slots = 0U;
+  femu_ps_message_t *list =
+      femu_ps_slots_plus_one(count, &slots) ? (femu_ps_message_t *)femu_arena_calloc(&c->arena, (size_t)slots, sizeof(femu_ps_message_t)) : NULL;
   if (list == NULL) return fail_oom(c);
   for (size_t i = 0U; i < count; i++) {
     if (!message_from_json(c, &messages->u.array_val.items[i], &list[i])) return false;
@@ -1115,8 +1120,13 @@ static bool dispatch_topic(rest_ctx_t *c, femu_slice_t method, const femu_slice_
                            femu_slice_t project, femu_slice_t query, jval_t *body) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  if (n == 0U) {
-    if (!cstr_eq(method, "GET")) return fail_method(c);
+  uint8_t verb = http_method(method);
+  uint8_t second = 0U;
+  if (n >= 2U && cstr_eq(parts[1], "subscriptions")) second = 1U;
+  if (n >= 2U && cstr_eq(parts[1], "snapshots")) second = 2U;
+  uint8_t route = femu_ps_collection_route(verb, n, second);
+  if (route == FEMU_PS_COLL_METHOD) return fail_method(c);
+  if (route == FEMU_PS_COLL_LIST) {
     femu_ps_names_t names = {NULL, 0U};
     if (!femu_ps_registry_list_topics(c->svc->reg, project, &names)) return fail_oom(c);
     c->schema = FEMU_PS_SCHEMA_TOPICS;
@@ -1126,22 +1136,21 @@ static bool dispatch_topic(rest_ctx_t *c, femu_slice_t method, const femu_slice_
     femu_ps_names_free(&names);
     return ok;
   }
-  if (n == 2U && cstr_eq(method, "GET") && (cstr_eq(parts[1], "subscriptions") || cstr_eq(parts[1], "snapshots"))) {
+  if (route == FEMU_PS_COLL_TOPIC_SUBS || route == FEMU_PS_COLL_TOPIC_SNAPS) {
     femu_slice_t topic;
     if (!resource_name(c, true, project, parts[0], &topic)) return false;
-    bool subscriptions = cstr_eq(parts[1], "subscriptions");
+    bool subscriptions = route == FEMU_PS_COLL_TOPIC_SUBS;
     bool exists = femu_ps_registry_topic_exists(c->svc->reg, topic);
     femu_ps_names_t names = {NULL, 0U};
-    if (subscriptions) {
-      if (!exists && c->strict) {
-        return fail_invalid3(c, "", parts[0], ""), fail_not_found(c, "Resource not found (resource="),
-               femu_ps_buf_slice(&c->error.message, parts[0]), femu_ps_buf_str(&c->error.message, ")."), false;
-      }
-      if (exists && !femu_ps_registry_topic_subscriptions(c->svc->reg, topic, &names, &err)) return fail_core(c, &err);
-    } else if (exists || c->strict) {
-      if (!femu_ps_registry_list_topic_snapshots(c->svc->reg, topic, c->at.logical, &names, &err)) {
-        return fail_core(c, &err);
-      }
+    uint8_t listing = femu_ps_topic_listing(subscriptions, exists, c->strict);
+    if (listing == FEMU_PS_LISTING_NOT_FOUND) {
+      return fail_invalid3(c, "", parts[0], ""), fail_not_found(c, "Resource not found (resource="),
+             femu_ps_buf_slice(&c->error.message, parts[0]), femu_ps_buf_str(&c->error.message, ")."), false;
+    }
+    if (listing == FEMU_PS_LISTING_READ) {
+      bool read = subscriptions ? femu_ps_registry_topic_subscriptions(c->svc->reg, topic, &names, &err)
+                                : femu_ps_registry_list_topic_snapshots(c->svc->reg, topic, c->at.logical, &names, &err);
+      if (!read) return fail_core(c, &err);
     }
     c->schema = subscriptions ? FEMU_PS_SCHEMA_SUBSCRIPTIONS : FEMU_PS_SCHEMA_SNAPSHOTS;
     size_t clen = topic.len + 1U + parts[1].len;
@@ -1158,38 +1167,31 @@ static bool dispatch_topic(rest_ctx_t *c, femu_slice_t method, const femu_slice_
     femu_ps_names_free(&names);
     return ok;
   }
-  if (n != 1U) return fail_not_found(c, "invalid topic resource path");
-  femu_slice_t leaf = parts[0];
-  femu_slice_t id = leaf, operation = femu_slice_from_bytes(NULL, 0U);
-  bool has_operation = false;
-  for (size_t i = 0U; i < leaf.len; i++) {
-    if (leaf.ptr[i] != ':') continue;
-    id = femu_slice_from_bytes(leaf.ptr, i);
-    operation = femu_slice_from_bytes(leaf.ptr + i + 1U, leaf.len - i - 1U);
-    has_operation = true;
-    break;
-  }
+  if (route == FEMU_PS_COLL_NOT_FOUND) return fail_not_found(c, "invalid topic resource path");
+  femu_slice_t id;
+  size_t colon;
+  femu_slice_t operation = leaf_operation(parts[0], &id, &colon);
+  bool has_operation = colon < parts[0].len;
+  uint8_t op = has_operation ? operation_code(operation) : FEMU_PS_OP_OTHER;
   femu_slice_t topic;
   if (!resource_name(c, true, project, id, &topic)) return false;
-  c->schema = has_operation && cstr_eq(operation, "publish") ? FEMU_PS_SCHEMA_PUBLISH : FEMU_PS_SCHEMA_TOPIC;
-  if (!has_operation) {
-    if (cstr_eq(method, "PUT")) return create_topic(c, topic, body);
-    if (cstr_eq(method, "PATCH")) return update_topic(c, topic, body);
-    if (cstr_eq(method, "GET")) {
+  c->schema = op == FEMU_PS_OP_PUBLISH ? FEMU_PS_SCHEMA_PUBLISH : FEMU_PS_SCHEMA_TOPIC;
+  switch (femu_ps_topic_action(verb, has_operation, op)) {
+    case FEMU_PS_ACT_CREATE: return create_topic(c, topic, body);
+    case FEMU_PS_ACT_UPDATE: return update_topic(c, topic, body);
+    case FEMU_PS_ACT_GET: {
       femu_ps_jv_t *rendered;
       if (!stored_topic(c, topic, &rendered, &err)) return fail_resource_get(c, &err, id);
       c->result = rendered;
       return true;
     }
-    if (cstr_eq(method, "DELETE")) {
+    case FEMU_PS_ACT_DELETE:
       if (!femu_ps_registry_delete_topic(c->svc->reg, topic, &err)) return fail_core(c, &err);
       femu_ps_service_retry_dead_letters(c->svc, c->at);
       return reply_empty(c);
-    }
-    return fail_method(c);
+    case FEMU_PS_ACT_PUBLISH: return publish(c, topic, body);
+    default: return fail_method(c);
   }
-  if (cstr_eq(method, "POST") && cstr_eq(operation, "publish")) return publish(c, topic, body);
-  return fail_method(c);
 }
 
 /* --- Subscriptions --- */
@@ -1232,7 +1234,7 @@ static bool validate_subscription_body(rest_ctx_t *c, femu_slice_t name, jval_t 
   jval_t *body_name = jfield(c, body, "name");
   if (body_name != NULL) {
     if (body_name->kind != FEMU_JSON_STRING) return fail_invalid(c, "subscription.name must be a string");
-    if (!route_precedence && !femu_slice_eq(body_name->u.str_val, name)) {
+    if (!route_precedence && !femu_ps_text_equals(body_name->u.str_val.ptr, body_name->u.str_val.len, name.ptr, name.len)) {
       return fail_invalid(c, "subscription.name must match the request path");
     }
   }
@@ -1246,8 +1248,9 @@ static bool parse_push_config(rest_ctx_t *c, jval_t *value, femu_slice_t *endpoi
   if (!reject_duplicates(c, "pushConfig", value)) return false;
   for (size_t i = 0U; i < value->u.object_val.count; i++) {
     femu_slice_t key = value->u.object_val.members[i].key;
-    femu_slice_t field = snake_case(&c->arena, key);
-    if (!cstr_eq(field, "push_endpoint") && !cstr_eq(field, "attributes") && !cstr_eq(field, "oidc_token")) {
+    if (!femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"push_endpoint", 13U) &&
+        !femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"attributes", 10U) &&
+        !femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"oidc_token", 10U)) {
       fail_unimplemented(c, "pushConfig.");
       femu_ps_buf_slice(&c->error.message, key);
       femu_ps_buf_str(&c->error.message, " is not supported by the Pub/Sub emulator");
@@ -1290,7 +1293,8 @@ static bool parse_expiration_policy(rest_ctx_t *c, jval_t *value, bool *has_ttl,
   if (value->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "expirationPolicy must be an object");
   if (!reject_duplicates(c, "expirationPolicy", value)) return false;
   for (size_t i = 0U; i < value->u.object_val.count; i++) {
-    if (!cstr_eq(value->u.object_val.members[i].key, "ttl")) return fail_invalid(c, "unknown expirationPolicy field");
+    femu_slice_t key = value->u.object_val.members[i].key;
+    if (!femu_ps_text_equals(key.ptr, key.len, (const uint8_t *)"ttl", 3U)) return fail_invalid(c, "unknown expirationPolicy field");
   }
   jval_t *t = jfield(c, value, "ttl");
   *has_ttl = t != NULL;
@@ -1311,8 +1315,8 @@ static bool parse_dead_letter_policy(rest_ctx_t *c, jval_t *value, femu_slice_t 
   if (!reject_duplicates(c, "deadLetterPolicy", value)) return false;
   for (size_t i = 0U; i < value->u.object_val.count; i++) {
     femu_slice_t key = value->u.object_val.members[i].key;
-    femu_slice_t field = snake_case(&c->arena, key);
-    if (!cstr_eq(field, "dead_letter_topic") && !cstr_eq(field, "max_delivery_attempts")) {
+    if (!femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"dead_letter_topic", 17U) &&
+        !femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"max_delivery_attempts", 21U)) {
       return fail_invalid3(c, "unknown deadLetterPolicy field ", key, "");
     }
   }
@@ -1324,7 +1328,8 @@ static bool parse_dead_letter_policy(rest_ctx_t *c, jval_t *value, femu_slice_t 
   uint32_t n = 0U;
   jval_t *max = jfield(c, value, "maxDeliveryAttempts");
   if (max != NULL && !parse_u32(c, max, &n)) return false;
-  *attempts = n == 0U ? FEMU_PS_MIN_DEAD_LETTER_ATTEMPTS : n;
+  _Static_assert(FEMU_PS_MIN_DEAD_LETTER_ATTEMPTS == 5U, "the minimum in femu_ps_dead_letter_attempts");
+  *attempts = femu_ps_dead_letter_attempts(n);
   return true;
 }
 
@@ -1333,8 +1338,8 @@ static bool parse_retry_policy(rest_ctx_t *c, jval_t *value, femu_ps_duration_t 
   if (!reject_duplicates(c, "retryPolicy", value)) return false;
   for (size_t i = 0U; i < value->u.object_val.count; i++) {
     femu_slice_t key = value->u.object_val.members[i].key;
-    femu_slice_t field = snake_case(&c->arena, key);
-    if (!cstr_eq(field, "minimum_backoff") && !cstr_eq(field, "maximum_backoff")) {
+    if (!femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"minimum_backoff", 15U) &&
+        !femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"maximum_backoff", 15U)) {
       return fail_invalid3(c, "unknown retryPolicy field ", key, "");
     }
   }
@@ -1424,13 +1429,16 @@ static bool create_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
     if (!parse_expiration_policy(c, expiration, &config.has_expiration_ttl, &config.expiration_ttl)) return false;
   }
   if (c->strict) {
-    int32_t ack = config.ack_deadline_seconds > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)config.ack_deadline_seconds;
-    if (!femu_ps_pb_validate_strict_ack_deadline(ack, &err)) return fail_core(c, &err);
+    if (!femu_ps_pb_validate_strict_ack_deadline(femu_ps_ack_i32(config.ack_deadline_seconds), &err)) {
+      return fail_core(c, &err);
+    }
     if (!config.has_message_retention) {
       config.has_message_retention = true;
       config.message_retention = (femu_ps_duration_t){604800, 0};
-      if (config.has_expiration_policy && config.has_expiration_ttl &&
-          femu_ps_duration_cmp(config.expiration_ttl.seconds, config.expiration_ttl.nanos, 604800, 0) < 0) {
+      int ttl_vs_week = config.has_expiration_policy && config.has_expiration_ttl
+                            ? femu_ps_duration_cmp(config.expiration_ttl.seconds, config.expiration_ttl.nanos, 604800, 0)
+                            : 0;
+      if (femu_ps_retention_from_ttl(config.has_expiration_policy, config.has_expiration_ttl, ttl_vs_week)) {
         config.message_retention = config.expiration_ttl;
       }
     }
@@ -1454,7 +1462,7 @@ static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
   jval_t *body_name = jfield(c, update, "name");
   if (body_name != NULL) {
     if (body_name->kind != FEMU_JSON_STRING) return fail_invalid(c, "subscription.name must be a string");
-    if (!femu_slice_eq(body_name->u.str_val, name)) return fail_invalid(c, "subscription.name must match the request path");
+    if (!slice_eq(body_name->u.str_val, name)) return fail_invalid(c, "subscription.name must match the request path");
   }
   jval_t *mask = jfield(c, body, "updateMask");
   if (mask == NULL || mask->kind != FEMU_JSON_STRING) {
@@ -1474,12 +1482,13 @@ static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
                                         "retain_acked_messages", "message_retention_duration", "expiration_policy",
                                         "retry_policy",          "dead_letter_policy"};
   size_t start = 0U;
-  for (size_t i = 0U; i <= text.len; i++) {
-    if (i < text.len && text.ptr[i] != ',') continue;
-    femu_slice_t path = snake_case(&c->arena, femu_slice_from_bytes(text.ptr + start, i - start));
+  for (;;) {
+    size_t end = femu_ps_byte_end(text.ptr, text.len, start, ',');
+    femu_slice_t path = snake_case(&c->arena, femu_slice_from_bytes(text.ptr + start, end - start));
     if (!femu_ps_pb_validate_subscription_update_path(path, &err)) return fail_core(c, &err);
     for (size_t k = 0U; k < 8U; k++) selected[k] |= cstr_eq(path, k_paths[k]);
-    start = i + 1U;
+    if (end == text.len) break;
+    start = end + 1U;
   }
   if (selected[0]) {
     change.set_ack_deadline = true;
@@ -1532,8 +1541,9 @@ static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
     }
   }
   if (c->strict && change.set_ack_deadline) {
-    int32_t ack = change.ack_deadline_seconds > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)change.ack_deadline_seconds;
-    if (!femu_ps_pb_validate_strict_ack_deadline(ack, &err)) return fail_core(c, &err);
+    if (!femu_ps_pb_validate_strict_ack_deadline(femu_ps_ack_i32(change.ack_deadline_seconds), &err)) {
+      return fail_core(c, &err);
+    }
   }
   femu_ps_subscription_config_t current;
   if (!femu_ps_registry_get_subscription(c->svc->reg, name, &current, &err)) return fail_core(c, &err);
@@ -1580,7 +1590,7 @@ static bool pull(rest_ctx_t *c, femu_slice_t subscription, jval_t *body) {
     }
     ok = ok && femu_ps_jv_put(response, "receivedMessages", list);
   }
-  c->may_wait = c->strict && !return_immediately && result.received_count == 0U;
+  c->may_wait = femu_ps_pull_may_wait(c->strict, return_immediately, result.received_count);
   femu_ps_pull_result_free(&result);
   if (!ok) return fail_oom(c);
   c->result = response;
@@ -1594,7 +1604,9 @@ static bool acknowledge(rest_ctx_t *c, femu_slice_t subscription, jval_t *body) 
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   if (c->strict) {
-    femu_slice_t *decoded = (femu_slice_t *)femu_arena_calloc(&c->arena, count + 1U, sizeof(femu_slice_t));
+    uint64_t slots = 0U;
+    femu_slice_t *decoded =
+        femu_ps_slots_plus_one(count, &slots) ? (femu_slice_t *)femu_arena_calloc(&c->arena, (size_t)slots, sizeof(femu_slice_t)) : NULL;
     if (decoded == NULL) return fail_oom(c);
     if (!femu_ps_admit_ack_ids(&c->arena, ids, count, decoded, &err)) return fail_core(c, &err);
     ids = decoded;
@@ -1611,7 +1623,9 @@ static bool modify_ack_deadline(rest_ctx_t *c, femu_slice_t subscription, jval_t
   femu_ps_error_init(&err);
   uint32_t seconds = 0U;
   if (c->strict) {
-    femu_slice_t *decoded = (femu_slice_t *)femu_arena_calloc(&c->arena, count + 1U, sizeof(femu_slice_t));
+    uint64_t slots = 0U;
+    femu_slice_t *decoded =
+        femu_ps_slots_plus_one(count, &slots) ? (femu_slice_t *)femu_arena_calloc(&c->arena, (size_t)slots, sizeof(femu_slice_t)) : NULL;
     if (decoded == NULL) return fail_oom(c);
     if (!femu_ps_admit_ack_ids(&c->arena, ids, count, decoded, &err)) return fail_core(c, &err);
     ids = decoded;
@@ -1642,8 +1656,7 @@ static bool seek_conflicting_target(rest_ctx_t *c, femu_slice_t raw, const char 
     if (i < raw.len && raw.ptr[i] == '}') break;
     /* A key: one JSON string, parsed on its own. */
     if (i >= raw.len || raw.ptr[i] != '"') return fail_invalid(c, "seek target order could not be read");
-    size_t end = i + 1U;
-    while (end < raw.len && raw.ptr[end] != '"') end += raw.ptr[end] == '\\' ? 2U : 1U;
+    size_t end = femu_ps_json_string_end(raw.ptr, raw.len, i + 1U);
     if (end >= raw.len) return fail_invalid(c, "seek target order could not be read");
     femu_json_val_t key;
     if (femu_json_parse(femu_slice_from_bytes(raw.ptr + i, end + 1U - i), &c->arena, &key) != FEMU_JSON_OK ||
@@ -1654,38 +1667,7 @@ static bool seek_conflicting_target(rest_ctx_t *c, femu_slice_t raw, const char 
     if (i >= raw.len || raw.ptr[i] != ':') return fail_invalid(c, "seek target order could not be read");
     /* The value: the shortest prefix that parses as one JSON value. */
     size_t value_start = femu_json_skip_ws(raw.ptr, raw.len, i + 1U);
-    size_t depth = 0U;
-    size_t j = value_start;
-    bool in_string = false;
-    for (; j < raw.len; j++) {
-      uint8_t ch = raw.ptr[j];
-      if (in_string) {
-        if (ch == '\\') {
-          j++;
-        } else if (ch == '"') {
-          in_string = false;
-          if (depth == 0U) {
-            j++;
-            break;
-          }
-        }
-        continue;
-      }
-      if (ch == '"') {
-        in_string = true;
-      } else if (ch == '{' || ch == '[') {
-        depth++;
-      } else if (ch == '}' || ch == ']') {
-        if (depth == 0U) break;
-        depth--;
-        if (depth == 0U) {
-          j++;
-          break;
-        }
-      } else if (depth == 0U && (ch == ',' || femu_json_is_ws(ch))) {
-        break;
-      }
-    }
+    size_t j = femu_ps_json_value_end(raw.ptr, raw.len, value_start);
     femu_json_val_t value;
     if (j <= value_start ||
         femu_json_parse(femu_slice_from_bytes(raw.ptr + value_start, j - value_start), &c->arena, &value) !=
@@ -1709,8 +1691,9 @@ static bool seek(rest_ctx_t *c, femu_slice_t subscription, jval_t *body, femu_sl
   jval_t *time = jfield(c, body, "time");
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  if (snapshot != NULL && time != NULL) {
-    if (!c->strict) return fail_invalid(c, "seek takes either a time or a snapshot");
+  uint8_t target = femu_ps_seek_target(snapshot != NULL, time != NULL, c->strict);
+  if (target == FEMU_PS_SEEK_CONFLICT) return fail_invalid(c, "seek takes either a time or a snapshot");
+  if (target == FEMU_PS_SEEK_CONFLICT_STRICT) {
     const char *conflict;
     if (!seek_conflicting_target(c, raw, &conflict)) return false;
     char first[160], root[160];
@@ -1738,14 +1721,14 @@ static bool seek(rest_ctx_t *c, femu_slice_t subscription, jval_t *body, femu_sl
     c->error.details = details;
     return false;
   }
-  if (snapshot != NULL) {
+  if (target == FEMU_PS_SEEK_SNAPSHOT) {
     if (snapshot->kind != FEMU_JSON_STRING) return fail_invalid(c, "seek snapshot must be a string");
     if (!femu_ps_service_seek_to_snapshot(c->svc, subscription, snapshot->u.str_val, c->at, &err)) {
       return fail_core(c, &err);
     }
     return reply_empty(c);
   }
-  if (time != NULL) {
+  if (target == FEMU_PS_SEEK_TIME) {
     if (time->kind != FEMU_JSON_STRING) return fail_invalid(c, "seek time must be an RFC 3339 string");
     femu_i128_t instant;
     size_t offset = 0U;
@@ -1753,14 +1736,7 @@ static bool seek(rest_ctx_t *c, femu_slice_t subscription, jval_t *body, femu_sl
       return fail_invalid(c, "seek time must be an RFC 3339 string");
     }
     /* The broker keeps i64 nanoseconds; an instant past its range saturates (it is past every stored stamp). */
-    int64_t nanos;
-    if (instant.hi > 0 || (instant.hi == 0 && instant.lo > (uint64_t)INT64_MAX)) {
-      nanos = INT64_MAX;
-    } else if (instant.hi < -1 || (instant.hi == -1 && instant.lo < (uint64_t)INT64_MAX + 1U)) {
-      nanos = INT64_MIN;
-    } else {
-      nanos = (int64_t)instant.lo;
-    }
+    int64_t nanos = femu_ps_i128_clamp(instant.hi, instant.lo);
     if (!femu_ps_service_seek_to_time(c->svc, subscription, nanos, c->at, &err)) return fail_core(c, &err);
     return reply_empty(c);
   }
@@ -1788,8 +1764,10 @@ static bool dispatch_subscription(rest_ctx_t *c, femu_slice_t method, const femu
                                   femu_slice_t project, femu_slice_t query, jval_t *body, femu_slice_t raw) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  if (n == 0U) {
-    if (!cstr_eq(method, "GET")) return fail_method(c);
+  uint8_t verb = http_method(method);
+  uint8_t route = femu_ps_collection_route(verb, n, 0U);
+  if (route == FEMU_PS_COLL_METHOD) return fail_method(c);
+  if (route == FEMU_PS_COLL_LIST) {
     femu_ps_names_t names = {NULL, 0U};
     if (!femu_ps_registry_list_subscriptions(c->svc->reg, project, &names)) return fail_oom(c);
     c->schema = FEMU_PS_SCHEMA_SUBSCRIPTIONS;
@@ -1799,43 +1777,35 @@ static bool dispatch_subscription(rest_ctx_t *c, femu_slice_t method, const femu
     femu_ps_names_free(&names);
     return ok;
   }
-  if (n != 1U) return fail_not_found(c, "invalid subscription resource path");
-  femu_slice_t leaf = parts[0];
-  femu_slice_t id = leaf, operation = femu_slice_from_bytes(NULL, 0U);
-  bool has_operation = false;
-  for (size_t i = 0U; i < leaf.len; i++) {
-    if (leaf.ptr[i] != ':') continue;
-    id = femu_slice_from_bytes(leaf.ptr, i);
-    operation = femu_slice_from_bytes(leaf.ptr + i + 1U, leaf.len - i - 1U);
-    has_operation = true;
-    break;
-  }
+  if (route != FEMU_PS_COLL_LEAF) return fail_not_found(c, "invalid subscription resource path");
+  femu_slice_t id;
+  size_t colon;
+  femu_slice_t operation = leaf_operation(parts[0], &id, &colon);
+  bool has_operation = colon < parts[0].len;
+  uint8_t op = has_operation ? operation_code(operation) : FEMU_PS_OP_OTHER;
   femu_slice_t name;
   if (!resource_name(c, false, project, id, &name)) return false;
-  c->schema = has_operation && cstr_eq(operation, "pull") ? FEMU_PS_SCHEMA_PULL : FEMU_PS_SCHEMA_SUBSCRIPTION;
-  if (!has_operation) {
-    if (cstr_eq(method, "PUT")) return create_subscription(c, name, body);
-    if (cstr_eq(method, "GET")) {
+  c->schema = op == FEMU_PS_OP_PULL ? FEMU_PS_SCHEMA_PULL : FEMU_PS_SCHEMA_SUBSCRIPTION;
+  switch (femu_ps_subscription_action(verb, has_operation, op)) {
+    case FEMU_PS_ACT_CREATE: return create_subscription(c, name, body);
+    case FEMU_PS_ACT_GET: {
       femu_ps_subscription_config_t config;
       if (!femu_ps_registry_get_subscription(c->svc->reg, name, &config, &err)) return fail_resource_get(c, &err, id);
       c->result = subscription_jv(c, &config);
       return c->result != NULL || fail_oom(c);
     }
-    if (cstr_eq(method, "PATCH")) return update_subscription(c, name, body);
-    if (cstr_eq(method, "DELETE")) {
+    case FEMU_PS_ACT_UPDATE: return update_subscription(c, name, body);
+    case FEMU_PS_ACT_DELETE:
       if (!femu_ps_registry_delete_subscription(c->svc->reg, name, &err)) return fail_core(c, &err);
       femu_ps_service_retry_dead_letters(c->svc, c->at);
       return reply_empty(c);
-    }
-    return fail_method(c);
+    case FEMU_PS_ACT_PULL: return pull(c, name, body);
+    case FEMU_PS_ACT_ACKNOWLEDGE: return acknowledge(c, name, body);
+    case FEMU_PS_ACT_MODIFY_ACK_DEADLINE: return modify_ack_deadline(c, name, body);
+    case FEMU_PS_ACT_MODIFY_PUSH_CONFIG: return modify_push_config(c, name, body);
+    case FEMU_PS_ACT_SEEK: return seek(c, name, body, raw);
+    default: return fail_method(c);
   }
-  if (!cstr_eq(method, "POST")) return fail_method(c);
-  if (cstr_eq(operation, "pull")) return pull(c, name, body);
-  if (cstr_eq(operation, "acknowledge")) return acknowledge(c, name, body);
-  if (cstr_eq(operation, "modifyAckDeadline")) return modify_ack_deadline(c, name, body);
-  if (cstr_eq(operation, "modifyPushConfig")) return modify_push_config(c, name, body);
-  if (cstr_eq(operation, "seek")) return seek(c, name, body, raw);
-  return fail_method(c);
 }
 
 /* --- Snapshots --- */
@@ -1845,8 +1815,10 @@ static bool dispatch_snapshot(rest_ctx_t *c, femu_slice_t method, const femu_sli
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   c->schema = FEMU_PS_SCHEMA_SNAPSHOT;
-  if (n == 0U) {
-    if (!cstr_eq(method, "GET")) return fail_method(c);
+  uint8_t verb = http_method(method);
+  uint8_t route = femu_ps_collection_route(verb, n, 0U);
+  if (route == FEMU_PS_COLL_METHOD) return fail_method(c);
+  if (route == FEMU_PS_COLL_LIST) {
     femu_ps_names_t names = {NULL, 0U};
     if (!femu_ps_registry_list_snapshots(c->svc->reg, project, c->at.logical, &names)) return fail_oom(c);
     c->schema = FEMU_PS_SCHEMA_SNAPSHOTS;
@@ -1856,64 +1828,58 @@ static bool dispatch_snapshot(rest_ctx_t *c, femu_slice_t method, const femu_sli
     femu_ps_names_free(&names);
     return ok;
   }
-  if (n != 1U) return fail_not_found(c, "invalid snapshot resource path");
-  femu_slice_t leaf = parts[0];
-  femu_slice_t id = leaf;
-  bool has_operation = false;
-  for (size_t i = 0U; i < leaf.len; i++) {
-    if (leaf.ptr[i] != ':') continue;
-    id = femu_slice_from_bytes(leaf.ptr, i);
-    has_operation = true;
-    break;
-  }
+  if (route != FEMU_PS_COLL_LEAF) return fail_not_found(c, "invalid snapshot resource path");
+  femu_slice_t id;
+  size_t colon;
+  (void)leaf_operation(parts[0], &id, &colon);
+  bool has_operation = colon < parts[0].len;
   femu_slice_t name = full_name(c, project, "snapshots", id);
   if (name.len == 0U) return fail_oom(c);
-  if (has_operation) return fail_method(c);
   femu_ps_snapshot_t view;
-  if (cstr_eq(method, "PUT")) {
-    if (body->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "snapshot request must be an object");
-    if (!reject_duplicates(c, "snapshot", body)) return false;
-    for (size_t i = 0U; i < body->u.object_val.count; i++) {
-      femu_slice_t key = body->u.object_val.members[i].key;
-      femu_slice_t field = snake_case(&c->arena, key);
-      if (cstr_eq(field, "name") || cstr_eq(field, "subscription") || cstr_eq(field, "labels")) continue;
-      if (cstr_eq(field, "topic") || cstr_eq(field, "expire_time") || cstr_eq(field, "tags")) {
-        fail_unimplemented(c, "snapshot.");
-        femu_ps_buf_slice(&c->error.message, field);
-        femu_ps_buf_str(&c->error.message, " is not supported by the Pub/Sub emulator");
-        return false;
+  switch (femu_ps_snapshot_action(verb, has_operation)) {
+    case FEMU_PS_ACT_CREATE: {
+      if (body->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "snapshot request must be an object");
+      if (!reject_duplicates(c, "snapshot", body)) return false;
+      for (size_t i = 0U; i < body->u.object_val.count; i++) {
+        femu_slice_t key = body->u.object_val.members[i].key;
+        femu_slice_t field = snake_case(&c->arena, key);
+        if (cstr_eq(field, "name") || cstr_eq(field, "subscription") || cstr_eq(field, "labels")) continue;
+        if (cstr_eq(field, "topic") || cstr_eq(field, "expire_time") || cstr_eq(field, "tags")) {
+          fail_unimplemented(c, "snapshot.");
+          femu_ps_buf_slice(&c->error.message, field);
+          femu_ps_buf_str(&c->error.message, " is not supported by the Pub/Sub emulator");
+          return false;
+        }
+        return fail_invalid3(c, "unknown snapshot field ", key, "");
       }
-      return fail_invalid3(c, "unknown snapshot field ", key, "");
+      jval_t *body_name = jfield(c, body, "name");
+      if (body_name != NULL) {
+        if (body_name->kind != FEMU_JSON_STRING) return fail_invalid(c, "snapshot.name must be a string");
+        if (!slice_eq(body_name->u.str_val, name)) return fail_invalid(c, "snapshot.name must match the request path");
+      }
+      femu_slice_t subscription;
+      if (!string_field(c, body, "subscription", &subscription)) return false;
+      femu_ps_name_t parsed;
+      if (!femu_ps_subscription_name_parse(subscription, &parsed, &err)) return fail_core(c, &err);
+      femu_ps_attr_t *labels;
+      size_t label_count;
+      if (!object_strings(c, body, "labels", &labels, &label_count)) return false;
+      if (!femu_ps_create_snapshot(c->svc->reg, name, subscription, labels, label_count, c->at.logical, &view, &err)) {
+        femu_ps_pb_snapshot_creation_error(name, c->strict, &err);
+        return fail_core(c, &err);
+      }
+      c->result = snapshot_jv(c, &view);
+      return c->result != NULL || fail_oom(c);
     }
-    jval_t *body_name = jfield(c, body, "name");
-    if (body_name != NULL) {
-      if (body_name->kind != FEMU_JSON_STRING) return fail_invalid(c, "snapshot.name must be a string");
-      if (!femu_slice_eq(body_name->u.str_val, name)) return fail_invalid(c, "snapshot.name must match the request path");
-    }
-    femu_slice_t subscription;
-    if (!string_field(c, body, "subscription", &subscription)) return false;
-    femu_ps_name_t parsed;
-    if (!femu_ps_subscription_name_parse(subscription, &parsed, &err)) return fail_core(c, &err);
-    femu_ps_attr_t *labels;
-    size_t label_count;
-    if (!object_strings(c, body, "labels", &labels, &label_count)) return false;
-    if (!femu_ps_create_snapshot(c->svc->reg, name, subscription, labels, label_count, c->at.logical, &view, &err)) {
-      femu_ps_pb_snapshot_creation_error(name, c->strict, &err);
-      return fail_core(c, &err);
-    }
-    c->result = snapshot_jv(c, &view);
-    return c->result != NULL || fail_oom(c);
+    case FEMU_PS_ACT_GET:
+      if (!femu_ps_registry_get_snapshot(c->svc->reg, name, c->at.logical, &view, &err)) return fail_core(c, &err);
+      c->result = snapshot_jv(c, &view);
+      return c->result != NULL || fail_oom(c);
+    case FEMU_PS_ACT_DELETE:
+      if (!femu_ps_registry_delete_snapshot(c->svc->reg, name, c->at.logical, &err)) return fail_core(c, &err);
+      return reply_empty(c);
+    default: return fail_method(c);
   }
-  if (cstr_eq(method, "GET")) {
-    if (!femu_ps_registry_get_snapshot(c->svc->reg, name, c->at.logical, &view, &err)) return fail_core(c, &err);
-    c->result = snapshot_jv(c, &view);
-    return c->result != NULL || fail_oom(c);
-  }
-  if (cstr_eq(method, "DELETE")) {
-    if (!femu_ps_registry_delete_snapshot(c->svc->reg, name, c->at.logical, &err)) return fail_core(c, &err);
-    return reply_empty(c);
-  }
-  return fail_method(c);
 }
 
 /* --- Dispatch --- */
@@ -1939,32 +1905,32 @@ static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu
     if (end == path.len) break;
     start = end + 1U;
   }
-  if (n < 3U || !cstr_eq(parts[0], "projects") || parts[1].len == 0U) {
-    return fail_not_found(c, "invalid Pub/Sub REST resource path");
+  uint8_t collection = 0U;
+  if (n >= 3U && cstr_eq(parts[2], "topics")) collection = FEMU_PS_COLLECTION_TOPICS;
+  if (n >= 3U && cstr_eq(parts[2], "subscriptions")) collection = FEMU_PS_COLLECTION_SUBSCRIPTIONS;
+  if (n >= 3U && cstr_eq(parts[2], "snapshots")) collection = FEMU_PS_COLLECTION_SNAPSHOTS;
+  femu_slice_t id = femu_slice_from_bytes(NULL, 0U), operation = femu_slice_from_bytes(NULL, 0U);
+  size_t colon = 0U;
+  uint8_t op = FEMU_PS_OP_OTHER;
+  if (n >= 4U) {
+    operation = leaf_operation(parts[3], &id, &colon);
+    if (colon < parts[3].len) op = operation_code(operation);
   }
-  bool topics = cstr_eq(parts[2], "topics");
-  bool subscriptions = cstr_eq(parts[2], "subscriptions");
-  if (n == 4U && !too_many && (topics || subscriptions)) {
-    femu_slice_t leaf = parts[3];
-    size_t i = femu_ps_byte_end(leaf.ptr, leaf.len, 0U, ':');
-    if (i < leaf.len) {
-      femu_slice_t operation = femu_slice_from_bytes(leaf.ptr + i + 1U, leaf.len - i - 1U);
-      if (cstr_eq(operation, "getIamPolicy") || cstr_eq(operation, "setIamPolicy")) {
-        femu_slice_t resource;
-        if (!resource_name(c, topics, parts[1], femu_slice_from_bytes(leaf.ptr, i), &resource)) return false;
-        return resource_policy(c, method, operation, resource, query, body);
-      }
-    }
+  uint8_t route = femu_ps_rest_route(n, too_many, cstr_eq(parts[0], "projects"), n >= 2U ? parts[1].len : 0U,
+                                     collection, op);
+  if (route == FEMU_PS_ROUTE_BAD_PATH) return fail_not_found(c, "invalid Pub/Sub REST resource path");
+  if (route == FEMU_PS_ROUTE_IAM) {
+    femu_slice_t resource;
+    if (!resource_name(c, collection == FEMU_PS_COLLECTION_TOPICS, parts[1], id, &resource)) return false;
+    return resource_policy(c, method, operation, resource, query, body);
   }
   /* Rust's split keeps every segment; past MAX_PARTS the count only needs to exceed every route's. */
-  size_t rest = too_many ? MAX_PARTS : n - 3U;
-  if (topics) return dispatch_topic(c, method, parts + 3U, too_many ? MAX_PARTS : rest, parts[1], query, body);
-  if (subscriptions) {
-    return dispatch_subscription(c, method, parts + 3U, too_many ? MAX_PARTS : rest, parts[1], query, body, raw);
+  size_t rest = femu_ps_route_rest(n, too_many);
+  if (route == FEMU_PS_ROUTE_TOPICS) return dispatch_topic(c, method, parts + 3U, rest, parts[1], query, body);
+  if (route == FEMU_PS_ROUTE_SUBSCRIPTIONS) {
+    return dispatch_subscription(c, method, parts + 3U, rest, parts[1], query, body, raw);
   }
-  if (cstr_eq(parts[2], "snapshots")) {
-    return dispatch_snapshot(c, method, parts + 3U, too_many ? MAX_PARTS : rest, parts[1], query, body);
-  }
+  if (route == FEMU_PS_ROUTE_SNAPSHOTS) return dispatch_snapshot(c, method, parts + 3U, rest, parts[1], query, body);
   return fail_not_found(c, "unknown Pub/Sub REST resource");
 }
 
@@ -1992,17 +1958,15 @@ static bool query_credential(femu_slice_t query) {
 
 femu_ps_auth_t femu_ps_authenticate(const femu_ps_service_t *svc, const femu_slice_t *authorization,
                                     size_t authorization_count, bool api_key, femu_slice_t query) {
-  if (!svc->strict) return FEMU_PS_AUTH_ACCEPTED;
-  bool alternate = api_key || query_credential(query);
-  if (authorization_count == 0U && !alternate) {
-    return svc->local_bearer_token != NULL ? FEMU_PS_AUTH_MISSING : FEMU_PS_AUTH_ACCEPTED;
-  }
+  _Static_assert(FEMU_PS_AUTH_ACCEPTED == FEMU_PS_AUTH_CODE_ACCEPTED && FEMU_PS_AUTH_MISSING == FEMU_PS_AUTH_CODE_MISSING &&
+                     FEMU_PS_AUTH_INVALID == FEMU_PS_AUTH_CODE_INVALID,
+                 "the outcomes femu_ps_auth_outcome answers");
+  bool alternate = svc->strict && (api_key || query_credential(query));
   const char *token = svc->local_bearer_token;
-  if (token != NULL && token[0] != '\0' && !alternate && authorization_count == 1U &&
-      femu_ps_bearer_matches(authorization[0].ptr, authorization[0].len, (const uint8_t *)token, strlen(token))) {
-    return FEMU_PS_AUTH_ACCEPTED;
-  }
-  return FEMU_PS_AUTH_INVALID;
+  /* The bearer comparison runs only for one authorization value and no alternate credential, in constant time. */
+  bool matched = svc->strict && token != NULL && token[0] != '\0' && !alternate && authorization_count == 1U &&
+                 femu_ps_bearer_matches(authorization[0].ptr, authorization[0].len, (const uint8_t *)token, strlen(token));
+  return (femu_ps_auth_t)femu_ps_auth_outcome(svc->strict, alternate, authorization_count, token != NULL, matched);
 }
 
 /* `recorded_auth_method`: the topic routes production names in its `ErrorInfo`. */
@@ -2017,17 +1981,16 @@ static const char *recorded_auth_method(femu_slice_t method, femu_slice_t path) 
   femu_slice_t leaf = femu_slice_from_bytes(resource.ptr + 7U, resource.len - 7U);
   if (leaf.len == 0U) return NULL;
   if (femu_ps_byte_end(leaf.ptr, leaf.len, 0U, '/') != leaf.len) return NULL;
-  size_t colon = femu_ps_byte_end(leaf.ptr, leaf.len, 0U, ':');
-  if (colon == leaf.len) {
-    if (cstr_eq(method, "GET")) return "GetTopic";
-    if (cstr_eq(method, "PUT")) return "CreateTopic";
-    return NULL;
+  femu_slice_t id;
+  size_t colon;
+  femu_slice_t operation = leaf_operation(leaf, &id, &colon);
+  uint8_t op = colon < leaf.len && cstr_eq(operation, "publish") ? FEMU_PS_OP_PUBLISH : FEMU_PS_OP_OTHER;
+  switch (femu_ps_recorded_method(http_method(method), colon, leaf.len, op)) {
+    case 1U: return "GetTopic";
+    case 2U: return "CreateTopic";
+    case 3U: return "Publish";
+    default: return NULL;
   }
-  if (cstr_eq(method, "POST") && colon > 0U &&
-      cstr_eq(femu_slice_from_bytes(leaf.ptr + colon + 1U, leaf.len - colon - 1U), "publish")) {
-    return "Publish";
-  }
-  return NULL;
 }
 
 /* --- Answers --- */
@@ -2070,21 +2033,18 @@ static void filter_error_details(rest_ctx_t *c) {
   femu_slice_t m = femu_slice_from_bytes((const uint8_t *)c->error.message.ptr, c->error.message.len);
   size_t plen = sizeof(k_prefix) - 1U;
   if (m.len < plen || memcmp(m.ptr, k_prefix, plen) != 0) return;
-  size_t i = plen;
-  size_t line_start = i;
-  while (i < m.len && m.ptr[i] >= '0' && m.ptr[i] <= '9') i++;
-  femu_slice_t line = femu_slice_from_bytes(m.ptr + line_start, i - line_start);
-  if (line.len == 0U || m.len - i < 9U || memcmp(m.ptr + i, ", column ", 9U) != 0) return;
-  i += 9U;
-  size_t column_start = i;
-  while (i < m.len && m.ptr[i] >= '0' && m.ptr[i] <= '9') i++;
+  size_t i = femu_ps_digits_end(m.ptr, m.len, plen);
+  femu_slice_t line = femu_slice_from_bytes(m.ptr + plen, i - plen);
+  if (!femu_ps_starts_with(m.ptr + i, m.len - i, (const uint8_t *)", column ", 9U)) return;
+  size_t column_start = i + 9U;
+  i = femu_ps_digits_end(m.ptr, m.len, column_start);
   femu_slice_t column = femu_slice_from_bytes(m.ptr + column_start, i - column_start);
-  if (column.len == 0U || m.len - i < 9U || memcmp(m.ptr + i, ", token '", 9U) != 0) return;
+  if (!femu_ps_starts_with(m.ptr + i, m.len - i, (const uint8_t *)", token '", 9U)) return;
   i += 9U;
   if (m.len - i < 3U || memcmp(m.ptr + m.len - 3U, "').", 3U) != 0) return;
   femu_slice_t token = femu_slice_from_bytes(m.ptr + i, m.len - 3U - i);
-  /* `usize` parses: at most twenty digits that fit. */
-  if (line.len > 20U || column.len > 20U) return;
+  /* `usize` parses: one to twenty digits that fit. */
+  if (!femu_ps_filter_position_fits(line.len, column.len)) return;
   femu_arena_t *a = &c->arena;
   femu_ps_jv_t *metadata = femu_ps_jv_obj(a);
   femu_ps_jv_t *detail = femu_ps_jv_obj(a);
@@ -2132,14 +2092,13 @@ static void route_not_found_reply(femu_slice_t path, femu_ps_rest_reply_t *reply
   femu_ps_buf_free(&reply->body);
   femu_ps_buf_init(&reply->body);
   femu_ps_buf_str(&reply->body, k_route_not_found_head);
+  static const char *const k_escapes[] = {NULL, "&amp;", "&lt;", "&gt;", "&quot;", "&#39;"};
   for (size_t i = 0U; i < path.len; i++) {
-    switch (path.ptr[i]) {
-      case '&': femu_ps_buf_str(&reply->body, "&amp;"); break;
-      case '<': femu_ps_buf_str(&reply->body, "&lt;"); break;
-      case '>': femu_ps_buf_str(&reply->body, "&gt;"); break;
-      case '"': femu_ps_buf_str(&reply->body, "&quot;"); break;
-      case '\'': femu_ps_buf_str(&reply->body, "&#39;"); break;
-      default: femu_ps_buf_bytes(&reply->body, path.ptr + i, 1U); break;
+    uint8_t escape = femu_ps_html_escape(path.ptr[i]);
+    if (escape == 0U) {
+      femu_ps_buf_bytes(&reply->body, path.ptr + i, 1U);
+    } else {
+      femu_ps_buf_str(&reply->body, k_escapes[escape]);
     }
   }
   femu_ps_buf_str(&reply->body, k_route_not_found_tail);
@@ -2174,8 +2133,8 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
     }
   }
   /* More than eight values can never be the one exact credential. */
-  femu_ps_auth_t auth = femu_ps_authenticate(svc, authorization, authorization_count > 8U ? 2U : authorization_count,
-                                             api_key, request->query);
+  femu_ps_auth_t auth = femu_ps_authenticate(svc, authorization, femu_ps_auth_count(authorization_count), api_key,
+                                             request->query);
   if (auth == FEMU_PS_AUTH_MISSING) {
     fail_status(c, 403U, "PERMISSION_DENIED", FEMU_PS_MISSING_CREDENTIAL_MESSAGE);
     error_reply(c, reply);
@@ -2203,7 +2162,9 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
     goto done;
   }
   /* The body bound: strict answers production's text; the emulator the reader's. */
-  if (request->body.len > (c->strict ? (size_t)FEMU_PS_MAX_MESSAGE_BYTES : (size_t)FEMU_PS_REST_MAX_JSON_BYTES)) {
+  _Static_assert(FEMU_PS_MAX_MESSAGE_BYTES == 10485760U && FEMU_PS_REST_MAX_JSON_BYTES == 11534336U,
+                 "the bounds femu_ps_body_fits reads");
+  if (!femu_ps_body_fits(c->strict, request->body.len)) {
     fail_invalid(c, c->strict ? "Request payload size exceeds the limit: 10485760 bytes."
                               : "request body is too large: length limit exceeded");
     error_reply(c, reply);
@@ -2262,10 +2223,11 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
     }
     goto done;
   }
-  if (c->strict && cstr_eq(request->method, "GET") && c->error.message.ptr != NULL &&
-      (strcmp(c->error.message.ptr, "Pub/Sub REST paths must start with /v1/") == 0 ||
-       strcmp(c->error.message.ptr, "invalid Pub/Sub REST resource path") == 0 ||
-       strcmp(c->error.message.ptr, "unknown Pub/Sub REST resource") == 0)) {
+  bool route_missed = c->error.message.ptr != NULL &&
+                      (strcmp(c->error.message.ptr, "Pub/Sub REST paths must start with /v1/") == 0 ||
+                       strcmp(c->error.message.ptr, "invalid Pub/Sub REST resource path") == 0 ||
+                       strcmp(c->error.message.ptr, "unknown Pub/Sub REST resource") == 0);
+  if (femu_ps_route_page(c->strict, http_method(request->method) == FEMU_PS_HTTP_GET, route_missed)) {
     route_not_found_reply(request->path, reply);
     goto done;
   }

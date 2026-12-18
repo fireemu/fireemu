@@ -5,6 +5,7 @@
 
 #include "femu_arena.h"
 #include "femu_ps_filter.h"
+#include "femu_ps_grpc_rules.h"
 #include "femu_ps_name.h"
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_pb_resource.h"
@@ -28,13 +29,8 @@ void femu_ps_grpc_reply_free(femu_ps_grpc_reply_t *reply) {
 #define PUBLISHER_PREFIX "/google.pubsub.v1.Publisher/"
 #define SUBSCRIBER_PREFIX "/google.pubsub.v1.Subscriber/"
 
-static bool has_prefix(femu_slice_t s, const char *prefix) {
-  size_t n = strlen(prefix);
-  return s.len >= n && memcmp(s.ptr, prefix, n) == 0;
-}
-
 bool femu_ps_grpc_is_service_path(femu_slice_t path) {
-  return has_prefix(path, PUBLISHER_PREFIX) || has_prefix(path, SUBSCRIBER_PREFIX);
+  return femu_ps_grpc_service_of(path.ptr, path.len) != 0U;
 }
 
 /* --- Call context --- */
@@ -77,15 +73,7 @@ void femu_ps_grpc_fail(femu_ps_grpc_reply_t *reply, femu_ps_error_t *err) {
     femu_ps_buf_str(&reply->message, "out of memory");
     return;
   }
-  static const uint32_t k_codes[] = {FEMU_PS_GRPC_OK,
-                                     FEMU_PS_GRPC_INVALID_ARGUMENT,
-                                     FEMU_PS_GRPC_NOT_FOUND,
-                                     FEMU_PS_GRPC_ALREADY_EXISTS,
-                                     FEMU_PS_GRPC_FAILED_PRECONDITION,
-                                     FEMU_PS_GRPC_RESOURCE_EXHAUSTED,
-                                     FEMU_PS_GRPC_UNIMPLEMENTED};
-  reply->status = (size_t)err->code < sizeof(k_codes) / sizeof(k_codes[0]) ? k_codes[err->code]
-                                                                             : FEMU_PS_GRPC_INTERNAL;
+  reply->status = femu_ps_grpc_status_of((uint32_t)err->code, false);
   femu_ps_pb_wire_error_message(err, &reply->message);
   femu_ps_error_reset(err);
 }
@@ -100,7 +88,7 @@ static bool fail_core(call_t *c, femu_ps_error_t *err) {
 static bool encode_response(call_t *c, femu_ps_pb_msg_t *response) {
   femu_ps_pb_normalize(response);
   uint64_t size = femu_ps_pb_encoded_len(response);
-  if (size > FEMU_PS_GRPC_MAX_MESSAGE_BYTES) {
+  if (!femu_ps_grpc_encoded_fits(size)) {
     femu_ps_grpc_too_large(c->reply, "encoded", size, FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
     return false;
   }
@@ -125,8 +113,7 @@ static bool empty_reply(call_t *c) {
 
 /* `project_of` (publisher.rs:31, subscriber.rs:126). */
 static bool project_of(call_t *c, femu_slice_t resource, femu_slice_t *project) {
-  if (resource.len > 9U && memcmp(resource.ptr, "projects/", 9U) == 0 &&
-      memchr(resource.ptr + 9U, '/', resource.len - 9U) == NULL) {
+  if (femu_ps_grpc_project_shape(resource.ptr, resource.len)) {
     *project = femu_slice_from_bytes(resource.ptr + 9U, resource.len - 9U);
     return true;
   }
@@ -174,7 +161,7 @@ static bool paged(call_t *c, const femu_ps_pb_desc_t *desc, uint32_t items_field
       continue;
     }
     femu_ps_pb_msg_t *item = render(c, name, &err);
-    if (item == NULL) return err.code != FEMU_PS_OK ? fail_core(c, &err) : fail_oom(c);
+    if (item == NULL) return femu_ps_grpc_failure_is_core((uint32_t)err.code) ? fail_core(c, &err) : fail_oom(c);
     femu_ps_pb_msg_t *slot = femu_ps_pb_add_sub(&c->arena, response, items_field);
     if (slot == NULL) return fail_oom(c);
     *slot = *item;
@@ -216,7 +203,7 @@ static femu_ps_pb_msg_t *stored_topic(call_t *c, femu_slice_t name, femu_ps_erro
       return NULL;
     }
   }
-  if (view.kms_key_name.len > 0U &&
+  if (femu_ps_grpc_renders_kms(view.kms_key_name.len) &&
       !femu_ps_pb_set_str(topic, FEMU_PS_PB_TOPIC__KMS_KEY_NAME, copy_slice(c, view.kms_key_name))) {
     return NULL;
   }
@@ -241,7 +228,7 @@ static bool reply_topic(call_t *c, femu_slice_t name) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   c->response = stored_topic(c, name, &err);
-  if (c->response == NULL) return err.code != FEMU_PS_OK ? fail_core(c, &err) : fail_oom(c);
+  if (c->response == NULL) return femu_ps_grpc_failure_is_core((uint32_t)err.code) ? fail_core(c, &err) : fail_oom(c);
   return true;
 }
 
@@ -271,19 +258,13 @@ static bool create_topic(call_t *c, femu_ps_pb_msg_t *request) {
 /* `TopicUpdatePaths::from_mask` (convert.rs:464) accepts only these paths, and at least one. */
 static bool topic_mask_supported(const femu_ps_pb_msg_t *mask) {
   uint32_t n = femu_ps_pb_count(mask, FEMU_PS_PB_FIELD_MASK__PATHS);
-  if (n == 0U) return false;
-  static const char *const k_paths[] = {"labels", "kms_key_name", "message_storage_policy",
-                                        "message_storage_policy.allowed_persistence_regions",
-                                        "message_storage_policy.enforce_in_transit"};
-  for (uint32_t i = 0U; i < n; i++) {
-    femu_slice_t path = femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, i);
-    bool known = false;
-    for (size_t k = 0U; k < sizeof(k_paths) / sizeof(k_paths[0]) && !known; k++) {
-      known = femu_slice_eq(path, femu_slice_from_cstr(k_paths[k]));
-    }
-    if (!known) return false;
+  uint32_t known = 0U;
+  while (known < n) {
+    femu_slice_t path = femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, known);
+    if (!femu_ps_grpc_topic_path(path.ptr, path.len)) break;
+    known++;
   }
-  return true;
+  return femu_ps_grpc_topic_update_supported(true, n, known, true);
 }
 
 /* `update_topic` (publisher.rs:97). */
@@ -293,7 +274,7 @@ static bool update_topic(call_t *c, femu_ps_pb_msg_t *request) {
   if (!femu_ps_pb_validate_topic_update_options(request, c->strict, &err)) return fail_core(c, &err);
   const femu_ps_pb_msg_t *mask = femu_ps_pb_sub(request, FEMU_PS_PB_UPDATE_TOPIC_REQUEST__UPDATE_MASK);
   const femu_ps_pb_msg_t *topic = femu_ps_pb_sub(request, FEMU_PS_PB_UPDATE_TOPIC_REQUEST__TOPIC);
-  if (mask == NULL || !topic_mask_supported(mask) || topic == NULL) {
+  if (!femu_ps_grpc_topic_update_supported(mask != NULL, 1U, 1U, topic != NULL) || !topic_mask_supported(mask)) {
     return fail_text(c, FEMU_PS_GRPC_UNIMPLEMENTED, "UpdateTopic is not supported by the Pub/Sub emulator");
   }
   femu_slice_t name = femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__NAME);
@@ -325,7 +306,7 @@ static bool publish(call_t *c, femu_ps_pb_msg_t *request) {
   }
   /* Exactly `count` slots (one when there are none), on the heap so an overrun is visible to ASan. */
   femu_ps_message_t *messages =
-      (femu_ps_message_t *)calloc(count > 0U ? (size_t)count : 1U, sizeof(femu_ps_message_t));
+      (femu_ps_message_t *)calloc(femu_ps_grpc_message_slots(count), sizeof(femu_ps_message_t));
   if (messages == NULL) return fail_oom(c);
   for (uint32_t i = 0U; i < count; i++) {
     const femu_ps_pb_msg_t *m = femu_ps_pb_item_sub(request, FEMU_PS_PB_PUBLISH_REQUEST__MESSAGES, i);
@@ -381,7 +362,8 @@ static bool list_topic_subscriptions(call_t *c, femu_ps_pb_msg_t *request) {
   femu_ps_name_t parsed;
   if (!parse_topic(c, topic, &parsed)) return false;
   bool exists = femu_ps_registry_topic_exists(c->svc->reg, topic);
-  if (!exists && c->strict) {
+  uint32_t action = femu_ps_grpc_topic_subscriptions_action(exists, c->strict);
+  if (action == 0U) {
     c->reply->status = FEMU_PS_GRPC_NOT_FOUND;
     femu_ps_buf_str(&c->reply->message, "Resource not found (resource=");
     femu_ps_buf_slice(&c->reply->message, parsed.id);
@@ -391,7 +373,7 @@ static bool list_topic_subscriptions(call_t *c, femu_ps_pb_msg_t *request) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   femu_ps_names_t names = {NULL, 0U};
-  if (exists && !femu_ps_registry_topic_subscriptions(c->svc->reg, topic, &names, &err)) return fail_core(c, &err);
+  if (action == 1U && !femu_ps_registry_topic_subscriptions(c->svc->reg, topic, &names, &err)) return fail_core(c, &err);
   bool ok = paged(c, FEMU_PS_PB_DESC_LIST_TOPIC_SUBSCRIPTIONS_RESPONSE,
                   FEMU_PS_PB_LIST_TOPIC_SUBSCRIPTIONS_RESPONSE__SUBSCRIPTIONS,
                   FEMU_PS_PB_LIST_TOPIC_SUBSCRIPTIONS_RESPONSE__NEXT_PAGE_TOKEN, join(c, "", topic, "/subscriptions"),
@@ -410,7 +392,7 @@ static bool list_topic_snapshots(call_t *c, femu_ps_pb_msg_t *request) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   femu_ps_names_t names = {NULL, 0U};
-  if ((femu_ps_registry_topic_exists(c->svc->reg, topic) || c->strict) &&
+  if (femu_ps_grpc_topic_snapshots_read(femu_ps_registry_topic_exists(c->svc->reg, topic), c->strict) &&
       !femu_ps_registry_list_topic_snapshots(c->svc->reg, topic, c->at.logical, &names, &err)) {
     return fail_core(c, &err);
   }
@@ -447,11 +429,11 @@ static bool reply_subscription(call_t *c, femu_slice_t name, bool always_version
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   femu_ps_pb_msg_t *sub = femu_ps_pb_subscription_of(&c->arena, c->svc->reg, name, c->strict, &err);
-  if (sub == NULL) return err.code != FEMU_PS_OK ? fail_core(c, &err) : fail_oom(c);
-  if (c->strict) {
+  if (sub == NULL) return femu_ps_grpc_failure_is_core((uint32_t)err.code) ? fail_core(c, &err) : fail_oom(c);
+  {
     const femu_ps_pb_msg_t *push = femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG);
     bool has_endpoint = push != NULL && femu_ps_pb_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT).len > 0U;
-    if (always_version || has_endpoint) {
+    if (femu_ps_grpc_adds_version(c->strict, always_version, has_endpoint)) {
       femu_ps_pb_msg_t *slot = femu_ps_pb_mut_sub(&c->arena, sub, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG);
       if (slot == NULL || !femu_ps_pb_map_put_str(&c->arena, slot, FEMU_PS_PB_PUSH_CONFIG__ATTRIBUTES,
                                                   femu_slice_from_cstr("x-goog-version"), femu_slice_from_cstr("v1"))) {
@@ -483,7 +465,7 @@ static bool get_subscription(call_t *c, femu_ps_pb_msg_t *request) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   femu_ps_pb_msg_t *sub = femu_ps_pb_subscription_of(&c->arena, c->svc->reg, name, c->strict, &err);
-  if (sub == NULL) return err.code != FEMU_PS_OK ? fail_core(c, &err) : fail_oom(c);
+  if (sub == NULL) return femu_ps_grpc_failure_is_core((uint32_t)err.code) ? fail_core(c, &err) : fail_oom(c);
   c->response = sub;
   return true;
 }
@@ -591,7 +573,7 @@ static bool pull(call_t *c, femu_ps_pb_msg_t *request) {
   }
   /* The response borrows the stored messages: encode it before the result lets them go. */
   bool encoded = encode_response(c, response);
-  c->reply->may_wait = c->strict && !req.return_immediately && result.received_count == 0U;
+  c->reply->may_wait = femu_ps_grpc_pull_may_wait(c->strict, req.return_immediately, result.received_count);
   femu_ps_pull_result_free(&result);
   if (!encoded) return false;
   c->response = response;
@@ -779,30 +761,26 @@ static const method_t *find_method(femu_slice_t path) {
       {SUBSCRIBER_PREFIX "DeleteSnapshot", FEMU_PS_PB_DESC_DELETE_SNAPSHOT_REQUEST, delete_snapshot},
       {SUBSCRIBER_PREFIX "Seek", FEMU_PS_PB_DESC_SEEK_REQUEST, seek},
   };
-  for (size_t i = 0U; i < sizeof(k_methods) / sizeof(k_methods[0]); i++) {
-    if (femu_slice_eq(path, femu_slice_from_cstr(k_methods[i].path))) return &k_methods[i];
-  }
-  return NULL;
+  /* The table is in the order of femu_ps_grpc_method_of's indexes. */
+  uint32_t k = femu_ps_grpc_method_of(path.ptr, path.len);
+  return k < sizeof(k_methods) / sizeof(k_methods[0]) ? &k_methods[k] : NULL;
 }
 
 bool femu_ps_grpc_unary(femu_ps_service_t *svc, femu_slice_t path, const femu_slice_t *authorization,
                         size_t authorization_count, bool api_key, femu_slice_t request, femu_ps_reading_t at,
                         femu_ps_grpc_reply_t *reply) {
-  if (!femu_ps_grpc_is_service_path(path)) return false;
+  uint32_t service = femu_ps_grpc_service_of(path.ptr, path.len);
+  if (service == 0U) return false;
   reply->status = FEMU_PS_GRPC_OK;
   reply->may_wait = false;
   /* authentication.rs: before routing, so an unknown method is refused the same way. */
-  switch (femu_ps_authenticate(svc, authorization, authorization_count, api_key, femu_slice_from_bytes(NULL, 0U))) {
-    case FEMU_PS_AUTH_MISSING:
-      reply->status = FEMU_PS_GRPC_PERMISSION_DENIED;
-      femu_ps_buf_str(&reply->message, FEMU_PS_MISSING_CREDENTIAL_MESSAGE);
-      return true;
-    case FEMU_PS_AUTH_INVALID:
-      reply->status = FEMU_PS_GRPC_UNAUTHENTICATED;
-      femu_ps_buf_str(&reply->message, FEMU_PS_INVALID_CREDENTIAL_MESSAGE);
-      return true;
-    case FEMU_PS_AUTH_ACCEPTED:
-      break;
+  uint32_t denied = femu_ps_grpc_auth_status(
+      (uint32_t)femu_ps_authenticate(svc, authorization, authorization_count, api_key, femu_slice_from_bytes(NULL, 0U)));
+  if (denied != FEMU_PS_GRPC_OK) {
+    reply->status = denied;
+    femu_ps_buf_str(&reply->message, denied == FEMU_PS_GRPC_PERMISSION_DENIED ? FEMU_PS_MISSING_CREDENTIAL_MESSAGE
+                                                                               : FEMU_PS_INVALID_CREDENTIAL_MESSAGE);
+    return true;
   }
   const method_t *method = find_method(path);
   if (method == NULL) {
@@ -810,7 +788,7 @@ bool femu_ps_grpc_unary(femu_ps_service_t *svc, femu_slice_t path, const femu_sl
     return true;
   }
   /* lib.rs:2127: the strict Publisher decodes one byte past the bound. */
-  uint64_t limit = FEMU_PS_GRPC_MAX_MESSAGE_BYTES + (svc->strict && has_prefix(path, PUBLISHER_PREFIX) ? 1U : 0U);
+  uint64_t limit = femu_ps_grpc_decode_limit(svc->strict, service);
   if (request.len > limit) {
     femu_ps_grpc_too_large(reply, "decoded", request.len, limit);
     return true;
@@ -829,11 +807,11 @@ bool femu_ps_grpc_unary(femu_ps_service_t *svc, femu_slice_t path, const femu_sl
   femu_ps_pb_msg_t *decoded = femu_ps_pb_decode(&c.arena, method->request, request.ptr, request.len, &perr);
   if (decoded == NULL) {
     /* prost's `DecodeError` display as tonic reports it (codec/prost.rs:144). */
-    reply->status = perr.status == FEMU_PS_PB_ERR_DECODE ? FEMU_PS_GRPC_INTERNAL : FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
+    reply->status = femu_ps_grpc_decode_status((uint32_t)perr.status);
     femu_ps_pb_error_format(&perr, &reply->message);
   } else if (method->handler(&c, decoded)) {
     if (!c.encoded) (void)encode_response(&c, c.response);
-  } else if (reply->status == FEMU_PS_GRPC_OK) {
+  } else if (femu_ps_grpc_failed_status(reply->status) != reply->status) {
     fail_oom(&c);
   }
   if (reply->status != FEMU_PS_GRPC_OK) {

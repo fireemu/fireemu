@@ -473,7 +473,14 @@ static bool skip_trivia(cel_parser_t *p) {
 /* Append `cp` in WTF-8, pairing an immediately preceding high surrogate (`0xD800..0xDBFF`)
  * with a low surrogate (`0xDC00..0xDFFF`) into one 4-byte UTF-8 supplementary character
  * (matching `fireemu_core_rules::value::string_from_pieces`). */
-static void append_wtf8_cp(uint8_t *buf, size_t *blen_io, uint32_t cp) {
+static void append_wtf8_cp(_array uint8_t *buf, size_t *blen_io, uint32_t cp)
+  _requires(*blen_io <= buf._length && buf._length - *blen_io >= 4 && cp <= 1114111)
+  _ensures(buf._length == _old(buf._length))
+  _ensures((cp >= 56320 && cp <= 57343 && _old(*blen_io) >= 3 && _old(buf[*blen_io - 3]) == 237 &&
+            _old(buf[*blen_io - 2]) >= 160 && _old(buf[*blen_io - 2]) <= 175 && _old(buf[*blen_io - 1]) >= 128 &&
+            _old(buf[*blen_io - 1]) <= 191) ? *blen_io == _old(*blen_io) + 1
+           : *blen_io == _old(*blen_io) + (cp <= 127 ? 1 : (cp <= 2047 ? 2 : (cp <= 65535 ? 3 : 4))))
+{
   size_t blen = *blen_io;
   if (femu_cel_joins_high(buf, blen, cp)) {
     uint32_t hi = femu_cel_lone_unit_value(buf, blen - 3U);
@@ -1803,7 +1810,7 @@ static void collect_fn_edges(const femu_cel_ruleset_t *rs,
     case CEL_AST_CALL: {
       if (e->u.call_v.callee->kind == CEL_AST_IDENT) {
         int32_t target = resolve_fn_in_scope(rs, scope_id, e->u.call_v.callee->u.str_v);
-        if (target >= 0) {
+        if (femu_cel_resolved(target)) {
           if (femu_cel_arity_over(e->u.call_v.argc)) {
             *arity_err = true;
           }
@@ -2062,7 +2069,7 @@ static bool emit_bc(femu_cel_ruleset_t *rs,
                     uint32_t a,
                     uint32_t b,
                     uint32_t *out_pc) {
-  if (rs->code_count >= rs->code_cap) {
+  if (femu_cel_code_full(rs->code_count, rs->code_cap)) {
     uint32_t ncap = femu_cel_doubled_cap(rs->code_cap, 128U);
     if (ncap == 0U) return false;
     cel_bc_inst_t *narr = (cel_bc_inst_t *)realloc(rs->code, (size_t)ncap * sizeof(cel_bc_inst_t));
@@ -2234,25 +2241,26 @@ static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_as
       if (cal->parens > 0U) {
         if (!emit_bc(rs, BC_CHARGE, 0U, 0U, cal->parens, 0U, NULL)) return false;
       }
-      if (cal->kind == CEL_AST_IDENT && cal->parens == 0U) {
+      uint32_t form = femu_cel_call_form(cal->kind == CEL_AST_IDENT, cal->kind == CEL_AST_MEMBER, cal->parens);
+      if (form == 0U) {
         for (uint32_t i = 0U; i < e->u.call_v.argc; i++) {
           if (!compile_expr_bc(rs, scope_id, e->u.call_v.args[i])) return false;
         }
         int32_t fn_id = resolve_fn_in_scope(rs, scope_id, cal->u.str_v);
-        if (fn_id >= 0) {
+        if (femu_cel_resolved(fn_id)) {
           return emit_bc(rs, BC_CALL_USER, 0U, (uint16_t)e->u.call_v.argc, (uint32_t)fn_id, 0U, NULL);
         }
         uint32_t nidx = 0U;
         return add_str_const(rs, cal->u.str_v, &nidx) &&
                emit_bc(rs, BC_CALL_GLOBAL, 0U, (uint16_t)e->u.call_v.argc, nidx, 0U, NULL);
       }
-      if (cal->kind == CEL_AST_MEMBER) {
+      if (form == 1U) {
         if (!compile_expr_bc(rs, scope_id, cal->u.member_v.obj)) return false;
         for (uint32_t i = 0U; i < e->u.call_v.argc; i++) {
           if (!compile_expr_bc(rs, scope_id, e->u.call_v.args[i])) return false;
         }
         uint32_t midx = 0U;
-        uint32_t rslot = e->u.call_v.regex_slot >= 0 ? (uint32_t)e->u.call_v.regex_slot : UINT32_MAX;
+        uint32_t rslot = femu_cel_regex_operand(e->u.call_v.regex_slot);
         return add_str_const(rs, cal->u.member_v.name, &midx) &&
                emit_bc(rs, BC_CALL_METHOD, 0U, (uint16_t)e->u.call_v.argc, midx, rslot, NULL);
       }

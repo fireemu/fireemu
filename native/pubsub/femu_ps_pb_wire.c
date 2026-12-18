@@ -287,6 +287,60 @@ static size_t pb_common_len(size_t an, size_t bn)
   return an < bn ? an : bn;
 }
 
+/* Whether a field is written and is not the default: a singular scalar unless it holds its default, an optional or oneof
+ * member when set, a list or map when it has elements. */
+static bool pb_field_present(uint8_t card, bool scalar_default, bool set, uint32_t count)
+  _ensures(return == (card == 0 ? !scalar_default : ((card == 1 || card == 4) ? set : count != 0)))
+{
+  if (card == FEMU_PS_PB_CARD_SINGULAR) return !scalar_default;
+  if (card == FEMU_PS_PB_CARD_OPTIONAL || card == FEMU_PS_PB_CARD_ONEOF) return set;
+  return count != 0U;
+}
+
+/* Where a decoder stands in a length-delimited body ending at `end`: 0 inside it, 1 exactly at its end, 2 past it. */
+static uint8_t pb_body_state(uint32_t pos, uint32_t end)
+  _ensures(return == (pos < end ? 0 : (pos == end ? 1 : 2)))
+{
+  if (pos < end) return 0U;
+  return pos == end ? 1U : 2U;
+}
+
+/* A whole input the decoder can index with 32-bit positions (one below the largest leaves room for the end). */
+static bool pb_input_fits(uint64_t len)
+  _ensures(return == (len <= 4294967294))
+{
+  return len <= 4294967294U;
+}
+
+/* Which nested messages of a field normalization visits: 0 none (not a message field), 1 the map values, 2 the list
+ * items, 3 the single value when set. */
+static uint8_t pb_nested_walk(uint8_t card, uint8_t kind, bool set)
+  _ensures(return == (kind != 7 ? 0 : (card == 3 ? 1 : (card == 2 ? 2 : (set ? 3 : 0)))))
+{
+  if (kind != FEMU_PS_PB_KIND_MESSAGE) return 0U;
+  if (card == FEMU_PS_PB_CARD_MAP) return 1U;
+  if (card == FEMU_PS_PB_CARD_REPEATED) return 2U;
+  return set ? 3U : 0U;
+}
+
+/* A sorted map entry is the last of its key (the one kept, as prost keeps the last): the final entry, or the next
+ * entry's key differs (`cmp`). */
+static bool pb_last_of_key(bool at_end, int cmp)
+  _ensures(return == (at_end || cmp != 0))
+{
+  return at_end || cmp != 0;
+}
+
+/* How a field is encoded: 0 one keyed value (singular, optional, oneof), 1 a packed list, 2 a keyed value per item,
+ * 3 a keyed entry per map element. */
+static uint8_t pb_put_mode(uint8_t card, uint8_t packed)
+  _ensures(return == ((card == 0 || card == 1 || card == 4) ? 0 : (card == 2 ? (packed != 0 ? 1 : 2) : 3)))
+{
+  if (card == FEMU_PS_PB_CARD_SINGULAR || card == FEMU_PS_PB_CARD_OPTIONAL || card == FEMU_PS_PB_CARD_ONEOF) return 0U;
+  if (card == FEMU_PS_PB_CARD_REPEATED) return packed != 0U ? 1U : 2U;
+  return 3U;
+}
+
 #ifndef C2PULSE
 
 #include <stdio.h>
@@ -485,10 +539,10 @@ static bool dec_message(dec_t *d, uint8_t wire, femu_ps_pb_msg_t *msg, uint32_t 
   if (!dec_limit(d, budget)) return false;
   uint32_t end = 0U;
   if (!dec_length(d, &end)) return false;
-  while (d->pos < end) {
+  while (pb_body_state(d->pos, end) == 0U) {
     if (!dec_message_body(d, msg, budget - 1U)) return false;
   }
-  return d->pos == end || dec_fail(d, "delimited length exceeded");
+  return pb_body_state(d->pos, end) == 1U || dec_fail(d, "delimited length exceeded");
 }
 
 /* A varint, double, string or bytes value. */
@@ -617,19 +671,24 @@ static bool dec_field(dec_t *d, femu_ps_pb_msg_t *msg, uint32_t index, uint8_t w
 }
 
 /* One key and its field (the closure of prost's `merge_loop`, generated `merge_field`). */
+/* The field numbered `tag`, or `field_count` when the message has none. */
+static uint32_t field_at_tag(const femu_ps_pb_desc_t *desc, uint32_t tag) {
+  for (uint32_t i = 0U; i < desc->field_count; i++) {
+    if (desc->fields[i].number == tag) return i;
+  }
+  return desc->field_count;
+}
+
 static bool dec_message_body(dec_t *d, femu_ps_pb_msg_t *msg, uint32_t budget) {
   uint32_t tag = 0U;
   uint8_t wire = 0U;
   if (!dec_key(d, &tag, &wire)) return false;
   const femu_ps_pb_desc_t *desc = msg->desc;
-  for (uint32_t i = 0U; i < desc->field_count; i++) {
-    if (desc->fields[i].number == tag) {
-      if (dec_field(d, msg, i, wire, budget)) return true;
-      dec_push(d, desc->rust_name, desc->fields[i].rust_name);
-      return false;
-    }
-  }
-  return dec_skip(d, wire, tag, budget);
+  uint32_t i = field_at_tag(desc, tag);
+  if (i == desc->field_count) return dec_skip(d, wire, tag, budget);
+  if (dec_field(d, msg, i, wire, budget)) return true;
+  dec_push(d, desc->rust_name, desc->fields[i].rust_name);
+  return false;
 }
 
 femu_ps_pb_msg_t *femu_ps_pb_decode(femu_arena_t *arena, const femu_ps_pb_desc_t *desc, const uint8_t *data,
@@ -638,7 +697,7 @@ femu_ps_pb_msg_t *femu_ps_pb_decode(femu_arena_t *arena, const femu_ps_pb_desc_t
   err->description[0] = '\0';
   err->stack_len = 0U;
   dec_t d = {data, 0U, 0U, arena, err};
-  if (len > (size_t)UINT32_MAX - 1U) {
+  if (!pb_input_fits(len)) {
     dec_oom(&d);
     return NULL;
   }
@@ -648,7 +707,7 @@ femu_ps_pb_msg_t *femu_ps_pb_decode(femu_arena_t *arena, const femu_ps_pb_desc_t
     dec_oom(&d);
     return NULL;
   }
-  while (d.pos < d.size) {
+  while (pb_body_state(d.pos, d.size) == 0U) {
     if (!dec_message_body(&d, msg, FEMU_PS_PB_RECURSION_LIMIT)) return NULL;
   }
   femu_ps_pb_normalize(msg);
@@ -693,7 +752,8 @@ static void map_normalize(femu_ps_pb_slot_t *slot) {
   uint32_t kept = 0U;
   uint32_t first_of_key = 0U;
   for (uint32_t i = 0U; i < slot->count; i++) {
-    bool last_of_key = i + 1U == slot->count || slice_cmp(slot->u.entries[i].key, slot->u.entries[i + 1U].key) != 0;
+    bool at_end = i + 1U == slot->count;
+    bool last_of_key = pb_last_of_key(at_end, at_end ? 0 : slice_cmp(slot->u.entries[i].key, slot->u.entries[i + 1U].key));
     if (last_of_key) {
       /* Like HashMap::insert, keep the first allocation of an equal key and the last value. */
       slot->u.entries[i].key_slack = slot->u.entries[first_of_key].key_slack;
@@ -711,13 +771,18 @@ void femu_ps_pb_normalize(femu_ps_pb_msg_t *msg) {
     const femu_ps_pb_field_t *field = &desc->fields[i];
     femu_ps_pb_slot_t *slot = &msg->slots[i];
     if (field->card == FEMU_PS_PB_CARD_MAP) map_normalize(slot);
-    if (field->kind != FEMU_PS_PB_KIND_MESSAGE) continue;
-    if (field->card == FEMU_PS_PB_CARD_MAP) {
-      for (uint32_t k = 0U; k < slot->count; k++) femu_ps_pb_normalize(slot->u.entries[k].value.msg);
-    } else if (field->card == FEMU_PS_PB_CARD_REPEATED) {
-      for (uint32_t k = 0U; k < slot->count; k++) femu_ps_pb_normalize(slot->u.items[k].msg);
-    } else if (slot->set) {
-      femu_ps_pb_normalize(slot->u.one.msg);
+    switch (pb_nested_walk(field->card, field->kind, slot->set)) {
+      case 1U:
+        for (uint32_t k = 0U; k < slot->count; k++) femu_ps_pb_normalize(slot->u.entries[k].value.msg);
+        break;
+      case 2U:
+        for (uint32_t k = 0U; k < slot->count; k++) femu_ps_pb_normalize(slot->u.items[k].msg);
+        break;
+      case 3U:
+        femu_ps_pb_normalize(slot->u.one.msg);
+        break;
+      default:
+        break;
     }
   }
 }
@@ -735,19 +800,9 @@ bool femu_ps_pb_is_default(const femu_ps_pb_msg_t *msg) {
   for (uint32_t i = 0U; i < desc->field_count; i++) {
     const femu_ps_pb_field_t *field = &desc->fields[i];
     const femu_ps_pb_slot_t *slot = &msg->slots[i];
-    switch (field->card) {
-      case FEMU_PS_PB_CARD_SINGULAR:
-        /* prost compares with `==`, under which -0.0 equals the default 0.0. */
-        if (!scalar_is_default(field->kind, &slot->u.one)) return false;
-        break;
-      case FEMU_PS_PB_CARD_OPTIONAL:
-      case FEMU_PS_PB_CARD_ONEOF:
-        if (slot->set) return false;
-        break;
-      default:
-        if (slot->count != 0U) return false;
-        break;
-    }
+    /* prost compares with `==`, under which -0.0 equals the default 0.0. */
+    bool scalar_default = field->card == FEMU_PS_PB_CARD_SINGULAR && scalar_is_default(field->kind, &slot->u.one);
+    if (pb_field_present(field->card, scalar_default, slot->set, slot->count)) return false;
   }
   return true;
 }
@@ -858,37 +913,44 @@ static void put_keyed(femu_ps_buf_t *out, uint32_t number, uint8_t kind, const f
   put_value(out, kind, value);
 }
 
+static void put_packed(femu_ps_buf_t *out, const femu_ps_pb_field_t *field, const femu_ps_pb_slot_t *slot) {
+  if (slot->count == 0U) return;
+  put_key(out, field->number, WT_LEN);
+  put_varint(out, packed_len(slot));
+  for (uint32_t k = 0U; k < slot->count; k++) put_varint(out, (uint64_t)slot->u.items[k].i64);
+}
+
+static void put_map_entries(femu_ps_buf_t *out, const femu_ps_pb_field_t *field, const femu_ps_pb_slot_t *slot) {
+  for (uint32_t k = 0U; k < slot->count; k++) {
+    const femu_ps_pb_entry_t *entry = &slot->u.entries[k];
+    put_key(out, field->number, WT_LEN);
+    put_varint(out, entry_len(field, entry));
+    if (entry->key.len != 0U) {
+      femu_ps_pb_value_t key;
+      key.bytes = entry->key;
+      put_keyed(out, 1U, FEMU_PS_PB_KIND_STRING, &key);
+    }
+    if (!map_value_is_default(field->kind, &entry->value)) put_keyed(out, 2U, field->kind, &entry->value);
+  }
+}
+
 static void put_field(femu_ps_buf_t *out, const femu_ps_pb_field_t *field, const femu_ps_pb_slot_t *slot) {
-  switch (field->card) {
-    case FEMU_PS_PB_CARD_SINGULAR:
-      if (!scalar_is_default(field->kind, &slot->u.one)) put_keyed(out, field->number, field->kind, &slot->u.one);
-      break;
-    case FEMU_PS_PB_CARD_OPTIONAL:
-    case FEMU_PS_PB_CARD_ONEOF:
-      if (slot->set) put_keyed(out, field->number, field->kind, &slot->u.one);
-      break;
-    case FEMU_PS_PB_CARD_REPEATED:
-      if (field->packed != 0U) {
-        if (slot->count == 0U) break;
-        put_key(out, field->number, WT_LEN);
-        put_varint(out, packed_len(slot));
-        for (uint32_t k = 0U; k < slot->count; k++) put_varint(out, (uint64_t)slot->u.items[k].i64);
-        break;
+  switch (pb_put_mode(field->card, field->packed)) {
+    case 0U: {
+      bool scalar_default = field->card == FEMU_PS_PB_CARD_SINGULAR && scalar_is_default(field->kind, &slot->u.one);
+      if (pb_field_present(field->card, scalar_default, slot->set, 0U)) {
+        put_keyed(out, field->number, field->kind, &slot->u.one);
       }
+      break;
+    }
+    case 1U:
+      put_packed(out, field, slot);
+      break;
+    case 2U:
       for (uint32_t k = 0U; k < slot->count; k++) put_keyed(out, field->number, field->kind, &slot->u.items[k]);
       break;
     default:
-      for (uint32_t k = 0U; k < slot->count; k++) {
-        const femu_ps_pb_entry_t *entry = &slot->u.entries[k];
-        put_key(out, field->number, WT_LEN);
-        put_varint(out, entry_len(field, entry));
-        if (entry->key.len != 0U) {
-          femu_ps_pb_value_t key;
-          key.bytes = entry->key;
-          put_keyed(out, 1U, FEMU_PS_PB_KIND_STRING, &key);
-        }
-        if (!map_value_is_default(field->kind, &entry->value)) put_keyed(out, 2U, field->kind, &entry->value);
-      }
+      put_map_entries(out, field, slot);
       break;
   }
 }

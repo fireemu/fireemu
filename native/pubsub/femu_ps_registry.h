@@ -259,7 +259,9 @@ typedef struct {
 /* --- Pagination --- */
 
 /* `opaque_token` (pagination.rs:107): 26 characters of `[A-Za-z0-9_-]` plus a terminator. */
-void femu_ps_page_token(const uint8_t *name, size_t len, char out[FEMU_PS_PAGE_TOKEN_LEN + 1U]);
+void femu_ps_page_token(_array const uint8_t *name, size_t len, _array char *out)
+  _requires(len <= name._length && FEMU_PS_PAGE_TOKEN_LEN < out._length)
+  _ensures(out._length == _old(out._length) && out[FEMU_PS_PAGE_TOKEN_LEN] == 0);
 /* `etag` (iam.rs:92) of an incarnation alone (`revised` false, 4 characters) or with a revision (12). */
 void femu_ps_policy_etag(uint32_t incarnation, uint64_t revision, bool revised, _array char *out)
   _requires(FEMU_PS_ETAG_MAX_LEN < out._length)

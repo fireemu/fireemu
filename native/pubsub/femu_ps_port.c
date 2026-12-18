@@ -7,7 +7,9 @@
 #include "femu_product_registry.h"
 #include "femu_ps_clock_poll.h"
 #include "femu_ps_grpc.h"
+#include "femu_ps_grpc_rules.h"
 #include "femu_ps_numbers.h"
+#include "femu_ps_port_rules.h"
 #include "femu_ps_rest.h"
 #include "femu_ps_pusher.h"
 #include "femu_ps_stream.h"
@@ -97,7 +99,7 @@ static void *ps_create(femu_server_t *srv) {
   if (port == NULL) return NULL;
   femu_ps_settings_t defaults;
   memset(&defaults, 0, sizeof(defaults));
-  defaults.strict = srv->services.profile.kind == FEMU_PROFILE_STRICT;
+  defaults.strict = femu_ps_port_strict((uint32_t)srv->services.profile.kind);
   defaults.dead_letter_grants_required = srv->services.profile.pubsub_dead_letter_iam;
   defaults.seed = FEMU_PS_DEFAULT_SEED;
   const femu_ps_settings_t *settings = (const femu_ps_settings_t *)srv->product_settings[FEMU_PRODUCT_PUBSUB];
@@ -198,18 +200,10 @@ size_t femu_ps_port_waiting_pulls(femu_server_t *srv) {
 }
 
 static const char *reason_of(uint16_t status) {
-  switch (status) {
-    case 200U: return "OK";
-    case 400U: return "Bad Request";
-    case 401U: return "Unauthorized";
-    case 403U: return "Forbidden";
-    case 404U: return "Not Found";
-    case 405U: return "Method Not Allowed";
-    case 409U: return "Conflict";
-    case 429U: return "Too Many Requests";
-    case 501U: return "Not Implemented";
-    default: return "Internal Server Error";
-  }
+  static const char *const k_reasons[] = {"OK",       "Bad Request",       "Unauthorized",    "Forbidden",
+                                          "Not Found", "Method Not Allowed", "Conflict",        "Too Many Requests",
+                                          "Not Implemented", "Internal Server Error"};
+  return k_reasons[femu_ps_port_reason(status)];
 }
 
 static void send_reply(femu_server_t *srv, femu_conn_ref_t conn, const femu_ps_rest_reply_t *reply, bool keep_alive) {
@@ -239,11 +233,11 @@ static held_pull_t *hold_copy(const femu_ps_rest_request_t *r, femu_conn_ref_t c
   held_pull_t *h = (held_pull_t *)calloc(1U, sizeof(held_pull_t));
   if (h == NULL) return NULL;
   size_t header_bytes = 0U;
-  for (size_t i = 0U; i < r->header_count && h->header_count < 8U; i++) {
+  for (size_t i = 0U; femu_ps_hold_keeps_header(i, r->header_count, h->header_count); i++) {
     header_bytes += r->headers[i].name.len + r->headers[i].value.len;
   }
   size_t total = r->method.len + r->path.len + r->query.len + r->body.len + header_bytes;
-  h->bytes = (uint8_t *)malloc(total == 0U ? 1U : total);
+  h->bytes = (uint8_t *)malloc(femu_ps_copy_size(total));
   if (h->bytes == NULL) {
     free(h);
     return NULL;
@@ -264,7 +258,7 @@ static held_pull_t *hold_copy(const femu_ps_rest_request_t *r, femu_conn_ref_t c
   h->body_len = r->body.len;
   /* Authorization values and the API key header decide admission; more than eight can never be admitted. */
   size_t kept = 0U;
-  for (size_t i = 0U; i < r->header_count && kept < 8U; i++) {
+  for (size_t i = 0U; femu_ps_hold_keeps_header(i, r->header_count, kept); i++) {
     uint8_t *name = p;
     COPY(r->headers[i].name);
     uint8_t *value = p;
@@ -361,7 +355,7 @@ static bool ps_grpc_unary(femu_server_t *srv, femu_slice_t path, femu_slice_t au
 
 /* A heap copy of `s` (one byte for an empty one, so the pointer is real); NULL when allocation fails. */
 static uint8_t *copy_bytes(femu_slice_t s) {
-  uint8_t *copy = (uint8_t *)malloc(s.len > 0U ? s.len : 1U);
+  uint8_t *copy = (uint8_t *)malloc(femu_ps_copy_size(s.len));
   if (copy != NULL && s.len > 0U) memcpy(copy, s.ptr, s.len);
   return copy;
 }
@@ -374,20 +368,13 @@ static void grpc_pull_free(grpc_pull_t *pull) {
 
 /* authentication.rs, which runs before a stream's first request is read. */
 static bool stream_authenticated(ps_port_t *port, femu_slice_t auth_hdr, uint32_t *status, const char **message) {
-  switch (femu_ps_authenticate(&port->svc, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false,
-                               femu_slice_from_bytes(NULL, 0U))) {
-    case FEMU_PS_AUTH_MISSING:
-      *status = FEMU_PS_GRPC_PERMISSION_DENIED;
-      *message = FEMU_PS_MISSING_CREDENTIAL_MESSAGE;
-      return false;
-    case FEMU_PS_AUTH_INVALID:
-      *status = FEMU_PS_GRPC_UNAUTHENTICATED;
-      *message = FEMU_PS_INVALID_CREDENTIAL_MESSAGE;
-      return false;
-    case FEMU_PS_AUTH_ACCEPTED:
-      break;
-  }
-  return true;
+  uint32_t denied = femu_ps_grpc_auth_status((uint32_t)femu_ps_authenticate(
+      &port->svc, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false, femu_slice_from_bytes(NULL, 0U)));
+  if (denied == FEMU_PS_GRPC_OK) return true;
+  *status = denied;
+  *message = denied == FEMU_PS_GRPC_PERMISSION_DENIED ? FEMU_PS_MISSING_CREDENTIAL_MESSAGE
+                                                      : FEMU_PS_INVALID_CREDENTIAL_MESSAGE;
+  return false;
 }
 
 static bool grpc_pull_open(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t auth_hdr, void **state,
@@ -395,7 +382,7 @@ static bool grpc_pull_open(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_
   ps_port_t *port = port_of(srv);
   grpc_pull_t *pull = port != NULL ? (grpc_pull_t *)calloc(1U, sizeof(grpc_pull_t)) : NULL;
   if (pull != NULL) pull->authorization = copy_bytes(auth_hdr);
-  if (pull == NULL || pull->authorization == NULL) {
+  if (!femu_ps_pull_open_allocated(pull != NULL, pull != NULL && pull->authorization != NULL)) {
     free(pull);
     *status = FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
     *message = "out of memory";
@@ -443,7 +430,7 @@ static void grpc_pull_run(femu_server_t *srv, grpc_pull_t *pull, bool final) {
   femu_ps_grpc_reply_init(&reply);
   (void)femu_ps_grpc_unary(&pull->port->svc, femu_slice_from_cstr(PULL_PATH), &auth, auth.len > 0U ? 1U : 0U, false,
                            femu_slice_from_bytes(pull->request, pull->request_len), read_clocks(srv), &reply);
-  if (reply.may_wait && !final) {
+  if (femu_ps_pull_keeps_waiting(reply.may_wait, final)) {
     femu_ps_grpc_reply_free(&reply);
     return;
   }
@@ -497,11 +484,12 @@ static void grpc_pull_end(femu_server_t *srv, void *state, bool cancelled) {
 static void grpc_pulls_tick(femu_server_t *srv, ps_port_t *port, uint64_t now) {
   for (size_t i = 0U; i < port->pull_count;) {
     grpc_pull_t *pull = port->pulls[i];
-    bool final = now >= pull->deadline_ms;
-    if (!final && now < pull->next_poll_ms) {
+    uint32_t action = femu_ps_pull_tick(now, pull->deadline_ms, pull->next_poll_ms);
+    if (action == 0U) {
       i++;
       continue;
     }
+    bool final = action == 2U;
     pull->next_poll_ms = now + PULL_POLL_MS;
     grpc_pull_run(srv, pull, final);
     if (i < port->pull_count && port->pulls[i] == pull) i++;
@@ -528,7 +516,7 @@ static void stream_deliver(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_
     femu_ps_grpc_reply_init(&reply);
     bool ok = femu_ps_stream_deliver(stream, femu_server_grpc_stream_pending_bytes(srv, ref), read_clocks(srv),
                                      &reply);
-    bool sent = ok && reply.response.len > 0U &&
+    bool sent = femu_ps_stream_sends(ok, reply.response.len) &&
                 femu_server_grpc_stream_send(srv, ref, femu_slice_from_bytes((const uint8_t *)reply.response.ptr,
                                                                              reply.response.len));
     if (!ok) stream_end(srv, port, ref, &reply);
@@ -590,25 +578,15 @@ static void stream_end_state(femu_server_t *srv, void *state, bool cancelled) {
 }
 
 static bool ps_neg_parse_sub_path(femu_slice_t path, femu_slice_t query, femu_slice_t *out_proj, femu_slice_t *out_id) {
-  if (query.len > 0U || path.len < 27U || memcmp(path.ptr, "/v1/projects/", 13U) != 0) return false;
-  const uint8_t *p = path.ptr + 13U;
-  const uint8_t *end = path.ptr + path.len;
-  const uint8_t *sl = memchr(p, '/', (size_t)(end - p));
-  if (!sl || sl == p) return false;
-  femu_slice_t proj = femu_slice_from_bytes(p, (size_t)(sl - p));
-  p = sl + 1;
-  if ((size_t)(end - p) <= 14U || memcmp(p, "subscriptions/", 14U) != 0) return false;
-  p += 14U;
-  size_t id_len = (size_t)(end - p);
-  if (id_len == 0U || memchr(p, '/', id_len) != NULL || memchr(p, ':', id_len) != NULL) return false;
-  *out_proj = proj;
-  *out_id = femu_slice_from_bytes(p, id_len);
+  size_t sl = femu_ps_neg_sub_path(path.ptr, path.len, query.len);
+  if (sl == 0U) return false;
+  *out_proj = femu_slice_from_bytes(path.ptr + 13U, sl - 13U);
+  *out_id = femu_slice_from_bytes(path.ptr + sl + 15U, path.len - sl - 15U);
   return true;
 }
 
 static bool ps_neg_alive(int64_t armed_at_ns, int64_t now_ns) {
-  return now_ns >= armed_at_ns &&
-         ((uint64_t)now_ns - (uint64_t)armed_at_ns) < (uint64_t)PS_NEG_TTL_NS;
+  return femu_ps_neg_alive(armed_at_ns, now_ns);
 }
 
 static void ps_neg_prune(ps_port_t *port, int64_t now_ns) {
@@ -628,7 +606,7 @@ static ps_neg_entry_t *ps_neg_find(ps_port_t *port, femu_conn_ref_t conn, const 
   for (size_t i = 0U; i < port->neg_count; i++) {
     ps_neg_entry_t *e = &port->neg[i];
     if (e->is_success == is_success && same_conn(e->conn, conn) &&
-        e->key_len == klen && memcmp(e->key, key, klen) == 0) {
+        femu_ps_bytes_equal((const uint8_t *)e->key, e->key_len, (const uint8_t *)key, klen)) {
       if (ps_neg_alive(e->armed_at_ns, now_ns)) return e;
     }
   }
@@ -641,12 +619,12 @@ static void ps_neg_put(ps_port_t *port, femu_conn_ref_t conn, const char *key, s
   for (size_t i = 0U; i < port->neg_count; i++) {
     ps_neg_entry_t *e = &port->neg[i];
     if (e->is_success == is_success && same_conn(e->conn, conn) &&
-        e->key_len == klen && memcmp(e->key, key, klen) == 0) {
+        femu_ps_bytes_equal((const uint8_t *)e->key, e->key_len, (const uint8_t *)key, klen)) {
       e->armed_at_ns = now_ns;
       return;
     }
   }
-  if (port->neg_count >= PS_NEG_MAX_ENTRIES) {
+  if (femu_ps_neg_evicts(port->neg_count)) {
     free(port->neg[0].key);
     memmove(&port->neg[0], &port->neg[1], (port->neg_count - 1U) * sizeof(*port->neg));
     port->neg_count--;
@@ -674,7 +652,7 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   bool neg_path = neg_enabled && ps_neg_parse_sub_path(req->path_raw, req->query_raw, &neg_proj, &neg_id);
   char neg_key_buf[512];
   size_t neg_key_len = 0U;
-  if (neg_path && neg_proj.len + 1U + neg_id.len <= sizeof(neg_key_buf)) {
+  if (neg_path && femu_ps_neg_key_fits(neg_proj.len, neg_id.len)) {
     memcpy(neg_key_buf, neg_proj.ptr, neg_proj.len);
     neg_key_buf[neg_proj.len] = '\0';
     memcpy(neg_key_buf + neg_proj.len + 1U, neg_id.ptr, neg_id.len);
@@ -682,10 +660,8 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   } else {
     neg_path = false;
   }
-  bool is_get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
-  bool is_patch = femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"));
-  bool is_del = femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"));
-  bool neg_hit = neg_path && (is_get || is_patch || is_del) &&
+  uint32_t method = femu_ps_neg_method(req->method.ptr, req->method.len);
+  bool neg_hit = femu_ps_neg_looks_up(neg_path, method) &&
                  ps_neg_find(port, conn, neg_key_buf, neg_key_len, false, started.logical) != NULL;
 
   femu_ps_rest_request_t request;
@@ -701,14 +677,13 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   femu_ps_rest_reply_t reply;
   femu_ps_rest_reply_init(&reply);
   femu_ps_rest_handle(&port->svc, &request, started, &reply);
-  if (neg_path && !neg_hit) {
-    if (is_get && reply.status == 200U) {
-      ps_neg_put(port, conn, neg_key_buf, neg_key_len, true, started.logical);
-    } else if ((is_get || is_patch) && reply.status == 404U) {
-      if (ps_neg_find(port, conn, neg_key_buf, neg_key_len, true, started.logical) == NULL) {
-        ps_neg_put(port, conn, neg_key_buf, neg_key_len, false, started.logical);
-      }
-    }
+  bool armable = neg_path && !neg_hit && (method == 1U || method == 2U) && reply.status == 404U;
+  bool exempt = armable && ps_neg_find(port, conn, neg_key_buf, neg_key_len, true, started.logical) != NULL;
+  uint32_t record = femu_ps_neg_record(neg_path, neg_hit, method, reply.status, exempt);
+  if (record == 1U) {
+    ps_neg_put(port, conn, neg_key_buf, neg_key_len, true, started.logical);
+  } else if (record == 2U) {
+    ps_neg_put(port, conn, neg_key_buf, neg_key_len, false, started.logical);
   }
   port->delivery_stale = true;
   if (reply.may_wait) {
@@ -735,7 +710,7 @@ static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
   uint64_t now = tick_ms;
   for (size_t i = 0U; i < port->held_count;) {
     held_pull_t *h = port->held[i];
-    if (now < h->next_poll_ms) {
+    if (!femu_ps_hold_due(now, h->next_poll_ms)) {
       i++;
       continue;
     }
@@ -783,7 +758,7 @@ static void ps_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, voi
   ps_port_t *port = (ps_port_t *)ctx;
   size_t wi = 0U;
   for (size_t i = 0U; i < port->neg_count; i++) {
-    if (same_conn(port->neg[i].conn, conn)) {
+    if (femu_ps_same_conn(port->neg[i].conn.index, port->neg[i].conn.gen, conn.index, conn.gen)) {
       free(port->neg[i].key);
     } else {
       port->neg[wi++] = port->neg[i];
@@ -791,7 +766,7 @@ static void ps_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, voi
   }
   port->neg_count = wi;
   for (size_t i = 0U; i < port->held_count; i++) {
-    if (!same_conn(port->held[i]->conn, conn)) continue;
+    if (!femu_ps_same_conn(port->held[i]->conn.index, port->held[i]->conn.gen, conn.index, conn.gen)) continue;
     held_remove(port, i);
     return;
   }

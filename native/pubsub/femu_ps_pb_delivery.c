@@ -1,5 +1,6 @@
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_numbers.h"
+#include "femu_ps_pb_delivery_rules.h"
 
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
 
@@ -27,24 +28,40 @@ bool femu_ps_pb_ack_deadline_admitted(int64_t value)
 }
 
 uint8_t femu_ps_pb_base64url_value(uint8_t c)
-  _ensures(return == 255 || return < 64)
+  _ensures(return == ((c >= 65 && c <= 90) ? c - 65 : ((c >= 97 && c <= 122) ? c - 71 :
+                      ((c >= 48 && c <= 57) ? c + 4 : (c == 45 ? 62 : (c == 95 ? 63 : 255))))))
 {
-  if (c >= 65U && c <= 90U) {
-    return (uint8_t)(c - 65U);
+  return femu_ps_b64url_digit(c);
+}
+
+/* A protobuf Duration as the registry's duration, field by field. */
+static femu_ps_duration_t duration_of(femu_ps_pb_time_t t)
+  _ensures(return.seconds == t.seconds && return.nanos == t.nanos)
+{
+  femu_ps_duration_t d = {t.seconds, t.nanos};
+  return d;
+}
+
+/* The opaque ack id of a seed: base64url of the 147 payload bytes (146 in the REST form), terminated. */
+size_t femu_ps_ack_token_encode(uint64_t seed, bool compact, _array char *out)
+  _requires(out._length > 196)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == (compact ? 195 : 196) && out[return] == 0)
+{
+  uint8_t bytes[147] = {0};
+  /* Only byte 8 depends on the form; split so the compiler keeps the per-byte branches out of the loops. */
+  for (uint32_t i = 0U; i < 8U; i++)
+    _invariant(i <= 8 && bytes._length == 147 && out._length == _old(out._length))
+  {
+    bytes[i] = femu_ps_ack_payload_byte(seed, i, false);
   }
-  if (c >= 97U && c <= 122U) {
-    return (uint8_t)(c - 97U + 26U);
+  bytes[8] = femu_ps_ack_payload_byte(seed, 8U, compact);
+  for (uint32_t j = 9U; j < 147U; j++)
+    _invariant(j >= 9 && j <= 147 && bytes._length == 147 && out._length == _old(out._length))
+  {
+    bytes[j] = femu_ps_ack_payload_byte(seed, j, false);
   }
-  if (c >= 48U && c <= 57U) {
-    return (uint8_t)(c - 48U + 52U);
-  }
-  if (c == 45U) {
-    return 62U;
-  }
-  if (c == 95U) {
-    return 63U;
-  }
-  return 255U;
+  return femu_ps_base64_nopad(bytes, compact ? 146U : 147U, true, out);
 }
 
 #ifndef C2PULSE
@@ -60,12 +77,7 @@ static femu_slice_t lit(const char *s) {
 }
 
 static bool slice_is(femu_slice_t s, const char *text) {
-  size_t n = strlen(text);
-  return s.len == n && memcmp(s.ptr, text, n) == 0;
-}
-
-static femu_slice_t tail(femu_slice_t s, size_t from) {
-  return femu_slice_from_bytes(s.ptr + from, s.len - from);
+  return femu_ps_bytes_equal(s.ptr, s.len, (const uint8_t *)text, strlen(text));
 }
 
 static bool fail_named(femu_ps_error_t *err, const char *a, femu_slice_t name, const char *b) {
@@ -85,165 +97,17 @@ static bool fail_arena(femu_ps_error_t *err) {
 
 /* --- Push endpoints --- */
 
-/* http 1.5.0 `uri/mod.rs` URI_CHARS: the bytes an authority may hold (besides `%`, which only userinfo and a
- * bracketed host may carry). */
-static bool is_uri_char(uint8_t b) {
-  if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) return true;
-  return b != 0U && strchr("!#$&'()*+,-./:;=?@[]_~", (int)b) != NULL;
-}
-
-/* `validate_authority_bytes` (uri/authority.rs:475): the end of the authority, or false. */
-static bool authority_end(femu_slice_t s, size_t *end_out) {
-  if (s.len == 0U) return false;
-  uint32_t colons = 0U;
-  bool start_bracket = false;
-  bool end_bracket = false;
-  bool has_percent = false;
-  size_t end = s.len;
-  size_t at_sign = s.len;
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t b = s.ptr[i];
-    if (b == '/' || b == '?' || b == '#') {
-      end = i;
-      break;
-    }
-    if (!is_uri_char(b)) {
-      if (b != '%') return false;
-      has_percent = true;
-    } else if (b == ':') {
-      if (colons >= 8U) return false;
-      colons++;
-    } else if (b == '[') {
-      if (has_percent || start_bracket) return false;
-      start_bracket = true;
-    } else if (b == ']') {
-      if (!start_bracket || end_bracket) return false;
-      end_bracket = true;
-      colons = 0U;
-      has_percent = false;
-    } else if (b == '@') {
-      at_sign = i;
-      colons = 0U;
-      has_percent = false;
-    }
-  }
-  if (start_bracket != end_bracket) return false;
-  if (colons > 1U) return false;
-  if (end > 0U && at_sign == end - 1U) return false;
-  if (has_percent) return false;
-  *end_out = end;
-  return true;
-}
-
-/* `scan_path_and_query` (uri/path.rs:467) on a remainder that starts with `/`, `?` or `#`. Bytes after a `#` are not
- * looked at, and bytes of 0x80 and above are admitted (the input is UTF-8). */
-static bool path_and_query_ok(femu_slice_t s) {
-  size_t i = 0U;
-  bool in_query = false;
-  for (; i < s.len; i++) {
-    uint8_t b = s.ptr[i];
-    if (b == '#') return true;
-    if (b >= 0x80U) continue;
-    if (!in_query) {
-      if (b == '?') {
-        in_query = true;
-        continue;
-      }
-      bool valid = b == 0x21U || (b >= 0x24U && b <= 0x3BU) || b == 0x3DU || (b >= 0x40U && b <= 0x5FU) ||
-                   (b >= 0x61U && b <= 0x7AU) || b == 0x7CU || b == 0x7EU || b == '"' || b == '{' || b == '}';
-      if (!valid) return false;
-    } else {
-      bool valid = b == 0x21U || (b >= 0x24U && b <= 0x3BU) || b == 0x3DU || (b >= 0x3FU && b <= 0x7EU);
-      if (!valid) return false;
-    }
-  }
-  return true;
-}
-
-static bool has_prefix_ignoring_case(femu_slice_t s, const char *prefix) {
-  size_t n = strlen(prefix);
-  if (s.len < n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t b = s.ptr[i];
-    if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + 32U);
-    if (b != (uint8_t)prefix[i]) return false;
-  }
-  return true;
-}
-
+/* The endpoint shapes are decided by the kernels of femu_ps_pb_delivery_rules.h. */
 bool femu_ps_pb_push_endpoint_is_https(femu_slice_t endpoint) {
-  return has_prefix_ignoring_case(endpoint, "https://");
+  return femu_ps_push_is_https(endpoint.ptr, endpoint.len);
 }
 
 bool femu_ps_pb_push_endpoint_is_http_uri(femu_slice_t endpoint) {
-  if (endpoint.len > 65534U) return false;
-  size_t scheme_len;
-  if (has_prefix_ignoring_case(endpoint, "http://")) {
-    scheme_len = 7U;
-  } else if (has_prefix_ignoring_case(endpoint, "https://")) {
-    scheme_len = 8U;
-  } else {
-    return false;
-  }
-  femu_slice_t rest = tail(endpoint, scheme_len);
-  size_t end;
-  if (!authority_end(rest, &end) || end == 0U) return false;
-  return path_and_query_ok(tail(rest, end));
-}
-
-/* `str::parse::<u16>`: an optional `+`, then decimal digits that fit. */
-static bool parses_as_u16(femu_slice_t s) {
-  size_t i = s.len > 0U && s.ptr[0] == '+' ? 1U : 0U;
-  if (i == s.len) return false;
-  uint32_t value = 0U;
-  for (; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    value = value * 10U + (uint32_t)(s.ptr[i] - '0');
-    if (value > 65535U) return false;
-  }
-  return true;
-}
-
-static bool is_loopback_host(femu_slice_t host) {
-  return slice_is(host, "127.0.0.1") || slice_is(host, "localhost") || slice_is(host, "::1");
+  return femu_ps_push_http_uri(endpoint.ptr, endpoint.len);
 }
 
 bool femu_ps_pb_push_endpoint_is_local(femu_slice_t endpoint) {
-  if (endpoint.len < 7U || memcmp(endpoint.ptr, "http://", 7U) != 0) return false;
-  femu_slice_t rest = tail(endpoint, 7U);
-  if (rest.len == 0U) return false;
-  size_t authority_len = rest.len;
-  bool in_path = false;
-  for (size_t i = 0U; i < rest.len; i++) {
-    uint8_t b = rest.ptr[i];
-    if (b == '\r' || b == '\n' || b == ' ' || b == '\t') return false;
-    if (!in_path && b == '/') {
-      authority_len = i;
-      in_path = true;
-    }
-    if (in_path && b == '#') return false;
-  }
-  femu_slice_t authority = femu_slice_from_bytes(rest.ptr, authority_len);
-  if (authority.len == 0U || memchr(authority.ptr, '@', authority.len) != NULL) return false;
-  if (authority.ptr[0] == '[') {
-    const uint8_t *close = memchr(authority.ptr, ']', authority.len);
-    if (close == NULL) return false;
-    femu_slice_t host = femu_slice_from_bytes(authority.ptr + 1U, (size_t)(close - authority.ptr) - 1U);
-    femu_slice_t suffix = tail(authority, (size_t)(close - authority.ptr) + 1U);
-    if (suffix.len != 0U && (suffix.ptr[0] != ':' || !parses_as_u16(tail(suffix, 1U)))) return false;
-    return is_loopback_host(host);
-  }
-  size_t colon = authority.len;
-  for (size_t i = authority.len; i > 0U; i--) {
-    if (authority.ptr[i - 1U] == ':') {
-      colon = i - 1U;
-      break;
-    }
-  }
-  if (colon == authority.len) return is_loopback_host(authority);
-  femu_slice_t host = femu_slice_from_bytes(authority.ptr, colon);
-  if (memchr(host.ptr, ':', host.len) != NULL) return false;
-  return parses_as_u16(tail(authority, colon + 1U)) && is_loopback_host(host);
+  return femu_ps_push_local(endpoint.ptr, endpoint.len);
 }
 
 bool femu_ps_pb_map_attrs(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, uint32_t field,
@@ -289,10 +153,8 @@ bool femu_ps_pb_push_config_read(femu_arena_t *arena, const femu_ps_pb_msg_t *pu
   if (push == NULL) return true;
   femu_slice_t e = femu_ps_pb_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT);
   if (e.len != 0U) {
-    bool valid = femu_ps_pb_push_endpoint_is_http_uri(e);
     /* Strict takes any https endpoint, and plain http only to a loopback address. */
-    if (valid && strict && !femu_ps_pb_push_endpoint_is_https(e)) valid = femu_ps_pb_push_endpoint_is_local(e);
-    if (!valid) {
+    if (!femu_ps_push_endpoint_ok(e.ptr, e.len, strict)) {
       return fail_named(err, "Invalid push endpoint given (endpoint=", e,
                         "). Refer to https://cloud.google.com/pubsub/subscriber#create for more information.");
     }
@@ -312,11 +174,6 @@ bool femu_ps_pb_push_config_read(femu_arena_t *arena, const femu_ps_pb_msg_t *pu
 }
 
 /* --- Subscription --- */
-
-static femu_ps_duration_t duration_of(femu_ps_pb_time_t t) {
-  femu_ps_duration_t d = {t.seconds, t.nanos};
-  return d;
-}
 
 /* An optional `Duration` field: absent leaves `*present` false. */
 static bool read_optional_duration(const femu_ps_pb_msg_t *msg, uint32_t field, bool retry, bool *present,
@@ -342,10 +199,13 @@ static bool read_dead_letter(const femu_ps_pb_msg_t *sub, femu_ps_subscription_c
   femu_ps_name_t parsed;
   if (!femu_ps_topic_name_parse(topic, &parsed, err)) return false;
   int64_t attempts = femu_ps_pb_i64(policy, FEMU_PS_PB_DEAD_LETTER_POLICY__MAX_DELIVERY_ATTEMPTS);
-  if (attempts < 0) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "maxDeliveryAttempts must be positive");
+  uint32_t value = 0U;
+  if (!femu_ps_dead_letter_attempts(attempts, FEMU_PS_MIN_DEAD_LETTER_ATTEMPTS, &value)) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "maxDeliveryAttempts must be positive");
+  }
   out->has_dead_letter_policy = true;
   out->dead_letter_topic = topic;
-  out->max_delivery_attempts = attempts == 0 ? FEMU_PS_MIN_DEAD_LETTER_ATTEMPTS : (uint32_t)attempts;
+  out->max_delivery_attempts = value;
   return true;
 }
 
@@ -399,7 +259,7 @@ bool femu_ps_pb_subscription_read(femu_arena_t *arena, const femu_ps_pb_msg_t *s
   femu_slice_t source = femu_ps_pb_str(sub, FEMU_PS_PB_SUBSCRIPTION__FILTER);
   if (!femu_ps_filter_parse(&filter, source.ptr, source.len, err)) return false;
   /* A whitespace-only filter is kept as the empty one (`Filter::as_str`). */
-  out->filter = filter.source_len == 0U ? lit("") : source;
+  out->filter = femu_ps_filter_kept(filter.source_len) ? source : lit("");
   if (!read_dead_letter(sub, out, err)) return false;
   if (!read_retry(sub, out, err)) return false;
   if (!femu_ps_pb_push_config_read(arena, femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG), false,
@@ -434,9 +294,9 @@ bool femu_ps_pb_subscription_read_with_policy(femu_arena_t *arena, const femu_ps
   if (!out->has_message_retention) {
     /* The smaller of the expiration TTL and seven days. */
     femu_ps_duration_t week = {604800, 0};
-    bool shorter = out->has_expiration_policy && out->has_expiration_ttl &&
-                   femu_ps_duration_cmp(out->expiration_ttl.seconds, out->expiration_ttl.nanos, week.seconds,
-                                        week.nanos) < 0;
+    bool shorter = femu_ps_retention_takes_ttl(
+        out->has_expiration_policy, out->has_expiration_ttl,
+        femu_ps_duration_cmp(out->expiration_ttl.seconds, out->expiration_ttl.nanos, week.seconds, week.nanos));
     out->has_message_retention = true;
     out->message_retention = shorter ? out->expiration_ttl : week;
   }
@@ -458,9 +318,9 @@ femu_ps_pb_msg_t *femu_ps_pb_subscription_new(femu_arena_t *arena, const femu_ps
   femu_ps_pb_set_str(sub, FEMU_PS_PB_SUBSCRIPTION__NAME, c->name);
   femu_ps_pb_set_str(sub, FEMU_PS_PB_SUBSCRIPTION__TOPIC, reported_topic);
   femu_ps_pb_set_i64(sub, FEMU_PS_PB_SUBSCRIPTION__ACK_DEADLINE_SECONDS,
-                     c->ack_deadline_seconds > (uint32_t)INT32_MAX ? 10 : (int64_t)c->ack_deadline_seconds);
-  femu_ps_pb_set_i64(sub, FEMU_PS_PB_SUBSCRIPTION__ENABLE_MESSAGE_ORDERING, c->enable_message_ordering ? 1 : 0);
-  femu_ps_pb_set_i64(sub, FEMU_PS_PB_SUBSCRIPTION__RETAIN_ACKED_MESSAGES, c->retain_acked_messages ? 1 : 0);
+                     femu_ps_int32_or(c->ack_deadline_seconds, 10));
+  femu_ps_pb_set_i64(sub, FEMU_PS_PB_SUBSCRIPTION__ENABLE_MESSAGE_ORDERING, femu_ps_flag_value(c->enable_message_ordering));
+  femu_ps_pb_set_i64(sub, FEMU_PS_PB_SUBSCRIPTION__RETAIN_ACKED_MESSAGES, femu_ps_flag_value(c->retain_acked_messages));
   femu_ps_pb_set_str(sub, FEMU_PS_PB_SUBSCRIPTION__FILTER, c->filter);
   if (strict) femu_ps_pb_set_i64(sub, FEMU_PS_PB_SUBSCRIPTION__STATE, 1 /* ACTIVE */);
   /* Strict reports the resolved defaults of an omitted retention (seven days) and expiration policy (31 days). */
@@ -485,7 +345,7 @@ femu_ps_pb_msg_t *femu_ps_pb_subscription_new(femu_arena_t *arena, const femu_ps
     if (policy == NULL) return NULL;
     femu_ps_pb_set_str(policy, FEMU_PS_PB_DEAD_LETTER_POLICY__DEAD_LETTER_TOPIC, c->dead_letter_topic);
     femu_ps_pb_set_i64(policy, FEMU_PS_PB_DEAD_LETTER_POLICY__MAX_DELIVERY_ATTEMPTS,
-                       c->max_delivery_attempts > (uint32_t)INT32_MAX ? 5 : (int64_t)c->max_delivery_attempts);
+                       femu_ps_int32_or(c->max_delivery_attempts, 5));
   }
   if (c->has_retry_policy) {
     femu_ps_pb_msg_t *policy = femu_ps_pb_mut_sub(arena, sub, FEMU_PS_PB_SUBSCRIPTION__RETRY_POLICY);
@@ -541,7 +401,7 @@ bool femu_ps_pb_subscription_update_read(femu_arena_t *arena, const femu_ps_regi
   const femu_ps_pb_msg_t *mask = femu_ps_pb_sub(request, FEMU_PS_PB_UPDATE_SUBSCRIPTION_REQUEST__UPDATE_MASK);
   if (mask == NULL) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "update_mask is required");
   /* An empty mask is judged as the single empty path, which is not a known field (subscriber.rs:133). */
-  if (femu_ps_pb_count(mask, FEMU_PS_PB_FIELD_MASK__PATHS) == 0U) {
+  if (femu_ps_mask_is_empty(femu_ps_pb_count(mask, FEMU_PS_PB_FIELD_MASK__PATHS))) {
     return femu_ps_pb_validate_subscription_update_path(lit(""), err);
   }
   if (!femu_ps_pb_validate_subscription_update_mask(mask, err)) return false;
@@ -611,44 +471,10 @@ bool femu_ps_pb_subscription_update_read(femu_arena_t *arena, const femu_ps_regi
 #define ACK_REST_PAYLOAD_BYTES 146U
 
 bool femu_ps_ack_token_seed(femu_slice_t id, uint64_t *seed) {
-  if (id.len < 4U || memcmp(id.ptr, "ack-", 4U) != 0) return false;
-  size_t i = 4U;
-  if (i < id.len && id.ptr[i] == '+') i++;
-  if (i == id.len) return false;
   uint64_t value = 0U;
-  for (; i < id.len; i++) {
-    uint8_t b = id.ptr[i];
-    uint64_t digit;
-    if (b >= '0' && b <= '9') {
-      digit = (uint64_t)(b - '0');
-    } else if (b >= 'a' && b <= 'f') {
-      digit = (uint64_t)(b - 'a') + 10U;
-    } else if (b >= 'A' && b <= 'F') {
-      digit = (uint64_t)(b - 'A') + 10U;
-    } else {
-      return false;
-    }
-    if (value >> 60 != 0U) return false;
-    value = (value << 4) | digit;
-  }
+  if (!femu_ps_ack_id_seed(id.ptr, id.len, &value)) return false;
   *seed = value;
   return true;
-}
-
-static uint64_t rotate_left(uint64_t v, uint32_t n) {
-  return n == 0U ? v : (v << n) | (v >> (64U - n));
-}
-
-size_t femu_ps_ack_token_encode(uint64_t seed, bool compact, char out[FEMU_PS_ACK_WIRE_LEN + 1U]) {
-  uint8_t bytes[ACK_PAYLOAD_BYTES];
-  for (size_t i = 0U; i < 8U; i++) bytes[i] = (uint8_t)(seed >> (56U - 8U * i));
-  for (size_t index = 0U; index < ACK_PAYLOAD_BYTES - 8U; index++) {
-    uint64_t mixed = rotate_left(seed, (uint32_t)(index % 64U)) ^ ((uint64_t)index * 0x9e3779b97f4a7c15ULL);
-    bytes[8U + index] = (uint8_t)(mixed >> (8U * (index % 8U)));
-  }
-  /* The REST form flips one bit, so a truncated gRPC id is never a valid REST id. */
-  if (compact) bytes[8] ^= 0x80U;
-  return femu_ps_base64_nopad(bytes, compact ? ACK_REST_PAYLOAD_BYTES : ACK_PAYLOAD_BYTES, true, out);
 }
 
 void femu_ps_ack_token_wire(femu_slice_t id, bool strict, bool compact, femu_ps_buf_t *out) {
@@ -667,11 +493,7 @@ bool femu_ps_ack_token_decode(femu_slice_t wire, char out[FEMU_PS_ACK_INTERNAL_L
   /* The seed is the first 64 bits: ten characters and the top four bits of the eleventh. An id is valid exactly when
    * it is the encoding of its own seed, which also settles every later character. */
   uint64_t seed = 0U;
-  for (size_t i = 0U; i < 11U; i++) {
-    uint8_t value = femu_ps_pb_base64url_value(wire.ptr[i]);
-    if (value == 255U) return false;
-    seed = i < 10U ? (seed << 6) | value : (seed << 4) | (uint64_t)(value >> 2);
-  }
+  if (!femu_ps_ack_wire_seed(wire.ptr, wire.len, &seed)) return false;
   char expected[FEMU_PS_ACK_WIRE_LEN + 1U];
   size_t n = femu_ps_ack_token_encode(seed, wire.len == FEMU_PS_ACK_REST_WIRE_LEN, expected);
   if (n != wire.len || memcmp(expected, wire.ptr, n) != 0) return false;
@@ -692,7 +514,7 @@ static bool read_ack_ids(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, uint3
   uint32_t n = femu_ps_pb_count(msg, field);
   *ids = NULL;
   *count = 0U;
-  if (required && n == 0U) {
+  if (femu_ps_ack_ids_missing(required, n)) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "You have not specified an ack ID in the request.");
   }
   if (n == 0U) return true;
@@ -703,12 +525,13 @@ static bool read_ack_ids(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, uint3
     out[i] = id;
     if (!strict) continue;
     char internal[FEMU_PS_ACK_INTERNAL_LEN + 1U];
-    if (femu_ps_ack_token_decode(id, internal)) {
+    uint32_t action = femu_ps_ack_id_action(strict, required, femu_ps_ack_token_decode(id, internal));
+    if (action == 1U) {
       uint8_t *copy = femu_arena_alloc(arena, FEMU_PS_ACK_INTERNAL_LEN);
       if (copy == NULL) return fail_arena(err);
       memcpy(copy, internal, FEMU_PS_ACK_INTERNAL_LEN);
       out[i] = femu_slice_from_bytes(copy, FEMU_PS_ACK_INTERNAL_LEN);
-    } else if (required) {
+    } else if (action == 2U) {
       return fail_named(err, "You have passed an invalid ack ID to the service (ack_id=", id, ").");
     }
   }
@@ -738,16 +561,17 @@ bool femu_ps_pb_pull_request_read(const femu_ps_registry_t *reg, const femu_ps_p
   int64_t max = femu_ps_pb_i64(request, FEMU_PS_PB_PULL_REQUEST__MAX_MESSAGES);
   if (strict) {
     if (!femu_ps_registry_get_subscription(reg, out->subscription, &config, err)) return false;
-    if (config.push_endpoint.len != 0U) {
+    uint32_t admission = femu_ps_pull_admission(strict, config.push_endpoint.len != 0U, max);
+    if (admission == 1U) {
       return femu_ps_fail(err, FEMU_PS_FAILED_PRECONDITION,
                           "This method is not supported for this subscription type.");
     }
-    if (max <= 0) {
+    if (admission == 2U) {
       return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
                           "You have passed an invalid argument to the service (argument=max_messages).");
     }
   }
-  out->max_messages = max > 0 ? (uint32_t)max : 0U;
+  out->max_messages = femu_ps_nonnegative_u32(max);
   /* The emulator reports a missing subscription only after reading the count. */
   return strict || femu_ps_registry_get_subscription(reg, out->subscription, &config, err);
 }
@@ -774,15 +598,15 @@ bool femu_ps_pb_modify_ack_deadline_request_read(femu_arena_t *arena, const femu
                       &out->ack_id_count, err)) {
       return false;
     }
-    if (!femu_ps_pb_ack_deadline_admitted(seconds)) return fail_ack_deadline(err, seconds);
+    if (!femu_ps_modify_deadline_ok(true, seconds)) return fail_ack_deadline(err, seconds);
   } else {
-    if (seconds < 0) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "ackDeadlineSeconds must be non-negative");
+    if (!femu_ps_modify_deadline_ok(false, seconds)) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "ackDeadlineSeconds must be non-negative");
     if (!read_ack_ids(arena, request, FEMU_PS_PB_MODIFY_ACK_DEADLINE_REQUEST__ACK_IDS, false, false, &out->ack_ids,
                       &out->ack_id_count, err)) {
       return false;
     }
   }
-  out->ack_deadline_seconds = (uint32_t)seconds;
+  out->ack_deadline_seconds = femu_ps_nonnegative_u32(seconds);
   return true;
 }
 
@@ -801,8 +625,8 @@ bool femu_ps_pb_streaming_pull_open_read(const femu_ps_registry_t *reg, const fe
   out->refuse_without_deadline =
       femu_ps_pb_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__STREAM_ACK_DEADLINE_SECONDS) == 0;
   int64_t limit = femu_ps_pb_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MAX_OUTSTANDING_MESSAGES);
-  out->has_message_limit = limit > 0;
-  out->message_limit = limit > 0 ? (uint64_t)limit : 0U;
+  out->message_limit = femu_ps_positive_u64(limit);
+  out->has_message_limit = out->message_limit != 0U;
   return true;
 }
 
@@ -834,14 +658,14 @@ bool femu_ps_pb_streaming_pull_frame_read(femu_arena_t *arena, const femu_ps_pb_
     return false;
   }
   /* The ids and deadlines are zipped: the longer list's tail is dropped. */
-  size_t pairs = ids < deadlines ? ids : deadlines;
+  size_t pairs = femu_ps_frame_pairs(ids, deadlines);
   if (pairs == 0U) return true;
   uint32_t *seconds = femu_arena_alloc(arena, pairs * sizeof(uint32_t));
   if (seconds == NULL) return fail_arena(err);
   for (size_t i = 0U; i < pairs; i++) {
     int64_t value =
         femu_ps_pb_item_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MODIFY_DEADLINE_SECONDS, (uint32_t)i);
-    seconds[i] = value < 0 ? 0U : (uint32_t)value;
+    seconds[i] = femu_ps_nonnegative_u32(value);
   }
   out->modify_seconds = seconds;
   out->modify_count = pairs;
@@ -855,11 +679,12 @@ bool femu_ps_pb_seek_request_read(const femu_ps_pb_msg_t *request, bool strict, 
   out->subscription = femu_ps_pb_str(request, FEMU_PS_PB_SEEK_REQUEST__SUBSCRIPTION);
   if (!femu_ps_subscription_name_parse(out->subscription, &parsed, err)) return false;
   const femu_ps_pb_msg_t *time = femu_ps_pb_sub(request, FEMU_PS_PB_SEEK_REQUEST__TIME);
-  if (time != NULL) {
+  uint32_t target = femu_ps_seek_target(time != NULL, femu_ps_pb_has(request, FEMU_PS_PB_SEEK_REQUEST__SNAPSHOT));
+  if (target == 0U) {
     out->time = femu_ps_pb_timestamp_read(time);
     return true;
   }
-  if (femu_ps_pb_has(request, FEMU_PS_PB_SEEK_REQUEST__SNAPSHOT)) {
+  if (target == 1U) {
     out->to_snapshot = true;
     out->snapshot = femu_ps_pb_str(request, FEMU_PS_PB_SEEK_REQUEST__SNAPSHOT);
     return true;
@@ -885,7 +710,7 @@ bool femu_ps_pb_update_snapshot_request_read(femu_arena_t *arena, const femu_ps_
   bool only_labels = paths != 0U;
   for (uint32_t i = 0U; i < paths; i++) {
     femu_slice_t path = femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, i);
-    if (!slice_is(path, "labels") && !(path.len >= 7U && memcmp(path.ptr, "labels.", 7U) == 0)) only_labels = false;
+    if (!femu_ps_labels_path(path.ptr, path.len)) only_labels = false;
   }
   if (!only_labels) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "only the labels field can be updated");
   *name = femu_ps_pb_str(snapshot, FEMU_PS_PB_SNAPSHOT__NAME);
@@ -939,7 +764,7 @@ static bool add_received(femu_arena_t *arena, femu_ps_pb_msg_t *response, uint32
     femu_ps_pb_set_str(out, FEMU_PS_PB_RECEIVED_MESSAGE__ACK_ID, femu_slice_from_bytes(ack, ack_len));
     femu_ps_pb_msg_t *message = femu_ps_pb_mut_sub(arena, out, FEMU_PS_PB_RECEIVED_MESSAGE__MESSAGE);
     if (message == NULL || !fill_message(arena, message, r)) return false;
-    int64_t attempt = r->delivery_attempt > (uint32_t)INT32_MAX ? INT32_MAX : (int64_t)r->delivery_attempt;
+    int64_t attempt = femu_ps_int32_or(r->delivery_attempt, INT32_MAX);
     femu_ps_pb_set_i64(out, FEMU_PS_PB_RECEIVED_MESSAGE__DELIVERY_ATTEMPT, report_attempt ? attempt : 0);
   }
   return true;
@@ -970,7 +795,7 @@ femu_ps_pb_msg_t *femu_ps_pb_streaming_pull_response_new(femu_arena_t *arena, co
     if (properties == NULL) return NULL;
     femu_ps_pb_set_i64(properties,
                        FEMU_PS_PB_STREAMING_PULL_RESPONSE_SUBSCRIPTION_PROPERTIES__MESSAGE_ORDERING_ENABLED,
-                       message_ordering_enabled ? 1 : 0);
+                       femu_ps_flag_value(message_ordering_enabled));
   }
   return response;
 }

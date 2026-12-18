@@ -379,13 +379,14 @@ static femu_ps_push_response_t push_final_headers(femu_ps_push_cursor_t *c, femu
   if (!parse_framing(block, &has_length, &length, &chunked, why)) return FEMU_PS_PUSH_RESPONSE_ERROR;
   c->status = code;
   /* 204 and 304 carry no body (RFC 9112): done without waiting for the close. */
-  if (code == 204U || code == 304U) return FEMU_PS_PUSH_RESPONSE_DONE;
+  uint32_t mode = femu_ps_push_body_mode(code, chunked, has_length, length, FEMU_PS_PUSH_MAX_RESPONSE_BYTES);
+  if (mode == 0U) return FEMU_PS_PUSH_RESPONSE_DONE;
   c->at = at;
   c->scan = at;
-  if (chunked) {
+  if (mode == 1U) {
     c->phase = PUSH_CHUNK_SIZE;
-  } else if (has_length) {
-    if (length > FEMU_PS_PUSH_MAX_RESPONSE_BYTES) {
+  } else if (mode == 2U || mode == 3U) {
+    if (mode == 3U) {
       *why = "push endpoint response is too large";
       return FEMU_PS_PUSH_RESPONSE_ERROR;
     }

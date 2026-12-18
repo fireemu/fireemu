@@ -686,4 +686,35 @@ static inline bool femu_cel_arity_over(uint32_t argc)
   return argc > 7U;
 }
 
+/* The bytecode array needs to grow before the next instruction. */
+static inline bool femu_cel_code_full(uint32_t count, uint32_t cap)
+  _ensures(return == (count >= cap))
+{
+  return count >= cap;
+}
+
+/* How a call is compiled from its callee: 0 a function by name (a bare identifier without parentheses), 1 a method
+ * (a member access), 2 not callable. */
+static inline uint32_t femu_cel_call_form(bool ident, bool member, uint32_t parens)
+  _ensures(return == ((ident && parens == 0) ? 0 : (member ? 1 : 2)))
+{
+  if (ident && parens == 0U) return 0U;
+  return member ? 1U : 2U;
+}
+
+/* The regex cache slot operand of a method call: the slot, or 2^32 - 1 for none. */
+static inline uint32_t femu_cel_regex_operand(int32_t slot)
+  _ensures(slot >= 0 ==> return == slot)
+  _ensures(slot < 0 ==> return == 4294967295U)
+{
+  return slot >= 0 ? (uint32_t)slot : 4294967295U;
+}
+
+/* A user function was resolved (a negative id means none). */
+static inline bool femu_cel_resolved(int32_t fn_id)
+  _ensures(return == (fn_id >= 0))
+{
+  return fn_id >= 0;
+}
+
 #endif

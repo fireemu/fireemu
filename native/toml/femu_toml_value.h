@@ -491,4 +491,21 @@ static inline uint32_t femu_toml_dt_kind(uint8_t c)
   return 8U;
 }
 
+/* An snprintf result fits its buffer: not an error and shorter than the room left. */
+static inline bool femu_toml_printed(int32_t n, uint64_t cap)
+  _ensures(return == (n >= 0 && n < cap))
+{
+  return n >= 0 && (uint64_t)n < cap;
+}
+
+/* What adding a child does to the key index: 0 nothing (no index or given up), 1 buffer it among the first `from`,
+ * 2 buffer it as the last of those and build the table, 3 insert it in the table. */
+static inline uint32_t femu_toml_index_step(bool usable, uint64_t early_count, uint64_t from)
+  _ensures(return == (!usable ? 0 : (early_count < from ? (early_count + 1 < from ? 1 : 2) : 3)))
+{
+  if (!usable) return 0U;
+  if (early_count >= from) return 3U;
+  return early_count + 1U < from ? 1U : 2U;
+}
+
 #endif

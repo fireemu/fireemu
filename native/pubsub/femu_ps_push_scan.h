@@ -214,7 +214,9 @@ static inline uint32_t femu_ps_length_step(size_t at, size_t len, uint64_t lengt
   _requires(at <= len)
   _ensures(return == ((_specint)len - (_specint)at >= (_specint)length ? 1 : (eof ? 2 : 0)))
 {
-  if ((uint64_t)(len - at) >= length) return 1U;
+  /* A uint64_t local keeps the comparison in 64 bits where uint64_t and size_t are the same type (Linux). */
+  uint64_t have = (uint64_t)(len - at);
+  if (have >= length) return 1U;
   return eof ? 2U : 0U;
 }
 
@@ -225,10 +227,24 @@ static inline uint32_t femu_ps_chunk_step(_array const uint8_t *p, size_t len, s
   _ensures(return == ((_specint)len - (_specint)at < (_specint)size + 2 ? (eof ? 1 : 0) :
                       (FEMU_PS_CRLF_AT(p, len, at + size) ? 3 : 2)))
 {
-  if ((uint64_t)(len - at) < size + 2U) return eof ? 1U : 0U;
+  uint64_t have = (uint64_t)(len - at);
+  uint64_t need = size + 2U;
+  if (have < need) return eof ? 1U : 0U;
   size_t end = at + (size_t)size;
   if (p[end] != 13U || p[end + 1U] != 10U) return 2U;
   return 3U;
+}
+
+/* How a push response's body is read after its final headers (push.rs:300-330): 0 none (204 and 304 carry no body),
+ * 1 chunked, 2 a declared length, 3 refused (a declared length over `max`), 4 up to the close. */
+static inline uint32_t femu_ps_push_body_mode(uint32_t code, bool chunked, bool has_length, uint64_t length,
+                                              uint64_t max)
+  _ensures(return == ((code == 204 || code == 304) ? 0 : (chunked ? 1 : (has_length ? (length > max ? 3 : 2) : 4))))
+{
+  if (code == 204U || code == 304U) return 0U;
+  if (chunked) return 1U;
+  if (has_length) return length > max ? 3U : 2U;
+  return 4U;
 }
 
 #endif
