@@ -292,7 +292,8 @@ export const parseField = (
 
 /** Whether a field name is acceptable (non-empty, no control characters, no dots). */
 export const validFieldName = (name: string): boolean =>
-  name.length > 0 && name.length <= 1500 && !/[ -]/.test(name);
+  // oxlint-disable-next-line no-control-regex -- control characters are what this rejects
+  name.length > 0 && name.length <= 1500 && !/[\u0000-\u001f\u007f]/.test(name);
 
 /**
  * Parses the editor's fields into a document body. Errors name the field; duplicate and

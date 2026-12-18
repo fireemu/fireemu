@@ -301,9 +301,9 @@ describe("field names", () => {
     expect(validFieldName("a".repeat(1500))).toBe(true);
     expect(validFieldName("a".repeat(1501))).toBe(false);
     expect(validFieldName("")).toBe(false);
-    expect(validFieldName("a b")).toBe(false);
-    expect(validFieldName("ab")).toBe(false);
-    expect(validFieldName("ab")).toBe(false);
+    expect(validFieldName("a\u0000b")).toBe(false);
+    expect(validFieldName("a\u0001b")).toBe(false);
+    expect(validFieldName("a\u001fb")).toBe(false);
     expect(validFieldName("ab")).toBe(false);
     expect(validFieldName("a b")).toBe(true);
     expect(validFieldName("a.b")).toBe(true);
@@ -313,9 +313,9 @@ describe("field names", () => {
   it("names the field in a parse error", () => {
     const bad = parseFields([{ name: "n", type: "boolean", text: "maybe" }], ROOT);
     expect(bad._unsafeUnwrapErr()).toEqual({ field: "n", message: "true or false" });
-    const ctl = parseFields([{ name: "a", type: "string", text: "" }], ROOT);
+    const ctl = parseFields([{ name: "a\u0001", type: "string", text: "" }], ROOT);
     expect(ctl._unsafeUnwrapErr()).toEqual({
-      field: "a",
+      field: "a\u0001",
       message: "a field needs a name without control characters",
     });
   });
