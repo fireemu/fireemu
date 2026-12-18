@@ -12,6 +12,9 @@
 # - tmtc の --test-cmd に使える: tmtc は変異ごとにプロジェクトの写しを作り、その根でこのコマンドを流す。
 #   --build-cmd には --translate-only（PALの変換と診断の検査だけ）を渡すと、PALが受け付けない変異を「ビルド不能」に
 #   分けられる（証明の失敗と混ぜない）。
+# - 終了コード: 0 証明できた、1 F*が証明を拒んだ（ログに `* Error N` がある）、3 それ以外で判定できなかった（メモリの
+#   見張り番に止められた、道具の不具合、ゲートの拒否など）、2 使い方の誤り。tmtc 0.21.0 以降は --test-killed-exit 1 を
+#   付けると、3 を「検出」に数えず error として分ける。
 #   並列は FEMU_VERIFY_JOBS（写し1つあたりのF*の数）と tmtc -j の積で決まる。
 set -eu
 cd "$(dirname "$0")/.."
@@ -77,5 +80,8 @@ for label do
 done
 if [ "$rc" -ne 0 ]; then
   status=1
+fi
+if [ "$status" -ne 0 ] && ! grep -Eq '^\* Error [0-9]+' "$work/log"; then
+  status=3
 fi
 exit "$status"

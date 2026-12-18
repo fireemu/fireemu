@@ -262,6 +262,37 @@ class Weak(unittest.TestCase):
                          set())
 
 
+class Detached(unittest.TestCase):
+    """A contract clause after a `;` is dropped by PAL without a word."""
+
+    def run_on(self, source):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "native").mkdir()
+            (Path(root) / "native/a.h").write_text(source)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            saved, lint.ROOT = lint.ROOT, Path(root)
+            try:
+                return list(lint.detached())
+            finally:
+                lint.ROOT = saved
+
+    def test_a_clause_after_a_semicolon_is_found(self):
+        self.assertEqual(self.run_on("int k(int n)\n  _requires(n > 0);\n  /* the order */\n  _ensures(return == n);\n"),
+                         [("native/a.h", 4, "_ensures")])
+        self.assertEqual(self.run_on("int k(int n);\n#define A 1\n_requires(n > 0);"), [("native/a.h", 3, "_requires")])
+        self.assertEqual(self.run_on("int k(int n) { _ensures(n > 0) return n; }"), [("native/a.h", 1, "_ensures")])
+        self.assertEqual(self.run_on("void k(int n) { while (n) { n--; _invariant(n > 0) } }"),
+                         [("native/a.h", 1, "_invariant")])
+
+    def test_attached_clauses_pass(self):
+        self.assertEqual(self.run_on(
+            "#define POSITIVE(n) _requires((n) > 0)\nint k(int n) POSITIVE(n) _ensures(return == 0)\n{\n"
+            "  for (int i = 0; i < n; i++) _invariant(i <= n) _decreases(n - i) { }\n"
+            "  while (n > 0) /* ; */ _invariant(n >= 0) { n--; }\n  return 0;\n}\nint j(void)\n  _ensures(return == 1);\n"),
+                         [])
+
+
 class Category(unittest.TestCase):
     """An excuse's category must show in the excused function's code."""
 
