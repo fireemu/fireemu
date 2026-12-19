@@ -1669,3 +1669,7 @@ PAL proves the number and predecessor constraints for arbitrary 64-bit inputs. C
 ### Linux GCC portability
 
 Run `make verify-linux-gcc` separately from `verify-all` on Apple Silicon with `sbx vault`. The host uses `curl` and `shasum` to fetch and verify the pinned Node.js 24.14.0 Linux arm64 archive for Functions tests. A disposable offline arm64 VM (`rust:1.100-bookworm`, four CPUs, 8 GiB) rebuilds the CLI and unit tests with GCC and the default warning policy, then runs all unit suites. This checks compiler and platform compatibility for that image only.
+
+## Firestore index charges
+
+The PAL target `femu_fs_index_charge` proves the saturation branches of unsigned 64-bit addition and multiplication, the per-scope entry limits, the 1,500-byte cap for non-reference values, the commit budget verdict, which routes aggregate charges, and the delete threshold and verdict for each route. These contracts fix the numeric limits and route codes. They do not establish that production uses those limits. The CBMC harness in `verification/cbmc/verify_fs_index_charge.c` independently checks saturation and the delete formula against wider arithmetic and covers entry sizing and usage accounting. The document traversal remains outside these proofs.

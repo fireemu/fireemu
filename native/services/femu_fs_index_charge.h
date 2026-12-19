@@ -12,6 +12,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "pal.h"
+
 /* FS-LIMIT-INDEX-ENTRIES-PER-DOCUMENT. */
 #define FEMU_FS_INDEX_ENTRIES_MAX 40000ULL
 /* The create transaction budget (`TRANSACTION_BYTES`, owner decision D1, 2026-09-25: the midpoint of the interval the
@@ -62,16 +64,27 @@ typedef struct {
   uint64_t charged_bytes;       /* the create charge: the entries plus the stored bytes (set by `finish`) */
 } femu_fs_index_usage_t;
 
-static inline uint64_t femu_fs_charge_add(uint64_t a, uint64_t b) {
+static inline uint64_t femu_fs_charge_add(uint64_t a, uint64_t b)
+  _ensures(a <= 18446744073709551615ULL - b ==> return == a + b)
+  _ensures(a > 18446744073709551615ULL - b ==> return == 18446744073709551615ULL)
+{
   return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
-static inline uint64_t femu_fs_charge_mul(uint64_t a, uint64_t b) {
+static inline uint64_t femu_fs_charge_mul(uint64_t a, uint64_t b)
+  _ensures((b == 0 || a <= 18446744073709551615ULL / b) ==> return == a * b)
+  _ensures(b != 0 && a > 18446744073709551615ULL / b ==> return == 18446744073709551615ULL)
+{
   return b != 0U && a > UINT64_MAX / b ? UINT64_MAX : a * b;
 }
 
 /* `entry_limit`. */
-static inline uint64_t femu_fs_entry_limit(femu_fs_entry_scope_t scope) {
+static inline uint64_t femu_fs_entry_limit(femu_fs_entry_scope_t scope)
+  _ensures(scope == 0 ==> return == 5530)
+  _ensures(scope == 1 ==> return == 5999)
+  _ensures(scope == 2 ==> return == 6499)
+  _ensures(scope != 0 && scope != 1 && scope != 2 ==> return == 18446744073709551615ULL)
+{
   switch (scope) {
     case FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION:
       return FEMU_FS_SINGLE_FIELD_ENTRY_BYTES;
@@ -86,7 +99,10 @@ static inline uint64_t femu_fs_entry_limit(femu_fs_entry_scope_t scope) {
 }
 
 /* `indexed_value_size` of a value whose `field_value_size` is `size`. */
-static inline uint64_t femu_fs_indexed_value_bytes(uint64_t size, bool reference) {
+static inline uint64_t femu_fs_indexed_value_bytes(uint64_t size, bool reference)
+  _ensures((reference || size <= 1500) ==> return == size)
+  _ensures(!reference && size > 1500 ==> return == 1500)
+{
   return reference || size < FEMU_FS_INDEXED_VALUE_TRUNCATION_BYTES ? size : FEMU_FS_INDEXED_VALUE_TRUNCATION_BYTES;
 }
 
@@ -131,12 +147,17 @@ static inline femu_fs_charge_t femu_fs_usage_finish(femu_fs_index_usage_t *u, ui
 }
 
 /* `check_commit_charge`: a commit's documents are priced together. */
-static inline femu_fs_charge_t femu_fs_commit_charge(uint64_t total) {
+static inline femu_fs_charge_t femu_fs_commit_charge(uint64_t total)
+  _ensures(total <= 29652400 ==> return == 0)
+  _ensures(total > 29652400 ==> return == 3)
+{
   return total > FEMU_FS_TRANSACTION_BYTES ? FEMU_FS_CHARGE_TRANSACTION_TOO_BIG : FEMU_FS_CHARGE_OK;
 }
 
 /* `WriteRoute::sums_commit_charges`: every route but a managed operation's chunk. */
-static inline bool femu_fs_route_sums_commit_charges(femu_fs_write_route_t route) {
+static inline bool femu_fs_route_sums_commit_charges(femu_fs_write_route_t route)
+  _ensures(return == (route != 5))
+{
   return route != FEMU_FS_ROUTE_MANAGED;
 }
 
@@ -151,7 +172,11 @@ static inline bool femu_fs_route_sums_commit_charges(femu_fs_write_route_t route
 #define FEMU_FS_DELETE_THRESHOLD(num) \
   (((FEMU_FS_TRANSACTION_BYTES + 1ULL) * FEMU_FS_DELETE_DENOMINATOR + (num) - 1ULL) / (num))
 
-static inline uint64_t femu_fs_delete_threshold(femu_fs_write_route_t route) {
+static inline uint64_t femu_fs_delete_threshold(femu_fs_write_route_t route)
+  _ensures((route == 1 || route == 5) ==> return == 25755203)
+  _ensures((route == 2 || route == 3 || route == 4) ==> return == 25757329)
+  _ensures(route != 1 && route != 2 && route != 3 && route != 4 && route != 5 ==> return == 0)
+{
   switch (route) {
     case FEMU_FS_ROUTE_DELETE_DOCUMENT:
     case FEMU_FS_ROUTE_BATCH_WRITE:
@@ -167,7 +192,10 @@ static inline uint64_t femu_fs_delete_threshold(femu_fs_write_route_t route) {
 }
 
 /* `delete_transaction_check` once the stored document's create charge is known. */
-static inline femu_fs_charge_t femu_fs_delete_charge(femu_fs_write_route_t route, uint64_t create_charge) {
+static inline femu_fs_charge_t femu_fs_delete_charge(femu_fs_write_route_t route, uint64_t create_charge)
+  _ensures((return == 3) == (((route == 1 || route == 5) && create_charge >= 25755203) || ((route == 2 || route == 3 || route == 4) && create_charge >= 25757329)))
+  _ensures(return == 0 || return == 3)
+{
   uint64_t threshold = femu_fs_delete_threshold(route);
   return threshold != 0U && create_charge >= threshold ? FEMU_FS_CHARGE_TRANSACTION_TOO_BIG : FEMU_FS_CHARGE_OK;
 }

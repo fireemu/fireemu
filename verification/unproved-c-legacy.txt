@@ -5152,15 +5152,7 @@ native/services/femu_fs_index.c	fsu_indexed
 native/services/femu_fs_index.c	fsu_item_cmp
 native/services/femu_fs_index.c	fsu_stored_bytes
 native/services/femu_fs_index.c	fsu_text
-native/services/femu_fs_index_charge.h	femu_fs_charge_add
-native/services/femu_fs_index_charge.h	femu_fs_charge_mul
-native/services/femu_fs_index_charge.h	femu_fs_commit_charge
-native/services/femu_fs_index_charge.h	femu_fs_delete_charge
-native/services/femu_fs_index_charge.h	femu_fs_delete_threshold
 native/services/femu_fs_index_charge.h	femu_fs_entry_bytes
-native/services/femu_fs_index_charge.h	femu_fs_entry_limit
-native/services/femu_fs_index_charge.h	femu_fs_indexed_value_bytes
-native/services/femu_fs_index_charge.h	femu_fs_route_sums_commit_charges
 native/services/femu_fs_index_charge.h	femu_fs_usage_add
 native/services/femu_fs_index_charge.h	femu_fs_usage_finish
 native/services/femu_fs_json_syntax.c	femu_fs_json_syntax_parse_rest_body
