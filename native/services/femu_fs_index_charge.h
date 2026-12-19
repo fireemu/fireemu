@@ -11,7 +11,6 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-
 #include "pal.h"
 
 /* FS-LIMIT-INDEX-ENTRIES-PER-DOCUMENT. */
@@ -64,26 +63,35 @@ typedef struct {
   uint64_t charged_bytes;       /* the create charge: the entries plus the stored bytes (set by `finish`) */
 } femu_fs_index_usage_t;
 
+/* A sum or product past 2^64 - 1 is that value. */
+#define FEMU_FS_SAT(x) (x > 18446744073709551615 ? 18446744073709551615 : x)
+
+_include_pulse(FemuFsCharge,
+  let mul_cap (a b: nat) (m: pos)
+    : Lemma (ensures (b <> 0 /\ a > m / b) == (b <> 0 /\ a * b > m)) =
+    if b = 0 then () else begin
+      FStar.Math.Lemmas.lemma_div_mod m b;
+      if a > m / b then FStar.Math.Lemmas.lemma_mult_le_right b (m / b + 1) a
+      else FStar.Math.Lemmas.lemma_mult_le_right b a (m / b)
+    end
+)
+
 static inline uint64_t femu_fs_charge_add(uint64_t a, uint64_t b)
-  _ensures(a <= 18446744073709551615ULL - b ==> return == a + b)
-  _ensures(a > 18446744073709551615ULL - b ==> return == 18446744073709551615ULL)
+  _ensures((_specint)return == FEMU_FS_SAT((_specint)a + (_specint)b))
 {
   return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
 static inline uint64_t femu_fs_charge_mul(uint64_t a, uint64_t b)
-  _ensures((b == 0 || a <= 18446744073709551615ULL / b) ==> return == a * b)
-  _ensures(b != 0 && a > 18446744073709551615ULL / b ==> return == 18446744073709551615ULL)
+  _ensures((_specint)return == FEMU_FS_SAT((_specint)a * (_specint)b))
 {
+  _ghost_stmt(FemuFsCharge.mul_cap (UInt64.v $(a)) (UInt64.v $(b)) 18446744073709551615);
   return b != 0U && a > UINT64_MAX / b ? UINT64_MAX : a * b;
 }
 
 /* `entry_limit`. */
 static inline uint64_t femu_fs_entry_limit(femu_fs_entry_scope_t scope)
-  _ensures(scope == 0 ==> return == 5530)
-  _ensures(scope == 1 ==> return == 5999)
-  _ensures(scope == 2 ==> return == 6499)
-  _ensures(scope != 0 && scope != 1 && scope != 2 ==> return == 18446744073709551615ULL)
+  _ensures(return == (scope == 0 ? 5530 : scope == 1 ? 5999 : scope == 2 ? 6499 : 18446744073709551615))
 {
   switch (scope) {
     case FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION:
@@ -100,8 +108,7 @@ static inline uint64_t femu_fs_entry_limit(femu_fs_entry_scope_t scope)
 
 /* `indexed_value_size` of a value whose `field_value_size` is `size`. */
 static inline uint64_t femu_fs_indexed_value_bytes(uint64_t size, bool reference)
-  _ensures((reference || size <= 1500) ==> return == size)
-  _ensures(!reference && size > 1500 ==> return == 1500)
+  _ensures(return == (reference || size < 1500 ? size : 1500))
 {
   return reference || size < FEMU_FS_INDEXED_VALUE_TRUNCATION_BYTES ? size : FEMU_FS_INDEXED_VALUE_TRUNCATION_BYTES;
 }
@@ -118,19 +125,28 @@ static inline uint64_t femu_fs_entry_bytes(femu_fs_entry_scope_t scope,
                                            uint64_t name,
                                            uint64_t parent,
                                            uint64_t field,
-                                           uint64_t values) {
+                                           uint64_t values)
+  _ensures((_specint)return == FEMU_FS_SAT((_specint)name + (_specint)values + (scope == 0 || scope == 2 ? (_specint)parent : 0) +
+                                           (scope == 0 || scope == 1 ? (_specint)field : 0) + (scope == 1 ? 48 : 32)))
+{
   bool collection = scope == FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION || scope == FEMU_FS_ENTRY_COMPOSITE_COLLECTION;
   bool single = scope == FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION || scope == FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION_GROUP;
-  uint64_t total = femu_fs_charge_add(name, values);
-  if (collection) total = femu_fs_charge_add(total, parent);
-  if (single) total = femu_fs_charge_add(total, field);
-  return femu_fs_charge_add(total, scope == FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION_GROUP ? 48U : 32U);
+  uint64_t constant = scope == FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION_GROUP ? 48U : 32U;
+  uint64_t with_parent = femu_fs_charge_add(femu_fs_charge_add(name, values), collection ? parent : 0U);
+  uint64_t with_field = femu_fs_charge_add(with_parent, single ? field : 0U);
+  return femu_fs_charge_add(with_field, constant);
 }
 
 /* `IndexUsage::add`: counts `count` entries of `bytes` each, then refuses a document past the entry count or with an
  * entry over `limit` (the count is judged first). */
 static inline femu_fs_charge_t femu_fs_usage_add(femu_fs_index_usage_t *u, uint64_t bytes, uint64_t count,
-                                                 uint64_t limit) {
+                                                 uint64_t limit)
+  _ensures((_specint)u->entries == FEMU_FS_SAT((_specint)_old(u->entries) + (_specint)count))
+  _ensures((_specint)u->total_bytes == FEMU_FS_SAT((_specint)_old(u->total_bytes) + FEMU_FS_SAT((_specint)bytes * (_specint)count)))
+  _ensures(u->maximum_entry_bytes == (bytes > _old(u->maximum_entry_bytes) ? bytes : _old(u->maximum_entry_bytes)))
+  _ensures(u->charged_bytes == _old(u->charged_bytes))
+  _ensures(return == (u->entries > 40000 ? 1 : bytes > limit ? 2 : 0))
+{
   u->entries = femu_fs_charge_add(u->entries, count);
   u->total_bytes = femu_fs_charge_add(u->total_bytes, femu_fs_charge_mul(bytes, count));
   if (bytes > u->maximum_entry_bytes) u->maximum_entry_bytes = bytes;
@@ -141,15 +157,19 @@ static inline femu_fs_charge_t femu_fs_usage_add(femu_fs_index_usage_t *u, uint6
 
 /* `IndexUsage::finish` with the document's stored bytes: the byte sum is judged once the whole document is counted
  * (an entry count over its limit is reported even when the sum is over too). Sets the create charge. */
-static inline femu_fs_charge_t femu_fs_usage_finish(femu_fs_index_usage_t *u, uint64_t stored_bytes) {
+static inline femu_fs_charge_t femu_fs_usage_finish(femu_fs_index_usage_t *u, uint64_t stored_bytes)
+  _ensures((_specint)u->charged_bytes == FEMU_FS_SAT((_specint)_old(u->total_bytes) + (_specint)stored_bytes))
+  _ensures(u->entries == _old(u->entries) && u->total_bytes == _old(u->total_bytes))
+  _ensures(u->maximum_entry_bytes == _old(u->maximum_entry_bytes))
+  _ensures(return == (u->charged_bytes > 29652400 ? 3 : 0))
+{
   u->charged_bytes = femu_fs_charge_add(u->total_bytes, stored_bytes);
   return u->charged_bytes > FEMU_FS_TRANSACTION_BYTES ? FEMU_FS_CHARGE_TRANSACTION_TOO_BIG : FEMU_FS_CHARGE_OK;
 }
 
 /* `check_commit_charge`: a commit's documents are priced together. */
 static inline femu_fs_charge_t femu_fs_commit_charge(uint64_t total)
-  _ensures(total <= 29652400 ==> return == 0)
-  _ensures(total > 29652400 ==> return == 3)
+  _ensures(return == (total > 29652400 ? 3 : 0))
 {
   return total > FEMU_FS_TRANSACTION_BYTES ? FEMU_FS_CHARGE_TRANSACTION_TOO_BIG : FEMU_FS_CHARGE_OK;
 }
@@ -172,10 +192,9 @@ static inline bool femu_fs_route_sums_commit_charges(femu_fs_write_route_t route
 #define FEMU_FS_DELETE_THRESHOLD(num) \
   (((FEMU_FS_TRANSACTION_BYTES + 1ULL) * FEMU_FS_DELETE_DENOMINATOR + (num) - 1ULL) / (num))
 
+/* 25757329 and 25755203 (checked by _Static_assert below). */
 static inline uint64_t femu_fs_delete_threshold(femu_fs_write_route_t route)
-  _ensures((route == 1 || route == 5) ==> return == 25755203)
-  _ensures((route == 2 || route == 3 || route == 4) ==> return == 25757329)
-  _ensures(route != 1 && route != 2 && route != 3 && route != 4 && route != 5 ==> return == 0)
+  _ensures(return == (route == 2 || route == 3 || route == 4 ? 25757329 : route == 1 || route == 5 ? 25755203 : 0))
 {
   switch (route) {
     case FEMU_FS_ROUTE_DELETE_DOCUMENT:
@@ -193,11 +212,17 @@ static inline uint64_t femu_fs_delete_threshold(femu_fs_write_route_t route)
 
 /* `delete_transaction_check` once the stored document's create charge is known. */
 static inline femu_fs_charge_t femu_fs_delete_charge(femu_fs_write_route_t route, uint64_t create_charge)
-  _ensures((return == 3) == (((route == 1 || route == 5) && create_charge >= 25755203) || ((route == 2 || route == 3 || route == 4) && create_charge >= 25757329)))
-  _ensures(return == 0 || return == 3)
+  _ensures(return == ((route == 2 || route == 3 || route == 4) && create_charge >= 25757329 ? 3 :
+                      (route == 1 || route == 5) && create_charge >= 25755203 ? 3 : 0))
 {
   uint64_t threshold = femu_fs_delete_threshold(route);
   return threshold != 0U && create_charge >= threshold ? FEMU_FS_CHARGE_TRANSACTION_TOO_BIG : FEMU_FS_CHARGE_OK;
 }
+
+#ifndef C2PULSE
+_Static_assert(FEMU_FS_DELETE_THRESHOLD(FEMU_FS_DELETE_REST_NUMERATOR) == 25757329ULL, "REST delete threshold");
+_Static_assert(FEMU_FS_DELETE_THRESHOLD(FEMU_FS_DELETE_COMMIT_NUMERATOR) == 25755203ULL, "commit delete threshold");
+_Static_assert(FEMU_FS_INDEX_ENTRIES_MAX == 40000ULL && FEMU_FS_TRANSACTION_BYTES == 29652400ULL, "limits in the contracts");
+#endif
 
 #endif

@@ -5152,9 +5152,6 @@ native/services/femu_fs_index.c	fsu_indexed
 native/services/femu_fs_index.c	fsu_item_cmp
 native/services/femu_fs_index.c	fsu_stored_bytes
 native/services/femu_fs_index.c	fsu_text
-native/services/femu_fs_index_charge.h	femu_fs_entry_bytes
-native/services/femu_fs_index_charge.h	femu_fs_usage_add
-native/services/femu_fs_index_charge.h	femu_fs_usage_finish
 native/services/femu_fs_json_syntax.c	femu_fs_json_syntax_parse_rest_body
 native/services/femu_fs_json_syntax.c	fs_js_container_depth
 native/services/femu_fs_json_syntax.c	fs_js_is_recorded_pipeline_raw_body

@@ -684,6 +684,7 @@ schedule_tlc_violation TenantLifecycle torn NoIncarnationReuse
 schedule_tlc_violation TenantLifecycle revive NeverRevived
 # Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
+schedule_tlc IndexUsage "$TLC_WORKERS_LIGHT"
 # strictのレガシートークンの発行と失効（native/services/femu_auth.c の auth_verify_legacy_token）。テナント・validSinceの検査を1つずつ外した変種はどれも不変条件を破る（期は参照と同じく持たない）。
 schedule_tlc LegacyTokenLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation LegacyTokenLifecycle no_tenant TenantTokensRefused
