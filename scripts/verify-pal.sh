@@ -369,6 +369,7 @@ verify_kernel "femu_hosting_policy" "native/hosting/femu_hosting_policy.h" femu_
 verify_kernel "femu_fs_override_policy" "native/services/femu_fs_override_policy.h" femu_fs_override_missing_mode
 verify_kernel "femu_hub_policy" "native/io/femu_hub_policy.h" femu_hub_best_effort femu_hub_requires_token femu_hub_trusted_directory femu_hub_acl_entry_allowed
 verify_kernel "femu_ui_index" "native/ui/femu_ui_index.h" femu_ui_use_config_index
+verify_kernel "femu_ui_bytes" "native/ui/femu_ui_bytes.h" femu_ui_hex_value femu_ui_alnum femu_ui_has_control_byte femu_ui_token_valid femu_ui_ps_id femu_ui_header_value femu_ui_target_safe femu_ui_db_name
 verify_kernel "femu_ui_console" "native/ui/femu_ui_console.h" femu_ui_alert_byte femu_ui_target_byte femu_ui_inline_bytes
 verify_kernel "femu_storage_copy_empty" "native/services/femu_storage_copy_empty.h" femu_storage_empty_header
 verify_kernel "femu_storage_optional_text" "native/services/femu_storage_optional_text.h" femu_storage_optional_text

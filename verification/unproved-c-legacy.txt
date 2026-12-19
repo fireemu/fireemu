@@ -7133,7 +7133,6 @@ native/ui/femu_ui.c	fwd_io_error
 native/ui/femu_ui.c	fwd_pump
 native/ui/femu_ui.c	fwd_release
 native/ui/femu_ui.c	fwd_start
-native/ui/femu_ui.c	hex_value
 native/ui/femu_ui.c	ieq
 native/ui/femu_ui.c	is_function_action
 native/ui/femu_ui.c	json_body
@@ -7144,7 +7143,6 @@ native/ui/femu_ui.c	parse_answer
 native/ui/femu_ui.c	parse_sessions
 native/ui/femu_ui.c	product_port
 native/ui/femu_ui.c	ps_admitted
-native/ui/femu_ui.c	ps_id
 native/ui/femu_ui.c	put_addr
 native/ui/femu_ui.c	put_app_summary
 native/ui/femu_ui.c	put_sessions
@@ -7164,7 +7162,6 @@ native/ui/femu_ui.c	start_config
 native/ui/femu_ui.c	starts_with
 native/ui/femu_ui.c	take_part
 native/ui/femu_ui.c	ui_action
-native/ui/femu_ui.c	ui_alnum
 native/ui/femu_ui.c	ui_conn_lists
 native/ui/femu_ui.c	ui_conn_parse_value
 native/ui/femu_ui.c	ui_create
@@ -7183,7 +7180,6 @@ native/ui/femu_ui.c	ui_on_request
 native/ui/femu_ui.c	ui_on_tick
 native/ui/femu_ui.c	ui_parameters
 native/ui/femu_ui.c	ui_target_safe
-native/ui/femu_ui.c	ui_token_valid
 native/ui/femu_ui.c	watch_tick
 native/ui/femu_ui_assets.c	femu_ui_asset_resolve
 native/ui/femu_ui_assets.c	femu_ui_cache_control

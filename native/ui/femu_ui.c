@@ -38,6 +38,7 @@
 #include "femu_session_registry.h"
 #include "femu_storage_config.h"
 #include "femu_ui_assets.h"
+#include "femu_ui_bytes.h"
 #include "femu_ui_console.h"
 #include "femu_ui_selection.h"
 #include "femu_wire.h"
@@ -194,10 +195,7 @@ static void buf_free(ui_buf_t *b) {
 /* --- Pure checks --- */
 
 bool femu_ui_has_control_chars(femu_slice_t s) {
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] < 0x20U || s.ptr[i] == 0x7FU) return true;
-  }
-  return false;
+  return s.len != 0U && femu_ui_has_control_byte(s.ptr, s.len);
 }
 
 bool femu_ui_host_is_local(femu_slice_t host) {
@@ -214,13 +212,6 @@ bool femu_ui_host_is_local(femu_slice_t host) {
   return femu_origin_is_loopback(femu_slice_from_bytes(origin, host.len + 7U));
 }
 
-static int hex_value(uint8_t c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
 bool femu_ui_forward_path_ok(femu_slice_t path) {
   size_t seg_len = 0U; /* bytes of the current decoded segment */
   bool all_dots = true;
@@ -228,9 +219,9 @@ bool femu_ui_forward_path_ok(femu_slice_t path) {
     int ch;
     if (i == path.len) {
       ch = '/';
-    } else if (path.ptr[i] == (uint8_t)'%' && i + 2U < path.len && hex_value(path.ptr[i + 1U]) >= 0 &&
-               hex_value(path.ptr[i + 2U]) >= 0) {
-      ch = hex_value(path.ptr[i + 1U]) * 16 + hex_value(path.ptr[i + 2U]);
+    } else if (path.ptr[i] == (uint8_t)'%' && i + 2U < path.len && femu_ui_hex_value(path.ptr[i + 1U]) >= 0 &&
+               femu_ui_hex_value(path.ptr[i + 2U]) >= 0) {
+      ch = femu_ui_hex_value(path.ptr[i + 1U]) * 16 + femu_ui_hex_value(path.ptr[i + 2U]);
       i += 2U;
     } else {
       ch = path.ptr[i];
@@ -326,8 +317,8 @@ static bool query_param(femu_slice_t query, const char *name, char *out, size_t 
   size_t o = 0U;
   for (size_t i = 0U; i < value.len; i++) {
     uint8_t c = value.ptr[i];
-    if (c == '%' && i + 2U < value.len && hex_value(value.ptr[i + 1U]) >= 0 && hex_value(value.ptr[i + 2U]) >= 0) {
-      c = (uint8_t)(hex_value(value.ptr[i + 1U]) * 16 + hex_value(value.ptr[i + 2U]));
+    if (c == '%' && i + 2U < value.len && femu_ui_hex_value(value.ptr[i + 1U]) >= 0 && femu_ui_hex_value(value.ptr[i + 2U]) >= 0) {
+      c = (uint8_t)(femu_ui_hex_value(value.ptr[i + 1U]) * 16 + femu_ui_hex_value(value.ptr[i + 2U]));
       i += 2U;
     }
     if (o + 1U >= cap) return false;
@@ -754,7 +745,7 @@ static bool ui_dechunk_strict(const uint8_t *in, size_t in_len, uint8_t *out, si
     if (hex_end == pos) return false;
     uint64_t chunk_sz = 0U;
     for (size_t i = pos; i < hex_end; i++) {
-      int hv = hex_value(in[i]);
+      int hv = femu_ui_hex_value(in[i]);
       if (hv < 0) return false;
       if (chunk_sz > (UINT64_MAX >> 4)) return false;
       chunk_sz = (chunk_sz << 4) | (uint64_t)hv;
@@ -1063,16 +1054,6 @@ static bool ui_hop_header(femu_slice_t name) {
          ieq(name, "trailer") || ieq(name, "transfer-encoding") || ieq(name, "upgrade") || ieq(name, "content-length");
 }
 
-static bool ui_token_valid(femu_slice_t tok) {
-  if (!tok.len) return false;
-  for (size_t i = 0U; i < tok.len; i++) {
-    uint8_t c = tok.ptr[i];
-    if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
-        (!c || !strchr("!#$%&'*+-.^_`|~", c))) return false;
-  }
-  return true;
-}
-
 typedef struct {
   femu_slice_t items[64];
   size_t count;
@@ -1088,7 +1069,7 @@ static bool ui_conn_parse_value(femu_slice_t val, ui_conn_tokens_t *out) {
     size_t end = pos;
     while (end > start && (val.ptr[end - 1U] == ' ' || val.ptr[end - 1U] == '\t')) end--;
     femu_slice_t tok = femu_slice_from_bytes(val.ptr + start, end - start);
-    if (!ui_token_valid(tok)) return false;
+    if (!femu_ui_token_valid(tok.ptr, tok.len)) return false;
     if (out->count < 64U) out->items[out->count++] = tok;
     if (pos < val.len && val.ptr[pos] == ',') pos++;
   }
@@ -1735,25 +1716,12 @@ static void ui_debug_string(ui_buf_t *out, femu_slice_t value) {
 }
 
 static bool ui_target_safe(femu_slice_t text, bool query) {
-  for (size_t i = 0; i < text.len; i++) {
-    uint8_t c = text.ptr[i];
-    if (!femu_ui_target_byte(c, query)) return false;
-  }
-  return true;
+  return text.len == 0U || femu_ui_target_safe(text.ptr, text.len, query);
 }
 
 static bool ui_header_safe(femu_slice_t key, femu_slice_t value) {
-  if (!key.len) return false;
-  for (size_t i = 0; i < key.len; i++) {
-    uint8_t c = key.ptr[i];
-    if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
-        (!c || !strchr("!#$%&'*+-.^_`|~", c))) return false;
-  }
-  for (size_t i = 0; i < value.len; i++) {
-    uint8_t c = value.ptr[i];
-    if (c != '\t' && (c < 32 || c > 126)) return false;
-  }
-  return true;
+  return key.len != 0U && femu_ui_token_valid(key.ptr, key.len) &&
+         (value.len == 0U || femu_ui_header_value(value.ptr, value.len));
 }
 
 /* The console ignores padding and ASCII whitespace, including between sextets. */
@@ -2303,7 +2271,7 @@ static femu_slice_t decode_part(char *s) {
   char *p = s;
   for (char *r = s; *r; r++) {
     if (*r == '%') {
-      *p++ = (char)(hex_value((uint8_t)r[1]) * 16 + hex_value((uint8_t)r[2]));
+      *p++ = (char)(femu_ui_hex_value((uint8_t)r[1]) * 16 + femu_ui_hex_value((uint8_t)r[2]));
       r += 2;
     } else *p++ = *r;
   }
@@ -2313,7 +2281,7 @@ static femu_slice_t decode_part(char *s) {
 
 static const char *ui_parameters(char *query, const char *const keys[], char **values, bool pubsub) {
   for (char *p = query; *p; p++) {
-    if (*p == '%' && (hex_value((uint8_t)p[1]) < 0 || hex_value((uint8_t)p[2]) < 0))
+    if (*p == '%' && (femu_ui_hex_value((uint8_t)p[1]) < 0 || femu_ui_hex_value((uint8_t)p[2]) < 0))
       return pubsub ? "INVALID_ARGUMENT : malformed Pub/Sub query string" : "Malformed query escape";
   }
   const char *unsupported = NULL;
@@ -2348,16 +2316,6 @@ static const char *ui_parameters(char *query, const char *const keys[], char **v
   return unsupported;
 }
 
-static bool ui_alnum(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-}
-
-static bool ps_id(const char *s) {
-  if (!*s || !strcmp(s, ".") || !strcmp(s, "..") || strlen(s) > 255U) return false;
-  for (; *s; s++) if (!ui_alnum((uint8_t)*s) && !strchr("-_.~+%", *s)) return false;
-  return true;
-}
-
 static bool ps_admitted(const femu_http1_req_t *req, char *rest) {
   char *collection = take_part(&rest, '/');
   bool topics = !strcmp(collection, "topics"), subs = !strcmp(collection, "subscriptions");
@@ -2365,7 +2323,7 @@ static bool ps_admitted(const femu_http1_req_t *req, char *rest) {
   if (!rest) return method_is(req, "GET");
   char *op = take_part(&rest, '/');
   char *id = take_part(&op, ':');
-  if (!ps_id(id)) return false;
+  if (!femu_ui_ps_id((const uint8_t *)id, strlen(id))) return false;
   if (rest) return topics && !op && method_is(req, "GET") &&
                    (!strcmp(rest, "subscriptions") || !strcmp(rest, "snapshots"));
   if (op) return method_is(req, "POST") &&
@@ -2385,7 +2343,7 @@ static femu_product_verdict_t front_pubsub(femu_server_t *srv, ui_ctx_t *ctx, fe
   g_target[path.len] = 0;
   char *rest = g_target + strlen("v1/projects/");
   char *project = take_part(&rest, '/');
-  if (!rest || !ps_id(project)) return answered_error(srv, conn, req, 400U, "INVALID_ARGUMENT : invalid Pub/Sub project path");
+  if (!rest || !femu_ui_ps_id((const uint8_t *)project, strlen(project))) return answered_error(srv, conn, req, 400U, "INVALID_ARGUMENT : invalid Pub/Sub project path");
   if (!(srv->sessions ? femu_sessions_has_project(srv->sessions, femu_slice_from_cstr(project))
                       : !strcmp(project, srv->project_id))) {
     char message[320];
@@ -2423,12 +2381,7 @@ static femu_product_verdict_t front_pubsub(femu_server_t *srv, ui_ctx_t *ctx, fe
 }
 
 static bool db_name(femu_slice_t name) {
-  if (!name.len) return false;
-  for (size_t i = 0; i < name.len; i++) {
-    uint8_t c = name.ptr[i];
-    if (!femu_rtdb_namespace_byte_ok(c, i == 0) || (c >= 'A' && c <= 'Z')) return false;
-  }
-  return true;
+  return name.len != 0U && femu_ui_db_name(name.ptr, name.len);
 }
 
 static bool db_owned(const femu_server_t *srv, femu_slice_t name, const char *project) {
@@ -2451,7 +2404,7 @@ static void db_encode(ui_buf_t *out, const char *s, bool path) {
   for (size_t i = 0; i < len; i++) {
     uint8_t c = (uint8_t)s[i];
     if (path && c == '/' && (!i || i + 1U == len)) continue;
-    if (ui_alnum(c) || strchr("-_.~", c) || (path && c == '/')) buf_put(out, &c, 1U);
+    if (femu_ui_alnum(c) || strchr("-_.~", c) || (path && c == '/')) buf_put(out, &c, 1U);
     else buf_putf(out, "%%%02X", (unsigned)c);
   }
 }
