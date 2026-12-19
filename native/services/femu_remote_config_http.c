@@ -1,4 +1,5 @@
 #include "femu_remote_config.h"
+#include "femu_dec2flt.h"
 #include "femu_google_json.h"
 #include "femu_json_pretty.h"
 #include "femu_services_internal.h"
@@ -1367,12 +1368,13 @@ static bool accepts_gzip(const femu_http1_req_t *req) {
       bool enabled = true;
       while (item.len) {
         femu_slice_t param = encoding_part(&item,';');
-        if (param.len <= 2 || param.len >= 64 || strncasecmp((const char *)param.ptr,"q=",2)) continue;
-        char buf[64], *end;
-        memcpy(buf,param.ptr+2,param.len-2);
-        buf[param.len-2] = 0;
-        double q = strtod(buf,&end);
-        if (end == buf+param.len-2) enabled = q > 0;
+        if (param.len < 2 || strncasecmp((const char *)param.ptr,"q=",2)) continue;
+        /* The reference's `quality.trim().parse::<f64>()`: Rust's float grammar at any length; the last q that
+         * parses decides. A header value has no whitespace but space and tab, which `isspace` covers. */
+        femu_slice_t value = femu_slice_from_bytes(param.ptr+2,param.len-2);
+        while (value.len && isspace(*value.ptr)) { value.ptr++; value.len--; }
+        double q = 0.0;
+        if (femu_parse_f64(value.ptr,value.len,&q)) enabled = q > 0;
       }
       if (named) { explicit_gzip = true; gzip |= enabled; }
       else wildcard |= enabled;

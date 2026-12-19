@@ -1,4 +1,5 @@
 #include "femu_decimal_scan.h"
+#include "femu_dec2flt.h"
 #include "femu_toml_buffer.h"
 #include "femu_toml_scan.h"
 #include "femu_toml_lex.h"
@@ -618,10 +619,9 @@ static bool toml_float(toml_t *t, toml_node_t *out, size_t at, size_t i) {
   for (size_t k = at + (t->s[at] == '+'); k < t->pos; ++k)
     if (t->s[k] != '_') token[length++] = (char)t->s[k];
   token[length] = 0;
-  char *end;
   out->value_kind = TOML_V_FLOAT;
-  if (!femu_json_parse_f64_c_locale(token, &end, &out->as.floating.number)) return toml_oom(t, at);
-  if (end != token + length || !isfinite(out->as.floating.number))
+  if (!femu_parse_f64((const uint8_t *)token, length, &out->as.floating.number) ||
+      !isfinite(out->as.floating.number))
     return toml_defer_conversion(t, out, at, "floating-point number overflowed");
   out->as.floating.spelling = femu_slice_from_bytes((const uint8_t *)token, length);
   return true;

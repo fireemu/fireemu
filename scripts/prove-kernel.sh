@@ -17,6 +17,9 @@
 #   付けると、3 を「検出」に数えず error として分ける。
 #   並列は FEMU_VERIFY_JOBS（写し1つあたりのF*の数）と tmtc -j の積で決まる。
 set -eu
+# 枠1つにつきF*は既定で2本まで。指定がないとverify-pal.shはCPU数から決め（18コアのMacで12本）、下の枠の上限が効かない。
+FEMU_VERIFY_JOBS=${FEMU_VERIFY_JOBS:-2}
+export FEMU_VERIFY_JOBS
 cd "$(dirname "$0")/.."
 mode=""
 if [ "${1:-}" = --translate-only ]; then

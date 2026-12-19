@@ -12,6 +12,7 @@
 #include "femu_fs_webchannel_write.h"
 #include "FemuCrypto.h"
 #include "femu_google_json.h"
+#include "femu_dec2flt.h"
 #include "femu_pb_raw_value.h"
 #include "femu_fault_plan.h"
 #include "femu_wc_target_capacity.h"
@@ -82,65 +83,7 @@ static bool svc_csprng_bytes(uint8_t *out, size_t len) {
  * decimal digits with an optional fraction and exponent. No whitespace, no hex. Any length, as
  * `str::parse::<f64>` takes (`rest/json.rs` doubleValue). */
 static bool fs_parse_double_text(femu_slice_t text, double *out) {
-  if (text.len == 0U) return false;
-  size_t i = 0U;
-  bool neg = false;
-  if (text.ptr[0] == '+' || text.ptr[0] == '-') {
-    neg = (text.ptr[0] == '-');
-    i = 1U;
-  }
-  const uint8_t *rest = text.ptr + i;
-  size_t rest_len = text.len - i;
-  if (fs_ascii_word(rest, rest_len, "inf") || fs_ascii_word(rest, rest_len, "infinity")) {
-    *out = neg ? -INFINITY : INFINITY;
-    return true;
-  }
-  if (fs_ascii_word(rest, rest_len, "nan")) {
-    *out = NAN;
-    return true;
-  }
-  size_t int_digits = 0U;
-  size_t frac_digits = 0U;
-  // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] '/' or ':' taken as a digit is refused by the strtod end check; i <= len only reads past the text
-  while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
-    i++;
-    int_digits++;
-  }
-  // tmt:ignore[comparison-boundary,comparison-margin] i <= len differs only by reading one byte past the text
-  if (i < text.len && text.ptr[i] == '.') {
-    i++;
-    // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] '/' or ':' taken as a digit is refused by the strtod end check; i <= len only reads past the text
-    while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
-      i++;
-      frac_digits++;
-    }
-  }
-  if (int_digits + frac_digits == 0U) return false;
-  // tmt:ignore[comparison-boundary,comparison-margin] an 'e' as the last byte is refused either way (no exponent digits, or i != len); <= reads past
-  if (i < text.len && (text.ptr[i] == 'e' || text.ptr[i] == 'E')) {
-    i++;
-    // tmt:ignore[comparison-boundary,comparison-margin] a sign as the last byte is refused either way (no exponent digits); <= only reads past the text
-    if (i < text.len && (text.ptr[i] == '+' || text.ptr[i] == '-')) i++;
-    size_t exp_digits = 0U;
-    // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] '/' or ':' taken as a digit is refused by the strtod end check; i <= len only reads past the text
-    while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
-      i++;
-      exp_digits++;
-    }
-    if (exp_digits == 0U) return false;
-  }
-  if (i != text.len) return false;
-  char *buf = (char *)malloc(text.len + 1U);
-  if (buf == NULL) return false;
-  memcpy(buf, text.ptr, text.len);
-  buf[text.len] = '\0';
-  char *end = NULL;
-  double dv = strtod(buf, &end);
-  bool whole = end == buf + text.len;
-  free(buf);
-  if (!whole) return false;
-  *out = dv;
-  return true;
+  return femu_parse_f64(text.ptr, text.len, out);
 }
 
 /* Auto-generated document id: 20 characters of `[A-Za-z0-9]`, drawn without modulo bias. */

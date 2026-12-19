@@ -5,6 +5,7 @@
 #endif
 
 #include "femu_decimal_scan.h"
+#include "femu_dec2flt.h"
 #include "femu_json.h"
 #include "femu_json_attributes.h"
 
@@ -102,46 +103,7 @@ _Static_assert(FEMU_JSON_DEFAULT_MAX_DEPTH >= 1U &&
 #error "femu_json requires Windows CRT locale functions, Apple xlocale or POSIX.1-2008 newlocale/uselocale for locale-independent float conversion"
 #endif
 
-/* Fail-closed C-locale `strtod` (`false` if POSIX `newlocale`/`uselocale` failed) */
-static bool c_locale_strtod(const char *num_cstr, char **out_endptr, double *out_dv) {
-#if defined(_WIN32)
-  _locale_t loc = _create_locale(LC_NUMERIC, "C");
-  if (!loc) return false;
-  *out_dv = _strtod_l(num_cstr, out_endptr, loc);
-  _free_locale(loc);
-  return true;
-#elif defined(__APPLE__)
-  *out_dv = strtod_l(num_cstr, out_endptr, NULL);
-  return true;
-#else
-  pthread_once(&g_femu_json_c_locale_once, init_femu_json_c_locale);
-  if (g_femu_json_c_locale == (locale_t)0) {
-    *out_endptr = NULL;
-    *out_dv = 0.0;
-    return false;
-  }
-  locale_t prev = uselocale(g_femu_json_c_locale);
-  if (prev == (locale_t)0) {
-    *out_endptr = NULL;
-    *out_dv = 0.0;
-    return false;
-  }
-  *out_dv = strtod(num_cstr, out_endptr);
-  if (uselocale(prev) == (locale_t)0) {
-    *out_endptr = NULL;
-    *out_dv = 0.0;
-    return false;
-  }
-  return true;
-#endif
-}
-
-bool femu_json_parse_f64_c_locale(const char *num_cstr, char **out_endptr, double *out_dv) {
-  return c_locale_strtod(num_cstr, out_endptr, out_dv);
-}
-
-/* Fail-closed C-locale `snprintf("%.*e")` (`-1` if POSIX `newlocale`/`uselocale` failed) */
-static int c_locale_snprintf_e(char *dst, size_t cap, int prec, double dv) {
+int femu_json_snprintf_e(char *dst, size_t cap, int prec, double dv) {
 #if defined(_WIN32)
   _locale_t loc = _create_locale(LC_NUMERIC, "C");
   if (!loc) return -1;
@@ -181,9 +143,8 @@ static bool f64_digits_read_back(const char *digits, size_t nd, long e10, double
     n += nd - 1U;
   }
   (void)snprintf(text + n, sizeof(text) - n, "e%ld", e10);
-  char *end = NULL;
   double back = 0.0;
-  return c_locale_strtod(text, &end, &back) && back == v;
+  return femu_parse_f64((const uint8_t *)text, strlen(text), &back) && back == v;
 }
 
 static size_t json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES], bool attributes) {
@@ -206,7 +167,7 @@ static size_t json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES], bool 
   // tmt:ignore[integer-threshold] 17 significant digits always read back, so the loop never reaches an 18th
   for (int prec = 0; prec <= 16 && !found; prec++) {
     char sci[48];
-    int sn = c_locale_snprintf_e(sci, sizeof(sci), prec, v);
+    int sn = femu_json_snprintf_e(sci, sizeof(sci), prec, v);
     // tmt:ignore[comparison-boundary,integer-threshold] %.16e of a finite double is at most 24 bytes and does not fail in the C locale
     if (sn <= 0 || (size_t)sn >= sizeof(sci)) return 0U;
     const char *p = sci;
@@ -513,25 +474,10 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
     }
   }
 
+  /* The grammar above is JSON's, a subset of Rust's float grammar, so the parse reads the whole token. */
   size_t tlen = p->pos - start;
-  char stack_buf[256];
-  char *num_cstr = stack_buf;
-  if (tlen >= sizeof(stack_buf)) {
-    num_cstr = (char *)femu_arena_alloc_aligned(p->arena, tlen + 1U, 1U);
-    if (num_cstr == NULL) {
-      return FEMU_JSON_ERR_OOM;
-    }
-  }
-  memcpy(num_cstr, p->src + start, tlen);
-  num_cstr[tlen] = '\0';
-
-  errno = 0;
-  char *endptr = NULL;
   double dv = 0.0;
-  if (!c_locale_strtod(num_cstr, &endptr, &dv)) {
-    return FEMU_JSON_ERR_OOM;
-  }
-  if (endptr != num_cstr + tlen) {
+  if (!femu_parse_f64(p->src + start, tlen, &dv)) {
     return FEMU_JSON_ERR_SYNTAX;
   }
   if (!isfinite(dv) && !p->allow_nonfinite_float) {

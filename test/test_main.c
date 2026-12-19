@@ -31110,6 +31110,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_fs_webchannel.inc"
 #include "test_fs_owner_reads.inc"
 #include "test_large_responses.inc"
+#include "test_dec2flt.inc"
 
 /* A latest BatchGet returns a read time without reserving the next commit timestamp. */
 static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(void) {
@@ -31368,6 +31369,7 @@ void test_google_json(void);
   X(test_cow_btree_snapshots_and_splits) \
   X(test_hosting) \
   X(test_serde_diagnostics) \
+  X(test_dec2flt) \
   X(test_json_codec_and_zero_copy) \
   X(test_google_json) \
   X(test_random_values_come_from_the_crypto_csprng) \

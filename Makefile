@@ -39,7 +39,7 @@ LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
 
-BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
+BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c native/base/femu_dec2flt.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
@@ -819,6 +819,11 @@ conformance-google-json: build/conformance/google_json.so
 diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-google-json)
 diff-google-json: build/femu_cli
 	python3 -B test/differential/google_json.py $< "$(PUBLIC_REST_REFERENCE)"
+# femu_parse_f64 and femu_parse_f32 against Rust's str::parse, bit for bit, under ASan and UBSan (scripts/dec2flt-diff.sh).
+.PHONY: dec2flt-diff
+dec2flt-diff:
+	sh scripts/dec2flt-diff.sh 12000000 1600000
+
 # ESF conformance uses only the base and JSON libraries.
 .PHONY: conformance-json-esf
 conformance: conformance-json-esf
@@ -993,8 +998,9 @@ conformance-own-grammars: build/conformance/own_grammars_driver
 
 OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
 .PHONY: check-proved-c check-cbmc-sources
-# A harness that lost a header would otherwise end verify-cbmc after 20 minutes.
+# A harness that lost a header, or a function it calls, would otherwise fail only when verify-cbmc reaches it.
 check-cbmc-sources:
+	python3 -B scripts/test-check-cbmc-sources.py
 	python3 -B scripts/check-cbmc-sources.py
 
 # New C needs a PAL contract, or a reason in verification/unproved-c.tsv.

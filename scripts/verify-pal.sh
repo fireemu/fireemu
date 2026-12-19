@@ -476,6 +476,10 @@ verify_kernel "femu_fs_managed_export" "native/services/femu_fs_managed_export.h
 verify_kernel "femu_grpc_diag" "native/wire/femu_grpc_diag.c" grpc_header_bytes femu_grpc_end_class femu_grpc_tonic_escape femu_grpc_encoding_valid
 verify_kernel "femu_pb_binary" "native/codec/femu_pb_binary.c" femu_pb_scalar
 verify_kernel "femu_decimal_scan" "native/base/femu_decimal_scan.h" femu_decimal_end
+verify_kernel "femu_dec2flt_arith" "native/base/femu_dec2flt_scan.h" femu_dec2flt_pow2 femu_dec2flt_mul femu_dec2flt_normalize femu_dec2flt_power femu_dec2flt_product femu_dec2flt_cut femu_dec2flt_subnormal femu_dec2flt_lemire
+verify_kernel "femu_dec2flt_text" "native/base/femu_dec2flt_scan.h" femu_dec2flt_digits_end femu_dec2flt_special femu_dec2flt_exponent femu_dec2flt_push femu_dec2flt_trim femu_dec2flt_fold femu_dec2flt_decimal femu_dec2flt_frac_end femu_dec2flt_tail
+verify_kernel "femu_dec2flt_shift" "native/base/femu_dec2flt_scan.h" femu_dec2flt_digit_count femu_dec2flt_right_shift femu_dec2flt_left_shift femu_dec2flt_round_up femu_dec2flt_round femu_dec2flt_shift_for femu_dec2flt_left_by femu_dec2flt_slow
+verify_kernel "femu_dec2flt_bits" "native/base/femu_dec2flt_scan.h" femu_dec2flt_clear femu_dec2flt_fast femu_dec2flt_value femu_dec2flt_pack femu_dec2flt_bits
 verify_kernel "femu_request_method" "native/io/femu_server.c" request_method_end
 verify_kernel "femu_toml_scan" "native/toml/femu_toml_scan.h" femu_toml_key_end hex_value
 verify_kernel "femu_rtdb_key_scan" "native/rtdb/femu_rtdb_key_scan.h" rtdb_char_start
@@ -493,7 +497,7 @@ verify_kernel "femu_rtdb_rest_scan" "native/rtdb/femu_rtdb_rest_scan.h" femu_rtd
 verify_kernel "femu_ps_rest_scan" "native/pubsub/femu_ps_rest_scan.h" femu_ps_hex_value femu_ps_percent_escape_at femu_ps_percent_byte femu_ps_byte_end femu_ps_decimal_step femu_ps_signed_i32 femu_ps_zeros_end femu_ps_parse_i32 femu_ps_lower_equals femu_ps_bearer_matches
 verify_kernel "femu_ps_registry_scan" "native/pubsub/femu_ps_registry_scan.h" femu_ps_projects_prefix femu_ps_snapshots_separator femu_ps_whole_seconds
 verify_kernel "femu_ps_pb_wire_key" "native/pubsub/femu_ps_pb_wire.c" key_len
-verify_kernel "femu_cel_lex" "native/cel/femu_cel_lex.h" femu_cel_hex_val femu_cel_hex_step femu_cel_escape_width femu_cel_simple_escape femu_cel_ident_end femu_cel_digit_after femu_cel_number_end femu_cel_int_step femu_cel_line_end femu_cel_block_end femu_cel_punct_len femu_cel_lone_unit_at femu_cel_lone_unit_value femu_cel_utf8_put femu_cel_surrogate_pair femu_cel_ends_with_high_unit femu_cel_lower femu_cel_method_mask femu_cel_digits_end femu_cel_word_tail
+verify_kernel "femu_cel_lex" "native/cel/femu_cel_lex.h" femu_cel_hex_val femu_cel_hex_step femu_cel_escape_width femu_cel_simple_escape femu_cel_ident_end femu_cel_digit_after femu_cel_number_end femu_cel_int_step femu_cel_line_end femu_cel_block_end femu_cel_punct_len femu_cel_lone_unit_at femu_cel_lone_unit_value femu_cel_utf8_put femu_cel_surrogate_pair femu_cel_ends_with_high_unit femu_cel_lower femu_cel_method_mask femu_cel_digits_end
 verify_kernel "femu_toml_lex" "native/toml/femu_toml_lex.h" femu_toml_atom_char femu_toml_atom_start femu_toml_atom_end femu_toml_blank_end femu_toml_line_end femu_toml_scalar_step femu_toml_scalar_end femu_toml_space_at femu_toml_scalar_is_datetime femu_toml_dt_number
 verify_kernel "femu_config_scan" "native/io/femu_config_scan.h" femu_config_text_alpha femu_config_limit_id femu_config_override_id femu_config_https_url femu_config_ends_with_toml femu_config_first femu_config_iam_at femu_config_appspot_at femu_config_service_account femu_config_digits femu_config_duration_shape femu_config_utf8_value
 # lane prove-firestore: Firestore ids, field paths, value and request limits
@@ -530,6 +534,14 @@ verify_kernel "femu_auth_pair_scan" "native/services/femu_auth_pair_scan.h" femu
 verify_kernel "femu_auth_shape_scan" "native/services/femu_auth_shape_scan.h" femu_auth_millis_at femu_auth_pending_credential_dot femu_auth_ascii_upper_copy femu_auth_dot_segments
 verify_kernel "femu_appcheck_labels" "native/services/femu_appcheck_labels.h" femu_appcheck_service_label femu_appcheck_mode_label femu_appcheck_category_label femu_appcheck_http_reason
 # lane prove-services-auth end
+# femu-registry-end
+# femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
+for arg in "$@"; do
+  case "$arg" in
+    --no-cache|--force) ;;
+    *) echo "Unknown option: $arg (supported: --no-cache, --force)" >&2; exit 2 ;;
+  esac
+done
 # femu-registry-end
 schedule_kernels
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

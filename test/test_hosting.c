@@ -324,6 +324,39 @@ static void hosting_oom(femu_server_t *srv, struct femu_site *site) {
   srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
 }
 
+/* The q of Accept-Language is `q.parse::<f32>()`: a text Rust refuses, or a value outside (0, 1], drops the language,
+ * and values equal as binary32 keep the header's order. */
+static void hosting_accept_language(femu_server_t *srv, struct femu_site *site, int root) {
+  static const struct { const char *header, *page; } rows[] = {
+    {"en;q=0.5, ja;q=0.9", "ja"}, {"en;q=0.9, ja;q=0.5", "en"}, {"en;q=0x1p-1, ja;q=0.1", "ja"},
+    {"en;q=nan(1), ja;q=0.1", "ja"}, {"en;q=1.0000000001, ja;q=0.9", "en"}, {"en;q=1.1, ja;q=0.1", "ja"},
+    {"en;q=1e-46, ja;q=1e-45", "ja"}, {"en;q=0.5, ja;q=0.50000000001", "en"}, {"en;q=inf, ja;q=0.1", "ja"},
+    {"en;q=0.90000000000000000000000000000000000000000000, ja;q=0.5", "en"}
+  };
+  CHECK(mkdirat(root, "loc", 0700) == 0);
+  for (int i = 0; i < 2; i++) {
+    char path[32];
+    const char *tag = i ? "ja" : "en";
+    snprintf(path, sizeof(path), "loc/%s", tag);
+    CHECK(mkdirat(root, path, 0700) == 0);
+    snprintf(path, sizeof(path), "loc/%s/hello.txt", tag);
+    int fd = openat(root, path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0 && write(fd, tag, 2) == 2);
+    close(fd);
+  }
+  femu_json_val_t config;
+  CHECK(femu_json_parse(femu_slice_from_cstr("{\"i18n\":{\"root\":\"loc\"}}"), &srv->hosting->arena, &config) == FEMU_JSON_OK);
+  site->config = &config;
+  int kind = srv->services.profile.kind;
+  srv->services.profile.kind = FEMU_PROFILE_STRICT;
+  for (size_t i = 0; i < sizeof(rows)/sizeof(rows[0]); i++)
+    exchange_asset(srv, "/hello.txt", "accept-language", rows[i].header, 200, NULL, rows[i].page);
+  srv->services.profile.kind = kind;
+  CHECK(unlinkat(root, "loc/en/hello.txt", 0) == 0 && unlinkat(root, "loc/ja/hello.txt", 0) == 0);
+  CHECK(unlinkat(root, "loc/en", AT_REMOVEDIR) == 0 && unlinkat(root, "loc/ja", AT_REMOVEDIR) == 0);
+  CHECK(unlinkat(root, "loc", AT_REMOVEDIR) == 0);
+}
+
 static void hosting_requests(int root) {
   femu_server_t *srv = calloc(1, sizeof(*srv));
   CHECK(srv && femu_event_loop_init(&srv->loop));
@@ -369,6 +402,7 @@ static void hosting_requests(int root) {
     close(fd);
   }
   hosting_oom(srv, &site);
+  hosting_accept_language(srv, &site, root);
   site.config = &config;
   exchange_asset(srv, "/page", NULL, NULL, 200, "X-Test: present", "page.html");
   exchange_asset(srv, "/page/", NULL, NULL, 301, "Location: /page\r\n", "Redirecting to /page");

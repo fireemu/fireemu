@@ -856,6 +856,14 @@ harness verification/cbmc/verify_http1_framing.c proof_absolute_form 0 "-D_DARWI
 # femu-registry-end
 }
 
+# femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
+for arg in "$@"; do
+  case "$arg" in
+    --no-cache|--force|--list-registry|--check-registry) ;;
+    *) echo "Unknown option: $arg (supported: --no-cache, --force, --list-registry, --check-registry)" >&2; exit 2 ;;
+  esac
+done
+# femu-registry-end
 if [ "${1:-}" = "--list-registry" ]; then
   harness() { printf '%s\t%s\t%s\n' "$1" "$2" "$5"; }
   register_harnesses

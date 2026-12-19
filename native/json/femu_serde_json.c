@@ -1,5 +1,6 @@
 #include "femu_serde_json.h"
 #include "femu_serde_position.h"
+#include "femu_dec2flt.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -45,27 +46,10 @@ static bool sj_ident(sj_t *s, const char *rest) {
   return true;
 }
 
-#ifdef FEMU_TEST_ALLOC_COUNTERS
-_Thread_local bool femu_serde_test_fail_allocation;
-#endif
-
-static char *sj_allocate_number(size_t size) {
-#ifdef FEMU_TEST_ALLOC_COUNTERS
-  if (femu_serde_test_fail_allocation) return NULL;
-#endif
-  return malloc(size);
-}
-
 /* Whether the number text overflows an f64 (serde_json's NumberOutOfRange). */
 static bool sj_out_of_range(const uint8_t *text, size_t len) {
-  char small[64];
-  char *copy = len < sizeof small ? small : sj_allocate_number(len + 1U);
-  if (copy == NULL) return false;
-  memcpy(copy, text, len);
-  copy[len] = '\0';
-  double v = strtod(copy, NULL);
-  if (copy != small) free(copy);
-  return v == HUGE_VAL || v == -HUGE_VAL;
+  double v = 0.0;
+  return femu_parse_f64(text, len, &v) && isinf(v);
 }
 
 /* `parse_any_number` from its first byte (after a `-`). */

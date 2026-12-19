@@ -55,10 +55,6 @@ bool femu_serde_json_validate(femu_slice_t input, femu_serde_diag_t *out);
 /* Write Display text, terminated when cap is nonzero. */
 void femu_json_render_serde(const femu_serde_diag_t *diag, char *buf, size_t cap);
 
-#ifdef FEMU_TEST_ALLOC_COUNTERS
-extern _Thread_local bool femu_serde_test_fail_allocation;
-#endif
-
 /* Validate one serde_json Value and format the first error with its byte column. */
 bool femu_serde_json_check(femu_slice_t text, char message[FEMU_SERDE_MESSAGE_SIZE]);
 
