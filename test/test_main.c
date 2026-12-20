@@ -65,7 +65,7 @@
 #include "femu_slice.h"
 #include "femu_wire.h"
 
-#include "test_check.h"
+#include "test_tu_common.h"
 void test_hosting(void);
 void test_eventarc(void);
 
@@ -13232,7 +13232,7 @@ static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
 
 static size_t m7_keepalive_read_one_http_resp(femu_server_t *srv, int fd, uint8_t *buf, size_t cap);
 
-static int m7_connect_loopback(uint16_t port) {
+int femu_test_connect_loopback(uint16_t port) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   CHECK(fd >= 0);
   CHECK(femu_set_nonblocking_cloexec(fd));
@@ -13245,7 +13245,7 @@ static int m7_connect_loopback(uint16_t port) {
   return fd;
 }
 
-static void m7_send_all(femu_server_t *srv, int fd, const char *bytes, size_t len) {
+void femu_test_send_all(femu_server_t *srv, int fd, const char *bytes, size_t len) {
   size_t sent = 0U;
   for (int spin = 0; spin < 4096 && sent < len; spin++) {
     (void)femu_server_step(srv, 1);
@@ -13255,7 +13255,7 @@ static void m7_send_all(femu_server_t *srv, int fd, const char *bytes, size_t le
   CHECK(sent == len);
 }
 
-static void m7_write_text_file(const char *dir, const char *rel_name, const char *content) {
+void femu_test_write_text_file(const char *dir, const char *rel_name, const char *content) {
   char path[1024];
   snprintf(path, sizeof(path), "%s/%s", dir, rel_name);
   FILE *fp = fopen(path, "wb");
@@ -13264,6 +13264,10 @@ static void m7_write_text_file(const char *dir, const char *rel_name, const char
   if (len > 0U) CHECK(fwrite(content, 1U, len, fp) == len);
   fclose(fp);
 }
+
+#define m7_connect_loopback femu_test_connect_loopback
+#define m7_send_all femu_test_send_all
+#define m7_write_text_file femu_test_write_text_file
 
 static void check_functions_task_retry(void) {
   /* A ready-looking inactive slot beyond the active prefix can never be leased. */
@@ -31298,21 +31302,73 @@ static void check_regex_http(const char *condition, const char *fault, uint16_t 
 #include "test_strict_firestore_6.inc"
 #include "test_mut_storage_appcheck.inc"
 #include "test_mut_core.inc"
-#include "test_ps_1.inc"
-#include "test_ps_2.inc"
-#include "test_ps_3.inc"
-#include "test_ps_4.inc"
-#include "test_ps_5.inc"
-#include "test_ps_6.inc"
+/* PubSub 1..6 and RTDB 1..4, 12, 12b are compiled in parallel TUs (`test_tu_pubsub.c`, `test_tu_rtdb.c`).
+ * Provide the minimal shared helpers referenced by `test_ps_7.inc` and `test_rtdb_5/6.inc`. */
+#include "femu_ps_registry.h"
+#include "femu_rtdb_push_id.h"
+static femu_slice_t ps2_s(const char *s) { return femu_slice_from_bytes((const uint8_t *)s, strlen(s)); }
+static bool ps2_slice_is(femu_slice_t s, const char *expected) {
+  return s.len == strlen(expected) && memcmp(s.ptr, expected, s.len) == 0;
+}
+static size_t ps2_split_tabs(char *line, char **fields, size_t max) {
+  size_t n = 0U;
+  char *at = line;
+  while (n < max) {
+    fields[n++] = at;
+    char *tab = strchr(at, '\t');
+    if (tab == NULL) break;
+    *tab = '\0';
+    at = tab + 1;
+  }
+  return n;
+}
+static femu_ps_subscription_config_t ps3_config(const char *name, const char *topic) {
+  femu_ps_subscription_config_t c;
+  memset(&c, 0, sizeof(c));
+  c.name = ps2_s(name);
+  c.topic = ps2_s(topic);
+  c.ack_deadline_seconds = 10U;
+  c.filter = ps2_s("");
+  c.dead_letter_topic = ps2_s("");
+  c.push_endpoint = ps2_s("");
+  return c;
+}
+static bool ps3_create_sub(femu_ps_registry_t *reg, const char *name, const char *topic, femu_ps_error_t *err) {
+  femu_ps_subscription_config_t c = ps3_config(name, topic);
+  return femu_ps_registry_create_subscription(reg, &c, err);
+}
+static FILE *rt1_open_corpus(const char *name) {
+  char path[256];
+  snprintf(path, sizeof(path), "test/data/rtdb/%s", name);
+  FILE *fp = fopen(path, "r");
+  CHECK(fp != NULL);
+  return fp;
+}
+static size_t rt12_unescape(char *field) {
+  size_t out = 0U;
+  for (size_t i = 0U; field[i] != '\0'; i++) {
+    if (field[i] != '\\') {
+      field[out++] = field[i];
+      continue;
+    }
+    char c = field[++i];
+    if (c == 'x') {
+      unsigned value = 0U;
+      CHECK(sscanf(field + i + 1U, "%2X", &value) == 1);
+      field[out++] = (char)value;
+      i += 2U;
+    } else {
+      CHECK(c == '\\' || c == 't' || c == 'n' || c == 'r');
+      field[out++] = c == 't' ? '\t' : c == 'n' ? '\n' : c == 'r' ? '\r' : '\\';
+    }
+  }
+  field[out] = '\0';
+  return out;
+}
 #include "test_ps_scope_registry.inc"
 #include "test_ps_scope_clone.inc"
 #include "test_ps_7.inc"
 #include "test_linear_inputs.inc"
-#include "test_rtdb_1.inc"
-#include "test_rtdb_2.inc"
-#include "test_rtdb_3.inc"
-#include "test_rtdb_12b.inc"
-#include "test_rtdb_12.inc"
 #include "test_infra_s3.inc"
 
 /* An absolute-form target with an empty path and a query is the origin-form `/?query` (RFC 9112 section 3.2.2) on
@@ -31376,7 +31432,6 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
   }
   femu_server_destroy(&srv);
 }
-#include "test_rtdb_4.inc"
 #include "test_rtdb_5.inc"
 #include "test_rtdb_6.inc"
 #include "test_rtdb_7.inc"
@@ -31407,14 +31462,8 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_large_responses.inc"
 #include "test_dec2flt.inc"
 #include "test_base_scale.inc"
-#include "test_cov_managed_export.inc"
-#include "test_cov_eventarc.inc"
-#include "test_cov_hub_ui.inc"
+/* Coverage suites other than auth_providers are compiled in `test_tu_cov.c`. */
 #include "test_cov_auth_providers.inc"
-#include "test_cov_config.inc"
-#include "test_cov_functions_rt.inc"
-#include "test_cov_hosting_rc.inc"
-#include "test_cov_rtdb_ws_ea.inc"
 
 /* A latest BatchGet returns a read time without reserving the next commit timestamp. */
 static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(void) {
@@ -31918,21 +31967,11 @@ void test_google_json(void);
   FEMU_TEST_SUITES_STRICT_STORAGE_4(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_5(X) \
   FEMU_TEST_SUITES_STRICT_FUNCTIONS(X) \
-  FEMU_TEST_SUITES_PS_1(X) \
-  FEMU_TEST_SUITES_PS_2(X) \
-  FEMU_TEST_SUITES_PS_3(X) \
-  FEMU_TEST_SUITES_PS_4(X) \
-  FEMU_TEST_SUITES_PS_5(X) \
-  FEMU_TEST_SUITES_PS_6(X) \
   FEMU_TEST_SUITES_PS_SCOPE_REGISTRY(X) \
   FEMU_TEST_SUITES_PS_SCOPE_CLONE(X) \
   FEMU_TEST_SUITES_PS_7(X) \
   FEMU_TEST_SUITES_LINEAR_INPUTS(X) \
-  FEMU_TEST_SUITES_RTDB_1(X) \
-  FEMU_TEST_SUITES_RTDB_2(X) \
-  FEMU_TEST_SUITES_RTDB_3(X) \
   FEMU_TEST_SUITES_INFRA_S3(X) \
-  FEMU_TEST_SUITES_RTDB_4(X) \
   FEMU_TEST_SUITES_RTDB_5(X) \
   FEMU_TEST_SUITES_RTDB_7(X) \
   FEMU_TEST_SUITES_RTDB_6(X) \
@@ -31952,33 +31991,32 @@ void test_google_json(void);
   FEMU_TEST_SUITES_S7D(X) \
   FEMU_TEST_SUITES_AUTH_BODY_SCOPE(X) \
   FEMU_TEST_SUITES_UI_1(X) \
-  FEMU_TEST_SUITES_RTDB_12(X) \
-  FEMU_TEST_SUITES_RTDB_12B(X) \
   FEMU_TEST_SUITES_RTDB_13(X) \
   FEMU_TEST_SUITES_RTDB_SCALE(X) \
   FEMU_TEST_SUITES_FS_JSON_SYNTAX(X) \
   FEMU_TEST_SUITES_BASE_SCALE(X) \
-  FEMU_TEST_SUITES_COV_MANAGED_EXPORT(X) \
-  FEMU_TEST_SUITES_COV_EVENTARC(X) \
-  FEMU_TEST_SUITES_COV_HUB_UI(X) \
-  FEMU_TEST_SUITES_COV_AUTH_PROVIDERS(X) \
-  FEMU_TEST_SUITES_COV_CONFIG(X) \
-  FEMU_TEST_SUITES_COV_FUNCTIONS_RT(X) \
-  FEMU_TEST_SUITES_COV_HOSTING_RC(X) \
-  FEMU_TEST_SUITES_COV_RTDB_WS_EA(X)
+  FEMU_TEST_SUITES_COV_AUTH_PROVIDERS(X)
 
-typedef struct {
-  const char *name;
-  void (*fn)(void);
-} femu_test_suite_t;
-
-#define FEMU_TEST_SUITE_ENTRY(f) {#f, f},
 static const femu_test_suite_t kFemuTestSuites[] = {FEMU_TEST_SUITES(FEMU_TEST_SUITE_ENTRY)};
 #define FEMU_TEST_SUITE_COUNT (sizeof(kFemuTestSuites) / sizeof(kFemuTestSuites[0]))
 
+static size_t femu_all_suites_collect(const femu_test_suite_t **out_ptrs, size_t max_ptrs) {
+  const femu_test_suite_t *tables[] = {kFemuTestSuites, kFemuTuPubsubSuites, kFemuTuRtdbSuites, kFemuTuCovSuites};
+  const size_t counts[] = {FEMU_TEST_SUITE_COUNT, kFemuTuPubsubSuiteCount, kFemuTuRtdbSuiteCount, kFemuTuCovSuiteCount};
+  size_t total = 0U;
+  for (size_t t = 0U; t < sizeof(tables) / sizeof(tables[0]); t++) {
+    for (size_t k = 0U; k < counts[t]; k++) {
+      CHECK(total < max_ptrs);
+      out_ptrs[total++] = &tables[t][k];
+    }
+  }
+  return total;
+}
+
 /* Marks the suites `path` names in `selected`; an unknown name or an unreadable file ends the run (exit 2), so a
    renamed suite cannot drop out of the selection unnoticed. */
-static void femu_test_select_from_file(const char *path, bool *selected) {
+static void femu_test_select_from_file(const char *path, const femu_test_suite_t *const *all, size_t total,
+                                       bool *selected) {
   FILE *fp = fopen(path, "r");
   if (fp == NULL) {
     fprintf(stderr, "FEMU_TEST_SUITE_FILE: cannot open %s\n", path);
@@ -31995,8 +32033,8 @@ static void femu_test_select_from_file(const char *path, bool *selected) {
     while (n > 0U && (s[n - 1U] == '\n' || s[n - 1U] == '\r' || s[n - 1U] == ' ' || s[n - 1U] == '\t')) s[--n] = '\0';
     if (n == 0U) continue;
     size_t k = 0U;
-    while (k < FEMU_TEST_SUITE_COUNT && strcmp(kFemuTestSuites[k].name, s) != 0) k++;
-    if (k == FEMU_TEST_SUITE_COUNT) {
+    while (k < total && strcmp(all[k]->name, s) != 0) k++;
+    if (k == total) {
       fprintf(stderr, "FEMU_TEST_SUITE_FILE: unknown suite '%s' in %s\n", s, path);
       exit(2);
     }
@@ -32011,25 +32049,27 @@ static void femu_test_select_from_file(const char *path, bool *selected) {
 }
 
 int main(void) {
+  static const femu_test_suite_t *all_suites[4096];
+  static bool selected[4096];
+  size_t total = femu_all_suites_collect(all_suites, 4096U);
   if (getenv("FEMU_TEST_LIST_SUITES") != NULL) {
-    for (size_t k = 0U; k < FEMU_TEST_SUITE_COUNT; k++) printf("%s\n", kFemuTestSuites[k].name);
+    for (size_t k = 0U; k < total; k++) printf("%s\n", all_suites[k]->name);
     return 0;
   }
-  bool selected[FEMU_TEST_SUITE_COUNT];
   const char *suite_file = getenv("FEMU_TEST_SUITE_FILE");
-  for (size_t k = 0U; k < FEMU_TEST_SUITE_COUNT; k++) selected[k] = (suite_file == NULL || suite_file[0] == '\0');
-  if (suite_file != NULL && suite_file[0] != '\0') femu_test_select_from_file(suite_file, selected);
+  for (size_t k = 0U; k < total; k++) selected[k] = (suite_file == NULL || suite_file[0] == '\0');
+  if (suite_file != NULL && suite_file[0] != '\0') femu_test_select_from_file(suite_file, all_suites, total, selected);
   size_t ran = 0U;
-  for (size_t k = 0U; k < FEMU_TEST_SUITE_COUNT; k++) {
+  for (size_t k = 0U; k < total; k++) {
     if (!selected[k]) continue;
-    kFemuTestSuites[k].fn();
+    all_suites[k]->fn();
     ran++;
   }
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 #endif
-  if (ran != FEMU_TEST_SUITE_COUNT) {
-    printf("Selected suites passed (%zu of %zu).\n", ran, (size_t)FEMU_TEST_SUITE_COUNT);
+  if (ran != total) {
+    printf("Selected suites passed (%zu of %zu).\n", ran, total);
     return 0;
   }
   printf("All unit, live loopback E2E, & PICT combinatorial suites passed (96 + 47 + 76 + 23 + 48 + 45 + 54 + 41 + 48 + 36 + 22 + 33 + 35 + 51 = 655 PICT rows + edge suites).\n");

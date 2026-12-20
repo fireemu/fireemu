@@ -182,7 +182,7 @@ build:
 # builds (CC=/usr/bin/clang, in an APFS clone of this tree) never reuse each other's objects; a replay then
 # recompiles only the mutated file. Header dependencies come from -MMD.
 OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
-TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
+TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
 CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
 
 # Keep the haversine sum unfused on GCC as well as Clang.
@@ -435,7 +435,7 @@ test-serial: test-fs-grpc-wire test-win32-poll test-auth-attribute-numbers test-
 
 # The sanitizer build is incremental too, under its own object tree.
 SAN_OBJ_ROOT := build/obj/asan-$(notdir $(firstword $(SAN_CC)))
-SAN_OBJS := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
+SAN_OBJS := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
 
 $(SAN_OBJ_ROOT)/%.o: %.c
 	@mkdir -p $(dir $@)
