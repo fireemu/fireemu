@@ -6,8 +6,8 @@
 #include "pal.h"
 #include "femu_svc_ascii.h"
 
-/* How Storage requests are classified (femu_storage.c): methods, App Check routes, header names; its listing order,
- * times, and the MD5 framing. */
+/* How Storage requests are classified (femu_storage.c): methods, App Check routes, header names; its listing order
+ * and times. */
 
 #define FEMU_STORAGE_GET(s, n) (n == 3 && s[0] == 71 && s[1] == 69 && s[2] == 84)
 #define FEMU_STORAGE_PATCH(s, n) (n == 5 && s[0] == 80 && s[1] == 65 && s[2] == 84 && s[3] == 67 && s[4] == 72)
@@ -207,44 +207,6 @@ static inline int femu_storage_entry_order(int name_order, bool a_prefix, bool b
   if (name_order != 0) return name_order;
   if (a_prefix == b_prefix) return 0;
   return a_prefix ? 1 : -1;
-}
-
-/* The little-endian number at `at` (a message word of MD5). */
-static inline uint32_t femu_storage_le32_get(_array const uint8_t *s, size_t at)
-  _requires(at < s._length && s._length - at >= 4)
-  _ensures((_specint)return ==
-           (_specint)s[at] + (_specint)s[at + 1] * 256 + (_specint)s[at + 2] * 65536 + (_specint)s[at + 3] * 16777216)
-{
-  return (uint32_t)s[at] + (uint32_t)s[at + 1U] * 256U + (uint32_t)s[at + 2U] * 65536U + (uint32_t)s[at + 3U] * 16777216U;
-}
-
-/* Writes `value` at `at`, its low byte first. */
-static inline void femu_storage_le32_put(uint32_t value, _array uint8_t *out, size_t at)
-  _requires(at < out._length && out._length - at >= 4)
-  _ensures(out._length == _old(out._length))
-  _ensures((_specint)out[at] + (_specint)out[at + 1] * 256 + (_specint)out[at + 2] * 65536 + (_specint)out[at + 3] * 16777216 ==
-           (_specint)value)
-  _ensures(_forall(size_t j, (j < out._length && (j < at || j >= at + 4)) ==> out[j] == _old(out[j])))
-{
-  out[at] = (uint8_t)(value % 256U);
-  out[at + 1U] = (uint8_t)((value / 256U) % 256U);
-  out[at + 2U] = (uint8_t)((value / 65536U) % 256U);
-  out[at + 3U] = (uint8_t)(value / 16777216U);
-}
-
-/* The bytes of the last MD5 blocks: the tail, a one bit and the eight bytes of the length, in whole blocks of 64. */
-static inline size_t femu_storage_md5_padded(size_t tail)
-  _requires(tail < 64)
-  _ensures(return % 64 == 0 && return >= tail + 9 && return < tail + 9 + 64)
-{
-  return tail < 56U ? 64U : 128U;
-}
-
-/* How many of `len` bytes make whole MD5 blocks. */
-static inline size_t femu_storage_md5_whole(size_t len)
-  _ensures(return <= len && return % 64 == 0 && len - return < 64)
-{
-  return len - len % 64U;
 }
 
 #endif

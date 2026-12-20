@@ -4,6 +4,8 @@
 #include "femu_fs_webchannel_policy.h"
 #include "femu_fs_admin_scalar.h"
 #include "femu_fs_webchannel_form.h"
+#include "femu_fs_webchannel_session.h"
+#include "femu_svc_same.h"
 #include "femu_svc_split.h"
 #include "femu_fs_utf16.h"
 #include "femu_fs_scalar.h"
@@ -70,11 +72,11 @@ static const char k_json[] = "application/json; charset=utf-8";
 bool femu_wc_channel_path(femu_slice_t path, bool *is_listen) {
   static const char k_listen[] = "/google.firestore.v1.Firestore/Listen/channel";
   static const char k_write[] = "/google.firestore.v1.Firestore/Write/channel";
-  if (femu_slice_eq(path, femu_slice_from_cstr(k_listen))) {
+  if (femu_svc_same(path.ptr, path.len, (const uint8_t *)k_listen, sizeof(k_listen) - 1U)) {
     *is_listen = true;
     return true;
   }
-  if (femu_slice_eq(path, femu_slice_from_cstr(k_write))) {
+  if (femu_svc_same(path.ptr, path.len, (const uint8_t *)k_write, sizeof(k_write) - 1U)) {
     *is_listen = false;
     return true;
   }
@@ -85,17 +87,8 @@ bool femu_wc_channel_path(femu_slice_t path, bool *is_listen) {
 
 
 bool femu_wc_parse_u64(femu_slice_t text, uint64_t *out) {
-  size_t i = 0U;
-  if (text.len > 0U && text.ptr[0] == (uint8_t)'+') i = 1U;
-  if (i >= text.len) return false;
-  uint64_t value = 0U;
-  for (; i < text.len; i++) {
-    uint8_t c = text.ptr[i];
-    if (c < (uint8_t)'0' || c > (uint8_t)'9') return false;
-    uint64_t digit = (uint64_t)(c - (uint8_t)'0');
-    if (value > (UINT64_MAX - digit) / 10U) return false;
-    value = value * 10U + digit;
-  }
+  uint64_t value;
+  if (!femu_svc_u64(text.ptr, text.len, &value)) return false;
   *out = value;
   return true;
 }
@@ -187,16 +180,17 @@ static bool form_scan(femu_slice_t form, femu_arena_t *arena, wc_form_t *f) {
     femu_slice_t dk;
     if (!form_decode(k, arena, &dk)) return false;
     uint64_t n = 0U;
-    if (femu_slice_eq(dk, femu_slice_from_cstr("count"))) {
+    uint32_t field = femu_wc_form_field(dk.ptr, dk.len, &n);
+    if (field == 1U) {
       f->count = v;
       f->has_count = true;
-    } else if (femu_slice_eq(dk, femu_slice_from_cstr("ofs"))) {
+    } else if (field == 2U) {
       f->ofs = v;
       f->has_ofs = true;
-    } else if (femu_slice_eq(dk, femu_slice_from_cstr("headers"))) {
+    } else if (field == 3U) {
       f->headers = v;
       f->has_headers = true;
-    } else if (femu_wc_map_key(dk.ptr, dk.len, &n)) {
+    } else if (field == 4U) {
       f->maps[n] = v;
       f->has_map[n] = true;
     }
@@ -471,19 +465,18 @@ void femu_wc_hub_destroy(femu_wc_hub_t *hub) {
   free(hub);
 }
 
-static bool origin_eq(const femu_wc_session_t *s, femu_slice_t origin) {
-  return origin.len == s->origin_len && (origin.len == 0U || memcmp(origin.ptr, s->origin, origin.len) == 0);
-}
-
 /* 1671 `Hub::session`: a live session of this kind opened from this origin; touched. */
 static femu_wc_session_t *find_session(femu_wc_hub_t *hub, femu_slice_t sid, femu_wc_kind_t kind, femu_slice_t origin,
                                        uint64_t now_ms) {
   if (sid.len == 0U || sid.len > 32U) return NULL;
   for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
     femu_wc_session_t *s = &hub->sessions[i];
-    if (!s->used || s->terminated || s->sid_len != sid.len) continue;
-    if (!femu_ct_slice_eq(femu_slice_from_bytes((const uint8_t *)s->sid, s->sid_len), sid)) continue;
-    if (s->kind != kind || !origin_eq(s, origin)) return NULL;
+    bool live = s->used && !s->terminated && s->sid_len == sid.len;
+    bool same_sid = live && femu_ct_slice_eq(femu_slice_from_bytes((const uint8_t *)s->sid, s->sid_len), sid);
+    bool same_origin = same_sid && femu_svc_same(origin.ptr, origin.len, (const uint8_t *)s->origin, s->origin_len);
+    uint32_t reach = femu_wc_session_reach(live, same_sid, s->kind == kind, same_origin);
+    if (reach == 0U) continue;
+    if (reach == 2U) return NULL;
     s->last_seen_ms = now_ms;
     return s;
   }
@@ -1080,11 +1073,10 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
     return;
   }
   bool long_poll = femu_wc_form_get(req->query, "CI", arena, &text) && femu_slice_eq(text, femu_slice_from_cstr("1"));
-  uint64_t wait = FEMU_WC_LONG_POLL_WAIT_MS;
   uint64_t to = 0U;
-  if (femu_wc_form_get(req->query, "TO", arena, &text) && femu_wc_parse_u64(text, &to)) wait = to;
-  if (wait < FEMU_WC_LONG_POLL_MIN_MS) wait = FEMU_WC_LONG_POLL_MIN_MS;
-  if (wait > FEMU_WC_LONG_POLL_MAX_MS) wait = FEMU_WC_LONG_POLL_MAX_MS;
+  bool asked = femu_wc_form_get(req->query, "TO", arena, &text) && femu_wc_parse_u64(text, &to);
+  uint64_t wait = femu_wc_long_poll_wait(asked, to, FEMU_WC_LONG_POLL_WAIT_MS, FEMU_WC_LONG_POLL_MIN_MS,
+                                         FEMU_WC_LONG_POLL_MAX_MS);
   /* A newer back channel replaces the held one, which ends without committing anything. */
   s->generation++;
   femu_wc_reply_t empty = text_reply(200U, "OK", "");
@@ -1129,7 +1121,11 @@ void femu_wc_handle(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t n
   femu_slice_t sid;
   bool has_sid = request_sid(req, arena, &sid);
   femu_slice_t type;
-  if (femu_wc_form_get(req->query, "TYPE", arena, &type) && femu_slice_eq(type, femu_slice_from_cstr("terminate"))) {
+  bool terminate = femu_wc_form_get(req->query, "TYPE", arena, &type) && femu_slice_eq(type, femu_slice_from_cstr("terminate"));
+  bool post = femu_slice_eq(req->method, femu_slice_from_cstr("POST"));
+  bool get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
+  uint32_t asks = femu_wc_request_kind(terminate, post, get, has_sid);
+  if (asks == 1U) {
     /* Sent as POST, or as a GET image request when the page unloads (1747). */
     if (has_sid) {
       femu_wc_session_t *s = find_session(hub, sid, req->kind, req->origin, now_ms);
@@ -1143,13 +1139,11 @@ void femu_wc_handle(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t n
     *reply = text_reply(200U, "OK", "");
     return;
   }
-  bool post = femu_slice_eq(req->method, femu_slice_from_cstr("POST"));
-  bool get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
-  if (post && !has_sid) {
+  if (asks == 2U) {
     handshake(hub, req, now_ms, arena, reply);
     return;
   }
-  if (!(post || get) || !has_sid) {
+  if (asks == 0U) {
     *reply = text_reply(400U, "Bad Request", "unsupported channel request");
     return;
   }
@@ -1161,7 +1155,7 @@ void femu_wc_handle(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t n
   wc_status_t err = {FEMU_GRPC_PERMISSION_DENIED, "App Check token is invalid."};
   bool admitted = s->stream_ended || !hub->access || hub->access(hub->access_ctx, s, req, false, arena, &err.code, &err.message);
   if (!admitted) femu_wc_session_refuse(hub, s, err.code, err.message, now_ms);
-  if (post) {
+  if (asks == 3U) {
     if (admitted) forward(hub, s, req, now_ms, arena, reply);
     else if (!forward_ack(s, arena, reply)) *reply = text_reply(500U, "Internal Server Error", "out of memory");
   } else {
@@ -1187,8 +1181,8 @@ void femu_wc_oversized(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_slice_t que
     /* Only the session this kind and origin may reach (the reference removes by SID alone). */
     for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
       femu_wc_session_t *s = &hub->sessions[i];
-      if (s->used && s->kind == kind && origin_eq(s, origin) && s->sid_len == sid.len &&
-          memcmp(s->sid, sid.ptr, sid.len) == 0) {
+      if (s->used && s->kind == kind && femu_svc_same(origin.ptr, origin.len, (const uint8_t *)s->origin, s->origin_len) &&
+          femu_svc_same((const uint8_t *)s->sid, s->sid_len, sid.ptr, sid.len)) {
         free_session(hub, s);
         break;
       }

@@ -849,9 +849,16 @@ verify_kernel "femu_storage_requests" "native/services/femu_storage_requests.h" 
 verify_kernel "femu_fs_merge_rules" "native/services/femu_fs_merge_rules.h" femu_fs_explicit_name femu_fs_atom_role femu_fs_merge_shape femu_fs_merge_stage femu_fs_name_direction_ok femu_fs_automatic_mode femu_fs_descending_pair femu_fs_mode_member femu_fs_parent_bytes femu_fs_ordinary
 verify_kernel "femu_svc_split" "native/services/femu_svc_split.h" femu_svc_split_next femu_svc_buffer_capacity femu_svc_token_middle
 verify_kernel "femu_storage_routes" "native/services/femu_storage_routes.h" femu_storage_ac_firebase femu_storage_ac_resource femu_storage_ac_xml femu_storage_ac_profile femu_storage_bucket_request femu_storage_entry_order
-verify_kernel "femu_storage_route_words" "native/services/femu_storage_routes.h" femu_storage_method_code femu_storage_end_user femu_storage_cors_header femu_storage_hash_name
-verify_kernel "femu_storage_route_bytes" "native/services/femu_storage_routes.h" femu_storage_millis femu_storage_le32_get femu_storage_le32_put femu_storage_md5_padded femu_storage_md5_whole
+verify_kernel "femu_storage_route_words" "native/services/femu_storage_routes.h" femu_storage_method_code femu_storage_end_user femu_storage_cors_header femu_storage_hash_name femu_storage_millis
 verify_kernel "femu_fs_webchannel_form" "native/services/femu_fs_webchannel_form.h" femu_wc_key_fits femu_wc_json_escape femu_wc_project_end femu_wc_ack_verdict femu_wc_sid_present femu_wc_silence_due
+# Storage response and MD5 kernels, shared comparison and WebChannel session checks.
+verify_kernel "femu_md5_steps" "native/crypto/femu_md5_block.h" femu_md5_rotl femu_md5_word femu_md5_step_f femu_md5_step_g femu_md5_step_h femu_md5_step_i femu_md5_add
+verify_kernel "femu_md5_rounds" "native/crypto/femu_md5_block.h" femu_md5_round1 femu_md5_round2 femu_md5_round3 femu_md5_round4
+verify_kernel "femu_md5_message" "native/crypto/femu_md5_block.h" femu_md5_block femu_md5_blocks femu_md5_bits_byte femu_md5_pad_byte femu_md5_pad femu_md5_last femu_md5_put femu_md5_finish femu_md5_digest
+verify_kernel "femu_svc_same" "native/services/femu_svc_same.h" femu_svc_same femu_svc_text_is femu_svc_u64
+verify_kernel "femu_storage_answers" "native/services/femu_storage_answers.h" femu_storage_status_has_text femu_storage_bucket_cors_applies femu_storage_label_kind_ok femu_storage_zero_retention femu_storage_xml_byte femu_storage_rollback_due femu_storage_token_verdict femu_storage_checksum_fault
+verify_kernel "femu_storage_places" "native/services/femu_storage_answers.h" femu_storage_draw_generation femu_storage_spills femu_storage_append_place femu_storage_names_any femu_storage_note_step femu_storage_span_held
+verify_kernel "femu_fs_webchannel_session" "native/services/femu_fs_webchannel_session.h" femu_wc_session_reach femu_wc_long_poll_wait femu_wc_request_kind femu_wc_form_field
 # femu-registry-end
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
 for arg in "$@"; do

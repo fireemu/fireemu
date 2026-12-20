@@ -1,6 +1,7 @@
 /* Production's composite index rules for Firestore Standard queries (see femu_fs_index.h). The planner follows the
  * reference's `index.rs` function by function; each function names its reference counterpart. */
 
+#include "femu_svc_same.h"
 #include "femu_fs_index.h"
 #include "femu_fs_merge_rules.h"
 #include "femu_storage_varint.h"
@@ -37,7 +38,12 @@ static const fsi_path_t *fsi_name_path(void) {
   return &k_name_path_storage;
 }
 
-static bool fsi_is_name(const fsi_path_t *p) { return strcmp(p->canon, "__name__") == 0; }
+static bool fsi_is_name_cstr(const char *p) {
+  static const char k_name[] = "__name__";
+  return femu_svc_text_is((const uint8_t *)p, (const uint8_t *)k_name, sizeof(k_name) - 1U);
+}
+
+static bool fsi_is_name(const fsi_path_t *p) { return fsi_is_name_cstr(p->canon); }
 
 static bool fsi_path_eq(const fsi_path_t *a, const fsi_path_t *b) { return a == b || strcmp(a->canon, b->canon) == 0; }
 
@@ -2141,7 +2147,6 @@ static char *fsi_db_name(femu_slice_t project, femu_slice_t database, const char
   return s;
 }
 
-static bool fsi_is_name_cstr(const char *p) { return strcmp(p, "__name__") == 0; }
 
 static const char *fsi_vector_message(femu_slice_t project, const femu_fs_index_def_t *r, femu_arena_t *arena) {
   fsi_buf_t b = {NULL, 0U, 0U, false};
