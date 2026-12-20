@@ -200,23 +200,29 @@ fi
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
 INC_FLAGS="-Inative/rtdb -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
 
-tmc_extract_unwind() {
-  uw=8
-  prev=""
-  for tok in $1; do
-    if [ "$prev" = "--unwind" ]; then
-      uw=$tok
-    fi
-    prev=$tok
+# Use the independent engine only when it can honor every requested check and loop bound.
+prepare_tmc_args() {
+  tmc_uw=8
+  tmc_extra=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      # The independent engine checks these by default and models allocation failure.
+      --bounds-check|--pointer-check|--signed-overflow-check|--div-by-zero-check|--unwinding-assertions|--malloc-may-fail|--malloc-fail-null) ;;
+      --unsigned-overflow-check) tmc_extra="$tmc_extra $1" ;;
+      --unwind|--object-bits)
+        case "${2-}" in ''|*[!0-9]*) return 1 ;; esac
+        if [ "$1" = "--unwind" ]; then
+          tmc_uw=$2
+        else
+          tmc_extra="$tmc_extra $1 $2"
+        fi
+        shift ;;
+      # These CBMC optimizations do not select properties or change bounds.
+      --drop-unused-functions|--slice-formula) ;;
+      *) return 1 ;;
+    esac
+    shift
   done
-  printf '%s' "$uw"
-}
-
-tmc_eligible() {
-  case " $1 " in
-    *" --memory-leak-check "*|*" --z3 "*) return 1 ;;
-    *) return 0 ;;
-  esac
 }
 
 # Proofs that tmc did not decide within its limit. CBMC decided them after that wait anyway, so they go to it at once.
@@ -228,38 +234,20 @@ run_cbmc() {
   fn=$3
   extra_cpp=$4
   cbmc_args=$5
-  if [ -n "$tmc_bin" ] && tmc_eligible "$cbmc_args" &&
+  # Split both sets of flags exactly as in the CBMC invocation below.
+  # shellcheck disable=SC2086
+  if [ -n "$tmc_bin" ] && prepare_tmc_args $COMMON_FLAGS $cbmc_args &&
     { [ "$checker_pref" = "tmc" ] || ! grep -qxF "$fn" "$TMC_UNDECIDED"; }; then
-    tmc_uw=$(tmc_extract_unwind "$cbmc_args")
-    tmc_extra=""
-    case " $cbmc_args " in
-      *" --unsigned-overflow-check "*) tmc_extra="--unsigned-overflow-check" ;;
-    esac
     tmc_rc=0
-    tmc_out=$(mktemp "${TMPDIR:-/tmp}/tmc-out.XXXXXX")
     # shellcheck disable=SC2086
-    "$tmc_bin" --engine independent --timeout-ms "${FEMU_TMC_TIMEOUT_MS:-30000}" --unwind "$tmc_uw" $tmc_extra $INC_FLAGS $extra_cpp "$src" "$fn" >"$tmc_out" 2>&1 || tmc_rc=$?
-    cat "$tmc_out"
-    # tmc takes one --unwind and has no --unwindset, so a loop the proof bounds higher by name (femu_ps_ct_equal.0:21
-    # under --unwind 9) fails tmc's unwinding assertion. CBMC applies the per-loop bounds and checks every property of
-    # the proof again, so it decides those proofs.
-    tmc_unwind_only=0
-    if [ "$tmc_rc" -eq 10 ] && grep -q '^unwinding assertion$' "$tmc_out"; then
-      case " $cbmc_args " in
-        *" --unwindset "*) tmc_unwind_only=1 ;;
-      esac
-    fi
-    rm -f "$tmc_out"
+    "$tmc_bin" --engine independent --timeout-ms "${FEMU_TMC_TIMEOUT_MS:-30000}" --unwind "$tmc_uw" $tmc_extra $INC_FLAGS $extra_cpp "$src" "$fn" || tmc_rc=$?
     if [ "$tmc_rc" -eq 0 ]; then
       return 0
     fi
-    if [ "$tmc_unwind_only" = 1 ] && [ "$checker_pref" != "tmc" ]; then
-      echo "[tmc] fallback to cbmc for $fn (unwinding assertion under --unwind $tmc_uw; the proof sets --unwindset)" >&2
-    elif [ "$tmc_rc" -eq 10 ] || [ "$checker_pref" = "tmc" ]; then
+    if [ "$tmc_rc" -eq 10 ] || [ "$checker_pref" = "tmc" ]; then
       return "$tmc_rc"
-    else
-      echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
     fi
+    echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
     echo "$fn" >>"$FEMU_SCRATCH/tmc-undecided"
   fi
   if [ ! -x "$cbmc_bin" ]; then

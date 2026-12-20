@@ -314,11 +314,14 @@ echo '** 0 of 1 failed (1 iterations)'
                FEMU_MODEL_CHECKER="cbmc", FEMU_CBMC_ONLY="", FEMU_CBMC_SOLVER="cadical", FEMU_CBMC_SEED_FROM="")
     log = root / "invocations"
 
-    def check(expected):
+    def run():
         log.write_text("")
         result = subprocess.run(["sh", "scripts/verify-cbmc.sh"], cwd=root, env=env, capture_output=True, text=True)
         assert result.returncode == 0, result
-        calls = [line.split() for line in log.read_text().splitlines()]
+        return [line.split() for line in log.read_text().splitlines()]
+
+    def check(expected):
+        calls = run()
         assert len(calls) == len(expected), (calls, expected)
         for name in expected:
             args, = (args for args in calls if name in args)
@@ -331,13 +334,13 @@ echo '** 0 of 1 failed (1 iterations)'
         output.write("# changed solver with the same version\n")
     check(["proof_smt"])
 
-    # tmc decides both proofs here. While one runs, its run directory must count as active.
+    # While tmc runs the SAT proof, its run directory must count as active.
     state = root / "state"
     tmc = root / "tmc"
     tmc.write_text(f"""#!/bin/sh
 if [ "$1" = --version ]; then echo fixture; exit 0; fi
 for proof; do :; done
-echo "$proof" >> invocations
+echo "$@" >> invocations
 "{sys.executable}" scripts/cbmc-cache-seed.py begin run.other >> state
 echo "PASS $proof (bounded, unwind=8)"
 """)
@@ -345,11 +348,9 @@ echo "PASS $proof (bounded, unwind=8)"
     env.update(FEMU_MODEL_CHECKER="auto", TMC_EXE=str(tmc))
 
     def check_tmc(expected, states=None):
-        log.write_text("")
         state.write_text("")
-        result = subprocess.run(["sh", "scripts/verify-cbmc.sh"], cwd=root, env=env, capture_output=True, text=True)
-        assert result.returncode == 0, result
-        assert [line for line in log.read_text().splitlines() if line == "proof_sat"] == expected, log.read_text()
+        calls = run()
+        assert [args[-1] for args in calls if "--engine" in args] == expected, calls
         assert [line.split()[1] for line in state.read_text().splitlines()] == ["1"] * (len(expected) if states is None else states), state.read_text()
 
     check_tmc(["proof_sat"])
@@ -363,6 +364,54 @@ echo "PASS $proof (bounded, unwind=8)"
         output.write("# changed\n")
     check_tmc(["proof_sat"], states=0)
 
+    # A successful tmc result must never hide a check that only CBMC can run.
+    options = {
+        "proof_float": "--float-overflow-check",
+        "proof_nan": "--nan-check",
+        "proof_both": "--float-overflow-check --nan-check",
+        "proof_leak": "--memory-leak-check --unwind 5",
+        "proof_loop": "--unwind 9 --unwindset loop.0:21",
+        "proof_other": "--unsigned-overflow-check --conversion-check",
+        "proof_supported": "--drop-unused-functions --slice-formula --object-bits 12 --unsigned-overflow-check --unwind 11",
+    }
+    common = {"--bounds-check", "--pointer-check", "--signed-overflow-check", "--div-by-zero-check",
+              "--unwinding-assertions", "--malloc-may-fail", "--malloc-fail-null"}
+    env["FEMU_CBMC_ONLY"] = ",".join([*options, "proof_smt"])
+
+    def check_options(checker, expected, independent=None):
+        extra = "".join(f'harness input.c {name} 0 "" "{flags}"\n' for name, flags in options.items())
+        (scripts / "verify-cbmc.sh").write_text(launcher[:start] + registry + extra + launcher[stop:])
+        env["FEMU_MODEL_CHECKER"] = checker
+        calls = run()
+        assert len(calls) == len(expected), (calls, expected)
+        for name in expected:
+            args, = (args for args in calls if name in args)
+            if name == independent:
+                assert args[:2] == ["--engine", "independent"], args
+                assert args[args.index("--unwind") + 1] == "11", args
+                assert args[args.index("--object-bits") + 1] == "12", args
+                assert "--unsigned-overflow-check" in args, args
+            else:
+                flags = options.get(name, "--z3").split()
+                assert args[-len(flags) - 3:] == flags + ["--function", name, "input.c"], args
+                assert common.issubset(args), args
+                assert ("--external-sat-solver" in args) == (name != "proof_smt"), args
+
+    proofs = [*options, "proof_smt"]
+    check_options("tmc", proofs, independent="proof_supported")
+    check_options("cbmc", proofs)
+    check_options("auto", proofs, independent="proof_supported")
+    # Changing only one proof's options must invalidate its earlier success.
+    options["proof_supported"] += " --nan-check"
+    check_options("auto", ["proof_supported"])
+
+    # A new common check must also reach CBMC, even on a proof with no extra checks.
+    script = scripts / "verify-cbmc.sh"
+    script.write_text(script.read_text().replace('COMMON_FLAGS="', 'COMMON_FLAGS="--nan-check ', 1))
+    env["FEMU_CBMC_ONLY"] = "proof_sat"
+    args, = run()
+    assert "--nan-check" in args and "--function" in args, args
+
 
 def main():
     if not __debug__:
@@ -372,7 +421,7 @@ def main():
     print("CBMC registry checks passed")
     with tempfile.TemporaryDirectory(prefix="femu-cbmc-solver-check-") as path:
         check_solver_selection(Path(path))
-    print("SAT override and SMT solver cache isolation passed")
+    print("Checker selection, proof options and solver cache isolation passed")
     with (WORKSPACE / "verification/pict/cbmc-cache-seed.tsv").open() as cases:
         for row in csv.DictReader(cases, delimiter="\t"):
             inputs = row["Environment"], row["Evidence"], row["Destination"], row["Freshness"]
