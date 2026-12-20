@@ -2080,6 +2080,14 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
                                        kOverridesCap);
   bool tenant_gone = false;
   bool resumed = auth_tenant_resume_after_blocking(svc, arena, &saved_tenant, &tenant_gone);
+  if (!resumed) {
+    if (tenant_gone) {
+      (void)auth_reply_invalid(arena, "TENANT_DELETED", AUTH_OUT);
+    } else {
+      (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    return false;
+  }
   if (!hook_ok) {
     if (out_function_refused) *out_function_refused = true;
     uint16_t status = femu_auth_hook_status(svc->profile.kind == FEMU_PROFILE_STRICT, b_http, FEMU_SVC_AUTH_BLOCKING_CAPACITY);
@@ -2103,14 +2111,6 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
                                        out_content_type,
                                        out_body);
     if (out_function_refused) *out_function_refused = true;
-    return false;
-  }
-  if (!resumed) {
-    if (tenant_gone) {
-      (void)auth_reply_invalid(arena, "TENANT_DELETED", AUTH_OUT);
-    } else {
-      (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
     return false;
   }
 

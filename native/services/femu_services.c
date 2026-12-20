@@ -2368,6 +2368,14 @@ static int cmp_map_entry_key(const void *a, const void *b) {
   return (int)femu_tail_cmp_key_sign(femu_svc_key_order(ea->key.ptr, ea->key.len, eb->key.ptr, eb->key.len));
 }
 
+static int cmp_map_entry_key_stable(const void *a, const void *b) {
+  const femu_map_entry_t *ea = (const femu_map_entry_t *)a;
+  const femu_map_entry_t *eb = (const femu_map_entry_t *)b;
+  int ord = (int)femu_tail_cmp_key_sign(femu_svc_key_order(ea->key.ptr, ea->key.len, eb->key.ptr, eb->key.len));
+  if (ord != 0) return ord;
+  return ea->value < eb->value ? -1 : 1;
+}
+
 static bool map_set_child(femu_value_t *map, const femu_slice_t *segs, size_t seg_cnt,
                           const femu_value_t *new_val, femu_arena_t *arena, femu_value_t sub_map);
 
@@ -2999,23 +3007,12 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
         return false;
       }
 
-      /* Protobuf map last-wins deduplication */
-      size_t match = actual_cnt;
-      for (size_t d = 0U; d < actual_cnt; d++) {
-        if (femu_svc_name_matches(ents[d].key.ptr, ents[d].key.len, kslice.ptr, kslice.len)) {
-          match = d;
-          break;
-        }
-      }
-      size_t next_count;
-      size_t slot = femu_svc_entry_slot(match, actual_cnt, entry_cnt, &next_count);
-      if (slot == entry_cnt) return false;
-      vs[slot] = decoded_v;
-      if (slot == actual_cnt) {
-        ents[slot].key = kslice;
-        ents[slot].value = &vs[slot];
-      }
-      actual_cnt = next_count;
+      /* Collect entries in O(1); stable sort + 1-pass last-wins dedup runs below in O(N log N). */
+      if (actual_cnt >= entry_cnt) return false;
+      vs[actual_cnt] = decoded_v;
+      ents[actual_cnt].key = kslice;
+      ents[actual_cnt].value = &vs[actual_cnt];
+      actual_cnt++;
     } else {
       uint32_t snext = 0U;
       (void)femu_pb_skip((uint8_t *)(uintptr_t)owned_pb.ptr, lim, wtype, pos, lim, &snext);
@@ -3024,7 +3021,16 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
   }
 
   if (actual_cnt > 1U) {
-    qsort(ents, actual_cnt, sizeof(femu_map_entry_t), cmp_map_entry_key);
+    qsort(ents, actual_cnt, sizeof(femu_map_entry_t), cmp_map_entry_key_stable);
+    size_t write = 0U;
+    for (size_t i = 0U; i < actual_cnt; i++) {
+      if (i + 1U < actual_cnt &&
+          femu_svc_name_matches(ents[i].key.ptr, ents[i].key.len, ents[i + 1U].key.ptr, ents[i + 1U].key.len)) {
+        continue;
+      }
+      ents[write++] = ents[i];
+    }
+    actual_cnt = write;
   }
   out_fields_map->u.map_val.entries = ents;
   out_fields_map->u.map_val.count = actual_cnt;
@@ -5865,10 +5871,12 @@ static bool fs_canonicalize_filter(const femu_query_filter_t *f,
     size_t count = femu_fs_query_flat_width(f->kind, c->kind, flatten ? c->sub_count : 0U);
     for (size_t j = 0U; j < count; j++) {
       bool dup = false;
-      for (size_t k = 0U; k < cap; k++) {
-        if (fs_filter_tree_eq(&flat[k], &items[j])) {
-          dup = true;
-          break;
+      if (flat_cap <= 256U) {
+        for (size_t k = 0U; k < cap; k++) {
+          if (fs_filter_tree_eq(&flat[k], &items[j])) {
+            dup = true;
+            break;
+          }
         }
       }
       if (!dup) flat[cap++] = items[j];
@@ -10579,8 +10587,25 @@ typedef struct {
   femu_fs_doc_t after_doc;
   femu_slice_t doc_name;
   bool changed; /* This write altered the stored document (drives trigger staging) */
+  bool is_first_for_doc;
+  bool any_changed_for_doc;
+  bool is_first_changed;
+  size_t last_non_verify_idx;
   uint64_t charge; /* The create charge of the document this write leaves (strict; 0 for a delete or a verify) */
 } fs_staged_write_t;
+
+typedef struct {
+  femu_slice_t name;
+  size_t idx;
+} fs_doc_ord_t;
+
+static int cmp_doc_ord(const void *a, const void *b) {
+  const fs_doc_ord_t *oa = (const fs_doc_ord_t *)a;
+  const fs_doc_ord_t *ob = (const fs_doc_ord_t *)b;
+  int ord = (int)femu_tail_cmp_key_sign(femu_svc_key_order(oa->name.ptr, oa->name.len, ob->name.ptr, ob->name.len));
+  if (ord != 0) return ord;
+  return oa->idx < ob->idx ? -1 : 1;
+}
 
 _Static_assert(sizeof(double) == sizeof(uint64_t), "Stored floating-point representation");
 _Static_assert(FEMU_WOP_NONE == 0 && FEMU_WOP_UPDATE == 1 && FEMU_WOP_DELETE == 2 &&
@@ -10888,22 +10913,48 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                                         : (femu_value_t){.kind = FEMU_VAL_MAP};
         for (size_t m = 0U; m < op->update_mask.count; m++) {
           femu_slice_t fp = op->update_mask.field_paths[m];
+          if (!femu_fs_fp_fits(fp.ptr, fp.len, FEMU_FS_MAX_PATH_BYTES)) {
+            femu_btree_destroy(out_final_tree);
+            if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+            return FEMU_SVC_ERR_INVALID_ARGUMENT;
+          }
           femu_slice_t segs[32];
           uint8_t segs_scratch[FS_PATH_SCRATCH];
-          size_t scnt = split_field_path(fp, segs, segs_scratch);
+          uint8_t tail_scratch[FS_PATH_SCRATCH];
+          size_t pos = 0U, scnt = 0U, srem = FS_PATH_SCRATCH;
+          bool deep = false;
+          while (pos < fp.len) {
+            femu_slice_t seg;
+            uint8_t *dst = segs_scratch + (FS_PATH_SCRATCH - srem);
+            bool ok = scnt < 32U
+                          ? fs_next_field_segment(fp, &pos, dst, srem, &seg, NULL)
+                          : fs_next_field_segment(fp, &pos, tail_scratch, sizeof(tail_scratch), &seg, NULL);
+            if (!ok || femu_firestore_validate_field_name(seg, false) != FEMU_PATH_OK) {
+              femu_btree_destroy(out_final_tree);
+              if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+              return FEMU_SVC_ERR_INVALID_ARGUMENT;
+            }
+            if (scnt < 32U) {
+              segs[scnt++] = seg;
+              if (seg.ptr == dst) srem -= seg.len;
+            } else {
+              deep = true;
+            }
+          }
           if (scnt == 0U) {
             femu_btree_destroy(out_final_tree);
             if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
             return FEMU_SVC_ERR_INVALID_ARGUMENT;
           }
-          for (size_t s = 0U; s < scnt; s++) {
-            if (femu_firestore_validate_field_name(segs[s], false) != FEMU_PATH_OK) {
+          const femu_value_t *nv = lookup_field_path(&op->update_fields, fp);
+          if (deep) {
+            if (nv != NULL) {
               femu_btree_destroy(out_final_tree);
               if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
               return FEMU_SVC_ERR_INVALID_ARGUMENT;
             }
+            continue;
           }
-          const femu_value_t *nv = lookup_field_path(&op->update_fields, fp);
           if (!map_set_path(&merged, segs, scnt, nv, arena)) {
             femu_btree_destroy(out_final_tree);
             return FEMU_SVC_ERR_OOM;
@@ -10974,15 +11025,39 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
 
   /* Production prices a commit, not each document (reference `check_commit_charge`): the create charges of the
    * documents the batch leaves written, each counted once by its last write (a verify leaves it as it was). Every
-   * route here sums (`sums_commit_charges`); the managed chunks it exempts are not staged through this function. */
-  {
-    uint64_t total = 0U;
+   * route here sums (`sums_commit_charges`); the managed chunks it exempts are not staged through this function.
+   * Group writes by document name in O(W log W) so commit charge, trigger staging, and history replacement stay linear. */
+  if (wcnt > 0U) {
+    fs_doc_ord_t *ord = (fs_doc_ord_t *)femu_arena_alloc(arena, wcnt * sizeof(*ord));
+    if (ord == NULL) {
+      femu_btree_destroy(out_final_tree);
+      return FEMU_SVC_ERR_OOM;
+    }
     for (size_t i = 0U; i < wcnt; i++) {
-      bool last = !staged[i].is_verify;
-      for (size_t k = i + 1U; k < wcnt && last; k++) {
-        if (!staged[k].is_verify && femu_slice_eq(staged[k].doc_name, staged[i].doc_name)) last = false;
+      ord[i].name = staged[i].doc_name;
+      ord[i].idx = i;
+    }
+    if (wcnt > 1U) qsort(ord, wcnt, sizeof(*ord), cmp_doc_ord);
+    uint64_t total = 0U;
+    for (size_t g = 0U; g < wcnt;) {
+      size_t end = g + 1U;
+      while (end < wcnt && femu_slice_eq(ord[end].name, ord[g].name)) end++;
+      size_t first = ord[g].idx;
+      size_t last_nv = first;
+      bool any_changed = false;
+      for (size_t k = g; k < end; k++) {
+        size_t idx = ord[k].idx;
+        if (staged[idx].changed) {
+          if (!any_changed) staged[idx].is_first_changed = true;
+          any_changed = true;
+        }
+        if (!staged[idx].is_verify) last_nv = idx;
       }
-      if (last) total = femu_fs_charge_add(total, staged[i].charge);
+      staged[first].is_first_for_doc = true;
+      staged[first].any_changed_for_doc = any_changed;
+      staged[first].last_non_verify_idx = last_nv;
+      if (!staged[last_nv].is_verify) total = femu_fs_charge_add(total, staged[last_nv].charge);
+      g = end;
     }
     if (femu_fs_commit_charge(total) != FEMU_FS_CHARGE_OK) {
       femu_btree_destroy(out_final_tree);
@@ -11086,19 +11161,10 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
       /* One change per document, from its pre-commit state to its final state (`store.rs` stages writes in
        * a per-path map: `before` is read once, later writes to the same path see the working copy). */
       for (size_t i = 0U; i < wcnt; i++) {
+        if (!staged[i].is_first_for_doc) continue;
         femu_slice_t name = staged[i].doc_name;
-        bool first_for_doc = true;
-        for (size_t k = 0U; k < i && first_for_doc; k++) {
-          if (femu_slice_eq(staged[k].doc_name, name)) first_for_doc = false;
-        }
-        if (!first_for_doc) continue;
-        bool changed = false;
-        size_t last = i;
-        for (size_t k = i; k < wcnt; k++) {
-          if (!femu_slice_eq(staged[k].doc_name, name)) continue;
-          changed = changed || staged[k].changed;
-          if (!staged[k].is_verify) last = k;
-        }
+        bool changed = staged[i].any_changed_for_doc;
+        size_t last = staged[i].last_non_verify_idx;
         const femu_fs_doc_t *before = staged[i].had_existing ? &staged[i].before_doc : NULL;
         uint32_t image = femu_fs_trigger_image(changed, before != NULL, staged[last].is_verify, staged[last].is_delete);
         if (image == 0U) continue;
@@ -11116,10 +11182,7 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
       return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
     }
     for (size_t i = 0; staged && i < wcnt; i++) {
-      if (!staged[i].changed) continue;
-      size_t first = 0;
-      while (first < i && (!staged[first].changed || !femu_slice_eq(staged[first].doc_name, staged[i].doc_name))) first++;
-      if (first == i) history_replace(svc, timeline, staged[i].doc_name);
+      if (staged[i].is_first_changed) history_replace(svc, timeline, staged[i].doc_name);
     }
     femu_btree_adopt_fork(svc->firestore_store, final_tree);
     record_firestore_commit(svc, timeline, commit_ns);
@@ -22499,7 +22562,8 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
           } else {
             if (departure == FEMU_FS_LISTEN_PROJECT) {
               femu_value_t pmap;
-              if (!apply_projection_mask(&cur_doc.fields_map, &t->sq.select_mask, arena, &pmap)) {
+              uint32_t proj = femu_fs_query_projection(t->sq.select_present, t->sq.select_mask.count);
+              if (!apply_query_projection(&t->sq, proj, &cur_doc.fields_map, arena, &pmap)) {
                 listen_free_view(new_snaps, new_cnt);
                 sbuf_free(&wire);
                 *out_grpc_status = FEMU_GRPC_INTERNAL;

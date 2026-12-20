@@ -3684,7 +3684,11 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
 
   st->rest_req->body = femu_slice_from_bytes(st->data_buf, st->data_len);
   c->h2_active_rest_stream = st;
-  handle_firestore_http1(srv, c, st->rest_req);
+  if (femu_storage_request_needs_storage_handler(&srv->services, st->rest_req, &srv->scratch_arena)) {
+    handle_storage_port_http1(srv, c, st->rest_req);
+  } else {
+    handle_firestore_http1(srv, c, st->rest_req);
+  }
   if (c->active) c->h2_active_rest_stream = NULL;
 }
 

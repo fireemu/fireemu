@@ -166,6 +166,15 @@ static bool lp_dispose_closed(rtdb_server_t *server) {
   return false;
 }
 
+static void lp_close_namespace(rtdb_server_t *server, femu_slice_t ns) {
+  for (lp_session_t *lp = server->polls; lp; lp = lp->next) {
+    if (femu_slice_eq(femu_rtdb_ws_namespace(lp->ws), ns)) {
+      lp_release(lp, lp_nothing);
+      lp->closed = true;
+    }
+  }
+}
+
 static void lp_destroy(rtdb_server_t *server) {
   for (lp_session_t *lp = server->polls; lp; lp = lp->next) lp->closed = true;
   rtdb_drain_closed(server);

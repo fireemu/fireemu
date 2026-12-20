@@ -77,6 +77,7 @@ typedef struct {
 femu_rtdb_db_t *femu_rtdb_server_db(void *ctx) { return ctx != NULL ? ((rtdb_server_t *)ctx)->db : NULL; }
 
 static void rtdb_drain_closed(rtdb_server_t *server);
+static void lp_close_namespace(rtdb_server_t *server, femu_slice_t ns);
 
 void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project) {
   rtdb_server_t *server = (rtdb_server_t *)ctx;
@@ -102,6 +103,7 @@ void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project) {
       (void)femu_product_close(server->srv, s->conn);
     }
   }
+  lp_close_namespace(server, ns);
   rtdb_drain_closed(server);
   femu_rtdb_db_remove_namespace(server->db, ns);
 }

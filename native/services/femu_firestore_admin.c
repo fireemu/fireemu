@@ -3534,7 +3534,9 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
   for (size_t i = 0U; i < nseg; i++) {
     if (!femu_svc_percent_decode_ex(raw_seg[i], false, arena, &seg[i]) ||
         femu_wire_has_strict_ctl(seg[i].ptr, seg[i].len) ||
-        memchr(seg[i].ptr, '/', seg[i].len) != NULL) {
+        memchr(seg[i].ptr, '/', seg[i].len) != NULL ||
+        (i < 2U && (memchr(seg[i].ptr, '"', seg[i].len) != NULL ||
+                    memchr(seg[i].ptr, '\\', seg[i].len) != NULL))) {
       return fsa_error(&c.r, "INVALID_ARGUMENT", "database resource must be projects/{project}/databases/{database}");
     }
   }
