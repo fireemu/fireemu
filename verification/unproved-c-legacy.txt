@@ -3850,7 +3850,6 @@ native/ui/femu_ui.c	build_config
 native/ui/femu_ui.c	bundled
 native/ui/femu_ui.c	conn_eq
 native/ui/femu_ui.c	connect_failure
-native/ui/femu_ui.c	console_limit
 native/ui/femu_ui.c	control_no_store
 native/ui/femu_ui.c	db_compare
 native/ui/femu_ui.c	db_continue
@@ -3861,7 +3860,6 @@ native/ui/femu_ui.c	db_owned
 native/ui/femu_ui.c	db_prepare
 native/ui/femu_ui.c	db_session
 native/ui/femu_ui.c	decode_part
-native/ui/femu_ui.c	default_bucket_setting
 native/ui/femu_ui.c	draw_nonce
 native/ui/femu_ui.c	ends_with
 native/ui/femu_ui.c	femu_ui_bound_port
@@ -3898,8 +3896,6 @@ native/ui/femu_ui.c	ieq
 native/ui/femu_ui.c	is_function_action
 native/ui/femu_ui.c	json_body
 native/ui/femu_ui.c	method_is
-native/ui/femu_ui.c	missing_indexes_mode
-native/ui/femu_ui.c	mode_name
 native/ui/femu_ui.c	parse_answer
 native/ui/femu_ui.c	parse_sessions
 native/ui/femu_ui.c	product_port
@@ -3909,7 +3905,6 @@ native/ui/femu_ui.c	put_app_summary
 native/ui/femu_ui.c	put_sessions
 native/ui/femu_ui.c	query_param
 native/ui/femu_ui.c	query_param_raw
-native/ui/femu_ui.c	reason_of
 native/ui/femu_ui.c	refuse_dot_segment
 native/ui/femu_ui.c	relayed_header
 native/ui/femu_ui.c	reply_error
