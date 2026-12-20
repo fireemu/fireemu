@@ -2373,7 +2373,7 @@ static int cmp_map_entry_key_stable(const void *a, const void *b) {
   const femu_map_entry_t *eb = (const femu_map_entry_t *)b;
   int ord = (int)femu_tail_cmp_key_sign(femu_svc_key_order(ea->key.ptr, ea->key.len, eb->key.ptr, eb->key.len));
   if (ord != 0) return ord;
-  return ea->value < eb->value ? -1 : 1;
+  return ea->value == eb->value ? 0 : (ea->value < eb->value ? -1 : 1);
 }
 
 static bool map_set_child(femu_value_t *map, const femu_slice_t *segs, size_t seg_cnt,
@@ -2949,6 +2949,7 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
   }
 
   size_t actual_cnt = 0U;
+  bool strictly_sorted = true;
   pos = 0U;
   while (pos < lim) {
     uint32_t fno = 0U, next = 0U;
@@ -3007,8 +3008,13 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
         return false;
       }
 
-      /* Collect entries in O(1); stable sort + 1-pass last-wins dedup runs below in O(N log N). */
+      /* Collect entries in O(1); track key-only strict ascending order so pre-sorted stored docs skip qsort/dedup. */
       if (actual_cnt >= entry_cnt) return false;
+      if (strictly_sorted && actual_cnt > 0U &&
+          femu_tail_cmp_key_sign(femu_svc_key_order(ents[actual_cnt - 1U].key.ptr, ents[actual_cnt - 1U].key.len,
+                                                    kslice.ptr, kslice.len)) >= 0) {
+        strictly_sorted = false;
+      }
       vs[actual_cnt] = decoded_v;
       ents[actual_cnt].key = kslice;
       ents[actual_cnt].value = &vs[actual_cnt];
@@ -3020,7 +3026,7 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
     }
   }
 
-  if (actual_cnt > 1U) {
+  if (actual_cnt > 1U && !strictly_sorted) {
     qsort(ents, actual_cnt, sizeof(femu_map_entry_t), cmp_map_entry_key_stable);
     size_t write = 0U;
     for (size_t i = 0U; i < actual_cnt; i++) {

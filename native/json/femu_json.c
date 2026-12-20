@@ -1346,6 +1346,35 @@ static bool jw_write_escaped_str(json_writer_t *w, femu_slice_t s) {
 }
 
 static femu_json_err_t jw_write_str(json_writer_t *w, femu_slice_t s) {
+  size_t i = 0U;
+  bool plain_ascii = true;
+  while (s.len - i >= 16U) {
+    if (femu_simd_any_json_ascii_special16(s.ptr + i)) {
+      plain_ascii = false;
+      break;
+    }
+    i += 16U;
+  }
+  if (plain_ascii) {
+    while (i < s.len) {
+      uint8_t b = s.ptr[i];
+      if (b < 0x20U || b == 0x22U || b == 0x5CU || b >= 0x80U) {
+        plain_ascii = false;
+        break;
+      }
+      i++;
+    }
+  }
+  if (plain_ascii) {
+    if (s.len > SIZE_MAX - 2U || !jw_reserve(w, s.len + 2U)) return FEMU_JSON_ERR_OOM;
+    w->buf[w->len++] = '"';
+    if (s.len > 0U) {
+      memcpy(w->buf + w->len, s.ptr, s.len);
+      w->len += s.len;
+    }
+    w->buf[w->len++] = '"';
+    return FEMU_JSON_OK;
+  }
   if (!femu_utf8_validate(s.ptr, s.len)) return FEMU_JSON_ERR_INVALID_UTF8;
   return jw_write_escaped_str(w, s) ? FEMU_JSON_OK : FEMU_JSON_ERR_OOM;
 }
@@ -1371,8 +1400,11 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
       int64_t n = v->u.int64_val;
       return jw_put_integer(w, n < 0 ? 0U - (uint64_t)n : (uint64_t)n, n < 0);
     }
-    case FEMU_JSON_UINT64:
-      return jw_put_integer(w, v->u.uint64_val, false);
+    case FEMU_JSON_UINT64: {
+      uint8_t text[21];
+      size_t n = json_integer_text(v->u.uint64_val, false, text);
+      return jw_put_bytes(w, text, n) ? FEMU_JSON_OK : FEMU_JSON_ERR_OOM;
+    }
     case FEMU_JSON_DOUBLE: {
       if (!isfinite(v->u.double_val)) {
       if (w->attributes) return jw_put_bytes(w, "null", 4U) ? FEMU_JSON_OK : FEMU_JSON_ERR_OOM;
@@ -1402,9 +1434,9 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
       if (!jw_put_byte(w, '{')) return FEMU_JSON_ERR_OOM;
       for (size_t i = 0U; i < v->u.object_val.count; i++) {
         if (i > 0U && !jw_put_byte(w, ',')) return FEMU_JSON_ERR_OOM;
-        femu_slice_t k = v->u.object_val.members[i].key;
-        if (!femu_utf8_validate(k.ptr, k.len)) return FEMU_JSON_ERR_INVALID_UTF8;
-        if (!jw_write_escaped_str(w, k) || !jw_put_byte(w, ':')) return FEMU_JSON_ERR_OOM;
+        femu_json_err_t kerr = jw_write_str(w, v->u.object_val.members[i].key);
+        if (kerr != FEMU_JSON_OK) return kerr;
+        if (!jw_put_byte(w, ':')) return FEMU_JSON_ERR_OOM;
         femu_json_err_t err = jw_write_val_rec(w, v->u.object_val.members[i].value, depth + 1U);
         if (err != FEMU_JSON_OK) return err;
       }

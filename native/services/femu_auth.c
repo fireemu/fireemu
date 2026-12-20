@@ -3808,7 +3808,7 @@ static bool auth_email_owners(const femu_cow_btree_t *tree, femu_arena_t *arena,
     if (!auth_email_held_by(tree, arena, email, active, &held, &rec)) return false;
     if (held) owners[n++] = (auth_email_owner_t){active, femu_slice_from_bytes(NULL, 0U), rec.password_hash.len > 0U};
   }
-  qsort(owners, n, sizeof(auth_email_owner_t), auth_email_owner_cmp);
+  if (n > 1U) qsort(owners, n, sizeof(auth_email_owner_t), auth_email_owner_cmp);
   *out = owners;
   *out_count = n;
   return true;
@@ -3861,6 +3861,25 @@ static bool auth_email_password_owner(const femu_cow_btree_t *tree, femu_arena_t
   *out_found = true;
   *out_uid = femu_svc_arena_dup(arena, active);
   if (out_uid->ptr == NULL) return false;
+  /* Fast path: when at most one owner record exists and it matches `active`, `active` is the sole owner
+   * regardless of password presence, avoiding duplicate `load_user_by_uid` JSON decoding and `qsort`. */
+  femu_slice_t lo = auth_email_owner_key(arena, email, femu_slice_from_bytes(NULL, 0U));
+  if (lo.ptr == NULL) return false;
+  uint8_t *hi_buf = (uint8_t *)femu_arena_alloc(arena, lo.len);
+  if (hi_buf == NULL) return false;
+  memcpy(hi_buf, lo.ptr, lo.len);
+  hi_buf[lo.len - 1U] = 1U;
+  auth_email_scan_t s;
+  memset(&s, 0, sizeof(s));
+  s.arena = arena;
+  s.prefix_len = lo.len;
+  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, lo};
+  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes(hi_buf, lo.len)};
+  (void)femu_btree_range_scan(tree, from, to, false, 0U, 0U, auth_email_scan_cb, &s);
+  if (s.oom) return false;
+  if (s.count == 0U || (s.count == 1U && femu_slice_eq(s.uids[0], *out_uid))) {
+    return true;
+  }
   auth_email_owner_t *owners = NULL;
   size_t count = 0U;
   if (!auth_email_owners(tree, arena, email, &owners, &count)) return false;
