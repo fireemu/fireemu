@@ -893,6 +893,10 @@ verify_kernel "femu_authcfg_bearer_rules" "native/services/femu_authcfg_bearer_r
 verify_kernel "femu_authcfg_policy" "native/services/femu_authcfg_policy.h" cfg_policy_default
 verify_kernel "femu_authcfg_store_keys" "native/services/femu_authcfg_store_keys.h" auth_config_store_key_count auth_config_store_key_at
 verify_kernel "femu_authcfg_bearer_result" "native/services/femu_authcfg_bearer_result.h" bearer_refuse bearer_take_payload
+# Firestore pipeline source, shape, and gRPC argument checks.
+verify_kernel "femu_pipeline_source_decisions" "native/services/femu_pipeline_source_decisions.h" femu_src_path_start femu_src_segment femu_src_path_end femu_src_group_error femu_src_nested_problem femu_src_nested_supported femu_src_check_literal femu_src_duplicate femu_src_argument femu_src_path_action femu_src_early_arity femu_src_registry_arity femu_src_check_ids femu_src_read_refs femu_src_plan
+verify_kernel "femu_pipeline_shape_decisions" "native/services/femu_pipeline_shape_decisions.h" femu_shape_singleton femu_shape_map_fits femu_shape_text femu_shape_call_fields femu_shape_args femu_shape_search_args femu_shape_envelope femu_shape_candidate
+verify_kernel "femu_pipeline_grpc_decisions" "native/services/femu_pipeline_grpc_decisions.h" femu_pg_message femu_pg_subfield fs_pg_supported_value femu_pg_extended_value femu_pg_atom_kind femu_pg_integer_size femu_pg_stream_done femu_pg_frame_fits femu_pg_exact_array femu_pg_recorded_entry femu_pg_request_field femu_pg_commit_error femu_pg_empty_result femu_pg_text_size femu_pg_status
 # femu-registry-end
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
 for arg in "$@"; do

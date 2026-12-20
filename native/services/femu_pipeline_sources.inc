@@ -1,12 +1,10 @@
 #include <limits.h>
 
 #include "femu_fs_utf16.h"
+#include "femu_fs_ids.h"
+#include "femu_pipeline_source_decisions.h"
 
 /* Source diagnostics count UTF-16 units (femu_fs_utf16_units), while identifier limits count UTF-8 bytes. */
-
-static bool fs_source_reserved(femu_slice_t id) {
-  return id.len >= 4 && !memcmp(id.ptr, "__", 2) && !memcmp(id.ptr + id.len - 2, "__", 2);
-}
 
 static bool fs_source_invalid(fs_check_t *c, const char *text) {
   return text ? fs_check_refuse(c, femu_slice_from_cstr(text), (femu_slice_t){0}) : fs_check_error(c, FEMU_SVC_ERR_OOM);
@@ -16,26 +14,29 @@ static bool fs_source_path(fs_check_t *c, femu_slice_t path, bool collection) {
   const char *label = collection ? "Collection name" : "Document path name";
   const char *s = path.len ? (const char *)path.ptr : "";
   int n = (int)path.len;
-  if (!collection && path.len && s[n - 1] == '/')
+  uint32_t problem = femu_src_path_start((const uint8_t *)s, path.len, collection);
+  if (problem == 1U)
     return fs_source_invalid(c, fs_fmt(c->arena, "Document path name \"%.*s\" %s", n, s,
         n == 1 ? "is invalid: Omit trailing \"/\"." : "has invalid trailing \"/\"."));
-  if (!n || *s != '/')
+  if (problem == 2U)
     return fs_source_invalid(c, fs_fmt(c->arena, "%s \"%.*s\" lacks \"/\" at index 0.", label, n, s));
   size_t start = 1, units = 1, segments = 0;
   bool empty = false;
   const char *large = NULL;
-  for (size_t i = 1; i <= path.len; ++i) {
-    if (i < path.len && s[i] != '/') continue;
+  while (start <= path.len) {
+    size_t i = femu_svc_find(path.ptr, start, path.len, '/');
     femu_slice_t id = femu_slice_from_bytes(path.ptr + start, i - start);
-    bool kind = segments++ % 2 == 0;
+    bool kind = femu_fs_document_segment_is_collection(segments++);
     const char *what = kind ? "collection" : "resource";
     if (!id.len && i < path.len) empty = true;
-    if (collection && empty)
+    problem = femu_src_segment(collection, empty, collection && femu_fs_dot_name(id.ptr, id.len),
+                               collection && femu_fs_reserved_name(id.ptr, id.len), id.len);
+    if (problem == 1U)
       return fs_source_invalid(c, fs_fmt(c->arena, "Collection name \"%.*s\" lacks a %s id at index %zu.", n, s, what, units));
-    if (collection && (fs_stage_is(id, ".") || fs_stage_is(id, "..")))
+    if (problem == 2U)
       return fs_source_invalid(c, fs_fmt(c->arena, "Collection name \"%.*s\" contains a %s id \"%.*s\" at index %zu.",
                                          n, s, what, (int)id.len, s + start, units));
-    if (collection && id.len > 4 && fs_source_reserved(id))
+    if (problem == 3U)
       return fs_source_invalid(c, fs_fmt(c->arena, "%s id \"%.*s\" is invalid because it is reserved.",
                                          kind ? "Collection" : "Resource", (int)id.len, s + start));
     if (!large && id.len > 1500) large = kind ? "The kind / collection group can be at most 1,500 bytes." :
@@ -43,45 +44,48 @@ static bool fs_source_path(fs_check_t *c, femu_slice_t path, bool collection) {
     units += (size_t)femu_fs_utf16_units(id.ptr, id.len) + 1;
     start = i + 1;
   }
-  if (s[n - 1] == '/')
+  problem = femu_src_path_end(collection, s[n - 1] == '/', empty, segments, large != NULL);
+  if (problem == 1U)
     return fs_source_invalid(c, fs_fmt(c->arena, "Collection name \"%.*s\" has invalid trailing \"/\".", n, s));
-  if (empty || (segments % 2 != 0) != collection)
+  if (problem == 2U)
     return fs_source_invalid(c, fs_fmt(c->arena, "%s \"%.*s\" lacks \"/\" at index %zu.", label, n, s, units - 1));
-  if (collection && segments / 2 > 100) return fs_source_invalid(c, "A key path cannot have more than 100 elements.");
-  return collection && large && fs_source_invalid(c, large);
+  if (problem == 3U) return fs_source_invalid(c, "A key path cannot have more than 100 elements.");
+  return problem == 4U && fs_source_invalid(c, large);
 }
 
 /* "____" passes the path check, as in the reference, and is refused when the id is read: the last one first. */
 static bool fs_source_ids(fs_check_t *c, femu_slice_t path) {
-  static const femu_slice_t kDunder = {(const uint8_t *)"____", 4};
-  size_t last = femu_pipeline_last_segment(path.ptr, path.len);
-  if (femu_slice_eq(femu_slice_from_bytes(path.ptr + last, path.len - last), kDunder))
+  size_t last = femu_svc_after_last(path.ptr, 0U, path.len, '/');
+  if (path.len - last == 4U && femu_fs_reserved_name(path.ptr + last, 4U))
     return fs_source_invalid(c, "identifier matches reserved pattern __.*__");
-  for (size_t start = 1, at = 1, segment = 0; at < last; ++at) {
-    if (path.ptr[at] != '/') continue;
-    if (femu_slice_eq(femu_slice_from_bytes(path.ptr + start, at - start), kDunder))
+  for (size_t start = 1, segment = 0; start < last; ++segment) {
+    size_t at = femu_svc_find(path.ptr, start, last, '/');
+    if (at - start == 4U && femu_fs_reserved_name(path.ptr + start, 4U))
       return fs_source_invalid(c, fs_fmt(c->arena, "segment %zu: identifier matches reserved pattern __.*__", segment));
-    ++segment;
     start = at + 1;
   }
   return false;
 }
 
 static bool fs_source_group_id(fs_check_t *c, femu_slice_t id) {
-  if (!id.len) return fs_source_invalid(c, "The kind / collection group cannot be empty.");
-  if (memchr(id.ptr, '/', id.len) || fs_source_reserved(id))
+  uint32_t problem = femu_src_group_error(id.len, id.len && femu_fs_slash_at(id.ptr, id.len) < id.len,
+                                           id.len && femu_fs_reserved_name(id.ptr, id.len));
+  if (problem == 1U) return fs_source_invalid(c, "The kind / collection group cannot be empty.");
+  if (problem)
     return fs_source_invalid(c, fs_fmt(c->arena, "Collection id \"%.*s\" is invalid because it %s.", (int)id.len,
-        (const char *)id.ptr, memchr(id.ptr, '/', id.len) ? "contains \"/\"" : "is reserved"));
+        (const char *)id.ptr, problem == 2U ? "contains \"/\"" : "is reserved"));
   return false;
 }
 
 static bool fs_source_nested_reference(fs_check_t *c, femu_slice_t path) {
   const char *s = path.len ? (const char *)path.ptr : "";
-  if (*s == '/')
+  uint32_t problem = femu_src_nested_problem(*s == '/', path.len >= 8 && !memcmp(s, "projects", 8),
+                                              path.len > 8 && s[8] == '/');
+  if (problem == 1U)
     return fs_source_invalid(c, fs_fmt(c->arena, "Document parent \"%.*s\" not recognized.", (int)path.len, s));
-  if (path.len < 8 || memcmp(s, "projects", 8))
+  if (problem == 2U)
     return fs_source_invalid(c, fs_fmt(c->arena, "Document parent name \"%.*s\" lacks \"projects\" at index 0.", (int)path.len, s));
-  if (path.len == 8 || s[8] != '/')
+  if (problem == 3U)
     return fs_source_invalid(c, fs_fmt(c->arena, "Document parent name \"%.*s\" lacks \"/\" at index 8.", (int)path.len, s));
   static const char kDocuments[] = "/documents";
   femu_slice_t project, database;
@@ -91,13 +95,13 @@ static bool fs_source_nested_reference(fs_check_t *c, femu_slice_t path) {
   inside = inside && path.len >= len && !memcmp(s + at, kDocuments, sizeof(kDocuments) - 1) &&
            (path.len == len || s[len] == '/');
   size_t start = len + 1, count = 0;
-  for (size_t i = start; inside && i <= path.len; ++i) {
-    if (i != path.len && s[i] != '/') continue;
-    if (fs_source_reserved(femu_slice_from_bytes(path.ptr + start, i - start))) inside = false;
+  while (inside && start <= path.len) {
+    size_t i = femu_svc_find(path.ptr, start, path.len, '/');
+    if (femu_fs_reserved_name(path.ptr + start, i - start)) inside = false;
     ++count;
     start = i + 1;
   }
-  return (!inside || count / 2 > 100) && fs_check_unsupported(c,
+  return !femu_src_nested_supported(inside, count) && fs_check_unsupported(c,
       "a reference that names no document of the request's database, longer than 100 key path elements or with a reserved-looking id is not observed locally");
 }
 
@@ -112,7 +116,7 @@ static bool fs_source_literals(fs_check_t *c, const femu_json_val_t *items, size
     if (path.len > INT_MAX) return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
     for (size_t j = 0; j < path.len; ++j)
       if (fs_field_control_at(path, j)) return fs_source_invalid(c, "Invalid control character in pipeline input.");
-    if (nested && c->strict && ref && !(collection && !i) && fs_source_nested_reference(c, path)) return true;
+    if (femu_src_check_literal(nested, c->strict, ref, collection, i) && fs_source_nested_reference(c, path)) return true;
   }
   return false;
 }
@@ -125,7 +129,7 @@ typedef struct {
 static int fs_source_path_cmp(const void *a, const void *b) {
   const fs_source_path_t *x = a, *y = b;
   int order = femu_slice_cmp(x->path, y->path);
-  return order ? order : (x->at > y->at) - (x->at < y->at);
+  return order ? order : femu_pipeline_stable_order(0, false, x->at, y->at);
 }
 
 /* The first argument that repeats an earlier one, or `n`. All are references. */
@@ -136,17 +140,18 @@ static bool fs_source_repeated(femu_arena_t *arena, const femu_json_val_t *items
   qsort(paths, n, sizeof(*paths), fs_source_path_cmp);
   *out = n;
   for (size_t i = 1; i < n; ++i)
-    if (femu_slice_eq(paths[i].path, paths[i - 1].path) && paths[i].at < *out) *out = paths[i].at;
+    *out = femu_src_duplicate(femu_slice_eq(paths[i].path, paths[i - 1].path), paths[i].at, *out);
   return true;
 }
 
 /* The types of the arguments. */
 static bool fs_source_types(fs_check_t *c, const femu_json_val_t *items, size_t n, bool group, bool collection) {
   for (size_t i = 0; i < n; ++i) {
-    bool id = group && i == 1;
+    uint32_t role = femu_src_argument(group, collection, i);
+    bool id = role == 2U;
     const femu_json_val_t *v = fs_value_payload(items + i, id ? "stringValue" : "referenceValue");
     if (!v || v->kind != FEMU_JSON_STRING) {
-      const char *field = collection ? "collection_name" : id ? "collection_id" : group ? "ancestor" : fs_fmt(c->arena, "paths[%zu]", i);
+      const char *field = role == 1U ? "collection_name" : id ? "collection_id" : role == 3U ? "ancestor" : fs_fmt(c->arena, "paths[%zu]", i);
       if (!field) return fs_check_error(c, FEMU_SVC_ERR_OOM);
       return fs_source_invalid(c, fs_fmt(c->arena, "Expected %s to be %s_VALUE, but was %s_VALUE.", field,
           id ? "STRING" : "REFERENCE", fs_stage_kind(items + i, true)));
@@ -160,9 +165,11 @@ static bool fs_source_paths(fs_check_t *c, const femu_json_val_t *items, size_t 
   size_t repeated = n;
   if (!group && n > 1 && !fs_source_repeated(c->arena, items, n, &repeated)) return fs_check_error(c, FEMU_SVC_ERR_OOM);
   for (size_t i = 0; i < n; ++i) {
-    if (group && i == 1) return fs_source_group_id(c, fs_value_payload(items + i, "stringValue")->u.str_val);
-    femu_slice_t path = fs_value_payload(items + i, "referenceValue")->u.str_val;
-    if ((!group || path.len) && fs_source_path(c, path, collection)) return true;
+    uint32_t role = femu_src_argument(group, collection, i);
+    femu_slice_t path = fs_value_payload(items + i, role == 2U ? "stringValue" : "referenceValue")->u.str_val;
+    uint32_t action = femu_src_path_action(role, path.len);
+    if (action == 2U) return fs_source_group_id(c, path);
+    if (action == 1U && fs_source_path(c, path, collection)) return true;
     if (repeated == i)
       return fs_source_invalid(c, fs_fmt(c->arena, "Duplicate path '%.*s' specified in document stage.", (int)path.len, (const char *)path.ptr));
   }
@@ -171,8 +178,9 @@ static bool fs_source_paths(fs_check_t *c, const femu_json_val_t *items, size_t 
 
 static bool fs_source_registry(fs_check_t *c, const femu_json_val_t *stage, const femu_json_val_t *op,
                                bool collection, bool database, size_t n) {
-  if ((collection && n != 1) || (database && n)) {
-    if (database && !c->strict) return fs_check_unsupported(c, "pipeline stage \"database\" is unsupported locally");
+  uint32_t problem = femu_src_registry_arity(collection, database, c->strict, n);
+  if (problem) {
+    if (problem == 2U) return fs_check_unsupported(c, "pipeline stage \"database\" is unsupported locally");
     const char *msg = fs_fmt(c->arena, "stage \"%s\" takes %u argument(s), got %zu", database ? "database" : "collection",
                              database ? 0U : 1U, n);
     if (!msg) return fs_check_error(c, FEMU_SVC_ERR_OOM);
@@ -202,14 +210,15 @@ static bool fs_check_source(fs_check_t *c, const femu_json_val_t *stages, unsign
     return true;
   for (size_t i = 1; i < stages->u.array_val.count; ++i)
     if (fs_check_late_source(c, stage + i)) return true;
-  if (group && n != 2)
+  uint32_t arity = femu_src_early_arity(group, documents, n);
+  if (arity == 1U)
     return fs_source_invalid(c, fs_fmt(c->arena, "Stage 'collection_group(ancestor: Path, collection_id: String)' takes [2..2] argument(s), received %zu.", n));
-  if (documents && !n)
+  if (arity == 2U)
     return fs_source_invalid(c, "Stage 'documents(paths: Path*)' takes [1..+∞) argument(s), received 0.");
   if ((documents || group) && fs_source_types(c, items, n, group, false)) return true;
   char message[128];
   for (size_t i = 1; i < stages->u.array_val.count; ++i) {
-    if (collection && n == 1 && !depth && fs_limit_type_recorded(stage + i, c->root, c->grpc, message) &&
+    if (femu_src_check_ids(collection, n, depth != 0) && fs_limit_type_recorded(stage + i, c->root, c->grpc, message) &&
         fs_source_ids(c, fs_value_payload(items, "referenceValue")->u.str_val)) return true;
     if (fs_check_signature(c, stage + i, depth ? 0 : stages->u.array_val.count)) return true;
   }
@@ -226,12 +235,13 @@ static bool fs_check_source_input(fs_check_t *c, const femu_json_val_t *stage) {
   size_t n = args ? args->u.array_val.count : 0;
   const femu_json_val_t *items = args ? args->u.array_val.items : NULL;
   if (collection && fs_source_ids(c, fs_value_payload(items, "referenceValue")->u.str_val)) return true;
-  if ((documents || group) && fs_source_paths(c, items, n, group, false)) return true;
-  if (documents && c->strict) {
+  uint32_t refs = femu_src_read_refs(documents, group, c->strict);
+  if (refs && fs_source_paths(c, items, n, group, false)) return true;
+  if (refs == 2U) {
     for (size_t i = 0; i < n; ++i) {
       femu_slice_t path = fs_value_payload(items + i, "referenceValue")->u.str_val;
-      size_t last = femu_pipeline_last_segment(path.ptr, path.len);
-      if (memchr(path.ptr + 1, '/', last - 2))
+      size_t last = femu_svc_after_last(path.ptr, 0U, path.len, '/');
+      if (last > 2U && femu_svc_find(path.ptr, 1U, last - 1U, '/') < last - 1U)
         return fs_check_unsupported(c, "a documents reference of this form is not observed locally");
     }
   }
@@ -244,20 +254,23 @@ static bool fs_source_plan(fs_check_t *c, const femu_json_val_t *stages, unsigne
   bool unions = fs_has_union(stages);
   /* The walk of the stages has refused a search in any other place. */
   bool search = stages->u.array_val.count > 1 && fs_stage_is(fs_jget(stage + 1, "name")->u.str_val, "search");
-  if (fs_stage_is(name, "database") && (search || unions))
+  bool group = fs_stage_is(name, "collection_group");
+  uint32_t problem = femu_src_plan(fs_stage_is(name, "database"), fs_stage_is(name, "documents"), group,
+                                   depth != 0, search, unions, c->selector);
+  if (problem == 1U)
     return fs_check_unsupported(c, "database input with search or union is unsupported locally");
-  if (depth && (fs_stage_is(name, "documents") || search))
+  if (problem == 2U)
     return fs_check_unsupported(c, "union child input is not a supported collection");
-  if (depth && fs_stage_is(name, "collection_group"))
+  if (problem == 3U)
     return fs_check_unsupported(c, "union collection group input is unobserved");
-  if (!depth && c->selector && (fs_stage_is(name, "database") || unions || search))
+  if (problem == 4U)
     return fs_check_unsupported(c, "pipeline consistency is unsupported for this input");
-  if (unions && (fs_stage_is(name, "documents") || search))
+  if (problem == 5U)
     return fs_check_unsupported(c, "union parent input is not a supported collection");
-  if (fs_stage_is(name, "collection_group")) {
+  if (group) {
     femu_slice_t id = fs_value_payload(fs_jget(stage, "args")->u.array_val.items + 1, "stringValue")->u.str_val;
     if (id.len > 1500) return fs_source_invalid(c, "The query kind is longer than 1500 bytes.");
-    if (fs_stage_is(id, ".") || fs_stage_is(id, ".."))
+    if (femu_fs_dot_name(id.ptr, id.len))
       return fs_source_invalid(c, fs_fmt(c->arena, "Collection id \"%.*s\" is invalid because it is reserved.", (int)id.len, (const char *)id.ptr));
   }
   return false;

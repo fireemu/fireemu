@@ -44,7 +44,7 @@ void proof_pipeline_sort_name(bool descending, size_t i, size_t j, uint8_t a, ui
 /* Called once per constant direction, so the JSON writer's loops run over known text. */
 static void check_direction(bool sort, unsigned depth, uint8_t wire, const char *direction, const char *expected) {
   grpc_pb_field_t field = {.number = 17U, .wire_type = wire, .bytes = femu_slice_from_cstr(direction)};
-  bool accepted = fs_pg_supported_value(&field, depth, sort);
+  bool accepted = fs_pg_supported_value(field.number, field.wire_type, depth, sort);
   assert(accepted == (wire == 2U && depth == 1U && sort));
   if (!accepted) return;
   femu_arena_t arena;
