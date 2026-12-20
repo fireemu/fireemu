@@ -1,4 +1,5 @@
 #include "femu_decimal_scan.h"
+#include "femu_simd_scan.h"
 #include "femu_wire.h"
 #include "femu_wire_emit.h"
 
@@ -40,6 +41,14 @@ bool femu_wire_has_strict_ctl(_array const uint8_t *buf, size_t len)
   _ensures(!return == _forall(size_t k, k < len ==> (buf[k] >= 32 && buf[k] != 127)))
 {
   size_t i = 0U;
+#ifndef C2PULSE
+  while (len - i >= 16U) {
+    if (femu_simd_any_strict_ctl16(buf + i)) {
+      return true;
+    }
+    i += 16U;
+  }
+#endif
   while (i < len)
     _invariant(i <= len && buf._length == len)
     _invariant(_forall(size_t k, k < i ==> (buf[k] >= 32 && buf[k] != 127)))
@@ -59,6 +68,14 @@ bool femu_wire_has_header_ctl(_array const uint8_t *buf, size_t len)
   _ensures(!return == _forall(size_t k, k < len ==> ((buf[k] >= 32 || buf[k] == 9) && buf[k] != 127)))
 {
   size_t i = 0U;
+#ifndef C2PULSE
+  while (len - i >= 16U) {
+    if (femu_simd_any_header_ctl16(buf + i)) {
+      return true;
+    }
+    i += 16U;
+  }
+#endif
   while (i < len)
     _invariant(i <= len && buf._length == len)
     _invariant(_forall(size_t k, k < i ==> ((buf[k] >= 32 || buf[k] == 9) && buf[k] != 127)))

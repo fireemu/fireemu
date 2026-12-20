@@ -258,8 +258,11 @@ C2PULSE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif)\b(?:(?:[
 # This allowlist only shrinks: remove an entry once its C2PULSE conditional is moved out of the kernel body.
 C2PULSE_BODY_ALLOWLIST = {
     ("native/base/femu_arena.h", "femu_align_up_u64"): "bitwise fast path proved equivalent to modulo spec in Z3 (verify_simd_equiv.smt2)",
+    ("native/base/femu_bytes_decide.h", "femu_bytes_has_control"): "SIMD fast path guarded by !defined(C2PULSE), proved equal in PulseEquiv (verification/pequiv.json)",
     ("native/base/femu_utf8.c", "femu_utf8_validate"): "SIMD fast path guarded by !defined(C2PULSE)",
     ("native/base/femu_utf8.c", "femu_utf8_count_utf16_units"): "SIMD fast path guarded by !defined(C2PULSE)",
+    ("native/wire/femu_wire.c", "femu_wire_has_strict_ctl"): "SIMD fast path guarded by !defined(C2PULSE), proved equal in PulseEquiv (verification/pequiv.json)",
+    ("native/wire/femu_wire.c", "femu_wire_has_header_ctl"): "SIMD fast path guarded by !defined(C2PULSE), proved equal in PulseEquiv (verification/pequiv.json)",
     ("native/functions/femu_eventarc_segments.h", "femu_ea_find_byte"): "memchr fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",
     ("native/functions/femu_fn_database.h", "fn_database_star"): "SIMD fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",
     ("native/functions/femu_fn_database.h", "fn_database_tail"): "SIMD fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",

@@ -12,6 +12,8 @@
 #define FEMU_SCAN_NON_ASCII(b) ((b) >= 128)
 #define FEMU_SCAN_ZERO_OR_SLASH(b) ((b) == 0 || (b) == 47)
 #define FEMU_SCAN_JSON_SPECIAL(b) ((b) < 32 || (b) == 34 || (b) == 92)
+#define FEMU_SCAN_STRICT_CTL(b) ((b) < 32 || (b) == 127)
+#define FEMU_SCAN_HEADER_CTL(b) (((b) < 32 && (b) != 9) || (b) == 127)
 
 static inline uint32_t femu_scalar_first_non_ascii16(_array const uint8_t *p)
   _requires(p._length >= 16)
@@ -79,6 +81,38 @@ static inline uint32_t femu_scalar_first_json_special16(_array const uint8_t *p)
     i = i + 1U;
   }
   return 16U;
+}
+
+static inline uint32_t femu_scalar_any_strict_ctl16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures((return == 0 || return == 1) && ((return != 0) == _exists(uint32_t j, j < 16 && FEMU_SCAN_STRICT_CTL(p[j]))))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(!_exists(uint32_t j, j < i && FEMU_SCAN_STRICT_CTL(p[j])))
+    _decreases(16 - i)
+  {
+    if (FEMU_SCAN_STRICT_CTL(p[i])) return 1U;
+    i = i + 1U;
+  }
+  return 0U;
+}
+
+static inline uint32_t femu_scalar_any_header_ctl16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures((return == 0 || return == 1) && ((return != 0) == _exists(uint32_t j, j < 16 && FEMU_SCAN_HEADER_CTL(p[j]))))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(!_exists(uint32_t j, j < i && FEMU_SCAN_HEADER_CTL(p[j])))
+    _decreases(16 - i)
+  {
+    if (FEMU_SCAN_HEADER_CTL(p[i])) return 1U;
+    i = i + 1U;
+  }
+  return 0U;
 }
 
 #ifndef C2PULSE
@@ -244,6 +278,47 @@ static inline uint32_t femu_simd_any_json_special16(const uint8_t *p) {
   return _mm_movemask_epi8(_mm_or_si128(ctrl, _mm_or_si128(quot, bsls))) != 0 ? 1U : 0U;
 #else
   return femu_simd_first_json_special16(p) != 16U ? 1U : 0U;
+#endif
+}
+
+/* Whether any byte in `p[0..15]` is a strict control character (`< 0x20` or `0x7F`).
+ * NEON form found and proved by pulse-superopt v2.2.2; NEON, SSE2, and scalar are proved equal in `verification/pequiv.json`. */
+static inline uint32_t femu_simd_any_strict_ctl16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t hits = vorrq_u8(vcltq_u8(v, vdupq_n_u8(32U)), vceqq_u8(v, vdupq_n_u8(127U)));
+  return vmaxvq_u32(vreinterpretq_u32_u8(hits)) != 0U ? 1U : 0U;
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0)), _mm_setzero_si128());
+  __m128i del = _mm_cmpeq_epi8(v, _mm_set1_epi8(127));
+  return _mm_movemask_epi8(_mm_or_si128(ctrl, del)) != 0 ? 1U : 0U;
+#else
+  return femu_scalar_any_strict_ctl16(p);
+#endif
+}
+
+/* Whether any byte in `p[0..15]` is an HTTP header control character (`(< 0x20 && != '\t')` or `0x7F`).
+ * NEON two-nibble LUT form found and proved by pulse-superopt v2.2.2; NEON, SSE2, and scalar are proved equal in `verification/pequiv.json`. */
+static inline uint32_t femu_simd_any_header_ctl16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  static const uint8_t lo_lut[16] = {3U, 3U, 3U, 3U, 3U, 3U, 3U, 3U, 3U, 2U, 3U, 3U, 3U, 3U, 3U, 7U};
+  static const uint8_t hi_lut[16] = {1U, 2U, 0U, 0U, 0U, 0U, 0U, 4U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+  uint8x16_t mlo = vqtbl1q_u8(vld1q_u8(lo_lut), vandq_u8(v, vdupq_n_u8(0x0FU)));
+  uint8x16_t mhi = vqtbl1q_u8(vld1q_u8(hi_lut), vshrq_n_u8(v, 4));
+  uint8x16_t hits = vtstq_u8(mlo, mhi);
+  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+  return mask != 0ULL ? 1U : 0U;
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0)), _mm_setzero_si128());
+  __m128i tab = _mm_cmpeq_epi8(v, _mm_set1_epi8(9));
+  __m128i del = _mm_cmpeq_epi8(v, _mm_set1_epi8(127));
+  return _mm_movemask_epi8(_mm_or_si128(_mm_andnot_si128(tab, ctrl), del)) != 0 ? 1U : 0U;
+#else
+  return femu_scalar_any_header_ctl16(p);
 #endif
 }
 

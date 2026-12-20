@@ -7,6 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "pal.h"
+#ifndef C2PULSE
+#include "femu_simd_scan.h"
+#endif
 
 /* Whether `s` is exactly the `n` bytes of `t`. */
 static inline bool femu_bytes_eq(_array const uint8_t *s, size_t len, _array const uint8_t *t, size_t n)
@@ -105,6 +108,12 @@ static inline bool femu_bytes_has_control(_array const uint8_t *s, size_t len)
   _ensures(return == _exists(size_t j, j < len && (s[j] < 32 || s[j] == 127)))
 {
   size_t j = 0U;
+#ifndef C2PULSE
+  while (len - j >= 16U) {
+    if (femu_simd_any_strict_ctl16(s + j)) return true;
+    j += 16U;
+  }
+#endif
   while (j < len)
     _invariant(s._length == len && j <= len)
     _invariant(!_exists(size_t k, k < j && (s[k] < 32 || s[k] == 127)))
