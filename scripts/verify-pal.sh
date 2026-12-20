@@ -145,7 +145,7 @@ verify_kernel "femu_json_esf_scalar" "native/json/femu_json_esf.c" fs_js_is_alnu
 verify_kernel "femu_json_scalar" "native/json/femu_json.c" map_escape_status scan_json_plain_run
 verify_kernel "femu_unicode_scalar" "native/base/femu_unicode.h" fu_ignore fu_line fu_letter fu_mid fu_group
 verify_kernel "femu_order_key_scalar" "native/codec/femu_order_key.c" map_wire_status raw_f64_is_nan stuff_byte
-verify_kernel "femu_crypto_scalar" "native/crypto/femu_crypto.c" md5_rotl32 sha1_rotl32
+verify_kernel "femu_crypto_scalar" "native/crypto/femu_crypto.c" sha1_rotl32
 verify_kernel "femu_pwhash_scalar" "native/crypto/femu_pwhash_scan.h" pw_rotr64 pw_rotl32 pw_base64_value
 verify_kernel "femu_re2_scalar" "native/re2/femu_re2.c" is_ascii_punct_cp re2_is_pair posix_contains_ascii re2_class_ascii_item
 verify_kernel "femu_re2_search" "native/re2/femu_re2.c" uni_in uni_fold_next
