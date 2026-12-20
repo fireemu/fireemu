@@ -1241,7 +1241,7 @@ static uint16_t mst_call(sp_world_t *w, femu_slice_t project, const char *method
   w->ct = NULL;
   w->xhc = 0U;
   CHECK(femu_storage_serve_http1(w->svc, &req, project, femu_i128_from_sec_nanos(1700002000LL, 0U), w->arena, &w->status,
-                                 &rsn, &w->ct, w->xh, 16U, &w->xhc, &w->body));
+                                 &rsn, &w->ct, w->xh, 16U, &w->xhc, &w->body, true));
   return w->status;
 }
 
@@ -2756,7 +2756,7 @@ static void mst_serve(sp_world_t *w, femu_http1_req_t *req, size_t cap, mst_serv
   r->count = 0U;
   r->status = 0U;
   CHECK(femu_storage_serve_http1(w->svc, req, femu_slice_from_cstr(w->project), femu_i128_from_sec_nanos(1700002000LL, 0U),
-                                 w->arena, &r->status, &reason, &ct, r->out, cap, &r->count, &r->body));
+                                 w->arena, &r->status, &reason, &ct, r->out, cap, &r->count, &r->body, true));
 }
 
 static bool mst_slice_has(femu_slice_t s, const char *needle) {

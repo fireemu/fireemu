@@ -121,7 +121,7 @@ static uint16_t a4_send(a4_env_t *a, const char *host, const char *method, const
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
   CHECK(femu_storage_serve_http1(&a->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a->now, 0U),
-                                 &a->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+                                 &a->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   CHECK(reason != NULL);
   return g_s2.status;
 }
@@ -1064,7 +1064,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_header_contract(void) {
     const char *reason = NULL;
     memset(&g_s2, 0, sizeof(g_s2));
     CHECK(femu_storage_serve_http1(&a.e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a.now, 0U),
-                                   &a.e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+                                   &a.e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
     CHECK(a4_refused(&a, "APP_CHECK_INVALID"));
   }
   CHECK(a4_req(&a, "GET", "/v0/b/" A4_BUCKET "/o/hdr.txt", A4_HDRS(A4_OWNER), valid, "") == 404U);
@@ -1191,7 +1191,7 @@ static uint16_t a4_send_bytes(a4_env_t *a, const char *method, const char *targe
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
   CHECK(femu_storage_serve_http1(&a->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a->now, 0U),
-                                 &a->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+                                 &a->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   return g_s2.status;
 }
 

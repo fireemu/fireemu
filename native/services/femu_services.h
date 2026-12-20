@@ -787,7 +787,8 @@ bool femu_storage_serve_http1(femu_services_t *svc,
                               femu_http_header_t *out_headers,
                               size_t out_header_cap,
                               size_t *out_header_count,
-                              femu_slice_t *out_body);
+                              femu_slice_t *out_body,
+                              bool dedicated_storage_port);
 
 /* Privileged HTTP `PUT /v1/rules` & `PUT /emulator/v1/projects/{project}:securityRules` body loader
  * (caller enforces control-plane token / browser privileged-route guard first). */

@@ -76,6 +76,36 @@ typedef struct {
 
 femu_rtdb_db_t *femu_rtdb_server_db(void *ctx) { return ctx != NULL ? ((rtdb_server_t *)ctx)->db : NULL; }
 
+static void rtdb_drain_closed(rtdb_server_t *server);
+
+void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project) {
+  rtdb_server_t *server = (rtdb_server_t *)ctx;
+  static const char suffix[] = "-default-rtdb";
+  size_t suffix_len = sizeof(suffix) - 1U;
+  if (server == NULL || server->db == NULL || project.len == 0U ||
+      project.len + suffix_len > FEMU_RTDB_NAMESPACE_MAX_BYTES) {
+    return;
+  }
+  uint8_t ns_buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+  memcpy(ns_buf, project.ptr, project.len);
+  memcpy(ns_buf + project.len, suffix, suffix_len);
+  femu_slice_t ns = femu_slice_from_bytes(ns_buf, project.len + suffix_len);
+  for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
+    next = sub->next;
+    if (femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) {
+      (void)femu_product_close(server->srv, sub->conn);
+    }
+  }
+  for (rtdb_socket_t *s = server->sockets, *next; s != NULL; s = next) {
+    next = s->next;
+    if (femu_slice_eq(femu_rtdb_ws_namespace(s->ws), ns)) {
+      (void)femu_product_close(server->srv, s->conn);
+    }
+  }
+  rtdb_drain_closed(server);
+  femu_rtdb_db_remove_namespace(server->db, ns);
+}
+
 void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *context) {
   const rtdb_server_t *server = ctx;
   if (!server) return;

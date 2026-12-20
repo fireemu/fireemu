@@ -950,7 +950,7 @@ static uint16_t s7a_send_at_nanos(s2_env_t *s, uint32_t nanos, const char *metho
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
   CHECK(femu_storage_serve_http1(&s->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(S2_START, nanos),
-                                 &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+                                 &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   return g_s2.status;
 }
 
@@ -1553,7 +1553,7 @@ static FEMU_TEST_NOINLINE void test_s7a_copy_counts_only_the_request_headers(voi
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
   CHECK(femu_storage_serve_http1(&s.e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(S2_START, 0U),
-                                 &s.e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+                                 &s.e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   S7A_STATUS(g_s2.status, 200U);
   s2_close(&s);
 }

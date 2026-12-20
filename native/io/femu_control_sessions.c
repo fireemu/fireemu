@@ -666,7 +666,7 @@ static int resource_snapshot_order(const void *left, const void *right) {
   return femu_slice_cmp(*(const femu_slice_t *)left, *(const femu_slice_t *)right);
 }
 
-#define SNAPSHOT_PART_COUNT 8U
+#define SNAPSHOT_PART_COUNT 7U
 
 static void append_snapshot_resources(femu_sbuf_t *buf, const femu_cow_btree_t *store,
                                       const femu_session_snapshots_t *named) {
@@ -1120,8 +1120,8 @@ void femu_control_resources(femu_server_t *srv, femu_server_route_reply_t *reply
  * `snapshot_route` 2870-3060). Its snapshots are its own: a name the daemon's session or another session holds is
  * not found here. --- */
 
-/* The parts a snapshot names (the reference's list, whatever this build holds of them). */
-#define NAMED_SNAPSHOT_PARTS "\"firestore\",\"firestore field config\",\"storage\",\"database\",\"auth\",\"faults\",\"text indexes\",\"pubsub\""
+/* The parts a named-session snapshot captures (RTDB is reset/dropped on session reset/delete, not snapshotted). */
+#define NAMED_SNAPSHOT_PARTS "\"firestore\",\"firestore field config\",\"storage\",\"auth\",\"faults\",\"text indexes\",\"pubsub\""
 static const char kSnapshotParts[] = "[" NAMED_SNAPSHOT_PARTS "]";
 static const char kSnapshotPartsWithAppCheck[] = "[" NAMED_SNAPSHOT_PARTS ",\"app check\"]";
 #undef NAMED_SNAPSHOT_PARTS
@@ -1143,6 +1143,14 @@ static bool reply_no_snapshot(femu_server_t *srv, femu_server_route_reply_t *rep
   return route_error(srv, reply, 404U, message);
 }
 
+static void reset_rtdb_scope(femu_server_t *srv, femu_slice_t project) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i] != NULL) {
+      femu_rtdb_server_reset_scope(srv->product_ctx[i], project);
+    }
+  }
+}
+
 static bool reply_session_reset(femu_server_t *srv, femu_server_route_reply_t *reply, femu_session_registry_t *reg,
                                 femu_slice_t session, const char *project) {
   uint16_t st = femu_session_scope_reset(&srv->services, reg, session);
@@ -1151,6 +1159,7 @@ static bool reply_session_reset(femu_server_t *srv, femu_server_route_reply_t *r
   femu_slice_t owner = femu_slice_from_cstr(project);
   femu_sessions_clear_plan(reg, session);
   femu_ps_port_reset_scope(srv, &owner);
+  reset_rtdb_scope(srv, owner);
   char body[96U + 4U * (FEMU_SESSION_ID_MAX + 1U)];
   (void)snprintf(body, sizeof(body), "{\"project\":\"%s\",\"reset\":true,\"scope\":\"project\",\"session\":\"%.*s\"}", project,
                  (int)session.len, (const char *)session.ptr);
@@ -1819,6 +1828,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
     (void)femu_services_clear_missing(&srv->services, project_copy);
     femu_services_auth_quota_drop_project(&srv->services, owner);
     femu_ps_port_reset_scope(srv, &owner);
+    reset_rtdb_scope(srv, owner);
     out_t o;
     (void)out_init(&o, &srv->scratch_arena, sizeof(body));
     (void)snprintf(body, sizeof(body), "{\"deleted\":true,\"project\":\"%s\",\"session\":\"%.*s\"}", project_copy,

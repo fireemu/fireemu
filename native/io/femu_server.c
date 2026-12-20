@@ -2062,6 +2062,9 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       femu_restore_name_t restored_name = femu_restore_save_name(sname);
       abort_active_h2_bidi_streams(srv, c);
       srv->clock = next_clock;
+      femu_ps_port_clock_changed(srv);
+      femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
+      (void)femu_timer_queue_run_due(&srv->timers, now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
       if (srv->fn_rt != NULL &&
           !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, false, wait_for_fn)) {
         send_http1_json(
@@ -2073,7 +2076,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
             ka);
         return;
       }
-      femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
       char rfc[FEMU_RFC3339_MAX_BYTES];
       (void)femu_format_rfc3339(now, false, rfc, NULL);
       char body[256];
@@ -2760,7 +2762,7 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   srv->services.current_remote_peer = c->remote_peer;
   (void)femu_storage_serve_http1(&srv->services, req, femu_slice_from_cstr(srv->project_id), now, &srv->scratch_arena,
                                  &st_code, &st_reason, &st_ct, extra, sizeof(extra) / sizeof(extra[0]), &extra_cnt,
-                                 &rbody);
+                                 &rbody, c->is_storage_port);
   srv->services.current_remote_peer = saved_remote_peer;
   c->paused_reentrant = prev_paused;
   if (close_dropped_request(srv, c)) return;

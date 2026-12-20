@@ -103,6 +103,20 @@ const femu_rtdb_rules_t *femu_rtdb_rules_store_get(const femu_rtdb_rules_store_t
   return at->rules;
 }
 
+void femu_rtdb_rules_store_remove(femu_rtdb_rules_store_t *store, femu_slice_t ns) {
+  loaded_t *at = store != NULL ? find(store, ns) : NULL;
+  if (at == NULL) return;
+  size_t index = (size_t)(at - store->items);
+  free(at->ns);
+  free(at->text);
+  observations(at->rules->root, false);
+  femu_rtdb_rules_free(at->rules);
+  if (index + 1U < store->count) {
+    memmove(&store->items[index], &store->items[index + 1U], (store->count - index - 1U) * sizeof(*store->items));
+  }
+  store->count--;
+}
+
 
 /* `String::from_utf8_lossy` as functions for the contracts below. `error_len s i` is Rust's `Utf8Error::error_len` of
  * the bytes from `i` (femu_rtdb_utf8_error_len); each step takes the malformed part, replaced by U+FFFD (EF BF BD), or

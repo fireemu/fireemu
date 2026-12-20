@@ -68,6 +68,8 @@ static struct {
   uint64_t incarnation;
 } g_tenant;
 
+static auth_tenant_scope_t *g_active_tenant_scope;
+
 femu_slice_t auth_tenant_current(void) {
   uint64_t incarnation;
   bool visible = femu_tn_current(g_tenant.active, g_tenant.saml_tenant_from_query, false, g_tenant.incarnation, &incarnation);
@@ -1005,6 +1007,7 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
   scope->incarnation = inc;
   g_tenant.saml_tenant_from_query = false;
   g_tenant.active = true;
+  g_active_tenant_scope = scope;
   return true;
 }
 
@@ -1027,6 +1030,7 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
   svc->auth_store = scope->project_store;
   scope->active = false;
   g_tenant.active = false;
+  if (g_active_tenant_scope == scope) g_active_tenant_scope = NULL;
   bool ok = true;
   /* Every write (an upsert in place, a remove or an adopted fork) moves the version; a root alone could be a freed
    * node's address reused. */
@@ -1058,6 +1062,35 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
     }
   }
   femu_btree_destroy(&tree);
+  return ok;
+}
+
+bool auth_tenant_suspend_for_blocking(femu_services_t *svc, femu_arena_t *arena, auth_tenant_suspend_t *saved) {
+  memset(saved, 0, sizeof(*saved));
+  auth_tenant_scope_t *scope = g_active_tenant_scope;
+  if (scope == NULL || !scope->active) return true;
+  saved->suspended = true;
+  saved->saml_tenant_from_query = g_tenant.saml_tenant_from_query;
+  saved->scope = scope;
+  saved->id = scope->id;
+  saved->incarnation = scope->incarnation;
+  return auth_tenant_leave(svc, scope, arena);
+}
+
+bool auth_tenant_resume_after_blocking(femu_services_t *svc, femu_arena_t *arena, auth_tenant_suspend_t *saved,
+                                       bool *out_gone) {
+  *out_gone = false;
+  if (!saved->suspended) return true;
+  saved->suspended = false;
+  uint64_t inc = 0U;
+  const femu_json_val_t *doc = NULL;
+  bool loaded = tn_load(&svc->auth_store, saved->id, arena, &inc, &doc);
+  if (!(loaded && inc == saved->incarnation)) {
+    *out_gone = !arena->allocation_failed;
+    return false;
+  }
+  bool ok = tn_install(svc, saved->id, inc, doc, arena, saved->scope);
+  g_tenant.saml_tenant_from_query = saved->saml_tenant_from_query;
   return ok;
 }
 

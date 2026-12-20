@@ -677,9 +677,25 @@ bool auth_tenant_enter(femu_services_t *svc,
  * out of memory (nothing written). */
 bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_arena_t *arena);
 
+typedef struct {
+  bool suspended;
+  bool saml_tenant_from_query;
+  auth_tenant_scope_t *scope;
+  femu_slice_t id;
+  uint64_t incarnation;
+} auth_tenant_suspend_t;
+
+/* Suspends any active tenant scope before a reentrant blocking hook so nested Auth/Bearer calls see the
+ * canonical project store, then re-opens the tenant from the latest project store when the hook returns. */
+bool auth_tenant_suspend_for_blocking(femu_services_t *svc, femu_arena_t *arena, auth_tenant_suspend_t *saved);
+bool auth_tenant_resume_after_blocking(femu_services_t *svc, femu_arena_t *arena, auth_tenant_suspend_t *saved,
+                                       bool *out_gone);
+
 /* Another project a session of the control API registered (`femu_auth_project.c`): the request runs in its store. */
 typedef struct {
   bool active;
+  bool prev_named_project_active;
+  femu_slice_t prev_active_project;
   femu_slice_t project;
   femu_cow_btree_t daemon_store;
   uint64_t installed_version;

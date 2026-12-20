@@ -52,6 +52,9 @@ typedef enum {
 femu_rtdb_rules_set_t femu_rtdb_rules_store_set(femu_rtdb_rules_store_t *store, femu_slice_t ns, const uint8_t *body,
                                                 size_t len, char **detail, size_t *detail_len);
 
+/* Removes any rules loaded for `ns`. */
+void femu_rtdb_rules_store_remove(femu_rtdb_rules_store_t *store, femu_slice_t ns);
+
 /* `auth_from_claims`: the `auth` of a user whose token holds the claims `claims_json`, in `arena`: `token` the claims,
  * `provider` from `firebase.sign_in_provider` (else `anonymous`), then every claim that is not reserved as a member of
  * its own, then `uid` from `sub`. False when the claims name no user (no string `sub`; under the emulator profile an

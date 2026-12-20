@@ -902,23 +902,31 @@ static void fsa_put_fields(femu_sbuf_t *b, const femu_fs_index_def_t *d) {
 
 static void fsa_put_index_name(femu_sbuf_t *b, const char *project, const char *database, const femu_fs_index_def_t *d,
                                const char *id) {
-  (void)femu_sbuf_puts(b, "projects/");
-  (void)femu_sbuf_puts(b, project);
-  (void)femu_sbuf_puts(b, "/databases/");
-  (void)femu_sbuf_puts(b, database);
-  (void)femu_sbuf_puts(b, "/collectionGroups/");
-  (void)femu_sbuf_puts(b, d->collection_group);
-  (void)femu_sbuf_puts(b, "/indexes/");
-  (void)femu_sbuf_puts(b, id);
+  femu_sbuf_t tmp;
+  femu_sbuf_init(&tmp, b->arena, 256U);
+  (void)femu_sbuf_puts(&tmp, "projects/");
+  (void)femu_sbuf_puts(&tmp, project);
+  (void)femu_sbuf_puts(&tmp, "/databases/");
+  (void)femu_sbuf_puts(&tmp, database);
+  (void)femu_sbuf_puts(&tmp, "/collectionGroups/");
+  (void)femu_sbuf_puts(&tmp, d->collection_group);
+  (void)femu_sbuf_puts(&tmp, "/indexes/");
+  (void)femu_sbuf_puts(&tmp, id);
+  femu_slice_t s;
+  if (!femu_sbuf_finish_arena(&tmp, &s)) {
+    b->oom = true;
+    return;
+  }
+  (void)femu_sbuf_put_json_str(b, s);
 }
 
 static void fsa_put_index(femu_sbuf_t *b, const char *project, const char *database, const femu_fs_index_def_t *d,
                           const char *id, bool ready, bool with_type) {
-  (void)femu_sbuf_puts(b, with_type ? "{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.Index\",\"name\":\""
-                                    : "{\"name\":\"");
+  (void)femu_sbuf_puts(b, with_type ? "{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.Index\",\"name\":"
+                                    : "{\"name\":");
   fsa_put_index_name(b, project, database, d, id);
-  (void)femu_sbuf_puts(b, d->collection_group_scope ? "\",\"queryScope\":\"COLLECTION_GROUP\",\"fields\":"
-                                                    : "\",\"queryScope\":\"COLLECTION\",\"fields\":");
+  (void)femu_sbuf_puts(b, d->collection_group_scope ? ",\"queryScope\":\"COLLECTION_GROUP\",\"fields\":"
+                                                    : ",\"queryScope\":\"COLLECTION\",\"fields\":");
   fsa_put_fields(b, d);
   (void)femu_sbuf_puts(b, ready ? ",\"state\":\"READY\",\"density\":\"SPARSE_ALL\"}"
                                 : ",\"state\":\"CREATING\",\"density\":\"SPARSE_ALL\"}");
@@ -1164,13 +1172,13 @@ static void fsa_put_index_operation(femu_sbuf_t *b, const char *project, const c
     (void)femu_sbuf_puts(b, ",\"endTime\":");
     fsa_put_time(b, fsa_add_ns(start, 1000000LL));
   }
-  (void)femu_sbuf_puts(b, ",\"index\":\"");
+  (void)femu_sbuf_puts(b, ",\"index\":");
   fsa_put_index_name(b, project, database, d, index_id);
   if (!ready) {
-    (void)femu_sbuf_puts(b, "\",\"state\":\"INITIALIZING\"}}");
+    (void)femu_sbuf_puts(b, ",\"state\":\"INITIALIZING\"}}");
     return;
   }
-  (void)femu_sbuf_puts(b, "\",\"state\":\"SUCCESSFUL\",\"progressDocuments\":{}},\"done\":true,\"response\":");
+  (void)femu_sbuf_puts(b, ",\"state\":\"SUCCESSFUL\",\"progressDocuments\":{}},\"done\":true,\"response\":");
   fsa_put_index(b, project, database, d, index_id, true, true);
   (void)femu_sbuf_put_byte(b, '}');
 }
@@ -1704,7 +1712,7 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
     bool removed = false;
     for (size_t i = 0U; i < c->a->index_count && !removed; i++) {
       fsa_index_t *ix = fsa_live_index(c->a, i, project, database);
-      if (ix != NULL && fsa_eq(ix->id, id)) {
+      if (ix != NULL && fsa_eq(ix->id, id) && (any_group || fsa_eq(ix->def.collection_group, group))) {
         ix->deleted = true;
         ix->deleted_seq = ++c->a->delete_seq;
         removed = true;
@@ -1715,6 +1723,7 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
       fsa_view_t *view = fsa_view(c->a, project, database, &n);
       for (size_t i = 0U; view != NULL && i < n; i++) {
         if (view[i].runtime == NULL && fsa_eq(view[i].id, id) &&
+            (any_group || fsa_eq(view[i].def->collection_group, group)) &&
             fsa_grow((void **)&c->a->withdrawn, &c->a->withdrawn_cap, c->a->withdrawn_count, sizeof(fsa_withdrawn_t),
                      FSA_MAX_INDEXES)) {
           fsa_withdrawn_t *w = &c->a->withdrawn[c->a->withdrawn_count++];
@@ -1875,6 +1884,7 @@ static bool fsa_operations(fsa_ctx_t *c, femu_slice_t method, femu_slice_t proje
     if (!femu_sbuf_finish_arena(&b, &out)) return fsa_error(&c->r, "INTERNAL", "Out of memory");
     return fsa_ok(c->r.status, &c->r.body->ptr, &c->r.body->len, out.ptr, out.len);
   }
+  fsa_op_free(op);
   op->deleted = true;
   *c->mutated = true;
   return fsa_ok_cstr(&c->r, "{}");
@@ -3522,9 +3532,14 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
   }
   femu_slice_t seg[8];
   for (size_t i = 0U; i < nseg; i++) {
-    if (!femu_svc_percent_decode_ex(raw_seg[i], false, arena, &seg[i]) || femu_wire_has_strict_ctl(seg[i].ptr, seg[i].len)) {
+    if (!femu_svc_percent_decode_ex(raw_seg[i], false, arena, &seg[i]) ||
+        femu_wire_has_strict_ctl(seg[i].ptr, seg[i].len) ||
+        memchr(seg[i].ptr, '/', seg[i].len) != NULL) {
       return fsa_error(&c.r, "INVALID_ARGUMENT", "database resource must be projects/{project}/databases/{database}");
     }
+  }
+  if (seg[0].len >= FSA_ID_MAX) {
+    return fsa_error(&c.r, "INVALID_ARGUMENT", "database resource must be projects/{project}/databases/{database}");
   }
   c.a = fsa_of(svc);
   if (c.a == NULL) return fsa_error(&c.r, "INTERNAL", "Out of memory");

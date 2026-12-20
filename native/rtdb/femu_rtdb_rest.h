@@ -301,6 +301,7 @@ const femu_rtdb_tree_t *femu_rtdb_db_tree(const femu_rtdb_db_t *db, femu_slice_t
 /* The namespaces a request reached. */
 size_t femu_rtdb_db_namespace_count(const femu_rtdb_db_t *db);
 femu_slice_t femu_rtdb_db_namespace_at(const femu_rtdb_db_t *db, size_t index);
+void femu_rtdb_db_remove_namespace(femu_rtdb_db_t *db, femu_slice_t ns);
 
 /* `load_rules`: loads `text` (any bytes) as the rules of `ns`, as `PUT /.settings/rules.json` would. False when the
  * name is not one the router answers, the text does not compile (`*detail`, malloc'ed, is the 400 text the request
@@ -337,6 +338,7 @@ struct femu_rtdb_db *femu_rtdb_server_db(void *ctx);
 typedef void (*femu_rtdb_root_fn)(void *context, femu_slice_t ns, uint64_t client, size_t count, bool sse);
 void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, void *context);
 void femu_rtdb_visit_resources(const void *server, femu_rtdb_root_fn visit, void *context);
+void femu_rtdb_server_reset_scope(void *server, femu_slice_t project);
 
 /* What is not served yet (`femu_rtdb_rest_pending`). */
 typedef enum {

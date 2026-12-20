@@ -1383,6 +1383,10 @@ bool femu_rtdb_ws_failed(const ws_t *ws) {
   return ws != NULL && ws->failed;
 }
 
+femu_slice_t femu_rtdb_ws_namespace(const ws_t *ws) {
+  return ws != NULL ? ws->ns : femu_slice_from_bytes(NULL, 0U);
+}
+
 ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t host, int64_t now,
                         femu_rtdb_ws_send_t send, void *ctx) {
   if (!db || !send || ns.len > FEMU_RTDB_NAMESPACE_MAX_BYTES) return NULL;

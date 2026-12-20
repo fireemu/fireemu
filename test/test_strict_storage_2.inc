@@ -488,7 +488,7 @@ static uint16_t s2_send_body(s2_env_t *s, int64_t now, const char *method, const
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
   CHECK(femu_storage_serve_http1(&s->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(now, 0U),
-                                 &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+                                 &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   CHECK(reason != NULL);
   return g_s2.status;
 }

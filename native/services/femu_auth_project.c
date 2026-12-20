@@ -83,6 +83,8 @@ bool auth_project_enter(femu_services_t *svc,
                         femu_arena_t *arena,
                         auth_project_scope_t *scope) {
   memset(scope, 0, sizeof(*scope));
+  scope->prev_active_project = svc->auth_active_project;
+  scope->prev_named_project_active = svc->auth_named_project_active;
   svc->auth_active_project = default_project_id;
   femu_slice_t project = pj_selected(svc, req, rp, qp, default_project_id, arena);
   if (project.ptr == NULL) return true;
@@ -95,6 +97,8 @@ bool auth_project_enter(femu_services_t *svc,
   scope->active = scope->project.ptr != NULL;
   if (!scope->active) {
     svc->auth_store = scope->daemon_store;
+    svc->auth_active_project = scope->prev_active_project;
+    svc->auth_named_project_active = scope->prev_named_project_active;
     femu_btree_destroy(&tree);
     return false;
   }
@@ -105,9 +109,9 @@ bool auth_project_enter(femu_services_t *svc,
 
 bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_arena_t *arena) {
   (void)arena;
-  svc->auth_active_project = femu_slice_from_bytes(NULL, 0U);
+  svc->auth_active_project = scope->prev_active_project;
+  svc->auth_named_project_active = scope->prev_named_project_active;
   if (!scope->active) return true;
-  svc->auth_named_project_active = false;
   femu_cow_btree_t tree = svc->auth_store;
   svc->auth_store = scope->daemon_store;
   scope->active = false;

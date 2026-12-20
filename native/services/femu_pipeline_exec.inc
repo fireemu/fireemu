@@ -57,6 +57,7 @@ static int fs_pipeline_sort_cmp(const void *a, const void *b) {
 /* Values that stages derive can share subtrees, so a short request can describe exponentially many nodes.
  * One evaluation may use a fixed amount of memory and more for each document it reads, and so may its answer.
  * A node takes at least 16 bytes of JSON or of memory. */
+#define FS_PIPELINE_EMPTY_BUDGET (UINT64_C(32) << 20)
 #define FS_PIPELINE_BASE_MEMORY (UINT64_C(256) << 20)
 #define FS_PIPELINE_BASE_RESPONSE (UINT64_C(64) << 20)
 enum {
@@ -1967,7 +1968,11 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   fs_check_t check = {.svc = svc, .arena = arena, .project = proj, .database = db, .root = shape_root, .grpc = producer != NULL, .strict = strict_profile,
                       .sorts = &sort_cursor, .status = status, .reason = reason, .ct = ct, .out = out};
   check.selector = existing || options_tx || read_time || (producer && producer->input->kind != FS_READ_LATEST);
-  if (fs_check_stages(&check, stages, 0)) return true;
+  size_t saved_ceiling = arena->max_total_bytes;
+  arena->max_total_bytes = femu_fs_budget_raise(arena->total_used, (size_t)FS_PIPELINE_EMPTY_BUDGET, saved_ceiling);
+  bool check_failed = fs_check_stages(&check, stages, 0);
+  arena->max_total_bytes = saved_ceiling;
+  if (check_failed) return true;
   bool extended = femu_pipeline_extended(stages);
   fs_pipeline_window_t before = {0U, UINT64_MAX}, after = {0U, UINT64_MAX};
   fs_pipeline_plan_t plan = {.stages = stages};

@@ -26787,7 +26787,7 @@ static uint16_t sp_call(sp_world_t *w, const char *method, const char *path, con
   w->xhc = 0U;
   CHECK(femu_storage_serve_http1(w->svc, &req, femu_slice_from_cstr(w->project),
                                  femu_i128_from_sec_nanos(1700002000LL, 0U), w->arena, &w->status, &rsn, &w->ct,
-                                 w->xh, 16U, &w->xhc, &w->body));
+                                 w->xh, 16U, &w->xhc, &w->body, true));
   CHECK(rsn != NULL);
   return w->status;
 }

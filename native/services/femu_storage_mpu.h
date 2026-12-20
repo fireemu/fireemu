@@ -84,24 +84,43 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   femu_sbuf_t b;
   const char *storage_class = mpu_storage_class(c);
   if (!storage_class) return mpu_bad(c, "InvalidArgument");
-  femu_sbuf_init(&b, c->arena, 256U);
-  femu_sbuf_puts(&b, "{\"metadata\":{");
-  bool comma = false;
+  se_obj_meta_t tmp;
+  memset(&tmp, 0, sizeof(tmp));
   for (size_t i = 0; i < c->req->header_count; ++i) {
     femu_slice_t key = c->req->headers[i].name, value = c->req->headers[i].value;
     if (key.len < 12 || !ascii_ieq_cstr(femu_slice_from_bytes(key.ptr, 12), "x-goog-meta-"))
       continue;
     key = femu_slice_from_bytes(key.ptr + 12, key.len - 12);
-    if (!mpu_metadata_ok(key.len, mpu_text(key), mpu_text(value), ascii_ieq_cstr(key, SE_TOKENS_KEY))) {
-      femu_sbuf_free(&b); /* the metadata buffer is heap-backed until finished into the arena */
+    if (!mpu_metadata_ok(key.len, mpu_text(key), mpu_text(value), ascii_ieq_cstr(key, SE_TOKENS_KEY)))
       return mpu_bad(c, "InvalidArgument");
+    uint8_t *lbuf = (uint8_t *)femu_arena_alloc(c->arena, key.len);
+    if (!lbuf) return se_oom(c);
+    femu_svc_lower_copy(key.ptr, key.len, lbuf);
+    femu_slice_t lkey = femu_slice_from_bytes(lbuf, key.len);
+    size_t at = 0U;
+    while (at < tmp.custom_count && femu_slice_cmp(tmp.custom[at].key, lkey) < 0) at++;
+    size_t tail;
+    bool equal = at < tmp.custom_count && femu_slice_eq(tmp.custom[at].key, lkey);
+    uint32_t action = femu_storage_form_insert(at, tmp.custom_count, equal, &tail);
+    if (action == 0U) return se_oom(c);
+    if (action == 1U) {
+      tmp.custom[at].val = value;
+      continue;
     }
-    if (comma)
+    if (!se_custom_reserve(c->arena, &tmp, 1U)) return se_oom(c);
+    memmove(&tmp.custom[at + 1U], &tmp.custom[at], tail * sizeof(se_kv_t));
+    tmp.custom[at].key = lkey;
+    tmp.custom[at].val = value;
+    tmp.custom_count++;
+  }
+  femu_sbuf_init(&b, c->arena, 256U);
+  femu_sbuf_puts(&b, "{\"metadata\":{");
+  for (size_t i = 0; i < tmp.custom_count; ++i) {
+    if (i > 0U)
       femu_sbuf_puts(&b, ",");
-    femu_sbuf_put_json_str(&b, key);
+    femu_sbuf_put_json_str(&b, tmp.custom[i].key);
     femu_sbuf_puts(&b, ":");
-    femu_sbuf_put_json_str(&b, value);
-    comma = true;
+    femu_sbuf_put_json_str(&b, tmp.custom[i].val);
   }
   femu_sbuf_puts(&b, "}");
   const char *headers[] = {"content-disposition", "cache-control", "content-encoding", "content-language"};
@@ -244,6 +263,7 @@ static bool mpu_match(femu_slice_t tag, const char *expected) {
 
 static bool mpu_copy_part(se_ctx_t *c, se_blob_t *src, const se_mpu_part_t *part, femu_storage_upload_t *dst,
                           uint8_t *scratch) {
+  (void)c;
   for (size_t pos = 0; pos < part->length;) {
     size_t len = mpu_copy_chunk(part->length, pos, 65536U);
     if (pos > SIZE_MAX - part->offset) return false;
@@ -251,9 +271,11 @@ static bool mpu_copy_part(se_ctx_t *c, se_blob_t *src, const se_mpu_part_t *part
     int action = mpu_read_action(got, got < 0 && errno == EINTR, len);
     if (action == MPU_RETRY)
       continue;
-    se_session_mark_t mark = {0};
-    if (action == MPU_STOP || se_session_append(c, dst, femu_slice_from_bytes(scratch, (size_t)got), &mark) != UPLOAD_APPENDED)
+    femu_slice_t chunk = femu_slice_from_bytes(scratch, (size_t)got);
+    if (action == MPU_STOP || !se_blob_append(dst->spill, chunk))
       return false;
+    se_session_digest_append(dst, dst->received, chunk);
+    dst->received += (size_t)got;
     pos += (size_t)got;
   }
   return true;
@@ -313,7 +335,8 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   st_md5_init(assembled.run_md5);
   for (size_t i = 0; i < count; i++) {
     if (!mpu_copy_part(c, u->spill, &store->parts[order[i]], &assembled, scratch)) {
-      se_session_release_spill(c->svc, &assembled);
+      se_blob_release(&assembled.spill->attachment);
+      assembled.spill = NULL;
       return mpu_spill_refusal(c);
     }
   }
@@ -324,7 +347,8 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   femu_svc_hex(hash, 16U, (uint8_t *)hex);
   hex[32] = '\0';
   if (!se_finish_session(c, &m, &assembled)) {
-    se_session_release_spill(c->svc, &assembled);
+    se_blob_release(&assembled.spill->attachment);
+    assembled.spill = NULL;
     if (*c->status == 503)
       return se_xml_error_text(c, 503, "SlowDown", "Spill storage unavailable.", NULL);
     return se_oom(c);
@@ -342,11 +366,13 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   mpu_element(c, &b, "ETag", m.mpu_tag);
   femu_sbuf_puts(&b, "</CompleteMultipartUploadResult>");
   if (!mpu_response_ready(femu_sbuf_finish_arena(&b, &response), m.mpu_tag.len, checksum.len, generation.len)) {
-    se_session_release_spill(c->svc, &assembled);
+    se_blob_release(&assembled.spill->attachment);
+    assembled.spill = NULL;
     return se_oom(c);
   }
   bool published = se_put(c, &m, SE_EV_FINALIZE, NULL);
-  se_session_release_spill(c->svc, &assembled);
+  se_blob_release(&assembled.spill->attachment);
+  assembled.spill = NULL;
   uint16_t status = mpu_publish_result(published, published ? 200U : *c->status);
   if (status == 503U)
     return se_xml_error_text(c, 503, "SlowDown", "Spill storage unavailable.", NULL);

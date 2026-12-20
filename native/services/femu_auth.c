@@ -1733,7 +1733,7 @@ static bool auth_stage_user_event(femu_services_t *svc,
                                   const auth_user_rec_t *u,
                                   femu_i128_t now,
                                   femu_arena_t *arena) {
-  if (svc->on_auth_stage_event == NULL) return true;
+  if (svc->on_auth_stage_event == NULL || svc->auth_named_project_active) return true;
   femu_slice_t uev_json;
   if (!serialize_auth_event_user_record(u, false, false, now, arena, &uev_json)) return false;
   bool accepted = svc->on_auth_stage_event(svc->trigger_ctx, kind, uev_json, now);
@@ -1743,7 +1743,7 @@ static bool auth_stage_user_event(femu_services_t *svc,
 }
 
 static void auth_commit_user_event(femu_services_t *svc) {
-  if (svc->on_trigger_batch_commit != NULL) {
+  if (svc->on_trigger_batch_commit != NULL && !svc->auth_named_project_active) {
     svc->on_trigger_batch_commit(svc->trigger_ctx);
   }
 }
@@ -2041,7 +2041,7 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   if (out_function_refused) *out_function_refused = false;
   if (out_modified_user) *out_modified_user = false;
   if (out_delta) memset(out_delta, 0, sizeof(*out_delta));
-  if (svc->on_auth_blocking == NULL) return true;
+  if (svc->on_auth_blocking == NULL || svc->auth_named_project_active) return true;
 
   femu_slice_t uev_json = femu_slice_from_cstr("{}");
   bool signed_token = svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.functions_auth_blocking_token_production;
@@ -2058,20 +2058,29 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   }
   overrides_buf[0] = '\0';
 
+  auth_tenant_suspend_t saved_tenant;
+  if (!auth_tenant_suspend_for_blocking(svc, arena, &saved_tenant)) {
+    (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    return false;
+  }
+
   uint16_t b_http = 200U;
   char b_err_status[64] = {0};
   char b_err_msg[512] = {0};
-  if (!svc->on_auth_blocking(svc->trigger_ctx,
-                             blocking_kind,
-                             uev_json,
-                             ctx_json,
-                             &b_http,
-                             b_err_status,
-                             sizeof(b_err_status),
-                             b_err_msg,
-                             sizeof(b_err_msg),
-                             overrides_buf,
-                             kOverridesCap)) {
+  bool hook_ok = svc->on_auth_blocking(svc->trigger_ctx,
+                                       blocking_kind,
+                                       uev_json,
+                                       ctx_json,
+                                       &b_http,
+                                       b_err_status,
+                                       sizeof(b_err_status),
+                                       b_err_msg,
+                                       sizeof(b_err_msg),
+                                       overrides_buf,
+                                       kOverridesCap);
+  bool tenant_gone = false;
+  bool resumed = auth_tenant_resume_after_blocking(svc, arena, &saved_tenant, &tenant_gone);
+  if (!hook_ok) {
     if (out_function_refused) *out_function_refused = true;
     uint16_t status = femu_auth_hook_status(svc->profile.kind == FEMU_PROFILE_STRICT, b_http, FEMU_SVC_AUTH_BLOCKING_CAPACITY);
     if (status == 0U) {
@@ -2094,6 +2103,14 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
                                        out_content_type,
                                        out_body);
     if (out_function_refused) *out_function_refused = true;
+    return false;
+  }
+  if (!resumed) {
+    if (tenant_gone) {
+      (void)auth_reply_invalid(arena, "TENANT_DELETED", AUTH_OUT);
+    } else {
+      (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
     return false;
   }
 
@@ -3310,7 +3327,7 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
   }
   if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
     femu_btree_destroy(&staged);
-    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+    if (!svc->auth_named_project_active && svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     return auth_reply_quota_unavailable(out_status, out_reason, out_content_type, out_body);
   }
   femu_btree_adopt_fork(&svc->auth_store, &staged);
@@ -9794,7 +9811,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (!auth_signup_quota_commit(svc, now, arena)) {
       femu_btree_destroy(&staged);
-      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+      if (!svc->auth_named_project_active && svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return auth_reply_quota_unavailable(out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
@@ -10786,12 +10803,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (assigned_new_tv) target_u.token_version = gate_tv;
       femu_slice_t gate_blocking_ctx = {0}, gate_profile = {0};
       /* A pending sign-in exposes only the verified attributes retained with that credential. */
-      if (oidc_verified && svc->on_auth_blocking && svc->profile.functions_auth_blocking_token_production &&
+      bool blocking_enabled = svc->on_auth_blocking != NULL && !svc->auth_named_project_active;
+      if (oidc_verified && blocking_enabled && svc->profile.functions_auth_blocking_token_production &&
           femu_json_write(&gate_attributes, arena, &gate_profile) != FEMU_JSON_OK) {
         femu_btree_destroy(&gate_staged);
         return auth_reply_oom(arena, AUTH_OUT);
       }
-      if (svc->on_auth_blocking != NULL && svc->profile.auth_forward_inbound_credentials) {
+      if (blocking_enabled && svc->profile.auth_forward_inbound_credentials) {
         uint8_t allow_mask = 0U;
         if (svc->on_auth_blocking_policy != NULL) {
           allow_mask = svc->on_auth_blocking_policy(svc->trigger_ctx, 1U /* beforeSignIn */);
@@ -10827,7 +10845,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return answered;
     }
     femu_slice_t blocking_profile = {0};
-    if (svc->on_auth_blocking && svc->profile.kind == FEMU_PROFILE_STRICT &&
+    bool blocking_enabled = svc->on_auth_blocking != NULL && !svc->auth_named_project_active;
+    if (blocking_enabled && svc->profile.kind == FEMU_PROFILE_STRICT &&
         svc->profile.functions_auth_blocking_token_production &&
         !auth_blocking_profile(arena, provider_id, oidc_verified ? &oidc.claims : &fixture_claims, &blocking_profile))
       return auth_reply_oom(arena, AUTH_OUT);
@@ -10837,7 +10856,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     const femu_json_val_t *idp_sess_claims = NULL;
     auth_blocking_delta_t idp_delta;
     memset(&idp_delta, 0, sizeof(idp_delta));
-    bool oidc_recheck = oidc_verified && svc->on_auth_blocking != NULL;
+    bool oidc_recheck = oidc_verified && blocking_enabled;
     if (is_new_user) {
       if (is_enduser_accounts) {
         uint16_t qst = 400U;
@@ -11114,7 +11133,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (is_new_user && !auth_signup_quota_commit(svc, now, arena)) {
       femu_btree_destroy(&staged);
-      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+      if (!svc->auth_named_project_active && svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return auth_reply_quota_unavailable(out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
@@ -11843,7 +11862,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
       femu_btree_destroy(&staged);
-      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+      if (!svc->auth_named_project_active && svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return auth_reply_quota_unavailable(out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
@@ -12126,7 +12145,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
       femu_btree_destroy(&staged);
-      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+      if (!svc->auth_named_project_active && svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return auth_reply_quota_unavailable(out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);

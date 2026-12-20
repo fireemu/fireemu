@@ -227,6 +227,33 @@ femu_slice_t femu_rtdb_db_namespace_at(const femu_rtdb_db_t *db, size_t index) {
   return femu_slice_from_bytes(ns->name, ns->name_len);
 }
 
+void femu_rtdb_db_remove_namespace(femu_rtdb_db_t *db, femu_slice_t ns) {
+  if (db == NULL || ns.len == 0U) return;
+  bool found = false;
+  size_t slot = namespace_slot(db, ns, &found);
+  if (found) {
+    femu_rtdb_tree_destroy(&db->namespaces[slot]->tree);
+    free(db->namespaces[slot]->name);
+    free(db->namespaces[slot]);
+    if (slot + 1U < db->namespace_count) {
+      memmove(&db->namespaces[slot], &db->namespaces[slot + 1U],
+              (db->namespace_count - slot - 1U) * sizeof(*db->namespaces));
+    }
+    db->namespace_count--;
+  }
+  size_t write = 0U;
+  for (size_t i = 0U; i < db->index_count; i++) {
+    if (femu_rtdb_bytes_is(db->indexes[i].ns, db->indexes[i].ns_len, ns.ptr, ns.len)) {
+      free(db->indexes[i].ns);
+      free(db->indexes[i].spec);
+    } else {
+      db->indexes[write++] = db->indexes[i];
+    }
+  }
+  db->index_count = write;
+  femu_rtdb_rules_store_remove(db->loaded, ns);
+}
+
 /* `Database::namespace`: the tree of `ns`, created empty on first use; NULL when memory ran out. */
 static femu_rtdb_tree_t *namespace_tree(femu_rtdb_db_t *db, femu_slice_t ns) {
   bool found;

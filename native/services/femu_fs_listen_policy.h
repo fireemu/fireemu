@@ -121,11 +121,11 @@ static inline uint32_t femu_fs_listen_marker(bool web, bool documents, bool skip
 #define FEMU_FS_LISTEN_PROJECT 2U
 #define FEMU_FS_LISTEN_FULL_DOCUMENT 3U
 /* A document leaving a query may only carry its fields when authorization still allows the read. */
-static inline uint32_t femu_fs_listen_departure(bool readable, bool documents, size_t paths)
-  _ensures(return == (!readable ? 1 : !documents && paths > 0 ? 2 : 3))
+static inline uint32_t femu_fs_listen_departure(bool readable, bool documents, bool select_present, size_t paths)
+  _ensures(return == (!readable ? 1 : !documents && (select_present || paths > 0) ? 2 : 3))
 {
   if (!readable) return FEMU_FS_LISTEN_REMOVE;
-  if (!documents && paths > 0U) return FEMU_FS_LISTEN_PROJECT;
+  if (!documents && (select_present || paths > 0U)) return FEMU_FS_LISTEN_PROJECT;
   return FEMU_FS_LISTEN_FULL_DOCUMENT;
 }
 

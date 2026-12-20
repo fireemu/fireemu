@@ -83,6 +83,15 @@ _Static_assert(FEMU_JSON_NULL == 0 && FEMU_JSON_BOOL == 1 && FEMU_JSON_INT64 == 
 _Static_assert(FEMU_ST_UPLOAD_FREE == 0 && FEMU_ST_UPLOAD_ACTIVE == 1 && FEMU_ST_UPLOAD_FINAL == 2 &&
                FEMU_ST_UPLOAD_CANCELLED == 3 && FEMU_ST_UPLOAD_DENIED == 4, "Storage upload state codes");
 
+struct femu_storage_blob {
+  femu_btree_attachment_t attachment;
+  size_t references;
+  int fd;
+  size_t len;
+  char path[];
+};
+
+static bool se_blob_read(const se_blob_t *blob, size_t offset, size_t length, femu_arena_t *arena, femu_slice_t *out);
 static void se_session_release_spill(femu_services_t *svc, femu_storage_upload_t *u);
 static bool se_slot_set_text(char *dst, size_t cap, size_t *out_len, femu_slice_t src);
 
@@ -2808,7 +2817,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
             FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
       }
     }
-    if (femu_btree_upsert(&svc->storage_store, skey, stored_json, NULL) != FEMU_STORE_OK) {
+    femu_btree_attachment_t *attached = NULL;
+    (void)femu_btree_get_attached(&svc->storage_store, skey, NULL, &attached);
+    if (femu_btree_upsert_attached(&svc->storage_store, skey, stored_json, attached, NULL) != FEMU_STORE_OK) {
       if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
@@ -2878,8 +2889,14 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
 
     if (is_media) {
       femu_slice_t raw_bytes = femu_slice_from_bytes((const uint8_t *)"", 0U);
-      if (ex_meta.data_b64.len > 0U &&
-          femu_base64_std_decode(ex_meta.data_b64, arena, &raw_bytes) != FEMU_CRYPTO_OK) {
+      femu_btree_attachment_t *attached = NULL;
+      if (femu_btree_get_attached(&svc->storage_store, skey, NULL, &attached) && attached != NULL) {
+        const se_blob_t *blob = (const se_blob_t *)attached;
+        if (!se_blob_read(blob, 0U, blob->len, arena, &raw_bytes)) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+      } else if (ex_meta.data_b64.len > 0U &&
+                 femu_base64_std_decode(ex_meta.data_b64, arena, &raw_bytes) != FEMU_CRYPTO_OK) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       const char *ct_cstr = "application/octet-stream";
@@ -3294,14 +3311,6 @@ static bool se_upload_name_ok(se_ctx_t *c, femu_slice_t bucket, femu_slice_t nam
   *c->ct = "text/html; charset=UTF-8";
   return false;
 }
-
-struct femu_storage_blob {
-  femu_btree_attachment_t attachment;
-  size_t references;
-  int fd;
-  size_t len;
-  char path[];
-};
 
 static void se_blob_retain(femu_btree_attachment_t *a) {
   ((se_blob_t *)a)->references++;
@@ -4866,8 +4875,12 @@ static bool se_principal(se_ctx_t *c, bool gcs) {
   femu_slice_t presented = femu_slice_from_cstr("");
   bool has_auth = se_hdr(c, "authorization", &presented);
   bool owner_credential = has_auth && se_is(presented, "Bearer owner");
-  bool refused = gcs && se_strict_bearer_refused(c, owner_credential, has_auth, presented);
+  bool refused = gcs && c->emu && se_strict_bearer_refused(c, owner_credential, has_auth, presented);
   bool app = !refused && se_ac_gate(c);
+  if (gcs && !c->emu && app && !owner_credential) {
+    (void)femu_services_reply_svc_err(FEMU_SVC_ERR_PERMISSION_DENIED, c->arena, c->status, c->reason, c->ct, c->body);
+    return false;
+  }
   bool bucket = app && se_bucket_gate(c);
   uint32_t path = femu_storage_principal_path(gcs, refused, app, bucket);
   if (path == 1U) {
@@ -9238,7 +9251,8 @@ bool femu_storage_serve_http1(femu_services_t *svc,
                               femu_http_header_t *out_headers,
                               size_t out_header_cap,
                               size_t *out_header_count,
-                              femu_slice_t *out_body) {
+                              femu_slice_t *out_body,
+                              bool dedicated_storage_port) {
   femu_qparams_t qp;
   femu_svc_parse_qparams(req->query_raw, arena, &qp);
   se_ctx_t c;
@@ -9249,6 +9263,7 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   c.project = default_project_id;
   c.now = now;
   c.arena = arena;
+  c.emu = dedicated_storage_port;
   c.status = out_status;
   c.reason = out_reason;
   c.ct = out_content_type;

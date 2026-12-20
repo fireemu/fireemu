@@ -1227,7 +1227,7 @@ static void test_server_infra_fault_engine(void) {
   size_t count;
   femu_slice_t body;
   CHECK(femu_storage_serve_http1(svc, &read, project, (femu_i128_t){0}, &srv->scratch_arena, &status, &reason,
-                                 &ct, headers, 32, &count, &body));
+                                 &ct, headers, 32, &count, &body, true));
   CHECK(status == 429);
   for (unsigned i = 0; i < 1001; i++) {
     femu_fault_t result = femu_fault_decide(svc, project, "storage.read", NULL, NULL);

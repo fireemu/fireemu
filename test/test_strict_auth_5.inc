@@ -2655,7 +2655,7 @@ static uint16_t sa5_storage_read(sac_env_t *e, const char *token) {
   size_t xhc = 0U;
   uint16_t st = 0U;
   femu_slice_t body;
-  CHECK(femu_storage_serve_http1(&e->svc, &req, femu_slice_from_cstr("p1"), e->c.now, &e->arena, &st, &reason, &ct, xh, 40U, &xhc, &body));
+  CHECK(femu_storage_serve_http1(&e->svc, &req, femu_slice_from_cstr("p1"), e->c.now, &e->arena, &st, &reason, &ct, xh, 40U, &xhc, &body, true));
   return st;
 }
 
@@ -2707,7 +2707,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_key_lifecycle(void) {
       size_t xhc = 0U;
       uint16_t st = 0U;
       femu_slice_t body;
-      CHECK(femu_storage_serve_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &reason, &ct, xh, 40U, &xhc, &body) &&
+      CHECK(femu_storage_serve_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &reason, &ct, xh, 40U, &xhc, &body, true) &&
             st == 200U);
     }
     if (!restore) {

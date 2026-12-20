@@ -305,6 +305,7 @@ typedef struct {
 
 typedef struct {
   uint32_t parent_scope_id; /* `UINT32_MAX` for root */
+  uint32_t cap_bind_count;  /* Lexical outer match captures visible in this scope */
 } cel_scope_info_t;
 
 /* A hash index from a key to an entry id (functions by scope and name, string constants by pointer and length), so
@@ -348,6 +349,7 @@ struct femu_cel_ruleset {
   /* Reference `ast::LoneSurrogates::Production` (the strict profile): halves cut from surrogate pairs become
    * `Fragment` (or error when combined with other text) and regexes reject lone-surrogate patterns / replace / split. */
   bool lone_surrogates_production;
+  femu_cel_err_t compile_err;
 };
 
 /* --- Lexer & Recursive-Descent Parser --- */
@@ -964,7 +966,12 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
   cel_ast_expr_t *e = parse_primary(p);
   if (e == NULL) return NULL;
 
+  uint32_t chain = 0U;
   for (;;) {
+    if (++chain > 256U) {
+      p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, p->pos);
+      return NULL;
+    }
     size_t save = p->pos;
     cel_tok_t t;
     if (!next_token(p, &t)) return NULL;
@@ -1349,7 +1356,7 @@ static int32_t fn_in_scope(const femu_cel_ruleset_t *rs, uint32_t scope_id, femu
   return -1;
 }
 
-static uint32_t alloc_scope(femu_cel_ruleset_t *rs, uint32_t parent) {
+static uint32_t alloc_scope(femu_cel_ruleset_t *rs, uint32_t parent, uint32_t cap_bind_count) {
   if (rs->scope_count == rs->scope_cap) {
     uint32_t cap = femu_cel_grown_cap(rs->scope_cap);
     if (cap <= rs->scope_cap) return UINT32_MAX;
@@ -1360,6 +1367,7 @@ static uint32_t alloc_scope(femu_cel_ruleset_t *rs, uint32_t parent) {
   }
   uint32_t id = rs->scope_count++;
   rs->scopes[id].parent_scope_id = parent;
+  rs->scopes[id].cap_bind_count = cap_bind_count;
   return id;
 }
 
@@ -1589,7 +1597,7 @@ static bool parse_match_block(cel_parser_t *p,
     return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_MATCH_LIMIT, m_at);
   }
 
-  uint32_t my_scope = alloc_scope(p->rs, parent_scope_id);
+  uint32_t my_scope = alloc_scope(p->rs, parent_scope_id, new_caps);
   if (my_scope == UINT32_MAX) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, m_at);
 
   if (!expect_punct(p, '{')) return false;
@@ -2137,9 +2145,11 @@ static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_as
         return add_str_const(rs, cal->u.member_v.name, &midx) &&
                emit_bc(rs, BC_CALL_METHOD, 0U, (uint16_t)e->u.call_v.argc, midx, rslot, NULL);
       }
+      rs->compile_err = FEMU_CEL_ERR_SYNTAX;
       return false;
     }
   }
+  rs->compile_err = FEMU_CEL_ERR_SYNTAX;
   return false;
 }
 
@@ -2210,7 +2220,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
   rs->rules_version = 1U;
   rs->lone_surrogates_production = lone_surrogates_production;
 
-  uint32_t top_scope = alloc_scope(rs, UINT32_MAX);
+  uint32_t top_scope = alloc_scope(rs, UINT32_MAX, 0U);
   if (top_scope == UINT32_MAX) {
     femu_cel_destroy(rs);
     return FEMU_CEL_ERR_OOM;
@@ -2304,7 +2314,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
       goto fail;
     }
 
-    uint32_t svc_scope = alloc_scope(rs, top_scope);
+    uint32_t svc_scope = alloc_scope(rs, top_scope, 0U);
     if (svc_scope == UINT32_MAX) {
       p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_OOM, kw_at);
       goto fail;
@@ -2377,21 +2387,24 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
       fn->lets[l].entry_pc = rs->code_count;
       if (!compile_expr_bc(rs, fn->scope_id, fn->let_asts[l]) ||
           !emit_bc(rs, BC_RET, 1U, 0U, 0U, 0U, NULL)) {
+        femu_cel_err_t cerr = rs->compile_err != FEMU_CEL_OK ? rs->compile_err : FEMU_CEL_ERR_OOM;
         femu_cel_destroy(rs);
-        return FEMU_CEL_ERR_OOM;
+        return cerr;
       }
     }
     fn->body_pc = rs->code_count;
     if (!compile_expr_bc(rs, fn->scope_id, fn->body_ast) ||
         !emit_bc(rs, BC_RET, 0U, 0U, 0U, 0U, NULL)) {
+      femu_cel_err_t cerr = rs->compile_err != FEMU_CEL_OK ? rs->compile_err : FEMU_CEL_ERR_OOM;
       femu_cel_destroy(rs);
-      return FEMU_CEL_ERR_OOM;
+      return cerr;
     }
   }
   for (uint32_t s = 0U; s < rs->service_count; s++) {
     if (!compile_match_blocks_bc(rs, rs->services[s].blocks, rs->services[s].block_count)) {
+      femu_cel_err_t cerr = rs->compile_err != FEMU_CEL_OK ? rs->compile_err : FEMU_CEL_ERR_OOM;
       femu_cel_destroy(rs);
-      return FEMU_CEL_ERR_OOM;
+      return cerr;
     }
   }
 
@@ -2584,8 +2597,11 @@ static const femu_cel_val_t *cel_map_lookup(const femu_cel_val_t *m, femu_slice_
   return NULL;
 }
 
-static bool cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b);
-static bool cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b);
+#define CEL_EQ_MAX_STEPS 100000U
+enum { CEL_EQ_FALSE = 0, CEL_EQ_TRUE = 1, CEL_EQ_SOFT_ERR = 2, CEL_EQ_HARD_ERR = 3 };
+
+static int cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps);
+static int cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps);
 
 /* Exact `int64` vs `double` comparison via Z3-proved 80-bit `femu_encode_*_number_key` */
 static bool cel_cmp_numbers(const femu_cel_val_t *a, const femu_cel_val_t *b, int *out_cmp) {
@@ -2607,100 +2623,144 @@ static bool cel_cmp_numbers(const femu_cel_val_t *a, const femu_cel_val_t *b, in
 
 static int cel_map_diff_key_class(const femu_cel_val_t *lm,
                                   const femu_cel_val_t *rm,
-                                  femu_slice_t key) {
+                                  femu_slice_t key,
+                                  uint32_t *steps) {
   const femu_cel_val_t *lv = cel_map_lookup(lm, key);
   const femu_cel_val_t *rv = cel_map_lookup(rm, key);
-  return femu_cel_key_class(lv != NULL, rv != NULL, lv != NULL && rv != NULL && cel_values_equal(lv, rv));
+  if (lv == NULL || rv == NULL) {
+    return femu_cel_key_class(lv != NULL, rv != NULL, false);
+  }
+  int eq = cel_values_equal(lv, rv, steps);
+  if (eq == CEL_EQ_HARD_ERR) return -2;
+  if (eq == CEL_EQ_SOFT_ERR) return -1;
+  return femu_cel_key_class(true, true, eq == CEL_EQ_TRUE);
 }
 
-static bool cel_map_diff_equal(const femu_cel_val_t *a, const femu_cel_val_t *b) {
+static int cel_map_diff_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps) {
   const femu_cel_val_t *maps[4] = {
       a->u.diff_v.lhs_map,
       a->u.diff_v.rhs_map,
       b->u.diff_v.lhs_map,
       b->u.diff_v.rhs_map,
   };
+  static const int8_t k_res[6][6] = {
+      {CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_TRUE,     CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_TRUE,     CEL_EQ_FALSE,    CEL_EQ_FALSE},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_TRUE,     CEL_EQ_FALSE},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_TRUE},
+  };
   for (size_t m = 0U; m < 4U; m++) {
     for (size_t i = 0U; i < maps[m]->u.map_v.count; i++) {
       femu_slice_t key = maps[m]->u.map_v.entries[i].key;
-      if (cel_map_diff_key_class(maps[0], maps[1], key) !=
-          cel_map_diff_key_class(maps[2], maps[3], key)) {
-        return false;
-      }
+      int lc = cel_map_diff_key_class(maps[0], maps[1], key, steps);
+      int rc = cel_map_diff_key_class(maps[2], maps[3], key, steps);
+      int res = k_res[lc + 2][rc + 2];
+      if (res != CEL_EQ_TRUE) return res;
     }
   }
-  return true;
+  return CEL_EQ_TRUE;
 }
 
 /* Container element equality (`eval.rs:5562`: `[1] == [1.0]` is `false`) */
-static bool cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b) {
+static int cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps) {
+  if (++(*steps) > CEL_EQ_MAX_STEPS) return CEL_EQ_HARD_ERR;
+  if (a->kind == FEMU_CEL_VAL_HARD_ERR || b->kind == FEMU_CEL_VAL_HARD_ERR) return CEL_EQ_HARD_ERR;
+  if (a->kind == FEMU_CEL_VAL_SOFT_ERR || b->kind == FEMU_CEL_VAL_SOFT_ERR) return CEL_EQ_SOFT_ERR;
+  if (a->kind == FEMU_CEL_VAL_PARTIAL_MAP || b->kind == FEMU_CEL_VAL_PARTIAL_MAP) return CEL_EQ_SOFT_ERR;
   switch (femu_cel_strict_form((uint32_t)a->kind, (uint32_t)b->kind)) {
     case 1U:
-      return true;
+      return CEL_EQ_TRUE;
     case 2U:
-      return a->u.bool_v == b->u.bool_v;
+      return a->u.bool_v == b->u.bool_v ? CEL_EQ_TRUE : CEL_EQ_FALSE;
     case 3U:
-      return a->u.int_v == b->u.int_v;
+      return a->u.int_v == b->u.int_v ? CEL_EQ_TRUE : CEL_EQ_FALSE;
     case 4U:
-      return !isnan(a->u.float_v) && !isnan(b->u.float_v) && a->u.float_v == b->u.float_v;
+      return (!isnan(a->u.float_v) && !isnan(b->u.float_v) && a->u.float_v == b->u.float_v) ? CEL_EQ_TRUE : CEL_EQ_FALSE;
     case 5U:
-      return femu_slice_eq(a->u.slice_v, b->u.slice_v);
+      return femu_slice_eq(a->u.slice_v, b->u.slice_v) ? CEL_EQ_TRUE : CEL_EQ_FALSE;
     case 6U:
-      return a->u.fragment_u16 == b->u.fragment_u16;
+      return a->u.fragment_u16 == b->u.fragment_u16 ? CEL_EQ_TRUE : CEL_EQ_FALSE;
     case 7U:
-      return femu_i128_eq(a->u.time_ns, b->u.time_ns);
+      return femu_i128_eq(a->u.time_ns, b->u.time_ns) ? CEL_EQ_TRUE : CEL_EQ_FALSE;
     case 8U:
-      return a->u.latlng_v.latitude == b->u.latlng_v.latitude &&
-             a->u.latlng_v.longitude == b->u.latlng_v.longitude;
+      return (a->u.latlng_v.latitude == b->u.latlng_v.latitude &&
+              a->u.latlng_v.longitude == b->u.latlng_v.longitude) ? CEL_EQ_TRUE : CEL_EQ_FALSE;
     case 9U:
-      if (a->u.path_v.count != b->u.path_v.count) return false;
+      if (a->u.path_v.count != b->u.path_v.count) return CEL_EQ_FALSE;
       for (size_t i = 0U; i < a->u.path_v.count; i++) {
-        if (!femu_slice_eq(a->u.path_v.segs[i], b->u.path_v.segs[i])) return false;
+        if (!femu_slice_eq(a->u.path_v.segs[i], b->u.path_v.segs[i])) return CEL_EQ_FALSE;
       }
-      return true;
-    case 10U:
-      if (a->u.list_v.count != b->u.list_v.count) return false;
+      return CEL_EQ_TRUE;
+    case 10U: {
+      if (a->u.list_v.count != b->u.list_v.count) return CEL_EQ_FALSE;
+      bool saw_soft = false;
       for (size_t i = 0U; i < a->u.list_v.count; i++) {
-        if (!cel_strict_equal(&a->u.list_v.items[i], &b->u.list_v.items[i])) return false;
+        int r = cel_strict_equal(&a->u.list_v.items[i], &b->u.list_v.items[i], steps);
+        if (r == CEL_EQ_HARD_ERR) return CEL_EQ_HARD_ERR;
+        if (r == CEL_EQ_SOFT_ERR) saw_soft = true;
+        else if (r == CEL_EQ_FALSE) return CEL_EQ_FALSE;
       }
-      return true;
+      return saw_soft ? CEL_EQ_SOFT_ERR : CEL_EQ_TRUE;
+    }
     case 11U:
-      return cel_values_equal(a, b);
-    case 12U:
-      if (a->u.map_v.count != b->u.map_v.count) return false;
+      return cel_values_equal(a, b, steps);
+    case 12U: {
+      if (a->u.map_v.count != b->u.map_v.count) return CEL_EQ_FALSE;
+      bool saw_soft = false;
       for (size_t i = 0U; i < a->u.map_v.count; i++) {
         const femu_cel_val_t *other = cel_map_lookup(b, a->u.map_v.entries[i].key);
-        if (other == NULL || !cel_strict_equal(a->u.map_v.entries[i].val, other)) return false;
+        if (other == NULL) return CEL_EQ_FALSE;
+        int r = cel_strict_equal(a->u.map_v.entries[i].val, other, steps);
+        if (r == CEL_EQ_HARD_ERR) return CEL_EQ_HARD_ERR;
+        if (r == CEL_EQ_SOFT_ERR) saw_soft = true;
+        else if (r == CEL_EQ_FALSE) return CEL_EQ_FALSE;
       }
-      return true;
+      return saw_soft ? CEL_EQ_SOFT_ERR : CEL_EQ_TRUE;
+    }
     case 13U:
-      return cel_map_diff_equal(a, b);
+      return cel_map_diff_equal(a, b, steps);
     default:
-      return false;
+      return CEL_EQ_FALSE;
   }
 }
 
-static bool cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b) {
+static int cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps) {
+  uint32_t local_steps = 0U;
+  if (steps == NULL) steps = &local_steps;
+  if (++(*steps) > CEL_EQ_MAX_STEPS) return CEL_EQ_HARD_ERR;
+  if (a->kind == FEMU_CEL_VAL_HARD_ERR || b->kind == FEMU_CEL_VAL_HARD_ERR) return CEL_EQ_HARD_ERR;
+  if (a->kind == FEMU_CEL_VAL_SOFT_ERR || b->kind == FEMU_CEL_VAL_SOFT_ERR) return CEL_EQ_SOFT_ERR;
+  if (a->kind == FEMU_CEL_VAL_PARTIAL_MAP || b->kind == FEMU_CEL_VAL_PARTIAL_MAP) return CEL_EQ_SOFT_ERR;
   uint32_t route = femu_cel_equal_route((uint32_t)a->kind, (uint32_t)b->kind);
   if (route == 0U) {
     int cmp = 0;
-    return cel_cmp_numbers(a, b, &cmp) && cmp == 0;
+    return (cel_cmp_numbers(a, b, &cmp) && cmp == 0) ? CEL_EQ_TRUE : CEL_EQ_FALSE;
   }
   if (route == 1U) {
-    if (a->u.list_v.count != b->u.list_v.count) return false;
+    if (a->u.list_v.count != b->u.list_v.count) return CEL_EQ_FALSE;
+    bool outer_soft = false;
     for (size_t i = 0U; i < a->u.list_v.count; i++) {
       bool hit = false;
+      bool elem_soft = false;
       for (size_t j = 0U; j < b->u.list_v.count; j++) {
-        if (cel_values_equal(&a->u.list_v.items[i], &b->u.list_v.items[j])) {
+        int r = cel_values_equal(&a->u.list_v.items[i], &b->u.list_v.items[j], steps);
+        if (r == CEL_EQ_HARD_ERR) return CEL_EQ_HARD_ERR;
+        if (r == CEL_EQ_TRUE) {
           hit = true;
           break;
         }
+        if (r == CEL_EQ_SOFT_ERR) elem_soft = true;
       }
-      if (!hit) return false;
+      if (!hit) {
+        if (elem_soft) outer_soft = true;
+        else return CEL_EQ_FALSE;
+      }
     }
-    return true;
+    return outer_soft ? CEL_EQ_SOFT_ERR : CEL_EQ_TRUE;
   }
-  return cel_strict_equal(a, b);
+  return cel_strict_equal(a, b, steps);
 }
 
 static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, int *out_cmp) {
@@ -2789,7 +2849,10 @@ static femu_cel_val_t build_dedup_set(const femu_cel_val_t *src_items,
   for (size_t i = 0U; i < count; i++) {
     bool dup = false;
     for (size_t j = 0U; j < ucnt; j++) {
-      if (cel_values_equal(&arr[j], &src_items[i])) {
+      int eq = cel_values_equal(&arr[j], &src_items[i], NULL);
+      if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+      if (eq == CEL_EQ_SOFT_ERR) return make_soft_err();
+      if (eq == CEL_EQ_TRUE) {
         dup = true;
         break;
       }
@@ -3592,13 +3655,15 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       /* Upper case (`hash.rs:40`) */
       static const char k_hex[] = "0123456789ABCDEF";
       size_t n = recv->u.slice_v.len;
-      uint8_t *hex = (uint8_t *)femu_arena_alloc(vm->arena, n == 0U ? 1U : n * 2U);
+      size_t hex_len = 0U;
+      if (__builtin_mul_overflow(n, 2U, &hex_len)) return make_hard_err();
+      uint8_t *hex = (uint8_t *)femu_arena_alloc(vm->arena, hex_len == 0U ? 1U : hex_len);
       if (hex == NULL) return make_hard_err();
       for (size_t i = 0U; i < n; i++) {
         hex[i * 2U] = (uint8_t)k_hex[recv->u.slice_v.ptr[i] >> 4U];
         hex[i * 2U + 1U] = (uint8_t)k_hex[recv->u.slice_v.ptr[i] & 0x0FU];
       }
-      return make_str_val(femu_slice_from_bytes(hex, n * 2U));
+      return make_str_val(femu_slice_from_bytes(hex, hex_len));
     }
     return make_soft_err();
   }
@@ -3656,32 +3721,52 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
 
       if (is_set || args[0].kind == FEMU_CEL_VAL_LIST) {
         if (femu_slice_eq(mname, femu_slice_from_cstr("hasAll"))) {
+          bool outer_soft = false;
           for (size_t j = 0U; j < b_cnt; j++) {
             bool hit = false;
+            bool saw_soft = false;
             for (size_t i = 0U; i < a_cnt; i++) {
-              if (cel_values_equal(&a_items[i], &b_items[j])) { hit = true; break; }
+              int eq = cel_values_equal(&a_items[i], &b_items[j], NULL);
+              if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+              if (eq == CEL_EQ_TRUE) { hit = true; break; }
+              if (eq == CEL_EQ_SOFT_ERR) saw_soft = true;
             }
-            if (!hit) return make_bool_val(false);
+            if (!hit) {
+              if (saw_soft) outer_soft = true;
+              else return make_bool_val(false);
+            }
           }
-          return make_bool_val(true);
+          return outer_soft ? make_soft_err() : make_bool_val(true);
         }
         if (femu_slice_eq(mname, femu_slice_from_cstr("hasAny"))) {
+          bool saw_soft = false;
           for (size_t j = 0U; j < b_cnt; j++) {
             for (size_t i = 0U; i < a_cnt; i++) {
-              if (cel_values_equal(&a_items[i], &b_items[j])) return make_bool_val(true);
+              int eq = cel_values_equal(&a_items[i], &b_items[j], NULL);
+              if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+              if (eq == CEL_EQ_TRUE) return make_bool_val(true);
+              if (eq == CEL_EQ_SOFT_ERR) saw_soft = true;
             }
           }
-          return make_bool_val(false);
+          return saw_soft ? make_soft_err() : make_bool_val(false);
         }
         if (femu_slice_eq(mname, femu_slice_from_cstr("hasOnly"))) {
+          bool outer_soft = false;
           for (size_t i = 0U; i < a_cnt; i++) {
             bool hit = false;
+            bool saw_soft = false;
             for (size_t j = 0U; j < b_cnt; j++) {
-              if (cel_values_equal(&a_items[i], &b_items[j])) { hit = true; break; }
+              int eq = cel_values_equal(&a_items[i], &b_items[j], NULL);
+              if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+              if (eq == CEL_EQ_TRUE) { hit = true; break; }
+              if (eq == CEL_EQ_SOFT_ERR) saw_soft = true;
             }
-            if (!hit) return make_bool_val(false);
+            if (!hit) {
+              if (saw_soft) outer_soft = true;
+              else return make_bool_val(false);
+            }
           }
-          return make_bool_val(true);
+          return outer_soft ? make_soft_err() : make_bool_val(true);
         }
       }
       if (is_set && args[0].kind == FEMU_CEL_VAL_SET) {
@@ -3691,14 +3776,19 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
           size_t k = 0U;
           for (size_t i = 0U; i < a_cnt; i++) {
             for (size_t j = 0U; j < b_cnt; j++) {
-              if (cel_values_equal(&a_items[i], &b_items[j])) { tmp[k++] = a_items[i]; break; }
+              int eq = cel_values_equal(&a_items[i], &b_items[j], NULL);
+              if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+              if (eq == CEL_EQ_SOFT_ERR) return make_soft_err();
+              if (eq == CEL_EQ_TRUE) { tmp[k++] = a_items[i]; break; }
             }
           }
           return build_dedup_set(tmp, k, vm->arena);
         }
         if (femu_slice_eq(mname, femu_slice_from_cstr("union"))) {
-          size_t tot = a_cnt + b_cnt;
-          femu_cel_val_t *tmp = (femu_cel_val_t *)femu_arena_alloc(vm->arena, (tot == 0U ? 1U : tot) * sizeof(femu_cel_val_t));
+          size_t tot = 0U;
+          if (__builtin_add_overflow(a_cnt, b_cnt, &tot)) return make_hard_err();
+          uint64_t bytes = femu_cel_array_bytes(tot == 0U ? 1U : tot, sizeof(femu_cel_val_t), (uint64_t)SIZE_MAX);
+          femu_cel_val_t *tmp = bytes == 0U ? NULL : (femu_cel_val_t *)femu_arena_alloc(vm->arena, (size_t)bytes);
           if (tmp == NULL) return make_hard_err();
           if (a_cnt > 0U) memcpy(tmp, a_items, a_cnt * sizeof(femu_cel_val_t));
           if (b_cnt > 0U) memcpy(tmp + a_cnt, b_items, b_cnt * sizeof(femu_cel_val_t));
@@ -3711,7 +3801,10 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
           for (size_t i = 0U; i < a_cnt; i++) {
             bool hit = false;
             for (size_t j = 0U; j < b_cnt; j++) {
-              if (cel_values_equal(&a_items[i], &b_items[j])) { hit = true; break; }
+              int eq = cel_values_equal(&a_items[i], &b_items[j], NULL);
+              if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+              if (eq == CEL_EQ_SOFT_ERR) return make_soft_err();
+              if (eq == CEL_EQ_TRUE) { hit = true; break; }
             }
             if (!hit) tmp[k++] = a_items[i];
           }
@@ -3726,7 +3819,10 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
         for (size_t i = 0U; i < a_cnt; i++) {
           bool hit = false;
           for (size_t j = 0U; j < b_cnt; j++) {
-            if (cel_values_equal(&a_items[i], &b_items[j])) { hit = true; break; }
+            int eq = cel_values_equal(&a_items[i], &b_items[j], NULL);
+            if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+            if (eq == CEL_EQ_SOFT_ERR) return make_soft_err();
+            if (eq == CEL_EQ_TRUE) { hit = true; break; }
           }
           if (!hit) tmp[k++] = a_items[i];
         }
@@ -3739,8 +3835,10 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       }
       if (!is_set && args[0].kind == FEMU_CEL_VAL_LIST &&
           femu_slice_eq(mname, femu_slice_from_cstr("concat"))) {
-        size_t tot = a_cnt + b_cnt;
-        femu_cel_val_t *tmp = (femu_cel_val_t *)femu_arena_alloc(vm->arena, (tot == 0U ? 1U : tot) * sizeof(femu_cel_val_t));
+        size_t tot = 0U;
+        if (__builtin_add_overflow(a_cnt, b_cnt, &tot)) return make_hard_err();
+        uint64_t bytes = femu_cel_array_bytes(tot == 0U ? 1U : tot, sizeof(femu_cel_val_t), (uint64_t)SIZE_MAX);
+        femu_cel_val_t *tmp = bytes == 0U ? NULL : (femu_cel_val_t *)femu_arena_alloc(vm->arena, (size_t)bytes);
         if (tmp == NULL) return make_hard_err();
         if (a_cnt > 0U) memcpy(tmp, a_items, a_cnt * sizeof(femu_cel_val_t));
         if (b_cnt > 0U) memcpy(tmp + a_cnt, b_items, b_cnt * sizeof(femu_cel_val_t));
@@ -3751,6 +3849,17 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
         lv.u.list_v.count = tot;
         return lv;
       }
+    }
+    return make_soft_err();
+  }
+
+  /* Partial Map methods (used for query constraint authorization) */
+  if (recv->kind == FEMU_CEL_VAL_PARTIAL_MAP) {
+    if (argc == 2U && femu_slice_eq(mname, femu_slice_from_cstr("get")) &&
+        args[0].kind == FEMU_CEL_VAL_STRING &&
+        !cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len)) {
+      const femu_cel_val_t *found = cel_map_lookup(recv, args[0].u.slice_v);
+      return found != NULL ? *found : make_soft_err();
     }
     return make_soft_err();
   }
@@ -3857,10 +3966,15 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       const femu_cel_val_t *rv = cel_map_lookup(rm, key);
       if (rv == NULL) {
         if (want_added) keys[k++] = make_str_val(key);
-      } else if (cel_values_equal(lv, rv)) {
-        if (want_unchanged) keys[k++] = make_str_val(key);
       } else {
-        if (want_changed) keys[k++] = make_str_val(key);
+        int eq = cel_values_equal(lv, rv, NULL);
+        if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+        if (eq == CEL_EQ_SOFT_ERR) return make_soft_err();
+        if (eq == CEL_EQ_TRUE) {
+          if (want_unchanged) keys[k++] = make_str_val(key);
+        } else {
+          if (want_changed) keys[k++] = make_str_val(key);
+        }
       }
     }
     if (want_removed) {
@@ -4015,16 +4129,18 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
   }
 
   switch (op) {
-    case CEL_BOP_EQ:
-      if (a->kind == FEMU_CEL_VAL_PARTIAL_MAP || b->kind == FEMU_CEL_VAL_PARTIAL_MAP) {
-        return make_soft_err();
-      }
-      return make_bool_val(cel_values_equal(a, b));
-    case CEL_BOP_NE:
-      if (a->kind == FEMU_CEL_VAL_PARTIAL_MAP || b->kind == FEMU_CEL_VAL_PARTIAL_MAP) {
-        return make_soft_err();
-      }
-      return make_bool_val(!cel_values_equal(a, b));
+    case CEL_BOP_EQ: {
+      int eq = cel_values_equal(a, b, NULL);
+      if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+      if (eq == CEL_EQ_SOFT_ERR) return make_soft_err();
+      return make_bool_val(eq == CEL_EQ_TRUE);
+    }
+    case CEL_BOP_NE: {
+      int eq = cel_values_equal(a, b, NULL);
+      if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+      if (eq == CEL_EQ_SOFT_ERR) return make_soft_err();
+      return make_bool_val(eq == CEL_EQ_FALSE);
+    }
     case CEL_BOP_LT:
     case CEL_BOP_LE:
     case CEL_BOP_GT:
@@ -4038,10 +4154,14 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
     }
     case CEL_BOP_IN: {
       if (b->kind == FEMU_CEL_VAL_LIST || b->kind == FEMU_CEL_VAL_SET) {
+        bool saw_soft = false;
         for (size_t i = 0U; i < b->u.list_v.count; i++) {
-          if (cel_values_equal(a, &b->u.list_v.items[i])) return make_bool_val(true);
+          int eq = cel_values_equal(a, &b->u.list_v.items[i], NULL);
+          if (eq == CEL_EQ_HARD_ERR) return make_hard_err();
+          if (eq == CEL_EQ_TRUE) return make_bool_val(true);
+          if (eq == CEL_EQ_SOFT_ERR) saw_soft = true;
         }
-        return make_bool_val(false);
+        return saw_soft ? make_soft_err() : make_bool_val(false);
       }
       if (b->kind == FEMU_CEL_VAL_MAP && a->kind == FEMU_CEL_VAL_STRING &&
           !cel_text_has_lone_unit(a->u.slice_v.ptr, a->u.slice_v.len)) {
@@ -4072,7 +4192,9 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
             b->u.slice_v.ptr[0] == 0xEDU &&
             b->u.slice_v.ptr[1] >= 0xB0U && b->u.slice_v.ptr[1] <= 0xBFU &&
             b->u.slice_v.ptr[2] >= 0x80U && b->u.slice_v.ptr[2] <= 0xBFU;
-        size_t tot = boundary_pair ? (alen + blen - 2U) : (alen + blen);
+        size_t tot = 0U;
+        if (__builtin_add_overflow(alen, blen, &tot)) return make_hard_err();
+        if (boundary_pair) tot -= 2U;
         uint8_t *buf = (uint8_t *)femu_arena_alloc(vm->arena, tot == 0U ? 1U : tot);
         if (buf == NULL) return make_hard_err();
         if (boundary_pair) {
@@ -4089,8 +4211,10 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
         return make_str_val(femu_slice_from_bytes(buf, tot));
       }
       if (a->kind == FEMU_CEL_VAL_LIST && b->kind == FEMU_CEL_VAL_LIST) {
-        size_t tot = a->u.list_v.count + b->u.list_v.count;
-        femu_cel_val_t *arr = (femu_cel_val_t *)femu_arena_alloc(vm->arena, (tot == 0U ? 1U : tot) * sizeof(femu_cel_val_t));
+        size_t tot = 0U;
+        if (__builtin_add_overflow(a->u.list_v.count, b->u.list_v.count, &tot)) return make_hard_err();
+        uint64_t bytes = femu_cel_array_bytes(tot == 0U ? 1U : tot, sizeof(femu_cel_val_t), (uint64_t)SIZE_MAX);
+        femu_cel_val_t *arr = bytes == 0U ? NULL : (femu_cel_val_t *)femu_arena_alloc(vm->arena, (size_t)bytes);
         if (arr == NULL) return make_hard_err();
         if (a->u.list_v.count > 0U) memcpy(arr, a->u.list_v.items, a->u.list_v.count * sizeof(femu_cel_val_t));
         if (b->u.list_v.count > 0U) memcpy(arr + a->u.list_v.count, b->u.list_v.items, b->u.list_v.count * sizeof(femu_cel_val_t));
@@ -4753,6 +4877,7 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
             }
           } else {
             femu_cel_val_t sv = eval_global_builtin(vm, femu_slice_from_cstr("string"), &base[i], 1U);
+            if (sv.kind == FEMU_CEL_VAL_HARD_ERR) return make_hard_err();
             if (sv.kind != FEMU_CEL_VAL_STRING || sv.u.slice_v.len == 0U) {
               soft = true;
               continue;
@@ -4827,7 +4952,8 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           fr->lets[l].entry_pc = fn->lets[l].entry_pc;
           fr->lets[l].visible_lets = l;
         }
-        fr->cap_bind_count = vm->match_bind_count;
+        uint32_t lex_caps = (fn->scope_id < vm->rs->scope_count) ? vm->rs->scopes[fn->scope_id].cap_bind_count : 0U;
+        fr->cap_bind_count = lex_caps < vm->match_bind_count ? lex_caps : vm->match_bind_count;
         vm->user_call_depth++;
         if (vm->max_call_depth < vm->user_call_depth) vm->max_call_depth = vm->user_call_depth;
         pc = fn->body_pc;
@@ -5462,6 +5588,10 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
     req->coverage->serial++;
     req->coverage->evaluated_line = 0;
   }
+  size_t saved_arena_max = arena->max_total_bytes;
+  const size_t cel_budget = (size_t)64U << 20;
+  size_t cel_cap = arena->total_used <= SIZE_MAX - cel_budget ? arena->total_used + cel_budget : SIZE_MAX;
+  if (cel_cap < arena->max_total_bytes) arena->max_total_bytes = cel_cap;
   uint8_t agg = 0U;
   for (uint32_t s = 0U; s < rules->service_count; s++) {
     if (rules->services[s].kind != req->service) continue;
@@ -5479,6 +5609,7 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
     agg = femu_cel_service_result(agg, vm->doc_budget_raised);
     if (agg == 1U || agg == 3U) break;
   }
+  arena->max_total_bytes = saved_arena_max;
 
   out_res->expressions_evaluated = vm->expr_used;
   out_res->max_call_depth = vm->max_call_depth;

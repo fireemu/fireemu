@@ -96,7 +96,7 @@ static uint16_t s7b_send(s2_env_t *s, const char *project, const char *method, c
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
   CHECK(femu_storage_serve_http1(&s->e.svc, &req, femu_slice_from_cstr(project), femu_i128_from_sec_nanos(S2_START, 0U),
-                                 &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+                                 &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   CHECK(reason != NULL);
   return g_s2.status;
 }
@@ -590,7 +590,7 @@ static uint16_t s7b_w1_read(w1_env_t *x, const char *authz, char *hdrs, size_t c
   size_t xhc = 0U;
   x->st_status = 0U;
   CHECK(femu_storage_serve_http1(&x->e.svc, &req, femu_slice_from_cstr("p1"), x->e.c.now, &x->e.arena, &x->st_status, &reason,
-                                 &ct, xh, 40U, &xhc, &x->st_body));
+                                 &ct, xh, 40U, &xhc, &x->st_body, true));
   size_t at = 0U;
   hdrs[0] = '\0';
   if (ct != NULL) at += (size_t)snprintf(hdrs + at, cap - at, "content-type: %s\n", ct);
