@@ -2710,7 +2710,13 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     srv->services.current_remote_peer = c->remote_peer;
     uint64_t minted = 0U;
     uint64_t *previous_handoff = srv->services.rest_handoff;
+    const femu_rest_path_t *prev_rp = srv->services.pre_parsed_rp;
+    femu_wire_err_t prev_rp_err = srv->services.pre_parsed_rp_err;
+    femu_slice_t prev_rp_raw = srv->services.pre_parsed_rp_raw;
     srv->services.rest_handoff = &minted;
+    srv->services.pre_parsed_rp = &rp;
+    srv->services.pre_parsed_rp_err = pe;
+    srv->services.pre_parsed_rp_raw = req->path_raw;
     bool handled_http1 = femu_services_dispatch_http1(&srv->services,
                                                       dispatched_req,
                                                       femu_slice_from_cstr(srv->project_id),
@@ -2722,6 +2728,9 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                                       extra,
                                                       &extra_cnt,
                                                       &rbody);
+    srv->services.pre_parsed_rp = prev_rp;
+    srv->services.pre_parsed_rp_err = prev_rp_err;
+    srv->services.pre_parsed_rp_raw = prev_rp_raw;
     srv->services.rest_handoff = previous_handoff;
     srv->services.current_remote_peer = saved_remote_peer;
     memcpy(srv->services.auth_peer_ip, saved_peer_ip, sizeof(saved_peer_ip));

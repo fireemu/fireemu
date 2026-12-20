@@ -15497,7 +15497,19 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   }
   femu_rest_path_t rp;
   femu_wire_err_t rp_err = FEMU_WIRE_OK;
-  if (firestore) {
+  bool have_pre_rp = svc->pre_parsed_rp != NULL && femu_slice_eq(svc->pre_parsed_rp_raw, req->path_raw);
+  if (have_pre_rp) {
+    const femu_rest_path_t *pre = svc->pre_parsed_rp;
+    rp_err = svc->pre_parsed_rp_err;
+    rp.segment_count = pre->segment_count;
+    rp.custom_method = pre->custom_method;
+    if (pre->segment_count > 0U) {
+      memcpy(rp.segments, pre->segments, pre->segment_count * sizeof(rp.segments[0]));
+    }
+    if (pre->segment_count < sizeof(rp.segments) / sizeof(rp.segments[0])) {
+      rp.segments[pre->segment_count] = femu_slice_from_bytes(NULL, 0U);
+    }
+  } else if (firestore) {
     rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
   } else {
     rp.segment_count = 0U;
@@ -15555,7 +15567,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     return true;
   }
 
-  if (!firestore) rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
+  if (!firestore && !have_pre_rp) rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
   if (rp_err == FEMU_WIRE_ERR_OOM) {
     return reply_svc_err_fmt(svc, FEMU_SVC_ERR_OOM, firestore, arena, out_status, out_reason, out_content_type, out_body);
   }

@@ -424,6 +424,9 @@ typedef struct {
   uint64_t mutation_seq;
   uint64_t next_tx_id;
   uint64_t *rest_handoff; /* Only set during synchronous REST dispatch. */
+  const femu_rest_path_t *pre_parsed_rp;
+  femu_wire_err_t pre_parsed_rp_err;
+  femu_slice_t pre_parsed_rp_raw;
   uint64_t next_write_stream_seq;
   uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
