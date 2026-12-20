@@ -1,5 +1,7 @@
 /* The root remains pinned from Auth preparation until all selected products have been restored. */
 #include "femu_storage_targets.h"
+#include "femu_fs_ids.h"
+#include "femu_svc_ascii.h"
 #include <limits.h>
 
 typedef struct {
@@ -25,7 +27,7 @@ static femu_slice_t suite_string(const femu_json_val_t *obj, const char *key) {
 
 /* Resolve each component separately so O_NOFOLLOW covers intermediate directories too. */
 static int suite_dir(int root, femu_slice_t path) {
-  if (!path.len || path.len >= PATH_MAX || memchr(path.ptr, 0, path.len)) return -1;
+  if (!path.len || !suite_path_bytes(path.ptr, path.len, PATH_MAX - 1)) return -1;
   char text[PATH_MAX];
   memcpy(text, path.ptr, path.len);
   text[path.len] = 0;
@@ -33,7 +35,8 @@ static int suite_dir(int root, femu_slice_t path) {
   for (char *part = text; fd >= 0;) {
     char *slash = strchr(part, '/');
     if (slash) *slash = 0;
-    int next = !*part || !strcmp(part, ".") || !strcmp(part, "..") ? -1 :
+    size_t len = slash ? (size_t)(slash - part) : strlen(part);
+    int next = !len || femu_fs_dot_name((const uint8_t *)part, len) ? -1 :
         openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     close(fd);
     fd = next;
@@ -44,10 +47,9 @@ static int suite_dir(int root, femu_slice_t path) {
 }
 
 static bool suite_read(suite_import_t *s, int dir, femu_slice_t path, femu_slice_t *out) {
-  if (!path.len || memchr(path.ptr, 0, path.len)) return false;
-  size_t pos = path.len;
-  while (pos && path.ptr[pos - 1] != '/') --pos;
-  if (path.len - pos > NAME_MAX || pos == 1) return false;
+  if (!path.len || !suite_path_bytes(path.ptr, path.len, SIZE_MAX)) return false;
+  size_t pos = femu_svc_after_last(path.ptr, 0, path.len, '/');
+  if (!suite_leaf_fits(path.len, pos, NAME_MAX)) return false;
   char name[NAME_MAX + 1];
   memcpy(name, path.ptr + pos, path.len - pos);
   name[path.len - pos] = 0;
@@ -74,37 +76,32 @@ static void suite_close(suite_import_t *s) {
   femu_arena_destroy(&s->arena);
 }
 
-static bool suite_relative(femu_slice_t path) {
-  if (!path.len || path.ptr[0] == '/' || memchr(path.ptr, 0, path.len)) return false;
-  for (size_t start = 0, end = 0; end <= path.len; ++end) {
-    if (end < path.len && path.ptr[end] != '/') continue;
-    if (end - start == 2 && !memcmp(path.ptr + start, "..", 2)) return false;
-    start = end + 1;
-  }
-  return true;
-}
-
 static bool suite_valid_section(const femu_json_val_t *section) {
-  return suite_relative(suite_string(section, "path")) &&
-         (!suite_get(section, "metadata_file") || suite_relative(suite_string(section, "metadata_file")));
+  femu_slice_t path = suite_string(section, "path");
+  if (!path.len || !suite_relative(path.ptr, path.len)) return false;
+  const femu_json_val_t *metadata = suite_get(section, "metadata_file");
+  if (!metadata) return true;
+  return metadata->kind == FEMU_JSON_STRING && metadata->u.str_val.len &&
+         suite_relative(metadata->u.str_val.ptr, metadata->u.str_val.len);
 }
 
 static bool suite_manifest(const femu_json_val_t *doc) {
   const femu_json_val_t *version = suite_get(doc, "version"), *extension = suite_get(doc, "fireemu");
-  if (!version || version->kind != FEMU_JSON_STRING || suite_get(doc, "dataconnect")) return false;
+  if (!suite_manifest_shape(version && version->kind == FEMU_JSON_STRING, suite_get(doc, "dataconnect") != NULL,
+                            extension != NULL, extension && extension->kind == FEMU_JSON_OBJECT)) return false;
   const char *names[] = {"auth", "storage", "database", "firestore"};
   for (size_t i = 0; i < 4; ++i) {
     const femu_json_val_t *section = suite_get(doc, names[i]);
     if (section && !suite_valid_section(section)) return false;
   }
-  if (extension && extension->kind != FEMU_JSON_OBJECT) return false;
   const femu_json_val_t *named = suite_get(extension, "firestoreDatabases");
-  if (!named) return true;
-  if (named->kind != FEMU_JSON_ARRAY) return false;
-  for (size_t i = 0; i < named->u.array_val.count; ++i) {
+  bool array = named && named->kind == FEMU_JSON_ARRAY;
+  size_t count;
+  if (!suite_named_count(named != NULL, array, array ? named->u.array_val.count : 0, &count)) return false;
+  for (size_t i = 0; i < count; ++i) {
     const femu_json_val_t *item = &named->u.array_val.items[i];
     femu_slice_t db = suite_string(item, "database");
-    if (!db.len || femu_slice_eq(db, femu_slice_from_cstr("(default)")) || !suite_valid_section(item)) return false;
+    if (!db.len || femu_fs_default_database(db.ptr, db.len) || !suite_valid_section(item)) return false;
   }
   return true;
 }
@@ -142,11 +139,9 @@ static bool suite_prepare(suite_import_t *s, const char *path, const char *proje
         if (auth >= 0) close(auth);
       }
     } else close(root);
-  } else if (errno == ENOENT && target->parent >= 0 && !target->present &&
-             strcmp(name, target->name) == 0 && strcmp(missing, target->missing_parents) == 0) {
-    struct stat source_parent, target_parent;
-    allowed = fstat(parent, &source_parent) == 0 && fstat(target->parent, &target_parent) == 0 &&
-              source_parent.st_dev == target_parent.st_dev && source_parent.st_ino == target_parent.st_ino;
+  } else if (suite_first_run(errno == ENOENT, target->parent >= 0, target->present,
+                             !strcmp(name, target->name), !strcmp(missing, target->missing_parents))) {
+    allowed = artifact_same_directory(parent, target->parent);
   }
   (void)close(parent);
   return allowed;
@@ -162,9 +157,7 @@ static bool suite_output(suite_import_t *s, int dir, femu_slice_t file, femu_sli
   if (!suite_read(s, dir, file, &bytes) ||
       femu_fs_managed_read_output(bytes, 1000000, &s->arena, &docs, &count, &total, &error) != FEMU_FS_IMP_OK)
     return false;
-  *documents += count;
-  *payload += total;
-  *framed += bytes.len;
+  if (!suite_add_totals(documents, payload, framed, count, total, bytes.len)) return false;
   if (!count) return true;
   femu_slice_t *projects = femu_arena_calloc(&s->arena, count, sizeof(*projects));
   femu_slice_t *databases = femu_arena_calloc(&s->arena, count, sizeof(*databases));
@@ -198,12 +191,12 @@ static bool suite_admin(suite_import_t *s, const char *method, const char *path,
   bool mutated;
   return femu_fs_admin_http1(&s->srv->services, femu_slice_from_cstr(method), femu_slice_from_cstr(path),
       femu_slice_from_cstr(query), femu_slice_from_cstr(body), femu_slice_from_cstr("Bearer owner"),
-      s->srv->clock.now, &s->arena, &status, &response, &mutated) && status == 200;
+      s->srv->clock.now, &s->arena, &status, &response, &mutated) && suite_reply(status, false) == 1;
 }
 
 static bool suite_firestore(suite_import_t *s, int dir, const femu_json_val_t *section, femu_slice_t db) {
   if (!db.len) return false;
-  if (!femu_slice_eq(db, femu_slice_from_cstr("(default)")) &&
+  if (!femu_fs_default_database(db.ptr, db.len) &&
       femu_fs_admin_database_state(&s->srv->services, s->project, db) == FEMU_FS_ADMIN_DB_UNKNOWN) {
     char path[512], query[512];
     femu_slice_t encoded;
@@ -224,15 +217,13 @@ static bool suite_firestore(suite_import_t *s, int dir, const femu_json_val_t *s
     size_t n;
     if (!suite_read(s, dir, metadata, &bytes) ||
         femu_fs_managed_read_partition_outputs(bytes, &s->arena, &outputs, &n, &error) != FEMU_FS_IMP_OK) return false;
-    size_t pos = metadata.len;
-    while (pos && metadata.ptr[pos - 1] != '/') --pos;
+    size_t pos = femu_svc_after_last(metadata.ptr, 0, metadata.len, '/');
     int parent = pos ? suite_dir(dir, femu_slice_from_bytes(metadata.ptr, pos - 1)) : dir;
     uint64_t documents = 0, payload = 0, framed = 0;
     bool ok = parent >= 0;
     for (size_t j = 0; ok && j < n; ++j) ok = suite_output(s, parent, outputs[j], db, &documents, &payload, &framed);
     if (pos && parent >= 0) close(parent);
-    /* Managed exports count entity bytes. Suite exports from Rust include LevelDB framing. */
-    if (!ok || documents != parts[i].documents || (payload != parts[i].bytes && framed != parts[i].bytes)) return false;
+    if (!ok || !suite_partition_matches(documents, payload, framed, parts[i].documents, parts[i].bytes)) return false;
   }
   return true;
 }
@@ -244,8 +235,9 @@ static bool suite_fields(suite_import_t *s) {
   femu_json_val_t doc;
   if (!suite_json(s, s->root, file, &doc)) return false;
   const femu_json_val_t *dbs = suite_get(&doc, "databases"), *version = suite_get(&doc, "version");
-  if (!dbs || dbs->kind != FEMU_JSON_ARRAY || !version || version->kind != FEMU_JSON_INT64 ||
-      (version->u.int64_val != 1 && version->u.int64_val != 2)) return false;
+  bool integer_version = version && version->kind == FEMU_JSON_INT64;
+  int64_t schema = integer_version ? version->u.int64_val : 0;
+  if (!suite_fields_supported(dbs && dbs->kind == FEMU_JSON_ARRAY, integer_version, schema)) return false;
   for (size_t i = 0; i < dbs->u.array_val.count; ++i) {
     const femu_json_val_t *entry = &dbs->u.array_val.items[i], *fields = suite_get(entry, "ttlFields");
     femu_slice_t db = suite_string(entry, "database"), project = suite_string(entry, "project");
@@ -254,18 +246,18 @@ static bool suite_fields(suite_import_t *s) {
     for (size_t j = 0; j < fields->u.array_val.count; ++j) {
       const femu_json_val_t *item = &fields->u.array_val.items[j];
       femu_slice_t group = suite_string(item, "collectionGroup"), field = suite_string(item, "field");
-      femu_slice_t offset = suite_string(item, "expirationOffset");
       if (!group.len || !field.len || !femu_svc_percent_encode(group, &s->arena, &group) ||
-          !femu_svc_percent_encode(field, &s->arena, &field) || offset.len > 15) return false;
+          !femu_svc_percent_encode(field, &s->arena, &field)) return false;
+      const femu_json_val_t *duration = suite_get(item, "expirationOffset");
+      bool include_offset = duration && duration->kind != FEMU_JSON_NULL;
+      femu_slice_t offset = duration && duration->kind == FEMU_JSON_STRING ? duration->u.str_val : (femu_slice_t){0};
+      if (include_offset && (!offset.len || !suite_ttl_offset(offset.ptr, offset.len, schema))) return false;
       char path[12000], body[80] = "{\"ttlConfig\":{}}";
+      if (!suite_field_path_fits(project.len, db.len, group.len, field.len, sizeof(path))) return false;
       int n = snprintf(path, sizeof(path), "/v1/projects/%.*s/databases/%.*s/collectionGroups/%.*s/fields/%.*s",
                        (int)project.len, project.ptr, (int)db.len, db.ptr, (int)group.len, group.ptr,
                        (int)field.len, field.ptr);
-      const femu_json_val_t *duration = suite_get(item, "expirationOffset");
-      if (duration && duration->kind != FEMU_JSON_NULL) {
-        if (!offset.len || version->u.int64_val != 2) return false;
-        for (size_t k = 0; k < offset.len; ++k)
-          if (!strchr("0123456789.s", offset.ptr[k]) || !offset.ptr[k]) return false;
+      if (include_offset) {
         snprintf(body, sizeof(body), "{\"ttlConfig\":{\"expirationOffset\":\"%.*s\"}}", (int)offset.len, offset.ptr);
       }
       if (n < 0 || (size_t)n >= sizeof(path) || !suite_admin(s, "PATCH", path, "updateMask=ttlConfig", body)) return false;
@@ -279,13 +271,12 @@ static bool suite_object(suite_import_t *s, int metadata, int blobs, const char 
   femu_slice_t body;
   if (!suite_json(s, metadata, file, &doc)) return false;
   const femu_json_val_t *size = suite_get(&doc, "size");
-  if (!size || size->kind != FEMU_JSON_INT64 || size->u.int64_val < 0 ||
-      (uint64_t)size->u.int64_val > femu_storage_object_limit(&s->srv->services.profile) ||
-      (uint64_t)size->u.int64_val > s->remaining) return false;
-  size_t remaining = s->remaining;
-  s->remaining = (size_t)size->u.int64_val;
-  if (!suite_read(s, blobs, id, &body) || s->remaining) return false;
-  s->remaining = remaining - body.len;
+  if (!size || size->kind != FEMU_JSON_INT64 ||
+      !suite_object_fits(size->u.int64_val, femu_storage_object_limit(&s->srv->services.profile), s->remaining)) return false;
+  size_t budget = s->remaining, declared = (size_t)size->u.int64_val, left;
+  s->remaining = declared;
+  if (!suite_read(s, blobs, id, &body) || !suite_charge_blob(budget, declared, body.len, &left)) return false;
+  s->remaining = left;
   femu_slice_t bucket = suite_string(&doc, "bucket"), name = suite_string(&doc, "name");
   if (!bucket.len || !name.len) return false;
   return femu_storage_restore_object(&s->srv->services, s->project, bucket, name, body, &doc, s->srv->clock.now, &s->arena);
@@ -304,8 +295,8 @@ static bool suite_namespace(suite_import_t *s, int dir, const char *file, femu_s
   femu_rtdb_db_t *db = femu_rtdb_server_db(s->srv->product_ctx[FEMU_PRODUCT_DATABASE]);
   if (!db) return false;
   femu_rtdb_rest_handle(db, &request, (int64_t)(femu_i128_to_native(s->srv->clock.now) / 1000000), false, &response);
-  bool ok = response.status == 200 || response.status == 204;
-  if (!ok && response.status == 400) {
+  uint32_t reply = suite_reply(response.status, true);
+  if (reply == 2) {
     femu_json_val_t refusal;
     femu_slice_t raw = femu_slice_from_bytes(response.body.bytes, response.body.len);
     if (femu_json_parse(raw, &s->arena, &refusal) == FEMU_JSON_OK) {
@@ -321,7 +312,7 @@ static bool suite_namespace(suite_import_t *s, int dir, const char *file, femu_s
     }
   }
   femu_rtdb_response_free(&response);
-  return ok;
+  return reply == 1;
 }
 
 static bool suite_files(suite_import_t *s, int dir, int blobs) {
@@ -339,8 +330,10 @@ static bool suite_files(suite_import_t *s, int dir, int blobs) {
     size_t len = strlen(name);
     struct stat st;
     if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) || S_ISLNK(st.st_mode)) { ok = false; break; }
-    if (len < 5 || strcmp(name + len - 5, ".json")) continue;
-    if (len == 5 || (blobs >= 0 && ++count > 10000)) { ok = false; break; }
+    uint32_t action = suite_file_action((const uint8_t *)name, len, blobs >= 0, count);
+    if (action == 0) continue;
+    if (action == 2) { ok = false; break; }
+    if (blobs >= 0) ++count;
     femu_slice_t id = femu_slice_from_bytes((const uint8_t *)name, len - 5);
     ok = blobs >= 0 ? suite_object(s, dir, blobs, name, id) : suite_namespace(s, dir, name, id);
     if (ok) ok = femu_arena_restore(&s->arena, 1);
@@ -359,8 +352,11 @@ static bool suite_storage(suite_import_t *s, int dir) {
     femu_slice_t bucket = suite_string(item, "id"), key, value;
     femu_st_bucket_conf_t conf;
     femu_st_bucket_conf_init(&conf);
-    if (!bucket.len || femu_storage_bucket_violation(bucket) || (uniform && uniform->kind != FEMU_JSON_BOOL)) return false;
-    conf.uniform_access = uniform && uniform->u.bool_val;
+    bool boolean = uniform && uniform->kind == FEMU_JSON_BOOL;
+    int32_t mode = suite_bucket_mode(bucket.len, bucket.len && femu_storage_bucket_violation(bucket),
+                                     uniform != NULL, boolean, boolean && uniform->u.bool_val);
+    if (mode < 0) return false;
+    conf.uniform_access = mode;
     if (!femu_st_bucket_conf_key(bucket, &s->arena, &key) || !femu_st_bucket_conf_write(&conf, &s->arena, &value) ||
         femu_btree_upsert(&s->srv->services.storage_store, key, value, NULL) != FEMU_STORE_OK) return false;
   }
@@ -384,12 +380,12 @@ static bool suite_section(suite_import_t *s, unsigned product, const femu_json_v
 
 static bool suite_named_and_fields(suite_import_t *s) {
   const femu_json_val_t *named = suite_get(suite_get(&s->manifest, "fireemu"), "firestoreDatabases");
-  if (named) {
-    if (named->kind != FEMU_JSON_ARRAY) return false;
-    for (size_t i = 0; i < named->u.array_val.count; ++i) {
-      const femu_json_val_t *item = &named->u.array_val.items[i];
-      if (!suite_section(s, ART_FIRESTORE, item, suite_string(item, "database"))) return false;
-    }
+  bool array = named && named->kind == FEMU_JSON_ARRAY;
+  size_t count;
+  if (!suite_named_count(named != NULL, array, array ? named->u.array_val.count : 0, &count)) return false;
+  for (size_t i = 0; i < count; ++i) {
+    const femu_json_val_t *item = &named->u.array_val.items[i];
+    if (!suite_section(s, ART_FIRESTORE, item, suite_string(item, "database"))) return false;
   }
   return suite_fields(s);
 }
@@ -399,14 +395,14 @@ static bool suite_restore(femu_server_t *srv, void *context) {
   s->srv = srv;
   s->project = femu_slice_from_cstr(srv->project_id);
   const char *keys[] = {"firestore", "storage", "database"};
-  const unsigned bits[] = {ART_FIRESTORE, ART_STORAGE, ART_DATABASE};
   for (size_t i = 0; i < 3; ++i) {
-    if (!(s->selected & bits[i])) continue;
+    unsigned product = suite_selected_product(s->selected, i);
+    if (!product) continue;
     s->remaining = 1024U * 1024U * 1024U;
     const femu_json_val_t *section = suite_get(&s->manifest, keys[i]);
     if (!section) continue;
-    if (!suite_section(s, bits[i], section, femu_slice_from_cstr("(default)")) ||
-        (bits[i] == ART_FIRESTORE && !suite_named_and_fields(s))) {
+    if (!suite_section(s, product, section, femu_slice_from_cstr("(default)")) ||
+        (product == ART_FIRESTORE && !suite_named_and_fields(s))) {
       if (!s->diagnosed) femu_diagnostic_line("--import: cannot restore %s", keys[i]);
       return false;
     }

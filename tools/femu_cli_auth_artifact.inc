@@ -1,6 +1,7 @@
 /* The ordinary Auth slice of the local Emulator Suite artifact format. */
 
 #include "femu_auth_artifact_settings.h"
+#include "femu_cli_suite_policy.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -228,8 +229,6 @@ typedef struct {
   const char *auth_project;
   struct stat expected;
 } artifact_destination_t;
-
-enum { ART_AUTH = 1, ART_FIRESTORE = 2, ART_STORAGE = 4, ART_DATABASE = 8 };
 
 #ifdef __APPLE__
 #include <membership.h>

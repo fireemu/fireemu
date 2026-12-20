@@ -17,9 +17,10 @@ static int rtdb_rules_line(const char *hex) {
     return 0;
   }
   size_t hex_len = strlen(hex);
-  uint8_t *text = (uint8_t *)malloc(hex_len / 2U + 1U);
+  size_t capacity = rtdb_hex_capacity(hex_len);
+  uint8_t *text = (uint8_t *)malloc(capacity);
   size_t len = 0U;
-  if (text == NULL || !decode_hex(hex, hex_len, text, hex_len / 2U + 1U, &len)) {
+  if (text == NULL || !decode_hex(hex, hex_len, text, capacity, &len)) {
     free(text);
     return 2;
   }
@@ -27,9 +28,11 @@ static int rtdb_rules_line(const char *hex) {
   free(text);
   char *detail = NULL;
   size_t detail_len = 0U;
-  if (rules == NULL || rules->status != FEMU_RTDB_OK) {
+  bool loaded = rules && rules->status == FEMU_RTDB_OK;
+  uint32_t result = rtdb_rules_result(loaded, loaded && rules->ok);
+  if (result == 0) {
     printf("oom\n");
-  } else if (rules->ok) {
+  } else if (result == 1) {
     printf("ok\n");
   } else if (!femu_rtdb_rules_error_detail(rules, &detail, &detail_len)) {
     printf("oom\n");
@@ -38,10 +41,10 @@ static int rtdb_rules_line(const char *hex) {
     int place_len = snprintf(place, sizeof(place), "%u:%u: ", (unsigned)rules->error->line,
                              (unsigned)rules->error->column);
     printf("err\t");
-    for (size_t i = 0U; i < detail_len; i++) printf("%02x", (unsigned)(uint8_t)detail[i]);
+    print_hex((const uint8_t *)detail, detail_len);
     printf("\t");
-    for (int i = 0; i < place_len; i++) printf("%02x", (unsigned)(uint8_t)place[i]);
-    for (size_t i = 0U; i < rules->error->message_len; i++) printf("%02x", (unsigned)(uint8_t)rules->error->message[i]);
+    print_hex((const uint8_t *)place, rtdb_rules_prefix_len(place_len, sizeof(place)));
+    print_hex((const uint8_t *)rules->error->message, rules->error->message_len);
     printf("\n");
     free(detail);
   }

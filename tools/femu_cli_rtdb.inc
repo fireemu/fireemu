@@ -23,6 +23,8 @@
    increment kind is `-` for no member `increment`, or one of n b t a o v). <existing> is `-` (nothing), `s` (a
    string) or a number. */
 
+#include "femu_cli_rtdb_policy.h"
+#include "femu_svc_ascii.h"
 #include "femu_rtdb_key.h"
 #include "femu_rtdb_number.h"
 #include "femu_rtdb_path.h"
@@ -43,18 +45,18 @@ static bool rtdb_json_script_answer(char *line) {
 }
 #include "femu_rtdb_script.h"
 #include "femu_rtdb_server_value.h"
+static void print_hex(const uint8_t *p, size_t n);
+
 #include "femu_cli_rtdb_rules.inc"
 
-static bool rtdb_hex_arg(const char *hex, uint8_t *out, size_t cap, size_t *len) {
-  return decode_hex(hex, strlen(hex), out, cap, len);
-}
-
 static bool rtdb_parse_number(const char *text, femu_rtdb_number_t *out) {
-  if (text[0] == 'i' && text[1] == ':') {
+  if (!text[0]) return false;
+  uint32_t radix = rtdb_number_radix((uint8_t)text[0], (uint8_t)text[1]);
+  if (radix == 10) {
     *out = femu_rtdb_number_int(strtoll(text + 2, NULL, 10));
     return true;
   }
-  if (text[0] == 'd' && text[1] == ':') {
+  if (radix == 16) {
     uint64_t bits = strtoull(text + 2, NULL, 16);
     double d;
     memcpy(&d, &bits, sizeof(d));
@@ -73,42 +75,29 @@ static void rtdb_print_number(femu_rtdb_number_t n) {
   printf("d:%016" PRIx64, bits);
 }
 
-static void rtdb_print_hex(const uint8_t *bytes, size_t len) {
-  for (size_t i = 0U; i < len; i++) printf("%02x", bytes[i]);
-}
-
 static void rtdb_print_path_result(femu_rtdb_err_t err, const femu_rtdb_path_t *path) {
   printf("%s", femu_rtdb_err_name(err));
   if (err == FEMU_RTDB_OK) {
     char shown[FEMU_RTDB_PATH_CAP_BYTES + 2U];
     size_t n = femu_rtdb_path_format(path, shown, sizeof(shown));
     printf("\t");
-    rtdb_print_hex((const uint8_t *)shown, n);
+    print_hex((const uint8_t *)shown, n);
     printf("\t%zu\t%zu\t%d\t%d", femu_rtdb_path_depth(path), femu_rtdb_path_byte_len(path),
            femu_rtdb_path_is_info(path) ? 1 : 0, femu_rtdb_path_is_priority(path) ? 1 : 0);
   }
   printf("\n");
 }
 
-static femu_rtdb_json_kind_t rtdb_kind_letter(char c) {
-  switch (c) {
-    case 'n': return FEMU_RTDB_JSON_NULL;
-    case 'b': return FEMU_RTDB_JSON_BOOL;
-    case 't': return FEMU_RTDB_JSON_STRING;
-    case 'a': return FEMU_RTDB_JSON_ARRAY;
-    case 'o': return FEMU_RTDB_JSON_OBJECT;
-    default: return FEMU_RTDB_JSON_NUMBER;
-  }
-}
-
 /* `R`: the admission of the literal `hex` (any length). False when the request is malformed. */
 static bool rtdb_regex_answer(const char *hex, const char *flag) {
   size_t hex_len = strlen(hex), len = 0U;
-  uint8_t *pattern = (uint8_t *)malloc(hex_len / 2U + 1U);
+  size_t capacity = rtdb_hex_capacity(hex_len);
+  uint8_t *pattern = (uint8_t *)malloc(capacity);
   if (pattern == NULL) return false;
-  bool ok = (strcmp(flag, "0") == 0 || strcmp(flag, "1") == 0) && decode_hex(hex, hex_len, pattern, hex_len / 2U + 1U, &len);
+  int32_t option = rtdb_case_option((const uint8_t *)flag, strlen(flag));
+  bool ok = option >= 0 && decode_hex(hex, hex_len, pattern, capacity, &len);
   if (ok) {
-    printf("%s\n", rt12b_name(rt12b_admit(pattern, len, flag[0] == '1')));
+    printf("%s\n", rt12b_name(rt12b_admit(pattern, len, option == 1)));
   }
   free(pattern);
   return ok;
@@ -123,12 +112,13 @@ static int cmd_diff_rtdb(void) {
   femu_rtdb_script_out_t script_out = {NULL, 0U, 0U, false};
   if (!femu_rtdb_script_init(&script)) return 2;
   while (getline(&line, &cap, stdin) > 0) {
-    size_t len = strlen(line);
-    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
-    if (line[0] == '@') {
+    size_t len = rtdb_line_end((const uint8_t *)line, strlen(line));
+    line[len] = '\0';
+    if (line[0] == '@' || line[0] == '%') {
       script_out.len = 0U;
       femu_rtdb_script_puts(&script_out, "");
-      femu_rtdb_script_line(&script, line + 1, &script_out);
+      if (line[0] == '@') femu_rtdb_script_line(&script, line + 1, &script_out);
+      else femu_rtdb_query_script_line(&script, line + 1, &script_out);
       if (script_out.failed || script_out.text == NULL) return 2;
       printf("%s\n", script_out.text);
       continue;
@@ -141,26 +131,21 @@ static int cmd_diff_rtdb(void) {
       if (!rtdb_json_script_answer(line + 1)) return 2;
       continue;
     }
-    if (line[0] == '%') {
-      script_out.len = 0U;
-      femu_rtdb_script_puts(&script_out, "");
-      femu_rtdb_query_script_line(&script, line + 1, &script_out);
-      if (script_out.failed || script_out.text == NULL) return 2;
-      printf("%s\n", script_out.text);
-      continue;
-    }
     char *cols[64];
-    size_t n = 0U;
-    char *p = line;
-    cols[n++] = p;
-    while ((p = strchr(p, '\t')) != NULL && n < 64U) {
-      *p++ = '\0';
-      cols[n++] = p;
+    size_t widths[64];
+    size_t n = 0U, start = 0U;
+    for (;;) {
+      size_t end = n == 63U ? len : femu_svc_find((const uint8_t *)line, start, len, '\t');
+      cols[n] = line + start;
+      widths[n++] = end - start;
+      if (end == len) break;
+      line[end] = '\0';
+      start = end + 1U;
     }
-    const char *op = cols[0];
+    uint8_t op = rtdb_oracle_operation((uint8_t)cols[0][0], widths[0], n);
     size_t al = 0U, bl = 0U;
-    if (strcmp(op, "K") == 0 && n == 3U) {
-      if (!rtdb_hex_arg(cols[1], a, sizeof(a), &al) || !rtdb_hex_arg(cols[2], b, sizeof(b), &bl)) return 2;
+    if (op == 'K') {
+      if (!decode_hex(cols[1], widths[1], a, sizeof(a), &al) || !decode_hex(cols[2], widths[2], b, sizeof(b), &bl)) return 2;
       int32_t x = 0, y = 0;
       bool xi = femu_rtdb_key_as_int(a, al, &x);
       bool yi = femu_rtdb_key_as_int(b, bl, &y);
@@ -169,23 +154,23 @@ static int cmd_diff_rtdb(void) {
       printf("%s\t", femu_rtdb_err_name(femu_rtdb_validate_key(b, bl)));
       if (yi) printf("%" PRId32 "\t", y); else printf("-\t");
       printf("%d\t%d\n", femu_rtdb_name_compare(a, al, b, bl), femu_rtdb_utf16_cmp(a, al, b, bl));
-    } else if (strcmp(op, "P") == 0 && n == 2U) {
-      if (!rtdb_hex_arg(cols[1], a, sizeof(a), &al)) return 2;
+    } else if (op == 'P') {
+      if (!decode_hex(cols[1], widths[1], a, sizeof(a), &al)) return 2;
       femu_rtdb_path_t path;
       rtdb_print_path_result(femu_rtdb_path_parse(a, al, &limits, &path), &path);
-    } else if (strcmp(op, "J") == 0 && n == 3U) {
-      if (!rtdb_hex_arg(cols[1], a, sizeof(a), &al) || !rtdb_hex_arg(cols[2], b, sizeof(b), &bl)) return 2;
+    } else if (op == 'J') {
+      if (!decode_hex(cols[1], widths[1], a, sizeof(a), &al) || !decode_hex(cols[2], widths[2], b, sizeof(b), &bl)) return 2;
       femu_rtdb_path_t base, path;
       if (femu_rtdb_path_parse(a, al, &limits, &base) != FEMU_RTDB_OK) return 2;
       rtdb_print_path_result(femu_rtdb_path_join_parse(&base, b, bl, &limits, &path), &path);
-    } else if (strcmp(op, "N") == 0 && n == 3U) {
+    } else if (op == 'N') {
       femu_rtdb_number_t x, y;
       if (!rtdb_parse_number(cols[1], &x) || !rtdb_parse_number(cols[2], &y)) return 2;
       printf("%d\t%d\t", femu_rtdb_number_cmp(x, y), femu_rtdb_number_same_form(x, y) ? 1 : 0);
       rtdb_print_number(femu_rtdb_number_increment(x, y));
       printf("\n");
-    } else if (strcmp(op, "G") == 0 && n == 5U) {
-      if (!rtdb_hex_arg(cols[2], a, sizeof(a), &al) || al != FEMU_RTDB_PUSH_ID_RANDOM_LEN) return 2;
+    } else if (op == 'G') {
+      if (!decode_hex(cols[2], widths[2], a, sizeof(a), &al) || al != FEMU_RTDB_PUSH_ID_RANDOM_LEN) return 2;
       femu_rtdb_push_id_gen_t gen;
       if (!femu_rtdb_push_id_from_state(&gen, strtoull(cols[1], NULL, 10), a, strtoull(cols[3], NULL, 10))) return 2;
       char id[FEMU_RTDB_PUSH_ID_LEN];
@@ -203,13 +188,13 @@ static int cmd_diff_rtdb(void) {
         t = *end == ',' ? end + 1 : end;
       }
       printf("\n");
-    } else if (strcmp(op, "S") == 0 && n == 5U) {
+    } else if (op == 'S') {
       femu_rtdb_sv_spec_t spec;
       memset(&spec, 0, sizeof(spec));
       const char *sv = cols[1];
       spec.kind = rtdb_kind_letter(sv[0]);
       if (sv[0] == 't') {
-        if (!rtdb_hex_arg(sv + 2, a, sizeof(a), &al)) return 2;
+        if (!decode_hex(sv + 2, strlen(sv + 2), a, sizeof(a), &al)) return 2;
         spec.text = a;
         spec.text_len = al;
       } else if (sv[0] == 'v') {
@@ -217,10 +202,12 @@ static int cmd_diff_rtdb(void) {
       } else if (sv[0] == 'o') {
         char *end = NULL;
         spec.members = (size_t)strtoul(sv + 2, &end, 10);
-        if (end == NULL || *end != ':') return 2;
-        spec.has_increment = end[1] != '-';
-        spec.increment_kind = rtdb_kind_letter(end[1]);
-        if (end[1] == 'v' && !rtdb_parse_number(end + 3, &spec.increment)) return 2;
+        if (!end || !*end) return 2;
+        uint32_t form = rtdb_increment_form((uint8_t)*end, (uint8_t)end[1]);
+        if (!form) return 2;
+        spec.has_increment = form != 1;
+        spec.increment_kind = rtdb_kind_letter((uint8_t)end[1]);
+        if (form == 3 && !rtdb_parse_number(end + 3, &spec.increment)) return 2;
       }
       femu_rtdb_number_t existing;
       bool has_existing = false;
@@ -230,7 +217,7 @@ static int cmd_diff_rtdb(void) {
       }
       femu_rtdb_err_t err = FEMU_RTDB_OK;
       if (strcmp(cols[2], "-") != 0) {
-        if (!rtdb_hex_arg(cols[2], b, sizeof(b), &bl)) return 2;
+        if (!decode_hex(cols[2], widths[2], b, sizeof(b), &bl)) return 2;
         if (!femu_rtdb_sv_sibling_allowed(b, bl)) err = FEMU_RTDB_ERR_INVALID_SERVER_VALUE;
       }
       femu_rtdb_sv_t parsed;
@@ -241,14 +228,14 @@ static int cmd_diff_rtdb(void) {
         rtdb_print_number(femu_rtdb_sv_resolve(&parsed, has_existing ? &existing : NULL, strtoll(cols[4], NULL, 10)));
       }
       printf("\n");
-    } else if (strcmp(op, "D") == 0 && n >= 2U) {
+    } else if (op == 'D') {
       femu_rtdb_path_t root, paths[63];
       const femu_rtdb_path_t *sorted[63];
       femu_rtdb_path_root(&root);
       femu_rtdb_err_t err = FEMU_RTDB_OK;
       size_t count = 0U;
       for (size_t i = 1U; i < n && err == FEMU_RTDB_OK; i++) {
-        if (!rtdb_hex_arg(cols[i], a, sizeof(a), &al)) return 2;
+        if (!decode_hex(cols[i], widths[i], a, sizeof(a), &al)) return 2;
         err = femu_rtdb_path_join_parse(&root, a, al, &limits, &paths[count]);
         sorted[count] = &paths[count];
         count++;
@@ -258,7 +245,7 @@ static int cmd_diff_rtdb(void) {
         if (femu_rtdb_path_is_info(&paths[i])) err = FEMU_RTDB_ERR_READ_ONLY_PATH;
       }
       printf("%s\n", femu_rtdb_err_name(err));
-    } else if (strcmp(op, "R") == 0 && n == 3U) {
+    } else if (op == 'R') {
       if (!rtdb_regex_answer(cols[1], cols[2])) return 2;
     } else {
       return 2;

@@ -907,6 +907,12 @@ verify_kernel "femu_fs_managed_paths" "native/services/femu_fs_managed_decide.h"
 verify_kernel "femu_fs_managed_schema" "native/services/femu_fs_managed_values.h" me_prop_add_code femu_fs_schema_code femu_fs_property_meaning femu_fs_schema_walk femu_fs_entity_writable
 verify_kernel "femu_fs_managed_entity" "native/services/femu_fs_managed_values.h" femu_fs_property_field femu_fs_property_value femu_fs_embedded_kind femu_fs_reference_complete femu_fs_vector_slot femu_fs_vector_numeric
 verify_kernel "femu_fs_managed_time" "native/services/femu_fs_managed_values.h" femu_fs_entity_micros femu_fs_entity_seconds
+# Suite import path handling and RTDB artifact parsing.
+verify_kernel "femu_cli_suite_path" "tools/femu_cli_suite_policy.h" suite_path_bytes suite_leaf_fits suite_parent_at suite_relative
+verify_kernel "femu_cli_suite_budgets" "tools/femu_cli_suite_policy.h" suite_ttl_offset suite_object_fits suite_charge_blob suite_add_totals suite_partition_matches
+verify_kernel "femu_cli_suite_products" "tools/femu_cli_suite_policy.h" suite_manifest_shape suite_field_path_fits suite_fields_supported suite_named_count suite_first_run suite_bucket_mode suite_file_action suite_reply suite_selected_product
+verify_kernel "femu_cli_rtdb_ops" "tools/femu_cli_rtdb_policy.h" rtdb_line_end rtdb_oracle_operation rtdb_kind_letter rtdb_number_radix rtdb_increment_form
+verify_kernel "femu_cli_rtdb_rules" "tools/femu_cli_rtdb_policy.h" rtdb_hex_capacity rtdb_case_option rtdb_rules_result rtdb_rules_prefix_len
 # femu-registry-end
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
 for arg in "$@"; do
