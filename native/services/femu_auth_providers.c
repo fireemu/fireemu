@@ -128,11 +128,13 @@ static bool idp_route(const femu_rest_path_t *rp,
   if (rp->custom_method.len > 0U) return false;
   size_t a = n > 0U && femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U) ? 1U : 0U;
   if (a < n && femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"admin", sizeof("admin") - 1U)) a++;
-  /* A tenant owner reaches the normalized path. The full SAML path also reaches the owner refusal. */
+  /* A tenant owner reaches the normalized path. The full tenant provider path also reaches the owner refusal. */
   size_t marker, resource;
   *out_raw_tenant = femu_idp_raw_positions(n, a, &marker, &resource) &&
                     femu_auth_text_is(s[marker].ptr, s[marker].len, (const uint8_t *)"tenants", sizeof("tenants") - 1U) &&
-                    femu_auth_text_is(s[resource].ptr, s[resource].len, (const uint8_t *)"inboundSamlConfigs", sizeof("inboundSamlConfigs") - 1U);
+                    (femu_auth_text_is(s[resource].ptr, s[resource].len, (const uint8_t *)"inboundSamlConfigs", sizeof("inboundSamlConfigs") - 1U) ||
+                     femu_auth_text_is(s[resource].ptr, s[resource].len, (const uint8_t *)"oauthIdpConfigs", sizeof("oauthIdpConfigs") - 1U) ||
+                     femu_auth_text_is(s[resource].ptr, s[resource].len, (const uint8_t *)"defaultSupportedIdpConfigs", sizeof("defaultSupportedIdpConfigs") - 1U));
   size_t k = femu_idp_route_span(n, a, *out_raw_tenant);
   if (k == 0U) return false;
   if (!femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"v2", sizeof("v2") - 1U) || !femu_auth_text_is((s[a + 1U]).ptr, (s[a + 1U]).len, (const uint8_t *)"projects", sizeof("projects") - 1U) || s[a + 2U].len == 0U) return false;

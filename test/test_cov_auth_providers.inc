@@ -387,13 +387,12 @@ static FEMU_TEST_NOINLINE void test_cov_auth_providers_tenants_and_authz(void) {
   CHECK(cov_ap_dispatch(&e, "GET", sa5_idp_path(&e, t1, NULL), "", NULL, "") == 403U);
   CHECK(cov_ap_dispatch(&e, "GET", sa5_idp_path(&e, t1, NULL), "key=fake-api-key", NULL, "") == 400U);
   CHECK(cov_ap_dispatch(&e, "GET", sa5_idp_path(&e, t1, NULL), "", "Bearer wrong", "") == 401U);
-  /* Project-scoped admin/v2 defaultSupportedIdpConfigs refusals (note: unauthenticated and key-only
-     requests to tenant-scoped admin/v2/.../defaultSupportedIdpConfigs currently return unhandled
-     from femu_services_dispatch_http1 because auth_is_project_route misses admin/v2/ and idp_route
-     only accepts raw tenant paths for inboundSamlConfigs). */
+  /* Project-scoped and tenant-scoped admin/v2 defaultSupportedIdpConfigs refusals. */
   CHECK(cov_ap_dispatch(&e, "GET", sa5_didp_path(&e, NULL, NULL), "", NULL, "") == 403U);
   CHECK(cov_ap_dispatch(&e, "GET", sa5_didp_path(&e, NULL, NULL), "key=fake-api-key", NULL, "") == 400U);
   CHECK(cov_ap_dispatch(&e, "GET", sa5_didp_path(&e, NULL, NULL), "", "Bearer wrong", "") == 401U);
+  CHECK(cov_ap_dispatch(&e, "GET", sa5_didp_path(&e, t1, NULL), "", NULL, "") == 403U);
+  CHECK(cov_ap_dispatch(&e, "GET", sa5_didp_path(&e, t1, NULL), "key=fake-api-key", NULL, "") == 400U);
   CHECK(cov_ap_dispatch(&e, "GET", sa5_didp_path(&e, t1, NULL), "", "Bearer wrong", "") == 401U);
   {
     bool h = false;

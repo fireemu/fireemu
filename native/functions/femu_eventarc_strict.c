@@ -861,7 +861,7 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
       }
       size_t ac = v->u.array_val.count;
       for (size_t j = 0U; j < ac; j++) {
-        if (!parse_one_event(j, &v->u.array_val.items[j], &arena, &evs[ev_count + j], out)) {
+        if (!parse_one_event(ev_count + j, &v->u.array_val.items[j], &arena, &evs[ev_count + j], out)) {
           femu_arena_destroy(&arena);
           return;
         }

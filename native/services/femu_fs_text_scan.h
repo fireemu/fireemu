@@ -7,12 +7,15 @@
 
 /* Byte-level checks of Firestore's managed export reader and admin gRPC routing. */
 
-/* A path segment of an export's document key: nonempty, no `/` (femu_fs_managed_export.c). */
+/* A path segment of an export's document key: nonempty, not `.` or `..`, no `/` (femu_fs_managed_export.c). */
 static inline bool femu_fs_export_segment_ok(_array const uint8_t *s, size_t len)
   _requires(len <= s._length)
-  _ensures(return == (len > 0 && _forall(size_t k, k < len ==> s[k] != 47)))
+  _ensures(return == (len > 0 && !(len == 1 && s[0] == 46) && !(len == 2 && s[0] == 46 && s[1] == 46) &&
+                      _forall(size_t k, k < len ==> s[k] != 47)))
 {
   if (len == 0U) return false;
+  if (len == 1U && s[0] == 46U) return false;
+  if (len == 2U && s[0] == 46U && s[1] == 46U) return false;
   size_t i = 0U;
   while (i < len)
     _invariant(i <= len && len <= s._length)
