@@ -1504,6 +1504,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (manifest->u.str_val.len != 0U && !read_path(c, "functions.manifest", manifest, cfg->functions_manifest)) return false;
   }
   const femu_json_val_t *runner = member(f, "runner");
+  bool isolation_given = false;
   if (!READ_SETTINGS(c, f, at,
                      {.name = "authBlockingToken", .type = CFG_SECOND, .words = {"emulated", "production", "production"},
                       .strict_from = 1U, .wrong = "must be \"emulated\" or \"production\"",
@@ -1515,11 +1516,11 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
                       .wrong = "must be \"refuse\" or \"report\"", .out = &unserved},
                      {.name = "isolation", .type = CFG_SECOND, .words = {"codebase", "function", "function"},
                       .wrong = "must be \"codebase\" or \"function\"", .out = &p->functions_isolation_function,
-                      .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_ISOLATION)})) {
+                      .given = &isolation_given, .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_ISOLATION)})) {
     return false;
   }
   if (unserved == 1U) p->functions_report_unserved = true;
-  if (p->functions_isolation_function && runner != NULL) {
+  if (femu_config_runner_conflict(runner != NULL, isolation_given, p->functions_isolation_function)) {
     return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "
                        "a custom runner command is started once per codebase");
   }

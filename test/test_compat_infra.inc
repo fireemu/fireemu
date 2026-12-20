@@ -312,6 +312,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
   char notes[4096] = {0};
   CHECK(femu_config_parse(femu_slice_from_cstr(k_full), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
   CHECK(cfg.profile.kind == FEMU_PROFILE_STRICT && cfg.profile.production_exact);
+  CHECK(cfg.profile.functions_isolation_function);
+  CHECK((cfg.profile.explicit_keys & (1U << FEMU_DEVDEF_FUNCTIONS_ISOLATION)) == 0U);
   CHECK(!cfg.profile.firestore_enterprise);
   CHECK(cfg.has_http_port && cfg.http_port == 9101U && cfg.has_firestore_port && cfg.firestore_port == 0U);
   CHECK(cfg.has_storage_port && cfg.storage_port == 9199U && cfg.has_functions_port && cfg.functions_port == 65535U);

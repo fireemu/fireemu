@@ -561,6 +561,7 @@ verify_kernel "femu_unicode_r8_1_lane" "native/base/femu_unicode.h" fu_encode fu
 verify_kernel "femu_bytes_r8_1_lane" "native/base/femu_bytes_decide.h" femu_u64_min
 verify_kernel "femu_win32_r8_1_lane" "native/os/femu_win32_decide.h" femu_win_code_index femu_win_month
 verify_kernel "femu_product_registry_r8_1_lane" "native/io/femu_product_registry_decide.h" femu_product_row femu_product_slot_or_zero femu_product_starts_choice femu_product_pick_port femu_cli_trim_span
+verify_kernel "femu_config_runner_conflict" "native/io/femu_config_setting_decide.h" femu_config_runner_conflict
 verify_kernel "femu_config_setting_r9_1_lane" "native/io/femu_config_setting_decide.h" femu_config_member_state femu_config_flag femu_config_word femu_config_word_refusal femu_config_task_name_hold
 verify_kernel "femu_config_setting_r9_2_lane" "native/io/femu_config_setting_decide.h" femu_config_clock_entry femu_config_digest32 femu_config_leading_zeros femu_config_same_namespace femu_config_eventarc_credentials
 verify_kernel "femu_config_setting_r9_3_lane" "native/io/femu_config_setting_decide.h" femu_config_jwk_refusal femu_config_daemon_clock

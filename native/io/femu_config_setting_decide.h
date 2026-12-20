@@ -54,6 +54,14 @@ static inline uint8_t femu_config_flag(bool present, uint32_t kind, bool value)
   return FEMU_CONFIG_FLAG_FALSE;
 }
 
+/* Only an explicit request for per-function isolation conflicts with a custom runner.
+ * The strict profile can also supply this mode as a default. */
+static inline bool femu_config_runner_conflict(bool custom, bool specified, bool per_function)
+  _ensures(return == (custom && specified && per_function))
+{
+  return custom && specified && per_function;
+}
+
 #define FEMU_CONFIG_EQ(s, n, w, wn) ((n) == (wn) && _forall(size_t j, j < (n) ==> (s)[j] == (w)[j]))
 
 /* The first of three keywords that the text spells: 0, 1 or 2, and 3 for none. */
