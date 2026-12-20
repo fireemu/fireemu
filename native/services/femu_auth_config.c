@@ -4292,6 +4292,15 @@ const char *auth_config_password_policy_refusal(const femu_services_t *svc,
     }
     doc = parsed;
   } else {
+    /* Fast path: when no stored config document exists and no project/profile password policy is configured,
+     * `cfg_seed_doc` would emit no `passwordPolicyConfig`, so return NULL without constructing the seed JSON. */
+    femu_slice_t active_proj = svc->auth_active_project.len > 0U ? svc->auth_active_project : svc->project_id;
+    const femu_auth_pw_override_t *proj_pw_ov =
+        cfg_find_pw_override(&svc->profile, active_proj, femu_slice_from_bytes(NULL, 0U));
+    femu_authcfg_seed_options_t opts = femu_authcfg_seed_options(
+        true, svc->auth_named_project_active, proj_pw_ov != NULL,
+        svc->profile.auth_password_policy_present, svc->profile.auth_signup_quota_present);
+    if (opts.policy == FEMU_AUTHCFG_NO_POLICY) return NULL;
     doc = cfg_seed_doc(svc, arena, NULL, true);
     if (doc == NULL || arena->allocation_failed) return "";
   }

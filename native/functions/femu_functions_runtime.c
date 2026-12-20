@@ -6085,8 +6085,10 @@ static void rt_reply_await_idle(femu_server_t *srv, femu_conn_t *conn, bool idle
 }
 
 void femu_fn_await_poll(femu_server_t *srv) {
+  if (srv->conn_high_water == 0U) return;
   uint64_t now_m = rt_mono_ms();
-  for (size_t i = 0U; i < srv->max_conns; i++) {
+  size_t limit = srv->conn_high_water < srv->max_conns ? srv->conn_high_water : srv->max_conns;
+  for (size_t i = 0U; i < limit; i++) {
     femu_conn_t *c = &srv->conns[i];
     if (!femu_fn_rt_conn_waits(c->active, c->paused_await_idle)) continue;
     rt_await_broker_t broker;

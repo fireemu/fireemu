@@ -561,6 +561,9 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   free(c->wbuf);
   memset(c, 0, sizeof(*c));
   c->fd = -1;
+  while (srv->conn_high_water > 0U && !srv->conns[srv->conn_high_water - 1U].active) {
+    srv->conn_high_water--;
+  }
 }
 
 static bool close_dropped_request(femu_server_t *srv, femu_conn_t *c) {
@@ -2465,18 +2468,21 @@ static void send_cors_preflight(femu_server_t *srv, femu_conn_t *c, const femu_h
 
 /* All shared data requests have the same admission policy regardless of the storage backend. */
 static bool prepare_data_request(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req,
-                                 bool privileged, femu_http1_req_t *out) {
-  *out = *req;
+                                 bool privileged, femu_http1_req_t *scratch, const femu_http1_req_t **out) {
   bool admitted = privileged && enforce_admission_or_reply(srv, c, req, false, true);
   uint8_t step = srv_data_request(privileged, admitted, admitted && request_token_matches(srv, req));
   if (step == 1U) return false;
   if (step == 2U) {
-    for (size_t hi = 0U; hi < out->header_count; hi++) {
-      if (hdr_name_ieq(out->headers[hi].name, "authorization")) {
-        out->headers[hi].value = femu_slice_from_cstr("Bearer owner");
+    *scratch = *req;
+    for (size_t hi = 0U; hi < scratch->header_count; hi++) {
+      if (hdr_name_ieq(scratch->headers[hi].name, "authorization")) {
+        scratch->headers[hi].value = femu_slice_from_cstr("Bearer owner");
       }
     }
+    *out = scratch;
+    return true;
   }
+  *out = req;
   return true;
 }
 
@@ -2523,7 +2529,6 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     }
   }
   femu_rest_path_t rp;
-  memset(&rp, 0, sizeof(rp));
   femu_wire_err_t pe = femu_rest_split_and_decode_path(req->path_raw, &srv->scratch_arena, &rp);
   if (pe == FEMU_WIRE_ERR_OOM) {
     send_http1_json(srv, c, 500U, "Internal Server Error",
@@ -2635,8 +2640,9 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   if (c->remote_peer && (femu_control_diagnostic_ends_with(req->path_raw, ":ruleCoverage", sizeof(":ruleCoverage") - 1U) ||
                          femu_control_diagnostic_ends_with(req->path_raw, ":ruleCoverage.html", sizeof(":ruleCoverage.html") - 1U)) &&
       refuse_remote_firestore_change(srv, c, req)) return;
-  femu_http1_req_t dispatched_req;
-  if (!prepare_data_request(srv, c, req, is_priv_route, &dispatched_req)) return;
+  femu_http1_req_t dispatched_buf;
+  const femu_http1_req_t *dispatched_req = NULL;
+  if (!prepare_data_request(srv, c, req, is_priv_route, &dispatched_buf, &dispatched_req)) return;
   bool auth_json = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/") ||
                    rest_has_prefix(req->path_raw, "/securetoken.googleapis.com/") ||
                    rest_has_prefix(req->path_raw, "/www.googleapis.com/identitytoolkit/") ||
@@ -2646,7 +2652,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
 
   {
     femu_server_route_reply_t reply;
-    if (run_http1_routes(srv, FEMU_SERVER_TABLE_DATA_HTTP1, &dispatched_req, request_token_matches(srv, req), &reply)) {
+    if (run_http1_routes(srv, FEMU_SERVER_TABLE_DATA_HTTP1, dispatched_req, request_token_matches(srv, req), &reply)) {
       /* Reference `cors_headers` on an answered request, as for the services' routes below. */
       if (!is_priv_route && reply.header_count + FEMU_CORS_MAX_HEADERS + 1U <= FEMU_SERVER_ROUTE_MAX_HEADERS) {
         reply.header_count += with_cors_headers(reply.headers + reply.header_count, request_origin(req));
@@ -2706,7 +2712,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     uint64_t *previous_handoff = srv->services.rest_handoff;
     srv->services.rest_handoff = &minted;
     bool handled_http1 = femu_services_dispatch_http1(&srv->services,
-                                                      &dispatched_req,
+                                                      dispatched_req,
                                                       femu_slice_from_cstr(srv->project_id),
                                                       now,
                                                       &srv->scratch_arena,
@@ -3338,7 +3344,8 @@ static size_t expire_h2_listen_streams(femu_server_t *srv, bool force_all, femu_
   if (srv == NULL || srv->conns == NULL) return 0U;
   if (!force_all && !srv->services.profile.listen_stream_lifetime_one_hour) return 0U;
   size_t expired = 0U;
-  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
+  size_t limit = srv->conn_high_water < srv->max_conns ? srv->conn_high_water : srv->max_conns;
+  for (size_t ci = 0U; ci < limit; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     if (!srv_live_h2(oc->active, oc->proto == FEMU_CONN_PROTO_H2C)) continue;
     bool touched = false;
@@ -4943,9 +4950,10 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     } else if (c->is_storage_port) {
       handle_storage_port_http1(srv, c, &req);
     } else if (is_st_head && femu_storage_request_needs_storage_handler(&srv->services, &req, &srv->scratch_arena)) {
-      femu_http1_req_t dispatched;
-      if (prepare_data_request(srv, c, &req, is_shared_gcs_route(&req), &dispatched))
-        handle_storage_port_http1(srv, c, &dispatched);
+      femu_http1_req_t dispatched_buf;
+      const femu_http1_req_t *dispatched = NULL;
+      if (prepare_data_request(srv, c, &req, is_shared_gcs_route(&req), &dispatched_buf, &dispatched))
+        handle_storage_port_http1(srv, c, dispatched);
     } else if (control_route && femu_slice_eq(req.method, femu_slice_from_cstr("OPTIONS"))) {
       /* A preflight of the control port's own routes is answered before any of them (reference `server.rs`). */
       femu_slice_t origin = request_origin(&req);
@@ -5246,6 +5254,8 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     } else if (c->proto == FEMU_CONN_PROTO_H2C) {
       process_h2c_buffer(srv, c);
     }
+    /* Level-triggered reactor: a short read means the kernel receive buffer is already drained. */
+    if ((size_t)r < sizeof(tmp)) break;
   }
 
   if (!c->active || c->close_draining) return;
@@ -5326,6 +5336,8 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     }
     memset(slot, 0, sizeof(*slot));
     slot->active = true;
+    size_t slot_idx = (size_t)(slot - srv->conns);
+    if (slot_idx + 1U > srv->conn_high_water) srv->conn_high_water = slot_idx + 1U;
     slot->fd = cfd;
     slot->remote_peer = remote;
     slot->is_control = is_control;
@@ -6233,7 +6245,8 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
  * answered with its refusal. Runs once per reactor turn, which the run loop bounds at 100 ms, so a
  * release (a commit, a rollback, an expiry, a reset) is seen within one turn. */
 static void resume_deferred_requests(femu_server_t *srv) {
-  for (size_t i = 0U; i < srv->max_conns && !srv->stop_requested; i++) {
+  size_t limit = srv->conn_high_water < srv->max_conns ? srv->conn_high_water : srv->max_conns;
+  for (size_t i = 0U; i < limit && !srv->stop_requested; i++) {
     femu_conn_t *c = &srv->conns[i];
     uint8_t action = srv_resume_conn(c->active, c->paused_reentrant, c->deferred_control, srv->nested_pump,
                                      srv->admission_closed_for_startup, c->paused_tx_lock, c->proto == FEMU_CONN_PROTO_H2C);
@@ -6308,9 +6321,10 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
     int remaining = deadline <= clock_ms ? 0 : (int)(deadline - clock_ms);
     if (eff_timeout < 0 || remaining < eff_timeout) eff_timeout = remaining;
   }
-  {
+  if (srv->conn_high_water > 0U) {
     uint64_t now_drain = tx_wait_now_ms();
-    for (size_t i = 0U; i < srv->max_conns; i++) {
+    size_t limit = srv->conn_high_water < srv->max_conns ? srv->conn_high_water : srv->max_conns;
+    for (size_t i = 0U; i < limit; i++) {
       femu_conn_t *c = &srv->conns[i];
       if (!c->active || !c->close_draining) continue;
       if (!femu_http_close_drain_continue(c->close_drain_bytes, FEMU_HTTP_CLOSE_DRAIN_MAX_BYTES,

@@ -213,20 +213,18 @@ bool femu_event_loop_mod(femu_event_loop_t *loop, int fd, uint32_t mask, void *u
   }
 #if defined(FEMU_USE_KQUEUE)
   struct kevent chg[2];
+  struct kevent ev[2];
   if ((mask & FEMU_EV_READ) != 0U) {
-    EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, user_data);
-    (void)kevent(loop->backend_fd, &chg[0], 1, NULL, 0, NULL);
+    EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_RECEIPT, 0, 0, user_data);
   } else {
-    EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    (void)kevent(loop->backend_fd, &chg[0], 1, NULL, 0, NULL);
+    EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
   }
   if ((mask & FEMU_EV_WRITE) != 0U) {
-    EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, user_data);
-    (void)kevent(loop->backend_fd, &chg[1], 1, NULL, 0, NULL);
+    EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_RECEIPT, 0, 0, user_data);
   } else {
-    EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-    (void)kevent(loop->backend_fd, &chg[1], 1, NULL, 0, NULL);
+    EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
   }
+  (void)kevent(loop->backend_fd, chg, 2, ev, 2, NULL);
   return true;
 #elif defined(FEMU_USE_EPOLL)
   struct epoll_event ev;

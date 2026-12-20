@@ -410,6 +410,8 @@ typedef struct femu_server {
   femu_services_t services;
   femu_arena_t scratch_arena;
   femu_arena_t product_reply_arena;
+  bool product_reply_arena_busy;
+  size_t conn_high_water;
   size_t inflight_h2_data_bytes;
   uint64_t listen_backlog_bytes;
 

@@ -176,7 +176,8 @@ static bool queue_reply(femu_server_t *srv, femu_conn_ref_t conn, uint16_t statu
     femu_server_close_conn(srv, c);
     return false;
   }
-  if (srv->product_reply_arena.head != NULL) {
+  if (!srv->product_reply_arena_busy && srv->product_reply_arena.head != NULL) {
+    srv->product_reply_arena_busy = true;
     femu_arena_reset_state(&srv->product_reply_arena);
     arena = &srv->product_reply_arena;
     reused = true;
@@ -196,7 +197,13 @@ static bool queue_reply(femu_server_t *srv, femu_conn_ref_t conn, uint16_t statu
     ok = product_room(srv, c) && femu_server_queue_response(srv, c, wire, wire_body);
   }
   if (reused) {
-    femu_arena_reset_state(&srv->product_reply_arena);
+    if (srv->product_reply_arena.head != NULL && srv->product_reply_arena.head->next != NULL) {
+      femu_arena_destroy(&srv->product_reply_arena);
+      (void)femu_arena_init(&srv->product_reply_arena, 2048U);
+    } else {
+      femu_arena_reset_state(&srv->product_reply_arena);
+    }
+    srv->product_reply_arena_busy = false;
   } else {
     femu_arena_destroy(&tmp);
   }
@@ -811,7 +818,10 @@ bool femu_product_port_on_accept(femu_server_t *srv, femu_conn_t *c, size_t port
   pc->keep_alive = true;
   pc->idle_since_ms = femu_product_now_ms();
   c->product = pc;
-  (void)srv;
+  if (srv != NULL && srv->conns != NULL && c >= srv->conns) {
+    size_t idx = (size_t)(c - srv->conns);
+    if (idx < srv->max_conns && idx + 1U > srv->conn_high_water) srv->conn_high_water = idx + 1U;
+  }
   return true;
 }
 
@@ -902,6 +912,8 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
     } else if (route == 3U) {
       http1_drain(srv, c);
     }
+    /* Level-triggered reactor: a short read means the kernel receive buffer is already drained. */
+    if ((size_t)r < sizeof(tmp)) break;
     /* HELD and STREAMING: what arrives waits for the answer (the next pipelined request). */
   }
   if (!c->active || c->product != pc) return;
@@ -933,7 +945,8 @@ static void tick_stream(femu_server_t *srv, femu_conn_t *c, const femu_product_o
 
 void femu_product_port_tick(femu_server_t *srv) {
   uint64_t now = femu_product_now_ms();
-  for (size_t i = 0U; i < srv->max_conns && !srv->stop_requested; i++) {
+  size_t limit = srv->conn_high_water < srv->max_conns ? srv->conn_high_water : srv->max_conns;
+  for (size_t i = 0U; i < limit && !srv->stop_requested; i++) {
     femu_conn_t *c = &srv->conns[i];
     if (!c->active || c->product == NULL) continue;
     struct femu_product_conn *pc = c->product;

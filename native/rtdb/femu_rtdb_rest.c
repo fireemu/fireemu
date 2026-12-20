@@ -2190,7 +2190,13 @@ void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_
     answer_error(response, 500U, "The answer is larger than this server sends");
   }
   if (reused) {
-    femu_arena_reset_state(&db->rest_arena);
+    if (db->rest_arena.head != NULL && db->rest_arena.head->next != NULL) {
+      /* Release extra chunks grown by a large request so resident memory returns to 8 KiB. */
+      femu_arena_destroy(&db->rest_arena);
+      (void)femu_arena_init_bounded(&db->rest_arena, 8192U, db->options.arena_max_bytes);
+    } else {
+      femu_arena_reset_state(&db->rest_arena);
+    }
     db->rest_arena_busy = false;
   } else {
     femu_arena_destroy(&local_arena);

@@ -15496,9 +15496,12 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     if (bst != FEMU_FS_JSON_SYNTAX_OK) return true;
   }
   femu_rest_path_t rp;
-  memset(&rp, 0, sizeof(rp));
   femu_wire_err_t rp_err = FEMU_WIRE_OK;
-  if (firestore) rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
+  if (firestore) {
+    rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
+  } else {
+    rp.segment_count = 0U;
+  }
   if (rp_err != FEMU_WIRE_OK && rp_err != FEMU_WIRE_ERR_OOM && memchr(req->path_raw.ptr, '%', req->path_raw.len) &&
       fs_reply_path_decode_error(req, svc->profile.kind == FEMU_PROFILE_STRICT, &rp, &rp_err, arena,
                                  out_status, out_reason, out_content_type, out_body)) return true;

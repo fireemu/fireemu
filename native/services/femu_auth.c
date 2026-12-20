@@ -9988,17 +9988,19 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     bool legacy = auth_wants_legacy_token(svc->profile.kind == FEMU_PROFILE_STRICT, auth_tenant_current().len,
                                           secure != NULL && secure->kind == FEMU_JSON_BOOL && secure->u.bool_val);
     auth_mark_signed_in(AUTH_LOGIN_FIELDS(&urec), femu_svc_instant_parts(now), legacy);
-    /* Staged here, adopted only once the response is built (`finish_token_response`). */
+    /* For non-legacy sign-in (single upsert), defer the upsert until after response serialization so
+     * `svc->auth_store` stays uniquely owned and takes the in-place B+Tree update path without fork/adopt.
+     * Legacy sign-in updates two keys atomically via a forked view. */
+    femu_slice_t uk = auth_uid_key(arena, uid);
+    femu_slice_t nujson;
+    if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
     femu_cow_btree_t staged_u;
-    {
-      femu_slice_t nujson;
-      femu_slice_t uk = auth_uid_key(arena, uid);
-      if (uk.ptr == NULL || !serialize_stored_user(&urec, arena, &nujson)) {
-        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
+    if (legacy) {
       femu_btree_fork_view(&svc->auth_store, &staged_u);
       if (femu_btree_upsert(&staged_u, uk, nujson, NULL) != FEMU_STORE_OK ||
-          (legacy && femu_btree_upsert(&staged_u, femu_slice_from_cstr(kAuthLegacyIssuedKey), femu_slice_from_cstr("1"), NULL) != FEMU_STORE_OK)) {
+          femu_btree_upsert(&staged_u, femu_slice_from_cstr(kAuthLegacyIssuedKey), femu_slice_from_cstr("1"), NULL) != FEMU_STORE_OK) {
         femu_btree_destroy(&staged_u);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -10007,7 +10009,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (legacy ? !auth_issue_legacy_token(svc, eff_proj, &urec, femu_slice_from_cstr("password"), NULL, now, arena, &id_tok)
                : !issue_user_jwt_and_refresh_ex(svc, eff_proj, &urec, sess_claims, femu_slice_from_cstr("password"), now, arena,
                                                 &id_tok, &ref_tok)) {
-      femu_btree_destroy(&staged_u);
+      if (legacy) femu_btree_destroy(&staged_u);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_sbuf_t rb;
@@ -10031,10 +10033,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     (void)femu_sbuf_put_byte(&rb, '}');
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
-      femu_btree_destroy(&staged_u);
+      if (legacy) femu_btree_destroy(&staged_u);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    femu_btree_adopt_fork(&svc->auth_store, &staged_u);
+    if (legacy) {
+      femu_btree_adopt_fork(&svc->auth_store, &staged_u);
+    } else if (femu_btree_upsert(&svc->auth_store, uk, nujson, NULL) != FEMU_STORE_OK) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
