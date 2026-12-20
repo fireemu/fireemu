@@ -885,6 +885,14 @@ verify_kernel "femu_auth_labels" "native/services/femu_auth_labels.h" femu_auth_
 verify_kernel "femu_profile_labels" "native/services/femu_profile_labels.h" femu_profile_name femu_profile_banner_line femu_profile_switch_text femu_profile_setup_default
 verify_kernel "femu_auth_name_scan" "native/services/femu_auth_name_scan.h" femu_auth_name_here femu_auth_name_find femu_auth_key_text femu_auth_tenant_name_ok femu_auth_space3 femu_auth_space_at femu_auth_wide_space femu_auth_wipe
 verify_kernel "femu_auth_time_scan" "native/services/femu_auth_time_scan.h" femu_auth_refresh_epoch femu_auth_expired femu_auth_custom_token_times_ok femu_auth_page_size femu_auth_totp_enabled femu_auth_hour_start femu_auth_instant_order femu_auth_totp_step femu_oidc_pending_size femu_auth_splitmix
+# Auth profile defaults, bearer results, and configuration keys.
+verify_kernel "femu_authcfg_profile_rules" "native/services/femu_authcfg_profile_rules.h" femu_profile_default_mode femu_profile_debug_mode femu_profile_email_privacy femu_profile_explicit_key femu_profile_source_text femu_profile_mfa_text femu_profile_tenant_text femu_profile_bucket_text femu_profile_task_text
+verify_kernel "femu_authcfg_profile_values" "native/services/femu_authcfg_profile_values.h" femu_profile_binary_text
+verify_kernel "femu_authcfg_profile_append" "native/services/femu_authcfg_profile_append.h" femu_profile_append
+verify_kernel "femu_authcfg_bearer_rules" "native/services/femu_authcfg_bearer_rules.h" femu_bearer_unsigned_header femu_bearer_scope_required femu_bearer_time_valid femu_bearer_message_capacity femu_bearer_fixed_refusal
+verify_kernel "femu_authcfg_policy" "native/services/femu_authcfg_policy.h" cfg_policy_default
+verify_kernel "femu_authcfg_store_keys" "native/services/femu_authcfg_store_keys.h" auth_config_store_key_count auth_config_store_key_at
+verify_kernel "femu_authcfg_bearer_result" "native/services/femu_authcfg_bearer_result.h" bearer_refuse bearer_take_payload
 # femu-registry-end
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
 for arg in "$@"; do

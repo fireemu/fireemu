@@ -1,4 +1,6 @@
 #include "femu_auth_domain.h"
+#include "femu_authcfg_store_keys.h"
+#include "femu_authcfg_policy.h"
 #include "femu_google_json.h"
 #include "femu_auth_quota.h"
 #include "femu_auth_tenant_seed.h"
@@ -28,18 +30,9 @@
  *  - `cfg/mfa`: the multi-factor configuration (five bytes);
  *  - `cfg/doc`: every other written value, one JSON object (`auth_cfg_*` below). */
 
-static const char kAuthConfigKey[] = "cfg/project";
-static const char kAuthMfaConfigKey[] = "cfg/mfa";
-static const char kAuthDocKey[] = "cfg/doc";
-
-size_t auth_config_store_key_count(void) {
-  return 3U;
-}
-
-const char *auth_config_store_key_at(size_t index) {
-  static const char *const kKeys[] = {kAuthConfigKey, kAuthMfaConfigKey, kAuthDocKey};
-  return index < 3U ? kKeys[index] : NULL;
-}
+static const char kAuthConfigKey[] = FEMU_AUTHCFG_PROJECT_KEY;
+static const char kAuthMfaConfigKey[] = FEMU_AUTHCFG_MFA_KEY;
+static const char kAuthDocKey[] = FEMU_AUTHCFG_DOCUMENT_KEY;
 
 static bool cfg_strict(const femu_services_t *svc) {
   return svc->profile.kind == FEMU_PROFILE_STRICT;
@@ -1948,27 +1941,6 @@ static bool cfg_validate_values(const femu_json_val_t *body, const femu_slice_t 
 }
 
 /* --- The Password Policy (`password_policy.rs`, `password_policy_from_*`, `password_policy_config_json`) --- */
-
-typedef enum { CFG_POLICY_OFF = 0, CFG_POLICY_ENFORCE = 1, CFG_POLICY_UNSPECIFIED = 2 } cfg_policy_state_t;
-
-typedef struct {
-  cfg_policy_state_t state;
-  bool force_upgrade_on_signin;
-  int64_t min_length;
-  bool has_max;
-  int64_t max_length;
-  bool upper, lower, numeric, non_alphanumeric;
-  bool configured;
-  bool min_length_written;
-} cfg_policy_t;
-
-static cfg_policy_t cfg_policy_default(void) {
-  cfg_policy_t p;
-  memset(&p, 0, sizeof(p));
-  p.state = CFG_POLICY_OFF;
-  p.min_length = 6;
-  return p;
-}
 
 /* `password_policy_config_json`. */
 static const femu_json_val_t *cfg_policy_json(femu_arena_t *arena, const cfg_policy_t *p) {
