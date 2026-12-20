@@ -4,6 +4,7 @@
  * Everything decoded or built here lives in the request's arena. A check answers true when the request passes; false
  * with a status is the refusal, false with status 0 means the arena is exhausted. */
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_rest.h"
 
 #include <math.h>
@@ -14,12 +15,12 @@
 #include "femu_dec2flt.h"
 
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_rest_scan.h"
+#include "femu_rtdb_sorted.h"
 
 /* --- C-with-PAL kernels --- */
 
-int femu_rtdb_percent_value(uint8_t hi, uint8_t lo)
-  _ensures(return >= -1 && return <= 255)
-{
+int femu_rtdb_percent_value(uint8_t hi, uint8_t lo) {
   int h = -1;
   int l = -1;
   if (hi >= 48U && hi <= 57U) {
@@ -82,9 +83,9 @@ static bool refuse_built(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, cons
   size_t before_len = strlen(before), after_len = strlen(after);
   uint8_t *text = (uint8_t *)femu_arena_alloc(arena, before_len + middle.len + after_len + 1U);
   if (text == NULL) return refuse_oom(refusal);
-  if (before_len > 0U) memcpy(text, before, before_len);
+  memcpy(text, before, before_len); /* (the literals are never NULL; an empty slice may be) */
   if (middle.len > 0U) memcpy(text + before_len, middle.ptr, middle.len);
-  if (after_len > 0U) memcpy(text + before_len + middle.len, after, after_len);
+  memcpy(text + before_len + middle.len, after, after_len);
   refusal->status = 400U;
   refusal->plain = false;
   refusal->message = femu_slice_from_bytes(text, before_len + middle.len + after_len);
@@ -93,48 +94,27 @@ static bool refuse_built(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, cons
 
 /* --- Percent escapes --- */
 
-bool femu_rtdb_escapes_well_formed(const uint8_t *text, size_t len) {
+bool femu_rtdb_escapes_well_formed(_array const uint8_t *text, size_t len) {
   size_t i = 0U;
-  while (i < len) {
-    if (text[i] == (uint8_t)'%') {
-      if (len - i < 3U || femu_rtdb_percent_value(text[i + 1U], text[i + 2U]) < 0) return false;
-      i += 3U;
+  bool ok = true;
+  while (i < len)
+    _invariant(i <= len && text._length == len)
+    _invariant(ok ==> (_Bool)_inline_pulse(RtdbRequestScan.escapes_ok (reveal val_text) (SizeT.v $(len)) 0 = RtdbRequestScan.escapes_ok (reveal val_text) (SizeT.v $(len)) (SizeT.v $(i))))
+    _invariant(!ok ==> (_Bool)_inline_pulse(RtdbRequestScan.escapes_ok (reveal val_text) (SizeT.v $(len)) 0 = 0))
+    _decreases(len - i)
+  {
+    if (text[i] != (uint8_t)'%') {
+      i = i + 1U;
+    } else if (len - i < 3U || femu_rtdb_percent_value(text[i + 1U], text[i + 2U]) < 0) {
+      ok = false;
+      i = len; /* stops the scan */
     } else {
-      i++;
+      i = i + 3U;
     }
   }
-  return true;
+  return ok;
 }
 
-/* The length of the malformed part `bytes` begins with, as Rust's `Utf8Error::error_len` reports it (the maximal
- * prefix of a well-formed sequence, at least one byte); 0 when `bytes` begins with a well-formed sequence. A sequence
- * cut by the end of the text is malformed to the end. */
-static size_t lossy_malformed_len(const uint8_t *bytes, size_t len) {
-  uint8_t lead = bytes[0];
-  if (lead < 0x80U) return 0U;
-  size_t need;
-  uint8_t lo = 0x80U, hi = 0xBFU;
-  if (lead >= 0xC2U && lead <= 0xDFU) {
-    need = 2U;
-  } else if (lead >= 0xE0U && lead <= 0xEFU) {
-    need = 3U;
-    if (lead == 0xE0U) lo = 0xA0U;
-    if (lead == 0xEDU) hi = 0x9FU;
-  } else if (lead >= 0xF0U && lead <= 0xF4U) {
-    need = 4U;
-    if (lead == 0xF0U) lo = 0x90U;
-    if (lead == 0xF4U) hi = 0x8FU;
-  } else {
-    return 1U;
-  }
-  if (len < 2U) return 1U;
-  if (bytes[1] < lo || bytes[1] > hi) return 1U;
-  for (size_t i = 2U; i < need; i++) {
-    if (i >= len) return i;
-    if (bytes[i] < 0x80U || bytes[i] > 0xBFU) return i;
-  }
-  return 0U;
-}
 
 bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_space, femu_arena_t *arena,
                               femu_slice_t *out) {
@@ -161,7 +141,7 @@ bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_spac
   if (fixed == NULL) return false;
   size_t fixed_len = 0U;
   for (size_t i = 0U; i < raw_len;) {
-    size_t bad = lossy_malformed_len(raw + i, raw_len - i);
+    size_t bad = femu_rtdb_utf8_error_len(raw + i, raw_len - i);
     if (bad > 0U) {
       fixed[fixed_len++] = 0xEFU;
       fixed[fixed_len++] = 0xBFU;
@@ -179,10 +159,7 @@ bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_spac
   return true;
 }
 
-static bool slice_is(femu_slice_t s, const char *text) {
-  size_t len = strlen(text);
-  return s.len == len && (len == 0U || memcmp(s.ptr, text, len) == 0);
-}
+#define slice_is(s, text) femu_rtdb_bytes_is((s).ptr, (s).len, FEMU_RTDB_LIT(text))
 
 /* --- The target --- */
 
@@ -236,15 +213,43 @@ static size_t param_capacity(femu_slice_t query) {
   return count;
 }
 
-bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params) {
-  femu_slice_t query, raw_name, raw_value;
+/* The order of two names: their bytes, then the shorter first. */
+static int name_order(femu_slice_t a, femu_slice_t b) {
+  size_t common = femu_rtdb_sorted_common(a.len, b.len);
+  return femu_rtdb_sorted_then(common == 0U ? 0 : memcmp(a.ptr, b.ptr, common), a.len, b.len);
+}
+
+/* A decoded name and where it stands in the query. */
+typedef struct {
+  femu_slice_t name;
+  size_t at;
+} named_t;
+
+static int named_order(const void *a, const void *b) {
+  const named_t *x = a, *y = b;
+  return femu_rtdb_sorted_then(name_order(x->name, y->name), x->at, y->at);
+}
+
+/* From this many names on, a query's names are sorted to find the repeated ones and looked up by binary search; below,
+ * each name is compared with the ones before it, which is faster for the few names of an ordinary request. Comparing
+ * every pair made a target of many names quadratic (54 ms for 28 KiB of names). */
+#define PARAMS_SORTED_FROM 16U
+
+/* The names of a query sorted (each with its place), so that repeated names are neighbours. */
+static named_t *sorted_names(const femu_slice_t *names, size_t count, femu_arena_t *arena) {
+  /* (At least one entry, so that no count allocates nothing; qsort leaves one entry or none as it is.) */
+  named_t *sorted = (named_t *)femu_arena_calloc(arena, count + (size_t)(count == 0U), sizeof(*sorted));
+  if (sorted == NULL) return NULL;
+  for (size_t i = 0U; i < count; i++) sorted[i] = (named_t){names[i], i};
+  qsort(sorted, count, sizeof(*sorted), named_order);
+  return sorted;
+}
+
+/* `femu_rtdb_split_target` for a few names: each is compared with the ones kept before it; lookups scan. */
+static bool params_by_scan(femu_slice_t query, size_t capacity, femu_arena_t *arena, femu_rtdb_params_t *params) {
+  femu_slice_t raw_name, raw_value;
   bool has_value;
   size_t at = 0U;
-  split_query(target, path, &query);
-  params->count = 0U;
-  params->items = NULL;
-  size_t capacity = param_capacity(query);
-  if (capacity == 0U) return true;
   params->items = (femu_rtdb_param_t *)femu_arena_calloc(arena, capacity, sizeof(*params->items));
   if (params->items == NULL) return false;
   while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
@@ -254,7 +259,7 @@ bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice
     if (!femu_rtdb_percent_decode(raw_value.ptr, raw_value.len, slice_is(name, "timeout"), arena, &value)) return false;
     size_t slot = params->count;
     for (size_t i = 0U; i < params->count; i++) {
-      if (femu_slice_eq(params->items[i].name, name)) slot = i; /* the last of a repeated name wins */
+      slot = femu_rtdb_last_match_step(slot, i, femu_slice_eq(params->items[i].name, name)); /* the last one wins */
     }
     if (slot == params->count) params->count++;
     params->items[slot].name = name;
@@ -263,9 +268,87 @@ bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice
   return true;
 }
 
+bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params) {
+  femu_slice_t query, raw_name, raw_value;
+  bool has_value;
+  size_t at = 0U;
+  split_query(target, path, &query);
+  params->count = 0U;
+  params->items = NULL;
+  size_t capacity = param_capacity(query);
+  if (capacity == 0U) return true;
+  if (capacity < PARAMS_SORTED_FROM) return params_by_scan(query, capacity, arena, params);
+  femu_slice_t *names = (femu_slice_t *)femu_arena_calloc(arena, capacity, sizeof(*names));
+  femu_slice_t *values = (femu_slice_t *)femu_arena_calloc(arena, capacity, sizeof(*values));
+  if (names == NULL || values == NULL) return false;
+  size_t pairs = 0U;
+  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
+    femu_slice_t name, value;
+    if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return false;
+    /* A `+` stays a plus, except in `timeout`, which the official emulator reads with `+` as a space. */
+    if (!femu_rtdb_percent_decode(raw_value.ptr, raw_value.len, slice_is(name, "timeout"), arena, &value)) return false;
+    names[pairs] = name;
+    values[pairs] = value;
+    pairs++;
+  }
+  named_t *sorted = sorted_names(names, pairs, arena);
+  /* For each place: whether it is the first of its name, and then the value of the last of its name. */
+  bool *first = (bool *)femu_arena_calloc(arena, pairs == 0U ? 1U : pairs, sizeof(*first));
+  size_t *last = (size_t *)femu_arena_calloc(arena, pairs == 0U ? 1U : pairs, sizeof(*last));
+  size_t *item_of = (size_t *)femu_arena_calloc(arena, pairs == 0U ? 1U : pairs, sizeof(*item_of));
+  params->items = (femu_rtdb_param_t *)femu_arena_calloc(arena, capacity, sizeof(*params->items));
+  size_t *by_name = (size_t *)femu_arena_calloc(arena, capacity, sizeof(*by_name));
+  if (sorted == NULL || first == NULL || last == NULL || item_of == NULL || params->items == NULL || by_name == NULL)
+    return false;
+  for (size_t g = 0U; g < pairs;) {
+    size_t end = g + 1U;
+    while (end < pairs && name_order(sorted[end].name, sorted[g].name) == 0) end++;
+    first[sorted[g].at] = true;
+    last[sorted[g].at] = sorted[end - 1U].at;
+    g = end;
+  }
+  for (size_t i = 0U; i < pairs; i++) {
+    if (!first[i]) continue;
+    item_of[i] = params->count;
+    params->items[params->count++] = (femu_rtdb_param_t){names[last[i]], values[last[i]]};
+  }
+  size_t ranked = 0U;
+  for (size_t g = 0U; g < pairs; g++) {
+    if (first[sorted[g].at]) by_name[ranked++] = item_of[sorted[g].at];
+  }
+  params->by_name = by_name;
+  return true;
+}
+
+/* The sorted lookup of `femu_rtdb_param`, for a query of many names. Kept out of line: inlined, its registers were
+ * saved on every call, and the lookups of a request without a query took 40 % longer. */
+#if defined(__GNUC__) && !defined(C2PULSE)
+__attribute__((noinline))
+#endif
+static bool param_by_name(const femu_rtdb_params_t *params, const char *name, femu_slice_t *value) {
+  femu_slice_t wanted = femu_slice_from_cstr(name);
+  size_t lo = 0U, hi = params->count;
+  while (lo < hi) {
+    const femu_rtdb_param_t *item = &params->items[params->by_name[femu_rtdb_bisect_mid(lo, hi)]];
+    int cmp = name_order(item->name, wanted);
+    if (cmp == 0) {
+      if (value != NULL) *value = item->value;
+      return true;
+    }
+    size_t next_lo = femu_rtdb_bisect_lo(lo, hi, cmp);
+    hi = femu_rtdb_bisect_hi(lo, hi, cmp);
+    lo = next_lo;
+  }
+  return false;
+}
+
 bool femu_rtdb_param(const femu_rtdb_params_t *params, const char *name, femu_slice_t *value) {
-  for (size_t i = 0U; i < params->count; i++) {
-    if (slice_is(params->items[i].name, name)) {
+  /* A few names are scanned (`by_name` is set only for many). The choice sits inside the loop so that a request without
+   * a query tests `count` once and returns, as before `by_name` existed (measured: 5 lookups 5.2 ns, not 5.9 ns). */
+  size_t count = params->count;
+  for (size_t i = 0U; i < count; i++) {
+    if (i == 0U && count >= PARAMS_SORTED_FROM) return param_by_name(params, name, value);
+    if (femu_rtdb_bytes_is(params->items[i].name.ptr, params->items[i].name.len, (const uint8_t *)name, strlen(name))) {
       if (value != NULL) *value = params->items[i].value;
       return true;
     }
@@ -275,21 +358,26 @@ bool femu_rtdb_param(const femu_rtdb_params_t *params, const char *name, femu_sl
 
 static bool has_param(const femu_rtdb_params_t *params, const char *name) { return femu_rtdb_param(params, name, NULL); }
 
-bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, femu_arena_t *arena,
-                               femu_rtdb_refusal_t *refusal) {
-  femu_slice_t path, query, raw_name, raw_value;
+/* The place of the first name of `sorted` (`count` names) that repeats one before it, `count` when none does. */
+static size_t first_repeat(const named_t *sorted, size_t count) {
+  /* Within a run of one name, the second place is the first repeat of that name. */
+  size_t found = count;
+  bool same_prev = false;
+  for (size_t g = 1U; g < count; g++) {
+    bool same_here = name_order(sorted[g - 1U].name, sorted[g].name) == 0;
+    found = femu_rtdb_first_repeat_step(found, same_prev, same_here, sorted[g].at);
+    same_prev = same_here;
+  }
+  return found;
+}
+
+/* `femu_rtdb_check_ambiguity` for a few names: each is compared with the ones before it as it is read. */
+static bool ambiguity_by_scan(femu_slice_t query, femu_slice_t *names, size_t authorization_count, femu_arena_t *arena,
+                              femu_rtdb_refusal_t *refusal) {
+  femu_slice_t raw_name, raw_value;
   bool has_value;
   size_t at = 0U, seen = 0U;
   bool auth = false, access_token = false;
-  split_query(target, &path, &query);
-  /* A target is at most the request head, so its names are few: each is compared with the ones before it. */
-  femu_slice_t *names = NULL;
-  size_t pairs = 0U;
-  for (size_t i = 0U; i <= query.len; i++) {
-    if (i == query.len || query.ptr[i] == (uint8_t)'&') pairs++;
-  }
-  names = (femu_slice_t *)femu_arena_alloc(arena, pairs * sizeof(*names));
-  if (names == NULL) return refuse_oom(refusal);
   while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
     femu_slice_t name;
     if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return refuse_oom(refusal);
@@ -302,7 +390,52 @@ bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, 
     if (slice_is(name, "auth")) auth = true;
     if (slice_is(name, "access_token")) access_token = true;
   }
-  if ((auth ? 1U : 0U) + (access_token ? 1U : 0U) + authorization_count > 1U) {
+  if (femu_rtdb_credentials_ambiguous(auth, access_token, authorization_count)) {
+    return refuse(refusal, 400U,
+                  "Ambiguous request: more than one credential (auth, access_token or an Authorization header).");
+  }
+  return true;
+}
+
+bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, femu_arena_t *arena,
+                               femu_rtdb_refusal_t *refusal) {
+  femu_slice_t path, query, raw_name, raw_value;
+  bool has_value;
+  size_t at = 0U, seen = 0U;
+  split_query(target, &path, &query);
+  femu_slice_t *names = NULL;
+  size_t pairs = 0U;
+  for (size_t i = 0U; i <= query.len; i++) {
+    if (i == query.len || query.ptr[i] == (uint8_t)'&') pairs++;
+  }
+  names = (femu_slice_t *)femu_arena_alloc(arena, pairs * sizeof(*names));
+  if (names == NULL) return refuse_oom(refusal);
+  if (pairs < PARAMS_SORTED_FROM) return ambiguity_by_scan(query, names, authorization_count, arena, refusal);
+  /* The names are decoded first, then the first repeat is found by sorting them; a name that could not be decoded
+   * ends the scan as it did when each name was compared on reading, so a repeat before it is still refused first. */
+  bool decoded = true;
+  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
+    femu_slice_t name;
+    if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) {
+      decoded = false;
+      break;
+    }
+    names[seen++] = name;
+  }
+  named_t *sorted = sorted_names(names, seen, arena);
+  if (sorted == NULL) return refuse_oom(refusal);
+  size_t repeat = first_repeat(sorted, seen);
+  if (repeat < seen) {
+    return refuse_built(refusal, arena, "Ambiguous request: the query parameter '", names[repeat],
+                        "' is given more than once.");
+  }
+  if (!decoded) return refuse_oom(refusal);
+  bool auth = false, access_token = false;
+  for (size_t i = 0U; i < seen; i++) {
+    if (slice_is(names[i], "auth")) auth = true;
+    if (slice_is(names[i], "access_token")) access_token = true;
+  }
+  if (femu_rtdb_credentials_ambiguous(auth, access_token, authorization_count)) {
     return refuse(refusal, 400U,
                   "Ambiguous request: more than one credential (auth, access_token or an Authorization header).");
   }
@@ -438,7 +571,7 @@ bool femu_rtdb_check_disable_triggers(const femu_rtdb_params_t *params, bool wri
   if (!slice_is(value, "true") && !slice_is(value, "false")) {
     return refuse(refusal, 400U, "disableTriggers should be one of {true, false}");
   }
-  bool bearer = has_authorization && authorization.len >= 7U && memcmp(authorization.ptr, "Bearer ", 7U) == 0;
+  bool bearer = has_authorization && femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len);
   if (!bearer && !has_param(params, "access_token")) {
     return refuse(refusal, 400U,
                   "Only users with firebasedatabase.instances.update permissions are allowed to specify disableTriggers");
@@ -458,27 +591,48 @@ bool femu_rtdb_has_query(const femu_rtdb_params_t *params) {
 
 /* --- Limits --- */
 
-bool femu_rtdb_parse_i64(const uint8_t *text, size_t len, int64_t *out) {
-  size_t i = 0U;
-  bool negative = false;
-  if (len > 0U && (text[0] == (uint8_t)'+' || text[0] == (uint8_t)'-')) {
-    negative = text[0] == (uint8_t)'-';
-    i = 1U;
+bool femu_rtdb_parse_i64(_array const uint8_t *text, size_t len, int64_t *out) {
+  size_t start = 0U;
+  if (len > 0U && (text[0] == (uint8_t)'+' || text[0] == (uint8_t)'-')) start = 1U;
+  if (start == len) return false;
+  bool negative = text[0] == (uint8_t)'-';
+  /* The largest magnitude the sign allows (|INT64_MIN| for a minus) is 922337203685477580 tens and `last` more, so
+   * the test below needs no division. */
+  uint64_t last = negative ? 8U : 7U;
+  uint64_t magnitude = 0U;
+  bool digits = true;
+  bool over = false;
+  size_t i = start;
+  while (i < len)
+    _invariant(start <= i && i <= len && text._length == len && start == (_specint)_inline_pulse(RtdbRequestScan.sign_len (reveal val_text) (SizeT.v $(len))))
+    _invariant(negative == (_Bool)_inline_pulse(RtdbRequestScan.negative (reveal val_text) (SizeT.v $(len))))
+    _invariant(last == (negative ? 8 : 7) && *out == _old(*out))
+    _invariant(digits == (_Bool)_inline_pulse(RtdbRequestScan.all_digits (reveal val_text) (SizeT.v $(start)) (SizeT.v $(i)) = 1))
+    _invariant((digits && !over) ==> (magnitude <= 9223372036854775800ULL + last && (_Bool)_inline_pulse(UInt64.v $(magnitude) = RtdbRequestScan.decimal (reveal val_text) (SizeT.v $(start)) (SizeT.v $(i)))))
+    _invariant((digits && over) ==> (_Bool)_inline_pulse(RtdbRequestScan.decimal (reveal val_text) (SizeT.v $(start)) (SizeT.v $(i)) > 9223372036854775800 + UInt64.v $(last)))
+    _decreases(len - i)
+  {
+    uint8_t b = text[i];
+    if (b < (uint8_t)'0' || b > (uint8_t)'9') {
+      digits = false;
+    } else if (digits && !over) {
+      uint64_t digit = (uint64_t)b - 48U;
+      if (magnitude > 922337203685477580ULL || (magnitude == 922337203685477580ULL && digit > last)) {
+        over = true;
+      } else {
+        magnitude = magnitude * 10U + digit;
+      }
+    }
+    i = i + 1U;
   }
-  if (i == len) return false;
-  /* Accumulated as a negative number, whose range holds the magnitude of every i64. */
-  int64_t value = 0;
-  for (; i < len; i++) {
-    if (text[i] < (uint8_t)'0' || text[i] > (uint8_t)'9') return false;
-    int64_t digit = (int64_t)(text[i] - (uint8_t)'0');
-    if (value < (INT64_MIN + digit) / 10) return false;
-    value = value * 10 - digit;
-  }
+  if (!digits || over) return false;
   if (!negative) {
-    if (value == INT64_MIN) return false;
-    value = -value;
+    *out = (int64_t)magnitude;
+  } else if (magnitude == 9223372036854775808ULL) {
+    *out = INT64_MIN;
+  } else {
+    *out = -(int64_t)magnitude;
   }
-  *out = value;
   return true;
 }
 
@@ -537,7 +691,10 @@ static bool read_order(femu_slice_t text, femu_arena_t *arena, femu_rtdb_query_t
 }
 
 /* Rust's `char::is_whitespace` at `text[at]`: the width of the character when it is white space, else 0. */
-static size_t unicode_space_width(const uint8_t *text, size_t len, size_t at) {
+static size_t unicode_space_width(_array const uint8_t *text, size_t len, size_t at)
+  _requires(text._length == len && at < len)
+  _ensures((_specint)return == FEMU_RTDB_REQ_UNICODE_SPACE(text, len, at))
+{
   uint8_t b = text[at];
   if ((b >= 0x09U && b <= 0x0DU) || b == 0x20U) return 1U;
   if (b == 0xC2U && len - at >= 2U && (text[at + 1U] == 0x85U || text[at + 1U] == 0xA0U)) return 2U;
@@ -700,33 +857,161 @@ bool femu_rtdb_required_index(const femu_rtdb_query_t *query, char *out, size_t 
 
 /* --- `timeout` --- */
 
+/* The duration units Scala's `Duration` knows, as conditions on the `n` bytes at `u` (byte values, for the contracts):
+ * each family is its short names and its long name with an optional plural `s`. */
+#define FEMU_RTDB_UNIT_DAY(u, n)                                                                                    \
+  ((n == 1 && u[0] == 100) ||                                                                                       \
+   ((n == 3 || n == 4) && u[0] == 100 && u[1] == 97 && u[2] == 121 && (n == 3 || u[3] == 115)))
+#define FEMU_RTDB_UNIT_HOUR(u, n)                                                                                   \
+  ((n == 1 && u[0] == 104) || ((n == 2 || n == 3) && u[0] == 104 && u[1] == 114 && (n == 2 || u[2] == 115)) ||      \
+   ((n == 4 || n == 5) && u[0] == 104 && u[1] == 111 && u[2] == 117 && u[3] == 114 && (n == 4 || u[4] == 115)))
+#define FEMU_RTDB_UNIT_MINUTE(u, n)                                                                                 \
+  ((n == 1 && u[0] == 109) ||                                                                                       \
+   ((n == 3 || n == 4) && u[0] == 109 && u[1] == 105 && u[2] == 110 && (n == 3 || u[3] == 115)) ||                  \
+   ((n == 6 || n == 7) && u[0] == 109 && u[1] == 105 && u[2] == 110 && u[3] == 117 && u[4] == 116 && u[5] == 101 &&  \
+    (n == 6 || u[6] == 115)))
+#define FEMU_RTDB_UNIT_SECOND(u, n)                                                                                 \
+  ((n == 1 && u[0] == 115) ||                                                                                       \
+   ((n == 3 || n == 4) && u[0] == 115 && u[1] == 101 && u[2] == 99 && (n == 3 || u[3] == 115)) ||                   \
+   ((n == 6 || n == 7) && u[0] == 115 && u[1] == 101 && u[2] == 99 && u[3] == 111 && u[4] == 110 && u[5] == 100 &&   \
+    (n == 6 || u[6] == 115)))
+#define FEMU_RTDB_UNIT_MILLI(u, n)                                                                                  \
+  ((n == 2 && u[0] == 109 && u[1] == 115) ||                                                                        \
+   ((n == 5 || n == 6) && u[0] == 109 && u[1] == 105 && u[2] == 108 && u[3] == 108 && u[4] == 105 &&                 \
+    (n == 5 || u[5] == 115)) ||                                                                                     \
+   ((n == 11 || n == 12) && u[0] == 109 && u[1] == 105 && u[2] == 108 && u[3] == 108 && u[4] == 105 &&               \
+    u[5] == 115 && u[6] == 101 && u[7] == 99 && u[8] == 111 && u[9] == 110 && u[10] == 100 && (n == 11 || u[11] == 115)))
+#define FEMU_RTDB_UNIT_MICRO(u, n)                                                                                  \
+  ((n == 3 && u[0] == 194 && u[1] == 181 && u[2] == 115) ||                                                         \
+   ((n == 5 || n == 6) && u[0] == 109 && u[1] == 105 && u[2] == 99 && u[3] == 114 && u[4] == 111 &&                  \
+    (n == 5 || u[5] == 115)) ||                                                                                     \
+   ((n == 11 || n == 12) && u[0] == 109 && u[1] == 105 && u[2] == 99 && u[3] == 114 && u[4] == 111 &&                \
+    u[5] == 115 && u[6] == 101 && u[7] == 99 && u[8] == 111 && u[9] == 110 && u[10] == 100 && (n == 11 || u[11] == 115)))
+#define FEMU_RTDB_UNIT_NANO(u, n)                                                                                   \
+  ((n == 2 && u[0] == 110 && u[1] == 115) ||                                                                        \
+   ((n == 4 || n == 5) && u[0] == 110 && u[1] == 97 && u[2] == 110 && u[3] == 111 && (n == 4 || u[4] == 115)) ||    \
+   ((n == 10 || n == 11) && u[0] == 110 && u[1] == 97 && u[2] == 110 && u[3] == 111 && u[4] == 115 &&                \
+    u[5] == 101 && u[6] == 99 && u[7] == 111 && u[8] == 110 && u[9] == 100 && (n == 10 || u[10] == 115)))
+/* The nanoseconds of the unit `u` names, 0 when it names none. */
+#define FEMU_RTDB_UNIT_NANOS(u, n)                                                                                  \
+  (FEMU_RTDB_UNIT_DAY(u, n) ? 86400000000000                                                                        \
+   : FEMU_RTDB_UNIT_HOUR(u, n) ? 3600000000000                                                                      \
+   : FEMU_RTDB_UNIT_MINUTE(u, n) ? 60000000000                                                                      \
+   : FEMU_RTDB_UNIT_SECOND(u, n) ? 1000000000                                                                       \
+   : FEMU_RTDB_UNIT_MILLI(u, n) ? 1000000                                                                           \
+   : FEMU_RTDB_UNIT_MICRO(u, n) ? 1000                                                                              \
+   : FEMU_RTDB_UNIT_NANO(u, n) ? 1                                                                                  \
+   : 0)
+
+/* `d`, `day`, `days`. */
+static bool unit_is_day(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_DAY(u, u._length))
+{
+  if (n == 1U) return u[0] == 'd';
+  if (n != 3U && n != 4U) return false;
+  if (u[0] != 'd' || u[1] != 'a' || u[2] != 'y') return false;
+  return n == 3U || u[3] == 's';
+}
+
+/* `h`, `hr`, `hrs`, `hour`, `hours`. */
+static bool unit_is_hour(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_HOUR(u, u._length))
+{
+  if (n == 0U || u[0] != 'h') return false;
+  if (n == 1U) return true;
+  if (n == 2U || n == 3U) return u[1] == 'r' && (n == 2U || u[2] == 's');
+  if (n != 4U && n != 5U) return false;
+  return u[1] == 'o' && u[2] == 'u' && u[3] == 'r' && (n == 4U || u[4] == 's');
+}
+
+/* `m`, `min`, `mins`, `minute`, `minutes`. */
+static bool unit_is_minute(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_MINUTE(u, u._length))
+{
+  if (n == 0U || u[0] != 'm') return false;
+  if (n == 1U) return true;
+  if (n < 3U || u[1] != 'i' || u[2] != 'n') return false;
+  if (n == 3U || n == 4U) return n == 3U || u[3] == 's';
+  if (n != 6U && n != 7U) return false;
+  return u[3] == 'u' && u[4] == 't' && u[5] == 'e' && (n == 6U || u[6] == 's');
+}
+
+/* `s`, `sec`, `secs`, `second`, `seconds`. */
+static bool unit_is_second(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_SECOND(u, u._length))
+{
+  if (n == 0U || u[0] != 's') return false;
+  if (n == 1U) return true;
+  if (n < 3U || u[1] != 'e' || u[2] != 'c') return false;
+  if (n == 3U || n == 4U) return n == 3U || u[3] == 's';
+  if (n != 6U && n != 7U) return false;
+  return u[3] == 'o' && u[4] == 'n' && u[5] == 'd' && (n == 6U || u[6] == 's');
+}
+
+/* `ms`, `milli`, `millis`, `millisecond`, `milliseconds`. */
+static bool unit_is_milli(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_MILLI(u, u._length))
+{
+  if (n == 2U) return u[0] == 'm' && u[1] == 's';
+  if (n < 5U || u[0] != 'm' || u[1] != 'i' || u[2] != 'l' || u[3] != 'l' || u[4] != 'i') return false;
+  if (n == 5U || n == 6U) return n == 5U || u[5] == 's';
+  if (n != 11U && n != 12U) return false;
+  return u[5] == 's' && u[6] == 'e' && u[7] == 'c' && u[8] == 'o' && u[9] == 'n' && u[10] == 'd' &&
+         (n == 11U || u[11] == 's');
+}
+
+/* `µs` (U+00B5 in UTF-8), `micro`, `micros`, `microsecond`, `microseconds`. */
+static bool unit_is_micro(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_MICRO(u, u._length))
+{
+  if (n == 3U) return u[0] == 0xC2U && u[1] == 0xB5U && u[2] == 's';
+  if (n < 5U || u[0] != 'm' || u[1] != 'i' || u[2] != 'c' || u[3] != 'r' || u[4] != 'o') return false;
+  if (n == 5U || n == 6U) return n == 5U || u[5] == 's';
+  if (n != 11U && n != 12U) return false;
+  return u[5] == 's' && u[6] == 'e' && u[7] == 'c' && u[8] == 'o' && u[9] == 'n' && u[10] == 'd' &&
+         (n == 11U || u[11] == 's');
+}
+
+/* `ns`, `nano`, `nanos`, `nanosecond`, `nanoseconds`. */
+static bool unit_is_nano(_array const uint8_t *u, size_t n)
+  _requires(u._length == n)
+  _ensures(return == FEMU_RTDB_UNIT_NANO(u, u._length))
+{
+  if (n == 2U) return u[0] == 'n' && u[1] == 's';
+  if (n < 4U || u[0] != 'n' || u[1] != 'a' || u[2] != 'n' || u[3] != 'o') return false;
+  if (n == 4U || n == 5U) return n == 4U || u[4] == 's';
+  if (n != 10U && n != 11U) return false;
+  return u[4] == 's' && u[5] == 'e' && u[6] == 'c' && u[7] == 'o' && u[8] == 'n' && u[9] == 'd' &&
+         (n == 10U || u[10] == 's');
+}
+
 /* The nanoseconds of a duration unit Scala's `Duration` knows; 0 for any other text. */
-static int64_t unit_nanos(const uint8_t *unit, size_t len) {
-  static const struct {
-    const char *name;
-    int64_t nanos;
-  } k_units[] = {
-      {"d", 86400000000000LL},     {"day", 86400000000000LL},    {"days", 86400000000000LL},
-      {"h", 3600000000000LL},      {"hr", 3600000000000LL},      {"hrs", 3600000000000LL},
-      {"hour", 3600000000000LL},   {"hours", 3600000000000LL},   {"m", 60000000000LL},
-      {"min", 60000000000LL},      {"mins", 60000000000LL},      {"minute", 60000000000LL},
-      {"minutes", 60000000000LL},  {"s", 1000000000LL},          {"sec", 1000000000LL},
-      {"secs", 1000000000LL},      {"second", 1000000000LL},     {"seconds", 1000000000LL},
-      {"ms", 1000000LL},           {"milli", 1000000LL},         {"millis", 1000000LL},
-      {"millisecond", 1000000LL},  {"milliseconds", 1000000LL},  {"\xC2\xB5s", 1000LL},
-      {"micro", 1000LL},           {"micros", 1000LL},           {"microsecond", 1000LL},
-      {"microseconds", 1000LL},    {"ns", 1LL},                  {"nano", 1LL},
-      {"nanos", 1LL},              {"nanosecond", 1LL},          {"nanoseconds", 1LL},
-  };
-  for (size_t i = 0U; i < sizeof(k_units) / sizeof(k_units[0]); i++) {
-    if (strlen(k_units[i].name) == len && memcmp(k_units[i].name, unit, len) == 0) return k_units[i].nanos;
-  }
+static int64_t unit_nanos(_array const uint8_t *unit, size_t len)
+  _requires(unit._length == len)
+  _ensures(return == FEMU_RTDB_UNIT_NANOS(unit, unit._length))
+{
+  if (unit_is_day(unit, len)) return 86400000000000LL;
+  if (unit_is_hour(unit, len)) return 3600000000000LL;
+  if (unit_is_minute(unit, len)) return 60000000000LL;
+  if (unit_is_second(unit, len)) return 1000000000LL;
+  if (unit_is_milli(unit, len)) return 1000000LL;
+  if (unit_is_micro(unit, len)) return 1000LL;
+  if (unit_is_nano(unit, len)) return 1LL;
   return 0;
 }
 
 /* Java's `Character.isWhitespace` at `text[at]`: the width of the character when it is white space, else 0. Unlike
  * Rust's, it takes the separators U+001C..U+001F and leaves out the no-break spaces and U+0085. */
-static size_t java_space_width(const uint8_t *text, size_t len, size_t at) {
+static size_t java_space_width(_array const uint8_t *text, size_t len, size_t at)
+  _requires(text._length == len && at < len)
+  _ensures((_specint)return == FEMU_RTDB_REQ_JAVA_SPACE(text, len, at))
+{
   uint8_t b = text[at];
   if ((b >= 0x09U && b <= 0x0DU) || (b >= 0x1CU && b <= 0x1FU) || b == 0x20U) return 1U;
   if (len - at < 3U) return 0U;
@@ -738,25 +1023,81 @@ static size_t java_space_width(const uint8_t *text, size_t len, size_t at) {
   return 0U;
 }
 
-static bool is_digit(uint8_t b) { return b >= (uint8_t)'0' && b <= (uint8_t)'9'; }
-static bool is_alpha(uint8_t b) { return (b >= (uint8_t)'a' && b <= (uint8_t)'z') || (b >= (uint8_t)'A' && b <= (uint8_t)'Z'); }
+static bool is_digit(uint8_t b)
+  _ensures(return == (b >= 48 && b <= 57))
+{
+  return b >= (uint8_t)'0' && b <= (uint8_t)'9';
+}
+
+static bool is_alpha(uint8_t b)
+  _ensures(return == ((b >= 97 && b <= 122) || (b >= 65 && b <= 90)))
+{
+  return (b >= (uint8_t)'a' && b <= (uint8_t)'z') || (b >= (uint8_t)'A' && b <= (uint8_t)'Z');
+}
+
+/* Rust's `f64::from_str` grammar for an unsigned decimal, as a function for the contract of decimal_grammar: 1 when the
+ * whole text is digits with an optional point (a digit on at least one side) and an optional exponent with digits. */
+_include_pulse(RtdbRequestDecimal,
+  module S = FStar.Seq
+  let ch (s: S.seq FStar.UInt8.t) (j: nat) : int = if j < S.length s then FStar.UInt8.v (S.index s j) else (-1)
+  let digit (c: int) = 48 <= c && c <= 57
+  let rec digits_end (s: S.seq FStar.UInt8.t) (i: nat)
+    : Tot (r: nat{i <= r /\ (i <= S.length s ==> r <= S.length s)}) (decreases (if i < S.length s then S.length s - i else 0)) =
+    if i < S.length s && digit (ch s i) then digits_end s (i + 1) else i
+  let after_fraction (s: S.seq FStar.UInt8.t) : nat =
+    let a = digits_end s 0 in if a < S.length s && ch s a = 46 then digits_end s (a + 1) else a
+  let digit_count (s: S.seq FStar.UInt8.t) : int =
+    let a = digits_end s 0 in if a < S.length s && ch s a = 46 then a + (digits_end s (a + 1) - (a + 1)) else a
+  let accepted (s: S.seq FStar.UInt8.t) : nat =
+    let n = S.length s in
+    let b = after_fraction s in
+    if digit_count s = 0 then 0
+    else if b < n && (ch s b = 101 || ch s b = 69) then
+      (let c = if b + 1 < n && (ch s (b + 1) = 43 || ch s (b + 1) = 45) then b + 2 else b + 1 in
+       let d = digits_end s c in
+       if d = c then 0 else if d = n then 1 else 0)
+    else if b = n then 1 else 0
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The end of the ASCII digits of `text` from `i`. */
+static size_t digits_end(_array const uint8_t *text, size_t len, size_t i)
+  _requires(text._length == len && i <= len)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbRequestDecimal.digits_end (reveal val_text) (SizeT.v $(i))))
+  _ensures(i <= return && return <= len)
+{
+  size_t at = i;
+  while (at < len && is_digit(text[at]))
+    _invariant(i <= at && at <= len && text._length == len)
+    _invariant((_Bool)_inline_pulse(RtdbRequestDecimal.digits_end (reveal val_text) (SizeT.v $(i)) =
+                                    RtdbRequestDecimal.digits_end (reveal val_text) (SizeT.v $(at))))
+    _decreases(len - at)
+  {
+    at++;
+  }
+  return at;
+}
 
 /* Rust's `f64::from_str` grammar for an unsigned ASCII text without letters other than the exponent's: digits with
  * an optional point (a digit on at least one side) and an optional exponent. */
-static bool decimal_grammar(const uint8_t *text, size_t len) {
-  size_t i = 0U, digits = 0U;
-  while (i < len && is_digit(text[i])) i++, digits++;
+static bool decimal_grammar(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(return == (_Bool)_inline_pulse(RtdbRequestDecimal.accepted (reveal val_text) = 1))
+{
+  size_t whole = digits_end(text, len, 0U);
+  size_t i = whole;
+  size_t digits = whole;
   if (i < len && text[i] == (uint8_t)'.') {
-    i++;
-    while (i < len && is_digit(text[i])) i++, digits++;
+    size_t end = digits_end(text, len, i + 1U);
+    digits = whole + (end - (i + 1U));
+    i = end;
   }
   if (digits == 0U) return false;
   if (i < len && (text[i] == (uint8_t)'e' || text[i] == (uint8_t)'E')) {
-    i++;
-    if (i < len && (text[i] == (uint8_t)'+' || text[i] == (uint8_t)'-')) i++;
-    size_t exponent = 0U;
-    while (i < len && is_digit(text[i])) i++, exponent++;
-    if (exponent == 0U) return false;
+    size_t sign = i + 1U;
+    size_t start = sign < len && (text[sign] == (uint8_t)'+' || text[sign] == (uint8_t)'-') ? sign + 1U : sign;
+    size_t exponent_end = digits_end(text, len, start);
+    if (exponent_end == start) return false;
+    i = exponent_end;
   }
   return i == len;
 }
@@ -837,6 +1178,77 @@ static bool java_parse_double(const uint8_t *text, size_t len, double *out) {
   return true;
 }
 
+/* Where the unit of a compacted duration starts: its trailing letters, the ASCII letters and the micro sign (C2 B5),
+ * read from the end, as functions for the contracts below. */
+_include_pulse(RtdbDurationUnit,
+  module S = FStar.Seq
+  let b (s: S.seq FStar.UInt8.t) (j: nat) : int = if j < S.length s then FStar.UInt8.v (S.index s j) else 256
+  let alpha (c: int) = (97 <= c && c <= 122) || (65 <= c && c <= 90)
+  let step (s: S.seq FStar.UInt8.t) (e: nat) : nat =
+    if e > 0 && alpha (b s (e - 1)) then 1
+    else if e > 1 && b s (e - 2) = 194 && b s (e - 1) = 181 then 2
+    else 0
+  let rec unit_start (s: S.seq FStar.UInt8.t) (e: nat) : Tot nat (decreases e) =
+    if step s e > 0 && step s e <= e then unit_start s (e - step s e) else e
+  let scale_bound (w p m: int) : Lemma (requires p > 0 /\ m >= 0) (ensures (w > m / p <==> w * p > m)) =
+    FStar.Math.Lemmas.euclidean_division_definition m p;
+    if w > m / p then FStar.Math.Lemmas.lemma_mult_le_right p (m / p + 1) w
+    else FStar.Math.Lemmas.lemma_mult_le_right p w (m / p)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* How many bytes the unit takes back from the end `at`: 1 for an ASCII letter, 2 for the micro sign, 0 for neither. */
+static size_t duration_unit_step(_array const uint8_t *compact, size_t at)
+  _requires(at <= compact._length)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbDurationUnit.step (reveal val_compact) (SizeT.v $(at))))
+{
+  if (at > 0U) {
+    if (is_alpha(compact[at - 1U])) return 1U;
+  }
+  if (at > 1U) {
+    if (compact[at - 2U] == 0xC2U && compact[at - 1U] == 0xB5U) return 2U;
+  }
+  return 0U;
+}
+
+/* The start of the unit in the first `n` bytes of `compact`: before it there is neither a letter nor a micro sign. */
+static size_t duration_unit_start(_array const uint8_t *compact, size_t n)
+  _requires(n <= compact._length)
+  _ensures(return <= n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbDurationUnit.unit_start (reveal val_compact) (SizeT.v $(n))))
+{
+  size_t at = n;
+  size_t w = duration_unit_step(compact, at);
+  while (w > 0U && w <= at)
+    _invariant(at <= n && n <= compact._length)
+    _invariant((_Bool)_inline_pulse(SizeT.v $(w) == RtdbDurationUnit.step (reveal val_compact) (SizeT.v $(at))))
+    _invariant((_Bool)_inline_pulse(RtdbDurationUnit.unit_start (reveal val_compact) (SizeT.v $(at)) ==
+                                    RtdbDurationUnit.unit_start (reveal val_compact) (SizeT.v $(n))))
+    _decreases(at)
+  {
+    at = at - w;
+    w = duration_unit_step(compact, at);
+  }
+  return at;
+}
+
+/* `new FiniteDuration(whole, unit)` in nanoseconds when it is within 2^63 - 1 ns either way: true with the product in
+ * `*out`; false (with `*out` 0) beyond it. */
+static bool duration_whole_nanos(int64_t whole, int64_t per, _out int64_t *out)
+  _requires(per > 0)
+  _ensures(return == ((_specint)whole * (_specint)per <= 9223372036854775807 &&
+                      (_specint)whole * (_specint)per >= -9223372036854775807))
+  _ensures(return ==> (_specint)*out == (_specint)whole * (_specint)per)
+  _ensures(!return ==> *out == 0)
+{
+  *out = 0;
+  int64_t bound = INT64_MAX / per;
+  _ghost_stmt(RtdbDurationUnit.scale_bound (Int64.v $(whole)) (Int64.v $(per)) 9223372036854775807);
+  _ghost_stmt(RtdbDurationUnit.scale_bound (- (Int64.v $(whole))) (Int64.v $(per)) 9223372036854775807);
+  if (whole > bound || whole < -bound) return false;
+  *out = whole * per;
+  return true;
+}
+
 femu_rtdb_duration_err_t femu_rtdb_duration_nanos(const uint8_t *text, size_t len, int64_t *out) {
   /* The largest magnitude a double reads exactly (2^53); Scala reads a longer length as a long. */
   static const double k_max_precise = 9007199254740992.0;
@@ -856,16 +1268,7 @@ femu_rtdb_duration_err_t femu_rtdb_duration_nanos(const uint8_t *text, size_t le
   femu_rtdb_duration_err_t result = FEMU_RTDB_DURATION_FORMAT;
   /* The unit: the trailing letters. Of the letters beyond ASCII only the micro sign spells a unit, so any other
    * character beyond ASCII ends in a format error whichever side of the split it falls on. */
-  size_t unit_start = n;
-  for (;;) {
-    if (unit_start > 0U && is_alpha(compact[unit_start - 1U])) {
-      unit_start--;
-    } else if (unit_start > 1U && compact[unit_start - 2U] == 0xC2U && compact[unit_start - 1U] == 0xB5U) {
-      unit_start -= 2U;
-    } else {
-      break;
-    }
-  }
+  size_t unit_start = duration_unit_start(compact, n);
   int64_t per = unit_nanos(compact + unit_start, n - unit_start);
   double value;
   if (per != 0 && java_parse_double(compact, unit_start, &value)) {
@@ -888,11 +1291,11 @@ femu_rtdb_duration_err_t femu_rtdb_duration_nanos(const uint8_t *text, size_t le
       /* A long length: `new FiniteDuration(length, unit)`, bounded by 2^63 - 1 ns. */
       int64_t whole;
       if (femu_rtdb_parse_i64(compact, unit_start, &whole)) {
-        int64_t bound = INT64_MAX / per;
-        if (whole > bound || whole < -bound) {
+        int64_t nanos = 0;
+        if (!duration_whole_nanos(whole, per, &nanos)) {
           result = FEMU_RTDB_DURATION_RANGE;
         } else {
-          *out = whole * per;
+          *out = nanos;
           result = FEMU_RTDB_DURATION_OK;
         }
       }
@@ -922,19 +1325,34 @@ bool femu_rtdb_check_timeout(const femu_rtdb_params_t *params, femu_rtdb_refusal
 
 /* --- JSONP --- */
 
-bool femu_rtdb_callback_is_safe(const uint8_t *name, size_t len) {
+bool femu_rtdb_callback_is_safe(_array const uint8_t *name, size_t len) {
   if (len == 0U || len > 128U) return false;
   bool start = true;
-  for (size_t i = 0U; i < len; i++) {
+  bool ok = true;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && name._length == len)
+    _invariant((ok && start) ==> (_Bool)_inline_pulse(RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) 0 1 = RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) (SizeT.v $(i)) 1))
+    _invariant((ok && !start) ==> (_Bool)_inline_pulse(RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) 0 1 = RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) (SizeT.v $(i)) 0))
+    _invariant(!ok ==> (_Bool)_inline_pulse(RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) 0 1 = 0))
+    _decreases(len - i)
+  {
     uint8_t b = name[i];
     if (b == (uint8_t)'.') {
-      if (start) return false;
-      start = true;
-      continue;
+      if (start) {
+        ok = false;
+        i = len; /* stops the scan */
+      } else {
+        start = true;
+        i = i + 1U;
+      }
+    } else if (is_alpha(b) || b == (uint8_t)'_' || b == (uint8_t)'$' || (is_digit(b) && !start)) {
+      start = false;
+      i = i + 1U;
+    } else {
+      ok = false;
+      i = len; /* stops the scan */
     }
-    bool word = is_alpha(b) || b == (uint8_t)'_' || b == (uint8_t)'$';
-    if (!word && !(is_digit(b) && !start)) return false;
-    start = false;
   }
-  return !start;
+  return ok && !start;
 }

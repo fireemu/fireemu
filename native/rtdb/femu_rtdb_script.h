@@ -138,7 +138,9 @@ static void femu_rtdb_script_put_json(femu_rtdb_script_out_t *out, const femu_rt
   }
 }
 
-static int femu_rtdb_script_hex(char c) {
+static int femu_rtdb_script_hex(char c)
+  _ensures(return == ((c >= 48 && c <= 57) ? c - 48 : ((c >= 97 && c <= 102) ? c - 87 : ((c >= 65 && c <= 70) ? c - 55 : -1))))
+{
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
   if (c >= 'A' && c <= 'F') return c - 'A' + 10;

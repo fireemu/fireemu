@@ -1,11 +1,9 @@
 #include "femu_rtdb_server_value.h"
+#include "femu_rtdb_bytes.h"
 
 #include <string.h>
 
-static bool bytes_are(const uint8_t *text, size_t len, const char *lit) {
-  size_t n = strlen(lit);
-  return len == n && (n == 0U || memcmp(text, lit, n) == 0);
-}
+#define bytes_are(text, len, lit) femu_rtdb_bytes_is((text), (len), FEMU_RTDB_LIT(lit))
 
 femu_rtdb_err_t femu_rtdb_sv_parse(const femu_rtdb_sv_spec_t *spec, femu_rtdb_sv_t *out) {
   if (spec == NULL) {
@@ -34,8 +32,12 @@ bool femu_rtdb_sv_is_placeholder(const femu_rtdb_sv_spec_t *spec) {
   return femu_rtdb_sv_parse(spec, &sv) == FEMU_RTDB_OK;
 }
 
-bool femu_rtdb_sv_sibling_allowed(const uint8_t *key, size_t len) {
-  return key != NULL && (bytes_are(key, len, FEMU_RTDB_SERVER_VALUE_KEY) || bytes_are(key, len, ".priority"));
+bool femu_rtdb_sv_sibling_allowed(_array const uint8_t *key, size_t len) {
+  if (key == NULL) return false;
+  if (len == 3U) return key[0] == '.' && key[1] == 's' && key[2] == 'v';
+  if (len != 9U) return false;
+  return key[0] == '.' && key[1] == 'p' && key[2] == 'r' && key[3] == 'i' && key[4] == 'o' && key[5] == 'r' &&
+         key[6] == 'i' && key[7] == 't' && key[8] == 'y';
 }
 
 femu_rtdb_number_t femu_rtdb_sv_resolve(const femu_rtdb_sv_t *sv, const femu_rtdb_number_t *existing,

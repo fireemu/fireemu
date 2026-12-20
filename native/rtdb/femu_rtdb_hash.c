@@ -43,7 +43,64 @@ uint8_t femu_rtdb_hash_b64_char(uint8_t sextet)
   return 47U;
 }
 
+/* The base64 letter of the sextet `x` (femu_rtdb_hash_b64_char), for the contracts below. */
+#define FEMU_RTDB_B64C(x) (x < 26 ? 65 + x : (x < 52 ? 71 + x : (x < 62 ? x - 4 : (x == 62 ? 43 : 47))))
+/* The four letters at `out[at..]` encode the three bytes at `digest[i..]`. */
+#define FEMU_RTDB_B64_QUAD(out, at, digest, i)                                                                    \
+  ((_specint)out[at] == FEMU_RTDB_B64C(digest[i] / 4) &&                                                         \
+   (_specint)out[at + 1] == FEMU_RTDB_B64C(digest[i] % 4 * 16 + digest[i + 1] / 16) &&                            \
+   (_specint)out[at + 2] == FEMU_RTDB_B64C(digest[i + 1] % 16 * 4 + digest[i + 2] / 64) &&                        \
+   (_specint)out[at + 3] == FEMU_RTDB_B64C(digest[i + 2] % 64))
+
+/* Base64 of the three bytes at `digest[i]` into the four letters at `out[at]`; nothing else of `out` changes. */
+static void b64_quad(_array const uint8_t *digest, size_t i, _array uint8_t *out, size_t at)
+  _requires(i + 3 <= digest._length && at + 4 <= out._length)
+  _ensures(out._length == _old(out._length))
+  _ensures(FEMU_RTDB_B64_QUAD(out, at, digest, i))
+  _ensures(_forall(_specint k, (k >= 0 && k < out._length && (k < at || k >= at + 4)) ==> out[k] == _old(out[k])))
+{
+  uint8_t d0 = digest[i];
+  uint8_t d1 = digest[i + 1U];
+  uint8_t d2 = digest[i + 2U];
+  out[at] = femu_rtdb_hash_b64_char((uint8_t)(d0 / 4U));
+  out[at + 1U] = femu_rtdb_hash_b64_char((uint8_t)(d0 % 4U * 16U + d1 / 16U));
+  out[at + 2U] = femu_rtdb_hash_b64_char((uint8_t)(d1 % 16U * 4U + d2 / 64U));
+  out[at + 3U] = femu_rtdb_hash_b64_char((uint8_t)(d2 % 64U));
+}
+
+/* Standard base64 with padding of the 20 bytes of a digest: 27 letters, one `=` and the terminating NUL. */
+static void digest_base64(_array const uint8_t *digest, _array uint8_t *out)
+  _requires(digest._length == 20 && out._length == 29)
+  _ensures(out._length == 29)
+  _ensures(_forall(size_t g, g < 6 ==> FEMU_RTDB_B64_QUAD(out, 4 * g, digest, 3 * g)))
+  _ensures((_specint)out[24] == FEMU_RTDB_B64C(digest[18] / 4))
+  _ensures((_specint)out[25] == FEMU_RTDB_B64C(digest[18] % 4 * 16 + digest[19] / 16))
+  _ensures((_specint)out[26] == FEMU_RTDB_B64C(digest[19] % 16 * 4))
+  _ensures(out[27] == 61 && out[28] == 0)
+{
+  size_t i = 0U;
+  size_t at = 0U;
+  for (size_t g = 0U; g < 6U; g++)
+    _invariant(g <= 6 && i == 3 * g && at == 4 * g && digest._length == 20 && out._length == 29)
+    _invariant(_forall(size_t h, h < g ==> FEMU_RTDB_B64_QUAD(out, 4 * h, digest, 3 * h)))
+  {
+    b64_quad(digest, i, out, at);
+    i = i + 3U;
+    at = at + 4U;
+  }
+  /* The last two bytes: two letters, the low four bits of the second padded with zeros, and one `=`. */
+  uint8_t d0 = digest[18];
+  uint8_t d1 = digest[19];
+  out[24] = femu_rtdb_hash_b64_char((uint8_t)(d0 / 4U));
+  out[25] = femu_rtdb_hash_b64_char((uint8_t)(d0 % 4U * 16U + d1 / 16U));
+  out[26] = femu_rtdb_hash_b64_char((uint8_t)(d1 % 16U * 4U));
+  out[27] = '=';
+  out[28] = 0U;
+}
+
 #ifndef C2PULSE
+
+_Static_assert(FEMU_SHA1_DIGEST_BYTES == 20U && FEMU_RTDB_HASH_CAP == 29U, "digest_base64 writes 29 bytes of 20");
 
 /* --- Allocations (the test hook fails a chosen one) --- */
 
@@ -163,29 +220,13 @@ static void text_put_leaf(text_t *text, const femu_rtdb_leaf_t *leaf) {
   }
 }
 
-/* Standard base64 with padding of the 20 bytes of a digest: 27 characters and one `=`. */
-static void digest_base64(const uint8_t digest[FEMU_SHA1_DIGEST_BYTES], char out[FEMU_RTDB_HASH_CAP]) {
-  size_t at = 0U;
-  for (size_t i = 0U; i < FEMU_SHA1_DIGEST_BYTES; i += 3U) {
-    bool two = i + 1U < FEMU_SHA1_DIGEST_BYTES;
-    bool three = i + 2U < FEMU_SHA1_DIGEST_BYTES;
-    uint32_t n = (uint32_t)digest[i] << 16 | (two ? (uint32_t)digest[i + 1U] << 8 : 0U) |
-                 (three ? (uint32_t)digest[i + 2U] : 0U);
-    out[at++] = (char)femu_rtdb_hash_b64_char((uint8_t)(n >> 18 & 63U));
-    out[at++] = (char)femu_rtdb_hash_b64_char((uint8_t)(n >> 12 & 63U));
-    out[at++] = two ? (char)femu_rtdb_hash_b64_char((uint8_t)(n >> 6 & 63U)) : '=';
-    out[at++] = three ? (char)femu_rtdb_hash_b64_char((uint8_t)(n & 63U)) : '=';
-  }
-  out[at] = '\0';
-}
-
 /* The hash of the finished text in `out`; the text is released. */
 static femu_rtdb_err_t text_finish(text_t *text, char out[FEMU_RTDB_HASH_CAP]) {
   uint8_t digest[FEMU_SHA1_DIGEST_BYTES];
   bool failed = text->failed;
   if (!failed) {
     femu_sha1(femu_slice_from_bytes(text->bytes, text->len), digest);
-    digest_base64(digest, out);
+    digest_base64(digest, (uint8_t *)out);
   } else {
     out[0] = '\0';
   }

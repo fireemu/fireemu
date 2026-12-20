@@ -1,6 +1,8 @@
 #include "femu_rtdb_path.h"
+#include "femu_rtdb_bytes.h"
 
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_path_scan.h"
 
 /* --- C-with-PAL verified kernel --- */
 
@@ -22,14 +24,47 @@ uint32_t femu_rtdb_path_suffix_offset(uint16_t prefix_bytes)
   return prefix_bytes == 0U ? 0U : (uint32_t)prefix_bytes + 1U;
 }
 
-#ifndef C2PULSE
+/* The next non-empty segment of `text` at or after `*at`: it starts at `*start` and is `*seg_len` bytes long, and
+ * `*at` moves past it; false, with `*at` at the end and the others untouched, when only slashes are left. */
+static bool next_segment(_array const uint8_t *text, size_t len, size_t *at, size_t *start, size_t *seg_len)
+  _requires(text._length == len && *at <= len)
+  _ensures(return ==> (_old(*at) <= *start && *start < len && text[*start] != 47 && *seg_len >= 1 &&
+                       *at == *start + *seg_len && *at <= len))
+  _ensures(return ==> _forall(size_t k, (_old(*at) <= k && k < *start) ==> text[k] == 47))
+  _ensures(return ==> _forall(size_t k, (*start <= k && k < *at) ==> text[k] != 47))
+  _ensures(return ==> (*at < len ==> text[*at] == 47))
+  _ensures(!return ==> (*at == len && *start == _old(*start) && *seg_len == _old(*seg_len)))
+  _ensures(!return ==> _forall(size_t k, (_old(*at) <= k && k < len) ==> text[k] == 47))
+{
+  size_t first;
+  size_t count;
+  size_t next;
+  bool found = femu_rtdb_path_next_segment(text, len, *at, &first, &count, &next);
+  *at = next;
+  if (found) {
+    *start = first;
+    *seg_len = count;
+  }
+  return found;
+}
 
-#include <stdlib.h>
-#include <string.h>
-
-static bool bytes_equal(const uint8_t *a, size_t a_len, const char *lit) {
-  size_t n = strlen(lit);
-  return a_len == n && memcmp(a, lit, n) == 0;
+int femu_rtdb_path_cmp(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b) {
+  /* No key holds `/` or a byte below 0x20, so reading the separator as 0 orders the joined texts as key sequences. */
+  size_t common = a->len < b->len ? a->len : b->len;
+  for (size_t i = 0U; i < common; i++)
+    _invariant(i <= common && common == (a->len < b->len ? a->len : b->len))
+    _invariant(_forall(size_t j, j < i ==> FEMU_RTDB_PATH_UNIT(a->text[j]) == FEMU_RTDB_PATH_UNIT(b->text[j])))
+  {
+    uint8_t x = a->text[i] == '/' ? 0U : a->text[i];
+    uint8_t y = b->text[i] == '/' ? 0U : b->text[i];
+    if (x != y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  if (a->len == b->len) {
+    return 0;
+  }
+  return a->len < b->len ? -1 : 1;
 }
 
 void femu_rtdb_path_root(femu_rtdb_path_t *out) {
@@ -37,25 +72,44 @@ void femu_rtdb_path_root(femu_rtdb_path_t *out) {
   out->depth = 0U;
 }
 
-/* The next non-empty segment of `text` at or after `*at`; false when none is left. */
-static bool next_segment(const uint8_t *text, size_t len, size_t *at, size_t *start, size_t *seg_len) {
-  size_t i = *at;
-  while (i < len && text[i] == '/') {
-    i++;
+/* Where the last key of `path` starts: after the last `/`, or 0. */
+static size_t last_key_start(const femu_rtdb_path_t *path)
+  _requires(path->len <= 1537)
+  _ensures(return <= path->len && (return == 0 || path->text[return - 1] == 47))
+  _ensures(_forall(size_t j, (return <= j && j < path->len) ==> path->text[j] != 47))
+{
+  size_t i = path->len;
+  while (i > 0U && path->text[i - 1U] != '/')
+    _invariant(i <= path->len && path->len <= 1537)
+    _invariant(_forall(size_t j, (i <= j && j < path->len) ==> path->text[j] != 47))
+    _decreases(i)
+  {
+    i--;
   }
-  if (i >= len) {
-    *at = len;
+  return i;
+}
+
+
+
+#ifndef C2PULSE
+
+#include <stdlib.h>
+#include <string.h>
+
+#define bytes_equal(a, a_len, lit) femu_rtdb_bytes_is((a), (a_len), FEMU_RTDB_LIT(lit))
+
+bool femu_rtdb_path_contains(const femu_rtdb_path_t *ancestor, const femu_rtdb_path_t *path) {
+  if (ancestor->len > path->len || memcmp(ancestor->text, path->text, ancestor->len) != 0) {
     return false;
   }
-  size_t s = i;
-  while (i < len && text[i] != '/') {
-    i++;
-  }
-  *start = s;
-  *seg_len = i - s;
-  *at = i;
-  return true;
+  return ancestor->len == 0U || ancestor->len == path->len || path->text[ancestor->len] == '/';
 }
+
+bool femu_rtdb_path_equal(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b) {
+  return a->len == b->len && memcmp(a->text, b->text, a->len) == 0;
+}
+
+
 
 femu_rtdb_err_t femu_rtdb_path_parse(const uint8_t *text, size_t len, const femu_rtdb_limits_t *limits,
                                      femu_rtdb_path_t *out) {
@@ -140,13 +194,6 @@ bool femu_rtdb_path_key(const femu_rtdb_path_t *path, size_t index, const uint8_
 }
 
 /* The offset of the last key's first byte (0 for a single key). */
-static size_t last_key_start(const femu_rtdb_path_t *path) {
-  size_t i = path->len;
-  while (i > 0U && path->text[i - 1U] != '/') {
-    i--;
-  }
-  return i;
-}
 
 bool femu_rtdb_path_last(const femu_rtdb_path_t *path, const uint8_t **key, size_t *key_len) {
   if (path->depth == 0U) {
@@ -214,12 +261,6 @@ femu_rtdb_err_t femu_rtdb_path_join(const femu_rtdb_path_t *path, const femu_rtd
   return FEMU_RTDB_OK;
 }
 
-bool femu_rtdb_path_contains(const femu_rtdb_path_t *ancestor, const femu_rtdb_path_t *path) {
-  if (ancestor->len > path->len || memcmp(ancestor->text, path->text, ancestor->len) != 0) {
-    return false;
-  }
-  return ancestor->len == 0U || ancestor->len == path->len || path->text[ancestor->len] == '/';
-}
 
 bool femu_rtdb_path_is_priority(const femu_rtdb_path_t *path) {
   const uint8_t *key;
@@ -233,25 +274,7 @@ bool femu_rtdb_path_is_info(const femu_rtdb_path_t *path) {
   return femu_rtdb_path_key(path, 0U, &key, &key_len) && bytes_equal(key, key_len, FEMU_RTDB_INFO_KEY);
 }
 
-bool femu_rtdb_path_equal(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b) {
-  return a->len == b->len && memcmp(a->text, b->text, a->len) == 0;
-}
 
-int femu_rtdb_path_cmp(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b) {
-  /* No key holds `/` or a byte below 0x20, so reading the separator as 0 orders the joined texts as key sequences. */
-  size_t common = a->len < b->len ? a->len : b->len;
-  for (size_t i = 0U; i < common; i++) {
-    uint8_t x = a->text[i] == '/' ? 0U : a->text[i];
-    uint8_t y = b->text[i] == '/' ? 0U : b->text[i];
-    if (x != y) {
-      return x < y ? -1 : 1;
-    }
-  }
-  if (a->len == b->len) {
-    return 0;
-  }
-  return a->len < b->len ? -1 : 1;
-}
 
 size_t femu_rtdb_path_format(const femu_rtdb_path_t *path, char *buf, size_t cap) {
   size_t n = (size_t)path->len + 1U;

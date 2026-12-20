@@ -5,6 +5,8 @@
  * Reading recurses once per level of nesting (at most FEMU_RTDB_RULES_MAX_LEVEL_DEPTH) and the expression parser
  * once per level of an expression; both run on a thread with a stack sized for those bounds. */
 
+#include "femu_rtdb_bytes.h"
+#include "femu_rtdb_sorted.h"
 #include "femu_rtdb_rules.h"
 
 #include <pthread.h>
@@ -79,43 +81,98 @@ static bool is_continuation(uint8_t b)
   return b >= 0x80U && b <= 0xBFU;
 }
 
-/* Decodes one scalar value of `text` at `*at`, or U+FFFD for a maximal sequence that is not UTF-8 (as
- * `String::from_utf8_lossy` reads it); `*at` moves past what was read. */
-static uint32_t decode_lossy(const uint8_t *text, size_t len, size_t *at) {
-  size_t i = *at;
+/* `String::from_utf8_lossy` at one place, as functions for the contracts below: the scalar value at `i` and where the
+ * next one starts, U+FFFD for a maximal sequence that is not UTF-8. */
+_include_pulse(RtdbRulesLossy,
+  module S = FStar.Seq
+  let ch (s: S.seq FStar.UInt8.t) (j: nat) : int = if j < S.length s then FStar.UInt8.v (S.index s j) else (-1)
+  let lead_width (b: int) : nat =
+    if 194 <= b && b <= 223 then 2 else if 224 <= b && b <= 239 then 3 else if 240 <= b && b <= 244 then 4 else 0
+  let lead_bits (b: int) : int = if 194 <= b && b <= 223 then b % 32 else if 224 <= b && b <= 239 then b % 16 else b % 8
+  let second_lo (b: int) : int = if b = 224 then 160 else if b = 240 then 144 else 128
+  let second_hi (b: int) : int = if b = 237 then 159 else if b = 244 then 143 else 191
+  let byte_ok (s: S.seq FStar.UInt8.t) (i k: nat) =
+    let c = ch s (i + k) in
+    if k = 1 then second_lo (ch s i) <= c && c <= second_hi (ch s i) else 128 <= c && c <= 191
+  let rec tail (s: S.seq FStar.UInt8.t) (len: nat) (i w k: nat) (cp: int) : Tot (int & nat) (decreases (if k < w then w - k else 0)) =
+    if k >= w then (cp, i + w)
+    else if i + k >= len || not (byte_ok s i k) then (65533, i + k)
+    else tail s len i w (k + 1) (cp * 64 + ch s (i + k) % 64)
+  let lossy (s: S.seq FStar.UInt8.t) (len: nat) (i: nat) : (int & nat) =
+    let b0 = ch s i in
+    if b0 < 128 then (b0, i + 1)
+    else if lead_width b0 = 0 then (65533, i + 1)
+    else tail s len i (lead_width b0) 1 (lead_bits b0)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The bits a lead byte of `width` bytes holds. */
+static uint32_t lossy_lead_bits(uint8_t b0, size_t width)
+  _requires(width >= 2 && width <= 4)
+  _requires((width == 2) == (b0 >= 194 && b0 <= 223) && (width == 3) == (b0 >= 224 && b0 <= 239) && (width == 4) == (b0 >= 240 && b0 <= 244))
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) = RtdbRulesLossy.lead_bits (UInt8.v $(b0))))
+  _ensures(return < 32)
+{
+  if (width == 2U) return b0 % 32U;
+  if (width == 3U) return b0 % 16U;
+  return b0 % 8U;
+}
+
+/* Whether the byte `k` places after the lead byte at `i` continues its sequence (the second byte has a narrower
+ * range after E0, ED, F0 and F4). */
+static bool lossy_byte_ok(_array const uint8_t *text, size_t i, size_t k)
+  _requires(i < text._length && k >= 1 && k < text._length - i)
+  _ensures(return == (_Bool)_inline_pulse(RtdbRulesLossy.byte_ok (reveal val_text) (SizeT.v $(i)) (SizeT.v $(k))))
+{
   uint8_t b0 = text[i];
-  if (b0 < 0x80U) {
-    *at = i + 1U;
-    return b0;
-  }
-  uint8_t lo = 0x80U, hi = 0xBFU;
-  size_t width;
-  uint32_t cp;
-  if (b0 >= 0xC2U && b0 <= 0xDFU) {
-    width = 2U;
-    cp = b0 & 0x1FU;
-  } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
-    width = 3U;
-    cp = b0 & 0x0FU;
-    if (b0 == 0xE0U) lo = 0xA0U;
-    if (b0 == 0xEDU) hi = 0x9FU;
-  } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
-    width = 4U;
-    cp = b0 & 0x07U;
-    if (b0 == 0xF0U) lo = 0x90U;
-    if (b0 == 0xF4U) hi = 0x8FU;
-  } else {
-    *at = i + 1U;
-    return 0xFFFDU;
-  }
-  for (size_t k = 1U; k < width; k++) {
-    if (i + k >= len || (k == 1U ? (text[i + k] < lo || text[i + k] > hi) : !is_continuation(text[i + k]))) {
-      *at = i + k;
+  uint8_t c = text[i + k];
+  if (k != 1U) return is_continuation(c);
+  uint8_t lo = b0 == 0xE0U ? 0xA0U : (b0 == 0xF0U ? 0x90U : 0x80U);
+  uint8_t hi = b0 == 0xEDU ? 0x9FU : (b0 == 0xF4U ? 0x8FU : 0xBFU);
+  return c >= lo && c <= hi;
+}
+
+/* Decodes one scalar value of `text` at `i`, or U+FFFD for a maximal sequence that is not UTF-8 (as
+ * `String::from_utf8_lossy` reads it); `*next` is where the next one starts. */
+static uint32_t lossy_scalar_at(_array const uint8_t *text, size_t len, size_t i, _out size_t *next)
+  _requires(text._length == len && i < len)
+  _ensures((_Bool)_inline_pulse(RtdbRulesLossy.lossy (reveal val_text) (SizeT.v $(len)) (SizeT.v $(i)) = (UInt32.v $(return), SizeT.v $(*next))))
+  _ensures(i < *next && *next <= len)
+{
+  uint8_t b0 = text[i];
+  *next = i + 1U;
+  if (b0 < 0x80U) return b0;
+  size_t width = (b0 >= 0xC2U && b0 <= 0xDFU) ? 2U : ((b0 >= 0xE0U && b0 <= 0xEFU) ? 3U : ((b0 >= 0xF0U && b0 <= 0xF4U) ? 4U : 0U));
+  if (width == 0U) return 0xFFFDU;
+  uint32_t cp = lossy_lead_bits(b0, width);
+  size_t k = 1U;
+  while (k < width)
+    _invariant(1 <= k && k <= width && width >= 2 && width <= 4 && i < len && text._length == len)
+    _invariant(k == 1 || k < len - i + 1)
+    _invariant((k == 1 ==> cp < 32) && (k == 2 ==> cp < 2048) && (k == 3 ==> cp < 131072) && (k == 4 ==> cp < 8388608))
+    _invariant((_Bool)_inline_pulse(RtdbRulesLossy.lossy (reveal val_text) (SizeT.v $(len)) (SizeT.v $(i)) =
+                                    RtdbRulesLossy.tail (reveal val_text) (SizeT.v $(len)) (SizeT.v $(i)) (SizeT.v $(width)) (SizeT.v $(k)) (UInt32.v $(cp))))
+    _decreases(width - k)
+  {
+    if (k >= len - i || !lossy_byte_ok(text, i, k)) {
+      *next = i + k;
       return 0xFFFDU;
     }
-    cp = (cp << 6) | (text[i + k] & 0x3FU);
+    cp = cp * 64U + (uint32_t)(text[i + k] % 64U);
+    k++;
   }
-  *at = i + width;
+  *next = i + width;
+  return cp;
+}
+
+/* Decodes the scalar value (or U+FFFD) at `*at` and moves `*at` past it. */
+static uint32_t decode_lossy(_array const uint8_t *text, size_t len, size_t *at)
+  _requires(text._length == len && *at < len)
+  _ensures((_Bool)_inline_pulse(RtdbRulesLossy.lossy (reveal val_text) (SizeT.v $(len)) (SizeT.v $(_old(*at))) = (UInt32.v $(return), SizeT.v $(*at))))
+  _ensures(_old(*at) < *at && *at <= len)
+{
+  size_t next;
+  uint32_t cp = lossy_scalar_at(text, len, *at, &next);
+  *at = next;
   return cp;
 }
 
@@ -197,7 +254,7 @@ typedef struct {
 } json_string_t;
 
 typedef struct {
-  const uint32_t *chars;
+  _array const uint32_t *chars;
   size_t n;
   size_t at;
   size_t line;
@@ -232,7 +289,9 @@ static femu_rtdb_rules_error_t *new_error(owner_t *owner, size_t line, size_t co
   return error;
 }
 
-static void fail_oom(reader_t *r) {
+static void fail_oom(reader_t *r)
+  _ensures(r->failed && r->oom)
+{
   r->failed = true;
   r->oom = true;
 }
@@ -252,10 +311,19 @@ static bool fail_at(reader_t *r, size_t line, size_t column, const char *message
 
 static bool fail_here(reader_t *r, const char *message) { return fail_at(r, r->line, r->column, message); }
 
-static bool has(const reader_t *r) { return r->at < r->n; }
+static bool has(const reader_t *r)
+  _ensures(return == (r->at < r->n))
+{
+  return r->at < r->n;
+}
 
 /* Whether the character at the reader's place is `c`. */
-static bool at_char(const reader_t *r, uint32_t c) { return r->at < r->n && r->chars[r->at] == c; }
+static bool at_char(const reader_t *r, uint32_t c)
+  _requires(r->chars._length == r->n)
+  _ensures(return == (r->at < r->n && r->chars[r->at] == c))
+{
+  return r->at < r->n && r->chars[r->at] == c;
+}
 
 static void bump(reader_t *r) {
   if (!has(r)) return;
@@ -625,10 +693,7 @@ static femu_rtdb_rules_rule_t *read_rule_value(reader_t *r, femu_rtdb_rules_kind
 
 /* --- `.indexOn` --- */
 
-static bool bytes_equal(const uint8_t *a, size_t a_len, const char *b) {
-  size_t b_len = strlen(b);
-  return a_len == b_len && memcmp(a, b, b_len) == 0;
-}
+#define bytes_equal(a, a_len, b) femu_rtdb_bytes_is((a), (a_len), FEMU_RTDB_LIT(b))
 
 static bool index_segment_forbidden(uint8_t b)
   _ensures(return == (b == 46 || b == 36 || b == 35 || b == 91 || b == 93 || b < 32 || b == 127))
@@ -636,19 +701,100 @@ static bool index_segment_forbidden(uint8_t b)
   return b == '.' || b == '$' || b == '#' || b == '[' || b == ']' || b < 0x20U || b == 0x7FU;
 }
 
+/* Where the parts of an `.indexOn` name are, as functions for the contracts below: the end of its last segment that
+ * is not empty (trailing `/` dropped), that segment's start, and how far the bytes are checked (to the start of a final
+ * `.priority`, else to the end). */
+_include_pulse(RtdbIndexName,
+  module S = FStar.Seq
+  let ch (s: S.seq FStar.UInt8.t) (j: nat) : int = if j < S.length s then FStar.UInt8.v (S.index s j) else (-1)
+  let rec trimmed_end (s: S.seq FStar.UInt8.t) (e: nat) : Tot nat (decreases e) =
+    if e > 0 && ch s (e - 1) = 47 then trimmed_end s (e - 1) else e
+  let rec segment_start (s: S.seq FStar.UInt8.t) (e: nat) : Tot nat (decreases e) =
+    if e > 0 && ch s (e - 1) <> 47 then segment_start s (e - 1) else e
+  let is_priority (s: S.seq FStar.UInt8.t) (st e: nat) =
+    e = st + 9 && ch s st = 46 && ch s (st + 1) = 112 && ch s (st + 2) = 114 && ch s (st + 3) = 105 &&
+    ch s (st + 4) = 111 && ch s (st + 5) = 114 && ch s (st + 6) = 105 && ch s (st + 7) = 116 && ch s (st + 8) = 121
+  let check_end (s: S.seq FStar.UInt8.t) (len: nat) : nat =
+    let e = trimmed_end s len in let st = segment_start s e in if is_priority s st e then st else len
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* `.value` or `.key`. */
+#define INDEX_NAME_VALUE(n, len)                                                                                   \
+  ((len) == 6 && (n)[0] == 46 && (n)[1] == 118 && (n)[2] == 97 && (n)[3] == 108 && (n)[4] == 117 && (n)[5] == 101)
+#define INDEX_NAME_KEY(n, len) ((len) == 4 && (n)[0] == 46 && (n)[1] == 107 && (n)[2] == 101 && (n)[3] == 121)
+#define INDEX_NAME_CHECK_END(n, len) (_specint)_inline_pulse(RtdbIndexName.check_end (reveal val_name) (SizeT.v $(len)))
+
+/* The end of `name[0..end)` without its trailing `/`. */
+static size_t index_name_trimmed_end(_array const uint8_t *name, size_t end)
+  _requires(end <= name._length)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbIndexName.trimmed_end (reveal val_name) (SizeT.v $(end))))
+  _ensures(return <= end)
+{
+  size_t e = end;
+  while (e > 0U && name[e - 1U] == '/')
+    _invariant(e <= end && end <= name._length)
+    _invariant((_Bool)_inline_pulse(RtdbIndexName.trimmed_end (reveal val_name) (SizeT.v $(end)) =
+                                    RtdbIndexName.trimmed_end (reveal val_name) (SizeT.v $(e))))
+    _decreases(e)
+  {
+    e--;
+  }
+  return e;
+}
+
+/* The start of the segment that ends at `end`: just after the `/` before it, or 0. */
+static size_t index_name_segment_start(_array const uint8_t *name, size_t end)
+  _requires(end <= name._length)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbIndexName.segment_start (reveal val_name) (SizeT.v $(end))))
+  _ensures(return <= end)
+{
+  size_t st = end;
+  while (st > 0U && name[st - 1U] != '/')
+    _invariant(st <= end && end <= name._length)
+    _invariant((_Bool)_inline_pulse(RtdbIndexName.segment_start (reveal val_name) (SizeT.v $(end)) =
+                                    RtdbIndexName.segment_start (reveal val_name) (SizeT.v $(st))))
+    _decreases(st)
+  {
+    st--;
+  }
+  return st;
+}
+
+/* Whether `name[st..e)` is `.priority`. */
+static bool index_name_is_priority(_array const uint8_t *name, size_t st, size_t e)
+  _requires(st <= e && e <= name._length)
+  _ensures(return == (_Bool)_inline_pulse(RtdbIndexName.is_priority (reveal val_name) (SizeT.v $(st)) (SizeT.v $(e))))
+{
+  if (e - st != 9U) return false;
+  return name[st] == '.' && name[st + 1U] == 'p' && name[st + 2U] == 'r' && name[st + 3U] == 'i' &&
+         name[st + 4U] == 'o' && name[st + 5U] == 'r' && name[st + 6U] == 'i' && name[st + 7U] == 't' &&
+         name[st + 8U] == 'y';
+}
+
 /* Whether the official emulator takes `name` in `.indexOn`: `.value` and `.key`, or a path whose segments are keys
  * (none of `.$#[]` or an ASCII control character), the last of which may be `.priority`; empty segments are
  * dropped. */
-static bool valid_index_name(const uint8_t *name, size_t len) {
-  if (bytes_equal(name, len, ".value") || bytes_equal(name, len, ".key")) return true;
-  /* The last segment that is not empty. */
-  size_t last_end = len;
-  while (last_end > 0U && name[last_end - 1U] == '/') last_end--;
-  size_t last_start = last_end;
-  while (last_start > 0U && name[last_start - 1U] != '/') last_start--;
-  size_t check_end = bytes_equal(name + last_start, last_end - last_start, ".priority") ? last_start : len;
-  for (size_t i = 0U; i < check_end; i++) {
+static bool valid_index_name(_array const uint8_t *name, size_t len)
+  _requires(name._length == len)
+  _ensures(return == (INDEX_NAME_VALUE(name, len) || INDEX_NAME_KEY(name, len) ||
+                      _forall(size_t i, i < INDEX_NAME_CHECK_END(name, len) ==>
+                                        !(name[i] == 46 || name[i] == 36 || name[i] == 35 || name[i] == 91 ||
+                                          name[i] == 93 || name[i] < 32 || name[i] == 127))))
+{
+  if (INDEX_NAME_VALUE(name, len) || INDEX_NAME_KEY(name, len)) return true;
+  size_t last_end = index_name_trimmed_end(name, len);
+  size_t last_start = index_name_segment_start(name, last_end);
+  size_t check_end = index_name_is_priority(name, last_start, last_end) ? last_start : len;
+  size_t i = 0U;
+  while (i < check_end)
+    _invariant(i <= check_end && check_end <= len && name._length == len)
+    _invariant((_specint)check_end == INDEX_NAME_CHECK_END(name, len))
+    _invariant(_forall(size_t j, j < i ==> !(name[j] == 46 || name[j] == 36 || name[j] == 35 || name[j] == 91 ||
+                                           name[j] == 93 || name[j] < 32 || name[j] == 127)))
+    _decreases(check_end - i)
+  {
     if (index_segment_forbidden(name[i])) return false;
+    i++;
   }
   return true;
 }
@@ -769,9 +915,25 @@ typedef struct {
   size_t wildcard;
 } siblings_t;
 
-static uint64_t hash_bytes(uint64_t seed, const uint8_t *bytes, size_t len) {
+/* FNV-1a over `bytes` from the state `h`, as the machine computes it (wrapping multiplication), for the contract of
+ * hash_bytes. */
+_include_pulse(RtdbRulesFnv,
+  module S = FStar.Seq
+  let rec fnv (h: FStar.UInt64.t) (s: S.seq FStar.UInt8.t) (i: nat) : Tot FStar.UInt64.t (decreases (if i < S.length s then S.length s - i else 0)) =
+    if i >= S.length s then h
+    else fnv (Pulse.Lib.C.UInt64.mul_wrap (FStar.UInt64.logxor h (FStar.Int.Cast.uint8_to_uint64 (S.index s i))) 1099511628211uL) s (i + 1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* FNV-1a of `bytes` with the offset basis xored with `seed`, its high half folded into the low half. */
+static uint64_t hash_bytes(uint64_t seed, _array const uint8_t *bytes, size_t len)
+  _requires(bytes._length == len)
+  _ensures((_Bool)_inline_pulse($(return) == (let h = RtdbRulesFnv.fnv (FStar.UInt64.logxor 14695981039346656037uL $(seed)) (reveal val_bytes) 0 in FStar.UInt64.logxor h (FStar.UInt64.shift_right h 32ul))))
+{
   uint64_t h = 0xCBF29CE484222325ULL ^ seed;
-  for (size_t i = 0U; i < len; i++) {
+  for (size_t i = 0U; i < len; i++)
+    _invariant(i <= len && bytes._length == len)
+    _invariant((_Bool)_inline_pulse(RtdbRulesFnv.fnv $(h) (reveal val_bytes) (SizeT.v $(i)) == RtdbRulesFnv.fnv (FStar.UInt64.logxor 14695981039346656037uL $(seed)) (reveal val_bytes) 0))
+  {
     h ^= bytes[i];
     h *= 0x100000001B3ULL;
   }
@@ -873,10 +1035,8 @@ static bool siblings_add(reader_t *r, siblings_t *set, const json_string_t *key,
 static int compare_children(const void *a, const void *b) {
   const femu_rtdb_rules_child_t *x = (const femu_rtdb_rules_child_t *)a;
   const femu_rtdb_rules_child_t *y = (const femu_rtdb_rules_child_t *)b;
-  size_t shared = x->key_len < y->key_len ? x->key_len : y->key_len;
-  int order = shared == 0U ? 0 : memcmp(x->key, y->key, shared);
-  if (order != 0) return order;
-  return x->key_len < y->key_len ? -1 : x->key_len > y->key_len ? 1 : 0;
+  size_t shared = femu_rtdb_sorted_common(x->key_len, y->key_len);
+  return femu_rtdb_sorted_then(shared == 0U ? 0 : memcmp(x->key, y->key, shared), x->key_len, y->key_len);
 }
 
 /* Moves the collected children into the level, in the order of their keys' bytes (the reference keeps them in a
@@ -1106,7 +1266,9 @@ static bool list_push(error_list_t *list, femu_rtdb_rules_error_t *error, diagno
   return true;
 }
 
-static bool place_before(const femu_rtdb_rules_error_t *a, const femu_rtdb_rules_error_t *b) {
+static bool place_before(const femu_rtdb_rules_error_t *a, const femu_rtdb_rules_error_t *b)
+  _ensures(return == (a->line < b->line || (a->line == b->line && a->column < b->column)))
+{
   return a->line < b->line || (a->line == b->line && a->column < b->column);
 }
 

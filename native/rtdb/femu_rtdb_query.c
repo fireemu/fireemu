@@ -66,6 +66,31 @@ static bool key_prefix_complete(bool first_by_key, size_t retained, size_t limit
   return first_by_key && retained == limit;
 }
 
+/* Whether a bound whose value is of JSON kind `kind` (femu_rtdb_json_kind_t: null 0, boolean 1, number 2, string 3,
+ * array 4, object 5) and whose key half is `key_kind` may bound a query in `order` (femu_rtdb_order_t: priority 0,
+ * key 1): by key only a string without a key name, otherwise no array or object, and no boolean for the priority. */
+static bool bound_kind_fits(uint32_t order, uint32_t kind, uint32_t key_kind)
+  _ensures(return == (order == 1 ? (kind == 3 && key_kind != 2) : (kind != 4 && kind != 5 && !(order == 0 && kind == 1))))
+{
+  if (order == (uint32_t)FEMU_RTDB_ORDER_KEY) {
+    return kind == (uint32_t)FEMU_RTDB_JSON_STRING && key_kind != (uint32_t)FEMU_RTDB_BOUND_KEY_NAME;
+  }
+  if (kind == (uint32_t)FEMU_RTDB_JSON_ARRAY || kind == (uint32_t)FEMU_RTDB_JSON_OBJECT) {
+    return false;
+  }
+  return !(order == (uint32_t)FEMU_RTDB_ORDER_PRIORITY && kind == (uint32_t)FEMU_RTDB_JSON_BOOL);
+}
+
+void femu_rtdb_query_limit_to_first(femu_rtdb_query_t *query, uint32_t n) {
+  query->limit_kind = FEMU_RTDB_LIMIT_FIRST;
+  query->limit = n;
+}
+
+void femu_rtdb_query_limit_to_last(femu_rtdb_query_t *query, uint32_t n) {
+  query->limit_kind = FEMU_RTDB_LIMIT_LAST;
+  query->limit = n;
+}
+
 #ifndef C2PULSE
 
 /* --- Allocations (the test hook fails a chosen one) --- */
@@ -92,14 +117,14 @@ static bool step_ok(void) {
   return g_fail_at == 0U || g_steps != g_fail_at;
 }
 
-static void note_held(size_t count) {
+static void debug_note_held(size_t count) {
   if (count > g_max_held) {
     g_max_held = count;
   }
 }
 #else
 static bool step_ok(void) { return true; }
-static void note_held(size_t count) { (void)count; }
+static void debug_note_held(size_t count) { (void)count; }
 #endif
 
 /* --- Building a query --- */
@@ -150,26 +175,12 @@ void femu_rtdb_query_equal_to(femu_rtdb_query_t *query, const femu_rtdb_json_t *
   femu_rtdb_query_end_at(query, value, key, key_len);
 }
 
-void femu_rtdb_query_limit_to_first(femu_rtdb_query_t *query, uint32_t n) {
-  query->limit_kind = FEMU_RTDB_LIMIT_FIRST;
-  query->limit = n;
-}
 
-void femu_rtdb_query_limit_to_last(femu_rtdb_query_t *query, uint32_t n) {
-  query->limit_kind = FEMU_RTDB_LIMIT_LAST;
-  query->limit = n;
-}
 
 /* Whether a bound fits the order (query.rs:181-187). */
 static bool bound_fits(femu_rtdb_order_t order, const femu_rtdb_bound_t *bound) {
   femu_rtdb_json_kind_t kind = bound->value != NULL ? bound->value->kind : FEMU_RTDB_JSON_NULL;
-  if (order == FEMU_RTDB_ORDER_KEY) {
-    return kind == FEMU_RTDB_JSON_STRING && bound->key_kind != FEMU_RTDB_BOUND_KEY_NAME;
-  }
-  if (kind == FEMU_RTDB_JSON_ARRAY || kind == FEMU_RTDB_JSON_OBJECT) {
-    return false;
-  }
-  return !(order == FEMU_RTDB_ORDER_PRIORITY && kind == FEMU_RTDB_JSON_BOOL);
+  return bound_kind_fits((uint32_t)order, (uint32_t)kind, (uint32_t)bound->key_kind);
 }
 
 femu_rtdb_err_t femu_rtdb_query_validate(const femu_rtdb_query_t *query) {
@@ -444,7 +455,7 @@ static bool held_offer(held_t *held, const uint8_t *key, size_t key_len, const f
   if (held->bounded) {
     heap_sift_up(held, held->count - 1U);
   }
-  note_held(held->count);
+  debug_note_held(held->count);
   return true;
 }
 

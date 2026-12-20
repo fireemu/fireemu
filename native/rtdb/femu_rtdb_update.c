@@ -1,6 +1,7 @@
 /* Multi-path updates over REST (RTDB-6): see femu_rtdb_update.h. Everything here allocates from the request's arena,
  * so the request's memory bound covers an update of any number of entries. */
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_update.h"
 
 #include <stdio.h>
@@ -9,10 +10,7 @@
 #include "femu_rtdb_rest.h"
 #include "femu_rtdb_server_value.h"
 
-static bool key_is(femu_slice_t key, const char *name) {
-  size_t len = strlen(name);
-  return key.len == len && memcmp(key.ptr, name, len) == 0;
-}
+#define key_is(key, name) femu_rtdb_bytes_is((key).ptr, (key).len, FEMU_RTDB_LIT(name))
 
 /* --- The entries of a body (rest.rs `patch_entries`) --- */
 

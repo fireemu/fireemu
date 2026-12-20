@@ -80,13 +80,16 @@ bool femu_rtdb_number_eq(femu_rtdb_number_t a, femu_rtdb_number_t b) {
   return femu_rtdb_number_cmp(a, b) == 0;
 }
 
+/* Whether `a + b` is a 64-bit integer (the sum `increment` keeps as an integer). */
+static bool i64_add_fits(int64_t a, int64_t b)
+  _ensures(return == ((_specint)a + (_specint)b >= -9223372036854775807 - 1 && (_specint)a + (_specint)b <= 9223372036854775807))
+{
+  return !((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b));
+}
+
 femu_rtdb_number_t femu_rtdb_number_increment(femu_rtdb_number_t current, femu_rtdb_number_t delta) {
-  if (!current.is_double && !delta.is_double) {
-    int64_t a = current.i, b = delta.i;
-    bool overflow = (b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b);
-    if (!overflow) {
-      return femu_rtdb_number_int(a + b);
-    }
+  if (!current.is_double && !delta.is_double && i64_add_fits(current.i, delta.i)) {
+    return femu_rtdb_number_int(current.i + delta.i);
   }
   double sum = femu_rtdb_number_as_f64(current) + femu_rtdb_number_as_f64(delta);
   femu_rtdb_number_t n;

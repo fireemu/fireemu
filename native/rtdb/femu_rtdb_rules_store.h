@@ -17,6 +17,20 @@
 #include "femu_rtdb_rules.h"
 #include "femu_slice.h"
 
+/* The bytes at `n` spell the three letters `a b c`. */
+#define FEMU_RTDB_CLAIM_IS3(n, a, b, c) ((n)[0] == (a) && (n)[1] == (b) && (n)[2] == (c))
+/* The claims the reference keeps out of `auth.token`'s custom claims: sub, uid, iat, exp, nbf, aud, iss, jti,
+ * auth_time and firebase. */
+#define FEMU_RTDB_CLAIM_RESERVED(n, len)                                                                         \
+  (((len) == 3 && (FEMU_RTDB_CLAIM_IS3(n, 115, 117, 98) || FEMU_RTDB_CLAIM_IS3(n, 117, 105, 100) ||             \
+                   FEMU_RTDB_CLAIM_IS3(n, 105, 97, 116) || FEMU_RTDB_CLAIM_IS3(n, 101, 120, 112) ||             \
+                   FEMU_RTDB_CLAIM_IS3(n, 110, 98, 102) || FEMU_RTDB_CLAIM_IS3(n, 97, 117, 100) ||              \
+                   FEMU_RTDB_CLAIM_IS3(n, 105, 115, 115) || FEMU_RTDB_CLAIM_IS3(n, 106, 116, 105))) ||          \
+   ((len) == 9 && (n)[0] == 97 && (n)[1] == 117 && (n)[2] == 116 && (n)[3] == 104 && (n)[4] == 95 &&             \
+    (n)[5] == 116 && (n)[6] == 105 && (n)[7] == 109 && (n)[8] == 101) ||                                         \
+   ((len) == 8 && (n)[0] == 102 && (n)[1] == 105 && (n)[2] == 114 && (n)[3] == 101 && (n)[4] == 98 &&            \
+    (n)[5] == 97 && (n)[6] == 115 && (n)[7] == 101))
+
 typedef struct femu_rtdb_rules_store femu_rtdb_rules_store_t;
 
 /* An empty store; NULL when memory ran out. */
@@ -47,6 +61,8 @@ bool femu_rtdb_auth_from_claims(femu_slice_t claims_json, bool strict, femu_aren
                                 const femu_rtdb_json_t **auth, bool *oom);
 
 /* Whether `name` is a claim that stays in `auth.token` only (`RESERVED_CLAIMS`). */
-bool femu_rtdb_claim_is_reserved(const uint8_t *name, size_t len);
+bool femu_rtdb_claim_is_reserved(_array const uint8_t *name, size_t len)
+  _requires(name._length == len)
+  _ensures(return == FEMU_RTDB_CLAIM_RESERVED(name, len));
 
 #endif

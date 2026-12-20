@@ -8,6 +8,7 @@
  *
  * The check recurses once per level of the tree, which the parser bounds at FEMU_RTDB_RULES_MAX_EXPRESSION_DEPTH. */
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_rules.h"
 
 #include <stdio.h>
@@ -52,24 +53,40 @@ typedef struct {
   bool oom;
 } checker_t;
 
-static types_t types_of(uint16_t values) {
+static types_t types_of(uint16_t values)
+  _ensures(return.values == values && return.first_method == 0 && return.methods == 0)
+{
   types_t types = {values, (uint8_t)FEMU_RTDB_RULES_M_NONE, 0U};
   return types;
 }
 
-static types_t types_method(femu_rtdb_rules_method_t method) {
+static types_t types_method(femu_rtdb_rules_method_t method)
+  _requires(method < 20)
+  _ensures(return.values == 0 && return.first_method == method && return.methods == (1U << method))
+{
   types_t types = {0U, (uint8_t)method, 1U << (unsigned)method};
   return types;
 }
 
 /* Whether the set is exactly `value`. */
-static bool types_is(types_t types, uint16_t value) { return types.values == value && types.methods == 0U; }
+static bool types_is(types_t types, uint16_t value)
+  _ensures(return == (types.values == value && types.methods == 0))
+{
+  return types.values == value && types.methods == 0U;
+}
 
 /* Whether the set holds one of `allowed`. */
-static bool types_meets(types_t types, uint16_t allowed) { return (types.values & allowed) != 0U; }
+static bool types_meets(types_t types, uint16_t allowed)
+  _ensures(return == ((types.values & allowed) != 0))
+{
+  return (types.values & allowed) != 0U;
+}
 
 /* The union, in the order built: the first method of `a` stays the first. */
-static types_t types_union(types_t a, types_t b) {
+static types_t types_union(types_t a, types_t b)
+  _ensures(return.values == (uint16_t)(a.values | b.values) && return.methods == (a.methods | b.methods))
+  _ensures(return.first_method == (a.first_method != 0 ? a.first_method : b.first_method))
+{
   types_t out = {(uint16_t)(a.values | b.values),
                  a.first_method != (uint8_t)FEMU_RTDB_RULES_M_NONE ? a.first_method : b.first_method,
                  a.methods | b.methods};
@@ -99,16 +116,17 @@ static bool refuse_at(checker_t *c, uint32_t at, const char *message) {
   return refuse_named(c, at, message, NULL, 0U, "");
 }
 
-static bool text_is(const checker_t *c, const femu_rtdb_rules_expr_t *node, const char *text) {
-  size_t len = strlen(text);
-  return node->text_len == len && memcmp(c->rule->pool + node->text_off, text, len) == 0;
-}
+#define text_is(c, node, text) \
+  femu_rtdb_bytes_is((c)->rule->pool + (node)->text_off, (node)->text_len, FEMU_RTDB_LIT(text))
 
 /* The method among `first..=last` that `node`'s text names, NONE when it names none. */
 static femu_rtdb_rules_method_t method_named(const checker_t *c, const femu_rtdb_rules_expr_t *node,
                                              femu_rtdb_rules_method_t first, femu_rtdb_rules_method_t last) {
   for (unsigned m = (unsigned)first; m <= (unsigned)last; m++) {
-    if (text_is(c, node, kMethodNames[m])) return (femu_rtdb_rules_method_t)m;
+    const char *name = kMethodNames[m];
+    if (femu_rtdb_bytes_is(c->rule->pool + node->text_off, node->text_len, (const uint8_t *)name, strlen(name))) {
+      return (femu_rtdb_rules_method_t)m;
+    }
   }
   return FEMU_RTDB_RULES_M_NONE;
 }

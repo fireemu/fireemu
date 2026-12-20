@@ -31,6 +31,8 @@
 #include "femu_rtdb_json.h"
 #include "femu_rtdb_options.h"
 #include "femu_rtdb_query.h"
+#include "femu_rtdb_request_scan.h"
+#include "femu_rtdb_scala_scan.h"
 #include "femu_rtdb_tree.h"
 #include "femu_slice.h"
 #include "pal.h"
@@ -77,18 +79,24 @@ typedef struct {
   femu_slice_t value;
 } femu_rtdb_param_t;
 
-/* The decoded query parameters of a target, in first occurrence order, the last of a repeated name kept. */
+/* The decoded query parameters of a target, in first occurrence order, the last of a repeated name kept. When `count`
+ * is at least 16, `by_name` lists the items in the order of their names (bytes, then length) so that a lookup is a
+ * binary search; below that it is not set and not read, and a lookup scans. Only `femu_rtdb_split_target` fills it. */
 typedef struct {
   femu_rtdb_param_t *items;
   size_t count;
+  const size_t *by_name;
 } femu_rtdb_params_t;
 
 /* The value of `%XX` given its two digits, or -1 when either is not a hexadecimal digit. */
 int femu_rtdb_percent_value(uint8_t hi, uint8_t lo)
-  _ensures(return >= -1 && return <= 255);
+  _ensures(return >= -1 && return <= 255)
+  _ensures((FEMU_RTDB_REQ_HEXV(hi) < 16 && FEMU_RTDB_REQ_HEXV(lo) < 16) ? (_specint)return == FEMU_RTDB_REQ_HEXV(hi) * 16 + FEMU_RTDB_REQ_HEXV(lo) : return == -1);
 
 /* `percent_escapes_are_well_formed`: whether every `%` of `text` introduces two hexadecimal digits. */
-bool femu_rtdb_escapes_well_formed(const uint8_t *text, size_t len);
+bool femu_rtdb_escapes_well_formed(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(return == (_Bool)_inline_pulse(RtdbRequestScan.escapes_ok (reveal val_text) (SizeT.v $(len)) 0 = 1));
 
 /* `percent_decode`: `%XX` decoded (a malformed escape stays as it is), `+` read as a space when `plus_is_space`, and
  * the result read as UTF-8 with each maximal malformed part replaced by U+FFFD, as Rust's `from_utf8_lossy` does.
@@ -191,11 +199,17 @@ uint32_t femu_rtdb_limit_clamp(int64_t value)
   _ensures(value > 4294967295 ==> return == 4294967295);
 
 /* Rust's `str::parse::<i64>`: an optional sign and ASCII digits within the range. */
-bool femu_rtdb_parse_i64(const uint8_t *text, size_t len, int64_t *out);
+bool femu_rtdb_parse_i64(_array const uint8_t *text, size_t len, int64_t *out)
+  _requires(text._length == len)
+  _ensures(return == (_Bool)_inline_pulse(RtdbRequestScan.i64_ok (reveal val_text) (SizeT.v $(len))))
+  _ensures((_Bool)_inline_pulse(not (RtdbRequestScan.i64_ok (reveal val_text) (SizeT.v $(len))) || Int64.v $(*out) = RtdbRequestScan.i64_value (reveal val_text) (SizeT.v $(len))))
+  _ensures(!return ==> *out == _old(*out));
 
 /* Whether `name` is a JSONP callback this server answers: the reference writes any text into the script; only an
  * identifier path (`[A-Za-z_$][A-Za-z0-9_$]*` joined by dots, at most 128 bytes) cannot run anything else. */
-bool femu_rtdb_callback_is_safe(const uint8_t *name, size_t len);
+bool femu_rtdb_callback_is_safe(_array const uint8_t *name, size_t len)
+  _requires(name._length == len)
+  _ensures(return == (len >= 1 && len <= 128 && (_Bool)_inline_pulse(RtdbRequestScan.callback_ok (reveal val_name) (SizeT.v $(len)) 0 1 = 1)));
 
 /* `required_index`: the `.indexOn` entry the query needs, in `out` (`cap` bytes, NUL-terminated); false when it
  * needs none (key and priority order). */
@@ -400,8 +414,11 @@ void femu_rtdb_rest_pending(femu_rtdb_pending_t what, femu_rtdb_response_t *resp
 bool femu_rtdb_scala_order(const femu_slice_t *keys, size_t count, size_t *order);
 
 /* Java's `String.hashCode` of UTF-8 text (over its UTF-16 code units), then Scala 2.12's `HashMap.improve`. */
-uint32_t femu_rtdb_scala_hash(const uint8_t *key, size_t len);
-uint32_t femu_rtdb_scala_improve(uint32_t hash);
+uint32_t femu_rtdb_scala_hash(_array const uint8_t *key, size_t len)
+  _requires(key._length == len)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) = RtdbScalaHash.hash_from (reveal val_key) (SizeT.v $(len)) 0 0));
+uint32_t femu_rtdb_scala_improve(uint32_t hash)
+  _ensures((_Bool)_inline_pulse($(return) = RtdbScalaHash.improve $(hash)));
 
 /* `auth=` read as an unverified JWT, or the claims a verifier answered: whether they name a user
  * (`auth_from_claims`): a string `sub`, and an `iat` that is a number as the profile reads one. */

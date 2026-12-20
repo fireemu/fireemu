@@ -581,6 +581,16 @@ harness verification/cbmc/verify_ws.c proof_ws_decode_frame 0 "" "--object-bits 
 harness verification/cbmc/verify_rtdb_key.c proof_rtdb_utf16_rank_order 0 "" "--unwind 3"
 harness verification/cbmc/verify_rtdb_key.c proof_rtdb_utf16_cmp 0 "" "--unwind 7"
 harness verification/cbmc/verify_rtdb_key.c proof_rtdb_name_compare_antisymmetric 0 "" "--unwind 6"
+harness verification/cbmc/verify_rtdb_number.c proof_rtdb_number_as_f64 0 "" "--float-overflow-check --nan-check"
+harness verification/cbmc/verify_rtdb_number.c proof_rtdb_number_as_priority 0 "" "--float-overflow-check --nan-check"
+harness verification/cbmc/verify_rtdb_number.c proof_rtdb_number_eq 0 "" "--float-overflow-check --nan-check"
+harness verification/cbmc/verify_rtdb_number.c proof_rtdb_number_from_f64 0 "" "--float-overflow-check --nan-check"
+harness verification/cbmc/verify_rtdb_number.c proof_rtdb_number_increment_ii 1 "" "--nan-check"
+harness verification/cbmc/verify_rtdb_number.c proof_rtdb_number_increment_id 1 "" "--nan-check"
+harness verification/cbmc/verify_rtdb_number.c proof_rtdb_number_increment_di 1 "" "--nan-check"
+harness verification/cbmc/verify_rtdb_number.c proof_rtdb_number_increment_dd 1 "" "--nan-check"
+harness verification/cbmc/verify_rtdb_tree_number.c proof_rtdb_tree_number_roundtrip 0 "" "--drop-unused-functions --unwind 9"
+harness verification/cbmc/verify_rtdb_rules_eval.c proof_rtdb_eval_v_num 0 "-DCBMC_RTDB_RULES_ABSTRACT_RUN" "--drop-unused-functions"
 # 13-byte keys over six symbols: over 15 minutes with the built-in MiniSat, so it goes to the external solver.
 harness verification/cbmc/verify_rtdb_key.c proof_rtdb_key_as_int 1 "" "--unwind 15"
 # Realtime Database tree keys: the byte order of the encoded segments is the key order, and decoding inverts encoding.

@@ -1,6 +1,9 @@
 /* Firebase v5 messages, sharing the database's authorization and commit paths. RFC 6455 is handled by the product port. */
 #include "femu_rtdb_sse_query.h"
 #include "femu_rtdb_sse_value.h"
+#include "femu_rtdb_sorted.h"
+#include "femu_rtdb_ws_index.h"
+#include "femu_rtdb_ws_order.h"
 
 typedef femu_rtdb_json_t ws_json_t;
 typedef femu_rtdb_text_t ws_text_t;
@@ -16,15 +19,7 @@ typedef struct ws_listen {
   bool window;
 } ws_listen_t;
 
-typedef struct ws_pending {
-  struct ws_pending *next;
-  struct ws_pending *children;
-  uint8_t *key;
-  size_t key_len;
-  ws_text_t data;
-  bool has_value;
-  bool hashed;
-} ws_pending_t;
+typedef struct ws_pending ws_pending_t;
 
 struct femu_rtdb_ws {
   ws_t *next;
@@ -59,7 +54,8 @@ static const ws_json_t *ws_get(const ws_json_t *j, const char *key) {
 }
 
 static bool ws_is(const ws_json_t *j, const char *s) {
-  return j && j->kind == FEMU_RTDB_JSON_STRING && slice_is(femu_slice_from_bytes(j->text, j->text_len), s);
+  return j && j->kind == FEMU_RTDB_JSON_STRING &&
+         femu_rtdb_bytes_is(j->text, j->text_len, (const uint8_t *)s, strlen(s));
 }
 
 static bool ws_integer(const ws_json_t *j) {
@@ -410,24 +406,158 @@ static const ws_json_t *ws_child(const ws_json_t *view, const uint8_t *key, size
   return NULL;
 }
 
-/* An entry can sort inside the previous window even if another entry displaces it in the new one. */
-static bool ws_old_window_holds(const femu_rtdb_query_t *q, const ws_path_t *loc, const ws_json_t *old,
-                                const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after,
-                                const uint8_t *key, size_t len) {
-  femu_rtdb_index_t current;
-  if (!femu_rtdb_query_index(q, after, loc, key, len, &current) || !femu_rtdb_query_in_range(q, key, len, &current)) return false;
-  if (q->limit_kind == FEMU_RTDB_LIMIT_NONE || old->count < q->limit) return true;
-  bool lower = false, upper = false;
+/* The keys a window update looks up, sorted once so that each lookup is a binary search: the children of the old and
+ * the new view, and the keys the written paths name below the listened place. A lookup in a view by scanning it
+ * would make the update quadratic in the children of the place. */
+typedef struct {
+  const uint8_t *key;
+  size_t len;
+  const ws_json_t *old_value;   /* the child in the old view, NULL when it is not there */
+  const ws_json_t *fresh_value; /* the child in the new view, NULL when it is not there */
+  bool added;                   /* an entry of this key is already in the update */
+  bool written;                 /* a written path lies at or below this child */
+} ws_slot_t;
+
+typedef struct {
+  ws_slot_t *slots;
+  size_t count;
+} ws_keys_t;
+
+static int ws_key_order(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
+  size_t common = femu_rtdb_sorted_common(a_len, b_len);
+  return femu_rtdb_sorted_then(common == 0U ? 0 : memcmp(a, b, common), a_len, b_len);
+}
+
+static int ws_slot_order(const void *a, const void *b) {
+  const ws_slot_t *x = a, *y = b;
+  return ws_key_order(x->key, x->len, y->key, y->len);
+}
+
+/* The slot of `key`, NULL when no key of the update is `key`. */
+static ws_slot_t *ws_keys_find(const ws_keys_t *keys, const uint8_t *key, size_t len) {
+  size_t lo = 0U, hi = keys->count;
+  while (lo < hi) {
+    size_t mid = femu_rtdb_bisect_mid(lo, hi);
+    int cmp = ws_key_order(keys->slots[mid].key, keys->slots[mid].len, key, len);
+    if (cmp == 0) return &keys->slots[mid];
+    size_t next_lo = femu_rtdb_bisect_lo(lo, hi, cmp);
+    hi = femu_rtdb_bisect_hi(lo, hi, cmp);
+    lo = next_lo;
+  }
+  return NULL;
+}
+
+static void ws_keys_put(ws_keys_t *keys, const uint8_t *key, size_t len) {
+  keys->slots[keys->count++] = (ws_slot_t){.key = key, .len = len};
+}
+
+/* Sorts the slots and merges the slots of one key (a key is listed once per view and once per path naming it). */
+static void ws_keys_settle(ws_keys_t *keys) {
+  if (keys->count > 1U) qsort(keys->slots, keys->count, sizeof(*keys->slots), ws_slot_order);
+  size_t kept = 0U;
+  for (size_t i = 0; i < keys->count; ++i) {
+    if (kept > 0U && ws_slot_order(&keys->slots[kept - 1U], &keys->slots[i]) == 0) continue;
+    keys->slots[kept++] = keys->slots[i];
+  }
+  keys->count = kept;
+}
+
+/* The keys of the update to `loc`'s window: the two views' children, and for each written path its key at the
+ * place's depth (marked written when the path is below the place) and, in a merge, its suffix below `prefix`. */
+static bool ws_keys_build(ws_keys_t *keys, const ws_json_t *old, const ws_json_t *fresh, const ws_path_t *loc,
+                          const ws_path_t *prefix, const ws_path_t **inside, size_t n, bool patch,
+                          femu_arena_t *arena) {
+  keys->count = 0U;
+  keys->slots = femu_arena_calloc(arena, (size_t)femu_rtdb_ws_keys_room(old->count, fresh->count, n), sizeof(*keys->slots));
+  if (!keys->slots) return false;
+  for (size_t i = 0; i < old->count; ++i) ws_keys_put(keys, old->members[i].key, old->members[i].key_len);
+  for (size_t i = 0; i < fresh->count; ++i) ws_keys_put(keys, fresh->members[i].key, fresh->members[i].key_len);
+  size_t skip = femu_rtdb_path_suffix_offset(prefix->len);
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t *key;
+    size_t len;
+    if (femu_rtdb_path_key(inside[i], loc->depth, &key, &len)) ws_keys_put(keys, key, len);
+    if (patch && inside[i]->len >= skip) ws_keys_put(keys, inside[i]->text + skip, inside[i]->len - skip);
+  }
+  ws_keys_settle(keys);
+  for (size_t i = 0; i < old->count; ++i)
+    ws_keys_find(keys, old->members[i].key, old->members[i].key_len)->old_value = old->members[i].value;
+  for (size_t i = 0; i < fresh->count; ++i)
+    ws_keys_find(keys, fresh->members[i].key, fresh->members[i].key_len)->fresh_value = fresh->members[i].value;
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t *key;
+    size_t len;
+    if (inside[i]->depth > loc->depth && femu_rtdb_path_contains(loc, inside[i]) &&
+        femu_rtdb_path_key(inside[i], loc->depth, &key, &len))
+      ws_keys_find(keys, key, len)->written = true;
+  }
+  return true;
+}
+
+static const ws_json_t *ws_old_child(const ws_keys_t *keys, const uint8_t *key, size_t len) {
+  const ws_slot_t *slot = ws_keys_find(keys, key, len);
+  return slot ? slot->old_value : NULL;
+}
+
+static const ws_json_t *ws_fresh_child(const ws_keys_t *keys, const uint8_t *key, size_t len) {
+  const ws_slot_t *slot = ws_keys_find(keys, key, len);
+  return slot ? slot->fresh_value : NULL;
+}
+
+/* The first and the last child of the old window in the query order (by their index values before the write), found
+ * once per update; `found` is false when no child of the old window has an index value. */
+typedef struct {
+  bool found;
+  femu_rtdb_member_t first, last;
+  femu_rtdb_index_t first_index, last_index;
+} ws_ends_t;
+
+static ws_ends_t ws_window_ends(const femu_rtdb_query_t *q, const ws_path_t *loc, const ws_json_t *old,
+                                const femu_rtdb_tree_t *before) {
+  ws_ends_t ends = {.found = false};
   for (size_t i = 0; i < old->count; ++i) {
     femu_rtdb_member_t m = old->members[i];
     femu_rtdb_index_t prior;
     if (!femu_rtdb_query_index(q, before, loc, m.key, m.key_len, &prior)) continue;
-    int cmp = femu_rtdb_query_compare_children(q, m.key, m.key_len, &prior, key, len, &current);
-    lower |= cmp <= 0;
-    upper |= cmp >= 0;
-    if (lower && upper) return true;
+    if (!ends.found) {
+      ends = (ws_ends_t){.found = true, .first = m, .last = m, .first_index = prior, .last_index = prior};
+      continue;
+    }
+    if (femu_rtdb_ws_window_end_moves(femu_rtdb_query_compare_children(q, m.key, m.key_len, &prior, ends.first.key,
+                                                                       ends.first.key_len, &ends.first_index),
+                                      true)) {
+      ends.first = m;
+      ends.first_index = prior;
+    }
+    if (femu_rtdb_ws_window_end_moves(femu_rtdb_query_compare_children(q, m.key, m.key_len, &prior, ends.last.key,
+                                                                       ends.last.key_len, &ends.last_index),
+                                      false)) {
+      ends.last = m;
+      ends.last_index = prior;
+    }
   }
-  return false;
+  return ends;
+}
+
+/* An entry can sort inside the previous window even if another entry displaces it in the new one: some child of the
+ * old window sorts at or before it and some at or after it, that is the first at or before and the last at or after
+ * (`ends` is computed on the first call). */
+static bool ws_old_window_holds(const femu_rtdb_query_t *q, const ws_path_t *loc, const ws_json_t *old,
+                                const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after,
+                                const uint8_t *key, size_t len, ws_ends_t *ends, bool *ends_known) {
+  femu_rtdb_index_t current;
+  if (!femu_rtdb_query_index(q, after, loc, key, len, &current) || !femu_rtdb_query_in_range(q, key, len, &current)) return false;
+  if (!femu_rtdb_ws_window_full(q->limit_kind != FEMU_RTDB_LIMIT_NONE, old->count, q->limit)) return true;
+  if (!*ends_known) {
+    *ends = ws_window_ends(q, loc, old, before);
+    *ends_known = true;
+  }
+  if (!ends->found) return false;
+  int first_cmp = femu_rtdb_query_compare_children(q, ends->first.key, ends->first.key_len, &ends->first_index, key,
+                                                   len, &current);
+  int last_cmp = femu_rtdb_query_compare_children(q, ends->last.key, ends->last.key_len, &ends->last_index, key, len,
+                                                  &current);
+  return femu_rtdb_ws_window_holds(first_cmp, last_cmp);
 }
 
 static void ws_window(ws_t *ws, ws_listen_t *sub, const ws_path_t *base, const ws_path_t **inside, size_t n,
@@ -443,16 +573,20 @@ static void ws_window(ws_t *ws, ws_listen_t *sub, const ws_path_t *base, const w
   bool limited = q->limit_kind != FEMU_RTDB_LIMIT_NONE;
   bool deeper = femu_rtdb_path_contains(loc, base) && base->depth > loc->depth;
   const ws_path_t *prefix = deeper ? base : loc;
+  ws_keys_t keys;
+  if (!ws_keys_build(&keys, old, fresh, loc, prefix, inside, n, patch, arena)) goto fail;
+  ws_ends_t ends;
+  bool ends_known = false;
   if (patch) {
     for (size_t i = 0; i < n; ++i) {
       const ws_path_t *p = inside[i];
       const uint8_t *key;
       size_t len;
       if (!femu_rtdb_path_key(p, loc->depth, &key, &len)) goto fail;
-      bool shown = ws_child(old, key, len) != NULL;
-      const ws_json_t *entered = ws_child(fresh, key, len);
+      bool shown = ws_old_child(&keys, key, len) != NULL;
+      const ws_json_t *entered = ws_fresh_child(&keys, key, len);
       if (!shown && !entered) {
-        if (!ws_old_window_holds(q, loc, old, before, after, key, len)) continue;
+        if (!ws_old_window_holds(q, loc, old, before, after, key, len, &ends, &ends_known)) continue;
         ws_path_t child;
         if (femu_rtdb_path_child(loc, key, len, &child) != FEMU_RTDB_OK) goto fail;
         entered = ws_value(after, &child, arena);
@@ -460,12 +594,15 @@ static void ws_window(ws_t *ws, ws_listen_t *sub, const ws_path_t *base, const w
       }
       kept++;
       if (!shown && !deeper) {
-        ws_json_t added = {.members = entries, .count = count};
-        if (ws_child(&added, key, len)) continue;
+        ws_slot_t *slot = ws_keys_find(&keys, key, len);
+        if (slot->added) continue;
+        slot->added = true;
         entries[count++] = (femu_rtdb_member_t){key, len, entered};
         whole++;
       } else {
         size_t skip = femu_rtdb_path_suffix_offset(prefix->len);
+        ws_slot_t *slot = ws_keys_find(&keys, p->text + skip, p->len - skip);
+        if (slot) slot->added = true;
         entries[count++] = (femu_rtdb_member_t){p->text + skip, p->len - skip, ws_value(after, p, arena)};
       }
     }
@@ -473,8 +610,11 @@ static void ws_window(ws_t *ws, ws_listen_t *sub, const ws_path_t *base, const w
       if (!deeper && limited) {
         for (size_t i = 0; i < fresh->count; i++) {
           femu_rtdb_member_t m = fresh->members[i];
-          ws_json_t added = {.members = entries, .count = count};
-          if (!ws_child(old, m.key, m.key_len) && !ws_child(&added, m.key, m.key_len)) entries[count++] = m;
+          ws_slot_t *slot = ws_keys_find(&keys, m.key, m.key_len);
+          if (!slot->old_value && !slot->added) {
+            slot->added = true;
+            entries[count++] = m;
+          }
         }
         if (whole && count == 1U) goto single;
         for (size_t i = 0; i < count / 2U; i++) {
@@ -490,18 +630,17 @@ static void ws_window(ws_t *ws, ws_listen_t *sub, const ws_path_t *base, const w
   prefix = loc;
   for (size_t i = 0; i < fresh->count; ++i) {
     femu_rtdb_member_t m = fresh->members[i];
-    const ws_json_t *prior = ws_child(old, m.key, m.key_len);
+    const ws_json_t *prior = ws_old_child(&keys, m.key, m.key_len);
     if (!prior || !femu_rtdb_sse_equal(prior, m.value, true)) entries[count++] = m;
   }
   for (size_t i = 0; i < old->count; ++i) {
     femu_rtdb_member_t m = old->members[i];
-    if (ws_child(fresh, m.key, m.key_len)) continue;
+    if (ws_fresh_child(&keys, m.key, m.key_len)) continue;
     ws_path_t child;
     if (femu_rtdb_path_child(loc, m.key, m.key_len, &child) != FEMU_RTDB_OK) goto fail;
     m.value = ws_value(after, &child, arena);
     if (!m.value) goto fail;
-    bool written = false;
-    for (size_t j = 0; j < n; ++j) written |= femu_rtdb_path_contains(&child, inside[j]);
+    bool written = ws_keys_find(&keys, m.key, m.key_len)->written;
     if (written || m.value->kind == FEMU_RTDB_JSON_NULL) entries[count++] = m;
   }
   if (!count) {
@@ -509,7 +648,7 @@ static void ws_window(ws_t *ws, ws_listen_t *sub, const ws_path_t *base, const w
       const uint8_t *key;
       size_t len;
       if (!femu_rtdb_path_key(inside[i], loc->depth, &key, &len)) goto fail;
-      bool shown = ws_child(old, key, len) != NULL;
+      bool shown = ws_old_child(&keys, key, len) != NULL;
       bool fits = !q->start.present && !q->end.present;
       if (q->order == FEMU_RTDB_ORDER_KEY) {
         femu_rtdb_index_t index = {.kind = FEMU_RTDB_INDEX_STRING, .text = key, .text_len = len};
@@ -525,7 +664,7 @@ static void ws_window(ws_t *ws, ws_listen_t *sub, const ws_path_t *base, const w
 single:;
     ws_path_t child;
     if (femu_rtdb_path_child(loc, entries[0].key, entries[0].key_len, &child) != FEMU_RTDB_OK) goto fail;
-    if (!patch && femu_rtdb_path_contains(&child, base) && ws_child(old, entries[0].key, entries[0].key_len))
+    if (!patch && femu_rtdb_path_contains(&child, base) && ws_old_child(&keys, entries[0].key, entries[0].key_len))
       ws_push(ws, sub, base, 'd', ws_value(after, base, arena));
     else ws_push(ws, sub, &child, 'd', entries[0].value);
     return;
@@ -567,14 +706,9 @@ typedef struct {
 
 static int ws_hearing_order(const void *left, const void *right) {
   const ws_delivery_t *a = left, *b = right;
-  if (a->group != b->group) return a->group < b->group ? -1 : 1;
-  if (a->group == 1U) {
-    int cmp = femu_rtdb_path_cmp(&a->sub->path, &b->sub->path);
-    if (cmp) return cmp;
-  }
-  if (a->rank != b->rank) return a->rank < b->rank ? -1 : 1;
-  if (a->depth != b->depth) return a->depth < b->depth ? -1 : 1;
-  return (a->registration > b->registration) - (a->registration < b->registration);
+  int path_cmp = a->group == b->group && a->group == 1U ? femu_rtdb_path_cmp(&a->sub->path, &b->sub->path) : 0;
+  return femu_rtdb_ws_order(a->group, b->group, path_cmp, a->rank, b->rank, a->depth, b->depth, a->registration,
+                            b->registration);
 }
 
 static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_path_t *paths, size_t count,
@@ -825,43 +959,6 @@ static void ws_patch(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *va
   femu_rtdb_response_free(&response);
 }
 
-static void ws_pending_free(ws_pending_t *p) {
-  while (p) {
-    ws_pending_t *next = p->next;
-    ws_pending_free(p->children);
-    free(p->key);
-    femu_rtdb_text_free(&p->data);
-    free(p);
-    p = next;
-  }
-}
-
-static ws_pending_t *ws_pending_clone(const ws_pending_t *src) {
-  if (!src) return NULL;
-  ws_pending_t *copy = calloc(1U, sizeof(*copy));
-  if (!copy) return NULL;
-  copy->has_value = src->has_value;
-  copy->hashed = src->hashed;
-  if (src->key_len) {
-    copy->key = malloc(src->key_len);
-    if (!copy->key) goto fail;
-    memcpy(copy->key, src->key, src->key_len);
-    copy->key_len = src->key_len;
-  }
-  if (src->data.len && !femu_rtdb_text_append(&copy->data, src->data.bytes, src->data.len)) goto fail;
-  ws_pending_t **tail = &copy->children;
-  for (const ws_pending_t *c = src->children; c; c = c->next) {
-    ws_pending_t *cc = ws_pending_clone(c);
-    if (!cc) goto fail;
-    *tail = cc;
-    tail = &cc->next;
-  }
-  return copy;
-fail:
-  ws_pending_free(copy);
-  return NULL;
-}
-
 /* Keep placeholders unresolved until disconnect. Materialize just the branches touched by a descendant edit. */
 static const ws_json_t *ws_edit(femu_arena_t *arena, const ws_json_t *old, const ws_path_t *path, size_t depth,
                                 const ws_json_t *value) {
@@ -937,122 +1034,7 @@ static bool ws_vanishes(const ws_json_t *value, const ws_path_t *path, size_t de
   return matched != NULL && non_null == 1U && ws_vanishes(matched, path, depth + 1U);
 }
 
-static ws_pending_t *ws_pending_child_or_add(ws_pending_t *parent, const uint8_t *key, size_t len) {
-  size_t count = 0U;
-  ws_pending_t **link = &parent->children;
-  while (*link) {
-    if ((*link)->key_len == len && !memcmp((*link)->key, key, len)) return *link;
-    count++;
-    link = &(*link)->next;
-  }
-  ws_pending_t *child = calloc(1U, sizeof(*child));
-  if (!child) return NULL;
-  if (len) {
-    child->key = malloc(len);
-    if (!child->key) {
-      free(child);
-      return NULL;
-    }
-    memcpy(child->key, key, len);
-    child->key_len = len;
-  }
-  *link = child;
-  if (count + 1U >= 5U) parent->hashed = true;
-  return child;
-}
-
-static bool ws_pending_set_value(ws_pending_t *node, const ws_json_t *value) {
-  ws_text_t rendered = {0};
-  if (!ws_render(&rendered, value)) {
-    femu_rtdb_text_free(&rendered);
-    return false;
-  }
-  femu_rtdb_text_free(&node->data);
-  node->data = rendered;
-  node->has_value = true;
-  ws_pending_free(node->children);
-  node->children = NULL;
-  node->hashed = false;
-  return true;
-}
-
-static bool ws_pending_place(ws_pending_t *node, femu_arena_t *arena, const ws_path_t *path, size_t depth,
-                             const ws_json_t *value) {
-  if (depth == path->depth) return ws_pending_set_value(node, value);
-  if (node->has_value) {
-    femu_rtdb_json_read_t read;
-    if (femu_rtdb_json_read(node->data.bytes, node->data.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
-    const ws_json_t *edited = ws_edit(arena, read.json, path, depth, value);
-    return edited != NULL && ws_pending_set_value(node, edited);
-  }
-  const uint8_t *key;
-  size_t len;
-  if (!femu_rtdb_path_key(path, depth, &key, &len)) return false;
-  ws_pending_t *child = ws_pending_child_or_add(node, key, len);
-  return child != NULL && ws_pending_place(child, arena, path, depth + 1U, value);
-}
-
-static bool ws_pending_forget(ws_pending_t *node, femu_arena_t *arena, const ws_path_t *path, size_t depth,
-                              bool *empty_out) {
-  if (depth == path->depth) {
-    femu_rtdb_text_free(&node->data);
-    node->has_value = false;
-    ws_pending_free(node->children);
-    node->children = NULL;
-    node->hashed = false;
-    *empty_out = true;
-    return true;
-  }
-  const uint8_t *key;
-  size_t len;
-  if (!femu_rtdb_path_key(path, depth, &key, &len)) return false;
-  if (node->has_value) {
-    femu_rtdb_json_read_t read;
-    if (femu_rtdb_json_read(node->data.bytes, node->data.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
-    const ws_json_t *value = read.json;
-    if (value->kind != FEMU_RTDB_JSON_OBJECT || ws_get(value, ".value") || !ws_child(value, key, len)) {
-      *empty_out = false;
-      return true;
-    }
-    femu_rtdb_member_t *ordered = value->count ? malloc(value->count * sizeof(*ordered)) : NULL;
-    if (value->count && !ordered) return false;
-    if (value->count) {
-      memcpy(ordered, value->members, value->count * sizeof(*ordered));
-      qsort(ordered, value->count, sizeof(*ordered), ws_member_name_cmp);
-    }
-    femu_rtdb_text_free(&node->data);
-    node->has_value = false;
-    bool ok = true;
-    for (size_t i = 0U; ok && i < value->count; i++) {
-      femu_rtdb_member_t m = ordered[i];
-      if (m.value->kind == FEMU_RTDB_JSON_NULL) continue;
-      if (m.key_len == len && !memcmp(m.key, key, len) && ws_vanishes(m.value, path, depth + 1U)) continue;
-      ws_pending_t *child = ws_pending_child_or_add(node, m.key, m.key_len);
-      ok = child != NULL && ws_pending_set_value(child, m.value);
-    }
-    free(ordered);
-    if (!ok) return false;
-    return ws_pending_forget(node, arena, path, depth, empty_out);
-  }
-  ws_pending_t **link = &node->children;
-  while (*link) {
-    ws_pending_t *child = *link;
-    if (child->key_len == len && !memcmp(child->key, key, len)) {
-      bool child_empty = false;
-      if (!ws_pending_forget(child, arena, path, depth + 1U, &child_empty)) return false;
-      if (child_empty) {
-        *link = child->next;
-        child->next = NULL;
-        ws_pending_free(child);
-        if (!node->children) node->hashed = false;
-      }
-      break;
-    }
-    link = &child->next;
-  }
-  *empty_out = !node->has_value && node->children == NULL;
-  return true;
-}
+#include "femu_rtdb_ws_pending.inc"
 
 static void ws_write(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *action, const ws_json_t *body,
                      const femu_rtdb_json_read_t *read) {
@@ -1127,29 +1109,33 @@ static void ws_write(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *ac
       return;
     }
   }
-  ws_pending_t *staged = ws->pending ? ws_pending_clone(ws->pending) : calloc(1U, sizeof(*staged));
-  if (!staged) goto fail;
+  /* The message changes the queued operations in place, every change journaled, and is undone whole if it fails. */
+  bool created = ws->pending == NULL;
+  if (created && !(ws->pending = calloc(1U, sizeof(*ws->pending)))) goto fail;
+  ws_journal_t journal = {0};
   for (size_t i = 0; i < count; i++) {
     const ws_json_t *v = cancel ? NULL : multi ? value->members[i].value : value;
     if (v && !(v = ws_without_nulls(call->arena, v))) goto rollback;
     if (v) {
-      if (!ws_pending_place(staged, call->arena, &paths[i], 0U, v)) goto rollback;
+      if (!ws_pending_place(ws->pending, call->arena, &paths[i], 0U, v, &journal)) goto rollback;
     } else {
       bool empty = false;
-      if (!ws_pending_forget(staged, call->arena, &paths[i], 0U, &empty)) goto rollback;
+      if (!ws_pending_forget(ws->pending, call->arena, &paths[i], 0U, &empty, &journal)) goto rollback;
     }
   }
-  ws_pending_free(ws->pending);
-  if (!staged->has_value && !staged->children) {
-    ws_pending_free(staged);
+  ws_journal_commit(&journal);
+  if (!ws->pending->has_value && !ws->pending->children) {
+    ws_pending_free(ws->pending);
     ws->pending = NULL;
-  } else {
-    ws->pending = staged;
   }
   ws_answer(ws, r, "ok", &ws_ok);
   return;
 rollback:
-  ws_pending_free(staged);
+  ws_journal_undo(&journal);
+  if (created) {
+    ws_pending_free(ws->pending);
+    ws->pending = NULL;
+  }
 fail:
   ws->failed = true;
 }
@@ -1339,11 +1325,9 @@ int femu_rtdb_ws_receive(ws_t *ws, femu_slice_t frame, int64_t now, const femu_r
     if (frame.len && !femu_rtdb_text_append(&ws->joined, frame.ptr, frame.len)) return -1;
     if (--ws->remaining) return 0;
     frame = femu_slice_from_bytes(ws->joined.bytes, ws->joined.len);
-  } else if (frame.len && frame.len <= 6) {
-    uint32_t count = 0;
-    size_t i = 0;
-    while (i < frame.len && frame.ptr[i] >= '0' && frame.ptr[i] <= '9') count = count * 10U + frame.ptr[i++] - '0';
-    if (i == frame.len) {
+  } else {
+    uint32_t count;
+    if (femu_rtdb_ws_fragment_count(frame.ptr, frame.len, &count)) {
       ws->remaining = count;
       return 0;
     }
@@ -1405,7 +1389,7 @@ static bool ws_pending_collect(const ws_pending_t *node, const ws_path_t *prefix
     skeys[idx] = femu_slice_from_bytes(c->key, c->key_len);
     ord[idx] = idx;
   }
-  if ((n >= 5U || (node->hashed && n >= 2U)) && !rtdb_scala_hash_order(skeys, n, ord)) return false;
+  if (femu_rtdb_ws_hash_ordered(n, node->hashed) && !rtdb_scala_hash_order(skeys, n, ord)) return false;
   for (size_t i = 0U; i < n; i++) {
     const ws_pending_t *c = kids[ord[i]];
     ws_path_t child_path;

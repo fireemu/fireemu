@@ -19,7 +19,10 @@ typedef struct {
 } femu_rtdb_options_t;
 
 /* The options of the strict (`strict == true`) or the emulator profile. */
-static inline void femu_rtdb_options_init(femu_rtdb_options_t *options, bool strict) {
+static inline void femu_rtdb_options_init(femu_rtdb_options_t *options, bool strict)
+  _ensures(options->limits.max_depth == 32 && options->limits.max_path_bytes == 768 &&
+           options->limits.max_string_bytes == 10485760 && options->production_shapes == strict)
+{
   options->limits = femu_rtdb_limits_production();
   options->production_shapes = strict;
 }

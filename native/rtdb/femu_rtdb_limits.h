@@ -30,7 +30,9 @@ typedef struct {
 } femu_rtdb_limits_t;
 
 /* The limits production documents (`Limits::PRODUCTION`, also `Limits::default()`). */
-static inline femu_rtdb_limits_t femu_rtdb_limits_production(void) {
+static inline femu_rtdb_limits_t femu_rtdb_limits_production(void)
+  _ensures(return.max_depth == 32 && return.max_path_bytes == 768 && return.max_string_bytes == 10485760)
+{
   femu_rtdb_limits_t limits;
   limits.max_depth = FEMU_RTDB_MAX_DEPTH;
   limits.max_path_bytes = FEMU_RTDB_MAX_PATH_BYTES;
@@ -45,23 +47,28 @@ static inline bool femu_rtdb_within_limit(uint64_t value, uint64_t limit)
   return value <= limit;
 }
 
-/* Whether the limits fit the fixed path buffer. */
 static inline bool femu_rtdb_limits_valid(const femu_rtdb_limits_t *limits) {
   return limits != NULL && femu_rtdb_within_limit(limits->max_path_bytes, FEMU_RTDB_MAX_PATH_BYTES);
 }
 
 /* `check_path_bytes` (path.rs:142): a path of `bytes` bytes longer than the limit is refused. */
-static inline femu_rtdb_err_t femu_rtdb_check_path_bytes(size_t bytes, const femu_rtdb_limits_t *limits) {
+static inline femu_rtdb_err_t femu_rtdb_check_path_bytes(size_t bytes, const femu_rtdb_limits_t *limits)
+  _ensures(return == (bytes <= limits->max_path_bytes ? FEMU_RTDB_OK : FEMU_RTDB_ERR_PATH_TOO_LONG))
+{
   return femu_rtdb_within_limit((uint64_t)bytes, limits->max_path_bytes) ? FEMU_RTDB_OK : FEMU_RTDB_ERR_PATH_TOO_LONG;
 }
 
 /* The depth check of a write (node.rs:224, request.rs:152): deeper than the limit is refused. */
-static inline femu_rtdb_err_t femu_rtdb_check_depth(size_t depth, const femu_rtdb_limits_t *limits) {
+static inline femu_rtdb_err_t femu_rtdb_check_depth(size_t depth, const femu_rtdb_limits_t *limits)
+  _ensures(return == (depth <= limits->max_depth ? FEMU_RTDB_OK : FEMU_RTDB_ERR_PATH_TOO_DEEP))
+{
   return femu_rtdb_within_limit((uint64_t)depth, limits->max_depth) ? FEMU_RTDB_OK : FEMU_RTDB_ERR_PATH_TOO_DEEP;
 }
 
 /* The string check of a write (node.rs:232): a longer string value is refused. */
-static inline femu_rtdb_err_t femu_rtdb_check_string_bytes(size_t bytes, const femu_rtdb_limits_t *limits) {
+static inline femu_rtdb_err_t femu_rtdb_check_string_bytes(size_t bytes, const femu_rtdb_limits_t *limits)
+  _ensures(return == ((_specint)bytes <= (_specint)limits->max_string_bytes ? FEMU_RTDB_OK : FEMU_RTDB_ERR_STRING_TOO_LONG))
+{
   return femu_rtdb_within_limit((uint64_t)bytes, limits->max_string_bytes) ? FEMU_RTDB_OK
                                                                             : FEMU_RTDB_ERR_STRING_TOO_LONG;
 }

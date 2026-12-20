@@ -9,40 +9,39 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "femu_rtdb_bytes.h"
 #include "femu_rtdb_json.h"
 #include "femu_rtdb_key.h"
 #include "femu_slice.h"
 
-static bool is_continuation(uint8_t b) { return (b & 0xC0U) == 0x80U; }
+static bool is_continuation(uint8_t b)
+  _ensures(return == (b >= 128 && b <= 191))
+{
+  return b >= 0x80U && b <= 0xBFU;
+}
 
-size_t femu_rtdb_body_malformed_len(const uint8_t *bytes, size_t len) {
+size_t femu_rtdb_body_malformed_len(_array const uint8_t *bytes, size_t len) {
   if (len == 0U || femu_utf8_step(bytes, len, 0U) > 0U) {
     return 0U;
   }
   uint8_t lead = bytes[0];
-  /* The second byte the lead accepts. */
-  uint8_t low = 0x80U, high = 0xBFU;
   if (lead < 0xC2U || lead > 0xF4U) {
     return 1U;
-  }
-  if (lead == 0xE0U) {
-    low = 0xA0U;
-  } else if (lead == 0xEDU) {
-    high = 0x9FU;
-  } else if (lead == 0xF0U) {
-    low = 0x90U;
-  } else if (lead == 0xF4U) {
-    high = 0x8FU;
   }
   if (len < 2U) {
     /* Cut by the end. */
     return 1U;
   }
-  if (lead == 0xEDU && bytes[1] >= 0xA0U && bytes[1] <= 0xBFU) {
+  uint8_t second = bytes[1];
+  if (lead == 0xEDU && second >= 0xA0U && second <= 0xBFU) {
     /* A surrogate code point in three bytes is one sequence for Java. */
-    return len >= 3U && is_continuation(bytes[2]) ? 3U : 2U;
+    if (len >= 3U && is_continuation(bytes[2])) return 3U;
+    return 2U;
   }
-  if (bytes[1] < low || bytes[1] > high) {
+  /* The second byte the lead accepts. */
+  uint8_t low = lead == 0xE0U ? 0xA0U : (lead == 0xF0U ? 0x90U : 0x80U);
+  uint8_t high = lead == 0xEDU ? 0x9FU : (lead == 0xF4U ? 0x8FU : 0xBFU);
+  if (second < low || second > high) {
     return 1U;
   }
   /* The sequence is not well formed, so a two-byte one never gets here, and a later byte is missing or wrong. */
@@ -97,9 +96,7 @@ bool femu_rtdb_body_decode(const uint8_t *bytes, size_t len, femu_arena_t *arena
   return true;
 }
 
-static bool body_key_is(const uint8_t *key, size_t key_len, const char *name) {
-  return key_len == strlen(name) && memcmp(key, name, key_len) == 0;
-}
+#define body_key_is(key, key_len, name) femu_rtdb_bytes_is((key), (key_len), FEMU_RTDB_LIT(name))
 
 /* `first_refused_key`: the first key that is not `.priority`, `.value` or `.sv` and is not a valid key. */
 femu_rtdb_json_diag_t femu_rtdb_json_key_diag(const femu_rtdb_json_key_at_t *keys, size_t count) {
@@ -201,11 +198,23 @@ femu_rtdb_body_err_t femu_rtdb_body_read(const uint8_t *bytes, size_t len, femu_
   return FEMU_RTDB_BODY_OK;
 }
 
-static size_t decimal_digits(size_t value) {
+_include_pulse(RtdbBodyDigits,
+  let rec digits (v: nat) : Tot pos (decreases v) = if v < 10 then 1 else 1 + digits (v / 10)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* How many decimal digits `value` is written with. */
+static size_t decimal_digits(size_t value)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbBodyDigits.digits (SizeT.v $(value))))
+{
   size_t digits = 1U;
-  while (value >= 10U) {
-    value /= 10U;
-    digits++;
+  size_t rest = value;
+  while (rest >= 10U)
+    _invariant(digits >= 1 && (_specint)digits + rest <= (_specint)value + 1)
+    _invariant((_Bool)_inline_pulse(RtdbBodyDigits.digits (SizeT.v $(value)) = SizeT.v $(digits) - 1 + RtdbBodyDigits.digits (SizeT.v $(rest))))
+    _decreases(rest)
+  {
+    rest = rest / 10U;
+    digits = digits + 1U;
   }
   return digits;
 }

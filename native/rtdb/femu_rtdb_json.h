@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include "femu_arena.h"
+#include "femu_rtdb_body_scan.h"
 #include "femu_rtdb_error.h"
 #include "femu_rtdb_node.h"
 #include "femu_rtdb_tree.h"
@@ -149,7 +150,10 @@ const char *femu_rtdb_json_render_diag(femu_rtdb_json_diag_t diag, char *text);
  * of the standard, except that a surrogate code point in three bytes (`ED A0..BF xx`) is one sequence, and its
  * first two bytes are when the third is no continuation byte. 0 when `bytes` begins with a well-formed sequence
  * (or `len` is 0). A sequence cut by the end is malformed to the end. */
-size_t femu_rtdb_body_malformed_len(const uint8_t *bytes, size_t len);
+size_t femu_rtdb_body_malformed_len(_array const uint8_t *bytes, size_t len)
+  _requires(bytes._length == len)
+  _ensures((len == 0 || FEMU_RTDB_BODY_UTF8_OK(bytes, len)) ==> return == 0)
+  _ensures(!(len == 0 || FEMU_RTDB_BODY_UTF8_OK(bytes, len)) ==> return == FEMU_RTDB_BODY_MALFORMED(bytes, len));
 
 /* `decode_as_official`: `bytes` as the official emulator decodes a body, each malformed sequence read as one
  * U+FFFD. `*utf8` says whether the bytes were UTF-8, in which case `*text` is `bytes` itself; otherwise the text is

@@ -33,6 +33,9 @@ typedef struct {
 
 /* --- C-with-PAL kernel --- */
 
+/* A byte of a path text as it orders: the separator `/` as 0, below every byte a key may hold. */
+#define FEMU_RTDB_PATH_UNIT(b) ((b) == 47 ? 0 : (b))
+
 /* The byte length of a path whose `depth` keys hold `key_bytes` bytes: the keys plus the separators between them. */
 uint64_t femu_rtdb_path_joined_bytes(uint64_t key_bytes, uint64_t depth)
   _requires(key_bytes <= 4294967296 && depth <= 4294967296)
@@ -46,7 +49,8 @@ uint32_t femu_rtdb_path_suffix_offset(uint16_t prefix_bytes)
 
 /* --- Path API --- */
 
-void femu_rtdb_path_root(femu_rtdb_path_t *out);
+void femu_rtdb_path_root(femu_rtdb_path_t *out)
+  _ensures(out->len == 0 && out->depth == 0);
 
 /* `Path::parse`: FEMU_RTDB_OK, FEMU_RTDB_ERR_INVALID_PATH (`.info` or `.priority` out of place),
  * FEMU_RTDB_ERR_INVALID_KEY, or FEMU_RTDB_ERR_PATH_TOO_LONG. A path limit above FEMU_RTDB_MAX_PATH_BYTES is read as
@@ -59,9 +63,23 @@ femu_rtdb_err_t femu_rtdb_path_parse(const uint8_t *text, size_t len, const femu
 femu_rtdb_err_t femu_rtdb_path_join_parse(const femu_rtdb_path_t *base, const uint8_t *relative, size_t relative_len,
                                           const femu_rtdb_limits_t *limits, femu_rtdb_path_t *out);
 
-static inline size_t femu_rtdb_path_byte_len(const femu_rtdb_path_t *path) { return path->len; }
-static inline size_t femu_rtdb_path_depth(const femu_rtdb_path_t *path) { return path->depth; }
-static inline bool femu_rtdb_path_is_root(const femu_rtdb_path_t *path) { return path->depth == 0U; }
+static inline size_t femu_rtdb_path_byte_len(const femu_rtdb_path_t *path)
+  _ensures(return == path->len)
+{
+  return path->len;
+}
+
+static inline size_t femu_rtdb_path_depth(const femu_rtdb_path_t *path)
+  _ensures(return == path->depth)
+{
+  return path->depth;
+}
+
+static inline bool femu_rtdb_path_is_root(const femu_rtdb_path_t *path)
+  _ensures(return == (path->depth == 0))
+{
+  return path->depth == 0U;
+}
 
 /* The key at `index` (0 is the first below the root); false past the last. */
 bool femu_rtdb_path_key(const femu_rtdb_path_t *path, size_t index, const uint8_t **key, size_t *key_len);
@@ -95,7 +113,19 @@ bool femu_rtdb_path_equal(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b);
 
 /* The order of paths as sequences of keys, each key by its bytes (the reference derives `Ord` on `Vec<String>`):
  * -1, 0 or 1. A path sorts before its descendants. */
-int femu_rtdb_path_cmp(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b);
+int femu_rtdb_path_cmp(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b)
+  _requires(a->len <= 1537 && b->len <= 1537)
+  _ensures(return == -1 || return == 0 || return == 1)
+  _ensures(return == 0 ==> (a->len == b->len &&
+                            _forall(size_t j, j < a->len ==> FEMU_RTDB_PATH_UNIT(a->text[j]) == FEMU_RTDB_PATH_UNIT(b->text[j]))))
+  _ensures(return == -1 ==> _exists(size_t k, k <= a->len && k <= b->len &&
+                                    _forall(size_t j, j < k ==> FEMU_RTDB_PATH_UNIT(a->text[j]) == FEMU_RTDB_PATH_UNIT(b->text[j])) &&
+                                    ((k < a->len && k < b->len && FEMU_RTDB_PATH_UNIT(a->text[k]) < FEMU_RTDB_PATH_UNIT(b->text[k])) ||
+                                     (k == a->len && k < b->len))))
+  _ensures(return == 1 ==> _exists(size_t k, k <= a->len && k <= b->len &&
+                                   _forall(size_t j, j < k ==> FEMU_RTDB_PATH_UNIT(a->text[j]) == FEMU_RTDB_PATH_UNIT(b->text[j])) &&
+                                   ((k < a->len && k < b->len && FEMU_RTDB_PATH_UNIT(a->text[k]) > FEMU_RTDB_PATH_UNIT(b->text[k])) ||
+                                    (k == b->len && k < a->len))));
 
 /* The display form, `/` for the root and `/a/b` otherwise, NUL-terminated; the length (without the NUL), or 0 when
  * `cap` is too small. */

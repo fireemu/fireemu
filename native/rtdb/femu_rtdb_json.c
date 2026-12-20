@@ -1,6 +1,8 @@
-#include "femu_decimal_scan.h"
 #include "femu_dec2flt.h"
 #include "femu_rtdb_json.h"
+#include "femu_rtdb_text_cap.h"
+
+#include "femu_rtdb_bytes.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -8,7 +10,9 @@
 #include <string.h>
 
 #include "femu_json.h"
+#include "femu_rtdb_json_scan.h"
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_sorted.h"
 #include "femu_slice.h"
 
 /* --- C-with-PAL verified kernels: the layout of Java's `Double.toString` --- */
@@ -63,15 +67,6 @@ static inline size_t femu_rtdb_union_width(size_t width)
   _ensures(return == width / 2 + width % 2)
 {
   return width / 2U + width % 2U;
-}
-
-static int hex_value(uint8_t c)
-  _ensures(return == ((c >= 48 && c <= 57) ? c - 48 : ((c >= 97 && c <= 102) ? c - 87 : ((c >= 65 && c <= 70) ? c - 55 : -1))))
-{
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
 }
 
 /* --- Keys and integers, proved (the rest of the file uses them) --- */
@@ -205,6 +200,12 @@ static bool array_index(_array const uint8_t *key, size_t key_len, uint64_t limi
   return true;
 }
 
+static bool is_container(const femu_rtdb_json_t *json)
+  _ensures(return == (json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY))
+{
+  return json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY;
+}
+
 #ifndef C2PULSE
 
 size_t femu_rtdb_java_double_layout(bool negative, const char *digits, size_t digit_count, int32_t exponent,
@@ -261,21 +262,17 @@ size_t femu_rtdb_java_double_layout(bool negative, const char *digits, size_t di
   return n;
 }
 
-static size_t copy_text(char *out, const char *text) {
-  size_t n = strlen(text);
-  memcpy(out, text, n + 1U);
-  return n;
-}
+#define copy_text(out, text) (memcpy((out), "" text "", sizeof("" text "")), sizeof("" text "") - 1U)
 
 size_t femu_rtdb_java_double(double value, char out[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES]) {
   if (isnan(value)) {
     return copy_text(out, "NaN");
   }
   if (isinf(value)) {
-    return copy_text(out, value < 0.0 ? "-Infinity" : "Infinity");
+    return (value < 0.0 ? copy_text(out, "-Infinity") : copy_text(out, "Infinity"));
   }
   if (value == 0.0) {
-    return copy_text(out, signbit(value) ? "-0.0" : "0.0");
+    return (signbit(value) ? copy_text(out, "-0.0") : copy_text(out, "0.0"));
   }
   /* The shortest digits come from the serde_json writer, which lays them out its own way: plain digits with a point,
    * or digits and `e<exponent>`. They are read back as a digit string and the exponent of the first digit. */
@@ -332,9 +329,7 @@ static const femu_rtdb_json_t JSON_NULL = {FEMU_RTDB_JSON_NULL, false, {false, 0
 static const femu_rtdb_json_t JSON_TRUE = {FEMU_RTDB_JSON_BOOL, true, {false, 0, 0.0}, NULL, 0U, NULL, NULL, 0U};
 static const femu_rtdb_json_t JSON_FALSE = {FEMU_RTDB_JSON_BOOL, false, {false, 0, 0.0}, NULL, 0U, NULL, NULL, 0U};
 
-static bool key_is(const uint8_t *key, size_t key_len, const char *name) {
-  return key_len == strlen(name) && memcmp(key, name, key_len) == 0;
-}
+#define key_is(key, key_len, name) femu_rtdb_bytes_is((key), (key_len), FEMU_RTDB_LIT(name))
 
 static femu_rtdb_json_t *json_new(femu_arena_t *arena, femu_rtdb_json_kind_t kind) {
   femu_rtdb_json_t *json = (femu_rtdb_json_t *)femu_arena_calloc(arena, 1U, sizeof(*json));
@@ -344,16 +339,13 @@ static femu_rtdb_json_t *json_new(femu_arena_t *arena, femu_rtdb_json_kind_t kin
   return json;
 }
 
-static bool is_container(const femu_rtdb_json_t *json) {
-  return json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY;
-}
 
 const femu_rtdb_json_t *femu_rtdb_json_member(const femu_rtdb_json_t *json, const char *key) {
   if (json->kind != FEMU_RTDB_JSON_OBJECT) {
     return NULL;
   }
   for (size_t i = 0U; i < json->count; i++) {
-    if (key_is(json->members[i].key, json->members[i].key_len, key)) {
+    if (femu_rtdb_bytes_is(json->members[i].key, json->members[i].key_len, (const uint8_t *)key, strlen(key))) {
       return json->members[i].value;
     }
   }
@@ -485,8 +477,6 @@ static bool at_end(const parser_t *p) { return p->at >= p->len; }
 
 static bool peek_is(const parser_t *p, uint8_t byte) { return !at_end(p) && p->text[p->at] == byte; }
 
-static bool peek_digit(const parser_t *p) { return !at_end(p) && p->text[p->at] >= '0' && p->text[p->at] <= '9'; }
-
 static void skip_whitespace(parser_t *p) {
   p->at = femu_json_skip_ws(p->text, p->len, p->at);
 }
@@ -519,131 +509,57 @@ static void leave(parser_t *p) {
   }
 }
 
-static bool path_is(const parser_t *p, const char *last) {
+static bool path_is(const parser_t *p, const uint8_t *last, size_t last_len) {
   return p->path_len == 3U && p->path[0].is_key && key_is(p->path[0].key, p->path[0].key_len, "d") &&
          p->path[1].is_key && key_is(p->path[1].key, p->path[1].key_len, "b") && p->path[2].is_key &&
-         key_is(p->path[2].key, p->path[2].key_len, last);
+         femu_rtdb_bytes_is(p->path[2].key, p->path[2].key_len, last, last_len);
 }
+#define path_is_lit(p, last) path_is((p), FEMU_RTDB_LIT(last))
 
 /* Whether the value being read is the path of a frame (`d.b.p`). */
-static bool at_frame_path(const parser_t *p) { return p->skipped == 0U && path_is(p, "p"); }
+static bool at_frame_path(const parser_t *p) { return p->skipped == 0U && path_is_lit(p, "p"); }
 
 /* Whether the value or key being read is inside `d.b.authvar` of a frame. */
-static bool in_authvar(const parser_t *p) { return path_is(p, "authvar"); }
+static bool in_authvar(const parser_t *p) { return path_is_lit(p, "authvar"); }
 
 /* The line and column of the byte at `p->at`. */
 static void position(parser_t *p, size_t *line, size_t *column) {
-  for (size_t i = p->mark_at; i < p->at; i++) {
-    uint8_t byte = p->text[i];
-    if (byte == '\n') {
-      p->mark_line++;
-      p->mark_column = 1U;
-    } else if ((byte & 0xC0U) != 0x80U) {
-      /* Columns count characters: every byte that starts one. */
-      p->mark_column++;
-    }
-  }
+  uint64_t line_at;
+  uint64_t column_at;
+  /* The counts never pass the length of the text, so they stay far below UINT64_MAX. */
+  femu_rtdb_json_position(p->text, p->mark_at, p->at, p->mark_line, p->mark_column, &line_at, &column_at);
+  p->mark_line = (size_t)line_at;
+  p->mark_column = (size_t)column_at;
   p->mark_at = p->at;
   *line = p->mark_line;
   *column = p->mark_column;
 }
 
-static size_t put_scalar(uint8_t *out, uint32_t cp) {
-  if (cp < 0x80U) {
-    out[0] = (uint8_t)cp;
-    return 1U;
-  }
-  if (cp < 0x800U) {
-    out[0] = (uint8_t)(0xC0U | (cp >> 6));
-    out[1] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 2U;
-  }
-  if (cp < 0x10000U) {
-    out[0] = (uint8_t)(0xE0U | (cp >> 12));
-    out[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 3U;
-  }
-  out[0] = (uint8_t)(0xF0U | ((cp >> 18) & 0x07U));
-  out[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
-  out[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-  out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
-  return 4U;
-}
+typedef enum {
+  ESCAPE_BAD = FEMU_RTDB_JSON_ESCAPE_BAD,
+  ESCAPE_CHAR = FEMU_RTDB_JSON_ESCAPE_CHAR,
+  ESCAPE_LONE = FEMU_RTDB_JSON_ESCAPE_LONE
+} escape_t;
 
-static bool hex4(parser_t *p, uint32_t *out) {
-  uint32_t value = 0U;
-  if (p->len - p->at < 4U) {
-    return false;
-  }
-  for (size_t i = 0U; i < 4U; i++) {
-    int digit = hex_value(p->text[p->at + i]);
-    if (digit < 0) {
-      return false;
-    }
-    value = value << 4 | (uint32_t)digit;
-  }
-  p->at += 4U;
-  *out = value;
-  return true;
-}
-
-typedef enum { ESCAPE_BAD = 0, ESCAPE_CHAR, ESCAPE_LONE } escape_t;
-
-/* What the escape after a backslash stands for. */
+/* What the escape after a backslash stands for; `*cp` is written only for a character. */
 static escape_t read_escape(parser_t *p, uint32_t *cp) {
-  if (at_end(p)) {
-    return ESCAPE_BAD;
-  }
-  uint8_t c = p->text[p->at++];
-  switch (c) {
-    case '"':
-    case '\\':
-    case '/': *cp = c; return ESCAPE_CHAR;
-    case 'b': *cp = 0x08U; return ESCAPE_CHAR;
-    case 'f': *cp = 0x0CU; return ESCAPE_CHAR;
-    case 'n': *cp = 0x0AU; return ESCAPE_CHAR;
-    case 'r': *cp = 0x0DU; return ESCAPE_CHAR;
-    case 't': *cp = 0x09U; return ESCAPE_CHAR;
-    case 'u': break;
-    default: return ESCAPE_BAD;
-  }
-  uint32_t first = 0U;
-  if (!hex4(p, &first)) {
-    return ESCAPE_BAD;
-  }
-  if (first >= 0xD800U && first < 0xDC00U) {
-    size_t after_first = p->at;
-    uint32_t second = 0U;
-    if (expect(p, "\\u") && hex4(p, &second) && second >= 0xDC00U && second < 0xE000U) {
-      *cp = 0x10000U + ((first - 0xD800U) << 10) + (second - 0xDC00U);
-      return ESCAPE_CHAR;
-    }
-    /* A high surrogate without its low one; what follows is read afresh. */
-    p->at = after_first;
-    return ESCAPE_LONE;
-  }
-  if (first >= 0xDC00U && first < 0xE000U) {
-    return ESCAPE_LONE;
-  }
-  *cp = first;
-  return ESCAPE_CHAR;
+  uint32_t value;
+  size_t next;
+  int kind = femu_rtdb_json_escape(p->text, p->len, p->at, &value, &next);
+  p->at = next;
+  if (kind == FEMU_RTDB_JSON_ESCAPE_CHAR) *cp = value;
+  return (escape_t)kind;
 }
 
 /* What a lone surrogate is read as in a key or a value: false when it refuses the text. */
 static bool lone_replacement(parser_t *p, bool key, uint32_t *cp) {
-  femu_rtdb_json_lone_t lone = p->opts.lone;
-  if (lone == FEMU_RTDB_JSON_LONE_FRAME && in_authvar(p)) {
+  bool frame = p->opts.lone == FEMU_RTDB_JSON_LONE_FRAME;
+  uint32_t replaced = 0U;
+  if (!femu_rtdb_json_lone_action((uint32_t)p->opts.lone, key, frame && in_authvar(p), frame && !key && at_frame_path(p),
+                                  p->opts.lone_with, &replaced)) {
     return false;
   }
-  if (lone == FEMU_RTDB_JSON_LONE_REFUSE || (lone == FEMU_RTDB_JSON_LONE_REPLACE && key)) {
-    return false;
-  }
-  if (lone == FEMU_RTDB_JSON_LONE_FRAME) {
-    *cp = key || at_frame_path(p) ? 0U : (uint32_t)'?';
-  } else {
-    *cp = p->opts.lone_with;
-  }
+  *cp = replaced;
   p->replaced = true;
   return true;
 }
@@ -652,10 +568,7 @@ static bool lone_replacement(parser_t *p, bool key, uint32_t *cp) {
 static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_len) {
   /* The decoded text is never longer than the text between the quotes: an escape stands for fewer bytes than it
    * takes. The closing quote is the first one that no backslash precedes. */
-  size_t end = p->at + 1U;
-  while (end < p->len && p->text[end] != '"') {
-    end += p->text[end] == '\\' ? 2U : 1U;
-  }
+  size_t end = femu_rtdb_json_string_end(p->text, p->len, p->at);
   if (end >= p->len) {
     return false;
   }
@@ -683,7 +596,7 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
       if (escape == ESCAPE_BAD || (escape == ESCAPE_LONE && !lone_replacement(p, key, &cp))) {
         return false;
       }
-      n += put_scalar(bytes + n, cp);
+      n += femu_rtdb_json_put_scalar(bytes + n, cp);
       continue;
     }
     size_t width = femu_utf8_step(p->text, p->len, p->at);
@@ -694,10 +607,6 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
     n += width;
     p->at += width;
   }
-}
-
-static void skip_digits(parser_t *p) {
-  p->at = femu_decimal_end(p->text, p->len, p->at);
 }
 
 static const femu_rtdb_json_t *string_json(parser_t *p, const uint8_t *text, size_t len) {
@@ -713,36 +622,12 @@ static const femu_rtdb_json_t *string_json(parser_t *p, const uint8_t *text, siz
 
 static const femu_rtdb_json_t *read_number(parser_t *p) {
   size_t start = p->at;
-  bool integral = true;
-  if (peek_is(p, '-')) {
-    p->at++;
-  }
-  if (peek_is(p, '0')) {
-    p->at++;
-  } else if (peek_digit(p)) {
-    skip_digits(p);
-  } else {
+  size_t end = 0U;
+  bool integral = false;
+  if (!femu_rtdb_json_number_scan(p->text, p->len, start, &end, &integral)) {
     return NULL;
   }
-  if (peek_is(p, '.')) {
-    integral = false;
-    p->at++;
-    if (!peek_digit(p)) {
-      return NULL;
-    }
-    skip_digits(p);
-  }
-  if (peek_is(p, 'e') || peek_is(p, 'E')) {
-    integral = false;
-    p->at++;
-    if (peek_is(p, '+') || peek_is(p, '-')) {
-      p->at++;
-    }
-    if (!peek_digit(p)) {
-      return NULL;
-    }
-    skip_digits(p);
-  }
+  p->at = end;
   int64_t integer = 0;
   double value = 0.0;
   bool is_integer = integral && integer_value(p->text + start, p->at - start, &integer);
@@ -823,25 +708,22 @@ static const femu_rtdb_json_t *read_array(parser_t *p, size_t depth) {
 static int entry_cmp(const void *x, const void *y) {
   const entry_t *a = (const entry_t *)x;
   const entry_t *b = (const entry_t *)y;
-  int order = bytes_cmp(a->key, a->key_len, b->key, b->key_len);
-  if (order != 0) {
-    return order;
-  }
-  return a->seq < b->seq ? -1 : (a->seq > b->seq ? 1 : 0);
+  return femu_rtdb_sorted_then(bytes_cmp(a->key, a->key_len, b->key, b->key_len), a->seq, b->seq);
 }
 
 static bool same_key(const entry_t *a, const entry_t *b) {
   return bytes_cmp(a->key, a->key_len, b->key, b->key_len) == 0;
 }
 
-static const entry_t *find_entry(const entry_t *entries, size_t count, const char *key) {
+static const entry_t *find_entry(const entry_t *entries, size_t count, const uint8_t *key, size_t key_len) {
   for (size_t i = 0U; i < count; i++) {
-    if (key_is(entries[i].key, entries[i].key_len, key)) {
+    if (femu_rtdb_bytes_is(entries[i].key, entries[i].key_len, key, key_len)) {
       return &entries[i];
     }
   }
   return NULL;
 }
+#define find_entry_lit(entries, count, key) find_entry((entries), (count), FEMU_RTDB_LIT(key))
 
 /* `Members::Last`: the last value of each key, in byte order of the keys; the count kept. Notes the bodies the
  * official reading can differ on. */
@@ -857,9 +739,10 @@ static size_t last_members(parser_t *p, entry_t *entries, size_t count) {
       entries[kept++] = entries[i];
     }
   }
-  const entry_t *value = find_entry(entries, kept, FEMU_RTDB_VALUE_KEY);
-  size_t leaf_members = (value != NULL ? 1U : 0U) + (find_entry(entries, kept, FEMU_RTDB_SERVER_VALUE_KEY) != NULL ? 1U : 0U);
-  size_t others = kept - (find_entry(entries, kept, FEMU_RTDB_PRIORITY_KEY) != NULL ? 1U : 0U);
+  const entry_t *value = find_entry_lit(entries, kept, FEMU_RTDB_VALUE_KEY);
+  size_t leaf_members =
+      (value != NULL ? 1U : 0U) + (find_entry_lit(entries, kept, FEMU_RTDB_SERVER_VALUE_KEY) != NULL ? 1U : 0U);
+  size_t others = kept - (find_entry_lit(entries, kept, FEMU_RTDB_PRIORITY_KEY) != NULL ? 1U : 0U);
   if (leaf_members > 0U && others > 1U) {
     p->irregular = true;
     p->mixed = true;
@@ -1283,18 +1166,20 @@ void femu_rtdb_text_free(femu_rtdb_text_t *text) {
   memset(text, 0, sizeof(*text));
 }
 
+_Static_assert(SIZE_MAX == UINT64_MAX, "the text capacity kernel counts in uint64_t");
+
 bool femu_rtdb_text_append(femu_rtdb_text_t *text, const uint8_t *bytes, size_t len) {
   if (text->cap - text->len < len) {
-    size_t cap = text->cap < 128U ? 128U : text->cap;
-    while (cap - text->len < len) {
-      cap *= 2U;
+    uint64_t cap = femu_rtdb_text_grown_cap(text->cap, text->len, len);
+    if (cap == 0U) {
+      return false;
     }
-    uint8_t *grown = (uint8_t *)realloc(text->bytes, cap);
+    uint8_t *grown = (uint8_t *)realloc(text->bytes, (size_t)cap);
     if (grown == NULL) {
       return false;
     }
     text->bytes = grown;
-    text->cap = cap;
+    text->cap = (size_t)cap;
   }
   if (len > 0U) {
     memcpy(text->bytes + text->len, bytes, len);
@@ -1319,7 +1204,7 @@ static void put(renderer_t *r, const char *bytes, size_t len) {
   }
 }
 
-static void puts_text(renderer_t *r, const char *text) { put(r, text, strlen(text)); }
+#define puts_text(r, text) put((r), "" text "", sizeof("" text "") - 1U)
 
 static void put_indent(renderer_t *r, size_t levels) {
   for (size_t i = 0U; i < levels; i++) {
@@ -1378,7 +1263,7 @@ static void put_number(renderer_t *r, femu_rtdb_number_t number) {
 }
 
 static void object_open(renderer_t *r, size_t count) {
-  puts_text(r, r->style == FEMU_RTDB_JSON_PRETTY && count == 0U ? "{ }" : "{");
+  (r->style == FEMU_RTDB_JSON_PRETTY && count == 0U ? puts_text(r, "{ }") : puts_text(r, "{"));
 }
 
 /* What comes before the value of the member at `index`. */
@@ -1391,7 +1276,7 @@ static void member_open(renderer_t *r, size_t index, const uint8_t *key, size_t 
     put_indent(r, objects_above + 1U);
   }
   put_string(r, key, key_len);
-  puts_text(r, r->style == FEMU_RTDB_JSON_PRETTY ? " : " : ":");
+  (r->style == FEMU_RTDB_JSON_PRETTY ? puts_text(r, " : ") : puts_text(r, ":"));
 }
 
 static void object_close(renderer_t *r, size_t count, size_t objects_above) {
@@ -1410,17 +1295,17 @@ static void write_array(renderer_t *r, const femu_rtdb_json_t *json, size_t obje
   bool pretty = r->style == FEMU_RTDB_JSON_PRETTY;
   /* Jackson keeps arrays on one line and does not indent for them. */
   if (json->count == 0U) {
-    puts_text(r, pretty ? "[ ]" : "[]");
+    (pretty ? puts_text(r, "[ ]") : puts_text(r, "[]"));
     return;
   }
-  puts_text(r, pretty ? "[ " : "[");
+  (pretty ? puts_text(r, "[ ") : puts_text(r, "["));
   for (size_t i = 0U; i < json->count && !r->failed; i++) {
     if (i > 0U) {
-      puts_text(r, pretty ? ", " : ",");
+      (pretty ? puts_text(r, ", ") : puts_text(r, ","));
     }
     write_json(r, json->items[i], objects_above, depth + 1U);
   }
-  puts_text(r, pretty ? " ]" : "]");
+  (pretty ? puts_text(r, " ]") : puts_text(r, "]"));
 }
 
 /* The order members are written in: `.value` first, as the server writes a prioritized leaf, then the key order. */
@@ -1472,7 +1357,7 @@ static void write_json(renderer_t *r, const femu_rtdb_json_t *json, size_t objec
   }
   switch (json->kind) {
     case FEMU_RTDB_JSON_NULL: put(r, "null", 4U); break;
-    case FEMU_RTDB_JSON_BOOL: puts_text(r, json->boolean ? "true" : "false"); break;
+    case FEMU_RTDB_JSON_BOOL: (json->boolean ? puts_text(r, "true") : puts_text(r, "false")); break;
     case FEMU_RTDB_JSON_NUMBER: put_number(r, json->number); break;
     case FEMU_RTDB_JSON_STRING: put_string(r, json->text, json->text_len); break;
     case FEMU_RTDB_JSON_ARRAY: write_array(r, json, objects_above, depth); break;

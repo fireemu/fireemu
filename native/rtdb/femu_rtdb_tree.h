@@ -32,6 +32,11 @@
 #include "femu_rtdb_path.h"
 #include "pal.h"
 
+/* The length of an integer segment's key (its bytes 5 and 6), and a lead byte of a text segment as stored back to
+ * the key byte (femu_rtdb_tree.c). */
+#define FEMU_RTDB_TREE_INT_LEN(seg) ((seg)[5] * 256 + (seg)[6])
+#define FEMU_RTDB_TREE_LEAD_DECODED(b) (((b) < 238 || (b) > 244) ? (b) : ((b) <= 242 ? (b) + 2 : (b) - 5))
+
 /* The longest encoded path of a stored node: the root byte, the key bytes (at most the path limit) and at most eight
  * bytes of framing for each of at most 385 keys. */
 #define FEMU_RTDB_TREE_KEY_CAP 3856U
@@ -87,7 +92,23 @@ size_t femu_rtdb_tree_encode_key(const uint8_t *key, size_t len, uint8_t *out);
 
 /* The key of the segment at the start of `seg`, in `out` (at least `seg_len` bytes): `*key_len` and the length of
  * the segment, or 0 when `seg` does not start with a whole segment. */
-size_t femu_rtdb_tree_decode_key(const uint8_t *seg, size_t seg_len, uint8_t *out, size_t *key_len);
+size_t femu_rtdb_tree_decode_key(_array const uint8_t *seg, size_t seg_len, _array uint8_t *out, size_t *key_len)
+  _requires(seg._length == seg_len && out._length >= seg_len)
+  _ensures(out._length == _old(out._length))
+  _ensures(seg_len < 3 ==> return == 0)
+  _ensures((seg_len >= 3 && seg[0] != 1 && seg[0] != 2) ==> return == 0)
+  _ensures((seg_len >= 3 && seg[0] == 1) ==>
+           return == ((seg_len >= 9 && FEMU_RTDB_TREE_INT_LEN(seg) >= 1 && FEMU_RTDB_TREE_INT_LEN(seg) <= seg_len - 8 &&
+                       seg[7 + FEMU_RTDB_TREE_INT_LEN(seg)] == 0) ? 8 + FEMU_RTDB_TREE_INT_LEN(seg) : 0))
+  _ensures((seg_len >= 3 && seg[0] == 1 && return != 0) ==>
+           (*key_len == FEMU_RTDB_TREE_INT_LEN(seg) && _forall(size_t j, j < *key_len ==> out[j] == seg[7 + j])))
+  _ensures((seg_len >= 3 && seg[0] == 2) ==>
+           ((return == 0) == (seg[1] == 0 || _forall(size_t j, (1 <= j && j < seg_len) ==> seg[j] != 0))))
+  _ensures((seg_len >= 3 && seg[0] == 2 && return != 0) ==>
+           (return >= 3 && return <= seg_len && seg[return - 1] == 0 && *key_len == return - 2 &&
+            _forall(size_t j, j < *key_len ==> (seg[1 + j] != 0 && out[j] == FEMU_RTDB_TREE_LEAD_DECODED(seg[1 + j])))))
+  _ensures(return != 0 ==> _forall(size_t j, (j >= *key_len && j < out._length) ==> out[j] == _old(out[j])))
+  _ensures(_forall(size_t j, (j + 1 >= seg_len && j < out._length) ==> out[j] == _old(out[j])));
 
 /* --- Lifecycle --- */
 
@@ -99,7 +120,8 @@ void femu_rtdb_tree_destroy(femu_rtdb_tree_t *tree);
 static inline const femu_rtdb_limits_t *femu_rtdb_tree_limits(const femu_rtdb_tree_t *tree) { return &tree->limits; }
 
 /* Whether the tree holds nothing. */
-bool femu_rtdb_tree_is_empty(const femu_rtdb_tree_t *tree);
+bool femu_rtdb_tree_is_empty(const femu_rtdb_tree_t *tree)
+  _ensures(return == (tree->store.entry_count == 0));
 
 /* --- Reads --- */
 

@@ -188,3 +188,13 @@ void proof_rtdb_rules_eval_write(void) {
   assert(!allowed || (write_true && validates));
   assert(allowed || !(write_true && validates) || g_oom);
 }
+
+/* A number value holds the double as it was given, bit for bit, and nothing else. */
+double nondet_double(void);
+void proof_rtdb_eval_v_num(void) {
+  double n = nondet_double();
+  val_t v = v_num(n);
+  assert(v.kind == V_NUM);
+  assert(memcmp(&v.num, &n, sizeof(n)) == 0);
+  assert(!v.b && v.l == 0 && v.len == 0U && v.text == NULL);
+}

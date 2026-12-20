@@ -203,36 +203,13 @@ static void lp_tick(femu_server_t *srv, void *ctx, uint64_t now) {
   rtdb_drain_closed(server);
 }
 
-static bool lp_unsigned(femu_slice_t s, uint64_t *value) {
-  size_t i = s.len && s.ptr[0] == '+' ? 1U : 0U;
-  if (i == s.len) return false;
-  uint64_t n = 0;
-  for (; i < s.len; i++) {
-    unsigned digit = (unsigned)s.ptr[i] - '0';
-    if (digit > 9 || n > (UINT64_MAX - digit) / 10U) return false;
-    n = n * 10U + digit;
-  }
-  *value = n;
-  return true;
-}
-
-static int lp_base64(uint8_t c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+' || c == '-') return 62;
-  if (c == '/' || c == '_') return 63;
-  return -1;
-}
-
 /* Decode in place. Padding is optional, but a padded packet must end on a quartet boundary. */
 static bool lp_decode(lp_segment_t *message) {
-  size_t n = message->len, used = 0;
-  while (n && (message->bytes[n - 1] == '.' || message->bytes[n - 1] == '=')) n--;
-  if (message->len - n > 2 || (n != message->len && message->len % 4) || n % 4 == 1) return false;
+  size_t n, used = 0;
+  if (!femu_rtdb_lp_padding(message->bytes, message->len, &n)) return false;
   unsigned bits = 0, buffer = 0;
   for (size_t i = 0; i < n; i++) {
-    int digit = lp_base64(message->bytes[i]);
+    int digit = femu_rtdb_lp_base64(message->bytes[i]);
     if (digit < 0) return false;
     buffer = (buffer << 6) | (unsigned)digit;
     bits += 6;
@@ -277,9 +254,9 @@ static bool lp_collect(lp_session_t *lp, const femu_rtdb_params_t *params, lp_se
     femu_slice_t value;
     uint64_t number, total;
     snprintf(key, sizeof(key), "seg%zu", i);
-    if (!femu_rtdb_param(params, key, &value) || !lp_unsigned(value, &number)) break;
+    if (!femu_rtdb_param(params, key, &value) || !femu_rtdb_lp_unsigned(value.ptr, value.len, &number)) break;
     snprintf(key, sizeof(key), "ts%zu", i);
-    if (!femu_rtdb_param(params, key, &value) || !lp_unsigned(value, &total)) break;
+    if (!femu_rtdb_param(params, key, &value) || !femu_rtdb_lp_unsigned(value.ptr, value.len, &total)) break;
     snprintf(key, sizeof(key), "d%zu", i);
     if (!femu_rtdb_param(params, key, &value)) break;
     if (!lp_insert(lp, number, total, value)) return false;
@@ -337,7 +314,7 @@ static bool lp_frame(lp_text_t *body, femu_slice_t id, femu_slice_t password) {
     if (id.len && id.ptr[0] == '+') return true;
   }
   uint64_t n;
-  if (!lp_unsigned(id, &n) || n > (negative ? 2147483648ULL : 2147483647ULL)) return true;
+  if (!femu_rtdb_lp_unsigned(id.ptr, id.len, &n) || n > (negative ? 2147483648ULL : 2147483647ULL)) return true;
   for (size_t i = 0; i < password.len; i++) {
     if (!password.ptr[i] || !strchr(lp_alphabet, password.ptr[i])) return true;
   }
@@ -380,7 +357,8 @@ static bool lp_start(rtdb_server_t *server, femu_conn_ref_t conn, const femu_rtd
   lp_text_t *body = &response->body;
   char text[320];
   uint64_t n = 0;
-  if (femu_rtdb_param(params, "cb", &cb) && (!cb.len || (cb.ptr[0] != '+' && lp_unsigned(cb, &n) && n <= INT32_MAX))) {
+  if (femu_rtdb_param(params, "cb", &cb) &&
+      (!cb.len || (cb.ptr[0] != '+' && femu_rtdb_lp_unsigned(cb.ptr, cb.len, &n) && n <= INT32_MAX))) {
     unsigned c = (unsigned)n;
     snprintf(text, sizeof(text), "\nfunction pLPCommand(c, a1, a2, a3, a4) {\nparent.window[\"pLPCommand%u\"] && "
              "parent.window[\"pLPCommand%u\"](c, a1, a2, a3, a4);\n}\nfunction pRTLPCB(pN, data) {\n"
@@ -459,9 +437,12 @@ static bool lp_answer(rtdb_server_t *server, femu_conn_ref_t conn, const femu_rt
   }
   uint64_t client;
   lp_session_t *lp = NULL;
-  if (lp_unsigned(id, &client)) {
+  if (femu_rtdb_lp_unsigned(id.ptr, id.len, &client)) {
     for (lp = server->polls; lp; lp = lp->next) {
-      if (!lp->closed && lp->id == client && path_is(password, lp->password)) break;
+      if (!lp->closed && lp->id == client &&
+          femu_rtdb_bytes_is(password.ptr, password.len, (const uint8_t *)lp->password, strlen(lp->password))) {
+        break;
+      }
     }
   }
   if (femu_rtdb_param(params, "disconn", NULL)) {

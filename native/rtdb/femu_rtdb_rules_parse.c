@@ -8,6 +8,12 @@
  * The parser recurses once per level of nesting, which `depth` bounds at FEMU_RTDB_RULES_MAX_EXPRESSION_DEPTH; the
  * tree lives in one array of nodes, so freeing it never recurses. */
 
+/* First, before any header that defines another `_include_pulse` spec module: PAL opens every spec module defined
+ * earlier in a translation unit inside the later ones, and this module must read the same here as in its own header's
+ * kernel. */
+#include "femu_rtdb_bytes.h"
+#include "femu_rtdb_rules_lex_scan.h"
+
 #include "femu_rtdb_rules.h"
 
 #include <math.h>
@@ -22,36 +28,24 @@
 
 /* --- Character classes --- */
 
-static bool unit_in_ranges(const femu_rtdb_rules_unit_range_t *ranges, size_t count, uint32_t cp) {
-  if (cp > 0xFFFFU) return false;
-  size_t lo = 0U, hi = count;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
-    if (ranges[mid].hi < cp) {
-      lo = mid + 1U;
-    } else if (ranges[mid].lo > cp) {
-      hi = mid;
-    } else {
-      return true;
-    }
-  }
-  return false;
-}
-
 bool femu_rtdb_rules_java_identifier_start(uint32_t cp) {
-  return unit_in_ranges(kFemuRtdbRulesJavaIdentifierStart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_START_COUNT, cp);
+  _ghost_stmt(RtdbJavaIdentifierStartRanges.apart ());
+  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaIdentifierStart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_START_COUNT, cp);
 }
 
 bool femu_rtdb_rules_java_identifier_part(uint32_t cp) {
-  return unit_in_ranges(kFemuRtdbRulesJavaIdentifierPart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, cp);
+  _ghost_stmt(RtdbJavaIdentifierPartRanges.apart ());
+  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaIdentifierPart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, cp);
 }
 
 bool femu_rtdb_rules_java_space_separator(uint32_t cp) {
-  return unit_in_ranges(kFemuRtdbRulesJavaSpaceSeparator, FEMU_RTDB_RULES_JAVA_SPACE_SEPARATOR_COUNT, cp);
+  _ghost_stmt(RtdbJavaSpaceSeparatorRanges.apart ());
+  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaSpaceSeparator, FEMU_RTDB_RULES_JAVA_SPACE_SEPARATOR_COUNT, cp);
 }
 
 bool femu_rtdb_rules_java_format(uint32_t cp) {
-  return unit_in_ranges(kFemuRtdbRulesJavaFormat, FEMU_RTDB_RULES_JAVA_FORMAT_COUNT, cp);
+  _ghost_stmt(RtdbJavaFormatRanges.apart ());
+  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaFormat, FEMU_RTDB_RULES_JAVA_FORMAT_COUNT, cp);
 }
 
 /* Whether `c` ends a line (and so a string literal or a `//` comment). */
@@ -59,17 +53,6 @@ static bool is_line_terminator(uint32_t c)
   _ensures(return == (c == 10 || c == 13 || c == 8232 || c == 8233))
 {
   return c == '\n' || c == '\r' || c == 0x2028U || c == 0x2029U;
-}
-
-/* The format characters the reader drops from names and regular-expression literals and skips between tokens:
- * Java's FORMAT characters above U+007F, U+FEFF aside (white space there). A string literal keeps them. */
-static bool is_format(uint32_t c) { return c > 0x7FU && c != 0xFEFFU && femu_rtdb_rules_java_format(c); }
-
-/* Whether `c` separates tokens: tab, vertical tab, form feed, space, U+00A0, U+FEFF, Java's space separators, the
- * line terminators and the format characters. U+0085 is none of these there (it is part of a name). */
-static bool is_space(uint32_t c) {
-  return c == '\t' || c == 0x0BU || c == 0x0CU || c == ' ' || c == 0xA0U || c == 0xFEFFU ||
-         femu_rtdb_rules_java_space_separator(c) || is_line_terminator(c) || is_format(c);
 }
 
 static bool is_ascii_digit(uint32_t c)
@@ -136,7 +119,7 @@ typedef struct {
 } token_t;
 
 typedef struct {
-  const uint32_t *chars;
+  _array const uint32_t *chars;
   size_t n;
   size_t at;
   /* Whether a line ended in the space before the token read last. */
@@ -193,7 +176,9 @@ static char *format_message(const char *format, ...) {
   return text;
 }
 
-static void fail_oom(parser_t *p) {
+static void fail_oom(parser_t *p)
+  _ensures(p->failed && p->oom)
+{
   p->failed = true;
   p->oom = true;
 }
@@ -338,68 +323,71 @@ static bool scratch_push(parser_t *p, size_t *len, uint32_t c) {
 
 /* --- Lexer --- */
 
-static bool has_char(const parser_t *p, size_t at) { return at < p->n; }
-
-/* The first index from `i` on that holds no format character. */
-static size_t past_format(const parser_t *p, size_t i) {
-  while (i < p->n && is_format(p->chars[i])) i++;
-  return i;
+static bool has_char(const parser_t *p, size_t at)
+  _ensures(return == (at < p->n))
+{
+  return at < p->n;
 }
 
-static void skip_format(parser_t *p) { p->at = past_format(p, p->at); }
+/* The first index from `i` on that holds no format character. */
+/* The text the reader reads, as the F* specifications of femu_rtdb_rules_lex_scan.h see it. */
+#define PARSER_TEXT(p) (reveal own_##p).own_chars
+
+static size_t past_format(const parser_t *p, size_t i)
+  _requires(p->chars._length == p->n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(i))))
+  _ensures(i <= return && (i <= p->n ==> return <= p->n))
+{
+  return femu_rtdb_lex_past_format(p->chars, p->n, i);
+}
+
+static void skip_format(parser_t *p)
+  _requires(p->chars._length == p->n)
+  _ensures(p->n == _old(p->n) && p->chars._length == p->n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(p->at) = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(_old(p->at)))))
+{
+  p->at = past_format(p, p->at);
+}
 
 /* Skips white space and comments, which JavaScript reads anywhere: `//` to the end of the line and block comments.
  * The reader skips format characters while it reads the comment marks too. */
 static bool skip_space(parser_t *p) {
-  for (;;) {
-    if (!has_char(p, p->at)) return true;
-    uint32_t c = p->chars[p->at];
-    if (is_space(c)) {
-      if (is_line_terminator(c)) p->newline = true;
-      p->at++;
-      continue;
-    }
-    size_t second = past_format(p, p->at + 1U);
-    if (c != '/' || !has_char(p, second)) return true;
-    if (p->chars[second] == '/') {
-      p->at = second;
-      while (has_char(p, p->at) && !is_line_terminator(p->chars[p->at])) p->at++;
-    } else if (p->chars[second] == '*') {
-      size_t i = second + 1U;
-      for (;;) {
-        if (!has_char(p, i)) {
-          fail_at(p, p->n, "unterminated comment");
-          return false;
-        }
-        if (p->chars[i] == '*') {
-          size_t after = past_format(p, i + 1U);
-          if (has_char(p, after) && p->chars[after] == '/') {
-            p->at = after + 1U;
-            break;
-          }
-        }
-        i++;
-      }
-    } else {
-      return true;
-    }
+  bool newline;
+  bool closed;
+  size_t end = femu_rtdb_lex_space_end(p->chars, p->n, p->at, &newline, &closed);
+  if (!closed) {
+    fail_at(p, p->n, "unterminated comment");
+    return false;
   }
+  if (newline) p->newline = true;
+  p->at = end;
+  return true;
 }
 
 /* Whether the character `ahead` places on, format characters skipped, is a digit. */
-static bool peek_digit(const parser_t *p, size_t ahead) {
-  size_t at = past_format(p, p->at + ahead);
-  return has_char(p, at) && is_ascii_digit(p->chars[at]);
+static bool peek_digit(const parser_t *p, size_t ahead)
+  _requires(p->chars._length == p->n && p->at <= p->n && ahead <= 2 && (_specint)p->n + 2 <= 18446744073709551615)
+  _ensures(return == (_Bool)_inline_pulse(let a = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(p->at + ahead)) in
+                                          a < SizeT.v $(p->n) && 48 <= RtdbRulesLex.ch PARSER_TEXT(p) a && RtdbRulesLex.ch PARSER_TEXT(p) a <= 57))
+{
+  return femu_rtdb_lex_digit_ahead(p->chars, p->n, p->at + ahead);
 }
 
 /* Where the official emulator's parser stands after a token that ends at `end` and needed a character of lookahead
  * to end: one past it, unless that is the end of the text. */
-static size_t after_lookahead(const parser_t *p, size_t end) {
-  size_t next = past_format(p, end);
-  return next < p->n ? next + 1U : next;
+static size_t after_lookahead(const parser_t *p, size_t end)
+  _requires(p->chars._length == p->n && end <= p->n)
+  _ensures((_Bool)_inline_pulse(let a = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(end)) in
+                                SizeT.v $(return) = (if a < SizeT.v $(p->n) then a + 1 else a)))
+  _ensures(end <= return && return <= p->n)
+{
+  return femu_rtdb_lex_after_lookahead(p->chars, p->n, end);
 }
 
-static bool is_radix_digit(uint32_t c, uint32_t radix) {
+static bool is_radix_digit(uint32_t c, uint32_t radix)
+  _ensures(radix == 16 ==> return == ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)))
+  _ensures(radix != 16 ==> return == (c >= 48 && c <= 57))
+{
   if (radix == 16U) return femu_rtdb_rules_hex_value(c) < 16U;
   return is_ascii_digit(c);
 }
@@ -422,12 +410,18 @@ static size_t lex_digits(parser_t *p, uint32_t radix) {
 }
 
 /* Takes the next character, read past format characters, when it is `a` or `b`; 0 otherwise. */
-static uint32_t lex_next_is(parser_t *p, uint32_t a, uint32_t b) {
-  size_t saved = p->at;
-  skip_format(p);
-  if (has_char(p, p->at) && (p->chars[p->at] == a || p->chars[p->at] == b)) return p->chars[p->at++];
-  p->at = saved;
-  return 0U;
+static uint32_t lex_next_is(parser_t *p, uint32_t a, uint32_t b)
+  _requires(p->chars._length == p->n && p->at <= p->n)
+  _ensures(p->n == _old(p->n) && p->chars._length == p->n)
+  _ensures((_Bool)_inline_pulse(let q = RtdbRulesLex.past_format PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(_old(p->at))) in
+                                let c = RtdbRulesLex.ch PARSER_TEXT(p) q in
+                                if q < SizeT.v $(p->n) && (c = FStar.UInt32.v $(a) || c = FStar.UInt32.v $(b))
+                                then FStar.UInt32.v $(return) = c && SizeT.v $(p->at) = q + 1
+                                else FStar.UInt32.v $(return) = 0 && SizeT.v $(p->at) = SizeT.v $(_old(p->at))))
+{
+  uint32_t taken;
+  p->at = femu_rtdb_lex_next_is(p->chars, p->n, p->at, a, b, &taken);
+  return taken;
 }
 
 /* The value of `len` digits in `radix`, accumulated in a double as the JavaScript reader does. */
@@ -686,13 +680,34 @@ static bool regex_anchor_misplaced(_array const uint32_t *pattern, size_t len)
   return false;
 }
 
+/* What regex_check_anchors finds. */
+#define REGEX_ANCHORS_OK 0U
+#define REGEX_ANCHORS_DANGLING 1U  /* the pattern (its final `$` dropped) ends in an odd run of `\` */
+#define REGEX_ANCHORS_MISPLACED 2U /* a `^` past the start or a `$` stands outside a class */
+
+/* The pattern's length without its final `$`. */
+#define REGEX_ANCHOR_BODY(pattern, len) ((len > 0 && pattern[len - 1] == 36) ? len - 1 : len)
+/* `t` is the length of the run of `\` that ends the first `b` characters of `pattern`. */
+#define REGEX_BACKSLASH_RUN(pattern, b, t)                                                                         \
+  (t <= b && _forall(size_t j, j < t ==> pattern[b - 1 - j] == 92) && (t < b ==> pattern[b - 1 - t] != 92))
+
 /* The anchors of a pattern, as the official emulator checks them: a final `$` is the end anchor (escaped or not, so
- * `/a\$/` leaves a dangling escape), and otherwise `^` may stand only first and `$` nowhere, outside a class. */
-static char *regex_check_anchors(const uint32_t *pattern, size_t len) {
-  if (len > 0U && pattern[len - 1U] == '$') len--;
-  if (regex_trailing_backslashes(pattern, len) % 2U == 1U) return format_message(REGEX_ILLEGAL "unexpected end-of-string");
-  if (regex_anchor_misplaced(pattern, len)) return format_message(REGEX_ANCHOR);
-  return NULL;
+ * `/a\$/` leaves a dangling escape), and otherwise `^` may stand only first and `$` nowhere, outside a class. One of
+ * REGEX_ANCHORS_OK, REGEX_ANCHORS_DANGLING (checked first) and REGEX_ANCHORS_MISPLACED. */
+static uint32_t regex_check_anchors(_array const uint32_t *pattern, size_t len)
+  _requires(len <= pattern._length)
+  _ensures(return == 0 || return == 1 || return == 2)
+  _ensures(_forall(size_t t, REGEX_BACKSLASH_RUN(pattern, REGEX_ANCHOR_BODY(pattern, len), t) ==>
+                             ((return == 1) == (t % 2 == 1))))
+  _ensures((return != 1 && len > 0 && pattern[len - 1] == 36) ==>
+           ((return == 2) == (_Bool)_inline_pulse(RtdbRulesAnchors.misplaced (reveal val_pattern) (if SizeT.v $(len) > 0 then SizeT.v $(len) - 1 else 0) 0 0 = 1)))
+  _ensures((return != 1 && !(len > 0 && pattern[len - 1] == 36)) ==>
+           ((return == 2) == (_Bool)_inline_pulse(RtdbRulesAnchors.misplaced (reveal val_pattern) (SizeT.v $(len)) 0 0 = 1)))
+{
+  size_t body = len > 0U && pattern[len - 1U] == '$' ? len - 1U : len;
+  if (regex_trailing_backslashes(pattern, body) % 2U == 1U) return REGEX_ANCHORS_DANGLING;
+  if (regex_anchor_misplaced(pattern, body)) return REGEX_ANCHORS_MISPLACED;
+  return REGEX_ANCHORS_OK;
 }
 
 typedef struct {
@@ -1098,7 +1113,7 @@ static bool lex_regex(parser_t *p, size_t start, token_t *out) {
       return false;
     }
     uint32_t c = p->chars[p->at++];
-    if (is_format(c)) continue; /* Dropped from the pattern, as there. */
+    if (femu_rtdb_lex_is_format(c)) continue; /* Dropped from the pattern, as there. */
     if (is_line_terminator(c)) {
       fail_at(p, p->at, "unterminated regular expression literal");
       return false;
@@ -1152,7 +1167,12 @@ static bool lex_regex(parser_t *p, size_t start, token_t *out) {
     refusal = format_message("regular expressions do not support flags other than i");
     oom = refusal == NULL;
   } else {
-    refusal = regex_check_anchors(p->scratch, len);
+    uint32_t anchors = regex_check_anchors(p->scratch, len);
+    if (anchors == REGEX_ANCHORS_DANGLING) {
+      refusal = format_message(REGEX_ILLEGAL "unexpected end-of-string");
+    } else if (anchors == REGEX_ANCHORS_MISPLACED) {
+      refusal = format_message(REGEX_ANCHOR);
+    }
     if (refusal == NULL) refusal = regex_check_shape(p->scratch, len, &oom);
     if (refusal == NULL && !oom) {
       const char *refused = femu_rtdb_rules_regex_admit(p->scratch, len, ignore_case, &oom);
@@ -1213,7 +1233,7 @@ static bool lex_name(parser_t *p, size_t start, bool escaped, token_t *out) {
     }
     if (!has_char(p, p->at)) break;
     uint32_t c = p->chars[p->at];
-    if (is_format(c)) {
+    if (femu_rtdb_lex_is_format(c)) {
       p->at++; /* Dropped from the name (`tr<U+200B>ue` is `true`). */
     } else if (c == '\\') {
       p->at++;
@@ -1316,10 +1336,9 @@ static bool tok_is(const token_t *token, const char *punct) {
   return token->kind == TOK_PUNCT && strcmp(kPunct[token->punct], punct) == 0;
 }
 
-static bool tok_name_is(const parser_t *p, const token_t *token, const char *name) {
-  size_t len = strlen(name);
-  return token->kind == TOK_NAME && token->text_len == len && memcmp(p->pool + token->text_off, name, len) == 0;
-}
+#define tok_name_is(p, token, name) \
+  ((token)->kind == TOK_NAME &&       \
+   femu_rtdb_bytes_is((p)->pool + (token)->text_off, (token)->text_len, FEMU_RTDB_LIT(name)))
 
 static const token_t *peek(parser_t *p) {
   if (p->failed) return NULL;
@@ -1377,13 +1396,9 @@ static size_t rhino_end_of(const parser_t *p, const token_t *token, size_t end) 
     case TOK_NAME:
       return after_lookahead(p, end);
     case TOK_STR:
-    case TOK_STR_UNITS: {
+    case TOK_STR_UNITS:
       /* The closing quote ends it. */
-      uint32_t quote = p->chars[at];
-      size_t e = at + 1U;
-      while (e < p->n && p->chars[e] != quote) e += p->chars[e] == '\\' ? 2U : 1U;
-      return e + 1U < p->n ? e + 1U : p->n;
-    }
+      return femu_rtdb_lex_quoted_end(p->chars, p->n, at);
     case TOK_NUMBER:
     case TOK_REGEX: {
       /* A number runs over its digits, point and exponent. */

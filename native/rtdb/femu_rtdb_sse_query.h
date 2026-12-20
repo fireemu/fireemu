@@ -17,7 +17,9 @@ static inline size_t femu_rtdb_sse_bound_text_len(const femu_rtdb_bound_t *bound
   return bound->value->kind == FEMU_RTDB_JSON_STRING ? bound->value->text_len : 0U;
 }
 
-static inline size_t femu_rtdb_sse_bound_key_len(const femu_rtdb_bound_t *bound) {
+static inline size_t femu_rtdb_sse_bound_key_len(const femu_rtdb_bound_t *bound)
+  _ensures(return == (bound->key_kind == FEMU_RTDB_BOUND_KEY_NAME ? bound->key_len : 0))
+{
   return bound->key_kind == FEMU_RTDB_BOUND_KEY_NAME ? bound->key_len : 0U;
 }
 
