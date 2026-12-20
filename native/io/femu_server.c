@@ -771,7 +771,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
     }
     if (c->product != NULL) {
       femu_product_port_on_output_drained(srv, c);
-      if (!c->active) return;
+      if (!c->active || c->product == NULL) return;
       if (large) {
         uint64_t generation = c->gen;
         femu_product_port_resume_input(srv, c);
