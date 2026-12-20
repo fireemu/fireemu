@@ -913,6 +913,12 @@ verify_kernel "femu_cli_suite_budgets" "tools/femu_cli_suite_policy.h" suite_ttl
 verify_kernel "femu_cli_suite_products" "tools/femu_cli_suite_policy.h" suite_manifest_shape suite_field_path_fits suite_fields_supported suite_named_count suite_first_run suite_bucket_mode suite_file_action suite_reply suite_selected_product
 verify_kernel "femu_cli_rtdb_ops" "tools/femu_cli_rtdb_policy.h" rtdb_line_end rtdb_oracle_operation rtdb_kind_letter rtdb_number_radix rtdb_increment_form
 verify_kernel "femu_cli_rtdb_rules" "tools/femu_cli_rtdb_policy.h" rtdb_hex_capacity rtdb_case_option rtdb_rules_result rtdb_rules_prefix_len
+# Storage glob cursors and object version admission.
+verify_kernel "femu_storage_glob_decode" "native/services/femu_storage_glob_rules.h" sg_next_char sg_first_class sg_class_start sg_class_close sg_after_stars
+verify_kernel "femu_storage_glob_compile" "native/services/femu_storage_glob_rules.h" sg_plain_kind sg_workspace_fits sg_program_fits sg_directory sg_emit
+verify_kernel "femu_storage_glob_match" "native/services/femu_storage_glob_rules.h" sg_clear sg_visit sg_steps
+verify_kernel "femu_storage_version_flags" "native/services/femu_storage_version_rules.h" vs_tri vs_bucket_known vs_metageneration vs_key_capacity vs_label_action vs_grown vs_mask_index
+verify_kernel "femu_storage_version_masks" "native/services/femu_storage_version_rules.h" vs_name_end vs_group_length vs_child_action vs_projection vs_selection vs_hash_base
 # femu-registry-end
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
 for arg in "$@"; do
