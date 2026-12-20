@@ -769,7 +769,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   const char *since = header(r->arena, r->req, "if-modified-since");
   time_t date = 0;
   bool parsed = hosting_parse_date(since, &date);
-  const char *requested = strict(r) && status == 200 ? header(r->arena, r->req, "range") : "";
+  const char *requested = strict(r) && !r->head && status == 200 ? header(r->arena, r->req, "range") : "";
   bool gzip = hosting_gzip_candidate(strict(r), len) && accepts_gzip(r);
   /* Content digests require the entire representation. Stream the digest when the body is not buffered. */
   char *data = NULL;

@@ -1206,6 +1206,12 @@ bool femu_ps_sub_seek_to_snapshot(femu_ps_sub_state_t *state, const femu_ps_subs
   uint64_t acked_bytes = 0U;
   for (size_t i = 0U; i < state->count; i++) {
     if (state->entries[i].state != ST_ACKED) continue;
+    femu_slice_t id = state->entries[i].stored->message_id;
+    bool unacked = femu_ps_snap_capture_unacked(capture, id);
+    if (femu_ps_seek_replays(unacked, !unacked && femu_ps_snap_capture_retained(capture, id),
+                             state->entries[i].stored->publish_nanos, created_at_nanos)) {
+      continue;
+    }
     acked++;
     acked_bytes += state->entries[i].stored->bytes;
   }
@@ -1223,7 +1229,18 @@ bool femu_ps_sub_seek_to_snapshot(femu_ps_sub_state_t *state, const femu_ps_subs
     return false;
   }
   /* Nothing below can fail. */
-  if (reclaim) reclaim_acked_entries(state);
+  if (reclaim) {
+    for (size_t i = 0U; i < state->count; i++) {
+      if (state->entries[i].state != ST_ACKED) continue;
+      femu_slice_t id = state->entries[i].stored->message_id;
+      bool unacked = femu_ps_snap_capture_unacked(capture, id);
+      if (femu_ps_seek_replays(unacked, !unacked && femu_ps_snap_capture_retained(capture, id),
+                               state->entries[i].stored->publish_nanos, created_at_nanos)) {
+        state->entries[i].state = ST_AVAILABLE;
+      }
+    }
+    reclaim_acked_entries(state);
+  }
   size_t at = state->count;
   for (size_t i = 0U; i < state->count; i++) {
     const femu_ps_stored_t *stored = state->entries[i].stored;

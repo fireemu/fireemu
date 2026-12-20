@@ -24,6 +24,7 @@ struct femu_product_conn {
   bool replied;        /* the current request was answered */
   bool keep_alive;     /* the current request's `Connection` */
   bool http10;         /* the current request was HTTP/1.0: a streamed answer is close-delimited */
+  bool is_head;        /* the current request was HEAD: send headers with Content-Length but no body */
   bool expect_sent;    /* `100 Continue` was sent for the request being read */
   uint64_t idle_since_ms;     /* HTTP/1: when the connection last had no request in progress */
   uint64_t request_since_ms;  /* HTTP/1: when the request being read began arriving (0 = none) */
@@ -176,7 +177,10 @@ static bool queue_reply(femu_server_t *srv, femu_conn_ref_t conn, uint16_t statu
   femu_slice_t wire;
   bool ok = femu_http1_format_response_head(&tmp, status, reason, content_type, header_count > 0U ? headers : NULL,
                                        header_count, body.len, keep_alive && pc->keep_alive, &wire);
-  if (ok) ok = product_room(srv, c) && femu_server_queue_response(srv, c, wire, body);
+  if (ok) {
+    femu_slice_t wire_body = pc->is_head ? femu_slice_from_bytes(NULL, 0U) : body;
+    ok = product_room(srv, c) && femu_server_queue_response(srv, c, wire, wire_body);
+  }
   femu_arena_destroy(&tmp);
   if (!ok) {
     if (c->active) femu_server_close_conn(srv, c);
@@ -624,11 +628,13 @@ static void refuse(femu_server_t *srv, femu_conn_t *c, uint16_t status, const ch
     return;
   }
   femu_slice_t wire;
+  femu_slice_t body_slice = femu_slice_from_cstr(body);
   femu_http_header_t cache = {femu_slice_from_cstr("cache-control"), femu_slice_from_cstr("no-store")};
   bool hub = port_ops(srv, c) == &femu_hub_ops;
-  bool written = femu_http1_format_response(&tmp, status, reason, ct, hub ? &cache : NULL, hub ? 1U : 0U,
-                                            femu_slice_from_cstr(body), keep_alive, &wire) &&
-                 product_write(srv, c, wire.ptr, wire.len);
+  bool head = c->product != NULL && c->product->is_head;
+  bool written = femu_http1_format_response_head(&tmp, status, reason, ct, hub ? &cache : NULL, hub ? 1U : 0U,
+                                                 body_slice.len, keep_alive, &wire) &&
+                 c->active && femu_server_queue_response(srv, c, wire, head ? femu_slice_from_bytes(NULL, 0U) : body_slice);
   uint8_t outcome = femu_pp_refusal_outcome(written, keep_alive, c->active);
   if (outcome == 1U) c->close_after_write = true;
   else if (outcome == 2U) femu_server_close_conn(srv, c);
@@ -654,6 +660,8 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
     femu_http1_req_t req;
     bool database = ops == &femu_rtdb_product_ops;
     femu_wire_err_t we = femu_server_parse_http1(srv, c, database ? SIZE_MAX : ops_max_body(srv, ops), true, &req);
+    pc->is_head = (we == FEMU_WIRE_OK || we == FEMU_WIRE_NEED_MORE) && req.method.len == 4U &&
+                  memcmp(req.method.ptr, "HEAD", 4U) == 0;
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
      * long polling included. */
     bool hub = ops == &femu_hub_ops;

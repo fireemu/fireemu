@@ -940,8 +940,7 @@ static void finish_config(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a)
                                 &pa, &page)) {
         reply_error(srv, f->conn, f->keep_alive, 500U, "INTERNAL : out of memory");
       } else {
-        reply_static(srv, f->conn, f->keep_alive, "text/html; charset=utf-8", "no-cache", f->nonce,
-                     f->head ? femu_slice_from_bytes(NULL, 0U) : page);
+        reply_static(srv, f->conn, f->keep_alive, "text/html; charset=utf-8", "no-cache", f->nonce, page);
       }
       femu_arena_destroy(&pa);
     }
@@ -2568,7 +2567,7 @@ static femu_product_verdict_t ui_on_request(femu_server_t *srv, void *vctx, femu
     const femu_ui_bundle_file_t *file = &femu_ui_bundle_files[index];
     femu_slice_t name = femu_slice_from_cstr(file->path);
     reply_static(srv, conn, req->keep_alive, femu_ui_content_type(name), femu_ui_cache_control(kind, name), nonce,
-                 method_is(req, "HEAD") ? femu_slice_from_bytes(NULL, 0U) : femu_slice_from_bytes(file->bytes, file->len));
+                 femu_slice_from_bytes(file->bytes, file->len));
     return FEMU_PRODUCT_REPLIED;
   }
   return answered_error(srv, conn, req, 404U, "NOT_FOUND");
