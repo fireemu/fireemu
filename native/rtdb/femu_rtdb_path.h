@@ -99,14 +99,36 @@ femu_rtdb_err_t femu_rtdb_path_child(const femu_rtdb_path_t *path, const uint8_t
 femu_rtdb_err_t femu_rtdb_path_join(const femu_rtdb_path_t *path, const femu_rtdb_path_t *relative,
                                     femu_rtdb_path_t *out);
 
-/* Whether `ancestor` equals `path` or is one of its ancestors (`Path::contains`). */
-bool femu_rtdb_path_contains(const femu_rtdb_path_t *ancestor, const femu_rtdb_path_t *path);
+/* Whether `ancestor` equals `path` or is one of its ancestors (`Path::contains`): its text is a prefix of the other
+ * that ends at a key boundary (the root, the whole text, or a `/`). */
+bool femu_rtdb_path_contains(const femu_rtdb_path_t *ancestor, const femu_rtdb_path_t *path)
+  _requires(ancestor->len <= 1537 && path->len <= 1537)
+  _ensures(return == (ancestor->len <= path->len &&
+                      _forall(size_t j, j < ancestor->len ==> ancestor->text[j] == path->text[j]) &&
+                      (ancestor->len == 0 || ancestor->len == path->len || path->text[ancestor->len] == 47)));
 
-/* Whether the last key is `.priority`. */
-bool femu_rtdb_path_is_priority(const femu_rtdb_path_t *path);
+/* The bytes of `.priority` and `.info` at `at` of a path text, for the contracts below. */
+#define FEMU_RTDB_PATH_PRIORITY_AT(t, at) \
+  (t[at] == 46 && t[at + 1] == 112 && t[at + 2] == 114 && t[at + 3] == 105 && t[at + 4] == 111 && \
+   t[at + 5] == 114 && t[at + 6] == 105 && t[at + 7] == 116 && t[at + 8] == 121)
+#define FEMU_RTDB_PATH_INFO_AT(t, at) \
+  (t[at] == 46 && t[at + 1] == 105 && t[at + 2] == 110 && t[at + 3] == 102 && t[at + 4] == 111)
 
-/* Whether the first key is `.info`. */
-bool femu_rtdb_path_is_info(const femu_rtdb_path_t *path);
+/* Whether the last key is `.priority`: a path of at least one key whose text ends in `.priority` after the start or
+ * after a `/`. */
+bool femu_rtdb_path_is_priority(const femu_rtdb_path_t *path)
+  _requires(path->len <= 1537)
+  _ensures(return == (path->depth != 0 && path->len >= 9 &&
+                      (path->len == 9 || path->text[path->len - 10] == 47) &&
+                      FEMU_RTDB_PATH_PRIORITY_AT(path->text, path->len - 9)));
+
+/* Whether the first key is `.info`: after the leading slashes (none in a parsed path) the text holds `.info`,
+ * followed by the end or a `/`. */
+bool femu_rtdb_path_is_info(const femu_rtdb_path_t *path)
+  _requires(path->len <= 1537)
+  _ensures(return == _exists(size_t s, s + 5 <= path->len && _forall(size_t j, j < s ==> path->text[j] == 47) &&
+                                       FEMU_RTDB_PATH_INFO_AT(path->text, s) &&
+                                       (s + 5 == path->len || path->text[s + 5] == 47)));
 
 /* Whether two paths name the same location. */
 bool femu_rtdb_path_equal(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b);
@@ -129,7 +151,12 @@ int femu_rtdb_path_cmp(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b)
 
 /* The display form, `/` for the root and `/a/b` otherwise, NUL-terminated; the length (without the NUL), or 0 when
  * `cap` is too small. */
-size_t femu_rtdb_path_format(const femu_rtdb_path_t *path, char *buf, size_t cap);
+size_t femu_rtdb_path_format(const femu_rtdb_path_t *path, _array char *buf, size_t cap)
+  _requires(path->len <= 1537 && buf._length == cap)
+  _ensures(cap < path->len + 2 ==> return == 0)
+  _ensures(cap >= path->len + 2 ==> (return == path->len + 1 && buf[0] == 47 && buf[path->len + 1] == 0))
+  _ensures(cap >= path->len + 2 ==> _forall(size_t k, k < path->len ==> buf[k + 1] == (char)path->text[k]))
+  _ensures(_forall(size_t k, (k < cap && (cap < path->len + 2 || k > path->len + 1)) ==> buf[k] == _old(buf[k])));
 
 /* `check_disjoint` (tree.rs:212): FEMU_RTDB_ERR_OVERLAPPING_UPDATE when a path equals another or is its ancestor.
  * `paths` is sorted in place by femu_rtdb_path_cmp. */

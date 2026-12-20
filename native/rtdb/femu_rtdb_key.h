@@ -106,8 +106,47 @@ femu_rtdb_err_t femu_rtdb_validate_key(_array const uint8_t *key, size_t len)
 /* `key_as_int`: whether `key` spells a 32-bit integer (`-?0*\d{1,10}` within the i32 range), in `*out`. */
 bool femu_rtdb_key_as_int(const uint8_t *key, size_t len, int32_t *out);
 
-/* UTF-16 code unit order of two UTF-8 strings: -1, 0 or 1. Bytes that are not UTF-8 compare by their bytes where
- * they differ. */
+/* The order femu_rtdb_utf16_cmp gives two strings whose first differing byte is `d`. `decoded s at`: the code point that
+ * starts at `s[at]`, or -1 when the bytes there are not UTF-8 (RFC 3629, section 4); `rank`: femu_rtdb_utf16_rank;
+ * `char_start s d`: where the character holding `s[d]` starts, back over at most three continuation bytes. */
+_include_pulse(RtdbUtf16Order,
+  let u8 (s: FStar.Seq.seq FStar.UInt8.t) (i: int) : int =
+    if i >= 0 && i < FStar.Seq.length s then FStar.UInt8.v (FStar.Seq.index s i) else 0 - 1
+  let cont (x: int) = x >= 128 && x <= 191
+  let is2 (a b: int) = a >= 194 && a <= 223 && cont b
+  let is3 (a b c: int) =
+    a >= 224 && a <= 239 && cont b && cont c && (a <> 224 || b >= 160) && (a <> 237 || b <= 159)
+  let is4 (a b c d: int) =
+    a >= 240 && a <= 244 && cont b && cont c && cont d && (a <> 240 || b >= 144) && (a <> 244 || b <= 143)
+  let decoded (s: FStar.Seq.seq FStar.UInt8.t) (at: int) : int =
+    let a = u8 s at in
+    let b = u8 s (at + 1) in
+    let c = u8 s (at + 2) in
+    let d = u8 s (at + 3) in
+    if a < 128 then a
+    else if is2 a b then (a % 32) * 64 + b % 64
+    else if is3 a b c then (a % 16) * 4096 + (b % 64) * 64 + c % 64
+    else if is4 a b c d then (a % 8) * 262144 + (b % 64) * 4096 + (c % 64) * 64 + d % 64
+    else 0 - 1
+  let rank (c: int) : int = if c < 55296 then c else if c >= 65536 then c - 10240 else c + 1048576
+  let char_start (s: FStar.Seq.seq FStar.UInt8.t) (d: int) : int =
+    if d <= 0 || not (cont (u8 s d)) then d
+    else if d = 1 || not (cont (u8 s (d - 1))) then d - 1
+    else if d = 2 || not (cont (u8 s (d - 2))) then d - 2
+    else d - 3
+  let order (a b: FStar.Seq.seq FStar.UInt8.t) (d: int) : int =
+    let st = char_start a d in
+    let ca = decoded a st in
+    let cb = decoded b st in
+    if ca < 0 || cb < 0 || ca = cb then (if u8 a d < u8 b d then 0 - 1 else 1)
+    else if rank ca < rank cb then 0 - 1 else 1
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+#define FEMU_RTDB_UTF16_ORDER(d) \
+  ((_specint)_inline_pulse(RtdbUtf16Order.order (reveal val_a) (reveal val_b) (SizeT.v $(d))))
+
+/* UTF-16 code unit order of two UTF-8 strings: -1, 0 or 1. Where they first differ, the character holding that byte
+ * decides by its UTF-16 code units; when that character is not UTF-8 in either string, or decodes the same in both
+ * (a stray continuation byte after it), the differing bytes decide. */
 int femu_rtdb_utf16_cmp(_array const uint8_t *a, size_t a_len, _array const uint8_t *b, size_t b_len)
   _requires(a._length == a_len && b._length == b_len)
   _ensures(return == -1 || return == 0 || return == 1)
@@ -115,7 +154,9 @@ int femu_rtdb_utf16_cmp(_array const uint8_t *a, size_t a_len, _array const uint
   _ensures((a_len < b_len && _forall(size_t k, k < a_len ==> a[k] == b[k])) ==> return == -1)
   _ensures((b_len < a_len && _forall(size_t k, k < b_len ==> a[k] == b[k])) ==> return == 1)
   _ensures(_forall(size_t d, (d < a_len && d < b_len && a[d] != b[d] && a[d] < 128 && b[d] < 128 &&
-                              _forall(size_t k, k < d ==> a[k] == b[k])) ==> ((return == -1) == (a[d] < b[d]))));
+                              _forall(size_t k, k < d ==> a[k] == b[k])) ==> ((return == -1) == (a[d] < b[d]))))
+  _ensures(_forall(size_t d, (d < a_len && d < b_len && a[d] != b[d] && _forall(size_t k, k < d ==> a[k] == b[k])) ==>
+                             (_specint)return == FEMU_RTDB_UTF16_ORDER(d)));
 
 /* Two byte strings with the same length and bytes are the same sequence (for the equal-keys fast path). */
 _include_pulse(RtdbKeySame,
@@ -161,6 +202,9 @@ int femu_rtdb_name_compare(_array const uint8_t *a, size_t a_len, _array const u
            FEMU_RTDB_KEY_INT_OF(a, a_len) > FEMU_RTDB_KEY_INT_OF(b, b_len) ==> return == 1)
   _ensures(!FEMU_RTDB_KEY_IS_INT32(a, a_len) && !FEMU_RTDB_KEY_IS_INT32(b, b_len) ==>
            _forall(size_t d, (d < a_len && d < b_len && a[d] != b[d] && a[d] < 128 && b[d] < 128 &&
-                              _forall(size_t k, k < d ==> a[k] == b[k])) ==> ((return == -1) == (a[d] < b[d]))));
+                              _forall(size_t k, k < d ==> a[k] == b[k])) ==> ((return == -1) == (a[d] < b[d]))))
+  _ensures(!FEMU_RTDB_KEY_IS_INT32(a, a_len) && !FEMU_RTDB_KEY_IS_INT32(b, b_len) ==>
+           _forall(size_t d, (d < a_len && d < b_len && a[d] != b[d] && _forall(size_t k, k < d ==> a[k] == b[k])) ==>
+                             (_specint)return == FEMU_RTDB_UTF16_ORDER(d)));
 
 #endif

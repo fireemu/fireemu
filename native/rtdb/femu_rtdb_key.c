@@ -1,5 +1,4 @@
 #include "femu_rtdb_key.h"
-#include "femu_rtdb_key_scan.h"
 #include "femu_rtdb_bytes.h"
 
 #include "femu_slice.h"
@@ -143,6 +142,7 @@ static size_t decode_at(_array const uint8_t *s, size_t len, size_t at, _out uin
   _ensures(return == 3 ==> *cp == (s[at + 0] % 16) * 4096 + (s[at + 1] % 64) * 64 + (s[at + 2] % 64))
   _ensures(return == 4 ==> *cp == (s[at + 0] % 8) * 262144 + (s[at + 1] % 64) * 4096 + (s[at + 2] % 64) * 64 + (s[at + 3] % 64))
   _ensures(*cp <= 1114111)
+  _ensures((_specint)_inline_pulse(RtdbUtf16Order.decoded (reveal val_s) (SizeT.v $(at))) == (return == 0 ? -1 : (_specint)*cp))
 {
   *cp = 0U;
   size_t width = femu_utf8_step(s, len, at);
@@ -189,6 +189,40 @@ bool femu_rtdb_key_int32(_array const uint8_t *key, size_t len, _out int32_t *ou
   return true;
 }
 
+/* Where the character holding `s[at]` starts: back over continuation bytes, at most three. */
+static size_t char_start(_array const uint8_t *s, size_t at)
+  _requires(at < s._length)
+  _ensures(return <= at && (_specint)return == (_specint)_inline_pulse(RtdbUtf16Order.char_start (reveal val_s) (SizeT.v $(at))))
+{
+  if (at == 0U || s[at] / 64U != 2U) return at;
+  if (at == 1U || s[at - 1U] / 64U != 2U) return at - 1U;
+  if (at == 2U || s[at - 2U] / 64U != 2U) return at - 2U;
+  return at - 3U;
+}
+
+/* The order of two strings that first differ at `at`, by the characters holding that byte. */
+static int order_at(_array const uint8_t *a, size_t a_len, _array const uint8_t *b, size_t b_len, size_t at)
+  _requires(a._length == a_len && b._length == b_len && at < a_len && at < b_len && a[at] != b[at])
+  _ensures(return == -1 || return == 1)
+  _ensures(a[at] < 128 && b[at] < 128 ==> ((return == -1) == (a[at] < b[at])))
+  _ensures((_specint)return == FEMU_RTDB_UTF16_ORDER(at))
+{
+  uint8_t x = a[at], y = b[at];
+  if (x < 128U && y < 128U) return x < y ? -1 : 1; /* (both characters start here) */
+  /* Both strings share the bytes before `at`, so the character holding `at` starts at the same place in both: back up
+     over continuation bytes. Equal code points precede it, so this one pair of code points decides. */
+  size_t start = char_start(a, at);
+  uint32_t ca = 0U, cb = 0U;
+  if (decode_at(a, a_len, start, &ca) == 0U || decode_at(b, b_len, start, &cb) == 0U) {
+    return x < y ? -1 : 1; /* not UTF-8 there: the bytes decide */
+  }
+  uint32_t ra = femu_rtdb_utf16_rank(ca);
+  uint32_t rb = femu_rtdb_utf16_rank(cb);
+  if (ra != rb) return ra < rb ? -1 : 1;
+  /* The same character, then a stray continuation byte: the bytes decide, so the order stays antisymmetric. */
+  return x < y ? -1 : 1;
+}
+
 int femu_rtdb_utf16_cmp(_array const uint8_t *a, size_t a_len, _array const uint8_t *b, size_t b_len) {
   size_t common = a_len < b_len ? a_len : b_len;
   size_t at = 0U;
@@ -202,16 +236,8 @@ int femu_rtdb_utf16_cmp(_array const uint8_t *a, size_t a_len, _array const uint
   if (at == common) {
     return a_len == b_len ? 0 : (a_len < b_len ? -1 : 1);
   }
-  /* Both strings share the bytes before `at`, so the character holding `at` starts at the same place in both: back up
-     over continuation bytes. Equal code points precede it, so this one pair of code points decides. */
-  size_t start = rtdb_char_start(a, at);
-  uint32_t ca = 0U, cb = 0U;
-  if (decode_at(a, a_len, start, &ca) == 0U || decode_at(b, b_len, start, &cb) == 0U) {
-    return a[at] < b[at] ? -1 : 1;
-  }
-  uint32_t ra = femu_rtdb_utf16_rank(ca);
-  uint32_t rb = femu_rtdb_utf16_rank(cb);
-  return ra < rb ? -1 : 1;
+  _assert(_forall(size_t d, (d < a_len && d < b_len && a[d] != b[d] && _forall(size_t k, k < d ==> a[k] == b[k])) ==> d == at));
+  return order_at(a, a_len, b, b_len, at);
 }
 
 femu_rtdb_err_t femu_rtdb_validate_key(_array const uint8_t *key, size_t len) {

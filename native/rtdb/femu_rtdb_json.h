@@ -283,12 +283,53 @@ uint32_t femu_rtdb_java_double_length(uint32_t digit_count, int32_t exponent)
   _requires(digit_count >= 1 && digit_count <= 17 && exponent >= -400 && exponent <= 400)
   _ensures(return >= 3 && return <= 26);
 
+/* The text `out[at..r)` of the digits `d[0..dc)` for the contracts of femu_rtdb_java_double_layout, in integers:
+ * WHOLE, the point after the first `w` digits (padded with zeros) and at least one digit after it; FRACTION, `0.`,
+ * `z` zeros and the digits; EXPONENT, the one to three digits of the magnitude `m`; SCIENTIFIC, `d.ddd`, `E`, a `-`
+ * when `neg` and the magnitude; LAYOUT, the form Java picks for the exponent `x`. */
+#define FEMU_RTDB_JD_WHOLE(out, d, dc, w, at, r) \
+  (((_specint)dc <= w ==> ((_specint)r == at + w + 2 && out[at + w + 1] == 48)) && \
+   ((_specint)dc > w ==> (_specint)r == at + (_specint)dc + 1) && out[at + w] == 46 && \
+   _forall(_specint j, (j >= at && j < at + w && j < at + (_specint)dc) ==> out[j] == d[j - at]) && \
+   _forall(_specint j, (j >= at + (_specint)dc && j < at + w) ==> out[j] == 48) && \
+   _forall(_specint j, (j >= at + w + 1 && j <= at + (_specint)dc) ==> out[j] == d[j - at - 1]))
+#define FEMU_RTDB_JD_FRACTION(out, d, dc, z, at, r) \
+  ((_specint)r == at + 2 + z + (_specint)dc && out[at] == 48 && out[at + 1] == 46 && \
+   _forall(_specint j, (j >= at + 2 && j < at + 2 + z) ==> out[j] == 48) && \
+   _forall(_specint j, (j >= at + 2 + z && j < at + 2 + z + (_specint)dc) ==> out[j] == d[j - at - 2 - z]))
+#define FEMU_RTDB_JD_EXPONENT(out, m, p, r) \
+  ((m >= 100 ==> ((_specint)r == p + 3 && (_specint)out[p] == 48 + m / 100 && \
+                  (_specint)out[p + 1] == 48 + m / 10 % 10 && (_specint)out[p + 2] == 48 + m % 10)) && \
+   ((m >= 10 && m < 100) ==> ((_specint)r == p + 2 && (_specint)out[p] == 48 + m / 10 && \
+                              (_specint)out[p + 1] == 48 + m % 10)) && \
+   (m < 10 ==> ((_specint)r == p + 1 && (_specint)out[p] == 48 + m)))
+#define FEMU_RTDB_JD_SCIENTIFIC(out, d, dc, neg, m, at, r) \
+  (out[at] == d[0] && out[at + 1] == 46 && \
+   ((_specint)dc == 1 ==> (out[at + 2] == 48 && out[at + 3] == 69 && \
+                           (neg ==> (out[at + 4] == 45 && FEMU_RTDB_JD_EXPONENT(out, m, at + 5, r))) && \
+                           (!neg ==> FEMU_RTDB_JD_EXPONENT(out, m, at + 4, r)))) && \
+   ((_specint)dc > 1 ==> (_forall(_specint j, (j >= at + 2 && j <= at + (_specint)dc) ==> out[j] == d[j - at - 1]) && \
+                          out[at + (_specint)dc + 1] == 69 && \
+                          (neg ==> (out[at + (_specint)dc + 2] == 45 && \
+                                    FEMU_RTDB_JD_EXPONENT(out, m, at + (_specint)dc + 3, r))) && \
+                          (!neg ==> FEMU_RTDB_JD_EXPONENT(out, m, at + (_specint)dc + 2, r)))))
+#define FEMU_RTDB_JD_LAYOUT(out, d, dc, x, at, r) \
+  (((x >= 0 && x <= 6) ==> FEMU_RTDB_JD_WHOLE(out, d, dc, x + 1, at, r)) && \
+   ((x >= -3 && x < 0) ==> FEMU_RTDB_JD_FRACTION(out, d, dc, (-x - 1), at, r)) && \
+   ((x < -3 || x > 6) ==> \
+    FEMU_RTDB_JD_SCIENTIFIC(out, d, dc, ((_specint)x < 0), ((_specint)x < 0 ? -x : x), at, r)))
+
 /* The text of the double whose shortest digits are `digits` (`digit_count` of them, 1 to 17, no trailing zero unless
  * it is the only digit) and whose value is d.ddd x 10^exponent, as Java's `Double.toString` lays it out: plain
  * notation with a digit on each side of the point for magnitudes in [10^-3, 10^7), `d.dddE<exponent>` otherwise.
  * `out` holds FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES; the length written (NUL-terminated). */
-size_t femu_rtdb_java_double_layout(bool negative, const char *digits, size_t digit_count, int32_t exponent,
-                                    char *out);
+size_t femu_rtdb_java_double_layout(bool negative, _array const char *digits, size_t digit_count, int32_t exponent,
+                                    _array char *out)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17)
+  _requires(exponent >= -400 && exponent <= 400 && out._length == 32)
+  _ensures(out._length == 32 && return < 32 && out[return] == 0)
+  _ensures(negative ==> (out[0] == 45 && FEMU_RTDB_JD_LAYOUT(out, digits, digit_count, (_specint)exponent, 1, return)))
+  _ensures(!negative ==> FEMU_RTDB_JD_LAYOUT(out, digits, digit_count, (_specint)exponent, 0, return));
 
 /* `java_double`: a double as Java's `Double.toString` writes it: the shortest digits that read back to the same
  * double, laid out by femu_rtdb_java_double_layout; `NaN`, `Infinity` and `-Infinity` for the others. The length

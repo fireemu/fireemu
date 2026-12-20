@@ -12,6 +12,7 @@
 #include "femu_json.h"
 #include "femu_rtdb_json_scan.h"
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_put_scan.h"
 #include "femu_rtdb_sorted.h"
 #include "femu_slice.h"
 
@@ -206,61 +207,263 @@ static bool is_container(const femu_rtdb_json_t *json)
   return json->kind == FEMU_RTDB_JSON_OBJECT || json->kind == FEMU_RTDB_JSON_ARRAY;
 }
 
-#ifndef C2PULSE
+/* The digit at `i`, a zero past the last one. */
+static char digit_or_zero(_array const char *digits, size_t digit_count, size_t i)
+  _requires(digits._length >= digit_count)
+  _ensures(i < digit_count ==> return == digits[i])
+  _ensures(i >= digit_count ==> return == 48)
+{
+  if (i < digit_count) return digits[i];
+  return '0';
+}
 
-size_t femu_rtdb_java_double_layout(bool negative, const char *digits, size_t digit_count, int32_t exponent,
-                                    char *out) {
-  size_t n = 0U;
-  if (negative) {
-    out[n++] = '-';
+/* A digit string `digits[0..digit_count)` with the point after its first `whole` digits (zeros where it is shorter),
+ * and at least one digit after the point: `12` with 1 is `1.2`, with 3 is `120.0`. Written at `at`; the end. */
+static size_t layout_whole(_array const char *digits, size_t digit_count, size_t whole, _array char *out, size_t at)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17)
+  _requires(whole >= 1 && whole <= 7 && at <= 1 && out._length == 32)
+  _ensures(out._length == 32 && return <= at + 19)
+  _ensures(FEMU_RTDB_JD_WHOLE(out, digits, digit_count, (_specint)whole, (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  for (size_t i = 0U; i < whole; i++)
+    _invariant(i <= whole && whole >= 1 && whole <= 7 && at <= 1 && out._length == 32 && digits._length >= digit_count)
+    _invariant(_forall(_specint j, (j >= (_specint)at && j < (_specint)at + (_specint)i && j < (_specint)at + (_specint)digit_count) ==> out[j] == digits[j - (_specint)at]))
+    _invariant(_forall(_specint j, (j >= (_specint)at + (_specint)digit_count && j < (_specint)at + (_specint)i) ==> out[j] == 48))
+    _invariant(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+  {
+    femu_rtdb_put_char(out, at + i, digit_or_zero(digits, digit_count, i));
   }
-  if (femu_rtdb_java_double_is_plain(exponent) && exponent >= 0) {
-    size_t whole = (size_t)exponent + 1U;
-    for (size_t i = 0U; i < whole; i++) {
-      out[n++] = i < digit_count ? digits[i] : '0';
-    }
-    out[n++] = '.';
-    if (digit_count <= whole) {
-      out[n++] = '0';
-    }
-    for (size_t i = whole; i < digit_count; i++) {
-      out[n++] = digits[i];
-    }
-  } else if (femu_rtdb_java_double_is_plain(exponent)) {
-    out[n++] = '0';
-    out[n++] = '.';
-    for (int32_t zeros = -exponent - 1; zeros > 0; zeros--) {
-      out[n++] = '0';
-    }
-    for (size_t i = 0U; i < digit_count; i++) {
-      out[n++] = digits[i];
-    }
-  } else {
-    out[n++] = digits[0];
-    out[n++] = '.';
-    if (digit_count == 1U) {
-      out[n++] = '0';
-    }
-    for (size_t i = 1U; i < digit_count; i++) {
-      out[n++] = digits[i];
-    }
-    out[n++] = 'E';
-    uint32_t magnitude = (uint32_t)exponent;
-    if (exponent < 0) {
-      out[n++] = '-';
-      magnitude = (uint32_t)(-exponent);
-    }
-    if (magnitude >= 100U) {
-      out[n++] = (char)('0' + magnitude / 100U % 10U);
-    }
-    if (magnitude >= 10U) {
-      out[n++] = (char)('0' + magnitude / 10U % 10U);
-    }
-    out[n++] = (char)('0' + magnitude % 10U);
+  size_t point = at + whole;
+  femu_rtdb_put_char(out, point, '.');
+  if (digit_count <= whole) {
+    femu_rtdb_put_char(out, point + 1U, '0');
+    return point + 2U;
   }
-  out[n] = '\0';
+  for (size_t t = whole; t < digit_count; t++)
+    _invariant(whole <= t && t <= digit_count && digit_count <= 17 && whole >= 1 && whole <= 7 && at <= 1)
+    _invariant(out._length == 32 && digits._length >= digit_count && point == at + whole && out[point] == 46)
+    _invariant(_forall(_specint j, (j >= (_specint)at && j < (_specint)at + (_specint)whole) ==> out[j] == digits[j - (_specint)at]))
+    _invariant(_forall(_specint j, (j >= (_specint)at + (_specint)whole + 1 && j <= (_specint)at + (_specint)t) ==> out[j] == digits[j - (_specint)at - 1]))
+    _invariant(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+  {
+    femu_rtdb_put_char(out, at + t + 1U, digits[t]);
+  }
+  return at + digit_count + 1U;
+}
+
+/* The digits written at `at`; every other character stays. */
+static void put_digits(_array const char *digits, size_t digit_count, _array char *out, size_t at)
+  _requires(digits._length >= digit_count && digit_count <= 17 && at <= 5 && out._length == 32)
+  _ensures(out._length == 32)
+  _ensures(_forall(_specint j, (j >= (_specint)at && j < (_specint)at + (_specint)digit_count) ==>
+                               out[j] == digits[j - (_specint)at]))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  for (size_t i = 0U; i < digit_count; i++)
+    _invariant(i <= digit_count && digit_count <= 17 && at <= 5 && out._length == 32 && digits._length >= digit_count)
+    _invariant(_forall(_specint j, (j >= (_specint)at && j < (_specint)at + (_specint)i) ==>
+                                   out[j] == digits[j - (_specint)at]))
+    _invariant(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+  {
+    femu_rtdb_put_char(out, at + i, digits[i]);
+  }
+}
+
+/* `0.`, `zeros` zeros and the digits, written at `at`; the end. */
+static size_t layout_fraction(_array const char *digits, size_t digit_count, size_t zeros, _array char *out, size_t at)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17)
+  _requires(zeros <= 2 && at <= 1 && out._length == 32)
+  _ensures(out._length == 32 && return <= at + 21)
+  _ensures(FEMU_RTDB_JD_FRACTION(out, digits, digit_count, (_specint)zeros, (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  femu_rtdb_put_char(out, at, '0');
+  femu_rtdb_put_char(out, at + 1U, '.');
+  for (size_t z = 0U; z < zeros; z++)
+    _invariant(z <= zeros && zeros <= 2 && at <= 1 && out._length == 32)
+    _invariant(out[at] == 48 && out[at + 1] == 46)
+    _invariant(_forall(_specint j, (j >= (_specint)at + 2 && j < (_specint)at + 2 + (_specint)z) ==> out[j] == 48))
+    _invariant(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+  {
+    femu_rtdb_put_char(out, at + 2U + z, '0');
+  }
+  put_digits(digits, digit_count, out, at + 2U + zeros);
+  return at + 2U + zeros + digit_count;
+}
+
+/* `magnitude` in decimal without leading zeros (one to three digits), written at `at`; the end. */
+static size_t layout_exponent(uint32_t magnitude, _array char *out, size_t at)
+  _requires(magnitude <= 400 && at <= 21 && out._length == 32)
+  _ensures(out._length == 32 && return <= at + 3)
+  _ensures(FEMU_RTDB_JD_EXPONENT(out, (_specint)magnitude, (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  char ones = (char)(48U + magnitude % 10U);
+  if (magnitude >= 100U) {
+    femu_rtdb_put_char(out, at, (char)(48U + magnitude / 100U));
+    femu_rtdb_put_char(out, at + 1U, (char)(48U + magnitude / 10U % 10U));
+    femu_rtdb_put_char(out, at + 2U, ones);
+    return at + 3U;
+  }
+  if (magnitude >= 10U) {
+    femu_rtdb_put_char(out, at, (char)(48U + magnitude / 10U));
+    femu_rtdb_put_char(out, at + 1U, ones);
+    return at + 2U;
+  }
+  femu_rtdb_put_char(out, at, ones);
+  return at + 1U;
+}
+
+/* `E`, a `-` for a negative exponent and the magnitude, written at `e`; the end. */
+static size_t layout_power(bool negative_exponent, uint32_t magnitude, _array char *out, size_t e)
+  _requires(magnitude <= 400 && e <= 19 && out._length == 32)
+  _ensures(out._length == 32 && return <= e + 5 && out[e] == 69)
+  _ensures(negative_exponent ==>
+           (out[e + 1] == 45 && FEMU_RTDB_JD_EXPONENT(out, (_specint)magnitude, (_specint)e + 2, return)))
+  _ensures(!negative_exponent ==> FEMU_RTDB_JD_EXPONENT(out, (_specint)magnitude, (_specint)e + 1, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)e) ==> out[k] == _old(out[k])))
+{
+  femu_rtdb_put_char(out, e, 'E');
+  if (negative_exponent) {
+    femu_rtdb_put_char(out, e + 1U, '-');
+    return layout_exponent(magnitude, out, e + 2U);
+  }
+  return layout_exponent(magnitude, out, e + 1U);
+}
+
+/* `d.ddd` (a zero after the point of a single digit), `E`, a `-` for a negative exponent and its magnitude, written
+ * at `at`; the end. */
+static size_t layout_scientific(_array const char *digits, size_t digit_count, bool negative_exponent,
+                                uint32_t magnitude, _array char *out, size_t at)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17)
+  _requires(magnitude <= 400 && at <= 1 && out._length == 32)
+  _ensures(out._length == 32 && return <= at + 24)
+  _ensures(FEMU_RTDB_JD_SCIENTIFIC(out, digits, digit_count, negative_exponent, (_specint)magnitude, (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  femu_rtdb_put_char(out, at, digits[0]);
+  femu_rtdb_put_char(out, at + 1U, '.');
+  if (digit_count == 1U) {
+    femu_rtdb_put_char(out, at + 2U, '0');
+    return layout_power(negative_exponent, magnitude, out, at + 3U);
+  }
+  for (size_t i = 1U; i < digit_count; i++)
+    _invariant(1 <= i && i <= digit_count && digit_count <= 17 && at <= 1 && out._length == 32)
+    _invariant(digits._length >= digit_count && out[at] == digits[0] && out[at + 1] == 46)
+    _invariant(_forall(_specint j, (j >= (_specint)at + 2 && j <= (_specint)at + (_specint)i) ==> out[j] == digits[j - (_specint)at - 1]))
+    _invariant(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+  {
+    femu_rtdb_put_char(out, at + i + 1U, digits[i]);
+  }
+  return layout_power(negative_exponent, magnitude, out, at + digit_count + 1U);
+}
+
+/* layout_whole and its NUL; the end. */
+static size_t end_whole(_array const char *digits, size_t digit_count, size_t whole, _array char *out, size_t at)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17 && at <= 1 && out._length == 32 &&
+            whole >= 1 && whole <= 7)
+  _ensures(out._length == 32 && return < 32 && out[return] == 0)
+  _ensures(FEMU_RTDB_JD_WHOLE(out, digits, digit_count, (_specint)whole, (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  size_t n = layout_whole(digits, digit_count, whole, out, at);
+  femu_rtdb_put_char(out, n, '\0');
   return n;
 }
+
+/* layout_fraction and its NUL; the end. */
+static size_t end_fraction(_array const char *digits, size_t digit_count, size_t zeros, _array char *out, size_t at)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17 && at <= 1 && out._length == 32 && zeros <= 2)
+  _ensures(out._length == 32 && return < 32 && out[return] == 0)
+  _ensures(FEMU_RTDB_JD_FRACTION(out, digits, digit_count, (_specint)zeros, (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  size_t n = layout_fraction(digits, digit_count, zeros, out, at);
+  femu_rtdb_put_char(out, n, '\0');
+  return n;
+}
+
+/* layout_scientific and its NUL; the end. */
+static size_t end_scientific(_array const char *digits, size_t digit_count, bool negative_exponent, uint32_t magnitude,
+                             _array char *out, size_t at)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17 && at <= 1 && out._length == 32 && magnitude <= 400)
+  _ensures(out._length == 32 && return < 32 && out[return] == 0)
+  _ensures(FEMU_RTDB_JD_SCIENTIFIC(out, digits, digit_count, negative_exponent, (_specint)magnitude, (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  size_t n = layout_scientific(digits, digit_count, negative_exponent, magnitude, out, at);
+  femu_rtdb_put_char(out, n, '\0');
+  return n;
+}
+
+/* The exponent without its sign. */
+static uint32_t exponent_magnitude(int32_t exponent)
+  _requires(exponent >= -400 && exponent <= 400)
+  _ensures(return <= 400 && (_specint)return == ((_specint)exponent < 0 ? -(_specint)exponent : (_specint)exponent))
+{
+  if (exponent < 0) return (uint32_t)(-exponent);
+  return (uint32_t)exponent;
+}
+
+/* Plain notation for an exponent of -3 to 6, of magnitude `magnitude`, and its NUL; the end. */
+static size_t layout_plain(_array const char *digits, size_t digit_count, bool negative_exponent, uint32_t magnitude,
+                           _array char *out, size_t at)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17 && at <= 1 && out._length == 32)
+  _requires(negative_exponent ==> (magnitude >= 1 && magnitude <= 3))
+  _requires(!negative_exponent ==> magnitude <= 6)
+  _ensures(out._length == 32 && return < 32 && out[return] == 0)
+  _ensures(!negative_exponent ==> FEMU_RTDB_JD_WHOLE(out, digits, digit_count, ((_specint)magnitude + 1), (_specint)at, return))
+  _ensures(negative_exponent ==> FEMU_RTDB_JD_FRACTION(out, digits, digit_count, ((_specint)magnitude - 1), (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  if (negative_exponent) {
+    return end_fraction(digits, digit_count, magnitude - 1U, out, at);
+  }
+  return end_whole(digits, digit_count, magnitude + 1U, out, at);
+}
+
+/* The text Java writes for the digits and `exponent`, at `at`, and its NUL; the end. */
+static size_t layout_unsigned(_array const char *digits, size_t digit_count, int32_t exponent, _array char *out,
+                              size_t at)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17 && at <= 1)
+  _requires(exponent >= -400 && exponent <= 400 && out._length == 32)
+  _ensures(out._length == 32 && return < 32 && out[return] == 0)
+  _ensures(FEMU_RTDB_JD_LAYOUT(out, digits, digit_count, (_specint)exponent, (_specint)at, return))
+  _ensures(_forall(_specint k, (k >= 0 && k < (_specint)at) ==> out[k] == _old(out[k])))
+{
+  bool negative_exponent = exponent < 0;
+  uint32_t magnitude = exponent_magnitude(exponent);
+  if (exponent >= -3 && exponent <= 6) {
+    return layout_plain(digits, digit_count, negative_exponent, magnitude, out, at);
+  }
+  return end_scientific(digits, digit_count, negative_exponent, magnitude, out, at);
+}
+
+size_t femu_rtdb_java_double_layout(bool negative, _array const char *digits, size_t digit_count, int32_t exponent,
+                                    _array char *out)
+  _requires(digits._length >= digit_count && digit_count >= 1 && digit_count <= 17)
+  _requires(exponent >= -400 && exponent <= 400 && out._length == 32)
+  _ensures(out._length == 32 && return < 32 && out[return] == 0)
+  _ensures(negative ==> (out[0] == 45 && FEMU_RTDB_JD_LAYOUT(out, digits, digit_count, (_specint)exponent, 1, return)))
+  _ensures(!negative ==> FEMU_RTDB_JD_LAYOUT(out, digits, digit_count, (_specint)exponent, 0, return))
+{
+  if (negative) {
+    femu_rtdb_put_char(out, 0U, '-');
+    return layout_unsigned(digits, digit_count, exponent, out, 1U);
+  }
+  return layout_unsigned(digits, digit_count, exponent, out, 0U);
+}
+
+/* Whether the byte at `at` of `text` (`len` bytes) is `byte`; false at the end. */
+static bool peek_is(_array const uint8_t *text, size_t len, size_t at, uint8_t byte)
+  _requires(text._length == len)
+  _ensures(return == (at < len && text[at] == byte))
+{
+  return at < len && text[at] == byte;
+}
+
+#ifndef C2PULSE
 
 #define copy_text(out, text) (memcpy((out), "" text "", sizeof("" text "")), sizeof("" text "") - 1U)
 
@@ -475,12 +678,6 @@ static void *parser_alloc(parser_t *p, size_t count, size_t size) {
 
 static bool at_end(const parser_t *p) { return p->at >= p->len; }
 
-static bool peek_is(const parser_t *p, uint8_t byte) { return !at_end(p) && p->text[p->at] == byte; }
-
-static void skip_whitespace(parser_t *p) {
-  p->at = femu_json_skip_ws(p->text, p->len, p->at);
-}
-
 static bool expect(parser_t *p, const char *literal) {
   size_t n = strlen(literal);
   if (p->len - p->at < n || memcmp(p->text + p->at, literal, n) != 0) {
@@ -661,13 +858,13 @@ static const femu_rtdb_json_t *read_number(parser_t *p) {
 static const femu_rtdb_json_t *read_array(parser_t *p, size_t depth) {
   size_t base = p->entry_count;
   p->at++;
-  skip_whitespace(p);
-  if (peek_is(p, ']')) {
+  p->at = femu_json_skip_ws(p->text, p->len, p->at);
+  if (peek_is(p->text, p->len, p->at, ']')) {
     p->at++;
   } else {
     for (;;) {
       entry_t entry = {NULL, 0U, NULL, false, 0U};
-      skip_whitespace(p);
+      p->at = femu_json_skip_ws(p->text, p->len, p->at);
       enter(p, false, NULL, 0U);
       entry.value = read_value(p, depth + 1U);
       leave(p);
@@ -675,10 +872,10 @@ static const femu_rtdb_json_t *read_array(parser_t *p, size_t depth) {
       if (entry.value == NULL || !push_entry(p, &entry)) {
         return NULL;
       }
-      skip_whitespace(p);
-      if (peek_is(p, ',')) {
+      p->at = femu_json_skip_ws(p->text, p->len, p->at);
+      if (peek_is(p->text, p->len, p->at, ',')) {
         p->at++;
-      } else if (peek_is(p, ']')) {
+      } else if (peek_is(p->text, p->len, p->at, ']')) {
         p->at++;
         break;
       } else {
@@ -992,15 +1189,15 @@ static bool union_members(parser_t *p, entry_t *entries, size_t count, size_t *o
 static const femu_rtdb_json_t *read_object(parser_t *p, size_t depth) {
   size_t base = p->entry_count;
   p->at++;
-  skip_whitespace(p);
-  if (peek_is(p, '}')) {
+  p->at = femu_json_skip_ws(p->text, p->len, p->at);
+  if (peek_is(p->text, p->len, p->at, '}')) {
     p->at++;
   } else {
     for (;;) {
       entry_t entry = {NULL, 0U, NULL, false, p->entry_count - base};
       femu_rtdb_json_key_at_t key_at = {NULL, 0U, 0U, 0U, depth};
-      skip_whitespace(p);
-      if (!peek_is(p, '"')) {
+      p->at = femu_json_skip_ws(p->text, p->len, p->at);
+      if (!peek_is(p->text, p->len, p->at, '"')) {
         return NULL;
       }
       if (p->opts.record_keys) {
@@ -1014,11 +1211,11 @@ static const femu_rtdb_json_t *read_object(parser_t *p, size_t depth) {
       if (p->opts.record_keys && !push_key(p, &key_at)) {
         return NULL;
       }
-      skip_whitespace(p);
+      p->at = femu_json_skip_ws(p->text, p->len, p->at);
       if (!expect(p, ":")) {
         return NULL;
       }
-      skip_whitespace(p);
+      p->at = femu_json_skip_ws(p->text, p->len, p->at);
       bool is_iat = depth == 0U && key_is(entry.key, entry.key_len, "iat");
       if (is_iat) {
         p->last_number_is_iat = -1;
@@ -1034,10 +1231,10 @@ static const femu_rtdb_json_t *read_object(parser_t *p, size_t depth) {
         p->iat_is_number = (entry.value->kind == FEMU_RTDB_JSON_NUMBER || entry.value->kind == FEMU_RTDB_JSON_STRING) &&
                            p->last_number_is_iat == 1;
       }
-      skip_whitespace(p);
-      if (peek_is(p, ',')) {
+      p->at = femu_json_skip_ws(p->text, p->len, p->at);
+      if (peek_is(p->text, p->len, p->at, ',')) {
         p->at++;
-      } else if (peek_is(p, '}')) {
+      } else if (peek_is(p->text, p->len, p->at, '}')) {
         p->at++;
         break;
       } else {
@@ -1125,10 +1322,10 @@ femu_rtdb_json_read_err_t femu_rtdb_json_read(const uint8_t *text, size_t len, c
   p.mark_column = 1U;
   p.last_number_is_iat = -1;
   p.limit = p.opts.lone == FEMU_RTDB_JSON_LONE_FRAME ? 3U : 0U;
-  skip_whitespace(&p);
+  p.at = femu_json_skip_ws(p.text, p.len, p.at);
   const femu_rtdb_json_t *json = read_value(&p, 0U);
   if (json != NULL && !p.opts.prefix) {
-    skip_whitespace(&p);
+    p.at = femu_json_skip_ws(p.text, p.len, p.at);
     if (!at_end(&p)) {
       json = NULL;
     }

@@ -8,6 +8,7 @@
 #include "femu_rtdb_bytes.h"
 #include "femu_rtdb_sorted.h"
 #include "femu_rtdb_rules.h"
+#include "femu_rtdb_rules_read_scan.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -325,19 +326,9 @@ static bool at_char(const reader_t *r, uint32_t c)
   return r->at < r->n && r->chars[r->at] == c;
 }
 
-static void bump(reader_t *r) {
-  if (!has(r)) return;
-  uint32_t c = r->chars[r->at++];
-  uint32_t units = femu_rtdb_rules_utf16_len(c);
-  r->units += units;
-  if (c == '\n') {
-    r->line++;
-    r->column = 1U;
-  } else {
-    /* Columns count UTF-16 units, as the official emulator (Java) counts them. */
-    r->column += units;
-  }
-}
+/* Reads the next character, if any (the proved femu_rtdb_rules_read_char over the reader's fields). */
+#define READER_PLACE(r) (r)->chars, (r)->n, &(r)->at, &(r)->line, &(r)->column, &(r)->units
+#define BUMP(r) femu_rtdb_rules_read_char(READER_PLACE(r))
 
 /* Skips white space and comments. */
 static bool skip_space(reader_t *r) {
@@ -345,25 +336,25 @@ static bool skip_space(reader_t *r) {
     if (!has(r)) return true;
     uint32_t c = r->chars[r->at];
     if (is_whitespace(c)) {
-      bump(r);
+      BUMP(r);
     } else if (c != '/') {
       return true;
     } else if (r->at + 1U < r->n && r->chars[r->at + 1U] == '/') {
-      while (has(r) && r->chars[r->at] != '\n') bump(r);
+      while (has(r) && r->chars[r->at] != '\n') BUMP(r);
     } else if (r->at + 1U < r->n && r->chars[r->at + 1U] == '*') {
-      bump(r);
-      bump(r);
+      BUMP(r);
+      BUMP(r);
       for (;;) {
         if (!has(r)) return fail_here(r, "Unexpected EOF.");
         if (r->chars[r->at] == '*' && r->at + 1U < r->n && r->chars[r->at + 1U] == '/') {
-          bump(r);
-          bump(r);
+          BUMP(r);
+          BUMP(r);
           break;
         }
-        bump(r);
+        BUMP(r);
       }
     } else {
-      bump(r);
+      BUMP(r);
       return fail_here(r, "Expected '/' or '*'.");
     }
   }
@@ -389,7 +380,7 @@ static bool check_literal(reader_t *r) {
 static bool read_colon(reader_t *r) {
   if (!skip_space(r)) return false;
   if (!at_char(r, ':')) return fail_here(r, "Expected ':'.");
-  bump(r);
+  BUMP(r);
   return skip_space(r);
 }
 
@@ -426,20 +417,6 @@ static bool string_push(reader_t *r, json_string_t *s, uint32_t c, femu_rtdb_rul
   return true;
 }
 
-/* The four hex digits of a JSON `\uXXXX` escape, the reader on its `u`; refused at the first one that is not. The
- * reader stops on the last digit. `quiet` leaves the refusal unrecorded. */
-static bool read_unit_escape(reader_t *r, bool quiet, uint32_t *out) {
-  uint32_t value = 0U;
-  for (int i = 0; i < 4; i++) {
-    bump(r);
-    uint32_t digit = has(r) ? femu_rtdb_rules_hex_value(r->chars[r->at]) : 16U;
-    if (digit >= 16U) return quiet ? false : fail_here(r, "Parse error.");
-    value = value * 16U + digit;
-  }
-  *out = value;
-  return true;
-}
-
 /* A JSON string, with the place of each decoded character (and of the closing quote).
  *
  * The places count along the line the string starts on, whatever the string holds: the official emulator places a
@@ -447,7 +424,7 @@ static bool read_unit_escape(reader_t *r, bool quiet, uint32_t *out) {
  * inside the string is one more column and does not start a line. */
 static bool read_string(reader_t *r, json_string_t *s) {
   memset(s, 0, sizeof(*s));
-  bump(r);
+  BUMP(r);
   size_t line0 = r->line, column0 = r->column, units0 = r->units;
 #define FLAT_PLACE(reader) \
   ((femu_rtdb_rules_place_t){clamp_u32(line0), clamp_u32(column0 + ((reader)->units - units0))})
@@ -458,15 +435,15 @@ static bool read_string(reader_t *r, json_string_t *s) {
     if (c == '"') {
       if (!grow(r, (void **)&s->places, &s->place_cap, s->len, sizeof(*s->places))) return false;
       s->places[s->len] = place;
-      bump(r);
+      BUMP(r);
       return true;
     }
     if (c != '\\') {
-      bump(r);
+      BUMP(r);
       if (!string_push(r, s, c, place)) return false;
       continue;
     }
-    bump(r);
+    BUMP(r);
     /* An escaped character is placed where its escape ends. */
     place = FLAT_PLACE(r);
     if (!has(r)) return fail_here(r, "Unexpected EOF.");
@@ -483,7 +460,7 @@ static bool read_string(reader_t *r, json_string_t *s) {
       decoded = 0xCU;
     } else if (decoded == 'u') {
       uint32_t high;
-      if (!read_unit_escape(r, false, &high)) return false;
+      if (!femu_rtdb_rules_unit_escape(READER_PLACE(r), &high)) return fail_here(r, "Parse error.");
       place = FLAT_PLACE(r);
       decoded = high;
       if (high >= 0xD800U && high <= 0xDBFFU) {
@@ -492,10 +469,10 @@ static bool read_string(reader_t *r, json_string_t *s) {
         size_t saved_at = r->at, saved_line = r->line, saved_column = r->column, saved_units = r->units;
         uint32_t low = 0U;
         bool paired = false;
-        bump(r);
+        BUMP(r);
         if (at_char(r, '\\') && r->at + 1U < r->n && r->chars[r->at + 1U] == 'u') {
-          bump(r);
-          paired = read_unit_escape(r, true, &low) && low >= 0xDC00U && low <= 0xDFFFU;
+          BUMP(r);
+          paired = femu_rtdb_rules_unit_escape(READER_PLACE(r), &low) && low >= 0xDC00U && low <= 0xDFFFU;
         }
         if (paired) {
           if (!grow(r, (void **)&s->second_units, &s->second_cap, s->second_count, sizeof(*s->second_units))) {
@@ -522,7 +499,7 @@ static bool read_string(reader_t *r, json_string_t *s) {
         decoded = 0xFFFDU;
       }
     }
-    bump(r);
+    BUMP(r);
     if (!string_push(r, s, decoded, place)) return false;
   }
 #undef FLAT_PLACE
@@ -670,7 +647,7 @@ static femu_rtdb_rules_rule_t *read_rule_value(reader_t *r, femu_rtdb_rules_kind
       fail_here(r, "Parse error.");
       return NULL;
     }
-    bump(r);
+    BUMP(r);
   }
   if (c == 'n') {
     fail_at(r, line, column, INVALID_RULE);
@@ -832,7 +809,7 @@ static bool read_index_on(reader_t *r, femu_rtdb_rules_level_t *level) {
   if (at_char(r, '"')) {
     ok = index_push(r, &names, &count, &cap);
   } else if (at_char(r, '[')) {
-    bump(r);
+    BUMP(r);
     for (;;) {
       if (!skip_space(r)) break;
       if (!has(r)) {
@@ -841,12 +818,12 @@ static bool read_index_on(reader_t *r, femu_rtdb_rules_level_t *level) {
       }
       uint32_t c = r->chars[r->at];
       if (c == ']') {
-        bump(r);
+        BUMP(r);
         ok = true;
         break;
       }
       if (c == ',') {
-        bump(r);
+        BUMP(r);
       } else if (c == '"') {
         if (!index_push(r, &names, &count, &cap)) break;
       } else {
@@ -941,12 +918,8 @@ static uint64_t hash_bytes(uint64_t seed, _array const uint8_t *bytes, size_t le
   return h;
 }
 
-static void siblings_place(siblings_t *set, uint64_t seed, size_t index) {
-  size_t mask = set->slot_count - 1U;
-  size_t slot = (size_t)hash_bytes(seed, set->items[index].identity, set->items[index].identity_len) & mask;
-  while (set->slots[slot] != 0U) slot = (slot + 1U) & mask;
-  set->slots[slot] = (uint32_t)(index + 1U);
-}
+/* Where the probe for an identity starts in the slots of `set`. */
+#define SIBLING_SLOT(set, seed, identity, len) ((size_t)hash_bytes((seed), (identity), (len)) & ((set)->slot_count - 1U))
 
 /* Whether a sibling with this identity was read already. */
 static bool siblings_seen(const siblings_t *set, uint64_t seed, const uint8_t *identity, size_t len) {
@@ -974,10 +947,15 @@ static bool siblings_insert(reader_t *r, siblings_t *set, const sibling_t *item)
     free(set->slots);
     set->slots = slots;
     set->slot_count = wanted;
-    for (size_t i = 0U; i < set->count; i++) siblings_place(set, r->seed, i);
+    for (size_t i = 0U; i < set->count; i++) {
+      const sibling_t *placed = &set->items[i];
+      (void)femu_rtdb_rules_slot_take(set->slots, set->slot_count,
+                                      SIBLING_SLOT(set, r->seed, placed->identity, placed->identity_len), (uint32_t)(i + 1U));
+    }
   }
   set->items[set->count] = *item;
-  siblings_place(set, r->seed, set->count);
+  (void)femu_rtdb_rules_slot_take(set->slots, set->slot_count, SIBLING_SLOT(set, r->seed, item->identity, item->identity_len),
+                                  (uint32_t)(set->count + 1U));
   set->count++;
   return true;
 }
@@ -1064,18 +1042,18 @@ static femu_rtdb_rules_level_t *read_level(reader_t *r);
 
 static bool read_level_body(reader_t *r, femu_rtdb_rules_level_t *level, siblings_t *set) {
   if (!at_char(r, '{')) return fail_here(r, has(r) ? "Expected '{'." : "Unexpected EOF.");
-  bump(r);
+  BUMP(r);
   bool index_on = false;
   for (;;) {
     if (!skip_space(r)) return false;
     if (!has(r)) return fail_here(r, "Unexpected EOF.");
     uint32_t c = r->chars[r->at];
     if (c == '}') {
-      bump(r);
+      BUMP(r);
       return true;
     }
     if (c == ',') {
-      bump(r);
+      BUMP(r);
       continue;
     }
     if (c != '"') return fail_here(r, "Parse error.");
@@ -1147,7 +1125,7 @@ static femu_rtdb_rules_level_t *read_file(reader_t *r) {
     if (check_literal(r)) fail_here(r, "Expected '{'.");
     return NULL;
   }
-  bump(r);
+  BUMP(r);
   if (!skip_space(r)) return NULL;
   size_t key_line = r->line, key_column = r->column;
   bool is_rules = false;
@@ -1171,7 +1149,7 @@ static femu_rtdb_rules_level_t *read_file(reader_t *r) {
     return NULL;
   }
   if (r->chars[r->at] == ',') {
-    bump(r);
+    BUMP(r);
     if (!skip_space(r)) return NULL;
     if (!at_char(r, '}')) {
       fail_here(r, "Expected '}'.");
@@ -1181,7 +1159,7 @@ static femu_rtdb_rules_level_t *read_file(reader_t *r) {
     fail_here(r, "Expected '}'.");
     return NULL;
   }
-  bump(r);
+  BUMP(r);
   if (!skip_space(r)) return NULL;
   if (has(r)) {
     fail_here(r, "Parse error.");

@@ -679,6 +679,22 @@ static void test_rtdb_12_hostile_text(void) {
   rt12_expect("{\"rules\":{\".read\":\"'a\\/b' == 'a' && foo\"}}", "1:37: Unknown variable 'foo'.\n");
   rt12_expect("{\"rules\":{\".read\":\"'a\\u12b' == 'a' && foo\"}}", "1:27: Parse error.\n");
   rt12_expect("{\"rules\":{\".read\":\"'a\\'b' == 'a' && foo\"}}", "1:26: missing ; before statement\n");
+  /* The refusal stands on the first character that is no digit, or at the end. */
+  rt12_expect("{\"rules\":{\".read\":\"'a\\ux2b4' == 'a'\"}}", "1:24: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'a\\u1xb4' == 'a'\"}}", "1:25: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'a\\u12x4' == 'a'\"}}", "1:26: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'a\\u12bx' == 'a'\"}}", "1:27: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'a\\u", "1:24: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'a\\u12b", "1:27: Parse error.\n");
+  /* After a high surrogate the second escape is only looked at (no refusal there): one that is no low surrogate is read
+     again as its own character, and a malformed one is refused at its own place then, once. */
+  rt12_expect("{\"rules\":{\".read\":\"'\\ud83d\\uxe00' == 'a'\"}}", "1:29: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'\\ud83d\\udx00' == 'a'\"}}", "1:30: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'\\ud83d\\udex0' == 'a'\"}}", "1:31: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'\\ud83d\\ude0x' == 'a'\"}}", "1:32: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'\\ud83d\\ude0", "1:32: Parse error.\n");
+  rt12_expect("{\"rules\":{\".read\":\"'\\ud83d\\u0041' == 'a' && foo\"}}", "1:45: Unknown variable 'foo'.\n");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\ud83d\\u0041' == 'a'\"}}", "{.read=(== @0:B s:\"\\xEF\\xBF\\xBDA\" s:\"a\")}");
 
   /* Surrogates written alone: U+FFFD in text, yet two different ones are two keys, and the same one twice is a
      duplicate. */

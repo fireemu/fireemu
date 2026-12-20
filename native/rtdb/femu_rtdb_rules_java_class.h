@@ -11,6 +11,7 @@
 
 #include "pal.h"
 #include "femu_rtdb_rules_java_chars.h"
+#include "femu_rtdb_rules_range_scan.h"
 
 /* Whether `cp` lies in one of the first `count` ranges of `table`. */
 #define FEMU_RTDB_RULES_IN_RANGES(table, count, cp) _exists(size_t k, k < count && table[k].lo <= cp && cp <= table[k].hi)
@@ -71,12 +72,12 @@ _include_pulse(RtdbJavaFormatRanges,
     _ by (RtdbUnitRanges.prove_apart "Global_kFemuRtdbRulesJavaFormat.var_kFemuRtdbRulesJavaFormat")
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
-/* The two large tables are proved only once the generator marks them `_pulse_opaque_to_smt`: read transparently, their
- * hundreds of entries time the solver out. Until then these two stay on the legacy list. */
-bool femu_rtdb_rules_java_identifier_start(uint32_t cp)
-  _ensures(return == FEMU_RTDB_RULES_IN_RANGES(kFemuRtdbRulesJavaIdentifierStart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_START_COUNT, cp));
-bool femu_rtdb_rules_java_identifier_part(uint32_t cp)
-  _ensures(return == FEMU_RTDB_RULES_IN_RANGES(kFemuRtdbRulesJavaIdentifierPart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, cp));
+/* Java's identifier start and part characters: the proved femu_rtdb_rules_in_ranges over the two large tables, which
+ * are sorted and apart (RtdbJavaIdentifierStartRanges and RtdbJavaIdentifierPartRanges above). */
+#define femu_rtdb_rules_java_identifier_start(cp) \
+  femu_rtdb_rules_in_ranges(kFemuRtdbRulesJavaIdentifierStart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_START_COUNT, (cp))
+#define femu_rtdb_rules_java_identifier_part(cp) \
+  femu_rtdb_rules_in_ranges(kFemuRtdbRulesJavaIdentifierPart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, (cp))
 bool femu_rtdb_rules_java_space_separator(uint32_t cp)
   _ensures(return == FEMU_RTDB_RULES_IN_RANGES(kFemuRtdbRulesJavaSpaceSeparator, FEMU_RTDB_RULES_JAVA_SPACE_SEPARATOR_COUNT, cp));
 bool femu_rtdb_rules_java_format(uint32_t cp)

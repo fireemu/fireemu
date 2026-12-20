@@ -91,19 +91,124 @@ static size_t last_key_start(const femu_rtdb_path_t *path)
 
 
 
+bool femu_rtdb_path_contains(const femu_rtdb_path_t *ancestor, const femu_rtdb_path_t *path)
+  _requires(ancestor->len <= 1537 && path->len <= 1537)
+  _ensures(return == (ancestor->len <= path->len &&
+                      _forall(size_t j, j < ancestor->len ==> ancestor->text[j] == path->text[j]) &&
+                      (ancestor->len == 0 || ancestor->len == path->len || path->text[ancestor->len] == 47)))
+{
+  if (ancestor->len > path->len) {
+    return false;
+  }
+  size_t n = ancestor->len;
+  if (n != 0U && n != path->len && path->text[n] != '/') {
+    return false;
+  }
+  /* The last byte first: the paths of one collection share their start, so a difference shows there. */
+  if (n != 0U && ancestor->text[n - 1U] != path->text[n - 1U]) {
+    return false;
+  }
+  /* No early exit, so the compiler can compare many bytes at a time. */
+  bool same = true;
+  for (size_t i = 0U; i < n; i++)
+    _invariant(i <= n && n == ancestor->len && n <= path->len && path->len <= 1537)
+    _invariant(same == _forall(size_t j, j < i ==> ancestor->text[j] == path->text[j]))
+    _invariant(n == 0 || n == path->len || path->text[n] == 47)
+  {
+    if (ancestor->text[i] != path->text[i]) {
+      same = false;
+    }
+  }
+  return same;
+}
+
+bool femu_rtdb_path_is_priority(const femu_rtdb_path_t *path)
+  _requires(path->len <= 1537)
+  _ensures(return == (path->depth != 0 && path->len >= 9 &&
+                      (path->len == 9 || path->text[path->len - 10] == 47) &&
+                      FEMU_RTDB_PATH_PRIORITY_AT(path->text, path->len - 9)))
+{
+  /* The last key is the bytes after the last `/`; `.priority` holds no `/`, so it is the last key exactly when the
+   * text ends in it right after the start or a `/`. */
+  if (path->depth == 0U || path->len < 9U) {
+    return false;
+  }
+  size_t at = (size_t)path->len - 9U;
+  if (at > 0U && path->text[at - 1U] != '/') {
+    return false;
+  }
+  return path->text[at] == '.' && path->text[at + 1U] == 'p' && path->text[at + 2U] == 'r' &&
+         path->text[at + 3U] == 'i' && path->text[at + 4U] == 'o' && path->text[at + 5U] == 'r' &&
+         path->text[at + 6U] == 'i' && path->text[at + 7U] == 't' && path->text[at + 8U] == 'y';
+}
+
+/* The number of `/` bytes the text starts with. */
+static size_t leading_slashes(const femu_rtdb_path_t *path)
+  _requires(path->len <= 1537)
+  _ensures(return <= path->len && _forall(size_t j, j < return ==> path->text[j] == 47))
+  _ensures(return < path->len ==> path->text[return] != 47)
+{
+  size_t n = path->len;
+  for (size_t i = 0U; i < n; i++)
+    _invariant(i <= n && n == path->len && n <= 1537)
+    _invariant(_forall(size_t j, j < i ==> path->text[j] == 47))
+  {
+    if (path->text[i] != '/') {
+      return i;
+    }
+  }
+  return n;
+}
+
+bool femu_rtdb_path_is_info(const femu_rtdb_path_t *path)
+  _requires(path->len <= 1537)
+  _ensures(return == _exists(size_t s, s + 5 <= path->len && _forall(size_t j, j < s ==> path->text[j] == 47) &&
+                                       FEMU_RTDB_PATH_INFO_AT(path->text, s) &&
+                                       (s + 5 == path->len || path->text[s + 5] == 47)))
+{
+  /* The first key starts after the leading slashes and ends at the next `/`; `.info` holds no `/`. */
+  size_t n = path->len;
+  size_t s = leading_slashes(path);
+  if (n - s < 5U) {
+    return false;
+  }
+  if (n - s > 5U && path->text[s + 5U] != '/') {
+    return false;
+  }
+  return path->text[s] == '.' && path->text[s + 1U] == 'i' && path->text[s + 2U] == 'n' &&
+         path->text[s + 3U] == 'f' && path->text[s + 4U] == 'o';
+}
+
+size_t femu_rtdb_path_format(const femu_rtdb_path_t *path, _array char *buf, size_t cap)
+  _requires(path->len <= 1537 && buf._length == cap)
+  _ensures(cap < path->len + 2 ==> return == 0)
+  _ensures(cap >= path->len + 2 ==> (return == path->len + 1 && buf[0] == 47 && buf[path->len + 1] == 0))
+  _ensures(cap >= path->len + 2 ==> _forall(size_t k, k < path->len ==> buf[k + 1] == (char)path->text[k]))
+  _ensures(_forall(size_t k, (k < cap && (cap < path->len + 2 || k > path->len + 1)) ==> buf[k] == _old(buf[k])))
+{
+  size_t len = path->len;
+  size_t n = len + 1U;
+  if (cap < n + 1U) {
+    return 0U;
+  }
+  buf[0] = '/';
+  for (size_t i = 0U; i < len; i++)
+    _invariant(i <= len && len == path->len && len <= 1537 && n == len + 1 && cap >= len + 2 && buf._length == cap)
+    _invariant(buf[0] == 47 && _forall(size_t k, k < i ==> buf[k + 1] == (char)path->text[k]))
+    _invariant(_forall(size_t k, (k > i && k < cap) ==> buf[k] == _old(buf[k])))
+  {
+    buf[i + 1U] = (char)path->text[i];
+  }
+  buf[n] = '\0';
+  return n;
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>
 #include <string.h>
 
 #define bytes_equal(a, a_len, lit) femu_rtdb_bytes_is((a), (a_len), FEMU_RTDB_LIT(lit))
-
-bool femu_rtdb_path_contains(const femu_rtdb_path_t *ancestor, const femu_rtdb_path_t *path) {
-  if (ancestor->len > path->len || memcmp(ancestor->text, path->text, ancestor->len) != 0) {
-    return false;
-  }
-  return ancestor->len == 0U || ancestor->len == path->len || path->text[ancestor->len] == '/';
-}
 
 bool femu_rtdb_path_equal(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b) {
   return a->len == b->len && memcmp(a->text, b->text, a->len) == 0;
@@ -241,6 +346,12 @@ femu_rtdb_err_t femu_rtdb_path_child(const femu_rtdb_path_t *path, const uint8_t
   return FEMU_RTDB_OK;
 }
 
+
+
+
+
+
+
 femu_rtdb_err_t femu_rtdb_path_join(const femu_rtdb_path_t *path, const femu_rtdb_path_t *relative,
                                     femu_rtdb_path_t *out) {
   size_t sep = path->len > 0U && relative->len > 0U ? 1U : 0U;
@@ -259,32 +370,6 @@ femu_rtdb_err_t femu_rtdb_path_join(const femu_rtdb_path_t *path, const femu_rtd
   out->len = (uint16_t)total;
   out->depth = (uint16_t)(path->depth + relative->depth);
   return FEMU_RTDB_OK;
-}
-
-
-bool femu_rtdb_path_is_priority(const femu_rtdb_path_t *path) {
-  const uint8_t *key;
-  size_t key_len;
-  return femu_rtdb_path_last(path, &key, &key_len) && bytes_equal(key, key_len, FEMU_RTDB_PRIORITY_KEY);
-}
-
-bool femu_rtdb_path_is_info(const femu_rtdb_path_t *path) {
-  const uint8_t *key;
-  size_t key_len;
-  return femu_rtdb_path_key(path, 0U, &key, &key_len) && bytes_equal(key, key_len, FEMU_RTDB_INFO_KEY);
-}
-
-
-
-size_t femu_rtdb_path_format(const femu_rtdb_path_t *path, char *buf, size_t cap) {
-  size_t n = (size_t)path->len + 1U;
-  if (cap < n + 1U) {
-    return 0U;
-  }
-  buf[0] = '/';
-  memcpy(buf + 1, path->text, path->len);
-  buf[n] = '\0';
-  return n;
 }
 
 static int cmp_path_ptrs(const void *x, const void *y) {

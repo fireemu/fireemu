@@ -25,18 +25,11 @@
 #include "femu_dec2flt.h"
 
 #include "femu_rtdb_rules_java_chars.h"
+#include "femu_rtdb_rules_parse_scan.h"
+#include "femu_rtdb_rules_punct_scan.h"
+#include "femu_rtdb_rules_token_scan.h"
 
 /* --- Character classes --- */
-
-bool femu_rtdb_rules_java_identifier_start(uint32_t cp) {
-  _ghost_stmt(RtdbJavaIdentifierStartRanges.apart ());
-  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaIdentifierStart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_START_COUNT, cp);
-}
-
-bool femu_rtdb_rules_java_identifier_part(uint32_t cp) {
-  _ghost_stmt(RtdbJavaIdentifierPartRanges.apart ());
-  FEMU_RTDB_RULES_RANGES_SEARCH(kFemuRtdbRulesJavaIdentifierPart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, cp);
-}
 
 bool femu_rtdb_rules_java_space_separator(uint32_t cp) {
   _ghost_stmt(RtdbJavaSpaceSeparatorRanges.apart ());
@@ -75,22 +68,10 @@ static bool is_octal_digit(uint32_t c)
 
 /* --- Tokens --- */
 
-typedef enum { TOK_NUMBER, TOK_STR, TOK_STR_UNITS, TOK_REGEX, TOK_NAME, TOK_PUNCT, TOK_END } tok_kind_t;
-
-/* The operators and punctuators of Rhino 1.7R4, longest first; `>` last, where a `>` is wanted. The rules refuse
- * most of them, but only once the whole expression is read, so they are read as there. */
-#define PUNCT_COUNT 49U
-static const char *const kPunct[PUNCT_COUNT] = {
-    ">>>=", "===", "!==", ">>>", "<<=", ">>=", "--", "++", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=",
-    "-=",   "*=",  "/=",  "%=",  "&=",  "|=",  "^=", "(",  ")",  "[",  "]",  "{",  "}",  ".",  ",",  ";",  "?",
-    ":",    "!",   "+",   "-",   "*",   "/",   "%",  "<",  "=",  "&",  "|",  "^",  "~",  "@",  ">",
-};
-
-/* The punctuators that end without the reader looking at the character after them. */
-static const char *const kNoLookahead[] = {
-    "(",  ")",  "[",    "]",   "{",   "}",  ",",  ";",  "?",  "~",  "@",  "===", "!==", "&&", "||",
-    "<=", ">=", "++",   "--",  ">>>=", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=",  "&=",  "|=", "^=",
-};
+/* The texts of femu_rtdb_rules_punct_t. */
+#define PUNCT_COUNT ((uint8_t)FEMU_RTDB_RULES_PUNCT_COUNT)
+#define PUNCT_TEXT(name, text) text,
+static const char *const kPunct[FEMU_RTDB_RULES_PUNCT_COUNT] = {FEMU_RTDB_RULES_PUNCTS(PUNCT_TEXT)};
 
 /* The characters the reader takes as (the start of) a punctuator. */
 static const char kPunctuatorChars[] = ";[](){},?:.|^&=!<>*/%~+-@";
@@ -110,7 +91,7 @@ static const char *const kKeywords[] = {
 
 typedef struct {
   uint8_t kind;  /* tok_kind_t */
-  uint8_t punct; /* index into kPunct */
+  uint8_t punct; /* femu_rtdb_rules_punct_t */
   uint8_t ignore_case;
   uint32_t start;
   uint32_t text_off;
@@ -424,13 +405,6 @@ static uint32_t lex_next_is(parser_t *p, uint32_t a, uint32_t b)
   return taken;
 }
 
-/* The value of `len` digits in `radix`, accumulated in a double as the JavaScript reader does. */
-static double radix_value(const uint8_t *digits, size_t len, uint32_t radix) {
-  double value = 0.0;
-  for (size_t i = 0U; i < len; i++) value = value * (double)radix + (double)femu_rtdb_rules_hex_value(digits[i]);
-  return value;
-}
-
 /* A number: decimal (`1`, `1.5`, `.5`, `1.`, `1e3`), hexadecimal (`0x10`) or legacy octal (`010`). The digits are
  * collected past the end of the pool and dropped again. */
 static bool lex_number(parser_t *p, size_t start, token_t *out) {
@@ -444,7 +418,7 @@ static bool lex_number(parser_t *p, size_t start, token_t *out) {
       /* Read into a double, as there: any length, and `0x` alone is NaN. */
       size_t count = lex_digits(p, 16U);
       if (p->failed) return false;
-      out->number = count == 0U ? (double)NAN : radix_value(p->pool + mark, count, 16U);
+      out->number = count == 0U ? (double)NAN : femu_rtdb_rules_radix_value(p->pool + mark, count, 16U);
       p->pool_len = mark;
       return true;
     }
@@ -460,7 +434,7 @@ static bool lex_number(parser_t *p, size_t start, token_t *out) {
       }
     }
     if (count != 0U) {
-      out->number = radix_value(p->pool + mark, count, 8U);
+      out->number = femu_rtdb_rules_radix_value(p->pool + mark, count, 8U);
       p->pool_len = mark;
       return true;
     }
@@ -489,23 +463,6 @@ static bool lex_number(parser_t *p, size_t start, token_t *out) {
   if (!parsed) {
     fail_at(p, after_lookahead(p, p->at), "invalid number");
     return false;
-  }
-  return true;
-}
-
-/* Up to `n` hex digits of an escape, each read past format characters, appended to `digits`; whether all `n` were
- * there, and then their value. Short of them the reader stays at the character that is no digit; the format
- * characters before it are gone. */
-static bool lex_hex(parser_t *p, size_t n, uint32_t *digits, size_t *count, uint32_t *value) {
-  *count = 0U;
-  *value = 0U;
-  for (size_t i = 0U; i < n; i++) {
-    skip_format(p);
-    uint32_t digit = has_char(p, p->at) ? femu_rtdb_rules_hex_value(p->chars[p->at]) : 16U;
-    if (digit >= 16U) return false;
-    digits[(*count)++] = p->chars[p->at];
-    *value = *value * 16U + digit;
-    p->at++;
   }
   return true;
 }
@@ -582,7 +539,7 @@ static bool lex_string(parser_t *p, size_t start, uint32_t quote, token_t *out) 
     } else if (escaped == 'u' || escaped == 'x') {
       uint32_t digits[4];
       size_t count;
-      if (!lex_hex(p, escaped == 'u' ? 4U : 2U, digits, &count, &code)) {
+      if (!femu_rtdb_lex_hex(p->chars, p->n, p->at, escaped == 'u' ? 4U : 2U, digits, &count, &code, &p->at)) {
         if (!units_push(p, &len, escaped)) return false;
         for (size_t i = 0U; i < count; i++) {
           if (!units_push(p, &len, digits[i])) return false;
@@ -1332,9 +1289,9 @@ static bool lex_next(parser_t *p, bool regex_allowed, token_t *out) {
 
 /* --- Parser --- */
 
-static bool tok_is(const token_t *token, const char *punct) {
-  return token->kind == TOK_PUNCT && strcmp(kPunct[token->punct], punct) == 0;
-}
+/* Whether `token` is the punctuator FEMU_RTDB_RULES_PUNCT_<name>. */
+#define TOK_IS(token, name) TOK_IS_PUNCT(token, FEMU_RTDB_RULES_PUNCT_##name)
+#define TOK_IS_PUNCT(token, number) ((token)->kind == TOK_PUNCT && (token)->punct == (number))
 
 #define tok_name_is(p, token, name) \
   ((token)->kind == TOK_NAME &&       \
@@ -1354,9 +1311,9 @@ static const token_t *peek(parser_t *p) {
   return &p->peek_tok;
 }
 
-static bool peek_is(parser_t *p, const char *punct) {
+static bool peek_is(parser_t *p, femu_rtdb_rules_punct_t punct) {
   const token_t *token = peek(p);
-  return token != NULL && tok_is(token, punct);
+  return token != NULL && TOK_IS_PUNCT(token, punct);
 }
 
 /* Reads the next token into `*out`. */
@@ -1367,15 +1324,15 @@ static bool next(parser_t *p, token_t *out) {
   p->last_end = p->peek_end;
   /* After an operand a `/` divides; after an operator or `(` it starts a regex. */
   p->regex_next = !(out->kind == TOK_NUMBER || out->kind == TOK_STR || out->kind == TOK_STR_UNITS ||
-                    out->kind == TOK_REGEX || out->kind == TOK_NAME || tok_is(out, ")") || tok_is(out, "]"));
+                    out->kind == TOK_REGEX || out->kind == TOK_NAME || TOK_IS(out, RPAREN) || TOK_IS(out, RBRACKET));
   return true;
 }
 
 /* Takes the next token when it is `punct`; `*eaten` says whether. False when the parse failed. */
-static bool eat(parser_t *p, const char *punct, bool *eaten) {
+static bool eat(parser_t *p, femu_rtdb_rules_punct_t punct, bool *eaten) {
   const token_t *token = peek(p);
   if (token == NULL) return false;
-  *eaten = tok_is(token, punct);
+  *eaten = TOK_IS_PUNCT(token, punct);
   if (!*eaten) return true;
   token_t taken;
   return next(p, &taken);
@@ -1383,49 +1340,24 @@ static bool eat(parser_t *p, const char *punct, bool *eaten) {
 
 /* Where the official emulator's JavaScript parser reports an error at `token`, which ends at `end`: its end, one
  * further after a token that needs lookahead to end. */
-static size_t rhino_end_of(const parser_t *p, const token_t *token, size_t end) {
-  size_t at = token->start;
-  switch ((tok_kind_t)token->kind) {
-    case TOK_END:
-      return at;
-    case TOK_PUNCT:
-      for (size_t i = 0U; i < sizeof(kNoLookahead) / sizeof(kNoLookahead[0]); i++) {
-        if (strcmp(kPunct[token->punct], kNoLookahead[i]) == 0) return end;
-      }
-      return after_lookahead(p, end);
-    case TOK_NAME:
-      return after_lookahead(p, end);
-    case TOK_STR:
-    case TOK_STR_UNITS:
-      /* The closing quote ends it. */
-      return femu_rtdb_lex_quoted_end(p->chars, p->n, at);
-    case TOK_NUMBER:
-    case TOK_REGEX: {
-      /* A number runs over its digits, point and exponent. */
-      bool number = token->kind == TOK_NUMBER;
-      size_t e = at + 1U;
-      while (e < p->n && (femu_rtdb_rules_java_identifier_part(p->chars[e]) || (number && p->chars[e] == '.'))) e++;
-      return after_lookahead(p, e);
-    }
-  }
-  return end;
-}
-
-static size_t rhino_end(const parser_t *p, const token_t *token) { return rhino_end_of(p, token, p->last_end); }
+#define RHINO_END_OF(p, token, end)                                                                                    \
+  femu_rtdb_rules_token_end((p)->chars, (p)->n, kFemuRtdbRulesJavaIdentifierPart,                                      \
+                            FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, (token)->kind, (token)->punct, (token)->start, (end))
+static size_t rhino_end(const parser_t *p, const token_t *token) { return RHINO_END_OF(p, token, p->last_end); }
 
 /* Where the reader stands once it has read the next token: after an operand it has looked at what follows. */
 static bool after_next(parser_t *p, size_t *out) {
   const token_t *token = peek(p);
   if (token == NULL) return false;
-  *out = rhino_end_of(p, token, p->peek_end);
+  *out = RHINO_END_OF(p, token, p->peek_end);
   return true;
 }
 
 /* The closing `)` or `]` of a group, call or array, refused with the official emulator's text otherwise. */
-static bool close_with(parser_t *p, const char *closer, const char *message) {
+static bool close_with(parser_t *p, femu_rtdb_rules_punct_t closer, const char *message) {
   token_t token;
   if (!next(p, &token)) return false;
-  if (tok_is(&token, closer)) return true;
+  if (TOK_IS_PUNCT(&token, closer)) return true;
   fail_at(p, rhino_end(p, &token), message);
   return false;
 }
@@ -1488,11 +1420,11 @@ static bool parse_statement(parser_t *p, size_t *out_at, uint32_t *out_expr);
 static uint32_t parse_expression_list(parser_t *p) {
   uint32_t first = parse_assignment(p);
   if (first == FEMU_RTDB_RULES_NONE) return first;
-  if (!peek_is(p, ",")) return p->failed ? FEMU_RTDB_RULES_NONE : first;
+  if (!peek_is(p, FEMU_RTDB_RULES_PUNCT_COMMA)) return p->failed ? FEMU_RTDB_RULES_NONE : first;
   size_t end = p->nodes[first].end;
   for (;;) {
     bool eaten;
-    if (!eat(p, ",", &eaten)) return FEMU_RTDB_RULES_NONE;
+    if (!eat(p, FEMU_RTDB_RULES_PUNCT_COMMA, &eaten)) return FEMU_RTDB_RULES_NONE;
     if (!eaten) break;
     uint32_t item = parse_assignment(p);
     if (item == FEMU_RTDB_RULES_NONE) return item;
@@ -1507,9 +1439,9 @@ static bool parse_xml_attribute(parser_t *p, size_t *out_at) {
   token_t token;
   if (!next(p, &token)) return false;
   *out_at = token.start;
-  if (token.kind == TOK_NAME || tok_is(&token, "*")) return true;
-  if (tok_is(&token, "[")) {
-    return parse_expression_list(p) != FEMU_RTDB_RULES_NONE && close_with(p, "]", "missing ] in index expression");
+  if (token.kind == TOK_NAME || TOK_IS(&token, MUL)) return true;
+  if (TOK_IS(&token, LBRACKET)) {
+    return parse_expression_list(p) != FEMU_RTDB_RULES_NONE && close_with(p, FEMU_RTDB_RULES_PUNCT_RBRACKET, "missing ] in index expression");
   }
   fail_at(p, rhino_end(p, &token), "missing name after .@");
   return false;
@@ -1520,21 +1452,21 @@ static bool parse_object_literal(parser_t *p) {
   for (;;) {
     token_t token;
     if (!next(p, &token)) return false;
-    if (tok_is(&token, "}")) return true;
+    if (TOK_IS(&token, RBRACE)) return true;
     if (!(token.kind == TOK_NAME || token.kind == TOK_STR || token.kind == TOK_STR_UNITS ||
           token.kind == TOK_NUMBER)) {
       fail_at(p, rhino_end(p, &token), "invalid property id");
       return false;
     }
     if (!next(p, &token)) return false;
-    if (!tok_is(&token, ":")) {
+    if (!TOK_IS(&token, COLON)) {
       fail_at(p, rhino_end(p, &token), "missing : after property id");
       return false;
     }
     if (parse_assignment(p) == FEMU_RTDB_RULES_NONE) return false;
     if (!next(p, &token)) return false;
-    if (tok_is(&token, "}")) return true;
-    if (!tok_is(&token, ",")) {
+    if (TOK_IS(&token, RBRACE)) return true;
+    if (!TOK_IS(&token, COMMA)) {
       fail_at(p, rhino_end(p, &token), "missing } after property list");
       return false;
     }
@@ -1586,21 +1518,21 @@ static uint32_t parse_primary(parser_t *p) {
     case TOK_PUNCT:
       break;
   }
-  if (tok_is(&token, "(")) {
+  if (TOK_IS(&token, LPAREN)) {
     uint32_t inner = parse_expression_list(p);
-    if (inner == FEMU_RTDB_RULES_NONE || !close_with(p, ")", "missing ) in parenthetical")) {
+    if (inner == FEMU_RTDB_RULES_NONE || !close_with(p, FEMU_RTDB_RULES_PUNCT_RPAREN, "missing ) in parenthetical")) {
       return FEMU_RTDB_RULES_NONE;
     }
     p->nodes[inner].start = (uint32_t)at;
     p->nodes[inner].end = (uint32_t)p->last_end;
     return inner;
   }
-  if (tok_is(&token, "[")) {
+  if (TOK_IS(&token, LBRACKET)) {
     /* The items are collected first: the node is made once the literal is read, as there. */
     uint32_t first = FEMU_RTDB_RULES_NONE, last = FEMU_RTDB_RULES_NONE, count = 0U;
     for (;;) {
       bool eaten;
-      if (!eat(p, "]", &eaten)) return FEMU_RTDB_RULES_NONE;
+      if (!eat(p, FEMU_RTDB_RULES_PUNCT_RBRACKET, &eaten)) return FEMU_RTDB_RULES_NONE;
       if (eaten) break;
       const token_t *ahead = peek(p);
       if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
@@ -1618,9 +1550,9 @@ static uint32_t parse_primary(parser_t *p) {
       }
       last = item;
       count++;
-      if (!eat(p, ",", &eaten)) return FEMU_RTDB_RULES_NONE;
+      if (!eat(p, FEMU_RTDB_RULES_PUNCT_COMMA, &eaten)) return FEMU_RTDB_RULES_NONE;
       if (!eaten) {
-        if (!close_with(p, "]", "missing ] after element list")) return FEMU_RTDB_RULES_NONE;
+        if (!close_with(p, FEMU_RTDB_RULES_PUNCT_RBRACKET, "missing ] after element list")) return FEMU_RTDB_RULES_NONE;
         break;
       }
     }
@@ -1631,12 +1563,12 @@ static uint32_t parse_primary(parser_t *p) {
     p->nodes[node].child_count = count;
     return node;
   }
-  if (tok_is(&token, "{")) {
+  if (TOK_IS(&token, LBRACE)) {
     if (!parse_object_literal(p)) return FEMU_RTDB_RULES_NONE;
     refuse(p, at, p->last_end, format_message("Rule expressions may not contain object literals."));
     return new_node(p, FEMU_RTDB_RULES_EXPR_NULL, at, at, p->last_end);
   }
-  if (tok_is(&token, "@")) {
+  if (TOK_IS(&token, AT)) {
     /* `@name`, an XML attribute, refused where its name starts. */
     size_t name;
     if (!parse_xml_attribute(p, &name)) return FEMU_RTDB_RULES_NONE;
@@ -1647,13 +1579,6 @@ static uint32_t parse_primary(parser_t *p) {
   return FEMU_RTDB_RULES_NONE;
 }
 
-/* Whether `operand` is one `++` and `--` may change (the reader refuses any other): a name, member, index or call. */
-static bool assignable(const parser_t *p, uint32_t operand) {
-  uint8_t kind = p->nodes[operand].kind;
-  return kind == FEMU_RTDB_RULES_EXPR_NAME || kind == FEMU_RTDB_RULES_EXPR_MEMBER ||
-         kind == FEMU_RTDB_RULES_EXPR_INDEX || kind == FEMU_RTDB_RULES_EXPR_CALL;
-}
-
 /* An operand and its member, index and call steps. Each step is a level the evaluator recurses through. */
 static uint32_t parse_member_expression(parser_t *p) {
   uint32_t expr = parse_primary(p);
@@ -1662,7 +1587,7 @@ static uint32_t parse_member_expression(parser_t *p) {
   for (;;) {
     const token_t *ahead = peek(p);
     if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
-    bool dot = tok_is(ahead, "."), bracket = tok_is(ahead, "["), paren = tok_is(ahead, "(");
+    bool dot = TOK_IS(ahead, DOT), bracket = TOK_IS(ahead, LBRACKET), paren = TOK_IS(ahead, LPAREN);
     if (!dot && !bracket && !paren) {
       p->depth -= steps;
       return expr;
@@ -1674,7 +1599,7 @@ static uint32_t parse_member_expression(parser_t *p) {
     size_t at = p->nodes[expr].at, start = p->nodes[expr].start;
     if (dot) {
       if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
-      if (tok_is(&token, "@")) {
+      if (TOK_IS(&token, AT)) {
         /* `.@name`, an XML attribute. */
         size_t unused;
         if (!parse_xml_attribute(p, &unused)) return FEMU_RTDB_RULES_NONE;
@@ -1696,7 +1621,7 @@ static uint32_t parse_member_expression(parser_t *p) {
       expr = member;
     } else if (bracket) {
       uint32_t index = parse_expression_list(p);
-      if (index == FEMU_RTDB_RULES_NONE || !close_with(p, "]", "missing ] in index expression")) {
+      if (index == FEMU_RTDB_RULES_NONE || !close_with(p, FEMU_RTDB_RULES_PUNCT_RBRACKET, "missing ] in index expression")) {
         return FEMU_RTDB_RULES_NONE;
       }
       bool by_name = p->nodes[index].kind == FEMU_RTDB_RULES_EXPR_STR;
@@ -1716,7 +1641,7 @@ static uint32_t parse_member_expression(parser_t *p) {
     } else {
       uint32_t first = FEMU_RTDB_RULES_NONE, last = FEMU_RTDB_RULES_NONE, count = 0U;
       bool eaten;
-      if (!eat(p, ")", &eaten)) return FEMU_RTDB_RULES_NONE;
+      if (!eat(p, FEMU_RTDB_RULES_PUNCT_RPAREN, &eaten)) return FEMU_RTDB_RULES_NONE;
       while (!eaten) {
         uint32_t argument = parse_assignment(p);
         if (argument == FEMU_RTDB_RULES_NONE) return argument;
@@ -1729,9 +1654,9 @@ static uint32_t parse_member_expression(parser_t *p) {
         last = argument;
         count++;
         bool comma;
-        if (!eat(p, ",", &comma)) return FEMU_RTDB_RULES_NONE;
+        if (!eat(p, FEMU_RTDB_RULES_PUNCT_COMMA, &comma)) return FEMU_RTDB_RULES_NONE;
         if (!comma) {
-          if (!close_with(p, ")", "missing ) after argument list")) return FEMU_RTDB_RULES_NONE;
+          if (!close_with(p, FEMU_RTDB_RULES_PUNCT_RPAREN, "missing ) after argument list")) return FEMU_RTDB_RULES_NONE;
           eaten = true;
         }
       }
@@ -1749,7 +1674,7 @@ static uint32_t parse_member_expression(parser_t *p) {
 }
 
 static const char *update_operand_message(const token_t *op) {
-  return tok_is(op, "--") ? "Invalid decrement operand." : "Invalid increment operand.";
+  return TOK_IS(op, DEC) ? "Invalid decrement operand." : "Invalid increment operand.";
 }
 
 /* A postfix decrement or increment of `expr` on the same line, refused as there. */
@@ -1758,10 +1683,10 @@ static uint32_t parse_postfix(parser_t *p) {
   if (expr == FEMU_RTDB_RULES_NONE) return expr;
   const token_t *ahead = peek(p);
   if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
-  if ((tok_is(ahead, "--") || tok_is(ahead, "++")) && !p->peek_newline) {
+  if ((TOK_IS(ahead, DEC) || TOK_IS(ahead, INC)) && !p->peek_newline) {
     token_t op;
     if (!next(p, &op)) return FEMU_RTDB_RULES_NONE;
-    if (!assignable(p, expr)) {
+    if (!femu_rtdb_rules_assignable(p->nodes[expr].kind)) {
       /* An invalid operand is reported where the operator ends. */
       fail_at(p, p->last_end, update_operand_message(&op));
       return FEMU_RTDB_RULES_NONE;
@@ -1805,22 +1730,22 @@ static uint32_t parse_unary_operand(parser_t *p) {
   if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
   token_t token = *ahead;
   size_t at = token.start;
-  if (tok_is(&token, "!") || tok_is(&token, "-")) {
+  if (TOK_IS(&token, NOT) || TOK_IS(&token, SUB)) {
     if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
     uint32_t operand = parse_unary(p);
     if (operand == FEMU_RTDB_RULES_NONE) return operand;
-    uint32_t node = new_node(p, tok_is(&token, "!") ? FEMU_RTDB_RULES_EXPR_NOT : FEMU_RTDB_RULES_EXPR_NEG, at, at,
+    uint32_t node = new_node(p, TOK_IS(&token, NOT) ? FEMU_RTDB_RULES_EXPR_NOT : FEMU_RTDB_RULES_EXPR_NEG, at, at,
                              p->nodes[operand].end);
     if (node != FEMU_RTDB_RULES_NONE) add_child(p, node, operand);
     return node;
   }
-  if (tok_is(&token, "--") || tok_is(&token, "++")) {
+  if (TOK_IS(&token, DEC) || TOK_IS(&token, INC)) {
     /* The JavaScript reader parses a prefix decrement or increment of a member expression, which the rules refuse
      * where the operator stands; it refuses any other operand itself, once it has read the token after it. */
     if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
     uint32_t operand = parse_member_expression(p);
     if (operand == FEMU_RTDB_RULES_NONE) return operand;
-    if (!assignable(p, operand)) {
+    if (!femu_rtdb_rules_assignable(p->nodes[operand].kind)) {
       size_t where;
       if (after_next(p, &where)) fail_at(p, where, update_operand_message(&token));
       return FEMU_RTDB_RULES_NONE;
@@ -1829,7 +1754,7 @@ static uint32_t parse_unary_operand(parser_t *p) {
            format_message("Rule expressions may not contain '%s' operator.", kPunct[token.punct]));
     return p->failed ? FEMU_RTDB_RULES_NONE : starting_at(p, operand, at);
   }
-  if (tok_is(&token, "~") || tok_is(&token, "+")) {
+  if (TOK_IS(&token, BIT_NOT) || TOK_IS(&token, ADD)) {
     return parse_refused_unary(
         p, at, format_message("Rule expressions may not contain '%s' operator.", kPunct[token.punct]));
   }
@@ -1848,40 +1773,6 @@ static uint32_t parse_unary(parser_t *p) {
   return operand;
 }
 
-/* The binary operator `token` is: its level, and its operator or `*refused` (the text of one the rules refuse). */
-static uint8_t binary_level(const parser_t *p, const token_t *token, int *op, const char **refused) {
-  static const struct {
-    const char *punct;
-    int op;
-    uint8_t level;
-  } kOperators[] = {
-      {"||", FEMU_RTDB_RULES_OP_OR, 1U},  {"&&", FEMU_RTDB_RULES_OP_AND, 2U}, {"|", -1, 3U},
-      {"^", -1, 4U},                      {"&", -1, 5U},                      {"==", FEMU_RTDB_RULES_OP_EQ, 6U},
-      {"===", FEMU_RTDB_RULES_OP_EQ, 6U}, {"!=", FEMU_RTDB_RULES_OP_NE, 6U},  {"!==", FEMU_RTDB_RULES_OP_NE, 6U},
-      {"<", FEMU_RTDB_RULES_OP_LT, 7U},   {"<=", FEMU_RTDB_RULES_OP_LE, 7U},  {">", FEMU_RTDB_RULES_OP_GT, 7U},
-      {">=", FEMU_RTDB_RULES_OP_GE, 7U},  {"<<", -1, 8U},                     {">>", -1, 8U},
-      {">>>", -1, 8U},                    {"+", FEMU_RTDB_RULES_OP_ADD, 9U},  {"-", FEMU_RTDB_RULES_OP_SUB, 9U},
-      {"*", FEMU_RTDB_RULES_OP_MUL, 10U}, {"/", FEMU_RTDB_RULES_OP_DIV, 10U}, {"%", FEMU_RTDB_RULES_OP_REM, 10U},
-  };
-  *refused = NULL;
-  if (token->kind == TOK_PUNCT) {
-    for (size_t i = 0U; i < sizeof(kOperators) / sizeof(kOperators[0]); i++) {
-      if (strcmp(kPunct[token->punct], kOperators[i].punct) == 0) {
-        *op = kOperators[i].op;
-        if (*op < 0) *refused = kOperators[i].punct;
-        return kOperators[i].level;
-      }
-    }
-    return 0U;
-  }
-  if (tok_name_is(p, token, "in") || tok_name_is(p, token, "instanceof")) {
-    *op = -1;
-    *refused = tok_name_is(p, token, "in") ? "in" : "instanceof";
-    return 7U;
-  }
-  return 0U;
-}
-
 static uint32_t parse_binary(parser_t *p, uint8_t min_level) {
   uint32_t left = parse_unary(p);
   if (left == FEMU_RTDB_RULES_NONE) return left;
@@ -1890,9 +1781,17 @@ static uint32_t parse_binary(parser_t *p, uint8_t min_level) {
   for (;;) {
     const token_t *ahead = peek(p);
     if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
-    int op;
-    const char *refused;
-    uint8_t level = binary_level(p, ahead, &op, &refused);
+    /* The binary operator `ahead` is: its level and operator, or in `refused` the text of one the rules refuse. */
+    int op = -1;
+    const char *refused = NULL;
+    uint8_t level = 0U;
+    if (ahead->kind == TOK_PUNCT) {
+      level = femu_rtdb_rules_punct_level(ahead->punct, &op);
+      if (op < 0) refused = kPunct[ahead->punct];
+    } else if (tok_name_is(p, ahead, "in") || tok_name_is(p, ahead, "instanceof")) {
+      level = 7U;
+      refused = ahead->text_len == 2U ? "in" : "instanceof";
+    }
     if (level == 0U || level <= min_level) break;
     token_t token;
     if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
@@ -1934,14 +1833,14 @@ static uint32_t parse_ternary(parser_t *p) {
   uint32_t condition = parse_binary(p, 0U);
   if (condition == FEMU_RTDB_RULES_NONE) return condition;
   bool eaten;
-  if (!eat(p, "?", &eaten)) return FEMU_RTDB_RULES_NONE;
+  if (!eat(p, FEMU_RTDB_RULES_PUNCT_QUESTION, &eaten)) return FEMU_RTDB_RULES_NONE;
   if (!eaten) return condition;
   if (!deeper(p)) return FEMU_RTDB_RULES_NONE;
   uint32_t then = parse_assignment(p);
   if (then == FEMU_RTDB_RULES_NONE) return then;
   token_t token;
   if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
-  if (!tok_is(&token, ":")) {
+  if (!TOK_IS(&token, COLON)) {
     fail_at(p, rhino_end(p, &token), "missing : in conditional expression");
     return FEMU_RTDB_RULES_NONE;
   }
@@ -1957,22 +1856,13 @@ static uint32_t parse_ternary(parser_t *p) {
   return node;
 }
 
-/* Whether `token` assigns (`=`, `+=`, ...), which the rules refuse. */
-static bool is_assignment(const token_t *token) {
-  static const char *const kAssignments[] = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", ">>>="};
-  for (size_t i = 0U; i < sizeof(kAssignments) / sizeof(kAssignments[0]); i++) {
-    if (tok_is(token, kAssignments[i])) return true;
-  }
-  return false;
-}
-
 /* `a = b`, `a += b`, ...: read, and refused once the text is read. */
 static uint32_t parse_assignment(parser_t *p) {
   uint32_t target = parse_ternary(p);
   if (target == FEMU_RTDB_RULES_NONE) return target;
   const token_t *ahead = peek(p);
   if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
-  if (!is_assignment(ahead)) return target;
+  if (ahead->kind != TOK_PUNCT || !femu_rtdb_rules_punct_assigns(ahead->punct)) return target;
   token_t token;
   if (!next(p, &token) || !deeper(p)) return FEMU_RTDB_RULES_NONE;
   uint32_t value = parse_assignment(p);
@@ -1987,8 +1877,8 @@ static bool end_statement(parser_t *p) {
   const token_t *ahead = peek(p);
   if (ahead == NULL) return false;
   token_t token = *ahead;
-  if (tok_is(&token, ";")) return next(p, &token);
-  if (token.kind == TOK_END || tok_is(&token, "}") || p->peek_newline) return true;
+  if (TOK_IS(&token, SEMICOLON)) return next(p, &token);
+  if (token.kind == TOK_END || TOK_IS(&token, RBRACE) || p->peek_newline) return true;
   if (!next(p, &token)) return false;
   fail_at(p, rhino_end(p, &token), "missing ; before statement");
   return false;
@@ -2003,13 +1893,13 @@ static bool parse_statement(parser_t *p, size_t *out_at, uint32_t *out_expr) {
   size_t at = token.start;
   *out_at = at;
   *out_expr = FEMU_RTDB_RULES_NONE;
-  if (tok_is(&token, ";")) return next(p, &token);
-  if (tok_is(&token, "{")) {
+  if (TOK_IS(&token, SEMICOLON)) return next(p, &token);
+  if (TOK_IS(&token, LBRACE)) {
     if (!next(p, &token) || !deeper(p)) return false;
     for (;;) {
       ahead = peek(p);
       if (ahead == NULL) return false;
-      if (tok_is(ahead, "}")) {
+      if (TOK_IS(ahead, RBRACE)) {
         if (!next(p, &token)) return false;
         break;
       }
@@ -2030,7 +1920,7 @@ static bool parse_statement(parser_t *p, size_t *out_at, uint32_t *out_expr) {
   if (p->nodes[expr].kind == FEMU_RTDB_RULES_EXPR_NAME && p->nodes[expr].at == at && p->nodes[expr].start == at) {
     ahead = peek(p);
     if (ahead == NULL) return false;
-    if (tok_is(ahead, ":")) {
+    if (TOK_IS(ahead, COLON)) {
       size_t inner_at;
       uint32_t inner_expr;
       if (!next(p, &token) || !deeper(p) || !parse_statement(p, &inner_at, &inner_expr)) return false;
@@ -2041,52 +1931,6 @@ static bool parse_statement(parser_t *p, size_t *out_at, uint32_t *out_expr) {
   if (!end_statement(p)) return false;
   *out_expr = expr;
   return true;
-}
-
-/* Where an error of the reader stands in the expression, counted as Rhino's reader counts it: from the start of the
- * line it is on (the character after the last line terminator it read, a CR LF being one terminator), in UTF-16
- * units, and one less while the last character it read is that terminator (`TokenStream.getOffset`). The rules check
- * places that offset from the start of the expression, so the answer is the character (and whether its second UTF-16
- * unit) the offset falls on there. */
-static void on_line(parser_t *p) {
-  size_t at = p->error_at < p->n ? p->error_at : p->n;
-  size_t last = SIZE_MAX;
-  for (size_t i = at; i > 0U; i--) {
-    if (is_line_terminator(p->chars[i - 1U])) {
-      last = i - 1U;
-      break;
-    }
-  }
-  if (last == SIZE_MAX) return;
-  /* The reader has read a character of the new line unless it stands at the second unit of a character, or right
-   * after the terminator. */
-  bool just_read = !p->error_second_unit && last + 1U == at;
-  size_t line_start = last + 1U;
-  if (just_read) {
-    size_t sequence_start = (last > 0U && p->chars[last - 1U] == '\r' && p->chars[last] == '\n') ? last - 1U : last;
-    line_start = 0U;
-    for (size_t i = sequence_start; i > 0U; i--) {
-      if (is_line_terminator(p->chars[i - 1U])) {
-        line_start = i;
-        break;
-      }
-    }
-  }
-  size_t offset = 0U;
-  for (size_t i = line_start; i < at; i++) offset += femu_rtdb_rules_utf16_len(p->chars[i]);
-  offset += p->error_second_unit ? 1U : 0U;
-  offset -= just_read ? 1U : 0U;
-  /* The character the offset falls on, counting from the start of the expression. */
-  size_t start = 0U;
-  for (size_t index = 0U; index < p->n; index++) {
-    size_t end = start + femu_rtdb_rules_utf16_len(p->chars[index]);
-    if (offset < end) {
-      p->error_at = (uint32_t)index;
-      p->error_second_unit = offset > start;
-      return;
-    }
-    start = end;
-  }
 }
 
 /* The depth of the tree below `root` (a leaf is 1): how deep the checker and the evaluator recurse. Walked with a
@@ -2135,7 +1979,13 @@ static uint32_t parse_script(parser_t *p) {
   }
   if (p->failed) {
     /* The reader reports its own errors at an offset in the line it stands on. */
-    if (!p->oom) on_line(p);
+    if (!p->oom) {
+      size_t place;
+      bool second;
+      femu_rtdb_rules_error_place(p->chars, p->n, p->error_at, p->error_second_unit, &place, &second);
+      p->error_at = (uint32_t)place;
+      p->error_second_unit = second;
+    }
     return FEMU_RTDB_RULES_NONE;
   }
   if (count > 1U) {

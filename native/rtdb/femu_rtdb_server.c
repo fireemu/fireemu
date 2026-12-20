@@ -19,6 +19,7 @@
 #include "femu_rtdb_ws.h"
 #include "femu_rtdb_sse_query.h"
 #include "femu_rtdb_sse_value.h"
+#include "femu_rtdb_stream_scan.h"
 
 /* The tag the reference mixes into the daemon seed for push ids (`cfg.seed ^ 0x5254_4442`), over its default seed:
  * `daemon.seed` is not carried by this build's configuration yet. */
@@ -296,15 +297,6 @@ static void rtdb_recheck_anonymous(void *ctx, femu_slice_t ns) {
   }
 }
 
-/* Both paths are normalized and location contains path. The formatted suffix includes its opening slash. */
-static femu_slice_t stream_event_path(const femu_rtdb_path_t *location, const femu_rtdb_path_t *path,
-                                      char text[FEMU_RTDB_PATH_CAP_BYTES + 2U]) {
-  if (location->len == path->len) return femu_slice_from_cstr("/");
-  size_t len = femu_rtdb_path_format(path, text, FEMU_RTDB_PATH_CAP_BYTES + 2U);
-  size_t skip = femu_rtdb_path_suffix_offset(location->len);
-  return femu_slice_from_bytes((const uint8_t *)text + skip, len - skip);
-}
-
 static bool rtdb_view_has_child(const femu_rtdb_json_t *view, femu_slice_t child) {
   if (view->kind != FEMU_RTDB_JSON_OBJECT) return false;
   for (size_t i = 0U; i < view->count; i++) {
@@ -335,7 +327,8 @@ static bool rtdb_stream_filter_change(rtdb_server_t *server, const rtdb_subscrip
     if (changed != NULL && femu_rtdb_path_key(changed, femu_rtdb_path_depth(&sub->path), &key, &key_len)) {
       femu_slice_t child = femu_slice_from_bytes(key, key_len);
       if (rtdb_view_has_child(old_view, child) && rtdb_view_has_child(new_view, child)) {
-        relative = stream_event_path(&sub->path, changed, printed);
+        relative = femu_slice_from_bytes((const uint8_t *)printed,
+                                         femu_rtdb_stream_event_path(&sub->path, changed, printed));
         ok = (femu_rtdb_path_is_priority(changed)
                   ? femu_rtdb_json_written_priority_at(after, changed, &arena, &value)
                   : femu_rtdb_json_output(after, changed, sub->format, &arena, &value)) == FEMU_RTDB_OK;
@@ -388,7 +381,8 @@ static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t 
     femu_slice_t relative = femu_slice_from_cstr("/");
     const femu_rtdb_json_t *value = new_view;
     if (inside) {
-      relative = stream_event_path(&sub->path, path, printed);
+      relative = femu_slice_from_bytes((const uint8_t *)printed,
+                                       femu_rtdb_stream_event_path(&sub->path, path, printed));
       ok = femu_rtdb_json_output(after, path, sub->format, &arena, &value) == FEMU_RTDB_OK;
     }
     ok = ok && femu_rtdb_sse_event(false, relative, value, &event) &&
@@ -469,7 +463,10 @@ static bool rtdb_stream_patch_entries(rtdb_server_t *server, const rtdb_subscrip
   femu_rtdb_text_t event = {0};
   if (ok) {
     char text[FEMU_RTDB_PATH_CAP_BYTES + 2U];
-    femu_slice_t path = contain_base ? stream_event_path(&sub->path, base, text) : femu_slice_from_cstr("/");
+    femu_slice_t path = femu_slice_from_cstr("/");
+    if (contain_base) {
+      path = femu_slice_from_bytes((const uint8_t *)text, femu_rtdb_stream_event_path(&sub->path, base, text));
+    }
     femu_rtdb_json_t data = {.kind = FEMU_RTDB_JSON_OBJECT, .count = at, .members = members};
     ok = femu_rtdb_sse_event(true, path, &data, &event) &&
          femu_product_stream_enqueue_owned(server->srv, sub->conn, &event.bytes, event.len, event.cap);

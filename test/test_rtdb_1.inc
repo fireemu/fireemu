@@ -552,6 +552,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_1_int_keys_and_order(void) {
   /* Bytes that are not UTF-8 compare by bytes where they differ. */
   CHECK(femu_rtdb_utf16_cmp(RT1_S("a\xff"), RT1_S("a\xfe")) == 1);
   CHECK(femu_rtdb_utf16_cmp(RT1_S("\x80"), RT1_S("a")) == 1);
+  /* The same character, then stray continuation bytes: the bytes decide, the same way from both sides. */
+  CHECK(femu_rtdb_utf16_cmp(RT1_S("\xc3\xa9\x80"), RT1_S("\xc3\xa9\x81")) == -1);
+  CHECK(femu_rtdb_utf16_cmp(RT1_S("\xc3\xa9\x81"), RT1_S("\xc3\xa9\x80")) == 1);
   /* utf16_rank */
   CHECK(femu_rtdb_utf16_rank(0U) == 0U && femu_rtdb_utf16_rank(0xD7FFU) == 0xD7FFU);
   CHECK(femu_rtdb_utf16_rank(0x10000U) == 0xD800U && femu_rtdb_utf16_rank(0x10FFFFU) == 0x10D7FFU);

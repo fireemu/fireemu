@@ -84,8 +84,16 @@ size_t femu_rtdb_rules_number_text(double n, char out[32]);
 bool femu_rtdb_rules_java_case(const uint8_t *text, size_t len, bool lower, size_t room, uint8_t **out,
                                size_t *out_len);
 
-/* `java_int`: `text` as Java's `Integer.parseInt` reads it (a sign, then decimal digits of any script). */
-bool femu_rtdb_rules_java_int(const uint8_t *text, size_t len, int32_t *out);
+#ifndef C2PULSE
+#include "femu_rtdb_rules_java_int_scan.h"
+#include "femu_rtdb_rules_string_case.h"
+/* `java_int`: `text` as Java's `Integer.parseInt` reads it (a sign, then decimal digits of any script): the proved
+ * femu_rtdb_rules_java_int_digits over the table of Java's decimal digits. `*out` is 0 when it is refused. */
+#define femu_rtdb_rules_java_int(text, len, out)                                                              \
+  femu_rtdb_rules_java_int_digits(&kFemuRtdbRulesDecimalDigit[0][0],                                          \
+                                  sizeof(kFemuRtdbRulesDecimalDigit) / sizeof(kFemuRtdbRulesDecimalDigit[0]), \
+                                  (text), (len), (out))
+#endif
 
 /* `charge` (C-with-PAL kernel): whether `amount` more units keep the work `work` within FEMU_RTDB_RULES_MAX_WORK;
  * a charge that does not fit adds nothing and is an error. */

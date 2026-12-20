@@ -57,7 +57,19 @@ bool femu_rtdb_namespace_route(bool has_ns, femu_slice_t ns, bool has_host, femu
                                uint8_t *out, size_t cap, size_t *out_len);
 
 /* `project_of`: the project a namespace belongs to: `<project>` of `<project>-default-rtdb`, else the name itself. */
-femu_slice_t femu_rtdb_namespace_project(femu_slice_t ns);
+#define femu_rtdb_namespace_project(ns) \
+  femu_slice_from_bytes((ns).ptr, femu_rtdb_namespace_project_len((ns).ptr, (ns).len))
+
+/* The length of that project: `len` less the 13 bytes of `-default-rtdb` (45 100 101 102 97 117 108 116 45 114 116 100
+ * 98) when the name ends with them and is longer. */
+size_t femu_rtdb_namespace_project_len(_array const uint8_t *ns, size_t len)
+  _requires(ns._length >= len)
+  _ensures(return == len || (len > 13 && return == len - 13))
+  _ensures(len > 13 ==> ((return == len - 13) ==
+                         (ns[len - 13] == 45 && ns[len - 12] == 100 && ns[len - 11] == 101 && ns[len - 10] == 102 &&
+                          ns[len - 9] == 97 && ns[len - 8] == 117 && ns[len - 7] == 108 && ns[len - 6] == 116 &&
+                          ns[len - 5] == 45 && ns[len - 4] == 114 && ns[len - 3] == 116 && ns[len - 2] == 100 &&
+                          ns[len - 1] == 98)));
 
 /* Whether a byte may appear in a namespace name: an ASCII letter, a digit or (`first` false) a hyphen. */
 bool femu_rtdb_namespace_byte_ok(uint8_t b, bool first)

@@ -321,7 +321,7 @@ verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
 INC="$INC -Inative/rtdb"
 verify_kernel "femu_rtdb_regex_optional" "native/rtdb/femu_rtdb_rules_regex.c" femu_rtdb_rules_regex_optional_subsets femu_rtdb_rules_regex_finite_subsets femu_rtdb_rules_regex_run_target femu_rtdb_rules_regex_run_aligned femu_rtdb_rules_regex_tail_source femu_rtdb_regex_contains
 verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \
-  femu_rtdb_key_byte_forbidden femu_rtdb_key_find_forbidden femu_rtdb_key_int_value femu_rtdb_int_key_cmp femu_rtdb_utf16_rank decode_at femu_rtdb_utf16_cmp
+  femu_rtdb_key_byte_forbidden femu_rtdb_key_find_forbidden femu_rtdb_key_int_value femu_rtdb_int_key_cmp femu_rtdb_utf16_rank decode_at char_start order_at femu_rtdb_utf16_cmp
 verify_kernel "femu_rtdb_path" "native/rtdb/femu_rtdb_path.c" \
   femu_rtdb_path_joined_bytes femu_rtdb_within_limit femu_rtdb_path_suffix_offset
 verify_kernel "femu_rtdb_push_id" "native/rtdb/femu_rtdb_push_id.c" \
@@ -484,7 +484,6 @@ verify_kernel "femu_dec2flt_shift" "native/base/femu_dec2flt_scan.h" femu_dec2fl
 verify_kernel "femu_dec2flt_bits" "native/base/femu_dec2flt_scan.h" femu_dec2flt_clear femu_dec2flt_fast femu_dec2flt_value femu_dec2flt_pack femu_dec2flt_bits
 verify_kernel "femu_request_method" "native/io/femu_server.c" request_method_end
 verify_kernel "femu_toml_scan" "native/toml/femu_toml_scan.h" femu_toml_key_end hex_value
-verify_kernel "femu_rtdb_key_scan" "native/rtdb/femu_rtdb_key_scan.h" rtdb_char_start
 verify_kernel "femu_wire_scan" "native/wire/femu_wire_scan.h" wire_authority_end
 verify_kernel "femu_server_scan" "native/io/femu_server_scan.h" hdr_name_prefix
 # Lane prove-rtdb: Realtime Database rules (keys, regex shape and anchors, counts, path keys, text), stored keys, JSON integers and keys, REST header and token checks
@@ -752,6 +751,34 @@ verify_kernel "femu_rtdb_ws_hash" "native/rtdb/femu_rtdb_ws_hash.h" femu_rtdb_si
 verify_kernel "femu_rtdb_bytes" "native/rtdb/femu_rtdb_bytes.h" femu_rtdb_bytes_is
 verify_kernel "femu_rtdb_sorted" "native/rtdb/femu_rtdb_sorted.h" femu_rtdb_sorted_common femu_rtdb_sorted_then femu_rtdb_bisect_mid femu_rtdb_bisect_lo femu_rtdb_bisect_hi femu_rtdb_first_repeat_step femu_rtdb_credentials_ambiguous femu_rtdb_last_match_step
 verify_kernel "femu_rtdb_json_kinds" "native/rtdb/femu_rtdb_json.c" is_container
+# rtdb round 12 lane D (rules)
+verify_kernel "femu_rtdb_r12_token_end" "native/rtdb/femu_rtdb_rules_token_scan.h" femu_rtdb_rules_run_end femu_rtdb_rules_token_end
+verify_kernel "femu_rtdb_r12_case_measure" "native/rtdb/femu_rtdb_rules_case_measure_scan.h" femu_rtdb_rules_case_neighbour femu_rtdb_rules_case_known_at femu_rtdb_rules_case_known femu_rtdb_rules_case_width femu_rtdb_rules_case_point femu_rtdb_rules_case_measure
+verify_kernel "femu_rtdb_r12_error_place" "native/rtdb/femu_rtdb_rules_parse_scan.h" femu_rtdb_rules_line_start femu_rtdb_rules_terminator_start femu_rtdb_rules_counted_from femu_rtdb_rules_units_between femu_rtdb_rules_unit_char femu_rtdb_rules_error_place
+verify_kernel "femu_rtdb_r12_puncts" "native/rtdb/femu_rtdb_rules_punct_scan.h" femu_rtdb_rules_punct_assigns femu_rtdb_rules_punct_level femu_rtdb_rules_punct_ends_alone
+verify_kernel "femu_rtdb_r12_ranges" "native/rtdb/femu_rtdb_rules_range_scan.h" femu_rtdb_rules_in_ranges
+verify_kernel "femu_rtdb_r12_methods" "native/rtdb/femu_rtdb_rules_method_scan.h" femu_rtdb_rules_is_val femu_rtdb_rules_is_child femu_rtdb_rules_is_parent femu_rtdb_rules_is_has_child femu_rtdb_rules_is_has_children femu_rtdb_rules_is_exists femu_rtdb_rules_is_get_priority femu_rtdb_rules_is_is_number femu_rtdb_rules_is_is_string femu_rtdb_rules_is_is_boolean femu_rtdb_rules_is_contains femu_rtdb_rules_is_begins_with femu_rtdb_rules_is_ends_with femu_rtdb_rules_is_replace femu_rtdb_rules_is_to_lower_case femu_rtdb_rules_is_to_upper_case femu_rtdb_rules_is_matches femu_rtdb_rules_is_is_order_by_child femu_rtdb_rules_is_encode_url femu_rtdb_rules_snapshot_method femu_rtdb_rules_string_method femu_rtdb_rules_method_named
+verify_kernel "femu_rtdb_r12_unit_escape" "native/rtdb/femu_rtdb_rules_read_scan.h" femu_rtdb_rules_read_hex femu_rtdb_rules_unit_escape
+verify_kernel "femu_rtdb_r12_slot_take" "native/rtdb/femu_rtdb_rules_read_scan.h" femu_rtdb_rules_slot_take
+verify_kernel "femu_rtdb_r12_read_char" "native/rtdb/femu_rtdb_rules_read_scan.h" femu_rtdb_rules_read_char
+verify_kernel "femu_rtdb_r12_lex_hex" "native/rtdb/femu_rtdb_rules_parse_scan.h" femu_rtdb_lex_hex_digit femu_rtdb_lex_hex
+verify_kernel "femu_rtdb_r12_radix_value" "native/rtdb/femu_rtdb_rules_parse_scan.h" femu_rtdb_rules_radix_value
+verify_kernel "femu_rtdb_r12_assignable" "native/rtdb/femu_rtdb_rules_parse_scan.h" femu_rtdb_rules_assignable
+verify_kernel "femu_rtdb_r12_prefix_len" "native/rtdb/femu_rtdb_rules_eval.c" prefix_len
+# rtdb round 12 lane E (request, rest, json, hash, server)
+verify_kernel "femu_rtdb_r12_e_put" "native/rtdb/femu_rtdb_put_scan.h" femu_rtdb_put_char
+verify_kernel "femu_rtdb_r12_e_path" "native/rtdb/femu_rtdb_path.c" femu_rtdb_path_contains femu_rtdb_path_is_priority leading_slashes femu_rtdb_path_is_info
+verify_kernel "femu_rtdb_r12_e_path_format" "native/rtdb/femu_rtdb_path.c" femu_rtdb_path_format
+verify_kernel "femu_rtdb_r12_e_etag" "native/rtdb/femu_rtdb_hash.c" put_null_etag as_etag
+verify_kernel "femu_rtdb_r12_e_json_peek" "native/rtdb/femu_rtdb_json.c" peek_is
+verify_kernel "femu_rtdb_r12_e_pairs" "native/rtdb/femu_rtdb_request.c" byte_end ampersands_end next_pair param_capacity
+verify_kernel "femu_rtdb_r12_e_location" "native/rtdb/femu_rtdb_request.c" strip_json_suffix first_segment_is_settings
+verify_kernel "femu_rtdb_r12_e_stream" "native/rtdb/femu_rtdb_stream_scan.h" femu_rtdb_stream_event_path
+verify_kernel "femu_rtdb_r12_e_jd_parts" "native/rtdb/femu_rtdb_json.c" digit_or_zero layout_whole put_digits layout_fraction layout_exponent
+verify_kernel "femu_rtdb_r12_e_jd" "native/rtdb/femu_rtdb_json.c" layout_power layout_scientific end_whole end_fraction end_scientific exponent_magnitude layout_plain layout_unsigned femu_rtdb_java_double_layout
+# rtdb round 12 lane C (key, excuses)
+verify_kernel "femu_rtdb_r12_c_namespace" "native/rtdb/femu_rtdb_namespace.c" name_lower without_port first_dot is_numeric host_label femu_rtdb_namespace_project_len
+verify_kernel "femu_rtdb_r12_c_push_next" "native/rtdb/femu_rtdb_push_id.c" push_char femu_rtdb_push_id_from_state femu_rtdb_push_id_current femu_rtdb_push_id_next
 # Auth and Storage request checks (lane prove-auth-storage).
 verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
 verify_kernel "femu_svc_ascii" "native/services/femu_svc_ascii.h" femu_svc_lower femu_svc_ieq femu_svc_prefix femu_svc_find femu_svc_after_last femu_svc_blank_end femu_svc_blank_start

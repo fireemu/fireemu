@@ -1,6 +1,6 @@
 #ifndef FEMU_RTDB_RULES_JAVA_INT_SCAN_H
 #define FEMU_RTDB_RULES_JAVA_INT_SCAN_H
-/* Java's `Integer.parseInt(text)` as the rules read an array index (femu_rtdb_rules_java_int in
+/* Java's `Integer.parseInt(text)` as the rules read an array index (`member` in
  * femu_rtdb_rules_eval.c), proved with C-with-PAL over a table of decimal digits passed in (the evaluator passes its
  * generated kFemuRtdbRulesDecimalDigit). */
 

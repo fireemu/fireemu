@@ -2,18 +2,13 @@
 
 /* --- C-with-PAL verified kernels --- */
 
-bool femu_rtdb_push_id_increment_random(_array uint8_t *digits, size_t len)
-  _requires(digits._length == len)
-  _requires(_forall(size_t k, k < len ==> digits[k] < 64))
-  _ensures(digits._length == len)
-  _ensures(_forall(size_t k, k < len ==> digits[k] < 64))
-  _ensures(!return ==> _forall(size_t k, k < len ==> digits[k] == 0))
-{
+bool femu_rtdb_push_id_increment_random(_array uint8_t *digits, size_t len) {
   size_t i = len;
   while (i > 0U)
     _invariant(i <= len && digits._length == len)
-    _invariant(_forall(size_t k, k < len ==> digits[k] < 64))
-    _invariant(_forall(size_t k, (k >= i && k < len) ==> digits[k] == 0))
+    _invariant(_forall(size_t k, k < i ==> digits[k] == _old(digits[k])))
+    _invariant(_forall(size_t k, (k >= i && k < len) ==> (_old(digits[k]) == 63 && digits[k] == 0)))
+    _decreases(i)
   {
     i = i - 1U;
     if (digits[i] >= 63U) {
@@ -26,21 +21,16 @@ bool femu_rtdb_push_id_increment_random(_array uint8_t *digits, size_t len)
   return false;
 }
 
-void femu_rtdb_push_id_stamp_digits(uint64_t time, _array uint8_t *out, size_t out_len)
-  _requires(out._length == out_len && out_len == 8)
-  _ensures(out._length == out_len)
-  _ensures(_forall(size_t k, k < 8 ==> out[k] < 64))
-{
-  uint64_t rest = time;
-  size_t i = out_len;
-  while (i > 0U)
-    _invariant(i <= 8 && out._length == out_len && out_len == 8)
-    _invariant(_forall(size_t k, (k >= i && k < 8) ==> out[k] < 64))
-  {
-    i = i - 1U;
-    out[i] = (uint8_t)(rest % 64U);
-    rest = rest / 64U;
-  }
+void femu_rtdb_push_id_stamp_digits(uint64_t time, _array uint8_t *out, size_t out_len) {
+  (void)out_len;
+  out[0] = (uint8_t)(time / 4398046511104U % 64U);
+  out[1] = (uint8_t)(time / 68719476736U % 64U);
+  out[2] = (uint8_t)(time / 1073741824U % 64U);
+  out[3] = (uint8_t)(time / 16777216U % 64U);
+  out[4] = (uint8_t)(time / 262144U % 64U);
+  out[5] = (uint8_t)(time / 4096U % 64U);
+  out[6] = (uint8_t)(time / 64U % 64U);
+  out[7] = (uint8_t)(time % 64U);
 }
 
 uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen) {
@@ -93,47 +83,75 @@ static void fresh_random(femu_rtdb_push_id_gen_t *gen)
   }
 }
 
-#ifndef C2PULSE
-
-#include <string.h>
-
-static const char kPushChars[] = FEMU_RTDB_PUSH_CHARS;
-
-bool femu_rtdb_push_id_from_state(femu_rtdb_push_id_gen_t *gen, uint64_t last_time,
-                                  const uint8_t last_random[FEMU_RTDB_PUSH_ID_RANDOM_LEN], uint64_t rng) {
-  for (size_t i = 0U; i < FEMU_RTDB_PUSH_ID_RANDOM_LEN; i++) {
-    if (last_random[i] >= 64U) {
-      return false;
-    }
+bool femu_rtdb_push_id_from_state(femu_rtdb_push_id_gen_t *gen, uint64_t last_time, _array const uint8_t *last_random,
+                                  uint64_t rng) {
+  size_t i = 0U;
+  while (i < FEMU_RTDB_PUSH_ID_RANDOM_LEN)
+    _invariant(i <= 12 && gen->last_time == _old(gen->last_time) && gen->rng == _old(gen->rng))
+    _invariant(_forall(size_t k, k < 12 ==> gen->last_random[k] == _old(gen->last_random[k])))
+    _invariant(_forall(size_t k, k < i ==> last_random[k] < 64))
+    _decreases(12 - i)
+  {
+    if (last_random[i] >= 64U) return false;
+    i = i + 1U;
   }
   gen->last_time = last_time;
-  memcpy(gen->last_random, last_random, FEMU_RTDB_PUSH_ID_RANDOM_LEN);
   gen->rng = rng;
+  size_t j = 0U;
+  while (j < FEMU_RTDB_PUSH_ID_RANDOM_LEN)
+    _invariant(j <= 12 && gen->last_time == last_time && gen->rng == rng)
+    _invariant(_forall(size_t k, k < j ==> gen->last_random[k] == last_random[k]))
+    _decreases(12 - j)
+  {
+    gen->last_random[j] = last_random[j];
+    j = j + 1U;
+  }
   return true;
 }
 
-void femu_rtdb_push_id_current(const femu_rtdb_push_id_gen_t *gen, char out[FEMU_RTDB_PUSH_ID_LEN]) {
-  uint8_t stamp[8];
-  femu_rtdb_push_id_stamp_digits(gen->last_time, stamp, 8U);
-  for (size_t i = 0U; i < 8U; i++) {
-    out[i] = kPushChars[stamp[i]];
-  }
-  for (size_t i = 0U; i < FEMU_RTDB_PUSH_ID_RANDOM_LEN; i++) {
-    out[8U + i] = kPushChars[gen->last_random[i] & 63U];
+/* The character of FEMU_RTDB_PUSH_CHARS at `d`. */
+static char push_char(uint8_t d)
+  _requires(d < 64)
+  _ensures((_specint)return == FEMU_RTDB_PUSH_CHAR(d))
+{
+  return (char)(d + 45 + (d > 0U ? 2 : 0) + (d > 10U ? 7 : 0) + (d > 36U ? 4 : 0) + (d > 37U ? 1 : 0));
+}
+
+void femu_rtdb_push_id_current(const femu_rtdb_push_id_gen_t *gen, _array char *out) {
+  const uint64_t time = gen->last_time;
+  uint8_t stamp[8] = {0U};
+  femu_rtdb_push_id_stamp_digits(time, stamp, 8U);
+  out[0] = push_char(stamp[0]);
+  out[1] = push_char(stamp[1]);
+  out[2] = push_char(stamp[2]);
+  out[3] = push_char(stamp[3]);
+  out[4] = push_char(stamp[4]);
+  out[5] = push_char(stamp[5]);
+  out[6] = push_char(stamp[6]);
+  out[7] = push_char(stamp[7]);
+  size_t i = 0U;
+  while (i < FEMU_RTDB_PUSH_ID_RANDOM_LEN)
+    _invariant(i <= 12 && out._length == 20 && time == gen->last_time)
+    _invariant(FEMU_RTDB_PUSH_TIME_TEXT(out, time))
+    _invariant(_forall(size_t k, k < i ==> (_specint)out[k + 8] == FEMU_RTDB_PUSH_CHAR(gen->last_random[k])))
+    _decreases(12 - i)
+  {
+    out[8U + i] = push_char(gen->last_random[i]);
+    i = i + 1U;
   }
 }
 
-
-void femu_rtdb_push_id_next(femu_rtdb_push_id_gen_t *gen, uint64_t now_millis, char out[FEMU_RTDB_PUSH_ID_LEN]) {
+void femu_rtdb_push_id_next(femu_rtdb_push_id_gen_t *gen, uint64_t now_millis, _array char *out) {
   if (now_millis > gen->last_time) {
     gen->last_time = now_millis;
-    fresh_random(gen);
-  } else if (!femu_rtdb_push_id_increment_random(gen->last_random, FEMU_RTDB_PUSH_ID_RANDOM_LEN)) {
-    /* Unsigned: the reference's release build wraps at 2^64 the same way. */
-    gen->last_time += 1U;
-    fresh_random(gen);
+  } else {
+    if (femu_rtdb_push_id_increment_random(gen->last_random, FEMU_RTDB_PUSH_ID_RANDOM_LEN)) {
+      _assert(_forall(size_t k, k < 12 ==> gen->last_random[k] < 64));
+      femu_rtdb_push_id_current(gen, out);
+      return;
+    }
+    gen->last_time = gen->last_time == UINT64_MAX ? 0U : gen->last_time + 1U;
   }
+  fresh_random(gen);
   femu_rtdb_push_id_current(gen, out);
 }
-
-#endif

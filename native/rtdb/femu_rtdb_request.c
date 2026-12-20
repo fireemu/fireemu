@@ -15,6 +15,7 @@
 #include "femu_dec2flt.h"
 
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_path_scan.h"
 #include "femu_rtdb_rest_scan.h"
 #include "femu_rtdb_sorted.h"
 
@@ -163,33 +164,79 @@ bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_spac
 
 /* --- The target --- */
 
-/* The next `&`-separated pair of `query` from `*at` that is not empty; false at the end. */
-static bool next_pair(femu_slice_t query, size_t *at, femu_slice_t *name, bool *has_value, femu_slice_t *value) {
-  while (*at < query.len) {
-    size_t start = *at, end = start;
-    while (end < query.len && query.ptr[end] != (uint8_t)'&') end++;
-    *at = end < query.len ? end + 1U : end;
-    if (end == start) continue;
-    size_t eq = start;
-    while (eq < end && query.ptr[eq] != (uint8_t)'=') eq++;
-    *name = femu_slice_from_bytes(query.ptr + start, eq - start);
-    *has_value = eq < end;
-    *value = eq < end ? femu_slice_from_bytes(query.ptr + eq + 1U, end - eq - 1U) : femu_slice_from_bytes(query.ptr + end, 0U);
-    return true;
+/* The first `byte` in `text[from..limit)`, or `limit` when there is none. */
+static size_t byte_end(_array const uint8_t *text, size_t limit, size_t from, uint8_t byte)
+  _requires(limit <= text._length && from <= limit)
+  _ensures(from <= return && return <= limit)
+  _ensures(_forall(size_t k, (from <= k && k < return) ==> text[k] != byte))
+  _ensures(return < limit ==> text[return] == byte)
+{
+  for (size_t i = from; i < limit; i++)
+    _invariant(from <= i && i <= limit && limit <= text._length)
+    _invariant(_forall(size_t k, (from <= k && k < i) ==> text[k] != byte))
+  {
+    if (text[i] == byte) return i;
   }
-  return false;
+  return limit;
 }
 
-static void split_query(femu_slice_t target, femu_slice_t *path, femu_slice_t *query) {
-  const uint8_t *mark = target.len > 0U ? (const uint8_t *)memchr(target.ptr, '?', target.len) : NULL;
-  if (mark == NULL) {
-    *path = target;
-    *query = femu_slice_from_bytes(target.ptr + target.len, 0U);
-    return;
+/* The first byte of `query` from `at` that is not a `&`, or the end. */
+static size_t ampersands_end(_array const uint8_t *query, size_t len, size_t at)
+  _requires(query._length == len && at <= len)
+  _ensures(at <= return && return <= len)
+  _ensures(_forall(size_t k, (at <= k && k < return) ==> query[k] == 38))
+  _ensures(return < len ==> query[return] != 38)
+{
+  for (size_t i = at; i < len; i++)
+    _invariant(at <= i && i <= len && query._length == len)
+    _invariant(_forall(size_t k, (at <= k && k < i) ==> query[k] == 38))
+  {
+    if (query[i] != 38U) return i;
   }
-  *path = femu_slice_from_bytes(target.ptr, (size_t)(mark - target.ptr));
-  *query = femu_slice_from_bytes(mark + 1, target.len - path->len - 1U);
+  return len;
 }
+
+/* The next `&`-separated pair of `query` from `*at` that is not empty: it is `*start..*end`, its name ends at the
+ * first `=` or at `*end` (`*eq`), and `*at` moves past the `&` after it; false, with `*at` at the end, when only `&`
+ * are left. */
+static bool next_pair(_array const uint8_t *query, size_t len, size_t *at, _out size_t *start, _out size_t *eq,
+                      _out size_t *end)
+  _requires(query._length == len && *at <= len)
+  _ensures(!return ==> (*at == len && _forall(size_t k, (_old(*at) <= k && k < len) ==> query[k] == 38)))
+  _ensures(return ==> (_old(*at) <= *start && *start < *end && *end <= len && *start <= *eq && *eq <= *end))
+  _ensures(return ==> _forall(size_t k, (_old(*at) <= k && k < *start) ==> query[k] == 38))
+  _ensures(return ==> _forall(size_t k, (*start <= k && k < *end) ==> query[k] != 38))
+  _ensures(return ==> _forall(size_t k, (*start <= k && k < *eq) ==> query[k] != 61))
+  _ensures(return ==> (*eq < *end ==> query[*eq] == 61))
+  _ensures(return ==> (*end < len ==> query[*end] == 38))
+  _ensures(return ==> *at == (*end < len ? *end + 1 : *end))
+{
+  *start = 0U;
+  *eq = 0U;
+  *end = 0U;
+  size_t from = ampersands_end(query, len, *at);
+  if (from == len) {
+    *at = len;
+    return false;
+  }
+  size_t to = byte_end(query, len, from, '&');
+  size_t name_end = byte_end(query, to, from, '=');
+  *start = from;
+  *eq = name_end;
+  *end = to;
+  *at = to < len ? to + 1U : to;
+  return true;
+}
+
+/* The query of a target whose first `?` is at `mark` (the empty end of a target without one). */
+#define QUERY_OF(target, mark)                                                                                         \
+  femu_slice_from_bytes((target).ptr + ((mark) < (target).len ? (mark) + 1U : (mark)),                                 \
+                        (mark) < (target).len ? (target).len - (mark) - 1U : 0U)
+
+/* The name and the value of a pair that next_pair read (an empty value without a `=`). */
+#define PAIR_NAME(query, start, eq) femu_slice_from_bytes((query).ptr + (start), (eq) - (start))
+#define PAIR_VALUE(query, eq, end)                                                                                     \
+  femu_slice_from_bytes((query).ptr + ((eq) < (end) ? (eq) + 1U : (end)), (eq) < (end) ? (end) - (eq) - 1U : 0U)
 
 /* Treat the start of the query as an implicit ampersand. Empty pairs take no space. */
 static size_t param_count_step(size_t count, size_t length, uint8_t previous, uint8_t current)
@@ -203,12 +250,33 @@ static size_t param_count_step(size_t count, size_t length, uint8_t previous, ui
   return count;
 }
 
-static size_t param_capacity(femu_slice_t query) {
+/* The non-empty pairs of a query, counted from its bytes, as a function for the contract below: a byte that is not a
+ * `&` opens a pair when it is the first byte or follows a `&`. */
+_include_pulse(RtdbQueryPairs,
+  module S = FStar.Seq
+  let byte (s: S.seq FStar.UInt8.t) (j: nat) : int = if j < S.length s then FStar.UInt8.v (S.index s j) else 38
+  let rec pairs (s: S.seq FStar.UInt8.t) (n: nat) : Tot nat (decreases n) =
+    if n = 0 then 0
+    else pairs s (n - 1) + (if (n = 1 || byte s (n - 2) = 38) && byte s (n - 1) <> 38 then 1 else 0)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The number of pairs next_pair reads from `query`: how many parameters it can hold. */
+static size_t param_capacity(_array const uint8_t *query, size_t len)
+  _requires(query._length == len)
+  _ensures(return <= len)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == RtdbQueryPairs.pairs (reveal val_query) (SizeT.v $(len))))
+{
   size_t count = 0U;
-  uint8_t previous = '&';
-  for (size_t i = 0U; i < query.len; i++) {
-    count = param_count_step(count, query.len, previous, query.ptr[i]);
-    previous = query.ptr[i];
+  uint8_t previous = 38U;
+  for (size_t i = 0U; i < len; i++)
+    _invariant(i <= len && query._length == len && count <= i)
+    _invariant(i == 0 ==> previous == 38)
+    _invariant(i > 0 ==> previous == query[i - 1])
+    _invariant((_Bool)_inline_pulse(SizeT.v $(count) == RtdbQueryPairs.pairs (reveal val_query) (SizeT.v $(i))))
+  {
+    uint8_t current = query[i];
+    count = param_count_step(count, len, previous, current);
+    previous = current;
   }
   return count;
 }
@@ -247,13 +315,11 @@ static named_t *sorted_names(const femu_slice_t *names, size_t count, femu_arena
 
 /* `femu_rtdb_split_target` for a few names: each is compared with the ones kept before it; lookups scan. */
 static bool params_by_scan(femu_slice_t query, size_t capacity, femu_arena_t *arena, femu_rtdb_params_t *params) {
-  femu_slice_t raw_name, raw_value;
-  bool has_value;
-  size_t at = 0U;
+  size_t at = 0U, start, eq, end;
   params->items = (femu_rtdb_param_t *)femu_arena_calloc(arena, capacity, sizeof(*params->items));
   if (params->items == NULL) return false;
-  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
-    femu_slice_t name, value;
+  while (next_pair(query.ptr, query.len, &at, &start, &eq, &end)) {
+    femu_slice_t raw_name = PAIR_NAME(query, start, eq), raw_value = PAIR_VALUE(query, eq, end), name, value;
     if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return false;
     /* A `+` stays a plus, except in `timeout`, which the official emulator reads with `+` as a space. */
     if (!femu_rtdb_percent_decode(raw_value.ptr, raw_value.len, slice_is(name, "timeout"), arena, &value)) return false;
@@ -269,21 +335,21 @@ static bool params_by_scan(femu_slice_t query, size_t capacity, femu_arena_t *ar
 }
 
 bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params) {
-  femu_slice_t query, raw_name, raw_value;
-  bool has_value;
-  size_t at = 0U;
-  split_query(target, path, &query);
+  size_t at = 0U, start, eq, end;
+  size_t mark = byte_end(target.ptr, target.len, 0U, '?');
+  *path = femu_slice_from_bytes(target.ptr, mark);
+  femu_slice_t query = QUERY_OF(target, mark);
   params->count = 0U;
   params->items = NULL;
-  size_t capacity = param_capacity(query);
+  size_t capacity = param_capacity(query.ptr, query.len);
   if (capacity == 0U) return true;
   if (capacity < PARAMS_SORTED_FROM) return params_by_scan(query, capacity, arena, params);
   femu_slice_t *names = (femu_slice_t *)femu_arena_calloc(arena, capacity, sizeof(*names));
   femu_slice_t *values = (femu_slice_t *)femu_arena_calloc(arena, capacity, sizeof(*values));
   if (names == NULL || values == NULL) return false;
   size_t pairs = 0U;
-  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
-    femu_slice_t name, value;
+  while (next_pair(query.ptr, query.len, &at, &start, &eq, &end)) {
+    femu_slice_t raw_name = PAIR_NAME(query, start, eq), raw_value = PAIR_VALUE(query, eq, end), name, value;
     if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return false;
     /* A `+` stays a plus, except in `timeout`, which the official emulator reads with `+` as a space. */
     if (!femu_rtdb_percent_decode(raw_value.ptr, raw_value.len, slice_is(name, "timeout"), arena, &value)) return false;
@@ -374,12 +440,10 @@ static size_t first_repeat(const named_t *sorted, size_t count) {
 /* `femu_rtdb_check_ambiguity` for a few names: each is compared with the ones before it as it is read. */
 static bool ambiguity_by_scan(femu_slice_t query, femu_slice_t *names, size_t authorization_count, femu_arena_t *arena,
                               femu_rtdb_refusal_t *refusal) {
-  femu_slice_t raw_name, raw_value;
-  bool has_value;
-  size_t at = 0U, seen = 0U;
+  size_t at = 0U, seen = 0U, start, eq, end;
   bool auth = false, access_token = false;
-  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
-    femu_slice_t name;
+  while (next_pair(query.ptr, query.len, &at, &start, &eq, &end)) {
+    femu_slice_t raw_name = PAIR_NAME(query, start, eq), name;
     if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return refuse_oom(refusal);
     for (size_t i = 0U; i < seen; i++) {
       if (femu_slice_eq(names[i], name)) {
@@ -399,10 +463,9 @@ static bool ambiguity_by_scan(femu_slice_t query, femu_slice_t *names, size_t au
 
 bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, femu_arena_t *arena,
                                femu_rtdb_refusal_t *refusal) {
-  femu_slice_t path, query, raw_name, raw_value;
-  bool has_value;
-  size_t at = 0U, seen = 0U;
-  split_query(target, &path, &query);
+  size_t at = 0U, seen = 0U, start, eq, end;
+  size_t mark = byte_end(target.ptr, target.len, 0U, '?');
+  femu_slice_t query = QUERY_OF(target, mark);
   femu_slice_t *names = NULL;
   size_t pairs = 0U;
   for (size_t i = 0U; i <= query.len; i++) {
@@ -414,8 +477,8 @@ bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, 
   /* The names are decoded first, then the first repeat is found by sorting them; a name that could not be decoded
    * ends the scan as it did when each name was compared on reading, so a repeat before it is still refused first. */
   bool decoded = true;
-  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
-    femu_slice_t name;
+  while (next_pair(query.ptr, query.len, &at, &start, &eq, &end)) {
+    femu_slice_t raw_name = PAIR_NAME(query, start, eq), name;
     if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) {
       decoded = false;
       break;
@@ -442,26 +505,44 @@ bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, 
   return true;
 }
 
-static femu_slice_t strip_json_suffix(femu_slice_t raw_path, bool *had) {
-  *had = raw_path.len >= 5U && memcmp(raw_path.ptr + raw_path.len - 5U, ".json", 5U) == 0;
-  return *had ? femu_slice_from_bytes(raw_path.ptr, raw_path.len - 5U) : raw_path;
+/* The length of a path without its `.json` suffix; `len` when it has none. */
+static size_t strip_json_suffix(_array const uint8_t *path, size_t len)
+  _requires(path._length == len)
+  _ensures(return == ((len >= 5 && path[len - 5] == 46 && path[len - 4] == 106 && path[len - 3] == 115 &&
+                       path[len - 2] == 111 && path[len - 1] == 110) ? len - 5 : len))
+{
+  if (len < 5U) return len;
+  size_t at = len - 5U;
+  if (path[at] == '.' && path[at + 1U] == 'j' && path[at + 2U] == 's' && path[at + 3U] == 'o' && path[at + 4U] == 'n') {
+    return at;
+  }
+  return len;
 }
 
-/* Whether the first non-empty `/`-separated segment of `decoded` is `.settings`. */
-static bool first_segment_is_settings(femu_slice_t decoded) {
-  size_t start = 0U;
-  while (start < decoded.len && decoded.ptr[start] == (uint8_t)'/') start++;
-  size_t end = start;
-  while (end < decoded.len && decoded.ptr[end] != (uint8_t)'/') end++;
-  return slice_is(femu_slice_from_bytes(decoded.ptr + start, end - start), ".settings");
+/* Whether the first non-empty `/`-separated segment of `path` is `.settings`. */
+static bool first_segment_is_settings(_array const uint8_t *path, size_t len)
+  _requires(path._length == len)
+  _ensures(return == _exists(size_t s, s + 9 <= len && _forall(size_t j, j < s ==> path[j] == 47) &&
+                                       path[s] == 46 && path[s + 1] == 115 && path[s + 2] == 101 && path[s + 3] == 116 &&
+                                       path[s + 4] == 116 && path[s + 5] == 105 && path[s + 6] == 110 &&
+                                       path[s + 7] == 103 && path[s + 8] == 115 && (s + 9 == len || path[s + 9] == 47)))
+{
+  size_t s = femu_rtdb_path_slashes_end(path, len, 0U);
+  if (len - s < 9U) return false;
+  if (len - s > 9U) {
+    if (path[s + 9U] != '/') return false;
+  }
+  return path[s] == '.' && path[s + 1U] == 's' && path[s + 2U] == 'e' && path[s + 3U] == 't' && path[s + 4U] == 't' &&
+         path[s + 5U] == 'i' && path[s + 6U] == 'n' && path[s + 7U] == 'g' && path[s + 8U] == 's';
 }
 
 bool femu_rtdb_names_settings(femu_slice_t raw_path, femu_arena_t *arena) {
-  bool had;
-  femu_slice_t stem = strip_json_suffix(raw_path, &had), decoded;
+  femu_slice_t decoded;
   /* Out of memory reads as the rules route, the more guarded of the two. */
-  if (!femu_rtdb_percent_decode(stem.ptr, stem.len, false, arena, &decoded)) return true;
-  return first_segment_is_settings(decoded);
+  if (!femu_rtdb_percent_decode(raw_path.ptr, strip_json_suffix(raw_path.ptr, raw_path.len), false, arena, &decoded)) {
+    return true;
+  }
+  return first_segment_is_settings(decoded.ptr, decoded.len);
 }
 
 static bool refuse_number(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, const char *format, uint32_t number) {
@@ -485,16 +566,16 @@ bool femu_rtdb_location(femu_slice_t raw_path, bool writing, const femu_rtdb_lim
       return true;
     }
   }
-  bool had;
-  femu_slice_t stem = strip_json_suffix(raw_path, &had), decoded;
-  if (!had) {
+  size_t stem_len = strip_json_suffix(raw_path.ptr, raw_path.len);
+  femu_slice_t decoded;
+  if (stem_len == raw_path.len) {
     refusal->status = 400U;
     refusal->plain = true;
     refusal->message = femu_slice_from_cstr("Append .json to your URL to use the REST API.");
     return false;
   }
-  if (!femu_rtdb_percent_decode(stem.ptr, stem.len, false, arena, &decoded)) return refuse_oom(refusal);
-  if (first_segment_is_settings(decoded)) {
+  if (!femu_rtdb_percent_decode(raw_path.ptr, stem_len, false, arena, &decoded)) return refuse_oom(refusal);
+  if (first_segment_is_settings(decoded.ptr, decoded.len)) {
     out->kind = FEMU_RTDB_LOCATION_SETTINGS;
     return true;
   }
@@ -518,17 +599,6 @@ bool femu_rtdb_location(femu_slice_t raw_path, bool writing, const femu_rtdb_lim
 
 /* --- Output options --- */
 
-static bool ascii_ieq(femu_slice_t s, const char *lower) {
-  size_t len = strlen(lower);
-  if (s.len != len) return false;
-  for (size_t i = 0U; i < len; i++) {
-    uint8_t b = s.ptr[i];
-    if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') b = (uint8_t)(b + 32U);
-    if (b != (uint8_t)lower[i]) return false;
-  }
-  return true;
-}
-
 bool femu_rtdb_output(const femu_rtdb_params_t *params, bool writing, femu_rtdb_output_t *out,
                       femu_rtdb_refusal_t *refusal) {
   femu_slice_t value;
@@ -544,7 +614,7 @@ bool femu_rtdb_output(const femu_rtdb_params_t *params, bool writing, femu_rtdb_
     out->silent = slice_is(value, "silent");
   }
   /* The official emulator reads `true` in any case. */
-  out->shallow = femu_rtdb_param(params, "shallow", &value) && ascii_ieq(value, "true");
+  out->shallow = femu_rtdb_param(params, "shallow", &value) && femu_rtdb_rest_name_is(value.ptr, value.len, FEMU_RTDB_LIT("true"));
   out->has_callback = femu_rtdb_param(params, "callback", &out->callback);
   out->has_download = femu_rtdb_param(params, "download", &out->download);
   return true;

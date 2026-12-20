@@ -5,10 +5,10 @@
  *   sequence decodes to its value and consumes its width; anything else gives U+FFFD and consumes exactly the
  *   longest prefix that could still begin a well-formed sequence (at least one byte); a decoded value is a scalar
  *   value and re-encodes (utf8_put, utf8_len) to the very bytes read.
- * - read_unit_escape reads exactly the four hex digits after a `u` (checked against a reading written out here): it
- *   succeeds only on four digits with their value, stops on the last digit or on the first character that is not
- *   one, moves the column by the UTF-16 units it passed (never the line), and refuses there with "Parse error."
- *   unless asked to be quiet. (read_string as a whole is past what CBMC unrolls in minutes: its growth of four
+ * - femu_rtdb_rules_unit_escape (proved in femu_rtdb_rules_read_scan.h) reads exactly the four hex digits after a `u`,
+ *   checked against a reading written out here: it succeeds only on four digits with their value (0 otherwise), stops
+ *   on the last digit or on the first character that is not one, and moves the column by the UTF-16 units it passed
+ *   (never the line). (read_string as a whole is past what CBMC unrolls in minutes: its growth of four
  *   arrays through realloc; the unit tests, the recorded answers and the fuzz target cover it.) */
 #define FEMU_SCALAR_SCANS 1
 
@@ -90,22 +90,10 @@ void proof_rtdb_rules_unit_escape(void) {
     __CPROVER_assume(chars[i] <= 0x10FFFFU);
   }
   chars[0] = 'u';
-  /* The owner's list is a fixed array (a refusal records two blocks): growing it through realloc would put pointers
-     in a dynamic object written at a symbolic index, a shape CBMC 6.11 may convert wrongly
-     (verification/cbmc/tools/run_prog.sh). */
-  void *slots[4];
-  owner_t owner = {slots, 0U, 4U};
-  reader_t r;
-  memset(&r, 0, sizeof(r));
-  r.chars = chars;
-  r.n = n;
-  r.line = nondet_u32() % 8U + 1U;
-  r.column = nondet_u32() % 8U + 1U;
-  r.owner = &owner;
-  size_t line0 = r.line, column0 = r.column;
-  bool quiet = nondet_u8() & 1U;
+  size_t at = 0U, units = 0U, line = nondet_u32() % 8U + 1U, column = nondet_u32() % 8U + 1U;
+  size_t line0 = line, column0 = column;
   uint32_t value = 0xFFFFFFFFU;
-  bool ok = read_unit_escape(&r, quiet, &value);
+  bool ok = femu_rtdb_rules_unit_escape(chars, n, &at, &line, &column, &units, &value);
   /* The independent reading: the four characters after the `u`, each a hex digit. */
   size_t digits = 0U;
   uint32_t want = 0U;
@@ -119,17 +107,10 @@ void proof_rtdb_rules_unit_escape(void) {
   }
   assert(ok == (digits == 4U));
   /* The reader stops on the last digit read, or on the character that is not one (or at the end). */
-  assert(r.at == (ok ? 4U : digits + 1U));
-  assert(r.line == line0);
-  size_t units = 0U;
-  for (size_t i = 0U; i < r.at; i++) units += chars[i] >= 0x10000U ? 2U : 1U;
-  assert(r.column == column0 + units && r.units == units);
-  if (ok) {
-    assert(value == want && value <= 0xFFFFU && !r.failed);
-  } else if (quiet) {
-    assert(!r.failed && r.error == NULL);
-  } else {
-    assert(r.failed && (r.oom || (r.error != NULL && r.error->line == line0 && r.error->column == column0 + units)));
-    assert(r.oom || strcmp(r.error->message, "Parse error.") == 0);
-  }
+  assert(at == (ok ? 4U : digits + 1U));
+  assert(line == line0);
+  size_t want_units = 0U;
+  for (size_t i = 0U; i < at; i++) want_units += chars[i] >= 0x10000U ? 2U : 1U;
+  assert(column == column0 + want_units && units == want_units);
+  assert(value == (ok ? want : 0U) && value <= 0xFFFFU);
 }

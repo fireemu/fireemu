@@ -11,12 +11,11 @@ void proof_rtdb_param_capacity(void) {
   size_t length = nondet_size();
   __CPROVER_assume(length <= sizeof(bytes));
   for (size_t i = 0U; i < length; i++) bytes[i] = nondet_u8();
-  femu_slice_t query = femu_slice_from_bytes(bytes, length), name, value;
-  size_t capacity = param_capacity(query), at = 0U, used = 0U;
-  bool has_value;
+  size_t capacity = param_capacity(bytes, length), at = 0U, used = 0U, start, eq, end;
   assert(capacity <= length);
-  while (next_pair(query, &at, &name, &has_value, &value)) {
+  while (next_pair(bytes, length, &at, &start, &eq, &end)) {
     assert(used < capacity);
+    assert(start < end && start <= eq && eq <= end && end <= at && at <= length);
     used++;
   }
   assert(used == capacity);

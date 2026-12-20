@@ -5,6 +5,7 @@
 
 #include "femu_crypto.h"
 #include "femu_rtdb_key.h"
+#include "femu_rtdb_put_scan.h"
 #include "femu_rtdb_query.h"
 
 /* --- C-with-PAL verified kernels --- */
@@ -98,7 +99,49 @@ static void digest_base64(_array const uint8_t *digest, _array uint8_t *out)
   out[28] = 0U;
 }
 
+/* `null_etag` (FEMU_RTDB_NULL_ETAG) and its NUL at the start of `out`; the rest stays. */
+static void put_null_etag(_array char *out)
+  _requires(out._length == 29)
+  _ensures(out._length == 29)
+  _ensures(out[0] == 110 && out[1] == 117 && out[2] == 108 && out[3] == 108 && out[4] == 95)
+  _ensures(out[5] == 101 && out[6] == 116 && out[7] == 97 && out[8] == 103 && out[9] == 0)
+  _ensures(_forall(_specint k, (k >= 10 && k < 29) ==> out[k] == _old(out[k])))
+{
+  femu_rtdb_put_char(out, 0, 'n');
+  femu_rtdb_put_char(out, 1, 'u');
+  femu_rtdb_put_char(out, 2, 'l');
+  femu_rtdb_put_char(out, 3, 'l');
+  femu_rtdb_put_char(out, 4, '_');
+  femu_rtdb_put_char(out, 5, 'e');
+  femu_rtdb_put_char(out, 6, 't');
+  femu_rtdb_put_char(out, 7, 'a');
+  femu_rtdb_put_char(out, 8, 'g');
+  femu_rtdb_put_char(out, 9, '\0');
+}
+
+/* An empty hash as the `ETag` of nothing: `null_etag`; any other hash, and the error, stay as they are. */
+static femu_rtdb_err_t as_etag(femu_rtdb_err_t err, _array char *out)
+  _requires(out._length == 29)
+  _ensures(return == err && out._length == 29)
+  _ensures((err == 0 && _old(out[0]) == 0) ==>
+           (out[0] == 110 && out[1] == 117 && out[2] == 108 && out[3] == 108 && out[4] == 95 && out[5] == 101 &&
+            out[6] == 116 && out[7] == 97 && out[8] == 103 && out[9] == 0))
+  _ensures((err != 0 || _old(out[0]) != 0) ==> _forall(_specint k, (k >= 0 && k < 29) ==> out[k] == _old(out[k])))
+  _ensures(_forall(_specint k, (k >= 10 && k < 29) ==> out[k] == _old(out[k])))
+{
+  if (err != FEMU_RTDB_OK) {
+    return err;
+  }
+  if (out[0] != '\0') {
+    return err;
+  }
+  put_null_etag(out);
+  return err;
+}
+
 #ifndef C2PULSE
+
+_Static_assert(sizeof(FEMU_RTDB_NULL_ETAG) == 10U, "as_etag writes the ten bytes of FEMU_RTDB_NULL_ETAG");
 
 _Static_assert(FEMU_SHA1_DIGEST_BYTES == 20U && FEMU_RTDB_HASH_CAP == 29U, "digest_base64 writes 29 bytes of 20");
 
@@ -422,14 +465,6 @@ femu_rtdb_err_t femu_rtdb_node_hash(const femu_rtdb_tree_t *tree, const femu_rtd
   walk.tree = tree;
   walk.path = *path;
   return hash_at(&walk, &info, out);
-}
-
-/* An empty hash as the `ETag` of nothing. */
-static femu_rtdb_err_t as_etag(femu_rtdb_err_t err, char out[FEMU_RTDB_HASH_CAP]) {
-  if (err == FEMU_RTDB_OK && out[0] == '\0') {
-    memcpy(out, FEMU_RTDB_NULL_ETAG, sizeof(FEMU_RTDB_NULL_ETAG));
-  }
-  return err;
 }
 
 femu_rtdb_err_t femu_rtdb_etag(const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *path,

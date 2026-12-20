@@ -10,6 +10,7 @@
 
 #include "femu_rtdb_bytes.h"
 #include "femu_rtdb_rules.h"
+#include "femu_rtdb_rules_method_scan.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,24 +120,13 @@ static bool refuse_at(checker_t *c, uint32_t at, const char *message) {
 #define text_is(c, node, text) \
   femu_rtdb_bytes_is((c)->rule->pool + (node)->text_off, (node)->text_len, FEMU_RTDB_LIT(text))
 
-/* The method among `first..=last` that `node`'s text names, NONE when it names none. */
-static femu_rtdb_rules_method_t method_named(const checker_t *c, const femu_rtdb_rules_expr_t *node,
-                                             femu_rtdb_rules_method_t first, femu_rtdb_rules_method_t last) {
-  for (unsigned m = (unsigned)first; m <= (unsigned)last; m++) {
-    const char *name = kMethodNames[m];
-    if (femu_rtdb_bytes_is(c->rule->pool + node->text_off, node->text_len, (const uint8_t *)name, strlen(name))) {
-      return (femu_rtdb_rules_method_t)m;
-    }
-  }
-  return FEMU_RTDB_RULES_M_NONE;
-}
-
+/* The method of a snapshot, or of a string, that `node`'s text names; NONE when it names none. */
 static femu_rtdb_rules_method_t snapshot_method(const checker_t *c, const femu_rtdb_rules_expr_t *node) {
-  return method_named(c, node, FEMU_RTDB_RULES_M_VAL, FEMU_RTDB_RULES_M_IS_BOOLEAN);
+  return (femu_rtdb_rules_method_t)femu_rtdb_rules_snapshot_method(c->rule->pool + node->text_off, node->text_len);
 }
 
 static femu_rtdb_rules_method_t string_method(const checker_t *c, const femu_rtdb_rules_expr_t *node) {
-  return method_named(c, node, FEMU_RTDB_RULES_M_CONTAINS, FEMU_RTDB_RULES_M_MATCHES);
+  return (femu_rtdb_rules_method_t)femu_rtdb_rules_string_method(c->rule->pool + node->text_off, node->text_len);
 }
 
 static bool no_such(checker_t *c, const femu_rtdb_rules_expr_t *node) {

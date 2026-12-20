@@ -215,12 +215,42 @@ static void key_at(_array const uint8_t *text, size_t len, uint32_t index, _out 
   *key_len = end - at;
 }
 
+/* key_end never passes the end of the text, or stays where it starts past it. */
+_include_pulse(RtdbRulesKeyBounds,
+  let rec key_end_within (s: FStar.Seq.seq FStar.UInt8.t) (len: nat) (at: nat)
+    : Lemma (ensures RtdbRulesKeys.key_end s len at >= at /\ (at <= len ==> RtdbRulesKeys.key_end s len at <= len)
+                     /\ (at > len ==> RtdbRulesKeys.key_end s len at = at))
+            (decreases (if at < len then len - at else 0)) =
+    if at >= len || at >= FStar.Seq.length s then ()
+    else if FStar.UInt8.v (FStar.Seq.index s at) = 47 then ()
+    else key_end_within s len (at + 1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The bytes of the first `depth` keys of a location (`len` bytes of keys joined by `/`): where key `depth - 1` ends;
+ * 0 for no key. */
+static size_t prefix_len(_array const uint8_t *text, size_t len, uint32_t depth)
+  _requires(len == text._length && len + (_specint)depth < 4294967295)
+  _ensures(depth == 0 ==> return == 0)
+  _ensures(depth > 0 ==>
+           (_Bool)_inline_pulse(SizeT.v $(return) ==
+                                RtdbRulesKeys.key_end (reveal val_text) (SizeT.v $(len))
+                                  (RtdbRulesKeys.key_start (reveal val_text) (SizeT.v $(len)) 0 (UInt32.v $(depth) - 1))))
+{
+  if (depth == 0U) return 0U;
+  size_t start = 0U, key_len = 0U;
+  key_at(text, len, depth - 1U, &start, &key_len);
+  _ghost_stmt(RtdbRulesKeyBounds.key_end_within (reveal val_text) (SizeT.v $(len)) (SizeT.v $(start)));
+  return start + key_len;
+}
+
 #ifndef C2PULSE
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_coverage.h"
 #include "femu_rtdb_rules_eval_scan.h"
 #include "femu_rtdb_rules_java_int_scan.h"
 #include "femu_rtdb_rules_case_scan.h"
+#include "femu_rtdb_rules_case_measure_scan.h"
+#include "femu_rtdb_rules_method_scan.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -461,51 +491,14 @@ size_t femu_rtdb_rules_number_text(double n, char out[32]) {
 
 /* --- Java's characters --- */
 
-bool femu_rtdb_rules_java_int(const uint8_t *text, size_t len, int32_t *out) {
-  /* The proved femu_rtdb_rules_java_int_digits writes 0 on a refusal; `*out` stays untouched then, as before. */
-  int32_t value;
-  if (!femu_rtdb_rules_java_int_digits(&kFemuRtdbRulesDecimalDigit[0][0],
-                                       sizeof(kFemuRtdbRulesDecimalDigit) / sizeof(kFemuRtdbRulesDecimalDigit[0]), text,
-                                       len, &value)) {
-    return false;
-  }
-  *out = value;
-  return true;
-}
-
 #define LOWER_COUNT (sizeof(kFemuRtdbRulesStringLower) / sizeof(kFemuRtdbRulesStringLower[0]))
 #define UPPER_COUNT (sizeof(kFemuRtdbRulesStringUpper) / sizeof(kFemuRtdbRulesStringUpper[0]))
-/* The tables the proved femu_rtdb_rules_plain_letter and femu_rtdb_rules_case_map read (argument lists). */
+/* The tables the proved femu_rtdb_rules_case_measure and femu_rtdb_rules_case_map read (argument lists). */
 #define PLAIN_LETTER_TABLES                                                                                            \
   kFemuRtdbRulesJavaAlphabetic, sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]),        \
       kFemuRtdbRulesStringLower, LOWER_COUNT, kFemuRtdbRulesStringUpper, UPPER_COUNT
 #define CASE_TABLE_OF(lower) \
   (lower) ? kFemuRtdbRulesStringLower : kFemuRtdbRulesStringUpper, (lower) ? LOWER_COUNT : UPPER_COUNT
-
-/* `java_case_within` over code points: whether the reference changes their case, and the size of the result (UTF-8
- * bytes, or UTF-16 units when `utf16`) within `room`, with the number of code points it has. */
-static bool case_measure(const uint32_t *cps, size_t n, bool lower, size_t room, bool utf16, size_t *size,
-                         size_t *count) {
-  for (size_t i = 0U; i < n; i++) {
-    if (femu_rtdb_eval_case_differs(cps[i])) return false;
-    if (lower && cps[i] == 0x03A3U) {
-      bool before = i == 0U || cps[i - 1U] == ' ' || femu_rtdb_rules_plain_letter(PLAIN_LETTER_TABLES, cps[i - 1U]);
-      bool after = i + 1U == n || cps[i + 1U] == ' ' || femu_rtdb_rules_plain_letter(PLAIN_LETTER_TABLES, cps[i + 1U]);
-      if (!before || !after) return false;
-    }
-  }
-  size_t total = 0U, points = 0U;
-  for (size_t i = 0U; i < n; i++) {
-    uint32_t mapped[3];
-    size_t m = femu_rtdb_rules_case_map(cps, n, i, lower, CASE_TABLE_OF(lower), mapped);
-    for (size_t k = 0U; k < m; k++) total += utf16 ? (mapped[k] >= 0x10000U ? 2U : 1U) : utf8_width(mapped[k]);
-    points += m;
-    if (total > room) return false;
-  }
-  *size = total;
-  *count = points;
-  return true;
-}
 
 bool femu_rtdb_rules_java_case(const uint8_t *text, size_t len, bool lower, size_t room, uint8_t **out,
                                size_t *out_len) {
@@ -513,8 +506,8 @@ bool femu_rtdb_rules_java_case(const uint8_t *text, size_t len, bool lower, size
   if (cps == NULL) return false;
   size_t n = 0U;
   for (size_t at = 0U; at < len;) cps[n++] = femu_rtdb_eval_utf8_next(text, len, &at);
-  size_t size = 0U, count = 0U;
-  bool ok = case_measure(cps, n, lower, room, false, &size, &count);
+  uint64_t size = 0U, points = 0U;
+  bool ok = femu_rtdb_rules_case_measure(PLAIN_LETTER_TABLES, CASE_TABLE_OF(lower), cps, n, lower, room, false, &size, &points);
   uint8_t *result = ok ? (uint8_t *)malloc(size + 1U) : NULL;
   if (result != NULL) {
     size_t w = 0U;
@@ -533,8 +526,10 @@ bool femu_rtdb_rules_java_case(const uint8_t *text, size_t len, bool lower, size
 /* The case change of the code points `cps` into the arena: UTF-8 (`utf16` false) or UTF-16 units appended. */
 static bool case_change(eval_t *ev, const uint32_t *cps, size_t n, bool lower, size_t room, bool utf16, void **out,
                         size_t *out_len) {
-  size_t size = 0U, count = 0U;
-  if (!case_measure(cps, n, lower, room, utf16, &size, &count)) return false;
+  uint64_t size = 0U, points = 0U;
+  if (!femu_rtdb_rules_case_measure(PLAIN_LETTER_TABLES, CASE_TABLE_OF(lower), cps, n, lower, room, utf16, &size, &points)) {
+    return false;
+  }
   void *buf = ev_alloc(ev, utf16 ? size * sizeof(uint16_t) : size);
   if (buf == NULL) return false;
   size_t w = 0U;
@@ -968,17 +963,9 @@ static bool combine(eval_t *ev, femu_rtdb_rules_op_t op, const val_t *l, const v
 
 #define name_is(name, len, literal) ((name) != NULL && femu_rtdb_bytes_is((name), (len), FEMU_RTDB_LIT(literal)))
 
-/* The method named `name`, FEMU_RTDB_RULES_M_NONE when none is. */
-static femu_rtdb_rules_method_t method_named(const uint8_t *name, size_t len) {
-  if (name == NULL) return FEMU_RTDB_RULES_M_NONE;
-  for (int m = FEMU_RTDB_RULES_M_VAL; m < (int)FEMU_RTDB_RULES_M_COUNT; m++) {
-    const char *method = femu_rtdb_rules_method_name((femu_rtdb_rules_method_t)m);
-    if (femu_rtdb_bytes_is(name, len, (const uint8_t *)method, strlen(method))) {
-      return (femu_rtdb_rules_method_t)m;
-    }
-  }
-  return FEMU_RTDB_RULES_M_NONE;
-}
+/* The method named `name`, FEMU_RTDB_RULES_M_NONE when none is or `name` is NULL. */
+#define METHOD_NAMED(name, len) \
+  ((femu_rtdb_rules_method_t)((name) == NULL ? 0U : femu_rtdb_rules_method_named((name), (len))))
 
 static bool method_value(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, val_t *out) {
   val_t *receiver = (val_t *)ev_alloc(ev, sizeof(val_t));
@@ -1026,18 +1013,18 @@ static bool member(eval_t *ev, const val_t *object, const uint8_t *name, size_t 
         *out = v_num((double)utf16_count(object->text, object->len));
         return true;
       }
-      if (!femu_rtdb_eval_is_string_method(method_named(name, len))) return false;
-      return method_value(ev, object, method_named(name, len), out);
+      if (!femu_rtdb_eval_is_string_method(METHOD_NAMED(name, len))) return false;
+      return method_value(ev, object, METHOD_NAMED(name, len), out);
     case V_UNITS:
       if (name_is(name, len, "length")) {
         *out = v_num((double)object->len);
         return true;
       }
-      if (!femu_rtdb_eval_is_string_method(method_named(name, len))) return false;
-      return method_value(ev, object, method_named(name, len), out);
+      if (!femu_rtdb_eval_is_string_method(METHOD_NAMED(name, len))) return false;
+      return method_value(ev, object, METHOD_NAMED(name, len), out);
     case V_SNAP:
-      if (!femu_rtdb_eval_is_snapshot_method(method_named(name, len))) return false;
-      return method_value(ev, object, method_named(name, len), out);
+      if (!femu_rtdb_eval_is_snapshot_method(METHOD_NAMED(name, len))) return false;
+      return method_value(ev, object, METHOD_NAMED(name, len), out);
     case V_QUERY:
       if (name_is(name, len, "isOrderByChild")) return method_value(ev, object, FEMU_RTDB_RULES_M_IS_ORDER_BY_CHILD, out);
       return query_member(ev, name, name != NULL ? len : 0U, out);
@@ -1959,7 +1946,7 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       bool ok = eval_arguments(ev, node, callee, &args, &count);
       if (!callable) ev->suppressed--;
       if (!ok) return false;
-      return call(ev, &object, method_named(node_text(ev, callee_node), callee_node->text_len), args, count, out);
+      return call(ev, &object, METHOD_NAMED(node_text(ev, callee_node), callee_node->text_len), args, count, out);
     }
     case FEMU_RTDB_RULES_EXPR_NOT: {
       val_t operand;
@@ -2094,21 +2081,6 @@ static const femu_rtdb_rules_level_t *descend(const femu_rtdb_rules_level_t *lev
   return next;
 }
 
-/* The keys of a path: where each starts and its length. */
-static void path_key(const femu_rtdb_path_t *path, uint32_t index, const uint8_t **key, size_t *len) {
-  size_t start = 0U;
-  key_at(path->text, path->len, index, &start, len);
-  *key = path->text + start;
-}
-
-/* The bytes of the first `depth` keys of `path`, joined. */
-static size_t prefix_len(const femu_rtdb_path_t *path, uint32_t depth) {
-  if (depth == 0U) return 0U;
-  size_t start = 0U, len = 0U;
-  key_at(path->text, path->len, depth - 1U, &start, &len);
-  return start + len;
-}
-
 /* `.read` or `.write` on the way from the root to `path`: the first that is true allows. */
 static bool cascade(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *path, bool write, scope_t *scope) {
   if (rules == NULL || !rules->ok || rules->root == NULL) return false;
@@ -2122,15 +2094,15 @@ static bool cascade(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *path
     if (rule != NULL) {
       scope->bindings = bindings;
       scope->binding_count = count;
-      if (run(rule, scope, path->text, prefix_len(path, k), k)) {
+      if (run(rule, scope, path->text, prefix_len(path->text, path->len, k), k)) {
         allowed = true;
         break;
       }
     }
     if (k == path->depth) break;
-    const uint8_t *key = NULL;
-    size_t len = 0U;
-    path_key(path, k, &key, &len);
+    size_t key_start = 0U, len = 0U;
+    key_at(path->text, path->len, k, &key_start, &len);
+    const uint8_t *key = path->text + key_start;
     level = descend(level, key, len, bindings, &count);
   }
   free(bindings);
@@ -2188,9 +2160,9 @@ static bool validate_below(const femu_rtdb_rules_level_t *level, scope_t *scope,
     size_t bound = count;
     if (femu_rtdb_path_child(at, key, key_len, child) != FEMU_RTDB_OK) continue;
     /* The binding points into `child`, which lives until the recursion returns. */
-    const uint8_t *child_key = NULL;
-    size_t child_key_len = 0U;
-    path_key(child, child->depth - 1U, &child_key, &child_key_len);
+    size_t child_key_start = 0U, child_key_len = 0U;
+    key_at(child->text, child->len, child->depth - 1U, &child_key_start, &child_key_len);
+    const uint8_t *child_key = child->text + child_key_start;
     const femu_rtdb_rules_level_t *next = descend(level, child_key, child_key_len, bindings, &bound);
     if (next == NULL) continue;
     if (!validate_below(next, scope, child, bindings, bound)) {
@@ -2223,9 +2195,9 @@ static bool validates(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *pa
       walked = false;
       break;
     }
-    const uint8_t *key = NULL;
-    size_t len = 0U;
-    path_key(path, k, &key, &len);
+    size_t key_start = 0U, len = 0U;
+    key_at(path->text, path->len, k, &key_start, &len);
+    const uint8_t *key = path->text + key_start;
     const femu_rtdb_rules_level_t *next = descend(level, key, len, bindings, &count);
     if (next == NULL) {
       walked = false;
@@ -2278,9 +2250,9 @@ const femu_rtdb_rules_name_t *femu_rtdb_rules_index_on(const femu_rtdb_rules_t *
   if (rules == NULL || !rules->ok || rules->root == NULL) return NULL;
   const femu_rtdb_rules_level_t *level = rules->root;
   for (uint32_t k = 0U; k < path->depth; k++) {
-    const uint8_t *key = NULL;
-    size_t len = 0U;
-    path_key(path, k, &key, &len);
+    size_t key_start = 0U, len = 0U;
+    key_at(path->text, path->len, k, &key_start, &len);
+    const uint8_t *key = path->text + key_start;
     const femu_rtdb_rules_child_t *wildcard = NULL;
     level = femu_rtdb_rules_descend(level, key, len, &wildcard);
     if (level == NULL) return NULL;
