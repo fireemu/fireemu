@@ -1407,6 +1407,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_refusal_shape(void) {
                     "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
     st = sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tok));
     CHECK(st == 200U && sac_has(&e, "\"totpSessionInfo\":{"));
+    if (profile == (int)SAC_STRICT) {
+      /* Fill all 32 live slots. After the TTL, strict retains the expired entries but evicts the earliest one to make room. */
+      const char *request = sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tok);
+      for (size_t i = 1U; i < 32U; i++) {
+        sa2_at(&e, 1700004000LL, (uint32_t)i);
+        CHECK(sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, request) == 200U);
+      }
+      CHECK(sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, request) == 400U && sac_has(&e, "QUOTA_EXCEEDED"));
+      sa2_at(&e, 1700004901LL, 0U);
+      CHECK(sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, request) == 200U);
+    }
     sac_close(&e);
   }
 }
@@ -3359,6 +3370,21 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_phone_owners(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_multi_atomic(void) {
+  /* Check-only mode validates the same factor encoding without publishing any account. */
+  {
+    static const char valid[] = "{\"users\":[{\"localId\":\"artifact\",\"email\":\"artifact@example.test\",\"emailVerified\":true,"
+        "\"createdAt\":\"100000\",\"validSince\":\"100\",\"lastLoginAt\":\"123456\","
+        "\"providerUserInfo\":[{\"providerId\":\"oidc.test\",\"rawId\":\"subject\"}],"
+        "\"mfaInfo\":[{\"totpInfo\":{\"sharedSecretKey\":\"aaaaaaaaaaaaaaaa=aaaaaaaaaaaaaaaa\"}},"
+        "{\"mfaEnrollmentId\":\"p\",\"phoneInfo\":\"+16505550100\"}]}]}";
+    static const char short_key[] = "{\"users\":[{\"localId\":\"bad\",\"mfaInfo\":[{\"totpInfo\":{\"sharedSecretKey\":\"AAAA\"}}]}]}";
+    femu_arena_t checked;
+    CHECK(femu_arena_init(&checked, 16384U));
+    CHECK(femu_auth_artifact_check_accounts(femu_slice_from_cstr(valid), &checked) == NULL);
+    CHECK(femu_auth_artifact_check_accounts(femu_slice_from_cstr(short_key), &checked) != NULL);
+    CHECK(femu_auth_artifact_check_accounts(femu_slice_from_cstr("{\"users\":[{\"localId\":\"x\"},{\"localId\":\"x\"}]}"), &checked) != NULL);
+    femu_arena_destroy(&checked);
+  }
   static const char document[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
       "{\"localId\":\"zulu\",\"email\":\"zulu@example.test\",\"createdAt\":\"100000\",\"validSince\":\"100\"},"
       "{\"localId\":\"alpha\",\"email\":\"alpha@example.test\",\"createdAt\":\"100000\",\"validSince\":\"100\"}]}";

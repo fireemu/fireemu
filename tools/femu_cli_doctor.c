@@ -2,12 +2,19 @@
 #define _GNU_SOURCE
 #endif
 #include "femu_cli_doctor.h"
+#include "femu_cli_doctor_rules.h"
+#include "femu_cli_doctor_values.h"
+#include "femu_cli_ops_rules.h"
+#include "femu_cli_boundary_rules.h"
+#include "femu_cli_http_rules.h"
+#include "femu_svc_ascii.h"
+#include "femu_svc_decimal.h"
+#include "femu_decimal_scan.h"
 #include "femu_cli_loopback.h"
 #include "femu_functions_discovery.h"
-#include "femu_json.h"
+#include "femu_cli_ops_json.h"
 #include "femu_ps_rest_json.h"
 #include "femu_ui_assets.h"
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -44,15 +51,6 @@
 #define ARCH "unknown"
 #endif
 
-static char *trim(char *s) {
-  while (isspace((unsigned char)*s))
-    s++;
-  size_t n = strlen(s);
-  while (n && isspace((unsigned char)s[n - 1]))
-    s[--n] = 0;
-  return s;
-}
-
 static bool join(char *out, const char *base, const char *name) {
   int n = snprintf(out, PATH_MAX, "%s%s%s", base, *base && base[strlen(base) - 1] != '/' ? "/" : "", name);
   return n >= 0 && n < PATH_MAX;
@@ -63,27 +61,18 @@ static bool regular(const char *p, bool executable) {
   return !stat(p, &st) && S_ISREG(st.st_mode) && (!executable || (st.st_mode & 0111));
 }
 
-static void parent(char *path) {
-  char *p = strrchr(path, '/');
-  if (p)
-    p[p == path] = 0;
-  else
-    *path = 0;
-}
-
 static bool absolute_path(char *out, const char *path) {
   if (*path == '/')
     return join(out, "", path);
   char cwd[PATH_MAX];
-  while (!strncmp(path, "./", 2))
-    path += 2;
+  path += femu_cli_skip_current((const uint8_t *)path, strlen(path));
   return getcwd(cwd, sizeof cwd) && join(out, cwd, path);
 }
 
 static bool majors(const femu_runner_location_t *r) {
   char dir[PATH_MAX], file[PATH_MAX];
   strcpy(dir, r->path);
-  parent(dir);
+  dir[femu_doctor_parent_end((const uint8_t *)dir, strlen(dir))] = 0;
   if (!join(file, dir, r->native ? "femu_callable_app_check.mjs" : "callable-app-check.mjs") ||
       !regular(file, false))
     return false;
@@ -94,16 +83,20 @@ static bool majors(const femu_runner_location_t *r) {
   size_t cap = 0;
   bool found = false;
   while (getline(&line, &cap, f) >= 0) {
-    if (strncmp(trim(line), "const SUPPORTED_MAJORS", 22))
+    if (strncmp(line + femu_cli_trim_in_place((uint8_t *)line, strlen(line)), "const SUPPORTED_MAJORS", 22))
       continue;
-    char *p = strchr(line, '['), *end = p ? strchr(p, ']') : NULL;
-    if (!end)
-      break;
-    *end = 0;
+    size_t length = strlen(line);
+    const uint8_t *text = (const uint8_t *)line;
+    size_t open = femu_svc_find(text, 0, length, '[');
+    if (open == length) break;
+    size_t close = femu_svc_find(text, open + 1U, length, ']');
+    if (close == length) break;
+    line[close] = 0;
     char *save = NULL;
-    for (char *m = strtok_r(p + 1, ",", &save); m; m = strtok_r(NULL, ",", &save)) {
-      m = trim(m);
-      if (!*m || m[strspn(m, "0123456789")])
+    for (char *m = strtok_r(line + open + 1U, ",", &save); m; m = strtok_r(NULL, ",", &save)) {
+      m = m + femu_cli_trim_in_place((uint8_t *)m, strlen(m));
+      size_t digits = strlen(m);
+      if (!digits || femu_decimal_end((const uint8_t *)m, digits, 0) != digits)
         continue;
       printf("%s%s", found ? ", " : "ok firebase-functions support  majors ", m);
       found = true;
@@ -117,30 +110,31 @@ static bool majors(const femu_runner_location_t *r) {
   return found;
 }
 
-enum { OK, ABSENT, PROBLEM };
 static int node(void) {
   femu_node_location_t found;
-  if (femu_find_node(&found)) {
+  bool available = femu_find_node(&found);
+  const char *env = !available && !found.failures ? getenv("FIREEMU_NODE") : NULL;
+  uint32_t status = femu_doctor_node_status(available, !available && found.failures != 0, env != NULL);
+  if (available) {
     printf(
         "ok node                        v%s at %s (selected by %s; a codebase's runtime or engines.node can select another installed Node, which `fireemu up --plan` shows per codebase)\n",
         found.version, found.path, found.source);
-    return OK;
+    return status;
   }
   if (!found.failures) {
-    const char *env = getenv("FIREEMU_NODE");
     if (env) {
       printf("!! node                        unusable: FIREEMU_NODE names %s, which is not an executable file\n",
              env);
-      return PROBLEM;
+      return status;
     }
     puts("-- node                        not found on PATH");
-    return ABSENT;
+    return status;
   }
   printf("!! node                        unusable: Node: %s", found.errors[0]);
   for (size_t i = 1; i < found.failures; i++)
     printf("; %s", found.errors[i]);
   puts("; install Node, set FIREEMU_NODE, or configure functions.runner explicitly");
-  return PROBLEM;
+  return status;
 }
 
 static bool report(void) {
@@ -164,7 +158,7 @@ static bool report(void) {
   int status = node();
   puts(
       "ok python                      per codebase: the venv inside each Python codebase's source (`fireemu up --plan` probes it)\nok java                        not required (fireemu runs no JVM emulator)");
-  if (!ui || !support || status != OK)
+  if (!ui || !support || status != FEMU_DOCTOR_NODE_OK)
     putchar('\n');
   if (!ui)
     puts(
@@ -187,13 +181,13 @@ static bool report(void) {
   } else if (!support)
     puts(
         "firebase-functions support: the runner beside this binary does not declare SUPPORTED_MAJORS; its callable-app-check.mjs is missing or truncated. Reinstall the platform package");
-  if (status == ABSENT)
+  if (status == FEMU_DOCTOR_NODE_ABSENT)
     puts(
         "node: Node is needed only to run a Functions codebase; install Node 20 or newer if you use `--functions`");
-  if (status == PROBLEM)
+  if (status == FEMU_DOCTOR_NODE_PROBLEM)
     puts(
         "node: the Node that Functions would run on cannot be used; fix FIREEMU_NODE (an absolute path to an executable Node) or the Node on PATH");
-  return femu_doctor_ok(r.source != NULL, support, status == PROBLEM);
+  return femu_doctor_ok(r.source != NULL, support, status == FEMU_DOCTOR_NODE_PROBLEM);
 }
 
 static const char *export_path;
@@ -248,7 +242,9 @@ static bool trusted_acl(const Walk *w) {
     void *uuid = acl_get_qualifier(entry);
     id_t id;
     int type;
-    safe = uuid && !mbr_uuid_to_id(uuid, &id, &type) && type == ID_TYPE_UID && (id == 0 || id == geteuid());
+    bool resolved = uuid && !mbr_uuid_to_id(uuid, &id, &type);
+    bool user = resolved && type == ID_TYPE_UID;
+    safe = femu_doctor_acl_principal(resolved, user, user && id == 0, user && id != 0 && id == geteuid());
     if (uuid)
       acl_free(uuid);
     if (!safe)
@@ -270,17 +266,18 @@ static bool judge(Walk *w) {
   if (!ownership(w->fd, w->path))
     return false;
 #endif
-  if (st.st_uid && st.st_uid != geteuid())
+  uint32_t policy = femu_doctor_ancestor(st.st_uid == 0, st.st_uid && st.st_uid == geteuid(),
+                                         (st.st_mode & 0022) != 0, (st.st_mode & 01000) != 0);
+  if (policy == FEMU_DOCTOR_FOREIGN)
     return refusal(
         "export namespace ancestor %s is not owned by the current user or root; on a shared machine another user can take a name first (in /tmp too), so choose another name or a directory of your own",
         w->path);
-  if (st.st_mode & 0022) {
-    if (st.st_uid || !(st.st_mode & 01000))
-      return refusal(
+  if (policy == FEMU_DOCTOR_WRITABLE)
+    return refusal(
           "export namespace ancestor %s is writable by other users, so staged cleanup cannot be made safe; use a directory that only you (or root) can write, or a root-owned directory with the sticky bit such as /tmp",
           w->path);
+  if (policy == FEMU_DOCTOR_SHARED)
     w->shared = true;
-  }
 #ifdef __APPLE__
   if (!trusted_acl(w))
     return false;
@@ -317,20 +314,22 @@ static bool walk(Walk *w, char *path, bool own) {
       return refusal("the export path is too long");
     bool up = !strcmp(name, "..");
     if (up) {
-      if (w->missing)
+      uint32_t ascent = femu_doctor_ascent(w->missing, own, linked);
+      if (ascent == FEMU_DOCTOR_UP_MISSING)
         return refusal("cannot create the export parent through `..` or from the root");
-      if (own && linked)
+      if (ascent == FEMU_DOCTOR_UP_LINKED)
         return refusal("the export path %s has `..` right after a symlink; name the directory itself",
                        w->original);
       strcpy(next, w->path);
-      parent(next);
+      next[femu_doctor_parent_end((const uint8_t *)next, strlen(next))] = 0;
     }
     linked = false;
     struct stat st;
     if (w->missing || fstatat(w->fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
-      if (!w->missing && errno != ENOENT)
+      uint32_t missing = femu_doctor_missing(w->missing, !w->missing && errno == ENOENT, own);
+      if (missing == FEMU_DOCTOR_STAT_FAILED)
         return refusal("cannot inspect the export parent %s: %s (os error %d)", next, strerror(errno), errno);
-      if (!own)
+      if (missing == FEMU_DOCTOR_DANGLING)
         return refusal("the export path goes through a symlink whose target %s does not exist", next);
       strcpy(w->path, next);
       w->missing = true;
@@ -342,7 +341,7 @@ static bool walk(Walk *w, char *path, bool own) {
         return refusal("the export path %s goes through more than 40 symlinks", w->original);
       if (fstat(w->fd, &holder))
         return refusal("cannot inspect the export parent");
-      if (st.st_uid && (st.st_uid != geteuid() || (holder.st_mode & 0022)))
+      if (!femu_doctor_link_trusted(st.st_uid == 0, st.st_uid && st.st_uid == geteuid(), (holder.st_mode & 0022) != 0))
         return refusal(
             "the export path goes through the symlink %s, which %s; an export follows a symlink only when root owns it, or when you own it in a directory only you (or root) can write; use the directory it points to, or a directory of your own",
             next,
@@ -351,9 +350,10 @@ static bool walk(Walk *w, char *path, bool own) {
                 : "belongs to another user");
       char target[PATH_MAX];
       ssize_t n = readlinkat(w->fd, name, target, sizeof target);
-      if (n <= 0 || (size_t)n >= sizeof target)
+      size_t length = (size_t)femu_doctor_link_length(n, sizeof target);
+      if (!length)
         return refusal("the symlink %s changed while it was checked", next);
-      target[n] = 0;
+      target[length] = 0;
       if (!walk(w, target, false))
         return false;
       linked = true;
@@ -382,15 +382,17 @@ static bool destination(Walk *w, const char *name) {
   if (!present && !w->missing && errno != ENOENT)
     return refusal("cannot inspect the export target: %s (os error %d)", strerror(errno), errno);
   if (present) {
-    if (S_ISLNK(st.st_mode))
+    bool foreign = w->shared && S_ISDIR(st.st_mode) && st.st_uid && st.st_uid != geteuid();
+    uint32_t kind = femu_doctor_target(S_ISLNK(st.st_mode), S_ISDIR(st.st_mode), w->shared, foreign, (st.st_mode & 0022) != 0);
+    if (kind == FEMU_DOCTOR_SYMLINK)
       return refusal("the export target is a symlink, which an export never follows");
-    if (!S_ISDIR(st.st_mode))
+    if (kind == FEMU_DOCTOR_NON_DIR)
       return refusal("the export target is not a directory");
-    if (w->shared && st.st_uid && st.st_uid != geteuid())
+    if (kind == FEMU_DOCTOR_OWNER)
       return refusal(
           "the export directory %s belongs to another user, so an export neither reads nor replaces it: in a directory other users can write, such as /tmp, another user can take a name first; remove or rename it, or choose a directory of your own",
           full);
-    if (w->shared && (st.st_mode & 0022))
+    if (kind == FEMU_DOCTOR_MODE)
       return refusal(
           "the export directory %s is writable by other users in a directory other users can write, such as /tmp; make it private (chmod 700) or choose a directory of your own",
           full);
@@ -405,7 +407,8 @@ static bool destination(Walk *w, const char *name) {
     return true;
   int fd = openat(w->fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   struct stat opened;
-  if (fd >= 0 && (fstat(fd, &opened) || opened.st_dev != st.st_dev || opened.st_ino != st.st_ino)) {
+  bool inspected = fd >= 0 && !fstat(fd, &opened);
+  if (fd >= 0 && !femu_doctor_entry_matches(inspected, inspected && opened.st_dev == st.st_dev, inspected && opened.st_ino == st.st_ino)) {
     close(fd);
     return refusal("the export target changed while it was inspected");
   }
@@ -450,11 +453,12 @@ static bool destination(Walk *w, const char *name) {
   closedir(dir);
   if (err)
     return refusal("cannot inspect %s: %s (os error %d)", full, strerror(err), err);
-  return empty || manifest ||
+  uint32_t content = femu_doctor_content(empty, manifest, interrupted);
+  return content == FEMU_DOCTOR_ACCEPT ||
          refusal(
              "%s is not empty and holds no firebase-export-metadata.json, so it is not an export directory; choose an empty or dedicated directory%s",
              full,
-             interrupted
+             content == FEMU_DOCTOR_DISPLACED
                  ? "; it holds a .fireemu-displaced-* directory, the previous export an interrupted export left there: move its contents back, or empty the directory"
                  : "");
 }
@@ -465,16 +469,15 @@ static bool preflight(const char *path) {
     return refusal("cannot resolve the export path: cannot make an empty path absolute");
   if (!absolute_path(buf, path))
     return refusal("cannot resolve the export path: path too long");
-  size_t n = strlen(buf);
-  while (n > 1 && (buf[n - 1] == '/' || (buf[n - 1] == '.' && buf[n - 2] == '/')))
-    buf[--n] = 0;
+  size_t n = femu_doctor_export_end((const uint8_t *)buf, strlen(buf));
+  buf[n] = 0;
   if (n == 1)
     return refusal("the export path has no parent directory");
   char name[PATH_MAX];
-  strcpy(name, strrchr(buf, '/') + 1);
+  strcpy(name, buf + femu_svc_after_last((const uint8_t *)buf, 0, n, '/'));
   if (!strcmp(name, ".."))
     return refusal("the export path has no directory name");
-  parent(buf);
+  buf[femu_doctor_parent_end((const uint8_t *)buf, n)] = 0;
   char original[PATH_MAX];
   strcpy(original, buf);
   Walk w = {.fd = -1, .original = original};
@@ -485,17 +488,6 @@ static bool preflight(const char *path) {
 }
 
 typedef femu_json_val_t Json;
-static const Json *field(const Json *v, const char *key) {
-  return femu_json_object_get(v, femu_slice_from_cstr(key));
-}
-static size_t count(const Json *v) { return v && v->kind == FEMU_JSON_ARRAY ? v->u.array_val.count : 0; }
-static bool yes(const Json *v) { return v && v->kind == FEMU_JSON_BOOL && v->u.bool_val; }
-static bool number(const Json *v) {
-  return v && (v->kind == FEMU_JSON_UINT64 || (v->kind == FEMU_JSON_INT64 && v->u.int64_val >= 0));
-}
-static bool positive(const Json *v) {
-  return number(v) && (v->kind == FEMU_JSON_UINT64 ? v->u.uint64_val != 0 : v->u.int64_val != 0);
-}
 static void value(const Json *v, femu_arena_t *arena) {
   femu_slice_t text;
   if (v && femu_json_write(v, arena, &text) == FEMU_JSON_OK)
@@ -507,8 +499,7 @@ static void label(const Json *v, size_t width) {
   femu_slice_t s = v && v->kind == FEMU_JSON_STRING ? v->u.str_val : femu_slice_from_cstr("?");
   fwrite(s.ptr, 1, s.len, stdout);
   for (size_t i = 0; width && i < s.len; i++)
-    if ((s.ptr[i] & 192) != 128)
-      width--;
+    width = femu_doctor_padding(width, s.ptr[i]);
   while (width--)
     putchar(' ');
 }
@@ -524,7 +515,8 @@ static void service_report(const Json *s, femu_arena_t *arena) {
     label(field(g, "measure"), 8);
     putchar(' ');
     value(field(g, "current"), arena);
-    if (number(limit)) {
+    if (limit && femu_doctor_quantity(limit->kind == FEMU_JSON_UINT64, limit->kind == FEMU_JSON_INT64, 0U,
+                                       limit->kind == FEMU_JSON_INT64 ? limit->u.int64_val : 0, false)) {
       printf(" / ");
       value(limit, arena);
     }
@@ -571,21 +563,22 @@ static void service_report(const Json *s, femu_arena_t *arena) {
 
 #define RESOURCE_PATH "/v1/sessions/default/resources"
 static bool response(const char *url, char *raw, size_t length) {
-  char *body = strstr(raw, "\r\n\r\n");
-  if (!body)
+  size_t offset = femu_cli_http_separator((const uint8_t *)raw, 0, length, true);
+  size_t body_len;
+  if (!femu_cli_body_extent(offset < length && raw[offset] != 0, offset, length, &body_len))
     return refusal("the control API answered without a header block");
-  *body = 0;
-  body += 4;
+  raw[offset] = 0;
+  char *body = raw + offset + 4U;
   char *save = NULL;
   strtok_r(raw, " \r\n\t", &save);
   char *status = strtok_r(NULL, " \r\n\t", &save);
   if (!status || strcmp(status, "200"))
-    return refusal("GET " RESOURCE_PATH " answered HTTP %s: %s", status ? status : "", trim(body));
+    return refusal("GET " RESOURCE_PATH " answered HTTP %s: %s", status ? status : "", body + femu_cli_trim_in_place((uint8_t *)body, strlen(body)));
   femu_arena_t arena;
   Json root;
   if (!femu_arena_init(&arena, 65536))
     return refusal("out of memory");
-  femu_slice_t input = femu_slice_from_bytes((const uint8_t *)body, length - (size_t)(body - raw));
+  femu_slice_t input = femu_slice_from_bytes((const uint8_t *)body, body_len);
   femu_json_parse_opts_t options = {FEMU_PS_SERDE_MAX_DEPTH, false};
   if (femu_json_parse_unsigned(input, &arena, options, &root) != FEMU_JSON_OK) {
     femu_arena_destroy(&arena);
@@ -618,24 +611,26 @@ static bool wait_socket(int fd, short events, const struct timespec *deadline) {
     if (clock_gettime(CLOCK_MONOTONIC, &now))
       return false;
     int64_t ns = (deadline->tv_sec - now.tv_sec) * INT64_C(1000000000) + deadline->tv_nsec - now.tv_nsec;
-    if (ns <= 0) {
+    uint64_t delay = femu_doctor_poll_delay(ns);
+    if (!delay) {
       errno = ETIMEDOUT;
       return false;
     }
-    int ready = poll(&p, 1, (int)((ns + 999999) / 1000000));
-    if (ready > 0)
-      return true;
-    if (ready < 0 && errno != EINTR)
-      return false;
+    int ready = poll(&p, 1, (int)delay);
+    uint32_t action = femu_cli_poll_result(ready, ready < 0 && errno == EINTR);
+    if (action != FEMU_CLI_POLL_AGAIN)
+      return action == FEMU_CLI_READY;
   }
 }
 
 static bool connect_socket(int fd, const struct addrinfo *it, const struct timespec *deadline) {
   if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
     return false;
-  if (!connect(fd, it->ai_addr, it->ai_addrlen))
+  int result = connect(fd, it->ai_addr, it->ai_addrlen);
+  uint32_t action = femu_cli_connect_result(result, result && errno == EINPROGRESS);
+  if (action == FEMU_CLI_CONNECTED)
     return true;
-  if (errno != EINPROGRESS || !wait_socket(fd, POLLOUT, deadline))
+  if (action != FEMU_CLI_CONNECT_WAIT || !wait_socket(fd, POLLOUT, deadline))
     return false;
   int error;
   socklen_t size = sizeof error;
@@ -648,7 +643,7 @@ static bool connect_socket(int fd, const struct addrinfo *it, const struct times
 
 static bool exchange(int fd, const char *host, const char *url, const struct timespec *deadline) {
   const char *t = getenv("FIREEMU_CONTROL_TOKEN");
-  if (!t || t[strspn(t, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.")])
+  if (!t || !femu_doctor_token((const uint8_t *)t, strlen(t)))
     t = "";
   char *request = NULL, *raw = NULL;
   int error;
@@ -661,11 +656,12 @@ static bool exchange(int fd, const char *host, const char *url, const struct tim
     if (!wait_socket(fd, POLLOUT, deadline))
       goto failed;
     ssize_t n = send(fd, request + sent, (size_t)len - sent, 0);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+    uint32_t action = femu_cli_write_action(n, n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+    if (action == FEMU_CLI_RETRY)
       continue;
     if (!n)
       errno = EPIPE;
-    if (n <= 0)
+    if (action == FEMU_CLI_WRITE_ERROR)
       goto failed;
     sent += (size_t)n;
   }
@@ -677,9 +673,7 @@ static bool exchange(int fd, const char *host, const char *url, const struct tim
     if (!wait_socket(fd, POLLIN, deadline))
       goto failed;
     if (used == cap) {
-      size_t next = cap ? cap * 2 : 8192;
-      if (next > limit)
-        next = limit + 1; /* Distinguish EOF at the limit from an oversized response. */
+      size_t next = femu_doctor_grow((uint32_t)cap);
       char *tmp = realloc(raw, next);
       if (!tmp) {
         free(raw);
@@ -689,11 +683,12 @@ static bool exchange(int fd, const char *host, const char *url, const struct tim
       cap = next;
     }
     ssize_t n = recv(fd, raw + used, cap - used, 0);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+    uint32_t action = femu_cli_read_result(n, n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+    if (action == FEMU_CLI_READ_AGAIN)
       continue;
-    if (n < 0)
+    if (action == FEMU_CLI_READ_ERROR)
       goto failed;
-    if (!n)
+    if (action == FEMU_CLI_EOF)
       break;
     used += (size_t)n;
     if (used > limit) {
@@ -721,28 +716,25 @@ static bool control(const char *url) {
   if (strncmp(url, "http://", 7))
     reason = "an origin must start with http://";
   else {
-    const char *a = url + 7, *end = a + strcspn(a, "/"), *p = end;
-    while (p > a && p[-1] != ':')
-      p--;
-    if (p == a)
+    const char *a = url + 7;
+    size_t end = strcspn(a, "/");
+    size_t p = femu_svc_after_last((const uint8_t *)a, 0, end, ':');
+    if (!p)
       reason = "the origin must name a port";
     else {
-      size_t len = (size_t)(p - a) - 1;
+      size_t len = p - 1U;
       if (len < sizeof host)
         memcpy(host, a, len);
-      if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && strcmp(host, "[::1]"))
+      if (femu_cli_origin_kind(!strcmp(host, "localhost"), !strcmp(host, "127.0.0.1"), !strcmp(host, "[::1]")) == FEMU_CLI_REMOTE)
         reason = "only a loopback origin is contacted";
       else {
-        if (p < end && *p == '+')
+        if (p < end && a[p] == '+')
           p++;
-        if (p == end)
+        uint64_t number;
+        if (!femu_svc_decimal_bounded((const uint8_t *)a, p, end, 65535U, &number))
           reason = "the port is not a number";
-        for (; p < end; p++) {
-          if (*p < '0' || *p > '9' || (port = port * 10 + (unsigned)(*p - '0')) > 65535) {
-            reason = "the port is not a number";
-            break;
-          }
-        }
+        else
+          port = (unsigned)number;
       }
     }
   }
@@ -788,7 +780,8 @@ static bool control(const char *url) {
 }
 
 int femu_cli_doctor(int argc, char **argv) {
-  if (argc == 4 && !strcmp(argv[2], "--export-dir")) {
+  uint32_t mode = femu_doctor_mode(argc, argc == 4 && !strcmp(argv[2], "--export-dir"), argc == 4 && !strcmp(argv[2], "--connect"));
+  if (mode == FEMU_DOCTOR_EXPORT) {
     export_path = argv[3];
     if (preflight(argv[3])) {
       printf("export destination: %s (preflight passed; checked again when exporting)\n", argv[3]);
@@ -799,14 +792,14 @@ int femu_cli_doctor(int argc, char **argv) {
         stderr);
     return 1;
   }
-  if (argc != 2 && (argc != 4 || strcmp(argv[2], "--connect"))) {
+  if (mode == FEMU_DOCTOR_USAGE) {
     fputs(
         "error: usage: fireemu doctor [--connect http://127.0.0.1:<control port> | --export-dir <path>] (run `fireemu doctor --help` for the options)\n",
         stderr);
     return 2;
   }
   bool ok = report();
-  if (argc == 4) {
+  if (mode == FEMU_DOCTOR_CONNECT) {
     export_path = NULL;
     fflush(stdout);
 #ifdef SIGPIPE

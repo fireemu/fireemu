@@ -10,7 +10,7 @@
      S <sv> <extra key|-> <existing> <now>                     -> <err> [<num>]
      D <path> <path>...        -> the status of an update of every path to a number at the root
      R <pattern> <0|1>         -> the admission of a regular-expression literal of rules, read without regard to case
-                                  for 1 (rt12b_admit, test/rtdb12b/femu_rtdb_regex_probe.h): ok, resource, case-range,
+                                  for 1 (rt12b_admit, tools/femu_rtdb_regex_probe.h): ok, resource, case-range,
                                   grammar, invariant, limit, encoding, oom or unknown
      @<script line>            -> the answer of the tree script (native/rtdb/femu_rtdb_script.h), one tree for
                                   the whole run
@@ -30,7 +30,7 @@
 #include "femu_rtdb_path.h"
 #include "femu_rtdb_push_id.h"
 #include "femu_rtdb_query_script.h"
-#include "../test/rtdb12b/femu_rtdb_regex_probe.h"
+#include "femu_rtdb_regex_probe.h"
 #include "femu_rtdb_json_script.h"
 
 /* One line of the JSON script (the reader, the renderer, the body decoding). */
@@ -92,7 +92,7 @@ static void rtdb_print_path_result(femu_rtdb_err_t err, const femu_rtdb_path_t *
 static bool rtdb_regex_answer(const char *hex, const char *flag) {
   size_t hex_len = strlen(hex), len = 0U;
   size_t capacity = rtdb_hex_capacity(hex_len);
-  uint8_t *pattern = (uint8_t *)malloc(capacity);
+  uint8_t *pattern = (uint8_t *)calloc(capacity, 1U);
   if (pattern == NULL) return false;
   int32_t option = rtdb_case_option((const uint8_t *)flag, strlen(flag));
   bool ok = option >= 0 && decode_hex(hex, hex_len, pattern, capacity, &len);

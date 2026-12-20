@@ -2,6 +2,7 @@
 #define FEMU_CALENDAR_DURATION_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "pal.h"
 
@@ -55,6 +56,206 @@ static inline uint8_t femu_calendar_outcome(int32_t result, int32_t ok, int32_t 
   return 3U;
 }
 
+_include_pulse(FemuCalendarUnits,
+  module S = FStar.Seq
+  let byte (s: S.seq FStar.UInt8.t) (i: nat) : int = if i < S.length s then FStar.UInt8.v (S.index s i) else 256
+  let rec number (s: S.seq FStar.UInt8.t) (n i: nat) (v: int) : Tot (nat & int) (decreases (if i < n then n - i else 0)) =
+    let c = byte s i in
+    if i >= n || c < 48 || c > 57 then (i,v)
+    else let x = 10 * v + c - 48 in
+    if x > 18446744073709551615 then (i + 1, -1) else number s n (i + 1) x
+  (* Cursors 0..4 belong to the date, 5..8 to the clock. M denotes months before T and minutes after it. *)
+  let unit_index (q: nat) (c: int) : nat =
+    if q <= 4 then
+      if q = 0 && c = 89 then 0 else if q <= 1 && c = 77 then 1 else if q <= 2 && c = 87 then 2 else if q <= 3 && c = 68 then 3 else 7
+    else if q = 5 && c = 72 then 4 else if q <= 6 && c = 77 then 5 else if q <= 7 && c = 83 then 6 else 7
+  (* One component returns the first error, end position, destination slot and value. *)
+  let part (s: S.seq FStar.UInt8.t) (n i q: nat) : (nat & nat & nat & int) =
+    let t = q <= 4 && byte s i = 84 in
+    let a = if t then i + 1 else i in
+    if a >= n then (2,a,7,0)
+    else let (j,x) = number s n a 0 in
+    if x < 0 then (3,j,7,0) else if j = a then (4,j,7,0) else if j >= n then (5,j,7,0)
+    else let k = unit_index (if t then 5 else q) (byte s j) in
+    if k = 7 then (6,j,7,0) else (0,j + 1,k,x)
+  (* For each unit k, record its value on exit, including partial results before an error. *)
+  let rec scan (s: S.seq FStar.UInt8.t) (n i q k: nat) (v: int) : Tot (nat & int) (decreases (if i < n then n - i else 0)) =
+    if i >= n then ((if q = 0 then 7 else 0),v)
+    else let (err,j,slot,x) = part s n i q in
+    if err <> 0 || j <= i then (err,v)
+    else scan s n j (if slot < 4 then slot + 1 else slot + 2) k (if k = slot then x else v)
+  let parse (s: S.seq FStar.UInt8.t) (n k: nat) (v: int) : (nat & int) =
+    let i = if n <> 0 && byte s 0 = 45 then 1 else 0 in
+    if i >= n || byte s i <> 80 then (1,v) else scan s n (i + 1) 0 k v
+);
+
+/* Read a decimal component and stop after the first digit that overflows. */
+static inline bool femu_calendar_number(_array const uint8_t *p, size_t n, size_t start, _out size_t *end, _out uint64_t *value)
+  _requires(start <= n && n <= p._length)
+  _ensures(start <= *end && *end <= n)
+  _ensures(!return ==> *value == 0)
+  _ensures((_Bool)_inline_pulse(FemuCalendarUnits.number (reveal val_p) (SizeT.v $(n)) (SizeT.v $(start)) 0 ==
+                                (SizeT.v $(*end), (if $(return) then UInt64.v $(*value) else -1))))
+{
+  *end = start;
+  *value = 0U;
+  size_t i = start;
+  uint64_t v = 0U;
+  while (i < n)
+    _invariant(start <= i && i <= n && n <= p._length)
+    _invariant((_Bool)_inline_pulse(FemuCalendarUnits.number (reveal val_p) (SizeT.v $(n)) (SizeT.v $(start)) 0 ==
+                                    FemuCalendarUnits.number (reveal val_p) (SizeT.v $(n)) (SizeT.v $(i)) (UInt64.v $(v))))
+    _decreases(n - i)
+  {
+    uint8_t c = p[i];
+    if (c < 48U || c > 57U) {
+      *end = i;
+      *value = v;
+      return true;
+    }
+    uint8_t digit = (uint8_t)(c - 48U);
+    i = i + 1U;
+    if (!femu_calendar_digit_fits(v, digit)) {
+      *end = i;
+      *value = 0U;
+      return false;
+    }
+    v = v * 10U + digit;
+  }
+  *end = i;
+  *value = v;
+  return true;
+}
+
+/* Slots 0..3 hold Y, M, W, D and slots 4..6 hold H, M, S. Seven rejects a missing or out-of-order unit. */
+static inline uint8_t femu_calendar_unit(uint8_t next, uint8_t c)
+  _requires(next <= 8)
+  _ensures(return <= 7)
+  _ensures((_Bool)_inline_pulse(UInt8.v $(return) == FemuCalendarUnits.unit_index (UInt8.v $(next)) (UInt8.v $(c))))
+{
+  if (next <= 4U) {
+    if (next == 0U && c == 89U) return 0U;
+    if (next <= 1U && c == 77U) return 1U;
+    if (next <= 2U && c == 87U) return 2U;
+    if (next <= 3U && c == 68U) return 3U;
+    return 7U;
+  }
+  if (next == 5U && c == 72U) return 4U;
+  if (next <= 6U && c == 77U) return 5U;
+  if (next <= 7U && c == 83U) return 6U;
+  return 7U;
+}
+
+static inline uint8_t femu_calendar_part(_array const uint8_t *p, size_t n, size_t i, uint8_t next, _out size_t *end,
+                                         _out uint8_t *slot, _out uint64_t *value)
+  _requires(i < n && n <= p._length && next <= 8)
+  _ensures(i <= *end && *end <= n)
+  _ensures(return == 0 ==> *end > i && *slot < 7)
+  _ensures(return == 0 || (return >= 2 && return <= 6))
+  _ensures((_Bool)_inline_pulse(FemuCalendarUnits.part (reveal val_p) (SizeT.v $(n)) (SizeT.v $(i)) (UInt8.v $(next)) ==
+                                (UInt8.v $(return), SizeT.v $(*end), UInt8.v $(*slot), UInt64.v $(*value))))
+{
+  bool split = next <= 4U && p[i] == 84U;
+  size_t start = split ? i + 1U : i;
+  *slot = 7U;
+  if (start == n) {
+    *end = n;
+    *value = 0U;
+    return 2U;
+  }
+  if (!femu_calendar_number(p, n, start, end, value)) return 3U;
+  if (*end == start) {
+    *value = 0U;
+    return 4U;
+  }
+  if (*end == n) {
+    *value = 0U;
+    return 5U;
+  }
+  *slot = femu_calendar_unit(split ? 5U : next, p[*end]);
+  if (*slot == 7U) {
+    *value = 0U;
+    return 6U;
+  }
+  *end = *end + 1U;
+  return 0U;
+}
+
+/* Commit each completed component. On failure the remaining slots keep their incoming values. */
+static inline uint8_t femu_calendar_scan(_array const uint8_t *p, size_t n, _array uint64_t *units, _out bool *negative)
+  _requires(n <= p._length && units._length >= 7)
+  _ensures(*negative == (n > 0 && p[0] == 45))
+  _ensures(return <= 7 && units._length == _old(units._length))
+  _ensures(_forall(size_t k, (7 <= k && k < units._length) ==> units[k] == _old(units[k])))
+  _ensures(_forall(size_t k, k < 7 ==>
+           (_Bool)_inline_pulse(FemuCalendarUnits.parse (reveal val_p) (SizeT.v $(n)) (SizeT.v $(k)) (UInt64.v $(_old(units[k]))) ==
+                               (UInt8.v $(return), UInt64.v $(units[k])))))
+{
+  *negative = n > 0U && p[0] == 45U;
+  size_t prefix = *negative ? 1U : 0U;
+  if (prefix == n || p[prefix] != 80U) return 1U;
+  size_t i = prefix + 1U;
+  uint8_t next = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= p._length && next <= 8)
+    _invariant(*negative == (n > 0 && p[0] == 45))
+    _invariant(units._length == _old(units._length) && units._length >= 7)
+    _invariant(_forall(size_t k, (7 <= k && k < units._length) ==> units[k] == _old(units[k])))
+    _invariant(_forall(size_t k, k < 7 ==>
+               (_Bool)_inline_pulse(FemuCalendarUnits.parse (reveal val_p) (SizeT.v $(n)) (SizeT.v $(k)) (UInt64.v $(_old(units[k]))) ==
+                                   FemuCalendarUnits.scan (reveal val_p) (SizeT.v $(n)) (SizeT.v $(i)) (UInt8.v $(next)) (SizeT.v $(k)) (UInt64.v $(units[k])))))
+    _decreases(n - i)
+  {
+    size_t end;
+    uint8_t slot;
+    uint64_t value;
+    uint8_t code = femu_calendar_part(p, n, i, next, &end, &slot, &value);
+    if (code != 0U) return code;
+    units[slot] = value;
+    next = (uint8_t)(slot < 4U ? slot + 1U : slot + 2U);
+    i = end;
+  }
+  return next == 0U ? 7U : 0U;
+}
+
+/* Recognize precisely the seven anchor names accepted by clock:set and clock:advanceTo. */
+#define FEMU_CAL_START (p[0] == 115 && p[1] == 116 && p[2] == 97 && p[3] == 114 && p[4] == 116 && p[5] == 79 && p[6] == 102)
+#define FEMU_CAL_END (p[0] == 101 && p[1] == 110 && p[2] == 100 && p[3] == 79 && p[4] == 102)
+#define FEMU_CAL_DAY(k) (p[k] == 68 && p[k + 1] == 97 && p[k + 2] == 121)
+#define FEMU_CAL_MONTH(k) (p[k] == 77 && p[k + 1] == 111 && p[k + 2] == 110 && p[k + 3] == 116 && p[k + 4] == 104)
+#define FEMU_CAL_YEAR(k) (p[k] == 89 && p[k + 1] == 101 && p[k + 2] == 97 && p[k + 3] == 114)
+
+static inline uint8_t femu_calendar_anchor(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return <= 7)
+  _ensures((return == 1) == (n == 10 && FEMU_CAL_START && FEMU_CAL_DAY(7)))
+  _ensures((return == 2) == (n == 8 && FEMU_CAL_END && FEMU_CAL_DAY(5)))
+  _ensures((return == 3) == (n == 12 && FEMU_CAL_START && FEMU_CAL_MONTH(7)))
+  _ensures((return == 4) == (n == 10 && FEMU_CAL_END && FEMU_CAL_MONTH(5)))
+  _ensures((return == 5) == (n == 16 && FEMU_CAL_START && p[7] == 78 && p[8] == 101 && p[9] == 120 && p[10] == 116 && FEMU_CAL_MONTH(11)))
+  _ensures((return == 6) == (n == 11 && FEMU_CAL_START && FEMU_CAL_YEAR(7)))
+  _ensures((return == 7) == (n == 9 && FEMU_CAL_END && FEMU_CAL_YEAR(5)))
+{
+  if (n < 8U || n > 16U) return 0U;
+  bool start = p[0] == 's' && p[1] == 't' && p[2] == 'a' && p[3] == 'r' && p[4] == 't' && p[5] == 'O' && p[6] == 'f';
+  if (!start && !(p[0] == 'e' && p[1] == 'n' && p[2] == 'd' && p[3] == 'O' && p[4] == 'f')) return 0U;
+  size_t i = start ? 7U : 5U;
+  if (n - i == 3U && p[i] == 'D' && p[i + 1U] == 'a' && p[i + 2U] == 'y') return start ? 1U : 2U;
+  if (n - i == 4U && p[i] == 'Y' && p[i + 1U] == 'e' && p[i + 2U] == 'a' && p[i + 3U] == 'r') return start ? 6U : 7U;
+  if (start && n == 16U && p[7] == 'N' && p[8] == 'e' && p[9] == 'x' && p[10] == 't') i = 11U;
+  if (n - i == 5U && p[i] == 'M' && p[i + 1U] == 'o' && p[i + 2U] == 'n' && p[i + 3U] == 't' && p[i + 4U] == 'h') {
+    if (i == 11U) return 5U;
+    return start ? 3U : 4U;
+  }
+  return 0U;
+}
+
+#undef FEMU_CAL_START
+#undef FEMU_CAL_END
+#undef FEMU_CAL_DAY
+#undef FEMU_CAL_MONTH
+#undef FEMU_CAL_YEAR
+
 #ifndef C2PULSE
 #include "femu_slice.h"
 
@@ -64,38 +265,20 @@ typedef struct {
   bool negative;
 } femu_calendar_duration_t;
 
-/* Consume units in order. Crossing T switches the meaning of M from months to minutes. */
 static const char *femu_calendar_parse(femu_slice_t text, femu_calendar_duration_t *out) {
   if (text.len > 64U) return "at most 64 characters";
   *out = (femu_calendar_duration_t){0};
-  out->negative = text.len && text.ptr[0] == '-';
-  size_t i = out->negative ? 1U : 0U;
-  if (i == text.len || text.ptr[i++] != 'P') return "'P' (or '-P')";
-  bool time = false, any = false;
-  size_t next = 0U;
-  while (i < text.len) {
-    if (!time && text.ptr[i] == 'T') {
-      time = true;
-      next = CAL_HOURS;
-      if (++i == text.len) return "a clock component after 'T'";
-    }
-    const size_t start = i;
-    uint64_t value = 0U;
-    while (i < text.len && text.ptr[i] >= '0' && text.ptr[i] <= '9') {
-      uint8_t digit = text.ptr[i++] - '0';
-      if (!femu_calendar_digit_fits(value, digit)) return "a component that fits in 64 bits";
-      value = value * 10U + digit;
-    }
-    if (i == start) return "digits before a designator";
-    if (i == text.len) return "a designator after the digits";
-    const size_t end = time ? CAL_UNITS : CAL_HOURS;
-    while (next < end && "YMWDHMS"[next] != text.ptr[i]) next++;
-    if (next == end) return "designators Y, M, W, D, then T and H, M, S, each once and in order";
-    out->units[next++] = value;
-    any = true;
-    i++;
+  uint8_t code = text.len == 0U ? 1U : femu_calendar_scan(text.ptr, text.len, out->units, &out->negative);
+  switch (code) {
+    case 0U: return NULL;
+    case 1U: return "'P' (or '-P')";
+    case 2U: return "a clock component after 'T'";
+    case 3U: return "a component that fits in 64 bits";
+    case 4U: return "digits before a designator";
+    case 5U: return "a designator after the digits";
+    case 6U: return "designators Y, M, W, D, then T and H, M, S, each once and in order";
+    default: return "at least one component";
   }
-  return any ? NULL : "at least one component";
 }
 
 #include <stdio.h>
@@ -107,16 +290,9 @@ typedef enum {
   CAL_NONE, CAL_DAY_START, CAL_DAY_END, CAL_MONTH_START, CAL_MONTH_END, CAL_NEXT_MONTH, CAL_YEAR_START, CAL_YEAR_END
 } femu_calendar_anchor_t;
 
-static femu_calendar_anchor_t femu_calendar_anchor(const femu_json_val_t *to) {
-  static const char *const names[] = {
-      "startOfDay", "endOfDay", "startOfMonth", "endOfMonth", "startOfNextMonth", "startOfYear", "endOfYear"};
-  if (to->kind == FEMU_JSON_STRING) {
-    for (size_t i = 0U; i < sizeof(names) / sizeof(names[0]); i++) {
-      if (femu_slice_eq(to->u.str_val, femu_slice_from_cstr(names[i]))) return (femu_calendar_anchor_t)(i + 1U);
-    }
-  }
-  return CAL_NONE;
-}
+_Static_assert(CAL_NONE == 0 && CAL_DAY_START == 1 && CAL_DAY_END == 2 && CAL_MONTH_START == 3 && CAL_MONTH_END == 4 &&
+                   CAL_NEXT_MONTH == 5 && CAL_YEAR_START == 6 && CAL_YEAR_END == 7,
+               "Calendar anchor codes must agree with the parser.");
 
 /* All sums of seven uint64 components fit signed 128 bits when expressed in months, days or seconds.
  * Only narrow to int64 after the civil range check. Preserve the subsecond remainder before 1970. */
@@ -236,7 +412,9 @@ static const char *femu_calendar_move(const femu_json_val_t *body, const char *f
     if (!duration) return "duration required";
   } else {
     if (!to) return "duration on clock:set and clock:advanceTo needs to; clock:advance moves by a duration alone";
-    anchor = femu_calendar_anchor(to);
+    if (to->kind == FEMU_JSON_STRING && to->u.str_val.len > 0U) {
+      anchor = (femu_calendar_anchor_t)femu_calendar_anchor(to->u.str_val.ptr, to->u.str_val.len);
+    }
     if (anchor == CAL_NONE)
       return "to must be one of startOfDay, endOfDay, startOfMonth, endOfMonth, startOfNextMonth, startOfYear, endOfYear";
   }

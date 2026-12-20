@@ -22,7 +22,7 @@ typedef struct femu_stream_frame {
   uint32_t ticks_before;
 } femu_stream_frame_t;
 
-typedef struct {
+typedef _plain struct {
   femu_stream_frame_t *head;
   femu_stream_frame_t *tail;
   uint64_t mark_ms;
@@ -44,19 +44,13 @@ static inline void femu_stream_queue_tick(femu_stream_queue_t *queue, uint64_t n
               == ((now - _old(queue->mark_ms)) / period <= limit - _old(queue->pending)
                   ? (_specint)((now - _old(queue->mark_ms)) / period) : (_specint)limit - (_specint)_old(queue->pending))
             && queue->exhausted == ((now - _old(queue->mark_ms)) / period > limit - _old(queue->pending))
+            && queue->mark_ms == now - (now - _old(queue->mark_ms)) % period
             && _old(queue->mark_ms) <= queue->mark_ms && queue->mark_ms <= now && now - queue->mark_ms < period
             && (_specint)queue->trailing_ticks == ((_specint)_old(queue->trailing_ticks) + (_specint)queue->pending
                                                    - (_specint)_old(queue->pending)) % 4294967296))
   _ensures(queue->pending <= limit)
 {
-  if (queue->exhausted) return;
-  uint64_t due = femu_stream_keepalive_due(queue->mark_ms, now, period);
-  if (due == 0U) return;
-  uint32_t accepted = femu_stream_keepalive_admit(queue->pending, limit, due);
-  queue->mark_ms = femu_stream_keepalive_mark(queue->mark_ms, now, period);
-  queue->trailing_ticks += accepted;
-  queue->pending += accepted;
-  queue->exhausted = due > accepted;
+  femu_stream_keepalive_tick(&queue->mark_ms, &queue->pending, &queue->trailing_ticks, &queue->exhausted, now, period, limit);
 }
 
 #ifndef C2PULSE

@@ -1,0 +1,10 @@
+Kind	Validation	Path	Collect	Reference	Size	Members
+String	Valid	Present	Yes	None	Short	One
+String	Range	Present	Yes	None	Limit	One
+String	Range	Present	Yes	Incomplete	Limit	One
+String	Range	Absent	No	Malformed	Oversize	One
+String	Zone	Present	Yes	Malformed	Short	One
+String	Syntax	Absent	No	None	Short	One
+TypeError	Syntax	Present	No	Incomplete	Oversize	None
+Object	Valid	Present	No	None	Short	Many
+Object	Valid	Absent	No	None	Short	One

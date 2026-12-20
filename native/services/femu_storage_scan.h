@@ -21,7 +21,7 @@ _include_pulse(FemuStorageList,
 )
 
 #define FEMU_STORAGE_COMMAS(s, hi) ((_specint)_inline_pulse(FemuStorageList.commas (reveal val_##s) $((_specint)(hi))))
-#define FEMU_STORAGE_CONTROL(c) ((c) < 32 || (c) == 127)
+#define FEMU_STORAGE_CONTROL(c) ((c) == 0 || (c) == 10 || (c) == 13)
 #define FEMU_STORAGE_U64_MAX 18446744073709551615ULL
 
 /* A bucket named in a Firebase path: 1 to 222 bytes, no slash, no space, control or DEL byte. */
@@ -90,7 +90,7 @@ static inline bool femu_storage_unreadable_name(_array const uint8_t *name, size
   return femu_svc_find(name, 0U, len, 10U) < len;
 }
 
-/* No control byte and no DEL. */
+/* No NUL, LF or CR byte. */
 static inline bool femu_storage_no_control(_array const uint8_t *text, size_t len)
   _requires(len <= text._length)
   _ensures(return == _forall(size_t j, j < len ==> !FEMU_STORAGE_CONTROL(text[j])))
@@ -101,14 +101,14 @@ static inline bool femu_storage_no_control(_array const uint8_t *text, size_t le
     _invariant(_forall(size_t j, j < i ==> !FEMU_STORAGE_CONTROL(text[j])))
     _decreases(len - i)
   {
-    if (text[i] < 32U || text[i] == 127U) return false;
+    if (text[i] == 0U || text[i] == 10U || text[i] == 13U) return false;
     i++;
   }
   return true;
 }
 
 /* An object name in a Firebase path (`utf8` says whether it is valid UTF-8): 1 to 1024 bytes, no slash at either end,
- * no control byte, DEL or two slashes in a row. */
+ * no NUL, LF, CR or two slashes in a row. */
 static inline bool femu_storage_object_name_ok(_array const uint8_t *name, size_t len, bool utf8)
   _requires(len <= name._length)
   _ensures(return == (len >= 1 && len <= 1024 && name[0] != 47 && name[len - 1] != 47 && utf8 &&
@@ -123,7 +123,7 @@ static inline bool femu_storage_object_name_ok(_array const uint8_t *name, size_
 }
 
 /* Why the JSON API refuses an object name: 0 it does not, 1 empty, 2 longer than 1024 bytes, 3 malformed UTF-8 or a
- * control byte, 4 `.` or `..`, 5 it starts with the `reserved_len` bytes of `reserved`. */
+ * NUL, LF or CR byte, 4 `.` or `..`, 5 it starts with the `reserved_len` bytes of `reserved`. */
 static inline uint32_t femu_storage_object_name_violation(_array const uint8_t *name, size_t len, bool utf8,
                                                           _array const uint8_t *reserved, size_t reserved_len)
   _requires(len <= name._length && reserved_len <= reserved._length)

@@ -7,6 +7,7 @@
 
 #include "femu_eventarc.h"
 #include "femu_eventarc_channels.h"
+#include "femu_eventarc_rules.h"
 
 #define FEMU_EA_STRICT_MAX_EVENTS 100U
 #define FEMU_EA_STRICT_MAX_ATTRIBUTES 100U
@@ -101,11 +102,5 @@ void femu_ea_strict_failure(uint16_t status, const char *canonical, const char *
 
 void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_strict_world_t *world,
                              const femu_ea_strict_ctx_t *ctx, femu_ea_strict_outcome_t *out);
-
-/* Helpers exposed for unit tests */
-size_t femu_ea_varint_len(uint64_t value);
-size_t femu_ea_field_len(size_t payload);
-bool femu_ea_base64_len(const char *text, size_t len, size_t *out_len);
-bool femu_ea_parse_rfc3339_ts(const char *text, size_t len, int64_t *out_sec, uint32_t *out_nsec);
 
 #endif

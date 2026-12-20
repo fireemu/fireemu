@@ -17,6 +17,7 @@
 
 #include "femu_arena.h"
 #include "femu_slice.h"
+#include "pal.h"
 
 typedef struct {
   const char *path; /* relative to the app root, e.g. `assets/index-abc.js` */
@@ -39,7 +40,9 @@ typedef enum {
 
 /* Classifies `path` (the request path after the `/ui` prefix, not decoded). `*rel_off` receives where the name
  * starts once the leading slashes are skipped (`<= len`). Pure; reads only `path[0..len)`. */
-femu_ui_path_class_t femu_ui_path_classify(const uint8_t *path, size_t len, size_t *rel_off);
+#ifndef C2PULSE
+femu_ui_path_class_t femu_ui_path_classify(_array const uint8_t *path, size_t len, _out size_t *rel_off);
+#endif
 
 /* The outcome of resolving a path against a table. */
 typedef enum {
@@ -58,8 +61,8 @@ const char *femu_ui_cache_control(femu_ui_asset_kind_t kind, femu_slice_t name);
 
 /* `index.html` of `files` with `<script nonce="NONCE">window.__FIREEMU__ = CONFIG;</script>` placed before the first
  * `</head>` (or in front of the page when it has none). `config_json` is serialised already; every `<` in it is
- * written as `<` so no value can close the script element. Without an `index.html` in the table a minimal page
- * is used. `false` when `arena` runs out. */
+ * written as `\u003c` so no value can close the script element. Without an `index.html` in the table a minimal page
+ * is used. `false` when the size cannot be represented or the arena runs out. */
 bool femu_ui_render_index(const femu_ui_bundle_file_t *files, size_t count, femu_slice_t config_json,
                           femu_slice_t nonce, femu_arena_t *arena, femu_slice_t *out);
 

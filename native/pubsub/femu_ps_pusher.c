@@ -37,7 +37,7 @@
 typedef femu_ps_backoff_t backoff_t;
 
 /* One subscription's batch in flight. */
-typedef struct {
+typedef _plain struct {
   femu_ps_pusher_t *owner;
   uint8_t *name;
   size_t name_len;
@@ -55,7 +55,7 @@ typedef struct {
   uint64_t deadline_ms;
 } worker_t;
 
-struct femu_ps_pusher {
+struct _plain femu_ps_pusher {
   femu_ps_service_t *svc;
   femu_event_loop_t *loop;
   worker_t **workers;
@@ -72,7 +72,12 @@ femu_ps_pusher_t *femu_ps_pusher_new(femu_ps_service_t *svc, femu_event_loop_t *
   return pusher;
 }
 
-static femu_slice_t worker_name(const worker_t *w) { return femu_slice_from_bytes(w->name, w->name_len); }
+static femu_slice_t worker_name(const worker_t *w)
+  _ensures(return.ptr == w->name && return.len == w->name_len)
+{
+  femu_slice_t name = {w->name, w->name_len};
+  return name;
+}
 
 static void close_request(worker_t *w) {
   if (w->fd >= 0) {

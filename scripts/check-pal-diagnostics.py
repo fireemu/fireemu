@@ -133,16 +133,19 @@ def harmless_options(options):
 
 
 def global_axioms(variable):
-    """The axioms PAL states of a constant global `variable` in its module Global_<variable>.fst, whitespace collapsed:
-    the global has an address, not null; element i sits at a fixed multiple of i; and reading element i may take some
-    permission to the element the module defines. They describe C's layout of a constant table; nothing else."""
+    """Match PAL's layout axioms in Global_<variable>.fst after collapsing whitespace.
+
+    The global has a non-null address. Element i sits at a fixed multiple of i for each pointer width.
+    Reading it may acquire a share of the permission to the element the module defines.
+    """
     x = re.escape(f"var_{variable}")
     index = r"\(i: SizeT\.t \{ SizeT\.v i < \d+ \}\)"
     return [re.compile(pattern) for pattern in (
         rf"assume val addr_{x} : ptr",
         rf"assume val addr_{x}_not_null : squash \(not \(is_null addr_{x}\)\)",
         rf"assume val elem_off_{x} : \(i: SizeT\.t \{{ SizeT\.v i < (?P<length>\d+) \}}\) -> "
-        rf"\(o: SizeT\.t \{{ SizeT\.v o == (?P<stride>\d+) \* SizeT\.v i \}}\)",
+        rf"\(o: SizeT\.t \{{ SizeT\.v o == (?:(?P<stride>[0-9]+)|\(if Pulse\.Lib\.C\.Palow\.Target\.ptr_64 "
+        rf"then (?P<wide>[0-9]+) else (?P<narrow>[0-9]+)\)) \* SizeT\.v i \}}\)",
         rf"assume val acquire_elem_{x} : {index} -> stt_ghost unit emp_inames emp \(fun _ -> exists\* \(p: perm\)\. "
         rf"\w+_pts_to \(addr_{x} \+! elem_off_{x} i\) p \(Seq\.index {x} \(SizeT\.v i\)\)\)",
         # A constant scalar or struct: some permission to the value it holds, fixed or (an initializer PAL does not
@@ -207,8 +210,11 @@ def global_axiom_spans(code, bare, name):
         if matched is None:
             continue
         # An element's offset is a multiple of its index below the length; past 2^32 bytes a size need not fit.
-        if matched.re is axioms[2] and (int(matched["length"]) - 1) * int(matched["stride"]) >= 2 ** 32:
-            continue
+        if matched.re is axioms[2]:
+            # Keep the same conservative offset bound for both sides of PAL's --portable conditional.
+            strides = [int(matched[key]) for key in ("stride", "wide", "narrow") if matched[key]]
+            if (int(matched["length"]) - 1) * max(strides) >= 2 ** 32:
+                continue
         spans.append(declaration.span())
     return spans
 
@@ -236,6 +242,48 @@ def unchecked(source, name=None):
         if not options or not harmless_options(options.group(1)):
             return code[pragma.start():pragma.end() + (len(options.group(0)) if options else 0)].strip()
     return None
+
+
+ARRAY_CONTRACT = re.compile(r"\barray_pts_to(?:_uninit)?\s+(\(maybe_repr\s+)?((?:struct|union)_\w+|ptr|size_t|ptrdiff_t)_repr\b")
+POINTER_WIDTH = "Pulse.Lib.C.Palow.Target.ptr_64"
+SIZE_LITERAL = r"(?:[0-9]+sz|\(SizeT\.uint_to_t [0-9]+\))"
+PORTABLE_SIZE = re.compile(rf"(?:{SIZE_LITERAL}|\(if {re.escape(POINTER_WIDTH)} then {SIZE_LITERAL} else {SIZE_LITERAL}\))")
+
+
+def array_strides(directory, element):
+    """The size expressions PAL emits for this element, as natural numbers."""
+    if element in ("ptr", "size_t", "ptrdiff_t"):
+        sizeof = f"(if {POINTER_WIDTH} then 8sz else 4sz)"
+    else:
+        record = directory / (element[0].upper() + element[1:] + ".fst")
+        if not record.is_file():
+            return ()
+        definitions = re.findall(rf"^let {element}_sizeof : SizeT\.t = (.+)$", lexed(record.read_text())[1], re.MULTILINE)
+        if len(definitions) != 1 or not PORTABLE_SIZE.fullmatch(definitions[0].strip()):
+            return ()
+        sizeof = definitions[0].strip()
+    stride = re.sub(r"\(SizeT\.uint_to_t ([0-9]+)\)|([0-9]+)sz", r"\1\2", sizeof)
+    return stride, f"(SizeT.v {sizeof})", f"(SizeT.v {element}_sizeof)"
+
+
+def array_layout_errors(path, text):
+    """A mismatched stride can make array_repr impossible for every nonempty array at one width.
+    Check the shared contract. Inside the body PAL can split on ptr_64 and use each branch's literal."""
+    if not ARRAY_CONTRACT.search(text):
+        return
+    body = body_start(text, path.suffix == ".fst")
+    header = re.sub(r"\s+", " ", lexed(text)[1][:body])
+    layouts = {}
+    for match in ARRAY_CONTRACT.finditer(header):
+        storage, element = match.groups()
+        if element not in layouts:
+            layouts[element] = array_strides(path.parent, element)
+        sizes = layouts[element]
+        prefixes = [f" {size})" for size in sizes] if storage else [""]
+        alignment = f"(SizeT.v {element}_alignof)"
+        if not any(header.startswith(f"{prefix} {size} {alignment}", match.end()) for prefix in prefixes for size in sizes):
+            yield f"{path.name}: inconsistent or unknown array layout for {element}"
+            return
 
 
 def check(directory, functions):
@@ -270,7 +318,11 @@ def check(directory, functions):
                 if not re.search(definition, source, re.MULTILINE):
                     errors.append(f"{module.name}: missing proof")
             for path in (module, module.with_suffix(".fsti")):
-                construct = path.is_file() and unchecked(path.read_text())
+                if not path.is_file():
+                    continue
+                text = path.read_text()
+                errors.extend(array_layout_errors(path, text))
+                construct = unchecked(text)
                 if construct:
                     errors.append(f"{path.name}: {construct} switches checking off")
     if errors:

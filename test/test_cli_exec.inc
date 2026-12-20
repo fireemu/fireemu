@@ -1,8 +1,32 @@
 #include "../tools/femu_cli_exec.h"
+#include "../tools/femu_cli_exec_writer_rules.h"
 #include "femu_config.h"
 #include "femu_firebase_json.h"
 
 static void test_cli_exec(void) {
+  FILE *writer_rows = fopen("verification/pict/cliops-writer.tsv", "r");
+  assert(writer_rows);
+  char writer_line[96];
+  assert(fgets(writer_line, sizeof writer_line, writer_rows));
+  unsigned writer_cases = 0;
+  while (fgets(writer_line, sizeof writer_line, writer_rows)) {
+    int depth, empty;
+    char event[8];
+    assert(sscanf(writer_line, "%d%d%7s", &depth, &empty, event) == 3);
+    bool close = !strcmp(event, "close"), open = !strcmp(event, "open");
+    assert(close || open || !strcmp(event, "value"));
+    int32_t next_depth;
+    bool next_empty, comma;
+    uint32_t kind = open ? FEMU_EXEC_WRITER_OPEN : close ? FEMU_EXEC_WRITER_CLOSE : FEMU_EXEC_WRITER_VALUE;
+    int32_t indent = femu_exec_writer_step(depth, empty, kind, &next_depth, &next_empty, &comma);
+    assert(next_depth == depth + open - close && next_empty == open);
+    assert(comma == (!empty && !close));
+    assert(indent == (close ? (empty ? -1 : 2 * (depth - 1)) : (depth ? 2 * depth : -1)));
+    writer_cases++;
+  }
+  assert(!ferror(writer_rows) && writer_cases);
+  fclose(writer_rows);
+
   assert(!femu_exec_group_failed(true, true));
   assert(femu_exec_group_failed(true, false));
   assert(!femu_exec_group_failed(false, false));

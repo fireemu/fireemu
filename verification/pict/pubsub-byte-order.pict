@@ -1,0 +1,3 @@
+Prefix: Empty, Short, Long
+Order: Equal, Shorter, Longer, Less, Greater
+Bytes: Zero, Sign, High

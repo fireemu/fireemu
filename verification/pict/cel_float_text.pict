@@ -1,0 +1,4 @@
+Number: simple, zero, pow53, pow89, subnormal, tie, fixed_small, whole, infinity, nan
+Sign: positive, negative
+Route: string, join
+Profile: emulator, strict

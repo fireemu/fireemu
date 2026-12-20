@@ -199,6 +199,12 @@ def checks():
         (b"\x5d\0\0\0\x80", b"\x5d\0\0\0\x80"),
     ]:
         exact(data, expected)
+    # Regression: large repeated field and map with duplicate keys stay byte-exact and linear-time.
+    rep_big = b"".join(number(31, i & 127) for i in range(4000))
+    assert transcode(rep_big) == blob(31, bytes(i & 127 for i in range(4000)))
+    map_dup = b"".join(entry(i % 1000, i + 1) for i in range(4000))
+    expected_map = b"".join(entry(k, 3000 + k + 1) for k in range(1000))
+    assert transcode(map_dup) == expected_map
     for data in [blob(27, deep), b"\x5d123", b"\x80", blob(14, b"\xff"), blob(31, b"\x80"), unknown[:-1], b"\x0c", b"\x5d\0"]:
         try:
             transcode(data)

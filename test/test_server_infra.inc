@@ -30,7 +30,9 @@
   X(test_server_infra_product_edges)       \
   X(test_server_infra_h2_stream_limit)     \
   X(test_server_infra_grpc_stream_route)   \
-  X(test_server_infra_last_slots)
+  X(test_server_infra_last_slots)          \
+  X(test_server_infra_http1_413_drain)     \
+  X(test_server_infra_http1_pipeline_offset)
 
 #define SI_LIMIT (1U << 20U)
 
@@ -2886,4 +2888,192 @@ static FEMU_TEST_NOINLINE void test_server_infra_last_slots(void) {
     close(fd);
     femu_server_destroy(&srv);
   }
+}
+
+/* Sending an oversized HTTP/1.1 body to the control port returns 413 cleanly via half-close drain instead of RST. */
+static FEMU_TEST_NOINLINE void test_server_infra_http1_413_drain(void) {
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-413";
+  cfg.http_port = 0U;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.bound_http_port != 0U);
+
+  const size_t body_len = 270000U;
+  char *req = malloc(body_len + 256U);
+  CHECK(req != NULL);
+  int hlen = snprintf(req, 256U,
+                      "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:%u\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      (unsigned)srv.bound_http_port, body_len);
+  CHECK(hlen > 0);
+  memset(req + hlen, 'a', body_len);
+  size_t total = (size_t)hlen + body_len;
+
+  for (int round = 0; round < 5; round++) {
+    int fd = m7_connect_loopback(srv.bound_http_port);
+    CHECK(fd >= 0);
+    for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+    m7_send_all(&srv, fd, req, total);
+    uint8_t resp[4096];
+    size_t len = 0U;
+    bool got_rst = false;
+    for (int spin = 0; spin < 3000; spin++) {
+      (void)femu_server_step(&srv, 1);
+      ssize_t r = read(fd, resp + len, sizeof(resp) - 1U - len);
+      if (r > 0) {
+        len += (size_t)r;
+        continue;
+      }
+      if (r == 0) break;
+      if (errno == ECONNRESET) {
+        got_rst = true;
+        break;
+      }
+    }
+    resp[len] = '\0';
+    CHECK(!got_rst);
+    CHECK(strstr((const char *)resp, "HTTP/1.1 413") != NULL);
+    close(fd);
+  }
+  free(req);
+  femu_server_destroy(&srv);
+}
+
+/* Pipelined HTTP/1.1 bursts on both the product port and the core server must advance the read cursor without
+ * per-request memmove, preserve in-place dechunking at non-zero offsets, and survive split trailing requests. */
+static FEMU_TEST_NOINLINE void test_server_infra_http1_pipeline_offset(void) {
+  /* 1. Product port: burst of 500 pipelined requests including chunked echoes at non-zero rbuf offsets. */
+  femu_product_ops_t ops;
+  si_ops(&ops);
+  femu_server_t srv;
+  si_start(&srv, &ops);
+  si_control_diagnostics(&srv);
+  static const char k_unit[] = "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  static const char k_chunk[] =
+      "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n3\r\nbye\r\n0\r\n\r\n";
+  const size_t unit_len = sizeof(k_unit) - 1U;
+  const size_t chunk_len = sizeof(k_chunk) - 1U;
+  const size_t count = 500U;
+  const size_t out_cap = count * 512U + 16384U;
+  char *in = malloc(count * unit_len + chunk_len * 2U + 64U);
+  uint8_t *out = malloc(out_cap);
+  CHECK(in != NULL && out != NULL);
+
+  size_t pos = 0U;
+  size_t expected = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    if (i == 123U || i == 377U) {
+      memcpy(in + pos, k_chunk, chunk_len);
+      pos += chunk_len;
+      expected++;
+    } else {
+      memcpy(in + pos, k_unit, unit_len);
+      pos += unit_len;
+      expected++;
+    }
+  }
+  /* Append the first half of a trailing chunked request to exercise compaction with unread bytes left over. */
+  const size_t split = 44U;
+  memcpy(in + pos, k_chunk, split);
+  pos += split;
+
+  int fd = si_connect(&srv);
+  m7_send_all(&srv, fd, in, pos);
+  size_t got = 0U;
+  size_t seen = 0U;
+  for (int spin = 0; spin < 4000 && seen < expected; spin++) {
+    (void)femu_server_step(&srv, 1);
+    ssize_t r = read(fd, out + got, out_cap - got - 1U);
+    if (r > 0) {
+      got += (size_t)r;
+      out[got] = '\0';
+      seen = si_count(out, got, "HTTP/1.1 ");
+    }
+  }
+  CHECK(seen == expected);
+  CHECK(si_count(out, got, "\r\n\r\nhibye") == 2U);
+
+  /* Finish the split chunked request after compaction. */
+  m7_send_all(&srv, fd, k_chunk + split, chunk_len - split);
+  size_t tail_start = got;
+  for (int spin = 0; spin < 2000; spin++) {
+    (void)femu_server_step(&srv, 1);
+    ssize_t r = read(fd, out + got, out_cap - got - 1U);
+    if (r > 0) {
+      got += (size_t)r;
+      out[got] = '\0';
+      if (strstr((const char *)(out + tail_start), "\r\n\r\nhibye") != NULL) break;
+    }
+  }
+  CHECK(strstr((const char *)(out + tail_start), "HTTP/1.1 201 Created\r\n") != NULL);
+  CHECK(strstr((const char *)(out + tail_start), "\r\n\r\nhibye") != NULL);
+  CHECK(g_si.requests == (int)(expected + 1U));
+  close(fd);
+  femu_server_destroy(&srv);
+
+  /* 2. Core server (control listener): 500 pipelined requests plus a split trailing request. */
+  femu_server_t csrv;
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-pipeline";
+  cfg.http_port = 0U;
+  CHECK(femu_server_init(&csrv, &cfg));
+  CHECK(csrv.bound_http_port != 0U);
+  int cfd = m7_connect_loopback(csrv.bound_http_port);
+  CHECK(cfd >= 0);
+  for (int i = 0; i < 5; i++) (void)femu_server_step(&csrv, 1);
+
+  char creq_unit[128];
+  int cu_len = snprintf(creq_unit, sizeof(creq_unit),
+                        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+                        (unsigned)csrv.bound_http_port);
+  CHECK(cu_len > 0);
+  char *cin = malloc(count * (size_t)cu_len + 64U);
+  CHECK(cin != NULL);
+  size_t cpos = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    memcpy(cin + cpos, creq_unit, (size_t)cu_len);
+    cpos += (size_t)cu_len;
+  }
+  const size_t csplit = 15U;
+  memcpy(cin + cpos, creq_unit, csplit);
+  cpos += csplit;
+
+  m7_send_all(&csrv, cfd, cin, cpos);
+  got = 0U;
+  seen = 0U;
+  for (int spin = 0; spin < 4000 && seen < count; spin++) {
+    (void)femu_server_step(&csrv, 1);
+    ssize_t r = read(cfd, out + got, out_cap - got - 1U);
+    if (r > 0) {
+      got += (size_t)r;
+      out[got] = '\0';
+      seen = si_count(out, got, "HTTP/1.1 ");
+    }
+  }
+  CHECK(seen == count);
+
+  m7_send_all(&csrv, cfd, creq_unit + csplit, (size_t)cu_len - csplit);
+  tail_start = got;
+  for (int spin = 0; spin < 2000; spin++) {
+    (void)femu_server_step(&csrv, 1);
+    ssize_t r = read(cfd, out + got, out_cap - got - 1U);
+    if (r > 0) {
+      got += (size_t)r;
+      out[got] = '\0';
+      if (strstr((const char *)(out + tail_start), "HTTP/1.1 ") != NULL) break;
+    }
+  }
+  CHECK(strstr((const char *)(out + tail_start), "HTTP/1.1 ") != NULL);
+
+  free(cin);
+  free(in);
+  free(out);
+  close(cfd);
+  femu_server_destroy(&csrv);
 }

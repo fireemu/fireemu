@@ -1,5 +1,10 @@
 #include "femu_eventarc_channels.h"
+#include "femu_eventarc_store_impl.h"
 #include "femu_crypto.h"
+#include "femu_eventarc_rules.h"
+#include "femu_eventarc_scope.h"
+#include "femu_eventarc_token.h"
+#include "femu_key_index.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,62 +26,15 @@
 #define CHANNEL_BEFORE_OPERATION (6ULL * FEMU_EA_NANOS_PER_MILLI)
 #define UPDATE_AFTER_DELETE (2ULL * FEMU_EA_NANOS_PER_MILLI)
 
-typedef enum {
+/* Phases as femu_ea_phase returns them; 2 is a channel being deleted. */
+enum {
   EA_PHASE_CREATING = 0,
-  EA_PHASE_ACTIVE,
-  EA_PHASE_DELETING
-} ea_phase_t;
-
-typedef enum {
-  EA_VERB_CREATE = 0,
-  EA_VERB_DELETE
-} ea_verb_t;
-
-typedef struct {
-  char name[512];
-  char uid[64];
-  uint16_t suffix;
-  uint64_t create_time;
-  uint64_t ready_at;
-  uint64_t update_time;
-  bool deleting;
-  uint64_t delete_start;
-  uint64_t delete_end;
-} ea_ch_record_t;
-
-typedef struct {
-  char uid[64];
-  uint64_t create_time;
-} ea_retired_t;
-
-typedef struct {
-  char name[512];
-  ea_verb_t verb;
-  char target[512];
-  uint64_t create_time;
-  uint64_t end_time;
-  bool has_create_resp;
-  femu_ea_channel_view_t create_resp;
-} ea_op_t;
-
-struct femu_ea_channel_store {
-  femu_ea_timing_t timing;
-  uint64_t now;
-  bool has_next_deletion;
-  uint64_t next_deletion;
-  ea_ch_record_t *channels;
-  size_t channel_count;
-  size_t channel_cap;
-  ea_retired_t *retired;
-  size_t retired_count;
-  size_t retired_cap;
-  ea_op_t *ops;
-  size_t op_count;
-  size_t op_cap;
+  EA_PHASE_ACTIVE = 1
 };
 
-/* Ids and operation names come from the operating system's CSPRNG (femu_crypto_random_bytes), as every other
- * random value of the server does. When it fails, the change that needed them is refused and nothing is kept. */
+_Static_assert(FEMU_EA_LOOKUP_READY == 1 && FEMU_EA_LOOKUP_CREATING == 2 && FEMU_EA_LOOKUP_DELETING == 3,
+               "femu_ea_lookup_of returns these values");
+
 static bool rand_u64(uint64_t *out) {
   return femu_crypto_random_bytes((uint8_t *)out, sizeof(*out));
 }
@@ -84,8 +42,8 @@ static bool rand_u64(uint64_t *out) {
 static bool gen_uuid(char out[64]) {
   uint64_t hi, lo;
   if (!rand_u64(&hi) || !rand_u64(&lo)) return false;
-  hi = (hi & 0xffffffffffff0fffULL) | 0x0000000000004000ULL;
-  lo = (lo & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
+  hi = femu_ea_uuid_upper(hi);
+  lo = femu_ea_uuid_lower(lo);
   snprintf(out, 64U, "%08x-%04x-%04x-%04x-%012llx",
            (unsigned)(hi >> 32), (unsigned)((hi >> 16) & 0xffffU), (unsigned)(hi & 0xffffU),
            (unsigned)(lo >> 48), (unsigned long long)(lo & 0xffffffffffffULL));
@@ -102,7 +60,7 @@ static bool gen_hex8(char out[9]) {
 static bool gen_topic_suffix(uint16_t *out) {
   uint64_t v;
   if (!rand_u64(&v)) return false;
-  *out = (uint16_t)(v % 1000ULL);
+  *out = femu_ea_topic_suffix(v);
   return true;
 }
 
@@ -166,30 +124,17 @@ void femu_ea_channel_view_write_pretty(femu_ea_buf_t *b, const femu_ea_channel_v
 
 static void format_topic(const char *name, uint16_t suffix, char out[512]) {
   out[0] = '\0';
-  if (strncmp(name, "projects/", 9U) != 0) return;
-  const char *p = name + 9U;
-  const char *slash1 = strchr(p, '/');
-  if (!slash1) return;
-  const char *loc_marker = strstr(slash1, "/locations/");
-  if (!loc_marker) return;
-  const char *loc = loc_marker + 11U;
-  const char *ch_marker = strstr(loc, "/channels/");
-  if (!ch_marker) return;
-  const char *id = ch_marker + 10U;
+  const uint8_t *s = (const uint8_t *)name;
+  size_t n = strlen(name);
+  if (!femu_ea_match_at(s, n, 0U, EA_LIT("projects/"))) return;
+  size_t slash = femu_ea_find_byte(s, 9U, n, '/');
+  size_t locations = femu_ea_find_text(s, n, slash, EA_LIT("/locations/"));
+  if (locations == n) return;
+  size_t loc = locations + 11U;
+  size_t channels = femu_ea_find_text(s, n, loc, EA_LIT("/channels/"));
+  if (channels == n) return;
   snprintf(out, 512U, "projects/%.*s/topics/eventarc-channel-%.*s-%s-%03u",
-           (int)(slash1 - p), p, (int)(ch_marker - loc), loc, id, (unsigned)suffix);
-}
-
-static void parent_of(const char *name, char out[512]) {
-  const char *m = strstr(name, "/channels/");
-  if (!m) {
-    snprintf(out, 512U, "%s", name);
-    return;
-  }
-  size_t n = (size_t)(m - name);
-  if (n >= 512U) n = 511U;
-  memcpy(out, name, n);
-  out[n] = '\0';
+           (int)(slash - 9U), name + 9U, (int)(channels - loc), name + loc, name + channels + 10U, (unsigned)suffix);
 }
 
 femu_ea_channel_store_t *femu_ea_channel_store_create(void) {
@@ -208,35 +153,22 @@ void femu_ea_channel_store_destroy(femu_ea_channel_store_t *store) {
   free(store);
 }
 
-void femu_ea_channel_store_set_timing(femu_ea_channel_store_t *store, femu_ea_timing_t timing) {
-  if (!store) return;
-  store->timing = timing;
-}
-
-static uint64_t sat_add(uint64_t a, uint64_t b) {
-  return b > UINT64_MAX - a ? UINT64_MAX : a + b;
-}
-
-static uint64_t sat_sub(uint64_t a, uint64_t b) {
-  return a > b ? a - b : 0ULL;
-}
-
 static uint64_t settle(femu_ea_channel_store_t *s, uint64_t now) {
-  if (now < s->now) now = s->now;
+  now = femu_ea_later(now, s->now);
   s->now = now;
-  if (!s->has_next_deletion || now < s->next_deletion) return now;
+  if (!femu_ea_sweep_due(s->has_next_deletion, now, s->next_deletion)) return now;
   bool has_next = false;
   uint64_t next_end = 0ULL;
   size_t w = 0U;
   for (size_t i = 0U; i < s->channel_count; i++) {
     ea_ch_record_t *r = &s->channels[i];
-    if (r->deleting && now >= r->delete_end) {
-      if (s->retired_count == s->retired_cap) {
-        size_t ncap = s->retired_cap ? s->retired_cap * 2U : 16U;
-        ea_retired_t *nr = realloc(s->retired, ncap * sizeof(*nr));
+    if (femu_ea_retires(r->deleting, now, r->delete_end)) {
+      uint64_t ncap = 0U;
+      if (s->retired_count == s->retired_cap && femu_ea_next_cap(s->retired_cap, 16U, SIZE_MAX / sizeof(ea_retired_t), &ncap)) {
+        ea_retired_t *nr = realloc(s->retired, (size_t)ncap * sizeof(*nr));
         if (nr) {
           s->retired = nr;
-          s->retired_cap = ncap;
+          s->retired_cap = (size_t)ncap;
         }
       }
       if (s->retired_count < s->retired_cap) {
@@ -246,12 +178,7 @@ static uint64_t settle(femu_ea_channel_store_t *s, uint64_t now) {
       }
       continue;
     }
-    if (r->deleting) {
-      if (!has_next || r->delete_end < next_end) {
-        has_next = true;
-        next_end = r->delete_end;
-      }
-    }
+    has_next = femu_ea_earliest(has_next, next_end, r->deleting, r->delete_end, &next_end);
     if (w != i) s->channels[w] = *r;
     w++;
   }
@@ -261,31 +188,16 @@ static uint64_t settle(femu_ea_channel_store_t *s, uint64_t now) {
   return now;
 }
 
-static ea_phase_t record_phase(const ea_ch_record_t *r, uint64_t now) {
-  if (now < r->ready_at) return EA_PHASE_CREATING;
-  if (r->deleting) return EA_PHASE_DELETING;
-  return EA_PHASE_ACTIVE;
-}
-
-static femu_ea_channel_view_t make_view(const ea_ch_record_t *r, ea_phase_t phase) {
+static femu_ea_channel_view_t make_view(const ea_ch_record_t *r, uint32_t phase) {
   femu_ea_channel_view_t v;
   memset(&v, 0, sizeof(v));
   snprintf(v.name, sizeof(v.name), "%s", r->name);
   snprintf(v.uid, sizeof(v.uid), "%s", r->uid);
   v.create_time = r->create_time;
-  if (phase == EA_PHASE_CREATING) {
-    v.update_time = r->create_time;
-    v.pubsub_topic[0] = '\0';
-    v.active = false;
-  } else if (phase == EA_PHASE_DELETING) {
-    v.update_time = sat_add(r->delete_start, UPDATE_AFTER_DELETE);
-    format_topic(r->name, r->suffix, v.pubsub_topic);
-    v.active = true;
-  } else {
-    v.update_time = r->update_time;
-    format_topic(r->name, r->suffix, v.pubsub_topic);
-    v.active = true;
-  }
+  v.update_time = femu_ea_shown_update(phase, r->create_time, r->update_time,
+                                       femu_ea_sat_add(r->delete_start, UPDATE_AFTER_DELETE));
+  v.active = phase != EA_PHASE_CREATING;
+  if (v.active) format_topic(r->name, r->suffix, v.pubsub_topic);
   return v;
 }
 
@@ -305,11 +217,9 @@ femu_ea_lookup_t femu_ea_channels_lookup(femu_ea_channel_store_t *store, const c
     res.kind = FEMU_EA_LOOKUP_ABSENT;
     return res;
   }
-  ea_phase_t ph = record_phase(r, now);
+  uint32_t ph = femu_ea_phase(now, r->ready_at, r->deleting);
   res.view = make_view(r, ph);
-  res.kind = (ph == EA_PHASE_CREATING) ? FEMU_EA_LOOKUP_CREATING
-           : (ph == EA_PHASE_DELETING) ? FEMU_EA_LOOKUP_DELETING
-                                       : FEMU_EA_LOOKUP_READY;
+  res.kind = (femu_ea_lookup_kind_t)femu_ea_lookup_of(ph);
   return res;
 }
 
@@ -317,11 +227,12 @@ bool femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, 
   now = settle(store, now);
   if (find_channel(store, name) != NULL) return true;
   if (store->channel_count == store->channel_cap) {
-    size_t ncap = store->channel_cap ? store->channel_cap * 2U : 16U;
-    ea_ch_record_t *nc = realloc(store->channels, ncap * sizeof(*nc));
+    uint64_t ncap = 0U;
+    if (!femu_ea_next_cap(store->channel_cap, 16U, SIZE_MAX / sizeof(ea_ch_record_t), &ncap)) return false;
+    ea_ch_record_t *nc = realloc(store->channels, (size_t)ncap * sizeof(*nc));
     if (!nc) return false;
     store->channels = nc;
-    store->channel_cap = ncap;
+    store->channel_cap = (size_t)ncap;
   }
   ea_ch_record_t *r = &store->channels[store->channel_count];
   memset(r, 0, sizeof(*r));
@@ -334,22 +245,24 @@ bool femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, 
   return true;
 }
 
-static bool make_op_name(const char *parent, uint64_t now, char *out, size_t cap) {
+static bool make_op_name(const char *name, uint64_t now, char *out, size_t cap) {
   char h1[9], h2[9];
   if (!gen_hex8(h1) || !gen_hex8(h2)) return false;
-  snprintf(out, cap, "%s/operations/operation-%llu-%013llx-%s-%s",
-           parent, (unsigned long long)(now / FEMU_EA_NANOS_PER_MILLI),
+  size_t parent_len = parent_of((const uint8_t *)name, strlen(name), EA_LIT("/channels/"));
+  snprintf(out, cap, "%.*s/operations/operation-%llu-%013llx-%s-%s",
+           (int)parent_len, name, (unsigned long long)(now / FEMU_EA_NANOS_PER_MILLI),
            (unsigned long long)(now / 1000ULL), h1, h2);
   return true;
 }
 
 static ea_op_t *alloc_op(femu_ea_channel_store_t *s) {
   if (s->op_count == s->op_cap) {
-    size_t ncap = s->op_cap ? s->op_cap * 2U : 16U;
-    ea_op_t *no = realloc(s->ops, ncap * sizeof(*no));
+    uint64_t ncap = 0U;
+    if (!femu_ea_next_cap(s->op_cap, 16U, SIZE_MAX / sizeof(ea_op_t), &ncap)) return NULL;
+    ea_op_t *no = realloc(s->ops, (size_t)ncap * sizeof(*no));
     if (!no) return NULL;
     s->ops = no;
-    s->op_cap = ncap;
+    s->op_cap = (size_t)ncap;
   }
   ea_op_t *op = &s->ops[s->op_count++];
   memset(op, 0, sizeof(*op));
@@ -361,30 +274,29 @@ femu_ea_change_t femu_ea_channels_create(femu_ea_channel_store_t *store, const c
   now = settle(store, now);
   if (find_channel(store, name) != NULL) return FEMU_EA_CHANGE_CONFLICT;
   if (store->channel_count == store->channel_cap) {
-    size_t ncap = store->channel_cap ? store->channel_cap * 2U : 16U;
-    ea_ch_record_t *nc = realloc(store->channels, ncap * sizeof(*nc));
+    uint64_t ncap = 0U;
+    if (!femu_ea_next_cap(store->channel_cap, 16U, SIZE_MAX / sizeof(ea_ch_record_t), &ncap)) return FEMU_EA_CHANGE_FAILED;
+    ea_ch_record_t *nc = realloc(store->channels, (size_t)ncap * sizeof(*nc));
     if (!nc) return FEMU_EA_CHANGE_FAILED;
     store->channels = nc;
-    store->channel_cap = ncap;
+    store->channel_cap = (size_t)ncap;
   }
   ea_op_t *op = alloc_op(store);
   if (!op) return FEMU_EA_CHANGE_FAILED;
 
-  char parent[512];
-  parent_of(name, parent);
-  uint64_t end = sat_add(now, store->timing.create_ns);
+  uint64_t end = femu_ea_sat_add(now, store->timing.create_ns);
 
   ea_ch_record_t *r = &store->channels[store->channel_count];
   memset(r, 0, sizeof(*r));
-  if (!make_op_name(parent, now, op->name, sizeof(op->name)) || !gen_uuid(r->uid) || !gen_topic_suffix(&r->suffix)) {
+  if (!make_op_name(name, now, op->name, sizeof(op->name)) || !gen_uuid(r->uid) || !gen_topic_suffix(&r->suffix)) {
     store->op_count--;
     return FEMU_EA_CHANGE_FAILED;
   }
   store->channel_count++;
   snprintf(r->name, sizeof(r->name), "%s", name);
-  r->create_time = sat_sub(now, CHANNEL_BEFORE_OPERATION);
+  r->create_time = femu_ea_sat_sub(now, CHANNEL_BEFORE_OPERATION);
   r->ready_at = end;
-  r->update_time = sat_add(end, UPDATE_AFTER_READY);
+  r->update_time = femu_ea_sat_add(end, UPDATE_AFTER_READY);
 
   op->verb = EA_VERB_CREATE;
   snprintf(op->target, sizeof(op->target), "%s", name);
@@ -406,23 +318,19 @@ femu_ea_change_t femu_ea_channels_delete(femu_ea_channel_store_t *store, const c
   ea_op_t *op = alloc_op(store);
   if (!op) return FEMU_EA_CHANGE_FAILED;
 
-  char parent[512];
-  parent_of(name, parent);
-  if (!make_op_name(parent, now, op->name, sizeof(op->name))) {
+  if (!make_op_name(name, now, op->name, sizeof(op->name))) {
     store->op_count--;
     return FEMU_EA_CHANGE_FAILED;
   }
 
-  uint64_t base = now > r->ready_at ? now : r->ready_at;
-  uint64_t end = sat_add(base, store->timing.delete_ns);
-  uint64_t moved = sat_add(now, UPDATE_AFTER_DELETE);
+  uint64_t base = femu_ea_later(now, r->ready_at);
+  uint64_t end = femu_ea_sat_add(base, store->timing.delete_ns);
+  uint64_t moved = femu_ea_sat_add(now, UPDATE_AFTER_DELETE);
   r->deleting = true;
   r->delete_start = now;
   r->delete_end = end;
-  if (!store->has_next_deletion || end < store->next_deletion) {
-    store->has_next_deletion = true;
-    store->next_deletion = end;
-  }
+  store->has_next_deletion = femu_ea_earliest(store->has_next_deletion, store->next_deletion, true, end,
+                                              &store->next_deletion);
   if (now < r->ready_at) {
     for (size_t i = 0U; i < store->op_count; i++) {
       ea_op_t *prev = &store->ops[i];
@@ -454,7 +362,8 @@ bool femu_ea_channels_operation_pretty(femu_ea_channel_store_t *store, const cha
     }
   }
   if (!op) return false;
-  bool done = now >= op->end_time;
+  uint32_t answer = femu_ea_operation_answer(now, op->end_time, op->verb == EA_VERB_CREATE, op->has_create_resp);
+  bool done = answer != 0U;
   char ctime[40], etime[40];
   femu_ea_rfc3339(op->create_time, ctime);
   femu_ea_rfc3339(op->end_time, etime);
@@ -479,7 +388,7 @@ bool femu_ea_channels_operation_pretty(femu_ea_channel_store_t *store, const cha
   femu_ea_buf_puts(b, "    \"apiVersion\": \"v1\"\n  },\n");
   if (done) {
     femu_ea_buf_puts(b, "  \"done\": true,\n  \"response\": ");
-    if (op->verb == EA_VERB_CREATE && op->has_create_resp) {
+    if (answer == 1U) {
       femu_ea_channel_view_write_pretty(b, &op->create_resp, true, 2);
     } else {
       femu_ea_buf_puts(b, "{\n    \"@type\": ");
@@ -498,20 +407,7 @@ bool femu_ea_channels_operation_pretty(femu_ea_channel_store_t *store, const cha
 static int cmp_record_ptr(const void *a, const void *b) {
   const ea_ch_record_t *ra = *(const ea_ch_record_t *const *)a;
   const ea_ch_record_t *rb = *(const ea_ch_record_t *const *)b;
-  if (ra->create_time < rb->create_time) return -1;
-  if (ra->create_time > rb->create_time) return 1;
-  return strcmp(ra->uid, rb->uid);
-}
-
-static bool in_scope(const char *name, const char *project, const char *location) {
-  char prefix[256];
-  int n = snprintf(prefix, sizeof(prefix), "projects/%s/locations/", project);
-  if (n < 0 || (size_t)n >= sizeof(prefix)) return false;
-  if (strncmp(name, prefix, (size_t)n) != 0) return false;
-  if (strcmp(location, "-") == 0) return true;
-  const char *rest = name + n;
-  size_t llen = strlen(location);
-  return strncmp(rest, location, llen) == 0 && rest[llen] == '/';
+  return femu_ea_record_order(ra->create_time, rb->create_time, strcmp(ra->uid, rb->uid));
 }
 
 void femu_ea_listing_free(femu_ea_listing_t *listing) {
@@ -561,19 +457,20 @@ femu_ea_listing_t femu_ea_channels_list(femu_ea_channel_store_t *store, const ch
     res.oom = true;
     return res;
   }
+  static const uint8_t projects[] = "projects/";
+  static const uint8_t locations[] = "/locations/";
+  _Static_assert(sizeof(projects) == 10U && sizeof(locations) == 12U, "prefix widths used by in_scope");
+  size_t pn = strlen(project), ln = strlen(location);
   size_t mcount = 0U;
   for (size_t i = 0U; i < store->channel_count; i++) {
     const ea_ch_record_t *r = &store->channels[i];
-    if (!in_scope(r->name, project, location)) continue;
-    if (has_after) {
-      if (r->create_time < after_time) continue;
-      if (r->create_time == after_time && strcmp(r->uid, after_uid) <= 0) continue;
-    }
+    if (!in_scope((const uint8_t *)r->name, strlen(r->name), (const uint8_t *)project, pn,
+                  (const uint8_t *)location, ln, projects, locations)) continue;
+    if (!femu_ea_listing_keeps(has_after, r->create_time, after_time, has_after ? strcmp(r->uid, after_uid) : 0)) continue;
     matched[mcount++] = r;
   }
   qsort(matched, mcount, sizeof(*matched), cmp_record_ptr);
-  res.more = mcount > limit;
-  size_t take = mcount < limit ? mcount : limit;
+  size_t take = (size_t)femu_ea_page_take(mcount, limit, &res.more);
   if (take > 0U) {
     res.items = malloc(take * sizeof(*res.items));
     if (!res.items) {
@@ -582,7 +479,7 @@ femu_ea_listing_t femu_ea_channels_list(femu_ea_channel_store_t *store, const ch
       return res;
     }
     for (size_t i = 0U; i < take; i++) {
-      res.items[i] = make_view(matched[i], record_phase(matched[i], now));
+      res.items[i] = make_view(matched[i], femu_ea_phase(now, matched[i]->ready_at, matched[i]->deleting));
     }
     res.count = take;
   }
@@ -592,198 +489,97 @@ femu_ea_listing_t femu_ea_channels_list(femu_ea_channel_store_t *store, const ch
 
 /* --- Page tokens & FNV-1a project number --- */
 
-static uint64_t fnv1a(const uint8_t *data, size_t n) {
-  uint64_t h = 0xcbf29ce484222325ULL;
-  for (size_t i = 0U; i < n; i++) {
-    h ^= (uint64_t)data[i];
-    h *= 0x0100000001b3ULL;
-  }
-  return h;
-}
-
-uint64_t femu_ea_project_number(const char *project) {
-  uint64_t h = fnv1a((const uint8_t *)project, strlen(project));
-  return 100000000000ULL + (h % 900000000000ULL);
-}
-
-static void token_checksum(const uint8_t *msg, size_t n, uint8_t out[8]) {
-  uint64_t v = fnv1a(msg, n) ^ 0x66697265656d7531ULL;
-  for (int i = 0; i < 8; i++) out[i] = (uint8_t)((v >> (8 * i)) & 0xFFU);
-}
-
-static bool pb_push_varint(uint8_t *buf, size_t *len, size_t cap, uint64_t val) {
-  while (val >= 0x80U) {
-    if (*len >= cap) return false;
-    buf[(*len)++] = (uint8_t)((val & 0x7FU) | 0x80U);
-    val >>= 7;
-  }
-  if (*len >= cap) return false;
-  buf[(*len)++] = (uint8_t)val;
-  return true;
-}
-
-static bool pb_push_bytes(uint8_t *buf, size_t *len, size_t cap, uint8_t tag, const void *data, size_t n) {
-  if (*len >= cap) return false;
-  buf[(*len)++] = tag;
-  if (!pb_push_varint(buf, len, cap, (uint64_t)n)) return false;
-  if (*len + n > cap) return false;
-  if (n > 0U) memcpy(buf + *len, data, n);
-  *len += n;
-  return true;
-}
-
-static const char k_b64url[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+/* The checksum of a page token body: FNV-1a mixed with "fireemu1", written little endian by femu_ea_le64_put. */
+#define EA_TOKEN_CHECKSUM(msg, n) (femu_key_index_hash(EA_FNV_OFFSET, (msg), (n)) ^ 0x66697265656d7531ULL)
 
 bool femu_ea_position_encode(const femu_ea_position_t *pos, char *out, size_t out_cap) {
+  static const uint8_t service[] = EVENTARC_SERVICE_NAME;
+  static const uint8_t collection[] = "channels";
   uint8_t parent[512];
   size_t plen = 0U;
-  if (!pb_push_bytes(parent, &plen, sizeof(parent), 0x0a, pos->location, strlen(pos->location))) return false;
-  if (!pb_push_bytes(parent, &plen, sizeof(parent), 0x12, EVENTARC_SERVICE_NAME, strlen(EVENTARC_SERVICE_NAME))) return false;
+  if (!femu_ea_field_put(parent, sizeof(parent), plen, 0x0a, (const uint8_t *)pos->location, strlen(pos->location),
+                         &plen) ||
+      !femu_ea_field_put(parent, sizeof(parent), plen, 0x12, service, sizeof(service) - 1U, &plen)) {
+    return false;
+  }
   if (plen + 3U > sizeof(parent)) return false;
   parent[plen++] = 0x18;
   parent[plen++] = 0x01;
   parent[plen++] = 0x20;
-  if (!pb_push_varint(parent, &plen, sizeof(parent), pos->project_number)) return false;
-  if (!pb_push_bytes(parent, &plen, sizeof(parent), 0x2a, "channels", 8U)) return false;
+  if (!femu_ea_varint_put(parent, sizeof(parent), plen, pos->project_number, &plen)) return false;
+  if (!femu_ea_field_put(parent, sizeof(parent), plen, 0x2a, collection, sizeof(collection) - 1U, &plen)) return false;
 
   uint8_t inner[1024];
   size_t ilen = 0U;
-  if (!pb_push_bytes(inner, &ilen, sizeof(inner), 0x0a, parent, plen)) return false;
-  if (!pb_push_bytes(inner, &ilen, sizeof(inner), 0x12, pos->id, strlen(pos->id))) return false;
-  if (!pb_push_bytes(inner, &ilen, sizeof(inner), 0x1a, pos->uid, strlen(pos->uid))) return false;
-  uint8_t sum[8];
-  token_checksum(inner, ilen, sum);
+  if (!femu_ea_field_put(inner, sizeof(inner), ilen, 0x0a, parent, plen, &ilen) ||
+      !femu_ea_field_put(inner, sizeof(inner), ilen, 0x12, (const uint8_t *)pos->id, strlen(pos->id), &ilen) ||
+      !femu_ea_field_put(inner, sizeof(inner), ilen, 0x1a, (const uint8_t *)pos->uid, strlen(pos->uid), &ilen)) {
+    return false;
+  }
   if (ilen + 9U > sizeof(inner)) return false;
+  uint8_t sum[8];
+  femu_ea_le64_put(EA_TOKEN_CHECKSUM(inner, ilen), sum);
   inner[ilen++] = 0x21;
   memcpy(inner + ilen, sum, 8U);
   ilen += 8U;
 
   uint8_t msg[1100];
   size_t mlen = 0U;
-  if (!pb_push_bytes(msg, &mlen, sizeof(msg), 0x0a, inner, ilen)) return false;
+  if (!femu_ea_field_put(msg, sizeof(msg), mlen, 0x0a, inner, ilen, &mlen)) return false;
 
-  size_t wi = 0U;
-  for (size_t i = 0U; i < mlen; i += 3U) {
-    size_t rem = mlen - i;
-    size_t chunk = rem >= 3U ? 3U : rem;
-    uint32_t acc = 0U;
-    for (size_t j = 0U; j < chunk; j++) acc |= ((uint32_t)msg[i + j]) << (16U - 8U * j);
-    for (size_t j = 0U; j <= chunk; j++) {
-      if (wi + 1U >= out_cap) return false;
-      out[wi++] = k_b64url[(acc >> (18U - 6U * j)) & 63U];
-    }
-  }
-  out[wi] = '\0';
-  return true;
-}
-
-typedef struct {
-  const uint8_t *bytes;
-  size_t len;
-  size_t at;
-} pb_reader_t;
-
-static bool pbr_byte(pb_reader_t *r, uint8_t *out) {
-  if (r->at >= r->len) return false;
-  *out = r->bytes[r->at++];
-  return true;
-}
-
-static bool pbr_varint(pb_reader_t *r, uint64_t *out) {
-  uint64_t val = 0U;
-  for (unsigned shift = 0U; shift < 70U; shift += 7U) {
-    uint8_t b = 0U;
-    if (!pbr_byte(r, &b)) return false;
-    if (shift >= 64U && (b & 0x7FU) != 0U) return false;
-    if (shift < 64U) val |= ((uint64_t)(b & 0x7FU)) << shift;
-    if ((b & 0x80U) == 0U) {
-      *out = val;
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool pbr_field(pb_reader_t *r, uint8_t tag, const uint8_t **out_ptr, size_t *out_len) {
-  uint8_t b = 0U;
-  uint64_t flen = 0U;
-  if (!pbr_byte(r, &b) || b != tag) return false;
-  if (!pbr_varint(r, &flen) || flen > r->len - r->at) return false;
-  *out_ptr = r->bytes + r->at;
-  *out_len = (size_t)flen;
-  r->at += (size_t)flen;
-  return true;
-}
-
-static int b64url_val(uint8_t c) {
-  if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
-  if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
-  if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
-  if (c == '-') return 62;
-  if (c == '_') return 63;
-  return -1;
+  _Static_assert(sizeof(msg) <= 1100U, "maximum message size accepted by femu_ea_token_encode");
+  return femu_ea_token_encode(msg, mlen, (uint8_t *)out, out_cap);
 }
 
 bool femu_ea_position_parse(const char *token, femu_ea_position_t *out) {
+  static const uint8_t service[] = EVENTARC_SERVICE_NAME;
   memset(out, 0, sizeof(*out));
   if (!token) return false;
-  size_t tlen = strlen(token);
-  while (tlen > 0U && token[tlen - 1U] == '=') tlen--;
-  if (tlen == 0U || (tlen % 4U) == 1U || tlen > 2048U) return false;
-
+  const uint8_t *t = (const uint8_t *)token;
+  size_t tlen = femu_ea_trim_end(t, strlen(token), '=');
   uint8_t raw[1600];
-  size_t rlen = 0U;
-  for (size_t i = 0U; i < tlen; i += 4U) {
-    size_t chunk = (tlen - i) >= 4U ? 4U : (tlen - i);
-    uint32_t acc = 0U;
-    for (size_t j = 0U; j < chunk; j++) {
-      int v = b64url_val((uint8_t)token[i + j]);
-      if (v < 0) return false;
-      acc |= ((uint32_t)v) << (18U - 6U * j);
-    }
-    for (size_t j = 0U; j < chunk - 1U; j++) {
-      if (rlen >= sizeof(raw)) return false;
-      raw[rlen++] = (uint8_t)((acc >> (16U - 8U * j)) & 0xFFU);
-    }
-  }
+  size_t rlen = femu_ea_token_decode(t, tlen, raw, sizeof(raw));
+  if (!rlen) return false;
 
-  pb_reader_t r = {raw, rlen, 0U};
-  const uint8_t *msg = NULL;
-  size_t mlen = 0U;
-  if (!pbr_field(&r, 0x0a, &msg, &mlen) || r.at != r.len || mlen < 9U) return false;
+  /* Field 1 holds the body, a 0x21 key and the eight checksum bytes of the body. */
+  size_t msg = 0U, mlen = 0U;
+  if (!femu_ea_field_get(raw, rlen, 0U, 0x0a, &msg, &mlen) || msg + mlen != rlen || mlen < 9U) return false;
+  const uint8_t *body = raw + msg;
   size_t ilen = mlen - 9U;
-  if (msg[ilen] != 0x21U) return false;
   uint8_t expected[8];
-  token_checksum(msg, ilen, expected);
-  if (memcmp(msg + ilen + 1U, expected, 8U) != 0) return false;
+  femu_ea_le64_put(EA_TOKEN_CHECKSUM(body, ilen), expected);
+  if (body[ilen] != 0x21U || !femu_ea_bytes_equal(body + ilen + 1U, expected, 8U)) return false;
 
-  pb_reader_t ri = {msg, ilen, 0U};
-  const uint8_t *par = NULL, *id = NULL, *uid = NULL;
-  size_t par_len = 0U, id_len = 0U, uid_len = 0U;
-  if (!pbr_field(&ri, 0x0a, &par, &par_len)) return false;
-  if (!pbr_field(&ri, 0x12, &id, &id_len)) return false;
-  if (!pbr_field(&ri, 0x1a, &uid, &uid_len)) return false;
-  if (ri.at != ri.len || id_len >= sizeof(out->id) || uid_len >= sizeof(out->uid)) return false;
+  size_t par = 0U, par_len = 0U, id = 0U, id_len = 0U, uid = 0U, uid_len = 0U;
+  if (!femu_ea_field_get(body, ilen, 0U, 0x0a, &par, &par_len) ||
+      !femu_ea_field_get(body, ilen, par + par_len, 0x12, &id, &id_len) ||
+      !femu_ea_field_get(body, ilen, id + id_len, 0x1a, &uid, &uid_len)) {
+    return false;
+  }
+  if (uid + uid_len != ilen || id_len >= sizeof(out->id) || uid_len >= sizeof(out->uid)) return false;
 
-  pb_reader_t rp = {par, par_len, 0U};
-  const uint8_t *loc = NULL, *svc = NULL, *ch = NULL;
-  size_t loc_len = 0U, svc_len = 0U, ch_len = 0U;
-  uint8_t b1 = 0U, b2 = 0U, b3 = 0U;
+  /* The parent: location, service, two varint fields (3 is 1, 4 the project number), collection. */
+  static const uint8_t fixed[] = {0x18, 0x01, 0x20};
+  const uint8_t *p = body + par;
+  size_t loc = 0U, loc_len = 0U, svc = 0U, svc_len = 0U, ch = 0U, ch_len = 0U, next = 0U;
   uint64_t pnum = 0U;
-  if (!pbr_field(&rp, 0x0a, &loc, &loc_len)) return false;
-  if (!pbr_field(&rp, 0x12, &svc, &svc_len)) return false;
-  if (svc_len != strlen(EVENTARC_SERVICE_NAME) || memcmp(svc, EVENTARC_SERVICE_NAME, svc_len) != 0) return false;
-  if (!pbr_byte(&rp, &b1) || b1 != 0x18U || !pbr_byte(&rp, &b2) || b2 != 0x01U || !pbr_byte(&rp, &b3) || b3 != 0x20U) return false;
-  if (!pbr_varint(&rp, &pnum)) return false;
-  if (!pbr_field(&rp, 0x2a, &ch, &ch_len) || ch_len != 8U || memcmp(ch, "channels", 8U) != 0) return false;
-  if (rp.at != rp.len || loc_len >= sizeof(out->location)) return false;
+  if (!femu_ea_field_get(p, par_len, 0U, 0x0a, &loc, &loc_len) ||
+      !femu_ea_field_get(p, par_len, loc + loc_len, 0x12, &svc, &svc_len) ||
+      !femu_ea_same_text(p + svc, svc_len, service, sizeof(service) - 1U) ||
+      !femu_ea_match_at(p, par_len, svc + svc_len, fixed, sizeof(fixed)) ||
+      !femu_ea_varint_get(p, par_len, svc + svc_len + sizeof(fixed), &pnum, &next) ||
+      !femu_ea_field_get(p, par_len, next, 0x2a, &ch, &ch_len) ||
+      !femu_ea_same_text(p + ch, ch_len, (const uint8_t *)"channels", 8U)) {
+    return false;
+  }
+  if (ch + ch_len != par_len || loc_len >= sizeof(out->location)) return false;
 
-  memcpy(out->location, loc, loc_len);
+  memcpy(out->location, p + loc, loc_len);
   out->location[loc_len] = '\0';
   out->project_number = pnum;
-  memcpy(out->id, id, id_len);
+  memcpy(out->id, body + id, id_len);
   out->id[id_len] = '\0';
-  memcpy(out->uid, uid, uid_len);
+  memcpy(out->uid, body + uid, uid_len);
   out->uid[uid_len] = '\0';
   return true;
 }

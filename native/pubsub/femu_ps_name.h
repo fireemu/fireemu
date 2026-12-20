@@ -33,18 +33,23 @@ typedef uint32_t femu_ps_id_shape_t;
 #define FEMU_PS_ID_RESERVED 4U
 
 /* The alphabet after the leading letter: ASCII alphanumerics and `. _ ~ % + -`. */
+#define FEMU_PS_ID_ALPHA(b) ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+#define FEMU_PS_ID_BYTE(b) (FEMU_PS_ID_ALPHA(b) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 126 || b == 37 || b == 43 || b == 45)
+#define FEMU_PS_ID_RESERVED_PREFIX(p, n) (n >= 4 && p[0] == 103 && p[1] == 111 && p[2] == 111 && p[3] == 103)
 bool femu_ps_is_id_byte(uint8_t b)
-  _ensures(return == ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95 ||
-                      b == 126 || b == 37 || b == 43 || b == 45));
+  _ensures(return == FEMU_PS_ID_BYTE(b));
 
 /* The verdict of `validate_resource_id` without its message; `*bad_at` is the first byte outside the alphabet for
  * FEMU_PS_ID_BAD_BYTE. */
 femu_ps_id_shape_t femu_ps_id_shape(_array const uint8_t *id, size_t len, _out size_t *bad_at)
   _requires(id._length == len)
-  _ensures(return == 1 ==> (len < 3 || len > 255))
-  _ensures((len < 3 || len > 255) ==> return == 1)
-  _ensures(return == 0 ==> (len >= 3 && len <= 255 && id[0] >= 65 && id[0] <= 122 && (id[0] <= 90 || id[0] >= 97)))
-  _ensures(return == 3 ==> *bad_at < len);
+  _ensures(return <= 4 && (return == 1) == (len < 3 || len > 255))
+  _ensures((return == 2) == (3 <= len && len <= 255 && !FEMU_PS_ID_ALPHA(id[0])))
+  _ensures(return != 3 ==> *bad_at == 0)
+  _ensures(return == 3 ==> 1 <= *bad_at && *bad_at < len && !FEMU_PS_ID_BYTE(id[*bad_at]))
+  _ensures(return == 3 ==> _forall(size_t j, 1 <= j && j < *bad_at ==> FEMU_PS_ID_BYTE(id[j])))
+  _ensures((return == 0 || return == 4) ==> _forall(size_t j, 1 <= j && j < len ==> FEMU_PS_ID_BYTE(id[j])))
+  _ensures((return == 0 || return == 4) ==> (return == 4) == FEMU_PS_ID_RESERVED_PREFIX(id, len));
 
 /* `validate_project`: empty, longer than 255 bytes, `/`, or a control character (reported at its byte offset). */
 bool femu_ps_validate_project(femu_slice_t project, femu_ps_error_t *err);

@@ -42,15 +42,7 @@ static inline bool femu_inspector_port_valid(uint16_t port)
 #include <string.h>
 #include <strings.h>
 #include "femu_clock.h"
-
-static inline bool femu_cli_project_flag(const char *arg) {
-  return !strcmp(arg, "--project") || !strcmp(arg, "-P");
-}
-
-static inline bool femu_cli_verbosity(const char *value, bool *quiet) {
-  *quiet = !strcasecmp(value, "quiet") || !strcasecmp(value, "silent");
-  return *quiet || !strcasecmp(value, "info") || !strcasecmp(value, "debug");
-}
+#include "femu_cli_exec_options_rules.h"
 
 static inline bool femu_cli_clock_start(const char *value, femu_i128_t *start, size_t *at) {
   return femu_parse_rfc3339(femu_slice_from_cstr(value), start, at) == FEMU_CLOCK_OK;
@@ -61,21 +53,24 @@ static inline void femu_cli_port_error(const char *option, const char *value) {
     fprintf(stderr, "error: %s needs a value\n", option);
     return;
   }
-  const char *digits = value + (*value == '+');
-  const char *why = !*value ? "cannot parse integer from empty string" :
-    !*digits || digits[strspn(digits, "0123456789")] ? "invalid digit found in string" :
-    "number too large to fit in target type";
+  uint32_t reason = femu_exec_port_issue((const uint8_t *)value, strlen(value));
+  const char *why = reason == FEMU_EXEC_PORT_EMPTY ? "cannot parse integer from empty string" :
+    reason == FEMU_EXEC_PORT_SYNTAX ? "invalid digit found in string" : "number too large to fit in target type";
   fprintf(stderr, "error: %s: %s\n", option, why);
 }
 
 static inline void femu_cli_announce_stop(int sig) {
-  if (!sig) return;
-  if (sig == SIGINT) puts("shutting down (press Ctrl-C again to stop at once)");
-#ifndef _WIN32
-  else if (sig == SIGHUP) puts("shutting down (SIGHUP)");
-  else if (sig == SIGQUIT) puts("shutting down (SIGQUIT)");
+#ifdef _WIN32
+  bool hangup = false, quit = false;
+#else
+  bool hangup = sig == SIGHUP, quit = sig == SIGQUIT;
 #endif
-  else if (sig == SIGTERM) puts("shutting down (SIGTERM)");
+  uint32_t message = femu_exec_stop_message(sig != 0, sig == SIGINT, hangup, quit, sig == SIGTERM);
+  if (message == FEMU_EXEC_NO_MESSAGE) return;
+  if (message == FEMU_EXEC_INTERRUPT) puts("shutting down (press Ctrl-C again to stop at once)");
+  else if (message == FEMU_EXEC_HANGUP) puts("shutting down (SIGHUP)");
+  else if (message == FEMU_EXEC_QUIT) puts("shutting down (SIGQUIT)");
+  else if (message == FEMU_EXEC_TERMINATE) puts("shutting down (SIGTERM)");
   fflush(stdout);
 }
 

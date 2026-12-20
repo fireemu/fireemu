@@ -34,7 +34,11 @@
   X(test_mut_auth_dispatch_answers) \
   X(test_mut_auth_update_delete_attribute) \
   X(test_mut_auth_admin_sign_up_empty_password) \
-  X(test_mut_auth_valid_since_zero)
+  X(test_mut_auth_valid_since_zero) \
+  X(test_mut_auth_radix_exp_rounding) \
+  X(test_mut_auth_bearer_expiry_negative_leeway)
+
+#include "femu_bearer_scan.h"
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -179,6 +183,19 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_routes(void) {
   /* The project configuration answers the administrator only from a loopback page; the `Origin` header is
      matched case-insensitively and only by its exact name. */
   mauth_t *m = mauth_open();
+  /* Service allocation failures use HTTP 500 with the standard JSON error envelope. */
+  {
+    uint16_t error_status = 0U;
+    const char *error_reason = NULL, *error_type = NULL;
+    femu_slice_t error_json = {0};
+    CHECK(auth_reply_oom(&m->arena, &error_status, &error_reason, &error_type, &error_json));
+    CHECK(error_status == 500U && strcmp(error_reason, "Internal Server Error") == 0);
+    CHECK(strcmp(error_type, "application/json") == 0 && error_json.len > 0U);
+    CHECK(error_json.len < sizeof(m->body));
+    memcpy(m->body, error_json.ptr, error_json.len);
+    m->body[error_json.len] = '\0';
+    CHECK(mauth_has(m, "\"INTERNAL\"") && mauth_has(m, "\"Internal error\""));
+  }
   femu_http_header_t h[3] = {
       {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")},
       {femu_slice_from_cstr("Origin"), femu_slice_from_cstr("https://evil.example")},
@@ -207,6 +224,73 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_routes(void) {
 
 /* `/emulator/v1/projects/{p}/[tenants/{t}/]...`: the project and the tenant must be non-empty segments. */
 static FEMU_TEST_NOINLINE void test_mut_auth_emulator_routes(void) {
+  /* The sign-in widget must escape its HTML, CSS and URI contexts independently for stored IdP profiles. */
+  {
+    mauth_t *widget = mauth_open();
+    CHECK(mauth_req(widget, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+                    "{\"users\":[{\"localId\":\"wid\",\"providerUserInfo\":[{\"providerId\":\"google.com\",\"rawId\":\"widget-id\","
+                    "\"email\":\"widget@example.com\",\"displayName\":\"A<&\\\"'>\",\"photoUrl\":\"https://p.example/a(b)?x=1&y=2\"}]}]}") == 200U);
+    CHECK(!mauth_has(widget, "\"error\""));
+    uint16_t status = 0U;
+    const char *reason = NULL, *content_type = NULL;
+    femu_slice_t reply = {0};
+    femu_slice_t page = femu_slice_from_cstr("/emulator/auth/handler");
+    femu_slice_t query = femu_slice_from_cstr("empty&apiKey=fake+key%XX&providerId=google%2Ecom");
+    CHECK(femu_auth_widget_handle(&widget->svc, femu_slice_from_cstr("GET"), page, query, &widget->arena,
+                                  &status, &reason, &content_type, &reply));
+    CHECK(status == 200U && strcmp(content_type, "text/html; charset=utf-8") == 0 && reply.len < sizeof(widget->body));
+    memcpy(widget->body, reply.ptr, reply.len);
+    widget->body[reply.len] = '\0';
+    CHECK(mauth_has(widget, "A&lt;&amp;&quot;&#39;&gt;"));
+    CHECK(mauth_has(widget, "https://p.example/a\\28 b\\29 ?x=1&amp;y=2"));
+    CHECK(mauth_has(widget, "data-id-token=\"%7B%22aud%22%3A%22%22%2C%22email%22%3A%22widget%40example.com%22"));
+    CHECK(mauth_has(widget, "%22sub%22%3A%22widget-id%22%7D\""));
+    CHECK(femu_auth_widget_handle(&widget->svc, femu_slice_from_cstr("POST"), page, query, &widget->arena,
+                                  &status, &reason, &content_type, &reply) && status == 405U);
+    CHECK(femu_auth_widget_handle(&widget->svc, femu_slice_from_cstr("GET"), page, femu_slice_from_cstr("apiKey=a&providerId="),
+                                  &widget->arena, &status, &reason, &content_type, &reply) && status == 400U);
+    FILE *cases = fopen("verification/pict/auth-widget-output.tsv", "r");
+    CHECK(cases != NULL);
+    char row[192];
+    CHECK(fgets(row, sizeof(row), cases) != NULL);
+    size_t rows = 0U;
+    while (fgets(row, sizeof(row), cases) != NULL) {
+      char path[16], method[16], key[16], provider[16];
+      CHECK(sscanf(row, "%15s %15s %15s %15s", path, method, key, provider) == 4);
+      bool unknown = strcmp(path, "unknown") == 0, iframe = strcmp(path, "iframe") == 0;
+      bool get = strcmp(method, "GET") == 0, given = strcmp(key, "given") == 0;
+      const char *base = unknown ? "/unknown" : iframe ? "/emulator/auth/iframe" : "/emulator/auth/handler";
+      const char *api = given ? "apiKey=fake" : strcmp(key, "empty") == 0 ? "apiKey=" : "key=other";
+      const char *pair = "providerId=google.com";
+      if (strcmp(provider, "encoded") == 0) pair = "providerId=google%2ecom";
+      if (strcmp(provider, "absent") == 0) pair = "provider=google.com";
+      if (strcmp(provider, "empty") == 0) pair = "providerId=";
+      if (strcmp(provider, "mismatch") == 0) pair = "providerId=other";
+      if (strcmp(provider, "repeated") == 0) pair = "providerId=google.com&providerId=other";
+      if (strcmp(provider, "malformed") == 0) pair = "providerId=google%2xcom";
+      if (strcmp(provider, "bare") == 0) pair = "providerId&providerId=google.com";
+      char params[128];
+      int n = snprintf(params, sizeof(params), "%s&%s", api, pair);
+      CHECK(n > 0 && (size_t)n < sizeof(params));
+      bool handled = femu_auth_widget_handle(&widget->svc, femu_slice_from_cstr(method), femu_slice_from_cstr(base),
+                                              femu_slice_from_cstr(params), &widget->arena, &status, &reason, &content_type, &reply);
+      CHECK(handled == !unknown);
+      if (handled) {
+        bool missing = !given || strcmp(provider, "absent") == 0 || strcmp(provider, "empty") == 0;
+        CHECK(status == (!get ? 405U : iframe ? 200U : missing ? 400U : 200U));
+        if (get && !iframe && !missing) {
+          CHECK(reply.len < sizeof(widget->body));
+          memcpy(widget->body, reply.ptr, reply.len);
+          widget->body[reply.len] = '\0';
+          bool matches = strcmp(provider, "mismatch") != 0 && strcmp(provider, "malformed") != 0;
+          CHECK(mauth_has(widget, "%22sub%22%3A%22widget-id%22%7D\"") == matches);
+        }
+      }
+      rows++;
+    }
+    CHECK(fclose(cases) == 0 && rows >= 14U);
+    mauth_close(widget);
+  }
   mauth_t *m = mauth_open();
   CHECK(mauth_req(m, false, "POST", "/v1/accounts:sendOobCode", "{}") != 0U);
   /* Two phone codes, so the listing has a separator to get right. */
@@ -379,6 +463,28 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_listing(void) {
 
 /* `accounts:signUp`: which members count as given. */
 static FEMU_TEST_NOINLINE void test_mut_auth_sign_up_fields(void) {
+  /* A tracked sign-up consumes the last slot for this peer. A new hour discards the old idle bucket. */
+  {
+    mauth_t *quota = mauth_open();
+    quota->svc.profile.auth_quota_sim_explicit = true;
+    quota->svc.profile.auth_quota_sim_mode = 2U;
+    quota->svc.profile.auth_quota_sim_default_per_hour = 1U;
+    quota->svc.profile.auth_quota_sim_max_buckets = 1U;
+    const char *path = "/v1/accounts:signUp";
+    CHECK(mauth_req(quota, false, "POST", path, "{\"email\":\"q1@example.com\",\"password\":\"pw123456\"}") == 200U);
+    CHECK(quota->svc.auth_quota_bucket_count == 1U && quota->svc.auth_quota_buckets[0].committed == 1U);
+    CHECK(quota->svc.auth_quota_buckets[0].reserved == 0U);
+    CHECK(mauth_req(quota, false, "POST", path, "{\"email\":\"q2@example.com\",\"password\":\"pw123456\"}") == 400U);
+    CHECK(mauth_has(quota, "\"SIGNUP_QUOTA_EXCEEDED\""));
+    memcpy(quota->svc.auth_peer_ip, "127.0.0.2", sizeof("127.0.0.2"));
+    CHECK(mauth_req(quota, false, "POST", path, "{\"email\":\"q2@example.com\",\"password\":\"pw123456\"}") == 500U);
+    CHECK(mauth_has(quota, "\"SIGNUP_QUOTA_UNAVAILABLE\""));
+    quota->now = femu_i128_from_sec_nanos(1700006600LL, 0U);
+    CHECK(mauth_req(quota, false, "POST", path, "{\"email\":\"q2@example.com\",\"password\":\"pw123456\"}") == 200U);
+    CHECK(quota->svc.auth_quota_bucket_count == 1U && strcmp(quota->svc.auth_quota_buckets[0].peer_ip, "127.0.0.2") == 0);
+    CHECK(quota->svc.auth_quota_buckets[0].committed == 1U && quota->svc.auth_quota_buckets[0].reserved == 0U);
+    mauth_close(quota);
+  }
   mauth_t *m = mauth_open();
   /* A one-character token is a token (and not this emulator's). */
   CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp",
@@ -800,6 +906,33 @@ static FEMU_TEST_NOINLINE void test_mut_auth_idp_provider_limit(void) {
 /* Admin `accounts:lookup` by identifiers, `createAuthUri`'s provider, the scan past its first growth, records
    that are not live, and the listing of out-of-band codes. */
 static FEMU_TEST_NOINLINE void test_mut_auth_admin_lookup_lists(void) {
+  /* Collisions probe from the hashed address, wrap once, and update the count only on insertion. */
+  {
+    FILE *table = fopen("verification/pict/auth-lookup-set.tsv", "r");
+    CHECK(table != NULL);
+    char row[160];
+    CHECK(fgets(row, sizeof(row), table) != NULL);
+    size_t rows = 0U;
+    while (fgets(row, sizeof(row), table) != NULL) {
+      size_t cap = 0U;
+      char start[16], probe[16], result[16];
+      CHECK(sscanf(row, "%zu %15s %15s %15s", &cap, start, probe, result) == 4);
+      CHECK(cap > 0U && cap <= 17U);
+      size_t base = strcmp(start, "first") == 0 ? 0U : strcmp(start, "middle") == 0 ? cap / 2U : cap - 1U;
+      size_t at = (base + (strcmp(probe, "first") == 0 ? 0U : strcmp(probe, "next") == 0 ? 1U : cap - 1U)) % cap;
+      uint64_t key = 16U * (cap + base);
+      uint64_t slots[17], expected[17];
+      for (size_t j = 0U; j < cap; ++j) slots[j] = expected[j] = 1U + j;
+      bool duplicate = strcmp(result, "duplicate") == 0, add = strcmp(result, "insert") == 0;
+      if (duplicate || add) slots[at] = duplicate ? key : 0U;
+      if (duplicate || add) expected[at] = key;
+      size_t count = add ? cap - 1U : cap;
+      CHECK(auth_lookup_first_time(slots, cap, &count, key) == !duplicate);
+      CHECK(count == cap && memcmp(slots, expected, cap * sizeof(*slots)) == 0);
+      rows++;
+    }
+    CHECK(fclose(table) == 0 && rows >= 7U);
+  }
   mauth_t *m = mauth_open();
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
                   "{\"users\":[{\"localId\":\"a1\",\"email\":\"a1@example.com\"},"
@@ -1223,6 +1356,12 @@ static void mauth_fill(char *dst, char ch, size_t n) {
    `batch_row_conflict`) and of the request. */
 static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   mauth_t *m = mauth_open();
+  /* Sanity checks report the first repeated provider identity before per-row decoding. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+      "{\"sanityCheck\":true,\"users\":[{\"localId\":\"u1\",\"providerUserInfo\":["
+      "{\"providerId\":42},{\"providerId\":\"oidc.same\",\"rawId\":\"reused:sub\"}]},"
+      "{\"localId\":\"u2\",\"providerUserInfo\":[{\"providerId\":\"oidc.same\",\"rawId\":\"reused:sub\"}]}]}") == 400U);
+  CHECK(mauth_has(m, "DUPLICATE_RAW_ID : Provider id(oidc.same), Raw id(reused:sub)"));
   static char a[8192], b[16384];
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"profile-metadata\",\"providerUserInfo\":["
       "{\"providerId\":\"oidc.zulu\",\"rawId\":\"z\",\"displayName\":\"\",\"photoUrl\":\"\"},"
@@ -2453,4 +2592,105 @@ static FEMU_TEST_NOINLINE void test_mut_auth_valid_since_zero(void) {
   CHECK(mauth_req(m, false, "POST", "/v1/accounts:lookup", body) == 400U);
   CHECK(mauth_has(m, "TOKEN_EXPIRED"));
   mauth_close(m);
+}
+
+/* Verify that radix string literals (`0x`, `0o`, `0b`) in ID token `exp` claims round once with ties-to-even (matching `radix_to_f64`) instead of accumulating rounding error per digit, and that overflow/invalid inputs behave as specified. */
+static FEMU_TEST_NOINLINE void test_mut_auth_radix_exp_rounding(void) {
+  mauth_t *m = mauth_open();
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp",
+                  "{\"localId\":\"rx0\",\"email\":\"rx0@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"rx0\",\"validSince\":0}") == 200U);
+
+  static const struct {
+    const char *exp_json;
+    int64_t now_ok;
+    int64_t now_expired;
+  } kCases[] = {
+      /* Exact value 144115188075855889 rounds once to 2^57+32 (144115188075855904.0), so +300 gives 144115188075856192.0. Digit-by-digit rounding produced 2^57 (144115188075855872.0), whose +300 was 144115188075856160.0. */
+      {"\"0x200000000000011\"", 144115188075856160LL, 144115188075856192LL},
+      {"\"0X200000000000011\"", 144115188075856160LL, 144115188075856192LL},
+      {"\"0o10000000000000000021\"", 144115188075856160LL, 144115188075856192LL},
+      {"\"0O10000000000000000021\"", 144115188075856160LL, 144115188075856192LL},
+      {"\"0b1000000000000000000000000000000000000000000000000000010001\"", 144115188075856160LL, 144115188075856192LL},
+      {"\"0B1000000000000000000000000000000000000000000000000000010001\"", 144115188075856160LL, 144115188075856192LL},
+      /* Ties-to-even at 2^53+1 (rounds down to 2^53) and 2^53+3 (rounds up to 2^53+4). With +300 leeway: 9007199254741292 and 9007199254741296 (ulp is 2 above 2^53). */
+      {"\"0x20000000000001\"", 9007199254741290LL, 9007199254741292LL},
+      {"\"0x20000000000003\"", 9007199254741294LL, 9007199254741296LL},
+      /* Leading zeros are ignored, and exact zero expires immediately. */
+      {"\"0x0008\"", 307LL, 308LL},
+      {"\"0x0\"", -1LL, 300LL},
+  };
+
+  for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+    char payload[512];
+    int pn = snprintf(payload, sizeof(payload),
+                      "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"rx0\",\"exp\":%s}",
+                      kCases[i].exp_json);
+    CHECK(pn > 0 && (size_t)pn < sizeof(payload));
+    femu_slice_t p64;
+    CHECK(femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)payload, (size_t)pn), &m->arena, &p64) ==
+          FEMU_CRYPTO_OK);
+    char body[1024];
+    int bn = snprintf(body, sizeof(body), "{\"idToken\":\"eyJhbGciOiJub25lIn0.%.*s.\"}", (int)p64.len,
+                      (const char *)p64.ptr);
+    CHECK(bn > 0 && (size_t)bn < sizeof(body));
+
+    m->now = femu_i128_from_sec_nanos(kCases[i].now_ok, 0U);
+    CHECK(mauth_req(m, false, "POST", "/v1/accounts:lookup", body) == 200U);
+    CHECK(mauth_has(m, "\"localId\":\"rx0\""));
+
+    m->now = femu_i128_from_sec_nanos(kCases[i].now_expired, 0U);
+    CHECK(mauth_req(m, false, "POST", "/v1/accounts:lookup", body) == 400U);
+    CHECK(mauth_has(m, "INVALID_ID_TOKEN"));
+  }
+
+  /* Overflow to +Infinity (260 hex 'f' digits) and invalid/empty radix literals (NaN -> treated as absent exp) never expire. */
+  char many_f[261];
+  memset(many_f, 'f', 260U);
+  many_f[260] = '\0';
+  const char *never_expire[5];
+  char overflow_json[270];
+  snprintf(overflow_json, sizeof(overflow_json), "\"0x%s\"", many_f);
+  never_expire[0] = overflow_json;
+  never_expire[1] = "\"0x\"";
+  never_expire[2] = "\"0o8\"";
+  never_expire[3] = "\"0b2\"";
+  never_expire[4] = "\"0x200000000000011g\"";
+  m->now = femu_i128_from_sec_nanos(144115188075856192LL, 0U);
+  for (size_t i = 0U; i < 5U; i++) {
+    char payload[512];
+    int pn = snprintf(payload, sizeof(payload),
+                      "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"rx0\",\"exp\":%s}",
+                      never_expire[i]);
+    CHECK(pn > 0 && (size_t)pn < sizeof(payload));
+    femu_slice_t p64;
+    CHECK(femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)payload, (size_t)pn), &m->arena, &p64) ==
+          FEMU_CRYPTO_OK);
+    char body[1024];
+    int bn = snprintf(body, sizeof(body), "{\"idToken\":\"eyJhbGciOiJub25lIn0.%.*s.\"}", (int)p64.len,
+                      (const char *)p64.ptr);
+    CHECK(bn > 0 && (size_t)bn < sizeof(body));
+    CHECK(mauth_req(m, false, "POST", "/v1/accounts:lookup", body) == 200U);
+    CHECK(mauth_has(m, "\"localId\":\"rx0\""));
+  }
+  mauth_close(m);
+}
+
+/* Verify that `femu_bearer_expired_at` saturates on both sides without signed overflow for negative leeways and extreme `int64_t` boundaries. */
+static FEMU_TEST_NOINLINE void test_mut_auth_bearer_expiry_negative_leeway(void) {
+  CHECK(!femu_bearer_expired_at(100LL, 30LL, 129LL));
+  CHECK(femu_bearer_expired_at(100LL, 30LL, 130LL));
+  CHECK(!femu_bearer_expired_at(100LL, -30LL, 69LL));
+  CHECK(femu_bearer_expired_at(100LL, -30LL, 70LL));
+  CHECK(!femu_bearer_expired_at(INT64_MAX, -1LL, INT64_MAX - 2LL));
+  CHECK(femu_bearer_expired_at(INT64_MAX, -1LL, INT64_MAX - 1LL));
+  CHECK(femu_bearer_expired_at(INT64_MIN, -1LL, INT64_MIN));
+  CHECK(femu_bearer_expired_at(INT64_MIN, INT64_MIN, INT64_MIN));
+  CHECK(!femu_bearer_expired_at(INT64_MAX, INT64_MAX, INT64_MAX - 1LL));
+  CHECK(femu_bearer_expired_at(INT64_MAX, INT64_MAX, INT64_MAX));
+  CHECK(!femu_bearer_expired_at(INT64_MAX, -INT64_MAX, -1LL));
+  CHECK(femu_bearer_expired_at(INT64_MAX, -INT64_MAX, 0LL));
+  CHECK(femu_bearer_expired_at(0LL, INT64_MIN, INT64_MIN));
+  CHECK(!femu_bearer_expired_at(1LL, INT64_MIN, INT64_MIN));
+  CHECK(femu_bearer_expired_at(1LL, INT64_MIN, INT64_MIN + 1LL));
 }

@@ -153,6 +153,8 @@ static inline uint16_t femu_fault_http_code(_array const uint8_t *code, size_t l
 }
 
 #ifndef C2PULSE
+#include "femu_format.h"
+#include "femu_text_fit.h"
 #include "femu_fault_plan.h"
 #include "femu_server.h"
 #include "femu_control_diagnostics.h"
@@ -421,16 +423,16 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
     bool returns = effect == FEMU_FAULT_RETURNS;
     uint8_t broken = femu_fault_break_kind(word.ptr, word.len);
     femu_slice_t code = returns ? field(a, "code")->u.str_val : femu_slice_from_cstr("");
-    size_t capacity = 256 + code.len;
+    size_t capacity = 256 + 2 * code.len;
     char *msg = femu_arena_alloc(&srv->scratch_arena, capacity);
     out.message = msg ? msg : "fault plan: injected failure";
     out.drop = false;
     out.dead_letter = false;
     if (returns) {
       char status[32] = "";
-      if (code.len < sizeof(status)) memcpy(status, code.ptr, code.len);
+      if (code.len != 0U && femu_text_fit(code.ptr, code.len, sizeof(status)) == 0U) memcpy(status, code.ptr, code.len);
       failure(&out, status, storage || invoke);
-      if (msg) snprintf(msg, capacity, "fault plan: %s returns %.*s", invoke && fn ? fn : op, (int)code.len, (const char *)code.ptr);
+      if (msg) snprintf(msg, capacity, "fault plan: %s returns %s", invoke && fn ? fn : op, femu_visible_text(&srv->scratch_arena, code));
     } else if (broken == 1U) {
       failure(&out, "ABORTED", storage);
       if (storage) out.http = 412;

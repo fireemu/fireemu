@@ -10,7 +10,3 @@ native/io/femu_server.c	open_hub
 native/io/femu_server.c	open_listeners
 native/io/femu_server.c	open_logging
 native/services/femu_auth_custom_attributes.h	femu_auth_read_attributes
-native/services/femu_gson_reader.h	femu_gson_read
-native/services/femu_gson_reader.h	gson_name
-native/services/femu_gson_reader.h	gson_quoted
-native/services/femu_gson_reader.h	gson_value

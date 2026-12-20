@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "femu_format.h"
 #include "femu_product_registry.h"
 #include "femu_ps_clock_poll.h"
 #include "femu_ps_grpc.h"
@@ -309,13 +310,13 @@ static ps_port_t *port_of(femu_server_t *srv) {
   return NULL;
 }
 
-/* The `grpc-message` the server sends is a C string: the reply's message up to its first NUL. */
+/* The `grpc-message` the server sends is a C string, so a NUL of the reply's message is made visible. */
 static const char *keep_message(ps_port_t *port, const femu_ps_buf_t *message) {
   free(port->unary_message);
-  port->unary_message = (char *)malloc(message->len + 1U);
+  port->unary_message = message->len <= (SIZE_MAX - 1U) / 2U ? (char *)malloc(message->len * 2U + 1U) : NULL;
   if (port->unary_message == NULL) return "out of memory";
-  if (message->len > 0U) memcpy(port->unary_message, message->ptr, message->len);
-  port->unary_message[message->len] = '\0';
+  size_t n = femu_visible_copy((uint8_t *)port->unary_message, (const uint8_t *)message->ptr, message->len);
+  port->unary_message[n] = '\0';
   return port->unary_message;
 }
 

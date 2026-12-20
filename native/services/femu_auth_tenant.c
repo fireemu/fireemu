@@ -1,11 +1,37 @@
+#include <stddef.h>
+#include "pal.h"
+
+/* One record of the history. A test build can make the n-th write from now, and every one after it, fail as
+ * allocations fail once memory is out (`femu_auth_tenant_debug_fail_history_write`; 0 switches it off). */
+#if defined(FEMU_TEST_ALLOC_COUNTERS) || defined(C2PULSE)
+static size_t g_tn_history_fail_in;
+void femu_auth_tenant_debug_fail_history_write(size_t nth)
+  _ensures(g_tn_history_fail_in == nth)
+{
+  g_tn_history_fail_in = nth;
+}
+#endif
+
+#ifndef C2PULSE
 #include "femu_auth_internal.h"
+#include "femu_auth_management_reply.h"
 #include "femu_auth_tenant_scan.h"
+#include "femu_auth_tenant_bytes.h"
+#include "femu_auth_tenant_numbers.h"
+#include "femu_auth_tenant_page.h"
+#include "femu_auth_tenant_history.h"
+#include "femu_auth_tenant_routes.h"
+#include "femu_auth_tenant_policy.h"
+#include "femu_auth_tenant_selection.h"
+#include "femu_auth_tenant_state.h"
+#include "femu_auth_tenant_access.h"
+#include "femu_auth_tenant_selector.h"
+#include "femu_auth_extra_scan.h"
+#include "femu_auth_provider_scan.h"
 #include "femu_auth_pair_scan.h"
 #include "femu_auth_time_scan.h"
 #include "femu_rtdb_rest.h"
 
-#include <inttypes.h>
-#include <stdio.h>
 #include <string.h>
 
 /* Identity Platform multi-tenancy (reference identity_toolkit.rs `tenant_management` 9121-9440,
@@ -43,33 +69,34 @@ static struct {
 } g_tenant;
 
 femu_slice_t auth_tenant_current(void) {
-  return g_tenant.active ? femu_slice_from_bytes(g_tenant.id, g_tenant.id_len) : femu_slice_from_bytes(NULL, 0U);
+  uint64_t incarnation;
+  bool visible = femu_tn_current(g_tenant.active, g_tenant.saml_tenant_from_query, false, g_tenant.incarnation, &incarnation);
+  return visible ? femu_slice_from_bytes(g_tenant.id, g_tenant.id_len) : femu_slice_from_bytes(NULL, 0U);
 }
 
 femu_slice_t auth_tenant_saml_path_id(void) {
-  if (g_tenant.active && g_tenant.saml_tenant_from_query) return femu_slice_from_bytes(NULL, 0U);
-  return auth_tenant_current();
+  uint64_t incarnation;
+  bool visible = femu_tn_current(g_tenant.active, g_tenant.saml_tenant_from_query, true, g_tenant.incarnation, &incarnation);
+  return visible ? femu_slice_from_bytes(g_tenant.id, g_tenant.id_len) : femu_slice_from_bytes(NULL, 0U);
 }
 
 uint64_t auth_tenant_current_incarnation(void) {
-  return g_tenant.active ? g_tenant.incarnation : 0ULL;
+  uint64_t incarnation;
+  (void)femu_tn_current(g_tenant.active, g_tenant.saml_tenant_from_query, false, g_tenant.incarnation, &incarnation);
+  return incarnation;
 }
-
 
 /* A name a tenant can have: 1 to 128 letters, digits and hyphens (every generated ID is one). Any other name
  * (control characters, a slash, a dot) names no tenant, and never reaches a store key. */
 static femu_slice_t tn_key(femu_arena_t *arena, const char *prefix, femu_slice_t id, femu_slice_t rest) {
   size_t p = strlen(prefix);
-  size_t extra = rest.ptr != NULL ? 1U + rest.len : 0U;
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, p + id.len + extra + 1U);
+  size_t space = femu_auth_scope_space(p, id.len, rest.ptr != NULL, rest.len, SIZE_MAX);
+  if (space == 0U) return femu_slice_from_bytes(NULL, 0U);
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, space);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
-  memcpy(buf, prefix, p);
-  if (id.len > 0U) memcpy(buf + p, id.ptr, id.len);
-  if (rest.ptr != NULL) {
-    buf[p + id.len] = (uint8_t)'/';
-    if (rest.len > 0U) memcpy(buf + p + id.len + 1U, rest.ptr, rest.len);
-  }
-  return femu_slice_from_bytes(buf, p + id.len + extra);
+  femu_auth_key_text((const uint8_t *)prefix, p, id.len > 0U ? id.ptr : (const uint8_t *)"", id.len, buf, space);
+  if (rest.ptr != NULL) femu_auth_scope_tail(buf + p + id.len, rest.ptr, rest.len);
+  return femu_slice_from_bytes(buf, space - 1U);
 }
 
 /* The tenant `id` of the project store: its incarnation and document. `false` when there is none. */
@@ -103,13 +130,15 @@ static bool tn_store_record(femu_cow_btree_t *store, femu_slice_t id, uint64_t i
   femu_slice_t text = auth_config_stored_text(arena, doc);
   femu_slice_t key = tn_key(arena, kRegPrefix, id, femu_slice_from_bytes(NULL, 0U));
   if (text.ptr == NULL || key.ptr == NULL) return false;
-  char head[24];
-  int n = snprintf(head, sizeof(head), "%" PRIu64 " ", inc);
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, (size_t)n + text.len);
+  uint8_t head[21];
+  size_t start = femu_tn_decimal(inc, false, head);
+  head[20] = (uint8_t)' ';
+  size_t space = femu_idp_key_space(sizeof(head) - start, text.len, SIZE_MAX);
+  if (space == 0U) return false;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, space);
   if (buf == NULL) return false;
-  memcpy(buf, head, (size_t)n);
-  memcpy(buf + n, text.ptr, text.len);
-  return femu_btree_upsert(store, key, femu_slice_from_bytes(buf, (size_t)n + text.len), NULL) == FEMU_STORE_OK;
+  femu_auth_key_text(head + start, sizeof(head) - start, text.ptr, text.len, buf, space);
+  return femu_btree_upsert(store, key, femu_slice_from_bytes(buf, space), NULL) == FEMU_STORE_OK;
 }
 
 /* --- Keys of a Range --- */
@@ -125,8 +154,13 @@ typedef struct {
 
 static bool tn_scan_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   tn_scan_t *s = (tn_scan_t *)ctx;
-  if (s->count == s->cap) {
-    size_t cap = s->cap == 0U ? 16U : s->cap * 2U;
+  size_t cap, next;
+  uint32_t slot = femu_tn_scan_slot(s->count, s->cap, SIZE_MAX / sizeof(femu_slice_t), &cap, &next);
+  if (slot == FEMU_TN_SCAN_FAILED) {
+    s->oom = true;
+    return false;
+  }
+  if (slot == FEMU_TN_SCAN_GROW) {
     femu_slice_t *keys = (femu_slice_t *)femu_arena_alloc(s->arena, cap * sizeof(femu_slice_t));
     femu_slice_t *vals = (femu_slice_t *)femu_arena_alloc(s->arena, cap * sizeof(femu_slice_t));
     if (keys == NULL || vals == NULL) {
@@ -143,11 +177,11 @@ static bool tn_scan_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   }
   s->keys[s->count] = femu_svc_arena_dup(s->arena, key);
   s->vals[s->count] = femu_svc_arena_dup(s->arena, val);
-  if ((s->keys[s->count].ptr == NULL && key.len > 0U) || (s->vals[s->count].ptr == NULL && val.len > 0U)) {
+  if (!femu_tn_row_copied(key.len, s->keys[s->count].ptr != NULL, val.len, s->vals[s->count].ptr != NULL)) {
     s->oom = true;
     return false;
   }
-  s->count++;
+  s->count = next;
   return true;
 }
 
@@ -156,22 +190,26 @@ static bool tn_scan(const femu_cow_btree_t *store, femu_slice_t lo, femu_slice_t
   memset(out, 0, sizeof(*out));
   out->arena = arena;
   /* A bound without a key is no bound (the whole store). */
-  femu_range_bound_t from = {lo.ptr != NULL ? FEMU_BOUND_INCLUDED : FEMU_BOUND_UNBOUNDED, lo};
-  femu_range_bound_t to = {hi.ptr != NULL ? FEMU_BOUND_EXCLUDED : FEMU_BOUND_UNBOUNDED, hi};
+  _Static_assert(FEMU_BOUND_UNBOUNDED == 0 && FEMU_BOUND_INCLUDED == 1 && FEMU_BOUND_EXCLUDED == 2, "range bound kinds");
+  uint32_t a, b;
+  femu_tn_scan_bounds(lo.ptr != NULL, hi.ptr != NULL, &a, &b);
+  femu_range_bound_t from = {(femu_range_bound_kind_t)a, lo};
+  femu_range_bound_t to = {(femu_range_bound_kind_t)b, hi};
   (void)femu_btree_range_scan(store, from, to, false, 0U, 0U, tn_scan_cb, out);
   return !out->oom;
 }
 
 /* The range of tenant `id`'s own keys: `tn/<id>/` to `tn/<id>0`. */
 static bool tn_data_range(femu_arena_t *arena, femu_slice_t id, femu_slice_t *lo, femu_slice_t *hi) {
-  *lo = tn_key(arena, kDataPrefix, id, femu_slice_from_cstr(""));
-  *hi = tn_key(arena, kDataPrefix, id, femu_slice_from_bytes(NULL, 0U));
-  if (lo->ptr == NULL || hi->ptr == NULL) return false;
-  uint8_t *end = (uint8_t *)femu_arena_alloc(arena, hi->len + 1U);
-  if (end == NULL) return false;
-  memcpy(end, hi->ptr, hi->len);
-  end[hi->len] = (uint8_t)'0';
-  *hi = femu_slice_from_bytes(end, hi->len + 1U);
+  size_t width = femu_tn_range_width(id.len, SIZE_MAX);
+  if (width == 0U) return false;
+  uint8_t *pair = (uint8_t *)femu_arena_alloc(arena, width + width);
+  if (pair == NULL) return false;
+  const uint8_t *name = id.len > 0U ? id.ptr : (const uint8_t *)"";
+  femu_tn_data_key(name, id.len, false, pair);
+  femu_tn_data_key(name, id.len, true, pair + width);
+  *lo = femu_slice_from_bytes(pair, width);
+  *hi = femu_slice_from_bytes(pair + width, width);
   return true;
 }
 
@@ -188,7 +226,7 @@ bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *t
   femu_slice_t seq;
   if (femu_btree_get(from, femu_slice_from_cstr(kSeqKey), &seq)) {
     femu_slice_t copy = femu_svc_arena_dup(arena, seq);
-    if ((copy.ptr == NULL && seq.len > 0U) || femu_btree_upsert(to, femu_slice_from_cstr(kSeqKey), copy, NULL) != FEMU_STORE_OK) {
+    if (!femu_tn_row_copied(0U, false, seq.len, copy.ptr != NULL) || femu_btree_upsert(to, femu_slice_from_cstr(kSeqKey), copy, NULL) != FEMU_STORE_OK) {
       return false;
     }
   }
@@ -200,29 +238,16 @@ bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *t
 /* A display name of the documented form gives `<name>-<5 of [a-z0-9]>` drawn from the sequence; any other (the
  * emulator profile takes one) gives `fireemu-<sequence, 20 digits>`. */
 static femu_slice_t tn_generated_id(femu_arena_t *arena, const femu_json_val_t *display, uint64_t sequence) {
-  static const char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
-  bool documented = display != NULL && display->kind == FEMU_JSON_STRING && display->u.str_val.len >= 4U &&
-                    display->u.str_val.len <= 20U;
-  for (size_t i = 0U; documented && i < display->u.str_val.len; i++) {
-    uint8_t c = display->u.str_val.ptr[i];
-    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-    documented = i == 0U ? alpha : (alpha || (c >= '0' && c <= '9') || c == '-');
-  }
-  char buf[64];
-  int n;
-  if (documented) {
+  uint8_t buf[28];
+  size_t n = sizeof(buf);
+  if (display != NULL && display->kind == FEMU_JSON_STRING && femu_auth_tenant_name_ok(display->u.str_val.ptr, display->u.str_val.len)) {
     uint64_t word = femu_auth_splitmix(sequence ^ 0x74656e616e746964ULL);
-    char suffix[6];
-    for (size_t i = 0U; i < 5U; i++) {
-      suffix[i] = kAlphabet[word % 36ULL];
-      word /= 36ULL;
-    }
-    suffix[5] = '\0';
-    n = snprintf(buf, sizeof(buf), "%.*s-%s", (int)display->u.str_val.len, (const char *)display->u.str_val.ptr, suffix);
+    n = femu_tn_named_id(display->u.str_val.ptr, display->u.str_val.len, word, buf);
   } else {
-    n = snprintf(buf, sizeof(buf), "fireemu-%020" PRIu64, sequence);
+    memcpy(buf, "fireemu-", 8U);
+    (void)femu_tn_decimal(sequence, true, buf + 8U);
   }
-  return femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)buf, (size_t)n));
+  return femu_svc_arena_dup(arena, femu_slice_from_bytes(buf, n));
 }
 
 /* --- The Management Routes --- */
@@ -231,21 +256,22 @@ static femu_slice_t tn_generated_id(femu_arena_t *arena, const femu_json_val_t *
 static femu_slice_t tn_project_name(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena) {
   for (size_t i = 0U; i < svc->profile.auth_project_number_count; i++) {
     if (!femu_slice_eq(svc->profile.auth_project_numbers[i].project, project)) continue;
-    char text[24];
-    int n = snprintf(text, sizeof(text), "%" PRIu64, svc->profile.auth_project_numbers[i].number);
-    femu_slice_t out = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)text, (size_t)n));
+    uint8_t text[20];
+    size_t start = femu_tn_decimal(svc->profile.auth_project_numbers[i].number, false, text);
+    femu_slice_t out = femu_svc_arena_dup(arena, femu_slice_from_bytes(text + start, sizeof(text) - start));
     return out.ptr != NULL ? out : project;
   }
   return project;
 }
 
 static femu_slice_t tn_concat3(femu_arena_t *arena, femu_slice_t a, femu_slice_t b, femu_slice_t c) {
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, a.len + b.len + c.len + 1U);
+  size_t space = femu_tn_concat_space(a.len, b.len, c.len, SIZE_MAX);
+  if (space == 0U) return femu_slice_from_bytes(NULL, 0U);
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, space);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
-  if (a.len > 0U) memcpy(buf, a.ptr, a.len);
-  if (b.len > 0U) memcpy(buf + a.len, b.ptr, b.len);
-  if (c.len > 0U) memcpy(buf + a.len + b.len, c.ptr, c.len);
-  return femu_slice_from_bytes(buf, a.len + b.len + c.len);
+  const uint8_t *empty = (const uint8_t *)"";
+  femu_tn_concat(a.len > 0U ? a.ptr : empty, a.len, b.len > 0U ? b.ptr : empty, b.len, c.len > 0U ? c.ptr : empty, c.len, buf, space);
+  return femu_slice_from_bytes(buf, space - 1U);
 }
 
 /* The tenant's document as answered: the written view, or with `read` the hash configuration too. */
@@ -256,34 +282,31 @@ static bool tn_answer_text(const femu_services_t *svc, femu_slice_t project, fem
   femu_slice_t name = tn_concat3(arena, head, id, femu_slice_from_cstr(""));
   femu_slice_t label = femu_slice_from_bytes(NULL, 0U);
   if (read) label = tn_concat3(arena, project, femu_slice_from_cstr("/tenants/"), id);
-  if (name.ptr == NULL || (read && label.ptr == NULL)) return false;
+  if (!femu_tn_answer_ready(name.ptr != NULL, read, label.ptr != NULL)) return false;
   return auth_config_tenant_answer(arena, doc, name, label, out);
 }
 
-static bool tn_reply_text(femu_arena_t *arena, femu_slice_t text, uint16_t *out_status, const char **out_reason,
-                          const char **out_content_type, femu_slice_t *out_body) {
-  (void)arena;
-  *out_body = text;
-  *out_status = 200U;
-  *out_reason = "OK";
-  *out_content_type = "application/json";
-  return true;
+static size_t tn_saml_route_base(const femu_rest_path_t *rp) {
+  size_t n = rp->segment_count;
+  bool host = n > 0U && femu_auth_text_is(rp->segments[0].ptr, rp->segments[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U);
+  size_t at = host ? 1U : 0U;
+  bool admin = at < n && femu_auth_text_is(rp->segments[at].ptr, rp->segments[at].len, (const uint8_t *)"admin", sizeof("admin") - 1U);
+  return femu_tn_route_base(n, host, admin);
 }
 
 /* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/tenants[/{t}]`. */
 static bool tn_is_management(const femu_rest_path_t *rp, femu_slice_t *out_project, femu_slice_t *out_tenant, bool *out_named) {
-  if (rp->custom_method.len != 0U) return false;
-  size_t at = 0U;
-  if (at < rp->segment_count && femu_auth_text_is(rp->segments[at].ptr, rp->segments[at].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U)) at++;
-  if (at < rp->segment_count && femu_auth_text_is(rp->segments[at].ptr, rp->segments[at].len, (const uint8_t *)"admin", sizeof("admin") - 1U)) at++;
-  size_t n = rp->segment_count - at;
-  if ((n != 4U && n != 5U) || !femu_auth_text_is(rp->segments[at].ptr, rp->segments[at].len, (const uint8_t *)"v2", sizeof("v2") - 1U) || !femu_auth_text_is((rp->segments[at + 1U]).ptr, (rp->segments[at + 1U]).len, (const uint8_t *)"projects", sizeof("projects") - 1U) ||
-      rp->segments[at + 2U].len == 0U || !femu_auth_text_is((rp->segments[at + 3U]).ptr, (rp->segments[at + 3U]).len, (const uint8_t *)"tenants", sizeof("tenants") - 1U)) {
-    return false;
-  }
+  size_t at = tn_saml_route_base(rp);
+  if (rp->segment_count < at + 4U) return false;
+  uint8_t kind = femu_tn_management(rp->segment_count, at, rp->custom_method.len,
+                                    femu_auth_text_is(rp->segments[at].ptr, rp->segments[at].len, (const uint8_t *)"v2", sizeof("v2") - 1U),
+                                    femu_auth_text_is(rp->segments[at + 1U].ptr, rp->segments[at + 1U].len, (const uint8_t *)"projects", sizeof("projects") - 1U),
+                                    rp->segments[at + 2U].len,
+                                    femu_auth_text_is(rp->segments[at + 3U].ptr, rp->segments[at + 3U].len, (const uint8_t *)"tenants", sizeof("tenants") - 1U));
+  if (kind == FEMU_TN_NO_RESOURCE) return false;
   *out_project = rp->segments[at + 2U];
-  *out_named = n == 5U;
-  *out_tenant = n == 5U ? rp->segments[at + 4U] : femu_slice_from_bytes(NULL, 0U);
+  *out_named = kind == FEMU_TN_ITEM;
+  *out_tenant = *out_named ? rp->segments[at + 4U] : femu_slice_from_bytes(NULL, 0U);
   return true;
 }
 
@@ -301,27 +324,23 @@ static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t
   }
   /* Both profiles use a signed decimal page size (TenantList in the Rust adapter). */
   int64_t wanted = 0;
-  const bool sized = femu_rtdb_parse_i64(size_text.ptr, size_text.len, &wanted) && wanted > 0;
-  const size_t page_size = (size_t)femu_auth_page_size(sized, sized ? (uint64_t)wanted : 0U, 20U, 1000U);
+  const bool parsed = femu_rtdb_parse_i64(size_text.ptr, size_text.len, &wanted);
+  size_t decoded, capacity;
+  const size_t page_size = femu_tn_page_request(parsed, wanted, token.len, &decoded, &capacity);
   femu_slice_t after = femu_slice_from_bytes(NULL, 0U);
   if (token.len > 0U) {
     /* `t<hex of the last id>`; another token lists nothing under strict (manage#list-bad-token) and is the last
      * id listed under the emulator profile (firebase-tools `listTenants`). */
-    bool ours = token.ptr[0] == (uint8_t)'t' && (token.len - 1U) % 2U == 0U;
-    uint8_t *raw = (uint8_t *)femu_arena_alloc(arena, token.len / 2U + 1U);
+    uint8_t *raw = (uint8_t *)femu_arena_alloc(arena, capacity);
     if (raw == NULL) return auth_reply_oom(arena, AUTH_OUT);
-    for (size_t i = 1U; ours && i < token.len; i += 2U) {
-      int byte = femu_rtdb_percent_value(token.ptr[i], token.ptr[i + 1U]);
-      ours = byte >= 0;
-      if (ours) raw[(i - 1U) / 2U] = (uint8_t)byte;
-    }
-    if (ours) {
-      after = femu_slice_from_bytes(raw, (token.len - 1U) / 2U);
-    } else if (!strict) {
+    uint8_t mode = femu_tn_page_mode(femu_tn_page_decode(token.ptr, token.len, raw), strict);
+    if (mode == FEMU_TN_LIST_DECODED) {
+      after = femu_slice_from_bytes(raw, decoded);
+    } else if (mode == FEMU_TN_LIST_RAW) {
       after = token;
     } else {
       *out_body = femu_slice_from_cstr("{}");
-      return tn_reply_text(arena, *out_body, AUTH_OUT);
+      return femu_auth_management_ok(out_status, out_reason, out_content_type);
     }
   }
   tn_scan_t s;
@@ -336,9 +355,14 @@ static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t
   bool more = false;
   const size_t prefix = sizeof(kRegPrefix) - 1U;
   for (size_t i = 0U; i < s.count; i++) {
-    femu_slice_t id = femu_slice_from_bytes(s.keys[i].ptr + prefix, s.keys[i].len - prefix);
-    if (after.ptr != NULL && femu_slice_cmp(id, after) <= 0) continue;
-    if (listed == page_size) {
+    size_t len;
+    if (!femu_tn_key_suffix(s.keys[i].len, prefix, true, &len)) continue;
+    femu_slice_t id = femu_slice_from_bytes(s.keys[i].ptr + prefix, len);
+    size_t common;
+    bool beyond = after.ptr != NULL && femu_tn_page_after(id.ptr, id.len, after.ptr, after.len, &common);
+    uint8_t action = femu_tn_page_cut(after.ptr != NULL, beyond ? 1 : 0, listed, page_size);
+    if (action == FEMU_TN_SKIP) continue;
+    if (action == FEMU_TN_MORE) {
       more = true;
       break;
     }
@@ -356,18 +380,20 @@ static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t
   }
   if (listed > 0U) (void)femu_sbuf_put_byte(&b, ']');
   if (more && last.ptr != NULL) {
-    static const char kHex[] = "0123456789abcdef";
     (void)femu_sbuf_puts(&b, listed > 0U ? ",\"nextPageToken\":\"t" : "\"nextPageToken\":\"t");
     for (size_t i = 0U; i < last.len; i++) {
-      (void)femu_sbuf_put_byte(&b, (uint8_t)kHex[last.ptr[i] >> 4]);
-      (void)femu_sbuf_put_byte(&b, (uint8_t)kHex[last.ptr[i] & 15U]);
+      uint8_t pair[2];
+      femu_tn_page_hex(last.ptr[i], pair);
+      (void)femu_sbuf_put_byte(&b, pair[0]);
+      (void)femu_sbuf_put_byte(&b, pair[1]);
     }
     (void)femu_sbuf_put_byte(&b, '"');
   }
   (void)femu_sbuf_put_byte(&b, '}');
   femu_slice_t text;
   if (!femu_sbuf_finish_arena(&b, &text)) return auth_reply_oom(arena, AUTH_OUT);
-  return tn_reply_text(arena, text, AUTH_OUT);
+  *out_body = text;
+  return femu_auth_management_ok(out_status, out_reason, out_content_type);
 }
 
 /* --- What Outlives a Reset or a Restore --- */
@@ -396,14 +422,21 @@ typedef struct {
 static bool tn_transfer_providers_scope(femu_slice_t key, femu_slice_t value, void *ctx) {
   (void)value;
   const size_t registry_prefix = sizeof(kRegPrefix) - 1U;
-  if (key.len <= registry_prefix) return true;
-  femu_slice_t tenant = femu_slice_from_bytes(key.ptr + registry_prefix, key.len - registry_prefix);
+  size_t length;
+  if (!femu_tn_key_suffix(key.len, registry_prefix, false, &length)) return true;
+  femu_slice_t tenant = femu_slice_from_bytes(key.ptr + registry_prefix, length);
   if (!femu_auth_tenant_id_ok(tenant.ptr, tenant.len)) return true;
   tn_provider_transfer_t *move = ctx;
-  if (!move->remove && !tn_has(move->staged, kRegPrefix, tenant)) return true;
+  bool registered = !move->remove && tn_has(move->staged, kRegPrefix, tenant);
+  if (!femu_tn_transfer(move->remove, registered)) return true;
   uint8_t key_buf[FEMU_AUTH_TENANT_ID_MAX + 8U];
-  femu_slice_t prefix = tn_fixed_key(key_buf, kDataPrefix, tenant);
-  key_buf[prefix.len++] = (uint8_t)'/';
+  size_t width = femu_tn_range_width(tenant.len, SIZE_MAX);
+  if (width == 0U || width > sizeof(key_buf)) {
+    move->ok = false;
+    return false;
+  }
+  femu_tn_data_key(tenant.ptr, tenant.len, false, key_buf);
+  femu_slice_t prefix = femu_slice_from_bytes(key_buf, width);
   move->ok = auth_provider_transfer_prefixed(move->source, move->staged, prefix, move->remove);
   return move->ok;
 }
@@ -443,19 +476,9 @@ static bool tn_past(const femu_cow_btree_t *store, femu_slice_t id) {
   return femu_auth_tenant_id_ok(id.ptr, id.len) && tn_has(store, kPastPrefix, id);
 }
 
-/* One record of the history. A test build can make the n-th write from now, and every one after it, fail as
- * allocations fail once memory is out (`femu_auth_tenant_debug_fail_history_write`; 0 switches it off). */
-#ifdef FEMU_TEST_ALLOC_COUNTERS
-static size_t g_tn_history_fail_in;
-void femu_auth_tenant_debug_fail_history_write(size_t nth) {
-  g_tn_history_fail_in = nth;
-}
-#endif
-
 static bool tn_history_put(femu_cow_btree_t *to, femu_slice_t key, femu_slice_t val) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-  if (g_tn_history_fail_in == 1U) return false;
-  if (g_tn_history_fail_in > 1U) g_tn_history_fail_in--;
+  if (!femu_tn_history_next(g_tn_history_fail_in, &g_tn_history_fail_in)) return false;
 #endif
   return femu_btree_upsert(to, key, val, NULL) == FEMU_STORE_OK;
 }
@@ -463,8 +486,7 @@ static bool tn_history_put(femu_cow_btree_t *to, femu_slice_t key, femu_slice_t 
 typedef struct {
   femu_cow_btree_t *to;
   size_t prefix_len;
-  /* The prefix a record of a tenant that is no longer there is written under. */
-  const char *as_prefix;
+  bool was_deleted;
   bool failed;
 } tn_keep_t;
 
@@ -472,15 +494,22 @@ typedef struct {
  * after already says the tenant was deleted. */
 static bool tn_keep_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   tn_keep_t *k = (tn_keep_t *)ctx;
-  femu_slice_t id = femu_slice_from_bytes(key.ptr + k->prefix_len, key.len - k->prefix_len);
-  if (!femu_auth_tenant_id_ok(id.ptr, id.len) || tn_has(k->to, kRegPrefix, id) || tn_has(k->to, kGonePrefix, id)) return true;
+  size_t length;
+  if (!femu_tn_key_suffix(key.len, k->prefix_len, false, &length)) return true;
+  femu_slice_t id = femu_slice_from_bytes(key.ptr + k->prefix_len, length);
+  if (!femu_auth_tenant_id_ok(id.ptr, id.len)) return true;
+  bool live = tn_has(k->to, kRegPrefix, id);
+  bool deleted = !live && tn_has(k->to, kGonePrefix, id);
+  uint8_t action = femu_tn_history_record(live, deleted, k->was_deleted);
+  if (action == FEMU_TN_HISTORY_SKIP) return true;
+  const char *prefix = action == FEMU_TN_HISTORY_DELETED ? kGonePrefix : kPastPrefix;
   uint8_t buf[FEMU_AUTH_TENANT_ID_MAX + 8U];
   uint64_t inc = 0ULL;
   size_t end = 0U, next = 0U;
   (void)femu_auth_u64_at(val.ptr, 0U, val.len, &inc, &end, &next);
-  char text[24];
-  int n = snprintf(text, sizeof(text), "%" PRIu64, inc);
-  if (!tn_history_put(k->to, tn_fixed_key(buf, k->as_prefix, id), femu_slice_from_bytes((const uint8_t *)text, (size_t)n))) {
+  uint8_t text[20];
+  size_t start = femu_tn_decimal(inc, false, text);
+  if (!tn_history_put(k->to, tn_fixed_key(buf, prefix, id), femu_slice_from_bytes(text + start, sizeof(text) - start))) {
     k->failed = true;
     return false;
   }
@@ -491,26 +520,27 @@ static uint64_t tn_stored_seq(const femu_cow_btree_t *store) {
   uint64_t seq = 0U;
   size_t end = 0U, next = 0U;
   femu_slice_t stored;
-  if (femu_btree_get(store, femu_slice_from_cstr(kSeqKey), &stored) &&
-      femu_auth_u64_at(stored.ptr, 0U, stored.len, &seq, &end, &next)) return seq;
-  return 1ULL;
+  bool parsed = femu_btree_get(store, femu_slice_from_cstr(kSeqKey), &stored) &&
+                femu_auth_u64_at(stored.ptr, 0U, stored.len, &seq, &end, &next);
+  return femu_tn_stored_sequence(parsed, seq);
 }
 
 /* Writes into `to` (the store that replaces `before`) what outlives the replacement: the creation sequence never
  * goes back, a tenant deleted in this run stays deleted, and a tenant that merely disappeared keeps its ID taken. `false` when a record could not be written (`to` is then incomplete
  * and must not be used). The scans themselves allocate nothing; only a write can fail. */
 static bool tn_write_history(const femu_cow_btree_t *before, femu_cow_btree_t *to) {
-  uint64_t seq = tn_stored_seq(before);
-  if (seq > tn_stored_seq(to)) {
-    char text[24];
-    int n = snprintf(text, sizeof(text), "%" PRIu64, seq);
-    if (!tn_history_put(to, femu_slice_from_cstr(kSeqKey), femu_slice_from_bytes((const uint8_t *)text, (size_t)n))) return false;
+  uint64_t previous = tn_stored_seq(before);
+  uint64_t target = tn_stored_seq(to);
+  uint64_t seq = femu_tn_history_sequence(previous, target);
+  if (seq != target) {
+    uint8_t text[20];
+    size_t start = femu_tn_decimal(seq, false, text);
+    if (!tn_history_put(to, femu_slice_from_cstr(kSeqKey), femu_slice_from_bytes(text + start, sizeof(text) - start))) return false;
   }
   /* Deletions first: a tenant deleted before is recorded as deleted, not as merely gone. */
-  static const char *const kKept[][3] = {
-      {kGonePrefix, kGoneEnd, kGonePrefix}, {kRegPrefix, kRegEnd, kPastPrefix}, {kPastPrefix, kPastEnd, kPastPrefix}};
+  static const char *const kKept[][2] = {{kGonePrefix, kGoneEnd}, {kRegPrefix, kRegEnd}, {kPastPrefix, kPastEnd}};
   for (size_t r = 0U; r < sizeof(kKept) / sizeof(kKept[0]); r++) {
-    tn_keep_t keep = {to, strlen(kKept[r][0]), kKept[r][2], false};
+    tn_keep_t keep = {to, strlen(kKept[r][0]), r == 0U, false};
     femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(kKept[r][0])};
     femu_range_bound_t upto = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kKept[r][1])};
     (void)femu_btree_range_scan(before, from, upto, false, 0U, 0U, tn_keep_cb, &keep);
@@ -556,10 +586,11 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
   live->commit_version = version;
   live->epoch = epoch;
   /* Daemon checkpoints may still hold older provider rows. The live collection wins on restore or reset. */
-  bool ok = e == FEMU_STORE_OK && tn_write_history(&before, out_next) &&
-            auth_saml_config_drop(out_next) && auth_saml_config_copy(&before, out_next) &&
-            auth_oidc_and_didp_config_drop(out_next) && auth_oidc_and_didp_config_copy(&before, out_next) &&
-            (checkpoint == NULL || auth_tenant_restore_providers(&before, out_next));
+  bool base = e == FEMU_STORE_OK && tn_write_history(&before, out_next);
+  bool providers = base && auth_saml_config_drop(out_next) && auth_saml_config_copy(&before, out_next) &&
+                   auth_oidc_and_didp_config_drop(out_next) && auth_oidc_and_didp_config_copy(&before, out_next);
+  uint8_t plan = femu_tn_replacement(base, providers, checkpoint != NULL);
+  bool ok = plan == FEMU_TN_PUBLISH_FORK || (plan == FEMU_TN_COPY_TENANTS && auth_tenant_restore_providers(&before, out_next));
   femu_btree_destroy(&before);
   if (!ok) femu_btree_destroy(out_next);
   return ok;
@@ -570,11 +601,16 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
 static bool tn_new_id(const femu_cow_btree_t *store, const femu_json_val_t *display, femu_arena_t *arena, femu_slice_t *out_id,
                       uint64_t *out_seq) {
   uint64_t seq = tn_stored_seq(store);
-  for (int tries = 0; tries < 1000; tries++, seq++) {
+  for (uint32_t tries = 0U; tries < 1000U; tries++, seq = femu_tn_successor(seq)) {
     femu_slice_t id = tn_generated_id(arena, display, seq);
     uint64_t inc;
     if (id.ptr == NULL) return false;
-    if (tn_load(store, id, arena, &inc, NULL) || tn_gone(store, id, arena, &inc) || tn_past(store, id)) continue;
+    bool live = tn_load(store, id, arena, &inc, NULL);
+    bool deleted = !live && tn_gone(store, id, arena, &inc);
+    bool past = !live && !deleted && tn_past(store, id);
+    uint8_t action = femu_tn_id_action(tries, live, deleted, past);
+    if (action == FEMU_TN_ID_EXHAUSTED) return false;
+    if (action == FEMU_TN_ID_RETRY) continue;
     *out_id = id;
     *out_seq = seq;
     return true;
@@ -594,12 +630,12 @@ static bool tn_create(femu_services_t *svc, const femu_http1_req_t *req, const f
   }
   doc = auth_config_apply_tenant_overrides(svc, &svc->auth_store, project, id, doc, arena);
   if (doc == NULL) return auth_reply_oom(arena, AUTH_OUT);
-  char next[24];
-  int n = snprintf(next, sizeof(next), "%" PRIu64, (uint64_t)(seq + 1ULL));
+  uint8_t next[20];
+  size_t start = femu_tn_decimal(femu_tn_successor(seq), false, next);
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
   if (!tn_store_record(&staged, id, seq, doc, arena) ||
-      femu_btree_upsert(&staged, femu_slice_from_cstr(kSeqKey), femu_slice_from_bytes((const uint8_t *)next, (size_t)n), NULL) !=
+      femu_btree_upsert(&staged, femu_slice_from_cstr(kSeqKey), femu_slice_from_bytes(next + start, sizeof(next) - start), NULL) !=
           FEMU_STORE_OK) {
     femu_btree_destroy(&staged);
     return auth_reply_oom(arena, AUTH_OUT);
@@ -607,7 +643,8 @@ static bool tn_create(femu_services_t *svc, const femu_http1_req_t *req, const f
   femu_btree_adopt_fork(&svc->auth_store, &staged);
   femu_slice_t text;
   if (!tn_answer_text(svc, project, id, doc, false, arena, &text)) return auth_reply_oom(arena, AUTH_OUT);
-  return tn_reply_text(arena, text, AUTH_OUT);
+  *out_body = text;
+  return femu_auth_management_ok(out_status, out_reason, out_content_type);
 }
 
 /* Removes tenant `id` and its own keys, and remembers it as deleted in this run. */
@@ -617,13 +654,13 @@ static bool tn_delete(femu_services_t *svc, femu_slice_t id, uint64_t inc, femu_
   if (!tn_data_range(arena, id, &lo, &hi) || !tn_scan(&svc->auth_store, lo, hi, arena, &s)) return false;
   femu_slice_t reg = tn_key(arena, kRegPrefix, id, femu_slice_from_bytes(NULL, 0U));
   femu_slice_t gone = tn_key(arena, kGonePrefix, id, femu_slice_from_bytes(NULL, 0U));
-  char text[24];
-  int n = snprintf(text, sizeof(text), "%" PRIu64, inc);
+  uint8_t text[20];
+  size_t start = femu_tn_decimal(inc, false, text);
   if (reg.ptr == NULL || gone.ptr == NULL) return false;
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
   bool ok = femu_btree_remove(&staged, reg, NULL) == FEMU_STORE_OK &&
-            femu_btree_upsert(&staged, gone, femu_slice_from_bytes((const uint8_t *)text, (size_t)n), NULL) == FEMU_STORE_OK;
+            femu_btree_upsert(&staged, gone, femu_slice_from_bytes(text + start, sizeof(text) - start), NULL) == FEMU_STORE_OK;
   for (size_t i = 0U; ok && i < s.count; i++) ok = femu_btree_remove(&staged, s.keys[i], NULL) == FEMU_STORE_OK;
   if (!ok) {
     femu_btree_destroy(&staged);
@@ -649,11 +686,12 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
     const femu_auth_tenant_seed_t *seed = &svc->profile.auth_tenant_seeds[i];
     uint64_t existing_inc = 0ULL;
     bool exists = tn_load(&staged, seed->id, arena, &existing_inc, NULL);
-    if (arena->allocation_failed) {
+    uint8_t action = femu_tn_seed_action(arena->allocation_failed, exists);
+    if (action == FEMU_TN_SEED_ABORT) {
       femu_btree_destroy(&staged);
       return false;
     }
-    if (exists) {
+    if (action == FEMU_TN_SEED_KEEP) {
       /* Preserve an existing (e.g. imported) tenant with the same ID. */
       continue;
     }
@@ -666,22 +704,21 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
     const char *reason = NULL;
     const char *ct = NULL;
     femu_slice_t resp_body = femu_slice_from_bytes(NULL, 0U);
-    if (auth_config_tenant_write(NULL, &fake_req, NULL, true, strict, now, arena, &doc, &status, &reason, &ct,
-                                 &resp_body) ||
-        doc == NULL || arena->allocation_failed) {
+    bool replied = auth_config_tenant_write(NULL, &fake_req, NULL, true, strict, now, arena, &doc, &status, &reason, &ct, &resp_body);
+    if (!femu_tn_seed_ready(replied, doc != NULL, arena->allocation_failed)) {
       femu_btree_destroy(&staged);
       return false;
     }
     doc = auth_config_apply_tenant_overrides(svc, &staged, target_project, seed->id, doc, arena);
-    if (doc == NULL || arena->allocation_failed) {
+    if (!femu_tn_seed_ready(false, doc != NULL, arena->allocation_failed)) {
       femu_btree_destroy(&staged);
       return false;
     }
     /* Fixed-ID tenant seeds do not consume `tseq` (`next_tenant_id`, Rust store.rs:9055-9062). */
-    uint64_t inc = 1ULL;
     uint64_t gone_inc = 0ULL;
-    if (tn_gone(&staged, seed->id, arena, &gone_inc)) {
-      if (gone_inc >= inc) inc = gone_inc + 1ULL;
+    bool gone = tn_gone(&staged, seed->id, arena, &gone_inc);
+    uint64_t inc = femu_tn_seed_incarnation(gone, gone_inc);
+    if (gone) {
       femu_slice_t gone_key = tn_key(arena, kGonePrefix, seed->id, femu_slice_from_bytes(NULL, 0U));
       if (gone_key.ptr == NULL || femu_btree_remove(&staged, gone_key, NULL) != FEMU_STORE_OK) {
         femu_btree_destroy(&staged);
@@ -715,23 +752,23 @@ bool femu_auth_tenant_route(femu_services_t *svc,
   /* Only the owner manages tenants (`admin_request_guard`). */
   if (!admin_bypass) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
-  bool get = femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"GET", sizeof("GET") - 1U);
-  bool allowed = named ? (get || femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"PATCH", sizeof("PATCH") - 1U) || femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"DELETE", sizeof("DELETE") - 1U)) : (get || femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", sizeof("POST") - 1U));
-  if (!allowed) return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
-  /* Another project, and under strict a project with multi-tenancy off, is INVALID_PROJECT_ID (switch-off). */
-  if (default_project_id.len == 0U || !femu_slice_eq(project, default_project_id) || (strict && !auth_config_allows_tenants(svc, arena))) {
+  uint8_t operation = femu_tn_method(named, req->method.ptr, req->method.len);
+  if (operation == FEMU_TN_BAD_METHOD) return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
+  uint8_t project_mode = femu_tn_project(default_project_id.len, femu_slice_eq(project, default_project_id), strict);
+  if (project_mode == FEMU_TN_WRONG_PROJECT || (project_mode == FEMU_TN_CHECK_SWITCH && !auth_config_allows_tenants(svc, arena))) {
     return auth_config_reply_v2(arena, 400U, "INVALID_PROJECT_ID", AUTH_OUT);
   }
-  if (!named) {
-    return get ? tn_list(svc, req->query_raw, project, strict, arena, AUTH_OUT) : tn_create(svc, req, qp, project, strict, now, arena, AUTH_OUT);
-  }
+  if (operation == FEMU_TN_LIST) return tn_list(svc, req->query_raw, project, strict, arena, AUTH_OUT);
+  if (operation == FEMU_TN_CREATE) return tn_create(svc, req, qp, project, strict, now, arena, AUTH_OUT);
   uint64_t inc = 0ULL;
   const femu_json_val_t *doc = NULL;
   bool found = tn_load(&svc->auth_store, tenant, arena, &inc, &doc);
-  if (femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"PATCH", sizeof("PATCH") - 1U)) {
-    const femu_json_val_t *next;
-    if (auth_config_tenant_write(found ? doc : NULL, req, qp, false, strict, now, arena, &next, AUTH_OUT)) return true;
-    if (!found) return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
+  const femu_json_val_t *next = NULL;
+  bool answered = operation == FEMU_TN_PATCH && auth_config_tenant_write(found ? doc : NULL, req, qp, false, strict, now, arena, &next, AUTH_OUT);
+  uint8_t action = femu_tn_item_action(operation, found, answered);
+  if (action == FEMU_TN_ITEM_ANSWERED) return true;
+  if (action == FEMU_TN_ITEM_MISSING) return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
+  if (action == FEMU_TN_ITEM_WRITE) {
     femu_cow_btree_t staged;
     femu_btree_fork_view(&svc->auth_store, &staged);
     if (!tn_store_record(&staged, tenant, inc, next, arena)) {
@@ -741,14 +778,15 @@ bool femu_auth_tenant_route(femu_services_t *svc,
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     doc = next;
   }
-  if (!found) return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
-  if (femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"DELETE", sizeof("DELETE") - 1U)) {
+  if (action == FEMU_TN_ITEM_REMOVE) {
     if (!tn_delete(svc, tenant, inc, arena)) return auth_reply_oom(arena, AUTH_OUT);
-    return tn_reply_text(arena, femu_slice_from_cstr("{}"), AUTH_OUT);
+    *out_body = femu_slice_from_cstr("{}");
+    return femu_auth_management_ok(out_status, out_reason, out_content_type);
   }
   femu_slice_t text;
-  if (!tn_answer_text(svc, project, tenant, doc, get, arena, &text)) return auth_reply_oom(arena, AUTH_OUT);
-  return tn_reply_text(arena, text, AUTH_OUT);
+  if (!tn_answer_text(svc, project, tenant, doc, operation == FEMU_TN_READ, arena, &text)) return auth_reply_oom(arena, AUTH_OUT);
+  *out_body = text;
+  return femu_auth_management_ok(out_status, out_reason, out_content_type);
 }
 
 /* --- The Tenant a Request Is For --- */
@@ -765,56 +803,64 @@ typedef enum {
   TN_ROUTE_SAML           /* [admin/]v2/projects/{p}[/tenants/{t}]/inboundSamlConfigs[/{id}] */
 } tn_route_t;
 
+_Static_assert(TN_ROUTE_NONE == 0 && TN_ROUTE_TENANT_PATH == 1 && TN_ROUTE_EMULATOR_PATH == 2 && TN_ROUTE_END_USER == 3 &&
+               TN_ROUTE_PROJECT_ADMIN == 4 && TN_ROUTE_SECURE_TOKEN == 5 && TN_ROUTE_CLIENT_CONFIG == 6 &&
+               TN_ROUTE_TENANT_IDP == 7 && TN_ROUTE_SAML == 8, "tenant route values");
+
 /* The route class and, for a tenant path, the tenant and the route without its `tenants/{t}` segments. */
 static tn_route_t tn_classify(const femu_rest_path_t *rp, femu_slice_t *out_tenant, femu_rest_path_t *out_rp) {
   const femu_slice_t *s = rp->segments;
   size_t n = rp->segment_count;
   *out_rp = *rp;
   if (n == 0U) return TN_ROUTE_NONE;
-  if ((n == 3U && femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"securetoken.googleapis.com", sizeof("securetoken.googleapis.com") - 1U) && femu_auth_text_is(s[1].ptr, s[1].len, (const uint8_t *)"v1", sizeof("v1") - 1U) && femu_auth_text_is(s[2].ptr, s[2].len, (const uint8_t *)"token", sizeof("token") - 1U)) ||
-      (n == 2U && femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"v1", sizeof("v1") - 1U) && femu_auth_text_is(s[1].ptr, s[1].len, (const uint8_t *)"token", sizeof("token") - 1U))) {
-    return TN_ROUTE_SECURE_TOKEN;
-  }
-  if (n == 5U && femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"www.googleapis.com", sizeof("www.googleapis.com") - 1U) && femu_auth_text_is(s[1].ptr, s[1].len, (const uint8_t *)"identitytoolkit", sizeof("identitytoolkit") - 1U)) return TN_ROUTE_END_USER;
-  if (n == 7U && femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"emulator", sizeof("emulator") - 1U) && femu_auth_text_is(s[1].ptr, s[1].len, (const uint8_t *)"v1", sizeof("v1") - 1U) && femu_auth_text_is(s[2].ptr, s[2].len, (const uint8_t *)"projects", sizeof("projects") - 1U) && femu_auth_text_is(s[4].ptr, s[4].len, (const uint8_t *)"tenants", sizeof("tenants") - 1U)) {
-    *out_tenant = s[5];
-    out_rp->segments[4] = s[6];
-    out_rp->segment_count = 5U;
-    return TN_ROUTE_EMULATOR_PATH;
-  }
+  bool secure = n == 3U && femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"securetoken.googleapis.com", sizeof("securetoken.googleapis.com") - 1U);
+  size_t version = secure || n == 7U ? 1U : 0U;
+  tn_route_t route = (tn_route_t)femu_tn_service_route(
+      n, secure, femu_auth_text_is(s[version].ptr, s[version].len, (const uint8_t *)"v1", sizeof("v1") - 1U),
+      (n == 2U || secure) && femu_auth_text_is(s[n - 1U].ptr, s[n - 1U].len, (const uint8_t *)"token", sizeof("token") - 1U),
+      n == 5U && femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"www.googleapis.com", sizeof("www.googleapis.com") - 1U),
+      n == 5U && femu_auth_text_is(s[1].ptr, s[1].len, (const uint8_t *)"identitytoolkit", sizeof("identitytoolkit") - 1U),
+      n == 7U && femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"emulator", sizeof("emulator") - 1U),
+      n == 7U && femu_auth_text_is(s[2].ptr, s[2].len, (const uint8_t *)"projects", sizeof("projects") - 1U),
+      n == 7U && femu_auth_text_is(s[4].ptr, s[4].len, (const uint8_t *)"tenants", sizeof("tenants") - 1U));
+  if (route == TN_ROUTE_SECURE_TOKEN || route == TN_ROUTE_END_USER) return route;
+  size_t marker = route == TN_ROUTE_EMULATOR_PATH ? 4U : n;
   size_t a = femu_auth_text_is(s[0].ptr, s[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U) ? 1U : 0U;
   if (n < a + 2U) return TN_ROUTE_NONE;
-  if (femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"v1", sizeof("v1") - 1U) && femu_auth_text_is((s[a + 1U]).ptr, (s[a + 1U]).len, (const uint8_t *)"projects", sizeof("projects") - 1U) && n >= a + 5U && femu_auth_text_is((s[a + 3U]).ptr, (s[a + 3U]).len, (const uint8_t *)"tenants", sizeof("tenants") - 1U)) {
-    *out_tenant = s[a + 4U];
-    for (size_t i = a + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
-    out_rp->segment_count = n - 2U;
-    return TN_ROUTE_TENANT_PATH;
+  bool v1 = femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"v1", sizeof("v1") - 1U);
+  bool projects = femu_auth_text_is(s[a + 1U].ptr, s[a + 1U].len, (const uint8_t *)"projects", sizeof("projects") - 1U);
+  if (route == TN_ROUTE_NONE && v1 && projects && n >= a + 5U && femu_auth_text_is(s[a + 3U].ptr, s[a + 3U].len, (const uint8_t *)"tenants", sizeof("tenants") - 1U)) {
+    marker = a + 3U;
+    route = TN_ROUTE_TENANT_PATH;
   }
-  /* A tenant's provider configurations (OIDC, SAML and default IdPs, `admin/` prefixed or not): the path without its
-   * tenant, run in the tenant's store. */
-  size_t v = a < n && femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"admin", sizeof("admin") - 1U) ? a + 1U : a;
-  if (n >= v + 6U && femu_auth_text_is(s[v].ptr, s[v].len, (const uint8_t *)"v2", sizeof("v2") - 1U) && femu_auth_text_is((s[v + 1U]).ptr, (s[v + 1U]).len, (const uint8_t *)"projects", sizeof("projects") - 1U) && (n == v + 6U || n == v + 7U) && femu_auth_text_is((s[v + 3U]).ptr, (s[v + 3U]).len, (const uint8_t *)"tenants", sizeof("tenants") - 1U) &&
-      (femu_auth_text_is((s[v + 5U]).ptr, (s[v + 5U]).len, (const uint8_t *)"oauthIdpConfigs", sizeof("oauthIdpConfigs") - 1U) || femu_auth_text_is((s[v + 5U]).ptr, (s[v + 5U]).len, (const uint8_t *)"defaultSupportedIdpConfigs", sizeof("defaultSupportedIdpConfigs") - 1U) ||
-       femu_auth_text_is((s[v + 5U]).ptr, (s[v + 5U]).len, (const uint8_t *)"inboundSamlConfigs", sizeof("inboundSamlConfigs") - 1U)) && rp->custom_method.len == 0U) {
-    *out_tenant = s[v + 4U];
-    for (size_t i = v + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
-    out_rp->segment_count = n - 2U;
-    return femu_auth_text_is((s[v + 5U]).ptr, (s[v + 5U]).len, (const uint8_t *)"inboundSamlConfigs", sizeof("inboundSamlConfigs") - 1U) ? TN_ROUTE_SAML : TN_ROUTE_TENANT_IDP;
+  if (route == TN_ROUTE_NONE) {
+    size_t v = femu_tn_route_base(n, a == 1U, femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"admin", sizeof("admin") - 1U));
+    if (n >= v + 4U && n <= v + 7U) {
+      bool scoped = n >= v + 6U && femu_auth_text_is(s[v + 3U].ptr, s[v + 3U].len, (const uint8_t *)"tenants", sizeof("tenants") - 1U);
+      size_t k = v + (scoped ? 5U : 3U);
+      uint32_t collection = femu_idp_collection(
+          femu_auth_text_is(s[k].ptr, s[k].len, (const uint8_t *)"oauthIdpConfigs", sizeof("oauthIdpConfigs") - 1U),
+          femu_auth_text_is(s[k].ptr, s[k].len, (const uint8_t *)"defaultSupportedIdpConfigs", sizeof("defaultSupportedIdpConfigs") - 1U),
+          femu_auth_text_is(s[k].ptr, s[k].len, (const uint8_t *)"inboundSamlConfigs", sizeof("inboundSamlConfigs") - 1U));
+      route = (tn_route_t)femu_tn_provider_route(n, v, femu_auth_text_is(s[v].ptr, s[v].len, (const uint8_t *)"v2", sizeof("v2") - 1U),
+          femu_auth_text_is(s[v + 1U].ptr, s[v + 1U].len, (const uint8_t *)"projects", sizeof("projects") - 1U), scoped, collection, rp->custom_method.len);
+      if (route != TN_ROUTE_NONE && scoped) marker = v + 3U;
+    }
   }
-  if ((n == v + 4U || n == v + 5U) && femu_auth_text_is(s[v].ptr, s[v].len, (const uint8_t *)"v2", sizeof("v2") - 1U) && femu_auth_text_is((s[v + 1U]).ptr, (s[v + 1U]).len, (const uint8_t *)"projects", sizeof("projects") - 1U) &&
-      femu_auth_text_is((s[v + 3U]).ptr, (s[v + 3U]).len, (const uint8_t *)"inboundSamlConfigs", sizeof("inboundSamlConfigs") - 1U) && rp->custom_method.len == 0U) {
-    return TN_ROUTE_SAML;
+  if (route == TN_ROUTE_NONE) {
+    return (tn_route_t)femu_tn_user_route(n, a, v1, femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"v2", sizeof("v2") - 1U),
+        femu_auth_text_is(s[a + 1U].ptr, s[a + 1U].len, (const uint8_t *)"accounts", sizeof("accounts") - 1U), projects,
+        n == a + 4U && femu_auth_text_is(s[a + 3U].ptr, s[a + 3U].len, (const uint8_t *)"accounts", sizeof("accounts") - 1U),
+        femu_auth_text_is(s[a + 1U].ptr, s[a + 1U].len, (const uint8_t *)"passwordPolicy", sizeof("passwordPolicy") - 1U) ||
+        femu_auth_text_is(s[a + 1U].ptr, s[a + 1U].len, (const uint8_t *)"recaptchaConfig", sizeof("recaptchaConfig") - 1U), rp->custom_method.len);
   }
-  if (femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"v1", sizeof("v1") - 1U) && femu_auth_text_is((s[a + 1U]).ptr, (s[a + 1U]).len, (const uint8_t *)"accounts", sizeof("accounts") - 1U) && n == a + 2U) return TN_ROUTE_END_USER;
-  if (a == 1U && n == 4U && femu_auth_text_is(s[1].ptr, s[1].len, (const uint8_t *)"v2", sizeof("v2") - 1U) && femu_auth_text_is(s[2].ptr, s[2].len, (const uint8_t *)"accounts", sizeof("accounts") - 1U)) return TN_ROUTE_END_USER;
-  if (femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"v1", sizeof("v1") - 1U) && femu_auth_text_is((s[a + 1U]).ptr, (s[a + 1U]).len, (const uint8_t *)"projects", sizeof("projects") - 1U) &&
-      ((n == a + 4U && femu_auth_text_is((s[a + 3U]).ptr, (s[a + 3U]).len, (const uint8_t *)"accounts", sizeof("accounts") - 1U)) || (n == a + 3U && rp->custom_method.len > 0U))) {
-    return TN_ROUTE_PROJECT_ADMIN;
+  if (marker < n) {
+    size_t tenant;
+    out_rp->segment_count = femu_tn_normalize(n, marker, &tenant);
+    *out_tenant = s[tenant];
+    for (size_t i = marker; i < out_rp->segment_count; i++) out_rp->segments[i] = s[i + 2U];
   }
-  if (n == a + 2U && femu_auth_text_is(s[a].ptr, s[a].len, (const uint8_t *)"v2", sizeof("v2") - 1U) && (femu_auth_text_is((s[a + 1U]).ptr, (s[a + 1U]).len, (const uint8_t *)"passwordPolicy", sizeof("passwordPolicy") - 1U) || femu_auth_text_is((s[a + 1U]).ptr, (s[a + 1U]).len, (const uint8_t *)"recaptchaConfig", sizeof("recaptchaConfig") - 1U))) {
-    return TN_ROUTE_CLIENT_CONFIG;
-  }
-  return TN_ROUTE_NONE;
+  return route;
 }
 
 /* The `firebase.tenant` of an ID token this session wrote (`{NULL, 0}` for none, or a token it did not write). */
@@ -824,14 +870,17 @@ static femu_slice_t tn_token_tenant(const femu_services_t *svc, const femu_json_
   if (tok.len == 0U || !auth_decode_session_jwt(svc, tok, arena, &claims)) return femu_slice_from_bytes(NULL, 0U);
   const femu_json_val_t *fb = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
   const femu_json_val_t *t = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? femu_json_object_get(fb, femu_slice_from_cstr("tenant")) : NULL;
-  return t != NULL && t->kind == FEMU_JSON_STRING && t->u.str_val.len > 0U ? t->u.str_val : femu_slice_from_bytes(NULL, 0U);
+  bool text = t != NULL && t->kind == FEMU_JSON_STRING;
+  uint32_t claim = femu_auth_scope_claim(t == NULL || t->kind == FEMU_JSON_NULL, text, text ? t->u.str_val.len : 0U, true);
+  return claim == FEMU_AUTH_CLAIM_TENANT ? t->u.str_val : femu_slice_from_bytes(NULL, 0U);
 }
 
 /* The refresh token a Secure Token request names (JSON or form body). */
 static femu_slice_t tn_refresh_token(const femu_http1_req_t *req, femu_arena_t *arena) {
   femu_json_val_t jb;
   femu_slice_t rtok = femu_slice_from_cstr("");
-  if (femu_json_parse(req->body, arena, &jb) == FEMU_JSON_OK && jb.kind == FEMU_JSON_OBJECT) {
+  bool parsed = femu_json_parse(req->body, arena, &jb) == FEMU_JSON_OK;
+  if (femu_auth_record_readable(parsed, parsed && jb.kind == FEMU_JSON_OBJECT)) {
     rtok = auth_json_str_member(&jb, "refresh_token");
     if (rtok.ptr == NULL) rtok = auth_json_str_member(&jb, "refreshToken");
   } else {
@@ -844,49 +893,49 @@ static femu_slice_t tn_refresh_token(const femu_http1_req_t *req, femu_arena_t *
 
 /* `t.<base64url tenant>.<incarnation>.<inner>`: the tenant, the incarnation and the inner token. */
 static bool tn_split_refresh(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out_tenant, uint64_t *out_inc, femu_slice_t *out_inner) {
-  size_t dot = 0U, end = 0U, inner = 0U;
+  size_t dot = 0U, end = 0U, inner = 0U, encoded, remaining;
   uint64_t inc = 0U;
   if (!femu_auth_tenant_refresh_split(token.ptr, token.len, &dot, &inc, &end, &inner) ||
-      femu_base64url_decode(femu_slice_from_bytes(token.ptr + 2U, dot - 2U), arena, out_tenant) != FEMU_CRYPTO_OK ||
+      !femu_tn_refresh_lengths(token.len, dot, end, inner, &encoded, &remaining) ||
+      femu_base64url_decode(femu_slice_from_bytes(token.ptr + 2U, encoded), arena, out_tenant) != FEMU_CRYPTO_OK ||
       !femu_auth_tenant_id_ok(out_tenant->ptr, out_tenant->len)) {
     return false;
   }
   *out_inc = inc;
-  *out_inner = femu_slice_from_bytes(token.ptr + inner, token.len - inner);
+  *out_inner = femu_slice_from_bytes(token.ptr + inner, remaining);
   return true;
 }
 
 bool auth_tenant_strip_refresh_prefix(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out) {
   femu_slice_t tenant, inner;
-  uint64_t inc;
+  uint64_t inc = 0U;
   bool prefixed = tn_split_refresh(token, arena, &tenant, &inc, &inner);
-  if (!g_tenant.active) {
-    *out = token;
-    return !prefixed && !(token.len >= 2U && token.ptr[0] == (uint8_t)'t' && token.ptr[1] == (uint8_t)'.');
-  }
-  if (!prefixed || inc != g_tenant.incarnation || !femu_slice_eq(tenant, auth_tenant_current())) return false;
-  *out = inner;
-  return true;
+  bool marker = !g_tenant.active && !prefixed && femu_tn_refresh_marker(token.ptr, token.len);
+  bool same = g_tenant.active && prefixed && inc == g_tenant.incarnation && femu_slice_eq(tenant, auth_tenant_current());
+  uint8_t part = femu_tn_refresh_part(g_tenant.active, prefixed, marker, inc, g_tenant.incarnation, same);
+  if (!g_tenant.active) *out = token;
+  if (part == FEMU_TN_REFRESH_INNER) *out = inner;
+  return part != FEMU_TN_REFRESH_INVALID;
 }
 
 /* `tenant_policy_denial_with_metadata`: a tenant's own switches before an end user's route runs. */
 static const char *tn_policy_denial(const femu_json_val_t *doc, tn_route_t route, const femu_rest_path_t *rp,
                                     const femu_json_val_t *body, bool strict, bool *out_secure_token) {
-  *out_secure_token = route == TN_ROUTE_SECURE_TOKEN;
   femu_slice_t m = rp->custom_method;
-  bool v2_mfa_finalize = rp->segment_count >= 1U && femu_auth_text_is((rp->segments[rp->segment_count - 1U]).ptr, (rp->segments[rp->segment_count - 1U]).len, (const uint8_t *)"mfaSignIn", sizeof("mfaSignIn") - 1U) && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"finalize", sizeof("finalize") - 1U);
-  bool v1 = route == TN_ROUTE_END_USER && !(rp->segment_count >= 1U && (femu_auth_text_is((rp->segments[rp->segment_count - 1U]).ptr, (rp->segments[rp->segment_count - 1U]).len, (const uint8_t *)"mfaSignIn", sizeof("mfaSignIn") - 1U) ||
-                                                                         femu_auth_text_is((rp->segments[rp->segment_count - 1U]).ptr, (rp->segments[rp->segment_count - 1U]).len, (const uint8_t *)"mfaEnrollment", sizeof("mfaEnrollment") - 1U)));
+  femu_slice_t leaf = rp->segment_count > 0U ? rp->segments[rp->segment_count - 1U] : femu_slice_from_cstr("");
+  uint8_t api = femu_tn_policy_api(route == TN_ROUTE_END_USER, route == TN_ROUTE_SECURE_TOKEN,
+                                   femu_auth_text_is(leaf.ptr, leaf.len, (const uint8_t *)"mfaSignIn", sizeof("mfaSignIn") - 1U),
+                                   femu_auth_text_is(leaf.ptr, leaf.len, (const uint8_t *)"mfaEnrollment", sizeof("mfaEnrollment") - 1U), femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"finalize", sizeof("finalize") - 1U));
+  bool v1 = api == FEMU_TN_ACCOUNT_API;
   bool sign_up = v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"signUp", sizeof("signUp") - 1U);
   bool password_sign_in = v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"signInWithPassword", sizeof("signInWithPassword") - 1U);
   bool email_link = v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"signInWithEmailLink", sizeof("signInWithEmailLink") - 1U);
   bool send_oob = v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"sendOobCode", sizeof("sendOobCode") - 1U);
   bool reset = v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"resetPassword", sizeof("resetPassword") - 1U);
   bool lookup = v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"lookup", sizeof("lookup") - 1U);
-  bool authenticates = route == TN_ROUTE_SECURE_TOKEN || sign_up || password_sign_in || email_link || send_oob || reset || lookup ||
-                       v2_mfa_finalize ||
-                       (v1 && (femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"signInWithCustomToken", sizeof("signInWithCustomToken") - 1U) || femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"signInWithPhoneNumber", sizeof("signInWithPhoneNumber") - 1U) ||
-                               femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"signInWithIdp", sizeof("signInWithIdp") - 1U)));
+  static const char kProviderMethods[] = "signInWithCustomToken\0" "signInWithPhoneNumber\0" "signInWithIdp\0";
+  bool authenticates = femu_tn_authenticates(api, sign_up, password_sign_in, email_link, send_oob, reset, lookup,
+                                             v1 && FEMU_AUTH_NAMED(m, kProviderMethods));
   const femu_json_val_t *jdisable = femu_json_object_get(doc, femu_slice_from_cstr("disableAuth"));
   const femu_json_val_t *jpassword = femu_json_object_get(doc, femu_slice_from_cstr("allowPasswordSignup"));
   const femu_json_val_t *jlink = femu_json_object_get(doc, femu_slice_from_cstr("enableEmailLinkSignin"));
@@ -895,30 +944,24 @@ static const char *tn_policy_denial(const femu_json_val_t *doc, tn_route_t route
   bool password_on = jpassword != NULL && jpassword->kind == FEMU_JSON_BOOL && jpassword->u.bool_val;
   bool link_on = jlink != NULL && jlink->kind == FEMU_JSON_BOOL && jlink->u.bool_val;
   bool anonymous_on = janon != NULL && janon->kind == FEMU_JSON_BOOL && janon->u.bool_val;
-  if (disabled && authenticates) {
-    if (!strict) return "PROJECT_DISABLED";
-    if (lookup && auth_json_has_non_null(femu_json_object_get(body, femu_slice_from_cstr("idToken")))) return "TOKEN_EXPIRED";
-    return "TENANT_DISABLED";
-  }
-  *out_secure_token = false;
-  if (password_sign_in && !password_on) return strict ? "PASSWORD_LOGIN_DISABLED" : "OPERATION_NOT_ALLOWED";
-  if (email_link && !link_on) return "OPERATION_NOT_ALLOWED";
-  femu_slice_t request_type = auth_json_str_member(body, "requestType");
+  bool signed_lookup = disabled && strict && lookup && auth_json_has_non_null(femu_json_object_get(body, femu_slice_from_cstr("idToken")));
+  uint8_t denial = femu_tn_disabled(disabled, authenticates, strict, lookup, signed_lookup, route == TN_ROUTE_SECURE_TOKEN, out_secure_token);
+  if (denial != FEMU_TN_NO_DENIAL) return femu_tn_denial(denial);
+  denial = femu_tn_signin(password_sign_in, password_on, email_link, link_on, strict);
+  if (denial != FEMU_TN_NO_DENIAL) return femu_tn_denial(denial);
   if (send_oob || reset) {
-    bool password_operation = reset || (!strict && femu_auth_text_is(request_type.ptr, request_type.len, (const uint8_t *)"PASSWORD_RESET", sizeof("PASSWORD_RESET") - 1U));
-    if (password_operation && !password_on) return "OPERATION_NOT_ALLOWED";
-    if (femu_auth_text_is(request_type.ptr, request_type.len, (const uint8_t *)"EMAIL_SIGNIN", sizeof("EMAIL_SIGNIN") - 1U) && !link_on) return "OPERATION_NOT_ALLOWED";
-  }
-  if (sign_up) {
+    femu_slice_t request = auth_json_str_member(body, "requestType");
+    denial = femu_tn_recovery(reset, strict, femu_auth_text_is(request.ptr, request.len, (const uint8_t *)"PASSWORD_RESET", sizeof("PASSWORD_RESET") - 1U),
+                              femu_auth_text_is(request.ptr, request.len, (const uint8_t *)"EMAIL_SIGNIN", sizeof("EMAIL_SIGNIN") - 1U), password_on, link_on);
+  } else if (sign_up) {
     bool links = auth_json_has_non_null(femu_json_object_get(body, femu_slice_from_cstr("idToken")));
     bool has_password = auth_json_str_member(body, "password").ptr != NULL;
     bool has_email = auth_json_str_member(body, "email").ptr != NULL;
-    if (has_password && !links && !password_on) return "OPERATION_NOT_ALLOWED";
-    if (!has_email && !has_password && !links && !anonymous_on) return strict ? "ADMIN_ONLY_OPERATION" : "OPERATION_NOT_ALLOWED";
+    denial = femu_tn_signup(links, has_password, has_email, password_on, anonymous_on, strict);
+  } else if (strict && v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"sendVerificationCode", sizeof("sendVerificationCode") - 1U)) {
+    denial = FEMU_TN_UNSUPPORTED;
   }
-  /* Phone codes are not sent for a tenant under strict (identity_toolkit.rs 4946). */
-  if (strict && v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"sendVerificationCode", sizeof("sendVerificationCode") - 1U)) return "UNSUPPORTED_TENANT_OPERATION";
-  return NULL;
+  return femu_tn_denial(denial);
 }
 
 /* The refusal of a tenant that does not exist: TENANT_DELETED when it was deleted in this run, else
@@ -926,8 +969,9 @@ static const char *tn_policy_denial(const femu_json_val_t *doc, tn_route_t route
 static bool tn_reply_missing(const femu_services_t *svc, femu_slice_t id, tn_route_t route, bool strict, femu_arena_t *arena,
                              uint16_t *out_status, const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
   uint64_t inc;
-  const char *message = tn_gone(&svc->auth_store, id, arena, &inc) ? "TENANT_DELETED" : "INVALID_TENANT_ID";
-  if (route == TN_ROUTE_CLIENT_CONFIG) return auth_config_reply_v2(arena, 400U, message, AUTH_OUT);
+  bool v2;
+  const char *message = femu_tn_missing_reason(tn_gone(&svc->auth_store, id, arena, &inc), route == TN_ROUTE_CLIENT_CONFIG, &v2);
+  if (v2) return auth_config_reply_v2(arena, 400U, message, AUTH_OUT);
   (void)strict;
   return auth_reply_invalid(arena, message, AUTH_OUT);
 }
@@ -942,9 +986,13 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
   femu_btree_init(&tree);
   bool ok = true;
   for (size_t i = 0U; ok && i < s.count; i++) {
-    ok = femu_btree_upsert(&tree, femu_slice_from_bytes(s.keys[i].ptr + lo.len, s.keys[i].len - lo.len), s.vals[i], NULL) == FEMU_STORE_OK;
+    size_t len;
+    ok = femu_tn_key_suffix(s.keys[i].len, lo.len, true, &len) &&
+         femu_btree_upsert(&tree, femu_slice_from_bytes(s.keys[i].ptr + lo.len, len), s.vals[i], NULL) == FEMU_STORE_OK;
   }
   ok = ok && auth_config_install_tenant(svc, &tree, doc, arena);
+  _Static_assert(FEMU_AUTH_TENANT_ID_MAX == 128U, "tenant identity buffer capacity");
+  ok = ok && femu_tn_install_identity(id.ptr, id.len, inc, g_tenant.id, &g_tenant.id_len, &g_tenant.incarnation);
   if (!ok) {
     femu_btree_destroy(&tree);
     return false;
@@ -955,9 +1003,6 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
   scope->active = true;
   scope->id = id;
   scope->incarnation = inc;
-  memcpy(g_tenant.id, id.ptr, id.len);
-  g_tenant.id_len = id.len;
-  g_tenant.incarnation = inc;
   g_tenant.saml_tenant_from_query = false;
   g_tenant.active = true;
   return true;
@@ -969,8 +1014,11 @@ static bool tn_official_admin_method(const femu_http1_req_t *req, const femu_res
   static const char kMethods[] =
       "lookup\0" "update\0" "delete\0" "batchCreate\0" "batchDelete\0" "query\0" "sendOobCode\0" "createSessionCookie\0";
   femu_slice_t m = rp->custom_method;
-  if (m.len == 0U) return femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", sizeof("POST") - 1U) && femu_auth_text_is((rp->segments[rp->segment_count - 1U]).ptr, (rp->segments[rp->segment_count - 1U]).len, (const uint8_t *)"accounts", sizeof("accounts") - 1U);
-  return FEMU_AUTH_NAMED(m, kMethods);
+  bool post = m.len == 0U && femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", sizeof("POST") - 1U);
+  bool accounts = post && rp->segment_count > 0U &&
+                  femu_auth_text_is(rp->segments[rp->segment_count - 1U].ptr, rp->segments[rp->segment_count - 1U].len,
+                                    (const uint8_t *)"accounts", sizeof("accounts") - 1U);
+  return femu_tn_official_admin(m.len, m.len > 0U && FEMU_AUTH_NAMED(m, kMethods), post, accounts);
 }
 
 bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_arena_t *arena) {
@@ -982,7 +1030,7 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
   bool ok = true;
   /* Every write (an upsert in place, a remove or an adopted fork) moves the version; a root alone could be a freed
    * node's address reused. */
-  if (tree.commit_version != scope->installed_version) {
+  if (femu_auth_project_publish(tree.commit_version, scope->installed_version, true)) {
     /* The tenant's keys are replaced by what the request left, its configuration keys excepted. */
     femu_slice_t lo, hi;
     tn_scan_t old_keys, new_keys;
@@ -1015,7 +1063,6 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
 
 /* Read the raw query because the general parser accepts an empty or malformed value and keeps only its first 32 pairs. */
 static bool tn_saml_query_tenant(femu_slice_t query, femu_arena_t *arena, femu_slice_t *out) {
-  const size_t max_encoded_name = 3U * (sizeof("tenantId") - 1U);
   *out = femu_slice_from_bytes(NULL, 0U);
   bool has_key = false;
   for (size_t at = 0U; at < query.len;) {
@@ -1025,17 +1072,18 @@ static bool tn_saml_query_tenant(femu_slice_t query, femu_arena_t *arena, femu_s
     bool has_value = value_start > key_end;
     femu_slice_t value = femu_slice_from_bytes(query.ptr + value_start, value_end - value_start);
     at = next;
-    if (name.len <= max_encoded_name && memchr(name.ptr, '%', name.len) != NULL) {
+    if (femu_tn_escaped_selector(name.ptr, name.len)) {
       (void)femu_svc_percent_decode_ex(name, true, arena, &name);
     }
     bool is_key = femu_auth_text_is(name.ptr, name.len, (const uint8_t *)"key", sizeof("key") - 1U) || femu_auth_text_is(name.ptr, name.len, (const uint8_t *)"apiKey", sizeof("apiKey") - 1U);
     bool is_tenant = femu_auth_text_is(name.ptr, name.len, (const uint8_t *)"tenantId", sizeof("tenantId") - 1U);
-    if (!is_key && !is_tenant) continue;
-    if (!has_value || value.len == 0U || !femu_rtdb_escapes_well_formed(value.ptr, value.len)) return false;
-    if (is_key) {
-      if (has_key) return false;
+    bool valid = (is_key || is_tenant) && has_value && value.len > 0U && femu_rtdb_escapes_well_formed(value.ptr, value.len);
+    uint32_t action = femu_tn_selector_step(is_key, is_tenant, has_value, value.len, valid, has_key, out->ptr != NULL);
+    if (action == FEMU_TN_PAIR_IGNORE) continue;
+    if (action == FEMU_TN_PAIR_REJECT) return false;
+    if (action == FEMU_TN_PAIR_KEY) {
       has_key = true;
-    } else if (out->ptr != NULL || !femu_rtdb_percent_decode(value.ptr, value.len, true, arena, out)) {
+    } else if (!femu_rtdb_percent_decode(value.ptr, value.len, true, arena, out)) {
       return false;
     }
   }
@@ -1048,15 +1096,9 @@ static bool tn_saml_selector_error(femu_arena_t *arena, bool matched, const char
   return auth_reply_identity_error(arena, 400U, "Bad Request", message, AUTH_OUT);
 }
 
-static size_t tn_saml_route_base(const femu_rest_path_t *rp) {
-  size_t v = femu_auth_text_is(rp->segments[0].ptr, rp->segments[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U) ? 1U : 0U;
-  return femu_auth_text_is(rp->segments[v].ptr, rp->segments[v].len, (const uint8_t *)"admin", sizeof("admin") - 1U) ? v + 1U : v;
-}
-
 static bool tn_saml_method_matches(const femu_rest_path_t *normalized, femu_slice_t method) {
-  bool has_id = normalized->segment_count == tn_saml_route_base(normalized) + 5U;
-  return femu_auth_text_is(method.ptr, method.len, (const uint8_t *)"GET", sizeof("GET") - 1U) ||
-         (has_id ? femu_auth_text_is(method.ptr, method.len, (const uint8_t *)"PATCH", sizeof("PATCH") - 1U) || femu_auth_text_is(method.ptr, method.len, (const uint8_t *)"DELETE", sizeof("DELETE") - 1U) : femu_auth_text_is(method.ptr, method.len, (const uint8_t *)"POST", sizeof("POST") - 1U));
+  return femu_tn_saml_verb(normalized->segment_count, tn_saml_route_base(normalized),
+                           method.len > 0U ? method.ptr : (const uint8_t *)"", method.len);
 }
 
 bool auth_tenant_saml_method_unmatched(const femu_rest_path_t *rp, femu_slice_t method) {
@@ -1071,8 +1113,10 @@ bool auth_tenant_saml_selector_refusal(const femu_http1_req_t *req, const femu_r
   femu_rest_path_t normalized;
   femu_slice_t unused_tenant;
   if (tn_classify(rp, &unused_tenant, &normalized) != TN_ROUTE_SAML) return false;
-  if (tn_saml_query_tenant(req->query_raw, arena, &unused_tenant)) return false;
-  if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+  bool parsed = tn_saml_query_tenant(req->query_raw, arena, &unused_tenant);
+  uint32_t result = femu_tn_selector_result(parsed, arena->allocation_failed, false);
+  if (result == FEMU_TN_QUERY_CONTINUE) return false;
+  if (result == FEMU_TN_QUERY_OOM) return auth_reply_oom(arena, AUTH_OUT);
   return tn_saml_selector_error(arena, tn_saml_method_matches(&normalized, req->method), "INVALID_ARGUMENT", AUTH_OUT);
 }
 
@@ -1082,10 +1126,11 @@ static bool tn_saml_signed_token_conflicts(const femu_services_t *svc, const fem
   if (requested.ptr == NULL || !svc->profile.id_token_signing_session_rsa) return false;
   femu_slice_t token = auth_json_str_member(body, "idToken");
   femu_json_val_t claims;
-  if (token.len == 0U || !auth_decode_session_jwt(svc, token, arena, &claims) ||
-      auth_json_str_member(&claims, "aud").ptr == NULL) return false;
-  const femu_json_val_t *firebase = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
-  return !femu_slice_eq(auth_json_str_member(firebase, "tenant"), requested);
+  bool decoded = token.len > 0U && auth_decode_session_jwt(svc, token, arena, &claims);
+  bool audience = decoded && auth_json_str_member(&claims, "aud").ptr != NULL;
+  const femu_json_val_t *firebase = audience ? femu_json_object_get(&claims, femu_slice_from_cstr("firebase")) : NULL;
+  bool matches = audience && femu_slice_eq(auth_json_str_member(firebase, "tenant"), requested);
+  return femu_tn_signed_conflict(decoded, audience, matches);
 }
 
 static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, const femu_rest_path_t *rp,
@@ -1095,20 +1140,21 @@ static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, con
   size_t v = tn_saml_route_base(rp);
   bool matched = tn_saml_method_matches(&scope->rp, req->method);
   femu_slice_t requested;
-  if (!tn_saml_query_tenant(req->query_raw, arena, &requested)) {
-    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
-    return tn_saml_selector_error(arena, matched, "INVALID_ARGUMENT", AUTH_OUT);
-  }
-  femu_slice_t target = path_tenant.ptr != NULL ? path_tenant : requested;
-  if (path_tenant.ptr != NULL && requested.ptr != NULL && !femu_slice_eq(path_tenant, requested)) {
-    return tn_saml_selector_error(arena, matched, "TENANT_ID_MISMATCH", AUTH_OUT);
-  }
+  bool parsed = tn_saml_query_tenant(req->query_raw, arena, &requested);
+  uint8_t selector = femu_tn_saml_selector(path_tenant.ptr != NULL, requested.ptr != NULL,
+                                            path_tenant.ptr != NULL && requested.ptr != NULL && femu_slice_eq(path_tenant, requested));
+  uint32_t result = femu_tn_selector_result(parsed, arena->allocation_failed, selector == FEMU_TN_SAML_MISMATCH);
+  if (result == FEMU_TN_QUERY_OOM) return auth_reply_oom(arena, AUTH_OUT);
+  if (result == FEMU_TN_QUERY_INVALID) return tn_saml_selector_error(arena, matched, "INVALID_ARGUMENT", AUTH_OUT);
+  if (result == FEMU_TN_QUERY_MISMATCH) return tn_saml_selector_error(arena, matched, "TENANT_ID_MISMATCH", AUTH_OUT);
+  femu_slice_t target = selector == FEMU_TN_SAML_PATH ? path_tenant : requested;
   if (req->body.len > 0U) {
     femu_json_val_t body;
     if (femu_json_parse(req->body, arena, &body) == FEMU_JSON_OK) {
       const femu_json_val_t *tenant = femu_json_object_get(&body, femu_slice_from_cstr("tenantId"));
-      if ((tenant != NULL && tenant->kind == FEMU_JSON_STRING &&
-           (target.ptr == NULL || !femu_slice_eq(tenant->u.str_val, target))) ||
+      bool text = tenant != NULL && tenant->kind == FEMU_JSON_STRING;
+      bool matches = text && target.ptr != NULL && femu_slice_eq(tenant->u.str_val, target);
+      if (femu_tn_saml_body_conflict(text, target.ptr != NULL, matches) ||
           tn_saml_signed_token_conflicts(svc, &body, requested, arena)) {
         return tn_saml_selector_error(arena, matched, "TENANT_ID_MISMATCH", AUTH_OUT);
       }
@@ -1116,22 +1162,20 @@ static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, con
     if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
   }
   bool project_matches = femu_slice_eq(rp->segments[v + 2U], current_project);
-  uint64_t inc;
-  const femu_json_val_t *doc;
-  if (target.ptr != NULL && (!project_matches || !auth_config_allows_tenants(svc, arena) ||
-                             !tn_load(&svc->auth_store, target, arena, &inc, matched ? &doc : NULL))) {
-    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
-    if (matched) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
-    return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
-  }
-  if (!matched) {
-    if (!project_matches) return auth_config_reply_invalid_project(arena, current_project, false, AUTH_OUT);
-    return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
-  }
-  if (target.ptr != NULL) {
+  uint64_t inc = 0U;
+  const femu_json_val_t *doc = NULL;
+  bool loaded = target.ptr != NULL && project_matches && auth_config_allows_tenants(svc, arena) &&
+                tn_load(&svc->auth_store, target, arena, &inc, matched ? &doc : NULL);
+  uint8_t resolution = femu_tn_saml_resolution(target.ptr != NULL, project_matches, loaded, arena->allocation_failed, matched);
+  if (resolution == FEMU_TN_SAML_OOM) return auth_reply_oom(arena, AUTH_OUT);
+  if (resolution == FEMU_TN_SAML_CONFIG_MISSING) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
+  if (resolution == FEMU_TN_SAML_TENANT_MISSING) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
+  if (resolution == FEMU_TN_SAML_BAD_PROJECT) return auth_config_reply_invalid_project(arena, current_project, false, AUTH_OUT);
+  if (resolution == FEMU_TN_SAML_BAD_METHOD) return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
+  if (resolution == FEMU_TN_SAML_INSTALL) {
     if (!tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
     /* A query selector picks the store, but resource names follow the requested path. */
-    g_tenant.saml_tenant_from_query = path_tenant.ptr == NULL;
+    g_tenant.saml_tenant_from_query = selector == FEMU_TN_SAML_QUERY;
   }
   return false;
 }
@@ -1156,27 +1200,21 @@ bool auth_tenant_enter(femu_services_t *svc,
   femu_slice_t path_tenant = femu_slice_from_bytes(NULL, 0U);
   tn_route_t route = tn_classify(rp, &path_tenant, &scope->rp);
   if (route == TN_ROUTE_NONE) return false;
-  if (svc->profile.kind == FEMU_PROFILE_EMULATOR && (route == TN_ROUTE_SAML || route == TN_ROUTE_TENANT_IDP)) {
-    if (path_tenant.ptr == NULL) return false;
-    size_t base = femu_auth_text_is(rp->segments[0].ptr, rp->segments[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U) ? 1U : 0U;
-    if (femu_auth_text_is(rp->segments[base].ptr, rp->segments[base].len, (const uint8_t *)"admin", sizeof("admin") - 1U)) return auth_reply_not_found(AUTH_OUT);
-    if (!admin_bypass) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
-    route = TN_ROUTE_TENANT_IDP;
-  }
-  if (route == TN_ROUTE_SAML) {
-    if (!strict || !admin_bypass) return false;
-    return tn_saml_enter(svc, req, rp, default_project_id, path_tenant, arena, scope, AUTH_OUT);
-  }
-  if (route == TN_ROUTE_TENANT_IDP) {
-    /* A denied caller gets the unscoped route's response, which says nothing about the tenant. */
-    if ((!strict && svc->profile.kind != FEMU_PROFILE_EMULATOR) || !admin_bypass) return false;
+  if (route == TN_ROUTE_SAML || route == TN_ROUTE_TENANT_IDP) {
+    bool emulator = svc->profile.kind == FEMU_PROFILE_EMULATOR;
+    size_t base = emulator && femu_auth_text_is(rp->segments[0].ptr, rp->segments[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U) ? 1U : 0U;
+    bool admin = emulator && femu_auth_text_is(rp->segments[base].ptr, rp->segments[base].len, (const uint8_t *)"admin", sizeof("admin") - 1U);
+    uint8_t admission = femu_tn_provider_admission(emulator, strict, route == TN_ROUTE_SAML, path_tenant.ptr != NULL, admin, admin_bypass);
+    if (admission == FEMU_TN_DEFER) return false;
+    if (admission == FEMU_TN_HIDE_ADMIN) return auth_reply_not_found(AUTH_OUT);
+    if (admission == FEMU_TN_REQUIRE_OWNER) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
+    if (admission == FEMU_TN_SAML_ROUTE) return tn_saml_enter(svc, req, rp, default_project_id, path_tenant, arena, scope, AUTH_OUT);
     uint64_t inc;
     const femu_json_val_t *doc;
     if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, &doc)) {
       if (!strict) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
       return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
     }
-    (void)tn_classify(rp, &path_tenant, &scope->rp);
     if (!tn_install(svc, path_tenant, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
     return false;
   }
@@ -1187,15 +1225,16 @@ bool auth_tenant_enter(femu_services_t *svc,
   body.kind = FEMU_JSON_OBJECT;
   if (route == TN_ROUTE_SECURE_TOKEN) {
     femu_slice_t tenant, inner;
-    uint64_t inc, current;
+    uint64_t inc, current = 0U, gone = 0U;
     if (!tn_split_refresh(tn_refresh_token(req, arena), arena, &tenant, &inc, &inner)) return false;
-    if (tn_load(&svc->auth_store, tenant, arena, &current, NULL) && current == inc) {
+    bool live = tn_load(&svc->auth_store, tenant, arena, &current, NULL);
+    bool deleted = (!live || current != inc) && tn_gone(&svc->auth_store, tenant, arena, &gone);
+    uint8_t state = femu_tn_refresh_scope(inc, live, current, deleted, gone, strict);
+    if (state == FEMU_TN_REFRESH_UNKNOWN) return false;
+    if (state == FEMU_TN_REFRESH_DELETED) return auth_reply_invalid(arena, "TENANT_DELETED", AUTH_OUT);
+    if (state == FEMU_TN_REFRESH_LIVE) {
       target = tenant;
     } else {
-      uint64_t gone;
-      /* A token of a deleted tenant (`strict_refreshed_tenant`); any other prefix is no token of this emulator's. */
-      if (!tn_gone(&svc->auth_store, tenant, arena, &gone) || gone != inc) return false;
-      if (!strict) return auth_reply_invalid(arena, "TENANT_DELETED", AUTH_OUT);
       auth_oidc_outcome_t credential = auth_oidc_refresh_deleted_tenant(svc, default_project_id, tenant, inc, inner, arena);
       if (credential == AUTH_OIDC_REFUSED) return false;
       if (credential == AUTH_OIDC_OOM) return auth_reply_oom(arena, AUTH_OUT);
@@ -1216,29 +1255,33 @@ bool auth_tenant_enter(femu_services_t *svc,
     }
     /* `strict_named_tenant`: a tenantId that is not a string is INVALID_TENANT_ID, an empty one names the project. */
     const femu_json_val_t *jt = femu_json_object_get(&body, femu_slice_from_cstr("tenantId"));
-    if (strict && jt != NULL && jt->kind != FEMU_JSON_NULL && jt->kind != FEMU_JSON_STRING) {
-      return auth_reply_invalid(arena, "INVALID_TENANT_ID", AUTH_OUT);
-    }
-    femu_slice_t body_tenant = jt != NULL && jt->kind == FEMU_JSON_STRING && jt->u.str_val.len > 0U ? jt->u.str_val : femu_slice_from_bytes(NULL, 0U);
+    bool text = jt != NULL && jt->kind == FEMU_JSON_STRING;
+    uint32_t claim = femu_auth_scope_claim(jt == NULL || jt->kind == FEMU_JSON_NULL, text, text ? jt->u.str_val.len : 0U, !strict);
+    if (claim == FEMU_AUTH_CLAIM_INVALID) return auth_reply_invalid(arena, "INVALID_TENANT_ID", AUTH_OUT);
+    femu_slice_t body_tenant = claim == FEMU_AUTH_CLAIM_TENANT ? jt->u.str_val : femu_slice_from_bytes(NULL, 0U);
     femu_slice_t token_tenant = tn_token_tenant(svc, &body, arena);
-    femu_slice_t named = body_tenant.ptr != NULL ? body_tenant : path_tenant;
-    /* An ID token of another tenant than the one named is a mismatch before the named one is looked up. */
-    if (named.ptr != NULL && token_tenant.ptr != NULL && !femu_slice_eq(named, token_tenant)) {
+    bool from_body = body_tenant.ptr != NULL, from_token = token_tenant.ptr != NULL;
+    uint8_t named = femu_tn_named_target(from_body, path_tenant.ptr != NULL, from_token,
+                                         from_body && from_token && femu_slice_eq(body_tenant, token_tenant),
+                                         !from_body && path_tenant.ptr != NULL && from_token && femu_slice_eq(path_tenant, token_tenant));
+    if (named == FEMU_TN_TOKEN_MISMATCH) {
       return auth_reply_invalid(arena, kMismatchIdToken, AUTH_OUT);
     }
     bool admin_create = route == TN_ROUTE_TENANT_PATH && rp->custom_method.len == 0U;
     if (route == TN_ROUTE_TENANT_PATH) {
       /* The named tenant must exist (`strict_named_tenant`) before the path's is compared (`select_store`). */
       uint64_t inc;
-      if (strict && body_tenant.ptr != NULL && !tn_load(&svc->auth_store, body_tenant, arena, &inc, NULL)) {
-        return tn_reply_missing(svc, body_tenant, route, strict, arena, AUTH_OUT);
-      }
-      if (body_tenant.ptr != NULL && !femu_slice_eq(body_tenant, path_tenant) && !(strict && admin_create)) {
+      bool live = strict && from_body && tn_load(&svc->auth_store, body_tenant, arena, &inc, NULL);
+      uint8_t check = femu_tn_path_check(strict, from_body, live, from_body && femu_slice_eq(body_tenant, path_tenant), admin_create);
+      if (check == FEMU_TN_NAMED_MISSING) return tn_reply_missing(svc, body_tenant, route, strict, arena, AUTH_OUT);
+      if (check == FEMU_TN_PATH_MISMATCH) {
         return auth_reply_invalid(arena, "TENANT_ID_MISMATCH", AUTH_OUT);
       }
       target = path_tenant;
     } else if (route == TN_ROUTE_END_USER) {
-      target = named.ptr != NULL ? named : token_tenant;
+      if (named == FEMU_TN_USE_BODY) target = body_tenant;
+      if (named == FEMU_TN_USE_TOKEN) target = token_tenant;
+      if (named == FEMU_TN_USE_PATH) target = path_tenant;
     } else {
       /* On the project's path the body's tenant scopes the Admin lookup, and the ID token's the session cookie
        * (`select_store`, strict); another route stays in the project once the named tenant is known to exist. The
@@ -1250,31 +1293,20 @@ bool auth_tenant_enter(femu_services_t *svc,
         uint64_t inc;
         if (!tn_load(&svc->auth_store, body_tenant, arena, &inc, NULL)) return tn_reply_missing(svc, body_tenant, route, strict, arena, AUTH_OUT);
       }
-      if (strict && lookup) target = body_tenant;
-      if (strict && cookie && target.ptr == NULL) target = token_tenant;
-      if (!strict && tn_official_admin_method(req, rp)) target = body_tenant.ptr != NULL ? body_tenant : token_tenant;
+      uint8_t selected = femu_tn_admin_target(strict, lookup, cookie, !strict && tn_official_admin_method(req, rp), from_body, from_token);
+      if (selected == FEMU_TN_USE_BODY) target = body_tenant;
+      if (selected == FEMU_TN_USE_TOKEN) target = token_tenant;
     }
   }
   if (target.ptr == NULL) return false;
   uint64_t inc;
   const femu_json_val_t *doc;
   if (!tn_load(&svc->auth_store, target, arena, &inc, &doc)) {
-    if (strict) {
-      if (route == TN_ROUTE_EMULATOR_PATH) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
-      return tn_reply_missing(svc, target, route, strict, arena, AUTH_OUT);
-    }
-    /* The emulator profile keeps its earlier reading of a tenant that never existed (the project's store; the
-     * reference makes it on the way, `emulator_creates_named_tenant`, which this build does not). A tenant deleted
-     * in this run is refused rather than read as the project, so a request for it never touches the project's
-     * accounts or codes. */
     uint64_t gone;
-    if (!tn_gone(&svc->auth_store, target, arena, &gone)) {
-      if (route == TN_ROUTE_TENANT_PATH) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
-      return false;
-    }
-    if (route == TN_ROUTE_TENANT_PATH || route == TN_ROUTE_EMULATOR_PATH) {
-      return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
-    }
+    bool deleted = !strict && tn_gone(&svc->auth_store, target, arena, &gone);
+    uint8_t action = femu_tn_missing(strict, (uint8_t)route, deleted);
+    if (action == FEMU_TN_MISSING_DEFER) return false;
+    if (action == FEMU_TN_MISSING_NOT_FOUND) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
     return tn_reply_missing(svc, target, route, strict, arena, AUTH_OUT);
   }
   if (route == TN_ROUTE_END_USER || route == TN_ROUTE_SECURE_TOKEN) {
@@ -1286,8 +1318,9 @@ bool auth_tenant_enter(femu_services_t *svc,
   }
   /* A disabled tenant refuses its administrators' lookups too (identity_toolkit.rs 4956-4964). Only the
    * administrator is told so: any other caller gets the route's own refusal, which says nothing of the tenant. */
-  if (strict && admin_bypass && (route == TN_ROUTE_TENANT_PATH || route == TN_ROUTE_PROJECT_ADMIN) &&
-      femu_auth_text_is(scope->rp.custom_method.ptr, scope->rp.custom_method.len, (const uint8_t *)"lookup", sizeof("lookup") - 1U) && femu_auth_text_is((scope->rp.segments[scope->rp.segment_count - 1U]).ptr, (scope->rp.segments[scope->rp.segment_count - 1U]).len, (const uint8_t *)"accounts", sizeof("accounts") - 1U)) {
+  if (femu_tn_admin_lookup(strict, admin_bypass, (uint8_t)route,
+                           femu_auth_text_is(scope->rp.custom_method.ptr, scope->rp.custom_method.len, (const uint8_t *)"lookup", sizeof("lookup") - 1U),
+                           scope->rp.segment_count > 0U && femu_auth_text_is(scope->rp.segments[scope->rp.segment_count - 1U].ptr, scope->rp.segments[scope->rp.segment_count - 1U].len, (const uint8_t *)"accounts", sizeof("accounts") - 1U))) {
     const femu_json_val_t *jdisable = femu_json_object_get(doc, femu_slice_from_cstr("disableAuth"));
     if (jdisable != NULL && jdisable->kind == FEMU_JSON_BOOL && jdisable->u.bool_val) return auth_reply_invalid(arena, "TENANT_DISABLED", AUTH_OUT);
   }
@@ -1300,9 +1333,10 @@ bool auth_tenant_enter(femu_services_t *svc,
 bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena) {
   const femu_json_val_t *fb = claims != NULL && claims->kind == FEMU_JSON_OBJECT ? femu_json_object_get(claims, femu_slice_from_cstr("firebase")) : NULL;
   const femu_json_val_t *t = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? femu_json_object_get(fb, femu_slice_from_cstr("tenant")) : NULL;
-  if (t == NULL || t->kind == FEMU_JSON_NULL) return true;
-  if (t->kind != FEMU_JSON_STRING) return false;
-  if (t->u.str_val.len == 0U) return true;
+  bool text = t != NULL && t->kind == FEMU_JSON_STRING;
+  uint32_t claim = femu_auth_scope_claim(t == NULL || t->kind == FEMU_JSON_NULL, text, text ? t->u.str_val.len : 0U, false);
+  _Static_assert(FEMU_AUTH_CLAIM_PROJECT == 0 && FEMU_AUTH_CLAIM_TENANT == 1, "registry claim kinds");
+  if (claim != FEMU_AUTH_CLAIM_TENANT) return femu_tn_token_known(claim, false, false, false);
   uint64_t inc;
   /* A tenant that exists, or that left in this run, deleted or taken away by a reset or a restore: Firestore checks
    * the token of a tenant that is not live against the project (rules.rs 960-1016, `removed_tenant`;
@@ -1311,7 +1345,8 @@ bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json
    * project's store, and so each of its tenants, has no lifecycle epoch (store.rs 7009-7021 gives the default
    * project's store none, and a tenant has one only when its parent does, 8285-8311), so the token names none to
    * compare (`validate_token_claims` 1418-1430 compares only `Some(expected)`). */
-  if (tn_load(&svc->auth_store, t->u.str_val, arena, &inc, NULL)) return true;
-  if (tn_gone(&svc->auth_store, t->u.str_val, arena, &inc)) return true;
-  return tn_past(&svc->auth_store, t->u.str_val);
+  bool live = tn_load(&svc->auth_store, t->u.str_val, arena, &inc, NULL);
+  bool deleted = !live && tn_gone(&svc->auth_store, t->u.str_val, arena, &inc);
+  return femu_tn_token_known(claim, live, deleted, !live && !deleted && tn_past(&svc->auth_store, t->u.str_val));
 }
+#endif

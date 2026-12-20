@@ -1,0 +1,7 @@
+Live	Reserve	Add	Incumbent	Candidate	Order	Failure
+0	0	0	live	live	equal	none
+30	1	1	live	expired	later	none
+31	0	1	expired	live	earlier	none
+31	1	0	expired	expired	earlier	store
+32	1	0	expired	expired	equal	finish
+33	0	0	live	live	earlier	none

@@ -4,6 +4,16 @@
 #include "femu_process_group.h"
 #include "femu_hosting_config.h"
 #include "femu_cli_exec.h"
+#include "femu_cli_boundary_rules.h"
+#include "femu_cli_exec_service_rules.h"
+#include "femu_cli_exec_plan_rules.h"
+#include "femu_cli_exec_run_rules.h"
+#include "femu_cli_exec_buffer_rules.h"
+#include "femu_cli_exec_writer_rules.h"
+#include "femu_cli_hub_rules.h"
+#include "femu_cli_network_rules.h"
+#include "femu_cli_ops_rules.h"
+#include "femu_svc_ascii.h"
 #include "femu_cli_hub_clients.h"
 #include "femu_appcheck.h"
 #include "femu_functions_discovery.h"
@@ -12,11 +22,13 @@
 #include "femu_cli_port_parser.h"
 #include "femu_event_loop.h"
 #include "femu_config.h"
+#include "femu_format.h"
+#include "femu_text_fit.h"
 #include "femu_config_show.h"
 #include "femu_firebase_json.h"
 #include "femu_profile.h"
 #include "femu_ps_error.h"
-#include "femu_json.h"
+#include "femu_cli_ops_json.h"
 #include "femu_product_registry.h"
 #include "femu_storage_config.h"
 #include <dirent.h>
@@ -31,9 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
-#include <sys/wait.h>
-#endif
+#include "femu_cli_exec_wait.h"
 #include <time.h>
 #include <unistd.h>
 
@@ -83,7 +93,7 @@ typedef struct {
   femu_firebase_json_t *fb;
   char numeric[DATACONNECT][6];
   bool owner_stdin, plan, json, deny, quiet, no_discovery, ui;
-  bool allowed[ROUTES], started[DATACONNECT + 1];
+  bool allowed[ROUTES], denied[ROUTES], started[DATACONNECT + 1];
   const char *port[DATACONNECT], *reason[DATACONNECT], *note[DATACONNECT];
   char address[DATACONNECT][64];
   char *values[ROUTES], *display[ROUTES], *warnings[ROUTES];
@@ -121,10 +131,11 @@ int femu_inspect_port(const char *value, uint16_t *port) {
 
 int femu_inspect_runner(char *const *runner) {
   if (!runner) return 0;
-  const char *base = strrchr(runner[0], '/');
-  base = base ? base + 1 : runner[0];
-  const char *ext = strrchr(base, '.');
-  if ((ext ? (size_t)(ext - base) : strlen(base)) == 4 && !strncmp(base, "node", 4)) return 0;
+  const uint8_t *path = (const uint8_t *)runner[0];
+  size_t n = strlen(runner[0]);
+  size_t base = femu_svc_after_last(path, 0, n, '/');
+  size_t ext = femu_svc_after_last(path, base, n, '.');
+  if (femu_exec_node_basename(path, n, base, ext)) return 0;
   femu_ps_buf_t quoted;
   fprintf(stderr, "error: --inspect-functions: the configured functions.runner starts %s, not node, so it takes no --inspect flag; remove functions.runner or drop --inspect-functions\n", debug_argument(&quoted, runner[0]));
   femu_ps_buf_free(&quoted);
@@ -134,13 +145,13 @@ int femu_inspect_runner(char *const *runner) {
 static char *resolved_output(const char *path) {
   char *resolved = realpath(path, NULL);
   if (resolved) return resolved;
-  const char *slash = strrchr(path, '/');
-  char *dir = slash ? strndup(path, slash == path ? 1 : (size_t)(slash - path)) : strdup(".");
+  size_t leaf = femu_svc_after_last((const uint8_t *)path, 0, strlen(path), '/');
+  char *dir = leaf ? strndup(path, leaf == 1U ? 1U : leaf - 1U) : strdup(".");
   if (!dir) return NULL;
   char *parent = realpath(dir, NULL);
   free(dir);
   if (!parent) return strdup(path);
-  if (asprintf(&resolved, "%s/%s", parent, slash ? slash + 1 : path) < 0) resolved = NULL;
+  if (asprintf(&resolved, "%s/%s", parent, path + leaf) < 0) resolved = NULL;
   free(parent);
   return resolved;
 }
@@ -152,17 +163,19 @@ static int parse(execution *x, int argc, char **argv) {
   x->up_mode = !strcmp(argv[1], "up") || !strcmp(argv[1], "emulators:start");
   x->ui = x->up_mode;
   for (int i = 2; !x->up_mode && i < end; i++) if (!strcmp(argv[i], "--attach")) x->attach = true;
-  if (x->up_mode && end < argc) return usage("unknown argument -- (run `fireemu up --help` for the options)");
-  if (end < argc) {
-    if (end + 1 == argc) return usage(x->attach ? "exec --attach needs a command after --" : "exec needs a command after --");
-    x->command = argv + end + 1;
-  }
+  uint32_t separator = femu_exec_separator(x->up_mode, x->attach, end < argc, argc - end > 1);
+  if (separator == FEMU_EXEC_UP_SEPARATOR) return usage("unknown argument -- (run `fireemu up --help` for the options)");
+  if (separator == FEMU_EXEC_EMPTY_ATTACH) return usage("exec --attach needs a command after --");
+  if (separator == FEMU_EXEC_EMPTY_COMMAND) return usage("exec needs a command after --");
+  if (separator == FEMU_EXEC_COMMAND) x->command = argv + end + 1;
   x->up[x->count++] = argv[0];
   x->up[x->count++] = x->up_mode ? "up" : "__exec-daemon";
   for (int i = 2; i < end; ++i) {
     char *arg = argv[i];
-    if (x->attach && !strcmp(arg, "--attach")) continue;
-    if (x->attach && *arg == '-' && !femu_cli_project_flag(arg) && strcmp(arg, "--log-verbosity")) {
+    uint32_t attachment = femu_exec_attach_argument(x->attach, *arg == '-', x->attach && !strcmp(arg, "--attach"),
+                                                    x->attach && femu_cli_project_flag(arg), x->attach && !strcmp(arg, "--log-verbosity"));
+    if (attachment == FEMU_EXEC_SKIP_ATTACH) continue;
+    if (attachment == FEMU_EXEC_INVALID_ATTACH) {
       fprintf(stderr, "error: exec --attach does not accept %s (only --project / -P, --log-verbosity, and --attach)\n", arg);
       return 2;
     }
@@ -190,9 +203,10 @@ static int parse(execution *x, int argc, char **argv) {
       continue;
     }
     if (*arg != '-') {
-      if (x->up_mode) { fprintf(stderr, "error: unknown argument %s (run `fireemu up --help` for the options)\n", arg); return 2; }
-      if (x->attach && x->script) return usage("exec --attach takes one shell command");
-      if (x->script) return usage("emulators:exec takes exactly one positional shell script");
+      uint32_t action = femu_exec_positional(x->up_mode, x->attach, x->script != NULL);
+      if (action == FEMU_EXEC_UP_POSITIONAL) { fprintf(stderr, "error: unknown argument %s (run `fireemu up --help` for the options)\n", arg); return 2; }
+      if (action == FEMU_EXEC_ATTACH_POSITIONAL) return usage("exec --attach takes one shell command");
+      if (action == FEMU_EXEC_EXTRA_POSITIONAL) return usage("emulators:exec takes exactly one positional shell script");
       x->script = arg;
     } else if (!strcmp(arg, "--plan")) x->plan = true;
     else if (!strcmp(arg, "--json")) x->json = true;
@@ -234,8 +248,9 @@ static int parse(execution *x, int argc, char **argv) {
         continue;
       }
       if (++i == end) {
-        fprintf(stderr, "error: %s needs a %s\n", femu_cli_project_flag(original) ? "--project" : original, !strcmp(arg, "--only") ? "list" :
-                (!strcmp(arg, "--functions") || !strcmp(arg, "--import")) ? "directory" : "value");
+        uint32_t expected = femu_exec_missing_value(!strcmp(arg, "--only"), !strcmp(arg, "--functions"), !strcmp(arg, "--import"));
+        fprintf(stderr, "error: %s needs a %s\n", femu_cli_project_flag(original) ? "--project" : original,
+                expected == FEMU_EXEC_LIST ? "list" : expected == FEMU_EXEC_DIRECTORY ? "directory" : "value");
         return 2;
       }
       char *value = argv[i];
@@ -281,17 +296,17 @@ static int parse(execution *x, int argc, char **argv) {
       x->up[x->count++] = value;
     }
   }
-  if (export_import && !x->import_dir)
+  uint32_t options = femu_exec_options(export_import, x->import_dir != NULL, x->json, x->plan, x->attach, x->up_mode,
+                                        x->command != NULL, x->script != NULL);
+  if (options == FEMU_EXEC_NEED_IMPORT)
     return usage("--export-on-exit must be used with --import, or be given a directory of its own");
   if (export_import) x->export_dir = x->import_dir;
-  if (x->json && !x->plan) return usage("--json prints the plan, so it needs --plan");
-  if (x->attach) {
-    if (!x->command && !x->script) return usage("exec --attach needs a command");
-    if (x->command && x->script) return usage("exec --attach cannot combine a shell script with `-- <command...>`");
-    return 0;
-  }
-  if (!x->up_mode && !x->command && !x->script) return usage("exec needs a positional shell script or `-- <command...>`");
-  if (x->command && x->script) return usage("exec cannot combine a positional shell script with `-- <command...>`");
+  if (options == FEMU_EXEC_NEED_PLAN) return usage("--json prints the plan, so it needs --plan");
+  if (options == FEMU_EXEC_ATTACH_MISSING) return usage("exec --attach needs a command");
+  if (options == FEMU_EXEC_ATTACH_CONFLICT) return usage("exec --attach cannot combine a shell script with `-- <command...>`");
+  if (options == FEMU_EXEC_MISSING) return usage("exec needs a positional shell script or `-- <command...>`");
+  if (options == FEMU_EXEC_CONFLICT) return usage("exec cannot combine a positional shell script with `-- <command...>`");
+  if (x->attach) return 0;
   if (!x->up_mode && !x->port[UI]) {
     x->up[x->count++] = "--ui-port";
     x->up[x->count++] = x->ui ? "4000" : "0";
@@ -304,8 +319,8 @@ static FILE *candidate(const char *name) {
   int fd = open(name, O_RDONLY | O_NONBLOCK | O_NOCTTY);
   if (fd < 0) return NULL;
   struct stat st;
-  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !(st.st_mode & S_IWOTH) &&
-      (st.st_uid == 0 || st.st_uid == geteuid())) {
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode) &&
+      femu_hub_config_trust(false, st.st_uid && st.st_uid == geteuid(), st.st_uid == 0, (st.st_mode & S_IWOTH) != 0) == FEMU_HUB_TRUSTED) {
     FILE *f = fdopen(fd, "rb");
     if (f) return f;
   }
@@ -317,15 +332,16 @@ static bool discover(execution *x, const char **config, const char **firebase) {
   struct stat dir;
   if (stat(".", &dir) || (dir.st_mode & S_IWOTH)) return true;
   FILE *toml = candidate("fireemu.toml"), *json = candidate("fireemu.json");
-  if (toml && json) {
+  uint32_t choice = femu_hub_config_choice(toml != NULL, json != NULL);
+  if (choice == FEMU_HUB_CONFLICT) {
     fclose(toml);
     fclose(json);
     fprintf(stderr, "error: both fireemu.toml and fireemu.json exist; remove one or select a file with --config\n");
     return false;
   }
   char base[FEMU_FIREBASE_JSON_MAX_PATH];
-  FILE *f = toml ? toml : json;
-  if (f) *config = toml ? "fireemu.toml" : "fireemu.json";
+  FILE *f = choice == FEMU_HUB_TOML ? toml : json;
+  if (f) *config = choice == FEMU_HUB_TOML ? "fireemu.toml" : "fireemu.json";
   else {
     f = femu_discover_firebase(x->discovered_firebase, base, sizeof(base));
     if (!f) return true;
@@ -358,9 +374,9 @@ static char *absolute_path(const char *path) {
   if (*path == '/') return strdup(path);
   char *cwd = getcwd(NULL, 0);
   if (!cwd) return strdup(path);
-  while (!strncmp(path, "./", 2)) path += 2;
-  size_t n = strlen(cwd) + strlen(path) + 2;
-  char *result = malloc(n);
+  path += femu_cli_skip_current((const uint8_t *)path, strlen(path));
+  size_t n = femu_cli_join_capacity(strlen(cwd), strlen(path), SIZE_MAX);
+  char *result = n ? malloc(n) : NULL;
   if (result) snprintf(result, n, "%s%s%s", cwd, strcmp(cwd, "/") ? "/" : "", path);
   free(cwd);
   return result;
@@ -375,7 +391,8 @@ static int load_configuration(execution *x) {
   femu_profile_set(&cfg->profile, FEMU_PROFILE_STRICT);
   femu_profile_set_production_exact(&cfg->profile, false);
   const char *config = x->config, *firebase = x->firebase;
-  bool implicit = !config && !firebase && !x->no_discovery;
+  uint32_t source = femu_exec_config_source(config != NULL, firebase != NULL, x->no_discovery);
+  bool implicit = source == FEMU_EXEC_DISCOVER;
   femu_product_selection_t selection;
   femu_product_selection_parse(x->only, &selection, NULL, 0);
   x->hosting.given = selection.given;
@@ -396,8 +413,9 @@ static int load_configuration(execution *x) {
       firebase = joined;
     }
   }
-  if (firebase) {
-    if ((!implicit || config) && !femu_firebase_json_load_selected(firebase, cfg->allow_non_loopback_hosts, &x->hosting, fb, NULL, NULL, error, sizeof(error))) {
+  uint32_t origin = femu_exec_firebase_source(firebase != NULL, x->firebase != NULL, config != NULL);
+  if (origin != FEMU_EXEC_FB_NONE) {
+    if (origin != FEMU_EXEC_FB_DISCOVERED && !femu_firebase_json_load_selected(firebase, cfg->allow_non_loopback_hosts, &x->hosting, fb, NULL, NULL, error, sizeof(error))) {
       fprintf(stderr, "error: %s\n", error);
       return 1;
     }
@@ -406,7 +424,7 @@ static int load_configuration(execution *x) {
     x->firebase_path = absolute_path(firebase);
   }
   const char *found = " (found in the working directory)";
-  const char *how = x->firebase ? " (--firebase-json)" : config ? " (its firebaseJson entry)" : found;
+  const char *how = origin == FEMU_EXEC_FB_FLAG ? " (--firebase-json)" : origin == FEMU_EXEC_FB_LINKED ? " (its firebaseJson entry)" : found;
   const char *extra = "";
   if (config && !firebase && femu_firebase_json_join(config, "firebase.json", joined, sizeof(joined)) &&
       !access(joined, F_OK))
@@ -414,6 +432,10 @@ static int load_configuration(execution *x) {
   snprintf(x->description, sizeof(x->description), "%s%s%s%s%s", config ? config : "",
            config ? (implicit ? found : " (--config)") : "", config && firebase ? "; " : "",
            firebase ? firebase : "", firebase ? how : extra);
+  if (!*x->description)
+    snprintf(x->description, sizeof(x->description), "%s", x->no_discovery ?
+             "none (--no-config-discovery); built-in defaults apply, so no Security Rules are loaded" :
+             "none found (no fireemu.toml or fireemu.json in the working directory, no firebase.json in it or the parents the search may enter); built-in defaults apply, so no Security Rules are loaded");
   bool targeted = fb->storage_count && *fb->storage[0].target;
   femu_storage_targets_t *targets = targeted ? calloc(1, sizeof(*targets)) : NULL;
   if (targeted && !targets) return 1;
@@ -437,7 +459,7 @@ static bool resolve(execution *x) {
   unsigned defaults[] = {8080,9099,9199,5001,5000,9299,9499,8085,9000,0,4400,4000,4500};
   const femu_config_t *cfg = &x->cfg;
   const femu_firebase_json_t *fb = x->fb;
-#define APPLY_PORT(index, name) do { if (cfg->has_##name) defaults[index] = cfg->name; if (fb->has_##name) defaults[index] = fb->name; } while (0)
+#define APPLY_PORT(index, name) defaults[index] = femu_exec_config_port(defaults[index], cfg->has_##name, cfg->name, fb->has_##name, fb->name)
   APPLY_PORT(FS, firestore_port);
   APPLY_PORT(AUTH, http_port);
   APPLY_PORT(STORAGE, storage_port);
@@ -462,18 +484,19 @@ static bool resolve(execution *x) {
   if (mask & FEMU_APPCHECK_TARGET_FUNCTIONS) {
     char message[512];
     const femu_fn_codebase_t *bases = NULL;
-    if (!x->functions && !*cfg->functions_source && !x->firebase_path && !x->no_discovery &&
+    if (femu_exec_search_functions(x->functions != NULL, *cfg->functions_source != 0, x->firebase_path != NULL, x->no_discovery) &&
         !access("firebase.json", F_OK) && !femu_firebase_json_load_selected("firebase.json", false, &(femu_hosting_config_t){.given = true},
                                           x->fb, NULL, NULL, message, sizeof message)) {
       fprintf(stderr, "error: %s\n", message);
       return false;
     }
-    if (!x->functions && fb->has_functions) {
+    uint32_t choice = femu_exec_function_bases(x->functions != NULL, *cfg->functions_source != 0, fb->has_functions);
+    if (choice == FEMU_EXEC_SELECT_BASES) {
       if (!femu_firebase_select_functions(fb, sel.functions_codebase, &bases, &x->plan_count, message, sizeof message)) {
         fprintf(stderr, "error: %s\n", message);
         return false;
       }
-    } else if (x->functions || *cfg->functions_source) x->plan_count = 1;
+    } else if (choice == FEMU_EXEC_ONE_BASE) x->plan_count = 1;
     if (x->plan_count > 1 && cfg->has_functions_manifest) {
       fprintf(stderr, "error: functions.manifest requires a single selected codebase\n");
       return false;
@@ -514,11 +537,14 @@ static bool resolve(execution *x) {
   x->started[APPCHECK] = femu_appcheck_is_served(appcheck);
   femu_appcheck_destroy(appcheck);
   x->reason[APPCHECK] = "App Check is not available for this selection";
-  x->started[PUBSUB] = x->only ? sel.named[FEMU_PRODUCT_PUBSUB] : x->port[PUBSUB] || cfg->has_pubsub_port || fb->has_pubsub;
-  x->started[DATABASE] = x->only ? sel.named[FEMU_PRODUCT_DATABASE] : x->port[DATABASE] || cfg->has_database_port || fb->has_database;
-  x->started[HUB] = x->port[HUB] ? strcmp(x->port[HUB], "0") != 0 : defaults[HUB] != 0;
-  x->started[LOGGING] = x->port[LOGGING] ? strcmp(x->port[LOGGING], "0") != 0 : defaults[LOGGING] != 0;
-  x->started[UI] = x->port[UI] ? strcmp(x->port[UI], "0") != 0 : x->ui && defaults[UI] && (!fb->has_ui_enabled || fb->ui_enabled);
+  x->started[PUBSUB] = femu_exec_optional_product(x->only != NULL, sel.named[FEMU_PRODUCT_PUBSUB], x->port[PUBSUB] != NULL,
+                                                   cfg->has_pubsub_port, fb->has_pubsub);
+  x->started[DATABASE] = femu_exec_optional_product(x->only != NULL, sel.named[FEMU_PRODUCT_DATABASE], x->port[DATABASE] != NULL,
+                                                     cfg->has_database_port, fb->has_database);
+  x->started[HUB] = femu_exec_listener(x->port[HUB] != NULL, x->port[HUB] && !strcmp(x->port[HUB], "0"), defaults[HUB], true);
+  x->started[LOGGING] = femu_exec_listener(x->port[LOGGING] != NULL, x->port[LOGGING] && !strcmp(x->port[LOGGING], "0"), defaults[LOGGING], true);
+  x->started[UI] = femu_exec_listener(x->port[UI] != NULL, x->port[UI] && !strcmp(x->port[UI], "0"), defaults[UI],
+                                      x->ui && (!fb->has_ui_enabled || fb->ui_enabled));
   if (x->started[UI] && !x->port[UI] && !cfg->has_ui_port && !fb->has_ui_port)
     x->note[UI] = "best effort unless the port was asked for";
   x->reason[FUNCTIONS] = "no Functions codebase is configured (functions in firebase.json, or --functions <dir>)";
@@ -535,17 +561,19 @@ static bool resolve(execution *x) {
   if (x->started[LOGGING] && !x->port[LOGGING] && !cfg->has_logging_port && !fb->has_logging)
     x->note[LOGGING] = "best effort unless the port was asked for";
   for (int i = 0; i < DATACONNECT; ++i) {
-    if (x->started[i]) x->reason[i] = NULL;
-    else if (i == HOSTING && sel.hosting) continue;
-    else if (i < HUB && i != EVENTARC && i != TASKS && x->only &&
-             !(i == APPCHECK && (mask & FEMU_APPCHECK_TARGET_APPCHECK))) x->reason[i] = "not in --only";
-    if (i == APPCHECK || (i >= HUB && !x->started[i])) continue;
+    uint32_t reason = femu_exec_reason(x->started[i], i == HOSTING && sel.hosting, i < HUB && x->only,
+                                       i == EVENTARC || i == TASKS, i == APPCHECK && (mask & FEMU_APPCHECK_TARGET_APPCHECK));
+    if (reason == FEMU_EXEC_CLEAR_REASON) x->reason[i] = NULL;
+    else if (reason == FEMU_EXEC_HOSTING_ERROR) continue;
+    else if (reason == FEMU_EXEC_NOT_SELECTED) x->reason[i] = "not in --only";
     unsigned p = x->port[i] ? (unsigned)strtoul(x->port[i], NULL, 10) : defaults[i];
+    uint32_t mode = femu_exec_address_mode(i == APPCHECK, i >= HUB, i == UI, x->started[i], p);
+    if (mode == FEMU_EXEC_SKIP_ADDRESS) continue;
     const char *host = i == HOSTING && *fb->hosts.hosting ? fb->hosts.hosting :
                        i == HUB && *fb->hosts.hub ? fb->hosts.hub :
                        i == LOGGING && *fb->logging_host ? fb->logging_host : "127.0.0.1";
     snprintf(x->address[i], sizeof(x->address[i]), strchr(host, ':') ? "[%s]:%u" : "%s:%u", host, p);
-    if (x->started[i] && !p && (i < HUB || i == UI)) x->note[i] = "a free port is chosen at start";
+    if (mode == FEMU_EXEC_DYNAMIC_ADDRESS) x->note[i] = "a free port is chosen at start";
   }
   if (x->started[APPCHECK]) {
     strcpy(x->address[APPCHECK], x->started[AUTH] ? x->address[AUTH] : "127.0.0.1 (the control listener, a free port)");
@@ -554,20 +582,22 @@ static bool resolve(execution *x) {
   return true;
 }
 
-static bool refused(const execution *x, size_t i) {
-  return x->values[i] && femu_exec_refuse(x->deny, x->started[routes[i].service], x->allowed[i]);
-}
-
 /* Never print URL credentials, even in a plan. Keep the original environment intact. */
 static char *redacted(const char *value) {
-  const char *scheme = strstr(value, "://");
-  const char *authority = scheme ? scheme + 3 : value;
-  const char *end = authority + strcspn(authority, "/?#");
-  while (end != authority && end[-1] != '@') --end;
-  char *copy = malloc(strlen(value) + 5);
+  const uint8_t *text = (const uint8_t *)value;
+  size_t n = strlen(value);
+  size_t start = femu_exec_authority_start(text, n);
+  size_t end = femu_exec_authority_end(text, start, n);
+  size_t host = femu_svc_after_last(text, start, end, '@');
+  size_t size = femu_cli_reserve_size(n, 5U, SIZE_MAX);
+  char *copy = size ? malloc(size) : NULL;
   if (!copy) return NULL;
-  if (end == authority) strcpy(copy, value);
-  else snprintf(copy, strlen(value) + 5, "%.*s***@%s", (int)(authority - value), value, end);
+  if (host == start) memcpy(copy, value, n + 1U);
+  else {
+    memcpy(copy, value, start);
+    memcpy(copy + start, "***@", 4U);
+    memcpy(copy + start + 4U, value + host, n - host + 1U);
+  }
   return copy;
 }
 
@@ -581,11 +611,14 @@ static bool classify(execution *x) {
     if (!x->values[i]) return false;
     x->display[i] = *x->values[i] ? femu_config_display_path(x->values[i]) : strdup("");
     if (!x->display[i]) return false;
-    if (refused(x, i)) {
-      if (count++) strcat(keys, ", ");
-      strcat(keys, key);
-    } else if ((!x->started[routes[i].service] || (!x->plan && routes[i].service == HUB)) && !x->allowed[i]) {
-      size_t size = strlen(x->display[i]) + 512;
+    x->denied[i] = femu_exec_refuse(x->deny, x->started[routes[i].service], x->allowed[i]);
+    uint32_t action = femu_exec_inherited(x->denied[i], x->started[routes[i].service], x->plan, routes[i].service == HUB, x->allowed[i]);
+    if (action == FEMU_EXEC_DENY) {
+      if (!femu_exec_append_name((uint8_t *)keys, sizeof(keys), strlen(keys), (const uint8_t *)key, strlen(key))) return false;
+      count++;
+    } else if (action == FEMU_EXEC_WARN) {
+      size_t size = femu_cli_reserve_size(strlen(x->display[i]), 512U, SIZE_MAX);
+      if (!size) return false;
       x->warnings[i] = malloc(size);
       if (!x->warnings[i]) return false;
       snprintf(x->warnings[i], size, "%s=%s is inherited from the environment, but this run does not start %s; the command keeps the value and reaches whatever listens there. Pass --deny-inherited-emulator-env to refuse such a run, or --allow-inherited-emulator-env %s if this is intended",
@@ -597,9 +630,9 @@ static bool classify(execution *x) {
                                           HOSTING, HUB, LOGGING, PUBSUB, STORAGE, TASKS};
     for (size_t j = 0; j < sizeof(sorted)/sizeof(*sorted); ++j) {
       for (size_t i = 0; i < ROUTES; ++i) {
-        if (routes[i].service != sorted[j] || !refused(x, i)) continue;
-        if (*services) strcat(services, ", ");
-        strcat(services, names[sorted[j]]);
+        if (routes[i].service != sorted[j] || !x->denied[i]) continue;
+        const char *name = names[sorted[j]];
+        if (!femu_exec_append_name((uint8_t *)services, sizeof(services), strlen(services), (const uint8_t *)name, strlen(name))) return false;
         break;
       }
     }
@@ -624,7 +657,7 @@ static void notify(int sig) {
     first_sec = (sig_atomic_t)now.tv_sec;
     first_nsec = (sig_atomic_t)now.tv_nsec;
     pending = sig;
-  } else if (!forced && (now.tv_sec - first_sec) * 1000000000LL + now.tv_nsec - first_nsec >= 500000000LL) {
+  } else if (!forced && femu_exec_repeat_window(now.tv_sec, now.tv_nsec, first_sec, first_nsec)) {
     forced = sig;
   }
   errno = saved;
@@ -652,9 +685,9 @@ static bool owner_closed(const execution *x) {
   if (!x->owner_stdin) return false;
   struct pollfd fd = {STDIN_FILENO, POLLIN, 0};
   int result = poll(&fd, 1, 0);
-  if (result < 0) return errno != EINTR;
-  if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
-  if (!(fd.revents & POLLIN)) return false;
+  uint32_t action = femu_exec_owner_poll(result, result < 0 && errno == EINTR,
+                                         (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0, (fd.revents & POLLIN) != 0);
+  if (action != FEMU_EXEC_OWNER_READ) return action == FEMU_EXEC_OWNER_CLOSED;
   char bytes[512];
   int flags = fcntl(STDIN_FILENO, F_GETFL);
   if (flags < 0) return true;
@@ -663,7 +696,8 @@ static bool owner_closed(const execution *x) {
   ssize_t n = read(STDIN_FILENO, bytes, sizeof(bytes));
   int error = errno;
   if (restore && fcntl(STDIN_FILENO, F_SETFL, flags) < 0) return true;
-  return n == 0 || (n < 0 && error != EINTR && error != EAGAIN);
+  uint32_t read_result = femu_cli_read_result(n, error == EINTR || error == EAGAIN);
+  return read_result == FEMU_CLI_EOF || read_result == FEMU_CLI_READ_ERROR;
 }
 
 #ifndef _WIN32
@@ -676,11 +710,6 @@ static void child_setup(bool group) {
 }
 
 #endif
-static int status_code(int status) {
-  return (int)femu_exec_status(WIFEXITED(status) ? WEXITSTATUS(status) : 1,
-                               WIFSIGNALED(status) ? WTERMSIG(status) : 0);
-}
-
 static pid_t collect(pid_t pid, int *status, int flags) {
   pid_t result;
   do result = waitpid(pid, status, flags); while (result < 0 && errno == EINTR);
@@ -692,14 +721,13 @@ static void pause_poll(void) {
   nanosleep(&delay, NULL);
 }
 
-static const femu_json_val_t *field(const femu_json_val_t *obj, const char *key) {
-  return femu_json_object_get(obj, femu_slice_from_cstr(key));
-}
-
 static bool install(const char *name, const femu_json_val_t *value, const char *suffix) {
   if (!value || value->kind != FEMU_JSON_STRING) return false;
   femu_slice_t s = value->u.str_val;
-  char *v = malloc(s.len + strlen(suffix) + 1);
+  if (femu_text_fit(s.ptr, s.len, 0U) != 0U) return false;
+  size_t extra = femu_cli_reserve_size(strlen(suffix), 1U, SIZE_MAX);
+  size_t size = extra ? femu_cli_reserve_size(s.len, extra, SIZE_MAX) : 0;
+  char *v = size ? malloc(size) : NULL;
   if (!v) return false;
   memcpy(v, s.ptr, s.len);
   strcpy(v + s.len, suffix);
@@ -738,11 +766,12 @@ static bool prepare(const execution *x, femu_slice_t bytes) {
        install("GOOGLE_CLOUD_PROJECT", field(env, "GOOGLE_CLOUD_PROJECT"), "") && firebase_config(x, &arena);
   for (size_t i = 0; ok && i < ROUTES; ++i) {
     const femu_json_val_t *v = field(env, routes[i].key);
-    if (v) ok = install(routes[i].key, v, "");
-    else if (x->deny && x->values[i] && !x->allowed[i]) {
+    uint32_t action = femu_exec_install_rule(v != NULL, x->deny, x->values[i] != NULL, x->allowed[i], x->quiet, x->started[routes[i].service]);
+    if (action == FEMU_EXEC_INSTALL) ok = install(routes[i].key, v, "");
+    else if (action == FEMU_EXEC_REFUSED) {
       fprintf(stderr, "error: %s was not replaced by a bound listener\n", routes[i].key);
       ok = false;
-    } else if (!x->quiet && x->started[routes[i].service] && x->values[i] && !x->allowed[i]) {
+    } else if (action == FEMU_EXEC_UNBOUND) {
       if (x->warnings[i]) fprintf(stderr, "warning: %s\n", x->warnings[i]);
       else fprintf(stderr, "warning: %s was not replaced by a bound listener\n", routes[i].key);
     }
@@ -807,15 +836,17 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
       }
     }
     pid_t result = collect(child, &status, WNOHANG);
-    if (result < 0) return 1;
-    if (result == child) break;
-    if (forced) {
+    uint32_t action = femu_exec_child_wait(result < 0, result == child, result >= 0 && result != child && forced);
+    if (action == FEMU_EXEC_WAIT_ERROR) return 1;
+    if (action == FEMU_EXEC_REAPED) break;
+    if (action == FEMU_EXEC_FORCED) {
       kill(target, SIGKILL);
       if (*daemon > 0) kill(*daemon, SIGKILL);
       if (collect(child, &status, 0) < 0) return 1;
       break;
     }
-    if (!until.tv_sec && (pending || *daemon < 0 || owner_closed(x))) {
+    uint32_t trigger = femu_exec_stop_action(until.tv_sec != 0, !until.tv_sec && pending, *daemon < 0);
+    if (trigger == FEMU_EXEC_FORWARD || (trigger == FEMU_EXEC_CHECK_OWNER && owner_closed(x))) {
       int sig = pending && pending != SIGINT ? SIGTERM : SIGINT;
       if (group || pending != SIGINT) kill(target, sig);
       clock_gettime(CLOCK_MONOTONIC, &until);
@@ -824,7 +855,7 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     if (until.tv_sec) {
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
-      if (now.tv_sec > until.tv_sec || (now.tv_sec == until.tv_sec && now.tv_nsec >= until.tv_nsec))
+      if (femu_exec_deadline_elapsed(now.tv_sec, now.tv_nsec, until.tv_sec, until.tv_nsec))
         kill(target, SIGKILL);
     }
     pause_poll();
@@ -836,7 +867,8 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
 static bool run_seed(execution *x, int owner, pid_t *daemon, const uint8_t *data, size_t n,
                      femu_ready_file_t *published) {
   struct stat st;
-  if (x->seed_ready && (lstat(x->seed_ready, &st) == 0 || errno != ENOENT)) {
+  bool exists = x->seed_ready && lstat(x->seed_ready, &st) == 0;
+  if (!femu_exec_seed_available(x->seed_ready != NULL, exists, x->seed_ready && !exists && errno == ENOENT)) {
     fprintf(stderr, "error: seed ready file already exists or aliases --ready-file; refusing to run seed\n");
     return false;
   }
@@ -861,12 +893,14 @@ static bool run_seed(execution *x, int owner, pid_t *daemon, const uint8_t *data
   if (!x->seed_ready) return true;
   /* prepare() has already checked the daemon's JSON object and its nonempty environment. */
   static const char prefix[] = "{\"seed\":{\"status\":\"completed\"},";
-  if (!n || data[0] != '{') return false;
-  uint8_t *json = malloc(sizeof(prefix) + n);
+  size_t used;
+  size_t cap = femu_exec_seed_capacity(sizeof(prefix), n, n && data[0] == '{', SIZE_MAX, &used);
+  if (!cap) return false;
+  uint8_t *json = malloc(cap);
   if (!json) return false;
   memcpy(json, prefix, sizeof(prefix) - 1);
   memcpy(json + sizeof(prefix) - 1, data + 1, n - 1);
-  bool ok = femu_ready_file_publish(published, x->seed_ready, femu_slice_from_bytes(json, sizeof(prefix) + n - 2));
+  bool ok = femu_ready_file_publish(published, x->seed_ready, femu_slice_from_bytes(json, used));
   free(json);
   if (!ok) fprintf(stderr, "error: cannot publish ready file %s\n", x->seed_ready);
   return ok;
@@ -916,7 +950,7 @@ static int supervise(execution *x) {
     pid_t result = collect(daemon, &status, WNOHANG);
     if (result != 0) {
       fprintf(stderr, "error: up stopped before ready.json was available\n");
-      if (result > 0 && status_code(status)) rc = status_code(status);
+      rc = femu_exec_early_exit(result > 0, result > 0 ? status_code(status) : 0);
       daemon = -1;
       break;
     }
@@ -930,10 +964,13 @@ static int supervise(execution *x) {
     size_t n = fread(data, 1, sizeof(data), ready);
     bool complete = feof(ready) && !ferror(ready);
     fclose(ready);
-    if (!complete) fprintf(stderr, "error: cannot read complete ready.json\n");
-    else if (!prepare(x, femu_slice_from_bytes(data, n)))
+    bool prepared = complete && prepare(x, femu_slice_from_bytes(data, n));
+    bool written = prepared && x->ready && femu_ready_file_publish(&published, x->ready, femu_slice_from_bytes(data, n));
+    uint32_t state = femu_exec_ready_status(complete, prepared, x->ready != NULL, written);
+    if (state == FEMU_EXEC_INCOMPLETE) fprintf(stderr, "error: cannot read complete ready.json\n");
+    else if (state == FEMU_EXEC_BAD_ENV)
       fprintf(stderr, "error: cannot parse ready.json or install command environment\n");
-    else if (x->ready && !femu_ready_file_publish(&published, x->ready, femu_slice_from_bytes(data, n))) {
+    else if (state == FEMU_EXEC_UNPUBLISHED) {
       int error = errno ? errno : EINVAL;
       fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(error), error);
     } else if (pending) break;
@@ -973,7 +1010,7 @@ shutdown:
     if (forced) kill(daemon, SIGKILL);
     pid_t result = collect(daemon, &status, WNOHANG);
     if (result != 0) {
-      if ((result < 0 || status_code(status)) && !rc) rc = 1;
+      rc = femu_exec_shutdown_result(rc, result < 0, result < 0 ? 0 : status_code(status));
       break;
     }
     pause_poll();
@@ -1010,14 +1047,8 @@ static const char *const default_keys[] = {
 };
 _Static_assert(sizeof(default_keys)/sizeof(*default_keys) == FEMU_DEVDEF_COUNT, "profile keys");
 
-static const char *summary(const execution *x) {
-  if (*x->description) return x->description;
-  return x->no_discovery ? "none (--no-config-discovery); built-in defaults apply, so no Security Rules are loaded" :
-    "none found (no fireemu.toml or fireemu.json in the working directory, no firebase.json in it or the parents the search may enter); built-in defaults apply, so no Security Rules are loaded";
-}
-
 /* Emit the same two-space indentation and empty containers as serde_json. */
-typedef struct { int depth; bool empty; } writer;
+typedef struct { int32_t depth; bool empty; } writer;
 
 static void quote(const char *s) {
   if (!s) {
@@ -1026,48 +1057,41 @@ static void quote(const char *s) {
   }
   putchar('"');
   for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-    switch (*p) {
-      case '"': fputs("\\\"", stdout); break;
-      case '\\': fputs("\\\\", stdout); break;
-      case '\n': fputs("\\n", stdout); break;
-      case '\r': fputs("\\r", stdout); break;
-      case '\t': fputs("\\t", stdout); break;
-      case '\b': fputs("\\b", stdout); break;
-      case '\f': fputs("\\f", stdout); break;
-      default: if (*p < 32) printf("\\u%04x", *p); else putchar(*p);
-    }
+    uint32_t escape = femu_exec_json_escape(*p);
+    if (escape == 256U) printf("\\u%04x", *p);
+    else if (escape) {
+      putchar('\\');
+      putchar((int)escape);
+    } else putchar(*p);
   }
   putchar('"');
 }
 
-static void item(writer *w, const char *key) {
-  if (!w->empty) putchar(',');
-  if (w->depth) printf("\n%*s", w->depth * 2, "");
+static void item(writer *w, const char *key, uint32_t event) {
+  bool comma;
+  int32_t indent = femu_exec_writer_step(w->depth, w->empty, event, &w->depth, &w->empty, &comma);
+  if (comma) putchar(',');
+  if (indent >= 0) printf("\n%*s", (int)indent, "");
   if (key) printf("\"%s\": ", key);
-  w->empty = false;
 }
 
 static void begin(writer *w, const char *key, char c) {
-  item(w, key);
+  item(w, key, FEMU_EXEC_WRITER_OPEN);
   putchar(c);
-  w->depth++;
-  w->empty = true;
 }
 
 static void end(writer *w, char c) {
-  w->depth--;
-  if (!w->empty) printf("\n%*s", w->depth * 2, "");
+  item(w, NULL, FEMU_EXEC_WRITER_CLOSE);
   putchar(c);
-  w->empty = false;
 }
 
 static void string(writer *w, const char *key, const char *value) {
-  item(w, key);
+  item(w, key, FEMU_EXEC_WRITER_VALUE);
   quote(value);
 }
 
 static void boolean(writer *w, const char *key, bool value) {
-  item(w, key);
+  item(w, key, FEMU_EXEC_WRITER_VALUE);
   fputs(value ? "true" : "false", stdout);
 }
 
@@ -1111,14 +1135,15 @@ static void settings(writer *w, const execution *x) {
       continue;
     }
     for (size_t j = 0; j < ROUTES; ++j) {
-      size_t i = s == FS && j < 2 ? 1 - j : j;
+      size_t i = femu_exec_route_index(j, ROUTES, s == FS);
       if ((int)routes[i].service != s) continue;
       const char *key = routes[i].key;
       char value[96];
       bool jwks = !strcmp(key, "FIREEMU_APP_CHECK_JWKS_URL");
-      bool http = jwks || !strcmp(key, "STORAGE_EMULATOR_HOST") || s == EVENTARC;
-      snprintf(value, sizeof(value), "%s%s%s", http ? "http://" : "", address, jwks ? "/v1/jwks" : "");
-      if (jwks && (!x->started[AUTH] || !strcmp(address, "127.0.0.1:0")))
+      uint32_t format = femu_exec_route_format(jwks, !strcmp(key, "STORAGE_EMULATOR_HOST"), s == EVENTARC,
+                                               x->started[AUTH], jwks && !strcmp(address, "127.0.0.1:0"));
+      snprintf(value, sizeof(value), "%s%s%s", format == FEMU_EXEC_HOST ? "" : "http://", address, jwks ? "/v1/jwks" : "");
+      if (format == FEMU_EXEC_CONTROL)
         strcpy(value, "http://<control-listener>/v1/jwks (port chosen at start)");
       if (w) string(w, key, value);
       else printf("  sets %s = %s\n", key, value);
@@ -1137,7 +1162,7 @@ static void environment(writer *w, const execution *x) {
     for (int i = 0; i < x->allowed_count; ++i) string(w, NULL, x->allow_list[i]);
     end(w, ']');
     begin(w, "denied", '[');
-    for (size_t i = 0; i < ROUTES; ++i) if (refused(x, i)) string(w, NULL, routes[i].key);
+    for (size_t i = 0; i < ROUTES; ++i) if (x->denied[i]) string(w, NULL, routes[i].key);
     end(w, ']');
     begin(w, "inherited", '[');
   } else {
@@ -1146,17 +1171,17 @@ static void environment(writer *w, const execution *x) {
   }
   for (size_t i = 0; i < ROUTES; ++i) {
     if (!x->values[i]) continue;
-    bool replaced = x->started[routes[i].service];
+    uint32_t state = femu_exec_disposition(w != NULL, x->started[routes[i].service], x->allowed[i], !w && x->denied[i]);
     if (w) {
       begin(w, NULL, '{');
-      string(w, "disposition", replaced ? "overridden" : x->allowed[i] ? "kept-allowed" : "kept-service-not-started");
+      string(w, "disposition", state == FEMU_EXEC_REPLACED ? "overridden" : state == FEMU_EXEC_ALLOWED ? "kept-allowed" : "kept-service-not-started");
       string(w, "name", routes[i].key);
       string(w, "service", names[routes[i].service]);
       string(w, "value", x->values[i]);
       end(w, '}');
     } else {
-      const char *what = replaced ? "replaced by this run's value" : x->allowed[i] ? "kept (allowed)" :
-        refused(x, i) ? "denied: this run does not start the service" : "kept: this run does not start the service";
+      const char *what = state == FEMU_EXEC_REPLACED ? "replaced by this run's value" : state == FEMU_EXEC_ALLOWED ? "kept (allowed)" :
+        state == FEMU_EXEC_BLOCKED ? "denied: this run does not start the service" : "kept: this run does not start the service";
       printf("  %s=%s (inherited, %s)\n", routes[i].key, x->display[i], what);
     }
   }
@@ -1171,29 +1196,21 @@ static void environment(writer *w, const execution *x) {
   } else printf("  inherited emulator variables of services this run does not start: %s\n", policy);
 }
 
-static bool outside_export(femu_slice_t path) {
-  if (path.len && path.ptr[0] == '/') return true;
-  for (size_t i = 0; i + 1 < path.len; ++i)
-    if ((!i || path.ptr[i - 1] == '/') && path.ptr[i] == '.' && path.ptr[i + 1] == '.' &&
-        (i + 2 == path.len || path.ptr[i + 2] == '/')) return true;
-  return false;
-}
-
 static const char *section_problem(const femu_json_val_t *section, const char *name, char *detail, size_t cap) {
+  const femu_json_val_t *path = field(section, "path"), *meta = field(section, "metadata_file");
+  uint32_t issue = femu_exec_section_shape(section->kind == FEMU_JSON_OBJECT, path && path->kind == FEMU_JSON_STRING,
+                                           meta != NULL, meta && meta->kind == FEMU_JSON_STRING);
   const char *why = NULL;
-  if (section->kind != FEMU_JSON_OBJECT) why = "is not an object";
+  if (issue == FEMU_EXEC_SECTION_TYPE) why = "is not an object";
+  else if (issue == FEMU_EXEC_SECTION_PATH) why = "has no string \"path\"";
+  else if (issue == FEMU_EXEC_SECTION_META) why = "has a non-string \"metadata_file\"";
   else {
-    const femu_json_val_t *path = field(section, "path"), *meta = field(section, "metadata_file");
-    if (!path || path->kind != FEMU_JSON_STRING) why = "has no string \"path\"";
-    else if (meta && meta->kind != FEMU_JSON_STRING) why = "has a non-string \"metadata_file\"";
-    else {
-      bool bad_path = !path->u.str_val.len || outside_export(path->u.str_val);
-      if (!bad_path && (!meta || !outside_export(meta->u.str_val))) return NULL;
-      femu_slice_t value = (bad_path ? path : meta)->u.str_val;
-      snprintf(detail, cap, "the %s section of the export manifest names the %s \"%.*s\", which is not inside the export directory",
-               name, bad_path ? "path" : "metadata file", (int)value.len, (const char *)value.ptr);
-      return detail;
-    }
+    bool bad_path = !path->u.str_val.len || femu_exec_outside_export(path->u.str_val.ptr, path->u.str_val.len);
+    if (!bad_path && (!meta || !meta->u.str_val.len || !femu_exec_outside_export(meta->u.str_val.ptr, meta->u.str_val.len))) return NULL;
+    femu_slice_t value = (bad_path ? path : meta)->u.str_val;
+    femu_format_bounded(detail, cap, "the %s section of the export manifest names the %s \"%.*s\", which is not inside the export directory",
+             name, bad_path ? "path" : "metadata file", (int)value.len, (const char *)value.ptr);
+    return detail;
   }
   snprintf(detail, cap, "the %s section of the export manifest %s", name, why);
   return detail;
@@ -1201,10 +1218,12 @@ static const char *section_problem(const femu_json_val_t *section, const char *n
 
 static const char *manifest_problem(femu_slice_t data, femu_arena_t *arena, char *detail, size_t cap) {
   femu_json_val_t doc;
-  if (femu_json_parse(data, arena, &doc) != FEMU_JSON_OK) return "invalid export manifest JSON";
-  if (doc.kind != FEMU_JSON_OBJECT) return "the export manifest is not a JSON object";
-  const femu_json_val_t *version = field(&doc, "version");
-  if (!version || version->kind != FEMU_JSON_STRING) return "the export manifest has no string \"version\"";
+  bool parsed = femu_json_parse(data, arena, &doc) == FEMU_JSON_OK;
+  const femu_json_val_t *version = parsed ? field(&doc, "version") : NULL;
+  uint32_t issue = femu_exec_manifest_shape(parsed, parsed && doc.kind == FEMU_JSON_OBJECT, version && version->kind == FEMU_JSON_STRING);
+  if (issue == FEMU_EXEC_INVALID_JSON) return "invalid export manifest JSON";
+  if (issue == FEMU_EXEC_NOT_OBJECT) return "the export manifest is not a JSON object";
+  if (issue == FEMU_EXEC_NO_VERSION) return "the export manifest has no string \"version\"";
   const char *products[] = {"firestore", "auth", "storage", "database", "dataconnect", "fireemu", NULL};
   for (size_t i = 0; products[i]; ++i) {
     const char *name = products[i];
@@ -1222,22 +1241,25 @@ static const char *manifest_problem(femu_slice_t data, femu_arena_t *arena, char
     for (size_t j = 0; j < dbs->u.array_val.count; ++j) {
       const femu_json_val_t *item = &dbs->u.array_val.items[j];
       const femu_json_val_t *db = item->kind == FEMU_JSON_OBJECT ? field(item, "database") : NULL;
-      if (!db || db->kind != FEMU_JSON_STRING) return "a fireemu.firestoreDatabases entry has no string \"database\"";
-      if (!db->u.str_val.len || femu_slice_eq(db->u.str_val, femu_slice_from_cstr("(default)")))
-        return "the default database belongs in the official firestore section";
+      bool string = db && db->kind == FEMU_JSON_STRING;
+      uint32_t database = femu_exec_database(string, string ? db->u.str_val.len : 0,
+                                              string && femu_slice_eq(db->u.str_val, femu_slice_from_cstr("(default)")));
+      if (database == FEMU_EXEC_NO_DATABASE) return "a fireemu.firestoreDatabases entry has no string \"database\"";
+      if (database == FEMU_EXEC_DEFAULT_DB) return "the default database belongs in the official firestore section";
       const char *problem = section_problem(item, "firestore", detail, cap);
       if (problem) return problem;
     }
   }
   /* Match artifact_read_manifest in the Auth importer. */
   const femu_json_val_t *auth = field(&doc, "auth");
-  if (!auth) return "the export manifest has no auth section";
-  if (doc.u.object_val.count != 2 || auth->u.object_val.count != 2)
-    return "expected only version and auth with path and version in the export manifest";
-  const femu_json_val_t *auth_version = field(auth, "version");
-  if (!auth_version || auth_version->kind != FEMU_JSON_STRING) return "missing string version in the auth section";
-  if (!femu_slice_eq(field(auth, "path")->u.str_val, femu_slice_from_cstr("auth_export")))
-    return "the auth path must be auth_export";
+  const femu_json_val_t *auth_version = field(auth, "version"), *auth_path = field(auth, "path");
+  uint32_t state = femu_exec_auth_section(auth != NULL, doc.u.object_val.count, auth ? auth->u.object_val.count : 0,
+                                           auth_version && auth_version->kind == FEMU_JSON_STRING,
+                                           auth_path && femu_slice_eq(auth_path->u.str_val, femu_slice_from_cstr("auth_export")));
+  if (state == FEMU_EXEC_NO_AUTH) return "the export manifest has no auth section";
+  if (state == FEMU_EXEC_AUTH_FIELDS) return "expected only version and auth with path and version in the export manifest";
+  if (state == FEMU_EXEC_AUTH_VERSION) return "missing string version in the auth section";
+  if (state == FEMU_EXEC_AUTH_PATH) return "the auth path must be auth_export";
   return NULL;
 }
 
@@ -1246,19 +1268,22 @@ static bool check_import(execution *x, const char *cwd, const char *dir) {
   x->resolved = !strcmp(x->import_dir, ".") ? strdup(cwd) : absolute_path(x->import_dir);
   if (!x->resolved) return false;
   struct stat st;
-  if (lstat(dir, &st)) {
-    int e = errno;
-    if (e == ENOENT && x->export_dir) {
+  bool exists = !lstat(dir, &st);
+  int saved = exists ? 0 : errno;
+  uint32_t kind = femu_exec_import_entry(exists, saved == ENOENT, x->export_dir != NULL,
+                                         exists && S_ISDIR(st.st_mode), exists && S_ISLNK(st.st_mode));
+  if (!exists) {
+    if (kind == FEMU_EXEC_CHECK_EXPORT) {
       char *dest = absolute_path(x->export_dir);
       if (!dest) return false;
       bool same = !strcmp(x->resolved, dest);
       free(dest);
       if (same) return true;
     }
-    return asprintf(&x->import_error, "import: %s: cannot inspect it: %s (os error %d)", dir, strerror(e), e) >= 0;
+    return asprintf(&x->import_error, "import: %s: cannot inspect it: %s (os error %d)", dir, strerror(saved), saved) >= 0;
   }
-  if (!S_ISDIR(st.st_mode))
-    return asprintf(&x->import_error, "import: %s: %s", dir, S_ISLNK(st.st_mode) ?
+  if (kind != FEMU_EXEC_IMPORT_DIR)
+    return asprintf(&x->import_error, "import: %s: %s", dir, kind == FEMU_EXEC_IMPORT_LINK ?
                     "it is a symlink, which an import never follows" : "it is not a directory") >= 0;
   int root = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   DIR *entries = root < 0 ? NULL : fdopendir(root);
@@ -1297,7 +1322,9 @@ static bool check_import(execution *x, const char *cwd, const char *dir) {
         return false;
       }
       size_t n = fread(data, 1, cap, stream);
-      why = ferror(stream) ? "cannot read the export manifest" : n == cap ? "the export manifest exceeds 4 MiB" :
+      uint32_t read_result = femu_exec_manifest_read(ferror(stream) != 0, n);
+      why = read_result == FEMU_EXEC_MANIFEST_IO ? "cannot read the export manifest" :
+        read_result == FEMU_EXEC_MANIFEST_TOO_BIG ? "the export manifest exceeds 4 MiB" :
         manifest_problem(femu_slice_from_bytes(data, n), &arena, detail, sizeof(detail));
       femu_arena_destroy(&arena);
       free(data);
@@ -1312,16 +1339,18 @@ static bool check_text_file(execution *x, const char *cwd) {
   x->text_file = *path ? absolute_path(path) : strdup("");
   if (!x->text_file) return false;
   const char *slash = x->canonical ? strrchr(x->canonical, '/') : NULL;
-  if (slash && *path != '/' && cwd) {
-    int n = (int)(slash - x->canonical);
-    if (((size_t)n != strlen(cwd) || strncmp(cwd, x->canonical, (size_t)n)) &&
-        asprintf(&x->text_warning, "firestore.textIndexDefinitionFile is written as %s in %s, which is in %.*s; a path in the canonical configuration resolves against the working directory (%s), so this run reads %s, and a run from %.*s would read %.*s/%s",
+  int n = slash ? (int)(slash - x->canonical) : 0;
+  bool same = slash && cwd && (size_t)n == strlen(cwd) && !strncmp(cwd, x->canonical, (size_t)n);
+  if (femu_exec_text_warning(slash != NULL, *path == '/', cwd != NULL, same)) {
+    if (asprintf(&x->text_warning, "firestore.textIndexDefinitionFile is written as %s in %s, which is in %.*s; a path in the canonical configuration resolves against the working directory (%s), so this run reads %s, and a run from %.*s would read %.*s/%s",
                  path, slash + 1, n, x->canonical, cwd, x->text_file, n, x->canonical, n, x->canonical, path) < 0) return false;
   }
-  if (!x->started[FS]) return true;
   struct stat st;
-  if (!stat(path, &st)) {
-    if (!S_ISREG(st.st_mode)) return asprintf(&x->text_error, "text index file %s: not a regular file", path) >= 0;
+  bool inspected = x->started[FS] && !stat(path, &st);
+  uint32_t probe = femu_exec_text_probe(x->started[FS], inspected, inspected && S_ISREG(st.st_mode));
+  if (probe == FEMU_EXEC_SKIP_TEXT) return true;
+  if (probe == FEMU_EXEC_TEXT_TYPE) return asprintf(&x->text_error, "text index file %s: not a regular file", path) >= 0;
+  if (probe == FEMU_EXEC_OPEN_TEXT) {
     int fd = open(path, O_RDONLY | O_NONBLOCK);
     if (fd >= 0) { close(fd); return true; }
   }
@@ -1336,7 +1365,7 @@ static void plan_json(const execution *x, const char *cwd) {
   begin(w, "configuration", '{');
   string(w, "canonical", x->canonical);
   string(w, "firebaseJson", x->firebase_path);
-  string(w, "summary", summary(x));
+  string(w, "summary", x->description);
   string(w, "workingDirectory", cwd);
   end(w, '}');
   begin(w, "developmentDefaults", '[');
@@ -1360,10 +1389,11 @@ static void plan_json(const execution *x, const char *cwd) {
   if (x->import_error) string(w, NULL, x->import_error);
   if (*x->denial) string(w, NULL, x->denial);
   end(w, ']');
-  if (x->up_mode) string(w, "exec", NULL);
+  uint32_t command = femu_exec_command(true, x->up_mode, x->script != NULL);
+  if (command == FEMU_EXEC_NO_COMMAND) string(w, "exec", NULL);
   else {
     begin(w, "exec", '{');
-    if (x->script) string(w, "script", x->script);
+    if (command == FEMU_EXEC_SHELL) string(w, "script", x->script);
     else {
       begin(w, "argv", '[');
       for (char **p = x->command; *p; ++p) string(w, NULL, *p);
@@ -1446,7 +1476,7 @@ static void plan_json(const execution *x, const char *cwd) {
     end(w, '}');
   }
   end(w, ']');
-  item(w, "planVersion");
+  item(w, "planVersion", FEMU_EXEC_WRITER_VALUE);
   putchar('1');
   boolean(w, "productionExact", x->cfg.profile.production_exact);
   string(w, "profile", femu_profile_name(x->cfg.profile.kind));
@@ -1492,14 +1522,15 @@ static void print_one_line(const char *text) {
 
 static void plan_text(const execution *x, const char *cwd) {
   printf("fireemu plan (%s)\nproject:         %s (%s)\nprofile:         %s%s\nconfiguration:   %s\n",
-         x->up_mode ? "up" : "exec", x->id, x->source, femu_profile_name(x->cfg.profile.kind), x->cfg.profile.production_exact ? ", productionExact" : "", summary(x));
+         x->up_mode ? "up" : "exec", x->id, x->source, femu_profile_name(x->cfg.profile.kind), x->cfg.profile.production_exact ? ", productionExact" : "", x->description);
   if (cwd) printf("working dir:     %s\n", cwd);
   overrides(NULL, x);
-  if (x->script) {
+  uint32_t command = femu_exec_command(false, x->up_mode, x->script != NULL);
+  if (command == FEMU_EXEC_SHELL) {
     fputs("script:          ", stdout);
     display(x->script);
     putchar('\n');
-  } else if (!x->up_mode) {
+  } else if (command == FEMU_EXEC_ARGV) {
     printf("command:        ");
     for (char **p = x->command; *p; ++p) {
       putchar(' ');
@@ -1569,16 +1600,17 @@ static bool check_functions(const execution *run, function_plan *x) {
     x->function_source = x->absolute_source;
   struct stat st;
   x->missing_function_source = stat(x->function_source, &st) || !S_ISDIR(st.st_mode);
-  if (x->missing_function_source)
+  uint32_t runner = femu_exec_runner(x->missing_function_source, run->cfg.functions_runner != NULL, x->is_python);
+  if (runner == FEMU_EXEC_MISSING_SOURCE)
     return asprintf(&x->function_error, "the Functions codebase \"%s\": source \"%s\" is not a directory", x->name,
                     x->function_source) >= 0;
-  if (run->cfg.functions_runner) {
+  if (runner == FEMU_EXEC_CUSTOM) {
     char dir[PATH_MAX], executable[PATH_MAX];
     if (realpath(x->function_source, dir) && femu_resolve_custom_runner(run->cfg.functions_runner[0], dir, executable))
       return true;
     return asprintf(&x->function_error, "the Functions codebase \"%s\": functions.runner executable not found or not executable", x->name) >= 0;
   }
-  if (x->is_python) {
+  if (runner == FEMU_EXEC_PYTHON) {
     char error[8192];
     if (!femu_python_preflight(original_source, runtime, &x->python, error, sizeof error))
       return asprintf(&x->function_error, "the Functions codebase \"%s\": %s", x->name, error) >= 0;
@@ -1602,12 +1634,14 @@ static int execute(execution *x) {
   int result = load_configuration(x);
   if (result) return result;
   if (x->inspect && femu_inspect_runner(x->cfg.functions_runner)) return 1;
-  if (x->write_indexes && x->cfg.profile.kind != FEMU_PROFILE_STRICT) {
+  uint32_t requirements = femu_exec_start_requirements(x->write_indexes != NULL, x->cfg.profile.kind == FEMU_PROFILE_STRICT,
+                                                        x->seed_ready != NULL, x->seed != NULL, x->ready != NULL);
+  if (requirements == FEMU_EXEC_PROFILE_ERROR) {
     fprintf(stderr, "error: --write-missing-indexes requires the strict profile (the emulator profile assumes all composite indexes)\n");
     return 1;
   }
-  if (x->seed_ready && !x->seed) return usage("--seed-ready-file requires --seed");
-  if (x->seed_ready && x->ready) {
+  if (requirements == FEMU_EXEC_SEED_ERROR) return usage("--seed-ready-file requires --seed");
+  if (requirements == FEMU_EXEC_COMPARE_FILES) {
     char *a = resolved_output(x->ready), *b = resolved_output(x->seed_ready);
     bool same = a && b && !strcmp(a, b);
     bool failed = !a || !b;
@@ -1629,8 +1663,7 @@ static int execute(execution *x) {
     }
     bool checked = true;
     if (x->import_dir) {
-      size_t length = strlen(x->import_dir);
-      while (length > 1 && x->import_dir[length - 1] == '/') --length;
+      size_t length = femu_exec_import_length((const uint8_t *)x->import_dir, strlen(x->import_dir));
       char *dir = strndup(x->import_dir, length);
       checked = dir && check_import(x, cwd, dir);
       free(dir);
@@ -1650,11 +1683,14 @@ static int execute(execution *x) {
     if (x->text_error) fprintf(stderr, "error: %s\n", x->text_error);
     if (x->import_error) fprintf(stderr, "error: %s\n", x->import_error);
   }
-  if (*x->denial) {
+  uint32_t outcome = femu_exec_outcome(*x->denial != 0, x->plan, x->text_error != NULL, x->hosting_error != NULL,
+                                        x->import_error != NULL, x->function_error);
+  if (outcome == FEMU_EXEC_REFUSAL) {
     fprintf(stderr, "error: %s\n", x->denial);
     return 1;
   }
-  if (x->plan) return x->text_error || x->hosting_error || x->import_error || x->function_error ? 1 : 0;
+  if (outcome == FEMU_EXEC_PLAN_FAILED) return 1;
+  if (outcome == FEMU_EXEC_PLAN_OK) return 0;
   if (!x->quiet) {
     for (size_t i = 0; i < ROUTES; ++i)
       if (x->warnings[i] && !x->started[routes[i].service]) fprintf(stderr, "warning: %s\n", x->warnings[i]);
@@ -1664,7 +1700,9 @@ static int execute(execution *x) {
 
 int femu_cli_exec(int argc, char **argv) {
   execution x = {0};
-  x.up = calloc((size_t)argc + 8, sizeof(char *));
+  size_t capacity = femu_cli_reserve_size((size_t)argc, 8U, SIZE_MAX);
+  if (!capacity) return 1;
+  x.up = calloc(capacity, sizeof(char *));
   if (!x.up) return 1;
   x.allow_list = calloc((size_t)argc, sizeof(char *));
   int rc = x.allow_list ? parse(&x, argc, argv) : 1;

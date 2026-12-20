@@ -6,6 +6,9 @@
 #include <string.h>
 
 #include "femu_arena.h"
+#include "femu_eventarc_rules.h"
+#include "femu_eventarc_registry_impl.h"
+#include "femu_eventarc_template.h"
 
 static char *ea_strdup_n(const char *s, size_t n) {
   char *out = malloc(n + 1U);
@@ -38,27 +41,16 @@ void femu_ea_buf_free(femu_ea_buf_t *b) {
 
 static bool ea_buf_reserve(femu_ea_buf_t *b, size_t extra) {
   if (b->oom) return false;
-  if (extra > SIZE_MAX - b->len - 1U) {
-    b->oom = true;
-    return false;
-  }
-  size_t need = b->len + extra + 1U;
-  if (need <= b->cap) return true;
-  size_t ncap = b->cap ? b->cap : 128U;
-  while (ncap < need) {
-    if (ncap > SIZE_MAX / 2U) {
-      ncap = need;
-      break;
-    }
-    ncap *= 2U;
-  }
-  char *nb = realloc(b->buf, ncap);
+  uint64_t ncap = 0U;
+  uint32_t plan = femu_ea_buf_plan(b->len, extra, b->cap, SIZE_MAX, &ncap);
+  if (plan == 0U) return true;
+  char *nb = plan == 1U ? realloc(b->buf, (size_t)ncap) : NULL;
   if (!nb) {
     b->oom = true;
     return false;
   }
   b->buf = nb;
-  b->cap = ncap;
+  b->cap = (size_t)ncap;
   return true;
 }
 
@@ -103,24 +95,15 @@ void femu_ea_buf_printf(femu_ea_buf_t *b, const char *fmt, ...) {
 
 void femu_ea_buf_put_json_str(femu_ea_buf_t *b, const char *s, size_t n) {
   femu_ea_buf_putc(b, '"');
-  for (size_t i = 0U; i < n; i++) {
-    unsigned char ch = (unsigned char)s[i];
-    switch (ch) {
-      case '"': femu_ea_buf_puts(b, "\\\""); break;
-      case '\\': femu_ea_buf_puts(b, "\\\\"); break;
-      case '\b': femu_ea_buf_puts(b, "\\b"); break;
-      case '\f': femu_ea_buf_puts(b, "\\f"); break;
-      case '\n': femu_ea_buf_puts(b, "\\n"); break;
-      case '\r': femu_ea_buf_puts(b, "\\r"); break;
-      case '\t': femu_ea_buf_puts(b, "\\t"); break;
-      default:
-        if (ch < 0x20U) {
-          femu_ea_buf_printf(b, "\\u%04x", (unsigned)ch);
-        } else {
-          femu_ea_buf_putc(b, (char)ch);
-        }
-        break;
-    }
+  size_t at = 0U;
+  while (at < n) {
+    uint8_t escape[6] = {0};
+    size_t end;
+    size_t bytes = femu_ea_json_piece((const uint8_t *)s, n, at, &end, escape);
+    if (end != at) femu_ea_buf_put_bytes(b, s + at, end - at);
+    if (!bytes) break;
+    femu_ea_buf_put_bytes(b, escape, bytes);
+    at = end + 1U;
   }
   femu_ea_buf_putc(b, '"');
 }
@@ -144,11 +127,12 @@ void femu_ea_buf_put_json_val(femu_ea_buf_t *b, const femu_json_val_t *v) {
       femu_ea_buf_printf(b, "%llu", (unsigned long long)v->u.uint64_val);
       break;
     case FEMU_JSON_DOUBLE: {
-      char num[64];
-      int n = snprintf(num, sizeof(num), "%.17g", v->u.double_val);
-      if (n > 0 && (size_t)n < sizeof(num)) {
-        femu_ea_buf_put_bytes(b, num, (size_t)n);
-        if (!strchr(num, '.') && !strchr(num, 'e') && !strchr(num, 'E')) {
+      char num[FEMU_JSON_F64_MAX_BYTES];
+      size_t n = femu_json_format_f64(v->u.double_val, num);
+      if (n > 0U && n < sizeof(num)) {
+        femu_ea_buf_put_bytes(b, num, n);
+        const uint8_t *digits = (const uint8_t *)num;
+        if (!femu_ea_has_either(digits, n, '.', 'e') && !femu_ea_has_either(digits, n, 'E', 'E')) {
           femu_ea_buf_puts(b, ".0");
         }
       }
@@ -191,7 +175,7 @@ static void ea_kv_array_free(femu_ea_kv_t *arr, size_t n) {
 static bool ea_kv_set(femu_ea_kv_t **arr, size_t *count, size_t *cap,
                       const char *key, size_t klen, const char *val, size_t vlen) {
   for (size_t i = 0U; i < *count; i++) {
-    if ((*arr)[i].key_len == klen && (klen == 0U || memcmp((*arr)[i].key, key, klen) == 0)) {
+    if (femu_ea_same_text((const uint8_t *)(*arr)[i].key, (*arr)[i].key_len, (const uint8_t *)key, klen)) {
       char *nv = ea_strdup_n(val, vlen);
       if (!nv) return false;
       free((*arr)[i].val);
@@ -201,11 +185,12 @@ static bool ea_kv_set(femu_ea_kv_t **arr, size_t *count, size_t *cap,
     }
   }
   if (*count == *cap) {
-    size_t ncap = *cap ? *cap * 2U : 8U;
-    femu_ea_kv_t *na = realloc(*arr, ncap * sizeof(*na));
+    uint64_t ncap = 0U;
+    if (!femu_ea_next_cap(*cap, 8U, SIZE_MAX / sizeof(**arr), &ncap)) return false;
+    femu_ea_kv_t *na = realloc(*arr, (size_t)ncap * sizeof(*na));
     if (!na) return false;
     *arr = na;
-    *cap = ncap;
+    *cap = (size_t)ncap;
   }
   char *nk = ea_strdup_n(key, klen);
   char *nv = ea_strdup_n(val, vlen);
@@ -234,81 +219,54 @@ void femu_ea_published_event_free(femu_ea_published_event_t *ev) {
 bool femu_ea_route_emulator(const char *path, femu_ea_route_t *out) {
   memset(out, 0, sizeof(*out));
   if (!path) return false;
-  if (strcmp(path, "/google/getTriggers") == 0) {
+  const uint8_t *s = (const uint8_t *)path;
+  size_t plen = strlen(path);
+  if (femu_ea_same_text(s, plen, EA_LIT("/google/getTriggers"))) {
     out->kind = FEMU_EA_ROUTE_GET_TRIGGERS;
     return true;
   }
-  if (strcmp(path, "/google/publishEvents") == 0) {
+  if (femu_ea_same_text(s, plen, EA_LIT("/google/publishEvents"))) {
     out->kind = FEMU_EA_ROUTE_PUBLISH;
     snprintf(out->channel, sizeof(out->channel), "%s", FEMU_EA_GOOGLE_CHANNEL);
     out->has_project = false;
     return true;
   }
-  size_t plen = strlen(path);
-  static const char k_pub_suffix[] = ":publishEvents";
-  size_t slen = sizeof(k_pub_suffix) - 1U;
-  if (plen > slen && strcmp(path + plen - slen, k_pub_suffix) == 0) {
-    const char *p = path;
-    while (*p == '/') p++;
-    size_t rlen = (size_t)((path + plen - slen) - p);
-    /* Expect projects/{project}/locations/{location}/channels/{channel} */
-    const char *parts[7];
-    size_t lens[7];
-    size_t np = 0U;
-    size_t pos = 0U;
-    while (pos <= rlen && np < 7U) {
-      size_t start = pos;
-      while (pos < rlen && p[pos] != '/') pos++;
-      parts[np] = p + start;
-      lens[np] = pos - start;
-      np++;
-      if (pos == rlen) break;
-      pos++;
-    }
-    if (np == 6U &&
-        lens[0] == 8U && memcmp(parts[0], "projects", 8U) == 0 && lens[1] > 0U &&
-        lens[2] == 9U && memcmp(parts[2], "locations", 9U) == 0 && lens[3] > 0U &&
-        lens[4] == 8U && memcmp(parts[4], "channels", 8U) == 0 && lens[5] > 0U &&
-        lens[1] < sizeof(out->project) && rlen < sizeof(out->channel)) {
-      out->kind = FEMU_EA_ROUTE_PUBLISH;
-      memcpy(out->project, parts[1], lens[1]);
-      out->project[lens[1]] = '\0';
-      out->has_project = true;
-      memcpy(out->channel, p, rlen);
-      out->channel[rlen] = '\0';
-      return true;
-    }
+  const size_t suffix = sizeof(":publishEvents") - 1U;
+  if (plen > suffix && femu_ea_match_at(s, plen, plen - suffix, EA_LIT(":publishEvents"))) {
+    size_t end = plen - suffix;
+    size_t lead = femu_ea_skip_byte(s, 0U, end, '/');
+    size_t project = femu_ea_resource_end(s, end, lead, EA_LIT("projects/"));
+    if (!project) return false;
+    size_t location = femu_ea_resource_end(s, end, project, EA_LIT("/locations/"));
+    if (!location || femu_ea_resource_end(s, end, location, EA_LIT("/channels/")) != end) return false;
+    size_t start = lead + sizeof("projects/") - 1U;
+    size_t project_len = project - start;
+    size_t channel_len = end - lead;
+    if (!femu_ea_text_fits(project_len, sizeof(out->project)) || !femu_ea_text_fits(channel_len, sizeof(out->channel))) return false;
+    out->kind = FEMU_EA_ROUTE_PUBLISH;
+    memcpy(out->project, s + start, project_len);
+    out->project[project_len] = '\0';
+    out->has_project = true;
+    memcpy(out->channel, s + lead, channel_len);
+    out->channel[channel_len] = '\0';
+    return true;
+  }
+  bool is_remove = femu_ea_match_at(s, plen, 0U, EA_LIT("/emulator/v1/remove/projects/"));
+  if (!is_remove && !femu_ea_match_at(s, plen, 0U, EA_LIT("/emulator/v1/projects/"))) return false;
+  size_t start = is_remove ? sizeof("/emulator/v1/remove/projects/") - 1U : sizeof("/emulator/v1/projects/") - 1U;
+  size_t sep = femu_ea_find_text(s, plen, start, EA_LIT("/triggers/"));
+  bool found = sep < plen;
+  size_t trigger = found ? sep + sizeof("/triggers/") - 1U : plen;
+  if (!femu_ea_trigger_path_ok(found, sep - start, plen - trigger, sizeof(out->project), sizeof(out->trigger))) {
     return false;
   }
-  static const char k_rem_prefix[] = "/emulator/v1/remove/projects/";
-  static const char k_reg_prefix[] = "/emulator/v1/projects/";
-  bool is_remove = false;
-  const char *rest = NULL;
-  if (strncmp(path, k_rem_prefix, sizeof(k_rem_prefix) - 1U) == 0) {
-    is_remove = true;
-    rest = path + (sizeof(k_rem_prefix) - 1U);
-  } else if (strncmp(path, k_reg_prefix, sizeof(k_reg_prefix) - 1U) == 0) {
-    is_remove = false;
-    rest = path + (sizeof(k_reg_prefix) - 1U);
-  }
-  if (rest) {
-    const char *sep = strstr(rest, "/triggers/");
-    if (sep && sep > rest) {
-      size_t proj_len = (size_t)(sep - rest);
-      const char *trig = sep + 10U;
-      size_t trig_len = strlen(trig);
-      if (trig_len > 0U && proj_len < sizeof(out->project) && trig_len < sizeof(out->trigger)) {
-        out->kind = is_remove ? FEMU_EA_ROUTE_REMOVE : FEMU_EA_ROUTE_REGISTER;
-        memcpy(out->project, rest, proj_len);
-        out->project[proj_len] = '\0';
-        out->has_project = true;
-        memcpy(out->trigger, trig, trig_len);
-        out->trigger[trig_len] = '\0';
-        return true;
-      }
-    }
-  }
-  return false;
+  out->kind = is_remove ? FEMU_EA_ROUTE_REMOVE : FEMU_EA_ROUTE_REGISTER;
+  memcpy(out->project, s + start, sep - start);
+  out->project[sep - start] = '\0';
+  out->has_project = true;
+  memcpy(out->trigger, s + trigger, plen - trigger);
+  out->trigger[plen - trigger] = '\0';
+  return true;
 }
 
 void femu_ea_parsed_trigger_free(femu_ea_parsed_trigger_t *p) {
@@ -322,22 +280,9 @@ void femu_ea_parsed_trigger_free(femu_ea_parsed_trigger_t *p) {
   memset(p, 0, sizeof(*p));
 }
 
-static bool has_control_char(const char *s, size_t n) {
-  for (size_t i = 0U; i < n; i++) {
-    unsigned char ch = (unsigned char)s[i];
-    if (ch < 0x20U || ch == 0x7FU) return true;
-    /* UTF-8 C1 control characters U+0080..U+009F are 0xC2 0x80..0x9F */
-    if (ch == 0xC2U && i + 1U < n) {
-      unsigned char b2 = (unsigned char)s[i + 1U];
-      if (b2 >= 0x80U && b2 <= 0x9FU) return true;
-    }
-  }
-  return false;
-}
-
 static bool validate_field(const char *name, const char *val, size_t len, size_t max_len,
                            char *err, size_t err_cap) {
-  if (len == 0U || len > max_len || has_control_char(val, len)) {
+  if (!femu_ea_field_valid((const uint8_t *)val, len, max_len)) {
     snprintf(err, err_cap, "Eventarc trigger %s is invalid.", name);
     return false;
   }
@@ -346,15 +291,15 @@ static bool validate_field(const char *name, const char *val, size_t len, size_t
 
 static bool canonical_channel(const char *project, const char *channel, size_t clen,
                               char **out, char *err, size_t err_cap) {
-  if (clen == 6U && memcmp(channel, FEMU_EA_GOOGLE_CHANNEL, 6U) == 0) {
-    *out = ea_strdup(FEMU_EA_GOOGLE_CHANNEL);
-    return *out != NULL;
-  }
-  if (clen >= 9U && memcmp(channel, "projects/", 9U) == 0) {
+  const uint8_t *ch = (const uint8_t *)channel;
+  uint32_t form = femu_ea_channel_form(clen, femu_ea_match_at(ch, clen, 0U, EA_LIT(FEMU_EA_GOOGLE_CHANNEL)),
+                                       femu_ea_match_at(ch, clen, 0U, EA_LIT("projects/")),
+                                       femu_ea_match_at(ch, clen, 0U, EA_LIT("locations/")), project[0] != '\0');
+  if (form <= 1U) {
     *out = ea_strdup_n(channel, clen);
     return *out != NULL;
   }
-  if (clen >= 10U && memcmp(channel, "locations/", 10U) == 0 && project[0] != '\0') {
+  if (form == 2U) {
     size_t plen = strlen(project);
     size_t need = 9U + plen + 1U + clen;
     char *buf = malloc(need + 1U);
@@ -381,7 +326,7 @@ bool femu_ea_parse_trigger(const char *project, const char *trigger, const uint8
   if (!validate_field("trigger name", trigger, strlen(trigger), FEMU_EA_MAX_TRIGGER_NAME_BYTES, err, err_cap)) {
     return false;
   }
-  if (body_len > FEMU_EA_MAX_TRIGGER_DEFINITION_BYTES) {
+  if (!femu_ea_definition_fits(body_len, FEMU_EA_MAX_TRIGGER_DEFINITION_BYTES)) {
     return ea_set_err(err, err_cap, "Eventarc trigger definition is too large.");
   }
   if (!femu_utf8_validate(body, body_len)) {
@@ -390,34 +335,25 @@ bool femu_ea_parse_trigger(const char *project, const char *trigger, const uint8
   static const char k_ph[] = "${PROJECT_ID}";
   const size_t ph_len = sizeof(k_ph) - 1U;
   const size_t proj_len = strlen(project);
-  size_t ph_count = 0U;
-  for (size_t i = 0U; i + ph_len <= body_len;) {
-    if (memcmp(body + i, k_ph, ph_len) == 0) {
-      ph_count++;
-      i += ph_len;
-    } else {
-      i++;
-    }
-  }
+  size_t ph_count = femu_ea_template_count(body, body_len, EA_LIT(k_ph));
   size_t base_len = body_len - ph_count * ph_len;
-  if (ph_count > 0U && proj_len > (FEMU_EA_MAX_TRIGGER_DEFINITION_BYTES - base_len) / ph_count) {
-    return ea_set_err(err, err_cap, "Eventarc trigger definition is too large.");
-  }
-  size_t expanded_len = base_len + ph_count * proj_len;
-  if (expanded_len > FEMU_EA_MAX_TRIGGER_DEFINITION_BYTES) {
+  uint64_t expanded_len = 0U;
+  if (!femu_ea_expansion_fits(base_len, ph_count, proj_len, FEMU_EA_MAX_TRIGGER_DEFINITION_BYTES, &expanded_len)) {
     return ea_set_err(err, err_cap, "Eventarc trigger definition is too large.");
   }
   char *expanded = malloc(expanded_len + 1U);
   if (!expanded) return ea_set_err(err, err_cap, "out of memory");
   size_t wi = 0U;
   for (size_t i = 0U; i < body_len;) {
-    if (i + ph_len <= body_len && memcmp(body + i, k_ph, ph_len) == 0) {
-      memcpy(expanded + wi, project, proj_len);
-      wi += proj_len;
-      i += ph_len;
-    } else {
-      expanded[wi++] = (char)body[i++];
+    size_t at, end;
+    if (!femu_ea_template_piece(body, body_len, i, EA_LIT(k_ph), wi, (size_t)expanded_len, proj_len, &at, &end)) {
+      free(expanded);
+      return ea_set_err(err, err_cap, "Eventarc trigger definition is too large.");
     }
+    if (at > i) memcpy(expanded + wi, body + i, at - i);
+    if (at < body_len) memcpy(expanded + end - proj_len, project, proj_len);
+    wi = end;
+    i = at == body_len ? at : at + ph_len;
   }
   expanded[wi] = '\0';
 
@@ -484,7 +420,7 @@ bool femu_ea_parse_trigger(const char *project, const char *trigger, const uint8
       ea_set_err(err, err_cap, "Eventarc trigger eventFilters must be an object.");
       goto cleanup;
     }
-    if (jflt->u.object_val.count > FEMU_EA_MAX_EVENT_FILTERS) {
+    if (!femu_ea_filter_count_ok(jflt->u.object_val.count)) {
       ea_set_err(err, err_cap, "Eventarc trigger eventFilters are invalid.");
       goto cleanup;
     }
@@ -492,8 +428,8 @@ bool femu_ea_parse_trigger(const char *project, const char *trigger, const uint8
     for (size_t i = 0U; i < jflt->u.object_val.count; i++) {
       femu_slice_t fk = jflt->u.object_val.members[i].key;
       const femu_json_val_t *fv = jflt->u.object_val.members[i].value;
-      if (fk.len == 0U || fk.len > FEMU_EA_MAX_EVENT_FILTER_FIELD_BYTES ||
-          fv->kind != FEMU_JSON_STRING || fv->u.str_val.len > FEMU_EA_MAX_EVENT_FILTER_FIELD_BYTES) {
+      bool text = fv->kind == FEMU_JSON_STRING;
+      if (!femu_ea_filter_ok(fk.len, text, text ? fv->u.str_val.len : 0U, FEMU_EA_MAX_EVENT_FILTER_FIELD_BYTES)) {
         ea_set_err(err, err_cap, "Eventarc trigger eventFilters are invalid.");
         goto cleanup;
       }
@@ -538,12 +474,6 @@ cleanup:
   return ok;
 }
 
-void femu_ea_registry_init(femu_ea_registry_t *reg, size_t max_count, size_t max_bytes) {
-  memset(reg, 0, sizeof(*reg));
-  reg->max_count = max_count ? max_count : FEMU_EA_MAX_REGISTERED_TRIGGERS;
-  reg->max_bytes = max_bytes ? max_bytes : FEMU_EA_MAX_REGISTERED_TRIGGER_BYTES;
-}
-
 static void ea_entry_free(femu_ea_reg_entry_t *e) {
   free(e->project_id);
   free(e->trigger_name);
@@ -572,18 +502,21 @@ void femu_ea_registry_destroy(femu_ea_registry_t *reg) {
 bool femu_ea_registry_register_parsed(femu_ea_registry_t *reg, const char *project, const char *trigger,
                                       femu_ea_parsed_trigger_t *parsed, const char *function_name,
                                       char *err, size_t err_cap) {
-  size_t bytes = strlen(project) + strlen(trigger) + strlen(parsed->event_trigger_json) +
-                 strlen(parsed->display_key) + strlen(parsed->match_key) +
-                 strlen(parsed->match_channel) + (function_name ? strlen(function_name) : 0U);
-  if (reg->count >= reg->max_count || bytes > reg->max_bytes - reg->retained_bytes) {
+  const size_t parts[] = {strlen(project), strlen(trigger), strlen(parsed->event_trigger_json), strlen(parsed->display_key),
+                          strlen(parsed->match_key), strlen(parsed->match_channel), function_name ? strlen(function_name) : 0U};
+  size_t bytes;
+  if (!femu_ea_registry_charge(parts, sizeof(parts) / sizeof(parts[0]), reg->max_bytes, &bytes) ||
+      !femu_ea_registry_admits(reg->count, reg->max_count, bytes, reg->max_bytes, reg->retained_bytes)) {
     return ea_set_err(err, err_cap, "Eventarc trigger registry limit exceeded.");
   }
   if (reg->count == reg->cap) {
-    size_t ncap = reg->cap ? reg->cap * 2U : 16U;
-    femu_ea_reg_entry_t *ne = realloc(reg->entries, ncap * sizeof(*ne));
+    uint64_t ncap = 0U;
+    femu_ea_reg_entry_t *ne = femu_ea_next_cap(reg->cap, 16U, SIZE_MAX / sizeof(*ne), &ncap)
+                                  ? realloc(reg->entries, (size_t)ncap * sizeof(*ne))
+                                  : NULL;
     if (!ne) return ea_set_err(err, err_cap, "out of memory");
     reg->entries = ne;
-    reg->cap = ncap;
+    reg->cap = (size_t)ncap;
   }
   femu_ea_reg_entry_t e;
   memset(&e, 0, sizeof(e));
@@ -624,14 +557,12 @@ static bool ea_json_eq_str(const char *a, const char *b, bool *oom) {
   femu_json_err_t eb = (ea == FEMU_JSON_OK)
                            ? femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(b), &ar, &vb)
                            : FEMU_JSON_ERR_SYNTAX;
-  if (ea == FEMU_JSON_ERR_OOM || eb == FEMU_JSON_ERR_OOM) {
-    if (oom) *oom = true;
-    femu_arena_destroy(&ar);
-    return false;
-  }
-  bool eq = (ea == FEMU_JSON_OK && eb == FEMU_JSON_OK && femu_json_value_eq(&va, &vb));
+  bool parsed = ea == FEMU_JSON_OK && eb == FEMU_JSON_OK;
+  uint32_t same = femu_ea_json_same(ea == FEMU_JSON_ERR_OOM || eb == FEMU_JSON_ERR_OOM, parsed,
+                                    parsed && femu_json_value_eq(&va, &vb));
   femu_arena_destroy(&ar);
-  return eq;
+  if (oom) *oom = same == 2U;
+  return same == 1U;
 }
 
 bool femu_ea_registry_remove_parsed(femu_ea_registry_t *reg, const char *project, const char *trigger,
@@ -645,9 +576,7 @@ bool femu_ea_registry_remove_parsed(femu_ea_registry_t *reg, const char *project
       if (ea_json_eq_str(e->event_trigger_json, parsed->event_trigger_json, &oom)) {
         reg->retained_bytes -= e->retained_bytes;
         ea_entry_free(e);
-        if (i + 1U < reg->count) {
-          memmove(&reg->entries[i], &reg->entries[i + 1U], (reg->count - i - 1U) * sizeof(*e));
-        }
+        memmove(e, e + 1, (size_t)femu_ea_items_after(reg->count, i) * sizeof(*e));
         reg->count--;
         return true;
       }
@@ -681,7 +610,7 @@ bool femu_ea_registry_as_json(const femu_ea_registry_t *reg, char **out_json, si
     qsort(keys, reg->count, sizeof(*keys), cmp_cstr_ptr);
     size_t ucount = 0U;
     for (size_t i = 0U; i < reg->count; i++) {
-      if (ucount == 0U || strcmp(keys[i], keys[ucount - 1U]) != 0) keys[ucount++] = keys[i];
+      if (femu_ea_starts_run(ucount, ucount > 0U && strcmp(keys[i], keys[ucount - 1U]) == 0)) keys[ucount++] = keys[i];
     }
     for (size_t k = 0U; k < ucount; k++) {
       if (k > 0U) femu_ea_buf_putc(&b, ',');
@@ -758,7 +687,7 @@ bool femu_ea_registry_declared_channels_in(const femu_ea_registry_t *reg, const 
   }
   size_t u = 0U;
   for (size_t i = 0U; i < rcount; i++) {
-    if (i > 0U && strcmp(raw[i], raw[i - 1U]) == 0) continue;
+    if (!femu_ea_starts_run(i, i > 0U && strcmp(raw[i], raw[i - 1U]) == 0)) continue;
     res[u] = ea_strdup(raw[i]);
     if (!res[u]) {
       for (size_t j = 0U; j < u; j++) free(res[j]);
@@ -776,7 +705,9 @@ bool femu_ea_registry_declared_channels_in(const femu_ea_registry_t *reg, const 
 
 static const femu_ea_kv_t *ea_kv_find(const femu_ea_kv_t *attrs, size_t n, const char *key, size_t klen) {
   for (size_t i = 0U; i < n; i++) {
-    if (attrs[i].key_len == klen && (klen == 0U || memcmp(attrs[i].key, key, klen) == 0)) return &attrs[i];
+    if (femu_ea_same_text((const uint8_t *)attrs[i].key, attrs[i].key_len, (const uint8_t *)key, klen)) {
+      return &attrs[i];
+    }
   }
   return NULL;
 }
@@ -794,20 +725,22 @@ bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, 
   for (size_t i = 0U; i < reg->count; i++) {
     const femu_ea_reg_entry_t *e = &reg->entries[i];
     if (!e->function_name) continue;
-    size_t et_len = strlen(e->event_type);
-    if (et_len != event_type_len || (et_len > 0U && memcmp(e->event_type, event_type, et_len) != 0) ||
-        strcmp(e->match_channel, channel) != 0) continue;
+    if (!femu_ea_same_text((const uint8_t *)e->event_type, strlen(e->event_type), (const uint8_t *)event_type,
+                           event_type_len) ||
+        strcmp(e->match_channel, channel) != 0) {
+      continue;
+    }
     bool all_match = true;
     for (size_t f = 0U; f < e->filter_count; f++) {
       const femu_ea_kv_t *actual = ea_kv_find(attrs, attr_count, e->filters[f].key, e->filters[f].key_len);
-      if (!actual || actual->val_len != e->filters[f].val_len ||
-          (actual->val_len > 0U && memcmp(actual->val, e->filters[f].val, actual->val_len) != 0)) {
+      if (!actual || !femu_ea_same_text((const uint8_t *)actual->val, actual->val_len,
+                                        (const uint8_t *)e->filters[f].val, e->filters[f].val_len)) {
         all_match = false;
         break;
       }
     }
     if (!all_match) continue;
-    if (found == limit) {
+    if (!femu_ea_match_takes(found, limit)) {
       free(fns);
       if (limit_exceeded) *limit_exceeded = true;
       return false;
@@ -823,21 +756,19 @@ bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, 
   return true;
 }
 
+_Static_assert(FEMU_JSON_NULL == 0 && FEMU_JSON_BOOL == 1 && FEMU_JSON_INT64 == 2 && FEMU_JSON_DOUBLE == 3 &&
+                   FEMU_JSON_STRING == 4 && FEMU_JSON_ARRAY == 5 && FEMU_JSON_OBJECT == 6 && FEMU_JSON_UINT64 == 7,
+               "femu_ea_falsy reads these kinds");
+
 bool femu_ea_missing_type(const femu_json_val_t *event) {
   if (!event || event->kind != FEMU_JSON_OBJECT) return true;
   const femu_json_val_t *t = femu_json_object_get(event, femu_slice_from_cstr("type"));
   if (!t) return true;
-  switch (t->kind) {
-    case FEMU_JSON_NULL: return true;
-    case FEMU_JSON_BOOL: return !t->u.bool_val;
-    case FEMU_JSON_INT64: return t->u.int64_val == 0;
-    case FEMU_JSON_UINT64: return t->u.uint64_val == 0U;
-    case FEMU_JSON_DOUBLE: return t->u.double_val == 0.0;
-    case FEMU_JSON_STRING: return t->u.str_val.len == 0U;
-    case FEMU_JSON_ARRAY:
-    case FEMU_JSON_OBJECT: return false;
-  }
-  return true;
+  bool zero = (t->kind == FEMU_JSON_BOOL && !t->u.bool_val) || (t->kind == FEMU_JSON_INT64 && t->u.int64_val == 0) ||
+              (t->kind == FEMU_JSON_UINT64 && t->u.uint64_val == 0U) ||
+              (t->kind == FEMU_JSON_DOUBLE && t->u.double_val == 0.0) ||
+              (t->kind == FEMU_JSON_STRING && t->u.str_val.len == 0U);
+  return femu_ea_falsy((uint32_t)t->kind, zero);
 }
 
 static const femu_json_val_t *proto_attr_str(const femu_json_val_t *proto, const char *name, const char *kind) {
@@ -883,8 +814,9 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
     return ea_set_err(err, err_cap, "out of memory");
   }
   femu_json_val_t parsed_data;
-  bool is_json_ct = femu_slice_eq(ct, femu_slice_from_cstr("application/json"));
-  bool is_plain_ct = femu_slice_eq(ct, femu_slice_from_cstr("text/plain"));
+  uint32_t form = femu_ea_content_form(femu_slice_eq(ct, femu_slice_from_cstr("application/json")),
+                                       femu_slice_eq(ct, femu_slice_from_cstr("text/plain")));
+  bool is_json_ct = form == 1U;
   bool ok = false;
 
   if (is_json_ct) {
@@ -898,7 +830,7 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
       }
       goto cleanup;
     }
-  } else if (!is_plain_ct) {
+  } else if (form == 0U) {
     snprintf(err, err_cap, "Unsupported content type: %.*s", (int)ct.len, (const char *)ct.ptr);
     goto cleanup;
   }
@@ -985,9 +917,9 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
     for (size_t i = 0U; i < extra->u.object_val.count; i++) {
       femu_slice_t name = extra->u.object_val.members[i].key;
       const femu_json_val_t *val = extra->u.object_val.members[i].value;
-      if ((jtime && femu_slice_eq(name, femu_slice_from_cstr("time"))) ||
-          (jct && femu_slice_eq(name, femu_slice_from_cstr("datacontenttype"))) ||
-          (jsubj && femu_slice_eq(name, femu_slice_from_cstr("subject")))) {
+      if (femu_ea_attribute_taken(jtime != NULL, femu_slice_eq(name, femu_slice_from_cstr("time")), jct != NULL,
+                                  femu_slice_eq(name, femu_slice_from_cstr("datacontenttype")), jsubj != NULL,
+                                  femu_slice_eq(name, femu_slice_from_cstr("subject")))) {
         continue;
       }
       const femu_json_val_t *inner = NULL;
@@ -1004,7 +936,10 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
           if (!inner && !bval) ival = femu_json_object_get(val, femu_slice_from_cstr("ceInteger"));
         }
       }
-      if (bval && bval->kind == FEMU_JSON_BOOL) {
+      uint32_t extra_form = femu_ea_extra_form(bval && bval->kind == FEMU_JSON_BOOL,
+                                               ival && (ival->kind == FEMU_JSON_INT64 || ival->kind == FEMU_JSON_UINT64),
+                                               inner && inner->kind == FEMU_JSON_STRING);
+      if (extra_form == 1U) {
         if (femu_slice_eq(name, femu_slice_from_cstr("data"))) {
           free(out->raw_data);
           out->raw_data = NULL;
@@ -1023,7 +958,7 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
         }
         continue;
       }
-      if (ival && (ival->kind == FEMU_JSON_INT64 || ival->kind == FEMU_JSON_UINT64)) {
+      if (extra_form == 2U) {
         if (femu_slice_eq(name, femu_slice_from_cstr("data"))) {
           free(out->raw_data);
           out->raw_data = NULL;
@@ -1045,7 +980,7 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
         }
         continue;
       }
-      if (!inner || inner->kind != FEMU_JSON_STRING) {
+      if (extra_form == 0U) {
         femu_ea_buf_free(&b);
         snprintf(err, err_cap, "CloudEvent must contain %.*s attribute", (int)name.len, (const char *)name.ptr);
         goto cleanup;
@@ -1113,8 +1048,10 @@ bool femu_ea_accept_verbatim(const femu_json_val_t *event, femu_ea_published_eve
         s = femu_json_object_get(v, femu_slice_from_cstr("ceString"));
         if (!s) s = femu_json_object_get(v, femu_slice_from_cstr("ceTimestamp"));
       }
-      if (!s && v->kind == FEMU_JSON_STRING) s = v;
-      if (s && s->kind == FEMU_JSON_STRING) {
+      uint32_t source = femu_ea_verbatim_source(s != NULL, s && s->kind == FEMU_JSON_STRING,
+                                                v->kind == FEMU_JSON_STRING);
+      if (source == 2U) s = v;
+      if (source != 0U) {
         if (!ea_kv_set(&out->attrs, &out->attr_count, &out->attr_cap,
                        (const char *)name.ptr, name.len,
                        (const char *)s->u.str_val.ptr, s->u.str_val.len)) {

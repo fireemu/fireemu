@@ -71,6 +71,7 @@ static size_t session_bucket_bad_at(_array const uint8_t *s, size_t len)
 
 #include <stdarg.h>
 #include <stdio.h>
+#include "femu_format.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -215,15 +216,8 @@ const char *femu_sessions_project_of_api_key(const femu_session_registry_t *reg,
 
 /* --- Creation --- */
 
-static uint16_t refuse(char *message, size_t cap, uint16_t status, const char *fmt, ...) {
-  if (message != NULL && cap > 0U) {
-    va_list ap;
-    va_start(ap, fmt);
-    (void)vsnprintf(message, cap, fmt, ap);
-    va_end(ap);
-  }
-  return status;
-}
+#define refuse(message, cap, status, ...) \
+  ((void)femu_format_bounded((message), (message) != NULL ? (cap) : 0U, __VA_ARGS__), (status))
 
 /* The reference's `valid_id`: 1 to 63 lowercase letters, digits and dashes, not starting with a dash. */
 static bool valid_id(femu_slice_t s) {
@@ -1145,7 +1139,7 @@ static bool reply_json(femu_server_t *srv, femu_server_route_reply_t *reply, uin
 static bool reply_no_snapshot(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t name) {
   if (!femu_session_snap_name_ok(name)) return route_error(srv, reply, 404U, "NOT_FOUND");
   char message[96U + FEMU_SESSION_SNAPSHOT_NAME_MAX];
-  (void)snprintf(message, sizeof(message), "NOT_FOUND : no snapshot \"%.*s\"", (int)name.len, (const char *)name.ptr);
+  femu_format_bounded(message, sizeof(message), "NOT_FOUND : no snapshot \"%.*s\"", (int)name.len, (const char *)name.ptr);
   return route_error(srv, reply, 404U, message);
 }
 
@@ -1193,7 +1187,7 @@ static bool reply_snapshot_list(femu_server_t *srv, femu_server_route_reply_t *r
 /* Refuses what the session's budget refuses (`snapshot_budget_refusal`). */
 static bool reply_snapshot_budget(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session, size_t retained) {
   char message[256U + FEMU_SESSION_ID_MAX];
-  (void)snprintf(message, sizeof(message),
+  femu_format_bounded(message, sizeof(message),
                  "RESOURCE_EXHAUSTED : session \"%.*s\" already retains %u snapshots (the per-session budget); delete one or capture "
                  "over a name it already holds",
                  (int)session.len, (const char *)session.ptr, (unsigned)retained);
@@ -1203,7 +1197,7 @@ static bool reply_snapshot_budget(femu_server_t *srv, femu_server_route_reply_t 
 static bool reply_snapshot_byte_budget(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session,
                                        uint64_t projected) {
   char message[280U + FEMU_SESSION_ID_MAX];
-  (void)snprintf(message, sizeof(message),
+  femu_format_bounded(message, sizeof(message),
                  "RESOURCE_EXHAUSTED : session \"%.*s\" would retain about %llu bytes across its snapshots "
                  "(the per-session byte budget is %llu bytes); delete or reduce a retained snapshot",
                  (int)session.len, (const char *)session.ptr, (unsigned long long)projected,

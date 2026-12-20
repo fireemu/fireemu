@@ -1,16 +1,14 @@
 #include "femu_rtdb_server_value.h"
-#include "femu_rtdb_bytes.h"
+#include "femu_rtdb_payload_plan.h"
 
-#include <string.h>
-
-#define bytes_are(text, len, lit) femu_rtdb_bytes_is((text), (len), FEMU_RTDB_LIT(lit))
+_Static_assert(FEMU_RTDB_JSON_OBJECT == 5 && FEMU_RTDB_JSON_NUMBER == 2, "sv_increment kinds");
 
 femu_rtdb_err_t femu_rtdb_sv_parse(const femu_rtdb_sv_spec_t *spec, femu_rtdb_sv_t *out) {
   if (spec == NULL) {
     return FEMU_RTDB_ERR_INVALID_SERVER_VALUE;
   }
   if (spec->kind == FEMU_RTDB_JSON_STRING) {
-    if (spec->text == NULL || !bytes_are(spec->text, spec->text_len, "timestamp")) {
+    if (spec->text == NULL || !sv_timestamp(spec->text, spec->text_len)) {
       return FEMU_RTDB_ERR_INVALID_SERVER_VALUE;
     }
     out->kind = FEMU_RTDB_SV_TIMESTAMP;
@@ -18,8 +16,9 @@ femu_rtdb_err_t femu_rtdb_sv_parse(const femu_rtdb_sv_spec_t *spec, femu_rtdb_sv
     return FEMU_RTDB_OK;
   }
   /* `{"increment": <number>}` and nothing else (server_value.rs:110-114,122-131). */
-  if (spec->kind != FEMU_RTDB_JSON_OBJECT || spec->members != 1U || !spec->has_increment ||
-      spec->increment_kind != FEMU_RTDB_JSON_NUMBER) {
+  size_t members = spec->kind == FEMU_RTDB_JSON_OBJECT ? spec->members : 0U;
+  bool present = members == 1U && spec->has_increment;
+  if (!sv_increment(spec->kind, members, present, present ? spec->increment_kind : FEMU_RTDB_JSON_NULL)) {
     return FEMU_RTDB_ERR_INVALID_SERVER_VALUE;
   }
   out->kind = FEMU_RTDB_SV_INCREMENT;

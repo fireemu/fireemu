@@ -1,9 +1,9 @@
 /* The vector distances of femu_vector_distance.h against a transcription of the reference's checked forms
  * (crates/fireemu-core-firestore/src/store.rs: scaled_norm, normalization_factors, cosine_similarity, checked_dot),
- * bit for bit over every IEEE double, for vectors of up to FEMU_VD_N components. PAL cannot state floating-point
- * results, so this harness is their proof. */
+ * over IEEE doubles for vectors of up to FEMU_VD_N components. The Euclidean distance, dot product and scale
+ * are compared bit for bit on success. The cosine checks cover definedness or specific failure cases and bounds. */
 #include <assert.h>
-#include <math.h>
+#include "cbmc_finite.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -164,9 +164,11 @@ void proof_vector_pipeline_cosine(void) {
   size_t n = vd_inputs(a, b);
   bool ok = femu_vector_pipeline_cosine(a, b, n, &got);
   if (ok) assert(isfinite(got));
-  bool zero = true;
-  for (size_t i = 0U; i < n; i++) zero = zero && a[i] == 0.0;
-  if (zero) assert(!ok);
-  /* Any NaN component makes the distance undefined. */
-  if (n > 0U && isnan(a[0])) assert(!ok);
+  bool zero_a = true, zero_b = true;
+  for (size_t i = 0U; i < n; i++) {
+    zero_a = zero_a && a[i] == 0.0;
+    zero_b = zero_b && b[i] == 0.0;
+    if (isnan(a[i]) || isnan(b[i])) assert(!ok);
+  }
+  if (zero_a || zero_b) assert(!ok);
 }

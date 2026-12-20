@@ -34,6 +34,10 @@
 
 #include "femu_arena.h"
 #include "femu_rtdb_json.h"
+#include "femu_rtbdata_columns.h"
+#include "femu_rtbdata_script.h"
+#include "femu_rtbdata_storage.h"
+#include "femu_rtbdata_render.h"
 
 typedef struct {
   char *text;
@@ -43,8 +47,12 @@ typedef struct {
 } femu_rtdb_json_script_out_t;
 
 static void femu_rtdb_json_script_put(femu_rtdb_json_script_out_t *out, const char *bytes, size_t len) {
-  if (out->len + len + 1U > out->cap) {
-    size_t cap = (out->len + len + 1U) * 2U;
+  size_t cap = rtbdata_script_capacity(out->len, len, out->cap, SIZE_MAX);
+  if (cap == 0U) {
+    out->failed = true;
+    return;
+  }
+  if (cap != out->cap) {
     char *grown = (char *)realloc(out->text, cap);
     if (grown == NULL) {
       out->failed = true;
@@ -63,9 +71,9 @@ static void femu_rtdb_json_script_puts(femu_rtdb_json_script_out_t *out, const c
 }
 
 static void femu_rtdb_json_script_put_hex(femu_rtdb_json_script_out_t *out, const uint8_t *bytes, size_t len) {
-  static const char digits[] = "0123456789abcdef";
   for (size_t i = 0U; i < len; i++) {
-    char pair[2] = {digits[bytes[i] >> 4], digits[bytes[i] & 0x0FU]};
+    char pair[2];
+    rtbdata_script_hex_pair(bytes[i], &pair[0], &pair[1]);
     femu_rtdb_json_script_put(out, pair, 2U);
   }
 }
@@ -92,8 +100,7 @@ static const uint8_t *femu_rtdb_json_script_bytes(femu_arena_t *arena, const cha
   for (size_t i = 0U; i < n; i += 2U) {
     int high = femu_rtdb_json_script_nibble(hex[i]);
     int low = femu_rtdb_json_script_nibble(hex[i + 1U]);
-    if (high < 0 || low < 0) return NULL;
-    bytes[i / 2U] = (uint8_t)(high * 16 + low);
+    if (!rtbdata_script_hex_byte(high, low, &bytes[i / 2U])) return NULL;
   }
   *len = n / 2U;
   return bytes;
@@ -118,7 +125,9 @@ static void femu_rtdb_json_script_put_keys(femu_rtdb_json_script_out_t *out, con
   if (count == 0U) femu_rtdb_json_script_puts(out, "-");
   for (size_t i = 0U; i < count; i++) {
     char place[80];
-    if (i > 0U) femu_rtdb_json_script_puts(out, ",");
+    char separator[2] = {0};
+    size_t width = rtbdata_render_separator(false, false, i, separator);
+    if (width != 0U) femu_rtdb_json_script_put(out, separator, width);
     femu_rtdb_json_script_put_hex(out, keys[i].key, keys[i].key_len);
     if (positions) {
       (void)snprintf(place, sizeof(place), ":%zu:%zu:%zu", keys[i].line, keys[i].column, keys[i].depth);
@@ -160,7 +169,7 @@ static void femu_rtdb_json_script_read(femu_arena_t *arena, char mode, const uin
                                        femu_rtdb_json_script_out_t *out) {
   femu_rtdb_json_read_opts_t opts;
   femu_rtdb_json_read_t read;
-  char flags[8];
+  char flags[6] = {0};
   if (!femu_rtdb_json_script_opts(mode, &opts)) {
     femu_rtdb_json_script_puts(out, "?");
     return;
@@ -171,14 +180,8 @@ static void femu_rtdb_json_script_read(femu_arena_t *arena, char mode, const uin
     return;
   }
   femu_rtdb_json_script_put_json(out, read.json, FEMU_RTDB_JSON_COMPACT, false);
-  (void)snprintf(flags, sizeof(flags), "\t%d%d%d%d\t", read.replaced ? 1 : 0, read.irregular ? 1 : 0,
-                 read.mixed ? 1 : 0, read.iat_is_number ? 1 : 0);
-  /* Only what the reference reports for the reading is shown, so that the answers compare as text. */
-  const char *shown = mode == 'c' ? "---I" : (mode == 'n' ? "RIM-" : (strchr("fFra", mode) != NULL ? "R---" : "----"));
-  for (size_t i = 0U; i < 4U; i++) {
-    if (shown[i] == '-') flags[1U + i] = '-';
-  }
-  femu_rtdb_json_script_puts(out, flags);
+  rtbdata_script_flags(mode, read.replaced, read.irregular, read.mixed, read.iat_is_number, flags);
+  femu_rtdb_json_script_put(out, flags, sizeof(flags));
   femu_rtdb_json_script_put_size(out, read.consumed);
   femu_rtdb_json_script_puts(out, "\t");
   femu_rtdb_json_script_put_keys(out, read.keys, read.key_count, true);
@@ -187,8 +190,7 @@ static void femu_rtdb_json_script_read(femu_arena_t *arena, char mode, const uin
 static void femu_rtdb_json_script_body(femu_arena_t *arena, char method, bool strict, const uint8_t *bytes, size_t len,
                                        femu_rtdb_json_script_out_t *out) {
   femu_rtdb_body_t body;
-  femu_rtdb_body_method_t reading =
-    method == 'o' ? FEMU_RTDB_BODY_POST : (method == 'a' ? FEMU_RTDB_BODY_PATCH : FEMU_RTDB_BODY_PUT);
+  femu_rtdb_body_method_t reading = rtbdata_script_method(method);
   femu_rtdb_body_err_t err = femu_rtdb_body_read(bytes, len, reading, strict, arena, &body);
   if (err != FEMU_RTDB_BODY_OK) {
     femu_rtdb_json_script_puts(out, err == FEMU_RTDB_BODY_EMPTY ? "empty"
@@ -262,26 +264,26 @@ static void femu_rtdb_json_script_run(femu_arena_t *arena, char **cols, size_t n
   const char op = cols[0][0];
   size_t len = 0U;
   const uint8_t *bytes = n >= 2U && op != 'D' ? femu_rtdb_json_script_bytes(arena, cols[n - 1U], &len) : NULL;
-  if (cols[0][1] != '\0' || n < 2U || (op != 'D' && bytes == NULL)) {
+  if (op == '\0' || !rtbdata_script_json_command(op, cols[0][1], n, bytes != NULL)) {
     femu_rtdb_json_script_puts(out, "?");
     return;
   }
-  if (op == 'R' && n == 3U) {
+  if (op == 'R') {
     femu_rtdb_json_script_read(arena, cols[1][0], bytes, len, out);
-  } else if (op == 'P' && n == 2U) {
+  } else if (op == 'P') {
     femu_rtdb_json_read_t read;
     if (femu_rtdb_json_read(bytes, len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) {
       femu_rtdb_json_script_puts(out, "ERR");
     } else {
       femu_rtdb_json_script_put_json(out, read.json, FEMU_RTDB_JSON_PRETTY, true);
     }
-  } else if (op == 'D' && n == 2U) {
+  } else if (op == 'D') {
     char text[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES];
     uint64_t bits = strtoull(cols[1], NULL, 16);
     double value = 0.0;
     memcpy(&value, &bits, sizeof(value));
     femu_rtdb_json_script_put(out, text, femu_rtdb_java_double(value, text));
-  } else if (op == 'Y' && n == 2U) {
+  } else if (op == 'Y') {
     const uint8_t *text = NULL;
     size_t text_len = 0U;
     bool utf8 = false;
@@ -291,11 +293,11 @@ static void femu_rtdb_json_script_run(femu_arena_t *arena, char **cols, size_t n
     }
     femu_rtdb_json_script_puts(out, utf8 ? "1\t" : "0\t");
     femu_rtdb_json_script_put_hex(out, text, text_len);
-  } else if (op == 'M' && n == 2U) {
+  } else if (op == 'M') {
     femu_rtdb_json_script_put_size(out, femu_rtdb_body_malformed_len(bytes, len));
-  } else if (op == 'B' && n == 4U) {
+  } else if (op == 'B') {
     femu_rtdb_json_script_body(arena, cols[1][0], cols[2][0] == '1', bytes, len, out);
-  } else if (op == 'X' && n == 2U) {
+  } else if (op == 'X') {
     femu_rtdb_json_read_t read;
     size_t extra = 0U;
     if (femu_rtdb_json_read(bytes, len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) {
@@ -305,7 +307,7 @@ static void femu_rtdb_json_script_run(femu_arena_t *arena, char **cols, size_t n
     } else {
       femu_rtdb_json_script_put_size(out, extra);
     }
-  } else if (op == 'T' && n == 2U) {
+  } else if (op == 'T') {
     femu_rtdb_json_script_tree(arena, bytes, len, out);
   } else {
     femu_rtdb_json_script_puts(out, "?");

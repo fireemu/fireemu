@@ -1,7 +1,6 @@
 #include "femu_eventarc_strict.h"
 #include "femu_google_json.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -15,167 +14,113 @@
 #define EVENTARC_SERVICE "eventarc.googleapis.com"
 #define PUBLISHING_SERVICE "eventarcpublishing.googleapis.com"
 #define MAX_ECHO 1024U
-#define DEFAULT_PAGE_SIZE 100U
-#define MAX_PAGE_SIZE 1000U
+#define DEFAULT_PAGE_SIZE 100U /* femu_ea_page_size of 0 */
 
-static const char *const k_locations[] = {
-    "africa-south1", "asia-east1", "asia-east2", "asia-northeast1", "asia-northeast2", "asia-northeast3",
-    "asia-south1", "asia-south2", "asia-southeast1", "asia-southeast2", "australia-southeast1",
-    "australia-southeast2", "europe-central2", "europe-north1", "europe-southwest1", "europe-west1",
-    "europe-west10", "europe-west12", "europe-west2", "europe-west3", "europe-west4", "europe-west6",
-    "europe-west8", "europe-west9", "global", "me-central1", "me-central2", "me-west1",
-    "northamerica-northeast1", "northamerica-northeast2", "southamerica-east1", "southamerica-west1",
-    "us-central1", "us-east1", "us-east4", "us-east5", "us-south1", "us-west1", "us-west2", "us-west3",
-    "us-west4"};
+_Static_assert(FEMU_EA_STRICT_ROUTE_PUBLISH == 1 && FEMU_EA_STRICT_ROUTE_GET_CHANNEL == 2 &&
+                   FEMU_EA_STRICT_ROUTE_LIST_CHANNELS == 3 && FEMU_EA_STRICT_ROUTE_CREATE_CHANNEL == 4 &&
+                   FEMU_EA_STRICT_ROUTE_DELETE_CHANNEL == 5 && FEMU_EA_STRICT_ROUTE_GET_OPERATION == 6,
+               "femu_ea_strict_channel and femu_ea_strict_collection return these routes");
+_Static_assert(FEMU_EA_CRED_MISSING == 0 && FEMU_EA_CRED_MALFORMED == 1 && FEMU_EA_CRED_JWT == 2 &&
+                   FEMU_EA_CRED_WELL_FORMED == 3,
+               "femu_ea_token_kind returns these kinds");
+_Static_assert(FEMU_EA_CHANGE_DONE == 0 && FEMU_EA_CHANGE_CONFLICT == 1 && FEMU_EA_CHANGE_FAILED == 2,
+               "femu_ea_change_status reads these changes");
+_Static_assert(FEMU_EA_STRICT_MAX_EVENTS == 100U && FEMU_EA_STRICT_MAX_ATTRIBUTES == 100U &&
+                   FEMU_EA_STRICT_MAX_ATTR_KEY_BYTES == 256U && FEMU_EA_STRICT_MAX_EVENT_BYTES == 524288U &&
+                   sizeof(FEMU_EA_CLOUD_EVENT_TYPE_URL) - 1U == 48U,
+               "the limits of the femu_eventarc_rules.h kernels");
 
-static bool plausible_location(const char *loc) {
-  for (size_t i = 0U; i < sizeof(k_locations) / sizeof(k_locations[0]); i++) {
-    if (strcmp(k_locations[i], loc) == 0) return true;
-  }
-  return false;
-}
+/* The last location uses the implicit terminator of the literal. Each entry has exactly one NUL delimiter. */
+static const uint8_t k_locations[] =
+    "africa-south1\0asia-east1\0asia-east2\0asia-northeast1\0"
+    "asia-northeast2\0asia-northeast3\0asia-south1\0asia-south2\0"
+    "asia-southeast1\0asia-southeast2\0australia-southeast1\0australia-southeast2\0"
+    "europe-central2\0europe-north1\0europe-southwest1\0europe-west1\0"
+    "europe-west10\0europe-west12\0europe-west2\0europe-west3\0"
+    "europe-west4\0europe-west6\0europe-west8\0europe-west9\0"
+    "global\0me-central1\0me-central2\0me-west1\0"
+    "northamerica-northeast1\0northamerica-northeast2\0southamerica-east1\0southamerica-west1\0"
+    "us-central1\0us-east1\0us-east4\0us-east5\0"
+    "us-south1\0us-west1\0us-west2\0us-west3\0"
+    "us-west4";
 
-static const char *route_service(const femu_ea_strict_route_t *r) {
-  return r->kind == FEMU_EA_STRICT_ROUTE_PUBLISH ? PUBLISHING_SERVICE : EVENTARC_SERVICE;
-}
+typedef struct {
+  const char *service;
+  const char *method;
+} ea_rpc_t;
 
-static const char *route_method(const femu_ea_strict_route_t *r) {
-  switch (r->kind) {
-    case FEMU_EA_STRICT_ROUTE_PUBLISH: return "google.cloud.eventarc.publishing.v1.Publisher.PublishEvents";
-    case FEMU_EA_STRICT_ROUTE_GET_CHANNEL: return "google.cloud.eventarc.v1.Eventarc.GetChannel";
-    case FEMU_EA_STRICT_ROUTE_LIST_CHANNELS: return "google.cloud.eventarc.v1.Eventarc.ListChannels";
-    case FEMU_EA_STRICT_ROUTE_CREATE_CHANNEL: return "google.cloud.eventarc.v1.Eventarc.CreateChannel";
-    case FEMU_EA_STRICT_ROUTE_DELETE_CHANNEL: return "google.cloud.eventarc.v1.Eventarc.DeleteChannel";
-    case FEMU_EA_STRICT_ROUTE_GET_OPERATION: return "google.longrunning.Operations.GetOperation";
-    default: return "";
-  }
-}
-
-static bool has_char(const char *s, size_t n, char c1, char c2) {
-  for (size_t i = 0U; i < n; i++) {
-    if (s[i] == c1 || s[i] == c2) return true;
-  }
-  return false;
-}
+static const ea_rpc_t k_rpc[] = {
+    [FEMU_EA_STRICT_ROUTE_NONE] = {EVENTARC_SERVICE, ""},
+    [FEMU_EA_STRICT_ROUTE_PUBLISH] = {PUBLISHING_SERVICE, "google.cloud.eventarc.publishing.v1.Publisher.PublishEvents"},
+    [FEMU_EA_STRICT_ROUTE_GET_CHANNEL] = {EVENTARC_SERVICE, "google.cloud.eventarc.v1.Eventarc.GetChannel"},
+    [FEMU_EA_STRICT_ROUTE_LIST_CHANNELS] = {EVENTARC_SERVICE, "google.cloud.eventarc.v1.Eventarc.ListChannels"},
+    [FEMU_EA_STRICT_ROUTE_CREATE_CHANNEL] = {EVENTARC_SERVICE, "google.cloud.eventarc.v1.Eventarc.CreateChannel"},
+    [FEMU_EA_STRICT_ROUTE_DELETE_CHANNEL] = {EVENTARC_SERVICE, "google.cloud.eventarc.v1.Eventarc.DeleteChannel"},
+    [FEMU_EA_STRICT_ROUTE_GET_OPERATION] = {EVENTARC_SERVICE, "google.longrunning.Operations.GetOperation"},
+};
+_Static_assert(sizeof(k_rpc) / sizeof(k_rpc[0]) == 7U, "femu_ea_rpc_index covers every metadata row");
 
 bool femu_ea_strict_route(const char *method, const char *path, femu_ea_strict_route_t *out) {
   memset(out, 0, sizeof(*out));
   if (!method || !path) return false;
-  if (strncmp(path, "/v1", 3U) == 0) path += 3U;
-  if (strncmp(path, "/projects/", 10U) != 0) return false;
-  const char *p = path + 10U;
-  const char *loc_sep = strstr(p, "/locations/");
-  if (!loc_sep || loc_sep == p) return false;
-  size_t proj_len = (size_t)(loc_sep - p);
-  if (proj_len >= sizeof(out->project) || memchr(p, '/', proj_len) != NULL) return false;
-  const char *loc = loc_sep + 11U;
-  const char *slash = strchr(loc, '/');
-  if (!slash || slash == loc) return false;
-  size_t loc_len = (size_t)(slash - loc);
-  if (loc_len >= sizeof(out->location)) return false;
+  const uint8_t *p = (const uint8_t *)path;
+  size_t len = strlen(path);
+  size_t from = femu_ea_match_at(p, len, 0U, EA_LIT("/v1")) ? 3U : 0U;
+  size_t sep = femu_ea_resource_end(p, len, from, EA_LIT("/projects/"));
+  if (!sep) return false;
+  size_t slash = femu_ea_resource_end(p, len, sep, EA_LIT("/locations/"));
+  if (!slash || slash == len) return false;
+  size_t project = from + sizeof("/projects/") - 1U;
+  size_t loc = sep + sizeof("/locations/") - 1U;
+  size_t project_len = sep - project;
+  size_t location_len = slash - loc;
+  if (!femu_ea_text_fits(project_len, sizeof(out->project)) || !femu_ea_text_fits(location_len, sizeof(out->location))) return false;
+  memcpy(out->project, p + project, project_len);
+  out->project[project_len] = '\0';
+  memcpy(out->location, p + loc, location_len);
+  out->location[location_len] = '\0';
+  const uint8_t *rest = p + slash + 1U;
+  size_t n = len - slash - 1U;
+  uint32_t verb = femu_ea_method_code((const uint8_t *)method, strlen(method));
 
-  memcpy(out->project, p, proj_len);
-  out->project[proj_len] = '\0';
-  memcpy(out->location, loc, loc_len);
-  out->location[loc_len] = '\0';
-
-  const char *rest = slash + 1U;
-  if (strncmp(rest, "operations/", 11U) == 0) {
-    const char *op = rest + 11U;
-    size_t oplen = strlen(op);
-    if (strcmp(method, "GET") == 0 && oplen > 0U && oplen < sizeof(out->operation) && !has_char(op, oplen, '/', ':')) {
-      out->kind = FEMU_EA_STRICT_ROUTE_GET_OPERATION;
-      memcpy(out->operation, op, oplen + 1U);
-      return true;
+  if (femu_ea_match_at(rest, n, 0U, EA_LIT("operations/"))) {
+    const uint8_t *op = rest + 11U;
+    size_t oplen = n - 11U;
+    if (!femu_ea_strict_operation_ok(verb, oplen, femu_ea_has_either(op, oplen, '/', ':'), sizeof(out->operation))) {
+      return false;
     }
-    return false;
+    out->kind = FEMU_EA_STRICT_ROUTE_GET_OPERATION;
+    memcpy(out->operation, op, oplen);
+    out->operation[oplen] = '\0';
+    return true;
   }
-  if (strncmp(rest, "channels", 8U) != 0) return false;
-  rest += 8U;
-  if (*rest == '\0') {
-    if (strcmp(method, "GET") == 0) {
-      out->kind = FEMU_EA_STRICT_ROUTE_LIST_CHANNELS;
-      return true;
-    }
-    if (strcmp(method, "POST") == 0) {
-      out->kind = FEMU_EA_STRICT_ROUTE_CREATE_CHANNEL;
-      return true;
-    }
-    return false;
+  if (!femu_ea_match_at(rest, n, 0U, EA_LIT("channels"))) return false;
+  if (n == 8U) {
+    out->kind = (femu_ea_strict_route_kind_t)femu_ea_strict_collection(verb);
+    return out->kind != FEMU_EA_STRICT_ROUTE_NONE;
   }
-  if (*rest != '/') return false;
-  const char *ch = rest + 1U;
-  size_t chlen = strlen(ch);
-  if (chlen == 0U) return false;
-  static const char k_pub[] = ":publishEvents";
-  const size_t k_pub_len = sizeof(k_pub) - 1U;
-  if (chlen > k_pub_len && strcmp(ch + chlen - k_pub_len, k_pub) == 0) {
-    size_t cid_len = chlen - k_pub_len;
-    if (strcmp(method, "POST") == 0 && cid_len > 0U && cid_len < sizeof(out->channel) && !has_char(ch, cid_len, '/', ':')) {
-      out->kind = FEMU_EA_STRICT_ROUTE_PUBLISH;
-      memcpy(out->channel, ch, cid_len);
-      out->channel[cid_len] = '\0';
-      return true;
-    }
-    return false;
-  }
-  if (!has_char(ch, chlen, '/', ':') && chlen < sizeof(out->channel)) {
-    if (strcmp(method, "GET") == 0) {
-      out->kind = FEMU_EA_STRICT_ROUTE_GET_CHANNEL;
-      memcpy(out->channel, ch, chlen + 1U);
-      return true;
-    }
-    if (strcmp(method, "DELETE") == 0) {
-      out->kind = FEMU_EA_STRICT_ROUTE_DELETE_CHANNEL;
-      memcpy(out->channel, ch, chlen + 1U);
-      return true;
-    }
-  }
-  return false;
+  if (rest[8] != '/') return false;
+  const uint8_t *ch = rest + 9U;
+  size_t chlen = n - 9U;
+  const size_t suffix = sizeof(":publishEvents") - 1U;
+  bool publish = chlen > suffix && femu_ea_match_at(ch, chlen, chlen - suffix, EA_LIT(":publishEvents"));
+  size_t idlen = publish ? chlen - suffix : chlen;
+  uint32_t kind = femu_ea_strict_channel(verb, chlen, publish, idlen, femu_ea_has_either(ch, idlen, '/', ':'),
+                                         sizeof(out->channel));
+  if (kind == FEMU_EA_STRICT_ROUTE_NONE) return false;
+  out->kind = (femu_ea_strict_route_kind_t)kind;
+  memcpy(out->channel, ch, idlen);
+  out->channel[idlen] = '\0';
+  return true;
 }
 
 femu_ea_cred_t femu_ea_classify_token(const char *token) {
   if (!token) return FEMU_EA_CRED_MISSING;
-  while (*token == ' ' || *token == '\t' || *token == '\r' || *token == '\n') token++;
-  if (*token == '\0') return FEMU_EA_CRED_MISSING;
-  size_t len = strlen(token);
-  while (len > 0U && (token[len - 1U] == ' ' || token[len - 1U] == '\t' ||
-                      token[len - 1U] == '\r' || token[len - 1U] == '\n')) {
-    len--;
-  }
-  if (len == 0U) return FEMU_EA_CRED_MISSING;
-  if (len > 5U && memcmp(token, "ya29.", 5U) == 0) {
-    bool all_graphic = true;
-    for (size_t i = 5U; i < len; i++) {
-      unsigned char ch = (unsigned char)token[i];
-      if (ch < 0x21U || ch > 0x7EU) {
-        all_graphic = false;
-        break;
-      }
-    }
-    if (all_graphic) return FEMU_EA_CRED_WELL_FORMED;
-  }
-  size_t dots = 0U;
-  size_t seg_start = 0U;
-  bool jwt_ok = true;
-  for (size_t i = 0U; i <= len; i++) {
-    if (i == len || token[i] == '.') {
-      if (i == seg_start) {
-        jwt_ok = false;
-        break;
-      }
-      if (i < len) dots++;
-      seg_start = i + 1U;
-    } else {
-      unsigned char ch = (unsigned char)token[i];
-      if (!isalnum(ch) && ch != '-' && ch != '_' && ch != '=') {
-        jwt_ok = false;
-        break;
-      }
-    }
-  }
-  if (jwt_ok && dots == 2U) return FEMU_EA_CRED_JWT;
-  return FEMU_EA_CRED_MALFORMED;
+  const uint8_t *t = (const uint8_t *)token;
+  size_t n = strlen(token);
+  size_t lo;
+  (void)ea_peek(t, n, 0U, &lo);
+  return (femu_ea_cred_t)femu_ea_token_kind(t, lo, femu_ea_trim_ws_end(t, lo, n));
 }
 
 void femu_ea_strict_outcome_free(femu_ea_strict_outcome_t *o) {
@@ -238,7 +183,7 @@ static void write_bad_request_detail(femu_ea_buf_t *b, const char *const *fields
       femu_ea_buf_put_json_str(b, descs[i], strlen(descs[i]));
     }
     femu_ea_buf_puts(b, "\n          }");
-    if (i + 1U < count) femu_ea_buf_putc(b, ',');
+    if (femu_ea_more_follow(i, count)) femu_ea_buf_putc(b, ',');
     femu_ea_buf_putc(b, '\n');
   }
   femu_ea_buf_puts(b, "        ]\n      }");
@@ -263,34 +208,21 @@ static void invalid_argument_one(femu_ea_strict_outcome_t *out, const char *mess
   error_bad_request(out, 400U, "INVALID_ARGUMENT", message, &field, &message, 1U);
 }
 
-static void error_resource_not_found(femu_ea_strict_outcome_t *out, const char *name) {
+/* An error about the resource `name`: "Resource '{name}' {state}", with ResourceInfo details. */
+static void error_resource(femu_ea_strict_outcome_t *out, uint16_t code, const char *status, const char *state,
+                           const char *name) {
   char msg[600];
-  snprintf(msg, sizeof(msg), "Resource '%s' was not found", name);
+  snprintf(msg, sizeof(msg), "Resource '%s' %s", name, state);
   femu_ea_buf_t b;
   femu_ea_buf_init(&b, 512U);
-  femu_ea_buf_puts(&b, "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": ");
+  femu_ea_buf_printf(&b, "{\n  \"error\": {\n    \"code\": %u,\n    \"message\": ", (unsigned)code);
   femu_ea_buf_put_json_str(&b, msg, strlen(msg));
-  femu_ea_buf_puts(&b, ",\n    \"status\": \"NOT_FOUND\",\n    \"details\": [\n      {\n");
+  femu_ea_buf_printf(&b, ",\n    \"status\": \"%s\",\n    \"details\": [\n      {\n", status);
   femu_ea_buf_puts(&b, "        \"@type\": \"type.googleapis.com/google.rpc.ResourceInfo\",\n");
   femu_ea_buf_puts(&b, "        \"resourceName\": ");
   femu_ea_buf_put_json_str(&b, name, strlen(name));
   femu_ea_buf_puts(&b, "\n      }\n    ]\n  }\n}");
-  finish_answer(out, 404U, &b, NULL);
-}
-
-static void error_already_exists(femu_ea_strict_outcome_t *out, const char *name) {
-  char msg[600];
-  snprintf(msg, sizeof(msg), "Resource '%s' already exists", name);
-  femu_ea_buf_t b;
-  femu_ea_buf_init(&b, 512U);
-  femu_ea_buf_puts(&b, "{\n  \"error\": {\n    \"code\": 409,\n    \"message\": ");
-  femu_ea_buf_put_json_str(&b, msg, strlen(msg));
-  femu_ea_buf_puts(&b, ",\n    \"status\": \"ALREADY_EXISTS\",\n    \"details\": [\n      {\n");
-  femu_ea_buf_puts(&b, "        \"@type\": \"type.googleapis.com/google.rpc.ResourceInfo\",\n");
-  femu_ea_buf_puts(&b, "        \"resourceName\": ");
-  femu_ea_buf_put_json_str(&b, name, strlen(name));
-  femu_ea_buf_puts(&b, "\n      }\n    ]\n  }\n}");
-  finish_answer(out, 409U, &b, NULL);
+  finish_answer(out, code, &b, NULL);
 }
 
 static void error_unobserved(femu_ea_strict_outcome_t *out, const char *what) {
@@ -301,6 +233,7 @@ static void error_unobserved(femu_ea_strict_outcome_t *out, const char *what) {
 
 static void error_credential_refusal(const femu_ea_strict_route_t *r, femu_ea_cred_t cred,
                                      femu_ea_strict_outcome_t *out) {
+  const ea_rpc_t *rpc = &k_rpc[femu_ea_rpc_index((uint32_t)r->kind)];
   static const char k_inv[] =
       "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.";
   static const char k_mis[] =
@@ -320,15 +253,15 @@ static void error_credential_refusal(const femu_ea_strict_route_t *r, femu_ea_cr
   if (cred == FEMU_EA_CRED_MISSING) {
     femu_ea_buf_puts(&b, "        \"domain\": \"googleapis.com\",\n");
     femu_ea_buf_puts(&b, "        \"metadata\": {\n          \"service\": ");
-    femu_ea_buf_put_json_str(&b, route_service(r), strlen(route_service(r)));
+    femu_ea_buf_put_json_str(&b, rpc->service, strlen(rpc->service));
     femu_ea_buf_puts(&b, ",\n          \"method\": ");
-    femu_ea_buf_put_json_str(&b, route_method(r), strlen(route_method(r)));
+    femu_ea_buf_put_json_str(&b, rpc->method, strlen(rpc->method));
     femu_ea_buf_puts(&b, "\n        }\n");
   } else {
     femu_ea_buf_puts(&b, "        \"metadata\": {\n          \"method\": ");
-    femu_ea_buf_put_json_str(&b, route_method(r), strlen(route_method(r)));
+    femu_ea_buf_put_json_str(&b, rpc->method, strlen(rpc->method));
     femu_ea_buf_puts(&b, ",\n          \"service\": ");
-    femu_ea_buf_put_json_str(&b, route_service(r), strlen(route_service(r)));
+    femu_ea_buf_put_json_str(&b, rpc->service, strlen(rpc->service));
     femu_ea_buf_puts(&b, "\n        }\n");
   }
   femu_ea_buf_puts(&b, "      }\n    ]\n  }\n}");
@@ -337,15 +270,22 @@ static void error_credential_refusal(const femu_ea_strict_route_t *r, femu_ea_cr
 
 static void error_oauth_refusal(const femu_ea_strict_route_t *r, bool insufficient_scope,
                                 femu_ea_strict_outcome_t *out) {
-  uint16_t code = insufficient_scope ? 403U : 401U;
-  const char *st = insufficient_scope ? "PERMISSION_DENIED" : "UNAUTHENTICATED";
-  const char *msg = insufficient_scope
-                        ? "Request had insufficient authentication scopes."
-                        : "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.";
-  const char *reason = insufficient_scope ? "ACCESS_TOKEN_SCOPE_INSUFFICIENT" : "ACCESS_TOKEN_TYPE_UNSUPPORTED";
-  const char *www = insufficient_scope
-                        ? "Bearer realm=\"https://accounts.google.com/\", error=\"insufficient_scope\", scope=\"https://www.googleapis.com/auth/cloud-platform\""
-                        : "Bearer realm=\"https://accounts.google.com/\", error=\"invalid_token\"";
+  const ea_rpc_t *rpc = &k_rpc[femu_ea_rpc_index((uint32_t)r->kind)];
+  static const struct {
+    uint16_t code;
+    const char *status, *msg, *reason, *www;
+  } refusals[2] = {
+      {401U, "UNAUTHENTICATED",
+       "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+       "ACCESS_TOKEN_TYPE_UNSUPPORTED", "Bearer realm=\"https://accounts.google.com/\", error=\"invalid_token\""},
+      {403U, "PERMISSION_DENIED", "Request had insufficient authentication scopes.",
+       "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+       "Bearer realm=\"https://accounts.google.com/\", error=\"insufficient_scope\", scope=\"https://www.googleapis.com/auth/cloud-platform\""}};
+  uint16_t code = refusals[insufficient_scope].code;
+  const char *st = refusals[insufficient_scope].status;
+  const char *msg = refusals[insufficient_scope].msg;
+  const char *reason = refusals[insufficient_scope].reason;
+  const char *www = refusals[insufficient_scope].www;
   femu_ea_buf_t b;
   femu_ea_buf_init(&b, 512U);
   femu_ea_buf_printf(&b, "{\n  \"error\": {\n    \"code\": %u,\n    \"message\": ", (unsigned)code);
@@ -357,14 +297,15 @@ static void error_oauth_refusal(const femu_ea_strict_route_t *r, bool insufficie
   femu_ea_buf_puts(&b, "        \"reason\": ");
   femu_ea_buf_put_json_str(&b, reason, strlen(reason));
   femu_ea_buf_puts(&b, ",\n        \"metadata\": {\n          \"method\": ");
-  femu_ea_buf_put_json_str(&b, route_method(r), strlen(route_method(r)));
+  femu_ea_buf_put_json_str(&b, rpc->method, strlen(rpc->method));
   femu_ea_buf_puts(&b, ",\n          \"service\": ");
-  femu_ea_buf_put_json_str(&b, route_service(r), strlen(route_service(r)));
+  femu_ea_buf_put_json_str(&b, rpc->service, strlen(rpc->service));
   femu_ea_buf_puts(&b, "\n        }\n      }\n    ]\n  }\n}");
   finish_answer(out, code, &b, www);
 }
 
 static void error_consumer_invalid(const femu_ea_strict_route_t *r, femu_ea_strict_outcome_t *out) {
+  const ea_rpc_t *rpc = &k_rpc[femu_ea_rpc_index((uint32_t)r->kind)];
   char msg[256], consumer[160];
   snprintf(msg, sizeof(msg), "Permission denied on resource project %s.", r->project);
   snprintf(consumer, sizeof(consumer), "projects/%s", r->project);
@@ -380,7 +321,7 @@ static void error_consumer_invalid(const femu_ea_strict_route_t *r, femu_ea_stri
   femu_ea_buf_puts(&b, ",\n          \"consumer\": ");
   femu_ea_buf_put_json_str(&b, consumer, strlen(consumer));
   femu_ea_buf_puts(&b, ",\n          \"service\": ");
-  femu_ea_buf_put_json_str(&b, route_service(r), strlen(route_service(r)));
+  femu_ea_buf_put_json_str(&b, rpc->service, strlen(rpc->service));
   femu_ea_buf_puts(&b, "\n        }\n      },\n      {\n");
   femu_ea_buf_puts(&b, "        \"@type\": \"type.googleapis.com/google.rpc.LocalizedMessage\",\n");
   femu_ea_buf_puts(&b, "        \"locale\": \"en-US\",\n        \"message\": ");
@@ -421,36 +362,6 @@ static void error_location_not_found(const femu_ea_strict_route_t *r, femu_ea_st
   femu_ea_strict_failure(403U, "PERMISSION_DENIED", msg, out);
 }
 
-static bool query_param(const char *query, const char *name, const char **val, size_t *vlen) {
-  if (!query) return false;
-  size_t nlen = strlen(name);
-  const char *p = query;
-  while (*p) {
-    const char *amp = strchr(p, '&');
-    size_t plen = amp ? (size_t)(amp - p) : strlen(p);
-    const char *eq = memchr(p, '=', plen);
-    if (eq && (size_t)(eq - p) == nlen && memcmp(p, name, nlen) == 0) {
-      *val = eq + 1U;
-      *vlen = plen - nlen - 1U;
-      return true;
-    }
-    if (!amp) break;
-    p = amp + 1U;
-  }
-  return false;
-}
-
-static bool valid_channel_id(const char *id, size_t len) {
-  if (len < 2U || len > 63U) return false;
-  if (!(id[0] >= 'a' && id[0] <= 'z')) return false;
-  if (id[len - 1U] == '-') return false;
-  for (size_t i = 0U; i < len; i++) {
-    char c = id[i];
-    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
-  }
-  return true;
-}
-
 static bool adopt_declared(const femu_ea_strict_world_t *w, const char *name) {
   if (w->registry && femu_ea_registry_declares_channel(w->registry, name)) {
     return femu_ea_channels_declare(w->channels, name, w->now_ns);
@@ -460,111 +371,9 @@ static bool adopt_declared(const femu_ea_strict_world_t *w, const char *name) {
 
 /* --- Wire size & strict publish validation --- */
 
-size_t femu_ea_varint_len(uint64_t value) {
-  size_t len = 1U;
-  while (value >= 128U) {
-    value >>= 7;
-    len++;
-  }
-  return len;
-}
+#include "femu_eventarc_text_impl.h"
 
-size_t femu_ea_field_len(size_t payload) {
-  return 1U + femu_ea_varint_len((uint64_t)payload) + payload;
-}
-
-bool femu_ea_base64_len(const char *text, size_t len, size_t *out_len) {
-  size_t trimmed = len;
-  while (trimmed > 0U && text[trimmed - 1U] == '=') trimmed--;
-  size_t pad = len - trimmed;
-  if (pad > 2U) return false;
-  for (size_t i = 0U; i < trimmed; i++) {
-    unsigned char ch = (unsigned char)text[i];
-    if (!(isalnum(ch) || ch == '+' || ch == '/' || ch == '-' || ch == '_')) return false;
-  }
-  size_t rem = trimmed % 4U;
-  if (rem == 1U) return false;
-  if (pad > 0U && ((trimmed + pad) % 4U) != 0U) return false;
-  size_t full = (trimmed / 4U) * 3U;
-  *out_len = full + (rem == 2U ? 1U : rem == 3U ? 2U : 0U);
-  return true;
-}
-
-static bool parse_digits(const char *s, size_t n, int *out) {
-  int v = 0;
-  for (size_t i = 0U; i < n; i++) {
-    if (s[i] < '0' || s[i] > '9') return false;
-    v = v * 10 + (s[i] - '0');
-  }
-  *out = v;
-  return true;
-}
-
-static int days_in_month(int y, int m) {
-  static const int dm[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-  if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
-  return dm[m - 1];
-}
-
-static int64_t civil_to_days(int y, int m, int d) {
-  y -= m <= 2;
-  int era = (y >= 0 ? y : y - 399) / 400;
-  int yoe = y - era * 400;
-  int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-  int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  return (int64_t)era * 146097 + (int64_t)doe - 719468;
-}
-
-bool femu_ea_parse_rfc3339_ts(const char *text, size_t len, int64_t *out_sec, uint32_t *out_nsec) {
-  if (len < 20U) return false;
-  for (size_t i = 0U; i < len; i++) {
-    unsigned char ch = (unsigned char)text[i];
-    if (ch > 0x7FU || ch == ' ' || ch == 't' || ch == 'z') return false;
-  }
-  int yr = 0, mo = 0, dy = 0, hr = 0, mi = 0, sc = 0;
-  if (text[4] != '-' || text[7] != '-' || text[10] != 'T' || text[13] != ':' || text[16] != ':') return false;
-  if (!parse_digits(text, 4U, &yr) || !parse_digits(text + 5U, 2U, &mo) ||
-      !parse_digits(text + 8U, 2U, &dy) || !parse_digits(text + 11U, 2U, &hr) ||
-      !parse_digits(text + 14U, 2U, &mi) || !parse_digits(text + 17U, 2U, &sc)) {
-    return false;
-  }
-  if (yr < 1 || yr > 9999 || mo < 1 || mo > 12 || dy < 1 || dy > days_in_month(yr, mo)) return false;
-  if (hr > 23 || mi > 59 || sc > 59) return false;
-
-  size_t pos = 19U;
-  uint32_t nsec = 0U;
-  if (pos < len && text[pos] == '.') {
-    pos++;
-    size_t fstart = pos;
-    uint32_t mult = 100000000U;
-    while (pos < len && text[pos] >= '0' && text[pos] <= '9') {
-      if (mult > 0U) {
-        nsec += (uint32_t)(text[pos] - '0') * mult;
-        mult /= 10U;
-      }
-      pos++;
-    }
-    if (pos == fstart || (pos - fstart) > 9U) return false;
-  }
-  int tz_off = 0;
-  if (pos == len - 1U && text[pos] == 'Z') {
-    tz_off = 0;
-  } else if (pos + 6U == len && (text[pos] == '+' || text[pos] == '-') && text[pos + 3U] == ':') {
-    int th = 0, tm = 0;
-    if (!parse_digits(text + pos + 1U, 2U, &th) || !parse_digits(text + pos + 4U, 2U, &tm)) return false;
-    if (th > 23 || tm > 59) return false;
-    tz_off = (th * 3600 + tm * 60) * (text[pos] == '+' ? 1 : -1);
-  } else {
-    return false;
-  }
-  int64_t days = civil_to_days(yr, mo, dy);
-  int64_t sec = days * 86400LL + (int64_t)hr * 3600LL + (int64_t)mi * 60LL + (int64_t)sc - (int64_t)tz_off;
-  if (sec < -62135596800LL || sec > 253402300799LL) return false;
-  *out_sec = sec;
-  *out_nsec = nsec;
-  return true;
-}
-
+/* Kinds as femu_ea_attr_wire and femu_ea_mapped_value_len number them. */
 typedef enum {
   EA_ATTR_BOOL = 0,
   EA_ATTR_INT,
@@ -604,29 +413,6 @@ typedef struct {
   femu_slice_t text_data;
 } ea_source_event_t;
 
-static size_t attr_wire_size(const ea_parsed_attr_t *a) {
-  switch (a->kind) {
-    case EA_ATTR_BOOL: return 2U;
-    case EA_ATTR_INT:
-      return 1U + (a->int_val < 0 ? 10U : femu_ea_varint_len((uint64_t)a->int_val));
-    case EA_ATTR_TEXT:
-    case EA_ATTR_BYTES:
-      return femu_ea_field_len(a->len_val);
-    case EA_ATTR_STRING:
-      return femu_ea_field_len(a->str_val.len);
-    case EA_ATTR_TIMESTAMP: {
-      size_t slen = a->ts_sec < 0 ? 11U : (a->ts_sec == 0 ? 0U : 1U + femu_ea_varint_len((uint64_t)a->ts_sec));
-      size_t nlen = a->ts_nsec == 0U ? 0U : 1U + femu_ea_varint_len((uint64_t)a->ts_nsec);
-      return femu_ea_field_len(slen + nlen);
-    }
-  }
-  return 0U;
-}
-
-static size_t event_any_size(size_t inner) {
-  return femu_ea_field_len(strlen(FEMU_EA_CLOUD_EVENT_TYPE_URL)) + femu_ea_field_len(inner);
-}
-
 static void error_unknown_name(femu_ea_strict_outcome_t *out, femu_slice_t name, const char *at) {
   char msg[MAX_ECHO + 256U];
   femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_UNKNOWN, at, NULL, FEMU_GOOGLE_BOUNDED, name);
@@ -650,7 +436,7 @@ static void error_wrong_type(femu_ea_strict_outcome_t *out, const char *path, co
   femu_slice_t shown;
   femu_json_val_t sorted;
   femu_json_err_t status = femu_json_write(val, &arena, &shown);
-  if (status == FEMU_JSON_OK && (val->kind == FEMU_JSON_OBJECT || val->kind == FEMU_JSON_ARRAY)) {
+  if (femu_ea_echo_sorted(status == FEMU_JSON_OK, val->kind == FEMU_JSON_OBJECT, val->kind == FEMU_JSON_ARRAY)) {
     status = femu_json_parse_preserve_number_kinds(shown, &arena, &sorted);
     if (status == FEMU_JSON_OK) status = femu_json_write(&sorted, &arena, &shown);
   }
@@ -710,16 +496,14 @@ static bool parse_one_attribute(const char *path, const femu_json_val_t *val, ea
       out_a->kind = EA_ATTR_BOOL;
       out_a->int_val = mval->u.bool_val ? 1 : 0;
     } else if (strcmp(field, "ce_integer") == 0) {
-      if (mval->kind == FEMU_JSON_INT64 && mval->u.int64_val >= INT32_MIN && mval->u.int64_val <= INT32_MAX) {
-        out_a->kind = EA_ATTR_INT;
-        out_a->int_val = (int32_t)mval->u.int64_val;
-      } else if (mval->kind == FEMU_JSON_UINT64 && mval->u.uint64_val <= (uint64_t)INT32_MAX) {
-        out_a->kind = EA_ATTR_INT;
-        out_a->int_val = (int32_t)mval->u.uint64_val;
-      } else {
+      bool is_i64 = mval->kind == FEMU_JSON_INT64;
+      bool is_u64 = mval->kind == FEMU_JSON_UINT64;
+      if (!femu_ea_int32_value(is_i64, is_i64 ? mval->u.int64_val : 0, is_u64, is_u64 ? mval->u.uint64_val : 0U,
+                               &out_a->int_val)) {
         error_wrong_type(err_out, at, "TYPE_INT32", mval);
         return false;
       }
+      out_a->kind = EA_ATTR_INT;
     } else if (strcmp(field, "ce_string") == 0) {
       if (mval->kind != FEMU_JSON_STRING) { error_wrong_type(err_out, at, "TYPE_STRING", mval); return false; }
       out_a->kind = EA_ATTR_STRING;
@@ -758,8 +542,8 @@ static bool parse_one_attribute(const char *path, const femu_json_val_t *val, ea
       out_a->ts_sec = sec;
       out_a->ts_nsec = nsec;
       out_a->str_val = mval->u.str_val;
-      out_a->has_mapped_ts = (nsec == 0U && mval->u.str_val.len == 20U &&
-                              mval->u.str_val.ptr[19] == 'Z');
+      /* A parsed timestamp has at least 20 bytes. */
+      out_a->has_mapped_ts = femu_ea_mapped_ts(nsec, mval->u.str_val.len, mval->u.str_val.ptr[19]);
     }
     set = true;
   }
@@ -793,18 +577,10 @@ static bool parse_one_event(size_t index, const femu_json_val_t *ev, femu_arena_
     return false;
   }
   if (!femu_slice_eq(jtype->u.str_val, femu_slice_from_cstr(FEMU_EA_CLOUD_EVENT_TYPE_URL))) {
-    const char *p = (const char *)jtype->u.str_val.ptr;
-    size_t n = jtype->u.str_val.len;
-    const char *last = p;
-    size_t last_n = n;
-    for (size_t i = 0U; i < n; i++) {
-      if (p[i] == '/') {
-        last = p + i + 1U;
-        last_n = n - i - 1U;
-      }
-    }
+    const uint8_t *p = jtype->u.str_val.ptr;
+    size_t last = femu_ea_last_segment(p, jtype->u.str_val.len);
     char echoed[MAX_ECHO + 8U], detail[MAX_ECHO + 64U];
-    echo_str(last, last_n, echoed);
+    echo_str((const char *)p + last, jtype->u.str_val.len - last, echoed);
     snprintf(detail, sizeof(detail), "Invalid type URL, unknown type: %s", echoed);
     error_invalid_value(err_out, at, "Any", detail);
     return false;
@@ -851,8 +627,9 @@ static bool parse_one_event(size_t index, const femu_json_val_t *ev, femu_arena_
         memset(&arr[a], 0, sizeof(arr[a]));
         arr[a].name = mval->u.object_val.members[a].key;
         if (!parse_one_attribute(apath, mval->u.object_val.members[a].value, &arr[a], err_out)) return false;
-        size_t entry = femu_ea_field_len(arr[a].name.len) + femu_ea_field_len(attr_wire_size(&arr[a]));
-        inner += femu_ea_field_len(entry);
+        uint64_t value = femu_ea_attr_wire((uint32_t)arr[a].kind, arr[a].int_val, arr[a].len_val, arr[a].str_val.len,
+                                           arr[a].ts_sec, arr[a].ts_nsec);
+        inner = femu_ea_sat_add(inner, femu_ea_entry_size(arr[a].name.len, value));
       }
       out_ev->attrs = arr;
       out_ev->attr_count = ac;
@@ -903,17 +680,12 @@ static bool parse_one_event(size_t index, const femu_json_val_t *ev, femu_arena_
 
 static bool mapped_request_size(const femu_ea_lookup_t *ch, const ea_source_event_t *evs, size_t n, size_t *out_sz) {
   if (ch->kind != FEMU_EA_LOOKUP_READY || ch->view.pubsub_topic[0] == '\0') return false;
-  size_t req = femu_ea_field_len(strlen(ch->view.pubsub_topic));
+  uint64_t req = femu_ea_field_len(strlen(ch->view.pubsub_topic));
   for (size_t i = 0U; i < n; i++) {
     const ea_source_event_t *e = &evs[i];
-    if (e->data_kind != EA_DATA_TEXT || e->text_data.len == 0U) return false;
-    size_t msg = femu_ea_field_len(e->text_data.len);
-    const struct { const char *k; femu_slice_t v; } reqs[4] = {
-        {"ce-id", e->id}, {"ce-source", e->source}, {"ce-specversion", e->spec_version}, {"ce-type", e->event_type}};
-    for (size_t r = 0U; r < 4U; r++) {
-      if (reqs[r].v.len == 0U) return false;
-      msg += femu_ea_field_len(femu_ea_field_len(strlen(reqs[r].k)) + femu_ea_field_len(reqs[r].v.len));
-    }
+    uint64_t msg;
+    if (e->data_kind != EA_DATA_TEXT || !femu_ea_mapped_message(e->text_data.len, e->id.len, e->source.len, e->spec_version.len,
+                                                               e->event_type.len, &msg)) return false;
     for (size_t a = 0U; a < e->attr_count; a++) {
       const ea_parsed_attr_t *at = &e->attrs[a];
       if (femu_slice_eq(at->name, femu_slice_from_cstr("id")) ||
@@ -925,16 +697,15 @@ static bool mapped_request_size(const femu_ea_lookup_t *ch, const ea_source_even
       for (size_t prev = 0U; prev < a; prev++) {
         if (femu_slice_eq(e->attrs[prev].name, at->name)) return false;
       }
-      size_t vlen = 0U;
-      if (at->kind == EA_ATTR_STRING && at->str_val.len > 0U) vlen = at->str_val.len;
-      else if (at->kind == EA_ATTR_TIMESTAMP && at->has_mapped_ts) vlen = at->str_val.len;
-      else if (at->kind == EA_ATTR_INT && at->int_val == 0) vlen = 1U;
-      else return false;
-      msg += femu_ea_field_len(femu_ea_field_len(3U + at->name.len) + femu_ea_field_len(vlen));
+      uint64_t vlen = 0U;
+      if (!femu_ea_mapped_value_len((uint32_t)at->kind, at->str_val.len, at->has_mapped_ts, at->int_val, &vlen)) {
+        return false;
+      }
+      msg = femu_ea_sat_add(msg, femu_ea_entry_size(femu_ea_sat_add(3U, at->name.len), vlen));
     }
-    req += femu_ea_field_len(msg);
+    req = femu_ea_sat_add(req, femu_ea_field_len(msg));
   }
-  *out_sz = req;
+  *out_sz = req > SIZE_MAX ? SIZE_MAX : (size_t)req;
   return true;
 }
 
@@ -946,33 +717,30 @@ static bool validate_strict_events(const ea_source_event_t *evs, size_t n, femu_
     femu_google_indexed(at, sizeof(at), "events", i, false, NULL);
     const struct { const char *name; femu_slice_t v; } reqs[4] = {
         {"id", e->id}, {"source", e->source}, {"spec_version", e->spec_version}, {"type", e->event_type}};
-    for (size_t r = 0U; r < 4U; r++) {
-      if (reqs[r].v.len == 0U) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "Attribute '%s' cannot be empty.", reqs[r].name);
-        invalid_argument_one(out, msg, at);
-        return false;
-      }
+    uint32_t empty = femu_ea_first_empty(reqs[0].v.len, reqs[1].v.len, reqs[2].v.len, reqs[3].v.len);
+    if (empty != 4U) {
+      char msg[128];
+      snprintf(msg, sizeof(msg), "Attribute '%s' cannot be empty.", reqs[empty].name);
+      invalid_argument_one(out, msg, at);
+      return false;
     }
-    size_t total_attrs = e->attr_count + 4U;
-    if (total_attrs > FEMU_EA_STRICT_MAX_ATTRIBUTES) {
+    if (!femu_ea_attr_count_ok(e->attr_count)) {
       char msg[256];
       snprintf(msg, sizeof(msg),
                "There are too many attributes in the request. The request contains %zu attributes, but the maximum allowed is %u. Refer to https://cloud.google.com/pubsub/quotas for more information.",
-               total_attrs, (unsigned)FEMU_EA_STRICT_MAX_ATTRIBUTES);
+               e->attr_count + 4U, (unsigned)FEMU_EA_STRICT_MAX_ATTRIBUTES);
       femu_ea_strict_failure(400U, "INVALID_ARGUMENT", msg, out);
       return false;
     }
     const ea_parsed_attr_t *time_attr = NULL;
     const ea_parsed_attr_t *ct_attr = NULL;
     for (size_t a = 0U; a < e->attr_count; a++) {
-      size_t klen = 3U + e->attrs[a].name.len;
-      if (klen > FEMU_EA_STRICT_MAX_ATTR_KEY_BYTES) {
+      if (!femu_ea_attr_key_ok(e->attrs[a].name.len)) {
         char msg[512];
         snprintf(msg, sizeof(msg),
                  "The attribute \"ce-%.*s\" in the request has a key that is too large. The size is %zu bytes, but the maximum allowed is %u. Refer to https://cloud.google.com/pubsub/quotas for more information.",
                  (int)(e->attrs[a].name.len > 280U ? 280U : e->attrs[a].name.len),
-                 (const char *)e->attrs[a].name.ptr, klen, (unsigned)FEMU_EA_STRICT_MAX_ATTR_KEY_BYTES);
+                 (const char *)e->attrs[a].name.ptr, 3U + e->attrs[a].name.len, (unsigned)FEMU_EA_STRICT_MAX_ATTR_KEY_BYTES);
         femu_ea_strict_failure(400U, "INVALID_ARGUMENT", msg, out);
         return false;
       }
@@ -1052,12 +820,14 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
   femu_json_val_t doc;
   femu_ea_ordered_diag_t pst = femu_ea_ordered_parse(
       femu_slice_from_bytes(input->body, input->body_len), &arena, &doc);
-  if (pst.kind == EA_OOM) {
+  uint32_t form = femu_ea_body_form(pst.kind == EA_OOM, pst.kind == EA_OK,
+                                    pst.kind == EA_OK && doc.kind == FEMU_JSON_OBJECT);
+  if (form == 0U) {
     femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
     femu_arena_destroy(&arena);
     return;
   }
-  if (pst.kind != EA_OK || doc.kind != FEMU_JSON_OBJECT) {
+  if (form == 1U) {
     invalid_argument_one(out, "Invalid JSON payload received.", NULL);
     femu_arena_destroy(&arena);
     return;
@@ -1082,8 +852,9 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
     const femu_json_val_t *v = doc.u.object_val.members[i].value;
     if (femu_slice_eq(k, femu_slice_from_cstr("channel"))) continue;
     if (femu_slice_eq(k, femu_slice_from_cstr("events"))) {
-      if (v->kind == FEMU_JSON_NULL) continue;
-      if (v->kind != FEMU_JSON_ARRAY) {
+      uint32_t events = femu_ea_events_form(v->kind == FEMU_JSON_NULL, v->kind == FEMU_JSON_ARRAY);
+      if (events == 1U) continue;
+      if (events == 0U) {
         invalid_argument_one(out, "Invalid JSON payload received.", "events");
         femu_arena_destroy(&arena);
         return;
@@ -1110,13 +881,14 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
   }
   ev_count = kept;
 
-  if (ev_count == 0U) {
+  uint32_t count_check = femu_ea_event_count_check(ev_count);
+  if (count_check == 0U) {
     const char *f = "events", *d = "No events provided.";
     error_bad_request(out, 400U, "INVALID_ARGUMENT", d, &f, &d, 1U);
     femu_arena_destroy(&arena);
     return;
   }
-  if (ev_count > FEMU_EA_STRICT_MAX_EVENTS) {
+  if (count_check == 1U) {
     const char *f = "events", *d = "Too many events.";
     error_bad_request(out, 400U, "OUT_OF_RANGE", d, &f, &d, 1U);
     femu_arena_destroy(&arena);
@@ -1127,9 +899,9 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
   size_t large_idx[FEMU_EA_STRICT_MAX_EVENTS];
   size_t large_count = 0U;
   for (size_t i = 0U; i < ev_count; i++) {
-    size_t asz = event_any_size(evs[i].inner_size);
+    uint64_t asz = femu_ea_any_size(evs[i].inner_size);
     req_sz += femu_ea_field_len(asz);
-    if (asz > FEMU_EA_STRICT_MAX_EVENT_BYTES) large_idx[large_count++] = i;
+    if (femu_ea_event_too_large(asz)) large_idx[large_count++] = i;
   }
   if (large_count > 0U) {
     char msg[192];
@@ -1171,13 +943,14 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
   }
   size_t mapped_sz = 0U;
   if (mapped_request_size(&ch, evs, ev_count, &mapped_sz)) {
-    if (mapped_sz > 10485760U) {
+    uint32_t size_check = femu_ea_mapped_size_check(mapped_sz);
+    if (size_check == 1U) {
       femu_ea_strict_failure(400U, "INVALID_ARGUMENT",
                              "Request payload size exceeds the limit: 10485760 bytes.", out);
       femu_arena_destroy(&arena);
       return;
     }
-    if (mapped_sz > 10000000U) {
+    if (size_check == 2U) {
       char msg[192];
       snprintf(msg, sizeof(msg),
                "The value for request_size is too large. You passed %zu in the request, but the maximum value is 10000000.",
@@ -1274,22 +1047,19 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
 static void handle_list_channels(const femu_ea_strict_input_t *input, const femu_ea_strict_world_t *world,
                                  femu_ea_strict_outcome_t *out) {
   const char *loc = input->route->location;
-  if (strcmp(loc, "-") != 0 && !plausible_location(loc)) {
-    error_location_not_found(input->route, out);
-    return;
-  }
   femu_ea_position_t after_pos;
   bool has_after = false;
-  const char *tok = NULL;
-  size_t tok_len = 0U;
-  if (query_param(input->query, "pageToken", &tok, &tok_len) && tok_len > 0U) {
+  const char *query = input->query ? input->query : "";
+  size_t query_len = strlen(query), token_at;
+  size_t tok_len = query_param((const uint8_t *)query, query_len, EA_LIT("pageToken"), &token_at);
+  if (tok_len > 0U) {
     char tbuf[2048];
-    if (tok_len >= sizeof(tbuf)) {
+    if (!femu_ea_text_fits(tok_len, sizeof(tbuf))) {
       const char *f = "pageToken", *d = "invalid page token";
       error_bad_request(out, 400U, "INVALID_ARGUMENT", "The request was invalid: invalid page token", &f, &d, 1U);
       return;
     }
-    memcpy(tbuf, tok, tok_len);
+    memcpy(tbuf, query + token_at, tok_len);
     tbuf[tok_len] = '\0';
     if (!femu_ea_position_parse(tbuf, &after_pos) ||
         after_pos.project_number != femu_ea_project_number(world->project)) {
@@ -1297,8 +1067,9 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
       error_bad_request(out, 400U, "INVALID_ARGUMENT", "The request was invalid: invalid page token", &f, &d, 1U);
       return;
     }
-    if (strcmp(after_pos.location, loc) != 0) {
-      if (strcmp(loc, "-") == 0) {
+    uint32_t moved = femu_ea_token_location(strcmp(after_pos.location, loc) == 0, strcmp(loc, "-") == 0);
+    if (moved != 0U) {
+      if (moved == 1U) {
         const char *f = "pageToken", *d = "invalid pagination token";
         error_bad_request(out, 400U, "INVALID_ARGUMENT",
                           "The request was invalid: invalid pagination token", &f, &d, 1U);
@@ -1316,15 +1087,15 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
   }
 
   size_t limit = DEFAULT_PAGE_SIZE;
-  const char *ps = NULL;
-  size_t ps_len = 0U;
-  if (query_param(input->query, "pageSize", &ps, &ps_len) && ps_len > 0U) {
+  size_t size_at;
+  size_t ps_len = query_param((const uint8_t *)query, query_len, EA_LIT("pageSize"), &size_at);
+  if (ps_len > 0U) {
     char pbuf[64];
-    if (ps_len >= sizeof(pbuf)) {
+    if (!femu_ea_text_fits(ps_len, sizeof(pbuf))) {
       error_unobserved(out, "a page size that is not a number");
       return;
     }
-    memcpy(pbuf, ps, ps_len);
+    memcpy(pbuf, query + size_at, ps_len);
     pbuf[ps_len] = '\0';
     char *endp = NULL;
     errno = 0;
@@ -1333,12 +1104,12 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
       error_unobserved(out, "a page size that is not a number");
       return;
     }
-    if (v < 0) {
+    uint64_t page = 0U;
+    if (!femu_ea_page_size((int64_t)v, &page)) {
       femu_ea_strict_failure(400U, "INVALID_ARGUMENT", "Invalid argument: 'page_size'", out);
       return;
     }
-    if (v == 0) limit = DEFAULT_PAGE_SIZE;
-    else limit = (size_t)v > MAX_PAGE_SIZE ? MAX_PAGE_SIZE : (size_t)v;
+    limit = (size_t)page;
   }
 
   if (world->registry) {
@@ -1362,18 +1133,19 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
 
   femu_ea_listing_t listing = femu_ea_channels_list(world->channels, world->project, loc,
                                                     has_after ? &after_pos : NULL, limit, world->now_ns);
-  if (listing.oom) {
+  uint32_t shown = femu_ea_listing_form(listing.oom, listing.unknown_position, listing.count);
+  if (shown == 0U) {
     femu_ea_listing_free(&listing);
     femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
     return;
   }
-  if (listing.unknown_position) {
+  if (shown == 1U) {
     femu_ea_listing_free(&listing);
     const char *f = "pageToken", *d = "invalid page token";
     error_bad_request(out, 400U, "INVALID_ARGUMENT", "The request was invalid: invalid page token", &f, &d, 1U);
     return;
   }
-  if (listing.count == 0U) {
+  if (shown == 2U) {
     femu_ea_listing_free(&listing);
     femu_ea_buf_t b;
     femu_ea_buf_init(&b, 8U);
@@ -1398,7 +1170,7 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
     }
     femu_ea_buf_puts(&b, "    ");
     femu_ea_channel_view_write_pretty(&b, &v, false, 4);
-    if (i + 1U < listing.count) femu_ea_buf_putc(&b, ',');
+    if (femu_ea_more_follow(i, listing.count)) femu_ea_buf_putc(&b, ',');
     femu_ea_buf_putc(&b, '\n');
   }
   femu_ea_buf_puts(&b, "  ]");
@@ -1424,10 +1196,6 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
 
 static void handle_create_channel(const femu_ea_strict_input_t *input, const femu_ea_strict_world_t *world,
                                   femu_ea_strict_outcome_t *out) {
-  if (!plausible_location(input->route->location)) {
-    error_location_not_found(input->route, out);
-    return;
-  }
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) {
     femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
@@ -1436,12 +1204,14 @@ static void handle_create_channel(const femu_ea_strict_input_t *input, const fem
   femu_json_val_t doc;
   femu_ea_ordered_diag_t pst = femu_ea_ordered_parse(
       femu_slice_from_bytes(input->body, input->body_len), &arena, &doc);
-  if (pst.kind == EA_OOM) {
+  uint32_t form = femu_ea_body_form(pst.kind == EA_OOM, pst.kind == EA_OK,
+                                    pst.kind == EA_OK && doc.kind == FEMU_JSON_OBJECT);
+  if (form == 0U) {
     femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
     femu_arena_destroy(&arena);
     return;
   }
-  if (pst.kind != EA_OK || doc.kind != FEMU_JSON_OBJECT) {
+  if (form == 1U) {
     invalid_argument_one(out, "Invalid JSON payload received.", NULL);
     femu_arena_destroy(&arena);
     return;
@@ -1469,13 +1239,15 @@ static void handle_create_channel(const femu_ea_strict_input_t *input, const fem
     return;
   }
 
-  const char *cid = NULL;
-  size_t cid_len = 0U;
-  if (!query_param(input->query, "channelId", &cid, &cid_len) || cid_len == 0U) {
+  const char *query = input->query ? input->query : "";
+  size_t id_at;
+  size_t cid_len = query_param((const uint8_t *)query, strlen(query), EA_LIT("channelId"), &id_at);
+  if (cid_len == 0U) {
     error_unobserved(out, "a creation without a channelId");
     return;
   }
-  if (!valid_channel_id(cid, cid_len)) {
+  const char *cid = query + id_at;
+  if (!femu_ea_channel_id_ok((const uint8_t *)cid, cid_len)) {
     char echoed[MAX_ECHO + 8U], msg[MAX_ECHO + 128U];
     echo_str(cid, cid_len, echoed);
     snprintf(msg, sizeof(msg), "The request was invalid: invalid resource id: %s", echoed);
@@ -1506,13 +1278,14 @@ static void handle_create_channel(const femu_ea_strict_input_t *input, const fem
   }
   char op_name[512];
   femu_ea_change_t created = femu_ea_channels_create(world->channels, name, world->now_ns, op_name, sizeof(op_name));
-  if (created == FEMU_EA_CHANGE_FAILED) {
+  uint32_t status = femu_ea_change_status((uint32_t)created, true);
+  if (status == 500U) {
     /* Memory or the random source failed; the reference cannot answer here at all, so this is not a 409. */
     femu_ea_strict_failure(500U, "INTERNAL", "internal error", out);
     return;
   }
-  if (created == FEMU_EA_CHANGE_CONFLICT) {
-    error_already_exists(out, name);
+  if (status == 409U) {
+    error_resource(out, 409U, "ALREADY_EXISTS", "already exists", name);
     return;
   }
   femu_ea_buf_t b;
@@ -1528,16 +1301,13 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
 
   if (ctx->auth_production) {
     femu_ea_cred_t cred = femu_ea_classify_token(input->bearer);
-    if (cred != FEMU_EA_CRED_WELL_FORMED) {
-      error_credential_refusal(r, cred, out);
-      return;
-    }
-    if (ctx->oauth.configured) {
+    bool well_formed = cred == FEMU_EA_CRED_WELL_FORMED;
+    bool found = false;
+    bool has_scope = false;
+    if (well_formed && ctx->oauth.configured) {
       uint8_t digest[32];
       const char *tok = input->bearer ? input->bearer : "";
       femu_sha256(femu_slice_from_cstr(tok), digest);
-      bool found = false;
-      bool has_scope = false;
       for (size_t i = 0U; i < ctx->oauth.count; i++) {
         if (memcmp(ctx->oauth.entries[i].digest, digest, 32U) == 0) {
           found = true;
@@ -1545,20 +1315,20 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
           break;
         }
       }
-      if (!found) {
-        error_oauth_refusal(r, false, out);
-        return;
-      }
-      if (!has_scope) {
-        error_oauth_refusal(r, true, out);
-        return;
-      }
+    }
+    uint32_t step = femu_ea_auth_step(true, well_formed, ctx->oauth.configured, found, has_scope);
+    if (step == 1U) {
+      error_credential_refusal(r, cred, out);
+      return;
+    }
+    if (step != 0U) {
+      error_oauth_refusal(r, step == 3U, out);
+      return;
     }
   }
 
   bool read_alias = false;
-  if ((r->kind == FEMU_EA_STRICT_ROUTE_GET_CHANNEL || r->kind == FEMU_EA_STRICT_ROUTE_LIST_CHANNELS) &&
-      ctx->has_project_number && ctx->project_number > 0ULL) {
+  if (femu_ea_reads_by_number((uint32_t)r->kind, ctx->has_project_number, ctx->project_number)) {
     char pnum[32];
     snprintf(pnum, sizeof(pnum), "%llu", (unsigned long long)ctx->project_number);
     if (strcmp(r->project, pnum) == 0) read_alias = true;
@@ -1568,15 +1338,17 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
     return;
   }
 
+  size_t match = femu_ea_delimited(k_locations, sizeof(k_locations), (const uint8_t *)r->location, strlen(r->location), 0U, 0U);
+  if (!femu_ea_location_allowed((uint32_t)r->kind, match < sizeof(k_locations), strcmp(r->location, "-") == 0)) {
+    error_location_not_found(r, out);
+    return;
+  }
+
   switch (r->kind) {
     case FEMU_EA_STRICT_ROUTE_PUBLISH:
       handle_publish(input, world, out);
       return;
     case FEMU_EA_STRICT_ROUTE_GET_CHANNEL: {
-      if (!plausible_location(r->location)) {
-        error_location_not_found(r, out);
-        return;
-      }
       char name[512], canonical[512];
       snprintf(name, sizeof(name), "projects/%s/locations/%s/channels/%s", r->project, r->location, r->channel);
       snprintf(canonical, sizeof(canonical), "projects/%s/locations/%s/channels/%s",
@@ -1587,7 +1359,7 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
       }
       femu_ea_lookup_t lk = femu_ea_channels_lookup(world->channels, canonical, world->now_ns);
       if (lk.kind == FEMU_EA_LOOKUP_ABSENT) {
-        error_resource_not_found(out, name);
+        error_resource(out, 404U, "NOT_FOUND", "was not found", name);
         return;
       }
       snprintf(lk.view.name, sizeof(lk.view.name), "%s", name);
@@ -1604,10 +1376,6 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
       handle_create_channel(input, world, out);
       return;
     case FEMU_EA_STRICT_ROUTE_DELETE_CHANNEL: {
-      if (!plausible_location(r->location)) {
-        error_location_not_found(r, out);
-        return;
-      }
       char name[512];
       snprintf(name, sizeof(name), "projects/%s/locations/%s/channels/%s", r->project, r->location, r->channel);
       if (world->registry && femu_ea_registry_declares_channel(world->registry, name)) {
@@ -1617,12 +1385,13 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
       char op_name[512];
       femu_ea_change_t deleted =
           femu_ea_channels_delete(world->channels, name, world->now_ns, op_name, sizeof(op_name));
-      if (deleted == FEMU_EA_CHANGE_FAILED) {
+      uint32_t status = femu_ea_change_status((uint32_t)deleted, false);
+      if (status == 500U) {
         femu_ea_strict_failure(500U, "INTERNAL", "internal error", out);
         return;
       }
-      if (deleted == FEMU_EA_CHANGE_CONFLICT) {
-        error_resource_not_found(out, name);
+      if (status == 404U) {
+        error_resource(out, 404U, "NOT_FOUND", "was not found", name);
         return;
       }
       femu_ea_buf_t b;
@@ -1632,17 +1401,13 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
       return;
     }
     case FEMU_EA_STRICT_ROUTE_GET_OPERATION: {
-      if (!plausible_location(r->location)) {
-        error_location_not_found(r, out);
-        return;
-      }
       char name[512];
       snprintf(name, sizeof(name), "projects/%s/locations/%s/operations/%s", r->project, r->location, r->operation);
       femu_ea_buf_t b;
       femu_ea_buf_init(&b, 512U);
       if (!femu_ea_channels_operation_pretty(world->channels, name, world->now_ns, &b)) {
         femu_ea_buf_free(&b);
-        error_resource_not_found(out, name);
+        error_resource(out, 404U, "NOT_FOUND", "was not found", name);
         return;
       }
       finish_answer(out, 200U, &b, NULL);

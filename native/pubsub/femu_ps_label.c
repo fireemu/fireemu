@@ -3,13 +3,14 @@
 /* --- C-with-PAL kernel (scripts/verify-pal.sh) --- */
 
 bool femu_ps_ranges_contain(_array const uint32_t *first, _array const uint32_t *last, uint32_t n, uint32_t scalar)
-  _requires(first._length == n && last._length == n)
-  _ensures(n == 0 ==> return == false)
 {
   uint32_t lo = 0U;
   uint32_t hi = n;
   while (lo < hi)
-    _invariant(lo <= hi && hi <= n && first._length == n && last._length == n)
+    _invariant(lo <= hi && hi <= n && n <= first._length && n <= last._length)
+    _invariant(FEMU_PS_ORDERED_RANGES(first, last, n) ==> _forall(uint32_t j, j < lo ==> last[j] < scalar))
+    _invariant(FEMU_PS_ORDERED_RANGES(first, last, n) ==> _forall(uint32_t j, hi <= j && j < n ==> scalar < first[j]))
+    _decreases(hi - lo)
   {
     uint32_t mid = lo + (hi - lo) / 2U;
     if (last[mid] < scalar) {

@@ -14,10 +14,6 @@
 
 /* --- Small helpers --- */
 
-static bool fail_oom(femu_ps_error_t *err) {
-  return femu_ps_fail_oom(err);
-}
-
 /* memcmp's sign over the shorter length, as -1, 0 or 1. */
 static int32_t memcmp_sign(femu_slice_t a, femu_slice_t b) {
   size_t n = a.len < b.len ? a.len : b.len;
@@ -129,11 +125,11 @@ static bool chosen_ids_ok(const femu_slice_t *ids, size_t count, femu_ps_error_t
   switch (femu_ps_chosen_ids_plan(any_empty, count, sizeof(femu_slice_t))) {
   case 0U: return true;
   case 1U: return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, kMessage);
-  case 2U: return fail_oom(err);
+  case 2U: return femu_ps_fail_oom(err);
   default: break;
   }
   femu_slice_t *sorted = femu_ps_alloc(count * sizeof(femu_slice_t));
-  if (sorted == NULL) return fail_oom(err);
+  if (sorted == NULL) return femu_ps_fail_oom(err);
   memcpy(sorted, ids, count * sizeof(femu_slice_t));
   qsort(sorted, count, sizeof(femu_slice_t), slice_cmp);
   bool distinct = true;
@@ -220,14 +216,14 @@ bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const 
   bool ok = false;
   femu_ps_prepared_t *prepared = femu_ps_alloc(sizeof(*prepared));
   if (prepared == NULL) {
-    fail_oom(err);
+    femu_ps_fail_oom(err);
     goto done;
   }
   memset(prepared, 0, sizeof(*prepared));
   prepared->topic = femu_ps_alloc(topic.len);
   prepared->messages = femu_ps_alloc((count == 0U ? 1U : count) * sizeof(*prepared->messages));
   if (prepared->topic == NULL || prepared->messages == NULL) {
-    fail_oom(err);
+    femu_ps_fail_oom(err);
     goto done;
   }
   memcpy(prepared->topic, topic.ptr, topic.len);
@@ -251,7 +247,7 @@ bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const 
     }
     femu_ps_stored_t *stored = femu_ps_stored_new(&messages[i], id, now_nanos);
     if (stored == NULL) {
-      fail_oom(err);
+      femu_ps_fail_oom(err);
       goto done;
     }
     prepared->messages[prepared->count++] = stored;
@@ -262,7 +258,7 @@ bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const 
     goto done;
   }
   if (!record_admission(reg, topic, &snapshots, prepared)) {
-    fail_oom(err);
+    femu_ps_fail_oom(err);
     goto done;
   }
   ok = true;
@@ -331,7 +327,7 @@ bool femu_ps_commit_prepared(femu_ps_registry_t *reg, const femu_ps_prepared_t *
   femu_ps_stored_t **list = NULL;
   if (out != NULL && prepared->count > 0U) {
     list = femu_ps_alloc(prepared->count * sizeof(*list));
-    if (list == NULL) return fail_oom(err);
+    if (list == NULL) return femu_ps_fail_oom(err);
   }
   size_t subs = femu_ps_registry_subscription_count(reg);
   for (size_t i = 0U; i < subs; i++) {

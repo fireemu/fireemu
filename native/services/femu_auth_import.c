@@ -10,13 +10,16 @@
 
 #include "femu_auth_internal.h"
 #include "femu_auth_import_scan.h"
+#include "femu_auth_extra_scan.h"
 #include "femu_crypto.h"
 #include "femu_pwhash.h"
 
 static void imp_put_uint(femu_sbuf_t *b, const char *name, uint64_t value) {
   char text[64];
   int n = snprintf(text, sizeof(text), ",\"%s\":%" PRIu64, name, value);
-  (void)femu_sbuf_put(b, text, (size_t)n);
+  size_t length = femu_auth_format_length(n, sizeof(text));
+  if (length == 0U) b->oom = true;
+  else (void)femu_sbuf_put(b, text, length);
 }
 
 static bool imp_put_bytes(femu_sbuf_t *b, const char *name, femu_slice_t raw, femu_arena_t *arena) {
@@ -40,7 +43,9 @@ bool auth_imported_hash_encode(const femu_pwhash_spec_t *spec,
                                femu_arena_t *arena,
                                femu_slice_t *out_stored) {
   femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, 256U + 2U * (hash.len + salt.len));
+  size_t capacity = femu_auth_import_size(hash.len, salt.len, SIZE_MAX);
+  if (capacity == 0U) return false;
+  femu_sbuf_init(&b, arena, capacity);
   /* Algorithm 0 is the unspecified spec: a hash kept as the password credential that no password matches. */
   (void)femu_sbuf_puts(&b, "{\"v\":1");
   imp_put_uint(&b, "a", spec != NULL ? (uint64_t)spec->algorithm : 0ULL);
@@ -76,8 +81,10 @@ bool auth_imported_hash_encode(const femu_pwhash_spec_t *spec,
 static int imp_bytes(const femu_json_val_t *obj, const char *name, femu_arena_t *arena, femu_slice_t *out) {
   const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(name));
   *out = femu_slice_from_bytes((const uint8_t *)"", 0U);
-  if (v == NULL || v->kind != FEMU_JSON_STRING || !femu_pwhash_base64_valid(v->u.str_val)) return 0;
-  return femu_pwhash_base64_decode(v->u.str_val, arena, out) ? 1 : -1;
+  bool text = v != NULL && v->kind == FEMU_JSON_STRING;
+  bool valid = text && femu_pwhash_base64_valid(v->u.str_val);
+  bool decoded = valid && femu_pwhash_base64_decode(v->u.str_val, arena, out);
+  return femu_auth_import_bytes(text, valid, decoded);
 }
 
 /* The spec, hash and salt of a stored text: 1 when read, 0 when it holds no spec a password could match (the

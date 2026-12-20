@@ -446,11 +446,22 @@ static void test_ps_6_snapshot_replays_backlog(void) {
   PS3_OK(femu_ps_create_snapshot(reg, ps2_s(PS6_SNAP), ps2_s(PS6_SRC), NULL, 0U, 1001 * PS6_SEC, &snap, &err));
   CHECK(ps2_slice_is(snap.name, PS6_SNAP) && ps2_slice_is(snap.topic, PS6_T));
   CHECK(snap.created_at_nanos == 1001 * PS6_SEC);
+  CHECK(femu_ps_registry_topic_count(reg) == 1U);
+  CHECK(ps2_slice_is(femu_ps_registry_topic_name_at(reg, 0U), PS6_T));
   /* The oldest unacknowledged message is one second old. */
   CHECK(snap.expire_at_nanos == 1001 * PS6_SEC + FEMU_PS_SNAPSHOT_TTL_SECONDS * PS6_SEC - PS6_SEC);
+  /* The snapshot retains both messages. Only the unacknowledged one will replay. */
+  size_t captured = 0U;
+  uint64_t bytes = 0U;
+  CHECK(femu_ps_registry_snapshot_count(reg) == 1U);
+  CHECK(ps2_slice_is(femu_ps_snapshot_resource_at(reg, 0U, &captured, &bytes), PS6_SNAP));
+  CHECK(captured == 2U && bytes == strlen("acked") + strlen("backlog"));
   ps6_publish(reg, PS6_T, "future", NULL, 1002);
   PS3_OK(femu_ps_registry_delete_subscription(reg, ps2_s(PS6_SRC), &err));
   PS3_OK(ps3_create_sub(reg, PS6_RPL, PS6_T, &err));
+  /* A later publication also stays in the snapshot after its source subscription is deleted. */
+  CHECK(ps2_slice_is(femu_ps_snapshot_resource_at(reg, 0U, &captured, &bytes), PS6_SNAP));
+  CHECK(captured == 3U && bytes == strlen("acked") + strlen("backlog") + strlen("future"));
   PS3_OK(femu_ps_seek_to_snapshot(reg, ps2_s(PS6_RPL), ps2_s(PS6_SNAP), ps6_at(1002), &err));
   CHECK(ps6_pull_bodies(reg, PS6_RPL, 10U, ps6_at(1002), "backlog,future"));
   femu_ps_names_t names;

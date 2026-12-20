@@ -536,17 +536,20 @@ static inline uint32_t femu_cel_float_render_point(uint32_t start, _array const 
 {
   uint32_t whole = (uint32_t)exp10 + 1U;
   out[start + whole] = '.';
-  for (uint32_t i = 0U; i < digit_count; i++)
-    _invariant(i <= digit_count && whole == exp10 + 1 && out._length == _old(out._length) && out._length >= 352)
+  for (uint32_t i = 0U; i < whole; i++)
+    _invariant(i <= whole && whole == exp10 + 1 && out._length == _old(out._length) && out._length >= 352)
     _invariant(out[start + exp10 + 1] == 46)
-    _invariant(_forall(_specint j, 0 <= j && j <= exp10 && j < i ==> out[start + j] == digits[j]))
-    _invariant(_forall(_specint j, exp10 + 1 <= j && j < i ==> out[start + j + 1] == digits[j]))
+    _invariant(_forall(_specint j, 0 <= j && j < i ==> out[start + j] == digits[j]))
   {
-    if (i < whole) {
-      out[start + i] = digits[i];
-    } else {
-      out[start + i + 1U] = digits[i];
-    }
+    out[start + i] = digits[i];
+  }
+  for (uint32_t k = whole; k < digit_count; k++)
+    _invariant(whole <= k && k <= digit_count && whole == exp10 + 1 && out._length == _old(out._length) && out._length >= 352)
+    _invariant(out[start + exp10 + 1] == 46)
+    _invariant(_forall(_specint j, 0 <= j && j <= exp10 ==> out[start + j] == digits[j]))
+    _invariant(_forall(_specint j, exp10 + 1 <= j && j < k ==> out[start + j + 1] == digits[j]))
+  {
+    out[start + k + 1U] = digits[k];
   }
   return start + digit_count + 1U;
 }

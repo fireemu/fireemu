@@ -1,13 +1,23 @@
 #include "femu_storage_form.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "femu_clock.h"
+#include "femu_format.h"
 #include "femu_json.h"
 #include "femu_storage_form_scan.h"
+#include "femu_storage_form_rules.h"
+#include "femu_storage_form_separators.h"
+#include "femu_storage_base64_loose.h"
+#include "femu_storage_part_split.h"
+#include "femu_storage_requests.h"
 #include "femu_storage_multipart_scan.h"
 #include "femu_svc_ascii.h"
+
+_Static_assert(FEMU_JSON_INT64 == 2 && FEMU_JSON_ARRAY == 5 && FEMU_JSON_OBJECT == 6 && FEMU_JSON_UINT64 == 7,
+               "Policy condition kinds must agree with the JSON parser");
 
 /* `storage.rs` `MAX_MULTIPART_BOUNDARY_LEN`. */
 #define FEMU_ST_FORM_MAX_BOUNDARY 70U
@@ -33,8 +43,9 @@ static bool form_lossy(femu_slice_t s, femu_arena_t *arena, femu_slice_t *out) {
     *out = s;
     return true;
   }
-  if (s.len > (SIZE_MAX - 1U) / 3U) return false;
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, s.len * 3U + 1U);
+  size_t capacity = form_lossy_capacity(s.len, SIZE_MAX);
+  if (capacity == 0U) return false;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, capacity);
   if (buf == NULL) return false;
   size_t n = 0U;
   i = 0U;
@@ -64,35 +75,7 @@ static bool form_ieq(femu_slice_t a, femu_slice_t b) {
   return femu_svc_ieq(a.ptr, a.len, b.ptr, b.len);
 }
 
-/* `trim_matches(ch)`: every leading and trailing `ch` removed. */
-static femu_slice_t form_trim_matches(femu_slice_t s, uint8_t ch) {
-  size_t start = femu_storage_form_lead_end(s.ptr, 0U, s.len, ch);
-  size_t end = femu_storage_form_trail_start(s.ptr, start, s.len, ch);
-  return femu_slice_from_bytes(s.ptr + start, end - start);
-}
-
 /* --- multipart/form-data --- */
-
-/* `find_delimiter`: the first line start at or after `from` where a delimiter line begins (the delimiter followed by
- * a line break or the end, or by `--`, optional blanks and a line break or the end). */
-static bool form_find_delimiter(femu_slice_t body, size_t from, femu_slice_t delim, size_t *out) {
-  if (from > body.len) return false;
-  for (size_t pos = from; pos <= body.len && delim.len <= body.len - pos; pos++) {
-    if (!femu_storage_delim_candidate(body.ptr, body.len, pos, delim.ptr, delim.len)) continue;
-    if (femu_storage_delim_tail(body.ptr, body.len, pos + delim.len)) {
-      *out = pos;
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool form_find(femu_slice_t hay, const char *needle, size_t *out) {
-  size_t at = femu_storage_form_find(hay.ptr, hay.len, (const uint8_t *)needle, strlen(needle));
-  if (at == hay.len) return false;
-  *out = at;
-  return true;
-}
 
 /* The headers of one part a form reads (`split_headers`, lower-cased names, the last of a repeated name). */
 typedef struct {
@@ -104,28 +87,20 @@ typedef struct {
 static bool form_split_headers(femu_slice_t part, femu_arena_t *arena, form_headers_t *h, size_t *content_start) {
   memset(h, 0, sizeof(*h));
   *content_start = 0U;
-  size_t at, sep;
-  if (form_find(part, "\r\n\r\n", &at)) {
-    sep = 4U;
-  } else if (form_find(part, "\n\n", &at)) {
-    sep = 2U;
-  } else {
-    return true;
-  }
+  size_t sep;
+  size_t at = form_find(part.ptr, part.len, &sep);
+  if (sep == 0U) return true;
   femu_slice_t text;
   if (!form_lossy(femu_slice_from_bytes(part.ptr, at), arena, &text)) return false;
   /* `str::lines`: split at `\n`, one trailing `\r` dropped from each line. */
   size_t p = 0U;
   while (p < text.len) {
-    size_t e = p;
-    while (e < text.len && text.ptr[e] != '\n') e++;
-    size_t line_end = e;
-    if (line_end > p && text.ptr[line_end - 1U] == '\r') line_end--;
-    femu_slice_t line = femu_slice_from_bytes(text.ptr + p, line_end - p);
-    const uint8_t *colon = (const uint8_t *)memchr(line.ptr, ':', line.len);
-    if (colon != NULL) {
-      femu_slice_t k = femu_storage_form_trim(femu_slice_from_bytes(line.ptr, (size_t)(colon - line.ptr)));
-      femu_slice_t v = femu_storage_form_trim(femu_slice_from_bytes(colon + 1, line.len - (size_t)(colon - line.ptr) - 1U));
+    size_t e = femu_svc_find(text.ptr, p, text.len, '\n');
+    size_t line_end = form_line_end(text.ptr, p, e);
+    size_t colon = femu_svc_find(text.ptr, p, line_end, ':');
+    if (colon < line_end) {
+      femu_slice_t k = femu_storage_form_trim(femu_slice_from_bytes(text.ptr + p, colon - p));
+      femu_slice_t v = femu_storage_form_trim(femu_slice_from_bytes(text.ptr + colon + 1U, line_end - colon - 1U));
       if (form_ieq(k, femu_slice_from_cstr("content-disposition"))) {
         h->has_disposition = true;
         h->disposition = v;
@@ -146,11 +121,12 @@ static bool form_param(femu_slice_t disposition, const char *name, femu_slice_t 
   size_t n = strlen(name);
   size_t p = 0U;
   for (;;) {
-    size_t e = p;
-    while (e < disposition.len && disposition.ptr[e] != ';') e++;
+    size_t e = femu_svc_find(disposition.ptr, p, disposition.len, ';');
     femu_slice_t seg = femu_storage_form_trim(femu_slice_from_bytes(disposition.ptr + p, e - p));
-    if (seg.len >= n + 1U && memcmp(seg.ptr, name, n) == 0 && seg.ptr[n] == '=') {
-      *out = form_trim_matches(femu_slice_from_bytes(seg.ptr + n + 1U, seg.len - n - 1U), '"');
+    if (n < seg.len && seg.ptr[n] == '=' && femu_svc_prefix(seg.ptr, seg.len, (const uint8_t *)name, n)) {
+      size_t first;
+      size_t last = form_trim_matches(seg.ptr, n + 1U, seg.len, '"', &first);
+      *out = femu_slice_from_bytes(seg.ptr + first, last - first);
       return true;
     }
     if (e >= disposition.len) return false;
@@ -166,26 +142,31 @@ femu_st_form_result_t femu_storage_parse_form_data(femu_slice_t content_type, fe
   femu_slice_t boundary = femu_slice_from_cstr("");
   bool found = false;
   for (size_t p = 0U;;) {
-    size_t e = p;
-    while (e < content_type.len && content_type.ptr[e] != ';') e++;
+    size_t e = femu_svc_find(content_type.ptr, p, content_type.len, ';');
     femu_slice_t seg = femu_storage_form_trim(femu_slice_from_bytes(content_type.ptr + p, e - p));
     if (form_starts_with(seg, "boundary=")) {
-      boundary = form_trim_matches(form_trim_matches(femu_slice_from_bytes(seg.ptr + 9U, seg.len - 9U), '"'), '\'');
+      size_t first;
+      size_t last = form_trim_matches(seg.ptr, 9U, seg.len, '"', &first);
+      last = form_trim_matches(seg.ptr, first, last, '\'', &first);
+      boundary = femu_slice_from_bytes(seg.ptr + first, last - first);
       found = true;
       break;
     }
     if (e >= content_type.len) break;
     p = e + 1U;
   }
-  if (!found) {
-    size_t cap = content_type.len + 20U;
+  int boundary_kind = form_boundary_kind(found, boundary.len, FEMU_ST_FORM_MAX_BOUNDARY);
+  if (boundary_kind == FORM_BOUNDARY_ABSENT) {
+    size_t cap = form_text_capacity(19U, content_type.len, SIZE_MAX);
+    if (cap == 0U || content_type.len > INT_MAX) return FEMU_ST_FORM_OOM;
     char *msg = (char *)femu_arena_alloc(arena, cap);
     if (msg == NULL) return FEMU_ST_FORM_OOM;
     int n = snprintf(msg, cap, "Bad content type. %.*s", (int)content_type.len, (const char *)content_type.ptr);
+    if (n < 0 || (size_t)n >= cap) return FEMU_ST_FORM_OOM;
     *error = femu_slice_from_bytes((const uint8_t *)msg, (size_t)n);
     return FEMU_ST_FORM_REFUSED;
   }
-  if (boundary.len > FEMU_ST_FORM_MAX_BOUNDARY) {
+  if (boundary_kind == FORM_BOUNDARY_LONG) {
     *error = femu_slice_from_cstr("multipart boundary is too long");
     return FEMU_ST_FORM_REFUSED;
   }
@@ -197,20 +178,18 @@ femu_st_form_result_t femu_storage_parse_form_data(femu_slice_t content_type, fe
   static const char k_separator[] = "Failed to parse multipart part: Missing header-body separator.";
 
   /* `split_multipart_parts`: count first, then fill. */
-  size_t cursor;
-  if (!form_find_delimiter(body, 0U, delim, &cursor)) {
+  size_t cursor = form_find_delimiter(body.ptr, body.len, 0U, delim.ptr, delim.len);
+  if (cursor == body.len) {
     *error = femu_slice_from_cstr(k_separator);
     return FEMU_ST_FORM_REFUSED;
   }
   size_t cap = 0U;
   for (size_t scan = cursor;;) {
     size_t after = scan + delim.len;
-    if (after + 2U <= body.len && body.ptr[after] == '-' && body.ptr[after + 1U] == '-') break;
-    size_t p = after;
-    if (p < body.len && body.ptr[p] == '\r') p++;
-    if (p < body.len && body.ptr[p] == '\n') p++;
-    size_t next;
-    if (!form_find_delimiter(body, p, delim, &next)) {
+    if (femu_storage_closing_delimiter(body.ptr, after, body.len)) break;
+    size_t p = form_part_start(body.ptr, after, body.len);
+    size_t next = form_find_delimiter(body.ptr, body.len, p, delim.ptr, delim.len);
+    if (next == body.len) {
       *error = femu_slice_from_cstr(k_separator);
       return FEMU_ST_FORM_REFUSED;
     }
@@ -221,21 +200,15 @@ femu_st_form_result_t femu_storage_parse_form_data(femu_slice_t content_type, fe
     *error = femu_slice_from_cstr(k_separator);
     return FEMU_ST_FORM_REFUSED;
   }
+  if (cap > SIZE_MAX / sizeof(femu_st_form_part_t)) return FEMU_ST_FORM_OOM;
   out->parts = (femu_st_form_part_t *)femu_arena_alloc(arena, cap * sizeof(femu_st_form_part_t));
   if (out->parts == NULL) return FEMU_ST_FORM_OOM;
   for (size_t i = 0U; i < cap; i++) {
     size_t after = cursor + delim.len;
-    size_t p = after;
-    if (p < body.len && body.ptr[p] == '\r') p++;
-    if (p < body.len && body.ptr[p] == '\n') p++;
-    size_t next = p;
-    (void)form_find_delimiter(body, p, delim, &next);
-    size_t end = next;
-    if (end - p >= 2U && body.ptr[end - 2U] == '\r' && body.ptr[end - 1U] == '\n') {
-      end -= 2U;
-    } else if (end - p >= 1U && body.ptr[end - 1U] == '\n') {
-      end -= 1U;
-    }
+    size_t p = form_part_start(body.ptr, after, body.len);
+    size_t next = form_find_delimiter(body.ptr, body.len, p, delim.ptr, delim.len);
+    size_t end = femu_storage_part_content_end(body.ptr, p, next, SIZE_MAX);
+    if (end == SIZE_MAX) end = next;
     femu_slice_t part = femu_slice_from_bytes(body.ptr + p, end - p);
     form_headers_t h;
     size_t content_start;
@@ -270,27 +243,13 @@ femu_st_form_result_t femu_storage_parse_form_data(femu_slice_t content_type, fe
  * -1: out of memory. */
 static int form_decode_base64(femu_slice_t text, femu_arena_t *arena, femu_slice_t *out) {
   text = femu_storage_form_trim(text);
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, text.len + 1U);
+  size_t capacity = form_text_capacity(0U, text.len, SIZE_MAX);
+  if (capacity == 0U) return -1;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, capacity);
   if (buf == NULL) return -1;
-  size_t n = 0U;
-  uint32_t acc = 0U;
-  unsigned bits = 0U;
-  for (size_t i = 0U; i < text.len; i++) {
-    uint8_t c = text.ptr[i], v;
-    if (c >= 'A' && c <= 'Z') v = (uint8_t)(c - 'A');
-    else if (c >= 'a' && c <= 'z') v = (uint8_t)(c - 'a' + 26);
-    else if (c >= '0' && c <= '9') v = (uint8_t)(c - '0' + 52);
-    else if (c == '+' || c == '-') v = 62U;
-    else if (c == '/' || c == '_') v = 63U;
-    else if (c == '=') break;
-    else return 0;
-    acc = (acc << 6U) | v;
-    bits += 6U;
-    if (bits >= 8U) {
-      bits -= 8U;
-      buf[n++] = (uint8_t)((acc >> bits) & 0xFFU);
-    }
-  }
+  size_t end = femu_storage_loose_end(text.ptr, text.len);
+  if (end < text.len && text.ptr[end] != '=') return 0;
+  size_t n = femu_storage_loose_decode(text.ptr, end, buf);
   *out = femu_slice_from_bytes(buf, n);
   return 1;
 }
@@ -314,7 +273,8 @@ static bool form_field(const form_fields_t *f, femu_slice_t name, femu_slice_t *
 
 /* `value_of`: the bucket for `bucket` / `$bucket`, else the field (empty when the form lacks it). */
 static femu_slice_t form_value_of(const form_fields_t *f, femu_slice_t name) {
-  if (name.len > 0U && name.ptr[0] == '$') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
+  size_t start = form_field_start(name.ptr, name.len);
+  if (start > 0U) name = femu_slice_from_bytes(name.ptr + start, name.len - start);
   if (form_ieq(name, femu_slice_from_cstr("bucket"))) return f->bucket;
   femu_slice_t v = femu_slice_from_cstr("");
   (void)form_field(f, name, &v);
@@ -323,7 +283,9 @@ static femu_slice_t form_value_of(const form_fields_t *f, femu_slice_t name) {
 
 static bool form_detail(femu_arena_t *arena, femu_slice_t *detail, const char *prefix, femu_slice_t text) {
   size_t plen = strlen(prefix);
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, plen + text.len + 1U);
+  size_t capacity = form_text_capacity(plen, text.len, SIZE_MAX);
+  if (capacity == 0U) return false;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, capacity);
   if (buf == NULL) return false;
   memcpy(buf, prefix, plen);
   if (text.len > 0U) memcpy(buf + plen, text.ptr, text.len);
@@ -339,18 +301,6 @@ static femu_st_policy_t form_condition_fault(femu_st_policy_t fault, const char 
     return FEMU_ST_POLICY_OOM;
   }
   return fault;
-}
-
-static bool form_as_u64(const femu_json_val_t *v, uint64_t *out) {
-  if (v->kind == FEMU_JSON_UINT64) {
-    *out = v->u.uint64_val;
-    return true;
-  }
-  if (v->kind == FEMU_JSON_INT64 && v->u.int64_val >= 0) {
-    *out = (uint64_t)v->u.int64_val;
-    return true;
-  }
-  return false;
 }
 
 femu_st_policy_t femu_storage_check_post_policy(const femu_slice_t *names, const femu_slice_t *values, size_t count,
@@ -397,20 +347,21 @@ femu_st_policy_t femu_storage_check_post_policy(const femu_slice_t *names, const
   }
   __int128 ns = femu_i128_to_native(expiration);
   __int128 secs = ns / (__int128)1000000000;
-  if (ns % (__int128)1000000000 < 0) secs--;
-  if ((__int128)now_unix > secs) return FEMU_ST_POLICY_EXPIRED;
+  /* The clock accepts a four-digit year, so the quotient fits a signed 64-bit second count. */
+  if (form_policy_expired(now_unix, (int64_t)secs, ns % (__int128)1000000000 < 0)) return FEMU_ST_POLICY_EXPIRED;
   for (size_t i = 0U; i < conditions->u.array_val.count; i++) {
     const femu_json_val_t *cond = &conditions->u.array_val.items[i];
-    if (cond->kind == FEMU_JSON_OBJECT) {
+    int kind = form_condition_kind(cond->kind, cond->kind == FEMU_JSON_ARRAY ? cond->u.array_val.count : 0U);
+    if (kind == FORM_FIELDS) {
       for (size_t m = 0U; m < cond->u.object_val.count; m++) {
         femu_slice_t name = cond->u.object_val.members[m].key;
         const femu_json_val_t *expected = cond->u.object_val.members[m].value;
         if (expected->kind != FEMU_JSON_STRING) {
-          uint8_t *t = (uint8_t *)femu_arena_alloc(arena, name.len + 32U);
+          size_t doubled = name.len <= (SIZE_MAX - 32U) / 2U ? 2U * name.len + 32U : 0U;
+          char *t = doubled != 0U && name.len <= INT_MAX ? (char *)femu_arena_alloc(arena, doubled) : NULL;
           if (t == NULL) return FEMU_ST_POLICY_OOM;
-          int n = snprintf((char *)t, name.len + 32U, "condition %.*s is not a string", (int)name.len,
-                           (const char *)name.ptr);
-          *detail = femu_slice_from_bytes(t, (size_t)n);
+          *detail = femu_slice_from_cstr(
+              femu_format_bounded(t, doubled, "condition %.*s is not a string", (int)name.len, (const char *)name.ptr));
           return FEMU_ST_POLICY_MALFORMED;
         }
         if (!femu_slice_eq(form_value_of(&f, name), expected->u.str_val)) {
@@ -419,30 +370,39 @@ femu_st_policy_t femu_storage_check_post_policy(const femu_slice_t *names, const
       }
       continue;
     }
-    if (cond->kind == FEMU_JSON_ARRAY && cond->u.array_val.count == 3U) {
+    if (kind == FORM_TRIPLE) {
       const femu_json_val_t *a = cond->u.array_val.items;
       bool strings = a[0].kind == FEMU_JSON_STRING && a[1].kind == FEMU_JSON_STRING && a[2].kind == FEMU_JSON_STRING;
-      if (strings && form_ieq(a[0].u.str_val, femu_slice_from_cstr("eq"))) {
+      bool word = a[0].kind == FEMU_JSON_STRING;
+      int op = form_operator(strings, word && form_ieq(a[0].u.str_val, femu_slice_from_cstr("eq")),
+                             word && form_ieq(a[0].u.str_val, femu_slice_from_cstr("starts-with")),
+                             word && form_ieq(a[0].u.str_val, femu_slice_from_cstr("content-length-range")));
+      if (op == FORM_OP_EQUALS) {
         if (!femu_slice_eq(form_value_of(&f, a[1].u.str_val), a[2].u.str_val)) {
           return form_condition_fault(FEMU_ST_POLICY_CONDITION, "", cond, arena, detail);
         }
         continue;
       }
-      if (strings && form_ieq(a[0].u.str_val, femu_slice_from_cstr("starts-with"))) {
+      if (op == FORM_OP_PREFIX) {
         femu_slice_t v = form_value_of(&f, a[1].u.str_val), prefix = a[2].u.str_val;
-        if (!(v.len >= prefix.len && (prefix.len == 0U || memcmp(v.ptr, prefix.ptr, prefix.len) == 0))) {
+        if (!femu_svc_prefix(v.ptr, v.len, prefix.ptr, prefix.len)) {
           return form_condition_fault(FEMU_ST_POLICY_CONDITION, "", cond, arena, detail);
         }
         continue;
       }
-      if (a[0].kind == FEMU_JSON_STRING && form_ieq(a[0].u.str_val, femu_slice_from_cstr("content-length-range"))) {
-        uint64_t min, max;
-        if (!form_as_u64(&a[1], &min) || !form_as_u64(&a[2], &max)) {
-          *detail = femu_slice_from_cstr("content-length-range takes two whole numbers");
-          return FEMU_ST_POLICY_MALFORMED;
+      if (op == FORM_OP_LENGTH) {
+        uint64_t bounds[2] = {0U, 0U};
+        for (size_t j = 0U; j < 2U; j++) {
+          const femu_json_val_t *bound = &a[j + 1U];
+          if (!form_as_u64(bound->kind, bound->kind == FEMU_JSON_INT64 ? bound->u.int64_val : 0,
+                           bound->kind == FEMU_JSON_UINT64 ? bound->u.uint64_val : 0U, &bounds[j])) {
+            *detail = femu_slice_from_cstr("content-length-range takes two whole numbers");
+            return FEMU_ST_POLICY_MALFORMED;
+          }
         }
-        if (file_len > max) return FEMU_ST_POLICY_TOO_LARGE;
-        if (file_len < min) return FEMU_ST_POLICY_TOO_SMALL;
+        int status = form_length_result(file_len, bounds[0], bounds[1]);
+        if (status == FORM_LENGTH_OVER) return FEMU_ST_POLICY_TOO_LARGE;
+        if (status == FORM_LENGTH_UNDER) return FEMU_ST_POLICY_TOO_SMALL;
         continue;
       }
     }

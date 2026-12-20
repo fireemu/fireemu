@@ -1,0 +1,16 @@
+Layout	Count	Rules
+single	1	valid
+single	1	missing
+single	1	malformed
+single	1	syntax
+single	1	nul
+single	1	large
+target	17	valid
+target	18	valid
+target	256	valid
+target	257	valid
+tail	18	missing
+tail	18	syntax
+tail	18	malformed
+tail	18	nul
+tail	18	large

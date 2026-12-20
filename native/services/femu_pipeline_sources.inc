@@ -115,7 +115,7 @@ static bool fs_source_literals(fs_check_t *c, const femu_json_val_t *items, size
     femu_slice_t path = v->u.str_val;
     if (path.len > INT_MAX) return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
     for (size_t j = 0; j < path.len; ++j)
-      if (fs_field_control_at(path, j)) return fs_source_invalid(c, "Invalid control character in pipeline input.");
+      if (femu_fs_fp_control_at(path.ptr, path.len, j)) return fs_source_invalid(c, "Invalid control character in pipeline input.");
     if (femu_src_check_literal(nested, c->strict, ref, collection, i) && fs_source_nested_reference(c, path)) return true;
   }
   return false;
@@ -199,7 +199,7 @@ static bool fs_source_registry(fs_check_t *c, const femu_json_val_t *stage, cons
 static bool fs_check_source(fs_check_t *c, const femu_json_val_t *stages, unsigned depth) {
   const femu_json_val_t *stage = stages->u.array_val.items;
   const femu_json_val_t *op = fs_jget(stage, "name"), *args = fs_pipeline_member(stage, "args", NULL);
-  if (!op || op->kind != FEMU_JSON_STRING || !fs_is_source(op->u.str_val) || (args && args->kind != FEMU_JSON_ARRAY))
+  if (!op || op->kind != FEMU_JSON_STRING || !fs_is_source(op->u.str_val.ptr, op->u.str_val.len) || (args && args->kind != FEMU_JSON_ARRAY))
     return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
   bool collection = fs_stage_is(op->u.str_val, "collection"), group = fs_stage_is(op->u.str_val, "collection_group");
   bool database = fs_stage_is(op->u.str_val, "database"), documents = fs_stage_is(op->u.str_val, "documents");

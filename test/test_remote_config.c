@@ -18,8 +18,35 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
     CHECK(femu_rc_dispatch(srv, &req, true, false, &reply)); CHECK(reply.status == status_); \
   } while (0)
 #define RC_HAS(s) CHECK(strstr((const char *)reply.body.ptr, s) != NULL)
+  /* A rejected preflight cannot trigger the client exception on other methods, paths or projects. */
+  req.path_raw = femu_slice_from_cstr("/v1/projects/p/namespaces/firebase:fetch");
+  CHECK(!femu_rc_is_client_preflight(srv, &req));
+  req.header_count = 1;
+  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Request-Method"), femu_slice_from_cstr("GET")};
+  CHECK(!femu_rc_is_client_preflight(srv, &req));
+  req.headers[0].value = femu_slice_from_cstr("POST");
+  CHECK(femu_rc_is_client_preflight(srv, &req));
+  req.path_raw = femu_slice_from_cstr("/v1/projects/p/namespaces/firebase:streamFetchInvalidations");
+  CHECK(femu_rc_is_client_preflight(srv, &req));
+  req.path_raw = femu_slice_from_cstr("/v1/projects/q/namespaces/firebase:fetch");
+  CHECK(!femu_rc_is_client_preflight(srv, &req));
+  req.path_raw = femu_slice_from_cstr("/v1/projects/p/remoteConfig");
+  CHECK(!femu_rc_is_client_preflight(srv, &req));
+  femu_profile_project_number_t project = {.project = femu_slice_from_cstr("p"), .number = 123};
+  srv->services.profile.auth_project_numbers = &project;
+  srv->services.profile.auth_project_number_count = 1;
+  req.path_raw = femu_slice_from_cstr("/v1/projects/123/namespaces/firebase:fetch");
+  CHECK(femu_rc_is_client_preflight(srv, &req));
+  srv->services.profile.auth_project_numbers = NULL;
+  srv->services.profile.auth_project_number_count = 0;
+  req.header_count = 0;
   femu_rc_store_t *initial[2] = {0};
   CHECK(femu_rc_save(initial, srv));
+  RC_RUN("GET", "/v1/projects/p/remoteConfig:listVersions", "pageSize=1&page_size=2", "", 400);
+  RC_HAS("Unsupported or duplicate");
+  RC_RUN("GET", "/v1/projects/p/remoteConfig:listVersions", "versionNumber=1", "", 400);
+  RC_RUN("GET", "/v1/projects/p/remoteConfig:listVersions", "end_version_number=1&page_size=1", "", 200);
+
   const char *server = "/v1/projects/p/namespaces/firebase-server/remoteConfig";
   RC_RUN("GET", server, "", "", 200);
   femu_slice_t initial_tag = reply.tag;
@@ -59,12 +86,37 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_HAS("conditionalValues");
   RC_RUN("PUT", base, "", "{\"parameters\":{\"bad-key\":{}}}", 412);
   req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("if-match"), femu_slice_from_cstr("*")};
+  /* Version wrap is a failure before publication even for a forced write. */
+  CHECK(srv->remote_config[0]->head == 0U);
+  srv->remote_config[0]->head = UINT64_MAX;
+  RC_RUN("PUT", base, "", "{}", 500);
+  CHECK(rc_eq(reply.body, "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}"));
+  CHECK(!strcmp(reply.reason, "Internal Server Error"));
+  CHECK(!reply.tag.ptr && !reply.tag.len && srv->remote_config[0]->head == UINT64_MAX);
+  srv->remote_config[0]->head = 0U;
   RC_RUN("PUT", base, "", "{\"parameters\":{\"bad-key\":{}}}", 400);
   RC_HAS("INVALID_KEY");
   RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"valueType\":\"BOOLEAN\",\"defaultValue\":{\"value\":\"bad\"}}}}", 400);
   RC_HAS("PARAM_VALUE_TYPE_MISMATCH");
   RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"valueType\":\"INVALID\"}}}", 400);
   RC_HAS("fieldViolations");
+  /* NUMBER consumes the entire decimal literal even when it exceeds the old 1 KiB copy buffer. */
+  char number_doc[2304];
+  const char *number_template = "{\"parameters\":{\"flag\":{\"valueType\":\"NUMBER\",\"defaultValue\":{\"value\":\"%s\"}}}}";
+  const char *invalid_numbers[] = {" 1", "1 ", "0x1p2", "NaN", "inf", "1e9999", "1e"};
+  for (size_t i = 0; i < sizeof(invalid_numbers) / sizeof(*invalid_numbers); i++) {
+    int size = snprintf(number_doc, sizeof(number_doc), number_template, invalid_numbers[i]);
+    CHECK(size > 0 && (size_t)size < sizeof(number_doc));
+    RC_RUN("PUT", base, "validateOnly=true", number_doc, 400);
+    RC_HAS("PARAM_VALUE_TYPE_MISMATCH");
+  }
+  char long_number[2049];
+  memset(long_number, '0', sizeof(long_number));
+  long_number[sizeof(long_number) - 2U] = '3';
+  long_number[sizeof(long_number) - 1U] = 0;
+  int written = snprintf(number_doc, sizeof(number_doc), number_template, long_number);
+  CHECK(written > 0 && (size_t)written < sizeof(number_doc));
+  RC_RUN("PUT", base, "validateOnly=true", number_doc, 200);
   srv->services.profile.kind = FEMU_PROFILE_STRICT;
   RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"percent <= 101\"}]}", 400);
   RC_HAS("out of range");
@@ -97,6 +149,16 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   req.headers[1].value = femu_slice_from_cstr("*, gzip;q=0");
   CHECK(femu_rc_wire(&srv->scratch_arena,&req,&reply,wire,&count));
   CHECK(count == 2 && reply.body.ptr[0] == '{');
+  /* Last valid q wins. Invalid or empty values leave the previous decision intact. */
+  const char *denied[] = {"gzip; Q= \t0  ", "gzip;q=0;q=0x1p2", "gzip;q=0;q=", "gzip;q=NaN", "gzip;q=00000000000000000000000000000000000000000000000000000000000000000"};
+  for (size_t i = 0; i < sizeof(denied) / sizeof(*denied); i++) {
+    req.headers[1].value = femu_slice_from_cstr(denied[i]);
+    CHECK(femu_rc_wire(&srv->scratch_arena,&req,&reply,wire,&count));
+    CHECK(count == 2 && reply.body.ptr[0] == '{');
+  }
+  req.headers[1].value = femu_slice_from_cstr("gzip;q=0; Q= \t1  ");
+  CHECK(femu_rc_wire(&srv->scratch_arena,&req,&reply,wire,&count));
+  CHECK(count == 5 && rc_eq(wire[2].value,"gzip"));
   req.header_count = 1;
   RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{}", 200);
   RC_HAS("\"x\": \"win\"");
@@ -117,6 +179,16 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_HAS("\"versionNumber\": \"1\"");
   femu_rc_store_t *saved[2] = {0};
   CHECK(femu_rc_copy(saved,srv->remote_config));
+  /* Failure in the second namespace must release only the references the copy acquired. */
+  femu_rc_store_t *unchanged = saved[0];
+  femu_rc_version_t *published = femu_rc_find(srv->remote_config[0], 1U);
+  femu_rc_version_t *saturated = femu_rc_find(srv->remote_config[1], 1U);
+  CHECK(published != NULL && saturated != NULL);
+  unsigned before_publish = published->extra_owners, before_server = saturated->extra_owners;
+  saturated->extra_owners = UINT32_MAX;
+  CHECK(!femu_rc_copy(saved, srv->remote_config));
+  CHECK(saved[0] == unchanged && published->extra_owners == before_publish && saturated->extra_owners == UINT32_MAX);
+  saturated->extra_owners = before_server;
   RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"a\",\"expression\":\"app.customSignal['age'] >= 5\"}],\"parameters\":{\"x\":{\"conditionalValues\":{\"a\":{\"value\":\"hit\"}}}}}", 200);
   RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"age\":\" 5 \"}}", 200);
   RC_HAS("hit");
@@ -143,7 +215,8 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_RUN("GET", "/v1/projects/p/remoteConfig:listVersions", "startTime=1970-01-01T00:00:01Z", "", 200);
   CHECK(rc_eq(reply.body,"{}\n"));
   const char *signals = "{\"conditions\":[{\"name\":\"a\",\"expression\":\"(app.customSignal['k'].exactlyMatches(['yes']))\"}],"
-                        "\"parameters\":{\"x\":{\"conditionalValues\":{\"a\":{\"value\":\"hit\"}}}}}";
+                        "\"parameters\":{\"x\":{\"conditionalValues\":{\"a\":{\"value\":\"hit\"}}}},"
+                        "\"parameterGroups\":{\"flags\":{\"parameters\":{\"a\":{\"defaultValue\":{\"value\":\"first\"}}}}}}";
   strcpy(srv->services.profile.remote_update_user[0],"test@example.org");
   RC_RUN("PUT", base, "", signals, 200);
   RC_HAS("test@example.org");
@@ -151,6 +224,9 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   CHECK(!strstr((const char *)reply.body.ptr, "hit"));
   RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"k\":\"yes\"}}", 200);
   RC_HAS("\"x\": \"hit\"");
+  /* Fetch hashes the group and top-level parameter together in lexical key order. */
+  RC_HAS("\"a\": \"first\"");
+  CHECK(rc_eq(reply.tag, "etag-p-firebase-fetch-923765704"));
   req.headers[1] = (femu_http_header_t){femu_slice_from_cstr("if-none-match"), reply.tag};
   req.header_count = 2;
   RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"k\":\"yes\"}}", 200);
@@ -162,6 +238,18 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   CHECK(femu_rc_dispatch(srv,&req,false,false,&reply));
   CHECK(reply.status == 200);
   RC_HAS("\"x\": \"hit\"");
+  /* gzip of {customSignals:{k:'yes',n:0x1f,},} */
+  static const uint8_t native_good[] = {31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 78, 46, 45, 46, 201, 207, 13, 206, 76, 207, 75, 204, 41, 182, 170, 206, 182, 82, 175, 76, 45, 86, 215, 201, 179, 50, 168, 48, 76, 211, 169, 213, 169, 5, 0, 177, 219, 189, 215, 34, 0, 0, 0};
+  req.body = femu_slice_from_bytes(native_good, sizeof(native_good));
+  CHECK(femu_rc_dispatch(srv, &req, false, false, &reply));
+  CHECK(reply.status == 200);
+  RC_HAS("\"x\": \"hit\"");
+  /* gzip of {customSignals:{k:'yes',n:0x,},} */
+  static const uint8_t native_bad[] = {31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 78, 46, 45, 46, 201, 207, 13, 206, 76, 207, 75, 204, 41, 182, 170, 206, 182, 82, 175, 76, 45, 86, 215, 201, 179, 50, 168, 208, 169, 213, 169, 5, 0, 234, 31, 36, 14, 32, 0, 0, 0};
+  req.body = femu_slice_from_bytes(native_bad, sizeof(native_bad));
+  CHECK(femu_rc_dispatch(srv, &req, false, false, &reply));
+  CHECK(reply.status == 400);
+  RC_HAS("Invalid JSON payload");
   req.header_count = 1;
   CHECK(femu_rc_copy(saved,srv->remote_config));
   for (unsigned i = 0; i < 299; ++i) {

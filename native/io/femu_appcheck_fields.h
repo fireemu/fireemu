@@ -32,18 +32,44 @@ static inline uint32_t femu_appcheck_service_problem(bool known, bool valid, boo
   return enabled || off || recorded ? 0U : 3U;
 }
 
-#ifndef C2PULSE
 #include "femu_appcheck.h"
-#include "femu_json.h"
 
-static inline bool femu_appcheck_parse_mode(const femu_json_val_t *v, femu_appcheck_mode_t *out) {
-  if (v->kind != FEMU_JSON_STRING) return false;
-  if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("off"))) *out = FEMU_APPCHECK_MODE_OFF;
-  else if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("unenforced"))) *out = FEMU_APPCHECK_MODE_UNENFORCED;
-  else if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("enforced"))) *out = FEMU_APPCHECK_MODE_ENFORCED;
-  else return false;
+#define FEMU_MODE_OFF(text, len) (len == 3 && text[0] == 111 && text[1] == 102 && text[2] == 102)
+#define FEMU_MODE_UNENFORCED(text, len) (len == 10 && text[0] == 117 && text[1] == 110 && text[2] == 101 && text[3] == 110 && \
+    text[4] == 102 && text[5] == 111 && text[6] == 114 && text[7] == 99 && \
+    text[8] == 101 && text[9] == 100)
+#define FEMU_MODE_ENFORCED(text, len) (len == 8 && text[0] == 101 && text[1] == 110 && text[2] == 102 && text[3] == 111 && \
+    text[4] == 114 && text[5] == 99 && text[6] == 101 && text[7] == 100)
+
+static inline bool femu_appcheck_parse_mode(_array const uint8_t *text, size_t len, femu_appcheck_mode_t *out)
+  _requires(text._length == len)
+  _ensures(!return ==> *out == _old(*out))
+  _ensures(return == (FEMU_MODE_OFF(text, len) || FEMU_MODE_UNENFORCED(text, len) || FEMU_MODE_ENFORCED(text, len)))
+  _ensures(FEMU_MODE_OFF(text, len) ==> *out == FEMU_APPCHECK_MODE_OFF)
+  _ensures(FEMU_MODE_UNENFORCED(text, len) ==> *out == FEMU_APPCHECK_MODE_UNENFORCED)
+  _ensures(FEMU_MODE_ENFORCED(text, len) ==> *out == FEMU_APPCHECK_MODE_ENFORCED)
+{
+  if (len == 3U && text[0] == 'o' && text[1] == 'f' && text[2] == 'f') {
+    *out = FEMU_APPCHECK_MODE_OFF;
+  } else if (len == 10U && text[0] == 'u' && text[1] == 'n' && text[2] == 'e' && text[3] == 'n' &&
+           text[4] == 'f' && text[5] == 'o' && text[6] == 'r' && text[7] == 'c' &&
+           text[8] == 'e' && text[9] == 'd') {
+    *out = FEMU_APPCHECK_MODE_UNENFORCED;
+  } else if (len == 8U && text[0] == 'e' && text[1] == 'n' && text[2] == 'f' && text[3] == 'o' &&
+           text[4] == 'r' && text[5] == 'c' && text[6] == 'e' && text[7] == 'd') {
+    *out = FEMU_APPCHECK_MODE_ENFORCED;
+  } else {
+    return false;
+  }
   return true;
 }
+
+#undef FEMU_MODE_OFF
+#undef FEMU_MODE_UNENFORCED
+#undef FEMU_MODE_ENFORCED
+
+#ifndef C2PULSE
+#include "femu_json.h"
 
 static inline uint32_t femu_appcheck_row_problem(const femu_json_val_t *enabled, const femu_json_val_t *project,
                                                 const femu_json_val_t *number, const femu_json_val_t *app) {

@@ -1,0 +1,3 @@
+Mode: off, unenforced, enforced
+Input: exact, prefix, suffix, empty, capital, nul
+Initial: off, unenforced, enforced

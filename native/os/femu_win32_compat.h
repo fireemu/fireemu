@@ -110,6 +110,8 @@ static inline int femu_win_send(int fd, const void *buf, size_t len, int flags) 
   return femu_win_result(send(femu_win_socket_handle(fd), buf, len > INT_MAX ? INT_MAX : (int)len, flags));
 }
 #define recv(s, b, n, f) femu_win_result(recv(femu_win_socket_handle(s), (char *)(b), (int)(n), f))
+#define SHUT_WR SD_SEND
+#define shutdown(s, h) femu_win_result(shutdown(femu_win_socket_handle(s), h))
 #define poll(a, b, c) femu_win_poll(a, b, c, WSAPoll)
 #define read femu_win_read
 #define write femu_win_write

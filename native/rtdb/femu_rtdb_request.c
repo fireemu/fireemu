@@ -18,6 +18,15 @@
 #include "femu_rtdb_path_scan.h"
 #include "femu_rtdb_rest_scan.h"
 #include "femu_rtdb_sorted.h"
+#include "femu_rtdb_request_plan.h"
+#include "femu_rtdb_request_index.h"
+#include "femu_rtdb_request_number.h"
+
+_Static_assert(FEMU_RTDB_OK == 0 && FEMU_RTDB_ERR_PATH_TOO_LONG == 3, "req_path_result errors");
+_Static_assert(FEMU_RTDB_ORDER_PRIORITY == 0 && FEMU_RTDB_ORDER_KEY == 1 && FEMU_RTDB_ORDER_VALUE == 2 && FEMU_RTDB_ORDER_CHILD == 3,
+               "req_order_name orders");
+_Static_assert(FEMU_RTDB_JSON_READ_OK == 0 && FEMU_RTDB_JSON_READ_OOM == 2, "req_json_result errors");
+_Static_assert(FEMU_RTDB_JSON_STRING == 3 && FEMU_RTDB_JSON_ARRAY == 4 && FEMU_RTDB_JSON_OBJECT == 5, "req_bounds kinds");
 
 /* --- C-with-PAL kernels --- */
 
@@ -298,11 +307,6 @@ static int named_order(const void *a, const void *b) {
   return femu_rtdb_sorted_then(name_order(x->name, y->name), x->at, y->at);
 }
 
-/* From this many names on, a query's names are sorted to find the repeated ones and looked up by binary search; below,
- * each name is compared with the ones before it, which is faster for the few names of an ordinary request. Comparing
- * every pair made a target of many names quadratic (54 ms for 28 KiB of names). */
-#define PARAMS_SORTED_FROM 16U
-
 /* The names of a query sorted (each with its place), so that repeated names are neighbours. */
 static named_t *sorted_names(const femu_slice_t *names, size_t count, femu_arena_t *arena) {
   /* (At least one entry, so that no count allocates nothing; qsort leaves one entry or none as it is.) */
@@ -342,8 +346,9 @@ bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice
   params->count = 0U;
   params->items = NULL;
   size_t capacity = param_capacity(query.ptr, query.len);
-  if (capacity == 0U) return true;
-  if (capacity < PARAMS_SORTED_FROM) return params_by_scan(query, capacity, arena, params);
+  int lookup = req_lookup_plan(capacity);
+  if (lookup == 0) return true;
+  if (lookup == 1) return params_by_scan(query, capacity, arena, params);
   femu_slice_t *names = (femu_slice_t *)femu_arena_calloc(arena, capacity, sizeof(*names));
   femu_slice_t *values = (femu_slice_t *)femu_arena_calloc(arena, capacity, sizeof(*values));
   if (names == NULL || values == NULL) return false;
@@ -369,8 +374,8 @@ bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice
   for (size_t g = 0U; g < pairs;) {
     size_t end = g + 1U;
     while (end < pairs && name_order(sorted[end].name, sorted[g].name) == 0) end++;
-    first[sorted[g].at] = true;
-    last[sorted[g].at] = sorted[end - 1U].at;
+    size_t begin = sorted[g].at;
+    req_mark_group(first, &last[begin], begin, sorted[end - 1U].at);
     g = end;
   }
   for (size_t i = 0U; i < pairs; i++) {
@@ -413,7 +418,7 @@ bool femu_rtdb_param(const femu_rtdb_params_t *params, const char *name, femu_sl
    * a query tests `count` once and returns, as before `by_name` existed (measured: 5 lookups 5.2 ns, not 5.9 ns). */
   size_t count = params->count;
   for (size_t i = 0U; i < count; i++) {
-    if (i == 0U && count >= PARAMS_SORTED_FROM) return param_by_name(params, name, value);
+    if (i == 0U && req_lookup_plan(count) == 2) return param_by_name(params, name, value);
     if (femu_rtdb_bytes_is(params->items[i].name.ptr, params->items[i].name.len, (const uint8_t *)name, strlen(name))) {
       if (value != NULL) *value = params->items[i].value;
       return true;
@@ -467,13 +472,12 @@ bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, 
   size_t mark = byte_end(target.ptr, target.len, 0U, '?');
   femu_slice_t query = QUERY_OF(target, mark);
   femu_slice_t *names = NULL;
-  size_t pairs = 0U;
-  for (size_t i = 0U; i <= query.len; i++) {
-    if (i == query.len || query.ptr[i] == (uint8_t)'&') pairs++;
-  }
+  size_t separators = req_separators(query.ptr, query.len);
+  if (separators >= SIZE_MAX / sizeof(*names)) return refuse_oom(refusal);
+  size_t pairs = separators + 1U;
   names = (femu_slice_t *)femu_arena_alloc(arena, pairs * sizeof(*names));
   if (names == NULL) return refuse_oom(refusal);
-  if (pairs < PARAMS_SORTED_FROM) return ambiguity_by_scan(query, names, authorization_count, arena, refusal);
+  if (req_lookup_plan(pairs) == 1) return ambiguity_by_scan(query, names, authorization_count, arena, refusal);
   /* The names are decoded first, then the first repeat is found by sorting them; a name that could not be decoded
    * ends the scan as it did when each name was compared on reading, so a repeat before it is still refused first. */
   bool decoded = true;
@@ -488,11 +492,12 @@ bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, 
   named_t *sorted = sorted_names(names, seen, arena);
   if (sorted == NULL) return refuse_oom(refusal);
   size_t repeat = first_repeat(sorted, seen);
-  if (repeat < seen) {
+  int result = req_repeat_result(repeat, seen, decoded);
+  if (result > 0) {
     return refuse_built(refusal, arena, "Ambiguous request: the query parameter '", names[repeat],
                         "' is given more than once.");
   }
-  if (!decoded) return refuse_oom(refusal);
+  if (result < 0) return refuse_oom(refusal);
   bool auth = false, access_token = false;
   for (size_t i = 0U; i < seen; i++) {
     if (slice_is(names[i], "auth")) auth = true;
@@ -548,23 +553,19 @@ bool femu_rtdb_names_settings(femu_slice_t raw_path, femu_arena_t *arena) {
 static bool refuse_number(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, const char *format, uint32_t number) {
   char text[160];
   int n = snprintf(text, sizeof(text), format, (unsigned)number);
-  if (n < 0 || (size_t)n >= sizeof(text)) return refuse_oom(refusal);
+  if (!req_formatted(n, sizeof(text))) return refuse_oom(refusal);
   return refuse_built(refusal, arena, "", femu_slice_from_bytes((const uint8_t *)text, (size_t)n), "");
 }
 
 bool femu_rtdb_location(femu_slice_t raw_path, bool writing, const femu_rtdb_limits_t *limits, femu_arena_t *arena,
                         femu_rtdb_location_t *out, femu_rtdb_refusal_t *refusal) {
   /* `/.inspect` is answered whatever follows it, `.json` or not. */
-  size_t lead = 0U;
-  while (lead < raw_path.len && raw_path.ptr[lead] == (uint8_t)'/') lead++;
-  if (raw_path.len - lead >= 8U && memcmp(raw_path.ptr + lead, ".inspect", 8U) == 0) {
-    size_t rest = lead + 8U;
-    if (rest == raw_path.len || raw_path.ptr[rest] == (uint8_t)'/') {
-      while (rest < raw_path.len && raw_path.ptr[rest] == (uint8_t)'/') rest++;
-      out->kind = FEMU_RTDB_LOCATION_INSPECT;
-      out->inspect = femu_slice_from_bytes(raw_path.ptr + rest, raw_path.len - rest);
-      return true;
-    }
+  size_t lead = femu_rtdb_path_slashes_end(raw_path.ptr, raw_path.len, 0U);
+  if (req_inspect(raw_path.ptr, raw_path.len, lead)) {
+    size_t rest = femu_rtdb_path_slashes_end(raw_path.ptr, raw_path.len, lead + 8U);
+    out->kind = FEMU_RTDB_LOCATION_INSPECT;
+    out->inspect = femu_slice_from_bytes(raw_path.ptr + rest, raw_path.len - rest);
+    return true;
   }
   size_t stem_len = strip_json_suffix(raw_path.ptr, raw_path.len);
   femu_slice_t decoded;
@@ -580,15 +581,18 @@ bool femu_rtdb_location(femu_slice_t raw_path, bool writing, const femu_rtdb_lim
     return true;
   }
   femu_rtdb_err_t err = femu_rtdb_path_parse(decoded.ptr, decoded.len, limits, &out->path);
-  if (err == FEMU_RTDB_ERR_PATH_TOO_LONG) {
+  bool parsed = err == FEMU_RTDB_OK;
+  int result = req_path_result(err, parsed && femu_rtdb_path_is_info(&out->path), writing,
+                               parsed && writing ? femu_rtdb_path_depth(&out->path) : 0U, limits->max_depth);
+  if (result == 1) {
     return refuse_number(refusal, arena,
                          "Invalid path: Path specified exceeds the maximum length that can be written (%u bytes).",
                          limits->max_path_bytes);
   }
-  if (err != FEMU_RTDB_OK || femu_rtdb_path_is_info(&out->path)) {
+  if (result == 2) {
     return refuse(refusal, 400U, "Invalid path: Invalid token in path");
   }
-  if (writing && femu_rtdb_path_depth(&out->path) > limits->max_depth) {
+  if (result == 3) {
     return refuse_number(refusal, arena,
                          "Invalid path: Path specified exceeds the maximum depth that can be written (%u).",
                          limits->max_depth);
@@ -610,8 +614,9 @@ bool femu_rtdb_output(const femu_rtdb_params_t *params, bool writing, femu_rtdb_
   }
   out->style = FEMU_RTDB_JSON_COMPACT;
   if (femu_rtdb_param(params, "print", &value)) {
-    if (slice_is(value, "pretty")) out->style = FEMU_RTDB_JSON_PRETTY;
-    out->silent = slice_is(value, "silent");
+    int print = req_print(value.ptr, value.len);
+    if (print == 1) out->style = FEMU_RTDB_JSON_PRETTY;
+    out->silent = print == 2;
   }
   /* The official emulator reads `true` in any case. */
   out->shallow = femu_rtdb_param(params, "shallow", &value) && femu_rtdb_rest_name_is(value.ptr, value.len, FEMU_RTDB_LIT("true"));
@@ -624,10 +629,7 @@ bool femu_rtdb_check_write_size_limit(const femu_rtdb_params_t *params, bool pro
                                       femu_rtdb_refusal_t *refusal) {
   femu_slice_t limit;
   if (!femu_rtdb_param(params, "writeSizeLimit", &limit)) return true;
-  if (slice_is(limit, "tiny") || slice_is(limit, "small") || slice_is(limit, "medium") || slice_is(limit, "large") ||
-      slice_is(limit, "unlimited")) {
-    return true;
-  }
+  if (req_write_size(limit.ptr, limit.len)) return true;
   /* The official emulator lists the values in one order, production (RTDB-REST-20261104-01) in another. */
   return refuse(refusal, 400U,
                 production_shapes ? "writeSizeLimit should be one of {tiny, large, small, medium, unlimited}"
@@ -638,7 +640,7 @@ bool femu_rtdb_check_disable_triggers(const femu_rtdb_params_t *params, bool wri
                                       femu_slice_t authorization, femu_rtdb_refusal_t *refusal) {
   femu_slice_t value;
   if (!writing || !femu_rtdb_param(params, "disableTriggers", &value)) return true;
-  if (!slice_is(value, "true") && !slice_is(value, "false")) {
+  if (!req_trigger_option(value.ptr, value.len)) {
     return refuse(refusal, 400U, "disableTriggers should be one of {true, false}");
   }
   bool bearer = has_authorization && femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len);
@@ -735,16 +737,9 @@ static bool read_order(femu_slice_t text, femu_arena_t *arena, femu_rtdb_query_t
   if (err == FEMU_RTDB_JSON_READ_OOM) return refuse_oom(refusal);
   if (err != FEMU_RTDB_JSON_READ_OK || read.json->kind != FEMU_RTDB_JSON_STRING) return refuse_order(refusal);
   femu_slice_t name = femu_slice_from_bytes(read.json->text, read.json->text_len);
-  if (slice_is(name, "$key")) {
-    femu_rtdb_query_init(query, FEMU_RTDB_ORDER_KEY, NULL);
-    return true;
-  }
-  if (slice_is(name, "$value")) {
-    femu_rtdb_query_init(query, FEMU_RTDB_ORDER_VALUE, NULL);
-    return true;
-  }
-  if (slice_is(name, "$priority")) {
-    femu_rtdb_query_init(query, FEMU_RTDB_ORDER_PRIORITY, NULL);
+  int order = req_order_name(name.ptr, name.len);
+  if (order != FEMU_RTDB_ORDER_CHILD) {
+    femu_rtdb_query_init(query, (femu_rtdb_order_t)order, NULL);
     return true;
   }
   femu_rtdb_limits_t limits = femu_rtdb_limits_production();
@@ -788,8 +783,7 @@ static int parse_bound(femu_slice_t text, bool lenient, bool prefix, femu_arena_
   opts.lone_with = (uint32_t)'?';
   opts.prefix = prefix;
   femu_rtdb_json_read_err_t err = femu_rtdb_json_read(text.ptr, text.len, &opts, arena, read);
-  if (err == FEMU_RTDB_JSON_READ_OOM) return -1;
-  return err == FEMU_RTDB_JSON_READ_OK ? 1 : 0;
+  return req_json_result(err);
 }
 
 typedef struct {
@@ -833,13 +827,10 @@ static bool read_bound(const femu_rtdb_params_t *params, const char *name, bool 
     out->key = femu_slice_from_bytes(key.json->text, key.json->text_len);
   }
   out->value = read.json;
-  if (key_order) {
-    if (out->has_key) return refuse(refusal, 400U, "Too many parameters for key index");
-    if (out->value->kind != FEMU_RTDB_JSON_STRING) {
-      return refuse(refusal, 400U, "Provided key index type is invalid, must be string");
-    }
-  }
-  if (out->value->kind == FEMU_RTDB_JSON_ARRAY || out->value->kind == FEMU_RTDB_JSON_OBJECT) out->value = &k_json_null;
+  int result = req_bounds(key_order, out->has_key, out->value->kind);
+  if (result == -2) return refuse(refusal, 400U, "Too many parameters for key index");
+  if (result == -1) return refuse(refusal, 400U, "Provided key index type is invalid, must be string");
+  if (result == 1) out->value = &k_json_null;
   return true;
 }
 
@@ -854,9 +845,10 @@ bool femu_rtdb_request_query(const femu_rtdb_params_t *params, bool check_timeou
   if (!read_order(order_text, arena, query, refusal)) return false;
   bool start_at = has_param(params, "startAt"), start_after = has_param(params, "startAfter");
   bool end_at = has_param(params, "endAt"), end_before = has_param(params, "endBefore");
-  if (start_at && start_after) return refuse(refusal, 400U, "Only one of startAfter and startAt may be specified");
-  if (end_at && end_before) return refuse(refusal, 400U, "Only one of endAt and endBefore may be specified");
-  if (has_param(params, "equalTo") && (start_at || start_after || end_at || end_before)) {
+  int conflict = req_conflicts(start_at, start_after, end_at, end_before, has_param(params, "equalTo"));
+  if (conflict == 1) return refuse(refusal, 400U, "Only one of startAfter and startAt may be specified");
+  if (conflict == 2) return refuse(refusal, 400U, "Only one of endAt and endBefore may be specified");
+  if (conflict == 3) {
     return refuse(refusal, 400U,
                   "equalTo cannot be specified in addition to startAfter, startAt, endAt, or endBefore");
   }
@@ -876,9 +868,10 @@ bool femu_rtdb_request_query(const femu_rtdb_params_t *params, bool check_timeou
   uint32_t first = 0U, last = 0U;
   if (!read_limit(params, "limitToFirst", arena, &has_first, &first, refusal)) return false;
   if (!read_limit(params, "limitToLast", arena, &has_last, &last, refusal)) return false;
-  if (has_first && has_last) return refuse(refusal, 400U, "Only one of limitToFirst and limitToLast may be specified");
-  if (has_first) femu_rtdb_query_limit_to_first(query, first);
-  if (has_last) femu_rtdb_query_limit_to_last(query, last);
+  int side = req_limit_side(has_first, has_last);
+  if (side < 0) return refuse(refusal, 400U, "Only one of limitToFirst and limitToLast may be specified");
+  if (side == 1) femu_rtdb_query_limit_to_first(query, first);
+  if (side == 2) femu_rtdb_query_limit_to_last(query, last);
   return true;
 }
 
@@ -912,17 +905,8 @@ bool femu_rtdb_shallow_page(const femu_rtdb_params_t *params, femu_rtdb_shallow_
 }
 
 bool femu_rtdb_required_index(const femu_rtdb_query_t *query, char *out, size_t cap) {
-  if (query->order == FEMU_RTDB_ORDER_VALUE) {
-    if (cap < 7U) return false;
-    memcpy(out, ".value", 7U);
-    return true;
-  }
-  if (query->order != FEMU_RTDB_ORDER_CHILD) return false;
-  size_t len = femu_rtdb_path_byte_len(&query->child);
-  if (cap <= len) return false;
-  if (len > 0U) memcpy(out, query->child.text, len);
-  out[len] = '\0';
-  return true;
+  size_t len = query->order == FEMU_RTDB_ORDER_CHILD ? query->child.len : 0U;
+  return req_index_write(query->order, query->child.text, len, (uint8_t *)out, cap);
 }
 
 /* --- `timeout` --- */
@@ -1175,25 +1159,25 @@ static bool decimal_grammar(_array const uint8_t *text, size_t len)
 /* `hex_double`: a hexadecimal number with its binary exponent, as Java reads it: the first 15 significant digits are
  * kept with a sticky bit for any non-zero digit after them, and the exponent is applied in steps. */
 static bool hex_double(const uint8_t *hex, size_t len, double *out) {
-  size_t p = 0U;
-  while (p < len && hex[p] != (uint8_t)'p' && hex[p] != (uint8_t)'P') p++;
+  size_t p = req_hex_exponent(hex, len);
   if (p == len) return false;
-  size_t point = 0U;
-  while (point < p && hex[point] != (uint8_t)'.') point++;
+  size_t point = byte_end(hex, p, 0U, '.');
   size_t whole_len = point, fraction_len = point < p ? p - point - 1U : 0U;
   if (whole_len == 0U && fraction_len == 0U) return false;
   const uint8_t *exponent = hex + p + 1U;
   size_t exponent_len = len - p - 1U;
-  bool negative = exponent_len > 0U && exponent[0] == (uint8_t)'-';
-  if (exponent_len > 0U && (exponent[0] == (uint8_t)'+' || exponent[0] == (uint8_t)'-')) exponent++, exponent_len--;
+  int sign = req_number_sign(exponent, exponent_len);
+  if (sign != 0) {
+    exponent++;
+    exponent_len--;
+  }
   if (exponent_len == 0U) return false;
   int64_t shift = 0;
   for (size_t i = 0U; i < exponent_len; i++) {
-    if (!is_digit(exponent[i])) return false;
-    shift = shift * 10 + (int64_t)(exponent[i] - (uint8_t)'0');
-    if (shift > ((int64_t)1 << 40)) shift = (int64_t)1 << 40; /* far beyond any double: saturate */
+    shift = req_exponent_digit(shift, exponent[i]);
+    if (shift < 0) return false;
   }
-  if (negative) shift = -shift;
+  if (sign < 0) shift = -shift;
   /* The digits of the mantissa, the point skipped; any other character fails. */
   uint64_t bits = 0U;
   size_t significant = 0U, kept = 0U;
@@ -1205,12 +1189,8 @@ static bool hex_double(const uint8_t *hex, size_t len, double *out) {
     if (!started && value == 0) continue;
     started = true;
     significant++;
-    if (kept < 15U) {
-      bits = bits * 16U + (uint64_t)value;
-      kept++;
-    } else if (value != 0) {
-      bits |= 1U;
-    }
+    bits = req_mantissa(bits, kept, (uint8_t)value);
+    if (kept < 15U) kept++;
   }
   if (!started) {
     *out = 0.0;
@@ -1219,8 +1199,8 @@ static bool hex_double(const uint8_t *hex, size_t len, double *out) {
   int64_t power = shift + 4 * ((int64_t)(significant - kept) - (int64_t)fraction_len);
   double value = (double)bits;
   while (power != 0 && value != 0.0 && isfinite(value)) {
-    int64_t step = power > 1000 ? 1000 : (power < -1000 ? -1000 : power);
-    value *= ldexp(1.0, (int)step);
+    int step = req_binary_step(power);
+    value *= ldexp(1.0, step);
     power -= step;
   }
   *out = value;
@@ -1230,21 +1210,23 @@ static bool hex_double(const uint8_t *hex, size_t len, double *out) {
 /* Java's `Double.parseDouble` for a text without trailing letters: trimmed of characters up to U+0020, an optional
  * sign, then a decimal number with an optional exponent, or a hexadecimal one with its binary exponent. */
 static bool java_parse_double(const uint8_t *text, size_t len, double *out) {
-  while (len > 0U && text[0] <= 0x20U) text++, len--;
-  while (len > 0U && text[len - 1U] <= 0x20U) len--;
-  bool negative = false;
-  if (len > 0U && (text[0] == (uint8_t)'-' || text[0] == (uint8_t)'+')) {
-    negative = text[0] == (uint8_t)'-';
-    text++, len--;
+  size_t start = req_trim_start(text, len);
+  size_t end = req_trim_end(text, len, start);
+  if (start > 0U) text += start;
+  len = end - start;
+  int sign = req_number_sign(text, len);
+  if (sign != 0) {
+    text++;
+    len--;
   }
   double magnitude;
-  if (len >= 2U && text[0] == (uint8_t)'0' && (text[1] == (uint8_t)'x' || text[1] == (uint8_t)'X')) {
+  if (req_hex_prefix(text, len)) {
     if (!hex_double(text + 2U, len - 2U, &magnitude)) return false;
   } else {
     if (!decimal_grammar(text, len)) return false; /* a second sign fails here too */
     if (!femu_parse_f64(text, len, &magnitude)) return false;
   }
-  *out = negative ? -magnitude : magnitude;
+  *out = sign < 0 ? -magnitude : magnitude;
   return true;
 }
 

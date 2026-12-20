@@ -39,7 +39,7 @@ LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
 
-BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c native/base/femu_dec2flt.c
+BASE_SRCS := native/base/femu_arena.c native/base/femu_format.c native/base/femu_utf8.c native/base/femu_dec2flt.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
@@ -367,6 +367,11 @@ test-auth-attribute-numbers:
 	$(CC) $(CPPFLAGS) $(CFLAGS) test/test_cli_auth_attribute_numbers.c $(JSON_SRCS) $(BASE_SRCS) $(LDFLAGS) -o build/test_cli_auth_attribute_numbers
 	./build/test_cli_auth_attribute_numbers
 
+.PHONY: test-fs-grpc-wire
+test-fs-grpc-wire:
+	CC="$(CC)" python3 -B test/test_fs_grpc_wire.py
+	CC="$(CC)" python3 -B test/test_fs_grpc_stream.py
+
 .PHONY: test-cli-hub-clients
 test-cli-hub-clients: build/femu_cli
 	$(CC) $(CPPFLAGS) $(CFLAGS) test/test_cli_hub_clients.c -o build/test_cli_hub_clients
@@ -376,6 +381,26 @@ test-cli-hub-clients: build/femu_cli
 # Every random value comes from femu_crypto_random_bytes; no other file draws from the OS or from rand().
 test-random-sources:
 	sh scripts/check-random-sources.sh
+
+# Compare the production database scans with the PAL scalar loops under both sanitizers.
+.PHONY: check-fn-database-paths
+check-fn-database-paths:
+	@mkdir -p build/fn-database-paths
+	$(SAN_CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror $(CPPFLAGS) -UNDEBUG -UC2PULSE -UFEMU_SCALAR_SCANS test/test_fn_database.c -o build/fn-database-paths/fast
+	$(SAN_CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror $(CPPFLAGS) -UNDEBUG -UC2PULSE -DFEMU_SCALAR_SCANS test/test_fn_database.c -o build/fn-database-paths/scalar
+	./build/fn-database-paths/fast build/fn-database-paths/fast.bin
+	./build/fn-database-paths/scalar build/fn-database-paths/scalar.bin
+	cmp build/fn-database-paths/fast.bin build/fn-database-paths/scalar.bin
+
+test: check-fn-database-paths
+
+.PHONY: check-fn-task-lookup
+check-fn-task-lookup:
+	@mkdir -p build
+	$(SAN_CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror $(CPPFLAGS) -UNDEBUG test/test_functions_task_lookup_kernel.c -o build/test_functions_task_lookup_kernel
+	./build/test_functions_task_lookup_kernel
+
+test: check-fn-task-lookup
 
 # The libc fast paths of native/pubsub/femu_ps_core_rules.h against the scalar loops PAL proves (ASan/UBSan).
 .PHONY: test-ps-fast-paths
@@ -394,15 +419,16 @@ test-report-script:
 test-re2-tables:
 	python3 -B test/conformance/test_re2_tables.py
 
-test: test-report-script test-re2-tables check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: test-fs-grpc-wire test-report-script test-re2-tables check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	@$(MAKE) --no-print-directory test-cli-hub-clients
+	python3 -B test/test_cli_config_boundaries.py build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
-test-serial: test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test-serial: test-fs-grpc-wire test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
@@ -616,6 +642,7 @@ public-rest-functions: public-rest-ready
 	FIREEMU_RUNNER_NODE="$${FIREEMU_RUNNER_NODE:-$$repo/tools/runner-node/index.mjs}"; export FIREEMU_RUNNER_NODE; \
 	if command -v volta >/dev/null 2>&1; then real_node="$$(volta which node 2>/dev/null || true)"; if [ -n "$$real_node" ]; then PATH="$$(dirname "$$real_node"):$$PATH"; export PATH; fi; fi; \
 	{ run_pr daemon_logging.py env FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 -B test/differential/daemon_logging.py build/femu_cli "$$rust"; \
+	run_pr nul_input.py python3 -B test/differential/nul_input.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr hosting-functions-sdk python3 -B test/differential/hosting.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr eventarc.py python3 -B test/differential/eventarc.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_python.py env FIREEMU_REFERENCE="$$rust" python3 -B test/differential/functions_python.py; \
@@ -780,6 +807,8 @@ ifeq ($(strip $(WIN_ZLIB_LIBS)),)
 WIN_FEATURES := -DFEMU_NO_ZLIB
 endif
 WIN_ROOT := build/win32/$(if $(WIN_FEATURES),plain,zlib)
+TOML_CLI_OBJ := $(OBJ_ROOT)/cli/native/toml/femu_toml.o
+CLI_OBJS += $(TOML_CLI_OBJ)
 WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/femu_win32_compat.o
 -include $(wildcard $(WIN_OBJS:.o=.d))
 $(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
@@ -853,11 +882,9 @@ build/conformance/toml_raw_dump: $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.
 # The production targets above expand their prerequisites before this section.
 TOML_SRCS := native/toml/femu_toml.c
 LIB_SRCS += $(TOML_SRCS)
-TOML_CLI_OBJ := $(OBJ_ROOT)/cli/native/toml/femu_toml.o
 TOML_TEST_OBJ := $(OBJ_ROOT)/test/native/toml/femu_toml.o
 TOML_SAN_OBJ := $(SAN_OBJ_ROOT)/native/toml/femu_toml.o
 TOML_FUZZ_OBJ := $(FUZZ_OBJ_ROOT)/native/toml/femu_toml.o
-CLI_OBJS += $(TOML_CLI_OBJ)
 TEST_OBJS += $(TOML_TEST_OBJ)
 SAN_OBJS += $(TOML_SAN_OBJ)
 -include $(TOML_CLI_OBJ:.o=.d) $(TOML_TEST_OBJ:.o=.d) $(TOML_SAN_OBJ:.o=.d) $(TOML_FUZZ_OBJ:.o=.d)
@@ -1016,8 +1043,10 @@ check-cbmc-sources:
 check-proved-c:
 	python3 -B scripts/test-check-proved-c.py -q
 	python3 -B scripts/test-verify-pal.py
+	python3 -B scripts/test-pal-batch.py verification/pict/pal-batch.tsv
 	python3 -B scripts/test-prove-kernel.py
 	python3 -B scripts/check-proved-c.py
+	python3 -B scripts/check-format-directives.py
 
 .PHONY: verify-own-grammars
 verify-own-grammars:
@@ -1150,7 +1179,7 @@ prepare-http1-framing:
 	$(CC) -std=c11 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -E -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/json -Inative/json/generated -Inative/wire -Inative/wire/generated -Inative/io verification/cbmc/verify_http1_framing.c > build/conformance/http1_framing.i
 verify-http1-framing list-http1-framing:
 	@set -e; for proof in $(HTTP1_FRAMING_PROOFS); do \
-	  extra=; case $${proof%%:*} in proof_transfer_codings) extra="$(HTTP1_FRAMING_STUBS)";; esac; \
+	  extra=; case $${proof%%:*} in proof_transfer_codings) extra="$(HTTP1_FRAMING_STUBS)";; proof_transfer_codings_quoted_comma) extra="--object-bits 12 --drop-unused-functions --slice-formula --unwindset http1_skip_ows.0:2,http1_token_end.0:9,http1_quoted_string_end.0:4,http1_parameters_valid.0:3,wire_ows_trim_end.0:2,http1_transfer_codings.1:3";; esac; \
 	  set -- "$${proof%%:*}" --unsigned-overflow-check --unwind "$${proof##*:}" $$extra; \
 	  if [ "$@" = list-http1-framing ]; then echo "$$*"; continue; fi; \
 	  cbmc build/conformance/http1_framing.i --function "$$@" --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null >build/conformance/http1_framing_$${proof%%:*}.log 2>&1 || { tail -40 build/conformance/http1_framing_$${proof%%:*}.log; exit 1; }; \

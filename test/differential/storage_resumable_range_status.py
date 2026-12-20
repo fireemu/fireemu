@@ -62,7 +62,16 @@ def exercise(binary, config, reference, profile, rows):
                 status, _, body = request("GET", f"{route}/{name}?alt=media")
                 return status, body if status == 200 else None
 
-            if phase == "empty":
+            if case == "wildcard_space":
+                # The wildcard must follow the slash directly. A rejected chunk must leave the session empty.
+                results = [put("bytes 0-*/ *", b"ab"), put("bytes 0-*/\t*\t", b"cd"), put("bytes */*"),
+                           put("bytes 0-*/*\t", b"ok"), fetch()]
+                assert [result[0] for result in results] == [400, 400, 308, 200, 200], results
+                assert results[2][1] is None and results[-1][1] == b"ok", results
+            elif case == "decimal_space":
+                results = [put("bytes 0-*/ \t2", b"ok"), fetch()]
+                assert results[0][0] == 200 and results[1] == (200, b"ok"), results
+            elif phase == "empty":
                 results = [put("bytes */0"), put("bytes */*"), fetch(), put("bytes 0-*/*"), fetch()]
             elif phase == "final":
                 results = [put("bytes 0-1/2", b"ab"), put("bytes */0"), put("bytes */2"), fetch()]

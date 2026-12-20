@@ -1,0 +1,11 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+test_nul_format
+test_nul_functions_manifest
+test_nul_auth
+test_nul_storage_names
+test_nul_firestore_texts
+test_nul_config_constants
+test_nul_remote_config
+test_nul_fault_code
+test_nul_firebase_json
+test_nul_diagnostic_line

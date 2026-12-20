@@ -139,7 +139,36 @@ static femu_rtdb_err_t as_etag(femu_rtdb_err_t err, _array char *out)
   return err;
 }
 
+/* --- The text that is hashed --- */
+
+/* Short texts (every leaf but a long string, a parent of a few children) stay in `small`. */
+#define TEXT_SMALL_BYTES 256U
+
+typedef struct {
+  uint8_t *bytes;
+  size_t len;
+  size_t cap;
+  bool failed;
+  uint8_t small[TEXT_SMALL_BYTES];
+} text_t;
+
+static void text_init(_out text_t *text)
+  _ensures(text->bytes == &text->small[0])
+  _ensures(text->len == 0 && text->cap == 256 && !text->failed)
+  _ensures(_forall(size_t i, i < 256 ==> text->small[i] == 0))
+{
+  memset(text, 0, sizeof(*text));
+  text->bytes = text->small;
+  text->cap = TEXT_SMALL_BYTES;
+}
+
 #ifndef C2PULSE
+
+#include "femu_rtbdata_lookup.h"
+#include "femu_rtbdata_format.h"
+#include "femu_rtbdata_storage.h"
+#include "femu_rtbdata_scalar.h"
+#include "femu_rtdb_bytes.h"
 
 _Static_assert(sizeof(FEMU_RTDB_NULL_ETAG) == 10U, "as_etag writes the ten bytes of FEMU_RTDB_NULL_ETAG");
 
@@ -166,26 +195,6 @@ static bool step_ok(void) {
 static bool step_ok(void) { return true; }
 #endif
 
-/* --- The text that is hashed --- */
-
-/* Short texts (every leaf but a long string, a parent of a few children) stay in `small`. */
-#define TEXT_SMALL_BYTES 256U
-
-typedef struct {
-  uint8_t *bytes;
-  size_t len;
-  size_t cap;
-  bool failed;
-  uint8_t small[TEXT_SMALL_BYTES];
-} text_t;
-
-static void text_init(text_t *text) {
-  text->bytes = text->small;
-  text->len = 0U;
-  text->cap = TEXT_SMALL_BYTES;
-  text->failed = false;
-}
-
 static void text_free(text_t *text) {
   if (text->bytes != text->small) {
     free(text->bytes);
@@ -197,15 +206,13 @@ static void text_put(text_t *text, const uint8_t *bytes, size_t len) {
   if (text->failed) {
     return;
   }
-  if (len > text->cap - text->len) {
-    size_t cap = text->cap;
-    while (len > cap - text->len) {
-      if (cap > SIZE_MAX / 2U) {
-        text->failed = true;
-        return;
-      }
-      cap *= 2U;
-    }
+  size_t end;
+  size_t cap = rtbdata_format_reserve(text->len, len, text->cap, SIZE_MAX, &end);
+  if (cap == 0U) {
+    text->failed = true;
+    return;
+  }
+  if (cap != text->cap) {
     uint8_t *grown = step_ok() ? (uint8_t *)malloc(cap) : NULL;
     if (grown == NULL) {
       text->failed = true;
@@ -219,21 +226,16 @@ static void text_put(text_t *text, const uint8_t *bytes, size_t len) {
   if (len > 0U) {
     memcpy(text->bytes + text->len, bytes, len);
   }
-  text->len += len;
+  text->len = end;
 }
 
-static void text_puts(text_t *text, const char *literal) { text_put(text, (const uint8_t *)literal, strlen(literal)); }
-
-/* `number:` and the big-endian bits of the double value in lowercase hex (hash.rs:100-104). */
 static void text_put_number(text_t *text, femu_rtdb_number_t number) {
   uint8_t hex[16];
   uint64_t bits = 0U;
   double value = femu_rtdb_number_as_f64(number);
   memcpy(&bits, &value, sizeof(bits));
-  for (unsigned i = 0U; i < 16U; i++) {
-    hex[i] = femu_rtdb_hash_hex_char((uint8_t)((bits >> (60U - 4U * i)) & 15U));
-  }
-  text_puts(text, "number:");
+  rtbdata_number_hex(bits, hex);
+  text_put(text, FEMU_RTDB_LIT("number:"));
   text_put(text, hex, sizeof(hex));
 }
 
@@ -242,23 +244,24 @@ static void text_put_priority(text_t *text, const femu_rtdb_priority_t *priority
   if (priority == NULL || priority->kind == FEMU_RTDB_PRIORITY_NONE) {
     return;
   }
-  text_puts(text, "priority:");
+  text_put(text, FEMU_RTDB_LIT("priority:"));
   if (priority->kind == FEMU_RTDB_PRIORITY_NUMBER) {
     text_put_number(text, priority->number);
   } else {
-    text_puts(text, "string:");
+    text_put(text, FEMU_RTDB_LIT("string:"));
     text_put(text, priority->text, priority->text_len);
   }
-  text_puts(text, ":");
+  text_put(text, FEMU_RTDB_LIT(":"));
 }
 
 static void text_put_leaf(text_t *text, const femu_rtdb_leaf_t *leaf) {
   if (leaf->kind == FEMU_RTDB_LEAF_BOOL) {
-    text_puts(text, leaf->boolean ? "boolean:true" : "boolean:false");
+    if (leaf->boolean) text_put(text, FEMU_RTDB_LIT("boolean:true"));
+    else text_put(text, FEMU_RTDB_LIT("boolean:false"));
   } else if (leaf->kind == FEMU_RTDB_LEAF_NUMBER) {
     text_put_number(text, leaf->number);
   } else {
-    text_puts(text, "string:");
+    text_put(text, FEMU_RTDB_LIT("string:"));
     text_put(text, leaf->text, leaf->text_len);
   }
 }
@@ -305,9 +308,9 @@ static void children_free(hashed_children_t *children) {
 /* A new last entry holding a copy of `key`, or NULL when memory ran out. */
 static hashed_child_t *children_add(hashed_children_t *children, const uint8_t *key, size_t key_len) {
   if (children->count == children->cap) {
-    size_t cap = children->cap == 0U ? 8U : children->cap * 2U;
+    size_t cap = rtbdata_grow_array(children->cap, 8U, SIZE_MAX / sizeof(*children->items));
     hashed_child_t *grown = NULL;
-    if (cap <= SIZE_MAX / sizeof(*grown) && step_ok()) {
+    if (cap != 0U && step_ok()) {
       grown = (hashed_child_t *)realloc(children->items, cap * sizeof(*grown));
     }
     if (grown == NULL) {
@@ -329,11 +332,10 @@ static hashed_child_t *children_add(hashed_children_t *children, const uint8_t *
 
 static void priority_index(const femu_rtdb_priority_t *priority, femu_rtdb_index_t *out) {
   memset(out, 0, sizeof(*out));
-  if (priority->kind == FEMU_RTDB_PRIORITY_NUMBER) {
-    out->kind = FEMU_RTDB_INDEX_NUMBER;
+  out->kind = rtbdata_priority_tag(priority->kind);
+  if (out->kind == FEMU_RTDB_INDEX_NUMBER) {
     out->number = priority->number;
-  } else if (priority->kind == FEMU_RTDB_PRIORITY_STRING) {
-    out->kind = FEMU_RTDB_INDEX_STRING;
+  } else if (out->kind == FEMU_RTDB_INDEX_STRING) {
     out->text = priority->text;
     out->text_len = priority->text_len;
   }
@@ -356,9 +358,9 @@ static femu_rtdb_err_t hash_parent(hashed_children_t *children, const femu_rtdb_
   text_put_priority(&text, priority);
   for (size_t i = 0U; i < children->count; i++) {
     const hashed_child_t *child = &children->items[i];
-    text_puts(&text, ":");
+    text_put(&text, FEMU_RTDB_LIT(":"));
     text_put(&text, child->key, child->key_len);
-    text_puts(&text, ":");
+    text_put(&text, FEMU_RTDB_LIT(":"));
     text_put(&text, (const uint8_t *)child->hash, strlen(child->hash));
   }
   return text_finish(&text, out);
@@ -400,26 +402,21 @@ static femu_rtdb_err_t add_child(walk_t *walk, const uint8_t *key, size_t key_le
 
 static femu_rtdb_err_t hash_at(walk_t *walk, const femu_rtdb_node_info_t *info, char out[FEMU_RTDB_HASH_CAP]) {
   out[0] = '\0';
-  if (!info->has_children) {
-    return femu_rtdb_leaf_hash(&info->leaf, &info->priority, out);
-  }
   hashed_children_t children = {NULL, 0U, 0U};
   femu_rtdb_err_t err = FEMU_RTDB_OK;
   size_t key_len = 0U;
   for (;;) {
-    /* The key before the next one is the last one added: the shared buffer was reused below it. */
-    const hashed_child_t *last = children.count > 0U ? &children.items[children.count - 1U] : NULL;
+    size_t previous;
+    rtbdata_format_step_t step = rtbdata_format_next(info->has_children, err, children.count, children.cap, &previous);
+    if (step == RTB_FORMAT_LEAF) return femu_rtdb_leaf_hash(&info->leaf, &info->priority, out);
+    if (step == RTB_FORMAT_ABORT) break;
+    const hashed_child_t *last = step == RTB_FORMAT_MORE ? &children.items[previous] : NULL;
     if (!femu_rtdb_tree_next_child(walk->tree, &walk->path, last != NULL ? last->key : NULL,
                                    last != NULL ? last->key_len : 0U, walk->key, sizeof(walk->key), &key_len)) {
+      err = hash_parent(&children, &info->priority, out);
       break;
     }
     err = add_child(walk, walk->key, key_len, &children);
-    if (err != FEMU_RTDB_OK) {
-      break;
-    }
-  }
-  if (err == FEMU_RTDB_OK) {
-    err = hash_parent(&children, &info->priority, out);
   }
   children_free(&children);
   return err;
@@ -439,17 +436,8 @@ femu_rtdb_err_t femu_rtdb_leaf_hash(const femu_rtdb_leaf_t *leaf, const femu_rtd
 femu_rtdb_err_t femu_rtdb_priority_hash(const femu_rtdb_priority_t *priority, char out[FEMU_RTDB_HASH_CAP]) {
   femu_rtdb_leaf_t leaf;
   out[0] = '\0';
-  if (priority == NULL || priority->kind == FEMU_RTDB_PRIORITY_NONE) {
+  if (priority == NULL || !rtbdata_priority_leaf(priority, &leaf)) {
     return FEMU_RTDB_OK;
-  }
-  memset(&leaf, 0, sizeof(leaf));
-  if (priority->kind == FEMU_RTDB_PRIORITY_NUMBER) {
-    leaf.kind = FEMU_RTDB_LEAF_NUMBER;
-    leaf.number = priority->number;
-  } else {
-    leaf.kind = FEMU_RTDB_LEAF_STRING;
-    leaf.text = priority->text;
-    leaf.text_len = priority->text_len;
   }
   return femu_rtdb_leaf_hash(&leaf, NULL, out);
 }

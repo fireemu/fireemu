@@ -17,6 +17,7 @@
   X(test_mut_storage_fb_list)                    \
   X(test_mut_storage_upload_bounds)              \
   X(test_mut_storage_metadata)                   \
+  X(test_mut_storage_metadata_many_keys)         \
   X(test_mut_storage_gcs_metadata_pict)          \
   X(test_mut_storage_gcs_patch_admission_pict)   \
   X(test_mut_storage_gcs_unsigned_metadata_pict) \
@@ -1741,9 +1742,13 @@ static FEMU_TEST_NOINLINE void test_mut_storage_upload_bounds(void) {
       {"uploadType=media&name=a%20b", 200U, "\"name\":\"a b\""},
       {"uploadType=media&name=", 400U, NULL},
       {"uploadType=media&name=%2F", 200U, "\"name\":\"/\""}, /* A lone slash is a name; only a longer one loses its leading slash */
-      {"uploadType=media&name=ab%01", 400U, "name contains a control character"},
-      {"uploadType=media&name=a%1Fb", 400U, "name contains a control character"},
-      {"uploadType=media&name=a%7Fb", 400U, "name contains a control character"},
+      {"uploadType=media&name=ab%01", 200U, "\"name\":\"ab\\u0001\""},
+      {"uploadType=media&name=a%0fb", 200U, "\"name\":\"a\\u000fb\""},
+      {"uploadType=media&name=a%1Fb", 200U, "\"name\":\"a\\u001fb\""},
+      {"uploadType=media&name=a%7Fb", 200U, "\"name\":\"a\x7f""b\""},
+      {"uploadType=media&name=a%00b", 400U, "name contains a control character"},
+      {"uploadType=media&name=a%0Ab", 400U, "name contains a control character"},
+      {"uploadType=media&name=a%0Db", 400U, "name contains a control character"},
       {"uploadType=media&name=.well-known%2Facme-challenge%2F", 400U, "reserved .well-known/acme-challenge/ prefix"},
       {"uploadType=media&name=.well-known%2Facme-challenge", 200U, NULL},
   };
@@ -3194,4 +3199,119 @@ static FEMU_TEST_NOINLINE void test_mut_storage_claims_and_records(void) {
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
+}
+
+static double mst_cpu_seconds(void) {
+  struct timespec at;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &at);
+  return (double)at.tv_sec + (double)at.tv_nsec / 1e9;
+}
+
+static double mst_patch_many_keys_seconds(unsigned keys) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  const char *path = "/storage/v1/b/demo-p1.appspot.com/o/scale";
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/demo-p1.appspot.com/o", "uploadType=media&name=scale",
+                "Bearer owner", "text/plain", "x") == 200U);
+  size_t cap = (size_t)keys * 16U + 128U;
+  char *body = (char *)malloc(cap);
+  CHECK(body != NULL);
+  size_t len = (size_t)snprintf(body, cap, "{\"metadata\":{");
+  for (unsigned i = 0U; i < keys; i++) {
+    int n = snprintf(body + len, cap - len, "%s\"k%u\":null", i == 0U ? "" : ",", i);
+    CHECK(n > 0 && (size_t)n < cap - len);
+    len += (size_t)n;
+  }
+  int tail = snprintf(body + len, cap - len, ",\"keep\":\"ok\"}}");
+  CHECK(tail > 0 && (size_t)tail < cap - len);
+  len += (size_t)tail;
+  CHECK(len <= FEMU_MAX_STORAGE_META_JSON_BYTES);
+
+  double start = mst_cpu_seconds();
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", "application/json", body) == 200U);
+  double elapsed = mst_cpu_seconds() - start;
+  CHECK(sp_body_has(&w, "\"metadata\":{\"keep\":\"ok\"}"));
+
+  free(body);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+  return elapsed;
+}
+
+static FEMU_TEST_NOINLINE void test_mut_storage_metadata_many_keys(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  const char *path = "/storage/v1/b/demo-p1.appspot.com/o/ordered";
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/demo-p1.appspot.com/o", "uploadType=media&name=ordered",
+                "Bearer owner", "text/plain", "x") == 200U);
+
+  /* Seed > 16 initial keys so se_apply_patch takes the hash-table path. */
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", "application/json",
+                "{\"metadata\":{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\",\"e\":\"5\",\"f\":\"6\","
+                "\"g\":\"7\",\"h\":\"8\",\"i\":\"9\",\"j\":\"10\",\"k\":\"11\",\"l\":\"12\","
+                "\"m\":\"13\",\"n\":\"14\",\"o\":\"15\",\"p\":\"16\",\"q\":\"17\",\"r\":\"18\"}}") == 200U);
+
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", "application/json",
+                "{\"metadata\":{\"a\":\"10\",\"b\":null,\"c\":\"30\",\"d\":null,\"e\":\"51\","
+                "\"f\":null,\"g\":null,\"h\":null,\"i\":null,\"j\":null,\"k\":null,\"l\":null,"
+                "\"m\":null,\"n\":null,\"o\":null,\"p\":null,\"q\":null,\"r\":null}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"a\":\"10\",\"c\":\"30\",\"e\":\"51\"}"));
+
+  /* Re-inserting deleted keys appends them at the end while preserving existing positions. */
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", "application/json",
+                "{\"metadata\":{\"b\":\"200\",\"d\":\"41\",\"z\":\"99\",\"k0\":null,\"k1\":null,"
+                "\"k2\":null,\"k3\":null,\"k4\":null,\"k5\":null,\"k6\":null,\"k7\":null,"
+                "\"k8\":null,\"k9\":null,\"k10\":null,\"k11\":null,\"k12\":null,\"k13\":null,"
+                "\"k14\":null,\"k15\":null,\"k16\":null}}") == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"a\":\"10\",\"c\":\"30\",\"e\":\"51\",\"b\":\"200\",\"d\":\"41\",\"z\":\"99\"}"));
+
+  /* Control character check over > 16 keys: overridden earlier duplicate is allowed, smallest bad key wins. */
+  char ctrl_ok[4096], ctrl_bad[4096];
+  size_t ok_len = (size_t)snprintf(ctrl_ok, sizeof(ctrl_ok), "{\"metadata\":{\"dup\":\"bad\\tval\"");
+  size_t bad_len = (size_t)snprintf(ctrl_bad, sizeof(ctrl_bad), "{\"metadata\":{\"zbad\":\"ok\\t\"");
+  for (unsigned i = 0U; i < 40U; i++) {
+    ok_len += (size_t)snprintf(ctrl_ok + ok_len, sizeof(ctrl_ok) - ok_len, ",\"k%u\":\"v\",\"k%u\":null", i, i);
+    bad_len += (size_t)snprintf(ctrl_bad + bad_len, sizeof(ctrl_bad) - bad_len, ",\"k%u\":\"v\",\"k%u\":null", i, i);
+  }
+  ok_len += (size_t)snprintf(ctrl_ok + ok_len, sizeof(ctrl_ok) - ok_len, ",\"dup\":\"clean\"}}");
+  bad_len += (size_t)snprintf(ctrl_bad + bad_len, sizeof(ctrl_bad) - bad_len, ",\"abad\":\"ok\\t\"}}");
+  CHECK(ok_len < sizeof(ctrl_ok) && bad_len < sizeof(ctrl_bad));
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", "application/json", ctrl_ok) == 200U);
+  CHECK(sp_body_has(&w, "\"dup\":\"clean\""));
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", "application/json", ctrl_bad) == 400U);
+  CHECK(sp_body_has(&w, "metadata.abad contains a control character"));
+
+  /* Stored metadata reload over > 16 keys preserves first-insertion order and last duplicate value. */
+  mst_put_record(&svc, "reloaded",
+                 "{\"name\":\"reloaded\",\"bucket\":\"b1\",\"generation\":\"1\","
+                 "\"metageneration\":\"1\",\"size\":\"1\",\"dataB64\":\"QQ==\",\"metadata\":{"
+                 "\"m0\":\"old\",\"m1\":\"1\",\"m2\":\"2\",\"m3\":\"3\",\"m4\":\"4\",\"m5\":\"5\","
+                 "\"m6\":\"6\",\"m7\":\"7\",\"m8\":\"8\",\"m9\":\"9\",\"m10\":\"10\",\"m11\":\"11\","
+                 "\"m12\":\"12\",\"m13\":\"13\",\"m14\":\"14\",\"m15\":\"15\",\"m16\":\"16\",\"m0\":\"new\"}}");
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/reloaded", "", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"metadata\":{\"m0\":\"new\",\"m1\":\"1\",\"m10\":\"10\""));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+
+  /* Scaling check: 4x more keys (within the 64 KiB JSON limit) must not grow quadratically. */
+  double small = 1e9, large = 1e9;
+  for (int i = 0; i < 3; i++) {
+    double a = mst_patch_many_keys_seconds(1000U);
+    double b = mst_patch_many_keys_seconds(4000U);
+    if (a < small) small = a;
+    if (b < large) large = b;
+  }
+  if (small < 0.005) small = 0.005;
+  fprintf(stderr, "metadata_many_keys: %.4fs for 1000 keys, %.4fs for 4000 keys (ratio %.2f)\n", small, large,
+          large / small);
+  CHECK(large / small < 10.0);
 }

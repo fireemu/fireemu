@@ -1,3 +1,6 @@
+#include "femu_fn_core_paths.h"
+#include "femu_fn_core_rules.h"
+#include "femu_fn_core_bytes.h"
 #include "femu_functions_discovery.h"
 #include "femu_functions_pal.h"
 #include <ctype.h>
@@ -22,26 +25,11 @@
 #include <mach-o/dyld.h>
 #endif
 
-static char *trim(char *s) {
-  while (isspace((unsigned char)*s))
-    s++;
-  size_t n = strlen(s);
-  while (n && isspace((unsigned char)s[n - 1]))
-    s[--n] = 0;
-  return s;
-}
-
-static bool join(char *out, const char *base, const char *name) {
-  int n = snprintf(out, PATH_MAX, "%s%s%s", base, *base && base[strlen(base) - 1] != '/' ? "/" : "", name);
-  return n >= 0 && n < PATH_MAX;
-}
-
-static bool absolute(const char *p) {
 #ifdef _WIN32
-  if (*p == '\\' || (*p && p[1] == ':' && (p[2] == '/' || p[2] == '\\'))) return true;
+#define FEMU_DISCOVERY_WINDOWS true
+#else
+#define FEMU_DISCOVERY_WINDOWS false
 #endif
-  return *p == '/';
-}
 
 static bool regular(const char *p, bool executable) {
   struct stat st;
@@ -56,13 +44,15 @@ static bool regular(const char *p, bool executable) {
 bool femu_resolve_custom_runner(const char *program, const char *functions_dir, char path[PATH_MAX]) {
   if (!program || !*program) return false;
 #ifdef _WIN32
-  if (absolute(program)) return join(path, "", program) && regular(path, true);
-  if (strpbrk(program, "/\\")) return join(path, functions_dir, program) && regular(path, true);
+  if (femu_fn_path_absolute((const uint8_t *)program, strlen(program), FEMU_DISCOVERY_WINDOWS)) return join(path, PATH_MAX, "", 0U, program, strlen(program)) && regular(path, true);
+  if (strpbrk(program, "/\\")) return join(path, PATH_MAX, functions_dir, strlen(functions_dir), program, strlen(program)) && regular(path, true);
   DWORD n = SearchPathA(getenv("PATH"), program, ".exe", PATH_MAX, path, NULL);
   return n && n < PATH_MAX && regular(path, true);
 #else
-  if (strchr(program, '/'))
-    return join(path, *program == '/' ? "" : functions_dir, program) && regular(path, true);
+  if (strchr(program, '/')) {
+    const char *base = femu_fn_path_absolute((const uint8_t *)program, strlen(program), false) ? "" : functions_dir;
+    return join(path, PATH_MAX, base, strlen(base), program, strlen(program)) && regular(path, true);
+  }
 
   const char *entry = getenv("PATH");
   if (entry == NULL) entry = "/usr/bin:/bin";
@@ -81,21 +71,13 @@ bool femu_resolve_custom_runner(const char *program, const char *functions_dir, 
 #endif
 }
 
-static void parent(char *path) {
-  char *p = strrchr(path, '/');
-  if (p)
-    p[p == path] = 0;
-  else
-    *path = 0;
-}
-
 static bool absolute_path(char *out, const char *path) {
-  if (absolute(path))
-    return join(out, "", path);
+  size_t len = strlen(path);
+  if (femu_fn_path_absolute((const uint8_t *)path, len, FEMU_DISCOVERY_WINDOWS))
+    return join(out, PATH_MAX, "", 0U, path, len);
   char cwd[PATH_MAX];
-  while (!strncmp(path, "./", 2))
-    path += 2;
-  return getcwd(cwd, sizeof cwd) && join(out, cwd, path);
+  path += femu_fn_relative_start((const uint8_t *)path, len);
+  return getcwd(cwd, sizeof cwd) && join(out, PATH_MAX, cwd, strlen(cwd), path, strlen(path));
 }
 
 void femu_find_runner(femu_runner_location_t *r) {
@@ -110,10 +92,7 @@ void femu_find_runner(femu_runner_location_t *r) {
   }
   if (env && regular(env, false) && absolute_path(r->path, env)) {
     r->source = source;
-    const char *base = r->path;
-    for (const char *p = r->path; *p; ++p)
-      if (*p == '/' || *p == '\\') base = p + 1;
-    r->native = !strcmp(base, "femu_runner.mjs");
+    r->native = !strcmp(r->path + femu_fn_base_name((const uint8_t *)r->path, strlen(r->path)), "femu_runner.mjs");
     return;
   }
   char exe[PATH_MAX], dir[PATH_MAX];
@@ -129,30 +108,30 @@ void femu_find_runner(femu_runner_location_t *r) {
 #endif
   if (!realpath(exe, dir))
     return;
-  parent(dir);
+  dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
   for (int i = 0; i < 2; i++) {
-    if (!join(r->beside[i], dir, "runner-node/index.mjs"))
+    if (!join(r->beside[i], PATH_MAX, dir, strlen(dir), "runner-node/index.mjs", strlen("runner-node/index.mjs")))
       r->beside[i][0] = 0;
     if (!env && regular(r->beside[i], false)) {
       strcpy(r->path, r->beside[i]);
       r->source = "bundled beside the binary";
       return;
     }
-    parent(dir);
+    dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
   }
   if (!realpath(exe, dir))
     return;
   for (int i = 0; i < 8; i++) {
-    parent(dir);
+    dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
     char cargo[PATH_MAX];
-    if (join(cargo, dir, "Cargo.toml") && regular(cargo, false) &&
-        join(r->path, dir, "tools/runner-node/index.mjs") && regular(r->path, false)) {
+    if (join(cargo, PATH_MAX, dir, strlen(dir), "Cargo.toml", strlen("Cargo.toml")) && regular(cargo, false) &&
+        join(r->path, PATH_MAX, dir, strlen(dir), "tools/runner-node/index.mjs", strlen("tools/runner-node/index.mjs")) && regular(r->path, false)) {
       r->workspace = true;
       if (!env)
         r->source = "workspace source tree";
       return;
     }
-    if (join(r->path, dir, "tools/runner-node/femu_runner.mjs") && regular(r->path, false)) {
+    if (join(r->path, PATH_MAX, dir, strlen(dir), "tools/runner-node/femu_runner.mjs", strlen("tools/runner-node/femu_runner.mjs")) && regular(r->path, false)) {
       r->workspace = true;
       if (!env)
         r->source = "workspace source tree";
@@ -239,7 +218,7 @@ static bool probe(const char *program, bool feature, char *out, char *error) {
       break;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
       goto abort_probe;
-    if (now.tv_sec - start.tv_sec > 2 || (now.tv_sec - start.tv_sec == 2 && now.tv_nsec >= start.tv_nsec)) {
+    if (femu_fn_probe_timed_out(start.tv_sec, start.tv_nsec, now.tv_sec, now.tv_nsec, 2)) {
       errno = ETIMEDOUT;
       goto abort_probe;
     }
@@ -281,25 +260,6 @@ failed:
   return false;
 }
 
-static bool version_valid(const char *p) {
-  for (int i = 0; i < 3; i++) {
-    if (*p == '+')
-      p++;
-    if (!isdigit((unsigned char)*p))
-      return false;
-    char *end;
-    errno = 0;
-    if (strtoul(p, &end, 10) > UINT32_MAX || errno)
-      return false;
-    if (i == 2)
-      return !*end || *end == '-' || *end == '.';
-    if (*end != '.')
-      return false;
-    p = end + 1;
-  }
-  return false;
-}
-
 typedef struct {
   char paths[19][PATH_MAX];
   size_t count;
@@ -309,11 +269,10 @@ static void candidate(Candidates *c, const char *path) {
   if (c->count == sizeof(c->paths) / sizeof(c->paths[0]) || !regular(path, true))
     return;
   char real[PATH_MAX], other[PATH_MAX];
-  if (realpath(path, real)) {
-    for (size_t i = 0; i < c->count; i++)
-      if (realpath(c->paths[i], other) && !strcmp(real, other))
-        return;
-  }
+  bool resolved = realpath(path, real) != NULL;
+  for (size_t i = 0; resolved && i < c->count; i++)
+    if (realpath(c->paths[i], other) && !strcmp(real, other))
+      return;
   strcpy(c->paths[c->count++], path);
 }
 
@@ -330,18 +289,18 @@ static bool discover(Candidates *c) {
   int count = 0;
   if (copy) {
     for (char *d = strtok_r(copy, ":", &save); d && !c->count; d = strtok_r(NULL, ":", &save)) {
-      if (*d != '/')
+      if (!femu_fn_path_absolute((const uint8_t *)d, strlen(d), false))
         continue;
       if (++count > 64)
         break;
-      if (join(buf, d, "node"))
+      if (join(buf, PATH_MAX, d, strlen(d), "node", strlen("node")))
         candidate(c, buf);
     }
     free(copy);
   }
 #endif
   bool first = c->count > 0;
-  if (home && *home == '/' && join(root, home, "tools/image/node")) {
+  if (home && femu_fn_path_absolute((const uint8_t *)home, strlen(home), false) && join(root, PATH_MAX, home, strlen(home), "tools/image/node", strlen("tools/image/node"))) {
     DIR *dir = opendir(root);
     if (!dir)
       return first;
@@ -358,7 +317,7 @@ static bool discover(Candidates *c) {
     qsort(names, n, sizeof *names, by_name);
     for (size_t i = 0; i < n; i++) {
       char sub[PATH_MAX];
-      if (c->count < 16 && join(sub, root, names[i]) && join(buf, sub, "bin/node"))
+      if (c->count < 16 && join(sub, PATH_MAX, root, strlen(root), names[i], strlen(names[i])) && join(buf, PATH_MAX, sub, strlen(sub), "bin/node", strlen("bin/node")))
         candidate(c, buf);
       free(names[i]);
     }
@@ -372,7 +331,7 @@ static bool find_node(femu_node_location_t *node, bool worker) {
   Candidates c = {0};
   bool first = false;
   if (env) {
-    if (!absolute(env) || strlen(env) >= PATH_MAX || !regular(env, true)) {
+    if (!femu_fn_path_absolute((const uint8_t *)env, strlen(env), FEMU_DISCOVERY_WINDOWS) || strlen(env) >= PATH_MAX || !regular(env, true)) {
       return false;
     }
     candidate(&c, env);
@@ -389,16 +348,16 @@ static bool find_node(femu_node_location_t *node, bool worker) {
     char out[258], feature[258];
     if (!probe(c.paths[i], false, out, errors[i]))
       continue;
-    char *version = trim(out);
+    char *version = out + trim_line((uint8_t *)out, strlen(out)).start;
     if (*version == 'v')
       version++;
-    if (!version_valid(version)) {
+    if (!femu_fn_version_ok((const uint8_t *)version, strlen(version))) {
       strcpy(errors[i], "Node --version returned an unrecognised version");
       continue;
     }
     if (!probe(c.paths[i], true, feature, errors[i]))
       continue;
-    char *flag = trim(feature);
+    char *flag = feature + trim_line((uint8_t *)feature, strlen(feature)).start;
     if (strcmp(flag, "true") && strcmp(flag, "false")) {
       strcpy(errors[i], "Node loader feature probe returned an unrecognised value");
       continue;
@@ -420,21 +379,18 @@ bool femu_find_worker_node(femu_node_location_t *node) {
   return find_node(node, true);
 }
 
-static bool python_runtime(const char *runtime) {
-  return strlen(runtime) == 9 && !strncmp(runtime, "python31", 8) && runtime[8] >= '0' && runtime[8] <= '4';
-}
-
 bool femu_functions_runtime_supported(const char *runtime) {
-  return !runtime || !*runtime || python_runtime(runtime) ||
-         (!strncmp(runtime, "nodejs", 6) && runtime[6] && !runtime[6 + strspn(runtime + 6, "0123456789")]);
+  if (!runtime || !*runtime) return true;
+  size_t len = strlen(runtime);
+  return femu_fn_python_runtime((const uint8_t *)runtime, len) || femu_fn_node_runtime((const uint8_t *)runtime, len);
 }
 
 bool femu_functions_python(const char *source, const char *runtime) {
   char path[PATH_MAX];
   bool declared = runtime && *runtime;
-  bool python = declared && python_runtime(runtime);
-  bool package = !declared && join(path, source, "package.json") && !access(path, F_OK);
-  bool requirements = !declared && join(path, source, "requirements.txt") && !access(path, F_OK);
+  bool python = declared && femu_fn_python_runtime((const uint8_t *)runtime, strlen(runtime));
+  bool package = !declared && join(path, PATH_MAX, source, strlen(source), "package.json", strlen("package.json")) && !access(path, F_OK);
+  bool requirements = !declared && join(path, PATH_MAX, source, strlen(source), "requirements.txt", strlen("requirements.txt")) && !access(path, F_OK);
   return femu_fn_choose_python(declared, python, package, requirements);
 }
 
@@ -457,13 +413,13 @@ bool femu_find_python_runner(char path[PATH_MAX], char *error, size_t cap) {
 #endif
   if (!realpath(exe, dir)) return false;
   for (int i = 0; i < 2; i++) {
-    parent(dir);
-    if (join(path, dir, "runner-python/runner.py") && regular(path, false)) return true;
+    dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
+    if (join(path, PATH_MAX, dir, strlen(dir), "runner-python/runner.py", strlen("runner-python/runner.py")) && regular(path, false)) return true;
   }
   if (!realpath(exe, dir)) return false;
   for (int i = 0; i < 8; ++i) {
-    parent(dir);
-    if (join(path, dir, "tools/runner-python/runner.py") && regular(path, false)) return true;
+    dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
+    if (join(path, PATH_MAX, dir, strlen(dir), "tools/runner-python/runner.py", strlen("tools/runner-python/runner.py")) && regular(path, false)) return true;
     if (!strcmp(dir, "/")) break;
   }
   return false;

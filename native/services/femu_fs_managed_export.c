@@ -10,6 +10,7 @@
 #include "femu_fs_managed_export_codec.h"
 #include "femu_fs_managed_export.h"
 #include "femu_crypto.h"
+#include "femu_format.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -486,23 +487,11 @@ static femu_slice_t me_arena_dup_buf(femu_arena_t *arena, const me_buf_t *b) {
 }
 
 static femu_slice_t me_arena_fmt(femu_arena_t *arena, const char *fmt, ...) {
-  va_list ap, ap2;
+  va_list ap;
   va_start(ap, fmt);
-  va_copy(ap2, ap);
-  int n = vsnprintf(NULL, 0U, fmt, ap);
+  femu_slice_t out = femu_format(arena, false, fmt, ap);
   va_end(ap);
-  if (n < 0) {
-    va_end(ap2);
-    return femu_slice_from_bytes(NULL, 0U);
-  }
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, (size_t)n + 1U);
-  if (dst == NULL) {
-    va_end(ap2);
-    return femu_slice_from_bytes(NULL, 0U);
-  }
-  (void)vsnprintf((char *)dst, (size_t)n + 1U, fmt, ap2);
-  va_end(ap2);
-  return femu_slice_from_bytes(dst, (size_t)n);
+  return out;
 }
 
 /* Partition::Kind schema observer matching Rust `fireemu-core-export/src/managed.rs:114-235`. */
@@ -614,6 +603,7 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
                                    uint64_t end_micros,
                                    const femu_fs_managed_doc_t *docs,
                                    size_t doc_count,
+                                   bool framed_partition_bytes,
                                    femu_arena_t *arena,
                                    femu_fs_managed_file_t **out_files,
                                    size_t *out_file_count,
@@ -766,7 +756,7 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
     me_put_delim(&oentry, 1U, okey.p, okey.len);
     me_put_slice(&oentry, 2U, meta_file_s);
     me_put_varint_field(&oentry, 3U, p_docs);
-    me_put_varint_field(&oentry, 4U, p_bytes);
+    me_put_varint_field(&oentry, 4U, framed_partition_bytes ? (uint64_t)out_log.len : p_bytes);
     me_put_delim(&orec, 1U, oentry.p, oentry.len);
     me_leveldb_push(&overall_log, orec.p, orec.len);
     bool ov_ok = pm_ok && !orec.oom && !oentry.oom && !okey.oom && !overall_log.oom;

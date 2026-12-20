@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #endif
 #include <inttypes.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -57,38 +58,20 @@
 #include "femu_ui_index.h"
 #include "femu_wire.h"
 
+#include "femu_cli_io_policy.h"
+#include "femu_cli_discovery.h"
+#include "femu_cli_startup.h"
+#include "femu_cli_index_policy.h"
+#include "femu_cli_launch.h"
+
 static uint64_t monotonic_ns(void) {
-  struct timespec ts;
+  struct timespec ts = {0};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+  return cli_clock_ns((uint64_t)ts.tv_sec, (uint64_t)ts.tv_nsec);
 }
 
-static int hex_nibble(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-/* Seconds from an oracle script are multiplied by 1000 below; refuse values whose product leaves int64. */
-static bool diff_sec_fits_ms(int64_t sec) {
-  return sec >= INT64_MIN / 1000LL && sec <= INT64_MAX / 1000LL;
-}
-
-static bool decode_hex(const char *hex, size_t hex_len, uint8_t *out, size_t max_out, size_t *out_len) {
-  if ((hex_len & 1U) != 0U || hex_len / 2U > max_out) {
-    return false;
-  }
-  size_t n = hex_len / 2U;
-  for (size_t i = 0U; i < n; i++) {
-    int hi = hex_nibble(hex[2U * i]);
-    int lo = hex_nibble(hex[2U * i + 1U]);
-    if (hi < 0 || lo < 0) return false;
-    out[i] = (uint8_t)((hi << 4) | lo);
-  }
-  *out_len = n;
-  return true;
-}
+#include "femu_cli_oracle_hex.h"
+#include "femu_cli_oracle_scan.h"
 
 static int cmd_diff_pb_order(void) {
   femu_arena_t arena;
@@ -96,16 +79,14 @@ static int cmd_diff_pb_order(void) {
 
   char *line = NULL;
   size_t cap = 0U;
-  uint8_t ba[65536], bb[65536];
+  uint8_t ba[65536] = {0}, bb[65536] = {0};
 
   while (getline(&line, &cap, stdin) > 0) {
-    size_t len = strlen(line);
-    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
-      line[--len] = '\0';
-    }
+    size_t len = cli_trim_line(line, strlen(line));
     if (len == 0U) continue;
-    char *tab = strchr(line, '\t');
-    if (tab == NULL) return 2;
+    size_t tab_at = cli_field_end(line, len, 0U);
+    if (tab_at == len) return 2;
+    char *tab = line + tab_at;
     *tab = '\0';
     const char *ha = line;
     const char *hb = tab + 1;
@@ -143,16 +124,11 @@ static int cmd_diff_pb_order(void) {
 static int cmd_diff_path(void) {
   char *line = NULL;
   size_t cap = 0U;
-  uint8_t buf[16384];
+  uint8_t buf[16384] = {0};
 
   while (getline(&line, &cap, stdin) > 0) {
-    size_t len = strlen(line);
-    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
-      line[--len] = '\0';
-    }
-    if (len == 0U && line[0] == '\0') {
-      /* Empty hex line represents empty slice */
-    }
+    size_t len = cli_trim_line(line, strlen(line));
+    /* The empty line denotes the empty byte sequence. */
     size_t blen = 0U;
     if (!decode_hex(line, len, buf, sizeof(buf), &blen)) {
       return 2;
@@ -181,10 +157,9 @@ static int cmd_diff_path(void) {
 }
 
 static void print_hex(const uint8_t *p, size_t n) {
-  static const char kHex[] = "0123456789abcdef";
   for (size_t i = 0U; i < n; i++) {
-    putchar(kHex[(p[i] >> 4U) & 0xFU]);
-    putchar(kHex[p[i] & 0xFU]);
+    putchar(cli_hex_print_digit(p[i], true));
+    putchar(cli_hex_print_digit(p[i], false));
   }
 }
 
@@ -210,24 +185,21 @@ static int cmd_diff_btree(void) {
 
   char *line = NULL;
   size_t cap = 0U;
-  uint8_t kb[4096], vb[4096];
+  uint8_t kb[4096] = {0}, vb[4096] = {0};
 
   while (getline(&line, &cap, stdin) > 0) {
-    size_t len = strlen(line);
-    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
-      line[--len] = '\0';
-    }
+    size_t len = cli_trim_line(line, strlen(line));
     if (len == 0U) continue;
 
     char *toks[10] = {0};
     size_t nt = 0U;
-    char *p = line;
+    size_t at = 0U;
     while (nt < 10U) {
-      toks[nt++] = p;
-      char *tab = strchr(p, '\t');
-      if (tab == NULL) break;
-      *tab = '\0';
-      p = tab + 1;
+      toks[nt++] = line + at;
+      size_t end = cli_field_end(line, len, at);
+      if (end == len) break;
+      line[end] = '\0';
+      at = end + 1U;
     }
     if (nt == 0U) continue;
     const char *op = toks[0];
@@ -315,9 +287,8 @@ static void print_canonical_json_summary(const femu_json_val_t *v) {
       break;
     case FEMU_JSON_DOUBLE: {
       uint64_t bits = 0ULL;
-      double dv = v->u.double_val == 0.0 ? 0.0 : v->u.double_val;
-      memcpy(&bits, &dv, 8U);
-      printf("F:%016" PRIx64, bits);
+      memcpy(&bits, &v->u.double_val, sizeof(bits));
+      printf("F:%016" PRIx64, cli_json_summary_bits(bits));
       break;
     }
     case FEMU_JSON_STRING:
@@ -351,13 +322,10 @@ static int cmd_diff_json(void) {
 
   char *line = NULL;
   size_t cap = 0U;
-  uint8_t buf[65536];
+  uint8_t buf[65536] = {0};
 
   while (getline(&line, &cap, stdin) > 0) {
-    size_t len = strlen(line);
-    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
-      line[--len] = '\0';
-    }
+    size_t len = cli_trim_line(line, strlen(line));
     size_t blen = 0U;
     if (!decode_hex(line, len, buf, sizeof(buf), &blen)) return 2;
 
@@ -408,15 +376,13 @@ static int cmd_diff_crypto(void) {
 
   char *line = NULL;
   size_t cap = 0U;
-  uint8_t data[16384], key[4096];
+  uint8_t data[16384] = {0}, key[4096] = {0};
 
   while (getline(&line, &cap, stdin) > 0) {
-    size_t len = strlen(line);
-    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
-      line[--len] = '\0';
-    }
-    char *tab = strchr(line, '\t');
-    if (tab == NULL) return 2;
+    size_t len = cli_trim_line(line, strlen(line));
+    size_t tab_at = cli_field_end(line, len, 0U);
+    if (tab_at == len) return 2;
+    char *tab = line + tab_at;
     *tab = '\0';
     size_t dlen = 0U, klen = 0U;
     if (!decode_hex(line, strlen(line), data, sizeof(data), &dlen) ||
@@ -468,15 +434,17 @@ static int cmd_bench(uint64_t iters) {
   FILE *fp = fopen("build/bench_fixtures.bin", "rb");
   if (fp == NULL) {
     fprintf(stderr, "Missing build/bench_fixtures.bin (generated by diff-oracle)\n");
+    femu_arena_destroy(&arena);
     return 1;
   }
   uint32_t len_a = 0U, len_b = 0U;
-  if (fread(&len_a, 4U, 1U, fp) != 1U) return 1;
-  uint8_t *wire_a = (uint8_t *)malloc(len_a);
-  if (fread(wire_a, 1U, len_a, fp) != len_a) return 1;
-  if (fread(&len_b, 4U, 1U, fp) != 1U) return 1;
-  uint8_t *wire_b = (uint8_t *)malloc(len_b);
-  if (fread(wire_b, 1U, len_b, fp) != len_b) return 1;
+  uint8_t *wire_a = NULL, *wire_b = NULL;
+  if (fread(&len_a, 4U, 1U, fp) != 1U) goto fixture_error;
+  wire_a = (uint8_t *)malloc(len_a);
+  if (len_a && (!wire_a || fread(wire_a, 1U, len_a, fp) != len_a)) goto fixture_error;
+  if (fread(&len_b, 4U, 1U, fp) != 1U) goto fixture_error;
+  wire_b = (uint8_t *)malloc(len_b);
+  if (len_b && (!wire_b || fread(wire_b, 1U, len_b, fp) != len_b)) goto fixture_error;
   fclose(fp);
 
   const char *doc_path_str =
@@ -542,7 +510,7 @@ static int cmd_bench(uint64_t iters) {
     (void)femu_btree_upsert(&btree, femu_slice_from_bytes((const uint8_t *)kb, (size_t)kl),
                             femu_slice_from_bytes((const uint8_t *)vb, (size_t)vl), NULL);
   }
-  uint64_t snap_iters = iters / 10ULL > 0ULL ? (iters / 10ULL) : 1000ULL;
+  uint64_t snap_iters = cli_bench_iterations(iters, 10ULL, 1000ULL);
   volatile size_t sink_snap = 0U;
   t0 = monotonic_ns();
   for (uint64_t i = 0ULL; i < snap_iters; i++) {
@@ -674,7 +642,7 @@ static int cmd_bench(uint64_t iters) {
   }
   uint64_t dt_re_email = monotonic_ns() - t0;
 
-  uint64_t redos_iters = iters / 50ULL > 0ULL ? (iters / 50ULL) : 200ULL;
+  uint64_t redos_iters = cli_bench_iterations(iters, 50ULL, 200ULL);
   t0 = monotonic_ns();
   for (uint64_t i = 0ULL; i < redos_iters; i++) {
     bool m = false;
@@ -748,7 +716,7 @@ static int cmd_bench(uint64_t iters) {
   creq.has_request_resource = true;
   creq.request_resource = &res_new_cel;
 
-  uint64_t cel_iters = iters / 5ULL > 0ULL ? (iters / 5ULL) : 10000ULL;
+  uint64_t cel_iters = cli_bench_iterations(iters, 5ULL, 10000ULL);
   volatile size_t sink_cel = 0U;
   t0 = monotonic_ns();
   for (uint64_t i = 0ULL; i < cel_iters; i++) {
@@ -822,7 +790,7 @@ static int cmd_bench(uint64_t iters) {
   sq.has_limit = true;
   sq.limit = 10U;
 
-  uint64_t q_iters = iters / 100ULL > 0ULL ? (iters / 100ULL) : 1000ULL;
+  uint64_t q_iters = cli_bench_iterations(iters, 100ULL, 1000ULL);
   volatile size_t sink_q = 0U;
   t0 = monotonic_ns();
   for (uint64_t i = 0ULL; i < q_iters; i++) {
@@ -860,32 +828,36 @@ static int cmd_bench(uint64_t iters) {
   free(wire_b);
   femu_arena_destroy(&arena);
   return 0;
+
+fixture_error:
+  fclose(fp);
+  free(wire_a);
+  free(wire_b);
+  femu_arena_destroy(&arena);
+  return 1;
 }
 
 static int cmd_diff_clock(void) {
   char *line = NULL;
   size_t cap = 0U;
-  uint8_t buf[4096];
+  uint8_t buf[4096] = {0};
 
   femu_vclock_t vc;
   femu_vclock_init_following(&vc, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U),
                              femu_i128_zero());
 
   while (getline(&line, &cap, stdin) > 0) {
-    size_t len = strlen(line);
-    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
-      line[--len] = '\0';
-    }
+    size_t len = cli_trim_line(line, strlen(line));
     if (len == 0U) continue;
     char *toks[6] = {0};
     size_t nt = 0U;
-    char *p = line;
+    size_t at = 0U;
     while (nt < 6U) {
-      toks[nt++] = p;
-      char *tab = strchr(p, '\t');
-      if (tab == NULL) break;
-      *tab = '\0';
-      p = tab + 1;
+      toks[nt++] = line + at;
+      size_t end = cli_field_end(line, len, at);
+      if (end == len) break;
+      line[end] = '\0';
+      at = end + 1U;
     }
     const char *op = toks[0];
     if (strcmp(op, "RFC") == 0 && nt == 2U) {
@@ -952,23 +924,20 @@ static int cmd_diff_wire(void) {
   if (!femu_arena_init(&arena, 65536U)) return 1;
   char *line = NULL;
   size_t cap = 0U;
-  uint8_t b1[8192], b2[8192];
+  uint8_t b1[8192] = {0}, b2[8192] = {0};
 
   while (getline(&line, &cap, stdin) > 0) {
-    size_t len = strlen(line);
-    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
-      line[--len] = '\0';
-    }
+    size_t len = cli_trim_line(line, strlen(line));
     if (len == 0U) continue;
     char *toks[6] = {0};
     size_t nt = 0U;
-    char *p = line;
+    size_t at = 0U;
     while (nt < 6U) {
-      toks[nt++] = p;
-      char *tab = strchr(p, '\t');
-      if (tab == NULL) break;
-      *tab = '\0';
-      p = tab + 1;
+      toks[nt++] = line + at;
+      size_t end = cli_field_end(line, len, at);
+      if (end == len) break;
+      line[end] = '\0';
+      at = end + 1U;
     }
     femu_arena_reset_state(&arena);
     const char *op = toks[0];
@@ -1015,19 +984,25 @@ static int cmd_diff_wire(void) {
   return 0;
 }
 
-/* Reads a configuration document carrying `appCheck` (at most 1 MiB, no NUL byte). `NULL` on any failure. */
+/* Read one regular configuration or rules file, rejecting embedded NULs and inputs larger than 1 MiB. */
 static char *read_regular_config(const char *path, struct stat *info) {
+  struct stat local;
+  if (!info) info = &local;
   FILE *fp = femu_open_regular(path, info);
   if (fp == NULL) return NULL;
   enum { k_max = 1024 * 1024 };
   char *buf = (char *)malloc((size_t)k_max + 1U);
   size_t n = buf != NULL ? femu_read_regular(buf, (size_t)k_max + 1U, fp) : 0U;
+  bool failed = buf && ferror(fp);
+  bool nul = buf && !failed && n <= (size_t)k_max && cli_first_nul(buf, n) < n;
   int error = 0;
-  if (!buf) error = ENOMEM;
-  else if (ferror(fp)) error = errno ? errno : EIO;
-  else if (n > (size_t)k_max) error = EFBIG;
-  else if (memchr(buf, '\0', n)) error = EINVAL;
-  else if (fstat(fileno(fp), info)) error = errno;
+  switch (cli_config_read_problem(buf != NULL, failed, n, (size_t)k_max, nul)) {
+    case CLI_READ_OOM: error = ENOMEM; break;
+    case CLI_READ_ERROR: error = errno ? errno : EIO; break;
+    case CLI_READ_LARGE: error = EFBIG; break;
+    case CLI_READ_NUL: error = EINVAL; break;
+    case CLI_READ_OK: if (fstat(fileno(fp), info)) error = errno; break;
+  }
   fclose(fp);
   if (error) {
     free(buf);
@@ -1036,11 +1011,6 @@ static char *read_regular_config(const char *path, struct stat *info) {
   }
   buf[n] = '\0';
   return buf;
-}
-
-static char *read_appcheck_config(const char *path) {
-  struct stat info;
-  return read_regular_config(path, &info);
 }
 
 /* --- `up --config` --- */
@@ -1053,7 +1023,7 @@ static void print_config_note(void *ctx, const char *text) {
  * the reference's `error: <path>: <why>`. A source that does not compile is refused here, before anything
  * listens. */
 static char *read_compiled_rules(const char *path, size_t *out_len, bool production, femu_cel_ruleset_t **keep) {
-  char *text = read_appcheck_config(path);
+  char *text = read_regular_config(path, NULL);
   if (text == NULL) {
     femu_diagnostic_line("error: %s: cannot read the rules file", path);
     return NULL;
@@ -1070,10 +1040,6 @@ static char *read_compiled_rules(const char *path, size_t *out_len, bool product
   if (keep != NULL) *keep = compiled;
   else femu_cel_destroy(compiled);
   return text;
-}
-
-static char *read_config_rules(const char *path, size_t *out_len) {
-  return read_compiled_rules(path, out_len, false, NULL);
 }
 
 typedef struct {
@@ -1098,7 +1064,7 @@ typedef struct {
   char *storage_rules;
   femu_storage_targets_t *storage_targets;
   femu_rtdb_bindings_t rtdb;
-  char *rtdb_rules_text[FEMU_FIREBASE_JSON_MAX_DATABASES];
+  char *rtdb_rules_text[FEMU_RTDB_RULE_BINDINGS];
   char project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
   char *appcheck_config;
   /* The `firebase.json` read (`--firebase-json`, else the configuration's `firebaseJson`). */
@@ -1114,12 +1080,15 @@ typedef struct {
   femu_json_val_t catalog;
 } up_owned_t;
 
+_Static_assert(sizeof(((up_owned_t *)0)->rtdb_rules_text) / sizeof(char *) == FEMU_RTDB_RULE_BINDINGS,
+               "One retained text pointer is required per RTDB binding");
+
 #define UP_REASON_CAP 16384U
 
 /* The source is bounded by 1 MiB. The decoded labels fit in the input length. Reserve extra space for the file name, repeated valid identifiers and cause. */
 static char *up_index_reason(femu_slice_t source, const char *path, char fallback[UP_REASON_CAP], size_t *cap) {
-  *cap = source.len + strlen(path) + UP_REASON_CAP;
-  char *reason = malloc(*cap);
+  bool fits = cli_reason_capacity(source.len, strlen(path), UP_REASON_CAP, SIZE_MAX, cap);
+  char *reason = fits ? malloc(*cap) : NULL;
   if (!reason) {
     *cap = UP_REASON_CAP;
     reason = fallback;
@@ -1137,20 +1106,22 @@ static void up_owned_free(up_owned_t *o) {
   femu_arena_destroy(&o->hosting.arena);
   free(o->firestore_rules);
   free(o->storage_rules);
-  if (o->storage_targets != NULL) {
-    for (size_t i = 0U; i < o->firebase_json.storage_count; i++) femu_cel_destroy(o->storage_targets->rules[i]);
-    free(o->storage_targets);
-  }
-  for (size_t i = 0U; i < FEMU_FIREBASE_JSON_MAX_DATABASES; i++) free(o->rtdb_rules_text[i]);
+  size_t releases;
+  (void)cli_rule_span(o->storage_targets != NULL, o->firebase_json.storage_count, FEMU_STORAGE_RULE_TARGETS, &releases);
+  for (size_t i = 0U; i < releases; i++) femu_cel_destroy(o->storage_targets->rules[i]);
+  free(o->storage_targets);
+  (void)cli_rule_span(true, o->rtdb.count, FEMU_RTDB_RULE_BINDINGS, &releases);
+  for (size_t i = 0U; i < releases; i++) free(o->rtdb_rules_text[i]);
   free(o->appcheck_config);
   free(o->pubsub_numbers);
   memset(o, 0, sizeof(*o));
 }
 
 static bool trusted_config_owner(uid_t owner) {
-  if (owner == 0 || owner == geteuid()) return true;
+  uint32_t scope = cli_owner_scope(owner, geteuid());
+  if (scope != CLI_OWNER_SUDO) return scope == CLI_OWNER_DIRECT;
   const char *sudo_uid = getenv("SUDO_UID");
-  if (geteuid() != 0 || !sudo_uid || !*sudo_uid || sudo_uid[strspn(sudo_uid, "0123456789")]) return false;
+  if (!sudo_uid || !cli_decimal_uid(sudo_uid, strlen(sudo_uid))) return false;
   return strtoull(sudo_uid, NULL, 10) == owner;
 }
 
@@ -1163,19 +1134,19 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
   for (;;) {
     FILE *fp = femu_open_regular(path, &st);
     if (fp) {
-      if (trusted_config_owner(st.st_uid) && !(st.st_mode & S_IWOTH)) return fp;
+      if (!cli_discovery_problem(false, trusted_config_owner(st.st_uid), st.st_mode & S_IWOTH)) return fp;
       femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", path);
       fclose(fp);
       return NULL;
     }
     if (*base == '.' && !getcwd(base, cap)) return NULL;
-    if (!strcmp(base, "/")) return NULL;
-    char *slash = strrchr(base, '/');
-    if (!slash) return NULL;
-    slash[slash == base ? 1 : 0] = 0;
-    if (stat(base, &st) || !S_ISDIR(st.st_mode) || !trusted_config_owner(st.st_uid) || (st.st_mode & S_IWOTH))
-      return NULL;
-    if ((size_t)snprintf(path, cap, "%s%sfirebase.json", base, slash == base ? "" : "/") >= cap) return NULL;
+    size_t len = strlen(base);
+    size_t slash = cli_parent_slash(base, len);
+    if (slash == len) return NULL;
+    base[slash ? slash : 1U] = 0;
+    if (stat(base, &st) || !S_ISDIR(st.st_mode) ||
+        cli_discovery_problem(false, trusted_config_owner(st.st_uid), st.st_mode & S_IWOTH)) return NULL;
+    if ((size_t)snprintf(path, cap, "%s%sfirebase.json", base, slash ? "/" : "") >= cap) return NULL;
   }
 }
 
@@ -1192,11 +1163,12 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   }
   FILE *toml = femu_open_regular("fireemu.toml", &toml_stat);
   FILE *json = femu_open_regular("fireemu.json", &json_stat);
-  bool firebase = !toml && !json;
+  uint32_t local = cli_local_config(toml != NULL, json != NULL);
+  bool firebase = local == CLI_LOCAL_NONE;
   char base[FEMU_FIREBASE_JSON_MAX_PATH];
   if (firebase) json = femu_discover_firebase(o->firebase_json_path, base, sizeof(base));
-  if (!toml && !json) return true;
-  if (toml && json) {
+  if (firebase && !json) return true;
+  if (local == CLI_LOCAL_CONFLICT) {
     fclose(toml);
     fclose(json);
     fprintf(stderr, "error: both fireemu.toml and fireemu.json exist; remove one or select a file with --config\n");
@@ -1205,7 +1177,7 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   FILE *fp = toml ? toml : json;
   const struct stat *st = toml ? &toml_stat : &json_stat;
   const char *name = firebase ? o->firebase_json_path : toml ? "fireemu.toml" : "fireemu.json";
-  if (!firebase && (!trusted_config_owner(st->st_uid) || (st->st_mode & S_IWOTH))) {
+  if (!firebase && cli_discovery_problem(false, trusted_config_owner(st->st_uid), st->st_mode & S_IWOTH)) {
     femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", name);
     fclose(fp);
     return true;
@@ -1240,30 +1212,31 @@ static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
   char err[512] = {0};
   o->has_config = true;
   const femu_config_t *c = &o->config;
-  if (c->has_http_port) cfg->http_port = c->http_port;
-  if (c->has_firestore_port) cfg->firestore_port = c->firestore_port;
-  if (c->has_hosting_port) {
-    cfg->hosting_port = c->hosting_port;
-    cfg->hosting_port_explicit = true;
-  }
-  if (c->has_functions_port) cfg->functions_port = c->functions_port;
+  cfg->http_port = femu_config_overlay_port(cfg->http_port, c->has_http_port, c->http_port);
+  cfg->firestore_port = femu_config_overlay_port(cfg->firestore_port, c->has_firestore_port, c->firestore_port);
+  cfg->hosting_port = femu_config_overlay_port(cfg->hosting_port, c->has_hosting_port, c->hosting_port);
+  if (c->has_hosting_port) cfg->hosting_port_explicit = true;
+  cfg->functions_port = femu_config_overlay_port(cfg->functions_port, c->has_functions_port, c->functions_port);
   if (c->has_storage_port) {
     cfg->storage_port_enabled = true;
     cfg->storage_port = c->storage_port;
   }
   cfg->has_clock_start = c->has_clock_start;
-  if (c->has_clock_start || c->clock_frozen) {
-    struct timespec ts;
-    (void)clock_gettime(CLOCK_REALTIME, &ts);
-    cfg->clock_start = c->has_clock_start ? c->clock_start : femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
-    cfg->pinned_clock = c->clock_frozen;
+  uint32_t clock = cli_initial_clock(c->has_clock_start, c->clock_frozen);
+  if (clock != CLI_CLOCK_UNSET) {
+    if (clock == CLI_CLOCK_FREEZE_NOW) {
+      struct timespec ts = {0};
+      (void)clock_gettime(CLOCK_REALTIME, &ts);
+      cfg->clock_start = femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
+    } else cfg->clock_start = c->clock_start;
+    cfg->pinned_clock = clock >= CLI_CLOCK_FREEZE_NOW;
   }
   cfg->has_firestore_create_time = c->has_firestore_create_time;
   cfg->firestore_create_time = c->firestore_create_time;
   cfg->rules_disabled = c->rules_disabled;
   if (c->rules_source[0] != '\0') {
     size_t n = 0U;
-    o->firestore_rules = read_config_rules(c->rules_source, &n);
+    o->firestore_rules = read_compiled_rules(c->rules_source, &n, false, NULL);
     if (o->firestore_rules == NULL) return false;
     cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
   }
@@ -1332,7 +1305,7 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
   if (def != NULL && def->rules[0] != '\0') {
     size_t n = 0U;
     free(o->firestore_rules);
-    o->firestore_rules = read_config_rules(def->rules, &n);
+    o->firestore_rules = read_compiled_rules(def->rules, &n, false, NULL);
     if (o->firestore_rules == NULL) return false;
     cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
   }
@@ -1345,8 +1318,8 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
 /* Resolve the project before selecting Storage rules, including when Storage is not requested. */
 static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project, bool discovered, bool start_database) {
   const femu_firebase_json_t *fb = &o->firebase_json;
-  bool targeted = fb->storage_count > 0U && fb->storage[0].target[0] != '\0';
-  if (targeted) {
+  uint32_t plan = cli_storage_plan(fb->storage_count, fb->storage_count && fb->storage[0].target[0], cfg->storage_disabled);
+  if (plan >= CLI_STORAGE_RESOLVE_ONLY) {
     o->storage_targets = calloc(1U, sizeof(*o->storage_targets));
     if (o->storage_targets == NULL) {
       fprintf(stderr, "error: out of memory\n");
@@ -1363,18 +1336,18 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
     return false;
   }
   cfg->project_id = o->project;
-  if (!targeted) {
-    const char *path = fb->storage_count == 0U ? o->config.storage_rules : fb->storage[0].rules;
-    if (cfg->storage_disabled || path[0] == '\0') return true;
+  /* Resolve the project mapping even if no Storage rules are compiled. */
+  if (plan == CLI_STORAGE_SKIP || plan == CLI_STORAGE_RESOLVE_ONLY) return true;
+  if (plan != CLI_STORAGE_COMPILE_TARGETS) {
+    const char *path = plan == CLI_STORAGE_CANONICAL ? o->config.storage_rules : fb->storage[0].rules;
+    if (path[0] == '\0') return true;
     size_t n = 0U;
-    o->storage_rules = read_config_rules(path, &n);
+    o->storage_rules = read_compiled_rules(path, &n, false, NULL);
     if (o->storage_rules == NULL) return false;
     cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
     return true;
   }
 
-  /* The project mapping is part of configuration validation. Compiling releases requires a selected service. */
-  if (cfg->storage_disabled) return true;
   for (size_t i = 0U; i < fb->storage_count; i++) {
     size_t n = 0U;
     char *text = read_compiled_rules(fb->storage[i].rules, &n, cfg->profile->lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
@@ -1390,7 +1363,7 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
 /* Declares the databases `firebase.json` names in the services before anything is served. */
 static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot, uint8_t digest[32], const char *database, const char *path) {
   char fallback[UP_REASON_CAP];
-  char *text = read_appcheck_config(path);
+  char *text = read_regular_config(path, NULL);
   if (text == NULL) {
     femu_diagnostic_line("error: %s: cannot read the index file", path);
     return 2;
@@ -1399,35 +1372,39 @@ static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot
   size_t cap;
   char *err = up_index_reason(source, path, fallback, &cap);
   int status = up_configure_indexes(&srv->services, owner, slot, database, source, path, err, cap);
-  if (!status) femu_sha256(source, digest);
-  free(text);
   if (status) {
     fputs("error: ", stderr);
-    femu_diagnostic_text(err);
+    femu_diagnostic_text(stderr, err);
     fputc('\n', stderr);
-  }
+  } else femu_sha256(source, digest);
+  free(text);
   if (err != fallback) free(err);
   return status;
 }
 
 static bool up_validate_database_rules(up_owned_t *o) {
-  if (o->rtdb.count == 0U) return true;
+  size_t count;
+  if (!cli_rule_span(true, o->rtdb.count, FEMU_RTDB_RULE_BINDINGS, &count)) return false;
+  if (!count) return true;
   femu_rtdb_rest_options_t ropts;
   femu_rtdb_rest_options_init(&ropts);
   femu_rtdb_db_t *tmp = femu_rtdb_db_create(&ropts, 1ULL);
   if (!tmp) return false;
   bool all_ok = true;
-  for (size_t i = 0U; i < o->rtdb.count; i++) {
+  for (size_t i = 0U; i < count; i++) {
     const char *path = o->rtdb.items[i].path;
     const char *instance = o->rtdb.items[i].instance;
-    char *text = read_appcheck_config(path);
+    char *text = read_regular_config(path, NULL);
     char *detail = NULL;
     size_t len = 0U;
     bool ok = text && femu_rtdb_db_load_rules(tmp, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
     if (!ok) {
       fputs("error: Failed to load initial Realtime Database rules:\n", stderr);
-      femu_diagnostic_line("%s:%.*s", path, detail ? (int)len : 64,
-                           detail ? detail : text ? "cannot load rules" : "cannot read rules file");
+      size_t precision;
+      uint32_t reason = cli_rule_diagnostic(detail != NULL, text != NULL, len, INT_MAX, &precision);
+      const char *message = reason == CLI_RULE_DETAIL ? detail :
+                            reason == CLI_RULE_LOAD_FAILURE ? "cannot load rules" : "cannot read rules file";
+      femu_diagnostic_line("%s:%.*s", path, (int)precision, message);
       free(text);
       all_ok = false;
     } else {
@@ -1441,7 +1418,9 @@ static bool up_validate_database_rules(up_owned_t *o) {
 }
 
 static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
-  for (size_t i = 0U; i < o->rtdb.count; i++) {
+  size_t count;
+  if (!cli_rule_span(true, o->rtdb.count, FEMU_RTDB_RULE_BINDINGS, &count)) return false;
+  for (size_t i = 0U; i < count; i++) {
     const char *path = o->rtdb.items[i].path;
     const char *instance = o->rtdb.items[i].instance;
     femu_rtdb_db_t *db = femu_rtdb_server_db(srv->product_ctx[FEMU_PRODUCT_DATABASE]);
@@ -1451,8 +1430,11 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
     bool ok = db && text && femu_rtdb_db_load_rules(db, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
     if (!ok) {
       fputs("error: Failed to load initial Realtime Database rules:\n", stderr);
-      femu_diagnostic_line("%s:%.*s", path, detail ? (int)len : 64,
-                           detail ? detail : text ? "cannot load rules" : "cannot read rules file");
+      size_t precision;
+      uint32_t reason = cli_rule_diagnostic(detail != NULL, text != NULL, len, INT_MAX, &precision);
+      const char *message = reason == CLI_RULE_DETAIL ? detail :
+                            reason == CLI_RULE_LOAD_FAILURE ? "cannot load rules" : "cannot read rules file";
+      femu_diagnostic_line("%s:%.*s", path, (int)precision, message);
     }
     free(detail);
     if (!ok) return false;
@@ -1485,11 +1467,12 @@ static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
    * that cannot be read or does not compile stops the start. */
   for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
     const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
-    if (strcmp(db->database, "(default)") == 0) continue;
+    uint32_t rules = cli_database_rules(!strcmp(db->database, "(default)"), db->rules[0] != '\0');
+    if (rules == CLI_DB_DEFAULT) continue;
     size_t n = 0U;
     char *text = NULL;
-    if (db->rules[0] != '\0') {
-      text = read_config_rules(db->rules, &n);
+    if (rules == CLI_DB_COMPILE) {
+      text = read_compiled_rules(db->rules, &n, false, NULL);
       if (text == NULL) return 2;
       femu_sha256(femu_slice_from_cstr(text), o->database_digest[i]);
     }
@@ -1499,7 +1482,7 @@ static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
     free(text);
     if (cerr != FEMU_CEL_OK) {
       femu_diagnostic_line("error: %s: the rules of database %s cannot be loaded (line %u, column %u)",
-              db->rules[0] != '\0' ? db->rules : "firebase.json", db->database, (unsigned)line, (unsigned)col);
+              rules == CLI_DB_COMPILE ? db->rules : "firebase.json", db->database, (unsigned)line, (unsigned)col);
       return 2;
     }
   }
@@ -1521,15 +1504,16 @@ int femu_cli_open_export_directory(const char *path) {
   char name[NAME_MAX + 1U], missing[PATH_MAX];
   bool shared;
   int parent = artifact_open_parent(path, name, missing, &shared);
+  uint32_t plan = cli_export_plan(parent >= 0, parent < 0 && errno == ENOENT, parent >= 0 && *missing, parent >= 0 && shared);
   if (parent < 0) {
-    if (errno == ENOENT) errno = ELOOP;
+    if (plan == CLI_EXPORT_PARENT_LOOP) errno = ELOOP;
     return -1;
   }
   int fd = -1;
-  if (*missing) errno = ENOENT;
+  if (plan == CLI_EXPORT_MISSING) errno = ENOENT;
   else {
     fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd >= 0 && shared) {
+    if (fd >= 0 && plan == CLI_EXPORT_INSPECT) {
       struct stat st;
       if (fstat(fd, &st) != 0 || !artifact_trusted(&st, false)) {
         close(fd);
@@ -1564,19 +1548,21 @@ static void warn_exposed_listener(const char *name, const char *host, uint16_t p
 /* Preserve unknown properties while replacing a member in the parser's sorted object representation. */
 static bool index_set(femu_arena_t *arena, femu_json_val_t *obj, const char *key, femu_json_val_t *value) {
   size_t count = obj->u.object_val.count;
-  femu_json_member_t *members = femu_arena_alloc(arena, (count + 1) * sizeof(*members));
+  size_t capacity;
+  if (!cli_catalog_total(count, 1U, SIZE_MAX / sizeof(femu_json_member_t), &capacity)) return false;
+  femu_json_member_t *members = femu_arena_alloc(arena, capacity * sizeof(*members));
   if (!members) return false;
   femu_slice_t name = femu_slice_from_cstr(key);
   size_t n = 0;
   bool inserted = false;
   for (size_t i = 0; i < count; i++) {
     femu_json_member_t old = obj->u.object_val.members[i];
-    int cmp = femu_slice_cmp(old.key, name);
-    if (!inserted && cmp >= 0) {
+    uint32_t action = cli_index_member(inserted, femu_slice_cmp(old.key, name));
+    if (action >= CLI_MEMBER_REPLACE) {
       members[n++] = (femu_json_member_t){name, value};
       inserted = true;
     }
-    if (cmp) members[n++] = old;
+    if (action == CLI_MEMBER_KEEP || action == CLI_MEMBER_INSERT_BEFORE) members[n++] = old;
   }
   if (!inserted) members[n++] = (femu_json_member_t){name, value};
   obj->u.object_val.members = members;
@@ -1587,15 +1573,18 @@ static bool index_set(femu_arena_t *arena, femu_json_val_t *obj, const char *key
 typedef struct {
   femu_json_val_t *array, *items;
   femu_slice_t *keys;
+  size_t capacity;
 } index_list_t;
 
 static bool index_list(femu_arena_t *arena, femu_json_val_t *obj, const char *key, size_t extra, index_list_t *list) {
   const femu_json_val_t *old = femu_json_object_get(obj, femu_slice_from_cstr(key));
   if (old && old->kind != FEMU_JSON_ARRAY) return false;
   size_t n = old ? old->u.array_val.count : 0;
+  size_t width = sizeof(*list->items) > sizeof(*list->keys) ? sizeof(*list->items) : sizeof(*list->keys);
+  if (!cli_catalog_total(n, extra, SIZE_MAX / width, &list->capacity)) return false;
   list->array = femu_arena_alloc(arena, sizeof(*list->array));
-  list->items = femu_arena_alloc(arena, (n + extra) * sizeof(*list->items));
-  list->keys = femu_arena_alloc(arena, (n + extra) * sizeof(*list->keys));
+  list->items = femu_arena_alloc(arena, list->capacity * sizeof(*list->items));
+  list->keys = femu_arena_alloc(arena, list->capacity * sizeof(*list->keys));
   if (!list->array || !list->items || !list->keys) return false;
   *list->array = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {list->items, n}};
   for (size_t i = 0; i < n; i++) {
@@ -1610,10 +1599,12 @@ static bool index_append(femu_arena_t *arena, index_list_t *list, const femu_jso
   if (femu_json_write(item, arena, &key) != FEMU_JSON_OK) return false;
   size_t n = list->array->u.array_val.count;
   for (size_t i = 0; i < n; ++i) if (femu_slice_eq(list->keys[i], key)) return true;
+  size_t next, total;
+  if (!cli_index_advance(n, list->capacity, *added, SIZE_MAX, &next, &total)) return false;
   list->keys[n] = key;
   list->items[n] = *item;
-  list->array->u.array_val.count++;
-  (*added)++;
+  list->array->u.array_val.count = next;
+  *added = total;
   return true;
 }
 
@@ -1631,10 +1622,11 @@ static bool merge_indexes(femu_arena_t *arena, femu_slice_t input, const femu_mi
       !index_list(arena, &root, "indexes", count, &composite) ||
       !index_list(arena, &root, "fieldOverrides", count, &overrides)) return false;
   for (const femu_missing_report_t *r = reports; r; r = r->next) {
-    if (r->dropped) continue;
+    uint32_t report = cli_index_report(r->dropped, r->dropped ? 0U : r->override_offset);
+    if (report == CLI_REPORT_DROPPED) continue;
     femu_json_val_t entry;
     if (femu_json_parse(femu_slice_from_cstr(r->fragment), arena, &entry) != FEMU_JSON_OK) return false;
-    if (!r->override_offset) {
+    if (report == CLI_REPORT_COMPOSITE) {
       if (!index_append(arena, &composite, &entry, added)) return false;
       continue;
     }
@@ -1665,23 +1657,30 @@ static bool publish_indexes(const char *path, const femu_missing_report_t *repor
   if (parent < 0) return false;
   struct stat st;
   bool exists = !fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW);
-  bool ok = exists ? S_ISREG(st.st_mode) && st.st_size <= FEMU_CONFIG_MAX_BYTES : errno == ENOENT;
+  uint32_t action = cli_index_input(exists, exists && S_ISREG(st.st_mode), exists ? st.st_size : 0,
+                                    FEMU_CONFIG_MAX_BYTES, !exists && errno == ENOENT);
+  bool ok = action != CLI_INDEX_REJECT;
   femu_slice_t input = {0}, output = {0};
   char *data = NULL;
-  if (ok && exists) {
+  if (action == CLI_INDEX_READ) {
     data = artifact_read_at(parent, name, &input);
     ok = data != NULL;
   } else input = femu_slice_from_cstr("{}");
   femu_arena_t arena;
   if (ok && femu_arena_init(&arena, 65536)) {
     ok = merge_indexes(&arena, input, reports, count, &output, added);
-    if (ok && *added) {
+    uint32_t plan = cli_index_output(ok, *added, exists);
+    if (plan >= CLI_INDEX_CREATE) {
       snprintf(stage, sizeof(stage), ".fireemu-indexes-%ld.tmp", (long)getpid());
       ok = artifact_write_at(parent, stage, output);
       if (ok) {
-        ok = artifact_parent_current(path, name, parent) &&
-             (exists ? artifact_open_same_identity(parent, name, &st) && !renameat(parent, stage, parent, name)
-                     : artifact_atomic_publish(parent, stage, name, false));
+        bool same_parent = artifact_parent_current(path, name, parent);
+        struct stat current;
+        bool inspected = same_parent && exists && !fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW);
+        uint32_t commit = cli_index_commit(plan, same_parent, inspected && S_ISREG(current.st_mode),
+                                           inspected && current.st_dev == st.st_dev, inspected && current.st_ino == st.st_ino);
+        if (commit == CLI_INDEX_CREATE) ok = artifact_atomic_publish(parent, stage, name, false);
+        else ok = commit == CLI_INDEX_REPLACE && !renameat(parent, stage, parent, name);
         if (!ok) unlinkat(parent, stage, 0);
       }
     }
@@ -1702,7 +1701,8 @@ static bool write_missing_indexes(const femu_server_t *srv, const char *file, bo
       continue;
     }
     if (!first) first = r;
-    if ((!*file && strcmp(r->database, "(default)")) || strcmp(first->project, r->project) || strcmp(first->database, r->database)) {
+    if (!cli_index_target(*file != '\0', !strcmp(r->database, "(default)"), !strcmp(first->project, r->project),
+                          !strcmp(first->database, r->database))) {
       femu_diagnostic_line("error: --write-missing-indexes cannot merge missing indexes from database(s) (projects/%s/databases/%s) into %s; pass an explicit per-database file path via --write-missing-indexes=<file>", r->project, r->database, path);
       return false;
     }
@@ -1726,6 +1726,11 @@ static bool load_text_index_document(up_owned_t *owned) {
   if (why) femu_diagnostic_line("error: %s: %s", path, why);
   return !why;
 }
+
+_Static_assert(ART_AUTH == 1 && ART_FIRESTORE == 2 && ART_STORAGE == 4 && ART_DATABASE == 8,
+               "The export section mask must match cli_export_sections.");
+_Static_assert(FEMU_APPCHECK_TARGET_AUTH != FEMU_APPCHECK_TARGET_APPCHECK,
+               "The exclusive Auth and App Check selections must be distinct.");
 
 static int cmd_up(int argc, char **argv) {
   /* `--database-port` / `--pubsub-port`, in `femu_product_id_t` order. */
@@ -1773,7 +1778,9 @@ static int cmd_up(int argc, char **argv) {
   uint16_t inspect_port = 0;
   for (int i = 2; i < argc; i++) {
     if (!strcmp(argv[i], "--inspect-functions")) {
-      const char *value = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : NULL;
+      int value_at = cli_value_position(i, argc, true, i + 1 < argc && argv[i + 1][0] == '-');
+      const char *value = value_at == i ? NULL : argv[value_at];
+      i = value_at;
       uint16_t port;
       if (femu_inspect_port(value, &port)) return 2;
       if (port) inspect_port = port;
@@ -1801,18 +1808,18 @@ static int cmd_up(int argc, char **argv) {
       continue;
     } else if (i + 1 < argc) {
       /* A required value may itself be named --only, for example the path after --ready-file. */
-      if (strcmp(argv[i], "--export-on-exit") == 0 && argv[i + 1][0] == '-') continue;
-      ++i;
+      i = cli_value_position(i, argc, !strcmp(argv[i], "--export-on-exit"), argv[i + 1][0] == '-');
     }
   }
   owned.hosting.given = selection.given;
   owned.hosting.named = selection.hosting;
-  if (config_path) {
+  uint32_t config_plan = cli_config_plan(config_path != NULL, firebase_json_flag != NULL, owned.no_config_discovery);
+  if (config_plan == CLI_CONFIG_EXPLICIT) {
     if (!femu_config_load_cli(config_path, &owned.config, print_config_note, (void *)(uintptr_t)config_path, NULL, NULL)) {
       up_owned_free(&owned);
       return 1;
     }
-  } else if (!firebase_json_flag && !owned.no_config_discovery) {
+  } else if (config_plan == CLI_CONFIG_SEARCH) {
     if (!discover_up_config(&config_path, &owned)) {
       up_owned_free(&owned);
       return 1;
@@ -1828,8 +1835,10 @@ static int cmd_up(int argc, char **argv) {
   }
   {
     char referenced[FEMU_FIREBASE_JSON_MAX_PATH];
-    const char *firebase_json = owned.discovered_json ? owned.firebase_json_path : firebase_json_flag;
-    if (firebase_json == NULL && config_path != NULL && owned.config.firebase_json[0] != '\0') {
+    uint32_t plan = cli_firebase_plan(owned.discovered_json, firebase_json_flag != NULL, config_path != NULL,
+                                      owned.config.firebase_json[0] != '\0');
+    const char *firebase_json = plan == CLI_FIREBASE_DISCOVERED ? owned.firebase_json_path : firebase_json_flag;
+    if (plan == CLI_FIREBASE_REFERENCE) {
       if (!femu_firebase_json_join(config_path, owned.config.firebase_json, referenced, sizeof(referenced))) {
         femu_diagnostic_line("error: %s: firebaseJson: the path is too long", config_path);
         up_owned_free(&owned);
@@ -1843,10 +1852,10 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
-  cfg.logging_port = owned.config.has_logging_port ? owned.config.logging_port : 4500;
+  cfg.logging_port = cli_launch_port(4500U, owned.config.has_logging_port, owned.config.logging_port,
+                                     owned.firebase_json.has_logging_port, owned.firebase_json.logging_port, false, 0U);
   cfg.logging_pinned = owned.config.has_logging_port || owned.firebase_json.has_logging;
   cfg.logging_host = owned.firebase_json.logging_host;
-  if (owned.firebase_json.has_logging_port) cfg.logging_port = owned.firebase_json.logging_port;
   cfg.logging_enabled = cfg.logging_port != 0;
   for (int i = 2; i < argc; i++) {
     size_t product_id = 0U;
@@ -1893,7 +1902,7 @@ static int cmd_up(int argc, char **argv) {
       cfg.functions_dir = argv[++i];
       cfg.functions_runtime = cfg.functions_ignore = NULL;
     } else if (!strcmp(argv[i], "--inspect-functions")) {
-      if (i + 1 < argc && argv[i + 1][0] != '-') ++i;
+      i = cli_value_position(i, argc, true, i + 1 < argc && argv[i + 1][0] == '-');
     } else if (!strcmp(argv[i], "--write-missing-indexes") || !strncmp(argv[i], "--write-missing-indexes=", 24)) {
       continue;
     } else if (strcmp(argv[i], "--runner-script") == 0 && i + 1 < argc) {
@@ -1901,8 +1910,10 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--import") == 0 && i + 1 < argc && argv[i + 1][0] != '-') {
       import_dir = argv[++i];
     } else if (strcmp(argv[i], "--export-on-exit") == 0) {
-      export_to_import = i + 1 >= argc || argv[i + 1][0] == '-';
-      export_dir = export_to_import ? NULL : argv[++i];
+      int value_at = cli_value_position(i, argc, true, i + 1 < argc && argv[i + 1][0] == '-');
+      export_to_import = value_at == i;
+      export_dir = export_to_import ? NULL : argv[value_at];
+      i = value_at;
     } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
       cfg.ready_file = argv[++i];
     } else if (femu_cli_project_flag(argv[i]) && i + 1 < argc) {
@@ -1918,7 +1929,7 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--app-check-config") == 0 && i + 1 < argc) {
       /* A JSON document with an `appCheck` section (the reference's configuration file shape) */
       free(appcheck_config);
-      appcheck_config = read_appcheck_config(argv[++i]);
+      appcheck_config = read_regular_config(argv[++i], NULL);
       if (appcheck_config == NULL) {
         femu_diagnostic_line("femu_cli up: cannot read --app-check-config '%s'", argv[i]);
         return 2;
@@ -2021,10 +2032,11 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
-  bool discovered = (!owned.has_config && !owned.has_firebase_json && !owned.no_config_discovery) ||
-                    (owned.config_discovered && !firebase_json_flag);
-  bool start_database = selection.given ? selection.named[FEMU_PRODUCT_DATABASE] :
-                        owned.config.has_database_port || owned.firebase_json.has_database || product_flag_given[FEMU_PRODUCT_DATABASE];
+  bool discovered = cli_project_discovered(owned.has_config, owned.has_firebase_json, owned.no_config_discovery,
+                                           owned.config_discovered, firebase_json_flag != NULL);
+  bool start_database = cli_start_database(selection.given, selection.named[FEMU_PRODUCT_DATABASE],
+                                           owned.config.has_database_port, owned.firebase_json.has_database,
+                                           product_flag_given[FEMU_PRODUCT_DATABASE]);
   if (!apply_up_project(&cfg, &owned, requested_project, discovered, start_database)) {
     free(appcheck_config);
     int status = discovered || owned.hosting.target_error ? 1 : 2;
@@ -2032,11 +2044,10 @@ static int cmd_up(int argc, char **argv) {
     return status;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
-  cfg.extended_appcheck_clock = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_APPCHECK &&
-                                !selection.hosting;
-  for (size_t i = 0U; i < FEMU_PRODUCT_COUNT; i++) {
-    if (selection.named[i]) cfg.extended_appcheck_clock = false;
-  }
+  uint32_t exclusive = cli_exclusive_mode(selection.given, selection.appcheck_targets == FEMU_APPCHECK_TARGET_AUTH,
+                                           selection.appcheck_targets == FEMU_APPCHECK_TARGET_APPCHECK, selection.hosting,
+                                           selection.named, FEMU_PRODUCT_COUNT);
+  cfg.extended_appcheck_clock = exclusive == CLI_SELECTION_APPCHECK;
   if (owned.firebase_json.has_hosting) {
     cfg.hosting_config = owned.firebase_json_path;
     cfg.hosting_sites = owned.firebase_json.hosting;
@@ -2056,15 +2067,17 @@ static int cmd_up(int argc, char **argv) {
     }
     export_dir = import_dir;
   }
-  bool auth_only_selection = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_AUTH;
-  for (size_t i = 0U; i < (size_t)FEMU_PRODUCT_COUNT; i++) auth_only_selection = auth_only_selection && !selection.named[i];
+  bool auth_only_selection = exclusive == CLI_SELECTION_AUTH;
   bool functions_selected = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FUNCTIONS) != 0U;
 
   /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
    * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
    * is read whole (`apply_up_firebase_json`) and stands alone. */
   cfg.functions_selected = functions_selected;
-  if (cfg.functions_dir == NULL && !owned.has_firebase_json && !owned.no_config_discovery && functions_selected) {
+  uint32_t functions_source = cli_functions_source(functions_selected, cfg.functions_dir != NULL, owned.has_firebase_json,
+                                                    owned.no_config_discovery, owned.firebase_json.has_functions,
+                                                    cfg.functions_dir == owned.firebase_json.functions_source);
+  if (functions_source == CLI_FUNCTIONS_DISCOVER) {
     char error[512];
     if (!access("firebase.json", F_OK) &&
         !femu_firebase_json_load_selected("firebase.json", false, &(femu_hosting_config_t){.given = true},
@@ -2075,13 +2088,14 @@ static int cmd_up(int argc, char **argv) {
       return 1;
     }
   }
-  if (functions_selected && owned.firebase_json.has_functions &&
-      (!cfg.functions_dir || cfg.functions_dir == owned.firebase_json.functions_source)) {
+  if (functions_source == CLI_FUNCTIONS_DECLARED ||
+      (functions_source == CLI_FUNCTIONS_DISCOVER && owned.firebase_json.has_functions)) {
     char error[512];
-    if (!femu_firebase_select_functions(&owned.firebase_json, selection.functions_codebase,
-                                        &cfg.codebases, &cfg.codebase_count, error, sizeof error) ||
-        (cfg.codebase_count > 1 && inspect_port)) {
-      fprintf(stderr, "error: %s\n", cfg.codebase_count > 1 && inspect_port
+    bool accepted = femu_firebase_select_functions(&owned.firebase_json, selection.functions_codebase,
+                                                  &cfg.codebases, &cfg.codebase_count, error, sizeof error);
+    uint32_t result = cli_codebase_result(accepted, cfg.codebase_count, inspect_port);
+    if (result != CLI_CODEBASE_OK) {
+      fprintf(stderr, "error: %s\n", result == CLI_CODEBASE_DEBUG_PORT
               ? "multiple Functions codebases require a dynamic debugger port" : error);
       free(appcheck_config);
       up_owned_free(&owned);
@@ -2091,7 +2105,7 @@ static int cmd_up(int argc, char **argv) {
     cfg.functions_runtime = cfg.codebases->runtime;
     cfg.functions_ignore = cfg.codebases->ignore;
   }
-  if (!functions_selected) {
+  if (functions_source == CLI_FUNCTIONS_OFF) {
     cfg.functions_dir = NULL;
   }
   if (cfg.functions_dir && inspect_port && profile->functions_isolation_function) {
@@ -2156,12 +2170,12 @@ static int cmd_up(int argc, char **argv) {
     }
     /* The reference starts its Tasks and Eventarc listeners exclusively with a loaded Functions backend. */
     bool starts_functions = cfg.functions_dir != NULL && cfg.functions_dir[0] != '\0';
-    bool eventarc_port_explicit = product_flag_given[FEMU_PRODUCT_EVENTARC] ||
-                                  (owned.has_config && owned.config.has_eventarc_port) ||
-                                  (owned.has_firebase_json && owned.firebase_json.has_eventarc_port);
-    bool tasks_port_explicit = product_flag_given[FEMU_PRODUCT_TASKS] ||
-                               (owned.has_config && owned.config.has_tasks_port) ||
-                               (owned.has_firebase_json && owned.firebase_json.has_tasks_port);
+    bool eventarc_port_explicit = cli_support_port_pinned(product_flag_given[FEMU_PRODUCT_EVENTARC],
+                                                            owned.has_config, owned.config.has_eventarc_port,
+                                                            owned.has_firebase_json, owned.firebase_json.has_eventarc_port);
+    bool tasks_port_explicit = cli_support_port_pinned(product_flag_given[FEMU_PRODUCT_TASKS],
+                                                       owned.has_config, owned.config.has_tasks_port,
+                                                       owned.has_firebase_json, owned.firebase_json.has_tasks_port);
     requests[FEMU_PRODUCT_TASKS].configured = starts_functions;
     selection.named[FEMU_PRODUCT_TASKS] = starts_functions;
     requests[FEMU_PRODUCT_EVENTARC].configured = starts_functions;
@@ -2171,10 +2185,9 @@ static int cmd_up(int argc, char **argv) {
     if (!tasks_port_explicit) cfg.product_ports[FEMU_PRODUCT_TASKS].relocatable = "Cloud Tasks emulator";
     bool hub_config = owned.has_config && owned.config.has_hub_port;
     bool hub_firebase = owned.has_firebase_json && owned.firebase_json.has_hub;
-    if (!has_hub_port_flag) {
-      if (hub_config) hub_port = owned.config.hub_port;
-      if (hub_firebase && owned.firebase_json.has_hub_port) hub_port = owned.firebase_json.hub_port;
-    }
+    hub_port = cli_launch_port(hub_port, hub_config, owned.config.hub_port,
+                               hub_firebase && owned.firebase_json.has_hub_port, owned.firebase_json.hub_port,
+                               has_hub_port_flag, hub_port);
     if (hub_auto || hub_port != 0U) {
       cfg.product_ports[FEMU_HUB_SLOT] = (femu_server_product_port_t){
           .enabled = true, .port = hub_auto ? 0U : hub_port, .ops = &femu_hub_ops,
@@ -2182,30 +2195,14 @@ static int cmd_up(int argc, char **argv) {
           .best_effort = femu_hub_best_effort(has_hub_port_flag, hub_config, hub_firebase)};
     }
     if (!has_ui_port_flag) {
-      bool ui_en = true;
-      bool ui_explicit = false;
-      uint16_t ui_p = 4000U;
-      if (owned.has_config && owned.config.has_ui_port) {
-        ui_p = owned.config.ui_port;
-        ui_en = ui_p != 0U;
-        ui_explicit = true;
-      }
-      if (owned.has_firebase_json && owned.firebase_json.has_ui) {
-        if (owned.firebase_json.has_ui_port) {
-          ui_p = owned.firebase_json.ui_port;
-          ui_en = ui_p != 0U;
-          ui_explicit = true;
-        } else if (!owned.firebase_json.has_ui_enabled || owned.firebase_json.ui_enabled) {
-          ui_en = ui_p != 0U;
-          ui_explicit = true;
-        }
-        if (owned.firebase_json.has_ui_enabled && !owned.firebase_json.ui_enabled) {
-          ui_en = false;
-        }
-      }
-      if (ui_en) {
-        femu_ui_enable(&cfg, ui_p);
-        cfg.product_ports[FEMU_UI_PRODUCT_SLOT].best_effort = !ui_explicit;
+      bool canonical = owned.has_config && owned.config.has_ui_port;
+      bool firebase = owned.has_firebase_json && owned.firebase_json.has_ui;
+      uint16_t port = cli_launch_port(4000U, canonical, owned.config.ui_port,
+                                      firebase && owned.firebase_json.has_ui_port, owned.firebase_json.ui_port, false, 0U);
+      uint32_t ui = cli_ui_listener(port, canonical, firebase, owned.firebase_json.has_ui_enabled, owned.firebase_json.ui_enabled);
+      if (ui != CLI_UI_DISABLED) {
+        femu_ui_enable(&cfg, port);
+        cfg.product_ports[FEMU_UI_PRODUCT_SLOT].best_effort = ui == CLI_UI_DEFAULT;
       }
     }
     if (cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled) {
@@ -2297,10 +2294,8 @@ static int cmd_up(int argc, char **argv) {
     destination.sections = ART_AUTH;
   } else {
     destination.auth_project = NULL;
-    if (!cfg.auth_disabled) destination.sections |= ART_AUTH;
-    if (!cfg.firestore_disabled) destination.sections |= ART_FIRESTORE;
-    if (!cfg.storage_disabled) destination.sections |= ART_STORAGE;
-    if (cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled) destination.sections |= ART_DATABASE;
+    destination.sections = cli_export_sections(!cfg.auth_disabled, !cfg.firestore_disabled, !cfg.storage_disabled,
+                                                cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled);
   }
   if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir)) {
     femu_diagnostic_line("femu_cli up: unsupported export destination '%s': %s", export_dir, strerror(errno));
@@ -2417,15 +2412,12 @@ static int cmd_up(int argc, char **argv) {
       }
     }
   }
-  int exit_rc = rc;
-  if (write_indexes && !write_missing_indexes(&srv, write_indexes, log_quiet) && !exit_rc) exit_rc = 1;
+  bool indexes_ok = !write_indexes || write_missing_indexes(&srv, write_indexes, log_quiet);
+  bool export_ok = true;
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
-    destination.sections = 0U;
-    if (!srv.auth_disabled) destination.sections |= ART_AUTH;
-    if (srv.bound_firestore_port != 0U) destination.sections |= ART_FIRESTORE;
-    if (!srv.services.storage_disabled) destination.sections |= ART_STORAGE;
-    if (srv.bound_product_port[FEMU_PRODUCT_DATABASE] != 0U) destination.sections |= ART_DATABASE;
+    destination.sections = cli_export_sections(!srv.auth_disabled, srv.bound_firestore_port != 0U, !srv.services.storage_disabled,
+                                                srv.bound_product_port[FEMU_PRODUCT_DATABASE] != 0U);
     femu_hub_omissions_t lost;
     memset(&lost, 0, sizeof(lost));
     hub_export_ctx_t ectx = {&srv, &lost};
@@ -2433,12 +2425,12 @@ static int cmd_up(int argc, char **argv) {
     if (error) {
       fprintf(stderr, "femu_cli up: cannot export emulator data to '%s': %s%s%s\n", export_dir, error,
               errno ? ": " : "", errno ? strerror(errno) : "");
-      exit_rc = 1;
+      export_ok = false;
     } else if (!log_quiet) {
       char cwd[PATH_MAX];
       if (*export_dir == '/' || !getcwd(cwd, sizeof(cwd))) printf("exported to %s\n", export_dir);
       else {
-        while (!strncmp(export_dir, "./", 2)) export_dir += 2;
+        export_dir += cli_export_prefix(export_dir, strlen(export_dir));
         printf("exported to %s/%s\n", cwd, export_dir);
       }
     }
@@ -2447,7 +2439,7 @@ static int cmd_up(int argc, char **argv) {
   femu_server_destroy(&srv);
   free(appcheck_config);
   up_owned_free(&owned);
-  return exit_rc;
+  return cli_shutdown_status(rc, indexes_ok, export_ok);
 }
 
 /* The npm snapshot helper reads only the specified file, including Firebase deployment documents. */
@@ -2459,8 +2451,10 @@ static int cmd_test_world_config(int argc, char **argv) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 65536U)) return 1;
   femu_json_val_t document;
-  bool ok = femu_config_read_raw_cli(argv[2], &arena, &document);
-  if (ok && !femu_json_object_get(&document, femu_slice_from_cstr("schemaVersion"))) {
+  bool loaded = femu_config_read_raw_cli(argv[2], &arena, &document);
+  uint32_t kind = cli_document_kind(loaded, loaded && femu_json_object_get(&document, femu_slice_from_cstr("schemaVersion")));
+  bool ok = kind != CLI_DOCUMENT_INVALID;
+  if (kind == CLI_DOCUMENT_FIREBASE) {
     char err[1024];
     char *label = femu_config_display_path(argv[2]);
     ok = femu_firebase_json_check_keys(&document, label ? label : "", err, sizeof(err));
@@ -2524,9 +2518,9 @@ int main(int argc, char **argv) {
     char *line = NULL;
     size_t cap = 0U;
     int rc = 0;
+    uint8_t wire[65536] = {0};
     while (getline(&line, &cap, stdin) > 0) {
       femu_arena_reset_state(&arena);
-      uint8_t wire[65536];
       size_t len = 0;
       line[strcspn(line, "\r\n")] = 0;
       if (line[0] < '0' || line[0] > '7' || line[1] != '\t' ||
@@ -2693,20 +2687,19 @@ int main(int argc, char **argv) {
     if (!femu_arena_init(&arena, 65536U)) return 1;
     char *line = NULL;
     size_t cap = 0U;
-    uint8_t bpat[8192], bsubj[16384], brep[8192];
+    uint8_t bpat[8192] = {0}, bsubj[16384] = {0}, brep[8192] = {0};
     while (getline(&line, &cap, stdin) > 0) {
-      size_t len = strlen(line);
-      while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+      size_t len = cli_trim_line(line, strlen(line));
       if (len == 0U) continue;
       char *toks[5] = {0};
       size_t nt = 0U;
-      char *p = line;
+      size_t at = 0U;
       while (nt < 5U) {
-        toks[nt++] = p;
-        char *tab = strchr(p, '\t');
-        if (tab == NULL) break;
-        *tab = '\0';
-        p = tab + 1;
+        toks[nt++] = line + at;
+        size_t end = cli_field_end(line, len, at);
+        if (end == len) break;
+        line[end] = '\0';
+        at = end + 1U;
       }
       femu_arena_reset_state(&arena);
       if (strcmp(toks[0], "MATCH") == 0 && nt == 3U) {
@@ -2763,18 +2756,17 @@ int main(int argc, char **argv) {
     size_t cap = 0U;
     static uint8_t bsrc[300000], bpath[4096], buid[1024], bres[16384], breq[16384];
     while (getline(&line, &cap, stdin) > 0) {
-      size_t len = strlen(line);
-      while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+      size_t len = cli_trim_line(line, strlen(line));
       if (len == 0U) continue;
       char *toks[8] = {0};
       size_t nt = 0U;
-      char *p = line;
+      size_t at = 0U;
       while (nt < 8U) {
-        toks[nt++] = p;
-        char *tab = strchr(p, '\t');
-        if (tab == NULL) break;
-        *tab = '\0';
-        p = tab + 1;
+        toks[nt++] = line + at;
+        size_t end = cli_field_end(line, len, at);
+        if (end == len) break;
+        line[end] = '\0';
+        at = end + 1U;
       }
       femu_arena_reset_state(&arena);
       if (strcmp(toks[0], "COMPILE") == 0 && nt == 2U) {
@@ -2960,14 +2952,14 @@ int main(int argc, char **argv) {
     size_t src_cap = 0U;
     ssize_t nread;
     while ((nread = getline(&line, &line_cap, stdin)) > 0) {
-      size_t len = (size_t)nread;
-      while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) len--;
+      size_t len = cli_trim_line(line, (size_t)nread);
       if (len == 0U) continue;
 
-      size_t need = prefix_len + len + suffix_len;
-      if (need > src_cap) {
+      size_t need;
+      bool fits = cli_reason_capacity(len, prefix_len, suffix_len, SIZE_MAX - 256U, &need);
+      if (!fits || need > src_cap) {
         size_t new_cap = need + 256U;
-        char *grown = (char *)realloc(src_buf, new_cap);
+        char *grown = fits ? (char *)realloc(src_buf, new_cap) : NULL;
         if (grown == NULL) {
           free(src_buf);
           free(line);
@@ -3031,15 +3023,18 @@ int main(int argc, char **argv) {
     char *line = NULL;
     size_t cap = 0U;
     ssize_t n;
-    uint8_t body_buf[65536];
+    uint8_t body_buf[65536] = {0};
     while ((n = getline(&line, &cap, stdin)) > 0) {
-      while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
-      if (n == 0) continue;
-      char *t1 = strchr(line, '\t');
-      if (t1 == NULL) return 2;
+      size_t trimmed = cli_trim_line(line, (size_t)n);
+      if (trimmed == 0U) continue;
+      size_t len = cli_first_nul(line, trimmed);
+      size_t tab1 = cli_field_end(line, len, 0U);
+      if (tab1 == len) return 2;
+      char *t1 = line + tab1;
       *t1 = '\0';
-      char *t2 = strchr(t1 + 1, '\t');
-      if (t2 == NULL) return 2;
+      size_t tab2 = cli_field_end(line, len, tab1 + 1U);
+      if (tab2 == len) return 2;
+      char *t2 = line + tab2;
       *t2 = '\0';
       size_t blen = 0U;
       if (!decode_hex(t2 + 1, strlen(t2 + 1), body_buf, sizeof(body_buf), &blen)) return 2;
@@ -3091,12 +3086,14 @@ int main(int argc, char **argv) {
     char *line = NULL;
     size_t cap = 0U;
     ssize_t n;
-    uint8_t body_buf[65536];
+    uint8_t body_buf[65536] = {0};
     while ((n = getline(&line, &cap, stdin)) > 0) {
-      while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
-      if (n == 0) continue;
-      char *t1 = strchr(line, '\t');
-      if (t1 == NULL) return 2;
+      size_t trimmed = cli_trim_line(line, (size_t)n);
+      if (trimmed == 0U) continue;
+      size_t len = cli_first_nul(line, trimmed);
+      size_t tab1 = cli_field_end(line, len, 0U);
+      if (tab1 == len) return 2;
+      char *t1 = line + tab1;
       *t1 = '\0';
       if (strcmp(line, "RULES") == 0) {
         size_t rlen = 0U;
@@ -3107,11 +3104,13 @@ int main(int argc, char **argv) {
         printf("%u\t\n", ce == FEMU_CEL_OK ? 200U : 400U);
         continue;
       }
-      char *t2 = strchr(t1 + 1, '\t');
-      if (t2 == NULL) return 2;
+      size_t tab2 = cli_field_end(line, len, tab1 + 1U);
+      if (tab2 == len) return 2;
+      char *t2 = line + tab2;
       *t2 = '\0';
-      char *t3 = strchr(t2 + 1, '\t');
-      if (t3 == NULL) return 2;
+      size_t tab3 = cli_field_end(line, len, tab2 + 1U);
+      if (tab3 == len) return 2;
+      char *t3 = line + tab3;
       *t3 = '\0';
       size_t blen = 0U;
       if (!decode_hex(t3 + 1, strlen(t3 + 1), body_buf, sizeof(body_buf), &blen)) return 2;
@@ -3164,19 +3163,20 @@ int main(int argc, char **argv) {
     char *line = NULL;
     size_t cap = 0U;
     ssize_t n;
-    uint8_t b1[16384], b2[16384], b3[4096], b4[4096];
+    uint8_t b1[16384] = {0}, b2[16384] = {0}, b3[4096] = {0}, b4[4096] = {0};
     while ((n = getline(&line, &cap, stdin)) > 0) {
-      while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
-      if (n == 0) continue;
+      size_t trimmed = cli_trim_line(line, (size_t)n);
+      if (trimmed == 0U) continue;
+      size_t len = cli_first_nul(line, trimmed);
       char *toks[10] = {0};
       size_t nt = 0U;
-      char *p = line;
+      size_t at = 0U;
       while (nt < 10U) {
-        toks[nt++] = p;
-        char *tab = strchr(p, '\t');
-        if (tab == NULL) break;
-        *tab = '\0';
-        p = tab + 1;
+        toks[nt++] = line + at;
+        size_t end = cli_field_end(line, len, at);
+        if (end == len) break;
+        line[end] = '\0';
+        at = end + 1U;
       }
       const char *op = toks[0];
       if (strcmp(op, "PAT_PARSE") == 0 && nt == 2U) {

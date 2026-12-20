@@ -1,0 +1,7 @@
+Mode	Input	Initial
+off	exact	off
+unenforced	exact	off
+enforced	exact	unenforced
+off	empty	enforced
+unenforced	nul	enforced
+enforced	capital	off

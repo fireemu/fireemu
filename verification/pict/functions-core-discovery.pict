@@ -1,0 +1,4 @@
+Directory: empty, relative, rooted, trailing, root
+Name: empty, short, nested, rooted
+Buffer: zero, terminator, truncated, exact, large
+Probe: empty, spaces, prefix, suffix, margins, internal, high

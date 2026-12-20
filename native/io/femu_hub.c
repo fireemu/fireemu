@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_hub_decide.h"
+#include "femu_format.h"
 #include "femu_diagnostic.h"
 #include <fcntl.h>
 #include <limits.h>
@@ -375,9 +376,10 @@ static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu
         status = 200;
         export_report(srv, out, lost);
       } else {
-        size_t capacity = sizeof("export: : ") + s.len + strlen(why);
+        const char *shown = femu_visible_text(&arena, s);
+        size_t capacity = sizeof("export: : ") + strlen(shown) + strlen(why);
         char *text = malloc(capacity);
-        if (text) snprintf(text, capacity, "export: %s: %s", dest, why);
+        if (text) snprintf(text, capacity, "export: %s: %s", shown, why);
         message(out, false, text ? text : why);
         free(text);
       }

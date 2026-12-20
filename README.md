@@ -194,6 +194,8 @@ The Storage multipart proof varies the presence of two headers in a fixed input.
 
 The Pub/Sub single-topic capture proof uses `--paths lifo` to explore each branch separately. With CBMC 6.11.0 on macOS arm64, a merged-path run was still expanding the empty message tables after 180 seconds. The separate paths proved all 7,494 properties in 35.42 seconds with the original unwind bound of 12. A one-byte accounting error and an excessive loop each failed the proof.
 
+The quoted-comma transfer coding check uses local unwind bounds for the scanner loops. The input has a single quoted parameter and an optional second coding. The outer loop needs three unwinds including its final guard. CBMC still checks every unwinding assertion. With CBMC 6.11 on macOS, the uniform bound of 17 hit the memory guard after 1,617 seconds. The per-loop bounds completed all 372 properties in 20 seconds with 744 MiB peak RSS. Reducing the outer bound to two fails its unwinding assertion.
+
 ### Reusing verified CBMC results across worktrees
 
 The CBMC key includes the exact preprocessed translation unit. When updating PAL declarations in common headers, compare the output of `cc -E -P` with the harness include paths and defines. Even padding before the final semicolon can invalidate an unrelated proof. Keeping the existing success bound last and using a concise JSON whitespace predicate reduced changed inputs from 170 to 57 across 201 harnesses. All 57 still require verification.
@@ -221,6 +223,8 @@ Each receiving proof hashes its own standalone SMT input, expected UNSAT count, 
 With three verification jobs on macOS arm64 while other gates were running, a cold run took 208.20 seconds. A fresh worktree seeded from that run took 1.32 seconds. The eight success markers matched exactly and recorded 38 UNSAT results. Changing one proof reran only that proof and took 2.04 seconds. The upgraded verifier generates fresh keys on its first run.
 
 ### Reusing verified PAL results across worktrees
+
+The PAL gate checks the generated dependencies in the order supplied by the verification plan. Each implementation with a matching interface runs separately so its callers only see its public contract. F* checks the remaining implementations together with `--ext fly_deps=false` and `--report_assumes error`. A successful batch must report every requested implementation. Run `python3 -B scripts/test-pal-batch.py verification/pict/pal-batch.tsv` to exercise the launcher's argument handling and failure cases. With F* installed, the test also checks an invalidated dependency and an opaque interface. On a macOS sample of 29 implementations across four translation units, this reduced F* launches from 29 to 7 and wall time from 652 to 305 seconds. Peak resident memory rose from 1,471 to 1,511 MiB. These measurements cover the sample only.
 
 Copy completed PAL success markers from a trusted, already verified worktree before running verification in a fresh one. The PAL verifier recomputes the key from the generated Pulse modules and the tool and script inputs. Missing or changed keys still run the proof.
 

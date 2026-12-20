@@ -32,8 +32,12 @@
 #include "femu_pb_groups.h"
 #include "FemuWireSpec.h"
 #include "femu_appcheck.h"
+#include "femu_appcheck_fields.h"
 #include "femu_arena.h"
 #include "femu_clock.h"
+#include "femu_auth_session_retention.h"
+#include "femu_auth_lookup_set.h"
+#include "femu_auth_mfa_start.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_event_loop.h"
@@ -44,6 +48,8 @@
 #include "femu_cel.h"
 #include "femu_product_registry.h"
 #include "femu_functions.h"
+#include "femu_fn_core_text.h"
+#include "femu_fn_core_paths.h"
 #include "femu_functions_activity.h"
 #include "femu_functions_control_test.h"
 #include "femu_functions_runtime.h"
@@ -5272,6 +5278,16 @@ static FEMU_TEST_NOINLINE void test_rules_report(void) {
   CHECK(strstr((const char *)reply.body.ptr, "\"allowed\":true"));
   CHECK(strstr((const char *)reply.body.ptr, "\"database\":\"named\""));
   CHECK(femu_json_parse(reply.body, &srv->scratch_arena, &parsed) == FEMU_JSON_OK);
+  /* Two top-level conditions must be emitted in source order. */
+  const char *separate = "service cloud.firestore { match /databases/{db}/documents/items/{id} {\nallow get: if true;\nallow list: if false;\n} }";
+  CHECK(femu_services_set_rules(&srv->services, femu_slice_from_cstr(separate), NULL, NULL) == FEMU_CEL_OK);
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-test:ruleCoverage");
+  CHECK(femu_rules_report_data_route(srv, &req, false, now, &reply));
+  CHECK(reply.status == 200);
+  const char *get_root = strstr((const char *)reply.body.ptr, "\"line\":2,\"column\":15");
+  const char *list_root = strstr((const char *)reply.body.ptr, "\"line\":3,\"column\":16");
+  CHECK(get_root && list_root && get_root < list_root);
   femu_services_destroy(&srv->services);
   femu_btree_destroy(&srv->store);
   femu_arena_destroy(&srv->scratch_arena);
@@ -5289,6 +5305,15 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
       {"debug(1) == 1", CEL_T},
       {"debug([1, 2]).size() == 2", CEL_T},
       {"debug(1, 2) == 1", CEL_E},
+      /* At 2^89 the upper decimal rounds back before the nearest one does. */
+      {"string(math.pow(2, 89)) == '618970019642690200000000000'", CEL_T},
+      {"[-math.pow(2, 89)].join(',') == '-618970019642690200000000000'", CEL_T},
+      /* Split the full timestamp into days and time before narrowing any result. */
+      {"(timestamp.value(0) + duration.value(9223372036854775807, 'h')).hours() == 7", CEL_T},
+      {"(timestamp.value(0) + duration.value(9223372036854775807, 'h')).time().seconds() == 25200", CEL_T},
+      {"(timestamp.value(0) + duration.value(9223372036854775807, 'h')).year() == 1052197288658909", CEL_T},
+      {"(timestamp.value(0) + duration.value(9223372036854775807, 'w')).year() == 1970", CEL_T},
+      {"(timestamp.value(0) + duration.value(-9223372036854775808, 's')).date().seconds() == 9223372036854775807", CEL_T},
       /* `math.round` answers an int and rounds a half towards positive infinity */
       {"math.round(-1.5) == -1", CEL_T},
       {"math.round(-1.5) == -2", CEL_F},
@@ -13370,6 +13395,12 @@ static void check_functions_task_manifest(void) {
   CHECK(!femu_fn_registry_load_manifest_json(&registry, unknown_scope, sizeof(unknown_scope) - 1U,
                                             NULL, 0, error, sizeof(error)));
   CHECK(strstr(error, "unknown scope") != NULL);
+  const char duplicate_name[] =
+      "{\"functions\":[{\"name\":\"dup\",\"trigger\":{\"type\":\"http\"}},"
+      "{\"name\":\"dup\",\"region\":\"europe-west1\",\"trigger\":{\"type\":\"http\"}}]}";
+  CHECK(!femu_fn_registry_load_manifest_json(&registry, duplicate_name, sizeof(duplicate_name) - 1U,
+                                            NULL, 0, error, sizeof(error)));
+  CHECK(strstr(error, "declared twice") != NULL);
   femu_fn_registry_destroy(&registry);
 }
 
@@ -15409,6 +15440,129 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
 }
 
 static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
+  /* Check every byte of the destination, including the frame outside the requested capacity. */
+  {
+    FILE *table = fopen("verification/pict/functions-core-text.tsv", "r");
+    CHECK(table != NULL);
+    char line[128];
+    CHECK(fgets(line, sizeof(line), table) != NULL);
+    size_t rows = 0U;
+    while (fgets(line, sizeof(line), table)) {
+      char *cols[5];
+      CHECK(split_tsv_cols(line, cols, 5U) == 4U);
+      size_t cap = (size_t)strtoul(cols[0], NULL, 10);
+      CHECK(cap <= 64U);
+      size_t pos = !strcmp(cols[1], "middle") ? cap / 2U : (!strcmp(cols[1], "last") && cap ? cap - 1U : 0U);
+      const char *source = !strcmp(cols[2], "empty") ? "" : !strcmp(cols[2], "single") ? "x" :
+                           !strcmp(cols[2], "short") ? "abcdef" : !strcmp(cols[2], "embedded") ? "a\0b" :
+                           "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz";
+      size_t len = !strcmp(cols[2], "embedded") ? 3U : strlen(source);
+      uint64_t value = !strcmp(cols[3], "zero") ? 0U : !strcmp(cols[3], "nine") ? 9U :
+                       !strcmp(cols[3], "ten") ? 10U : !strcmp(cols[3], "hundred") ? 100U :
+                       !strcmp(cols[3], "high") ? (UINT64_C(1) << 63) : UINT64_MAX;
+      char decimal[32], invocation[64];
+      int nd = snprintf(decimal, sizeof(decimal), "%llu", (unsigned long long)value);
+      int ni = snprintf(invocation, sizeof(invocation), "inv-%llu-%llu", (unsigned long long)value, (unsigned long long)(UINT64_MAX - value));
+      CHECK(nd > 0 && (size_t)nd < sizeof(decimal) && ni > 0 && (size_t)ni < sizeof(invocation));
+      for (unsigned op = 0U; op < 4U; op++) {
+        char actual[66], expected[66];
+        memset(actual, 123, sizeof(actual));
+        memset(expected, 123, sizeof(expected));
+        const char *text = op == 3U ? invocation : op == 2U ? decimal : source;
+        size_t size = op == 3U ? (cap < 8U ? 0U : (size_t)ni) : op == 2U ? (size_t)nd : len;
+        size_t start = op == 0U || op == 2U ? pos : 0U;
+        size_t room = cap ? cap - start - 1U : 0U;
+        size_t copied = size < room ? size : room;
+        memcpy(expected + start, text, copied);
+        if (cap) expected[start + copied] = 0;
+        if (op == 0U) CHECK(fn_append_lit(actual, pos, cap, source, len) == start + copied);
+        else if (op == 1U) fn_copy_cstr(actual, cap, source, len);
+        else if (op == 2U) CHECK(fn_append_u64_dec(actual, pos, cap, value) == start + copied);
+        else CHECK(fn_format_invocation_id(actual, cap, value, UINT64_MAX - value) == copied);
+        CHECK(!memcmp(actual, expected, sizeof(actual)));
+      }
+      rows++;
+    }
+    CHECK(!ferror(table) && rows > 0U);
+    CHECK(fclose(table) == 0);
+  }
+
+  {
+    static const char *const states[] = {
+        "pending", "leased", "running", "retry_waiting", "succeeded", "dead_lettered", "cancelled", "discarded_stale_epoch", "unknown"};
+    for (size_t i = 0U; i < sizeof(states) / sizeof(states[0]); i++)
+      CHECK(!strcmp(femu_fn_event_state_name((femu_fn_event_state_t)i), states[i]));
+    femu_fn_outbox_t box = {.active_count = FEMU_FN_MAX_ACTIVE_RECORDS - 1U, .active_bytes = FEMU_FN_MAX_ACTIVE_BYTES - 1U};
+    CHECK(!femu_fn_outbox_can_enqueue(NULL, 1U, 1U));
+    CHECK(femu_fn_outbox_can_enqueue(&box, 1U, 1U));
+    CHECK(!femu_fn_outbox_can_enqueue(&box, 2U, 1U));
+    CHECK(!femu_fn_outbox_can_enqueue(&box, 1U, 2U));
+    CHECK(!femu_fn_outbox_can_enqueue(&box, UINT32_MAX, UINT64_MAX));
+  }
+
+  {
+    static const char manifest[] =
+        "{\"functions\":[{\"name\":\"f\",\"generation\":2,\"concurrency\":3,\"eventConcurrency\":7,\"trigger\":{\"type\":\"http\"}}]}";
+    static const char rejected[] =
+        "{\"functions\":[{\"name\":\"f\",\"generation\":2,\"concurrency\":0,\"trigger\":{\"type\":\"http\"}}]}";
+    femu_fn_registry_t reg;
+    char err[256];
+    femu_fn_registry_init(&reg);
+    CHECK(femu_fn_registry_load_manifest_json(&reg, manifest, sizeof(manifest) - 1U, NULL, 0, err, sizeof(err)));
+    CHECK(reg.count == 1U && reg.defs[0].event_concurrency == 7U);
+    CHECK(femu_fn_registry_load_configured_manifest_json(&reg, manifest, sizeof(manifest) - 1U, NULL, 0, err, sizeof(err)));
+    CHECK(reg.count == 1U && reg.defs[0].event_concurrency == 3U && reg.defs[0].configured_concurrency == 3U);
+    CHECK(!femu_fn_registry_load_configured_manifest_json(&reg, rejected, sizeof(rejected) - 1U, NULL, 0, err, sizeof(err)));
+    CHECK(strstr(err, "concurrency must be 1 to 1000") != NULL);
+    femu_fn_registry_destroy(&reg);
+  }
+
+  /* Discovery preserves exactly one separator after a nonempty directory that lacks one. */
+  {
+    FILE *table = fopen("verification/pict/functions-core-discovery.tsv", "r");
+    CHECK(table != NULL);
+    char line[128];
+    CHECK(fgets(line, sizeof(line), table) != NULL);
+    size_t rows = 0U;
+    while (fgets(line, sizeof(line), table)) {
+      char *cols[5];
+      CHECK(split_tsv_cols(line, cols, 5U) == 4U);
+      const char *dir = !strcmp(cols[0], "empty") ? "" : !strcmp(cols[0], "relative") ? "lib" :
+                        !strcmp(cols[0], "rooted") ? "/opt/lib" : !strcmp(cols[0], "trailing") ? "/opt/lib/" : "/";
+      const char *name = !strcmp(cols[1], "empty") ? "" : !strcmp(cols[1], "short") ? "node" :
+                         !strcmp(cols[1], "nested") ? "tools/runner-node/index.mjs" : "/bin/node";
+      size_t n = strlen(dir);
+      const char *sep = n != 0U && dir[n - 1U] != '/' ? "/" : "";
+      size_t len = n + strlen(sep) + strlen(name);
+      char expected[64], actual[64];
+      size_t cap = !strcmp(cols[2], "zero") ? 0U : !strcmp(cols[2], "terminator") ? 1U :
+                   !strcmp(cols[2], "truncated") ? len : !strcmp(cols[2], "exact") ? len + 1U : sizeof(actual);
+      CHECK(cap <= sizeof(actual));
+      memset(actual, '!', sizeof(actual));
+      memset(expected, '!', sizeof(expected));
+      int written = snprintf(expected, cap, "%s%s%s", dir, sep, name);
+      CHECK(written >= 0 && (size_t)written == len);
+      CHECK(join(actual, cap, dir, n, name, strlen(name)) == (len < cap));
+      CHECK(!memcmp(actual, expected, sizeof(actual)));
+
+      const char *input = !strcmp(cols[3], "empty") ? "" : !strcmp(cols[3], "spaces") ? " \r\t\n\v\f" :
+                          !strcmp(cols[3], "prefix") ? "\n\tv20.1.0" : !strcmp(cols[3], "suffix") ? "true\r\n" :
+                          !strcmp(cols[3], "margins") ? "\tv18.0.0\r\n" : !strcmp(cols[3], "internal") ? "a b" : "\xff\t";
+      size_t size = strlen(input), start = 0U, end = size;
+      while (start < end && strchr(" \r\n\t\v\f", input[start])) start++;
+      while (start < end && strchr(" \r\n\t\v\f", input[end - 1U])) end--;
+      memset(expected, '!', sizeof(expected));
+      memcpy(expected, input, size + 1U);
+      memcpy(actual, expected, sizeof(actual));
+      expected[end] = 0;
+      femu_fn_trim_t trimmed = trim_line((uint8_t *)actual, size);
+      CHECK(trimmed.start == start && trimmed.end == end);
+      CHECK(!memcmp(actual, expected, sizeof(actual)));
+      rows++;
+    }
+    CHECK(!ferror(table) && rows >= 8U);
+    fclose(table);
+  }
   /* 1. `PathPattern`: identifier char boundaries (`a..z`, `A..Z`, `0..9`, `_`, and neighbors `@`, `[`, `` ` ``, `{`, `/`, `:`),
    *    wildcards, trailing `{name=**}` / `**`, duplicate captures, error buffer truncation & `err_cap == 0` */
   {
@@ -18513,6 +18667,34 @@ static const char *mf_totp_code(const char *secret_b32, int64_t unix_sec) {
  * shared secret is answered once and never read back; an enrollment session belongs to its account and lives 15
  * minutes; a code is accepted within the project's window, once; a refusal changes nothing. */
 static FEMU_TEST_NOINLINE void test_m8_mfa_totp(void) {
+  /* Compare the enrollment budget, eviction order and publication with their independent table oracle. */
+  {
+    FILE *table = fopen("verification/pict/auth-session-retention.tsv", "r");
+    CHECK(table != NULL);
+    char row[256];
+    CHECK(fgets(row, sizeof(row), table) != NULL);
+    size_t rows = 0U;
+    while (fgets(row, sizeof(row), table) != NULL) {
+      size_t live = 0U, reserve = 0U, add = 0U;
+      char old[16], candidate[16], order[16], failure[16];
+      CHECK(sscanf(row, "%zu %zu %zu %15s %15s %15s %15s", &live, &reserve, &add, old, candidate, order, failure) == 7);
+      size_t used = live + reserve + add;
+      CHECK(femu_auth_enrollment_room(live, reserve, add != 0U, 32U) == (used < 32U ? 32U - used : 0U));
+      bool old_expired = strcmp(old, "expired") == 0;
+      bool expired = strcmp(candidate, "expired") == 0;
+      bool earlier = strcmp(order, "earlier") == 0;
+      bool victim = expired && !old_expired;
+      if (old_expired == expired) victim = earlier;
+      CHECK(femu_auth_enrollment_victim(old_expired, expired, earlier) == victim);
+      bool ok = strcmp(failure, "none") == 0;
+      uint64_t next = 0U;
+      CHECK(femu_auth_mfa_published(strcmp(failure, "store") != 0, strcmp(failure, "finish") != 0, 42U, &next) == ok);
+      CHECK(next == (ok ? 43U : 42U));
+      rows++;
+    }
+    CHECK(rows >= 6U && feof(table));
+    CHECK(fclose(table) == 0);
+  }
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 16U * 1024U * 1024U));
   femu_cow_btree_t fs_store;
@@ -18935,6 +19117,21 @@ static FEMU_TEST_NOINLINE void test_m8_id_token_emulator_profile(void) {
   /* Without `iat` a token predates any `validSince`. */
   CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:update",
                mf_fmt("{\"localId\":\"%s\",\"validSince\":\"%lld\"}", uid, (long long)(t0 + 40))) == 200U);
+  /* The emulator coerces textual and singleton-array claim values with JavaScript Number semantics. */
+  char decimal_claim[40], hex_claim[40];
+  int decimal_length = snprintf(decimal_claim, sizeof(decimal_claim), "\" %lld.0 \"", (long long)(t0 + 40));
+  int hex_length = snprintf(hex_claim, sizeof(hex_claim), "[\"0x%llx\"]", (unsigned long long)(t0 + 40));
+  CHECK(decimal_length > 0 && (size_t)decimal_length < sizeof(decimal_claim));
+  CHECK(hex_length > 0 && (size_t)hex_length < sizeof(hex_claim));
+  const char *issued_claims[] = {
+      decimal_claim, hex_claim,
+      "\"+Infinity\"", "\"0b102\"", "\"not-a-number\"", "[]", "[true]", "[null]", "[1,2]"};
+  for (size_t i = 0U; i < sizeof(issued_claims) / sizeof(issued_claims[0]); i++) {
+    const char *number = it_unsigned(&arena, kNone,
+        mf_fmt("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"%s\",\"iat\":%s}", uid, issued_claims[i]));
+    if (i < 3U) CHECK(it_lookup(&c, number) == 200U && al_has(&c, uid));
+    else CHECK(it_lookup(&c, number) == 400U && al_has(&c, "\"TOKEN_EXPIRED\""));
+  }
   CHECK(it_lookup(&c, it_unsigned(&arena, kNone,
                                   mf_fmt("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"%s\"}", uid))) ==
             400U &&
@@ -22033,6 +22230,19 @@ static FEMU_TEST_NOINLINE void test_fs_batch_write_admission(void) {
   CHECK(femu_services_reply_json_err(&scratch, 500U, "Internal Server Error", "INTERNAL", "Internal error",
                                     &status, &reason, &content_type, &body));
   const size_t oom_reply_bytes = scratch.total_used;
+  femu_slice_t internal_reply = body;
+  CHECK(femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, &scratch, &status, &reason, &content_type, &body));
+  CHECK(status == 500U && strcmp(reason, "Internal Server Error") == 0 && strcmp(content_type, "application/json") == 0);
+  CHECK(femu_slice_eq(body, internal_reply));
+  CHECK(femu_services_reply_svc_err(FEMU_SVC_ERR_RESOURCE_EXHAUSTED, &scratch, &status, &reason, &content_type, &body));
+  CHECK(status == 429U && strcmp(reason, "Too Many Requests") == 0);
+  CHECK(femu_slice_eq(body, femu_slice_from_cstr("{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource exhausted\"}}")));
+  char long_status[128];
+  memset(long_status, 'A', sizeof(long_status) - 1U);
+  long_status[sizeof(long_status) - 1U] = 0;
+  CHECK(femu_services_reply_json_err(&scratch, 400U, "Bad Request", long_status, "message", &status, &reason, &content_type, &body));
+  CHECK(status == 500U && strcmp(reason, "Internal Server Error") == 0);
+  CHECK(femu_slice_eq(body, femu_slice_from_cstr("{\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"Out of memory\"}}")));
   femu_arena_destroy(&scratch);
 
   const struct { const char *calibration; const char *request; size_t headroom; bool oom; } scratch_cases[] = {
@@ -24046,6 +24256,8 @@ static void fsc_pb_join(const uint8_t *msg, size_t len, unsigned field_no, unsig
  * require_owner), and ListDocuments is a `list` query the rules judge, the page size as its
  * limit. */
 #include "test_fs_kindless_list.inc"
+#include "test_fs_rpc_fields.inc"
+#include "test_fs_rpc_messages.inc"
 
 static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_listings(void) {
   femu_cow_btree_t ftree;
@@ -25078,6 +25290,54 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_listen_request_query(void) {
     tgn += m5_pb_varint_field(tgt + tgn, 5U, 21ULL + c);
     size_t lrn = m5_pb_cstr(lreq, 1U, "projects/demo-fsl/databases/(default)");
     lrn += m5_pb_bytes(lreq + lrn, 2U, tgt, tgn);
+
+    /* WebChannel must produce the identical query bytes. Reopening with the issued token must skip both documents. */
+    char token[128] = {0};
+    for (size_t resumed = 0U; resumed < 2U; resumed++) {
+      char json[1024];
+      int written = snprintf(json, sizeof(json),
+          "{\"database\":\"projects/demo-fsl/databases/(default)\",\"addTarget\":{\"targetId\":%zu,%s%s%s"
+          "\"query\":{\"parent\":\"projects/demo-fsl/databases/(default)/documents\",\"structuredQuery\":{"
+          "\"from\":[{\"collectionId\":\"%s\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"n\"},"
+          "\"op\":\"GREATER_THAN_OR_EQUAL\",\"value\":{\"integerValue\":\"10\"}}},%s}}}}",
+          21U + c, resumed ? "\"resumeToken\":\"" : "", token, resumed ? "\"," : "", kCols[c],
+          c == 0U ? "\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"},\"direction\":\"ASCENDING\"}]" : "\"limit\":5");
+      CHECK(written > 0 && (size_t)written < sizeof(json));
+      femu_arena_t arena;
+      CHECK(femu_arena_init(&arena, 8192U));
+      femu_slice_t request, project;
+      const char *error = NULL;
+      CHECK(femu_services_wc_listen_request(femu_slice_from_cstr(json), &arena, &request, &project, &error) == FEMU_GRPC_OK);
+      CHECK(error == NULL && femu_slice_eq(project, femu_slice_from_cstr("demo-fsl")));
+      if (!resumed) CHECK(femu_slice_eq(request, femu_slice_from_bytes(lreq, lrn)));
+      femu_grpc_listen_stream_t *stream = femu_services_wc_listen_stream_create(&srv.services);
+      CHECK(stream != NULL);
+      uint8_t *frames = NULL;
+      size_t length = 0U;
+      uint32_t status = FEMU_GRPC_INTERNAL;
+      CHECK(femu_services_listen_stream_step(&srv.services, stream, femu_slice_from_cstr("Bearer owner"),
+          request, cfg.clock_start, &arena, &status, &error, &frames, &length));
+      CHECK(status == FEMU_GRPC_OK && frames != NULL);
+      size_t seen = 0U;
+      for (size_t offset = 0U; offset < length; seen++) {
+        femu_slice_t pb, response;
+        size_t consumed = 0U;
+        CHECK(femu_grpc_parse_message(femu_slice_from_bytes(frames + offset, length - offset), &pb, &consumed) == FEMU_WIRE_OK);
+        CHECK(consumed > 0U && consumed <= length - offset);
+        offset += consumed;
+        CHECK(femu_services_wc_listen_response(pb, false, &arena, &response));
+        if (seen == 0U) CHECK(fsc_has(response, "\"targetChangeType\":\"ADD\""));
+        else if (!resumed && seen <= 2U) CHECK(fsc_has(response, "\"documentChange\""));
+        else if (seen == (resumed ? 2U : 3U)) CHECK(fsc_has(response, "\"targetChangeType\":\"CURRENT\""));
+        else CHECK(fsc_has(response, "\"targetChangeType\":\"NO_CHANGE\""));
+        if (!resumed && offset == length) CHECK(fsc_json_str(response, "resumeToken", token, sizeof(token)) && token[0] != '\0');
+      }
+      CHECK(seen == (resumed ? 4U : 5U));
+      free(frames);
+      femu_services_listen_stream_destroy(stream);
+      femu_arena_destroy(&arena);
+    }
+
     m5_h2_send_grpc_msg(lfd, &srv, stream_id, lreq, lrn, false);
 
     /* ADD, two documents, CURRENT, NO_CHANGE. */
@@ -26933,8 +27193,8 @@ static FEMU_TEST_NOINLINE void test_storage_port_firebase_dialect(void) {
   /* Names the store refuses: nothing is written under them. */
   CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=..", NULL, "text/plain", "x") == 400U);
   CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%0Ab", NULL, "text/plain", "x") == 400U);
+  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%0Db", NULL, "text/plain", "x") == 400U);
   CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%00b", NULL, "text/plain", "x") == 400U);
-  CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%1Fb", NULL, "text/plain", "x") == 400U);
   CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=.well-known%2Facme-challenge%2Fx", NULL, "text/plain", "x") == 400U);
   CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=a%2F%2Fb", NULL, "text/plain", "x") == 400U);
   CHECK(sp_text(&w, "POST", "/v0/b/B1/o", "name=a.txt", NULL, "text/plain", "x") == 400U);
@@ -28089,6 +28349,38 @@ static femu_slice_t ac_forge(femu_appcheck_t *ac,
 }
 
 static FEMU_TEST_NOINLINE void test_appcheck_configuration(void) {
+  {
+    static const char *const names[] = {"off", "unenforced", "enforced"};
+    static const femu_appcheck_mode_t modes[] = {
+        FEMU_APPCHECK_MODE_OFF, FEMU_APPCHECK_MODE_UNENFORCED, FEMU_APPCHECK_MODE_ENFORCED};
+    FILE *cases = fopen("verification/pict/appcheck-mode.tsv", "r");
+    char line[100];
+    CHECK(cases != NULL && fgets(line, sizeof(line), cases));
+    size_t rows = 0U;
+    while (fgets(line, sizeof(line), cases)) {
+      char *cols[4];
+      CHECK(split_tsv_cols(line, cols, 4U) == 3U);
+      size_t word = 0U, initial = 0U;
+      while (word < 3U && strcmp(cols[0], names[word])) ++word;
+      while (initial < 3U && strcmp(cols[2], names[initial])) ++initial;
+      CHECK(word < 3U && initial < 3U);
+      uint8_t text[11];
+      size_t len = strlen(names[word]);
+      memcpy(text, names[word], len);
+      bool valid = !strcmp(cols[1], "exact");
+      if (!strcmp(cols[1], "prefix")) --len;
+      else if (!strcmp(cols[1], "suffix")) text[len++] = 's';
+      else if (!strcmp(cols[1], "empty")) len = 0U;
+      else if (!strcmp(cols[1], "capital")) text[0] -= 32U;
+      else if (!strcmp(cols[1], "nul")) text[len / 2U] = 0U;
+      else CHECK(valid);
+      femu_appcheck_mode_t mode = modes[initial];
+      CHECK(femu_appcheck_parse_mode(text, len, &mode) == valid);
+      CHECK(mode == modes[valid ? word : initial]);
+      ++rows;
+    }
+    CHECK(!ferror(cases) && fclose(cases) == 0 && rows >= 18U);
+  }
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 1U << 16U));
   femu_appcheck_t *ac = femu_appcheck_create();
@@ -31093,6 +31385,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_rtdb_13.inc"
 #include "test_rtdb_scale.inc"
 #include "test_fs_json_syntax.inc"
+#include "test_nul_input.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
 #include "test_strict_auth_6.inc"
@@ -31355,6 +31648,12 @@ void test_google_json(void);
 #include "test_logging_emulator.c"
 #include "test_public_entrypoints.inc"
 #define FEMU_TEST_SUITES(X) \
+  X(test_public_grpc_frames) \
+  X(test_public_storage_bindings) \
+  X(test_public_await_projects) \
+  X(test_public_firestore_values) \
+  X(test_public_remote_event_ids) \
+  X(test_public_task_release) \
   X(test_public_vclock) \
   X(test_public_server_clock) \
   X(test_public_functions_manifest) \
@@ -31440,6 +31739,16 @@ void test_google_json(void);
   X(test_m6_r4_review_regressions) \
   X(test_functions_database) \
   X(test_functions_codebases) \
+  X(test_nul_format) \
+  X(test_nul_functions_manifest) \
+  X(test_nul_auth) \
+  X(test_nul_storage_names) \
+  X(test_nul_firestore_texts) \
+  X(test_nul_config_constants) \
+  X(test_nul_remote_config) \
+  X(test_nul_fault_code) \
+  X(test_nul_firebase_json) \
+  X(test_nul_diagnostic_line) \
   X(test_functions_python) \
   X(run_pict_functions_triggers_outbox) \
   X(test_m7_functions_domain_and_live_worker_e2e) \
@@ -31536,6 +31845,8 @@ void test_google_json(void);
   X(test_fs_conformance_error_messages) \
   X(test_fs_conformance_grpc_listings) \
   X(test_fs_grpc_kindless_list_pict) \
+  X(test_fs_rpc_fields) \
+  X(test_fs_rpc_messages) \
   X(test_fs_conformance_query_parse_refusals) \
   X(test_fs_conformance_query_refusal_reference_rows) \
   X(test_fs_conformance_listen_request_query) \

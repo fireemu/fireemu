@@ -1,0 +1,7 @@
+Text: plain, pair, pair_twice, isolated_hi, isolated_lo, mixed, invalid, empty
+Bounds: full, first, second, across, low_to_high, past, empty, reversed
+Strict: no, yes
+Control: clean, nul, tab, crlf, del, vertical, repeated
+Integer: zero, one, neg, min, max, sqrt, sqrt_next
+Factor: nil, positive, negative, min, max, same
+Unit: ns, ms, s, m, h, d, w, us, empty

@@ -981,6 +981,57 @@ static FEMU_TEST_NOINLINE void test_ps_7_project_boundary(void) {
   ps7_call(&svc, method, femu_slice_from_cstr(path), NULL, 0U, femu_slice_from_cstr(body), &reply)
     PS7_DO("PUT", "/v1/projects/demo-a/topics/owned", "{}");
     CHECK(reply.status == 200U);
+    /* A nonempty list needs a names array. Refusing its allocation must report the transport's own error. */
+    FILE *cases = fopen("verification/pict/pubsub-list-oom.tsv", "r");
+    CHECK(cases != NULL);
+    char row[96];
+    CHECK(fgets(row, sizeof(row), cases) != NULL);
+    size_t rows = 0U;
+    while (fgets(row, sizeof(row), cases) != NULL) {
+      char mode[16], transport[8], allocation[16];
+      CHECK(sscanf(row, "%15s %7s %15s", mode, transport, allocation) == 3);
+      CHECK(strcmp(mode, "Strict") == 0 || strcmp(mode, "Emulator") == 0);
+      if ((strcmp(mode, "Strict") == 0) != (profile == 1)) continue;
+      bool denied = strcmp(allocation, "Denied") == 0;
+      CHECK(denied || strcmp(allocation, "Granted") == 0);
+      femu_ps_registry_debug_fail_at(denied ? 1U : 0U);
+      if (strcmp(transport, "REST") == 0) {
+        PS7_DO("GET", "/v1/projects/demo-a/topics", "");
+        CHECK(reply.status == (denied ? 500U : 200U));
+        CHECK(strstr(reply.body.ptr, denied ? "out of memory" : "projects/demo-a/topics/owned") != NULL);
+        if (denied) CHECK(strstr(reply.body.ptr, "INTERNAL") != NULL);
+      } else {
+        CHECK(strcmp(transport, "gRPC") == 0);
+        uint8_t msg[64];
+        size_t n = 0U;
+        ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-a");
+        char message[64];
+        uint32_t status = ps7_grpc_status(&svc, "/google.pubsub.v1.Publisher/ListTopics", msg, n, message, sizeof(message));
+        CHECK(status == (denied ? FEMU_PS_GRPC_RESOURCE_EXHAUSTED : FEMU_PS_GRPC_OK));
+        CHECK(strcmp(message, denied ? "out of memory" : "") == 0);
+      }
+      CHECK(femu_ps_registry_debug_allocs() >= 1U);
+      femu_ps_registry_debug_fail_at(0U);
+      CHECK(femu_ps_registry_topic_count(svc.reg) == 1U);
+      rows++;
+    }
+    CHECK(!ferror(cases) && rows == 4U);
+    fclose(cases);
+    if (profile == 0) {
+      /* Updating just enforceInTransit retains the two original regions in order, even after the request arena dies. */
+      PS7_DO("PUT", "/v1/projects/demo-a/topics/regions",
+             "{\"messageStoragePolicy\":{\"allowedPersistenceRegions\":[\"us-east1\",\"europe-west1\"]}}");
+      CHECK(reply.status == 200U);
+      PS7_DO("PATCH", "/v1/projects/demo-a/topics/regions",
+             "{\"topic\":{\"messageStoragePolicy\":{\"enforceInTransit\":true}},\"updateMask\":\"messageStoragePolicy.enforceInTransit\"}");
+      CHECK(reply.status == 200U);
+      femu_ps_topic_t got;
+      femu_ps_error_t err;
+      CHECK(femu_ps_registry_get_topic(svc.reg, ps2_s("projects/demo-a/topics/regions"), &got, &err));
+      CHECK(got.has_storage_policy && got.enforce_in_transit && got.region_count == 2U);
+      CHECK(ps2_slice_is(got.allowed_persistence_regions[0], "us-east1"));
+      CHECK(ps2_slice_is(got.allowed_persistence_regions[1], "europe-west1"));
+    }
     PS7_DO("PUT", "/v1/projects/demo-a/subscriptions/owned-sub", "{\"topic\":\"projects/demo-a/topics/owned\"}");
     CHECK(reply.status == 200U);
     PS7_DO("POST", "/v1/projects/demo-a/topics/owned:publish", "{\"messages\":[{\"data\":\"eA==\"}]}");
@@ -1151,6 +1202,62 @@ static FEMU_TEST_NOINLINE void test_ps_7_port(void) {
   ps7_http(&srv, fd, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull",
            "{\"maxMessages\":1,\"returnImmediately\":true}", buf, sizeof(buf), "}\n}\n");
   CHECK(strstr((const char *)buf, "\"data\": \"eQ==\"") != NULL);
+
+  /* A miss can mask a later creation only on this connection, during the negative TTL, and without a prior hit. */
+  femu_ps_registry_t *reg = femu_ps_port_service(&srv)->reg;
+  femu_ps_error_t err;
+  srv.services.profile.kind = FEMU_PROFILE_STRICT;
+  FILE *cases = fopen("verification/pict/pubsub-negative-cache.tsv", "r");
+  CHECK(cases != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), cases) != NULL);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), cases) != NULL) {
+    char enabled[8], prior[8], conn[16], age[16];
+    CHECK(sscanf(row, "%7s %7s %15s %15s", enabled, prior, conn, age) == 4);
+    bool cache = strcmp(enabled, "On") == 0;
+    bool seen = strcmp(prior, "Seen") == 0;
+    bool same = strcmp(conn, "Same") == 0;
+    bool other = strcmp(conn, "Other") == 0;
+    bool expired = strcmp(age, "Expired") == 0;
+    bool last = strcmp(age, "Last") == 0;
+    CHECK((cache || strcmp(enabled, "Off") == 0) && (seen || strcmp(prior, "Miss") == 0));
+    CHECK((same || other || strcmp(conn, "Reopened") == 0) && (expired || last || strcmp(age, "Fresh") == 0));
+    srv.services.profile.pubsub_rest_negative_cache = cache;
+    char name[96], path[112];
+    snprintf(name, sizeof(name), "projects/demo-app/subscriptions/cached-%zu", ++rows);
+    snprintf(path, sizeof(path), "/v1/%s", name);
+    if (seen) {
+      CHECK(ps3_create_sub(reg, name, "projects/demo-app/topics/orders", &err));
+      ps7_http(&srv, fd, "GET", path, "", buf, sizeof(buf), "}\n");
+      CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL);
+      CHECK(femu_ps_registry_delete_subscription(reg, ps2_s(name), &err));
+    }
+    ps7_http(&srv, fd, "GET", path, "", buf, sizeof(buf), "}\n");
+    CHECK(strstr((const char *)buf, "HTTP/1.1 404") != NULL && strstr((const char *)buf, "NOT_FOUND") != NULL);
+    CHECK(ps3_create_sub(reg, name, "projects/demo-app/topics/orders", &err));
+    if (last || expired) {
+      femu_i128_t delta = {0, expired ? 10350000000ULL : 10349999999ULL};
+      CHECK(femu_vclock_advance(&srv.clock, delta, (femu_i128_t){0, 0U}) == FEMU_CLOCK_OK);
+    }
+    if (!same && !other) {
+      close(fd);
+      for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+      fd = ps7_connect(&srv);
+    }
+    int reader = other ? ps7_connect(&srv) : fd;
+    ps7_http(&srv, reader, "GET", path, "", buf, sizeof(buf), "}\n");
+    bool masked = cache && !seen && same && !expired;
+    CHECK(strstr((const char *)buf, masked ? "HTTP/1.1 404" : "HTTP/1.1 200") != NULL);
+    CHECK(strstr((const char *)buf, masked ? "NOT_FOUND" : name) != NULL);
+    if (other) close(reader);
+  }
+  CHECK(!ferror(cases) && rows >= 8U);
+  fclose(cases);
+  CHECK(femu_ps_registry_subscription_count(reg) == 1U + rows && femu_ps_registry_topic_count(reg) == 1U);
+  femu_ps_port_invalidate_delivery(&srv);
+  femu_ps_port_reset_scope(&srv, NULL);
+  CHECK(femu_ps_registry_subscription_count(reg) == 0U && femu_ps_registry_topic_count(reg) == 0U);
   close(fd);
   femu_server_destroy(&srv);
 

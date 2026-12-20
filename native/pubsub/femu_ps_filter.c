@@ -9,8 +9,6 @@ bool femu_ps_filter_is_ident_start(uint8_t b)
 }
 
 bool femu_ps_filter_is_ident_byte(uint8_t b)
-  _ensures(return == ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 ||
-                      b == 126 || b == 37 || b == 43))
 {
   return (b >= 48U && b <= 57U) || (b >= 65U && b <= 90U) || (b >= 97U && b <= 122U) || b == 95U || b == 45U ||
          b == 126U || b == 37U || b == 43U;
@@ -23,12 +21,12 @@ bool femu_ps_filter_is_space(uint8_t b)
 }
 
 size_t femu_ps_filter_ident_end(_array const uint8_t *src, size_t len, size_t at)
-  _requires(src._length == len && at <= len)
-  _ensures(return >= at && return <= len)
 {
   size_t i = at;
   while (i < len)
     _invariant(i >= at && i <= len && src._length == len)
+    _invariant(_forall(size_t k, at <= k && k < i ==> FEMU_PS_IDENT_BYTE(src[k])))
+    _decreases(len - i)
   {
     if (!femu_ps_filter_is_ident_byte(src[i])) {
       return i;
@@ -57,12 +55,6 @@ void femu_ps_filter_init_always(femu_ps_filter_t *f) {
   f->root = 0U;
 }
 
-#ifndef C2PULSE
-
-#include <string.h>
-
-#include "femu_ps_core_rules.h"
-
 typedef enum {
   TOK_IDENT = 0,
   TOK_STR,
@@ -75,6 +67,35 @@ typedef enum {
   TOK_RPAREN,
   TOK_COMMA
 } tok_kind_t;
+
+/* The `Debug` names of the tokens `expect` asks for (`expected {want:?} in filter`). */
+static const char *tok_debug_name(tok_kind_t kind)
+  _ensures(kind == 7 ==> return == FEMU_PS_LITERAL(76y :: 80y :: 97y :: 114y :: 101y :: 110y :: 0y :: []))
+  _ensures(kind == 8 ==> return == FEMU_PS_LITERAL(82y :: 80y :: 97y :: 114y :: 101y :: 110y :: 0y :: []))
+  _ensures(kind == 2 ==> return == FEMU_PS_LITERAL(65y :: 116y :: 116y :: 114y :: 105y :: 98y :: 117y :: 116y :: 101y :: 115y :: 0y :: []))
+  _ensures(kind == 3 ==> return == FEMU_PS_LITERAL(68y :: 111y :: 116y :: 0y :: []))
+  _ensures(kind != 2 && kind != 3 && kind != 7 && kind != 8 ==> return == FEMU_PS_LITERAL(67y :: 111y :: 109y :: 109y :: 97y :: 0y :: []))
+{
+  switch (kind) {
+    case TOK_LPAREN: return "LParen";
+    case TOK_RPAREN: return "RParen";
+    case TOK_ATTRIBUTES: return "Attributes";
+    case TOK_DOT: return "Dot";
+    default: return "Comma";
+  }
+}
+
+
+femu_slice_t femu_ps_filter_source(const femu_ps_filter_t *f) {
+  femu_slice_t source = {f->source, f->source_len};
+  return source;
+}
+
+#ifndef C2PULSE
+
+#include <string.h>
+
+#include "femu_ps_core_rules.h"
 
 /* A token: its kind, its first byte in the source, and (identifiers and strings) its text in `out->strings`. */
 typedef struct {
@@ -94,22 +115,6 @@ typedef struct {
   size_t pos;
   unsigned depth;
 } parser_t;
-
-/* The `Debug` names of the tokens `expect` asks for (`expected {want:?} in filter`). */
-static const char *tok_debug_name(tok_kind_t kind) {
-  switch (kind) {
-    case TOK_LPAREN: return "LParen";
-    case TOK_RPAREN: return "RParen";
-    case TOK_ATTRIBUTES: return "Attributes";
-    case TOK_DOT: return "Dot";
-    default: return "Comma";
-  }
-}
-
-
-femu_slice_t femu_ps_filter_source(const femu_ps_filter_t *f) {
-  return femu_slice_from_bytes(f->source, f->source_len);
-}
 
 /* `char::is_whitespace` (Unicode White_Space), which `str::trim` strips. */
 

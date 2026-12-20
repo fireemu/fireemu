@@ -8,6 +8,7 @@
 #include "femu_arena.h"
 #include "femu_json.h"
 #include "femu_slice.h"
+#include "pal.h"
 
 /* The `storage` settings the strict profile reads (reference `config.rs` `storage_buckets`, `storage_public_buckets`,
  * `storage_default_bucket`, `storage_cors`, `storage_signed_url_keys`; `storage.rs` `StorageRulesRegistry` setters;
@@ -112,8 +113,15 @@ bool femu_storage_settings_load_keys(femu_storage_settings_t *s, char *err, size
 /* Lookups (`s` may be `NULL`: every default). */
 bool femu_storage_settings_lists(const femu_storage_settings_t *s, femu_storage_list_t list, femu_slice_t name);
 femu_storage_default_buckets_t femu_storage_settings_default_buckets(const femu_storage_settings_t *s);
+/* Strict mode uses the app domain only when explicitly configured for it. */
+static inline bool sc_app_suffix(bool strict, femu_storage_default_buckets_t buckets)
+  _ensures(return == (strict && buckets == 1))
+{
+  return strict && buckets == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP;
+}
+
 static inline const char *femu_storage_default_suffix(bool strict, const femu_storage_settings_t *settings) {
-  return strict && femu_storage_settings_default_buckets(settings) == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP
+  return sc_app_suffix(strict, femu_storage_settings_default_buckets(strict ? settings : NULL))
              ? "firebasestorage.app" : "appspot.com";
 }
 

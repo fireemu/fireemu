@@ -21,6 +21,7 @@
 #include "femu_hosting_glob.h"
 #include "femu_hosting_path.h"
 #include "femu_hosting_text.h"
+#include "femu_hosting_location.h"
 #include "femu_listener_policy.h"
 #include "femu_crypto.h"
 #include "femu_dec2flt.h"
@@ -732,35 +733,22 @@ static void message(request *r, int status, const char *type, const char *text) 
   respond(r, status, &f, text, r->head ? 0 : strlen(text), false);
 }
 
-/* Writes a redirect target or its query at `out`, where the bytes a location does not keep are percent-encoded. Returns
- * the end. */
-static char *put_location(char *out, const char *text, bool configured, bool query, bool strict_answer) {
-  const uint8_t *s = (const uint8_t *)text;
-  size_t len = strlen(text), at = 0U;
-  for (;;) {
-    size_t stop = hosting_kept_run(s, len, at, configured, query, strict_answer);
-    memcpy(out, s + at, stop - at);
-    out += stop - at;
-    if (stop == len) return out;
-    out += sprintf(out, "%%%02X", s[stop]);
-    at = stop + 1U;
-  }
-}
-
 static void redirect(request *r, int status, const char *target, bool configured) {
   bool oom = false;
   const char *query = configured && !strict(r) ? decode(r->arena, r->query, "query", &oom) : r->query;
   if (oom) return hosting_oom(r);
   if (!query) return message(r, 400, NULL, "Malformed URL");
-  size_t cap = 3 * (strlen(target) + strlen(query)) + 32;
+  size_t target_len = strlen(target), query_len = strlen(query);
+  size_t cap = hosting_location_capacity(target_len, query_len, SIZE_MAX);
+  if (cap == 0U) return hosting_oom(r);
   char *body = femu_arena_alloc(r->arena, cap);
   if (!body) return hosting_oom(r);
   strcpy(body, "Redirecting to ");
   char *location = body + strlen(body);
-  char *p = put_location(location, target, configured, false, strict(r));
+  char *p = location + put_location((uint8_t *)location, (const uint8_t *)target, target_len, configured, false, strict(r));
   uint8_t joiner = hosting_query_joiner(*query != 0, r->req->query_raw.ptr != NULL, strchr(target, '?') != NULL);
   if (joiner) *p++ = joiner == 2U ? '&' : '?';
-  *put_location(p, query, configured, true, strict(r)) = 0;
+  p[put_location((uint8_t *)p, (const uint8_t *)query, query_len, configured, true, strict(r))] = 0;
   fields f = {0};
   set(&f, "Content-Type", strict(r) ? "text/plain; charset=utf-8" : "text/html; charset=utf-8");
   set(&f, "Location", location);

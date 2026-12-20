@@ -4,6 +4,7 @@
 
 #include "femu_control_sessions.h"
 #include "femu_auth_project_scan.h"
+#include "femu_auth_extra_scan.h"
 #include "femu_auth_token_scan.h"
 
 _Static_assert(FEMU_PJ_EMPTY == FEMU_PJ_M_NONE && FEMU_PJ_OTHER == FEMU_PJ_M_OTHER, "one code for empty and other texts");
@@ -26,7 +27,8 @@ typedef struct {
 } pj_word_t;
 
 static femu_slice_t pj_path_project(const femu_rest_path_t *rp) {
-  for (size_t i = 0U; i + 1U < rp->segment_count && i <= 3U; i++) {
+  size_t limit = femu_auth_project_limit(rp->segment_count);
+  for (size_t i = 0U; i < limit; i++) {
     if (femu_auth_text_is(rp->segments[i].ptr, rp->segments[i].len, (const uint8_t *)"projects", 8U) &&
         rp->segments[i + 1U].len > 0U) {
       return rp->segments[i + 1U];
@@ -49,11 +51,8 @@ static femu_slice_t pj_selected(const femu_services_t *svc, const femu_http1_req
     if (owner == NULL) return none;
     project = femu_slice_from_cstr(owner);
   }
-  if (femu_auth_text_is(project.ptr, project.len, default_project_id.ptr, default_project_id.len) ||
-      !femu_sessions_has_project(reg, project)) {
-    return none;
-  }
-  return project;
+  bool same = femu_auth_text_is(project.ptr, project.len, default_project_id.ptr, default_project_id.len);
+  return femu_auth_project_named(same, !same && femu_sessions_has_project(reg, project)) ? project : none;
 }
 
 femu_slice_t auth_project_resolve_target(const femu_services_t *svc,
@@ -115,7 +114,7 @@ bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_
   /* Every write moves the version; an untouched store writes nothing back. */
   femu_session_registry_t *reg = (femu_session_registry_t *)(uintptr_t)svc->profile.auth_sessions;
   femu_cow_btree_t *owned = reg != NULL ? femu_sessions_auth_store(reg, scope->project) : NULL;
-  if (tree.commit_version != scope->installed_version && owned != NULL) {
+  if (femu_auth_project_publish(tree.commit_version, scope->installed_version, owned != NULL)) {
     femu_btree_adopt_fork(owned, &tree);
   } else {
     femu_btree_destroy(&tree);
@@ -183,7 +182,7 @@ bool auth_project_path_has_project(const femu_rest_path_t *rp) {
 
 const femu_cow_btree_t *auth_project_store_for_api_key(const femu_services_t *svc, femu_slice_t api_key) {
   const femu_session_registry_t *reg = (const femu_session_registry_t *)svc->profile.auth_sessions;
-  if (reg != NULL && api_key.len > 0U) {
+  if (femu_auth_scope_read(reg != NULL, api_key.len)) {
     const char *owner = femu_sessions_project_of_api_key(reg, api_key);
     if (owner != NULL) {
       femu_cow_btree_t *s = femu_sessions_auth_store((femu_session_registry_t *)reg, femu_slice_from_cstr(owner));

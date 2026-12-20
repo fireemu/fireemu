@@ -1231,15 +1231,17 @@ const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_sli
   }
   size_t lo = 0U;
   size_t hi = obj->u.object_val.count;
+  if (hi == 0U) return NULL;
+  const femu_json_member_t *members = obj->u.object_val.members;
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2U;
-    int c = femu_slice_cmp(obj->u.object_val.members[mid].key, key);
+    int c = femu_slice_cmp(members[mid].key, key);
     if (c < 0) {
       lo = mid + 1U;
     } else if (c > 0) {
       hi = mid;
     } else {
-      return obj->u.object_val.members[mid].value;
+      return members[mid].value;
     }
   }
   return NULL;

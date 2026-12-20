@@ -1,5 +1,8 @@
 /* Compact report in RTDB key order (integer keys numerically first, then UTF-16 code unit order).
  * Flattened chains are emitted iteratively, preserving the diagnostic binary tree, and bounded by `max_bytes`. */
+#include "femu_rtdb_rules_output_scan.h"
+#include "femu_rtdb_rules_state_scan.h"
+
 typedef struct {
   femu_rtdb_text_t *out;
   size_t max_bytes;
@@ -7,7 +10,7 @@ typedef struct {
 } cov_sink_t;
 
 static bool cov_append_bytes(cov_sink_t *s, const uint8_t *src, size_t len) {
-  if (s->max_bytes > 0U && (len > s->max_bytes || s->out->len > s->max_bytes - len)) {
+  if (!femu_rtdb_report_fits(s->out->len, len, s->max_bytes)) {
     s->too_large = true;
     return false;
   }
@@ -19,32 +22,17 @@ static bool cov_append(cov_sink_t *s, const char *str) {
 }
 
 static bool cov_quote(cov_sink_t *s, const uint8_t *text, size_t len) {
-  static const char hex[] = "0123456789abcdef";
   if (!cov_append_bytes(s, (const uint8_t *)"\"", 1U)) return false;
   size_t run = 0U;
-  for (size_t i = 0U; i < len; i++) {
-    uint8_t b = text[i];
-    if (b >= 0x20U && b != (uint8_t)'"' && b != (uint8_t)'\\') continue;
-    if (i > run && !cov_append_bytes(s, text + run, i - run)) return false;
-    char esc[6];
-    size_t elen = 2U;
-    esc[0] = '\\';
-    if (b == (uint8_t)'"') esc[1] = '"';
-    else if (b == (uint8_t)'\\') esc[1] = '\\';
-    else if (b == (uint8_t)'\b') esc[1] = 'b';
-    else if (b == (uint8_t)'\f') esc[1] = 'f';
-    else if (b == (uint8_t)'\n') esc[1] = 'n';
-    else if (b == (uint8_t)'\r') esc[1] = 'r';
-    else if (b == (uint8_t)'\t') esc[1] = 't';
-    else {
-      esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
-      esc[4] = hex[(b >> 4U) & 0x0fU]; esc[5] = hex[b & 0x0fU];
-      elen = 6U;
-    }
-    if (!cov_append_bytes(s, (const uint8_t *)esc, elen)) return false;
-    run = i + 1U;
+  while (run < len) {
+    size_t end = femu_rtdb_report_raw_end(text, len, run, false);
+    if (end > run && !cov_append_bytes(s, text + run, end - run)) return false;
+    if (end == len) break;
+    uint8_t esc[6] = {0};
+    size_t elen = femu_rtdb_report_escape(text[end], esc);
+    if (!cov_append_bytes(s, esc, elen)) return false;
+    run = end + 1U;
   }
-  if (len > run && !cov_append_bytes(s, text + run, len - run)) return false;
   return cov_append_bytes(s, (const uint8_t *)"\"", 1U);
 }
 
@@ -59,7 +47,7 @@ typedef struct {
 } cov_writer_t;
 
 static bool cov_fields(cov_writer_t *w, uint32_t start, uint32_t end, const histogram_t *h) {
-  if (start >= end || end > w->rule->text_len) return false;
+  if (!femu_rtdb_report_span(start, end, w->rule->text_len)) return false;
   const struct cov_position *a = &w->positions[start], *b = &w->positions[end - 1U];
   char buf[128];
   snprintf(buf, sizeof(buf), "\"location-end\":\"%u:%u\",\"location-start\":\"%u:%u\",\"text\":",
@@ -100,14 +88,13 @@ static bool cov_expression(cov_writer_t *w, uint32_t index) {
   if (node->child_count) {
     if (!cov_append(w->sink, "\"children\":[")) return false;
     bool chain = node->kind == FEMU_RTDB_RULES_EXPR_CHAIN;
-    if (chain) {
-      for (uint32_t i = 2; i < node->child_count; i++)
-        if (!cov_append(w->sink, "{\"children\":[")) return false;
-    }
+    uint32_t nested = femu_rtdb_report_nested(chain, node->child_count);
+    for (uint32_t i = 0; i < nested; i++)
+      if (!cov_append(w->sink, "{\"children\":[")) return false;
     for (uint32_t c = node->first_child; c != FEMU_RTDB_RULES_NONE; c = nodes[c].next_sibling) {
       if (c != node->first_child && !cov_append(w->sink, ",")) return false;
       if (!cov_expression(w, c)) return false;
-      if (chain && c != node->first_child && c != node->last_child) {
+      if (femu_rtdb_report_prefix(chain, c, node->first_child, node->last_child)) {
         if (!cov_append(w->sink, "],") ||
             !cov_fields(w, nodes[c].prefix_start, nodes[c].prefix_end, &cov_at(w, c)->prefix)) return false;
       }
@@ -120,14 +107,15 @@ static bool cov_expression(cov_writer_t *w, uint32_t index) {
 }
 
 static bool cov_rule(cov_sink_t *sink, const femu_rtdb_rules_rule_t *rule, bool require_observations) {
-  if (require_observations && rule->node_count > 0U && rule->observations == NULL) return false;
+  if (femu_rtdb_rules_observation_action(require_observations, rule->observations != NULL, rule->node_count) == FEMU_RTDB_OBSERVATIONS_ALLOCATE) return false;
   size_t n = rule->text_len;
-  if (sink->max_bytes > 0U && (n > sink->max_bytes || sink->out->len > sink->max_bytes - n)) {
+  if (!femu_rtdb_report_fits(sink->out->len, n, sink->max_bytes)) {
     sink->too_large = true;
     return false;
   }
-  if (n > (SIZE_MAX - 1U) / 4U) return false;
-  cov_writer_t w = {rule, sink, malloc(n * 4U + 1U), calloc(n + 1U, sizeof(struct cov_position))};
+  size_t cap = femu_rtdb_report_utf8_cap(n, SIZE_MAX);
+  if (cap == 0U) return false;
+  cov_writer_t w = {rule, sink, malloc(cap), calloc(n + 1U, sizeof(struct cov_position))};
   bool ok = w.text && w.positions;
   if (ok) {
     struct cov_position pos = {rule->anchor.line - 1U, rule->anchor.column - 1U, 0};
@@ -164,7 +152,8 @@ static int cov_level_item_cmp(const void *a, const void *b) {
 static bool cov_level(cov_sink_t *sink, const femu_rtdb_rules_level_t *level, bool require_observations) {
   static const char *const names[] = {".read", ".validate", ".write"};
   const femu_rtdb_rules_rule_t *rules[] = {level->read, level->validate, level->write};
-  size_t total = level->child_count + 3U;
+  size_t total = femu_rtdb_rules_plus_three(level->child_count, SIZE_MAX / sizeof(cov_level_item_t));
+  if (total == 0U) return false;
   cov_level_item_t stack_items[16];
   cov_level_item_t *items = total <= 16U ? stack_items : (cov_level_item_t *)malloc(total * sizeof(*items));
   if (items == NULL) return false;

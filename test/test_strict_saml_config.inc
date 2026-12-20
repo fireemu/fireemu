@@ -175,6 +175,38 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_certificate_limits(void) 
 }
 
 static FEMU_TEST_NOINLINE void test_strict_saml_config_named_reset(void) {
+  /* Transferring a provider family includes its sequence but excludes its upper bound and adjacent account keys. */
+  static const char *const keys[] = {
+      "oidc/oidc.one", "oidcseq", "didp/google.com", "didpseq", "saml/saml.one", "samlseq",
+      "tn/red/oidc/oidc.one", "tn/red/oidcseq", "tn/red/didp/google.com", "tn/red/didpseq", "tn/red/saml/saml.one", "tn/red/samlseq",
+      "oidc0", "didp0", "saml0", "tn/red/oidc0", "tn/red/didp0", "tn/red/saml0", "tn/red/uid/alice", "tn/blue/oidc/oidc.one"};
+  femu_cow_btree_t source, staged;
+  femu_btree_init(&source);
+  const size_t count = sizeof(keys) / sizeof(keys[0]);
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t key = femu_slice_from_cstr(keys[i]);
+    CHECK(femu_btree_upsert(&source, key, key, NULL) == FEMU_STORE_OK);
+  }
+  femu_btree_fork_view(&source, &staged);
+  femu_slice_t prefix = femu_slice_from_cstr("tn/red/");
+  CHECK(auth_oidc_and_didp_config_drop(&staged));
+  CHECK(auth_saml_config_drop(&staged));
+  CHECK(auth_provider_transfer_prefixed(&source, &staged, prefix, true));
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t key = femu_slice_from_cstr(keys[i]), value;
+    CHECK(femu_btree_get(&source, key, &value) && femu_slice_eq(key, value));
+    CHECK(femu_btree_get(&staged, key, &value) == (i >= 12U));
+  }
+  CHECK(auth_oidc_and_didp_config_copy(&source, &staged));
+  CHECK(auth_saml_config_copy(&source, &staged));
+  CHECK(auth_provider_transfer_prefixed(&source, &staged, prefix, false));
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t key = femu_slice_from_cstr(keys[i]), value;
+    CHECK(femu_btree_get(&staged, key, &value) && femu_slice_eq(key, value));
+  }
+  femu_btree_destroy(&staged);
+  femu_btree_destroy(&source);
+
   a7_env_t a;
   a7_open(&a, true, false, false);
   const char *named = "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/inboundSamlConfigs";

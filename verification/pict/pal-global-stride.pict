@@ -1,0 +1,5 @@
+Stride: Fixed, Portable, ShortGuard, WrongWidth
+Offset: Typical, LastByte, Limit, Scaled
+Branch: Wide, Narrow
+Extra: None, Assume, Shadow
+IF [Stride] = "Fixed" THEN [Branch] = "Wide";

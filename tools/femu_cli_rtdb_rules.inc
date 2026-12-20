@@ -18,7 +18,7 @@ static int rtdb_rules_line(const char *hex) {
   }
   size_t hex_len = strlen(hex);
   size_t capacity = rtdb_hex_capacity(hex_len);
-  uint8_t *text = (uint8_t *)malloc(capacity);
+  uint8_t *text = (uint8_t *)calloc(capacity, 1U);
   size_t len = 0U;
   if (text == NULL || !decode_hex(hex, hex_len, text, capacity, &len)) {
     free(text);

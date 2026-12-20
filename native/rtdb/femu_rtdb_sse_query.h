@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "femu_rtdb_query.h"
+#include "femu_rtdb_payload_plan.h"
 #include "femu_wire.h"
 
 typedef struct {
@@ -13,8 +14,10 @@ typedef struct {
   uint8_t bytes[];
 } femu_rtdb_sse_query_t;
 
-static inline size_t femu_rtdb_sse_bound_text_len(const femu_rtdb_bound_t *bound) {
-  return bound->value->kind == FEMU_RTDB_JSON_STRING ? bound->value->text_len : 0U;
+static inline size_t femu_rtdb_sse_bound_text_len(uint32_t kind, size_t length)
+  _ensures(return == (kind == FEMU_RTDB_JSON_STRING ? length : 0))
+{
+  return kind == FEMU_RTDB_JSON_STRING ? length : 0U;
 }
 
 static inline size_t femu_rtdb_sse_bound_key_len(const femu_rtdb_bound_t *bound)
@@ -29,10 +32,9 @@ static inline femu_rtdb_sse_query_t *femu_rtdb_query_copy_bounded(const femu_rtd
   size_t size = sizeof(femu_rtdb_sse_query_t);
   for (size_t i = 0U; i < 2U; i++) {
     if (!bounds[i]->present) continue;
-    size_t text_len = femu_rtdb_sse_bound_text_len(bounds[i]);
+    size_t text_len = femu_rtdb_sse_bound_text_len(bounds[i]->value->kind, bounds[i]->value->text_len);
     size_t key_len = femu_rtdb_sse_bound_key_len(bounds[i]);
-    if (text_len > limit || key_len > limit ||
-        text_len > SIZE_MAX - size || key_len > SIZE_MAX - size - text_len) return NULL;
+    if (!sse_bound_fits(size, limit, text_len, key_len, SIZE_MAX)) return NULL;
     size += text_len + key_len;
   }
   femu_rtdb_sse_query_t *owned = (femu_rtdb_sse_query_t *)malloc(size);
@@ -50,7 +52,7 @@ static inline femu_rtdb_sse_query_t *femu_rtdb_query_copy_bounded(const femu_rtd
     femu_rtdb_json_t *value = &owned->values[i];
     *value = (femu_rtdb_json_t){.kind = v->kind, .number = v->number, .boolean = v->boolean};
     destination->value = value;
-    size_t text_len = femu_rtdb_sse_bound_text_len(source);
+    size_t text_len = femu_rtdb_sse_bound_text_len(v->kind, v->text_len);
     size_t key_len = femu_rtdb_sse_bound_key_len(source);
     if (text_len != 0U) memcpy(next, v->text, text_len);
     value->text = next;

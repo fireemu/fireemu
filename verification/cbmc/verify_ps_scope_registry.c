@@ -26,11 +26,7 @@ void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed) {
 void femu_ps_broker_reset(femu_ps_broker_t *broker) { assert(broker->project_numbers == NULL); }
 void femu_ps_broker_free(femu_ps_broker_t *broker) { assert(broker->project_numbers == NULL); }
 
-bool femu_ps_fail(femu_ps_error_t *err, femu_ps_code_t code, const char *message) {
-  (void)message;
-  err->code = code;
-  return false;
-}
+#include "../../native/pubsub/femu_ps_error.c"
 
 static bool select_own_topic(void *ctx, femu_slice_t project) {
   assert(project.len == 1U && project.ptr[0] == 'p');
@@ -50,6 +46,13 @@ void proof_ps_scope_registry_capture(void) {
   assert(source.topics.count == 1U && items[0] == &topic && topic.view.incarnation == incarnation);
   if (capture == NULL) {
     assert(error.code == FEMU_PS_RESOURCE_EXHAUSTED && error.out_of_memory);
+    if (error.message != NULL) {
+      assert(error.message_len == sizeof("out of memory") - 1U);
+      assert(memcmp(error.message, "out of memory", sizeof("out of memory")) == 0);
+    } else {
+      assert(error.message_len == 0U);
+    }
+    femu_ps_error_reset(&error);
     return;
   }
   assert(error.code == FEMU_PS_OK && !error.out_of_memory);
@@ -100,6 +103,13 @@ void proof_ps_scope_registry_merge(void) {
     assert(next.items[2] == &retired);
   } else {
     assert(error.code == FEMU_PS_RESOURCE_EXHAUSTED && error.out_of_memory);
+    if (error.message != NULL) {
+      assert(error.message_len == sizeof("out of memory") - 1U);
+      assert(memcmp(error.message, "out of memory", sizeof("out of memory")) == 0);
+    } else {
+      assert(error.message_len == 0U);
+    }
+    femu_ps_error_reset(&error);
     assert(next.items == NULL && next.count == 0U && removed == 0U);
   }
   free(next.items);

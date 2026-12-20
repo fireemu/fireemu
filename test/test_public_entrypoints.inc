@@ -1,5 +1,9 @@
 #include "femu_auth_internal.h"
 #include "femu_config.h"
+#include "femu_fn_await_scope.h"
+#include "femu_functions_task_lookup.h"
+#include "femu_grpc_diag.h"
+#include "femu_storage_targets.h"
 
 static FEMU_TEST_NOINLINE void test_public_vclock(void) {
   const femu_i128_t zero = femu_i128_zero();
@@ -70,7 +74,7 @@ static FEMU_TEST_NOINLINE void test_public_server_clock(void) {
   femu_i128_t second = femu_i128_from_sec_nanos(1, 0U);
   CHECK(femu_timer_queue_schedule(&server->timers, second, 1U, 0U) == FEMU_CLOCK_OK);
   CHECK(femu_timer_queue_schedule(&server->timers, femu_i128_from_sec_nanos(2, 0U), 2U, 0U) == FEMU_CLOCK_OK);
-  char text[FEMU_RFC3339_MAX_BYTES];
+  char text[FEMU_RFC3339_MAX_BYTES] = {0};
   CHECK(femu_server_advance_clock(server, femu_i128_from_i64(-1), text) == FEMU_CLOCK_ERR_NEGATIVE_DURATION);
   CHECK(femu_server_advance_clock(server, (femu_i128_t){INT64_MAX, UINT64_MAX}, text) == FEMU_CLOCK_ERR_FORMAT_RANGE);
   CHECK(server->clock.revision == 0U && femu_i128_eq(server->clock.now, femu_i128_zero()));
@@ -101,20 +105,30 @@ static FEMU_TEST_NOINLINE void test_public_functions_manifest(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_public_event_states(void) {
-  CHECK(strcmp(femu_fn_event_state_name(FEMU_FN_EV_PENDING), "pending") == 0);
-  CHECK(strcmp(femu_fn_event_state_name(FEMU_FN_EV_LEASED), "leased") == 0);
-  CHECK(strcmp(femu_fn_event_state_name(FEMU_FN_EV_RUNNING), "running") == 0);
-  CHECK(strcmp(femu_fn_event_state_name(FEMU_FN_EV_RETRY_WAITING), "retry_waiting") == 0);
-  CHECK(strcmp(femu_fn_event_state_name(FEMU_FN_EV_SUCCEEDED), "succeeded") == 0);
-  CHECK(strcmp(femu_fn_event_state_name(FEMU_FN_EV_DEAD_LETTERED), "dead_lettered") == 0);
-  CHECK(strcmp(femu_fn_event_state_name(FEMU_FN_EV_CANCELLED), "cancelled") == 0);
-  CHECK(strcmp(femu_fn_event_state_name(FEMU_FN_EV_DISCARDED_STALE_EPOCH), "discarded_stale_epoch") == 0);
-  CHECK(strcmp(femu_fn_event_state_name((femu_fn_event_state_t)99), "unknown") == 0);
+  static const struct {
+    femu_fn_event_state_t state;
+    const char *name;
+  } cases[] = {
+      {FEMU_FN_EV_PENDING, "pending"},
+      {FEMU_FN_EV_LEASED, "leased"},
+      {FEMU_FN_EV_RUNNING, "running"},
+      {FEMU_FN_EV_RETRY_WAITING, "retry_waiting"},
+      {FEMU_FN_EV_SUCCEEDED, "succeeded"},
+      {FEMU_FN_EV_DEAD_LETTERED, "dead_lettered"},
+      {FEMU_FN_EV_CANCELLED, "cancelled"},
+      {FEMU_FN_EV_DISCARDED_STALE_EPOCH, "discarded_stale_epoch"},
+      {(femu_fn_event_state_t)99, "unknown"},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    const char *name = femu_fn_event_state_name(cases[i].state);
+    CHECK(name != NULL && strcmp(name, cases[i].name) == 0);
+  }
 }
 
 static FEMU_TEST_NOINLINE void test_public_config_show(void) {
   char path[] = "build/inspect-config-XXXXXX";
-  const char input[] = "{\"schemaVersion\":1,\"daemon\":{\"httpPort\":8100},\"functions\":{\"source\":\"./worker\"}}";
+  const char input[] = "{\"schemaVersion\":1,\"daemon\":{\"httpPort\":8100},\"functions\":{\"source\":\"./worker\"},"
+                       "\"network\":{\"allowedHosts\":[\".Example.INVALID\"]}}";
   int fd = mkstemp(path);
   CHECK(fd >= 0);
   CHECK(write(fd, input, sizeof(input) - 1U) == (ssize_t)(sizeof(input) - 1U));
@@ -128,13 +142,31 @@ static FEMU_TEST_NOINLINE void test_public_config_show(void) {
   CHECK(femu_config_load_for_show(path, &config, &arena, &document, error, sizeof(error)));
   CHECK(config.has_http_port && config.http_port == 8100U);
   CHECK(config.functions_source[0] == '\0');
+  CHECK(config.host_policy.count == 1U && config.host_policy.entries[0].kind == FEMU_HOST_SUFFIX);
+  CHECK(femu_host_policy_admits_name(&config.host_policy, "example.invalid", strlen("example.invalid")));
+  CHECK(femu_host_policy_admits_name(&config.host_policy, "app.example.invalid", strlen("app.example.invalid")));
+  CHECK(!femu_host_policy_admits_name(&config.host_policy, "notexample.invalid", strlen("notexample.invalid")));
   femu_config_destroy(&config);
 
   /* A failed inspection must leave the previous document in the caller's arena intact. */
   CHECK(truncate(path, 0) == 0);
   CHECK(!femu_config_load_for_show(path, &config, &arena, &document, error, sizeof(error)));
   CHECK(strcmp(error, "config does not parse") == 0);
+  const char indexes[] = "{\"schemaVersion\":1,\"indexes\":[]}";
+  fd = open(path, O_WRONLY);
+  CHECK(fd >= 0 && write(fd, indexes, sizeof(indexes) - 1U) == (ssize_t)(sizeof(indexes) - 1U));
+  CHECK(close(fd) == 0);
+  const femu_json_val_t *entries = NULL;
+  memcpy(config.firestore_text_index_file, path, sizeof(path));
+  config.profile.firestore_enterprise = false;
+  const char *why = femu_config_load_text_indexes(&config, &arena, &entries, error, sizeof(error));
+  CHECK(why != NULL && strcmp(why, "text indexes need firestore.edition = enterprise") == 0);
+  config.profile.firestore_enterprise = true;
+  CHECK(femu_config_load_text_indexes(&config, &arena, &entries, error, sizeof(error)) == NULL);
+  CHECK(entries != NULL && entries->kind == FEMU_JSON_ARRAY && entries->u.array_val.count == 0U);
   CHECK(unlink(path) == 0);
+  CHECK(femu_config_load_text_indexes(&config, &arena, &entries, error, sizeof(error)) == error);
+  CHECK(strstr(error, "(os error ") != NULL);
   CHECK(!femu_config_load_for_show(path, &config, &arena, &document, error, sizeof(error)));
   CHECK(strncmp(error, "cannot read: ", sizeof("cannot read: ") - 1U) == 0);
   const femu_json_val_t *functions = femu_json_object_get(&document, femu_slice_from_cstr("functions"));
@@ -157,6 +189,15 @@ static FEMU_TEST_NOINLINE void test_public_regex_storage(void) {
   bool matched = false;
   CHECK(femu_re2_is_full_match(&prog, femu_slice_from_cstr("cab"), &matched) == FEMU_RE2_OK && matched);
   CHECK(femu_re2_is_full_match(&prog, femu_slice_from_cstr("cad"), &matched) == FEMU_RE2_OK && !matched);
+  uint32_t dense[32] = {0}, sparse[32], current[32], next[32], pc[96], slot[96];
+  uint8_t kind[96], blocked[32] = {0};
+  int32_t values[96], captures[32 * FEMU_RE2_MAX_CAPTURE_SLOTS], next_captures[32 * FEMU_RE2_MAX_CAPTURE_SLOTS];
+  femu_re2_scratch_t scratch = {
+      states, dense, sparse, current, next, pc, kind, slot, values, blocked, captures, next_captures};
+  CHECK(femu_re2_is_full_match_with_scratch(&prog, femu_slice_from_cstr("cab"), &scratch, &matched) == FEMU_RE2_OK && matched);
+  CHECK(femu_re2_is_full_match_with_scratch(&prog, femu_slice_from_cstr("cad"), &scratch, &matched) == FEMU_RE2_OK && !matched);
+  scratch.cap_states = states - 1U;
+  CHECK(femu_re2_is_full_match_with_scratch(&prog, femu_slice_from_cstr("cab"), &scratch, &matched) == FEMU_RE2_ERR_SYNTAX);
   femu_re2_destroy(&prog);
   CHECK(femu_re2_compile_into(pattern, instructions, states, classes, 1U, &prog) == FEMU_RE2_OK);
   femu_re2_destroy(&prog);
@@ -164,6 +205,12 @@ static FEMU_TEST_NOINLINE void test_public_regex_storage(void) {
   CHECK(femu_re2_compile_into(pattern, instructions, states, classes, 0U, &prog) == FEMU_RE2_ERR_STATE_LIMIT);
   femu_slice_t surrogate = femu_slice_from_cstr("\xed\xa0\x80");
   CHECK(femu_re2_compile_into(surrogate, instructions, 32U, classes, 1U, &prog) == FEMU_RE2_ERR_INVALID_UTF8);
+  femu_re2_diagnostic_t detail;
+  CHECK(femu_re2_compile_diagnostic(femu_slice_from_cstr("\\q"), false, &prog, &detail) == FEMU_RE2_ERR_SYNTAX);
+  CHECK(strcmp(detail.category, "syntax") == 0 && strcmp(detail.prefix, "unknown escape \\") == 0);
+  CHECK(detail.length == 1U && detail.argument[0] == 'q' && detail.suffix[0] == '\0');
+  CHECK(femu_re2_compile_diagnostic(surrogate, false, &prog, &detail) == FEMU_RE2_ERR_INVALID_UTF8);
+  CHECK(strcmp(detail.category, "encoding") == 0 && detail.length == 0U);
 }
 
 static FEMU_TEST_NOINLINE void test_public_auth_lookup(void) {
@@ -235,4 +282,188 @@ static FEMU_TEST_NOINLINE void test_public_listeners(void) {
   femu_services_destroy(&services);
   femu_btree_destroy(&store);
   femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_public_grpc_frames(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1024U));
+  femu_slice_t wire;
+  CHECK(!femu_grpc_encode_response_headers(&arena, 0U, &wire));
+  CHECK(!femu_grpc_encode_response_headers(&arena, 2U, &wire));
+  CHECK(femu_grpc_encode_response_headers(&arena, 3U, &wire));
+  femu_h2_frame_hdr_t header;
+  CHECK(femu_h2_parse_frame_header(wire, &header) == FEMU_WIRE_OK);
+  CHECK(header.stream_id == 3U && header.type == FEMU_H2_FRAME_HEADERS && header.flags == FEMU_H2_FLAG_END_HEADERS);
+  /* HPACK static :status 200 and a literal value for the indexed content-type name. */
+  static const char expected[] = "\x88\x0f\x10\x10" "application/grpc";
+  CHECK(header.length == sizeof(expected) - 1U && wire.len == 9U + header.length);
+  CHECK(memcmp(wire.ptr + 9U, expected, sizeof(expected) - 1U) == 0);
+  femu_arena_destroy(&arena);
+
+  const uint8_t partial[] = {0, 0, 0, 0, 2, 'x'};
+  femu_slice_t body = femu_slice_from_bytes(partial, sizeof(partial));
+  femu_grpc_status_t raw, normalized;
+  femu_grpc_diag_t diag = femu_grpc_diagnose(body, NULL, false);
+  CHECK(diag.cause == FEMU_GRPC_DIAG_PENDING && !femu_grpc_render(diag, &raw, &normalized));
+  diag = femu_grpc_diagnose(body, NULL, true);
+  CHECK(diag.cause == FEMU_GRPC_DIAG_EOF && diag.declared == 2U && diag.received == 1U);
+  CHECK(femu_grpc_render(diag, &raw, &normalized));
+  CHECK(raw.code == FEMU_GRPC_INTERNAL && normalized.code == raw.code);
+  CHECK(strcmp(raw.message, "Unexpected EOF decoding stream.") == 0 && strcmp(normalized.message, raw.message) == 0);
+  const uint8_t oversized[] = {0, 0x7f, 0xff, 0xff, 0xff};
+  diag = femu_grpc_diagnose(femu_slice_from_bytes(oversized, sizeof(oversized)), NULL, false);
+  CHECK(diag.cause == FEMU_GRPC_DIAG_LIMIT && diag.declared == INT32_MAX);
+  CHECK(femu_grpc_render(diag, &raw, &normalized));
+  CHECK(raw.code == FEMU_GRPC_OUT_OF_RANGE && normalized.code == FEMU_GRPC_INVALID_ARGUMENT);
+  CHECK(strstr(normalized.message, "Request payload size exceeds the limit") != NULL);
+}
+
+static FEMU_TEST_NOINLINE void test_public_storage_bindings(void) {
+  static const char source[] =
+      "rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match /{path=**} { allow read: if true; } } }";
+  femu_cel_ruleset_t *rules[2];
+  CHECK(femu_cel_compile(femu_slice_from_cstr(source), &rules[0], NULL, NULL) == FEMU_CEL_OK);
+  CHECK(femu_cel_compile(femu_slice_from_cstr(source), &rules[1], NULL, NULL) == FEMU_CEL_OK);
+  CHECK(rules[0] != NULL && rules[1] != NULL && rules[0] != rules[1]);
+  const femu_storage_binding_t bindings[] = {
+      {.name = "alpha", .len = 5U, .target = 1U},
+      {.name = "zulu", .len = 4U, .target = 0U},
+  };
+  femu_slice_t first = femu_slice_from_cstr("alpha");
+  CHECK(femu_slice_eq(femu_storage_binding_name(&bindings[0]), first));
+  CHECK(femu_storage_lookup_rules(bindings, 0U, rules, first) == NULL);
+  CHECK(femu_storage_lookup_rules(bindings, 2U, rules, first) == rules[1]);
+  CHECK(femu_storage_lookup_rules(bindings, 2U, rules, femu_slice_from_cstr("zulu")) == rules[0]);
+  CHECK(femu_storage_lookup_rules(bindings, 2U, rules, femu_slice_from_cstr("alph")) == NULL);
+  CHECK(femu_storage_lookup_rules(bindings, 2U, rules, femu_slice_from_cstr("alpha2")) == NULL);
+  femu_cel_destroy(rules[0]);
+  femu_cel_destroy(rules[1]);
+}
+
+static FEMU_TEST_NOINLINE void test_public_await_projects(void) {
+  femu_await_project_t rows[2];
+  size_t count = 0U;
+  uint8_t name[FEMU_SESSION_ID_MAX + 1U];
+  memset(name, 'a', sizeof(name));
+  CHECK(!femu_fn_await_append(rows, 2U, &count, femu_slice_from_bytes(name, sizeof(name))));
+  CHECK(count == 0U);
+  CHECK(femu_fn_await_append(rows, 2U, &count, femu_slice_from_bytes(name, FEMU_SESSION_ID_MAX)));
+  name[0] = 'b';
+  CHECK(rows[0].len == FEMU_SESSION_ID_MAX && rows[0].bytes[0] == 'a');
+  femu_slice_t own = femu_slice_from_cstr("owned");
+  femu_slice_t other = femu_slice_from_cstr("other");
+  CHECK(femu_fn_await_append(rows, 2U, &count, own));
+  CHECK(!femu_fn_await_append(rows, 2U, &count, other) && count == 2U);
+  CHECK(femu_fn_await_has_project(rows, count, true, own));
+  CHECK(!femu_fn_await_has_project(rows, count, true, other));
+  CHECK(!femu_fn_await_has_project(rows, count, false, own));
+  CHECK(femu_fn_await_has_project(rows, count, false, other));
+}
+
+static FEMU_TEST_NOINLINE void test_public_firestore_values(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_slice_t result;
+  const femu_value_t integer = {.kind = FEMU_VAL_INT64, .u.int64_val = 9007199254740993LL};
+  const femu_value_t boolean = {.kind = FEMU_VAL_BOOL, .u.bool_val = true};
+  CHECK(femu_fs_value_to_json(&integer, &arena, &result));
+  CHECK(femu_slice_eq(result, femu_slice_from_cstr("{\"integerValue\":\"9007199254740993\"}")));
+  CHECK(femu_fs_value_to_json(&boolean, &arena, &result));
+  CHECK(femu_slice_eq(result, femu_slice_from_cstr("{\"booleanValue\":true}")));
+
+  /* An array containing both values, followed by a separate message with competing oneof alternatives. */
+  const uint8_t array[] = {0x4a, 15, 0x0a, 9, 0x10, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0a, 2, 8, 1};
+  femu_slice_t wire = femu_slice_from_bytes(array, sizeof(array));
+  CHECK(femu_fs_roundtrip_pb_value(wire, &arena, &result));
+  CHECK(femu_slice_eq(result, wire));
+  const uint8_t oneof[] = {0x10, 42, 8, 1};
+  CHECK(femu_fs_roundtrip_pb_value(femu_slice_from_bytes(oneof, sizeof(oneof)), &arena, &result));
+  CHECK(femu_slice_eq(result, femu_slice_from_bytes(oneof + 2U, 2U)));
+
+  /* PipelineValue contains one stage. A corrupt UTF-8 stage name must fail before re-encoding. */
+  uint8_t pipeline[] = {0xaa, 1, 5, 0x0a, 3, 0x0a, 1, 'f'};
+  wire = femu_slice_from_bytes(pipeline, sizeof(pipeline));
+  CHECK(femu_fs_roundtrip_pb_value(wire, &arena, &result));
+  CHECK(femu_slice_eq(result, wire));
+  pipeline[sizeof(pipeline) - 1U] = 0xff;
+  CHECK(!femu_fs_roundtrip_pb_value(wire, &arena, &result));
+  uint8_t function[] = {0xa2, 1, 3, 0x0a, 1, 'f'};
+  wire = femu_slice_from_bytes(function, sizeof(function));
+  CHECK(femu_fs_roundtrip_pb_value(wire, &arena, &result));
+  CHECK(femu_slice_eq(result, wire));
+  function[sizeof(function) - 1U] = 0xff;
+  CHECK(!femu_fs_roundtrip_pb_value(wire, &arena, &result));
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_public_remote_event_ids(void) {
+  /* Historical collision pairs from the reference adapter. */
+  const uint32_t pairs[][2] = {{2740, 56384}, {8184, 44818}, {65536, 65537}};
+  char left[32], right[32];
+  for (size_t i = 0U; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+    femu_fn_remote_event_id("demo-config", pairs[i][0], left);
+    femu_fn_remote_event_id("demo-config", pairs[i][1], right);
+    CHECK(strcmp(left, right) != 0);
+  }
+  const uint32_t edge[] = {INT32_MAX, 0x80000000U, UINT32_MAX};
+  for (size_t i = 0U; i < sizeof(edge) / sizeof(edge[0]); i++) {
+    femu_fn_remote_event_id("demo-config", edge[i], left);
+    char *end;
+    long long id = strtoll(left, &end, 10);
+    CHECK(*end == '\0' && id != 0 && id >= INT32_MIN && id <= INT32_MAX);
+  }
+  char project[100];
+  memset(project, 'x', sizeof(project));
+  project[sizeof(project) - 1U] = '\0';
+  femu_fn_remote_event_id(project, 7U, left);
+  /* The 95 bytes available to the seed include 14 bytes of prefix. */
+  project[81] = 'a';
+  femu_fn_remote_event_id(project, 7U, right);
+  CHECK(strcmp(left, right) == 0);
+  project[80] = 'b';
+  femu_fn_remote_event_id(project, 7U, right);
+  CHECK(strcmp(left, right) != 0);
+  femu_fn_remote_event_id("demo-config", 4294967296ULL, left);
+  CHECK(strcmp(left, "v4294967296") == 0);
+  femu_fn_remote_event_id("demo-config", UINT64_MAX, left);
+  CHECK(strcmp(left, "v18446744073709551615") == 0);
+}
+
+static FEMU_TEST_NOINLINE void test_public_task_release(void) {
+  femu_fn_outbox_t outbox;
+  femu_fn_outbox_init(&outbox);
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 1U, (femu_slice_t){0}) == 0U);
+  CHECK(femu_fn_task_key_name((femu_mut_slice_t){0}).ptr == NULL);
+  femu_fn_def_t def = {.schedule_tz = "Pacific/Auckland"};
+  CHECK(femu_fn_inventory_schedule_zone(&def) == NULL);
+  def.has_schedule_tz = true;
+  CHECK(femu_fn_inventory_schedule_zone(&def) == def.schedule_tz);
+  def.schedule_tz[0] = '\0';
+  CHECK(femu_fn_inventory_schedule_zone(&def) == def.schedule_tz);
+  const char *ids[] = {"first", "second", "third"};
+  for (uint32_t i = 0U; i < 3U; i++) {
+    uint64_t seq = 0U;
+    CHECK(femu_fn_outbox_enqueue(&outbox, &def, "tasks", ids[i], "{}", 2U, NULL, 0U, 100U, &seq));
+    CHECK(seq != 0U && outbox.active_count == i + 1U);
+    femu_fn_event_record_t *record = &outbox.active[i];
+    record->task_dispatch = true;
+    record->task_queue_index = i == 2U ? 2U : 1U;
+    const char *queue = i == 2U ? "peer" : "jobs";
+    const char *prefix = i == 2U ? "queues/peer/tasks/" : "queues/jobs/tasks/";
+    record->task_emulator_key = femu_fn_task_new_key(queue, prefix, femu_slice_from_cstr(ids[i]));
+    CHECK(record->task_emulator_key.ptr != NULL);
+  }
+  CHECK(femu_slice_eq(femu_fn_task_key_name(outbox.active[0].task_emulator_key), femu_slice_from_cstr("queues/jobs/tasks/first")));
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 1U, femu_slice_from_cstr("")) == 0U);
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 2U, femu_slice_from_cstr("first")) == 0U);
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 1U, femu_slice_from_bytes((const uint8_t *)"first", sizeof("first"))) == 0U);
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 1U, femu_slice_from_cstr("first")) == 1U);
+  CHECK(outbox.active[0].task_run_now && !outbox.active[1].task_run_now && !outbox.active[2].task_run_now);
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 1U, femu_slice_from_cstr("first")) == 0U);
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 1U, femu_slice_from_cstr("queues/jobs/tasks/second")) == 1U);
+  CHECK(outbox.active[1].task_run_now && !outbox.active[2].task_run_now);
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 2U, (femu_slice_t){0}) == 1U);
+  CHECK(outbox.active[2].task_run_now && outbox.active_count == 3U);
+  CHECK(femu_fn_outbox_run_tasks_now(&outbox, 2U, (femu_slice_t){0}) == 0U);
+  femu_fn_outbox_destroy(&outbox);
 }

@@ -1,0 +1,7 @@
+# Minimal varints, reversal at the end of a frame, and last-key-wins map decoding.
+Integer: Zero, Small, LastSingle, FirstPair, LastPair, FirstTriple, HighBit, Maximum
+Frame: Empty, Single, Even, Odd, Full
+Start: Zero, Middle, End
+Tag: Name, Entry, Unknown
+Type: Length, Varint, Fixed
+Presence: Missing, Fresh, Duplicate

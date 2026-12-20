@@ -18,6 +18,8 @@ from pathlib import Path
 out = Path(sys.argv[sys.argv.index("-o") + 1])
 diagnostics = os.environ["DIAGNOSTICS"]
 body = os.environ["BODY"]
+if os.environ.get("FIXTURE_IMPORT"):
+    (out / ("Func_" + os.environ["FIXTURE_IMPORT"] + ".fsti")).write_text("")
 warning = {"severity": 2, "message": "unused declaration"}
 error = {"severity": 1, "message": "its contract is weakened"}
 reports = {
@@ -42,6 +44,11 @@ if body != "Missing":
 FSTAR = """#!/bin/sh
 if [ "$1" = --version ]; then echo fixture; exit 0; fi
 if [ "$1" = --locate_lib ]; then echo "$PWD/fstar-library"; exit 0; fi
+case "$3" in */Utf16.fst)
+  cmp "$3" proof/fstar/Utf16.fst || exit 1
+  echo utf16 >> calls
+  exit 0 ;;
+esac
 for arg in "$@"; do
   if [ "$arg" = --dep ]; then printf 'ALL_FST_FILES= \\\n\tFuncImpl_example.fst\n\nFuncImpl_example.fst.checked: FuncImpl_example.fst\n'; exit 0; fi
 done
@@ -94,12 +101,111 @@ def exercise(root):
                 assert "its contract is weakened" in result.stderr and "b.h" in result.stderr, context
         print(f"PAL diagnostics: {index} cases passed")
 
+    spec = root / "proof/fstar/Utf16.fst"
+    spec.parent.mkdir(parents=True, exist_ok=True)
+    spec.write_text("module Utf16\n")
+    for imported in ("femu_utf8_validate", "femu_utf8_utf16_units", "femu_rtdb_validate_key", "unrelated"):
+        env["FIXTURE_IMPORT"] = imported
+        env["FEMU_VERIFY_NOCACHE"] = "1"
+        calls.write_text("")
+        result = invoke("Clean", "Verified")
+        assert result.returncode == 0, result.stderr
+        expected = "checked\n" if imported == "unrelated" else "utf16\nchecked\n"
+        assert calls.read_text() == expected, (imported, calls.read_text(), result.stdout)
+
 
 def load_diagnostics():
     spec = importlib.util.spec_from_file_location("diagnostics", ROOT / "scripts/check-pal-diagnostics.py")
     diagnostics = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(diagnostics)
     return diagnostics
+
+
+def exercise_global_strides(diagnostics, table):
+    """Check the exact conditional stride emitted for a constant table under --portable."""
+    guard = "Pulse.Lib.C.Palow.Target.ptr_64"
+    guards = {"Portable": guard, "ShortGuard": "ptr_64", "WrongWidth": guard.replace("64", "32")}
+    extra = {"None": "", "Assume": "assume val boom : squash False\n", "Shadow": "let ptr_64 = true\n"}
+    with (ROOT / "verification/pict/pal-global-stride.tsv").open() as cases:
+        for count, row in enumerate(csv.DictReader(cases, delimiter="\t"), 1):
+            form, offset, branch = row["Stride"], row["Offset"], row["Branch"]
+            value = {"Typical": 24 if branch == "Wide" else 12, "LastByte": 4294967295,
+                     "Limit": 4294967296, "Scaled": 2147483648}[offset]
+            wide, narrow = (value, 12) if branch == "Wide" else (24, value)
+            stride = str(value) if form == "Fixed" else f"(if {guards[form]} then {wide} else {narrow})"
+            source = table.replace("== 4 *", f"== {stride} *") + extra[row["Extra"]]
+            if offset == "Scaled":
+                # The index 2 overflows a 32-bit offset although the stride itself fits.
+                source = source.replace("i < 2", "i < 3").replace("s == 2", "s == 3").replace("[1; 2]", "[1; 2; 3]")
+            accepted = form in ("Fixed", "Portable") and offset in ("Typical", "LastByte") and row["Extra"] == "None"
+            found = diagnostics.unchecked(source, "Global_kT.fst")
+            assert (found is None) == accepted, (row, found)
+    print(f"PAL global strides: {count} cases passed")
+    split = f"(if {guard} then 24 else 12)"
+    for stride in (split[1:-1], split.replace("12", "i"), split.replace("24", "(if b then 8 else 4)"),
+                   split.replace(" else 12", ""), split.replace("Lib.", "LibX"), split.replace("12", "-1")):
+        bad = table.replace("== 4 *", f"== {stride} *")
+        assert diagnostics.unchecked(bad, "Global_kT.fst"), bad
+
+
+def exercise_array_layouts():
+    """A fixed stride for a variable-size element excludes all nonempty arrays at one width."""
+    diagnostics = load_diagnostics()
+    target = "Pulse.Lib.C.Palow.Target.ptr_64"
+    names = {"Union": "union_item", "Pointer": "ptr", "Size": "size_t"}
+    with (ROOT / "verification/pict/pal-array-layout.tsv").open() as cases:
+        for count, row in enumerate(csv.DictReader(cases, delimiter="\t"), 1):
+            module, kind, form, fault = (row[key] for key in ("Module", "Element", "Contract", "Layout"))
+            name = names.get(kind, "struct_item")
+            wide, narrow = {"Pointer": (8, 4), "Size": (8, 4), "Fixed": (8, 8), "Large": (70000, 40000)}.get(kind, (24, 16))
+
+            def number(n):
+                return f"{n}sz" if n <= 65535 else f"(SizeT.uint_to_t {n})"
+
+            def pair(a, b):
+                return a if a == b else f"(if {target} then {a} else {b})"
+
+            sizeof = pair(number(wide), number(narrow))
+            stride = pair(str(wide), str(narrow))
+            if fault in ("WideOnly", "NarrowOnly"):
+                stride = str(wide if fault == "WideOnly" else narrow)
+            if fault in ("WrongWide", "WrongNarrow"):
+                stride = pair(str(wide + (fault == "WrongWide")), str(narrow + (fault == "WrongNarrow")))
+            if fault == "WrongGuard":
+                stride = f"(if ptr_64 then {wide} else {narrow})"
+            if form == "Global":
+                stride = f"(SizeT.v {sizeof})" if fault in ("Both", "WrongTag") else stride
+            representation = f"{name}_repr"
+            if form == "Output":
+                storage = "1" if fault == "WrongStorage" else stride
+                representation = f"(maybe_repr {representation} {storage})"
+            alignment = "other" if fault == "WrongTag" else name
+            predicate = "array_pts_to_uninit" if form == "Uninitialized" else "array_pts_to"
+            clause = f"{predicate} {representation} {stride} (SizeT.v {alignment}_alignof) a 1.0R xs"
+            if form == "Nullable":
+                clause = f"unless_null a ({clause})"
+            header = f"fn func_example (a: ptr)\n  requires {clause}\n"
+            # Branch-local literals are valid in the implementation. Only the signature is shared.
+            body = "\n{\n  if (" + target + ") { array_pts_to ptr_repr 8 (SizeT.v ptr_alignof) a p xs }\n}\n"
+            with tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                (directory / "TranslationErrors.fst").write_text("module TranslationErrors\n")
+                (directory / "diagnostics.json").write_text("{}")
+                if kind not in ("Pointer", "Size") and fault != "Missing":
+                    record = directory / (name.capitalize() + ".fst")
+                    record.write_text(f"(* let {name}_sizeof : SizeT.t = 0sz *)\nlet {name}_sizeof : SizeT.t = {sizeof}\n")
+                impl = "Func_example.fst" if module == "Combined" else "FuncImpl_example.fst"
+                if module == "Interface":
+                    (directory / "Func_example.fsti").write_text(header)
+                    header = "fn func_example (a: ptr)\n"
+                (directory / impl).write_text("(* array_pts_to ptr_repr 8 (SizeT.v ptr_alignof) *)\n" + header + body)
+                try:
+                    diagnostics.check(directory, ["example"])
+                except ValueError as exc:
+                    assert fault != "Both" and "array layout" in str(exc), (row, str(exc))
+                else:
+                    assert fault == "Both", row
+    print(f"PAL array layouts: {count} cases passed")
 
 
 def exercise_include_names():
@@ -222,6 +328,7 @@ def exercise_unchecked():
     # gate-fixes Neon review: an offset past 2^32 bytes, and a fake constant value inside a string, give nothing.
     huge = table.replace("SizeT.v o == 4 * SizeT.v i", "SizeT.v o == 18446744073709551616 * SizeT.v i")
     assert diagnostics.unchecked(huge, "Global_kT.fst"), huge
+    exercise_global_strides(diagnostics, table)
     stringy = table.replace("let var_kT : (s: Seq.seq int { Seq.length s == 2 }) = (const_seq_with_len [1; 2])\n",
                             "let s = \"\nlet var_kT : t = (const_seq_with_len \"\n")
     assert diagnostics.unchecked(stringy, "Global_kT.fst"), stringy
@@ -571,6 +678,7 @@ done
 
 if __name__ == "__main__":
     exercise_unchecked()
+    exercise_array_layouts()
     exercise_include_names()
     with tempfile.TemporaryDirectory() as directory:
         exercise_plan(Path(directory))

@@ -205,10 +205,10 @@ size_t femu_rtdb_path_format(const femu_rtdb_path_t *path, _array char *buf, siz
 
 #ifndef C2PULSE
 
+#include "femu_rtbdata_path.h"
+
 #include <stdlib.h>
 #include <string.h>
-
-#define bytes_equal(a, a_len, lit) femu_rtdb_bytes_is((a), (a_len), FEMU_RTDB_LIT(lit))
 
 bool femu_rtdb_path_equal(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b) {
   return a->len == b->len && memcmp(a->text, b->text, a->len) == 0;
@@ -218,28 +218,20 @@ bool femu_rtdb_path_equal(const femu_rtdb_path_t *a, const femu_rtdb_path_t *b) 
 
 femu_rtdb_err_t femu_rtdb_path_parse(const uint8_t *text, size_t len, const femu_rtdb_limits_t *limits,
                                      femu_rtdb_path_t *out) {
-  if (text == NULL) {
-    len = 0U;
+  if (text == NULL || len == 0U) {
+    femu_rtdb_path_root(out);
+    return FEMU_RTDB_OK;
   }
   /* The keys are checked in order before the length (path.rs:31-54), so count them first to know the last one. */
-  size_t count = 0U;
-  size_t key_bytes = 0U;
-  size_t at = 0U, start = 0U, seg_len = 0U;
-  while (next_segment(text, len, &at, &start, &seg_len)) {
-    count++;
-    key_bytes += seg_len;
-  }
-  size_t index = 0U;
-  at = 0U;
+  size_t key_bytes;
+  size_t count = rtbdata_path_measure(text, len, &key_bytes);
+  size_t at = 0U, start = 0U, seg_len = 0U, index = 0U;
   while (next_segment(text, len, &at, &start, &seg_len)) {
     const uint8_t *key = text + start;
-    bool info = bytes_equal(key, seg_len, FEMU_RTDB_INFO_KEY);
-    bool priority = bytes_equal(key, seg_len, FEMU_RTDB_PRIORITY_KEY);
-    bool special = (index == 0U && info) || (index + 1U == count && priority);
-    if (!special) {
-      if (info || priority) {
-        return FEMU_RTDB_ERR_INVALID_PATH;
-      }
+    bool ordinary;
+    femu_rtdb_err_t placement = rtbdata_path_reserved(key, seg_len, index == 0U, index + 1U == count, &ordinary);
+    if (placement != FEMU_RTDB_OK) return placement;
+    if (ordinary) {
       femu_rtdb_err_t err = femu_rtdb_validate_key(key, seg_len);
       if (err != FEMU_RTDB_OK) {
         return err;
@@ -247,9 +239,7 @@ femu_rtdb_err_t femu_rtdb_path_parse(const uint8_t *text, size_t len, const femu
     }
     index++;
   }
-  uint64_t bytes = femu_rtdb_path_joined_bytes((uint64_t)key_bytes, (uint64_t)count);
-  uint32_t limit = limits->max_path_bytes < FEMU_RTDB_MAX_PATH_BYTES ? limits->max_path_bytes : FEMU_RTDB_MAX_PATH_BYTES;
-  if (!femu_rtdb_within_limit(bytes, limit)) {
+  if (!rtbdata_path_fits(key_bytes, count, limits->max_path_bytes)) {
     return FEMU_RTDB_ERR_PATH_TOO_LONG;
   }
   size_t n = 0U;
@@ -275,27 +265,21 @@ femu_rtdb_err_t femu_rtdb_path_join_parse(const femu_rtdb_path_t *base, const ui
   }
   /* `rel` is parsed (at most the limit); `base` may be a built path of up to the capacity. */
   uint8_t joined[FEMU_RTDB_PATH_CAP_BYTES + 1U + FEMU_RTDB_MAX_PATH_BYTES];
-  size_t n = base->len;
-  memcpy(joined, base->text, n);
-  if (n > 0U && rel.len > 0U) {
-    joined[n++] = '/';
-  }
-  memcpy(joined + n, rel.text, rel.len);
-  n += rel.len;
+  size_t start, n;
+  if (!rtbdata_join_plan(base->len, rel.len, sizeof(joined), &start, &n)) return FEMU_RTDB_ERR_PATH_TOO_LONG;
+  memcpy(joined, base->text, base->len);
+  if (start > base->len) joined[base->len] = '/';
+  memcpy(joined + start, rel.text, rel.len);
   return femu_rtdb_path_parse(joined, n, limits, out);
 }
 
 bool femu_rtdb_path_key(const femu_rtdb_path_t *path, size_t index, const uint8_t **key, size_t *key_len) {
-  size_t at = 0U, start = 0U, seg_len = 0U, i = 0U;
-  while (next_segment(path->text, path->len, &at, &start, &seg_len)) {
-    if (i == index) {
-      *key = path->text + start;
-      *key_len = seg_len;
-      return true;
-    }
-    i++;
-  }
-  return false;
+  size_t start = rtbdata_path_key_start(path->text, path->len, index);
+  if (start == path->len) return false;
+  size_t end = femu_rtdb_path_segment_end(path->text, path->len, start);
+  *key = path->text + start;
+  *key_len = end - start;
+  return true;
 }
 
 /* The offset of the last key's first byte (0 for a single key). */
@@ -326,46 +310,27 @@ bool femu_rtdb_path_parent(const femu_rtdb_path_t *path, femu_rtdb_path_t *out) 
 
 femu_rtdb_err_t femu_rtdb_path_child(const femu_rtdb_path_t *path, const uint8_t *key, size_t key_len,
                                      femu_rtdb_path_t *out) {
-  if (key == NULL || key_len == 0U || memchr(key, '/', key_len) != NULL) {
+  size_t start, total;
+  if (key == NULL || key_len == 0U || !rtbdata_join_plan(path->len, key_len, FEMU_RTDB_PATH_CAP_BYTES, &start, &total) ||
+      femu_rtdb_path_segment_end(key, key_len, 0U) != key_len) {
     return FEMU_RTDB_ERR_PATH_TOO_LONG;
   }
-  size_t sep = path->len > 0U ? 1U : 0U;
-  if (key_len > FEMU_RTDB_PATH_CAP_BYTES || path->len + sep + key_len > FEMU_RTDB_PATH_CAP_BYTES) {
-    return FEMU_RTDB_ERR_PATH_TOO_LONG;
-  }
-  size_t n = path->len;
-  if (out != path) {
-    memcpy(out->text, path->text, n);
-  }
-  if (sep != 0U) {
-    out->text[n++] = '/';
-  }
-  memmove(out->text + n, key, key_len);
-  out->len = (uint16_t)(n + key_len);
+  if (out != path) memcpy(out->text, path->text, path->len);
+  if (start > path->len) out->text[path->len] = '/';
+  memmove(out->text + start, key, key_len);
+  out->len = (uint16_t)total;
   out->depth = (uint16_t)(path->depth + 1U);
   return FEMU_RTDB_OK;
 }
 
-
-
-
-
-
-
 femu_rtdb_err_t femu_rtdb_path_join(const femu_rtdb_path_t *path, const femu_rtdb_path_t *relative,
                                     femu_rtdb_path_t *out) {
-  size_t sep = path->len > 0U && relative->len > 0U ? 1U : 0U;
-  size_t total = (size_t)path->len + sep + relative->len;
-  if (total > FEMU_RTDB_PATH_CAP_BYTES) {
-    return FEMU_RTDB_ERR_PATH_TOO_LONG;
-  }
   uint8_t joined[FEMU_RTDB_PATH_CAP_BYTES];
-  size_t n = path->len;
-  memcpy(joined, path->text, n);
-  if (sep != 0U) {
-    joined[n++] = '/';
-  }
-  memcpy(joined + n, relative->text, relative->len);
+  size_t start, total;
+  if (!rtbdata_join_plan(path->len, relative->len, sizeof(joined), &start, &total)) return FEMU_RTDB_ERR_PATH_TOO_LONG;
+  memcpy(joined, path->text, path->len);
+  if (start > path->len) joined[path->len] = '/';
+  memcpy(joined + start, relative->text, relative->len);
   memcpy(out->text, joined, total);
   out->len = (uint16_t)total;
   out->depth = (uint16_t)(path->depth + relative->depth);

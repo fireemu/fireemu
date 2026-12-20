@@ -21,6 +21,12 @@
 #include "femu_server.h"
 #include "femu_fs_webchannel_write.h"
 #include "femu_http_drain_policy.h"
+#include "femu_wc_dispatch.h"
+#include "femu_wc_transfer.h"
+#include "femu_wc_listen_checks.h"
+
+_Static_assert(FEMU_GRPC_INVALID_ARGUMENT == 3 && FEMU_GRPC_UNIMPLEMENTED == 12 && FEMU_GRPC_RESOURCE_EXHAUSTED == 8, "Listen status codes");
+_Static_assert(FEMU_WC_MAX_FORM_BYTES_STRICT == 16777215U && FEMU_WC_MAX_FORM_BYTES_EMULATOR == 16777216U, "WebChannel request bounds");
 
 #define WC_RESUME_BUDGET 64U
 
@@ -42,31 +48,27 @@ typedef struct {
 static uint64_t monotonic_ms(void) {
   struct timespec ts;
   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0U;
-  return (uint64_t)ts.tv_sec * 1000U + (uint64_t)ts.tv_nsec / 1000000U;
+  return femu_wc_time_ms((uint64_t)ts.tv_sec, (uint64_t)ts.tv_nsec);
 }
 
-/* The one `Origin` of a request the gate let through (a loopback origin), or empty. */
-static femu_slice_t request_origin(const femu_http1_req_t *req) {
-  femu_slice_t origin = femu_slice_from_bytes(NULL, 0U);
+/* Select the last Origin and the first occurrence of other request headers. */
+static femu_slice_t request_header(const femu_http1_req_t *req, const char *lower, bool last) {
+  femu_slice_t found = femu_slice_from_bytes(NULL, 0U);
+  size_t length = strlen(lower);
   for (size_t i = 0U; i < req->header_count; i++) {
-    if (ascii_ieq_cstr(req->headers[i].name, "origin")) origin = req->headers[i].value;
+    femu_slice_t name = req->headers[i].name;
+    if (!femu_svc_ieq(name.ptr, name.len, (const uint8_t *)lower, length)) continue;
+    found = req->headers[i].value;
+    if (!last) break;
   }
-  return origin;
-}
-
-static femu_slice_t request_header(const femu_http1_req_t *req, const char *lower) {
-  for (size_t i = 0U; i < req->header_count; i++) {
-    if (ascii_ieq_cstr(req->headers[i].name, lower)) return req->headers[i].value;
-  }
-  return femu_slice_from_bytes(NULL, 0U);
+  return found;
 }
 
 static void send_part(femu_server_t *srv, femu_conn_t *c, bool keep_alive, const femu_wc_reply_t *reply) {
   if (reply->body.len) {
     char line[32];
     int n = snprintf(line, sizeof(line), "%zx\r\n", reply->body.len);
-    // tmt:ignore[comparison-boundary,integer-threshold] A positive size_t needs 1..16 hex digits plus CRLF on supported targets.
-    if (n <= 0 || (size_t)n >= sizeof(line) ||
+    if (!femu_wc_format_ok(n, sizeof(line), false) ||
         !femu_server_send_conn_raw(srv, c, (const uint8_t *)line, (size_t)n, false) ||
         !femu_server_send_conn_raw(srv, c, reply->body.ptr, reply->body.len, false) ||
         !femu_server_send_conn_raw(srv, c, (const uint8_t *)"\r\n", 2U, false)) {
@@ -112,11 +114,11 @@ static void send_reply(femu_server_t *srv, femu_conn_t *c, femu_slice_t origin, 
     }
     /* Serialize the same CORS headers for both reply types. Only a full reply may carry a session ID. */
     int size = snprintf(head, capacity, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: %s\r\n", reply->content_type);
-    size_t used = size < 0 ? capacity : (size_t)size;
+    size_t used = femu_wc_header_progress(capacity, 0U, size);
     for (size_t i = 0U; i < n && used < capacity; i++) {
       size = snprintf(head + used, capacity - used, "%.*s: %.*s\r\n", (int)h[i].name.len,
                       (const char *)h[i].name.ptr, (int)h[i].value.len, (const char *)h[i].value.ptr);
-      used = size < 0 ? capacity : used + (size_t)size;
+      used = femu_wc_header_progress(capacity, used, size);
     }
     if (used <= capacity - 2U) memcpy(head + used, "\r\n", 2U);
     if (used > capacity - 2U ||
@@ -147,21 +149,21 @@ static void on_send(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t origi
                     const femu_wc_reply_t *reply) {
   wc_server_state_t *st = (wc_server_state_t *)ctx;
   femu_conn_t *c = (femu_conn_t *)conn;
-  if (c == NULL || !c->active || c->gen != conn_gen || !c->paused_webchannel) return;
-  if (reply->action == FEMU_WC_REPLY_HOLD) {
+  if (c == NULL) return;
+  uint32_t action = femu_wc_held_action(c->active, c->paused_webchannel, c->gen, conn_gen, reply->action == FEMU_WC_REPLY_HOLD);
+  if (action == FEMU_WC_SEND_IGNORE) return;
+  if (action == FEMU_WC_SEND_PART) {
     send_part(st->srv, c, keep_alive, reply);
     return;
   }
   c->paused_webchannel = false;
-  if (keep_alive && !c->close_after_write && c->rlen != 0U) {
-    if (c->wc_resume_serial == UINT64_MAX) {
-      /* Preserve reservation uniqueness until the connection closes. */
-      keep_alive = false;
-    } else {
-      c->wc_resume_serial++;
-      c->wc_resume_pending = true;
-      st->pending_resumes++;
-    }
+  uint64_t ticket;
+  uint32_t booking = femu_wc_resume_booking(keep_alive, c->close_after_write, c->rlen, c->wc_resume_serial, &ticket);
+  if (booking == FEMU_WC_RESUME_CLOSE) keep_alive = false;
+  if (booking == FEMU_WC_RESUME_BOOK) {
+    c->wc_resume_serial = ticket;
+    c->wc_resume_pending = true;
+    st->pending_resumes++;
   }
   if (reply->streaming) send_part(st->srv, c, keep_alive, reply);
   else send_reply(st->srv, c, origin, keep_alive, reply);
@@ -172,13 +174,8 @@ static wc_server_state_t *state_of(femu_server_t *srv) {
 }
 
 static void clear_pending_resume(wc_server_state_t *st, femu_conn_t *c) {
-  if (!c->wc_resume_pending) return;
+  st->pending_resumes = femu_wc_pending_after(st->pending_resumes, c->wc_resume_pending);
   c->wc_resume_pending = false;
-  st->pending_resumes--;
-}
-
-static bool resume_ready(const femu_conn_t *c) {
-  return c->active && c->wc_resume_pending && !c->paused_reentrant;
 }
 
 bool femu_fs_webchannel_resume_pending(femu_server_t *srv) {
@@ -193,12 +190,12 @@ bool femu_fs_webchannel_resume_pending(femu_server_t *srv) {
     size_t at = st->resume_cursor;
     st->resume_cursor = femu_wc_resume_next_slot(at, srv->max_conns);
     const femu_conn_t *c = &srv->conns[at];
-    if (resume_ready(c)) ready[count++] = (wc_resume_ref_t){at, c->gen, c->wc_resume_serial};
+    if (femu_wc_can_resume(c->active, c->wc_resume_pending, c->paused_reentrant)) ready[count++] = (wc_resume_ref_t){at, c->gen, c->wc_resume_serial};
   }
   for (size_t i = 0U; i < count && !srv->stop_requested; i++) {
     wc_resume_ref_t ref = ready[i];
     femu_conn_t *c = &srv->conns[ref.slot];
-    if (resume_ready(c) && c->gen == ref.gen && c->wc_resume_serial == ref.serial) {
+    if (femu_wc_ticket_current(femu_wc_can_resume(c->active, c->wc_resume_pending, c->paused_reentrant), c->gen, ref.gen, c->wc_resume_serial, ref.serial)) {
       clear_pending_resume(st, c);
       femu_server_resume_conn(srv, c);
     }
@@ -242,7 +239,9 @@ static bool wc_appcheck_values(const femu_wc_request_t *req, femu_arena_t *arena
   if (present) wc_appcheck_block(block, values, count);
   if (req->http) {
     for (size_t i = 0U; i < req->http->header_count && *count < 2U; i++) {
-      if (ascii_ieq_cstr(req->http->headers[i].name, "x-firebase-appcheck"))
+      femu_slice_t name = req->http->headers[i].name;
+      static const uint8_t header[] = "x-firebase-appcheck";
+      if (femu_svc_ieq(name.ptr, name.len, header, sizeof(header) - 1U))
         values[(*count)++] = req->http->headers[i].value;
     }
   }
@@ -262,8 +261,9 @@ static bool wc_appcheck_admit(wc_server_state_t *st, femu_wc_session_t *s, femu_
   femu_appcheck_admit(st->srv->services.appcheck, FEMU_APPCHECK_SVC_FIRESTORE, project, "webchannel",
                       femu_slice_from_cstr(operation), owner ? FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER : FEMU_APPCHECK_BYPASS_NONE,
                       values, count, now, arena, decision);
-  if (decision->allowed) return true;
-  *message = decision->category == FEMU_APPCHECK_CRED_MISSING
+  uint32_t result = femu_wc_appcheck_result(decision->allowed, decision->category == FEMU_APPCHECK_CRED_MISSING);
+  if (result == FEMU_WC_CREDENTIAL_ACCEPT) return true;
+  *message = result == FEMU_WC_CREDENTIAL_REQUIRED
       ? "App Check token is required by this project's Cloud Firestore enforcement." : "App Check token is invalid.";
   return false;
 }
@@ -281,8 +281,10 @@ static bool wc_listen_open(wc_server_state_t *st, femu_wc_session_t *s, const fe
     return false;
   }
   femu_wc_session_set_stream_state(s, listen);
-  if (decision.mode == FEMU_APPCHECK_MODE_ENFORCED && decision.has_identity) {
-    if (decision.app_id.len > sizeof(listen->app_id) ||
+  uint32_t binding = femu_wc_bind_app(decision.mode == FEMU_APPCHECK_MODE_ENFORCED, decision.has_identity,
+                                      decision.has_identity ? decision.app_id.len : 0U, sizeof(listen->app_id));
+  if (binding != FEMU_WC_BIND_NONE) {
+    if (binding == FEMU_WC_BIND_REJECT ||
         !femu_appcheck_project_epoch_text(st->srv->services.appcheck, project, listen->epoch)) {
       *code = FEMU_GRPC_INTERNAL;
       *message = "App Check binding unavailable";
@@ -295,7 +297,7 @@ static bool wc_listen_open(wc_server_state_t *st, femu_wc_session_t *s, const fe
   /* Recheck the initial header against the database named in the first Listen map. An empty
    * retained slice represents a malformed singleton if the header was too large to copy. */
   listen->opening_token_count = count;
-  if (count == 1U && values[0].len > 0U && values[0].len <= FEMU_APPCHECK_MAX_TOKEN_BYTES) {
+  if (femu_wc_copy_initial_token(count, count == 1U ? values[0].len : 0U, FEMU_APPCHECK_MAX_TOKEN_BYTES)) {
     listen->opening_token = (uint8_t *)malloc(values[0].len);
     if (!listen->opening_token) {
       *code = FEMU_GRPC_RESOURCE_EXHAUSTED;
@@ -311,7 +313,8 @@ static bool wc_listen_open(wc_server_state_t *st, femu_wc_session_t *s, const fe
 static bool wc_listen_access(void *ctx, femu_wc_session_t *s, const femu_wc_request_t *req, bool opening,
                              femu_arena_t *arena, uint32_t *code, const char **message) {
   wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
-  if (!opening && (!listen || !listen->app_bound)) return true;
+  uint32_t stage = femu_wc_access_stage(opening, listen != NULL, !opening && listen && listen->app_bound);
+  if (stage == FEMU_WC_ACCESS_SKIP) return true;
   femu_slice_t values[2] = {0};
   size_t count = 0U;
   if (!wc_appcheck_values(req, arena, values, &count)) {
@@ -320,7 +323,7 @@ static bool wc_listen_access(void *ctx, femu_wc_session_t *s, const femu_wc_requ
     return false;
   }
   wc_server_state_t *st = (wc_server_state_t *)ctx;
-  if (opening) return wc_listen_open(st, s, values, count, wc_now(st), arena, code, message);
+  if (stage == FEMU_WC_ACCESS_OPEN) return wc_listen_open(st, s, values, count, wc_now(st), arena, code, message);
   if (count == 0U) return true;
   femu_appcheck_decision_t decision;
   femu_slice_t project = femu_wc_session_project(s);
@@ -328,8 +331,9 @@ static bool wc_listen_access(void *ctx, femu_wc_session_t *s, const femu_wc_requ
     return false;
   char epoch[33];
   femu_slice_t bound = femu_slice_from_bytes(listen->app_id, listen->app_id_len);
-  return decision.has_identity && femu_slice_eq(bound, decision.app_id) &&
-      femu_appcheck_project_epoch_text(st->srv->services.appcheck, project, epoch) && strcmp(epoch, listen->epoch) == 0;
+  bool same_app = decision.has_identity && femu_slice_eq(bound, decision.app_id);
+  bool have_epoch = same_app && femu_appcheck_project_epoch_text(st->srv->services.appcheck, project, epoch);
+  return femu_wc_replacement_valid(decision.has_identity, same_app, have_epoch, have_epoch && strcmp(epoch, listen->epoch) == 0);
 }
 
 static bool wc_send_listen_frames(femu_wc_hub_t *hub, femu_wc_session_t *s, const uint8_t *framed, size_t len,
@@ -338,10 +342,11 @@ static bool wc_send_listen_frames(femu_wc_hub_t *hub, femu_wc_session_t *s, cons
   while (pos < len) {
     femu_slice_t pb, payload;
     size_t consumed = 0U;
-    if (femu_grpc_parse_message(femu_slice_from_bytes(framed + pos, len - pos), &pb, &consumed) != FEMU_WIRE_OK ||
-        consumed == 0U || !femu_services_wc_listen_response(pb, strict, arena, &payload)) return false;
+    bool parsed = femu_grpc_parse_message(femu_slice_from_bytes(framed + pos, len - pos), &pb, &consumed) == FEMU_WIRE_OK;
+    size_t next = femu_wc_frame_next(len, pos, parsed, consumed);
+    if (next == 0U || !femu_services_wc_listen_response(pb, strict, arena, &payload)) return false;
     if (!femu_wc_session_push(hub, s, payload, now_ms)) return false;
-    pos += consumed;
+    pos = next;
   }
   return true;
 }
@@ -361,8 +366,9 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
       return;
     }
     if (code != FEMU_GRPC_OK) {
-      message = code == FEMU_GRPC_INVALID_ARGUMENT ? "Invalid Listen request" :
-          code == FEMU_GRPC_UNIMPLEMENTED ? "Unsupported Listen request" : "Out of memory";
+      uint32_t error = femu_wc_listen_error(code);
+      message = error == FEMU_WC_LISTEN_INVALID ? "Invalid Listen request" :
+          error == FEMU_WC_LISTEN_UNSUPPORTED ? "Unsupported Listen request" : "Out of memory";
       goto done;
     }
     if (!listen->stream) {
@@ -385,7 +391,7 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
     code = FEMU_GRPC_INTERNAL;
     (void)femu_services_listen_stream_step(&st->srv->services, listen->stream, femu_wc_session_authorization(s),
                                            pb, now, arena, &code, &message, &framed, &len);
-    if (code == FEMU_GRPC_RESOURCE_EXHAUSTED || femu_services_listen_id_refused(listen->stream)) {
+    if (femu_wc_preserve_queue(code, femu_services_listen_id_refused(listen->stream))) {
       /* Listen target limits and invalid IDs follow accepted maps. Access refusals still discard pending data. */
       femu_wc_session_fail(hub, s, code, message, now_ms);
       free(framed);
@@ -417,8 +423,10 @@ static bool wc_listen_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *
     return true;
   }
   wc_server_state_t *st = (wc_server_state_t *)ctx;
-  if (femu_wc_session_kind(s) == FEMU_WC_WRITE) {
-    if (!listen->write) {
+  bool write = femu_wc_session_kind(s) == FEMU_WC_WRITE;
+  uint32_t action = femu_wc_schedule_write(write, write && listen->write != NULL);
+  if (action != FEMU_WC_USE_LISTEN) {
+    if (action == FEMU_WC_OPEN_WRITE) {
       listen->write = femu_services_write_stream_create(&st->srv->services);
       listen->check.operation = "Write";
       listen->check.value = listen->opening_token;
@@ -523,16 +531,14 @@ bool femu_fs_webchannel_is_head(const uint8_t *buf, size_t len) {
 }
 
 size_t femu_fs_webchannel_max_body(femu_server_t *srv) {
-  return (srv->services.profile.kind == FEMU_PROFILE_STRICT || srv->services.profile.enforce_limits)
-             ? FEMU_WC_MAX_FORM_BYTES_STRICT
-             : FEMU_WC_MAX_FORM_BYTES_EMULATOR;
+  return femu_wc_bytes_limit(srv->services.profile.kind == FEMU_PROFILE_STRICT, srv->services.profile.enforce_limits);
 }
 
 bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   bool listen = false;
   if (!femu_wc_channel_path(req->path_raw, &listen)) return false;
   femu_wc_hub_t *hub = hub_of(srv);
-  femu_slice_t origin = request_origin(req);
+  femu_slice_t origin = request_header(req, "origin", true);
   femu_wc_reply_t reply;
   memset(&reply, 0, sizeof(reply));
   if (hub == NULL) {
@@ -550,14 +556,11 @@ bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_htt
   r.query = req->query_raw;
   r.body = req->body;
   r.origin = origin;
-  r.authorization = request_header(req, "authorization");
+  r.authorization = request_header(req, "authorization", false);
   femu_wc_handle(hub, &r, monotonic_ms(), c, c->gen, req->keep_alive, &srv->scratch_arena, &reply);
-  if (reply.action == FEMU_WC_REPLY_HOLD) {
-    c->paused_webchannel = true;
-    if (reply.streaming) send_reply(srv, c, origin, req->keep_alive, &reply);
-  } else {
-    send_reply(srv, c, origin, req->keep_alive, &reply);
-  }
+  uint32_t action = femu_wc_dispatch_reply(reply.action == FEMU_WC_REPLY_HOLD, reply.streaming);
+  if (action != FEMU_WC_REPLY_NOW) c->paused_webchannel = true;
+  if (action != FEMU_WC_REPLY_WAIT) send_reply(srv, c, origin, req->keep_alive, &reply);
   return true;
 }
 
@@ -567,7 +570,7 @@ bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_htt
 static femu_slice_t finish_discard(wc_server_state_t *st, femu_conn_t *c) {
   femu_slice_t origin = c->wc_discard_origin;
   c->wc_discard_remaining = 0U;
-  if (c->wc_discard_deadline_ms != 0U) st->pending_discards--;
+  if (c->wc_discard_deadline_ms != 0U) st->pending_discards = femu_wc_pending_after(st->pending_discards, true);
   c->wc_discard_deadline_ms = 0U;
   c->wc_discard_query = femu_slice_from_bytes(NULL, 0U);
   c->wc_discard_origin = femu_slice_from_bytes(NULL, 0U);
@@ -579,14 +582,21 @@ static femu_slice_t finish_discard(wc_server_state_t *st, femu_conn_t *c) {
 }
 
 static void send_rest_discard(femu_server_t *srv, femu_conn_t *c, bool timeout, bool close_after) {
-  const char *body = timeout
-      ? "{\"error\":{\"code\":408,\"message\":\"request body was not received within the deadline\",\"status\":\"DEADLINE_EXCEEDED\"}}"
-      : "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}";
+  typedef struct {
+    uint16_t code;
+    const char *reason;
+    const char *body;
+  } discard_reply_t;
+  static const discard_reply_t replies[2] = {
+    {400U, "Bad Request", "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}"},
+    {408U, "Request Timeout", "{\"error\":{\"code\":408,\"message\":\"request body was not received within the deadline\",\"status\":\"DEADLINE_EXCEEDED\"}}"},
+  };
+  const discard_reply_t *reply = &replies[timeout ? 1U : 0U];
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 512U)) { femu_server_close_conn(srv, c); return; }
   femu_slice_t wire;
-  if (femu_http1_format_response(&arena, timeout ? 408U : 400U, timeout ? "Request Timeout" : "Bad Request",
-                                 "application/json", NULL, 0U, femu_slice_from_cstr(body), false, &wire)) {
+  if (femu_http1_format_response(&arena, reply->code, reply->reason,
+                                 "application/json", NULL, 0U, femu_slice_from_cstr(reply->body), false, &wire)) {
     (void)femu_server_send_conn_raw(srv, c, wire.ptr, wire.len, close_after);
   } else {
     femu_server_close_conn(srv, c);
@@ -596,16 +606,16 @@ static void send_rest_discard(femu_server_t *srv, femu_conn_t *c, bool timeout, 
 
 void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c) {
   wc_server_state_t *st = state_of(srv);
-  if (c->wc_discard_rest) {
-    if (!c->wc_discard_responded && c->wc_discard_after > 0U && !c->peer_eof) {
+  uint32_t action = femu_wc_discard_action(c->wc_discard_rest, c->wc_discard_responded, false, c->wc_discard_after, c->peer_eof);
+  if (action != FEMU_WC_DISCARD_CHANNEL) {
+    if (action == FEMU_WC_DISCARD_DRAIN) {
       c->wc_discard_remaining = c->wc_discard_after;
       c->wc_discard_after = 0U;
       c->wc_discard_responded = true;
       send_rest_discard(srv, c, false, false);
     } else {
-      bool responded = c->wc_discard_responded;
       (void)finish_discard(st, c);
-      if (responded) (void)femu_server_send_conn_raw(srv, c, NULL, 0U, true);
+      if (action == FEMU_WC_DISCARD_CLOSE) (void)femu_server_send_conn_raw(srv, c, NULL, 0U, true);
       else send_rest_discard(srv, c, false, true);
     }
     return;
@@ -628,18 +638,12 @@ static bool start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_r
   bool listen = false;
   uint64_t declared;
   /* The HTTP/1 parser accepted the Content-Length and found it above the selected body limit. */
-  if (!femu_wc_parse_u64(request_header(req, "content-length"), &declared) ||
+  if (!femu_wc_parse_u64(request_header(req, "content-length", false), &declared) ||
       (!rest && !femu_wc_channel_path(req->path_raw, &listen)) || hub_of(srv) == NULL) {
     femu_server_close_conn(srv, c);
     return false;
   }
-  size_t head = 0U;
-  for (size_t i = 0U; i + 3U < c->rlen; i++) {
-    if (memcmp(c->rbuf + i, "\r\n\r\n", 4U) == 0) {
-      head = i + 4U;
-      break;
-    }
-  }
+  size_t head = femu_wc_body_start(c->rbuf + c->roff, c->rlen);
   uint64_t arrived = (uint64_t)(c->rlen - head);
   uint64_t drain_end = commit ? 32ULL * 1024ULL * 1024ULL + 1U
                               : (uint64_t)FEMU_WC_MAX_FORM_DRAIN_BYTES + 1U;
@@ -649,13 +653,12 @@ static bool start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_r
   c->wc_discard_listen = listen;
   c->wc_discard_rest = rest;
   c->wc_discard_query = req->query_raw;
-  c->wc_discard_origin = request_origin(req);
+  c->wc_discard_origin = request_header(req, "origin", true);
   c->rlen = 0U; /* rbuf's backing bytes remain valid until the drain ends. */
-  if (arrived >= first) {
+  c->wc_discard_remaining = femu_wc_drain_remaining(first, arrived);
+  if (c->wc_discard_remaining == 0U) {
     femu_fs_webchannel_discarded(srv, c);
     if (!c->active || c->wc_discard_remaining == 0U) return false;
-  } else {
-    c->wc_discard_remaining = first - arrived;
   }
   c->wc_discard_deadline_ms = monotonic_ms() + WC_BODY_READ_DEADLINE_MS;
   state_of(srv)->pending_discards++;
@@ -673,12 +676,13 @@ bool femu_fs_http_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_h
 
 int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms) {
   const wc_server_state_t *st = state_of(srv);
-  if (st == NULL || timeout_ms == 0) return timeout_ms;
-  if (st->pending_resumes == 0U && st->pending_discards == 0U) return timeout_ms;
-  uint64_t now_ms = st->pending_discards == 0U ? 0U : monotonic_ms();
+  if (st == NULL) return timeout_ms;
+  uint32_t work = femu_wc_poll_work(timeout_ms, st->pending_resumes, st->pending_discards);
+  if (work == FEMU_WC_POLL_IDLE) return timeout_ms;
+  uint64_t now_ms = work == FEMU_WC_POLL_TIMED ? monotonic_ms() : 0U;
   for (size_t i = 0U; i < srv->max_conns; i++) {
     const femu_conn_t *c = &srv->conns[i];
-    if (resume_ready(c)) return 0;
+    if (femu_wc_can_resume(c->active, c->wc_resume_pending, c->paused_reentrant)) return 0;
     if (!c->active || c->wc_discard_remaining == 0U) continue;
     timeout_ms = femu_wc_poll_wait(timeout_ms, c->wc_discard_deadline_ms, now_ms, WC_BODY_READ_DEADLINE_MS);
     if (timeout_ms == 0) return 0;
@@ -687,10 +691,10 @@ int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms) {
 }
 
 static void discard_expired(femu_server_t *srv, wc_server_state_t *st, femu_conn_t *c) {
-  if (c->wc_discard_rest) {
-    bool responded = c->wc_discard_responded;
+  uint32_t action = femu_wc_discard_action(c->wc_discard_rest, c->wc_discard_responded, true, c->wc_discard_after, c->peer_eof);
+  if (action != FEMU_WC_DISCARD_CHANNEL) {
     (void)finish_discard(st, c);
-    if (responded) (void)femu_server_send_conn_raw(srv, c, NULL, 0U, true);
+    if (action == FEMU_WC_DISCARD_CLOSE) (void)femu_server_send_conn_raw(srv, c, NULL, 0U, true);
     else send_rest_discard(srv, c, true, true);
     return;
   }
@@ -711,7 +715,7 @@ void femu_fs_webchannel_tick(femu_server_t *srv) {
   if (st->pending_discards > 0U) {
     for (size_t i = 0U; i < srv->max_conns; i++) {
       femu_conn_t *c = &srv->conns[i];
-      if (c->active && c->wc_discard_remaining > 0U && c->wc_discard_deadline_ms <= now_ms) discard_expired(srv, st, c);
+      if (femu_wc_discard_due(c->active, c->wc_discard_remaining, c->wc_discard_deadline_ms, now_ms)) discard_expired(srv, st, c);
     }
   }
   femu_wc_tick(st->hub, now_ms);

@@ -12,6 +12,16 @@
 #include "femu_rtdb_root.h"
 #include "femu_rtdb_rest.h"
 #include "femu_rtdb_rest_scan.h"
+#include "femu_rtdb_rest_tables.h"
+#include "femu_rtdb_rest_response.h"
+#include "femu_rtdb_rest_access.h"
+#include "femu_rtdb_rest_read.h"
+#include "femu_rtdb_rest_write.h"
+#include "femu_rtdb_rest_coverage.h"
+#include "femu_rtdb_rest_route.h"
+#include "femu_rtdb_path_scan.h"
+#include "femu_rtdb_lp_plan.h"
+#include "femu_rtdb_sorted.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +35,22 @@
 #include "femu_rtdb_rules_store.h"
 #include "femu_rtdb_coverage.h"
 #include "femu_rtdb_update.h"
+
+_Static_assert(FEMU_RTDB_TOKEN_VALID == 0 && FEMU_RTDB_TOKEN_RESOURCE_FAILURE == 2, "rest_token_result");
+_Static_assert(FEMU_RTDB_ACCESS_ANONYMOUS == 0 && FEMU_RTDB_ACCESS_OWNER == 1 && FEMU_RTDB_ACCESS_ADMIN == 2 &&
+               FEMU_RTDB_ACCESS_USER == 3 && FEMU_RTDB_ACCESS_ADMIN_AS_USER == 4 && FEMU_RTDB_ACCESS_ADMIN_AS_ANONYMOUS == 5,
+               "REST access decisions");
+_Static_assert(FEMU_RTDB_JSON_READ_OK == 0 && FEMU_RTDB_JSON_READ_OOM == 2 && FEMU_RTDB_JSON_NULL == 0 &&
+               FEMU_RTDB_JSON_OBJECT == 5, "rest_override");
+_Static_assert(FEMU_RTDB_OK == 0 && FEMU_RTDB_ERR_OOM == 13, "rest_trial_verdict");
+
+_Static_assert(FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE == 10 && FEMU_RTDB_JSON_NUMBER == 2 && FEMU_RTDB_JSON_STRING == 3,
+               "REST write results");
+_Static_assert(FEMU_RTDB_BODY_OK == 0 && FEMU_RTDB_BODY_EMPTY == 1 && FEMU_RTDB_BODY_NOT_UTF8 == 2 && FEMU_RTDB_BODY_PATCH == 2,
+               "rest_body_action");
+_Static_assert(FEMU_RTDB_RULES_SET_OK == 0 && FEMU_RTDB_RULES_SET_REFUSED == 1, "rest_rules_result");
+
+_Static_assert(FEMU_RTDB_READ_GET == 0 && FEMU_RTDB_READ_STREAM == 1 && FEMU_RTDB_READ_CHECK == 2, "rest_read_kind");
 
 #define OWNER "owner"
 #define PARSE_ERROR femu_rtdb_json_render_diag((femu_rtdb_json_diag_t){.kind = FEMU_RTDB_DIAG_SYNTAX}, NULL)
@@ -124,7 +150,7 @@ femu_rtdb_db_t *femu_rtdb_db_create(const femu_rtdb_rest_options_t *options, uin
   femu_slice_t name = femu_slice_from_cstr(options->default_namespace);
   /* The default is used as it is, so it must already be a name the router would answer. */
   if (!femu_rtdb_namespace_route(true, name, false, name, name, checked, sizeof(checked), &checked_len) ||
-      checked_len != name.len || (name.len > 0U && memcmp(checked, name.ptr, name.len) != 0)) {
+      !femu_rtdb_bytes_is(checked, checked_len, name.ptr, name.len)) {
     return NULL;
   }
   femu_rtdb_db_t *db = (femu_rtdb_db_t *)rest_malloc(sizeof(*db));
@@ -145,8 +171,8 @@ femu_rtdb_db_t *femu_rtdb_db_create(const femu_rtdb_rest_options_t *options, uin
     free(db);
     return NULL;
   }
-  if (db->options.arena_max_bytes == 0U) db->options.arena_max_bytes = FEMU_RTDB_REST_ARENA_MAX_BYTES;
-  if (db->options.response_max_bytes == 0U) db->options.response_max_bytes = FEMU_RTDB_REST_MAX_RESPONSE_BYTES;
+  rest_limits(db->options.arena_max_bytes, db->options.response_max_bytes, FEMU_RTDB_REST_ARENA_MAX_BYTES,
+              FEMU_RTDB_REST_MAX_RESPONSE_BYTES, &db->options.arena_max_bytes, &db->options.response_max_bytes);
   femu_rtdb_push_id_init(&db->push_ids, seed);
   return db;
 }
@@ -173,18 +199,16 @@ void femu_rtdb_db_destroy(femu_rtdb_db_t *db) {
 static size_t namespace_slot(const femu_rtdb_db_t *db, femu_slice_t ns, bool *found) {
   size_t lo = 0U, hi = db->namespace_count;
   while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
+    size_t mid = femu_rtdb_bisect_mid(lo, hi);
     const rest_namespace_t *at = db->namespaces[mid];
     int order = femu_slice_cmp(femu_slice_from_bytes(at->name, at->name_len), ns);
     if (order == 0) {
       *found = true;
       return mid;
     }
-    if (order < 0) {
-      lo = mid + 1U;
-    } else {
-      hi = mid;
-    }
+    size_t next_lo = femu_rtdb_bisect_lo(lo, hi, order);
+    hi = femu_rtdb_bisect_hi(lo, hi, order);
+    lo = next_lo;
   }
   *found = false;
   return lo;
@@ -209,7 +233,8 @@ static femu_rtdb_tree_t *namespace_tree(femu_rtdb_db_t *db, femu_slice_t ns) {
   size_t slot = namespace_slot(db, ns, &found);
   if (found) return &db->namespaces[slot]->tree;
   if (db->namespace_count == db->namespace_cap) {
-    size_t cap = db->namespace_cap == 0U ? 8U : db->namespace_cap * 2U;
+    size_t cap = rest_grow(db->namespace_cap, SIZE_MAX / sizeof(*db->namespaces));
+    if (cap == 0U) return NULL;
     rest_namespace_t **grown = (rest_namespace_t **)rest_realloc(db->namespaces, cap * sizeof(*grown));
     if (grown == NULL) return NULL;
     db->namespaces = grown;
@@ -225,7 +250,8 @@ static femu_rtdb_tree_t *namespace_tree(femu_rtdb_db_t *db, femu_slice_t ns) {
   if (ns.len > 0U) memcpy(name, ns.ptr, ns.len);
   made->name = name;
   made->name_len = ns.len;
-  memmove(db->namespaces + slot + 1U, db->namespaces + slot, (db->namespace_count - slot) * sizeof(*db->namespaces));
+  size_t suffix = rest_shift_slots(slot, db->namespace_count, db->namespace_cap);
+  memmove(db->namespaces + slot + 1U, db->namespaces + slot, suffix * sizeof(*db->namespaces));
   db->namespaces[slot] = made;
   db->namespace_count++;
   return &made->tree;
@@ -240,7 +266,7 @@ bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t t
   *detail_len = 0U;
   /* `load_rules`: the name must be one the router answers as it is. */
   if (!femu_rtdb_namespace_route(true, ns, false, ns, ns, checked, sizeof(checked), &checked_len) ||
-      checked_len != ns.len || (ns.len > 0U && memcmp(checked, ns.ptr, ns.len) != 0)) {
+      !femu_rtdb_bytes_is(checked, checked_len, ns.ptr, ns.len)) {
     return false;
   }
   if (femu_rtdb_rules_store_set(db->loaded, ns, text.ptr, text.len, detail, detail_len) != FEMU_RTDB_RULES_SET_OK) return false;
@@ -250,7 +276,8 @@ bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t t
 
 bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path, femu_slice_t spec) {
   if (db->index_count == db->index_cap) {
-    size_t cap = db->index_cap == 0U ? 8U : db->index_cap * 2U;
+    size_t cap = rest_grow(db->index_cap, SIZE_MAX / sizeof(*db->indexes));
+    if (cap == 0U) return false;
     rest_index_t *grown = (rest_index_t *)rest_realloc(db->indexes, cap * sizeof(*grown));
     if (grown == NULL) return false;
     db->indexes = grown;
@@ -277,9 +304,8 @@ static bool index_declared(const femu_rtdb_db_t *db, femu_slice_t ns, const femu
   size_t spec_len = strlen(spec);
   for (size_t i = 0U; i < db->index_count; i++) {
     const rest_index_t *index = &db->indexes[i];
-    if (index->ns_len == ns.len && (ns.len == 0U || memcmp(index->ns, ns.ptr, ns.len) == 0) &&
-        femu_rtdb_path_equal(&index->path, path) && index->spec_len == spec_len &&
-        (spec_len == 0U || memcmp(index->spec, spec, spec_len) == 0)) {
+    if (femu_rtdb_bytes_is(index->ns, index->ns_len, ns.ptr, ns.len) && femu_rtdb_path_equal(&index->path, path) &&
+        femu_rtdb_bytes_is(index->spec, index->spec_len, (const uint8_t *)spec, spec_len)) {
       return true;
     }
   }
@@ -321,17 +347,20 @@ typedef struct {
  * insertion order), are yielded as they stand; the others level by level in index order. */
 static void scala_trie_order(scala_item_t *items, size_t count, uint32_t shift, scala_item_t *scratch, size_t *order,
                              size_t *out) {
-  if (count <= 1U || shift >= 35U) {
+  if (rest_scala_leaf(count, shift)) {
     for (size_t i = 0U; i < count; i++) order[(*out)++] = items[i].index;
     return;
   }
   size_t starts[33];
   memset(starts, 0, sizeof(starts));
-  for (size_t i = 0U; i < count; i++) starts[((items[i].hash >> shift) & 31U) + 1U]++;
-  for (size_t b = 0U; b < 32U; b++) starts[b + 1U] += starts[b];
-  size_t next[32];
-  memcpy(next, starts, sizeof(next));
-  for (size_t i = 0U; i < count; i++) scratch[next[(items[i].hash >> shift) & 31U]++] = items[i];
+  for (size_t i = 0U; i < count; i++) starts[rest_scala_bucket(items[i].hash, shift) + 1U]++;
+  size_t next[32] = {0};
+  for (size_t b = 0U; b < 32U; b++) rest_scala_prefix(starts[b], starts[b + 1U], count, &next[b], &starts[b + 1U]);
+  for (size_t i = 0U; i < count; i++) {
+    size_t b = rest_scala_bucket(items[i].hash, shift);
+    size_t place = rest_scala_take(&next[b], starts[b], starts[b + 1U]);
+    scratch[place] = items[i];
+  }
   memcpy(items, scratch, count * sizeof(*items));
   for (size_t b = 0U; b < 32U; b++) {
     scala_trie_order(items + starts[b], starts[b + 1U] - starts[b], shift + 5U, scratch + starts[b], order, out);
@@ -340,11 +369,12 @@ static void scala_trie_order(scala_item_t *items, size_t count, uint32_t shift, 
 
 static bool rtdb_scala_hash_order(const femu_slice_t *keys, size_t count, size_t *order) {
   if (count <= 1U) {
-    if (count == 1U) order[0] = 0U;
+    if (count == 1U) (void)rest_identity(0U, count, order);
     return true;
   }
-  if (count > SIZE_MAX / (2U * sizeof(scala_item_t))) return false;
-  scala_item_t *items = (scala_item_t *)rest_malloc(2U * count * sizeof(*items));
+  size_t slots = rest_scala_workspace(count, SIZE_MAX / sizeof(scala_item_t));
+  if (slots == 0U) return false;
+  scala_item_t *items = (scala_item_t *)rest_malloc(slots * sizeof(*items));
   if (items == NULL) return false;
   for (size_t i = 0U; i < count; i++) {
     items[i].hash = femu_rtdb_scala_improve(femu_rtdb_scala_hash(keys[i].ptr, keys[i].len));
@@ -358,7 +388,8 @@ static bool rtdb_scala_hash_order(const femu_slice_t *keys, size_t count, size_t
 
 bool femu_rtdb_scala_order(const femu_slice_t *keys, size_t count, size_t *order) {
   if (count <= 4U) {
-    for (size_t i = 0U; i < count; i++) order[i] = i;
+    size_t at = 0U;
+    while (at < count) at = rest_identity(at, count, &order[at]);
     return true;
   }
   return rtdb_scala_hash_order(keys, count, order);
@@ -374,15 +405,10 @@ void femu_rtdb_response_free(femu_rtdb_response_t *response) {
 
 const char *femu_rtdb_response_header(const femu_rtdb_response_t *response, const char *name) {
   for (size_t i = 0U; i < response->header_count; i++) {
-    const char *a = response->headers[i].name, *b = name;
-    while (*a != '\0' && *b != '\0') {
-      char x = *a, y = *b;
-      if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
-      if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
-      if (x != y) break;
-      a++, b++;
+    const char *header = response->headers[i].name;
+    if (rest_header_equal((const uint8_t *)header, strlen(header), (const uint8_t *)name, strlen(name))) {
+      return response->headers[i].value;
     }
-    if (*a == '\0' && *b == '\0') return response->headers[i].value;
   }
   return NULL;
 }
@@ -473,13 +499,14 @@ static bool error_body(femu_rtdb_response_t *response, femu_slice_t message) {
 /* `refusal_response`. */
 static void answer_refusal(femu_rtdb_response_t *response, const femu_rtdb_refusal_t *refusal) {
   reset_answer(response);
-  if (refusal->status == 0U) {
+  int kind = rest_refusal(refusal->status, refusal->status != 0U && refusal->plain);
+  if (kind < 0) {
     answer_out_of_memory(response);
     return;
   }
   response->status = refusal->status;
   bool ok;
-  if (refusal->plain) {
+  if (kind == 1) {
     add_header(response, "Content-Type", "text/plain");
     add_header(response, "Access-Control-Allow-Origin", "*");
     ok = femu_rtdb_text_append(&response->body, refusal->message.ptr, refusal->message.len);
@@ -516,8 +543,7 @@ void femu_rtdb_rest_pending(femu_rtdb_pending_t what, femu_rtdb_response_t *resp
  * without a cache header. */
 static void answer_malformed_escape(femu_rtdb_response_t *response, femu_slice_t target, bool production_shapes) {
   static const char k_production[] = "{\n    \"error\" : \"Bad request.\"\n}\n";
-  size_t path_len = 0U;
-  while (path_len < target.len && target.ptr[path_len] != (uint8_t)'?') path_len++;
+  size_t path_len = rest_path_end(target.ptr, target.len);
   reset_answer(response);
   response->status = 400U;
   bool ok;
@@ -537,29 +563,25 @@ static bool output_headers(rest_call_t *call) {
   femu_rtdb_response_t *response = call->response;
   const femu_rtdb_output_t *output = &call->output;
   json_headers(response);
-  if (output->has_callback) {
+  int content = rest_content(output->has_callback, output->has_download);
+  if (content == 1) {
     response->headers[0].value = "application/javascript; charset=utf-8";
-  } else if (output->has_download) {
+  } else if (content == 2) {
     static const char k_before[] = "attachment; filename=\"";
     response->headers[0].value = "application/octet-stream; charset=utf-8";
     /* The official emulator drops quotes and line breaks from the name; control characters go too, so the header
      * stays one parameter. */
-    char *value = (char *)rest_malloc(sizeof(k_before) + output->download.len + 1U);
-    if (value == NULL) return false;
     size_t n = sizeof(k_before) - 1U;
+    size_t capacity = rest_attachment_size(n, output->download.len, SIZE_MAX);
+    if (capacity == 0U) return false;
+    char *value = (char *)rest_malloc(capacity);
+    if (value == NULL) return false;
     memcpy(value, k_before, n);
-    for (size_t i = 0U; i < output->download.len; i++) {
-      uint8_t b = output->download.ptr[i];
-      if (b == (uint8_t)'"' || b < 0x20U || b == 0x7FU) continue;
-      if (b == 0xC2U && i + 1U < output->download.len && output->download.ptr[i + 1U] >= 0x80U &&
-          output->download.ptr[i + 1U] <= 0x9FU) {
-        i++; /* U+0080..U+009F */
-        continue;
-      }
-      value[n++] = (char)b;
+    size_t i = 0U;
+    while (i < output->download.len) {
+      i = rest_attachment_step(output->download.ptr, output->download.len, i, (uint8_t *)value, n, &n);
     }
-    value[n++] = '"';
-    value[n] = '\0';
+    rest_attachment_finish((uint8_t *)value, n);
     free(response->owned_value);
     response->owned_value = value;
     add_header(response, "Content-Disposition", value);
@@ -570,10 +592,7 @@ static bool output_headers(rest_call_t *call) {
 static void etag_headers(femu_rtdb_response_t *response, const char *etag) {
   if (etag == NULL) return;
   if (etag != response->etag) {
-    size_t len = strlen(etag);
-    if (len >= sizeof(response->etag)) len = sizeof(response->etag) - 1U;
-    if (len > 0U) memcpy(response->etag, etag, len);
-    response->etag[len] = '\0';
+    rest_etag((const uint8_t *)etag, strlen(etag), (uint8_t *)response->etag, sizeof(response->etag));
   }
   add_header(response, "Access-Control-Expose-Headers", "ETag");
   add_header(response, "ETag", response->etag);
@@ -590,20 +609,19 @@ static void answer_ordered(rest_call_t *call, const femu_rtdb_json_ordered_t *js
   }
   if (call->output.has_callback) add_header(response, "X-Content-Type-Options", "nosniff");
   etag_headers(response, etag);
-  if (call->output.silent && !spoken) {
-    response->status = 204U;
-    return;
-  }
-  response->status = status;
+  bool emit, jsonp, newline;
+  response->status = rest_reply(status, call->output.silent, spoken, call->output.has_callback,
+                                call->output.style == FEMU_RTDB_JSON_PRETTY, &emit, &jsonp, &newline);
+  if (!emit) return;
   bool ok = true;
-  if (call->output.has_callback) {
+  if (jsonp) {
     ok = femu_rtdb_text_append(&response->body, (const uint8_t *)"/**/ ", 5U) &&
          femu_rtdb_text_append(&response->body, call->output.callback.ptr, call->output.callback.len) &&
          femu_rtdb_text_append(&response->body, (const uint8_t *)"(", 1U);
   }
   ok = ok && femu_rtdb_json_render_ordered(json, call->output.style, &response->body);
-  if (ok && call->output.style == FEMU_RTDB_JSON_PRETTY) ok = femu_rtdb_text_append(&response->body, (const uint8_t *)"\n", 1U);
-  if (ok && call->output.has_callback) ok = femu_rtdb_text_append(&response->body, (const uint8_t *)");", 2U);
+  if (ok && newline) ok = femu_rtdb_text_append(&response->body, (const uint8_t *)"\n", 1U);
+  if (ok && jsonp) ok = femu_rtdb_text_append(&response->body, (const uint8_t *)");", 2U);
   if (!ok) answer_out_of_memory(response);
 }
 
@@ -638,22 +656,23 @@ static bool request_header(const femu_rtdb_request_t *request, const char *lower
 #define slice_contains_lit(s, needle, fold_case) femu_rtdb_rest_contains((s).ptr, (s).len, FEMU_RTDB_LIT(needle), fold_case)
 
 static femu_rtdb_token_result_t rtdb_jwt_part_decode(femu_slice_t part, femu_arena_t *arena, femu_slice_t *decoded) {
-  uint8_t *out = (uint8_t *)femu_arena_alloc(arena, part.len + 1U);
+  size_t capacity = rest_selection_slots(part.len, 0U, SIZE_MAX);
+  if (capacity == 0U) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  uint8_t *out = (uint8_t *)femu_arena_alloc(arena, capacity);
   if (out == NULL) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
   /* The lenient base64url of the reference: padding skipped, both alphabets read. */
-  uint32_t bits = 0U;
-  unsigned held = 0U;
-  size_t n = 0U;
+  /* The long-poll decoder uses the same byte assembly after mapping its own alphabet. Padding here consumes no digit. */
+  uint8_t previous = 0U;
+  size_t digits = 0U, n = 0U;
   for (size_t i = 0U; i < part.len; i++) {
     uint32_t value = femu_rtdb_rest_b64_value(part.ptr[i]);
     if (value == FEMU_RTDB_REST_B64_PAD) continue;
     if (value == FEMU_RTDB_REST_B64_INVALID) return FEMU_RTDB_TOKEN_INVALID;
-    bits = (bits << 6) | value;
-    held += 6U;
-    if (held >= 8U) {
-      held -= 8U;
-      out[n++] = (uint8_t)((bits >> held) & 0xFFU);
+    if (digits % 4U != 0U) {
+      n = lp_write_byte(out, n, digits, lp_octet(digits, previous, (uint8_t)value));
     }
+    previous = (uint8_t)value;
+    digits++;
   }
   if (!femu_utf8_validate(out, n)) return FEMU_RTDB_TOKEN_INVALID;
   *decoded = femu_slice_from_bytes(out, n);
@@ -679,11 +698,12 @@ static bool token_names_user(const rest_call_t *call, femu_slice_t token, const 
   femu_rtdb_token_result_t result = options->id_tokens != NULL
       ? options->id_tokens(options->id_tokens_ctx, token, call->ns, call->now_ms, call->arena, &claims)
       : femu_rtdb_jwt_claims_text(token, call->arena, &claims);
-  if (result == FEMU_RTDB_TOKEN_RESOURCE_FAILURE || call->arena->allocation_failed) {
+  int state = rest_token_result(result, call->arena->allocation_failed);
+  if (state < 0) {
     *oom = true;
     return false;
   }
-  if (result != FEMU_RTDB_TOKEN_VALID) return false;
+  if (state == 0) return false;
   return femu_rtdb_auth_from_claims(claims, options->credentials_strict, call->arena, auth, oom);
 }
 
@@ -693,9 +713,11 @@ static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params
   bool strict = call->db->options.credentials_strict;
   femu_slice_t authorization, token, text;
   bool has_token = false;
-  if (request_header(call->request, "authorization", &authorization) &&
-      femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len)) {
-    token = femu_slice_from_bytes(authorization.ptr + 7U, authorization.len - 7U);
+  bool header = request_header(call->request, "authorization", &authorization);
+  bool bearer = header && femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len);
+  size_t length;
+  if (rest_bearer_span(bearer, header ? authorization.len : 0U, false, &length)) {
+    token = femu_slice_from_bytes(authorization.ptr + 7U, length);
     has_token = true;
   } else {
     has_token = femu_rtdb_param(params, "access_token", &token);
@@ -703,37 +725,29 @@ static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params
   if (has_token) {
     /* `administrator`: the emulator's `owner`; any other access token only under the emulator profile. */
     bool owner = slice_is(token, OWNER);
-    if (!owner && strict) return false;
-    *out = owner ? FEMU_RTDB_ACCESS_OWNER : FEMU_RTDB_ACCESS_ADMIN;
+    int admin = rest_administrator(owner, strict);
+    if (admin < 0) return false;
+    *out = (femu_rtdb_access_t)admin;
     if (!femu_rtdb_param(params, "auth_variable_override", &text)) return true;
     /* Only an already accepted administrator can supply Rules input; malformed or scalar overrides fail closed. */
     femu_rtdb_json_read_t read;
     femu_rtdb_json_read_err_t err = femu_rtdb_json_read(text.ptr, text.len, NULL, call->arena, &read);
-    *oom = err == FEMU_RTDB_JSON_READ_OOM;
-    if (err != FEMU_RTDB_JSON_READ_OK) return false;
-    if (read.json->kind == FEMU_RTDB_JSON_NULL) {
-      *out = FEMU_RTDB_ACCESS_ADMIN_AS_ANONYMOUS;
-      return true;
-    }
-    if (read.json->kind == FEMU_RTDB_JSON_OBJECT) {
-      *out = FEMU_RTDB_ACCESS_ADMIN_AS_USER;
-      call->auth = read.json;
-      return true;
-    }
-    return false;
+    int access = rest_override(err, err == FEMU_RTDB_JSON_READ_OK ? read.json->kind : FEMU_RTDB_JSON_NULL, oom);
+    if (access < 0) return false;
+    *out = (femu_rtdb_access_t)access;
+    if (*out == FEMU_RTDB_ACCESS_ADMIN_AS_USER) call->auth = read.json;
+    return true;
   }
   if (!femu_rtdb_param(params, "auth", &token)) {
     *out = FEMU_RTDB_ACCESS_ANONYMOUS;
     return true;
   }
   const femu_rtdb_json_t *auth = NULL;
-  if (token_names_user(call, token, &auth, oom)) {
-    *out = FEMU_RTDB_ACCESS_USER;
-    call->auth = auth;
-    return true;
-  }
-  if (strict || *oom) return false;
-  *out = FEMU_RTDB_ACCESS_ANONYMOUS;
+  bool named = token_names_user(call, token, &auth, oom);
+  int access = rest_named_user(named, strict, *oom);
+  if (access < 0) return false;
+  *out = (femu_rtdb_access_t)access;
+  if (named) call->auth = auth;
   return true;
 }
 
@@ -742,9 +756,11 @@ static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params
 static bool is_unauthorized_token(const rest_call_t *call, const femu_rtdb_params_t *params) {
   femu_slice_t authorization, token;
   bool has = false;
-  if (request_header(call->request, "authorization", &authorization) && authorization.len > 7U &&
-      femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len)) {
-    token = femu_slice_from_bytes(authorization.ptr + 7U, authorization.len - 7U);
+  bool header = request_header(call->request, "authorization", &authorization);
+  bool bearer = header && femu_rtdb_rest_is_bearer(authorization.ptr, authorization.len);
+  size_t length;
+  if (rest_bearer_span(bearer, header ? authorization.len : 0U, true, &length)) {
+    token = femu_slice_from_bytes(authorization.ptr + 7U, length);
     has = true;
   } else {
     has = femu_rtdb_param(params, "access_token", &token);
@@ -776,21 +792,24 @@ static bool request_access(rest_call_t *call, const femu_rtdb_params_t *params, 
   if (access_from_rest(call, params, &call->access, &oom)) return true;
   call->auth = NULL;
   /* Credential resource failures use the same response as other failed request allocations. */
-  if (oom) {
+  int route = rest_failure_route(oom, call->db->options.credentials_strict, data_read, streaming);
+  if (route < 0) {
     refusal->status = 0U;
     return false;
   }
   /* What production answered in the G10 recording, for a data read that is not an event stream and only under the
    * strict profile: an access token other than the owner's is an unauthorized request; an opaque `auth=` token
    * names no one, so the request is unauthenticated and no identity is granted. */
-  if (call->db->options.credentials_strict && data_read && !streaming) {
-    if (is_unauthorized_token(call, params)) {
+  if (route == 1) {
+    bool unauthorized = is_unauthorized_token(call, params);
+    int detail = rest_read_refusal(unauthorized, !unauthorized && is_opaque_auth(call, params));
+    if (detail == 401) {
       refusal->status = 401U;
       refusal->plain = false;
       refusal->message = femu_slice_from_cstr("Unauthorized request.");
       return false;
     }
-    if (is_opaque_auth(call, params)) {
+    if (detail == 0) {
       call->access = FEMU_RTDB_ACCESS_ANONYMOUS;
       return true;
     }
@@ -853,9 +872,10 @@ static bool admit_write(rest_call_t *call, const femu_rtdb_path_t *path, femu_rt
   const femu_rtdb_rest_observer_t *obs = call->observer;
   if (obs && obs->admit) {
     call->admission_error = obs->admit(obs->admit_ctx, call->ns, path, tree, candidate, call->access, call->auth);
-    if (call->admission_error) {
+    int action = rest_admission(call->admission_error, call->response != NULL);
+    if (action != 0) {
       femu_rtdb_tree_destroy(candidate);
-      if (call->response) answer_error(call->response, call->admission_error, admission_message(call->admission_error));
+      if (action == 2) answer_error(call->response, call->admission_error, admission_message(call->admission_error));
       return false;
     }
   }
@@ -874,6 +894,7 @@ static void observe_read_permissions(const rest_call_t *call) {
 }
 
 typedef enum { WRITE_DENIED = 0, WRITE_ALLOWED, WRITE_OOM } write_verdict_t;
+_Static_assert(WRITE_DENIED == 0 && WRITE_ALLOWED == 1 && WRITE_OOM == 2, "rest_trial_verdict");
 
 /* `may_write` for a set: try the value on a fork and evaluate rules against the original and trial trees.
  * A write the tree refuses is left to the caller, which answers with the tree's refusal. */
@@ -893,15 +914,12 @@ static write_verdict_t may_write(rest_call_t *call, const femu_rtdb_path_t *path
   femu_rtdb_tree_save_scope(before, after);
   femu_rtdb_sv_context_t context = {call->now_ms};
   femu_rtdb_err_t err = femu_rtdb_tree_set(after, path, value, context, NULL);
-  write_verdict_t verdict;
-  if (err == FEMU_RTDB_ERR_OOM) {
-    verdict = WRITE_OOM;
-  } else if (err != FEMU_RTDB_OK) {
-    verdict = WRITE_ALLOWED;
-  } else {
+  bool allowed = false;
+  if (err == FEMU_RTDB_OK) {
     femu_rtdb_requester_t who = requester_of(call);
-    verdict = femu_rtdb_rules_can_write(rules, before, after, path, 1U, &who) ? WRITE_ALLOWED : WRITE_DENIED;
+    allowed = femu_rtdb_rules_can_write(rules, before, after, path, 1U, &who);
   }
+  write_verdict_t verdict = (write_verdict_t)rest_trial_verdict(err, allowed);
   femu_rtdb_tree_destroy(after);
   if (before == &empty) femu_rtdb_tree_destroy(&empty);
   return verdict;
@@ -940,7 +958,9 @@ static bool selection_array_length(const femu_slice_t *keys, size_t count, size_
 static bool selection_values(femu_arena_t *arena, const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *path,
                              const femu_slice_t *keys, size_t count,
                              femu_rtdb_format_t format, const femu_rtdb_json_t ***out) {
-  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)femu_arena_alloc(arena, (count + 1U) * sizeof(*values));
+  size_t slots = rest_selection_slots(count, 0U, SIZE_MAX / sizeof(const femu_rtdb_json_t *));
+  if (slots == 0U) return false;
+  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)femu_arena_alloc(arena, slots * sizeof(*values));
   if (values == NULL) return false;
   for (size_t i = 0U; i < count; i++) {
     femu_rtdb_path_t child;
@@ -960,20 +980,24 @@ static bool selection_json(femu_arena_t *arena, const femu_slice_t *keys, const 
   if (json == NULL) return false;
   size_t length;
   if (selection_array_length(keys, count, &length)) {
+    if (length > SIZE_MAX / sizeof(const femu_rtdb_json_t *)) return false;
     const femu_rtdb_json_t **items = (const femu_rtdb_json_t **)femu_arena_alloc(arena, length * sizeof(*items));
     if (items == NULL) return false;
     for (size_t i = 0U; i < length; i++) items[i] = &k_null;
     for (size_t i = 0U; i < count; i++) {
       /* (selection_array_length accepted every key, so each is an index below count) */
       uint64_t at = 0U;
-      (void)femu_rtdb_rest_index_key(keys[i].ptr, keys[i].len, &at);
+      bool parsed = femu_rtdb_rest_index_key(keys[i].ptr, keys[i].len, &at);
+      if (!rest_selected_index(parsed, at, length)) return false;
       items[(size_t)at] = values[i];
     }
     json->kind = FEMU_RTDB_JSON_ARRAY;
     json->items = items;
     json->count = length;
   } else {
-    femu_rtdb_member_t *members = (femu_rtdb_member_t *)femu_arena_alloc(arena, (count + 1U) * sizeof(*members));
+    size_t slots = rest_selection_slots(count, 0U, SIZE_MAX / sizeof(femu_rtdb_member_t));
+    if (slots == 0U) return false;
+    femu_rtdb_member_t *members = (femu_rtdb_member_t *)femu_arena_alloc(arena, slots * sizeof(*members));
     if (members == NULL) return false;
     for (size_t i = 0U; i < count; i++) {
       members[i].key = keys[i].ptr;
@@ -991,10 +1015,12 @@ static bool selection_json(femu_arena_t *arena, const femu_slice_t *keys, const 
 /* The keys of `keys` as an ordered answer in the order of a Scala map, each with `values[i]` (or `true`). */
 static bool scala_members(rest_call_t *call, const femu_slice_t *keys, const femu_rtdb_json_t **values, size_t count,
                           femu_rtdb_json_ordered_t *out) {
-  size_t *order = (size_t *)femu_arena_alloc(call->arena, (count + 1U) * sizeof(*order));
+  size_t slots = rest_selection_slots(count, 0U, SIZE_MAX / sizeof(femu_rtdb_json_ordered_member_t));
+  if (slots == 0U || slots > SIZE_MAX / sizeof(size_t) || slots > SIZE_MAX / sizeof(femu_rtdb_json_ordered_t)) return false;
+  size_t *order = (size_t *)femu_arena_alloc(call->arena, slots * sizeof(*order));
   femu_rtdb_json_ordered_member_t *members =
-      (femu_rtdb_json_ordered_member_t *)femu_arena_alloc(call->arena, (count + 1U) * sizeof(*members));
-  femu_rtdb_json_ordered_t *leaves = (femu_rtdb_json_ordered_t *)femu_arena_calloc(call->arena, count + 1U, sizeof(*leaves));
+      (femu_rtdb_json_ordered_member_t *)femu_arena_alloc(call->arena, slots * sizeof(*members));
+  femu_rtdb_json_ordered_t *leaves = (femu_rtdb_json_ordered_t *)femu_arena_calloc(call->arena, slots, sizeof(*leaves));
   if (order == NULL || members == NULL || leaves == NULL || !femu_rtdb_scala_order(keys, count, order)) return false;
   for (size_t i = 0U; i < count; i++) {
     size_t at = order[i];
@@ -1012,7 +1038,9 @@ static bool scala_members(rest_call_t *call, const femu_slice_t *keys, const fem
 /* Copies the keys of the children of the call's path into the arena, in key order. */
 static bool child_keys(rest_call_t *call, const femu_rtdb_tree_t *tree, size_t extra, femu_slice_t **out, size_t *count) {
   size_t total = femu_rtdb_tree_child_count(tree, &call->path);
-  femu_slice_t *keys = (femu_slice_t *)femu_arena_alloc(call->arena, (total + extra + 1U) * sizeof(*keys));
+  size_t slots = rest_selection_slots(total, extra, SIZE_MAX / sizeof(femu_slice_t));
+  if (slots == 0U) return false;
+  femu_slice_t *keys = (femu_slice_t *)femu_arena_alloc(call->arena, slots * sizeof(*keys));
   uint8_t key[FEMU_RTDB_MAX_PATH_BYTES + 1U];
   size_t key_len = 0U, n = 0U;
   const uint8_t *after = NULL;
@@ -1053,24 +1081,27 @@ static bool answer_shallow(rest_call_t *call, const femu_rtdb_tree_t *tree, cons
   femu_slice_t *keys;
   size_t count;
   if (!child_keys(call, tree, 1U, &keys, &count)) return false;
-  bool has_priority = call->output.export_format && info.priority.kind != FEMU_RTDB_PRIORITY_NONE;
+  int priority = rest_shallow_priority(call->output.export_format, info.priority.kind != FEMU_RTDB_PRIORITY_NONE, page->present);
   femu_slice_t priority_key = femu_slice_from_bytes(k_priority, sizeof(k_priority) - 1U);
   if (page->present) {
-    if (has_priority) keys[count++] = priority_key;
+    if (priority == 1) keys[count++] = priority_key;
     if (page->has_start_after) {
       size_t kept = 0U;
       for (size_t i = 0U; i < count; i++) {
-        if (femu_rtdb_utf16_cmp(keys[i].ptr, keys[i].len, page->start_after.ptr, page->start_after.len) > 0) keys[kept++] = keys[i];
+        int cmp = femu_rtdb_utf16_cmp(keys[i].ptr, keys[i].len, page->start_after.ptr, page->start_after.len);
+        size_t next = rest_shallow_keep(kept, i, count, cmp);
+        if (next != kept) keys[kept] = keys[i];
+        kept = next;
       }
       count = kept;
     }
     if (count > 1U) qsort(keys, count, sizeof(*keys), utf16_slice_cmp);
-    if (page->has_limit && (size_t)page->limit < count) count = (size_t)page->limit;
+    count = rest_shallow_count(count, page->has_limit, page->has_limit ? (size_t)page->limit : 0U);
     if (count == 0U) {
       answer_json(call, &k_null, etag); /* a page past the last key */
       return true;
     }
-  } else if (has_priority) {
+  } else if (priority == 2) {
     memmove(keys + 1, keys, count * sizeof(*keys));
     keys[0] = priority_key;
     count++;
@@ -1107,12 +1138,13 @@ static bool answer_read(rest_call_t *call, const femu_rtdb_tree_t *tree, const f
                         const femu_rtdb_shallow_page_t *page, const char *etag) {
   femu_rtdb_format_t format = call->output.export_format ? FEMU_RTDB_FORMAT_EXPORT : FEMU_RTDB_FORMAT_PLAIN;
   const femu_rtdb_json_t *json;
-  if (femu_rtdb_path_is_priority(&call->path)) {
+  int mode = rest_read_mode(femu_rtdb_path_is_priority(&call->path), call->output.shallow);
+  if (mode == 1) {
     if (femu_rtdb_json_priority_at(tree, &call->path, call->arena, &json) != FEMU_RTDB_OK) return false;
     answer_json(call, json, etag);
     return true;
   }
-  if (call->output.shallow) return answer_shallow(call, tree, page, etag);
+  if (mode == 2) return answer_shallow(call, tree, page, etag);
   femu_rtdb_node_info_t info;
   bool has_children = femu_rtdb_tree_get(tree, &call->path, &info) && info.has_children;
   if (query != NULL && has_children) {
@@ -1120,15 +1152,16 @@ static bool answer_read(rest_call_t *call, const femu_rtdb_tree_t *tree, const f
     if (femu_rtdb_query_run(query, tree, &call->path, &selected) != FEMU_RTDB_OK) return false;
     const femu_rtdb_json_t **values = NULL;
     bool ok = selection_values(call->arena, tree, &call->path, selected.keys, selected.count, format, &values);
-    if (ok && query_is_ranged(query)) {
-      if (selected.count == 0U) {
+    int shape = rest_selected_shape(ok, ok && query_is_ranged(query), selected.count);
+    if (shape > 0) {
+      if (shape == 1) {
         answer_json(call, &k_empty_object, etag);
       } else {
         femu_rtdb_json_ordered_t ordered;
         ok = scala_members(call, selected.keys, values, selected.count, &ordered);
         if (ok) answer_ordered(call, &ordered, etag, false, 200U);
       }
-    } else if (ok) {
+    } else if (shape == 0) {
       ok = selection_json(call->arena, selected.keys, values, selected.count, &json);
       if (ok) answer_json(call, json, etag);
     }
@@ -1144,15 +1177,16 @@ bool femu_rtdb_sse_view(const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *pa
                         const femu_rtdb_query_t *query, femu_arena_t *arena, femu_rtdb_query_result_t *selected,
                         const femu_rtdb_json_t **out) {
   /* A subscription watches an actual node. The REST-only virtual priority path has no node here. */
-  if (femu_rtdb_path_is_priority(path)) {
+  bool priority = femu_rtdb_path_is_priority(path);
+  femu_rtdb_node_info_t info;
+  bool children = !priority && tree != NULL && query != NULL && femu_rtdb_tree_get(tree, path, &info) && info.has_children;
+  int mode = rest_stream_view(priority, tree != NULL, query != NULL, children);
+  if (mode == 0) {
     *out = &k_null;
     return true;
   }
-  if (tree == NULL) return false;
-  femu_rtdb_node_info_t info;
-  if (query == NULL || !femu_rtdb_tree_get(tree, path, &info) || !info.has_children) {
-    return femu_rtdb_json_output(tree, path, format, arena, out) == FEMU_RTDB_OK;
-  }
+  if (mode < 0) return false;
+  if (mode == 1) return femu_rtdb_json_output(tree, path, format, arena, out) == FEMU_RTDB_OK;
   if (femu_rtdb_query_run(query, tree, path, selected) != FEMU_RTDB_OK) return false;
   const femu_rtdb_json_t **values;
   return selection_values(arena, tree, path, selected->keys, selected->count, format, &values) &&
@@ -1186,9 +1220,9 @@ static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *qu
     answer_out_of_memory(response);
     return;
   }
-  bool anonymous = call->access == FEMU_RTDB_ACCESS_ANONYMOUS;
-  if (response_within_limit(call) && call->observer != NULL && call->observer->prepare_stream != NULL && !priority &&
-      (call->access == FEMU_RTDB_ACCESS_OWNER || anonymous)) {
+  bool anonymous;
+  bool observing = call->observer != NULL && call->observer->prepare_stream != NULL;
+  if (rest_prepare_stream(response_within_limit(call), observing, priority, call->access, &anonymous)) {
     if (!call->observer->prepare_stream(call->observer->ctx, call->ns, &call->path, format, query, anonymous)) {
       answer_out_of_memory(response);
       return;
@@ -1223,10 +1257,11 @@ static void handle_get(rest_call_t *call, bool has_query, const femu_rtdb_query_
   if (ok && (call->has_if_none_match || call->want_etag)) {
     ok = femu_rtdb_etag_at(tree, &call->path, current) == FEMU_RTDB_OK;
     etag = current;
-    if (ok && call->has_if_none_match &&
-        femu_rtdb_bytes_is(call->condition_tag.ptr, call->condition_tag.len, (const uint8_t *)current,
-                           strlen(current))) {
-      answer_not_modified(call, call->want_etag ? current : NULL);
+    bool same = ok && call->has_if_none_match &&
+                femu_rtdb_bytes_is(call->condition_tag.ptr, call->condition_tag.len, (const uint8_t *)current, strlen(current));
+    int plan = rest_read_tag(ok, call->has_if_none_match, same, call->want_etag);
+    if (plan > 0) {
+      answer_not_modified(call, plan == 2 ? current : NULL);
       return;
     }
   }
@@ -1248,9 +1283,10 @@ static void answer_key_refusal(rest_call_t *call, const femu_rtdb_body_t *body) 
 
 /* `change_refusal` for a write the tree did not accept. */
 static void answer_write_refusal(rest_call_t *call, femu_rtdb_err_t err, const femu_rtdb_body_t *body) {
-  if (err == FEMU_RTDB_ERR_OOM) {
+  int problem = rest_write_problem(err);
+  if (problem < 0) {
     answer_out_of_memory(call->response);
-  } else if (err == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE) {
+  } else if (problem == 1) {
     answer_error(call->response, 400U, "could not set priority on non-existent node");
   } else {
     answer_key_refusal(call, body);
@@ -1277,10 +1313,10 @@ static bool answer_written(rest_call_t *call, const femu_rtdb_tree_t *tree, cons
   const femu_rtdb_json_t *json;
   femu_rtdb_path_t root;
   femu_rtdb_path_root(&root);
-  if (femu_rtdb_path_is_priority(&call->path)) {
+  int shape = rest_written_shape(femu_rtdb_path_is_priority(&call->path), value->kind, call->output.silent);
+  if (shape == 1 || shape == 2) {
     json = value;
-    if (value->kind != FEMU_RTDB_JSON_NUMBER && value->kind != FEMU_RTDB_JSON_STRING &&
-        femu_rtdb_json_written_priority_at(tree, &call->path, call->arena, &json) != FEMU_RTDB_OK) {
+    if (shape == 2 && femu_rtdb_json_written_priority_at(tree, &call->path, call->arena, &json) != FEMU_RTDB_OK) {
       return false;
     }
     if (want_etag && femu_rtdb_etag_at(tree, &call->path, tag) != FEMU_RTDB_OK) return false;
@@ -1291,7 +1327,7 @@ static bool answer_written(rest_call_t *call, const femu_rtdb_tree_t *tree, cons
    * written, as the official emulator's. */
   if (want_etag && femu_rtdb_etag(node, &root, tag) != FEMU_RTDB_OK) return false;
   json = &k_null;
-  if (!call->output.silent && femu_rtdb_json_output(node, &root, FEMU_RTDB_FORMAT_EXPORT, call->arena, &json) != FEMU_RTDB_OK) {
+  if (shape == 3 && femu_rtdb_json_output(node, &root, FEMU_RTDB_FORMAT_EXPORT, call->arena, &json) != FEMU_RTDB_OK) {
     return false;
   }
   answer_json(call, json, want_etag ? tag : NULL);
@@ -1303,11 +1339,13 @@ static bool answer_written(rest_call_t *call, const femu_rtdb_tree_t *tree, cons
 static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
   const femu_rtdb_json_t *value = body != NULL ? body->json : &k_null;
   bool conditional = call->has_if_match || call->has_if_none_match;
+  bool include_tag = call->want_etag;
   /* A conditional write answers with the value it compares, so it needs the read as well as the write, both checked
    * before the comparison (a body that does not parse is not judged as a write). */
   if (conditional) {
     write_verdict_t verdict = value != NULL ? may_write(call, &call->path, value) : WRITE_ALLOWED;
-    if (verdict == WRITE_ALLOWED && !may_read(call, NULL, FEMU_RTDB_READ_CHECK)) verdict = WRITE_DENIED;
+    bool readable = verdict == WRITE_ALLOWED && may_read(call, NULL, FEMU_RTDB_READ_CHECK);
+    verdict = (write_verdict_t)rest_conditional_verdict(verdict, readable);
     if (refuse_write(call, verdict)) return;
   }
   femu_rtdb_tree_t *tree = namespace_tree(call->db, call->ns);
@@ -1323,9 +1361,9 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     }
     bool same =
         femu_rtdb_bytes_is(call->condition_tag.ptr, call->condition_tag.len, (const uint8_t *)current, strlen(current));
-    if (call->has_if_match ? !same : same) {
+    if (!rest_write_condition(call->has_if_match, call->has_if_none_match, same, call->want_etag, &include_tag)) {
       /* A failed `if-match` answers the ETag; a failed `if-none-match` only when asked (X-Firebase-ETag). */
-      if (!answer_precondition_failed(call, tree, call->has_if_match || call->want_etag)) answer_out_of_memory(call->response);
+      if (!answer_precondition_failed(call, tree, include_tag)) answer_out_of_memory(call->response);
       return;
     }
   }
@@ -1350,7 +1388,8 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = call->db->sockets != NULL || (call->observer && (call->observer->committed_set || call->observer->admit));
+  bool observed = rest_observe_write(true, call->db->sockets != NULL,
+                                     call->observer && call->observer->committed_set, call->observer && call->observer->admit);
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err = femu_rtdb_tree_set(observed ? &before : tree, &call->path, value, context, &written);
@@ -1369,7 +1408,7 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
   }
   if (err != FEMU_RTDB_OK) {
     answer_write_refusal(call, err, body);
-  } else if (!answer_written(call, tree, value, &written, call->want_etag || (!call->has_if_match && call->has_if_none_match))) {
+  } else if (!answer_written(call, tree, value, &written, include_tag)) {
     /* The write is made; only its echo could not be built. */
     answer_out_of_memory(call->response);
   }
@@ -1385,7 +1424,7 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   char id[FEMU_RTDB_PUSH_ID_LEN];
-  femu_rtdb_push_id_next(&call->db->push_ids, call->now_ms < 0 ? 0U : (uint64_t)call->now_ms, id);
+  femu_rtdb_push_id_next(&call->db->push_ids, rest_push_time(call->now_ms), id);
   /* The push child is longer than the parsed path: a body the official emulator finds too long there is refused as
    * data before the rules, a branch that a repeated key replaces included. */
   if (!femu_rtdb_body_push_fits(body->json, &call->path, FEMU_RTDB_PUSH_ID_LEN, limits) ||
@@ -1407,7 +1446,8 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = has_child_path && (call->db->sockets != NULL || (call->observer && (call->observer->committed_set || call->observer->admit)));
+  bool observed = rest_observe_write(has_child_path, call->db->sockets != NULL,
+                                     call->observer && call->observer->committed_set, call->observer && call->observer->admit);
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err =
@@ -1457,9 +1497,10 @@ static void answer_too_large(femu_rtdb_response_t *response) {
 
 static void answer_patch_error(rest_call_t *call, femu_rtdb_err_t err) {
   call->patch_error = err;
-  if (err == FEMU_RTDB_ERR_OOM) {
+  int problem = rest_write_problem(err);
+  if (problem < 0) {
     answer_out_of_memory(call->response);
-  } else if (err == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE) {
+  } else if (problem == 1) {
     answer_error(call->response, 400U, "could not set priority on non-existent node");
   } else {
     answer_error(call->response, 400U, PATCH_ERROR);
@@ -1489,9 +1530,10 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
   bool bypass = bypasses(call);
   const femu_rtdb_rules_t *rules = bypass ? NULL : femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
   femu_rtdb_tree_t *tree = NULL;
-  if (rules == NULL) {
+  int route = rest_patch_route(bypass, rules != NULL, rules_mode_allows(call));
+  if (route <= 0) {
     /* Default access is decided before joined path checks, as it was before Rules evaluation was available. */
-    if (!bypass && !rules_mode_allows(call)) {
+    if (route < 0) {
       answer_error(call->response, 401U, "Permission denied");
       return;
     }
@@ -1501,9 +1543,14 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
       return;
     }
   }
-  femu_rtdb_path_t *paths = (femu_rtdb_path_t *)femu_arena_calloc(call->arena, count + 1U, sizeof(*paths));
-  const femu_rtdb_path_t **joined = (const femu_rtdb_path_t **)femu_arena_calloc(call->arena, count + 1U, sizeof(*joined));
-  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)femu_arena_calloc(call->arena, count + 1U, sizeof(*values));
+  size_t slots = rest_selection_slots(count, 0U, SIZE_MAX / sizeof(femu_rtdb_path_t));
+  if (slots == 0U) {
+    answer_too_large(call->response);
+    return;
+  }
+  femu_rtdb_path_t *paths = (femu_rtdb_path_t *)femu_arena_calloc(call->arena, slots, sizeof(*paths));
+  const femu_rtdb_path_t **joined = (const femu_rtdb_path_t **)femu_arena_calloc(call->arena, slots, sizeof(*joined));
+  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)femu_arena_calloc(call->arena, slots, sizeof(*values));
   if (paths == NULL || joined == NULL || values == NULL) {
     answer_too_large(call->response);
     return;
@@ -1532,16 +1579,19 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     }
     femu_rtdb_tree_save_scope(before, &trial);
     femu_rtdb_err_t err = femu_rtdb_tree_update_parsed(&trial, joined, values, count, context);
-    if (err != FEMU_RTDB_OK) {
-      femu_rtdb_tree_destroy(&trial);
-      if (before == &empty) femu_rtdb_tree_destroy(&empty);
-      answer_patch_error(call, err);
-      return;
+    bool allowed = false;
+    if (err == FEMU_RTDB_OK && count != 0U) {
+      femu_rtdb_requester_t who = requester_of(call);
+      allowed = femu_rtdb_rules_can_write(rules, before, &trial, paths, count, &who);
     }
-    femu_rtdb_requester_t who = requester_of(call);
-    if (count != 0U && !femu_rtdb_rules_can_write(rules, before, &trial, paths, count, &who)) {
+    int verdict = rest_patch_trial(err, count, allowed);
+    if (verdict != 1) {
       femu_rtdb_tree_destroy(&trial);
       if (before == &empty) femu_rtdb_tree_destroy(&empty);
+      if (verdict < 0) {
+        answer_patch_error(call, err);
+        return;
+      }
       answer_error(call->response, 401U, "Permission denied");
       return;
     }
@@ -1555,7 +1605,8 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_too_large(call->response);
     return;
   }
-  bool observed = count != 0U && (call->db->sockets != NULL || (call->observer && (call->observer->committed_patch || call->observer->admit)));
+  bool observed = rest_observe_write(count != 0U, call->db->sockets != NULL,
+                                     call->observer && call->observer->committed_patch, call->observer && call->observer->admit);
   femu_rtdb_tree_t original;
   if (rules == NULL) {
     if (observed) femu_rtdb_tree_save_scope(tree, &original);
@@ -1580,17 +1631,18 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
   }
   if (rules != NULL) {
     /* Publish the authorized trial only if the response can be sent. The outer handler reports an oversized response. */
-    if ((call->response->status == 200U || call->response->status == 204U) && response_within_limit(call)) {
+    if (rest_patch_ready(call->response->status, response_within_limit(call))) {
       tree = namespace_tree(call->db, call->ns);
-      if (tree != NULL && count != 0U) {
-        if (observed) {
+      int action = rest_patch_commit(tree != NULL, count, observed);
+      if (action > 0) {
+        if (action == 2) {
           if (!admit_write(call, &call->path, &trial, tree)) return;
           ws_commit_patch(call, paths, count, &trial, tree);
           femu_rtdb_tree_destroy(&trial);
         } else femu_rtdb_tree_restore_scope(tree, &trial);
         return;
       }
-      if (tree == NULL) answer_out_of_memory(call->response);
+      if (action < 0) answer_out_of_memory(call->response);
       else observe_read_permissions(call);
     }
     femu_rtdb_tree_destroy(&trial);
@@ -1599,17 +1651,14 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
 
 /* The body of a write (`body`): false when the answer is already made. */
 static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rtdb_body_t *body) {
-  switch (femu_rtdb_body_read(call->request->body.ptr, call->request->body.len, method,
-                              call->db->options.core.production_shapes, call->arena, body)) {
-    case FEMU_RTDB_BODY_OK: return true;
-    case FEMU_RTDB_BODY_EMPTY: answer_error(call->response, 400U, "No data supplied."); return false;
-    case FEMU_RTDB_BODY_NOT_UTF8:
-      answer_error(call->response, 400U, method == FEMU_RTDB_BODY_PATCH ? PATCH_ERROR : PARSE_ERROR);
-      return false;
-    case FEMU_RTDB_BODY_OOM: break;
-  }
+  femu_rtdb_body_err_t error = femu_rtdb_body_read(call->request->body.ptr, call->request->body.len, method,
+                                                   call->db->options.core.production_shapes, call->arena, body);
   /* A body whose parse does not fit the request's memory is refused as too large. */
-  answer_too_large(call->response);
+  int action = rest_body_action(error, method);
+  if (action == 0) return true;
+  if (action == 1) answer_error(call->response, 400U, "No data supplied.");
+  else if (action > 1) answer_error(call->response, 400U, action == 3 ? PATCH_ERROR : PARSE_ERROR);
+  else answer_too_large(call->response);
   return false;
 }
 
@@ -1626,15 +1675,16 @@ static femu_slice_t default_rules(const rest_call_t *call) {
  * loaded, else the default of the rules mode), a `PUT` loads its body as the namespace's rules. */
 static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice_t method) {
   bool allow_all = call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL;
-  size_t start = 0U, end = raw_path.len;
-  while (start < end && raw_path.ptr[start] == (uint8_t)'/') start++;
-  while (end > start && raw_path.ptr[end - 1U] == (uint8_t)'/') end--;
-  if (!femu_rtdb_access_administers((uint32_t)call->access, allow_all) ||
-      !slice_is(femu_slice_from_bytes(raw_path.ptr + start, end - start), ".settings/rules.json")) {
+  size_t start = femu_rtdb_path_slashes_end(raw_path.ptr, raw_path.len, 0U);
+  size_t end = rest_trim_slashes(raw_path.ptr, raw_path.len, start);
+  bool admin = femu_rtdb_access_administers((uint32_t)call->access, allow_all);
+  bool route = admin && slice_is(femu_slice_from_bytes(raw_path.ptr + start, end - start), ".settings/rules.json");
+  int action = rest_settings_action(admin, route, slice_is(method, "GET"), slice_is(method, "PUT"));
+  if (action == 403) {
     answer_error(call->response, 403U, "Permission denied.");
     return;
   }
-  if (slice_is(method, "GET")) {
+  if (action == 1) {
     femu_slice_t text = default_rules(call);
     (void)femu_rtdb_rules_store_get(call->db->loaded, call->ns, &text);
     reset_answer(call->response);
@@ -1643,29 +1693,27 @@ static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice
     if (!femu_rtdb_text_append(&call->response->body, text.ptr, text.len)) answer_out_of_memory(call->response);
     return;
   }
-  if (slice_is(method, "PUT")) {
+  if (action == 2) {
     static const char k_ok[] = "{\"status\":\"ok\"}";
     char *detail = NULL;
     size_t detail_len = 0U;
-    switch (femu_rtdb_rules_store_set(call->db->loaded, call->ns, call->request->body.ptr, call->request->body.len,
-                                      &detail, &detail_len)) {
-      case FEMU_RTDB_RULES_SET_OK:
-        observe_read_permissions(call);
-        reset_answer(call->response);
-        call->response->status = 200U;
-        json_headers(call->response);
-        if (!femu_rtdb_text_append(&call->response->body, (const uint8_t *)k_ok, sizeof(k_ok) - 1U)) {
-          answer_out_of_memory(call->response);
-        }
-        break;
-      case FEMU_RTDB_RULES_SET_REFUSED: {
-        femu_rtdb_refusal_t refusal = {400U, false, femu_slice_from_bytes((const uint8_t *)detail, detail_len)};
-        answer_refusal(call->response, &refusal);
-        break;
-      }
-      case FEMU_RTDB_RULES_SET_OOM:
+    bool recheck;
+    uint32_t result = femu_rtdb_rules_store_set(call->db->loaded, call->ns, call->request->body.ptr,
+                                                 call->request->body.len, &detail, &detail_len);
+    uint16_t status = rest_rules_result(result, &recheck);
+    if (recheck) {
+      observe_read_permissions(call);
+      reset_answer(call->response);
+      call->response->status = status;
+      json_headers(call->response);
+      if (!femu_rtdb_text_append(&call->response->body, (const uint8_t *)k_ok, sizeof(k_ok) - 1U)) {
         answer_out_of_memory(call->response);
-        break;
+      }
+    } else if (status == 400U) {
+      femu_rtdb_refusal_t refusal = {status, false, femu_slice_from_bytes((const uint8_t *)detail, detail_len)};
+      answer_refusal(call->response, &refusal);
+    } else {
+      answer_out_of_memory(call->response);
     }
     free(detail);
     return;
@@ -1697,20 +1745,17 @@ static bool coverage_html(const femu_rtdb_text_t *report, size_t max_bytes, femu
     return false;
   }
   const uint8_t *p = report->bytes;
-  size_t start = 0;
-  for (size_t i = 0; i < report->len; i++) {
-    const char *escape;
-    size_t width = 1;
-    if (p[i] == '<') escape = "\\u003c";
-    else if (p[i] == '&') escape = "\\u0026";
-    else if (report->len - i >= 3U && p[i] == 0xe2 && p[i+1] == 0x80 && (p[i+2] == 0xa8 || p[i+2] == 0xa9)) {
-      escape = p[i+2] == 0xa8 ? "\\u2028" : "\\u2029";
-      width = 3;
-    } else continue;
-    if (!coverage_append_bounded(out, p + start, i - start, max_bytes, too_large) ||
-        !coverage_append_bounded(out, (const uint8_t *)escape, 6U, max_bytes, too_large)) return false;
-    start = i + width;
-    i = start - 1U;
+  size_t start = 0U, i = 0U;
+  while (i < report->len) {
+    size_t next;
+    int code = rest_html_escape(p, report->len, i, &next);
+    if (code != 0) {
+      const char *escape = code == 1 ? "\\u003c" : (code == 2 ? "\\u0026" : (code == 3 ? "\\u2028" : "\\u2029"));
+      if (!coverage_append_bounded(out, p + start, i - start, max_bytes, too_large) ||
+          !coverage_append_bounded(out, (const uint8_t *)escape, 6U, max_bytes, too_large)) return false;
+      start = next;
+    }
+    i = next;
   }
   return coverage_append_bounded(out, p + start, report->len - start, max_bytes, too_large) &&
          coverage_append_bounded(out, (const uint8_t *)coverage_after, sizeof(coverage_after) - 1U, max_bytes,
@@ -1719,30 +1764,16 @@ static bool coverage_html(const femu_rtdb_text_t *report, size_t max_bytes, femu
 
 static bool coverage_json_string(const femu_rtdb_text_t *report, size_t max_bytes, femu_rtdb_text_t *out,
                                  bool *too_large) {
-  static const char hex[] = "0123456789abcdef";
   if (!coverage_append_bounded(out, (const uint8_t *)"\"", 1U, max_bytes, too_large)) return false;
   const uint8_t *p = report->bytes;
   size_t run = 0U;
-  for (size_t i = 0U; i < report->len; i++) {
-    uint8_t b = p[i];
-    if (b >= 0x20U && b != (uint8_t)'"' && b != (uint8_t)'\\') continue;
+  while (run < report->len) {
+    size_t i = rest_json_run(p, report->len, run);
+    if (i == report->len) break;
     if (i > run && !coverage_append_bounded(out, p + run, i - run, max_bytes, too_large)) return false;
-    char esc[6];
-    size_t elen = 2U;
-    esc[0] = '\\';
-    if (b == (uint8_t)'"') esc[1] = '"';
-    else if (b == (uint8_t)'\\') esc[1] = '\\';
-    else if (b == (uint8_t)'\b') esc[1] = 'b';
-    else if (b == (uint8_t)'\f') esc[1] = 'f';
-    else if (b == (uint8_t)'\n') esc[1] = 'n';
-    else if (b == (uint8_t)'\r') esc[1] = 'r';
-    else if (b == (uint8_t)'\t') esc[1] = 't';
-    else {
-      esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
-      esc[4] = hex[(b >> 4U) & 0x0fU]; esc[5] = hex[b & 0x0fU];
-      elen = 6U;
-    }
-    if (!coverage_append_bounded(out, (const uint8_t *)esc, elen, max_bytes, too_large)) return false;
+    uint8_t esc[6] = {0};
+    size_t elen = rest_json_escape(p[i], esc);
+    if (!coverage_append_bounded(out, esc, elen, max_bytes, too_large)) return false;
     run = i + 1U;
   }
   if (report->len > run && !coverage_append_bounded(out, p + run, report->len - run, max_bytes, too_large)) {
@@ -1771,24 +1802,26 @@ static void answer_coverage(rest_call_t *call, bool html) {
     ok = ok && coverage_json_string(&report, max_bytes, &response->body, &too_large);
   }
   femu_rtdb_text_free(&report);
-  if (!ok) {
-    if (too_large) answer_error(response, 500U, "The answer is larger than this server sends");
-    else answer_out_of_memory(response);
-  }
+  int result = rest_coverage_result(ok, too_large);
+  if (result == 1) answer_error(response, 500U, "The answer is larger than this server sends");
+  if (result < 0) answer_out_of_memory(response);
 }
 
 /* `inspect`: `databases.json` lists every namespace a request reached, the one asked about included. */
 static void handle_inspect(rest_call_t *call, femu_slice_t name, femu_slice_t method) {
-  if (!slice_is(method, "GET")) {
+  bool get = slice_is(method, "GET");
+  int route = rest_inspector(get, get && slice_is(name, "coverage"), get && slice_is(name, "coverage.json"),
+                             get && slice_is(name, "databases.json"), call->db->options.inspect_needs_owner,
+                             call->access == FEMU_RTDB_ACCESS_OWNER);
+  if (route == 405) {
     answer_error(call->response, 405U, "Unsupported request type");
     return;
   }
-  bool coverage = slice_is(name, "coverage.json") || slice_is(name, "coverage");
-  if (!coverage && !slice_is(name, "databases.json")) {
+  if (route == 404) {
     answer_error(call->response, 404U, "404 Not Found");
     return;
   }
-  if (call->db->options.inspect_needs_owner && call->access != FEMU_RTDB_ACCESS_OWNER) {
+  if (route == 401) {
     answer_error(call->response, 401U, "Permission denied");
     return;
   }
@@ -1796,21 +1829,29 @@ static void handle_inspect(rest_call_t *call, femu_slice_t name, femu_slice_t me
     answer_out_of_memory(call->response);
     return;
   }
-  if (coverage) {
-    answer_coverage(call, slice_is(name, "coverage"));
+  if (route != 0) {
+    answer_coverage(call, route == 2);
     return;
   }
   size_t count = call->db->namespace_count;
+  size_t pairs;
+  if (!rest_listing_size(count, SIZE_MAX / sizeof(const femu_rtdb_json_t *), SIZE_MAX / sizeof(femu_rtdb_member_t),
+                         SIZE_MAX / sizeof(femu_rtdb_json_t), &pairs)) {
+    answer_out_of_memory(call->response);
+    return;
+  }
   femu_rtdb_json_t *array = (femu_rtdb_json_t *)femu_arena_calloc(call->arena, 1U, sizeof(*array));
   const femu_rtdb_json_t **items = (const femu_rtdb_json_t **)femu_arena_alloc(call->arena, count * sizeof(*items));
-  femu_rtdb_json_t *nodes = (femu_rtdb_json_t *)femu_arena_calloc(call->arena, count * 2U, sizeof(*nodes));
+  femu_rtdb_json_t *nodes = (femu_rtdb_json_t *)femu_arena_calloc(call->arena, pairs, sizeof(*nodes));
   femu_rtdb_member_t *members = (femu_rtdb_member_t *)femu_arena_alloc(call->arena, count * sizeof(*members));
   if (array == NULL || items == NULL || nodes == NULL || members == NULL) {
     answer_out_of_memory(call->response);
     return;
   }
   for (size_t i = 0U; i < count; i++) {
-    femu_rtdb_json_t *text = &nodes[2U * i], *object = &nodes[2U * i + 1U];
+    size_t object_index;
+    size_t text_index = rest_listing_nodes(i, count, pairs, &object_index);
+    femu_rtdb_json_t *text = &nodes[text_index], *object = &nodes[object_index];
     text->kind = FEMU_RTDB_JSON_STRING;
     text->text = call->db->namespaces[i]->name;
     text->text_len = call->db->namespaces[i]->name_len;
@@ -1834,26 +1875,27 @@ static void handle_inspect(rest_call_t *call, femu_slice_t name, femu_slice_t me
 /* --- One request --- */
 
 /* `condition`: the conditional header of a request, refused on the methods the official emulator refuses it on. */
-static bool read_condition(rest_call_t *call, femu_slice_t method, femu_rtdb_refusal_t *refusal) {
+static bool read_condition(rest_call_t *call, int method, femu_rtdb_refusal_t *refusal) {
   femu_slice_t if_match, if_none_match;
   bool has_match = request_header(call->request, "if-match", &if_match);
   bool has_none = request_header(call->request, "if-none-match", &if_none_match);
-  if (has_match && (slice_is(method, "GET") || slice_is(method, "PATCH") || slice_is(method, "POST"))) {
+  int condition = rest_condition(method, has_match, has_none);
+  if (condition == -1) {
     refusal->status = 400U;
     refusal->plain = false;
     refusal->message = femu_slice_from_cstr("The 'if-match' header is not supported with GET, PATCH or POST requests");
     return false;
   }
-  if (has_none && (slice_is(method, "DELETE") || slice_is(method, "PATCH") || slice_is(method, "POST"))) {
+  if (condition == -2) {
     refusal->status = 400U;
     refusal->plain = false;
     refusal->message =
         femu_slice_from_cstr("The 'if-none-match' header is not supported with PUT, POST, PATCH or DELETE requests");
     return false;
   }
-  call->has_if_match = has_match;
-  call->has_if_none_match = !has_match && has_none;
-  call->condition_tag = has_match ? if_match : if_none_match;
+  call->has_if_match = condition == 1;
+  call->has_if_none_match = condition == 2;
+  if (condition != 0) call->condition_tag = condition == 1 ? if_match : if_none_match;
   return true;
 }
 
@@ -1867,7 +1909,7 @@ static bool check_index(rest_call_t *call, const femu_rtdb_query_t *query, femu_
     size_t count = 0U, spec_len = strlen(spec);
     const femu_rtdb_rules_name_t *names = femu_rtdb_rules_index_on(rules, &call->path, &count);
     for (size_t i = 0U; i < count; i++) {
-      if (names[i].len == spec_len && (spec_len == 0U || memcmp(names[i].text, spec, spec_len) == 0)) return true;
+      if (femu_rtdb_bytes_is(names[i].text, names[i].len, (const uint8_t *)spec, spec_len)) return true;
     }
   } else if (index_declared(call->db, call->ns, &call->path, spec)) {
     return true;
@@ -1875,7 +1917,8 @@ static bool check_index(rest_call_t *call, const femu_rtdb_query_t *query, femu_
   size_t shown_len = femu_rtdb_path_format(&call->path, shown, sizeof(shown));
   int n = snprintf(text, sizeof(text), "Index not defined, add \".indexOn\": \"%s\", for path \"%.*s\", to the rules", spec,
                    (int)shown_len, shown);
-  uint8_t *copy = n > 0 ? (uint8_t *)femu_arena_alloc(call->arena, (size_t)n + 1U) : NULL;
+  size_t size = (size_t)rest_diagnostic_size(n, sizeof(text));
+  uint8_t *copy = size == 0U ? NULL : (uint8_t *)femu_arena_alloc(call->arena, size);
   refusal->status = 0U;
   refusal->plain = false;
   if (copy == NULL) return false;
@@ -1893,7 +1936,8 @@ static void dispatch(rest_call_t *call) {
   femu_rtdb_refusal_t refusal = {0U, false, {NULL, 0U}};
   size_t authorization_count = 0U;
   for (size_t i = 0U; i < request->header_count; i++) {
-    if (header_is_lit(request->headers[i].name, "authorization")) authorization_count++;
+    bool matches = header_is_lit(request->headers[i].name, "authorization");
+    authorization_count = rest_authorizations(authorization_count, i, request->header_count, matches);
   }
   if (!femu_rtdb_check_ambiguity(request->target, authorization_count, call->arena, &refusal)) {
     answer_refusal(call->response, &refusal);
@@ -1902,17 +1946,15 @@ static void dispatch(rest_call_t *call) {
   /* The method, `X-HTTP-Method-Override` first, in upper case. */
   femu_slice_t raw_method = request->method, host, value, authorization;
   (void)request_header(request, "x-http-method-override", &raw_method);
-  uint8_t *upper = (uint8_t *)femu_arena_alloc(call->arena, raw_method.len + 1U);
+  size_t method_size = rest_selection_slots(raw_method.len, 0U, SIZE_MAX);
+  uint8_t *upper = method_size == 0U ? NULL : (uint8_t *)femu_arena_alloc(call->arena, method_size);
   femu_rtdb_params_t *params = (femu_rtdb_params_t *)femu_arena_alloc(call->arena, sizeof(*params));
   femu_slice_t raw_path;
   if (upper == NULL || params == NULL) {
     answer_out_of_memory(call->response);
     return;
   }
-  for (size_t i = 0U; i < raw_method.len; i++) {
-    uint8_t b = raw_method.ptr[i];
-    upper[i] = (b >= (uint8_t)'a' && b <= (uint8_t)'z') ? (uint8_t)(b - 32U) : b;
-  }
+  rest_method_upper(raw_method.ptr, raw_method.len, upper);
   femu_slice_t method = femu_slice_from_bytes(upper, raw_method.len);
   if (!femu_rtdb_split_target(request->target, call->arena, &raw_path, params)) {
     answer_out_of_memory(call->response);
@@ -1932,7 +1974,8 @@ static void dispatch(rest_call_t *call) {
     return;
   }
   call->ns = femu_slice_from_bytes(ns, ns_len);
-  if (slice_is(method, "OPTIONS")) {
+  int operation = rest_method(method.ptr, method.len);
+  if (operation == 6) {
     reset_answer(call->response);
     call->response->status = 200U;
     add_header(call->response, "Allow", ALLOWED_METHODS);
@@ -1940,9 +1983,8 @@ static void dispatch(rest_call_t *call) {
     add_header(call->response, "Access-Control-Allow-Origin", "*");
     return;
   }
-  bool is_get = slice_is(method, "GET"), is_put = slice_is(method, "PUT"), is_post = slice_is(method, "POST");
-  bool is_patch = slice_is(method, "PATCH"), is_delete = slice_is(method, "DELETE");
-  if (!is_get && !is_put && !is_post && !is_patch && !is_delete) {
+  bool is_get = operation == 1, is_put = operation == 2, is_post = operation == 3, is_delete = operation == 5;
+  if (operation == 0) {
     answer_error(call->response, 405U, "Unsupported request type");
     return;
   }
@@ -1981,7 +2023,7 @@ static void dispatch(rest_call_t *call) {
   bool has_authorization = request_header(request, "authorization", &authorization);
   if ((writing && !femu_rtdb_check_write_size_limit(params, options->core.production_shapes, &refusal)) ||
       !femu_rtdb_check_disable_triggers(params, writing, has_authorization, authorization, &refusal) ||
-      !read_condition(call, method, &refusal) || !femu_rtdb_output(params, writing, &call->output, &refusal)) {
+      !read_condition(call, operation, &refusal) || !femu_rtdb_output(params, writing, &call->output, &refusal)) {
     answer_refusal(call->response, &refusal);
     return;
   }
@@ -1993,17 +2035,17 @@ static void dispatch(rest_call_t *call) {
   }
   bool conditional = call->has_if_match || call->has_if_none_match;
   bool has_query = femu_rtdb_has_query(params);
-  bool read_shape = !writing && (call->output.shallow || has_query);
   /* A silent PUT with if-none-match is answered (204, or 412 with the value); a silent read or if-match write is
    * refused, as by the official emulator. */
-  bool silent_refused = call->output.silent && !(is_put && call->has_if_none_match);
-  if (conditional && (silent_refused || read_shape)) {
+  int conflict = rest_parameter_conflict(writing, is_put, call->has_if_match, call->has_if_none_match,
+                                         call->output.silent, call->output.shallow, has_query);
+  if (conflict == 1) {
     answer_error(call->response, 400U,
                  "Mixing 'shallow', querying parameters or 'print=silent' and if-match or if-none-match requests is not "
                  "supported");
     return;
   }
-  if (writing && has_query) {
+  if (conflict == 2) {
     answer_error(call->response, 400U, "Querying related parameters not supported on this request type");
     return;
   }
@@ -2030,12 +2072,11 @@ static void dispatch(rest_call_t *call) {
   }
   /* An event stream whose query only orders loads all the data, and the official emulator follows it as a plain
    * stream: judged without the query, needing no index. */
-  if (has_query && streaming && !query->start.present && !query->end.present && query->limit_kind == FEMU_RTDB_LIMIT_NONE) {
-    has_query = false;
+  if (has_query) {
+    has_query = rest_keep_query(streaming, query->start.present, query->end.present, query->limit_kind != FEMU_RTDB_LIMIT_NONE);
   }
   /* The rules come before the index (the official emulator's order). */
-  femu_rtdb_read_kind_t kind =
-      streaming ? FEMU_RTDB_READ_STREAM : call->output.shallow ? FEMU_RTDB_READ_CHECK : FEMU_RTDB_READ_GET;
+  femu_rtdb_read_kind_t kind = (femu_rtdb_read_kind_t)rest_read_kind(streaming, call->output.shallow);
   if (!writing && !may_read(call, has_query ? query : NULL, kind)) {
     refuse_read(&refusal, streaming);
     answer_refusal(call->response, &refusal);
@@ -2087,12 +2128,14 @@ void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_
   call.arena = &arena;
   db->last_now_ms = now_ms;
   call.now_ms = now_ms;
-  size_t path_len = 0U;
-  while (path_len < request->target.len && request->target.ptr[path_len] != (uint8_t)'?') path_len++;
-  if (remote && femu_rtdb_names_settings(femu_slice_from_bytes(request->target.ptr, path_len), &arena)) {
+  size_t path_len = rest_path_end(request->target.ptr, request->target.len);
+  bool settings = remote && femu_rtdb_names_settings(femu_slice_from_bytes(request->target.ptr, path_len), &arena);
+  bool escaped = !settings && femu_rtdb_escapes_well_formed(request->target.ptr, request->target.len);
+  int entry = rest_entry(remote, settings, escaped);
+  if (entry == 403) {
     /* The rules route answers loopback peers only. */
     answer_error(response, 403U, REMOTE_REFUSAL);
-  } else if (!femu_rtdb_escapes_well_formed(request->target.ptr, request->target.len)) {
+  } else if (entry == 400) {
     answer_malformed_escape(response, request->target, db->options.core.production_shapes);
   } else {
     dispatch(&call);

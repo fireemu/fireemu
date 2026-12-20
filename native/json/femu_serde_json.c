@@ -126,6 +126,93 @@ static size_t sj_unit_width(uint32_t v)
   return v < 128U ? 1U : (v < 2048U ? 2U : 3U);
 }
 
+_include_pulse(FemuSerdeEscape,
+  module S = FStar.Seq
+  module G = FemuSerdeGrammar
+  (* The return code, the position after the escape, and the number of bytes appended to the decoded string. *)
+  let unicode (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) : (nat & nat & nat) =
+    if n < i + 4 then (4, n, 0)
+    else if G.hex4_bad s i then (12, i + 4, 0)
+    else let v = G.hex4 s i in
+    if v >= 56320 && v <= 57343 then (20, i + 4, 0)
+    else if v < 55296 || v > 56319 then (0, i + 4, (if v < 128 then 1 else if v < 2048 then 2 else 3))
+    else if n = i + 4 then (4, n, 0)
+    else if G.byte s (i + 4) <> 92 then (23, i + 5, 0)
+    else if n = i + 5 then (4, n, 0)
+    else if G.byte s (i + 5) <> 117 then (23, i + 6, 0)
+    else if n < i + 10 then (4, n, 0)
+    else if G.hex4_bad s (i + 6) then (12, i + 10, 0)
+    else let low = G.hex4 s (i + 6) in
+    if low < 56320 || low > 57343 then (20, i + 10, 0)
+    else (0, i + 10, 4)
+  let escape (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) : (nat & nat & nat) =
+    if i >= n then (4, n, 0)
+    else let c = G.byte s i in
+    if c = 117 then unicode s n (i + 1)
+    else if c = 34 || c = 92 || c = 47 || c = 98 || c = 102 || c = 110 || c = 114 || c = 116 then (0, i + 1, 1)
+    else (12, i + 1, 0)
+);
+
+/* Read the four digits following a Unicode escape introducer and any required second escape. A bad digit consumes its entire group, a broken introducer only up to its first wrong byte. */
+static uint8_t sj_hex4(_array const uint8_t *p, size_t n, size_t i, _out size_t *end, _out size_t *width)
+  _requires(i <= n && n <= p._length)
+  _ensures(i <= *end && *end <= n && *width <= *end - i)
+  _ensures(return == 0 ==> *width > 0 && *width <= 4)
+  _ensures(return != 0 ==> *width == 0)
+  _ensures((_Bool)_inline_pulse(FemuSerdeEscape.unicode (reveal val_p) (SizeT.v $(n)) (SizeT.v $(i)) ==
+                                (UInt8.v $(return), SizeT.v $(*end), SizeT.v $(*width))))
+{
+  *width = 0U;
+  *end = n;
+  uint32_t v = 0U;
+  uint8_t status = sj_hex4_value(p, n, i, &v);
+  if (status == 1U) return 4U;
+  *end = i + 4U;
+  if (status == 2U) return 12U;
+  if (v >= 0xDC00U && v <= 0xDFFFU) return 20U;
+  if (v < 0xD800U || v > 0xDBFFU) {
+    *width = sj_unit_width(v);
+    return 0U;
+  }
+  if (n - i == 4U) return 4U;
+  *end = i + 5U;
+  if (p[i + 4U] != 92U) return 23U;
+  if (n - i == 5U) return 4U;
+  *end = i + 6U;
+  if (p[i + 5U] != 117U) return 23U;
+  uint32_t low = 0U;
+  uint8_t second = sj_hex4_value(p, n, i + 6U, &low);
+  if (second == 1U) {
+    *end = n;
+    return 4U;
+  }
+  *end = i + 10U;
+  if (second == 2U) return 12U;
+  if (low < 0xDC00U || low > 0xDFFFU) return 20U;
+  *width = 4U;
+  return 0U;
+}
+
+/* Read one escape after the backslash, including the byte responsible for the first error. */
+static uint8_t sj_escape(_array const uint8_t *p, size_t n, size_t i, _out size_t *end, _out size_t *width)
+  _requires(i <= n && n <= p._length)
+  _ensures(i <= *end && *end <= n && *width <= *end - i)
+  _ensures(return == 0 ==> *width > 0 && *width <= 4)
+  _ensures(return != 0 ==> *width == 0)
+  _ensures((_Bool)_inline_pulse(FemuSerdeEscape.escape (reveal val_p) (SizeT.v $(n)) (SizeT.v $(i)) ==
+                                (UInt8.v $(return), SizeT.v $(*end), SizeT.v $(*width))))
+{
+  *width = 0U;
+  *end = n;
+  if (i == n) return 4U;
+  uint8_t e = p[i];
+  if (e == 117U) return sj_hex4(p, n, i + 1U, end, width);
+  *end = i + 1U;
+  if (!sj_simple_escape(e)) return 12U;
+  *width = 1U;
+  return 0U;
+}
+
 static uint8_t sj_ident_byte(uint8_t first, size_t k)
   _requires(k < 4)
   _ensures((_Bool)_inline_pulse(UInt8.v $(return) == FemuSerdeGrammar.ident_byte (UInt8.v $(first)) (SizeT.v $(k))))
@@ -498,20 +585,9 @@ static bool sj_number(sj_t *s, size_t start) {
   return true;
 }
 
-/* `SliceRead::decode_hex_escape`: fewer than four bytes left is EOF (at the end); otherwise all four are consumed
- * before a bad digit is reported. */
-static bool sj_hex4(sj_t *s, uint32_t *out) {
-  uint32_t v = 0U;
-  uint8_t status = sj_hex4_value(s->p, s->n, s->i, &v);
-  if (status == 1U) {
-    s->i = s->n;
-    return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
-  }
-  s->i += 4U;
-  if (status == 2U) return sj_error(s, FEMU_SERDE_INVALID_ESCAPE);
-  *out = v;
-  return true;
-}
+_Static_assert(FEMU_SERDE_EOF_WHILE_PARSING_STRING == 4 && FEMU_SERDE_INVALID_ESCAPE == 12 &&
+               FEMU_SERDE_LONE_LEADING_SURROGATE_IN_HEX_ESCAPE == 20 && FEMU_SERDE_UNEXPECTED_END_OF_HEX_ESCAPE == 23,
+               "the error codes returned by sj_escape");
 
 /* `parse_str` after the opening quote. serde_json copies the raw runs and the decoded escapes into one buffer and checks
  * it as UTF-8 when the string closes; the error points at the first invalid byte by stepping back from the closing
@@ -541,30 +617,10 @@ static bool sj_string(sj_t *s) {
       return false;
     }
     if (ch == '\\') {
-      s->i++;
-      if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
-      uint8_t e = s->p[s->i++];
-      if (e == 'u') {
-        uint32_t v;
-        if (!sj_hex4(s, &v)) return false;
-        if (v >= 0xDC00U && v <= 0xDFFFU) return sj_error(s, FEMU_SERDE_LONE_LEADING_SURROGATE_IN_HEX_ESCAPE);
-        if (v >= 0xD800U && v <= 0xDBFFU) {
-          if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
-          if (s->p[s->i++] != '\\') return sj_error(s, FEMU_SERDE_UNEXPECTED_END_OF_HEX_ESCAPE);
-          if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
-          if (s->p[s->i++] != 'u') return sj_error(s, FEMU_SERDE_UNEXPECTED_END_OF_HEX_ESCAPE);
-          uint32_t low;
-          if (!sj_hex4(s, &low)) return false;
-          if (low < 0xDC00U || low > 0xDFFFU) return sj_error(s, FEMU_SERDE_LONE_LEADING_SURROGATE_IN_HEX_ESCAPE);
-          decoded += 4U;
-        } else {
-          decoded += sj_unit_width(v);
-        }
-      } else if (!sj_simple_escape(e)) {
-        return sj_error(s, FEMU_SERDE_INVALID_ESCAPE);
-      } else {
-        decoded += 1U;
-      }
+      size_t width;
+      uint8_t status = sj_escape(s->p, s->n, s->i + 1U, &s->i, &width);
+      if (status != 0U) return sj_error(s, (femu_serde_code_t)status);
+      decoded += width;
       run = s->i;
       continue;
     }

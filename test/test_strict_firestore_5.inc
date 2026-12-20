@@ -653,6 +653,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_partition_grpc_refusals(v
     CHECK(strcmp(msg, "Property masks are not supported.") == 0);
     CHECK(mf_partition(&e, kRestProjected) == 400U);
     CHECK(mf_message_is(&e, "Property masks are not supported."));
+    CHECK(mf_partition(&e, "{\"structuredQuery\":{\"from\":[{\"allDescendants\":true}],"
+                           "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"score\"},\"op\":\"EQUAL\","
+                           "\"value\":{\"integerValue\":\"1\"}}}},\"partitionCount\":\"2\"}") == 400U);
+    CHECK(mf_message_is(&e, "kind is required for filter: score"));
+    /* z repeats first in request order, even though a sorts ahead of z. */
+    CHECK(mf_partition(&e, "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\",\"allDescendants\":true}],"
+                           "\"orderBy\":[{\"field\":{\"fieldPath\":\"z\"}},{\"field\":{\"fieldPath\":\"a\"}},"
+                           "{\"field\":{\"fieldPath\":\"z\"}},{\"field\":{\"fieldPath\":\"a\"}}]},\"partitionCount\":\"2\"}") == 400U);
+    CHECK(mf_message_is(&e, "order by clause cannot contain duplicate fields z"));
     e.svc.profile.kind = FEMU_PROFILE_EMULATOR;
   }
 

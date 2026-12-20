@@ -28,6 +28,13 @@
 #include "femu_rtdb_rules_parse_scan.h"
 #include "femu_rtdb_rules_punct_scan.h"
 #include "femu_rtdb_rules_token_scan.h"
+#include "femu_rtdb_rules_file_scan.h"
+#include "femu_rtdb_rules_lexer_scan.h"
+#include "femu_rtdb_rules_output_scan.h"
+#include "femu_rtdb_rules_parser_scan.h"
+#include "femu_rtdb_rules_shape_scan.h"
+#include "femu_rtdb_rules_sizing_scan.h"
+#include "femu_rtdb_rules_state_scan.h"
 
 /* --- Character classes --- */
 
@@ -72,9 +79,6 @@ static bool is_octal_digit(uint32_t c)
 #define PUNCT_COUNT ((uint8_t)FEMU_RTDB_RULES_PUNCT_COUNT)
 #define PUNCT_TEXT(name, text) text,
 static const char *const kPunct[FEMU_RTDB_RULES_PUNCT_COUNT] = {FEMU_RTDB_RULES_PUNCTS(PUNCT_TEXT)};
-
-/* The characters the reader takes as (the start of) a punctuator. */
-static const char kPunctuatorChars[] = ";[](){},?:.|^&=!<>*/%~+-@";
 
 /* The words the reader treats as keywords: a name spelling one with a `\u` escape has its last character escaped
  * again (`true` is the name `true`), as Rhino 1.7R4 does. */
@@ -201,7 +205,7 @@ static void refuse(parser_t *p, size_t at, size_t end, char *message) {
     fail_oom(p);
     return;
   }
-  bool better = !p->refused || at < p->refusal_at || (at == p->refusal_at && end > p->refusal_end);
+  bool better = femu_rtdb_parser_refusal(p->refused, p->refusal_at, p->refusal_end, at, end);
   if (!better) {
     free(message);
     return;
@@ -215,15 +219,14 @@ static void refuse(parser_t *p, size_t at, size_t end, char *message) {
 
 static bool pool_reserve(parser_t *p, size_t extra) {
   if (p->failed) return false;
-  size_t need = (size_t)p->pool_len + extra;
-  if (need > UINT32_MAX / 2U) {
+  size_t need = femu_rtdb_lexer_pool_need(p->pool_len, extra, SIZE_MAX);
+  if (need == 0U) {
     fail_oom(p);
     return false;
   }
   if (need <= p->pool_cap) return true;
-  size_t cap = p->pool_cap == 0U ? 64U : (size_t)p->pool_cap * 2U;
-  while (cap < need) cap *= 2U;
-  uint8_t *grown = (uint8_t *)femu_rtdb_rules_realloc(p->pool, cap);
+  size_t cap = femu_rtdb_rules_buffer_cap(p->pool_cap, 64U, need, UINT32_MAX);
+  uint8_t *grown = cap == 0U ? NULL : (uint8_t *)femu_rtdb_rules_realloc(p->pool, cap);
   if (grown == NULL) {
     fail_oom(p);
     return false;
@@ -242,33 +245,14 @@ static bool pool_push_byte(parser_t *p, uint8_t byte) {
 /* Appends the UTF-8 of `cp`; a surrogate is written as its three bytes (WTF-8). */
 static bool pool_push_cp(parser_t *p, uint32_t cp) {
   if (!pool_reserve(p, 4U)) return false;
-  uint8_t *out = p->pool + p->pool_len;
-  if (cp < 0x80U) {
-    out[0] = (uint8_t)cp;
-    p->pool_len += 1U;
-  } else if (cp < 0x800U) {
-    out[0] = (uint8_t)(0xC0U | (cp >> 6));
-    out[1] = (uint8_t)(0x80U | (cp & 0x3FU));
-    p->pool_len += 2U;
-  } else if (cp < 0x10000U) {
-    out[0] = (uint8_t)(0xE0U | (cp >> 12));
-    out[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
-    p->pool_len += 3U;
-  } else {
-    out[0] = (uint8_t)(0xF0U | (cp >> 18));
-    out[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
-    out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
-    p->pool_len += 4U;
-  }
+  p->pool_len += femu_rtdb_lexer_utf8(cp, p->pool + p->pool_len);
   return true;
 }
 
 static bool units_push(parser_t *p, size_t *len, uint32_t unit) {
   if (*len == p->unit_cap) {
-    size_t cap = p->unit_cap == 0U ? 32U : p->unit_cap * 2U;
-    uint16_t *grown = (uint16_t *)femu_rtdb_rules_realloc(p->units, cap * sizeof(*grown));
+    size_t cap = femu_rtdb_rules_grow(p->unit_cap, 32U, SIZE_MAX / sizeof(*p->units));
+    uint16_t *grown = cap == 0U ? NULL : (uint16_t *)femu_rtdb_rules_realloc(p->units, cap * sizeof(*grown));
     if (grown == NULL) {
       fail_oom(p);
       return false;
@@ -282,15 +266,15 @@ static bool units_push(parser_t *p, size_t *len, uint32_t unit) {
 
 /* Appends the UTF-16 units of the scalar value `cp`. */
 static bool units_push_cp(parser_t *p, size_t *len, uint32_t cp) {
-  if (cp < 0x10000U) return units_push(p, len, cp);
-  uint32_t v = cp - 0x10000U;
-  return units_push(p, len, 0xD800U + (v >> 10)) && units_push(p, len, 0xDC00U + (v & 0x3FFU));
+  uint32_t first, last;
+  bool pair = femu_rtdb_lexer_split(cp, &first, &last);
+  return units_push(p, len, first) && (!pair || units_push(p, len, last));
 }
 
 static bool scratch_push(parser_t *p, size_t *len, uint32_t c) {
   if (*len == p->scratch_cap) {
-    size_t cap = p->scratch_cap == 0U ? 32U : p->scratch_cap * 2U;
-    uint32_t *grown = (uint32_t *)femu_rtdb_rules_realloc(p->scratch, cap * sizeof(*grown));
+    size_t cap = femu_rtdb_rules_grow(p->scratch_cap, 32U, SIZE_MAX / sizeof(*p->scratch));
+    uint32_t *grown = cap == 0U ? NULL : (uint32_t *)femu_rtdb_rules_realloc(p->scratch, cap * sizeof(*grown));
     if (grown == NULL) {
       fail_oom(p);
       return false;
@@ -332,15 +316,22 @@ static void skip_format(parser_t *p)
 
 /* Skips white space and comments, which JavaScript reads anywhere: `//` to the end of the line and block comments.
  * The reader skips format characters while it reads the comment marks too. */
-static bool skip_space(parser_t *p) {
+static bool skip_space(parser_t *p)
+  _requires(p->chars._length == p->n && p->at <= p->n)
+  _ensures(p->n == _old(p->n) && p->chars._length == p->n)
+  _ensures(_old(p->at) <= p->at && p->at <= p->n)
+  _ensures(!return ==> (p->at == _old(p->at) && p->newline == _old(p->newline)))
+  _ensures((_Bool)_inline_pulse((if $(return) then SizeT.v $(p->at) else (-1)) =
+                                 RtdbRulesLex.space_end PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(_old(p->at)))))
+  _ensures((_Bool)_inline_pulse($(return) ==> ((if $(p->newline) then 1 else 0) =
+                                 (if $(_old(p->newline)) then 1 else RtdbRulesLex.space_newline PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(_old(p->at)))))))
+{
   bool newline;
   bool closed;
   size_t end = femu_rtdb_lex_space_end(p->chars, p->n, p->at, &newline, &closed);
-  if (!closed) {
-    fail_at(p, p->n, "unterminated comment");
-    return false;
-  }
-  if (newline) p->newline = true;
+  if (!closed) return false;
+  bool had_newline = p->newline;
+  p->newline = had_newline || newline;
   p->at = end;
   return true;
 }
@@ -424,16 +415,14 @@ static bool lex_number(parser_t *p, size_t start, token_t *out) {
     }
     size_t count = lex_digits(p, 10U);
     if (p->failed) return false;
-    for (size_t i = 0U; i < count; i++) {
-      uint8_t digit = p->pool[mark + i];
-      if (digit == '8' || digit == '9') {
+    if (count != 0U) {
+      size_t bad = femu_rtdb_lexer_bad_octal(p->pool + mark, count);
+      if (bad < count) {
         /* The official emulator refuses what its reader only warns about. */
         fail_owned(p, p->at, false,
-                   format_message("illegal octal literal digit %c; interpreting it as a decimal digit", (int)digit));
+                   format_message("illegal octal literal digit %c; interpreting it as a decimal digit", (int)p->pool[mark + bad]));
         return false;
       }
-    }
-    if (count != 0U) {
       out->number = femu_rtdb_rules_radix_value(p->pool + mark, count, 8U);
       p->pool_len = mark;
       return true;
@@ -441,14 +430,16 @@ static bool lex_number(parser_t *p, size_t start, token_t *out) {
     p->at = saved;
   }
   (void)lex_digits(p, 10U);
+  if (p->failed) return false;
   if (lex_next_is(p, '.', '.') != 0U) {
-    pool_push_byte(p, (uint8_t)'.');
+    if (!pool_push_byte(p, (uint8_t)'.')) return false;
     (void)lex_digits(p, 10U);
+    if (p->failed) return false;
   }
   if (lex_next_is(p, 'e', 'E') != 0U) {
-    pool_push_byte(p, (uint8_t)'e');
+    if (!pool_push_byte(p, (uint8_t)'e')) return false;
     uint32_t sign = lex_next_is(p, '+', '-');
-    if (sign != 0U) pool_push_byte(p, (uint8_t)sign);
+    if (sign != 0U && !pool_push_byte(p, (uint8_t)sign)) return false;
     size_t exponent = lex_digits(p, 10U);
     if (p->failed) return false;
     if (exponent == 0U) {
@@ -472,11 +463,11 @@ static bool units_to_pool(parser_t *p, size_t len, bool *lone) {
   *lone = false;
   for (size_t i = 0U; i < len; i++) {
     uint32_t unit = p->units[i];
-    if (unit >= 0xD800U && unit <= 0xDBFFU && i + 1U < len && p->units[i + 1U] >= 0xDC00U &&
-        p->units[i + 1U] <= 0xDFFFU) {
+    uint8_t kind = femu_rtdb_lexer_units(p->units, len, i);
+    if (kind == FEMU_RTDB_LEX_PAIR) {
       unit = femu_rtdb_rules_surrogate_pair(unit, p->units[i + 1U]);
       i++;
-    } else if (unit >= 0xD800U && unit <= 0xDFFFU) {
+    } else if (kind == FEMU_RTDB_LEX_LONE) {
       *lone = true;
     }
     if (!pool_push_cp(p, unit)) return false;
@@ -496,13 +487,14 @@ static bool lex_string(parser_t *p, size_t start, uint32_t quote, token_t *out) 
       return false;
     }
     uint32_t c = p->chars[p->at++];
-    if (c == quote) break;
-    if (is_line_terminator(c)) {
+    uint8_t action = femu_rtdb_lexer_string_step(c, quote);
+    if (action == FEMU_RTDB_LEX_CLOSER) break;
+    if (action == FEMU_RTDB_LEX_NEWLINE) {
       /* A line ends the literal there (the reader has read the terminator: see on_line). */
       fail_at(p, p->at, "unterminated string literal");
       return false;
     }
-    if (c != '\\') {
+    if (action == FEMU_RTDB_LEX_ORDINARY) {
       /* A format character in the body is kept, as there. */
       if (!units_push_cp(p, &len, c)) return false;
       continue;
@@ -524,19 +516,7 @@ static bool lex_string(parser_t *p, size_t start, uint32_t quote, token_t *out) 
       continue;
     }
     uint32_t code;
-    if (escaped == 'n') {
-      code = '\n';
-    } else if (escaped == 't') {
-      code = '\t';
-    } else if (escaped == 'r') {
-      code = '\r';
-    } else if (escaped == 'b') {
-      code = 0x8U;
-    } else if (escaped == 'f') {
-      code = 0xCU;
-    } else if (escaped == 'v') {
-      code = 0xBU;
-    } else if (escaped == 'u' || escaped == 'x') {
+    if (escaped == 'u' || escaped == 'x') {
       uint32_t digits[4];
       size_t count;
       if (!femu_rtdb_lex_hex(p->chars, p->n, p->at, escaped == 'u' ? 4U : 2U, digits, &count, &code, &p->at)) {
@@ -549,13 +529,11 @@ static bool lex_string(parser_t *p, size_t start, uint32_t quote, token_t *out) 
     } else if (is_octal_digit(escaped)) {
       /* Up to three octal digits, at most \377. The reader looks one character past the escape, so format characters
        * after it are gone too. */
-      size_t longest = escaped <= '3' ? 3U : 2U;
       size_t taken = 1U;
       code = escaped - '0';
       for (;;) {
         skip_format(p);
-        if (has_char(p, p->at) && is_octal_digit(p->chars[p->at]) && taken < longest) {
-          code = code * 8U + (p->chars[p->at] - '0');
+        if (has_char(p, p->at) && femu_rtdb_lexer_octal_step(p->chars[p->at], taken, &code)) {
           p->at++;
           taken++;
         } else {
@@ -563,7 +541,7 @@ static bool lex_string(parser_t *p, size_t start, uint32_t quote, token_t *out) 
         }
       }
     } else {
-      code = escaped;
+      code = escaped == 'v' ? 11U : femu_rtdb_file_escape(escaped);
     }
     if (!units_push_cp(p, &len, code)) return false;
   }
@@ -668,9 +646,9 @@ static uint32_t regex_check_anchors(_array const uint32_t *pattern, size_t len)
 }
 
 typedef struct {
-  const uint32_t *chars;
+  _plain const uint32_t *chars;
   size_t n;
-  char *error; /* owned; set with `failed` */
+  _plain char *error; /* owned; set with `failed` */
   bool failed;
 } shape_t;
 
@@ -952,8 +930,8 @@ static void shape_scan(shape_t *s) {
       shape_fail(s, format_message(REGEX_ILLEGAL "unexpected end-of-string"));
       return;
     }
-    uint32_t c = s->chars[i];
-    if (c == '[') {
+    uint8_t atom = femu_rtdb_shape_atom(s->chars, s->n, i);
+    if (atom == FEMU_RTDB_ATOM_CLASS) {
       i++;
       if (shape_is(s->chars, s->n, i, '^')) i++;
       for (;;) {
@@ -971,17 +949,16 @@ static void shape_scan(shape_t *s) {
         return;
       }
       i++;
-    } else if (c == '(' && shape_is(s->chars, s->n, i + 1U, ')')) {
+    } else if (atom == FEMU_RTDB_ATOM_EMPTY) {
       i += 2U;
-    } else if (c == '(') {
+    } else if (atom == FEMU_RTDB_ATOM_GROUP) {
       depth++;
       i++;
       continue;
-    } else if (c == '\\') {
-      if (i + 1U >= s->n) {
-        shape_fail(s, format_message(REGEX_ILLEGAL "unexpected end-of-string"));
-        return;
-      }
+    } else if (atom == FEMU_RTDB_ATOM_SHORT) {
+      shape_fail(s, format_message(REGEX_ILLEGAL "unexpected end-of-string"));
+      return;
+    } else if (atom == FEMU_RTDB_ATOM_ESCAPE) {
       if (shape_names_whitespace(s->chars, s->n, i)) whitespace_class = true;
       i += 2U;
     } else {
@@ -1001,25 +978,26 @@ static void shape_scan(shape_t *s) {
         shape_fail(s, format_message(REGEX_ILLEGAL "expected '}' at position %zu", at));
         return;
       }
-      if (i >= s->n) {
-        if (depth != 0U) {
-          shape_fail(s, format_message(REGEX_ILLEGAL "expected ')' at position %zu", i));
-        } else if (whitespace_class) {
-          shape_fail(s, format_message(REGEX_ILLEGAL "'whitespacechar' not found"));
-        }
-        return;
-      }
-      if (s->chars[i] == '|') {
-        i++;
-      } else if (s->chars[i] == ')') {
-        if (depth == 0U) {
-          shape_fail(s, format_message(REGEX_ILLEGAL "end-of-string expected"));
-          return;
-        }
+      uint8_t follow = femu_rtdb_shape_follow(s->chars, s->n, i, depth, whitespace_class);
+      if (follow == FEMU_RTDB_FOLLOW_POP) {
         depth--;
         i++;
         continue;
       }
+      if (follow == FEMU_RTDB_FOLLOW_EXTRA) {
+        shape_fail(s, format_message(REGEX_ILLEGAL "end-of-string expected"));
+        return;
+      }
+      if (follow == FEMU_RTDB_FOLLOW_MISSING) {
+        shape_fail(s, format_message(REGEX_ILLEGAL "expected ')' at position %zu", i));
+        return;
+      }
+      if (follow == FEMU_RTDB_FOLLOW_SPACE) {
+        shape_fail(s, format_message(REGEX_ILLEGAL "'whitespacechar' not found"));
+        return;
+      }
+      if (follow == FEMU_RTDB_FOLLOW_DONE) return;
+      if (follow == FEMU_RTDB_FOLLOW_OR) i++;
       break;
     }
   }
@@ -1029,13 +1007,12 @@ static void shape_scan(shape_t *s) {
  * as it searches with it (`.*` before an unanchored start and after an unanchored end), and its positions count in
  * that text. The refusal's text (owned), or NULL; `*oom` when the wrapped copy could not be allocated. */
 static char *regex_check_shape(const uint32_t *pattern, size_t len, bool *oom) {
-  bool anchored_start = len > 0U && pattern[0] == '^';
+  bool anchored_start, anchored_end;
+  size_t body_len = femu_rtdb_shape_body(len, len == 0U ? 0U : pattern[0], len == 0U ? 0U : pattern[len - 1U],
+                                         &anchored_start, &anchored_end);
   const uint32_t *body = anchored_start ? pattern + 1U : pattern;
-  size_t body_len = anchored_start ? len - 1U : len;
-  bool anchored_end = body_len > 0U && body[body_len - 1U] == '$';
-  if (anchored_end) body_len--;
-  size_t n = body_len + (anchored_start ? 0U : 2U) + (anchored_end ? 0U : 2U);
-  uint32_t *wrapped = (uint32_t *)femu_rtdb_rules_alloc((n + 1U) * sizeof(*wrapped));
+  size_t slots = femu_rtdb_shape_slots(body_len, anchored_start, anchored_end, SIZE_MAX / sizeof(uint32_t));
+  uint32_t *wrapped = slots == 0U ? NULL : (uint32_t *)femu_rtdb_rules_alloc(slots * sizeof(*wrapped));
   if (wrapped == NULL) {
     *oom = true;
     return NULL;
@@ -1051,7 +1028,7 @@ static char *regex_check_shape(const uint32_t *pattern, size_t len, bool *oom) {
     wrapped[at++] = '.';
     wrapped[at++] = '*';
   }
-  shape_t shape = {wrapped, n, NULL, false};
+  shape_t shape = {wrapped, slots - 1U, NULL, false};
   shape_scan(&shape);
   free(wrapped);
   if (shape.failed && shape.error == NULL) *oom = true;
@@ -1070,12 +1047,13 @@ static bool lex_regex(parser_t *p, size_t start, token_t *out) {
       return false;
     }
     uint32_t c = p->chars[p->at++];
-    if (femu_rtdb_lex_is_format(c)) continue; /* Dropped from the pattern, as there. */
-    if (is_line_terminator(c)) {
+    uint8_t action = femu_rtdb_shape_step(c, femu_rtdb_lex_is_format(c), in_class);
+    if (action == FEMU_RTDB_PATTERN_SKIP) continue;
+    if (action == FEMU_RTDB_PATTERN_LINE) {
       fail_at(p, p->at, "unterminated regular expression literal");
       return false;
     }
-    if (c == '\\') {
+    if (action == FEMU_RTDB_PATTERN_ESCAPE) {
       if (!scratch_push(p, &len, c)) return false;
       skip_format(p);
       if (!has_char(p, p->at)) {
@@ -1089,18 +1067,16 @@ static bool lex_regex(parser_t *p, size_t start, token_t *out) {
         p->at++;
       }
       if (!scratch_push(p, &len, next)) return false;
-    } else if (c == '/' && !in_class) {
+    } else if (action == FEMU_RTDB_PATTERN_CLOSE) {
       break;
     } else {
-      if (c == '[') in_class = true;
-      if (c == ']') in_class = false;
+      in_class = action == FEMU_RTDB_PATTERN_CLASS;
       if (!scratch_push(p, &len, c)) return false;
     }
   }
   /* Flags, a format character among them skipped. The reader takes the JavaScript flags `g`, `i`, `m` and `y` and
    * refuses any other letter where it stands; the check then takes `i` alone. */
-  size_t flag_count = 0U;
-  bool only_i = true;
+  uint8_t flags = FEMU_RTDB_FLAG_NONE;
   for (;;) {
     size_t saved = p->at;
     skip_format(p);
@@ -1108,19 +1084,17 @@ static bool lex_regex(parser_t *p, size_t start, token_t *out) {
       p->at = saved;
       break;
     }
-    uint32_t c = p->chars[p->at];
-    if (c != 'g' && c != 'i' && c != 'm' && c != 'y') {
+    flags = femu_rtdb_shape_flag(flags, p->chars[p->at]);
+    if (flags == FEMU_RTDB_FLAG_SYNTAX) {
       fail_at(p, p->at + 1U, "invalid flag after regular expression");
       return false;
     }
-    if (c != 'i' || flag_count != 0U) only_i = false;
-    flag_count++;
     p->at++;
   }
-  bool ignore_case = flag_count == 1U && only_i;
+  bool ignore_case = flags == FEMU_RTDB_FLAG_IGNORE;
   char *refusal = NULL;
   bool oom = false;
-  if (flag_count != 0U && !ignore_case) {
+  if (flags == FEMU_RTDB_FLAG_REFUSED) {
     refusal = format_message("regular expressions do not support flags other than i");
     oom = refusal == NULL;
   } else {
@@ -1176,23 +1150,21 @@ static bool lex_name(parser_t *p, size_t start, bool escaped, token_t *out) {
           return false;
         }
         uint32_t digit = femu_rtdb_rules_hex_value(p->chars[p->at++]);
-        if (digit >= 16U) {
+        if (!femu_rtdb_lexer_name_hex(digit, i == 3, &value)) {
           fail_at(p, p->at, "invalid Unicode escape sequence");
           return false;
         }
-        value = value * 16U + digit;
       }
-      /* (A surrogate is no character of a name: U+FFFD stands in.) */
-      if (value >= 0xD800U && value <= 0xDFFFU) value = 0xFFFDU;
       if (!pool_push_cp(p, value)) return false;
       in_escape = false;
       continue;
     }
     if (!has_char(p, p->at)) break;
     uint32_t c = p->chars[p->at];
-    if (femu_rtdb_lex_is_format(c)) {
+    uint8_t step = femu_rtdb_lexer_name_step(c, femu_rtdb_lex_is_format(c), femu_rtdb_rules_java_identifier_part(c));
+    if (step == FEMU_RTDB_NAME_SKIP) {
       p->at++; /* Dropped from the name (`tr<U+200B>ue` is `true`). */
-    } else if (c == '\\') {
+    } else if (step == FEMU_RTDB_NAME_ESCAPE) {
       p->at++;
       skip_format(p);
       if (has_char(p, p->at) && p->chars[p->at] == 'u') {
@@ -1203,7 +1175,7 @@ static bool lex_name(parser_t *p, size_t start, bool escaped, token_t *out) {
       if (has_char(p, p->at)) p->at++;
       fail_at(p, p->at, "illegal character");
       return false;
-    } else if (c != 0xFEFFU && femu_rtdb_rules_java_identifier_part(c)) {
+    } else if (step == FEMU_RTDB_NAME_KEEP) {
       /* (U+FEFF is white space to the reader, so it ends the name.) */
       if (!pool_push_cp(p, c)) return false;
       p->at++;
@@ -1215,13 +1187,13 @@ static bool lex_name(parser_t *p, size_t start, bool escaped, token_t *out) {
   if (contains_escape) {
     for (size_t i = 0U; i < sizeof(kKeywords) / sizeof(kKeywords[0]); i++) {
       size_t len = strlen(kKeywords[i]);
-      if (len == out->text_len && memcmp(p->pool + out->text_off, kKeywords[i], len) == 0) {
+      if (femu_rtdb_bytes_is(p->pool + out->text_off, out->text_len, (const uint8_t *)kKeywords[i], len)) {
         /* An escaped keyword stays a name, its last character escaped again. */
-        char again[8];
-        snprintf(again, sizeof(again), "\\u%04x", (unsigned)p->pool[p->pool_len - 1U]);
+        uint8_t again[6];
+        size_t used = femu_rtdb_report_escape(p->pool[p->pool_len - 1U], again);
         p->pool_len--;
-        for (size_t k = 0U; k < 6U; k++) {
-          if (!pool_push_byte(p, (uint8_t)again[k])) return false;
+        for (size_t k = 0U; k < used; k++) {
+          if (!pool_push_byte(p, again[k])) return false;
         }
         out->text_len = p->pool_len - out->text_off;
         break;
@@ -1236,7 +1208,10 @@ static bool lex_name(parser_t *p, size_t start, bool escaped, token_t *out) {
 static bool lex_next(parser_t *p, bool regex_allowed, token_t *out) {
   memset(out, 0, sizeof(*out));
   p->newline = false;
-  if (!skip_space(p)) return false;
+  if (!skip_space(p)) {
+    fail_at(p, p->n, "unterminated comment");
+    return false;
+  }
   size_t start = p->at;
   out->start = (uint32_t)start;
   if (!has_char(p, p->at)) {
@@ -1244,10 +1219,11 @@ static bool lex_next(parser_t *p, bool regex_allowed, token_t *out) {
     return true;
   }
   uint32_t c = p->chars[p->at];
-  if (is_ascii_digit(c) || (c == '.' && peek_digit(p, 1U))) return lex_number(p, start, out);
-  if (c == '\'' || c == '"') return lex_string(p, start, c, out);
-  if (c == '/' && regex_allowed) return lex_regex(p, start, out);
-  if (c == '\\') {
+  uint8_t kind = femu_rtdb_lexer_token(c, regex_allowed, c == '.' && peek_digit(p, 1U));
+  if (kind == FEMU_RTDB_LEX_NUMBER) return lex_number(p, start, out);
+  if (kind == FEMU_RTDB_LEX_STRING) return lex_string(p, start, c, out);
+  if (kind == FEMU_RTDB_LEX_REGEX) return lex_regex(p, start, out);
+  if (kind == FEMU_RTDB_LEX_ESCAPED_NAME) {
     p->at++;
     skip_format(p);
     if (!has_char(p, p->at) || p->chars[p->at] != 'u') {
@@ -1259,7 +1235,7 @@ static bool lex_next(parser_t *p, bool regex_allowed, token_t *out) {
     return lex_name(p, start, true, out);
   }
   if (femu_rtdb_rules_java_identifier_start(c)) return lex_name(p, start, false, out);
-  if (c == 0U || c > 0x7FU || strchr(kPunctuatorChars, (int)c) == NULL) {
+  if (!femu_rtdb_lexer_punct(c)) {
     fail_illegal(p, start, c);
     return false;
   }
@@ -1291,15 +1267,16 @@ static bool lex_next(parser_t *p, bool regex_allowed, token_t *out) {
 
 /* Whether `token` is the punctuator FEMU_RTDB_RULES_PUNCT_<name>. */
 #define TOK_IS(token, name) TOK_IS_PUNCT(token, FEMU_RTDB_RULES_PUNCT_##name)
-#define TOK_IS_PUNCT(token, number) ((token)->kind == TOK_PUNCT && (token)->punct == (number))
+#define TOK_IS_PUNCT(token, number) femu_rtdb_parser_punct((token)->kind, (token)->punct, (number))
 
 #define tok_name_is(p, token, name) \
   ((token)->kind == TOK_NAME &&       \
    femu_rtdb_bytes_is((p)->pool + (token)->text_off, (token)->text_len, FEMU_RTDB_LIT(name)))
 
 static const token_t *peek(parser_t *p) {
-  if (p->failed) return NULL;
-  if (!p->has_peek) {
+  uint8_t action = femu_rtdb_parser_peek(p->failed, p->has_peek);
+  if (action == FEMU_RTDB_PEEK_STOP) return NULL;
+  if (action == FEMU_RTDB_PEEK_LEX) {
     if (!lex_next(p, p->regex_next, &p->peek_tok)) {
       if (!p->failed) fail_oom(p);
       return NULL;
@@ -1323,8 +1300,7 @@ static bool next(parser_t *p, token_t *out) {
   p->has_peek = false;
   p->last_end = p->peek_end;
   /* After an operand a `/` divides; after an operator or `(` it starts a regex. */
-  p->regex_next = !(out->kind == TOK_NUMBER || out->kind == TOK_STR || out->kind == TOK_STR_UNITS ||
-                    out->kind == TOK_REGEX || out->kind == TOK_NAME || TOK_IS(out, RPAREN) || TOK_IS(out, RBRACKET));
+  p->regex_next = femu_rtdb_parser_regex_next(out->kind, out->punct);
   return true;
 }
 
@@ -1340,16 +1316,32 @@ static bool eat(parser_t *p, femu_rtdb_rules_punct_t punct, bool *eaten) {
 
 /* Where the official emulator's JavaScript parser reports an error at `token`, which ends at `end`: its end, one
  * further after a token that needs lookahead to end. */
-#define RHINO_END_OF(p, token, end)                                                                                    \
-  femu_rtdb_rules_token_end((p)->chars, (p)->n, kFemuRtdbRulesJavaIdentifierPart,                                      \
-                            FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT, (token)->kind, (token)->punct, (token)->start, (end))
-static size_t rhino_end(const parser_t *p, const token_t *token) { return RHINO_END_OF(p, token, p->last_end); }
+#define RHINO_IDENTIFIER_PARTS kFemuRtdbRulesJavaIdentifierPart, FEMU_RTDB_RULES_JAVA_IDENTIFIER_PART_COUNT
+static size_t rhino_end(const parser_t *p, token_t token, size_t end, _array const femu_rtdb_rules_unit_range_t *parts, size_t count)
+  _requires(p->chars._length == p->n && token.start <= p->n && end <= p->n && TOKEN_TABLE_OK)
+  _requires((token.kind == TOK_STR || token.kind == TOK_STR_UNITS || token.kind == TOK_NUMBER || token.kind == TOK_REGEX) ==> token.start < p->n)
+  _ensures(return <= p->n)
+  _ensures(token.kind == TOK_END ==> return == token.start)
+  _ensures(token.kind > TOK_END ==> return == end)
+  _ensures(token.kind == TOK_PUNCT ==> (return == end ||
+           (_Bool)_inline_pulse(SizeT.v $(return) = RtdbTokenEnd.after PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(end)))))
+  _ensures(token.kind == TOK_NAME ==>
+           (_Bool)_inline_pulse(SizeT.v $(return) = RtdbTokenEnd.after PARSER_TEXT(p) (SizeT.v $(p->n)) (SizeT.v $(end))))
+  _ensures((token.kind == TOK_STR || token.kind == TOK_STR_UNITS) ==>
+           (_Bool)_inline_pulse(SizeT.v $(return) = RtdbRulesLex.quoted_end PARSER_TEXT(p) (SizeT.v $(p->n)) (UInt32.v $(token.start))))
+  _ensures((token.kind == TOK_NUMBER || token.kind == TOK_REGEX) ==>
+           (_Bool)_inline_pulse(SizeT.v $(return) = RtdbTokenEnd.after PARSER_TEXT(p) (SizeT.v $(p->n))
+                                (RtdbTokenEnd.run (reveal val_parts) (if UInt8.v $(token.kind) = 0 then 1 else 0)
+                                  PARSER_TEXT(p) (SizeT.v $(p->n)) (UInt32.v $(token.start) + 1))))
+{
+  return femu_rtdb_rules_token_end(p->chars, p->n, parts, count, token.kind, token.punct, token.start, end);
+}
 
 /* Where the reader stands once it has read the next token: after an operand it has looked at what follows. */
 static bool after_next(parser_t *p, size_t *out) {
   const token_t *token = peek(p);
   if (token == NULL) return false;
-  *out = RHINO_END_OF(p, token, p->peek_end);
+  *out = rhino_end(p, *token, p->peek_end, RHINO_IDENTIFIER_PARTS);
   return true;
 }
 
@@ -1358,16 +1350,16 @@ static bool close_with(parser_t *p, femu_rtdb_rules_punct_t closer, const char *
   token_t token;
   if (!next(p, &token)) return false;
   if (TOK_IS_PUNCT(&token, closer)) return true;
-  fail_at(p, rhino_end(p, &token), message);
+  fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), message);
   return false;
 }
 
 static uint32_t new_node(parser_t *p, femu_rtdb_rules_expr_kind_t kind, size_t at, size_t start, size_t end) {
   if (p->failed) return FEMU_RTDB_RULES_NONE;
   if (p->node_count == p->node_cap) {
-    size_t cap = p->node_cap == 0U ? 16U : (size_t)p->node_cap * 2U;
-    femu_rtdb_rules_expr_t *grown =
-        cap > UINT32_MAX / 2U ? NULL : (femu_rtdb_rules_expr_t *)femu_rtdb_rules_realloc(p->nodes, cap * sizeof(*grown));
+    size_t cap = femu_rtdb_rules_grow(p->node_cap, 16U, SIZE_MAX / sizeof(*p->nodes));
+    femu_rtdb_rules_expr_t *grown = cap == 0U || cap > UINT32_MAX / 2U ? NULL :
+        (femu_rtdb_rules_expr_t *)femu_rtdb_rules_realloc(p->nodes, cap * sizeof(*grown));
     if (grown == NULL) {
       fail_oom(p);
       return FEMU_RTDB_RULES_NONE;
@@ -1392,19 +1384,13 @@ static uint32_t new_node(parser_t *p, femu_rtdb_rules_expr_kind_t kind, size_t a
 static void add_child(parser_t *p, uint32_t parent, uint32_t child) {
   femu_rtdb_rules_expr_t *node = &p->nodes[parent];
   p->nodes[child].next_sibling = FEMU_RTDB_RULES_NONE;
-  if (node->last_child == FEMU_RTDB_RULES_NONE) {
-    node->first_child = child;
-  } else {
-    p->nodes[node->last_child].next_sibling = child;
-  }
-  node->last_child = child;
-  node->child_count++;
+  uint32_t tail = femu_rtdb_parser_attach(&node->first_child, &node->last_child, &node->child_count, child);
+  if (tail != FEMU_RTDB_RULES_NONE) p->nodes[tail].next_sibling = child;
 }
 
 /* One level deeper, refused past the bound with the official emulator's text for 562 nested groups. */
 static bool deeper(parser_t *p) {
-  p->depth++;
-  if (p->depth > FEMU_RTDB_RULES_MAX_EXPRESSION_DEPTH) {
+  if (!femu_rtdb_parser_enter(&p->depth)) {
     fail_at(p, 0U, "Rule expression may not be empty.");
     return false;
   }
@@ -1439,11 +1425,12 @@ static bool parse_xml_attribute(parser_t *p, size_t *out_at) {
   token_t token;
   if (!next(p, &token)) return false;
   *out_at = token.start;
-  if (token.kind == TOK_NAME || TOK_IS(&token, MUL)) return true;
-  if (TOK_IS(&token, LBRACKET)) {
+  uint8_t shape = femu_rtdb_parser_attribute(token.kind, token.punct);
+  if (shape == FEMU_RTDB_PARSE_VALUE) return true;
+  if (shape == FEMU_RTDB_PARSE_GROUP) {
     return parse_expression_list(p) != FEMU_RTDB_RULES_NONE && close_with(p, FEMU_RTDB_RULES_PUNCT_RBRACKET, "missing ] in index expression");
   }
-  fail_at(p, rhino_end(p, &token), "missing name after .@");
+  fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), "missing name after .@");
   return false;
 }
 
@@ -1452,22 +1439,22 @@ static bool parse_object_literal(parser_t *p) {
   for (;;) {
     token_t token;
     if (!next(p, &token)) return false;
-    if (TOK_IS(&token, RBRACE)) return true;
-    if (!(token.kind == TOK_NAME || token.kind == TOK_STR || token.kind == TOK_STR_UNITS ||
-          token.kind == TOK_NUMBER)) {
-      fail_at(p, rhino_end(p, &token), "invalid property id");
+    uint8_t shape = femu_rtdb_parser_property(token.kind, token.punct);
+    if (shape == FEMU_RTDB_PARSE_GROUP) return true;
+    if (shape == FEMU_RTDB_PARSE_INVALID) {
+      fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), "invalid property id");
       return false;
     }
     if (!next(p, &token)) return false;
     if (!TOK_IS(&token, COLON)) {
-      fail_at(p, rhino_end(p, &token), "missing : after property id");
+      fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), "missing : after property id");
       return false;
     }
     if (parse_assignment(p) == FEMU_RTDB_RULES_NONE) return false;
     if (!next(p, &token)) return false;
     if (TOK_IS(&token, RBRACE)) return true;
     if (!TOK_IS(&token, COMMA)) {
-      fail_at(p, rhino_end(p, &token), "missing } after property list");
+      fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), "missing } after property list");
       return false;
     }
   }
@@ -1486,9 +1473,7 @@ static uint32_t parse_primary(parser_t *p) {
     case TOK_STR:
     case TOK_STR_UNITS:
     case TOK_REGEX: {
-      femu_rtdb_rules_expr_kind_t kind = token.kind == TOK_STR         ? FEMU_RTDB_RULES_EXPR_STR
-                                         : token.kind == TOK_STR_UNITS ? FEMU_RTDB_RULES_EXPR_UNITS
-                                                                       : FEMU_RTDB_RULES_EXPR_REGEX;
+      femu_rtdb_rules_expr_kind_t kind = (femu_rtdb_rules_expr_kind_t)femu_rtdb_parser_text_kind(token.kind);
       node = new_node(p, kind, at, at, p->last_end);
       if (node == FEMU_RTDB_RULES_NONE) return node;
       p->nodes[node].text_off = token.text_off;
@@ -1543,13 +1528,8 @@ static uint32_t parse_primary(parser_t *p) {
       uint32_t item = parse_assignment(p);
       if (item == FEMU_RTDB_RULES_NONE) return item;
       p->nodes[item].next_sibling = FEMU_RTDB_RULES_NONE;
-      if (last == FEMU_RTDB_RULES_NONE) {
-        first = item;
-      } else {
-        p->nodes[last].next_sibling = item;
-      }
-      last = item;
-      count++;
+      uint32_t tail = femu_rtdb_parser_attach(&first, &last, &count, item);
+      if (tail != FEMU_RTDB_RULES_NONE) p->nodes[tail].next_sibling = item;
       if (!eat(p, FEMU_RTDB_RULES_PUNCT_COMMA, &eaten)) return FEMU_RTDB_RULES_NONE;
       if (!eaten) {
         if (!close_with(p, FEMU_RTDB_RULES_PUNCT_RBRACKET, "missing ] after element list")) return FEMU_RTDB_RULES_NONE;
@@ -1575,7 +1555,7 @@ static uint32_t parse_primary(parser_t *p) {
     refuse(p, name, p->last_end, format_message("Unsupported javascript syntax."));
     return new_node(p, FEMU_RTDB_RULES_EXPR_NULL, at, at, p->last_end);
   }
-  fail_at(p, rhino_end(p, &token), "syntax error");
+  fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), "syntax error");
   return FEMU_RTDB_RULES_NONE;
 }
 
@@ -1587,8 +1567,8 @@ static uint32_t parse_member_expression(parser_t *p) {
   for (;;) {
     const token_t *ahead = peek(p);
     if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
-    bool dot = TOK_IS(ahead, DOT), bracket = TOK_IS(ahead, LBRACKET), paren = TOK_IS(ahead, LPAREN);
-    if (!dot && !bracket && !paren) {
+    uint8_t step_kind = femu_rtdb_parser_member(ahead->kind, ahead->punct);
+    if (step_kind == FEMU_RTDB_PARSE_STOP) {
       p->depth -= steps;
       return expr;
     }
@@ -1597,7 +1577,7 @@ static uint32_t parse_member_expression(parser_t *p) {
     token_t token;
     if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
     size_t at = p->nodes[expr].at, start = p->nodes[expr].start;
-    if (dot) {
+    if (step_kind == FEMU_RTDB_PARSE_MEMBER) {
       if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
       if (TOK_IS(&token, AT)) {
         /* `.@name`, an XML attribute. */
@@ -1608,7 +1588,7 @@ static uint32_t parse_member_expression(parser_t *p) {
         continue;
       }
       if (token.kind != TOK_NAME) {
-        fail_at(p, rhino_end(p, &token), "missing name after . operator");
+        fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), "missing name after . operator");
         return FEMU_RTDB_RULES_NONE;
       }
       uint32_t member = new_node(p, FEMU_RTDB_RULES_EXPR_MEMBER, at, start, p->last_end);
@@ -1619,7 +1599,7 @@ static uint32_t parse_member_expression(parser_t *p) {
       p->nodes[member].text_len = token.text_len;
       add_child(p, member, expr);
       expr = member;
-    } else if (bracket) {
+    } else if (step_kind == FEMU_RTDB_PARSE_INDEX) {
       uint32_t index = parse_expression_list(p);
       if (index == FEMU_RTDB_RULES_NONE || !close_with(p, FEMU_RTDB_RULES_PUNCT_RBRACKET, "missing ] in index expression")) {
         return FEMU_RTDB_RULES_NONE;
@@ -1646,13 +1626,8 @@ static uint32_t parse_member_expression(parser_t *p) {
         uint32_t argument = parse_assignment(p);
         if (argument == FEMU_RTDB_RULES_NONE) return argument;
         p->nodes[argument].next_sibling = FEMU_RTDB_RULES_NONE;
-        if (last == FEMU_RTDB_RULES_NONE) {
-          first = argument;
-        } else {
-          p->nodes[last].next_sibling = argument;
-        }
-        last = argument;
-        count++;
+        uint32_t tail = femu_rtdb_parser_attach(&first, &last, &count, argument);
+        if (tail != FEMU_RTDB_RULES_NONE) p->nodes[tail].next_sibling = argument;
         bool comma;
         if (!eat(p, FEMU_RTDB_RULES_PUNCT_COMMA, &comma)) return FEMU_RTDB_RULES_NONE;
         if (!comma) {
@@ -1673,22 +1648,18 @@ static uint32_t parse_member_expression(parser_t *p) {
   }
 }
 
-static const char *update_operand_message(const token_t *op) {
-  return TOK_IS(op, DEC) ? "Invalid decrement operand." : "Invalid increment operand.";
-}
-
 /* A postfix decrement or increment of `expr` on the same line, refused as there. */
 static uint32_t parse_postfix(parser_t *p) {
   uint32_t expr = parse_member_expression(p);
   if (expr == FEMU_RTDB_RULES_NONE) return expr;
   const token_t *ahead = peek(p);
   if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
-  if ((TOK_IS(ahead, DEC) || TOK_IS(ahead, INC)) && !p->peek_newline) {
+  if (femu_rtdb_parser_postfix(ahead->kind, ahead->punct, p->peek_newline)) {
     token_t op;
     if (!next(p, &op)) return FEMU_RTDB_RULES_NONE;
     if (!femu_rtdb_rules_assignable(p->nodes[expr].kind)) {
       /* An invalid operand is reported where the operator ends. */
-      fail_at(p, p->last_end, update_operand_message(&op));
+      fail_at(p, p->last_end, update_operand_message(op.kind, op.punct));
       return FEMU_RTDB_RULES_NONE;
     }
     refuse(p, p->nodes[expr].at, p->last_end,
@@ -1696,13 +1667,6 @@ static uint32_t parse_postfix(parser_t *p) {
     if (p->failed) return FEMU_RTDB_RULES_NONE;
   }
   return expr;
-}
-
-/* `operand` standing for a refused operator at `at` before it: an operator it is the left operand of starts there. */
-static uint32_t starting_at(parser_t *p, uint32_t operand, size_t at) {
-  p->nodes[operand].at = (uint32_t)at;
-  p->nodes[operand].start = (uint32_t)at;
-  return operand;
 }
 
 /* A unary operator the rules refuse (`~`, `+`, `typeof`, `void`, `delete`) at `at`, and its operand. */
@@ -1722,7 +1686,7 @@ static uint32_t parse_refused_unary(parser_t *p, size_t at, char *message) {
     return operand;
   }
   refuse(p, at, p->nodes[operand].end, message);
-  return p->failed ? FEMU_RTDB_RULES_NONE : starting_at(p, operand, at);
+  return p->failed ? FEMU_RTDB_RULES_NONE : starting_at(operand, (uint32_t)at, &p->nodes[operand].at, &p->nodes[operand].start);
 }
 
 static uint32_t parse_unary_operand(parser_t *p) {
@@ -1730,16 +1694,17 @@ static uint32_t parse_unary_operand(parser_t *p) {
   if (ahead == NULL) return FEMU_RTDB_RULES_NONE;
   token_t token = *ahead;
   size_t at = token.start;
-  if (TOK_IS(&token, NOT) || TOK_IS(&token, SUB)) {
+  uint8_t kind = femu_rtdb_parser_unary(token.kind, token.punct);
+  if (kind == FEMU_RTDB_PARSE_NOT || kind == FEMU_RTDB_PARSE_NEG) {
     if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
     uint32_t operand = parse_unary(p);
     if (operand == FEMU_RTDB_RULES_NONE) return operand;
-    uint32_t node = new_node(p, TOK_IS(&token, NOT) ? FEMU_RTDB_RULES_EXPR_NOT : FEMU_RTDB_RULES_EXPR_NEG, at, at,
+    uint32_t node = new_node(p, kind == FEMU_RTDB_PARSE_NOT ? FEMU_RTDB_RULES_EXPR_NOT : FEMU_RTDB_RULES_EXPR_NEG, at, at,
                              p->nodes[operand].end);
     if (node != FEMU_RTDB_RULES_NONE) add_child(p, node, operand);
     return node;
   }
-  if (TOK_IS(&token, DEC) || TOK_IS(&token, INC)) {
+  if (kind == FEMU_RTDB_PARSE_UPDATE) {
     /* The JavaScript reader parses a prefix decrement or increment of a member expression, which the rules refuse
      * where the operator stands; it refuses any other operand itself, once it has read the token after it. */
     if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
@@ -1747,14 +1712,14 @@ static uint32_t parse_unary_operand(parser_t *p) {
     if (operand == FEMU_RTDB_RULES_NONE) return operand;
     if (!femu_rtdb_rules_assignable(p->nodes[operand].kind)) {
       size_t where;
-      if (after_next(p, &where)) fail_at(p, where, update_operand_message(&token));
+      if (after_next(p, &where)) fail_at(p, where, update_operand_message(token.kind, token.punct));
       return FEMU_RTDB_RULES_NONE;
     }
     refuse(p, at, p->nodes[operand].end,
            format_message("Rule expressions may not contain '%s' operator.", kPunct[token.punct]));
-    return p->failed ? FEMU_RTDB_RULES_NONE : starting_at(p, operand, at);
+    return p->failed ? FEMU_RTDB_RULES_NONE : starting_at(operand, (uint32_t)at, &p->nodes[operand].at, &p->nodes[operand].start);
   }
-  if (TOK_IS(&token, BIT_NOT) || TOK_IS(&token, ADD)) {
+  if (kind == FEMU_RTDB_PARSE_REFUSE) {
     return parse_refused_unary(
         p, at, format_message("Rule expressions may not contain '%s' operator.", kPunct[token.punct]));
   }
@@ -1804,8 +1769,8 @@ static uint32_t parse_binary(parser_t *p, uint8_t min_level) {
       if (p->failed) return FEMU_RTDB_RULES_NONE;
       continue;
     }
-    bool associative = op == FEMU_RTDB_RULES_OP_AND || op == FEMU_RTDB_RULES_OP_OR || op == FEMU_RTDB_RULES_OP_ADD;
-    if (associative && p->nodes[left].kind == FEMU_RTDB_RULES_EXPR_CHAIN && p->nodes[left].op == (uint8_t)op) {
+    uint8_t shape = femu_rtdb_parser_binary(op, p->nodes[left].kind, p->nodes[left].op);
+    if (shape == FEMU_RTDB_PARSE_APPEND) {
       femu_rtdb_rules_expr_t *prefix = &p->nodes[p->nodes[left].last_child];
       prefix->prefix_start = p->nodes[left].diag_start;
       prefix->prefix_end = p->nodes[left].diag_end;
@@ -1817,7 +1782,7 @@ static uint32_t parse_binary(parser_t *p, uint8_t min_level) {
     }
     if (!deeper(p)) return FEMU_RTDB_RULES_NONE;
     nested++;
-    uint32_t node = new_node(p, associative ? FEMU_RTDB_RULES_EXPR_CHAIN : FEMU_RTDB_RULES_EXPR_BINARY,
+    uint32_t node = new_node(p, shape == FEMU_RTDB_PARSE_CHAIN ? FEMU_RTDB_RULES_EXPR_CHAIN : FEMU_RTDB_RULES_EXPR_BINARY,
                              p->nodes[left].at, p->nodes[left].start, end);
     if (node == FEMU_RTDB_RULES_NONE) return node;
     p->nodes[node].op = (uint8_t)op;
@@ -1840,8 +1805,8 @@ static uint32_t parse_ternary(parser_t *p) {
   if (then == FEMU_RTDB_RULES_NONE) return then;
   token_t token;
   if (!next(p, &token)) return FEMU_RTDB_RULES_NONE;
-  if (!TOK_IS(&token, COLON)) {
-    fail_at(p, rhino_end(p, &token), "missing : in conditional expression");
+  if (!femu_rtdb_parser_punct(token.kind, token.punct, FEMU_RTDB_RULES_PUNCT_COLON)) {
+    fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), "missing : in conditional expression");
     return FEMU_RTDB_RULES_NONE;
   }
   uint32_t otherwise = parse_assignment(p);
@@ -1877,10 +1842,11 @@ static bool end_statement(parser_t *p) {
   const token_t *ahead = peek(p);
   if (ahead == NULL) return false;
   token_t token = *ahead;
-  if (TOK_IS(&token, SEMICOLON)) return next(p, &token);
-  if (token.kind == TOK_END || TOK_IS(&token, RBRACE) || p->peek_newline) return true;
+  uint8_t action = femu_rtdb_parser_terminator(token.kind, token.punct, p->peek_newline);
+  if (action == FEMU_RTDB_PARSE_EXPLICIT) return next(p, &token);
+  if (action == FEMU_RTDB_PARSE_IMPLICIT) return true;
   if (!next(p, &token)) return false;
-  fail_at(p, rhino_end(p, &token), "missing ; before statement");
+  fail_at(p, rhino_end(p, token, p->last_end, RHINO_IDENTIFIER_PARTS), "missing ; before statement");
   return false;
 }
 
@@ -1917,7 +1883,7 @@ static bool parse_statement(parser_t *p, size_t *out_at, uint32_t *out_expr) {
   uint32_t expr = parse_expression_list(p);
   if (expr == FEMU_RTDB_RULES_NONE) return false;
   /* A name alone, not in parentheses, followed by `:`. */
-  if (p->nodes[expr].kind == FEMU_RTDB_RULES_EXPR_NAME && p->nodes[expr].at == at && p->nodes[expr].start == at) {
+  if (femu_rtdb_parser_label(p->nodes[expr].kind, p->nodes[expr].at, p->nodes[expr].start, at)) {
     ahead = peek(p);
     if (ahead == NULL) return false;
     if (TOK_IS(ahead, COLON)) {
@@ -1940,7 +1906,8 @@ static uint32_t tree_depth(parser_t *p, uint32_t root) {
     uint32_t node;
     uint32_t depth;
   } entry_t;
-  entry_t *pending = (entry_t *)femu_rtdb_rules_alloc(((size_t)p->node_count + 1U) * sizeof(*pending));
+  size_t slots = femu_rtdb_rules_terminated(p->node_count, 0U, SIZE_MAX / sizeof(entry_t));
+  entry_t *pending = slots == 0U ? NULL : (entry_t *)femu_rtdb_rules_alloc(slots * sizeof(*pending));
   if (pending == NULL) return 0U;
   size_t count = 0U;
   uint32_t deepest = 0U;
@@ -1950,7 +1917,12 @@ static uint32_t tree_depth(parser_t *p, uint32_t root) {
     if (entry.depth > deepest) deepest = entry.depth;
     for (uint32_t child = p->nodes[entry.node].first_child; child != FEMU_RTDB_RULES_NONE;
          child = p->nodes[child].next_sibling) {
-      pending[count++] = (entry_t){child, entry.depth + 1U};
+      uint32_t depth = femu_rtdb_parser_child_depth(count, p->node_count, entry.depth);
+      if (depth == 0U) {
+        free(pending);
+        return 0U;
+      }
+      pending[count++] = (entry_t){child, depth};
     }
   }
   free(pending);
@@ -1977,9 +1949,10 @@ static uint32_t parse_script(parser_t *p) {
     }
     count++;
   }
-  if (p->failed) {
+  uint8_t result = femu_rtdb_parser_script(p->failed, p->oom, count, first_expr, p->refused);
+  if (result == FEMU_RTDB_SCRIPT_OOM || result == FEMU_RTDB_SCRIPT_SYNTAX) {
     /* The reader reports its own errors at an offset in the line it stands on. */
-    if (!p->oom) {
+    if (result == FEMU_RTDB_SCRIPT_SYNTAX) {
       size_t place;
       bool second;
       femu_rtdb_rules_error_place(p->chars, p->n, p->error_at, p->error_second_unit, &place, &second);
@@ -1988,23 +1961,23 @@ static uint32_t parse_script(parser_t *p) {
     }
     return FEMU_RTDB_RULES_NONE;
   }
-  if (count > 1U) {
+  if (result == FEMU_RTDB_SCRIPT_MULTIPLE) {
     fail_at(p, second_at, "Rule expressions may not contain multiple expressions.");
-  } else if (count == 0U) {
+  } else if (result == FEMU_RTDB_SCRIPT_EMPTY) {
     fail_at(p, 0U, "Rule expression may not be empty.");
-  } else if (first_expr == FEMU_RTDB_RULES_NONE) {
+  } else if (result == FEMU_RTDB_SCRIPT_STATEMENT) {
     fail_at(p, first_at, "Unsupported javascript syntax.");
-  } else if (p->refused) {
+  } else if (result == FEMU_RTDB_SCRIPT_REFUSED) {
     /* The check walks the tree from its root, left to right: the outermost, leftmost refusal is the one reported. */
     fail_owned(p, p->refusal_at, false, p->refusal_message);
     p->refusal_message = NULL;
   } else {
     /* The counter bounds the parser's own recursion; the tree it built is measured too, since an operand read early
      * can land deep (`1 - (...) - 0 - 0 ...`). */
-    uint32_t depth = tree_depth(p, first_expr);
-    if (depth == 0U) {
+    uint8_t measured = femu_rtdb_parser_measured(tree_depth(p, first_expr));
+    if (measured == FEMU_RTDB_SCRIPT_OOM) {
       fail_oom(p);
-    } else if (depth > FEMU_RTDB_RULES_MAX_EXPRESSION_DEPTH) {
+    } else if (measured == FEMU_RTDB_SCRIPT_EMPTY) {
       fail_at(p, 0U, "Rule expression may not be empty.");
     }
   }
@@ -2019,15 +1992,19 @@ void femu_rtdb_rules_parse(const uint32_t *text, size_t len, femu_rtdb_rules_par
   parser.chars = text;
   parser.n = len;
   parser.regex_next = true;
-  uint32_t root = len > UINT32_MAX / 4U ? FEMU_RTDB_RULES_NONE : parse_script(&parser);
-  if (len > UINT32_MAX / 4U) fail_oom(&parser);
+  if (femu_rtdb_parser_result(len, false, false) == FEMU_RTDB_SCRIPT_OOM) {
+    out->status = FEMU_RTDB_ERR_OOM;
+    return;
+  }
+  uint32_t root = parse_script(&parser);
   free(parser.units);
   free(parser.scratch);
   free(parser.refusal_message);
-  if (parser.failed) {
+  uint8_t result = femu_rtdb_parser_result(len, parser.failed, parser.oom);
+  if (result != FEMU_RTDB_SCRIPT_TREE) {
     free(parser.nodes);
     free(parser.pool);
-    if (parser.oom) {
+    if (result == FEMU_RTDB_SCRIPT_OOM) {
       free(parser.error_message);
       out->status = FEMU_RTDB_ERR_OOM;
       return;

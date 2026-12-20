@@ -41,6 +41,10 @@
 #include "femu_arena.h"
 #include "femu_dec2flt.h"
 #include "femu_rtdb_tree.h"
+#include "femu_rtbdata_lookup.h"
+#include "femu_rtbdata_script.h"
+#include "femu_rtbdata_storage.h"
+#include "femu_rtbdata_render.h"
 
 typedef struct {
   char *text;
@@ -57,8 +61,12 @@ typedef struct {
 } femu_rtdb_script_t;
 
 static void femu_rtdb_script_put(femu_rtdb_script_out_t *out, const char *bytes, size_t len) {
-  if (out->len + len + 1U > out->cap) {
-    size_t cap = (out->len + len + 1U) * 2U;
+  size_t cap = rtbdata_script_capacity(out->len, len, out->cap, SIZE_MAX);
+  if (cap == 0U) {
+    out->failed = true;
+    return;
+  }
+  if (cap != out->cap) {
     char *grown = (char *)realloc(out->text, cap);
     if (grown == NULL) {
       out->failed = true;
@@ -67,7 +75,7 @@ static void femu_rtdb_script_put(femu_rtdb_script_out_t *out, const char *bytes,
     out->text = grown;
     out->cap = cap;
   }
-  memcpy(out->text + out->len, bytes, len);
+  if (len > 0U) memcpy(out->text + out->len, bytes, len);
   out->len += len;
   out->text[out->len] = '\0';
 }
@@ -80,11 +88,12 @@ static void femu_rtdb_script_put_escaped(femu_rtdb_script_out_t *out, const uint
   for (size_t i = 0U; i < len; i++) {
     char buf[8];
     uint8_t c = bytes[i];
-    if (c == '"' || c == '\\') {
+    size_t width = rtbdata_script_escape_width(c);
+    if (width == 2U) {
       buf[0] = '\\';
       buf[1] = (char)c;
       femu_rtdb_script_put(out, buf, 2U);
-    } else if (c < 0x20U || c > 0x7EU) {
+    } else if (width == 4U) {
       (void)snprintf(buf, sizeof(buf), "\\x%02x", c);
       femu_rtdb_script_put(out, buf, 4U);
     } else {
@@ -108,8 +117,14 @@ static void femu_rtdb_script_put_number(femu_rtdb_script_out_t *out, femu_rtdb_n
 
 static void femu_rtdb_script_put_json(femu_rtdb_script_out_t *out, const femu_rtdb_json_t *json) {
   switch (json->kind) {
-    case FEMU_RTDB_JSON_NULL: femu_rtdb_script_puts(out, "null"); break;
-    case FEMU_RTDB_JSON_BOOL: femu_rtdb_script_puts(out, json->boolean ? "true" : "false"); break;
+    case FEMU_RTDB_JSON_NULL:
+    case FEMU_RTDB_JSON_BOOL: {
+      char word[5] = {0};
+      bool is_null = json->kind == FEMU_RTDB_JSON_NULL;
+      size_t n = rtbdata_json_literal(is_null, !is_null && json->boolean, word);
+      femu_rtdb_script_put(out, word, n);
+      break;
+    }
     case FEMU_RTDB_JSON_NUMBER: femu_rtdb_script_put_number(out, json->number); break;
     case FEMU_RTDB_JSON_STRING:
       femu_rtdb_script_puts(out, "\"");
@@ -158,15 +173,11 @@ static const uint8_t *femu_rtdb_script_unescape(femu_arena_t *arena, const char 
   size_t n = 0U;
   if (bytes == NULL) return NULL;
   while (*p != '\0' && *p != stop) {
-    if (p[0] == '\\' && p[1] == 'x' && femu_rtdb_script_hex(p[2]) >= 0 && femu_rtdb_script_hex(p[3]) >= 0) {
-      bytes[n++] = (uint8_t)(femu_rtdb_script_hex(p[2]) * 16 + femu_rtdb_script_hex(p[3]));
-      p += 4;
-    } else if (p[0] == '\\' && p[1] != '\0') {
-      bytes[n++] = (uint8_t)p[1];
-      p += 2;
-    } else {
-      bytes[n++] = (uint8_t)*p++;
-    }
+    int high = p[0] == '\\' && p[1] == 'x' ? femu_rtdb_script_hex(p[2]) : -1;
+    int low = high >= 0 ? femu_rtdb_script_hex(p[3]) : -1;
+    size_t width;
+    bytes[n++] = rtbdata_script_decode((uint8_t)p[0], (uint8_t)p[1], high, low, &width);
+    p += width;
   }
   *cursor = p;
   *len = n;
@@ -248,10 +259,12 @@ static const femu_rtdb_json_t *femu_rtdb_script_read_json(femu_arena_t *arena, c
       member.value = femu_rtdb_script_read_json(arena, &p);
       if (member.value == NULL) break;
       if (count == cap) {
-        femu_rtdb_member_t *grown = (femu_rtdb_member_t *)realloc(members, 2U * cap * sizeof(*members));
+        size_t next = rtbdata_grow_array(cap, 4U, SIZE_MAX / sizeof(*members));
+        if (next == 0U) break;
+        femu_rtdb_member_t *grown = (femu_rtdb_member_t *)realloc(members, next * sizeof(*members));
         if (grown == NULL) break;
         members = grown;
-        cap *= 2U;
+        cap = next;
       }
       members[count++] = member;
       while (*p == ' ') p++;
@@ -295,13 +308,14 @@ static const femu_rtdb_json_t *femu_rtdb_script_json(femu_arena_t *arena, const 
 /* A path column: `p:<text>` or `k:<keys>`. */
 static femu_rtdb_err_t femu_rtdb_script_path(femu_arena_t *arena, const femu_rtdb_limits_t *limits, const char *text,
                                              femu_rtdb_path_t *out) {
+  rtbdata_script_path_t kind = rtbdata_script_path_kind(text[0], text[0] == '\0' ? '\0' : text[1]);
+  if (kind == RTBDATA_PATH_INVALID) return FEMU_RTDB_ERR_INVALID_PATH;
   const char *p = text + 2;
   size_t len = 0U;
-  if (text[0] == 'p' && text[1] == ':') {
+  if (kind == RTBDATA_PATH_TEXT) {
     const uint8_t *bytes = femu_rtdb_script_unescape(arena, &p, '\0', &len);
     return bytes != NULL ? femu_rtdb_path_parse(bytes, len, limits, out) : FEMU_RTDB_ERR_OOM;
   }
-  if (text[0] != 'k' || text[1] != ':') return FEMU_RTDB_ERR_INVALID_PATH;
   femu_rtdb_path_root(out);
   while (*p != '\0') {
     const uint8_t *key = femu_rtdb_script_unescape(arena, &p, '/', &len);
@@ -335,9 +349,10 @@ static void femu_rtdb_script_put_tree(femu_rtdb_script_out_t *out, femu_arena_t 
 }
 
 static void femu_rtdb_script_put_priority(femu_rtdb_script_out_t *out, const femu_rtdb_priority_t *priority) {
-  if (priority->kind == FEMU_RTDB_PRIORITY_NONE) {
+  femu_rtdb_index_kind_t tag = rtbdata_priority_tag(priority->kind);
+  if (tag == FEMU_RTDB_INDEX_ABSENT) {
     femu_rtdb_script_puts(out, "null");
-  } else if (priority->kind == FEMU_RTDB_PRIORITY_NUMBER) {
+  } else if (tag == FEMU_RTDB_INDEX_NUMBER) {
     femu_rtdb_script_put_number(out, priority->number);
   } else {
     femu_rtdb_script_puts(out, "\"");
@@ -366,15 +381,13 @@ static void femu_rtdb_script_run(femu_rtdb_script_t *script, femu_arena_t *arena
   char number[32];
   femu_rtdb_path_t path;
   femu_rtdb_path_root(&path);
-  if (cols[0][1] != '\0') {
+  bool needs_path;
+  size_t pairs;
+  if (op == '\0' || !rtbdata_script_tree_header(op, cols[0][1], n, &needs_path)) {
     femu_rtdb_script_puts(out, "?");
     return;
   }
-  if (strchr("WCUGHIKBZFV", op) != NULL) {
-    if (n < 2U) {
-      femu_rtdb_script_puts(out, "?");
-      return;
-    }
+  if (needs_path) {
     femu_rtdb_err_t err = femu_rtdb_script_path(arena, limits, cols[1], &path);
     if (err != FEMU_RTDB_OK) {
       femu_rtdb_script_puts(out, "path:");
@@ -412,14 +425,20 @@ static void femu_rtdb_script_run(femu_rtdb_script_t *script, femu_arena_t *arena
                         : FEMU_RTDB_ERR_OOM;
     }
     femu_rtdb_script_put_written(out, arena, err, &written);
-  } else if (op == 'U' && n >= 2U && n % 2U == 0U) {
-    size_t count = (n - 2U) / 2U;
+  } else if (op == 'U' && rtbdata_script_update_pairs(n, &pairs)) {
+    size_t count = pairs;
     femu_rtdb_update_entry_t *entries =
       (femu_rtdb_update_entry_t *)femu_arena_calloc(arena, count + 1U, sizeof(*entries));
     for (size_t i = 0U; entries != NULL && i < count; i++) {
-      const char *p = cols[2U + 2U * i];
+      size_t value_col;
+      size_t path_col = rtbdata_script_pair_at(n, i, &value_col);
+      if (path_col == n) {
+        entries = NULL;
+        break;
+      }
+      const char *p = cols[path_col];
       entries[i].path = femu_rtdb_script_unescape(arena, &p, '\0', &entries[i].path_len);
-      entries[i].value = femu_rtdb_script_json(arena, cols[3U + 2U * i]);
+      entries[i].value = femu_rtdb_script_json(arena, cols[value_col]);
       if (entries[i].path == NULL || entries[i].value == NULL) entries = NULL;
     }
     if (entries == NULL) {

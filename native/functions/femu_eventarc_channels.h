@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "femu_eventarc.h"
+#include "pal.h"
 
 #define FEMU_EA_NANOS_PER_SECOND 1000000000ULL
 #define FEMU_EA_NANOS_PER_MILLI 1000000ULL
@@ -61,10 +62,20 @@ typedef struct femu_ea_channel_store femu_ea_channel_store_t;
 
 femu_ea_channel_store_t *femu_ea_channel_store_create(void);
 void femu_ea_channel_store_destroy(femu_ea_channel_store_t *store);
-void femu_ea_channel_store_set_timing(femu_ea_channel_store_t *store, femu_ea_timing_t timing);
+void femu_ea_channel_store_set_timing(femu_ea_channel_store_t *store, femu_ea_timing_t timing)
+  _ensures(store->timing.create_ns == timing.create_ns && store->timing.delete_ns == timing.delete_ns)
+  _ensures(store->now == _old(store->now) && store->next_deletion == _old(store->next_deletion) &&
+           store->has_next_deletion == _old(store->has_next_deletion))
+  _ensures(store->channel_count == _old(store->channel_count) && store->retired_count == _old(store->retired_count) &&
+           store->op_count == _old(store->op_count));
 
 void femu_ea_rfc3339(uint64_t nanos, char out[40]);
-uint64_t femu_ea_project_number(const char *project);
+uint64_t femu_ea_project_number(_array const char *project)
+  _requires(_exists(size_t p, p < project._length && project[p] == 0))
+  _ensures(return >= 100000000000 && return < 1000000000000)
+  _ensures(_forall(size_t p, (p < project._length && project[p] == 0 && _forall(size_t j, j < p ==> project[j] != 0)) ==>
+                              (_Bool)_inline_pulse(UInt64.v $(return) == 100000000000 +
+                                UInt64.v (KeyIndex.fnv (seq_map FStar.Int.Cast.int8_to_uint8 (reveal val_project)) 0 (SizeT.v $(p)) 14695981039346656037uL) % 900000000000)));
 void femu_ea_channel_view_write_pretty(femu_ea_buf_t *b, const femu_ea_channel_view_t *v, bool typed, int indent);
 
 bool femu_ea_position_encode(const femu_ea_position_t *pos, char *out, size_t out_cap);

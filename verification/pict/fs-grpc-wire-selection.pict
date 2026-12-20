@@ -1,0 +1,5 @@
+# Every known field is tested with the right and wrong wire types. Max and 13 stand for unknown field numbers.
+# The test also enumerates every remaining triple. Keep PICT pairwise so pict-check only spawns one process per selected row.
+Message: collectionIds, partition, documents, batchWrite, get, create, update, transaction, commit, batchGet, query, aggregate, write, listen, target, targetChange, documentChange, documentDelete, documentRemove
+Field: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, max
+Wire: 0, 1, 2, 3, 4, 5, 6, 7, max

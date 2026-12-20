@@ -1,5 +1,7 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_token_scan.h"
+#include "femu_appcheck_text_out.h"
+#include "femu_auth_tenant_scan.h"
 
 /* How Auth writes and reads the tokens of a session (ID tokens, session cookies and legacy Identity Toolkit tokens),
  * and how it verifies a custom token signed by a service account the configuration trusts.
@@ -20,18 +22,14 @@
  * the big-endian modulus in lower-case hex; ID tokens carry `typ: JWT`, session cookies and legacy tokens do not). */
 
 bool auth_session_key_ensure(femu_services_t *svc) {
-  if (!svc->profile.id_token_signing_session_rsa || svc->auth_session_key_ready) return true;
+  if (femu_auth_session_sign_mode(svc->profile.id_token_signing_session_rsa, svc->auth_session_key_ready) != FEMU_AUTH_SIGN_REFUSE) return true;
   if (!femu_rsa2048_generate(&svc->auth_session_key)) return false;
   uint8_t n_be[FEMU_RSA2048_BYTES];
   uint8_t digest[32];
   femu_rsa2048_public_modulus(&svc->auth_session_key, n_be);
   femu_sha256(femu_slice_from_bytes(n_be, sizeof(n_be)), digest);
-  static const char kHex[] = "0123456789abcdef";
-  for (size_t i = 0U; i < 8U; i++) {
-    svc->auth_session_kid[2U * i] = kHex[digest[i] >> 4];
-    svc->auth_session_kid[2U * i + 1U] = kHex[digest[i] & 0x0FU];
-  }
-  svc->auth_session_kid[16] = '\0';
+  _Static_assert(sizeof(svc->auth_session_kid) >= 17U, "The key identifier includes a terminator");
+  femu_appcheck_hex(digest, 8U, (uint8_t *)svc->auth_session_kid, sizeof(svc->auth_session_kid));
   svc->auth_session_key_ready = true;
   return true;
 }
@@ -149,8 +147,9 @@ static bool auth_service_account_project(femu_slice_t address, femu_slice_t *out
 /* A base64url segment decoded as a JSON object (`decode_object`). */
 static bool auth_decode_jwt_object(femu_slice_t b64, femu_arena_t *arena, femu_json_val_t *out) {
   femu_slice_t raw;
-  return femu_base64url_decode_ex(b64, false, arena, &raw) == FEMU_CRYPTO_OK &&
-         femu_json_parse(raw, arena, out) == FEMU_JSON_OK && out->kind == FEMU_JSON_OBJECT;
+  bool parsed = femu_base64url_decode_ex(b64, false, arena, &raw) == FEMU_CRYPTO_OK &&
+                femu_json_parse(raw, arena, out) == FEMU_JSON_OK;
+  return femu_auth_record_readable(parsed, parsed && out->kind == FEMU_JSON_OBJECT);
 }
 
 const char *auth_verify_signed_custom_token(const femu_services_t *svc,

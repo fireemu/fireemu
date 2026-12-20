@@ -262,7 +262,27 @@ const femu_rtdb_rules_level_t *femu_rtdb_rules_descend(const femu_rtdb_rules_lev
                                                        size_t key_len, const femu_rtdb_rules_child_t **out_wildcard);
 
 /* The name of a method (`child`, `hasChild`, ...), "" for NONE. */
-const char *femu_rtdb_rules_method_name(femu_rtdb_rules_method_t method);
+const char *femu_rtdb_rules_method_name(femu_rtdb_rules_method_t method)
+  _ensures(method == 1 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (118y :: 97y :: 108y :: 0y :: []))))
+  _ensures(method == 2 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (99y :: 104y :: 105y :: 108y :: 100y :: 0y :: []))))
+  _ensures(method == 3 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (112y :: 97y :: 114y :: 101y :: 110y :: 116y :: 0y :: []))))
+  _ensures(method == 4 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (104y :: 97y :: 115y :: 67y :: 104y :: 105y :: 108y :: 100y :: 0y :: []))))
+  _ensures(method == 5 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (104y :: 97y :: 115y :: 67y :: 104y :: 105y :: 108y :: 100y :: 114y :: 101y :: 110y :: 0y :: []))))
+  _ensures(method == 6 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (101y :: 120y :: 105y :: 115y :: 116y :: 115y :: 0y :: []))))
+  _ensures(method == 7 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (103y :: 101y :: 116y :: 80y :: 114y :: 105y :: 111y :: 114y :: 105y :: 116y :: 121y :: 0y :: []))))
+  _ensures(method == 8 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (105y :: 115y :: 78y :: 117y :: 109y :: 98y :: 101y :: 114y :: 0y :: []))))
+  _ensures(method == 9 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (105y :: 115y :: 83y :: 116y :: 114y :: 105y :: 110y :: 103y :: 0y :: []))))
+  _ensures(method == 10 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (105y :: 115y :: 66y :: 111y :: 111y :: 108y :: 101y :: 97y :: 110y :: 0y :: []))))
+  _ensures(method == 11 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (99y :: 111y :: 110y :: 116y :: 97y :: 105y :: 110y :: 115y :: 0y :: []))))
+  _ensures(method == 12 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (98y :: 101y :: 103y :: 105y :: 110y :: 115y :: 87y :: 105y :: 116y :: 104y :: 0y :: []))))
+  _ensures(method == 13 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (101y :: 110y :: 100y :: 115y :: 87y :: 105y :: 116y :: 104y :: 0y :: []))))
+  _ensures(method == 14 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (114y :: 101y :: 112y :: 108y :: 97y :: 99y :: 101y :: 0y :: []))))
+  _ensures(method == 15 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (116y :: 111y :: 76y :: 111y :: 119y :: 101y :: 114y :: 67y :: 97y :: 115y :: 101y :: 0y :: []))))
+  _ensures(method == 16 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (116y :: 111y :: 85y :: 112y :: 112y :: 101y :: 114y :: 67y :: 97y :: 115y :: 101y :: 0y :: []))))
+  _ensures(method == 17 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (109y :: 97y :: 116y :: 99y :: 104y :: 101y :: 115y :: 0y :: []))))
+  _ensures(method == 18 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (105y :: 115y :: 79y :: 114y :: 100y :: 101y :: 114y :: 66y :: 121y :: 67y :: 104y :: 105y :: 108y :: 100y :: 0y :: []))))
+  _ensures(method == 19 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (101y :: 110y :: 99y :: 111y :: 100y :: 101y :: 85y :: 82y :: 76y :: 0y :: []))))
+  _ensures((method == 0 || method >= 20) ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (0y :: []))));
 
 /* Test hook: the `n`th allocation of the loader from now on fails (1 is the next one); 0 disarms it.
  * femu_rtdb_rules_debug_allocs is the number of allocations since the hook was last set. */

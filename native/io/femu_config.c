@@ -11,6 +11,8 @@
 #include "femu_auth_overrides.h"
 #include "femu_config.h"
 #include "femu_config_scan.h"
+#include "femu_format.h"
+#include "femu_text_fit.h"
 #include "femu_config_decide.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
@@ -133,15 +135,8 @@ typedef struct {
   femu_arena_t *scratch; /* The document's arena, for values needed only while reading. */
 } cfg_ctx_t;
 
-static bool cfg_fail(cfg_ctx_t *c, const char *fmt, ...) {
-  if (c->err != NULL && c->err_cap > 0U) {
-    va_list ap;
-    va_start(ap, fmt);
-    (void)vsnprintf(c->err, c->err_cap, fmt, ap);
-    va_end(ap);
-  }
-  return false;
-}
+/* The refusal in the caller's buffer, when it gave one. Always false. */
+#define cfg_fail(c, ...) (femu_format_bounded((c)->err, (c)->err != NULL ? (c)->err_cap : 0U, __VA_ARGS__), false)
 
 /* Rust's CLI escapes controls and format characters but leaves quotes and backslashes alone. */
 static void cfg_diagnostic_text(femu_ps_buf_t *out, femu_slice_t text) {
@@ -181,15 +176,12 @@ static bool cfg_fail_text(cfg_ctx_t *c, const char *prefix, femu_slice_t text, c
   return false;
 }
 
-static void cfg_note(cfg_ctx_t *c, const char *fmt, ...) {
-  if (c->note == NULL) return;
-  char text[512];
-  va_list ap;
-  va_start(ap, fmt);
-  (void)vsnprintf(text, sizeof(text), fmt, ap);
-  va_end(ap);
-  c->note(c->note_ctx, text);
-}
+#define cfg_note(c, ...) do { \
+  if ((c)->note != NULL) { \
+    char text[512]; \
+    (c)->note((c)->note_ctx, femu_format_bounded(text, sizeof(text), __VA_ARGS__)); \
+  } \
+} while (0)
 
 static void cfg_note_ignored(cfg_ctx_t *c, const char *section, femu_slice_t key) {
   cfg_note(c, "%s%s%.*s is not implemented by femu_cli and is ignored", section, section[0] != '\0' ? "." : "",
@@ -409,6 +401,29 @@ static const char *text_definition(const femu_json_val_t *entry, femu_arena_t *a
 
 /* Convert the search fields of an ordinary indexFile into READY definitions. Keep all zero-copy
  * JSON slices in the generation arena so the caller can release its file buffer immediately. */
+bool femu_config_nul_at(const femu_json_val_t *v, char *path, size_t cap, size_t at) {
+  uint8_t *dst = (uint8_t *)path;
+  if (v->kind == FEMU_JSON_STRING) {
+    path[at < cap ? at : cap - 1U] = '\0';
+    return femu_text_fit(v->u.str_val.ptr, v->u.str_val.len, 0U) != 0U;
+  }
+  for (size_t i = 0U; v->kind == FEMU_JSON_ARRAY && i < v->u.array_val.count; i++) {
+    char index[32];
+    int n = snprintf(index, sizeof(index), "[%zu]", i);
+    size_t end = femu_format_put_visible(dst, cap - 1U, at, (const uint8_t *)index, (size_t)n, SIZE_MAX);
+    if (femu_config_nul_at(&v->u.array_val.items[i], path, cap, end)) return true;
+  }
+  for (size_t i = 0U; v->kind == FEMU_JSON_OBJECT && i < v->u.object_val.count; i++) {
+    femu_slice_t key = v->u.object_val.members[i].key;
+    size_t end = at != 0U ? femu_format_put_visible(dst, cap - 1U, at, (const uint8_t *)".", 1U, SIZE_MAX) : 0U;
+    end = femu_format_put_visible(dst, cap - 1U, end, key.ptr, key.len, SIZE_MAX);
+    path[end < cap ? end : cap - 1U] = '\0';
+    if (femu_text_fit(key.ptr, key.len, 0U) != 0U) return true;
+    if (femu_config_nul_at(v->u.object_val.members[i].value, path, cap, end)) return true;
+  }
+  return false;
+}
+
 const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t project, const char *database,
                                           bool exact, femu_arena_t *arena, femu_json_val_t *out, char diagnostic[128]) {
   diagnostic[0] = 0;
@@ -419,6 +434,8 @@ const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t proj
   femu_json_val_t root;
   if (femu_json_parse(femu_slice_from_bytes(bytes, source.len), arena, &root) != FEMU_JSON_OK)
     return "the file does not parse as JSON";
+  char nul_path[64];
+  if (femu_config_nul_at(&root, nul_path, sizeof(nul_path), 0U)) return "the file has a text with U+0000";
   const femu_json_val_t *list = member(&root, "indexes");
   size_t n = list && list->kind == FEMU_JSON_ARRAY ? list->u.array_val.count : 0;
   if (!femu_config_u64_within(n, 0U, 200U)) return "indexes exceeds the 200 configuration limit for the supported billing-disabled plan";
@@ -478,6 +495,8 @@ const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, con
   femu_json_val_t root;
   *out = NULL;
   if (femu_json_parse(json, arena, &root) != FEMU_JSON_OK) return "invalid JSON";
+  char nul_path[64];
+  if (femu_config_nul_at(&root, nul_path, sizeof(nul_path), 0U)) return "the file has a text with U+0000";
   const femu_json_val_t *version = member(&root, "schemaVersion"), *entries = member(&root, "indexes");
   if (!version || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1) return "schemaVersion 1 is required";
   if (!entries || entries->kind != FEMU_JSON_ARRAY) return "indexes must be an array";
@@ -974,7 +993,7 @@ static bool read_limits(cfg_ctx_t *c, const femu_json_val_t *root) {
       debug_quote(key, path, sizeof(path));
       return cfg_fail(c, "limits.perLimitWarningThresholds has an invalid limit id %s", path);
     }
-    snprintf(path, sizeof(path), "limits.perLimitWarningThresholds.%.*s", (int)key.len, (const char *)key.ptr);
+    femu_format_bounded(path, sizeof(path), "limits.perLimitWarningThresholds.%.*s", (int)key.len, (const char *)key.ptr);
     if (!thresholds(c, v->u.object_val.members[i].value, path, true)) return false;
   }
   v = member(l, "warningsAsErrors");
@@ -1086,6 +1105,18 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     return cfg_fail(c, "firestore.enforceLimits must be a boolean, found %s", kind_phrase(limits));
   }
   if (limits != NULL) p->enforce_limits = limits->u.bool_val;
+  const femu_json_val_t *pipeline = member(fs, "pipeline");
+  static const char *const k_constants[][2] = {{"unknownStagePolicy", "reject"}, {"writeStagePolicy", "reject-unimplemented"}};
+  for (size_t i = 0U; pipeline != NULL && i < COUNT_OF(k_constants); i++) {
+    const femu_json_val_t *only = member(pipeline, k_constants[i][0]);
+    if (only == NULL) continue;
+    if (only->kind != FEMU_JSON_STRING) {
+      return cfg_fail(c, "firestore.pipeline.%s must be a string (one of \"%s\"), found %s", k_constants[i][0], k_constants[i][1], kind_phrase(only));
+    }
+    if (!femu_slice_eq(only->u.str_val, femu_slice_from_cstr(k_constants[i][1]))) {
+      return cfg_fail(c, "firestore.pipeline.%s must be one of \"%s\"", k_constants[i][0], k_constants[i][1]);
+    }
+  }
   static const char *const k_read[] = {"apiMode", "history", "textIndexDefinitionFile", "ttlSweepIntervalSeconds",
                                        "databaseCreateTime", "deletedDatabaseIdCooldownSeconds", "edition", "enforceLimits",
                                        "indexFile", "listenStreamLifetime", "location", "missingIndexes"};
@@ -1141,7 +1172,9 @@ static bool read_schema_number(cfg_ctx_t *c, const femu_json_val_t *v, const cha
     case FEMU_CONFIG_NUMBER_HINT: {
       char number[FEMU_JSON_F64_MAX_BYTES];
       if (!femu_json_format_f64(v->u.double_val, number)) return cfg_fail(c, "cannot format number");
-      return cfg_fail(c, "%s.%s must be an integer, found %s (write %.0f)", section, name, number, v->u.double_val);
+      char whole[320]; /* the longest double has 309 digits */
+      (void)snprintf(whole, sizeof(whole), "%.0f", v->u.double_val);
+      return cfg_fail(c, "%s.%s must be an integer, found %s (write %s)", section, name, number, whole);
     }
     default:
       return cfg_fail(c, "%s.%s must be an integer, found %s", section, name, kind_phrase(v));
@@ -1434,6 +1467,17 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   if (undeclared != CFG_ABSENT) p->undeclared_buckets = (femu_undeclared_buckets_t)undeclared;
   if (!check_known(c, "storage", s, k_storage_keys, COUNT_OF(k_storage_keys))) return false;
+  static const char *const k_constants[][2] = {{"mode", "native"}, {"objectNameNormalization", "preserve"}};
+  for (size_t i = 0U; i < COUNT_OF(k_constants); i++) {
+    const femu_json_val_t *only = member(s, k_constants[i][0]);
+    if (only == NULL) continue;
+    if (only->kind != FEMU_JSON_STRING) {
+      return cfg_fail(c, "storage.%s must be a string (one of \"%s\"), found %s", k_constants[i][0], k_constants[i][1], kind_phrase(only));
+    }
+    if (!femu_slice_eq(only->u.str_val, femu_slice_from_cstr(k_constants[i][1]))) {
+      return cfg_fail(c, "storage.%s must be one of \"%s\"", k_constants[i][0], k_constants[i][1]);
+    }
+  }
   const femu_json_val_t *rules = member(s, "rules");
   if (rules != NULL && !read_path(c, "storage.rules", rules, c->cfg->storage_rules)) return false;
   static const char *const k_read[] = {"rules", "undeclaredBuckets", "buckets", "defaultBucket", "publicBuckets",
@@ -1711,7 +1755,7 @@ static bool read_custom_token_signers(cfg_ctx_t *c, const femu_json_val_t *v) {
   for (size_t i = 0U; i < v->u.object_val.count; i++) {
     femu_slice_t account = v->u.object_val.members[i].key;
     const femu_json_val_t *keys = jwk_set_keys(v->u.object_val.members[i].value);
-    (void)snprintf(who, sizeof(who), "%s: %.*s", at, (int)femu_u64_min(account.len, 120U), (const char *)account.ptr);
+    femu_format_bounded(who, sizeof(who), "%s: %.*s", at, (int)femu_u64_min(account.len, 120U), (const char *)account.ptr);
     for (size_t k = 0U; k < keys->u.array_val.count; k++, n++) {
       if (!read_jwk(c, who, &keys->u.array_val.items[k], false, &out[n].n_be, &out[n].e_be, &out[n].kid)) return false;
       if (!auth_copy(c, account, &out[n].service_account)) return cfg_fail(c, "out of memory");
@@ -1764,7 +1808,7 @@ static bool read_idp_signers(cfg_ctx_t *c, const femu_json_val_t *v) {
       debug_quote(issuer, who, sizeof(who));
       return cfg_fail(c, "auth.idpSigners: %s is not an https issuer URL without a query or fragment", who);
     }
-    (void)snprintf(who, sizeof(who), "auth.idpSigners: %.*s", (int)femu_u64_min(issuer.len, 120U), (const char *)issuer.ptr);
+    femu_format_bounded(who, sizeof(who), "auth.idpSigners: %.*s", (int)femu_u64_min(issuer.len, 120U), (const char *)issuer.ptr);
     if (keys == NULL) return cfg_fail(c, "%s: expected a JWK set with at least one key", who);
     size_t first = n;
     for (size_t k = 0U; k < keys->u.array_val.count; k++, n++) {
@@ -2564,7 +2608,8 @@ static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services
     femu_slice_t key = entry->key;
     bool known = key_in(key, keys, COUNT_OF(keys));
     femu_appcheck_mode_t mode = FEMU_APPCHECK_MODE_OFF;
-    bool valid = femu_appcheck_parse_mode(entry->value, &mode);
+    bool valid = entry->value->kind == FEMU_JSON_STRING && entry->value->u.str_val.len != 0U &&
+                 femu_appcheck_parse_mode(entry->value->u.str_val.ptr, entry->value->u.str_val.len, &mode);
     uint32_t problem = femu_appcheck_service_problem(known, valid, enabled, mode == FEMU_APPCHECK_MODE_OFF, disabled != NULL);
     if (problem == 1U) return cfg_fail_text(c, "unknown config key appCheck.services.", key, "");
     if (problem == 2U) {
@@ -3016,7 +3061,11 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
   if (!read_schema_numbers(c, root)) return false;
   /* Only explicit edition/catalog pairs constrain each other. */
   if (member(member(root, "firestore"), "edition")) {
-    const femu_json_val_t *limits = member(root, "limits");
+    /* The readers above copy texts into C strings, which end at a NUL. They refuse one where they judge the text, in their own
+   * words; this refuses it in every other setting, so no configuration with a shortened text is ever in force. */
+  char nul_path[256];
+  if (femu_config_nul_at(root, nul_path, sizeof(nul_path), 0U)) return cfg_fail(c, "%s must not contain U+0000", nul_path);
+  const femu_json_val_t *limits = member(root, "limits");
     const femu_json_val_t *catalog = member(limits, "catalog"), *query = member(limits, "queryCatalog");
     bool enterprise = c->cfg->profile.firestore_enterprise;
     if (catalog && !config_catalog_id(catalog->u.str_val, enterprise ? "firestore-enterprise-native-" : "firestore-standard-"))
@@ -3030,6 +3079,10 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
       return cfg_fail(c, "firestore.edition \"enterprise\" cannot use the Standard query catalog \"%.*s\"; use null",
                       (int)query->u.str_val.len, (const char *)query->u.str_val.ptr);
   }
+  /* The readers above copy texts into C strings, which end at a NUL. They refuse one where they judge the text, in their own
+   * words; this refuses it in every other setting, so no configuration with a shortened text is ever in force. */
+  char nul_path[256];
+  if (femu_config_nul_at(root, nul_path, sizeof(nul_path), 0U)) return cfg_fail(c, "%s must not contain U+0000", nul_path);
   const femu_json_val_t *limits = member(root, "limits");
   static const char *const keys[] = {"bind", "limits.catalog", "limits.queryCatalog", "limits.rulesCatalog", "limits.enforcement"};
   _Static_assert(COUNT_OF(keys) == COUNT_OF(c->cfg->ineffective), "ineffective selector capacity");

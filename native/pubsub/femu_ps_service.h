@@ -39,7 +39,7 @@ typedef struct {
   uint64_t seed;
 } femu_ps_settings_t;
 
-typedef struct {
+typedef _plain struct {
   femu_ps_registry_t *reg;
   bool strict;
   char *local_bearer_token; /* NULL: none */
@@ -64,7 +64,14 @@ bool femu_ps_service_init(femu_ps_service_t *svc, const femu_ps_settings_t *sett
 void femu_ps_service_destroy(femu_ps_service_t *svc);
 
 /* `delivery_reading`: both instants for one reading (readings must come in the order they were taken). */
-femu_ps_times_t femu_ps_service_times(femu_ps_service_t *svc, femu_ps_reading_t reading);
+femu_ps_times_t femu_ps_service_times(femu_ps_service_t *svc, femu_ps_reading_t reading)
+  _ensures(return.logical == reading.logical && svc->delivery.logical == reading.logical && svc->delivery.still == reading.still)
+  _ensures(reading.logical < _old(svc->delivery.logical) ==> (return.delivery == reading.logical && svc->delivery.offset_nanos == 0 && svc->delivery.wall_nanos == reading.wall_nanos))
+  _ensures(reading.logical >= _old(svc->delivery.logical) ==> (_specint)return.delivery == FEMU_PS_DELIVERY_AT(reading.logical, svc->delivery.offset_nanos))
+  _ensures(reading.logical >= _old(svc->delivery.logical) ==> svc->delivery.wall_nanos == (reading.wall_nanos > _old(svc->delivery.wall_nanos) ? reading.wall_nanos : _old(svc->delivery.wall_nanos)))
+  _ensures(reading.logical >= _old(svc->delivery.logical) ==> svc->delivery.offset_nanos == (_old(svc->delivery.still) ? FEMU_PS_OFFSET_ADD(_old(svc->delivery.offset_nanos), _old(svc->delivery.wall_nanos), reading.wall_nanos) : _old(svc->delivery.offset_nanos)))
+  _ensures(svc->reg == _old(svc->reg) && svc->strict == _old(svc->strict) && svc->local_bearer_token == _old(svc->local_bearer_token))
+  _ensures(svc->bridge_ctx == _old(svc->bridge_ctx) && svc->publish_prepared == _old(svc->publish_prepared));
 
 /* --- Admission (admission.rs, strict only) --- */
 
@@ -76,7 +83,9 @@ bool femu_ps_admit_ack_ids(femu_arena_t *arena, const femu_slice_t *ids, size_t 
 bool femu_ps_admit_message_count(size_t count, femu_ps_error_t *err);
 bool femu_ps_admit_publish_request_size(uint64_t bytes, femu_ps_error_t *err);
 /* `missing_seek_target`. */
-const char *femu_ps_missing_seek_target(bool strict);
+const char *femu_ps_missing_seek_target(bool strict)
+  _ensures(strict ==> return == FEMU_PS_LITERAL(78y :: 111y :: 32y :: 116y :: 97y :: 114y :: 103y :: 101y :: 116y :: 32y :: 119y :: 97y :: 115y :: 32y :: 115y :: 112y :: 101y :: 99y :: 105y :: 102y :: 105y :: 101y :: 100y :: 32y :: 105y :: 110y :: 32y :: 116y :: 104y :: 101y :: 32y :: 83y :: 101y :: 101y :: 107y :: 82y :: 101y :: 113y :: 117y :: 101y :: 115y :: 116y :: 46y :: 32y :: 77y :: 117y :: 115y :: 116y :: 32y :: 115y :: 112y :: 101y :: 99y :: 105y :: 102y :: 121y :: 32y :: 101y :: 105y :: 116y :: 104y :: 101y :: 114y :: 32y :: 97y :: 32y :: 116y :: 105y :: 109y :: 101y :: 32y :: 111y :: 114y :: 32y :: 97y :: 32y :: 115y :: 110y :: 97y :: 112y :: 115y :: 104y :: 111y :: 116y :: 46y :: 0y :: []))
+  _ensures(!strict ==> return == FEMU_PS_LITERAL(115y :: 101y :: 101y :: 107y :: 32y :: 114y :: 101y :: 113y :: 117y :: 105y :: 114y :: 101y :: 115y :: 32y :: 97y :: 32y :: 116y :: 105y :: 109y :: 101y :: 32y :: 111y :: 114y :: 32y :: 97y :: 32y :: 115y :: 110y :: 97y :: 112y :: 115y :: 104y :: 111y :: 116y :: 0y :: []));
 
 /* --- Wire topics, shared by REST and gRPC --- */
 

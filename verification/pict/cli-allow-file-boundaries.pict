@@ -1,0 +1,4 @@
+Entry: exact, wildcard, unknown, nul, invalid
+Prefix: none, bom, comment, bomComment
+Ending: lf, crlf, eof
+Comment: none, inline

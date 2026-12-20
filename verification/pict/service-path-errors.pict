@@ -1,0 +1,8 @@
+Route: REST, RPC
+Path: Empty, Even, Odd
+Policy: Plain, Detail, Oversize
+Kind: Null, Scalar, Timestamp, Bytes, Array, Map, Vector
+Depth: Root, Last, Limit, Over
+Parent: Map, Array
+Field: Plain, Quoted, Escaped
+Scratch: Absent, Short, Full

@@ -30,10 +30,13 @@ void femu_ps_pusher_free(femu_ps_pusher_t *pusher);
 void femu_ps_pusher_tick(femu_ps_pusher_t *pusher, femu_ps_reading_t at, uint64_t now_ms, bool scan);
 
 /* Whether a finished batch asks for another scan right away (the reference's `Continue`). Cleared by the call. */
-bool femu_ps_pusher_take_rescan(femu_ps_pusher_t *pusher);
+bool femu_ps_pusher_take_rescan(femu_ps_pusher_t *pusher)
+  _ensures(return == _old(pusher->rescan) && !pusher->rescan)
+  _ensures(pusher->worker_count == _old(pusher->worker_count));
 
 /* Workers in flight. */
-size_t femu_ps_pusher_active(const femu_ps_pusher_t *pusher);
+size_t femu_ps_pusher_active(const femu_ps_pusher_t *pusher)
+  _ensures(return == pusher->worker_count);
 
 /* The instant (logical nanoseconds) push delivery to `subscription` may resume and its consecutive failures; false
  * when no backoff is recorded (`push_backoff_resume_at`). */

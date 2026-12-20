@@ -1065,6 +1065,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_store_edges(void) {
     snprintf(body, sizeof(body), "{\"displayName\":\"atb-seq-%d\",\"allowPasswordSignup\":true}", i);
     const char *id = sat_create(&e, body);
     if (i != 10 && i != 19) continue;
+    femu_slice_t tenant = femu_slice_from_cstr(id);
+    CHECK(auth_tenant_live_matches(&e.svc.auth_store, tenant, (uint64_t)i));
+    CHECK(!auth_tenant_live_matches(&e.svc.auth_store, tenant, (uint64_t)i - 1U));
     /* Incarnations 10 and 19 (their digits at each end of the class) renew in their tenant. */
     const char *rt = NULL;
     char email[64];

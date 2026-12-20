@@ -7,10 +7,11 @@
 #define FEMU_RC_LIMIT 300U
 
 static inline uint32_t femu_rc_slot(uint64_t number)
-  _requires(number > 0)
   _ensures(return < 300)
+  _ensures((_specint)return == (number == 0 ? 18446744073709551615 : (_specint)number - 1) % 300)
 {
-  return (uint32_t)((number - 1ULL) % 300ULL);
+  uint64_t index = number == 0ULL ? UINT64_MAX : number - 1ULL;
+  return (uint32_t)(index % 300ULL);
 }
 
 static inline bool femu_rc_hex_append(uint64_t value, uint8_t digit, _out uint64_t *next)
@@ -28,6 +29,7 @@ static inline bool femu_rc_hex_append(uint64_t value, uint8_t digit, _out uint64
 
 #if !defined(C2PULSE)
 #include "femu_server.h"
+#include "femu_svc_same.h"
 
 typedef struct {
   uint16_t status;
@@ -71,18 +73,13 @@ const char *femu_rc_validate_fields(femu_rc_version_t *version, char *message, s
 const char *femu_rc_validate(femu_rc_version_t *version, char *message, size_t size);
 bool femu_rc_matches(femu_slice_t expression, const femu_json_val_t *signals, femu_slice_t instance, femu_arena_t *arena);
 
-typedef const femu_json_val_t rc_json_t;
+#include "femu_rc_json.h"
 static inline rc_json_t *rc_get(rc_json_t *v, const char *key) {
-  return v && v->kind == FEMU_JSON_OBJECT ? femu_json_object_get(v, femu_slice_from_cstr(key)) : NULL;
-}
-static inline size_t rc_count(rc_json_t *v) {
-  return !v ? 0 : v->kind == FEMU_JSON_OBJECT ? v->u.object_val.count : v->kind == FEMU_JSON_ARRAY ? v->u.array_val.count : 0;
-}
-static inline femu_slice_t rc_text(rc_json_t *v) {
-  return v && v->kind == FEMU_JSON_STRING ? v->u.str_val : femu_slice_from_cstr("");
+  return femu_json_object_get(v, femu_slice_from_cstr(key));
 }
 static inline bool rc_eq(femu_slice_t s, const char *key) {
-  return femu_slice_eq(s, femu_slice_from_cstr(key));
+  femu_slice_t other = femu_slice_from_cstr(key);
+  return femu_svc_same(s.ptr, s.len, other.ptr, other.len);
 }
 #define RC_FMT(s) (int)(s).len, (const char *)(s).ptr
 #endif

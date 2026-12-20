@@ -370,9 +370,14 @@ static void hosting_requests(int root) {
     "\"rewrites\":[{\"source\":\"/spa/**\",\"destination\":\"/page.html\"},{\"source\":\"/api\",\"function\":\"probe\"}]}";
   CHECK(femu_json_parse(femu_slice_from_cstr(text), &hosting.arena, &config) == FEMU_JSON_OK);
   struct femu_site site = {.config = &config, .root = root, .listener = -1};
+  struct femu_site listeners[] = {{.listener = -1}, {.listener = 17}};
+  hosting.sites = listeners;
+  hosting.count = 2;
+  srv->hosting = &hosting;
+  CHECK(femu_hosting_listener(srv, 0U) == -1);
+  CHECK(femu_hosting_listener(srv, 1U) == 17);
   hosting.sites = &site;
   hosting.count = 1;
-  srv->hosting = &hosting;
   FILE *cases = fopen("verification/pict/hosting_matcher.tsv", "r");
   char row[512];
   CHECK(cases && fgets(row, sizeof(row), cases));

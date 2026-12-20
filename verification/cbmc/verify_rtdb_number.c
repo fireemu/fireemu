@@ -2,7 +2,7 @@
  * finiteness and the server-value increment. */
 #include <assert.h>
 #include <float.h>
-#include <math.h>
+#include "cbmc_finite.h"
 #include <string.h>
 
 #include "../../native/rtdb/femu_rtdb_number.c"

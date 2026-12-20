@@ -42,15 +42,32 @@ uint32_t femu_ps_index_capacity(uint32_t outstanding)
   return capacity;
 }
 
+_include_pulse(PsAckCompare,
+  module U = FStar.UInt
+  module U32 = FStar.UInt32
+
+  let diff_step (d x y: U32.t) : Lemma
+    (ensures (U32.v (U32.logor d (U32.logxor x y)) = 0 <==> (U32.v d = 0 /\ U32.v x = U32.v y))) =
+    U.logor_ge #32 (U32.v d) (U32.v (U32.logxor x y));
+    U.logor_commutative #32 (U32.v d) (U32.v (U32.logxor x y));
+    U.logor_ge #32 (U32.v (U32.logxor x y)) (U32.v d);
+    if U32.v x = U32.v y then (U.logxor_self #32 (U32.v x); U.logor_lemma_1 #32 (U32.v d))
+    else U.logxor_neq_nonzero #32 (U32.v x) (U32.v y)
+)
+
 bool femu_ps_ct_equal(_array const uint8_t *a, _array const uint8_t *b, size_t len)
-  _requires(a._length == len && b._length == len)
 {
-  uint8_t difference = 0U;
+  uint32_t difference = 0U;
   size_t i = 0U;
   while (i < len)
     _invariant(i <= len && a._length == len && b._length == len)
+    _invariant((difference == 0) == _forall(size_t k, k < i ==> a[k] == b[k]))
+    _decreases(len - i)
   {
-    difference = (uint8_t)(difference | (uint8_t)(a[i] ^ b[i]));
+    uint32_t x = (uint32_t)a[i];
+    uint32_t y = (uint32_t)b[i];
+    _ghost_stmt(PsAckCompare.diff_step $(difference) $(x) $(y));
+    difference = difference | (x ^ y);
     i = i + 1U;
   }
   return difference == 0U;
@@ -112,7 +129,9 @@ static uint64_t femu_ps_ack_stream_seed(uint64_t seed)
 }
 
 /* Whether a subscription pushes (it has an endpoint). */
-static bool is_push(const femu_ps_subscription_config_t *config) {
+static bool is_push(const femu_ps_subscription_config_t *config)
+  _ensures(return == (config->push_endpoint.len != 0))
+{
   return config->push_endpoint.len != 0U;
 }
 
@@ -154,10 +173,6 @@ void femu_ps_broker_reset(femu_ps_broker_t *broker) {
 #include "femu_key_index.h"
 
 /* --- Small helpers --- */
-
-static bool fail_oom(femu_ps_error_t *err) {
-  return femu_ps_fail_oom(err);
-}
 
 static bool slice_eq(femu_slice_t a, femu_slice_t b) {
   return a.len == b.len && (a.len == 0U || memcmp(a.ptr, b.ptr, a.len) == 0);
@@ -256,7 +271,7 @@ void femu_ps_broker_next_ack_id(femu_ps_broker_t *broker, char out[FEMU_PS_ACK_I
 
 enum { ST_AVAILABLE = 0, ST_OUTSTANDING = 1, ST_ACKED = 2, ST_FORWARD_PENDING = 3 };
 
-typedef struct {
+typedef _plain struct {
   femu_ps_stored_t *stored;
   femu_ps_stamp_t stamp; /* available: when it can be delivered; outstanding: the lease deadline */
   uint32_t attempt;      /* how many times the message was handed to a subscriber */
@@ -266,7 +281,7 @@ typedef struct {
   uint8_t ack_id[FEMU_PS_ACK_ID_LEN]; /* zero-padded; meaningful while outstanding */
 } entry_t;
 
-struct femu_ps_sub_state {
+struct _plain femu_ps_sub_state {
   entry_t *entries;
   size_t count;
   size_t cap;
@@ -353,7 +368,7 @@ femu_ps_sub_state_t *femu_ps_sub_state_clone(const femu_ps_sub_state_t *source, 
 
 out_of_memory:
   femu_ps_sub_state_free(copy);
-  fail_oom(err);
+  femu_ps_fail_oom(err);
   return NULL;
 }
 
@@ -400,7 +415,13 @@ static bool ack_key(femu_slice_t ack_id, ack_key_t *out) {
 #define FEMU_PS_ACK_HASH(bytes) fnv1a((bytes), FEMU_PS_ACK_ID_LEN)
 #endif
 
-static uint32_t ack_slot(const femu_ps_sub_state_t *state, const uint8_t *bytes) {
+static uint32_t ack_slot(const femu_ps_sub_state_t *state, _array const uint8_t *bytes)
+  _requires(state->index_cap > 0 && bytes._length >= FEMU_PS_ACK_ID_LEN)
+  _ensures(return < state->index_cap)
+  _ensures(state->index_cap > 0 ==> (_Bool)_inline_pulse(UInt32.v $(return) == UInt64.v (FStar.UInt64.logand
+             (KeyIndex.fnv (reveal val_bytes) 0 20 14695981039346656037uL)
+             (FStar.UInt64.uint_to_t (UInt32.v $(state->index_cap) - 1)))))
+{
   return (uint32_t)femu_ps_home_slot(FEMU_PS_ACK_HASH(bytes), (uint64_t)(state->index_cap - 1U));
 }
 
@@ -558,12 +579,12 @@ bool femu_ps_sub_ensure_enqueue_capacity(const femu_ps_sub_state_t *state, const
 
 bool femu_ps_sub_reserve(femu_ps_sub_state_t *state, size_t extra, femu_ps_error_t *err) {
   if (femu_ps_entries_fit(state->count, state->cap, extra)) return true;
-  if (!femu_ps_entries_countable(state->count, extra, SIZE_MAX / sizeof(entry_t))) return fail_oom(err);
+  if (!femu_ps_entries_countable(state->count, extra, SIZE_MAX / sizeof(entry_t))) return femu_ps_fail_oom(err);
   size_t wanted = state->count + extra;
   size_t cap = state->cap < 8U ? 8U : state->cap;
   while (cap < wanted) cap = (size_t)femu_ps_entries_step(cap, wanted, SIZE_MAX / (2U * sizeof(entry_t)));
   entry_t *grown = femu_ps_realloc(state->entries, cap * sizeof(entry_t));
-  if (grown == NULL) return fail_oom(err);
+  if (grown == NULL) return femu_ps_fail_oom(err);
   state->entries = grown;
   state->cap = cap;
   return true;
@@ -853,7 +874,9 @@ static bool femu_ps_entry_due(uint8_t state, femu_ps_stamp_t stamp, femu_ps_time
   return state == ST_AVAILABLE && femu_ps_stamp_due(stamp, times);
 }
 
-static bool entry_deliverable(const entry_t *entry, femu_ps_times_t times) {
+static bool entry_deliverable(const entry_t *entry, femu_ps_times_t times)
+  _ensures(return == (entry->state == 0 && entry->stamp.at <= FEMU_PS_AT(times, entry->stamp.clock)))
+{
   return femu_ps_entry_due(entry->state, entry->stamp, times);
 }
 
@@ -992,7 +1015,7 @@ bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_con
   goto done;
 
 out_of_memory:
-  fail_oom(err);
+  femu_ps_fail_oom(err);
 done:
   free(picks);
   free(keys.slots);
@@ -1132,7 +1155,10 @@ static void rebuild_after_seek(femu_ps_sub_state_t *state) {
 }
 
 /* The entry becomes deliverable now with a fresh attempt budget. */
-static void replay_entry(entry_t *entry, femu_ps_times_t times) {
+static void replay_entry(entry_t *entry, femu_ps_times_t times)
+  _ensures(entry->state == 0 && entry->stamp.at == times.logical && entry->stamp.clock == 0
+           && entry->attempt == 0 && entry->stored == _old(entry->stored) && entry->exempt == _old(entry->exempt))
+{
   entry->state = ST_AVAILABLE;
   entry->stamp = femu_ps_stamp_now(times);
   entry->attempt = 0U;
@@ -1166,7 +1192,7 @@ bool femu_ps_sub_seek_to_snapshot(femu_ps_sub_state_t *state, const femu_ps_subs
                                   int64_t created_at_nanos, femu_ps_times_t times, femu_ps_error_t *err) {
   femu_ps_id_table_t existing;
   femu_ps_id_table_init(&existing, false);
-  if (!femu_ps_id_table_reserve(&existing, state->count)) return fail_oom(err);
+  if (!femu_ps_id_table_reserve(&existing, state->count)) return femu_ps_fail_oom(err);
   for (size_t i = 0U; i < state->count; i++) (void)femu_ps_id_table_insert(&existing, state->entries[i].stored);
   size_t missing = 0U;
   uint64_t missing_bytes = 0U;

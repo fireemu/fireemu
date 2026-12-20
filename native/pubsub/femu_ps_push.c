@@ -431,7 +431,22 @@ static femu_ps_push_response_t push_headers(femu_ps_push_cursor_t *c, const uint
 
 /* After a 1xx response: the end of the stream there, or the next header block. */
 static femu_ps_push_response_t push_informational(femu_ps_push_cursor_t *c, size_t len, bool eof, uint16_t *status,
-                                                  const char **why) {
+                                                  const char **why)
+  _requires(c->round < 255)
+  _ensures(c->at == _old(c->at) && c->status == _old(c->status) && c->length == _old(c->length))
+  _ensures(_old(c->at) != len ==> (return == FEMU_PS_PUSH_RESPONSE_MORE && c->round == _old(c->round) + 1
+                                   && c->scan == _old(c->at) && c->phase == PUSH_HEADERS
+                                   && *status == _old(*status) && *why == _old(*why)))
+  _ensures((_old(c->at) == len && !eof) ==> (return == FEMU_PS_PUSH_RESPONSE_MORE && c->round == _old(c->round)
+                                             && c->scan == _old(c->scan) && c->phase == _old(c->phase)
+                                             && *status == _old(*status) && *why == _old(*why)))
+  _ensures((_old(c->at) == len && eof && _old(c->status) == 102) ==>
+           (return == FEMU_PS_PUSH_RESPONSE_DONE && *status == 102 && *why == _old(*why)
+            && c->round == _old(c->round) && c->scan == _old(c->scan) && c->phase == _old(c->phase)))
+  _ensures((_old(c->at) == len && eof && _old(c->status) != 102) ==>
+           (return == FEMU_PS_PUSH_RESPONSE_ERROR && *status == _old(*status)
+            && c->round == _old(c->round) && c->scan == _old(c->scan) && c->phase == _old(c->phase)))
+{
   switch (femu_ps_after_informational(c->at, len, eof, c->status)) {
     case 0U: return FEMU_PS_PUSH_RESPONSE_MORE;
     case 1U:
@@ -485,8 +500,23 @@ static femu_ps_push_response_t push_chunk_size(femu_ps_push_cursor_t *c, const u
   return FEMU_PS_PUSH_RESPONSE_MORE;
 }
 
-static femu_ps_push_response_t push_chunk_data(femu_ps_push_cursor_t *c, const uint8_t *bytes, size_t len, bool eof,
-                                               const char **why) {
+static femu_ps_push_response_t push_chunk_data(femu_ps_push_cursor_t *c, _array const uint8_t *bytes, size_t len,
+                                               bool eof, const char **why)
+  _requires(c->at <= len && len <= bytes._length && c->length <= 18446744073709551613ULL)
+  _ensures(c->round == _old(c->round) && c->status == _old(c->status) && c->length == _old(c->length))
+  _ensures((_specint)len - (_specint)_old(c->at) < (_specint)_old(c->length) + 2 ==>
+           (return == (eof ? FEMU_PS_PUSH_RESPONSE_ERROR : FEMU_PS_PUSH_RESPONSE_MORE)
+            && c->at == _old(c->at) && c->scan == _old(c->scan) && c->phase == _old(c->phase)
+            && (!eof ==> *why == _old(*why))))
+  _ensures(((_specint)len - (_specint)_old(c->at) >= (_specint)_old(c->length) + 2
+            && !FEMU_PS_CRLF_AT(bytes, len, _old(c->at) + _old(c->length))) ==>
+           (return == FEMU_PS_PUSH_RESPONSE_ERROR
+            && c->at == _old(c->at) && c->scan == _old(c->scan) && c->phase == _old(c->phase)))
+  _ensures(((_specint)len - (_specint)_old(c->at) >= (_specint)_old(c->length) + 2
+            && FEMU_PS_CRLF_AT(bytes, len, _old(c->at) + _old(c->length))) ==>
+           (return == FEMU_PS_PUSH_RESPONSE_MORE && c->at == _old(c->at) + (size_t)_old(c->length) + 2
+            && c->scan == c->at && c->phase == PUSH_CHUNK_SIZE && *why == _old(*why)))
+{
   switch (femu_ps_chunk_step(bytes, len, c->at, c->length, eof)) {
     case 0U: return FEMU_PS_PUSH_RESPONSE_MORE;
     case 1U:

@@ -1,0 +1,3 @@
+Count: Below, At, Above
+Retained: Zero, Partial, Full, Over
+Fields: Empty, Fits, Exact, OneOver, Wrapped

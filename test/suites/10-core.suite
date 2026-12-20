@@ -31,3 +31,9 @@ test_public_config_show
 test_public_regex_storage
 test_public_auth_lookup
 test_public_listeners
+test_public_grpc_frames
+test_public_storage_bindings
+test_public_await_projects
+test_public_firestore_values
+test_public_remote_event_ids
+test_public_task_release

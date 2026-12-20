@@ -8,6 +8,8 @@
 #include "femu_rtdb_rules_store.h"
 
 #include "femu_rtdb_coverage.h"
+#include "femu_rtdb_bytes.h"
+#include "femu_rtdb_rules_state_scan.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,11 +46,10 @@ static void observations(femu_rtdb_rules_level_t *level, bool enable) {
   for (size_t i = 0; i < 3; i++) {
     femu_rtdb_rules_rule_t *rule = rules[i];
     if (rule == NULL) continue;
-    if (enable) {
-      if (rule->observations == NULL && rule->node_count > 0U) {
-        rule->observations = calloc(rule->node_count, sizeof(observation_t));
-      }
-    } else if (rule->observations != NULL) {
+    uint8_t action = femu_rtdb_rules_observation_action(enable, rule->observations != NULL, rule->node_count);
+    if (action == FEMU_RTDB_OBSERVATIONS_ALLOCATE) {
+      rule->observations = calloc(rule->node_count, sizeof(observation_t));
+    } else if (action == FEMU_RTDB_OBSERVATIONS_FREE) {
       for (size_t j = 0; j < rule->node_count; j++) {
         observation_t *o = &rule->observations[j];
         free_histogram(&o->result);
@@ -66,7 +67,7 @@ static bool observations_complete(const femu_rtdb_rules_level_t *level) {
   if (level == NULL) return true;
   const femu_rtdb_rules_rule_t *rules[] = {level->read, level->write, level->validate};
   for (size_t i = 0; i < 3; i++) {
-    if (rules[i] != NULL && rules[i]->node_count > 0U && rules[i]->observations == NULL) return false;
+    if (rules[i] != NULL && femu_rtdb_rules_observation_action(true, rules[i]->observations != NULL, rules[i]->node_count) == FEMU_RTDB_OBSERVATIONS_ALLOCATE) return false;
   }
   for (size_t i = 0; i < level->child_count; i++) {
     if (!observations_complete(level->children[i].level)) return false;
@@ -89,7 +90,7 @@ void femu_rtdb_rules_store_destroy(femu_rtdb_rules_store_t *store) {
 static loaded_t *find(const femu_rtdb_rules_store_t *store, femu_slice_t ns) {
   for (size_t i = 0U; i < store->count; i++) {
     loaded_t *at = &store->items[i];
-    if (at->ns_len == ns.len && (ns.len == 0U || memcmp(at->ns, ns.ptr, ns.len) == 0)) return at;
+    if (ns.len == 0U ? at->ns_len == 0U : femu_rtdb_bytes_is(at->ns, at->ns_len, ns.ptr, ns.len)) return at;
   }
   return NULL;
 }
@@ -298,8 +299,8 @@ static size_t lossy_fill(_array const uint8_t *body, size_t len, _array uint8_t 
 
 /* `String::from_utf8_lossy` of `body`, malloc'ed. */
 static uint8_t *lossy(const uint8_t *body, size_t len, size_t *out_len) {
-  if (len > (SIZE_MAX - 1U) / 3U) return NULL;
-  size_t cap = len * 3U + 1U;
+  size_t cap = femu_rtdb_rules_lossy_cap(len, SIZE_MAX);
+  if (cap == 0U) return NULL;
   uint8_t *out = (uint8_t *)malloc(cap);
   if (out == NULL) return NULL;
   *out_len = lossy_fill(body, len, out, cap);
@@ -343,8 +344,8 @@ femu_rtdb_rules_set_t femu_rtdb_rules_store_set(femu_rtdb_rules_store_t *store, 
     return FEMU_RTDB_RULES_SET_OK;
   }
   if (store->count == store->cap) {
-    size_t cap = store->cap == 0U ? 4U : store->cap * 2U;
-    loaded_t *grown = (loaded_t *)realloc(store->items, cap * sizeof(*grown));
+    size_t cap = femu_rtdb_rules_grow(store->cap, 4U, SIZE_MAX / sizeof(loaded_t));
+    loaded_t *grown = cap == 0U ? NULL : (loaded_t *)realloc(store->items, cap * sizeof(*grown));
     if (grown == NULL) {
       femu_rtdb_rules_free(rules);
       free(text);
@@ -353,7 +354,8 @@ femu_rtdb_rules_set_t femu_rtdb_rules_store_set(femu_rtdb_rules_store_t *store, 
     store->items = grown;
     store->cap = cap;
   }
-  uint8_t *name = (uint8_t *)malloc(ns.len + 1U);
+  size_t name_bytes = femu_rtdb_rules_terminated(0U, ns.len, SIZE_MAX);
+  uint8_t *name = name_bytes == 0U ? NULL : (uint8_t *)malloc(name_bytes);
   if (name == NULL) {
     femu_rtdb_rules_free(rules);
     free(text);
@@ -412,18 +414,16 @@ bool femu_rtdb_auth_from_claims(femu_slice_t claims_json, bool strict, femu_aren
   if (err == FEMU_RTDB_JSON_READ_OOM) *oom = true;
   if (err != FEMU_RTDB_JSON_READ_OK || read.json->kind != FEMU_RTDB_JSON_OBJECT) return false;
   const femu_rtdb_json_t *claims = read.json;
-  if (!strict && !read.iat_is_number) return false;
   const femu_rtdb_json_t *sub = femu_rtdb_json_member(claims, "sub");
-  if (sub == NULL || sub->kind != FEMU_RTDB_JSON_STRING) return false;
-  if (strict) {
-    const femu_rtdb_json_t *iat = femu_rtdb_json_member(claims, "iat");
-    if (iat == NULL || iat->kind != FEMU_RTDB_JSON_NUMBER) return false;
-  }
+  const femu_rtdb_json_t *iat = strict ? femu_rtdb_json_member(claims, "iat") : NULL;
+  if (!femu_rtdb_rules_valid_claims(strict, sub != NULL && sub->kind == FEMU_RTDB_JSON_STRING,
+                                    read.iat_is_number, iat != NULL && iat->kind == FEMU_RTDB_JSON_NUMBER)) return false;
   const femu_rtdb_json_t *provider = NULL;
   const femu_rtdb_json_t *firebase = femu_rtdb_json_member(claims, "firebase");
   if (firebase != NULL && firebase->kind == FEMU_RTDB_JSON_OBJECT) provider = femu_rtdb_json_member(firebase, "sign_in_provider");
   if (provider == NULL) provider = string_value(arena, "anonymous");
-  femu_rtdb_member_t *members = (femu_rtdb_member_t *)femu_arena_alloc(arena, (claims->count + 3U) * sizeof(*members));
+  size_t slots = femu_rtdb_rules_plus_three(claims->count, SIZE_MAX / sizeof(femu_rtdb_member_t));
+  femu_rtdb_member_t *members = slots == 0U ? NULL : (femu_rtdb_member_t *)femu_arena_alloc(arena, slots * sizeof(*members));
   femu_rtdb_json_t *object = (femu_rtdb_json_t *)femu_arena_calloc(arena, 1U, sizeof(*object));
   if (provider == NULL || members == NULL || object == NULL) {
     *oom = true;

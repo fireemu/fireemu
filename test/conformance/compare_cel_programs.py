@@ -1,5 +1,6 @@
 """Compare complete rules files, including byte offsets, both renderings and evaluation."""
 import csv
+import datetime
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,70 @@ def chain(depth):
     return program("h0()", "".join(lines))
 
 
+def float_programs():
+    # The rounding interval below an exact power of two can be half as wide as the one above.
+    cases = {
+        "simple": ("1.5", "1.5"),
+        "zero": ("0.0", "0"),
+        "pow53": ("math.pow(2, 53)", "9007199254740992"),
+        "pow89": ("math.pow(2, 89)", "618970019642690200000000000"),
+        "subnormal": ("math.pow(2, -1074)", "0." + "0" * 323 + "5"),
+        "tie": ("0.1 * 9007199254740992", "900719925474099.3"),
+        "fixed_small": ("0.000012345678901234567", "0.000012345678901234568"),
+        "whole": ("100.0", "100"),
+        "infinity": ("1.0 / 0.0", "inf"),
+        "nan": ("0.0 / 0.0", "NaN"),
+    }
+    with (ROOT / "verification/pict/cel_float_text.tsv").open() as stream:
+        for kind, sign, route, profile in list(csv.reader(stream, delimiter="\t"))[1:]:
+            value, expected = cases[kind]
+            if sign == "negative":
+                value = f"-({value})"
+                if kind != "nan":
+                    expected = "-" + expected
+            text = f"string({value})" if route == "string" else f"[{value}].join(',')"
+            name = f"float/{kind}/{sign}/{route}"
+            yield name, program(f"{text} == '{expected}'"), profile == "strict", "ALLOW"
+
+
+def time_programs():
+    # The integer duration can put a timestamp outside the signed 64-bit seconds range.
+    magnitudes = {"zero": 0, "one": 1, "large": -86400001, "day_bound": -106751991167301, "max": 2**63 - 1, "min": -(2**63)}
+    units = {"ns": 1, "ms": 10**6, "s": 10**9, "h": 3600 * 10**9, "d": 86400 * 10**9, "w": 604800 * 10**9}
+
+    def narrow(n, fallback=2**63 - 1):
+        return n if -(2**63) <= n < 2**63 else fallback
+
+    with (ROOT / "verification/pict/cel_time.tsv").open() as stream:
+        for mag, unit, method, profile in list(csv.reader(stream, delimiter="\t"))[1:]:
+            n = magnitudes[mag]
+            t = n * units[unit]
+            days, within = divmod(t, units["d"])
+            # Date fields of this era repeat every 400 years. Years 1970..2369 are in datetime's range.
+            era, delta = divmod(narrow(days, 0), 146097)
+            date = datetime.date(1970, 1, 1) + datetime.timedelta(days=delta)
+            expected = {
+                "seconds": narrow(t // units["s"]),
+                "nanos": t % units["s"],
+                "toMillis": narrow(t // units["ms"]),
+                "hours": within // units["h"],
+                "minutes": within // (60 * units["s"]) % 60,
+                "date_seconds": narrow(days * 86400),
+                "time_seconds": within // units["s"],
+                "year": date.year + era * 400,
+                "dayOfWeek": date.isoweekday(),
+                "dayOfYear": date.timetuple().tm_yday,
+                "month": date.month,
+                "day": date.day,
+            }[method]
+            call = method.replace("_", "().") + "()"
+            expr = f"(timestamp.value(0) + duration.value({n}, '{unit}')).{call} == {expected}"
+            yield f"time/{mag}/{unit}/{method}", program(expr), profile == "strict", "ALLOW"
+
+
 def corpus():
+    yield from float_programs()
+    yield from time_programs()
     selected = json.loads((ROOT / "test/external/cel-spec/selected.json").read_text())
     for strict in (False, True):
         for case in selected:

@@ -18,6 +18,9 @@
 /* 16 stands for a character that is no hexadecimal digit. */
 static inline uint32_t femu_gson_hex(uint8_t c)
   _ensures(return <= 16)
+  _ensures(c >= 48 && c <= 57 ==> return == c - 48)
+  _ensures(c >= 97 && c <= 102 ==> return == c - 87)
+  _ensures(c >= 65 && c <= 70 ==> return == c - 55)
   _ensures((return == 16) == !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)))
 {
   if (c >= 48U && c <= 57U) return (uint32_t)c - 48U;
@@ -54,22 +57,54 @@ static inline size_t femu_gson_word_end(_array const uint8_t *text, size_t len, 
   return len;
 }
 
+/* A JSON number has a nonempty integer, an optional nonempty fraction and an optional signed exponent. */
+_include_pulse(FemuGsonNumber,
+  let byte (s: Seq.seq FStar.UInt8.t) (i: nat) : Tot nat =
+    if i < Seq.length s then FStar.UInt8.v (Seq.index s i) else 256
+
+  let rec digits (s: Seq.seq FStar.UInt8.t) (i: nat) : Tot nat (decreases (if i < Seq.length s then Seq.length s - i else 0)) =
+    if i < Seq.length s && byte s i >= 48 && byte s i <= 57 then digits s (i + 1) else i
+
+  let digits_step (s: Seq.seq FStar.UInt8.t) (i: nat)
+    : Lemma (ensures digits s i == (if i < Seq.length s && byte s i >= 48 && byte s i <= 57 then digits s (i + 1) else i)) = ()
+
+  let valid (s: Seq.seq FStar.UInt8.t) =
+    let n = Seq.length s in
+    let first = byte s 0 in
+    let valid_first = n <> 0 && (first = 45 || (first >= 48 && first <= 57)) in
+    let start = if first = 45 then 1 else 0 in
+    let whole = digits s start in
+    let dot = byte s whole = 46 in
+    let exponent = if dot then digits s (whole + 1) else whole in
+    let e = byte s exponent in
+    let sign = byte s (exponent + 1) in
+    let power = if sign = 43 || sign = 45 then exponent + 2 else exponent + 1 in
+    valid_first && whole <> start && (byte s start <> 48 || whole = start + 1) && (not dot || exponent <> whole + 1) &&
+    (exponent = n || ((e = 69 || e = 101) && power < n && digits s power = n))
+)
+
+#define FEMU_GSON_DIGITS(i) ((_specint)_inline_pulse(FemuGsonNumber.digits (reveal val_text) (SizeT.v $(i))))
+
 static inline size_t femu_gson_digits_end(_array const uint8_t *text, size_t len, size_t at)
   _requires(text._length == len && at <= len)
   _ensures(return >= at && return <= len)
   _ensures(_forall(size_t k, at <= k && k < return ==> FEMU_GSON_DIGIT(text[k])))
   _ensures(return < len ==> !FEMU_GSON_DIGIT(text[return]))
+  _ensures((_specint)return == FEMU_GSON_DIGITS(at))
   _ensures(return > at ==> FEMU_GSON_DIGIT(text[at]) && FEMU_GSON_DIGIT(text[return - 1]))
 {
   size_t i = at;
   while (i < len && FEMU_GSON_DIGIT(text[i]))
     _invariant(i >= at && i <= len && text._length == len)
     _invariant(_forall(size_t k, at <= k && k < i ==> FEMU_GSON_DIGIT(text[k])))
+    _invariant(FEMU_GSON_DIGITS(i) == FEMU_GSON_DIGITS(at))
     _invariant(i > at ==> FEMU_GSON_DIGIT(text[at]) && FEMU_GSON_DIGIT(text[i - 1]))
     _decreases(len - i)
   {
+    _ghost_stmt(FemuGsonNumber.digits_step (reveal val_text) (SizeT.v $(i)));
     i = i + 1U;
   }
+  _ghost_stmt(FemuGsonNumber.digits_step (reveal val_text) (SizeT.v $(i)));
   return i;
 }
 
@@ -96,6 +131,7 @@ static inline size_t femu_gson_line_end(_array const uint8_t *text, size_t len, 
   _requires(text._length == len && at <= len)
   _ensures(return >= at && return <= len)
   _ensures(at < len ==> return > at)
+  _ensures(return < len ==> text[return - 1] == 10 || text[return - 1] == 13)
   _ensures(_forall(size_t k, at <= k && k + 1 < return ==> text[k] != 10 && text[k] != 13))
 {
   size_t i = at;
@@ -129,15 +165,45 @@ static inline size_t femu_gson_line_start(_array const uint8_t *text, size_t fro
   return from;
 }
 
+_include_pulse(FemuGsonCounts,
+  let rec newlines (s: Seq.seq FStar.UInt8.t) (lo hi: nat) : Tot nat (decreases hi) =
+    if hi <= lo || hi > Seq.length s then 0
+    else newlines s lo (hi - 1) + (if FStar.UInt8.v (Seq.index s (hi - 1)) = 10 then 1 else 0)
+  let rec units (s: Seq.seq FStar.UInt8.t) (lo hi: nat) : Tot nat (decreases hi) =
+    if hi <= lo || hi > Seq.length s then 0
+    else let c = FStar.UInt8.v (Seq.index s (hi - 1)) in
+      units s lo (hi - 1) + (if c >= 240 then 2 else if c < 128 || c >= 192 then 1 else 0)
+
+  let advance (s: Seq.seq FStar.UInt8.t) (at: nat) : Tot nat =
+    if at >= Seq.length s then Seq.length s
+    else let c = FStar.UInt8.v (Seq.index s at) in
+         let width = if c < 128 then 1 else if c < 224 then 2 else if c < 240 then 3 else 4 in
+         if at + width <= Seq.length s then at + width else Seq.length s
+
+  let rec reached (s: Seq.seq FStar.UInt8.t) (lo hi: nat) : Tot prop (decreases hi) =
+    if hi <= lo then hi == lo
+    else exists (j: nat{lo <= j /\ j < hi}). reached s lo j /\ units s lo j < 4 /\ advance s j == hi
+
+  let take (s: Seq.seq FStar.UInt8.t) (lo j hi: nat)
+    : Lemma (requires lo <= j /\ j < hi /\ reached s lo j /\ units s lo j < 4 /\ advance s j == hi)
+            (ensures reached s lo hi) =
+    FStar.Classical.exists_intro (fun (a: nat{lo <= a /\ a < hi}) -> reached s lo a /\ units s lo a < 4 /\ advance s a == hi) j
+)
+
+#define FEMU_GSON_NEWLINES(lo, hi) ((_specint)_inline_pulse(FemuGsonCounts.newlines (reveal val_text) (SizeT.v $(lo)) (SizeT.v $(hi))))
+#define FEMU_GSON_UNITS(lo, hi) ((_specint)_inline_pulse(FemuGsonCounts.units (reveal val_text) (SizeT.v $(lo)) (SizeT.v $(hi))))
+
 static inline size_t femu_gson_newlines(_array const uint8_t *text, size_t from, size_t to)
   _requires(from <= to && to <= text._length)
   _ensures(return <= to - from)
+  _ensures((_specint)return == FEMU_GSON_NEWLINES(from, to))
   _ensures(return == 0 ==> _forall(size_t k, from <= k && k < to ==> text[k] != 10))
 {
   size_t count = 0U;
   size_t i = from;
   while (i < to)
     _invariant(i >= from && i <= to && count <= i - from && to <= text._length)
+    _invariant((_specint)count == FEMU_GSON_NEWLINES(from, i))
     _invariant(count == 0 ==> _forall(size_t k, from <= k && k < i ==> text[k] != 10))
     _decreases(to - i)
   {
@@ -151,12 +217,14 @@ static inline size_t femu_gson_newlines(_array const uint8_t *text, size_t from,
 static inline size_t femu_gson_units(_array const uint8_t *text, size_t from, size_t to)
   _requires(from <= to && to <= text._length && to <= 2048)
   _ensures(return <= 2 * (to - from))
+  _ensures((_specint)return == FEMU_GSON_UNITS(from, to))
   _ensures(_forall(size_t k, from <= k && k < to ==> text[k] < 128) ==> return == to - from)
 {
   size_t units = 0U;
   size_t i = from;
   while (i < to)
     _invariant(i >= from && i <= to && units <= 2 * (i - from) && to <= text._length && to <= 2048)
+    _invariant((_specint)units == FEMU_GSON_UNITS(from, i))
     _invariant(_forall(size_t k, from <= k && k < i ==> text[k] < 128) ==> units == i - from)
     _decreases(to - i)
   {
@@ -171,6 +239,10 @@ static inline size_t femu_gson_width(_array const uint8_t *text, size_t len, siz
   _requires(text._length == len && at < len)
   _ensures(return >= 1 && return <= 4 && return <= len - at)
   _ensures(text[at] < 128 ==> return == 1)
+  _ensures((_Bool)_inline_pulse(FemuGsonCounts.advance (reveal val_text) (SizeT.v $(at)) == SizeT.v $(at) + SizeT.v $(return)))
+  _ensures(128 <= text[at] && text[at] < 224 ==> return == (len - at < 2 ? len - at : 2))
+  _ensures(224 <= text[at] && text[at] < 240 ==> return == (len - at < 3 ? len - at : 3))
+  _ensures(240 <= text[at] ==> return == (len - at < 4 ? len - at : 4))
 {
   uint8_t c = text[at];
   size_t width = c < 128U ? 1U : c < 224U ? 2U : c < 240U ? 3U : 4U;
@@ -181,6 +253,8 @@ static inline size_t femu_gson_width(_array const uint8_t *text, size_t len, siz
 static inline uint8_t femu_gson_short_escape(uint8_t c)
   _ensures((return == 0) == (c != 8 && c != 9 && c != 10 && c != 12 && c != 13 && c != 34 && c != 92))
   _ensures((c == 34 || c == 92) ==> return == c)
+  _ensures((c == 8 ==> return == 98) && (c == 9 ==> return == 116) && (c == 10 ==> return == 110))
+  _ensures((c == 12 ==> return == 102) && (c == 13 ==> return == 114))
 {
   if (c == 8U) return 98U;
   if (c == 9U) return 116U;
@@ -211,6 +285,9 @@ static inline size_t femu_gson_encode(uint32_t code, _array uint8_t *out)
   _preserves_value(out._length)
   _ensures(return == (code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4))
   _ensures(code < 0x80 ==> out[0] == code)
+  _ensures(return == 2 ==> out[0] == 192 + code / 64 && out[1] == 128 + code % 64)
+  _ensures(return == 3 ==> out[0] == 224 + code / 4096 && out[1] == 128 + code / 64 % 64 && out[2] == 128 + code % 64)
+  _ensures(return == 4 ==> out[0] == 240 + code / 262144 && out[1] == 128 + code / 4096 % 64 && out[2] == 128 + code / 64 % 64 && out[3] == 128 + code % 64)
 {
   if (code < 0x80U) {
     out[0] = (uint8_t)code;
@@ -276,6 +353,7 @@ static inline bool femu_gson_control(uint8_t c)
 static inline size_t femu_gson_control_at(_array const uint8_t *text, size_t len)
   _requires(text._length == len)
   _ensures(return <= len)
+  _ensures(return < len ==> FEMU_GSON_CONTROL(text[return]))
   _ensures(_forall(size_t k, k < return ==> !FEMU_GSON_CONTROL(text[k])))
 {
   size_t i = 0U;
@@ -295,6 +373,7 @@ static inline size_t femu_gson_control_at(_array const uint8_t *text, size_t len
 static inline size_t femu_gson_c1_at(_array const uint8_t *text, size_t len)
   _requires(text._length == len)
   _ensures(return <= len)
+  _ensures(return < len ==> return + 1 < len && FEMU_GSON_C1(text[return], text[return + 1]))
   _ensures(_forall(size_t k, k < return && k + 1 < len ==> !FEMU_GSON_C1(text[k], text[k + 1])))
 {
   size_t i = 0U;
@@ -311,6 +390,8 @@ static inline size_t femu_gson_c1_at(_array const uint8_t *text, size_t len)
 
 static inline bool femu_gson_printable(_array const uint8_t *text, size_t len)
   _requires(text._length == len)
+  _ensures(!return ==> (_exists(size_t k, k < len && FEMU_GSON_CONTROL(text[k])) ||
+                        _exists(size_t k, k + 1 < len && FEMU_GSON_C1(text[k], text[k + 1]))))
   _ensures(return ==> _forall(size_t k, k < len ==> !FEMU_GSON_CONTROL(text[k])))
   _ensures(return ==> _forall(size_t k, k + 1 < len ==> !FEMU_GSON_C1(text[k], text[k + 1])))
 {
@@ -322,6 +403,7 @@ static inline bool femu_gson_printable(_array const uint8_t *text, size_t len)
 /* Whether the whole word is a JSON number. */
 static inline bool femu_gson_number(_array const uint8_t *word, size_t len)
   _requires(word._length == len)
+  _ensures((_Bool)_inline_pulse($(return) == FemuGsonNumber.valid (reveal val_word)))
   _ensures(return ==> len > 0 && FEMU_GSON_DIGIT(word[len - 1]))
   _ensures(return ==> word[0] == 45 || FEMU_GSON_DIGIT(word[0]))
   _ensures(return && len > 1 && word[0] == 48 ==> !FEMU_GSON_DIGIT(word[1]))

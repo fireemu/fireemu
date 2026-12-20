@@ -169,9 +169,12 @@ schedule_tlc H2SkippedStreamIds "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation H2SkippedStreamIds lo_last NoFalseConnectionError
 schedule_tlc_violation H2SkippedStreamIds drop_new RecentSkippedDetected
 schedule_tlc EnterpriseResponseStream "$TLC_WORKERS_LIGHT"
+schedule_tlc CelParserCursor "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation EnterpriseResponseStream leak Ownership
 schedule_tlc_violation EnterpriseResponseStream overdraw Windows
 schedule_tlc ResumableUploadOob "$TLC_WORKERS_HEAVY"
+schedule_tlc ServiceStaging "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ServiceStaging leak Ownership
 for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux CelRulesLifecycle \
             FirestoreTxListen FirestoreZeroCountClock FirestoreMapKeyAdmission FirestoreBatchWriteAdmission FirestoreOrdinaryCountClock FirestoreNamespaceClock FunctionsOutboxLifecycle FunctionsDiscovery FunctionsTasksPort FunctionsTaskDeadline FunctionsTaskRetry FunctionsTaskAttemptIdentity FunctionsTaskNameRetention FunctionsTaskTombstoneBudget FunctionsTaskDelete FunctionsTaskRegionIdentity FunctionsTaskStatistics BlockingAuthRevalidation RunnerSecretEnvQueue \
             BlockingAuthNewAccount FirestoreTxLocks; do
@@ -180,6 +183,10 @@ done
 schedule_tlc_violation FunctionsDiscovery early SameGeneration
 schedule_tlc StorageBlobOwnership "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageBlobOwnership premature-delete NoDanglingBlob
+schedule_tlc FunctionsRuntimeStream "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsRuntimeStream partial ExactProgress
+schedule_tlc FunctionsRuntimeFrames "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsRuntimeFrames overwrite ExactPrefix
 schedule_tlc FunctionsConfiguredManifest "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsUiStatus "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsWorkerLogs "$TLC_WORKERS_LIGHT"
@@ -220,6 +227,10 @@ schedule_tlc FunctionsTaskGetLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskGetLifecycle evict LatestMatchesHistory
 schedule_tlc AuthMfaSeed "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthMfaSeed broken_restore RestoreKeepsSnapshot
+schedule_tlc AuthSessionRetention "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthSessionRetention evict-live ExpiryFirst
+schedule_tlc AuthQuotaReservation "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthQuotaReservation stale Fresh
 schedule_tlc AuthSessionConfig "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthSessionConfig shared NamedConfigurationIsIndependent
 schedule_tlc_violation FunctionsTaskNameRetention ignore-long NoRetainedReuse
@@ -257,6 +268,8 @@ schedule_tlc_violation FirestoreTxLocks ws_no_cancel WsHeldOnlyLive
 # 製品ポートの接続のライフサイクル（native/io/femu_product_port.c）。約115万状態なのでワーカーを多めに使う。
 schedule_tlc ProductPortConn "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation ProductPortConn no_gen NoMisdelivery
+schedule_tlc UiForwardSegments "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation UiForwardSegments short SegmentPolicy
 schedule_tlc UiProxyConnect "$TLC_WORKERS_LIGHT"
 schedule_tlc UiDatabaseDiscovery "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation UiProxyConnect no_readiness RefusalClassified
@@ -345,6 +358,7 @@ schedule_tlc AuthEmailLinks "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthEmailLinks raw StoredLink
 schedule_tlc_violation AuthEmailLinks match Match
 schedule_tlc_violation AuthEmailLinks provider StoredProvider
+schedule_tlc CliImportCopy "$TLC_WORKERS_LIGHT"
 schedule_tlc CliAuthFileDefaults "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthFileDefaults early Preserved
 schedule_tlc_violation CliAuthFileDefaults floor Defaults
@@ -359,6 +373,8 @@ schedule_tlc_violation AuthAttributeText priority ErrorOrder
 schedule_tlc AuthUpdatedSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthUpdatedSettings drop Written
 schedule_tlc CliExec "$TLC_WORKERS_LIGHT"
+schedule_tlc CliPlanWriter "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliPlanWriter indent Formatting
 schedule_tlc CliSeed "$TLC_WORKERS_LIGHT"
 schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliConfigNumber collapse CorrectResult
@@ -582,8 +598,15 @@ schedule_tlc_violation FsWebChannelStream stale OnlyOwner
 schedule_tlc FsWebChannelDocument "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelDocument keepData NoOldData
 schedule_tlc FirestoreRestTransaction "$TLC_WORKERS_LIGHT"
+schedule_tlc FirestoreRpcParsing "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreRpcParsing first LastOperation
+schedule_tlc_violation FirestoreRpcParsing overflow RouteCapacity
 schedule_tlc FirestoreRestHandoff "$TLC_WORKERS_LIGHT"
 schedule_tlc ReloadSupervisor "$TLC_WORKERS_LIGHT"
+schedule_tlc CliRuleLifecycle "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliRuleLifecycle short Bounded
+schedule_tlc CliIndexCommit "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliIndexCommit directory ExactOutcome
 schedule_tlc RegularRead "$TLC_WORKERS_LIGHT"
 schedule_tlc SearchNotes "$TLC_WORKERS_LIGHT"
 schedule_tlc PartitionQuerySnapshot "$TLC_WORKERS_LIGHT"
@@ -961,6 +984,7 @@ schedule_tlc SuiteImport "$TLC_WORKERS_LIGHT"
 schedule_tlc RemoteConfig "$TLC_WORKERS_LIGHT"
 schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
 schedule_tlc PortLock "$TLC_WORKERS_LIGHT"
+schedule_tlc PalBatch "$TLC_WORKERS_LIGHT"
 schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation VerifyAllSchedule early Joined
 schedule_tlc_violation VerifyAllSchedule program Joined

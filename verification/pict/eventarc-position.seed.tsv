@@ -1,0 +1,8 @@
+IdLength	Capacity	Token
+One	Exact	Valid
+Empty	Zero	Valid
+Maximum	Short	Padded
+Maximum	Exact	BadChecksum
+Exactly128	Exact	Valid
+JustBelow128	Extra	InvalidAlphabet
+Two	Short	Valid

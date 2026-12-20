@@ -1,4 +1,6 @@
 #include "femu_firebase_json.h"
+#include "femu_config.h"
+#include "femu_format.h"
 #include "femu_firebase_json_decide.h"
 #include "femu_bytes_decide.h"
 #include "femu_hosting_config.h"
@@ -40,15 +42,8 @@ typedef struct {
   void *note_ctx;
 } fbj_ctx_t;
 
-static bool fbj_fail(fbj_ctx_t *c, const char *fmt, ...) {
-  if (c->err != NULL && c->err_cap > 0U) {
-    va_list ap;
-    va_start(ap, fmt);
-    (void)vsnprintf(c->err, c->err_cap, fmt, ap);
-    va_end(ap);
-  }
-  return false;
-}
+/* The refusal in the caller's buffer, when it gave one. Always false. */
+#define fbj_fail(c, ...) (femu_format_bounded((c)->err, (c)->err != NULL ? (c)->err_cap : 0U, __VA_ARGS__), false)
 
 static void fbj_note(fbj_ctx_t *c, const char *fmt, ...) {
   if (c->note == NULL) return;
@@ -443,6 +438,7 @@ static bool resolve_project(const char *firebase_path, const femu_firebase_json_
     return fbj_fail(&c, ".firebaserc: out of memory");
   }
   femu_json_val_t document;
+  char nul_path[256];
   const femu_json_val_t *root = NULL;
   bool ok = true;
   if (fp != NULL) {
@@ -470,6 +466,8 @@ static bool resolve_project(const char *firebase_path, const femu_firebase_json_
           ok = fbj_fail(&c, "%s does not parse: %s", path, why.failed || !why.ptr ? "invalid JSON" : why.ptr);
           femu_ps_buf_free(&why);
         }
+      } else if (femu_config_nul_at(&document, nul_path, sizeof(nul_path), 0U)) {
+        ok = fbj_fail(&c, ".firebaserc: %s must not contain U+0000", nul_path);
       } else {
         root = &document;
       }
@@ -538,12 +536,10 @@ static bool fbj_function_entry(fbj_ctx_t *c, const femu_json_val_t *chosen, cons
   const femu_json_val_t *runtime = fbj_member(chosen, "runtime");
   if (runtime) {
     if (runtime->kind != FEMU_JSON_STRING || !runtime->u.str_val.len ||
-        runtime->u.str_val.len >= sizeof(base->runtime))
+        runtime->u.str_val.len >= sizeof(base->runtime) || femu_bytes_has_control(runtime->u.str_val.ptr, runtime->u.str_val.len))
       return fbj_fail(c, "firebase.json: %s.runtime must be a runtime name", label);
     memcpy(base->runtime, runtime->u.str_val.ptr, runtime->u.str_val.len);
     base->runtime[runtime->u.str_val.len] = 0;
-    if (strlen(base->runtime) != runtime->u.str_val.len)
-      return fbj_fail(c, "firebase.json: %s.runtime must be a runtime name", label);
   }
   const femu_json_val_t *ignore = fbj_member(chosen, "ignore");
   if (ignore) {
@@ -838,6 +834,7 @@ static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
     femu_firebase_rtdb_entry_t *dest = &c->out->rtdb[c->out->rtdb_count++];
     char key[48];
     snprintf(key, sizeof(key), "%s.rules", label);
+    if (femu_bytes_has_control(rules->u.str_val.ptr, rules->u.str_val.len)) return fbj_fail(c, "firebase.json: %s must be a path without control characters", key);
     if (!fbj_join(c->base_dir, rules->u.str_val, dest->rules, FEMU_FIREBASE_JSON_MAX_PATH)) {
       return fbj_fail(c, "firebase.json: %s is longer than %u bytes", key, FEMU_FIREBASE_JSON_MAX_PATH - 1U);
     }
@@ -900,6 +897,7 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 65536U)) return fbj_fail(&c, "%s: out of memory", label);
   femu_json_val_t root;
+  char nul_path[256];
   femu_json_parse_opts_t opts = {32U, false};
   bool ok = true;
   if (selected && (!selected->given || selected->named) && text.len) {
@@ -925,6 +923,10 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
     ok = femu_firebase_json_check_keys(&root, label, err, err_cap) && fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_database(&c, fbj_member(&root, "database")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
          fbj_hosting(&c, &root, allow, selected) && fbj_emulators(&c, fbj_member(&root, "emulators"), allow);
+    /* A NUL that no reader refused in its own words: the copies of the text would end there. */
+    if (ok && femu_config_nul_at(&root, nul_path, sizeof(nul_path), 0U)) {
+      ok = fbj_fail(&c, "firebase.json: %s must not contain U+0000", nul_path);
+    }
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;
       if (femu_slice_eq(key, femu_slice_from_cstr("hosting")) || femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||

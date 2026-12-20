@@ -3,40 +3,35 @@
 
 #include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include "femu_bytes_decide.h"
+#include <string.h>
+#include "femu_diagnostic_escape.h"
+#include "femu_format.h"
 
 /* Paths and parser diagnostics can contain terminal commands or forged log lines. */
-static inline void femu_diagnostic_text(const char *text) {
-  for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
-    if (*p < 32U || *p == 127U) fprintf(stderr, "\\x%02x", (unsigned)*p);
-    else fputc(*p, stderr);
+static inline void femu_diagnostic_bytes(FILE *out, const char *text, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    uint8_t shown[4];
+    (void)fwrite(shown, 1U, femu_diagnostic_escape(shown, (uint8_t)text[i]), out);
   }
 }
 
-/* Format before escaping so precision limits apply to the original input. */
+static inline void femu_diagnostic_text(FILE *out, const char *text) { femu_diagnostic_bytes(out, text, strlen(text)); }
+
+/* Format before escaping so precision limits apply to the original input, NULs included. */
 #if defined(__GNUC__)
 __attribute__((format(printf, 1, 2)))
 #endif
 static inline void femu_diagnostic_line(const char *format, ...) {
-  char local[1024];
+  femu_arena_t arena;
+  bool ready = femu_arena_init(&arena, 1024U);
   va_list args;
   va_start(args, format);
-  int n = vsnprintf(local, sizeof(local), format, args);
+  femu_slice_t line = ready ? femu_format(&arena, false, format, args) : (femu_slice_t){0};
   va_end(args);
-  char *line = local;
-  if (n >= 0 && !femu_text_fits(n, sizeof(local), false)) {
-    line = malloc((size_t)n + 1);
-    if (line) {
-      va_start(args, format);
-      int written = vsnprintf(line, (size_t)n + 1, format, args);
-      va_end(args);
-      if (written != n) n = -1;
-    }
-  }
-  femu_diagnostic_text(line && n >= 0 ? line : "error: cannot format diagnostic");
+  if (line.ptr != NULL) femu_diagnostic_bytes(stderr, (const char *)line.ptr, line.len);
+  else fputs("error: cannot format diagnostic", stderr);
   fputc('\n', stderr);
-  if (line != local) free(line);
+  if (ready) femu_arena_destroy(&arena);
 }
 
 #endif

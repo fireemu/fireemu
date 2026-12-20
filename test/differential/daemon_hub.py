@@ -208,6 +208,48 @@ def exercise(binary, reference, mode, ui, origin, port):
                 assert (directory / databases[0]["metadata_file"]).is_file()
                 assert (directory / databases[0]["path"] / "all_namespaces/all_kinds/output-0").read_bytes() == b""
                 assert (directory / "firestore_export/all_namespaces/all_kinds/output-0").stat().st_size > 0
+                output_size = (directory / "firestore_export/all_namespaces/all_kinds/output-0").stat().st_size
+                overall_raw = (directory / "firestore_export/firestore_export.overall_export_metadata").read_bytes()
+                pos, recs = 0, []
+                while pos < len(overall_raw):
+                    rlen = int.from_bytes(overall_raw[pos + 4:pos + 6], "little")
+                    recs.append(overall_raw[pos + 7:pos + 7 + rlen])
+                    pos += 7 + rlen
+                assert len(recs) == 2 and recs[0] == b"\x33", (len(recs), recs[:1])
+                rec_body = recs[1]
+
+                def read_varint(buf, pos):
+                    val = 0
+                    shift = 0
+                    while True:
+                        b = buf[pos]
+                        pos += 1
+                        val |= (b & 0x7F) << shift
+                        if not (b & 0x80):
+                            return val, pos
+                        shift += 7
+
+                def field_varint(buf, target):
+                    pos = 0
+                    while pos < len(buf):
+                        tag, pos = read_varint(buf, pos)
+                        num, wire = tag >> 3, tag & 7
+                        if wire == 0:
+                            val, pos = read_varint(buf, pos)
+                            if num == target:
+                                return val
+                        elif wire == 2:
+                            ln, pos = read_varint(buf, pos)
+                            sub = buf[pos:pos + ln]
+                            pos += ln
+                            if num == target:
+                                return sub
+                        else:
+                            raise AssertionError(f"unexpected wire type {wire}")
+                    raise AssertionError(f"field {target} missing")
+
+                oentry = field_varint(rec_body, 1)
+                assert field_varint(oentry, 4) == output_size, (field_varint(oentry, 4), output_size)
                 assert [f.read_bytes() for f in (directory / "storage_export/blobs").iterdir()] == [b"content"]
                 assert json.loads((directory / f"database_export/{PROJECT}.json").read_text()) == {"item": 42}
                 assert result[1]["storageOmitted"]["noncurrentGenerations"] == 1 and result[1]["warnings"]

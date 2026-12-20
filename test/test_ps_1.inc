@@ -1150,6 +1150,13 @@ static FEMU_TEST_NOINLINE void test_ps_1_boundaries(void) {
     CHECK(femu_ps_filter_is_ident_start((uint8_t)b) == (ps1_ref_alpha(b) || b == '_'));
     CHECK(femu_ps_filter_is_ident_byte((uint8_t)b) ==
           (ps1_ref_alnum(b) || b == '_' || b == '-' || b == '~' || b == '%' || b == '+'));
+    bool ident = ps1_ref_alnum(b) || b == '_' || b == '-' || b == '~' || b == '%' || b == '+';
+    uint8_t scan[] = {':', 'x', 'y', (uint8_t)b, 'z', ':'};
+    for (size_t at = 0U; at <= sizeof scan; at++) {
+      size_t end = at == 0U || at >= 5U ? at : !ident && at <= 3U ? 3U : 5U;
+      CHECK(femu_ps_filter_ident_end(scan, sizeof scan, at) == end);
+    }
+    CHECK(femu_ps_filter_ident_end(scan, 4U, 1U) == (ident ? 4U : 3U));
     uint8_t id[3] = {'a', 'b', (uint8_t)b};
     size_t bad_at = 9U;
     CHECK(femu_ps_id_shape(id, 3U, &bad_at) == (id_byte ? FEMU_PS_ID_OK : FEMU_PS_ID_BAD_BYTE));

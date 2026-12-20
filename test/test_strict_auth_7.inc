@@ -629,6 +629,24 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_store_for(void) {
     bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0;
     a7_env_t a;
     a7_open(&a, strict, signing, false);
+    /* Registry lookups select the named store only for its own key or path. */
+    extern const femu_cow_btree_t *auth_project_store_for_api_key(const femu_services_t *, femu_slice_t);
+    femu_services_t *svc = &a.x.e.svc;
+    femu_slice_t key = femu_slice_from_cstr("second-key");
+    femu_slice_t unknown = femu_slice_from_cstr("unregistered");
+    femu_slice_t named = femu_slice_from_cstr(A7_P);
+    femu_slice_t daemon = femu_slice_from_cstr("p1");
+    CHECK(auth_project_has_named_sessions(svc));
+    CHECK(auth_project_api_key_registered(svc, key));
+    CHECK(!auth_project_api_key_registered(svc, unknown));
+    CHECK(auth_project_store_for_api_key(svc, key) == femu_sessions_auth_store(a.reg, named));
+    CHECK(auth_project_store_for_api_key(svc, unknown) == &svc->auth_store);
+    femu_rest_path_t path = {.segment_count = 2U, .segments = {femu_slice_from_cstr("projects"), named}};
+    femu_http1_req_t req = {0};
+    femu_qparams_t params = {0};
+    CHECK(femu_slice_eq(auth_project_resolve_target(svc, &req, &path, &params, daemon, &a.x.e.arena), named));
+    path.segments[1] = unknown;
+    CHECK(femu_slice_eq(auth_project_resolve_target(svc, &req, &path, &params, daemon, &a.x.e.arena), daemon));
     const char *t = a7_tenant(&a, A7_P);
     CHECK(a7_create_u1(&a, A7_P, t) == 200U);
     const char *t_tok = a7_sign_in(&a, A7_P, t);

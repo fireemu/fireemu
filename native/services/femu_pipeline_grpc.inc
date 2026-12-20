@@ -334,8 +334,8 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   if (!producer || !femu_arena_init(&producer->arena, 4096U)) goto oom;
   producer->input = &input;
   if (input.kind == FS_READ_NEW_TRANSACTION && !input.commit) {
-    producer->project = svc_arena_dup(&producer->arena, proj);
-    producer->database = svc_arena_dup(&producer->arena, db);
+    producer->project = femu_svc_arena_dup(&producer->arena, proj);
+    producer->database = femu_svc_arena_dup(&producer->arena, db);
     if (!producer->project.ptr || !producer->database.ptr) goto oom;
   }
   if (!fs_pipeline_collection(svc, proj, db, json, NULL, auth, admin, now, &producer->arena, &http_status,
@@ -370,12 +370,14 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   bool unrecorded_width = width_refusal && !recorded_width;
   const char *suffix = "; production has not refused a request of this shape with this text, so this refusal is not observed locally";
   size_t extra = unrecorded_width ? strlen(suffix) : 0U;
-  size_t copy_size = (size_t)femu_pg_text_size(text->u.str_val.len, extra, SIZE_MAX);
-  if (!copy_size) goto oom;
+  const char *visible = femu_visible_text(arena, text->u.str_val);
+  size_t visible_len = strlen(visible);
+  size_t copy_size = (size_t)femu_pg_text_size(visible_len, extra, SIZE_MAX);
+  if (arena->allocation_failed || !copy_size) goto oom;
   char *copy = femu_arena_alloc(arena, copy_size);
   if (!copy) goto oom;
-  memcpy(copy, text->u.str_val.ptr, text->u.str_val.len);
-  if (extra) memcpy(copy + text->u.str_val.len, suffix, extra);
+  memcpy(copy, visible, visible_len);
+  if (extra) memcpy(copy + visible_len, suffix, extra);
   copy[copy_size - 1U] = 0;
   *status = femu_pg_status(http_status, unrecorded_width);
   if (producer->admission != FEMU_SVC_OK) {

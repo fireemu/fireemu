@@ -20,9 +20,16 @@ uint32_t femu_ps_utf8_scalar_at(_array const uint8_t *text, size_t len, size_t a
 }
 
 const char *femu_ps_code_name(femu_ps_code_t code) {
-  static const char *const kNames[8] = {"OK", "INVALID_ARGUMENT", "NOT_FOUND", "ALREADY_EXISTS", "FAILED_PRECONDITION",
-                                        "RESOURCE_EXHAUSTED", "UNIMPLEMENTED", "UNKNOWN"};
-  return kNames[femu_ps_code_slot((uint32_t)code)];
+  switch (femu_ps_code_slot((uint32_t)code)) {
+    case 0U: return "OK";
+    case 1U: return "INVALID_ARGUMENT";
+    case 2U: return "NOT_FOUND";
+    case 3U: return "ALREADY_EXISTS";
+    case 4U: return "FAILED_PRECONDITION";
+    case 5U: return "RESOURCE_EXHAUSTED";
+    case 6U: return "UNIMPLEMENTED";
+    default: return "UNKNOWN";
+  }
 }
 
 void femu_ps_error_init(femu_ps_error_t *err) {
@@ -38,7 +45,8 @@ void femu_ps_error_reset(femu_ps_error_t *err) {
 }
 
 const char *femu_ps_error_message(const femu_ps_error_t *err) {
-  return err->message != NULL ? err->message : "";
+  if (err->message != NULL) return err->message;
+  return "";
 }
 
 void femu_ps_buf_init(femu_ps_buf_t *b) {

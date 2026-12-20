@@ -1276,6 +1276,24 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_limits(void) {
 /* --- The parsing kernels --- */
 
 static FEMU_TEST_NOINLINE void test_rtdb_5_kernels(void) {
+  /* The pending adapter can also be called by an embedder that does not dispatch through the CLI. */
+  {
+    static const char *const messages[] = {
+        "femu_cli does not serve this request yet",
+        "femu_cli does not serve PATCH and multi-path updates yet (RTDB-6)",
+        "femu_cli does not serve event streams yet (RTDB-7)",
+        "femu_cli does not load Realtime Database rules yet (RTDB-13)"};
+    femu_rtdb_response_t response = {0};
+    for (size_t i = 0U; i < sizeof(messages) / sizeof(messages[0]); ++i) {
+      femu_rtdb_rest_pending((femu_rtdb_pending_t)i, &response);
+      CHECK(response.status == 400U && response.pending == (femu_rtdb_pending_t)i && response.header_count == 3U);
+      char expected[256];
+      int n = snprintf(expected, sizeof(expected), "{\n  \"error\" : \"%s\"\n}\n", messages[i]);
+      CHECK(n > 0 && (size_t)n < sizeof(expected) && (size_t)n == response.body.len &&
+            memcmp(expected, response.body.bytes, (size_t)n) == 0);
+    }
+    femu_rtdb_response_free(&response);
+  }
   /* A percent escape's value: two hexadecimal digits in either case. */
   for (unsigned hi = 0U; hi < 256U; hi++) {
     for (unsigned lo = 0U; lo < 256U; lo++) {

@@ -90,7 +90,7 @@ static const char *hosting_regex(femu_slice_t pattern, char *message, size_t cap
 
 void femu_hosting_print_note(const char *path, const char *reason) {
   fputs("note: ", stderr);
-  femu_diagnostic_text(path);
+  femu_diagnostic_text(stderr, path);
   fprintf(stderr, ": hosting: %s; Hosting is not started (name it in --only to make this an error)\n", reason);
 }
 

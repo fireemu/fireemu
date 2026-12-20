@@ -1,3 +1,10 @@
+#include "femu_fn_core_rules.h"
+#include "femu_fn_core_text.h"
+#include "femu_fn_core_env.h"
+#include "femu_fn_core_dispatch.h"
+#include "femu_fn_core_stats.h"
+#include "femu_fn_core_recent.h"
+#include "femu_fn_core_schedule.h"
 #include "femu_functions_pal.h"
 #include "femu_fn_schedule_retry.h"
 
@@ -21,74 +28,20 @@
 #include "femu_arena.h"
 #include "femu_dec2flt.h"
 #include "femu_json.h"
+#include "femu_format.h"
+#include "femu_fn_manifest_name.h"
+#include "femu_text_fit.h"
 #include "femu_tzdb_bundle.h"
 
-static void fn_set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
-  if (!err_buf || err_cap == 0U) {
-    return;
-  }
-  va_list ap;
-  va_start(ap, fmt);
-  (void)vsnprintf(err_buf, err_cap, fmt, ap);
-  va_end(ap);
-}
-
-static void fn_copy_cstr(char *dst, size_t dst_cap, const char *src, size_t src_len) {
-  if (!dst || dst_cap == 0U) {
-    return;
-  }
-  size_t n = src_len < (dst_cap - 1U) ? src_len : (dst_cap - 1U);
-  if (n > 0U && src) {
-#ifdef CBMC_LINK_FUNCTIONS_C
-    for (size_t i = 0U; i < n; i++) {
-      dst[i] = src[i];
-    }
-#else
-    memcpy(dst, src, n);
-#endif
-  }
-  dst[n] = '\0';
-}
+#define fn_set_err(err_buf, err_cap, ...) ((void)femu_format_bounded((err_buf), (err_buf) ? (err_cap) : 0U, __VA_ARGS__))
 
 /* `b` is always a lowercase ASCII literal keyword. */
-static bool fn_ascii_ieq_n(const char *a, size_t a_len, const char *b) {
-  size_t b_len = strlen(b);
-  if (a_len != b_len) {
-    return false;
-  }
-  for (size_t i = 0U; i < a_len; i++) {
-    unsigned char ca = (unsigned char)a[i];
-    if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
-    if (ca != (unsigned char)b[i]) return false;
-  }
-  return true;
-}
-
-/* Euclidean floor division / modulo for positive `b > 0`. */
-static int64_t fn_div_euclid_i64(int64_t a, int64_t b) {
-  int64_t q = a / b;
-  int64_t r = a % b;
-  if (r < 0) {
-    q -= 1;
-  }
-  return q;
-}
-
-static int64_t fn_rem_euclid_i64(int64_t a, int64_t b) {
-  int64_t r = a % b;
-  if (r < 0) {
-    r += b;
-  }
-  return r;
-}
+#define fn_ascii_ieq_n(a, a_len, b) \
+  femu_fn_ascii_ieq((const uint8_t *)(a), (a_len), (const uint8_t *)(b), strlen(b))
 
 /* =========================================================================
  * 1. Firestore Document Trigger PathPattern (`fireemu-core-functions/src/pattern.rs`)
  * ========================================================================= */
-
-static bool fn_is_capture_ident_char(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-}
 
 bool femu_fn_pattern_parse(const char *raw,
                            size_t raw_len,
@@ -108,10 +61,9 @@ bool femu_fn_pattern_parse(const char *raw,
     return false;
   }
 
-  size_t start = 0U;
-  size_t end = raw_len;
-  while (start < end && raw[start] == '/') start++;
-  while (end > start && raw[end - 1U] == '/') end--;
+  const uint8_t *raw_bytes = (const uint8_t *)raw;
+  size_t start = femu_fn_skip_byte(raw_bytes, 0U, raw_len, '/');
+  size_t end = femu_fn_trim_byte_end(raw_bytes, start, raw_len, '/');
   if (start == end) {
     fn_set_err(err_buf, err_cap, "pattern has an empty segment");
     return false;
@@ -123,8 +75,7 @@ bool femu_fn_pattern_parse(const char *raw,
       fn_set_err(err_buf, err_cap, "pattern exceeds maximum segment count");
       return false;
     }
-    size_t slash = pos;
-    while (slash < end && raw[slash] != '/') slash++;
+    size_t slash = femu_fn_find_byte(raw_bytes, pos, end, '/');
     size_t seg_len = slash - pos;
     const char *seg_ptr = raw + pos;
     bool is_last = (slash == end);
@@ -135,10 +86,11 @@ bool femu_fn_pattern_parse(const char *raw,
     }
 
     femu_fn_pattern_seg_t *dst = &out->segs[out->seg_count];
-    if (seg_len == 1U && seg_ptr[0] == '*') {
+    uint32_t form = femu_fn_segment_shape(raw_bytes, pos, slash);
+    if (form == 1U) {
       dst->kind = FEMU_FN_SEG_SINGLE_WILDCARD;
       dst->text[0] = '\0';
-    } else if (seg_len == 2U && seg_ptr[0] == '*' && seg_ptr[1] == '*') {
+    } else if (form == 2U) {
       if (!is_last) {
         fn_set_err(err_buf, err_cap, "a multi-segment wildcard must be the last segment");
         return false;
@@ -146,37 +98,15 @@ bool femu_fn_pattern_parse(const char *raw,
       dst->kind = FEMU_FN_SEG_MULTI_WILDCARD;
       dst->text[0] = '\0';
       out->ends_with_multi = true;
-    } else if (seg_ptr[0] == '{') {
-      if (seg_len < 3U || seg_ptr[seg_len - 1U] != '}') {
+    } else if (form == 3U) {
+      size_t name_len = 0U;
+      uint32_t shape = femu_fn_capture_shape(raw_bytes + pos, seg_len, sizeof(dst->text), &name_len);
+      if (shape == 0U) {
         fn_set_err(err_buf, err_cap, "malformed capture \"%.*s\"", (int)seg_len, seg_ptr);
         return false;
       }
       const char *inner = seg_ptr + 1U;
-      size_t inner_len = seg_len - 2U;
-      const char *eq = memchr(inner, '=', inner_len);
-      size_t name_len = inner_len;
-      bool is_multi = false;
-      if (eq) {
-        name_len = (size_t)(eq - inner);
-        size_t rhs_len = inner_len - name_len - 1U;
-        const char *rhs = eq + 1U;
-        if (rhs_len == 2U && rhs[0] == '*' && rhs[1] == '*') {
-          is_multi = true;
-        } else {
-          fn_set_err(err_buf, err_cap, "malformed capture \"%.*s\"", (int)seg_len, seg_ptr);
-          return false;
-        }
-      }
-      if (name_len == 0U || name_len >= sizeof(dst->text)) {
-        fn_set_err(err_buf, err_cap, "malformed capture \"%.*s\"", (int)seg_len, seg_ptr);
-        return false;
-      }
-      for (size_t k = 0U; k < name_len; k++) {
-        if (!fn_is_capture_ident_char((uint8_t)inner[k])) {
-          fn_set_err(err_buf, err_cap, "malformed capture \"%.*s\"", (int)seg_len, seg_ptr);
-          return false;
-        }
-      }
+      bool is_multi = shape == 2U;
       for (uint32_t prev = 0U; prev < out->seg_count; prev++) {
         if ((out->segs[prev].kind == FEMU_FN_SEG_CAPTURE ||
              out->segs[prev].kind == FEMU_FN_SEG_MULTI_CAPTURE) &&
@@ -217,13 +147,6 @@ bool femu_fn_pattern_parse(const char *raw,
   return true;
 }
 
-bool femu_fn_pattern_is_document(const femu_fn_pattern_t *pat) {
-  if (!pat) {
-    return false;
-  }
-  return femu_fn_is_doc_pattern_arity(pat->seg_count, pat->ends_with_multi);
-}
-
 bool femu_fn_pattern_match(const femu_fn_pattern_t *pat,
                            const char *doc_path,
                            size_t doc_path_len,
@@ -238,10 +161,9 @@ bool femu_fn_pattern_match(const femu_fn_pattern_t *pat,
     return false;
   }
 
-  size_t start = 0U;
-  size_t end = doc_path_len;
-  while (start < end && doc_path[start] == '/') start++;
-  while (end > start && doc_path[end - 1U] == '/') end--;
+  const uint8_t *path_bytes = (const uint8_t *)doc_path;
+  size_t start = femu_fn_skip_byte(path_bytes, 0U, doc_path_len, '/');
+  size_t end = femu_fn_trim_byte_end(path_bytes, start, doc_path_len, '/');
 
   /* Stream segments directly from `doc_path[start..end]` with zero fixed segment-count limit,
    * matching `path.trim_matches('/').split('/')` in `pattern.rs` (`""` -> 1 empty segment). */
@@ -279,8 +201,7 @@ bool femu_fn_pattern_match(const femu_fn_pattern_t *pat,
         if (start == end) {
           has_part = false;
         } else {
-          size_t slash = cur_pos;
-          while (slash < end && doc_path[slash] != '/') slash++;
+          size_t slash = femu_fn_find_byte(path_bytes, cur_pos, end, '/');
           part_ptr = doc_path + cur_pos;
           part_len = slash - cur_pos;
           if (slash == end) {
@@ -440,8 +361,8 @@ bool femu_fn_env_set(femu_fn_env_t *env,
   vcopy[val_len] = '\0';
 
   for (size_t i = 0U; i < env->count; i++) {
-    if (strlen(env->entries[i].key) == key_len &&
-        memcmp(env->entries[i].key, key, key_len) == 0) {
+    const char *held = env->entries[i].key;
+    if (femu_fn_same_text((const uint8_t *)held, strlen(held), (const uint8_t *)key, key_len)) {
       free(env->entries[i].value);
       env->entries[i].value = vcopy;
       env->entries[i].is_secret = is_secret;
@@ -450,7 +371,7 @@ bool femu_fn_env_set(femu_fn_env_t *env,
   }
 
   if (env->count == env->cap) {
-    size_t new_cap = env->cap == 0U ? 16U : env->cap * 2U;
+    size_t new_cap = femu_fn_next_cap(env->cap, 16U, SIZE_MAX / sizeof(femu_fn_env_entry_t));
     femu_fn_env_entry_t * grown =
         (femu_fn_env_entry_t *)realloc(env->entries, new_cap * sizeof(femu_fn_env_entry_t));
     if (!grown) {
@@ -485,88 +406,9 @@ const char *femu_fn_env_get(const femu_fn_env_t *env, const char *key) {
   return NULL;
 }
 
-static bool fn_is_dotenv_ws(char c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-}
-
-static size_t fn_dotenv_space_at(const char *value, size_t available) {
-  if (available >= 3U && memcmp(value, "\xef\xbb\xbf", 3U) == 0) return 3U;
-  if (available >= 2U && memcmp(value, "\xc2\x85", 2U) == 0) return 0U;
-  return femu_fn_dotenv_space_width((uint8_t)value[0],
-                                    available >= 2U ? (uint8_t)value[1] : 0U,
-                                    available >= 3U ? (uint8_t)value[2] : 0U);
-}
-
-static size_t fn_skip_dotenv_space(const char *text, size_t pos, size_t end) {
-  while (pos < end) {
-    size_t width = fn_dotenv_space_at(text + pos, end - pos);
-    if (!width) break;
-    pos += width;
-  }
-  return pos;
-}
-
-static bool fn_is_dotenv_key_byte(char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-         c == '_' || c == '.' || c == '/';
-}
-
-static bool fn_find_closing_quote(const char *s, size_t len, char quote, size_t *out_idx) {
-  size_t i = 0U;
-  while (i < len) {
-    if (s[i] == '\\') {
-      i += 2U;
-      continue;
-    }
-    if (s[i] == quote) {
-      *out_idx = i;
-      return true;
-    }
-    i++;
-  }
-  return false;
-}
-
-static char *fn_unescape_dotenv_val(const char *raw, size_t len, char quote, size_t *out_len) {
-  char *buf = (char *)malloc(len + 1U);
-  if (!buf) return NULL;
-  if (quote == '\'') {
-    if (len > 0U) memcpy(buf, raw, len);
-    buf[len] = '\0';
-    *out_len = len;
-    return buf;
-  }
-  size_t w = 0U;
-  for (size_t i = 0U; i < len; i++) {
-    if (raw[i] != '\\') {
-      buf[w++] = raw[i];
-      continue;
-    }
-    if (i + 1U >= len) {
-      buf[w++] = '\\';
-      break;
-    }
-    char esc = raw[++i];
-    switch (esc) {
-      case 'n': buf[w++] = '\n'; break;
-      case 'r': buf[w++] = '\r'; break;
-      case 't': buf[w++] = '\t'; break;
-      case 'v': buf[w++] = '\v'; break;
-      case '\\':
-      case '\'':
-      case '"':
-        buf[w++] = esc;
-        break;
-      default:
-        buf[w++] = '\\';
-        buf[w++] = esc;
-        break;
-    }
-  }
-  buf[w] = '\0';
-  *out_len = w;
-  return buf;
-}
+/* White space of a dotenv text (`char::is_whitespace` without U+0085, and the byte order mark). */
+#define fn_dotenv_space_at(value, available) femu_fn_dotenv_space((const uint8_t *)(value), 0U, (available))
+#define fn_skip_dotenv_space(text, pos, end) femu_fn_dotenv_skip((const uint8_t *)(text), (pos), (end))
 
 bool femu_fn_dotenv_parse(const char *content,
                           size_t content_len,
@@ -611,7 +453,7 @@ bool femu_fn_dotenv_parse(const char *content,
     pos = fn_skip_dotenv_space(norm, pos, nlen);
     if (pos == nlen) break;
     if (norm[pos] == '#') {
-      while (pos < nlen && norm[pos] != '\n') pos++;
+      pos = femu_fn_find_byte((const uint8_t *)norm, pos, nlen, '\n');
       continue;
     }
     if (nlen - pos > 6U && memcmp(norm + pos, "export", 6U) == 0 && norm[pos + 6U] != '=') {
@@ -619,7 +461,7 @@ bool femu_fn_dotenv_parse(const char *content,
       pos = fn_skip_dotenv_space(norm, pos, nlen);
     }
     const char *assign = norm + pos;
-    while (pos < nlen && fn_is_dotenv_key_byte(norm[pos])) pos++;
+    while (pos < nlen && femu_fn_dotenv_key_byte((uint8_t)norm[pos])) pos++;
     size_t k_end = (size_t)(norm + pos - assign);
     pos = fn_skip_dotenv_space(norm, pos, nlen);
     if (!k_end || pos == nlen || norm[pos] != '=') {
@@ -633,9 +475,9 @@ bool femu_fn_dotenv_parse(const char *content,
     /* Only the quoted alternatives consume leading newlines. */
     size_t close_idx = 0U;
     bool quoted = pos < nlen && (norm[pos] == '\'' || norm[pos] == '"');
-    if (quoted && !fn_find_closing_quote(norm + pos + 1U, nlen - pos - 1U, norm[pos], &close_idx)) {
-      quoted = !validate_keys;
-      close_idx = nlen - pos - 1U;
+    if (quoted) {
+      close_idx = femu_fn_quote_end((const uint8_t *)norm + pos + 1U, nlen - pos - 1U, (uint8_t)norm[pos]);
+      if (close_idx == nlen - pos - 1U) quoted = !validate_keys;
     }
     if (quoted && validate_keys) {
       size_t tail = pos + close_idx + 2U;
@@ -648,7 +490,10 @@ bool femu_fn_dotenv_parse(const char *content,
     }
     if (quoted) {
       size_t ulen = 0U;
-      char *uval = fn_unescape_dotenv_val(norm + pos + 1U, close_idx, norm[pos], &ulen);
+      char *uval = malloc(close_idx + 1U);
+      if (uval != NULL) {
+        ulen = fn_unescape_dotenv_val((uint8_t *)uval, (const uint8_t *)norm + pos + 1U, close_idx, norm[pos] == 39);
+      }
       if (!uval || !femu_fn_env_set(&staged, assign, k_end, uval, ulen, is_secret)) {
         free(uval);
         femu_fn_env_destroy(&staged);
@@ -657,10 +502,9 @@ bool femu_fn_dotenv_parse(const char *content,
       }
       free(uval);
       pos += close_idx + 1U;
-      while (pos < nlen && norm[pos] != '\n') pos++;
+      pos = femu_fn_find_byte((const uint8_t *)norm, pos, nlen, '\n');
     } else {
-      pos = begin;
-      while (pos < nlen && norm[pos] != '\n') pos++;
+      pos = femu_fn_find_byte((const uint8_t *)norm, begin, nlen, '\n');
       const char *head = norm + begin;
       size_t head_len = pos - begin;
       const char *hash = memchr(head, '#', head_len);
@@ -732,7 +576,7 @@ static bool fn_read_optional_file(const char *path, char **out_buf, size_t *out_
     return false;
   }
   long sz = ftell(fp);
-  if (sz < 0 || (uint64_t)sz > (4ULL * 1024ULL * 1024ULL)) {
+  if (!femu_fn_config_size_ok((int64_t)sz)) {
     fclose(fp);
     return false;
   }
@@ -799,7 +643,7 @@ bool femu_fn_dotenv_load_dir(const char *functions_dir,
   size_t rc_len = 0U;
   bool rc_exists = false;
   if (fn_read_optional_file(rc_path, &rc_data, &rc_len, &rc_exists) && rc_exists) {
-    if (rc_len > 0U && memchr(rc_data, '\0', rc_len) != NULL) {
+    if (femu_fn_find_byte((const uint8_t *)rc_data, 0U, rc_len, 0U) < rc_len) {
       free(rc_data);
       fn_set_err(err_buf, err_cap, "Invalid .runtimeconfig.json: embedded NUL byte");
       femu_fn_env_destroy(out_env);
@@ -843,72 +687,33 @@ static const char *const k_cron_days_full[7] = {
 static const char *const k_groc_ordinals_short[5] = {"1st", "2nd", "3rd", "4th", "5th"};
 static const char *const k_groc_ordinals_full[5] = {"first", "second", "third", "fourth", "fifth"};
 
+static const struct {
+  const char *name;
+  int32_t seconds;
+} k_fixed_zones[] = {
+    {"", 0}, {"UTC", 0}, {"Etc/UTC", 0}, {"GMT", 0}, {"Etc/GMT", 0},
+    {"Asia/Tokyo", 32400}, {"Asia/Seoul", 32400}, {"Japan", 32400},
+    {"Asia/Shanghai", 28800}, {"Asia/Singapore", 28800}, {"Asia/Hong_Kong", 28800}, {"Asia/Taipei", 28800},
+    {"Asia/Kuala_Lumpur", 28800},
+    {"Asia/Bangkok", 25200}, {"Asia/Jakarta", 25200}, {"Asia/Ho_Chi_Minh", 25200},
+    {"Asia/Kolkata", 19800}, {"Asia/Calcutta", 19800},
+    {"Asia/Dubai", 14400}, {"Africa/Johannesburg", 7200}, {"Africa/Lagos", 3600},
+    {"Africa/Nairobi", 10800}, {"Asia/Riyadh", 10800},
+    {"America/Phoenix", -25200}, {"Pacific/Honolulu", -36000},
+};
+
 bool femu_fn_tz_fixed_offset_seconds(const char *tz, int32_t *out_offset_sec) {
   if (!out_offset_sec) return false;
-  if (!tz || tz[0] == '\0') {
-    *out_offset_sec = 0;
-    return true;
-  }
-  if (strcmp(tz, "UTC") == 0 || strcmp(tz, "Etc/UTC") == 0 ||
-      strcmp(tz, "GMT") == 0 || strcmp(tz, "Etc/GMT") == 0) {
-    *out_offset_sec = 0;
-    return true;
-  }
-  if (strcmp(tz, "Asia/Tokyo") == 0 || strcmp(tz, "Asia/Seoul") == 0 || strcmp(tz, "Japan") == 0) {
-    *out_offset_sec = 32400;
-    return true;
-  }
-  if (strcmp(tz, "Asia/Shanghai") == 0 || strcmp(tz, "Asia/Singapore") == 0 ||
-      strcmp(tz, "Asia/Hong_Kong") == 0 || strcmp(tz, "Asia/Taipei") == 0 ||
-      strcmp(tz, "Asia/Kuala_Lumpur") == 0) {
-    *out_offset_sec = 28800;
-    return true;
-  }
-  if (strcmp(tz, "Asia/Bangkok") == 0 || strcmp(tz, "Asia/Jakarta") == 0 ||
-      strcmp(tz, "Asia/Ho_Chi_Minh") == 0) {
-    *out_offset_sec = 25200;
-    return true;
-  }
-  if (strcmp(tz, "Asia/Kolkata") == 0 || strcmp(tz, "Asia/Calcutta") == 0) {
-    *out_offset_sec = 19800;
-    return true;
-  }
-  if (strcmp(tz, "Asia/Dubai") == 0) {
-    *out_offset_sec = 14400;
-    return true;
-  }
-  if (strcmp(tz, "Africa/Johannesburg") == 0) {
-    *out_offset_sec = 7200;
-    return true;
-  }
-  if (strcmp(tz, "Africa/Lagos") == 0) {
-    *out_offset_sec = 3600;
-    return true;
-  }
-  if (strcmp(tz, "Africa/Nairobi") == 0 || strcmp(tz, "Asia/Riyadh") == 0) {
-    *out_offset_sec = 10800;
-    return true;
-  }
-  if (strcmp(tz, "America/Phoenix") == 0) {
-    *out_offset_sec = -25200;
-    return true;
-  }
-  if (strcmp(tz, "Pacific/Honolulu") == 0) {
-    *out_offset_sec = -36000;
-    return true;
+  const char *name = tz ? tz : "";
+  size_t len = strlen(name);
+  for (size_t i = 0U; i < sizeof(k_fixed_zones) / sizeof(k_fixed_zones[0]); i++) {
+    const char *known = k_fixed_zones[i].name;
+    if (femu_fn_same_text((const uint8_t *)name, len, (const uint8_t *)known, strlen(known))) {
+      *out_offset_sec = k_fixed_zones[i].seconds;
+      return true;
+    }
   }
   return false;
-}
-
-static bool fn_parse_u32_strict(const char *s, size_t len, uint32_t *out_v) {
-  if (len == 0U || len > 9U) return false;
-  uint32_t acc = 0U;
-  for (size_t i = 0U; i < len; i++) {
-    if (s[i] < '0' || s[i] > '9') return false;
-    acc = acc * 10U + (uint32_t)(s[i] - '0');
-  }
-  *out_v = acc;
-  return true;
 }
 
 static bool fn_cron_parse_val(const char *s,
@@ -917,7 +722,7 @@ static bool fn_cron_parse_val(const char *s,
                               size_t names_count,
                               uint32_t base,
                               uint32_t *out_v) {
-  if (fn_parse_u32_strict(s, len, out_v)) {
+  if (femu_fn_digits_u32((const uint8_t *)s, len, out_v)) {
     return true;
   }
   for (size_t i = 0U; i < names_count; i++) {
@@ -943,8 +748,7 @@ static bool fn_cron_parse_field(const char *s,
 
   size_t pos = 0U;
   while (pos <= len) {
-    size_t comma = pos;
-    while (comma < len && s[comma] != ',') comma++;
+    size_t comma = femu_fn_find_byte((const uint8_t *)s, pos, len, ',');
     const char *item = s + pos;
     size_t item_len = comma - pos;
     if (item_len == 0U) return false;
@@ -955,7 +759,7 @@ static bool fn_cron_parse_field(const char *s,
     uint32_t step = 1U;
     if (slash) {
       range_len = (size_t)(slash - item);
-      if (!fn_parse_u32_strict(slash + 1U, item_len - range_len - 1U, &step) || step == 0U) {
+      if (!femu_fn_digits_u32((const uint8_t *)slash + 1U, item_len - range_len - 1U, &step) || step == 0U) {
         return false;
       }
     }
@@ -986,13 +790,10 @@ static bool fn_cron_parse_field(const char *s,
       }
     }
 
-    if (lo < min_v || hi > max_v || lo > hi) {
+    if (!femu_fn_cron_range_ok(lo, hi, min_v, max_v)) {
       return false;
     }
-    for (uint32_t v = lo; v <= hi; v += step) {
-      mask |= (1ULL << v);
-      if (hi - v < step) break;
-    }
+    mask |= femu_fn_cron_mask(lo, hi, step);
 
     if (comma == len) break;
     pos = comma + 1U;
@@ -1008,37 +809,20 @@ static uint32_t fn_split_ws_words(const char *s,
                                   const char **out_ptrs,
                                   size_t *out_lens,
                                   uint32_t max_words) {
+  const uint8_t *text = (const uint8_t *)s;
   uint32_t count = 0U;
-  size_t i = 0U;
+  size_t i = femu_fn_word_start(text, 0U, len);
   while (i < len) {
-    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
-    if (i >= len) break;
     size_t start = i;
-    while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') i++;
+    i = femu_fn_word_end(text, start, len);
     if (count < max_words) {
       out_ptrs[count] = s + start;
       out_lens[count] = i - start;
     }
     count++;
+    i = femu_fn_word_start(text, i, len);
   }
   return count;
-}
-
-static bool fn_parse_groc_time(const char *s, size_t len, uint8_t *out_hour, uint8_t *out_min) {
-  const char *colon = memchr(s, ':', len);
-  if (!colon) return false;
-  size_t h_len = (size_t)(colon - s);
-  size_t m_len = len - h_len - 1U;
-  if ((h_len != 1U && h_len != 2U) || m_len != 2U) return false;
-  uint32_t h = 0U;
-  uint32_t m = 0U;
-  if (!fn_parse_u32_strict(s, h_len, &h) || !fn_parse_u32_strict(colon + 1U, m_len, &m)) {
-    return false;
-  }
-  if (h >= 24U || m >= 60U) return false;
-  *out_hour = (uint8_t)h;
-  *out_min = (uint8_t)m;
-  return true;
 }
 
 static bool fn_parse_name_list(const char *s,
@@ -1052,8 +836,7 @@ static bool fn_parse_name_list(const char *s,
   uint64_t mask = 0ULL;
   size_t pos = 0U;
   while (pos <= len) {
-    size_t comma = pos;
-    while (comma < len && s[comma] != ',') comma++;
+    size_t comma = femu_fn_find_byte((const uint8_t *)s, pos, len, ',');
     const char *w = s + pos;
     size_t wlen = comma - pos;
     if (wlen == 0U) return false;
@@ -1111,154 +894,61 @@ struct femu_fn_tzif_zone {
 #ifndef CBMC_LINK_FUNCTIONS_C
 static femu_fn_tzif_zone_t *g_tzif_cache_head = NULL;
 
-static uint32_t fn_read_be32_u(const uint8_t *p) {
-  return ((uint32_t)p[0] << 24U) | ((uint32_t)p[1] << 16U) | ((uint32_t)p[2] << 8U) | (uint32_t)p[3];
-}
+#define fn_read_be32_u(p) femu_fn_be32((p), 0U)
+#define fn_read_be32_s(p) femu_fn_be32s((p), 0U)
+#define fn_read_be64_s(p) femu_fn_be64s((p), 0U)
 
-static int32_t fn_read_be32_s(const uint8_t *p) {
-  uint32_t u = fn_read_be32_u(p);
-  int32_t s;
-  memcpy(&s, &u, sizeof(s));
-  return s;
-}
-
-static int64_t fn_read_be64_s(const uint8_t *p) {
-  uint64_t u = ((uint64_t)fn_read_be32_u(p) << 32U) | (uint64_t)fn_read_be32_u(p + 4U);
-  int64_t s;
-  memcpy(&s, &u, sizeof(s));
-  return s;
-}
-
-static const char *fn_skip_posix_tz_name(const char *p) {
-  if (*p == '<') {
-    p++;
-    const char *start = p;
-    while (*p && *p != '>') p++;
-    if (*p != '>' || p == start) return NULL;
-    return p + 1;
-  }
-  const char *start = p;
-  while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) p++;
-  if ((size_t)(p - start) < 1U) return NULL;
-  return p;
-}
-
-static const char *fn_parse_posix_hms(const char *p, bool allow_large_hours, int32_t *out_sec) {
-  int sign = 1;
-  if (*p == '+') {
-    p++;
-  } else if (*p == '-') {
-    sign = -1;
-    p++;
-  }
-  if (*p < '0' || *p > '9') return NULL;
-  int32_t hh = 0;
-  int digits = 0;
-  while (*p >= '0' && *p <= '9' && digits < 4) {
-    hh = hh * 10 + (*p - '0');
-    p++;
-    digits++;
-  }
-  int32_t max_h = allow_large_hours ? 167 : 24;
-  if (hh > max_h) return NULL;
-  int32_t mm = 0;
-  int32_t ss = 0;
-  if (*p == ':') {
-    p++;
-    if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') return NULL;
-    mm = (p[0] - '0') * 10 + (p[1] - '0');
-    if (mm > 59) return NULL;
-    p += 2;
-    if (*p == ':') {
-      p++;
-      if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') return NULL;
-      ss = (p[0] - '0') * 10 + (p[1] - '0');
-      if (ss > 59) return NULL;
-      p += 2;
-    }
-  }
-  *out_sec = sign * (hh * 3600 + mm * 60 + ss);
-  return p;
-}
-
-static const char *fn_parse_posix_rule_item(const char *p, fn_posix_trans_t *out) {
+/* A POSIX transition rule at `at` of `s[0..len)`: `Mm.w.d`, `Jn` or `n`, then an optional `/time` (02:00:00 without
+ * one). Returns the position after it, or 0 when it is malformed. */
+static size_t fn_parse_posix_rule_item(const uint8_t *s, size_t at, size_t len, fn_posix_trans_t *out) {
   memset(out, 0, sizeof(*out));
-  out->time_sec = 7200; /* default 02:00:00 */
-  if (*p == 'M') {
-    p++;
-    uint32_t m = 0U, w = 0U, d = 0U;
-    if (*p < '0' || *p > '9') return NULL;
-    while (*p >= '0' && *p <= '9') { m = m * 10U + (uint32_t)(*p++ - '0'); }
-    if (*p != '.' || m < 1U || m > 12U) return NULL;
-    p++;
-    if (*p < '1' || *p > '5') return NULL;
-    w = (uint32_t)(*p++ - '0');
-    if (*p != '.') return NULL;
-    p++;
-    if (*p < '0' || *p > '6') return NULL;
-    d = (uint32_t)(*p++ - '0');
+  out->time_sec = 7200;
+  if (at >= len || ((s[at] == 'M' || s[at] == 'J') && at + 1U == len)) return 0U;
+  uint32_t day = 0U;
+  size_t end;
+  if (s[at] == 'M') {
+    uint32_t month = 0U, week = 0U;
+    end = femu_fn_posix_month_rule(s, at + 1U, len, &month, &week, &day);
     out->kind = FN_POSIX_RULE_MWD;
-    out->month = (uint16_t)m;
-    out->week = (uint16_t)w;
-    out->dow = (uint16_t)d;
-  } else if (*p == 'J') {
-    p++;
-    uint32_t n = 0U;
-    if (*p < '0' || *p > '9') return NULL;
-    while (*p >= '0' && *p <= '9' && n <= 400U) { n = n * 10U + (uint32_t)(*p++ - '0'); }
-    if (n < 1U || n > 365U) return NULL;
-    out->kind = FN_POSIX_RULE_JULIAN;
-    out->day = (uint16_t)n;
-  } else if (*p >= '0' && *p <= '9') {
-    uint32_t n = 0U;
-    while (*p >= '0' && *p <= '9' && n <= 400U) { n = n * 10U + (uint32_t)(*p++ - '0'); }
-    if (n > 365U) return NULL;
-    out->kind = FN_POSIX_RULE_DOY0;
-    out->day = (uint16_t)n;
+    out->month = (uint16_t)month;
+    out->week = (uint16_t)week;
+    out->dow = (uint16_t)day;
   } else {
-    return NULL;
+    bool julian = s[at] == 'J';
+    end = femu_fn_posix_day(s, julian ? at + 1U : at, len, &day);
+    if (julian && day == 0U) return 0U;
+    out->kind = julian ? FN_POSIX_RULE_JULIAN : FN_POSIX_RULE_DOY0;
+    out->day = (uint16_t)day;
   }
-  if (*p == '/') {
-    p++;
-    p = fn_parse_posix_hms(p, true, &out->time_sec);
-    if (!p) return NULL;
-  }
-  return p;
+  if (end == 0U || end == len || s[end] != '/') return end;
+  return end + 1U == len ? 0U : femu_fn_posix_hms(s, end + 1U, len, 167U, &out->time_sec);
 }
 
-static bool fn_parse_posix_tz_footer(const char *footer, femu_fn_tzif_zone_t *z) {
-  if (!footer || footer[0] == '\0') return false;
-  const char *p = fn_skip_posix_tz_name(footer);
-  if (!p) return false;
-  int32_t west_std = 0;
-  p = fn_parse_posix_hms(p, false, &west_std);
-  if (!p) return false;
-  z->posix_std_sec = -west_std;
-  if (*p == '\0') {
+static bool fn_parse_posix_tz_footer(const uint8_t *s, size_t len, femu_fn_tzif_zone_t *z) {
+  if (len == 0U) return false;
+  int32_t west = 0;
+  size_t at = femu_fn_posix_name_end(s, 0U, len);
+  if (at == 0U || at == len) return false;
+  at = femu_fn_posix_hms(s, at, len, 24U, &west);
+  if (at == 0U) return false;
+  z->posix_std_sec = -west;
+  if (at == len) {
     z->has_posix_footer = true;
     z->posix_has_dst = false;
     z->posix_dst_sec = z->posix_std_sec;
     return true;
   }
-  p = fn_skip_posix_tz_name(p);
-  if (!p) return false;
-  int32_t dst_east = z->posix_std_sec + 3600;
-  if (*p != ',' && *p != '\0') {
-    int32_t west_dst = 0;
-    p = fn_parse_posix_hms(p, false, &west_dst);
-    if (!p) return false;
-    dst_east = -west_dst;
-  }
-  if (*p != ',') return false;
-  p++;
-  p = fn_parse_posix_rule_item(p, &z->posix_start);
-  if (!p || *p != ',') return false;
-  p++;
-  p = fn_parse_posix_rule_item(p, &z->posix_end);
-  if (!p || *p != '\0') return false;
+  at = femu_fn_posix_name_end(s, at, len);
+  if (at == 0U || at == len) return false;
+  west -= 3600;
+  if (s[at] != ',') at = femu_fn_posix_hms(s, at, len, 24U, &west);
+  if (at == 0U || at == len || s[at] != ',') return false;
+  at = fn_parse_posix_rule_item(s, at + 1U, len, &z->posix_start);
+  if (at == 0U || at == len || s[at] != ',') return false;
+  if (fn_parse_posix_rule_item(s, at + 1U, len, &z->posix_end) != len) return false;
   z->has_posix_footer = true;
   z->posix_has_dst = true;
-  z->posix_dst_sec = dst_east;
+  z->posix_dst_sec = -west;
   return true;
 }
 
@@ -1267,9 +957,10 @@ static bool fn_parse_posix_tz_footer(const char *footer, femu_fn_tzif_zone_t *z)
 static femu_fn_tzif_zone_t *fn_tzif_zone_from_bytes(const char *tz, const uint8_t *buf, size_t total);
 
 static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
-  if (!tz || tz[0] == '\0' || strcmp(tz, "Factory") == 0) return NULL;
+  if (!tz || tz[0] == '\0' || femu_fn_same_text((const uint8_t *)tz, strlen(tz), (const uint8_t *)"Factory", 7U)) return NULL;
+  size_t tz_len = strlen(tz);
   for (const femu_fn_tzif_zone_t *it = g_tzif_cache_head; it != NULL; it = it->next) {
-    if (strcmp(it->name, tz) == 0) return it;
+    if (femu_fn_same_text((const uint8_t *)it->name, strlen(it->name), (const uint8_t *)tz, tz_len)) return it;
   }
 
   const uint8_t *buf = NULL;
@@ -1297,10 +988,7 @@ bool femu_fn_tzif_bytes_usable(const char *name, const uint8_t *buf, size_t tota
 /* Reads no byte past `total`: the 44-byte header is checked before any of it is read. The zone is the
  * caller's (not interned). */
 static femu_fn_tzif_zone_t *fn_tzif_zone_from_bytes(const char *tz, const uint8_t *buf, size_t total) {
-  if (total < 44U) return NULL;
-  if (memcmp(buf, "TZif", 4U) != 0) {
-    return NULL;
-  }
+  if (!femu_fn_tzif_header_at(buf, total, 0U)) return NULL;
   uint8_t ver = buf[4];
   uint32_t v1_isut = fn_read_be32_u(buf + 20U);
   uint32_t v1_isstd = fn_read_be32_u(buf + 24U);
@@ -1308,18 +996,16 @@ static femu_fn_tzif_zone_t *fn_tzif_zone_from_bytes(const char *tz, const uint8_
   uint32_t v1_time = fn_read_be32_u(buf + 32U);
   uint32_t v1_type = fn_read_be32_u(buf + 36U);
   uint32_t v1_char = fn_read_be32_u(buf + 40U);
-  if (v1_type == 0U || v1_type > 512U || v1_time > 8192U || v1_char > 16384U ||
-      v1_leap > 512U || v1_isstd > v1_type || v1_isut > v1_type) {
+  if (!femu_fn_tzif_counts_ok(v1_type, v1_time, v1_char, v1_leap, v1_isstd, v1_isut)) {
     return NULL;
   }
-  size_t v1_data = (size_t)v1_time * 5U + (size_t)v1_type * 6U + (size_t)v1_char +
-                   (size_t)v1_leap * 8U + (size_t)v1_isstd + (size_t)v1_isut;
+  size_t v1_data = (size_t)femu_fn_tzif_block(v1_type, v1_time, v1_char, v1_leap, v1_isstd, v1_isut, false);
   if (44U + v1_data > total) {
     return NULL;
   }
 
-  bool is_v2 = (ver == '2' || ver == '3' || ver == '4') && (44U + v1_data + 44U <= total) &&
-               (memcmp(buf + 44U + v1_data, "TZif", 4U) == 0);
+  bool is_v2 = femu_fn_tzif_second(ver, v1_data, total) &&
+               femu_fn_tzif_header_at(buf, total, 44U + v1_data);
   size_t hdr_off = is_v2 ? (44U + v1_data) : 0U;
   uint32_t isutcnt = fn_read_be32_u(buf + hdr_off + 20U);
   uint32_t isstdcnt = fn_read_be32_u(buf + hdr_off + 24U);
@@ -1327,18 +1013,14 @@ static femu_fn_tzif_zone_t *fn_tzif_zone_from_bytes(const char *tz, const uint8_
   uint32_t timecnt = fn_read_be32_u(buf + hdr_off + 32U);
   uint32_t typecnt = fn_read_be32_u(buf + hdr_off + 36U);
   uint32_t charcnt = fn_read_be32_u(buf + hdr_off + 40U);
-  if (typecnt == 0U || typecnt > 512U || timecnt > 8192U || charcnt > 16384U ||
-      leapcnt > 512U || isstdcnt > typecnt || isutcnt > typecnt) {
+  if (!femu_fn_tzif_counts_ok(typecnt, timecnt, charcnt, leapcnt, isstdcnt, isutcnt)) {
     return NULL;
   }
-  size_t tsize = is_v2 ? 8U : 4U;
-  size_t lsize = is_v2 ? 12U : 8U;
   size_t data_off = hdr_off + 44U;
-  size_t block_len = (size_t)timecnt * (tsize + 1U) + (size_t)typecnt * 6U + (size_t)charcnt +
-                     (size_t)leapcnt * lsize + (size_t)isstdcnt + (size_t)isutcnt;
-  if (data_off + block_len > total) {
-    return NULL;
-  }
+  size_t block_len = (size_t)femu_fn_tzif_block(typecnt, timecnt, charcnt, leapcnt, isstdcnt, isutcnt, is_v2);
+  size_t indices = 0U, records = 0U;
+  if (!femu_fn_tzif_sections(data_off, total, block_len, is_v2, timecnt, typecnt, &indices, &records)) return NULL;
+  if (femu_fn_tzif_valid_indices(buf + indices, timecnt, typecnt) != timecnt) return NULL;
 
   femu_fn_tzif_zone_t *z = (femu_fn_tzif_zone_t *)calloc(1U, sizeof(femu_fn_tzif_zone_t));
   if (!z) {
@@ -1366,50 +1048,24 @@ static femu_fn_tzif_zone_t *fn_tzif_zone_from_bytes(const char *tz, const uint8_
   }
 
   const uint8_t *p_times = buf + data_off;
-  const uint8_t *p_types = p_times + (size_t)timecnt * tsize;
-  const uint8_t *p_ttinfo = p_types + (size_t)timecnt;
-
+  const uint8_t *p_ttinfo = buf + records;
+  if (timecnt > 0U) memcpy(z->trans_types, buf + indices, timecnt);
   for (uint32_t i = 0U; i < timecnt; i++) {
     z->trans_times[i] = is_v2 ? fn_read_be64_s(p_times + (size_t)i * 8U)
                               : (int64_t)fn_read_be32_s(p_times + (size_t)i * 4U);
-    if (p_types[i] >= typecnt) {
-      free(z->type_utoff);
-      free(z->trans_times);
-      free(z->trans_types);
-      free(z);
-      return NULL;
-    }
-    z->trans_types[i] = p_types[i];
   }
-
-  bool found_init_std = false;
   for (uint32_t t = 0U; t < typecnt; t++) {
-    int32_t utoff = fn_read_be32_s(p_ttinfo + (size_t)t * 6U);
-    uint8_t isdst = p_ttinfo[(size_t)t * 6U + 4U];
-    z->type_utoff[t] = utoff;
-    if (!found_init_std && isdst == 0U) {
-      z->initial_utoff = utoff;
-      found_init_std = true;
-    }
+    z->type_utoff[t] = fn_read_be32_s(p_ttinfo + (size_t)t * 6U);
   }
-  if (!found_init_std) {
-    z->initial_utoff = z->type_utoff[0];
-  }
+  z->initial_utoff = z->type_utoff[femu_fn_tzif_initial_type(p_ttinfo, typecnt)];
 
   if (is_v2 && data_off + block_len < total) {
     const uint8_t *f_start = buf + data_off + block_len;
     size_t f_rem = total - (data_off + block_len);
-    if (f_rem >= 2U && f_start[0] == '\n') {
-      const uint8_t *nl2 = (const uint8_t *)memchr(f_start + 1U, '\n', f_rem - 1U);
-      if (nl2 && (size_t)(nl2 - (f_start + 1U)) < 128U) {
-        char f_cstr[128];
-        size_t flen = (size_t)(nl2 - (f_start + 1U));
-        memcpy(f_cstr, f_start + 1U, flen);
-        f_cstr[flen] = '\0';
-        if (flen > 0U) {
-          (void)fn_parse_posix_tz_footer(f_cstr, z);
-        }
-      }
+    size_t end = femu_fn_tzif_footer_end(f_start, f_rem);
+    if (end != 0U) {
+      size_t flen = femu_fn_find_byte(f_start + 1U, 0U, end - 1U, 0U);
+      (void)fn_parse_posix_tz_footer(f_start + 1U, flen, z);
     }
   }
 
@@ -1427,7 +1083,7 @@ static bool fn_resolve_tz_rules(const char *tz,
     *out_std_sec = 0;
     return true;
   }
-  if (strcmp(tz, "Factory") == 0) {
+  if (femu_fn_same_text((const uint8_t *)tz, strlen(tz), (const uint8_t *)"Factory", 7U)) {
     return false;
   }
 #ifndef CBMC_LINK_FUNCTIONS_C
@@ -1474,11 +1130,11 @@ bool femu_fn_schedule_parse(const char *expr,
   out->tz_zone = tz_zone;
 
   size_t len = strlen(expr);
-  while (len > 0U && fn_is_dotenv_ws(expr[0])) {
+  while (len > 0U && femu_fn_dotenv_ws_byte((uint8_t)expr[0])) {
     expr++;
     len--;
   }
-  while (len > 0U && fn_is_dotenv_ws(expr[len - 1U])) {
+  while (len > 0U && femu_fn_dotenv_ws_byte((uint8_t)expr[len - 1U])) {
     len--;
   }
   if (len == 0U) {
@@ -1499,13 +1155,14 @@ bool femu_fn_schedule_parse(const char *expr,
   }
   if (w_count == 3U && fn_ascii_ieq_n(w_ptrs[0], w_lens[0], "every")) {
     uint32_t n = 0U;
-    if (fn_parse_u32_strict(w_ptrs[1], w_lens[1], &n)) {
+    if (femu_fn_digits_u32((const uint8_t *)w_ptrs[1], w_lens[1], &n)) {
       if ((fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "minutes") ||
            fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "mins") ||
            fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "minute"))) {
-        if (n >= 1U && n <= 1440U) {
+        uint64_t every = femu_fn_every_ms(n, false);
+        if (every != 0U) {
           out->kind = FEMU_FN_SCHED_INTERVAL;
-          out->interval_ms = (uint64_t)n * 60000ULL;
+          out->interval_ms = every;
           return true;
         }
         fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
@@ -1513,9 +1170,10 @@ bool femu_fn_schedule_parse(const char *expr,
       }
       if (fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "hours") ||
           fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "hour")) {
-        if (n >= 1U) {
+        uint64_t every = femu_fn_every_ms(n, true);
+        if (every != 0U) {
           out->kind = FEMU_FN_SCHED_INTERVAL;
-          out->interval_ms = (uint64_t)n * 3600000ULL;
+          out->interval_ms = every;
           return true;
         }
         fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
@@ -1567,13 +1225,13 @@ bool femu_fn_schedule_parse(const char *expr,
 
       uint64_t ord_mask = 0ULL;
       uint64_t dow_mask = 0ULL;
-      uint8_t hh = 0U;
-      uint8_t mm = 0U;
+      uint32_t hh = 0U;
+      uint32_t mm = 0U;
       if (!fn_parse_name_list(
               w_ptrs[0], w_lens[0], k_groc_ordinals_short, k_groc_ordinals_full, 5U, 1U, &ord_mask) ||
           !fn_parse_name_list(
               w_ptrs[1], w_lens[1], k_cron_days_short, k_cron_days_full, 7U, 0U, &dow_mask) ||
-          !fn_parse_groc_time(time_ptr, time_len, &hh, &mm)) {
+          !femu_fn_groc_time((const uint8_t *)time_ptr, time_len, &hh, &mm)) {
         fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
         return false;
       }
@@ -1588,8 +1246,8 @@ bool femu_fn_schedule_parse(const char *expr,
       out->groc_ordinals_mask = (uint8_t)ord_mask;
       out->groc_dow_mask = (uint8_t)dow_mask;
       out->groc_months_mask = (uint16_t)months_mask;
-      out->groc_hour = hh;
-      out->groc_minute = mm;
+      out->groc_hour = (uint8_t)hh;
+      out->groc_minute = (uint8_t)mm;
       return true;
     }
   }
@@ -1619,8 +1277,8 @@ bool femu_fn_schedule_parse(const char *expr,
     uint32_t hh = 0U;
     uint32_t mm = 0U;
     if (!colon ||
-        !fn_parse_u32_strict(w_ptrs[2], (size_t)(colon - w_ptrs[2]), &hh) ||
-        !fn_parse_u32_strict(colon + 1U, w_lens[2] - (size_t)(colon - w_ptrs[2]) - 1U, &mm) ||
+        !femu_fn_digits_u32((const uint8_t *)w_ptrs[2], (size_t)(colon - w_ptrs[2]), &hh) ||
+        !femu_fn_digits_u32((const uint8_t *)colon + 1U, w_lens[2] - (size_t)(colon - w_ptrs[2]) - 1U, &mm) ||
         hh > 23U || mm > 59U) {
       fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
       return false;
@@ -1650,9 +1308,9 @@ bool femu_fn_schedule_parse(const char *expr,
     cron_str = expanded;
     cron_len = (size_t)n;
   } else if (w_count == 4U && fn_ascii_ieq_n(w_ptrs[1], w_lens[1], "of")) {
-    uint8_t hh = 0U;
-    uint8_t mm = 0U;
-    if (!fn_parse_groc_time(w_ptrs[3], w_lens[3], &hh, &mm)) {
+    uint32_t hh = 0U;
+    uint32_t mm = 0U;
+    if (!femu_fn_groc_time((const uint8_t *)w_ptrs[3], w_lens[3], &hh, &mm)) {
       fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
       return false;
     }
@@ -1702,10 +1360,7 @@ bool femu_fn_schedule_parse(const char *expr,
     return false;
   }
 
-  if ((dow_mask & (1ULL << 7)) != 0ULL) {
-    dow_mask |= 1ULL;
-    dow_mask &= ~(1ULL << 7);
-  }
+  dow_mask = femu_fn_sunday_zero(dow_mask);
 
   out->kind = FEMU_FN_SCHED_CRON;
   out->cron_minutes = m_mask;
@@ -1718,150 +1373,33 @@ bool femu_fn_schedule_parse(const char *expr,
   return true;
 }
 
-/* Howard Hinnant's proleptic Gregorian civil-from-days / days-from-civil (`cron.rs:858-892`). */
-typedef struct {
-  int64_t year;
-  uint32_t month;
-  uint32_t day;
-  uint32_t hour;
-  uint32_t minute;
-  uint32_t weekday; /* 0 = Sunday */
-} fn_civil_t;
-
-static int64_t fn_days_from_civil(int64_t y, uint32_t m, uint32_t d) {
-  int64_t yr = y - (m <= 2U ? 1 : 0);
-  int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
-  uint32_t yoe = (uint32_t)(yr - era * 400);
-  uint32_t mp = m > 2U ? (m - 3U) : (m + 9U);
-  uint32_t doy = (153U * mp + 2U) / 5U + d - 1U;
-  uint32_t doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
-  return era * 146097 + (int64_t)doe - 719468;
-}
-
-static fn_civil_t fn_civil_from_unix_secs(int64_t secs) {
-  int64_t days = fn_div_euclid_i64(secs, 86400);
-  int64_t rem = fn_rem_euclid_i64(secs, 86400);
-  int64_t z = days + 719468;
-  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-  uint32_t doe = (uint32_t)(z - era * 146097);
-  uint32_t yoe = (doe - doe / 1460U + doe / 36524U - doe / 146096U) / 365U;
-  int64_t y = (int64_t)yoe + era * 400;
-  uint32_t doy = doe - (365U * yoe + yoe / 4U - yoe / 100U);
-  uint32_t mp = (5U * doy + 2U) / 153U;
-  uint32_t d = doy - (153U * mp + 2U) / 5U + 1U;
-  uint32_t m = mp < 10U ? (mp + 3U) : (mp - 9U);
-  if (m <= 2U) y += 1;
-  uint32_t wd = (uint32_t)fn_rem_euclid_i64(days + 4, 7);
-
-  fn_civil_t out;
-  out.year = y;
-  out.month = m;
-  out.day = d;
-  out.hour = (uint32_t)(rem / 3600);
-  out.minute = (uint32_t)((rem % 3600) / 60);
-  out.weekday = wd;
-  return out;
-}
-
-static bool fn_bitset_next_from(uint64_t mask, uint32_t v, uint32_t *out_bit) {
-  if (v >= 64U) return false;
-  uint64_t above = (mask >> v) << v;
-  if (above == 0ULL) return false;
-  uint32_t tz = 0U;
-  while (((above >> tz) & 1ULL) == 0ULL) tz++;
-  *out_bit = tz;
-  return true;
-}
-
-static bool fn_schedule_day_matches(const femu_fn_schedule_t *sched, const fn_civil_t *c) {
-  if (sched->kind == FEMU_FN_SCHED_GROC_ORDINAL_WEEKDAY) {
-    uint32_t nth = (c->day - 1U) / 7U + 1U;
-    return ((sched->cron_dow >> c->weekday) & 1U) != 0U &&
-           ((sched->groc_ordinals_mask >> nth) & 1U) != 0U;
-  }
-  bool dom = ((sched->cron_dom >> c->day) & 1U) != 0U;
-  bool dow = ((sched->cron_dow >> c->weekday) & 1U) != 0U;
-  if (sched->dom_restricted && sched->dow_restricted) return dom || dow;
-  if (sched->dom_restricted) return dom;
-  if (sched->dow_restricted) return dow;
-  return true;
-}
-
-static bool fn_is_leap_year_i64(int64_t y) {
-  return (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0));
-}
-
-static uint32_t fn_days_in_month_i64(int64_t y, uint32_t m) {
-  static const uint8_t k_dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-  if (m < 1U || m > 12U) return 30U;
-  if (m == 2U && fn_is_leap_year_i64(y)) return 29U;
-  return (uint32_t)k_dim[m - 1U];
-}
-
-static int64_t fn_sat_add_i64(int64_t a, int64_t b) {
-  if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
-  if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
-  return a + b;
-}
-
-static int64_t fn_posix_trans_utc_for_year(const fn_posix_trans_t *tr, int64_t y, int32_t prev_off_sec) {
-  int64_t days = 0;
-  if (tr->kind == FN_POSIX_RULE_MWD) {
-    int64_t d1 = fn_days_from_civil(y, tr->month, 1U);
-    uint32_t wd1 = (uint32_t)fn_rem_euclid_i64(d1 + 4, 7);
-    uint32_t first_d = 1U + (((uint32_t)tr->dow + 7U - wd1) % 7U);
-    uint32_t dom = first_d + ((uint32_t)tr->week - 1U) * 7U;
-    uint32_t dim = fn_days_in_month_i64(y, tr->month);
-    while (dom > dim) dom -= 7U;
-    days = fn_days_from_civil(y, tr->month, dom);
-  } else if (tr->kind == FN_POSIX_RULE_JULIAN) {
-    days = fn_days_from_civil(y, 1U, 1U) + (int64_t)(tr->day - 1U) +
-           ((tr->day > 59U && fn_is_leap_year_i64(y)) ? 1LL : 0LL);
-  } else {
-    days = fn_days_from_civil(y, 1U, 1U) + (int64_t)tr->day;
-  }
-  return days * 86400LL + (int64_t)tr->time_sec - (int64_t)prev_off_sec;
-}
+/* The UTC second of the zone's transition `rule` in year `y` (femu_fn_transition_utc). */
+#define fn_transition_utc(rule, y, offset) \
+  femu_fn_transition_utc((uint32_t)(rule).kind, (rule).month, (rule).week, (rule).dow, (rule).day, (rule).time_sec, (y), (offset))
 
 static int32_t fn_tzif_offset_at(const femu_fn_tzif_zone_t *z, int64_t utc_secs) {
   if (!z) return 0;
   /* Match `jiff` instant clamping in `zone.rs:31` (`[-377705023201, 253402207200]`) so extreme
    * `i64::MIN` / `i64::MAX` / year > 9999 instants apply the nearest representable offset cleanly. */
-  const int64_t kJiffMinSec = -377705023201LL;
-  const int64_t kJiffMaxSec = 253402207200LL;
-  int64_t q = utc_secs < kJiffMinSec ? kJiffMinSec : (utc_secs > kJiffMaxSec ? kJiffMaxSec : utc_secs);
+  int64_t q = femu_fn_jiff_clamp(utc_secs);
 
-  if (z->timecnt == 0U || q < z->trans_times[0]) {
-    if (z->timecnt == 0U && z->has_posix_footer && !z->posix_has_dst) {
-      return z->posix_std_sec;
-    }
-    return z->initial_utoff;
-  }
-
-  if (q > z->trans_times[z->timecnt - 1U] && z->has_posix_footer) {
-    if (!z->posix_has_dst) {
-      return z->posix_std_sec;
-    }
-    fn_civil_t lc = fn_civil_from_unix_secs(q + (int64_t)z->posix_std_sec);
-    int64_t y = lc.year;
-    int64_t t_start = fn_posix_trans_utc_for_year(&z->posix_start, y, z->posix_std_sec);
-    int64_t t_end = fn_posix_trans_utc_for_year(&z->posix_end, y, z->posix_dst_sec);
-    bool in_dst = (t_start < t_end) ? (q >= t_start && q < t_end) : (q >= t_start || q < t_end);
+  bool some = z->timecnt != 0U;
+  uint32_t source = femu_fn_zone_source(z->timecnt, some && q < z->trans_times[0], some && q > z->trans_times[z->timecnt - 1U],
+                                        z->has_posix_footer, z->posix_has_dst);
+  if (source == 0U) return z->initial_utoff;
+  if (source == 1U) return z->posix_std_sec;
+  if (source == 2U) {
+    int64_t y = 0;
+    uint32_t month = 0U, day = 0U;
+    femu_fn_civil_date(femu_fn_div_euclid(q + (int64_t)z->posix_std_sec, 86400), &y, &month, &day);
+    int64_t t_start = fn_transition_utc(z->posix_start, y, z->posix_std_sec);
+    int64_t t_end = fn_transition_utc(z->posix_end, y, z->posix_dst_sec);
+    bool in_dst = femu_fn_in_dst(q, t_start, t_end);
     return in_dst ? z->posix_dst_sec : z->posix_std_sec;
   }
 
   /* Binary search greatest `i` with `trans_times[i] <= q` */
-  uint32_t lo = 0U;
-  uint32_t hi = z->timecnt;
-  while (lo + 1U < hi) {
-    uint32_t mid = lo + (hi - lo) / 2U;
-    if (z->trans_times[mid] <= q) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  return z->type_utoff[z->trans_types[lo]];
+  return z->type_utoff[z->trans_types[femu_fn_tzif_index(z->trans_times, z->timecnt, q)]];
 }
 
 static int32_t fn_sched_offset_at(const femu_fn_schedule_t *sched, int64_t utc_secs) {
@@ -1872,63 +1410,43 @@ static int32_t fn_sched_offset_at(const femu_fn_schedule_t *sched, int64_t utc_s
 }
 
 static int64_t fn_tz_local_of(const femu_fn_schedule_t *sched, int64_t utc_secs) {
-  return fn_sat_add_i64(utc_secs, (int64_t)fn_sched_offset_at(sched, utc_secs));
+  return femu_fn_sat_add(utc_secs, (int64_t)fn_sched_offset_at(sched, utc_secs));
 }
 
 /* `ZoneRules::utc_of` (`zone.rs:96-104`): returns `false` on a spring-forward gap,
  * and returns the earlier UTC occurrence on ANY fall-back fold (30m, 60m, 120m, historical or future). */
 static bool fn_tz_utc_of(const femu_fn_schedule_t *sched, int64_t local_secs, int64_t *out_utc_secs) {
   if (sched->tz_rule != FEMU_FN_TZ_RULE_TZIF || sched->tz_zone == NULL) {
-    int64_t off = (int64_t)sched->tz_offset_sec;
-    if ((off < 0 && local_secs > INT64_MAX + off) || (off > 0 && local_secs < INT64_MIN + off)) {
-      return false;
-    }
-    *out_utc_secs = local_secs - off;
-    return true;
+    return femu_fn_local_to_utc(local_secs, (int64_t)sched->tz_offset_sec, out_utc_secs);
   }
 
   const femu_fn_tzif_zone_t *z = sched->tz_zone;
   int32_t cand_offs[10];
   size_t cand_cnt = 0U;
   const int64_t probes[7] = {
-      fn_sat_add_i64(local_secs, -108000LL),
-      fn_sat_add_i64(local_secs, -54000LL),
-      fn_sat_add_i64(local_secs, -7200LL),
+      femu_fn_sat_add(local_secs, -108000LL),
+      femu_fn_sat_add(local_secs, -54000LL),
+      femu_fn_sat_add(local_secs, -7200LL),
       local_secs,
-      fn_sat_add_i64(local_secs, 7200LL),
-      fn_sat_add_i64(local_secs, 54000LL),
-      fn_sat_add_i64(local_secs, 108000LL),
+      femu_fn_sat_add(local_secs, 7200LL),
+      femu_fn_sat_add(local_secs, 54000LL),
+      femu_fn_sat_add(local_secs, 108000LL),
   };
   for (size_t i = 0U; i < 7U; i++) {
     int32_t o = fn_tzif_offset_at(z, probes[i]);
-    bool dup = false;
-    for (size_t k = 0U; k < cand_cnt; k++) {
-      if (cand_offs[k] == o) { dup = true; break; }
-    }
-    if (!dup) cand_offs[cand_cnt++] = o;
+    if (!femu_fn_offset_known(cand_offs, cand_cnt, o)) cand_offs[cand_cnt++] = o;
   }
   const int32_t extra_offs[3] = {z->initial_utoff, z->posix_std_sec, z->posix_dst_sec};
   for (size_t i = 0U; i < 3U && cand_cnt < 10U; i++) {
-    bool dup = false;
-    for (size_t k = 0U; k < cand_cnt; k++) {
-      if (cand_offs[k] == extra_offs[i]) { dup = true; break; }
-    }
-    if (!dup) cand_offs[cand_cnt++] = extra_offs[i];
+    if (!femu_fn_offset_known(cand_offs, cand_cnt, extra_offs[i])) cand_offs[cand_cnt++] = extra_offs[i];
   }
 
   bool any_valid = false;
   int64_t best_utc = 0;
   for (size_t i = 0U; i < cand_cnt; i++) {
-    int64_t off = (int64_t)cand_offs[i];
-    if ((off < 0 && local_secs > INT64_MAX + off) || (off > 0 && local_secs < INT64_MIN + off)) {
-      continue;
-    }
-    int64_t u = local_secs - off;
-    if (fn_tz_local_of(sched, u) == local_secs) {
-      if (!any_valid || u < best_utc) {
-        best_utc = u;
-        any_valid = true;
-      }
+    int64_t u = 0;
+    if (femu_fn_local_to_utc(local_secs, (int64_t)cand_offs[i], &u)) {
+      any_valid = femu_fn_calendar_fold(local_secs, fn_tz_local_of(sched, u), u, any_valid, &best_utc);
     }
   }
   if (any_valid) {
@@ -1950,80 +1468,68 @@ int64_t femu_calendar_utc(const femu_fn_schedule_t *zone, int64_t local) {
   if (fn_tz_utc_of(zone, local, &utc)) return utc;
   /* Unlike cron, calendar arithmetic carries a skipped wall time forward by the gap.
    * A probe 30 hours earlier precedes the jump even for a date-line change. */
-  int32_t before = fn_sched_offset_at(zone, fn_sat_add_i64(local, -108000));
-  return fn_sat_add_i64(local, -(int64_t)before);
+  int32_t before = fn_sched_offset_at(zone, femu_fn_sat_add(local, -108000));
+  return femu_fn_sat_add(local, -(int64_t)before);
 }
 
 bool femu_fn_schedule_next_after(const femu_fn_schedule_t *sched,
                                  int64_t after_epoch_ms,
                                  int64_t *out_next_ms) {
   if (!sched || !out_next_ms) return false;
-  const int64_t kMaxMsSec = INT64_MAX / 1000LL;
-  const int64_t kMinMsSec = INT64_MIN / 1000LL;
-  int64_t after_secs = fn_div_euclid_i64(after_epoch_ms, 1000);
+  int64_t after_secs = femu_fn_div_euclid(after_epoch_ms, 1000);
 
   if (sched->kind == FEMU_FN_SCHED_INTERVAL) {
-    int64_t iv_secs = (int64_t)(sched->interval_ms / 1000ULL);
-    if (iv_secs <= 0) return false;
-    int64_t base_q = fn_div_euclid_i64(after_secs, iv_secs);
-    if (base_q > (kMaxMsSec - iv_secs) / iv_secs) return false;
-    int64_t next_secs = base_q * iv_secs + iv_secs;
-    if (next_secs > kMaxMsSec || next_secs < kMinMsSec) return false;
+    int64_t next_secs = 0;
+    if (!femu_fn_interval_next(after_secs, sched->interval_ms, &next_secs)) return false;
     *out_next_ms = next_secs * 1000LL;
     return true;
   }
 
-  int64_t init_local = fn_tz_local_of(sched, after_secs);
-  int64_t local_min = fn_div_euclid_i64(init_local, 60);
-  if (local_min >= (INT64_MAX - 60LL) / 60LL) return false;
-  int64_t local = local_min * 60LL + 60LL;
+  int64_t local = 0;
+  if (!femu_fn_next_minute(fn_tz_local_of(sched, after_secs), &local)) return false;
   int64_t span = 8LL * 366LL * 86400LL;
-  int64_t limit = (local > INT64_MAX - span) ? INT64_MAX : (local + span);
+  int64_t limit = femu_fn_sat_add(local, span);
 
   while (local < limit) {
-    fn_civil_t c = fn_civil_from_unix_secs(local);
-    if (((sched->cron_months >> c.month) & 1U) == 0U) {
-      int64_t ny = (c.month == 12U) ? (c.year + 1) : c.year;
-      uint32_t nm = (c.month == 12U) ? 1U : (c.month + 1U);
-      local = fn_days_from_civil(ny, nm, 1U) * 86400LL;
+    int64_t year = 0;
+    uint32_t month = 0U, day = 0U, hour = 0U, minute = 0U, weekday = 0U;
+    femu_fn_civil_time(local, &year, &month, &day, &hour, &minute, &weekday);
+    if (!femu_fn_bit_set(sched->cron_months, month)) {
+      int64_t ny = 0;
+      uint32_t nm = femu_fn_next_month(year, month, &ny);
+      local = femu_fn_civil_days(ny, nm, 1U) * 86400LL;
       continue;
     }
-    if (!fn_schedule_day_matches(sched, &c)) {
-      local = (fn_div_euclid_i64(local, 86400) + 1) * 86400LL;
+    if (!femu_fn_day_matches(sched->kind == FEMU_FN_SCHED_GROC_ORDINAL_WEEKDAY, day, weekday, sched->cron_dom,
+                             sched->cron_dow, sched->groc_ordinals_mask, sched->dom_restricted,
+                             sched->dow_restricted)) {
+      local = femu_fn_floor_to(local, 86400) + 86400LL;
       continue;
     }
-    int64_t day_base = fn_div_euclid_i64(local, 86400) * 86400LL;
-    if (((sched->cron_hours >> c.hour) & 1U) == 0U) {
+    int64_t day_base = femu_fn_floor_to(local, 86400);
+    if (!femu_fn_bit_set(sched->cron_hours, hour)) {
       uint32_t nh = 0U;
-      if (fn_bitset_next_from((uint64_t)sched->cron_hours, c.hour + 1U, &nh)) {
-        local = day_base + (int64_t)nh * 3600LL;
-      } else {
-        local = day_base + 86400LL;
-      }
+      bool found = femu_fn_bit_next((uint64_t)sched->cron_hours, hour + 1U, &nh);
+      local = femu_fn_cron_resume(day_base, false, found, nh);
       continue;
     }
-    int64_t hour_base = fn_div_euclid_i64(local, 3600) * 3600LL;
+    int64_t hour_base = femu_fn_floor_to(local, 3600);
     uint32_t nm_min = 0U;
-    if (!fn_bitset_next_from(sched->cron_minutes, c.minute, &nm_min)) {
-      local = hour_base + 3600LL;
-      continue;
-    }
-    if (nm_min != c.minute) {
-      local = hour_base + (int64_t)nm_min * 60LL;
+    bool found = femu_fn_bit_next(sched->cron_minutes, minute, &nm_min);
+    if (!found || nm_min != minute) {
+      local = femu_fn_cron_resume(hour_base, true, found, nm_min);
       continue;
     }
     int64_t utc_secs = 0;
     if (fn_tz_utc_of(sched, local, &utc_secs) && utc_secs > after_secs) {
-      if (utc_secs > kMaxMsSec || utc_secs < kMinMsSec) return false;
-      *out_next_ms = utc_secs * 1000LL;
+      int64_t next_ms = 0;
+      if (!femu_fn_seconds_ms(utc_secs, &next_ms)) return false;
+      *out_next_ms = next_ms;
       return true;
     }
     uint32_t next_m = 0U;
-    if (fn_bitset_next_from(sched->cron_minutes, c.minute + 1U, &next_m)) {
-      local = hour_base + (int64_t)next_m * 60LL;
-    } else {
-      local = hour_base + 3600LL;
-    }
+    found = femu_fn_bit_next(sched->cron_minutes, minute + 1U, &next_m);
+    local = femu_fn_cron_resume(hour_base, true, found, next_m);
   }
   return false;
 }
@@ -2038,7 +1544,7 @@ bool femu_fn_schedule_runs_between(const femu_fn_schedule_t *sched,
   if (!sched || !out_count) return false;
   *out_count = 0U;
   if (out_truncated) *out_truncated = false;
-  if (to_inclusive_ms <= from_exclusive_ms || max_runs == 0U) {
+  if (!femu_fn_catch_up_window(from_exclusive_ms, to_inclusive_ms, max_runs)) {
     return true;
   }
 
@@ -2071,36 +1577,6 @@ bool femu_fn_schedule_runs_between(const femu_fn_schedule_t *sched,
  * 4. RetryPolicy (`fireemu-core-events/src/retry.rs` + `FemuFunctionsSpec_fn_retry_step_ms`)
  * ========================================================================= */
 
-femu_fn_retry_policy_t femu_fn_retry_policy_disabled(void) {
-  femu_fn_retry_policy_t p;
-  p.max_attempts = 1U;
-  p.min_backoff_ms = 0ULL;
-  p.max_backoff_ms = 0ULL;
-  p.max_doublings = 0U;
-  return p;
-}
-
-femu_fn_retry_policy_t femu_fn_retry_policy_enabled_default(void) {
-  femu_fn_retry_policy_t p;
-  p.max_attempts = 4U;
-  p.min_backoff_ms = 10000ULL;
-  p.max_backoff_ms = 600000ULL;
-  p.max_doublings = UINT32_MAX;
-  return p;
-}
-
-uint64_t femu_fn_retry_backoff_for_failure(const femu_fn_retry_policy_t *pol, uint32_t failed_attempt) {
-  if (!pol || pol->max_backoff_ms == 0ULL) return 0ULL;
-  uint64_t cur = pol->min_backoff_ms <= pol->max_backoff_ms ? pol->min_backoff_ms : pol->max_backoff_ms;
-  uint32_t steps = failed_attempt > 1U ? (failed_attempt - 1U) : 0U;
-  for (uint32_t s = 0U; s < steps; s++) {
-    bool do_double = (pol->max_doublings == UINT32_MAX) || (s < pol->max_doublings);
-    cur = FemuFunctionsSpec_fn_retry_step_ms(cur, pol->max_backoff_ms, do_double);
-    if (cur >= pol->max_backoff_ms) break;
-  }
-  return cur;
-}
-
 /* =========================================================================
  * 5. Function Manifest & Trigger Registry
  * ========================================================================= */
@@ -2125,6 +1601,45 @@ static const femu_json_val_t *fn_jget(const femu_json_val_t *obj, const char *ke
   return femu_json_object_get(obj, femu_slice_from_cstr(key));
 }
 
+/* The manifest is kept in C strings of a fixed size. A text that one cannot hold would lose its end, and two different
+ * names would then count as one, so it is refused here. `cap` 0 is for a text only compared with known ones, all shorter
+ * than its buffer. Writes the refusal and returns `false`. */
+static bool fn_manifest_texts_fit(const femu_json_val_t *item, femu_slice_t name, char *err, size_t err_cap) {
+  static const struct {
+    const char *key;
+    size_t cap;
+    bool in_trigger;
+  } fields[] = {{"name", sizeof(((femu_fn_def_t *)0)->name), false},
+                {"entryPoint", sizeof(((femu_fn_def_t *)0)->entry_point), false},
+                {"region", sizeof(((femu_fn_def_t *)0)->region), false},
+                {"type", 0U, true},
+                {"eventType", 0U, true},
+                {"document", sizeof(((femu_fn_def_t *)0)->fs_document_raw), true},
+                {"database", sizeof(((femu_fn_def_t *)0)->fs_database), true},
+                {"namespace", sizeof(((femu_fn_def_t *)0)->fs_namespace), true},
+                {"bucket", sizeof(((femu_fn_def_t *)0)->st_bucket), true},
+                {"topic", sizeof(((femu_fn_def_t *)0)->pubsub_topic), true},
+                {"schedule", sizeof(((femu_fn_def_t *)0)->schedule_expr), true},
+                {"timeZone", sizeof(((femu_fn_def_t *)0)->schedule_tz), true}};
+  const femu_json_val_t *trigger = fn_jget(item, "trigger");
+  for (size_t i = 0U; i < sizeof(fields) / sizeof(fields[0]); i++) {
+    const femu_json_val_t *v = fn_jget(fields[i].in_trigger ? trigger : item, fields[i].key);
+    if (v == NULL || v->kind != FEMU_JSON_STRING) continue;
+    femu_slice_t text = v->u.str_val;
+    uint32_t refused = femu_text_fit(text.ptr, text.len, fields[i].cap);
+    if (refused == 1U) {
+      fn_set_err(err, err_cap, "function %.*s: %s contains a NUL", (int)name.len, (const char *)name.ptr, fields[i].key);
+      return false;
+    }
+    if (refused != 0U) {
+      fn_set_err(err, err_cap, "function %.*s: %s is longer than %zu bytes", (int)(name.len < 128U ? name.len : 128U),
+                 (const char *)name.ptr, fields[i].key, fields[i].cap - 1U);
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool fn_jcopy_str(const femu_json_val_t *obj, const char *key, char *dst, size_t dst_cap) {
   const femu_json_val_t *v = fn_jget(obj, key);
   if (!v || v->kind != FEMU_JSON_STRING) return false;
@@ -2132,12 +1647,7 @@ static bool fn_jcopy_str(const femu_json_val_t *obj, const char *key, char *dst,
   return true;
 }
 
-static bool fn_ignored_scope_known(femu_slice_t scope) {
-  return femu_slice_eq(scope, femu_slice_from_cstr("deferred")) ||
-         femu_slice_eq(scope, femu_slice_from_cstr("planned")) ||
-         femu_slice_eq(scope, femu_slice_from_cstr("notPlanned")) ||
-         femu_slice_eq(scope, femu_slice_from_cstr("unsupported"));
-}
+static const char *const k_ignored_scopes[4] = {"deferred", "planned", "notPlanned", "unsupported"};
 
 /* Scope is a manifest enum. The inventory retains only its specified fields, with two text defaults. */
 static bool fn_read_ignored(femu_fn_registry_t *reg, const femu_json_val_t *root, femu_arena_t *arena,
@@ -2157,7 +1667,12 @@ static bool fn_read_ignored(femu_fn_registry_t *reg, const femu_json_val_t *root
   for (size_t i = 0U; i < count; i++) {
     const femu_json_val_t *entry = &ignored->u.array_val.items[i];
     const femu_json_val_t *scope = fn_jget(entry, "scope");
-    if (scope == NULL || scope->kind != FEMU_JSON_STRING || !fn_ignored_scope_known(scope->u.str_val)) {
+    bool known = false;
+    for (size_t k = 0U; scope != NULL && scope->kind == FEMU_JSON_STRING && k < 4U; k++) {
+      known |= femu_fn_same_text(scope->u.str_val.ptr, scope->u.str_val.len, (const uint8_t *)k_ignored_scopes[k],
+                                 strlen(k_ignored_scopes[k]));
+    }
+    if (!known) {
       fn_set_err(error, error_cap, "ignored function entry has missing or unknown scope");
       return false;
     }
@@ -2201,48 +1716,15 @@ static uint32_t fn_task_count(double value) {
 }
 
 uint64_t femu_fn_task_emulator_deadline_seconds(femu_slice_t text) {
-  size_t length = text.len;
-  while (length > 0U && text.ptr[length - 1U] == 's') length--;
-  size_t start = length > 0U && text.ptr[0] == '+' ? 1U : 0U;
-  if (start == length) return 60U;
-  uint64_t seconds = 0U;
-  for (size_t i = start; i < length; i++) {
-    uint8_t byte = text.ptr[i];
-    if (byte < '0' || byte > '9') return 60U;
-    uint64_t digit = (uint64_t)(byte - '0');
-    if (seconds > (UINT64_MAX - digit) / 10U) return 60U;
-    seconds = seconds * 10U + digit;
-  }
-  return seconds;
-}
-
-uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds) {
-  /* The native request timer reports first. Leave one second for its IPC response. */
-  uint64_t space = UINT64_MAX - now_ms;
-  if (space < 1000U || seconds > (space - 1000U) / 1000U) return UINT64_MAX;
-  return now_ms + seconds * 1000U + 1000U;
-}
-
-static unsigned __int128 fn_task_stat_value(femu_u128_t value) {
-  return ((unsigned __int128)value.hi << 64U) | value.lo;
-}
-
-static femu_u128_t fn_task_stat_limbs(unsigned __int128 value) {
-  return (femu_u128_t){.hi = (uint64_t)(value >> 64U), .lo = (uint64_t)value};
-}
-
-static void fn_task_stat_remove_oldest(femu_fn_task_stat_window_t *window) {
-  window->sum = fn_task_stat_limbs(fn_task_stat_value(window->sum) - window->buckets[window->head].count);
-  window->head = (window->head + 1U) % FEMU_TASK_STAT_BUCKETS;
-  window->count--;
+  return femu_fn_deadline_seconds(text.ptr, femu_fn_trailing_s_end(text.ptr, text.len));
 }
 
 static void fn_task_stat_expire(femu_fn_task_stat_window_t *window, femu_u128_t now, uint64_t interval_ns) {
-  unsigned __int128 current = fn_task_stat_value(now);
   while (window->count != 0U) {
-    unsigned __int128 at = fn_task_stat_value(window->buckets[window->head].instant);
-    if (current < at || current - at < interval_ns) break;
-    fn_task_stat_remove_oldest(window);
+    femu_u128_t at = window->buckets[window->head].instant;
+    if (!femu_fn_stat_expired(now.hi, now.lo, at.hi, at.lo, interval_ns)) break;
+    fn_task_stat_remove_oldest(&window->head, &window->count, FEMU_TASK_STAT_BUCKETS,
+                               &window->sum.hi, &window->sum.lo, window->buckets[window->head].count);
   }
 }
 
@@ -2256,18 +1738,17 @@ bool femu_fn_task_stat_record(femu_fn_task_stat_window_t *window, femu_u128_t no
     uint32_t last = (window->head + window->count - 1U) % FEMU_TASK_STAT_BUCKETS;
     femu_fn_task_stat_bucket_t *previous = &window->buckets[last];
     if (previous->instant.hi == now.hi && previous->instant.lo == now.lo) {
-      if (previous->count != UINT64_MAX) {
-        previous->count++;
-        window->sum = fn_task_stat_limbs(fn_task_stat_value(window->sum) + 1U);
-      }
+      femu_fn_stat_increment(&previous->count, &window->sum.hi, &window->sum.lo);
       return true;
     }
   }
-  if (window->count == FEMU_TASK_STAT_BUCKETS) fn_task_stat_remove_oldest(window);
-  uint32_t slot = (window->head + window->count) % FEMU_TASK_STAT_BUCKETS;
+  if (window->count == FEMU_TASK_STAT_BUCKETS) {
+    fn_task_stat_remove_oldest(&window->head, &window->count, FEMU_TASK_STAT_BUCKETS,
+                               &window->sum.hi, &window->sum.lo, window->buckets[window->head].count);
+  }
+  uint32_t slot = femu_fn_history_push(&window->head, &window->count, FEMU_TASK_STAT_BUCKETS);
   window->buckets[slot] = (femu_fn_task_stat_bucket_t){.instant = now, .count = 1U};
-  window->count++;
-  window->sum = fn_task_stat_limbs(fn_task_stat_value(window->sum) + 1U);
+  window->sum.lo = femu_fn_wide_add(window->sum.hi, window->sum.lo, 1U, &window->sum.hi);
   return true;
 }
 
@@ -2282,51 +1763,24 @@ void femu_fn_task_stat_destroy(femu_fn_task_stat_window_t *window) {
 }
 
 bool femu_fn_task_strict_id_valid(femu_slice_t id) {
-  if (id.len == 0U || id.len > 500U) return false;
-  for (size_t i = 0U; i < id.len; i++) {
-    uint8_t c = id.ptr[i];
-    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-          c == '_' || c == '-')) return false;
-  }
-  return true;
-}
-
-uint64_t femu_fn_task_strict_id(uint64_t instant_residue, uint64_t counter) {
-  uint64_t x = instant_residue;
-  x ^= counter * UINT64_C(0x9E3779B97F4A7C15);
-  x = (x ^ (x >> 30U)) * UINT64_C(0xBF58476D1CE4E5B9);
-  x = (x ^ (x >> 27U)) * UINT64_C(0x94D049BB133111EB);
-  x ^= x >> 31U;
-  return UINT64_C(1000000000000000000) + x % UINT64_C(8000000000000000000);
+  return femu_fn_task_id_ok(id.ptr, id.len);
 }
 
 bool femu_fn_task_strict_duration(femu_slice_t text, int64_t *out_seconds, uint32_t *out_nanos) {
   if (text.len < 2U || text.ptr[text.len - 1U] != 's') return false;
-  size_t i = text.ptr[0] == '-' ? 1U : 0U;
-  size_t start = i;
-  uint64_t seconds = 0U;
-  while (i < text.len - 1U && text.ptr[i] != '.') {
-    uint8_t c = text.ptr[i++];
-    if (c < '0' || c > '9') return false;
-    seconds = seconds * 10U + (uint64_t)(c - '0');
-    if (seconds > UINT64_C(315576000000)) return false;
+  const uint8_t *s = text.ptr;
+  size_t start = s[0] == '-' ? 1U : 0U;
+  size_t end = text.len - 1U;
+  size_t dot = femu_fn_find_byte(s, start, end, '.');
+  uint64_t seconds = 0U, fraction = 0U;
+  if (!femu_svc_decimal_bounded(s, start, dot, UINT64_C(315576000000), &seconds)) return false;
+  if (dot < end) {
+    size_t digits = end - dot - 1U;
+    if (digits > 9U || !femu_svc_decimal_bounded(s, dot + 1U, end, 999999999U, &fraction)) return false;
+    fraction = femu_fn_nanos((uint32_t)fraction, digits);
   }
-  if (i == start) return false;
-  uint32_t fraction = 0U;
-  unsigned digits = 0U;
-  if (i < text.len - 1U) {
-    i++;
-    while (i < text.len - 1U) {
-      uint8_t c = text.ptr[i++];
-      if (c < '0' || c > '9' || digits == 9U) return false;
-      fraction = fraction * 10U + (uint32_t)(c - '0');
-      digits++;
-    }
-    if (digits == 0U) return false;
-    while (digits++ < 9U) fraction *= 10U;
-  }
-  *out_seconds = text.ptr[0] == '-' && (seconds != 0U || fraction != 0U) ? -1 : (int64_t)seconds;
-  *out_nanos = fraction;
+  *out_seconds = start == 1U && (seconds != 0U || fraction != 0U) ? -1 : (int64_t)seconds;
+  *out_nanos = (uint32_t)fraction;
   return true;
 }
 
@@ -2387,11 +1841,11 @@ static bool fn_manifest_cpu_capacity(const femu_json_val_t *item,
   const femu_json_val_t *memory = fn_jget(options, "availableMemoryMb");
   uint32_t memory_mb = 256U;
   if (memory != NULL && memory->kind != FEMU_JSON_NULL) {
-    if (memory->kind != FEMU_JSON_INT64 || memory->u.int64_val <= 0 || memory->u.int64_val > UINT32_MAX) {
+    memory_mb = femu_fn_memory_mb(memory->kind == FEMU_JSON_INT64, memory->u.int64_val);
+    if (memory_mb == 0U) {
       fn_set_err(err, err_cap, "function %s platformOptions.availableMemoryMb must be a positive integer", def->name);
       return false;
     }
-    memory_mb = (uint32_t)memory->u.int64_val;
   }
   const femu_json_val_t *cpu = fn_jget(options, "cpu");
   if (cpu == NULL || cpu->kind == FEMU_JSON_NULL) return true;
@@ -2457,8 +1911,7 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       goto fail;
     }
     if (reg->count == reg->cap) {
-      uint32_t ncap = reg->cap == 0U ? 16U : (reg->cap * 2U);
-      if (ncap > FEMU_FN_MAX_FUNCTIONS) ncap = FEMU_FN_MAX_FUNCTIONS;
+      uint32_t ncap = (uint32_t)femu_fn_next_cap(reg->cap, 16U, FEMU_FN_MAX_FUNCTIONS);
       femu_fn_def_t *nd = (femu_fn_def_t *)realloc(reg->defs, (size_t)ncap * sizeof(femu_fn_def_t));
       if (!nd) {
         fn_set_err(err_buf, err_cap, "out of memory");
@@ -2472,10 +1925,17 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
 
     femu_fn_def_t *def = &reg->defs[reg->count];
     memset(def, 0, sizeof(*def));
-    if (!fn_jcopy_str(item, "name", def->name, sizeof(def->name))) {
+    const femu_json_val_t *name = fn_jget(item, "name");
+    if (name == NULL || name->kind != FEMU_JSON_STRING) {
       fn_set_err(err_buf, err_cap, "function entry missing name");
       goto fail;
     }
+    if (!femu_fn_manifest_name_ok(name->u.str_val.ptr, name->u.str_val.len)) {
+      fn_set_err(err_buf, err_cap, "invalid function name");
+      goto fail;
+    }
+    if (!fn_manifest_texts_fit(item, name->u.str_val, err_buf, err_cap)) goto fail;
+    (void)fn_jcopy_str(item, "name", def->name, sizeof(def->name));
     if (!fn_jcopy_str(item, "entryPoint", def->entry_point, sizeof(def->entry_point))) {
       fn_copy_cstr(def->entry_point, sizeof(def->entry_point), def->name, strlen(def->name));
     }
@@ -2484,45 +1944,41 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
     }
 
     const femu_json_val_t *gen_v = fn_jget(item, "generation");
-    def->generation = (gen_v && gen_v->kind == FEMU_JSON_INT64 && gen_v->u.int64_val == 2) ? 2U : 1U;
+    const bool gen_int = gen_v != NULL && gen_v->kind == FEMU_JSON_INT64;
+    def->generation = femu_fn_generation(gen_int, gen_int ? gen_v->u.int64_val : 0);
 
-    def->event_concurrency = def->generation == 1U ? 1U : 80U;
+    def->event_concurrency = femu_fn_default_concurrency(def->generation, true);
     if (configured_manifest) {
       bool full_cpu;
       if (!fn_manifest_cpu_capacity(item, def, &full_cpu, err_buf, err_cap)) goto fail;
-      if (!full_cpu) def->event_concurrency = 1U;
+      def->event_concurrency = femu_fn_default_concurrency(def->generation, full_cpu);
       const femu_json_val_t *configured = fn_jget(item, "concurrency");
       if (configured && configured->kind != FEMU_JSON_NULL) {
-        if (configured->kind != FEMU_JSON_INT64 || configured->u.int64_val <= 0 ||
-            configured->u.int64_val > 1000 || def->generation == 1U) {
+        uint32_t wanted = femu_fn_concurrency(configured->kind == FEMU_JSON_INT64, configured->u.int64_val);
+        uint32_t problem = femu_fn_concurrency_refusal(wanted, def->generation, full_cpu);
+        if (problem == 1U) {
           fn_set_err(err_buf, err_cap, "function %s concurrency must be 1 to 1000 for generation 2", def->name);
           goto fail;
         }
-        if (!full_cpu && configured->u.int64_val != 1) {
+        if (problem == 2U) {
           fn_set_err(err_buf, err_cap, "function %s concurrency must be 1 when platformOptions.cpu is less than 1",
                      def->name);
           goto fail;
         }
-        def->configured_concurrency = (uint32_t)configured->u.int64_val;
-        def->event_concurrency = def->configured_concurrency;
+        def->configured_concurrency = wanted;
+        def->event_concurrency = wanted;
       }
     } else {
       const femu_json_val_t *limit = fn_jget(item, "eventConcurrency");
-      if (limit && limit->kind == FEMU_JSON_INT64 && limit->u.int64_val > 0 && limit->u.int64_val <= 1000) {
-        def->event_concurrency = (uint32_t)limit->u.int64_val;
-      }
+      uint32_t events = limit ? femu_fn_concurrency(limit->kind == FEMU_JSON_INT64, limit->u.int64_val) : 0U;
+      if (events != 0U) def->event_concurrency = events;
       const femu_json_val_t *configured = fn_jget(item, "configuredConcurrency");
-      if (configured && configured->kind == FEMU_JSON_INT64 &&
-          configured->u.int64_val > 0 && configured->u.int64_val <= 1000) {
-        def->configured_concurrency = (uint32_t)configured->u.int64_val;
-      }
+      def->configured_concurrency =
+          configured ? femu_fn_concurrency(configured->kind == FEMU_JSON_INT64, configured->u.int64_val) : 0U;
     }
     const femu_json_val_t *to_v = fn_jget(item, "timeoutSeconds");
-    if (to_v && to_v->kind == FEMU_JSON_INT64 && to_v->u.int64_val > 0 && to_v->u.int64_val <= 3600) {
-      def->timeout_ms = (uint32_t)(to_v->u.int64_val * 1000);
-    } else {
-      def->timeout_ms = 60000U;
-    }
+    bool timed = to_v && to_v->kind == FEMU_JSON_INT64;
+    def->timeout_ms = femu_fn_timeout_ms(timed, timed ? to_v->u.int64_val : 0);
 
     const femu_json_val_t *ret_v = fn_jget(item, "retry");
     def->retry_enabled = (ret_v && ret_v->kind == FEMU_JSON_BOOL && ret_v->u.bool_val);
@@ -2560,15 +2016,12 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       if (is_callable) {
         const femu_json_val_t *enf = fn_jget(trig, "enforceAppCheck");
         const femu_json_val_t *con = fn_jget(trig, "consumeAppCheckToken");
-        def->enforce_app_check = (enf && enf->kind == FEMU_JSON_BOOL && enf->u.bool_val);
-        def->consume_app_check_token = (con && con->kind == FEMU_JSON_BOOL && con->u.bool_val);
+        const bool enf_bool = enf != NULL && enf->kind == FEMU_JSON_BOOL, con_bool = con != NULL && con->kind == FEMU_JSON_BOOL;
         /* Absent means `false`; any value other than a boolean (the runner writes "undetermined") is not
          * evidence of `false`, so the callable is treated as enforcing and consuming. */
-        if ((enf && enf->kind != FEMU_JSON_BOOL) || (con && con->kind != FEMU_JSON_BOOL)) {
-          def->app_check_undetermined = true;
-          def->enforce_app_check = true;
-          def->consume_app_check_token = true;
-        }
+        def->app_check_undetermined = (enf != NULL && !enf_bool) || (con != NULL && !con_bool);
+        def->enforce_app_check = femu_fn_app_check_on(enf_bool, enf_bool && enf->u.bool_val, def->app_check_undetermined);
+        def->consume_app_check_token = femu_fn_app_check_on(con_bool, con_bool && con->u.bool_val, def->app_check_undetermined);
       }
     } else if (strcmp(ttype, "database") == 0) {
       def->kind = FEMU_FN_TRIG_DATABASE;
@@ -2612,7 +2065,7 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       def->fs_standalone = standalone && standalone->kind == FEMU_JSON_BOOL && standalone->u.bool_val;
 
       size_t ev_len = strlen(ev_str);
-      if (ev_len > 16U && strcmp(ev_str + ev_len - 16U, ".withAuthContext") == 0) {
+      if (femu_fn_has_suffix((const uint8_t *)ev_str, ev_len, (const uint8_t *)".withAuthContext", 16U)) {
         def->fs_with_auth_context = true;
         ev_str[ev_len - 16U] = '\0';
       }
@@ -2721,8 +2174,10 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       if (strcmp(event, FEMU_FN_ALERT_EVENT) == 0 && strcmp(channel, "google") == 0) {
         const femu_json_val_t *type = fn_jget(filters, "alerttype"), *app = fn_jget(filters, "appid");
         if (!type || type->kind != FEMU_JSON_STRING || type->u.str_val.len >= sizeof(def->alert_type) ||
+            (type->u.str_val.len != 0U && memchr(type->u.str_val.ptr, 0, type->u.str_val.len) != NULL) ||
             !fn_jcopy_str(filters, "alerttype", def->alert_type, sizeof(def->alert_type)) ||
             (app && (app->kind != FEMU_JSON_STRING || app->u.str_val.len >= sizeof(def->alert_app) ||
+                     (app->u.str_val.len != 0U && memchr(app->u.str_val.ptr, 0, app->u.str_val.len) != NULL) ||
                      !fn_jcopy_str(filters, "appid", def->alert_app, sizeof(def->alert_app))))) {
           fn_set_err(err_buf, err_cap, "invalid Firebase alert trigger %s", def->name);
           goto fail;
@@ -2780,14 +2235,17 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       const femu_json_val_t *zone = fn_jget(trig, "timeZone");
       const bool unset = zone == NULL || zone->kind == FEMU_JSON_NULL;
       const bool configured = default_zone != NULL && default_zone[0] != 0;
-      if (unset && configured) {
+      const bool pacific_zone = femu_fn_schedule_default_pacific(strict, def->generation, unset, configured);
+      const uint32_t choice = femu_fn_zone_choice(unset, configured, pacific_zone,
+                                                  zone != NULL && zone->kind == FEMU_JSON_STRING && zone->u.str_val.len != 0U);
+      if (choice == 1U) {
         fn_copy_cstr(def->schedule_tz, sizeof(def->schedule_tz), default_zone, strlen(default_zone));
         def->has_schedule_tz = true;
-      } else if (femu_fn_schedule_default_pacific(strict, def->generation, unset, configured)) {
+      } else if (choice == 2U) {
         static const char pacific[] = "America/Los_Angeles";
         fn_copy_cstr(def->schedule_tz, sizeof(def->schedule_tz), pacific, sizeof(pacific) - 1U);
         def->has_schedule_tz = true;
-      } else if (zone != NULL && zone->kind == FEMU_JSON_STRING && zone->u.str_val.len != 0U) {
+      } else if (choice == 3U) {
         fn_copy_cstr(def->schedule_tz, sizeof(def->schedule_tz), (const char *)zone->u.str_val.ptr, zone->u.str_val.len);
         def->has_schedule_tz = true;
       } else {
@@ -2817,6 +2275,14 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
   }
 
   if (!fn_read_ignored(reg, &root, &arena, err_buf, err_cap)) goto fail;
+  for (uint32_t i = 0U; i < reg->count; i++) {
+    for (uint32_t j = 0U; j < i; j++) {
+      if (strcmp(reg->defs[j].name, reg->defs[i].name) == 0) {
+        fn_set_err(err_buf, err_cap, "function %s declared twice", reg->defs[i].name);
+        goto fail;
+      }
+    }
+  }
   if (refusal != NULL) {
     fn_set_err(err_buf, err_cap, "manifest: function \"%s\": Cloud Scheduler refuses this schedule's job (HTTP 400 INVALID_ARGUMENT): %s",
                reg->defs[refused_index].name, refusal);
@@ -2891,20 +2357,6 @@ const femu_fn_def_t *femu_fn_registry_find_blocking(const femu_fn_registry_t *re
  * 6. EventOutbox, Retained History Ring, Dead-Letter Ring, & Worker Log Ring
  * ========================================================================= */
 
-const char *femu_fn_event_state_name(femu_fn_event_state_t st) {
-  switch (st) {
-    case FEMU_FN_EV_PENDING: return "pending";
-    case FEMU_FN_EV_LEASED: return "leased";
-    case FEMU_FN_EV_RUNNING: return "running";
-    case FEMU_FN_EV_RETRY_WAITING: return "retry_waiting";
-    case FEMU_FN_EV_SUCCEEDED: return "succeeded";
-    case FEMU_FN_EV_DEAD_LETTERED: return "dead_lettered";
-    case FEMU_FN_EV_CANCELLED: return "cancelled";
-    case FEMU_FN_EV_DISCARDED_STALE_EPOCH: return "discarded_stale_epoch";
-  }
-  return "unknown";
-}
-
 static void fn_record_free_payloads(femu_fn_event_record_t *rec) {
   if (!rec) return;
   free(rec->event_json);
@@ -2935,14 +2387,7 @@ static void fn_outbox_push_history(femu_fn_outbox_t *ob, femu_fn_event_record_t 
     ob->history = (femu_fn_event_record_t *)calloc(FEMU_FN_MAX_HISTORY_RECORDS, sizeof(*ob->history));
     if (!ob->history) return;
   }
-  uint32_t slot;
-  if (ob->history_count < FEMU_FN_MAX_HISTORY_RECORDS) {
-    slot = femu_fn_ring_slot_index(ob->history_head, ob->history_count, FEMU_FN_MAX_HISTORY_RECORDS);
-    ob->history_count++;
-  } else {
-    slot = ob->history_head;
-    ob->history_head = femu_fn_ring_slot_index(ob->history_head, 1U, FEMU_FN_MAX_HISTORY_RECORDS);
-  }
+  uint32_t slot = femu_fn_history_push(&ob->history_head, &ob->history_count, FEMU_FN_MAX_HISTORY_RECORDS);
   fn_record_clone_meta(&ob->history[slot], rec);
   ob->history[slot].task_extended_id = rec->task_extended_id;
   rec->task_extended_id = NULL;
@@ -2953,45 +2398,12 @@ static void fn_outbox_push_dead_letter(femu_fn_outbox_t *ob, const femu_fn_event
     ob->dead_letters = (femu_fn_event_record_t *)calloc(FEMU_FN_MAX_DEAD_LETTERS, sizeof(*ob->dead_letters));
     if (!ob->dead_letters) return;
   }
-  uint32_t slot;
-  if (ob->dead_count < FEMU_FN_MAX_DEAD_LETTERS) {
-    slot = femu_fn_ring_slot_index(ob->dead_head, ob->dead_count, FEMU_FN_MAX_DEAD_LETTERS);
-    ob->dead_count++;
-  } else {
-    slot = ob->dead_head;
-    ob->dead_head = femu_fn_ring_slot_index(ob->dead_head, 1U, FEMU_FN_MAX_DEAD_LETTERS);
-  }
+  uint32_t slot = femu_fn_history_push(&ob->dead_head, &ob->dead_count, FEMU_FN_MAX_DEAD_LETTERS);
   fn_record_clone_meta(&ob->dead_letters[slot], rec);
 }
 
-static void fn_outbox_dec_counter(femu_fn_outbox_t *ob, femu_fn_event_state_t st) {
-  switch (st) {
-    case FEMU_FN_EV_PENDING:
-      if (ob->pending_count > 0U) ob->pending_count--;
-      break;
-    case FEMU_FN_EV_LEASED:
-      if (ob->leased_count > 0U) ob->leased_count--;
-      break;
-    case FEMU_FN_EV_RUNNING:
-      if (ob->running_count > 0U) ob->running_count--;
-      break;
-    case FEMU_FN_EV_RETRY_WAITING:
-      if (ob->retry_waiting_count > 0U) ob->retry_waiting_count--;
-      break;
-    default:
-      break;
-  }
-}
-
-static void fn_outbox_inc_counter(femu_fn_outbox_t *ob, femu_fn_event_state_t st) {
-  switch (st) {
-    case FEMU_FN_EV_PENDING: ob->pending_count++; break;
-    case FEMU_FN_EV_LEASED: ob->leased_count++; break;
-    case FEMU_FN_EV_RUNNING: ob->running_count++; break;
-    case FEMU_FN_EV_RETRY_WAITING: ob->retry_waiting_count++; break;
-    default: break;
-  }
-}
+_Static_assert(FEMU_FN_EV_PENDING == 0 && FEMU_FN_EV_LEASED == 1 && FEMU_FN_EV_RUNNING == 2 && FEMU_FN_EV_RETRY_WAITING == 3,
+               "The outbox counter rules use the four live event state codes");
 
 void femu_fn_outbox_init(femu_fn_outbox_t *ob) {
   if (!ob) return;
@@ -3000,6 +2412,18 @@ void femu_fn_outbox_init(femu_fn_outbox_t *ob) {
   ob->next_seq_id = 1ULL;
   ob->background_triggers_enabled = true;
   ob->next_log_seq = 1ULL;
+}
+
+/* Frees every retained log message. */
+static void fn_outbox_clear_logs(femu_fn_outbox_t *ob) {
+  for (uint32_t i = 0U; ob->logs != NULL && i < FEMU_FN_MAX_LOG_RECORDS; i++) {
+    free(ob->logs[i].message);
+    ob->logs[i].message = NULL;
+    ob->logs[i].message_len = 0U;
+  }
+  ob->log_head = 0U;
+  ob->log_count = 0U;
+  ob->log_bytes = 0ULL;
 }
 
 void femu_fn_outbox_destroy(femu_fn_outbox_t *ob) {
@@ -3033,18 +2457,9 @@ void femu_fn_outbox_destroy(femu_fn_outbox_t *ob) {
   ob->dead_head = 0U;
   ob->dead_count = 0U;
 
-  if (ob->logs) {
-    for (uint32_t i = 0U; i < FEMU_FN_MAX_LOG_RECORDS; i++) {
-      free(ob->logs[i].message);
-      ob->logs[i].message = NULL;
-      ob->logs[i].message_len = 0U;
-    }
-    free(ob->logs);
-    ob->logs = NULL;
-  }
-  ob->log_head = 0U;
-  ob->log_count = 0U;
-  ob->log_bytes = 0ULL;
+  fn_outbox_clear_logs(ob);
+  free(ob->logs);
+  ob->logs = NULL;
 }
 
 bool femu_fn_outbox_can_enqueue(const femu_fn_outbox_t *ob,
@@ -3054,78 +2469,11 @@ bool femu_fn_outbox_can_enqueue(const femu_fn_outbox_t *ob,
   return femu_fn_outbox_can_admit(ob->active_count, add_records, ob->active_bytes, add_bytes);
 }
 
-static size_t fn_append_u64_dec(char *dst, size_t pos, size_t cap, uint64_t v) {
-  if (v < 10ULL) {
-    if (pos + 1U < cap) dst[pos++] = (char)('0' + (unsigned)v);
-    if (cap > 0U) dst[pos] = '\0';
-    return pos;
-  }
-  char rev[20];
-  size_t n = 0U;
-  if (v == 0ULL) {
-    rev[n++] = '0';
-  } else {
-    while (v > 0ULL && n < 20U) {
-      rev[n++] = (char)('0' + (v % 10ULL));
-      v /= 10ULL;
-    }
-  }
-  while (n > 0U && pos + 1U < cap) {
-    dst[pos++] = rev[--n];
-  }
-  if (cap > 0U) dst[pos] = '\0';
-  return pos;
-}
-
-static size_t fn_append_lit(char *dst, size_t pos, size_t cap, const char *s) {
-  if (!s) return pos;
-  while (*s != '\0' && pos + 1U < cap) {
-    dst[pos++] = *s++;
-  }
-  if (cap > 0U) dst[pos] = '\0';
-  return pos;
-}
-
-static void fn_outbox_check_loop_rate(femu_fn_outbox_t *ob, const char *fn_name, uint64_t now_ms) {
-  while (ob->recent_count > 0U) {
-    uint64_t oldest = ob->recent_enqueue_ms[ob->recent_head];
-    if (now_ms >= oldest && (now_ms - oldest) > FEMU_FN_LOOP_WARN_WINDOW_MS) {
-      ob->recent_head = femu_fn_ring_slot_index(ob->recent_head, 1U, FEMU_FN_LOOP_WARN_THRESHOLD);
-      ob->recent_count--;
-    } else {
-      break;
-    }
-  }
-  if (ob->recent_count + 1U >= FEMU_FN_LOOP_WARN_THRESHOLD) {
-    ob->loop_warnings_emitted++;
-    char warn_msg[256];
-    size_t pos = 0U;
-    pos = fn_append_lit(warn_msg, pos, sizeof(warn_msg),
-                        "Potential recursive trigger loop detected: >= ");
-    pos = fn_append_u64_dec(warn_msg, pos, sizeof(warn_msg), (uint64_t)FEMU_FN_LOOP_WARN_THRESHOLD);
-    pos = fn_append_lit(warn_msg, pos, sizeof(warn_msg),
-                        " background events enqueued within 5s (latest: ");
-    pos = fn_append_lit(warn_msg, pos, sizeof(warn_msg), fn_name ? fn_name : "");
-    pos = fn_append_lit(warn_msg, pos, sizeof(warn_msg), ")");
-    femu_fn_outbox_append_log(ob, now_ms, "WARNING", fn_name ? fn_name : "", "", warn_msg, pos);
-    /* Reset window so warning does not spam every single subsequent write in the same burst. */
-    ob->recent_head = 0U;
-    ob->recent_count = 0U;
-    return;
-  }
-  uint32_t slot =
-      femu_fn_ring_slot_index(ob->recent_head, ob->recent_count, FEMU_FN_LOOP_WARN_THRESHOLD);
-  ob->recent_enqueue_ms[slot] = now_ms;
-  ob->recent_count++;
-}
-
 static bool fn_outbox_ensure_active_cap(femu_fn_outbox_t *ob, uint32_t needed) {
   if (needed > FEMU_FN_MAX_ACTIVE_RECORDS) return false;
   if (needed <= ob->active_cap) return true;
-  uint32_t new_cap = ob->active_cap == 0U ? FEMU_FN_ACTIVE_INIT_CAP : ob->active_cap;
-  while (new_cap < needed && new_cap < FEMU_FN_MAX_ACTIVE_RECORDS) {
-    new_cap = (new_cap > FEMU_FN_MAX_ACTIVE_RECORDS / 2U) ? FEMU_FN_MAX_ACTIVE_RECORDS : (new_cap * 2U);
-  }
+  uint32_t new_cap =
+      (uint32_t)femu_fn_grown_cap(ob->active_cap, needed, FEMU_FN_ACTIVE_INIT_CAP, FEMU_FN_MAX_ACTIVE_RECORDS);
   femu_fn_event_record_t *grown =
       (femu_fn_event_record_t *)malloc((size_t)new_cap * sizeof(femu_fn_event_record_t));
   if (!grown) return false;
@@ -3179,12 +2527,11 @@ static bool fn_outbox_init_staged_record(femu_fn_event_record_t *rec,
   if (def->kind == FEMU_FN_TRIG_SCHEDULE && def->retry_enabled) {
     const femu_fn_schedule_retry_t *config = &def->schedule_retry;
     bool first = def->generation == 1U;
-    bool defaults = config->min_backoff_seconds == 0U && config->max_backoff_seconds == 0U;
-    uint64_t minimum = defaults ? 5U : config->min_backoff_seconds;
-    uint64_t maximum = defaults ? 3600U : config->max_backoff_seconds;
+    uint64_t maximum = 0U;
+    uint64_t minimum = femu_fn_schedule_delays(config->min_backoff_seconds, config->max_backoff_seconds, &maximum);
     rec->retry.max_attempts = femu_fn_schedule_attempts(first, config->retry_count);
     rec->retry.min_backoff_ms = femu_fn_schedule_millis(minimum);
-    rec->retry.max_backoff_ms = femu_fn_schedule_millis(maximum < minimum ? minimum : maximum);
+    rec->retry.max_backoff_ms = femu_fn_schedule_millis(maximum);
     rec->retry.max_doublings = config->max_doublings == 0U ? 5U : config->max_doublings;
     rec->schedule_retry_window_ms = first ? 0U : femu_fn_schedule_millis(config->max_retry_seconds);
     rec->schedule_retry_origin_ms = now_ms;
@@ -3234,7 +2581,8 @@ bool femu_fn_outbox_stage_add(femu_fn_outbox_t *ob,
   if (!femu_fn_trigger_enabled(ob->background_triggers_enabled, def->kind == FEMU_FN_TRIG_TASKS,
                                def->kind == FEMU_FN_TRIG_SCHEDULE)) return true;
 
-  uint64_t payload_bytes = (uint64_t)event_json_len + ((params_json && params_json_len > 0U) ? (uint64_t)params_json_len : 0ULL);
+  uint64_t payload_bytes = 0U;
+  if (!femu_fn_stage_payload(event_json_len, params_json != NULL, params_json_len, FEMU_FN_MAX_ACTIVE_BYTES, &payload_bytes)) return false;
   if (!femu_fn_outbox_can_admit(ob->active_count, tx->count, ob->active_bytes, tx->bytes)) {
     return false;
   }
@@ -3246,8 +2594,7 @@ bool femu_fn_outbox_stage_add(femu_fn_outbox_t *ob,
     return false;
   }
   if (tx->count == tx->cap) {
-    uint32_t ncap = tx->cap == 0U ? FEMU_FN_TX_INIT_CAP : (tx->cap * 2U);
-    if (ncap > FEMU_FN_MAX_ACTIVE_RECORDS) ncap = FEMU_FN_MAX_ACTIVE_RECORDS;
+    uint32_t ncap = (uint32_t)femu_fn_next_cap(tx->cap, FEMU_FN_TX_INIT_CAP, FEMU_FN_MAX_ACTIVE_RECORDS);
     femu_fn_event_record_t *ni =
         (femu_fn_event_record_t *)malloc((size_t)ncap * sizeof(femu_fn_event_record_t));
     if (!ni) return false;
@@ -3276,17 +2623,6 @@ bool femu_fn_outbox_stage_add(femu_fn_outbox_t *ob,
   return true;
 }
 
-static void fn_format_invocation_id(char *out, size_t out_cap, uint64_t epoch, uint64_t seq_id) {
-  if (out_cap < 8U) {
-    if (out_cap > 0U) out[0] = '\0';
-    return;
-  }
-  memcpy(out, "inv-", 4U);
-  size_t pos = fn_append_u64_dec(out, 4U, out_cap, epoch);
-  if (pos + 1U < out_cap) out[pos++] = '-';
-  (void)fn_append_u64_dec(out, pos, out_cap, seq_id);
-}
-
 void femu_fn_outbox_stage_commit(femu_fn_outbox_t *ob, femu_fn_outbox_tx_t *tx) {
   if (!ob || !tx) return;
   for (uint32_t i = 0U; i < tx->count; i++) {
@@ -3301,7 +2637,20 @@ void femu_fn_outbox_stage_commit(femu_fn_outbox_t *ob, femu_fn_outbox_tx_t *tx) 
     uint64_t payload_bytes = (uint64_t)rec->event_json_len + (uint64_t)rec->params_json_len + rec->retained_metadata_bytes;
     ob->active_bytes += payload_bytes;
     ob->pending_count++;
-    fn_outbox_check_loop_rate(ob, rec->function_name, rec->created_ms);
+    if (fn_outbox_check_loop_rate(ob->recent_enqueue_ms, FEMU_FN_LOOP_WARN_THRESHOLD, &ob->recent_head,
+                                   &ob->recent_count, rec->created_ms, FEMU_FN_LOOP_WARN_WINDOW_MS)) {
+      ob->loop_warnings_emitted++;
+      char warn_msg[256];
+      size_t pos = 0U;
+      static const char prefix[] = "Potential recursive trigger loop detected: >= ";
+      static const char suffix[] = " background events enqueued within 5s (latest: ";
+      pos = fn_append_lit(warn_msg, pos, sizeof(warn_msg), prefix, sizeof(prefix) - 1U);
+      pos = fn_append_u64_dec(warn_msg, pos, sizeof(warn_msg), (uint64_t)FEMU_FN_LOOP_WARN_THRESHOLD);
+      pos = fn_append_lit(warn_msg, pos, sizeof(warn_msg), suffix, sizeof(suffix) - 1U);
+      pos = fn_append_lit(warn_msg, pos, sizeof(warn_msg), rec->function_name, strlen(rec->function_name));
+      pos = fn_append_lit(warn_msg, pos, sizeof(warn_msg), ")", 1U);
+      femu_fn_outbox_append_log(ob, rec->created_ms, "WARNING", rec->function_name, "", warn_msg, pos);
+    }
   }
   free(tx->items);
   memset(tx, 0, sizeof(*tx));
@@ -3353,27 +2702,20 @@ const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox
   return femu_fn_outbox_lease_and_start_next_at(ob, now_ms, instant, now_ms);
 }
 
-static uint64_t fn_outbox_saturating_time(uint64_t base, uint64_t offset) {
-  return UINT64_MAX - base >= offset ? base + offset : UINT64_MAX;
-}
-
 static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
   femu_fn_event_record_t *rec = &ob->active[idx];
   uint64_t bytes = (uint64_t)rec->event_json_len + (uint64_t)rec->params_json_len + rec->retained_metadata_bytes;
   bytes += rec->task_emulator_key.len;
   if (rec->task_extended_id != NULL) bytes += (uint64_t)strlen(rec->task_extended_id) + 1U;
-  if (ob->active_bytes >= bytes) ob->active_bytes -= bytes;
-  else ob->active_bytes = 0ULL;
+  ob->active_bytes = femu_fn_sub_floor(ob->active_bytes, bytes);
 
   if (rec->task_dispatch && rec->epoch == ob->epoch && ob->task_name_retired != NULL) {
     ob->task_name_retired(ob->task_name_context, rec);
   }
-  if (rec->state == FEMU_FN_EV_SUCCEEDED && !rec->task_dispatch) {
-    ob->succeeded_events_total += ob->succeeded_events_total != UINT64_MAX;
-  } else if (rec->state == FEMU_FN_EV_DEAD_LETTERED) {
-    uint64_t *total = rec->task_dispatch ? &ob->failed_tasks_total : &ob->dead_lettered_events_total;
-    *total += *total != UINT64_MAX;
-  }
+  uint32_t total = femu_fn_retired_total((uint32_t)rec->state, rec->task_dispatch);
+  if (total == 1U) ob->succeeded_events_total = femu_fn_total_up(ob->succeeded_events_total);
+  if (total == 2U) ob->failed_tasks_total = femu_fn_total_up(ob->failed_tasks_total);
+  if (total == 3U) ob->dead_lettered_events_total = femu_fn_total_up(ob->dead_lettered_events_total);
   fn_outbox_push_history(ob, rec);
   if (rec->state == FEMU_FN_EV_DEAD_LETTERED) {
     fn_outbox_push_dead_letter(ob, rec);
@@ -3390,8 +2732,8 @@ static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
 
 static bool fn_outbox_retire_expired_task(femu_fn_outbox_t *outbox, uint32_t index, uint64_t now_ms, uint64_t task_now_ms) {
   femu_fn_event_record_t *rec = &outbox->active[index];
-  if (!rec->task_dispatch || rec->attempt == 0U || rec->attempt < rec->task_attempt_limit ||
-      task_now_ms <= rec->task_retry_expiry_ms) {
+  if (!femu_fn_task_expired(rec->task_dispatch, rec->attempt, rec->task_attempt_limit, task_now_ms,
+                            rec->task_retry_expiry_ms)) {
     return false;
   }
   uint8_t state = (uint8_t)rec->state;
@@ -3400,11 +2742,11 @@ static bool fn_outbox_retire_expired_task(femu_fn_outbox_t *outbox, uint32_t ind
                                         rec->next_due_ms, rec->epoch, outbox->epoch, &state, &attempt)) {
     return false;
   }
-  fn_outbox_dec_counter(outbox, rec->state);
+  fn_outbox_dec_counter((uint32_t)rec->state, &outbox->pending_count, &outbox->leased_count, &outbox->running_count, &outbox->retry_waiting_count);
   rec->state = (femu_fn_event_state_t)state;
   rec->finished_ms = now_ms;
   rec->task_finished_ms = task_now_ms;
-  outbox->failed_tasks_total += outbox->failed_tasks_total != UINT64_MAX;
+  outbox->failed_tasks_total = femu_fn_total_up(outbox->failed_tasks_total);
   fn_outbox_retire_active_at(outbox, index);
   return true;
 }
@@ -3419,13 +2761,12 @@ const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_out
 static unsigned __int128 fn_task_rate_period(double rate) {
   uint64_t bits;
   memcpy(&bits, &rate, sizeof(bits));
-  unsigned exponent = (unsigned)((bits >> 52) & 0x7ffU);
-  uint64_t significand = (bits & UINT64_C(0xfffffffffffff)) | (exponent == 0U ? 0U : UINT64_C(1) << 52);
+  uint64_t significand = femu_fn_rate_significand(bits);
   unsigned __int128 maximum = (unsigned __int128)UINT64_MAX * 1000000000U + 999999999U;
   if (significand == 0U) return 0U;
   unsigned __int128 quotient = 1000000000U / significand;
   uint64_t remainder = 1000000000U % significand;
-  for (unsigned bit = exponent == 0U ? 1U : exponent; bit < 1075U; bit++) {
+  for (uint32_t bit = femu_fn_rate_shift(bits); bit < 1075U; bit++) {
     remainder *= 2U;
     quotient = quotient * 2U + remainder / significand;
     if (quotient > maximum) return 0U;
@@ -3519,14 +2860,14 @@ femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
       i++;
       continue;
     }
-    fn_outbox_dec_counter(ob, rec->state);
+    fn_outbox_dec_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
     rec->state = (femu_fn_event_state_t)st;
     rec->attempt = att;
     rec->started_ms = now_ms;
     if (rec->task_dispatch && att == 1U) {
-      rec->task_retry_expiry_ms = fn_outbox_saturating_time(task_now_ms, rec->task_retry_budget_ms);
+      rec->task_retry_expiry_ms = femu_fn_saturating_time(task_now_ms, rec->task_retry_budget_ms);
     }
-    fn_outbox_inc_counter(ob, rec->state);
+    fn_outbox_inc_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
     return rec;
   }
   return NULL;
@@ -3556,12 +2897,12 @@ bool femu_fn_outbox_cancel_pending_task(femu_fn_outbox_t *ob, uint64_t seq_id, u
   if (!ob) return false;
   for (uint32_t i = 0U; i < ob->active_count; i++) {
     femu_fn_event_record_t *rec = &ob->active[i];
-    if (rec->seq_id != seq_id || !rec->task_dispatch || rec->state != FEMU_FN_EV_PENDING || rec->attempt != 0U) continue;
+    if (!femu_fn_task_cancellable(rec->seq_id, seq_id, rec->task_dispatch, (uint32_t)rec->state, rec->attempt)) continue;
     uint8_t state = (uint8_t)rec->state;
     uint32_t attempt = rec->attempt;
     if (!FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_CANCEL, rec->retry.max_attempts, now_ms,
                                           rec->next_due_ms, rec->epoch, ob->epoch, &state, &attempt)) return false;
-    fn_outbox_dec_counter(ob, rec->state);
+    fn_outbox_dec_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
     rec->state = (femu_fn_event_state_t)state;
     rec->finished_ms = now_ms;
     rec->task_finished_ms = task_now_ms;
@@ -3572,16 +2913,8 @@ bool femu_fn_outbox_cancel_pending_task(femu_fn_outbox_t *ob, uint64_t seq_id, u
   return false;
 }
 
-static uint64_t fn_task_backoff_ms(const femu_fn_retry_policy_t *policy, uint32_t failed_attempt) {
-  uint32_t doubles = failed_attempt < policy->max_doublings ? failed_attempt : policy->max_doublings;
-  uint64_t minimum = policy->min_backoff_ms;
-  uint64_t maximum = policy->max_backoff_ms;
-  if (minimum == 0U) return 0U;
-  if (doubles >= 64U || minimum > (maximum >> doubles)) return maximum;
-  uint64_t step = minimum << doubles;
-  uint64_t factor = (uint64_t)(failed_attempt - doubles) + 1U;
-  return step <= maximum / factor ? step * factor : maximum;
-}
+#define fn_task_backoff_ms(policy, failed_attempt) \
+  femu_fn_task_backoff((policy)->min_backoff_ms, (policy)->max_backoff_ms, (policy)->max_doublings, (failed_attempt))
 
 bool femu_fn_outbox_complete(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, const char *err_msg, uint64_t now_ms) {
   return femu_fn_outbox_complete_at(ob, seq_id, ok, err_msg, now_ms, now_ms, 0U);
@@ -3598,33 +2931,29 @@ bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, 
     uint32_t att = rec->attempt;
     bool retry = rec->attempt < rec->retry.max_attempts;
     if (!ok && !retry && rec->schedule_retry_window_ms != 0U) {
-      uint64_t origin = rec->schedule_retry_origin_ms;
-      uint64_t elapsed = now_ms < origin ? 0U : now_ms - origin;
+      uint64_t elapsed = femu_fn_sub_floor(now_ms, rec->schedule_retry_origin_ms);
       uint64_t delay = femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
       if (femu_fn_schedule_extend(rec->attempt, elapsed, delay, rec->schedule_retry_window_ms)) {
         rec->retry.max_attempts = rec->attempt + 1U;
         retry = true;
       }
     }
-    bool extended_task_retry = rec->task_dispatch && rec->attempt >= rec->task_attempt_limit;
-    if (extended_task_retry) {
-      retry = retry && rec->task_retry_budget_ms > 0U && task_now_ms <= rec->task_retry_expiry_ms;
-    }
-    uint8_t act = ok ? (uint8_t)FEMU_FN_ACT_COMPLETE_OK
-                     : (retry ? (uint8_t)FEMU_FN_ACT_SCHEDULE_RETRY : (uint8_t)FEMU_FN_ACT_DEAD_LETTER);
+    bool extended_task_retry = femu_fn_task_extended(rec->task_dispatch, rec->attempt, rec->task_attempt_limit);
+    retry = femu_fn_may_retry(retry, extended_task_retry, rec->task_retry_budget_ms, task_now_ms, rec->task_retry_expiry_ms);
+    uint8_t act = femu_fn_completion_action(ok, retry);
     if (!FemuFunctionsSpec_fn_event_step(
             act, rec->retry.max_attempts, now_ms, rec->next_due_ms, rec->epoch, ob->epoch, &st, &att)) {
       return false;
     }
 
-    fn_outbox_dec_counter(ob, rec->state);
+    fn_outbox_dec_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
     rec->state = (femu_fn_event_state_t)st;
     rec->attempt = att;
     rec->finished_ms = now_ms;
     if (rec->task_dispatch) rec->task_finished_ms = task_now_ms;
     if (!ok && rec->task_dispatch && task_status != 0U) {
       rec->task_previous_response = task_status;
-      if (task_status < 500U || task_status >= 600U) rec->task_execution_count++;
+      if (femu_fn_counts_execution(task_status)) rec->task_execution_count++;
     }
     if (!ok && err_msg) {
       fn_copy_cstr(rec->last_error, sizeof(rec->last_error), err_msg, strlen(err_msg));
@@ -3636,10 +2965,9 @@ bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, 
       uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt - (rec->task_strict ? 1U : 0U))
                                             : femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
       if (rec->task_dispatch) backoff = femu_fn_task_retry_gap(rec->task_production_gaps, rec->attempt, backoff);
-      uint64_t current = rec->task_dispatch ? task_now_ms : now_ms;
-      uint64_t due = fn_outbox_saturating_time(current, backoff);
-      rec->next_due_ms = extended_task_retry && rec->task_retry_expiry_ms < due ? rec->task_retry_expiry_ms : due;
-      fn_outbox_inc_counter(ob, rec->state);
+      uint64_t due = femu_fn_saturating_time(femu_fn_event_clock(rec->task_dispatch, task_now_ms, now_ms), backoff);
+      rec->next_due_ms = femu_fn_retry_due(extended_task_retry, rec->task_retry_expiry_ms, due);
+      fn_outbox_inc_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
     }
     return true;
   }
@@ -3655,7 +2983,7 @@ void femu_fn_outbox_on_worker_crash_at(femu_fn_outbox_t *ob, const char *reason,
   uint32_t i = 0U;
   while (i < ob->active_count) {
     femu_fn_event_record_t *rec = &ob->active[i];
-    if (rec->state == FEMU_FN_EV_RUNNING || rec->state == FEMU_FN_EV_LEASED) {
+    if (femu_fn_event_on_worker((uint32_t)rec->state)) {
       uint64_t seq = rec->seq_id;
       (void)femu_fn_outbox_complete_at(ob, seq, false, reason ? reason : "worker crashed", now_ms, task_now_ms, 0U);
       /* If `rec` retired to terminal history/dead-letter, `active[i]` is now the next record. */
@@ -3686,15 +3014,15 @@ uint32_t femu_fn_outbox_promote_due_retries_at(femu_fn_outbox_t *ob, uint64_t no
     if (fn_outbox_retire_expired_task(ob, i, now_ms, task_now_ms)) continue;
     if (FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_PROMOTE_DUE,
                                         rec->retry.max_attempts,
-                                        rec->task_dispatch ? task_now_ms : now_ms,
+                                        femu_fn_event_clock(rec->task_dispatch, task_now_ms, now_ms),
                                         rec->next_due_ms,
                                         rec->epoch,
                                         ob->epoch,
                                         &st,
                                         &att)) {
-      fn_outbox_dec_counter(ob, rec->state);
+      fn_outbox_dec_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
       rec->state = (femu_fn_event_state_t)st;
-      fn_outbox_inc_counter(ob, rec->state);
+      fn_outbox_inc_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
       promoted++;
     }
     i++;
@@ -3719,7 +3047,7 @@ void femu_fn_outbox_bump_epoch_and_clear(femu_fn_outbox_t *ob,
                                           ob->epoch,
                                           &st,
                                           &att);
-    fn_outbox_dec_counter(ob, rec->state);
+    fn_outbox_dec_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
     rec->state = (femu_fn_event_state_t)st;
     rec->finished_ms = now_ms;
     fn_outbox_retire_active_at(ob, 0U);
@@ -3738,16 +3066,7 @@ void femu_fn_outbox_bump_epoch_and_clear(femu_fn_outbox_t *ob,
     ob->history_count = 0U;
     ob->dead_head = 0U;
     ob->dead_count = 0U;
-    if (ob->logs) {
-      for (uint32_t i = 0U; i < FEMU_FN_MAX_LOG_RECORDS; i++) {
-        free(ob->logs[i].message);
-        ob->logs[i].message = NULL;
-        ob->logs[i].message_len = 0U;
-      }
-    }
-    ob->log_head = 0U;
-    ob->log_count = 0U;
-    ob->log_bytes = 0ULL;
+    fn_outbox_clear_logs(ob);
   }
 }
 
@@ -3778,15 +3097,10 @@ void femu_fn_outbox_append_log(femu_fn_outbox_t *ob,
   if (message_len > FEMU_FN_MAX_LOG_MSG_BYTES) message_len = FEMU_FN_MAX_LOG_MSG_BYTES;
 
   /* Evict oldest log entries while byte budget (`8 MiB`) or slot budget (`1000`) requires space. */
-  while (ob->log_count > 0U &&
-         (ob->log_count >= FEMU_FN_MAX_LOG_RECORDS ||
-          ob->log_bytes + (uint64_t)message_len > FEMU_FN_MAX_LOG_BYTES)) {
+  while (femu_fn_log_full(ob->log_count, ob->log_bytes, (uint64_t)message_len, FEMU_FN_MAX_LOG_RECORDS,
+                          FEMU_FN_MAX_LOG_BYTES)) {
     femu_fn_log_entry_t *old = &ob->logs[ob->log_head];
-    if (ob->log_bytes >= (uint64_t)old->message_len) {
-      ob->log_bytes -= (uint64_t)old->message_len;
-    } else {
-      ob->log_bytes = 0ULL;
-    }
+    ob->log_bytes = femu_fn_sub_floor(ob->log_bytes, (uint64_t)old->message_len);
     free(old->message);
     old->message = NULL;
     old->message_len = 0U;
@@ -3829,22 +3143,9 @@ void femu_fn_outbox_append_log(femu_fn_outbox_t *ob,
  * 7. Deterministic Event IDs & `HttpsError` Status Mapping (`events.rs`)
  * ========================================================================= */
 
-static uint64_t fn_seeded_stream_init(const char *seed, size_t len) {
-  uint64_t state = 0xcbf29ce484222325ULL;
-  for (size_t i = 0U; i < len; i++) {
-    state = (state ^ (uint64_t)(uint8_t)seed[i]) * 0x0100000001b3ULL;
-  }
-  state ^= ((uint64_t)len) * 0x9e3779b97f4a7c15ULL;
-  return state;
-}
-
-static uint64_t fn_seeded_stream_next(uint64_t *state) {
-  *state += 0x9e3779b97f4a7c15ULL;
-  uint64_t z = *state;
-  z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31U);
-}
+/* The stream of an event id seed; its `k`th value (from 1) mixes `k` steps of the state. */
+#define fn_stream_seed(text, len) femu_fn_stream_seed((const uint8_t *)(text), (len))
+#define fn_stream_value(state, k) femu_fn_stream_mix((state) + (k) * 0x9e3779b97f4a7c15ULL)
 
 void femu_fn_remote_event_id(const char *project, uint64_t version, char out[32]) {
   if (version > UINT32_MAX) {
@@ -3853,18 +3154,18 @@ void femu_fn_remote_event_id(const char *project, uint64_t version, char out[32]
   }
   char seed[96];
   snprintf(seed, sizeof(seed), "remote-config/%s/firebase", project);
-  uint64_t state = fn_seeded_stream_init(seed, strlen(seed));
-  uint32_t key = (uint32_t)fn_seeded_stream_next(&state);
+  uint64_t state = fn_stream_seed(seed, strlen(seed));
+  uint32_t key = (uint32_t)fn_stream_value(state, 1U);
   uint32_t n = (uint32_t)version;
   uint32_t id = ((n ^ (n >> 16)) * 0x9e3779b1U) ^ key;
   snprintf(out, 32, "%d", (int32_t)(id ? id : key));
 }
 
 void femu_fn_database_id_bytes(const char *seed, uint8_t bytes[20]) {
-  uint64_t state = fn_seeded_stream_init(seed, strlen(seed));
+  uint64_t state = fn_stream_seed(seed, strlen(seed));
   uint64_t word = 0;
   for (size_t i = 0; i < 20; i++) {
-    if (i % 8 == 0) word = fn_seeded_stream_next(&state);
+    if (i % 8 == 0) word = fn_stream_value(state, (uint64_t)(i / 8U) + 1U);
     bytes[i] = (uint8_t)(word >> (56 - (i % 8) * 8));
   }
 }
@@ -3872,9 +3173,9 @@ void femu_fn_database_id_bytes(const char *seed, uint8_t bytes[20]) {
 void femu_fn_event_id_uuid(const char *seed, char out_uuid[37]) {
   if (!out_uuid) return;
   const char *s = seed ? seed : "";
-  uint64_t st = fn_seeded_stream_init(s, strlen(s));
-  uint64_t hi = fn_seeded_stream_next(&st);
-  uint64_t lo = fn_seeded_stream_next(&st);
+  uint64_t st = fn_stream_seed(s, strlen(s));
+  uint64_t hi = fn_stream_value(st, 1U);
+  uint64_t lo = fn_stream_value(st, 2U);
   uint8_t b[16];
   for (int i = 0; i < 8; i++) {
     b[i] = (uint8_t)(hi >> (56 - i * 8));
@@ -3899,34 +3200,21 @@ void femu_fn_storage_event_id(const char *seed, char out_id[32]) {
   const uint64_t id_step = 61803398874989483ULL;
   const char *s = seed ? seed : "";
   size_t len = strlen(s);
-  const char *dash = strrchr(s, '-');
-  bool has_counted = false;
+  const uint8_t *bytes = (const uint8_t *)s;
+  size_t dash = femu_fn_last_byte(bytes, len, '-');
+  bool has_counted = dash + 1U < len && femu_fn_digit_end(bytes, dash + 1U, len) == len;
   uint64_t n = 0ULL;
-  size_t sess_len = 0U;
-  if (dash && dash[1] != '\0') {
-    bool digits_ok = true;
-    for (const char *p = dash + 1; *p != '\0'; p++) {
-      if (*p < '0' || *p > '9') {
-        digits_ok = false;
-        break;
-      }
-      n = n * 10ULL + (uint64_t)(*p - '0');
-    }
-    if (digits_ok) {
-      has_counted = true;
-      sess_len = (size_t)(dash - s);
-    }
-  }
+  for (size_t i = dash + 1U; has_counted && i < len; i++) n = n * 10ULL + (uint64_t)(bytes[i] - '0');
 
   uint64_t pos_u64 = 0ULL;
   if (has_counted) {
-    uint64_t st = fn_seeded_stream_init(s, sess_len);
-    uint64_t off = fn_seeded_stream_next(&st);
+    uint64_t st = fn_stream_seed(s, dash);
+    uint64_t off = fn_stream_value(st, 1U);
     __uint128_t pos = ((__uint128_t)off + (__uint128_t)n * (__uint128_t)id_step) % (__uint128_t)id_span;
     pos_u64 = (uint64_t)pos;
   } else {
-    uint64_t st = fn_seeded_stream_init(s, len);
-    pos_u64 = fn_seeded_stream_next(&st) % id_span;
+    uint64_t st = fn_stream_seed(s, len);
+    pos_u64 = fn_stream_value(st, 1U) % id_span;
   }
   (void)snprintf(out_id, 32U, "%" PRIu64, id_first + pos_u64);
 }
@@ -3950,21 +3238,15 @@ void femu_fn_pubsub_subscription_id(const char *project_id,
   };
   uint64_t h = 0xcbf29ce484222325ULL;
   for (int i = 0; i < 3; i++) {
-    for (const char *p = parts[i]; *p != '\0'; p++) {
-      h ^= (uint64_t)(uint8_t)(*p);
-      h *= 0x0100000001b3ULL;
-    }
-    h ^= 0ULL;
-    h *= 0x0100000001b3ULL;
+    /* Each part with its terminator. */
+    h = femu_fn_fnv((const uint8_t *)parts[i], strlen(parts[i]) + 1U, h);
   }
   uint64_t fn_num = h % 1000000ULL;
   uint64_t sub_num = (h / 1000000ULL) % 1000ULL;
   char lower_fn[128];
-  size_t flen = strlen(parts[2]);
-  if (flen >= sizeof(lower_fn)) flen = sizeof(lower_fn) - 1U;
+  size_t flen = femu_fn_text_room(0U, strlen(parts[2]), sizeof(lower_fn));
   for (size_t i = 0U; i < flen; i++) {
-    unsigned char c = (unsigned char)parts[2][i];
-    lower_fn[i] = (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    lower_fn[i] = (char)femu_fn_ascii_lower((uint8_t)parts[2][i]);
   }
   lower_fn[flen] = '\0';
   (void)snprintf(out_buf,
@@ -4000,32 +3282,148 @@ uint16_t femu_fn_https_error_status_from_name(const char *code_name, const char 
       {"unavailable", "UNAVAILABLE", 15U},
       {"data-loss", "DATA_LOSS", 16U},
   };
-  if (code_name) {
-    for (size_t i = 0U; i < 17U; i++) {
-      if (strcmp(code_name, k_codes[i].slug) == 0 || strcmp(code_name, k_codes[i].canonical) == 0) {
-        if (out_grpc_status) *out_grpc_status = k_codes[i].canonical;
-        return FemuFunctionsSpec_fn_https_error_http_status(k_codes[i].id);
-      }
-    }
+  size_t found = 14U; /* internal */
+  size_t len = code_name ? strlen(code_name) : 0U;
+  for (size_t i = 0U; code_name && i < 17U; i++) {
+    const char *slug = k_codes[i].slug, *canonical = k_codes[i].canonical;
+    if (femu_fn_same_text((const uint8_t *)code_name, len, (const uint8_t *)slug, strlen(slug)) ||
+        femu_fn_same_text((const uint8_t *)code_name, len, (const uint8_t *)canonical, strlen(canonical))) found = i;
   }
-  if (out_grpc_status) *out_grpc_status = "INTERNAL";
-  return FemuFunctionsSpec_fn_https_error_http_status(14U);
+  if (out_grpc_status) *out_grpc_status = k_codes[found].canonical;
+  return FemuFunctionsSpec_fn_https_error_http_status(k_codes[found].id);
 }
 
 #endif /* !C2PULSE */
 
+/* Each result is the address of the indicated NUL-terminated ASCII literal. */
+const char *femu_fn_event_state_name(femu_fn_event_state_t st)
+  _ensures(return != NULL)
+  _ensures(st == FEMU_FN_EV_PENDING ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (112y :: 101y :: 110y :: 100y :: 105y :: 110y :: 103y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_LEASED ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (108y :: 101y :: 97y :: 115y :: 101y :: 100y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_RUNNING ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (114y :: 117y :: 110y :: 110y :: 105y :: 110y :: 103y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_RETRY_WAITING ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (114y :: 101y :: 116y :: 114y :: 121y :: 95y :: 119y :: 97y :: 105y :: 116y :: 105y :: 110y :: 103y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_SUCCEEDED ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (115y :: 117y :: 99y :: 99y :: 101y :: 101y :: 100y :: 101y :: 100y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_DEAD_LETTERED ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (100y :: 101y :: 97y :: 100y :: 95y :: 108y :: 101y :: 116y :: 116y :: 101y :: 114y :: 101y :: 100y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_CANCELLED ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (99y :: 97y :: 110y :: 99y :: 101y :: 108y :: 108y :: 101y :: 100y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_DISCARDED_STALE_EPOCH ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (100y :: 105y :: 115y :: 99y :: 97y :: 114y :: 100y :: 101y :: 100y :: 95y :: 115y :: 116y :: 97y :: 108y :: 101y :: 95y :: 101y :: 112y :: 111y :: 99y :: 104y :: 0y :: []))))
+  _ensures(st > FEMU_FN_EV_DISCARDED_STALE_EPOCH ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (117y :: 110y :: 107y :: 110y :: 111y :: 119y :: 110y :: 0y :: []))))
+{
+  switch (st)
+  _ensures(return != NULL)
+  _ensures(st == FEMU_FN_EV_PENDING ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (112y :: 101y :: 110y :: 100y :: 105y :: 110y :: 103y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_LEASED ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (108y :: 101y :: 97y :: 115y :: 101y :: 100y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_RUNNING ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (114y :: 117y :: 110y :: 110y :: 105y :: 110y :: 103y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_RETRY_WAITING ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (114y :: 101y :: 116y :: 114y :: 121y :: 95y :: 119y :: 97y :: 105y :: 116y :: 105y :: 110y :: 103y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_SUCCEEDED ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (115y :: 117y :: 99y :: 99y :: 101y :: 101y :: 100y :: 101y :: 100y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_DEAD_LETTERED ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (100y :: 101y :: 97y :: 100y :: 95y :: 108y :: 101y :: 116y :: 116y :: 101y :: 114y :: 101y :: 100y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_CANCELLED ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (99y :: 97y :: 110y :: 99y :: 101y :: 108y :: 108y :: 101y :: 100y :: 0y :: []))))
+  _ensures(st == FEMU_FN_EV_DISCARDED_STALE_EPOCH ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (100y :: 105y :: 115y :: 99y :: 97y :: 114y :: 100y :: 101y :: 100y :: 95y :: 115y :: 116y :: 97y :: 108y :: 101y :: 95y :: 101y :: 112y :: 111y :: 99y :: 104y :: 0y :: []))))
+  _ensures(st > FEMU_FN_EV_DISCARDED_STALE_EPOCH ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (117y :: 110y :: 107y :: 110y :: 111y :: 119y :: 110y :: 0y :: []))))
+{
+    case FEMU_FN_EV_PENDING: return "pending";
+    case FEMU_FN_EV_LEASED: return "leased";
+    case FEMU_FN_EV_RUNNING: return "running";
+    case FEMU_FN_EV_RETRY_WAITING: return "retry_waiting";
+    case FEMU_FN_EV_SUCCEEDED: return "succeeded";
+    case FEMU_FN_EV_DEAD_LETTERED: return "dead_lettered";
+    case FEMU_FN_EV_CANCELLED: return "cancelled";
+    case FEMU_FN_EV_DISCARDED_STALE_EPOCH: return "discarded_stale_epoch";
+  }
+  return "unknown";
+}
+
+/* The deadline a task watchdog sets `seconds` after `now_ms`, one second after the native request timer so its IPC
+ * response arrives first: 2^64 - 1 when that passes it. */
+uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds)
+  _ensures((_specint)now_ms + (_specint)seconds * 1000 + 1000 <= 18446744073709551615ULL ==>
+           return == (_specint)now_ms + (_specint)seconds * 1000 + 1000)
+  _ensures((_specint)now_ms + (_specint)seconds * 1000 + 1000 > 18446744073709551615ULL ==> return == 18446744073709551615ULL)
+{
+  uint64_t space = 18446744073709551615ULL - now_ms;
+  if (space < 1000U || seconds > (space - 1000U) / 1000U) return 18446744073709551615ULL;
+  return now_ms + seconds * 1000U + 1000U;
+}
+
+/* A strict Cloud Tasks task id: a splitmix64 mix of the instant and counter (FnCore.stream), as a 19-digit number from
+ * 10^18. */
+uint64_t femu_fn_task_strict_id(uint64_t instant_residue, uint64_t counter)
+  _ensures(return >= 1000000000000000000ULL && return < 9000000000000000000ULL)
+  _ensures((_specint)return == (_specint)_inline_pulse(1000000000000000000 + UInt64.v (FnCore.stream (FStar.UInt64.logxor $(instant_residue)
+    (FStar.UInt64.mul_mod $(counter) 11400714819323198485uL))) % 8000000000000000000))
+{
+  return 1000000000000000000ULL + femu_fn_stream_mix(instant_residue ^ (counter * 11400714819323198485ULL)) % 8000000000000000000ULL;
+}
+
+#define FEMU_FN_INTERIM_STATUS(b) (b[0] == 72 && b[1] == 84 && b[2] == 84 && b[3] == 80 && b[4] == 47 && b[5] == 49 && \
+  b[6] == 46 && b[8] == 32 && b[9] == 49 && b[10] >= 48 && b[10] <= 57 && b[11] >= 48 && b[11] <= 57 && \
+  !(b[10] == 48 && b[11] == 49))
+
 #define FEMU_FN_INTERIM_HEAD_MAX 65536U
 
-size_t femu_fn_http_interim_head_len(const uint8_t *buf, size_t len) {
+/* The length of a complete `HTTP/1.x 1xx` interim response head (but not `101`) at the start of `buf[0..len)`, through
+ * its first blank line within the first 64 KiB; 0 when there is none. */
+size_t femu_fn_http_interim_head_len(_array const uint8_t *buf, size_t len)
+  _requires(len <= buf._length)
+  _ensures(return != 0 ==> (len >= 16 && FEMU_FN_INTERIM_STATUS(buf) && return >= 16 && return <= len &&
+                            return <= 65536 && FEMU_FN_CRLF2(buf, return - 4)))
+  _ensures(return != 0 ==> _forall(size_t k, (12 <= k && k + 4 < return) ==> !FEMU_FN_CRLF2(buf, k)))
+  _ensures((return == 0 && len >= 16 && FEMU_FN_INTERIM_STATUS(buf)) ==>
+           _forall(size_t k, (12 <= k && k + 4 <= len && k + 4 <= 65536) ==> !FEMU_FN_CRLF2(buf, k)))
+{
   /* Shortest head: "HTTP/1.1 1xx" (12 bytes) + CRLF CRLF. */
-  if (len < 16U || memcmp(buf, "HTTP/1.", 7U) != 0 || buf[8] != ' ' || buf[9] != '1' ||
-      buf[10] < '0' || buf[10] > '9' || buf[11] < '0' || buf[11] > '9' ||
-      (buf[10] == '0' && buf[11] == '1')) {
-    return 0U;
-  }
+  if (len < 16U) return 0U;
+  /* The status class first: almost every response is not interim. */
+  if (buf[9] != 49U) return 0U;
+  if (buf[0] != 72U || buf[1] != 84U || buf[2] != 84U || buf[3] != 80U || buf[4] != 47U || buf[5] != 49U) return 0U;
+  if (buf[6] != 46U || buf[8] != 32U) return 0U;
+  if (buf[10] < 48U || buf[10] > 57U || buf[11] < 48U || buf[11] > 57U || (buf[10] == 48U && buf[11] == 49U)) return 0U;
   size_t scan_end = len < FEMU_FN_INTERIM_HEAD_MAX ? len : FEMU_FN_INTERIM_HEAD_MAX;
-  for (size_t i = 12U; i + 4U <= scan_end; i++) {
-    if (buf[i] == '\r' && buf[i + 1U] == '\n' && buf[i + 2U] == '\r' && buf[i + 3U] == '\n') return i + 4U;
+  size_t i = 12U;
+  while (scan_end - i >= 4U)
+    _invariant(12 <= i && i <= scan_end && scan_end <= len && len <= buf._length && scan_end <= 65536)
+    _invariant(scan_end == len || scan_end == 65536)
+    _invariant(_forall(size_t k, (12 <= k && k < i) ==> !FEMU_FN_CRLF2(buf, k)))
+    _decreases(scan_end - i)
+  {
+    size_t step = femu_fn_crlf2_step(buf, len, i);
+    if (step == 0U) return i + 4U;
+    i = i + step;
   }
   return 0U;
+}
+
+/* Whether the pattern names a document: an even number of segments, or any number (not 0) when the last one takes the
+ * rest of the path. */
+bool femu_fn_pattern_is_document(const femu_fn_pattern_t *pat)
+  _ensures(return == (pat->seg_count >= 1 && (pat->ends_with_multi || pat->seg_count % 2 == 0)))
+{
+  return femu_fn_is_doc_pattern_arity(pat->seg_count, pat->ends_with_multi);
+}
+
+/* The retry policy of a function without retries: one attempt. */
+femu_fn_retry_policy_t femu_fn_retry_policy_disabled(void)
+  _ensures(return.max_attempts == 1 && return.min_backoff_ms == 0 && return.max_backoff_ms == 0 && return.max_doublings == 0)
+{
+  femu_fn_retry_policy_t p = {.max_attempts = 1U, .min_backoff_ms = 0U, .max_backoff_ms = 0U, .max_doublings = 0U};
+  return p;
+}
+
+/* The default retry policy: four attempts, 10 seconds doubling up to 10 minutes. */
+femu_fn_retry_policy_t femu_fn_retry_policy_enabled_default(void)
+  _ensures(return.max_attempts == 4 && return.min_backoff_ms == 10000 && return.max_backoff_ms == 600000 &&
+           return.max_doublings == 4294967295U)
+{
+  femu_fn_retry_policy_t p = {.max_attempts = 4U, .min_backoff_ms = 10000U, .max_backoff_ms = 600000U, .max_doublings = 4294967295U};
+  return p;
+}
+
+/* The delay before the attempt after `failed_attempt` under a policy (femu_fn_event_backoff). */
+uint64_t femu_fn_retry_backoff_for_failure(const femu_fn_retry_policy_t *pol, uint32_t failed_attempt)
+  _ensures(return <= pol->max_backoff_ms)
+  _ensures((_specint)return == (_specint)_inline_pulse(
+    FnCore.retry (if UInt64.v $(pol->min_backoff_ms) <= UInt64.v $(pol->max_backoff_ms) then UInt64.v $(pol->min_backoff_ms) else UInt64.v $(pol->max_backoff_ms))
+                 (UInt64.v $(pol->max_backoff_ms)) 0 (if UInt32.v $(failed_attempt) > 1 then UInt32.v $(failed_attempt) - 1 else 0)
+                 (UInt32.v $(pol->max_doublings))))
+{
+  return femu_fn_event_backoff(pol->min_backoff_ms, pol->max_backoff_ms, pol->max_doublings, failed_attempt);
 }

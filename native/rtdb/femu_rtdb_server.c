@@ -20,6 +20,17 @@
 #include "femu_rtdb_sse_query.h"
 #include "femu_rtdb_sse_value.h"
 #include "femu_rtdb_stream_scan.h"
+#include "femu_rtdb_rest_scan.h"
+#include "femu_rtdb_server_profile.h"
+#include "femu_rtdb_server_stream.h"
+#include "femu_rtdb_server_dispatch.h"
+
+_Static_assert(FEMU_RTDB_TOKEN_VALID == 0 && FEMU_RTDB_TOKEN_INVALID == 1 && FEMU_RTDB_TOKEN_RESOURCE_FAILURE == 2,
+               "Server token outcomes must follow the service adapter");
+_Static_assert(FEMU_RTDB_RULES_ALLOW_ALL == 0 && FEMU_RTDB_RULES_DENY_ALL == 1,
+               "Server profile decisions must follow the rules mode");
+_Static_assert(FEMU_PRODUCT_INITIAL_STARTED == 0 && FEMU_PRODUCT_INITIAL_FAILED == 1 && FEMU_PRODUCT_INITIAL_LIMIT == 2,
+               "Initial stream actions must follow the product port");
 
 /* The tag the reference mixes into the daemon seed for push ids (`cfg.seed ^ 0x5254_4442`), over its default seed:
  * `daemon.seed` is not carried by this build's configuration yet. */
@@ -75,11 +86,8 @@ void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *c
 
 /* `project_of_instance`: the project of `<project>-default-rtdb`, else the daemon's. */
 static femu_slice_t project_of_instance(const femu_server_t *srv, femu_slice_t ns) {
-  static const char k_suffix[] = "-default-rtdb";
-  size_t suffix_len = sizeof(k_suffix) - 1U;
-  if (ns.len > suffix_len && memcmp(ns.ptr + ns.len - suffix_len, k_suffix, suffix_len) == 0) {
-    return femu_slice_from_bytes(ns.ptr, ns.len - suffix_len);
-  }
+  size_t project_len = femu_rtdb_namespace_project_len(ns.ptr, ns.len);
+  if (project_len != ns.len) return femu_slice_from_bytes(ns.ptr, project_len);
   return femu_slice_from_cstr(srv->project_id);
 }
 
@@ -87,13 +95,8 @@ static femu_slice_t project_of_instance(const femu_server_t *srv, femu_slice_t n
  * segments, a header that decodes to exactly `{"alg":"none","type":"JWT"}`, and an empty signature. */
 static bool is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena) {
   static const char k_header[] = "{\"alg\":\"none\",\"type\":\"JWT\"}";
-  size_t first = token.len, dots = 0U;
-  for (size_t i = 0U; i < token.len; i++) {
-    if (token.ptr[i] != (uint8_t)'.') continue;
-    if (dots == 0U) first = i;
-    dots++;
-  }
-  if (dots != 2U || token.len == 0U || token.ptr[token.len - 1U] != (uint8_t)'.') return false;
+  size_t first, second;
+  if (femu_rtdb_rest_token_dots(token.ptr, token.len, &first, &second) != 2U || second + 1U != token.len) return false;
   femu_slice_t header;
   if (femu_base64url_decode(femu_slice_from_bytes(token.ptr, first), arena, &header) != FEMU_CRYPTO_OK) return false;
   return femu_slice_eq(header, femu_slice_from_cstr(k_header));
@@ -146,13 +149,16 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   if (server->srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED ||
       !server->srv->services.profile.auth_allow_unsigned_id_tokens) {
     bool valid = verify_id_token_strict(server, token, project, now, arena);
-    if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
-    if (!valid) return FEMU_RTDB_TOKEN_INVALID;
+    uint32_t result = port_token_result(arena->allocation_failed, valid, false, true);
+    if (result != FEMU_RTDB_TOKEN_VALID) return (femu_rtdb_token_result_t)result;
     return femu_rtdb_jwt_claims_text(token, arena, claims);
   }
   femu_cel_auth_t auth;
   bool admin = false;
-  uint8_t *header = (uint8_t *)femu_arena_alloc(arena, sizeof(k_bearer) + token.len);
+  _Static_assert(sizeof(k_bearer) == 8U, "The service adapter reserves the scheme and a spare byte");
+  size_t capacity = port_token_capacity(token.len, SIZE_MAX);
+  if (!capacity) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  uint8_t *header = (uint8_t *)femu_arena_alloc(arena, capacity);
   if (header == NULL) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
   memcpy(header, k_bearer, sizeof(k_bearer) - 1U);
   if (token.len > 0U) memcpy(header + sizeof(k_bearer) - 1U, token.ptr, token.len);
@@ -160,9 +166,9 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   femu_svc_err_t verified = femu_auth_extract_bearer_for_project_status(
       &server->srv->services, femu_slice_from_bytes(header, sizeof(k_bearer) - 1U + token.len), project,
       now, arena, &auth, &admin);
-  if (verified == FEMU_SVC_ERR_OOM) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
   /* `auth=owner` is not the owner credential: only an access token is. */
-  if (verified != FEMU_SVC_OK || admin || !auth.present) return FEMU_RTDB_TOKEN_INVALID;
+  uint32_t result = port_token_result(verified == FEMU_SVC_ERR_OOM, verified == FEMU_SVC_OK, admin, auth.present);
+  if (result != FEMU_RTDB_TOKEN_VALID) return (femu_rtdb_token_result_t)result;
   return femu_rtdb_jwt_claims_text(token, arena, claims);
 }
 
@@ -175,13 +181,13 @@ static void *rtdb_create(femu_server_t *srv) {
   femu_rtdb_rest_options_init(&options);
   /* Strict answers the REST shapes production was recorded answering where the official emulator differs. */
   femu_rtdb_options_init(&options.core, strict);
-  options.rules = profile->database_default_access_locked ? FEMU_RTDB_RULES_DENY_ALL : FEMU_RTDB_RULES_ALLOW_ALL;
+  options.rules = (femu_rtdb_rules_mode_t)port_profile(strict, profile->database_default_access_locked,
+                                                       &options.inspect_needs_owner);
   options.credentials_strict = profile->token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED;
   options.id_tokens = verify_id_token;
   options.id_tokens_ctx = server;
   /* The owner credential is required under strict or with locked default access; otherwise the emulator profile
    * answers anyone, as the official emulator. */
-  options.inspect_needs_owner = strict || profile->database_default_access_locked;
   server->srv = srv;
   server->db = femu_rtdb_db_create(&options, RTDB_DEFAULT_SEED);
   if (server->db == NULL) {
@@ -233,12 +239,12 @@ static bool rtdb_prepare_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path
   rtdb_observation_t *observation = (rtdb_observation_t *)ctx;
   rtdb_subscription_t *sub = (rtdb_subscription_t *)malloc(sizeof(*sub));
   if (sub == NULL) return false;
-  if (ns.len > sizeof(sub->ns)) {
+  *sub = (rtdb_subscription_t){.conn = observation->conn, .path = *path, .format = format,
+                               .anonymous = anonymous, .ns_len = ns.len};
+  if (!port_copy_name(ns.ptr, ns.len, sub->ns, sizeof(sub->ns))) {
     free(sub);
     return false;
   }
-  *sub = (rtdb_subscription_t){.conn = observation->conn, .path = *path, .format = format,
-                               .anonymous = anonymous, .ns_len = ns.len};
   if (query != NULL) {
     sub->filter = femu_rtdb_sse_query_copy(query);
     if (sub->filter == NULL) {
@@ -246,7 +252,6 @@ static bool rtdb_prepare_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path
       return false;
     }
   }
-  memcpy(sub->ns, ns.ptr, ns.len);
   observation->prepared = sub;
   return true;
 }
@@ -289,7 +294,7 @@ static void rtdb_recheck_anonymous(void *ctx, femu_slice_t ns) {
   rtdb_server_t *server = observation->server;
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     next = sub->next; /* Closing a stream may release the current subscription. */
-    if (!sub->anonymous || !femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns)) continue;
+    if (!sub->anonymous || !femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) continue;
     const femu_rtdb_query_t *query = sub->filter != NULL ? &sub->filter->query : NULL;
     if (!femu_rtdb_rest_anonymous_can_stream(server->db, ns, &sub->path, query, observation->now_ms)) {
       rtdb_cancel_stream(server, sub->conn);
@@ -301,7 +306,7 @@ static bool rtdb_view_has_child(const femu_rtdb_json_t *view, femu_slice_t child
   if (view->kind != FEMU_RTDB_JSON_OBJECT) return false;
   for (size_t i = 0U; i < view->count; i++) {
     const femu_rtdb_member_t *member = &view->members[i];
-    if (femu_slice_eq(child, femu_slice_from_bytes(member->key, member->key_len))) return true;
+    if (femu_rtdb_bytes_is(child.ptr, child.len, member->key, member->key_len)) return true;
   }
   return false;
 }
@@ -326,10 +331,13 @@ static bool rtdb_stream_filter_change(rtdb_server_t *server, const rtdb_subscrip
     const femu_rtdb_json_t *value = new_view;
     if (changed != NULL && femu_rtdb_path_key(changed, femu_rtdb_path_depth(&sub->path), &key, &key_len)) {
       femu_slice_t child = femu_slice_from_bytes(key, key_len);
-      if (rtdb_view_has_child(old_view, child) && rtdb_view_has_child(new_view, child)) {
+      bool retained = rtdb_view_has_child(old_view, child);
+      int action = port_child_action(retained, retained && rtdb_view_has_child(new_view, child),
+                                     femu_rtdb_path_is_priority(changed));
+      if (action != 0) {
         relative = femu_slice_from_bytes((const uint8_t *)printed,
                                          femu_rtdb_stream_event_path(&sub->path, changed, printed));
-        ok = (femu_rtdb_path_is_priority(changed)
+        ok = (action == 2
                   ? femu_rtdb_json_written_priority_at(after, changed, &arena, &value)
                   : femu_rtdb_json_output(after, changed, sub->format, &arena, &value)) == FEMU_RTDB_OK;
       }
@@ -363,9 +371,10 @@ static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t 
       ok = femu_rtdb_json_output(after, &sub->path, sub->format, &arena, &new_view) == FEMU_RTDB_OK &&
            femu_rtdb_json_output(before, &sub->path, sub->format, &arena, &old_view) == FEMU_RTDB_OK;
     }
-    if (ok && inside && new_view->kind == FEMU_RTDB_JSON_NULL) {
+    int decision = port_stream_action(ok, inside, ok && inside && new_view->kind == FEMU_RTDB_JSON_NULL);
+    if (decision == 1) {
       different = true;
-    } else if (ok) {
+    } else if (decision == 0) {
       femu_rtdb_text_t old_text = {0}, new_text = {0};
       ok = femu_rtdb_json_render(old_view, FEMU_RTDB_JSON_COMPACT, &old_text) &&
            femu_rtdb_json_render(new_view, FEMU_RTDB_JSON_COMPACT, &new_text);
@@ -401,13 +410,16 @@ static void rtdb_observe_set(void *ctx, femu_slice_t ns, const femu_rtdb_path_t 
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     /* Sending can close this socket and remove its subscription. */
     next = sub->next;
-    if ((priority && sub->filter == NULL) || !femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns)) continue;
-    bool inside = femu_rtdb_path_contains(&sub->path, path);
-    if (!inside && !femu_rtdb_path_contains(path, &sub->path)) continue;
+    bool filtered = sub->filter != NULL;
+    bool same = (!priority || filtered) && femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len);
+    bool inside = same && femu_rtdb_path_contains(&sub->path, path);
+    int action = port_set_action(priority, filtered, same, inside,
+                                 same && !inside && femu_rtdb_path_contains(path, &sub->path));
+    if (action == 0) continue;
     femu_conn_ref_t conn = sub->conn;
     bool anonymous = sub->anonymous;
-    bool ok = sub->filter != NULL ? rtdb_stream_filter_change(server, sub, inside ? path : NULL, before, after)
-                                  : rtdb_stream_change(server, sub, path, before, after, inside, push);
+    bool ok = action == 1 ? rtdb_stream_change(server, sub, path, before, after, inside, push)
+                          : rtdb_stream_filter_change(server, sub, action == 2 ? path : NULL, before, after);
     if (!ok) rtdb_update_delivery_failed(server, conn, anonymous);
   }
 }
@@ -418,19 +430,17 @@ enum {
   PATCH_EFFECT_CHANGED,
   PATCH_EFFECT_OOM
 };
+_Static_assert(PATCH_EFFECT_UNCHANGED == 1 && PATCH_EFFECT_CHANGED == 2 && PATCH_EFFECT_OOM == 3,
+               "The effect cache and stream actions must agree");
 
 static uint8_t patch_effect(const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, const femu_rtdb_path_t *path) {
   femu_arena_t arena;
   if (!femu_arena_init_bounded(&arena, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) return PATCH_EFFECT_OOM;
   const femu_rtdb_json_t *old_view, *new_view;
-  uint8_t effect = PATCH_EFFECT_OOM;
-  if (femu_rtdb_json_value_at(after, path, &arena, &new_view) == FEMU_RTDB_OK) {
-    if (new_view->kind == FEMU_RTDB_JSON_NULL) {
-      effect = PATCH_EFFECT_CHANGED;
-    } else if (femu_rtdb_json_value_at(before, path, &arena, &old_view) == FEMU_RTDB_OK) {
-      effect = femu_rtdb_sse_value_equal(old_view, new_view) ? PATCH_EFFECT_UNCHANGED : PATCH_EFFECT_CHANGED;
-    }
-  }
+  bool loaded = femu_rtdb_json_value_at(after, path, &arena, &new_view) == FEMU_RTDB_OK;
+  bool removed = loaded && new_view->kind == FEMU_RTDB_JSON_NULL;
+  bool previous = loaded && !removed && femu_rtdb_json_value_at(before, path, &arena, &old_view) == FEMU_RTDB_OK;
+  uint8_t effect = port_patch_effect(loaded, removed, previous, previous && femu_rtdb_sse_value_equal(old_view, new_view));
   femu_arena_destroy(&arena);
   return effect;
 }
@@ -457,7 +467,12 @@ static bool rtdb_stream_patch_entries(rtdb_server_t *server, const rtdb_subscrip
     if (err != FEMU_RTDB_OK) {
       ok = false;
     } else {
-      members[at++] = (femu_rtdb_member_t){path->text + skip, path->len - skip, value};
+      size_t next, suffix;
+      ok = port_member_slot(skip, path->len, at, member_count, &next, &suffix);
+      if (ok) {
+        members[at] = (femu_rtdb_member_t){path->text + skip, suffix, value};
+        at = next;
+      }
     }
   }
   femu_rtdb_text_t event = {0};
@@ -486,10 +501,11 @@ static bool rtdb_stream_patch(rtdb_server_t *server, const rtdb_subscription_t *
     if (!covers_subscription && !femu_rtdb_path_contains(&sub->path, path)) continue;
     if (effects == NULL) return false;
     if (effects[i] == PATCH_EFFECT_UNKNOWN) effects[i] = patch_effect(before, after, path);
-    if (effects[i] == PATCH_EFFECT_OOM) return false;
-    if (effects[i] != PATCH_EFFECT_CHANGED) continue;
-    if (covers_subscription) return rtdb_stream_change(server, sub, &sub->path, before, after, false, false);
-    descendants++;
+    size_t next;
+    int action = port_patch_update(effects[i], covers_subscription, descendants, count, &next);
+    if (action < 0) return false;
+    if (action == 1) return rtdb_stream_change(server, sub, &sub->path, before, after, false, false);
+    descendants = next;
   }
   return descendants == 0U || rtdb_stream_patch_entries(server, sub, base, paths, count, after, effects, descendants);
 }
@@ -502,10 +518,13 @@ static void rtdb_observe_patch(void *ctx, femu_slice_t ns, const femu_rtdb_path_
   bool tried = false;
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     next = sub->next;
-    if (!femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns) ||
-        (!femu_rtdb_path_contains(base, &sub->path) && !femu_rtdb_path_contains(&sub->path, base))) continue;
+    bool same = femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len);
+    bool above = same && femu_rtdb_path_contains(base, &sub->path);
+    int route = port_patch_route(same, above, same && !above && femu_rtdb_path_contains(&sub->path, base),
+                                 sub->filter != NULL);
+    if (route == 0) continue;
     femu_conn_ref_t conn = sub->conn;
-    if (sub->filter != NULL) {
+    if (route == 1) {
       for (size_t i = 0U; i < count; i++) {
         if (!femu_rtdb_path_contains(&paths[i], &sub->path) && !femu_rtdb_path_contains(&sub->path, &paths[i])) continue;
         bool anonymous = sub->anonymous;
@@ -529,10 +548,11 @@ static void rtdb_observe_patch(void *ctx, femu_slice_t ns, const femu_rtdb_path_
 }
 
 static femu_rtdb_rest_observer_t rtdb_observer(rtdb_observation_t *obs) {
-  bool active = obs->server->subscriptions != NULL;
+  uint32_t mode = port_observers(obs->server->subscriptions != NULL, femu_fn_database_enabled(obs->server->srv->fn_rt));
+  bool active = mode == 1U || mode == 3U;
   return (femu_rtdb_rest_observer_t){
       .ctx = obs, .prepare_stream = rtdb_prepare_stream,
-      .admit = femu_fn_database_enabled(obs->server->srv->fn_rt) ? femu_fn_database_publish : NULL,
+      .admit = mode >= 2U ? femu_fn_database_publish : NULL,
       .admit_ctx = obs->server->srv->fn_rt,
       .read_permissions_changed = active ? rtdb_recheck_anonymous : NULL,
       .committed_set = active ? rtdb_observe_set : NULL,
@@ -553,17 +573,15 @@ static void rtdb_drain_closed(rtdb_server_t *server) {
     bool reaped = false;
     for (rtdb_socket_t *s = server->sockets; s != NULL; ) {
       rtdb_socket_t *next = s->next;
-      if (!s->finishing && femu_rtdb_ws_failed(s->ws)) {
-        s->finishing = true;
+      if (port_begin_finish(&s->finishing, !s->finishing && femu_rtdb_ws_failed(s->ws))) {
         femu_product_ws_finish(server->srv, s->conn);
         reaped = true;
       }
       s = next;
     }
-    if (!server->closed) {
-      if (!reaped) break;
-      continue;
-    }
+    int action = port_drain_action(server->closed != NULL, reaped);
+    if (action == 0) break;
+    if (action == 1) continue;
     while (server->closed) {
       rtdb_socket_t *socket = server->closed;
       server->closed = socket->next;
@@ -582,7 +600,7 @@ static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, v
   rtdb_server_t *server = ctx;
   for (rtdb_socket_t **link = &server->sockets; *link; link = &(*link)->next) {
     rtdb_socket_t *socket = *link;
-    if (socket->conn.index != conn.index || socket->conn.gen != conn.gen) continue;
+    if (!lp_same_connection(socket->conn.index, socket->conn.gen, conn.index, conn.gen)) continue;
     *link = socket->next;
     socket->next = server->closed;
     server->closed = socket;
@@ -611,8 +629,10 @@ static void rtdb_on_message(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
   femu_rtdb_rest_observer_t observer = rtdb_observer(&obs);
   server->dispatching = true;
   int code = femu_rtdb_ws_receive(socket->ws, payload, obs.now_ms, &observer);
-  if (code < 0) femu_product_ws_finish(srv, conn);
-  else if (code > 0) (void)femu_product_ws_close(srv, conn, (uint16_t)code);
+  uint16_t close;
+  int action = port_message_action(code, &close);
+  if (action < 0) femu_product_ws_finish(srv, conn);
+  else if (action > 0) (void)femu_product_ws_close(srv, conn, close);
   server->dispatching = false;
   rtdb_drain_closed(server);
 }
@@ -637,9 +657,10 @@ static femu_product_verdict_t rtdb_upgrade(rtdb_server_t *server, femu_conn_ref_
                                                   ns, sizeof(ns), &len);
   bool v5 = valid && femu_rtdb_param(&params, "v", &version) && path_is(version, "5");
   femu_arena_destroy(&arena);
-  if (!valid) return FEMU_PRODUCT_DECLINED;
-  if (!femu_product_ws_accept(srv, conn, req)) return FEMU_PRODUCT_REPLIED;
-  if (!v5) {
+  int action = port_upgrade(valid, valid && femu_product_ws_accept(srv, conn, req), v5);
+  if (action < 0) return FEMU_PRODUCT_DECLINED;
+  if (action == 0) return FEMU_PRODUCT_REPLIED;
+  if (action == 1) {
     const char *shutdown = "{\"t\":\"c\",\"d\":{\"t\":\"s\",\"d\":\"Version error. Please make sure you are using the latest Firebase library\"}}";
     (void)femu_product_ws_send(srv, conn, FEMU_WS_OP_TEXT, femu_slice_from_cstr(shutdown));
     femu_product_ws_finish(srv, conn);
@@ -671,7 +692,8 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   femu_rtdb_request_t request;
   rtdb_observation_t observation = {.server = server, .conn = conn, .now_ms = now_millis(srv)};
   const femu_rtdb_rest_observer_t observer = rtdb_observer(&observation);
-  if (path_is(req->path_raw, "/.ws") && femu_product_is_ws_upgrade(req)) {
+  int route = port_route(req->path_raw.ptr, req->path_raw.len);
+  if (route == 1 && femu_product_is_ws_upgrade(req)) {
     femu_product_verdict_t verdict = rtdb_upgrade(server, conn, req);
     if (verdict != FEMU_PRODUCT_DECLINED) return verdict;
   }
@@ -687,7 +709,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   request.body = req->body;
   bool held = false;
   server->dispatching = true;
-  if (path_is(req->path_raw, "/.lp")) {
+  if (route == 2) {
     held = lp_request(server, conn, req, &response);
   } else {
     femu_rtdb_rest_handle_observed(server->db, &request, observation.now_ms, srv->conns[conn.index].remote_peer, &observer, &response);
@@ -699,20 +721,23 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   const char *content_type = NULL;
   size_t count = 0U;
   for (size_t i = 0U; i < response.header_count; i++) {
-    if (content_type == NULL && strcmp(response.headers[i].name, "Content-Type") == 0) {
+    size_t next;
+    bool content = content_type == NULL && strcmp(response.headers[i].name, "Content-Type") == 0;
+    if (port_take_header(content_type != NULL, content, count, i, response.header_count, &next)) {
       content_type = response.headers[i].value;
       continue;
     }
     out[count].name = femu_slice_from_cstr(response.headers[i].name);
     out[count].value = femu_slice_from_cstr(response.headers[i].value);
-    count++;
+    count = next;
   }
   if (response.stream) {
     rtdb_subscription_t *sub = observation.prepared;
     void **user = femu_product_conn_user(srv, conn);
     if (sub != NULL) {
       sub->next = server->subscriptions;
-      sub->resource_id = ++server->subscription_serial;
+      server->subscription_serial = port_subscription_serial(server->subscription_serial);
+      sub->resource_id = server->subscription_serial;
       server->subscriptions = sub;
       *user = sub;
     }
@@ -723,7 +748,8 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
         srv, conn, response.status, reason_of(response.status), content_type, out, count, connection,
         &response.body.bytes, response.body.len, response.body.cap);
     femu_rtdb_response_free(&response);
-    if (result == FEMU_PRODUCT_INITIAL_LIMIT) {
+    int initial = port_initial(result);
+    if (initial == 1) {
       *user = NULL;
       remove_subscription(server, sub);
       const femu_http_header_t headers[] = {
@@ -736,7 +762,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
                                req->keep_alive);
       return FEMU_PRODUCT_REPLIED;
     }
-    if (result == FEMU_PRODUCT_INITIAL_FAILED) (void)femu_product_close(srv, conn);
+    if (initial < 0) (void)femu_product_close(srv, conn);
     return FEMU_PRODUCT_STREAMING;
   }
   (void)femu_product_reply(srv, conn, response.status, reason_of(response.status), content_type, out, count,

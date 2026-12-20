@@ -1,0 +1,4 @@
+Graph: straight, self, double, hidden, crossed, nested, sibling, long
+Order: forward, reverse
+Repetition: once, repeat
+Profile: emulator, strict

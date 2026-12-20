@@ -113,6 +113,7 @@ schedule_smt "verification/smt/verify_clock_wire_equiv.smt2" 4
 schedule_smt "verification/smt/verify_re2_cel_equiv.smt2" 5
 schedule_smt "verification/smt/verify_tx_agg_equiv.smt2" 4
 schedule_smt "verification/smt/verify_storage_auth_equiv.smt2" 5
+schedule_smt "verification/smt/verify_fs_grpc_stream_wire.smt2" 4
 schedule_smt "verification/smt/verify_functions_equiv.smt2" 7
 
 femu_finish "All Z3 SMT equivalence proofs unsat"

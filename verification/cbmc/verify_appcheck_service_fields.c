@@ -18,8 +18,10 @@ void proof_appcheck_service_fields(void) {
   femu_json_val_t value;
   value.kind = (femu_json_kind_t)kind;
   value.u.str_val = femu_slice_from_bytes(text, count);
-  femu_appcheck_mode_t mode = FEMU_APPCHECK_MODE_OFF;
-  bool valid = femu_appcheck_parse_mode(&value, &mode);
+  uint8_t initial = nondet_byte();
+  __CPROVER_assume(initial <= FEMU_APPCHECK_MODE_ENFORCED);
+  femu_appcheck_mode_t mode = (femu_appcheck_mode_t)initial;
+  bool valid = value.kind == FEMU_JSON_STRING && femu_appcheck_parse_mode(value.u.str_val.ptr, value.u.str_val.len, &mode);
   static const char names[][11] = {"off", "unenforced", "enforced", "loopback", "capability"};
   static const size_t sizes[] = {3U, 10U, 8U, 8U, 10U};
   static const femu_appcheck_mode_t modes[] = {
@@ -35,7 +37,7 @@ void proof_appcheck_service_fields(void) {
   assert(appcheck_storage_requests_valid(&value) == (matched == 3U || matched == 4U));
   assert(valid == (matched < 3U));
   if (matched < 3U) assert(mode == modes[matched]);
-  else assert(mode == FEMU_APPCHECK_MODE_OFF);
+  else assert(mode == (femu_appcheck_mode_t)initial);
 
   uint32_t result = femu_appcheck_service_problem(known, valid, enabled, mode == FEMU_APPCHECK_MODE_OFF, recorded);
   if (!known) assert(result == 1U);

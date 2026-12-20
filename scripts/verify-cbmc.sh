@@ -381,6 +381,7 @@ harness verification/cbmc/verify_config_schema.c proof_config_schema_release_num
 harness verification/cbmc/verify_clock_wire.c proof_rest_path_and_pct_safety 0 "" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_pipeline_window.c proof_pipeline_window 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_pipeline_segment.c proof_pipeline_segment 0 "" "--unwind 10"
+harness verification/cbmc/verify_finite.c proof_finite_binary64 0 "" "--unwind 1"
 harness verification/cbmc/verify_pipeline_percent.c proof_pipeline_percent 0 "" "--unwind 2"
 harness verification/cbmc/verify_pipeline_batch.c proof_pipeline_batch 0 "" "--unwind 2"
 harness verification/cbmc/verify_pipeline_grpc_reference.c proof_pipeline_grpc_reference 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 7 --unwindset strlen.0:40,memcmp.0:40,__builtin___vsnprintf_chk.1:32,vsnprintf.1:32"
@@ -652,9 +653,9 @@ harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_clock 0 "-Inati
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
 # Pub/Sub dead-letter forwarding: the attempt limit and the project number check against the reference's rule (the fraction digits have a complete PAL contract).
 # Keep allocation failures on separate paths so empty subscription and seek tables stay concrete.
-harness verification/cbmc/verify_ps_scope_registry.c proof_ps_scope_registry_capture 0 "-Inative/pubsub" "--object-bits 12 --unwind 12 --memory-leak-check --paths lifo"
-harness verification/cbmc/verify_ps_scope_registry.c proof_ps_scope_registry_merge 0 "-Inative/pubsub" "--object-bits 12 --unwind 12 --memory-leak-check"
-harness verification/cbmc/verify_ps_scope_clone.c proof_ps_scope_clone 0 "-Inative/pubsub" "--object-bits 12 --unwind 10 --memory-leak-check"
+harness verification/cbmc/verify_ps_scope_registry.c proof_ps_scope_registry_capture 0 "-Inative/pubsub" "--object-bits 12 --unwind 12 --unwindset strlen.0:15,memcmp.0:15 --memory-leak-check --paths lifo"
+harness verification/cbmc/verify_ps_scope_registry.c proof_ps_scope_registry_merge 0 "-Inative/pubsub" "--object-bits 12 --unwind 12 --unwindset strlen.0:15,memcmp.0:15 --memory-leak-check"
+harness verification/cbmc/verify_ps_scope_clone.c proof_ps_scope_clone 0 "-Inative/pubsub" "--object-bits 12 --unwind 10 --unwindset strlen.0:15,memcmp.0:15 --memory-leak-check"
 harness verification/cbmc/verify_ps_rest_unsigned.c proof_ps_rest_unsigned_admission 0 "-Inative/pubsub" "--object-bits 12 --unwind 8 --unwindset strlen.0:40 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_attempt_limit 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
 harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_project_number 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
@@ -679,6 +680,10 @@ done
 
 # The Emulator UI's static-file path rules (native/ui).
 harness verification/cbmc/verify_ui_path.c proof_ui_path_classify 0 "-Inative/ui" "--unwind 18"
+harness verification/cbmc/verify_ui_path.c proof_ui_response_headers 0 "-Inative/ui" "--unwind 40 --drop-unused-functions --slice-formula --unsigned-overflow-check"
+harness verification/cbmc/verify_ui_path.c proof_ui_asset_select 0 "-Inative/ui" "--unwind 8 --drop-unused-functions --slice-formula --unsigned-overflow-check"
+harness verification/cbmc/verify_ui_path.c proof_ui_index_length 1 "-Inative/ui" "--unsigned-overflow-check"
+harness verification/cbmc/verify_ui_request.c proof_ui_forward 0 "-Inative/ui -Inative/rtdb" "--drop-unused-functions --slice-formula --unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_appcheck_firestore_operation.c proof_appcheck_firestore_operation 0 "" "--unwind 9 --drop-unused-functions --slice-formula"
 
 harness verification/cbmc/verify_fs_rest_mask.c proof_fs_rest_mask 0 "" "--unsigned-overflow-check"
@@ -783,6 +788,14 @@ harness verification/cbmc/verify_auth_mfa_display.c proof_auth_mfa_display_order
 harness verification/cbmc/verify_auth_oidc_attributes.c proof_auth_oidc_sign_in_attributes 0 "" \
   "--slice-formula --memory-leak-check --object-bits 12 --unwind 6 --unwindset femu_auth_name_find.0:35,femu_svc_find.0:22,strlen.0:7"
 
+# The Auth route table returns each registered callback at its index and NULL at every other size_t index.
+harness verification/cbmc/verify_auth_extra_routes.c proof_auth_extra_routes 0 "-Inative/rtdb -Inative/pubsub" \
+  "--slice-formula --object-bits 12 --unwind 2"
+
+# JSON views, owner and sort callbacks, request headers and provider pairs include the production Auth handlers.
+harness verification/cbmc/verify_auth_views.c proof_auth_views 0 "-Inative/rtdb -Inative/pubsub" \
+  "--slice-formula --object-bits 12 --unwind 4"
+
 # Pending OIDC MFA serialization and per-key restoration with abstract codec and arena contracts.
 harness verification/cbmc/verify_oidc_mfa_pending.c proof_oidc_mfa_pending_encode 0 "-Inative/rtdb -Inative/pubsub" \
   "--slice-formula --object-bits 12 --unwind 4 --unwindset strlen.0:30,memcmp.0:30,memcpy.0:96,__builtin___vsnprintf_chk.1:64,vsnprintf.1:64"
@@ -791,7 +804,7 @@ harness verification/cbmc/verify_oidc_mfa_pending.c proof_oidc_mfa_pending_resto
 
 # A stale OIDC reservation ticket leaves a newer entry for the same credential intact.
 harness verification/cbmc/verify_auth_oidc_reservation.c proof_auth_oidc_release_exact_reservation 0 "" \
-  "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset memcmp.0:33"
+  "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset memcmp.0:33,femu_svc_prefix.0:33"
 
 # Strict signed OIDC refresh capacity arithmetic and bounded wire field extents.
 harness verification/cbmc/verify_oidc_refresh_attributes.c proof_oidc_refresh_budget 0 "" "--unwind 2"
@@ -849,19 +862,56 @@ harness verification/cbmc/own_event.c proof_eventarc_leaf 0 "-DFEMU_SCALAR_SCANS
 harness verification/cbmc/verify_hosting_date.c proof_hosting_date 0 "-Inative/hosting -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_content_length 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 7"
 harness verification/cbmc/verify_http1_framing.c proof_content_length_limit 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 27"
-harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted_comma 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 17"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted_comma 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 17 --object-bits 12 --drop-unused-functions --slice-formula --unwindset http1_skip_ows.0:2,http1_token_end.0:9,http1_quoted_string_end.0:4,http1_parameters_valid.0:3,wire_ows_trim_end.0:2,http1_transfer_codings.1:3"
 harness verification/cbmc/verify_http1_framing.c proof_unsupported_coding 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 2"
 harness verification/cbmc/verify_http1_framing.c proof_transfer_parameters 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_quoted_string 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_chunk_ext 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_absolute_form 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 16"
-# lane prove-services-store: vector distances against the reference's checked forms, bit for bit (PAL cannot state floats)
+# Compare distance, dot product and scale bits, and check the cosine bounds and rejection cases.
 # The sqrt and division circuits are what cost: those harnesses take one component, the dot product two.
 harness verification/cbmc/verify_vector_distance.c proof_vector_dot 1 "" "--unwind 3"
 for fn in proof_vector_euclidean proof_vector_euclidean_symmetric proof_vector_cosine proof_vector_scale proof_vector_pipeline_cosine; do
   harness verification/cbmc/verify_vector_distance.c "$fn" 1 "-DFEMU_VD_N=1U" "--unwind 2"
 done
 # end lane prove-services-store
+# Functions runtime data and callback dispatch.
+harness verification/cbmc/verify_fn_runtime_buffer.c proof_fn_runtime_buffer 0 "-DFEMU_SCALAR_SCANS -Inative/pubsub -Inative/ui -Inative/hosting -Inative/toml -Inative/runner" "--unwind 6 --unsigned-overflow-check --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fn_runtime_registry.c proof_fn_runtime_registry 0 "-DFEMU_SCALAR_SCANS -Inative/pubsub -Inative/ui -Inative/hosting -Inative/toml -Inative/runner" "--unwind 5 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fn_runtime_callbacks.c proof_fn_runtime_callbacks 0 "-DFEMU_SCALAR_SCANS -Inative/pubsub -Inative/ui -Inative/hosting -Inative/toml -Inative/runner" "--unwind 19 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fn_runtime_callbacks.c proof_fn_runtime_overlap 0 "-DFEMU_SCALAR_SCANS -Inative/pubsub -Inative/ui -Inative/hosting -Inative/toml -Inative/runner" "--unwind 5 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fs_grpc_fault.c proof_fs_grpc_fault 0 "" "--object-bits 16 --unwind 2"
+harness verification/cbmc/verify_fs_rpc_scalars.c proof_fs_rpc_scalars 0 "-Inative/pubsub -Inative/ui" "--object-bits 12 --unwind 3 --unwindset FemuPbWire_pb_varint_step.0:6,memcmp.0:9 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fs_rpc_bindings.c proof_fs_rpc_bindings 0 "-Inative/pubsub -Inative/ui" "--unwind 42 --memory-leak-check --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fs_rpc_publication.c proof_fs_rpc_publication 0 "-Inative/pubsub -Inative/ui" "--unwind 4 --memory-leak-check --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fs_rpc_resources.c proof_fs_rpc_resources 0 "-Inative/pubsub -Inative/ui" "--unwind 13 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fs_rpc_result.c proof_fs_rpc_result 0 "-Inative/pubsub -Inative/ui" "--unwind 3 --memory-leak-check --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fs_grpc_stream_owner.c proof_fs_grpc_stream_context 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16"
+harness verification/cbmc/verify_fs_grpc_stream_owner.c proof_fs_grpc_listener_links 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16"
+harness verification/cbmc/verify_fs_grpc_stream_owner.c proof_fs_grpc_stream_release 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16"
+harness verification/cbmc/verify_fs_grpc_stream_owner.c proof_fs_grpc_known_keys 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16"
+harness verification/cbmc/verify_cliops_doctor_values.c proof_cliops_doctor_values 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 12 --unwind 4 --unsigned-overflow-check"
+harness verification/cbmc/verify_cliops_wait_status.c proof_cliops_wait_status 0 "" "--unwind 1 --unsigned-overflow-check"
+harness verification/cbmc/verify_cliops_clock_start.c proof_cliops_clock_start 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 12 --unwind 22"
+harness verification/cbmc/verify_fs_rpc_frame.c proof_fs_rpc_frame 0 "-Inative/pubsub -Inative/ui" "--unwind 3 --memory-leak-check --z3 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_pipeline_labels.c proof_pipeline_labels 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 12"
+harness verification/cbmc/verify_pipeline_values.c proof_pipeline_values 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 12"
+harness verification/cbmc/verify_rtbdata_number.c proof_rtbdata_number_form 0 "" "--float-overflow-check --nan-check --drop-unused-functions"
+harness verification/cbmc/verify_rtbdata_number.c proof_rtbdata_number_like 0 "" "--float-overflow-check --nan-check --drop-unused-functions"
+harness verification/cbmc/verify_rtbdata_number.c proof_rtbdata_number_mixed 0 "" "--float-overflow-check --nan-check --drop-unused-functions"
+harness verification/cbmc/verify_rtbdata_query.c proof_rtbdata_query_setup 0 "" "--drop-unused-functions --unwind 4"
+harness verification/cbmc/verify_rtbdata_query.c proof_rtbdata_query_projection 0 "" "--drop-unused-functions --unwind 4"
+harness verification/cbmc/verify_fs_grpc_query_count.c proof_fs_grpc_query_count 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 8 --unwindset fs_json_query_count.0:2,femu_json_object_get.0:2 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16"
+harness verification/cbmc/verify_fs_grpc_framing.c proof_fs_grpc_reply 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16"
+harness verification/cbmc/verify_fs_grpc_framing.c proof_fs_grpc_envelope 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16"
+harness verification/cbmc/verify_fs_grpc_framing.c proof_fs_grpc_filter 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16 --unwindset put_varint.0:1,sbuf_put.0:1"
+harness verification/cbmc/verify_fs_grpc_framing.c proof_fs_grpc_read_operation 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16"
+harness verification/cbmc/verify_fs_grpc_framing.c proof_fs_grpc_resources 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --memory-leak-check --object-bits 16 --unwindset strlen.0:20,memcmp.0:20"
+harness verification/cbmc/verify_cliops_loopback.c proof_cliops_loopback 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 12 --unwind 17 --unsigned-overflow-check"
+harness verification/cbmc/verify_cel_values.c proof_cel_values 0 "" "--object-bits 14 --unwind 5"
+harness verification/cbmc/verify_cel_values.c proof_cel_accessors 0 "" "--object-bits 14 --unwind 5"
+harness verification/cbmc/verify_cel_values.c proof_cel_comparators 0 "" "--object-bits 14 --unwind 5"
+harness verification/cbmc/verify_cel_values.c proof_cel_map_lookup 0 "" "--object-bits 14 --unwind 5"
 # femu-registry-end
 }
 

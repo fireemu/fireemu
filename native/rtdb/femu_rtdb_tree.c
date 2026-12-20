@@ -1,10 +1,17 @@
+/* Keep femu_rtdb_key.h first so its imported contracts match femu_rtdb_key.c byte for byte under PAL. */
+#include "femu_rtdb_key.h"
 #include "femu_rtdb_tree.h"
 #include "femu_rtdb_bytes.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#include "femu_rtdb_key.h"
+#ifndef FEMU_RTDB_TREE_LEAD_ENCODED
+#define FEMU_RTDB_TREE_LEAD_ENCODED(b) (((b) < 238 || (b) > 244) ? (b) : ((b) >= 240 ? (b) - 2 : (b) + 5))
+#endif
+#ifndef FEMU_RTDB_TREE_BIASED_KEY
+#define FEMU_RTDB_TREE_BIASED_KEY(key, len) (FEMU_RTDB_KEY_INT_OF(key, len) + 2147483648)
+#endif
 
 /* --- C-with-PAL verified kernels --- */
 
@@ -62,29 +69,7 @@ uint64_t femu_rtdb_tree_key_bound(uint64_t key_bytes, uint64_t depth)
 
 /* FEMU_RTDB_TREE_INT_LEN and FEMU_RTDB_TREE_LEAD_DECODED are in femu_rtdb_tree.h. */
 
-/* The decimal digits of a key from `from` to `to`, as a function for the contract of array_index. */
-_include_pulse(RtdbTreeDigits,
-  module S = FStar.Seq
-  let rec value (s: S.seq FStar.UInt8.t) (from: nat) (to: nat) : Tot int (decreases (if to > from then to - from else 0)) =
-    if to <= from || to > S.length s then 0
-    else value s from (to - 1) * 10 + (FStar.UInt8.v (S.index s (to - 1)) - 48)
-  let rec pow10 (n: nat) : pos = if n = 0 then 1 else 10 * pow10 (n - 1)
-  let rec pow10_mono (a b: nat) : Lemma (requires a <= b) (ensures pow10 a <= pow10 b) (decreases b) =
-    if a = b then () else pow10_mono a (b - 1)
-  let pow10_18 () : Lemma (pow10 18 == 1000000000000000000) = assert_norm (pow10 18 == 1000000000000000000)
-  let pow10_succ (n: nat) : Lemma (pow10 (n + 1) == pow10 n * 10) = ()
-  let div_step (x: nat) (n: nat) : Lemma ((x / pow10 n) / 10 == x / pow10 (n + 1)) =
-    pow10_succ n;
-    FStar.Math.Lemmas.division_multiplication_lemma x (pow10 n) 10
-  let below_20 (x: nat) (n: nat) : Lemma (requires x < 18446744073709551616 /\ n >= 1 /\ x / pow10 n > 0)
-                                          (ensures n < 20 /\ pow10 n <= x) =
-    assert_norm (pow10 20 == 100000000000000000000);
-    if n >= 20 then (pow10_mono 20 n; FStar.Math.Lemmas.small_div x (pow10 n)) else ();
-    if x < pow10 n then FStar.Math.Lemmas.small_div x (pow10 n) else ()
-  let zero_div (x: nat) (n: nat) : Lemma (requires x / pow10 n == 0) (ensures x < pow10 n) =
-    FStar.Math.Lemmas.euclidean_division_definition x (pow10 n)
-  let digit (x: nat) (n: nat) (j: nat) : nat = if j < n then (x / pow10 (n - j - 1)) % 10 else 0
-); /* (the `;` ends the block for scripts/check-proved-c.py) */
+#include "femu_rtbdata_tree_values.h"
 
 /* Decodes the integer segment at the start of `seg` into `out`; its length, 0 when it is malformed. */
 static size_t tree_decode_int_key(_array const uint8_t *seg, size_t seg_len, _array uint8_t *out, size_t *key_len)
@@ -179,22 +164,19 @@ static size_t tree_decode_key(_array const uint8_t *seg, size_t seg_len, _array 
   return len + 2U;
 }
 
-/* What femu_rtdb_tree_lead_encode makes of a byte. */
-#define TREE_LEAD_ENCODED(b) (((b) < 238 || (b) > 244) ? (b) : ((b) >= 240 ? (b) - 2 : (b) + 5))
-
 /* The text segment of `key`: the tag, each byte lead-encoded, the terminator; its length. */
 static size_t tree_encode_text(_array const uint8_t *key, size_t len, _array uint8_t *out)
   _requires(key._length == len && out._length >= len + 2)
   _ensures(out._length == _old(out._length))
   _ensures(return == len + 2 && out[0] == 2 && out[len + 1] == 0)
-  _ensures(_forall(size_t j, j < len ==> out[1 + j] == TREE_LEAD_ENCODED(key[j])))
+  _ensures(_forall(size_t j, j < len ==> out[1 + j] == FEMU_RTDB_TREE_LEAD_ENCODED(key[j])))
   _ensures(_forall(size_t j, (j >= len + 2 && j < out._length) ==> out[j] == _old(out[j])))
 {
   out[0] = 2U;
   size_t i = 0U;
   while (i < len)
     _invariant(i <= len && key._length == len && out._length == _old(out._length) && out[0] == 2)
-    _invariant(_forall(size_t j, j < i ==> out[1 + j] == TREE_LEAD_ENCODED(key[j])))
+    _invariant(_forall(size_t j, j < i ==> out[1 + j] == FEMU_RTDB_TREE_LEAD_ENCODED(key[j])))
     _invariant(_forall(size_t j, (j >= len + 2 && j < out._length) ==> out[j] == _old(out[j])))
     _decreases(len - i)
   {
@@ -281,8 +263,8 @@ static bool array_index(_array const uint8_t *key, size_t len, uint64_t bound, u
   _requires(key._length == len)
   _ensures(return == (len >= 1 && len <= 19 && !(key[0] == 48 && len > 1) &&
                       _forall(size_t j, j < len ==> (key[j] >= 48 && key[j] <= 57)) &&
-                      (_Bool)_inline_pulse(RtdbTreeDigits.value (reveal val_key) 0 (SizeT.v $(len)) < UInt64.v $(bound))))
-  _ensures(return ==> (_Bool)_inline_pulse(UInt64.v $(*out) == RtdbTreeDigits.value (reveal val_key) 0 (SizeT.v $(len))))
+                      (_Bool)_inline_pulse(RtdbTreeDigits.tree_value (reveal val_key) 0 (SizeT.v $(len)) < UInt64.v $(bound))))
+  _ensures(return ==> (_Bool)_inline_pulse(UInt64.v $(*out) == RtdbTreeDigits.tree_value (reveal val_key) 0 (SizeT.v $(len))))
 {
   if (len == 0U || len > 19U || (key[0] == '0' && len > 1U)) {
     return false;
@@ -292,7 +274,7 @@ static bool array_index(_array const uint8_t *key, size_t len, uint64_t bound, u
   while (i < len)
     _invariant(i <= len && len <= 19 && len == key._length)
     _invariant(_forall(size_t j, j < i ==> (key[j] >= 48 && key[j] <= 57)))
-    _invariant((_Bool)_inline_pulse(UInt64.v $(value) == RtdbTreeDigits.value (reveal val_key) 0 (SizeT.v $(i))))
+    _invariant((_Bool)_inline_pulse(UInt64.v $(value) == RtdbTreeDigits.tree_value (reveal val_key) 0 (SizeT.v $(i))))
     _invariant((_Bool)_inline_pulse(UInt64.v $(value) < RtdbTreeDigits.pow10 (SizeT.v $(i))))
     _decreases(len - i)
   {
@@ -348,64 +330,6 @@ static uint64_t get_u64(_array const uint8_t *in)
   return (uint64_t)in[0] + (uint64_t)in[1] * 256U + (uint64_t)in[2] * 65536U + (uint64_t)in[3] * 16777216U +
          (uint64_t)in[4] * 4294967296U + (uint64_t)in[5] * 1099511627776U + (uint64_t)in[6] * 281474976710656U +
          (uint64_t)in[7] * 72057594037927936U;
-}
-
-/* The number of decimal digits of `index`: the least n with index < 10^n (1 for 0). */
-static size_t tree_index_digits(uint64_t index)
-  _ensures(return >= 1 && return <= 20)
-  _ensures((_Bool)_inline_pulse(UInt64.v $(index) < RtdbTreeDigits.pow10 (SizeT.v $(return))))
-  _ensures(return == 1 || (_Bool)_inline_pulse(SizeT.v $(return) >= 1 && RtdbTreeDigits.pow10 (SizeT.v $(return) - 1) <= UInt64.v $(index)))
-{
-  size_t n = 1U;
-  uint64_t rest = index / 10U;
-  _ghost_stmt(RtdbTreeDigits.div_step (UInt64.v $(index)) 0);
-  while (rest > 0U)
-    _invariant(n >= 1 && n <= 20)
-    _invariant((_Bool)_inline_pulse(UInt64.v $(rest) == UInt64.v $(index) / RtdbTreeDigits.pow10 (SizeT.v $(n))))
-    _invariant(n == 1 || (_Bool)_inline_pulse(SizeT.v $(n) >= 1 && RtdbTreeDigits.pow10 (SizeT.v $(n) - 1) <= UInt64.v $(index)))
-    _decreases(rest)
-  {
-    _ghost_stmt(RtdbTreeDigits.below_20 (UInt64.v $(index)) (SizeT.v $(n));
-                RtdbTreeDigits.div_step (UInt64.v $(index)) (SizeT.v $(n)));
-    rest = rest / 10U;
-    n = n + 1U;
-  }
-  _ghost_stmt(RtdbTreeDigits.zero_div (UInt64.v $(index)) (SizeT.v $(n)));
-  return n;
-}
-
-/* The decimal digits of `index` in `out` (at least 20 bytes), without leading zeros; the count. Digit j of an n-digit
- * index is (index / 10^(n-1-j)) % 10 (RtdbTreeDigits.digit). */
-static size_t tree_index_key(uint64_t index, _array uint8_t *out)
-  _requires(out._length >= 20)
-  _ensures(out._length == _old(out._length))
-  _ensures(return >= 1 && return <= 20)
-  _ensures((_Bool)_inline_pulse(UInt64.v $(index) < RtdbTreeDigits.pow10 (SizeT.v $(return))))
-  _ensures(return == 1 || (_Bool)_inline_pulse(SizeT.v $(return) >= 1 && RtdbTreeDigits.pow10 (SizeT.v $(return) - 1) <= UInt64.v $(index)))
-  _ensures(_forall(size_t j, j < return ==>
-                   (_specint)out[j] == 48 + (_specint)_inline_pulse(RtdbTreeDigits.digit (UInt64.v $(index)) (SizeT.v $(return)) (SizeT.v $(j)))))
-  _ensures(_forall(size_t j, (j >= return && j < out._length) ==> out[j] == _old(out[j])))
-{
-  size_t n = tree_index_digits(index);
-  uint64_t rest = index;
-  size_t i = n;
-  while (i > 0U)
-    _invariant(i <= n && n >= 1 && n <= 20 && out._length == _old(out._length))
-    _invariant((_Bool)_inline_pulse(UInt64.v $(index) < RtdbTreeDigits.pow10 (SizeT.v $(n))))
-    _invariant(n == 1 || (_Bool)_inline_pulse(SizeT.v $(n) >= 1 && RtdbTreeDigits.pow10 (SizeT.v $(n) - 1) <= UInt64.v $(index)))
-    _invariant((_Bool)_inline_pulse(SizeT.v $(i) <= SizeT.v $(n) &&
-                                    UInt64.v $(rest) == UInt64.v $(index) / RtdbTreeDigits.pow10 (SizeT.v $(n) - SizeT.v $(i))))
-    _invariant(_forall(size_t j, (j >= i && j < n) ==>
-                       (_specint)out[j] == 48 + (_specint)_inline_pulse(RtdbTreeDigits.digit (UInt64.v $(index)) (SizeT.v $(n)) (SizeT.v $(j)))))
-    _invariant(_forall(size_t j, ((j < i || j >= n) && j < out._length) ==> out[j] == _old(out[j])))
-    _decreases(i)
-  {
-    _ghost_stmt(RtdbTreeDigits.div_step (UInt64.v $(index)) (SizeT.v $(n) - SizeT.v $(i)));
-    out[i - 1U] = (uint8_t)(48U + rest % 10U);
-    rest = rest / 10U;
-    i = i - 1U;
-  }
-  return n;
 }
 
 /* Whether the segment of `key` at `l` ends right before `m` (seg_length's contract at that place). The arguments are
@@ -630,17 +554,96 @@ static uint32_t tree_children_priority(bool has_children, bool prio_set)
   return has_children ? 1U : 2U;
 }
 
-/* Which stored number a server value increments: 0 none, 1 the node's priority, 2 its leaf. `of_priority` when the
- * value is a priority; the rest describe the record found (`found` false when there is none). */
-static uint32_t tree_existing_number(bool found, bool of_priority, bool prio_number, bool has_children, bool leaf_number)
-  _ensures(return == (!found ? 0 : (of_priority ? (prio_number ? 1 : 0) : ((!has_children && leaf_number) ? 2 : 0))))
+/* A segment has an integer or text tag, a terminated payload and no writes past the segment. */
+static size_t rtbdata_tree_encode_key(_array const uint8_t *key, size_t len, _array uint8_t *out)
+  _requires(key._length == len && len <= 65535 && out._length >= len + 8)
+  _ensures(out._length == _old(out._length))
+  _ensures((out[0] == 1) == FEMU_RTDB_KEY_IS_INT32(key, len))
+  _ensures((out[0] == 1 || out[0] == 2) && return == len + (out[0] == 1 ? 8 : 2) && out[return - 1] == 0)
+  _ensures(out[0] == 1 ==> (out[1] == FEMU_RTDB_TREE_BIASED_KEY(key, len) / 16777216 &&
+                           out[2] == (FEMU_RTDB_TREE_BIASED_KEY(key, len) / 65536) % 256 &&
+                           out[3] == (FEMU_RTDB_TREE_BIASED_KEY(key, len) / 256) % 256 &&
+                           out[4] == FEMU_RTDB_TREE_BIASED_KEY(key, len) % 256 && out[5] == len / 256 && out[6] == len % 256))
+  _ensures(out[0] == 1 ==> _forall(size_t j, j < len ==> out[7 + j] == key[j]))
+  _ensures(out[0] == 2 ==> _forall(size_t j, j < len ==> out[1 + j] == FEMU_RTDB_TREE_LEAD_ENCODED(key[j])))
+  _ensures(_forall(size_t j, (j >= return && j < out._length) ==> out[j] == _old(out[j])))
 {
-  if (!found) return 0U;
-  if (of_priority) return prio_number ? 1U : 0U;
-  return !has_children && leaf_number ? 2U : 0U;
+  int32_t value = 0;
+  if (femu_rtdb_key_int32(key, len, &value)) {
+    return tree_encode_int(key, len, femu_rtdb_tree_int_bias(value), out);
+  }
+  return tree_encode_text(key, len, out);
+}
+
+size_t femu_rtdb_tree_encode_key(const uint8_t *key, size_t len, uint8_t *out) {
+  return rtbdata_tree_encode_key(key, len, out);
+}
+
+/* Append a complete validated segment atomically, reserving the longest possible representation. */
+static bool key_push(_array uint8_t *buf, size_t *len, _array const uint8_t *key, size_t key_len)
+  _requires(buf._length == 3856 && *len <= 3856 && key._length == key_len)
+  _ensures(buf._length == 3856 && *len <= 3856)
+  _ensures(return ==> (key_len > 0 && _old(*len) + key_len + 8 <= 3856))
+  _ensures(return ==> _forall(size_t i, i < key_len ==> !FEMU_RTDB_KEY_FORBIDDEN_SPEC(key[i])))
+  _ensures(return ==> ((buf[_old(*len)] == 1) == FEMU_RTDB_KEY_IS_INT32(key, key_len)))
+  _ensures(return ==> ((buf[_old(*len)] == 1 || buf[_old(*len)] == 2) &&
+                       *len == _old(*len) + key_len + (buf[_old(*len)] == 1 ? 8 : 2) && buf[*len - 1] == 0))
+  _ensures(!return ==> *len == _old(*len))
+  _ensures(_forall(size_t j, ((j < _old(*len) || j >= *len) && j < buf._length) ==> buf[j] == _old(buf[j])))
+{
+  size_t at = *len;
+  if (key_len > FEMU_RTDB_TREE_KEY_CAP ||
+      !tree_fits((uint64_t)at, (uint64_t)key_len, 8U, FEMU_RTDB_TREE_KEY_CAP) ||
+      femu_rtdb_validate_key(key, key_len) != FEMU_RTDB_OK) {
+    return false;
+  }
+  size_t written = rtbdata_tree_encode_key(key, key_len, buf + at);
+  *len = at + written;
+  return true;
+}
+
+/* Only active string fields contribute payload bytes. Saturating addition makes a full subtree estimate monotone. */
+#define RTBDATA_LIMIT_CHARGE(total) ((total) > 18446744073709551615 ? 18446744073709551615 : (total))
+static uint64_t rtbdata_retain_node(bool priority_text, uint64_t priority_len, bool leaf_text, uint64_t leaf_len)
+  _ensures(return == RTBDATA_LIMIT_CHARGE(56 + (priority_text ? (_specint)priority_len : 0) + (leaf_text ? (_specint)leaf_len : 0)))
+  _ensures(return >= 56)
+{
+  uint64_t bytes = sat_add(FEMU_RTDB_NODE_CHARGE_BYTES, priority_text ? priority_len : 0ULL);
+  return sat_add(bytes, leaf_text ? leaf_len : 0ULL);
+}
+
+static uint64_t rtbdata_retain_child(uint64_t bytes, uint64_t key_len, uint64_t subtree)
+  _ensures(return == RTBDATA_LIMIT_CHARGE((_specint)bytes + 24 + (_specint)key_len + (_specint)subtree))
+  _ensures(return >= bytes && return >= subtree)
+{
+  uint64_t total = sat_add(bytes, FEMU_RTDB_KEY_CHARGE_BYTES);
+  total = sat_add(total, key_len);
+  return sat_add(total, subtree);
+}
+
+/* Every edge occupies at least one byte of the bounded encoded path. */
+static size_t rtbdata_deepest_child(size_t deepest, size_t below)
+  _requires(deepest <= 3856 && below < 3856)
+  _ensures(return == (below < deepest ? deepest : below + 1))
+  _ensures(return <= 3856 && return > below && return >= deepest)
+{
+  return below < deepest ? deepest : below + 1U;
 }
 
 #ifndef C2PULSE
+
+#include "femu_rtbdata_merge.h"
+#include "femu_rtbdata_resolve.h"
+#include "femu_rtbdata_storage.h"
+#include "femu_rtbdata_scalar.h"
+#include "femu_rtbdata_answers.h"
+#include "femu_rtbdata_walk.h"
+#include "femu_rtbdata_range.h"
+#include "femu_rtbdata_write.h"
+#include "femu_rtbdata_build.h"
+#include "femu_rtbdata_compact.h"
+#include "femu_rtdb_json.h"
+#include "femu_rtdb_path_scan.h"
 
 /* --- Allocation steps (the test hook fails a chosen one) --- */
 
@@ -698,25 +701,6 @@ static femu_rtdb_err_t st_remove(femu_cow_btree_t *store, const uint8_t *key, si
 #define SEG_INT_HEAD 7U    /* tag, four bytes of value, two bytes of length */
 
 #define bytes_equal(a, a_len, lit) femu_rtdb_bytes_is((a), (a_len), FEMU_RTDB_LIT(lit))
-
-size_t femu_rtdb_tree_encode_key(const uint8_t *key, size_t len, uint8_t *out) {
-  int32_t value = 0;
-  if (femu_rtdb_key_as_int(key, len, &value)) {
-    /* A stored key is within the path limit, so its length fits the two bytes of the segment. */
-    return tree_encode_int(key, len, femu_rtdb_tree_int_bias(value), out);
-  }
-  return tree_encode_text(key, len, out);
-}
-
-/* Appends the segment of `key` to the encoded path `buf`; false for an invalid key or one that does not fit. */
-static bool key_push(uint8_t *buf, size_t *len, const uint8_t *key, size_t key_len) {
-  if (femu_rtdb_validate_key(key, key_len) != FEMU_RTDB_OK ||
-      !tree_fits((uint64_t)*len, (uint64_t)key_len, 8U, FEMU_RTDB_TREE_KEY_CAP)) {
-    return false;
-  }
-  *len += femu_rtdb_tree_encode_key(key, key_len, buf + *len);
-  return true;
-}
 
 /* The encoded path of the first `depth` keys of `path`; false when a key is invalid or the path does not fit. */
 static bool encode_path(const femu_rtdb_path_t *path, size_t depth, uint8_t *buf, size_t *len) {
@@ -909,11 +893,10 @@ static bool visit_first_key(femu_slice_t key, femu_slice_t val, void *user) {
 static bool first_key_in(const femu_cow_btree_t *store, const uint8_t *lo, size_t lo_len, bool lo_included,
                          const uint8_t *prefix, size_t prefix_len, uint8_t *out, size_t *out_len) {
   uint8_t hi[FEMU_RTDB_TREE_KEY_CAP + 1U];
-  memcpy(hi, prefix, prefix_len);
-  hi[prefix_len] = SEG_AFTER;
+  size_t hi_len = rtbdata_range_limit(hi, prefix, prefix_len);
   femu_range_bound_t start = {lo_included ? FEMU_BOUND_INCLUDED : FEMU_BOUND_EXCLUDED,
                               femu_slice_from_bytes(lo, lo_len)};
-  femu_range_bound_t end = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes(hi, prefix_len + 1U)};
+  femu_range_bound_t end = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes(hi, hi_len)};
   first_key_t first = {out, 0U, false};
   (void)femu_btree_range_scan(store, start, end, false, 0U, 1U, visit_first_key, &first);
   *out_len = first.key_len;
@@ -945,18 +928,15 @@ static bool next_child_seg(const femu_cow_btree_t *store, const uint8_t *key, si
                            size_t after_len, uint8_t *seg, size_t *seg_len) {
   uint8_t lo[FEMU_RTDB_TREE_KEY_CAP + 1U];
   uint8_t found[FEMU_RTDB_TREE_KEY_CAP];
-  size_t lo_len = key_len;
-  size_t found_len = 0U;
+  size_t lo_len, found_len = 0U;
+  bool included;
+  if (!rtbdata_range_resume(key_len, after != NULL, after_len, sizeof(lo), &lo_len, &included)) return false;
   memcpy(lo, key, key_len);
-  if (after != NULL) {
-    if (!tree_fits((uint64_t)key_len, (uint64_t)after_len, 0U, FEMU_RTDB_TREE_KEY_CAP)) {
-      return false;
-    }
-    memcpy(lo + lo_len, after, after_len);
-    lo_len += after_len;
-    lo[lo_len++] = SEG_AFTER;
+  if (included) {
+    memcpy(lo + key_len, after, after_len);
+    lo[lo_len - 1U] = SEG_AFTER;
   }
-  if (!first_key_in(store, lo, lo_len, after != NULL, key, key_len, found, &found_len)) {
+  if (!first_key_in(store, lo, lo_len, included, key, key_len, found, &found_len)) {
     return false;
   }
   *seg_len = seg_length(found + key_len, found_len - key_len);
@@ -1025,9 +1005,10 @@ typedef struct {
 static bool child_walk_next(child_walk_t *walk) {
   uint8_t seg[FEMU_RTDB_TREE_KEY_CAP];
   size_t seg_len = 0U;
-  bool first = walk->child_len == 0U;
-  if (!next_child_seg(walk->store, walk->key, walk->parent_len, first ? NULL : walk->key + walk->parent_len,
-                      first ? 0U : walk->child_len - walk->parent_len, seg, &seg_len) ||
+  size_t previous;
+  if (!rtbdata_walk_segment(walk->parent_len, walk->child_len, FEMU_RTDB_TREE_KEY_CAP, &previous)) return false;
+  if (!next_child_seg(walk->store, walk->key, walk->parent_len, previous == 0U ? NULL : walk->key + walk->parent_len,
+                      previous, seg, &seg_len) ||
       !tree_fits((uint64_t)walk->parent_len, (uint64_t)seg_len, 0U, FEMU_RTDB_TREE_KEY_CAP)) {
     return false;
   }
@@ -1055,21 +1036,15 @@ static uint64_t retained_at(const femu_cow_btree_t *store, uint8_t *key, size_t 
   if (!info_at(store, key, key_len, &info)) {
     return 0U;
   }
-  uint64_t bytes = FEMU_RTDB_NODE_CHARGE_BYTES;
-  if (info.priority.kind == FEMU_RTDB_PRIORITY_STRING) {
-    bytes = sat_add(bytes, info.priority.text_len);
-  }
-  if (!info.has_children) {
-    return info.leaf.kind == FEMU_RTDB_LEAF_STRING ? sat_add(bytes, info.leaf.text_len) : bytes;
-  }
+  uint64_t bytes = rtbdata_retain_node(info.priority.kind == FEMU_RTDB_PRIORITY_STRING, info.priority.text_len,
+                                          !info.has_children && info.leaf.kind == FEMU_RTDB_LEAF_STRING, info.leaf.text_len);
+  if (!info.has_children) return bytes;
   child_walk_t walk = {store, key, key_len, 0U};
   while (child_walk_next(&walk)) {
     uint8_t name[FEMU_RTDB_TREE_KEY_CAP];
     size_t name_len = 0U;
     (void)femu_rtdb_tree_decode_key(key + key_len, walk.child_len - key_len, name, &name_len);
-    bytes = sat_add(bytes, FEMU_RTDB_KEY_CHARGE_BYTES);
-    bytes = sat_add(bytes, name_len);
-    bytes = sat_add(bytes, retained_at(store, key, walk.child_len));
+    bytes = rtbdata_retain_child(bytes, name_len, retained_at(store, key, walk.child_len));
   }
   return bytes;
 }
@@ -1084,8 +1059,7 @@ static size_t depth_at(const femu_cow_btree_t *store, uint8_t *key, size_t key_l
   size_t deepest = 0U;
   child_walk_t walk = {store, key, key_len, 0U};
   while (child_walk_next(&walk)) {
-    size_t below = 1U + depth_at(store, key, walk.child_len);
-    deepest = below > deepest ? below : deepest;
+    deepest = rtbdata_deepest_child(deepest, depth_at(store, key, walk.child_len));
   }
   return deepest;
 }
@@ -1114,45 +1088,15 @@ static const uint8_t *arena_copy(femu_arena_t *arena, const uint8_t *bytes, size
   return copy;
 }
 
-static femu_rtdb_json_t *json_text(femu_arena_t *arena, const uint8_t *text, size_t len) {
-  femu_rtdb_json_t *json = json_new(arena, FEMU_RTDB_JSON_STRING);
-  if (json != NULL) {
-    json->text = arena_copy(arena, text, len);
-    json->text_len = len;
-    if (json->text == NULL) {
-      return NULL;
-    }
-  }
-  return json;
-}
-
-static femu_rtdb_json_t *json_number(femu_arena_t *arena, femu_rtdb_number_t n) {
-  femu_rtdb_json_t *json = json_new(arena, FEMU_RTDB_JSON_NUMBER);
-  if (json != NULL) {
-    json->number = n;
-  }
-  return json;
-}
-
 static femu_rtdb_json_t *json_leaf(femu_arena_t *arena, const femu_rtdb_leaf_t *leaf) {
-  if (leaf->kind == FEMU_RTDB_LEAF_STRING) {
-    return json_text(arena, leaf->text, leaf->text_len);
-  }
-  if (leaf->kind == FEMU_RTDB_LEAF_NUMBER) {
-    return json_number(arena, leaf->number);
-  }
-  femu_rtdb_json_t *json = json_new(arena, FEMU_RTDB_JSON_BOOL);
-  if (json != NULL) {
-    json->boolean = leaf->boolean;
+  femu_rtdb_json_t *json = json_new(arena, FEMU_RTDB_JSON_NULL);
+  if (json == NULL) return NULL;
+  rtbdata_leaf_json(leaf, json);
+  if (json->kind == FEMU_RTDB_JSON_STRING) {
+    json->text = arena_copy(arena, leaf->text, leaf->text_len);
+    if (json->text == NULL) return NULL;
   }
   return json;
-}
-
-static femu_rtdb_json_t *json_priority(femu_arena_t *arena, const femu_rtdb_priority_t *prio) {
-  if (prio->kind == FEMU_RTDB_PRIORITY_STRING) {
-    return json_text(arena, prio->text, prio->text_len);
-  }
-  return json_number(arena, prio->number);
 }
 
 static int member_cmp(const void *x, const void *y) {
@@ -1163,16 +1107,15 @@ static int member_cmp(const void *x, const void *y) {
 
 /* `array_length` (node.rs:669): the length index-keyed children render as in the plain format, or 0 when they render
  * as an object: every key is a canonical index and the largest is below twice the number of children. */
-static size_t array_length(const femu_rtdb_member_t *members, size_t count) {
-  uint64_t largest = 0U;
+static size_t array_length(const femu_rtdb_member_t *members, size_t count, uint64_t bound) {
+  if (bound == 0U) return 0U;
+  uint64_t length = 0U;
   for (size_t i = 0U; i < count; i++) {
     uint64_t index = 0U;
-    if (!array_index(members[i].key, members[i].key_len, 2U * (uint64_t)count, &index)) {
-      return 0U;
-    }
-    largest = index > largest ? index : largest;
+    if (!array_index(members[i].key, members[i].key_len, bound, &index)) return 0U;
+    length = rtbdata_answer_extent(length, index, bound);
   }
-  return (size_t)largest + 1U;
+  return (size_t)length;
 }
 
 static const femu_rtdb_json_t *render_at(const femu_cow_btree_t *store, uint8_t *key, size_t key_len,
@@ -1223,8 +1166,11 @@ static const femu_rtdb_json_t *render_at(const femu_cow_btree_t *store, uint8_t 
                                          femu_rtdb_format_t format, bool shallow, femu_arena_t *arena) {
   femu_rtdb_node_info_t info;
   (void)info_at(store, key, key_len, &info);
-  bool with_priority = format == FEMU_RTDB_FORMAT_EXPORT && !shallow && info.priority.kind != FEMU_RTDB_PRIORITY_NONE;
-  femu_rtdb_json_t *priority = with_priority ? json_priority(arena, &info.priority) : NULL;
+  bool with_priority;
+  bool arrays = rtbdata_answer_tree(format, shallow, info.priority.kind, &with_priority);
+  femu_rtdb_leaf_t scalar;
+  femu_rtdb_json_t *priority = with_priority && rtbdata_priority_leaf(&info.priority, &scalar)
+                                 ? json_leaf(arena, &scalar) : NULL;
   if (with_priority && priority == NULL) {
     return NULL;
   }
@@ -1254,7 +1200,8 @@ static const femu_rtdb_json_t *render_at(const femu_cow_btree_t *store, uint8_t 
   if (members == NULL) {
     return NULL;
   }
-  size_t length = format == FEMU_RTDB_FORMAT_PLAIN && !shallow ? array_length(members, count) : 0U;
+  uint64_t bound = rtbdata_answer_bound(arrays, false, false, count, UINT64_MAX);
+  size_t length = arrays && count == 0U ? 1U : array_length(members, count, bound);
   if (length > 0U) {
     femu_rtdb_json_t *array = json_new(arena, FEMU_RTDB_JSON_ARRAY);
     const femu_rtdb_json_t **items = (const femu_rtdb_json_t **)femu_arena_calloc(arena, length, sizeof(*items));
@@ -1303,7 +1250,12 @@ static femu_rtdb_err_t render_path(const femu_rtdb_tree_t *tree, const femu_rtdb
   }
   bool found = stored_key(&tree->limits, path, key, &key_len) && info_at(&tree->store, key, key_len, &info);
   switch (tree_render_choice(found, priority, found && info.priority.kind != FEMU_RTDB_PRIORITY_NONE)) {
-    case 1: *out = json_priority(arena, &info.priority); break;
+    case 1: {
+      femu_rtdb_leaf_t scalar;
+      (void)rtbdata_priority_leaf(&info.priority, &scalar);
+      *out = json_leaf(arena, &scalar);
+      break;
+    }
     case 2: *out = render_at(&tree->store, key, key_len, format, shallow, arena); break;
     default: *out = json_new(arena, FEMU_RTDB_JSON_NULL); break;
   }
@@ -1323,17 +1275,6 @@ femu_rtdb_err_t femu_rtdb_tree_shallow(const femu_rtdb_tree_t *tree, const femu_
 
 /* --- JSON in --- */
 
-static const femu_rtdb_json_t *find_member(const femu_rtdb_json_t *object, const uint8_t *name, size_t name_len) {
-  for (size_t i = 0U; i < object->count; i++) {
-    if (femu_rtdb_bytes_is(object->members[i].key, object->members[i].key_len, name, name_len)) {
-      return object->members[i].value;
-    }
-  }
-  return NULL;
-}
-#define find_member_lit(object, name) find_member((object), FEMU_RTDB_LIT(name))
-
-
 bool femu_rtdb_json_has_server_value(const femu_rtdb_json_t *json) {
   /* The walk keeps its own stack of at most FEMU_RTDB_JSON_MAX_NESTING levels; deeper values are not read. */
   const femu_rtdb_json_t *stack[FEMU_RTDB_JSON_MAX_NESTING + 1U];
@@ -1344,20 +1285,16 @@ bool femu_rtdb_json_has_server_value(const femu_rtdb_json_t *json) {
   for (;;) {
     const femu_rtdb_json_t *top = stack[depth];
     bool container = top->kind == FEMU_RTDB_JSON_OBJECT || top->kind == FEMU_RTDB_JSON_ARRAY;
-    if (next[depth] == 0U && is_object(top) && find_member_lit(top, FEMU_RTDB_SERVER_VALUE_KEY) != NULL) {
+    if (next[depth] == 0U && is_object(top) && femu_rtdb_json_member(top, FEMU_RTDB_SERVER_VALUE_KEY) != NULL) {
       return true;
     }
-    if (!container || next[depth] >= top->count || depth >= FEMU_RTDB_JSON_MAX_NESTING) {
-      if (depth == 0U) {
-        return false;
-      }
-      depth--;
-      continue;
-    }
-    size_t index = next[depth]++;
-    stack[depth + 1U] = is_object(top) ? top->members[index].value : top->items[index];
-    next[depth + 1U] = 0U;
-    depth++;
+    size_t index;
+    rtbdata_walk_t step = rtbdata_walk_next(container ? top->count : 0U, FEMU_RTDB_JSON_MAX_NESTING, &depth,
+                                            &next[depth], &index);
+    if (step == RTB_WALK_DONE) return false;
+    if (step != RTB_WALK_DOWN) continue;
+    stack[depth] = is_object(top) ? top->members[index].value : top->items[index];
+    next[depth] = 0U;
   }
 }
 
@@ -1369,7 +1306,7 @@ static femu_rtdb_err_t placeholder_of(const femu_rtdb_json_t *sv, femu_rtdb_sv_t
   spec.text = sv->text;
   spec.text_len = sv->text_len;
   if (is_object(sv)) {
-    const femu_rtdb_json_t *increment = find_member_lit(sv, "increment");
+    const femu_rtdb_json_t *increment = femu_rtdb_json_member(sv, "increment");
     spec.members = sv->count;
     spec.has_increment = increment != NULL;
     if (increment != NULL) {
@@ -1383,22 +1320,23 @@ static femu_rtdb_err_t placeholder_of(const femu_rtdb_json_t *sv, femu_rtdb_sv_t
 /* What `resolve` (server_value.rs:26) refuses: a placeholder with a member besides `.sv` and `.priority`, or one
  * that names no server value, anywhere in `json`. A value nested deeper than the readers allow is invalid data. */
 static femu_rtdb_err_t check_server_values(const femu_rtdb_json_t *json, size_t nesting) {
-  if (nesting > FEMU_RTDB_JSON_MAX_NESTING) {
-    return FEMU_RTDB_ERR_INVALID_DATA;
-  }
-  if (json->kind == FEMU_RTDB_JSON_ARRAY) {
+  size_t below;
+  femu_rtdb_json_kind_t kind = nesting <= FEMU_RTDB_JSON_MAX_NESTING ? json->kind : FEMU_RTDB_JSON_NULL;
+  rtbdata_resolve_kind_t action = rtbdata_resolve_kind(kind, nesting, FEMU_RTDB_JSON_MAX_NESTING, &below);
+  if (action == RTB_RESOLVE_TOO_DEEP) return FEMU_RTDB_ERR_INVALID_DATA;
+  if (action == RTB_RESOLVE_ARRAY) {
     for (size_t i = 0U; i < json->count; i++) {
-      femu_rtdb_err_t err = check_server_values(json->items[i], nesting + 1U);
+      femu_rtdb_err_t err = check_server_values(json->items[i], below);
       if (err != FEMU_RTDB_OK) {
         return err;
       }
     }
     return FEMU_RTDB_OK;
   }
-  if (!is_object(json)) {
+  if (action == RTB_RESOLVE_SCALAR) {
     return FEMU_RTDB_OK;
   }
-  const femu_rtdb_json_t *sv = find_member_lit(json, FEMU_RTDB_SERVER_VALUE_KEY);
+  const femu_rtdb_json_t *sv = femu_rtdb_json_member(json, FEMU_RTDB_SERVER_VALUE_KEY);
   if (sv != NULL) {
     femu_rtdb_sv_t parsed;
     for (size_t i = 0U; i < json->count; i++) {
@@ -1409,11 +1347,11 @@ static femu_rtdb_err_t check_server_values(const femu_rtdb_json_t *json, size_t 
     if (placeholder_of(sv, &parsed) != FEMU_RTDB_OK) {
       return FEMU_RTDB_ERR_INVALID_SERVER_VALUE;
     }
-    const femu_rtdb_json_t *priority = find_member_lit(json, FEMU_RTDB_PRIORITY_KEY);
-    return priority != NULL ? check_server_values(priority, nesting + 1U) : FEMU_RTDB_OK;
+    const femu_rtdb_json_t *priority = femu_rtdb_json_member(json, FEMU_RTDB_PRIORITY_KEY);
+    return priority != NULL ? check_server_values(priority, below) : FEMU_RTDB_OK;
   }
   for (size_t i = 0U; i < json->count; i++) {
-    femu_rtdb_err_t err = check_server_values(json->members[i].value, nesting + 1U);
+    femu_rtdb_err_t err = check_server_values(json->members[i].value, below);
     if (err != FEMU_RTDB_OK) {
       return err;
     }
@@ -1429,13 +1367,15 @@ static bool fits_path_limit(const femu_rtdb_json_t *json, size_t depth, size_t b
   if (json->kind == FEMU_RTDB_JSON_ARRAY) {
     for (size_t i = 0U; i < json->count; i++) {
       size_t digits = tree_index_digits((uint64_t)i); /* the decimal digits of the index */
-      if (!fits_path_limit(json->items[i], depth + 1U, bytes + (depth > 0U ? 1U : 0U) + digits, limits)) {
+      size_t below;
+      if (!rtbdata_child_bytes(depth, bytes, digits, limits->max_path_bytes, &below) ||
+          !fits_path_limit(json->items[i], depth + 1U, below, limits)) {
         return false;
       }
     }
     return true;
   }
-  if (!is_object(json) || find_member_lit(json, FEMU_RTDB_SERVER_VALUE_KEY) != NULL) {
+  if (!is_object(json) || femu_rtdb_json_member(json, FEMU_RTDB_SERVER_VALUE_KEY) != NULL) {
     return true;
   }
   for (size_t i = 0U; i < json->count; i++) {
@@ -1444,7 +1384,9 @@ static bool fits_path_limit(const femu_rtdb_json_t *json, size_t depth, size_t b
         bytes_equal(member->key, member->key_len, FEMU_RTDB_VALUE_KEY)) {
       continue;
     }
-    if (!fits_path_limit(member->value, depth + 1U, bytes + (depth > 0U ? 1U : 0U) + member->key_len, limits)) {
+    size_t below;
+    if (!rtbdata_child_bytes(depth, bytes, member->key_len, limits->max_path_bytes, &below) ||
+        !fits_path_limit(member->value, depth + 1U, below, limits)) {
       return false;
     }
   }
@@ -1473,15 +1415,18 @@ static void merge_members(femu_rtdb_member_t *dst, const femu_rtdb_member_t *a, 
 }
 
 size_t femu_rtdb_json_sort_members(femu_rtdb_member_t *members, size_t count) {
-  femu_rtdb_member_t *spare = count > 1U ? (femu_rtdb_member_t *)malloc(count * sizeof(*members)) : NULL;
+  size_t bytes = rtbdata_array_bytes(count, sizeof(*members), SIZE_MAX);
+  femu_rtdb_member_t *spare = count > 1U && bytes > 0U ? (femu_rtdb_member_t *)malloc(bytes) : NULL;
   if (spare != NULL) {
-    for (size_t width = 1U; width < count; width *= 2U) {
-      for (size_t lo = 0U; lo < count; lo += 2U * width) {
+    for (size_t width = 1U; width < count; width = rtbdata_merge_width(width, count)) {
+      size_t lo = 0U;
+      while (lo < count) {
         uint64_t mid = 0U, hi = 0U;
         tree_merge_span((uint64_t)lo, (uint64_t)width, (uint64_t)count, &mid, &hi);
         merge_members(spare + lo, members + lo, (size_t)mid - lo, members + mid, (size_t)(hi - mid));
+        lo = (size_t)hi;
       }
-      memcpy(members, spare, count * sizeof(*members));
+      memcpy(members, spare, bytes);
     }
     free(spare);
   } else {
@@ -1489,9 +1434,11 @@ size_t femu_rtdb_json_sort_members(femu_rtdb_member_t *members, size_t count) {
     for (size_t i = 1U; i < count; i++) {
       femu_rtdb_member_t moved = members[i];
       size_t at = i;
-      while (at > 0U && member_cmp(&members[at - 1U], &moved) > 0) {
-        members[at] = members[at - 1U];
-        at--;
+      for (;;) {
+        int order = at == 0U ? 0 : member_cmp(&members[at - 1U], &moved);
+        size_t dest;
+        if (!rtbdata_insert_shift(i, order, &at, &dest)) break;
+        members[dest] = members[at];
       }
       members[at] = moved;
     }
@@ -1499,10 +1446,9 @@ size_t femu_rtdb_json_sort_members(femu_rtdb_member_t *members, size_t count) {
   /* The last of each run of equal keys stands. */
   size_t kept = 0U;
   for (size_t i = 0U; i < count; i++) {
-    if (i + 1U < count && member_cmp(&members[i], &members[i + 1U]) == 0) {
-      continue;
-    }
-    members[kept++] = members[i];
+    bool duplicate = i + 1U < count && member_cmp(&members[i], &members[i + 1U]) == 0;
+    size_t slot;
+    if (rtbdata_compact_last(count, i, duplicate, &kept, &slot)) members[slot] = members[i];
   }
   return kept;
 }
@@ -1544,85 +1490,56 @@ static femu_rtdb_number_t resolve_here(const build_t *b, const femu_rtdb_json_t 
 /* A value read as a priority once its server values are resolved (`Priority::from_json`): `null` is none, numbers
  * and strings are priorities. `resolving`: a lone placeholder stands for its number. */
 static femu_rtdb_err_t priority_of(const build_t *b, const femu_rtdb_json_t *json, bool resolving,
-                                   femu_rtdb_priority_t *out) {
+                                   bool member, femu_rtdb_priority_t *out) {
   *out = k_no_priority;
-  if (json == NULL || json->kind == FEMU_RTDB_JSON_NULL) {
-    return FEMU_RTDB_OK;
-  }
-  if (json->kind == FEMU_RTDB_JSON_NUMBER) {
-    out->kind = FEMU_RTDB_PRIORITY_NUMBER;
-    out->number = json->number;
-    return FEMU_RTDB_OK;
-  }
-  if (json->kind == FEMU_RTDB_JSON_STRING) {
+  femu_rtdb_json_kind_t kind = json == NULL ? FEMU_RTDB_JSON_NULL : json->kind;
+  size_t count = kind == FEMU_RTDB_JSON_OBJECT ? json->count : 0U;
+  const femu_rtdb_json_t *sv = resolving && count == 1U ? femu_rtdb_json_member(json, FEMU_RTDB_SERVER_VALUE_KEY) : NULL;
+  bool widen;
+  rtbdata_priority_input_t action = member_priority(kind, resolving, count, sv != NULL, member, &widen);
+  if (action == RTB_PRIO_INVALID) return FEMU_RTDB_ERR_INVALID_PRIORITY;
+  if (action == RTB_PRIO_EMPTY) return FEMU_RTDB_OK;
+  if (action == RTB_PRIO_STRING) {
     out->kind = FEMU_RTDB_PRIORITY_STRING;
     out->text = json->text;
     out->text_len = json->text_len;
-    return FEMU_RTDB_OK;
-  }
-  if (resolving && is_object(json) && json->count == 1U) {
-    const femu_rtdb_json_t *sv = find_member_lit(json, FEMU_RTDB_SERVER_VALUE_KEY);
-    if (sv != NULL) {
-      out->kind = FEMU_RTDB_PRIORITY_NUMBER;
-      out->number = resolve_here(b, sv, true);
-      return FEMU_RTDB_OK;
-    }
-  }
-  return FEMU_RTDB_ERR_INVALID_PRIORITY;
-}
-
-/* The priority a `.priority` member gives: its numbers are stored as doubles (node.rs:266-272). */
-static femu_rtdb_err_t member_priority(const build_t *b, const femu_rtdb_json_t *json, femu_rtdb_priority_t *out) {
-  femu_rtdb_err_t err = priority_of(b, json, b->base != NULL, out);
-  if (err == FEMU_RTDB_OK && out->kind == FEMU_RTDB_PRIORITY_NUMBER) {
-    out->number = femu_rtdb_number_as_priority(out->number);
-  }
-  return err;
-}
-
-static femu_rtdb_err_t emit(build_t *b, const femu_rtdb_leaf_t *leaf, const femu_rtdb_priority_t *prio) {
-  return put_node(b->out, b->rel, b->rel_len, leaf, prio);
-}
-
-static femu_rtdb_err_t emit_number(build_t *b, femu_rtdb_number_t n, const femu_rtdb_priority_t *prio) {
-  femu_rtdb_leaf_t leaf;
-  memset(&leaf, 0, sizeof(leaf));
-  leaf.kind = FEMU_RTDB_LEAF_NUMBER;
-  leaf.number = n;
-  return emit(b, &leaf, prio);
-}
-
-/* Stores the leaf `json` (a boolean, number or string) with `prio` at the current location. */
-static femu_rtdb_err_t emit_leaf(build_t *b, const femu_rtdb_json_t *json, const femu_rtdb_priority_t *prio) {
-  femu_rtdb_leaf_t leaf;
-  memset(&leaf, 0, sizeof(leaf));
-  if (json->kind == FEMU_RTDB_JSON_BOOL) {
-    leaf.kind = FEMU_RTDB_LEAF_BOOL;
-    leaf.boolean = json->boolean;
-  } else if (json->kind == FEMU_RTDB_JSON_NUMBER) {
-    leaf.kind = FEMU_RTDB_LEAF_NUMBER;
-    leaf.number = json->number;
   } else {
-    if (femu_rtdb_check_string_bytes(json->text_len, b->limits) != FEMU_RTDB_OK) {
-      return FEMU_RTDB_ERR_STRING_TOO_LONG;
-    }
-    leaf.kind = FEMU_RTDB_LEAF_STRING;
+    out->kind = FEMU_RTDB_PRIORITY_NUMBER;
+    out->number = action == RTB_PRIO_RESOLVED ? resolve_here(b, sv, true) : json->number;
+    if (widen) out->number = femu_rtdb_number_as_priority(out->number);
+  }
+  return FEMU_RTDB_OK;
+}
+
+/* Store a scalar or the numeric result of resolving a server value. */
+static femu_rtdb_err_t emit_leaf(build_t *b, const femu_rtdb_json_t *json, bool resolve,
+                                const femu_rtdb_priority_t *prio) {
+  femu_rtdb_leaf_t leaf;
+  memset(&leaf, 0, sizeof(leaf));
+  size_t len = !resolve && json->kind == FEMU_RTDB_JSON_STRING ? json->text_len : 0U;
+  femu_rtdb_err_t err = rtbdata_leaf_type(json->kind, resolve, len, b->limits->max_string_bytes, &leaf.kind);
+  if (err != FEMU_RTDB_OK) return err;
+  if (leaf.kind == FEMU_RTDB_LEAF_BOOL) {
+    leaf.boolean = json->boolean;
+  } else if (leaf.kind == FEMU_RTDB_LEAF_NUMBER) {
+    leaf.number = resolve ? resolve_here(b, json, false) : json->number;
+  } else {
     leaf.text = json->text;
     leaf.text_len = json->text_len;
   }
-  return emit(b, &leaf, prio);
+  return put_node(b->out, b->rel, b->rel_len, &leaf, prio);
 }
 
 static femu_rtdb_err_t build(build_t *b, const femu_rtdb_json_t *json, size_t depth, size_t bytes, bool *present);
 
 /* `from_entries` (node.rs:292): the child `key` of the current location. */
 static femu_rtdb_err_t build_child(build_t *b, const uint8_t *key, size_t key_len, const femu_rtdb_json_t *value,
-                                   size_t depth, size_t bytes, size_t *children) {
+                                   size_t depth, size_t bytes, size_t count, size_t *children) {
   if (femu_rtdb_validate_key(key, key_len) != FEMU_RTDB_OK) {
     return FEMU_RTDB_ERR_INVALID_KEY;
   }
-  size_t child_bytes = bytes + (depth > 0U ? 1U : 0U) + key_len;
-  if (femu_rtdb_check_path_bytes(child_bytes, b->limits) != FEMU_RTDB_OK) {
+  size_t child_bytes;
+  if (!rtbdata_child_bytes(depth, bytes, key_len, b->limits->max_path_bytes, &child_bytes)) {
     return FEMU_RTDB_ERR_PATH_TOO_LONG;
   }
   size_t rel_len = b->rel_len;
@@ -1632,57 +1549,41 @@ static femu_rtdb_err_t build_child(build_t *b, const uint8_t *key, size_t key_le
     return FEMU_RTDB_ERR_PATH_TOO_LONG;
   }
   femu_rtdb_err_t err = build(b, value, depth + 1U, child_bytes, &present);
-  b->rel_len = rel_len;
-  b->abs_len = abs_len;
-  *children += present ? 1U : 0U;
+  rtbdata_child_done(rel_len, abs_len, present, count, &b->rel_len, &b->abs_len, children);
   return err;
-}
-
-/* A node with children: its record exists only for its priority; without children a priority is refused. */
-static femu_rtdb_err_t finish_children(build_t *b, size_t children, const femu_rtdb_priority_t *prio, bool *present) {
-  *present = children > 0U;
-  switch (tree_children_priority(children > 0U, prio->kind != FEMU_RTDB_PRIORITY_NONE)) {
-    case 1: return emit(b, NULL, prio);
-    case 2: return FEMU_RTDB_ERR_INVALID_DATA;
-    default: return FEMU_RTDB_OK;
-  }
 }
 
 /* `from_object` (node.rs:255) with the server values of `resolve` read in place. */
 static femu_rtdb_err_t build_object(build_t *b, const femu_rtdb_json_t *json, size_t depth, size_t bytes,
                                     bool *present) {
-  const femu_rtdb_json_t *sv = find_member_lit(json, FEMU_RTDB_SERVER_VALUE_KEY);
-  const femu_rtdb_json_t *priority_json = find_member_lit(json, FEMU_RTDB_PRIORITY_KEY);
-  const femu_rtdb_json_t *value = find_member_lit(json, FEMU_RTDB_VALUE_KEY);
+  const femu_rtdb_json_t *sv = femu_rtdb_json_member(json, FEMU_RTDB_SERVER_VALUE_KEY);
+  const femu_rtdb_json_t *priority_json = femu_rtdb_json_member(json, FEMU_RTDB_PRIORITY_KEY);
+  const femu_rtdb_json_t *value = femu_rtdb_json_member(json, FEMU_RTDB_VALUE_KEY);
   femu_rtdb_priority_t prio;
   if (sv != NULL && b->base == NULL) {
     return FEMU_RTDB_ERR_INVALID_SERVER_VALUE;
   }
-  femu_rtdb_err_t err = member_priority(b, priority_json, &prio);
+  femu_rtdb_err_t err = priority_of(b, priority_json, b->base != NULL, true, &prio);
   if (err != FEMU_RTDB_OK) {
     return err;
   }
   if (sv != NULL) {
     /* A placeholder stands for its number, with the priority beside it. */
     *present = true;
-    return emit_number(b, resolve_here(b, sv, false), &prio);
+    return emit_leaf(b, sv, true, &prio);
   }
   if (value != NULL) {
     /* `.value` holds a leaf, with only `.priority` beside it. A placeholder there is a leaf unless it carries a
        priority of its own, which makes it an object once resolved. */
     const femu_rtdb_json_t *value_sv = is_object(value) && b->base != NULL
-                                         ? find_member_lit(value, FEMU_RTDB_SERVER_VALUE_KEY) : NULL;
+                                         ? femu_rtdb_json_member(value, FEMU_RTDB_SERVER_VALUE_KEY) : NULL;
     bool lone_placeholder = value_sv != NULL && value->count == 1U;
-    if (json->count != (priority_json != NULL ? 2U : 1U) ||
-        ((is_object(value) || value->kind == FEMU_RTDB_JSON_ARRAY) && !lone_placeholder)) {
-      return FEMU_RTDB_ERR_INVALID_DATA;
-    }
-    if (value->kind == FEMU_RTDB_JSON_NULL) {
-      *present = false;
-      return prio.kind == FEMU_RTDB_PRIORITY_NONE ? FEMU_RTDB_OK : FEMU_RTDB_ERR_INVALID_DATA;
-    }
-    *present = true;
-    return lone_placeholder ? emit_number(b, resolve_here(b, value_sv, false), &prio) : emit_leaf(b, value, &prio);
+    rtbdata_value_action_t action = rtbdata_value_action(value->kind, json->count, priority_json != NULL,
+                                                         prio.kind != FEMU_RTDB_PRIORITY_NONE, lone_placeholder, present);
+    if (action == RTB_VALUE_REFUSED) return FEMU_RTDB_ERR_INVALID_DATA;
+    if (action == RTB_VALUE_EMPTY) return FEMU_RTDB_OK;
+    if (action == RTB_VALUE_RESOLVED) return emit_leaf(b, value_sv, true, &prio);
+    return emit_leaf(b, value, false, &prio);
   }
   size_t children = 0U;
   for (size_t i = 0U; i < json->count; i++) {
@@ -1690,41 +1591,41 @@ static femu_rtdb_err_t build_object(build_t *b, const femu_rtdb_json_t *json, si
     if (bytes_equal(member->key, member->key_len, FEMU_RTDB_PRIORITY_KEY)) {
       continue;
     }
-    err = build_child(b, member->key, member->key_len, member->value, depth, bytes, &children);
+    err = build_child(b, member->key, member->key_len, member->value, depth, bytes, json->count, &children);
     if (err != FEMU_RTDB_OK) {
       return err;
     }
   }
-  return finish_children(b, children, &prio, present);
+  *present = children > 0U;
+  switch (tree_children_priority(*present, prio.kind != FEMU_RTDB_PRIORITY_NONE)) {
+    case 1: return put_node(b->out, b->rel, b->rel_len, NULL, &prio);
+    case 2: return FEMU_RTDB_ERR_INVALID_DATA;
+    default: return FEMU_RTDB_OK;
+  }
 }
 
 /* `Node::build` (node.rs:221) at a location `depth` keys below the root whose path is `bytes` long. */
 static femu_rtdb_err_t build(build_t *b, const femu_rtdb_json_t *json, size_t depth, size_t bytes, bool *present) {
-  /* A null is held to the depth limit too. */
-  if (femu_rtdb_check_depth(depth, b->limits) != FEMU_RTDB_OK) {
-    return FEMU_RTDB_ERR_PATH_TOO_DEEP;
-  }
-  *present = false;
-  if (json->kind == FEMU_RTDB_JSON_NULL) {
-    return FEMU_RTDB_OK;
-  }
-  if (is_object(json)) {
-    return build_object(b, json, depth, bytes, present);
-  }
-  if (json->kind == FEMU_RTDB_JSON_ARRAY) {
+  uint32_t maximum = b->limits->max_depth;
+  femu_rtdb_json_kind_t kind = depth <= maximum ? json->kind : FEMU_RTDB_JSON_NULL;
+  rtbdata_build_kind_t action = rtbdata_build_kind(kind, depth, maximum, present);
+  if (action == RTB_BUILD_TOO_DEEP) return FEMU_RTDB_ERR_PATH_TOO_DEEP;
+  if (action == RTB_BUILD_EMPTY) return FEMU_RTDB_OK;
+  if (action == RTB_BUILD_OBJECT) return build_object(b, json, depth, bytes, present);
+  if (action == RTB_BUILD_ARRAY) {
     size_t children = 0U;
     for (size_t i = 0U; i < json->count; i++) {
-      uint8_t digits[20];
+      uint8_t digits[20] = {0};
       size_t n = tree_index_key((uint64_t)i, digits);
-      femu_rtdb_err_t err = build_child(b, digits, n, json->items[i], depth, bytes, &children);
+      femu_rtdb_err_t err = build_child(b, digits, n, json->items[i], depth, bytes, json->count, &children);
       if (err != FEMU_RTDB_OK) {
         return err;
       }
     }
-    return finish_children(b, children, &k_no_priority, present);
+    *present = children > 0U;
+    return FEMU_RTDB_OK;
   }
-  *present = true;
-  return emit_leaf(b, json, &k_no_priority);
+  return emit_leaf(b, json, false, &k_no_priority);
 }
 
 /* `Node::from_json_owned` into `out`, a fresh store: the records of the node `json` describes for a location of
@@ -1783,10 +1684,15 @@ static bool visit_subtree_cmp(femu_slice_t key, femu_slice_t val, void *user) {
   subtree_cmp_t *cmp = (subtree_cmp_t *)user;
   uint8_t rel[FEMU_RTDB_TREE_KEY_CAP];
   femu_slice_t other;
+  size_t tail, joined;
+  if (!rtbdata_range_rebase(key.len, cmp->prefix_len, 1U, sizeof(rel), &tail, &joined)) {
+    cmp->differs = true;
+    return false;
+  }
   rel[0] = KEY_ROOT;
-  memcpy(rel + 1U, key.ptr + cmp->prefix_len, key.len - cmp->prefix_len);
+  memcpy(rel + 1U, key.ptr + cmp->prefix_len, tail);
   cmp->visited++;
-  if (!femu_btree_get(cmp->other, femu_slice_from_bytes(rel, 1U + key.len - cmp->prefix_len), &other) ||
+  if (!femu_btree_get(cmp->other, femu_slice_from_bytes(rel, joined), &other) ||
       !rec_equal(val, other)) {
     cmp->differs = true;
   }
@@ -1795,12 +1701,11 @@ static bool visit_subtree_cmp(femu_slice_t key, femu_slice_t val, void *user) {
 
 static void prefix_range(const uint8_t *key, size_t key_len, uint8_t *hi, femu_range_bound_t *start,
                          femu_range_bound_t *end) {
-  memcpy(hi, key, key_len);
-  hi[key_len] = SEG_AFTER;
+  size_t hi_len = rtbdata_range_limit(hi, key, key_len);
   start->kind = FEMU_BOUND_INCLUDED;
   start->key = femu_slice_from_bytes(key, key_len);
   end->kind = FEMU_BOUND_EXCLUDED;
-  end->key = femu_slice_from_bytes(hi, key_len + 1U);
+  end->key = femu_slice_from_bytes(hi, hi_len);
 }
 
 /* Whether the node at `key` of `store` equals the node at the root of `node` (the reference's `Node` equality:
@@ -1837,13 +1742,13 @@ typedef struct {
 
 static bool visit_graft(femu_slice_t key, femu_slice_t val, void *user) {
   graft_t *graft = (graft_t *)user;
-  size_t tail = key.len - 1U;
-  if (!tree_fits((uint64_t)graft->prefix_len, (uint64_t)tail, 0U, FEMU_RTDB_TREE_KEY_CAP)) {
+  size_t tail, joined;
+  if (!rtbdata_range_rebase(key.len, 1U, graft->prefix_len, sizeof(graft->key), &tail, &joined)) {
     graft->err = FEMU_RTDB_ERR_PATH_TOO_LONG;
     return false;
   }
   memcpy(graft->key + graft->prefix_len, key.ptr + 1U, tail);
-  graft->err = st_upsert(graft->store, graft->key, graft->prefix_len + tail, val.ptr, val.len);
+  graft->err = st_upsert(graft->store, graft->key, joined, val.ptr, val.len);
   return graft->err == FEMU_RTDB_OK;
 }
 
@@ -1864,16 +1769,11 @@ static femu_rtdb_err_t apply_value(femu_cow_btree_t *store, const uint8_t *key, 
       continue;
     }
     rec_read(rec, &info);
-    if (info.has_children) {
-      continue;
-    }
-    /* Nothing lives below a leaf, so a delete there changes nothing; a value replaces the leaf with children but
-       keeps the location's priority. */
-    if (deleting) {
-      return FEMU_RTDB_OK;
-    }
-    err = info.priority.kind == FEMU_RTDB_PRIORITY_NONE ? st_remove(store, key, lengths[i])
-                                                        : put_node(store, key, lengths[i], NULL, &info.priority);
+    rtbdata_ancestor_action_t action = rtbdata_ancestor_action(info.has_children, deleting, info.priority.kind);
+    if (action == RTB_ANCESTOR_DESCEND) continue;
+    if (action == RTB_ANCESTOR_IGNORE) return FEMU_RTDB_OK;
+    err = action == RTB_ANCESTOR_REMOVE ? st_remove(store, key, lengths[i])
+                                        : put_node(store, key, lengths[i], NULL, &info.priority);
     if (err != FEMU_RTDB_OK) {
       return err;
     }
@@ -1900,11 +1800,11 @@ static femu_rtdb_err_t apply_value(femu_cow_btree_t *store, const uint8_t *key, 
     return err;
   }
   /* A parent left without children disappears, and its priority with it. */
-  for (size_t i = ancestors; removed > 0U && i > 0U; i--) {
-    if (has_descendants(store, key, lengths[i - 1U])) {
-      break;
-    }
-    err = st_remove(store, key, lengths[i - 1U]);
+  size_t cursor = ancestors;
+  uint32_t parent_len;
+  while (rtbdata_prune_next(lengths, removed, &cursor, &parent_len)) {
+    if (has_descendants(store, key, parent_len)) break;
+    err = st_remove(store, key, parent_len);
     if (err != FEMU_RTDB_OK) {
       return err;
     }
@@ -1941,23 +1841,21 @@ static femu_rtdb_err_t check_write_path(const femu_rtdb_path_t *path, bool *is_p
   if (femu_rtdb_path_is_info(path)) {
     return FEMU_RTDB_ERR_READ_ONLY_PATH;
   }
-  for (size_t i = 0U; i + 1U < depth; i++) {
-    const uint8_t *key = NULL;
-    size_t key_len = 0U;
-    (void)femu_rtdb_path_key(path, i, &key, &key_len);
-    if (bytes_equal(key, key_len, FEMU_RTDB_PRIORITY_KEY)) {
-      return FEMU_RTDB_ERR_INVALID_PATH;
-    }
+  /* Keep walking after a bad key because an interior priority takes precedence. */
+  size_t at = 0U;
+  femu_rtdb_err_t err = FEMU_RTDB_OK;
+  for (size_t i = 0U; i < depth; i++) {
+    size_t start, len, next;
+    bool found = femu_rtdb_path_next_segment(path->text, path->len, at, &start, &len, &next);
+    bool last = i + 1U == depth;
+    bool priority = !last && found && bytes_equal(path->text + start, len, FEMU_RTDB_PRIORITY_KEY);
+    bool valid = err == FEMU_RTDB_OK && found && !priority && !(last && *is_priority) &&
+                 femu_rtdb_validate_key(path->text + start, len) == FEMU_RTDB_OK;
+    err = rtbdata_write_component(err, priority, last, *is_priority, valid);
+    if (err == FEMU_RTDB_ERR_INVALID_PATH) break;
+    at = next;
   }
-  for (size_t i = 0U; i < depth - (*is_priority ? 1U : 0U); i++) {
-    const uint8_t *key = NULL;
-    size_t key_len = 0U;
-    (void)femu_rtdb_path_key(path, i, &key, &key_len);
-    if (femu_rtdb_validate_key(key, key_len) != FEMU_RTDB_OK) {
-      return FEMU_RTDB_ERR_INVALID_KEY;
-    }
-  }
-  return FEMU_RTDB_OK;
+  return err;
 }
 
 /* A write to a path longer than the path limit, where nothing is stored: a value is refused, a null is held to the
@@ -1965,13 +1863,7 @@ static femu_rtdb_err_t check_write_path(const femu_rtdb_path_t *path, bool *is_p
 static femu_rtdb_err_t write_beyond_limit(const femu_rtdb_limits_t *limits, const femu_rtdb_json_t *value,
                                           size_t depth) {
   femu_rtdb_err_t err = check_server_values(value, 0U);
-  if (err != FEMU_RTDB_OK) {
-    return err;
-  }
-  if (value->kind != FEMU_RTDB_JSON_NULL) {
-    return FEMU_RTDB_ERR_PATH_TOO_LONG;
-  }
-  return femu_rtdb_check_depth(depth, limits);
+  return rtbdata_unstored_write(err, value->kind, depth, limits->max_depth);
 }
 
 /* `prepare` for a `.priority` path (tree.rs:162-176). */
@@ -1996,7 +1888,7 @@ static femu_rtdb_err_t prepare_priority(const femu_rtdb_tree_t *tree, const uint
   b->abs_len = parent_len;
   memcpy(b->abs, parent, parent_len);
   /* A priority written to its own path keeps its type. */
-  err = priority_of(b, value, true, &pending->priority);
+  err = priority_of(b, value, true, false, &pending->priority);
   free(b);
   pending->active = err == FEMU_RTDB_OK && !priority_equal(&pending->priority, &info.priority);
   return err;
@@ -2096,11 +1988,10 @@ femu_rtdb_err_t femu_rtdb_tree_set_child(femu_rtdb_tree_t *tree, const femu_rtdb
        as those of a parent: none of them is the last key. */
     err = femu_rtdb_path_child(path, (const uint8_t *)"k", 1U, child) == FEMU_RTDB_OK
             ? check_write_path(child, &is_priority) : FEMU_RTDB_ERR_PATH_TOO_LONG;
-    if (err == FEMU_RTDB_OK && bytes_equal(key, key_len, FEMU_RTDB_PRIORITY_KEY)) {
-      err = FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE;
-    } else if (err == FEMU_RTDB_OK || err == FEMU_RTDB_ERR_PATH_TOO_LONG) {
-      err = write_beyond_limit(&tree->limits, value, femu_rtdb_path_depth(path) + 1U);
-    }
+    bool check_value;
+    bool priority = err == FEMU_RTDB_OK && bytes_equal(key, key_len, FEMU_RTDB_PRIORITY_KEY);
+    err = rtbdata_oversize_child(err, priority, &check_value);
+    if (check_value) err = write_beyond_limit(&tree->limits, value, femu_rtdb_path_depth(path) + 1U);
   }
   free(child);
   return err;
@@ -2122,12 +2013,18 @@ femu_rtdb_err_t femu_rtdb_tree_update_parsed(femu_rtdb_tree_t *tree, const femu_
   if (err == FEMU_RTDB_OK) {
     femu_cow_btree_t fork;
     femu_btree_fork_view(&tree->store, &fork);
-    for (size_t i = 0U; i < count && err == FEMU_RTDB_OK; i++) {
-      err = write_entry(tree, &fork, paths[i], values[i], context, NULL, &pending[i]);
-    }
-    /* Priorities go last, after the values at their level; a node the update empties keeps no priority. */
-    for (size_t i = 0U; i < count && err == FEMU_RTDB_OK; i++) {
-      err = write_pending(tree, &fork, paths[i], &pending[i]);
+    /* Prepare priorities against the original tree, then apply them to the completed value pass. */
+    size_t cursor = 0U, i;
+    rtbdata_write_phase_t phase = RTB_WRITE_VALUE;
+    for (;;) {
+      phase = rtbdata_write_next(phase, count, err == FEMU_RTDB_OK, &cursor, &i);
+      if (phase == RTB_WRITE_VALUE) {
+        err = write_entry(tree, &fork, paths[i], values[i], context, NULL, &pending[i]);
+      } else if (phase == RTB_WRITE_PRIORITY) {
+        err = write_pending(tree, &fork, paths[i], &pending[i]);
+      } else {
+        break;
+      }
     }
     err = finish_write(tree, &fork, err);
   }
@@ -2146,7 +2043,8 @@ femu_rtdb_err_t femu_rtdb_tree_update(femu_rtdb_tree_t *tree, const femu_rtdb_pa
   const femu_rtdb_path_t **joined = (const femu_rtdb_path_t **)step_alloc_array(count, sizeof(*joined));
   const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)step_alloc_array(count, sizeof(*values));
   femu_rtdb_err_t err = paths != NULL && joined != NULL && values != NULL ? FEMU_RTDB_OK : FEMU_RTDB_ERR_OOM;
-  for (size_t i = 0U; i < count && err == FEMU_RTDB_OK; i++) {
+  size_t cursor = 0U, i;
+  while (rtbdata_write_next(RTB_WRITE_JOIN, count, err == FEMU_RTDB_OK, &cursor, &i) == RTB_WRITE_JOIN) {
     err = femu_rtdb_path_join_parse(base, entries[i].path, entries[i].path_len, &tree->limits, &paths[i]);
     joined[i] = &paths[i];
     values[i] = entries[i].value;

@@ -21,7 +21,7 @@ _Static_assert(sizeof(outstanding_id_t) <= 64U, "an outstanding id fits 64 bytes
 /* femu_ps_stream_size_bound saturates in 64 bits, which is size_t's width. */
 _Static_assert(SIZE_MAX == UINT64_MAX, "size_t has 64 bits");
 
-struct femu_ps_stream {
+struct _plain femu_ps_stream {
   femu_ps_service_t *svc;
   bool opened;
   bool delivered; /* a response went out (a strict half-close then ends the stream) */
@@ -52,7 +52,8 @@ void femu_ps_stream_free(femu_ps_stream_t *stream) {
 bool femu_ps_stream_opened(const femu_ps_stream_t *stream) { return stream->opened; }
 
 femu_slice_t femu_ps_stream_subscription(const femu_ps_stream_t *stream) {
-  return femu_slice_from_bytes(stream->subscription, stream->subscription_len);
+  femu_slice_t name = {stream->subscription, stream->subscription_len};
+  return name;
 }
 
 static bool fail_text(femu_ps_grpc_reply_t *reply, uint32_t status, const char *message) {

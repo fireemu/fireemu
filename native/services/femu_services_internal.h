@@ -12,6 +12,12 @@
 #include "femu_crypto.h"
 #include "femu_storage_pal.h"
 #include "femu_tx_pal.h"
+#include "femu_svc_buffer.h"
+#include "femu_svc_query.h"
+#include "femu_svc_form_codec.h"
+#include "femu_svc_ascii.h"
+#include "femu_svc_decimal.h"
+#include "femu_tail_sbuf_qparam.h"
 
 bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *arena,
                               uint32_t *status, const char **message);
@@ -29,7 +35,10 @@ typedef struct {
 static inline void femu_sbuf_init(femu_sbuf_t *b, femu_arena_t *arena, size_t init_cap) {
   memset(b, 0, sizeof(*b));
   b->arena = arena;
-  if (init_cap > 0U) {
+  uint32_t plan = femu_tail_sbuf_init_cap(init_cap, PTRDIFF_MAX);
+  if (plan == 2U) {
+    b->oom = true;
+  } else if (plan == 1U) {
     b->buf = (uint8_t *)malloc(init_cap);
     if (b->buf == NULL) b->oom = true;
     else b->cap = init_cap;
@@ -44,27 +53,14 @@ static inline void femu_sbuf_free(femu_sbuf_t *b) {
 }
 
 static inline bool femu_sbuf_put(femu_sbuf_t *b, const void *src, size_t n) {
-  if (b->oom) return false;
-  if (n == 0U) return true;
-  if (n > SIZE_MAX - b->len) {
+  uint32_t action = femu_svc_append_action(b->oom, b->len, b->cap, n, PTRDIFF_MAX);
+  if (action == 0U) {
     b->oom = true;
     return false;
   }
-  size_t need = b->len + n;
-  /* No single allocation can support pointer differences beyond PTRDIFF_MAX. */
-  if (need > PTRDIFF_MAX) {
-    b->oom = true;
-    return false;
-  }
-  if (need > b->cap) {
-    size_t ncap = b->cap == 0U ? 256U : b->cap;
-    while (ncap < need) {
-      if (ncap > PTRDIFF_MAX / 2U) {
-        ncap = need;
-        break;
-      }
-      ncap *= 2U;
-    }
+  if (action == 1U) return true;
+  if (action == 3U) {
+    size_t ncap = (size_t)femu_svc_grow(b->cap, b->len + n, PTRDIFF_MAX);
     uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
     if (nb == NULL) {
       b->oom = true;
@@ -91,20 +87,21 @@ static inline bool femu_sbuf_put_json_str(femu_sbuf_t *b, femu_slice_t s) {
   memset(&jv, 0, sizeof(jv));
   jv.kind = FEMU_JSON_STRING;
   jv.u.str_val = s;
-  femu_slice_t encoded;
-  if (femu_json_write(&jv, b->arena, &encoded) != FEMU_JSON_OK) {
-    b->oom = true;
-    return false;
-  }
-  return femu_sbuf_put(b, encoded.ptr, encoded.len);
+  femu_slice_t encoded = femu_slice_from_bytes(NULL, 0U);
+  femu_json_err_t err = femu_json_write(&jv, b->arena, &encoded);
+  bool put_ok = err == FEMU_JSON_OK && femu_sbuf_put(b, encoded.ptr, encoded.len);
+  uint32_t res = femu_tail_sbuf_put_json_result((uint32_t)err, (uint32_t)FEMU_JSON_OK, put_ok);
+  if (res == 0U) b->oom = true;
+  return res == 2U;
 }
 
 static inline bool femu_sbuf_finish_arena(femu_sbuf_t *b, femu_slice_t *out) {
-  if (b->oom) {
+  size_t bytes = (size_t)femu_svc_finish_size(b->oom, b->len, SIZE_MAX);
+  if (!bytes) {
     femu_sbuf_free(b);
     return false;
   }
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(b->arena, b->len + 1U);
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(b->arena, bytes);
   if (dst == NULL) {
     femu_sbuf_free(b);
     return false;
@@ -120,7 +117,8 @@ static inline bool femu_sbuf_finish_arena(femu_sbuf_t *b, femu_slice_t *out) {
 bool fs_database_exists_unprompted(const femu_services_t *svc, femu_slice_t db);
 
 static inline femu_slice_t femu_svc_arena_dup(femu_arena_t *arena, femu_slice_t s) {
-  uint8_t *p = (uint8_t *)femu_arena_alloc(arena, s.len == 0U ? 1U : s.len);
+  size_t bytes = femu_tail_sbuf_arena_dup_bytes(s.len, SIZE_MAX);
+  uint8_t *p = bytes ? (uint8_t *)femu_arena_alloc(arena, bytes) : NULL;
   if (p == NULL) return femu_slice_from_bytes(NULL, 0U);
   if (s.len > 0U) memcpy(p, s.ptr, s.len);
   return femu_slice_from_bytes(p, s.len);
@@ -134,34 +132,14 @@ typedef struct {
   size_t count;
 } femu_qparams_t;
 
-static inline int femu_svc_hex_nibble(uint8_t c) {
-  if (c >= '0' && c <= '9') return (int)(c - '0');
-  if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-  if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
-  return -1;
-}
-
 static inline bool femu_svc_percent_decode_bytes(femu_slice_t in,
                                               bool plus_as_space,
                                               femu_arena_t *arena,
                                               femu_slice_t *out) {
   uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, in.len == 0U ? 1U : in.len);
   if (dst == NULL) return false;
-  size_t o = 0U;
-  for (size_t i = 0U; i < in.len; i++) {
-    if (in.ptr[i] == '%') {
-      if (i + 2U >= in.len) return false;
-      int hi = femu_svc_hex_nibble(in.ptr[i + 1U]);
-      int lo = femu_svc_hex_nibble(in.ptr[i + 2U]);
-      if (hi < 0 || lo < 0) return false;
-      dst[o++] = (uint8_t)((hi << 4) | lo);
-      i += 2U;
-    } else if (plus_as_space && in.ptr[i] == '+') {
-      dst[o++] = ' ';
-    } else {
-      dst[o++] = in.ptr[i];
-    }
-  }
+  size_t o;
+  if (!femu_svc_decode_form(in.ptr, in.len, plus_as_space, dst, &o)) return false;
   *out = femu_slice_from_bytes(dst, o);
   return true;
 }
@@ -178,32 +156,24 @@ static inline bool femu_svc_percent_decode_ex(femu_slice_t in,
 }
 
 static inline bool femu_svc_percent_encode(femu_slice_t in, femu_arena_t *arena, femu_slice_t *out) {
-  static const char k_hex[] = "0123456789ABCDEF";
   femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, in.len * 3U + 8U);
+  femu_sbuf_init(&b, arena, (size_t)femu_svc_escape_capacity(in.len, SIZE_MAX));
   for (size_t i = 0U; i < in.len; i++) {
-    uint8_t c = in.ptr[i];
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-        c == '-' || c == '_' || c == '.' || c == '~') {
-      (void)femu_sbuf_put_byte(&b, c);
-    } else {
-      uint8_t esc[3] = {'%', (uint8_t)k_hex[c >> 4U], (uint8_t)k_hex[c & 0x0FU]};
-      (void)femu_sbuf_put(&b, esc, 3U);
-    }
+    uint8_t bytes[3];
+    size_t width = femu_svc_encode_form_byte(bytes, in.ptr[i]);
+    if (femu_tail_percent_encode_step(i, in.len, width)) (void)femu_sbuf_put(&b, bytes, width);
   }
   return femu_sbuf_finish_arena(&b, out);
 }
 
 /* Take a nonempty form query pair, leaving any following bytes for the next call. */
 static inline bool femu_svc_take_qparam(femu_slice_t *raw, femu_slice_t *pair) {
-  size_t start = 0U;
-  while (start < raw->len && raw->ptr[start] == '&') start++;
+  size_t start = femu_svc_form_start(raw->ptr, raw->len);
   if (start == raw->len) {
     raw->len = 0U;
     return false;
   }
-  size_t end = start;
-  while (end < raw->len && raw->ptr[end] != '&') end++;
+  size_t end = femu_svc_find(raw->ptr, start, raw->len, '&');
   *pair = femu_slice_from_bytes(raw->ptr + start, end - start);
   raw->ptr += end;
   raw->len -= end;
@@ -211,28 +181,30 @@ static inline bool femu_svc_take_qparam(femu_slice_t *raw, femu_slice_t *pair) {
 }
 
 static inline size_t femu_svc_count_qparams(femu_slice_t raw) {
-  size_t count = 0U;
-  femu_slice_t pair;
-  while (femu_svc_take_qparam(&raw, &pair)) count++;
-  return count;
+  return femu_svc_form_count(raw.ptr, raw.len);
 }
 
 static inline size_t femu_svc_parse_qparams_into(femu_slice_t qraw, femu_arena_t *arena, femu_slice_t *keys,
                                                   femu_slice_t *vals, size_t capacity) {
   size_t count = 0U;
   femu_slice_t pair;
-  while (count < capacity && femu_svc_take_qparam(&qraw, &pair)) {
-    size_t eq = 0U;
-    while (eq < pair.len && pair.ptr[eq] != '=') eq++;
+  for (;;) {
+    size_t next_count = count;
+    bool took = count < capacity && femu_svc_take_qparam(&qraw, &pair);
+    if (!femu_tail_qparam_loop_action(count, capacity, took, &next_count)) break;
+    size_t eq;
+    size_t value = femu_svc_form_value(pair.ptr, pair.len, &eq);
+    size_t vlen = 0U;
     femu_slice_t rk = femu_slice_from_bytes(pair.ptr, eq);
-    femu_slice_t rv = eq < pair.len ? femu_slice_from_bytes(pair.ptr + eq + 1U, pair.len - eq - 1U)
-                                    : femu_slice_from_bytes((const uint8_t *)"", 0U);
+    femu_slice_t rv = femu_tail_qparam_value_slice(eq, value, pair.len, &vlen)
+                          ? femu_slice_from_bytes(pair.ptr + value, vlen)
+                          : femu_slice_from_bytes((const uint8_t *)"", 0U);
     femu_slice_t dk = rk, dv = rv;
     (void)femu_svc_percent_decode_ex(rk, true, arena, &dk);
     (void)femu_svc_percent_decode_ex(rv, true, arena, &dv);
     keys[count] = dk;
     vals[count] = dv;
-    count++;
+    count = next_count;
   }
   return count;
 }
@@ -243,26 +215,21 @@ static inline void femu_svc_parse_qparams(femu_slice_t qraw, femu_arena_t *arena
 }
 
 static inline bool femu_svc_get_qparam(const femu_qparams_t *qp, const char *name, femu_slice_t *out) {
-  for (size_t i = 0U; i < qp->count; i++) {
-    if (femu_slice_eq(qp->keys[i], femu_slice_from_cstr(name))) {
+  for (size_t i = 0U;; i++) {
+    bool matched = i < qp->count && femu_slice_eq(qp->keys[i], femu_slice_from_cstr(name));
+    uint32_t step = femu_tail_qparam_lookup_step(i, qp->count, matched);
+    if (step == 0U) return false;
+    if (step == 1U) {
       *out = qp->vals[i];
       return true;
     }
   }
-  return false;
 }
 
 static inline bool femu_svc_parse_u64_strict(femu_slice_t s, uint64_t *out) {
-  if (s.len == 0U) return false;
-  uint64_t v = 0ULL;
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t c = s.ptr[i];
-    if (c < '0' || c > '9') return false;
-    uint64_t d = (uint64_t)(c - '0');
-    if (v > (UINT64_MAX - d) / 10ULL) return false;
-    v = v * 10ULL + d;
-  }
-  *out = v;
+  uint64_t value;
+  if (!femu_svc_decimal_bounded(s.ptr, 0U, s.len, UINT64_MAX, &value)) return false;
+  *out = value;
   return true;
 }
 

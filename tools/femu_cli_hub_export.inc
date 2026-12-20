@@ -4,6 +4,9 @@
 #include "femu_storage_versions.h"
 #include "femu_rtdb_rest.h"
 #include "femu_ps_rest_json.h"
+#include "femu_svc_ascii.h"
+#include "femu_cli_export_policy.h"
+#include "femu_cli_export_blob.h"
 
 typedef struct {
   femu_arena_t arena;
@@ -14,12 +17,12 @@ typedef struct {
 } hub_stage_t;
 
 static int hub_dir(int parent, const char *name) {
-  if (!*name || strchr(name, '/') || mkdirat(parent, name, 0700)) return -1;
+  if (!hub_entry_name((const uint8_t *)name, strlen(name), true) || mkdirat(parent, name, 0700)) return -1;
   return openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
 static bool hub_file(int parent, const char *name, femu_slice_t data) {
-  return !strchr(name, '/') && artifact_write_at(parent, name, data);
+  return hub_entry_name((const uint8_t *)name, strlen(name), false) && artifact_write_at(parent, name, data);
 }
 
 static const char *hub_auth(hub_stage_t *stage, int root, const femu_services_t *svc) {
@@ -28,7 +31,8 @@ static const char *hub_auth(hub_stage_t *stage, int root, const femu_services_t 
   char config[256];
   const char *error = femu_auth_artifact_export_project(svc, &stage->arena, &project);
   if (error) return error;
-  if (project.sidecar.len > AUTH_ARTIFACT_MAX_FILE) return "Auth project settings exceed the supported file size";
+  uint32_t sidecar = hub_auth_sidecar(project.sidecar.len, AUTH_ARTIFACT_MAX_FILE);
+  if (sidecar == HUB_SIDECAR_TOO_LARGE) return "Auth project settings exceed the supported file size";
   error = femu_auth_artifact_export_accounts(svc, &stage->arena, &accounts);
   if (error) return error;
   int auth = hub_dir(root, k_artifact_auth);
@@ -36,7 +40,7 @@ static const char *hub_auth(hub_stage_t *stage, int root, const femu_services_t 
   bool ok = artifact_write_project_json(&project, config, sizeof(config)) &&
             hub_file(auth, k_artifact_accounts, accounts) &&
             hub_file(auth, k_artifact_config, femu_slice_from_cstr(config)) &&
-            (!project.sidecar.len || hub_file(auth, k_artifact_settings, project.sidecar));
+            (sidecar == HUB_SKIP_SIDECAR || hub_file(auth, k_artifact_settings, project.sidecar));
   close(auth);
   return ok ? NULL : "cannot write Auth artifacts";
 }
@@ -55,23 +59,21 @@ static const char *hub_write_auth_only(int root, void *ctx) {
 static bool hub_collect_doc(femu_slice_t key, femu_slice_t value, void *ctx) {
   hub_stage_t *stage = ctx;
   if (key.len < 10 || memcmp(key.ptr, "projects/", 9)) return true;
-  const uint8_t *slash = memchr(key.ptr + 9, '/', key.len - 9);
+  size_t slash = femu_svc_find(key.ptr, 9, key.len, '/');
   stage->failed = true;
-  const uint8_t *end = key.ptr + key.len;
-  if (!slash || end - slash <= 11 || memcmp(slash, "/databases/", 11)) return false;
-  const uint8_t *db = slash + 11;
-  const uint8_t *docs = memchr(db, '/', (size_t)(end - db));
-  if (!docs || docs == db || end - docs <= 11 || memcmp(docs, "/documents/", 11) || stage->count >= stage->capacity)
-    return false;
+  size_t app_len;
+  size_t db = hub_database_start(key.len, slash, &app_len);
+  if (db == key.len || memcmp(key.ptr + slash, "/databases/", 11)) return false;
+  size_t docs = femu_svc_find(key.ptr, db, key.len, '/');
+  size_t prefix = hub_document_start(key.len, db, docs, stage->count, stage->capacity);
+  if (prefix == key.len || memcmp(key.ptr + docs, "/documents/", 11)) return false;
   femu_fs_managed_doc_t *doc = &stage->docs[stage->count++];
-  size_t project_len = (size_t)(slash - key.ptr) - 9;
-  uint8_t *app = femu_arena_alloc(&stage->arena, project_len + 4);
+  uint8_t *app = femu_arena_alloc(&stage->arena, app_len);
   if (!app) return false;
   memcpy(app, "dev~", 4);
-  memcpy(app + 4, key.ptr + 9, project_len);
-  doc->project = femu_slice_from_bytes(app, project_len + 4);
-  doc->database = femu_slice_from_bytes(db, (size_t)(docs - db));
-  size_t prefix = (size_t)(docs - key.ptr) + 11;
+  memcpy(app + 4, key.ptr + 9, app_len - 4);
+  doc->project = femu_slice_from_bytes(app, app_len);
+  doc->database = femu_slice_from_bytes(key.ptr + db, docs - db);
   doc->rel_path = femu_slice_from_bytes(key.ptr + prefix, key.len - prefix);
   stage->failed = !femu_fs_managed_decode_doc(key, value, &stage->arena, &doc->fields_map);
   return !stage->failed;
@@ -92,11 +94,9 @@ static bool hub_section(hub_stage_t *stage, int root, femu_slice_t db, const fem
     size_t len = strlen(path);
     path[len++] = '_';
     for (size_t i = 0; i < db.len; ++i) {
-      uint8_t c = db.ptr[i];
-      if ((c & 0xc0) == 0x80) continue;
-      if (len >= NAME_MAX) return false;
-      path[len++] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '-' ? (char)c : '_';
+      int32_t c = hub_named_step(db.ptr[i], len, NAME_MAX);
+      if (c < 0) return false;
+      if (c) path[len++] = (char)c;
     }
     path[len] = 0;
     char metadata[NAME_MAX + 64];
@@ -113,9 +113,11 @@ static bool hub_section(hub_stage_t *stage, int root, femu_slice_t db, const fem
   size_t count;
   uint64_t documents, bytes;
   /* Emulator sections carry the database in the manifest. Suppress the managed key's database field. */
+  /* Hub suite exports record the framed LevelDB output file length in overall_export_metadata field 4. */
   if (!femu_fs_managed_encode_export(femu_slice_from_cstr("firestore_export"), femu_slice_from_cstr("(default)"),
       NULL, 0, NULL, 0,
-      micros, micros, docs, n, arena, &files, &count, &documents, &bytes) || count != 3 || documents != n) return false;
+      micros, micros, docs, n, true, arena, &files, &count, &documents, &bytes) ||
+      !hub_section_shape(count, documents, n)) return false;
   int fs = hub_dir(root, path);
   int ns = fs < 0 ? -1 : hub_dir(fs, "all_namespaces");
   int kinds = ns < 0 ? -1 : hub_dir(ns, "all_kinds");
@@ -128,7 +130,7 @@ static bool hub_section(hub_stage_t *stage, int root, femu_slice_t db, const fem
   return ok;
 }
 
-static int hub_database_cmp(const void *a, const void *b) {
+static int hub_name_cmp(const void *a, const void *b) {
   return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
 }
 
@@ -147,7 +149,9 @@ static bool hub_firestore(hub_stage_t *stage, int root, femu_server_t *srv, femu
   size_t cursor = 0;
   femu_slice_t db;
   while (femu_fs_admin_next_database(&srv->services, &cursor, &db)) {}
-  femu_slice_t *names = femu_arena_calloc(&stage->arena, cursor + stage->count + 1, sizeof(*names));
+  size_t slots = hub_name_slots(cursor, stage->count, SIZE_MAX);
+  if (!slots) return false;
+  femu_slice_t *names = femu_arena_calloc(&stage->arena, slots, sizeof(*names));
   if (!names) return false;
   size_t count = 0;
   names[count++] = def;
@@ -156,7 +160,7 @@ static bool hub_firestore(hub_stage_t *stage, int root, femu_server_t *srv, femu
   for (size_t i = 0; i < stage->count; ++i)
     if (!i || !femu_slice_eq(stage->docs[i].database, stage->docs[i - 1].database))
       names[count++] = stage->docs[i].database;
-  qsort(names, count, sizeof(*names), hub_database_cmp);
+  qsort(names, count, sizeof(*names), hub_name_cmp);
   size_t doc = 0;
   for (size_t i = 0; i < count; ++i) {
     db = names[i];
@@ -178,11 +182,11 @@ static bool hub_database(hub_stage_t *stage, int dir, const femu_rtdb_db_t *db) 
     femu_rtdb_path_t path = {0};
     femu_rtdb_text_t text = {0};
     char file[NAME_MAX + 1];
-    if (!tree || name.len > NAME_MAX - 5 || memchr(name.ptr, 0, name.len)) return false;
+    if (!tree || (name.len && !suite_path_bytes(name.ptr, name.len, NAME_MAX - 5))) return false;
     snprintf(file, sizeof(file), "%.*s.json", (int)name.len, (const char *)name.ptr);
     bool ok = femu_rtdb_json_output(tree, &path, FEMU_RTDB_FORMAT_EXPORT, &stage->arena, &json) == FEMU_RTDB_OK &&
               femu_rtdb_json_render(json, FEMU_RTDB_JSON_COMPACT, &text) &&
-              ((text.len == 4 && !memcmp(text.bytes, "null", 4)) ||
+              ((text.len && hub_null_namespace(text.bytes, text.len)) ||
                hub_file(dir, file, femu_slice_from_bytes(text.bytes, text.len)));
     femu_rtdb_text_free(&text);
     if (!ok) return false;
@@ -199,24 +203,13 @@ typedef struct {
   bool failed;
 } hub_storage_t;
 
-static int hub_name_cmp(const void *a, const void *b) {
-  return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
-}
-
 /* The reference's blob_id hashes each zero-terminated name and the little-endian generation. */
 static void hub_blob_id(char id[33], femu_slice_t bucket, femu_slice_t name, uint64_t generation) {
-  uint64_t hashes[] = {UINT64_C(0xcbf29ce484222325), UINT64_C(0x9e3779b97f4a7c15)};
-  femu_slice_t parts[] = {bucket, name};
-  for (size_t i = 0; i < 2; ++i) {
-    for (size_t j = 0; j < 2; ++j) {
-      for (size_t k = 0; k < parts[j].len; ++k)
-        hashes[i] = (hashes[i] ^ parts[j].ptr[k]) * UINT64_C(0x100000001b3);
-      hashes[i] *= UINT64_C(0x100000001b3);
-    }
-    for (unsigned shift = 0; shift < 64; shift += 8)
-      hashes[i] = (hashes[i] ^ (uint8_t)(generation >> shift)) * UINT64_C(0x100000001b3);
-  }
-  snprintf(id, 33, "%016" PRIx64 "%016" PRIx64, hashes[0], hashes[1]);
+  const uint8_t *b = bucket.len ? bucket.ptr : (const uint8_t *)"";
+  const uint8_t *n = name.len ? name.ptr : (const uint8_t *)"";
+  uint64_t first = hub_blob_value(UINT64_C(0xcbf29ce484222325), b, bucket.len, n, name.len, generation);
+  uint64_t second = hub_blob_value(UINT64_C(0x9e3779b97f4a7c15), b, bucket.len, n, name.len, generation);
+  snprintf(id, 33, "%016" PRIx64 "%016" PRIx64, first, second);
 }
 
 static bool hub_json_file(int dir, const char *name, const femu_ps_jv_t *json) {
@@ -246,8 +239,8 @@ static bool hub_field_config(hub_stage_t *stage, int root, const femu_services_t
       femu_ps_jv_t *item = femu_ps_jv_obj(arena);
       if (!femu_ps_jv_put(item, "collectionGroup", femu_ps_jv_cstr(arena, field->group)) ||
           !femu_ps_jv_put(item, "field", femu_ps_jv_cstr(arena, field->field)) || !femu_ps_jv_push(fields, item)) return false;
+      version = hub_ttl_version(version, *field->offset != 0);
       if (*field->offset) {
-        version = 2;
         if (!femu_ps_jv_put(item, "expirationOffset", femu_ps_jv_cstr(arena, field->offset))) return false;
       }
     }
@@ -257,10 +250,11 @@ static bool hub_field_config(hub_stage_t *stage, int root, const femu_services_t
 }
 
 static bool hub_save_object(hub_storage_t *store, femu_slice_t key, femu_slice_t record, femu_arena_t *arena) {
-  const uint8_t *slash = memchr(key.ptr + 4, '/', key.len - 4);
-  if (!slash) return false;
-  femu_slice_t bucket = femu_slice_from_bytes(key.ptr + 4, (size_t)(slash - key.ptr) - 4);
-  femu_slice_t name = femu_slice_from_bytes(slash + 1, key.len - bucket.len - 5);
+  if (key.len < 4) return false;
+  size_t slash = femu_svc_find(key.ptr, 4, key.len, '/'), bucket_len, name_len;
+  if (!hub_object_parts(key.len, slash, &bucket_len, &name_len)) return false;
+  femu_slice_t bucket = femu_slice_from_bytes(key.ptr + 4, bucket_len);
+  femu_slice_t name = femu_slice_from_bytes(key.ptr + slash + 1, name_len);
   store->names[store->count++] = bucket;
   femu_json_val_t root;
   femu_slice_t bytes;
@@ -284,20 +278,20 @@ static bool hub_save_object(hub_storage_t *store, femu_slice_t key, femu_slice_t
   for (size_t i = 0; i < 3; ++i) {
     const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(numbers[i]));
     uint64_t number;
-    if (!v || v->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(v->u.str_val, &number) || number > INT64_MAX ||
-        !femu_ps_jv_put(obj, numbers[i], femu_ps_jv_int(arena, (int64_t)number))) return false;
+    if (!v || v->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(v->u.str_val, &number)) return false;
+    uint32_t action = hub_object_number(i, number, bytes.len);
+    if (action == HUB_NUMBER_INVALID || !femu_ps_jv_put(obj, numbers[i], femu_ps_jv_int(arena, (int64_t)number)) ||
+        action == HUB_SIZE_MISMATCH) return false;
     if (!i) generation = number;
-    if (i == 2 && number != bytes.len) return false;
   }
   const femu_json_val_t *list = femu_json_object_get(&root, femu_slice_from_cstr("downloadTokens"));
   if (list && list->kind == FEMU_JSON_STRING) {
     femu_slice_t s = list->u.str_val;
     while (s.len) {
-      const uint8_t *comma = memchr(s.ptr, ',', s.len);
-      size_t n = comma ? (size_t)(comma - s.ptr) : s.len;
+      size_t n = femu_svc_find(s.ptr, 0, s.len, ',');
       if (!femu_ps_jv_push(tokens, femu_ps_jv_str(arena, femu_slice_from_bytes(s.ptr, n)))) return false;
-      if (!comma) break;
-      s = femu_slice_from_bytes(comma + 1, s.len - n - 1);
+      if (n == s.len) break;
+      s = femu_slice_from_bytes(s.ptr + n + 1, s.len - n - 1);
     }
   }
   const femu_json_val_t *meta = femu_json_object_get(&root, femu_slice_from_cstr("metadata"));
@@ -322,18 +316,22 @@ static bool hub_storage_visit(femu_slice_t key, femu_slice_t value, void *ctx) {
   hub_storage_t *store = ctx;
   if (key.len <= 4) return true;
   femu_hub_omissions_t *lost = store->stage->lost;
-  if (!memcmp(key.ptr, "ver/", 4)) {
+  uint32_t kind = hub_entry_kind(key.ptr, key.len);
+  if (kind == HUB_ENTRY_VERSION) {
     ++lost->noncurrent;
-  } else if (!memcmp(key.ptr, "bkt/", 4)) {
+  } else if (kind == HUB_ENTRY_BUCKET) {
     femu_st_bucket_conf_t conf;
     if (!femu_st_bucket_conf_parse(value, &store->stage->arena, &conf)) {
       store->failed = true;
       return false;
     }
-    if (conf.versioning >= 0) ++lost->versioned;
-    if (conf.label_count || conf.metageneration > 1) ++lost->labeled;
-    if (conf.uniform_access >= 0) store->names[store->count++] = femu_slice_from_bytes(key.ptr + 4, key.len - 4);
-  } else if (!memcmp(key.ptr, "obj/", 4)) {
+    bool versioned, labeled;
+    bool include = hub_bucket_action(conf.versioning, conf.label_count, conf.metageneration, conf.uniform_access,
+                                     &versioned, &labeled);
+    if (versioned) ++lost->versioned;
+    if (labeled) ++lost->labeled;
+    if (include) store->names[store->count++] = femu_slice_from_bytes(key.ptr + 4, key.len - 4);
+  } else if (kind == HUB_ENTRY_OBJECT) {
     femu_arena_t arena = {0};
     store->failed = !femu_arena_init(&arena, 4096) || !hub_save_object(store, key, value, &arena);
     femu_arena_destroy(&arena);
@@ -348,7 +346,8 @@ static bool hub_storage(hub_stage_t *stage, int dir, femu_server_t *srv) {
   snprintf(bucket, sizeof(bucket), "%s.%s", srv->project_id,
            femu_storage_default_suffix(srv->services.profile.kind == FEMU_PROFILE_STRICT, srv->services.storage_settings));
   hub_storage_t store = {.srv = srv, .stage = stage, .metadata = hub_dir(dir, "metadata"), .blobs = hub_dir(dir, "blobs")};
-  store.names = femu_arena_calloc(arena, tree->entry_count + 1, sizeof(*store.names));
+  size_t slots = hub_name_slots(0, tree->entry_count, SIZE_MAX);
+  store.names = slots ? femu_arena_calloc(arena, slots, sizeof(*store.names)) : NULL;
   if (store.names && store.metadata >= 0 && store.blobs >= 0) {
     store.names[store.count++] = femu_slice_from_cstr(bucket);
     femu_range_bound_t all = {0};
@@ -382,9 +381,11 @@ typedef struct {
 static const char *hub_write_suite(int root, void *ctx) {
   hub_export_ctx_t *export = ctx;
   femu_server_t *srv = export->srv;
-  bool fs = srv->bound_firestore_port != 0, auth = !srv->auth_disabled;
-  bool storage = !srv->services.storage_disabled, db = srv->bound_product_port[FEMU_PRODUCT_DATABASE] != 0;
-  if (auth && !fs && !storage && !db) return hub_write_auth_only(root, srv);
+  uint32_t selected = hub_sections(srv->auth_disabled, srv->bound_firestore_port != 0, srv->services.storage_disabled,
+                                   srv->bound_product_port[FEMU_PRODUCT_DATABASE] != 0);
+  if (selected == ART_AUTH) return hub_write_auth_only(root, srv);
+  bool fs = (selected & ART_FIRESTORE) != 0, auth = (selected & ART_AUTH) != 0;
+  bool storage = (selected & ART_STORAGE) != 0, db = (selected & ART_DATABASE) != 0;
   hub_stage_t stage = {.lost = export->lost};
   if (!femu_arena_init(&stage.arena, 4096)) return "out of memory";
   femu_ps_jv_t *named = femu_ps_jv_arr(&stage.arena);
@@ -432,18 +433,22 @@ typedef struct {
 static const char *hub_export(femu_server_t *srv, const char *path, femu_hub_omissions_t *lost) {
   const hub_export_settings_t *settings = srv->product_settings[FEMU_HUB_SLOT];
   artifact_destination_t target = {.parent = -1};
-  if (!srv->auth_disabled) target.sections |= ART_AUTH;
-  if (srv->bound_firestore_port) target.sections |= ART_FIRESTORE;
-  if (!srv->services.storage_disabled) target.sections |= ART_STORAGE;
-  if (srv->bound_product_port[FEMU_PRODUCT_DATABASE]) target.sections |= ART_DATABASE;
+  target.sections = hub_sections(srv->auth_disabled, srv->bound_firestore_port != 0, srv->services.storage_disabled,
+                                 srv->bound_product_port[FEMU_PRODUCT_DATABASE] != 0);
   hub_export_ctx_t ctx = {srv, lost};
   const char *error;
   if (artifact_prepare_destination(&target, path)) error = artifact_publish(&target, hub_write_suite, &ctx, settings->on_exit);
-  else if (target.present && S_ISLNK(target.expected.st_mode)) error = "the export target is a symlink, which an export never follows";
-  else if (errno == ENOTDIR) error = "the export target is not a directory";
-  else if (errno == EACCES) error = "the export directory or its parent is not trusted";
-  else if (errno == EEXIST) error = "the export directory is not empty and holds no firebase-export-metadata.json";
-  else error = "cannot prepare the export destination";
+  else {
+    int cause = errno;
+    switch (hub_export_error(target.present, target.present && S_ISLNK(target.expected.st_mode),
+                             cause == ENOTDIR, cause == EACCES, cause == EEXIST)) {
+      case HUB_TARGET_LINK: error = "the export target is a symlink, which an export never follows"; break;
+      case HUB_TARGET_FILE: error = "the export target is not a directory"; break;
+      case HUB_TARGET_UNTRUSTED: error = "the export directory or its parent is not trusted"; break;
+      case HUB_TARGET_OCCUPIED: error = "the export directory is not empty and holds no firebase-export-metadata.json"; break;
+      default: error = "cannot prepare the export destination"; break;
+    }
+  }
   if (target.parent >= 0) close(target.parent);
   return error;
 }

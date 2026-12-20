@@ -72,6 +72,11 @@ _include_pulse(RtdbLexHex,
   let digit (s: S.seq FStar.UInt32.t) (n: nat) (at: nat) (k: nat) : int = hex (RtdbRulesLex.ch s (place s n at k))
   let rec value (s: S.seq FStar.UInt32.t) (n: nat) (at: nat) (k: nat) : Tot nat (decreases k) =
     if k = 0 then 0 else (value s n at (k - 1) * 16 + digit s n at (k - 1)) % 4294967296
+  let value_step (s: S.seq FStar.UInt32.t) (n: nat) (at: nat) (k: nat) (spelt: nat) (d: nat)
+    : Lemma (requires spelt = value s n at k
+                      /\ d = digit s n at k)
+            (ensures (((spelt * 16) % 4294967296) + d) % 4294967296 == value s n at (k + 1)) =
+    FStar.Math.Lemmas.lemma_mod_plus_distr_l (spelt * 16) d 4294967296
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
 #define LEX_HEX(f, k) RtdbLexHex.f (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(start)) (SizeT.v $(k))
@@ -125,6 +130,7 @@ static inline bool femu_rtdb_lex_hex(_array const uint32_t *chars, size_t n, siz
       return false;
     }
     digits[i] = chars[next];
+    _ghost_stmt(RtdbLexHex.value_step (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(start)) (SizeT.v $(i)) (UInt32.v $(spelt)) (UInt32.v $(digit)));
     spelt = spelt * 16U + digit;
     here = next + 1U;
     i++;

@@ -3,6 +3,37 @@
 #include "femu_fs_aggregation_order.h"
 #include "femu_fs_pipeline.h"
 #include "femu_pipeline_pal.h"
+#include "femu_pipeline_alias_decisions.h"
+#include "femu_pipeline_arguments_decisions.h"
+#include "femu_pipeline_binary_decisions.h"
+#include "femu_pipeline_bucket_decisions.h"
+#include "femu_pipeline_echo_decisions.h"
+#include "femu_pipeline_evaluate_decisions.h"
+#include "femu_pipeline_expr_decisions.h"
+#include "femu_pipeline_group_decisions.h"
+#include "femu_pipeline_lexical_decisions.h"
+#include "femu_pipeline_list_decisions.h"
+#include "femu_pipeline_logic_decisions.h"
+#include "femu_pipeline_match_decisions.h"
+#include "femu_pipeline_math_decisions.h"
+#include "femu_pipeline_policy_decisions.h"
+#include "femu_pipeline_query_decisions.h"
+#include "femu_pipeline_remove.h"
+#include "femu_pipeline_render_decisions.h"
+#include "femu_pipeline_round_decisions.h"
+#include "femu_pipeline_sample_decisions.h"
+#include "femu_pipeline_seed_impl.h"
+#include "femu_pipeline_signature_decisions.h"
+#include "femu_pipeline_sort_name.h"
+#include "femu_pipeline_spelling_decisions.h"
+#include "femu_pipeline_text_decisions.h"
+#include "femu_pipeline_time_decisions.h"
+#include "femu_pipeline_transform_decisions.h"
+#include "femu_pipeline_unary_decisions.h"
+#include "femu_pipeline_value_decisions.h"
+#include "femu_pipeline_week_decisions.h"
+#include "femu_svc_ascii.h"
+#include "femu_svc_same.h"
 #include "femu_fs_pipeline_args.h"
 #include "femu_re2.h"
 #include "femu_rtdb_json.h"
@@ -45,22 +76,20 @@ static Error invalid_suffix(const Env *env, const char *prefix, femu_slice_t suf
   return message ? invalid(env, message) : OOM;
 }
 
-static const Json *get(const Json *obj, const char *key) {
-  return femu_pipeline_get(obj, key);
-}
-
 static femu_slice_t str(const Json *obj, const char *key) {
-  const Json *v = get(obj, key);
+  const Json *v = femu_pipeline_get(obj, key);
   return v && v->kind == FEMU_JSON_STRING ? v->u.str_val : (femu_slice_t){0};
 }
 
 static bool has_options(const Json *fn) {
-  const Json *options = get(fn, "options");
-  return options && (options->kind != FEMU_JSON_OBJECT || options->u.object_val.count);
+  const Json *options = femu_pipeline_get(fn, "options");
+  bool object = options && options->kind == FEMU_JSON_OBJECT;
+  return !femu_pipeline_empty_map(!options, object, object ? options->u.object_val.count : 0U);
 }
 
 static bool is(femu_slice_t name, const char *s) {
-  return femu_slice_eq(name, femu_slice_from_cstr(s));
+  femu_slice_t word = femu_slice_from_cstr(s);
+  return femu_svc_same(name.ptr, name.len, word.ptr, word.len);
 }
 
 static size_t length(const Json *args) {
@@ -68,18 +97,16 @@ static size_t length(const Json *args) {
 }
 
 static const Json *at(const Json *args, size_t i) {
-  return i < length(args) ? &args->u.array_val.items[i] : NULL;
+  if (!femu_alias_argument(args != NULL, args && args->kind == FEMU_JSON_ARRAY, length(args), i)) return NULL;
+  return &args->u.array_val.items[i];
 }
 
 static const Json *aliases(const Json *arg) {
   static const Json empty = {.kind = FEMU_JSON_OBJECT};
-  const Json *map = get(arg, "mapValue"), *fields = get(map, "fields");
-  if (!map || map->kind != FEMU_JSON_OBJECT) return NULL;
-  return !fields ? &empty : fields->kind == FEMU_JSON_OBJECT ? fields : NULL;
-}
-
-static bool document_name(femu_slice_t path) {
-  return is(path, "__name__") || is(path, "`__name__`");
+  const Json *map = femu_pipeline_get(arg, "mapValue"), *fields = femu_pipeline_get(map, "fields");
+  uint32_t action = femu_expr_fields(map && map->kind == FEMU_JSON_OBJECT, fields != NULL, fields && fields->kind == FEMU_JSON_OBJECT);
+  if (!action) return NULL;
+  return action == 1U ? &empty : fields;
 }
 
 bool femu_pipeline_extended(const Json *stages) {
@@ -87,46 +114,44 @@ bool femu_pipeline_extended(const Json *stages) {
   for (size_t i = 1; i < length(stages); ++i) {
     const Json *step = at(stages, i);
     femu_slice_t name = str(step, "name");
-    if (is(name, "sort")) {
-      if (sorted) return true;
-      sorted = true;
-    } else if (is(name, "remove_fields")) {
-      if (selected) return true;
-      removed = true;
-    } else if (is(name, "select")) {
-      if (removed || selected) return true;
+    uint32_t step_kind = is(name, "sort") ? 1U : is(name, "remove_fields") ? 2U : is(name, "select") ? 3U : 0U;
+    if (!step_kind && (is(name, "where") || is(name, "add_fields") || is(name, "aggregate") ||
+                       is(name, "distinct") || is(name, "unnest") || is(name, "replace_with") ||
+                       is(name, "sample") || is(name, "union") || is(name, "find_nearest") || is(name, "search"))) return true;
+    uint32_t action = femu_expr_stage(step_kind, sorted, selected, removed);
+    if (action == 4U) return true;
+    if (action == 1U) sorted = true;
+    else if (action == 2U) removed = true;
+    else if (action == 3U) {
       selected = true;
-      const Json *fields = aliases(at(get(step, "args"), 0));
-      if (fields) for (size_t j = 0; j < fields->u.object_val.count; ++j)
-        if (document_name(fields->u.object_val.members[j].key) || document_name(str(fields->u.object_val.members[j].value, "fieldReferenceValue")) ||
-            !get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
-    } else if (is(name, "where") || is(name, "add_fields") || is(name, "aggregate") ||
-               is(name, "distinct") || is(name, "unnest") || is(name, "replace_with") ||
-               is(name, "sample") || is(name, "union") || is(name, "find_nearest") || is(name, "search")) return true;
+      const Json *fields = aliases(at(femu_pipeline_get(step, "args"), 0));
+      if (fields) for (size_t j = 0; j < fields->u.object_val.count; ++j) {
+        const femu_json_member_t *item = &fields->u.object_val.members[j];
+        const Json *v = femu_pipeline_get(item->value, "fieldReferenceValue");
+        femu_slice_t path = v && v->kind == FEMU_JSON_STRING ? v->u.str_val : (femu_slice_t){0};
+        if (femu_expr_projection(femu_alias_name_kind(item->key.ptr, item->key.len),
+                                 femu_alias_name_kind(path.ptr, path.len), v != NULL)) return true;
+      }
+    }
   }
   return false;
 }
 
-static Value integer(int64_t n) { return (Value){.kind = FEMU_VAL_INT64, .u.int64_val = n}; }
-static Value real(double n) { return (Value){.kind = FEMU_VAL_DOUBLE, .u.double_val = n}; }
-static Value boolean(bool b) { return (Value){.kind = FEMU_VAL_BOOL, .u.bool_val = b}; }
-static bool numeric(Value v) { return v.kind == FEMU_VAL_INT64 || v.kind == FEMU_VAL_DOUBLE; }
 static double number(Value v) { return v.kind == FEMU_VAL_INT64 ? (double)v.u.int64_val : v.u.double_val; }
 
 /* Stages can nest a stored value deeper than a document may. */
 Error femu_pipeline_value_key(const Env *env, const Value *v, femu_slice_t *out) {
   femu_codec_err_t rc = femu_pipeline_order_key(v, env->arena, out);
-  if (rc == FEMU_CODEC_ERR_KEY_TOO_LARGE) return unobserved(env, FEMU_PIPELINE_TOO_LARGE);
-  if (rc == FEMU_CODEC_ERR_NESTING_DEPTH) return unobserved(env, "comparing a value nested this deeply is unsupported locally");
-  return rc == FEMU_CODEC_OK ? FEMU_SVC_OK : rc == FEMU_CODEC_ERR_OOM ? OOM : INVALID;
+  uint32_t fault = femu_expr_key_error(rc == FEMU_CODEC_ERR_KEY_TOO_LARGE, rc == FEMU_CODEC_ERR_NESTING_DEPTH, rc == FEMU_CODEC_OK, rc == FEMU_CODEC_ERR_OOM);
+  if (fault == 1U) return unobserved(env, FEMU_PIPELINE_TOO_LARGE);
+  if (fault == 2U) return unobserved(env, "comparing a value nested this deeply is unsupported locally");
+  return !fault ? FEMU_SVC_OK : fault == 3U ? OOM : INVALID;
 }
-
-static Error key(const Env *env, const Value *v, femu_slice_t *out) { return femu_pipeline_value_key(env, v, out); }
 
 static Error compare(const Env *env, const Value *a, const Value *b, int *order) {
   femu_slice_t x, y;
-  TRY(key(env, a, &x));
-  TRY(key(env, b, &y));
+  TRY(femu_pipeline_value_key(env, a, &x));
+  TRY(femu_pipeline_value_key(env, b, &y));
   *order = femu_compare_order_keys(x, y);
   return FEMU_SVC_OK;
 }
@@ -134,14 +159,16 @@ static Error compare(const Env *env, const Value *a, const Value *b, int *order)
 static Error arithmetic(femu_slice_t op, Value a, Value b, Value *out) {
   if (a.kind == FEMU_VAL_INT64 && b.kind == FEMU_VAL_INT64) {
     int64_t x = a.u.int64_val, y = b.u.int64_val, n;
-    if (is(op, "divide") || is(op, "mod")) {
-      if (!y) return INVALID;
-      if (x == INT64_MIN && y == -1) n = is(op, "mod") ? 0 : INT64_MIN;
-      else n = is(op, "mod") ? x % y : x / y;
+    bool mod = is(op, "mod");
+    if (is(op, "divide") || mod) {
+      uint32_t division = femu_math_division(x, y, mod, &n);
+      if (!division) return INVALID;
+      if (division == 2U) n = mod ? x % y : x / y;
     } else {
-      bool overflow = is(op, "add") ? __builtin_add_overflow(x, y, &n) :
-                      is(op, "subtract") ? __builtin_sub_overflow(x, y, &n) : __builtin_mul_overflow(x, y, &n);
-      if (overflow) return INVALID;
+      bool subtract = is(op, "subtract");
+      if (subtract || is(op, "add")) {
+        if (!femu_math_sum(x, y, subtract, &n)) return INVALID;
+      } else if (__builtin_mul_overflow(x, y, &n)) return INVALID;
     }
     *out = integer(n);
   } else {
@@ -150,47 +177,31 @@ static Error arithmetic(femu_slice_t op, Value a, Value b, Value *out) {
     else if (is(op, "subtract")) *out = real(x - y);
     else if (is(op, "multiply")) *out = real(x * y);
     else if (is(op, "mod")) *out = real(fmod(x, y));
-    else if (y == 0) *out = real(x == 0 || isnan(x) ? NAN : signbit(x) == signbit(y) ? INFINITY : -INFINITY);
-    else *out = real(x / y);
+    else if (y == 0) {
+      int32_t sign = femu_math_zero(x == 0, isnan(x), signbit(x), signbit(y));
+      *out = real(!sign ? NAN : sign > 0 ? INFINITY : -INFINITY);
+    } else *out = real(x / y);
   }
   return FEMU_SVC_OK;
 }
 
-static bool comparable(Value a, Value b) {
-  if (numeric(a) && numeric(b)) return !!isnan(number(a)) == !!isnan(number(b));
-  return a.kind == b.kind;
-}
-
-static Value string_value(femu_slice_t s) {
-  return (Value){.kind = FEMU_VAL_STRING, .u.slice_val = s};
-}
-
-static int week_start(femu_slice_t unit) {
-  static const char *const names[] = {"week(sunday)", "week(monday)", "week(tuesday)", "week(wednesday)",
-                                     "week(thursday)", "week(friday)", "week(saturday)"};
-  if (is(unit, "week")) return 1;
-  for (int i = 0; i < 7; ++i) if (is(unit, names[i])) return 1 + i;
-  return 0;
-}
-
-
 static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_slice_t unit, femu_slice_t zone, Value *out) {
   if (femu_fs_gmt_offset(zone.ptr, zone.len)) return UNSUPPORTED;
-  int start = week_start(unit);
+  uint32_t start = week_start(unit.ptr, unit.len);
   char name[256] = {0};
-  if (zone.len && zone.len < sizeof(name) && !memchr(zone.ptr, 0, zone.len))
+  if (femu_time_zone(zone.ptr, zone.len, sizeof(name)))
     memcpy(name, zone.ptr, zone.len);
   femu_fn_schedule_t rules = {0};
   if (!femu_calendar_zone_open(name, &rules))
     return invalid(env, extract ? "timestamp_extract(...) given an invalid timezone" : "timestamp_trunc(...) given an invalid timezone");
   int64_t local = femu_calendar_local(&rules, ts.seconds);
-  int64_t within = (local % 86400 + 86400) % 86400;
+  int64_t within = femu_time_remainder(local % 86400, 86400);
   int64_t days = (local - within) / 86400;
   int64_t year;
   uint32_t month, day;
   femu_civil_from_days(days, &year, &month, &day);
-  uint32_t weekday = (uint32_t)(((days + 4) % 7 + 7) % 7) + 1U;
-  uint32_t quarter = (month - 1U) / 3U;
+  uint32_t weekday = (uint32_t)femu_time_remainder((days + 4) % 7, 7) + 1U;
+  uint32_t quarter = femu_time_quarter(month);
   int64_t iso_year = 0, iso_first = 0;
   if (is(unit, "isoweek") || is(unit, "isoyear")) {
     /* Thursday determines the ISO year. Its first week contains January 4. */
@@ -198,13 +209,13 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
     int64_t thursday = days - femu_pipeline_week_offset(weekday, 2U) + 3;
     femu_civil_from_days(thursday, &iso_year, NULL, NULL);
     int64_t jan4 = femu_days_from_civil(iso_year, 1, 4);
-    uint32_t jan4_weekday = (uint32_t)(((jan4 + 4) % 7 + 7) % 7) + 1U;
+    uint32_t jan4_weekday = (uint32_t)femu_time_remainder((jan4 + 4) % 7, 7) + 1U;
     iso_first = jan4 - femu_pipeline_week_offset(jan4_weekday, 2U);
   }
   if (extract) {
     int64_t ordinal = days - femu_days_from_civil(year, 1, 1) + 1;
-    if (is(unit, "microsecond")) *out = integer(ts.nanos / 1000);
-    else if (is(unit, "millisecond")) *out = integer(ts.nanos / 1000000);
+    bool micro = is(unit, "microsecond");
+    if (micro || is(unit, "millisecond")) *out = integer(femu_time_fraction(ts.nanos, micro, true));
     else if (is(unit, "second")) *out = integer(within % 60);
     else if (is(unit, "minute")) *out = integer(within / 60 % 60);
     else if (is(unit, "hour")) *out = integer(within / 3600);
@@ -216,12 +227,12 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
     else if (is(unit, "year")) *out = integer(year);
     else if (is(unit, "isoyear")) *out = integer(iso_year);
     else if (is(unit, "isoweek")) *out = integer((days - iso_first) / 7 + 1);
-    else if (start) *out = integer((ordinal + 6 - femu_pipeline_week_offset(weekday, (uint32_t)start)) / 7);
+    else if (start) *out = integer((ordinal + 6 - femu_pipeline_week_offset(weekday, start)) / 7);
     else return INVALID;
     return FEMU_SVC_OK;
   }
-  if (is(unit, "microsecond")) ts.nanos -= ts.nanos % 1000;
-  else if (is(unit, "millisecond")) ts.nanos -= ts.nanos % 1000000;
+  bool micro = is(unit, "microsecond");
+  if (micro || is(unit, "millisecond")) ts.nanos = femu_time_fraction(ts.nanos, micro, false);
   else if (is(unit, "second")) ts.nanos = 0;
   else {
     ts.nanos = 0;
@@ -232,7 +243,7 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
       else if (is(unit, "quarter")) days = femu_days_from_civil(year, quarter * 3U + 1U, 1);
       else if (is(unit, "month")) days = femu_days_from_civil(year, month, 1);
       else if (is(unit, "isoyear")) days = iso_first;
-      else if (start) days -= femu_pipeline_week_offset(weekday, (uint32_t)start);
+      else if (start) days -= femu_pipeline_week_offset(weekday, start);
       else if (!is(unit, "day")) return INVALID;
       local = days * 86400;
     }
@@ -240,9 +251,10 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
     /* Reject gaps and folds. The earlier occurrence is ambiguous if the offset after the transition also maps here. */
     int64_t later = seconds + 108000;
     int64_t other = local - (femu_calendar_local(&rules, later) - later);
-    if (femu_calendar_local(&rules, seconds) != local ||
-        (seconds != other && femu_calendar_local(&rules, other) == local)) return UNSUPPORTED;
-    if (seconds < -62135596800LL || seconds > 253402300799LL) return INVALID;
+    bool roundtrip = femu_calendar_local(&rules, seconds) == local;
+    uint32_t fault = femu_time_utc(seconds, roundtrip, seconds != other, roundtrip && seconds != other && femu_calendar_local(&rules, other) == local);
+    if (fault == 1U) return UNSUPPORTED;
+    if (fault == 2U) return INVALID;
     ts.seconds = seconds;
   }
   *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = ts};
@@ -251,12 +263,11 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
 
 static Error time_math(const Env *env, femu_slice_t op, Value a, Value b, Value c, Value *out) {
   bool diff = is(op, "timestamp_diff");
-  if (a.kind != FEMU_VAL_TIMESTAMP || (diff ? b.kind != FEMU_VAL_TIMESTAMP || c.kind != FEMU_VAL_STRING :
-      b.kind != FEMU_VAL_STRING || c.kind != FEMU_VAL_INT64)) return INVALID;
+  if (!femu_time_arguments(diff, a.kind == FEMU_VAL_TIMESTAMP, b.kind == FEMU_VAL_TIMESTAMP, b.kind == FEMU_VAL_STRING,
+                           c.kind == FEMU_VAL_STRING, c.kind == FEMU_VAL_INT64)) return INVALID;
   femu_slice_t unit = diff ? c.u.slice_val : b.u.slice_val;
-  int64_t scale = is(unit, "day") ? 86400000000LL : is(unit, "hour") ? 3600000000LL :
-                  is(unit, "minute") ? 60000000 : is(unit, "second") ? 1000000 :
-                  is(unit, "millisecond") ? 1000 : is(unit, "microsecond") ? 1 : 0;
+  int64_t scale = femu_time_scale(is(unit, "day"), is(unit, "hour"), is(unit, "minute"),
+                                  is(unit, "second"), is(unit, "millisecond"), is(unit, "microsecond"));
   if (!scale) return INVALID;
   __int128 ns = (__int128)a.u.timestamp_val.seconds * 1000000000 + a.u.timestamp_val.nanos;
   if (diff) {
@@ -271,16 +282,16 @@ static Error time_math(const Env *env, femu_slice_t op, Value a, Value b, Value 
     if (ns < (__int128)-62135596800LL * 1000000000 || ns >= (__int128)253402300800LL * 1000000000)
       return invalid(env, subtract ? "timestamp_sub(...) received a timestamp value that is out of range." :
                                      "timestamp_add(...) received a timestamp value that is out of range.");
-    int64_t rem = (int64_t)(ns % 1000000000);
-    if (rem < 0) rem += 1000000000;
+    int64_t rem = femu_time_remainder((int64_t)(ns % 1000000000), 1000000000);
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = {(int64_t)((ns - rem) / 1000000000), (uint32_t)rem}};
   }
   return FEMU_SVC_OK;
 }
 
 static Error change_case(const Env *env, femu_slice_t input, bool upper, Value *out) {
-  if (input.len > INT32_MAX) return INVALID;
-  if (!input.len) { *out = string_value(input); return FEMU_SVC_OK; }
+  uint32_t mode = femu_expr_case(input.len);
+  if (mode == 2U) return INVALID;
+  if (mode == 1U) { *out = string_value(input); return FEMU_SVC_OK; }
   fu_text t = {femu_arena_calloc(env->arena, input.len, sizeof(uint32_t)), 0};
   if (!t.s) return OOM;
   for (int32_t i = 0; i < (int32_t)input.len;) {
@@ -303,14 +314,14 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
   if (compiled == FEMU_RE2_ERR_OOM) return OOM;
   if (compiled != FEMU_RE2_OK) return invalid(env, "Unsupported regex syntax.");
   Error rc = FEMU_SVC_OK;
-  bool all = is(op, "regex_find_all");
-  bool contains = is(op, "regex_contains");
-  if (is(op, "regex_match")) {
+  uint32_t mode = femu_expr_regex(is(op, "regex_match"), is(op, "regex_contains"), is(op, "regex_find_all"), re.num_groups);
+  bool all = mode == 4U, contains = mode == 2U;
+  if (mode == 1U) {
     bool match = false;
     femu_re2_err_t err = femu_re2_is_full_match(&re, x, &match);
     if (err != FEMU_RE2_OK) rc = err == FEMU_RE2_ERR_OOM ? OOM : INVALID;
     else *out = boolean(match);
-  } else if (!contains && re.num_groups > 1) rc = invalid(env, "At most one capture group is supported.");
+  } else if (!mode) rc = invalid(env, "At most one capture group is supported.");
   else {
     size_t count = 0, cap = 0;
     femu_re2_iter_t *it = NULL;
@@ -327,7 +338,8 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
       Value match = capture.ptr ? string_value(capture) : (Value){.kind = FEMU_VAL_NULL};
       if (!all) { *out = match; break; }
       if (count == cap) {
-        cap = cap ? cap * 2 : 8;
+        cap = femu_expr_grow(cap, SIZE_MAX / sizeof(Value));
+        if (!cap) { rc = OOM; break; }
         Value *next = femu_arena_calloc(env->arena, cap, sizeof(Value));
         if (!next) { rc = OOM; break; }
         if (count) memcpy(next, items, count * sizeof(Value));
@@ -391,8 +403,8 @@ static Error concatenate(const Env *env, const Value *args, size_t count, Value 
   if (!array && args[0].kind != FEMU_VAL_STRING && args[0].kind != FEMU_VAL_BYTES)
     return args[0].kind == FEMU_VAL_NULL ? FEMU_SVC_OK : INVALID;
   for (size_t i = 0; i < count; ++i) {
-    if (args[i].kind == FEMU_VAL_NULL) return FEMU_SVC_OK;
-    if (args[i].kind != args[0].kind) return INVALID;
+    uint32_t kind = femu_list_kind(args[i].kind == FEMU_VAL_NULL, args[i].kind == args[0].kind);
+    if (kind) return kind == 1U ? FEMU_SVC_OK : INVALID;
     size_t len = array ? args[i].u.array_val.count : args[i].u.slice_val.len;
     if (!femu_pipeline_rows_fit(total, len, array ? SIZE_MAX / sizeof(Value) : SIZE_MAX)) return OOM;
     total += len;
@@ -421,8 +433,8 @@ static Error edit_map(const Env *env, femu_slice_t op, const Value *args, const 
   if (set && n % 2 == 0) return INVALID;
   size_t cap = merge ? 0 : n / 2;
   for (size_t i = 0; i < (merge ? n : 1); ++i) {
-    if (args[i].kind == FEMU_VAL_NULL) return FEMU_SVC_OK;
-    if (args[i].kind != FEMU_VAL_MAP) return INVALID;
+    uint32_t kind = femu_list_kind(args[i].kind == FEMU_VAL_NULL, args[i].kind == FEMU_VAL_MAP);
+    if (kind) return kind == 1U ? FEMU_SVC_OK : INVALID;
     if (!femu_pipeline_rows_fit(cap, args[i].u.map_val.count, SIZE_MAX / sizeof(femu_map_entry_t))) return OOM;
     cap += args[i].u.map_val.count;
   }
@@ -431,17 +443,19 @@ static Error edit_map(const Env *env, femu_slice_t op, const Value *args, const 
   size_t used = args[0].u.map_val.count;
   if (used) memcpy(entries, args[0].u.map_val.entries, used * sizeof(*entries));
   for (size_t i = 1; i < n; i += set ? 2 : 1) {
-    if (!merge && args[i].kind == FEMU_VAL_NULL) return FEMU_SVC_OK;
-    if (!merge && args[i].kind != FEMU_VAL_STRING) return INVALID;
+    uint32_t kind = merge ? 0U : femu_list_kind(args[i].kind == FEMU_VAL_NULL, args[i].kind == FEMU_VAL_STRING);
+    if (kind) return kind == 1U ? FEMU_SVC_OK : INVALID;
     for (size_t j = 0; j < (merge ? args[i].u.map_val.count : 1); ++j) {
       femu_slice_t name = merge ? args[i].u.map_val.entries[j].key : args[i].u.slice_val;
       const Value *value = merge ? args[i].u.map_val.entries[j].value : set && !missing[i+1] ? &args[i+1] : NULL;
       size_t k = 0;
       while (k < used && !femu_slice_eq(entries[k].key, name)) ++k;
-      if (value) {
-        if (k == used) ++used;
+      uint32_t action = femu_list_edit(used, cap, k, value != NULL);
+      if (action == 4U) return OOM;
+      if (action == 2U || action == 3U) {
+        if (action == 3U) ++used;
         entries[k] = (femu_map_entry_t){name, value};
-      } else if (k < used) {
+      } else if (action == 1U) {
         --used;
         entries[k] = entries[used];
       }
@@ -462,9 +476,8 @@ static Error split_text(const Env *env, Value value, femu_slice_t separator, Val
     for (size_t i = 0; i <= x.len;) {
       if (!separator.len) {
         if (i == x.len) break;
-        ++i;
-        if (value.kind == FEMU_VAL_STRING) while (i < x.len && (x.ptr[i] & 192U) == 128U) ++i;
-      } else if (i < x.len && (separator.len > x.len - i || memcmp(x.ptr + i, separator.ptr, separator.len))) {
+        i = femu_text_next(x.ptr, x.len, i, value.kind == FEMU_VAL_STRING);
+      } else if (i < x.len && !femu_text_match(x.ptr, x.len, i, separator.ptr, separator.len)) {
         ++i;
         continue;
       }
@@ -494,7 +507,7 @@ static Error replace_text(const Env *env, femu_slice_t x, femu_slice_t find, fem
     bytes = 0;
     bool enabled = true;
     for (size_t i = 0; i < x.len;) {
-      bool match = enabled && find.len <= x.len - i && !memcmp(x.ptr + i, find.ptr, find.len);
+      bool match = enabled && femu_text_match(x.ptr, x.len, i, find.ptr, find.len);
       size_t len = match ? replacement.len : 1;
       if (!femu_pipeline_rows_fit(bytes, len, 1048576)) return UNSUPPORTED;
       if (buf && len) memcpy(buf + bytes, match ? replacement.ptr : x.ptr + i, len);
@@ -513,9 +526,10 @@ static Error replace_text(const Env *env, femu_slice_t x, femu_slice_t find, fem
 
 
 static uint64_t draw_below(uint64_t *rng, uint64_t bound) {
-  uint64_t draw;
-  do { draw = femu_fs_splitmix64(rng); } while (draw >= UINT64_MAX - UINT64_MAX % bound);
-  return draw % bound;
+  for (;;) {
+    uint64_t draw = femu_fs_splitmix64(rng), result;
+    if (femu_list_sample(draw, bound, &result)) return result;
+  }
 }
 
 typedef struct pipeline_binding {
@@ -549,23 +563,24 @@ static Error extrema(const Env *env, Value array, int64_t take, bool maximum, Va
   size_t used = 0;
   for (size_t i = 0; i < n; ++i) {
     const Value *v = &array.u.array_val.items[i];
-    if (v->kind == FEMU_VAL_NULL) continue;
-    if (used && v->kind != values[0].value->kind) return UNSUPPORTED;
+    uint32_t kind = femu_list_kind(v->kind == FEMU_VAL_NULL, !used || v->kind == values[0].value->kind);
+    if (kind == 1U) continue;
+    if (kind == 2U) return UNSUPPORTED;
     values[used].value = v;
-    TRY(key(env, v, &values[used].key));
+    TRY(femu_pipeline_value_key(env, v, &values[used].key));
     ++used;
   }
   if (used > 1) qsort(values, used, sizeof(*values), value_order);
   n = (size_t)femu_pipeline_boundary(0, used, (uint64_t)take);
   Value *items = n ? femu_arena_calloc(env->arena, n, sizeof(Value)) : NULL;
   if (n && !items) return OOM;
-  for (size_t i = 0; i < n; ++i) items[i] = *values[maximum ? used - 1 - i : i].value;
+  for (size_t i = 0; i < n; ++i) items[i] = *values[femu_list_rank(used, i, maximum)].value;
   *out = (Value){.kind = FEMU_VAL_ARRAY, .u.array_val = {items, n}};
   return FEMU_SVC_OK;
 }
 
 static bool strip_char(int32_t c, const Value *set, bool bytes) {
-  if (!set) return bytes ? (c == 32 || (c >= 9 && c <= 13 && c != 11)) : ((fu_prop(c) & FU_White_Space) != 0);
+  if (!set) return femu_text_default(c, bytes, !bytes && (fu_prop(c) & FU_White_Space) != 0);
   femu_slice_t chars = set->u.slice_val;
   if (bytes) return chars.len && memchr(chars.ptr, c, chars.len);
   for (int32_t i = 0; i < (int32_t)chars.len;) {
@@ -578,9 +593,9 @@ static bool strip_char(int32_t c, const Value *set, bool bytes) {
 
 static Error trim(femu_slice_t op, Value a, const Value *set, Value *out) {
   bool bytes = a.kind == FEMU_VAL_BYTES;
-  if ((!bytes && a.kind != FEMU_VAL_STRING) || (set && set->kind != a.kind)) return INVALID;
-  femu_slice_t x = a.u.slice_val;
-  if (x.len > INT32_MAX || (set && set->u.slice_val.len > INT32_MAX)) return INVALID;
+  bool text = a.kind == FEMU_VAL_STRING, same = set && set->kind == a.kind;
+  femu_slice_t x = bytes || text ? a.u.slice_val : (femu_slice_t){0};
+  if (!femu_text_trim(bytes, text, set != NULL, same, x.len, same && (bytes || text) ? set->u.slice_val.len : 0U)) return INVALID;
   int32_t begin = 0, end = (int32_t)x.len;
   while (!is(op, "rtrim") && begin < end) {
     int32_t next = begin;
@@ -595,7 +610,7 @@ static Error trim(femu_slice_t op, Value a, const Value *set, Value *out) {
     int32_t c;
     if (bytes) c = x.ptr[--prev];
     else {
-      do { --prev; } while (prev > begin && (x.ptr[prev] & 0xc0) == 0x80);
+      prev = begin + (int32_t)femu_operand_cut(x.ptr + begin, (size_t)(end - begin - 1));
       int32_t pos = prev;
       c = fu_next(x.ptr, &pos, end);
     }
@@ -606,19 +621,6 @@ static Error trim(femu_slice_t op, Value a, const Value *set, Value *out) {
   if (x.len) out->u.slice_val = femu_slice_from_bytes(x.ptr + begin, (size_t)(end - begin));
   return FEMU_SVC_OK;
 }
-
-typedef enum {
-  ANY_VALUE, NUMBER, INTEGER, TEXT, TEXT_BYTES, REGEX, ARRAY, MAP, BOOL, REF, TIME,
-  VECTOR, REVERSIBLE, SIZED, SPLIT_TEXT
-} Parameter;
-
-typedef enum {
-  SCALAR, RECORDED_STRING, FLOAT_INPUT, GENERIC, VECTOR_INPUT, NEGATE, CONSTANT,
-  ACCESS, ARRAY_JOIN, ARRAY_COUNT, JOIN, INDEX, INDEX_ALL, CONTAINS,
-  MERGE, REMOVE, GET_MAP, SET_MAP,
-  CONTROL, LOGIC, EXTREMA, CONCAT, STRING_TEST,
-  CALENDAR, SHIFT, DIFFERENCE
-} Policy;
 
 typedef struct {
   const char *name;
@@ -653,7 +655,7 @@ static const Signature signatures[] = {
   BINARY("cmp", GENERIC, INTEGER, INTEGER),
   UNARY("collection_id", CONSTANT, REF),
   BINARY("concat", CONCAT, ANY_VALUE, ANY_VALUE),
-  UNARY("conditional", CONTROL, BOOL),
+  UNARY("conditional", CONTROL, FEMU_PIPELINE_BOOL),
   BINARY("cosine_distance", VECTOR_INPUT, VECTOR, VECTOR),
   BINARY("divide", SCALAR, NUMBER, NUMBER),
   UNARY("document_id", CONSTANT, REF),
@@ -687,7 +689,7 @@ static const Signature signatures[] = {
   BINARY("multiply", SCALAR, NUMBER, NUMBER),
   UNARY("namespace", GENERIC, REF),
   UNARY("negate", NEGATE, NUMBER),
-  UNARY("not", CONSTANT, BOOL),
+  UNARY("not", CONSTANT, FEMU_PIPELINE_BOOL),
   {"not_equal_any", LOGIC, ANY_VALUE, ARRAY, ANY_VALUE, "eq_any"},
   BINARY("offset", GENERIC, ARRAY, INTEGER),
   UNARY("parent", CONSTANT, REF),
@@ -715,9 +717,9 @@ static const Signature signatures[] = {
   TERNARY("substring", SCALAR, TEXT_BYTES, INTEGER, INTEGER),
   BINARY("subtract", SCALAR, NUMBER, NUMBER),
   UNARY("sum", EXTREMA, ARRAY),
-  UNARY("switch_on", CONTROL, BOOL),
+  UNARY("switch_on", CONTROL, FEMU_PIPELINE_BOOL),
   TERNARY("timestamp_add", SHIFT, TIME, TEXT, INTEGER),
-  TERNARY("timestamp_diff", DIFFERENCE, TIME, TIME, TEXT),
+  TERNARY("timestamp_diff", FEMU_PIPELINE_DIFFERENCE, TIME, TIME, TEXT),
   TERNARY("timestamp_extract", CALENDAR, TIME, TEXT, TEXT),
   TERNARY("timestamp_subtract", SHIFT, TIME, TEXT, INTEGER),
   UNARY("timestamp_to_unix_micros", SCALAR, TIME),
@@ -740,7 +742,7 @@ static const Signature signatures[] = {
 static const Signature *signature(femu_slice_t op) {
   size_t lo = 0, hi = sizeof(signatures) / sizeof(*signatures);
   while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
+    size_t mid = femu_signature_midpoint(lo, hi);
     int order = femu_slice_cmp(op, femu_slice_from_cstr(signatures[mid].name));
     if (!order) return &signatures[mid];
     if (order < 0) hi = mid;
@@ -749,28 +751,10 @@ static const Signature *signature(femu_slice_t op) {
   return NULL;
 }
 
-static bool accepts(Parameter p, Value v) {
-  switch (p) {
-    case ANY_VALUE: return true;
-    case NUMBER: return numeric(v);
-    case INTEGER: return v.kind == FEMU_VAL_INT64;
-    case TEXT: case REGEX: return v.kind == FEMU_VAL_STRING;
-    case TEXT_BYTES: case SPLIT_TEXT: return v.kind == FEMU_VAL_STRING || v.kind == FEMU_VAL_BYTES;
-    case ARRAY: return v.kind == FEMU_VAL_ARRAY;
-    case MAP: return v.kind == FEMU_VAL_MAP;
-    case BOOL: return v.kind == FEMU_VAL_BOOL;
-    case REF: return v.kind == FEMU_VAL_REFERENCE;
-    case TIME: return v.kind == FEMU_VAL_TIMESTAMP;
-    case VECTOR: return v.kind == FEMU_VAL_VECTOR;
-    case REVERSIBLE: return accepts(TEXT_BYTES, v) || accepts(ARRAY, v);
-    case SIZED: return accepts(REVERSIBLE, v) || accepts(MAP, v) || accepts(VECTOR, v);
-  }
-  return false;
-}
-
 static Error refusal(const Env *env, const char *name, const char *reason) {
   static const char suffix[] = "; this behavior is not observed locally";
-  size_t size = strlen(name) + strlen(reason) + sizeof(suffix) + 2;
+  size_t size = femu_text_size(strlen(name), strlen(reason), sizeof(suffix), SIZE_MAX);
+  if (!size) return OOM;
   char *text = femu_arena_alloc(env->arena, size);
   if (!text) return OOM;
   snprintf(text, size, "%s: %s%s", name, reason, suffix);
@@ -782,11 +766,12 @@ static Error int_argument(const Env *env, const char *name, Value arg) {
   if (arg.kind != FEMU_VAL_DOUBLE) return FEMU_SVC_OK;
   double d = arg.u.double_val;
   char java[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES];
-  const char *text = isnan(d) ? "NaN" : d > 0 ? "inf" : "-inf";
-  if (isfinite(d)) {
+  uint32_t format = femu_float_format(isfinite(d), env->strict, isnan(d), d > 0);
+  const char *text = format == 3U ? "NaN" : format == 4U ? "inf" : "-inf";
+  if (format == 1U) {
     if (!femu_rtdb_java_double(d, java)) return OOM;
     text = java;
-  } else if (env->strict) {
+  } else if (format == 2U) {
     /* Recorded texts shorten this one name; a refusal of ours gives the function's own. */
     return refusal(env, !strcmp(name, "timestamp_sub") ? "timestamp_subtract" : name, "a double with no recorded text");
   }
@@ -798,60 +783,56 @@ static Error int_argument(const Env *env, const char *name, Value arg) {
 
 static Error exponential(const Env *env, double x, Value *out) {
   double y = exp(x);
-  if (isfinite(x) && (isinf(y) || y == 0)) return invalid(env, "exp(...) overflow or underflow");
-  if (isfinite(x) && y < DBL_MIN) return refusal(env, "exp", "subnormal underflow behavior is unobserved");
+  uint32_t fault = femu_float_exp(isfinite(x), isinf(y), y == 0, y < DBL_MIN);
+  if (fault == 1U) return invalid(env, "exp(...) overflow or underflow");
+  if (fault == 2U) return refusal(env, "exp", "subnormal underflow behavior is unobserved");
   *out = real(y);
   return FEMU_SVC_OK;
 }
 
 static Error logarithm(const Env *env, bool decimal, double x, Value *out) {
-  if (x <= 0 && !isinf(x)) {
+  uint32_t mode = femu_float_log(x <= 0, isinf(x), isnan(x), x < 0);
+  if (mode == 1U) {
     char java[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES], *message = femu_arena_alloc(env->arena, 96);
     if (!message || !femu_rtdb_java_double(x, java)) return OOM;
     snprintf(message, 96, "%s(...) requires a positive number but got %s", decimal ? "log10" : "ln", java);
     return invalid(env, message);
   }
-  *out = real(isnan(x) || x < 0 ? NAN : decimal ? log10(x) : log(x));
+  *out = real(mode == 2U ? NAN : decimal ? log10(x) : log(x));
   return FEMU_SVC_OK;
 }
 
 static Error logarithm_of_base(const Env *env, double x, double base, Value *out) {
   bool bad_base = base <= 0 || base == 1, no_number = isnan(x) || (isinf(x) && x < 0);
   bool no_base = isnan(base) || (isinf(base) && base > 0);
-  if ((no_number && bad_base) || (x <= 0 && no_base)) return refusal(env, "log", "mixed special and invalid arguments");
-  if (no_number || no_base) {
+  uint32_t mode = femu_float_base(no_number, bad_base, x <= 0, no_base);
+  if (mode == 1U) return refusal(env, "log", "mixed special and invalid arguments");
+  if (mode == 2U) {
     *out = real(NAN);
     return FEMU_SVC_OK;
   }
-  if (x <= 0 || bad_base) return invalid(env, "log(...) base must be larger than 0 and argument must be larger than 0");
+  if (mode == 3U) return invalid(env, "log(...) base must be larger than 0 and argument must be larger than 0");
   *out = real(log(x) / log(base));
   return FEMU_SVC_OK;
 }
 
 static Error round_to(const Env *env, Value input, int64_t places, Value *out) {
-  if (env->strict) {
-    bool whole = input.kind == FEMU_VAL_INT64;
-    if (!whole && !isfinite(number(input))) return refusal(env, "round", "a number that is not finite");
-    if (whole ? places < -18 : places < -15 || (places > 15 && places < 309))
-      return refusal(env, "round", "places the rows do not show");
-  }
-  if (input.kind == FEMU_VAL_INT64) {
-    if (places >= 0) { *out = input; return FEMU_SVC_OK; }
-    if (places < -18) { *out = integer(0); return FEMU_SVC_OK; }
-    int64_t unit = 1;
-    while (places++ < 0) unit *= 10;
+  bool whole = input.kind == FEMU_VAL_INT64;
+  uint32_t mode = femu_round_mode(env->strict, whole, whole || isfinite(number(input)), places);
+  if (mode == 1U) return refusal(env, "round", "a number that is not finite");
+  if (mode == 2U) return refusal(env, "round", "places the rows do not show");
+  if (mode == 3U) *out = input;
+  else if (mode == 4U) *out = whole ? integer(0) : real(0);
+  else if (whole) {
+    int64_t unit = femu_round_unit(places);
     int64_t i = input.u.int64_val, rest = i % unit, base = i - rest;
-    if (llabs(rest) >= unit / 2 && __builtin_add_overflow(base, i < 0 ? -unit : unit, &base))
+    if (!femu_math_sum(base, femu_round_adjust(rest, unit), false, &base))
       return env->strict ? refusal(env, "round", "an integer that rounds past the largest") : invalid(env, "round(...) int64 overflow");
     *out = integer(base);
   } else {
     double d = number(input);
-    if (places > 308) *out = input;
-    else if (places < -308) *out = real(0);
-    else {
-      double scale = pow(10, fabs((double)places));
-      *out = real(places < 0 ? round(d / scale) * scale : isfinite(d * scale) ? round(d * scale) / scale : d);
-    }
+    double scale = pow(10, fabs((double)places));
+    *out = real(places < 0 ? round(d / scale) * scale : isfinite(d * scale) ? round(d * scale) / scale : d);
   }
   return FEMU_SVC_OK;
 }
@@ -873,25 +854,24 @@ static Error check_concat(const Env *env, const char *name, const Value *v, size
   for (size_t i = 0; i < n; ++i) if (v[i].kind == FEMU_VAL_NULL) *done = true;
   for (size_t i = 0; i < n; ++i) {
     if (v[i].kind == FEMU_VAL_NULL) continue;
+    uint32_t fault = femu_args_concat(label != NULL, accepts(REVERSIBLE, v[i].kind), v[i].kind == kind,
+                                      env->strict, kind == FEMU_VAL_STRING, *done);
+    if (fault == 1U) return refusal(env, name, "an argument that is no string, bytes or array");
+    if (fault == 2U) return femu_pipeline_wrong_type(env, name, "STRING", v[i].kind);
+    if (fault == 3U) return refusal(env, name, "an argument of another type than the first");
+    if (fault == 4U) return femu_pipeline_wrong_type(env, name, label, v[i].kind);
     if (!label) {
       kind = v[i].kind;
-      if (!accepts(REVERSIBLE, v[i]))
-        return env->strict ? refusal(env, name, "an argument that is no string, bytes or array") :
-            femu_pipeline_wrong_type(env, name, "STRING", kind);
       label = kind == FEMU_VAL_STRING ? "STRING" : kind == FEMU_VAL_ARRAY ? "ARRAY" : "BYTES";
-    } else if (v[i].kind != kind) {
-      if (env->strict && (kind != FEMU_VAL_STRING || *done))
-        return refusal(env, name, "an argument of another type than the first");
-      return femu_pipeline_wrong_type(env, name, label, v[i].kind);
     }
   }
   return FEMU_SVC_OK;
 }
 
 static Error check_index_all(const Env *env, const char *name, const Value *v) {
-  if (!accepts(ARRAY, v[0]) || !accepts(INTEGER, v[1])) return refusal(env, name, "unrecorded argument or element types");
+  if (!accepts(ARRAY, v[0].kind) || !accepts(INTEGER, v[1].kind)) return refusal(env, name, "unrecorded argument or element types");
   for (size_t i = 0; i < v[0].u.array_val.count; ++i)
-    if (!accepts(INTEGER, v[0].u.array_val.items[i])) return refusal(env, name, "unrecorded argument or element types");
+    if (!accepts(INTEGER, v[0].u.array_val.items[i].kind)) return refusal(env, name, "unrecorded argument or element types");
   return FEMU_SVC_OK;
 }
 
@@ -904,13 +884,14 @@ static Error check_time_unit(const Env *env, const char *name, Policy policy, co
       extract ? TIME_UNITS "ofweek, day, dayofyear, " CALENDAR_UNITS : TIME_UNITS ", " CALENDAR_UNITS;
 #undef CALENDAR_UNITS
 #undef TIME_UNITS
-  Value unit = v[policy == DIFFERENCE ? 2 : 1];
-  for (const char *start = list; *start;) {
-    const char *end = strchr(start, ',');
-    size_t len = end ? (size_t)(end - start) : strlen(start);
-    if (accepts(TEXT, unit) && femu_slice_eq(unit.u.slice_val, femu_slice_from_bytes((const uint8_t *)start, len))) return FEMU_SVC_OK;
-    if (!end) break;
-    start = end + 2;
+  Value unit = v[policy == FEMU_PIPELINE_DIFFERENCE ? 2 : 1];
+  const uint8_t *bytes = (const uint8_t *)list;
+  size_t len = strlen(list);
+  for (size_t start = 0; start < len;) {
+    size_t next;
+    size_t end = femu_args_unit(bytes, len, start, &next);
+    if (accepts(TEXT, unit.kind) && femu_svc_same(unit.u.slice_val.ptr, unit.u.slice_val.len, bytes + start, end - start)) return FEMU_SVC_OK;
+    start = next;
   }
   char *text = femu_arena_alloc(env->arena, 448);
   if (!text) return OOM;
@@ -923,20 +904,21 @@ static Error scan_arguments(const Env *env, const Signature *sig, const Value *v
   Policy policy = sig->policy;
   const char *name = sig->name;
   for (size_t i = 0; i < n; ++i) {
-    Parameter p = !i ? sig->first : i == 1 || sig->third == ANY_VALUE ? sig->second : sig->third;
-    if (policy == SET_MAP && i && !(i % 2)) continue;
+    uint32_t position = femu_args_parameter(i, policy == SET_MAP, sig->third != ANY_VALUE);
+    if (position == 3U) continue;
+    Parameter p = !position ? sig->first : position == 1U ? sig->second : sig->third;
     if (p == ANY_VALUE) {
       if ((policy == INDEX || policy == INDEX_ALL) && absent && absent[i]) issues->missing = true;
       continue;
     }
-    if (policy == CONTAINS && v[i].kind == FEMU_VAL_NULL && !issues->wrong) {
+    uint32_t action = femu_args_null(env->strict, policy == CONTAINS, v[i].kind == FEMU_VAL_NULL, issues->wrong,
+                                     i, absent && absent[i], policy == CONTAINS && !strcmp(name, "array_contains_all"));
+    if (action) {
       *done = true;
-      if (env->strict && (!absent || !absent[i]) && (!i || !strcmp(name, "array_contains_all")))
-        return refusal(env, name, "a null array argument");
-      return FEMU_SVC_OK;
+      return action == 2U ? refusal(env, name, "a null array argument") : FEMU_SVC_OK;
     }
     if (v[i].kind == FEMU_VAL_NULL) issues->missing = true;
-    else if (!accepts(p, v[i])) {
+    else if (!accepts(p, v[i].kind)) {
       if (!issues->wrong) { issues->first = i; issues->expected = p; }
       ++issues->wrong;
     }
@@ -949,25 +931,27 @@ static Error check_index_or_join(const Env *env, const char *name, Policy policy
   size_t wrong = issues.wrong, first = issues.first;
   bool missing = issues.missing;
   if (policy == INDEX && n == 3 && v[2].kind != FEMU_VAL_NULL &&
-      (!accepts(TEXT, v[2]) || (!is(v[2].u.slice_val, "first") && !is(v[2].u.slice_val, "last")))) {
-    if (env->strict && (missing || (wrong && !first))) return refusal(env, name, "ambiguous invalid arguments");
-    if ((!wrong || first) && !missing)
+      (!accepts(TEXT, v[2].kind) || (!is(v[2].u.slice_val, "first") && !is(v[2].u.slice_val, "last")))) {
+    uint32_t fault = femu_args_direction(env->strict, missing, wrong, first);
+    if (fault == 1U) return refusal(env, name, "ambiguous invalid arguments");
+    if (fault == 2U)
       return invalid(env, "The argument 'direction' for function 'array_index_of' must be a literal of type string from the following list: [first, last]");
   }
   if (policy == JOIN) {
-    bool invalid_element = false;
-    if (accepts(ARRAY, v[0])) for (size_t i = 0; i < v[0].u.array_val.count; ++i) {
+    bool invalid_element = false, bytes = false;
+    if (accepts(ARRAY, v[0].kind)) for (size_t i = 0; i < v[0].u.array_val.count; ++i) {
       femu_val_kind_t kind = v[0].u.array_val.items[i].kind;
       if (kind != FEMU_VAL_NULL && kind != FEMU_VAL_STRING) invalid_element = true;
+      if (kind == FEMU_VAL_BYTES) bytes = true;
     }
-    if (env->strict && ((missing && (wrong || invalid_element)) || (wrong > 1 && !first)))
-      return refusal(env, name, "ambiguous invalid arguments");
-    if (missing) { *done = true; return FEMU_SVC_OK; }
-    for (size_t i = 0; (!wrong || first) && i < v[0].u.array_val.count; ++i)
-      if (v[0].u.array_val.items[i].kind == FEMU_VAL_BYTES) return refusal(env, name, "byte-array joining is unobserved");
-    if (wrong) return refusal(env, name, !first ? "array argument type is unobserved" :
-        first == 1 ? "delimiter type is unobserved" : "null replacement type is unobserved");
-    if (invalid_element) return invalid(env, "Cannot join non-string types.");
+    uint32_t fault = femu_args_join(env->strict, missing, wrong, first, invalid_element, bytes);
+    if (fault == 1U) return refusal(env, name, "ambiguous invalid arguments");
+    if (fault == 2U) { *done = true; return FEMU_SVC_OK; }
+    if (fault == 3U) return refusal(env, name, "byte-array joining is unobserved");
+    if (fault == 4U) return refusal(env, name, "array argument type is unobserved");
+    if (fault == 5U) return refusal(env, name, "delimiter type is unobserved");
+    if (fault == 6U) return refusal(env, name, "null replacement type is unobserved");
+    if (fault == 7U) return invalid(env, "Cannot join non-string types.");
   }
   return FEMU_SVC_OK;
 }
@@ -979,11 +963,12 @@ static Error check_value_constraints(const Env *env, const Signature *sig, const
       if (femu_slice_eq(v[0].u.map_val.entries[i].key, v[1].u.slice_val)) return FEMU_SVC_OK;
     return refusal(env, name, "unrecorded argument shape");
   }
-  if (sig->first == SPLIT_TEXT && n == 1 && v[0].kind == FEMU_VAL_BYTES)
+  uint32_t pair = femu_args_pair(sig->first == SPLIT_TEXT, sig->first == TEXT_BYTES, n, n && v[0].kind == FEMU_VAL_BYTES,
+                                 sig->second == sig->first, n == 2U && v[0].kind == v[1].kind);
+  if (pair == 1U)
     return env->strict ? refusal(env, name, "bytes and no delimiter") :
         femu_pipeline_wrong_type(env, name, "String", FEMU_VAL_BYTES);
-  if (n == 2 && (sig->first == TEXT_BYTES || sig->first == SPLIT_TEXT) &&
-      sig->second == sig->first && v[0].kind != v[1].kind) {
+  if (pair == 2U) {
     if (env->strict) return refusal(env, name, sig->first == SPLIT_TEXT ?
         "an input and a delimiter of another type" : "an input and a set of another type");
     return femu_pipeline_wrong_type(env, name, parameter_labels[sig->second], v[1].kind);
@@ -1006,29 +991,26 @@ static Error report_argument_issues(const Env *env, const char *name, Policy pol
   if (policy == CONTROL) return refusal(env, name, "unrecorded control condition or default");
   if (env->strict) {
     if (policy == RECORDED_STRING) return refusal(env, name, "an unrecorded argument type or null");
-    if (!strcmp(name, "trunc") && !missing && !(n == 1 && accepts(TEXT, v[0])))
+    if (!strcmp(name, "trunc") && !missing && !(n == 1 && accepts(TEXT, v[0].kind)))
       return refusal(env, name, "argument shape is unobserved");
     if (policy == FLOAT_INPUT && !(n == 1 && (v[0].kind == FEMU_VAL_STRING || v[0].kind == FEMU_VAL_NULL)))
       return refusal(env, name, "argument shape or special value is unobserved");
     if (policy == ACCESS && wrong) {
-      if (missing && n == 2 && v[1].kind != FEMU_VAL_NULL && !accepts(INTEGER, v[1]))
+      if (missing && n == 2 && v[1].kind != FEMU_VAL_NULL && !accepts(INTEGER, v[1].kind))
         return refusal(env, name, "a null beside an argument of an unrecorded type");
       if (!first && (missing || v[0].kind != (!strcmp(name, "array_length") ? FEMU_VAL_STRING : FEMU_VAL_INT64)))
         return refusal(env, name, "an unrecorded array argument");
     }
-    if (wrong && (wrong > 1 || missing)) {
-      if (policy == ARRAY_JOIN || policy == REMOVE || policy == SET_MAP || policy == ARRAY_COUNT)
-        return refusal(env, name, "ambiguous invalid arguments");
-      if (policy == MERGE) return refusal(env, name, wrong > 1 ? "multiple wrong maps" : "a null beside a wrong map");
-      if (policy == GET_MAP) return refusal(env, name, "mixed null or wrong argument types");
-      if (missing && (policy == SCALAR || policy == STRING_TEST || policy == CALENDAR || policy == SHIFT || policy == DIFFERENCE)) return refusal(env, name, "a null beside an argument of the wrong type");
-    }
   }
-  if (!wrong || ((policy == REMOVE || policy == SET_MAP) && v[0].kind == FEMU_VAL_NULL) ||
-      ((policy == ACCESS || policy == ARRAY_COUNT || policy == INDEX) && missing && first))
-    return FEMU_SVC_OK;
-  if (policy == ACCESS && first) return refusal(env, name, "an unrecorded index type");
-  if (policy == SET_MAP && first) return invalid_suffix(env, "map_set keys must be of type STRING, given type is ",
+  uint32_t fault = femu_policy_issue(policy, env->strict, wrong, first, missing, n && v[0].kind == FEMU_VAL_NULL);
+  if (fault == 1U) return refusal(env, name, "ambiguous invalid arguments");
+  if (fault == 2U) return refusal(env, name, "multiple wrong maps");
+  if (fault == 3U) return refusal(env, name, "a null beside a wrong map");
+  if (fault == 4U) return refusal(env, name, "mixed null or wrong argument types");
+  if (fault == 5U) return refusal(env, name, "a null beside an argument of the wrong type");
+  if (fault == 6U) return FEMU_SVC_OK;
+  if (fault == 7U) return refusal(env, name, "an unrecorded index type");
+  if (fault == 8U) return invalid_suffix(env, "map_set keys must be of type STRING, given type is ",
       femu_slice_from_cstr(femu_pipeline_kind_name(v[first].kind)));
   if (expected == INTEGER && v[first].kind == FEMU_VAL_DOUBLE && policy != RECORDED_STRING && policy != FLOAT_INPUT) return int_argument(env, name, v[first]);
   if (policy == ARRAY_COUNT && first) return refusal(env, name, "unobserved integer argument");
@@ -1048,7 +1030,7 @@ static Error check_arguments(const Env *env, const Signature *sig, const Value *
   *done = false;
   if (policy == CONCAT) return check_concat(env, name, v, n, done);
   if (policy == INDEX_ALL && env->strict) TRY(check_index_all(env, name, v));
-  if (policy == CALENDAR || policy == SHIFT || policy == DIFFERENCE) {
+  if (policy == CALENDAR || policy == SHIFT || policy == FEMU_PIPELINE_DIFFERENCE) {
     TRY(check_time_unit(env, name, policy, v));
     if (!strcmp(name, "timestamp_subtract")) name = "timestamp_sub";
   }
@@ -1059,20 +1041,20 @@ static Error check_arguments(const Env *env, const Signature *sig, const Value *
     TRY(check_index_or_join(env, name, policy, v, n, issues, done));
     if (*done) return FEMU_SVC_OK;
   }
-  if (policy == SET_MAP && !issues.wrong && issues.missing && v[0].kind != FEMU_VAL_NULL && env->strict)
-    return refusal(env, name, "a missing key");
-  if (env->strict && policy == LOGIC && !strcmp(sig->name, "equal_any") && v[1].kind == FEMU_VAL_NULL && (!absent || !absent[1]))
-    return refusal(env, name, "a null array argument");
-  if (env->strict && policy == FLOAT_INPUT && absent && absent[0])
-    return refusal(env, name, "argument shape or special value is unobserved");
-  if (env->strict && !strcmp(name, "substring") && n == 3 && v[2].kind == FEMU_VAL_NULL)
-    return refusal(env, name, "a null length");
+  bool null_array = policy == LOGIC && n > 1U && !strcmp(sig->name, "equal_any") && v[1].kind == FEMU_VAL_NULL && (!absent || !absent[1]);
+  bool null_length = n == 3U && !strcmp(name, "substring") && v[2].kind == FEMU_VAL_NULL;
+  uint32_t literal = femu_policy_literal(policy, env->strict, issues.wrong, issues.missing, n && v[0].kind == FEMU_VAL_NULL,
+                                        null_array, n && absent && absent[0], null_length);
+  if (literal == 1U) return refusal(env, name, "a missing key");
+  if (literal == 2U) return refusal(env, name, "a null array argument");
+  if (literal == 3U) return refusal(env, name, "argument shape or special value is unobserved");
+  if (literal == 4U) return refusal(env, name, "a null length");
   for (size_t i = 0; env->strict && policy == FLOAT_INPUT && i < n; ++i) {
     if (v[i].kind != FEMU_VAL_DOUBLE) continue;
     bool truncates = !strcmp(name, "trunc"), negative_zero = !v[i].u.double_val && signbit(v[i].u.double_val);
-    if (!isfinite(v[i].u.double_val) || (negative_zero && !truncates))
-      return refusal(env, name, "argument shape or special value is unobserved");
-    if (negative_zero) return refusal(env, name, "argument shape is unobserved");
+    uint32_t fault = femu_args_float(isfinite(v[i].u.double_val), negative_zero, truncates);
+    if (fault == 1U) return refusal(env, name, "argument shape or special value is unobserved");
+    if (fault == 2U) return refusal(env, name, "argument shape is unobserved");
   }
   *done = issues.wrong || issues.missing;
   if (!*done) return check_value_constraints(env, sig, v, n);
@@ -1087,12 +1069,13 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
     femu_slice_t path = a.u.slice_val;
     size_t doc = femu_pipeline_last_segment(path.ptr, path.len);
     size_t coll = doc ? femu_pipeline_last_segment(path.ptr, doc - 1) : 0;
-    if (!coll || doc == path.len || coll == doc - 1) return INVALID;
-    if (is(op, "parent")) {
+    bool parent = is(op, "parent");
+    size_t start, count;
+    if (!femu_unary_reference(doc, coll, path.len, parent, is(op, "document_id"), &start, &count)) return INVALID;
+    if (parent) {
       *out = a;
-      out->u.slice_val.len = coll - 1;
-    } else *out = string_value(is(op, "document_id") ? femu_slice_from_bytes(path.ptr + doc, path.len - doc) :
-                              femu_slice_from_bytes(path.ptr + coll, doc - 1 - coll));
+      out->u.slice_val.len = count;
+    } else *out = string_value(femu_slice_from_bytes(path.ptr + start, count));
   } else if (is(op, "negate") && numeric(a)) {
     if (a.kind == FEMU_VAL_INT64 && a.u.int64_val == INT64_MIN) return refusal(env, "negate", "integer overflow");
     if (!isfinite(number(a))) return refusal(env, "negate", "unrecorded input values");
@@ -1110,11 +1093,11 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
     *out = integer(a.u.timestamp_val.seconds * scale + a.u.timestamp_val.nanos / (1000000000 / scale));
   } else if ((is(op, "unix_seconds_to_timestamp") || is(op, "unix_millis_to_timestamp") || is(op, "unix_micros_to_timestamp")) && a.kind == FEMU_VAL_INT64) {
     int64_t scale = is(op, "unix_seconds_to_timestamp") ? 1 : is(op, "unix_millis_to_timestamp") ? 1000 : 1000000;
-    int64_t sec = a.u.int64_val / scale, rem = a.u.int64_val % scale;
-    if (rem < 0) { --sec; rem += scale; }
-    if (sec < -62135596800LL || sec > 253402300799LL) return invalid(env,
+    int64_t sec, rem = a.u.int64_val % scale;
+    if (!femu_unary_seconds(a.u.int64_val / scale, rem < 0, &sec)) return invalid(env,
         scale == 1 ? "unix_seconds_to_timestamp(...) argument out of range" :
         scale == 1000 ? "unix_millis_to_timestamp(...) argument out of range" : "unix_micros_to_timestamp(...) argument out of range");
+    rem = femu_time_remainder(rem, scale);
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = {sec, (uint32_t)(rem * (1000000000 / scale))}};
   } else if (is(op, "abs") && numeric(a)) {
     if (a.kind == FEMU_VAL_INT64 && a.u.int64_val == INT64_MIN) return invalid(env, "abs(...) cannot be used on minimum Int64 value (-2^63)");
@@ -1138,10 +1121,8 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
     if (!buf) return OOM;
     bool upper = is(op, "to_upper");
     for (size_t i = 0; i < bytes.len; ++i) {
-      uint8_t c = bytes.ptr[i];
-      bool lower_case = c >= 'a' && c <= 'z', upper_case = c >= 'A' && c <= 'Z';
-      if (env->strict && (lower_case || upper_case)) return refusal(env, upper ? "to_upper" : "to_lower", "bytes holding ASCII letters");
-      buf[i] = (upper ? lower_case : upper_case) ? c ^ 32 : c;
+      if (!femu_unary_ascii(bytes.ptr[i], upper, env->strict, &buf[i]))
+        return refusal(env, upper ? "to_upper" : "to_lower", "bytes holding ASCII letters");
     }
     *out = a;
     out->u.slice_val = femu_slice_from_bytes(buf, bytes.len);
@@ -1154,8 +1135,8 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
     uint8_t *buf = femu_arena_alloc(env->arena, x.len ? x.len : 1);
     if (!buf) return OOM;
     for (size_t i = 0; i < x.len;) {
-      size_t begin = i++;
-      while (i < x.len && (x.ptr[i] & 192U) == 128U) ++i;
+      size_t begin = i;
+      i = femu_text_next(x.ptr, x.len, i, true);
       memcpy(buf + x.len - i, x.ptr + begin, i - begin);
     }
     *out = string_value(femu_slice_from_bytes(buf, x.len));
@@ -1202,13 +1183,13 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
   }
   if (is(op, "has_ancestor") && a.kind == FEMU_VAL_REFERENCE && b.kind == FEMU_VAL_REFERENCE) {
     femu_slice_t x = a.u.slice_val, y = b.u.slice_val;
-    *out = boolean(y.len && y.len < x.len && x.ptr[y.len] == '/' && !memcmp(x.ptr, y.ptr, y.len));
+    *out = boolean(y.len && y.len < x.len && x.ptr[y.len] == '/' && femu_text_match(x.ptr, x.len, 0, y.ptr, y.len));
     return FEMU_SVC_OK;
   }
   if (is(op, "replace_document_id") && a.kind == FEMU_VAL_REFERENCE && b.kind == FEMU_VAL_STRING) {
     femu_slice_t path = a.u.slice_val, id = b.u.slice_val;
     size_t prefix = femu_pipeline_last_segment(path.ptr, path.len);
-    if (!prefix || !id.len || id.len > 1500 || memchr(id.ptr, '/', id.len) || is(id, ".") || is(id, "..")) return UNSUPPORTED;
+    if (!prefix || !femu_binary_id(id.ptr, id.len)) return UNSUPPORTED;
     if (!femu_pipeline_rows_fit(prefix, id.len, SIZE_MAX)) return OOM;
     uint8_t *buf = femu_arena_alloc(env->arena, prefix + id.len);
     if (!buf) return OOM;
@@ -1219,11 +1200,11 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
     return FEMU_SVC_OK;
   }
   if (env->strict && numeric(a) && numeric(b)) {
-    if (is(op, "round") && a.kind == FEMU_VAL_INT64 && b.kind == FEMU_VAL_INT64 && b.u.int64_val >= 0)
-      return refusal(env, "round", "an integer and places of zero or more");
-    if (is(op, "divide") && a.kind == FEMU_VAL_INT64 && b.kind == FEMU_VAL_DOUBLE)
-      return refusal(env, "divide", "an integer by a double");
-    if (is(op, "mod") && a.kind != b.kind) return refusal(env, "mod", "an integer and a double");
+    uint32_t fault = femu_binary_mixed(is(op, "round"), is(op, "divide"), is(op, "mod"), a.kind == FEMU_VAL_INT64,
+                                       b.kind == FEMU_VAL_INT64, b.kind == FEMU_VAL_INT64 && b.u.int64_val >= 0);
+    if (fault == 1U) return refusal(env, "round", "an integer and places of zero or more");
+    if (fault == 2U) return refusal(env, "divide", "an integer by a double");
+    if (fault == 3U) return refusal(env, "mod", "an integer and a double");
   }
   if (is(op, "round") && numeric(a) && b.kind == FEMU_VAL_INT64)
     return round_to(env, a, b.u.int64_val, out);
@@ -1252,7 +1233,8 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
   }
   if (is(op, "equal") || is(op, "not_equal") || is(op, "less_than") || is(op, "less_than_or_equal") ||
       is(op, "greater_than") || is(op, "greater_than_or_equal")) {
-    bool unordered = absent != *missing || !comparable(a, b);
+    bool unordered = absent != *missing || !comparable(numeric(a), numeric(b), a.kind == FEMU_VAL_DOUBLE && isnan(a.u.double_val),
+                                                       b.kind == FEMU_VAL_DOUBLE && isnan(b.u.double_val), a.kind == b.kind);
     *missing = false;
     if (unordered) {
       *out = boolean(is(op, "not_equal"));
@@ -1260,9 +1242,8 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
     }
     int c;
     TRY(compare(env, &a, &b, &c));
-    *out = boolean(is(op, "equal") ? c == 0 : is(op, "not_equal") ? c != 0 :
-                   is(op, "less_than") ? c < 0 : is(op, "less_than_or_equal") ? c <= 0 :
-                   is(op, "greater_than") ? c > 0 : c >= 0);
+    *out = boolean(femu_binary_compare(c, is(op, "equal"), is(op, "not_equal"), is(op, "less_than"),
+                                       is(op, "less_than_or_equal"), is(op, "greater_than")));
   } else if (is(op, "array_contains") && *missing) {
     *missing = false;
     *out = boolean(false);
@@ -1293,9 +1274,8 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
   } else if (is(op, "log") && numeric(a) && numeric(b)) {
     return logarithm_of_base(env, number(a), number(b), out);
   } else if ((is(op, "array_get") || is(op, "offset")) && a.kind == FEMU_VAL_ARRAY && b.kind == FEMU_VAL_INT64) {
-    int64_t i = b.u.int64_val;
-    if (i < 0) i += (int64_t)a.u.array_val.count;
-    if (i < 0 || (uint64_t)i >= a.u.array_val.count) *missing = true;
+    size_t i = (size_t)femu_binary_index(b.u.int64_val, a.u.array_val.count, false);
+    if (i == a.u.array_val.count) *missing = true;
     else *out = a.u.array_val.items[i];
   } else if (is(op, "array_contains") && a.kind == FEMU_VAL_ARRAY) {
     *out = boolean(false);
@@ -1307,17 +1287,18 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
   } else if (a.kind == FEMU_VAL_STRING && b.kind == FEMU_VAL_STRING) {
     femu_slice_t x = a.u.slice_val, y = b.u.slice_val;
     if (is(op, "starts_with") || is(op, "ends_with")) {
-      *out = boolean(!y.len || (y.len <= x.len && !memcmp(x.ptr + (is(op, "starts_with") ? 0 : x.len - y.len), y.ptr, y.len)));
+      *out = boolean(!y.len || (y.len <= x.len && femu_text_match(x.ptr, x.len, is(op, "starts_with") ? 0 : x.len - y.len, y.ptr, y.len)));
     } else if (is(op, "string_contains") || is(op, "string_index_of")) {
       int64_t index = y.len ? -1 : 0, chars = 0;
       for (size_t i = 0; y.len && y.len <= x.len - i; ++i) {
-        if (!memcmp(x.ptr + i, y.ptr, y.len)) { index = chars; break; }
+        if (femu_text_match(x.ptr, x.len, i, y.ptr, y.len)) { index = chars; break; }
         if ((x.ptr[i] & 192U) != 128U) ++chars;
       }
       *out = is(op, "string_contains") ? boolean(index >= 0) : integer(index);
     } else if (is(op, "like")) {
-      if (y.len > (SIZE_MAX - 4) / 2) return OOM;
-      uint8_t *pattern = femu_arena_alloc(env->arena, y.len * 2 + 4);
+      size_t capacity = femu_binary_pattern(y.len, SIZE_MAX);
+      if (!capacity) return OOM;
+      uint8_t *pattern = femu_arena_alloc(env->arena, capacity);
       if (!pattern) return OOM;
       memcpy(pattern, "(?s)", 4);
       size_t used = 4;
@@ -1345,10 +1326,9 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
 /* Missing is separate from explicit null, including inside lazy conditional branches. */
 /* A single Value tag rules out the other variants without a schema lookup. */
 static const Json *operand_member(const Json *expr, const char *key, const char *alias) {
-  if (expr->kind != FEMU_JSON_OBJECT || expr->u.object_val.count != 1) return get(expr, key);
+  if (expr->kind != FEMU_JSON_OBJECT || expr->u.object_val.count != 1) return femu_pipeline_get(expr, key);
   const femu_json_member_t *member = expr->u.object_val.members;
-  if (member->value->kind == FEMU_JSON_NULL) return NULL;
-  return is(member->key, key) || is(member->key, alias) ? member->value : NULL;
+  return femu_eval_member(member->value->kind == FEMU_JSON_NULL, is(member->key, key), is(member->key, alias)) ? member->value : NULL;
 }
 
 static Error eval(const Env *env, const Row *row, const Json *expr, unsigned depth, Value *out, bool *missing);
@@ -1368,24 +1348,29 @@ static Error eval_logic(const Env *env, const Row *row, femu_slice_t op, const J
     bool absent;
     Error rc = eval(&inner, row, at(args, i), depth + 1, &value, &absent);
     if (rc != FEMU_SVC_OK) {
-      if (rc == OOM || !env->strict || exclusive) return rc;
-      if (failure == FEMU_SVC_OK) failure = rc;
+      uint32_t action = femu_logic_error(rc == OOM, env->strict, exclusive, failure != FEMU_SVC_OK);
+      if (action == 1U) return rc;
+      if (action == 2U) failure = rc;
       inner.detail = &ignored_detail;
       inner.wrong_type = &ignored_type;
-    } else if (absent || value.kind == FEMU_VAL_NULL) unknown = true;
-    else if (value.kind != FEMU_VAL_BOOL) {
-      if (!decided && wrong == FEMU_VAL_NULL) wrong = value.kind;
-    } else if (exclusive) parity ^= value.u.bool_val;
-    else if (value.u.bool_val != conjunction) decided = true;
+      continue;
+    }
+    bool valid = value.kind == FEMU_VAL_BOOL;
+    uint32_t action = femu_logic_operand(absent || value.kind == FEMU_VAL_NULL, valid, valid && value.u.bool_val,
+                                         decided, wrong != FEMU_VAL_NULL, conjunction, exclusive);
+    if (action == 1U) unknown = true;
+    else if (action == 2U) wrong = value.kind;
+    else if (action == 3U) parity = !parity;
+    else if (action == 4U) decided = true;
   }
-  if (failure != FEMU_SVC_OK) {
-    if (!decided) return failure;
+  uint32_t result = femu_logic_finish(failure != FEMU_SVC_OK, decided, wrong != FEMU_VAL_NULL, unknown);
+  if (result == 1U) return failure;
+  if (result == 2U) {
     if (env->wrong_type) *env->wrong_type = (femu_slice_t){0};
     return refusal(env, name, "an operand that fails beside one that decides the call");
   }
-  if (wrong != FEMU_VAL_NULL) return femu_pipeline_wrong_type(env, name, "Boolean", wrong);
-  if (decided) *out = boolean(is(op, "or"));
-  else if (!unknown) *out = boolean(exclusive ? parity : conjunction || is(op, "nor"));
+  if (result == 3U) return femu_pipeline_wrong_type(env, name, "Boolean", wrong);
+  if (result != 5U) *out = boolean(femu_logic_result(decided, is(op, "or"), exclusive, parity, conjunction, is(op, "nor")));
   return FEMU_SVC_OK;
 }
 
@@ -1405,7 +1390,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   const Json *field = operand_member(expr, "fieldReferenceValue", "field_reference_value");
   femu_slice_t path = field && field->kind == FEMU_JSON_STRING ? field->u.str_val : (femu_slice_t){0};
   if (path.len) {
-    if ((is(path, "__name__") || is(path, "`__name__`")) && row->name.len) {
+    if (femu_alias_name_kind(path.ptr, path.len) && row->name.len) {
       *out = (Value){.kind = FEMU_VAL_REFERENCE, .u.slice_val = row->name};
       return FEMU_SVC_OK;
     }
@@ -1420,7 +1405,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     if (env->literal(expr, env->arena, out, &oom)) return FEMU_SVC_OK;
     return oom ? OOM : INVALID;
   }
-  const Json *args = get(fn, "args");
+  const Json *args = femu_pipeline_get(fn, "args");
   femu_slice_t op = str(fn, "name");
   size_t n = length(args);
   if (is(op, "score")) return invalid(env, "The 'score' function can only be used in the search(...) stage.");
@@ -1450,13 +1435,12 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
       TRY(eval(env, row, at(args, i), depth + 1, &values[i], &gone));
       if (!map) continue;
       if (!(i % 2)) {
-        if (gone) return refusal(env, "map", "a key is absent");
-        if (values[i].kind != FEMU_VAL_STRING) {
-          if (env->strict && values[i].kind != FEMU_VAL_INT64 && values[i].kind != FEMU_VAL_BOOL)
-            return refusal(env, "map", "a key of this type");
-          return invalid_suffix(env, "map key must be of type STRING, given type is ",
-              femu_slice_from_cstr(femu_pipeline_kind_name(values[i].kind)));
-        }
+        uint32_t fault = femu_eval_map_key(gone, values[i].kind == FEMU_VAL_STRING, env->strict, values[i].kind == FEMU_VAL_INT64,
+                                           values[i].kind == FEMU_VAL_BOOL);
+        if (fault == 1U) return refusal(env, "map", "a key is absent");
+        if (fault == 2U) return refusal(env, "map", "a key of this type");
+        if (fault == 3U) return invalid_suffix(env, "map key must be of type STRING, given type is ",
+            femu_slice_from_cstr(femu_pipeline_kind_name(values[i].kind)));
         continue;
       }
       if (gone) continue;
@@ -1470,7 +1454,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   }
   if (!n) return UNSUPPORTED;
   if (env->strict && is(op, "array_index_of") && n == 3 &&
-      (get(at(args, 2), "fieldReferenceValue") || get(at(args, 2), "functionValue") || get(at(args, 2), "variableReferenceValue")))
+      (femu_pipeline_get(at(args, 2), "fieldReferenceValue") || femu_pipeline_get(at(args, 2), "functionValue") || femu_pipeline_get(at(args, 2), "variableReferenceValue")))
     return refusal(env, "array_index_of", "a nonliteral direction is unobserved");
   Value a, b = {0};
   bool absent;
@@ -1513,8 +1497,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   Value checked[3] = {a};
   bool absences[3] = {absent};
   bool done = false;
-  if (sig && !variadic && n <= 3 && !(sig->policy == EXTREMA && n > 1)) {
-    size_t width = sig->policy == CONTROL ? 1 : n;
+  size_t width = femu_policy_width(sig != NULL, variadic, n, sig ? sig->policy : SCALAR);
+  if (width) {
     for (size_t i = 1; i < width; ++i) {
       bool gone;
       TRY(eval(env, row, at(args, i), depth + 1, &checked[i], &gone));
@@ -1549,7 +1533,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   if (is(op, "array_transform") || is(op, "array_filter")) {
     bool filter = is(op, "array_filter");
     const char *callback = filter ? "array_filter" : "array_transform";
-    if (a.kind != FEMU_VAL_ARRAY || (n != 3 && (filter || n != 4))) return refusal(env, callback, "array callback input is unobserved");
+    if (!femu_eval_callback(a.kind == FEMU_VAL_ARRAY, filter, n)) return refusal(env, callback, "array callback input is unobserved");
     femu_slice_t name = str(at(args, 1), "stringValue"), index = str(at(args, 2), "stringValue");
     if (!name.len || (n == 4 && !index.len)) return UNSUPPORTED;
     size_t count = a.u.array_val.count, used = 0;
@@ -1586,7 +1570,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     size_t count = a.u.array_val.count;
     Value *items = count ? femu_arena_calloc(env->arena, count, sizeof(Value)) : NULL;
     if (count && !items) return OOM;
-    for (size_t i = 0; i < count; ++i) items[i] = a.u.array_val.items[count - i - 1];
+    for (size_t i = 0; i < count; ++i) items[i] = a.u.array_val.items[femu_list_rank(count, i, true)];
     *out = (Value){.kind = FEMU_VAL_ARRAY, .u.array_val = {items, count}};
     return FEMU_SVC_OK;
   }
@@ -1595,7 +1579,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     femu_slice_t x = a.u.slice_val;
     uint8_t *bytes = femu_arena_alloc(env->arena, x.len ? x.len : 1);
     if (!bytes) return OOM;
-    for (size_t i = 0; i < x.len; ++i) bytes[i] = x.ptr[x.len - i - 1];
+    for (size_t i = 0; i < x.len; ++i) bytes[i] = x.ptr[femu_list_rank(x.len, i, true)];
     *out = a;
     out->u.slice_val = femu_slice_from_bytes(bytes, x.len);
     return FEMU_SVC_OK;
@@ -1608,7 +1592,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     size_t slashes = 0;
     for (size_t i = 0; i <= path.len; ++i) {
       if (i != path.len && path.ptr[i] != '/') continue;
-      if (slashes >= 6 && !(slashes % 2) && (slashes - 4) / 2 == (uint64_t)len.u.int64_val) {
+      if (femu_eval_reference(slashes, (uint64_t)len.u.int64_val)) {
         *out = a;
         out->u.slice_val.len = i;
         return FEMU_SVC_OK;
@@ -1667,10 +1651,10 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     TRY(int_argument(env, sig->name, b));
     if (b.kind != FEMU_VAL_INT64) return INVALID;
     size_t count = a.u.array_val.count;
-    int64_t start = 0, take = INT64_MAX;
+    size_t begin = 0;
+    int64_t take = INT64_MAX;
     if (is(op, "array_slice")) {
-      start = b.u.int64_val;
-      if (start < 0) start += (int64_t)count;
+      begin = (size_t)femu_binary_index(b.u.int64_val, count, true);
       if (n == 3) {
         Value len;
         len = checked[2];
@@ -1680,12 +1664,12 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
       }
     } else {
       take = b.u.int64_val;
-      if (take >= 0 && is(op, "array_last_n")) start = (int64_t)count - take;
+      if (take >= 0 && is(op, "array_last_n")) begin = count - (size_t)femu_pipeline_boundary(0, count, (uint64_t)take);
     }
-    if (take < 0 && is(op, "array_first_n")) return invalid(env, "The function `array_first_n(...)` requires non-negative count.");
-    if (take < 0 && is(op, "array_last_n")) return invalid(env, "The function `array_last_n(...)` requires non-negative count.");
-    if (take < 0) return refusal(env, "array_slice", "negative length error text is unobserved");
-    size_t begin = (size_t)femu_pipeline_boundary(0, count, start < 0 ? 0 : (uint64_t)start);
+    uint32_t fault = femu_eval_take(take, is(op, "array_first_n"), is(op, "array_last_n"));
+    if (fault == 1U) return invalid(env, "The function `array_first_n(...)` requires non-negative count.");
+    if (fault == 2U) return invalid(env, "The function `array_last_n(...)` requires non-negative count.");
+    if (fault == 3U) return refusal(env, "array_slice", "negative length error text is unobserved");
     size_t end = (size_t)femu_pipeline_boundary(begin, count, (uint64_t)take);
     *out = a;
     if (begin) out->u.array_val.items += begin;
@@ -1800,17 +1784,15 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
 /* A scalar call anywhere in the tree makes the outer call a per-row operation.
  * A field or binding also prevents preflight, even in a branch that will not run. */
 static bool constant_operand(const Json *expr, unsigned depth) {
-  if (depth > 32 || get(expr, "fieldReferenceValue") || get(expr, "variableReferenceValue")) return false;
-  const Json *fn = get(expr, "functionValue");
+  if (depth > 32 || femu_pipeline_get(expr, "fieldReferenceValue") || femu_pipeline_get(expr, "variableReferenceValue")) return false;
+  const Json *fn = femu_pipeline_get(expr, "functionValue");
   if (!fn) return true;
   femu_slice_t op = str(fn, "name");
   if (is(op, "current_document") || is(op, "current_timestamp") || is(op, "rand") || is(op, "autogen_document_id") ||
       is(op, "array_filter") || is(op, "array_transform")) return false;
   const Signature *sig = signature(op);
-  if (sig && (sig->policy == SCALAR || sig->policy == FLOAT_INPUT || sig->policy == STRING_TEST ||
-      sig->policy == SHIFT || sig->policy == DIFFERENCE || sig->policy == CALENDAR || sig->policy == CONCAT ||
-      sig->policy == RECORDED_STRING || sig->policy == VECTOR_INPUT)) return false;
-  const Json *args = get(fn, "args");
+  if (sig && !femu_policy_constant(sig->policy)) return false;
+  const Json *args = femu_pipeline_get(fn, "args");
   for (size_t i = 0; i < length(args); ++i)
     if (!constant_operand(at(args, i), depth + 1)) return false;
   return true;
@@ -1822,11 +1804,14 @@ Error femu_pipeline_constant_error(const Env *env, const Json *expr) {
   Value value;
   bool missing;
   Error rc = eval(env, &empty, expr, 0, &value, &missing);
-  if (rc == OOM) return rc;
-  if (!*env->detail) return FEMU_SVC_OK;
-  femu_slice_t name = *env->wrong_type;
-  if (rc == INVALID && (is(name, "and") || is(name, "or") || is(name, "nor") || is(name, "xor") ||
-      is(name, "array_contains") || is(name, "eq_any"))) {
+  bool detail = rc != OOM && *env->detail;
+  femu_slice_t name = detail ? *env->wrong_type : (femu_slice_t){0};
+  bool suppressed = rc == INVALID && detail && (is(name, "and") || is(name, "or") || is(name, "nor") || is(name, "xor") ||
+                                                is(name, "array_contains") || is(name, "eq_any"));
+  uint32_t action = femu_eval_constant(rc == OOM, detail, rc == INVALID, suppressed);
+  if (action == 1U) return rc;
+  if (action == 2U) return FEMU_SVC_OK;
+  if (action == 3U) {
     *env->wrong_type = (femu_slice_t){0};
     *env->detail = NULL;
     return FEMU_SVC_OK;
@@ -1835,12 +1820,14 @@ Error femu_pipeline_constant_error(const Env *env, const Json *expr) {
 }
 
 static bool identity_name(const femu_json_member_t *item) {
-  return document_name(item->key) && document_name(str(item->value, "fieldReferenceValue"));
+  if (!femu_alias_name_kind(item->key.ptr, item->key.len)) return false;
+  femu_slice_t path = str(item->value, "fieldReferenceValue");
+  return femu_alias_name_kind(path.ptr, path.len) != 0U;
 }
 
 /* `group` is the stage whose groups the fields make, or NULL. */
 static Error project(const Env *env, const Row *row, const Json *fields, const char *group, bool select, Value *map) {
-  if (!fields || fields->u.object_val.count > 64) return INVALID;
+  if (!femu_group_projection(fields != NULL, fields ? fields->u.object_val.count : 0U)) return INVALID;
   for (size_t j = 0; j < fields->u.object_val.count; ++j) {
     const femu_json_member_t *item = &fields->u.object_val.members[j];
     /* A selected or added document name stays the name of the row. */
@@ -1850,13 +1837,14 @@ static Error project(const Env *env, const Row *row, const Json *fields, const c
     Error rc = eval(env, row, item->value, 0, &v, &absent);
     if (group && env->strict && rc == INVALID)
       return refusal(env, group, "a refusal inside this stage's expression");
-    if (rc == UNSUPPORTED && env->detail && !*env->detail && get(item->value, "functionValue")) {
-      femu_slice_t op = str(get(item->value, "functionValue"), "name");
+    if (rc == UNSUPPORTED && env->detail && !*env->detail && femu_pipeline_get(item->value, "functionValue")) {
+      femu_slice_t op = str(femu_pipeline_get(item->value, "functionValue"), "name");
       return femu_pipeline_unknown_function(env, op);
     }
     if (rc != FEMU_SVC_OK) return rc;
-    if (absent && select) TRY(femu_pipeline_select_missing(map, item->key, env->arena));
-    else TRY(env->assign(map, item->key, absent && !group ? NULL : &v, env->arena));
+    uint32_t action = femu_group_assign(absent, select, group != NULL);
+    if (action == 1U) TRY(femu_pipeline_select_missing(map, item->key, env->arena));
+    else TRY(env->assign(map, item->key, action == 2U ? NULL : &v, env->arena));
   }
   return FEMU_SVC_OK;
 }
@@ -1869,15 +1857,15 @@ typedef struct {
 /* Chain row indices per group so first/last follow the input order. */
 static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t first,
                     const Json *acc, Value *result) {
-  const Json *fn = get(acc, "functionValue"), *args = get(fn, "args");
+  const Json *fn = femu_pipeline_get(acc, "functionValue"), *args = femu_pipeline_get(fn, "args");
   femu_slice_t name = str(fn, "name");
   bool count = is(name, "count"), average = is(name, "average"), sum = is(name, "sum");
   bool low = is(name, "minimum"), high = is(name, "maximum"), predicate = is(name, "count_if");
   bool unique = is(name, "count_distinct") || is(name, "array_agg_distinct");
   bool array = is(name, "array_agg") || is(name, "array_agg_distinct");
-  if (!unique && !array && !count && !average && !sum && !low && !high && !predicate && !is(name, "first") && !is(name, "last"))
-    return UNSUPPORTED;
-  if (length(args) != 1 && !(count && !length(args))) return INVALID;
+  bool supported = unique || array || count || average || sum || low || high || predicate || is(name, "first") || is(name, "last");
+  uint32_t arity = femu_group_arity(length(args), supported, count);
+  if (arity) return arity == 1U ? UNSUPPORTED : INVALID;
   size_t capacity = 0, used = 0;
   if (unique || array) for (size_t i = first; i != SIZE_MAX; i = next[i]) ++capacity;
   Value *items = capacity ? femu_arena_calloc(env->arena, capacity, sizeof(*items)) : NULL;
@@ -1886,8 +1874,8 @@ static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t 
   size_t *htab = NULL;
   femu_slice_t *keys = NULL;
   if (unique && capacity) {
-    hcap = 8;
-    while (hcap < capacity * 2U) hcap <<= 1U;
+    hcap = femu_bucket_capacity(capacity, SIZE_MAX / sizeof(*htab));
+    if (!hcap) return OOM;
     htab = femu_arena_alloc(env->arena, hcap * sizeof(*htab));
     keys = femu_arena_calloc(env->arena, capacity, sizeof(*keys));
     if (!htab || !keys) return OOM;
@@ -1900,9 +1888,9 @@ static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t 
     bool missing = false;
     if (length(args)) {
       if (sum && env->recorded_array_sum) {
-        const Json *inner = get(at(args, 0), "functionValue");
-        const Json *input = at(get(inner, "args"), 0);
-        if (input && is(str(inner, "name"), "sum") && get(input, "fieldReferenceValue")) {
+        const Json *inner = femu_pipeline_get(at(args, 0), "functionValue");
+        const Json *input = at(femu_pipeline_get(inner, "args"), 0);
+        if (input && is(str(inner, "name"), "sum") && femu_pipeline_get(input, "fieldReferenceValue")) {
           const Value *field = env->lookup(&rows[i].fields_map, str(input, "fieldReferenceValue"));
           if (field && field->kind == FEMU_VAL_INT64)
             return femu_pipeline_wrong_type(env, "array_sum", "Array", field->kind);
@@ -1918,10 +1906,11 @@ static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t 
       continue;
     }
     if (unique || array) {
-      if (!array && (missing || v.kind == FEMU_VAL_NULL)) continue;
+      uint32_t action = femu_group_unique(array, missing, v.kind == FEMU_VAL_NULL, used);
+      if (action == 1U) continue;
       if (unique) {
         femu_slice_t k = {0};
-        TRY(key(env, &v, &k));
+        TRY(femu_pipeline_value_key(env, &v, &k));
         uint64_t hash = UINT64_C(0xcbf29ce484222325);
         for (size_t b = 0; b < k.len; ++b) hash = (hash ^ k.ptr[b]) * UINT64_C(0x100000001b3);
         size_t mask = hcap - 1U;
@@ -1929,23 +1918,21 @@ static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t 
         bool dup = false;
         while (htab[slot] != SIZE_MAX) {
           if (femu_compare_order_keys(keys[htab[slot]], k) == 0) { dup = true; break; }
-          slot = (slot + 1U) & mask;
+          slot = femu_bucket_next(slot, hcap);
         }
         if (dup) continue;
-        if (array && used >= 4096) return UNSUPPORTED;
+        if (action == 2U) return UNSUPPORTED;
         keys[used] = k;
         htab[slot] = used;
         items[used++] = v;
         continue;
       }
-      if (array && used >= 4096) return UNSUPPORTED;
+      if (action == 2U) return UNSUPPORTED;
       items[used++] = v;
       continue;
     }
-    if (missing || v.kind == FEMU_VAL_NULL) continue;
-    if (predicate && (v.kind != FEMU_VAL_BOOL || !v.u.bool_val)) continue;
+    if (!femu_group_item(missing, v.kind == FEMU_VAL_NULL, predicate, v.kind == FEMU_VAL_BOOL && v.u.bool_val, sum || average, numeric(v))) continue;
     if (sum || average) {
-      if (!numeric(v)) continue;
       if (seen) TRY(arithmetic(femu_slice_from_cstr("add"), *result, v, result));
       else *result = v;
     } else if (low || high) {
@@ -1963,7 +1950,8 @@ static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t 
 }
 
 static Error group_rows(const Env *env, const Json *fields, const Json *acc, Row **rows, size_t *n) {
-  if (!fields || (!acc && !fields->u.object_val.count)) return INVALID;
+  uint32_t initial = femu_group_initial(fields != NULL, acc != NULL, fields ? fields->u.object_val.count : 0U, *n);
+  if (initial == 1U) return INVALID;
   size_t cap = *n ? *n : 1;
   Group *groups = femu_arena_calloc(env->arena, cap, sizeof(*groups));
   size_t *heads = femu_arena_calloc(env->arena, cap, sizeof(*heads));
@@ -1971,7 +1959,7 @@ static Error group_rows(const Env *env, const Json *fields, const Json *acc, Row
   Row *out = femu_arena_calloc(env->arena, cap, sizeof(*out));
   if (!groups || !heads || !next || !out) return OOM;
   size_t used = 0;
-  if (!*n && !fields->u.object_val.count) {
+  if (initial == 2U) {
     out[0].fields_map.kind = FEMU_VAL_MAP;
     groups[0].first = SIZE_MAX;
     used = 1;
@@ -1980,7 +1968,7 @@ static Error group_rows(const Env *env, const Json *fields, const Json *acc, Row
     Value map = {.kind = FEMU_VAL_MAP};
     TRY(project(env, &(*rows)[i], fields, acc ? "aggregate" : "distinct", false, &map));
     femu_slice_t k;
-    TRY(key(env, &map, &k));
+    TRY(femu_pipeline_value_key(env, &map, &k));
     size_t bucket = femu_crc32_ieee(k) % cap;
     size_t g = heads[bucket];
     while (g && !femu_slice_eq(groups[g - 1].key, k)) g = groups[g - 1].next;
@@ -2009,9 +1997,9 @@ static Error group_rows(const Env *env, const Json *fields, const Json *acc, Row
 
 static Error expand(const Env *env, const Json *args, const Json *options, Row **rows, size_t *n) {
   femu_slice_t alias = str(at(args, 1), "fieldReferenceValue");
-  femu_slice_t index = str(get(options, "index_field"), "fieldReferenceValue");
-  if (get(at(args, 1), "stringValue")) return unobserved(env, "unnest alias type is unobserved");
-  if (get(get(options, "index_field"), "stringValue")) return unobserved(env, "unnest index field type is unobserved");
+  femu_slice_t index = str(femu_pipeline_get(options, "index_field"), "fieldReferenceValue");
+  if (femu_pipeline_get(at(args, 1), "stringValue")) return unobserved(env, "unnest alias type is unobserved");
+  if (femu_pipeline_get(femu_pipeline_get(options, "index_field"), "stringValue")) return unobserved(env, "unnest index field type is unobserved");
   if (!alias.len || length(args) != 2) return INVALID;
   if (!*n) return FEMU_SVC_OK;
   Value *values = femu_arena_calloc(env->arena, *n, sizeof(*values));
@@ -2020,9 +2008,10 @@ static Error expand(const Env *env, const Json *args, const Json *options, Row *
   for (size_t i = 0; i < *n; ++i) {
     bool missing;
     TRY(eval(env, &(*rows)[i], at(args, 0), 0, &values[i], &missing));
-    if (values[i].kind != FEMU_VAL_ARRAY && index.len) return unobserved(env, "unnest: index for a non-array value is unobserved; this behavior is not observed locally");
-    if (missing) TRY(env->assign(&(*rows)[i].fields_map, alias, NULL, env->arena));
-    else if (values[i].kind != FEMU_VAL_ARRAY) TRY(env->assign(&(*rows)[i].fields_map, alias, values + i, env->arena));
+    uint32_t action = femu_group_expand(values[i].kind == FEMU_VAL_ARRAY, index.len != 0U, missing);
+    if (action == 1U) return unobserved(env, "unnest: index for a non-array value is unobserved; this behavior is not observed locally");
+    if (action == 2U) TRY(env->assign(&(*rows)[i].fields_map, alias, NULL, env->arena));
+    else if (action == 3U) TRY(env->assign(&(*rows)[i].fields_map, alias, values + i, env->arena));
     size_t width = values[i].kind == FEMU_VAL_ARRAY ? values[i].u.array_val.count : 1;
     if (!femu_pipeline_rows_fit(total, width, SIZE_MAX / sizeof(Row))) return OOM;
     total += width;
@@ -2054,8 +2043,9 @@ static Error literal(const Env *env, const Json *arg, Value *v) {
 static Error amount(const Env *env, const Json *arg, size_t *out) {
   Value v;
   TRY(literal(env, arg, &v));
-  if (v.kind != FEMU_VAL_INT64 || v.u.int64_val < 0) return INVALID;
-  *out = (uint64_t)v.u.int64_val > SIZE_MAX ? SIZE_MAX : (size_t)v.u.int64_val;
+  uint64_t count;
+  if (!femu_sample_count(v.kind == FEMU_VAL_INT64, v.kind == FEMU_VAL_INT64 ? v.u.int64_val : 0, SIZE_MAX, &count)) return INVALID;
+  *out = (size_t)count;
   return FEMU_SVC_OK;
 }
 
@@ -2069,33 +2059,36 @@ static Error sample_type_error(const Env *env, const Json *value, const char *ex
   };
   const char *actual = "VALUE_TYPE_NOT_SET";
   for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i)
-    if (get(value, kinds[i].key)) { actual = kinds[i].name; break; }
+    if (femu_pipeline_get(value, kinds[i].key)) { actual = kinds[i].name; break; }
+  _Static_assert(sizeof("Expected , but was .") == 21U && sizeof("Expected value to be numeric for size, but received  instead.") == 62U,
+                 "The sample error formats must agree with femu_sample_message.");
+  size_t size = femu_sample_message(expected != NULL, expected ? strlen(expected) : 0U, strlen(actual), 128U);
+  if (!size) return OOM;
   char *message = femu_arena_alloc(env->arena, 128);
   if (!message) return OOM;
-  if (expected) snprintf(message, 128, "Expected %s, but was %s.", expected, actual);
-  else snprintf(message, 128, "Expected value to be numeric for size, but received %s instead.", actual);
+  if (expected) snprintf(message, size, "Expected %s, but was %s.", expected, actual);
+  else snprintf(message, size, "Expected value to be numeric for size, but received %s instead.", actual);
   return invalid(env, message);
 }
 
 Error femu_pipeline_sample_args(const Env *env, const Json *args, Value *result) {
   if (length(args) != 2) return INVALID;
   const Json *arg = at(args, 0), *mode_arg = at(args, 1);
-  if (!get(mode_arg, "stringValue")) return sample_type_error(env, mode_arg, "SampleMode to be STRING_VALUE");
+  if (!femu_pipeline_get(mode_arg, "stringValue")) return sample_type_error(env, mode_arg, "SampleMode to be STRING_VALUE");
   femu_slice_t mode = str(mode_arg, "stringValue");
   bool documents = is(mode, "documents");
-  if (!documents && !is(mode, "percent")) return invalid_suffix(env, "Unsupported Sample Mode: ", mode);
-  if (!get(arg, "integerValue") && (documents || !get(arg, "doubleValue")))
-    return sample_type_error(env, arg, documents ? "size to be INTEGER_VALUE" : NULL);
+  uint32_t type = femu_sample_type(documents, is(mode, "percent"), femu_pipeline_get(arg, "integerValue") != NULL,
+                                   !documents && femu_pipeline_get(arg, "doubleValue"));
+  if (type == 1U) return invalid_suffix(env, "Unsupported Sample Mode: ", mode);
+  if (type == 2U) return sample_type_error(env, arg, documents ? "size to be INTEGER_VALUE" : NULL);
   Value size;
   TRY(literal(env, arg, &size));
-  if (documents) {
-    if (size.kind != FEMU_VAL_INT64) return INVALID;
-    if (size.u.int64_val < 0) return invalid(env, "The 'size' parameter must be non-negative.");
-  } else {
-    if (!numeric(size)) return INVALID;
-    if (!femu_pipeline_percent_valid(number(size)))
-      return invalid(env, "The 'size' parameter must be between 0.0 and 1.0.");
-  }
+  bool whole = size.kind == FEMU_VAL_INT64;
+  uint32_t fault = femu_sample_value(documents, whole, whole && size.u.int64_val < 0, numeric(size),
+                                     !documents && numeric(size) && femu_pipeline_percent_valid(number(size)));
+  if (fault == 1U) return INVALID;
+  if (fault == 2U) return invalid(env, "The 'size' parameter must be non-negative.");
+  if (fault == 3U) return invalid(env, "The 'size' parameter must be between 0.0 and 1.0.");
   *result = size;
   return FEMU_SVC_OK;
 }
@@ -2105,9 +2098,7 @@ static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size
   TRY(femu_pipeline_sample_args(env, args, &size));
   bool documents = is(str(at(args, 1), "stringValue"), "documents");
   if (!*started) {
-    uint64_t state = (env->daemon_seed ^ UINT64_C(0x53414d504c45)) +
-                     (*env->sample_requests)++ * UINT64_C(0x9e3779b97f4a7c15);
-    *seed = femu_fs_splitmix64(&state);
+    *seed = femu_sample_seed(env->daemon_seed, (*env->sample_requests)++, false);
     *started = true;
   }
   uint64_t rng = *seed ^ UINT64_C(0x53414d504c450000) ^ stage;
@@ -2118,7 +2109,7 @@ static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size
       rows[i - 1] = rows[j];
       rows[j] = tmp;
     }
-    if ((uint64_t)size.u.int64_val < *n) *n = (size_t)size.u.int64_val;
+    *n = (size_t)femu_pipeline_boundary(0, *n, (uint64_t)size.u.int64_val);
   } else if (number(size) < 1) {
     size_t kept = 0;
     double threshold = number(size) * 0x1p53;
@@ -2137,8 +2128,8 @@ typedef struct {
 
 static int rank_cmp(const void *a, const void *b) {
   const Ranked *x = a, *y = b;
-  if (x->rank != y->rank) return x->rank < y->rank ? -1 : 1;
-  return (x->ordinal > y->ordinal) - (x->ordinal < y->ordinal);
+  int32_t order = x->rank == y->rank ? 0 : x->rank < y->rank ? -1 : 1;
+  return femu_pipeline_stable_order(order, false, x->ordinal, y->ordinal);
 }
 
 static bool has_direction(const Value *vector) {
@@ -2153,15 +2144,15 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
   size_t limit;
   TRY(literal(env, at(args, 1), &query));
   if (query.kind != FEMU_VAL_VECTOR) return unobserved(env, "this nearest vector form is not observed locally");
-  if (!get(options, "limit")) return unobserved(env, "nearest without an observed limit is unsupported locally");
-  TRY(amount(env, get(options, "limit"), &limit));
-  if (!get(get(options, "distance_field"), "fieldReferenceValue"))
+  if (!femu_pipeline_get(options, "limit")) return unobserved(env, "nearest without an observed limit is unsupported locally");
+  TRY(amount(env, femu_pipeline_get(options, "limit"), &limit));
+  if (!femu_pipeline_get(femu_pipeline_get(options, "distance_field"), "fieldReferenceValue"))
     return unobserved(env, "nearest without an observed distance field is unsupported locally");
-  femu_slice_t alias = str(get(options, "distance_field"), "fieldReferenceValue");
+  femu_slice_t alias = str(femu_pipeline_get(options, "distance_field"), "fieldReferenceValue");
   femu_slice_t measure = str(at(args, 2), "stringValue");
   bool dot = is(measure, "dot_product"), cosine = is(measure, "cosine");
-  if (!dot && !cosine && !is(measure, "euclidean")) return UNSUPPORTED;
-  if (length(args) != 3 || !alias.len || query.kind != FEMU_VAL_VECTOR) return INVALID;
+  uint32_t fault = femu_sample_measure(dot, cosine, is(measure, "euclidean"), length(args), alias.len, query.kind == FEMU_VAL_VECTOR);
+  if (fault) return fault == 1U ? UNSUPPORTED : INVALID;
   if (!*n) return FEMU_SVC_OK;
   Ranked *ranked = femu_arena_calloc(env->arena, *n, sizeof(*ranked));
   if (!ranked) return OOM;
@@ -2170,11 +2161,10 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
     Value v;
     bool missing;
     TRY(eval(env, &rows[i], at(args, 0), 0, &v, &missing));
-    if (v.kind != FEMU_VAL_VECTOR) {
-      if (!env->strict) continue;
-      return unobserved(env, "find_nearest: non-vector field; this behavior is not observed locally");
-    }
-    if (v.u.vector_val.count != query.u.vector_val.count) continue;
+    bool vector = v.kind == FEMU_VAL_VECTOR;
+    uint32_t candidate = femu_sample_candidate(vector, env->strict, vector ? v.u.vector_val.count : 0U, query.u.vector_val.count);
+    if (candidate == 1U) return unobserved(env, "find_nearest: non-vector field; this behavior is not observed locally");
+    if (candidate == 2U) continue;
     const double *x = v.u.vector_val.dims, *y = query.u.vector_val.dims;
     double d;
     bool defined = has_direction(&v) && has_direction(&query) &&
@@ -2187,7 +2177,7 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
     ranked[used++] = (Ranked){rows[i], dot ? -d : d, i};
   }
   qsort(ranked, used, sizeof(*ranked), rank_cmp);
-  *n = used < limit ? used : limit;
+  *n = (size_t)femu_pipeline_boundary(0, used, limit);
   for (size_t i = 0; i < *n; ++i) {
     rows[i] = ranked[i].row;
     Value distance = real(dot ? -ranked[i].rank : ranked[i].rank);
@@ -2202,28 +2192,28 @@ static bool index_scope(const Env *env, femu_slice_t name) {
                                 femu_slice_from_cstr("indexes")};
   for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
     size_t n = parts[i].len;
-    if (name.len <= n || name.ptr[n] != '/' || memcmp(name.ptr, parts[i].ptr, n)) return false;
+    if (name.len <= n || name.ptr[n] != '/' || !femu_svc_prefix(name.ptr, name.len, parts[i].ptr, n)) return false;
     name.ptr += n + 1;
     name.len -= n + 1;
   }
-  return name.len && !memchr(name.ptr, '/', name.len);
+  return name.len && femu_svc_find(name.ptr, 0U, name.len, '/') == name.len;
 }
 
 static const Json *search_fields(const Env *env) {
   if (!env->collection.len) return NULL; /* a source of no single collection */
   for (size_t i = 0; i < length(env->indexes); ++i) {
-    const Json *entry = at(env->indexes, i), *index = get(entry, "index");
+    const Json *entry = at(env->indexes, i), *index = femu_pipeline_get(entry, "index");
     if (!index) index = entry;
-    const Json *local = get(entry, "xFirebaseTestd");
+    const Json *local = femu_pipeline_get(entry, "xFirebaseTestd");
     femu_slice_t state = str(local, "state");
     if (!state.len) state = str(index, "state");
-    if (!state.len && is(str(local, "buildPolicy"), "manual")) continue;
+    bool manual = !state.len && is(str(local, "buildPolicy"), "manual");
     femu_slice_t query_scope = str(index, "queryScope");
-    if ((state.len && !is(state, "READY")) || !index_scope(env, str(index, "name")) ||
-        (query_scope.len && !is(query_scope, "COLLECTION"))) continue;
-    const Json *fields = get(index, "fields");
+    if (!femu_query_index(state.len != 0, is(state, "READY"), manual, query_scope.len != 0, is(query_scope, "COLLECTION")) ||
+        !index_scope(env, str(index, "name"))) continue;
+    const Json *fields = femu_pipeline_get(index, "fields");
     for (size_t j = 0; j < length(fields); ++j)
-      if (get(get(at(fields, j), "searchConfig"), "textSpec")) return fields;
+      if (femu_pipeline_get(femu_pipeline_get(at(fields, j), "searchConfig"), "textSpec")) return fields;
   }
   return NULL;
 }
@@ -2265,17 +2255,11 @@ static Error tokenize(const Env *env, femu_slice_t input, bool query, Tokens *to
     if (i == t.n || fu_break(&state, t, i)) {
       /* Split ideographs only after selecting a word, retaining any marks
        * following the ideograph as a separate token. */
-      if (word) {
-        for (size_t j = start; j < i; ++j) {
-          uint32_t c = t.s[j];
-          if ((c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
-              (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x323af)) {
-            if (start < j) tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(t.s + start), (j - start) * sizeof(*t.s));
-            tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(t.s + j), sizeof(*t.s));
-            start = j + 1;
-          }
-        }
-        if (start < i) tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(t.s + start), (i - start) * sizeof(*t.s));
+      while (word && start < i) {
+        size_t j = femu_lexical_ideograph(t.s, start, i);
+        if (start < j) tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(t.s + start), (j - start) * sizeof(*t.s));
+        if (j < i) tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(t.s + j), sizeof(*t.s));
+        start = j < i ? j + 1 : i;
       }
       word = false;
       start = i;
@@ -2286,9 +2270,8 @@ static Error tokenize(const Env *env, femu_slice_t input, bool query, Tokens *to
 }
 
 static bool score_call(const Json *value) {
-  const Json *fn = get(value, "functionValue"), *opts = get(fn, "options");
-  return is(str(fn, "name"), "score") && !length(get(fn, "args")) &&
-         (!opts || (opts->kind == FEMU_JSON_OBJECT && !opts->u.object_val.count));
+  const Json *fn = femu_pipeline_get(value, "functionValue");
+  return femu_query_score(is(str(fn, "name"), "score"), length(femu_pipeline_get(fn, "args")), !has_options(fn));
 }
 
 int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b) {
@@ -2296,21 +2279,22 @@ int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b) {
 }
 
 Error femu_pipeline_sort_value(const Env *env, const Row *row, const Json *expr, Value *out) {
-  bool missing;
+  bool missing = false;
   Env sort = *env;
   sort.sorting = true;
   Error err = eval(&sort, row, expr, 0, out, &missing);
-  if (err == INVALID && env->strict)
+  uint32_t action = femu_query_sort(err == INVALID, env->strict, err == FEMU_SVC_OK, missing);
+  if (action == 1U)
     return unobserved(env, "sort: a refusal inside this stage's expression; this behavior is not observed locally");
-  if (err == FEMU_SVC_OK && missing) *out = (Value){.kind = FEMU_VAL_NULL};
+  if (action == 2U) *out = (Value){.kind = FEMU_VAL_NULL};
   return err;
 }
 
 static int newest_first(const void *a, const void *b) {
   const Row *x = a, *y = b;
-  if (x->create_time.seconds != y->create_time.seconds) return x->create_time.seconds > y->create_time.seconds ? -1 : 1;
-  if (x->create_time.nanos != y->create_time.nanos) return x->create_time.nanos > y->create_time.nanos ? -1 : 1;
-  return femu_pipeline_name_cmp(x->name, y->name);
+  int tie = x->create_time.seconds == y->create_time.seconds && x->create_time.nanos == y->create_time.nanos
+                ? femu_pipeline_name_cmp(x->name, y->name) : 0;
+  return femu_query_newest(x->create_time.seconds, y->create_time.seconds, x->create_time.nanos, y->create_time.nanos, tie);
 }
 
 static int recent_cmp(const void *a, const void *b) {
@@ -2344,7 +2328,7 @@ static Error parse_search(const Env *env, femu_slice_t text, Query *query) {
   *query = (Query){.plain = true};
   size_t next, pos = 0;
   while (pos < text.len && space_at(text, pos, &next)) pos = next;
-  if (pos < text.len && text.ptr[pos] == '"' && !memchr(text.ptr + pos + 1, '"', text.len - pos - 1)) {
+  if (pos < text.len && text.ptr[pos] == '"' && femu_svc_find(text.ptr, pos + 1, text.len, '"') == text.len) {
     ++pos;
     query->plain = false;
   }
@@ -2365,32 +2349,31 @@ static Error parse_search(const Env *env, femu_slice_t text, Query *query) {
     if (quoted) {
       if (pos != start) return invalid(env, "FS_TEXT_QUERY: InvalidQuery(\"unexpected quote\")");
       start = ++pos;
-      while (pos < text.len && text.ptr[pos] != '"') ++pos;
+      pos = femu_svc_find(text.ptr, pos, text.len, '"');
       if (pos == text.len) return invalid(env, "FS_TEXT_QUERY: InvalidQuery(\"unterminated phrase\")");
       end = pos++;
       if (pos < text.len && !space_at(text, pos, &next))
         return invalid(env, "FS_TEXT_QUERY: InvalidQuery(\"missing clause separator\")");
     }
     femu_slice_t raw = femu_slice_from_bytes(text.ptr + start, end - start);
-    if (!raw.len || (!quoted && (is(raw, "AND") || is(raw, "NOT")))) return invalid(env, syntax);
-    for (size_t i = 0; i < raw.len; ++i)
-      if (raw.ptr[i] && strchr("()|*\\:", raw.ptr[i])) return invalid(env, syntax);
-    clause->connector = !quoted && raw.len == 2 && (raw.ptr[0] | 32) == 'o' && (raw.ptr[1] | 32) == 'r';
-    if (clause->connector && clause->excluded) return invalid(env, bad_or);
+    uint32_t word = femu_query_word(raw.ptr, raw.len, quoted);
+    if (word == 1U) return invalid(env, syntax);
+    clause->connector = word == 2U;
+    uint32_t empty = femu_query_clause(quoted, clause->excluded, clause->connector, 0U);
+    if (empty == 1U) return invalid(env, bad_or);
     if (quoted || clause->excluded || clause->connector) query->plain = false;
     TRY(tokenize(env, raw, true, &clause->tokens));
-    if (!clause->tokens.count && (quoted || clause->excluded))
+    if (!clause->tokens.count && empty == 2U)
       return invalid(env, "FS_TEXT_QUERY: InvalidQuery(\"clause contains no searchable tokens\")");
   }
   for (size_t i = 0; i < query->count; ++i) {
     Clause *clause = &query->clauses[i];
-    if (clause->connector && query->count > 1) {
-      if (!i || i + 1 == query->count) return invalid(env, bad_or);
-      Clause *left = clause - 1, *right = clause + 1;
-      if (left->connector || left->excluded || !left->tokens.count || right->connector || right->excluded || !right->tokens.count)
-        return invalid(env, bad_or);
-      clause->tokens.count = 0;
-    }
+    const Clause *left = i ? clause - 1 : NULL, *right = i + 1 < query->count ? clause + 1 : NULL;
+    uint32_t context = femu_query_context(clause->connector, query->count, i,
+                                          left && !left->connector && !left->excluded && left->tokens.count,
+                                          right && !right->connector && !right->excluded && right->tokens.count);
+    if (context == 1U) return invalid(env, bad_or);
+    if (context == 2U) clause->tokens.count = 0;
     query->terms += clause->tokens.count;
     if (clause->tokens.count && !clause->excluded) query->positive = true;
   }
@@ -2404,23 +2387,28 @@ typedef struct {
 } SearchOptions;
 
 static Error search_count(const Env *env, const Json *options, const char *key, size_t *out) {
-  const Json *value = get(options, key);
+  const Json *value = femu_pipeline_get(options, key);
   Error rc = value ? amount(env, value, out) : FEMU_SVC_OK;
   return rc == INVALID ? invalid(env, "FS_TEXT_QUERY: offset, limit and retrieval_depth must be nonnegative integers") : rc;
 }
 
 static Error search_order(const Env *env, const Json *value) {
   static const char unsupported[] = "FS_TEXT_UNSUPPORTED: only score().descending() is supported";
-  if (!get(value, "arrayValue")) return invalid(env, "FS_TEXT_QUERY: sort must be an ordering array");
-  const Json *order = get(get(value, "arrayValue"), "values");
-  if (length(order) != 1) return unobserved(env, "FS_TEXT_UNSUPPORTED: only one descending score ordering is supported");
-  const Json *entry = aliases(at(order, 0));
-  if (!entry) return invalid(env, "FS_TEXT_QUERY: sort entry must be an ordering map");
-  if (entry->u.object_val.count != 2 || !score_call(get(entry, "expression"))) return unobserved(env, unsupported);
-  femu_slice_t direction = str(get(entry, "direction"), "stringValue");
-  if (is(direction, "ascending") || is(direction, "ASCENDING"))
-    return invalid(env, "search(...) with a document_matches query only supports sorting by score() in descending order.");
-  return is(direction, "descending") || is(direction, "DESCENDING") ? FEMU_SVC_OK : unobserved(env, unsupported);
+  const Json *array = femu_pipeline_get(value, "arrayValue");
+  const Json *order = femu_pipeline_get(array, "values");
+  size_t count = length(order);
+  const Json *entry = count == 1 ? aliases(at(order, 0)) : NULL;
+  size_t fields = entry ? entry->u.object_val.count : 0;
+  bool score = fields == 2 && score_call(femu_pipeline_get(entry, "expression"));
+  femu_slice_t direction = score ? str(femu_pipeline_get(entry, "direction"), "stringValue") : (femu_slice_t){0};
+  uint32_t fault = femu_query_order(array != NULL, count, entry != NULL, fields, score,
+                                    is(direction, "ascending") || is(direction, "ASCENDING"),
+                                    is(direction, "descending") || is(direction, "DESCENDING"));
+  if (fault == 1U) return invalid(env, "FS_TEXT_QUERY: sort must be an ordering array");
+  if (fault == 2U) return unobserved(env, "FS_TEXT_UNSUPPORTED: only one descending score ordering is supported");
+  if (fault == 3U) return invalid(env, "FS_TEXT_QUERY: sort entry must be an ordering map");
+  if (fault == 5U) return invalid(env, "search(...) with a document_matches query only supports sorting by score() in descending order.");
+  return fault ? unobserved(env, unsupported) : FEMU_SVC_OK;
 }
 
 static Error search_scores(const Env *env, const Json *value, const Json **out) {
@@ -2429,8 +2417,9 @@ static Error search_scores(const Env *env, const Json *value, const Json **out) 
   if (!scores->u.object_val.count) return invalid(env, "FS_TEXT_QUERY: add_fields must not be empty");
   for (size_t i = 0; i < scores->u.object_val.count; ++i) {
     const femu_json_member_t *m = &scores->u.object_val.members[i];
-    if (!m->key.len) return invalid(env, "FS_TEXT_QUERY: invalid score alias");
-    if (memchr(m->key.ptr, '.', m->key.len) || (m->key.len >= 2 && !memcmp(m->key.ptr, "__", 2)))
+    uint32_t alias = femu_query_alias(m->key.ptr, m->key.len);
+    if (alias == 1U) return invalid(env, "FS_TEXT_QUERY: invalid score alias");
+    if (alias == 2U)
       return unobserved(env, "FS_TEXT_UNSUPPORTED: score aliases must be simple nonreserved top-level fields");
     if (!score_call(m->value)) return unobserved(env, "FS_TEXT_UNSUPPORTED: add_fields supports only score()");
   }
@@ -2445,13 +2434,13 @@ static Error search_options(const Env *env, const Json *options, SearchOptions *
   TRY(search_count(env, options, "limit", &out->limit));
   TRY(search_count(env, options, "retrieval_depth", &out->depth));
   if (!out->depth) return invalid(env, "search(...): 'retrievalDepth' must be at least 1.");
-  const Json *order = get(options, "sort"), *scores = get(options, "add_fields");
-  const Json *language = get(options, "language_code"), *enhancement = get(options, "query_enhancement");
+  const Json *order = femu_pipeline_get(options, "sort"), *scores = femu_pipeline_get(options, "add_fields");
+  const Json *language = femu_pipeline_get(options, "language_code"), *enhancement = femu_pipeline_get(options, "query_enhancement");
   if (order) TRY(search_order(env, order));
   out->sort = order != NULL;
   if (scores) TRY(search_scores(env, scores, &out->scores));
   if (language) {
-    if (!get(language, "stringValue")) return invalid(env, "FS_TEXT_QUERY: language_code must be a language tag");
+    if (!femu_pipeline_get(language, "stringValue")) return invalid(env, "FS_TEXT_QUERY: language_code must be a language tag");
     femu_slice_t tag = str(language, "stringValue");
     if (!femu_fs_language_tag_ok(tag.ptr, tag.len)) return invalid_suffix(env, "Unsupported language_code: ", tag);
   }
@@ -2465,8 +2454,9 @@ static Error search_option_names(const Env *env, const Json *options) {
   for (size_t i = 0; options && i < options->u.object_val.count; ++i) {
     size_t j = 0;
     while (j < sizeof(known) / sizeof(*known) && !is(options->u.object_val.members[i].key, known[j])) ++j;
-    if (j == sizeof(known) / sizeof(*known))
-      return is(options->u.object_val.members[i].key, "select") ? unobserved(env, "FS_TEXT_UNSUPPORTED: search option \"select\"") : UNSUPPORTED;
+    uint32_t option = femu_query_option(j < sizeof(known) / sizeof(*known), is(options->u.object_val.members[i].key, "select"));
+    if (option)
+      return option == 1U ? unobserved(env, "FS_TEXT_UNSUPPORTED: search option \"select\"") : UNSUPPORTED;
   }
   return FEMU_SVC_OK;
 }
@@ -2476,37 +2466,26 @@ enum { SEARCH_TEXT_MAX = 8192, SEARCH_STRING_MAX = 4096, SEARCH_NAME_MAX = 64, S
 typedef struct {
   char *text;
   size_t len;
-  unsigned nodes;
+  uint32_t nodes;
 } SearchText;
 
-static bool search_text_put(SearchText *out, const void *bytes, size_t len) {
-  if (len > SEARCH_TEXT_MAX - out->len) return false;
-  if (len) memcpy(out->text + out->len, bytes, len);
-  out->len += len;
-  out->text[out->len] = 0;
-  return true;
-}
+_Static_assert(SEARCH_NAME_MAX == 64, "The rendering contract uses a 64-byte name limit.");
 
 static bool search_text_value(const Env *env, const Json *value, unsigned depth, SearchText *out) {
-  if (!depth || !out->nodes) return false;
-  --out->nodes;
-  const Json *call = get(value, "functionValue");
+  if (!femu_render_node(depth, &out->nodes)) return false;
+  const Json *call = femu_pipeline_get(value, "functionValue");
   if (!call) {
     femu_slice_t text = str(value, "stringValue"), quoted;
-    return get(value, "stringValue") && text.len <= SEARCH_STRING_MAX &&
-           femu_json_write_string(text, env->arena, &quoted) == FEMU_JSON_OK && search_text_put(out, quoted.ptr, quoted.len);
+    return femu_pipeline_get(value, "stringValue") && text.len <= SEARCH_STRING_MAX &&
+           femu_json_write_string(text, env->arena, &quoted) == FEMU_JSON_OK && search_text_put((uint8_t *)out->text, SEARCH_TEXT_MAX, &out->len, quoted.ptr, quoted.len);
   }
   femu_slice_t name = str(call, "name");
-  if (has_options(call) || name.len > SEARCH_NAME_MAX) return false;
-  for (size_t i = 0; i < name.len; ++i) {
-    uint8_t c = name.ptr[i];
-    if (c != '_' && (c < '0' || c > '9') && ((c | 32) < 'a' || (c | 32) > 'z')) return false;
-  }
-  if (!search_text_put(out, name.ptr, name.len) || !search_text_put(out, "(", 1)) return false;
-  const Json *args = get(call, "args");
+  if (has_options(call) || !femu_render_name(name.ptr, name.len)) return false;
+  if (!search_text_put((uint8_t *)out->text, SEARCH_TEXT_MAX, &out->len, name.ptr, name.len) || !search_text_put((uint8_t *)out->text, SEARCH_TEXT_MAX, &out->len, (const uint8_t *)"(", 1)) return false;
+  const Json *args = femu_pipeline_get(call, "args");
   for (size_t i = 0; i < length(args); ++i)
-    if ((i && !search_text_put(out, ", ", 2)) || !search_text_value(env, at(args, i), depth - 1, out)) return false;
-  return search_text_put(out, ")", 1);
+    if ((i && !search_text_put((uint8_t *)out->text, SEARCH_TEXT_MAX, &out->len, (const uint8_t *)", ", 2)) || !search_text_value(env, at(args, i), depth - 1, out)) return false;
+  return search_text_put((uint8_t *)out->text, SEARCH_TEXT_MAX, &out->len, (const uint8_t *)")", 1);
 }
 
 static Error search_either(const Env *env, const Json *query) {
@@ -2528,13 +2507,14 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
   size_t offset = wanted.offset, limit = wanted.limit, depth = wanted.depth;
   const Json *scores = wanted.scores;
   bool sort = wanted.sort;
-  if (env->production_exact) {
+  const Json *fields = env->production_exact ? NULL : search_fields(env);
+  uint32_t ready = femu_match_ready(env->production_exact, fields != NULL, query.positive, *n);
+  if (ready == 1U) {
     *env->detail = "FS_TEXT_UNOBSERVED: lexical search and ranking have no recorded production equivalence; productionExact refuses execution";
     return UNSUPPORTED;
   }
-  const Json *fields = search_fields(env);
-  if (!fields) return FEMU_SVC_ERR_FAILED_PRECONDITION;
-  if (!query.positive || !*n) { *n = 0; return FEMU_SVC_OK; }
+  if (ready == 2U) return FEMU_SVC_ERR_FAILED_PRECONDITION;
+  if (ready == 3U) { *n = 0; return FEMU_SVC_OK; }
   size_t bytes = 0;
   for (size_t i = 0; i < query.count; ++i) {
     Clause *c = &query.clauses[i];
@@ -2543,7 +2523,10 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
       while (j < length(fields) && !femu_slice_eq(str(at(fields, j), "fieldPath"), c->field)) ++j;
       if (j == length(fields)) return FEMU_SVC_ERR_FAILED_PRECONDITION;
     }
-    for (size_t j = 0; j < c->tokens.count; ++j) bytes += c->tokens.words[j].len;
+    for (size_t j = 0; j < c->tokens.count; ++j) {
+      if (!femu_pipeline_rows_fit(bytes, c->tokens.words[j].len, SIZE_MAX)) return OOM;
+      bytes += c->tokens.words[j].len;
+    }
   }
   uint8_t *joined = femu_arena_alloc(env->arena, bytes);
   Ranked *ranked = femu_arena_calloc(env->arena, *n, sizeof(*ranked));
@@ -2567,7 +2550,7 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
     bool combined = false;
     for (size_t j = 0; j < length(fields); ++j) {
       const Json *field = at(fields, j);
-      if (!get(get(field, "searchConfig"), "textSpec")) continue;
+      if (!femu_pipeline_get(femu_pipeline_get(field, "searchConfig"), "textSpec")) continue;
       femu_slice_t path = str(field, "fieldPath");
       const Value *v = env->lookup(&r->fields_map, path);
       if (!v || v->kind != FEMU_VAL_STRING || !v->u.slice_val.len) continue;
@@ -2592,13 +2575,14 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
             t += terms.count;
             continue;
           }
-          bool phrase = terms.count <= doc.count - k;
+          bool phrase = femu_match_span(k, doc.count, terms.count);
           for (size_t u = 0; u < terms.count; ++u, ++t) {
             if (phrase && !femu_slice_eq(doc.words[k+u], terms.words[u])) phrase = false;
-            if (!clause->excluded && femu_slice_eq(doc.words[k], terms.words[u])) {
-              ++freq[t];
-              if (previous.len && k && femu_slice_eq(doc.words[k-1], previous)) ++pairs[t];
-            }
+            bool same = !clause->excluded && femu_slice_eq(doc.words[k], terms.words[u]);
+            bool adjacent = same && previous.len && k && femu_slice_eq(doc.words[k-1], previous);
+            uint32_t record = femu_match_record(clause->excluded, same, previous.len, k, adjacent);
+            if (record) ++freq[t];
+            if (record == 2U) ++pairs[t];
             previous = clause->excluded ? (femu_slice_t){0} : terms.words[u];
           }
           clause->matched |= phrase;
@@ -2610,10 +2594,10 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
     double score = 0;
     if (!query.plain) for (size_t c = 0; c < query.count; ++c) {
       Clause *clause = &query.clauses[c];
-      if (clause->tokens.count && clause->matched == clause->excluded) all = false;
+      if (femu_match_fail(false, clause->tokens.count, clause->matched, clause->excluded)) all = false;
     }
     for (size_t t = 0; t < query.terms; ++t) {
-      if (query.plain && !freq[t]) all = false;
+      if (query.plain && femu_match_fail(true, freq[t], false, false)) all = false;
       score += 0.6 * femu_cube_root((uint32_t)freq[t]);
       score += 0.3 * femu_three_quarter_power((uint32_t)pairs[t]);
     }
@@ -2645,25 +2629,29 @@ static Error append_branch(const Env *env, const Json *stages, Row **rows, size_
   size_t count = 0;
   TRY(env->scan(env->source, at(stages, 0), &other, &count));
   TRY(transform(env, stages, &other, &count, depth + 1));
-  if (!count) return FEMU_SVC_OK;
-  if (!*n) {
+  size_t total;
+  uint32_t action = femu_transform_append(*n, count, SIZE_MAX / sizeof(Row), &total);
+  if (!action) return FEMU_SVC_OK;
+  if (action == 1U) {
     *rows = other;
-    *n = count;
+    *n = total;
     return FEMU_SVC_OK;
   }
-  if (!femu_pipeline_rows_fit(*n, count, SIZE_MAX / sizeof(Row))) return OOM;
-  Row *both = femu_arena_calloc(env->arena, *n + count, sizeof(*both));
+  if (action == 3U) return OOM;
+  Row *both = femu_arena_calloc(env->arena, total, sizeof(*both));
   if (!both) return OOM;
   memcpy(both, *rows, *n * sizeof(*both));
   memcpy(both + *n, other, count * sizeof(*both));
-  *n += count;
+  *n = total;
   *rows = both;
   return FEMU_SVC_OK;
 }
 
 static bool has_key(const Value *map, femu_slice_t key_name) {
-  for (size_t i = 0; i < map->u.map_val.count; ++i)
-    if (femu_slice_eq(map->u.map_val.entries[i].key, key_name)) return true;
+  for (size_t i = 0; i < map->u.map_val.count; ++i) {
+    femu_slice_t key = map->u.map_val.entries[i].key;
+    if (femu_svc_same(key.ptr, key.len, key_name.ptr, key_name.len)) return true;
+  }
   return false;
 }
 
@@ -2672,18 +2660,21 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
   bool started = false;
   size_t prefix = 1;
   for (size_t s = 1; s < length(stages); ++s) {
-    const Json *step = at(stages, s), *args = get(step, "args"), *options = get(step, "options");
+    const Json *step = at(stages, s), *args = femu_pipeline_get(step, "args"), *options = femu_pipeline_get(step, "options");
     femu_slice_t op = str(step, "name");
     const Json *arg = at(args, 0);
-    if (options && options->kind == FEMU_JSON_OBJECT && options->u.object_val.count &&
-        !is(op, "search") && !is(op, "find_nearest") && !is(op, "unnest")) return UNSUPPORTED;
+    size_t option_count = options && options->kind == FEMU_JSON_OBJECT ? options->u.object_val.count : 0;
+    bool lexical = is(op, "search"), vector = is(op, "find_nearest"), unnest = is(op, "unnest");
+    uint32_t start = femu_transform_start(option_count, unnest, vector, lexical, s, depth, length(args));
+    if (start == 1U) return UNSUPPORTED;
+    if (start == 2U) return invalid(env, "FS_TEXT_QUERY: search has no positional arguments");
     if (is(op, "limit") || is(op, "offset")) {
       size_t v;
       if (length(args) != 1) return INVALID;
       TRY(amount(env, arg, &v));
       size_t cut = (size_t)femu_pipeline_boundary(0, *n, v);
-      if (is(op, "limit")) *n = cut;
-      else if (cut) { *rows += cut; *n -= cut; }
+      size_t skip = femu_transform_window(*n, cut, is(op, "limit"), n);
+      if (skip) *rows += skip;
     } else if (is(op, "sort")) {
       TRY(env->sort(env, *rows, *n, args));
     } else if (is(op, "aggregate") || is(op, "distinct")) {
@@ -2692,30 +2683,30 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       TRY(group_rows(env, aliases(at(args, aggregate ? 1 : 0)), aggregate ? aliases(arg) : NULL, rows, n));
     } else if (is(op, "union")) {
       if (length(args) != 1) return INVALID;
-      TRY(append_branch(env, get(get(arg, "pipelineValue"), "stages"), rows, n, depth));
+      TRY(append_branch(env, femu_pipeline_get(femu_pipeline_get(arg, "pipelineValue"), "stages"), rows, n, depth));
     } else if (is(op, "sample")) {
       TRY(sample(env, args, *rows, n, s - prefix, &seed, &started));
-    } else if (is(op, "find_nearest")) {
+    } else if (vector) {
       TRY(nearest(env, args, options, *rows, n));
-    } else if (is(op, "search")) {
-      const Json *fn = get(get(options, "query"), "functionValue");
-      if (s != 1 || depth) return UNSUPPORTED;
-      if (length(args)) return invalid(env, "FS_TEXT_QUERY: search has no positional arguments");
+    } else if (lexical) {
       TRY(search_option_names(env, options));
-      if (!get(options, "query")) return invalid(env, "FS_TEXT_QUERY: search requires query");
-      if (!fn) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string)");
-      if (is(str(fn, "name"), "or")) return search_either(env, get(options, "query"));
-      if (!is(str(fn, "name"), "document_matches") || has_options(fn) ||
-          length(get(fn, "args")) != 1)
-        return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");
-      if (!get(at(get(fn, "args"), 0), "stringValue")) return invalid(env, "FS_TEXT_QUERY: document_matches requires a string");
+      const Json *query = femu_pipeline_get(options, "query"), *fn = femu_pipeline_get(query, "functionValue");
+      const Json *operands = femu_pipeline_get(fn, "args"), *operand = at(operands, 0);
+      femu_slice_t name = str(fn, "name");
+      uint32_t fault = femu_transform_query(query != NULL, fn != NULL, is(name, "or"), is(name, "document_matches"),
+                                            has_options(fn), length(operands), femu_pipeline_get(operand, "stringValue") != NULL);
+      if (fault == 1U) return invalid(env, "FS_TEXT_QUERY: search requires query");
+      if (fault == 2U) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string)");
+      if (fault == 3U) return search_either(env, query);
+      if (fault == 4U) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");
+      if (fault == 5U) return invalid(env, "FS_TEXT_QUERY: document_matches requires a string");
       ++prefix;
-      TRY(search(env, options, str(at(get(fn, "args"), 0), "stringValue"), rows, n));
+      TRY(search(env, options, str(operand, "stringValue"), rows, n));
       if (env->lexical_note_pending && *env->lexical_note_pending) {
         *env->lexical_note_pending = false;
         fputs("[firestore] text search uses fireemu-lexical-v1: approximate BM25, language-neutral tokenization; no stemming, synonyms, typo correction or language autodetection\n", stderr);
       }
-    } else if (is(op, "unnest")) {
+    } else if (unnest) {
       TRY(expand(env, args, options, rows, n));
     } else if (is(op, "remove_fields")) {
       if (!length(args)) return INVALID;
@@ -2728,7 +2719,8 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
     } else if (is(op, "select") || is(op, "add_fields")) {
       bool select = is(op, "select");
       const Json *fields = aliases(arg);
-      if (length(args) != 1 || !fields || !fields->u.object_val.count || fields->u.object_val.count > 64) return INVALID;
+      size_t width = fields ? fields->u.object_val.count : 0;
+      if (length(args) != 1 || !width || !femu_group_projection(fields != NULL, width)) return INVALID;
       for (size_t i = 0; i < *n; ++i) {
         Row *r = &(*rows)[i];
         Value map = select ? (Value){.kind = FEMU_VAL_MAP} : r->fields_map;
@@ -2747,45 +2739,40 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       for (size_t i = 0; i < *n; ++i) {
         Value v;
         bool missing;
-        const Signature *condition = signature(str(get(arg, "functionValue"), "name"));
+        const Signature *condition = signature(str(femu_pipeline_get(arg, "functionValue"), "name"));
         if (env->strict && condition && condition->policy == STRING_TEST)
           return refusal(env, condition->name, "a whole `where` condition");
         Error rc = eval(env, &(*rows)[i], arg, 0, &v, &missing);
-        if (rc == INVALID && env->strict && env->wrong_type) {
-          femu_slice_t name = *env->wrong_type;
-          if (!is(name, "and") && !is(name, "or") && !is(name, "not") && !is(name, "sqrt"))
-            return refusal(env, "where", "a refusal inside a where condition");
-        }
+        const femu_slice_t *wrong = rc == INVALID && env->strict ? env->wrong_type : NULL;
+        if (femu_transform_where(rc == INVALID, env->strict, wrong != NULL, wrong && is(*wrong, "and"), wrong && is(*wrong, "or"),
+                                 wrong && is(*wrong, "not"), wrong && is(*wrong, "sqrt")))
+          return refusal(env, "where", "a refusal inside a where condition");
         if (rc != FEMU_SVC_OK) return rc;
-        if (v.kind == FEMU_VAL_BOOL && v.u.bool_val) (*rows)[kept++] = (*rows)[i];
+        bool boolean_value = v.kind == FEMU_VAL_BOOL;
+        if (femu_transform_keep(i, *n, &kept, boolean_value, boolean_value && v.u.bool_val)) (*rows)[kept - 1U] = (*rows)[i];
       }
       *n = kept;
     } else if (is(op, "replace_with")) {
       femu_slice_t mode = str(at(args, 1), "stringValue");
-      bool full = length(args) == 1 || is(mode, "full_replace");
-      bool keep = is(mode, "merge_keep_existing");
-      if (length(args) > 2 || (!full && !keep && !is(mode, "merge_overwrite_existing"))) return UNSUPPORTED;
+      uint32_t replacement = femu_transform_replace(length(args), is(mode, "full_replace"), is(mode, "merge_keep_existing"),
+                                                     is(mode, "merge_overwrite_existing"));
+      if (!replacement) return UNSUPPORTED;
       for (size_t i = 0; i < *n; ++i) {
         Row *row = &(*rows)[i];
         Value map;
         bool missing;
         TRY(eval(env, row, arg, 0, &map, &missing));
         if (map.kind != FEMU_VAL_MAP) return unobserved(env, "replace_with: non-map replacement; this behavior is not observed locally");
-        if (full) *row = (Row){.fields_map = map};
+        if (replacement == 1U) *row = (Row){.fields_map = map};
         else for (size_t j = 0; j < map.u.map_val.count; ++j) {
           const femu_map_entry_t *entry = &map.u.map_val.entries[j];
-          if (keep && has_key(&row->fields_map, entry->key)) continue;
+          if (replacement == 2U && has_key(&row->fields_map, entry->key)) continue;
           if (!femu_pipeline_set_key(&row->fields_map, entry->key, entry->value, env->arena)) return OOM;
         }
       }
     } else return UNSUPPORTED;
   }
   return FEMU_SVC_OK;
-}
-
-uint64_t femu_pipeline_expression_seed(uint64_t seed, uint64_t request) {
-  uint64_t state = (seed ^ UINT64_C(0x0045585052524e47)) + request * UINT64_C(0x9e3779b97f4a7c15);
-  return femu_fs_splitmix64(&state);
 }
 
 Error femu_pipeline_transform(const Env *env, const Json *stages, Row **rows, size_t *count) {

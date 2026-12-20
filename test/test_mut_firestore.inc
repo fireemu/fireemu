@@ -2,6 +2,12 @@
    test/test_main.c includes this file; each suite here is listed in FEMU_TEST_SUITES_MUT_FIRESTORE and in
    test/suites/43-mut-firestore.suite, so the main table and the shared files need no edit to add one. */
 
+#include "femu_svc_wire.h"
+#include "femu_svc_pb.h"
+#include "femu_svc_write.h"
+#include "femu_svc_rules.h"
+#include "femu_svc_stage.h"
+
 #define FEMU_TEST_SUITES_MUT_FIRESTORE(X)        \
   X(test_mut_firestore_boundaries)               \
   X(test_mut_firestore_transcoder)               \
@@ -227,6 +233,225 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_transcoder(void) {
   mf_env_t e;
   mf_env_init(&e);
 
+  /* Exercise wire normalization and JSON display through their public service entry points. */
+  {
+    const uint8_t input[] = {0x4a, 0x04, 0x0a, 0x02, 0x08, 0x02};
+    const uint8_t normalized[] = {0x4a, 0x04, 0x0a, 0x02, 0x08, 0x01};
+    femu_slice_t result;
+    CHECK(femu_fs_roundtrip_pb_value(femu_slice_from_bytes(input, sizeof(input)), &e.arena, &result));
+    CHECK(femu_slice_eq(result, femu_slice_from_bytes(normalized, sizeof(normalized))));
+    CHECK(!femu_fs_roundtrip_pb_value(femu_slice_from_bytes(input, sizeof(input) - 1U), &e.arena, &result));
+    const femu_value_t integer = {.kind = FEMU_VAL_INT64, .u.int64_val = INT64_MIN};
+    CHECK(femu_fs_value_to_json(&integer, &e.arena, &result));
+    CHECK(fsc_is(result, "{\"integerValue\":\"-9223372036854775808\"}"));
+    CHECK(!femu_fs_value_to_json(NULL, &e.arena, &result));
+  }
+  {
+    FILE *table = fopen("verification/pict/service-scratch.tsv", "r");
+    char line[256], *cols[7];
+    CHECK(table && fgets(line, sizeof(line), table));
+    size_t rows = 0U;
+    while (fgets(line, sizeof(line), table)) {
+      CHECK(split_tsv_cols(line, cols, 7U) == 6U);
+      uint64_t limit = strcmp(cols[2], "Pointer") == 0 ? PTRDIFF_MAX : SIZE_MAX;
+      uint64_t cap = strcmp(cols[0], "Empty") == 0 ? 0U : strcmp(cols[0], "Small") == 0 ? 12U :
+                     strcmp(cols[0], "Half") == 0 ? limit / 2U : limit;
+      uint64_t used = cap / 2U;
+      uint64_t extra = strcmp(cols[1], "None") == 0 ? 0U : strcmp(cols[1], "Fit") == 0 ? cap - used :
+                       strcmp(cols[1], "Grow") == 0 ? cap - used + 1U : UINT64_MAX;
+      bool failed = strcmp(cols[3], "Failed") == 0;
+      uint32_t action = failed ? 0U : !extra ? 1U : extra > limit - used ? 0U : extra <= cap - used ? 2U : 3U;
+      CHECK(femu_svc_append_action(failed, used, cap, extra, limit) == action);
+      if (action == 3U) {
+        uint64_t next = cap ? cap : 256U;
+        while (next < used + extra) next = next > limit / 2U ? used + extra : next * 2U;
+        CHECK(femu_svc_grow(cap, used + extra, limit) == next);
+      }
+      const char *kind = cols[4];
+      const char *text = !strcmp(kind, "Empty") ? "" : !strcmp(kind, "Separators") ? "&&" :
+                         !strcmp(kind, "Literal") ? "x+y" : !strcmp(kind, "Pairs") ? "x=1&&y=2&" :
+                         !strcmp(kind, "Escaped") ? "%41+%20%26" : !strcmp(kind, "Invalid") ? "%g0+" :
+                         !strcmp(kind, "Decimal") ? "0123" : !strcmp(kind, "Max") ? "18446744073709551615" : "18446744073709551616";
+      bool plus = strcmp(cols[5], "Space") == 0;
+      femu_slice_t raw = femu_slice_from_cstr(text), decoded = femu_slice_from_cstr("unchanged");
+      CHECK(femu_svc_count_qparams(raw) == (!raw.len || text[0] == '&' ? 0U : !strcmp(kind, "Pairs") ? 2U : 1U));
+      CHECK(femu_svc_percent_decode_ex(raw, plus, &e.arena, &decoded) == (strcmp(kind, "Invalid") != 0));
+      const char *want = !strcmp(kind, "Invalid") ? "unchanged" : !strcmp(kind, "Escaped") ? (plus ? "A  &" : "A+ &") :
+                         !strcmp(kind, "Literal") && plus ? "x y" : text;
+      CHECK(fsc_is(decoded, want));
+      uint64_t value = 12345U;
+      CHECK(femu_svc_parse_u64_strict(raw, &value) == (!strcmp(kind, "Max") || !strcmp(kind, "Decimal")));
+      CHECK(value == (!strcmp(kind, "Max") ? UINT64_MAX : !strcmp(kind, "Decimal") ? 123U : 12345U));
+      rows++;
+    }
+    CHECK(!ferror(table) && rows > 0U);
+    fclose(table);
+  }
+  /* Denial logging uses the request method and escapes control characters, quotes and backslashes in a UID. */
+  {
+    const char *deny = "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { allow read: if false; } }";
+    CHECK(femu_services_set_rules(&e.svc, femu_slice_from_cstr(deny), NULL, NULL) == FEMU_CEL_OK);
+    e.svc.rules_denial_log_active = true;
+    FILE *log = tmpfile();
+    CHECK(log != NULL);
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    CHECK(saved >= 0 && dup2(fileno(log), STDERR_FILENO) == STDERR_FILENO);
+    femu_fs_doc_t doc;
+    femu_cel_auth_t principal = {.present = true, .uid = femu_slice_from_cstr("u\"\\\x1f\x7f")};
+    femu_svc_err_t result = femu_fs_get_doc(&e.svc, femu_slice_from_cstr("projects/p1/databases/(default)/documents/c/d"),
+                                             &principal, false, e.now, &e.arena, &doc);
+    fflush(stderr);
+    CHECK(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    CHECK(result == FEMU_SVC_ERR_PERMISSION_DENIED);
+    rewind(log);
+    char line[512];
+    CHECK(fgets(line, sizeof(line), log) != NULL);
+    CHECK(strcmp(line, "note: firestore: Security Rules denied get on \"c/d\" in \"database (default)\" (request.auth.uid \"u\\\"\\\\\\u{1f}\\u{7f}\"): no allow rule matched\n") == 0);
+    fclose(log);
+    e.svc.rules_denial_log_active = false;
+    CHECK(femu_services_set_rules(&e.svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+  }
+
+  /* Check the encoded bytes and the untouched surroundings of a reversed wire suffix. */
+  {
+    FILE *table = fopen("verification/pict/service-wire.tsv", "r");
+    char line[256], *cols[7];
+    CHECK(table && fgets(line, sizeof(line), table));
+    size_t rows = 0U;
+    while (fgets(line, sizeof(line), table)) {
+      CHECK(split_tsv_cols(line, cols, 7U) == 6U);
+      uint64_t x = !strcmp(cols[0], "Zero") ? 0U : !strcmp(cols[0], "Small") ? 42U :
+                   !strcmp(cols[0], "LastSingle") ? 127U : !strcmp(cols[0], "FirstPair") ? 128U :
+                   !strcmp(cols[0], "LastPair") ? 16383U : !strcmp(cols[0], "FirstTriple") ? 16384U :
+                   !strcmp(cols[0], "HighBit") ? UINT64_C(1) << 63U : UINT64_MAX;
+      uint8_t actual[16], expected[16];
+      memset(actual, 0xa5, sizeof(actual));
+      memset(expected, 0xa5, sizeof(expected));
+      size_t width = put_varint(actual, x);
+      size_t n = 0U;
+      do {
+        uint8_t low = (uint8_t)(x & 127U);
+        x >>= 7U;
+        expected[n++] = x ? (uint8_t)(low | 128U) : low;
+      } while (x);
+      CHECK(width == n && !memcmp(actual, expected, sizeof(actual)));
+      size_t length = !strcmp(cols[1], "Empty") ? 0U : !strcmp(cols[1], "Single") ? 1U :
+                      !strcmp(cols[1], "Even") ? 8U : !strcmp(cols[1], "Odd") ? 9U : sizeof(actual);
+      size_t start = !strcmp(cols[2], "Zero") ? 0U : !strcmp(cols[2], "End") ? length : length / 2U;
+      for (size_t j = 0; j < sizeof(actual); j++) {
+        actual[j] = (uint8_t)j;
+        expected[j] = (uint8_t)(start <= j && j < length ? start + length - 1U - j : j);
+      }
+      fs_reverse_tail(actual, start, length);
+      CHECK(!memcmp(actual, expected, sizeof(actual)));
+      uint32_t field = !strcmp(cols[3], "Name") ? 1U : !strcmp(cols[3], "Entry") ? 2U : 17U;
+      uint32_t type = !strcmp(cols[4], "Length") ? 2U : !strcmp(cols[4], "Varint") ? 0U : 1U;
+      CHECK(femu_svc_doc_member(field, type, 2U, true) == (type == 2U && field <= 2U ? field : 0U));
+      CHECK(femu_svc_doc_member(field, type, 1U, false) == (type == 2U && field == 1U ? 2U : 0U));
+      CHECK(femu_svc_map_member(field, type) == (type == 2U && field <= 2U ? field : 0U));
+      size_t used = !strcmp(cols[5], "Missing") ? 0U : 2U;
+      bool duplicate = !strcmp(cols[5], "Duplicate");
+      size_t after;
+      CHECK(femu_svc_entry_slot(duplicate ? 1U : used, used, 3U, &after) == (duplicate ? 1U : used));
+      CHECK(after == (duplicate ? used : used + 1U));
+      rows++;
+    }
+    CHECK(!ferror(table) && rows > 0U);
+    fclose(table);
+  }
+  {
+    FILE *table = fopen("verification/pict/service-rules.tsv", "r");
+    char line[256], *cols[8];
+    CHECK(table && fgets(line, sizeof(line), table));
+    size_t rows = 0U;
+    while (fgets(line, sizeof(line), table)) {
+      CHECK(split_tsv_cols(line, cols, 8U) == 7U);
+      size_t count = !strcmp(cols[0], "Fresh") ? 0U : !strcmp(cols[0], "Last") ? 19U : !strcmp(cols[0], "Full") ? 20U : 21U;
+      bool seen = !strcmp(cols[1], "Seen");
+      bool evaluated = strcmp(cols[2], "Error") != 0;
+      bool allowed = !strcmp(cols[2], "Allow");
+      bool replay = !strcmp(cols[3], "Replay");
+      bool existing = !strcmp(cols[4], "Exists");
+      bool referenced = !strcmp(cols[4], "Referenced");
+      bool fail_absent = !strcmp(cols[5], "Yes");
+      bool exhausted = !seen && count >= FEMU_CEL_DOC_READS_MULTI;
+      size_t next = SIZE_MAX;
+      CHECK(femu_svc_read_step(seen, count, &next) == (seen ? 0U : exhausted ? 2U : 1U));
+      CHECK(next == count + (!seen && !exhausted ? 1U : 0U));
+
+      uint32_t reason = UINT32_MAX;
+      femu_svc_err_t verdict = femu_svc_rules_verdict(evaluated, replay, exhausted, fail_absent, existing, referenced, allowed, &reason);
+      uint32_t expected_reason = 0U;
+      if (evaluated && !replay) {
+        if (exhausted) expected_reason = 1U;
+        else if (referenced && fail_absent) expected_reason = 2U;
+        else if (!allowed) expected_reason = 3U;
+      }
+      CHECK(reason == expected_reason);
+      CHECK(verdict == (!evaluated ? FEMU_SVC_ERR_OOM : allowed && !expected_reason ? FEMU_SVC_OK : FEMU_SVC_ERR_PERMISSION_DENIED));
+
+      const char *kind = cols[6];
+      bool both = !strcmp(kind, "Both");
+      bool present = !strcmp(kind, "Exists");
+      bool missing = !strcmp(kind, "Missing");
+      bool time = !strcmp(kind, "Time");
+      bool stale = !strcmp(kind, "Stale");
+      femu_timestamp_t current = {10, 456U};
+      femu_fs_precond_t pc = {both || present || missing, present, both || time || stale, {10, stale ? 123U : 456U}};
+      femu_svc_err_t expected = FEMU_SVC_OK;
+      if (both) expected = FEMU_SVC_ERR_INVALID_ARGUMENT;
+      else if (present && !existing) expected = FEMU_SVC_ERR_NOT_FOUND;
+      else if (missing && existing) expected = FEMU_SVC_ERR_ALREADY_EXISTS;
+      else if (stale || (time && !existing)) expected = FEMU_SVC_ERR_FAILED_PRECONDITION;
+      CHECK(femu_svc_precondition(pc, existing, current) == expected);
+      bool create = missing || (!existing && !both && !present && !time && !stale);
+      CHECK(femu_svc_update_method(pc, existing) == (create ? FEMU_CEL_METHOD_CREATE : FEMU_CEL_METHOD_UPDATE));
+      rows++;
+    }
+    CHECK(rows && !ferror(table) && fclose(table) == 0);
+  }
+  {
+    FILE *table = fopen("verification/pict/service-staging.tsv", "r");
+    char line[256], *cols[7];
+    CHECK(table && fgets(line, sizeof(line), table));
+    size_t rows = 0U;
+    while (fgets(line, sizeof(line), table)) {
+      CHECK(split_tsv_cols(line, cols, 7U) == 6U);
+      bool capture = !strcmp(cols[0], "Capture");
+      bool reset = !strcmp(cols[0], "Reset");
+      bool first = !strcmp(cols[1], "Ready");
+      bool second = !strcmp(cols[2], "Ready");
+      bool carry = !strcmp(cols[3], "Ready");
+      bool final = !strcmp(cols[4], "Ready");
+      uint32_t release = UINT32_MAX;
+      if (capture) {
+        CHECK(femu_svc_capture_ready(first, second, final, &release) == (first && second && final));
+        CHECK(release == (!first ? 0U : !second ? 1U : !final ? 2U : 0U));
+      } else {
+        bool auth = reset || first;
+        bool storage = reset || second;
+        femu_store_err_t err = femu_svc_restore_status(auth, storage, carry, final, &release);
+        CHECK(err == (!auth ? FEMU_STORE_ERR_OOM : !storage ? FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND :
+                      carry && final ? FEMU_STORE_OK : FEMU_STORE_ERR_OOM));
+        CHECK(release == (!auth || err == FEMU_STORE_OK ? 0U : !storage ? 1U : 2U));
+        if (reset) {
+          uint32_t targets = femu_svc_reset_targets(first, second);
+          CHECK(((targets & 1U) != 0U) == first && ((targets & 2U) != 0U) == second);
+        }
+      }
+      bool declared = !strcmp(cols[5], "Declared");
+      bool missing = !strcmp(cols[5], "Missing");
+      bool last = !strcmp(cols[5], "Last");
+      size_t next = SIZE_MAX;
+      CHECK(femu_svc_forget_rules(3U, missing ? 3U : last ? 2U : 1U, declared, &next) ==
+            (missing || declared ? 0U : last ? 1U : 2U));
+      CHECK(next == (missing || declared ? 3U : 2U));
+      rows++;
+    }
+    CHECK(rows && !ferror(table) && fclose(table) == 0);
+  }
   /* `timestamp_problem`: the offset, the year before the first `-`, and the fraction digits. */
   static const struct {
     const char *ts;
@@ -1319,6 +1544,24 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_token_audience(void) {
   uint16_t ex = m6_dispatch_req(&e.svc, &e.arena, e.now, "GET", kEmpty, "", &hx, 1U, empty, xh, &xhc, &body);
   if (ep == 401U || ex != 401U) fprintf(stderr, "  empty project: %u %u\n", (unsigned)ep, (unsigned)ex);
   CHECK(ep != 401U && ex == 401U);
+  /* The common audience gate can refuse a request even when no service handles its path. */
+  for (unsigned key = 0; key < 4U; ++key) {
+    bool explicit_project = key < 2U;
+    bool matching = key % 2U == 0U;
+    femu_http1_req_t common = {0};
+    common.method = femu_slice_from_cstr("GET");
+    common.path_raw = femu_slice_from_cstr(explicit_project ? "/v1/projects/x" : "/v1/projects");
+    common.query_raw = empty;
+    common.body = empty;
+    common.headers[0] = explicit_project == matching ? hx : hp;
+    common.header_count = 1U;
+    uint16_t status = 0U;
+    const char *reason = NULL, *content_type = NULL;
+    bool handled = femu_services_dispatch_http1(&e.svc, &common, e.svc.project_id, e.now, &e.arena,
+                                                &status, &reason, &content_type, xh, &xhc, &body);
+    if (matching) CHECK(!handled || status != 401U);
+    else CHECK(handled && status == 401U);
+  }
   /* gRPC: `projects/other-proj` with nothing after it still names other-proj. */
   uint8_t pb[200];
   size_t n = m5_pb_cstr(pb, 1U, "projects/other-proj");
@@ -1667,6 +1910,18 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_list_in_transaction(void) {
   char q[1024];
   memcpy(q, "transaction=", 12U);
   mf_pct(tx, strlen(tx), q + 12U, sizeof(q) - 12U);
+  /* A missing database still checks the transaction selector before rejecting the read. */
+  bool implicit_creation = e.svc.profile.implicit_database_creation;
+  e.svc.profile.implicit_database_creation = false;
+  const char *missing = "/v1/projects/p1/databases/missing/documents/lt";
+  const char *missing_doc = "/v1/projects/p1/databases/missing/documents/lt/a";
+  CHECK(mf_req(&e, "GET", missing_doc, "transaction=", "") == 400U);
+  CHECK(mf_message_is(&e, "missing transaction"));
+  CHECK(mf_req(&e, "GET", missing, "transaction=AAAA", "") == 400U);
+  CHECK(mf_message_is(&e, "Invalid transaction."));
+  CHECK(mf_req(&e, "GET", missing_doc, q, "") == 400U);
+  CHECK(mf_message_is(&e, "Invalid transaction."));
+  e.svc.profile.implicit_database_creation = implicit_creation;
   CHECK(mf_req(&e, "GET", FSC_DOCS "/lt", q, "") == 200U);
   CHECK(mf_has(&e, "/lt/a\""));
   /* A new document in the listed collection is refused while the transaction lives; one elsewhere is not. */

@@ -3,19 +3,12 @@
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
 
 bool femu_ps_is_id_byte(uint8_t b)
-  _ensures(return == ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 46 || b == 95 ||
-                      b == 126 || b == 37 || b == 43 || b == 45))
 {
   return (b >= 48U && b <= 57U) || (b >= 65U && b <= 90U) || (b >= 97U && b <= 122U) || b == 46U || b == 95U ||
          b == 126U || b == 37U || b == 43U || b == 45U;
 }
 
 femu_ps_id_shape_t femu_ps_id_shape(_array const uint8_t *id, size_t len, _out size_t *bad_at)
-  _requires(id._length == len)
-  _ensures(return == 1 ==> (len < 3 || len > 255))
-  _ensures((len < 3 || len > 255) ==> return == 1)
-  _ensures(return == 0 ==> (len >= 3 && len <= 255 && id[0] >= 65 && id[0] <= 122 && (id[0] <= 90 || id[0] >= 97)))
-  _ensures(return == 3 ==> *bad_at < len)
 {
   *bad_at = 0U;
   if (len < 3U || len > 255U) {
@@ -27,7 +20,10 @@ femu_ps_id_shape_t femu_ps_id_shape(_array const uint8_t *id, size_t len, _out s
   }
   size_t i = 1U;
   while (i < len)
-    _invariant(i >= 1 && i <= len && id._length == len)
+    _invariant(1 <= i && i <= len && 3 <= len && len <= 255 && id._length == len && *bad_at == 0)
+    _invariant(FEMU_PS_ID_ALPHA(id[0]))
+    _invariant(_forall(size_t j, 1 <= j && j < i ==> FEMU_PS_ID_BYTE(id[j])))
+    _decreases(len - i)
   {
     if (!femu_ps_is_id_byte(id[i])) {
       *bad_at = i;

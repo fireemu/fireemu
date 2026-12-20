@@ -6,6 +6,7 @@
 #define FEMU_SCALAR_SCANS 1
 
 #include <assert.h>
+#include "cbmc_finite.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

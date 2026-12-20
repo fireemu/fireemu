@@ -1,6 +1,6 @@
 #ifndef FEMU_HOSTING_TEXT_H
 #define FEMU_HOSTING_TEXT_H
-/* Percent escapes, redirect locations, the session cookie and the lines of a response head, proved with C-with-PAL
+/* Percent escapes, the session cookie and the lines of a response head, proved with C-with-PAL
  * (scripts/verify-pal.sh). */
 #include <stdbool.h>
 #include <stddef.h>
@@ -96,28 +96,6 @@ static inline bool hosting_decode_path(_array const uint8_t *s, size_t len, _arr
   }
   *size = n;
   return true;
-}
-
-/* The end of the run of bytes from `at` on that a redirect location keeps as they are (hosting_redirect_keeps). */
-static inline size_t hosting_kept_run(_array const uint8_t *s, size_t len, size_t at, bool configured, bool query,
-                                      bool strict)
-  _requires(len == s._length && at <= len)
-  _ensures(at <= return && return <= len)
-  _ensures(return < len ==> (configured && !(query && strict) && !FEMU_HD_ALNUM(s[return]) && !FEMU_HD_URI_MARK(s[return])))
-  _ensures(_forall(size_t k, (at <= k && k < return) ==>
-                   (!configured || (query && strict) || FEMU_HD_ALNUM(s[k]) || FEMU_HD_URI_MARK(s[k]))))
-{
-  size_t i = at;
-  while (i < len)
-    _invariant(len == s._length && at <= i && i <= len)
-    _invariant(_forall(size_t k, (at <= k && k < i) ==>
-                       (!configured || (query && strict) || FEMU_HD_ALNUM(s[k]) || FEMU_HD_URI_MARK(s[k]))))
-    _decreases(len - i)
-  {
-    if (!hosting_redirect_keeps(s[i], configured, query, strict)) return i;
-    i = i + 1U;
-  }
-  return i;
 }
 
 #define HT_MARKUP(c) ((c) == 38 || (c) == 60 || (c) == 62 || (c) == 34 || (c) == 39)

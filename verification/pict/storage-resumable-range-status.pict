@@ -1,4 +1,5 @@
 Profile: strict, emulator
-Case: status, total, final_size
+Case: status, total, final_size, wildcard_space, decimal_space
 Phase: empty, active, final
 IF [Case] IN {"total", "final_size"} THEN [Phase] = "active";
+IF [Case] IN {"wildcard_space", "decimal_space"} THEN [Phase] = "empty";

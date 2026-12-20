@@ -293,19 +293,63 @@ static inline bool fu_group(unsigned w)
 /* UAX #29 WB3..WB999. Keep immediate and significant neighbours separate:
  * WB3c and WB3d precede the ignore rule. */
 typedef struct { unsigned before, left, raw, parity; } fu_break_state;
-static inline bool fu_break(fu_break_state *state, fu_text t, size_t i) {
-  unsigned p = fu_prop(t.s[i]), b = p & 31;
-  unsigned a = state->left, prev = state->before, raw = state->raw, odd = state->parity;
+_include_pulse(FemuUnicodeWord,
+  let line (w: nat) = w = 2 || w = 9 || w = 13
+  let ignored (w: nat) = w = 4 || w = 6 || w = 18
+  let letter (w: nat) = w = 1 || w = 7
+  let alnum (w: nat) = letter w || w = 14
+  let group (w: nat) = alnum w || w = 8
+  let connects (a b c: nat) =
+    (letter a && (b = 10 || b = 12 || b = 16) && letter c) ||
+    (a = 7 && b = 3 && c = 7) ||
+    (a = 14 && (b = 11 || b = 12 || b = 16) && c = 14)
+  let starts (first prev a raw odd b pict nxt: nat) =
+    if first = 1 then (0 = 0)
+    else if raw = 2 && b = 9 then (0 = 1)
+    else if line raw || line b then (0 = 0)
+    else not ((raw = 18 && pict = 1) || (raw = 17 && b = 17) || ignored b ||
+              (alnum a && alnum b) || (a = 7 && b = 16) || (a = 8 && b = 8) ||
+              ((group a || a = 5) && b = 5) || (a = 5 && group b) || (odd <> 0 && b = 15) ||
+              connects a b nxt || connects prev a b)
+);
+
+/* A connector can suppress a boundary only when its two neighbours agree on the word class. */
+static inline bool fu_word_connects(unsigned a, unsigned b, unsigned c)
+  _ensures((_Bool)_inline_pulse($(return) == FemuUnicodeWord.connects (UInt32.v $(a)) (UInt32.v $(b)) (UInt32.v $(c))))
+{
+  if (fu_letter(a) && (fu_mid(b) || b == WB_MidLetter) && fu_letter(c)) return true;
+  if (a == WB_Hebrew_Letter && b == WB_Double_Quote && c == WB_Hebrew_Letter) return true;
+  return a == WB_Numeric && (fu_mid(b) || b == WB_MidNum) && c == WB_Numeric;
+}
+
+/* Decide with the previous raw and significant classes, then retain the new classes for the next call. */
+static inline bool fu_word_step(fu_break_state *state, bool first, unsigned b, bool pictographic, unsigned next)
+  _ensures(state->raw == b)
+  _ensures((first || (b != WB_Extend && b != WB_Format && b != WB_ZWJ) ||
+            _old(state->raw) == WB_CR || _old(state->raw) == WB_LF || _old(state->raw) == WB_Newline) ==>
+           (state->before == _old(state->left) && state->left == b &&
+            state->parity == (b == WB_Regional_Indicator ? (_old(state->parity) ^ 1U) : 0)))
+  _ensures((!first && (b == WB_Extend || b == WB_Format || b == WB_ZWJ) &&
+            _old(state->raw) != WB_CR && _old(state->raw) != WB_LF && _old(state->raw) != WB_Newline) ==>
+           (state->before == _old(state->before) && state->left == _old(state->left) && state->parity == _old(state->parity)))
+  _ensures((_Bool)_inline_pulse($(return) == FemuUnicodeWord.starts (if $(first) then 1 else 0) (UInt32.v $(_old(state->before)))
+                                   (UInt32.v $(_old(state->left))) (UInt32.v $(_old(state->raw)))
+                                   (UInt32.v $(_old(state->parity))) (UInt32.v $(b)) (if $(pictographic) then 1 else 0) (UInt32.v $(next))))
+{
+  unsigned a = state->left;
+  unsigned prev = state->before;
+  unsigned raw = state->raw;
+  unsigned odd = state->parity;
   state->raw = b;
-  if (!fu_ignore(b) || !i || fu_line(raw)) {
+  if (!fu_ignore(b) || first || fu_line(raw)) {
     state->before = a;
     state->left = b;
     state->parity = b == WB_Regional_Indicator ? odd ^ 1U : 0;
   }
-  if (!i) return true;
+  if (first) return true;
   if (raw == WB_CR && b == WB_LF) return false;
   if (fu_line(raw) || fu_line(b)) return true;
-  if (raw == WB_ZWJ && (p & FU_Extended_Pictographic)) return false;
+  if (raw == WB_ZWJ && pictographic) return false;
   if (raw == WB_WSegSpace && b == WB_WSegSpace) return false;
   if (fu_ignore(b)) return false;
   if ((fu_letter(a) || a == WB_Numeric) && (fu_letter(b) || b == WB_Numeric)) return false;
@@ -313,20 +357,31 @@ static inline bool fu_break(fu_break_state *state, fu_text t, size_t i) {
   if (a == WB_Katakana && b == WB_Katakana) return false;
   if ((fu_group(a) || a == WB_ExtendNumLet) && b == WB_ExtendNumLet) return false;
   if (a == WB_ExtendNumLet && fu_group(b)) return false;
-  if (odd && b == WB_Regional_Indicator) return false;
+  if (odd != 0U && b == WB_Regional_Indicator) return false;
+  return !fu_word_connects(a, b, next) && !fu_word_connects(prev, a, b);
+}
+
+/* Only a possible three-class match needs another lookup. */
+static inline bool fu_word_lookahead(unsigned a, unsigned b)
+  _ensures(return == (((a == WB_ALetter || a == WB_Hebrew_Letter) && (b == WB_MidNumLet || b == WB_Single_Quote || b == WB_MidLetter)) ||
+                      (a == WB_Hebrew_Letter && b == WB_Double_Quote) ||
+                      (a == WB_Numeric && (b == WB_MidNumLet || b == WB_Single_Quote || b == WB_MidNum))))
+  _ensures(!return ==> (_Bool)_inline_pulse(forall (c: nat). not (FemuUnicodeWord.connects (UInt32.v $(a)) (UInt32.v $(b)) c)))
+{
+  if (fu_letter(a) && (fu_mid(b) || b == WB_MidLetter)) return true;
+  if (a == WB_Hebrew_Letter && b == WB_Double_Quote) return true;
+  return a == WB_Numeric && (fu_mid(b) || b == WB_MidNum);
+}
+
+static inline bool fu_break(fu_break_state *state, fu_text t, size_t i) {
+  unsigned p = fu_prop(t.s[i]), b = p & 31;
   unsigned next = WB_Other;
-  if (fu_mid(b) || b == WB_MidLetter || b == WB_MidNum || b == WB_Double_Quote) {
+  if (fu_word_lookahead(state->left, b)) {
     for (size_t j = i + 1; j < t.n; ++j) {
       next = fu_prop(t.s[j]) & 31;
       if (!fu_ignore(next)) break;
     }
   }
-  if (fu_letter(a) && (fu_mid(b) || b == WB_MidLetter) && fu_letter(next)) return false;
-  if (fu_letter(prev) && (fu_mid(a) || a == WB_MidLetter) && fu_letter(b)) return false;
-  if (a == WB_Hebrew_Letter && b == WB_Double_Quote && next == WB_Hebrew_Letter) return false;
-  if (prev == WB_Hebrew_Letter && a == WB_Double_Quote && b == WB_Hebrew_Letter) return false;
-  if (a == WB_Numeric && (fu_mid(b) || b == WB_MidNum) && next == WB_Numeric) return false;
-  if (prev == WB_Numeric && (fu_mid(a) || a == WB_MidNum) && b == WB_Numeric) return false;
-  return true;
+  return fu_word_step(state, i == 0U, b, (p & FU_Extended_Pictographic) != 0U, next);
 }
 #endif

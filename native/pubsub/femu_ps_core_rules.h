@@ -212,6 +212,7 @@ static inline size_t femu_ps_scalar_count(_array const uint8_t *s, size_t n)
   while (i < n)
     _invariant(i <= n && n <= s._length && count <= i)
     _invariant((_Bool)_inline_pulse(SizeT.v $(count) == PsCore.leads (reveal val_s) (SizeT.v $(i))))
+    _decreases(n - i)
   {
     if (s[i] < 128U || s[i] > 191U) count++;
     i++;
@@ -246,6 +247,7 @@ static inline uint32_t femu_ps_project_shape(_array const uint8_t *s, size_t n)
     _invariant(i <= n && n <= s._length)
     _invariant((_Bool)_inline_pulse(PsCore.find (reveal val_s) 0 (SizeT.v $(n)) 47 ==
                                     PsCore.find (reveal val_s) (SizeT.v $(i)) (SizeT.v $(n)) 47))
+    _decreases(n - i)
   {
     if (s[i] == 47U) return 3U;
     i++;
@@ -270,6 +272,7 @@ static inline size_t femu_ps_core_find(_array const uint8_t *s, size_t from, siz
     _invariant(from <= i && i <= n && n <= s._length)
     _invariant((_Bool)_inline_pulse(PsCore.find (reveal val_s) (SizeT.v $(from)) (SizeT.v $(n)) (UInt8.v $(b)) ==
                                     PsCore.find (reveal val_s) (SizeT.v $(i)) (SizeT.v $(n)) (UInt8.v $(b))))
+    _decreases(n - i)
   {
     if (s[i] == b) return i;
     i++;
@@ -278,58 +281,51 @@ static inline size_t femu_ps_core_find(_array const uint8_t *s, size_t from, siz
 #endif
 }
 
-/* `projects/{project}/{collection}/{id}` (names.rs:88): whether `s[0..n)` has that shape for the collection `c[0..cn)`, with
- * a non-empty project and id and no further `/`; the project then ends at `*project_end` and the id starts at
- * `*project_end + cn + 2`. */
+/* Split projects/{project}/{collection}/{id} at the first slash after the prefix. A successful split requires a nonempty project and a nonempty id with no slash. The id starts at *project_end + cn + 2. On failure *project_end is zero. */
 static inline bool femu_ps_name_split_at(_array const uint8_t *s, size_t n, _array const uint8_t *c, size_t cn,
                                          _out size_t *project_end)
-  _requires(n <= s._length && cn <= c._length && cn < 64)
+  _requires(n <= s._length && cn <= c._length)
   _ensures((_Bool)_inline_pulse($(return) == PsCore.split (reveal val_s) (SizeT.v $(n)) (reveal val_c) (SizeT.v $(cn))))
   _ensures((_Bool)_inline_pulse($(return) ==> SizeT.v $(*project_end) == PsCore.find (reveal val_s) 9 (SizeT.v $(n)) 47))
+  _ensures(return ==> (*project_end > 9 && (_specint)*project_end + cn + 2 < n))
+  _ensures(!return ==> *project_end == 0)
 {
-#if !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)
-  /* The libc form of the checks below (those are what is proved). */
-  if (n < 9U || memcmp(s, "projects/", 9U) != 0) return false;
-  const uint8_t *rest = s + 9U;
-  size_t rest_len = n - 9U;
-  const uint8_t *slash = rest_len > 0U ? (const uint8_t *)memchr(rest, '/', rest_len) : NULL;
-  if (slash == NULL) return false;
-  size_t project_len = (size_t)(slash - rest);
-  const uint8_t *tail = slash + 1;
-  size_t tail_len = rest_len - project_len - 1U;
-  if (tail_len < cn + 1U || memcmp(tail, c, cn) != 0 || tail[cn] != '/') return false;
-  size_t id_len = tail_len - cn - 1U;
-  if (project_len == 0U || id_len == 0U || memchr(tail + cn + 1U, '/', id_len) != NULL) return false;
-  *project_end = 9U + project_len;
-  return true;
-#else
   *project_end = 0U;
   if (n < 9U) return false;
+#if !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)
+  if (memcmp(s, "projects/", 9U) != 0) return false;
+#else
   if (s[0] != 112U || s[1] != 114U || s[2] != 111U || s[3] != 106U || s[4] != 101U || s[5] != 99U || s[6] != 116U ||
       s[7] != 115U || s[8] != 47U) {
     return false;
   }
+#endif
   size_t p = femu_ps_core_find(s, 9U, n, 47U);
   if (p == n || p == 9U) return false;
-  if (n - p - 1U < cn + 1U) return false;
+  if (cn >= n - p - 1U) return false;
+#if !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)
+  if (cn != 0U && memcmp(s + p + 1U, c, cn) != 0) return false;
+#else
   size_t k = 0U;
   while (k < cn)
     _invariant(k <= cn && cn <= c._length && n <= s._length && p < n && n - p - 1 >= cn + 1)
+    _invariant(*project_end == 0)
     _invariant((_Bool)_inline_pulse(SizeT.v $(p) == PsCore.find (reveal val_s) 9 (SizeT.v $(n)) 47 && SizeT.v $(n) >= 9 &&
                                     PsCore.projects (reveal val_s) && SizeT.v $(p) > 9))
     _invariant((_Bool)_inline_pulse(PsCore.same (reveal val_s) (SizeT.v $(p) + 1) (reveal val_c) 0 (SizeT.v $(cn)) ==
                                     PsCore.same (reveal val_s) (SizeT.v $(p) + 1) (reveal val_c) (SizeT.v $(k)) (SizeT.v $(cn))))
+    _decreases(cn - k)
   {
     if (s[p + 1U + k] != c[k]) return false;
     k++;
   }
+#endif
   if (s[p + 1U + cn] != 47U) return false;
   if (n - p - 2U - cn == 0U) return false;
   size_t q = femu_ps_core_find(s, p + 2U + cn, n, 47U);
   if (q != n) return false;
   *project_end = p;
   return true;
-#endif
 }
 
 /* --- The filter lexer and matcher (femu_ps_filter.c, filter.rs) --- */

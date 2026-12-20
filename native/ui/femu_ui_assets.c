@@ -1,32 +1,69 @@
 #include "femu_ui_assets.h"
+#include "femu_ui_asset_render.h"
+#include "femu_ui_asset_scan.h"
+#include "femu_ui_asset_type.h"
 
 #include <string.h>
 
 /* --- The path rules (reference `assets.rs` `resolve_with`) --- */
 
-femu_ui_path_class_t femu_ui_path_classify(const uint8_t *path, size_t len, size_t *rel_off) {
-  /* `path.trim_start_matches('/')` */
-  size_t off = 0U;
-  while (off < len && path[off] == (uint8_t)'/') off++;
+#define FEMU_UI_INDEX_AT(s, n, i) (n - (i) == 10 && (s)[i] == 105 && (s)[(i) + 1] == 110 && (s)[(i) + 2] == 100 && \
+                                   (s)[(i) + 3] == 101 && (s)[(i) + 4] == 120 && (s)[(i) + 5] == 46 && (s)[(i) + 6] == 104 && \
+                                   (s)[(i) + 7] == 116 && (s)[(i) + 8] == 109 && (s)[(i) + 9] == 108)
+#define FEMU_UI_MARKER_AT(s, n, i) (n - (i) == 15 && (s)[i] == 102 && (s)[(i) + 1] == 105 && (s)[(i) + 2] == 114 && \
+                                    (s)[(i) + 3] == 101 && (s)[(i) + 4] == 101 && (s)[(i) + 5] == 109 && (s)[(i) + 6] == 117 && \
+                                    (s)[(i) + 7] == 45 && (s)[(i) + 8] == 117 && (s)[(i) + 9] == 105 && (s)[(i) + 10] == 46 && \
+                                    (s)[(i) + 11] == 106 && (s)[(i) + 12] == 115 && (s)[(i) + 13] == 111 && (s)[(i) + 14] == 110)
+
+static bool femu_ui_is_index(_array const uint8_t *s, size_t n, size_t off)
+  _requires(off <= n && n <= s._length)
+  _ensures(return == FEMU_UI_INDEX_AT(s, n, off))
+{
+  if (n - off != 10U) return false;
+  if (s[off] != 'i' || s[off + 1U] != 'n' || s[off + 2U] != 'd') return false;
+  if (s[off + 3U] != 'e' || s[off + 4U] != 'x' || s[off + 5U] != '.') return false;
+  if (s[off + 6U] != 'h' || s[off + 7U] != 't' || s[off + 8U] != 'm') return false;
+  if (s[off + 9U] != 'l') return false;
+  return true;
+}
+
+static bool femu_ui_is_marker(_array const uint8_t *s, size_t n, size_t off)
+  _requires(off <= n && n <= s._length)
+  _ensures(return == FEMU_UI_MARKER_AT(s, n, off))
+{
+  if (n - off != 15U) return false;
+  if (s[off] != 'f' || s[off + 1U] != 'i' || s[off + 2U] != 'r') return false;
+  if (s[off + 3U] != 'e' || s[off + 4U] != 'e' || s[off + 5U] != 'm') return false;
+  if (s[off + 6U] != 'u' || s[off + 7U] != '-' || s[off + 8U] != 'u') return false;
+  if (s[off + 9U] != 'i' || s[off + 10U] != '.' || s[off + 11U] != 'j') return false;
+  if (s[off + 12U] != 's' || s[off + 13U] != 'o' || s[off + 14U] != 'n') return false;
+  return true;
+}
+
+femu_ui_path_class_t femu_ui_path_classify(_array const uint8_t *path, size_t len, _out size_t *rel_off)
+  _requires(len <= path._length)
+  _ensures(*rel_off <= len && (*rel_off == len || path[*rel_off] != 47))
+  _ensures(_forall(size_t j, j < *rel_off ==> path[j] == 47))
+  _ensures(0 <= return && return <= 3)
+  _ensures((return == 0) == (*rel_off == len || FEMU_UI_INDEX_AT(path, len, *rel_off)))
+  _ensures(return != 0 ==> ((return == 1) == (FEMU_UI_MARKER_AT(path, len, *rel_off) || FEMU_UI_DOT_PAIR(path, len))))
+  _ensures(return >= 2 ==> ((return == 3) == FEMU_UI_DOTTED(path, len)))
+{
+  size_t off = femu_ui_relative_offset(path, len);
   *rel_off = off;
-  const uint8_t *rel = path + off;
-  size_t rlen = len - off;
-  if (rlen == 0U || (rlen == 10U && memcmp(rel, "index.html", 10U) == 0)) return FEMU_UI_PATH_INDEX;
-  if (rlen == 15U && memcmp(rel, "fireemu-ui.json", 15U) == 0) return FEMU_UI_PATH_REFUSED;
-  /* `rel.contains("..")`; the last segment starts after the last `/`. */
-  size_t last = 0U;
-  for (size_t i = 0U; i < rlen; i++) {
-    if (i + 1U < rlen && rel[i] == (uint8_t)'.' && rel[i + 1U] == (uint8_t)'.') return FEMU_UI_PATH_REFUSED;
-    if (rel[i] == (uint8_t)'/') last = i + 1U;
-  }
-  for (size_t i = last; i < rlen; i++) {
-    if (rel[i] == (uint8_t)'.') return FEMU_UI_PATH_FILE_ONLY;
-  }
+  if (off == len) return FEMU_UI_PATH_INDEX;
+  if (femu_ui_is_index(path, len, off)) return FEMU_UI_PATH_INDEX;
+  if (femu_ui_is_marker(path, len, off)) return FEMU_UI_PATH_REFUSED;
+  if (femu_ui_dot_pair(path, len)) return FEMU_UI_PATH_REFUSED;
+  if (femu_ui_last_dotted(path, len)) return FEMU_UI_PATH_FILE_ONLY;
   return FEMU_UI_PATH_FILE_OR_ROUTE;
 }
+#undef FEMU_UI_INDEX_AT
+#undef FEMU_UI_MARKER_AT
 
 femu_ui_asset_kind_t femu_ui_asset_resolve(femu_slice_t path, const femu_ui_bundle_file_t *files, size_t count,
                                            size_t *out_index) {
+  if (!path.len) return FEMU_UI_ASSET_INDEX;
   size_t off = 0U;
   femu_ui_path_class_t cls = femu_ui_path_classify(path.ptr, path.len, &off);
   if (cls == FEMU_UI_PATH_INDEX) return FEMU_UI_ASSET_INDEX;
@@ -46,53 +83,20 @@ femu_ui_asset_kind_t femu_ui_asset_resolve(femu_slice_t path, const femu_ui_bund
 /* --- Headers --- */
 
 const char *femu_ui_content_type(femu_slice_t name) {
-  /* `path.rsplit('.').next()`: the text after the last `.` (the whole name when there is none). */
-  size_t dot = name.len;
-  while (dot > 0U && name.ptr[dot - 1U] != (uint8_t)'.') dot--;
-  femu_slice_t ext = dot == 0U ? name : femu_slice_from_bytes(name.ptr + dot, name.len - dot);
-  static const struct {
-    const char *ext;
-    const char *type;
-  } k_types[] = {{"html", "text/html; charset=utf-8"},
-                 {"js", "text/javascript; charset=utf-8"},
-                 {"mjs", "text/javascript; charset=utf-8"},
-                 {"css", "text/css; charset=utf-8"},
-                 {"json", "application/json; charset=utf-8"},
-                 {"map", "application/json; charset=utf-8"},
-                 {"webmanifest", "application/json; charset=utf-8"},
-                 {"svg", "image/svg+xml"},
-                 {"png", "image/png"},
-                 {"ico", "image/x-icon"},
-                 {"woff2", "font/woff2"},
-                 {"woff", "font/woff"},
-                 {"txt", "text/plain; charset=utf-8"}};
-  for (size_t i = 0U; i < sizeof(k_types) / sizeof(k_types[0]); i++) {
-    if (femu_slice_eq(ext, femu_slice_from_cstr(k_types[i].ext))) return k_types[i].type;
-  }
-  return "application/octet-stream";
+  static const uint8_t empty = 0U;
+  const uint8_t *p = name.len ? name.ptr : &empty;
+  size_t start = femu_ui_extension_start(p, name.len);
+  return femu_ui_extension_type(start < name.len ? p + start : &empty, name.len - start);
 }
 
 const char *femu_ui_cache_control(femu_ui_asset_kind_t kind, femu_slice_t name) {
-  if (kind == FEMU_UI_ASSET_FILE && name.len >= 7U && memcmp(name.ptr, "assets/", 7U) == 0) {
-    return "public, max-age=31536000, immutable";
-  }
-  return "no-cache";
+  static const uint8_t empty = 0U;
+  return femu_ui_asset_cache_header(kind == FEMU_UI_ASSET_FILE, name.len ? name.ptr : &empty, name.len);
 }
 
 /* --- index.html --- */
 
 static const char k_fallback_page[] = "<!doctype html><html><head></head><body></body></html>";
-
-typedef struct {
-  uint8_t *buf;
-  size_t len;
-  size_t cap;
-} ui_out_t;
-
-static void put(ui_out_t *o, const void *bytes, size_t n) {
-  if (n > 0U && o->len + n <= o->cap) memcpy(o->buf + o->len, bytes, n);
-  o->len += n;
-}
 
 bool femu_ui_render_index(const femu_ui_bundle_file_t *files, size_t count, femu_slice_t config_json,
                           femu_slice_t nonce, femu_arena_t *arena, femu_slice_t *out) {
@@ -103,36 +107,32 @@ bool femu_ui_render_index(const femu_ui_bundle_file_t *files, size_t count, femu
       break;
     }
   }
-  size_t lt = 0U;
-  for (size_t i = 0U; i < config_json.len; i++) lt += config_json.ptr[i] == (uint8_t)'<' ? 1U : 0U;
+  size_t lt = config_json.len ? femu_ui_config_escapes(config_json.ptr, config_json.len) : 0U;
   static const char k_open1[] = "<script nonce=\"";
   static const char k_open2[] = "\">window.__FIREEMU__ = ";
   static const char k_close[] = ";</script>";
-  size_t total = page.len + sizeof(k_open1) - 1U + nonce.len + sizeof(k_open2) - 1U + config_json.len + 5U * lt +
-                 sizeof(k_close) - 1U;
-  ui_out_t o = {(uint8_t *)femu_arena_alloc(arena, total), 0U, total};
-  if (o.buf == NULL) return false;
-  /* The first `</head>`, or the front of the page. */
-  size_t at = 0U;
-  for (size_t i = 0U; i + 7U <= page.len; i++) {
-    if (memcmp(page.ptr + i, "</head>", 7U) == 0) {
-      at = i;
-      break;
-    }
-  }
-  put(&o, page.ptr, at);
-  put(&o, k_open1, sizeof(k_open1) - 1U);
-  put(&o, nonce.ptr, nonce.len);
-  put(&o, k_open2, sizeof(k_open2) - 1U);
+  _Static_assert(sizeof(k_open1) + sizeof(k_open2) + sizeof(k_close) - 3U == 48U, "UI script overhead");
+  size_t total;
+  if (!femu_ui_index_length(page.len, nonce.len, config_json.len, lt, SIZE_MAX, &total)) return false;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, total);
+  if (buf == NULL) return false;
+  size_t at = page.len ? femu_ui_script_offset(page.ptr, page.len) : 0U;
+  size_t used = 0U;
+  if (at && !femu_ui_append_section(buf, total, &used, page.ptr, at)) return false;
+  if (!femu_ui_append_section(buf, total, &used, (const uint8_t *)k_open1, sizeof(k_open1) - 1U)) return false;
+  if (nonce.len && !femu_ui_append_section(buf, total, &used, nonce.ptr, nonce.len)) return false;
+  if (!femu_ui_append_section(buf, total, &used, (const uint8_t *)k_open2, sizeof(k_open2) - 1U)) return false;
+  size_t start = 0U;
   for (size_t i = 0U; i < config_json.len; i++) {
-    if (config_json.ptr[i] == (uint8_t)'<') {
-      put(&o, "\\u003c", 6U);
-    } else {
-      put(&o, config_json.ptr + i, 1U);
-    }
+    if (config_json.ptr[i] != '<') continue;
+    if (i > start && !femu_ui_append_section(buf, total, &used, config_json.ptr + start, i - start)) return false;
+    if (!femu_ui_append_section(buf, total, &used, (const uint8_t *)"\\u003c", 6U)) return false;
+    start = i + 1U;
   }
-  put(&o, k_close, sizeof(k_close) - 1U);
-  put(&o, page.ptr + at, page.len - at);
-  *out = femu_slice_from_bytes(o.buf, o.len);
-  return o.len == total;
+  if (start < config_json.len && !femu_ui_append_section(buf, total, &used, config_json.ptr + start, config_json.len - start)) return false;
+  if (!femu_ui_append_section(buf, total, &used, (const uint8_t *)k_close, sizeof(k_close) - 1U)) return false;
+  if (at < page.len && !femu_ui_append_section(buf, total, &used, page.ptr + at, page.len - at)) return false;
+  if (used != total) return false;
+  *out = femu_slice_from_bytes(buf, used);
+  return true;
 }

@@ -13,6 +13,7 @@ The legacy list only shrinks. A function that was proved, renamed, moved or remo
 import argparse
 from collections import Counter
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
@@ -30,6 +31,8 @@ UNCATEGORIZED = "verification/unproved-c-uncategorized.txt"
 CATEGORY = re.compile(r"\s*(syscall|alloc|fnptr|variadic|test-hook|pal-bug|debt)\s*:")
 ALLOC_CALL = re.compile(r"\b(?:malloc|calloc|realloc|reallocf|free|aligned_alloc|posix_memalign|strdup|strndup|"
                         r"\w*_(?:alloc|calloc|realloc|free|release|destroy|reserve|grow|new|drop|dup|clone|own)\w*)\s*\(")
+# Allocating APIs whose names do not reveal allocation (and that may be excused under another category such as fnptr).
+ALLOC_APIS = {"femu_btree_upsert", "femu_btree_upsert_attached", "femu_btree_remove", "femu_rtdb_text_append"}
 SYSCALL_CALL = re.compile(
     r"\b(?:pthread_\w+|clock_\w+|getrandom|getentropy|arc4random\w*|f?open|openat|f?read|pread|f?write|pwrite|f?close|"
     r"socket|bind|listen|accept4?|connect|send\w*|recv\w*|poll|epoll_\w+|kqueue|kevent|select|fcntl|ioctl|f?stat|lstat|"
@@ -49,7 +52,7 @@ TYPE_BOUND = re.compile(r"\s*\(?\s*return\s*(?:<=|<|>=)\s*\(?\s*(?:[A-Z0-9_]*MAX
 COMMENTS = r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
 DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.S)
 LINE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.M)
-INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"(?:[^"\n]*/)?([^"/\n]+)"', re.M)
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"', re.M)
 NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
 # Names PAL gives the modules it generates. The PAL checker trusts their shape (a global's address and elements, a
 # struct's representation), so a hand-written `_include_pulse` module must not take one.
@@ -249,38 +252,207 @@ def defined(bodies=None):
                                   bodies.setdefault(path, {}) if bodies is not None else None)}
 
 
-def included(path, by_name=None):
-    """The names of the headers that a file includes, directly or not. Share the Git listing across roots in a check."""
+PAL_HEADER = "native/runtime/pal.h"
+C2PULSE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif)\b(?:(?:[^\n]*\\\r?\n)*[^\n]*)", re.M)
+# Registered kernels whose bodies still contain a C2PULSE conditional. Each entry states why the two branches exist.
+# This allowlist only shrinks: remove an entry once its C2PULSE conditional is moved out of the kernel body.
+C2PULSE_BODY_ALLOWLIST = {
+    ("native/base/femu_arena.h", "femu_align_up_u64"): "bitwise fast path proved equivalent to modulo spec in Z3 (verify_simd_equiv.smt2)",
+    ("native/base/femu_utf8.c", "femu_utf8_validate"): "SIMD fast path guarded by !defined(C2PULSE)",
+    ("native/base/femu_utf8.c", "femu_utf8_count_utf16_units"): "SIMD fast path guarded by !defined(C2PULSE)",
+    ("native/functions/femu_eventarc_segments.h", "femu_ea_find_byte"): "memchr fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",
+    ("native/functions/femu_fn_database.h", "fn_database_star"): "SIMD fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",
+    ("native/functions/femu_fn_database.h", "fn_database_tail"): "SIMD fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",
+    ("native/json/femu_json.c", "scan_json_plain_run"): "SIMD fast path guarded by !defined(C2PULSE)",
+    ("native/pubsub/femu_ps_core_rules.h", "femu_ps_project_shape"): "SIMD fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",
+    ("native/pubsub/femu_ps_core_rules.h", "femu_ps_core_find"): "SIMD fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",
+    ("native/pubsub/femu_ps_core_rules.h", "femu_ps_name_split_at"): "SIMD fast path guarded by !defined(C2PULSE) && !defined(FEMU_SCALAR_SCANS)",
+    ("native/services/femu_appcheck_text_out.h", "femu_appcheck_hex"): "unused-parameter silencer (void)out_len under !C2PULSE",
+    ("native/services/femu_auth_name_scan.h", "femu_auth_key_text"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_name_scan.h", "femu_auth_wipe"): "unused-parameter silencer (void)cap under !C2PULSE",
+    ("native/services/femu_auth_oidc_text.h", "femu_oidc_attribute"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_quota_rules.h", "femu_auth_quota_compact"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_quota_rules.h", "femu_auth_quota_scan"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_shape_scan.h", "femu_auth_ascii_upper_copy"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_text_out.h", "femu_auth_owner_prefix_text"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_text_out.h", "femu_auth_uuid4_text"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_text_out.h", "femu_auth_base62_id"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_widget_query.h", "femu_auth_widget_decode"): "unused-parameter silencer under !C2PULSE",
+}
+NOT_MACRO_FN = NOT_A_NAME | {"if", "else", "for", "while", "switch", "do", "return", "sizeof", "_Alignof", "alignof", "typeof", "__typeof__"}
+MACRO_DEF = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(?:\([^)]*\)[ \t]*|[ \t]+)((?:[^\n]*\\\r?\n)*[^\n]*)", re.M)
+MACRO_FN_SIG = re.compile(r"([A-Za-z_#][\w#]*)\s*\([^;{}]*\)\s*(?:_[a-z_]+\s*\([^;{}]*\)\s*)*\{")
+SHELL_OPEN = re.compile(r"^(?:if|case|for|while|until)\b")
+SHELL_CLOSE = re.compile(r"^(?:fi|esac|done)\b")
+
+
+def include_dirs_from_registry(text=None):
+    """Extract -I<dir> include directories from scripts/verify-pal.sh in declaration order."""
+    if text is None:
+        registry = ROOT / REGISTRY
+        if not registry.is_file():
+            return []
+        text = registry.read_text(errors="replace")
+    dirs = []
+    for line in text.replace("\\\n", " ").splitlines():
+        clean = re.sub(r"(^|[ \t])#.*$", "", line).strip()
+        if clean.startswith("INC="):
+            for match in re.finditer(r"-I([^\s\"']+)", clean):
+                if match[1] not in dirs:
+                    dirs.append(match[1])
+    return dirs
+
+
+def included(path, by_name=None, include_dirs=None):
+    """Resolve the headers a file includes directly or transitively using include-path order.
+
+    A relative include resolves against the including file's directory first, then the registry's -I paths in order.
+    If multiple headers match the same include path across -I directories, or an unqualified include cannot be
+    resolved uniquely and matches multiple repository headers, fail rather than guessing which one PAL translates."""
     if by_name is None:
         by_name = {}
+    if include_dirs is None:
+        include_dirs = include_dirs_from_registry()
     if not by_name:
         files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "*.h"], cwd=ROOT, text=True)
         for header in files.split():
             by_name.setdefault(Path(header).name, []).append(header)
+    all_headers = {h for hs in by_name.values() for h in hs}
     seen, waiting = set(), [path]
     while waiting:
-        file = ROOT / waiting.pop()
-        for name in INCLUDE.findall(file.read_text(errors="replace")) if file.is_file() else ():
-            for header in by_name.get(name, ()):
-                if header not in seen:
-                    seen.add(header)
-                    waiting.append(header)
+        current = waiting.pop()
+        file = ROOT / current
+        if not file.is_file():
+            continue
+        cur_dir = posixpath.dirname(current)
+        for inc_path in INCLUDE.findall(file.read_text(errors="replace")):
+            resolved = None
+            rel = posixpath.normpath(posixpath.join(cur_dir, inc_path)) if cur_dir else posixpath.normpath(inc_path)
+            if rel in all_headers:
+                resolved = rel
+            else:
+                hits = []
+                for inc_dir in include_dirs:
+                    cand = posixpath.normpath(posixpath.join(inc_dir, inc_path))
+                    if cand in all_headers and cand not in hits:
+                        hits.append(cand)
+                if len(hits) > 1:
+                    sys.exit(f"check-proved-c: ambiguous header include \"{inc_path}\" in {current}: matches {', '.join(hits)}")
+                if len(hits) == 1:
+                    resolved = hits[0]
+                elif "/" not in inc_path:
+                    cands = by_name.get(inc_path, [])
+                    if len(cands) > 1:
+                        sys.exit(f"check-proved-c: ambiguous header include \"{inc_path}\" in {current}: matches {', '.join(cands)}")
+                    if len(cands) == 1:
+                        resolved = cands[0]
+            if resolved and resolved not in seen:
+                seen.add(resolved)
+                waiting.append(resolved)
     return seen
 
 
-def proved(all_functions):
+def registry_entries(kernels_tsv=None):
+    """Parse unconditional verify_kernel registrations from scripts/verify-pal.sh.
+
+    Rejects any verify_kernel call inside a shell conditional/loop/case/block, guarded by &&/||/;, or outside the
+    femu-registry-begin .. femu-registry-end markers when those markers are present. When `kernels_tsv` is given,
+    cross-checks that the runtime list emitted by verify-pal.sh matches the registry exactly."""
+    raw = (ROOT / REGISTRY).read_text().replace("\\\n", " ")
+    lines = raw.splitlines()
+    has_markers = any(line.strip().startswith("# femu-registry-begin") for line in lines)
+    in_registry = not has_markers
+    shell_depth = 0
+    brace_depth = 0
+    entries = []
+    seen_labels = set()
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("# femu-registry-begin"):
+            in_registry = True
+            continue
+        if stripped.startswith("# femu-registry-end"):
+            in_registry = False
+            continue
+        clean = re.sub(r"(^|[ \t])#.*$", "", line).strip()
+        if not clean:
+            continue
+        # Skip the function definition itself.
+        unquoted = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "", clean)
+        if re.match(r"^verify_kernel\s*\(\s*\)", clean):
+            brace_depth += unquoted.count("{") - unquoted.count("}")
+            continue
+        if brace_depth > 0:
+            brace_depth += unquoted.count("{") - unquoted.count("}")
+            if "verify_kernel" in clean and re.search(r"\bverify_kernel\s+\"", clean):
+                sys.exit(f"check-proved-c: {REGISTRY}:{lineno}: verify_kernel inside a shell block or function")
+            continue
+        if "verify_kernel" in clean and re.search(r"\bverify_kernel\s+\"", clean):
+            if not in_registry:
+                sys.exit(f"check-proved-c: {REGISTRY}:{lineno}: verify_kernel outside femu-registry-begin/end")
+            if shell_depth > 0:
+                sys.exit(f"check-proved-c: {REGISTRY}:{lineno}: verify_kernel inside a shell conditional or loop")
+            if not re.match(r'^verify_kernel "([^"]+)" "([^"]+)"([^\n;&|]*)$', clean):
+                sys.exit(f"check-proved-c: {REGISTRY}:{lineno}: guarded or compound verify_kernel line: {clean}")
+            match = re.match(r'^verify_kernel "([^"]+)" "([^"]+)"([^\n]*)$', clean)
+            label, path, names = match[1], match[2], match[3].split()
+            if label in seen_labels:
+                sys.exit(f"check-proved-c: duplicate PAL label in {REGISTRY}: {label}")
+            seen_labels.add(label)
+            entries.append((label, path, names))
+            continue
+        # Track shell control-flow nesting across non-comment statements.
+        for part in unquoted.split(";"):
+            tok = part.strip()
+            if not tok:
+                continue
+            if SHELL_CLOSE.match(tok):
+                shell_depth = max(0, shell_depth - 1)
+            elif SHELL_OPEN.match(tok):
+                shell_depth += 1
+            elif tok.endswith("{") or tok == "{":
+                brace_depth += 1
+            elif tok.startswith("}"):
+                brace_depth = max(0, brace_depth - 1)
+    if kernels_tsv is not None:
+        tsv_entries = []
+        for lineno, line in enumerate(Path(kernels_tsv).read_text().splitlines(), 1):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) != 3:
+                sys.exit(f"check-proved-c: {kernels_tsv}:{lineno}: expected 3 tab-separated columns")
+            tsv_entries.append((parts[0], parts[1], parts[2].split()))
+        reg_map = {(lbl, p): set(fns) for lbl, p, fns in entries}
+        tsv_map = {(lbl, p): set(fns) for lbl, p, fns in tsv_entries}
+        if reg_map != tsv_map:
+            only_reg = sorted(set(reg_map) - set(tsv_map))
+            only_tsv = sorted(set(tsv_map) - set(reg_map))
+            diff_fns = sorted(k for k in set(reg_map) & set(tsv_map) if reg_map[k] != tsv_map[k])
+            details = []
+            if only_reg:
+                details.append(f"missing from kernels.tsv: {only_reg[:5]}")
+            if only_tsv:
+                details.append(f"extra in kernels.tsv: {only_tsv[:5]}")
+            if diff_fns:
+                details.append(f"function mismatch: {diff_fns[:5]}")
+            sys.exit(f"check-proved-c: {REGISTRY} does not match {kernels_tsv}: {'; '.join(details)}")
+    return entries
+
+
+def proved(all_functions, kernels_tsv=None):
     """What the registry names. A kernel registered with a .c file may lie in a header that the file includes."""
     found, headers, by_name = set(), {}, {}
-    text = re.sub(r"(?m)(^|[ \t])#.*$", "", (ROOT / REGISTRY).read_text().replace("\\\n", " "))
-    for path, names in re.findall(r'^verify_kernel "[^"]*" "([^"]+)"([^\n]*)', text, re.M):
+    inc_dirs = include_dirs_from_registry()
+    for _, path, names in registry_entries(kernels_tsv=kernels_tsv):
         if not path.startswith(("native/", "tools/")):
             continue
-        for name in names.split():
+        for name in names:
             if (path, name) in all_functions:
                 found.add((path, name))
                 continue
             if path not in headers:
-                headers[path] = included(path, by_name)
+                headers[path] = included(path, by_name, include_dirs=inc_dirs)
             places = {(header, name) for header in headers[path]} & all_functions
             if not places:
                 sys.exit(f"check-proved-c: registered for PAL but not found: {path}: {name}")
@@ -319,7 +491,11 @@ def read_exceptions():
         path, names, reason = (line.split("\t") + ["", ""])[:3]
         if len(reason.strip()) < 20:
             sys.exit(f"{EXCEPTIONS}:{number}: say why there is no contract and what checks the function instead")
-        rows.update({(path, name): reason for name in names.split()})
+        for name in names.split():
+            key = (path, name)
+            if key in rows:
+                sys.exit(f"{EXCEPTIONS}:{number}: duplicate exception entry: {path}: {name}")
+            rows[key] = reason
     return rows
 
 
@@ -399,6 +575,8 @@ def miscategorized(exceptions, bodies=None):
             text = texts[path]
             params = re.findall(rf"\b{re.escape(name)}\s*\(([^;{{]*?)\)\s*\{{", text)
         wrappers = by_category.get(kind, set()) - {name}
+        if kind == "alloc":
+            wrappers |= ALLOC_APIS
 
         def calls(body):
             return set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", body))
@@ -447,6 +625,37 @@ def contract_of(text, name):
 
 
 DETACHED = re.compile(r"[;{}]\s*(_(?:ensures|requires|preserves|decreases|invariant))\s*\(")
+PROHIBITED_MEM = re.compile(r"\b(memcpy|memmove)\s*\(")
+TRAILING_CONJ = re.compile(r"/\\[ \t]*$", re.M)
+
+
+def prohibited_mem_calls(contracts, bodies):
+    """Registered PAL kernels calling memcpy/memmove directly: translation may pass, but prove-kernel fails because
+    no registered kernel proves memcpy/memmove. Use a proved byte copy loop instead."""
+    for path, name in sorted(contracts):
+        for body in bodies.get(path, {}).get(name, []):
+            match = PROHIBITED_MEM.search(body)
+            if match:
+                yield path, name, match[1]
+                break
+
+
+def trailing_conjunctions():
+    """`_include_pulse(...)` blocks with `/\\` at end of line: the C preprocessor consumes the trailing backslash as
+    line continuation, silently turning logical conjunction into division."""
+    files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "native", "tools"], cwd=ROOT, text=True)
+    for path in files.splitlines():
+        if not path.endswith((".c", ".h", ".inc")) or "/generated/" in path or not (ROOT / path).is_file():
+            continue
+        text = (ROOT / path).read_text(errors="replace")
+        if "_include_pulse" not in text:
+            continue
+        for match in re.finditer(r"\b_include_pulse\s*\(", text):
+            end = pal_block_end(text, match.end() - 1, path, True)
+            block = text[match.start():end]
+            hit = TRAILING_CONJ.search(block)
+            if hit:
+                yield path, text.count("\n", 0, match.start() + hit.start()) + 1
 
 
 def detached():
@@ -478,10 +687,180 @@ def clauses(head, keyword):
     return out
 
 
+def c2pulse_in_kernel_bodies(contracts):
+    """Find registered kernels whose body contains a C2PULSE preprocessor conditional.
+
+    A C2PULSE branch inside a proved kernel body splits what PAL verifies from what the compiler ships.
+    Move harmless compiler hints (like asm barriers) into a macro outside the body that expands to nothing under C2PULSE."""
+    by_file = {}
+    for path, name in contracts:
+        by_file.setdefault(path, set()).add(name)
+    hits = {}
+    for path, target_names in sorted(by_file.items()):
+        file = ROOT / path
+        if not file.is_file():
+            continue
+        source = file.read_text(errors="replace")
+        if "C2PULSE" not in source:
+            continue
+        blank = lambda match: " " + "\n" * match[0].count("\n")
+        text = re.sub(COMMENTS, blank, source, flags=re.S)
+        c2_lines = sorted(
+            text.count("\n", 0, m.start()) + 1
+            for m in C2PULSE_DIRECTIVE.finditer(text)
+            if re.search(r"\bC2PULSE\b", m.group(0))
+        )
+        if not c2_lines:
+            continue
+        braces = parens = groups = 0
+        name = candidate = opened = None
+        assigned = False
+        previous = ""
+        for token in TOP_LEVEL_TOKEN.finditer(text):
+            word = token[0]
+            if word.lstrip().startswith("#"):
+                continue
+            if word == "{":
+                if braces == 0 and parens == 0 and name and not assigned:
+                    opened = (name, text.count("\n", 0, token.start()) + 1)
+                braces += 1
+            elif word == "}":
+                braces -= 1
+                if braces == 0 and opened:
+                    end_line = text.count("\n", 0, token.start()) + 1
+                    fn, start_line = opened
+                    if fn in target_names:
+                        inside = [ln for ln in c2_lines if start_line <= ln <= end_line]
+                        if inside:
+                            hits.setdefault((path, fn), []).extend(inside)
+                    opened = None
+            if braces or word in "{};":
+                if not braces:
+                    name = candidate = None
+                    groups = 0
+                    assigned = False
+            elif word == "(":
+                if name is None and candidate not in NOT_A_NAME and (parens == 0 or (parens == 1 and candidate)):
+                    name = candidate
+                groups += parens == 0
+                parens += 1
+            elif word == ")":
+                parens -= 1
+                candidate = None if parens else candidate
+            elif word == "*" and previous == "(" and parens == 1 and groups == 1:
+                name = candidate = None
+            elif word == "=":
+                assigned = assigned or parens == 0
+            elif word != "*" and (parens == 0 or name is None):
+                candidate = word
+            previous = word
+    return hits
+
+
+def pal_macro_names():
+    """Macro names defined in native/runtime/pal.h (excluding `assert`, which pal.h itself overrides under C2PULSE)."""
+    pal_file = ROOT / PAL_HEADER
+    if not pal_file.is_file():
+        return set()
+    names = set(re.findall(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", pal_file.read_text(errors="replace"), re.M))
+    names.discard("assert")
+    return names
+
+
+def _source_files():
+    files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "native", "tools"], cwd=ROOT, text=True)
+    return [path for path in files.splitlines()
+            if path.endswith((".c", ".h", ".inc")) and "/generated/" not in path and (ROOT / path).is_file()]
+
+
+def pal_macro_overrides(files=None):
+    """Detect #undef or #define of any macro defined in native/runtime/pal.h outside pal.h itself."""
+    macros = pal_macro_names()
+    if not macros:
+        return
+    if files is None:
+        files = _source_files()
+    directive_re = re.compile(r"^[ \t]*#[ \t]*(define|undef)[ \t]+([A-Za-z_]\w*)", re.M)
+    blank = lambda m: " " + "\n" * m[0].count("\n")
+    for path in files:
+        if path == PAL_HEADER:
+            continue
+        text = re.sub(COMMENTS, blank, (ROOT / path).read_text(errors="replace"), flags=re.S)
+        for match in directive_re.finditer(text):
+            if match[2] in macros:
+                yield path, text.count("\n", 0, match.start()) + 1, match[1], match[2]
+
+
+def macro_defined_functions(files=None):
+    """Detect #define macros outside pal.h whose expansion contains a C function definition."""
+    if files is None:
+        files = _source_files()
+    blank = lambda m: " " + "\n" * m[0].count("\n")
+    for path in files:
+        if path == PAL_HEADER:
+            continue
+        raw = (ROOT / path).read_text(errors="replace")
+        if "{" not in raw or "define" not in raw:
+            continue
+        text = re.sub(COMMENTS, blank, raw, flags=re.S)
+        for match in MACRO_DEF.finditer(text):
+            macro_name = match[1]
+            body = match[2].replace("\\\n", " ")
+            if "{" not in body:
+                continue
+            for sig in MACRO_FN_SIG.finditer(body):
+                fn = sig[1]
+                if fn in NOT_MACRO_FN:
+                    continue
+                before = body[:sig.start()].rstrip()
+                if before and (before[-1] in "*)" or re.search(r"[A-Za-z_#][\w#]*$", before)):
+                    prev = re.search(r"([A-Za-z_]\w*)$", before)
+                    if not prev or prev[1] not in {"return", "else", "do"}:
+                        yield path, text.count("\n", 0, match.start()) + 1, macro_name, fn
+                        break
+
+
+def check_preprocessed(path, expected_names, include_dirs=None, defines=None):
+    """Cross-check function definitions in a translation unit after `clang -E` against `expected_names`.
+
+    Uses preprocessor line markers to restrict checking to definitions originating from `path` itself (not included
+    headers). Returns (only_in_preprocessed, only_in_lint). Catches macro-generated functions and redefined macros
+    that a source-level scanner would miss."""
+    if include_dirs is None:
+        include_dirs = include_dirs_from_registry()
+    clang = "/usr/bin/clang" if Path("/usr/bin/clang").is_file() else "clang"
+    cmd = [clang, "-E"]
+    for inc_dir in include_dirs:
+        cmd.extend(["-I", str(ROOT / inc_dir)])
+    for define in defines or ():
+        cmd.extend(["-D", define])
+    target = (ROOT / path).resolve()
+    cmd.append(str(ROOT / path))
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.exit(f"check-proved-c: clang -E failed for {path}: {proc.stderr.strip()}")
+    kept = []
+    in_target = True
+    marker = re.compile(r'^#\s+\d+\s+"([^"]+)"')
+    for line in proc.stdout.splitlines():
+        m = marker.match(line)
+        if m:
+            src = m[1]
+            in_target = (src == path) or (not src.startswith("<") and (ROOT / src).resolve() == target)
+            continue
+        if in_target:
+            kept.append(line)
+    clean = LINE.sub("", re.sub(COMMENTS, " ", "\n".join(kept), flags=re.S))
+    pp_names = set(definitions(clean, f"{path} (preprocessed)"))
+    expected = set(expected_names)
+    return sorted(pp_names - expected), sorted(expected - pp_names)
+
+
 def weak(contracts):
     """Registered kernels whose proof says nothing a caller can rely on: no _ensures, only `true`/`x == x`, only a
     bound of the result by a constant, or a _requires that is false. Memory safety alone is not counted as proved."""
     texts, headers, by_name = {}, {}, {}
+    inc_dirs = include_dirs_from_registry()
 
     def text(path):
         if path not in texts:
@@ -493,7 +872,7 @@ def weak(contracts):
         if "_ensures" not in head:
             # The contract may sit on the declaration in a header that the file includes.
             if path not in headers:
-                headers[path] = sorted(included(path, by_name))
+                headers[path] = sorted(included(path, by_name, include_dirs=inc_dirs))
             for header in headers[path]:
                 if "_ensures" in (other := contract_of(text(header), name)):
                     head = other
@@ -507,10 +886,13 @@ def weak(contracts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--prune", action="store_true", help="take out of the legacy list what is proved or gone")
+    parser.add_argument("--kernels-tsv", help="cross-check verify-pal.sh registrations against a runtime kernels.tsv")
+    parser.add_argument("--check-preprocessed", action="append", default=[],
+                        help="also compare function definitions in this file against clang -E output")
     args = parser.parse_args()
     bodies = {}
     all_functions, exceptions = defined(bodies), read_exceptions()
-    contracts = proved(all_functions)
+    contracts = proved(all_functions, kernels_tsv=args.kernels_tsv)
     legacy = read_legacy((ROOT / LEGACY).read_text())
     open_functions = all_functions - contracts
     if args.prune:
@@ -559,6 +941,43 @@ def main():
         print(f"check-proved-c: {path}:{line}: this {clause} follows a `;`, `{{` or `}}`, so it belongs to no function or "
               "loop and PAL ignores it (remove the stray `;` before it)", file=sys.stderr)
         failed = True
+    for path, name, call in prohibited_mem_calls(contracts, bodies):
+        print(f"check-proved-c: {path}: {name} calls {call}() inside a registered PAL kernel "
+              "(replace with a proved copy loop so prove-kernel does not fail)", file=sys.stderr)
+        failed = True
+    for path, line in trailing_conjunctions():
+        print(f"check-proved-c: {path}:{line}: trailing `/\\` at end of line inside _include_pulse "
+              "(C preprocessor treats trailing `\\` as line continuation; move `/\\` to start of next line)", file=sys.stderr)
+        failed = True
+    c2pulse_hits = c2pulse_in_kernel_bodies(contracts)
+    for (path, name), lines in sorted(c2pulse_hits.items()):
+        if (path, name) not in C2PULSE_BODY_ALLOWLIST:
+            line_list = ", ".join(str(ln) for ln in lines)
+            print(f"check-proved-c: {path}: {name} has a C2PULSE conditional inside its body (line {line_list}); "
+                  "do not split proved and shipped bodies (move harmless compiler hints to a macro outside the body)",
+                  file=sys.stderr)
+            failed = True
+    for (path, name) in sorted((set(C2PULSE_BODY_ALLOWLIST) & contracts) - set(c2pulse_hits)):
+        print(f"check-proved-c: stale C2PULSE_BODY_ALLOWLIST entry (no C2PULSE in body anymore): {path}: {name}",
+              file=sys.stderr)
+        failed = True
+    source_files = _source_files()
+    for path, line, directive, macro in pal_macro_overrides(source_files):
+        print(f"check-proved-c: {path}:{line}: #{directive} {macro} overrides a macro from {PAL_HEADER}",
+              file=sys.stderr)
+        failed = True
+    for path, line, macro, fn in macro_defined_functions(source_files):
+        print(f"check-proved-c: {path}:{line}: macro {macro} defines function {fn} (write the function directly so "
+              "check-proved-c can inspect it)", file=sys.stderr)
+        failed = True
+    inc_dirs = include_dirs_from_registry()
+    for pp_path in args.check_preprocessed:
+        expected_names = {name for p, name in all_functions if p == pp_path}
+        only_pp, _ = check_preprocessed(pp_path, expected_names, include_dirs=inc_dirs)
+        if only_pp:
+            print(f"check-proved-c: {pp_path}: clang -E defined functions missing from lint scan: {', '.join(only_pp)}",
+                  file=sys.stderr)
+            failed = True
     weak_now = set(weak(contracts))
     weak_allowed = read_legacy((ROOT / WEAK).read_text()) if (ROOT / WEAK).is_file() else set()
     if args.prune:

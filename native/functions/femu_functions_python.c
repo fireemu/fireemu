@@ -1,6 +1,8 @@
+#include "femu_fn_core_paths.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "femu_fn_core_rules.h"
 #include "femu_process_group.h"
 #include "femu_functions_python.h"
 #include <ctype.h>
@@ -40,13 +42,7 @@ void femu_python_argv(femu_python_env_t *env, char *script, char *source, char *
   argv[6] = NULL;
 }
 
-static char *trim_line(char *line) {
-  while (isspace((unsigned char)*line)) ++line;
-  size_t n = strlen(line);
-  while (n && isspace((unsigned char)line[n - 1])) line[--n] = 0;
-  return line;
-}
-
+/* The line without surrounding white space (in place). */
 static bool run_probe(const char *source, const char *python, const char *display, FILE *out, FILE *err, int *status,
                       char *error, size_t cap) {
   char sandbox[PATH_MAX] = "/tmp/fireemu-py-probe-XXXXXX";
@@ -83,7 +79,7 @@ static bool run_probe(const char *source, const char *python, const char *displa
   pid_t child = femu_win_spawn(python, args, env, source, input, output, diagnostic);
   if (child < 0) goto done;
   ULONGLONG start = GetTickCount64();
-  while (GetTickCount64() - start < 30000 && _filelengthi64(output) <= 65536 && _filelengthi64(diagnostic) <= 65536) {
+  while (femu_fn_probe_within(GetTickCount64() - start, _filelengthi64(output), _filelengthi64(diagnostic))) {
     if (waitpid(child, status, WNOHANG) == child) { ok = true; goto done; }
     Sleep(10);
   }
@@ -131,7 +127,7 @@ static bool run_probe(const char *source, const char *python, const char *displa
     }
     if (rc < 0 && errno != EINTR) break;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    if (now.tv_sec - start.tv_sec > 30 || (now.tv_sec - start.tv_sec == 30 && now.tv_nsec >= start.tv_nsec)) {
+    if (femu_fn_probe_timed_out(start.tv_sec, start.tv_nsec, now.tv_sec, now.tv_nsec, 30)) {
       kill(-child, SIGKILL);
       while (waitpid(child, status, 0) < 0 && errno == EINTR) {}
       snprintf(error, cap, "the interpreter %s did not answer within 30 seconds", display);
@@ -161,7 +157,7 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
   if (!error || !cap) return false;
   *error = 0;
   *env = (femu_python_env_t){0};
-  bool declared = runtime && !strncmp(runtime, "python3", 7);
+  bool declared = runtime && femu_fn_starts_with((const uint8_t *)runtime, strlen(runtime), (const uint8_t *)"python3", 7);
   char bin[32];
   snprintf(bin, sizeof bin, "python3%s%s", declared ? "." : "", declared ? runtime + 7 : "");
   struct stat st;
@@ -194,14 +190,14 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
   char *fields[] = {env->version, env->sdk, env->admin};
   char line[2048], detail[2052] = "";
   for (size_t i = 0; i < 3 && fgets(line, sizeof line, out); ++i)
-    snprintf(fields[i], sizeof env->version, "%s", trim_line(line));
+    snprintf(fields[i], sizeof env->version, "%s", line + trim_line((uint8_t *)line, strlen(line)).start);
   if (declared && *env->version && strcmp(env->version, bin + 6)) {
     snprintf(error, cap, "the virtual environment %s runs Python %s, but the runtime %s needs Python %s. Recreate it with '%s -m venv venv' and install the requirements again",
              env->venv, env->version, runtime, bin + 6, bin);
   } else if (!WIFEXITED(status) || WEXITSTATUS(status) || !*env->version || !*env->sdk) {
     rewind(err);
     while (fgets(line, sizeof line, err)) {
-      char *s = trim_line(line);
+      char *s = line + trim_line((uint8_t *)line, strlen(line)).start;
       if (*s) snprintf(detail, sizeof detail, " (%s)", s);
     }
     snprintf(error, cap, "Failed to find location of Firebase Functions SDK. Did you forget to run '. \"%s/bin/activate\" && %s -m pip install -r requirements.txt'?%s",

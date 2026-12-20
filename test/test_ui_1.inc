@@ -12,7 +12,9 @@
 #include "femu_product_registry.h"
 #include "femu_ui.h"
 #include "femu_ui_console.h"
+#include "femu_ui_request.h"
 #include "femu_ui_assets.h"
+#include "femu_ui_asset_render.h"
 
 #define FEMU_TEST_SUITES_UI_1(X)  \
   X(test_ui_1_asset_resolve)      \
@@ -348,6 +350,55 @@ static FEMU_TEST_NOINLINE void test_ui_1_pure_checks(void) {
                                       "a/.%2E", "a%2f..%2fb", "a%2F.%2Fb", "a/..%2f", "a%2f..", "%2e"};
   for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
     CHECK(!femu_ui_forward_path_ok(femu_slice_from_cstr(k_bad[i])));
+  }
+  FILE *rows = fopen("verification/pict/ui-request.tsv", "r");
+  CHECK(rows != NULL);
+  char line[160];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  size_t tested = 0U;
+  while (fgets(line, sizeof(line), rows)) {
+    char *col[5];
+    CHECK(split_tsv_cols(line, col, 5U) == 4U);
+    const char *left = !strcmp(col[0], "rooted") ? "/" : !strcmp(col[0], "nested") ? "a/b%2F" : "";
+    const char *right = !strcmp(col[2], "slash") ? "/x" : !strcmp(col[2], "upper") ? "%2Fx" :
+                        !strcmp(col[2], "lower") ? "%2fx" : "";
+    static const struct { const char *name; const char *text; bool accepted; } segments[] = {
+        {"empty", "", true}, {"dot", ".", false}, {"encoded", "%2E", false}, {"parent", "..", false},
+        {"mixed", "%2e.", false}, {"triple", ".%2E.", true}, {"suffix", ".x", true}, {"bad", "%2", true},
+        {"plus", "+.", true}, {"doubled", "%252e", true}};
+    size_t index = 0U;
+    while (index < sizeof(segments) / sizeof(segments[0]) && strcmp(col[1], segments[index].name)) index++;
+    CHECK(index < sizeof(segments) / sizeof(segments[0]));
+    char path[64];
+    int written = snprintf(path, sizeof(path), "%s%s%s", left, segments[index].text, right);
+    CHECK(written >= 0 && (size_t)written < sizeof(path));
+    CHECK(femu_ui_forward_path_ok(femu_slice_from_cstr(path)) == segments[index].accepted);
+
+    static const struct { const char *kind; const char *tail; size_t equal; size_t end; } fields[] = {
+        {"bare", "k", 1U, 1U}, {"empty", "k=", 1U, 2U}, {"full", "k=a%2Fb", 1U, 7U},
+        {"double", "k=a&k=b", 1U, 3U}, {"trailing", "&", 0U, 0U}, {"extra", "k=a=b&z", 1U, 5U}};
+    index = 0U;
+    while (index < sizeof(fields) / sizeof(fields[0]) && strcmp(col[3], fields[index].kind)) index++;
+    CHECK(index < sizeof(fields) / sizeof(fields[0]));
+    written = snprintf(path, sizeof(path), "%s%s", left, fields[index].tail);
+    CHECK(written >= 0 && (size_t)written < sizeof(path));
+    size_t equal = SIZE_MAX, base = strlen(left);
+    size_t end = femu_ui_query_field((const uint8_t *)path, (size_t)written, base, &equal);
+    CHECK(equal == base + fields[index].equal && end == base + fields[index].end);
+    ++tested;
+  }
+  CHECK(!ferror(rows) && fclose(rows) == 0 && tested == 60U);
+  size_t required;
+  CHECK(femu_ui_output_size(SIZE_MAX - 2U, 1U, SIZE_MAX, &required) && required == SIZE_MAX);
+  CHECK(!femu_ui_output_size(SIZE_MAX - 1U, 1U, SIZE_MAX, &required) && required == 0U);
+  CHECK(!femu_ui_output_size(0U, SIZE_MAX, SIZE_MAX, &required) && required == 0U);
+  CHECK(!femu_ui_output_size(0U, 0U, 0U, &required) && required == 0U);
+  CHECK(femu_ui_output_size(0U, 0U, 1U, &required) && required == 1U);
+  for (unsigned c = 0U; c < 256U; c++) {
+    uint8_t sample[] = {0U, 'a', (uint8_t)c, 'b'};
+    bool escape = c < 32U || c == '"' || c == '\\';
+    CHECK(femu_ui_literal_end(sample, 4U, 1U) == (escape ? 2U : 4U));
+    CHECK(femu_ui_literal_end(sample, 4U, 4U) == 4U);
   }
 }
 
@@ -2734,6 +2785,53 @@ static FEMU_TEST_NOINLINE void test_ui_1_asset_edges(void) {
   CHECK(femu_ui_render_index(k_two, 2U, femu_slice_from_cstr("<"), femu_slice_from_cstr("n"), &arena, &out));
   static const char k_want[] = "x<script nonce=\"n\">window.__FIREEMU__ = \\u003c;</script></head>";
   CHECK(out.len == sizeof(k_want) - 1U && memcmp(out.ptr, k_want, out.len) == 0);
+  static const char *const names[] = {"root", "index", "marker", "parent", "doubledot", "known", "missing", "directory", "encoded", "dotted_dir"};
+  static const char *const paths[] = {"", "index.html", "fireemu-ui.json", "a/../b", "a..b", "a.js", "b.js", "b.js/", "%2e%2e", "a.b/c"};
+  static const char *const prefixes[] = {"none", "slash", "many"};
+  static const char *const slashes[] = {"", "/", "////"};
+  static const char *const shapes[] = {"both", "first", "missing", "short"};
+  static const char *const pages[] = {"x</head>y</head>", "</head>x", "headless", "</head"};
+  static const char *const configs[] = {"blank", "plain", "lt", "script"};
+  static const char *const raw[] = {"", "{}", "<", "\"</script><b>\""};
+  static const char *const escaped[] = {"", "{}", "\\u003c", "\"\\u003c/script>\\u003cb>\""};
+  static const char *const nonces[] = {"absent", "short", "normal"};
+  static const char *const tokens[] = {"", "x", "0123456789abcdef0123456789abcdef"};
+  static const femu_ui_asset_kind_t kinds[] = {FEMU_UI_ASSET_INDEX, FEMU_UI_ASSET_INDEX, FEMU_UI_ASSET_NOT_FOUND,
+      FEMU_UI_ASSET_NOT_FOUND, FEMU_UI_ASSET_NOT_FOUND, FEMU_UI_ASSET_FILE, FEMU_UI_ASSET_NOT_FOUND,
+      FEMU_UI_ASSET_INDEX, FEMU_UI_ASSET_INDEX, FEMU_UI_ASSET_INDEX};
+  FILE *fp = fopen("verification/pict/ui-asset-input.tsv", "r");
+  CHECK(fp != NULL);
+  char line[256], *cols[6];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp)) {
+    CHECK(split_tsv_cols(line, cols, 6U) == 5U);
+    int name = s3_pick(cols[0], names, 10U), lead = s3_pick(cols[1], prefixes, 3U);
+    int page = s3_pick(cols[2], shapes, 4U), cfg = s3_pick(cols[3], configs, 4U), key = s3_pick(cols[4], nonces, 3U);
+    CHECK(name >= 0 && lead >= 0 && page >= 0 && cfg >= 0 && key >= 0);
+    char path[64], want[256];
+    int n = snprintf(path, sizeof(path), "%s%s", slashes[lead], paths[name]);
+    CHECK(n >= 0 && (size_t)n < sizeof(path));
+    idx = SIZE_MAX;
+    CHECK(femu_ui_asset_resolve(femu_slice_from_cstr(path), k_two, 2U, &idx) == kinds[name]);
+    CHECK(idx == (kinds[name] == FEMU_UI_ASSET_FILE ? 1U : SIZE_MAX));
+    femu_ui_bundle_file_t file = {"index.html", (const uint8_t *)pages[page], strlen(pages[page])};
+    CHECK(femu_ui_render_index(&file, 1U, femu_slice_from_cstr(raw[cfg]), femu_slice_from_cstr(tokens[key]), &arena, &out));
+    const char *cut = strstr(pages[page], "</head>");
+    if (!cut) cut = pages[page];
+    n = snprintf(want, sizeof(want), "%.*s<script nonce=\"%s\">window.__FIREEMU__ = %s;</script>%s",
+                 (int)(cut - pages[page]), pages[page], tokens[key], escaped[cfg], cut);
+    CHECK(n >= 0 && (size_t)n < sizeof(want) && out.len == (size_t)n && memcmp(out.ptr, want, out.len) == 0);
+    rows++;
+  }
+  CHECK(!ferror(fp) && rows >= 40U);
+  fclose(fp);
+  size_t total = 0U;
+  CHECK(femu_ui_index_length(0U, 0U, 0U, 0U, 48U, &total) && total == 48U);
+  CHECK(!femu_ui_index_length(0U, 0U, 0U, 0U, 47U, &total));
+  CHECK(femu_ui_index_length(SIZE_MAX - 55U, 1U, 1U, 1U, SIZE_MAX, &total) && total == SIZE_MAX);
+  CHECK(!femu_ui_index_length(SIZE_MAX - 54U, 1U, 1U, 1U, SIZE_MAX, &total));
+  CHECK(!femu_ui_index_length(1U, 1U, SIZE_MAX / 5U, SIZE_MAX / 5U, SIZE_MAX, &total));
   femu_arena_destroy(&arena);
 }
 

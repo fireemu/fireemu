@@ -3,11 +3,10 @@
 
 #include "femu_functions.h"
 
-typedef struct {
-  uint32_t pending;
-  uint32_t retry_waiting;
-  uint32_t tasks_in_flight;
-} femu_fn_activity_t;
+#include "femu_fn_core_stats.h"
+
+_Static_assert(FEMU_FN_EV_PENDING == 0 && FEMU_FN_EV_LEASED == 1 && FEMU_FN_EV_RETRY_WAITING == 3,
+               "Activity counters depend on the event state values");
 
 static inline uint32_t femu_fn_outbox_event_count(uint32_t active_count, uint32_t tasks_in_flight)
   _requires(active_count <= FEMU_FN_MAX_ACTIVE_RECORDS && tasks_in_flight <= active_count)
@@ -21,12 +20,7 @@ static inline femu_fn_activity_t femu_fn_active_records(const femu_fn_outbox_t *
   femu_fn_activity_t activity = {0};
   for (uint32_t i = 0U; i < box->active_count; i++) {
     const femu_fn_event_record_t *event = &box->active[i];
-    if (event->task_dispatch) {
-      activity.tasks_in_flight++;
-    } else {
-      activity.pending += event->state == FEMU_FN_EV_PENDING || event->state == FEMU_FN_EV_LEASED;
-      activity.retry_waiting += event->state == FEMU_FN_EV_RETRY_WAITING;
-    }
+    activity = femu_fn_tally_activity(activity, event->task_dispatch, (uint32_t)event->state);
   }
   return activity;
 }

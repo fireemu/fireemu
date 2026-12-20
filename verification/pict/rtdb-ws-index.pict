@@ -1,0 +1,9 @@
+live: 0, 1, 6, 7, 8
+capacity: 0, 16, 32
+used: 0, 1, 6, 7, 8, 15, 16
+IF [capacity] = 0 THEN [used] = 0;
+IF [capacity] = 16 THEN [used] IN {0, 1, 6, 7, 8};
+IF [capacity] <> 0 AND [live] = 1 THEN [used] <> 0;
+IF [capacity] <> 0 AND [live] = 6 THEN [used] IN {6, 7, 8, 15, 16};
+IF [capacity] <> 0 AND [live] = 7 THEN [used] IN {7, 8, 15, 16};
+IF [capacity] <> 0 AND [live] = 8 THEN [used] IN {8, 15, 16};

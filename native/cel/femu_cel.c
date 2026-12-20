@@ -3,7 +3,9 @@
 uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
   _requires(lhs4 <= 3U && rhs4 <= 3U)
   _ensures(return <= 3U)
-  _ensures((lhs4 == 3U || rhs4 == 3U) ==> return == 3U)
+  _ensures(return == (lhs4 == 3 || rhs4 == 3 ? 3 :
+                      (is_or ? (lhs4 == 1 || rhs4 == 1 ? 1 : (lhs4 == 0 && rhs4 == 0 ? 0 : 2)) :
+                               (lhs4 == 0 || rhs4 == 0 ? 0 : (lhs4 == 1 && rhs4 == 1 ? 1 : 2)))))
 {
   if (lhs4 == 3U || rhs4 == 3U) {
     return 3U;
@@ -40,10 +42,23 @@ uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
 #include "femu_dec2flt.h"
 #include "femu_json.h"
 #include "femu_cel_lex.h"
+#include "femu_cel_arithmetic.h"
+#include "femu_cel_decimal.h"
+#include "femu_cel_document.h"
+#include "femu_cel_graph.h"
 #include "femu_cel_text.h"
 #include "femu_cel_rules.h"
 _Static_assert(FEMU_CEL_MAX_FN_ARGS == 7U, "femu_cel_arity_over counts on 7 arguments");
-#include "femu_key_index.h"
+#include "femu_cel_constants.h"
+#include "femu_cel_parser.h"
+#include "femu_cel_pairs.h"
+#include "femu_cel_trivia.h"
+#include "femu_cel_scan.h"
+#include "femu_cel_source.h"
+#include "femu_cel_timestamp.h"
+
+#define CEL_LITERAL_BYTES(literal) ((const uint8_t *)("" literal)), (sizeof("" literal) - 1U)
+#define CEL_PATH_MARKERS CEL_LITERAL_BYTES(FEMU_CEL_ABSTRACT_SEGMENT), CEL_LITERAL_BYTES(FEMU_CEL_ABSTRACT_PREFIX), CEL_LITERAL_BYTES(FEMU_CEL_ABSTRACT_LIST_PREFIX)
 
 /* --- Namespace IDs --- */
 enum {
@@ -111,6 +126,8 @@ typedef enum {
   CEL_BOP_DIV,
   CEL_BOP_MOD
 } cel_binop_t;
+
+_Static_assert(CEL_BOP_ADD == 9 && CEL_BOP_SUB == 10 && CEL_BOP_MUL == 11, "femu_cel_integer_calc uses the bytecode operator IDs");
 
 typedef enum {
   CEL_PSEG_LITERAL = 0,
@@ -236,12 +253,6 @@ typedef struct {
   uint32_t b;
 } cel_bc_inst_t;
 
-typedef union {
-  int64_t i64;
-  double f64;
-  femu_slice_t str;
-} cel_const_t;
-
 typedef struct {
   femu_slice_t name;
   uint32_t entry_pc;
@@ -299,11 +310,6 @@ typedef struct {
 /* A hash index from a key to an entry id (functions by scope and name, string constants by pointer and length), so
  * that the compiler's lookups do not walk every earlier entry. `off`: a growth failed and lookups walk the entries. */
 typedef struct {
-  uint64_t hash;
-  uint32_t id1; /* entry id + 1; 0 is an empty slot */
-} cel_index_slot_t;
-
-typedef struct {
   cel_index_slot_t *slots;
   uint64_t cap, count;
   bool off;
@@ -354,6 +360,8 @@ typedef enum {
   TOK_STR,
   TOK_PUNCT
 } cel_tok_kind_t;
+_Static_assert(TOK_IDENT == 1 && TOK_PUNCT == 5, "Token codes used by tok_is_ident and tok_is_punct");
+_Static_assert(FEMU_CEL_MAX_SOURCE_BYTES == 262144, "Source limit used by parser_line_col");
 
 typedef struct {
   cel_tok_kind_t kind;
@@ -397,17 +405,6 @@ static void compute_line_col(_array const uint8_t *src, size_t len, size_t offse
   *out_col = col + 1U;
 }
 
-/* The same answer as compute_line_col, counted from the last position asked for instead of from the start of the
- * source: the parser asks once per token. Rereading a token asks for the same position again, so a smaller one is
- * not expected; it starts over, which is slower and still right. */
-static void parser_line_col(cel_parser_t *p, size_t offset, uint32_t *out_line, uint32_t *out_col) {
-  if (offset < p->seen_pos) p->seen_pos = p->seen_line = p->seen_col = 0U;
-  femu_cel_line_col(p->src, p->seen_pos, offset, p->seen_line, p->seen_col, &p->seen_line, &p->seen_col);
-  p->seen_pos = offset;
-  *out_line = p->seen_line + 1U;
-  *out_col = p->seen_col + 1U;
-}
-
 /* Format only bounded printable text. Decoded escape sequences must never
  * inject controls or an embedded terminator into an error response. */
 static void report_text(femu_cel_report_t *r, const char *format, femu_slice_t text) {
@@ -424,10 +421,15 @@ bool femu_cel_render_report(const femu_cel_report_t *r, bool official, char *out
   return n >= 0 && (size_t)n < capacity;
 }
 
-static bool p_fail(cel_parser_t *p, femu_cel_err_t err, size_t off) {
-  if (p->err == FEMU_CEL_OK) {
-    p->err = err;
-    p->err_offset = off;
+/* Preserve the code and location of the first failure while recursive callers unwind. */
+static bool p_fail(femu_cel_err_t *error, size_t *offset, femu_cel_err_t err, size_t off)
+  _ensures(!return)
+  _ensures(_old(*error) == 0 ==> *error == err && *offset == off)
+  _ensures(_old(*error) != 0 ==> *error == _old(*error) && *offset == _old(*offset))
+{
+  if (*error == FEMU_CEL_OK) {
+    *error = err;
+    *offset = off;
   }
   return false;
 }
@@ -444,30 +446,11 @@ static femu_slice_t arena_dup_slice(femu_arena_t *arena, const uint8_t *ptr, siz
 }
 
 static bool skip_trivia(cel_parser_t *p) {
-  while (p->pos < p->len) {
-    uint8_t trivia = femu_cel_trivia_at(p->src, p->len, p->pos);
-    if (trivia == 1U) {
-      p->pos++;
-      continue;
-    }
-    if (trivia == 2U) {
-      p->pos = femu_cel_line_end(p->src, p->len, p->pos + 2U);
-      continue;
-    }
-    if (trivia == 3U) {
-      size_t start = p->pos;
-      size_t close = femu_cel_block_end(p->src, p->len, p->pos + 2U);
-      bool closed = close < p->len;
-      p->pos = femu_cel_block_resume(close, p->len, start);
-      if (!closed) {
-        if (p->report) report_text(p->report, "%.*s", femu_slice_from_cstr("unterminated block comment"));
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
-      }
-      continue;
-    }
-    break;
-  }
-  return true;
+  size_t bad = p->len;
+  p->pos = femu_cel_trivia_end(p->src, p->len, p->pos, &bad);
+  if (bad == p->len) return true;
+  if (p->report) report_text(p->report, "%.*s", femu_slice_from_cstr("unterminated block comment"));
+  return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, bad);
 }
 
 /* Append `cp` in WTF-8, pairing an immediately preceding high surrogate (`0xD800..0xDBFF`)
@@ -501,20 +484,20 @@ static bool lex_string(cel_parser_t *p, uint8_t quote, cel_tok_t *out) {
    * the rest of the source made each literal cost the source's length (quadratic in the number of literals). */
   size_t max_out = (femu_cel_string_stop(p->src, p->len, p->pos, quote) - start) * 3U + 4U;
   uint8_t *buf = (uint8_t *)malloc(max_out);
-  if (buf == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, start);
+  if (buf == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, start);
   size_t blen = 0U;
 
   while (p->pos < p->len) {
     uint8_t c = p->src[p->pos];
     if (c == '\n' || c == '\r') {
       free(buf);
-      return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
     }
     if (c == quote) {
       p->pos++;
       femu_slice_t s = arena_dup_slice(&p->rs->arena, buf, blen);
       free(buf);
-      if (s.ptr == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, start);
+      if (s.ptr == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, start);
       out->kind = TOK_STR;
       out->text = s;
       out->end_pos = p->pos;
@@ -524,7 +507,7 @@ static bool lex_string(cel_parser_t *p, uint8_t quote, cel_tok_t *out) {
       p->pos++;
       if (p->pos >= p->len) {
         free(buf);
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, start);
       }
       uint8_t e = p->src[p->pos++];
       int simple = femu_cel_simple_escape(e);
@@ -536,19 +519,19 @@ static bool lex_string(cel_parser_t *p, uint8_t quote, cel_tok_t *out) {
         if (stop != p->pos + width) {
           p->pos = stop;
           free(buf);
-          return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+          return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
         }
         p->pos = stop;
         /* Both profiles preserve lone surrogates as UTF-16 units in WTF-8 (`ED A0..BF 80..BF`) and pair
          * adjacent high+low surrogates into one supplementary scalar (`parse.rs:667-714`). */
         if (cp > 0x10FFFFU) {
           free(buf);
-          return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+          return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
         }
         append_wtf8_cp(buf, &blen, cp);
       } else {
         free(buf);
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos - 1U);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos - 1U);
       }
       continue;
     }
@@ -556,7 +539,7 @@ static bool lex_string(cel_parser_t *p, uint8_t quote, cel_tok_t *out) {
     size_t w = femu_utf8_step(p->src, p->len, p->pos);
     if (w == 0U) {
       free(buf);
-      return p_fail(p, FEMU_CEL_ERR_INVALID_UTF8, p->pos);
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_INVALID_UTF8, p->pos);
     }
     memcpy(buf + blen, p->src + p->pos, w);
     blen += w;
@@ -564,14 +547,14 @@ static bool lex_string(cel_parser_t *p, uint8_t quote, cel_tok_t *out) {
   }
 
   free(buf);
-  return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
+  return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, start);
 }
 
 static bool next_token(cel_parser_t *p, cel_tok_t *out) {
   if (!skip_trivia(p)) return false;
   memset(out, 0, sizeof(*out));
   out->start_pos = p->pos;
-  parser_line_col(p, p->pos, &out->line, &out->col);
+  parser_line_col(p->src, p->pos, &p->seen_pos, &p->seen_line, &p->seen_col, &out->line, &out->col);
   if (p->pos >= p->len) {
     out->kind = TOK_EOF;
     out->end_pos = p->pos;
@@ -595,7 +578,7 @@ static bool next_token(cel_parser_t *p, cel_tok_t *out) {
     bool is_float = point < end;
     /* Integer literal followed immediately by `.` is a syntax error (`parse.rs:647`) */
     if (!is_float && end < p->len && p->src[end] == '.') {
-      return p_fail(p, FEMU_CEL_ERR_SYNTAX, end);
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, end);
     }
     p->pos = end;
     out->text = femu_slice_from_bytes(p->src + start, end - start);
@@ -603,14 +586,14 @@ static bool next_token(cel_parser_t *p, cel_tok_t *out) {
     if (is_float) {
       /* `digits '.' digits`, a part of Rust's float grammar: the reference's `text.parse::<f64>()` at any length. */
       double dv = 0.0;
-      if (!femu_parse_f64(p->src + start, end - start, &dv)) return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
+      if (!femu_parse_f64(p->src + start, end - start, &dv)) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, start);
       out->kind = TOK_FLOAT;
       out->f64_v = dv;
       return true;
     } else {
       uint64_t acc = 0ULL;
       /* At most `-(i64::MIN)` (femu_cel_int_step). */
-      if (!femu_cel_decimal_value(p->src, start, end, &acc)) return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
+      if (!femu_cel_decimal_value(p->src, start, end, &acc)) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, start);
       out->kind = TOK_INT_U64;
       out->u64_v = acc;
       return true;
@@ -632,7 +615,7 @@ static bool next_token(cel_parser_t *p, cel_tok_t *out) {
   }
 
   if (p->report) report_text(p->report, "unexpected character `%.*s`", femu_slice_from_bytes(p->src + start, 1U));
-  return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
+  return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, start);
 }
 
 static bool peek_token(cel_parser_t *p, cel_tok_t *out) {
@@ -642,31 +625,23 @@ static bool peek_token(cel_parser_t *p, cel_tok_t *out) {
   return ok;
 }
 
-static bool tok_is_punct(const cel_tok_t *t, const char *s) {
-  return t->kind == TOK_PUNCT && femu_slice_eq(t->text, femu_slice_from_cstr(s));
-}
-
-static bool tok_is_ident(const cel_tok_t *t, const char *s) {
-  return t->kind == TOK_IDENT && femu_slice_eq(t->text, femu_slice_from_cstr(s));
-}
-
-static bool expect_punct(cel_parser_t *p, const char *s) {
+static bool expect_punct(cel_parser_t *p, uint8_t symbol) {
   size_t save = p->pos;
   cel_tok_t t;
   if (!next_token(p, &t)) return false;
-  if (!tok_is_punct(&t, s)) {
+  if (!tok_is_punct(t.kind, t.text.ptr, t.text.len, symbol)) {
     if (p->report) {
       static const char *const formats[5] = {
-          "expected `%s`, found end of input", "expected `%s`, found `%.*s`", "expected `%s`, found identifier `%.*s`",
-          "expected `%s`, found string", "expected `%s`, found number"};
+          "expected `%c`, found end of input", "expected `%c`, found `%.*s`", "expected `%c`, found identifier `%.*s`",
+          "expected `%c`, found string", "expected `%c`, found number"};
       const char *format = formats[femu_cel_found_form((uint32_t)t.kind)];
-      int n = snprintf(p->report->message, sizeof p->report->message, format, s,
+      int n = snprintf(p->report->message, sizeof p->report->message, format, symbol,
                        (int)t.text.len, t.text.ptr ? (const char *)t.text.ptr : "");
       p->report->complete = femu_cel_printed(n, sizeof p->report->message);
       save = t.start_pos;
     }
     p->pos = save;
-    return p_fail(p, FEMU_CEL_ERR_SYNTAX, save);
+    return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, save);
   }
   return true;
 }
@@ -674,7 +649,7 @@ static bool expect_punct(cel_parser_t *p, const char *s) {
 static cel_ast_expr_t *alloc_expr(cel_parser_t *p, cel_ast_kind_t kind, uint32_t line, uint32_t col, size_t start) {
   cel_ast_expr_t *e = (cel_ast_expr_t *)femu_arena_alloc(&p->rs->arena, sizeof(cel_ast_expr_t));
   if (e == NULL) {
-    p_fail(p, FEMU_CEL_ERR_OOM, p->pos);
+    p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, p->pos);
     return NULL;
   }
   memset(e, 0, sizeof(*e));
@@ -694,7 +669,7 @@ static bool parse_path_segments(cel_parser_t *p,
                                 uint32_t *out_count) {
   if (!skip_trivia(p)) return false;
   if (p->pos >= p->len || p->src[p->pos] != '/') {
-    return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+    return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
   }
 
   cel_path_seg_t tmp[128];
@@ -704,10 +679,10 @@ static bool parse_path_segments(cel_parser_t *p,
     p->pos++; /* consume `/` */
     size_t seg_at = p->pos;
     uint32_t ln = 1U, cl = 1U;
-    parser_line_col(p, seg_at, &ln, &cl);
+    parser_line_col(p->src, seg_at, &p->seen_pos, &p->seen_line, &p->seen_col, &ln, &cl);
 
     if (cnt >= 128U) {
-      return p_fail(p, FEMU_CEL_ERR_MATCH_LIMIT, seg_at);
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_MATCH_LIMIT, seg_at);
     }
     memset(&tmp[cnt], 0, sizeof(tmp[cnt]));
     tmp[cnt].line = ln;
@@ -716,60 +691,59 @@ static bool parse_path_segments(cel_parser_t *p,
     uint32_t shape = femu_cel_seg_shape(p->src, p->len, p->pos);
     if (shape == 0U) {
       if (header) {
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, seg_at);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, seg_at);
       }
       p->pos += 2U;
       cel_ast_expr_t *be = parse_expr(p);
       if (be == NULL) return false;
-      if (!expect_punct(p, ")")) return false;
+      if (!expect_punct(p, ')')) return false;
       tmp[cnt].kind = CEL_PSEG_BINDING;
       tmp[cnt].bind_expr = be;
       cnt++;
     } else if (shape == 1U) {
       if (!header) {
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, seg_at);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, seg_at);
       }
       p->pos++;
       cel_tok_t id_tok;
       if (!next_token(p, &id_tok) || id_tok.kind != TOK_IDENT) {
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, seg_at);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, seg_at);
       }
       if (!skip_trivia(p)) return false;
       if (femu_cel_rec_wildcard(p->src, p->len, p->pos)) {
         p->pos += 3U;
-        if (!expect_punct(p, "}")) return false;
+        if (!expect_punct(p, '}')) return false;
         tmp[cnt].kind = CEL_PSEG_WILDCARD_REC;
         tmp[cnt].capture_offset = (uint32_t)id_tok.start_pos;
         tmp[cnt].text = arena_dup_slice(&p->rs->arena, id_tok.text.ptr, id_tok.text.len);
       } else {
-        if (!expect_punct(p, "}")) return false;
+        if (!expect_punct(p, '}')) return false;
         tmp[cnt].kind = CEL_PSEG_CAPTURE;
         tmp[cnt].text = arena_dup_slice(&p->rs->arena, id_tok.text.ptr, id_tok.text.len);
       }
-      if (tmp[cnt].text.ptr == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, seg_at);
+      if (tmp[cnt].text.ptr == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, seg_at);
       cnt++;
     } else {
       size_t end = femu_cel_literal_end(p->src, p->len, p->pos);
       if (end == p->pos) {
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, seg_at);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, seg_at);
       }
       tmp[cnt].kind = CEL_PSEG_LITERAL;
       tmp[cnt].text = arena_dup_slice(&p->rs->arena, p->src + p->pos, end - p->pos);
-      if (tmp[cnt].text.ptr == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, seg_at);
+      if (tmp[cnt].text.ptr == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, seg_at);
       p->pos = end;
       cnt++;
     }
   }
 
   cel_path_seg_t *arr = (cel_path_seg_t *)femu_arena_alloc(&p->rs->arena, cnt * sizeof(cel_path_seg_t));
-  if (arr == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, p->pos);
+  if (arr == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, p->pos);
   memcpy(arr, tmp, cnt * sizeof(cel_path_seg_t));
   *out_segs = arr;
   *out_count = cnt;
   return true;
 }
 
-/* Whether `at` starts a lone surrogate unit (`ED A0..BF 80..BF`, reference `RulesValue::IllFormed`). */
 /* Normalize WTF-8 by pairing any adjacent high (`0xD800..0xDBFF`) + low (`0xDC00..0xDFFF`) surrogates
  * into a 4-byte UTF-8 character (`value.rs:350` `string_from_pieces`). Returns `false` on OOM. */
 static bool cel_normalize_wtf8(femu_slice_t s, femu_arena_t *arena, femu_slice_t *out) {
@@ -777,45 +751,11 @@ static bool cel_normalize_wtf8(femu_slice_t s, femu_arena_t *arena, femu_slice_t
     *out = s;
     return true;
   }
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, s.len == 0U ? 1U : s.len);
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, s.len);
   if (buf == NULL) return false;
-  size_t out_len = 0U;
-  size_t at = 0U;
-  while (at < s.len) {
-    if (femu_cel_lone_unit_at(s.ptr, s.len, at)) {
-      uint32_t cp = femu_cel_lone_unit_value(s.ptr, at);
-      append_wtf8_cp(buf, &out_len, cp);
-      at += 3U;
-    } else {
-      buf[out_len++] = s.ptr[at++];
-    }
-  }
+  size_t out_len = femu_cel_pair_units(s.ptr, s.len, buf);
   *out = femu_slice_from_bytes(buf, out_len);
   return true;
-}
-
-/* Bytes of the character or lone unit at `at`, or 0 when the text is not well formed there. */
-static size_t cel_text_step(femu_slice_t s, size_t at) {
-  if (femu_cel_lone_unit_at(s.ptr, s.len, at)) return 3U;
-  return femu_utf8_step(s.ptr, s.len, at);
-}
-
-/* UTF-16 units of `s`, a lone unit counting one (reference `utf16_len` of `IllFormed`). */
-static bool cel_text_utf16_units(femu_slice_t s, size_t *out_units) {
-  size_t units = 0U;
-  for (size_t at = 0U; at < s.len;) {
-    size_t w = cel_text_step(s, at);
-    if (w == 0U) return false;
-    units += (w == 4U) ? 2U : 1U;
-    at += w;
-  }
-  *out_units = units;
-  return true;
-}
-
-/* Whether `s` holds a lone surrogate unit (reference `RulesValue::IllFormed`). */
-static bool cel_text_has_lone_unit(femu_slice_t s) {
-  return femu_cel_lone_unit_find(s.ptr, s.len) < s.len;
 }
 
 static int32_t register_precompiled_regex(femu_cel_ruleset_t *rs, femu_slice_t pat) {
@@ -841,7 +781,7 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
   if (!skip_trivia(p)) return NULL;
   size_t at = p->pos;
   uint32_t ln = 1U, cl = 1U;
-  parser_line_col(p, at, &ln, &cl);
+  parser_line_col(p->src, at, &p->seen_pos, &p->seen_line, &p->seen_col, &ln, &cl);
 
   if (p->pos < p->len && p->src[p->pos] == '/') {
     cel_path_seg_t *segs = NULL;
@@ -859,7 +799,7 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
   switch (t.kind) {
     case TOK_INT_U64: {
       if (t.u64_v > 9223372036854775807ULL) {
-        p_fail(p, FEMU_CEL_ERR_SYNTAX, at);
+        p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, at);
         return NULL;
       }
       cel_ast_expr_t *e = alloc_expr(p, CEL_AST_INT, t.line, t.col, at);
@@ -890,29 +830,29 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
       if (e != NULL) {
         e->u.str_v = arena_dup_slice(&p->rs->arena, t.text.ptr, t.text.len);
         if (e->u.str_v.ptr == NULL) {
-          p_fail(p, FEMU_CEL_ERR_OOM, at);
+          p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, at);
           return NULL;
         }
       }
       return e;
     }
     case TOK_PUNCT: {
-      if (tok_is_punct(&t, "(")) {
+      if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '(')) {
         cel_ast_expr_t *inner = parse_expr(p);
         if (inner == NULL) return NULL;
-        if (!expect_punct(p, ")")) return NULL;
+        if (!expect_punct(p, ')')) return NULL;
         inner->parens++;
         return inner;
       }
-      if (tok_is_punct(&t, "[")) {
+      if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '[')) {
         cel_ast_expr_t *tmp_items[256];
         uint32_t icnt = 0U;
         cel_tok_t pk;
         if (!peek_token(p, &pk)) return NULL;
-        if (!tok_is_punct(&pk, "]")) {
+        if (!tok_is_punct(pk.kind, pk.text.ptr, pk.text.len, ']')) {
           for (;;) {
             if (icnt >= 256U) {
-              p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, p->pos);
+              p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, p->pos);
               return NULL;
             }
             cel_ast_expr_t *it = parse_expr(p);
@@ -921,21 +861,21 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
             size_t sv = p->pos;
             cel_tok_t sep;
             if (!next_token(p, &sep)) return NULL;
-            if (tok_is_punct(&sep, ",")) {
+            if (tok_is_punct(sep.kind, sep.text.ptr, sep.text.len, ',')) {
               if (!peek_token(p, &pk)) return NULL;
-              if (tok_is_punct(&pk, "]")) break;
+              if (tok_is_punct(pk.kind, pk.text.ptr, pk.text.len, ']')) break;
               continue;
             }
             p->pos = sv;
             break;
           }
         }
-        if (!expect_punct(p, "]")) return NULL;
+        if (!expect_punct(p, ']')) return NULL;
         cel_ast_expr_t **arr = NULL;
         if (icnt > 0U) {
           arr = (cel_ast_expr_t **)femu_arena_alloc(&p->rs->arena, icnt * sizeof(cel_ast_expr_t *));
           if (arr == NULL) {
-            p_fail(p, FEMU_CEL_ERR_OOM, at);
+            p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, at);
             return NULL;
           }
           memcpy(arr, tmp_items, icnt * sizeof(cel_ast_expr_t *));
@@ -946,31 +886,31 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
         le->u.list_v.count = icnt;
         return le;
       }
-      if (tok_is_punct(&t, "{")) {
+      if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '{')) {
         cel_ast_kv_t tmp_kv[256];
         uint32_t mcnt = 0U;
         cel_tok_t pk;
         if (!peek_token(p, &pk)) return NULL;
-        if (!tok_is_punct(&pk, "}")) {
+        if (!tok_is_punct(pk.kind, pk.text.ptr, pk.text.len, '}')) {
           for (;;) {
             if (mcnt >= 256U) {
-              p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, p->pos);
+              p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, p->pos);
               return NULL;
             }
             cel_tok_t kt;
             if (!next_token(p, &kt) || (kt.kind != TOK_STR && kt.kind != TOK_IDENT) ||
-                (kt.kind == TOK_STR && cel_text_has_lone_unit(kt.text))) {
-              p_fail(p, FEMU_CEL_ERR_SYNTAX, at);
+                (kt.kind == TOK_STR && cel_text_has_lone_unit(kt.text.ptr, kt.text.len))) {
+              p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, at);
               return NULL;
             }
             femu_slice_t kslice = (kt.kind == TOK_STR)
                                       ? kt.text
                                       : arena_dup_slice(&p->rs->arena, kt.text.ptr, kt.text.len);
             if (kslice.ptr == NULL) {
-              p_fail(p, FEMU_CEL_ERR_OOM, at);
+              p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, at);
               return NULL;
             }
-            if (!expect_punct(p, ":")) return NULL;
+            if (!expect_punct(p, ':')) return NULL;
             cel_ast_expr_t *ve = parse_expr(p);
             if (ve == NULL) return NULL;
             tmp_kv[mcnt].key = kslice;
@@ -979,21 +919,21 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
             size_t sv = p->pos;
             cel_tok_t sep;
             if (!next_token(p, &sep)) return NULL;
-            if (tok_is_punct(&sep, ",")) {
+            if (tok_is_punct(sep.kind, sep.text.ptr, sep.text.len, ',')) {
               if (!peek_token(p, &pk)) return NULL;
-              if (tok_is_punct(&pk, "}")) break;
+              if (tok_is_punct(pk.kind, pk.text.ptr, pk.text.len, '}')) break;
               continue;
             }
             p->pos = sv;
             break;
           }
         }
-        if (!expect_punct(p, "}")) return NULL;
+        if (!expect_punct(p, '}')) return NULL;
         cel_ast_kv_t *arr = NULL;
         if (mcnt > 0U) {
           arr = (cel_ast_kv_t *)femu_arena_alloc(&p->rs->arena, mcnt * sizeof(cel_ast_kv_t));
           if (arr == NULL) {
-            p_fail(p, FEMU_CEL_ERR_OOM, at);
+            p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, at);
             return NULL;
           }
           memcpy(arr, tmp_kv, mcnt * sizeof(cel_ast_kv_t));
@@ -1008,14 +948,14 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
       if (femu_cel_primary_is_semicolon(t.text.ptr, t.text.len)) {
         p->diagnostic = FEMU_CEL_DIAGNOSTIC_SEMICOLON_AS_EXPRESSION;
       }
-      p_fail(p, FEMU_CEL_ERR_SYNTAX, at);
+      p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, at);
       return NULL;
     }
     default:
       if (p->report && t.kind == TOK_EOF) {
         report_text(p->report, "%.*s", femu_slice_from_cstr("expected expression, found end of input"));
       }
-      p_fail(p, FEMU_CEL_ERR_SYNTAX, at);
+      p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, at);
       return NULL;
   }
 }
@@ -1028,10 +968,10 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
     size_t save = p->pos;
     cel_tok_t t;
     if (!next_token(p, &t)) return NULL;
-    if (tok_is_punct(&t, ".")) {
+    if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '.')) {
       cel_tok_t mt;
       if (!next_token(p, &mt) || mt.kind != TOK_IDENT) {
-        p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+        p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
         return NULL;
       }
       cel_ast_expr_t *m = alloc_expr(p, CEL_AST_MEMBER, e->line, e->col, e->start);
@@ -1039,20 +979,20 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
       m->u.member_v.obj = e;
       m->u.member_v.name = arena_dup_slice(&p->rs->arena, mt.text.ptr, mt.text.len);
       if (m->u.member_v.name.ptr == NULL) {
-        p_fail(p, FEMU_CEL_ERR_OOM, p->pos);
+        p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, p->pos);
         return NULL;
       }
       e = m;
-    } else if (tok_is_punct(&t, "[")) {
+    } else if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '[')) {
       cel_ast_expr_t *idx = parse_expr(p);
       if (idx == NULL) return NULL;
       size_t after_idx = p->pos;
       cel_tok_t nt;
       if (!next_token(p, &nt)) return NULL;
-      if (tok_is_punct(&nt, ":")) {
+      if (tok_is_punct(nt.kind, nt.text.ptr, nt.text.len, ':')) {
         cel_ast_expr_t *hi = parse_expr(p);
         if (hi == NULL) return NULL;
-        if (!expect_punct(p, "]")) return NULL;
+        if (!expect_punct(p, ']')) return NULL;
         cel_ast_expr_t *sl = alloc_expr(p, CEL_AST_SLICE, e->line, e->col, e->start);
         if (sl == NULL) return NULL;
         sl->u.slice_v.obj = e;
@@ -1061,22 +1001,22 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
         e = sl;
       } else {
         p->pos = after_idx;
-        if (!expect_punct(p, "]")) return NULL;
+        if (!expect_punct(p, ']')) return NULL;
         cel_ast_expr_t *ix = alloc_expr(p, CEL_AST_INDEX, e->line, e->col, e->start);
         if (ix == NULL) return NULL;
         ix->u.index_v.obj = e;
         ix->u.index_v.idx = idx;
         e = ix;
       }
-    } else if (tok_is_punct(&t, "(")) {
+    } else if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '(')) {
       cel_ast_expr_t *tmp_args[32];
       uint32_t argc = 0U;
       cel_tok_t pk;
       if (!peek_token(p, &pk)) return NULL;
-      if (!tok_is_punct(&pk, ")")) {
+      if (!tok_is_punct(pk.kind, pk.text.ptr, pk.text.len, ')')) {
         for (;;) {
           if (!femu_cel_arg_room(argc)) {
-            p_fail(p, FEMU_CEL_ERR_FN_LIMIT, p->pos);
+            p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_FN_LIMIT, p->pos);
             return NULL;
           }
           cel_ast_expr_t *ae = parse_expr(p);
@@ -1085,12 +1025,12 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
           size_t sv = p->pos;
           cel_tok_t sep;
           if (!next_token(p, &sep)) return NULL;
-          if (tok_is_punct(&sep, ",")) continue;
+          if (tok_is_punct(sep.kind, sep.text.ptr, sep.text.len, ',')) continue;
           p->pos = sv;
           break;
         }
       }
-      if (!expect_punct(p, ")")) return NULL;
+      if (!expect_punct(p, ')')) return NULL;
 
       int32_t regex_slot = -1;
       /* Compile-time literal pattern validation on `.matches("...")` and `.split("...")` */
@@ -1098,7 +1038,7 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
           e->kind == CEL_AST_MEMBER && argc == 1U && tmp_args[0]->kind == CEL_AST_STR && tmp_args[0]->parens == 0U &&
           (femu_slice_eq(e->u.member_v.name, femu_slice_from_cstr("matches")) ||
            femu_slice_eq(e->u.member_v.name, femu_slice_from_cstr("split")));
-      if (literal_pattern && cel_text_has_lone_unit(tmp_args[0]->u.str_v)) {
+      if (literal_pattern && cel_text_has_lone_unit(tmp_args[0]->u.str_v.ptr, tmp_args[0]->u.str_v.len)) {
         /* Reference `parse.rs:220-255`: the syntax of a literal holding a lone unit is judged with the unit standing
          * for one character; what the unit means is left to the evaluator in each profile, and a lone unit inside a
          * class is judged only where the pattern is evaluated. */
@@ -1108,27 +1048,27 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
                                                   perr == FEMU_RE2_ERR_LONE_IN_CLASS);
         if (perr == FEMU_RE2_OK) femu_re2_destroy(&probe);
         if (verdict == 1U) {
-          p_fail(p, FEMU_CEL_ERR_OOM, save);
+          p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, save);
           return NULL;
         } else if (verdict == 2U) {
           if (p->report) {
             report_text(p->report, "Invalid regular expression pattern. Pattern: %.*s.", tmp_args[0]->u.str_v);
           }
-          p_fail(p, FEMU_CEL_ERR_REGEX_COMPILE, p->report ? e->start : save);
+          p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_REGEX_COMPILE, p->report ? e->start : save);
           return NULL;
         }
       } else if (literal_pattern) {
         regex_slot = register_precompiled_regex(p->rs, tmp_args[0]->u.str_v);
         uint32_t verdict = femu_cel_slot_verdict(regex_slot);
         if (verdict == 1U) {
-          p_fail(p, FEMU_CEL_ERR_OOM, save);
+          p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, save);
           return NULL;
         }
         if (verdict == 2U) {
           if (p->report) {
             report_text(p->report, "Invalid regular expression pattern. Pattern: %.*s.", tmp_args[0]->u.str_v);
           }
-          p_fail(p, FEMU_CEL_ERR_REGEX_COMPILE, p->report ? e->start : save);
+          p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_REGEX_COMPILE, p->report ? e->start : save);
           return NULL;
         }
       }
@@ -1137,7 +1077,7 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
       if (argc > 0U) {
         arr = (cel_ast_expr_t **)femu_arena_alloc(&p->rs->arena, argc * sizeof(cel_ast_expr_t *));
         if (arr == NULL) {
-          p_fail(p, FEMU_CEL_ERR_OOM, save);
+          p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, save);
           return NULL;
         }
         memcpy(arr, tmp_args, argc * sizeof(cel_ast_expr_t *));
@@ -1161,9 +1101,9 @@ static cel_ast_expr_t *parse_unary(cel_parser_t *p) {
   size_t save = p->pos;
   cel_tok_t t;
   if (!next_token(p, &t)) return NULL;
-  if (tok_is_punct(&t, "!")) {
+  if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '!')) {
     if (!femu_cel_nest_ok(++p->expr_depth)) {
-      p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, save);
+      p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, save);
       return NULL;
     }
     cel_ast_expr_t *sub = parse_unary(p);
@@ -1173,7 +1113,7 @@ static cel_ast_expr_t *parse_unary(cel_parser_t *p) {
     if (u != NULL) u->u.unary_v = sub;
     return u;
   }
-  if (tok_is_punct(&t, "-")) {
+  if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '-')) {
     /* Fold exact `-9223372036854775808` (`parse.rs:1228`) */
     cel_tok_t pk;
     if (!peek_token(p, &pk)) return NULL;
@@ -1184,7 +1124,7 @@ static cel_ast_expr_t *parse_unary(cel_parser_t *p) {
       return lit;
     }
     if (!femu_cel_nest_ok(++p->expr_depth)) {
-      p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, save);
+      p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, save);
       return NULL;
     }
     cel_ast_expr_t *sub = parse_unary(p);
@@ -1196,13 +1136,6 @@ static cel_ast_expr_t *parse_unary(cel_parser_t *p) {
   }
   p->pos = save;
   return parse_postfix(p);
-}
-
-static bool parse_is_type_name(femu_slice_t s, cel_is_type_t *out) {
-  uint32_t code = femu_cel_is_type_code(s.ptr, s.len);
-  if (code == 13U) return false;
-  *out = (cel_is_type_t)code;
-  return true;
 }
 
 static cel_ast_expr_t *parse_binary(cel_parser_t *p, uint32_t level) {
@@ -1225,18 +1158,18 @@ static cel_ast_expr_t *parse_binary(cel_parser_t *p, uint32_t level) {
       size_t type_at = p->pos;
       cel_tok_t tt;
       if (!next_token(p, &tt) || tt.kind != TOK_IDENT) {
-        p_fail(p, FEMU_CEL_ERR_SYNTAX, type_at);
+        p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, type_at);
         return NULL;
       }
-      cel_is_type_t it = CEL_IS_BOOL;
-      if (!parse_is_type_name(tt.text, &it)) {
-        p_fail(p, FEMU_CEL_ERR_SYNTAX, type_at);
+      uint32_t type_code = femu_cel_is_type_code(tt.text.ptr, tt.text.len);
+      if (type_code == 13U) {
+        p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, type_at);
         return NULL;
       }
       cel_ast_expr_t *ie = alloc_expr(p, CEL_AST_IS, left->line, left->col, left->start);
       if (ie == NULL) return NULL;
       ie->u.is_v.expr = left;
-      ie->u.is_v.is_type = it;
+      ie->u.is_v.is_type = (cel_is_type_t)type_code;
       left = ie;
       continue;
     }
@@ -1248,7 +1181,7 @@ static cel_ast_expr_t *parse_binary(cel_parser_t *p, uint32_t level) {
       return left;
     }
     if (!femu_cel_chain_ok(++chain)) {
-      p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, save);
+      p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, save);
       return NULL;
     }
     cel_ast_expr_t *right = parse_binary(p, level + 1U);
@@ -1264,7 +1197,7 @@ static cel_ast_expr_t *parse_binary(cel_parser_t *p, uint32_t level) {
 
 static cel_ast_expr_t *parse_expr(cel_parser_t *p) {
   if (!femu_cel_nest_ok(++p->expr_depth)) {
-    p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, p->pos);
+    p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, p->pos);
     return NULL;
   }
   cel_ast_expr_t *cond = parse_binary(p, 0U);
@@ -1278,9 +1211,9 @@ static cel_ast_expr_t *parse_expr(cel_parser_t *p) {
     p->expr_depth--;
     return NULL;
   }
-  if (tok_is_punct(&t, "?")) {
+  if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '?')) {
     cel_ast_expr_t *te = parse_expr(p);
-    if (te == NULL || !expect_punct(p, ":")) {
+    if (te == NULL || !expect_punct(p, ':')) {
       p->expr_depth--;
       return NULL;
     }
@@ -1360,17 +1293,6 @@ static uint32_t ast_compiled_depth(const cel_ast_expr_t *e) {
   return femu_cel_node_depth((uint32_t)e->kind, children, callee, e->parens);
 }
 
-/* Puts `slot` in slots known to have room. */
-static void cel_index_place(cel_index_slot_t *slots, uint64_t cap, cel_index_slot_t slot) {
-  for (uint64_t step = 0U; step < cap; step++) {
-    cel_index_slot_t *at = &slots[femu_key_index_slot(slot.hash, step, cap)];
-    if (at->id1 == 0U) {
-      *at = slot;
-      return;
-    }
-  }
-}
-
 /* Records entry `id` under `hash`; a failed growth turns the index off (lookups then walk the entries). */
 static void cel_index_add(cel_index_t *ix, uint64_t hash, uint32_t id) {
   if (ix->off) return;
@@ -1381,35 +1303,29 @@ static void cel_index_add(cel_index_t *ix, uint64_t hash, uint32_t id) {
     return;
   }
   if (room == 1U) {
+    if (cap > SIZE_MAX / sizeof(cel_index_slot_t)) {
+      ix->off = true;
+      return;
+    }
     cel_index_slot_t *grown = (cel_index_slot_t *)calloc((size_t)cap, sizeof(cel_index_slot_t));
     if (grown == NULL) {
       ix->off = true;
       return;
     }
     for (uint64_t i = 0U; i < ix->cap; i++) {
-      if (ix->slots[i].id1 != 0U) cel_index_place(grown, cap, ix->slots[i]);
+      if (ix->slots[i].id1 != 0U) (void)cel_index_place(grown, (size_t)cap, ix->slots[i]);
     }
     free(ix->slots);
     ix->slots = grown;
     ix->cap = cap;
   }
-  cel_index_place(ix->slots, ix->cap, (cel_index_slot_t){hash, id + 1U});
+  (void)cel_index_place(ix->slots, (size_t)ix->cap, (cel_index_slot_t){hash, id + 1U});
   ix->count++;
 }
 
 static void cel_index_free(cel_index_t *ix) {
   free(ix->slots);
   *ix = (cel_index_t){0};
-}
-
-static uint64_t fn_key_hash(uint32_t scope_id, femu_slice_t name) {
-  uint64_t seed = 14695981039346656037ULL ^ ((uint64_t)scope_id * 0x9E3779B97F4A7C15ULL);
-  return femu_key_index_hash(seed, name.ptr, name.len);
-}
-
-static uint64_t str_key_hash(femu_slice_t s) {
-  uint64_t h = ((uint64_t)(uintptr_t)s.ptr * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)s.len * 0xC2B2AE3D27D4EB4FULL);
-  return h ^ (h >> 29);
 }
 
 /* The function named `name` declared directly in scope `scope_id`, or -1. Names are unique within a scope (a second
@@ -1423,32 +1339,12 @@ static int32_t fn_in_scope(const femu_cel_ruleset_t *rs, uint32_t scope_id, femu
     return -1;
   }
   if (ix->cap == 0U) return -1;
-  uint64_t hash = fn_key_hash(scope_id, name);
+  uint64_t hash = fn_key_hash(scope_id, name.ptr, name.len);
   for (uint64_t step = 0U; step < ix->cap; step++) {
     const cel_index_slot_t *slot = &ix->slots[femu_key_index_slot(hash, step, ix->cap)];
     if (slot->id1 == 0U) return -1;
     const cel_fn_compiled_t *fn = &rs->fns[slot->id1 - 1U];
     if (slot->hash == hash && fn->scope_id == scope_id && femu_slice_eq(fn->name, name)) return (int32_t)(slot->id1 - 1U);
-  }
-  return -1;
-}
-
-/* The first constant whose string is `s` itself (the same pointer and length), or -1. */
-static int64_t const_with_str(const femu_cel_ruleset_t *rs, femu_slice_t s) {
-  const cel_index_t *ix = &rs->str_index;
-  if (ix->off) {
-    for (uint32_t i = 0U; i < rs->const_count; i++) {
-      if (rs->consts[i].str.ptr == s.ptr && rs->consts[i].str.len == s.len) return (int64_t)i;
-    }
-    return -1;
-  }
-  if (ix->cap == 0U) return -1;
-  uint64_t hash = str_key_hash(s);
-  for (uint64_t step = 0U; step < ix->cap; step++) {
-    const cel_index_slot_t *slot = &ix->slots[femu_key_index_slot(hash, step, ix->cap)];
-    if (slot->id1 == 0U) return -1;
-    const cel_const_t *c = &rs->consts[slot->id1 - 1U];
-    if (slot->hash == hash && c->str.ptr == s.ptr && c->str.len == s.len) return (int64_t)(slot->id1 - 1U);
   }
   return -1;
 }
@@ -1483,41 +1379,41 @@ static bool parse_function_decl(cel_parser_t *p, uint32_t scope_id) {
   size_t fn_at = p->pos;
   cel_tok_t nt;
   if (!next_token(p, &nt) || nt.kind != TOK_IDENT) {
-    return p_fail(p, FEMU_CEL_ERR_SYNTAX, fn_at);
+    return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, fn_at);
   }
   femu_slice_t fname = arena_dup_slice(&p->rs->arena, nt.text.ptr, nt.text.len);
-  if (fname.ptr == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, fn_at);
+  if (fname.ptr == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, fn_at);
 
   /* Duplicate function in the same lexical scope is a compile error (`parse.rs:477`) */
-  if (fn_in_scope(p->rs, scope_id, fname) >= 0) return p_fail(p, FEMU_CEL_ERR_DUPLICATE_FN, fn_at);
+  if (fn_in_scope(p->rs, scope_id, fname) >= 0) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_DUPLICATE_FN, fn_at);
 
-  if (!expect_punct(p, "(")) return false;
+  if (!expect_punct(p, '(')) return false;
   femu_slice_t params[FEMU_CEL_MAX_FN_ARGS];
   uint32_t pcnt = 0U;
   cel_tok_t pk;
   if (!peek_token(p, &pk)) return false;
-  if (!tok_is_punct(&pk, ")")) {
+  if (!tok_is_punct(pk.kind, pk.text.ptr, pk.text.len, ')')) {
     for (;;) {
       cel_tok_t pt;
       if (!next_token(p, &pt) || pt.kind != TOK_IDENT) {
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
       }
       if (pcnt >= FEMU_CEL_MAX_FN_ARGS) {
-        return p_fail(p, FEMU_CEL_ERR_FN_LIMIT, p->pos);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_FN_LIMIT, p->pos);
       }
       params[pcnt] = arena_dup_slice(&p->rs->arena, pt.text.ptr, pt.text.len);
-      if (params[pcnt].ptr == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, p->pos);
+      if (params[pcnt].ptr == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, p->pos);
       pcnt++;
       size_t sv = p->pos;
       cel_tok_t sep;
       if (!next_token(p, &sep)) return false;
-      if (tok_is_punct(&sep, ",")) continue;
+      if (tok_is_punct(sep.kind, sep.text.ptr, sep.text.len, ',')) continue;
       p->pos = sv;
       break;
     }
   }
-  if (!expect_punct(p, ")")) return false;
-  if (!expect_punct(p, "{")) return false;
+  if (!expect_punct(p, ')')) return false;
+  if (!expect_punct(p, '{')) return false;
 
   femu_slice_t let_names[FEMU_CEL_MAX_LET_BINDINGS];
   cel_ast_expr_t *let_asts[FEMU_CEL_MAX_LET_BINDINGS];
@@ -1528,51 +1424,51 @@ static bool parse_function_decl(cel_parser_t *p, uint32_t scope_id) {
     size_t st_at = p->pos;
     cel_tok_t kw;
     if (!next_token(p, &kw)) return false;
-    if (tok_is_ident(&kw, "let")) {
+    if (tok_is_ident(kw.kind, kw.text.ptr, kw.text.len, CEL_LITERAL_BYTES("let"))) {
       if (lcnt >= FEMU_CEL_MAX_LET_BINDINGS) {
-        return p_fail(p, FEMU_CEL_ERR_FN_LIMIT, st_at);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_FN_LIMIT, st_at);
       }
       cel_tok_t lt;
       if (!next_token(p, &lt) || lt.kind != TOK_IDENT) {
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
       }
-      if (!expect_punct(p, "=")) return false;
+      if (!expect_punct(p, '=')) return false;
       cel_ast_expr_t *le = parse_expr(p);
       if (le == NULL) return false;
       if (ast_compiled_depth(le) > FEMU_CEL_MAX_EXPR_DEPTH) {
-        return p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, st_at);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, st_at);
       }
-      if (!expect_punct(p, ";")) return false;
+      if (!expect_punct(p, ';')) return false;
       let_names[lcnt] = arena_dup_slice(&p->rs->arena, lt.text.ptr, lt.text.len);
-      if (let_names[lcnt].ptr == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, st_at);
+      if (let_names[lcnt].ptr == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, st_at);
       let_asts[lcnt] = le;
       lcnt++;
-    } else if (tok_is_ident(&kw, "return")) {
+    } else if (tok_is_ident(kw.kind, kw.text.ptr, kw.text.len, CEL_LITERAL_BYTES("return"))) {
       body_ast = parse_expr(p);
       if (body_ast == NULL) return false;
       if (ast_compiled_depth(body_ast) > FEMU_CEL_MAX_EXPR_DEPTH) {
-        return p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, st_at);
+        return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, st_at);
       }
       size_t sv = p->pos;
       cel_tok_t semi;
       if (!next_token(p, &semi)) return false;
-      if (!tok_is_punct(&semi, ";")) p->pos = sv;
-      if (!expect_punct(p, "}")) return false;
+      if (!tok_is_punct(semi.kind, semi.text.ptr, semi.text.len, ';')) p->pos = sv;
+      if (!expect_punct(p, '}')) return false;
       break;
     } else {
-      return p_fail(p, FEMU_CEL_ERR_SYNTAX, st_at);
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, st_at);
     }
   }
 
   if (p->rs->fn_count == p->rs->fn_cap) {
     uint32_t cap = femu_cel_grown_cap(p->rs->fn_cap);
-    if (cap <= p->rs->fn_cap) return p_fail(p, FEMU_CEL_ERR_OOM, fn_at);
+    if (cap <= p->rs->fn_cap) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, fn_at);
     cel_fn_compiled_t *nf = (cel_fn_compiled_t *)realloc(p->rs->fns, (size_t)cap * sizeof(cel_fn_compiled_t));
-    if (nf == NULL) return p_fail(p, FEMU_CEL_ERR_OOM, fn_at);
+    if (nf == NULL) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, fn_at);
     p->rs->fns = nf;
     p->rs->fn_cap = cap;
   }
-  cel_index_add(&p->rs->fn_index, fn_key_hash(scope_id, fname), p->rs->fn_count);
+  cel_index_add(&p->rs->fn_index, fn_key_hash(scope_id, fname.ptr, fname.len), p->rs->fn_count);
   cel_fn_compiled_t *fn = &p->rs->fns[p->rs->fn_count++];
   memset(fn, 0, sizeof(*fn));
   fn->declaration = femu_cel_function_start(fn_at);
@@ -1597,13 +1493,13 @@ static bool parse_allow_stmt(cel_parser_t *p, cel_allow_compiled_t *out) {
   for (;;) {
     cel_tok_t mt;
     if (!next_token(p, &mt) || mt.kind != TOK_IDENT) {
-      return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
     }
     mask |= femu_cel_method_mask(mt.text.ptr, mt.text.len);
     size_t sv = p->pos;
     cel_tok_t sep;
     if (!next_token(p, &sep)) return false;
-    if (tok_is_punct(&sep, ",")) continue;
+    if (tok_is_punct(sep.kind, sep.text.ptr, sep.text.len, ',')) continue;
     p->pos = sv;
     break;
   }
@@ -1612,15 +1508,15 @@ static bool parse_allow_stmt(cel_parser_t *p, cel_allow_compiled_t *out) {
   size_t sv = p->pos;
   cel_tok_t col_tok;
   if (!next_token(p, &col_tok)) return false;
-  if (tok_is_punct(&col_tok, ":")) {
+  if (tok_is_punct(col_tok.kind, col_tok.text.ptr, col_tok.text.len, ':')) {
     cel_tok_t if_tok;
-    if (!next_token(p, &if_tok) || !tok_is_ident(&if_tok, "if")) {
-      return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
+    if (!next_token(p, &if_tok) || !tok_is_ident(if_tok.kind, if_tok.text.ptr, if_tok.text.len, CEL_LITERAL_BYTES("if"))) {
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, p->pos);
     }
     cel_ast_expr_t *ce = parse_expr(p);
     if (ce == NULL) return false;
     if (ast_compiled_depth(ce) > FEMU_CEL_MAX_EXPR_DEPTH) {
-      return p_fail(p, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, sv);
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_EXPR_TOO_COMPLEX, sv);
     }
     out->unconditional = false;
     out->cond_ast = ce;
@@ -1632,7 +1528,7 @@ static bool parse_allow_stmt(cel_parser_t *p, cel_allow_compiled_t *out) {
   sv = p->pos;
   cel_tok_t semi;
   if (!next_token(p, &semi)) return false;
-  if (!tok_is_punct(&semi, ";")) p->pos = sv;
+  if (!tok_is_punct(semi.kind, semi.text.ptr, semi.text.len, ';')) p->pos = sv;
   return true;
 }
 
@@ -1659,7 +1555,7 @@ static bool parse_match_block(cel_parser_t *p,
                               cel_match_block_t *out) {
   size_t m_at = p->pos;
   memset(out, 0, sizeof(*out));
-  parser_line_col(p, m_at, &out->line, &out->col);
+  parser_line_col(p->src, m_at, &p->seen_pos, &p->seen_line, &p->seen_col, &out->line, &out->col);
 
   cel_path_seg_t *segs = NULL;
   uint32_t scnt = 0U;
@@ -1683,20 +1579,20 @@ static bool parse_match_block(cel_parser_t *p,
           "a match may contain at most one recursive wildcard" :
           "in rules_version 1 a recursive wildcard must be the final path segment"));
     }
-    return p_fail(p, FEMU_CEL_ERR_SYNTAX, m_at);
+    return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, m_at);
   }
 
   uint32_t new_depth = match_depth + 1U;
   uint32_t new_segs = acc_segs + scnt;
   uint32_t new_caps = acc_caps + own_caps;
   if (!femu_cel_rules_limits_valid(0ULL, 0U, new_depth, new_segs, new_caps, 0U, 0U, 0U)) {
-    return p_fail(p, FEMU_CEL_ERR_MATCH_LIMIT, m_at);
+    return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_MATCH_LIMIT, m_at);
   }
 
   uint32_t my_scope = alloc_scope(p->rs, parent_scope_id);
-  if (my_scope == UINT32_MAX) return p_fail(p, FEMU_CEL_ERR_OOM, m_at);
+  if (my_scope == UINT32_MAX) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, m_at);
 
-  if (!expect_punct(p, "{")) return false;
+  if (!expect_punct(p, '{')) return false;
 
   cel_allow_compiled_t *allows = NULL;
   uint32_t acnt = 0U, acap = 0U;
@@ -1707,15 +1603,15 @@ static bool parse_match_block(cel_parser_t *p,
     size_t it_at = p->pos;
     cel_tok_t t;
     if (!next_token(p, &t)) return false;
-    if (tok_is_punct(&t, "}")) break;
-    if (tok_is_ident(&t, "allow")) {
-      if (!grow_stmt_list(&p->rs->arena, (void **)&allows, &acap, acnt, sizeof(*allows))) return p_fail(p, FEMU_CEL_ERR_OOM, it_at);
+    if (tok_is_punct(t.kind, t.text.ptr, t.text.len, '}')) break;
+    if (tok_is_ident(t.kind, t.text.ptr, t.text.len, CEL_LITERAL_BYTES("allow"))) {
+      if (!grow_stmt_list(&p->rs->arena, (void **)&allows, &acap, acnt, sizeof(*allows))) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, it_at);
       if (!parse_allow_stmt(p, &allows[acnt])) return false;
       acnt++;
-    } else if (tok_is_ident(&t, "function")) {
+    } else if (tok_is_ident(t.kind, t.text.ptr, t.text.len, CEL_LITERAL_BYTES("function"))) {
       if (!parse_function_decl(p, my_scope)) return false;
-    } else if (tok_is_ident(&t, "match")) {
-      if (!grow_stmt_list(&p->rs->arena, (void **)&children, &ccap, ccnt, sizeof(*children))) return p_fail(p, FEMU_CEL_ERR_OOM, it_at);
+    } else if (tok_is_ident(t.kind, t.text.ptr, t.text.len, CEL_LITERAL_BYTES("match"))) {
+      if (!grow_stmt_list(&p->rs->arena, (void **)&children, &ccap, ccnt, sizeof(*children))) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, it_at);
       if (!parse_match_block(p, my_scope, new_depth, new_segs, new_caps, &children[ccnt])) {
         return false;
       }
@@ -1725,7 +1621,7 @@ static bool parse_match_block(cel_parser_t *p,
         report_text(p->report, "%.*s", femu_slice_from_cstr("expected `}` before end of input"));
         it_at = p->pos;
       }
-      return p_fail(p, FEMU_CEL_ERR_SYNTAX, it_at);
+      return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_SYNTAX, it_at);
     }
   }
 
@@ -1843,30 +1739,44 @@ static void collect_fn_edges(const femu_cel_ruleset_t *rs,
   }
 }
 
-/* The call graph: the functions `u` calls are `targets[first[u] .. first[u + 1])`, ascending. */
-static int32_t dfs_call_graph(uint32_t u,
-                              const uint32_t *first,
-                              const uint32_t *targets,
-                              uint8_t *color,
-                              uint32_t *memo_depth, uint32_t *cycle) {
-  color[u] = 1U; /* Visiting (gray) -> back-edge means cycle! */
-  uint32_t best = 1U;
+/* Visit the callees targets[first[u] .. first[u + 1]) in declaration order. While a vertex is on the
+ * component stack its memo is the lowest active position it reaches. Once closed its memo is the longest
+ * chain starting there if the graph is acyclic. Depths are never consulted for a verdict if any cycle exists. */
+static void dfs_call_graph(uint32_t u,
+                           const uint32_t *first, const uint32_t *targets, uint8_t *color,
+                           uint32_t *memo, uint32_t *pending, uint32_t *top, uint32_t *cycle) {
+  uint32_t base = *top;
+  pending[base] = u;
+  *top = base + 1U;
+  color[u] = 1U;
+  memo[u] = base;
+  uint32_t low = base, best = 1U;
+  bool self = false;
   for (uint32_t k = first[u]; k < first[u + 1U]; k++) {
     uint32_t v = targets[k];
-    uint32_t visit = femu_cel_visit(color[v]);
-    if (visit == 1U) {
-      *cycle = v;
-      return -1; /* Cycle detected (`RULES-RECURSION`) */
+    if (v == u) self = true;
+    if (color[v] == 0U) dfs_call_graph(v, first, targets, color, memo, pending, top, cycle);
+    if (femu_cel_visit(color[v]) == 1U) {
+      if (memo[v] < low) low = memo[v];
+    } else {
+      best = femu_cel_deeper(best, 1U + memo[v]);
     }
-    if (visit == 0U && dfs_call_graph(v, first, targets, color, memo_depth, cycle) < 0) return -1;
-    best = femu_cel_deeper(best, 1U + memo_depth[v]);
   }
-  color[u] = 2U; /* Done (black) */
-  memo_depth[u] = best;
-  return (int32_t)best;
+  if (low < base) {
+    memo[u] = low;
+    return;
+  }
+  *cycle = femu_cel_close_component(pending, base, *top, self, best, color, memo, *cycle);
+  *top = base;
 }
 
-static int cel_u32_cmp(const void *lhs, const void *rhs) {
+static int cel_u32_cmp(const void *lhs, const void *rhs)
+  _ghost_arg(uint32_t left)
+  _ghost_arg(uint32_t right)
+  _preserves(_inline_pulse(uint32_t_pts_to $(lhs) 0.5R $(left)))
+  _preserves(_inline_pulse(uint32_t_pts_to $(rhs) 0.5R $(right)))
+  _ensures(return == (left < right ? -1 : (left > right ? 1 : 0)))
+{
   uint32_t a = *(const uint32_t *)lhs, b = *(const uint32_t *)rhs;
   return a < b ? -1 : (a > b ? 1 : 0);
 }
@@ -1896,13 +1806,15 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_r
   uint8_t *color = (uint8_t *)calloc(n, sizeof(uint8_t));
   uint32_t *memo = (uint32_t *)calloc(n, sizeof(uint32_t));
   uint8_t *roots = (uint8_t *)calloc(n, sizeof(uint8_t));
-  uint8_t *called = (uint8_t *)calloc(n, sizeof(uint8_t));
-  if (first == NULL || color == NULL || memo == NULL || roots == NULL || called == NULL) {
+  /* During edge collection the first n bytes of the pending stack serve as the per-caller marks. */
+  uint32_t *pending = (uint32_t *)calloc(n, sizeof(uint32_t));
+  uint8_t *called = (uint8_t *)pending;
+  if (first == NULL || color == NULL || memo == NULL || roots == NULL || pending == NULL) {
     free(first);
     free(color);
     free(memo);
     free(roots);
-    free(called);
+    free(pending);
     return FEMU_CEL_ERR_OOM;
   }
   cel_edge_sink_t root_sink = {.mark = roots};
@@ -1920,7 +1832,7 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_r
     }
     collect_fn_edges(rs, rs->fns[i].scope_id, rs->fns[i].body_ast, &edges, &arity_err);
     if (edges.oom) break;
-    qsort(edges.list + from, edges.count - from, sizeof(uint32_t), cel_u32_cmp);
+    if (edges.count - from > 1U) qsort(edges.list + from, edges.count - from, sizeof(uint32_t), cel_u32_cmp);
     for (uint32_t k = from; k < edges.count; k++) called[edges.list[k]] = 0U;
     first[i + 1U] = edges.count;
   }
@@ -1928,12 +1840,14 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_r
 
   static const femu_cel_err_t kGraphVerdict[3] = {FEMU_CEL_OK, FEMU_CEL_ERR_OOM, FEMU_CEL_ERR_FN_LIMIT};
   femu_cel_err_t verdict = kGraphVerdict[femu_cel_graph_verdict(edges.oom, arity_err)];
-  uint32_t subject = 0U;
-  /* A cycle is an error wherever it is; all cycles are found before any depth is judged */
-  for (uint32_t i = 0U; verdict == FEMU_CEL_OK && i < n; i++) {
-    if (color[i] == 0U && dfs_call_graph(i, first, targets, color, memo, &subject) < 0) {
-      verdict = FEMU_CEL_ERR_RECURSION;
+  uint32_t subject = n;
+  if (verdict == FEMU_CEL_OK) {
+    uint32_t top = 0U;
+    for (uint32_t i = 0U; i < n; i++) {
+      if (color[i] == 0U) dfs_call_graph(i, first, targets, color, memo, pending, &top, &subject);
+      if (subject == 0U) break;
     }
+    if (subject != n) verdict = FEMU_CEL_ERR_RECURSION;
   }
   /* The depth counts function-to-function calls, not frames, along the chains a condition
    * can start: 21 functions in a row make 20 calls and compile, one more does not
@@ -1986,7 +1900,7 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_r
   }
   free(first);
   free(edges.list);
-  free(called);
+  free(pending);
   free(color);
   free(memo);
   free(roots);
@@ -2006,23 +1920,23 @@ static bool add_const(femu_cel_ruleset_t *rs, cel_const_t c, uint32_t *out_idx) 
   }
   uint32_t idx = rs->const_count++;
   rs->consts[idx] = c;
-  /* Every constant is indexed by its string (an empty one for numbers), as the deduplication below compares them all. */
-  if (const_with_str(rs, c.str) < 0) cel_index_add(&rs->str_index, str_key_hash(c.str), idx);
   *out_idx = idx;
   return true;
 }
 
 static bool add_str_const(femu_cel_ruleset_t *rs, femu_slice_t s, uint32_t *out_idx) {
-  /* Deduplicate identical arena string pointers */
-  int64_t found = const_with_str(rs, s);
+  if (s.len == SIZE_MAX) return false;
+  const cel_index_t *ix = &rs->str_index;
+  uint64_t hash = str_key_hash((uint64_t)(uintptr_t)s.ptr, (uint64_t)s.len);
+  int64_t found = const_with_str(rs->consts, rs->const_count, ix->slots, (size_t)ix->cap, ix->off, s, hash);
   if (found >= 0) {
     *out_idx = (uint32_t)found;
     return true;
   }
-  cel_const_t c;
-  memset(&c, 0, sizeof(c));
-  c.str = s;
-  return add_const(rs, c, out_idx);
+  cel_const_t c = {.u.ptr = s.ptr, .len = s.len};
+  if (!add_const(rs, c, out_idx)) return false;
+  cel_index_add(&rs->str_index, hash, *out_idx);
+  return true;
 }
 
 static bool emit_bc(femu_cel_ruleset_t *rs,
@@ -2080,16 +1994,12 @@ static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_as
     case CEL_AST_BOOL:
       return emit_bc(rs, BC_PUSH_BOOL, e->u.bool_v ? 1U : 0U, 0U, 0U, 0U, NULL);
     case CEL_AST_INT: {
-      cel_const_t c;
-      memset(&c, 0, sizeof(c));
-      c.i64 = e->u.int_v;
+      cel_const_t c = {.u.i64 = e->u.int_v, .len = SIZE_MAX};
       uint32_t idx = 0U;
       return add_const(rs, c, &idx) && emit_bc(rs, BC_PUSH_INT, 0U, 0U, idx, 0U, NULL);
     }
     case CEL_AST_FLOAT: {
-      cel_const_t c;
-      memset(&c, 0, sizeof(c));
-      c.f64 = e->u.float_v;
+      cel_const_t c = {.u.f64 = e->u.float_v, .len = SIZE_MAX};
       uint32_t idx = 0U;
       return add_const(rs, c, &idx) && emit_bc(rs, BC_PUSH_FLOAT, 0U, 0U, idx, 0U, NULL);
     }
@@ -2282,18 +2192,16 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
     return FEMU_CEL_ERR_INVALID_UTF8;
   }
   /* Reject control characters other than `\t`, `\n`, `\r` (`parse.rs:5`) */
-  for (size_t i = 0U; i < source.len; i++) {
-    uint8_t b = source.ptr[i];
-    if ((b < 0x20U && b != '\t' && b != '\n' && b != '\r') || b == 0x7FU) {
-      if (report) {
-        report->offset = i;
-        report_text(report, "%.*s", femu_slice_from_cstr("control character in source"));
-      }
-      if (out_err_line != NULL && out_err_col != NULL) {
-        compute_line_col(source.ptr, source.len, i, out_err_line, out_err_col);
-      }
-      return FEMU_CEL_ERR_SYNTAX;
+  size_t invalid = source.len == 0U ? 0U : femu_cel_control_at(source.ptr, source.len);
+  if (invalid != source.len) {
+    if (report) {
+      report->offset = invalid;
+      report_text(report, "%.*s", femu_slice_from_cstr("control character in source"));
     }
+    if (out_err_line != NULL && out_err_col != NULL) {
+      compute_line_col(source.ptr, source.len, invalid, out_err_line, out_err_col);
+    }
+    return FEMU_CEL_ERR_SYNTAX;
   }
 
   femu_cel_ruleset_t *rs = (femu_cel_ruleset_t *)calloc(1U, sizeof(femu_cel_ruleset_t));
@@ -2319,11 +2227,11 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
   size_t sv0 = p.pos;
   cel_tok_t t0;
   if (!next_token(&p, &t0)) goto fail;
-  if (tok_is_ident(&t0, "rules_version")) {
-    if (!expect_punct(&p, "=")) goto fail;
+  if (tok_is_ident(t0.kind, t0.text.ptr, t0.text.len, CEL_LITERAL_BYTES("rules_version"))) {
+    if (!expect_punct(&p, '=')) goto fail;
     cel_tok_t vt;
     if (!next_token(&p, &vt) || vt.kind != TOK_STR) {
-      p_fail(&p, FEMU_CEL_ERR_SYNTAX, p.pos);
+      p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_SYNTAX, p.pos);
       goto fail;
     }
     if (femu_slice_eq(vt.text, femu_slice_from_cstr("1"))) {
@@ -2335,13 +2243,13 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
         report->stage = "static";
         report_text(report, "unsupported rules_version `%.*s`", vt.text);
       }
-      p_fail(&p, FEMU_CEL_ERR_UNSUPPORTED_VERSION, sv0);
+      p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_UNSUPPORTED_VERSION, sv0);
       goto fail;
     }
     size_t sv_semi = p.pos;
     cel_tok_t semi;
     if (!next_token(&p, &semi)) goto fail;
-    if (!tok_is_punct(&semi, ";")) p.pos = sv_semi;
+    if (!tok_is_punct(semi.kind, semi.text.ptr, semi.text.len, ';')) p.pos = sv_semi;
   } else {
     p.pos = sv0;
   }
@@ -2355,32 +2263,32 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
     if (!next_token(&p, &kw)) goto fail;
     if (kw.kind == TOK_EOF) break;
 
-    if (tok_is_ident(&kw, "function")) {
+    if (tok_is_ident(kw.kind, kw.text.ptr, kw.text.len, CEL_LITERAL_BYTES("function"))) {
       if (!parse_function_decl(&p, top_scope)) goto fail;
       continue;
     }
-    if (!tok_is_ident(&kw, "service")) {
+    if (!tok_is_ident(kw.kind, kw.text.ptr, kw.text.len, CEL_LITERAL_BYTES("service"))) {
       if (report) {
         report_text(report, "%.*s", femu_slice_from_cstr("expected `service`"));
         kw_at = kw.start_pos;
       }
-      p_fail(&p, FEMU_CEL_ERR_SYNTAX, kw_at);
+      p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_SYNTAX, kw_at);
       goto fail;
     }
     if (scnt >= 8U) {
-      p_fail(&p, FEMU_CEL_ERR_SYNTAX, kw_at);
+      p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_SYNTAX, kw_at);
       goto fail;
     }
 
     cel_tok_t s1;
     if (!next_token(&p, &s1) || s1.kind != TOK_IDENT) {
-      p_fail(&p, FEMU_CEL_ERR_SYNTAX, p.pos);
+      p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_SYNTAX, p.pos);
       goto fail;
     }
-    if (!expect_punct(&p, ".")) goto fail;
+    if (!expect_punct(&p, '.')) goto fail;
     cel_tok_t s2;
     if (!next_token(&p, &s2) || s2.kind != TOK_IDENT) {
-      p_fail(&p, FEMU_CEL_ERR_SYNTAX, p.pos);
+      p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_SYNTAX, p.pos);
       goto fail;
     }
 
@@ -2392,17 +2300,17 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
                femu_slice_eq(s2.text, femu_slice_from_cstr("storage"))) {
       skind = FEMU_CEL_SERVICE_STORAGE;
     } else {
-      p_fail(&p, FEMU_CEL_ERR_SYNTAX, kw_at);
+      p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_SYNTAX, kw_at);
       goto fail;
     }
 
     uint32_t svc_scope = alloc_scope(rs, top_scope);
     if (svc_scope == UINT32_MAX) {
-      p_fail(&p, FEMU_CEL_ERR_OOM, kw_at);
+      p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_OOM, kw_at);
       goto fail;
     }
 
-    if (!expect_punct(&p, "{")) goto fail;
+    if (!expect_punct(&p, '{')) goto fail;
 
     cel_match_block_t *svc_blocks = NULL;
     uint32_t bcnt = 0U, bcap = 0U;
@@ -2410,26 +2318,26 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
       size_t it_at = p.pos;
       cel_tok_t bt;
       if (!next_token(&p, &bt)) goto fail;
-      if (tok_is_punct(&bt, "}")) break;
-      if (tok_is_ident(&bt, "function")) {
+      if (tok_is_punct(bt.kind, bt.text.ptr, bt.text.len, '}')) break;
+      if (tok_is_ident(bt.kind, bt.text.ptr, bt.text.len, CEL_LITERAL_BYTES("function"))) {
         if (!parse_function_decl(&p, svc_scope)) goto fail;
-      } else if (tok_is_ident(&bt, "match")) {
+      } else if (tok_is_ident(bt.kind, bt.text.ptr, bt.text.len, CEL_LITERAL_BYTES("match"))) {
         if (!grow_stmt_list(&rs->arena, (void **)&svc_blocks, &bcap, bcnt, sizeof(*svc_blocks))) {
-          p_fail(&p, FEMU_CEL_ERR_OOM, it_at);
+          p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_OOM, it_at);
           goto fail;
         }
         if (!parse_match_block(&p, svc_scope, 0U, 0U, 0U, &svc_blocks[bcnt])) goto fail;
         bcnt++;
       } else {
         /* Note: `allow` directly inside `service` outside `match` is invalid (`parse.rs:844`) */
-        if (report && tok_is_ident(&bt, "allow")) {
+        if (report && tok_is_ident(bt.kind, bt.text.ptr, bt.text.len, CEL_LITERAL_BYTES("allow"))) {
           report_text(report, "%.*s", femu_slice_from_cstr("`allow` is only valid inside a `match` block"));
           it_at = bt.start_pos;
         } else if (report && bt.kind == TOK_EOF) {
           report_text(report, "%.*s", femu_slice_from_cstr("expected `}` before end of input"));
           it_at = p.pos;
         }
-        p_fail(&p, FEMU_CEL_ERR_SYNTAX, it_at);
+        p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_SYNTAX, it_at);
         goto fail;
       }
     }
@@ -2443,14 +2351,14 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
 
   if (scnt == 0U) {
     if (report) report_text(report, "%.*s", femu_slice_from_cstr("expected at least one `service` block"));
-    p_fail(&p, FEMU_CEL_ERR_SYNTAX, p.pos);
+    p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_SYNTAX, p.pos);
     goto fail;
   }
 
   rs->service_count = scnt;
   rs->services = (cel_service_compiled_t *)femu_arena_alloc(&rs->arena, scnt * sizeof(cel_service_compiled_t));
   if (rs->services == NULL) {
-    p_fail(&p, FEMU_CEL_ERR_OOM, p.pos);
+    p_fail(&p.err, &p.err_offset, FEMU_CEL_ERR_OOM, p.pos);
     goto fail;
   }
   memcpy(rs->services, tmp_services, scnt * sizeof(cel_service_compiled_t));
@@ -2566,27 +2474,34 @@ void femu_cel_destroy(femu_cel_ruleset_t *rs) {
   free(rs);
 }
 
-uint8_t femu_cel_get_rules_version(const femu_cel_ruleset_t *rs) {
+uint8_t femu_cel_get_rules_version(_nullable const femu_cel_ruleset_t *rs) {
   return rs != NULL ? rs->rules_version : 2U;
 }
 
 /* --- Runtime Value Helpers & Exact Numeric / Collection Operations --- */
 
-static femu_cel_val_t make_soft_err(void) {
+static femu_cel_val_t make_soft_err(void)
+  _ensures(return.kind == 17)
+{
   femu_cel_val_t v;
   memset(&v, 0, sizeof(v));
   v.kind = FEMU_CEL_VAL_SOFT_ERR;
   return v;
 }
 
-static femu_cel_val_t make_hard_err(void) {
+static femu_cel_val_t make_hard_err(void)
+  _ensures(return.kind == 18)
+{
   femu_cel_val_t v;
   memset(&v, 0, sizeof(v));
   v.kind = FEMU_CEL_VAL_HARD_ERR;
   return v;
 }
 
-static femu_cel_val_t make_bool_val(bool b) {
+static femu_cel_val_t make_bool_val(bool b)
+  _ensures(return.kind == 1)
+  _ensures(return.u.bool_v._active && return.u.bool_v == b)
+{
   femu_cel_val_t v;
   memset(&v, 0, sizeof(v));
   v.kind = FEMU_CEL_VAL_BOOL;
@@ -2594,7 +2509,10 @@ static femu_cel_val_t make_bool_val(bool b) {
   return v;
 }
 
-static femu_cel_val_t make_int_val(int64_t i) {
+static femu_cel_val_t make_int_val(int64_t i)
+  _ensures(return.kind == 2)
+  _ensures(return.u.int_v._active && return.u.int_v == i)
+{
   femu_cel_val_t v;
   memset(&v, 0, sizeof(v));
   v.kind = FEMU_CEL_VAL_INT;
@@ -2602,7 +2520,10 @@ static femu_cel_val_t make_int_val(int64_t i) {
   return v;
 }
 
-static femu_cel_val_t make_float_val(double d) {
+static femu_cel_val_t make_float_val(double d)
+  _ensures(return.kind == 3)
+  _ensures((_Bool)_inline_pulse(($(return)).fld_u == Union_femu_cel_val_anon_1_float_v $(d)))
+{
   femu_cel_val_t v;
   memset(&v, 0, sizeof(v));
   v.kind = FEMU_CEL_VAL_FLOAT;
@@ -2610,7 +2531,10 @@ static femu_cel_val_t make_float_val(double d) {
   return v;
 }
 
-static femu_cel_val_t make_str_val(femu_slice_t s) {
+static femu_cel_val_t make_str_val(femu_slice_t s)
+  _ensures(return.kind == 4)
+  _ensures((_Bool)_inline_pulse(($(return)).fld_u == Union_femu_cel_val_anon_1_slice_v $(s)))
+{
   femu_cel_val_t v;
   memset(&v, 0, sizeof(v));
   v.kind = FEMU_CEL_VAL_STRING;
@@ -2618,7 +2542,10 @@ static femu_cel_val_t make_str_val(femu_slice_t s) {
   return v;
 }
 
-static femu_cel_val_t make_fragment_val(uint16_t unit) {
+static femu_cel_val_t make_fragment_val(uint16_t unit)
+  _ensures(return.kind == 5)
+  _ensures(return.u.fragment_u16._active && return.u.fragment_u16 == unit)
+{
   femu_cel_val_t v;
   memset(&v, 0, sizeof(v));
   v.kind = FEMU_CEL_VAL_FRAGMENT;
@@ -2626,13 +2553,19 @@ static femu_cel_val_t make_fragment_val(uint16_t unit) {
   return v;
 }
 
-static uint8_t val_to_kleene4(const femu_cel_val_t *v) {
+static uint8_t val_to_kleene4(const femu_cel_val_t *v)
+  _requires(v->kind == 1 ==> v->u.bool_v._active)
+  _ensures(return == (v->kind == 18 ? 3 : (v->kind == 1 ? (v->u.bool_v ? 1 : 0) : 2)))
+{
   /* `SOFT_ERR` or a non-boolean type error is 2. */
   bool boolean = v->kind == FEMU_CEL_VAL_BOOL;
   return femu_cel_kleene4_of(v->kind == FEMU_CEL_VAL_HARD_ERR, boolean, boolean && v->u.bool_v);
 }
 
-static femu_cel_val_t kleene4_to_val(uint8_t k4) {
+static femu_cel_val_t kleene4_to_val(uint8_t k4)
+  _ensures(return.kind == (k4 <= 1 ? 1 : (k4 == 3 ? 18 : 17)))
+  _ensures(k4 <= 1 ==> (return.u.bool_v._active && return.u.bool_v == (k4 == 1)))
+{
   if (k4 == 0U) return make_bool_val(false);
   if (k4 == 1U) return make_bool_val(true);
   if (k4 == 3U) return make_hard_err();
@@ -2641,9 +2574,11 @@ static femu_cel_val_t kleene4_to_val(uint8_t k4) {
 
 static const femu_cel_val_t *cel_map_lookup(const femu_cel_val_t *m, femu_slice_t key) {
   if (m == NULL || (m->kind != FEMU_CEL_VAL_MAP && m->kind != FEMU_CEL_VAL_PARTIAL_MAP)) return NULL;
+  if (m->u.map_v.count == 0U) return NULL;
+  const femu_cel_kv_t *entries = m->u.map_v.entries;
   for (size_t i = 0U; i < m->u.map_v.count; i++) {
-    if (femu_slice_eq(m->u.map_v.entries[i].key, key)) {
-      return m->u.map_v.entries[i].val;
+    if (femu_slice_eq(entries[i].key, key)) {
+      return entries[i].val;
     }
   }
   return NULL;
@@ -2775,7 +2710,7 @@ static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, in
   if (order == 0U) return false;
   if (order == 1U) return cel_cmp_numbers(a, b, out_cmp);
   /* Ordered comparison requires well-formed UTF-8 strings (`eval.rs:5787`). */
-  if (order == 2U && (cel_text_has_lone_unit(a->u.slice_v) || cel_text_has_lone_unit(b->u.slice_v))) return false;
+  if (order == 2U && (cel_text_has_lone_unit(a->u.slice_v.ptr, a->u.slice_v.len) || cel_text_has_lone_unit(b->u.slice_v.ptr, b->u.slice_v.len))) return false;
   if (order == 4U) {
     *out_cmp = (int)femu_i128_cmp(a->u.time_ns, b->u.time_ns);
     return true;
@@ -2792,7 +2727,7 @@ static femu_cel_val_t cel_utf16_slice_op(femu_slice_t s,
                                          bool production,
                                          femu_arena_t *arena) {
   size_t total_units = 0U;
-  if (s.len > 0U && !cel_text_utf16_units(s, &total_units)) {
+  if (s.len > 0U && !cel_text_utf16_units(s.ptr, s.len, &total_units)) {
     return make_soft_err();
   }
   if (is_single_index) {
@@ -2817,40 +2752,27 @@ static femu_cel_val_t cel_utf16_slice_op(femu_slice_t s,
     return make_str_val(femu_slice_from_bytes((const uint8_t *)"", 0U));
   }
 
+  if (s.len > SIZE_MAX - 8U) return make_hard_err();
   uint8_t *out = (uint8_t *)femu_arena_alloc(arena, s.len + 8U);
   if (out == NULL) return make_hard_err();
-  size_t out_len = 0U;
-  size_t cur_u16 = 0U;
-  size_t at = 0U;
-  bool cut_pair = false;
-  uint16_t cut_unit = 0U;
+  bool split_lo = false, split_hi = false;
+  size_t lo = femu_cel_utf16_edge(s.ptr, s.len, 0U, want_lo, &split_lo);
+  size_t begin = split_lo ? lo + 4U : lo;
+  size_t remaining = want_hi - want_lo - (split_lo ? 1U : 0U);
+  size_t end = femu_cel_utf16_edge(s.ptr, s.len, begin, remaining, &split_hi);
 
-  while (at < s.len && cur_u16 < want_hi) {
-    size_t w = cel_text_step(s, at);
-    if (w == 0U) return make_soft_err();
-    size_t uw = (w == 4U) ? 2U : 1U;
-    size_t next_u16 = cur_u16 + uw;
-    if (next_u16 > want_lo) {
-      if (uw == 2U && (cur_u16 < want_lo || next_u16 > want_hi)) {
-        /* Cutting a surrogate pair at either endpoint (`eval.rs:6433-6458`). */
-        uint16_t half = femu_cel_cut_unit(s.ptr, at, cur_u16 < want_lo);
-        cut_pair = true;
-        cut_unit = half;
-        out_len += femu_cel_utf8_put(out + out_len, (uint32_t)half);
-      } else {
-        memcpy(out + out_len, s.ptr + at, w);
-        out_len += w;
-      }
-    }
-    cur_u16 = next_u16;
-    at += w;
+  /* Keep the uncut bytes intact. Only the two endpoints can need a new three-byte WTF-8 encoding. */
+  if (production && (split_lo || split_hi)) {
+    if (want_hi - want_lo != 1U) return make_soft_err();
+    return make_fragment_val(femu_cel_cut_unit(s.ptr, split_lo ? lo : end, split_lo));
   }
-  if (production && cut_pair) {
-    if (want_hi - want_lo == 1U) {
-      return make_fragment_val(cut_unit);
-    }
-    return make_soft_err();
+  size_t out_len = 0U;
+  if (split_lo) out_len = femu_cel_utf8_put(out, femu_cel_cut_unit(s.ptr, lo, true));
+  if (begin < end) {
+    memcpy(out + out_len, s.ptr + begin, end - begin);
+    out_len += end - begin;
   }
+  if (split_hi) out_len += femu_cel_utf8_put(out + out_len, femu_cel_cut_unit(s.ptr, end, false));
   return make_str_val(femu_slice_from_bytes(out, out_len));
 }
 
@@ -2882,36 +2804,6 @@ static femu_cel_val_t build_dedup_set(const femu_cel_val_t *src_items,
   res.u.list_v.items = arr;
   res.u.list_v.count = ucnt;
   return res;
-}
-
-static void split_timestamp_utc(femu_i128_t ns,
-                                int64_t *out_year,
-                                uint32_t *out_month,
-                                uint32_t *out_day,
-                                uint32_t *out_hour,
-                                uint32_t *out_min,
-                                uint32_t *out_sec,
-                                uint32_t *out_nanos,
-                                int64_t *out_unix_secs,
-                                int64_t *out_days) {
-  /* Convert signed 128-bit epoch ns to `(unix_secs, subsec_nanos in 0..999_999_999)` */
-  __int128 raw = femu_i128_to_native(ns);
-  __int128 q = raw / 1000000000;
-  __int128 r = raw % 1000000000;
-  if (r < 0) {
-    r += 1000000000;
-    q -= 1;
-  }
-  int64_t secs = (int64_t)q;
-  int64_t sod = 0;
-  int64_t days = femu_cel_day_split(secs, &sod);
-  femu_civil_from_days(days, out_year, out_month, out_day);
-  *out_hour = (uint32_t)(sod / 3600LL);
-  *out_min = (uint32_t)((sod % 3600LL) / 60LL);
-  *out_sec = (uint32_t)(sod % 60LL);
-  *out_nanos = (uint32_t)r;
-  *out_unix_secs = secs;
-  *out_days = days;
 }
 
 static femu_slice_t format_path_canonical(const femu_cel_val_t *pv, femu_arena_t *arena) {
@@ -2954,40 +2846,36 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
     memcpy(out, f < 0.0 ? "-inf" : "inf", n);
     return n;
   }
-  char sci[40] = "";
-  for (int precision = 0; precision <= 16; precision++) {
-    if (femu_json_snprintf_e(sci, sizeof(sci), precision, f) < 0) break;
-    double back = 0.0;
-    if (femu_parse_f64((const uint8_t *)sci, strlen(sci), &back) && back == f) break;
-  }
-  /* `sci` is `[-]d[.ddd]e<sign>dd[d]` */
-  char digits[20];
-  size_t digit_count = 0U;
-  size_t at = 0U;
-  bool negative = false;
-  if (sci[at] == '-') {
-    negative = true;
-    at++;
-  }
-  while (sci[at] != '\0' && sci[at] != 'e') {
-    if (sci[at] >= '0' && sci[at] <= '9' && digit_count < sizeof(digits)) {
-      digits[digit_count++] = sci[at];
-    }
-    at++;
-  }
-  int exp10 = sci[at] == 'e' ? atoi(sci + at + 1U) : 0;
-  if (digit_count != 0U) digit_count = femu_cel_trim_zeros((const uint8_t *)digits, (uint32_t)digit_count);
-  if (digit_count == 0U || exp10 < -330 || exp10 > 310) {
-    /* Only when the C locale could not be selected; answer a well-formed zero rather than read past */
+  /* The JSON formatter tries both the nearest decimal and the next larger magnitude. At a power of two only the latter may round back. */
+  char text[FEMU_JSON_F64_MAX_BYTES];
+  size_t len = femu_json_format_f64(fabs(f), text);
+  const uint8_t *bytes = (const uint8_t *)text;
+  size_t point = 0U;
+  size_t mantissa_end = femu_cel_number_end(bytes, len, 0U, &point);
+  int64_t exponent = 0;
+  if (point == 0U || (mantissa_end < len && (bytes[mantissa_end] != 'e' || !femu_cel_int_text(bytes + mantissa_end + 1U, len - mantissa_end - 1U, &exponent))) ||
+      exponent < -324 || exponent > 308) {
     out[0] = '0';
     return 1U;
   }
+  uint8_t mantissa[FEMU_JSON_F64_MAX_BYTES];
+  uint32_t count = femu_cel_float_digits(bytes, (uint32_t)point, (uint32_t)mantissa_end, mantissa);
+  count = femu_cel_trim_zeros(mantissa, count);
+  uint32_t first = femu_cel_float_first(mantissa, count);
+  uint8_t *digits = mantissa + first;
+  uint32_t digit_count = count - first;
+  int32_t exp10 = (int32_t)exponent + (int32_t)point - 1 - (int32_t)first;
+  if (digit_count > 17U || exp10 < -324 || exp10 > 308) {
+    out[0] = '0';
+    return 1U;
+  }
+  bool negative = signbit(f) != 0;
   /* Rust `f64::to_string` rounds exact halfway ties away from zero, whereas `snprintf` rounds
    * ties-to-even. For `p = -k > 0` fractional digits, a binary fraction scaled by 10^p is a
    * half-integer iff scaling by 2^p gives a half-integer (ending in 2.5 or 7.5); only 2.5
    * differs between ties-to-even (2) and ties-away-from-zero (3) (same theorem as femu_json.c). */
   int k = (exp10 + 1) - (int)digit_count;
-  if (femu_cel_float_tie_candidate((int32_t)exp10, (uint32_t)digit_count, (uint8_t)digits[digit_count - 1U])) {
+  if (femu_cel_float_tie_candidate(exp10, digit_count, digits[digit_count - 1U])) {
     double whole = 0.0;
     if (modf(ldexp(fabs(f), -k), &whole) == 0.5) {
       digits[digit_count - 1U] = '3';
@@ -2995,15 +2883,12 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
   }
 
   if (exp10 < 0) {
-    return femu_cel_float_render_fraction(negative, (const uint8_t *)digits, (uint32_t)digit_count, (int32_t)exp10,
-                                          (uint8_t *)out);
+    return femu_cel_float_render_fraction(negative, digits, digit_count, exp10, (uint8_t *)out);
   }
   if (digit_count <= (size_t)exp10 + 1U) {
-    return femu_cel_float_render_integer(negative, (const uint8_t *)digits, (uint32_t)digit_count, (int32_t)exp10,
-                                         (uint8_t *)out);
+    return femu_cel_float_render_integer(negative, digits, digit_count, exp10, (uint8_t *)out);
   }
-  uint32_t end = femu_cel_float_render_point(negative ? 1U : 0U, (const uint8_t *)digits, (uint32_t)digit_count,
-                                             (int32_t)exp10, (uint8_t *)out);
+  uint32_t end = femu_cel_float_render_point(negative ? 1U : 0U, digits, digit_count, exp10, (uint8_t *)out);
   if (negative) out[0] = '-';
   return end;
 }
@@ -3029,7 +2914,7 @@ static const femu_cel_kv_t **cel_map_entries_by_key(const femu_cel_val_t *m, fem
 static femu_cel_val_t cel_stringify(femu_arena_t *arena, const femu_cel_val_t *v) {
   switch (femu_cel_stringify_form((uint32_t)v->kind)) {
     case 0U:
-      if (cel_text_has_lone_unit(v->u.slice_v)) return make_soft_err();
+      if (cel_text_has_lone_unit(v->u.slice_v.ptr, v->u.slice_v.len)) return make_soft_err();
       return *v;
     case 1U:
       return make_str_val(femu_slice_from_cstr(v->u.bool_v ? "true" : "false"));
@@ -3135,17 +3020,6 @@ typedef struct {
   uint32_t user_call_depth, max_call_depth;
 } cel_vm_t;
 
-/* Whether `path` is `databases/<the request's database>/documents/<collection>/<id>...` with an even, non-zero number
- * of segments after `documents` (reference adapter-grpc `rules.rs` `document_segments`). */
-static bool cel_is_request_database_document(const femu_cel_eval_req_t *req, const femu_cel_val_t *path) {
-  const femu_slice_t *segs = path->u.path_v.segs;
-  size_t count = path->u.path_v.count;
-  if (!femu_cel_document_path_count(count)) return false;
-  if (req->path_segs == NULL || req->path_seg_count < 2U) return false;
-  return femu_slice_eq(segs[0], femu_slice_from_cstr("databases")) &&
-         femu_slice_eq(segs[2], femu_slice_from_cstr("documents")) && femu_slice_eq(segs[1], req->path_segs[1]);
-}
-
 static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
                                       const femu_cel_val_t *path_arg,
                                       bool after_write,
@@ -3154,9 +3028,13 @@ static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
     return make_soft_err();
   }
   /* Not a read: a path that is no document is refused before it is charged or cached (`eval.rs` `read_document`). */
-  if (vm->req->non_document_access_fails && vm->req->service == FEMU_CEL_SERVICE_FIRESTORE &&
-      !cel_is_request_database_document(vm->req, path_arg)) {
-    return make_soft_err();
+  if (vm->req->non_document_access_fails && vm->req->service == FEMU_CEL_SERVICE_FIRESTORE) {
+    const femu_slice_t *segs = path_arg->u.path_v.segs;
+    size_t count = path_arg->u.path_v.count;
+    if (count < 5U || segs == NULL || vm->req->path_segs == NULL || vm->req->path_seg_count < 2U) return make_soft_err();
+    femu_slice_t db = vm->req->path_segs[1];
+    if (!cel_is_request_database_document(count, segs[0].ptr, segs[0].len, segs[1].ptr, segs[1].len,
+                                           segs[2].ptr, segs[2].len, db.ptr, db.len)) return make_soft_err();
   }
   femu_slice_t cpath = format_path_canonical(path_arg, vm->arena);
   if (cpath.ptr == NULL) return make_hard_err();
@@ -3272,7 +3150,7 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
   }
   if (femu_slice_eq(name, femu_slice_from_cstr("path")) && argc == 1U) {
     /* Split on `/` and drop the empty segments, wherever they are (`eval.rs:5826`) */
-    if (args[0].kind != FEMU_CEL_VAL_STRING || cel_text_has_lone_unit(args[0].u.slice_v)) {
+    if (args[0].kind != FEMU_CEL_VAL_STRING || cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len)) {
       return make_soft_err();
     }
     femu_slice_t s = args[0].u.slice_v;
@@ -3362,7 +3240,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       case CEL_NS_HASHING: {
         bool valid_hash_arg = argc == 1U &&
             (args[0].kind == FEMU_CEL_VAL_BYTES ||
-             (args[0].kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(args[0].u.slice_v)));
+             (args[0].kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len)));
         if (valid_hash_arg && femu_slice_eq(mname, femu_slice_from_cstr("sha256"))) {
           uint8_t *dig = (uint8_t *)femu_arena_alloc(vm->arena, 32U);
           if (dig == NULL) return make_hard_err();
@@ -3408,38 +3286,22 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
             args[0].kind == FEMU_CEL_VAL_INT && args[1].kind == FEMU_CEL_VAL_STRING) {
           int64_t mag = args[0].u.int_v;
           femu_slice_t u = args[1].u.slice_v;
-          /* The units of `eval.rs:4131`: `w`, `d`, `h`, `m`, `s`, `ms`, `ns` (there is no `us`) */
-          __int128 mult = 0;
-          if (femu_slice_eq(u, femu_slice_from_cstr("ns"))) mult = 1;
-          else if (femu_slice_eq(u, femu_slice_from_cstr("ms"))) mult = 1000000;
-          else if (femu_slice_eq(u, femu_slice_from_cstr("s"))) mult = 1000000000LL;
-          else if (femu_slice_eq(u, femu_slice_from_cstr("m"))) mult = 60LL * 1000000000LL;
-          else if (femu_slice_eq(u, femu_slice_from_cstr("h"))) mult = 3600LL * 1000000000LL;
-          else if (femu_slice_eq(u, femu_slice_from_cstr("d"))) mult = 86400LL * 1000000000LL;
-          else if (femu_slice_eq(u, femu_slice_from_cstr("w"))) mult = 7LL * 86400LL * 1000000000LL;
-          else return make_soft_err();
-          __int128 prod = (__int128)mag * mult;
+          if (u.len == 0U) return make_soft_err();
+          int64_t mult = femu_cel_duration_scale(u.ptr, u.len);
+          if (mult == 0) return make_soft_err();
           femu_cel_val_t dv;
           memset(&dv, 0, sizeof(dv));
           dv.kind = FEMU_CEL_VAL_DURATION;
-          dv.u.time_ns.hi = (int64_t)(prod >> 64);
-          dv.u.time_ns.lo = (uint64_t)prod;
+          dv.u.time_ns = femu_cel_product(mag, mult);
           return dv;
         }
-        /* `duration.time(hours, minutes, seconds, nanos)`, four ints (`eval.rs:4143`). Each
-         * term is below 2^76 in magnitude, so the 128-bit sum cannot overflow. */
         if (argc == 4U && femu_slice_eq(mname, femu_slice_from_cstr("time")) &&
             args[0].kind == FEMU_CEL_VAL_INT && args[1].kind == FEMU_CEL_VAL_INT &&
             args[2].kind == FEMU_CEL_VAL_INT && args[3].kind == FEMU_CEL_VAL_INT) {
-          __int128 total = (__int128)args[0].u.int_v * 3600000000000LL +
-                           (__int128)args[1].u.int_v * 60000000000LL +
-                           (__int128)args[2].u.int_v * 1000000000LL +
-                           (__int128)args[3].u.int_v;
           femu_cel_val_t dv;
           memset(&dv, 0, sizeof(dv));
           dv.kind = FEMU_CEL_VAL_DURATION;
-          dv.u.time_ns.hi = (int64_t)(total >> 64);
-          dv.u.time_ns.lo = (uint64_t)total;
+          dv.u.time_ns = femu_cel_duration_time(args[0].u.int_v, args[1].u.int_v, args[2].u.int_v, args[3].u.int_v);
           return dv;
         }
         if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("abs")) &&
@@ -3534,7 +3396,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     femu_slice_t s = recv->u.slice_v;
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("size"))) {
       size_t units = 0U;
-      if (s.len > 0U && !cel_text_utf16_units(s, &units)) return make_soft_err();
+      if (s.len > 0U && !cel_text_utf16_units(s.ptr, s.len, &units)) return make_soft_err();
       return make_int_val((int64_t)units);
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("lower"))) {
@@ -3556,14 +3418,14 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       return make_str_val(femu_slice_from_bytes(dst, s.len));
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("trim"))) {
-      if (cel_text_has_lone_unit(s)) return make_soft_err();
+      if (cel_text_has_lone_unit(s.ptr, s.len)) return make_soft_err();
       /* Match Rust `str::trim()` (Unicode `White_Space`, `eval.rs:5967`). */
       size_t lo = 0U;
       size_t hi = 0U;
       bool seen_non_ws = false;
       size_t at = 0U;
       while (at < s.len) {
-        size_t w = cel_text_step(s, at);
+        size_t w = cel_text_step(s.ptr, s.len, at);
         if (w == 0U) {
           if (!seen_non_ws) {
             lo = at;
@@ -3607,7 +3469,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       return make_str_val(femu_slice_from_bytes(s.ptr + lo, hi - lo));
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("toUtf8"))) {
-      if (cel_text_has_lone_unit(s)) return make_soft_err();
+      if (cel_text_has_lone_unit(s.ptr, s.len)) return make_soft_err();
       femu_cel_val_t bv;
       memset(&bv, 0, sizeof(bv));
       bv.kind = FEMU_CEL_VAL_BYTES;
@@ -3624,7 +3486,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("matches")) &&
         args[0].kind == FEMU_CEL_VAL_STRING) {
       bool production = vm->rs->lone_surrogates_production;
-      if (production && cel_text_has_lone_unit(args[0].u.slice_v)) {
+      if (production && cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len)) {
         return make_soft_err();
       }
       femu_re2_prog_t dyn_prog;
@@ -3646,8 +3508,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     if (argc == 2U && femu_slice_eq(mname, femu_slice_from_cstr("replace")) &&
         args[0].kind == FEMU_CEL_VAL_STRING && args[1].kind == FEMU_CEL_VAL_STRING) {
       bool production = vm->rs->lone_surrogates_production;
-      if (production && (cel_text_has_lone_unit(s) || cel_text_has_lone_unit(args[0].u.slice_v) ||
-                         cel_text_has_lone_unit(args[1].u.slice_v))) {
+      if (production && (cel_text_has_lone_unit(s.ptr, s.len) || cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len) ||
+                         cel_text_has_lone_unit(args[1].u.slice_v.ptr, args[1].u.slice_v.len))) {
         return make_soft_err();
       }
       femu_re2_prog_t dyn_prog;
@@ -3665,7 +3527,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("split")) &&
         args[0].kind == FEMU_CEL_VAL_STRING) {
       bool production = vm->rs->lone_surrogates_production;
-      if (production && (cel_text_has_lone_unit(s) || cel_text_has_lone_unit(args[0].u.slice_v))) {
+      if (production && (cel_text_has_lone_unit(s.ptr, s.len) || cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len))) {
         return make_soft_err();
       }
       femu_re2_prog_t dyn_prog;
@@ -3751,7 +3613,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       return build_dedup_set(recv->u.list_v.items, recv->u.list_v.count, vm->arena);
     }
     if (!is_set && argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("join")) &&
-        args[0].kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(args[0].u.slice_v)) {
+        args[0].kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len)) {
       /* Members are stringified as `string()` does, not required to be strings:
        * `[1, 2].join(',')` is `'1,2'` (`eval.rs:5995`). */
       femu_slice_t sep = args[0].u.slice_v;
@@ -3933,7 +3795,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       return lv;
     }
     if (argc == 2U && femu_slice_eq(mname, femu_slice_from_cstr("get"))) {
-      if (args[0].kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(args[0].u.slice_v)) {
+      if (args[0].kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len)) {
         const femu_cel_val_t *found = cel_map_lookup(recv, args[0].u.slice_v);
         return found != NULL ? *found : args[1];
       }
@@ -3941,7 +3803,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
         const femu_cel_val_t *cur = recv;
         for (size_t i = 0U; i < args[0].u.list_v.count; i++) {
           if (args[0].u.list_v.items[i].kind != FEMU_CEL_VAL_STRING ||
-              cel_text_has_lone_unit(args[0].u.list_v.items[i].u.slice_v)) {
+              cel_text_has_lone_unit(args[0].u.list_v.items[i].u.slice_v.ptr, args[0].u.list_v.items[i].u.slice_v.len)) {
             return make_soft_err();
           }
           if (cur == NULL || cur->kind != FEMU_CEL_VAL_MAP) return args[1];
@@ -4061,87 +3923,45 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     return pv;
   }
 
-  /* Timestamp methods */
-  if (recv->kind == FEMU_CEL_VAL_TIMESTAMP && argc == 0U) {
-    int64_t yr = 0, secs = 0, days = 0;
-    uint32_t mo = 0, dy = 0, hr = 0, mn = 0, sc = 0, ns = 0;
-    split_timestamp_utc(recv->u.time_ns, &yr, &mo, &dy, &hr, &mn, &sc, &ns, &secs, &days);
-    if (femu_slice_eq(mname, femu_slice_from_cstr("toMillis"))) {
-      __int128 raw = femu_i128_to_native(recv->u.time_ns);
-      __int128 q = raw / 1000000;
-      __int128 r = raw % 1000000;
-      if (r < 0) q -= 1;
-      if (q > (__int128)INT64_MAX || q < (__int128)INT64_MIN) {
-        return make_int_val(INT64_MAX);
-      }
-      return make_int_val((int64_t)q);
-    }
-    if (femu_slice_eq(mname, femu_slice_from_cstr("year"))) return make_int_val(yr);
-    if (femu_slice_eq(mname, femu_slice_from_cstr("month"))) return make_int_val((int64_t)mo);
-    if (femu_slice_eq(mname, femu_slice_from_cstr("day"))) return make_int_val((int64_t)dy);
-    if (femu_slice_eq(mname, femu_slice_from_cstr("hours"))) return make_int_val((int64_t)hr);
-    if (femu_slice_eq(mname, femu_slice_from_cstr("minutes"))) return make_int_val((int64_t)mn);
+  /* Timestamp and duration methods share the Euclidean split, including the full range of duration.value(). */
+  if ((recv->kind == FEMU_CEL_VAL_TIMESTAMP || recv->kind == FEMU_CEL_VAL_DURATION) && argc == 0U) {
+    int64_t days = 0;
+    uint64_t within = 0U;
+    bool fits = split_timestamp_utc(recv->u.time_ns.hi, recv->u.time_ns.lo, &days, &within);
     if (femu_slice_eq(mname, femu_slice_from_cstr("seconds"))) {
-      /* Unix epoch seconds (`eval.rs:6293`), not second-of-minute */
-      __int128 raw = femu_i128_to_native(recv->u.time_ns);
-      __int128 q = raw / 1000000000;
-      __int128 r = raw % 1000000000;
-      if (r < 0) q -= 1;
-      if (q > (__int128)INT64_MAX || q < (__int128)INT64_MIN) {
-        return make_int_val(INT64_MAX);
-      }
-      return make_int_val((int64_t)q);
+      return make_int_val(femu_cel_epoch_units(fits, days, within, false));
     }
-    if (femu_slice_eq(mname, femu_slice_from_cstr("nanos"))) return make_int_val((int64_t)ns);
-    if (femu_slice_eq(mname, femu_slice_from_cstr("dayOfWeek"))) {
-      /* ISO 8601: Monday=1 .. Sunday=7 (`1970-01-01` was Thursday=4) */
-      int64_t dow = ((days + 3LL) % 7LL + 7LL) % 7LL + 1LL;
-      return make_int_val(dow);
+    if (femu_slice_eq(mname, femu_slice_from_cstr("nanos"))) return make_int_val((int64_t)(within % 1000000000U));
+    if (recv->kind == FEMU_CEL_VAL_DURATION) return make_soft_err();
+    if (femu_slice_eq(mname, femu_slice_from_cstr("toMillis"))) {
+      return make_int_val(femu_cel_epoch_units(fits, days, within, true));
     }
-    if (femu_slice_eq(mname, femu_slice_from_cstr("dayOfYear"))) {
-      /* 1 to 366 (`civil.rs:35`) */
-      return make_int_val(days - femu_days_from_civil(yr, 1U, 1U) + 1LL);
-    }
+    if (femu_slice_eq(mname, femu_slice_from_cstr("hours"))) return make_int_val((int64_t)(within / 3600000000000ULL));
+    if (femu_slice_eq(mname, femu_slice_from_cstr("minutes"))) return make_int_val((int64_t)(within / 60000000000ULL % 60U));
     if (femu_slice_eq(mname, femu_slice_from_cstr("date"))) {
-      femu_cel_val_t tv;
-      memset(&tv, 0, sizeof(tv));
+      femu_cel_val_t tv = {0};
       tv.kind = FEMU_CEL_VAL_TIMESTAMP;
-      tv.u.time_ns = femu_i128_from_sec_nanos(days * 86400LL, 0U);
+      if (!femu_i128_checked_sub(recv->u.time_ns, femu_i128_from_i64((int64_t)within), &tv.u.time_ns)) return make_soft_err();
       return tv;
     }
     if (femu_slice_eq(mname, femu_slice_from_cstr("time"))) {
-      int64_t tod_ns = ((int64_t)hr * 3600LL + (int64_t)mn * 60LL + (int64_t)sc) * 1000000000LL +
-                       (int64_t)ns;
-      femu_cel_val_t dv;
-      memset(&dv, 0, sizeof(dv));
+      femu_cel_val_t dv = {0};
       dv.kind = FEMU_CEL_VAL_DURATION;
-      dv.u.time_ns = femu_i128_from_i64(tod_ns);
+      dv.u.time_ns = femu_i128_from_i64((int64_t)within);
       return dv;
     }
-    return make_soft_err();
-  }
-
-  /* Duration methods */
-  if (recv->kind == FEMU_CEL_VAL_DURATION && argc == 0U) {
-    /* Euclidean split: `nanos()` is never negative, and a negative duration's `seconds()`
-     * rounds down (`eval.rs:6182`). */
-    __int128 raw = femu_i128_to_native(recv->u.time_ns);
-    __int128 whole_secs = raw / 1000000000;
-    __int128 sub_nanos = raw % 1000000000;
-    if (sub_nanos < 0) {
-      sub_nanos += 1000000000;
-      whole_secs -= 1;
+    int64_t day = 0;
+    int64_t shift = femu_cel_calendar_shift(days, &day);
+    if (femu_slice_eq(mname, femu_slice_from_cstr("dayOfWeek"))) return make_int_val((day + 3LL) % 7LL + 1LL);
+    int64_t yr = 0;
+    uint32_t mo = 0U, dy = 0U;
+    femu_civil_from_days(day, &yr, &mo, &dy);
+    if (femu_slice_eq(mname, femu_slice_from_cstr("year"))) return make_int_val(yr + shift);
+    if (femu_slice_eq(mname, femu_slice_from_cstr("month"))) return make_int_val((int64_t)mo);
+    if (femu_slice_eq(mname, femu_slice_from_cstr("day"))) return make_int_val((int64_t)dy);
+    if (femu_slice_eq(mname, femu_slice_from_cstr("dayOfYear"))) {
+      return make_int_val(day - femu_days_from_civil(yr, 1U, 1U) + 1LL);
     }
-    if (femu_slice_eq(mname, femu_slice_from_cstr("seconds"))) {
-      if (whole_secs > (__int128)INT64_MAX || whole_secs < (__int128)INT64_MIN) {
-        return make_int_val(INT64_MAX);
-      }
-      return make_int_val((int64_t)whole_secs);
-    }
-    if (femu_slice_eq(mname, femu_slice_from_cstr("nanos"))) {
-      return make_int_val((int64_t)sub_nanos);
-    }
-    return make_soft_err();
   }
 
   /* LatLng methods */
@@ -4188,6 +4008,12 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
     return make_soft_err();
   }
 
+  if (a->kind == FEMU_CEL_VAL_INT && b->kind == FEMU_CEL_VAL_INT && op >= CEL_BOP_ADD && op <= CEL_BOP_MUL) {
+    int64_t out = 0LL;
+    if (!femu_cel_integer_calc((uint32_t)op, a->u.int_v, b->u.int_v, &out)) return make_soft_err();
+    return make_int_val(out);
+  }
+
   switch (op) {
     case CEL_BOP_EQ:
       if (a->kind == FEMU_CEL_VAL_PARTIAL_MAP || b->kind == FEMU_CEL_VAL_PARTIAL_MAP) {
@@ -4218,21 +4044,16 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
         return make_bool_val(false);
       }
       if (b->kind == FEMU_CEL_VAL_MAP && a->kind == FEMU_CEL_VAL_STRING &&
-          !cel_text_has_lone_unit(a->u.slice_v)) {
+          !cel_text_has_lone_unit(a->u.slice_v.ptr, a->u.slice_v.len)) {
         return make_bool_val(cel_map_lookup(b, a->u.slice_v) != NULL);
       }
       if (b->kind == FEMU_CEL_VAL_PARTIAL_MAP && a->kind == FEMU_CEL_VAL_STRING &&
-          !cel_text_has_lone_unit(a->u.slice_v)) {
+          !cel_text_has_lone_unit(a->u.slice_v.ptr, a->u.slice_v.len)) {
         return cel_map_lookup(b, a->u.slice_v) != NULL ? make_bool_val(true) : make_soft_err();
       }
       return make_soft_err();
     }
     case CEL_BOP_ADD: {
-      if (a->kind == FEMU_CEL_VAL_INT && b->kind == FEMU_CEL_VAL_INT) {
-        int64_t out = 0LL;
-        if (__builtin_add_overflow(a->u.int_v, b->u.int_v, &out)) return make_soft_err();
-        return make_int_val(out);
-      }
       if ((a->kind == FEMU_CEL_VAL_INT || a->kind == FEMU_CEL_VAL_FLOAT) &&
           (b->kind == FEMU_CEL_VAL_INT || b->kind == FEMU_CEL_VAL_FLOAT)) {
         double da = a->kind == FEMU_CEL_VAL_INT ? (double)a->u.int_v : a->u.float_v;
@@ -4304,11 +4125,6 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
       return make_soft_err();
     }
     case CEL_BOP_SUB: {
-      if (a->kind == FEMU_CEL_VAL_INT && b->kind == FEMU_CEL_VAL_INT) {
-        int64_t out = 0LL;
-        if (__builtin_sub_overflow(a->u.int_v, b->u.int_v, &out)) return make_soft_err();
-        return make_int_val(out);
-      }
       if ((a->kind == FEMU_CEL_VAL_INT || a->kind == FEMU_CEL_VAL_FLOAT) &&
           (b->kind == FEMU_CEL_VAL_INT || b->kind == FEMU_CEL_VAL_FLOAT)) {
         double da = a->kind == FEMU_CEL_VAL_INT ? (double)a->u.int_v : a->u.float_v;
@@ -4341,11 +4157,6 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
       return make_soft_err();
     }
     case CEL_BOP_MUL: {
-      if (a->kind == FEMU_CEL_VAL_INT && b->kind == FEMU_CEL_VAL_INT) {
-        int64_t out = 0LL;
-        if (__builtin_mul_overflow(a->u.int_v, b->u.int_v, &out)) return make_soft_err();
-        return make_int_val(out);
-      }
       if ((a->kind == FEMU_CEL_VAL_INT || a->kind == FEMU_CEL_VAL_FLOAT) &&
           (b->kind == FEMU_CEL_VAL_INT || b->kind == FEMU_CEL_VAL_FLOAT)) {
         double da = a->kind == FEMU_CEL_VAL_INT ? (double)a->u.int_v : a->u.float_v;
@@ -4403,8 +4214,10 @@ void femu_cel_coverage_destroy(femu_cel_coverage_t *c) {
   memset(c, 0, sizeof(*c));
 }
 
-femu_cel_coverage_t *femu_cel_coverage(const femu_cel_ruleset_t *rs, femu_cel_service_t service) {
-  return rs && (unsigned)service < 2U ? rs->coverage[service] : NULL;
+femu_cel_coverage_t *femu_cel_coverage(_nullable const femu_cel_ruleset_t *rs, femu_cel_service_t service) {
+  if (rs == NULL) return NULL;
+  if ((unsigned)service >= 2U) return NULL;
+  return rs->coverage[service];
 }
 
 static bool same_observation(femu_cel_val_t a, femu_cel_val_t b) {
@@ -4516,20 +4329,23 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         break;
       case BC_PUSH_INT:
         if (!femu_cel_stack_can_push(vm->vsp, 1U, CEL_VM_MAX_VAL_STACK)) return make_hard_err();
-        vm->vstack[vm->vsp++] = make_int_val(vm->rs->consts[in->a].i64);
+        vm->vstack[vm->vsp++] = make_int_val(vm->rs->consts[in->a].u.i64);
         break;
       case BC_PUSH_FLOAT:
         if (!femu_cel_stack_can_push(vm->vsp, 1U, CEL_VM_MAX_VAL_STACK)) return make_hard_err();
-        vm->vstack[vm->vsp++] = make_float_val(vm->rs->consts[in->a].f64);
+        vm->vstack[vm->vsp++] = make_float_val(vm->rs->consts[in->a].u.f64);
         break;
-      case BC_PUSH_STR:
+      case BC_PUSH_STR: {
         if (!femu_cel_stack_can_push(vm->vsp, 1U, CEL_VM_MAX_VAL_STACK)) return make_hard_err();
-        vm->vstack[vm->vsp++] = make_str_val(vm->rs->consts[in->a].str);
+        const cel_const_t *text = &vm->rs->consts[in->a];
+        vm->vstack[vm->vsp++] = make_str_val(femu_slice_from_bytes(text->u.ptr, text->len));
         break;
+      }
 
       case BC_LOAD_VAR: {
         if (!femu_cel_stack_can_push(vm->vsp, 1U, CEL_VM_MAX_VAL_STACK)) return make_hard_err();
-        femu_slice_t name = vm->rs->consts[in->a].str;
+        const cel_const_t *text = &vm->rs->consts[in->a];
+        femu_slice_t name = femu_slice_from_bytes(text->u.ptr, text->len);
         bool found = false;
 
         /* 1. Active user function frame (`lets` up to `visible_lets`, then `params`, then match binds) */
@@ -4641,7 +4457,8 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         if (vm->vsp < 1U) return make_hard_err();
         femu_cel_val_t obj = vm->vstack[vm->vsp - 1U];
         if (obj.kind == FEMU_CEL_VAL_HARD_ERR) return make_hard_err();
-        femu_slice_t mname = vm->rs->consts[in->a].str;
+        const cel_const_t *text = &vm->rs->consts[in->a];
+        femu_slice_t mname = femu_slice_from_bytes(text->u.ptr, text->len);
         const femu_cel_val_t *found = cel_map_lookup(&obj, mname);
         if (!found && vm->req->coverage && !vm->req->coverage->cause &&
             (obj.kind == FEMU_CEL_VAL_MAP || obj.kind == FEMU_CEL_VAL_NULL)) {
@@ -4665,7 +4482,7 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         }
         femu_cel_val_t out = make_soft_err();
         if ((obj.kind == FEMU_CEL_VAL_MAP || obj.kind == FEMU_CEL_VAL_PARTIAL_MAP) &&
-            idx.kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(idx.u.slice_v)) {
+            idx.kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(idx.u.slice_v.ptr, idx.u.slice_v.len)) {
           const femu_cel_val_t *found = cel_map_lookup(&obj, idx.u.slice_v);
           if (found != NULL) out = *found;
         } else if (obj.kind == FEMU_CEL_VAL_LIST && idx.kind == FEMU_CEL_VAL_INT) {
@@ -5031,7 +4848,8 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           vm->vstack[vm->vsp++] = make_soft_err();
           break;
         }
-        femu_cel_val_t out = eval_global_builtin(vm, vm->rs->consts[in->a].str, args, argc);
+        const cel_const_t *text = &vm->rs->consts[in->a];
+        femu_cel_val_t out = eval_global_builtin(vm, femu_slice_from_bytes(text->u.ptr, text->len), args, argc);
         if (out.kind == FEMU_CEL_VAL_HARD_ERR) return make_hard_err();
         vm->vstack[vm->vsp++] = out;
         break;
@@ -5054,8 +4872,9 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           vm->vstack[vm->vsp++] = make_soft_err();
           break;
         }
+        const cel_const_t *text = &vm->rs->consts[in->a];
         femu_cel_val_t out = eval_method_call(
-            vm, &rcopy, vm->rs->consts[in->a].str, args, argc, in->b);
+            vm, &rcopy, femu_slice_from_bytes(text->u.ptr, text->len), args, argc, in->b);
         if (out.kind == FEMU_CEL_VAL_HARD_ERR) return make_hard_err();
         vm->vstack[vm->vsp++] = out;
         break;
@@ -5092,16 +4911,6 @@ static uint8_t eval_match_tree(cel_vm_t *vm,
                                const cel_match_block_t *mb,
                                size_t req_seg_idx,
                                uint8_t rules_version);
-
-static bool cel_req_seg_is_abstract_pos(const cel_vm_t *vm, size_t req_idx) {
-  return femu_cel_abstract_pos(vm->req->abstract_path, vm->req->service == FEMU_CEL_SERVICE_STORAGE, req_idx,
-                               vm->req->path_seg_count);
-}
-
-static bool cel_seg_is_any_prefix(femu_slice_t rseg) {
-  return femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_PREFIX)) ||
-         femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_LIST_PREFIX));
-}
 
 static uint8_t match_pattern_step(cel_vm_t *vm,
                                   const cel_match_block_t *mb,
@@ -5164,9 +4973,8 @@ static uint8_t match_pattern_step(cel_vm_t *vm,
   if (ps->kind == CEL_PSEG_LITERAL) {
     if (req_idx < vm->req->path_seg_count) {
       femu_slice_t rseg = vm->req->path_segs[req_idx];
-      bool is_abs = cel_req_seg_is_abstract_pos(vm, req_idx) &&
-                    (femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT)) ||
-                     cel_seg_is_any_prefix(rseg));
+      bool is_abs = cel_req_seg_form(vm->req->abstract_path, vm->req->service == FEMU_CEL_SERVICE_STORAGE, req_idx,
+                                     vm->req->path_seg_count, rseg.ptr, rseg.len, CEL_PATH_MARKERS) != 0U;
       if (!is_abs && femu_slice_eq(rseg, ps->text)) {
         return match_pattern_step(vm, mb, pat_idx + 1U, req_idx + 1U, saved_bind_cnt, rules_version);
       }
@@ -5177,11 +4985,12 @@ static uint8_t match_pattern_step(cel_vm_t *vm,
   if (ps->kind == CEL_PSEG_CAPTURE) {
     if (req_idx < vm->req->path_seg_count && femu_cel_bind_room(vm->match_bind_count)) {
       femu_slice_t rseg = vm->req->path_segs[req_idx];
-      bool abs_pos = cel_req_seg_is_abstract_pos(vm, req_idx);
-      if (abs_pos && cel_seg_is_any_prefix(rseg)) {
+      uint8_t form = cel_req_seg_form(vm->req->abstract_path, vm->req->service == FEMU_CEL_SERVICE_STORAGE, req_idx,
+                                      vm->req->path_seg_count, rseg.ptr, rseg.len, CEL_PATH_MARKERS);
+      if (form == 2U) {
         return 0U; /* Multi-segment collection-group / Storage list prefix only matches `{rest=**}` (`eval.rs:90`) */
       }
-      bool is_abs_seg = abs_pos && femu_slice_eq(rseg, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT));
+      bool is_abs_seg = form == 1U;
       uint32_t slot = vm->match_bind_count++;
       vm->match_binds[slot].name = ps->text;
       vm->match_binds[slot].val = is_abs_seg ? make_soft_err() : make_str_val(rseg);
@@ -5206,9 +5015,8 @@ static uint8_t match_pattern_step(cel_vm_t *vm,
       if (vm->req->abstract_path) {
         for (size_t k = 0U; k < take; k++) {
           femu_slice_t s = vm->req->path_segs[req_idx + k];
-          if (cel_req_seg_is_abstract_pos(vm, req_idx + k) &&
-              (femu_slice_eq(s, femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT)) ||
-               cel_seg_is_any_prefix(s))) {
+          if (cel_req_seg_form(true, vm->req->service == FEMU_CEL_SERVICE_STORAGE, req_idx + k,
+                               vm->req->path_seg_count, s.ptr, s.len, CEL_PATH_MARKERS) != 0U) {
             has_abs = true;
             break;
           }
@@ -5446,7 +5254,15 @@ bool femu_cel_make_firestore_resource(femu_slice_t database_id,
   return true;
 }
 
-static const char *method_to_str(femu_cel_method_t m) {
+#define CEL_METHOD_LITERAL(...) ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (__VA_ARGS__)))
+
+static const char *method_to_str(femu_cel_method_t m)
+  _ensures((m == 0 || m > 4) ==> return == CEL_METHOD_LITERAL(103y :: 101y :: 116y :: 0y :: []))
+  _ensures(m == 1 ==> return == CEL_METHOD_LITERAL(108y :: 105y :: 115y :: 116y :: 0y :: []))
+  _ensures(m == 2 ==> return == CEL_METHOD_LITERAL(99y :: 114y :: 101y :: 97y :: 116y :: 101y :: 0y :: []))
+  _ensures(m == 3 ==> return == CEL_METHOD_LITERAL(117y :: 112y :: 100y :: 97y :: 116y :: 101y :: 0y :: []))
+  _ensures(m == 4 ==> return == CEL_METHOD_LITERAL(100y :: 101y :: 108y :: 101y :: 116y :: 101y :: 0y :: []))
+{
   switch (m) {
     case FEMU_CEL_METHOD_GET:    return "get";
     case FEMU_CEL_METHOD_LIST:   return "list";
@@ -5456,6 +5272,8 @@ static const char *method_to_str(femu_cel_method_t m) {
   }
   return "get";
 }
+
+#undef CEL_METHOD_LITERAL
 
 femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
                                  const femu_cel_eval_req_t *req,

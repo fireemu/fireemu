@@ -66,9 +66,7 @@ uint32_t femu_ps_fraction_digits(uint32_t nanos)
 /* Whether `number` is a positive decimal string of at most twenty digits without a leading zero (state.rs:320). */
 bool femu_ps_project_number_ok(_array const uint8_t *number, size_t len)
   _requires(number._length == len)
-  _ensures(len == 0U ==> !return)
-  _ensures(len > 20U ==> !return)
-  _ensures((len > 0U && number[0] == '0') ==> !return);
+  _ensures(return == (0 < len && len <= 20 && number[0] != 48 && _forall(size_t j, j < len ==> 48 <= number[j] && number[j] <= 57)));
 
 /* --- Settings of the registry --- */
 

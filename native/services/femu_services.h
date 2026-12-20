@@ -8,6 +8,8 @@
 #include "femu_arena.h"
 #include "femu_cel.h"
 #include "femu_storage_targets.h"
+#include "femu_svc_limits.h"
+#include "femu_svc_status.h"
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
@@ -64,31 +66,6 @@ typedef bool (*femu_svc_auth_stage_event_fn_t)(void *ctx,
                                                femu_slice_t user_record_json,
                                                femu_i128_t now_ns);
 typedef void (*femu_svc_trigger_batch_fn_t)(void *ctx);
-
-typedef enum {
-  FEMU_SVC_OK = 0,
-  FEMU_SVC_ERR_OOM,
-  FEMU_SVC_ERR_INVALID_ARGUMENT,
-  FEMU_SVC_ERR_NOT_FOUND,
-  FEMU_SVC_ERR_ALREADY_EXISTS,
-  FEMU_SVC_ERR_FAILED_PRECONDITION,
-  FEMU_SVC_ERR_ABORTED,
-  FEMU_SVC_ERR_PERMISSION_DENIED,
-  FEMU_SVC_ERR_UNAUTHENTICATED,
-  FEMU_SVC_ERR_RESOURCE_EXHAUSTED,
-  FEMU_SVC_ERR_UNIMPLEMENTED,
-  /* ABORTED: the write touches a document an active read-write transaction holds a lock on. */
-  FEMU_SVC_ERR_CONTENTION,
-  /* ABORTED: the transaction was aborted to break a lock cycle with an older transaction. */
-  FEMU_SVC_ERR_DEADLOCK
-} femu_svc_err_t;
-
-typedef struct {
-  bool has_exists;
-  bool exists;
-  bool has_update_time;
-  femu_timestamp_t update_time;
-} femu_fs_precond_t;
 
 typedef struct {
   const femu_slice_t *field_paths;
@@ -286,9 +263,10 @@ typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 #define FEMU_STORAGE_MAX_NOTED_BUCKETS        32U  /* Undeclared buckets noted once each, then one suppression line */
 #define FEMU_STORAGE_NOTED_BUCKET_CAP         224U /* A bucket name (at most 222 bytes) and its NUL */
 #define FEMU_MAX_STORAGE_OBJ_BYTES            (16ULL * 1024ULL * 1024ULL)
-/* Ordinary uploads honor an explicit size limit; the legacy resumable spool has a separate ceiling. */
+_Static_assert(FEMU_MAX_STORAGE_OBJ_BYTES == 16777216ULL, "Storage default changed");
+/* Ordinary uploads honor an explicit size limit. The legacy resumable spool has a separate ceiling. */
 static inline uint64_t femu_storage_object_limit(const femu_profile_t *profile) {
-  return profile->storage_max_object_bytes != 0U ? profile->storage_max_object_bytes : FEMU_MAX_STORAGE_OBJ_BYTES;
+  return femu_svc_object_limit(profile->storage_max_object_bytes);
 }
 #define FEMU_MAX_STORAGE_META_JSON_BYTES      (64ULL * 1024ULL)
 #define FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES  (32ULL * 1024ULL * 1024ULL)
@@ -776,8 +754,9 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
 
 /* Target mode has no fallback, including to Firestore's active rules. */
 static inline const femu_cel_ruleset_t *femu_services_storage_ruleset(const femu_services_t *svc, femu_slice_t bucket) {
-  if (svc->storage_targets != NULL) return femu_storage_target_rules(svc->storage_targets, bucket);
-  return svc->storage_rules != NULL ? svc->storage_rules : svc->active_rules;
+  uint32_t policy = femu_svc_storage_policy(svc->storage_targets != NULL, svc->storage_rules != NULL);
+  if (policy == 2U) return femu_storage_target_rules(svc->storage_targets, bucket);
+  return policy == 1U ? svc->storage_rules : svc->active_rules;
 }
 
 /* Control-plane `GET` / `PUT` / `DELETE /v1/storage/rules` (the caller has checked the control token). */

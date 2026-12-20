@@ -7,6 +7,7 @@
 
 #include "femu_json.h"
 #include "femu_slice.h"
+#include "pal.h"
 
 /* Limits matching Rust fireemu-adapter-functions/src/eventarc.rs */
 #define FEMU_EA_MAX_REGISTERED_TRIGGERS 4096U
@@ -105,7 +106,7 @@ typedef struct femu_ea_reg_entry {
 } femu_ea_reg_entry_t;
 
 typedef struct {
-  femu_ea_reg_entry_t *entries;
+  _nullable _array femu_ea_reg_entry_t *entries;
   size_t count;
   size_t cap;
   size_t retained_bytes;
@@ -113,7 +114,10 @@ typedef struct {
   size_t max_bytes;
 } femu_ea_registry_t;
 
-void femu_ea_registry_init(femu_ea_registry_t *reg, size_t max_count, size_t max_bytes);
+void femu_ea_registry_init(_out femu_ea_registry_t *reg, size_t max_count, size_t max_bytes)
+  _ensures(reg->entries == NULL && reg->count == 0 && reg->cap == 0 && reg->retained_bytes == 0)
+  _ensures(reg->max_count == (max_count == 0 ? 4096 : max_count))
+  _ensures(reg->max_bytes == (max_bytes == 0 ? (size_t)16777216 : max_bytes));
 void femu_ea_registry_destroy(femu_ea_registry_t *reg);
 void femu_ea_registry_clear(femu_ea_registry_t *reg);
 

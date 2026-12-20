@@ -5,14 +5,11 @@
  * names without quotes, single quotes, `;` and `=`. The text is rewritten as strict JSON, so that one parser builds every
  * value, and a refusal is worded as Gson words it, with its line, column and path. */
 
-#include "femu_gson_scan.h"
+#include "femu_gson_cursor.h"
+#include "femu_gson_decisions.h"
 #include "femu_json.h"
 #include <stdio.h>
 #include <string.h>
-
-#define FEMU_GSON_MAX_INPUT 2048U
-/* `,` in an array stands for a null and a control character for \u00XX. Nothing grows more. */
-#define FEMU_GSON_GROWTH 6U
 
 typedef enum {
   FEMU_GSON_VALUE,
@@ -54,7 +51,7 @@ typedef struct {
 } gson_reader_t;
 
 static inline void gson_put(gson_reader_t *r, const void *bytes, size_t len) {
-  if (len > r->out_cap - r->out_len) {
+  if (!femu_gson_can_append(r->out_cap, r->out_len, len)) {
     r->failed = true;
     r->result.kind = FEMU_GSON_OOM;
     return;
@@ -63,148 +60,76 @@ static inline void gson_put(gson_reader_t *r, const void *bytes, size_t len) {
   r->out_len += len;
 }
 
-static inline void gson_put_text(gson_reader_t *r, const char *text) { gson_put(r, text, strlen(text)); }
-
-static inline size_t gson_units(const gson_reader_t *r, size_t from, size_t to) {
-  return femu_gson_units(r->in.ptr, from, to);
-}
-
-static inline void gson_locate(gson_reader_t *r, size_t consumed) {
-  femu_slice_t s = r->in;
-  size_t start = femu_gson_line_start(s.ptr, r->origin, r->pos);
-  size_t lines = 1U + femu_gson_newlines(s.ptr, r->origin, r->pos);
-  if (r->guard_end != 0U) lines--;
-  if (r->guard_end != 0U && start == r->guard_end)
-    start = femu_gson_line_start(s.ptr, r->origin, r->guard_end - 1U);
-  r->result.line = lines;
-  r->result.column = gson_units(r, start, r->pos) + 1U + consumed;
-}
-
-/* `consumed`: the reader had taken the character at `pos` when it refused it. Always returns false. */
+/* The first failure wins. Consumed is one if Gson had already taken the character at the cursor. */
 static inline bool gson_fail(gson_reader_t *r, femu_gson_kind_t kind, const char *reason, size_t consumed) {
   if (r->failed) return false;
   r->failed = true;
   r->result.kind = kind;
   r->result.reason = reason;
-  gson_locate(r, consumed);
+  size_t start = gson_locate(r->in.ptr, r->origin, r->pos, r->guard_end);
+  size_t lines = femu_gson_newlines(r->in.ptr, r->origin, r->pos);
+  size_t units = femu_gson_units(r->in.ptr, start, r->pos);
+  r->result.column = femu_gson_position(lines, r->guard_end != 0U, units, consumed, &r->result.line);
   return false;
 }
 
-static inline bool gson_malformed(gson_reader_t *r, const char *reason, size_t consumed) {
-  return gson_fail(r, FEMU_GSON_MALFORMED, reason, consumed);
-}
-
-/* Moves to the next character that is neither space nor comment. False at the end of the text, or after a refusal. */
-static inline bool gson_skip_space(gson_reader_t *r) {
-  const uint8_t *text = r->in.ptr;
-  while (r->pos < r->in.len) {
-    uint8_t c = text[r->pos];
-    uint8_t second = r->pos + 1U < r->in.len ? text[r->pos + 1U] : 0U;
-    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
-      r->pos++;
-    } else if (c == '#' || (c == '/' && second == '/')) {
-      r->pos = femu_gson_line_end(text, r->in.len, r->pos);
-    } else if (c == '/' && second == '*') {
-      size_t body = r->pos + 2U, end = femu_gson_comment_end(text, r->in.len, body);
-      if (end == r->in.len) {
-        /* Gson stops before the last UTF-16 unit, where the two characters no longer fit. */
-        size_t last = body < r->in.len ? r->in.len - 1U : body;
-        while (last > body && (text[last] & 0xC0U) == 0x80U) last--;
-        r->pos = last;
-        return gson_malformed(r, "Unterminated comment", r->in.len - last == 4U ? 1U : 0U);
-      }
-      r->pos = end + 2U;
-    } else {
-      return true;
-    }
+/* EOF is permitted before the first value, including after the guard. */
+static inline bool gson_next(gson_reader_t *r, uint8_t *c, bool required) {
+  uint32_t error;
+  r->pos = gson_skip_space(r->in.ptr, r->in.len, r->pos, &error);
+  if (error != 0U) return gson_fail(r, FEMU_GSON_MALFORMED, "Unterminated comment", error - 1U);
+  if (r->pos == r->in.len) {
+    if (required) return gson_fail(r, FEMU_GSON_EOF, "End of input", 0U);
+    return false;
   }
-  return false;
-}
-
-static inline bool gson_next(gson_reader_t *r, uint8_t *c) {
-  if (!gson_skip_space(r)) return gson_fail(r, FEMU_GSON_EOF, "End of input", 0U);
   *c = r->in.ptr[r->pos];
   return true;
 }
 
-/* One decoded character: quoted as Gson writes it, and as it is for the path when it belongs to a name. */
+/* Names keep the decoded bytes for paths. The JSON buffer receives their escaped spelling. */
 static inline void gson_put_char(gson_reader_t *r, const uint8_t *c, size_t width, bool name) {
   if (name) {
     memcpy(r->names + r->names_len, c, width);
     r->names_len += width;
   }
-  char escaped[8] = {'\\'};
-  uint8_t letter = width == 1U ? femu_gson_short_escape(c[0]) : 0U;
-  if (letter != 0U) {
-    escaped[1] = (char)letter;
-    gson_put(r, escaped, 2U);
-    return;
-  }
-  if (width == 1U && c[0] < 32U) {
-    snprintf(escaped, sizeof(escaped), "\\u%04x", (unsigned)c[0]);
-    gson_put(r, escaped, 6U);
-  } else if (width == 3U && c[0] == 0xE2U && c[1] == 0x80U && (c[2] == 0xA8U || c[2] == 0xA9U)) {
-    gson_put_text(r, c[2] == 0xA8U ? "\\u2028" : "\\u2029");
-  } else {
-    gson_put(r, c, width);
-  }
+  uint8_t escaped[6] = {0};
+  size_t n = femu_gson_quote(c, width, escaped);
+  if (n != 0U) gson_put(r, escaped, n);
+  else gson_put(r, c, width);
 }
 
-/* The four digits after \u, with `pos` on the first one. */
-static inline bool gson_unicode(gson_reader_t *r, uint32_t *unit) {
-  size_t end = r->pos;
-  while (end < r->in.len && gson_units(r, r->pos, end) < 4U) end += femu_gson_width(r->in.ptr, r->in.len, end);
-  size_t units = gson_units(r, r->pos, end);
-  if (units < 4U) return gson_malformed(r, "Unterminated escape sequence", 0U);
-  *unit = 0U;
-  for (size_t i = r->pos; i < end; i++) {
-    uint32_t digit = femu_gson_hex(r->in.ptr[i]);
-    if (digit == 16U) {
-      if (units != 4U) r->refused = true; /* The quoted part would end inside a surrogate pair. */
-      r->result.quoted = femu_slice_from_bytes(r->in.ptr + r->pos, end - r->pos);
-      return gson_malformed(r, "Malformed Unicode escape \\u", 0U);
-    }
-    *unit = *unit * 16U + digit;
-  }
-  r->pos = end;
-  return true;
-}
-
-/* An escape, with `pos` after its backslash: its character in `decoded`, and its UTF-16 unit when it was written as one. */
-static inline bool gson_escape(gson_reader_t *r, uint8_t decoded[4], size_t *width, uint32_t *unit) {
-  if (r->pos >= r->in.len) return gson_malformed(r, "Unterminated escape sequence", 0U);
-  uint8_t c = r->in.ptr[r->pos];
-  decoded[0] = femu_gson_unescape(c);
-  *width = 1U;
-  if (c != 'u' && decoded[0] == 0U) return gson_malformed(r, "Invalid escape sequence", 1U);
-  r->pos++;
-  if (c != 'u') return true;
-  if (!gson_unicode(r, unit)) return false;
-  *width = femu_gson_encode(*unit, decoded);
-  return true;
-}
-
-/* One character of a string. `high` holds the first half of a surrogate pair until the second one follows. */
+/* A high surrogate is held until the following character. A malformed escape leaves the cursor at the error. */
 static inline bool gson_character(gson_reader_t *r, uint32_t *high, bool name) {
   uint8_t c = r->in.ptr[r->pos];
-  size_t width = femu_gson_width(r->in.ptr, r->in.len, r->pos);
-  uint8_t decoded[4] = {c};
+  size_t width;
+  uint8_t decoded[4] = {0};
   uint32_t unit = 0U;
   if (c != '\\') {
-    if (c < 32U && c != '\t' && c != '\n' && c != '\r') r->refused = true;
+    if (femu_gson_raw_control(c, true)) r->refused = true;
+    width = femu_gson_width(r->in.ptr, r->in.len, r->pos);
     memcpy(decoded, r->in.ptr + r->pos, width);
     r->pos += width;
   } else {
     r->pos++;
-    if (!gson_escape(r, decoded, &width, &unit)) return false;
+    size_t next;
+    unit = gson_escape(r->in.ptr, r->in.len, r->pos, &next);
+    if (unit == GSON_INVALID_ESCAPE) return gson_fail(r, FEMU_GSON_MALFORMED, "Invalid escape sequence", 1U);
+    if (unit == GSON_SHORT_ESCAPE) {
+      if (r->pos < next) r->pos++;
+      return gson_fail(r, FEMU_GSON_MALFORMED, "Unterminated escape sequence", 0U);
+    }
+    if (unit == GSON_INVALID_HEX || unit == GSON_SPLIT_PAIR) {
+      if (unit == GSON_SPLIT_PAIR) r->refused = true;
+      r->pos++;
+      r->result.quoted = femu_slice_from_bytes(r->in.ptr + r->pos, next - r->pos);
+      return gson_fail(r, FEMU_GSON_MALFORMED, "Malformed Unicode escape \\u", 0U);
+    }
+    r->pos = next;
+    width = femu_gson_encode(unit, decoded);
   }
-  bool second = unit >= 0xDC00U && unit <= 0xDFFFU;
-  if (second && *high != 0U) {
-    width = femu_gson_encode(0x10000U + ((*high - 0xD800U) << 10U) + (unit - 0xDC00U), decoded);
-  } else if (second || *high != 0U) {
-    r->refused = true; /* one half alone */
-  }
-  *high = unit >= 0xD800U && unit <= 0xDBFFU ? unit : 0U;
+  uint32_t pair = femu_gson_surrogate(*high, unit, high);
+  if (pair == GSON_BAD_PAIR) r->refused = true;
+  else if (pair != 0U) width = femu_gson_encode(pair, decoded);
   if (*high == 0U) gson_put_char(r, decoded, width, name);
   return true;
 }
@@ -212,89 +137,93 @@ static inline bool gson_character(gson_reader_t *r, uint32_t *high, bool name) {
 /* A string after its opening quote. */
 static inline bool gson_quoted(gson_reader_t *r, uint8_t quote, bool name) {
   uint32_t high = 0U;
-  gson_put_text(r, "\"");
-  while (r->pos < r->in.len && r->in.ptr[r->pos] != quote)
-    if (!gson_character(r, &high, name)) return false;
-  if (r->pos == r->in.len) return gson_malformed(r, "Unterminated string", 0U);
+  gson_put(r, "\"", 1U);
+  while (r->pos < r->in.len && r->in.ptr[r->pos] != quote) {
+    size_t end = high == 0U ? femu_gson_plain_end(r->in.ptr, r->in.len, r->pos, quote) : r->pos;
+    if (end > r->pos) {
+      size_t len = end - r->pos;
+      const uint8_t *bytes = r->in.ptr + r->pos;
+      if (name) {
+        memcpy(r->names + r->names_len, bytes, len);
+        r->names_len += len;
+      }
+      gson_put(r, bytes, len);
+      r->pos = end;
+    } else if (!gson_character(r, &high, name)) {
+      return false;
+    }
+  }
+  if (r->pos == r->in.len) return gson_fail(r, FEMU_GSON_MALFORMED, "Unterminated string", 0U);
   r->pos++;
   if (high != 0U) r->refused = true;
-  gson_put_text(r, "\"");
+  gson_put(r, "\"", 1U);
   return true;
 }
 
-static inline femu_slice_t gson_word(gson_reader_t *r) {
+/* Names are always strings. Words used as values can also denote a keyword or number. */
+static inline bool gson_put_word(gson_reader_t *r, bool name) {
   size_t start = r->pos;
   r->pos = femu_gson_word_end(r->in.ptr, r->in.len, start);
-  return femu_slice_from_bytes(r->in.ptr + start, r->pos - start);
-}
-
-static inline void gson_put_word(gson_reader_t *r, femu_slice_t word, bool name) {
-  gson_put_text(r, "\"");
+  femu_slice_t word = femu_slice_from_bytes(r->in.ptr + start, r->pos - start);
+  uint32_t form = gson_word(word.ptr, word.len, name);
+  if (form == GSON_EMPTY_WORD) return gson_fail(r, FEMU_GSON_MALFORMED, name ? "Expected name" : "Expected value", 0U);
+  if (form < GSON_NUMBER_WORD) {
+    static const char *const keywords[] = {NULL, "true", "false", "null"};
+    gson_put(r, keywords[form], word.len);
+    return true;
+  }
+  if (form == GSON_NUMBER_WORD) {
+    gson_put(r, word.ptr, word.len);
+    return true;
+  }
+  gson_put(r, "\"", 1U);
   for (size_t i = 0U; i < word.len;) {
     size_t width = femu_gson_width(word.ptr, word.len, i);
-    if (word.ptr[i] < 32U) r->refused = true;
+    if (femu_gson_raw_control(word.ptr[i], false)) r->refused = true;
     gson_put_char(r, word.ptr + i, width, name);
     i += width;
   }
-  gson_put_text(r, "\"");
-}
-
-static inline void gson_open(gson_reader_t *r, gson_scope_t scope) {
-  r->pos++;
-  gson_put_text(r, scope == GSON_ARRAY ? "[" : "{");
-  r->frames[r->depth++] = (gson_frame_t){.scope = scope};
-}
-
-static inline bool gson_scalar(gson_reader_t *r, uint8_t c) {
-  bool array = r->frames[r->depth - 1U].scope == GSON_ARRAY;
-  if (c == ']' || c == ';' || c == ',') {
-    if (!array) return gson_malformed(r, "Unexpected value", 1U);
-    gson_put_text(r, "null"); /* Nothing between two separators is a null. */
-    return true;
-  }
-  if (c == '"' || c == '\'') {
-    r->pos++;
-    return gson_quoted(r, c, false);
-  }
-  femu_slice_t word = gson_word(r);
-  if (word.len == 0U) return gson_malformed(r, "Expected value", 0U);
-  static const char *const keywords[] = {NULL, "true", "false", "null"};
-  uint32_t keyword = femu_gson_keyword(word.ptr, word.len);
-  if (keyword != 0U) gson_put_text(r, keywords[keyword]);
-  else if (femu_gson_number(word.ptr, word.len)) gson_put(r, word.ptr, word.len);
-  else gson_put_word(r, word, false);
+  gson_put(r, "\"", 1U);
   return true;
 }
 
-/* One value, or the opening of an array or object. */
-static inline bool gson_value(gson_reader_t *r) {
-  uint8_t c;
-  if (!gson_next(r, &c)) return false;
-  if (c == '[' || c == '{') {
-    gson_open(r, c == '[' ? GSON_ARRAY : GSON_OBJECT);
+/* One value at the cursor, or the opening of an array or object. */
+static inline bool gson_value(gson_reader_t *r, uint8_t c) {
+  gson_frame_t *parent = &r->frames[r->depth - 1U];
+  uint32_t action = gson_scalar(c, parent->scope == GSON_ARRAY);
+  if (action == GSON_OPEN_ARRAY || action == GSON_OPEN_OBJECT) {
+    r->pos++;
+    gson_put(r, &c, 1U);
+    r->frames[r->depth++] = (gson_frame_t){.scope = action == GSON_OPEN_ARRAY ? GSON_ARRAY : GSON_OBJECT};
     return true;
   }
-  if (!gson_scalar(r, c)) return false;
-  r->frames[r->depth - 1U].index++;
+  if (action == GSON_UNEXPECTED) return gson_fail(r, FEMU_GSON_MALFORMED, "Unexpected value", 1U);
+  if (action == GSON_IMPLICIT_NULL) {
+    gson_put(r, "null", 4U);
+  } else if (action == GSON_QUOTED) {
+    r->pos++;
+    if (!gson_quoted(r, c, false)) return false;
+  } else if (!gson_put_word(r, false)) {
+    return false;
+  }
+  parent->index++;
   return true;
 }
 
 static inline bool gson_name(gson_reader_t *r, gson_frame_t *frame, uint8_t c) {
   size_t start = r->names_len;
-  if (c == '"' || c == '\'') {
+  if (gson_scalar(c, false) == GSON_QUOTED) {
     r->pos++;
     if (!gson_quoted(r, c, true)) return false;
-  } else {
-    femu_slice_t word = gson_word(r);
-    if (word.len == 0U) return gson_malformed(r, "Expected name", 0U);
-    gson_put_word(r, word, true);
+  } else if (!gson_put_word(r, true)) {
+    return false;
   }
   frame->name = femu_slice_from_bytes(r->names + start, r->names_len - start);
-  if (!gson_next(r, &c)) return false;
-  if (c != ':' && c != '=') return gson_malformed(r, "Expected ':'", 1U);
-  r->pos++;
-  if (c == '=' && r->pos < r->in.len && r->in.ptr[r->pos] == '>') r->pos++;
-  gson_put_text(r, ":");
+  if (!gson_next(r, &c, true)) return false;
+  size_t after = femu_gson_separator(r->in.ptr, r->in.len, r->pos);
+  if (after == r->pos) return gson_fail(r, FEMU_GSON_MALFORMED, "Expected ':'", 1U);
+  r->pos = after;
+  gson_put(r, ":", 1U);
   return true;
 }
 
@@ -302,75 +231,67 @@ static inline bool gson_name(gson_reader_t *r, gson_frame_t *frame, uint8_t c) {
 static inline bool gson_step(gson_reader_t *r) {
   gson_frame_t *frame = &r->frames[r->depth - 1U];
   bool array = frame->scope == GSON_ARRAY;
-  uint8_t c, end = array ? ']' : '}';
-  if (!gson_next(r, &c)) return false;
-  if (c != end && frame->started) {
-    if (c != ',' && c != ';') return gson_malformed(r, array ? "Unterminated array" : "Unterminated object", 1U);
-    r->pos++;
-    gson_put_text(r, ",");
-    if (!array) {
-      if (!gson_next(r, &c)) return false;
-      if (c == '}') return gson_malformed(r, "Expected name", 1U);
-    }
-  } else if (c == end) {
+  uint8_t c = 0U;
+  if (!gson_next(r, &c, true)) return false;
+  uint32_t action = femu_gson_step_action(c, array, frame->started);
+  if (action == GSON_CLOSE) {
     r->pos++;
     r->frames[--r->depth - 1U].index++;
-    gson_put_text(r, array ? "]" : "}");
+    gson_put(r, &c, 1U);
     return true;
   }
+  if (action == GSON_MISSING_SEPARATOR)
+    return gson_fail(r, FEMU_GSON_MALFORMED, array ? "Unterminated array" : "Unterminated object", 1U);
+  if (action == GSON_SEPARATOR) {
+    r->pos++;
+    gson_put(r, ",", 1U);
+    if (!gson_next(r, &c, true)) return false;
+    if (!array && c == '}') return gson_fail(r, FEMU_GSON_MALFORMED, "Expected name", 1U);
+  }
   frame->started = true;
-  if (!array && !gson_name(r, frame, c)) return false;
-  return gson_value(r);
-}
-
-/* The guard against reading JSON as a script is skipped. Gson does not count its line. */
-static inline void gson_skip_guard(gson_reader_t *r) {
-  static const char guard[] = ")]}'\n";
-  size_t n = sizeof(guard) - 1U;
-  if (gson_skip_space(r) && r->in.len - r->pos >= n && memcmp(r->in.ptr + r->pos, guard, n) == 0)
-    r->guard_end = r->pos += n;
+  if (!array && (!gson_name(r, frame, c) || !gson_next(r, &c, true))) return false;
+  return gson_value(r, c);
 }
 
 /* The guard and the first value, or the opening of the array or object that holds everything. */
 static inline void gson_begin(gson_reader_t *r) {
-  gson_skip_guard(r);
-  if (r->failed) return;
-  if (gson_skip_space(r)) (void)gson_value(r);
-  else if (!r->failed) gson_put_text(r, "null"); /* An empty document is a null. */
+  uint8_t c = 0U;
+  bool value = gson_next(r, &c, false);
+  if (value) {
+    r->guard_end = gson_skip_guard(r->in.ptr, r->in.len, r->pos);
+    if (r->guard_end != 0U) {
+      r->pos = r->guard_end;
+      value = gson_next(r, &c, false);
+    }
+  }
+  if (value) (void)gson_value(r, c);
+  else if (!r->failed) gson_put(r, "null", 4U);
 }
 
 /* Gson looks for further text only after a value that is not null, and then without leniency. */
 static inline void gson_finish(gson_reader_t *r) {
-  if (r->out_len == 4U && memcmp(r->out, "null", 4U) == 0) return;
-  while (r->pos < r->in.len) {
-    uint8_t c = r->in.ptr[r->pos];
-    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
-      (void)gson_malformed(r, "Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON", 1U);
-      return;
-    }
-    r->pos++;
-  }
+  if (femu_gson_null_document(r->out, r->out_len)) return;
+  r->pos = femu_gson_trailing(r->in.ptr, r->in.len, r->pos);
+  if (r->pos < r->in.len)
+    (void)gson_fail(r, FEMU_GSON_MALFORMED, "Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON", 1U);
 }
 
-/* Each step takes a character or begins an array or object, so there are at most two for each character. */
-static inline void gson_document(gson_reader_t *r) {
-  gson_begin(r);
-  while (!r->failed && r->depth > 1U) (void)gson_step(r);
-  if (!r->failed) gson_finish(r);
-}
-
-/* `$`, then `[index]` or `.name` for every open array and object. */
+/* A dollar sign, then a bracketed index or dot and name for every open array and object. */
 static inline bool gson_path(gson_reader_t *r, femu_arena_t *arena) {
-  size_t cap = 2U + 24U * r->depth + r->names_len, len = 1U;
+  size_t cap = femu_gson_path_capacity(r->depth, r->names_len), len = 1U;
+  if (cap == 0U) return false;
   char *path = femu_arena_alloc(arena, cap);
   if (path == NULL) return false;
   path[0] = '$';
   for (size_t i = 1U; i < r->depth; i++) {
     const gson_frame_t *frame = &r->frames[i];
     if (frame->scope == GSON_ARRAY) {
-      len += (size_t)snprintf(path + len, cap - len, "[%zu]", frame->index);
+      int n = snprintf(path + len, cap - len, "[%zu]", frame->index);
+      if (n < 0 || (size_t)n >= cap - len) return false;
+      len += (size_t)n;
       continue;
     }
+    if (len == cap || !femu_gson_can_append(cap, len + 1U, frame->name.len)) return false;
     path[len++] = '.';
     if (frame->name.len != 0U) memcpy(path + len, frame->name.ptr, frame->name.len);
     len += frame->name.len;
@@ -379,23 +300,27 @@ static inline bool gson_path(gson_reader_t *r, femu_arena_t *arena) {
   return true;
 }
 
-/* `text` is valid UTF-8. Everything in the result lives in `arena`, or in `text`. */
+/* The text is valid UTF-8. Everything in the result lives in the arena or in the text. */
 static inline femu_gson_result_t femu_gson_read(femu_slice_t text, femu_arena_t *arena) {
-  const femu_gson_result_t oom = {.kind = FEMU_GSON_OOM};
-  if (text.len > FEMU_GSON_MAX_INPUT) return (femu_gson_result_t){.kind = FEMU_GSON_REFUSED};
-  size_t frames = 2U;
-  for (size_t i = 0U; i < text.len; i++) frames += text.ptr[i] == '[' || text.ptr[i] == '{';
-  gson_reader_t r = {.in = text, .depth = 1U, .out_cap = FEMU_GSON_GROWTH * text.len + 8U};
+  const femu_gson_result_t oom = {.kind = FEMU_GSON_OOM}, refused = {.kind = FEMU_GSON_REFUSED};
+  size_t cap = femu_gson_output_capacity(text.len);
+  if (cap == 0U) return refused;
+  size_t frames = femu_gson_frames(text.ptr, text.len);
+  gson_reader_t r = {.in = text, .depth = 1U, .out_cap = cap};
+  if (frames > SIZE_MAX / sizeof(*r.frames)) return oom;
   r.out = femu_arena_alloc(arena, r.out_cap);
   r.names = femu_arena_alloc(arena, text.len + 1U);
   r.frames = femu_arena_alloc(arena, frames * sizeof(*r.frames));
   if (r.out == NULL || r.names == NULL || r.frames == NULL) return oom;
   r.frames[0] = (gson_frame_t){.scope = GSON_DOCUMENT};
-  if (text.len >= 3U && memcmp(text.ptr, "\xEF\xBB\xBF", 3U) == 0) r.pos = r.origin = 3U;
-  gson_document(&r);
-  if (r.failed && r.result.kind == FEMU_GSON_OOM) return oom;
-  if (r.refused) return (femu_gson_result_t){.kind = FEMU_GSON_REFUSED};
-  if (r.failed) return gson_path(&r, arena) ? r.result : oom;
+  r.pos = r.origin = femu_gson_origin(text.ptr, text.len);
+  gson_begin(&r);
+  while (!r.failed && r.depth > 1U) (void)gson_step(&r);
+  if (!r.failed) gson_finish(&r);
+  uint32_t action = femu_gson_disposition(r.failed, r.result.kind == FEMU_GSON_OOM, r.refused);
+  if (action == GSON_RETURN_OOM) return oom;
+  if (action == GSON_RETURN_REFUSED) return refused;
+  if (action == GSON_RETURN_ERROR) return gson_path(&r, arena) ? r.result : oom;
   return (femu_gson_result_t){.kind = FEMU_GSON_VALUE, .json = femu_slice_from_bytes(r.out, r.out_len)};
 }
 #endif

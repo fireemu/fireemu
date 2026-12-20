@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "pal.h"
 #include "femu_server.h"
 #include "femu_functions.h"
 #include "femu_json.h"
@@ -104,7 +105,9 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
  * `blocking_auth_wait` with `blocking_auth_deadline`). Strict: the function's own timeout when it is within Identity
  * Platform's seven seconds (`*out_own_timeout_first` = true), else seven seconds (false). The emulator profile waits
  * for the function's timeout (true). */
-uint64_t femu_fn_blocking_wait_ms(uint32_t function_timeout_ms, bool strict, bool *out_own_timeout_first);
+uint64_t femu_fn_blocking_wait_ms(uint32_t function_timeout_ms, bool strict, _out bool *out_own_timeout_first)
+  _ensures(*out_own_timeout_first == (!strict || (function_timeout_ms > 0U && function_timeout_ms <= 7000U)))
+  _ensures(return == (*out_own_timeout_first ? function_timeout_ms : 7000U));
 
 /* Handle Control Plane Functions/PubSub/AwaitIdle/ClockRunDue endpoints; returns `true` if handled. */
 bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,

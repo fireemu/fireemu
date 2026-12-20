@@ -1,5 +1,7 @@
 #include <string.h>
 #include "femu_eventarc_ordered.h"
+#include "femu_eventarc_rules.h"
+#include "femu_eventarc_scan.h"
 
 typedef struct {
   femu_slice_t src;
@@ -8,30 +10,20 @@ typedef struct {
   femu_serde_diag_t leaf;
 } ea_reader_t;
 
-static uint8_t ea_peek(ea_reader_t *r) {
-  r->at = femu_json_skip_ws(r->src.ptr, r->src.len, r->at);
-  return r->at < r->src.len ? r->src.ptr[r->at] : 0;
-}
-
 static femu_ea_ordered_error_t ea_leaf(ea_reader_t *r, femu_json_val_t *out) {
   size_t start = r->at;
   const uint8_t *s = r->src.ptr;
   size_t n = r->src.len;
   uint8_t c = s[start];
   if (c == '"') {
+    r->at = femu_ea_quoted_end(s, start + 1U, n);
+    if (r->at == n) return EA_STRING;
     r->at++;
-    for (;;) {
-      if (r->at == n) return EA_STRING;
-      uint8_t ch = s[r->at++];
-      if (ch == '"') break;
-      if (ch == '\\' && r->at < n) r->at++;
-    }
   } else if (c == '-' || (c >= '0' && c <= '9')) {
-    while (r->at < n && s[r->at] && strchr("-+.eE0123456789", s[r->at])) r->at++;
+    r->at = femu_ea_number_end(s, start, n);
   } else {
-    const char *literal = c == 't' ? "true" : c == 'f' ? "false" : "null";
-    size_t len = strlen(literal);
-    if (n - start < len || memcmp(s + start, literal, len)) return EA_TOKEN;
+    size_t len = femu_ea_literal(s, start, n);
+    if (!len) return EA_TOKEN;
     r->at += len;
   }
   femu_slice_t token = femu_slice_from_bytes(s + start, r->at - start);
@@ -42,23 +34,23 @@ static femu_ea_ordered_error_t ea_leaf(ea_reader_t *r, femu_json_val_t *out) {
 }
 
 static femu_ea_ordered_error_t ea_read(ea_reader_t *r, unsigned depth, femu_json_val_t *out) {
-  if (depth > 64U) return EA_DEPTH;
-  uint8_t c = ea_peek(r);
+  if (!femu_ea_depth_ok(depth)) return EA_DEPTH;
+  uint8_t c = ea_peek(r->src.ptr, r->src.len, r->at, &r->at);
   if (r->at == r->src.len) return EA_TOKEN;
-  bool object = c == '{';
-  if (!object && c != '[') return ea_leaf(r, out);
+  uint8_t end = femu_ea_container_end(c);
+  if (end == 0U) return ea_leaf(r, out);
+  bool object = end == '}';
   r->at++;
-  uint8_t end = object ? '}' : ']';
   size_t count = 0;
   femu_json_obj_node_t *head = NULL, **tail = &head;
-  if (ea_peek(r) != end) {
+  if (ea_peek(r->src.ptr, r->src.len, r->at, &r->at) != end) {
     for (;;) {
       femu_json_val_t key;
       if (object) {
-        if (ea_peek(r) != '"') return EA_QUOTE;
+        if (ea_peek(r->src.ptr, r->src.len, r->at, &r->at) != '"') return EA_QUOTE;
         femu_ea_ordered_error_t err = ea_leaf(r, &key);
         if (err != EA_OK) return err;
-        if (ea_peek(r) != ':') return EA_COLON;
+        if (ea_peek(r->src.ptr, r->src.len, r->at, &r->at) != ':') return EA_COLON;
         r->at++;
       }
       femu_json_obj_node_t *node = femu_arena_alloc(r->arena, sizeof(*node));
@@ -70,9 +62,9 @@ static femu_ea_ordered_error_t ea_read(ea_reader_t *r, unsigned depth, femu_json
       *tail = node;
       tail = &node->next;
       count++;
-      c = ea_peek(r);
-      if (c == end) break;
-      if (c != ',') return object ? EA_OBJECT_END : EA_ARRAY_END;
+      uint32_t after = femu_ea_after_item(ea_peek(r->src.ptr, r->src.len, r->at, &r->at), end);
+      if (after == 0U) break;
+      if (after == 2U) return object ? EA_OBJECT_END : EA_ARRAY_END;
       r->at++;
     }
   }
@@ -101,7 +93,7 @@ femu_ea_ordered_diag_t femu_ea_ordered_parse(femu_slice_t input, femu_arena_t *a
   ea_reader_t r = {.src = input, .arena = arena};
   femu_ea_ordered_error_t result = ea_read(&r, 0, out);
   if (result == EA_OK) {
-    (void)ea_peek(&r);
+    (void)ea_peek(input.ptr, input.len, r.at, &r.at);
     if (r.at != input.len) result = EA_TRAILING;
   }
   return (femu_ea_ordered_diag_t){result, r.leaf};

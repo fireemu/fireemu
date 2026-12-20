@@ -2,6 +2,10 @@
 
 #include "femu_auth_artifact_settings.h"
 #include "femu_cli_suite_policy.h"
+#include "femu_cli_artifact_io.h"
+#include "femu_cli_artifact_path.h"
+#include "femu_cli_artifact_policy.h"
+#include "femu_svc_ascii.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -37,18 +41,18 @@ static char *artifact_read_limited(int parent, const char *name, femu_slice_t *o
   if (fd < 0) return NULL;
   struct stat st;
   char *data = NULL;
-  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && (uintmax_t)st.st_size <= limit) {
-    size_t cap = (size_t)st.st_size + 1U, used = 0U;
+  size_t cap = fstat(fd, &st) == 0
+      ? (size_t)artifact_read_capacity(S_ISREG(st.st_mode), st.st_size, limit, SIZE_MAX) : 0;
+  if (cap) {
+    size_t used = 0;
     data = (char *)malloc(cap);
     if (data != NULL) {
       while (used < cap) {
         ssize_t n = read(fd, data + used, cap - used);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-          if (n == 0) *out = femu_slice_from_bytes((const uint8_t *)data, used);
-          break;
-        }
-        used += (size_t)n;
+        uint32_t step = artifact_transfer(used, cap, n, n < 0 && errno == EINTR, &used);
+        if (step == ART_IO_RETRY || step == ART_IO_PROGRESS) continue;
+        if (step == ART_IO_ZERO) *out = femu_slice_from_bytes((const uint8_t *)data, used);
+        break;
       }
       if (out->ptr == NULL) {
         free(data);
@@ -67,8 +71,9 @@ static char *artifact_read_at(int parent, const char *name, femu_slice_t *out) {
 static bool artifact_load_settings_at(int auth, const char *project, femu_arena_t *arena,
                                       femu_auth_artifact_project_t *out) {
   struct stat st;
-  if (fstatat(auth, k_artifact_settings, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno == ENOENT;
-  if (!S_ISREG(st.st_mode)) return false;
+  bool found = fstatat(auth, k_artifact_settings, &st, AT_SYMLINK_NOFOLLOW) == 0;
+  uint32_t action = artifact_optional_file(found, !found && errno == ENOENT, found && S_ISREG(st.st_mode));
+  if (action != ART_FILE_READ) return action == ART_FILE_ABSENT;
   femu_slice_t text = {0};
   char *data = artifact_read_at(auth, k_artifact_settings, &text);
   if (data == NULL) return false;
@@ -82,19 +87,20 @@ static bool artifact_read_manifest(int root, femu_arena_t *arena) {
   char *data = artifact_read_at(root, k_artifact_manifest, &text);
   if (data == NULL) return false;
   femu_json_val_t json;
-  bool valid = femu_json_parse(text, arena, &json) == FEMU_JSON_OK && json.kind == FEMU_JSON_OBJECT &&
-               json.u.object_val.count == 2U;
+  bool valid = femu_json_parse(text, arena, &json) == FEMU_JSON_OK && json.kind == FEMU_JSON_OBJECT;
   if (valid) {
     const femu_json_val_t *version = femu_json_object_get(&json, femu_slice_from_cstr("version"));
     const femu_json_val_t *auth = femu_json_object_get(&json, femu_slice_from_cstr("auth"));
-    valid = version != NULL && version->kind == FEMU_JSON_STRING &&
-            auth != NULL && auth->kind == FEMU_JSON_OBJECT && auth->u.object_val.count == 2U;
+    bool object = auth && auth->kind == FEMU_JSON_OBJECT;
+    valid = artifact_manifest_shape(json.u.object_val.count, version && version->kind == FEMU_JSON_STRING,
+                                    object, object ? auth->u.object_val.count : 0);
     if (valid) {
       const femu_json_val_t *path = femu_json_object_get(auth, femu_slice_from_cstr("path"));
       const femu_json_val_t *auth_version = femu_json_object_get(auth, femu_slice_from_cstr("version"));
       valid = auth_version != NULL && auth_version->kind == FEMU_JSON_STRING &&
               path != NULL && path->kind == FEMU_JSON_STRING &&
-              femu_slice_eq(path->u.str_val, femu_slice_from_cstr(k_artifact_auth));
+              path->u.str_val.len && artifact_name_matches(path->u.str_val.ptr, path->u.str_val.len,
+                  (const uint8_t *)k_artifact_auth, sizeof(k_artifact_auth) - 1, true);
     }
   }
   free(data);
@@ -118,7 +124,7 @@ static bool artifact_entries_known(int fd, const char *first, const char *second
       break;
     }
     const char *name = entry->d_name;
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+    if (femu_fs_dot_name((const uint8_t *)name, strlen(name)) ||
         (first != NULL && strcmp(name, first) == 0) || (second != NULL && strcmp(name, second) == 0) ||
         (third != NULL && strcmp(name, third) == 0)) {
       continue;
@@ -142,25 +148,25 @@ static bool artifact_config_keys(const femu_json_val_t *object, const char *firs
   if (object->kind != FEMU_JSON_OBJECT) return false;
   for (size_t i = 0U; i < object->u.object_val.count; i++) {
     femu_slice_t key = object->u.object_val.members[i].key;
-    if (!femu_slice_eq(key, femu_slice_from_cstr(first)) &&
-        (second == NULL || !femu_slice_eq(key, femu_slice_from_cstr(second))) &&
-        (third == NULL || !femu_slice_eq(key, femu_slice_from_cstr(third)))) return false;
+    const uint8_t *bytes = key.len ? key.ptr : (const uint8_t *)"";
+    if (!artifact_name_matches(bytes, key.len, (const uint8_t *)first, strlen(first), true) &&
+        (!second || !artifact_name_matches(bytes, key.len, (const uint8_t *)second, strlen(second), true)) &&
+        (!third || !artifact_name_matches(bytes, key.len, (const uint8_t *)third, strlen(third), true))) return false;
   }
   return true;
 }
 
 static bool artifact_config_flag(const femu_json_val_t *object, const char *name, femu_auth_artifact_flag_t *flag) {
   const femu_json_val_t *value = femu_json_object_get(object, femu_slice_from_cstr(name));
-  if (value == NULL) return true;
-  if (value->kind != FEMU_JSON_BOOL) return false;
-  *flag = (femu_auth_artifact_flag_t){true, value->u.bool_val};
-  return true;
+  bool boolean = value && value->kind == FEMU_JSON_BOOL;
+  return artifact_update_flag(value != NULL, boolean, boolean && value->u.bool_val, &flag->present, &flag->enabled);
 }
 
 static bool artifact_load_config_at(int auth, femu_arena_t *arena, artifact_auth_config_t *config) {
   struct stat st;
-  if (fstatat(auth, k_artifact_config, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno == ENOENT;
-  if (!S_ISREG(st.st_mode)) return false;
+  bool found = fstatat(auth, k_artifact_config, &st, AT_SYMLINK_NOFOLLOW) == 0;
+  uint32_t action = artifact_optional_file(found, !found && errno == ENOENT, found && S_ISREG(st.st_mode));
+  if (action != ART_FILE_READ) return action == ART_FILE_ABSENT;
   femu_slice_t text = {0};
   char *data = artifact_read_at(auth, k_artifact_config, &text);
   if (data == NULL) return false;
@@ -206,16 +212,17 @@ static bool artifact_write_at(int parent, const char *name, femu_slice_t text) {
   size_t sent = 0U;
   while (sent < text.len) {
     ssize_t n = write(fd, text.ptr + sent, text.len - sent);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) break;
-    sent += (size_t)n;
+    uint32_t step = artifact_transfer(sent, text.len, n, n < 0 && errno == EINTR, &sent);
+    if (step != ART_IO_PROGRESS && step != ART_IO_RETRY) break;
   }
   bool complete = sent == text.len;
   if (complete) complete = fsync(fd) == 0;
-  int failure = complete ? 0 : errno;
-  if (close(fd) != 0 && complete) return false;
-  if (!complete) errno = failure == 0 ? EIO : failure;
-  return complete;
+  int saved = complete ? 0 : errno;
+  bool closed = close(fd) == 0;
+  int32_t failure;
+  if (artifact_finish_write(complete, saved, closed, errno, EIO, &failure)) return true;
+  errno = failure;
+  return false;
 }
 
 typedef struct {
@@ -249,8 +256,8 @@ static bool artifact_acl_ok(int fd, bool empty) {
       void *uuid = acl_get_qualifier(entry);
       id_t id;
       int type;
-      trusted = uuid && !mbr_uuid_to_id(uuid, &id, &type) && type == ID_TYPE_UID &&
-                     (id == 0 || id == geteuid());
+      bool mapped = uuid && !mbr_uuid_to_id(uuid, &id, &type);
+      trusted = artifact_acl_principal(mapped, mapped ? type : 0, ID_TYPE_UID, mapped ? id : 0, geteuid());
       if (uuid) acl_free(uuid);
     }
     if (!femu_hub_acl_entry_allowed(empty, tag == ACL_EXTENDED_DENY, tag == ACL_EXTENDED_ALLOW, trusted)) break;
@@ -300,13 +307,14 @@ static int artifact_walk_parent(char *text, char *missing, bool *shared) {
 #ifdef _WIN32
   char drive_root[4] = {0};
   int fd = -1;
-  if (((text[0] >= 'A' && text[0] <= 'Z') || (text[0] >= 'a' && text[0] <= 'z')) &&
-      text[1] == ':' && (text[2] == '/' || text[2] == '\0')) {
+  size_t length = strlen(text);
+  size_t drive = artifact_drive((const uint8_t *)text, length);
+  if (drive == 3 || (drive == 2 && length == 2)) {
     drive_root[0] = text[0];
     drive_root[1] = ':';
     drive_root[2] = '/';
     fd = open(drive_root, flags);
-    part = text + (text[2] == '/' ? 3 : 2);
+    part = text + drive;
   } else {
     fd = open(*text == '/' ? "/" : ".", flags);
   }
@@ -318,41 +326,50 @@ static int artifact_walk_parent(char *text, char *missing, bool *shared) {
   unsigned links = 0;
   /* Only the original suffix may contain parents that need to be created. */
   char *original = part;
+  size_t remaining = strlen(part), used = strlen(missing);
   for (;;) {
-    part += strspn(part, "/");
-    if (!*part) return fd;
-    char *rest = part + strcspn(part, "/");
-    if (*rest) *rest++ = 0;
-    if (strlen(part) > NAME_MAX) { errno = ENAMETOOLONG; goto fail; }
+    size_t skipped = artifact_skip((const uint8_t *)part, remaining, false);
+    part += skipped;
+    remaining -= skipped;
+    if (!remaining) return fd;
+    size_t size = femu_svc_find((const uint8_t *)part, 0, remaining, '/'), consumed;
+    if (!artifact_next_part(remaining, size, NAME_MAX, &consumed)) { errno = ENAMETOOLONG; goto fail; }
+    char *rest = part + consumed;
+    remaining -= consumed;
+    part[size] = 0;
     if (!strcmp(part, ".")) { part = rest; continue; }
     struct stat st;
     if (*missing || fstatat(fd, part, &st, AT_SYMLINK_NOFOLLOW)) {
-      if (part < original || (!*missing && errno != ENOENT)) goto fail;
-      if (!strcmp(part, "..")) { errno = EINVAL; goto fail; }
-      size_t used = strlen(missing);
-      if (used + (used != 0) + strlen(part) >= PATH_MAX) { errno = ENAMETOOLONG; goto fail; }
-      if (used) missing[used++] = '/';
-      strcpy(missing + used, part);
+      int cause = errno;
+      uint32_t action = artifact_unresolved(part >= original, *missing != 0, cause == ENOENT, !strcmp(part, ".."));
+      if (action == ART_PROPAGATE) { errno = cause; goto fail; }
+      if (action == ART_INVALID_PARENT) { errno = EINVAL; goto fail; }
+      size_t offset;
+      if (!artifact_missing_span(used, size, PATH_MAX, false, &offset)) { errno = ENAMETOOLONG; goto fail; }
+      if (used) missing[used] = '/';
+      memcpy(missing + offset, part, size + 1);
+      used = offset + size;
     } else if (S_ISLNK(st.st_mode)) {
       struct stat holder;
       if (++links > 40) { errno = ELOOP; goto fail; }
       if (fstat(fd, &holder)) goto fail;
-      if (st.st_uid != 0 && (st.st_uid != geteuid() || (holder.st_mode & 022))) { errno = EACCES; goto fail; }
+      if (!artifact_link_owner(st.st_uid, geteuid(), holder.st_mode)) { errno = EACCES; goto fail; }
       char link[PATH_MAX];
       ssize_t n = readlinkat(fd, part, link, sizeof(link));
       if (n < 0) goto fail;
       if (!n) { errno = EINVAL; goto fail; }
+      size_t tail = remaining;
       if (part >= original) {
-        const char *next = rest + strspn(rest, "/");
-        while (next[0] == '.' && next[1] == '/') next += 2 + strspn(next + 2, "/");
-        if (!strncmp(next, "..", 2) && (!next[2] || next[2] == '/')) { errno = EINVAL; goto fail; }
+        size_t next = artifact_skip((const uint8_t *)rest, tail, true);
+        if (suite_parent_at((const uint8_t *)rest, tail, next)) { errno = EINVAL; goto fail; }
       }
-      size_t tail = strlen(rest);
-      if ((size_t)n + tail + 2 > PATH_MAX) { errno = ENAMETOOLONG; goto fail; }
-      original = text + n + 1 + (rest < original ? original - rest : 0);
+      size_t gap = rest < original ? (size_t)(original - rest) : 0, origin;
+      if (!artifact_link_layout((size_t)n, tail, gap, PATH_MAX, &origin)) { errno = ENAMETOOLONG; goto fail; }
+      original = text + origin;
       memmove(text + n + 1, rest, tail + 1);
       memcpy(text, link, (size_t)n);
       text[n] = '/';
+      remaining = (size_t)n + tail + 1;
       if (*text == '/') {
         int root = open("/", flags);
         if (root < 0) goto fail;
@@ -386,69 +403,63 @@ static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char
   size_t length = strlen(path);
   if (length == 0U || length >= sizeof(text)) { errno = EINVAL; return -1; }
   memcpy(text, path, length + 1U);
+  bool has_drive = false;
 #ifdef _WIN32
-  for (size_t i = 0U; i < length; ++i)
-    if (text[i] == '\\') text[i] = '/';
-  bool has_drive = ((text[0] >= 'A' && text[0] <= 'Z') || (text[0] >= 'a' && text[0] <= 'z')) && text[1] == ':';
-  size_t min_root = has_drive ? 3U : 1U;
-  while (length > min_root && text[length - 1U] == '/') text[--length] = '\0';
-#else
-  while (length > 1U && text[length - 1U] == '/') text[--length] = '\0';
+  artifact_normalize((uint8_t *)text, length);
+  has_drive = artifact_drive((const uint8_t *)text, length) != 0;
 #endif
-  char *slash = strrchr(text, '/');
-  const char *leaf = slash == NULL ? text : slash + 1;
-  size_t size = strlen(leaf);
-  if (size == 0U || size > NAME_MAX || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+  length = artifact_trim((const uint8_t *)text, length, has_drive ? 3 : 1);
+  text[length] = 0;
+  size_t start = femu_svc_after_last((const uint8_t *)text, 0, length, '/');
+  const char *leaf = text + start;
+  size_t size = length - start;
+  if (!artifact_leaf((const uint8_t *)leaf, size, NAME_MAX)) {
     errno = EINVAL;
     return -1;
   }
   memcpy(name, leaf, size + 1U);
-  missing[0] = '\0';
+  missing[0] = 0;
   if (shared) {
-    if (!slash) text[0] = 0;
-    else if (slash == text) text[1] = 0;
-#ifdef _WIN32
-    else if (has_drive && slash == text + 2) text[3] = 0;
-#endif
-    else *slash = 0;
+    text[artifact_parent_end(start, has_drive)] = 0;
     return artifact_walk_parent(text, missing, shared);
   }
   /* Read-only imports retain normal filesystem path resolution. */
-  if (slash == NULL) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (slash == text) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (start == 0) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (start == 1) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 #ifdef _WIN32
-  if (has_drive && slash == text + 2) {
+  if (has_drive && start == 3) {
     char root_dir[4] = {text[0], ':', '/', '\0'};
     return open(root_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   }
 #endif
-  *slash = '\0';
+  text[start - 1] = 0;
   for (;;) {
     int fd = open(text, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0 || errno != ENOENT) return fd;
-    size_t n = strlen(text);
-    while (n > 1U && text[n - 1U] == '/') text[--n] = '\0';
-    slash = strrchr(text, '/');
-    leaf = slash == NULL ? text : slash + 1;
-    size = strlen(leaf);
-    size_t previous = strlen(missing);
-    if (size == 0U || size > NAME_MAX || size + previous + 2U > PATH_MAX ||
-        strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+    size_t n = artifact_trim((const uint8_t *)text, strlen(text), 1);
+    text[n] = 0;
+    start = femu_svc_after_last((const uint8_t *)text, 0, n, '/');
+    leaf = text + start;
+    size = n - start;
+    size_t previous = strlen(missing), offset;
+    if (!artifact_leaf((const uint8_t *)leaf, size, NAME_MAX) ||
+        !artifact_missing_span(previous, size, PATH_MAX, true, &offset)) {
       errno = EINVAL;
       return -1;
     }
-    memmove(missing + size + (previous != 0U), missing, previous + 1U);
+    memmove(missing + offset, missing, previous + 1);
     memcpy(missing, leaf, size);
     if (previous != 0U) missing[size] = '/';
-    if (slash == NULL) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (slash == text) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    *slash = '\0';
+    if (start == 0) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (start == 1) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    text[start - 1] = 0;
   }
 }
 
 static bool artifact_same_directory(int a, int b) {
   struct stat left, right;
-  return !fstat(a, &left) && !fstat(b, &right) && left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+  return !fstat(a, &left) && !fstat(b, &right) &&
+         artifact_identity(left.st_dev, left.st_ino, right.st_dev, right.st_ino);
 }
 
 /* A pinned descriptor remains usable after a rename. Check that the configured path still reaches it. */
@@ -477,8 +488,15 @@ static bool artifact_parent_current(const char *path, const char *expected_name,
 
 static int artifact_make_parents(int anchor, const char *missing, artifact_destination_t *on_exit) {
   int parent = dup(anchor);
-  while (parent >= 0 && *missing != '\0') {
-    size_t n = strcspn(missing, "/");
+  size_t length = strlen(missing);
+  while (parent >= 0 && length) {
+    size_t consumed;
+    size_t n = femu_svc_find((const uint8_t *)missing, 0, length, '/');
+    if (!artifact_next_part(length, n, NAME_MAX, &consumed)) {
+      close(parent);
+      errno = ENAMETOOLONG;
+      return -1;
+    }
     char component[NAME_MAX + 1U];
     memcpy(component, missing, n);
     component[n] = '\0';
@@ -486,8 +504,10 @@ static int artifact_make_parents(int anchor, const char *missing, artifact_desti
                    ? openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
     if (next >= 0 && !artifact_private_directory(next)) { close(next); next = -1; }
     /* Advance only through components created here, including a partial common prefix. */
+    size_t advance;
     if (next >= 0 && on_exit && on_exit->parent >= 0 &&
-        strcspn(on_exit->missing_parents, "/") == n && !memcmp(on_exit->missing_parents, component, n) &&
+        artifact_pin_step((const uint8_t *)on_exit->missing_parents, strlen(on_exit->missing_parents),
+                          (const uint8_t *)component, n, &advance) &&
         artifact_same_directory(parent, on_exit->parent)) {
       int pinned = fcntl(next, F_DUPFD_CLOEXEC, 0);
       if (pinned < 0) {
@@ -496,8 +516,7 @@ static int artifact_make_parents(int anchor, const char *missing, artifact_desti
       } else {
         close(on_exit->parent);
         on_exit->parent = pinned;
-        char *rest = on_exit->missing_parents + n;
-        if (*rest) ++rest;
+        char *rest = on_exit->missing_parents + advance;
         memmove(on_exit->missing_parents, rest, strlen(rest) + 1);
       }
     }
@@ -505,7 +524,8 @@ static int artifact_make_parents(int anchor, const char *missing, artifact_desti
     (void)close(parent);
     if (next < 0) errno = failure;
     parent = next;
-    missing += n + (missing[n] == '/');
+    missing += consumed;
+    length -= consumed;
   }
   return parent;
 }
@@ -513,13 +533,12 @@ static int artifact_make_parents(int anchor, const char *missing, artifact_desti
 static bool artifact_open_same_identity(int directory, const char *name, const struct stat *expected) {
   struct stat current;
   return fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
-         S_ISDIR(current.st_mode) && current.st_dev == expected->st_dev && current.st_ino == expected->st_ino;
+         S_ISDIR(current.st_mode) && artifact_identity(current.st_dev, current.st_ino, expected->st_dev, expected->st_ino);
 }
 
 static bool artifact_trusted(const struct stat *st, bool parent) {
-  bool sticky = parent && st->st_uid == 0 && (st->st_mode & S_ISVTX);
-  bool owner = st->st_uid == geteuid() || st->st_uid == 0;
-  if (S_ISDIR(st->st_mode) && femu_hub_trusted_directory(owner, (st->st_mode & 022) != 0, sticky)) return true;
+  if (artifact_directory(S_ISDIR(st->st_mode), st->st_uid, geteuid(), parent,
+                         (st->st_mode & S_ISVTX) != 0, (st->st_mode & 022) != 0)) return true;
   errno = EACCES;
   return false;
 }
@@ -529,7 +548,7 @@ static bool artifact_parent_trusted(int fd, bool *below_shared) {
   int cur = dup(fd);
   if (cur < 0) return false;
   struct stat prev = {0};
-  bool have_prev = false;
+  bool have_prev = false, ignored = false;
   for (size_t hops = 0U; hops < 256U; hops++) {
     struct stat st;
     if (fstat(cur, &st) != 0 || !artifact_parent_access(cur) || !artifact_trusted(&st, true)) {
@@ -538,8 +557,8 @@ static bool artifact_parent_trusted(int fd, bool *below_shared) {
       errno = err;
       return false;
     }
-    if (below_shared && (st.st_mode & 022) != 0) *below_shared = true;
-    if (have_prev && st.st_dev == prev.st_dev && st.st_ino == prev.st_ino) {
+    bool same = artifact_identity(st.st_dev, st.st_ino, prev.st_dev, prev.st_ino);
+    if (artifact_parent_step(have_prev, same, (st.st_mode & 022) != 0, below_shared ? below_shared : &ignored)) {
       (void)close(cur);
       return true;
     }
@@ -560,10 +579,12 @@ static bool artifact_parent_trusted(int fd, bool *below_shared) {
 }
 
 static bool artifact_target_allowed(int root, const char *auth_project) {
-  if (artifact_entries_known(root, NULL, NULL, NULL)) return true;
+  bool empty = artifact_entries_known(root, NULL, NULL, NULL);
   struct stat manifest;
-  if (fstatat(root, k_artifact_manifest, &manifest, AT_SYMLINK_NOFOLLOW) || !S_ISREG(manifest.st_mode)) return false;
-  if (!auth_project) return true;
+  bool regular = !empty && !fstatat(root, k_artifact_manifest, &manifest, AT_SYMLINK_NOFOLLOW) &&
+                 S_ISREG(manifest.st_mode);
+  uint32_t action = artifact_target_action(empty, regular, auth_project != NULL);
+  if (action != ART_TARGET_CHECK_AUTH) return action == ART_TARGET_ALLOW;
   /* The Auth-only CLI must still refuse to overwrite accounts that it cannot represent. */
   femu_slice_t accounts = {0};
   artifact_auth_config_t config = {0};
@@ -585,8 +606,7 @@ static bool artifact_prepare_destination(artifact_destination_t *target, const c
   if (target->below_shared && !artifact_trusted(&target->expected, false)) return false;
   char current[PATH_MAX], resolved[PATH_MAX];
   if (getcwd(current, sizeof(current)) == NULL || realpath(path, resolved) == NULL) return false;
-  size_t n = strlen(resolved);
-  if (strcmp(resolved, "/") == 0 || (strncmp(resolved, current, n) == 0 && (current[n] == '/' || current[n] == '\0'))) {
+  if (artifact_ancestor((const uint8_t *)resolved, strlen(resolved), (const uint8_t *)current, strlen(current))) {
     errno = EINVAL;
     return false;
   }
@@ -599,13 +619,11 @@ static bool artifact_prepare_destination(artifact_destination_t *target, const c
 }
 
 static bool artifact_managed(int root, const char *name, unsigned sections) {
-  if (!strcmp(name, k_artifact_manifest)) return true;
-  if (!strcmp(name, k_artifact_auth)) return sections & ART_AUTH;
-  if (!strcmp(name, "storage_export")) return sections & ART_STORAGE;
-  if (!strcmp(name, "database_export")) return sections & ART_DATABASE;
-  if (!(sections & ART_FIRESTORE)) return false;
-  if (!strcmp(name, "firestore_export") || !strcmp(name, "fireemu-firestore-field-config.json")) return true;
-  if (strncmp(name, "firestore_export_", 17)) return false;
+  uint32_t action = artifact_managed_action(sections, !strcmp(name, k_artifact_manifest),
+      !strcmp(name, k_artifact_auth), !strcmp(name, "storage_export"), !strcmp(name, "database_export"),
+      !strcmp(name, "firestore_export") || !strcmp(name, "fireemu-firestore-field-config.json"),
+      artifact_name_matches((const uint8_t *)name, strlen(name), (const uint8_t *)"firestore_export_", 17, false));
+  if (action != ART_CHECK_METADATA) return action == ART_REPLACE;
   int db = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (db < 0) return false;
   struct stat st;
@@ -624,8 +642,7 @@ static bool artifact_copy_file(int source, int dest, const char *name, artifact_
   int in = openat(source, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
   if (in < 0) return false;
   struct stat st;
-  int out = fstat(in, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
-            st.st_size >= 0 && (uint64_t)st.st_size <= budget->bytes
+  int out = fstat(in, &st) == 0 && artifact_copyable(S_ISREG(st.st_mode), st.st_nlink, st.st_size, budget->bytes)
       ? openat(dest, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
   bool ok = out >= 0;
   uint8_t buf[16384];
@@ -634,14 +651,11 @@ static bool artifact_copy_file(int source, int dest, const char *name, artifact_
     ssize_t n = read(in, buf, sizeof(buf));
     if (n < 0 && errno == EINTR) continue;
     if (!n) break;
-    if (n < 0 || (uint64_t)n > budget->bytes) { ok = false; break; }
-    budget->bytes -= (uint64_t)n;
-    copied += (uint64_t)n;
-    for (ssize_t sent = 0; sent < n;) {
-      ssize_t w = write(out, buf + sent, (size_t)(n - sent));
-      if (w < 0 && errno == EINTR) continue;
-      if (w <= 0) { ok = false; break; }
-      sent += w;
+    if (n < 0 || !artifact_charge((uint64_t)n, &budget->bytes, &copied)) { ok = false; break; }
+    for (size_t sent = 0; sent < (size_t)n;) {
+      ssize_t w = write(out, buf + sent, (size_t)n - sent);
+      uint32_t step = artifact_transfer(sent, (size_t)n, w, w < 0 && errno == EINTR, &sent);
+      if (step != ART_IO_PROGRESS && step != ART_IO_RETRY) { ok = false; break; }
     }
   }
   close(in);
@@ -665,27 +679,27 @@ static bool artifact_walk(int source, int dest, unsigned depth, artifact_budget_
     struct dirent *entry = readdir(dir);
     if (!entry) { ok = !errno; break; }
     const char *name = entry->d_name;
-    if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+    if (femu_fs_dot_name((const uint8_t *)name, strlen(name))) continue;
     struct stat st;
     if (fstatat(source, name, &st, AT_SYMLINK_NOFOLLOW)) { ok = false; break; }
-    if (dest < 0 && !depth && !strcmp(name, k_artifact_manifest) && S_ISREG(st.st_mode)) {
-      manifest = true;
-      continue;
-    }
-    if (dest >= 0) {
-      if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) { errno = EINVAL; ok = false; break; }
-      if (!depth && artifact_managed(source, name, budget->sections)) continue;
-      if (!budget->entries) { errno = EFBIG; ok = false; break; }
-      --budget->entries;
-    }
-    if (S_ISDIR(st.st_mode)) {
+    bool regular = S_ISREG(st.st_mode), directory = S_ISDIR(st.st_mode);
+    bool managed = dest >= 0 && !depth && (regular || directory) && artifact_managed(source, name, budget->sections);
+    size_t ignored = 0;
+    uint32_t action = artifact_walk_action(dest >= 0, !depth, regular, directory, !strcmp(name, k_artifact_manifest),
+                                           managed, dest >= 0 ? &budget->entries : &ignored);
+    if (action == ART_DEFER_MANIFEST) { manifest = true; continue; }
+    if (action == ART_SKIP_MANAGED) continue;
+    if (action == ART_BAD_TYPE) { errno = EINVAL; ok = false; break; }
+    if (action == ART_ENTRY_LIMIT) { errno = EFBIG; ok = false; break; }
+    if (directory) {
       if (st.st_dev != parent.st_dev) { errno = EXDEV; ok = false; break; }
       int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
       int sub = openat(source, name, flags);
       int copy = dest >= 0 && !mkdirat(dest, name, 0700) ? openat(dest, name, flags) : -1;
       struct stat opened;
-      ok = sub >= 0 && (dest < 0 || copy >= 0) && !fstat(sub, &opened) && opened.st_dev == st.st_dev &&
-           opened.st_ino == st.st_ino && artifact_walk(sub, copy, depth + 1, budget);
+      ok = sub >= 0 && (dest < 0 || copy >= 0) && !fstat(sub, &opened) &&
+           artifact_identity(opened.st_dev, opened.st_ino, st.st_dev, st.st_ino) &&
+           artifact_walk(sub, copy, depth + 1, budget);
       if (copy >= 0) close(copy);
       if (sub >= 0) close(sub);
       if (ok && dest < 0) ok = !unlinkat(source, name, AT_REMOVEDIR);
@@ -715,13 +729,13 @@ static bool artifact_atomic_publish(int parent, const char *stage, const char *n
 static bool artifact_check_target(int parent, const artifact_destination_t *target, bool *below_shared_out) {
   bool below_shared = false;
   if (!artifact_parent_trusted(parent, &below_shared)) return false;
-  below_shared |= target->below_shared;
+  bool check_owner = artifact_trust_history(below_shared, target->below_shared, target->present, &below_shared);
   if (below_shared_out) *below_shared_out = below_shared;
   if (!target->present) return true;
   struct stat st;
   return !fstatat(parent, target->name, &st, AT_SYMLINK_NOFOLLOW) &&
-         (!below_shared || artifact_trusted(&st, false)) &&
-         st.st_dev == target->expected.st_dev && st.st_ino == target->expected.st_ino;
+         (!check_owner || artifact_trusted(&st, false)) &&
+         artifact_identity(st.st_dev, st.st_ino, target->expected.st_dev, target->expected.st_ino);
 }
 
 typedef const char *(*artifact_writer_t)(int root, void *ctx);
@@ -734,10 +748,10 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
       !strcmp(target->missing_parents, on_exit->missing_parents)) {
     struct stat a, b;
     if (fstat(target->parent, &a) || fstat(on_exit->parent, &b)) return "cannot inspect export parents";
-    same = a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-    if (same && (target->present != on_exit->present ||
-                 (target->present && (target->expected.st_dev != on_exit->expected.st_dev ||
-                                      target->expected.st_ino != on_exit->expected.st_ino))))
+    same = artifact_identity(a.st_dev, a.st_ino, b.st_dev, b.st_ino);
+    bool same_target = same && target->present && on_exit->present &&
+        artifact_identity(target->expected.st_dev, target->expected.st_ino, on_exit->expected.st_dev, on_exit->expected.st_ino);
+    if (!artifact_snapshot_consistent(same, target->present, on_exit->present, same_target))
       return "the export destination changed";
   }
   if (!artifact_parent_trusted(target->parent, NULL)) return "untrusted export parent directory";
@@ -753,8 +767,9 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
   if (target->present) {
     previous = openat(parent, target->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat opened;
-    if (previous < 0 || fstat(previous, &opened) || opened.st_dev != target->expected.st_dev ||
-        opened.st_ino != target->expected.st_ino || (below_shared && !artifact_trusted(&opened, false)) ||
+    if (previous < 0 || fstat(previous, &opened) ||
+        !artifact_identity(opened.st_dev, opened.st_ino, target->expected.st_dev, target->expected.st_ino) ||
+        (below_shared && !artifact_trusted(&opened, false)) ||
         !artifact_target_allowed(previous, target->auth_project)) goto done;
   }
   error = "cannot create the private export stage";
@@ -782,9 +797,11 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
     goto discard;
   }
   error = NULL;
-  if (previous >= 0 && (!artifact_walk(previous, -1, 0, NULL) || unlinkat(parent, stage, AT_REMOVEDIR) != 0))
-    error = target->auth_project ? "cannot remove the displaced Auth artifact" : "cannot remove the displaced export";
-  if (!error && same) {
+  bool cleaned = previous < 0 || (artifact_walk(previous, -1, 0, NULL) && !unlinkat(parent, stage, AT_REMOVEDIR));
+  uint32_t result = artifact_publication_result(previous >= 0, cleaned, target->auth_project != NULL, same);
+  if (result == ART_AUTH_CLEANUP_FAILED) error = "cannot remove the displaced Auth artifact";
+  if (result == ART_CLEANUP_FAILED) error = "cannot remove the displaced export";
+  if (result == ART_UPDATE_EXIT) {
     /* Keep the verified stage identity even if another process replaces the published name. */
     close(on_exit->parent);
     on_exit->parent = parent;

@@ -207,6 +207,18 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_signed_sign_in(void) {
       }
     }
     CHECK(a8_refused(&x, "{}", "MISSING_REQUEST_URI"));
+    /* Linking an identity already owned by a different account returns a credential only when requested. */
+    const char *other = sa5_fmt(&x.e, "{\"sub\":\"second-subject\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\",\"iat\":%lld,\"exp\":%lld}",
+                               A8_NOW, A8_NOW + 60LL);
+    CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, other), "", "")));
+    const char *second_token = sa2_member(&x.e, "idToken");
+    const char *link = sa5_fmt(&x.e, ",\"idToken\":\"%s\"", second_token);
+    const char *with_credential = sa5_fmt(&x.e, "%s,\"returnIdpCredential\":true", link);
+    CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, token, "", link), "FEDERATED_USER_ID_ALREADY_LINKED"));
+    CHECK(a8_sign_in(&x, a8_body(&x, A8_PROVIDER, token, "", with_credential)) == 200U);
+    CHECK(sac_has(&x.e, "\"errorMessage\":\"FEDERATED_USER_ID_ALREADY_LINKED\""));
+    CHECK(sac_has(&x.e, "\"providerId\":\"" A8_PROVIDER "\"") && !sac_has(&x.e, "\"refreshToken\":"));
+    CHECK(a8_users(&x) == 2L);
     sac_close(&x.e);
   }
 }
@@ -1038,6 +1050,25 @@ static femu_slice_t a8_finish_ordinary_continuation(sac_env_t *e, const auth_oid
   const femu_json_val_t *token = femu_json_object_get(&parsed, femu_slice_from_cstr("pendingToken"));
   CHECK((token != NULL) == current);
   CHECK(token == NULL || token->kind == FEMU_JSON_STRING);
+  if (token != NULL) {
+    /* A live continuation must restore the exact saved request and keep unrelated incoming fields. */
+    CHECK(token->u.str_val.len == 49U);
+    const char *request = sa5_fmt(e, "{\"extra\":true,\"pendingToken\":\"%.*s\",\"requestUri\":\"http://localhost/return\"}",
+                                 (int)token->u.str_val.len, (const char *)token->u.str_val.ptr);
+    femu_json_val_t resumed;
+    CHECK(femu_json_parse(femu_slice_from_cstr(request), &e->arena, &resumed) == FEMU_JSON_OK);
+    auth_oidc_request_t next = {0};
+    femu_slice_t refusal;
+    CHECK(auth_oidc_continuation_begin(&e->svc, ctx->project, FEMU_OIDC_AUTHORITY_FIXTURE, &resumed, e->c.now,
+                                      &e->arena, &next, &refusal) == AUTH_OIDC_VERIFIED);
+    CHECK(femu_slice_eq(next.incoming, token->u.str_val));
+    CHECK(femu_slice_eq(next.request_json, ctx->request_json));
+    CHECK(femu_json_object_get(&resumed, femu_slice_from_cstr("pendingToken")) == NULL);
+    const femu_json_val_t *extra = femu_json_object_get(&resumed, femu_slice_from_cstr("extra"));
+    CHECK(extra != NULL && extra->kind == FEMU_JSON_BOOL && extra->u.bool_val);
+    const femu_json_val_t *post = femu_json_object_get(&resumed, femu_slice_from_cstr("postBody"));
+    CHECK(post != NULL && post->kind == FEMU_JSON_STRING && femu_slice_eq(post->u.str_val, femu_slice_from_cstr("providerId=oidc.example")));
+  }
   return token != NULL ? token->u.str_val : femu_slice_from_bytes(NULL, 0U);
 }
 

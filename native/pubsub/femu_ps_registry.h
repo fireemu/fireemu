@@ -132,7 +132,7 @@ bool femu_ps_validate_retention(femu_ps_duration_t d, femu_ps_error_t *err);
 /* A subscription's configuration (`SubscriptionConfig`, subscription.rs:108). As an argument the slices are borrowed
  * from the caller and the maps may be in any order with distinct keys; as a result they point into the registry and
  * the maps are sorted by key. */
-typedef struct {
+typedef _plain struct {
   femu_slice_t name;  /* projects/{p}/subscriptions/{s} */
   femu_slice_t topic; /* projects/{p}/topics/{t}, or `_deleted-topic_` */
   uint32_t ack_deadline_seconds;
@@ -165,7 +165,9 @@ bool femu_ps_subscription_config_validate(const femu_ps_subscription_config_t *c
 bool femu_ps_subscription_config_validate_production(const femu_ps_subscription_config_t *config,
                                                      femu_ps_error_t *err);
 /* `resolved_retention`: the requested window, or seven days. */
-femu_ps_duration_t femu_ps_subscription_resolved_retention(const femu_ps_subscription_config_t *config);
+femu_ps_duration_t femu_ps_subscription_resolved_retention(const femu_ps_subscription_config_t *config)
+  _ensures(return.seconds == (config->has_message_retention ? config->message_retention.seconds : 604800))
+  _ensures(return.nanos == (config->has_message_retention ? config->message_retention.nanos : 0));
 
 /* The fields one `UpdateSubscription` replaces (`SubscriptionUpdate`, subscription.rs:88). A field whose `set_*` is
  * false keeps its stored value. */
@@ -314,7 +316,8 @@ typedef struct femu_ps_scope_snapshot femu_ps_scope_snapshot_t;
 femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_t *reg, femu_ps_project_pred_t owns,
                                                          void *ctx, femu_ps_error_t *err);
 /* The 64-bit Rust reference's estimate for the captured Pub/Sub state, for session admission and reporting. */
-uint64_t femu_ps_scope_snapshot_retained_bytes(const femu_ps_scope_snapshot_t *capture);
+uint64_t femu_ps_scope_snapshot_retained_bytes(const femu_ps_scope_snapshot_t *capture)
+  _ensures(return == capture->retained_bytes);
 void femu_ps_scope_snapshot_free(femu_ps_scope_snapshot_t *capture);
 
 typedef struct femu_ps_scope_restore femu_ps_scope_restore_t;
@@ -350,7 +353,8 @@ bool femu_ps_registry_list_topics(const femu_ps_registry_t *reg, femu_slice_t pr
 bool femu_ps_registry_topic_subscriptions(const femu_ps_registry_t *reg, femu_slice_t topic, femu_ps_names_t *out,
                                           femu_ps_error_t *err);
 femu_slice_t femu_ps_registry_topic_name_at(const femu_ps_registry_t *reg, size_t index);
-size_t femu_ps_registry_topic_count(const femu_ps_registry_t *reg);
+size_t femu_ps_registry_topic_count(const femu_ps_registry_t *reg)
+  _ensures(return == reg->topics.count);
 
 /* Subscriptions. `create_subscription` (state.rs:1300). */
 bool femu_ps_registry_create_subscription(femu_ps_registry_t *reg, const femu_ps_subscription_config_t *config,
@@ -383,7 +387,8 @@ bool femu_ps_registry_push_subscriptions(const femu_ps_registry_t *reg, femu_sli
 /* `mark_function_subscription` (state.rs:1345) and its reader. */
 bool femu_ps_registry_mark_function_subscription(femu_ps_registry_t *reg, femu_slice_t name, femu_ps_error_t *err);
 bool femu_ps_registry_is_function_subscription(const femu_ps_registry_t *reg, femu_slice_t name);
-size_t femu_ps_registry_subscription_count(const femu_ps_registry_t *reg);
+size_t femu_ps_registry_subscription_count(const femu_ps_registry_t *reg)
+  _ensures(return == reg->subs.count);
 
 /* What the delivery state knows about the source subscription when a snapshot is taken. */
 typedef struct {
@@ -411,7 +416,8 @@ bool femu_ps_registry_list_snapshots(femu_ps_registry_t *reg, femu_slice_t proje
 bool femu_ps_registry_list_topic_snapshots(femu_ps_registry_t *reg, femu_slice_t topic, int64_t now_nanos,
                                            femu_ps_names_t *out, femu_ps_error_t *err);
 femu_slice_t femu_ps_snapshot_resource_at(const femu_ps_registry_t *reg, size_t index, size_t *count, uint64_t *bytes);
-size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg);
+size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg)
+  _ensures(return == reg->snapshots.count);
 /* Drops the snapshots that expired at or before `now_nanos` (`remove_expired_snapshots`, state.rs:1997), as every
  * snapshot call does first. Never allocates. */
 void femu_ps_registry_expire_snapshots(femu_ps_registry_t *reg, int64_t now_nanos);
@@ -435,7 +441,7 @@ struct femu_ps_broker;
 
 /* One subscription as the delivery code sees it. The pointers stay valid until the next call that creates, updates or
  * deletes a subscription. */
-typedef struct {
+typedef _plain struct {
   const femu_ps_subscription_config_t *config;
   const femu_ps_filter_t *filter; /* NULL: matches everything */
   struct femu_ps_sub_state *state;
@@ -452,7 +458,8 @@ bool femu_ps_registry_sub_ref(const femu_ps_registry_t *reg, femu_slice_t name, 
 /* The `index`th subscription in name order (`index` below `femu_ps_registry_subscription_count`). */
 void femu_ps_registry_sub_ref_at(const femu_ps_registry_t *reg, size_t index, femu_ps_sub_ref_t *out);
 /* The broker-wide counters; `femu_ps_registry_clear` restarts them. */
-struct femu_ps_broker *femu_ps_registry_broker(const femu_ps_registry_t *reg);
+struct femu_ps_broker *femu_ps_registry_broker(const femu_ps_registry_t *reg)
+  _ensures(return == &reg->broker);
 /* The allocator every Pub/Sub state allocation goes through, so one test hook can fail any of them. */
 void *femu_ps_alloc(size_t size);
 void *femu_ps_realloc(void *ptr, size_t size);

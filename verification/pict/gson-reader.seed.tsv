@@ -1,0 +1,13 @@
+Prefix	Space	Context	Name	Separator	Delimiter	Token	Tail
+Plain	None	Root	Bare	Colon	Comma	Word	Clean
+Plain	None	Root	Bare	Colon	Comma	Null	Junk
+Plain	None	Root	Bare	Colon	Comma	Number	Junk
+Plain	None	Object	Double	Colon	Comma	Truth	Clean
+Plain	None	Object	Single	Equals	Semicolon	Escape	Clean
+Both	Block	Nested	Escape	Arrow	Semicolon	Pair	Comment
+Guard	Hash	Nested	Escape	Arrow	Comma	Slots	Clean
+Bom	Mixed	Array	Bare	Colon	Semicolon	Line	White
+Both	Line	Array	Bare	Colon	Comma	Empty	Comment
+Guard	None	Root	Bare	Colon	Comma	Pair	Junk
+Both	None	Root	Bare	Colon	Comma	Escape	Comment
+Plain	Block	Object	Escape	Arrow	Semicolon	False	Junk

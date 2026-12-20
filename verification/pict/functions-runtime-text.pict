@@ -1,0 +1,6 @@
+Epoch: Invalid, Minimum, Before, Zero, Normal, Last
+Fraction: Zero, Milli, Micro, Nano, Tiny, Full
+Seconds: Two, Three, Four, Limit
+Count: None, One, Many, Partial
+Case: Lower, Mixed, Other
+Space: Bare, Empty, White, Padded

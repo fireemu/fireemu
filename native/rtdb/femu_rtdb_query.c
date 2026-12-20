@@ -1,4 +1,5 @@
 #include "femu_rtdb_query.h"
+#include "femu_rtbdata_storage.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -91,7 +92,85 @@ void femu_rtdb_query_limit_to_last(femu_rtdb_query_t *query, uint32_t n) {
   query->limit = n;
 }
 
+/* A named endpoint keeps its key length. An unnamed endpoint uses the caller's sentinel and borrows no bytes. */
+static femu_rtdb_bound_key_t bound_key_parts(bool named, femu_rtdb_bound_key_t fallback, size_t len, _out size_t *used)
+  _ensures(return == (named ? FEMU_RTDB_BOUND_KEY_NAME : fallback))
+  _ensures(*used == (named ? len : 0))
+{
+  *used = named ? len : 0U;
+  return named ? FEMU_RTDB_BOUND_KEY_NAME : fallback;
+}
+
+static femu_rtdb_index_kind_t node_index_kind(bool exists, bool children, femu_rtdb_leaf_kind_t leaf)
+  _ensures(return == (!exists ? FEMU_RTDB_INDEX_ABSENT : (children ? FEMU_RTDB_INDEX_CHILDREN :
+                      (leaf == FEMU_RTDB_LEAF_BOOL ? FEMU_RTDB_INDEX_BOOL :
+                       (leaf == FEMU_RTDB_LEAF_NUMBER ? FEMU_RTDB_INDEX_NUMBER : FEMU_RTDB_INDEX_STRING)))))
+{
+  if (!exists) return FEMU_RTDB_INDEX_ABSENT;
+  if (children) return FEMU_RTDB_INDEX_CHILDREN;
+  if (leaf == FEMU_RTDB_LEAF_BOOL) return FEMU_RTDB_INDEX_BOOL;
+  if (leaf == FEMU_RTDB_LEAF_NUMBER) return FEMU_RTDB_INDEX_NUMBER;
+  return FEMU_RTDB_INDEX_STRING;
+}
+
+static femu_rtdb_index_kind_t bound_index_kind(femu_rtdb_json_kind_t kind)
+  _ensures(return == (kind == FEMU_RTDB_JSON_BOOL ? FEMU_RTDB_INDEX_BOOL :
+                      (kind == FEMU_RTDB_JSON_NUMBER ? FEMU_RTDB_INDEX_NUMBER :
+                       (kind == FEMU_RTDB_JSON_STRING ? FEMU_RTDB_INDEX_STRING : FEMU_RTDB_INDEX_ABSENT))))
+{
+  if (kind == FEMU_RTDB_JSON_BOOL) return FEMU_RTDB_INDEX_BOOL;
+  if (kind == FEMU_RTDB_JSON_NUMBER) return FEMU_RTDB_INDEX_NUMBER;
+  if (kind == FEMU_RTDB_JSON_STRING) return FEMU_RTDB_INDEX_STRING;
+  return FEMU_RTDB_INDEX_ABSENT;
+}
+
+/* The greatest candidate is dropped first for limitToFirst and the least for limitToLast. */
+static bool drops_first(int drop_sign, int order)
+  _ensures(return == ((drop_sign > 0 && order > 0) || (drop_sign < 0 && order < 0)))
+{
+  return drop_sign > 0 ? order > 0 : (drop_sign < 0 && order < 0);
+}
+
+/* A binary heap is zero-based. The predecessor is strictly closer to the root. */
+static size_t heap_parent(size_t at)
+  _requires(at > 0)
+  _ensures(return < at && return == (at - 1) / 2)
+{
+  return (at - 1U) / 2U;
+}
+
+/* A missing child is represented by count. Computing either index only for internal nodes avoids overflow. */
+static size_t heap_children(size_t at, size_t count, _out size_t *right)
+  _ensures(return == (2 * (_specint)at + 1 < (_specint)count ? 2 * (_specint)at + 1 : (_specint)count))
+  _ensures(*right == (2 * (_specint)at + 2 < (_specint)count ? 2 * (_specint)at + 2 : (_specint)count))
+  _ensures(return <= *right && *right <= count && (return == count || return > at))
+{
+  if (at >= count / 2U) {
+    *right = count;
+    return count;
+  }
+  size_t left = at + at + 1U;
+  *right = left + 1U;
+  return left;
+}
+
+/* The direction of the eviction order, with zero reserved for an empty window. */
+static int query_window(bool children, femu_rtdb_order_t order, femu_rtdb_limit_kind_t kind, uint32_t limit,
+                        _out bool *bounded, _out bool *prefix)
+  _ensures(*bounded == (kind != FEMU_RTDB_LIMIT_NONE))
+  _ensures(*prefix == (order == FEMU_RTDB_ORDER_KEY && kind == FEMU_RTDB_LIMIT_FIRST))
+  _ensures(return == ((!children || (kind != FEMU_RTDB_LIMIT_NONE && limit == 0)) ? 0 :
+                      (kind == FEMU_RTDB_LIMIT_LAST ? -1 : 1)))
+{
+  *bounded = kind != FEMU_RTDB_LIMIT_NONE;
+  *prefix = order == FEMU_RTDB_ORDER_KEY && kind == FEMU_RTDB_LIMIT_FIRST;
+  if (!children || (*bounded && limit == 0U)) return 0;
+  return kind == FEMU_RTDB_LIMIT_LAST ? -1 : 1;
+}
+
 #ifndef C2PULSE
+
+#include "femu_rtbdata_lookup.h"
 
 /* --- Allocations (the test hook fails a chosen one) --- */
 
@@ -143,9 +222,8 @@ static void set_bound(femu_rtdb_bound_t *bound, const femu_rtdb_json_t *value, c
                       femu_rtdb_bound_key_t without_key, bool inclusive) {
   bound->present = true;
   bound->value = value;
-  bound->key_kind = key != NULL ? FEMU_RTDB_BOUND_KEY_NAME : without_key;
+  bound->key_kind = bound_key_parts(key != NULL, without_key, key_len, &bound->key_len);
   bound->key = key;
-  bound->key_len = key != NULL ? key_len : 0U;
   bound->inclusive = inclusive;
 }
 
@@ -201,19 +279,12 @@ static void index_absent(femu_rtdb_index_t *out) {
 /* `IndexValue::of_node`. */
 static void index_of_node(const femu_rtdb_node_info_t *info, femu_rtdb_index_t *out) {
   index_absent(out);
-  if (!info->exists) {
-    return;
-  }
-  if (info->has_children) {
-    out->kind = FEMU_RTDB_INDEX_CHILDREN;
-  } else if (info->leaf.kind == FEMU_RTDB_LEAF_BOOL) {
-    out->kind = FEMU_RTDB_INDEX_BOOL;
+  out->kind = node_index_kind(info->exists, info->has_children, info->leaf.kind);
+  if (out->kind == FEMU_RTDB_INDEX_BOOL) {
     out->boolean = info->leaf.boolean;
-  } else if (info->leaf.kind == FEMU_RTDB_LEAF_NUMBER) {
-    out->kind = FEMU_RTDB_INDEX_NUMBER;
+  } else if (out->kind == FEMU_RTDB_INDEX_NUMBER) {
     out->number = info->leaf.number;
-  } else {
-    out->kind = FEMU_RTDB_INDEX_STRING;
+  } else if (out->kind == FEMU_RTDB_INDEX_STRING) {
     out->text = info->leaf.text;
     out->text_len = info->leaf.text_len;
   }
@@ -222,11 +293,10 @@ static void index_of_node(const femu_rtdb_node_info_t *info, femu_rtdb_index_t *
 /* The priority of a node as an index value. */
 static void index_of_priority(const femu_rtdb_priority_t *priority, femu_rtdb_index_t *out) {
   index_absent(out);
-  if (priority->kind == FEMU_RTDB_PRIORITY_NUMBER) {
-    out->kind = FEMU_RTDB_INDEX_NUMBER;
+  out->kind = rtbdata_priority_tag(priority->kind);
+  if (out->kind == FEMU_RTDB_INDEX_NUMBER) {
     out->number = priority->number;
-  } else if (priority->kind == FEMU_RTDB_PRIORITY_STRING) {
-    out->kind = FEMU_RTDB_INDEX_STRING;
+  } else if (out->kind == FEMU_RTDB_INDEX_STRING) {
     out->text = priority->text;
     out->text_len = priority->text_len;
   }
@@ -235,17 +305,12 @@ static void index_of_priority(const femu_rtdb_priority_t *priority, femu_rtdb_in
 /* `IndexValue::of_bound`: `null` is the absent value, and so is what `validate` refuses. */
 static void index_of_bound(const femu_rtdb_json_t *value, femu_rtdb_index_t *out) {
   index_absent(out);
-  if (value == NULL) {
-    return;
-  }
-  if (value->kind == FEMU_RTDB_JSON_BOOL) {
-    out->kind = FEMU_RTDB_INDEX_BOOL;
+  out->kind = bound_index_kind(value == NULL ? FEMU_RTDB_JSON_NULL : value->kind);
+  if (out->kind == FEMU_RTDB_INDEX_BOOL) {
     out->boolean = value->boolean;
-  } else if (value->kind == FEMU_RTDB_JSON_NUMBER) {
-    out->kind = FEMU_RTDB_INDEX_NUMBER;
+  } else if (out->kind == FEMU_RTDB_INDEX_NUMBER) {
     out->number = value->number;
-  } else if (value->kind == FEMU_RTDB_JSON_STRING) {
-    out->kind = FEMU_RTDB_INDEX_STRING;
+  } else if (out->kind == FEMU_RTDB_INDEX_STRING) {
     out->text = value->text;
     out->text_len = value->text_len;
   }
@@ -271,14 +336,13 @@ static bool index_at(const femu_rtdb_query_t *query, const femu_rtdb_tree_t *tre
   femu_rtdb_node_info_t info;
   bool exists = femu_rtdb_tree_get(tree, child, &info);
   index_absent(out);
-  if (!exists) {
-    return false;
-  }
-  if (query->order == FEMU_RTDB_ORDER_PRIORITY) {
+  rtbdata_lookup_t source = rtbdata_lookup_source(exists, query->order);
+  if (source == RTB_LOOKUP_MISSING) return false;
+  if (source == RTB_LOOKUP_PRIORITY) {
     index_of_priority(&info.priority, out);
-  } else if (query->order == FEMU_RTDB_ORDER_VALUE) {
+  } else if (source == RTB_LOOKUP_VALUE) {
     index_of_node(&info, out);
-  } else if (query->order == FEMU_RTDB_ORDER_CHILD) {
+  } else if (source == RTB_LOOKUP_DESCENDANT) {
     femu_rtdb_path_t below;
     femu_rtdb_node_info_t found;
     /* A path past the capacity is past the path limit, where nothing is stored. */
@@ -367,15 +431,10 @@ typedef struct {
   int drop_sign; /* 1: the top is the greatest; -1: the smallest */
 } held_t;
 
-/* Whether `a` is dropped before `b`. */
-static bool drops_first(const held_t *held, const candidate_t *a, const candidate_t *b) {
-  return held->drop_sign * candidate_cmp(a, b) > 0;
-}
-
 static void heap_sift_up(held_t *held, size_t at) {
   while (at > 0U) {
-    size_t parent = (at - 1U) / 2U;
-    if (!drops_first(held, &held->items[at], &held->items[parent])) {
+    size_t parent = heap_parent(at);
+    if (!drops_first(held->drop_sign, candidate_cmp(&held->items[at], &held->items[parent]))) {
       break;
     }
     candidate_t swap = held->items[at];
@@ -388,12 +447,12 @@ static void heap_sift_up(held_t *held, size_t at) {
 static void heap_sift_down(held_t *held, size_t at) {
   for (;;) {
     size_t top = at;
-    size_t left = 2U * at + 1U;
-    size_t right = left + 1U;
-    if (left < held->count && drops_first(held, &held->items[left], &held->items[top])) {
+    size_t right;
+    size_t left = heap_children(at, held->count, &right);
+    if (left < held->count && drops_first(held->drop_sign, candidate_cmp(&held->items[left], &held->items[top]))) {
       top = left;
     }
-    if (right < held->count && drops_first(held, &held->items[right], &held->items[top])) {
+    if (right < held->count && drops_first(held->drop_sign, candidate_cmp(&held->items[right], &held->items[top]))) {
       top = right;
     }
     if (top == at) {
@@ -423,7 +482,7 @@ static bool held_offer(held_t *held, const uint8_t *key, size_t key_len, const f
   offered.key = (uint8_t *)key;
   offered.key_len = key_len;
   offered.index = *index;
-  if (full && !drops_first(held, &held->items[0], &offered)) {
+  if (full && !drops_first(held->drop_sign, candidate_cmp(&held->items[0], &offered))) {
     return true; /* the offered child would be the next to drop */
   }
   uint8_t *copy = step_ok() ? (uint8_t *)malloc(key_len > 0U ? key_len : 1U) : NULL;
@@ -439,9 +498,9 @@ static bool held_offer(held_t *held, const uint8_t *key, size_t key_len, const f
     return true;
   }
   if (held->count == held->cap) {
-    size_t cap = held->cap == 0U ? 8U : held->cap * 2U;
+    size_t cap = rtbdata_grow_array(held->cap, 8U, SIZE_MAX / sizeof(*held->items));
     candidate_t *grown = NULL;
-    if (cap <= SIZE_MAX / sizeof(*grown) && step_ok()) {
+    if (cap != 0U && step_ok()) {
       grown = (candidate_t *)realloc(held->items, cap * sizeof(*grown));
     }
     if (grown == NULL) {
@@ -473,7 +532,8 @@ static bool held_into_result(held_t *held, femu_rtdb_query_result_t *out) {
   if (held->count == 0U) {
     return true;
   }
-  femu_slice_t *keys = step_ok() ? (femu_slice_t *)malloc(held->count * sizeof(*keys)) : NULL;
+  size_t bytes = rtbdata_array_bytes(held->count, sizeof(*out->keys), SIZE_MAX);
+  femu_slice_t *keys = bytes != 0U && step_ok() ? (femu_slice_t *)malloc(bytes) : NULL;
   if (keys == NULL) {
     return false;
   }
@@ -497,15 +557,12 @@ femu_rtdb_err_t femu_rtdb_query_run(const femu_rtdb_query_t *query, const femu_r
   bool ok = true;
   out->keys = NULL;
   out->count = 0U;
-  if (!femu_rtdb_tree_get(tree, path, &info) || !info.has_children ||
-      (query->limit_kind != FEMU_RTDB_LIMIT_NONE && query->limit == 0U)) {
-    return FEMU_RTDB_OK;
-  }
+  bool first_by_key;
   memset(&held, 0, sizeof(held));
-  held.bounded = query->limit_kind != FEMU_RTDB_LIMIT_NONE;
+  bool children = femu_rtdb_tree_get(tree, path, &info) && info.has_children;
+  held.drop_sign = query_window(children, query->order, query->limit_kind, query->limit, &held.bounded, &first_by_key);
+  if (held.drop_sign == 0) return FEMU_RTDB_OK;
   held.limit = (size_t)query->limit;
-  held.drop_sign = query->limit_kind == FEMU_RTDB_LIMIT_LAST ? -1 : 1;
-  bool first_by_key = query->order == FEMU_RTDB_ORDER_KEY && query->limit_kind == FEMU_RTDB_LIMIT_FIRST;
   while (ok && femu_rtdb_tree_next_child(tree, path, first ? NULL : key, key_len, key, sizeof(key), &key_len)) {
     femu_rtdb_path_t child;
     femu_rtdb_index_t index;

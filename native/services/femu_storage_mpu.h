@@ -1,6 +1,7 @@
 /* Included after the XML authentication helpers. Each live XML slot owns one append-only spill file.
  * A part becomes visible by replacing its index entry only after the complete write succeeds. */
 #include "femu_storage_mpu_pal.h"
+#include "femu_storage_mpu_rules.h"
 #define MPU_NS " xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""
 
 typedef struct {
@@ -60,7 +61,8 @@ static bool mpu_reply(se_ctx_t *c, femu_sbuf_t *b, const char *end) {
 }
 
 static bool mpu_active(const femu_storage_upload_t *u, femu_slice_t bucket) {
-  return u->state == FEMU_ST_UPLOAD_ACTIVE && u->upload_id[0] == 'x' &&
+  bool active = u->state == FEMU_ST_UPLOAD_ACTIVE;
+  return mpu_active_slot(active, active ? (uint8_t)u->upload_id[0] : 0U) &&
          femu_slice_eq(femu_slice_from_bytes((const uint8_t *)u->bucket, u->bucket_len), bucket);
 }
 
@@ -69,8 +71,10 @@ static bool mpu_text(femu_slice_t v) { return femu_utf8_validate(v.ptr, v.len) &
 static const char *mpu_storage_class(se_ctx_t *c) {
   static const char *const classes[] = {"STANDARD", "NEARLINE", "COLDLINE", "ARCHIVE", "MULTI_REGIONAL", "REGIONAL"};
   femu_slice_t value;
-  if (!se_hdr(c, "x-goog-storage-class", &value)) return "STANDARD";
-  if (!se_fwd(c, "x-goog-storage-class", &value)) return NULL;
+  bool present = se_hdr(c, "x-goog-storage-class", &value);
+  int mode = mpu_class_mode(present, present && se_fwd(c, "x-goog-storage-class", &value));
+  if (mode == MPU_CLASS_DEFAULT) return "STANDARD";
+  if (mode == MPU_CLASS_REJECT) return NULL;
   for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
     if (se_is(value, classes[i])) return classes[i];
   return NULL;
@@ -88,7 +92,7 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     if (key.len < 12 || !ascii_ieq_cstr(femu_slice_from_bytes(key.ptr, 12), "x-goog-meta-"))
       continue;
     key = femu_slice_from_bytes(key.ptr + 12, key.len - 12);
-    if (!key.len || !mpu_text(key) || !mpu_text(value) || ascii_ieq_cstr(key, SE_TOKENS_KEY)) {
+    if (!mpu_metadata_ok(key.len, mpu_text(key), mpu_text(value), ascii_ieq_cstr(key, SE_TOKENS_KEY))) {
       femu_sbuf_free(&b); /* the metadata buffer is heap-backed until finished into the arena */
       return mpu_bad(c, "InvalidArgument");
     }
@@ -116,9 +120,11 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   femu_slice_t meta, ct = femu_slice_from_cstr("application/octet-stream");
   if (!femu_sbuf_finish_arena(&b, &meta))
     return se_oom(c);
-  if (se_hdr(c, "content-type", &ct) && (!mpu_text(ct) || ct.len >= 256))
+  bool supplied = se_hdr(c, "content-type", &ct);
+  int result = mpu_header_result(supplied, supplied && mpu_text(ct), ct.len, meta.len, FEMU_MAX_STORAGE_META_JSON_BYTES);
+  if (result == MPU_TYPE_ERROR)
     return mpu_bad(c, "InvalidArgument");
-  if (meta.len > FEMU_MAX_STORAGE_META_JSON_BYTES)
+  if (result == MPU_METADATA_LIMIT)
     return mpu_bad(c, "MetadataTooLarge");
   se_obj_meta_t check;
   se_new_meta(&check, bucket, name);
@@ -128,7 +134,7 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (se_apply_patch(c, &check, doc, SE_PATCH_UPLOAD))
     return mpu_bad(c, se_metadata_budget_size(&check) > SE_MAX_CUSTOM_METADATA_BYTES ? "MetadataTooLarge" : "InvalidArgument");
   femu_storage_upload_t *u = se_open_session(c, true, bucket, name, ct, meta);
-  if (!u || sizeof(se_mpu_t) > FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES - c->svc->retained_upload_bytes ||
+  if (!u || !mpu_has_room(c->svc->retained_upload_bytes, sizeof(se_mpu_t), FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES) ||
       !(u->buf = calloc(1, sizeof(se_mpu_t)))) {
     if (u)
       storage_free_upload_slot(c->svc, u);
@@ -166,7 +172,7 @@ static bool mpu_put(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t raw) {
   if (!femu_svc_parse_u64_strict(raw, &n) || !femu_mpu_number(n))
     return mpu_bad(c, "InvalidArgument");
   femu_slice_t bytes = c->req->body, sha;
-  if (bytes.len > 5368709120ULL || bytes.len > femu_storage_object_limit(&c->svc->profile))
+  if (!mpu_part_size_ok(bytes.len, femu_storage_object_limit(&c->svc->profile)))
     return mpu_bad(c, "EntityTooLarge");
   if (se_hdr(c, "x-goog-content-sha256", &sha) &&
       (!se_fwd(c, "x-goog-content-sha256", &sha) || sha.len > 64 || !femu_storage_header_safe(sha.ptr, sha.len) ||
@@ -178,7 +184,7 @@ static bool mpu_put(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t raw) {
     return mpu_bad(c, "InvalidDigest");
   uint8_t digest[16], sum[4];
   se_digests(bytes, digest, sum);
-  if ((h.has_md5 && memcmp(h.md5, digest, 16)) || (h.has_crc && memcmp(h.crc, sum, 4)))
+  if (femu_storage_checksum_fault(h.has_md5, h.md5, digest, h.has_crc, h.crc, sum) != 0U)
     return mpu_bad(c, "BadDigest");
   if (femu_base64_std_encode(femu_slice_from_bytes(digest, 16), c->arena, &md5) != FEMU_CRYPTO_OK ||
       femu_base64_std_encode(femu_slice_from_bytes(sum, 4), c->arena, &crc) != FEMU_CRYPTO_OK)
@@ -188,9 +194,9 @@ static bool mpu_put(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t raw) {
   if (!se_slot_set_text(part.modified, sizeof(part.modified), &len, se_now_rfc3339(c)))
     return se_oom(c);
   part.tag[0] = '"';
-  for (size_t i = 0; i < 16; i++)
-    snprintf(part.tag + 1 + 2 * i, 3, "%02x", digest[i]);
+  femu_svc_hex(digest, 16U, (uint8_t *)part.tag + 1U);
   part.tag[33] = '"';
+  part.tag[34] = '\0';
   if (!femu_storage_spill_budget_admits(c->svc->retained_upload_spill_bytes, bytes.len) ||
       (!u->spill && !(u->spill = se_blob_open())))
     return mpu_spill_refusal(c);
@@ -233,22 +239,20 @@ static femu_slice_t mpu_value(femu_slice_t *s) {
 static bool mpu_match(femu_slice_t tag, const char *expected) {
   if (se_is(tag, expected))
     return true;
-  if (tag.len != 44 || memcmp(tag.ptr, "&quot;", 6) || memcmp(tag.ptr + 38, "&quot;", 6))
-    return false;
-  return !memcmp(tag.ptr + 6, expected + 1, 32);
+  return mpu_escaped_tag(tag.ptr, tag.len, (const uint8_t *)expected, strlen(expected));
 }
 
 static bool mpu_copy_part(se_ctx_t *c, se_blob_t *src, const se_mpu_part_t *part, femu_storage_upload_t *dst,
                           uint8_t *scratch) {
   for (size_t pos = 0; pos < part->length;) {
-    size_t len = part->length - pos;
-    if (len > 65536)
-      len = 65536;
+    size_t len = mpu_copy_chunk(part->length, pos, 65536U);
+    if (pos > SIZE_MAX - part->offset) return false;
     ssize_t got = pread(src->fd, scratch, len, (off_t)(part->offset + pos));
-    if (got < 0 && errno == EINTR)
+    int action = mpu_read_action(got, got < 0 && errno == EINTR, len);
+    if (action == MPU_RETRY)
       continue;
     se_session_mark_t mark = {0};
-    if (got <= 0 || se_session_append(c, dst, femu_slice_from_bytes(scratch, (size_t)got), &mark) != UPLOAD_APPENDED)
+    if (action == MPU_STOP || se_session_append(c, dst, femu_slice_from_bytes(scratch, (size_t)got), &mark) != UPLOAD_APPENDED)
       return false;
     pos += (size_t)got;
   }
@@ -283,7 +287,7 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
     se_mpu_part_t *part = &store->parts[n];
     if (!part->tag[0] || !mpu_match(tag, part->tag))
       return mpu_bad(c, "InvalidPart");
-    if (part->length > femu_storage_object_limit(&c->svc->profile) - total || part->length > SIZE_MAX - total)
+    if (!mpu_total_fits(total, part->length, femu_storage_object_limit(&c->svc->profile), SIZE_MAX))
       return mpu_bad(c, "EntityTooLarge");
     total += part->length;
     order[count++] = (uint16_t)n;
@@ -317,8 +321,8 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   uint8_t hash[32];
   femu_sha256(femu_slice_from_cstr(u->upload_id), hash);
   char hex[33];
-  for (size_t i = 0; i < 16; i++)
-    snprintf(hex + 2 * i, 3, "%02x", hash[i]);
+  femu_svc_hex(hash, 16U, (uint8_t *)hex);
+  hex[32] = '\0';
   if (!se_finish_session(c, &m, &assembled)) {
     se_session_release_spill(c->svc, &assembled);
     if (*c->status == 503)
@@ -337,17 +341,18 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   mpu_element(c, &b, "Key", m.name);
   mpu_element(c, &b, "ETag", m.mpu_tag);
   femu_sbuf_puts(&b, "</CompleteMultipartUploadResult>");
-  if (!femu_sbuf_finish_arena(&b, &response) || !m.mpu_tag.len || !checksum.len || !generation.len) {
+  if (!mpu_response_ready(femu_sbuf_finish_arena(&b, &response), m.mpu_tag.len, checksum.len, generation.len)) {
     se_session_release_spill(c->svc, &assembled);
     return se_oom(c);
   }
   bool published = se_put(c, &m, SE_EV_FINALIZE, NULL);
   se_session_release_spill(c->svc, &assembled);
-  if (!published && *c->status == 503)
+  uint16_t status = mpu_publish_result(published, published ? 200U : *c->status);
+  if (status == 503U)
     return se_xml_error_text(c, 503, "SlowDown", "Spill storage unavailable.", NULL);
-  if (!published && *c->status == 402)
+  if (status == 402U)
     return se_xml_error_text(c, 402, FEMU_STORAGE_QUOTA_REASON, FEMU_STORAGE_QUOTA_MESSAGE, NULL);
-  if (!published)
+  if (status != 200U)
     return se_xml_error_text(c, 500, "InternalError", "Could not publish the object.", NULL);
   storage_free_upload_slot(c->svc, u);
   se_hdr_out(c, "x-goog-hash", checksum);
@@ -363,20 +368,20 @@ static bool mpu_list_parts(se_ctx_t *c, femu_storage_upload_t *u, const se_list_
   if ((se_list_param(q, "part-number-marker", &value) && (!femu_svc_parse_u64_strict(value, &marker) || marker > 10000)) ||
       (se_list_param(q, "max-parts", &value) && (!femu_svc_parse_u64_strict(value, &max) || !max)))
     return mpu_bad(c, "InvalidArgument");
-  if (max > 1000)
-    max = 1000;
+  max = mpu_page_limit(max);
   se_mpu_part_t *parts = ((se_mpu_t *)u->buf)->parts;
   size_t end = marker, count = 0;
   bool more = false;
-  for (size_t n = marker + 1; n <= 10000; n++)
-    if (parts[n].tag[0]) {
-      if (count == max) {
-        more = true;
-        break;
-      }
-      end = n;
-      count++;
+  for (size_t n = marker + 1; n <= 10000; n++) {
+    int step = mpu_page_step(parts[n].tag[0] != 0, count, max);
+    if (step == MPU_SKIP_PART) continue;
+    if (step == MPU_MORE_PARTS) {
+      more = true;
+      break;
     }
+    end = n;
+    count++;
+  }
   femu_sbuf_t b;
   mpu_begin(c, &b, "ListPartsResult");
   mpu_element(c, &b, "Bucket", femu_slice_from_cstr(u->bucket));
@@ -420,8 +425,7 @@ static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket, const se_list_que
   if (!mpu_text(key) || !mpu_text(id) || !mpu_text(prefix) || !mpu_text(delimiter) ||
       (se_list_param(q, "max-uploads", &raw) && (!femu_svc_parse_u64_strict(raw, &max) || !max)))
     return mpu_bad(c, "InvalidArgument");
-  if (max > 1000)
-    max = 1000;
+  max = mpu_page_limit(max);
   typedef struct {
     femu_slice_t name, id;
     se_mpu_t *upload;
@@ -433,18 +437,21 @@ static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket, const se_list_que
     if (!mpu_active(u, bucket) || !femu_appcheck_storage_may_continue(&c->ac, u->ac_bound, u->ac_app_id, u->ac_epoch))
       continue;
     femu_slice_t name = femu_slice_from_cstr(u->obj_name);
-    if (name.len < prefix.len || (prefix.len && memcmp(name.ptr, prefix.ptr, prefix.len)))
+    if (!femu_svc_prefix(name.ptr, name.len, prefix.ptr, prefix.len))
       continue;
     femu_slice_t folded = se_fold(name, prefix, delimiter);
     item_t item = folded.len ? (item_t){folded, {0}, NULL}
                              : (item_t){name, femu_slice_from_cstr(u->upload_id), (se_mpu_t *)u->buf};
     int cmp = femu_slice_cmp(item.name, key);
-    if (cmp < 0 || (cmp == 0 && (!id.len || femu_slice_cmp(item.id, id) <= 0)))
+    int id_order = cmp == 0 && id.len ? femu_slice_cmp(item.id, id) : 0;
+    if (!mpu_after_marker(cmp, id.len != 0, id_order))
       continue;
     size_t j = 0;
-    while (j < count && (femu_slice_cmp(items[j].name, item.name) < 0 ||
-                         (femu_slice_eq(items[j].name, item.name) && femu_slice_cmp(items[j].id, item.id) < 0)))
+    while (j < count) {
+      int key_order = femu_slice_cmp(items[j].name, item.name);
+      if (!mpu_item_before(key_order, key_order == 0 ? femu_slice_cmp(items[j].id, item.id) : 0)) break;
       j++;
+    }
     if (!item.upload && j < count && femu_slice_eq(items[j].name, item.name))
       continue;
     if (j < count)
@@ -490,17 +497,15 @@ static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se
   bool uploads = se_list_param(q, "uploads", &ignored);
   bool has_id = se_list_param(q, "uploadId", &id);
   bool part = se_list_param(q, "partNumber", &number);
+  uint32_t verb = femu_storage_method_code(method.ptr, method.len);
+  int route = mpu_route(name.len != 0, uploads, has_id, part, verb);
   if (femu_storage_bucket_violation(bucket) || !mpu_text(name) || (name.len && se_object_name_violation(name)) ||
-      (uploads && (has_id || part)) || (part && !se_is(method, "PUT")))
+      route == MPU_INVALID)
     return mpu_bad(c, "InvalidArgument");
-  if (uploads && se_is(method, "GET") && !name.len)
+  if (route == MPU_LIST)
     return mpu_list_uploads(c, bucket, q);
-  if (!name.len)
-    return mpu_bad(c, "InvalidArgument");
-  if (uploads && se_is(method, "POST"))
+  if (route == MPU_START)
     return mpu_start(c, bucket, name);
-  if (!has_id)
-    return mpu_bad(c, "InvalidArgument");
   for (size_t i = 0; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
     femu_storage_upload_t *u = &c->svc->uploads[i];
     if (!mpu_active(u, bucket) || !femu_ct_slice_eq(id, femu_slice_from_cstr(u->upload_id)) ||
@@ -508,13 +513,13 @@ static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se
       continue;
     if (!femu_appcheck_storage_may_continue(&c->ac, u->ac_bound, u->ac_app_id, u->ac_epoch))
       return se_xml_error_text(c, 403, "AccessDenied", "Access denied.", NULL);
-    if (se_is(method, "PUT"))
+    if (verb == 5U)
       return mpu_put(c, u, number);
-    if (se_is(method, "POST"))
+    if (verb == 4U)
       return mpu_complete(c, u);
-    if (se_is(method, "GET"))
+    if (verb == 1U)
       return mpu_list_parts(c, u, q);
-    if (se_is(method, "DELETE")) {
+    if (verb == 3U) {
       storage_free_upload_slot(c->svc, u);
       return se_reply(c, 204, "application/xml", (femu_slice_t){0});
     }

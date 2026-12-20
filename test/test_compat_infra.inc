@@ -1293,6 +1293,48 @@ static FEMU_TEST_NOINLINE void test_compat_infra_vector_distance(void) {
   CHECK(!femu_vector_dot(inf, zero, 2U, &got) && !femu_vector_pipeline_cosine(inf, far, 2U, &got));
   CHECK(!femu_vector_euclidean(all, zero, 2U, &got)); /* Every component fits, and the distance does not. */
   CHECK(femu_vector_euclidean(zero, zero, 0U, &got) && got == 0.0 && !femu_vector_cosine(zero, zero, 0U, &got));
+
+  FILE *cases = fopen("verification/pict/vector-pipeline-input.tsv", "r");
+  char line[100];
+  CHECK(cases != NULL && fgets(line, sizeof(line), cases));
+  size_t seen = 0U;
+  while (fgets(line, sizeof(line), cases)) {
+    static const char *const names[] = {"Positive", "Negative", "Zero", "NaN", "Infinity"};
+    static const double values[] = {1.0, -1.0, 0.0, NAN, INFINITY};
+    char *fields[4];
+    CHECK(split_tsv_cols(line, fields, 4U) == 3U);
+    size_t pos[2] = {0U, 0U};
+    for (size_t k = 0U; k < 2U; ++k) {
+      while (pos[k] < 5U && strcmp(fields[k], names[pos[k]])) ++pos[k];
+      CHECK(pos[k] < 5U);
+    }
+    CHECK(!strcmp(fields[2], "One") || !strcmp(fields[2], "Empty"));
+    size_t n = !strcmp(fields[2], "One") ? 1U : 0U;
+    bool ok = femu_vector_pipeline_cosine(&values[pos[0]], &values[pos[1]], n, &got);
+    CHECK(ok == (n && pos[0] < 2U && pos[1] < 2U));
+    if (ok) CHECK(got == (pos[0] == pos[1] ? 0.0 : 2.0));
+    ++seen;
+  }
+  CHECK(!ferror(cases) && fclose(cases) == 0 && seen >= 25U);
+
+  /* Cross-check the native math library on boundary encodings used by the symbolic classifier. */
+  cases = fopen("verification/pict/cbmc-finite.tsv", "r");
+  CHECK(cases != NULL && fgets(line, sizeof(line), cases));
+  seen = 0U;
+  while (fgets(line, sizeof(line), cases)) {
+    char *fields[4];
+    CHECK(split_tsv_cols(line, fields, 4U) == 3U);
+    uint64_t sign = strtoull(fields[0], NULL, 10);
+    uint64_t exponent = strtoull(fields[1], NULL, 10);
+    uint64_t fraction = strtoull(fields[2], NULL, 10);
+    CHECK(sign <= 1U && exponent <= 2047U && fraction < (UINT64_C(1) << 52U));
+    uint64_t bits = (sign << 63U) | (exponent << 52U) | fraction;
+    double d;
+    memcpy(&d, &bits, sizeof(d));
+    CHECK((isfinite(d) != 0) == (exponent != 2047U));
+    ++seen;
+  }
+  CHECK(!ferror(cases) && fclose(cases) == 0 && seen >= 20U);
 }
 
 /* Ends a forked child without _exit: `leaks --atExit` stops a process there until someone continues it. */

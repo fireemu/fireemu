@@ -1,0 +1,3 @@
+IdLength: Empty, One, Two, JustBelow128, Exactly128, Maximum
+Capacity: Zero, Short, Exact, Extra
+Token: Valid, Padded, InvalidAlphabet, BadChecksum

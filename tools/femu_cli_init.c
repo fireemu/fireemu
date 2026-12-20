@@ -1,7 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_cli_init.h"
+#include "femu_cli_init_rules.h"
+#include "femu_cli_ops_rules.h"
+#include "femu_cli_boundary_rules.h"
+#include "femu_gson_scan.h"
 #include "femu_json.h"
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -1843,13 +1846,11 @@ static int argument_error(const char *arg, bool profile) {
   fputs(profile ? "error: --profile \"" : "error: unknown init argument ", stderr);
   for (; *arg; arg++) {
     unsigned char c = *arg;
-    if (c == '\n') fputs("\\n", stderr);
-    else if (c == '\r') fputs("\\r", stderr);
-    else if (c == '\t') fputs("\\t", stderr);
-    else if (c < 32 || c == 127) fprintf(stderr, "\\u{%x}", c);
+    uint32_t escape = femu_init_escape(c, profile);
+    if (escape == 256U) fprintf(stderr, "\\u{%x}", c);
     else {
-      if (profile && (c == '"' || c == '\\')) fputc('\\', stderr);
-      fputc(c, stderr);
+      if (escape) fputc('\\', stderr);
+      fputc(escape ? (int)escape : c, stderr);
     }
   }
   fputs(profile ? "\" is not one of strict, emulator\n" : " (run `fireemu init --help` for the options)\n", stderr);
@@ -1861,14 +1862,15 @@ static int parse(init_options *o, int argc, char **argv) {
     const char *arg = argv[i];
     if (!strcmp(arg, "--profile") || !strcmp(arg, "--firebase-json")) {
       const char **field = !strcmp(arg, "--profile") ? &o->profile : &o->firebase;
-      if (*field) return error(2, "%s may be supplied only once", arg);
-      if (++i == argc) return error(2, "%s needs a value", arg);
-      *field = argv[i];
-      if (field == &o->profile && strcmp(*field, "strict") && strcmp(*field, "emulator"))
+      uint32_t action = femu_init_assignment(*field != NULL, true, i + 1 < argc);
+      if (action == FEMU_INIT_DUPLICATE) return error(2, "%s may be supplied only once", arg);
+      if (action == FEMU_INIT_MISSING) return error(2, "%s needs a value", arg);
+      *field = argv[++i];
+      if (field == &o->profile && !femu_init_profile(false, !**field, !strcmp(*field, "strict"), !strcmp(*field, "emulator")))
         return argument_error(*field, true);
     } else if (!strcmp(arg, "--force") || !strcmp(arg, "--reference")) {
       bool *flag = !strcmp(arg, "--force") ? &o->force : &o->reference;
-      if (*flag) return error(2, "%s may be supplied only once", arg);
+      if (femu_init_assignment(*flag, false, false) == FEMU_INIT_DUPLICATE) return error(2, "%s may be supplied only once", arg);
       *flag = true;
     } else if (!strcmp(arg, "--interactive") || !strcmp(arg, "--yes") || !strcmp(arg, "--no-interactive")) {
       if (o->interaction) return error(2, "use only one of --interactive, --yes, --no-interactive");
@@ -1896,15 +1898,13 @@ static char *prompt(const char *label, char **line, size_t *cap) {
     return NULL;
   }
   char *s = *line;
-  while (isspace((unsigned char)*s)) s++;
-  size_t n = strlen(s);
-  while (n && isspace((unsigned char)s[n - 1])) s[--n] = 0;
-  return s;
+  return s + femu_cli_trim_in_place((uint8_t *)s, strlen(s));
 }
 
 static int wizard(init_options *o, char **line, char **path) {
   const char *detected = regular("firebase.json") ? "firebase.json" : NULL;
-  if (o->interaction < 0 || (!o->interaction && !(isatty(0) && isatty(1)))) {
+  bool terminals = !o->interaction && isatty(0) && isatty(1);
+  if (!femu_init_interactive(o->interaction, terminals)) {
     if (!o->firebase) o->firebase = detected;
     return 0;
   }
@@ -1914,8 +1914,9 @@ static int wizard(init_options *o, char **line, char **path) {
     while (!o->profile) {
       char *s = prompt("Profile [strict]: ", line, &cap);
       if (!s) return 1;
-      if (!*s || !strcmp(s, "strict")) o->profile = "strict";
-      else if (!strcmp(s, "emulator")) o->profile = "emulator";
+      uint32_t choice = femu_init_profile(true, !*s, !strcmp(s, "strict"), !strcmp(s, "emulator"));
+      if (choice == FEMU_INIT_STRICT) o->profile = "strict";
+      else if (choice == FEMU_INIT_EMULATOR) o->profile = "emulator";
       else puts("Enter strict or emulator.");
     }
   }
@@ -1932,8 +1933,10 @@ static int wizard(init_options *o, char **line, char **path) {
   }
   char *s = prompt("Create fireemu.toml? [Y/n] ", line, &cap);
   if (!s) return 1;
-  if (!strcasecmp(s, "n") || !strcasecmp(s, "no")) return error(1, "initialization cancelled");
-  if (*s && strcasecmp(s, "yes") && strcasecmp(s, "y")) return error(1, "confirmation must be yes or no");
+  uint32_t answer = femu_init_confirmation(!strcasecmp(s, "n") || !strcasecmp(s, "no"), *s != 0,
+                                           !strcasecmp(s, "yes") || !strcasecmp(s, "y"));
+  if (answer == FEMU_INIT_CANCEL) return error(1, "initialization cancelled");
+  if (answer == FEMU_INIT_BAD_ANSWER) return error(1, "confirmation must be yes or no");
   return 0;
 }
 
@@ -1947,28 +1950,25 @@ static int validate_document(const char *path, const char *buf, size_t size, fem
   if (err == FEMU_JSON_ERR_OOM) return error(1, "out of memory");
   if (err != FEMU_JSON_OK) {
     if (pos > size) pos = size;
-    size_t prev = pos;
-    while (prev && isspace((unsigned char)buf[prev - 1])) prev--;
-    char before = prev ? buf[prev - 1] : 0;
-    char at = pos < size ? buf[pos] : 0;
-    const char *reason = pos == size ? "EOF while parsing a value" : "expected value";
-    if (err == FEMU_JSON_ERR_TRAILING_BYTES) reason = "trailing characters";
-    else if (err == FEMU_JSON_ERR_BAD_ESCAPE) reason = "invalid escape";
-    else if (err == FEMU_JSON_ERR_MAX_DEPTH) reason = "recursion limit exceeded";
-    else if (err == FEMU_JSON_ERR_NUMBER_RANGE) reason = "number out of range";
-    else if (before == '{') reason = pos == size ? "EOF while parsing an object" : "key must be a string";
-    else if (before == ',' && (at == '}' || at == ']')) reason = "trailing comma";
-    else if (at == 'n' || at == 'f' || at == 't') {
+    _Static_assert(FEMU_JSON_ERR_TRAILING_BYTES == 5 && FEMU_JSON_ERR_BAD_ESCAPE == 7 &&
+                   FEMU_JSON_ERR_MAX_DEPTH == 12 && FEMU_JSON_ERR_NUMBER_RANGE == 11, "CLI parse error mapping");
+    const uint8_t *bytes = (const uint8_t *)buf;
+    size_t prev = femu_fs_trim_end(bytes, 0, pos);
+    uint8_t before = prev ? bytes[prev - 1] : 0;
+    uint8_t at = pos < size ? bytes[pos] : 0;
+    uint32_t which = femu_init_parse_reason(err, before, at, pos == size);
+    static const char *const reasons[] = {
+      "expected value", "EOF while parsing a value", "trailing characters", "invalid escape", "recursion limit exceeded",
+      "number out of range", "key must be a string", "EOF while parsing an object", "trailing comma", "expected ident"
+    };
+    if (which == FEMU_INIT_IDENTIFIER) {
       const char *word = at == 'n' ? "null" : at == 'f' ? "false" : "true";
-      while (pos < size && *word && buf[pos] == *word) { pos++; word++; }
-      reason = pos == size ? "EOF while parsing a value" : "expected ident";
+      pos = femu_init_ident_end(bytes, size, pos, (const uint8_t *)word, strlen(word));
+      if (pos == size) which = FEMU_INIT_EOF_VALUE;
     }
-    size_t line = 1, column = 0;
-    for (size_t i = 0; i < pos && i < size; i++) {
-      if (buf[i] == '\n') { line++; column = 0; }
-      else column++;
-    }
-    return error(1, "%s does not parse: %s at line %zu column %zu", path, reason, line, column + (pos < size));
+    size_t line = 1U + femu_gson_newlines(bytes, 0, pos);
+    size_t column = pos - femu_gson_line_start(bytes, 0, pos);
+    return error(1, "%s does not parse: %s at line %zu column %zu", path, reasons[which], line, column + (pos < size));
   }
   if (root.kind != FEMU_JSON_OBJECT) return error(1, "%s: firebase.json must be an object", path);
   if (femu_json_object_get(&root, femu_slice_from_cstr("schemaVersion")))
@@ -1992,8 +1992,8 @@ static int validate(const char *path) {
   int rc;
   for (;;) {
     if (size == cap) {
-      size_t next = cap ? cap * 2 : 8192;
-      char *grown = next > cap ? realloc(buf, next) : NULL;
+      size_t next = femu_init_grow(cap, SIZE_MAX);
+      char *grown = next ? realloc(buf, next) : NULL;
       if (!grown) { rc = error(1, "out of memory"); break; }
       buf = grown;
       cap = next;
@@ -2014,28 +2014,24 @@ static int validate(const char *path) {
 
 static char *quoted_path(const char *s) {
   size_t n = strlen(s);
-  if (n > (SIZE_MAX - 3) / 6) return NULL;
-  char *out = malloc(n * 6 + 3);
+  size_t cap = (size_t)femu_init_quote_capacity(n, SIZE_MAX);
+  if (!cap) return NULL;
+  char *out = malloc(cap);
   if (!out) return NULL;
-  bool literal = strpbrk(s, "\"\\") != NULL && !strchr(s, '\'');
-  for (size_t i = 0; literal && i < n; i++) {
-    unsigned char c = s[i];
-    if ((c < 0x20 && c != '\t') || c == 0x7f) literal = false;
-  }
-  if (literal) {
-    snprintf(out, n * 6 + 3, "'%s'", s);
+  if (strpbrk(s, "\"\\") && femu_init_literal_allowed((const uint8_t *)s, n)) {
+    snprintf(out, cap, "'%s'", s);
     return out;
   }
   char *p = out;
   *p++ = '"';
   for (; *s; s++) {
     unsigned char c = *s;
-    if (c == '"' || c == '\\') *p++ = '\\';
-    if (c == '\n' || c == '\t' || c == '\r') {
+    uint32_t escape = femu_init_escape(c, true);
+    if (escape == 256U) p += sprintf(p, "\\u%04X", c);
+    else if (escape) {
       *p++ = '\\';
-      *p++ = c == '\n' ? 'n' : c == '\t' ? 't' : 'r';
-    } else if (c < 32 || c == 127) p += sprintf(p, "\\u%04X", c);
-    else *p++ = c;
+      *p++ = (char)escape;
+    } else *p++ = c;
   }
   *p++ = '"';
   *p = 0;
@@ -2050,9 +2046,10 @@ static int exists_error(const char *path, const char *quoted) {
 static int check(const char *path, bool force, const char *quoted, mode_t *mode) {
   struct stat st;
   if (lstat(path, &st)) return errno == ENOENT ? 0 : io_error("inspect", path);
-  if (!force) return exists_error(path, quoted);
-  if (S_ISLNK(st.st_mode)) return error(1, "%s is a symbolic link and will not be replaced", path);
-  if (!S_ISREG(st.st_mode)) return error(1, "%s is not a regular file", path);
+  uint32_t target = femu_init_target(force, S_ISLNK(st.st_mode), S_ISREG(st.st_mode));
+  if (target == FEMU_INIT_EXISTS) return exists_error(path, quoted);
+  if (target == FEMU_INIT_LINK) return error(1, "%s is a symbolic link and will not be replaced", path);
+  if (target == FEMU_INIT_NOT_FILE) return error(1, "%s is not a regular file", path);
   if (mode) *mode = st.st_mode & 07777;
   return 0;
 }
@@ -2071,24 +2068,27 @@ static int publish(const char *path, const char *data, bool force, const char *q
   size_t left = strlen(data);
   while (left) {
     ssize_t n = write(fd, data, left);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) { rc = io_error("write", tmp); break; }
+    uint32_t action = femu_cli_write_action(n, n < 0 && errno == EINTR);
+    if (action == FEMU_CLI_RETRY) continue;
+    if (action == FEMU_CLI_WRITE_ERROR) { rc = io_error("write", tmp); break; }
     left -= (size_t)n;
     data += n;
   }
   if (!rc && mode != (mode_t)-1 && fchmod(fd, mode)) rc = io_error("preserve permissions on", tmp);
   if (!rc && fsync(fd)) rc = io_error("sync", tmp);
   if (close(fd) && !rc) rc = io_error("write", tmp);
-  if (!rc && force && rename(tmp, path)) rc = io_error("replace", path);
-  if (!rc && !force && link(tmp, path))
+  uint32_t operation = femu_init_publication(rc != 0, force);
+  if (operation == FEMU_INIT_RENAME && rename(tmp, path)) rc = io_error("replace", path);
+  if (operation == FEMU_INIT_EXCLUSIVE && link(tmp, path))
     rc = errno == EEXIST ? exists_error(path, quoted) : io_error("create", path);
-  if ((rc || !force) && unlink(tmp)) return io_error("remove", tmp);
+  if ((rc || operation == FEMU_INIT_EXCLUSIVE) && unlink(tmp)) return io_error("remove", tmp);
   return rc;
 }
 
 static char *join(const char *cwd, const char *name) {
   if (*name == '/') return strdup(name);
-  size_t size = strlen(cwd) + strlen(name) + 2;
+  size_t size = femu_cli_join_capacity(strlen(cwd), strlen(name), SIZE_MAX);
+  if (!size) return NULL;
   char *path = malloc(size);
   if (path) snprintf(path, size, "%s%s%s", cwd, strcmp(cwd, "/") ? "/" : "", name);
   return path;
@@ -2123,7 +2123,8 @@ int femu_cli_init(int argc, char **argv) {
       if (!quoted) goto oom;
     }
     if (check(dest, o.force, quoted, NULL) || (o.reference && check(ref, o.force, NULL, NULL))) goto done;
-    size_t size = 512 + (quoted ? strlen(quoted) : 0);
+    size_t size = femu_cli_reserve_size(quoted ? strlen(quoted) : 0U, 512U, SIZE_MAX);
+    if (!size) goto oom;
     document = malloc(size);
     if (!document) goto oom;
     snprintf(document, size, "#:schema https://raw.githubusercontent.com/fireemu/fireemu/main/spec/config/fireemu.schema.json\nschemaVersion = 1\nprofile = \"%s\"\n%s%s%sfirestore.apiMode = \"native\"\nfirestore.edition = \"standard\"\n",

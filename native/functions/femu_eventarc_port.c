@@ -10,6 +10,7 @@
 #include "femu_clock.h"
 #include "femu_eventarc.h"
 #include "femu_eventarc_channels.h"
+#include "femu_eventarc_rules.h"
 #include "femu_eventarc_strict.h"
 #include "femu_functions_runtime.h"
 #include "femu_product_registry.h"
@@ -22,6 +23,10 @@ typedef struct {
   size_t oauth_count;
   bool oauth_configured;
 } femu_ea_port_ctx_t;
+
+_Static_assert(FEMU_EA_ROUTE_GET_TRIGGERS == 1 && FEMU_EA_ROUTE_PUBLISH == 2 && FEMU_EA_ROUTE_REGISTER == 3 &&
+                   FEMU_EA_ROUTE_REMOVE == 4,
+               "femu_ea_emulator_action reads and returns these routes");
 
 static _Atomic uint64_t g_ea_req_counter = 0ULL;
 
@@ -36,19 +41,7 @@ static void make_request_id(char out[17]) {
 static bool req_header(const femu_http1_req_t *req, const char *name, femu_slice_t *out) {
   size_t nlen = strlen(name);
   for (size_t i = 0U; i < req->header_count; i++) {
-    if (req->headers[i].name.len != nlen) continue;
-    bool eq = true;
-    for (size_t j = 0U; j < nlen; j++) {
-      char a = (char)req->headers[i].name.ptr[j];
-      char b = name[j];
-      if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
-      if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
-      if (a != b) {
-        eq = false;
-        break;
-      }
-    }
-    if (eq) {
+    if (req->headers[i].name.len == nlen && femu_ea_ascii_ieq(req->headers[i].name.ptr, (const uint8_t *)name, nlen)) {
       *out = req->headers[i].value;
       return true;
     }
@@ -56,45 +49,16 @@ static bool req_header(const femu_http1_req_t *req, const char *name, femu_slice
   return false;
 }
 
-static const char *http_reason(uint16_t status) {
-  switch (status) {
-    case 200U: return "OK";
-    case 400U: return "Bad Request";
-    case 401U: return "Unauthorized";
-    case 403U: return "Forbidden";
-    case 404U: return "Not Found";
-    case 409U: return "Conflict";
-    case 413U: return "Payload Too Large";
-    case 429U: return "Too Many Requests";
-    case 500U: return "Internal Server Error";
-    case 501U: return "Not Implemented";
-    default: return "Error";
-  }
-}
-
 static bool extract_bearer(const femu_http1_req_t *req, char *out, size_t cap) {
   femu_slice_t v;
   if (!req_header(req, "authorization", &v)) return false;
   /* Match Rust HeaderValue::to_str(): reject non-visible-ASCII / invalid bytes as absent. */
-  for (size_t i = 0U; i < v.len; i++) {
-    uint8_t b = v.ptr[i];
-    if (b < 0x20U || b > 0x7EU) {
-      if (b != '\t') return false;
-    }
-  }
-  if (v.len < 7U) return false;
-  static const char k_b[] = "bearer ";
-  for (size_t i = 0U; i < 7U; i++) {
-    char c = (char)v.ptr[i];
-    if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
-    if (c != k_b[i]) return false;
-  }
-  const uint8_t *p = v.ptr + 7U;
-  size_t n = v.len - 7U;
-  while (n > 0U && (*p == ' ' || *p == '\t')) { p++; n--; }
-  while (n > 0U && (p[n - 1U] == ' ' || p[n - 1U] == '\t')) n--;
-  if (n == 0U || n >= cap) return false;
-  memcpy(out, p, n);
+  if (!femu_ea_header_text(v.ptr, v.len)) return false;
+  if (v.len < 7U || !femu_ea_ascii_ieq(v.ptr, (const uint8_t *)"bearer ", 7U)) return false;
+  size_t lo = femu_ea_skip_blank(v.ptr, 7U, v.len);
+  size_t n = femu_ea_trim_blank_end(v.ptr, lo, v.len) - lo;
+  if (!femu_ea_text_fits(n, cap)) return false;
+  memcpy(out, v.ptr + lo, n);
   out[n] = '\0';
   return true;
 }
@@ -110,40 +74,7 @@ static bool ea_now_ns(femu_server_t *srv, uint64_t *out_ns) {
     return true;
   }
   clock_gettime(CLOCK_REALTIME, &ts);
-  if (ts.tv_sec < 0) return false;
-  *out_ns = (uint64_t)ts.tv_sec * FEMU_EA_NANOS_PER_SECOND + (uint64_t)ts.tv_nsec;
-  return true;
-}
-
-static void *ea_port_create(femu_server_t *srv) {
-  femu_ea_port_ctx_t *ctx = calloc(1U, sizeof(*ctx));
-  if (!ctx) return NULL;
-  femu_ea_registry_init(&ctx->registry, FEMU_EA_MAX_REGISTERED_TRIGGERS, FEMU_EA_MAX_REGISTERED_TRIGGER_BYTES);
-  ctx->channels = femu_ea_channel_store_create();
-  if (!ctx->channels) {
-    femu_ea_registry_destroy(&ctx->registry);
-    free(ctx);
-    return NULL;
-  }
-  const femu_profile_t *prof = &srv->services.profile;
-  if (prof->eventarc_oauth_configured) {
-    ctx->oauth_configured = true;
-    ctx->oauth_count = prof->eventarc_oauth_count;
-    if (ctx->oauth_count > 0U) {
-      ctx->oauth_entries = calloc(ctx->oauth_count, sizeof(*ctx->oauth_entries));
-      if (!ctx->oauth_entries) {
-        femu_ea_channel_store_destroy(ctx->channels);
-        femu_ea_registry_destroy(&ctx->registry);
-        free(ctx);
-        return NULL;
-      }
-      for (size_t i = 0U; i < ctx->oauth_count; i++) {
-        memcpy(ctx->oauth_entries[i].digest, prof->eventarc_oauth_creds[i].digest, 32U);
-        ctx->oauth_entries[i].has_cloud_platform = prof->eventarc_oauth_creds[i].has_cloud_platform;
-      }
-    }
-  }
-  return ctx;
+  return femu_ea_epoch_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec, out_ns);
 }
 
 static void ea_port_destroy(void *raw) {
@@ -155,6 +86,26 @@ static void ea_port_destroy(void *raw) {
   free(ctx);
 }
 
+static void *ea_port_create(femu_server_t *srv) {
+  femu_ea_port_ctx_t *ctx = calloc(1U, sizeof(*ctx));
+  if (!ctx) return NULL;
+  femu_ea_registry_init(&ctx->registry, FEMU_EA_MAX_REGISTERED_TRIGGERS, FEMU_EA_MAX_REGISTERED_TRIGGER_BYTES);
+  ctx->channels = femu_ea_channel_store_create();
+  const femu_profile_t *prof = &srv->services.profile;
+  ctx->oauth_configured = prof->eventarc_oauth_configured;
+  ctx->oauth_count = (size_t)femu_ea_credential_count(ctx->oauth_configured, prof->eventarc_oauth_count);
+  ctx->oauth_entries = calloc(ctx->oauth_count + 1U, sizeof(*ctx->oauth_entries));
+  if (!ctx->channels || !ctx->oauth_entries) {
+    ea_port_destroy(ctx);
+    return NULL;
+  }
+  for (size_t i = 0U; i < ctx->oauth_count; i++) {
+    memcpy(ctx->oauth_entries[i].digest, prof->eventarc_oauth_creds[i].digest, 32U);
+    ctx->oauth_entries[i].has_cloud_platform = prof->eventarc_oauth_creds[i].has_cloud_platform;
+  }
+  return ctx;
+}
+
 void femu_eventarc_sync_manifest(femu_server_t *srv, const femu_fn_registry_t *manifest) {
   if (!srv || !srv->product_ctx[FEMU_PRODUCT_EVENTARC]) return;
   femu_ea_port_ctx_t *ctx = (femu_ea_port_ctx_t *)srv->product_ctx[FEMU_PRODUCT_EVENTARC];
@@ -163,9 +114,13 @@ void femu_eventarc_sync_manifest(femu_server_t *srv, const femu_fn_registry_t *m
 
   for (uint32_t i = 0U; i < manifest->count; i++) {
     const femu_fn_def_t *def = &manifest->defs[i];
-    if (def->kind != FEMU_FN_TRIG_ALERT && def->kind != FEMU_FN_TRIG_EVENTARC) continue;
+    bool is_eventarc = def->kind == FEMU_FN_TRIG_EVENTARC;
+    uint32_t mirrored = femu_ea_manifest_trigger(
+        def->kind == FEMU_FN_TRIG_ALERT, is_eventarc,
+        is_eventarc && strcmp(def->eventarc_channel, FEMU_EA_GOOGLE_CHANNEL) == 0);
+    if (mirrored == 0U) continue;
 
-    bool is_google = (def->kind == FEMU_FN_TRIG_ALERT) || (strcmp(def->eventarc_channel, FEMU_EA_GOOGLE_CHANNEL) == 0);
+    bool is_google = mirrored == 1U;
     const char *ev_type = def->kind == FEMU_FN_TRIG_ALERT ? FEMU_FN_ALERT_EVENT : def->eventarc_event_type;
     const char *channel = is_google ? FEMU_EA_GOOGLE_CHANNEL : def->eventarc_channel;
 
@@ -220,6 +175,11 @@ static femu_product_verdict_t reply_simple(femu_server_t *srv, femu_conn_ref_t c
                                            uint16_t status, const char *ctype, const char *body, size_t blen,
                                            const char *extra_hdr_name, const char *extra_hdr_val,
                                            bool add_cors, femu_slice_t origin) {
+  static const char *const phrases[] = {
+      "OK",       "Bad Request",       "Unauthorized",      "Forbidden",             "Not Found",
+      "Conflict", "Payload Too Large", "Too Many Requests", "Internal Server Error", "Not Implemented",
+      "Error"};
+  _Static_assert(sizeof(phrases) / sizeof(phrases[0]) == 11U, "femu_ea_reason_index covers every reason phrase");
   femu_http_header_t hdrs[4];
   size_t nh = 0U;
   if (extra_hdr_name && extra_hdr_val) {
@@ -227,7 +187,7 @@ static femu_product_verdict_t reply_simple(femu_server_t *srv, femu_conn_ref_t c
     hdrs[nh].value = femu_slice_from_cstr(extra_hdr_val);
     nh++;
   }
-  if (add_cors && origin.ptr && origin.len > 0U) {
+  if (femu_ea_names_origin(add_cors, origin.ptr != NULL, origin.len)) {
     hdrs[nh].name = femu_slice_from_cstr("Access-Control-Allow-Origin");
     hdrs[nh].value = origin;
     nh++;
@@ -235,7 +195,7 @@ static femu_product_verdict_t reply_simple(femu_server_t *srv, femu_conn_ref_t c
     hdrs[nh].value = femu_slice_from_cstr("Origin");
     nh++;
   }
-  (void)femu_product_reply(srv, conn, status, http_reason(status), ctype, nh ? hdrs : NULL, nh,
+  (void)femu_product_reply(srv, conn, status, phrases[femu_ea_reason_index(status)], ctype, nh ? hdrs : NULL, nh,
                            femu_slice_from_bytes((const uint8_t *)body, blen), req->keep_alive);
   return FEMU_PRODUCT_REPLIED;
 }
@@ -371,13 +331,14 @@ static femu_product_verdict_t handle_strict(femu_server_t *srv, femu_ea_port_ctx
   free(pub);
   femu_ea_strict_outcome_free(&outcome);
 
-  if (rc == 0) {
+  uint32_t status = femu_ea_delivery_status(rc);
+  if (status == 200U) {
     return reply_simple(srv, conn, req, 200U, "application/json; charset=UTF-8", "{}\n", 3U, NULL, NULL,
                         false, (femu_slice_t){0});
   }
   femu_ea_strict_outcome_t err_o;
-  if (rc == 1) femu_ea_strict_failure(429U, "RESOURCE_EXHAUSTED", "Eventarc delivery capacity exceeded", &err_o);
-  else if (rc == 2) femu_ea_strict_failure(400U, "INVALID_ARGUMENT", "Invalid event", &err_o);
+  if (status == 429U) femu_ea_strict_failure(429U, "RESOURCE_EXHAUSTED", "Eventarc delivery capacity exceeded", &err_o);
+  else if (status == 400U) femu_ea_strict_failure(400U, "INVALID_ARGUMENT", "Invalid event", &err_o);
   else femu_ea_strict_failure(500U, "INTERNAL", "Eventarc registry unavailable", &err_o);
   femu_product_verdict_t v = reply_strict_outcome(srv, conn, req, &err_o);
   femu_ea_strict_outcome_free(&err_o);
@@ -395,12 +356,14 @@ static femu_product_verdict_t handle_emulator_publish(femu_server_t *srv, femu_e
   }
   femu_json_val_t doc;
   femu_json_err_t pst = femu_json_parse_preserve_number_kinds(req->body, &arena, &doc);
-  if (pst == FEMU_JSON_ERR_OOM) {
+  uint32_t form = femu_ea_body_form(pst == FEMU_JSON_ERR_OOM, pst == FEMU_JSON_OK,
+                                    pst == FEMU_JSON_OK && doc.kind == FEMU_JSON_OBJECT);
+  if (form == 0U) {
     femu_arena_destroy(&arena);
     return reply_simple(srv, conn, req, 500U, "text/plain; charset=utf-8", "Internal Server Error", 21U,
                         NULL, NULL, is_google, origin);
   }
-  if (pst != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
+  if (form == 1U) {
     femu_arena_destroy(&arena);
     return reply_simple(srv, conn, req, 400U, "text/plain; charset=utf-8", "Bad Request", 11U,
                         NULL, NULL, is_google, origin);
@@ -432,8 +395,9 @@ static femu_product_verdict_t handle_emulator_publish(femu_server_t *srv, femu_e
     bool oom = false;
     bool ok = is_google ? femu_ea_accept_verbatim(ev, &pub[pub_count], &oom, err, sizeof(err))
                         : femu_ea_convert(ev, false, &pub[pub_count], &oom, err, sizeof(err));
-    if (ok) pub_count++;
-    else if (oom) {
+    uint32_t converted = femu_ea_converted(ok, oom);
+    if (converted == 0U) pub_count++;
+    if (converted == 2U) {
       convert_oom = true;
       break;
     }
@@ -452,24 +416,13 @@ static femu_product_verdict_t handle_emulator_publish(femu_server_t *srv, femu_e
   free(pub);
   femu_arena_destroy(&arena);
 
-  if (rc == 0) {
-    if (refused) {
-      return reply_simple(srv, conn, req, 400U, "text/plain; charset=utf-8", "Bad Request", 11U,
-                          NULL, NULL, is_google, origin);
-    }
-    return reply_simple(srv, conn, req, 200U, "text/plain; charset=utf-8", "OK", 2U,
-                        NULL, NULL, is_google, origin);
-  }
-  if (rc == 1) {
-    return reply_simple(srv, conn, req, 429U, "text/plain; charset=utf-8",
-                        "Eventarc delivery capacity exceeded", 35U, NULL, NULL, is_google, origin);
-  }
-  if (rc == 2) {
-    return reply_simple(srv, conn, req, 400U, "text/plain; charset=utf-8", "Bad Request", 11U,
-                        NULL, NULL, is_google, origin);
-  }
-  return reply_simple(srv, conn, req, 500U, "text/plain; charset=utf-8",
-                      "Eventarc registry unavailable", 29U, NULL, NULL, is_google, origin);
+  uint32_t status = femu_ea_emulator_status(rc, refused);
+  femu_slice_t body = status == 200U   ? femu_slice_from_cstr("OK")
+                      : status == 429U ? femu_slice_from_cstr("Eventarc delivery capacity exceeded")
+                      : status == 400U ? femu_slice_from_cstr("Bad Request")
+                                       : femu_slice_from_cstr("Eventarc registry unavailable");
+  return reply_simple(srv, conn, req, (uint16_t)status, "text/plain; charset=utf-8", (const char *)body.ptr, body.len,
+                      NULL, NULL, is_google, origin);
 }
 
 static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, femu_conn_ref_t conn,
@@ -482,8 +435,7 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
 
   char path_buf[4096];
   const char *query = NULL;
-  const uint8_t *qmark = memchr(req->target.ptr, '?', req->target.len);
-  size_t plen = qmark ? (size_t)(qmark - req->target.ptr) : req->target.len;
+  size_t plen = femu_ea_find_byte(req->target.ptr, 0U, req->target.len, '?');
   if (plen >= sizeof(path_buf)) {
     return reply_simple(srv, conn, req, 404U, "text/plain; charset=utf-8", "Not Found", 9U,
                         NULL, NULL, false, (femu_slice_t){0});
@@ -493,10 +445,10 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
 
   char query_buf[4096];
   char *query_heap = NULL;
-  if (qmark) {
+  if (plen < req->target.len) {
     size_t qlen = req->target.len - plen - 1U;
     if (qlen < sizeof(query_buf)) {
-      memcpy(query_buf, qmark + 1U, qlen);
+      memcpy(query_buf, req->target.ptr + plen + 1U, qlen);
       query_buf[qlen] = '\0';
       query = query_buf;
     } else {
@@ -505,7 +457,7 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
         return reply_simple(srv, conn, req, 500U, "text/plain; charset=utf-8", "Internal Server Error", 21U,
                             NULL, NULL, false, (femu_slice_t){0});
       }
-      memcpy(query_heap, qmark + 1U, qlen);
+      memcpy(query_heap, req->target.ptr + plen + 1U, qlen);
       query_heap[qlen] = '\0';
       query = query_heap;
     }
@@ -530,7 +482,8 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
                         NULL, NULL, false, origin);
   }
 
-  if (eroute.kind == FEMU_EA_ROUTE_GET_TRIGGERS && strcmp(method, "GET") == 0) {
+  uint32_t action = femu_ea_emulator_action((uint32_t)eroute.kind, strcmp(method, "GET") == 0, strcmp(method, "POST") == 0);
+  if (action == FEMU_EA_ROUTE_GET_TRIGGERS) {
     char *json = NULL;
     size_t jlen = 0U;
     if (!femu_ea_registry_as_json(&ctx->registry, &json, &jlen)) {
@@ -543,13 +496,12 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
     return v;
   }
 
-  if (eroute.kind == FEMU_EA_ROUTE_PUBLISH && strcmp(method, "POST") == 0) {
+  if (action == FEMU_EA_ROUTE_PUBLISH) {
     return handle_emulator_publish(srv, ctx, conn, req, eroute.channel, origin);
   }
 
-  if ((eroute.kind == FEMU_EA_ROUTE_REGISTER || eroute.kind == FEMU_EA_ROUTE_REMOVE) &&
-      strcmp(method, "POST") == 0) {
-    if (req->body.len > FEMU_EA_MAX_TRIGGER_DEFINITION_BYTES) {
+  if (action != 0U) { /* FEMU_EA_ROUTE_REGISTER or FEMU_EA_ROUTE_REMOVE */
+    if (!femu_ea_definition_fits(req->body.len, FEMU_EA_MAX_TRIGGER_DEFINITION_BYTES)) {
       return reply_simple(srv, conn, req, 413U, "text/plain; charset=utf-8", "Payload Too Large", 17U,
                           NULL, NULL, false, origin);
     }
@@ -558,7 +510,7 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
     bool ok = femu_ea_parse_trigger(eroute.project, eroute.trigger, req->body.ptr, req->body.len,
                                     &parsed, err, sizeof(err));
     if (ok) {
-      if (eroute.kind == FEMU_EA_ROUTE_REGISTER) {
+      if (action == FEMU_EA_ROUTE_REGISTER) {
         const char *fn = srv->fn_rt ? femu_fn_eventarc_resolve_fn(srv->fn_rt, eroute.project,
                                                                   eroute.trigger, &parsed)
                                     : NULL;
@@ -570,7 +522,8 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
       }
       femu_ea_parsed_trigger_free(&parsed);
     }
-    if (ok) {
+    uint32_t status = femu_ea_definition_status(ok, !ok && strcmp(err, "out of memory") == 0);
+    if (status == 200U) {
       return reply_simple(srv, conn, req, 200U, "application/json", "{\"res\":\"OK\"}", 12U,
                           NULL, NULL, false, origin);
     }
@@ -579,8 +532,7 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
     femu_ea_buf_puts(&b, "{\"error\":");
     femu_ea_buf_put_json_str(&b, err, strlen(err));
     femu_ea_buf_putc(&b, '}');
-    uint16_t err_status = (strcmp(err, "out of memory") == 0) ? 500U : 400U;
-    femu_product_verdict_t v = reply_simple(srv, conn, req, err_status, "application/json",
+    femu_product_verdict_t v = reply_simple(srv, conn, req, (uint16_t)status, "application/json",
                                             b.buf ? b.buf : "{\"error\":\"error\"}",
                                             b.buf ? b.len : 17U, NULL, NULL, false, origin);
     femu_ea_buf_free(&b);

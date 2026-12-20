@@ -1441,22 +1441,43 @@ static FEMU_TEST_NOINLINE void test_ps_4_ordering_keys(void) {
     ps4_sub_free(&sub);
   }
 
-  /* `next_available_at` counts only the first unacknowledged message of each key. */
-  for (int ordered = 0; ordered < 2; ordered++) {
+  /* A failed key-set allocation must preserve the delivery time, including the blocked later entry. */
+  FILE *fallback = fopen("verification/pict/pubsub-ordered-fallback.tsv", "r");
+  CHECK(fallback != NULL);
+  char row[96];
+  CHECK(fgets(row, sizeof(row), fallback) != NULL);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), fallback) != NULL) {
+    char ordering[8], lease[16], allocation[16];
+    CHECK(sscanf(row, "%7s %15s %15s", ordering, lease, allocation) == 3);
+    bool ordered = strcmp(ordering, "On") == 0;
+    bool delayed = strcmp(lease, "Delayed") == 0;
+    bool denied = strcmp(allocation, "Denied") == 0;
+    CHECK((ordered || strcmp(ordering, "Off") == 0) && (delayed || strcmp(lease, "Held") == 0));
+    CHECK(denied || strcmp(allocation, "Granted") == 0);
     ps4_sub_init(&sub);
-    sub.config.enable_message_ordering = ordered == 1;
+    sub.config.enable_message_ordering = ordered;
     sub.config.has_retry_policy = true;
     sub.config.retry_minimum_backoff = ps3_secs(5);
     sub.config.retry_maximum_backoff = ps3_secs(5);
     ps4_enqueue_keyed(&sub, "a", "1", "k1", 100, t);
     ps4_enqueue_keyed(&sub, "b", "2", "k1", 100, t);
     ps4_pull_expect(&sub, 1U, t, "a", NULL);
-    /* `a` is outstanding: with ordering its key has nothing available. */
-    CHECK(ps4_next_available(&sub) == (ordered == 1 ? -1 : ps4_s(100)));
-    ps4_modify(&sub, "ack-1", 0U, t);
-    CHECK(ps4_next_available(&sub) == (ordered == 1 ? ps4_s(105) : ps4_s(100)));
+    if (delayed) {
+      CHECK(ps4_next_available(&sub) == (ordered ? -1 : ps4_s(100)));
+      ps4_modify(&sub, "ack-1", 0U, t);
+    }
+    femu_ps_registry_debug_fail_at(denied ? 1U : 0U);
+    int64_t next = ps4_next_available(&sub);
+    CHECK(femu_ps_registry_debug_allocs() == (ordered ? 1U : 0U));
+    femu_ps_registry_debug_fail_at(0U);
+    CHECK(next == (ordered ? (delayed ? ps4_s(105) : -1) : ps4_s(100)));
+    CHECK(ps4_next_available(&sub) == next);
     ps4_sub_free(&sub);
+    rows++;
   }
+  CHECK(!ferror(fallback) && rows == 8U);
+  fclose(fallback);
 }
 
 /* --- Retention --- */

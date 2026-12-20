@@ -2,6 +2,8 @@
 #define FEMU_FS_CREATE_COLLECTION_PATH_H
 
 #include "femu_slice.h"
+#include "femu_svc_ascii.h"
+#include "femu_fs_create_scan.h"
 
 static inline bool femu_fs_create_collection_slash_eligible(bool collection, bool slash, uint64_t raw_len)
   _ensures(return ==> collection && slash && raw_len <= 8192)
@@ -16,20 +18,20 @@ static inline bool femu_fs_create_collection_slash_eligible(bool collection, boo
 static inline bool femu_fs_create_collection_slash(femu_slice_t relative, size_t *last_start) {
   size_t start = 0U;
   bool collection = true;
-  bool slash = false;
-  for (size_t i = 0U; i < relative.len; i++) {
-    if (relative.ptr[i] == '/') {
-      if (slash) return false;
-      start = i + 1U;
+  while (start < relative.len) {
+    size_t at = femu_fs_collection_boundary(relative.ptr, start, relative.len);
+    if (at == relative.len) return false;
+    if (relative.ptr[at] == '/') {
+      start = at + 1U;
       collection = !collection;
-    } else if (relative.ptr[i] == '%' && relative.len - i >= 3U && relative.ptr[i + 1U] == '2' &&
-               (relative.ptr[i + 2U] == 'F' || relative.ptr[i + 2U] == 'f')) {
-      slash = true;
+      continue;
     }
+    bool last = femu_svc_find(relative.ptr, at, relative.len, '/') == relative.len;
+    if (!femu_fs_create_collection_slash_eligible(collection, last, (uint64_t)(relative.len - start))) return false;
+    *last_start = start;
+    return true;
   }
-  if (!femu_fs_create_collection_slash_eligible(collection, slash, (uint64_t)(relative.len - start))) return false;
-  *last_start = start;
-  return true;
+  return false;
 }
 
 #endif

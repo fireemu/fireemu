@@ -247,10 +247,98 @@ static size_t prefix_len(_array const uint8_t *text, size_t len, uint32_t depth)
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_coverage.h"
 #include "femu_rtdb_rules_eval_scan.h"
+#include "femu_rtdb_rules_access_scan.h"
+#include "femu_rtdb_rules_location_scan.h"
+#include "femu_rtdb_rules_match_scan.h"
+#include "femu_rtdb_rules_transforms_scan.h"
+#include "femu_rtdb_rules_datum_scan.h"
+#include "femu_rtdb_rules_values_scan.h"
+
+typedef struct val val_t;
+struct val {
+  uint8_t kind;
+  bool b;
+  uint8_t version;
+  uint8_t method;
+  double num;
+  int64_t l;
+  const uint8_t *text; /* STR, ORDERING, SNAP */
+  size_t len;          /* bytes of `text`, units of `units`, items of an ARRAY */
+  uint32_t depth;      /* SNAP: keys of the location */
+  const uint16_t *units;
+  const femu_rtdb_json_t *json;
+  const val_t *inner;
+  const femu_rtdb_rules_expr_t *node;
+};
+
+static inline size_t text_len(const val_t *v) {
+  return v->kind == V_STR || v->kind == V_UNITS ? v->len : 0U;
+}
+
+static inline uint64_t path_cost(const val_t *snap) {
+  return femu_rtdb_value_cost(snap->len, snap->depth);
+}
+
+static inline val_t v_of(vkind_t kind) {
+  val_t v;
+  v.b = false;
+  v.version = 0U;
+  v.method = 0U;
+  v.num = 0.0;
+  v.l = 0;
+  v.text = NULL;
+  v.len = 0U;
+  v.depth = 0U;
+  v.units = NULL;
+  v.inner = NULL;
+  v.json = NULL;
+  v.node = NULL;
+  v.kind = (uint8_t)kind;
+  return v;
+}
+
+static inline val_t v_bool(bool b) {
+  val_t v = v_of(V_BOOL);
+  v.b = b;
+  return v;
+}
+
+static inline val_t v_num(double n) {
+  val_t v = v_of(V_NUM);
+  v.num = n;
+  return v;
+}
+
+static inline val_t v_str(const uint8_t *text, size_t len) {
+  val_t v = v_of(V_STR);
+  v.text = text;
+  v.len = len;
+  return v;
+}
+
+static inline val_t v_ordering(const uint8_t *text, size_t len) {
+  val_t v = v_of(V_ORDERING);
+  v.text = text;
+  v.len = len;
+  return v;
+}
+
+static inline val_t ordering_of(femu_rtdb_order_t order) {
+  if (order == FEMU_RTDB_ORDER_KEY) return v_ordering((const uint8_t *)"$key", sizeof("$key") - 1U);
+  if (order == FEMU_RTDB_ORDER_VALUE) return v_ordering((const uint8_t *)"$value", sizeof("$value") - 1U);
+  return v_ordering((const uint8_t *)FEMU_RTDB_PRIORITY_KEY, sizeof(FEMU_RTDB_PRIORITY_KEY) - 1U);
+}
+#include "femu_rtdb_rules_attempt_scan.h"
+#include "femu_rtdb_rules_decisions_scan.h"
+#include "femu_rtdb_rules_flow_scan.h"
 #include "femu_rtdb_rules_java_int_scan.h"
 #include "femu_rtdb_rules_case_scan.h"
 #include "femu_rtdb_rules_case_measure_scan.h"
 #include "femu_rtdb_rules_method_scan.h"
+#include "femu_rtdb_rules_index_scan.h"
+#include "femu_rtdb_rules_state_scan.h"
+#include "femu_rtdb_rules_output_scan.h"
+#include "femu_rtdb_rules_lexer_scan.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -283,43 +371,6 @@ void femu_rtdb_rules_eval_debug_fail_at(size_t n) {
 
 /* --- Values (eval.rs `Value`) --- */
 
-typedef enum {
-  V_NULL = 0,
-  V_BOOL,
-  V_NUM,
-  V_STR,        /* UTF-8 text */
-  V_UNITS,      /* UTF-16 units holding a lone surrogate */
-  V_JSON,       /* an object or array inside `auth`: a new value each time it is read */
-  V_AUTH,       /* `auth` itself, one object */
-  V_AUTH_EMPTY, /* `auth` without a user, an absent member of `auth`: equals null, its members are itself */
-  V_SENTINEL,   /* `val()` of a location with children: equals nothing */
-  V_ORDERING,   /* an ordering by the child at the keys joined in `text` */
-  V_LONG,       /* an integer query bound or priority: equal to its number, no number to arithmetic */
-  V_SNAP,       /* a snapshot: `version` 0 reads the tree before, 1 the tree after; the location in `text` */
-  V_QUERY,
-  V_HTTP,
-  V_METHOD,     /* a method read without a call: `inner` the receiver, `method` the name */
-  V_REGEX,
-  V_ARRAY,      /* `inner` the items, `len` their count */
-} vkind_t;
-
-typedef struct val val_t;
-struct val {
-  uint8_t kind;
-  bool b;
-  uint8_t version;
-  uint8_t method;
-  double num;
-  int64_t l;
-  const uint8_t *text; /* STR, ORDERING, SNAP */
-  size_t len;          /* bytes of `text`, units of `units`, items of an ARRAY */
-  uint32_t depth;      /* SNAP: keys of the location */
-  const uint16_t *units;
-  const femu_rtdb_json_t *json;
-  const val_t *inner;
-  const femu_rtdb_rules_expr_t *node;
-};
-
 /* A `$wildcard` bound to a key. */
 typedef struct {
   const uint8_t *name;
@@ -349,68 +400,24 @@ typedef struct {
 } eval_t;
 
 static void *ev_alloc(eval_t *ev, size_t size) {
-  g_allocs++;
-  if (g_fail_at != 0U && g_allocs == g_fail_at) return NULL;
+  if (!alloc_allowed(&g_allocs, g_fail_at)) return NULL;
   return femu_arena_alloc(&ev->arena, size > 0U ? size : 1U);
 }
-
-static bool charge(eval_t *ev, uint64_t amount) {
-  if (!femu_rtdb_rules_charge_fits(ev->work, amount)) return false;
-  ev->work += amount;
-  return true;
-}
-
-static val_t v_of(vkind_t kind) {
-  val_t v;
-  memset(&v, 0, sizeof(v));
-  v.kind = (uint8_t)kind;
-  return v;
-}
-
-static val_t v_bool(bool b) {
-  val_t v = v_of(V_BOOL);
-  v.b = b;
-  return v;
-}
-
-static val_t v_num(double n) {
-  val_t v = v_of(V_NUM);
-  v.num = n;
-  return v;
-}
-
-static val_t v_str(const uint8_t *text, size_t len) {
-  val_t v = v_of(V_STR);
-  v.text = text;
-  v.len = len;
-  return v;
-}
-
-static val_t v_ordering(const uint8_t *text, size_t len) {
-  val_t v = v_of(V_ORDERING);
-  v.text = text;
-  v.len = len;
-  return v;
-}
-
-/* The length of a string value (bytes of a STR, units of UNITS), 0 for any other (eval.rs `text_len`). */
-static size_t text_len(const val_t *v) { return v->kind == V_STR || v->kind == V_UNITS ? v->len : 0U; }
 
 /* --- Text --- */
 
 /* The UTF-16 units of UTF-8 (or WTF-8) text, in the arena. */
 static bool units_of_utf8(eval_t *ev, const uint8_t *s, size_t len, uint16_t **out, size_t *out_len) {
-  uint16_t *units = (uint16_t *)ev_alloc(ev, (len * 2U + 1U) * sizeof(uint16_t) / 2U * 2U);
+  size_t slots = femu_rtdb_transform_unit_slots(len, SIZE_MAX / sizeof(uint16_t));
+  uint16_t *units = slots == 0U ? NULL : (uint16_t *)ev_alloc(ev, slots * sizeof(*units));
   if (units == NULL) return false;
   size_t n = 0U;
   for (size_t at = 0U; at < len;) {
     uint32_t c = femu_rtdb_eval_utf8_next(s, len, &at);
-    if (c >= 0x10000U) {
-      units[n++] = (uint16_t)(0xD800U + ((c - 0x10000U) >> 10));
-      units[n++] = (uint16_t)(0xDC00U + ((c - 0x10000U) & 0x3FFU));
-    } else {
-      units[n++] = (uint16_t)c;
-    }
+    uint32_t first, last;
+    bool pair = femu_rtdb_lexer_split(c, &first, &last);
+    units[n++] = (uint16_t)first;
+    if (pair) units[n++] = (uint16_t)last;
   }
   *out = units;
   *out_len = n;
@@ -437,24 +444,22 @@ static bool from_units(eval_t *ev, const uint16_t *units, size_t n, val_t *out) 
   size_t bytes = 0U;
   for (size_t i = 0U; i < n; i++) {
     uint16_t u = units[i];
-    if (u >= 0xD800U && u <= 0xDBFFU) {
-      if (i + 1U < n && units[i + 1U] >= 0xDC00U && units[i + 1U] <= 0xDFFFU) {
-        bytes += 4U;
-        i++;
-        continue;
-      }
+    uint8_t kind = femu_rtdb_lexer_units(units, n, i);
+    if (kind == FEMU_RTDB_LEX_PAIR) {
+      if (!femu_rtdb_transform_fits(bytes, 4U, 0U, SIZE_MAX)) return false;
+      bytes += 4U;
+      i++;
+      continue;
+    }
+    if (kind == FEMU_RTDB_LEX_LONE) {
       *out = v_of(V_UNITS);
       out->units = units;
       out->len = n;
       return true;
     }
-    if (u >= 0xDC00U && u <= 0xDFFFU) {
-      *out = v_of(V_UNITS);
-      out->units = units;
-      out->len = n;
-      return true;
-    }
-    bytes += utf8_width(u);
+    size_t width = utf8_width(u);
+    if (!femu_rtdb_transform_fits(bytes, width, 0U, SIZE_MAX)) return false;
+    bytes += width;
   }
   uint8_t *text = (uint8_t *)ev_alloc(ev, bytes);
   if (text == NULL) return false;
@@ -462,7 +467,7 @@ static bool from_units(eval_t *ev, const uint16_t *units, size_t n, val_t *out) 
   for (size_t i = 0U; i < n; i++) {
     uint32_t c = units[i];
     if (c >= 0xD800U && c <= 0xDBFFU) {
-      c = 0x10000U + ((c - 0xD800U) << 10) + ((uint32_t)units[i + 1U] - 0xDC00U);
+      c = femu_rtdb_rules_surrogate_pair(c, units[i + 1U]);
       i++;
     }
     w += utf8_put(text + w, c);
@@ -474,8 +479,8 @@ static bool from_units(eval_t *ev, const uint16_t *units, size_t n, val_t *out) 
 /* --- Numbers --- */
 
 size_t femu_rtdb_rules_number_text(double n, char out[32]) {
-  if (isnan(n)) return (size_t)snprintf(out, 32U, "NaN");
-  if (isinf(n)) return (size_t)snprintf(out, 32U, "%s", n > 0.0 ? "Infinity" : "-Infinity");
+  if (isnan(n)) return femu_rtdb_rules_printed(snprintf(out, 32U, "NaN"), 32U);
+  if (isinf(n)) return femu_rtdb_rules_printed(snprintf(out, 32U, "%s", n > 0.0 ? "Infinity" : "-Infinity"), 32U);
   /* Java's (and Rust's) saturating cast to a 64-bit integer. */
   int64_t whole;
   if (n >= 9223372036854775807.0) {
@@ -485,7 +490,7 @@ size_t femu_rtdb_rules_number_text(double n, char out[32]) {
   } else {
     whole = (int64_t)n;
   }
-  if ((double)whole == n) return (size_t)snprintf(out, 32U, "%lld", (long long)whole);
+  if ((double)whole == n) return femu_rtdb_rules_printed(snprintf(out, 32U, "%lld", (long long)whole), 32U);
   return femu_rtdb_java_double(n, out);
 }
 
@@ -502,13 +507,14 @@ size_t femu_rtdb_rules_number_text(double n, char out[32]) {
 
 bool femu_rtdb_rules_java_case(const uint8_t *text, size_t len, bool lower, size_t room, uint8_t **out,
                                size_t *out_len) {
-  uint32_t *cps = (uint32_t *)malloc((len + 1U) * sizeof(uint32_t));
+  size_t slots = femu_rtdb_rules_terminated(len, 0U, SIZE_MAX / sizeof(uint32_t));
+  uint32_t *cps = slots == 0U ? NULL : (uint32_t *)malloc(slots * sizeof(uint32_t));
   if (cps == NULL) return false;
   size_t n = 0U;
   for (size_t at = 0U; at < len;) cps[n++] = femu_rtdb_eval_utf8_next(text, len, &at);
   uint64_t size = 0U, points = 0U;
   bool ok = femu_rtdb_rules_case_measure(PLAIN_LETTER_TABLES, CASE_TABLE_OF(lower), cps, n, lower, room, false, &size, &points);
-  uint8_t *result = ok ? (uint8_t *)malloc(size + 1U) : NULL;
+  uint8_t *result = ok && size < SIZE_MAX ? (uint8_t *)malloc((size_t)size + 1U) : NULL;
   if (result != NULL) {
     size_t w = 0U;
     for (size_t i = 0U; i < n; i++) {
@@ -530,7 +536,9 @@ static bool case_change(eval_t *ev, const uint32_t *cps, size_t n, bool lower, s
   if (!femu_rtdb_rules_case_measure(PLAIN_LETTER_TABLES, CASE_TABLE_OF(lower), cps, n, lower, room, utf16, &size, &points)) {
     return false;
   }
-  void *buf = ev_alloc(ev, utf16 ? size * sizeof(uint16_t) : size);
+  size_t width = utf16 ? sizeof(uint16_t) : sizeof(uint8_t);
+  if (size > SIZE_MAX / width) return false;
+  void *buf = ev_alloc(ev, (size_t)size * width);
   if (buf == NULL) return false;
   size_t w = 0U;
   for (size_t i = 0U; i < n; i++) {
@@ -540,11 +548,11 @@ static bool case_change(eval_t *ev, const uint32_t *cps, size_t n, bool lower, s
       uint32_t c = mapped[k];
       if (!utf16) {
         w += utf8_put((uint8_t *)buf + w, c);
-      } else if (c >= 0x10000U) {
-        ((uint16_t *)buf)[w++] = (uint16_t)(0xD800U + ((c - 0x10000U) >> 10));
-        ((uint16_t *)buf)[w++] = (uint16_t)(0xDC00U + ((c - 0x10000U) & 0x3FFU));
       } else {
-        ((uint16_t *)buf)[w++] = (uint16_t)c;
+        uint32_t first, last;
+        bool pair = femu_rtdb_lexer_split(c, &first, &last);
+        ((uint16_t *)buf)[w++] = (uint16_t)first;
+        if (pair) ((uint16_t *)buf)[w++] = (uint16_t)last;
       }
     }
   }
@@ -553,49 +561,7 @@ static bool case_change(eval_t *ev, const uint32_t *cps, size_t n, bool lower, s
   return true;
 }
 
-/* --- Searching (Knuth, Morris and Pratt: linear in both lengths) --- */
-
-#define DEFINE_SEARCH(NAME, T)                                                                         \
-  static bool NAME(eval_t *ev, const T *hay, size_t hay_len, const T *needle, size_t needle_len,      \
-                   size_t **table_io, size_t *at_out, bool *found) {                                  \
-    *found = false;                                                                                    \
-    if (needle_len == 0U) {                                                                            \
-      *found = true;                                                                                   \
-      *at_out = 0U;                                                                                    \
-      return true;                                                                                     \
-    }                                                                                                  \
-    size_t *table = *table_io;                                                                         \
-    if (table == NULL) {                                                                               \
-      table = (size_t *)ev_alloc(ev, needle_len * sizeof(size_t));                                     \
-      if (table == NULL) return false;                                                                 \
-      table[0] = 0U;                                                                                   \
-      size_t k = 0U;                                                                                   \
-      for (size_t i = 1U; i < needle_len; i++) {                                                       \
-        while (k > 0U && needle[i] != needle[k]) k = table[k - 1U];                                    \
-        if (needle[i] == needle[k]) k++;                                                               \
-        table[i] = k;                                                                                  \
-      }                                                                                                \
-      *table_io = table;                                                                               \
-    }                                                                                                  \
-    size_t matched = 0U;                                                                               \
-    for (size_t i = 0U; i < hay_len; i++) {                                                            \
-      while (matched > 0U && hay[i] != needle[matched]) matched = table[matched - 1U];                 \
-      if (hay[i] == needle[matched]) matched++;                                                        \
-      if (matched == needle_len) {                                                                     \
-        *found = true;                                                                                 \
-        *at_out = i + 1U - matched;                                                                    \
-        return true;                                                                                   \
-      }                                                                                                \
-    }                                                                                                  \
-    return true;                                                                                       \
-  }
-
-DEFINE_SEARCH(search_bytes, uint8_t)
-DEFINE_SEARCH(search_units, uint16_t)
-
 /* --- Snapshots --- */
-
-typedef enum { LOC_ABSENT = 0, LOC_NODE, LOC_PRIORITY } loc_kind_t;
 
 typedef struct {
   loc_kind_t kind;
@@ -607,7 +573,7 @@ typedef struct {
 static bool node_at(const femu_rtdb_tree_t *tree, const uint8_t *text, size_t len, uint32_t depth,
                     femu_rtdb_node_info_t *info) {
   memset(info, 0, sizeof(*info));
-  if (tree == NULL || len > FEMU_RTDB_PATH_CAP_BYTES || depth > UINT16_MAX) return false;
+  if (tree == NULL || !femu_rtdb_access_path(len, depth)) return false;
   femu_rtdb_path_t path;
   path.len = (uint16_t)len;
   path.depth = (uint16_t)depth;
@@ -622,12 +588,11 @@ static located_t locate(const eval_t *ev, const val_t *snap) {
   const femu_rtdb_tree_t *tree = snap->version == 1U ? ev->after : ev->before;
   size_t at = 0U;
   for (uint32_t k = 0U; k < snap->depth; k++) {
-    size_t end = at;
-    while (end < snap->len && snap->text[end] != '/') end++;
+    size_t end = key_end(snap->text, snap->len, at);
     if (is_priority_key(snap->text + at, end - at)) {
-      if (k + 1U < snap->depth) return out;
+      size_t prefix;
+      if (!femu_rtdb_access_priority(k, snap->depth, at, &prefix)) return out;
       femu_rtdb_node_info_t info;
-      size_t prefix = at > 0U ? at - 1U : 0U;
       if (!node_at(tree, snap->text, prefix, k, &info)) return out;
       if (info.priority.kind == FEMU_RTDB_PRIORITY_NONE) return out;
       out.kind = LOC_PRIORITY;
@@ -647,25 +612,24 @@ static located_t locate(const eval_t *ev, const val_t *snap) {
   return out;
 }
 
-/* What copying a location costs: its keys' bytes, and one unit for each key. */
-static uint64_t path_cost(const val_t *snap) { return (uint64_t)snap->len + snap->depth; }
-
 /* The snapshot `path` below `snap`: its keys, empty ones dropped (eval.rs `Snapshot::child`). */
 static bool snap_child(eval_t *ev, const val_t *snap, const uint8_t *path, size_t path_len, val_t *out) {
-  if (!charge(ev, path_cost(snap) + path_len)) return false;
-  uint8_t *text = (uint8_t *)ev_alloc(ev, snap->len + path_len + 1U);
+  if (!femu_rtdb_flow_charge(&ev->work, femu_rtdb_value_cost(path_cost(snap), path_len))) return false;
+  size_t cap = femu_rtdb_rules_terminated(snap->len, path_len, SIZE_MAX);
+  uint8_t *text = cap == 0U ? NULL : (uint8_t *)ev_alloc(ev, cap);
   if (text == NULL) return false;
   size_t w = snap->len;
   if (w > 0U) memcpy(text, snap->text, w);
   uint32_t depth = snap->depth;
   size_t i = 0U;
   while (i < path_len) {
-    size_t end = i;
-    while (end < path_len && path[end] != '/') end++;
+    size_t end = key_end(path, path_len, i);
     if (end > i) {
+      size_t next = femu_rtdb_access_join(w, depth, end - i, cap);
+      if (next == 0U) return false;
       if (depth > 0U) text[w++] = '/';
       memcpy(text + w, path + i, end - i);
-      w += end - i;
+      w = next;
       depth++;
     }
     i = end + 1U;
@@ -686,16 +650,19 @@ static bool path_text(eval_t *ev, const val_t *v, const uint8_t **out, size_t *o
     return true;
   }
   if (v->kind != V_UNITS) return false;
-  uint8_t *text = (uint8_t *)ev_alloc(ev, v->len * 5U + 1U);
+  size_t cap = femu_rtdb_access_key_capacity(v->len, SIZE_MAX);
+  uint8_t *text = cap == 0U ? NULL : (uint8_t *)ev_alloc(ev, cap);
   if (text == NULL) return false;
   size_t w = 0U;
   for (size_t i = 0U; i < v->len; i++) {
     uint32_t u = v->units[i];
-    if (u >= 0xD800U && u <= 0xDBFFU && i + 1U < v->len && v->units[i + 1U] >= 0xDC00U && v->units[i + 1U] <= 0xDFFFU) {
-      w += utf8_put(text + w, 0x10000U + ((u - 0xD800U) << 10) + ((uint32_t)v->units[i + 1U] - 0xDC00U));
+    uint8_t kind = femu_rtdb_lexer_units(v->units, v->len, i);
+    if (kind == FEMU_RTDB_LEX_PAIR) {
+      w += utf8_put(text + w, femu_rtdb_rules_surrogate_pair(u, v->units[i + 1U]));
       i++;
-    } else if (u >= 0xD800U && u <= 0xDFFFU) {
-      w += (size_t)snprintf((char *)text + w, 6U, "$%04X", u);
+    } else if (kind == FEMU_RTDB_LEX_LONE) {
+      femu_rtdb_access_surrogate((uint16_t)u, text + w);
+      w += 5U;
     } else {
       w += utf8_put(text + w, u);
     }
@@ -706,26 +673,14 @@ static bool path_text(eval_t *ev, const val_t *v, const uint8_t **out, size_t *o
 }
 
 static val_t leaf_value(const femu_rtdb_leaf_t *leaf) {
-  switch (leaf->kind) {
-    case FEMU_RTDB_LEAF_BOOL:
+  switch (femu_rtdb_value_leaf(leaf->kind)) {
+    case V_BOOL:
       return v_bool(leaf->boolean);
-    case FEMU_RTDB_LEAF_NUMBER:
+    case V_NUM:
       return v_num(femu_rtdb_number_as_f64(leaf->number));
     default:
       return v_str(leaf->text, leaf->text_len);
   }
-}
-
-/* Whether the official emulator takes the location as a path (eval.rs `is_valid_location`). */
-static bool valid_location(const val_t *snap) {
-  if (snap->depth > FEMU_RTDB_MAX_DEPTH || snap->len > FEMU_RTDB_MAX_PATH_BYTES) return false;
-  for (uint32_t k = 0U; k < snap->depth; k++) {
-    size_t start = 0U, len = 0U;
-    key_at(snap->text, snap->len, k, &start, &len);
-    bool last_priority = k + 1U == snap->depth && is_priority_key(snap->text + start, len);
-    if (!last_priority && femu_rtdb_validate_key(snap->text + start, len) != FEMU_RTDB_OK) return false;
-  }
-  return true;
 }
 
 /* --- JSON (`auth`, query bounds) --- */
@@ -740,11 +695,15 @@ static uint64_t json_cost(const femu_rtdb_json_t *json) {
   stack[n++] = json;
   while (n > 0U) {
     const femu_rtdb_json_t *value = stack[--n];
-    cost++;
-    size_t more = value->kind == FEMU_RTDB_JSON_ARRAY || value->kind == FEMU_RTDB_JSON_OBJECT ? value->count : 0U;
-    if (value->kind == FEMU_RTDB_JSON_STRING) cost += value->text_len;
-    if (n + more > cap) {
-      size_t grown = (n + more) * 2U;
+    cost = femu_rtdb_value_cost(cost, 1U);
+    size_t more = femu_rtdb_value_children(value->kind, value->count);
+    if (value->kind == FEMU_RTDB_JSON_STRING) cost = femu_rtdb_value_cost(cost, value->text_len);
+    size_t grown = femu_rtdb_value_stack(n, more, cap, SIZE_MAX / sizeof(*stack));
+    if (grown == 0U) {
+      free(stack);
+      return UINT64_MAX;
+    }
+    if (grown > cap) {
       const femu_rtdb_json_t **bigger = (const femu_rtdb_json_t **)realloc(stack, grown * sizeof(*stack));
       if (bigger == NULL) {
         free(stack);
@@ -757,7 +716,7 @@ static uint64_t json_cost(const femu_rtdb_json_t *json) {
       for (size_t i = 0U; i < value->count; i++) stack[n++] = value->items[i];
     } else if (value->kind == FEMU_RTDB_JSON_OBJECT) {
       for (size_t i = 0U; i < value->count; i++) {
-        cost += value->members[i].key_len;
+        cost = femu_rtdb_value_cost(cost, value->members[i].key_len);
         stack[n++] = value->members[i].value;
       }
     }
@@ -767,14 +726,14 @@ static uint64_t json_cost(const femu_rtdb_json_t *json) {
 }
 
 static val_t from_json_uncharged(const femu_rtdb_json_t *json) {
-  switch (json->kind) {
-    case FEMU_RTDB_JSON_NULL:
+  switch (femu_rtdb_value_json(json->kind, false, false)) {
+    case V_NULL:
       return v_of(V_NULL);
-    case FEMU_RTDB_JSON_BOOL:
+    case V_BOOL:
       return v_bool(json->boolean);
-    case FEMU_RTDB_JSON_NUMBER:
+    case V_NUM:
       return v_num(femu_rtdb_number_as_f64(json->number));
-    case FEMU_RTDB_JSON_STRING:
+    case V_STR:
       return v_str(json->text, json->text_len);
     default: {
       val_t v = v_of(V_JSON);
@@ -785,7 +744,7 @@ static val_t from_json_uncharged(const femu_rtdb_json_t *json) {
 }
 
 static bool from_json(eval_t *ev, const femu_rtdb_json_t *json, val_t *out) {
-  if (!charge(ev, json_cost(json))) return false;
+  if (!femu_rtdb_flow_charge(&ev->work, json_cost(json))) return false;
   *out = from_json_uncharged(json);
   return true;
 }
@@ -877,7 +836,7 @@ static bool value_units_text(eval_t *ev, const val_t *v, const uint16_t **out, s
 /* --- Operators (eval.rs `combine`) --- */
 
 static bool combine(eval_t *ev, femu_rtdb_rules_op_t op, const val_t *l, const val_t *r, val_t *out) {
-  if (!charge(ev, (uint64_t)text_len(l) + text_len(r))) return false;
+  if (!femu_rtdb_flow_charge(&ev->work, femu_rtdb_value_cost(text_len(l), text_len(r)))) return false;
   switch (op) {
     case FEMU_RTDB_RULES_OP_EQ:
       *out = v_bool(equal(l, r));
@@ -890,15 +849,16 @@ static bool combine(eval_t *ev, femu_rtdb_rules_op_t op, const val_t *l, const v
     case FEMU_RTDB_RULES_OP_GT:
     case FEMU_RTDB_RULES_OP_GE: {
       int ord;
-      if (l->kind == V_NUM && r->kind == V_NUM) {
+      uint8_t mode = femu_rtdb_value_order(l->kind, r->kind);
+      if (mode == FEMU_RTDB_VALUE_NUMBER) {
         if (isnan(l->num) || isnan(r->num)) {
           *out = v_bool(false);
           return true;
         }
         ord = l->num < r->num ? -1 : l->num > r->num ? 1 : 0;
-      } else if (l->kind == V_STR && r->kind == V_STR) {
+      } else if (mode == FEMU_RTDB_VALUE_BYTES) {
         ord = femu_rtdb_utf16_cmp(l->text, l->len, r->text, r->len);
-      } else if ((l->kind == V_STR || l->kind == V_UNITS) && (r->kind == V_STR || r->kind == V_UNITS)) {
+      } else if (mode == FEMU_RTDB_VALUE_UNITS) {
         const uint16_t *a = NULL, *b = NULL;
         size_t a_len = 0U, b_len = 0U;
         if (!units_of(ev, l, &a, &a_len) || !units_of(ev, r, &b, &b_len)) return false;
@@ -906,34 +866,31 @@ static bool combine(eval_t *ev, femu_rtdb_rules_op_t op, const val_t *l, const v
       } else {
         return false;
       }
-      bool result = op == FEMU_RTDB_RULES_OP_LT   ? ord < 0
-                    : op == FEMU_RTDB_RULES_OP_LE ? ord <= 0
-                    : op == FEMU_RTDB_RULES_OP_GT ? ord > 0
-                                                  : ord >= 0;
-      *out = v_bool(result);
+      *out = v_bool(femu_rtdb_value_relation(op, ord));
       return true;
     }
     case FEMU_RTDB_RULES_OP_ADD: {
-      if (l->kind == V_NUM && r->kind == V_NUM) {
+      uint8_t mode = femu_rtdb_value_add(l->kind, r->kind);
+      if (mode == FEMU_RTDB_VALUE_NUMBER) {
         *out = v_num(l->num + r->num);
         return true;
       }
-      if (l->kind == V_UNITS || r->kind == V_UNITS) {
+      if (mode == FEMU_RTDB_VALUE_UNITS) {
         const uint16_t *a = NULL, *b = NULL;
         size_t a_len = 0U, b_len = 0U;
         if (!value_units_text(ev, l, &a, &a_len) || !value_units_text(ev, r, &b, &b_len)) return false;
-        if (a_len + b_len > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
+        if (!femu_rtdb_transform_fits(a_len, b_len, 0U, FEMU_RTDB_RULES_MAX_STRING_UNITS)) return false;
         uint16_t *units = (uint16_t *)ev_alloc(ev, (a_len + b_len) * sizeof(uint16_t));
         if (units == NULL) return false;
         if (a_len > 0U) memcpy(units, a, a_len * sizeof(uint16_t));
         if (b_len > 0U) memcpy(units + a_len, b, b_len * sizeof(uint16_t));
         return from_units(ev, units, a_len + b_len, out);
       }
-      if (l->kind != V_STR && r->kind != V_STR) return false;
+      if (mode != FEMU_RTDB_VALUE_BYTES) return false;
       const uint8_t *a = NULL, *b = NULL;
       size_t a_len = 0U, b_len = 0U;
       if (!value_text(ev, l, &a, &a_len) || !value_text(ev, r, &b, &b_len)) return false;
-      if (a_len + b_len > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
+      if (!femu_rtdb_transform_fits(a_len, b_len, 0U, FEMU_RTDB_RULES_MAX_STRING_UNITS)) return false;
       uint8_t *text = (uint8_t *)ev_alloc(ev, a_len + b_len);
       if (text == NULL) return false;
       if (a_len > 0U) memcpy(text, a, a_len);
@@ -991,7 +948,7 @@ static bool member(eval_t *ev, const val_t *object, const uint8_t *name, size_t 
       if (json->kind == FEMU_RTDB_JSON_OBJECT) {
         if (name != NULL) {
           for (size_t i = 0U; i < json->count; i++) {
-            if (json->members[i].key_len == len && (len == 0U || memcmp(json->members[i].key, name, len) == 0)) {
+            if (femu_rtdb_bytes_is(json->members[i].key, json->members[i].key_len, name, len)) {
               return from_json(ev, json->members[i].value, out);
             }
           }
@@ -1001,7 +958,7 @@ static bool member(eval_t *ev, const val_t *object, const uint8_t *name, size_t 
       }
       /* An array is an object keyed by its indexes, read as `Integer.parseInt` reads them. */
       int32_t index = 0;
-      if (name != NULL && femu_rtdb_rules_java_int(name, len, &index) && index >= 0 && (size_t)index < json->count) {
+      if (name != NULL && femu_rtdb_rules_java_int(name, len, &index) && femu_rtdb_value_item(index, json->count)) {
         return from_json(ev, json->items[index], out);
       }
       *out = v_of(V_AUTH_EMPTY);
@@ -1009,7 +966,7 @@ static bool member(eval_t *ev, const val_t *object, const uint8_t *name, size_t 
     }
     case V_STR:
       if (name_is(name, len, "length")) {
-        if (!charge(ev, object->len)) return false;
+        if (!femu_rtdb_flow_charge(&ev->work, object->len)) return false;
         *out = v_num((double)utf16_count(object->text, object->len));
         return true;
       }
@@ -1038,23 +995,14 @@ static bool member(eval_t *ev, const val_t *object, const uint8_t *name, size_t 
 
 /* --- `query` (eval.rs:709-811) --- */
 
-#define ORDER_BY_KEY "$key"
-#define ORDER_BY_VALUE "$value"
-
-static val_t ordering_of(femu_rtdb_order_t order) {
-  const char *name = order == FEMU_RTDB_ORDER_KEY     ? ORDER_BY_KEY
-                     : order == FEMU_RTDB_ORDER_VALUE ? ORDER_BY_VALUE
-                                                      : FEMU_RTDB_PRIORITY_KEY;
-  return v_ordering((const uint8_t *)name, strlen(name));
-}
-
 static bool query_bound(eval_t *ev, const femu_rtdb_bound_t *bound, val_t *out) {
   if (bound == NULL) {
     *out = v_of(V_NULL);
     return true;
   }
-  if (!charge(ev, json_cost(bound->value))) return false;
-  if (bound->value->kind == FEMU_RTDB_JSON_NUMBER && !bound->value->number.is_double) {
+  if (!femu_rtdb_flow_charge(&ev->work, json_cost(bound->value))) return false;
+  bool is_double = bound->value->kind == FEMU_RTDB_JSON_NUMBER && bound->value->number.is_double;
+  if (femu_rtdb_value_json(bound->value->kind, true, is_double) == V_LONG) {
     *out = v_of(V_LONG);
     out->l = bound->value->number.i;
     return true;
@@ -1065,52 +1013,33 @@ static bool query_bound(eval_t *ev, const femu_rtdb_bound_t *bound, val_t *out) 
 
 static bool query_member(eval_t *ev, const uint8_t *name, size_t len, val_t *out) {
   const femu_rtdb_query_t *q = ev->query;
+  uint8_t member_id = name == NULL ? 0U : femu_rtdb_rules_query_name(name, len);
   if (q == NULL) {
-    if (name_is(name, len, "orderByKey")) {
-      *out = v_bool(ev->kind == FEMU_RTDB_READ_GET);
-    } else if (name_is(name, len, "orderByPriority")) {
-      *out = v_bool(ev->kind == FEMU_RTDB_READ_STREAM);
-    } else if (name_is(name, len, "orderByValue")) {
-      *out = v_bool(false);
-    } else if (name_is(name, len, "orderBy")) {
-      *out = ev->kind == FEMU_RTDB_READ_CHECK  ? v_of(V_NULL)
-             : ev->kind == FEMU_RTDB_READ_GET ? ordering_of(FEMU_RTDB_ORDER_KEY)
-                                              : ordering_of(FEMU_RTDB_ORDER_PRIORITY);
-    } else {
-      *out = v_of(V_NULL);
-    }
+    uint8_t mode = femu_rtdb_decision_default(member_id, ev->kind);
+    if (mode == FEMU_RTDB_QUERY_KEY) *out = ordering_of(FEMU_RTDB_ORDER_KEY);
+    else if (mode == FEMU_RTDB_QUERY_PRIORITY) *out = ordering_of(FEMU_RTDB_ORDER_PRIORITY);
+    else if (mode == FEMU_RTDB_QUERY_NULL) *out = v_of(V_NULL);
+    else *out = v_bool(mode == FEMU_RTDB_QUERY_TRUE);
     return true;
   }
-  const femu_rtdb_bound_t *start = q->start.present ? &q->start : NULL;
-  const femu_rtdb_bound_t *end = q->end.present && q->end.inclusive ? &q->end : NULL;
-  const femu_rtdb_bound_t *before = q->end.present && !q->end.inclusive ? &q->end : NULL;
-  const femu_rtdb_bound_t *equal_to = start != NULL && end != NULL && json_equal(start->value, end->value) ? start : NULL;
-  if (name_is(name, len, "orderByKey")) {
-    *out = v_bool(q->order == FEMU_RTDB_ORDER_KEY);
-  } else if (name_is(name, len, "orderByValue")) {
-    *out = v_bool(q->order == FEMU_RTDB_ORDER_VALUE);
-  } else if (name_is(name, len, "orderByPriority")) {
-    *out = v_bool(q->order == FEMU_RTDB_ORDER_PRIORITY);
-  } else if (name_is(name, len, "orderByChild") || name_is(name, len, "orderBy")) {
+  uint8_t order = femu_rtdb_decision_order(member_id, q->order);
+  if (order != FEMU_RTDB_QUERY_NULL) {
+    *out = v_bool(order == FEMU_RTDB_QUERY_TRUE);
+  } else if (member_id == FEMU_RTDB_QNAME_ORDER_BY_CHILD || member_id == FEMU_RTDB_QNAME_ORDER_BY) {
     if (q->order == FEMU_RTDB_ORDER_CHILD) {
-      if (!charge(ev, (uint64_t)q->child.len + q->child.depth)) return false;
+      if (!femu_rtdb_flow_charge(&ev->work, (uint64_t)q->child.len + q->child.depth)) return false;
       *out = v_ordering(q->child.text, q->child.len);
     } else {
-      *out = name_is(name, len, "orderBy") ? ordering_of(q->order) : v_of(V_NULL);
+      *out = member_id == FEMU_RTDB_QNAME_ORDER_BY ? ordering_of(q->order) : v_of(V_NULL);
     }
-  } else if (name_is(name, len, "equalTo")) {
-    return query_bound(ev, equal_to, out);
-  } else if (name_is(name, len, "startAt")) {
-    return query_bound(ev, start, out);
-  } else if (name_is(name, len, "endAt")) {
-    return query_bound(ev, end, out);
-  } else if (name_is(name, len, "endBefore")) {
-    return query_bound(ev, before, out);
-  } else if (name_is(name, len, "limitToFirst")) {
-    *out = q->limit_kind == FEMU_RTDB_LIMIT_FIRST ? v_num((double)q->limit) : v_of(V_NULL);
-  } else if (name_is(name, len, "limitToLast")) {
-    *out = q->limit_kind == FEMU_RTDB_LIMIT_LAST ? v_num((double)q->limit) : v_of(V_NULL);
+  } else if (femu_rtdb_decision_limit(member_id, q->limit_kind)) {
+    *out = v_num((double)q->limit);
   } else {
+    bool inclusive = q->end.present && q->end.inclusive;
+    bool equal_to = member_id == FEMU_RTDB_QNAME_EQUAL_TO && q->start.present && inclusive && json_equal(q->start.value, q->end.value);
+    uint8_t bound = femu_rtdb_decision_bound(member_id, q->start.present, q->end.present, inclusive, equal_to);
+    if (bound == FEMU_RTDB_QUERY_BEGIN) return query_bound(ev, &q->start, out);
+    if (bound == FEMU_RTDB_QUERY_END) return query_bound(ev, &q->end, out);
     *out = v_of(V_NULL);
   }
   return true;
@@ -1119,18 +1048,20 @@ static bool query_member(eval_t *ev, const uint8_t *name, size_t len, val_t *out
 /* The keys of a path `isOrderByChild()` names: segments between slashes, empty ones dropped, each a valid key; none,
  * `.info` first, more than the depth limit or an invalid key is an error (eval.rs `ordering_path`). */
 static bool ordering_path(eval_t *ev, const uint8_t *text, size_t len, val_t *out, uint32_t *depth) {
-  uint8_t *joined = (uint8_t *)ev_alloc(ev, len + 1U);
+  size_t cap = femu_rtdb_rules_terminated(len, 0U, SIZE_MAX);
+  uint8_t *joined = cap == 0U ? NULL : (uint8_t *)ev_alloc(ev, cap);
   if (joined == NULL) return false;
   size_t w = 0U;
   uint32_t keys = 0U;
   for (size_t i = 0U; i < len;) {
-    size_t end = i;
-    while (end < len && text[end] != '/') end++;
+    size_t end = key_end(text, len, i);
     if (end > i) {
-      if (keys == 0U && end - i == 5U && memcmp(text + i, FEMU_RTDB_INFO_KEY, 5U) == 0) return false;
+      if (femu_rtdb_access_info(text + i, end - i, keys)) return false;
+      size_t next = femu_rtdb_access_join(w, keys, end - i, cap);
+      if (next == 0U) return false;
       if (keys > 0U) joined[w++] = '/';
       memcpy(joined + w, text + i, end - i);
-      w += end - i;
+      w = next;
       keys++;
     }
     i = end + 1U;
@@ -1154,27 +1085,26 @@ static bool snapshot_call(eval_t *ev, const val_t *snap, femu_rtdb_rules_method_
   switch (m) {
     case FEMU_RTDB_RULES_M_VAL: {
       located_t at = locate(ev, snap);
-      if (at.kind == LOC_ABSENT) {
+      uint8_t value = femu_rtdb_access_value(at.kind, at.info.has_children);
+      if (value == FEMU_RTDB_ACCESS_EMPTY) {
         *out = v_of(V_NULL);
-      } else if (at.kind == LOC_PRIORITY) {
+      } else if (value == FEMU_RTDB_ACCESS_PRIORITY) {
         *out = leaf_value(&at.leaf);
-      } else if (!at.info.has_children) {
+      } else if (value == FEMU_RTDB_ACCESS_LEAF) {
         *out = leaf_value(&at.info.leaf);
       } else {
         *out = v_of(V_SENTINEL);
       }
-      return charge(ev, text_len(out));
+      return femu_rtdb_flow_charge(&ev->work, text_len(out));
     }
     case FEMU_RTDB_RULES_M_CHILD:
       if (n < 1U || !path_text(ev, &args[0], &path, &path_len)) return false;
       return snap_child(ev, snap, path, path_len, out);
     case FEMU_RTDB_RULES_M_PARENT: {
-      if (!charge(ev, path_cost(snap))) return false;
+      if (!femu_rtdb_flow_charge(&ev->work, path_cost(snap))) return false;
       if (snap->depth == 0U) return false;
-      size_t cut = snap->len;
-      while (cut > 0U && snap->text[cut - 1U] != '/') cut--;
       *out = *snap;
-      out->len = cut > 0U ? cut - 1U : 0U;
+      out->len = femu_rtdb_access_parent(snap->text, snap->len);
       out->depth = snap->depth - 1U;
       return true;
     }
@@ -1210,7 +1140,7 @@ static bool snapshot_call(eval_t *ev, const val_t *snap, femu_rtdb_rules_method_
       return true;
     }
     case FEMU_RTDB_RULES_M_GET_PRIORITY: {
-      if (!valid_location(snap)) return false;
+      if (!valid_location(snap->text, snap->len, snap->depth)) return false;
       located_t at = locate(ev, snap);
       if (at.kind != LOC_NODE || at.info.priority.kind == FEMU_RTDB_PRIORITY_NONE) {
         *out = v_of(V_NULL);
@@ -1218,7 +1148,7 @@ static bool snapshot_call(eval_t *ev, const val_t *snap, femu_rtdb_rules_method_
       }
       const femu_rtdb_priority_t *priority = &at.info.priority;
       if (priority->kind == FEMU_RTDB_PRIORITY_STRING) {
-        if (!charge(ev, priority->text_len)) return false;
+        if (!femu_rtdb_flow_charge(&ev->work, priority->text_len)) return false;
         *out = v_str(priority->text, priority->text_len);
       } else if (!priority->number.is_double) {
         *out = v_of(V_LONG);
@@ -1232,13 +1162,10 @@ static bool snapshot_call(eval_t *ev, const val_t *snap, femu_rtdb_rules_method_
     case FEMU_RTDB_RULES_M_IS_STRING:
     case FEMU_RTDB_RULES_M_IS_BOOLEAN: {
       located_t at = locate(ev, snap);
-      const femu_rtdb_leaf_t *leaf = at.kind == LOC_PRIORITY                      ? &at.leaf
-                                     : at.kind == LOC_NODE && !at.info.has_children ? &at.info.leaf
-                                                                                    : NULL;
-      femu_rtdb_leaf_kind_t want = m == FEMU_RTDB_RULES_M_IS_NUMBER   ? FEMU_RTDB_LEAF_NUMBER
-                                   : m == FEMU_RTDB_RULES_M_IS_STRING ? FEMU_RTDB_LEAF_STRING
-                                                                      : FEMU_RTDB_LEAF_BOOL;
-      *out = v_bool(leaf != NULL && leaf->kind == want);
+      uint8_t value = femu_rtdb_access_value(at.kind, at.info.has_children);
+      const femu_rtdb_leaf_t *leaf = value == FEMU_RTDB_ACCESS_PRIORITY ? &at.leaf :
+                                     value == FEMU_RTDB_ACCESS_LEAF ? &at.info.leaf : NULL;
+      *out = v_bool(leaf != NULL && femu_rtdb_access_type(m, leaf->kind));
       return true;
     }
     default:
@@ -1248,46 +1175,36 @@ static bool snapshot_call(eval_t *ev, const val_t *snap, femu_rtdb_rules_method_
 
 /* `http.encodeURL(s)`: Java's `URLEncoder.encode(s, "UTF-8")` with `%20` for a space; a lone surrogate as `?`. */
 static bool encode_url(eval_t *ev, const uint16_t *units, size_t n, val_t *out) {
-  if (!charge(ev, n)) return false;
+  if (!femu_rtdb_flow_charge(&ev->work, n)) return false;
   size_t size = 0U;
-  for (int pass = 0; pass < 2; pass++) {
-    uint8_t *text = NULL;
-    if (pass == 1) {
-      if (size > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
-      text = (uint8_t *)ev_alloc(ev, size);
-      if (text == NULL) return false;
-    }
-    size_t w = 0U;
-    for (size_t i = 0U; i < n;) {
-      size_t width;
-      uint32_t c = femu_rtdb_eval_unit_point(units, n, i, &width);
-      i += width;
-      if (femu_rtdb_eval_url_kept(c)) {
-        if (text != NULL) text[w] = (uint8_t)c;
-        w++;
-      } else if (c == ' ') {
-        if (text != NULL) memcpy(text + w, "%20", 3U);
+  for (size_t i = 0U; i < n;) {
+    size_t width;
+    uint32_t c = femu_rtdb_eval_unit_point(units, n, i, &width);
+    i += width;
+    size_t extra = femu_rtdb_transform_url_width(c);
+    if (!femu_rtdb_transform_fits(size, extra, 0U, FEMU_RTDB_RULES_MAX_STRING_UNITS)) return false;
+    size += extra;
+  }
+  uint8_t *text = (uint8_t *)ev_alloc(ev, size);
+  if (text == NULL) return false;
+  size_t w = 0U;
+  for (size_t i = 0U; i < n;) {
+    size_t width;
+    uint32_t c = femu_rtdb_eval_unit_point(units, n, i, &width);
+    i += width;
+    if (femu_rtdb_eval_url_kept(c)) {
+      text[w++] = (uint8_t)c;
+    } else {
+      uint8_t bytes[4];
+      size_t nb = utf8_put(bytes, c);
+      for (size_t k = 0U; k < nb; k++) {
+        femu_rtdb_transform_url_byte(bytes[k], text + w);
         w += 3U;
-      } else {
-        uint8_t bytes[4];
-        size_t nb = utf8_put(bytes, c);
-        for (size_t k = 0U; k < nb; k++) {
-          if (text != NULL) {
-            text[w] = '%';
-            text[w + 1U] = femu_rtdb_eval_hex_upper(bytes[k] / 16U);
-            text[w + 2U] = femu_rtdb_eval_hex_upper(bytes[k] % 16U);
-          }
-          w += 3U;
-        }
       }
     }
-    if (pass == 0) {
-      size = w;
-    } else {
-      if (!charge(ev, w)) return false;
-      *out = v_str(text, w);
-    }
   }
+  if (!femu_rtdb_flow_charge(&ev->work, w)) return false;
+  *out = v_str(text, w);
   return true;
 }
 
@@ -1295,8 +1212,8 @@ static bool encode_url(eval_t *ev, const uint16_t *units, size_t n, val_t *out) 
 static bool units_replace(eval_t *ev, const uint16_t *s, size_t n, const uint16_t *from, size_t from_len,
                           const uint16_t *to, size_t to_len, val_t *out) {
   if (from_len == 0U) {
-    if ((n + 1U) * to_len + n > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
-    size_t total = (n + 1U) * to_len + n;
+    size_t total;
+    if (n == SIZE_MAX || !femu_rtdb_transform_size(n, n + 1U, to_len, FEMU_RTDB_RULES_MAX_STRING_UNITS, &total)) return false;
     uint16_t *result = (uint16_t *)ev_alloc(ev, total * sizeof(uint16_t));
     if (result == NULL) return false;
     size_t w = 0U;
@@ -1305,11 +1222,14 @@ static bool units_replace(eval_t *ev, const uint16_t *s, size_t n, const uint16_
       w += to_len;
       if (i < n) result[w++] = s[i];
     }
-    if (!charge(ev, w)) return false;
+    if (!femu_rtdb_flow_charge(&ev->work, w)) return false;
     return from_units(ev, result, w, out);
   }
   /* Two passes: the size, then the copy. */
-  size_t *table = NULL;
+  size_t bytes = femu_rtdb_file_array_bytes(from_len, sizeof(femu_rtdb_match_border_t), SIZE_MAX);
+  femu_rtdb_match_border_t *table = bytes == 0U ? NULL : ev_alloc(ev, bytes);
+  if (table == NULL) return false;
+  femu_rtdb_match_units_table(from, from_len, table);
   size_t total = 0U;
   for (int pass = 0; pass < 2; pass++) {
     uint16_t *result = NULL;
@@ -1319,11 +1239,9 @@ static bool units_replace(eval_t *ev, const uint16_t *s, size_t n, const uint16_
     }
     size_t w = 0U, rest = 0U;
     for (;;) {
-      size_t at = 0U;
-      bool found = false;
-      if (!search_units(ev, s + rest, n - rest, from, from_len, &table, &at, &found)) return false;
-      if (!found) break;
-      if (w + at + to_len > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
+      size_t at = search_units(s + rest, n - rest, from, from_len, table);
+      if (at == n - rest) break;
+      if (!femu_rtdb_transform_fits(w, at, to_len, FEMU_RTDB_RULES_MAX_STRING_UNITS)) return false;
       if (result != NULL) {
         if (at > 0U) memcpy(result + w, s + rest, at * sizeof(uint16_t));
         if (to_len > 0U) memcpy(result + w + at, to, to_len * sizeof(uint16_t));
@@ -1331,13 +1249,13 @@ static bool units_replace(eval_t *ev, const uint16_t *s, size_t n, const uint16_
       w += at + to_len;
       rest += at + from_len;
     }
-    if (w + (n - rest) > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
+    if (!femu_rtdb_transform_fits(w, n - rest, 0U, FEMU_RTDB_RULES_MAX_STRING_UNITS)) return false;
     if (result != NULL && n > rest) memcpy(result + w, s + rest, (n - rest) * sizeof(uint16_t));
     w += n - rest;
     if (pass == 0) {
       total = w;
     } else {
-      if (!charge(ev, w)) return false;
+      if (!femu_rtdb_flow_charge(&ev->work, w)) return false;
       return from_units(ev, result, w, out);
     }
   }
@@ -1347,7 +1265,8 @@ static bool units_replace(eval_t *ev, const uint16_t *s, size_t n, const uint16_
 /* The case change of units, run by run between lone surrogates (eval.rs `units_call`). */
 static bool units_case(eval_t *ev, const uint16_t *s, size_t n, bool lower, val_t *out) {
   uint16_t *result = (uint16_t *)ev_alloc(ev, 1U);
-  uint32_t *run = (uint32_t *)ev_alloc(ev, (n + 1U) * sizeof(uint32_t));
+  size_t slots = femu_rtdb_rules_terminated(n, 0U, SIZE_MAX / sizeof(uint32_t));
+  uint32_t *run = slots == 0U ? NULL : (uint32_t *)ev_alloc(ev, slots * sizeof(*run));
   if (result == NULL || run == NULL) return false;
   /* The pieces are gathered in a list of (units, length) and joined at the end. */
   size_t piece_cap = 8U, pieces = 0U, total = 0U;
@@ -1359,26 +1278,28 @@ static bool units_case(eval_t *ev, const uint16_t *s, size_t n, bool lower, val_
     bool lone = false;
     if (i < n) {
       uint32_t u = s[i];
-      if (u >= 0xD800U && u <= 0xDBFFU && i + 1U < n && s[i + 1U] >= 0xDC00U && s[i + 1U] <= 0xDFFFU) {
-        run[run_len++] = 0x10000U + ((u - 0xD800U) << 10) + ((uint32_t)s[i + 1U] - 0xDC00U);
+      uint8_t kind = femu_rtdb_lexer_units(s, n, i);
+      if (kind == FEMU_RTDB_LEX_PAIR) {
+        run[run_len++] = femu_rtdb_rules_surrogate_pair(u, s[i + 1U]);
         i++;
         continue;
       }
-      if (u < 0xD800U || u > 0xDFFFU) {
+      if (kind == FEMU_RTDB_LEX_SCALAR) {
         run[run_len++] = u;
         continue;
       }
       lone = true;
     }
     /* The run ends: at a lone surrogate (which is then kept as it is) or at the end. */
-    size_t reserved = lone ? 1U : 0U;
-    if (total + reserved > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
-    size_t room = FEMU_RTDB_RULES_MAX_STRING_UNITS - total - reserved;
+    size_t room;
+    if (!femu_rtdb_transform_room(total, lone, FEMU_RTDB_RULES_MAX_STRING_UNITS, &room)) return false;
     void *converted = NULL;
     size_t converted_len = 0U;
     if (!case_change(ev, run, run_len, lower, room, true, &converted, &converted_len)) return false;
-    if (pieces + 2U > piece_cap) {
-      size_t grown = piece_cap * 2U;
+    size_t slot_size = sizeof(*piece_units) > sizeof(*piece_len) ? sizeof(*piece_units) : sizeof(*piece_len);
+    size_t grown = femu_rtdb_transform_pieces(pieces, piece_cap, SIZE_MAX / slot_size);
+    if (grown == 0U) return false;
+    if (grown > piece_cap) {
       const uint16_t **u2 = (const uint16_t **)ev_alloc(ev, grown * sizeof(*u2));
       size_t *l2 = (size_t *)ev_alloc(ev, grown * sizeof(size_t));
       if (u2 == NULL || l2 == NULL) return false;
@@ -1405,7 +1326,7 @@ static bool units_case(eval_t *ev, const uint16_t *s, size_t n, bool lower, val_
     if (piece_len[k] > 0U) memcpy(result + w, piece_units[k], piece_len[k] * sizeof(uint16_t));
     w += piece_len[k];
   }
-  if (!charge(ev, w)) return false;
+  if (!femu_rtdb_flow_charge(&ev->work, w)) return false;
   return from_units(ev, result, w, out);
 }
 
@@ -1417,19 +1338,24 @@ static bool units_call(eval_t *ev, const uint16_t *s, size_t n, femu_rtdb_rules_
   switch (m) {
     case FEMU_RTDB_RULES_M_CONTAINS: {
       if (count < 1U || !units_of(ev, &args[0], &a, &a_len)) return false;
-      size_t *table = NULL, at = 0U;
-      bool found = false;
-      if (!search_units(ev, s, n, a, a_len, &table, &at, &found)) return false;
-      *out = v_bool(found);
+      if (a_len == 0U) {
+        *out = v_bool(true);
+        return true;
+      }
+      size_t bytes = femu_rtdb_file_array_bytes(a_len, sizeof(femu_rtdb_match_border_t), SIZE_MAX);
+      femu_rtdb_match_border_t *table = bytes == 0U ? NULL : ev_alloc(ev, bytes);
+      if (table == NULL) return false;
+      femu_rtdb_match_units_table(a, a_len, table);
+      *out = v_bool(search_units(s, n, a, a_len, table) < n);
       return true;
     }
     case FEMU_RTDB_RULES_M_BEGINS_WITH:
       if (count < 1U || !units_of(ev, &args[0], &a, &a_len)) return false;
-      *out = v_bool(a_len <= n && (a_len == 0U || memcmp(s, a, a_len * sizeof(uint16_t)) == 0));
+      *out = v_bool(femu_rtdb_transform_units_edge(s, n, a, a_len, false));
       return true;
     case FEMU_RTDB_RULES_M_ENDS_WITH:
       if (count < 1U || !units_of(ev, &args[0], &a, &a_len)) return false;
-      *out = v_bool(a_len <= n && (a_len == 0U || memcmp(s + n - a_len, a, a_len * sizeof(uint16_t)) == 0));
+      *out = v_bool(femu_rtdb_transform_units_edge(s, n, a, a_len, true));
       return true;
     case FEMU_RTDB_RULES_M_REPLACE:
       if (count < 2U || !units_of(ev, &args[0], &a, &a_len) || !units_of(ev, &args[1], &b, &b_len)) return false;
@@ -1447,12 +1373,9 @@ static bool units_call(eval_t *ev, const uint16_t *s, size_t n, femu_rtdb_rules_
 static bool str_replace(eval_t *ev, const uint8_t *s, size_t n, const uint8_t *from, size_t from_len,
                         const uint8_t *to, size_t to_len, val_t *out) {
   if (from_len == 0U) {
-    size_t chars = 0U;
-    for (size_t i = 0U; i < n; i++) {
-      if ((s[i] & 0xC0U) != 0x80U) chars++;
-    }
-    if ((chars + 1U) * to_len + n > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
-    size_t total = (chars + 1U) * to_len + n;
+    size_t chars = femu_rtdb_transform_starts(s, n);
+    size_t total;
+    if (chars == SIZE_MAX || !femu_rtdb_transform_size(n, chars + 1U, to_len, FEMU_RTDB_RULES_MAX_STRING_UNITS, &total)) return false;
     uint8_t *result = (uint8_t *)ev_alloc(ev, total);
     if (result == NULL) return false;
     size_t w = 0U;
@@ -1466,33 +1389,32 @@ static bool str_replace(eval_t *ev, const uint8_t *s, size_t n, const uint8_t *f
       w += next - at;
       at = next;
     }
-    if (!charge(ev, w)) return false;
+    if (!femu_rtdb_flow_charge(&ev->work, w)) return false;
     *out = v_str(result, w);
     return true;
   }
-  size_t *table = NULL;
+  size_t bytes = femu_rtdb_file_array_bytes(from_len, sizeof(femu_rtdb_match_border_t), SIZE_MAX);
+  femu_rtdb_match_border_t *table = bytes == 0U ? NULL : ev_alloc(ev, bytes);
+  if (table == NULL) return false;
+  femu_rtdb_match_bytes_table(from, from_len, table);
   size_t found_count = 0U;
   for (size_t rest = 0U;;) {
-    size_t at = 0U;
-    bool found = false;
-    if (!search_bytes(ev, s + rest, n - rest, from, from_len, &table, &at, &found)) return false;
-    if (!found) break;
+    size_t at = search_bytes(s + rest, n - rest, from, from_len, table);
+    if (at == n - rest) break;
     found_count++;
     rest += at + from_len;
   }
-  /* (found * to + n) - found * from, saturating at 0: from_len <= n here when anything was found. */
-  uint64_t grown = (uint64_t)found_count * to_len + n;
-  uint64_t removed = (uint64_t)found_count * from_len;
-  if (grown - (removed < grown ? removed : grown) > FEMU_RTDB_RULES_MAX_STRING_UNITS) return false;
-  size_t total = (size_t)(grown - removed);
+  /* Each search resumes past its preceding match, so their removed spans never overlap. */
+  if (found_count > n / from_len) return false;
+  size_t keep = n - found_count * from_len;
+  size_t total;
+  if (!femu_rtdb_transform_size(keep, found_count, to_len, FEMU_RTDB_RULES_MAX_STRING_UNITS, &total)) return false;
   uint8_t *result = (uint8_t *)ev_alloc(ev, total);
   if (result == NULL) return false;
   size_t w = 0U, rest = 0U;
   for (;;) {
-    size_t at = 0U;
-    bool found = false;
-    if (!search_bytes(ev, s + rest, n - rest, from, from_len, &table, &at, &found)) return false;
-    if (!found) break;
+    size_t at = search_bytes(s + rest, n - rest, from, from_len, table);
+    if (at == n - rest) break;
     if (at > 0U) memcpy(result + w, s + rest, at);
     if (to_len > 0U) memcpy(result + w + at, to, to_len);
     w += at + to_len;
@@ -1500,7 +1422,7 @@ static bool str_replace(eval_t *ev, const uint8_t *s, size_t n, const uint8_t *f
   }
   if (n > rest) memcpy(result + w, s + rest, n - rest);
   w += n - rest;
-  if (!charge(ev, w)) return false;
+  if (!femu_rtdb_flow_charge(&ev->work, w)) return false;
   *out = v_str(result, w);
   return true;
 }
@@ -1509,15 +1431,16 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
                  val_t *out) {
   if (object->kind == V_STR || object->kind == V_UNITS) {
     uint64_t amount = text_len(object);
-    for (size_t i = 0U; i < count; i++) amount += text_len(&args[i]);
-    if (!charge(ev, amount)) return false;
+    for (size_t i = 0U; i < count; i++) amount = femu_rtdb_value_cost(amount, text_len(&args[i]));
+    if (!femu_rtdb_flow_charge(&ev->work, amount)) return false;
     if (m == FEMU_RTDB_RULES_M_MATCHES) {
       if (count != 1U || args[0].kind != V_REGEX || !args[0].node) return false;
       const femu_rtdb_rules_expr_t *pattern = args[0].node;
       const uint8_t *src = args[0].text;
       size_t len = pattern->text_len;
-      if (len > SIZE_MAX / sizeof(uint32_t) - 1U || !charge(ev, len)) return false;
-      uint32_t *codepoints = ev_alloc(ev, (len + 1U) * sizeof(uint32_t));
+      size_t slots = femu_rtdb_rules_terminated(len, 0U, SIZE_MAX / sizeof(uint32_t));
+      if (slots == 0U || !femu_rtdb_flow_charge(&ev->work, len)) return false;
+      uint32_t *codepoints = ev_alloc(ev, slots * sizeof(*codepoints));
       if (!codepoints) return false;
       size_t count_cp = 0;
       bool escaped = false, in_class = false;
@@ -1528,17 +1451,15 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
         if (!ev->who->jar_dialect) {
           if (pattern->boolean && c > 127U) return false;
           if (escaped) {
-            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-                (c >= 'a' && c <= 'z' && c != 'd' && c != 'w') || (in_class && c == '\\')) return false;
+            if (!femu_rtdb_transform_strict_escape(c, in_class)) return false;
             escaped = false;
           } else if (c == '\\') escaped = true;
           else if (c == '[') {
-            if (i + 1U < len && src[i] == '[' && src[i+1] == ':') return false;
+            if (femu_rtdb_transform_posix(src, len, i)) return false;
             in_class = true;
           } else if (c == ']') in_class = false;
         } else {
-          if (escaped && (c == '\r' || c == 0x2028U || c == 0x2029U)) c = '\n';
-          escaped = !escaped && c == '\\';
+          c = femu_rtdb_transform_emulator(c, &escaped);
         }
         codepoints[count_cp++] = c;
       }
@@ -1549,7 +1470,7 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
       if (!units_of(ev, object, &units, &n) ||
           !femu_rtdb_rules_regex_match(codepoints, count_cp, pattern->boolean, !ev->who->jar_dialect,
                                        units, n, &matched, &work) ||
-          !charge(ev, work)) return false;
+          !femu_rtdb_flow_charge(&ev->work, work)) return false;
       *out = v_bool(matched);
       return true;
     }
@@ -1564,7 +1485,7 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
       val_t keys;
       uint32_t depth = 0U;
       if (!path_text(ev, &args[0], &text, &len) || !ordering_path(ev, text, len, &keys, &depth)) return false;
-      if (!charge(ev, (uint64_t)keys.len - (depth - 1U) + depth)) return false;
+      if (!femu_rtdb_flow_charge(&ev->work, (uint64_t)keys.len - (depth - 1U) + depth)) return false;
       val_t ordering;
       if (!query_member(ev, (const uint8_t *)"orderBy", 7U, &ordering)) return false;
       *out = v_bool(equal(&ordering, &keys));
@@ -1581,8 +1502,8 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
     case V_STR: {
       bool units_argument = false;
       for (size_t i = 0U; i < count; i++) units_argument |= args[i].kind == V_UNITS;
-      bool split_pair = m == FEMU_RTDB_RULES_M_REPLACE && count >= 2U && args[0].kind == V_STR &&
-                        args[1].kind == V_STR && args[0].len == 0U && has_astral(object->text, object->len);
+      bool split_pair = count >= 2U && femu_rtdb_value_split(m, args[0].kind, args[1].kind, args[0].len) &&
+                        has_astral(object->text, object->len);
       if (units_argument || split_pair) {
         const uint16_t *units = NULL;
         size_t n = 0U;
@@ -1594,27 +1515,32 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
       switch (m) {
         case FEMU_RTDB_RULES_M_CONTAINS: {
           if (count < 1U || args[0].kind != V_STR) return false;
-          size_t *table = NULL, at = 0U;
-          bool found = false;
-          if (!search_bytes(ev, s, n, args[0].text, args[0].len, &table, &at, &found)) return false;
-          *out = v_bool(found);
+          if (args[0].len == 0U) {
+            *out = v_bool(true);
+            return true;
+          }
+          size_t bytes = femu_rtdb_file_array_bytes(args[0].len, sizeof(femu_rtdb_match_border_t), SIZE_MAX);
+          femu_rtdb_match_border_t *table = bytes == 0U ? NULL : ev_alloc(ev, bytes);
+          if (table == NULL) return false;
+          femu_rtdb_match_bytes_table(args[0].text, args[0].len, table);
+          *out = v_bool(search_bytes(s, n, args[0].text, args[0].len, table) < n);
           return true;
         }
         case FEMU_RTDB_RULES_M_BEGINS_WITH:
           if (count < 1U || args[0].kind != V_STR) return false;
-          *out = v_bool(args[0].len <= n && (args[0].len == 0U || memcmp(s, args[0].text, args[0].len) == 0));
+          *out = v_bool(femu_rtdb_transform_bytes_edge(s, n, args[0].text, args[0].len, false));
           return true;
         case FEMU_RTDB_RULES_M_ENDS_WITH:
           if (count < 1U || args[0].kind != V_STR) return false;
-          *out = v_bool(args[0].len <= n &&
-                        (args[0].len == 0U || memcmp(s + n - args[0].len, args[0].text, args[0].len) == 0));
+          *out = v_bool(femu_rtdb_transform_bytes_edge(s, n, args[0].text, args[0].len, true));
           return true;
         case FEMU_RTDB_RULES_M_REPLACE:
           if (count < 2U || args[0].kind != V_STR || args[1].kind != V_STR) return false;
           return str_replace(ev, s, n, args[0].text, args[0].len, args[1].text, args[1].len, out);
         case FEMU_RTDB_RULES_M_TO_LOWER_CASE:
         case FEMU_RTDB_RULES_M_TO_UPPER_CASE: {
-          uint32_t *cps = (uint32_t *)ev_alloc(ev, (n + 1U) * sizeof(uint32_t));
+          size_t slots = femu_rtdb_rules_terminated(n, 0U, SIZE_MAX / sizeof(uint32_t));
+          uint32_t *cps = slots == 0U ? NULL : (uint32_t *)ev_alloc(ev, slots * sizeof(*cps));
           if (cps == NULL) return false;
           size_t points = 0U;
           for (size_t at = 0U; at < n;) cps[points++] = femu_rtdb_eval_utf8_next(s, n, &at);
@@ -1624,7 +1550,7 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
                            false, &converted, &converted_len)) {
             return false;
           }
-          if (!charge(ev, converted_len)) return false;
+          if (!femu_rtdb_flow_charge(&ev->work, converted_len)) return false;
           *out = v_str((const uint8_t *)converted, converted_len);
           return true;
         }
@@ -1639,70 +1565,64 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
 
 /* --- Expressions (eval.rs `eval_inner`) --- */
 
-static const femu_rtdb_rules_expr_t *node_at_index(const eval_t *ev, uint32_t index) {
-  return &ev->rule->nodes[index];
-}
-
-static const uint8_t *node_text(const eval_t *ev, const femu_rtdb_rules_expr_t *node) {
-  return ev->rule->pool + node->text_off;
-}
-
 static bool eval(eval_t *ev, uint32_t index, val_t *out);
 
 static bool variable(eval_t *ev, const uint8_t *name, size_t len, val_t *out) {
-  if (name_is(name, len, "auth")) {
+  uint8_t id = name == NULL ? 0U : femu_rtdb_rules_variable_name(name, len);
+  if (id == FEMU_RTDB_VAR_AUTH) {
     const femu_rtdb_json_t *auth = ev->who->auth;
-    if (auth == NULL || auth->kind == FEMU_RTDB_JSON_NULL) {
+    uint8_t mode = femu_rtdb_value_auth(auth == NULL ? FEMU_RTDB_JSON_NULL : auth->kind);
+    if (mode == V_AUTH_EMPTY) {
       *out = v_of(V_AUTH_EMPTY);
       return true;
     }
-    if (auth->kind == FEMU_RTDB_JSON_OBJECT || auth->kind == FEMU_RTDB_JSON_ARRAY) {
-      if (!charge(ev, ev->auth_cost)) return false;
+    if (mode == V_AUTH) {
+      if (!femu_rtdb_flow_charge(&ev->work, ev->auth_cost)) return false;
       *out = v_of(V_AUTH);
       out->json = auth;
       return true;
     }
     return from_json(ev, auth, out);
   }
-  if (name_is(name, len, "now")) {
+  if (id == FEMU_RTDB_VAR_NOW) {
     *out = v_num((double)ev->who->now);
     return true;
   }
-  if (name_is(name, len, "root") || name_is(name, len, "data") || name_is(name, len, "newData")) {
-    bool is_new = name_is(name, len, "newData");
-    if (is_new && !ev->has_new) return false;
+  uint8_t snapshot = femu_rtdb_decision_snapshot(id, ev->has_new);
+  if (snapshot == FEMU_RTDB_SNAPSHOT_INVALID) return false;
+  if (snapshot != FEMU_RTDB_SNAPSHOT_OTHER) {
     *out = v_of(V_SNAP);
-    out->version = is_new ? 1U : 0U;
-    if (!name_is(name, len, "root")) {
+    out->version = snapshot == FEMU_RTDB_SNAPSHOT_AFTER ? 1U : 0U;
+    if (snapshot != FEMU_RTDB_SNAPSHOT_ROOT) {
       out->text = ev->at;
       out->len = ev->at_len;
       out->depth = ev->at_depth;
     }
     return true;
   }
-  if (name_is(name, len, "query")) {
+  if (id == FEMU_RTDB_VAR_QUERY) {
     *out = v_of(V_QUERY);
     return true;
   }
-  if (name_is(name, len, "http")) {
+  if (id == FEMU_RTDB_VAR_HTTP) {
     *out = v_of(V_HTTP);
     return true;
   }
-  if (name_is(name, len, "OrderByKey")) {
+  if (id == FEMU_RTDB_VAR_ORDER_BY_KEY) {
     *out = ordering_of(FEMU_RTDB_ORDER_KEY);
     return true;
   }
-  if (name_is(name, len, "OrderByValue")) {
+  if (id == FEMU_RTDB_VAR_ORDER_BY_VALUE) {
     *out = ordering_of(FEMU_RTDB_ORDER_VALUE);
     return true;
   }
-  if (name_is(name, len, "OrderByPriority")) {
+  if (id == FEMU_RTDB_VAR_ORDER_BY_PRIORITY) {
     *out = ordering_of(FEMU_RTDB_ORDER_PRIORITY);
     return true;
   }
   for (size_t i = ev->binding_count; i > 0U; i--) {
     const binding_t *b = &ev->bindings[i - 1U];
-    if (b->name_len == len && memcmp(b->name, name, len) == 0) {
+    if (femu_rtdb_bytes_is(b->name, b->name_len, name, len)) {
       *out = v_str(b->key, b->key_len);
       return true;
     }
@@ -1713,12 +1633,14 @@ static bool variable(eval_t *ev, const uint8_t *name, size_t len, val_t *out) {
 /* The arguments of a call: the siblings after `callee`, evaluated in order. */
 static bool eval_arguments(eval_t *ev, const femu_rtdb_rules_expr_t *call_node, uint32_t callee, val_t **args,
                            size_t *count) {
-  size_t n = call_node->child_count > 0U ? call_node->child_count - 1U : 0U;
-  val_t *values = (val_t *)ev_alloc(ev, (n + 1U) * sizeof(val_t));
+  size_t slots = femu_rtdb_flow_items(call_node->child_count, true, SIZE_MAX / sizeof(val_t));
+  if (slots == 0U) return false;
+  size_t n = slots - 1U;
+  val_t *values = (val_t *)ev_alloc(ev, slots * sizeof(val_t));
   if (values == NULL) return false;
   size_t i = 0U;
-  for (uint32_t a = node_at_index(ev, callee)->next_sibling; a != FEMU_RTDB_RULES_NONE && i < n;
-       a = node_at_index(ev, a)->next_sibling) {
+  for (uint32_t a = node_at_index(ev->rule->nodes, callee)->next_sibling; a != FEMU_RTDB_RULES_NONE && i < n;
+       a = node_at_index(ev->rule->nodes, a)->next_sibling) {
     if (!eval(ev, a, &values[i])) return false;
     i++;
   }
@@ -1744,11 +1666,12 @@ static void record_result(histogram_t *h, const femu_rtdb_json_t *value) {
     }
   }
   size_t bytes = value->text_len;
-  if (bytes > UINT32_MAX || !femu_rtdb_coverage_fits(h->count, h->bytes, (uint32_t)bytes)) {
+  size_t allocation = femu_rtdb_flow_entry(h->count, h->bytes, bytes, sizeof(coverage_entry_t), SIZE_MAX);
+  if (allocation == 0U) {
     increment_count(&h->omitted);
     return;
   }
-  coverage_entry_t *entry = malloc(sizeof(*entry) + bytes);
+  coverage_entry_t *entry = malloc(allocation);
   if (entry == NULL) {
     increment_count(&h->omitted);
     return;
@@ -1759,20 +1682,18 @@ static void record_result(histogram_t *h, const femu_rtdb_json_t *value) {
   entry->count = 1;
   entry->next = NULL;
   *slot = entry;
-  h->bytes += (uint32_t)bytes;
-  h->count++;
+  femu_rtdb_flow_commit(&h->count, &h->bytes, (uint32_t)bytes);
 }
 
 /* Only named opaque variables share an identity within a single evaluation. */
 static uint64_t opaque_id(eval_t *ev, const femu_rtdb_rules_expr_t *node) {
   static _Atomic uint64_t next = 1;
   if (node != NULL && node->kind == FEMU_RTDB_RULES_EXPR_NAME) {
-    static const char *const names[] = {"data", "newData", "root", "auth", "query", "http"};
-    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
-      if (node->text_len == strlen(names[i]) && !memcmp(node_text(ev, node), names[i], node->text_len)) {
-        if (!ev->identities[i]) ev->identities[i] = next++;
-        return ev->identities[i];
-      }
+    uint8_t id = femu_rtdb_rules_variable_name(node_text(ev->rule->pool, node->text_off), node->text_len);
+    uint8_t slot = femu_rtdb_decision_identity(id);
+    if (slot < sizeof(ev->identities) / sizeof(ev->identities[0])) {
+      if (!ev->identities[slot]) ev->identities[slot] = next++;
+      return ev->identities[slot];
     }
   }
   return next++;
@@ -1812,16 +1733,16 @@ static void observe(eval_t *ev, histogram_t *h, const femu_rtdb_rules_expr_t *no
         increment_count(&h->omitted);
         return;
       }
-      owned = malloc(3U * v->len + 1U);
+      size_t cap = femu_rtdb_rules_lossy_cap(v->len, SIZE_MAX);
+      owned = cap == 0U ? NULL : malloc(cap);
       if (owned == NULL) {
         increment_count(&h->omitted);
         return;
       }
-      for (size_t i = 0; i < v->len; i++) {
-        uint32_t u = v->units[i];
-        if (u >= 0xD800U && u <= 0xDBFFU && i + 1 < v->len && v->units[i+1] >= 0xDC00U && v->units[i+1] <= 0xDFFFU)
-          u = 0x10000U + ((u - 0xD800U) << 10) + (v->units[++i] - 0xDC00U);
-        else if (u >= 0xD800U && u <= 0xDFFFU) u = 0xFFFDU;
+      for (size_t i = 0; i < v->len;) {
+        size_t width;
+        uint32_t u = femu_rtdb_flow_observed_unit(v->units, v->len, i, &width);
+        i += width;
         result.text_len += utf8_put(owned + result.text_len, u);
       }
       result.kind = FEMU_RTDB_JSON_STRING;
@@ -1829,7 +1750,7 @@ static void observe(eval_t *ev, histogram_t *h, const femu_rtdb_rules_expr_t *no
       break;
     default:
       result.kind = FEMU_RTDB_JSON_STRING;
-      result.text_len = (size_t)snprintf(buf, sizeof(buf), "hash@%llu", (unsigned long long)opaque_id(ev, node));
+      result.text_len = femu_rtdb_rules_printed(snprintf(buf, sizeof(buf), "hash@%llu", (unsigned long long)opaque_id(ev, node)), sizeof(buf));
       result.text = (const uint8_t *)buf;
   }
   record_result(h, &result);
@@ -1838,7 +1759,7 @@ static void observe(eval_t *ev, histogram_t *h, const femu_rtdb_rules_expr_t *no
 
 static void observe_name(eval_t *ev, uint32_t index, const femu_rtdb_rules_expr_t *node) {
   if (!ev->rule->observations) return;
-  val_t name = v_str(node_text(ev, node), node->text_len);
+  val_t name = v_str(node_text(ev->rule->pool, node->text_off), node->text_len);
   observe(ev, &ev->rule->observations[index].name, NULL, &name);
 }
 
@@ -1847,12 +1768,12 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out);
 static bool eval(eval_t *ev, uint32_t index, val_t *out) {
   if (!eval_inner(ev, index, out)) return false;
   if (ev->rule->observations)
-    observe(ev, &ev->rule->observations[index].result, node_at_index(ev, index), out);
+    observe(ev, &ev->rule->observations[index].result, node_at_index(ev->rule->nodes, index), out);
   return true;
 }
 
 static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
-  const femu_rtdb_rules_expr_t *node = node_at_index(ev, index);
+  const femu_rtdb_rules_expr_t *node = node_at_index(ev->rule->nodes, index);
   switch ((femu_rtdb_rules_expr_kind_t)node->kind) {
     case FEMU_RTDB_RULES_EXPR_BOOL:
       *out = v_bool(node->boolean != 0U);
@@ -1861,12 +1782,12 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       *out = v_num(node->number);
       return true;
     case FEMU_RTDB_RULES_EXPR_STR:
-      *out = v_str(node_text(ev, node), node->text_len);
+      *out = v_str(node_text(ev->rule->pool, node->text_off), node->text_len);
       return true;
     case FEMU_RTDB_RULES_EXPR_UNITS: {
       uint16_t *units = NULL;
       size_t n = 0U;
-      if (!units_of_utf8(ev, node_text(ev, node), node->text_len, &units, &n)) return false;
+      if (!units_of_utf8(ev, node_text(ev->rule->pool, node->text_off), node->text_len, &units, &n)) return false;
       *out = v_of(V_UNITS);
       out->units = units;
       out->len = n;
@@ -1876,19 +1797,20 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       *out = v_of(V_NULL);
       return true;
     case FEMU_RTDB_RULES_EXPR_ORDERING:
-      *out = v_ordering(node_text(ev, node), node->text_len);
+      *out = v_ordering(node_text(ev->rule->pool, node->text_off), node->text_len);
       return true;
     case FEMU_RTDB_RULES_EXPR_REGEX:
       *out = v_of(V_REGEX);
-      out->text = node_text(ev, node);
+      out->text = node_text(ev->rule->pool, node->text_off);
       out->node = node;
       return true;
     case FEMU_RTDB_RULES_EXPR_ARRAY: {
-      val_t *items = (val_t *)ev_alloc(ev, (node->child_count + 1U) * sizeof(val_t));
+      size_t slots = femu_rtdb_flow_items(node->child_count, false, SIZE_MAX / sizeof(val_t));
+      val_t *items = slots == 0U ? NULL : (val_t *)ev_alloc(ev, slots * sizeof(val_t));
       if (items == NULL) return false;
       size_t n = 0U;
       for (uint32_t c = node->first_child; c != FEMU_RTDB_RULES_NONE && n < node->child_count;
-           c = node_at_index(ev, c)->next_sibling) {
+           c = node_at_index(ev->rule->nodes, c)->next_sibling) {
         if (!eval(ev, c, &items[n])) return false;
         n++;
       }
@@ -1898,30 +1820,31 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       return true;
     }
     case FEMU_RTDB_RULES_EXPR_NAME:
-      return variable(ev, node_text(ev, node), node->text_len, out);
+      return variable(ev, node_text(ev->rule->pool, node->text_off), node->text_len, out);
     case FEMU_RTDB_RULES_EXPR_MEMBER: {
       val_t object;
       if (!eval(ev, node->first_child, &object)) return false;
       observe_name(ev, index, node);
-      return member(ev, &object, node_text(ev, node), node->text_len, out);
+      return member(ev, &object, node_text(ev->rule->pool, node->text_off), node->text_len, out);
     }
     case FEMU_RTDB_RULES_EXPR_INDEX: {
       val_t object, key;
       if (!eval(ev, node->first_child, &object)) return false;
-      if (!eval(ev, node_at_index(ev, node->first_child)->next_sibling, &key)) return false;
-      if (key.kind == V_STR) return member(ev, &object, key.text, key.len, out);
-      if (key.kind == V_NUM) {
+      if (!eval(ev, node_at_index(ev->rule->nodes, node->first_child)->next_sibling, &key)) return false;
+      uint8_t mode = femu_rtdb_value_key(key.kind);
+      if (mode == FEMU_RTDB_VALUE_BYTES) return member(ev, &object, key.text, key.len, out);
+      if (mode == FEMU_RTDB_VALUE_NUMBER) {
         const uint8_t *text = NULL;
         size_t len = 0U;
         if (!number_value_text(ev, key.num, &text, &len)) return false;
         return member(ev, &object, text, len, out);
       }
-      if (key.kind == V_UNITS) return member(ev, &object, NULL, 0U, out);
+      if (mode == FEMU_RTDB_VALUE_UNITS) return member(ev, &object, NULL, 0U, out);
       return false;
     }
     case FEMU_RTDB_RULES_EXPR_CALL: {
       uint32_t callee = node->first_child;
-      const femu_rtdb_rules_expr_t *callee_node = node_at_index(ev, callee);
+      const femu_rtdb_rules_expr_t *callee_node = node_at_index(ev->rule->nodes, callee);
       val_t *args = NULL;
       size_t count = 0U;
       if (callee_node->kind != FEMU_RTDB_RULES_EXPR_MEMBER) {
@@ -1936,8 +1859,7 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       val_t object;
       if (!eval(ev, callee_node->first_child, &object)) return false;
       observe_name(ev, callee, callee_node);
-      bool callable = object.kind == V_SNAP || object.kind == V_STR || object.kind == V_UNITS ||
-                      object.kind == V_QUERY || object.kind == V_HTTP;
+      bool callable = femu_rtdb_decision_callable(object.kind);
       if (callable && ev->rule->observations) {
         val_t method = {.kind = V_METHOD};
         observe(ev, &ev->rule->observations[callee].result, NULL, &method);
@@ -1946,7 +1868,7 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       bool ok = eval_arguments(ev, node, callee, &args, &count);
       if (!callable) ev->suppressed--;
       if (!ok) return false;
-      return call(ev, &object, METHOD_NAMED(node_text(ev, callee_node), callee_node->text_len), args, count, out);
+      return call(ev, &object, METHOD_NAMED(node_text(ev->rule->pool, callee_node->text_off), callee_node->text_len), args, count, out);
     }
     case FEMU_RTDB_RULES_EXPR_NOT: {
       val_t operand;
@@ -1963,7 +1885,7 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
     case FEMU_RTDB_RULES_EXPR_BINARY: {
       val_t l, r;
       if (!eval(ev, node->first_child, &l)) return false;
-      if (!eval(ev, node_at_index(ev, node->first_child)->next_sibling, &r)) return false;
+      if (!eval(ev, node_at_index(ev->rule->nodes, node->first_child)->next_sibling, &r)) return false;
       return combine(ev, (femu_rtdb_rules_op_t)node->op, &l, &r, out);
     }
     case FEMU_RTDB_RULES_EXPR_CHAIN: {
@@ -1974,17 +1896,17 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       if (!eval(ev, c, &value)) return false;
       if (op == FEMU_RTDB_RULES_OP_AND || op == FEMU_RTDB_RULES_OP_OR) {
         if (value.kind != V_BOOL) return false;
-        for (c = node_at_index(ev, c)->next_sibling; c != FEMU_RTDB_RULES_NONE; c = node_at_index(ev, c)->next_sibling) {
-          bool decided = op == FEMU_RTDB_RULES_OP_AND ? !value.b : value.b;
-          if (decided && !ev->rule->observations) break;
-          if (!decided && (!eval(ev, c, &value) || value.kind != V_BOOL)) return false;
+        for (c = node_at_index(ev->rule->nodes, c)->next_sibling; c != FEMU_RTDB_RULES_NONE; c = node_at_index(ev->rule->nodes, c)->next_sibling) {
+          uint8_t action = femu_rtdb_decision_chain(op, value.b, ev->rule->observations != NULL);
+          if (action == FEMU_RTDB_CHAIN_STOP) break;
+          if (action == FEMU_RTDB_CHAIN_TAKE && (!eval(ev, c, &value) || value.kind != V_BOOL)) return false;
           if (ev->rule->observations && c != node->last_child)
             observe(ev, &ev->rule->observations[c].prefix, NULL, &value);
         }
         *out = value;
         return true;
       }
-      for (c = node_at_index(ev, c)->next_sibling; c != FEMU_RTDB_RULES_NONE; c = node_at_index(ev, c)->next_sibling) {
+      for (c = node_at_index(ev->rule->nodes, c)->next_sibling; c != FEMU_RTDB_RULES_NONE; c = node_at_index(ev->rule->nodes, c)->next_sibling) {
         val_t next, sum;
         if (!eval(ev, c, &next) || !combine(ev, op, &value, &next, &sum)) return false;
         value = sum;
@@ -1997,8 +1919,8 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
     case FEMU_RTDB_RULES_EXPR_TERNARY: {
       val_t condition;
       if (!eval(ev, node->first_child, &condition) || condition.kind != V_BOOL) return false;
-      uint32_t then = node_at_index(ev, node->first_child)->next_sibling;
-      uint32_t chosen = condition.b ? then : node_at_index(ev, then)->next_sibling;
+      uint32_t then = node_at_index(ev->rule->nodes, node->first_child)->next_sibling;
+      uint32_t chosen = condition.b ? then : node_at_index(ev->rule->nodes, then)->next_sibling;
       return eval(ev, chosen, out);
     }
     default:
@@ -2051,8 +1973,9 @@ static bool run(const femu_rtdb_rules_rule_t *rule, const scope_t *scope, const 
   ev.binding_count = scope->binding_count;
   ev.who = scope->who;
   ev.auth_cost = scope->auth_cost;
-  val_t value;
-  bool allowed = eval(&ev, rule->root, &value) && value.kind == V_BOOL && value.b;
+  val_t value = {0};
+  bool succeeded = eval(&ev, rule->root, &value);
+  bool allowed = femu_rtdb_decision_grants(succeeded, value.kind, value.b);
   if (ev.work > g_high_water) g_high_water = ev.work;
   femu_arena_destroy(&ev.arena);
   return allowed;
@@ -2061,18 +1984,19 @@ static bool run(const femu_rtdb_rules_rule_t *rule, const scope_t *scope, const 
 /* The cost of copying the requester's `auth`, once per decision (an object or array only). */
 static uint64_t auth_cost_of(const femu_rtdb_requester_t *who) {
   const femu_rtdb_json_t *auth = who->auth;
-  if (auth == NULL || (auth->kind != FEMU_RTDB_JSON_OBJECT && auth->kind != FEMU_RTDB_JSON_ARRAY)) return 0U;
+  if (auth == NULL || femu_rtdb_value_auth(auth->kind) != V_AUTH) return 0U;
   return json_cost(auth);
 }
 
 /* The rules level for the key at `key` below `level`: the exact key, else the wildcard, which binds (pushed on
  * `bindings`). */
 static const femu_rtdb_rules_level_t *descend(const femu_rtdb_rules_level_t *level, const uint8_t *key, size_t len,
-                                              binding_t *bindings, size_t *count) {
+                                              binding_t *bindings, size_t capacity, size_t *count) {
   const femu_rtdb_rules_child_t *wildcard = NULL;
   const femu_rtdb_rules_level_t *next = femu_rtdb_rules_descend(level, key, len, &wildcard);
-  if (next != NULL && wildcard != NULL) {
-    binding_t *b = &bindings[(*count)++];
+  size_t slot;
+  if (femu_rtdb_flow_bind(next != NULL, wildcard != NULL, capacity, count, &slot)) {
+    binding_t *b = &bindings[slot];
     b->name = wildcard->key;
     b->name_len = wildcard->key_len;
     b->key = key;
@@ -2083,8 +2007,9 @@ static const femu_rtdb_rules_level_t *descend(const femu_rtdb_rules_level_t *lev
 
 /* `.read` or `.write` on the way from the root to `path`: the first that is true allows. */
 static bool cascade(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *path, bool write, scope_t *scope) {
-  if (rules == NULL || !rules->ok || rules->root == NULL) return false;
-  binding_t *bindings = (binding_t *)malloc(((size_t)path->depth + 1U) * sizeof(binding_t));
+  if (rules == NULL || !femu_rtdb_flow_loaded(rules->ok, rules->root != NULL)) return false;
+  size_t slots = femu_rtdb_flow_bindings(path->depth, false, SIZE_MAX / sizeof(binding_t));
+  binding_t *bindings = slots == 0U ? NULL : (binding_t *)malloc(slots * sizeof(binding_t));
   if (bindings == NULL) return false;
   size_t count = 0U;
   const femu_rtdb_rules_level_t *level = rules->root;
@@ -2094,16 +2019,13 @@ static bool cascade(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *path
     if (rule != NULL) {
       scope->bindings = bindings;
       scope->binding_count = count;
-      if (run(rule, scope, path->text, prefix_len(path->text, path->len, k), k)) {
-        allowed = true;
-        break;
-      }
+      allowed = run(rule, scope, path->text, prefix_len(path->text, path->len, k), k);
     }
-    if (k == path->depth) break;
+    if (femu_rtdb_flow_cascade(allowed, k, path->depth) != FEMU_RTDB_CASCADE_NEXT) break;
     size_t key_start = 0U, len = 0U;
     key_at(path->text, path->len, k, &key_start, &len);
     const uint8_t *key = path->text + key_start;
-    level = descend(level, key, len, bindings, &count);
+    level = descend(level, key, len, bindings, slots, &count);
   }
   free(bindings);
   return allowed;
@@ -2139,11 +2061,12 @@ static bool validate_here(const femu_rtdb_rules_level_t *level, scope_t *scope, 
 
 /* `validate_below`: the level here, then each child the new data holds that a level names. */
 static bool validate_below(const femu_rtdb_rules_level_t *level, scope_t *scope, const femu_rtdb_path_t *at,
-                           binding_t *bindings, size_t count) {
+                           binding_t *bindings, size_t slots, size_t count) {
   if (!validate_here(level, scope, at, bindings, count)) return false;
   femu_rtdb_node_info_t info;
-  if (scope->after == NULL || !femu_rtdb_tree_get(scope->after, at, &info) || !info.has_children) return true;
-  if (level->child_count == 0U) return true;
+  bool exists = scope->after != NULL && femu_rtdb_tree_get(scope->after, at, &info);
+  if (!femu_rtdb_flow_descendants(exists, exists && info.has_children, level->child_count)) return true;
+  if (count >= slots) return false;
   uint8_t key[FEMU_RTDB_MAX_PATH_BYTES + 1U];
   size_t key_len = 0U;
   bool has_previous = false;
@@ -2163,9 +2086,9 @@ static bool validate_below(const femu_rtdb_rules_level_t *level, scope_t *scope,
     size_t child_key_start = 0U, child_key_len = 0U;
     key_at(child->text, child->len, child->depth - 1U, &child_key_start, &child_key_len);
     const uint8_t *child_key = child->text + child_key_start;
-    const femu_rtdb_rules_level_t *next = descend(level, child_key, child_key_len, bindings, &bound);
+    const femu_rtdb_rules_level_t *next = descend(level, child_key, child_key_len, bindings, slots, &bound);
     if (next == NULL) continue;
-    if (!validate_below(next, scope, child, bindings, bound)) {
+    if (!validate_below(next, scope, child, bindings, slots, bound)) {
       ok = false;
       break;
     }
@@ -2177,7 +2100,8 @@ static bool validate_below(const femu_rtdb_rules_level_t *level, scope_t *scope,
 /* `validates`: the `.validate` rules on the way to `path` and in the new data below it. */
 static bool validates(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *path, scope_t *scope) {
   /* Bindings: one per level on the way, and one per level below (the data is at most the depth limit deep). */
-  binding_t *bindings = (binding_t *)malloc(((size_t)path->depth + FEMU_RTDB_MAX_DEPTH + 2U) * sizeof(binding_t));
+  size_t slots = femu_rtdb_flow_bindings(path->depth, true, SIZE_MAX / sizeof(binding_t));
+  binding_t *bindings = slots == 0U ? NULL : (binding_t *)malloc(slots * sizeof(binding_t));
   femu_rtdb_path_t *at = (femu_rtdb_path_t *)malloc(sizeof(*at));
   if (bindings == NULL || at == NULL) {
     free(bindings);
@@ -2198,19 +2122,17 @@ static bool validates(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *pa
     size_t key_start = 0U, len = 0U;
     key_at(path->text, path->len, k, &key_start, &len);
     const uint8_t *key = path->text + key_start;
-    const femu_rtdb_rules_level_t *next = descend(level, key, len, bindings, &count);
-    if (next == NULL) {
+    const femu_rtdb_rules_level_t *next = descend(level, key, len, bindings, slots, &count);
+    bool appended = next != NULL && femu_rtdb_path_child(at, key, len, at) == FEMU_RTDB_OK;
+    uint8_t action = femu_rtdb_flow_validation(next != NULL, appended);
+    if (action != FEMU_RTDB_VALIDATION_WALK) {
+      ok = action == FEMU_RTDB_VALIDATION_DONE;
       walked = false;
       break;
     }
     level = next;
-    if (femu_rtdb_path_child(at, key, len, at) != FEMU_RTDB_OK) {
-      ok = false;
-      walked = false;
-      break;
-    }
   }
-  if (walked) ok = validate_below(level, scope, at, bindings, count);
+  if (walked) ok = validate_below(level, scope, at, bindings, slots, count);
   free(bindings);
   free(at);
   return ok;
@@ -2219,7 +2141,7 @@ static bool validates(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *pa
 bool femu_rtdb_rules_can_write(const femu_rtdb_rules_t *rules, const femu_rtdb_tree_t *before,
                                const femu_rtdb_tree_t *after, const femu_rtdb_path_t *written, size_t count,
                                const femu_rtdb_requester_t *who) {
-  if (rules == NULL || !rules->ok || rules->root == NULL) return false;
+  if (rules == NULL || !femu_rtdb_flow_loaded(rules->ok, rules->root != NULL)) return false;
   scope_t scope;
   memset(&scope, 0, sizeof(scope));
   scope.before = before;
@@ -2228,7 +2150,8 @@ bool femu_rtdb_rules_can_write(const femu_rtdb_rules_t *rules, const femu_rtdb_t
   scope.kind = FEMU_RTDB_READ_CHECK;
   scope.who = who;
   scope.auth_cost = auth_cost_of(who);
-  femu_rtdb_path_t *paths = (femu_rtdb_path_t *)malloc((count + 1U) * sizeof(*paths));
+  size_t slots = femu_rtdb_rules_terminated(count, 0U, SIZE_MAX / sizeof(femu_rtdb_path_t));
+  femu_rtdb_path_t *paths = slots == 0U ? NULL : (femu_rtdb_path_t *)malloc(slots * sizeof(*paths));
   if (paths == NULL) return false;
   /* A priority belongs to its node: a write of `<path>/.priority` is judged as a write of `<path>`. */
   for (size_t i = 0U; i < count; i++) {
@@ -2247,7 +2170,7 @@ bool femu_rtdb_rules_can_write(const femu_rtdb_rules_t *rules, const femu_rtdb_t
 const femu_rtdb_rules_name_t *femu_rtdb_rules_index_on(const femu_rtdb_rules_t *rules, const femu_rtdb_path_t *path,
                                                        size_t *count) {
   *count = 0U;
-  if (rules == NULL || !rules->ok || rules->root == NULL) return NULL;
+  if (rules == NULL || !femu_rtdb_flow_loaded(rules->ok, rules->root != NULL)) return NULL;
   const femu_rtdb_rules_level_t *level = rules->root;
   for (uint32_t k = 0U; k < path->depth; k++) {
     size_t key_start = 0U, len = 0U;

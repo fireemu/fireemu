@@ -105,7 +105,8 @@ static inline size_t rtdb_rules_prefix_len(int32_t reported, size_t capacity)
   _ensures(return == (reported > 0 && reported < capacity ? reported : 0))
   _ensures(return == 0 || return < capacity)
 {
-  if (reported <= 0 || (uint64_t)reported >= (uint64_t)capacity) return 0;
+  uint64_t room = (uint64_t)capacity;
+  if (reported <= 0 || (uint64_t)reported >= room) return 0;
   return (size_t)reported;
 }
 #endif

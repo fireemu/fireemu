@@ -2,23 +2,34 @@
 #define FEMU_JSON_PRETTY_H
 
 #include "femu_services_internal.h"
+#include "femu_pretty_scan.h"
+#include "femu_report_text.h"
 
 /* Format a parsed, depth-limited JSON tree. Only the Remote Config server escapes angle brackets. */
 static inline void femu_json_indent(femu_sbuf_t *b, unsigned level) {
   femu_sbuf_puts(b, "\n");
-  for (unsigned i = 0; i < level; ++i) femu_sbuf_puts(b, "  ");
+  static const char spaces[] = "                                                                ";
+  _Static_assert(sizeof(spaces) == 65U, "One indentation chunk is at most 64 bytes.");
+  while (level > 0U && !b->oom) {
+    size_t bytes = femu_pretty_indent_chunk(level, &level);
+    femu_sbuf_put(b, spaces, bytes);
+  }
 }
 
 static inline void femu_json_pretty(femu_sbuf_t *b, const femu_json_val_t *value, unsigned level, bool verbatim) {
-  bool object = value->kind == FEMU_JSON_OBJECT;
-  if (!object && value->kind != FEMU_JSON_ARRAY) {
+  _Static_assert(FEMU_JSON_OBJECT == 6 && FEMU_JSON_ARRAY == 5 && FEMU_JSON_STRING == 4, "Kinds used by the JSON layout policy.");
+  uint32_t kind = femu_pretty_kind(value->kind, verbatim);
+  bool object = kind == PRETTY_OBJECT;
+  if (!object && kind != PRETTY_ARRAY) {
     femu_slice_t wire;
     if (femu_json_write(value, b->arena, &wire)) { b->oom = true; return; }
-    if (verbatim || value->kind != FEMU_JSON_STRING) femu_sbuf_put(b, wire.ptr, wire.len);
-    else for (size_t i = 0; i < wire.len; i++) {
-      if (wire.ptr[i] == '<') femu_sbuf_puts(b, "\\u003c");
-      else if (wire.ptr[i] == '>') femu_sbuf_puts(b, "\\u003e");
-      else femu_sbuf_put_byte(b, wire.ptr[i]);
+    if (kind == PRETTY_SCALAR) femu_sbuf_put(b, wire.ptr, wire.len);
+    else for (size_t i = 0; i < wire.len;) {
+      size_t end = femu_pretty_escape_at(wire.ptr, i, wire.len, false);
+      femu_sbuf_put(b, wire.ptr + i, end - i);
+      if (end == wire.len) break;
+      femu_sbuf_puts(b, femu_pretty_replacement(wire.ptr[end], true));
+      i = end + 1U;
     }
     return;
   }

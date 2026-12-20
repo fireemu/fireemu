@@ -9,3 +9,7 @@ emulator	status	active
 emulator	status	final
 emulator	total	active
 emulator	final_size	active
+strict	wildcard_space	empty
+strict	decimal_space	empty
+emulator	wildcard_space	empty
+emulator	decimal_space	empty

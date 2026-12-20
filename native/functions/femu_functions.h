@@ -7,6 +7,7 @@
 
 #include "femu_clock.h"
 #include "femu_functions_pal.h"
+#include "femu_fn_core_rules.h"
 #include "FemuFunctionsSpec.h"
 
 #define FEMU_FN_ALERT_EVENT "google.firebase.firebasealerts.alerts.v1.published"
@@ -40,24 +41,9 @@
 #endif
 #define FEMU_FN_LOOP_WARN_WINDOW_MS 5000ULL
 
-#ifndef FEMU_FN_MAX_PATTERN_SEGS
-#define FEMU_FN_MAX_PATTERN_SEGS 64U
-#endif
 #define FEMU_FN_MAX_PATTERN_CAPTURES 32U
 #define FEMU_FN_MAX_FUNCTIONS 256U
 #define FEMU_FN_MAX_ENV_VARS 256U
-
-/* Event states matching `FemuFunctionsSpec.fst` & `FunctionsOutboxLifecycle.tla`: */
-typedef enum {
-  FEMU_FN_EV_PENDING = 0,
-  FEMU_FN_EV_LEASED = 1,
-  FEMU_FN_EV_RUNNING = 2,
-  FEMU_FN_EV_RETRY_WAITING = 3,
-  FEMU_FN_EV_SUCCEEDED = 4,
-  FEMU_FN_EV_DEAD_LETTERED = 5,
-  FEMU_FN_EV_CANCELLED = 6,
-  FEMU_FN_EV_DISCARDED_STALE_EPOCH = 7
-} femu_fn_event_state_t;
 
 /* Event actions matching `FemuFunctionsSpec_fn_event_step` (`0..=7`): */
 typedef enum {
@@ -71,26 +57,7 @@ typedef enum {
   FEMU_FN_ACT_EPOCH_RESET = 7
 } femu_fn_event_action_t;
 
-/* 1. Firestore Document Trigger PathPattern (`fireemu-core-functions/src/pattern.rs`) */
-typedef enum {
-  FEMU_FN_SEG_LITERAL = 0,
-  FEMU_FN_SEG_SINGLE_WILDCARD = 1, /* `*` */
-  FEMU_FN_SEG_MULTI_WILDCARD = 2,  /* `**` (final segment only) */
-  FEMU_FN_SEG_CAPTURE = 3,         /* `{param}` or `{param=*}` */
-  FEMU_FN_SEG_MULTI_CAPTURE = 4    /* `{name=**}` (final segment only) */
-} femu_fn_seg_kind_t;
-
-typedef struct {
-  femu_fn_seg_kind_t kind;
-  char text[128]; /* literal value or capture variable name */
-} femu_fn_pattern_seg_t;
-
-typedef struct {
-  uint32_t seg_count;
-  bool ends_with_multi;
-  femu_fn_pattern_seg_t segs[FEMU_FN_MAX_PATTERN_SEGS];
-} femu_fn_pattern_t;
-
+/* 1. Firestore Document Trigger PathPattern: the types are in femu_fn_core_rules.h. */
 typedef struct {
   char name[128];
   const char *value_ptr; /* zero-copy slice into matched `doc_path` (never truncated) */
@@ -215,12 +182,7 @@ bool femu_fn_schedule_runs_between(const femu_fn_schedule_t *sched,
                                    bool *out_truncated);
 
 /* 4. RetryPolicy (`fireemu-core-events/src/retry.rs`) */
-typedef struct {
-  uint32_t max_attempts;
-  uint64_t min_backoff_ms;
-  uint64_t max_backoff_ms;
-  uint32_t max_doublings;
-} femu_fn_retry_policy_t;
+/* femu_fn_retry_policy_t is in femu_fn_core_rules.h, where the proofs see it. */
 
 femu_fn_retry_policy_t femu_fn_retry_policy_disabled(void);
 femu_fn_retry_policy_t femu_fn_retry_policy_enabled_default(void);

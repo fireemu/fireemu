@@ -40,11 +40,13 @@ static inline size_t femu_fn_event_trace_object(size_t len, uint8_t first, uint8
   return len - 1U;
 }
 
-#ifndef C2PULSE
-static inline size_t femu_fn_event_trace_prefix(const uint8_t *event, size_t len) {
+/* The length of the event JSON before its closing brace, or zero if it is not an object to extend. */
+static inline size_t femu_fn_event_trace_prefix(_array const uint8_t *event, size_t len)
+  _requires(len <= event._length)
+  _ensures(return == ((len >= 2 && event[0] == 123 && event[len - 1] == 125) ? len - 1 : 0))
+{
   if (len == 0U) return 0U;
   return femu_fn_event_trace_object(len, event[0], event[len - 1U]);
 }
-#endif
 
 #endif

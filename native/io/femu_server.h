@@ -301,14 +301,17 @@ typedef struct {
   size_t storage_response_cap;
   /* One response over the queue limit is being sent. Later pipelined requests wait until it is out. */
   bool large_output;
+  bool is_websocket;
   uint8_t *rbuf;
+  size_t roff;
   size_t rlen;
   size_t rcap;
-  /* The origin-form an HTTP/1.1 request at the head of `rbuf` needs built (`femu_http1_origin_t`), allocated at the
-   * first such request and freed with the connection, so a parsed request and its copies stay valid as rbuf does. */
+  /* The origin-form an HTTP/1.1 request at the head of `rbuf + roff` needs built (`femu_http1_origin_t`), allocated
+   * at the first such request and freed with the connection, so a parsed request and its copies stay valid as rbuf
+   * does. */
   femu_http1_origin_t http1_origin;
-  /* Where the chunked body at the head of `rbuf` was last left incomplete (`femu_http1_chunk_resume_t`); cleared with
-   * every request consumed. */
+  /* Where the chunked body at the head of `rbuf + roff` was last left incomplete (`femu_http1_chunk_resume_t`);
+   * cleared with every request consumed. */
   femu_http1_chunk_resume_t http1_chunk_resume;
 
   uint8_t *wbuf;
@@ -316,6 +319,9 @@ typedef struct {
   size_t wlen;
   size_t wcap;
   bool close_after_write;
+  bool close_draining;
+  uint64_t close_drain_bytes;
+  uint64_t close_drain_deadline_ms;
   /* Firestore's WebChannel (`femu_fs_webchannel_server.c`): a back channel's response is held until the hub
    * completes it; a form body over the bound is read and discarded (`wc_discard_remaining` bytes more) before its
    * refusal is answered. */
@@ -524,7 +530,7 @@ bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *b
 void femu_server_flush_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_close_conn(femu_server_t *srv, femu_conn_t *c);
 
-/* Parse the HTTP/1.1 request at the head of `c->rbuf` with the server's Host policy, building an origin-form in the
+/* Parse the HTTP/1.1 request at the head of `c->rbuf + c->roff` with the server's Host policy, building an origin-form in the
  * connection's own bytes (`c->http1_origin`). FEMU_WIRE_ERR_OOM means those bytes could not be allocated. */
 femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
                                         femu_http1_req_t *req);

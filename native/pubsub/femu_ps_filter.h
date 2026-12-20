@@ -69,7 +69,9 @@ void femu_ps_filter_init_always(femu_ps_filter_t *f)
 bool femu_ps_filter_parse(femu_ps_filter_t *out, const uint8_t *src, size_t len, femu_ps_error_t *err);
 
 /* `Filter::as_str`: the source kept for API round trips ("" for always-true). */
-femu_slice_t femu_ps_filter_source(const femu_ps_filter_t *f);
+femu_slice_t femu_ps_filter_source(const femu_ps_filter_t *f)
+  _ensures(return.len == f->source_len)
+  _ensures((_Bool)_inline_pulse($(return.ptr) == ($(f) +! struct_femu_ps_filter_t_anon_1_offsetof_source)));
 
 /* `Filter::matches` against a message's attributes (distinct keys, any order). */
 bool femu_ps_filter_matches(const femu_ps_filter_t *f, const femu_ps_attr_t *attrs, size_t count);
@@ -78,14 +80,16 @@ bool femu_ps_filter_matches(const femu_ps_filter_t *f, const femu_ps_attr_t *att
 bool femu_ps_filter_is_ident_start(uint8_t b)
   _ensures(return == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95));
 /* '.' is deliberately not an identifier byte: it separates `attributes.key`; keys with dots are quoted. */
+#define FEMU_PS_IDENT_BYTE(b) ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 126 || b == 37 || b == 43)
 bool femu_ps_filter_is_ident_byte(uint8_t b)
-  _ensures(return == ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 ||
-                      b == 126 || b == 37 || b == 43));
+  _ensures(return == FEMU_PS_IDENT_BYTE(b));
 bool femu_ps_filter_is_space(uint8_t b)
   _ensures(return == (b == 32 || b == 9 || b == 10 || b == 13));
 /* The end of the identifier that starts at `at` (the first byte at or after `at` that is not an identifier byte). */
 size_t femu_ps_filter_ident_end(_array const uint8_t *src, size_t len, size_t at)
   _requires(src._length == len && at <= len)
-  _ensures(return >= at && return <= len);
+  _ensures(return >= at && return <= len)
+  _ensures(_forall(size_t k, at <= k && k < return ==> FEMU_PS_IDENT_BYTE(src[k])))
+  _ensures(return < len ==> !FEMU_PS_IDENT_BYTE(src[return]));
 
 #endif

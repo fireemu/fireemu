@@ -20,21 +20,18 @@
 #include "femu_rtdb_hash.h"
 #include "femu_rtdb_query.h"
 #include "femu_rtdb_script.h"
+#include "femu_rtbdata_columns.h"
 
 /* Reads an <order> column into `query`; false when malformed. */
 static bool femu_rtdb_query_script_order(femu_arena_t *arena, const femu_rtdb_limits_t *limits, const char *text,
                                          femu_rtdb_query_t *query) {
   femu_rtdb_path_t child;
-  switch (text[0]) {
-    case 'p': femu_rtdb_query_init(query, FEMU_RTDB_ORDER_PRIORITY, NULL); return text[1] == '\0';
-    case 'k': femu_rtdb_query_init(query, FEMU_RTDB_ORDER_KEY, NULL); return text[1] == '\0';
-    case 'v': femu_rtdb_query_init(query, FEMU_RTDB_ORDER_VALUE, NULL); return text[1] == '\0';
-    case 'c':
-      if (femu_rtdb_script_path(arena, limits, text + 1, &child) != FEMU_RTDB_OK) return false;
-      femu_rtdb_query_init(query, FEMU_RTDB_ORDER_CHILD, &child);
-      return true;
-    default: return false;
-  }
+  femu_rtdb_order_t order;
+  if (text[0] == '\0' || !rtbdata_script_order(text[0], text[1], &order)) return false;
+  if (order == FEMU_RTDB_ORDER_CHILD &&
+      femu_rtdb_script_path(arena, limits, text + 1, &child) != FEMU_RTDB_OK) return false;
+  femu_rtdb_query_init(query, order, order == FEMU_RTDB_ORDER_CHILD ? &child : NULL);
+  return true;
 }
 
 /* Reads a bound (its value column and its key column) into `query`; false when malformed. */
@@ -42,29 +39,24 @@ static bool femu_rtdb_query_script_bound(femu_arena_t *arena, bool is_start, con
                                          const char *key_col, femu_rtdb_query_t *query) {
   const uint8_t *key = NULL;
   size_t key_len = 0U;
-  if (strcmp(value_col, "-") == 0) return strcmp(key_col, "-") == 0;
-  if (value_col[0] == '\0' || value_col[1] != ':') return false;
+  if (value_col[0] == '\0' || key_col[0] == '\0') return false;
+  rtbdata_endpoint_t endpoint = rtbdata_script_endpoint(is_start, value_col[0], value_col[1], key_col[0], key_col[1]);
+  if (endpoint == RTB_BOUND_BAD) return false;
+  if (endpoint == RTB_BOUND_EMPTY) return true;
   const femu_rtdb_json_t *value = femu_rtdb_script_json(arena, value_col + 2);
   if (value == NULL) return false;
   if (key_col[0] == '=') {
     const char *p = key_col + 1;
     key = femu_rtdb_script_unescape(arena, &p, '\0', &key_len);
     if (key == NULL) return false;
-  } else if (strcmp(key_col, "-") != 0) {
-    return false;
   }
-  if (is_start && value_col[0] == 'a') {
-    femu_rtdb_query_start_at(query, value, key, key_len);
-  } else if (is_start && value_col[0] == 'x') {
-    femu_rtdb_query_start_after(query, value, key, key_len);
-  } else if (is_start && value_col[0] == 'e') {
-    femu_rtdb_query_equal_to(query, value, key, key_len);
-  } else if (!is_start && value_col[0] == 'a') {
-    femu_rtdb_query_end_at(query, value, key, key_len);
-  } else if (!is_start && value_col[0] == 'b') {
-    femu_rtdb_query_end_before(query, value, key, key_len);
-  } else {
-    return false;
+  switch (endpoint) {
+    case RTB_BOUND_START_AT: femu_rtdb_query_start_at(query, value, key, key_len); break;
+    case RTB_BOUND_START_AFTER: femu_rtdb_query_start_after(query, value, key, key_len); break;
+    case RTB_BOUND_EQUAL: femu_rtdb_query_equal_to(query, value, key, key_len); break;
+    case RTB_BOUND_END_AT: femu_rtdb_query_end_at(query, value, key, key_len); break;
+    case RTB_BOUND_END_BEFORE: femu_rtdb_query_end_before(query, value, key, key_len); break;
+    default: return false;
   }
   return true;
 }
@@ -84,7 +76,7 @@ static void femu_rtdb_query_script_run(femu_rtdb_script_t *script, femu_arena_t 
   char hash[FEMU_RTDB_HASH_CAP];
   femu_rtdb_path_t path;
   femu_rtdb_query_t query;
-  if (cols[0][1] != '\0' || n < 2U) {
+  if (op == '\0' || cols[0][1] != '\0' || n < 2U) {
     femu_rtdb_script_puts(out, "?");
     return;
   }
@@ -100,10 +92,11 @@ static void femu_rtdb_query_script_run(femu_rtdb_script_t *script, femu_arena_t 
     femu_rtdb_query_script_put_hash(out, femu_rtdb_etag_at(&script->tree, &path, hash), hash);
   } else if (op == 'Q' && n == 9U) {
     femu_rtdb_query_result_t result;
+    bool reverse;
     if (!femu_rtdb_query_script_order(arena, limits, cols[2], &query) ||
         !femu_rtdb_query_script_bound(arena, true, cols[3], cols[4], &query) ||
         !femu_rtdb_query_script_bound(arena, false, cols[5], cols[6], &query) ||
-        (cols[7][0] != '-' && cols[7][0] != 'f' && cols[7][0] != 'l') || (cols[8][0] != 'q' && cols[8][0] != 'r')) {
+        !rtbdata_script_window(cols[7][0], cols[8][0], &reverse)) {
       femu_rtdb_script_puts(out, "?");
       return;
     }
@@ -123,11 +116,12 @@ static void femu_rtdb_query_script_run(femu_rtdb_script_t *script, femu_arena_t 
       femu_rtdb_script_puts(out, "\"");
     }
     femu_rtdb_script_puts(out, "]\t");
-    if (cols[8][0] == 'r') {
+    if (reverse) {
       for (size_t i = 0U; i < result.count / 2U; i++) {
+        size_t opposite = rtbdata_script_reverse(i, result.count);
         femu_slice_t swap = result.keys[i];
-        result.keys[i] = result.keys[result.count - 1U - i];
-        result.keys[result.count - 1U - i] = swap;
+        result.keys[i] = result.keys[opposite];
+        result.keys[opposite] = swap;
       }
     }
     femu_rtdb_query_script_put_hash(out, femu_rtdb_children_hash(&script->tree, &path, result.keys, result.count, hash),

@@ -243,6 +243,23 @@ static void test_rtdb_12_kernels(void) {
 /* --- The reader: the reference's own table (rules_file.rs:654-748), the official emulator's answers --- */
 
 static void test_rtdb_12_structural_errors(void) {
+  /* The script distinguishes a missing file, a failed load, success and the diagnostic of a refused file. */
+  femu_rtdb_rules_script_out_t out = {0};
+  femu_rtdb_rules_t unavailable = {.status = FEMU_RTDB_ERR_OOM};
+  femu_rtdb_rules_t *accepted = rt12_load("{\"rules\":{}}");
+  femu_rtdb_rules_t *refused = rt12_load("not json");
+  femu_rtdb_rules_script_outcome(&out, NULL);
+  femu_rtdb_rules_script_outcome(&out, &unavailable);
+  femu_rtdb_rules_script_outcome(&out, accepted);
+  femu_rtdb_rules_debug_fail_at(1U);
+  femu_rtdb_rules_script_outcome(&out, refused);
+  femu_rtdb_rules_debug_fail_at(0U);
+  CHECK(!out.failed && out.len == 11U && strcmp(out.text, "oomoomokoom") == 0);
+  free(out.text);
+  femu_rtdb_rules_free(accepted);
+  femu_rtdb_rules_free(refused);
+  rt12_expect_dump("not json", "err\t1:2: Parse error.\n\t1:2: Parse error.");
+
 #define RT12_INVALID_RULE "Invalid rule expression.  Expected 'true', 'false', or an expression string."
 #define RT12_INVALID_KEY "String can't contain \".\", \"#\", \"$\", \"/\", \"[\", or \"]\""
   static const char *const cases[][2] = {

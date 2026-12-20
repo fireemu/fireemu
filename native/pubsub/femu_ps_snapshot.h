@@ -140,7 +140,8 @@ bool femu_ps_seek_to_time(femu_ps_registry_t *reg, femu_slice_t subscription, in
 bool femu_ps_seek_to_snapshot(femu_ps_registry_t *reg, femu_slice_t subscription, femu_slice_t snapshot,
                               femu_ps_times_t times, femu_ps_error_t *err);
 /* The bytes all live snapshots retain by the reference's estimate (`snapshots.retained_bytes`). */
-uint64_t femu_ps_snapshot_retained_bytes(const femu_ps_registry_t *reg);
+uint64_t femu_ps_snapshot_retained_bytes(const femu_ps_registry_t *reg)
+  _ensures(return == reg->snap_store.retained_bytes);
 
 /* --- The registry's half (femu_ps_registry.c) --- */
 

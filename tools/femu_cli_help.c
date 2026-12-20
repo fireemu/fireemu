@@ -1,4 +1,5 @@
 #include "femu_cli_help.h"
+#include "femu_cli_help_policy.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -409,10 +410,6 @@ static const char usage[] =
   "\n"
   "run `fireemu --help` for the commands, or `fireemu <command> --help` for the options of one\n";
 
-static bool help_flag(const char *arg) {
-  return !strcmp(arg, "-h") || !strcmp(arg, "--help");
-}
-
 int femu_cli_usage(void) {
   fputs(usage, stderr);
   return 2;
@@ -421,23 +418,27 @@ int femu_cli_usage(void) {
 /* Skip required option values just as the help scanner does. */
 int femu_cli_supervised_up(int argc, char **argv) {
   if (argc < 2 || (strcmp(argv[1], "up") && strcmp(argv[1], "emulators:start"))) return 0;
-  for (int i = 2; i < argc; ++i) {
+  for (int i = 2; i < argc;) {
     const char *arg = argv[i];
-    if (!strcmp(arg, "--attach") || !strncmp(arg, "--inspect-functions=", sizeof("--inspect-functions=") - 1) ||
-        !strcmp(arg, "--plan") || !strcmp(arg, "--json") || !strcmp(arg, "--seed") ||
-        !strcmp(arg, "--seed-ready-file") || !strcmp(arg, "--deny-inherited-emulator-env") ||
-        !strcmp(arg, "--allow-inherited-emulator-env")) return 1;
+    if (cli_help_supervised(!strcmp(arg, "--attach"), !strncmp(arg, "--inspect-functions=", sizeof("--inspect-functions=") - 1),
+                            !strcmp(arg, "--plan"), !strcmp(arg, "--json"), !strcmp(arg, "--seed"),
+                            !strcmp(arg, "--seed-ready-file"), !strcmp(arg, "--deny-inherited-emulator-env"),
+                            !strcmp(arg, "--allow-inherited-emulator-env"))) return 1;
+    bool required = false;
     for (size_t t = 0; t < sizeof topics / sizeof topics[0]; t++) {
       if (topics[t].page != up_page) continue;
       for (size_t j = 0; topics[t].required[j]; ++j)
-        if (!strcmp(arg, topics[t].required[j])) { ++i; break; }
+        if (!strcmp(arg, topics[t].required[j])) { required = true; break; }
     }
+    i = cli_help_next(i, argc, required);
   }
   return 0;
 }
 
 static int print_help(const char *page) {
-  if (fputs(page, stdout) == EOF || fflush(stdout) == EOF || ferror(stdout)) {
+  bool write_failed = fputs(page, stdout) == EOF;
+  bool flush_failed = !write_failed && fflush(stdout) == EOF;
+  if (cli_help_write_status(write_failed, flush_failed, !write_failed && !flush_failed && ferror(stdout))) {
     fputs("error: cannot write help to stdout\n", stderr);
     return 1;
   }
@@ -452,7 +453,8 @@ int femu_cli_help(int argc, char **argv) {
     fputs("error: usage: fireemu help [command]\n", stderr);
     return 2;
   }
-  if (help_flag(argv[1]) || (explicit_help && (argc == 2 || help_flag(argv[2])))) {
+  if (cli_help_overall(argc, explicit_help, help_flag(argv[1], strlen(argv[1])),
+                       explicit_help && argc == 3 && help_flag(argv[2], strlen(argv[2])))) {
     return print_help(overall);
   }
   const char *name = argv[explicit_help ? 2 : 1];
@@ -463,15 +465,17 @@ int femu_cli_help(int argc, char **argv) {
     if (strcmp(topic->name, name)) continue;
     if (!explicit_help) {
       int i = 2;
-      while (i < argc && !help_flag(argv[i])) {
-        const char *arg = argv[i++];
+      while (i < argc && !help_flag(argv[i], strlen(argv[i]))) {
+        const char *arg = argv[i];
+        bool required = false;
         if (topic->page == exec_page && !strcmp(arg, "--")) return -1;
         for (size_t j = 0; topic->required[j]; j++) {
           if (!strcmp(arg, topic->required[j])) {
-            i++;
+            required = true;
             break;
           }
         }
+        i = cli_help_next(i, argc, required);
       }
       if (i >= argc) return -1;
     }
@@ -481,7 +485,7 @@ int femu_cli_help(int argc, char **argv) {
     fprintf(stderr, "error: unknown command %s; the commands are init, up, exec, env, clock, ctl, emulators:export, doctor, capabilities, config, emulators:start, emulators:exec\n", name);
     return 2;
   }
-  if (argc == 3 && help_flag(argv[2])) {
+  if (argc == 3 && help_flag(argv[2], strlen(argv[2]))) {
     if (!strcmp(name, "--version") || !strcmp(name, "-V") || !strcmp(name, "version"))
       fputs("error: usage: fireemu --version\n", stderr);
     else

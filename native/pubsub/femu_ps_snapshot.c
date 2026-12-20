@@ -64,10 +64,6 @@ static uint64_t sat_sub(uint64_t a, uint64_t b)
 #define RUST_SNAPSHOT 192ULL
 #define RUST_USIZE 8ULL
 
-static bool fail_oom(femu_ps_error_t *err) {
-  return femu_ps_fail_oom(err);
-}
-
 static bool fail_budget(femu_ps_error_t *err) {
   return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "snapshots retain at most 67108864 bytes");
 }
@@ -312,7 +308,7 @@ bool femu_ps_create_snapshot(femu_ps_registry_t *reg, femu_slice_t requested_nam
   if (femu_ps_registry_sub_ref(reg, subscription, &ref)) {
     if (!femu_ps_sub_capture(ref.state, &capture)) {
       femu_ps_snap_capture_free(&capture);
-      return fail_oom(err);
+      return femu_ps_fail_oom(err);
     }
     source.has_oldest_unacked = femu_ps_sub_oldest_unacked_publish_time(ref.state, &source.oldest_unacked_publish_nanos);
   }

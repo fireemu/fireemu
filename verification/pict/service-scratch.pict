@@ -1,0 +1,7 @@
+# Service scratch buffer and form parser boundaries.
+Capacity: Empty, Small, Half, Full
+Append: None, Fit, Grow, Overflow
+Limit: Pointer, Address
+Prior: Ready, Failed
+Query: Empty, Separators, Literal, Pairs, Escaped, Invalid, Decimal, Max, Overflow
+Plus: Space, Literal

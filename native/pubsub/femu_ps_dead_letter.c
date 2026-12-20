@@ -40,16 +40,14 @@ uint32_t femu_ps_fraction_digits(uint32_t nanos)
 }
 
 bool femu_ps_project_number_ok(_array const uint8_t *number, size_t len)
-  _requires(number._length == len)
-  _ensures(len == 0U ==> !return)
-  _ensures(len > 20U ==> !return)
-  _ensures((len > 0U && number[0] == '0') ==> !return)
 {
   if (len == 0U || len > 20U) return false;
   if (number[0U] == 48U) return false;
   size_t i = 0U;
   while (i < len)
-    _invariant(i <= len && number._length == len)
+    _invariant(i <= len && 0 < len && len <= 20 && number._length == len && number[0] != 48)
+    _invariant(_forall(size_t j, j < i ==> 48 <= number[j] && number[j] <= 57))
+    _decreases(len - i)
   {
     if (number[i] < 48U || number[i] > 57U) return false;
     i = i + 1U;
@@ -70,10 +68,6 @@ bool femu_ps_project_number_ok(_array const uint8_t *number, size_t len)
 #include "femu_ps_pb_delivery_rules.h"
 #include "femu_ps_registry_rules.h"
 #include "femu_ps_name.h"
-
-static bool fail_oom(femu_ps_error_t *err) {
-  return femu_ps_fail_oom(err);
-}
 
 static bool slice_eq(femu_slice_t a, femu_slice_t b) { return femu_ps_bytes_equal(a.ptr, a.len, b.ptr, b.len); }
 
@@ -133,9 +127,9 @@ bool femu_ps_set_project_numbers(femu_ps_registry_t *reg, const femu_ps_project_
     femu_ps_broker_free(broker);
     return true;
   }
-  if (count > SIZE_MAX / sizeof(ordered_pair_t)) return fail_oom(err);
+  if (count > SIZE_MAX / sizeof(ordered_pair_t)) return femu_ps_fail_oom(err);
   ordered_pair_t *order = femu_ps_alloc(count * sizeof(ordered_pair_t));
-  if (order == NULL) return fail_oom(err);
+  if (order == NULL) return femu_ps_fail_oom(err);
   for (size_t i = 0U; i < count; i++) {
     order[i].project = numbers[i].project;
     order[i].index = i;
@@ -169,7 +163,7 @@ bool femu_ps_set_project_numbers(femu_ps_registry_t *reg, const femu_ps_project_
   struct femu_ps_project_numbers *table = femu_ps_alloc(head + bytes);
   if (table == NULL) {
     free(order);
-    return fail_oom(err);
+    return femu_ps_fail_oom(err);
   }
   table->pairs = (femu_ps_project_number_t *)(void *)(table + 1);
   table->count = kept;
@@ -321,7 +315,7 @@ bool femu_ps_prepare_dead_letter_publication(femu_ps_registry_t *reg, const femu
     /* The source's attributes, with the four source fields set (a source attribute of the same name is replaced). */
     size_t count = message.attr_count;
     attrs = femu_ps_alloc((count + 4U) * sizeof(femu_ps_attr_t));
-    if (attrs == NULL) return fail_oom(err);
+    if (attrs == NULL) return femu_ps_fail_oom(err);
     size_t kept = 0U;
     for (size_t i = 0U; i < count; i++) {
       if (!is_source_attribute(message.attrs[i].key)) attrs[kept++] = message.attrs[i];
@@ -423,7 +417,7 @@ bool femu_ps_pending_dead_letters(const femu_ps_registry_t *reg, femu_ps_forward
     free(items);
     free(names);
     free(records);
-    return fail_oom(err);
+    return femu_ps_fail_oom(err);
   }
   uint8_t *cursor = names;
   size_t at = 0U;

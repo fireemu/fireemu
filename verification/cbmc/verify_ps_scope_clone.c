@@ -12,12 +12,7 @@
 #include "../../native/pubsub/femu_ps_delivery.c"
 
 void *femu_ps_alloc(size_t bytes) { return malloc(bytes); }
-/* The error text is checked outside the model. The diagnostic adapter here records just the status. */
-bool femu_ps_fail(femu_ps_error_t *err, femu_ps_code_t code, const char *message) {
-  (void)message;
-  if (err != NULL) err->code = code;
-  return false;
-}
+#include "../../native/pubsub/femu_ps_error.c"
 bool nondet_bool(void);
 int64_t nondet_i64(void);
 uint32_t nondet_u32(void);
@@ -49,6 +44,13 @@ void proof_ps_scope_clone(void) {
   assert(index[1] == (leased ? 1U : 0U));
   if (copy == NULL) {
     assert(error.code == FEMU_PS_RESOURCE_EXHAUSTED && error.out_of_memory);
+    if (error.message != NULL) {
+      assert(error.message_len == sizeof("out of memory") - 1U);
+      assert(memcmp(error.message, "out of memory", sizeof("out of memory")) == 0);
+    } else {
+      assert(error.message_len == 0U);
+    }
+    femu_ps_error_reset(&error);
     assert(record.refs == 1U);
   } else {
     assert(error.code == FEMU_PS_OK && !error.out_of_memory);

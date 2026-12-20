@@ -91,6 +91,14 @@ static FEMU_TEST_NOINLINE void test_functions_database(void) {
       femu_rtdb_rest_handle_observed(db, &put, 0, false, &observer, &result);
       unsigned expected = strict && over ? 400 : full ? 503 : 200;
       CHECK(result.status == expected && box->active_count == count + (expected == 200 ? 2U : 0U));
+      if (expected != 200U) {
+        const char *message = expected == 400U ? "This request would cause a function payload exceeding the maximum size allowed."
+                                               : "Functions event admission unavailable";
+        char body_text[160];
+        int written = snprintf(body_text, sizeof(body_text), "{\n  \"error\" : \"%s\"\n}\n", message);
+        CHECK(written > 0 && (size_t)written < sizeof(body_text) && (size_t)written == result.body.len &&
+              memcmp(result.body.bytes, body_text, (size_t)written) == 0);
+      }
       if (full) ((femu_fn_outbox_t *)box)->active_bytes = bytes;
       femu_rtdb_response_free(&result);
       put.method = femu_slice_from_cstr("GET");

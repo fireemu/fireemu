@@ -51,31 +51,68 @@ run_kernel() {
     mod_cache="$FEMU_SCRATCH/checked_$label"
   fi
   mkdir -p "$mod_cache"
-  # F* checks only the modules named on its command line and loads their dependencies unchecked. The plan
-  # (`check-pal-diagnostics.py --plan`) lists every generated module the kernels depend on, in F*'s order, apart from
-  # callees' interfaces that another registered kernel proves; they are checked here first.
-  while IFS= read -r module; do
+  check_pal_modules() {
     # shellcheck disable=SC2086
     "$fstar" $FSTAR_FLAGS --include "$pal_root/pulse" --include "$out" \
-      --cache_checked_modules --cache_dir "$mod_cache" "$out/$module"
+      --cache_checked_modules --cache_dir "$mod_cache" "$@"
+  }
+
+  # F* can load dependencies without verifying them. Check each module explicitly in the order from the plan.
+  while IFS= read -r module; do
+    check_pal_modules "$out/$module"
   done < "$out/.dependencies"
+
+  # The loop expands the original names once. Append the batch paths after them.
+  kernels=$#
   for fn in "$@"; do
-    verified=0
+    found=0
     for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
       if [ -f "$fst" ]; then
-        # shellcheck disable=SC2086
-        "$fstar" $FSTAR_FLAGS --include "$pal_root/pulse" --include "$out" \
-          --cache_checked_modules --cache_dir "$mod_cache" "$fst"
-        verified=1
+        found=1
+        if [ -f "${fst}i" ]; then
+          # Keep an implementation with an interface separate from its callers.
+          # Combining them would require F* to expose the implementation.
+          check_pal_modules "$fst"
+        else
+          set -- "$@" "$fst"
+        fi
       fi
     done
-    if [ "$verified" -eq 0 ]; then
+    if [ "$found" -eq 0 ]; then
       echo "[pal] ERROR: no generated .fst found for function '$fn' in $out" >&2
       /bin/ls -la "$out" >&2
       return 1
     fi
   done
-  echo "pal-summary: $# kernels"
+  shift "$kernels"
+  if [ "$#" -eq 1 ]; then
+    check_pal_modules "$1"
+  elif [ "$#" -gt 1 ]; then
+    # Use F*'s static dependency scanner for multiple inputs, as in --dep full.
+    # Require a successful process and explicit confirmation of each implementation.
+    check_pal_modules --ext fly_deps=false "$@" > "$out/.batch-log" || {
+      rc=$?
+      cat "$out/.batch-log"
+      return "$rc"
+    }
+    cat "$out/.batch-log"
+    printf '%s\n' "$@" | awk '
+      NR == FNR {
+        sub(/^.*\//, "")
+        sub(/\.fst$/, "")
+        pending["Verified module: " $0] = $0
+        next
+      }
+      { delete pending[$0] }
+      END {
+        for (line in pending) {
+          print "[pal] ERROR: F* did not report checking " pending[line] ".fst"
+          exit 1
+        }
+      }
+    ' - "$out/.batch-log" >&2 || return 1
+  fi
+  echo "pal-summary: $kernels kernels"
 }
 
 # verify_kernel <label> <src> <fn...>: 翻訳単位ごとに1ジョブ。
@@ -102,7 +139,9 @@ verify_kernel() {
   python3 -I scripts/check-pal-diagnostics.py --include-names "$src" < "$out/.preprocessed"
   # PAL can exit successfully even when a contract was dropped or a body was replaced.
   python3 -I scripts/check-pal-diagnostics.py "$out" "$@"
-  if [ "$label" = femu_utf8 ]; then
+  # A caller also needs the module named by the imported UTF-8 contract.
+  if [ "$label" = femu_utf8 ] || [ -f "$out/Func_femu_utf8_validate.fsti" ] ||
+     [ -f "$out/Func_femu_utf8_utf16_units.fsti" ] || [ -f "$out/Func_femu_rtdb_validate_key.fsti" ]; then
     cp proof/fstar/Utf16.fst "$out/"
     "$fstar" --report_assumes error "$out/Utf16.fst"
   fi
@@ -157,13 +196,13 @@ verify_kernel "femu_json_esf" "native/json/femu_json_esf.c" femu_json_esf_caret_
 verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
   femu_stream_initial_next femu_stream_initial_trailer femu_stream_initial_fits femu_h2_can_pull femu_write_wait_for_end femu_write_attach_terminal femu_write_poll_buffered_end
 
-verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
+verify_kernel "femu_stream_keepalive" "native/io/femu_stream_keepalive.h" \
   femu_stream_keepalive_due femu_stream_keepalive_mark femu_stream_keepalive_admit
 
 verify_kernel "femu_remote_config" "native/services/femu_remote_config.h" femu_rc_slot femu_rc_hex_append
 
 verify_kernel "femu_http_drain" "native/io/femu_server.c" \
-  femu_http_drain_take femu_defer_control_request
+  femu_http_drain_take femu_defer_control_request femu_http_should_close_drain femu_http_close_drain_continue femu_http_close_drain_want
 
 verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor femu_wc_continue
 verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon femu_cel_function_start
@@ -389,6 +428,8 @@ verify_kernel "femu_fn_schedule_retry" "native/functions/femu_fn_schedule_retry.
 verify_kernel "femu_fs_aggregation_order" "native/services/femu_fs_aggregation_order.h" femu_fs_fold_scan_order femu_fs_path_byte_less femu_fs_aggregate_cursor_fits
 verify_kernel "femu_functions_task_run_now" "native/functions/femu_functions_pal.h" femu_fn_choose_python femu_python_clock_supported femu_fn_task_can_release femu_fn_task_waits_for_schedule
 verify_kernel "femu_functions_task_lookup" "native/functions/femu_functions_task_lookup.h" femu_fn_task_leaf_offset femu_fn_task_queue_end femu_fn_task_key_size
+verify_kernel "femu_fn_manifest_name" "native/functions/femu_fn_manifest_name.h" femu_fn_manifest_name_ok
+verify_kernel "femu_text_fit" "native/base/femu_text_fit.h" femu_text_fit
 verify_kernel "femu_functions_task_route" "native/functions/femu_functions_task_route.h" femu_fn_task_run_name_size
 verify_kernel "femu_functions_control_view" "native/functions/femu_functions_control_view.h" femu_fn_control_matches
 verify_kernel "femu_auth_email_case" "native/services/femu_auth_email_case.h" femu_auth_email_capacity femu_auth_email_bound femu_auth_email_context femu_auth_email_final_sigma
@@ -416,6 +457,11 @@ verify_kernel "femu_auth_tenant_seed" "native/io/femu_auth_tenant_seed.h" femu_a
 verify_kernel "femu_auth_provider_seeds" "native/io/femu_auth_provider_seeds.h" femu_auth_provider_name_byte_ok femu_auth_provider_seed_kind_ok femu_auth_provider_seed_present
 verify_kernel "femu_config_number" "native/io/femu_config_number.h" femu_config_number_issue
 verify_kernel "cli_toml_number" "native/io/femu_toml_number.h" femu_toml_digit femu_toml_digits_end femu_toml_append
+verify_kernel "femu_format_directive" "native/base/femu_format.h" femu_format_directive
+verify_kernel "femu_format_put" "native/base/femu_format.h" femu_format_put
+verify_kernel "femu_format_put_visible" "native/base/femu_format.h" femu_format_put_visible
+verify_kernel "femu_visible_copy" "native/base/femu_format.h" femu_visible_copy
+verify_kernel "femu_diagnostic_escape" "native/io/femu_diagnostic_escape.h" femu_diagnostic_escape
 verify_kernel "femu_toml_text" "native/io/femu_toml_text.h" femu_toml_quote_content femu_toml_escape_digits femu_toml_break_width femu_toml_comment_byte
 verify_kernel "femu_toml_datetime" "native/io/femu_toml_datetime.h" femu_toml_leap_year femu_toml_month_days femu_toml_digit_run
 verify_kernel "femu_source_display" "native/io/femu_source_display.h" femu_source_from_document femu_function_workers femu_function_timer_rows femu_function_wait_recovery femu_function_alive femu_function_limit femu_codebase_byte
@@ -436,7 +482,7 @@ verify_kernel "femu_appcheck_text" "native/io/femu_appcheck_text.h" femu_appchec
 verify_kernel "femu_cli_exec" "tools/femu_cli_exec.h" femu_exec_group_failed femu_exec_refuse femu_exec_status femu_exec_seed_completed femu_inspector_port_valid
 verify_kernel "femu_cli_only" "native/io/femu_cli_only.h" femu_only_qualifier femu_only_space_width femu_only_startable
 verify_kernel "femu_control_diagnostics" "native/io/femu_control_diagnostics.h" femu_control_suffix_offset femu_control_function_action femu_fault_action_allowed femu_fault_occurrence femu_resources_quiet
-verify_kernel "femu_appcheck_fields" "native/io/femu_appcheck_fields.h" femu_appcheck_field_problem femu_appcheck_service_problem
+verify_kernel "femu_appcheck_fields" "native/io/femu_appcheck_fields.h" femu_appcheck_field_problem femu_appcheck_service_problem femu_appcheck_parse_mode
 verify_kernel "femu_storage_upload_type" "native/services/femu_storage_upload_type.h" femu_storage_upload_name_end femu_storage_upload_txt femu_storage_default_content_type femu_storage_multipart_typed femu_storage_content_type_fits femu_storage_debug_c1 femu_storage_header_text
 verify_kernel "femu_storage_version_target" "native/services/femu_storage_version_target.h" femu_storage_retry_live
 verify_kernel "femu_storage_shared_put" "native/services/femu_storage_shared_put.h" femu_storage_shared_put
@@ -530,7 +576,7 @@ verify_kernel "femu_crypto_scan_lane" "native/crypto/femu_crypto_scan.h" rsa_sel
 verify_kernel "femu_wire_hpack_lane" "native/wire/femu_wire.c" hpack_opcode hpack_prefix_bits hpack_index_kind hpack_entry_fit hpack_drop_bytes h2_list_admits h2_name_lowercase h2_name_token h2_pseudo_kind h2_hop_kind h2_call_kind h2_is_trailers hpack_huff_top hpack_huff_find hpack_huff_padding_ok hpack_write_int7 wire_dec_len wire_write_dec
 verify_kernel "femu_cow_btree_lane" "native/store/femu_cow_btree.c" btree_prefixes_insert btree_split_mid btree_rebalance_plan btree_merge_separator btree_underfull btree_removed_source btree_child_slots btree_frame_step btree_first_free
 verify_kernel "femu_crypto_lane" "native/crypto/femu_crypto.c" femu_sha256_sig0 femu_sha256_sig1 femu_sha256_schedule femu_sha256_be_word femu_sha256_load femu_sha256_bs0 femu_sha256_bs1 femu_sha256_ch femu_sha256_maj femu_sha256_rounds femu_sha256_add_words femu_sha256_compress_block
-verify_kernel "femu_server_io_lane" "native/io/femu_server.c" server_project_id_ok buf_projected_cap h2_priority_stream h2_gap_low h2_gap_next h2_sid_in_gap grpc_content_type_rest_ok server_write_limit server_rbuf_after
+verify_kernel "femu_server_io_lane" "native/io/femu_server.c" server_project_id_ok buf_projected_cap h2_priority_stream h2_gap_low h2_gap_next h2_sid_in_gap grpc_content_type_rest_ok server_write_limit server_rbuf_after server_rbuf_append_action
 verify_kernel "femu_appcheck_text_lane" "native/io/femu_appcheck_text.h" femu_appcheck_colon_at femu_appcheck_digits
 verify_kernel "femu_toml_text_lane" "native/io/femu_toml_text.h" femu_toml_quotes
 verify_kernel "femu_toml_datetime_lane" "native/io/femu_toml_datetime.h" femu_toml_fraction_step
@@ -589,7 +635,7 @@ verify_kernel "femu_hosting_path_r9_3_lane" "native/hosting/femu_hosting_path.h"
 verify_kernel "femu_hosting_glob_r9_1_lane" "native/hosting/femu_hosting_glob.h" hosting_glob_kind hosting_name_end hosting_byte_or_zero hosting_glob_token_end hosting_glob_fits
 verify_kernel "femu_hosting_glob_r9_2_lane" "native/hosting/femu_hosting_glob.h" hosting_glob_prefix hosting_glob_text_from hosting_same_at hosting_digit_group
 verify_kernel "femu_hosting_glob_r9_3_lane" "native/hosting/femu_hosting_glob.h" hosting_copy_fits hosting_lang_entry hosting_reference_width
-verify_kernel "femu_hosting_text_r9_1_lane" "native/hosting/femu_hosting_text.h" hosting_kept_run hosting_html_run hosting_session_value hosting_head_line
+verify_kernel "femu_hosting_text_r9_1_lane" "native/hosting/femu_hosting_text.h" hosting_html_run hosting_session_value hosting_head_line
 verify_kernel "femu_stream_flow_r9_1_lane" "native/io/femu_stream_flow.h" flow_be32 flow_next_data flow_message_size flow_message_left
 verify_kernel "femu_stream_flow_r9_2_lane" "native/io/femu_stream_flow.h" flow_next_input flow_kept_capacity flow_released flow_earlier_deadline flow_input_end
 verify_kernel "femu_stream_flow_r9_3_lane" "native/io/femu_stream_flow.h" flow_output_place flow_may_grow flow_room
@@ -598,7 +644,7 @@ verify_kernel "femu_hosting_text_r9_2_lane" "native/hosting/femu_hosting_text.h"
 verify_kernel "femu_process_group_decide_lane" "native/base/femu_process_group_decide.h" femu_pg_after_query
 verify_kernel "femu_clock_expect_lane" "native/io/femu_clock.c" clock_field_range clock_offset_expect clock_resume_target
 verify_kernel "femu_unicode_compose_lane" "native/base/femu_unicode.h" fu_hangul_compose fu_may_compose
-verify_kernel "femu_pb_binary_emit_lane" "native/codec/femu_pb_binary.c" pb_number_width pb_room pb_emit_kind pb_key
+verify_kernel "femu_pb_binary_emit_lane" "native/codec/femu_pb_binary.c" pb_number_width pb_room pb_emit_kind pb_key pb_should_grow pb_probe_next pb_add_capped
 verify_kernel "femu_order_key_decide_lane" "native/codec/femu_order_key_decide.h" femu_ok_value_class femu_ok_timestamp_ok femu_ok_vector_dim femu_ok_emit_outcome
 verify_kernel "femu_json_esf_step_lane" "native/json/femu_json_esf.c" fs_js_after_entry fs_js_close_refused fs_js_visit_type fs_js_reserved_key
 verify_kernel "femu_wire_frame_lane" "native/wire/femu_wire.c" wire_grpc_frame wire_hpack_string_inside wire_h2_request_complete
@@ -785,6 +831,7 @@ verify_kernel "femu_rtdb_r12_c_push_next" "native/rtdb/femu_rtdb_push_id.c" push
 verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
 verify_kernel "femu_svc_ascii" "native/services/femu_svc_ascii.h" femu_svc_lower femu_svc_ieq femu_svc_prefix femu_svc_find femu_svc_after_last femu_svc_blank_end femu_svc_blank_start
 verify_kernel "femu_storage_scan" "native/services/femu_storage_scan.h" femu_storage_bucket_name_ok femu_storage_header_safe femu_storage_empty_segment femu_storage_unreadable_name femu_storage_no_control femu_storage_object_name_ok femu_storage_object_name_violation femu_storage_plus_decimal femu_storage_range_window femu_storage_range femu_storage_star femu_storage_any_case_unit femu_storage_declared_total femu_storage_span femu_storage_content_spec femu_storage_content_range femu_storage_open_range femu_storage_csv_count
+verify_kernel "femu_storage_names_refused" "native/services/femu_storage_names.h" femu_storage_names_refused
 verify_kernel "femu_auth_scan" "native/services/femu_auth_scan.h" auth_is_ascii_space auth_sat_add_i64 auth_sat_sub_i64 auth_millis_whole_second auth_keypad_digit femu_auth_phone_byte auth_js_space_len femu_auth_control_at femu_auth_has_control femu_auth_utf8_chars femu_auth_utf16_units femu_auth_uid_refusal femu_auth_password_refusal femu_auth_email_identifier femu_auth_http_uri femu_auth_scheme_rest femu_auth_uri_absolute femu_auth_refresh_number femu_auth_key_at femu_auth_query_has_key
 # lane rtdb-regex-neon
 verify_kernel "femu_rtdb_regex_cmp" "native/rtdb/femu_rtdb_regex_cmp.h" femu_rtdb_regex_cmp_u32 femu_rtdb_regex_cmp_pair femu_rtdb_regex_cmp_u32_range femu_rtdb_regex_cmp_edge_by_unit femu_rtdb_regex_cmp_triple femu_rtdb_regex_range_intersect femu_rtdb_regex_range_mode femu_rtdb_regex_edge_can_join
@@ -919,6 +966,964 @@ verify_kernel "femu_storage_glob_compile" "native/services/femu_storage_glob_rul
 verify_kernel "femu_storage_glob_match" "native/services/femu_storage_glob_rules.h" sg_clear sg_visit sg_steps
 verify_kernel "femu_storage_version_flags" "native/services/femu_storage_version_rules.h" vs_tri vs_bucket_known vs_metageneration vs_key_capacity vs_label_action vs_grown vs_mask_index
 verify_kernel "femu_storage_version_masks" "native/services/femu_storage_version_rules.h" vs_name_end vs_group_length vs_child_action vs_projection vs_selection vs_hash_base
+# Functions discovery, runtime and Eventarc request validation.
+verify_kernel "femu_fn_r11_runtime_bytes_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_clip femu_fn_rt_find_byte femu_fn_rt_skip_byte femu_fn_rt_skip_ows femu_fn_rt_trim_ows femu_fn_rt_bytes_eq femu_fn_rt_ascii_ieq femu_fn_rt_field_text
+verify_kernel "femu_fn_r11_runtime_bytes_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_origin_ok
+verify_kernel "femu_fn_r11_runtime_upstream_http_response_rfc_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_head_end femu_fn_rt_line_scan femu_fn_rt_field_line_end femu_fn_rt_status_code femu_fn_rt_crlf_scan femu_fn_rt_hex_digit femu_fn_rt_hex_end femu_fn_rt_hex_size
+verify_kernel "femu_fn_r11_runtime_upstream_http_response_rfc_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_chunk_ext_ok femu_fn_rt_crlf_at femu_fn_rt_chunk_room
+verify_kernel "femu_fn_r11_runtime_framing_relayed_answer_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_no_body femu_fn_rt_framing femu_fn_rt_length_frame femu_fn_rt_eof_completes femu_fn_rt_close_after femu_fn_rt_head_relayable femu_fn_rt_wire_len femu_fn_rt_stream_step
+verify_kernel "femu_fn_r11_runtime_buffers_descriptors_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_grow_cap femu_fn_rt_write_step femu_fn_rt_read_step
+verify_kernel "femu_fn_r11_runtime_counters_rings_formatted_text_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_sat_inc femu_fn_rt_ring_slot femu_fn_rt_causal_probe femu_fn_rt_printed femu_fn_rt_printed_len femu_fn_rt_swap_remove femu_fn_rt_json_escape femu_fn_rt_diag_end
+verify_kernel "femu_fn_r11_runtime_counters_rings_formatted_text_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_trim_byte femu_fn_rt_frac_cut femu_fn_rt_frac_digit
+verify_kernel "femu_fn_r11_runtime_worker_supervision_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_abort_plan femu_fn_rt_worker_group femu_fn_rt_pid_live femu_fn_rt_drain_due femu_fn_rt_manifest_class femu_fn_rt_blocking_choice femu_fn_rt_blocking_same femu_fn_rt_attempts_override
+verify_kernel "femu_fn_r11_runtime_worker_supervision_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_appcheck_report femu_fn_rt_attempt_form femu_fn_rt_outcome_form femu_fn_rt_settle_plan femu_fn_rt_delay_until femu_fn_rt_signature femu_fn_rt_owner_index femu_fn_rt_snapshot_name_ok
+verify_kernel "femu_fn_r11_runtime_worker_supervision_3" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_port_value femu_fn_rt_activation femu_fn_rt_restart_plan femu_fn_rt_stderr_byte femu_fn_rt_hello_wait femu_fn_rt_hello_failure femu_fn_rt_mask_step femu_fn_rt_items_fit
+verify_kernel "femu_fn_r11_runtime_worker_supervision_4" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_frame_admits femu_fn_rt_copy_staged femu_fn_rt_has_prefix femu_fn_rt_key_has_generation femu_fn_rt_kind_is
+verify_kernel "femu_fn_r11_runtime_scheduling_dispatch_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_bisect femu_fn_rt_cursor_passed femu_fn_rt_counts_busy femu_fn_rt_overlap_mode femu_fn_rt_overlap_refusal femu_fn_rt_dispatch_gate femu_fn_rt_task_slot femu_fn_rt_turn_distance
+verify_kernel "femu_fn_r11_runtime_scheduling_dispatch_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_task_waiting femu_fn_rt_capacity_use femu_fn_rt_attempt_expired femu_fn_rt_fault_due femu_fn_rt_proxy_tick femu_fn_rt_pipe_tag femu_fn_rt_blocking_wait
+verify_kernel "femu_fn_r11_runtime_stored_events_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_merge_side femu_fn_rt_ends_after femu_fn_rt_database_served femu_fn_rt_deliveries_fit femu_fn_rt_hold_event femu_fn_rt_storage_instant femu_fn_rt_event_type_ok femu_fn_rt_add_bytes
+verify_kernel "femu_fn_r11_runtime_stored_events_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_quota_admits femu_fn_rt_channel_form femu_fn_rt_is_http
+verify_kernel "femu_fn_r11_runtime_tasks_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_name_expired femu_fn_rt_name_hold femu_fn_rt_retire_mode femu_fn_rt_name_evicts femu_fn_rt_task_stat femu_fn_rt_rpc_code femu_fn_rt_status_index femu_fn_rt_frac_form
+verify_kernel "femu_fn_r11_runtime_tasks_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_violations femu_fn_rt_id_fits femu_fn_rt_releases_name femu_fn_rt_body_verdict femu_fn_rt_task_shape femu_fn_rt_task_deadline femu_fn_rt_floor_rem femu_fn_rt_task_attempts
+verify_kernel "femu_fn_r11_runtime_tasks_3" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_name_conflict femu_fn_rt_tasks_path femu_fn_rt_tasks_media femu_fn_rt_enqueue_plan
+verify_kernel "femu_fn_r11_runtime_console_startup_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_first_cursor femu_fn_rt_log_resume femu_fn_rt_resync femu_fn_rt_await_scope femu_fn_rt_conn_waits femu_fn_rt_message_step femu_fn_rt_runner_arg femu_fn_rt_supervises
+verify_kernel "femu_fn_r11_runtime_console_startup_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_codebases_refused femu_fn_rt_source_runner femu_fn_rt_clamp_instant femu_fn_rt_varint_byte femu_fn_rt_hex_char femu_fn_rt_default_type femu_fn_rt_whole_or_none femu_fn_rt_hold_drains
+verify_kernel "femu_fn_r11_runtime_console_startup_3" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_stored_oidc femu_fn_rt_has_room femu_fn_rt_json_run
+verify_kernel "femu_fn_r11_runtime_wait" "native/functions/femu_functions_runtime.c" femu_fn_blocking_wait_ms femu_fn_rt_blocking_wait
+verify_kernel "femu_fn_r11_runtime_mix" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_message_mix
+verify_kernel "femu_fn_r11_core_rules_01" "native/functions/femu_fn_core_rules.h" femu_fn_dotenv_ws_byte femu_fn_dotenv_key_byte femu_fn_ascii_ieq femu_fn_digits_u32 femu_fn_quote_end femu_fn_div_euclid femu_fn_rem_euclid
+verify_kernel "femu_fn_r11_core_rules_02" "native/functions/femu_fn_core_rules.h" femu_fn_leap_year femu_fn_days_in_month femu_fn_sat_add femu_fn_saturating_time femu_fn_bit_set femu_fn_bit_next femu_fn_day_matches femu_fn_be32
+verify_kernel "femu_fn_r11_core_rules_03" "native/functions/femu_fn_core_rules.h" femu_fn_be32s femu_fn_be64s femu_fn_tzif_counts_ok femu_fn_tzif_block femu_fn_tzif_index femu_fn_jiff_clamp femu_fn_in_dst femu_fn_mwd_day
+verify_kernel "femu_fn_r11_core_rules_04" "native/functions/femu_fn_core_rules.h" femu_fn_trailing_s_end femu_fn_deadline_seconds femu_fn_task_id_ok femu_fn_groc_time femu_fn_every_ms femu_fn_bad_utf8_prefix femu_fn_ring_at
+verify_kernel "femu_fn_r11_core_rules_05" "native/functions/femu_fn_core_rules.h" femu_fn_parent_cut femu_fn_python_runtime femu_fn_node_runtime femu_fn_crlf2_at femu_fn_crlf2_step femu_fn_task_backoff femu_fn_digit_end
+verify_kernel "femu_fn_r11_core_rules_06" "native/functions/femu_fn_core_rules.h" femu_fn_version_part femu_fn_version_ok femu_fn_path_absolute femu_fn_dotenv_space femu_fn_dotenv_skip femu_fn_find_byte femu_fn_trim_byte_end
+verify_kernel "femu_fn_r11_core_rules_07" "native/functions/femu_fn_core_rules.h" femu_fn_word_start femu_fn_word_end femu_fn_cron_range_ok femu_fn_text_room femu_fn_capture_shape femu_fn_skip_byte
+verify_kernel "femu_fn_r11_core_rules_08" "native/functions/femu_fn_core_rules.h" femu_fn_civil_days femu_fn_era_year femu_fn_month_day femu_fn_civil_date femu_fn_next_month femu_fn_local_to_utc femu_fn_offset_known femu_fn_interval_next
+verify_kernel "femu_fn_r11_core_rules_09" "native/functions/femu_fn_core_rules.h" femu_fn_sunday_zero femu_fn_few_digits_end femu_fn_sixty femu_fn_minutes_seconds femu_fn_posix_hms femu_fn_posix_name_end femu_fn_posix_day femu_fn_posix_month_rule
+verify_kernel "femu_fn_r11_core_rules_10" "native/functions/femu_fn_core_rules.h" femu_fn_event_backoff femu_fn_next_cap femu_fn_grown_cap femu_fn_total_up femu_fn_sub_floor femu_fn_log_full
+verify_kernel "femu_fn_r11_core_rules_11" "native/functions/femu_fn_core_rules.h" femu_fn_task_expired femu_fn_counts_execution femu_fn_retry_due femu_fn_stat_expired femu_fn_rate_shift femu_fn_rate_significand femu_fn_timeout_ms femu_fn_concurrency
+verify_kernel "femu_fn_r11_core_rules_12" "native/functions/femu_fn_core_rules.h" femu_fn_memory_mb femu_fn_config_size_ok femu_fn_starts_with femu_fn_same_text femu_fn_last_byte femu_fn_base_name femu_fn_ascii_lower
+verify_kernel "femu_fn_r11_core_rules_13" "native/functions/femu_fn_core_rules.h" femu_fn_fnv femu_fn_nanos femu_fn_probe_timed_out femu_fn_search_mid femu_fn_event_on_worker femu_fn_event_clock femu_fn_catch_up_window femu_fn_probe_within
+verify_kernel "femu_fn_r11_core_rules_14" "native/functions/femu_fn_core_rules.h" femu_fn_civil_time femu_fn_day_utc femu_fn_transition_utc femu_fn_stream_seed femu_fn_stream_mix femu_fn_floor_to
+verify_kernel "femu_fn_r11_core_rules_15" "native/functions/femu_fn_core_rules.h" femu_fn_next_minute femu_fn_seconds_ms femu_fn_zone_source femu_fn_cron_bit femu_fn_cron_sum femu_fn_cron_mask femu_fn_schedule_delays femu_fn_task_extended
+verify_kernel "femu_fn_r11_core_rules_16" "native/functions/femu_fn_core_rules.h" femu_fn_may_retry femu_fn_completion_action femu_fn_retired_total femu_fn_task_cancellable femu_fn_generation femu_fn_default_concurrency femu_fn_concurrency_refusal
+verify_kernel "femu_fn_r11_core_rules_17" "native/functions/femu_fn_core_rules.h" femu_fn_app_check_on femu_fn_zone_choice femu_fn_has_suffix femu_fn_segment_shape femu_fn_tzif_second
+verify_kernel "femu_fn_r11_core_functions" "native/functions/femu_functions.c" femu_fn_http_interim_head_len femu_fn_task_strict_id femu_fn_pattern_is_document femu_fn_task_watchdog_deadline_ms femu_fn_retry_policy_disabled femu_fn_retry_policy_enabled_default femu_fn_retry_backoff_for_failure
+verify_kernel "femu_fn_r11_core_event_trace" "native/functions/femu_functions_event_trace.h" femu_fn_event_trace_prefix
+verify_kernel "femu_fn_r11_core_control_view" "native/functions/femu_functions_control_view.h" femu_fn_control_view
+verify_kernel "femu_fn_r11_core_database" "native/functions/femu_fn_database.h" fn_database_star fn_database_tail fn_database_glob fn_database_part
+verify_kernel "femu_fn_r11_eventarc_bytes_1" "native/functions/femu_eventarc_rules.h" femu_ea_bytes_equal femu_ea_same_text femu_ea_has_either femu_ea_has_control
+verify_kernel "femu_fn_r11_eventarc_bytes_2" "native/functions/femu_eventarc_rules.h" femu_ea_field_valid
+verify_kernel "femu_fn_r11_eventarc_trigger_registration_1" "native/functions/femu_eventarc_rules.h" femu_ea_buf_plan femu_ea_next_cap femu_ea_registry_admits femu_ea_channel_form femu_ea_expansion_fits femu_ea_filter_count_ok femu_ea_filter_ok
+verify_kernel "femu_fn_r11_eventarc_trigger_registration_2" "native/functions/femu_eventarc_rules.h" femu_ea_match_takes femu_ea_trigger_path_ok
+verify_kernel "femu_fn_r11_eventarc_channels_femueventarcchannels_1" "native/functions/femu_eventarc_rules.h" femu_ea_sat_sub femu_ea_later femu_ea_phase femu_ea_lookup_of femu_ea_sweep_due femu_ea_retires femu_ea_earliest
+verify_kernel "femu_fn_r11_eventarc_channels_femueventarcchannels_2" "native/functions/femu_eventarc_rules.h" femu_ea_record_order femu_ea_listing_keeps femu_ea_page_take femu_ea_le64_put
+verify_kernel "femu_fn_r11_eventarc_strict_validation_1" "native/functions/femu_eventarc_rules.h" femu_ea_channel_id_ok
+verify_kernel "femu_fn_r11_eventarc_wire_sizes_1" "native/functions/femu_eventarc_rules.h" femu_ea_varint_put femu_ea_field_head femu_ea_field_put femu_ea_varint_get femu_ea_field_get femu_ea_any_size
+verify_kernel "femu_fn_r11_eventarc_wire_sizes_2" "native/functions/femu_eventarc_rules.h" femu_ea_seconds_wire femu_ea_nanos_wire femu_ea_attr_wire femu_ea_mapped_value_len femu_ea_mapped_ts femu_ea_mapped_size_check femu_ea_attr_count_ok femu_ea_attr_key_ok
+verify_kernel "femu_fn_r11_eventarc_wire_sizes_3" "native/functions/femu_eventarc_rules.h" femu_ea_event_count_check femu_ea_event_too_large femu_ea_int32_value femu_ea_last_segment femu_ea_page_size
+verify_kernel "femu_fn_r11_eventarc_credentials_femueventarcstrict_1" "native/functions/femu_eventarc_rules.h" femu_ea_graphic femu_ea_jwt_shape femu_ea_token_kind
+verify_kernel "femu_fn_r11_eventarc_strict_routes_1" "native/functions/femu_eventarc_rules.h" femu_ea_method_code femu_ea_strict_operation_ok femu_ea_strict_collection femu_ea_strict_channel femu_ea_auth_step femu_ea_reads_by_number femu_ea_token_location
+verify_kernel "femu_fn_r11_eventarc_http_port_1" "native/functions/femu_eventarc_rules.h" femu_ea_header_text femu_ea_ascii_ieq femu_ea_skip_blank femu_ea_trim_blank_end femu_ea_delivery_status femu_ea_emulator_status femu_ea_reason_index femu_ea_manifest_trigger
+verify_kernel "femu_fn_r11_eventarc_base64_and_1" "native/functions/femu_eventarc_text.h" femu_ea_base64_size femu_ea_ts_chars femu_ea_ts_layout femu_ea_date_ok femu_ea_civil_days femu_ea_ts_seconds femu_ea_ts_zone femu_ea_ts_fraction
+verify_kernel "femu_fn_r11_eventarc_base64_and_2" "native/functions/femu_eventarc_text.h" femu_ea_ts_day femu_ea_ts_time femu_ea_ts_parse
+verify_kernel "femu_fn_r11_eventarc_ordered_json_1" "native/functions/femu_eventarc_rules.h" femu_ea_container_end
+verify_kernel "femu_fn_r11_eventarc_cloudevent_conversion_1" "native/functions/femu_eventarc_rules.h" femu_ea_content_form femu_ea_attribute_taken femu_ea_extra_form femu_ea_verbatim_source femu_ea_falsy femu_ea_starts_run femu_ea_items_after femu_ea_json_same
+verify_kernel "femu_fn_r11_eventarc_channel_store_1" "native/functions/femu_eventarc_rules.h" femu_ea_operation_answer femu_ea_shown_update femu_ea_topic_suffix femu_ea_uuid_upper femu_ea_uuid_lower
+verify_kernel "femu_fn_r11_eventarc_error_replies_1" "native/functions/femu_eventarc_rules.h" femu_ea_more_follow femu_ea_echo_sorted femu_ea_epoch_nanos
+verify_kernel "femu_fn_r11_eventarc_requests_and_1" "native/functions/femu_eventarc_rules.h" femu_ea_text_fits femu_ea_body_form femu_ea_events_form femu_ea_first_empty femu_ea_location_allowed femu_ea_change_status femu_ea_listing_form femu_ea_emulator_action
+verify_kernel "femu_fn_r11_eventarc_requests_and_2" "native/functions/femu_eventarc_rules.h" femu_ea_credential_count femu_ea_definition_fits femu_ea_definition_status femu_ea_converted femu_ea_names_origin
+verify_kernel "femu_fn_r11_eventarc_base64url_groups_1" "native/functions/femu_eventarc_token.h" femu_ea_b64url_val femu_ea_b64url_char femu_ea_b64_digit femu_ea_b64_byte
+verify_kernel "femu_fn_r11_eventarc_ordered_json_2" "native/functions/femu_eventarc_rules.h" femu_ea_after_item femu_ea_depth_ok
+verify_kernel "femu_fn_r11_eventarc_remote_1" "native/functions/femu_fn_remote_config.h" femu_fn_remote_counted femu_fn_remote_members femu_fn_remote_number_ok femu_fn_remote_optional_ok femu_fn_remote_text_ok femu_fn_remote_named
+verify_kernel "femu_fn_r11_runtime_blocking_call" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_blocking_ready femu_fn_rt_blocking_woken femu_fn_rt_run_refusal femu_fn_rt_timeout_action femu_fn_rt_blocking_failure femu_fn_rt_body_window femu_fn_rt_overrides_fit
+verify_kernel "femu_fn_r11_runtime_worker_frame_values" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_hello_port femu_fn_rt_find_group femu_fn_rt_pid_value femu_fn_rt_group_update femu_fn_rt_port_update femu_fn_rt_task_code
+verify_kernel "femu_fn_r11_runtime_admission_1" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_join_room femu_fn_rt_route_split femu_fn_rt_jwt_dots femu_fn_rt_media_span femu_fn_rt_html_entity
+verify_kernel "femu_fn_r11_runtime_admission_2" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_invoker_refusal femu_fn_rt_stream_ask femu_fn_rt_credential_verdict femu_fn_rt_app_check_refusal
+verify_kernel "femu_fn_r11_runtime_control" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_drain_refusal femu_fn_rt_text_within femu_fn_rt_week_seconds femu_fn_rt_floor_seconds femu_fn_rt_clock_ms
+verify_kernel "femu_fn_r11_runtime_spawn" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_worker_program femu_fn_rt_worker_command femu_fn_rt_worker_mode femu_fn_rt_fd_limit
+verify_kernel "femu_fn_r11_runtime_change_events" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_change_kind femu_fn_rt_change_wanted femu_fn_rt_write_author femu_fn_rt_database_author femu_fn_rt_text_at femu_fn_rt_find_text
+verify_kernel "femu_fn_r11_runtime_sweep" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_sweep_kind femu_fn_rt_sweep_repeats femu_fn_rt_sweep_step
+verify_kernel "femu_fn_r11_runtime_reports_topics_tasks" "native/functions/femu_fn_runtime_rules.h" femu_fn_rt_root_section femu_fn_rt_push_state femu_fn_rt_base64_text femu_fn_rt_topic_source femu_fn_rt_tasks_action femu_fn_rt_queue_action femu_fn_rt_name_lookup
+# Functions manifest, paths, clocks and environment parsing.
+verify_kernel "femu_fn_zero_core_tzcount" "native/functions/femu_tzdb_bundle.c" femu_tzdb_zone_count
+verify_kernel "femu_fn_zero_core_trim" "native/functions/femu_fn_core_paths.h" femu_fn_space_start femu_fn_space_end trim_line
+verify_kernel "femu_fn_zero_core_join" "native/functions/femu_fn_core_paths.h" femu_fn_needs_slash join
+verify_kernel "femu_fn_zero_core_state_name" "native/functions/femu_functions.c" femu_fn_event_state_name
+verify_kernel "femu_fn_zero_core_recent" "native/functions/femu_fn_core_recent.h" femu_fn_count_down femu_fn_past_window femu_fn_loop_warns fn_outbox_check_loop_rate
+verify_kernel "femu_fn_zero_core_env" "native/functions/femu_fn_core_env.h" femu_fn_dotenv_escape fn_unescape_dotenv_val
+verify_kernel "femu_fn_zero_core_bytes" "native/functions/femu_fn_core_bytes.h" append_metadata femu_fn_relative_start
+verify_kernel "femu_fn_zero_core_ident" "native/functions/femu_fn_core_ident.h" femu_fn_capture_ident_byte femu_fn_ident_end femu_fn_database_capture
+verify_kernel "femu_fn_zero_core_stats" "native/functions/femu_fn_core_stats.h" femu_fn_wide_add femu_fn_wide_sub fn_task_stat_remove_oldest femu_fn_stat_increment femu_fn_tally_activity
+verify_kernel "femu_fn_zero_core_dispatch" "native/functions/femu_fn_core_dispatch.h" fn_outbox_dec_counter fn_outbox_inc_counter femu_fn_history_push femu_fn_stage_payload
+verify_kernel "femu_fn_zero_core_log_layout" "native/functions/femu_fn_core_dispatch.h" femu_fn_worker_log_layout femu_fn_worker_repair_room
+verify_kernel "femu_fn_zero_core_decimal" "native/functions/femu_fn_core_text.h" femu_fn_decimal_width fn_append_u64_dec fn_format_invocation_id
+verify_kernel "femu_fn_zero_core_tzif" "native/functions/femu_fn_core_schedule.h" femu_fn_tzif_header_at femu_fn_tzif_sections femu_fn_tzif_valid_indices femu_fn_tzif_initial_type femu_fn_tzif_footer_end
+verify_kernel "femu_fn_zero_core_calendar" "native/functions/femu_fn_core_schedule.h" femu_fn_calendar_fold femu_fn_cron_resume
+verify_kernel "femu_fn_zero_core_clock" "native/functions/femu_fn_clock.h" rt_i128_to_epoch_ms femu_fn_clock_manual femu_fn_clock_due
+verify_kernel "femu_fn_zero_core_text" "native/functions/femu_fn_core_text.h" fn_append_lit fn_copy_cstr
+# Eventarc channel and trigger handling.
+verify_kernel "femu_eventarc_zero_segments" "native/functions/femu_eventarc_segments.h" femu_ea_match_at femu_ea_find_byte femu_ea_skip_byte femu_ea_find_text
+verify_kernel "femu_eventarc_zero_names" "native/functions/femu_eventarc_segments.h" femu_ea_resource_end femu_ea_name_ends_at femu_ea_delimited query_param parent_of femu_ea_rpc_index
+verify_kernel "femu_eventarc_zero_leaf" "native/functions/femu_eventarc_scan.h" ea_peek femu_ea_trim_ws_end femu_ea_quoted_end femu_ea_number_end femu_ea_literal
+verify_kernel "femu_eventarc_zero_pack" "native/functions/femu_eventarc_token.h" femu_ea_token_pack femu_ea_token_read
+verify_kernel "femu_eventarc_zero_encode" "native/functions/femu_eventarc_token.h" femu_ea_token_encode
+verify_kernel "femu_eventarc_zero_decode" "native/functions/femu_eventarc_token.h" femu_ea_token_decode
+verify_kernel "femu_eventarc_zero_scope" "native/functions/femu_eventarc_scope.h" in_scope
+verify_kernel "femu_eventarc_zero_template" "native/functions/femu_eventarc_template.h" femu_ea_template_count femu_ea_template_piece
+# Functions worker input, stream progress and schedule decisions.
+verify_kernel "femu_fn_runtime_accounting" "native/functions/femu_fn_runtime_policy.h" femu_fn_rt_reservation rt_running_worker_count rt_resource_bytes femu_fn_rt_owner_room
+verify_kernel "femu_fn_runtime_history" "native/functions/femu_fn_runtime_policy.h" femu_fn_rt_history_sequence femu_fn_rt_phase_slot femu_fn_rt_pending_insert femu_fn_rt_root_kind
+verify_kernel "femu_fn_runtime_labels" "native/functions/femu_fn_runtime_policy.h" rt_fn_signature_type rt_auth_event_type
+verify_kernel "femu_fn_runtime_http_head" "native/functions/femu_fn_runtime_policy.h" femu_fn_rt_head_prefix femu_fn_rt_field_shape femu_fn_rt_content_length femu_fn_rt_field_value femu_fn_rt_type_insert
+verify_kernel "femu_fn_runtime_http_stream" "native/functions/femu_fn_runtime_policy.h" femu_fn_rt_relay_owner femu_fn_rt_relay_span femu_fn_rt_open_stream femu_fn_rt_chunk_window femu_fn_rt_chunk_progress
+verify_kernel "femu_fn_runtime_task_clock" "native/functions/femu_fn_runtime_task_policy.h" femu_fn_rt_task_residue femu_fn_rt_elapsed_ms
+verify_kernel "femu_fn_runtime_task_input" "native/functions/femu_fn_runtime_task_policy.h" femu_fn_rt_schedule_input femu_fn_rt_payload_charge femu_fn_rt_task_storage
+verify_kernel "femu_fn_runtime_task_retention" "native/functions/femu_fn_runtime_task_policy.h" femu_fn_rt_task_identity femu_fn_rt_retired_charge femu_fn_rt_retired_action femu_fn_rt_retired_pop
+verify_kernel "femu_fn_runtime_await" "native/functions/femu_fn_runtime_task_policy.h" femu_fn_rt_push_total femu_fn_rt_push_continue femu_fn_rt_wait_action femu_fn_rt_wait_view femu_fn_rt_task_deferred
+verify_kernel "femu_fn_runtime_decimal" "native/functions/femu_fn_runtime_decimal.h" femu_fn_rt_decimal_step rt_format_u128_decimal rt_format_i128_decimal
+verify_kernel "femu_fn_runtime_delivery" "native/functions/femu_fn_runtime_delivery.h" femu_fn_rt_record_bytes femu_fn_rt_eventarc_reserve femu_fn_rt_auth_storage rt_auth_delivery_bytes
+verify_kernel "femu_fn_runtime_secret_hex" "native/functions/femu_fn_runtime_delivery.h" femu_fn_rt_secret_hex
+verify_kernel "femu_fn_runtime_worker_frame" "native/functions/femu_fn_runtime_worker_policy.h" femu_fn_rt_frame_layout femu_fn_rt_advance_write femu_fn_rt_prefix_action femu_fn_rt_frame_fragment
+verify_kernel "femu_fn_runtime_worker_state" "native/functions/femu_fn_runtime_worker_policy.h" femu_fn_rt_group_members femu_fn_rt_hello_plan femu_fn_rt_worker_report femu_fn_rt_reported_generation femu_fn_rt_ignored_outcome
+verify_kernel "femu_fn_runtime_worker_recovery" "native/functions/femu_fn_runtime_worker_policy.h" femu_fn_rt_clock_sequence femu_fn_rt_clock_settled femu_fn_rt_interrupted femu_fn_rt_completion_cursor femu_fn_rt_log_start
+verify_kernel "femu_fn_runtime_token_deadline" "native/functions/femu_fn_runtime_schedule.h" femu_fn_rt_token_delay rt_await_refill
+verify_kernel "femu_fn_runtime_schedule_progress" "native/functions/femu_fn_runtime_schedule.h" femu_fn_rt_window_step femu_fn_rt_sweep_budget femu_fn_rt_open_cursor femu_fn_rt_commit_occurrence
+verify_kernel "femu_fn_runtime_control_storage" "native/functions/femu_fn_runtime_schedule.h" femu_fn_rt_allocation_hint femu_fn_rt_array_size femu_fn_rt_control_path femu_fn_rt_message_id
+# CLI discovery, display, and configuration readers.
+verify_kernel "femu_cli_help_policy" "tools/femu_cli_help_policy.h" help_flag cli_help_next cli_help_overall cli_help_write_status cli_help_supervised
+verify_kernel "femu_cli_banner_policy" "tools/femu_cli_banner_policy.h" banner_totp_note banner_appcheck_note banner_mode banner_firebase_origin banner_storage_source banner_storage_next banner_letters_policy banner_rules_policy banner_session_signing banner_explicit_verifier banner_idp_notice banner_bind_status
+verify_kernel "femu_cli_watch_policy" "tools/femu_cli_watch_policy.h" cli_catalog_total cli_search_note cli_watch_destination up_now_ms cli_watch_after cli_watch_due cli_watch_deadline cli_watch_remaining cli_watch_same_error
+verify_kernel "femu_cli_oracle_scan" "tools/femu_cli_oracle_scan.h" diff_sec_fits_ms cli_trim_line cli_field_end cli_bench_iterations
+verify_kernel "femu_cli_oracle_hex" "tools/femu_cli_oracle_hex.h" hex_nibble cli_hex_pair decode_hex cli_hex_print_digit
+verify_kernel "femu_cli_io_policy" "tools/femu_cli_io_policy.h" cli_json_summary_bits cli_clock_ns cli_reason_capacity cli_first_nul cli_config_read_problem cli_document_kind
+verify_kernel "femu_cli_discovery" "tools/femu_cli_discovery.h" cli_owner_scope cli_decimal_uid cli_parent_slash cli_local_config cli_discovery_problem
+# CLI archive and Auth artifact publication.
+verify_kernel "femu_cli_export_layout" "tools/femu_cli_export_policy.h" hub_entry_name hub_auth_sidecar hub_database_start hub_document_start hub_named_step hub_section_shape hub_name_slots hub_null_namespace hub_ttl_version
+verify_kernel "femu_cli_export_services" "tools/femu_cli_export_policy.h" hub_object_parts hub_object_number hub_entry_kind hub_bucket_action hub_sections hub_export_error
+verify_kernel "femu_cli_export_blob" "tools/femu_cli_export_blob.h" hub_blob_step hub_blob_part hub_blob_generation hub_blob_value
+verify_kernel "femu_cli_artifact_io" "tools/femu_cli_artifact_io.h" artifact_read_capacity artifact_transfer artifact_finish_write artifact_optional_file
+verify_kernel "femu_cli_artifact_config" "tools/femu_cli_artifact_io.h" artifact_manifest_shape artifact_update_flag artifact_copyable artifact_charge artifact_name_matches
+verify_kernel "femu_cli_artifact_path" "tools/femu_cli_artifact_path.h" artifact_normalize artifact_drive artifact_trim artifact_leaf artifact_parent_end
+verify_kernel "femu_cli_artifact_links" "tools/femu_cli_artifact_path.h" artifact_missing_span artifact_unresolved artifact_skip artifact_link_layout artifact_next_part artifact_ancestor
+verify_kernel "femu_cli_artifact_ownership" "tools/femu_cli_artifact_policy.h" artifact_acl_principal artifact_link_owner artifact_directory artifact_identity artifact_parent_step artifact_trust_history
+verify_kernel "femu_cli_artifact_publication" "tools/femu_cli_artifact_policy.h" artifact_pin_step artifact_target_action artifact_managed_action artifact_walk_action artifact_snapshot_consistent artifact_publication_result
+# CLI client framing, doctor, initialization and child process decisions.
+verify_kernel "femu_cliops_ops_1" "tools/femu_cli_ops_rules.h" femu_cli_join_capacity femu_cli_write_action
+verify_kernel "femu_cliops_init_1" "tools/femu_cli_init_rules.h" femu_init_assignment femu_init_profile femu_init_interactive femu_init_confirmation femu_init_escape femu_init_literal_allowed
+verify_kernel "femu_cliops_init_2" "tools/femu_cli_init_rules.h" femu_init_quote_capacity femu_init_grow femu_init_target femu_init_publication femu_init_parse_reason femu_init_ident_end
+verify_kernel "femu_cliops_network_1" "tools/femu_cli_network_rules.h" femu_cli_address_shape femu_cli_ipv4_loopback femu_cli_poll_result femu_cli_connect_result femu_cli_read_result femu_cli_origin_kind
+verify_kernel "femu_cliops_network_2" "tools/femu_cli_network_rules.h" femu_cli_skip_current femu_cli_body_extent
+verify_kernel "femu_cliops_doctor_1" "tools/femu_cli_doctor_rules.h" femu_doctor_mode femu_doctor_node_status femu_doctor_parent_end femu_doctor_export_end femu_doctor_ancestor femu_doctor_ascent
+verify_kernel "femu_cliops_doctor_2" "tools/femu_cli_doctor_rules.h" femu_doctor_missing femu_doctor_link_trusted femu_doctor_target femu_doctor_content femu_doctor_quantity femu_doctor_padding
+verify_kernel "femu_cliops_doctor_3" "tools/femu_cli_doctor_rules.h" femu_doctor_poll_delay femu_doctor_grow femu_doctor_token_byte femu_doctor_token femu_doctor_acl_principal femu_doctor_link_length
+verify_kernel "femu_cliops_doctor_4" "tools/femu_cli_doctor_rules.h" femu_doctor_entry_matches
+verify_kernel "femu_cliops_boundary_1" "tools/femu_cli_boundary_rules.h" femu_cli_reserve_size femu_cli_ipv6_loopback femu_cli_trim_in_place
+verify_kernel "femu_cliops_hub_1" "tools/femu_cli_hub_rules.h" femu_hub_config_trust femu_hub_config_choice femu_hub_locator_policy femu_hub_project_source femu_hub_safe_text femu_hub_poll_delay
+verify_kernel "femu_cliops_hub_2" "tools/femu_cli_hub_rules.h" femu_hub_host_fits femu_hub_chunk_token femu_hub_chunk_next femu_hub_length_step femu_hub_body_action femu_hub_read_room
+verify_kernel "femu_cliops_hub_3" "tools/femu_cli_hub_rules.h" femu_hub_environment_format femu_hub_output_status femu_hub_iso_duration femu_hub_duration_factor femu_hub_duration_amount femu_hub_clock_action
+verify_kernel "femu_cliops_hub_4" "tools/femu_cli_hub_rules.h" femu_hub_destination femu_hub_argument femu_hub_control_request femu_hub_status_ok femu_hub_environment_action femu_hub_chunk_end
+verify_kernel "femu_cliops_exec_options_1" "tools/femu_cli_exec_options_rules.h" femu_cli_project_flag femu_cli_verbosity femu_exec_port_issue femu_exec_stop_message femu_exec_separator femu_exec_attach_argument
+verify_kernel "femu_cliops_exec_options_2" "tools/femu_cli_exec_options_rules.h" femu_exec_positional femu_exec_missing_value femu_exec_options
+verify_kernel "femu_cliops_exec_service_1" "tools/femu_cli_exec_service_rules.h" femu_exec_config_source femu_exec_firebase_source femu_exec_config_port femu_exec_search_functions femu_exec_function_bases femu_exec_optional_product
+verify_kernel "femu_cliops_exec_service_2" "tools/femu_cli_exec_service_rules.h" femu_exec_listener femu_exec_reason femu_exec_address_mode femu_exec_authority_start femu_exec_authority_end femu_exec_inherited
+verify_kernel "femu_cliops_exec_service_3" "tools/femu_cli_exec_service_rules.h" femu_exec_install_rule femu_exec_route_index femu_exec_route_format femu_exec_disposition
+verify_kernel "femu_cliops_exec_plan_1" "tools/femu_cli_exec_plan_rules.h" femu_exec_outside_export femu_exec_import_length femu_exec_section_shape femu_exec_manifest_shape femu_exec_database femu_exec_auth_section
+verify_kernel "femu_cliops_exec_plan_2" "tools/femu_cli_exec_plan_rules.h" femu_exec_import_entry femu_exec_manifest_read femu_exec_text_warning femu_exec_text_probe femu_exec_start_requirements femu_exec_outcome
+verify_kernel "femu_cliops_exec_plan_3" "tools/femu_cli_exec_plan_rules.h" femu_exec_runner femu_exec_command femu_exec_json_escape
+verify_kernel "femu_cliops_exec_run_1" "tools/femu_cli_exec_run_rules.h" femu_exec_repeat_window femu_exec_owner_poll femu_exec_child_wait femu_exec_stop_action femu_exec_deadline_elapsed femu_exec_seed_available
+verify_kernel "femu_cliops_exec_run_2" "tools/femu_cli_exec_run_rules.h" femu_exec_seed_capacity femu_exec_ready_status femu_exec_early_exit femu_exec_shutdown_result
+verify_kernel "femu_cliops_exec_buffer_1" "tools/femu_cli_exec_buffer_rules.h" femu_exec_node_basename femu_exec_append_name
+# Auth account masks, claims, hooks and token fields.
+verify_kernel "femu_auth_account_fields" "native/services/femu_auth_account_fields.h" femu_auth_millis_remainder femu_auth_refresh_nanos auth_advance_valid_since femu_auth_record_refresh femu_auth_display_time_size femu_auth_stored_empty femu_auth_profile_field femu_auth_positive_version femu_auth_provider_slot femu_auth_factor_source femu_auth_retry_attributes femu_auth_provider_list femu_auth_password_view femu_auth_email_verification femu_auth_report_since
+verify_kernel "femu_auth_account_bytes" "native/services/femu_auth_account_bytes.h" femu_auth_record_size femu_auth_email_ascii_end femu_auth_email_ascii_copy femu_auth_email_capacity_step femu_auth_notice_size femu_auth_millis_tail femu_auth_phone_display_byte
+verify_kernel "femu_auth_account_view" "native/services/femu_auth_account_view.h" femu_auth_factor_in_order femu_auth_factor_fraction femu_auth_edge_daytime femu_auth_time_components femu_auth_formatted_size femu_auth_factor_phone femu_auth_artifact_pass femu_auth_base32_payload femu_auth_disabled_view femu_auth_attribute_view femu_auth_record_read auth_mfa_production femu_auth_factor_precision femu_auth_label_bytes femu_auth_uid_sequence auth_strict_claim_taken
+verify_kernel "femu_auth_refresh_rules" "native/services/femu_auth_refresh_rules.h" femu_auth_refresh_attempt femu_auth_refresh_budget_valid femu_auth_refresh_field_count femu_auth_refresh_charge femu_auth_tombstone_refund femu_auth_ledger_action femu_auth_token_auth_time femu_auth_firebase_claim femu_auth_refresh_with_claims femu_auth_event_times femu_auth_stage_outcome femu_auth_apply_flags
+verify_kernel "femu_auth_refresh_fixture" "native/services/femu_auth_refresh_fixture.h" femu_auth_test_oidc_refresh_limits
+verify_kernel "femu_auth_js_rules" "native/services/femu_auth_js_rules.h" femu_auth_js_notation femu_auth_js_digits_len femu_auth_js_digit femu_auth_js_container femu_auth_js_member femu_auth_hook_text
+verify_kernel "femu_auth_hook_rules" "native/services/femu_auth_hook_rules.h" femu_auth_mask_trim femu_auth_hook_mask femu_auth_claim_limit femu_auth_hook_refusal femu_auth_hook_status femu_auth_sign_in_result femu_auth_hook_profile_field femu_auth_hook_credential auth_new_account_kept_without_session
+verify_kernel "femu_auth_claim_rules" "native/services/femu_auth_claim_rules.h" femu_auth_token_scope auth_wants_legacy_token femu_auth_legacy_fallback femu_auth_whole_times femu_auth_session_result femu_auth_uid_source femu_auth_claim_source femu_auth_js_array femu_auth_scan_grow
+verify_kernel "femu_auth_claim_bytes" "native/services/femu_auth_claim_bytes.h" femu_auth_js_base femu_auth_js_value femu_auth_js_decimal femu_auth_issuer
+verify_kernel "femu_auth_custom_rules" "native/services/femu_auth_custom_rules.h" femu_auth_custom_profile femu_auth_custom_input femu_auth_custom_route femu_auth_token_start femu_auth_custom_uid femu_auth_custom_name_error femu_auth_claims_hold femu_auth_custom_clock femu_auth_custom_tenant femu_auth_custom_length
+verify_kernel "femu_auth_owner_rules" "native/services/femu_auth_owner_rules.h" femu_auth_selector_total femu_auth_identity_field femu_auth_optional_value femu_auth_optional_bool femu_auth_phone_length femu_auth_phone_step femu_auth_phone_owner femu_auth_owner_removal femu_auth_owner_copy_ok femu_auth_user_indexes
+verify_kernel "femu_auth_email_owners" "native/services/femu_auth_email_owners.h" femu_auth_owner_key_shape femu_auth_order_step femu_auth_order_width femu_auth_order_cmp femu_auth_owner_buffer femu_auth_active_state femu_auth_import_owner femu_auth_email_reservation femu_auth_owner_seen femu_auth_owner_suffix
+verify_kernel "femu_auth_account_batch" "native/services/femu_auth_account_batch.h" femu_auth_uid_error femu_auth_profile_error femu_auth_config_action femu_auth_message_capacity femu_auth_batch_date femu_auth_batch_order femu_auth_batch_email femu_auth_batch_byte_check femu_auth_batch_split femu_auth_batch_identity
+verify_kernel "femu_auth_import_fields" "native/services/femu_auth_import_fields.h" femu_auth_import_profile femu_auth_import_contact femu_auth_import_empty femu_auth_import_slot femu_auth_import_millis femu_auth_marker_span femu_auth_password_source
+verify_kernel "femu_auth_import_factors" "native/services/femu_auth_import_factors.h" femu_auth_mfa_import_account femu_auth_mfa_import_source femu_auth_mfa_import_id femu_auth_artifact_factor_list femu_auth_artifact_symbol femu_auth_artifact_key_length femu_auth_artifact_controls
+verify_kernel "femu_auth_artifact_rules" "native/services/femu_auth_artifact_rules.h" femu_auth_artifact_activity femu_auth_artifact_register femu_auth_artifact_publish femu_auth_artifact_order femu_auth_artifact_storage femu_auth_artifact_exportable femu_auth_artifact_sort
+verify_kernel "femu_auth_admin_batch" "native/services/femu_auth_admin_batch.h" femu_auth_batch_conflict femu_auth_batch_input femu_auth_batch_factor_result femu_auth_batch_row_result femu_auth_batch_revoked femu_auth_admin_enrollment femu_auth_admin_factor_limit femu_auth_admin_factor_capacity femu_auth_batch_delete_input femu_auth_batch_delete_row
+# Auth providers, identity lookup and SAML configuration.
+verify_kernel "femu_auth_extra_scan_1" "native/services/femu_auth_extra_scan.h" femu_auth_email_key_bytes femu_auth_email_in_range femu_auth_email_look femu_auth_email_form femu_auth_email_step femu_auth_scope_space
+verify_kernel "femu_auth_extra_scan_2" "native/services/femu_auth_extra_scan.h" femu_auth_scope_tail femu_auth_scope_read femu_auth_scope_claim femu_auth_project_limit femu_auth_project_named femu_auth_project_publish
+verify_kernel "femu_auth_extra_scan_3" "native/services/femu_auth_extra_scan.h" femu_auth_import_size femu_auth_format_length femu_auth_import_bytes femu_auth_query_desc femu_auth_serial_order
+verify_kernel "femu_auth_provider_scan_1" "native/services/femu_auth_provider_scan.h" femu_idp_string femu_idp_boolean femu_idp_apple femu_idp_response_mode femu_idp_valid_config femu_idp_create_check
+verify_kernel "femu_auth_provider_scan_2" "native/services/femu_auth_provider_scan.h" femu_idp_route_span femu_idp_collection femu_idp_admission femu_idp_render_flag femu_idp_fields femu_idp_insert_at
+verify_kernel "femu_auth_provider_scan_3" "native/services/femu_auth_provider_scan.h" femu_idp_page_start femu_idp_window femu_idp_component_bytes femu_idp_grow femu_idp_document_space femu_idp_page_space
+verify_kernel "femu_auth_provider_scan_4" "native/services/femu_auth_provider_scan.h" femu_idp_key_space femu_idp_write_sequence femu_idp_unreserved femu_idp_escape femu_idp_escape_space
+verify_kernel "femu_auth_provider_labels_1" "native/services/femu_auth_provider_labels.h" femu_idp_status femu_idp_reason femu_idp_collection_path femu_idp_secret_display femu_idp_seed_key
+verify_kernel "femu_auth_provider_decimal_1" "native/services/femu_auth_provider_decimal.h" femu_idp_sequence
+verify_kernel "femu_auth_provider_seed_scan_1" "native/services/femu_auth_provider_seed_scan.h" femu_idp_seed_name femu_idp_quoted femu_idp_precision femu_idp_seed_array femu_idp_seed_copies femu_idp_seed_ok
+verify_kernel "femu_auth_provider_seed_scan_2" "native/services/femu_auth_provider_seed_scan.h" femu_idp_keys_ready femu_idp_saml_display
+verify_kernel "femu_auth_saml_scan_1" "native/services/femu_auth_saml_scan.h" femu_saml_mark femu_saml_patch_parent femu_saml_certificate_count femu_saml_query_key femu_saml_query_slot femu_saml_collect_bytes
+verify_kernel "femu_auth_saml_scan_2" "native/services/femu_auth_saml_scan.h" femu_saml_operation femu_saml_create_check femu_saml_parse_result
+verify_kernel "femu_auth_oidc_cache_1" "native/services/femu_auth_oidc_cache.h" femu_oidc_reservation femu_oidc_eviction_index femu_oidc_grow femu_oidc_keep femu_oidc_compact femu_oidc_pending_expiry
+verify_kernel "femu_auth_oidc_cache_2" "native/services/femu_auth_oidc_cache.h" femu_oidc_charge femu_oidc_pending_room femu_oidc_pending_admitted femu_oidc_scope_known femu_oidc_serial_listed
+verify_kernel "femu_auth_oidc_encode_1" "native/services/femu_auth_oidc_encode.h" femu_oidc_digit femu_oidc_symbol femu_oidc_handle
+# Storage upload and request routing rules.
+verify_kernel "femu_storage_upload_memory" "native/services/femu_storage_lifecycle.h" femu_storage_slot_step femu_storage_remaining_memory femu_storage_final_media femu_storage_start_budget femu_storage_starter_bytes femu_storage_blob_capacity
+verify_kernel "femu_storage_upload_digests" "native/services/femu_storage_lifecycle.h" femu_storage_finish_place femu_storage_read_place femu_storage_digest_progress femu_storage_append_status
+verify_kernel "femu_storage_upload_phase" "native/services/femu_storage_lifecycle.h" femu_storage_query_headers femu_storage_cancel_step femu_storage_fb_resume femu_storage_fb_chunk femu_storage_json_phase
+verify_kernel "femu_storage_upload_range" "native/services/femu_storage_lifecycle.h" femu_storage_bad_range femu_storage_chunk_span femu_storage_declared_size femu_storage_end_upload
+verify_kernel "femu_storage_upload_commands" "native/services/femu_storage_lifecycle.h" femu_storage_upload_route femu_storage_denied_replay femu_storage_cancel_origin
+verify_kernel "femu_storage_patch_modes" "native/services/femu_storage_metadata_plan.h" femu_storage_patch_text_action femu_storage_patch_flags femu_storage_patch_custom femu_storage_custom_wire femu_storage_document_action
+verify_kernel "femu_storage_custom_values" "native/services/femu_storage_metadata_plan.h" femu_storage_declared_field femu_storage_custom_action femu_storage_cel_custom femu_storage_cel_number femu_storage_cel_crc
+verify_kernel "femu_storage_custom_sizes" "native/services/femu_storage_metadata_plan.h" femu_storage_digest_source femu_storage_custom_size femu_storage_custom_capacity femu_storage_custom_tail femu_storage_link_size
+verify_kernel "femu_storage_restored_values" "native/services/femu_storage_metadata_plan.h" femu_storage_join_token femu_storage_restore_number femu_storage_batch_generation femu_storage_bad_custom_key
+verify_kernel "femu_storage_metadata_controls" "native/services/femu_storage_metadata_plan.h" femu_storage_header_source femu_storage_metadata_failure femu_storage_scalar_text femu_storage_session_credential femu_storage_event_member
+verify_kernel "femu_storage_checkpoint_data" "native/services/femu_storage_checkpoint.h" femu_storage_checkpoint_words femu_storage_checkpoint_bytes
+verify_kernel "femu_storage_reason_index" "native/services/femu_storage_http_plan.h" femu_storage_reason_index
+verify_kernel "femu_storage_header_bounds" "native/services/femu_storage_http_plan.h" femu_storage_header_next femu_storage_header_reserve femu_storage_header_kept femu_storage_wire_size
+verify_kernel "femu_storage_forward_header" "native/services/femu_storage_http_plan.h" femu_storage_delimiter_next femu_storage_forward_name femu_storage_forward_value
+verify_kernel "femu_storage_preflight" "native/services/femu_storage_http_plan.h" femu_storage_accept_host femu_storage_bad_origin femu_storage_preflight_kind femu_storage_preflight_field
+verify_kernel "femu_storage_response_cors" "native/services/femu_storage_http_plan.h" femu_storage_note_success femu_storage_frame_policy femu_storage_response_cors femu_storage_exposure femu_storage_bucket_response
+verify_kernel "femu_storage_media_selection" "native/services/femu_storage_http_plan.h" femu_storage_media_range femu_storage_media_extent femu_storage_media_disposition femu_storage_media_tag femu_storage_media_type
+verify_kernel "femu_storage_fallback_path" "native/services/femu_storage_route_plan.h" femu_storage_reserved_prefix femu_storage_fallback_kind femu_storage_xml_target femu_storage_resource_base
+verify_kernel "femu_storage_object_path" "native/services/femu_storage_route_plan.h" femu_storage_object_route femu_storage_fb_route femu_storage_transfer_route femu_storage_continuation
+verify_kernel "femu_storage_bucket_path" "native/services/femu_storage_route_plan.h" femu_storage_app_route femu_storage_request_shape femu_storage_gate_count femu_storage_bucket_answer femu_storage_bucket_action
+verify_kernel "femu_storage_principal_path" "native/services/femu_storage_route_plan.h" femu_storage_name_fault femu_storage_upload_fault femu_storage_app_evidence femu_storage_fault_reply femu_storage_principal_path femu_storage_bearer_check
+verify_kernel "femu_storage_claim_path" "native/services/femu_storage_route_plan.h" femu_storage_auth_prefix femu_storage_token_path femu_storage_anonymous femu_storage_claim_source femu_storage_claim_fields
+verify_kernel "femu_storage_rules_path" "native/services/femu_storage_route_plan.h" femu_storage_default_rules femu_storage_list_target femu_storage_denial_kind femu_storage_claim_slots
+# Storage multipart and form field handling.
+verify_kernel "femu_storage_form_parts" "native/services/femu_storage_form_rules.h" form_lossy_capacity form_line_end form_part_start form_boundary_kind form_text_capacity form_field_start
+verify_kernel "femu_storage_form_policy" "native/services/femu_storage_form_rules.h" form_as_u64 form_policy_expired form_condition_kind form_operator form_length_result
+verify_kernel "femu_storage_mpu_begin" "native/services/femu_storage_mpu_rules.h" mpu_route mpu_active_slot mpu_class_mode mpu_metadata_ok mpu_header_result mpu_part_size_ok
+verify_kernel "femu_storage_mpu_tags" "native/services/femu_storage_mpu_rules.h" mpu_quote_at mpu_escaped_tag
+verify_kernel "femu_storage_mpu_finish" "native/services/femu_storage_mpu_rules.h" mpu_has_room mpu_copy_chunk mpu_read_action mpu_total_fits mpu_response_ready mpu_publish_result
+verify_kernel "femu_storage_mpu_pages" "native/services/femu_storage_mpu_rules.h" mpu_page_limit mpu_page_step mpu_after_marker mpu_item_before
+# Service storage, protobuf encoding, history and value conversion.
+verify_kernel "femu_svc_buffer" "native/services/femu_svc_buffer.h" femu_svc_append_action femu_svc_grow femu_svc_finish_size femu_svc_escape_capacity femu_svc_auto_char femu_svc_uuid_octet femu_svc_time_remainder
+verify_kernel "femu_svc_query" "native/services/femu_svc_query.h" femu_svc_hex_nibble femu_svc_upper_hex femu_svc_unreserved femu_svc_form_octet femu_svc_form_start femu_svc_form_count
+verify_kernel "femu_svc_limits" "native/services/femu_svc_limits.h" femu_svc_object_limit femu_svc_storage_policy
+verify_kernel "femu_svc_history" "native/services/femu_svc_history.h" femu_svc_tx_live femu_svc_wait_owned femu_svc_tx_evict femu_svc_timeline_bytes femu_svc_history_index femu_svc_history_drop femu_svc_history_ceiling femu_svc_history_capacity femu_svc_charge_live femu_svc_namespace_prefix femu_svc_live_fits femu_svc_version_action femu_svc_version_floor femu_svc_remaining_bytes femu_svc_charge_retired femu_svc_clone_slots femu_svc_history_copy femu_svc_view_start femu_svc_reset_mode femu_svc_align_micros femu_svc_bump_clock
+verify_kernel "femu_svc_snapshot" "native/services/femu_svc_snapshot.h" femu_svc_name_matches femu_svc_rules_policy femu_svc_named_rules_admit femu_svc_rules_slot femu_svc_install_rules femu_svc_clear_report femu_svc_free_slot femu_svc_restore_sequence femu_svc_seed_after_reset femu_svc_quota_move femu_svc_replace_generation fs_timeline_in_scope
+verify_kernel "femu_svc_bytes" "native/services/femu_svc_bytes.h" femu_svc_bytes_capacity femu_svc_sextet femu_svc_bytes_push femu_svc_typed_bytes_problem
+verify_kernel "femu_svc_json" "native/services/femu_svc_json.h" femu_svc_leap_retry femu_svc_leap_carry femu_svc_json_number femu_svc_coordinate femu_svc_reference_step femu_svc_reference_result fs_json_null_payload femu_svc_json_items femu_svc_json_too_deep femu_svc_deferred_kind femu_svc_codec_detail
+verify_kernel "femu_svc_value" "native/services/femu_svc_value.h" femu_svc_plain_kind femu_svc_integer_input femu_svc_collection_plan femu_svc_typed_value femu_svc_map_payload femu_svc_vector_marker femu_svc_literal_key femu_svc_double_form femu_svc_coordinate_form
+verify_kernel "femu_svc_fields" "native/services/femu_svc_fields.h" femu_svc_segment_mode femu_svc_advance_scratch femu_svc_ttl_clock femu_svc_path_edit femu_svc_edit_slots femu_svc_delete_source femu_svc_whole_document femu_svc_field_separator
+verify_kernel "femu_svc_wire" "native/services/femu_svc_wire.h" put_varint fs_reverse_tail
+verify_kernel "femu_svc_pb" "native/services/femu_svc_pb.h" femu_svc_wire_tag femu_svc_entry_size femu_svc_child_index femu_svc_container_tag femu_svc_timestamp_mask femu_svc_geopoint_mask femu_svc_raw_value_mode femu_svc_value_field femu_svc_doc_member femu_svc_map_member femu_svc_entry_slot femu_svc_document_format femu_svc_document_shape
+verify_kernel "femu_svc_names" "native/services/femu_svc_names.h" femu_svc_projects_prefix femu_svc_marker_at fs_after_first femu_svc_document_start femu_svc_document_segments femu_svc_doc_parent femu_svc_segment_fault femu_svc_name_limit
+verify_kernel "femu_svc_account" "native/services/femu_svc_account.h" femu_svc_wait_count femu_svc_add_charge femu_svc_scalar_size femu_svc_charge_mode femu_svc_entry_charge femu_svc_vector_fault femu_svc_document_fields femu_svc_doc_tag femu_svc_limit_phase femu_svc_nested_key femu_svc_implied_mode femu_svc_payload_fault
+verify_kernel "femu_svc_property" "native/services/femu_svc_property.h" femu_svc_path_capacity femu_svc_quoted_end femu_svc_key_order fs_key_before femu_svc_property_byte fs_prop_put_segment femu_svc_property_room femu_svc_property_cut
+verify_kernel "femu_svc_rules" "native/services/femu_svc_rules.h" femu_svc_read_step femu_svc_lookup_tree femu_svc_order_slots femu_svc_order_action femu_svc_parent_slots femu_svc_component_next femu_svc_path_slot femu_svc_rules_resources femu_svc_rules_route femu_svc_rules_verdict
+verify_kernel "femu_svc_write" "native/services/femu_svc_write.h" femu_svc_precondition femu_svc_update_method femu_svc_merge_base femu_svc_index_status femu_svc_presence_status femu_svc_delete_phase femu_svc_publication_status
+verify_kernel "femu_svc_denial" "native/services/femu_svc_denial.h" fs_cel_method_name femu_svc_diagnostic_hex femu_svc_denial_octet femu_svc_log_prefix
+verify_kernel "femu_svc_grouped" "native/services/femu_svc_grouped.h" femu_svc_grouped_digits fs_format_grouped
+verify_kernel "femu_svc_request" "native/services/femu_svc_request.h" femu_svc_request_refuse femu_svc_take_failure femu_svc_request_integer
+# Filter paths, comparisons, and query shape checks.
+verify_kernel "femu_fs_query_comparisons" "native/services/femu_fs_query_decisions.h" fs_val_type_rank femu_fs_query_unary femu_fs_query_comparison femu_fs_query_match femu_fs_query_membership
+verify_kernel "femu_fs_query_buffers" "native/services/femu_fs_query_decisions.h" femu_fs_query_key_room femu_fs_query_key_reserve femu_fs_query_grow femu_fs_query_cursor_prefix femu_fs_query_cursor_allows
+verify_kernel "femu_fs_query_scope" "native/services/femu_fs_query_decisions.h" femu_fs_query_last_start femu_fs_query_has_child femu_fs_query_scope femu_fs_query_name femu_fs_query_path_tail
+verify_kernel "femu_fs_query_rules" "native/services/femu_fs_query_decisions.h" femu_fs_query_twin femu_fs_query_number_walk femu_fs_query_constraint femu_fs_query_branches femu_fs_query_combinations
+verify_kernel "femu_fs_query_order" "native/services/femu_fs_query_decisions.h" femu_fs_query_inequality femu_fs_query_leaf_action femu_fs_query_distance femu_fs_query_vector femu_fs_query_threshold
+verify_kernel "femu_fs_query_allocation" "native/services/femu_fs_query_decisions.h" femu_fs_query_key_status femu_fs_query_array_fits femu_fs_query_exact_name femu_fs_query_rule_result
+verify_kernel "femu_fs_query_fault" "native/services/femu_fs_query_fault.h" fs_fp_fail
+verify_kernel "femu_fs_query_path_faults" "native/services/femu_fs_query_paths.h" femu_fs_query_quote_fault femu_fs_query_segment_fault femu_fs_query_segment_action femu_fs_query_config_path femu_fs_query_mask_action
+verify_kernel "femu_fs_query_path_reports" "native/services/femu_fs_query_paths.h" femu_fs_query_mask_message femu_fs_query_path_message femu_fs_query_parent_step femu_fs_query_timestamp_action femu_fs_query_reference_action
+verify_kernel "femu_fs_query_reference_part" "native/services/femu_fs_query_paths.h" femu_fs_query_reference_piece
+verify_kernel "femu_fs_query_reference_scan" "native/services/femu_fs_query_reference.h" femu_fs_query_database_end
+verify_kernel "femu_fs_query_filter_equality" "native/services/femu_fs_query_shape.h" femu_fs_query_leaf_kind femu_fs_query_timestamp_equal femu_fs_query_tree_action femu_fs_query_operator_slot femu_fs_query_key_walk
+verify_kernel "femu_fs_query_filter_operands" "native/services/femu_fs_query_shape.h" femu_fs_query_operand femu_fs_query_census femu_fs_query_conflict femu_fs_query_disjunction femu_fs_query_empty_action
+verify_kernel "femu_fs_query_filter_expansion" "native/services/femu_fs_query_shape.h" femu_fs_query_flat_width femu_fs_query_width femu_fs_query_leaf_rows femu_fs_query_remaining femu_fs_query_array_rows
+verify_kernel "femu_fs_query_filter_limits" "native/services/femu_fs_query_shape.h" femu_fs_query_key_equality femu_fs_query_expansion_limit femu_fs_query_warning_room
+verify_kernel "femu_fs_query_execution_order" "native/services/femu_fs_query_execution.h" femu_fs_query_order_capacity femu_fs_query_key_position femu_fs_query_scan_prefix femu_fs_query_sort femu_fs_query_window
+verify_kernel "femu_fs_query_execution_vector" "native/services/femu_fs_query_execution.h" femu_fs_query_projection femu_fs_query_vector_matches femu_fs_query_vector_action femu_fs_query_distance_passes femu_fs_query_distance_projection
+verify_kernel "femu_fs_query_execution_aggregation" "native/services/femu_fs_query_execution.h" femu_fs_query_aggregate_operand femu_fs_query_alias_ordinal
+verify_kernel "femu_fs_query_index_policy" "native/services/femu_fs_query_index.h" femu_fs_query_explain_mode femu_fs_query_index_policy femu_fs_query_index_refusal femu_fs_query_single_index femu_fs_query_index_slot
+verify_kernel "femu_fs_query_index_reports" "native/services/femu_fs_query_index.h" femu_fs_query_report_action femu_fs_query_split_step femu_fs_query_member femu_fs_query_served
+verify_kernel "femu_fs_query_zigzag" "native/services/femu_fs_query_zigzag.h" femu_fs_query_seek
+verify_kernel "femu_fs_query_debug_explain" "native/services/femu_fs_query_debug.h" fs_explain_set_debug
+verify_kernel "femu_fs_query_metrics_limits" "native/services/femu_fs_query_metrics.h" femu_fs_query_entry_cap femu_fs_query_entries femu_fs_query_plan_count femu_fs_query_plan_mode femu_fs_query_modeled
+verify_kernel "femu_fs_query_metrics_billing" "native/services/femu_fs_query_metrics.h" femu_fs_query_blocks femu_fs_query_vector_reads femu_fs_query_bill femu_fs_query_aggregate_scans
+verify_kernel "femu_fs_query_explain_wire" "native/services/femu_fs_query_explain.h" femu_fs_query_clock femu_fs_query_elapsed femu_fs_query_duration femu_fs_query_formatted femu_fs_query_option_tag femu_fs_query_reply_layout
+verify_kernel "femu_fs_query_aggregate_values" "native/services/femu_fs_query_explain.h" femu_fs_query_sum_step femu_fs_query_aggregate_result
+# Firestore gRPC request and fault handling.
+verify_kernel "femu_fs_request_policy_1" "native/services/femu_fs_request_policy.h" femu_fs_bearer_kind femu_fs_jwt_shape femu_fs_unsigned_times femu_fs_credential_result femu_fs_claim_result femu_fs_mock_allowed
+verify_kernel "femu_fs_request_policy_2" "native/services/femu_fs_request_policy.h" femu_fs_issuer_span femu_fs_routed_auth femu_fs_project_route femu_fs_database_suffix femu_fs_fault_category femu_fs_fault_action
+verify_kernel "femu_fs_request_policy_3" "native/services/femu_fs_request_policy.h" femu_fs_other_audience femu_fs_foreign_route
+verify_kernel "femu_fs_query_policy_1" "native/services/femu_fs_query_policy.h" fs_json_enum_unspecified femu_fs_filter_depth femu_fs_filter_problem femu_fs_composite_problem femu_fs_cursor_before femu_fs_query_count_source
+verify_kernel "femu_fs_query_policy_2" "native/services/femu_fs_query_policy.h" femu_fs_query_count_value femu_fs_order_descending femu_fs_nearest_problem femu_fs_wire_distance femu_fs_aggregate_problem femu_fs_aggregate_kind
+# Firestore operation parsing and delivery rules.
+verify_kernel "femu_fs_listing_hash" "native/services/femu_fs_listing_hash.h" femu_fs_fnv_step femu_fs_fnv_bytes femu_fs_fnv_word fs_fnv1a fs_fnv1a_session fs_partition_key_hash
+verify_kernel "femu_fs_listing_token" "native/services/femu_fs_listing_token.h" femu_fs_listing_token_size femu_fs_listing_cursor_size femu_fs_listing_token_frame femu_fs_listing_text_end femu_fs_listing_token_body
+verify_kernel "femu_fs_listing_policy" "native/services/femu_fs_listing_policy.h" femu_fs_listing_child femu_fs_listing_child_capacity femu_fs_listing_upper_bound femu_fs_listing_clause_fits femu_fs_listing_missing femu_fs_listing_key_order femu_fs_listing_arity femu_fs_listing_values_fit femu_fs_listing_resume femu_fs_listing_groups_fit femu_fs_listing_emit femu_fs_listing_bind femu_fs_listing_detail femu_fs_listing_size_prefix femu_fs_listing_refused femu_fs_listing_spellings
+verify_kernel "femu_fs_partition_rules" "native/services/femu_fs_partition_rules.h" femu_fs_partition_index_cmp femu_fs_partition_priority_cmp femu_fs_partition_sample fs_partition_key femu_fs_partition_shape femu_fs_partition_prefer femu_fs_partition_duplicate femu_fs_partition_page_end femu_fs_partition_text_len femu_fs_partition_count_mode femu_fs_partition_refusal_status
+verify_kernel "femu_fs_batch_rules" "native/services/femu_fs_batch_rules.h" femu_fs_batch_target femu_fs_batch_response femu_fs_batch_payload femu_fs_batch_scan femu_fs_batch_decode_step femu_fs_batch_diagnostic femu_fs_batch_copy_map femu_fs_batch_conversion femu_fs_batch_decode_count femu_fs_batch_scratch_limit femu_fs_request_first_unknown femu_fs_batch_unknown_kind femu_fs_batch_response_capacity
+# Firestore RPC fields and message validation.
+verify_kernel "femu_fs_rpc_fields" "native/services/femu_fs_rpc_fields.h" femu_fs_rpc_timestamp_field femu_fs_rpc_nanos femu_fs_rpc_int64 femu_fs_rpc_wrapper femu_fs_rpc_precondition femu_fs_rpc_tx_option femu_fs_rpc_mask_next femu_fs_rpc_transform_field femu_fs_rpc_transform_valid femu_fs_rpc_write_field femu_fs_rpc_write_selected femu_fs_rpc_write_valid femu_fs_rpc_document_transform femu_fs_rpc_array_slots
+verify_kernel "femu_fs_rpc_query" "native/services/femu_fs_rpc_query.h" femu_fs_rpc_cursor_field femu_fs_rpc_filter_field femu_fs_rpc_filter_member femu_fs_rpc_filter_issue femu_fs_rpc_query_field femu_fs_rpc_selector_field femu_fs_rpc_nearest_field femu_fs_rpc_nearest_issue femu_fs_rpc_distance_measure femu_fs_rpc_aggregation_field femu_fs_rpc_aggregation_member femu_fs_rpc_reference_copied
+verify_kernel "femu_fs_managed_policy" "native/services/femu_fs_managed_policy.h" femu_fs_project_restricted femu_fs_catalog_action femu_fs_database_available femu_fs_byte_key_matches femu_fs_reference_suffix femu_fs_import_action femu_fs_import_prefix_length femu_fs_import_name_bytes
+verify_kernel "femu_fs_routes" "native/services/femu_fs_routes.h" femu_fs_method_candidate fs_is_streaming_custom_method femu_fs_custom_suffix femu_fs_pipeline_route femu_fs_collection_route femu_fs_defer_missing femu_fs_route_parent femu_fs_route_completion femu_fs_grpc_status femu_fs_frame_action femu_fs_query_detail
+verify_kernel "femu_fs_resource_scan" "native/services/femu_fs_resource_scan.h" femu_fs_database_start femu_fs_resource_bound femu_fs_resource_slashes femu_fs_nonempty_segments femu_fs_first_control femu_fs_documents_relative
+# Firestore gRPC streaming and wire format.
+verify_kernel "femu_fs_grpc_fields" "native/services/femu_fs_grpc_fields.h" femu_fs_grpc_collection_ids_wire femu_fs_grpc_partition_wire femu_fs_grpc_documents_wire femu_fs_grpc_batch_write_wire femu_fs_grpc_range_field femu_fs_grpc_get_field femu_fs_grpc_batch_get_field femu_fs_grpc_query_field femu_fs_grpc_aggregate_field femu_fs_grpc_listen_field femu_fs_grpc_target_field femu_fs_grpc_target_change_field femu_fs_grpc_document_change_field femu_fs_grpc_removal_field
+verify_kernel "femu_fs_grpc_policy" "native/services/femu_fs_grpc_policy.h" femu_fs_grpc_payload_kind femu_fs_grpc_decode_status femu_fs_grpc_bad_id_byte femu_fs_grpc_resource_action femu_fs_grpc_headers femu_fs_grpc_needs_check femu_fs_grpc_partition_detail femu_fs_grpc_query_header femu_fs_grpc_query_metrics femu_fs_grpc_latest_read femu_fs_grpc_unframe femu_fs_grpc_clear_read femu_fs_grpc_hint femu_fs_grpc_name_size femu_fs_grpc_array_bytes
+verify_kernel "femu_fs_wc_policy" "native/services/femu_fs_wc_policy.h" femu_fs_wc_request femu_fs_wc_target femu_fs_wc_documents femu_fs_wc_decode femu_fs_wc_filter_tags femu_fs_wc_direction femu_fs_wc_payload femu_fs_wc_defaults femu_fs_wc_append_id
+verify_kernel "femu_fs_write_policy" "native/services/femu_fs_write_policy.h" femu_fs_write_operation femu_fs_write_json_status femu_fs_write_json_array femu_fs_write_char femu_fs_write_octet femu_fs_write_terminal femu_fs_write_handshake femu_fs_write_ack femu_fs_write_advance femu_fs_grpc_print_length
+verify_kernel "femu_fs_listen_policy" "native/services/femu_fs_listen_policy.h" femu_fs_listen_probe femu_fs_listen_deadline femu_fs_listen_id_conflict femu_fs_listen_conflict femu_fs_listen_occupied femu_fs_listen_varint femu_fs_listen_signed femu_fs_listen_pack_length femu_fs_listen_rebind femu_fs_listen_ordered_query femu_fs_listen_admitted femu_fs_listen_resume femu_fs_listen_marker femu_fs_listen_departure femu_fs_listen_match femu_fs_listen_query_context femu_fs_listen_token_suffix
+# Prove the signed timestamp reconstruction, form codec and staged service decisions.
+verify_kernel "femu_svc_form_codec" "native/services/femu_svc_form_codec.h" femu_svc_decode_form femu_svc_encode_form_byte femu_svc_form_value
+verify_kernel "femu_svc_stage" "native/services/femu_svc_stage.h" femu_svc_forget_rules femu_svc_capture_ready femu_svc_restore_status femu_svc_reset_targets
+verify_kernel "femu_svc_time" "native/services/femu_services.c" femu_services_i128_to_ts
+verify_kernel "femu_svc_clock" "native/services/femu_svc_clock.h" femu_svc_seconds_limb femu_svc_seconds_signed femu_svc_instant_parts
+# Integrate the next Auth claim and tenant proof registrations.
+verify_kernel "femu_auth_tenant_history_counter" "native/services/femu_auth_tenant.c" femu_auth_tenant_debug_fail_history_write
+verify_kernel "femu_auth_oidc_text_1" "native/services/femu_auth_oidc_text.h" femu_oidc_uri_delimiters femu_oidc_upper femu_oidc_email_copy femu_oidc_error_space femu_oidc_response_space femu_oidc_string_kind
+verify_kernel "femu_auth_oidc_text_2" "native/services/femu_auth_oidc_text.h" femu_oidc_attribute
+verify_kernel "femu_auth_oidc_policy_1" "native/services/femu_auth_oidc_policy.h" femu_oidc_provider_mode femu_oidc_issuer_state femu_oidc_local_config femu_oidc_header_ok femu_oidc_id_token_only femu_oidc_audiences
+verify_kernel "femu_auth_oidc_policy_2" "native/services/femu_auth_oidc_policy.h" femu_oidc_audience_step femu_oidc_claim_time femu_oidc_nonce_action femu_oidc_uri_check femu_oidc_endpoint
+verify_kernel "femu_auth_oidc_resume_1" "native/services/femu_auth_oidc_resume.h" femu_oidc_resume_shape femu_oidc_resume_uri femu_oidc_resume_slots femu_oidc_resume_member femu_oidc_scope_active femu_oidc_scope_matches
+verify_kernel "femu_auth_oidc_resume_2" "native/services/femu_auth_oidc_resume.h" femu_oidc_provider_unchanged femu_oidc_response_action
+verify_kernel "femu_auth_tenant_numbers_1" "native/services/femu_auth_tenant_numbers.h" femu_tn_decimal femu_tn_suffix_digit femu_tn_named_id
+verify_kernel "femu_auth_tenant_page_1" "native/services/femu_auth_tenant_page.h" femu_tn_page_decode femu_tn_page_mode femu_tn_page_cut femu_tn_page_hex
+verify_kernel "femu_auth_tenant_bytes_1" "native/services/femu_auth_tenant_bytes.h" femu_tn_concat_space femu_tn_concat femu_tn_scan_bounds femu_tn_row_copied femu_tn_key_suffix femu_tn_answer_ready
+verify_kernel "femu_auth_tenant_history_1" "native/services/femu_auth_tenant_history.h" femu_tn_stored_sequence femu_tn_successor femu_tn_seed_incarnation femu_tn_seed_action femu_tn_seed_ready femu_tn_history_next
+verify_kernel "femu_auth_tenant_history_2" "native/services/femu_auth_tenant_history.h" femu_tn_history_sequence femu_tn_history_record femu_tn_replacement femu_tn_id_action femu_tn_current femu_tn_transfer
+verify_kernel "femu_auth_tenant_routes_1" "native/services/femu_auth_tenant_routes.h" femu_tn_method femu_tn_route_base femu_tn_management femu_tn_project femu_tn_service_route femu_tn_provider_route
+verify_kernel "femu_auth_tenant_routes_2" "native/services/femu_auth_tenant_routes.h" femu_tn_user_route femu_tn_normalize
+verify_kernel "femu_auth_tenant_policy_1" "native/services/femu_auth_tenant_policy.h" femu_tn_policy_api femu_tn_authenticates femu_tn_disabled femu_tn_signin femu_tn_recovery femu_tn_signup
+verify_kernel "femu_auth_tenant_policy_2" "native/services/femu_auth_tenant_policy.h" femu_tn_admin_lookup femu_tn_denial
+verify_kernel "femu_auth_tenant_selection_1" "native/services/femu_auth_tenant_selection.h" femu_tn_provider_admission femu_tn_saml_selector femu_tn_saml_body_conflict femu_tn_signed_conflict femu_tn_saml_resolution femu_tn_refresh_marker
+verify_kernel "femu_auth_tenant_selection_2" "native/services/femu_auth_tenant_selection.h" femu_tn_refresh_part femu_tn_refresh_scope femu_tn_named_target femu_tn_path_check femu_tn_admin_target femu_tn_missing
+verify_kernel "femu_auth_management_reply_1" "native/services/femu_auth_management_reply.h" femu_auth_management_ok femu_auth_management_bad_request
+verify_kernel "femu_auth_oidc_indices_1" "native/services/femu_auth_oidc_indices.h" femu_oidc_same_entry femu_oidc_release_at femu_oidc_snapshot_serial femu_oidc_append_pending femu_oidc_invalidate femu_oidc_member_slots
+verify_kernel "femu_auth_oidc_requests_1" "native/services/femu_auth_oidc_requests.h" femu_oidc_part femu_oidc_previous_param femu_oidc_signed_prefix femu_oidc_signed_seconds femu_oidc_default_action femu_oidc_scope_step
+# Integrate the next Auth claim and tenant proof registrations.
+verify_kernel "femu_auth_query_rules" "native/services/femu_auth_query_rules.h" auth_cmp_optional_text femu_auth_query_order auth_query_matches femu_auth_query_scan femu_auth_query_expression femu_auth_query_value femu_auth_query_primary femu_auth_query_sort femu_auth_query_direction femu_auth_query_window femu_auth_query_page
+verify_kernel "femu_auth_session_cookie" "native/services/femu_auth_session_cookie.h" femu_auth_cookie_number femu_auth_cookie_rewrite femu_auth_cookie_decoding femu_auth_cookie_refusal
+verify_kernel "femu_auth_signin_route" "native/services/femu_auth_signin_route.h" femu_auth_sms_number femu_auth_sms_purpose femu_auth_sms_active femu_auth_sms_result femu_auth_method_denial femu_auth_signup_denial femu_auth_link_denial femu_auth_signup_route femu_auth_guard_scope femu_auth_guard_lookup
+verify_kernel "femu_auth_uri_host" "native/services/femu_auth_uri_host.h" femu_auth_uri_marker femu_auth_uri_authority_end femu_auth_uri_host_start femu_auth_uri_host_bounds
+verify_kernel "femu_auth_pending_rules" "native/services/femu_auth_pending_rules.h" femu_auth_pending_select femu_auth_pending_keep femu_auth_pending_fields femu_auth_pending_count femu_auth_factor_remove femu_auth_factor_append femu_auth_record_source
+verify_kernel "femu_auth_factor_rules" "native/services/femu_auth_factor_rules.h" auth_totp_period_secs auth_totp_digits_count auth_totp_ttl_secs femu_auth_factor_window femu_auth_factor_interval femu_auth_factor_match femu_auth_factor_last femu_auth_factor_kind femu_auth_factor_required
+# Prove service identity and payload rules, and use a shared timestamp conversion.
+verify_kernel "femu_svc_identity" "native/services/femu_svc_identity.h" femu_svc_fill_id femu_svc_uuid_text
+verify_kernel "femu_svc_payload" "native/services/femu_svc_payload.h" femu_svc_unpack_bytes femu_svc_before_leap femu_svc_map_control
+# Verify decisions in cliconfig and exercise outstanding integration boundaries.
+verify_kernel "femu_cli_startup" "tools/femu_cli_startup.h" cli_initial_clock cli_storage_plan cli_rule_span cli_rule_diagnostic cli_database_rules cli_export_plan cli_config_plan cli_firebase_plan
+verify_kernel "femu_cli_index_policy" "tools/femu_cli_index_policy.h" cli_index_member cli_index_advance cli_index_report cli_index_target cli_index_input cli_index_output cli_index_commit
+verify_kernel "femu_cli_launch" "tools/femu_cli_launch.h" cli_value_position cli_project_discovered cli_start_database cli_exclusive_mode cli_functions_source cli_codebase_result cli_support_port_pinned cli_launch_port cli_ui_listener cli_export_sections cli_shutdown_status cli_export_prefix
+verify_kernel "femu_cli_config_scan" "tools/femu_cli_config_scan.h" cli_config_end cli_config_prefix covers cli_config_component cli_allow_bom cli_allow_line cli_schema_basename cli_duration_digits
+verify_kernel "femu_cli_inspection" "tools/femu_cli_inspection.h" cli_inspect_command cli_option_role cli_option_cursor cli_schema_args cli_schema_target cli_schema_progress cli_output_error cli_output_complete cli_print_width
+verify_kernel "femu_cli_validation" "tools/femu_cli_validation.h" cli_ignored_check cli_ignored_type cli_visibility_delay cli_choice_problem cross_field_error cli_lint_entry cli_inspection_parent cli_inspection_document
+verify_kernel "femu_cli_show_policy" "tools/femu_cli_show_policy.h" cli_appcheck_exchange cli_redactions_fit cli_default_number cli_display_index cli_mfa_display cli_totp_display cli_function_origin cli_provider_field cli_response_types
+verify_kernel "femu_cli_schema_view" "tools/femu_cli_schema_view.h" cli_priority_source cli_text_value cli_function_default cli_field_fallback cli_schema_source cli_totp_field cli_row_source cli_ordered_slot cli_render_outcome
+# Verify decisions in fsindex and exercise outstanding integration boundaries.
+verify_kernel "femu_wc_dispatch" "native/services/femu_wc_dispatch.h" femu_wc_held_action femu_wc_resume_booking femu_wc_can_resume femu_wc_ticket_current femu_wc_header_progress femu_wc_dispatch_reply femu_wc_discard_action femu_wc_discard_due femu_wc_body_start
+verify_kernel "femu_wc_listen_checks" "native/services/femu_wc_listen_checks.h" femu_wc_bytes_limit femu_wc_frame_next femu_wc_copy_initial_token femu_wc_bind_app femu_wc_access_stage femu_wc_replacement_valid femu_wc_listen_error femu_wc_preserve_queue femu_wc_schedule_write
+verify_kernel "femu_fs_json_decisions" "native/services/femu_fs_json_decisions.h" femu_fs_js_rest_plan femu_fs_js_enclosing_depth femu_fs_js_rfc_accept
+verify_kernel "femu_fs_pipeline_chain" "native/services/femu_fs_pipeline_chain.h" femu_fs_observed_depth femu_fs_pipeline_index fs_js_is_recorded_pipeline_raw_chain fs_js_is_recorded_pipeline_raw_body
+verify_kernel "femu_fs_create_scan" "native/services/femu_fs_create_scan.h" femu_fs_collection_boundary
+verify_kernel "femu_wc_transfer" "native/services/femu_wc_transfer.h" femu_wc_format_ok femu_wc_time_ms femu_wc_appcheck_result femu_wc_drain_remaining femu_wc_pending_after femu_wc_poll_work femu_wc_headers_fit femu_wc_handshake_version
+verify_kernel "femu_wc_map_checks" "native/services/femu_wc_map_checks.h" femu_wc_key_choice femu_wc_map_id femu_wc_map_verdict femu_wc_map_find femu_wc_drain_action femu_wc_map_tail femu_wc_waiting_bytes
+verify_kernel "femu_wc_reply_checks" "native/services/femu_wc_reply_checks.h" femu_wc_commit_aid femu_wc_can_deliver femu_wc_next_aid femu_wc_outbound_size femu_wc_error_capacity femu_wc_text_end femu_wc_batch_end femu_wc_batch_size femu_wc_terminal_action femu_wc_detach femu_wc_wrap_error
+verify_kernel "femu_fsi_segment_reader" "native/services/femu_fsi_segment_reader.h" femu_fsi_dot_count femu_fsi_segment_step femu_fsi_segment_next
+verify_kernel "femu_fsi_capacity" "native/services/femu_fsi_capacity.h" femu_fsi_array_slots femu_fsi_dnf_union femu_fsi_dnf_product
+verify_kernel "femu_fsi_filter_plan" "native/services/femu_fsi_filter_plan.h" femu_fsi_filter_stage femu_fsi_has_operand femu_fsi_flatten femu_fsi_dnf_stage
+verify_kernel "femu_fsi_match" "native/services/femu_fsi_match.h" femu_fsi_same_index femu_fsi_override_candidate femu_fsi_filter_comparison
+verify_kernel "femu_fs_syntax_reply" "native/services/femu_fs_syntax_reply.h" femu_fs_message_capacity femu_fs_status_digits
+verify_kernel "femu_wc_session_steps" "native/services/femu_wc_session_steps.h" femu_wc_stream_close femu_wc_visit_live femu_wc_hold_deadline femu_wc_release_bytes femu_wc_held_transition
+# Verify remote configuration, session selection, logging and reporting decisions.
+verify_kernel "femu_misc_log_bus" "native/services/femu_log_policy.h" femu_log_sum femu_log_key_action femu_log_slot femu_log_live_slot
+verify_kernel "femu_misc_log_text" "native/services/femu_log_policy.h" femu_log_read femu_log_filter
+verify_kernel "femu_misc_log_head" "native/services/femu_log_handshake.h" femu_log_head_end femu_log_head_action femu_log_frame_action femu_log_grow
+verify_kernel "femu_misc_log_send" "native/services/femu_log_handshake.h" femu_log_send_action femu_log_stalled femu_log_request_status femu_log_upgrade_action femu_log_accept_action
+verify_kernel "femu_misc_report_trace" "native/services/femu_report_policy.h" femu_report_composite femu_report_order femu_report_value femu_report_trace_allowed femu_report_trace_slot
+verify_kernel "femu_misc_report_output" "native/services/femu_report_policy.h" femu_report_html_span femu_report_slots femu_report_field_action femu_report_coverage_action
+verify_kernel "femu_misc_report_control" "native/services/femu_report_policy.h" femu_report_replay_user femu_report_replay_status femu_report_control_status femu_report_clear
+verify_kernel "femu_misc_report_path" "native/services/femu_report_scan.h" femu_report_needs_prefix femu_report_prefix_span
+verify_kernel "femu_misc_pretty_scan" "native/services/femu_pretty_scan.h" femu_pretty_fits femu_pretty_kind femu_pretty_escape_at femu_pretty_indent_chunk
+verify_kernel "femu_misc_report_text" "native/services/femu_report_text.h" femu_report_boolean femu_report_method femu_report_reason femu_pretty_replacement
+verify_kernel "femu_misc_report_decisions" "native/services/femu_report_decisions.h" femu_report_error femu_report_reason_fields femu_report_path_start femu_report_timestamp femu_report_expression
+verify_kernel "femu_misc_report_validation" "native/services/femu_report_decisions.h" femu_report_claim_bytes femu_report_operation femu_report_finish femu_report_database
+verify_kernel "femu_misc_log_authority" "native/services/femu_log_limits.h" femu_log_authority femu_log_host_end femu_log_port
+verify_kernel "femu_misc_log_limits" "native/services/femu_log_limits.h" femu_log_take_slot femu_log_poll femu_log_meta_layout femu_log_millis femu_log_deadline
+verify_kernel "femu_misc_log_json" "native/services/femu_log_json.h" femu_log_object femu_log_string
+verify_kernel "femu_misc_scope_access" "native/services/femu_session_scope.c" femu_session_snap_name femu_session_snap_clock femu_session_snap_bytes femu_session_snap_has_appcheck
+verify_kernel "femu_misc_scope_epoch" "native/services/femu_scope_epoch.h" femu_scope_epoch_layout femu_scope_epoch_claim femu_scope_store_switch femu_scope_project_status
+verify_kernel "femu_misc_scope_names" "native/services/femu_scope_snapshots.h" femu_scope_search femu_scope_insert
+verify_kernel "femu_misc_scope_slots" "native/services/femu_scope_snapshots.h" femu_scope_drop femu_scope_budget femu_scope_clock
+verify_kernel "femu_misc_scope_owner" "native/services/femu_scope_keys.h" femu_scope_project_prefix femu_scope_owner
+verify_kernel "femu_misc_scope_range" "native/services/femu_scope_keys.h" femu_scope_range femu_scope_reserve
+verify_kernel "femu_misc_scope_config" "native/services/femu_scope_keys.h" femu_scope_provider femu_scope_keep_auth
+verify_kernel "femu_misc_scope_stage" "native/services/femu_scope_stage.h" femu_scope_stage femu_scope_publish femu_scope_capture
+verify_kernel "femu_misc_scope_recovery" "native/services/femu_scope_stage.h" femu_scope_listener femu_scope_carry femu_scope_storage_view
+verify_kernel "femu_misc_rc_lifecycle" "native/services/femu_rc_lifecycle.h" femu_rc_ownership femu_rc_visible femu_rc_page_limit femu_rc_history_action
+verify_kernel "femu_misc_rc_shapes" "native/services/femu_rc_fields.h" femu_rc_template_problem femu_rc_condition_problem femu_rc_parameter_problem femu_rc_item_problem
+verify_kernel "femu_misc_rc_semantics" "native/services/femu_rc_fields.h" femu_rc_parameter_type femu_rc_quotas femu_rc_condition_text femu_rc_literal_action
+verify_kernel "femu_misc_rc_signal_text" "native/services/femu_rc_signal.h" femu_rc_signal_space femu_rc_trim_start femu_rc_trim_end
+verify_kernel "femu_misc_rc_signal_op" "native/services/femu_rc_signal.h" femu_rc_operator femu_rc_compare femu_rc_signal_action
+verify_kernel "femu_misc_rc_reply" "native/services/femu_rc_reply.h" femu_rc_tag_style femu_rc_user_fields femu_rc_parameter_field femu_rc_template_parts
+verify_kernel "femu_misc_rc_fetch" "native/services/femu_rc_reply.h" femu_rc_format femu_rc_emit_value femu_rc_fetch_state femu_rc_fetch_number
+verify_kernel "femu_misc_rc_layout" "native/services/femu_rc_output.h" femu_rc_array_slots femu_rc_cdata
+verify_kernel "femu_misc_rc_app" "native/services/femu_rc_output.h" femu_rc_web_tail femu_rc_web_app
+verify_kernel "femu_misc_rc_stamp" "native/services/femu_rc_output.h" femu_rc_native_app femu_rc_trim_stamp
+verify_kernel "femu_misc_rc_tokens" "native/services/femu_rc_lex.h" femu_rc_numeric_end femu_rc_token_kind femu_rc_token_span
+verify_kernel "femu_misc_rc_pattern" "native/services/femu_rc_lex.h" femu_rc_pattern femu_rc_version_target
+verify_kernel "femu_misc_rc_groups" "native/services/femu_rc_lex.h" femu_rc_groups femu_rc_can_unwrap
+verify_kernel "femu_misc_rc_string" "native/services/femu_rc_payload.h" femu_rc_string_byte femu_rc_escape femu_rc_nest femu_rc_comma
+verify_kernel "femu_misc_rc_native" "native/services/femu_rc_payload.h" femu_rc_payload_token femu_rc_identifier femu_rc_hex_kind
+verify_kernel "femu_misc_rc_mantissa" "native/services/femu_rc_payload.h" femu_rc_mantissa
+verify_kernel "femu_misc_rc_decode" "native/services/femu_rc_payload.h" femu_rc_body_kind femu_rc_inflate_status femu_rc_web_payload
+verify_kernel "femu_misc_rc_precondition" "native/services/femu_rc_publish.h" femu_rc_source femu_rc_stale_reason femu_rc_precondition femu_rc_next_version
+verify_kernel "femu_misc_rc_publish" "native/services/femu_rc_publish.h" femu_rc_precision femu_rc_publication femu_rc_stream_cursor
+verify_kernel "femu_misc_rc_project" "native/services/femu_rc_route.h" femu_rc_number_for_id femu_rc_client_route
+verify_kernel "femu_misc_rc_access" "native/services/femu_rc_route.h" femu_rc_access femu_rc_project_allowed femu_rc_request_problem
+verify_kernel "femu_misc_rc_route" "native/services/femu_rc_route.h" femu_rc_method femu_rc_option femu_rc_integer_alphabet femu_rc_version_request
+verify_kernel "femu_misc_rc_scan" "native/services/femu_rc_scan.h" femu_rc_take_at femu_rc_word_end
+verify_kernel "femu_misc_rc_keys" "native/services/femu_rc_scan.h" femu_rc_key femu_rc_installation_id
+verify_kernel "femu_misc_rc_encoding" "native/services/femu_rc_encoding.h" femu_rc_quality femu_rc_negotiate femu_rc_wire_plan
+verify_kernel "femu_misc_rc_decimal_parse" "native/services/femu_rc_validation.h" femu_rc_decimal_micro femu_rc_parse_percentage
+verify_kernel "femu_misc_rc_lists" "native/services/femu_rc_validation.h" femu_rc_percent_range femu_rc_list_count femu_rc_country femu_rc_term
+verify_kernel "femu_misc_rc_strict" "native/services/femu_rc_validation.h" femu_rc_logic femu_rc_server_problem
+verify_kernel "femu_misc_rc_text" "native/services/femu_rc_text.h" femu_rc_reason femu_rc_update_type
+verify_kernel "femu_misc_rc_percent_message" "native/services/femu_rc_text.h" femu_rc_percent_message
+verify_kernel "femu_misc_rc_decimal" "native/services/femu_rc_percent.h" femu_rc_whole femu_rc_fraction femu_rc_scaled
+verify_kernel "femu_misc_rc_percent" "native/services/femu_rc_percent.h" femu_rc_rollout femu_rc_rollout_match
+# Verify decisions in rtbdata and exercise outstanding integration boundaries.
+verify_kernel "femu_rtbdata_storage" "native/rtdb/femu_rtbdata_storage.h" rtbdata_grow_array rtbdata_array_bytes rtbdata_spare_slots
+verify_kernel "femu_rtbdata_index" "native/rtdb/femu_rtdb_query.c" bound_key_parts node_index_kind bound_index_kind
+verify_kernel "femu_rtbdata_heap" "native/rtdb/femu_rtdb_query.c" drops_first heap_parent heap_children query_window
+verify_kernel "femu_rtbdata_path_scan" "native/rtdb/femu_rtbdata_path.h" rtbdata_path_measure rtbdata_path_key_start
+verify_kernel "femu_rtbdata_path_parts" "native/rtdb/femu_rtbdata_path.h" rtbdata_path_reserved rtbdata_path_fits rtbdata_join_plan
+verify_kernel "femu_rtbdata_reader_path" "native/rtdb/femu_rtbdata_reader.h" rtbdata_frame_label enter
+verify_kernel "femu_rtbdata_reader_scan" "native/rtdb/femu_rtbdata_reader.h" rtbdata_json_token rtbdata_json_separator rtbdata_json_raw_span
+verify_kernel "femu_rtbdata_reader_mode" "native/rtdb/femu_rtbdata_reader.h" rtbdata_json_status rtbdata_json_iat rtbdata_json_policy
+verify_kernel "femu_rtbdata_member_names" "native/rtdb/femu_rtbdata_members.h" rtbdata_member_name may_be_priority is_placeholder
+verify_kernel "femu_rtbdata_member_state" "native/rtdb/femu_rtbdata_members.h" rtbdata_last_flags rtbdata_official_step rtbdata_official_keep
+verify_kernel "femu_rtbdata_union" "native/rtdb/femu_rtbdata_union.h" rtbdata_union_plan rtbdata_union_capacity rtbdata_union_next rtbdata_union_span rtbdata_union_pair
+verify_kernel "femu_rtbdata_lookup" "native/rtdb/femu_rtbdata_lookup.h" rtbdata_lookup_source rtbdata_priority_tag
+verify_kernel "femu_rtbdata_walk" "native/rtdb/femu_rtbdata_walk.h" rtbdata_walk_next
+# Verify decisions in rtbrules and exercise outstanding integration boundaries.
+verify_kernel "femu_rtbrules_state_1" "native/rtdb/femu_rtdb_rules_state_scan.h" femu_rtdb_rules_grow femu_rtdb_rules_terminated femu_rtdb_rules_plus_three femu_rtdb_rules_lossy_cap femu_rtdb_rules_observation_action femu_rtdb_rules_valid_claims
+verify_kernel "femu_rtbrules_output_1" "native/rtdb/femu_rtdb_rules_output_scan.h" femu_rtdb_report_fits femu_rtdb_report_utf8_cap femu_rtdb_report_raw_end femu_rtdb_report_code femu_rtdb_report_hex femu_rtdb_report_escape
+verify_kernel "femu_rtbrules_output_2" "native/rtdb/femu_rtdb_rules_output_scan.h" femu_rtdb_report_span femu_rtdb_report_nested femu_rtdb_report_prefix femu_rtdb_rules_printed
+verify_kernel "femu_rtbrules_method_text" "native/rtdb/femu_rtdb_rules_check.c" femu_rtdb_rules_method_name
+verify_kernel "femu_rtbrules_sizing_1" "native/rtdb/femu_rtdb_rules_sizing_scan.h" femu_rtdb_rules_buffer_cap
+verify_kernel "femu_rtbrules_dump_1" "native/rtdb/femu_rtdb_rules_dump_scan.h" op_symbol femu_rtdb_rules_level_name femu_rtdb_rules_type_letter femu_rtdb_rules_dump_mode
+verify_kernel "femu_rtbrules_check_1" "native/rtdb/femu_rtdb_rules_check_scan.h" femu_rtdb_check_receiver femu_rtdb_check_literal_type femu_rtdb_check_index_error femu_rtdb_check_order_equality femu_rtdb_check_order_operand femu_rtdb_check_call_offset
+verify_kernel "femu_rtbrules_check_2" "native/rtdb/femu_rtdb_rules_check_scan.h" femu_rtdb_check_binary_mask binary_operand femu_rtdb_check_binary_type femu_rtdb_check_arguments femu_rtdb_check_method_type call_arity
+verify_kernel "femu_rtbrules_name_1" "native/rtdb/femu_rtdb_rules_name_scan.h" femu_rtdb_rules_order_name femu_rtdb_rules_limit_name femu_rtdb_rules_bound_name femu_rtdb_rules_variable_name femu_rtdb_rules_query_name femu_rtdb_rules_variable_type
+# Verify decisions in storage and exercise outstanding integration boundaries.
+verify_kernel "femu_storage_list_capacity" "native/services/femu_storage_list_plan.h" femu_storage_listing_growth femu_storage_fold_span femu_storage_live_head femu_storage_declared_next
+verify_kernel "femu_storage_list_interval" "native/services/femu_storage_list_plan.h" femu_storage_page_window femu_storage_page_token femu_storage_page_restart femu_storage_cursor_skip
+verify_kernel "femu_storage_list_modes" "native/services/femu_storage_list_plan.h" femu_storage_cursor_kind femu_storage_list_limit_phase femu_storage_trailing_mode femu_storage_merge_source
+verify_kernel "femu_storage_list_bytes" "native/services/femu_storage_list_plan.h" femu_storage_cached_query femu_storage_normalize_cursor femu_storage_list_next femu_storage_prefix_shape
+verify_kernel "femu_storage_store_events" "native/services/femu_storage_store_plan.h" femu_storage_record_step femu_storage_event_metadata femu_storage_replaced_action femu_storage_event_slots
+verify_kernel "femu_storage_store_writes" "native/services/femu_storage_store_plan.h" femu_storage_batch_signal femu_storage_generation_advance femu_storage_quota_mode femu_storage_delete_target
+verify_kernel "femu_storage_managed_scope" "native/services/femu_storage_store_plan.h" femu_storage_managed_read femu_storage_managed_scope femu_storage_managed_item femu_storage_batch_finish femu_storage_write_order
+verify_kernel "femu_storage_store_buckets" "native/services/femu_storage_store_plan.h" femu_storage_bucket_operation femu_storage_bucket_field femu_storage_bucket_enabled femu_storage_bucket_patch
+verify_kernel "femu_storage_restore_copy" "native/services/femu_storage_store_plan.h" femu_storage_restore_copy
+# Verify decisions in cel and exercise outstanding integration boundaries.
+verify_kernel "femu_cel_decimal" "native/cel/femu_cel_decimal.h" femu_cel_float_digits femu_cel_float_first
+# Check pipeline expression types, spelling, alias and quoting decisions.
+verify_kernel "femu_pipeline_unquote_decisions" "native/services/femu_pipeline_unquote_decisions.h" fs_unquote_path
+verify_kernel "femu_pipeline_spelling_decisions" "native/services/femu_pipeline_spelling_decisions.h" fs_is_source fs_is_alias_stage femu_alias_name_kind
+verify_kernel "femu_pipeline_alias_decisions" "native/services/femu_pipeline_alias_decisions.h" femu_alias_rewrite_fits femu_alias_db_terminator femu_alias_argument femu_alias_identity femu_alias_recorded femu_alias_name_assignment femu_alias_fault femu_alias_combined femu_alias_overlap femu_alias_quote_conflict femu_alias_select_shape femu_alias_shared femu_alias_empty femu_alias_index_problem femu_alias_add_action femu_alias_shared_count femu_alias_unnest_problem
+verify_kernel "femu_pipeline_check_decisions" "native/services/femu_pipeline_check_decisions.h" femu_check_count_problem femu_check_detail femu_check_unrecorded femu_check_option_arity femu_check_option_mode femu_check_sort_arity femu_check_registry_input femu_check_registry_error femu_check_search_action femu_check_replace_mode femu_check_has_arguments femu_check_union_take femu_check_later_stages femu_check_deferred femu_check_window_action femu_check_stage_group femu_check_operand_status femu_check_distance_error femu_check_rest_action
+# Prove transaction, transform and response decisions.
+verify_kernel "femu_fs_response_policy_1" "native/services/femu_fs_response_policy.h" femu_fs_header_fits femu_fs_response_span femu_fs_error_detail femu_fs_use_name_error femu_fs_request_error_http femu_fs_storage_result
+verify_kernel "femu_fs_response_policy_2" "native/services/femu_fs_response_policy.h" femu_fs_rules_file_issue femu_fs_rules_load_outcome
+verify_kernel "femu_fs_transform_policy_1" "native/services/femu_fs_transform_policy.h" femu_fs_encoding_result femu_fs_transform_state femu_fs_bounded_growth femu_fs_transform_depth femu_fs_increment_mode femu_fs_extremum_mode
+verify_kernel "femu_fs_transform_policy_2" "native/services/femu_fs_transform_policy.h" femu_fs_array_payload femu_fs_document_encoding femu_fs_document_body femu_fs_mask_target femu_fs_precondition_case femu_fs_parallel_extent
+verify_kernel "femu_fs_tx_policy_1" "native/services/femu_fs_tx_policy.h" femu_fs_deadline_reached tx_entry_is_expired tx_remember_rolled_back tx_was_rolled_back tx_is_older femu_fs_history_source
+verify_kernel "femu_fs_tx_policy_2" "native/services/femu_fs_tx_policy.h" femu_fs_history_better femu_fs_read_window femu_fs_database_frame femu_fs_tx_token_kind femu_fs_tx_identity femu_fs_tx_slot_matches
+verify_kernel "femu_fs_tx_policy_3" "native/services/femu_fs_tx_policy.h" femu_fs_clone_kind femu_fs_filter_clone femu_fs_clone_count femu_fs_tx_access femu_fs_tx_slot_kind femu_fs_pin_policy
+verify_kernel "femu_fs_tx_policy_4" "native/services/femu_fs_tx_policy.h" femu_fs_rollback_action femu_fs_read_tx_error femu_fs_tx_read_capacity femu_fs_tx_record_mode femu_fs_lock_accepts femu_fs_lock_scope
+verify_kernel "femu_fs_tx_policy_5" "native/services/femu_fs_tx_policy.h" femu_fs_tx_wait_kind femu_fs_tx_wait_copy femu_fs_tx_holder femu_fs_lock_resolution femu_fs_tx_options femu_fs_tx_decode
+verify_kernel "femu_fs_tx_policy_6" "native/services/femu_fs_tx_policy.h" femu_fs_selector_case femu_fs_read_route femu_fs_retry_token_action
+# Verify decisions in authmain and exercise outstanding integration boundaries.
+verify_kernel "femu_auth_instant" "native/services/femu_auth_instant.h" auth_instant_millis auth_factor_time auth_totp_step
+verify_kernel "femu_auth_session_retention" "native/services/femu_auth_session_retention.h" femu_auth_enrollment_room femu_auth_enrollment_arrays femu_auth_enrollment_victim femu_auth_enrollment_tail femu_auth_enrollment_delay femu_auth_enrollment_remaining femu_auth_enrollment_display
+verify_kernel "femu_auth_mfa_start" "native/services/femu_auth_mfa_start.h" femu_auth_mfa_published femu_auth_mfa_subject femu_auth_mfa_account femu_auth_mfa_enroll femu_auth_mfa_reserve femu_auth_mfa_log femu_auth_mfa_consume
+# Verify decisions in cliops and exercise outstanding integration boundaries.
+verify_kernel "femu_cliops_http_1" "tools/femu_cli_http_rules.h" femu_cli_http_separator femu_cli_chunked_token
+verify_kernel "femu_cliops_exec_writer_1" "tools/femu_cli_exec_writer_rules.h" femu_exec_writer_step
+# Verify decisions in eventarc and exercise outstanding integration boundaries.
+verify_kernel "femu_eventarc_zero_measure" "native/functions/femu_eventarc_measure.h" femu_ea_registry_charge
+verify_kernel "femu_eventarc_zero_wire" "native/functions/femu_eventarc_wire.h" femu_ea_sat_add femu_ea_varint_len femu_ea_field_len femu_ea_entry_size femu_ea_mapped_message
+verify_kernel "femu_eventarc_zero_registry" "native/functions/femu_eventarc_registry_impl.h" femu_ea_registry_init
+verify_kernel "femu_eventarc_zero_project" "native/functions/femu_eventarc_store_impl.h" femu_ea_project_number_of femu_ea_project_number
+verify_kernel "femu_eventarc_zero_timing" "native/functions/femu_eventarc_store_impl.h" femu_ea_channel_store_set_timing
+verify_kernel "femu_eventarc_zero_optional" "native/functions/femu_fn_remote_config.h" femu_fn_remote_optional
+verify_kernel "femu_eventarc_zero_escape" "native/functions/femu_eventarc_escape.h" femu_ea_json_escape femu_ea_json_piece
+verify_kernel "femu_eventarc_zero_text" "native/functions/femu_eventarc_text.h" femu_ea_trim_end femu_ea_days_in_month femu_ea_two_digits
+verify_kernel "femu_eventarc_zero_adapters" "native/functions/femu_eventarc_text_impl.h" femu_ea_base64_len femu_ea_parse_rfc3339_ts
+# Verify decisions in fsindex and exercise outstanding integration boundaries.
+verify_kernel "femu_fsi_filter_steps" "native/services/femu_fsi_filter_steps.h" femu_fsi_value_action femu_fsi_timestamp_equal femu_fsi_conjunction_step femu_fsi_field_op femu_fsi_unary_op femu_fsi_scan_count fsi_count_only femu_fsi_recorded_equality
+verify_kernel "femu_fsi_order_steps" "native/services/femu_fsi_order_steps.h" femu_fsi_extend_order femu_fsi_order_slots femu_fsi_aggregation femu_fsi_vector_dimensions femu_fsi_vector_field femu_fsi_composite_prefix femu_fsi_order_match femu_fsi_aggregate_shift
+verify_kernel "femu_fsi_merge_select" "native/services/femu_fsi_merge_select.h" femu_fsi_merge_possible femu_fsi_member_allowed femu_fsi_recorded_possible femu_fsi_carrier_probe femu_fsi_pick_carrier femu_fsi_merge_result femu_fsi_plan_shape femu_fsi_replay_carrier
+verify_kernel "femu_fsi_merge_replay" "native/services/femu_fsi_merge_replay.h" femu_fsi_array_probe femu_fsi_blocks_array_first femu_fsi_shared_mode femu_fsi_array_member femu_fsi_array_prefix femu_fsi_merge_source femu_fsi_reversed_slot
+verify_kernel "femu_fsi_planning" "native/services/femu_fsi_planning.h" femu_fsi_plan_input femu_fsi_query_type femu_fsi_scan_action femu_fsi_scan_length femu_fsi_finish_plan femu_fsi_required_slots
+verify_kernel "femu_fsi_recorded_rules" "native/services/femu_fsi_recorded_rules.h" femu_fsi_group_refusal femu_fsi_recorded_pair femu_fsi_singleton_decision femu_fsi_array_operand femu_fsi_equality_match femu_fsi_link_header femu_fsi_link_stage
+# Verify decisions in storage and exercise outstanding integration boundaries.
+verify_kernel "femu_storage_object_response" "native/services/femu_storage_object_plan.h" femu_storage_guard_kind femu_storage_guard_reply femu_storage_object_method femu_storage_object_reply
+verify_kernel "femu_storage_object_permissions" "native/services/femu_storage_object_plan.h" femu_storage_patch_outcome femu_storage_patch_next femu_storage_acl_public femu_storage_acl_verdict femu_storage_acl_mutation
+verify_kernel "femu_storage_object_copy" "native/services/femu_storage_object_plan.h" femu_storage_copy_access femu_storage_copy_empty femu_storage_copy_metadata femu_storage_copy_reset femu_storage_copy_reply
+verify_kernel "femu_storage_epoch_floor" "native/services/femu_storage_clock_plan.h" femu_storage_whole_seconds femu_storage_unix_seconds
+verify_kernel "femu_storage_wall_decision" "native/services/femu_storage_clock_plan.h" femu_storage_wall_parts femu_storage_clock_recheck femu_storage_clock_result
+verify_kernel "femu_storage_xml_admission" "native/services/femu_storage_xml_plan.h" femu_storage_xml_access femu_storage_xml_verify femu_storage_xml_verdict femu_storage_xml_upload_status femu_storage_xml_transfer
+verify_kernel "femu_storage_xml_form_bounds" "native/services/femu_storage_xml_plan.h" femu_storage_xml_extra femu_storage_policy_status femu_storage_form_part femu_storage_form_space
+verify_kernel "femu_storage_form_metadata" "native/services/femu_storage_xml_plan.h" femu_storage_form_header femu_storage_form_insert femu_storage_form_limit
+verify_kernel "femu_storage_xml_etag" "native/services/femu_storage_xml_plan.h" femu_storage_etag_digit femu_storage_etag_hex
+# Verify decisions in cel and exercise outstanding integration boundaries.
+verify_kernel "femu_cel_index" "native/cel/femu_cel_index.h" fn_key_hash str_key_hash cel_index_place
+verify_kernel "femu_cel_scan" "native/cel/femu_cel_scan.h" cel_text_step cel_text_utf16_units cel_text_has_lone_unit
+verify_kernel "femu_cel_parser" "native/cel/femu_cel_parser.h" tok_is_punct tok_is_ident parser_line_col cel_req_seg_form
+verify_kernel "femu_cel_state" "native/cel/femu_cel.c" p_fail method_to_str
+verify_kernel "femu_cel_timestamp" "native/cel/femu_cel_timestamp.h" femu_cel_day_digit split_timestamp_utc femu_cel_epoch_units femu_cel_calendar_shift
+verify_kernel "femu_cel_pairs" "native/cel/femu_cel_pairs.h" femu_cel_pair_units
+verify_kernel "femu_cel_trivia" "native/cel/femu_cel_trivia.h" femu_cel_trivia_end
+# Verify decisions in authextra and exercise outstanding integration boundaries.
+verify_kernel "femu_auth_provider_actions_1" "native/services/femu_auth_provider_actions.h" femu_idp_supported_operation femu_idp_operation femu_idp_target femu_idp_create_input femu_idp_insert_result femu_idp_next_collection
+verify_kernel "femu_auth_provider_records_1" "native/services/femu_auth_provider_records.h" femu_idp_collect_entry femu_idp_move_rows femu_idp_range_lengths femu_idp_page_cursor femu_idp_document_range
+verify_kernel "femu_auth_provider_fields_1" "native/services/femu_auth_provider_fields.h" femu_idp_append_component femu_idp_mask_part femu_idp_seed_key_ok femu_idp_raw_positions femu_idp_string_edit
+verify_kernel "femu_auth_default_idps_supported" "native/services/femu_auth_default_idps.c" auth_default_idp_reply_supported
+# Verify decisions in cliimport and exercise outstanding integration boundaries.
+verify_kernel "femu_cli_rtdb_probe" "tools/femu_rtdb_regex_probe.h" rt12b_name rt12b_scalar_slots rt12b_scalars
+# Verify decisions in authextra and exercise outstanding integration boundaries.
+verify_kernel "femu_auth_tenant_state_1" "native/services/femu_auth_tenant_state.h" femu_tn_install_identity femu_tn_range_width femu_tn_data_key femu_tn_scan_slot femu_tn_token_known
+verify_kernel "femu_auth_tenant_selector_1" "native/services/femu_auth_tenant_selector.h" femu_tn_escaped_selector femu_tn_selector_step femu_tn_selector_result femu_tn_saml_verb femu_tn_refresh_lengths
+verify_kernel "femu_auth_tenant_access_1" "native/services/femu_auth_tenant_access.h" femu_tn_page_request femu_tn_page_after femu_tn_item_action femu_tn_missing_reason femu_tn_official_admin
+# Verify decisions in authmain and exercise outstanding integration boundaries.
+verify_kernel "femu_auth_mfa_finish" "native/services/femu_auth_mfa_finish.h" femu_auth_mfa_provider femu_auth_mfa_limits femu_auth_mfa_expiration femu_auth_mfa_name femu_auth_mfa_room femu_auth_mfa_enrollment_reply femu_auth_mfa_binding femu_auth_mfa_withdraw
+verify_kernel "femu_auth_mfa_requests" "native/services/femu_auth_mfa_requests.h" femu_auth_mfa_required_pair femu_auth_mfa_loaded femu_auth_mfa_phone_identity femu_auth_mfa_challenge femu_auth_mfa_replay femu_auth_mfa_uses_project_sms femu_auth_mfa_route femu_auth_mfa_error
+verify_kernel "femu_auth_redemption" "native/services/femu_auth_redemption.h" femu_auth_redemption_account femu_auth_redemption_record femu_auth_redemption_issued femu_auth_redemption_authority femu_auth_redemption_material
+verify_kernel "femu_auth_redemption_scan" "native/services/femu_auth_redemption_scan.h" femu_auth_redemption_start femu_auth_redemption_field
+verify_kernel "femu_auth_sms_rules" "native/services/femu_auth_sms_rules.h" auth_sms_factors_enabled femu_auth_sms_supplied femu_auth_sms_signin femu_auth_temporary_shape femu_auth_temporary_valid femu_auth_temporary_size femu_auth_signup_display femu_auth_service femu_auth_project_route
+verify_kernel "femu_auth_key_rules" "native/services/femu_auth_key_rules.h" femu_auth_key_piece femu_auth_key_header femu_auth_key_pair femu_auth_key_value femu_auth_key_choice femu_auth_key_payload femu_auth_key_form femu_auth_key_json_result femu_auth_key_tenant_start femu_auth_key_selector femu_auth_key_segment
+verify_kernel "femu_auth_caller_rules" "native/services/femu_auth_caller_rules.h" femu_auth_key_preflight femu_auth_key_unknown femu_auth_key_unregistered femu_auth_key_check_json femu_auth_key_required femu_auth_key_caller femu_auth_key_admin femu_auth_key_documents
+verify_kernel "femu_auth_key_scan" "native/services/femu_auth_key_scan.h" femu_auth_key_skip femu_auth_key_marker femu_auth_key_refresh
+# Verify decisions in fsadmin and exercise outstanding integration boundaries.
+verify_kernel "femu_fs_grpc_names" "native/services/femu_fs_grpc_resource.h" ga_noun femu_fs_grpc_shape femu_fs_grpc_segment
+verify_kernel "femu_fs_grpc_route" "native/services/femu_fs_grpc_resource.h" ga_routing_safe femu_fs_grpc_mask_step femu_fs_grpc_service_end femu_fs_grpc_holder femu_fs_grpc_embedded femu_fs_grpc_param femu_fs_grpc_text_size
+verify_kernel "femu_fs_grpc_json" "native/services/femu_fs_grpc_decide.h" femu_fs_grpc_quote femu_fs_grpc_number_source femu_fs_grpc_enum_number femu_fs_grpc_emit_string femu_fs_grpc_bool_payload femu_fs_grpc_encode_message
+verify_kernel "femu_fs_grpc_wire" "native/services/femu_fs_grpc_decide.h" femu_fs_grpc_occurrence femu_fs_grpc_wire_fits femu_fs_grpc_enum_index femu_fs_grpc_separator femu_fs_grpc_time_field
+verify_kernel "femu_fs_grpc_time" "native/services/femu_fs_grpc_decide.h" femu_fs_grpc_time_valid femu_fs_grpc_magnitude femu_fs_grpc_floor_time femu_fs_grpc_time_parts
+verify_kernel "femu_fs_grpc_reply" "native/services/femu_fs_grpc_decide.h" ga_refuse femu_fs_grpc_reply femu_fs_grpc_encode_reply femu_fs_grpc_status_number
+# Keep the complete decimal grammar and prove quality parameter offsets.
+verify_kernel "femu_misc_rc_json" "native/services/femu_rc_json.h" rc_count rc_text
+# Verify decisions in gson and exercise outstanding integration boundaries.
+verify_kernel "femu_gson_decisions" "native/services/femu_gson_decisions.h" femu_gson_output_capacity femu_gson_path_capacity femu_gson_can_append femu_gson_position gson_scalar femu_gson_step_action femu_gson_raw_control femu_gson_surrogate femu_gson_disposition
+verify_kernel "femu_gson_cursor" "native/services/femu_gson_cursor.h" femu_gson_frames femu_gson_origin gson_skip_guard gson_locate femu_gson_comment_tail femu_gson_trivia_end gson_skip_space gson_word femu_gson_separator femu_gson_null_document femu_gson_trailing femu_gson_plain_end femu_gson_escape_end gson_unicode gson_escape femu_gson_quote
+# Verify decisions in rtbdata and exercise outstanding integration boundaries.
+verify_kernel "femu_rtbdata_merge" "native/rtdb/femu_rtbdata_merge.h" rtbdata_merge_width rtbdata_merge_runs rtbdata_merge_step rtbdata_merge_workspace rtbdata_merge_rank
+verify_kernel "femu_rtbdata_update" "native/rtdb/femu_rtbdata_update.h" rtbdata_update_take rtbdata_update_emit rtbdata_update_segment rtbdata_update_below
+verify_kernel "femu_rtbdata_script_fields" "native/rtdb/femu_rtbdata_script.h" rtbdata_script_capacity rtbdata_script_path_kind rtbdata_script_tree_header rtbdata_script_update_pairs rtbdata_script_pair_at
+verify_kernel "femu_rtbdata_script_bytes" "native/rtdb/femu_rtbdata_script.h" rtbdata_script_escape_width rtbdata_script_decode rtbdata_script_hex_pair rtbdata_script_hex_byte
+verify_kernel "femu_rtbdata_script_query" "native/rtdb/femu_rtbdata_columns.h" rtbdata_script_order rtbdata_script_endpoint rtbdata_script_reverse rtbdata_script_window
+verify_kernel "femu_rtbdata_script_json" "native/rtdb/femu_rtbdata_columns.h" rtbdata_script_json_command rtbdata_script_flags rtbdata_script_method
+verify_kernel "femu_rtbdata_render_text" "native/rtdb/femu_rtbdata_render.h" rtbdata_json_literal rtbdata_json_escape
+verify_kernel "femu_rtbdata_render_layout" "native/rtdb/femu_rtbdata_render.h" rtbdata_render_open rtbdata_render_separator rtbdata_render_capacity
+verify_kernel "femu_rtbdata_answers" "native/rtdb/femu_rtbdata_answers.h" rtbdata_answer_member rtbdata_answer_tree rtbdata_answer_bound rtbdata_answer_extent
+verify_kernel "femu_rtbdata_resolve" "native/rtdb/femu_rtbdata_resolve.h" rtbdata_resolve_kind rtbdata_resolve_copy rtbdata_echo_kind
+# Preserve decimal parsing and verify request and event stream decisions.
+verify_kernel "femu_rtdb_zr_lp_plan_0" "native/rtdb/femu_rtdb_lp_plan.h" lp_delivery lp_send_plan lp_branch lp_replacement lp_same_connection lp_next_reap
+verify_kernel "femu_rtdb_zr_lp_plan_1" "native/rtdb/femu_rtdb_lp_plan.h" lp_idle lp_octet lp_write_byte lp_segment_plan lp_batch lp_reserve_segment
+verify_kernel "femu_rtdb_zr_lp_plan_2" "native/rtdb/femu_rtdb_lp_plan.h" lp_sample lp_password_ok lp_frame_sign lp_frame_number lp_callback lp_poll_plan
+verify_kernel "femu_rtdb_zr_lp_plan_3" "native/rtdb/femu_rtdb_lp_plan.h" lp_route
+verify_kernel "femu_rtdb_zr_payload_plan_0" "native/rtdb/femu_rtdb_payload_plan.h" namespace_source namespace_fallback sv_timestamp sv_increment body_special_key body_decode_status
+verify_kernel "femu_rtdb_zr_payload_plan_1" "native/rtdb/femu_rtdb_payload_plan.h" body_reread body_order_fits body_walk body_member_widths body_push_budget sse_bound_fits
+verify_kernel "femu_rtdb_zr_payload_plan_2" "native/rtdb/femu_rtdb_payload_plan.h" sse_compare_plan
+verify_kernel "femu_rtdb_zr_sse_text" "native/rtdb/femu_rtdb_sse_query.h" femu_rtdb_sse_bound_text_len
+verify_kernel "femu_rtdb_zr_request_number_0" "native/rtdb/femu_rtdb_request_number.h" req_trim_start req_trim_end req_number_sign req_hex_prefix req_hex_exponent req_exponent_digit
+verify_kernel "femu_rtdb_zr_request_number_1" "native/rtdb/femu_rtdb_request_number.h" req_mantissa req_binary_step
+verify_kernel "femu_rtdb_zr_request_plan_0" "native/rtdb/femu_rtdb_request_plan.h" req_separators req_lookup_plan req_mark_group req_repeat_result req_inspect req_path_result
+verify_kernel "femu_rtdb_zr_request_plan_1" "native/rtdb/femu_rtdb_request_plan.h" req_print req_write_size req_trigger_option req_order_name req_json_result req_bounds
+verify_kernel "femu_rtdb_zr_request_plan_2" "native/rtdb/femu_rtdb_request_plan.h" req_conflicts req_limit_side req_formatted
+verify_kernel "femu_rtdb_zr_request_index_0" "native/rtdb/femu_rtdb_request_index.h" req_index_write
+# Verify decisions in storage and exercise outstanding integration boundaries.
+verify_kernel "femu_storage_firebase_token" "native/services/femu_storage_firebase_plan.h" femu_storage_token_add femu_storage_token_request femu_storage_token_change femu_storage_fb_read_path
+verify_kernel "femu_storage_firebase_read" "native/services/femu_storage_firebase_plan.h" femu_storage_fb_read_reply femu_storage_fb_delete_reply femu_storage_fb_patch_map femu_storage_commit_place
+verify_kernel "femu_storage_firebase_commit" "native/services/femu_storage_firebase_plan.h" femu_storage_commit_finish femu_storage_commit_permission femu_storage_session_fields
+verify_kernel "femu_storage_firebase_upload" "native/services/femu_storage_firebase_plan.h" femu_storage_fb_post_route femu_storage_fb_multipart femu_storage_fb_type_source
+verify_kernel "femu_storage_rule_values" "native/services/femu_storage_rule_values.h" se_cel_str se_cel_opt_str se_cel_time se_storage_class
+verify_kernel "femu_storage_stored_decimal" "native/services/femu_storage_control_plan.h" femu_storage_saved_number femu_storage_condition_number
+verify_kernel "femu_storage_rule_update" "native/services/femu_storage_control_plan.h" femu_storage_rule_action femu_storage_rule_body femu_storage_rule_files femu_storage_rule_text femu_storage_rule_status
+verify_kernel "femu_storage_bucket_resource" "native/services/femu_storage_control_plan.h" femu_storage_bucket_config femu_storage_bucket_labels femu_storage_bucket_generation
+verify_kernel "femu_storage_init_record" "native/services/femu_storage_record.h" femu_storage_init_record
+verify_kernel "femu_storage_response_slot" "native/services/femu_storage_response_slot.h" push_extra_hdr
+verify_kernel "femu_storage_compatibility_route" "native/services/femu_storage_compat_plan.h" femu_storage_compat_entry femu_storage_compat_route femu_storage_compat_command femu_storage_compat_upload femu_storage_compat_approval
+verify_kernel "femu_storage_compatibility_session" "native/services/femu_storage_compat_plan.h" femu_storage_compat_starter femu_storage_compat_query femu_storage_compat_chunk femu_storage_compat_length femu_storage_compat_complete
+verify_kernel "femu_storage_compatibility_range" "native/services/femu_storage_compat_plan.h" femu_storage_compat_method femu_storage_compat_response femu_storage_compat_whole femu_storage_compat_remember femu_storage_compat_progress
+verify_kernel "femu_storage_compatibility_object" "native/services/femu_storage_compat_plan.h" femu_storage_compat_patch femu_storage_compat_slots femu_storage_compat_token femu_storage_format_length femu_storage_compat_media
+# Verify decisions in base and exercise outstanding integration boundaries.
+verify_kernel "femu_base_hosting_location" "native/hosting/femu_hosting_location.h" hosting_location_capacity hosting_location_byte put_location
+verify_kernel "femu_base_unicode_word" "native/base/femu_unicode.h" fu_word_connects fu_word_step fu_word_lookahead
+verify_kernel "femu_base_serde_escape" "native/json/femu_serde_json.c" sj_hex4 sj_escape
+verify_kernel "femu_base_stream_tick" "native/io/femu_stream_keepalive.h" femu_stream_keepalive_tick
+verify_kernel "femu_base_calendar" "native/io/femu_calendar_duration.h" femu_calendar_number femu_calendar_unit femu_calendar_part femu_calendar_scan
+verify_kernel "femu_base_anchor" "native/io/femu_calendar_duration.h" femu_calendar_anchor
+# Verify decisions in authmain and exercise outstanding integration boundaries.
+verify_kernel "femu_auth_lookup_set" "native/services/femu_auth_lookup_set.h" auth_lookup_first_time
+verify_kernel "femu_auth_owner_index" "native/services/femu_auth_owner_index.h" auth_stored_email auth_phone_index auth_provider_index
+verify_kernel "femu_auth_activity" "native/services/femu_auth_activity.h" auth_mark_created auth_mark_password_set auth_mark_token_issued auth_mark_signed_in
+verify_kernel "femu_auth_constant_replies" "native/services/femu_auth_constant_replies.h" auth_reply_not_found auth_reply_backend_error auth_reply_quota_unavailable
+verify_kernel "femu_auth_quota_window" "native/services/femu_auth_quota_window.h" auth_quota_temp_active
+verify_kernel "femu_auth_quota_rules" "native/services/femu_auth_quota_rules.h" femu_auth_quota_compact femu_auth_quota_return femu_auth_quota_consume femu_auth_quota_claim femu_auth_quota_current femu_auth_quota_scan femu_auth_quota_capacity femu_auth_quota_usage femu_auth_quota_peer_valid femu_auth_quota_project
+verify_kernel "femu_auth_widget_query" "native/services/femu_auth_widget_query.h" femu_auth_widget_decode
+verify_kernel "femu_auth_dispatch_rules" "native/services/femu_auth_dispatch_rules.h" femu_auth_dispatch_size femu_auth_dispatch_finish femu_auth_mint_candidate femu_auth_widget_route
+verify_kernel "femu_auth_widget_escape" "native/services/femu_auth_widget_escape.h" femu_auth_widget_entity auth_widget_put_css_url_html auth_widget_put_uri_comp
+# Verify decisions in miscsvc and exercise outstanding integration boundaries.
+verify_kernel "femu_misc_rc_hex" "native/services/femu_rc_hex.h" femu_rc_hex_digits
+# Verify decisions in rtbrules and exercise outstanding integration boundaries.
+verify_kernel "femu_rtbrules_name_2" "native/rtdb/femu_rtdb_rules_name_scan.h" femu_rtdb_rules_query_type
+# Verify decisions in svc2 and exercise outstanding integration boundaries.
+verify_kernel "femu_fs_query_reference_cursor" "native/services/femu_fs_query_reference.h" femu_fs_query_cursor_collection
+# Prove Firestore staging decisions and preserve integrated precondition and JSON paths.
+verify_kernel "femu_fs_staging_policy_1" "native/services/femu_fs_staging_policy.h" femu_fs_stored_bits femu_fs_stored_case femu_fs_precondition_text femu_fs_commit_tx_mode femu_fs_snapshot_result femu_fs_commit_keeps_clock
+verify_kernel "femu_fs_staging_policy_2" "native/services/femu_fs_staging_policy.h" femu_fs_rules_order femu_fs_stage_write_kind femu_fs_stage_precondition femu_fs_nonupdate_action femu_fs_stage_terminates femu_fs_transform_refusal
+verify_kernel "femu_fs_staging_policy_3" "native/services/femu_fs_staging_policy.h" femu_fs_rule_is_update femu_fs_rules_payload femu_fs_trigger_image femu_fs_transform_tag femu_fs_server_value femu_fs_mask_storage
+verify_kernel "femu_fs_staging_policy_4" "native/services/femu_fs_staging_policy.h" femu_fs_write_selector femu_fs_write_shape_issue femu_fs_mask_action femu_fs_sort_order femu_fs_partition_step femu_fs_write_result_parts
+# Verify decisions in pubcore and exercise outstanding integration boundaries.
+verify_kernel "femu_ps_pubcore_error_text" "native/pubsub/femu_ps_error.c" femu_ps_code_name femu_ps_error_message
+verify_kernel "femu_ps_pubcore_filter_text" "native/pubsub/femu_ps_filter.c" tok_debug_name femu_ps_filter_source
+verify_kernel "femu_ps_pubcore_service_text" "native/pubsub/femu_ps_service.c" femu_ps_missing_seek_target femu_ps_service_times
+verify_kernel "femu_ps_pubcore_stream_view" "native/pubsub/femu_ps_stream.c" femu_ps_stream_subscription
+verify_kernel "femu_ps_pubcore_worker_view" "native/pubsub/femu_ps_pusher.c" worker_name
+verify_kernel "femu_ps_pubcore_broker_view" "native/pubsub/femu_ps_registry.c" femu_ps_registry_broker
+# Verify decisions in cel and exercise outstanding integration boundaries.
+verify_kernel "femu_cel_values" "native/cel/femu_cel.c" make_soft_err make_hard_err make_bool_val make_int_val make_float_val make_str_val make_fragment_val val_to_kleene4 kleene4_to_val
+verify_kernel "femu_cel_accessors" "native/cel/femu_cel.c" femu_cel_get_rules_version femu_cel_coverage
+verify_kernel "femu_cel_u32_cmp" "native/cel/femu_cel.c" cel_u32_cmp
+verify_kernel "femu_cel_arithmetic" "native/cel/femu_cel_arithmetic.h" femu_cel_product femu_cel_integer_calc femu_cel_duration_scale femu_cel_duration_time
+verify_kernel "femu_cel_graph" "native/cel/femu_cel_graph.h" femu_cel_close_component
+verify_kernel "femu_cel_source" "native/cel/femu_cel_source.h" femu_cel_control_at femu_cel_utf16_edge
+verify_kernel "femu_cel_document" "native/cel/femu_cel_document.h" cel_is_request_database_document
+# Apply service field policies using the integrated clock and byte validators.
+verify_kernel "femu_svc_frame" "native/services/femu_svc_frame.h" femu_svc_frame_copy femu_svc_lookup_name femu_svc_write_stamp femu_svc_read_stamp femu_svc_point_payload femu_svc_time_payload
+verify_kernel "femu_svc_scalar" "native/services/femu_svc_scalar.h" femu_svc_value_header femu_svc_bytes_fault femu_svc_timestamp_fault femu_svc_defer_timestamp femu_svc_reference_message femu_svc_storage_walk
+verify_kernel "femu_svc_selection" "native/services/femu_svc_selection.h" femu_svc_load_outcome femu_svc_write_mode femu_svc_document_message femu_svc_parent_message
+verify_kernel "femu_svc_spelling" "native/services/femu_svc_spelling.h" femu_svc_field_plan femu_svc_canonical_step
+verify_kernel "femu_svc_reference" "native/services/femu_svc_reference.h" femu_svc_reference_part fs_stored_reference_error
+# authcfg-c10
+verify_kernel "femu_authcfg_store_rules" "native/services/femu_authcfg_store_rules.h" femu_authcfg_read_flags femu_authcfg_write_flags femu_authcfg_read_mfa femu_authcfg_write_mfa femu_authcfg_seed_mfa femu_authcfg_provider_enabled femu_authcfg_client_disabled
+verify_kernel "femu_authcfg_json_rules" "native/services/femu_authcfg_json_rules.h" femu_authcfg_array_bytes femu_authcfg_text_bytes femu_authcfg_member_edit femu_authcfg_put_action femu_authcfg_content femu_authcfg_skip_member
+verify_kernel "femu_authcfg_value_rules" "native/services/femu_authcfg_value_rules.h" cfg_fail femu_authcfg_diagnostic femu_authcfg_bool_word femu_authcfg_integer_fits femu_authcfg_unsigned femu_authcfg_coercion
+verify_kernel "femu_authcfg_password_scan" "native/services/femu_authcfg_password_scan.h" femu_authcfg_password_symbol femu_authcfg_password_scan
+verify_kernel "femu_authcfg_policy_rules" "native/services/femu_authcfg_policy_rules.h" femu_authcfg_seed_policy femu_authcfg_version femu_authcfg_length_error femu_authcfg_policy_update femu_authcfg_checks_password femu_authcfg_violations femu_authcfg_password_verdict
+verify_kernel "femu_authcfg_policy_text" "native/services/femu_authcfg_policy_text.h" femu_authcfg_policy_label femu_authcfg_missing_requirement
+verify_kernel "femu_authcfg_mfa_rules" "native/services/femu_authcfg_mfa_rules.h" cfg_mfa_shape femu_authcfg_mfa_state femu_authcfg_mfa_provider femu_authcfg_mfa_window femu_authcfg_set_totp femu_authcfg_mfa_seed femu_authcfg_update_state
+verify_kernel "femu_authcfg_config_text" "native/services/femu_authcfg_config_text.h" femu_authcfg_mfa_error_text femu_authcfg_quota_mode_text
+verify_kernel "femu_authcfg_quota_rules" "native/services/femu_authcfg_quota_rules.h" femu_authcfg_quota_mode femu_authcfg_stored_quota femu_authcfg_same_quota femu_authcfg_quota_generation femu_authcfg_quota_plan femu_authcfg_quota_artifact femu_authcfg_temporary_artifact
+verify_kernel "femu_authcfg_quota_time" "native/services/femu_authcfg_quota_time.h" femu_authcfg_seconds_room femu_authcfg_fraction femu_authcfg_period_fits femu_authcfg_subsecond femu_authcfg_start_source femu_authcfg_seconds_text
+verify_kernel "femu_authcfg_civil" "native/services/femu_authcfg_civil.h" femu_authcfg_days femu_authcfg_era femu_authcfg_year_of_era femu_authcfg_calendar_date
+# authmain-c10
+verify_kernel "femu_auth_route_match" "native/services/femu_auth_route_match.h" femu_auth_account_endpoint
+verify_kernel "femu_auth_refusal_bytes" "native/services/femu_auth_refusal_bytes.h" femu_auth_debug_byte
+verify_kernel "femu_auth_session_age" "native/services/femu_auth_session_age.h" femu_auth_totp_expired
+verify_kernel "femu_auth_lookup_budget" "native/services/femu_auth_lookup_budget.h" femu_auth_lookup_allocation
+verify_kernel "femu_auth_update_values" "native/services/femu_auth_update_values.h" femu_auth_valid_since_text femu_auth_update_password
+verify_kernel "femu_auth_outbound_uri" "native/services/femu_auth_outbound_uri.h" femu_auth_idp_parts femu_auth_oob_uri_byte
+verify_kernel "femu_auth_key_replies" "native/services/femu_auth_key_replies.h" auth_reply_unregistered auth_reply_invalid_api_key auth_reply_emulator_missing_api_key
+# cel-c10
+verify_kernel "femu_cel_constants" "native/cel/femu_cel_constants.h" const_with_str
+# pipeline-c10
+verify_kernel "femu_pipeline_row_decisions" "native/services/femu_pipeline_row_decisions.h" fs_source_parent femu_row_scan_order fs_value_children femu_row_take femu_row_timestamps femu_row_options femu_row_width fs_pipeline_apply_window femu_row_removal femu_row_path_mode femu_row_parent femu_row_missing
+verify_kernel "femu_pipeline_path_decisions" "native/services/femu_pipeline_path_decisions.h" femu_path_raw_end femu_path_next femu_path_key_matches
+verify_kernel "femu_pipeline_envelope_decisions" "native/services/femu_pipeline_envelope_decisions.h" femu_envelope_details femu_envelope_overlap femu_envelope_root femu_envelope_structured femu_envelope_step femu_envelope_argument femu_envelope_reply femu_envelope_literal femu_envelope_retry femu_envelope_coordinate femu_envelope_vector_shape femu_envelope_vector_observed femu_envelope_vector_error
+verify_kernel "femu_pipeline_operand_decisions" "native/services/femu_pipeline_operand_decisions.h" femu_operand_depth femu_operand_nested femu_operand_pair femu_operand_container femu_operand_stage femu_operand_member femu_operand_start femu_operand_amount femu_operand_number femu_operand_arity_format femu_operand_reference femu_operand_scope femu_operand_bad_alias femu_operand_deferred femu_operand_fallback femu_operand_wrong_output
+verify_kernel "femu_pipeline_stage_decisions" "native/services/femu_pipeline_stage_decisions.h" femu_stage_limit femu_stage_inputs femu_stage_recording femu_stage_wrong_count femu_stage_wrong_sample femu_stage_sample_shape femu_stage_validate_arguments femu_stage_nearest femu_stage_mode femu_stage_pipeline_arg femu_stage_recorded_type femu_stage_quantity femu_stage_search_key femu_stage_commit femu_stage_tx_error femu_stage_sort_fit
+verify_kernel "femu_pipeline_echo_decisions" "native/services/femu_pipeline_echo_decisions.h" femu_operand_ellipsis femu_operand_cut
+# rtbrest-c10
+verify_kernel "femu_rtdb_zr_rest_tables_0" "native/rtdb/femu_rtdb_rest_tables.h" rest_limits rest_grow rest_shift_slots rest_identity rest_scala_workspace rest_scala_leaf
+verify_kernel "femu_rtdb_zr_rest_tables_1" "native/rtdb/femu_rtdb_rest_tables.h" rest_scala_bucket rest_scala_prefix rest_scala_take
+verify_kernel "femu_rtdb_zr_rest_response_0" "native/rtdb/femu_rtdb_rest_response.h" rest_header_equal rest_refusal rest_path_end rest_content rest_attachment_size rest_attachment_step
+verify_kernel "femu_rtdb_zr_rest_response_1" "native/rtdb/femu_rtdb_rest_response.h" rest_attachment_finish rest_etag rest_reply
+verify_kernel "femu_rtdb_zr_rest_access_0" "native/rtdb/femu_rtdb_rest_access.h" rest_token_result rest_bearer_span rest_administrator rest_override rest_named_user rest_failure_route
+verify_kernel "femu_rtdb_zr_rest_access_1" "native/rtdb/femu_rtdb_rest_access.h" rest_read_refusal rest_trial_verdict rest_admission rest_conditional_verdict
+verify_kernel "femu_rtdb_zr_rest_read_0" "native/rtdb/femu_rtdb_rest_read.h" rest_selection_slots rest_selected_index rest_shallow_priority rest_shallow_keep rest_shallow_count rest_read_mode
+verify_kernel "femu_rtdb_zr_rest_read_1" "native/rtdb/femu_rtdb_rest_read.h" rest_selected_shape rest_stream_view rest_prepare_stream rest_read_tag
+verify_kernel "femu_rtdb_zr_rest_write_0" "native/rtdb/femu_rtdb_rest_write.h" rest_write_problem rest_written_shape rest_write_condition rest_observe_write rest_push_time rest_patch_route
+verify_kernel "femu_rtdb_zr_rest_write_1" "native/rtdb/femu_rtdb_rest_write.h" rest_patch_trial rest_patch_ready rest_patch_commit rest_body_action rest_trim_slashes rest_settings_action
+verify_kernel "femu_rtdb_zr_rest_write_2" "native/rtdb/femu_rtdb_rest_write.h" rest_rules_result
+verify_kernel "femu_rtdb_zr_rest_coverage_0" "native/rtdb/femu_rtdb_rest_coverage.h" rest_html_escape rest_json_run rest_json_escape rest_coverage_result rest_inspector rest_listing_size
+verify_kernel "femu_rtdb_zr_rest_coverage_1" "native/rtdb/femu_rtdb_rest_coverage.h" rest_listing_nodes
+verify_kernel "femu_rtdb_zr_rest_route_0" "native/rtdb/femu_rtdb_rest_route.h" rest_method_upper rest_method rest_condition rest_diagnostic_size rest_parameter_conflict rest_keep_query
+verify_kernel "femu_rtdb_zr_rest_route_1" "native/rtdb/femu_rtdb_rest_route.h" rest_read_kind rest_entry rest_authorizations
+# storage-c10
+verify_kernel "femu_storage_slot_text" "native/services/femu_storage_slot_text.h" se_slot_set_text
+verify_kernel "femu_storage_route_gate" "native/services/femu_storage_route_gate.h" se_gate
+verify_kernel "femu_storage_guard_record" "native/services/femu_storage_guard_record.h" se_pre_check
+verify_kernel "femu_storage_delimiter" "native/services/femu_storage_delimiter.h" se_find_delimiter
+verify_kernel "femu_storage_entry_fold" "native/services/femu_storage_fold.h" se_fold
+verify_kernel "femu_storage_request_trim" "native/services/femu_storage_trim.h" trim_ascii_ws
+# storageextra-c10
+verify_kernel "femu_storage_production_dates" "native/services/femu_storage_production_rules.h" st_split_day st_weekday st_calendar_era st_era_year st_calendar_month
+verify_kernel "femu_storage_production_layout" "native/services/femu_storage_production_rules.h" st_formatted st_body_capacity st_layout_mode st_value_kind st_member_rule
+verify_kernel "femu_storage_production_headers" "native/services/femu_storage_production_rules.h" st_istarts st_charset st_media_mode st_plan st_is_replaced st_header_count
+verify_kernel "femu_storage_xml_sizes" "native/services/femu_storage_xml_rules.h" sx_cells sx_field_end sx_grow sx_slots
+verify_kernel "femu_storage_xml_decode" "native/services/femu_storage_xml_rules.h" sx_form_spaces sx_percent_step sx_decode sx_unhex sx_run_end
+verify_kernel "femu_storage_xml_dates" "native/services/femu_storage_xml_rules.h" sx_wall_time sx_date_shape sx_expand_date sx_signed_time sx_expiry
+verify_kernel "femu_storage_xml_fields" "native/services/femu_storage_xml_rules.h" sx_signature_missing sx_occurrence sx_header_mode sx_signature_fields
+verify_kernel "femu_storage_config_path" "native/services/femu_storage_config_routes.h" sr_trim_end sr_has_prefix_segment sr_method sr_fallback sr_resource_tail
+verify_kernel "femu_storage_config_route" "native/services/femu_storage_config_routes.h" sr_transfer sr_kind sr_target sr_names_bucket
+verify_kernel "femu_storage_config_lists" "native/services/femu_storage_config_rules.h" sc_next_slot sc_list sc_name_match sc_array_status sc_max_age
+verify_kernel "femu_storage_config_cors" "native/services/femu_storage_config_rules.h" sc_join_capacity sc_rule_mode sc_wanted_action sc_header_mode
+verify_kernel "femu_storage_config_quote" "native/services/femu_storage_config_rules.h" sc_debug_piece sc_debug_key
+verify_kernel "femu_storage_config_der" "native/services/femu_storage_config_encoding.h" sc_der_take sc_der_uint sc_strip sc_rsa_algorithm
+verify_kernel "femu_storage_config_containers" "native/services/femu_storage_config_encoding.h" sc_key_fields sc_key_wrapper
+verify_kernel "femu_storage_config_octets" "native/services/femu_storage_config_encoding.h" sc_exponent sc_key_from sc_starts sc_pem_data sc_padding_start
+verify_kernel "femu_storage_config_files" "native/services/femu_storage_config_encoding.h" sc_account_name sc_key_error sc_errno_kind sc_file_limit
+verify_kernel "femu_storage_config_buffers" "native/services/femu_storage_config_encoding.h" sc_b64url sc_wipe
+verify_kernel "femu_storage_config_suffix" "native/services/femu_storage_config.h" sc_app_suffix
+verify_kernel "femu_storage_form_separators" "native/services/femu_storage_form_separators.h" form_trim_matches form_find form_find_delimiter
+# svc3-c10
+verify_kernel "femu_fs_timeline_policy" "native/services/femu_fs_timeline_policy.h" fs_timeline_now fs_note_request_time
+verify_kernel "femu_fs_path_policy" "native/services/femu_fs_path_policy.h" http_request_is_firestore
+# svc4-c10
+verify_kernel "femu_fs_listing_order" "native/services/femu_fs_listing_order.h" femu_fs_listing_order_slots femu_fs_listing_record_error
+verify_kernel "femu_fs_query_debug" "native/services/femu_fs_query_debug.h" fs_rust_debug_escapes femu_fs_debug_codepoint femu_fs_debug_escape
+verify_kernel "femu_fs_query_input" "native/services/femu_fs_query_input.h" femu_fs_qinput_name femu_fs_query_optional femu_fs_query_path femu_fs_query_limits femu_fs_query_integer femu_fs_query_value_error femu_fs_query_items femu_fs_query_enum femu_fs_query_fold_unary femu_fs_query_direction femu_fs_qinput_vector femu_fs_qinput_threshold femu_fs_query_collection femu_fs_query_filter femu_fs_query_aggregate femu_fs_query_body
+verify_kernel "femu_fs_transcoder_rules" "native/services/femu_fs_transcoder_rules.h" femu_fs_tc_literal_size femu_fs_tc_echo_item femu_fs_tc_push_depth fs_tc_full femu_fs_tc_commit femu_fs_tc_diagnostic femu_fs_tc_group femu_fs_tc_join
+verify_kernel "femu_fs_transcoder_shape" "native/services/femu_fs_transcoder_shape.h" femu_fs_tc_key femu_fs_tc_underlying femu_fs_tc_integer_source femu_fs_tc_integer_range femu_fs_tc_scalar femu_fs_tc_boolean_text femu_fs_tc_nonfinite_text femu_fs_tc_visit femu_fs_tc_unwrap femu_fs_tc_field femu_fs_tc_repetition fs_tc_kind_name
+verify_kernel "femu_fs_transcoder_reply" "native/services/femu_fs_transcoder_reply.h" femu_fs_tc_response femu_fs_tc_unary femu_fs_tc_recheck femu_fs_tc_query_refusal femu_fs_tc_partition_refusal femu_fs_tc_parent femu_fs_tc_segment femu_fs_tc_normalize femu_fs_tc_cursor_error femu_fs_tc_foreign
+verify_kernel "femu_fs_partition_request" "native/services/femu_fs_partition_request.h" fs_partition_precheck
+verify_kernel "femu_fs_transcoder_path" "native/services/femu_fs_transcoder_path.h" fs_tc_push
+verify_kernel "femu_fs_transcoder_time" "native/services/femu_fs_transcoder_time.h" fs_tc_timestamp_problem
+verify_kernel "femu_fs_listing_names" "native/services/femu_fs_listing_names.h" fs_list_known_parameter
+verify_kernel "femu_fs_listing_span" "native/services/femu_fs_listing_span.h" femu_fs_listing_span
+verify_kernel "femu_fs_transcoder_echo" "native/services/femu_fs_transcoder_echo.h" fs_tc_bounded_puts
+verify_kernel "femu_fs_query_null" "native/services/femu_fs_query_null.h" fs_jnull
+# pipeline-c11
+verify_kernel "femu_pipeline_plan_decisions" "native/services/femu_pipeline_plan_decisions.h" femu_plan_map_key femu_plan_order_shape femu_plan_direction femu_plan_order_problem femu_plan_sort femu_plan_inputs femu_plan_alias_kind femu_plan_width femu_plan_pop femu_plan_document_count femu_plan_order femu_plan_load
+verify_kernel "femu_pipeline_result_decisions" "native/services/femu_pipeline_result_decisions.h" femu_result_budget femu_result_options femu_result_structure femu_result_skip femu_result_outer femu_result_database femu_result_local femu_result_selector femu_result_timed_error femu_result_failure femu_result_wrong_type femu_result_fields femu_result_document
+verify_kernel "femu_pipeline_expr_decisions" "native/services/femu_pipeline_expr_decisions.h" femu_expr_fields femu_expr_stage femu_expr_projection femu_expr_key_error femu_expr_case femu_expr_regex femu_expr_grow
+verify_kernel "femu_pipeline_math_decisions" "native/services/femu_pipeline_math_decisions.h" comparable femu_math_sum femu_math_division femu_math_zero
+verify_kernel "femu_pipeline_time_decisions" "native/services/femu_pipeline_time_decisions.h" femu_time_zone femu_time_remainder femu_time_quarter femu_time_fraction femu_time_utc femu_time_arguments femu_time_scale
+verify_kernel "femu_pipeline_value_decisions" "native/services/femu_pipeline_value_decisions.h" integer real boolean numeric string_value
+verify_kernel "femu_pipeline_week_decisions" "native/services/femu_pipeline_week_decisions.h" week_start
+verify_kernel "femu_pipeline_list_decisions" "native/services/femu_pipeline_list_decisions.h" femu_list_kind femu_list_edit femu_list_sample femu_list_rank
+verify_kernel "femu_pipeline_round_decisions" "native/services/femu_pipeline_round_decisions.h" femu_float_format femu_float_exp femu_float_log femu_float_base femu_round_mode femu_round_unit femu_round_adjust
+verify_kernel "femu_pipeline_signature_decisions" "native/services/femu_pipeline_signature_decisions.h" femu_signature_midpoint accepts
+verify_kernel "femu_pipeline_text_decisions" "native/services/femu_pipeline_text_decisions.h" femu_text_match femu_text_next femu_text_default femu_text_trim femu_text_size
+verify_kernel "femu_pipeline_arguments_decisions" "native/services/femu_pipeline_arguments_decisions.h" femu_args_parameter femu_args_null femu_args_concat femu_args_unit femu_args_direction femu_args_join femu_args_pair femu_args_float
+verify_kernel "femu_pipeline_policy_decisions" "native/services/femu_pipeline_policy_decisions.h" femu_policy_issue femu_policy_literal femu_policy_constant femu_policy_width
+verify_kernel "femu_pipeline_binary_decisions" "native/services/femu_pipeline_binary_decisions.h" femu_binary_index femu_binary_compare femu_binary_pattern femu_binary_id femu_binary_mixed
+verify_kernel "femu_pipeline_evaluate_decisions" "native/services/femu_pipeline_evaluate_decisions.h" femu_eval_member femu_eval_constant femu_eval_map_key femu_eval_reference femu_eval_callback femu_eval_take
+verify_kernel "femu_pipeline_logic_decisions" "native/services/femu_pipeline_logic_decisions.h" femu_logic_error femu_logic_operand femu_logic_finish femu_logic_result
+verify_kernel "femu_pipeline_unary_decisions" "native/services/femu_pipeline_unary_decisions.h" femu_unary_reference femu_unary_seconds femu_unary_ascii
+verify_kernel "femu_pipeline_seed" "native/services/femu_pipeline_seed_impl.h" femu_sample_seed femu_pipeline_expression_seed
+verify_kernel "femu_pipeline_bucket_decisions" "native/services/femu_pipeline_bucket_decisions.h" femu_bucket_capacity femu_bucket_next
+verify_kernel "femu_pipeline_group_decisions" "native/services/femu_pipeline_group_decisions.h" femu_group_projection femu_group_assign femu_group_initial femu_group_arity femu_group_item femu_group_unique femu_group_expand
+verify_kernel "femu_pipeline_sample_decisions" "native/services/femu_pipeline_sample_decisions.h" femu_sample_count femu_sample_type femu_sample_value femu_sample_message femu_sample_candidate femu_sample_measure
+verify_kernel "femu_pipeline_lexical_decisions" "native/services/femu_pipeline_lexical_decisions.h" femu_lexical_ideograph femu_query_word femu_query_alias
+verify_kernel "femu_pipeline_match_decisions" "native/services/femu_pipeline_match_decisions.h" femu_match_ready femu_match_fail femu_match_span femu_match_record
+verify_kernel "femu_pipeline_query_decisions" "native/services/femu_pipeline_query_decisions.h" femu_query_index femu_query_score femu_query_clause femu_query_context femu_query_order femu_query_option femu_query_sort femu_query_newest
+verify_kernel "femu_pipeline_render_decisions" "native/services/femu_pipeline_render_decisions.h" search_text_put femu_render_name femu_render_node
+verify_kernel "femu_pipeline_transform_decisions" "native/services/femu_pipeline_transform_decisions.h" femu_transform_append femu_transform_window femu_transform_start femu_transform_query femu_transform_where femu_transform_keep femu_transform_replace
+# fsadmin-c11
+verify_kernel "femu_fs_catalog_clock" "native/services/femu_fs_admin_catalog_clock.h" fsa_add_ns femu_fs_catalog_elapsed femu_fs_catalog_ready femu_fs_catalog_mono femu_fs_catalog_earliest femu_fs_catalog_start
+verify_kernel "femu_fs_catalog_ops" "native/services/femu_fs_admin_catalog_decide.h" femu_fs_catalog_next femu_fs_catalog_origin femu_fs_catalog_observe_op femu_fs_catalog_tail femu_fs_catalog_match_op femu_fs_catalog_op_lengths
+verify_kernel "femu_fs_catalog_outputs" "native/services/femu_fs_admin_catalog_decide.h" femu_fs_catalog_echo_size femu_fs_catalog_prefix_size femu_fs_catalog_upper femu_fs_catalog_relative femu_fs_catalog_collect femu_fs_catalog_drop_batch femu_fs_catalog_def_header femu_fs_catalog_field_kind
+verify_kernel "femu_fs_catalog_db" "native/services/femu_fs_admin_catalog_decide.h" femu_fs_catalog_access femu_fs_catalog_show_deleted femu_fs_catalog_create_fields femu_fs_catalog_create_options femu_fs_catalog_defaults femu_fs_catalog_mask_path femu_fs_catalog_patch femu_fs_catalog_probe_documents femu_fs_catalog_delete
+verify_kernel "femu_fs_catalog_names" "native/services/femu_fs_admin_catalog_names.h" fsa_type_name fsa_edition_name fsa_concurrency_name fsa_reason femu_fs_catalog_http_status
+verify_kernel "femu_fs_admin_index_view" "native/services/femu_fs_admin_indexes.h" femu_fs_admin_view_capacity femu_fs_admin_compact_index femu_fs_admin_withdrawal femu_fs_admin_runtime_index femu_fs_admin_configured_index femu_fs_admin_latest_index
+verify_kernel "femu_fs_admin_index_input" "native/services/femu_fs_admin_indexes.h" femu_fs_admin_field_slots femu_fs_admin_query_scope femu_fs_admin_mode_conflict femu_fs_admin_field_mode fsa_mode_json
+verify_kernel "femu_fs_admin_index_routes" "native/services/femu_fs_admin_indexes.h" femu_fs_admin_index_route femu_fs_admin_create_index femu_fs_admin_index_lookup
+verify_kernel "femu_fs_admin_operations" "native/services/femu_fs_admin_operations.h" femu_fs_admin_op_route femu_fs_admin_op_visibility femu_fs_admin_op_split femu_fs_admin_op_filter femu_fs_admin_op_source femu_fs_admin_op_result femu_fs_admin_op_progress
+verify_kernel "femu_fs_admin_reply" "native/services/femu_fs_admin_reply.h" fsa_ok fsa_not_found_text
+verify_kernel "femu_fs_admin_truth" "native/services/femu_fs_admin_reply.h" femu_fs_admin_truth
+verify_kernel "femu_fs_admin_batch_alloc" "native/services/femu_fs_admin_batch.h" femu_fs_batch_bytes femu_fs_batch_append femu_fs_batch_bucket femu_fs_batch_join
+verify_kernel "femu_fs_admin_batch_filters" "native/services/femu_fs_admin_batch.h" femu_fs_batch_filter femu_fs_batch_filter_item femu_fs_batch_scan femu_fs_batch_match femu_fs_batch_load
+verify_kernel "femu_fs_admin_batch_limits" "native/services/femu_fs_admin_batch.h" femu_fs_batch_read_limit femu_fs_batch_read femu_fs_batch_document_room femu_fs_batch_publish
+verify_kernel "femu_fs_admin_batch_time" "native/services/femu_fs_admin_batch_time.h" femu_fs_batch_minute_digit femu_fs_batch_snapshot_delay femu_fs_batch_export_micros
+verify_kernel "femu_fs_admin_batch_status" "native/services/femu_fs_admin_batch_status.h" femu_fs_batch_admission femu_fs_batch_stage_error femu_fs_batch_stage_message
+verify_kernel "femu_fs_admin_ttl" "native/services/femu_fs_admin_ttl.h" femu_fs_ttl_edit femu_fs_ttl_admit femu_fs_ttl_position femu_fs_sweep_remaining femu_fs_sweep_result
+verify_kernel "femu_fs_admin_overlay" "native/services/femu_fs_admin_ttl.h" femu_fs_field_overlay femu_fs_field_latest femu_fs_field_storage
+verify_kernel "femu_fs_admin_fields" "native/services/femu_fs_admin_fields.h" femu_fs_field_method femu_fs_field_unique femu_fs_field_resource femu_fs_field_mask femu_fs_field_target femu_fs_field_value
+verify_kernel "femu_fs_admin_page" "native/services/femu_fs_admin_fields.h" femu_fs_field_filter femu_fs_field_token_digit femu_fs_field_page_end
+verify_kernel "femu_fs_admin_routes" "native/services/femu_fs_admin_routes.h" femu_fs_admin_separator femu_fs_admin_action femu_fs_admin_route
+verify_kernel "femu_fs_admin_http" "native/services/femu_fs_admin_routes.h" femu_fs_admin_access femu_fs_admin_database_method femu_fs_admin_location_count femu_fs_admin_text_reply
+verify_kernel "femu_fs_admin_modes" "native/services/femu_fs_admin_modes.h" fsa_has_mode femu_fs_mode_insert femu_fs_mode_scope femu_fs_mode_value
+verify_kernel "femu_fs_admin_config" "native/services/femu_fs_admin_config.h" femu_fs_config_field femu_fs_config_search femu_fs_config_vector femu_fs_config_override
+verify_kernel "femu_fs_admin_config_limits" "native/services/femu_fs_admin_config.h" femu_fs_config_ttl_error femu_fs_config_truncated femu_fs_config_slot femu_fs_config_definition
+verify_kernel "femu_fs_admin_uid" "native/services/femu_fs_admin_ids.h" fsa_next_uid
+verify_kernel "femu_fs_admin_index_id" "native/services/femu_fs_admin_ids.h" fsa_encode_index_id
+verify_kernel "femu_fs_admin_digest" "native/services/femu_fs_admin_ids.h" femu_fs_admin_digest_chunk
+verify_kernel "femu_fs_admin_offset" "native/services/femu_fs_admin_field_input.h" femu_fs_admin_offset
+verify_kernel "femu_fs_admin_inheritance" "native/services/femu_fs_admin_field_input.h" femu_fs_admin_mode_choice
+verify_kernel "femu_fs_admin_shape" "native/services/femu_fs_admin_field_input.h" femu_fs_admin_index_field
+# rtbrules-c11
+verify_kernel "femu_rtbrules_file_1" "native/rtdb/femu_rtdb_rules_file_scan.h" femu_rtdb_file_trivia femu_rtdb_file_comment_end femu_rtdb_file_literal_byte femu_rtdb_file_literal_end femu_rtdb_file_word_status femu_rtdb_file_escape
+verify_kernel "femu_rtbrules_file_2" "native/rtdb/femu_rtdb_rules_file_scan.h" femu_rtdb_file_unit_prefix femu_rtdb_file_unit_kind femu_rtdb_file_flat_column femu_rtdb_file_find_second femu_rtdb_file_root_key femu_rtdb_file_key_kind
+verify_kernel "femu_rtbrules_index_1" "native/rtdb/femu_rtdb_rules_index_scan.h" femu_rtdb_file_next_item femu_rtdb_file_index_form femu_rtdb_file_separator femu_rtdb_file_duplicate femu_rtdb_file_enter femu_rtdb_file_scope
+verify_kernel "femu_rtbrules_index_2" "native/rtdb/femu_rtdb_rules_index_scan.h" femu_rtdb_file_sibling femu_rtdb_file_slots femu_rtdb_file_next_slot femu_rtdb_file_seed femu_rtdb_file_pair_cap femu_rtdb_file_suffix_end
+verify_kernel "femu_rtbrules_index_3" "native/rtdb/femu_rtdb_rules_index_scan.h" femu_rtdb_file_array_bytes femu_rtdb_file_search femu_rtdb_file_read_result femu_rtdb_file_check_result femu_rtdb_file_diagnostic_stop femu_rtdb_file_diag_group
+verify_kernel "femu_rtbrules_index_4" "native/rtdb/femu_rtdb_rules_index_scan.h" femu_rtdb_file_detail_end femu_rtdb_file_detail_mode femu_rtdb_file_load_ready
+verify_kernel "femu_rtbrules_parser_1" "native/rtdb/femu_rtdb_rules_parser_scan.h" femu_rtdb_parser_refusal femu_rtdb_parser_peek femu_rtdb_parser_punct femu_rtdb_parser_regex_next femu_rtdb_parser_attribute femu_rtdb_parser_property
+verify_kernel "femu_rtbrules_parser_2" "native/rtdb/femu_rtdb_rules_parser_scan.h" femu_rtdb_parser_member femu_rtdb_parser_postfix femu_rtdb_parser_unary femu_rtdb_parser_binary femu_rtdb_parser_terminator femu_rtdb_parser_label
+verify_kernel "femu_rtbrules_parser_3" "native/rtdb/femu_rtdb_rules_parser_scan.h" femu_rtdb_parser_attach femu_rtdb_parser_enter femu_rtdb_parser_child_depth femu_rtdb_parser_script femu_rtdb_parser_measured femu_rtdb_parser_result
+verify_kernel "femu_rtbrules_parser_4" "native/rtdb/femu_rtdb_rules_parser_scan.h" update_operand_message starting_at femu_rtdb_parser_text_kind
+verify_kernel "femu_rtbrules_lexer_1" "native/rtdb/femu_rtdb_rules_lexer_scan.h" femu_rtdb_lexer_pool_need femu_rtdb_lexer_utf8 femu_rtdb_lexer_split femu_rtdb_lexer_units femu_rtdb_lexer_bad_octal femu_rtdb_lexer_octal_step
+verify_kernel "femu_rtbrules_lexer_2" "native/rtdb/femu_rtdb_rules_lexer_scan.h" femu_rtdb_lexer_string_step femu_rtdb_lexer_token femu_rtdb_lexer_name_step femu_rtdb_lexer_punct femu_rtdb_lexer_name_hex
+verify_kernel "femu_rtbrules_shape_1" "native/rtdb/femu_rtdb_rules_shape_scan.h" femu_rtdb_shape_atom femu_rtdb_shape_follow femu_rtdb_shape_body femu_rtdb_shape_slots femu_rtdb_shape_step femu_rtdb_shape_flag
+verify_kernel "femu_rtbrules_access_1" "native/rtdb/femu_rtdb_rules_access_scan.h" node_at_index femu_rtdb_access_path femu_rtdb_access_parent femu_rtdb_access_info femu_rtdb_access_join femu_rtdb_access_priority
+verify_kernel "femu_rtbrules_access_2" "native/rtdb/femu_rtdb_rules_access_scan.h" femu_rtdb_access_value femu_rtdb_access_type femu_rtdb_access_key_capacity femu_rtdb_access_surrogate
+verify_kernel "femu_rtbrules_transforms_1" "native/rtdb/femu_rtdb_rules_transforms_scan.h" femu_rtdb_transform_unit_slots femu_rtdb_transform_fits femu_rtdb_transform_size femu_rtdb_transform_room femu_rtdb_transform_pieces femu_rtdb_transform_starts
+verify_kernel "femu_rtbrules_transforms_2" "native/rtdb/femu_rtdb_rules_transforms_scan.h" femu_rtdb_transform_bytes_edge femu_rtdb_transform_units_edge femu_rtdb_transform_strict_escape femu_rtdb_transform_emulator femu_rtdb_transform_posix femu_rtdb_transform_url_width
+verify_kernel "femu_rtbrules_transforms_3" "native/rtdb/femu_rtdb_rules_transforms_scan.h" femu_rtdb_transform_url_byte
+verify_kernel "femu_rtbrules_values_1" "native/rtdb/femu_rtdb_rules_values_scan.h" femu_rtdb_value_json femu_rtdb_value_auth femu_rtdb_value_leaf femu_rtdb_value_children femu_rtdb_value_stack femu_rtdb_value_cost
+verify_kernel "femu_rtbrules_values_2" "native/rtdb/femu_rtdb_rules_values_scan.h" femu_rtdb_value_item femu_rtdb_value_order femu_rtdb_value_relation femu_rtdb_value_add femu_rtdb_value_key femu_rtdb_value_split
+verify_kernel "femu_rtbrules_flow_1" "native/rtdb/femu_rtdb_rules_flow_scan.h" femu_rtdb_flow_loaded femu_rtdb_flow_bindings femu_rtdb_flow_bind femu_rtdb_flow_cascade femu_rtdb_flow_descendants femu_rtdb_flow_validation
+verify_kernel "femu_rtbrules_flow_2" "native/rtdb/femu_rtdb_rules_flow_scan.h" femu_rtdb_flow_items femu_rtdb_flow_observed_unit femu_rtdb_flow_charge femu_rtdb_flow_entry femu_rtdb_flow_commit
+verify_kernel "femu_rtbrules_match_1" "native/rtdb/femu_rtdb_rules_match_scan.h" femu_rtdb_match_bytes_step femu_rtdb_match_bytes_table search_bytes femu_rtdb_match_units_step femu_rtdb_match_units_table search_units
+verify_kernel "femu_rtbrules_location_1" "native/rtdb/femu_rtdb_rules_location_scan.h" femu_rtdb_location_priority valid_location
+verify_kernel "femu_rtbrules_attempt_1" "native/rtdb/femu_rtdb_rules_attempt_scan.h" alloc_allowed
+verify_kernel "femu_rtbrules_space" "native/rtdb/femu_rtdb_rules_parse.c" skip_space
+verify_kernel "femu_rtbrules_rhino" "native/rtdb/femu_rtdb_rules_parse.c" rhino_end
+verify_kernel "femu_rtbrules_decisions_1" "native/rtdb/femu_rtdb_rules_decisions_scan.h" femu_rtdb_decision_default femu_rtdb_decision_order femu_rtdb_decision_bound femu_rtdb_decision_limit femu_rtdb_decision_snapshot femu_rtdb_decision_identity
+verify_kernel "femu_rtbrules_decisions_2" "native/rtdb/femu_rtdb_rules_decisions_scan.h" femu_rtdb_decision_callable femu_rtdb_decision_chain femu_rtdb_decision_grants
+verify_kernel "femu_rtbrules_datum_1" "native/rtdb/femu_rtdb_rules_datum_scan.h" node_text
+# rtbrest-c11
+verify_kernel "femu_rtdb_zr_server_profile_0" "native/rtdb/femu_rtdb_server_profile.h" port_profile port_token_capacity port_token_result port_copy_name
+verify_kernel "femu_rtdb_zr_server_stream_0" "native/rtdb/femu_rtdb_server_stream.h" port_set_action port_child_action port_stream_action port_patch_effect port_member_slot port_patch_update
+verify_kernel "femu_rtdb_zr_server_stream_1" "native/rtdb/femu_rtdb_server_stream.h" port_patch_route port_observers
+verify_kernel "femu_rtdb_zr_server_dispatch_0" "native/rtdb/femu_rtdb_server_dispatch.h" port_begin_finish port_drain_action port_message_action port_upgrade port_route port_take_header
+verify_kernel "femu_rtdb_zr_server_dispatch_1" "native/rtdb/femu_rtdb_server_dispatch.h" port_subscription_serial port_initial
+verify_kernel "femu_rtdb_zr_ws_wire_0" "native/rtdb/femu_rtdb_ws_wire.h" ws_wire_characters ws_wire_frames ws_wire_split ws_wire_fragment ws_wire_json ws_wire_push
+verify_kernel "femu_rtdb_zr_ws_params_0" "native/rtdb/femu_rtdb_ws_params.h" ws_param_bound ws_param_key ws_param_order ws_param_limit ws_param_view ws_param_result
+verify_kernel "femu_rtdb_zr_ws_params_1" "native/rtdb/femu_rtdb_ws_params.h" ws_param_cancel
+verify_kernel "femu_rtdb_zr_ws_listen_0" "native/rtdb/femu_rtdb_ws_listen.h" ws_listen_tag ws_listen_query ws_listen_index ws_listen_initial
+verify_kernel "femu_rtdb_zr_ws_window_plan_0" "native/rtdb/femu_rtdb_ws_window_plan.h" ws_window_size ws_window_keep ws_window_add ws_window_complete ws_window_peer ws_window_member
+verify_kernel "femu_rtdb_zr_ws_window_plan_1" "native/rtdb/femu_rtdb_ws_window_plan.h" ws_window_delete ws_window_single
+verify_kernel "femu_rtdb_zr_ws_notify_plan_0" "native/rtdb/femu_rtdb_ws_notify_plan.h" ws_write_depth ws_notify_refresh ws_notify_change ws_notify_group ws_notify_target ws_notify_kind
+verify_kernel "femu_rtdb_zr_ws_write_plan_0" "native/rtdb/femu_rtdb_ws_write_plan.h" ws_write_lookup ws_write_reply ws_patch_key ws_edit_plan ws_edit_member ws_edit_shape
+verify_kernel "femu_rtdb_zr_ws_write_plan_1" "native/rtdb/femu_rtdb_ws_write_plan.h" ws_clean_append ws_vanish_step ws_write_operation ws_write_path_issue ws_overlap_capacity ws_write_validation
+verify_kernel "femu_rtdb_zr_ws_write_plan_2" "native/rtdb/femu_rtdb_ws_write_plan.h" ws_write_cleanup
+verify_kernel "femu_rtdb_zr_ws_request_plan_0" "native/rtdb/femu_rtdb_ws_request_plan.h" ws_admin_role ws_auth_result ws_auth_expiry ws_app_payload ws_app_header ws_request_header
+verify_kernel "femu_rtdb_zr_ws_request_plan_1" "native/rtdb/femu_rtdb_ws_request_plan.h" ws_request_stats ws_request_operation ws_request_path
+verify_kernel "femu_rtdb_zr_ws_pending_plan_0" "native/rtdb/femu_rtdb_ws_pending_plan.h" ws_pending_sum ws_pending_member ws_pending_tables ws_pending_output ws_pending_bytes
+# authcfg-c11
+verify_kernel "femu_authcfg_mask" "native/services/femu_authcfg_mask.h" femu_authcfg_mask_byte femu_authcfg_mask_path femu_authcfg_mask_insert
+verify_kernel "femu_authcfg_schema" "native/services/femu_authcfg_schema.h" femu_authcfg_path_step femu_authcfg_message_field femu_authcfg_trigger_key femu_authcfg_trigger_fields
+verify_kernel "femu_authcfg_member_rules" "native/services/femu_authcfg_member_rules.h" femu_authcfg_member_source femu_authcfg_member_leaf femu_authcfg_phone_defaults
+verify_kernel "femu_authcfg_member_text" "native/services/femu_authcfg_member_text.h" femu_authcfg_initial_text
+verify_kernel "femu_authcfg_validation" "native/services/femu_authcfg_validation.h" femu_authcfg_domain_problem femu_authcfg_managed_rule femu_authcfg_recaptcha_problem
+verify_kernel "femu_authcfg_mask_member" "native/services/femu_authcfg_mask_member.h" femu_authcfg_mask_member
+verify_kernel "femu_authcfg_signin" "native/services/femu_authcfg_signin.h" cfg_strict femu_authcfg_signin_edit femu_authcfg_providers femu_authcfg_emulator_members
+verify_kernel "femu_authcfg_seeds" "native/services/femu_authcfg_seeds.h" femu_authcfg_seed_tenant femu_authcfg_permission_values femu_authcfg_seed_providers femu_authcfg_seed_options
+verify_kernel "femu_authcfg_import" "native/services/femu_authcfg_import.h" femu_authcfg_permission_slot femu_authcfg_export_field femu_authcfg_import_flags femu_authcfg_import_plan
+verify_kernel "femu_authcfg_session" "native/services/femu_authcfg_session.h" femu_authcfg_copy_index femu_authcfg_session_privacy femu_authcfg_seed_work femu_authcfg_session_document femu_authcfg_document_source
+verify_kernel "femu_authcfg_metadata" "native/services/femu_authcfg_metadata.h" femu_authcfg_metadata_mask femu_authcfg_written_options femu_authcfg_restore_members
+verify_kernel "femu_authcfg_tenant_write" "native/services/femu_authcfg_tenant_write.h" femu_authcfg_tenant_mode femu_authcfg_implicit_field femu_authcfg_tenant_touch femu_authcfg_tenant_checks femu_authcfg_tenant_edit
+verify_kernel "femu_authcfg_tenant_seed" "native/services/femu_authcfg_tenant_seed.h" femu_authcfg_tenant_rows femu_authcfg_tenant_precision
+verify_kernel "femu_authcfg_tenant_text" "native/services/femu_authcfg_tenant_text.h" femu_authcfg_tenant_marker femu_authcfg_tenant_entry_error femu_authcfg_tenant_switch femu_authcfg_privacy_text
+verify_kernel "femu_authcfg_tenant_view" "native/services/femu_authcfg_tenant_view.h" femu_authcfg_tenant_privacy femu_authcfg_parent_privacy femu_authcfg_tenant_policy femu_authcfg_tenant_members
+verify_kernel "femu_authcfg_project_patch" "native/services/femu_authcfg_project_patch.h" femu_authcfg_mfa_target femu_authcfg_patch_refusal femu_authcfg_project_switch femu_authcfg_client_permissions femu_authcfg_after_write
+verify_kernel "femu_authcfg_admin_guard" "native/services/femu_authcfg_admin_guard.h" femu_authcfg_method femu_authcfg_admin_action femu_authcfg_admin_status femu_authcfg_emulator_flags
+verify_kernel "femu_authcfg_client_read" "native/services/femu_authcfg_client_read.h" femu_authcfg_emulator_route femu_authcfg_client_domains femu_authcfg_recaptcha_query
+verify_kernel "femu_authcfg_client_text" "native/services/femu_authcfg_client_text.h" femu_authcfg_enforcement_key femu_authcfg_provider_name
+verify_kernel "femu_authcfg_reply" "native/services/femu_authcfg_reply.h" femu_authcfg_reply_capacity
+verify_kernel "femu_authcfg_project_text" "native/services/femu_authcfg_project_text.h" femu_authcfg_stored_member femu_authcfg_implicit_name femu_authcfg_template_name femu_authcfg_phone_key
+verify_kernel "femu_authcfg_notification" "native/services/femu_authcfg_notification.h" femu_authcfg_translation femu_authcfg_member_view
+verify_kernel "femu_authcfg_projection" "native/services/femu_authcfg_projection.h" femu_authcfg_implicit_path femu_authcfg_policy_view femu_authcfg_option_list
+verify_kernel "femu_authcfg_keypad" "native/services/femu_authcfg_keypad.h" femu_authcfg_keypad_byte femu_authcfg_keypad
+verify_kernel "femu_authcfg_ac_ids" "native/services/femu_authcfg_ac_ids.h" femu_authcfg_ac_registration_id_ok femu_authcfg_ac_source_id_ok femu_authcfg_ac_same_app femu_authcfg_ac_copy_id
+verify_kernel "femu_authcfg_ac_number" "native/services/femu_authcfg_ac_number.h" femu_authcfg_ac_digits femu_authcfg_ac_project_number femu_authcfg_ac_delimiter femu_authcfg_ac_segments
+verify_kernel "femu_authcfg_ac_storage" "native/services/femu_authcfg_ac_storage.h" femu_authcfg_ac_extent femu_authcfg_ac_capacity femu_authcfg_ac_digest_offset femu_authcfg_ac_diagnostic_part
+verify_kernel "femu_authcfg_ac_registration" "native/services/femu_authcfg_ac_registration.h" femu_authcfg_ac_registration femu_authcfg_ac_prepared femu_authcfg_ac_owner
+verify_kernel "femu_authcfg_ac_register_text" "native/services/femu_authcfg_ac_register_text.h" femu_authcfg_ac_registration_error femu_authcfg_ac_binding_error
+verify_kernel "femu_authcfg_ac_selection" "native/services/femu_authcfg_ac_selection.h" femu_authcfg_ac_modes femu_authcfg_ac_selection femu_authcfg_ac_selected_mode
+verify_kernel "femu_authcfg_ac_fields" "native/services/femu_authcfg_ac_fields.h" femu_authcfg_ac_service_slot femu_authcfg_ac_service_mode femu_authcfg_ac_setting
+verify_kernel "femu_authcfg_ac_field_text" "native/services/femu_authcfg_ac_field_text.h" femu_authcfg_ac_field_error
+verify_kernel "femu_authcfg_ac_config" "native/services/femu_authcfg_ac_config.h" femu_authcfg_ac_root femu_authcfg_ac_app_field femu_authcfg_ac_section
+verify_kernel "femu_authcfg_ac_errors" "native/services/femu_authcfg_ac_errors.h" femu_authcfg_ac_row_error femu_authcfg_ac_view_error
+verify_kernel "femu_authcfg_ac_capture" "native/services/femu_authcfg_ac_capture.h" femu_authcfg_ac_capture_action femu_authcfg_ac_copy_size femu_authcfg_ac_capture_step
+verify_kernel "femu_authcfg_ac_restore" "native/services/femu_authcfg_ac_restore.h" femu_authcfg_ac_restore_match femu_authcfg_ac_snapshot_charge
+verify_kernel "femu_authcfg_ac_epoch" "native/services/femu_authcfg_ac_epoch.h" ac_install_project_epoch
+verify_kernel "femu_authcfg_ac_compact" "native/services/femu_authcfg_ac_compact.h" femu_authcfg_ac_removal femu_authcfg_ac_reset_next femu_authcfg_ac_reset_task
+verify_kernel "femu_authcfg_ac_observation" "native/services/femu_authcfg_ac_observation.h" femu_authcfg_ac_lru femu_authcfg_ac_ring_at femu_authcfg_ac_ring_append femu_authcfg_ac_app_label
+verify_kernel "femu_authcfg_ac_counter" "native/services/femu_authcfg_ac_counter.h" ac_counter_find
+verify_kernel "femu_authcfg_ac_order" "native/services/femu_authcfg_ac_order.h" femu_authcfg_ac_service_rank femu_authcfg_ac_label_order femu_authcfg_ac_counter_order
+verify_kernel "femu_authcfg_ac_decimal" "native/services/femu_authcfg_ac_decimal.h" ac_put_u64
+verify_kernel "femu_authcfg_ac_admission" "native/services/femu_authcfg_ac_admission.h" femu_authcfg_ac_header_check femu_authcfg_ac_admission
+verify_kernel "femu_authcfg_ac_auth_route" "native/services/femu_authcfg_ac_auth_route.h" femu_authcfg_ac_auth_word femu_authcfg_ac_auth_gate
+verify_kernel "femu_authcfg_ac_http_fields" "native/services/femu_authcfg_ac_http_fields.h" femu_authcfg_ac_header_step femu_authcfg_ac_error_fields
+verify_kernel "femu_authcfg_ac_gate_text" "native/services/femu_authcfg_ac_gate_text.h" femu_authcfg_ac_rest_label femu_authcfg_ac_public_reason femu_authcfg_ac_denial_text
+verify_kernel "femu_authcfg_ac_loopback" "native/services/femu_authcfg_ac_loopback.h" femu_authcfg_ac_ipv6_group_end femu_authcfg_ac_ipv6_group_val femu_authcfg_ac_ipv6_expand_loopback femu_authcfg_ac_authority_split femu_authcfg_ac_auth_scheme_firebase
+verify_kernel "femu_authcfg_ac_storage_gate" "native/services/femu_authcfg_ac_storage_gate.h" femu_authcfg_ac_browser_evidence_hit femu_authcfg_ac_storage_server_shape femu_authcfg_ac_storage_http1_bypass femu_authcfg_ac_capability_auth_len femu_authcfg_ac_b64_digit femu_authcfg_ac_capability_check femu_authcfg_ac_storage_req_bypass femu_authcfg_ac_storage_should_bind femu_authcfg_ac_storage_may_continue
+verify_kernel "femu_authcfg_ac_jwt" "native/services/femu_authcfg_ac_jwt.h" femu_authcfg_ac_jwt_dots femu_authcfg_ac_jwt_header_check femu_authcfg_ac_jwt_time_check femu_authcfg_ac_jwt_issuer_check femu_authcfg_ac_jwt_app_check femu_authcfg_ac_concat_eq
+verify_kernel "femu_authcfg_ac_admin" "native/services/femu_authcfg_ac_admin.h" femu_authcfg_ac_admin_verify_precheck femu_authcfg_ac_admin_frame_check
+verify_kernel "femu_authcfg_ac_key" "native/services/femu_authcfg_ac_key.h" femu_authcfg_ac_prewarm_action femu_authcfg_ac_ensure_key_action femu_authcfg_ac_sign_buf_cap femu_authcfg_ac_synthetic_project_num femu_authcfg_ac_digest_slot_kind
+verify_kernel "femu_authcfg_ac_route" "native/services/femu_authcfg_ac_route.h" femu_authcfg_ac_last_colon femu_authcfg_ac_route_prefix femu_authcfg_ac_parse_emulator_route femu_authcfg_ac_parse_v1_route
+verify_kernel "femu_authcfg_ac_endpoints" "native/services/femu_authcfg_ac_endpoints.h" femu_authcfg_ac_exchange_key_ok femu_authcfg_ac_exchange_field_check femu_authcfg_ac_exchange_outcome femu_authcfg_ac_jwks_action femu_authcfg_ac_create_key_kind femu_authcfg_ac_create_mode femu_authcfg_ac_uuidv4_stamp femu_authcfg_ac_token_capacity_ok femu_authcfg_ac_debug_tokens_method femu_authcfg_ac_unknown_msg_len
+# rtbdata-c12
+verify_kernel "femu_rtbdata_write_phase" "native/rtdb/femu_rtbdata_write.h" rtbdata_write_next rtbdata_ancestor_action rtbdata_prune_next
+verify_kernel "femu_rtbdata_write_error" "native/rtdb/femu_rtbdata_write.h" rtbdata_write_component rtbdata_oversize_child rtbdata_unstored_write
+verify_kernel "femu_rtbdata_build_path" "native/rtdb/femu_rtbdata_build.h" rtbdata_child_bytes rtbdata_child_done rtbdata_build_kind
+verify_kernel "femu_rtbdata_build_leaf" "native/rtdb/femu_rtbdata_build.h" member_priority rtbdata_leaf_type rtbdata_value_action
+verify_kernel "femu_rtbdata_tree_keys" "native/rtdb/femu_rtdb_tree.c" rtbdata_tree_encode_key key_push
+verify_kernel "femu_rtbdata_range" "native/rtdb/femu_rtbdata_range.h" rtbdata_range_limit rtbdata_range_resume rtbdata_range_rebase rtbdata_walk_segment
+verify_kernel "femu_rtbdata_charge" "native/rtdb/femu_rtdb_tree.c" rtbdata_retain_node rtbdata_retain_child rtbdata_deepest_child
+verify_kernel "femu_rtbdata_literal" "native/rtdb/femu_rtbdata_literal.h" expect rtbdata_string_step
+verify_kernel "femu_rtbdata_escape" "native/rtdb/femu_rtbdata_literal.h" read_escape rtbdata_string_append
+verify_kernel "femu_rtbdata_mantissa" "native/rtdb/femu_rtbdata_decimal.h" rtbdata_digit_end rtbdata_decimal_digits rtbdata_decimal_trim
+verify_kernel "femu_rtbdata_exponent" "native/rtdb/femu_rtbdata_decimal.h" rtbdata_read_exponent rtbdata_java_exponent
+verify_kernel "femu_rtbdata_format" "native/rtdb/femu_rtbdata_format.h" rtbdata_format_reserve rtbdata_format_next rtbdata_number_hex
+verify_kernel "femu_rtbdata_compact" "native/rtdb/femu_rtbdata_compact.h" rtbdata_compact_last rtbdata_compact_name rtbdata_insert_shift
+verify_kernel "femu_rtbdata_integer" "native/rtdb/femu_rtbdata_integer.h" rtbdata_integer_magnitude rtbdata_integer_text
+verify_kernel "femu_rtbdata_spacing" "native/rtdb/femu_rtbdata_spacing.h" rtbdata_escape_end rtbdata_indent_chunk rtbdata_member_colon rtbdata_object_tail
+verify_kernel "femu_rtbdata_position" "native/rtdb/femu_rtbdata_position.h" position
+verify_kernel "femu_rtbdata_text_init" "native/rtdb/femu_rtdb_hash.c" text_init
+verify_kernel "femu_rtbdata_scalar" "native/rtdb/femu_rtbdata_scalar.h" rtbdata_priority_leaf rtbdata_leaf_json
+# ui-c12
+verify_kernel "femu_ui_asset_scan" "native/ui/femu_ui_asset_scan.h" femu_ui_relative_offset femu_ui_dot_pair femu_ui_last_dotted
+verify_kernel "femu_ui_asset_path" "native/ui/femu_ui_assets.c" femu_ui_is_index femu_ui_is_marker femu_ui_path_classify
+verify_kernel "femu_ui_asset_type" "native/ui/femu_ui_asset_type.h" femu_ui_extension_start femu_ui_extension_type femu_ui_asset_cache_header
+verify_kernel "femu_ui_asset_render" "native/ui/femu_ui_asset_render.h" femu_ui_index_length femu_ui_config_escapes femu_ui_script_offset femu_ui_append_section
+verify_kernel "femu_ui_request" "native/ui/femu_ui_request.h" femu_ui_output_size femu_ui_query_field femu_ui_literal_end
+verify_kernel "femu_ui_capacity" "native/ui/femu_ui_capacity.h" femu_ui_receive_capacity femu_ui_config_capacity femu_ui_service_capacity femu_ui_decode_capacity
+verify_kernel "femu_ui_fields" "native/ui/femu_ui_fields.h" femu_ui_alert_text femu_ui_bearer_text femu_ui_database_path femu_ui_escapes_valid femu_ui_reason_text
+verify_kernel "femu_ui_dispatch" "native/ui/femu_ui_dispatch.h" femu_ui_functions_status femu_ui_resource_method femu_ui_resource_action femu_ui_nested_listing femu_ui_appcheck_size
+verify_kernel "femu_ui_encoding" "native/ui/femu_ui_encoding.h" femu_ui_sextet femu_ui_method_letter femu_ui_uri_width
+verify_kernel "femu_ui_delivery" "native/ui/femu_ui_delivery.h" femu_ui_answer_route femu_ui_relay_mode femu_ui_transport_error femu_ui_send_result femu_ui_receive_result femu_ui_payload_mode femu_ui_response_field
+verify_kernel "femu_ui_routing" "native/ui/femu_ui_routing.h" femu_ui_page_route femu_ui_service_prefix femu_ui_data_prefix femu_ui_admin_prefix femu_ui_functions_route femu_ui_appcheck_route femu_ui_storage_route femu_ui_auth_route
+verify_kernel "femu_ui_admission" "native/ui/femu_ui_admission.h" femu_ui_json_policy femu_ui_body_source femu_ui_invoke_field femu_ui_trigger_status femu_ui_access_policy femu_ui_target_policy femu_ui_stream_policy
+verify_kernel "femu_ui_database" "native/ui/femu_ui_database.h" femu_ui_database_action femu_ui_database_target femu_ui_discovery_route femu_ui_discovery_reply femu_ui_parameter_policy femu_ui_service_status
+verify_kernel "femu_ui_spans" "native/ui/femu_ui_spans.h" femu_ui_name_slots femu_ui_alert_size femu_ui_action_size femu_ui_milliseconds femu_ui_residual_bits femu_ui_compact_end
+verify_kernel "femu_ui_wire" "native/ui/femu_ui_wire.h" femu_ui_chunk_next femu_ui_same_field femu_ui_project_present femu_ui_status_prefix
+verify_kernel "femu_ui_response" "native/ui/femu_ui_response.h" femu_ui_response_end femu_ui_value_start femu_ui_status_code femu_ui_decimal_step
+verify_kernel "femu_ui_chunk" "native/ui/femu_ui_chunk.h" femu_ui_line_end femu_ui_chunk_digits_end femu_ui_chunk_digit femu_ui_chunk_fits
+verify_kernel "femu_ui_forward" "native/ui/femu_ui_forward.h" femu_ui_forward_valid
+verify_kernel "femu_ui_http_rules" "native/ui/femu_ui_http_rules.h" femu_ui_final_status femu_ui_decimal_byte femu_ui_control_octet femu_ui_length_width femu_ui_no_payload femu_ui_copy_type femu_ui_header_room femu_ui_ows femu_ui_bad_separator femu_ui_token_room
+verify_kernel "femu_ui_route_rules" "native/ui/femu_ui_route_rules.h" femu_ui_session_route femu_ui_database_route femu_ui_runner_framing femu_ui_service_relay femu_ui_console_oversize femu_ui_expired femu_ui_matching_conn femu_ui_poll_pending femu_ui_heartbeat_due femu_ui_resync_due
+verify_kernel "femu_ui_output_rules" "native/ui/femu_ui_output_rules.h" femu_ui_skip_append femu_ui_needs_growth femu_ui_session_before femu_ui_query_full femu_ui_query_candidate femu_ui_inline_truncated femu_ui_alert_length femu_ui_bad_method_width femu_ui_add_json_type femu_ui_invoke_oversize
+verify_kernel "femu_ui_request_rules" "native/ui/femu_ui_request_rules.h" femu_ui_token_width femu_ui_json_oversize femu_ui_root_overflow femu_ui_app_filter femu_ui_list_arguments femu_ui_unexpected_body femu_ui_empty_operand femu_ui_cors_width femu_ui_origin_duplicate femu_ui_mint_has_id
+# tail-c12
+verify_kernel "femu_tail_json_value" "native/services/femu_tail_json_value.h" femu_tail_value_tag_kind femu_tail_effective_key_step femu_tail_vector_sentinel_shape femu_tail_json_int_problem femu_tail_json_ref_defer_action femu_tail_json_ts_leap_action femu_tail_json_double_problem_action femu_tail_json_container_dispatch femu_tail_json_vector_unwrap femu_tail_json_child_depth femu_tail_typed_bytes_dispatch femu_tail_typed_bytes_items_ok femu_tail_typed_bytes_alloc_size femu_tail_json_decode_array_check femu_tail_json_decode_vector_elem femu_tail_json_decode_vector_alloc femu_tail_json_decode_int_mode femu_tail_json_decode_double_mode femu_tail_pipeline_literal_result femu_tail_plain_json_dispatch
+verify_kernel "femu_tail_sbuf_qparam" "native/services/femu_tail_sbuf_qparam.h" femu_tail_sbuf_init_cap femu_tail_sbuf_arena_dup_bytes femu_tail_qparam_value_slice femu_tail_qparam_loop_action femu_tail_qparam_lookup_step femu_tail_varint_wire_len femu_tail_tag_len_header_bytes femu_tail_fmt_alloc_bytes femu_tail_write_json_kind_dispatch femu_tail_write_json_vector_sep femu_tail_sbuf_put_json_result femu_tail_percent_encode_step
+verify_kernel "femu_tail_paths_ttl" "native/services/femu_tail_paths_ttl.h" femu_tail_field_seg_action femu_tail_split_scratch_room femu_tail_split_loop_guard femu_tail_lookup_node_action femu_tail_ttl_field_ready femu_tail_ttl_sweep_step femu_tail_map_set_guard femu_tail_map_child_outcome femu_tail_projection_write_action femu_tail_timestamp_micros_split femu_tail_stored_container_alloc femu_tail_cut_micros_action femu_tail_scalar_charge_length femu_tail_doc_size_exceeded femu_tail_doc_name_charge_bounds femu_tail_cmp_key_sign
+verify_kernel "femu_tail_pb_codec" "native/services/femu_tail_pb_codec.h" femu_tail_tree_node_dispatch femu_tail_tree_map_key_index femu_tail_tree_span_len femu_tail_tree_close_action femu_tail_tree_child_prefix femu_tail_pb_ts_active_lens femu_tail_pb_raw_container_kind femu_tail_pb_value_encode_kind femu_tail_pb_vector_items_bytes femu_tail_pb_doc_limit_u32 femu_tail_pb_delim_span femu_tail_pb_entry_decode_status femu_tail_pb_decode_detail_action femu_tail_pb_stored_magic femu_tail_pb_doc_ts_emit femu_tail_pb_roundtrip_step
+verify_kernel "femu_tail_validation" "native/services/femu_tail_validation.h" femu_tail_write_vector_issue_kind femu_tail_map_key_refusal_action femu_tail_doc_name_seg_advance femu_tail_doc_name_coll_too_long femu_tail_prop_chain_push femu_tail_prop_sep_action femu_tail_prop_copy_advance femu_tail_value_refusal_precheck femu_tail_value_refusal_ts_range femu_tail_value_refusal_kind_step femu_tail_prop_child_bytes femu_tail_fields_refused_phase femu_tail_charge_gate femu_tail_charge_outcome femu_tail_precond_refusal_route femu_tail_error_detail_mode
+# fsindex-c12
+verify_kernel "femu_fsi_index_text" "native/services/femu_fsi_index_text.h" fsi_is_name_cstr femu_fsi_name_capacity femu_fsi_blob_next
+verify_kernel "femu_fsi_display" "native/services/femu_fsi_display.h" femu_fsi_command_mode femu_fsi_console_mode femu_fsi_property_step femu_fsi_property_tail femu_fsi_summary_count
+verify_kernel "femu_fsi_billing" "native/services/femu_fsi_billing.h" fsu_stored_bytes fsu_add
+verify_kernel "femu_fsi_fee_rules" "native/services/femu_fsi_fee_rules.h" femu_fsi_scope femu_fsi_descend femu_fsi_charge_action femu_fsi_canonical_step femu_fsi_parent_offsets femu_fsi_refusal_capacity femu_fsi_answer_result
+verify_kernel "femu_fsi_catalog_steps" "native/services/femu_fsi_catalog_steps.h" femu_fsi_key_order femu_fsi_filter_result femu_fsi_stable_slot femu_fsi_touch femu_fsi_contains_slot femu_fsi_single_tail femu_fsi_catalog_mode
+verify_kernel "femu_fsi_plan_buffers" "native/services/femu_fsi_plan_buffers.h" femu_fsi_terms femu_fsi_rotated femu_fsi_vector_choice femu_fsi_plan_slots femu_fsi_missing_step
+verify_kernel "femu_fsi_text_end" "native/services/femu_fsi_text_end.h" femu_fsi_text_length femu_fsi_text_equal
+verify_kernel "femu_fsi_extra_steps" "native/services/femu_fsi_extra_steps.h" femu_fsi_delete_charge_verdict femu_fsi_usage_finish_verdict femu_fsi_composite_step femu_fsi_plan_outcome femu_fsi_flatten_cap
+# promote-c13
+verify_kernel "femu_stream_queue" "native/io/femu_stream_queue.h" femu_stream_queue_tick
+verify_kernel "femu_pwhash_promote" "native/crypto/femu_pwhash.c" pw_argon2_index_alpha
+verify_kernel "femu_ps_error_promote" "native/pubsub/femu_ps_error.c" femu_ps_error_init femu_ps_buf_init
+verify_kernel "femu_ps_pusher_promote" "native/pubsub/femu_ps_pusher.c" femu_ps_pusher_active femu_ps_pusher_take_rescan
+verify_kernel "femu_ps_stream_promote" "native/pubsub/femu_ps_stream.c" femu_ps_stream_opened
+verify_kernel "femu_ps_delivery_promote" "native/pubsub/femu_ps_delivery.c" femu_ps_broker_init femu_ps_broker_reset femu_ps_sub_entry_count femu_ps_sub_outstanding_count femu_ps_sub_push_minimum femu_ps_sub_retained_bytes femu_ps_sub_set_push_minimum is_push entry_deliverable replay_entry ack_slot
+verify_kernel "femu_ps_registry_promote" "native/pubsub/femu_ps_registry.c" femu_ps_registry_topic_count femu_ps_registry_subscription_count femu_ps_registry_snapshot_count femu_ps_snapshot_retained_bytes femu_ps_subscription_resolved_retention is_push
+verify_kernel "femu_ps_registry_extra" "native/pubsub/femu_ps_registry.c" femu_ps_scope_snapshot_retained_bytes sub_ref
+verify_kernel "femu_ps_push_promote" "native/pubsub/femu_ps_push.c" push_informational push_chunk_data
 # femu-registry-end
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
 for arg in "$@"; do

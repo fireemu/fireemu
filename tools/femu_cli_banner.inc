@@ -1,5 +1,5 @@
 /* Startup diagnostics follow fireemu 0.80.2. The CLI reports the same compatibility version. */
-#include "femu_cli_banner_policy.h"
+#include "femu_cli_display.h"
 #include "femu_hosting.h"
 #include "femu_functions_discovery.h"
 #include "femu_auth_view.h"
@@ -21,8 +21,9 @@ static void banner_origin(const up_owned_t *o, const char *config, const char *f
     free(label);
   }
   if (o->has_firebase_json) {
-    const char *how = firebase ? "--firebase-json" : config ? "its firebaseJson entry" :
-        o->firebase_json_path[0] == '/' ? "found in a parent of the working directory, as firebase-tools finds it" : found;
+    const char *origins[] = {"--firebase-json", "its firebaseJson entry",
+                             "found in a parent of the working directory, as firebase-tools finds it", found};
+    const char *how = origins[banner_firebase_origin(firebase != NULL, config != NULL, o->firebase_json_path[0] == '/')];
     char *label = femu_config_display_path(o->firebase_json_path);
     printf("%s%s (%s)", config ? "; " : "", label ? label : "", how);
     free(label);
@@ -37,26 +38,29 @@ static void banner_address(char addr[80], const char *host, uint16_t port) {
 
 static void banner_storage(const up_owned_t *o, const femu_server_t *s) {
   const femu_firebase_json_t *fb = &o->firebase_json;
-  if (fb->storage_count && fb->storage[0].target[0]) {
+  uint32_t source = banner_storage_source(fb->storage_count && fb->storage[0].target[0], o->storage_rules != NULL,
+                                          s->services.profile.kind == FEMU_PROFILE_STRICT, !strncmp(s->project_id, "demo-", 5));
+  if (source == BANNER_STORAGE_TARGETS) {
     fputs("  storage rules:    enforced (", stdout);
     const char *previous = NULL;
     for (size_t i = 0; i < fb->storage_count; i++) {
       size_t next = fb->storage_count;
       for (size_t j = 0; j < fb->storage_count; j++) {
         const char *target = fb->storage[j].target;
-        if ((!previous || strcmp(target, previous) > 0) &&
-            (next == fb->storage_count || strcmp(target, fb->storage[next].target) < 0)) next = j;
+        int after = previous ? strcmp(target, previous) : 1;
+        int before = after > 0 && next != fb->storage_count ? strcmp(target, fb->storage[next].target) : 0;
+        next = banner_storage_next(fb->storage_count, next, j, after, before);
       }
       if (next == fb->storage_count) break;
       previous = fb->storage[next].target;
       printf("%s%s -> %s", i ? ", " : "", previous, fb->storage[next].rules);
     }
     puts(")");
-  } else if (o->storage_rules) {
+  } else if (source == BANNER_STORAGE_FILE) {
     printf("  storage rules:    enforced from %s\n", fb->storage_count ? fb->storage[0].rules : o->config.storage_rules);
-  } else if (s->services.profile.kind == FEMU_PROFILE_STRICT) {
+  } else if (source == BANNER_STORAGE_STRICT) {
     puts("  storage rules:    none loaded, so every end-user request is refused with production's 400 \"bucket has not been set up\" answer; set storage.rules in firebase.json or fireemu.toml (the owner credential and the JSON API are unaffected)");
-  } else if (!strncmp(s->project_id, "demo-", 5)) {
+  } else if (source == BANNER_STORAGE_DEMO) {
     puts("  storage rules:    none loaded, so the official emulator's open rules apply to this demo project and every request is allowed; set storage.rules in firebase.json to enforce rules");
   } else {
     puts("  storage rules:    none loaded, so every end-user request is denied with 403; set storage.rules in firebase.json or fireemu.toml (the owner credential and the JSON API are unaffected)");
@@ -65,8 +69,9 @@ static void banner_storage(const up_owned_t *o, const femu_server_t *s) {
 
 static void banner_dead_letters(const up_owned_t *o, const femu_server_t *s) {
   const femu_profile_t *p = &s->services.profile;
-  if (p->kind != FEMU_PROFILE_STRICT) return;
-  if (!p->pubsub_dead_letter_iam) {
+  uint32_t policy = banner_letters_policy(p->kind == FEMU_PROFILE_STRICT, p->pubsub_dead_letter_iam);
+  if (policy == BANNER_LETTERS_HIDDEN) return;
+  if (policy == BANNER_LETTERS_IMPLICIT) {
     puts("  dead letters:     forwarded without grants (pubsub.deadLetterAuthorization \"implicit\"); productionExact requires them");
     return;
   }
@@ -87,9 +92,12 @@ static void banner_database(const up_owned_t *o, const femu_profile_t *p) {
   fputs("  database rules:   ", stdout);
   for (size_t i = 0; i < o->rtdb.count; i++)
     printf("%s%s <- %s", i ? ", " : "", o->rtdb.items[i].instance, o->rtdb.items[i].path);
+  static const char *const access[] = {
+    "every request is allowed (database.defaultAccess = open",
+    "only the owner credential reads and writes (database.defaultAccess = locked"
+  };
   printf("%s%s, %s)\n", o->rtdb.count ? "; another instance: " : "none in firebase.json, so ",
-         p->database_default_access_locked ? "only the owner credential reads and writes (database.defaultAccess = locked" :
-                                             "every request is allowed (database.defaultAccess = open",
+         access[(unsigned)p->database_default_access_locked],
          femu_profile_development_default_source(p, FEMU_DEVDEF_DATABASE_DEFAULT_ACCESS));
 }
 
@@ -99,9 +107,10 @@ static void banner_rules(const up_owned_t *o, const femu_server_config_t *cfg) {
     return;
   }
   const femu_firebase_json_database_t *def = femu_firebase_json_database(&o->firebase_json, "(default)");
-  if (o->firestore_rules)
+  uint32_t policy = banner_rules_policy(o->firestore_rules != NULL, cfg->profile->refuse_without_ruleset);
+  if (policy == BANNER_RULES_FILE)
     printf("  firestore rules:  enforced from %s\n", def && *def->rules ? def->rules : o->config.rules_source);
-  else if (cfg->profile->refuse_without_ruleset)
+  else if (policy == BANNER_RULES_DENY)
     puts("  firestore rules:  none loaded, so every client request is refused with PERMISSION_DENIED, as production refuses it without a release; set firestore.rules in firebase.json, rules.source in fireemu.toml, or PUT /v1/rules (the owner credential and the Admin SDK are unaffected)");
   else
     puts("  firestore rules:  none loaded, so every request is allowed, as the official emulator allows it; set firestore.rules in firebase.json, rules.source in fireemu.toml, or PUT /v1/rules to enforce rules");
@@ -110,10 +119,6 @@ static void banner_rules(const up_owned_t *o, const femu_server_config_t *cfg) {
     if (*db->rules && strcmp(db->database, "(default)"))
       printf("  firestore rules [%s]: enforced from %s\n", db->database, db->rules);
   }
-}
-
-static const char *banner_mode(femu_appcheck_mode_t mode) {
-  return mode == FEMU_APPCHECK_MODE_ENFORCED ? "enforced" : mode == FEMU_APPCHECK_MODE_UNENFORCED ? "unenforced" : "off";
 }
 
 static void banner_appcheck(const femu_server_t *s, const femu_server_config_t *cfg, unsigned targets, const char *http) {
@@ -129,36 +134,34 @@ static void banner_appcheck(const femu_server_t *s, const femu_server_config_t *
   if (banner_appcheck_note(femu_appcheck_is_served(ac), targets & FEMU_APPCHECK_TARGET_APPCHECK, targets & FEMU_APPCHECK_TARGET_FUNCTIONS))
     puts("  note: the verifier is included although --only names neither appcheck nor functions, because appCheck.services configures a selected product; add appcheck to --only to silence this");
   printf("  app check modes:  auth=%s firestore=%s storage=%s   (Firestore covers unary gRPC, REST, Write/Listen streams and WebChannel; Storage covers resumable uploads too)\n",
-         banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_AUTH)),
-         banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE)),
-         banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_STORAGE)));
+         cli_mode_names[banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_AUTH))],
+         cli_mode_names[banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE))],
+         cli_mode_names[banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_STORAGE))]);
   if (s->fn_rt && cfg->functions_dir && !femu_functions_python(cfg->functions_dir, cfg->functions_runtime))
     puts("  app check callables: the trusted callable protocol is active; enforceAppCheck is honoured per function");
 }
 
 
-static const char *banner_bool(bool value) {
-  return value ? "true" : "false";
-}
+static const char *const banner_bool[2] = {"false", "true"};
 
 static void banner_debug(const femu_server_config_t *cfg, const femu_server_t *s, const femu_product_selection_t *only) {
   const femu_profile_t *p = cfg->profile;
   const femu_appcheck_t *ac = s->services.appcheck;
   printf("  resolved config:  RuntimeConfig { profile: %s, production_exact: %s, edition: %s, api_mode: Native, index_policy: %s, enforce_limits: %s, token_acceptance: %s, require_demo_prefix: %s, clock_start_pinned: %s, seed: \"[redacted]\", auth_project: \"[redacted]\", id_token_signing: %s, rules_enforced: %s, app_check_enabled: %s, app_check_apps: %zu, functions_codebases: %zu }\n",
-         p->kind == FEMU_PROFILE_STRICT ? "Strict" : "Emulator", banner_bool(p->production_exact),
+         p->kind == FEMU_PROFILE_STRICT ? "Strict" : "Emulator", banner_bool[p->production_exact],
          p->firestore_enterprise ? "Enterprise" : "Standard",
-         p->missing_indexes == FEMU_MISSING_INDEXES_REFUSE ? "Production" : "Emulator", banner_bool(p->enforce_limits),
+         p->missing_indexes == FEMU_MISSING_INDEXES_REFUSE ? "Production" : "Emulator", banner_bool[p->enforce_limits],
          p->token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED ? "Verified" : "EmulatorMock",
-         banner_bool(!cfg->sessions_allow_non_demo_projects), banner_bool(s->clock_start_pinned),
-         p->id_token_signing_session_rsa ? "SessionRsa" : "UnsignedEmulator", banner_bool(!cfg->rules_disabled),
-         banner_bool(femu_appcheck_is_served(ac) && !femu_appcheck_is_implicit(ac)),
+         banner_bool[!cfg->sessions_allow_non_demo_projects], banner_bool[s->clock_start_pinned],
+         p->id_token_signing_session_rsa ? "SessionRsa" : "UnsignedEmulator", banner_bool[!cfg->rules_disabled],
+         banner_bool[banner_explicit_verifier(femu_appcheck_is_served(ac), femu_appcheck_is_implicit(ac))],
          femu_appcheck_summary(ac).app_count, cfg->codebase_count);
   printf("  selection:        Selection { firestore: %s, auth: %s, storage: %s, functions: %s, hosting: %s, eventarc: %s, tasks: %s, pubsub: %s, database: %s, appcheck: %s, explicit: %s, functions_codebase: ",
-         banner_bool(!cfg->firestore_disabled), banner_bool(!cfg->auth_disabled), banner_bool(!cfg->storage_disabled),
-         banner_bool(only->appcheck_targets & FEMU_APPCHECK_TARGET_FUNCTIONS), banner_bool(!only->given || only->hosting),
-         banner_bool(only->named[FEMU_PRODUCT_EVENTARC]), banner_bool(only->named[FEMU_PRODUCT_TASKS]),
-         banner_bool(!only->given || only->named[FEMU_PRODUCT_PUBSUB]), banner_bool(!only->given || only->named[FEMU_PRODUCT_DATABASE]),
-         banner_bool(only->appcheck_targets & FEMU_APPCHECK_TARGET_APPCHECK), banner_bool(only->given));
+         banner_bool[!cfg->firestore_disabled], banner_bool[!cfg->auth_disabled], banner_bool[!cfg->storage_disabled],
+         banner_bool[(only->appcheck_targets & FEMU_APPCHECK_TARGET_FUNCTIONS) != 0], banner_bool[!only->given || only->hosting],
+         banner_bool[only->named[FEMU_PRODUCT_EVENTARC]], banner_bool[only->named[FEMU_PRODUCT_TASKS]],
+         banner_bool[!only->given || only->named[FEMU_PRODUCT_PUBSUB]], banner_bool[!only->given || only->named[FEMU_PRODUCT_DATABASE]],
+         banner_bool[(only->appcheck_targets & FEMU_APPCHECK_TARGET_APPCHECK) != 0], banner_bool[only->given]);
   if (only->functions_codebase.len)
     printf("Some(\"%.*s\") }\n", (int)only->functions_codebase.len, only->functions_codebase.ptr);
   else puts("None }");
@@ -171,10 +174,12 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
   const femu_bind_hosts_t *hosts = &s->bind_hosts;
   char addr[80], http[80];
   banner_address(http, hosts->auth, s->bound_http_port);
-  bool session_rsa = p->id_token_signing_session_rsa &&
-      (only->appcheck_targets & (FEMU_APPCHECK_TARGET_AUTH | FEMU_APPCHECK_TARGET_STORAGE |
-                                 FEMU_APPCHECK_TARGET_FIRESTORE | FEMU_APPCHECK_TARGET_FUNCTIONS));
-  if (s->blocking_kid[0] || session_rsa || (femu_appcheck_is_served(s->services.appcheck) && !femu_appcheck_is_implicit(s->services.appcheck)))
+  unsigned targets = only->appcheck_targets;
+  bool session_rsa = banner_session_signing(p->id_token_signing_session_rsa, targets & FEMU_APPCHECK_TARGET_AUTH,
+                                             targets & FEMU_APPCHECK_TARGET_STORAGE, targets & FEMU_APPCHECK_TARGET_FIRESTORE,
+                                             targets & FEMU_APPCHECK_TARGET_FUNCTIONS);
+  if (s->blocking_kid[0] || session_rsa ||
+      banner_explicit_verifier(femu_appcheck_is_served(s->services.appcheck), femu_appcheck_is_implicit(s->services.appcheck)))
     puts("  generating the RSA signing keys ...");
   if (session_rsa && femu_auth_view_session_key_ensure(&s->services)) {
     /* This preamble uses the requested HTTP address, even when port zero was requested. */
@@ -193,7 +198,11 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
     const femu_json_val_t *id = femu_json_object_get(site->config, femu_slice_from_cstr("site"));
     banner_address(addr, hosts->hosting, site->port);
     fputs("  hosting", stdout);
-    if (id && id->kind == FEMU_JSON_STRING) printf("[%.*s]", (int)id->u.str_val.len, id->u.str_val.ptr);
+    if (id && id->kind == FEMU_JSON_STRING) {
+      fputc('[', stdout);
+      femu_diagnostic_bytes(stdout, (const char *)id->u.str_val.ptr, id->u.str_val.len);
+      fputc(']', stdout);
+    }
     printf(" (HTTP):     http://%s/\n", addr);
   }
   if (s->bound_firestore_port) {
@@ -204,10 +213,9 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
     printf("  auth (REST):      %s   FIREBASE_AUTH_EMULATOR_HOST=%s\n", http, http);
     if (!p->auth_allow_unsigned_custom_tokens && !p->auth_custom_token_signer_count)
       puts("  custom tokens:    refused (set auth.customTokenSigners to the service accounts' public JWK sets, or set auth.allowUnsignedCustomTokens to true for the Admin SDK's unsigned emulator tokens)");
-    if (p->kind == FEMU_PROFILE_STRICT) {
-      if (!p->auth_idp_assertions_signed) puts("  identity providers: fixture IdP (assertions and the sign-in widget are accepted unverified, as by the official emulator; set auth.idpAssertions \"signed\" or productionExact for production's verification)");
-      else if (!p->auth_idp_issuer_count) puts("  identity providers: OIDC refused (signed assertions accept only signed OIDC ID tokens: set auth.idpSigners to the issuers' public JWK sets); SAML responses are verified with each provider's certificates; the fixture IdP and the built-in providers are refused");
-    }
+    uint32_t notice = banner_idp_notice(p->kind == FEMU_PROFILE_STRICT, p->auth_idp_assertions_signed, p->auth_idp_issuer_count);
+    if (notice == BANNER_IDP_FIXTURE) puts("  identity providers: fixture IdP (assertions and the sign-in widget are accepted unverified, as by the official emulator; set auth.idpAssertions \"signed\" or productionExact for production's verification)");
+    else if (notice == BANNER_IDP_NO_ISSUER) puts("  identity providers: OIDC refused (signed assertions accept only signed OIDC ID tokens: set auth.idpSigners to the issuers' public JWK sets); SAML responses are verified with each provider's certificates; the fixture IdP and the built-in providers are refused");
   } else puts("  auth:             not selected by --only (nothing is bound)");
   if (s->bound_storage_port) {
     banner_address(addr, hosts->storage, s->bound_storage_port);
@@ -244,17 +252,19 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
     printf("  database:         %s   FIREBASE_DATABASE_EMULATOR_HOST=%s\n", addr, addr);
     banner_database(o, p);
   } else puts("  database:         not started (configure emulators.database / --database-port, or --only database)");
-  if (ports[FEMU_HUB_SLOT]) {
+  uint32_t hub = banner_bind_status(ports[FEMU_HUB_SLOT] != 0, cfg->product_ports[FEMU_HUB_SLOT].enabled);
+  if (hub == BANNER_BOUND) {
     banner_address(addr, hosts->hub, ports[FEMU_HUB_SLOT]);
     printf("  emulator hub:     %s   FIREBASE_EMULATOR_HUB=%s   (GET /emulators discovers the suite)\n", addr, addr);
-  } else if (!cfg->product_ports[FEMU_HUB_SLOT].enabled) puts("  emulator hub:     disabled (emulators.hub / daemon.hubPort / --hub-port set to 0)");
+  } else if (hub == BANNER_DISABLED) puts("  emulator hub:     disabled (emulators.hub / daemon.hubPort / --hub-port set to 0)");
   else {
     banner_address(addr, hosts->hub, hub_port);
     printf("  emulator hub:     disabled (cannot bind %s; choose one with --hub-port <n>)\n", addr);
   }
-  if (*s->logging_addr)
+  uint32_t logging = banner_bind_status(*s->logging_addr != 0, cfg->logging_enabled);
+  if (logging == BANNER_BOUND)
     printf("  logging (WS):     %s   FIREBASE_LOGGING_EMULATOR_HOST=%s   (EmulatorLog stream)\n", s->logging_addr, s->logging_addr);
-  else if (!cfg->logging_enabled)
+  else if (logging == BANNER_DISABLED)
     puts("  logging:          disabled (emulators.logging / daemon.loggingPort / --logging-port set to 0)");
   else
     printf("  logging:          disabled (cannot bind 127.0.0.1:%u; choose one with --logging-port <n>)\n", (unsigned)cfg->logging_port);

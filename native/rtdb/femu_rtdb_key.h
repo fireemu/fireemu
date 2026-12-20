@@ -101,7 +101,8 @@ uint32_t femu_rtdb_utf16_rank(uint32_t cp)
 femu_rtdb_err_t femu_rtdb_validate_key(_array const uint8_t *key, size_t len)
   _requires(key._length == len)
   _ensures(return == FEMU_RTDB_OK || return == FEMU_RTDB_ERR_INVALID_KEY)
-  _ensures(return == FEMU_RTDB_OK ==> (len >= 1 && _forall(size_t k, k < len ==> !FEMU_RTDB_KEY_FORBIDDEN_SPEC(key[k]))));
+  _ensures((return == FEMU_RTDB_OK) == (len >= 1 && (_Bool)_inline_pulse(Utf16.valid (reveal val_key) 0) &&
+           _forall(size_t k, k < len ==> !FEMU_RTDB_KEY_FORBIDDEN_SPEC(key[k]))));
 
 /* `key_as_int`: whether `key` spells a 32-bit integer (`-?0*\d{1,10}` within the i32 range), in `*out`. */
 bool femu_rtdb_key_as_int(const uint8_t *key, size_t len, int32_t *out);

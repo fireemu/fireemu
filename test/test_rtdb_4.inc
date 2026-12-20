@@ -2716,9 +2716,12 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_tsv_invalid_utf8(void) {
 
 /* --- O18: answers of the reference, recorded by the differential oracle --- */
 
+#include "rtbdata_script.inc"
+
 /* test/data/rtdb/json-cases.golden: one line of the JSON script and the reference's answer per row, separated by
    ` => `: the rows of verification/pict/rtdb-json-read.tsv and rtdb-java-double.tsv, then random bodies. */
 static FEMU_TEST_NOINLINE void test_rtdb_4_golden(void) {
+  rt4_script_columns();
   FILE *fp = rt1_open_corpus("json-cases.golden");
   static char line[1 << 16];
   size_t rows = 0U;

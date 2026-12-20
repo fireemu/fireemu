@@ -7,8 +7,7 @@
  * so nothing but these bytes may reach it. */
 
 #include "femu_rtdb_rest.h"
-
-#include <string.h>
+#include "femu_rtdb_payload_plan.h"
 
 bool femu_rtdb_namespace_byte_ok(uint8_t b, bool first)
   _ensures(return == ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (!first && b == 45)))
@@ -143,13 +142,14 @@ bool femu_rtdb_namespace_route(bool has_ns, femu_slice_t ns, bool has_host, femu
                                uint8_t *out, size_t cap, size_t *out_len) {
   size_t host_len = !has_ns && has_host ? without_port(host.ptr, host.len) : 0U;
   size_t label = host_label(host.ptr, host_len);
-  if (!has_ns && label == host_len) { /* no name in the request: the fallback as it is */
-    if (fallback.len > cap) return false;
-    if (fallback.len > 0U) memcpy(out, fallback.ptr, fallback.len);
+  int source = namespace_source(has_ns, label, host_len, fallback.len, cap);
+  if (source < 0) return false;
+  if (source == 0) {
+    if (fallback.len > 0U) namespace_fallback(fallback.ptr, fallback.len, out, cap);
     *out_len = fallback.len;
     return true;
   }
-  femu_slice_t name = has_ns ? ns : femu_slice_from_bytes(host.ptr, label);
+  femu_slice_t name = source == 1 ? ns : femu_slice_from_bytes(host.ptr, label);
   if (!name_lower(name.ptr, name.len, out, cap)) return false;
   *out_len = name.len;
   return true;

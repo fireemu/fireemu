@@ -297,7 +297,7 @@ static inline uint64_t femu_cel_array_bytes(uint64_t count, uint64_t size, uint6
 
 /* --- The call graph --- */
 
-/* The state of a callee in the depth-first search: 0 not yet seen (search it), 1 on the current path (a cycle),
+/* The state of a callee in the depth-first search: 0 not yet seen (search it), 1 on the pending component stack,
  * 2 done (use its depth). */
 static inline uint32_t femu_cel_visit(uint8_t color)
   _ensures(return == (color == 0 ? 0 : (color == 1 ? 1 : 2)))

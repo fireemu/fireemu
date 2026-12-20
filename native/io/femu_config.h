@@ -153,6 +153,9 @@ const char *femu_config_load_text_indexes(const femu_config_t *cfg, femu_arena_t
 /* Only collection identifier failures populate diagnostic. Their messages stand alone. */
 const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t project, const char *database,
                                           bool exact, femu_arena_t *arena, femu_json_val_t *out, char diagnostic[128]);
+/* Whether a name or a text below `v` holds U+0000, which a C string would end at. `path` then names the place and `at` is
+ * the length it already has (0 for the caller). */
+bool femu_config_nul_at(const femu_json_val_t *v, char *path, size_t cap, size_t at);
 const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, const femu_json_val_t **out);
 
 /* Parse JSON or TOML into the given arena without applying defaults or checking runtime settings. */

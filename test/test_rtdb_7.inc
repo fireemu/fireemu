@@ -1632,6 +1632,12 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_protocol(void) {
   CHECK(log.count == 1U);
   rt_ws_send(ws, "\"d\":{\"t\":\"p\"}}");
   CHECK(log.count == 2U && strstr(log.text, "\"t\":\"o\",\"d\":null"));
+  /* Invalid bounds and unknown fields use the control error. A bad limit gets an ordinary reply and does not consume an error id. */
+  rt_ws_expect(ws, &log, "g", "{\"p\":\"a\",\"q\":{\"sp\":0,\"sin\":1}}", "ClientId[1]:ErrorId[1]: Error on incoming message");
+  rt_ws_expect(ws, &log, "g", "{\"p\":\"a\",\"q\":{\"unknown\":1}}", "ClientId[1]:ErrorId[2]: Error on incoming message");
+  rt_ws_expect(ws, &log, "g", "{\"p\":\"a\",\"q\":{\"l\":0,\"vf\":\"l\"}}", "Invalid query limit");
+  CHECK(strstr(log.text, "\"s\":\"invalid_parameters\"") != NULL);
+  rt_ws_expect(ws, &log, "g", "{\"p\":\"a\",\"q\":{\"l\":1,\"vf\":\"x\"}}", "ClientId[1]:ErrorId[3]: Error on incoming message");
   rt_ws_pict(ws, &log);
   rt_ws_expect(ws, &log, "s", "{\"c\":{}}", "\"s\":\"ok\"");
   rt_ws_expect(ws, &log, "auth", "{\"cred\":\"" RT5_JWT "\"}", "\"uid\":\"u1\"");

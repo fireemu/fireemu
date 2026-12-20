@@ -1,0 +1,7 @@
+Module: Implementation, Interface, Combined
+Element: Struct, Union, Pointer, Size, Fixed, Large
+Contract: Array, Output, Nullable, Uninitialized, Global
+Layout: Both, WideOnly, NarrowOnly, WrongWide, WrongNarrow, WrongTag, WrongGuard, WrongStorage, Missing
+IF [Layout] = "WrongStorage" THEN [Contract] = "Output";
+IF [Layout] = "Missing" THEN [Element] IN {"Struct", "Union", "Fixed", "Large"};
+IF [Element] = "Fixed" THEN [Layout] NOT IN {"WideOnly", "NarrowOnly"};

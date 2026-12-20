@@ -39,6 +39,51 @@ void test_functions_python(void) {
   const char *base = getenv("TMPDIR");
   assert(snprintf(tmp, sizeof tmp, "%s/femu-python-XXXXXX", base && *base ? base : "/tmp") < PATH_MAX);
   assert(mkdtemp(tmp) && realpath(tmp, root));
+  {
+    static const char *const keys[] = {"PATH", "VOLTA_HOME", "FIREEMU_NODE", "FIREEMU_RUNNER_PYTHON"};
+    char *saved[4];
+    for (size_t i = 0; i < 4; i++) {
+      const char *value = getenv(keys[i]);
+      saved[i] = value ? strdup(value) : NULL;
+      assert(!value || saved[i]);
+    }
+    char path[PATH_MAX], result[PATH_MAX], diagnostic[PATH_MAX + 120];
+    assert(!setenv("FIREEMU_RUNNER_PYTHON", root, 1));
+    assert(!femu_find_python_runner(result, diagnostic, sizeof diagnostic));
+    assert(strstr(diagnostic, root) && strstr(diagnostic, "not a readable file"));
+    assert((size_t)snprintf(path, sizeof path, "%s/runner.py", root) < sizeof path);
+    fixture_file(path, "");
+    assert(!setenv("FIREEMU_RUNNER_PYTHON", path, 1));
+    assert(femu_find_python_runner(result, diagnostic, sizeof diagnostic));
+    assert(!strcmp(path, result) && !unlink(path));
+
+    /* Create the later version first. Selection follows the sorted directory names. */
+    static const char *const dirs[] = {"tools", "tools/image", "tools/image/node", "tools/image/node/22",
+                                       "tools/image/node/22/bin", "tools/image/node/20", "tools/image/node/20/bin"};
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+      assert((size_t)snprintf(path, sizeof path, "%s/%s", root, dirs[i]) < sizeof path);
+      assert(!mkdir(path, 0700));
+    }
+    char scripts[2][PATH_MAX];
+    for (size_t i = 0; i < 2; i++) {
+      assert((size_t)snprintf(scripts[i], sizeof scripts[i], "%s/%s/node", root, dirs[4U + 2U * i]) < sizeof scripts[i]);
+      fixture_file(scripts[i], "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v20.0.0; else echo false; fi\n");
+      assert(!chmod(scripts[i], 0700));
+    }
+    assert(!setenv("PATH", root, 1) && !setenv("VOLTA_HOME", root, 1) && !unsetenv("FIREEMU_NODE"));
+    femu_node_location_t found;
+    assert(femu_find_node(&found) && !strcmp(found.path, scripts[1]));
+    assert(!strcmp(found.source, "VOLTA_HOME") && !strcmp(found.version, "20.0.0"));
+    for (size_t i = 0; i < 4; i++) {
+      assert(!(saved[i] ? setenv(keys[i], saved[i], 1) : unsetenv(keys[i])));
+      free(saved[i]);
+    }
+    assert(!unlink(scripts[0]) && !unlink(scripts[1]));
+    for (size_t i = sizeof dirs / sizeof dirs[0]; i > 0U; i--) {
+      assert((size_t)snprintf(path, sizeof path, "%s/%s", root, dirs[i - 1U]) < sizeof path);
+      assert(!rmdir(path));
+    }
+  }
   assert((size_t)snprintf(package, sizeof package, "%s/package.json", root) < sizeof package);
   assert((size_t)snprintf(requirements, sizeof requirements, "%s/requirements.txt", root) < sizeof requirements);
   FILE *table = fopen("verification/pict/functions-python.tsv", "r");

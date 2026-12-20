@@ -1,0 +1,9 @@
+Strict	Clock	CallerOnly	Schedule	Bytes	Name	Push	Wait	Scope
+No	Wall	No	Implicit	Empty	Ordinary	Ready	Idle	Default
+Yes	Wall	No	Supplied	Fold	Extended	Active	Timeout	Default
+Yes	Date	No	Supplied	Limit	Ordinary	Deferred	Suspended	Named
+Yes	Tasks	Yes	Supplied	Excess	Extended	Ready	Idle	Omitted
+No	Both	No	Supplied	Max	Emulator	Deferred	Timeout	Named
+No	Tasks	No	Implicit	Limit	Emulator	Active	Suspended	Named
+No	Date	Yes	Supplied	Fold	Emulator	Ready	Timeout	Default
+Yes	Both	No	Supplied	Empty	Ordinary	Deferred	Idle	Default

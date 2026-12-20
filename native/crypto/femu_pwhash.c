@@ -550,7 +550,7 @@ static void pw_argon2_fill_block(const uint64_t *prev, const uint64_t *ref, uint
   for (size_t i = 0U; i < PW_ARGON2_BLOCK_WORDS; i++) next[i] = keep[i] ^ r[i];
 }
 
-typedef struct {
+typedef _plain struct {
   uint64_t *memory;
   uint32_t version;
   uint32_t passes;
@@ -563,7 +563,14 @@ typedef struct {
 
 /* The index within `ref_lane` a block refers to (section 3.4.2). */
 static uint32_t pw_argon2_index_alpha(const pw_argon2_t *a, uint32_t pass, uint32_t slice, uint32_t index, uint32_t j1,
-                                      bool same_lane) {
+                                      bool same_lane)
+  _requires(a->segment_length >= 2 && a->segment_length <= 16777216 && a->lane_length == 4 * a->segment_length && slice < 4)
+  _requires(index < a->segment_length && ((pass == 0 && slice == 0) ==> index >= 2))
+  _ensures((_specint)return == (_specint)_inline_pulse(FemuPwhashDecide.ref_index (UInt32.v $(a->lane_length))
+             (UInt32.v $(a->segment_length)) (UInt32.v $(pass)) (UInt32.v $(slice)) (UInt32.v $(index)) (UInt32.v $(j1))
+             (if $(same_lane) then 1 else 0)))
+  _ensures(return < a->lane_length)
+{
   return pw_argon2_ref_index(a->lane_length, a->segment_length, pass, slice, index, j1, same_lane);
 }
 

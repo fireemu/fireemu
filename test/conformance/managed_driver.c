@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
     femu_fs_managed_file_t *files;
     uint64_t n;
     ok = femu_fs_managed_encode_export(femu_slice_from_cstr("run"), db, NULL, 0, NULL, 0,
-                                      1, 2, docs, 2, &arena, &files, &count, &n, &bytes)
+                                      1, 2, docs, 2, false, &arena, &files, &count, &n, &bytes)
          && count == 3 && n == 2;
     for (size_t i = 0; ok && i < count; i++) {
       femu_slice_t data = files[i].bytes;

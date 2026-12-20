@@ -398,6 +398,12 @@ class Category(unittest.TestCase):
         self.assertEqual(self.run_on(deciding, "alloc: grows a buffer")[0], {("native/a.c", "f"): "alloc"})
         self.assertEqual(self.run_on("int f(int x) { char *p = malloc(x); if (!p) return 1; free(p); return 0; }",
                                      "alloc: grows a buffer")[0], {})
+        self.assertEqual(self.run_on("int f(int x) { if (x > 0) return femu_arena_alloc_aligned(x); return 0; }",
+                                     "alloc: allocates from arena")[0], {})
+        for api in sorted(lint.ALLOC_APIS):
+            with self.subTest(api=api):
+                self.assertEqual(self.run_on(f"int f(int x) {{ if (x > 0) return {api}(x); return 0; }}",
+                                             "alloc: calls known allocating API")[0], {})
 
     def test_syscall_fnptr_variadic(self):
         self.assertEqual(self.run_on("int f(int fd) { if (fd < 0) return -1; return close(fd); }", "syscall: closes")[0],
@@ -450,6 +456,256 @@ class Category(unittest.TestCase):
     def test_missing_category_is_reported(self):
         self.assertEqual(self.run_on("int f(int x) { return x; }", "Opens sockets and more words here")[1],
                          {("native/a.c", "f")})
+
+
+class StrictLint(unittest.TestCase):
+    """Strict checks preventing silent PAL/proof regressions caught in practice."""
+
+    def test_prohibited_mem_calls_in_proved_kernels(self):
+        bodies = {"native/a.h": {"k": ["{ memcpy(dst, src, n); }"], "ok": ["{ dst[0] = src[0]; }"]}}
+        contracts = {("native/a.h", "k"), ("native/a.h", "ok")}
+        self.assertEqual(list(lint.prohibited_mem_calls(contracts, bodies)), [("native/a.h", "k", "memcpy")])
+
+    def test_trailing_conjunction_in_include_pulse(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "native").mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=lint.ROOT, check=True)
+            (lint.ROOT / "native/a.h").write_text(
+                "_include_pulse(M,\n  let p (x: int) = x >= 0 /\\\n    x < 10\n)\n"
+                "_include_pulse(Ok,\n  let q (x: int) = x >= 0\n    /\\ x < 10\n)\n")
+            self.assertEqual(list(lint.trailing_conjunctions()), [("native/a.h", 2)])
+
+    def test_duplicate_exception_entry_fails(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "verification").mkdir()
+            (lint.ROOT / lint.EXCEPTIONS).write_text(
+                "native/a.c\tf\talloc: first reason with enough words\n"
+                "native/a.c\tf\talloc: second reason with enough words\n")
+            with self.assertRaises(SystemExit) as failure:
+                lint.read_exceptions()
+            self.assertIn("duplicate exception entry", str(failure.exception))
+
+    def test_duplicate_pal_label_fails(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "scripts").mkdir()
+            (lint.ROOT / lint.REGISTRY).write_text(
+                'verify_kernel "dup_lbl" "native/a.h" f\n'
+                'verify_kernel "dup_lbl" "native/b.h" g\n')
+            with self.assertRaises(SystemExit) as failure:
+                lint.proved({("native/a.h", "f"), ("native/b.h", "g")})
+            self.assertIn("duplicate PAL label", str(failure.exception))
+
+
+class C2PulseBody(unittest.TestCase):
+    """A registered kernel body must not branch on C2PULSE."""
+
+    def run_on(self, source, contracts):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "native").mkdir()
+            (lint.ROOT / "native/a.h").write_text(source)
+            return lint.c2pulse_in_kernel_bodies(contracts)
+
+    def test_c2pulse_inside_registered_kernel_body_is_detected(self):
+        for directive in ("#ifndef C2PULSE", "#ifdef C2PULSE", "#if !defined(C2PULSE)"):
+            with self.subTest(directive=directive):
+                source = f"int k(int x) {{\n{directive}\n  x++;\n#endif\n  return x;\n}}\n"
+                hits = self.run_on(source, {("native/a.h", "k")})
+                self.assertEqual(hits, {("native/a.h", "k"): [2]})
+
+    def test_c2pulse_outside_body_or_macro_passes(self):
+        source = (
+            "#ifndef C2PULSE\n#define BARRIER(x) __asm__ volatile(\"\" : \"+r\"(x))\n"
+            "#else\n#define BARRIER(x) ((void)0)\n#endif\n"
+            "int k(int x) {\n  BARRIER(x);\n  return x;\n}\n"
+        )
+        self.assertEqual(self.run_on(source, {("native/a.h", "k")}), {})
+
+    def test_c2pulse_comment_only_passes(self):
+        source = "int k(int x) {\n#if 1\n  return x;\n#endif /* !C2PULSE */\n}\n"
+        self.assertEqual(self.run_on(source, {("native/a.h", "k")}), {})
+
+    def test_c2pulse_unregistered_function_is_ignored(self):
+        source = "int helper(int x) {\n#ifndef C2PULSE\n  x++;\n#endif\n  return x;\n}\n"
+        self.assertEqual(self.run_on(source, {("native/a.h", "other")}), {})
+
+
+class RegistryGate(unittest.TestCase):
+    """verify-pal.sh registrations must be unconditional and header resolution must follow include paths."""
+
+    def test_verify_kernel_inside_if_false_fails(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "scripts").mkdir()
+            (lint.ROOT / lint.REGISTRY).write_text(
+                "# femu-registry-begin\nif false; then\nverify_kernel \"k\" \"native/a.h\" f\nfi\n# femu-registry-end\n")
+            with self.assertRaises(SystemExit) as failure:
+                lint.registry_entries()
+            self.assertIn("conditional or loop", str(failure.exception))
+
+    def test_verify_kernel_inside_case_or_loop_fails(self):
+        import tempfile
+        for body in (
+            "for x in a; do\nverify_kernel \"k\" \"native/a.h\" f\ndone\n",
+            "case \"$x\" in\n  a) verify_kernel \"k\" \"native/a.h\" f ;;\nesac\n",
+        ):
+            with self.subTest(body=body):
+                with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+                    (lint.ROOT / "scripts").mkdir()
+                    (lint.ROOT / lint.REGISTRY).write_text(f"# femu-registry-begin\n{body}# femu-registry-end\n")
+                    with self.assertRaises(SystemExit):
+                        lint.registry_entries()
+
+    def test_verify_kernel_guarded_same_line_fails(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "scripts").mkdir()
+            (lint.ROOT / lint.REGISTRY).write_text(
+                "# femu-registry-begin\nfalse && verify_kernel \"k\" \"native/a.h\" f\n# femu-registry-end\n")
+            with self.assertRaises(SystemExit):
+                lint.registry_entries()
+
+    def test_verify_kernel_outside_registry_markers_fails(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "scripts").mkdir()
+            (lint.ROOT / lint.REGISTRY).write_text(
+                "# femu-registry-begin\n# femu-registry-end\nverify_kernel \"k\" \"native/a.h\" f\n")
+            with self.assertRaises(SystemExit) as failure:
+                lint.registry_entries()
+            self.assertIn("outside femu-registry-begin/end", str(failure.exception))
+
+    def test_kernels_tsv_mismatch_fails_and_match_passes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "scripts").mkdir()
+            (lint.ROOT / lint.REGISTRY).write_text(
+                "# femu-registry-begin\nverify_kernel \"lbl\" \"native/a.h\" f g\n# femu-registry-end\n")
+            tsv = lint.ROOT / "kernels.tsv"
+            tsv.write_text("lbl\tnative/a.h\tf g\n")
+            self.assertEqual(lint.registry_entries(kernels_tsv=tsv), [("lbl", "native/a.h", ["f", "g"])])
+            tsv.write_text("lbl\tnative/a.h\tf\n")
+            with self.assertRaises(SystemExit) as failure:
+                lint.registry_entries(kernels_tsv=tsv)
+            self.assertIn("does not match", str(failure.exception))
+
+    def test_included_resolves_include_path_and_rejects_ambiguity(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            for d in ("native/a", "native/b", "native/c", "scripts"):
+                (lint.ROOT / d).mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], cwd=lint.ROOT, check=True)
+            (lint.ROOT / "native/a/common.h").write_text("int from_a(void);\n")
+            (lint.ROOT / "native/b/common.h").write_text("int from_b(void);\n")
+            (lint.ROOT / "native/a/use.c").write_text('#include "common.h"\n')
+            # Same-directory relative include resolves uniquely to native/a/common.h.
+            self.assertEqual(lint.included("native/a/use.c", include_dirs=["native/b"]), {"native/a/common.h"})
+            # Two -I directories containing the same header name is ambiguous and fails.
+            (lint.ROOT / "native/c/use.c").write_text('#include "common.h"\n')
+            with self.assertRaises(SystemExit) as failure:
+                lint.included("native/c/use.c", include_dirs=["native/a", "native/b"])
+            self.assertIn("ambiguous header include", str(failure.exception))
+            # Unqualified include not found in -I dirs with duplicate repo basenames fails.
+            with self.assertRaises(SystemExit) as failure:
+                lint.included("native/c/use.c", include_dirs=[])
+            self.assertIn("ambiguous header include", str(failure.exception))
+
+
+class MacroAndPreprocessed(unittest.TestCase):
+    """Macro overrides of pal.h names and macro-defined functions must not hide C definitions."""
+
+    def _setup_repo(self, directory):
+        root = Path(directory)
+        (root / "native/runtime").mkdir(parents=True)
+        (root / "native/runtime/pal.h").write_text("#define _let(sig, body)\n#define _requires(p)\n")
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        return root
+
+    def test_pal_macro_undef_and_redefine_fail(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", self._setup_repo(directory)):
+            (lint.ROOT / "native/a.c").write_text(
+                "/* #undef _let */\n#undef _let\n#define _let(name, val) int name(void) { return val; }\n")
+            hits = list(lint.pal_macro_overrides())
+            self.assertEqual([(h[1], h[2], h[3]) for h in hits], [(2, "undef", "_let"), (3, "define", "_let")])
+            (lint.ROOT / "native/a.c").write_text("/* #define _let(a, b) */ int ok(void) { return 0; }\n")
+            self.assertEqual(list(lint.pal_macro_overrides()), [])
+
+    def test_macro_defined_function_detected_and_compound_literal_passes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", self._setup_repo(directory)):
+            (lint.ROOT / "native/a.c").write_text(
+                "#define DEF(n) int n(void) { return 0; }\n"
+                "# define SPACED(n) int n(void) { return 0; }\n"
+                "#define PASTE(n) static inline int fn_##n(int x) { return x; }\n"
+                "#define LIT(x) ((struct s){(x)})\n"
+                "#define BRANCH(x) if (x) { return 1; }\n"
+            )
+            hits = list(lint.macro_defined_functions())
+            self.assertEqual([(h[2], h[3]) for h in hits], [("DEF", "n"), ("SPACED", "n"), ("PASTE", "fn_##n")])
+            (lint.ROOT / "native/a.c").write_text("# define ONLY_SPACED(n) int n(void) { return 0; }\n")
+            hits_spaced = list(lint.macro_defined_functions())
+            self.assertEqual([(h[2], h[3]) for h in hits_spaced], [("ONLY_SPACED", "n")])
+
+    def test_c2pulse_multiline_directive_detected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", self._setup_repo(directory)):
+            (lint.ROOT / "native/m.c").write_text(
+                "int helper(int c) { return c == '{'; }\n"
+                "int f(int x) {\n"
+                "#if 1 \\\n"
+                "    && !defined(C2PULSE)\n"
+                "  return x + 1;\n"
+                "#else\n"
+                "  return x;\n"
+                "#endif\n"
+                "}\n"
+            )
+            hits = lint.c2pulse_in_kernel_bodies({("native/m.c", "f")})
+            self.assertEqual(hits, {("native/m.c", "f"): [3]})
+
+    def test_verify_pal_quoted_braces_do_not_corrupt_depth(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", self._setup_repo(directory)):
+            (lint.ROOT / "scripts").mkdir(parents=True)
+            (lint.ROOT / "scripts/verify-pal.sh").write_text(
+                "verify_kernel() {\n"
+                "  printf '{not a block'\n"
+                "}\n"
+                "# femu-registry-begin\n"
+                'verify_kernel "ok_label" "native/a.c" f\n'
+                "# femu-registry-end\n"
+            )
+            entries = lint.registry_entries()
+            self.assertEqual(entries, [("ok_label", "native/a.c", ["f"])])
+
+    def test_check_preprocessed_catches_macro_generated_function(self):
+        import shutil
+        import tempfile
+        if shutil.which("clang") is None:
+            self.skipTest("clang not available")
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", self._setup_repo(directory)):
+            (lint.ROOT / "native/bad.c").write_text(
+                "#define DEF(n) int n(void) { return 1; }\n"
+                "DEF(hidden)\n"
+                "int visible(void) { return 0; }\n"
+            )
+            only_pp, _ = lint.check_preprocessed("native/bad.c", ["visible"], include_dirs=[])
+            self.assertEqual(only_pp, ["hidden"])
+            (lint.ROOT / "native/good.c").write_text("int visible(void) { return 0; }\n")
+            self.assertEqual(lint.check_preprocessed("native/good.c", ["visible"], include_dirs=[]), ([], []))
+            (lint.ROOT / "native/helper.h").write_text("static inline int from_header(void) { return 42; }\n")
+            (lint.ROOT / "native/with_hdr.c").write_text(
+                '#include "helper.h"\n'
+                '#pragma pack(push, 1)\n'
+                'struct s { int x; };\n'
+                "int own_fn(int c) { return c == '{' ? from_header() : 0; }\n"
+            )
+            self.assertEqual(lint.check_preprocessed("native/with_hdr.c", ["own_fn"], include_dirs=["native"]), ([], []))
+
 
 if __name__ == "__main__":
     unittest.main()

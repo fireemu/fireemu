@@ -3,6 +3,7 @@
 
 #include "femu_auth_internal.h"
 #include "femu_auth_tenant_scan.h"
+#include "femu_auth_extra_scan.h"
 
 _Static_assert(FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE == FEMU_AUTH_VIEW_UNREADABLE && FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN == FEMU_AUTH_VIEW_UNKNOWN &&
                    FEMU_AUTH_VIEW_ACCOUNT_DISABLED == FEMU_AUTH_VIEW_DISABLED && FEMU_AUTH_VIEW_ACCOUNT_ACTIVE == FEMU_AUTH_VIEW_ACTIVE,
@@ -19,16 +20,13 @@ static const char kViewDataPrefix[] = "tn/";
 /* `<prefix><id>` and, with `rest`, `/<rest>`; `{NULL, 0}` when the arena is exhausted. */
 static femu_slice_t view_key(femu_arena_t *arena, const char *prefix, femu_slice_t id, const femu_slice_t *rest) {
   size_t p = strlen(prefix);
-  size_t extra = rest != NULL ? 1U + rest->len : 0U;
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, p + id.len + extra + 1U);
+  size_t space = femu_auth_scope_space(p, id.len, rest != NULL, rest != NULL ? rest->len : 0U, SIZE_MAX);
+  if (space == 0U) return femu_slice_from_bytes(NULL, 0U);
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, space);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
-  memcpy(buf, prefix, p);
-  memcpy(buf + p, id.ptr, id.len);
-  if (rest != NULL) {
-    buf[p + id.len] = (uint8_t)'/';
-    memcpy(buf + p + id.len + 1U, rest->ptr, rest->len); /* `rest` is a non-empty account key */
-  }
-  return femu_slice_from_bytes(buf, p + id.len + extra);
+  femu_auth_key_text((const uint8_t *)prefix, p, id.ptr, id.len, buf, space);
+  if (rest != NULL) femu_auth_scope_tail(buf + p + id.len, rest->ptr, rest->len);
+  return femu_slice_from_bytes(buf, space - 1U);
 }
 
 static bool view_has(const femu_services_t *svc, const char *prefix, femu_slice_t id, femu_arena_t *arena) {
@@ -76,7 +74,7 @@ femu_auth_view_account_t femu_auth_view_account(const femu_services_t *svc,
   } else {
     /* Only a tenant that exists has accounts; a deleted one's keys are gone with it. */
     live = femu_auth_view_tenant(svc, tenant, arena) == FEMU_AUTH_VIEW_TENANT_LIVE;
-    readable = live && uid.len > 0U && view_tenant_account(svc, tenant, uid, arena, &found, &account);
+    readable = femu_auth_scope_read(live, uid.len) && view_tenant_account(svc, tenant, uid, arena, &found, &account);
   }
   return (femu_auth_view_account_t)femu_auth_view_account_verdict(given, live, uid.len == 0U, readable, found,
                                                                   account.disabled);
@@ -87,8 +85,9 @@ bool femu_auth_view_tenant_claim_admitted(const femu_services_t *svc, const femu
    * `validate_token_claims`): the token is the project's. */
   const femu_json_val_t *fb = femu_json_object_get(claims, femu_slice_from_cstr("firebase"));
   const femu_json_val_t *tenant = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? femu_json_object_get(fb, femu_slice_from_cstr("tenant")) : NULL;
-  if (tenant != NULL && tenant->kind != FEMU_JSON_STRING) return true;
-  return femu_auth_token_tenant_admitted(svc, claims, arena);
+  bool text = tenant != NULL && tenant->kind == FEMU_JSON_STRING;
+  uint32_t mode = femu_auth_scope_claim(tenant == NULL || tenant->kind == FEMU_JSON_NULL, text, text ? tenant->u.str_val.len : 0U, true);
+  return mode == FEMU_AUTH_CLAIM_PROJECT || femu_auth_token_tenant_admitted(svc, claims, arena);
 }
 
 bool femu_auth_view_session_key_ensure(femu_services_t *svc) {

@@ -23,13 +23,14 @@ static inline uint32_t femu_auth_query_mode(size_t clauses, bool count_only, boo
 
 #ifndef C2PULSE
 #include "femu_json.h"
+#include "femu_auth_extra_scan.h"
 
 static inline uint32_t femu_auth_query_fields(const femu_json_val_t *expression,
                                               const femu_json_val_t *info,
                                               const femu_json_val_t *order) {
   size_t clauses = expression != NULL && expression->kind == FEMU_JSON_ARRAY ? expression->u.array_val.count : 0U;
   bool count_only = info != NULL && info->kind == FEMU_JSON_BOOL && !info->u.bool_val;
-  bool desc = order != NULL && order->kind == FEMU_JSON_STRING && femu_slice_eq(order->u.str_val, femu_slice_from_cstr("DESC"));
+  bool desc = order != NULL && order->kind == FEMU_JSON_STRING && femu_auth_query_desc(order->u.str_val.ptr, order->u.str_val.len);
   return femu_auth_query_mode(clauses, count_only, desc);
 }
 #endif

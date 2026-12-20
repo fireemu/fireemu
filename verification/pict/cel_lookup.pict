@@ -1,0 +1,7 @@
+Database: equal, other, shorter, empty, noreq, shortreq
+Segments: five, zero, four, six, seven
+Markers: valid, prefix, suffix, shorter, longer
+Key: both, left, right, neither, duplicate
+Values: same, different
+Index: present, fallback
+Scope: child, parent, missing, shadow, outside

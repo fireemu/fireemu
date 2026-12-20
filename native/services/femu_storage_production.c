@@ -4,11 +4,16 @@
 
 #include "femu_svc_decimal.h"
 #include "femu_storage_production.h"
+#include "femu_storage_production_rules.h"
+#include "femu_svc_same.h"
 #include "femu_text_slice.h"
 #include "femu_storage_base64.h"
 #include "femu_storage_varint.h"
 
 #include "femu_services_internal.h"
+
+_Static_assert(FEMU_ST_WIRE_GCS == 1 && FEMU_ST_WIRE_FIREBASE == 2 && FEMU_ST_WIRE_XML == 3, "Storage wire codes");
+_Static_assert(FEMU_JSON_ARRAY == 5 && FEMU_JSON_OBJECT == 6, "JSON container codes");
 
 /* --- Etags and Dates --- */
 
@@ -28,24 +33,14 @@ void femu_storage_http_date(int64_t unix_seconds, char out[32]) {
   static const char *const k_days[7] = {"Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"};
   static const char *const k_months[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  int64_t days = unix_seconds / 86400;
-  int64_t secs = unix_seconds % 86400;
-  if (secs < 0) {
-    secs += 86400;
-    days -= 1;
-  }
+  uint32_t secs, within, ordinal, day;
+  int64_t days = st_split_day(unix_seconds, &secs);
   /* Civil date from a day count (Howard Hinnant's algorithm), as the reference computes it. */
-  int64_t z = days + 719468;
-  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-  int64_t doe = z - era * 146097;
-  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  int64_t mp = (5 * doy + 2) / 153;
-  int64_t day = doy - (153 * mp + 2) / 5 + 1;
-  int64_t month = mp < 10 ? mp + 3 : mp - 9;
-  int64_t year = yoe + era * 400 + (month <= 2 ? 1 : 0);
-  int64_t wd = days % 7;
-  if (wd < 0) wd += 7;
+  int64_t era = st_calendar_era(days, &within);
+  uint32_t yoe = st_era_year(within, &ordinal);
+  uint32_t month = st_calendar_month(ordinal, &day);
+  int64_t year = yoe + era * 400LL + (month <= 2U ? 1 : 0);
+  uint32_t wd = st_weekday(days);
   (void)snprintf(out, 32U, "%s, %02d %s %04d %02d:%02d:%02d GMT", k_days[wd], (int)day, k_months[month - 1],
                  (int)year, (int)(secs / 3600), (int)(secs % 3600 / 60), (int)(secs % 60));
 }
@@ -86,7 +81,8 @@ typedef struct {
 
 static size_t st_rank(const st_order_t *order, femu_slice_t key) {
   for (size_t i = 0U; i < order->count; i++) {
-    if (femu_slice_eq(key, femu_slice_from_cstr(order->names[i]))) return i;
+    const char *name = order->names[i];
+    if (femu_svc_same(key.ptr, key.len, (const uint8_t *)name, strlen(name))) return i;
   }
   return order->count;
 }
@@ -132,6 +128,10 @@ static void st_write_object(femu_sbuf_t *b, const femu_json_val_t *v, size_t ind
   bool rewrite_etag = ranked && st_object_etag(v, etag);
   /* Members are kept sorted by key; a stable selection by rank keeps that order among equal ranks, as the
    * reference's stable sort over a sorted map does. */
+  if (n > SIZE_MAX / sizeof(size_t)) {
+    b->oom = true;
+    return;
+  }
   size_t *idx = (size_t *)malloc(n * sizeof(size_t));
   if (idx == NULL) {
     b->oom = true;
@@ -156,12 +156,13 @@ static void st_write_object(femu_sbuf_t *b, const femu_json_val_t *v, size_t ind
     st_indent(b, indent + 1U);
     (void)femu_sbuf_put_json_str(b, m->key);
     (void)femu_sbuf_put(b, ": ", 2U);
-    if (rewrite_etag && femu_slice_eq(m->key, femu_slice_from_cstr("etag"))) {
+    int rule = st_member_rule(ranked, rewrite_etag, rewrite_etag && femu_slice_eq(m->key, femu_slice_from_cstr("etag")),
+                              ranked && femu_slice_eq(m->key, femu_slice_from_cstr("metadata")),
+                              ranked && femu_slice_eq(m->key, femu_slice_from_cstr("owner")));
+    if (rule == ST_REWRITE_ETAG) {
       (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(etag));
     } else {
-      bool member_ranked = ranked && !femu_slice_eq(m->key, femu_slice_from_cstr("metadata")) &&
-                           !femu_slice_eq(m->key, femu_slice_from_cstr("owner"));
-      st_write_value(b, m->value, indent + 1U, order, member_ranked);
+      st_write_value(b, m->value, indent + 1U, order, rule == ST_RANKED_MEMBER);
     }
     (void)femu_sbuf_puts(b, k + 1U == n ? "\n" : ",\n");
   }
@@ -172,16 +173,17 @@ static void st_write_object(femu_sbuf_t *b, const femu_json_val_t *v, size_t ind
 
 static void st_write_value(femu_sbuf_t *b, const femu_json_val_t *v, size_t indent, const st_order_t *order,
                            bool ranked) {
-  if (v->kind == FEMU_JSON_OBJECT) {
+  size_t n = v->kind == FEMU_JSON_ARRAY ? v->u.array_val.count : 0U;
+  int kind = st_value_kind(v->kind, n);
+  if (kind == ST_OBJECT) {
     st_write_object(b, v, indent, order, ranked);
     return;
   }
-  if (v->kind == FEMU_JSON_ARRAY) {
-    size_t n = v->u.array_val.count;
-    if (n == 0U) {
-      (void)femu_sbuf_put(b, "[]", 2U);
-      return;
-    }
+  if (kind == ST_EMPTY_ARRAY) {
+    (void)femu_sbuf_put(b, "[]", 2U);
+    return;
+  }
+  if (kind == ST_ARRAY) {
     (void)femu_sbuf_put(b, "[\n", 2U);
     for (size_t i = 0U; i < n; i++) {
       st_indent(b, indent + 1U);
@@ -202,18 +204,17 @@ static void st_write_value(femu_sbuf_t *b, const femu_json_val_t *v, size_t inde
 
 static bool st_layout_value(femu_st_wire_t wire, femu_slice_t body, const femu_json_val_t *root, femu_arena_t *arena,
                             femu_slice_t *out) {
-  if (body.len >= 2U && (body.ptr[0] == '{' || body.ptr[0] == '[') && body.ptr[1] == '\n') return false;
-  if (root->kind != FEMU_JSON_OBJECT && root->kind != FEMU_JSON_ARRAY) return false;
+  int mode = st_layout_mode(wire, root->kind, st_formatted(body.ptr, body.len, true));
+  if (mode == 0) return false;
   static const st_order_t k_gcs = {k_gcs_order, sizeof(k_gcs_order) / sizeof(k_gcs_order[0])};
   static const st_order_t k_firebase = {k_firebase_order, sizeof(k_firebase_order) / sizeof(k_firebase_order[0])};
-  const st_order_t *order = NULL;
-  if (wire == FEMU_ST_WIRE_GCS) order = &k_gcs;
-  if (wire == FEMU_ST_WIRE_FIREBASE) order = &k_firebase;
-  if (order == NULL) return false;
+  const st_order_t *order = mode == FEMU_ST_WIRE_GCS ? &k_gcs : &k_firebase;
+  size_t capacity = st_body_capacity(body.len, 16U, SIZE_MAX);
+  if (!capacity) return false;
   femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, body.len * 2U + 16U);
+  femu_sbuf_init(&b, arena, capacity);
   st_write_value(&b, root, 0U, order, true);
-  if (wire == FEMU_ST_WIRE_GCS) (void)femu_sbuf_put_byte(&b, '\n');
+  if (mode == FEMU_ST_WIRE_GCS) (void)femu_sbuf_put_byte(&b, '\n');
   return femu_sbuf_finish_arena(&b, out);
 }
 
@@ -230,13 +231,6 @@ bool femu_storage_layout_json(femu_st_wire_t wire, femu_slice_t body, femu_arena
 }
 
 /* --- `production_framing` --- */
-
-static bool st_istarts(const char *s, const char *prefix) {
-  if (s == NULL) return false;
-  size_t n = strlen(prefix);
-  if (strlen(s) < n) return false;
-  return ascii_ieq_cstr(femu_slice_from_bytes((const uint8_t *)s, n), prefix);
-}
 
 /* `google_error_layout`: `{"error":{"code","message","errors":[{"message","domain","reason"}]}}` in the Google-fronted
  * layout, or `false` for a body of another shape. */
@@ -256,11 +250,17 @@ static bool st_google_error_layout(femu_slice_t body, femu_arena_t *arena, femu_
   }
   const femu_json_val_t *code = femu_json_object_get(error, femu_slice_from_cstr("code"));
   if (code == NULL || code->kind != FEMU_JSON_INT64 || code->u.int64_val < 0) return false;
+  size_t capacity = st_body_capacity(body.len, 64U, SIZE_MAX);
+  if (!capacity) return false;
   femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, body.len * 2U + 64U);
+  femu_sbuf_init(&b, arena, capacity);
   char head[64];
   int hn = snprintf(head, sizeof(head), "{\n  \"error\": {\n    \"code\": %lld,\n    \"message\": ",
                     (long long)code->u.int64_val);
+  if (hn < 0 || (size_t)hn >= sizeof(head)) {
+    femu_sbuf_free(&b);
+    return false;
+  }
   (void)femu_sbuf_put(&b, head, (size_t)hn);
   (void)femu_sbuf_put_json_str(&b, message);
   (void)femu_sbuf_puts(&b, ",\n    \"errors\": [\n      {\n        \"message\": ");
@@ -275,12 +275,14 @@ static bool st_google_error_layout(femu_slice_t body, femu_arena_t *arena, femu_
 
 void femu_storage_production_charset(bool gcs, femu_st_answer_t *a, femu_arena_t *arena) {
   bool has_ct = *a->ct != NULL;
-  if (has_ct && strcmp(*a->ct, "application/json; charset=utf-8") == 0) *a->ct = "application/json; charset=UTF-8";
-  if (has_ct && strcmp(*a->ct, "text/html; charset=utf-8") == 0) *a->ct = "text/html; charset=UTF-8";
+  int mode = st_charset(gcs, gcs ? *a->status : 0U, has_ct, has_ct && strcmp(*a->ct, "application/json; charset=utf-8") == 0,
+                        has_ct && strcmp(*a->ct, "text/html; charset=utf-8") == 0);
+  if (mode == ST_JSON_UTF8) *a->ct = "application/json; charset=UTF-8";
+  if (mode == ST_HTML_UTF8) *a->ct = "text/html; charset=UTF-8";
+  if (mode == ST_DEFAULT_JSON) *a->ct = "application/json";
   if (!gcs) return;
-  if (*a->status == 204U && !has_ct) *a->ct = "application/json";
   femu_slice_t body = *a->body;
-  if (body.len >= 2U && body.ptr[0] == '{' && body.ptr[1] == '\n') return;
+  if (st_formatted(body.ptr, body.len, false)) return;
   femu_slice_t laid;
   if (st_google_error_layout(body, arena, &laid)) *a->body = laid;
 }
@@ -293,83 +295,28 @@ void femu_storage_production_charset(bool gcs, femu_st_answer_t *a, femu_arena_t
 #define ST_EPOCH_EXPIRES "Mon, 01 Jan 1990 00:00:00 GMT"
 #define ST_FIREBASE_EXPOSED "Content-Range, X-Firebase-Storage-XSRF"
 
-typedef enum { ST_CACHE_NONE, ST_CACHE_NO_CACHE, ST_CACHE_READ, ST_CACHE_PRIVATE } st_cache_t;
-
-typedef struct {
-  st_cache_t cache;
-  bool vary;        /* `Vary: Origin` and `Vary: X-Origin` (JSON API) */
-  bool vary_origin; /* `Vary: Origin` alone (XML API) */
-  bool firebase_cors;
-  bool nosniff;
-} st_plan_t;
-
-static st_plan_t st_plan(const femu_st_shape_t *shape, uint16_t status, bool is_json, bool is_text) {
-  st_plan_t p = {ST_CACHE_NONE, false, false, false, false};
-  bool get = ascii_ieq_cstr(shape->method, "GET");
-  switch (shape->wire) {
-    case FEMU_ST_WIRE_XML:
-      p.cache = ST_CACHE_PRIVATE;
-      p.vary_origin = true;
-      return p;
-    case FEMU_ST_WIRE_GCS:
-      if (status == 308U) return p;
-      if (shape->media) {
-        p.cache = (status == 200U || status == 206U) ? ST_CACHE_NO_CACHE : ST_CACHE_PRIVATE;
-      } else if ((shape->list || shape->object_read) && (status == 200U || status == 304U)) {
-        p.cache = ST_CACHE_READ;
-      } else {
-        p.cache = ST_CACHE_NO_CACHE;
-      }
-      p.vary = true;
-      return p;
-    case FEMU_ST_WIRE_FIREBASE:
-      if (shape->media && (status == 200U || status == 206U)) {
-        p.cache = shape->end_user_read ? ST_CACHE_PRIVATE : ST_CACHE_NO_CACHE;
-        return p;
-      }
-      if (shape->media && status == 416U) {
-        p.cache = ST_CACHE_PRIVATE;
-        return p;
-      }
-      if (is_text || !(is_json || status == 204U)) return p;
-      p.cache = (get || ascii_ieq_cstr(shape->method, "DELETE")) ? ST_CACHE_PRIVATE : ST_CACHE_NONE;
-      p.firebase_cors = true;
-      p.nosniff = status != 204U;
-      return p;
-    case FEMU_ST_WIRE_NONE:
-    default:
-      return p;
-  }
-}
-
-static bool st_is_replaced(femu_slice_t name, bool is_media) {
-  static const char *const k_always[] = {"cache-control", "expires", "pragma", "vary", "x-content-type-options",
-                                         "x-gupload-uploadid"};
-  for (size_t i = 0U; i < sizeof(k_always) / sizeof(k_always[0]); i++) {
-    if (ascii_ieq_cstr(name, k_always[i])) return true;
-  }
-  if (name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-")) return true;
-  if (!is_media && (ascii_ieq_cstr(name, "content-disposition") || ascii_ieq_cstr(name, "content-encoding") ||
-                    ascii_ieq_cstr(name, "content-language"))) {
-    return true;
-  }
-  return false;
-}
-
 static void st_add(femu_st_answer_t *a, const char *name, femu_slice_t value) {
-  if (*a->hdr_cnt >= a->hdr_cap) return;
-  a->hdrs[*a->hdr_cnt].name = femu_slice_from_cstr(name);
-  a->hdrs[*a->hdr_cnt].value = value;
-  (*a->hdr_cnt)++;
+  size_t count = *a->hdr_cnt;
+  size_t next = st_header_count(count, a->hdr_cap);
+  if (next == count) return;
+  a->hdrs[count].name = femu_slice_from_cstr(name);
+  a->hdrs[count].value = value;
+  *a->hdr_cnt = next;
 }
 
 static void st_remove_where(femu_st_answer_t *a, bool is_media, bool access_control_only) {
   size_t kept = 0U;
   for (size_t i = 0U; i < *a->hdr_cnt; i++) {
     femu_slice_t name = a->hdrs[i].name;
-    bool drop = access_control_only ? (name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-"))
-                                    : st_is_replaced(name, is_media);
-    if (!drop) a->hdrs[kept++] = a->hdrs[i];
+    bool access = st_istarts(name.ptr, name.len, (const uint8_t *)"access-control-", 15U);
+    bool framing = !access_control_only &&
+                   (ascii_ieq_cstr(name, "cache-control") || ascii_ieq_cstr(name, "expires") || ascii_ieq_cstr(name, "pragma") ||
+                    ascii_ieq_cstr(name, "vary") || ascii_ieq_cstr(name, "x-content-type-options") ||
+                    ascii_ieq_cstr(name, "x-gupload-uploadid"));
+    bool representation = !access_control_only && !is_media &&
+                          (ascii_ieq_cstr(name, "content-disposition") || ascii_ieq_cstr(name, "content-encoding") ||
+                           ascii_ieq_cstr(name, "content-language"));
+    if (!st_is_replaced(access_control_only, is_media, access, framing, representation)) a->hdrs[kept++] = a->hdrs[i];
   }
   *a->hdr_cnt = kept;
 }
@@ -389,8 +336,10 @@ static void st_reflect_origin(const femu_st_shape_t *shape, femu_st_answer_t *a)
 bool femu_storage_production_frame(const femu_st_shape_t *shape, femu_st_answer_t *a, femu_arena_t *arena) {
   if (shape->wire == FEMU_ST_WIRE_NONE) return false;
   if (shape->wire == FEMU_ST_WIRE_XML && *a->status == 204U) *a->ct = NULL;
-  bool is_json = st_istarts(*a->ct, "application/json");
-  bool is_text = st_istarts(*a->ct, "text/plain");
+  const char *type = *a->ct == NULL ? "" : *a->ct;
+  size_t type_len = strlen(type);
+  bool is_json = st_istarts((const uint8_t *)type, type_len, (const uint8_t *)"application/json", 16U);
+  bool is_text = st_istarts((const uint8_t *)type, type_len, (const uint8_t *)"text/plain", 10U);
   femu_slice_t object_etag = femu_slice_from_bytes(NULL, 0U);
   femu_json_val_t root;
   if (is_json && st_parse(*a->body, arena, &root)) {
@@ -410,12 +359,14 @@ bool femu_storage_production_frame(const femu_st_shape_t *shape, femu_st_answer_
     femu_slice_t laid;
     if (st_layout_value(shape->wire, *a->body, &root, arena, &laid)) *a->body = laid;
   }
-  st_plan_t plan = st_plan(shape, *a->status, is_json, is_text);
+  int media = st_media_mode(shape->media, shape->end_user_read, *a->status);
+  bool private_method = ascii_ieq_cstr(shape->method, "GET") || ascii_ieq_cstr(shape->method, "DELETE");
+  st_plan_t plan = st_plan(shape->wire, media, *a->status, shape->list || shape->object_read, private_method, is_json, is_text);
   if (plan.cache == ST_CACHE_NONE && !plan.firebase_cors && !plan.vary && !plan.vary_origin) {
     st_reflect_origin(shape, a);
     return true;
   }
-  bool media_answer = shape->media && (*a->status == 200U || *a->status == 206U);
+  bool media_answer = media == ST_OPEN_MEDIA || media == ST_PRIVATE_MEDIA;
   st_remove_where(a, media_answer, false);
   if (plan.cache != ST_CACHE_NONE) {
     if (plan.cache == ST_CACHE_NO_CACHE) {

@@ -1,27 +1,70 @@
+#include "femu_cow_btree.h"
+#ifndef C2PULSE
 #include "femu_session_pubsub.h"
 #include "femu_snapshot_bytes.h"
+#include "femu_scope_epoch.h"
+#include "femu_scope_keys.h"
+#include "femu_scope_stage.h"
+#include "femu_scope_snapshots.h"
+#include "femu_storage_bytes_order.h"
+#include "femu_svc_same.h"
+#include "femu_svc_text_out.h"
+#include "femu_tx_pal.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "femu_appcheck.h"
 #include "femu_auth_internal.h"
+#include "femu_auth_text_scan.h"
 #include "femu_crypto.h"
 #include "femu_session_registry.h"
 #include "femu_fault_plan.h"
+#endif
 
-struct femu_session_snap {
-  char name[FEMU_SESSION_SNAPSHOT_NAME_MAX + 1U];
+typedef struct femu_session_snap {
+  char name[65U];
   size_t name_len;
   char clock[64];
   femu_cow_btree_t trees[3]; /* views of the session's Auth store and of the Cloud Storage and Firestore trees */
   uint64_t bytes;
-  femu_fs_timeline_t *fs_timelines;
-  femu_appcheck_project_snapshot_t *appcheck;
-  femu_fault_plan_t *faults;
-  femu_ps_scope_snapshot_t *pubsub;
-};
+  struct femu_fs_timeline *fs_timelines;
+  struct femu_appcheck_project_snapshot *appcheck;
+  struct femu_fault_plan *faults;
+  struct femu_ps_scope_snapshot *pubsub;
+} femu_session_snap_t;
+
+femu_slice_t femu_session_snap_name(const femu_session_snap_t *snap)
+  _ensures(return.len == snap->name_len && return.ptr == (const uint8_t *)_inline_pulse($(snap) +! struct_femu_session_snap_offsetof_name))
+{
+  return (femu_slice_t){(const uint8_t *)snap->name, snap->name_len};
+}
+
+const char *femu_session_snap_clock(const femu_session_snap_t *snap)
+  _ensures(return == (const char *)_inline_pulse($(snap) +! struct_femu_session_snap_offsetof_clock))
+{
+  return snap->clock;
+}
+
+uint64_t femu_session_snap_bytes(const femu_session_snap_t *snap)
+  _ensures(return == snap->bytes)
+{
+  return snap->bytes;
+}
+
+bool femu_session_snap_has_appcheck(const femu_session_snap_t *snap)
+  _ensures(return == (snap->appcheck != NULL))
+{
+  return snap->appcheck != NULL;
+}
+
+#ifndef C2PULSE
+_Static_assert(sizeof(((femu_session_snap_t *)0)->name) == FEMU_SESSION_SNAPSHOT_NAME_MAX + 1U, "Snapshot names include their terminator.");
+
+_Static_assert(FEMU_SESSION_SNAPSHOT_NAME_MAX == 64U && FEMU_SESSION_SNAPSHOTS_MAX == 16U, "Snapshot name and slot limits.");
+_Static_assert(FEMU_SESSION_SNAPSHOT_BYTES_MAX == 1073741824ULL, "Snapshot byte budget.");
+_Static_assert(FEMU_SESSION_TREE_AUTH == 0 && FEMU_SESSION_TREE_STORAGE == 1 && FEMU_SESSION_TREE_FIRESTORE == 2, "Tree numbers used by the staging policy.");
+_Static_assert(FEMU_JSON_STRING == 4 && FEMU_SESSION_EPOCH_HEX == 64U && FEMU_SHA256_DIGEST_BYTES == 32U, "Epoch claims use 64 hexadecimal digits.");
 
 static femu_session_registry_t *scope_registry(const femu_services_t *svc) {
   /* The profile borrows the server's registry; the service owns it for the request (single-threaded). */
@@ -43,22 +86,6 @@ void femu_session_snapshots_clear(femu_session_snapshots_t *snaps) {
   memset(snaps, 0, sizeof(*snaps));
 }
 
-femu_slice_t femu_session_snap_name(const femu_session_snap_t *snap) {
-  return femu_slice_from_bytes((const uint8_t *)snap->name, snap->name_len);
-}
-
-const char *femu_session_snap_clock(const femu_session_snap_t *snap) {
-  return snap->clock;
-}
-
-uint64_t femu_session_snap_bytes(const femu_session_snap_t *snap) {
-  return snap->bytes;
-}
-
-bool femu_session_snap_has_appcheck(const femu_session_snap_t *snap) {
-  return snap->appcheck != NULL;
-}
-
 /* --- The lifecycle epoch --- */
 
 bool femu_session_is_named(const femu_services_t *svc, femu_slice_t project) {
@@ -74,29 +101,20 @@ bool femu_session_epoch(const femu_services_t *svc, femu_slice_t project, femu_s
   out[0] = '\0';
   const femu_session_registry_t *reg = scope_registry(svc);
   uint64_t serial;
-  if (reg == NULL || project.len > FEMU_SESSION_ID_MAX || tenant.len > SCOPE_EPOCH_TENANT_MAX ||
-      !femu_sessions_named_serial(reg, project, &serial)) {
-    return false;
-  }
-  /* HMAC(secret, label NUL project NUL tenant NUL serial-big-endian): a project ID and a tenant ID hold no NUL. */
+  size_t tenant_at, serial_at;
+  size_t n = femu_scope_epoch_layout(project.len, tenant.len, &tenant_at, &serial_at);
+  if (!reg || !n || !femu_sessions_named_serial(reg, project, &serial)) return false;
+  /* HMAC(secret, label NUL project NUL tenant NUL serial-big-endian). */
   static const char kLabel[] = "femu-session-epoch";
-  uint8_t msg[sizeof(kLabel) + FEMU_SESSION_ID_MAX + 1U + SCOPE_EPOCH_TENANT_MAX + 1U + 8U];
-  size_t n = sizeof(kLabel); /* the label and its NUL */
-  memcpy(msg, kLabel, n);
-  if (project.len > 0U) memcpy(msg + n, project.ptr, project.len);
-  n += project.len;
-  msg[n++] = 0U;
-  if (tenant.len > 0U) memcpy(msg + n, tenant.ptr, tenant.len);
-  n += tenant.len;
-  msg[n++] = 0U;
-  for (unsigned shift = 64U; shift > 0U; shift -= 8U) msg[n++] = (uint8_t)(serial >> (shift - 8U));
+  uint8_t msg[sizeof(kLabel) + FEMU_SESSION_ID_MAX + 1U + SCOPE_EPOCH_TENANT_MAX + 1U + 8U] = {0};
+  _Static_assert(sizeof(kLabel) == 19U && FEMU_SESSION_ID_MAX == 63U && SCOPE_EPOCH_TENANT_MAX == 128U && sizeof(msg) == 220U, "Epoch input layout.");
+  memcpy(msg, kLabel, sizeof(kLabel));
+  if (project.len) memcpy(msg + sizeof(kLabel), project.ptr, project.len);
+  if (tenant.len) memcpy(msg + tenant_at, tenant.ptr, tenant.len);
+  femu_tx_pack_u64_be(msg + serial_at, serial);
   uint8_t mac[FEMU_SHA256_DIGEST_BYTES];
   if (!femu_hmac_sha256_ok(svc->jwt_secret, femu_slice_from_bytes(msg, n), mac)) return false;
-  static const char kHex[] = "0123456789abcdef";
-  for (size_t i = 0U; i < FEMU_SHA256_DIGEST_BYTES; i++) {
-    out[2U * i] = kHex[mac[i] >> 4];
-    out[2U * i + 1U] = kHex[mac[i] & 0x0FU];
-  }
+  femu_svc_hex(mac, sizeof(mac), (uint8_t *)out);
   out[FEMU_SESSION_EPOCH_HEX] = '\0';
   return true;
 }
@@ -106,21 +124,20 @@ bool femu_session_epoch_value_admits(const femu_services_t *svc, femu_slice_t pr
   /* No registry: no session was ever registered, and no token of this process names an epoch to judge. */
   if (reg == NULL || femu_slice_eq(project, femu_slice_from_cstr(femu_sessions_default_project(reg)))) return true;
   char expected[FEMU_SESSION_EPOCH_HEX + 1U];
-  if (!femu_session_epoch(svc, project, tenant, expected)) {
-    /* Not a named session's project: a token that names an epoch is of a session that is gone. (A named session's
-     * tenant ID too long to be one has no epoch either, and is refused.) */
-    return epoch == NULL && !femu_session_is_named(svc, project);
-  }
-  return epoch != NULL && epoch->kind == FEMU_JSON_STRING && epoch->u.str_val.len == FEMU_SESSION_EPOCH_HEX &&
-         memcmp(epoch->u.str_val.ptr, expected, FEMU_SESSION_EPOCH_HEX) == 0;
+  bool current = femu_session_epoch(svc, project, tenant, expected);
+  bool named = !current && !epoch && femu_session_is_named(svc, project);
+  uint32_t kind = current && epoch ? epoch->kind : FEMU_JSON_NULL;
+  size_t length = kind == FEMU_JSON_STRING ? epoch->u.str_val.len : 0U;
+  uint32_t action = femu_scope_epoch_claim(current, named, epoch != NULL, kind, length);
+  if (action != SCOPE_EPOCH_COMPARE) return action == SCOPE_EPOCH_ACCEPT;
+  return femu_svc_same(epoch->u.str_val.ptr, length, (const uint8_t *)expected, FEMU_SESSION_EPOCH_HEX);
 }
 
 bool femu_session_epoch_admits(const femu_services_t *svc, femu_slice_t project, const femu_json_val_t *claims) {
-  const femu_json_val_t *fb =
-      claims != NULL && claims->kind == FEMU_JSON_OBJECT ? femu_json_object_get(claims, femu_slice_from_cstr("firebase")) : NULL;
-  bool fb_object = fb != NULL && fb->kind == FEMU_JSON_OBJECT;
-  const femu_json_val_t *epoch = fb_object ? femu_json_object_get(fb, femu_slice_from_cstr("fireemu_session_epoch")) : NULL;
-  const femu_json_val_t *tenant = fb_object ? femu_json_object_get(fb, femu_slice_from_cstr("tenant")) : NULL;
+  /* Object lookup already treats a missing or non-object parent as absent. */
+  const femu_json_val_t *fb = femu_json_object_get(claims, femu_slice_from_cstr("firebase"));
+  const femu_json_val_t *epoch = femu_json_object_get(fb, femu_slice_from_cstr("fireemu_session_epoch"));
+  const femu_json_val_t *tenant = femu_json_object_get(fb, femu_slice_from_cstr("tenant"));
   femu_slice_t tenant_id = tenant != NULL && tenant->kind == FEMU_JSON_STRING ? tenant->u.str_val : femu_slice_from_bytes(NULL, 0U);
   return femu_session_epoch_value_admits(svc, project, tenant_id, epoch);
 }
@@ -128,14 +145,15 @@ bool femu_session_epoch_admits(const femu_services_t *svc, femu_slice_t project,
 /* --- `store_for` --- */
 
 bool femu_session_store_enter(femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_session_store_scope_t *scope) {
-  scope->active = false;
-  if (!femu_session_is_named(svc, project)) return true;
+  bool named = femu_session_is_named(svc, project);
   femu_cow_btree_t tree;
-  if (!auth_project_build_store(svc, project, arena, &tree)) return false;
-  scope->daemon_store = svc->auth_store;
-  svc->auth_store = tree;
-  scope->active = true;
-  return true;
+  bool opened = named && auth_project_build_store(svc, project, arena, &tree);
+  bool ok = femu_scope_store_switch(named, opened, &scope->active);
+  if (scope->active) {
+    scope->daemon_store = svc->auth_store;
+    svc->auth_store = tree;
+  }
+  return ok;
 }
 
 void femu_session_store_leave(femu_services_t *svc, femu_session_store_scope_t *scope) {
@@ -155,26 +173,17 @@ typedef struct {
   femu_slice_t project;
 } scope_sel_t;
 
-/* Whether `project` is the selection's (a named session's project, for the selection of every one). */
-static bool sel_project(const scope_sel_t *sel, femu_slice_t project) {
+static bool sel_match(const scope_sel_t *sel, femu_slice_t key) {
+  if (sel->tree == FEMU_SESSION_TREE_AUTH) return true;
+  /* Firestore names the project directly. Storage names a bucket whose owner the registry supplies. */
+  bool firestore = sel->tree == FEMU_SESSION_TREE_FIRESTORE;
+  size_t start, end;
+  if (!femu_scope_owner(key.ptr, key.len, firestore, &start, &end)) return false;
+  femu_slice_t segment = femu_slice_from_bytes(key.ptr + start, end - start);
+  femu_slice_t project = firestore ? segment : femu_slice_from_cstr(femu_sessions_project_of_bucket(sel->reg, segment));
   if (sel->project.len > 0U) return femu_slice_eq(project, sel->project);
   uint64_t serial;
   return femu_sessions_named_serial(sel->reg, project, &serial);
-}
-
-static bool sel_match(const scope_sel_t *sel, femu_slice_t key) {
-  if (sel->tree == FEMU_SESSION_TREE_AUTH) return true; /* the session's own store (`femu_sessions_auth_store`) */
-  if (sel->tree == FEMU_SESSION_TREE_FIRESTORE) { /* `projects/<project>/...` */
-    if (!femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"projects/", 9U)) return false;
-    size_t stop = femu_svc_find(key.ptr, 9U, key.len, (uint8_t)'/');
-    return stop < key.len && sel_project(sel, femu_slice_from_bytes(key.ptr + 9U, stop - 9U));
-  }
-  /* Cloud Storage: `<family>/<bucket>[/...]`, the bucket's project (`project_of_bucket`). */
-  size_t slash = femu_svc_find(key.ptr, 0U, key.len, (uint8_t)'/');
-  if (slash + 1U >= key.len) return false;
-  size_t end = femu_svc_find(key.ptr, slash + 1U, key.len, (uint8_t)'/');
-  femu_slice_t bucket = femu_slice_from_bytes(key.ptr + slash + 1U, end - slash - 1U);
-  return bucket.len > 0U && sel_project(sel, femu_slice_from_cstr(femu_sessions_project_of_bucket(sel->reg, bucket)));
 }
 
 typedef struct {
@@ -190,8 +199,12 @@ typedef struct {
 static bool scope_keys_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   scope_keys_t *k = (scope_keys_t *)ctx;
   if (!sel_match(k->sel, key)) return true;
-  if (k->count == k->cap) {
-    size_t cap = k->cap == 0U ? 64U : 2U * k->cap;
+  size_t cap;
+  if (key.len == SIZE_MAX || !femu_scope_reserve(k->count, k->cap, SIZE_MAX / sizeof(*k->keys), &cap)) {
+    k->failed = true;
+    return false;
+  }
+  if (cap != k->cap) {
     femu_slice_t *keys = (femu_slice_t *)femu_arena_alloc(k->arena, cap * sizeof(*keys));
     if (keys == NULL) {
       k->failed = true;
@@ -208,13 +221,13 @@ static bool scope_keys_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   }
   if (key.len > 0U) memcpy(copy, key.ptr, key.len);
   k->keys[k->count++] = femu_slice_from_bytes(copy, key.len);
-  uint64_t charge = (uint64_t)key.len + (uint64_t)val.len;
+  uint64_t charge = scope_bytes_add(key.len, val.len);
   femu_btree_attachment_t *attachment;
   if (k->attachment_source != NULL &&
       femu_btree_get_attached(k->attachment_source, key, NULL, &attachment) && attachment != NULL) {
-    charge += attachment->retained_bytes;
+    charge = scope_bytes_add(charge, attachment->retained_bytes);
   }
-  k->bytes = charge > UINT64_MAX - k->bytes ? UINT64_MAX : k->bytes + charge;
+  k->bytes = scope_bytes_add(k->bytes, charge);
   return true;
 }
 
@@ -228,19 +241,21 @@ static bool scope_collect(const femu_cow_btree_t *tree, const scope_sel_t *sel, 
   if (tree == NULL) return true;
   femu_range_bound_t from = {FEMU_BOUND_UNBOUNDED, femu_slice_from_bytes(NULL, 0U)};
   femu_range_bound_t to = from;
-  const char *family = sel->tree == FEMU_SESSION_TREE_FIRESTORE ? "projects/" : NULL;
   uint8_t lo[16U + FEMU_SESSION_ID_MAX], hi[16U + FEMU_SESSION_ID_MAX];
-  if (family != NULL && sel->project.len > 0U && sel->project.len <= FEMU_SESSION_ID_MAX) {
-    size_t f = strlen(family);
-    memcpy(lo, family, f);
-    memcpy(lo + f, sel->project.ptr, sel->project.len);
-    memcpy(hi, lo, f + sel->project.len);
-    lo[f + sel->project.len] = (uint8_t)'/';
-    hi[f + sel->project.len] = (uint8_t)'0'; /* the byte after '/' */
+  size_t separator;
+  size_t limit = femu_scope_range(sel->tree == FEMU_SESSION_TREE_FIRESTORE, sel->project.len, &separator);
+  if (limit) {
+    static const char family[] = "projects/";
+    _Static_assert(sizeof(family) == 10U && sizeof(lo) >= 73U, "Firestore project scan keys.");
+    memcpy(lo, family, sizeof(family) - 1U);
+    memcpy(lo + sizeof(family) - 1U, sel->project.ptr, sel->project.len);
+    memcpy(hi, lo, separator);
+    lo[separator] = (uint8_t)'/';
+    hi[separator] = (uint8_t)'0';
     from.kind = FEMU_BOUND_INCLUDED;
-    from.key = femu_slice_from_bytes(lo, f + sel->project.len + 1U);
+    from.key = femu_slice_from_bytes(lo, limit);
     to.kind = FEMU_BOUND_EXCLUDED;
-    to.key = femu_slice_from_bytes(hi, f + sel->project.len + 1U);
+    to.key = femu_slice_from_bytes(hi, limit);
   }
   (void)femu_btree_range_scan(tree, from, to, false, 0U, 0U, scope_keys_cb, out);
   return !out->failed;
@@ -275,32 +290,15 @@ static femu_cow_btree_t *scope_live(femu_services_t *svc, femu_session_registry_
   return t == FEMU_SESSION_TREE_STORAGE ? &svc->storage_store : svc->firestore_store;
 }
 
-/* Whether a session reset keeps the Auth key `key`: the project's configuration (`cfg/...`, `femu_auth_config.c`)
- * and its provider configurations, as store.rs `clear`
- * keeps the config. The multi-factor configuration goes back to the declared seed when the profile declares one
- * (`restore_mfa_seed`; an absent `cfg/mfa` reads as the seed). Accounts, tokens, codes and tenants go. */
-static bool scope_reset_keeps(const femu_services_t *svc, femu_slice_t key) {
-  static const char *const kPrefixes[] = {"cfg/", "oidc/", "didp/", "saml/"};
-  static const char *const kKeys[] = {"oidcseq", "didpseq", "samlseq"};
-  if (femu_slice_eq(key, femu_slice_from_cstr("cfg/mfa"))) {
-    return femu_profile_effective_mfa_state(&svc->profile) == FEMU_MFA_STATE_UNSET;
-  }
-  for (size_t i = 0U; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
-    if (femu_svc_prefix(key.ptr, key.len, (const uint8_t *)kPrefixes[i], strlen(kPrefixes[i]))) return true;
-  }
-  for (size_t i = 0U; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
-    if (femu_slice_eq(key, femu_slice_from_cstr(kKeys[i]))) return true;
-  }
-  return false;
-}
-
 /* `staged` (a fork of the session's Auth store) with what a reset drops removed. */
 static bool scope_reset_auth(const femu_services_t *svc, femu_slice_t project, femu_cow_btree_t *staged, femu_arena_t *arena) {
   scope_sel_t all = {FEMU_SESSION_TREE_AUTH, NULL, femu_slice_from_bytes(NULL, 0U)};
   scope_keys_t keys;
   if (!scope_collect(staged, &all, arena, &keys)) return false;
+  bool unset = femu_profile_effective_mfa_state(&svc->profile) == FEMU_MFA_STATE_UNSET;
   for (size_t i = 0U; i < keys.count; i++) {
-    if (!scope_reset_keeps(svc, keys.keys[i]) && femu_btree_remove(staged, keys.keys[i], NULL) != FEMU_STORE_OK) return false;
+    femu_slice_t key = keys.keys[i];
+    if (!femu_scope_keep_auth(key.ptr, key.len, unset) && femu_btree_remove(staged, key, NULL) != FEMU_STORE_OK) return false;
   }
   return femu_auth_restore_authorized_domains_seed(svc, staged) &&
          femu_auth_seed_tenants(svc, project, staged, svc->auth_seed_clock_ns, arena) &&
@@ -308,6 +306,7 @@ static bool scope_reset_auth(const femu_services_t *svc, femu_slice_t project, f
 }
 
 typedef enum { SCOPE_RESET, SCOPE_RESTORE, SCOPE_REMOVE } scope_change_t;
+_Static_assert(SCOPE_RESET == 0 && SCOPE_RESTORE == 1 && SCOPE_REMOVE == 2, "Staging operations.");
 
 /* Makes the session's part of the three trees what `change` says, all or none: emptied but for the Auth
  * configuration (`SCOPE_RESET`), what it is in `views` (`SCOPE_RESTORE`), or emptied (`SCOPE_REMOVE`, whose Auth
@@ -321,12 +320,12 @@ static bool scope_put_back(femu_services_t *svc, femu_session_registry_t *reg, f
   bool ok = true;
   for (size_t t = 0U; t < 3U; t++) {
     femu_cow_btree_t *live = scope_live(svc, reg, project, (femu_session_tree_t)t);
-    if (live == NULL) continue;
-    if (t == FEMU_SESSION_TREE_AUTH) {
-      if (change == SCOPE_REMOVE) continue;
-      femu_btree_fork_view(change == SCOPE_RESTORE ? &views[t] : live, &staged[t]);
-      forked[t] = true;
-      if (change == SCOPE_RESTORE) {
+    uint32_t action = femu_scope_stage((uint32_t)t, change, live != NULL);
+    if (action == SCOPE_SKIP) continue;
+    femu_btree_fork_view(action == SCOPE_RESTORE_AUTH ? &views[t] : live, &staged[t]);
+    forked[t] = true;
+    if (action == SCOPE_RESET_AUTH || action == SCOPE_RESTORE_AUTH) {
+      if (action == SCOPE_RESTORE_AUTH) {
         ok = ok && auth_saml_config_copy(live, &staged[t]) && auth_tenant_restore_providers(live, &staged[t]) &&
              auth_oidc_and_didp_config_drop(&staged[t]) && auth_oidc_and_didp_config_copy(live, &staged[t]);
       } else {
@@ -334,14 +333,13 @@ static bool scope_put_back(femu_services_t *svc, femu_session_registry_t *reg, f
       }
       continue;
     }
-    femu_btree_fork_view(live, &staged[t]);
-    forked[t] = true;
     scope_sel_t sel = {(femu_session_tree_t)t, reg, project};
-    ok = ok && scope_replace(change == SCOPE_RESTORE ? &views[t] : NULL, &staged[t], &sel, &arena);
+    ok = ok && scope_replace(action == SCOPE_RESTORE_SHARED ? &views[t] : NULL, &staged[t], &sel, &arena);
   }
   for (size_t t = 0U; t < 3U; t++) {
-    if (!forked[t]) continue;
-    if (ok) {
+    uint32_t action = femu_scope_publish(forked[t], ok);
+    if (action == SCOPE_UNTOUCHED) continue;
+    if (action == SCOPE_ADOPT) {
       femu_btree_adopt_fork(scope_live(svc, reg, project, (femu_session_tree_t)t), &staged[t]);
     } else {
       femu_btree_destroy(&staged[t]);
@@ -356,12 +354,10 @@ static bool scope_put_back(femu_services_t *svc, femu_session_registry_t *reg, f
 
 /* The project of the named session `session`: 404 when there is none, 400 for the daemon's own. */
 static uint16_t scope_project(const femu_session_registry_t *reg, femu_slice_t session, femu_slice_t *out) {
-  if (reg == NULL) return 404U;
-  const char *project = femu_sessions_project(reg, session);
-  if (project == NULL) return 404U;
-  if (strcmp(project, femu_sessions_default_project(reg)) == 0) return 400U;
-  *out = femu_slice_from_cstr(project);
-  return 200U;
+  const char *project = reg ? femu_sessions_project(reg, session) : NULL;
+  uint16_t status = femu_scope_project_status(project != NULL, project && !strcmp(project, femu_sessions_default_project(reg)));
+  if (status == 200U) *out = femu_slice_from_cstr(project);
+  return status;
 }
 
 uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session) {
@@ -389,20 +385,16 @@ static size_t snap_find(const femu_session_snapshots_t *snaps, femu_slice_t name
   *found = false;
   size_t at = 0U;
   while (at < snaps->count) {
-    int order = femu_slice_cmp(femu_session_snap_name(snaps->items[at]), name);
-    if (order == 0) {
-      *found = true;
-      return at;
-    }
-    if (order > 0) break;
-    at++;
+    femu_slice_t candidate = femu_session_snap_name(snaps->items[at]);
+    int order = femu_storage_bytes_cmp(candidate.ptr, candidate.len, name.ptr, name.len);
+    if (!femu_scope_search(at, snaps->count, order, &at, found)) break;
   }
   return at;
 }
 
 uint64_t femu_session_snapshots_bytes(const femu_session_snapshots_t *snaps) {
   uint64_t total = 0U;
-  for (size_t i = 0U; i < snaps->count; i++) total += snaps->items[i]->bytes;
+  for (size_t i = 0U; i < snaps->count; i++) total = scope_bytes_add(total, femu_session_snap_bytes(snaps->items[i]));
   return total;
 }
 
@@ -422,12 +414,15 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
   femu_session_snapshots_t *snaps = femu_sessions_snapshots(reg, session);
   bool found;
   size_t at = snap_find(snaps, name, &found);
-  if (!found && snaps->count >= FEMU_SESSION_SNAPSHOTS_MAX) return 429U;
+  size_t shift, retained;
+  st = femu_scope_insert(snaps->count, at, found, &shift, &retained);
+  if (st != 200U) return st;
   femu_session_snap_t *snap = (femu_session_snap_t *)calloc(1U, sizeof(*snap));
   if (snap == NULL) return 500U;
   memcpy(snap->name, name.ptr, name.len);
   snap->name_len = name.len;
-  (void)snprintf(snap->clock, sizeof(snap->clock), "%s", clock != NULL ? clock : "");
+  const char *stamp = clock ? clock : "";
+  femu_scope_clock((const uint8_t *)stamp, strlen(stamp), (uint8_t *)snap->clock);
   /* The size the snapshot stands for: the session's keys and values in the three trees. */
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) {
@@ -437,20 +432,21 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
   bool ok = true;
   for (size_t t = 0U; t < 3U; t++) {
     const femu_cow_btree_t *live = scope_live(svc, reg, project, (femu_session_tree_t)t);
-    if (live == NULL) {
+    uint32_t action = femu_scope_capture((uint32_t)t, live != NULL);
+    if (action == SCOPE_EMPTY) {
       femu_btree_init(&snap->trees[t]);
       continue;
     }
     scope_sel_t sel = {(femu_session_tree_t)t, reg, project};
     scope_keys_t keys;
-    if (t == FEMU_SESSION_TREE_STORAGE) {
+    if (action == SCOPE_COPY_STORAGE) {
       /* A fork of the shared tree would also retain other sessions' spill attachments. */
       femu_btree_init(&snap->trees[t]);
       ok = ok && scope_collect(live, &sel, &arena, &keys) && scope_copy_keys(live, &snap->trees[t], &keys);
     } else {
       femu_btree_fork_view(live, &snap->trees[t]);
       /* Provider settings are live control-plane state, including for the snapshot byte limit. */
-      if (t == FEMU_SESSION_TREE_AUTH) {
+      if (action == SCOPE_FORK_AUTH) {
         ok = ok && auth_saml_config_drop(&snap->trees[t]) && auth_tenant_drop_providers(&snap->trees[t]) &&
              auth_oidc_and_didp_config_drop(&snap->trees[t]);
       }
@@ -473,19 +469,19 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
     snap_free(snap);
     return 500U;
   }
-  uint64_t others = femu_session_snapshots_bytes(snaps) - (found ? snaps->items[at]->bytes : 0U);
-  uint64_t projected = scope_bytes_add(others, snap->bytes);
-  if (projected > FEMU_SESSION_SNAPSHOT_BYTES_MAX) {
+  uint64_t replaced = found ? femu_session_snap_bytes(snaps->items[at]) : 0U;
+  uint64_t projected;
+  if (!femu_scope_budget(femu_session_snapshots_bytes(snaps), replaced, snap->bytes, &projected)) {
     if (out_projected_bytes != NULL) *out_projected_bytes = projected;
     snap_free(snap);
     return 429U;
   }
   if (found) {
     snap_free(snaps->items[at]);
-  } else {
-    memmove(&snaps->items[at + 1U], &snaps->items[at], (snaps->count - at) * sizeof(snaps->items[0]));
-    snaps->count++;
+  } else if (shift) {
+    memmove(&snaps->items[at + 1U], &snaps->items[at], shift * sizeof(snaps->items[0]));
   }
+  snaps->count = retained;
   snaps->items[at] = snap;
   if (out_replaced != NULL) *out_replaced = found;
   if (out_retained != NULL) *out_retained = snaps->count;
@@ -516,15 +512,14 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
     return 500U;
   }
   femu_ps_scope_restore_t *prepared = NULL;
-  if (snap->pubsub != NULL) {
-    if (pubsub == NULL) {
-      (void)femu_ps_fail(ps_error, FEMU_PS_FAILED_PRECONDITION, "the Pub/Sub listener is closed");
-    } else {
-      prepared = femu_ps_registry_prepare_scope_restore(pubsub, snap->pubsub, pubsub_owns_project, &project, ps_error);
-    }
+  uint32_t action = femu_scope_listener(snap->pubsub != NULL, pubsub != NULL);
+  if (action == SCOPE_CLOSED_PUBSUB) {
+    (void)femu_ps_fail(ps_error, FEMU_PS_FAILED_PRECONDITION, "the Pub/Sub listener is closed");
+  } else if (action == SCOPE_PREPARE_PUBSUB) {
+    prepared = femu_ps_registry_prepare_scope_restore(pubsub, snap->pubsub, pubsub_owns_project, &project, ps_error);
   }
   femu_fault_plan_t *faults = NULL;
-  if ((snap->pubsub != NULL && prepared == NULL) || !femu_fault_clone(snap->faults, &faults) ||
+  if ((action != SCOPE_NO_PUBSUB && prepared == NULL) || !femu_fault_clone(snap->faults, &faults) ||
       !scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
     femu_fault_destroy(faults);
     femu_fs_timeline_list_destroy(clock);
@@ -539,7 +534,7 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
   femu_fs_timeline_replace(svc, &project, clock);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   (void)femu_sessions_advance(reg, session);
-  if (out_clock != NULL) *out_clock = snap->clock;
+  if (out_clock != NULL) *out_clock = femu_session_snap_clock(snap);
   return 200U;
 }
 
@@ -555,10 +550,11 @@ uint16_t femu_session_scope_drop(femu_session_registry_t *reg, femu_slice_t sess
   femu_session_snapshots_t *snaps = femu_sessions_snapshots(reg, session);
   bool found;
   size_t at = snap_find(snaps, name, &found);
-  if (!found) return 404U;
+  size_t shift, retained;
+  if (!found || !femu_scope_drop(snaps->count, at, &shift, &retained)) return 404U;
   snap_free(snaps->items[at]);
-  memmove(&snaps->items[at], &snaps->items[at + 1U], (snaps->count - at - 1U) * sizeof(snaps->items[0]));
-  snaps->count--;
+  if (shift) memmove(&snaps->items[at], &snaps->items[at + 1U], shift * sizeof(snaps->items[0]));
+  snaps->count = retained;
   snaps->items[snaps->count] = NULL;
   if (out_retained != NULL) *out_retained = snaps->count;
   return 200U;
@@ -607,24 +603,25 @@ bool femu_session_scope_stage_default_storage(const femu_services_t *svc, femu_c
   const femu_cow_btree_t *live = &svc->storage_store;
   const femu_session_registry_t *reg = scope_registry(svc);
   femu_btree_fork_view(live, out);
-  if (reg == NULL || femu_sessions_count(reg) < 2U) return true;
+  if (!femu_scope_carry(reg ? femu_sessions_count(reg) : 0U, true, FEMU_SESSION_TREE_STORAGE)) return true;
 
   /* The live root keeps every borrowed key alive while removals copy paths in the private view. */
   storage_capture_t capture = {{FEMU_SESSION_TREE_STORAGE, reg, femu_slice_from_bytes(NULL, 0U)}, out, false};
   const femu_range_bound_t all = {FEMU_BOUND_UNBOUNDED, femu_slice_from_bytes(NULL, 0U)};
   size_t visited = femu_btree_range_scan(live, all, all, false, 0U, 0U, exclude_named_storage, &capture);
-  if (capture.failed || visited != live->entry_count) {
+  uint64_t version;
+  if (!femu_scope_storage_view(capture.failed, visited, live->entry_count, live->commit_version, &version)) {
     femu_btree_destroy(out);
     return false;
   }
-  out->commit_version = live->commit_version;
+  out->commit_version = version;
   return true;
 }
 
 bool femu_session_scope_carry_named(const femu_services_t *svc, femu_session_tree_t kind, const femu_cow_btree_t *live, femu_cow_btree_t *next) {
   const femu_session_registry_t *reg = scope_registry(svc);
   /* The named sessions' Auth stores are their rows', not in the daemon's tree: nothing to carry. */
-  if (reg == NULL || femu_sessions_count(reg) < 2U || live == NULL || kind == FEMU_SESSION_TREE_AUTH) return true;
+  if (!femu_scope_carry(reg ? femu_sessions_count(reg) : 0U, live != NULL, kind)) return true;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return false;
   scope_sel_t sel = {kind, reg, femu_slice_from_bytes(NULL, 0U)};
@@ -651,3 +648,4 @@ bool femu_session_scope_stage_tree(femu_cow_btree_t *live, const femu_slice_t *c
   if (e != FEMU_STORE_OK) femu_btree_destroy(out_next);
   return e == FEMU_STORE_OK;
 }
+#endif

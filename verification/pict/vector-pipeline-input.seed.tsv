@@ -1,0 +1,10 @@
+Left	Right	Count
+Positive	Positive	One
+Positive	Negative	One
+Positive	Zero	One
+Positive	NaN	One
+Zero	Positive	One
+NaN	Positive	One
+Zero	Zero	Empty
+Positive	Infinity	One
+Infinity	Positive	One

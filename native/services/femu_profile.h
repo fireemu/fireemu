@@ -138,7 +138,6 @@ typedef struct {
 
 typedef struct {
   femu_slice_t project_id;
-  bool has_tenant;
   femu_slice_t tenant_id;
   bool has_client_permissions;
   bool disabled_user_signup;
@@ -149,7 +148,6 @@ typedef struct {
 
 typedef struct {
   femu_slice_t project_id;
-  bool has_tenant;
   femu_slice_t tenant_id;
   femu_auth_pw_policy_t policy;
 } femu_auth_pw_override_t;

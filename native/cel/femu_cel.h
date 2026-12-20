@@ -259,7 +259,9 @@ typedef struct femu_cel_coverage {
   femu_arena_t arena;
 } femu_cel_coverage_t;
 
-femu_cel_coverage_t *femu_cel_coverage(const femu_cel_ruleset_t *rules, femu_cel_service_t service);
+femu_cel_coverage_t *femu_cel_coverage(_nullable const femu_cel_ruleset_t *rs, femu_cel_service_t service)
+  _ensures(rs == NULL || service >= 2 ==> return == NULL)
+  _ensures(rs != NULL && service < 2 ==> (_Bool)_inline_pulse($(return) == Seq.index (reveal val_rs).fld_coverage (UInt32.v $(service))));
 bool femu_cel_coverage_init(femu_cel_coverage_t *coverage, const femu_cel_ruleset_t *rules);
 void femu_cel_coverage_destroy(femu_cel_coverage_t *coverage);
 
@@ -334,7 +336,9 @@ static inline bool femu_cel_stack_can_push(uint32_t sp, uint32_t need, uint32_t 
 uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
   _requires(lhs4 <= 3U && rhs4 <= 3U)
   _ensures(return <= 3U)
-  _ensures((lhs4 == 3U || rhs4 == 3U) ==> return == 3U);
+  _ensures(return == (lhs4 == 3 || rhs4 == 3 ? 3 :
+                      (is_or ? (lhs4 == 1 || rhs4 == 1 ? 1 : (lhs4 == 0 && rhs4 == 0 ? 0 : 2)) :
+                               (lhs4 == 0 || rhs4 == 0 ? 0 : (lhs4 == 1 && rhs4 == 1 ? 1 : 2)))));
 
 /* --- Public Rules Compiler, Converter Helpers, & Bounded Bytecode Evaluator --- */
 
@@ -378,7 +382,9 @@ bool femu_cel_render_report(const femu_cel_report_t *report, bool official, char
 
 void femu_cel_destroy(femu_cel_ruleset_t *rules);
 
-uint8_t femu_cel_get_rules_version(const femu_cel_ruleset_t *rules);
+uint8_t femu_cel_get_rules_version(_nullable const femu_cel_ruleset_t *rs)
+  _ensures(rs == NULL ==> return == 2)
+  _ensures(rs != NULL ==> (_Bool)_inline_pulse($(return) == (reveal val_rs).fld_rules_version));
 
 /* Convert a Firestore `femu_value_t` into a `femu_cel_val_t` inside `arena` */
 bool femu_cel_val_from_firestore(const femu_value_t *fv,

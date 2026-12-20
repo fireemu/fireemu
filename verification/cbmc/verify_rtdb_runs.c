@@ -81,7 +81,7 @@ void proof_rtdb_runs_targets(void) {
   u32s_t next = {.items = buffer, .cap = 8U};
   ctx_t ctx = {0};
   bool accept = false;
-  assert(graph_run_targets(&ctx, &graph, starts, key, 2U, unit, &next, &accept));
+  assert(graph_run_targets(&ctx, &graph, starts, sizeof(starts) / sizeof(starts[0]), key, 2U, unit, &next, &accept));
   assert(accept == (hi == 2U));
   bool shifted = unit >= 1U && unit <= 3U;
   bool fixed = unit >= 2U && unit <= 4U;

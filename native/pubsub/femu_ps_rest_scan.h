@@ -196,6 +196,12 @@ static inline bool femu_ps_lower_equals(_array const uint8_t *s, size_t n, _arra
  * the differences are only counted, with no branch on the bytes. Outside the proof an empty `asm` makes the count
  * opaque after each byte, so the compiler cannot turn the loop into an early exit (the old `diff |=` loop relied on
  * the compiler not doing so). */
+#ifndef C2PULSE
+#define FEMU_PS_CT_BARRIER(x) __asm__ volatile("" : "+r"(x))
+#else
+#define FEMU_PS_CT_BARRIER(x) ((void)0)
+#endif
+
 static inline bool femu_ps_bearer_matches(_array const uint8_t *value, size_t n, _array const uint8_t *token, size_t tn)
   _requires(n <= value._length && tn <= token._length)
   _ensures(return == (n >= 7 && n - 7 == tn && value[0] == 66 && value[1] == 101 && value[2] == 97 && value[3] == 114 &&
@@ -215,15 +221,11 @@ static inline bool femu_ps_bearer_matches(_array const uint8_t *value, size_t n,
     _invariant((count == 0) == (prefix == 0 && _forall(size_t j, j < i ==> value[7 + j] == token[j])))
     _decreases(tn - i)
   {
-#ifndef C2PULSE
-    __asm__ volatile("" : "+r"(count));
-#endif
+    FEMU_PS_CT_BARRIER(count);
     count = count + (size_t)(value[7U + i] != token[i]);
     i++;
   }
-#ifndef C2PULSE
-  __asm__ volatile("" : "+r"(count));
-#endif
+  FEMU_PS_CT_BARRIER(count);
   return count == 0U;
 }
 

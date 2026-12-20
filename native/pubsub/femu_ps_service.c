@@ -136,8 +136,8 @@ bool femu_ps_admit_publish_request_size(uint64_t bytes, femu_ps_error_t *err) {
 }
 
 const char *femu_ps_missing_seek_target(bool strict) {
-  return strict ? "No target was specified in the SeekRequest. Must specify either a time or a snapshot."
-                : "seek requires a time or a snapshot";
+  if (strict) return "No target was specified in the SeekRequest. Must specify either a time or a snapshot.";
+  return "seek requires a time or a snapshot";
 }
 
 /* --- Operations --- */
