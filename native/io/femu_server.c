@@ -38,6 +38,164 @@ static inline size_t request_method_end(_array const uint8_t *s, size_t n, size_
   return i;
 }
 
+/* A project ID byte: a lowercase letter, a digit or '-'. */
+#define FEMU_PROJECT_ID_BYTE(c) (((c) >= 97 && (c) <= 122) || ((c) >= 48 && (c) <= 57) || (c) == 45)
+
+/* Whether `s[0..len)` is a project ID: 1 to 63 bytes of lowercase letters, digits and '-', not starting or ending
+ * with '-'. */
+static inline bool server_project_id_ok(_array const uint8_t *s, size_t len)
+  _requires(len <= s._length)
+  _ensures(return == (len >= 1 && len <= 63 && s[0] != 45 && s[len - 1] != 45 &&
+                      !_exists(size_t j, j < len && !FEMU_PROJECT_ID_BYTE(s[j]))))
+{
+  if (len == 0U || len > 63U || s[0] == 45U || s[len - 1U] == 45U) return false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= s._length)
+    _invariant(!_exists(size_t j, j < i && !FEMU_PROJECT_ID_BYTE(s[j])))
+    _decreases(len - i)
+  {
+    if (!FEMU_PROJECT_ID_BYTE(s[i])) return false;
+    i++;
+  }
+  return true;
+}
+
+/* The capacity a growing buffer takes to hold `need` bytes: the current one when it already does; otherwise the
+ * current one (4096 when empty) doubled until it holds `need`, or `max_cap` as soon as doubling would pass it. */
+static size_t buf_projected_cap(size_t cur_cap, size_t need, size_t max_cap)
+  _ensures(need <= cur_cap ==> return == cur_cap)
+  _ensures(need > cur_cap ==> (return >= need || return == max_cap))
+  _ensures(need > cur_cap ==> (return <= max_cap || (cur_cap == 0 && return == 4096)))
+  _ensures(need > cur_cap && return != max_cap ==> (return < 2 * need || (cur_cap == 0 && return == 4096) || return == cur_cap))
+{
+  if (need <= cur_cap) return cur_cap;
+  size_t ncap = cur_cap == 0U ? 4096U : cur_cap;
+  while (ncap < need)
+    _invariant(ncap >= 1 && need > cur_cap)
+    _invariant(ncap == (cur_cap == 0 ? 4096 : cur_cap) || (ncap <= max_cap && ncap < 2 * need))
+    _decreases(need > ncap ? need - ncap : 0)
+  {
+    if (ncap > max_cap / 2U) return max_cap;
+    ncap = ncap * 2U;
+  }
+  return ncap;
+}
+
+/* The stream a PRIORITY block depends on: the first four bytes, big-endian, without the exclusive bit. */
+static inline uint32_t h2_priority_stream(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3)
+  _ensures(return == (b0 % 128) * 16777216 + b1 * 65536 + b2 * 256 + b3)
+  _ensures(return <= 2147483647)
+{
+  return (uint32_t)(b0 % 128U) * 16777216U + (uint32_t)b1 * 65536U + (uint32_t)b2 * 256U + (uint32_t)b3;
+}
+
+/* The first stream ID a client may open after `last_sid` (0 when it has opened none): client streams are odd. */
+static inline uint32_t h2_gap_low(uint32_t last_sid)
+  _requires(last_sid <= 2147483647)
+  _ensures(return == (last_sid == 0 ? 1 : last_sid + 2))
+{
+  return last_sid == 0U ? 1U : last_sid + 2U;
+}
+
+/* The ring slot after `slot` among `FEMU_H2_CLIENT_SID_GAPS` (8) gap records. */
+static inline uint8_t h2_gap_next(uint8_t slot)
+  _requires(slot < 8)
+  _ensures(return < 8 && return == (slot == 7 ? 0 : slot + 1))
+{
+  return slot == 7U ? 0U : (uint8_t)(slot + 1U);
+}
+
+/* Whether `sid` is in the skipped range [lo, hi]. */
+static inline bool h2_sid_in_gap(uint32_t sid, uint32_t lo, uint32_t hi)
+  _ensures(return == (sid >= lo && sid <= hi))
+{
+  return sid >= lo && sid <= hi;
+}
+
+/* After the 16 bytes "application/grpc" of a `len`-byte content type, whose byte 16 is `at16` when there is one:
+ * the type is gRPC when it ends there or goes on with '+' or ';'. */
+static inline bool grpc_content_type_rest_ok(size_t len, uint8_t at16)
+  _requires(len >= 16)
+  _ensures(return == (len == 16 || at16 == 43 || at16 == 59))
+{
+  return len == 16U || at16 == 43U || at16 == 59U;
+}
+
+/* The bytes a connection may queue: 64 MiB for a function's answer, else the larger of the Storage object limit
+ * and 16 MiB, each with 256 KiB for the head (FEMU_FN_MAX_RESPONSE_BYTES and FEMU_MAX_STORAGE_OBJ_BYTES, checked
+ * below). */
+static inline uint64_t server_write_limit(bool functions_port, uint64_t storage_cap)
+  _requires(storage_cap <= 18446744073709289471ULL)
+  _ensures(functions_port ==> return == 67371008)
+  _ensures(!functions_port ==> return == (storage_cap > 16777216 ? storage_cap : 16777216) + 262144)
+{
+  if (functions_port) return 67371008U;
+  return (storage_cap > 16777216U ? storage_cap : 16777216U) + 262144U;
+}
+
+/* What happens to the read buffer of a connection after a request leaves `rest` bytes in it: 0 keeps it, 1 frees
+ * it, 2 shrinks it to `retained`. Only Storage connections give a large buffer back, and only when what is left
+ * fits the smaller one. */
+static inline uint32_t server_rbuf_after(bool storage, size_t rcap, size_t rest, size_t retained)
+  _ensures(return <= 2)
+  _ensures(return == 0 == (!storage || rcap <= retained || rest > retained))
+  _ensures(return == 1 == (storage && rcap > retained && rest == 0))
+{
+  if (!storage || rcap <= retained || rest > retained) return 0U;
+  return rest == 0U ? 1U : 2U;
+}
+
+_include_pulse(FemuServerVarint,
+  (* Protobuf base-128 varints: 7 bits a byte, low groups first, the top bit set on every byte but the last. *)
+  let rec vlen (v: nat) : Tot pos (decreases v) = if v < 128 then 1 else 1 + vlen (v / 128)
+  let vbyte (v k: nat) : nat = (v / pow2 (7 * k)) % 128 + (if k + 1 < vlen v then 128 else 0)
+  let rec vlen_bound (v: nat) (n: pos) : Lemma (requires v < pow2 (7 * n)) (ensures vlen v <= n) (decreases n) =
+    assert_norm (pow2 7 = 128);
+    if v < 128 then ()
+    else if n = 1 then ()
+    else (FStar.Math.Lemmas.lemma_div_lt_nat v (7 * n) 7; vlen_bound (v / 128) (n - 1))
+  let step (r k: nat) : Lemma (r / pow2 (7 * k) / 128 = r / pow2 (7 * (k + 1))) =
+    assert_norm (pow2 7 = 128);
+    FStar.Math.Lemmas.division_multiplication_lemma r (pow2 (7 * k)) 128;
+    FStar.Math.Lemmas.pow2_plus (7 * k) 7
+  let start (r: nat) : Lemma (requires r < pow2 64) (ensures vlen r <= 10 /\ r / pow2 0 = r) =
+    FStar.Math.Lemmas.pow2_le_compat 70 64; vlen_bound r 10
+  (* Total forms for the C contracts, whose arguments are integers. *)
+  let vl (v: int) : nat = if v >= 0 then vlen v else 0
+  let vb (v k: int) : nat = if v >= 0 && k >= 0 then vbyte v k else 0
+  let group (v k: int) : int = if v >= 0 && k >= 0 then v / pow2 (7 * k) else 0
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* Write `v` as a protobuf varint at `dst` (room for 10 bytes) and return its length, as FemuServerVarint. */
+static size_t pb_write_varint(_array uint8_t *dst, uint64_t v)
+  _requires(dst._length >= 10)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuServerVarint.vlen (UInt64.v $(v))))
+  _ensures(return >= 1 && return <= 10)
+  _ensures(_forall(size_t k, k < return ==>
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuServerVarint.vb (UInt64.v $(v)) (SizeT.v $(k)))))
+  _ensures(_forall(size_t k, (k >= return && k < dst._length) ==> dst[k] == _old(dst[k])))
+{
+  uint64_t rest = v;
+  _ghost_stmt(FemuServerVarint.start (UInt64.v $(v)));
+  size_t n = 0U;
+  while (rest >= 128U)
+    _invariant(n <= 9 && dst._length >= 10)
+    _invariant((_Bool)_inline_pulse(UInt64.v $(rest) == FemuServerVarint.group (UInt64.v $(v)) (SizeT.v $(n))))
+    _invariant((_Bool)_inline_pulse(FemuServerVarint.vl (UInt64.v $(v)) == SizeT.v $(n) + FemuServerVarint.vl (UInt64.v $(rest))))
+    _invariant(_forall(size_t k, k < n ==>
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuServerVarint.vb (UInt64.v $(v)) (SizeT.v $(k)))))
+    _invariant(_forall(size_t k, (k >= n && k < dst._length) ==> dst[k] == _old(dst[k])))
+  {
+    _ghost_stmt(FemuServerVarint.step (UInt64.v $(v)) (SizeT.v $(n)));
+    dst[n] = (uint8_t)(128U + rest % 128U);
+    rest = rest / 128U;
+    n = n + 1U;
+  }
+  dst[n] = (uint8_t)rest;
+  return n + 1U;
+}
+
 #ifndef C2PULSE
 #include "femu_server_scan.h"
 
@@ -77,6 +235,7 @@ static inline size_t request_method_end(_array const uint8_t *s, size_t n, size_
 #include "femu_ps_port.h"
 #include "femu_stream_initial.h"
 #include "femu_h2_rest.h"
+#include "femu_server_decide.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
 #define TAG_LISTEN_FIRESTORE ((void *)(uintptr_t)2U)
@@ -118,16 +277,7 @@ femu_i128_t femu_server_config_clock_start(const femu_server_config_t *cfg) {
 
 /* Validate Fireemu `ProjectId` syntax (`ids.rs`: `1..=63` `[a-z0-9-]`, no leading/trailing `'-'`) */
 static bool is_valid_project_id(const char *s, size_t len) {
-  if (s == NULL || len == 0U || len > 63U || s[0] == '-' || s[len - 1U] == '-') {
-    return false;
-  }
-  for (size_t i = 0U; i < len; i++) {
-    char c = s[i];
-    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
-      return false;
-    }
-  }
-  return true;
+  return s != NULL && server_project_id_ok((const uint8_t *)s, len);
 }
 
 static bool is_rfc3339_representable(femu_i128_t inst) {
@@ -201,18 +351,6 @@ typedef enum {
   APPEND_OOM
 } append_res_t;
 
-static size_t buf_projected_cap(size_t cur_cap, size_t need, size_t max_cap) {
-  if (need <= cur_cap) return cur_cap;
-  size_t ncap = cur_cap == 0U ? 4096U : cur_cap;
-  while (ncap < need) {
-    if (ncap > max_cap / 2U) {
-      ncap = max_cap;
-      break;
-    }
-    ncap *= 2U;
-  }
-  return ncap;
-}
 
 static append_res_t buf_reserve_extra(uint8_t **buf,
                                   size_t *len,
@@ -349,17 +487,21 @@ static void h2_stream_release_request_data(femu_server_t *srv, femu_h2_stream_t 
   st->data_cap = 0U;
 }
 
+/* End a stream's product route. Detached first, so the product's `on_end` cannot reach this stream through a reference
+ * any more. */
+static void h2_stream_end_route(femu_server_t *srv, femu_h2_stream_t *st) {
+  const femu_grpc_stream_route_t *route = st->route;
+  if (route == NULL) return;
+  void *state = st->route_state;
+  bool cancelled = !st->bidi_close_after_data;
+  st->route = NULL;
+  st->route_state = NULL;
+  if (route->on_end != NULL) route->on_end(srv, state, cancelled);
+}
+
 static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
   if (st->pending_rest_tx) femu_services_cancel_rest_tx(&srv->services, st->pending_rest_tx);
-  if (st->route != NULL) {
-    /* Detached first, so the product's `on_end` cannot reach this stream through a reference any more. */
-    const femu_grpc_stream_route_t *route = st->route;
-    void *state = st->route_state;
-    bool cancelled = !st->bidi_close_after_data;
-    st->route = NULL;
-    st->route_state = NULL;
-    if (route->on_end != NULL) route->on_end(srv, state, cancelled);
-  }
+  h2_stream_end_route(srv, st);
   tx_wait_abandon(srv, &st->paused_tx_lock, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
   h2_stream_release_request_data(srv, st);
   h2_stream_release_resp_wire(srv, st);
@@ -384,13 +526,18 @@ static femu_h2_stream_t *h2_find_stream(femu_conn_t *c, uint32_t sid) {
   return NULL;
 }
 
+/* The stream slots are allocated at the connection's first stream: an HTTP/1 connection holds none. False when they
+ * cannot be (the stream is refused like one past the limit). */
+static bool h2_stream_slots_ready(femu_conn_t *c) {
+  if (c->h2_streams != NULL || c->h2_stream_cap == 0U) return true;
+  c->h2_streams = (femu_h2_stream_t *)calloc(c->h2_stream_cap, sizeof(femu_h2_stream_t));
+  if (c->h2_streams == NULL) return false;
+  c->h2_stream_slots = c->h2_stream_cap;
+  return true;
+}
+
 static femu_h2_stream_t *h2_alloc_stream(femu_conn_t *c, uint32_t sid) {
-  if (c->h2_streams == NULL && c->h2_stream_cap > 0U) {
-    /* The slots are allocated at the connection's first stream: an HTTP/1 connection holds none. */
-    c->h2_streams = (femu_h2_stream_t *)calloc(c->h2_stream_cap, sizeof(femu_h2_stream_t));
-    if (c->h2_streams == NULL) return NULL; /* refused like a stream past the limit */
-    c->h2_stream_slots = c->h2_stream_cap;
-  }
+  if (!h2_stream_slots_ready(c)) return NULL;
   for (size_t i = 0U; i < c->h2_stream_slots; i++) {
     if (!c->h2_streams[i].active) {
       femu_h2_stream_t *st = &c->h2_streams[i];
@@ -410,22 +557,27 @@ static void storage_body_release(femu_server_t *srv, femu_conn_t *c) {
   c->storage_body_reservation = 0U;
 }
 
-static void conn_close(femu_server_t *srv, femu_conn_t *c) {
-  if (!c->active) return;
+/* Tell the services, the Functions runtime and the hosted file that the connection is going. */
+static void conn_detach_work(femu_server_t *srv, femu_conn_t *c) {
   if (c->pending_rest_tx) femu_services_cancel_rest_tx(&srv->services, c->pending_rest_tx);
-  if (srv != NULL && srv->fn_rt != NULL) {
-    femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
-  }
+  if (srv != NULL && srv->fn_rt != NULL) femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
   if (c->hosting_remaining) femu_fd_close_safe(&c->hosting_fd);
+}
+
+/* Leave the product port and the event loop, and close the socket. */
+static void conn_release_socket(femu_server_t *srv, femu_conn_t *c) {
   if (c->product_port != 0U) femu_product_port_on_conn_close(srv, c);
   femu_fs_webchannel_conn_closed(srv, c);
-  if (c->fd >= 0) {
-    if (c->in_event_loop) {
-      femu_event_loop_del(&srv->loop, c->fd);
-      c->in_event_loop = false;
-    }
-    femu_fd_close_safe(&c->fd);
-  }
+  if (c->fd < 0) return;
+  if (c->in_event_loop) femu_event_loop_del(&srv->loop, c->fd);
+  c->in_event_loop = false;
+  femu_fd_close_safe(&c->fd);
+}
+
+static void conn_close(femu_server_t *srv, femu_conn_t *c) {
+  if (!c->active) return;
+  conn_detach_work(srv, c);
+  conn_release_socket(srv, c);
   tx_wait_abandon(srv, &c->paused_tx_lock, &c->tx_wait_owner, &c->tx_wait_deadline_ms);
   for (size_t i = 0U; i < c->h2_stream_slots; i++) {
     h2_stream_free(srv, &c->h2_streams[i]);
@@ -461,32 +613,27 @@ static bool output_holds_input(const femu_conn_t *c) {
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   if (!srv || !c || !c->active || c->fd < 0) return;
   bool paused = (output_holds_input(c) || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
-  bool want_write = (c->wpos < c->wlen);
-  bool want_read = !c->peer_eof && !c->close_after_write && !(paused && c->rlen > 0U);
-  uint32_t mask = (want_read ? FEMU_EV_READ : 0U) | (want_write ? FEMU_EV_WRITE : 0U);
-  if (mask == 0U) {
-    if (c->in_event_loop) {
-      femu_event_loop_del(&srv->loop, c->fd);
-      c->in_event_loop = false;
-    }
-  } else if (c->in_event_loop) {
+  uint32_t mask = srv_conn_mask(c->peer_eof, c->close_after_write, paused, c->rlen > 0U, c->wpos < c->wlen);
+  uint8_t action = srv_poll_action(mask, c->in_event_loop);
+  if (action == 1U) {
+    femu_event_loop_del(&srv->loop, c->fd);
+    c->in_event_loop = false;
+  } else if (action == 2U) {
     (void)femu_event_loop_mod(&srv->loop, c->fd, mask, c);
-  } else {
-    if (femu_event_loop_add(&srv->loop, c->fd, mask, c)) {
-      c->in_event_loop = true;
-    }
+  } else if (action == 3U && femu_event_loop_add(&srv->loop, c->fd, mask, c)) {
+    c->in_event_loop = true;
   }
 }
 
+_Static_assert(sizeof(size_t) == sizeof(uint64_t), "the output limit kernels compute in 64 bits");
+_Static_assert(FEMU_FN_MAX_RESPONSE_BYTES == 67108864U && FEMU_MAX_STORAGE_OBJ_BYTES == 16777216U,
+               "server_write_limit spells these limits out");
 size_t femu_server_conn_write_limit(const femu_conn_t *c) {
-  return c->is_functions_port ? ((size_t)FEMU_FN_MAX_RESPONSE_BYTES + 262144U)
-                              : (c->storage_response_cap > FEMU_MAX_STORAGE_OBJ_BYTES
-                                     ? c->storage_response_cap + 262144U
-                                     : (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
+  return (size_t)server_write_limit(c->is_functions_port, (uint64_t)c->storage_response_cap);
 }
 
 bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t head, femu_slice_t body) {
-  if (body.len > SIZE_MAX - head.len) {
+  if (srv_size_add_overflows(head.len, body.len)) {
     conn_close(srv, c);
     return false;
   }
@@ -501,16 +648,13 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
   size_t rem = c->wlen - c->wpos;
   /* One answer over a WebSocket is many frames, and its port has bounded what is pending before each of them. */
   size_t frames_limit = femu_product_port_ws_pending_limit(srv, c);
-  if (frames_limit > limit) limit = len <= SIZE_MAX - frames_limit ? frames_limit + len : SIZE_MAX;
+  limit = (size_t)srv_frames_limit(limit, frames_limit, len);
   /* The limit bounds what a client that does not read can pile up, not the size of one answer, which is already in
    * memory. HTTP/2 output is cut into frames before it comes here. */
-  if (c->proto == FEMU_CONN_PROTO_HTTP1 && rem <= limit && len > limit - rem && len <= SIZE_MAX - rem) {
-    limit = rem + len;
-    c->large_output = true;
-  } else if (c->proto == FEMU_CONN_PROTO_HTTP1 && rem > limit && len <= limit && c->storage_response_cap == 0U) {
-    limit = c->wcap;
-  }
-  if (c->wpos > 0U && len <= limit && (c->wlen > limit - len || rem + len > c->wcap)) {
+  bool large = false;
+  limit = (size_t)srv_http1_limit(c->proto == FEMU_CONN_PROTO_HTTP1, rem, limit, len, c->storage_response_cap != 0U, c->wcap, &large);
+  if (large) c->large_output = true;
+  if (srv_queue_compacts(c->wpos, c->wlen, rem, len, limit, c->wcap)) {
     memmove(c->wbuf, c->wbuf + c->wpos, rem);
     c->wlen = rem;
     c->wpos = 0U;
@@ -544,12 +688,13 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
   for (;;) {
     while (c->wpos < c->wlen) {
       ssize_t w = socket_send_nosigpipe(c->fd, c->wbuf + c->wpos, c->wlen - c->wpos);
-      if (w < 0) {
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          femu_server_sync_conn_events(srv, c);
-          return;
-        }
+      uint8_t sent = srv_send_outcome(w < 0, w < 0 && errno == EINTR, w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+      if (sent == 1U) continue;
+      if (sent == 2U) {
+        femu_server_sync_conn_events(srv, c);
+        return;
+      }
+      if (sent == 3U) {
         conn_close(srv, c);
         return;
       }
@@ -559,12 +704,11 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
     c->wpos = 0U;
     c->wlen = 0U;
     if (c->hosting_remaining) {
-      size_t chunk = c->hosting_remaining;
-      if (chunk > 65536) chunk = 65536;
-      if (chunk > c->wcap) chunk = c->wcap;
+      size_t chunk = srv_hosting_chunk((uint64_t)c->hosting_remaining, c->wcap);
       ssize_t n = pread(c->hosting_fd, c->wbuf, chunk, (off_t)c->hosting_offset);
-      if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) {
+      uint8_t got = srv_read_outcome((int64_t)n, n < 0 && errno == EINTR);
+      if (got == 1U) continue;
+      if (got == 2U) {
         conn_close(srv, c);
         return;
       }
@@ -574,14 +718,15 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
       if (!c->hosting_remaining) femu_fd_close_safe(&c->hosting_fd);
       continue;
     }
-    bool large = c->large_output || c->wcap > femu_server_conn_write_limit(c);
+    bool large = srv_output_large(c->large_output, c->wcap, femu_server_conn_write_limit(c));
     c->large_output = false;
     if (large) {
       free(c->wbuf);
       c->wbuf = NULL;
       c->wcap = 0U;
     }
-    if (c->close_after_write || (c->peer_eof && !resume_pipeline && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
+    if (srv_drained_closes(c->close_after_write, c->peer_eof, resume_pipeline, c->deferred_control, c->paused_fn_proxy,
+                           c->paused_await_idle)) {
       conn_close(srv, c);
       return;
     }
@@ -637,8 +782,8 @@ void femu_server_close_conn(femu_server_t *srv, femu_conn_t *c) {
 
 static int find_snap_clock_slot(const femu_server_t *srv, femu_slice_t name) {
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
-    if (srv->snap_clock_valid[i] && srv->snap_clock_name_len[i] == name.len &&
-        memcmp(srv->snap_clock_name[i], name.ptr, name.len) == 0) {
+    if (srv->snap_clock_valid[i] &&
+        srv_bytes_eq((const uint8_t *)srv->snap_clock_name[i], srv->snap_clock_name_len[i], name.ptr, name.len)) {
       return (int)i;
     }
   }
@@ -665,12 +810,8 @@ static void clear_fault_snapshots(femu_server_t *srv) {
 static void save_snap_clock(femu_server_t *srv, femu_fault_plan_t *faults, femu_rc_store_t *saved[2], femu_slice_t name, femu_vclock_checkpoint_t cp) {
   int idx = find_snap_clock_slot(srv, name);
   if (idx < 0) {
-    for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
-      if (!srv->snap_clock_valid[i]) {
-        idx = (int)i;
-        break;
-      }
-    }
+    size_t free_slot = srv_first_free(srv->snap_clock_valid, FEMU_BTREE_MAX_SNAPSHOTS);
+    if (free_slot < FEMU_BTREE_MAX_SNAPSHOTS) idx = (int)free_slot;
   }
   if (idx >= 0) {
     femu_fault_destroy(srv->fault_snapshots[idx]);
@@ -730,7 +871,8 @@ static void send_http1_slice(femu_server_t *srv,
                              size_t extra_count,
                              femu_slice_t body,
                              bool keep_alive) {
-  if (c->is_control && c->cors_reply && status >= 400U && content_type != NULL && strcmp(content_type, "application/json") == 0)
+  if (srv_error_charset(c->is_control, c->cors_reply, status,
+                        content_type != NULL && strcmp(content_type, "application/json") == 0))
     content_type = "application/json; charset=utf-8";
   if (c->h2_active_rest_stream != NULL) {
     queue_h2_rest_response(srv, c, c->h2_active_rest_stream, status, content_type,
@@ -740,7 +882,7 @@ static void send_http1_slice(femu_server_t *srv,
   femu_http_header_t merged[32];
   femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
   size_t cors_count = conn_cors_headers(c, cors);
-  if (cors_count > 0U && extra_count + cors_count <= sizeof(merged) / sizeof(merged[0])) {
+  if (srv_headers_merge(extra_count, cors_count, sizeof(merged) / sizeof(merged[0]))) {
     for (size_t i = 0U; i < extra_count; i++) merged[i] = extra_headers[i];
     for (size_t i = 0U; i < cors_count; i++) merged[extra_count + i] = cors[i];
     extra_headers = merged;
@@ -798,11 +940,7 @@ static void send_conn_json_with_policy(femu_server_t *srv,
                                      const char *json_cstr,
                                      bool keep_alive, bool no_store) {
   if (srv == NULL || c == NULL || !c->active) return;
-  bool valid_origin = origin_opt.len > 0U && origin_opt.len <= 1024U;
-  for (size_t i = 0U; valid_origin && i < origin_opt.len; i++) {
-    uint8_t ch = origin_opt.ptr[i];
-    if (ch < 0x20U || ch == 0x7FU) valid_origin = false;
-  }
+  bool valid_origin = srv_echo_origin_ok(origin_opt.ptr, origin_opt.len);
   femu_http_header_t cors_hdrs[FEMU_CORS_MAX_HEADERS + 1U];
   size_t cors_cnt = conn_cors_headers(c, cors_hdrs);
   if (cors_cnt == 0U && valid_origin) {
@@ -925,18 +1063,11 @@ static route_admission_t check_route_admission(const femu_server_t *srv,
     }
   }
 
-  if (origin_count > 1U || (origin_count == 1U && !femu_origin_is_loopback(single_origin))) {
-    return ADMIT_FORBIDDEN_ORIGIN_403;
-  }
-
+  bool loopback = origin_count == 1U && femu_origin_is_loopback(single_origin);
   bool token_ok = request_token_matches(srv, req);
-  if (require_token_for_process && !token_ok) {
-    return ADMIT_UNAUTHORIZED_401;
-  }
-  if (from_browser && is_privileged && !token_ok) {
-    return ADMIT_BROWSER_TOKEN_REQUIRED_403;
-  }
-  return ADMIT_OK;
+  static const route_admission_t answers[] = {ADMIT_OK, ADMIT_UNAUTHORIZED_401, ADMIT_FORBIDDEN_ORIGIN_403,
+                                              ADMIT_BROWSER_TOKEN_REQUIRED_403};
+  return answers[srv_admission(origin_count, loopback, require_token_for_process, token_ok, from_browser, is_privileged)];
 }
 
 static bool enforce_admission_with_headers(femu_server_t *srv,
@@ -999,10 +1130,10 @@ static void rc_stream_emit_chunk(femu_server_t *srv, femu_conn_t *c, uint64_t ve
   char frame[96];
   int fn = snprintf(frame, sizeof(frame), "%s{\n  \"latestTemplateVersionNumber\": \"%" PRIu64 "\"\n}\n",
                     c->rc_stream_first ? "[" : ",\r\n", ver);
-  if (fn <= 0 || (size_t)fn >= sizeof(frame)) return;
+  if (!srv_formatted_fits((int32_t)fn, sizeof(frame))) return;
   char chunk[128];
   int cn = snprintf(chunk, sizeof(chunk), "%x\r\n%.*s\r\n", (unsigned)fn, fn, frame);
-  if (cn <= 0 || (size_t)cn >= sizeof(chunk)) return;
+  if (!srv_formatted_fits((int32_t)cn, sizeof(chunk))) return;
   if (femu_server_queue_response(srv, c, femu_slice_from_bytes((const uint8_t *)chunk, (size_t)cn),
                                  femu_slice_from_bytes(NULL, 0U))) {
     c->rc_stream_first = false;
@@ -1037,7 +1168,7 @@ void femu_server_notify_rc_streams(femu_server_t *srv) {
   for (size_t i = 0U; i < srv->max_conns; i++) {
     femu_conn_t *sc = &srv->conns[i];
     if (!sc->active || !sc->rc_stream_active) continue;
-    if (sc->rc_stream_gen != srv->remote_generation || st->head < sc->rc_stream_sent) {
+    if (srv_rc_stream_stale(sc->rc_stream_gen, srv->remote_generation, st->head, sc->rc_stream_sent)) {
       rc_stream_end(srv, sc);
       continue;
     }
@@ -1095,8 +1226,9 @@ static bool config_asks_for_storage_capability(const char *config_json) {
       const femu_json_val_t *section = femu_json_object_get(&root, femu_slice_from_cstr("appCheck"));
       if (section == NULL || section->kind != FEMU_JSON_OBJECT) section = &root;
       const femu_json_val_t *mode = femu_json_object_get(section, femu_slice_from_cstr("storageServerRequests"));
+      static const char k_capability[] = "capability";
       asked = mode != NULL && mode->kind == FEMU_JSON_STRING &&
-              femu_slice_eq(mode->u.str_val, femu_slice_from_cstr("capability"));
+              srv_bytes_eq(mode->u.str_val.ptr, mode->u.str_val.len, (const uint8_t *)k_capability, sizeof(k_capability) - 1U);
     }
   }
   femu_arena_destroy(&arena);
@@ -1126,21 +1258,24 @@ static bool init_appcheck(femu_server_t *srv, const femu_server_config_t *cfg) {
   }
   if (cfg->appcheck_targets != NULL) {
     const femu_profile_t *profile = &srv->services.profile;
-    bool development = profile->kind == FEMU_PROFILE_STRICT && !profile->production_exact;
+    bool development = srv_appcheck_development(profile->kind == FEMU_PROFILE_STRICT, profile->production_exact);
     femu_appcheck_select(srv->services.appcheck, *cfg->appcheck_targets, development);
   }
   /* The reference prepares the key before publishing a daemon with explicitly enabled App Check. */
-  if (femu_appcheck_is_served(srv->services.appcheck) && !femu_appcheck_is_implicit(srv->services.appcheck) &&
-      femu_appcheck_key_id(srv->services.appcheck) == NULL) {
+  /* femu_appcheck_key_id prepares the key, so it runs only for explicitly served App Check, as before. */
+  bool served = femu_appcheck_is_served(srv->services.appcheck);
+  bool implicit = femu_appcheck_is_implicit(srv->services.appcheck);
+  bool has_key = !served || implicit || femu_appcheck_key_id(srv->services.appcheck) != NULL;
+  if (srv_appcheck_key_missing(served, implicit, has_key)) {
     fprintf(stderr, "femu_server_init: cannot prepare the App Check signing key\n");
     return false;
   }
   /* Reference `main.rs` `child_environment` 3360-3371: the endpoint carries the capability only while Storage App
    * Check is `enforced` and server-side requests are admitted by capability. */
+  bool enforced = config_json != NULL &&
+                  femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_ENFORCED;
   srv->storage_capability_published =
-      config_json != NULL &&
-      femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_ENFORCED &&
-      config_asks_for_storage_capability(config_json);
+      srv_capability_published(config_json != NULL, enforced, enforced && config_asks_for_storage_capability(config_json));
   return true;
 }
 
@@ -1170,33 +1305,34 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
   static const char k_suffix[] = "/appCheck/observations";
   femu_slice_t p = req->path_raw;
   size_t pn = sizeof(k_prefix) - 1U, sn = sizeof(k_suffix) - 1U;
-  if (p.len < pn + sn || memcmp(p.ptr, k_prefix, pn) != 0 || memcmp(p.ptr + p.len - sn, k_suffix, sn) != 0) {
-    return false;
-  }
+  if (!srv_affixed(p.ptr, p.len, (const uint8_t *)k_prefix, pn, (const uint8_t *)k_suffix, sn)) return false;
   uint16_t status;
   const char *reason;
   femu_slice_t body;
-  if (!request_token_matches(srv, req)) {
+  bool token_ok = request_token_matches(srv, req);
+  femu_slice_t session = femu_slice_from_bytes(p.ptr + pn, p.len - pn - sn);
+  const char *project = token_ok && srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
+  uint8_t refusal = srv_observations_refusal(token_ok, project != NULL, srv_method_code(req->method.ptr, req->method.len),
+                                             femu_appcheck_is_served(srv->services.appcheck));
+  if (refusal == 1U) {
     status = 403U;
     reason = "Forbidden";
     body = femu_slice_from_cstr(
         "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : App "
         "Check observations carry privileged failure reasons and need Authorization: Bearer <control token> on every method\"}}");
   } else {
-    femu_slice_t session = femu_slice_from_bytes(p.ptr + pn, p.len - pn - sn);
-    const char *project = srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
-    if (project == NULL) {
+    if (refusal == 2U) {
       femu_server_route_reply_t reply = {0};
       (void)femu_control_session_not_found(srv, &reply, session);
       status = reply.status;
       reason = reply.reason;
       body = reply.body;
-    } else if (!femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
+    } else if (refusal == 3U) {
       status = 405U;
       reason = "Method Not Allowed";
       body = femu_slice_from_cstr(
           "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED : this route is read-only\"}}");
-    } else if (!femu_appcheck_is_served(srv->services.appcheck)) {
+    } else if (refusal == 4U) {
       status = 404U;
       reason = "Not Found";
       body = femu_slice_from_cstr(
@@ -1253,9 +1389,8 @@ static const femu_server_grpc_unary_route_fn_t k_grpc_unary_routes[] = {
 };
 
 static const femu_server_http1_route_fn_t *http1_route_table(femu_server_table_t table) {
-  if (table == FEMU_SERVER_TABLE_CONTROL_HTTP1) return k_control_http1_routes;
-  if (table == FEMU_SERVER_TABLE_DATA_HTTP1) return k_data_http1_routes;
-  return NULL;
+  static const femu_server_http1_route_fn_t *const tables[] = {k_control_http1_routes, k_data_http1_routes, NULL};
+  return tables[srv_route_table_slot(table == FEMU_SERVER_TABLE_CONTROL_HTTP1, table == FEMU_SERVER_TABLE_DATA_HTTP1)];
 }
 
 size_t femu_server_http1_route_count(femu_server_table_t table) {
@@ -1294,7 +1429,7 @@ static bool run_http1_routes(femu_server_t *srv,
     reply->reason = "Internal Server Error";
     reply->content_type = "application/json";
     if (http1_route_table(table)[i](srv, req, control_token_ok, now, reply)) {
-      if (reply->header_count > FEMU_SERVER_ROUTE_MAX_HEADERS) reply->header_count = FEMU_SERVER_ROUTE_MAX_HEADERS;
+      reply->header_count = srv_clamp(reply->header_count, FEMU_SERVER_ROUTE_MAX_HEADERS);
       return true;
     }
   }
@@ -1311,35 +1446,9 @@ typedef enum {
 
 /* Select the browser refusal format from the same raw path spelling the control routes receive. */
 static control_post_error_t control_post_error(femu_slice_t method, femu_slice_t path) {
-  static const char k_sessions[] = "/v1/sessions/";
-  static const char k_observations[] = "/appCheck/observations";
-  static const char k_snapshot_item[] = "/snapshots/";
-  static const char k_restore[] = ":restore";
-  const size_t sessions_len = sizeof(k_sessions) - 1U;
-  const size_t observations_len = sizeof(k_observations) - 1U;
-  const size_t item_len = sizeof(k_snapshot_item) - 1U;
-  const size_t restore_len = sizeof(k_restore) - 1U;
-  if (!femu_slice_eq(method, femu_slice_from_cstr("POST")) || path.len <= sessions_len ||
-      memcmp(path.ptr, k_sessions, sessions_len) != 0) {
-    return CONTROL_POST_ERROR_DEFAULT;
-  }
-  if (path.len >= sessions_len + observations_len &&
-      memcmp(path.ptr + path.len - observations_len, k_observations, observations_len) == 0) {
-    return CONTROL_POST_ERROR_OBSERVATIONS;
-  }
-  const uint8_t *name = path.ptr + sessions_len;
-  const uint8_t *action = memchr(name, '/', path.len - sessions_len);
-  if (action == NULL || action == name) return CONTROL_POST_ERROR_DEFAULT;
-  const size_t action_len = path.len - (size_t)(action - path.ptr);
-  if (femu_slice_eq(femu_slice_from_bytes(action, action_len), femu_slice_from_cstr("/snapshots"))) {
-    return CONTROL_POST_ERROR_SNAPSHOTS;
-  }
-  if (action_len > item_len + restore_len && memcmp(action, k_snapshot_item, item_len) == 0 &&
-      memcmp(action + action_len - restore_len, k_restore, restore_len) == 0 &&
-      memchr(action + item_len, '/', action_len - item_len - restore_len) == NULL) {
-    return CONTROL_POST_ERROR_SNAPSHOTS;
-  }
-  return CONTROL_POST_ERROR_DEFAULT;
+  static const control_post_error_t errors[] = {CONTROL_POST_ERROR_DEFAULT, CONTROL_POST_ERROR_OBSERVATIONS,
+                                                CONTROL_POST_ERROR_SNAPSHOTS};
+  return errors[srv_control_post_error(srv_method_code(method.ptr, method.len) == SRV_POST, path.ptr, path.len)];
 }
 
 static void clock_response(femu_server_t *srv, femu_server_route_reply_t *reply, uint16_t status,
@@ -1364,27 +1473,32 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
   femu_i128_t reading = os_monotonic_ns();
   /* Control requests decode JSON before method dispatch. Field lookups on a scalar or array find no keys. */
   femu_json_val_t jbody = {.kind = FEMU_JSON_OBJECT};
-  if (req->body.len != 0U && femu_json_parse(req->body, &srv->scratch_arena, &jbody) != FEMU_JSON_OK) {
+  bool json_bad = req->body.len != 0U && femu_json_parse(req->body, &srv->scratch_arena, &jbody) != FEMU_JSON_OK;
+  const uint8_t kind = srv_clock_op(op.ptr, op.len);
+  uint8_t refusal = srv_clock_refusal(json_bad, srv_method_code(req->method.ptr, req->method.len),
+                                      jbody.kind == FEMU_JSON_OBJECT, kind);
+  if (refusal == 1U) {
     clock_response(srv, reply, 400U, "Bad Request", "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}");
     return;
   }
-  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
+  if (refusal == 2U) {
     clock_response(srv, reply, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
     return;
   }
-  if (jbody.kind != FEMU_JSON_OBJECT && femu_slice_eq(op, femu_slice_from_cstr("resume"))) {
+  if (refusal == 3U) {
     clock_response(srv, reply, 400U, "Bad Request", "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : the body must be a JSON object\"}}");
+    return;
+  }
+  if (refusal == 4U) {
+    clock_response(srv, reply, 400U, "Bad Request",
+                   "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}");
     return;
   }
   if (jbody.kind != FEMU_JSON_OBJECT) jbody = (femu_json_val_t){.kind = FEMU_JSON_OBJECT};
   femu_vclock_t trial = srv->clock;
   femu_clock_err_t ce = FEMU_CLOCK_ERR_INVALID_INPUT;
-  const bool advance = femu_slice_eq(op, femu_slice_from_cstr("advance"));
-  const bool forward_only = femu_slice_eq(op, femu_slice_from_cstr("advanceTo"));
-  const bool set = femu_slice_eq(op, femu_slice_from_cstr("set"));
-  const bool move = advance || forward_only || set;
-  const bool preview = femu_slice_eq(op, femu_slice_from_cstr("preview"));
-  if (move || preview) {
+  const bool preview = kind == 4U;
+  if (kind <= 4U) {
     char detail[768];
     const char *error = femu_clock_plan(op, &jbody, preview, srv->scheduler.default_time_zone, &trial, reading, detail);
     if (error) {
@@ -1401,17 +1515,18 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
       return;
     }
     ce = FEMU_CLOCK_OK;
-  } else if (femu_slice_eq(op, femu_slice_from_cstr("freeze"))) {
+  } else if (kind == 5U) {
     ce = femu_vclock_freeze(&trial, reading);
-  } else if (femu_slice_eq(op, femu_slice_from_cstr("resume"))) {
+  } else {
     const femu_json_val_t *jsync =
         femu_json_object_get(&jbody, femu_slice_from_cstr("syncToRealTime"));
     const femu_json_val_t *jab =
         femu_json_object_get(&jbody, femu_slice_from_cstr("allowBackwards"));
-    if ((jsync != NULL && jsync->kind != FEMU_JSON_BOOL) ||
-        (jab != NULL && jab->kind != FEMU_JSON_BOOL)) {
+    uint8_t bad_arg = srv_clock_resume_refusal(jsync != NULL, jsync != NULL && jsync->kind == FEMU_JSON_BOOL,
+                                               jab != NULL, jab != NULL && jab->kind == FEMU_JSON_BOOL);
+    if (bad_arg != 0U) {
       clock_response(srv, reply, 400U, "Bad Request",
-                      jsync && jsync->kind != FEMU_JSON_BOOL
+                      bad_arg == 1U
                           ? "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : syncToRealTime must be a boolean\"}}"
                           : "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : allowBackwards must be a boolean\"}}");
       return;
@@ -1431,13 +1546,6 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
         return;
       }
     }
-  } else if (femu_slice_eq(op, femu_slice_from_cstr("runDue"))) {
-    clock_response(srv, reply, 400U, "Bad Request",
-                   "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}");
-    return;
-  } else {
-    clock_response(srv, reply, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
-    return;
   }
 
   if (ce == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
@@ -1491,10 +1599,11 @@ static bool rest_has_prefix(femu_slice_t value, const char *prefix) {
 
 /* The shared HTTP adapter parses a nonempty body before dispatch. Form submissions are Auth-only. */
 static bool reject_rest_json(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req, bool control) {
-  if (req->body.len == 0U) return false;
   femu_slice_t type = {0};
   (void)femu_http1_get_header(req, "content-type", &type);
-  if (!control && rest_has_prefix(type, "application/x-www-form-urlencoded")) return false;
+  if (!srv_rest_json_checked(req->body.len, control, rest_has_prefix(type, "application/x-www-form-urlencoded"))) {
+    return false;
+  }
   femu_serde_diag_t diagnostic;
   if (femu_serde_json_validate(req->body, &diagnostic)) return false;
   bool v2 = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/v2/") ||
@@ -2119,7 +2228,7 @@ typedef struct {
 static bool collect_clear_keys_cb(femu_slice_t key, femu_slice_t val, void *user_ctx) {
   (void)val;
   clear_batch_ctx_t *ctx = (clear_batch_ctx_t *)user_ctx;
-  if (ctx->count >= 64U) return false;
+  if (srv_clear_batch_full(ctx->count)) return false;
   uint8_t *kcopy = (uint8_t *)femu_arena_alloc(ctx->arena, key.len > 0U ? key.len : 1U);
   if (kcopy == NULL) {
     ctx->oom = true;
@@ -2127,7 +2236,7 @@ static bool collect_clear_keys_cb(femu_slice_t key, femu_slice_t val, void *user
   }
   if (key.len > 0U) memcpy(kcopy, key.ptr, key.len);
   ctx->keys[ctx->count++] = femu_slice_from_bytes(kcopy, key.len);
-  return ctx->count < 64U;
+  return !srv_clear_batch_full(ctx->count);
 }
 
 static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_slice_t db) {
@@ -2135,7 +2244,7 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_s
   char pfx_end[256];
   int n = snprintf(pfx, sizeof(pfx), "projects/%.*s/databases/%.*s/documents/",
                    (int)proj.len, (const char *)proj.ptr, (int)db.len, (const char *)db.ptr);
-  if (n <= 0 || (size_t)n >= sizeof(pfx)) return false;
+  if (!srv_formatted_fits((int32_t)n, sizeof(pfx))) return false;
   memcpy(pfx_end, pfx, (size_t)n + 1U);
   pfx_end[n - 1] = '0'; /* `'/' + 1 == '0'` (`0x2F -> 0x30`) */
 
@@ -2193,23 +2302,18 @@ static bool refuse_remote_firestore_change(femu_server_t *srv, femu_conn_t *c, c
 static bool is_privileged_data_route(const femu_http1_req_t *req,
                                      femu_wire_err_t pe,
                                      const femu_rest_path_t *rp) {
-  if (is_shared_gcs_route(req)) return true;
-  if (pe != FEMU_WIRE_OK) {
-    return false;
-  }
-  if (femu_slice_eq(rp->custom_method, femu_slice_from_cstr("securityRules"))) {
-    return true;
-  }
+  static const char k_rules[] = "securityRules", k_emulator[] = "emulator";
+  bool shared = is_shared_gcs_route(req);
+  bool parsed = !shared && pe == FEMU_WIRE_OK;
   /* Match ALL `/emulator/...` routes on decoded `rp->segments` (identical to `femu_auth_dispatch_http1`
    * and `clear_scoped_documents`), preventing percent-encoded bypasses such as `/%65mulator/v1/projects/...`! */
-  if (rp->segment_count >= 1U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("emulator"))) {
-    return true;
-  }
-  /* Every Admin route of Identity Toolkit (`femu_auth_is_admin_route`): the owner credential's. */
-  if (femu_auth_is_admin_route(rp)) {
-    return true;
-  }
-  return false;
+  return srv_privileged_route(
+      shared, parsed,
+      parsed && srv_bytes_eq(rp->custom_method.ptr, rp->custom_method.len, (const uint8_t *)k_rules, sizeof(k_rules) - 1U),
+      parsed && rp->segment_count >= 1U &&
+          srv_bytes_eq(rp->segments[0].ptr, rp->segments[0].len, (const uint8_t *)k_emulator, sizeof(k_emulator) - 1U),
+      /* Every Admin route of Identity Toolkit (`femu_auth_is_admin_route`): the owner credential's. */
+      parsed && femu_auth_is_admin_route(rp));
 }
 
 /* The request's `Origin` as the reference classifies it (`loopback.rs`, `parse_origin_headers`): forbidden when there is
@@ -2268,9 +2372,10 @@ static void send_cors_preflight(femu_server_t *srv, femu_conn_t *c, const femu_h
 static bool prepare_data_request(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req,
                                  bool privileged, femu_http1_req_t *out) {
   *out = *req;
-  if (!privileged) return true;
-  if (!enforce_admission_or_reply(srv, c, req, false, true)) return false;
-  if (request_token_matches(srv, req)) {
+  bool admitted = privileged && enforce_admission_or_reply(srv, c, req, false, true);
+  uint8_t step = srv_data_request(privileged, admitted, admitted && request_token_matches(srv, req));
+  if (step == 1U) return false;
+  if (step == 2U) {
     for (size_t hi = 0U; hi < out->header_count; hi++) {
       if (hdr_name_ieq(out->headers[hi].name, "authorization")) {
         out->headers[hi].value = femu_slice_from_cstr("Bearer owner");
@@ -2576,9 +2681,12 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
 
 static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   bool ka = req->keep_alive;
-  if (femu_slice_eq(req->path_raw, femu_slice_from_cstr("/internal/setRules")) &&
-      !femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
-    if (c->remote_peer && femu_slice_eq(req->method, femu_slice_from_cstr("PUT"))) {
+  static const char k_set_rules[] = "/internal/setRules";
+  uint8_t gate = srv_set_rules_gate(
+      srv_bytes_eq(req->path_raw.ptr, req->path_raw.len, (const uint8_t *)k_set_rules, sizeof(k_set_rules) - 1U),
+      srv_method_code(req->method.ptr, req->method.len), c->remote_peer);
+  if (gate != 0U) {
+    if (gate == 1U) {
       send_http1_json(srv, c, 403U, "Forbidden",
                       "{\"message\":\"this route answers loopback peers only: network.allowNonLoopbackHosts exposes the emulators, not rule loading\"}", ka);
       return;
@@ -2701,7 +2809,8 @@ static bool pb_extract_field1_string(femu_slice_t pb,
       return false;
     }
     pos = next;
-    if (fno == 1U && wtype == 2U) {
+    uint8_t kind = srv_field1_kind(fno, wtype);
+    if (kind == 0U) {
       uint32_t pfirst = 0U, plast = 0U;
       if (FemuPbWire_pb_read_len_delim(
               (uint8_t *)(uintptr_t)pb.ptr, limit, pos, limit, &pfirst, &plast) != 0U) {
@@ -2709,7 +2818,7 @@ static bool pb_extract_field1_string(femu_slice_t pb,
       }
       *out_name = femu_slice_from_bytes(pb.ptr + pfirst, (size_t)(plast - pfirst));
       pos = plast;
-    } else if (fno == 1U) {
+    } else if (kind == 1U) {
       return false;
     } else {
       uint32_t snext = 0U;
@@ -2723,15 +2832,6 @@ static bool pb_extract_field1_string(femu_slice_t pb,
   return true;
 }
 
-static size_t pb_write_varint(uint8_t *dst, uint64_t v) {
-  size_t n = 0U;
-  while (v >= 0x80ULL) {
-    dst[n++] = (uint8_t)(0x80U | (v & 0x7FU));
-    v >>= 7U;
-  }
-  dst[n++] = (uint8_t)v;
-  return n;
-}
 
 /* Encode a stored top-level JSON object into `google.firestore.v1.Document` (`1: name`, `2: fields`
  * map of scalar `Value`s). Returns `false` if the JSON contains nested arrays/objects (reserved for
@@ -3124,8 +3224,8 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
   femu_slice_t message = femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len);
-  bool production_scope =
-      c->product_port == 0U && (srv->services.profile.kind == FEMU_PROFILE_STRICT || srv->services.profile.enforce_limits);
+  bool production_scope = srv_grpc_production_scope(c->product_port != 0U, srv->services.profile.kind == FEMU_PROFILE_STRICT,
+                                                    srv->services.profile.enforce_limits);
   bool sent;
   if (production_scope) {
     femu_slice_t initial;
@@ -3275,11 +3375,11 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     /* A product's streams are its own: the session reset is Firestore's. */
-    if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C || oc->product_port != 0U) continue;
+    if (!srv_firestore_h2(oc->active, oc->proto == FEMU_CONN_PROTO_H2C, oc->product_port != 0U)) continue;
     bool touched = false;
     for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
-      if (ost->active && ost->is_bidi && !ost->bidi_close_after_data) {
+      if (srv_bidi_abortable(ost->active, ost->is_bidi, ost->bidi_close_after_data)) {
         /* Preserve exact gRPC Length-Prefixed-Message boundary even across `memmove` compactions:
          * - `resp_frame_rem == 0` means no message is partially emitted on the wire -> release
          *   `resp_wire` immediately so `ABORTED` trailers flush even when peer window is 0!
@@ -3287,8 +3387,7 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
          *   message -> drop all subsequent unsent messages (`resp_wire_len = pos + resp_frame_rem`)
          *   so `try_flush_h2_stream_response` completes that frame and then sends `ABORTED`! */
         if (ost->resp_wire != NULL) {
-          if (ost->resp_frame_rem == 0U ||
-              ost->resp_frame_rem > ost->resp_wire_len - ost->resp_wire_pos) {
+          if (srv_abort_drops_output(ost->resp_frame_rem, ost->resp_wire_len, ost->resp_wire_pos)) {
             h2_stream_release_resp_wire(srv, ost);
           } else {
             ost->resp_wire_len = ost->resp_wire_pos + ost->resp_frame_rem;
@@ -3316,10 +3415,11 @@ static bool refresh_listen_stream(femu_server_t *srv, femu_conn_t *c, femu_h2_st
   if (!femu_services_listen_stream_sync_to(&srv->services, st->listen_state, now, &srv->scratch_arena,
                                           &status, &message, &framed, &len, &sink)) return false;
   if (close_dropped_request(srv, c)) return true;
-  if (status != FEMU_GRPC_OK) {
+  uint8_t output_step = srv_listen_output(status == FEMU_GRPC_OK, len);
+  if (output_step == 1U) {
     free(framed);
     close_bidi_stream_with_status(srv, c, st, status, message);
-  } else if (len) {
+  } else if (output_step == 2U) {
     queue_framed_grpc_or_wait_window(srv, c, st, framed, len);
   } else {
     free(framed);
@@ -3344,12 +3444,12 @@ static size_t expire_h2_listen_streams(femu_server_t *srv, bool force_all, femu_
   size_t expired = 0U;
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
-    if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C) continue;
+    if (!srv_live_h2(oc->active, oc->proto == FEMU_CONN_PROTO_H2C)) continue;
     bool touched = false;
     for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
-      if (!ost->active || !ost->is_bidi || !ost->bidi_is_listen ||
-          ost->bidi_close_after_data || ost->listen_state == NULL) {
+      if (!srv_listen_expirable(ost->active, ost->is_bidi, ost->bidi_is_listen, ost->bidi_close_after_data,
+                                ost->listen_state != NULL)) {
         continue;
       }
       bool due = force_all ? femu_services_listen_stream_is_end_user(ost->listen_state)
@@ -3371,12 +3471,12 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
   femu_fs_webchannel_notify(srv, now);
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
-    if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C) continue;
+    if (!srv_live_h2(oc->active, oc->proto == FEMU_CONN_PROTO_H2C)) continue;
     bool touched = false;
     for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
-      if (!ost->active || !ost->is_bidi || !ost->bidi_is_listen ||
-          ost->bidi_close_after_data || ost->listen_state == NULL) {
+      if (!srv_listen_expirable(ost->active, ost->is_bidi, ost->bidi_is_listen, ost->bidi_close_after_data,
+                                ost->listen_state != NULL)) {
         continue;
       }
       if (femu_listen_defer_refresh(ost->resp_wire_pos, ost->resp_wire_len, ost->listen_backlog != NULL)) {
@@ -3437,10 +3537,10 @@ void femu_server_grpc_stream_notify(femu_server_t *srv, const femu_grpc_stream_r
   if (srv == NULL || route == NULL || route->on_notify == NULL) return;
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
-    if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C || oc->product_port == 0U) continue;
+    if (!srv_product_h2(oc->active, oc->proto == FEMU_CONN_PROTO_H2C, oc->product_port != 0U)) continue;
     for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
-      if (!ost->active || ost->route != route || ost->bidi_close_after_data) continue;
+      if (!srv_stream_notified(ost->active, ost->route == route, ost->bidi_close_after_data)) continue;
       femu_grpc_stream_ref_t ref = {(uint32_t)ci, oc->gen, ost->sid};
       route->on_notify(srv, ref, ost->route_state);
     }
@@ -3451,8 +3551,7 @@ static bool is_valid_grpc_content_type(const char *ct, size_t len) {
   if (len < 16U || memcmp(ct, "application/grpc", 16U) != 0) {
     return false;
   }
-  if (len == 16U) return true;
-  return ct[16] == '+' || ct[16] == ';';
+  return grpc_content_type_rest_ok(len, len > 16U ? (uint8_t)ct[16] : 0U);
 }
 
 /* The stream-level refusals of what a bidi stream received (an exhausted buffer, an oversized
@@ -3658,6 +3757,25 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
   }
 }
 
+/* The HEADERS frames of a REST answer and a copy of its body (NULL when empty); false when either cannot be made. */
+static bool encode_rest_answer(const femu_conn_t *c, const femu_h2_stream_t *st, uint16_t status, const char *content_type,
+                               const femu_http_header_t *extra_headers, size_t extra_count, femu_slice_t body,
+                               uint8_t **hdr_frames, size_t *hdr_frames_len, uint8_t **body_copy) {
+  if (!femu_h2_encode_rest_headers_frames(st->sid, status, content_type, extra_headers, extra_count,
+                                          body.len, c->h2_peer_max_frame_size, hdr_frames, hdr_frames_len)) {
+    return false;
+  }
+  if (body.len == 0U) return true;
+  *body_copy = (uint8_t *)malloc(body.len);
+  if (*body_copy == NULL) {
+    free(*hdr_frames);
+    *hdr_frames = NULL;
+    return false;
+  }
+  memcpy(*body_copy, body.ptr, body.len);
+  return true;
+}
+
 static void queue_h2_rest_response(femu_server_t *srv,
                                    femu_conn_t *c,
                                    femu_h2_stream_t *st,
@@ -3673,24 +3791,13 @@ static void queue_h2_rest_response(femu_server_t *srv,
    * may borrow slices from `st->rest_hdr_blob` (e.g., echoed `Origin` or CORS requested headers). */
   uint8_t *hdr_frames = NULL;
   size_t hdr_frames_len = 0U;
-  if (!femu_h2_encode_rest_headers_frames(st->sid, status, content_type, extra_headers, extra_count,
-                                          body.len, c->h2_peer_max_frame_size, &hdr_frames, &hdr_frames_len)) {
+  uint8_t *body_copy = NULL;
+  if (!encode_rest_answer(c, st, status, content_type, extra_headers, extra_count, body, &hdr_frames, &hdr_frames_len,
+                          &body_copy)) {
     uint32_t sid = st->sid;
     h2_stream_free(srv, st);
     send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
     return;
-  }
-  uint8_t *body_copy = NULL;
-  if (body.len > 0U) {
-    body_copy = (uint8_t *)malloc(body.len);
-    if (body_copy == NULL) {
-      free(hdr_frames);
-      uint32_t sid = st->sid;
-      h2_stream_free(srv, st);
-      send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
-      return;
-    }
-    memcpy(body_copy, body.ptr, body.len);
   }
 
   /* Release request input storage and transport budget before adopting response payload. */
@@ -3713,19 +3820,15 @@ static void queue_h2_rest_response(femu_server_t *srv,
 static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   femu_arena_reset_state(&srv->scratch_arena);
   /* RFC 9113 section 8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly. */
-  if (st->has_content_length && st->total_data_seen != st->expected_content_length) {
+  uint8_t refusal = srv_h2_rest_refusal(st->has_content_length, st->total_data_seen, st->expected_content_length,
+                                        st->rest_req != NULL, st->data_oom, st->data_overflow);
+  if (refusal == 1U || refusal == 2U) {
     uint32_t sid = st->sid;
     h2_stream_free(srv, st);
-    send_h2_rst_stream(srv, c, sid, FEMU_H2_PROTOCOL_ERROR);
+    send_h2_rst_stream(srv, c, sid, refusal == 1U ? FEMU_H2_PROTOCOL_ERROR : FEMU_H2_INTERNAL_ERROR);
     return;
   }
-  if (st->rest_req == NULL) {
-    uint32_t sid = st->sid;
-    h2_stream_free(srv, st);
-    send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
-    return;
-  }
-  if (st->data_oom) {
+  if (refusal == 3U) {
     femu_http_header_t cors[FEMU_CORS_MAX_HEADERS + 1U];
     size_t cn = with_cors_headers(cors, request_origin(st->rest_req));
     cors[cn].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
@@ -3735,7 +3838,7 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
         femu_slice_from_cstr("{\"error\":{\"code\":503,\"message\":\"too many concurrent Firestore REST requests\",\"status\":\"RESOURCE_EXHAUSTED\"}}"));
     return;
   }
-  if (st->data_overflow) {
+  if (refusal == 4U) {
     femu_http_header_t cors[FEMU_CORS_MAX_HEADERS + 1U];
     size_t cn = with_cors_headers(cors, request_origin(st->rest_req));
     cors[cn].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
@@ -3756,27 +3859,31 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
 
 static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   femu_arena_reset_state(&srv->scratch_arena);
-  if (st->data_oom) {
+  /* RFC 9113 §8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly */
+  uint8_t method = srv_method_code((const uint8_t *)st->method, st->method_len);
+  uint8_t refusal = srv_grpc_unary_refusal(st->data_oom, st->data_overflow, st->has_content_length, st->total_data_seen,
+                                           st->expected_content_length, method,
+                                           method == SRV_POST && is_valid_grpc_content_type(st->content_type, st->content_type_len));
+  if (refusal == 1U) {
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_RESOURCE_EXHAUSTED, "resource exhausted");
     return;
   }
-  if (st->data_overflow) {
+  if (refusal == 2U) {
     send_trailers_only_and_close_stream(
         srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
         "Request payload size exceeds the limit: 11534336 bytes.");
     return;
   }
-  /* RFC 9113 §8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly */
-  if (st->has_content_length && st->total_data_seen != st->expected_content_length) {
+  if (refusal == 3U) {
     send_h2_rst_stream(srv, c, st->sid, FEMU_H2_PROTOCOL_ERROR);
     h2_stream_free(srv, st);
     return;
   }
-  if (st->method_len != 4U || memcmp(st->method, "POST", 4U) != 0) {
+  if (refusal == 4U) {
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "gRPC requires :method POST");
     return;
   }
-  if (!is_valid_grpc_content_type(st->content_type, st->content_type_len)) {
+  if (refusal == 5U) {
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "invalid content-type");
     return;
   }
@@ -3785,19 +3892,20 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   femu_slice_t pb_msg;
   size_t consumed = 0U;
   femu_wire_err_t ge = femu_grpc_parse_message(grpc_in, &pb_msg, &consumed);
-
-  if (ge == FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL) {
+  uint8_t frame = srv_grpc_frame_refusal(ge == FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL, ge == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE,
+                                         ge == FEMU_WIRE_OK, consumed == grpc_in.len);
+  if (frame == 1U) {
     send_trailers_only_and_close_stream(
         srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "compressed gRPC messages are not supported");
     return;
   }
-  if (ge == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
+  if (frame == 2U) {
     send_trailers_only_and_close_stream(
         srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
         "Request payload size exceeds the limit: 11534336 bytes.");
     return;
   }
-  if (ge != FEMU_WIRE_OK || consumed != grpc_in.len) {
+  if (frame == 3U) {
     send_trailers_only_and_close_stream(
         srv, c, st, FEMU_GRPC_INTERNAL, "malformed gRPC message frame");
     return;
@@ -3898,7 +4006,7 @@ static bool capture_grpc_appcheck(femu_grpc_appcheck_context_t *context, const f
     if (++context->value_count == 2U) return true;
     value = hdrs->extras[i].value;
   }
-  if (value.len == 0U || value.len > FEMU_APPCHECK_MAX_TOKEN_BYTES) return true;
+  if (!srv_token_len_ok(value.len, FEMU_APPCHECK_MAX_TOKEN_BYTES)) return true;
   context->value = malloc(value.len);
   if (!context->value) return false;
   memcpy(context->value, value.ptr, value.len);
@@ -4149,7 +4257,7 @@ static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c) {
     femu_h2_stream_t *st = &c->h2_streams[i];
     /* A stream whose write is held takes no more input until it is answered (flow control holds the
      * client back, as the reference's unread inbound stream does). */
-    if (st->active && !st->end_stream_seen && !st->paused_tx_lock && st->consumed_pending > 0U) {
+    if (srv_stream_replenishes(st->active, st->end_stream_seen, st->paused_tx_lock, st->consumed_pending)) {
       uint32_t sinc = st->consumed_pending;
       st->consumed_pending = 0U;
       st->local_window += (int64_t)sinc;
@@ -4205,26 +4313,26 @@ static bool h2_discard_field_block(femu_server_t *srv, femu_conn_t *c, uint32_t 
 
 /* `FEMU_H2_CLIENT_SID_GAPS` ranges of client stream ids the client skipped (never opened) are remembered, so a HEADERS
  * frame that tries to open one of them late is told from one on a stream that has closed. */
+_Static_assert(FEMU_H2_CLIENT_SID_GAPS == 8U, "h2_gap_next steps a ring of 8 records");
 static void h2_note_skipped_sids(femu_conn_t *c, uint32_t new_sid) {
-  uint32_t lo = c->h2_last_client_sid == 0U ? 1U : c->h2_last_client_sid + 2U;
+  uint32_t lo = h2_gap_low(c->h2_last_client_sid);
   if (new_sid <= lo) return;
   c->h2_sid_gaps[c->h2_sid_gap_next].lo = lo;
   c->h2_sid_gaps[c->h2_sid_gap_next].hi = new_sid - 2U;
-  c->h2_sid_gap_next = (uint8_t)((c->h2_sid_gap_next + 1U) % FEMU_H2_CLIENT_SID_GAPS);
+  c->h2_sid_gap_next = h2_gap_next(c->h2_sid_gap_next);
   if (c->h2_sid_gap_count < FEMU_H2_CLIENT_SID_GAPS) c->h2_sid_gap_count++;
 }
 
 static bool h2_sid_never_opened(const femu_conn_t *c, uint32_t sid) {
   for (uint8_t i = 0U; i < c->h2_sid_gap_count; i++) {
-    if (sid >= c->h2_sid_gaps[i].lo && sid <= c->h2_sid_gaps[i].hi) return true;
+    if (h2_sid_in_gap(sid, c->h2_sid_gaps[i].lo, c->h2_sid_gaps[i].hi)) return true;
   }
   return false;
 }
 
 /* The stream a HEADERS or PRIORITY frame's priority fields make `sid` depend on (the exclusive bit dropped). */
 static uint32_t h2_priority_dependency(const uint8_t *fields) {
-  return (((uint32_t)(fields[0] & 0x7FU)) << 24U) | (((uint32_t)fields[1]) << 16U) | (((uint32_t)fields[2]) << 8U) |
-         (uint32_t)fields[3];
+  return h2_priority_stream(fields[0], fields[1], fields[2], fields[3]);
 }
 
 static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
@@ -4684,39 +4792,35 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
 
 static size_t storage_http_body_cap(const femu_server_t *srv) {
   const femu_profile_t *p = &srv->services.profile;
-  size_t overhead = p->storage_max_object_bytes == 0U ? 65536U : 4U * 1024U * 1024U;
-  return (size_t)femu_storage_object_limit(p) + overhead;
+  return (size_t)femu_storage_object_limit(p) + (size_t)srv_body_overhead((uint64_t)p->storage_max_object_bytes);
 }
 
 static bool storage_reserve_body(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
-  femu_slice_t length;
-  size_t wanted = req->body_chunked ? req->chunked_decoded_len : req->body.len;
-  if (femu_http1_get_header(req, "content-length", &length)) {
-    /* The wire parser has already validated this field and the per-request cap. */
-    wanted = 0U;
-    for (size_t i = 0U; i < length.len; i++) wanted = wanted * 10U + (size_t)(length.ptr[i] - '0');
-  }
-  if (wanted <= c->storage_body_reservation) return true;
-  uint64_t configured = srv->services.profile.storage_buffered_body_budget_bytes;
-  size_t limit = configured == 0U ? 1024U * 1024U * 1024U : (size_t)configured;
-  if (wanted > limit) return false;
-  size_t target = (size_t)femu_storage_http_budget_target((uint64_t)wanted, (uint64_t)limit);
-  size_t add = target - c->storage_body_reservation;
-  if (add > limit - srv->storage_buffered_body_bytes) return false;
-  srv->storage_buffered_body_bytes += add;
-  c->storage_body_reservation = target;
-  return true;
+  femu_slice_t length = femu_slice_from_bytes(NULL, 0U);
+  /* The wire parser has already validated Content-Length and the per-request cap. */
+  bool has_length = femu_http1_get_header(req, "content-length", &length);
+  uint64_t wanted = srv_body_wanted(req->body_chunked, (uint64_t)req->chunked_decoded_len, (uint64_t)req->body.len,
+                                    has_length, length.ptr, length.len);
+  uint64_t target = 0U, add = 0U;
+  bool ok = srv_storage_reserve(wanted, (uint64_t)c->storage_body_reservation,
+                                srv->services.profile.storage_buffered_body_budget_bytes,
+                                (uint64_t)srv->storage_buffered_body_bytes, &target, &add);
+  srv->storage_buffered_body_bytes += (size_t)add; /* 0 and the same reservation when nothing changes */
+  c->storage_body_reservation = (size_t)target;
+  return ok;
 }
 
 
 /* Compact the pipeline before reclaiming storage that belonged to the consumed request. */
 static void consume_http1_request(femu_conn_t *c, size_t consumed, bool storage) {
+  memset(&c->http1_chunk_resume, 0, sizeof(c->http1_chunk_resume));
   size_t rest = c->rlen - consumed;
   if (rest > 0U) memmove(c->rbuf, c->rbuf + consumed, rest);
   c->rlen = rest;
   const size_t retained_cap = 65536U;
-  if (!storage || c->rcap <= retained_cap || rest > retained_cap) return;
-  if (rest == 0U) {
+  uint32_t action = server_rbuf_after(storage, c->rcap, rest, retained_cap);
+  if (action == 0U) return;
+  if (action == 1U) {
     free(c->rbuf);
     c->rbuf = NULL;
     c->rcap = 0U;
@@ -4734,20 +4838,8 @@ static void consume_http1_request(femu_conn_t *c, size_t consumed, bool storage)
 
 static bool is_storage_http1_head(const femu_server_t *srv, const uint8_t *buf, size_t len) {
   /* The shared listener must use its ordinary body budget and dispatch when Storage was excluded. */
-  if (srv->services.storage_disabled) return false;
-  size_t sp = request_method_end(buf, len < 16U ? len : 16U, 0U);
-  if (sp >= len || buf[sp] != ' ') return false;
-  const uint8_t *p = buf + sp + 1U;
-  size_t rem = len - (sp + 1U);
-  if (rem >= 3U && memcmp(p, "/v0", 3U) == 0 &&
-      (rem == 3U || p[3] == '/' || p[3] == '?' || p[3] == ' ')) {
-    return true;
-  }
-  if (rem >= 3U && memcmp(p, "/b/", 3U) == 0) return true;
-  if (rem >= 14U && memcmp(p, "/storage/v1/b/", 14U) == 0) return true;
-  if (rem >= 21U && memcmp(p, "/upload/storage/v1/b/", 21U) == 0) return true;
-  if (rem >= 23U && memcmp(p, "/download/storage/v1/b/", 23U) == 0) return true;
-  return false;
+  return !srv->services.storage_disabled &&
+         srv_storage_head(buf, len, request_method_end(buf, srv_clamp(len, 16U), 0U));
 }
 
 /* `PUT /internal/setRules`, with or without a query: the one route of the Storage port that replaces the ruleset. */
@@ -4803,16 +4895,16 @@ static bool remote_control_path(femu_slice_t path) {
 femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
                                         femu_http1_req_t *req) {
   femu_slice_t input = femu_slice_from_bytes(c->rbuf, c->rlen);
-  femu_wire_err_t we = femu_http1_parse_request_with_policy(input, max_body_bytes, &srv->host_policy, accept_chunked,
-                                                            &c->http1_origin, req);
+  femu_wire_err_t we = femu_http1_parse_request_resumable(input, max_body_bytes, &srv->host_policy, accept_chunked,
+                                                          &c->http1_origin, &c->http1_chunk_resume, req);
   if (we != FEMU_WIRE_ERR_OOM || c->http1_origin.needed == 0U || c->http1_origin.bytes != NULL) return we;
   /* Allocated once at the head limit, which bounds every origin-form, so the bytes never move while a request parsed
    * from this connection, or a copy of one, still points into them. */
   c->http1_origin.bytes = malloc(FEMU_HTTP1_MAX_HEADER_BYTES);
   if (c->http1_origin.bytes == NULL) return FEMU_WIRE_ERR_OOM;
   c->http1_origin.cap = FEMU_HTTP1_MAX_HEADER_BYTES;
-  return femu_http1_parse_request_with_policy(input, max_body_bytes, &srv->host_policy, accept_chunked,
-                                              &c->http1_origin, req);
+  return femu_http1_parse_request_resumable(input, max_body_bytes, &srv->host_policy, accept_chunked,
+                                            &c->http1_origin, &c->http1_chunk_resume, req);
 }
 
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
@@ -5094,11 +5186,11 @@ void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {
     return;
   }
   femu_server_sync_conn_events(srv, c);
-  if (!c->paused_fn_proxy && !c->paused_await_idle && !c->paused_tx_lock && !webchannel_input_paused(c) &&
-      !c->close_after_write && c->rlen > 0U) {
+  if (srv_resume_drains(c->paused_fn_proxy, c->paused_await_idle, c->paused_tx_lock, webchannel_input_paused(c),
+                        c->close_after_write, c->rlen > 0U)) {
     drain_http1_buffer(srv, c);
   }
-  if (c->active && (c->wpos < c->wlen || c->close_after_write || c->peer_eof)) {
+  if (srv_resume_flushes(c->active, c->wpos < c->wlen, c->close_after_write, c->peer_eof)) {
     conn_flush_writes(srv, c);
   }
 }
@@ -5289,7 +5381,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
 static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool is_functions_port,
                        bool is_storage_port, uint8_t product_slot, size_t hosting_slot) {
   const femu_product_ops_t *ops = product_slot != 0U ? srv->product_ops[product_slot - 1U] : NULL;
-  size_t quota = ops != NULL ? (ops->max_conns != 0U ? ops->max_conns : FEMU_PRODUCT_DEFAULT_MAX_CONNS)
+  size_t quota = ops != NULL ? (size_t)srv_or_default(ops->max_conns, FEMU_PRODUCT_DEFAULT_MAX_CONNS)
                              : srv->shared_max_conns;
   for (size_t batch = 0U; batch < 16U; batch++) {
     bool remote;
@@ -5306,7 +5398,7 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
         slot = &srv->conns[i];
       }
     }
-    if (slot == NULL || in_use >= quota) {
+    if (!srv_accept_admits(slot != NULL, in_use, quota)) {
       close(cfd);
       continue;
     }
@@ -5320,10 +5412,10 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     slot->is_functions_port = is_functions_port || hosting_slot != 0;
     slot->is_storage_port = is_storage_port;
     if (is_storage_port) slot->storage_response_cap = (size_t)femu_storage_object_limit(&srv->services.profile);
-    slot->proto = (is_control || slot->is_functions_port || is_storage_port) ? FEMU_CONN_PROTO_HTTP1
-                                                                       : FEMU_CONN_PROTO_NEED_MORE;
+    slot->proto = srv_accept_http1(is_control, slot->is_functions_port, is_storage_port) ? FEMU_CONN_PROTO_HTTP1
+                                                                                     : FEMU_CONN_PROTO_NEED_MORE;
     slot->gen = ++srv->next_conn_gen;
-    slot->h2_stream_cap = (ops != NULL && ops->h2_max_streams != 0U) ? ops->h2_max_streams : srv->h2_max_streams;
+    slot->h2_stream_cap = (uint32_t)srv_or_default(ops != NULL ? ops->h2_max_streams : 0U, srv->h2_max_streams);
     if (ops != NULL) {
       slot->product_port = product_slot;
       if (!femu_product_port_on_accept(srv, slot, product_slot - 1U)) {
@@ -5344,19 +5436,20 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
 /* The pool: the shared ports' connections and each enabled product port's quota (all on the heap, so a large pool
  * costs only what its connections touch). False for a limit past its bound or a product port without handlers. */
 static bool init_conn_pool(femu_server_t *srv, const femu_server_config_t *cfg) {
-  size_t shared = cfg->max_conns != 0U ? cfg->max_conns : FEMU_SERVER_MAX_CONNS;
-  uint32_t h2_streams = cfg->h2_max_concurrent_streams != 0U ? cfg->h2_max_concurrent_streams
-                                                             : FEMU_H2_MAX_CONCURRENT_STREAMS;
-  if (shared > FEMU_SERVER_MAX_CONNS_LIMIT || h2_streams > FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT) return false;
+  _Static_assert(FEMU_SERVER_MAX_CONNS_LIMIT == 4096U && FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT == 256U,
+                 "srv_pool_limits_ok spells these limits out");
+  size_t shared = (size_t)srv_or_default(cfg->max_conns, FEMU_SERVER_MAX_CONNS);
+  uint32_t h2_streams = (uint32_t)srv_or_default(cfg->h2_max_concurrent_streams, FEMU_H2_MAX_CONCURRENT_STREAMS);
+  if (!srv_pool_limits_ok(shared, h2_streams)) return false;
   size_t pool = shared;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     const femu_server_product_port_t *pp = &cfg->product_ports[i];
     if (!pp->enabled) continue;
-    if (pp->ops == NULL || pp->ops->on_request == NULL || pp->ops->max_conns > FEMU_SERVER_MAX_CONNS_LIMIT ||
-        pp->ops->h2_max_streams > FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT) {
+    if (!srv_product_port_ok(pp->ops != NULL, pp->ops != NULL && pp->ops->on_request != NULL,
+                             pp->ops != NULL ? pp->ops->max_conns : 0U, pp->ops != NULL ? pp->ops->h2_max_streams : 0U)) {
       return false;
     }
-    pool += pp->ops->max_conns != 0U ? pp->ops->max_conns : FEMU_PRODUCT_DEFAULT_MAX_CONNS;
+    pool += (size_t)srv_or_default(pp->ops->max_conns, FEMU_PRODUCT_DEFAULT_MAX_CONNS);
   }
   srv->conns = (femu_conn_t *)calloc(pool, sizeof(femu_conn_t));
   if (srv->conns == NULL) return false;
@@ -5370,15 +5463,13 @@ static bool init_conn_pool(femu_server_t *srv, const femu_server_config_t *cfg) 
 /* Opens the enabled product ports after the shared ones (reference `daemon.rs` binds each product's address only
  * when the product is enabled) and makes each product's context. */
 static const char *product_host(const femu_server_config_t *cfg, size_t index) {
-  switch (index) {
-    case FEMU_PRODUCT_DATABASE: return cfg->hosts.database;
-    case FEMU_PRODUCT_PUBSUB: return cfg->hosts.pubsub;
-    case FEMU_PRODUCT_TASKS: return cfg->hosts.tasks;
-    case FEMU_PRODUCT_EVENTARC: return cfg->hosts.eventarc;
-    case FEMU_UI_PRODUCT_SLOT: return cfg->hosts.ui;
-    case FEMU_HUB_SLOT: return cfg->hosts.hub;
-    default: return NULL;
-  }
+  /* One slot per product port and an empty one past the last for any other index. */
+  const char *hosts[FEMU_HUB_SLOT + 2U] = {
+      [FEMU_PRODUCT_DATABASE] = cfg->hosts.database, [FEMU_PRODUCT_PUBSUB] = cfg->hosts.pubsub,
+      [FEMU_PRODUCT_TASKS] = cfg->hosts.tasks,       [FEMU_PRODUCT_EVENTARC] = cfg->hosts.eventarc,
+      [FEMU_UI_PRODUCT_SLOT] = cfg->hosts.ui,        [FEMU_HUB_SLOT] = cfg->hosts.hub,
+  };
+  return hosts[srv_clamp(index, FEMU_HUB_SLOT + 1U)];
 }
 
 static int hub_ipv6_listener(uint16_t requested, uint16_t *bound) {
@@ -5516,7 +5607,7 @@ static bool open_listeners(femu_server_t *srv, const femu_server_config_t *cfg, 
 static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *cfg, bool best_effort_pass) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     const femu_server_product_port_t *pp = &cfg->product_ports[i];
-    if (!pp->enabled || pp->best_effort != best_effort_pass) continue;
+    if (!srv_port_in_pass(pp->enabled, pp->best_effort, best_effort_pass)) continue;
     srv->product_ops[i] = pp->ops;
     srv->product_settings[i] = pp->settings;
     if (pp->ops->create != NULL) {
@@ -5549,10 +5640,10 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
  * `false` when a name is not `[A-Z0-9_]` (it would need escaping) or the text does not fit. */
 /* An unspecified bind address is advertised on loopback in the same address family. */
 static const char *connectable_host(const char *host, char buf[INET6_ADDRSTRLEN + 2]) {
-  if (host == NULL || !*host || strcmp(host, "0.0.0.0") == 0) return "127.0.0.1";
+  if (host == NULL || srv_ipv4_wildcard((const uint8_t *)host, strlen(host))) return "127.0.0.1";
   struct in6_addr ip;
   if (inet_pton(AF_INET6, host, &ip) != 1) return host;
-  if (IN6_IS_ADDR_UNSPECIFIED(&ip)) return "[::1]";
+  if (srv_ipv6_unspecified(ip.s6_addr)) return "[::1]";
   char literal[INET6_ADDRSTRLEN];
   if (inet_ntop(AF_INET6, &ip, literal, sizeof(literal)) == NULL) return "[::1]";
   snprintf(buf, INET6_ADDRSTRLEN + 2, "[%s]", literal);
@@ -5564,10 +5655,10 @@ const char *femu_server_connect_host(const char *bind_host, char buf[64]) {
 }
 
 const char *femu_server_connect_addr(const char *bind_host, char buf[64]) {
-  if (bind_host == NULL || !*bind_host || strcmp(bind_host, "0.0.0.0") == 0) return "127.0.0.1";
+  if (bind_host == NULL || srv_ipv4_wildcard((const uint8_t *)bind_host, strlen(bind_host))) return "127.0.0.1";
   struct in6_addr ip;
   if (inet_pton(AF_INET6, bind_host, &ip) != 1) return bind_host;
-  if (IN6_IS_ADDR_UNSPECIFIED(&ip)) return "::1";
+  if (srv_ipv6_unspecified(ip.s6_addr)) return "::1";
   if (inet_ntop(AF_INET6, &ip, buf, 64U) == NULL) return "::1";
   return buf;
 }
@@ -5578,15 +5669,12 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     const char *name = cfg->product_ports[i].ready_env;
     if (srv->bound_product_port[i] == 0U || name == NULL) continue;
-    if (name[0] == '\0') return false;
-    for (const char *ch = name; *ch != '\0'; ch++) {
-      if (!((*ch >= 'A' && *ch <= 'Z') || (*ch >= '0' && *ch <= '9') || *ch == '_')) return false;
-    }
+    if (!srv_env_name_ok((const uint8_t *)name, strlen(name))) return false;
     char buf[INET6_ADDRSTRLEN + 2];
     const char *prefix = (i == FEMU_PRODUCT_EVENTARC) ? "http://" : "";
     int n = snprintf(out + len, cap - len, ",\"%s\":\"%s%s:%u\"", name, prefix,
                      connectable_host(product_host(cfg, i), buf), (unsigned)srv->bound_product_port[i]);
-    if (n <= 0 || (size_t)n >= cap - len) return false;
+    if (!srv_formatted_fits((int32_t)n, cap - len)) return false;
     len += (size_t)n;
   }
   return true;
@@ -5617,7 +5705,7 @@ static bool server_blocking_key(femu_server_t *srv, uint64_t seed) {
                    "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"%s\",\"kty\":\"RSA\",\"n\":\"%.*s\",\"use\":\"sig\"}]}",
                    srv->blocking_kid, (int)encoded.len, (const char *)encoded.ptr);
   femu_arena_destroy(&arena);
-  return len > 0 && (size_t)len < sizeof srv->blocking_jwks;
+  return srv_formatted_fits((int32_t)len, sizeof srv->blocking_jwks);
 }
 
 bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_config_t *cfg,
@@ -6071,16 +6159,38 @@ int femu_server_publish_ready(femu_server_t *srv, const char *path) {
   return error;
 }
 
+/* Stop watching a descriptor and, when `owned`, close it; -1 means none. */
+static void release_watched_fd(femu_server_t *srv, int *fd, bool owned) {
+  if (*fd < 0) return;
+  femu_event_loop_del(&srv->loop, *fd);
+  if (owned) femu_fd_close_safe(fd);
+  else *fd = -1;
+}
+
+/* Close product port `i`: its listener, then its state. */
+static void release_product_port(femu_server_t *srv, size_t i) {
+  release_watched_fd(srv, &srv->product_listen_fd[i], true);
+  if (srv->product_ops[i] != NULL && srv->product_ops[i]->destroy != NULL && srv->product_ctx[i] != NULL) {
+    srv->product_ops[i]->destroy(srv->product_ctx[i]);
+  }
+  srv->product_ctx[i] = NULL;
+  srv->product_ops[i] = NULL;
+  srv->bound_product_port[i] = 0U;
+}
+
+static void release_fn_runtime(femu_server_t *srv) {
+  if (srv->fn_rt == NULL) return;
+  femu_fn_runtime_destroy(srv->fn_rt);
+  srv->fn_rt = NULL;
+}
+
 void femu_server_destroy(femu_server_t *srv) {
   if (srv == NULL) return;
   drop_pending_ready(srv);
   femu_rc_destroy(srv);
   femu_ready_file_withdraw(&srv->ready_file);
   femu_ready_file_withdraw(&srv->hub_locator);
-  if (srv->fn_rt != NULL) {
-    femu_fn_runtime_destroy(srv->fn_rt);
-    srv->fn_rt = NULL;
-  }
+  release_fn_runtime(srv);
   femu_rsa2048_wipe(&srv->blocking_key);
   srv->blocking_kid[0] = 0;
   femu_log_destroy(srv->services.logging);
@@ -6096,41 +6206,15 @@ void femu_server_destroy(femu_server_t *srv) {
   clear_fault_snapshots(srv);
   femu_sessions_destroy(srv->sessions);
   srv->sessions = NULL;
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
-    if (srv->product_listen_fd[i] >= 0) {
-      femu_event_loop_del(&srv->loop, srv->product_listen_fd[i]);
-      femu_fd_close_safe(&srv->product_listen_fd[i]);
-    }
-    if (srv->product_ops[i] != NULL && srv->product_ops[i]->destroy != NULL && srv->product_ctx[i] != NULL) {
-      srv->product_ops[i]->destroy(srv->product_ctx[i]);
-    }
-    srv->product_ctx[i] = NULL;
-    srv->product_ops[i] = NULL;
-    srv->bound_product_port[i] = 0U;
-  }
-  // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the loop is destroyed below, which drops stdin's registration anyway, and deleting fd -1 is a no-op
-  if (srv->owner_stdin_fd >= 0) {
-    femu_event_loop_del(&srv->loop, srv->owner_stdin_fd);
-    srv->owner_stdin_fd = -1;
-  }
-  if (srv->control_listen_fd >= 0) {
-    femu_event_loop_del(&srv->loop, srv->control_listen_fd);
-    femu_fd_close_safe(&srv->control_listen_fd);
-  }
-  if (srv->firestore_listen_fd >= 0) {
-    femu_event_loop_del(&srv->loop, srv->firestore_listen_fd);
-    femu_fd_close_safe(&srv->firestore_listen_fd);
-  }
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) release_product_port(srv, i);
+  /* stdin is the owner's: only its registration goes (the loop is destroyed below anyway). */
+  release_watched_fd(srv, &srv->owner_stdin_fd, false);
+  release_watched_fd(srv, &srv->control_listen_fd, true);
+  release_watched_fd(srv, &srv->firestore_listen_fd, true);
   femu_hosting_stop(srv);
-  if (srv->functions_listen_fd >= 0) {
-    femu_event_loop_del(&srv->loop, srv->functions_listen_fd);
-    femu_fd_close_safe(&srv->functions_listen_fd);
-  }
+  release_watched_fd(srv, &srv->functions_listen_fd, true);
   femu_fd_close_safe(&srv->logging_listen_fd);
-  if (srv->storage_listen_fd >= 0) {
-    femu_event_loop_del(&srv->loop, srv->storage_listen_fd);
-    femu_fd_close_safe(&srv->storage_listen_fd);
-  }
+  release_watched_fd(srv, &srv->storage_listen_fd, true);
   femu_event_loop_destroy(&srv->loop);
   femu_appcheck_destroy(srv->services.appcheck);
   srv->services.appcheck = NULL;
@@ -6142,12 +6226,9 @@ void femu_server_destroy(femu_server_t *srv) {
 }
 
 static bool is_valid_conn_udata(const femu_server_t *srv, const void *ud) {
-  if (srv == NULL || ud == NULL) return false;
-  if (srv->conns == NULL) return false;
-  uintptr_t p = (uintptr_t)ud;
-  uintptr_t base = (uintptr_t)&srv->conns[0];
-  uintptr_t end = (uintptr_t)&srv->conns[srv->max_conns];
-  return p >= base && p < end && ((p - base) % sizeof(femu_conn_t)) == 0U;
+  return srv != NULL && ud != NULL && srv->conns != NULL &&
+         srv_udata_in_pool((uint64_t)(uintptr_t)ud, (uint64_t)(uintptr_t)&srv->conns[0],
+                           (uint64_t)(uintptr_t)&srv->conns[srv->max_conns], (uint64_t)sizeof(femu_conn_t));
 }
 
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
@@ -6176,34 +6257,32 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   }
   for (int i = 0; !srv->stop_requested && i < n; i++) {
     void *ud = evs[i].user_data;
-    if (ud == TAG_OWNER_STDIN) {
+    uint8_t route = srv_event_route((uint64_t)(uintptr_t)ud, srv->hosting ? (uint64_t)srv->hosting->count : 0U,
+                                    srv->admission_closed_for_startup, srv->functions_listen_fd >= 0,
+                                    srv->storage_listen_fd >= 0, srv->auth_disabled);
+    if (route == SRV_EV_STDIN) {
       uint8_t sink[64];
       ssize_t r = read(STDIN_FILENO, sink, sizeof(sink));
       if (r == 0 || (evs[i].events & (FEMU_EV_EOF | FEMU_EV_ERROR)) != 0U) {
         srv->stop_requested = true;
         break;
       }
-    } else if ((ud == TAG_LISTEN_FIRESTORE || ud == TAG_LISTEN_FUNCTIONS || ud == TAG_LISTEN_STORAGE ||
-                TAG_IS_LISTEN_PRODUCT(ud)) &&
-               srv->admission_closed_for_startup) {
+    } else if (route == SRV_EV_SKIP) {
       continue;
-    } else if (ud == TAG_LISTEN_FIRESTORE) {
+    } else if (route == SRV_EV_FIRESTORE) {
       accept_all(srv, srv->firestore_listen_fd, false, false, false, 0U, 0U);
-    } else if (srv->hosting && (uintptr_t)ud - FEMU_HOSTING_TAG < srv->hosting->count) {
-      if (!srv->admission_closed_for_startup)
-        accept_all(srv, femu_hosting_listener(srv, (uintptr_t)ud - FEMU_HOSTING_TAG), false, false, false, 0U,
-                   (uintptr_t)ud - FEMU_HOSTING_TAG + 1U);
-    } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {
+    } else if (route == SRV_EV_HOSTING) {
+      accept_all(srv, femu_hosting_listener(srv, (uintptr_t)ud - FEMU_HOSTING_TAG), false, false, false, 0U,
+                 (uintptr_t)ud - FEMU_HOSTING_TAG + 1U);
+    } else if (route == SRV_EV_FUNCTIONS) {
       accept_all(srv, srv->functions_listen_fd, false, true, false, 0U, 0U);
-    } else if (ud == TAG_LISTEN_STORAGE && srv->storage_listen_fd >= 0) {
+    } else if (route == SRV_EV_STORAGE) {
       accept_all(srv, srv->storage_listen_fd, false, false, true, 0U, 0U);
-    } else if (TAG_IS_LISTEN_PRODUCT(ud)) {
+    } else if (route == SRV_EV_PRODUCT) {
       size_t pi = (size_t)((uintptr_t)ud - TAG_LISTEN_PRODUCT_BASE);
       accept_all(srv, srv->product_listen_fd[pi], false, false, false, (uint8_t)(pi + 1U), 0U);
-    } else if (ud == TAG_LISTEN_CONTROL) {
-      if (!srv->admission_closed_for_startup && !srv->auth_disabled) {
-        accept_all(srv, srv->control_listen_fd, true, false, false, 0U, 0U);
-      }
+    } else if (route == SRV_EV_CONTROL) {
+      accept_all(srv, srv->control_listen_fd, true, false, false, 0U, 0U);
     } else if (srv->fn_rt != NULL &&
                femu_fn_runtime_handle_io_event(srv->fn_rt, ud, evs[i].events)) {
       continue;
@@ -6228,28 +6307,25 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
 static void resume_deferred_requests(femu_server_t *srv) {
   for (size_t i = 0U; i < srv->max_conns && !srv->stop_requested; i++) {
     femu_conn_t *c = &srv->conns[i];
-    if (!c->active || c->paused_reentrant) continue;
-    if (c->deferred_control) {
-      if (!srv->nested_pump && !srv->admission_closed_for_startup) {
-        c->deferred_control = false;
-        femu_server_resume_conn(srv, c);
-      }
-      continue;
-    }
-    if (c->paused_tx_lock) {
-      c->paused_tx_lock = false;
+    uint8_t action = srv_resume_conn(c->active, c->paused_reentrant, c->deferred_control, srv->nested_pump,
+                                     srv->admission_closed_for_startup, c->paused_tx_lock, c->proto == FEMU_CONN_PROTO_H2C);
+    if (action == 1U || action == 2U) {
+      c->deferred_control = false;
+      c->paused_tx_lock = action == 1U && c->paused_tx_lock;
       femu_server_resume_conn(srv, c);
       continue;
     }
-    if (c->proto != FEMU_CONN_PROTO_H2C) continue;
+    if (action != 3U) continue;
     bool any = false;
     for (size_t s = 0U; s < c->h2_stream_slots && c->active; s++) {
       femu_h2_stream_t *st = &c->h2_streams[s];
-      if (!st->active || (!st->paused_tx_lock && st->write_token_deadline_ms == 0U)) continue;
+      uint8_t step = srv_resume_stream(st->active, st->paused_tx_lock, st->write_token_deadline_ms != 0U, st->is_bidi,
+                                       st->is_rest);
+      if (step == 0U) continue;
       st->paused_tx_lock = false;
-      if (st->is_bidi) {
+      if (step == 1U) {
         process_bidi_stream_data(srv, c, st, false);
-      } else if (st->is_rest) {
+      } else if (step == 2U) {
         dispatch_h2_rest(srv, c, st);
       } else {
         dispatch_grpc_unary(srv, c, st);
@@ -6397,7 +6473,7 @@ int femu_server_run(femu_server_t *srv) {
     }
   }
   srv->stop_signal = g_femu_sig_stop;
-  return srv->fatal_error ? 1 : 0;
+  return (int)srv->fatal_error;
 }
 
 #endif /* !C2PULSE */

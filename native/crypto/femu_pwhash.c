@@ -1,5 +1,6 @@
 #include "femu_pwhash.h"
 #include "femu_pwhash_scan.h"
+#include "femu_pwhash_decide.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -21,46 +22,9 @@ static void pw_free_wiped(void *p, size_t n) {
   free(p);
 }
 
-static uint32_t pw_le32(const uint8_t *p) {
-  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static void pw_put_le32(uint8_t *p, uint32_t v) {
-  p[0] = (uint8_t)v;
-  p[1] = (uint8_t)(v >> 8);
-  p[2] = (uint8_t)(v >> 16);
-  p[3] = (uint8_t)(v >> 24);
-}
-
-static uint64_t pw_le64(const uint8_t *p) {
-  return (uint64_t)pw_le32(p) | ((uint64_t)pw_le32(p + 4) << 32);
-}
-
-static void pw_put_le64(uint8_t *p, uint64_t v) {
-  pw_put_le32(p, (uint32_t)v);
-  pw_put_le32(p + 4, (uint32_t)(v >> 32));
-}
-
-static uint64_t pw_be64(const uint8_t *p) {
-  uint64_t v = 0ULL;
-  for (size_t i = 0U; i < 8U; i++) v = (v << 8) | p[i];
-  return v;
-}
-
-static void pw_put_be64(uint8_t *p, uint64_t v) {
-  for (size_t i = 0U; i < 8U; i++) p[i] = (uint8_t)(v >> (56U - 8U * i));
-}
-
-static void pw_put_be32(uint8_t *p, uint32_t v) {
-  p[0] = (uint8_t)(v >> 24);
-  p[1] = (uint8_t)(v >> 16);
-  p[2] = (uint8_t)(v >> 8);
-  p[3] = (uint8_t)v;
-}
-
 /* `a || b` in fresh memory (`*out_len` bytes, at least 1 allocated); NULL when it cannot be allocated. */
 static uint8_t *pw_concat(femu_slice_t a, femu_slice_t b, size_t *out_len) {
-  if (a.len > SIZE_MAX - b.len - 1U) return NULL;
+  if (!pw_concat_fits(a.len, b.len)) return NULL;
   uint8_t *buf = (uint8_t *)malloc(a.len + b.len + 1U);
   if (buf == NULL) return NULL;
   if (a.len > 0U) memcpy(buf, a.ptr, a.len);
@@ -74,11 +38,7 @@ static uint8_t *pw_concat(femu_slice_t a, femu_slice_t b, size_t *out_len) {
 static void pw_sha512_block(uint64_t h[8], const uint8_t block[128]) {
   uint64_t w[80];
   for (size_t i = 0U; i < 16U; i++) w[i] = pw_be64(block + 8U * i);
-  for (size_t i = 16U; i < 80U; i++) {
-    uint64_t s0 = pw_rotr64(w[i - 15U], 1U) ^ pw_rotr64(w[i - 15U], 8U) ^ (w[i - 15U] >> 7);
-    uint64_t s1 = pw_rotr64(w[i - 2U], 19U) ^ pw_rotr64(w[i - 2U], 61U) ^ (w[i - 2U] >> 6);
-    w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
-  }
+  pw_sha512_schedule(w);
   uint64_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
   for (size_t i = 0U; i < 80U; i++) {
     uint64_t big1 = pw_rotr64(e, 14U) ^ pw_rotr64(e, 18U) ^ pw_rotr64(e, 41U);
@@ -324,15 +284,12 @@ static void pw_scrypt_romix(uint8_t *chunk, size_t r, uint64_t n, uint32_t *v, u
 
 bool femu_pwhash_scrypt(femu_slice_t password, femu_slice_t salt, uint8_t log_n, uint32_t r, uint32_t p,
                         uint8_t *out, size_t out_len) {
-  if (r == 0U || p == 0U || out_len == 0U || log_n >= 64U) return false;
-  if ((uint64_t)log_n >= (uint64_t)r * 16ULL || (uint64_t)r * (uint64_t)p >= 0x40000000ULL) return false;
+  _Static_assert(FEMU_PWHASH_MAX_WORK_BYTES == 134217728ULL, "pw_scrypt_params_ok assumes a 128 MiB work bound");
+  if (!pw_scrypt_params_ok(log_n, r, p, out_len)) return false;
   uint64_t chunk_bytes = 128ULL * (uint64_t)r;
-  if (chunk_bytes > FEMU_PWHASH_MAX_WORK_BYTES) return false;
   uint64_t n = 1ULL << log_n;
-  if (n > FEMU_PWHASH_MAX_WORK_BYTES / chunk_bytes) return false;
   uint64_t v_bytes = chunk_bytes * n;
   uint64_t b_bytes = chunk_bytes * (uint64_t)p;
-  if (b_bytes > FEMU_PWHASH_MAX_WORK_BYTES || v_bytes + b_bytes + 2ULL * chunk_bytes > FEMU_PWHASH_MAX_WORK_BYTES) return false;
   uint8_t *b = (uint8_t *)malloc((size_t)b_bytes);
   uint32_t *v = (uint32_t *)malloc((size_t)v_bytes);
   uint32_t *xy = (uint32_t *)malloc((size_t)(2ULL * chunk_bytes));
@@ -352,8 +309,14 @@ bool femu_pwhash_scrypt(femu_slice_t password, femu_slice_t salt, uint8_t log_n,
 
 /* --- AES-256 in Counter Mode (FIPS 197, SP 800-38A) --- */
 
-static uint8_t pw_xtime(uint8_t x) {
-  return (uint8_t)((x << 1) ^ ((x & 0x80U) != 0U ? 0x1BU : 0x00U));
+/* Multiplication by x in GF(2^8) modulo the AES polynomial (FIPS 197 section 4.2.1). */
+static uint8_t pw_xtime(uint8_t x)
+  _ensures((_Bool)_inline_pulse(UInt8.v $(return) == (if UInt8.v $(x) < 128 then 2 * UInt8.v $(x)
+                                 else UInt32.v (UInt32.logxor (UInt32.uint_to_t (2 * UInt8.v $(x) - 256)) 27ul) % 256)))
+{
+  uint32_t doubled = (uint32_t)x * 2U;
+  uint32_t reduced = (doubled >= 256U ? (doubled - 256U) ^ 27U : doubled);
+  return (uint8_t)(reduced % 256U);
 }
 
 /* The 15 round keys of a 256-bit key. */
@@ -409,9 +372,9 @@ void femu_pwhash_aes256_ctr_zero_iv(const uint8_t key[32], uint8_t *data, size_t
   memset(counter, 0, sizeof(counter));
   for (size_t off = 0U; off < len; off += 16U) {
     pw_aes256_encrypt_block(rk, counter, stream);
-    size_t take = len - off < 16U ? len - off : 16U;
-    for (size_t i = 0U; i < take; i++) data[off + i] ^= stream[i];
     /* The counter block is one 128-bit big-endian integer. */
+    size_t take = pw_ctr_take(len, off);
+    for (size_t i = 0U; i < take; i++) data[off + i] ^= stream[i];
     for (size_t i = 16U; i > 0U; i--) {
       if (++counter[i - 1U] != 0U) break;
     }
@@ -543,10 +506,6 @@ static void pw_argon2_long_hash(const uint8_t *input, size_t input_len, uint8_t 
   pw_wipe(v, sizeof(v));
 }
 
-static uint64_t pw_bla(uint64_t x, uint64_t y) {
-  return x + y + 2ULL * (x & 0xFFFFFFFFULL) * (y & 0xFFFFFFFFULL);
-}
-
 #define PW_A2G(a, b, c, d)        \
   a = pw_bla(a, b);               \
   d = pw_rotr64(d ^ a, 32U);      \
@@ -573,9 +532,10 @@ static void pw_argon2_round(uint64_t *v0, uint64_t *v1, uint64_t *v2, uint64_t *
 /* The compression G (section 3.5): `next = (with_xor ? next : 0) ^ R ^ P(R)` with `R = prev ^ ref`. */
 static void pw_argon2_fill_block(const uint64_t *prev, const uint64_t *ref, uint64_t *next, bool with_xor) {
   uint64_t r[PW_ARGON2_BLOCK_WORDS], keep[PW_ARGON2_BLOCK_WORDS];
+  uint64_t mask = pw_select_mask(with_xor);
   for (size_t i = 0U; i < PW_ARGON2_BLOCK_WORDS; i++) {
     r[i] = prev[i] ^ ref[i];
-    keep[i] = with_xor ? r[i] ^ next[i] : r[i];
+    keep[i] = r[i] ^ (next[i] & mask);
   }
   for (size_t i = 0U; i < 8U; i++) {
     uint64_t *q = r + 16U * i;
@@ -604,24 +564,7 @@ typedef struct {
 /* The index within `ref_lane` a block refers to (section 3.4.2). */
 static uint32_t pw_argon2_index_alpha(const pw_argon2_t *a, uint32_t pass, uint32_t slice, uint32_t index, uint32_t j1,
                                       bool same_lane) {
-  uint32_t area;
-  if (pass == 0U) {
-    if (slice == 0U) {
-      area = index - 1U;
-    } else if (same_lane) {
-      area = slice * a->segment_length + index - 1U;
-    } else {
-      area = slice * a->segment_length - (index == 0U ? 1U : 0U);
-    }
-  } else if (same_lane) {
-    area = a->lane_length - a->segment_length + index - 1U;
-  } else {
-    area = a->lane_length - a->segment_length - (index == 0U ? 1U : 0U);
-  }
-  uint64_t x = ((uint64_t)j1 * (uint64_t)j1) >> 32;
-  uint64_t relative = (uint64_t)area - 1ULL - (((uint64_t)area * x) >> 32);
-  uint64_t start = pass != 0U && slice != PW_ARGON2_SYNC_POINTS - 1U ? (uint64_t)(slice + 1U) * a->segment_length : 0ULL;
-  return (uint32_t)((start + relative) % a->lane_length);
+  return pw_argon2_ref_index(a->lane_length, a->segment_length, pass, slice, index, j1, same_lane);
 }
 
 static void pw_argon2_next_addresses(uint64_t *address, uint64_t *input, const uint64_t *zero) {
@@ -631,8 +574,7 @@ static void pw_argon2_next_addresses(uint64_t *address, uint64_t *input, const u
 }
 
 static void pw_argon2_fill_segment(const pw_argon2_t *a, uint32_t pass, uint32_t lane, uint32_t slice) {
-  bool independent = a->variant == FEMU_ARGON2_I ||
-                     (a->variant == FEMU_ARGON2_ID && pass == 0U && slice < PW_ARGON2_SYNC_POINTS / 2U);
+  bool independent = pw_argon2_independent((uint32_t)a->variant, pass, slice);
   uint64_t zero[PW_ARGON2_BLOCK_WORDS], input[PW_ARGON2_BLOCK_WORDS], address[PW_ARGON2_BLOCK_WORDS];
   if (independent) {
     memset(zero, 0, sizeof(zero));
@@ -650,9 +592,8 @@ static void pw_argon2_fill_segment(const pw_argon2_t *a, uint32_t pass, uint32_t
     if (independent) pw_argon2_next_addresses(address, input, zero);
   }
   uint32_t current = lane * a->lane_length + slice * a->segment_length + start;
-  uint32_t previous = current % a->lane_length == 0U ? current + a->lane_length - 1U : current - 1U;
-  for (uint32_t i = start; i < a->segment_length; i++, current++, previous++) {
-    if (current % a->lane_length == 1U) previous = current - 1U;
+  for (uint32_t i = start; i < a->segment_length; i++, current++) {
+    uint32_t previous = pw_argon2_previous(current, a->lane_length);
     uint64_t random;
     if (independent) {
       if (i % PW_ARGON2_BLOCK_WORDS == 0U) pw_argon2_next_addresses(address, input, zero);
@@ -660,13 +601,12 @@ static void pw_argon2_fill_segment(const pw_argon2_t *a, uint32_t pass, uint32_t
     } else {
       random = a->memory[(size_t)previous * PW_ARGON2_BLOCK_WORDS];
     }
-    uint32_t ref_lane = (uint32_t)((random >> 32) % a->lanes);
-    if (pass == 0U && slice == 0U) ref_lane = lane;
+    uint32_t ref_lane = pw_argon2_ref_lane(random, a->lanes, lane, pass == 0U && slice == 0U);
     uint32_t ref_index = pw_argon2_index_alpha(a, pass, slice, i, (uint32_t)random, ref_lane == lane);
     const uint64_t *ref = a->memory + ((size_t)ref_lane * a->lane_length + ref_index) * PW_ARGON2_BLOCK_WORDS;
     uint64_t *next = a->memory + (size_t)current * PW_ARGON2_BLOCK_WORDS;
     /* Version 1.0 overwrites in every pass; 1.3 XORs into the block from the second pass on. */
-    pw_argon2_fill_block(a->memory + (size_t)previous * PW_ARGON2_BLOCK_WORDS, ref, next, a->version != 0x10U && pass != 0U);
+    pw_argon2_fill_block(a->memory + (size_t)previous * PW_ARGON2_BLOCK_WORDS, ref, next, pw_argon2_xor_into(a->version, pass));
   }
 }
 
@@ -792,12 +732,13 @@ static void pw_blowfish_expand(pw_blowfish_t *b, const uint8_t *salt, const uint
       r ^= pw_blowfish_stream_word(salt, 16U, &salt_pos);
     }
     pw_blowfish_encrypt(b, &l, &r);
-    if (i < 18U) {
-      b->p[i] = l;
-      b->p[i + 1U] = r;
+    size_t box = 0U, index = 0U;
+    if (pw_blowfish_in_p(i, &box, &index)) {
+      b->p[index] = l;
+      b->p[index + 1U] = r;
     } else {
-      b->s[(i - 18U) / 256U][(i - 18U) % 256U] = l;
-      b->s[(i - 17U) / 256U][(i - 17U) % 256U] = r;
+      b->s[box][index] = l;
+      b->s[box][index + 1U] = r;
     }
   }
 }
@@ -862,14 +803,11 @@ static bool pw_bcrypt_base64_decode(const uint8_t *text, size_t chars, uint8_t *
 
 /* The non-empty `$`-separated tokens of `hash`; `false` unless there are exactly `want`. */
 static bool pw_bcrypt_tokens(femu_slice_t hash, femu_slice_t *tokens, size_t want) {
-  size_t count = 0U, start = 0U;
-  for (size_t i = 0U; i <= hash.len; i++) {
-    if (i < hash.len && hash.ptr[i] != '$') continue;
-    if (i > start) {
-      if (count < want) tokens[count] = femu_slice_from_bytes(hash.ptr + start, i - start);
-      count++;
-    }
-    start = i + 1U;
+  size_t count = 0U, at = 0U, end = 0U;
+  while (hash.len > 0U && (at = pw_token_at(hash.ptr, hash.len, at, &end)) < hash.len) {
+    if (count < want) tokens[count] = femu_slice_from_bytes(hash.ptr + at, end - at);
+    count++;
+    at = end;
   }
   return count == want;
 }
@@ -963,8 +901,9 @@ static bool pw_uint_member(const femu_json_val_t *obj, const char *name, uint64_
   return true;
 }
 
-static bool pw_text_is(const femu_json_val_t *v, const char *text) {
-  return v != NULL && v->kind == FEMU_JSON_STRING && femu_slice_eq(v->u.str_val, femu_slice_from_cstr(text));
+/* The pw_name_code of a string member, or 0 for an absent or non-string one. */
+static uint8_t pw_text_code(const femu_json_val_t *v) {
+  return v != NULL && v->kind == FEMU_JSON_STRING ? pw_name_code(v->u.str_val.ptr, v->u.str_val.len) : 0U;
 }
 
 /* A base64 member's bytes; empty when it is absent, not a string or not base64. `false` when the arena is exhausted. */
@@ -988,24 +927,23 @@ static bool pw_digest_rounds(const femu_json_val_t *options, uint32_t *out) {
 
 static bool pw_order(const femu_json_val_t *options, bool default_salt_first) {
   const femu_json_val_t *v = pw_member(options, "passwordHashOrder");
-  if (pw_text_is(v, "SALT_AND_PASSWORD")) return true;
-  if (pw_text_is(v, "PASSWORD_AND_SALT")) return false;
+  uint8_t code = pw_text_code(v);
+  if (code == 19U) return true;  /* SALT_AND_PASSWORD */
+  if (code == 20U) return false; /* PASSWORD_AND_SALT */
   return default_salt_first;
 }
 
 static const char *pw_standard_scrypt_spec(const femu_json_val_t *options, femu_pwhash_spec_t *out) {
-  uint64_t cost, block_size, parallelization, dk_len;
+  uint64_t cost = 0U, block_size = 0U, parallelization = 0U, dk_len = 0U;
   /* `cpuMemCost` is a power of two above 1 (any `u64` is read; one too large fails the bounds below). */
   const femu_json_val_t *v = pw_member(options, "cpuMemCost");
   if (v == NULL || v->kind != FEMU_JSON_INT64 || v->u.int64_val <= 1LL) return "INVALID_HASH_PARAMETER";
   cost = (uint64_t)v->u.int64_val;
-  if ((cost & (cost - 1ULL)) != 0ULL) return "INVALID_HASH_PARAMETER";
-  uint8_t log_n = 0U;
-  while ((cost >> log_n) > 1ULL) log_n++;
-  if (!pw_uint_member(options, "blockSize", 0xFFFFFFFFULL, &block_size) || block_size == 0ULL ||
-      !pw_uint_member(options, "parallelization", 0xFFFFFFFFULL, &parallelization) || parallelization == 0ULL ||
-      !pw_uint_member(options, "dkLen", (uint64_t)INT64_MAX, &dk_len) || dk_len == 0ULL ||
-      dk_len > FEMU_PWHASH_MAX_STANDARD_SCRYPT_DK_LEN) {
+  uint8_t log_n = pw_log2_exact(cost);
+  if (log_n == 64U) return "INVALID_HASH_PARAMETER";
+  if (!pw_count_ok(pw_uint_member(options, "blockSize", 0xFFFFFFFFULL, &block_size), block_size) ||
+      !pw_count_ok(pw_uint_member(options, "parallelization", 0xFFFFFFFFULL, &parallelization), parallelization) ||
+      !pw_count_ok(pw_uint_member(options, "dkLen", FEMU_PWHASH_MAX_STANDARD_SCRYPT_DK_LEN, &dk_len), dk_len)) {
     return "INVALID_HASH_PARAMETER";
   }
   out->algorithm = FEMU_PWHASH_STANDARD_SCRYPT;
@@ -1018,31 +956,21 @@ static const char *pw_standard_scrypt_spec(const femu_json_val_t *options, femu_
 
 static const char *pw_argon2_spec(const femu_json_val_t *options, femu_arena_t *arena, femu_pwhash_spec_t *out) {
   const femu_json_val_t *params = pw_member(options, "argon2Parameters");
-  uint64_t memory, iterations, parallelism, hash_len;
-  if (!pw_uint_member(params, "memoryCostKib", FEMU_PWHASH_MAX_ARGON2_MEMORY_KIB, &memory) || memory == 0ULL) {
-    return "INVALID_ARGON2_MEMORY_COST";
-  }
-  if (!pw_uint_member(params, "iterations", FEMU_PWHASH_MAX_ARGON2_ITERATIONS, &iterations) || iterations == 0ULL) {
-    return "INVALID_ARGON2_ITERATIONS";
-  }
-  if (!pw_uint_member(params, "parallelism", FEMU_PWHASH_MAX_ARGON2_PARALLELISM, &parallelism) || parallelism == 0ULL) {
-    return "INVALID_ARGON2_PARALLELISM";
-  }
-  /* The documentation says 4 to 1024; production accepted 3 (such a hash never matches). */
-  if (!pw_uint_member(params, "hashLengthBytes", FEMU_PWHASH_MAX_ARGON2_HASH_LEN, &hash_len) || hash_len == 0ULL) {
-    return "INVALID_ARGON2_HASH_LENGTH";
-  }
-  const femu_json_val_t *type = pw_member(params, "hashType");
-  if (pw_text_is(type, "ARGON2_ID")) {
-    out->variant = FEMU_ARGON2_ID;
-  } else if (pw_text_is(type, "ARGON2_I")) {
-    out->variant = FEMU_ARGON2_I;
-  } else if (pw_text_is(type, "ARGON2_D")) {
-    out->variant = FEMU_ARGON2_D;
-  } else {
-    return "INVALID_ARGON2_HASH_TYPE";
-  }
-  out->version = pw_text_is(pw_member(params, "version"), "VERSION_10") ? 0x10U : 0x13U;
+  static const char *const refusals[] = {NULL, "INVALID_ARGON2_MEMORY_COST", "INVALID_ARGON2_ITERATIONS",
+                                         "INVALID_ARGON2_PARALLELISM", "INVALID_ARGON2_HASH_LENGTH"};
+  uint64_t memory = 0U, iterations = 0U, parallelism = 0U, hash_len = 0U;
+  /* The documentation says a hash length of 4 to 1024; production accepted 3 (such a hash never matches). */
+  uint8_t refusal = pw_argon2_refusal(
+      pw_uint_member(params, "memoryCostKib", FEMU_PWHASH_MAX_ARGON2_MEMORY_KIB, &memory), memory,
+      pw_uint_member(params, "iterations", FEMU_PWHASH_MAX_ARGON2_ITERATIONS, &iterations), iterations,
+      pw_uint_member(params, "parallelism", FEMU_PWHASH_MAX_ARGON2_PARALLELISM, &parallelism), parallelism,
+      pw_uint_member(params, "hashLengthBytes", FEMU_PWHASH_MAX_ARGON2_HASH_LEN, &hash_len), hash_len);
+  if (refusal != 0U) return refusals[refusal];
+  static const femu_argon2_variant_t variants[] = {FEMU_ARGON2_ID, FEMU_ARGON2_I, FEMU_ARGON2_D};
+  uint8_t type = pw_text_code(pw_member(params, "hashType")); /* 15 ARGON2_ID, 16 ARGON2_I, 17 ARGON2_D */
+  if (type < 15U || type > 17U) return "INVALID_ARGON2_HASH_TYPE";
+  out->variant = variants[type - 15U];
+  out->version = pw_text_code(pw_member(params, "version")) == 18U ? 0x10U : 0x13U; /* 18 VERSION_10 */
   bool decoded = false;
   const femu_json_val_t *data = pw_member(params, "associatedData");
   if (!pw_bytes_member(params, "associatedData", arena, &out->associated_data, &decoded)) return "";
@@ -1061,66 +989,56 @@ const char *femu_pwhash_spec_from_options(const femu_json_val_t *options, femu_a
   const femu_json_val_t *algorithm = pw_member(options, "hashAlgorithm");
   if (algorithm == NULL || algorithm->kind != FEMU_JSON_STRING) return "MISSING_HASH_ALGORITHM";
   bool decoded = false;
-  uint64_t n;
-  if (pw_text_is(algorithm, "MD5")) {
-    out->algorithm = FEMU_PWHASH_MD5;
-    return pw_digest_rounds(options, &out->rounds) ? NULL : "INVALID_HASH_ROUNDS";
+  uint64_t n = 0U;
+  /* The digest family of the codes 1 to 10 of pw_name_code (MD5, SHA*, HMAC_*, PBKDF*). */
+  static const femu_pwhash_family_t families[] = {
+      FEMU_PWHASH_FAMILY_MD5,    FEMU_PWHASH_FAMILY_MD5,    FEMU_PWHASH_FAMILY_SHA1,   FEMU_PWHASH_FAMILY_SHA256,
+      FEMU_PWHASH_FAMILY_SHA512, FEMU_PWHASH_FAMILY_MD5,    FEMU_PWHASH_FAMILY_SHA1,   FEMU_PWHASH_FAMILY_SHA256,
+      FEMU_PWHASH_FAMILY_SHA512, FEMU_PWHASH_FAMILY_SHA1,   FEMU_PWHASH_FAMILY_SHA256};
+  uint8_t code = pw_name_code(algorithm->u.str_val.ptr, algorithm->u.str_val.len);
+  switch (code) {
+    case 1U: /* MD5 */
+      out->algorithm = FEMU_PWHASH_MD5;
+      return pw_digest_rounds(options, &out->rounds) ? NULL : "INVALID_HASH_ROUNDS";
+    case 2U: case 3U: case 4U: /* SHA1, SHA256, SHA512 */
+      out->algorithm = FEMU_PWHASH_SHA;
+      out->family = families[code];
+      out->salt_first = pw_order(options, true);
+      return pw_digest_rounds(options, &out->rounds) ? NULL : "INVALID_HASH_ROUNDS";
+    case 5U: case 6U: case 7U: case 8U: /* HMAC_MD5, HMAC_SHA1, HMAC_SHA256, HMAC_SHA512 */
+      out->algorithm = FEMU_PWHASH_HMAC;
+      out->family = families[code];
+      out->salt_first = pw_order(options, false);
+      if (!pw_bytes_member(options, "signerKey", arena, &out->key, &decoded)) return "";
+      return pw_hmac_key_missing(out->key.len, out->family == FEMU_PWHASH_FAMILY_SHA512) ? "EMPTY_HASH_KEY" : NULL;
+    case 9U: case 10U: /* PBKDF_SHA1, PBKDF2_SHA256 */
+      out->algorithm = FEMU_PWHASH_PBKDF;
+      out->family = families[code];
+      if (!pw_count_ok(pw_uint_member(options, "rounds", FEMU_PWHASH_MAX_PBKDF_ROUNDS, &n), n)) return "INVALID_HASH_ROUNDS";
+      out->rounds = (uint32_t)n;
+      return NULL;
+    case 11U: /* SCRYPT */
+      out->algorithm = FEMU_PWHASH_FIREBASE_SCRYPT;
+      if (!pw_bytes_member(options, "signerKey", arena, &out->key, &decoded) ||
+          !pw_bytes_member(options, "saltSeparator", arena, &out->separator, &decoded)) {
+        return "";
+      }
+      if (!pw_count_ok(pw_uint_member(options, "rounds", FEMU_PWHASH_MAX_FIREBASE_SCRYPT_ROUNDS, &n), n)) {
+        return "INVALID_HASH_ROUNDS";
+      }
+      out->rounds = (uint32_t)n;
+      if (!pw_count_ok(pw_uint_member(options, "memoryCost", FEMU_PWHASH_MAX_FIREBASE_SCRYPT_MEMORY_COST, &n), n)) {
+        return "INVALID_HASH_MEMORY_COSTS";
+      }
+      out->memory_cost = (uint8_t)n;
+      return NULL;
+    case 12U: return pw_standard_scrypt_spec(options, out); /* STANDARD_SCRYPT */
+    case 13U: /* BCRYPT */
+      out->algorithm = FEMU_PWHASH_BCRYPT;
+      return NULL;
+    case 14U: return pw_argon2_spec(options, arena, out); /* ARGON2 */
+    default: return "INVALID_HASH_ALGORITHM";
   }
-  static const struct {
-    const char *name;
-    femu_pwhash_family_t family;
-  } kSha[] = {{"SHA1", FEMU_PWHASH_FAMILY_SHA1}, {"SHA256", FEMU_PWHASH_FAMILY_SHA256}, {"SHA512", FEMU_PWHASH_FAMILY_SHA512}},
-    kHmac[] = {{"HMAC_MD5", FEMU_PWHASH_FAMILY_MD5},
-               {"HMAC_SHA1", FEMU_PWHASH_FAMILY_SHA1},
-               {"HMAC_SHA256", FEMU_PWHASH_FAMILY_SHA256},
-               {"HMAC_SHA512", FEMU_PWHASH_FAMILY_SHA512}},
-    kPbkdf[] = {{"PBKDF_SHA1", FEMU_PWHASH_FAMILY_SHA1}, {"PBKDF2_SHA256", FEMU_PWHASH_FAMILY_SHA256}};
-  for (size_t i = 0U; i < sizeof(kSha) / sizeof(kSha[0]); i++) {
-    if (!pw_text_is(algorithm, kSha[i].name)) continue;
-    out->algorithm = FEMU_PWHASH_SHA;
-    out->family = kSha[i].family;
-    out->salt_first = pw_order(options, true);
-    return pw_digest_rounds(options, &out->rounds) ? NULL : "INVALID_HASH_ROUNDS";
-  }
-  for (size_t i = 0U; i < sizeof(kHmac) / sizeof(kHmac[0]); i++) {
-    if (!pw_text_is(algorithm, kHmac[i].name)) continue;
-    out->algorithm = FEMU_PWHASH_HMAC;
-    out->family = kHmac[i].family;
-    out->salt_first = pw_order(options, false);
-    if (!pw_bytes_member(options, "signerKey", arena, &out->key, &decoded)) return "";
-    /* Production refuses a missing key for every HMAC but HMAC_SHA512, which it accepts at import and then fails
-     * at sign-in. */
-    return out->key.len == 0U && out->family != FEMU_PWHASH_FAMILY_SHA512 ? "EMPTY_HASH_KEY" : NULL;
-  }
-  for (size_t i = 0U; i < sizeof(kPbkdf) / sizeof(kPbkdf[0]); i++) {
-    if (!pw_text_is(algorithm, kPbkdf[i].name)) continue;
-    out->algorithm = FEMU_PWHASH_PBKDF;
-    out->family = kPbkdf[i].family;
-    if (!pw_uint_member(options, "rounds", FEMU_PWHASH_MAX_PBKDF_ROUNDS, &n) || n == 0ULL) return "INVALID_HASH_ROUNDS";
-    out->rounds = (uint32_t)n;
-    return NULL;
-  }
-  if (pw_text_is(algorithm, "SCRYPT")) {
-    out->algorithm = FEMU_PWHASH_FIREBASE_SCRYPT;
-    if (!pw_bytes_member(options, "signerKey", arena, &out->key, &decoded) ||
-        !pw_bytes_member(options, "saltSeparator", arena, &out->separator, &decoded)) {
-      return "";
-    }
-    if (!pw_uint_member(options, "rounds", FEMU_PWHASH_MAX_FIREBASE_SCRYPT_ROUNDS, &n) || n == 0ULL) return "INVALID_HASH_ROUNDS";
-    out->rounds = (uint32_t)n;
-    if (!pw_uint_member(options, "memoryCost", FEMU_PWHASH_MAX_FIREBASE_SCRYPT_MEMORY_COST, &n) || n == 0ULL) {
-      return "INVALID_HASH_MEMORY_COSTS";
-    }
-    out->memory_cost = (uint8_t)n;
-    return NULL;
-  }
-  if (pw_text_is(algorithm, "STANDARD_SCRYPT")) return pw_standard_scrypt_spec(options, out);
-  if (pw_text_is(algorithm, "BCRYPT")) {
-    out->algorithm = FEMU_PWHASH_BCRYPT;
-    return NULL;
-  }
-  if (pw_text_is(algorithm, "ARGON2")) return pw_argon2_spec(options, arena, out);
-  return "INVALID_HASH_ALGORITHM";
 }
 
 /* --- Work Bounds and Verification --- */

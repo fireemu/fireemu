@@ -1,4 +1,5 @@
 # Excused functions from before the category rule (2026-12-18). Only shrinks: give each a category, then run scripts/check-proved-c.py --prune.
+native/hosting/femu_hosting.c	listen_default
 native/hosting/femu_hosting_config.c	absent_or_bool
 native/hosting/femu_hosting_config.c	absent_or_named
 native/hosting/femu_hosting_config.c	copy_clipped
@@ -12,13 +13,6 @@ native/hosting/femu_hosting_config.c	hosting_rule
 native/hosting/femu_hosting_config.c	hosting_rules
 native/hosting/femu_hosting_config.c	hosting_site
 native/hosting/femu_hosting_config.c	member
-native/hosting/femu_hosting.c	listen_default
-native/io/femu_firebase_json.c	fbj_hosting
-native/io/femu_firebase_json.c	femu_firebase_json_load_selected
-native/io/femu_firebase_json.c	femu_firebase_json_parse_selected
-native/io/femu_hub.c	femu_hub_live_suite
-native/io/femu_hub.c	locator_path
-native/io/femu_hub.c	read_private_file
 native/io/femu_server.c	femu_server_listen_upward
 native/io/femu_server.c	femu_server_report_bind
 native/io/femu_server.c	listen_product

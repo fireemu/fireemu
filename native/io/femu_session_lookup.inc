@@ -77,7 +77,8 @@ const char *femu_sessions_project_of_bucket(const femu_session_registry_t *reg, 
   }
   for (size_t i = 0U; i < reg->count; i++) {
     for (size_t k = 0U; k < reg->rows[i].bucket_count; k++) {
-      if (slice_is(bucket, reg->rows[i].buckets[k])) return reg->rows[i].project;
+      const char *held = reg->rows[i].buckets[k];
+      if (femu_bytes_eq(bucket.ptr, bucket.len, (const uint8_t *)held, strlen(held))) return reg->rows[i].project;
     }
   }
   return reg->default_project;

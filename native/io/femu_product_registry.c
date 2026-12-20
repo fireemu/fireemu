@@ -4,6 +4,8 @@
 #include "femu_services.h"
 
 #include "femu_ps_port.h"
+#include "femu_bytes_decide.h"
+#include "femu_product_registry_decide.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -62,7 +64,8 @@ typedef struct {
   const femu_product_ops_t *placeholder;
 } product_row_t;
 
-static const product_row_t k_products[FEMU_PRODUCT_COUNT] = {
+/* One empty row after the products answers an unknown id (`row_of`). */
+static const product_row_t k_products[FEMU_PRODUCT_COUNT + 1] = {
     [FEMU_PRODUCT_DATABASE] = {"database", FEMU_PRODUCT_PORT_DATABASE_DEFAULT, "FIREBASE_DATABASE_EMULATOR_HOST",
                                &femu_rtdb_product_ops, &femu_product_unimplemented_database_ops},
 
@@ -70,35 +73,33 @@ static const product_row_t k_products[FEMU_PRODUCT_COUNT] = {
                              &femu_ps_product_ops, &femu_product_unimplemented_pubsub_ops},
     [FEMU_PRODUCT_TASKS] = {"tasks", 9499U, "CLOUD_TASKS_EMULATOR_HOST", &femu_tasks_product_ops, NULL},
     [FEMU_PRODUCT_EVENTARC] = {"eventarc", 9299U, "CLOUD_EVENTARC_EMULATOR_HOST", &femu_eventarc_product_ops, NULL},
+    [FEMU_PRODUCT_COUNT] = {NULL, 0U, NULL, NULL, NULL},
 };
 
+/* The product's row, or the empty row (no name, port 0, no ops) for an unknown id. */
 static const product_row_t *row_of(femu_product_id_t id) {
-  return (unsigned)id < (unsigned)FEMU_PRODUCT_COUNT ? &k_products[id] : NULL;
+  return &k_products[femu_product_row((uint32_t)id, (uint32_t)FEMU_PRODUCT_COUNT)];
 }
 
 const char *femu_product_name(femu_product_id_t id) {
-  const product_row_t *row = row_of(id);
-  return row != NULL ? row->name : NULL;
+  return row_of(id)->name;
 }
 
 uint16_t femu_product_default_port(femu_product_id_t id) {
-  const product_row_t *row = row_of(id);
-  return row != NULL ? row->default_port : 0U;
+  return row_of(id)->default_port;
 }
 
 const char *femu_product_env_name(femu_product_id_t id) {
-  const product_row_t *row = row_of(id);
-  return row != NULL ? row->env_name : NULL;
+  return row_of(id)->env_name;
 }
 
 const femu_product_ops_t *femu_product_ops(femu_product_id_t id) {
-  const product_row_t *row = row_of(id);
-  return row != NULL ? row->ops : NULL;
+  return row_of(id)->ops;
 }
 
 bool femu_product_is_placeholder(femu_product_id_t id) {
   const product_row_t *row = row_of(id);
-  return row != NULL && row->ops == row->placeholder;
+  return row->name != NULL && row->ops == row->placeholder;
 }
 
 /* --- Which products start --- */
@@ -127,22 +128,10 @@ femu_slice_t femu_cli_trim(const char *start, const char *end) {
   const uint8_t *text = (const uint8_t *)start;
   size_t len = (size_t)(end - start);
   size_t first = len, last = len;
-  for (size_t i = 0U; i < len;) {
-    size_t remaining = len - i;
-    uint32_t space = femu_only_space_width(text[i], remaining > 1U ? text[i + 1U] : 0U, remaining > 2U ? text[i + 2U] : 0U);
-    if (space > 0U) {
-      i += space;
-    } else {
-      if (first == len) first = i;
-      last = ++i;
-    }
-  }
+  femu_cli_trim_span(text, len, &first, &last);
   return femu_slice_from_bytes(text + first, last - first);
 }
 
-static bool only_is(femu_slice_t name, const char *expected) {
-  return femu_slice_eq(name, femu_slice_from_cstr(expected));
-}
 
 static void only_invalid(only_diagnostic_t diagnostic, femu_slice_t name, const uint8_t *colon, const uint8_t *end) {
   static const char served[] = "auth, firestore, storage, functions, eventarc, tasks, pubsub, database, appcheck, hosting";
@@ -155,15 +144,15 @@ static void only_invalid(only_diagnostic_t diagnostic, femu_slice_t name, const 
     size_t len = (size_t)(end - colon);
     only_report(diagnostic, "--only: %s takes no `%.*s` qualifier; only `functions:<codebase>` and `storage:<target>` do",
                 quoted, len > INT_MAX ? INT_MAX : (int)len, (const char *)colon);
-  } else if (only_is(name, "remoteconfig") || only_is(name, "remote-config") || only_is(name, "remote_config")) {
+  } else if (femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("remoteconfig")) || femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("remote-config")) || femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("remote_config"))) {
     only_report(diagnostic, "--only: %s is not a standalone service listener; fireemu always serves Remote Config on the control listener (/v1/projects/<project>/remoteConfig) alongside any selected service (%s)", quoted, served);
-  } else if (only_is(name, "hub") || only_is(name, "ui") || only_is(name, "logging")) {
+  } else if (femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("hub")) || femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("ui")) || femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("logging"))) {
     only_report(diagnostic, "--only: %s is not a service emulator and cannot be selected; fireemu serves %s", quoted, served);
   } else {
     const char *reason = NULL;
-    if (only_is(name, "apphosting")) reason = "deferred: the App Hosting emulator is not in the active supported surface";
-    if (only_is(name, "dataconnect")) reason = "deferred: the Data Connect emulator is not in the active supported surface";
-    if (only_is(name, "extensions")) reason = "not planned: managed Firebase Extensions is deprecated and shuts down on 2027-03-31";
+    if (femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("apphosting"))) reason = "deferred: the App Hosting emulator is not in the active supported surface";
+    if (femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("dataconnect"))) reason = "deferred: the Data Connect emulator is not in the active supported surface";
+    if (femu_bytes_eq(name.ptr, name.len, FEMU_BYTES_LIT("extensions"))) reason = "not planned: managed Firebase Extensions is deprecated and shuts down on 2027-03-31";
     if (reason != NULL) {
       only_report(diagnostic, "--only: %s is an official Local Emulator Suite service that fireemu does not serve (%s); fireemu serves %s", quoted, reason, served);
     } else {
@@ -178,8 +167,8 @@ static bool only_select(femu_slice_t item, femu_product_selection_t *selection, 
   const uint8_t *colon = memchr(item.ptr, ':', item.len);
   const uint8_t *end = item.ptr + item.len;
   femu_slice_t service = femu_slice_from_bytes(item.ptr, colon == NULL ? item.len : (size_t)(colon - item.ptr));
-  bool functions = only_is(service, "functions");
-  bool storage = only_is(service, "storage");
+  bool functions = femu_bytes_eq(service.ptr, service.len, FEMU_BYTES_LIT("functions"));
+  bool storage = femu_bytes_eq(service.ptr, service.len, FEMU_BYTES_LIT("storage"));
   uint32_t qualifier = femu_only_qualifier(functions || storage, colon != NULL, colon != NULL && colon + 1U < end);
   if (qualifier == FEMU_ONLY_MISSING) {
     only_report(diagnostic, functions ? "--only functions:: needs a codebase name after the colon"
@@ -193,13 +182,13 @@ static bool only_select(femu_slice_t item, femu_product_selection_t *selection, 
   if (functions && colon) selection->functions_codebase = femu_slice_from_bytes(colon + 1, (size_t)(end - colon - 1));
   if (functions) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_FUNCTIONS;
   else if (storage) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_STORAGE;
-  else if (only_is(service, "auth")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_AUTH;
-  else if (only_is(service, "firestore")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_FIRESTORE;
-  else if (only_is(service, "appcheck")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_APPCHECK;
-  else if (only_is(service, "hosting")) selection->hosting = true;
+  else if (femu_bytes_eq(service.ptr, service.len, FEMU_BYTES_LIT("auth"))) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_AUTH;
+  else if (femu_bytes_eq(service.ptr, service.len, FEMU_BYTES_LIT("firestore"))) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_FIRESTORE;
+  else if (femu_bytes_eq(service.ptr, service.len, FEMU_BYTES_LIT("appcheck"))) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_APPCHECK;
+  else if (femu_bytes_eq(service.ptr, service.len, FEMU_BYTES_LIT("hosting"))) selection->hosting = true;
   else {
     for (size_t id = 0U; id < FEMU_PRODUCT_COUNT; id++) {
-      if (only_is(service, k_products[id].name)) {
+      if (femu_bytes_eq(service.ptr, service.len, (const uint8_t *)k_products[id].name, strlen(k_products[id].name))) {
         selection->named[id] = true;
         return true;
       }
@@ -217,13 +206,13 @@ static bool parse_selection(const char *only, femu_product_selection_t *out, onl
     return true;
   }
   femu_product_selection_t pending = {.given = true};
-  const char *at = only;
+  const uint8_t *text = (const uint8_t *)only;
+  size_t len = strlen(only), at = 0U;
   for (;;) {
-    const char *end = strchr(at, ',');
-    if (end == NULL) end = at + strlen(at);
-    if (!only_select(femu_cli_trim(at, end), &pending, diagnostic)) return false;
-    if (*end == '\0') break;
-    at = end + 1;
+    size_t end = femu_bytes_find_byte(text, len, at, (uint8_t)',');
+    if (!only_select(femu_cli_trim(only + at, only + end), &pending, diagnostic)) return false;
+    if (end == len) break;
+    at = end + 1U;
   }
   *out = pending;
   return true;
@@ -244,12 +233,15 @@ void femu_product_port_request_init(femu_product_port_request_t *r, femu_product
 
 void femu_product_port_request_set(femu_product_port_request_t *r, bool has_port, uint16_t port) {
   r->configured = true;
-  if (has_port) r->port = port;
+  r->port = femu_product_pick_port(has_port, port, r->port);
 }
 
 bool femu_product_starts(const femu_product_selection_t *sel, femu_product_id_t id, const femu_product_port_request_t *r) {
-  if ((unsigned)id >= (unsigned)FEMU_PRODUCT_COUNT) return false;
-  return sel->given ? sel->named[id] : r->configured;
+  /* The selection is always fully written (parse_selection clears it first), so reading `named` is safe either way. */
+  bool known = femu_product_row((uint32_t)id, (uint32_t)FEMU_PRODUCT_COUNT) < (uint32_t)FEMU_PRODUCT_COUNT;
+  return femu_product_starts_choice(known, sel->given,
+                                    sel->named[femu_product_slot_or_zero((uint32_t)id, (uint32_t)FEMU_PRODUCT_COUNT)],
+                                    r->configured);
 }
 
 void femu_product_ports_apply(femu_server_config_t *cfg, const femu_product_selection_t *sel,

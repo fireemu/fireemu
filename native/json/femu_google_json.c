@@ -1,10 +1,10 @@
 #include "femu_google_json.h"
+#include "femu_json_text_scan.h"
 #include <stdio.h>
 
 static bool append(femu_google_buf_t *out, femu_slice_t text) {
   if (out->len > out->capacity) return false;
-  size_t room = out->capacity - out->len;
-  size_t n = text.len < room ? text.len : room;
+  size_t n = femu_text_fit(out->len, out->capacity, text.len);
   if (out->data && n) memcpy(out->data + out->len, text.ptr, n);
   out->len += n;
   return n == text.len;
@@ -28,32 +28,15 @@ bool femu_google_map_key(femu_google_buf_t *out, femu_slice_t key) {
 
 bool femu_google_echo(femu_google_buf_t *out, femu_slice_t text) {
   if (text.len <= 1024) return append(out, text);
-  text.len = 1024;
-  while (text.len && (text.ptr[text.len] & 0xc0) == 0x80) text.len--;
+  text.len = femu_utf8_cut(text.ptr, 1024);
   return append(out, text) && PUT("...");
 }
 
 static bool escaped(femu_google_buf_t *out, femu_slice_t key) {
-  static const char hex[] = "0123456789abcdef";
   for (size_t i = 0; i < key.len; i++) {
-    uint8_t c = key.ptr[i];
-    const char *escape;
-    switch (c) {
-      case '"': escape = "\\\""; break;
-      case '\\': escape = "\\\\"; break;
-      case '\b': escape = "\\b"; break;
-      case '\f': escape = "\\f"; break;
-      case '\n': escape = "\\n"; break;
-      case '\r': escape = "\\r"; break;
-      case '\t': escape = "\\t"; break;
-      default:
-        if (c < 32) {
-          char code[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15], 0};
-          if (!PUT(code)) return false;
-        } else if (!append(out, femu_slice_from_bytes(key.ptr + i, 1))) return false;
-        continue;
-    }
-    if (!PUT(escape)) return false;
+    uint8_t code[6];
+    size_t n = femu_text_json_escape(key.ptr[i], code);
+    if (!append(out, n ? femu_slice_from_bytes(code, n) : femu_slice_from_bytes(key.ptr + i, 1))) return false;
   }
   return true;
 }
@@ -62,10 +45,10 @@ bool femu_google_quote(femu_google_buf_t *out, femu_google_quote_t mode, femu_sl
   if (mode == FEMU_GOOGLE_LITERAL) return append(out, key);
   if (!PUT("\"")) return false;
   switch (mode) {
-    default: return false;
     case FEMU_GOOGLE_JSON: return escaped(out, key) && PUT("\"");
     case FEMU_GOOGLE_BOUNDED: return femu_google_echo(out, key) && PUT("\"");
     case FEMU_GOOGLE_RAW: return append(out, key) && PUT("\"");
+    default: return false;
   }
 }
 

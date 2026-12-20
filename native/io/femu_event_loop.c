@@ -3,6 +3,8 @@
 #endif
 #include "femu_event_loop.h"
 #include "femu_listener_policy.h"
+#include "femu_event_loop_decide.h"
+#include "femu_bytes_decide.h"
 
 #ifndef C2PULSE
 
@@ -34,6 +36,12 @@
 #include <sys/epoll.h>
 #endif
 
+/* Add `flag` to the flags fcntl reads with `get` and writes with `set`. */
+static bool fd_add_flag(int fd, int get, int set, int flag) {
+  int flags = fcntl(fd, get, 0);
+  return flags >= 0 && fcntl(fd, set, flags | flag) >= 0;
+}
+
 bool femu_set_nonblocking_cloexec(int fd) {
   if (fd < 0) return false;
 #ifdef _WIN32
@@ -43,15 +51,7 @@ bool femu_set_nonblocking_cloexec(int fd) {
     return !ioctlsocket(sock, FIONBIO, &enabled) && SetHandleInformation((HANDLE)sock, HANDLE_FLAG_INHERIT, 0);
   }
 #endif
-  int fl = fcntl(fd, F_GETFL, 0);
-  if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
-    return false;
-  }
-  int fdfl = fcntl(fd, F_GETFD, 0);
-  if (fdfl < 0 || fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) {
-    return false;
-  }
-  return true;
+  return fd_add_flag(fd, F_GETFL, F_SETFL, O_NONBLOCK) && fd_add_flag(fd, F_GETFD, F_SETFD, FD_CLOEXEC);
 }
 
 void femu_fd_close_safe(int *fd) {
@@ -76,7 +76,7 @@ int femu_tcp_listen_loopback(uint16_t requested_port, uint16_t *out_bound_port) 
 int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *out_bound_port) {
   if (host == NULL || !*host) host = "127.0.0.1";
   union { struct sockaddr_in v4; struct sockaddr_in6 v6; } addr = {0};
-  bool v6 = strchr(host, ':') != NULL;
+  bool v6 = femu_bytes_contains((const uint8_t *)host, strlen(host), (uint8_t)':');
   socklen_t len = v6 ? sizeof(addr.v6) : sizeof(addr.v4);
   if (v6) {
     addr.v6.sin6_family = AF_INET6;
@@ -277,14 +277,15 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
   if (loop == NULL || out_events == NULL || max_events == 0U) {
     return -1;
   }
-  size_t cap = max_events > FEMU_EVENT_LOOP_MAX_EVENTS ? FEMU_EVENT_LOOP_MAX_EVENTS : max_events;
+  size_t cap = femu_evl_cap(max_events, FEMU_EVENT_LOOP_MAX_EVENTS);
 #if defined(FEMU_USE_KQUEUE)
   struct kevent kev[FEMU_EVENT_LOOP_MAX_EVENTS];
   struct timespec ts;
   struct timespec *pts = NULL;
   if (timeout_ms >= 0) {
-    ts.tv_sec = timeout_ms / 1000;
-    ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+    int64_t sec = 0;
+    ts.tv_nsec = (long)femu_evl_timeout_ns((int32_t)timeout_ms, &sec);
+    ts.tv_sec = (time_t)sec;
     pts = &ts;
   }
   int n = kevent(loop->backend_fd, NULL, 0, kev, (int)cap, pts);
@@ -292,11 +293,8 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
     return errno == EINTR ? 0 : -1;
   }
   for (int i = 0; i < n; i++) {
-    uint32_t m = 0U;
-    if (kev[i].filter == EVFILT_READ) m |= FEMU_EV_READ;
-    if (kev[i].filter == EVFILT_WRITE) m |= FEMU_EV_WRITE;
-    if ((kev[i].flags & EV_EOF) != 0U) m |= FEMU_EV_EOF;
-    if ((kev[i].flags & EV_ERROR) != 0U) m |= FEMU_EV_ERROR;
+    uint32_t m = femu_evl_mask(kev[i].filter == EVFILT_READ, kev[i].filter == EVFILT_WRITE, (kev[i].flags & EV_EOF) != 0U,
+                               (kev[i].flags & EV_ERROR) != 0U);
     out_events[i].fd = (int)kev[i].ident;
     out_events[i].events = m;
     out_events[i].user_data = kev[i].udata;
@@ -309,11 +307,8 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
     return errno == EINTR ? 0 : -1;
   }
   for (int i = 0; i < n; i++) {
-    uint32_t m = 0U;
-    if ((eev[i].events & EPOLLIN) != 0U) m |= FEMU_EV_READ;
-    if ((eev[i].events & EPOLLOUT) != 0U) m |= FEMU_EV_WRITE;
-    if ((eev[i].events & (EPOLLHUP | EPOLLRDHUP)) != 0U) m |= FEMU_EV_EOF;
-    if ((eev[i].events & EPOLLERR) != 0U) m |= FEMU_EV_ERROR;
+    uint32_t m = femu_evl_mask((eev[i].events & EPOLLIN) != 0U, (eev[i].events & EPOLLOUT) != 0U,
+                               (eev[i].events & (EPOLLHUP | EPOLLRDHUP)) != 0U, (eev[i].events & EPOLLERR) != 0U);
     out_events[i].fd = -1;
     out_events[i].events = m;
     out_events[i].user_data = eev[i].data.ptr;
@@ -339,11 +334,8 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
   size_t out_n = 0U;
   for (size_t i = 0U; i < loop->poll_count && out_n < cap; i++) {
     if (pfds[i].revents == 0) continue;
-    uint32_t m = 0U;
-    if ((pfds[i].revents & POLLIN) != 0) m |= FEMU_EV_READ;
-    if ((pfds[i].revents & POLLOUT) != 0) m |= FEMU_EV_WRITE;
-    if ((pfds[i].revents & POLLHUP) != 0) m |= FEMU_EV_EOF;
-    if ((pfds[i].revents & (POLLERR | POLLNVAL)) != 0) m |= FEMU_EV_ERROR;
+    uint32_t m = femu_evl_mask((pfds[i].revents & POLLIN) != 0, (pfds[i].revents & POLLOUT) != 0,
+                               (pfds[i].revents & POLLHUP) != 0, (pfds[i].revents & (POLLERR | POLLNVAL)) != 0);
     out_events[out_n].fd = pfds[i].fd;
     out_events[out_n].events = m;
     out_events[out_n].user_data = loop->poll_udata[i];
@@ -374,15 +366,9 @@ bool femu_ready_file_publish(femu_ready_file_t *rf, const char *path, femu_slice
   }
   memset(rf, 0, sizeof(*rf));
   size_t plen = strlen(path);
-  if (plen == 0U || plen >= sizeof(rf->path) - 32U) {
-    return false;
-  }
   /* Reject control chars in file path (`50-input-canonicalization.md`) */
-  for (size_t i = 0U; i < plen; i++) {
-    uint8_t c = (uint8_t)path[i];
-    if (c < 0x20U || c == 0x7FU) {
-      return false;
-    }
+  if (!femu_ready_path_ok((const uint8_t *)path, plen, sizeof(rf->path))) {
+    return false;
   }
 
   char tmp_path[1088];
@@ -462,7 +448,7 @@ void femu_ready_file_withdraw(femu_ready_file_t *rf) {
     bool id_ok = (fstat(fd, &st) == 0) && S_ISREG(st.st_mode);
     if (id_ok) { cur_dev = (uint64_t)st.st_dev; cur_ino = (uint64_t)st.st_ino; }
 #endif
-    if (id_ok && cur_dev == rf->dev && cur_ino == rf->ino && (size_t)st.st_size == rf->len) {
+    if (femu_ready_same_file(id_ok, cur_dev, rf->dev, cur_ino, rf->ino, id_ok ? (uint64_t)st.st_size : 0U, rf->len)) {
       bool same = true;
       if (rf->len > 0U) {
         uint8_t *check = (uint8_t *)malloc(rf->len);
@@ -482,14 +468,15 @@ void femu_ready_file_withdraw(femu_ready_file_t *rf) {
       (void)close(fd);
 #ifdef _WIN32
       uint64_t ldev = 0ULL, lino = 0ULL;
-      if (same && femu_win_file_identity_path(rf->path, &ldev, &lino) &&
-          ldev == rf->dev && lino == rf->ino) {
+      if (femu_ready_same_file(same && femu_win_file_identity_path(rf->path, &ldev, &lino), ldev, rf->dev, lino, rf->ino,
+                               rf->len, rf->len)) {
         (void)unlink(rf->path);
       }
 #else
       struct stat lst;
-      if (same && lstat(rf->path, &lst) == 0 && S_ISREG(lst.st_mode) &&
-          (uint64_t)lst.st_dev == rf->dev && (uint64_t)lst.st_ino == rf->ino) {
+      bool linked = same && lstat(rf->path, &lst) == 0 && S_ISREG(lst.st_mode);
+      if (femu_ready_same_file(linked, linked ? (uint64_t)lst.st_dev : 0U, rf->dev, linked ? (uint64_t)lst.st_ino : 0U,
+                               rf->ino, rf->len, rf->len)) {
         (void)unlink(rf->path);
       }
 #endif

@@ -21,3 +21,9 @@ let rec count (s:bytes) (i acc:nat) : Tot nat (decreases (if i < S.length s then
   if i >= S.length s then acc
   else let w = width s i in
        if w = 0 then 0 else count s (i+w) (acc + (if w = 4 then 2 else 1))
+
+// Well-formed UTF-8 from byte i on: every character from i has a nonzero width.
+let rec valid (s:bytes) (i:nat) : Tot bool (decreases (if i < S.length s then S.length s - i else 0)) =
+  if i >= S.length s then true
+  else let w = width s i in
+       if w = 0 then false else valid s (i+w)

@@ -1,4 +1,5 @@
 #include "femu_order_key.h"
+#include "femu_order_key_decide.h"
 #include "femu_map_key_policy.h"
 
 #include <math.h>
@@ -13,25 +14,30 @@
 void femu_write_be64(_array uint8_t *out, size_t cap, size_t off, uint64_t val)
   _requires(out._length == cap && cap >= 8 && off <= cap - 8)
   _ensures(_forall(size_t k, (k < off || (k >= off + 8 && k < cap)) ==> out[k] == _old(out[k])))
+  _ensures(out[off] == val / 72057594037927936ULL && out[off + 1] == val / 281474976710656ULL % 256)
+  _ensures(out[off + 2] == val / 1099511627776ULL % 256 && out[off + 3] == val / 4294967296ULL % 256)
+  _ensures(out[off + 4] == val / 16777216ULL % 256 && out[off + 5] == val / 65536ULL % 256)
+  _ensures(out[off + 6] == val / 256ULL % 256 && out[off + 7] == val % 256)
 {
   (void)cap;
-  out[off + 0U] = (uint8_t)(val >> 56U);
-  out[off + 1U] = (uint8_t)(val >> 48U);
-  out[off + 2U] = (uint8_t)(val >> 40U);
-  out[off + 3U] = (uint8_t)(val >> 32U);
-  out[off + 4U] = (uint8_t)(val >> 24U);
-  out[off + 5U] = (uint8_t)(val >> 16U);
-  out[off + 6U] = (uint8_t)(val >> 8U);
-  out[off + 7U] = (uint8_t)(val);
+  out[off + 0U] = (uint8_t)(val / 72057594037927936ULL);
+  out[off + 1U] = (uint8_t)(val / 281474976710656ULL % 256U);
+  out[off + 2U] = (uint8_t)(val / 1099511627776ULL % 256U);
+  out[off + 3U] = (uint8_t)(val / 4294967296ULL % 256U);
+  out[off + 4U] = (uint8_t)(val / 16777216ULL % 256U);
+  out[off + 5U] = (uint8_t)(val / 65536ULL % 256U);
+  out[off + 6U] = (uint8_t)(val / 256U % 256U);
+  out[off + 7U] = (uint8_t)(val % 256U);
 }
 
 void femu_write_be16(_array uint8_t *out, size_t cap, size_t off, uint16_t val)
   _requires(out._length == cap && cap >= 2 && off <= cap - 2)
   _ensures(_forall(size_t k, (k < off || (k >= off + 2 && k < cap)) ==> out[k] == _old(out[k])))
+  _ensures(out[off] == val / 256 && out[off + 1] == val % 256)
 {
   (void)cap;
-  out[off + 0U] = (uint8_t)(val >> 8U);
-  out[off + 1U] = (uint8_t)(val);
+  out[off + 0U] = (uint8_t)(val / 256U % 256U);
+  out[off + 1U] = (uint8_t)(val % 256U);
 }
 
 static femu_codec_err_t map_wire_status(uint8_t st)
@@ -66,6 +72,8 @@ static inline size_t stuff_byte(_array uint8_t *dst, size_t at, uint8_t b)
 
 #ifndef C2PULSE
 #include "femu_pb_raw_value.h"
+#include "femu_bytes_decide.h"
+#include "femu_order_key_decide.h"
 
 /* Memcomparable kind tags matching `FemuOrderSpec.fst` (`spec_encode_value_cont`) */
 enum {
@@ -85,16 +93,7 @@ enum {
 };
 
 static inline uint64_t max_key_budget(void) {
-  uint64_t cap = FEMU_ARENA_MAX_TOTAL_BYTES;
-  uint64_t smax_safe = (uint64_t)(SIZE_MAX - 16U);
-  if (smax_safe < cap) {
-    cap = smax_safe;
-  }
-  uint64_t pmax = (uint64_t)PTRDIFF_MAX;
-  if (pmax < cap) {
-    cap = pmax;
-  }
-  return cap;
+  return femu_u64_min(femu_u64_min((uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES, (uint64_t)(SIZE_MAX - 16U)), (uint64_t)PTRDIFF_MAX);
 }
 
 static inline uint64_t f64_to_raw_u64(double d) {
@@ -141,56 +140,12 @@ void femu_encode_f64_number_key(double d, uint8_t out10[10]) {
 }
 
 void femu_encode_i64_number_key(int64_t i, uint8_t out10[10]) {
-  uint64_t ui = (uint64_t)i;
-  if (ui == 0ULL) {
-    femu_write_be64(out10, 10U, 0U, 0x8000000000000000ULL);
-    femu_write_be16(out10, 10U, 8U, 0U);
-    return;
-  }
-  if (i > 0) {
-    uint64_t msb = 63ULL - (uint64_t)clz64_nonzero(ui);
-    uint64_t exp = msb + 1023ULL;
-    if (msb <= 52ULL) {
-      uint64_t mant = (ui << (52ULL - msb)) & 0x000FFFFFFFFFFFFFULL;
-      uint64_t bits = (exp << 52ULL) | mant;
-      femu_write_be64(out10, 10U, 0U, bits ^ 0x8000000000000000ULL);
-      femu_write_be16(out10, 10U, 8U, 0U);
-    } else {
-      uint64_t shift = msb - 52ULL;
-      uint64_t mant = (ui >> shift) & 0x000FFFFFFFFFFFFFULL;
-      uint64_t rem = ui & ((1ULL << shift) - 1ULL);
-      uint64_t bits = (exp << 52ULL) | mant;
-      femu_write_be64(out10, 10U, 0U, bits ^ 0x8000000000000000ULL);
-      femu_write_be16(out10, 10U, 8U, (uint16_t)rem);
-    }
-    return;
-  }
-
-  /* Negative i in [-2^63 .. -1] */
-  uint64_t mag = 0ULL - ui;
-  uint64_t msb = 63ULL - (uint64_t)clz64_nonzero(mag);
-  uint64_t exp = msb + 1023ULL;
-  if (msb <= 52ULL) {
-    uint64_t mant = (mag << (52ULL - msb)) & 0x000FFFFFFFFFFFFFULL;
-    uint64_t bits = 0x8000000000000000ULL | (exp << 52ULL) | mant;
-    femu_write_be64(out10, 10U, 0U, ~bits);
-    femu_write_be16(out10, 10U, 8U, 0U);
-  } else {
-    uint64_t shift = msb - 52ULL;
-    uint64_t mant = (mag >> shift) & 0x000FFFFFFFFFFFFFULL;
-    uint64_t rem = mag & ((1ULL << shift) - 1ULL);
-    if (rem == 0ULL) {
-      uint64_t bits = 0x8000000000000000ULL | (exp << 52ULL) | mant;
-      femu_write_be64(out10, 10U, 0U, ~bits);
-      femu_write_be16(out10, 10U, 8U, 0U);
-    } else {
-      uint64_t exp_mant_ceil = ((exp << 52ULL) | mant) + 1ULL;
-      uint64_t delta = (1ULL << shift) - rem;
-      uint64_t bits = 0x8000000000000000ULL | exp_mant_ceil;
-      femu_write_be64(out10, 10U, 0U, ~bits);
-      femu_write_be16(out10, 10U, 8U, (uint16_t)delta);
-    }
-  }
+  uint64_t sign = (uint64_t)i >> 63U;
+  uint64_t mag = ((uint64_t)i ^ (0ULL - sign)) + sign;
+  uint32_t msb = 63U - clz64_nonzero(mag | 1ULL); /* zero reads as 1; the kernels do not use its top bit */
+  uint16_t low = 0U;
+  femu_write_be64(out10, 10U, 0U, femu_i64_key(sign == 1ULL, mag, msb, &low));
+  femu_write_be16(out10, 10U, 8U, low);
 }
 
 femu_codec_err_t femu_firestore_validate_vector_write(const femu_value_t *val) {
@@ -586,12 +541,10 @@ static femu_codec_err_t encode_order_key(uint32_t limit, const femu_value_t *val
     return merr;
   }
   uint8_t *buf = (uint8_t *)femu_arena_alloc_aligned(arena, exact_len, 1U);
-  if (buf == NULL) {
-    return FEMU_CODEC_ERR_OOM;
-  }
-  size_t written = emit_value_key(buf, exact_len, val);
-  if (written != exact_len) {
-    return FEMU_CODEC_ERR_INVALID_INPUT;
+  size_t written = buf != NULL ? emit_value_key(buf, exact_len, val) : 0U;
+  uint8_t outcome = femu_ok_emit_outcome(buf != NULL, written, exact_len);
+  if (outcome != 0U) {
+    return outcome == 1U ? FEMU_CODEC_ERR_OOM : FEMU_CODEC_ERR_INVALID_INPUT;
   }
   out_key->ptr = buf;
   out_key->len = written;
@@ -1185,42 +1138,42 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
                                           uint32_t depth,
                                           femu_arena_t *arena,
                                           femu_value_t *out_val, femu_map_key_error_t *key_error) {
-  if (rv == NULL || rv->active_fno == 0U) {
+  if (rv == NULL) {
     return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
   }
 
-  switch (rv->active_fno) {
-    case 11U:
+  switch (femu_ok_value_class(rv->active_fno)) {
+    case 1U:
       out_val->kind = FEMU_VAL_NULL;
       return FEMU_CODEC_OK;
-    case 1U:
+    case 2U:
       out_val->kind = FEMU_VAL_BOOL;
       out_val->u.bool_val = rv->u.u64_val != 0ULL;
       return FEMU_CODEC_OK;
-    case 2U:
+    case 3U:
       out_val->kind = FEMU_VAL_INT64;
       out_val->u.int64_val = (int64_t)rv->u.u64_val;
       return FEMU_CODEC_OK;
-    case 3U:
+    case 4U:
       out_val->kind = FEMU_VAL_DOUBLE;
       out_val->u.double_val = raw_u64_to_f64(rv->u.u64_val);
       return FEMU_CODEC_OK;
-    case 17U:
+    case 5U:
       out_val->kind = FEMU_VAL_STRING;
       out_val->u.slice_val = rv->u.slice_val;
       return FEMU_CODEC_OK;
-    case 18U:
+    case 6U:
       out_val->kind = FEMU_VAL_BYTES;
       out_val->u.slice_val = rv->u.slice_val;
       return FEMU_CODEC_OK;
-    case 5U:
+    case 7U:
       out_val->kind = FEMU_VAL_REFERENCE;
       out_val->u.slice_val = rv->u.slice_val;
       return FEMU_CODEC_OK;
-    case 10U: {
+    case 8U: {
       int64_t sec = rv->u.ts.seconds;
       int32_t ns = rv->u.ts.nanos;
-      if (sec < -62135596800LL || sec > 253402300799LL || ns < 0 || ns >= 1000000000) {
+      if (!femu_ok_timestamp_ok(sec, ns)) {
         return FEMU_CODEC_ERR_INVALID_TIMESTAMP;
       }
       out_val->kind = FEMU_VAL_TIMESTAMP;
@@ -1228,7 +1181,7 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       out_val->u.timestamp_val.nanos = (uint32_t)ns;
       return FEMU_CODEC_OK;
     }
-    case 8U: {
+    case 9U: {
       double lat = rv->u.gp.lat;
       double lng = rv->u.gp.lng;
       if (isnan(lat) || isnan(lng) || lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
@@ -1239,7 +1192,7 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       out_val->u.geopoint_val.longitude = lng;
       return FEMU_CODEC_OK;
     }
-    case 9U: {
+    case 10U: {
       if (depth >= FEMU_MAX_NESTING_DEPTH) {
         return FEMU_CODEC_ERR_NESTING_DEPTH;
       }
@@ -1259,7 +1212,7 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       out_val->u.array_val.count = count;
       return FEMU_CODEC_OK;
     }
-    case 6U: {
+    case 11U: {
       size_t raw_count = rv->u.map.count;
       if (raw_count == 0U) {
         if (depth >= FEMU_MAX_NESTING_DEPTH) {
@@ -1298,7 +1251,8 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
 
       size_t unique_count = 0U;
       for (size_t i = 0U; i < raw_count; i++) {
-        if (i + 1U < raw_count && femu_slice_eq(items[i].key, items[i + 1U].key)) {
+        if (i + 1U < raw_count &&
+            femu_bytes_eq(items[i].key.ptr, items[i].key.len, items[i + 1U].key.ptr, items[i + 1U].key.len)) {
           continue;
         }
         items[unique_count++] = items[i];
@@ -1307,10 +1261,11 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       /* Check Vector wire sentinel (`{"__type__": "__vector__", "value": ArrayValue}`)
          BEFORE enforcing `depth >= FEMU_MAX_NESTING_DEPTH` (`decode.rs:270-300`). */
       if (unique_count == 2U &&
-          femu_slice_eq(items[0U].key, femu_slice_from_cstr("__type__")) &&
-          femu_slice_eq(items[1U].key, femu_slice_from_cstr("value")) &&
+          femu_bytes_eq(items[0U].key.ptr, items[0U].key.len, (const uint8_t *)"__type__", 8U) &&
+          femu_bytes_eq(items[1U].key.ptr, items[1U].key.len, (const uint8_t *)"value", 5U) &&
           items[0U].val != NULL && items[0U].val->active_fno == 17U &&
-          femu_slice_eq(items[0U].val->u.slice_val, femu_slice_from_cstr("__vector__")) &&
+          femu_bytes_eq(items[0U].val->u.slice_val.ptr, items[0U].val->u.slice_val.len, (const uint8_t *)"__vector__",
+                        10U) &&
           items[1U].val != NULL && items[1U].val->active_fno == 9U) {
         size_t dim_count = items[1U].val->u.arr.count;
         double *dims = NULL;
@@ -1320,16 +1275,14 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
         }
         size_t di = 0U;
         for (pb_raw_array_node_t *an = items[1U].val->u.arr.head; an != NULL; an = an->next) {
-          if (an->elem == NULL || an->elem->active_fno == 0U) {
+          uint8_t dim = an->elem == NULL ? 0U : femu_ok_vector_dim(an->elem->active_fno);
+          if (dim == 0U) {
             return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
           }
-          if (an->elem->active_fno == 3U) {
-            dims[di++] = raw_u64_to_f64(an->elem->u.u64_val);
-          } else if (an->elem->active_fno == 2U) {
-            dims[di++] = (double)(int64_t)an->elem->u.u64_val;
-          } else {
+          if (dim == 3U) {
             return FEMU_CODEC_ERR_INVALID_VECTOR;
           }
+          dims[di++] = dim == 1U ? raw_u64_to_f64(an->elem->u.u64_val) : (double)(int64_t)an->elem->u.u64_val;
         }
         out_val->kind = FEMU_VAL_VECTOR;
         out_val->u.vector_val.dims = dims;
@@ -1364,10 +1317,7 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       out_val->u.map_val.count = unique_count;
       return FEMU_CODEC_OK;
     }
-    case 19U:
-    case 20U:
-    case 21U:
-    case 22U:
+    case 12U:
       return FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE;
     default:
       return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;

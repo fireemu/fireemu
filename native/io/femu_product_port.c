@@ -3,6 +3,7 @@
 #endif
 #include "femu_product_port.h"
 #include "femu_stream_queue.h"
+#include "femu_product_port_decide.h"
 #ifndef C2PULSE
 #include "femu_hub.h"
 #include "femu_rtdb_rest.h"
@@ -61,30 +62,28 @@ static void *port_ctx(const femu_server_t *srv, const femu_conn_t *c) {
 }
 
 static size_t ops_max_body(const femu_server_t *srv, const femu_product_ops_t *ops) {
-  if (srv->services.profile.kind == FEMU_PROFILE_STRICT && ops->strict_max_body_bytes != 0U) {
-    return ops->strict_max_body_bytes;
-  }
-  return ops->max_body_bytes != 0U ? ops->max_body_bytes : FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES;
+  return femu_pp_max_body(srv->services.profile.kind == FEMU_PROFILE_STRICT, ops->strict_max_body_bytes,
+                          ops->max_body_bytes, FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES);
 }
 
 static size_t ops_ws_max(const femu_product_ops_t *ops) {
-  return ops->ws_max_message != 0U ? ops->ws_max_message : FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE;
+  return femu_pp_or_default_size(ops->ws_max_message, FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE);
 }
 
 static size_t ops_max_pending(const femu_product_ops_t *ops) {
-  return ops->max_pending_bytes != 0U ? ops->max_pending_bytes : FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES;
+  return femu_pp_or_default_size(ops->max_pending_bytes, FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES);
 }
 
 static uint64_t ops_header_timeout(const femu_product_ops_t *ops) {
-  return ops->header_timeout_ms != 0U ? ops->header_timeout_ms : FEMU_PRODUCT_DEFAULT_HEADER_TIMEOUT_MS;
+  return femu_pp_or_default_u64(ops->header_timeout_ms, FEMU_PRODUCT_DEFAULT_HEADER_TIMEOUT_MS);
 }
 
 static uint64_t ops_ws_idle(const femu_product_ops_t *ops) {
-  return ops->ws_idle_ms != 0U ? ops->ws_idle_ms : FEMU_PRODUCT_DEFAULT_WS_IDLE_MS;
+  return femu_pp_or_default_u64(ops->ws_idle_ms, FEMU_PRODUCT_DEFAULT_WS_IDLE_MS);
 }
 
 static uint64_t ops_hold(const femu_product_ops_t *ops) {
-  return ops->hold_ms != 0U ? ops->hold_ms : FEMU_PRODUCT_DEFAULT_HOLD_MS;
+  return femu_pp_or_default_u64(ops->hold_ms, FEMU_PRODUCT_DEFAULT_HOLD_MS);
 }
 
 /* --- References --- */
@@ -110,12 +109,10 @@ size_t femu_product_port_ws_pending_limit(const femu_server_t *srv, const femu_c
 }
 
 static bool product_room(femu_server_t *srv, femu_conn_t *c) {
-  if (!c->active) return false;
-  if (c->wlen - c->wpos > ops_max_pending(port_ops(srv, c))) {
-    femu_server_close_conn(srv, c);
-    return false;
-  }
-  return true;
+  if (!c->active) return false; /* port_ops reads c->product, which only a live connection has */
+  uint8_t room = femu_pp_room(true, c->wlen - c->wpos, ops_max_pending(port_ops(srv, c)));
+  if (room == 2U) femu_server_close_conn(srv, c);
+  return room == 0U;
 }
 
 static bool product_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len) {
@@ -124,12 +121,8 @@ static bool product_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *byt
 
 static bool header_list_valid(const femu_http_header_t *headers, size_t count) {
   for (size_t i = 0U; i < count; i++) {
-    if (headers[i].name.len == 0U || femu_wire_has_strict_ctl(headers[i].name.ptr, headers[i].name.len) ||
-        femu_wire_has_header_ctl(headers[i].value.ptr, headers[i].value.len)) {
+    if (!femu_pp_header_ok(headers[i].name.ptr, headers[i].name.len, headers[i].value.ptr, headers[i].value.len)) {
       return false;
-    }
-    for (size_t k = 0U; k < headers[i].name.len; k++) {
-      if (headers[i].name.ptr[k] == ':' || headers[i].name.ptr[k] == ' ') return false;
     }
   }
   return true;
@@ -165,8 +158,7 @@ static bool queue_reply(femu_server_t *srv, femu_conn_ref_t conn, uint16_t statu
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL || reason == NULL) return false;
   struct femu_product_conn *pc = c->product;
-  bool answering = !pc->replied && ((pc->mode == FEMU_PRODUCT_CONN_HTTP1 && pc->in_handler) ||
-                                    pc->mode == FEMU_PRODUCT_CONN_HELD);
+  bool answering = femu_pp_can_answer(pc->replied, pc->mode, pc->in_handler, true);
   if (!answering || !text_safe(reason) || !text_safe(content_type) || !header_list_valid(headers, header_count)) {
     return false;
   }
@@ -217,7 +209,7 @@ bool femu_product_hold(femu_server_t *srv, femu_conn_ref_t conn, uint32_t hold_m
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL) return false;
   struct femu_product_conn *pc = c->product;
-  if (pc->mode != FEMU_PRODUCT_CONN_HTTP1 || !pc->in_handler || pc->replied) return false;
+  if (!femu_pp_can_answer(pc->replied, pc->mode, pc->in_handler, false)) return false;
   pc->mode = FEMU_PRODUCT_CONN_HELD;
   pc->hold_generation++;
   pc->hold_deadline_ms = femu_product_now_ms() + (hold_ms != 0U ? hold_ms : ops_hold(port_ops(srv, c)));
@@ -234,11 +226,11 @@ static bool format_stream_head(femu_arena_t *arena, uint16_t status, const char 
   if (dst == NULL) return false;
   int n = snprintf((char *)dst, cap, "HTTP/1.%u %u %s\r\n%s%s", reply_http10 ? 0U : 1U, (unsigned)status, reason,
                    chunked ? "Transfer-Encoding: chunked\r\n" : "", connection_header);
-  if (n < 0 || (size_t)n >= cap) return false;
+  if (!femu_pp_printed_fits(n, cap)) return false;
   size_t pos = (size_t)n;
   if (content_type != NULL && content_type[0] != '\0') {
     int m = snprintf((char *)dst + pos, cap - pos, "Content-Type: %s\r\n", content_type);
-    if (m < 0 || (size_t)m >= cap - pos) return false;
+    if (!femu_pp_printed_fits(m, cap - pos)) return false;
     pos += (size_t)m;
   }
   for (size_t i = 0U; i < count; i++) {
@@ -268,8 +260,9 @@ static bool queue_stream_size(femu_server_t *srv, femu_conn_t *c, size_t len, bo
 
 static bool queue_stream_chunk(femu_server_t *srv, femu_conn_t *c, bool chunked, femu_slice_t data,
                                bool uppercase) {
-  if (data.len == 0U) return true; /* an empty chunk would end the answer */
-  if (!chunked) return product_write(srv, c, data.ptr, data.len);
+  uint8_t plan = femu_pp_chunk_plan(data.len, chunked); /* an empty chunk would end the answer */
+  if (plan == 0U) return true;
+  if (plan == 1U) return product_write(srv, c, data.ptr, data.len);
   return queue_stream_size(srv, c, data.len, uppercase) && product_write(srv, c, data.ptr, data.len) &&
          product_write(srv, c, (const uint8_t *)"\r\n", 2U);
 }
@@ -291,22 +284,19 @@ void femu_product_port_resume_input(femu_server_t *srv, femu_conn_t *c) {
 
 void femu_product_port_on_output_drained(femu_server_t *srv, femu_conn_t *c) {
   struct femu_product_conn *pc = c->product;
-  if (pc->mode != FEMU_PRODUCT_CONN_STREAMING) return;
-  if (pc->body.bytes != NULL) {
-    drain_owned_body(srv, c);
-    return;
-  }
   femu_stream_queue_t *queue = &pc->stream;
   femu_stream_frame_t *frame = queue->head;
   uint32_t *ticks = frame == NULL ? &queue->trailing_ticks : &frame->ticks_before;
-  if (*ticks != 0U) {
+  uint8_t action = femu_pp_drained_action(pc->mode == FEMU_PRODUCT_CONN_STREAMING, pc->body.bytes != NULL, *ticks,
+                                          frame != NULL);
+  if (action == 1U) {
+    drain_owned_body(srv, c);
+  } else if (action == 2U) {
     if (queue_stream_chunk(srv, c, !pc->http10, port_ops(srv, c)->stream_keepalive, true)) {
       (*ticks)--;
       queue->pending--;
     }
-    return;
-  }
-  if (frame != NULL) {
+  } else if (action == 3U) {
     pc->body = femu_stream_queue_pop(queue);
     if (pc->http10 || queue_stream_size(srv, c, pc->body.len, true)) drain_owned_body(srv, c);
   }
@@ -444,15 +434,16 @@ bool femu_product_stream_enqueue_owned(femu_server_t *srv, femu_conn_ref_t conn,
 
 bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char *event, femu_slice_t data) {
   femu_conn_t *c = conn_of(srv, conn);
-  if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING || c->product->body.bytes != NULL ||
-      c->product->stream.pending != 0U || c->product->stream.exhausted) return false;
-  /* An event name with a line break would start another field (an injected event). */
-  if (event != NULL && (strchr(event, '\r') != NULL || strchr(event, '\n') != NULL)) return false;
+  if (c == NULL || !femu_pp_stream_idle(c->product->mode, c->product->body.bytes != NULL, c->product->stream.pending,
+                                         c->product->stream.exhausted)) return false;
   size_t elen = event != NULL ? strlen(event) : 0U;
+  /* An event name with a line break would start another field (an injected event). */
+  if (event != NULL && !femu_pp_no_line_break((const uint8_t *)event, elen)) return false;
   /* Every line of `data` (CR, LF and CRLF all end a line in the event stream) becomes one `data:` field. */
   size_t lines = 1U;
-  for (size_t i = 0U; i < data.len; i++) {
-    if (data.ptr[i] == '\n' || (data.ptr[i] == '\r' && (i + 1U >= data.len || data.ptr[i + 1U] != '\n'))) lines++;
+  for (size_t at = femu_pp_line_end(data.ptr, data.len, 0U); at < data.len;
+       at = femu_pp_line_end(data.ptr, data.len, femu_pp_line_next(data.ptr, data.len, at))) {
+    lines++;
   }
   size_t cap = elen + 8U + data.len + lines * 7U + 2U;
   uint8_t *buf = (uint8_t *)malloc(cap);
@@ -466,16 +457,15 @@ bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char
     buf[pos++] = '\n';
   }
   size_t start = 0U;
-  for (size_t i = 0U; i <= data.len; i++) {
-    bool end = i == data.len || data.ptr[i] == '\n' || data.ptr[i] == '\r';
-    if (!end) continue;
+  for (;;) {
+    size_t end = femu_pp_line_end(data.ptr, data.len, start);
     memcpy(buf + pos, "data: ", 6U);
     pos += 6U;
-    if (i > start) memcpy(buf + pos, data.ptr + start, i - start);
-    pos += i - start;
+    if (end > start) memcpy(buf + pos, data.ptr + start, end - start);
+    pos += end - start;
     buf[pos++] = '\n';
-    if (i < data.len && data.ptr[i] == '\r' && i + 1U < data.len && data.ptr[i + 1U] == '\n') i++;
-    start = i + 1U;
+    if (end == data.len) break;
+    start = femu_pp_line_next(data.ptr, data.len, end);
   }
   buf[pos++] = '\n';
   bool ok = femu_product_stream_chunk(srv, conn, femu_slice_from_bytes(buf, pos));
@@ -499,25 +489,16 @@ bool femu_product_stream_end(femu_server_t *srv, femu_conn_ref_t conn) {
 /* --- WebSocket --- */
 
 bool femu_product_is_ws_upgrade(const femu_http1_req_t *req) {
-  femu_slice_t up;
-  if (req == NULL || !femu_slice_eq(req->method, femu_slice_from_cstr("GET")) ||
-      !femu_http1_get_header(req, "upgrade", &up) || up.len != 9U) {
-    return false;
-  }
-  static const char k_ws[] = "websocket";
-  for (size_t i = 0U; i < 9U; i++) {
-    uint8_t ch = up.ptr[i];
-    if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + 32U);
-    if (ch != (uint8_t)k_ws[i]) return false;
-  }
-  return true;
+  femu_slice_t up = femu_slice_from_bytes(NULL, 0U);
+  return req != NULL && femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
+         femu_http1_get_header(req, "upgrade", &up) && femu_pp_ascii_ieq(up.ptr, up.len, (const uint8_t *)"websocket", 9U);
 }
 
 bool femu_product_ws_accept(femu_server_t *srv, femu_conn_ref_t conn, const femu_http1_req_t *req) {
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL || req == NULL) return false;
   struct femu_product_conn *pc = c->product;
-  if (pc->mode != FEMU_PRODUCT_CONN_HTTP1 || !pc->in_handler || pc->replied) return false;
+  if (!femu_pp_can_answer(pc->replied, pc->mode, pc->in_handler, false)) return false;
   femu_slice_t key;
   char accept[FEMU_WS_ACCEPT_KEY_CHARS + 1U];
   if (!femu_http1_get_header(req, "sec-websocket-key", &key) || !femu_ws_accept_key(key, accept)) {
@@ -531,7 +512,7 @@ bool femu_product_ws_accept(femu_server_t *srv, femu_conn_ref_t conn, const femu
                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                    "Sec-WebSocket-Accept: %s\r\n\r\n",
                    accept);
-  if (n <= 0 || (size_t)n >= sizeof(head) || !product_write(srv, c, (const uint8_t *)head, (size_t)n)) return false;
+  if (n == 0 || !femu_pp_printed_fits(n, sizeof(head)) || !product_write(srv, c, (const uint8_t *)head, (size_t)n)) return false;
   pc->replied = true;
   pc->mode = FEMU_PRODUCT_CONN_WEBSOCKET;
   pc->last_rx_ms = femu_product_now_ms();
@@ -628,18 +609,11 @@ static bool origin_forbidden(const femu_http1_req_t *req) {
   femu_slice_t origin = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < req->header_count; i++) {
     femu_slice_t n = req->headers[i].name;
-    if (n.len != 6U) continue;
-    bool eq = true;
-    for (size_t k = 0U; k < 6U && eq; k++) {
-      uint8_t ch = n.ptr[k];
-      if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + 32U);
-      eq = ch == (uint8_t)"origin"[k];
-    }
-    if (!eq) continue;
+    if (!femu_pp_ascii_ieq(n.ptr, n.len, (const uint8_t *)"origin", 6U)) continue;
     count++;
     origin = req->headers[i].value;
   }
-  return count > 1U || (count == 1U && !femu_origin_is_loopback(origin));
+  return femu_pp_origin_refused(count, count == 1U && femu_origin_is_loopback(origin));
 }
 
 /* An answer this layer gives on its own (a refusal); the request is not the product's. */
@@ -653,13 +627,12 @@ static void refuse(femu_server_t *srv, femu_conn_t *c, uint16_t status, const ch
   femu_slice_t wire;
   femu_http_header_t cache = {femu_slice_from_cstr("cache-control"), femu_slice_from_cstr("no-store")};
   bool hub = port_ops(srv, c) == &femu_hub_ops;
-  if (femu_http1_format_response(&tmp, status, reason, ct, hub ? &cache : NULL, hub ? 1U : 0U,
-                                 femu_slice_from_cstr(body), keep_alive, &wire) &&
-      product_write(srv, c, wire.ptr, wire.len)) {
-    if (!keep_alive) c->close_after_write = true;
-  } else if (c->active) {
-    femu_server_close_conn(srv, c);
-  }
+  bool written = femu_http1_format_response(&tmp, status, reason, ct, hub ? &cache : NULL, hub ? 1U : 0U,
+                                            femu_slice_from_cstr(body), keep_alive, &wire) &&
+                 product_write(srv, c, wire.ptr, wire.len);
+  uint8_t outcome = femu_pp_refusal_outcome(written, keep_alive, c->active);
+  if (outcome == 1U) c->close_after_write = true;
+  else if (outcome == 2U) femu_server_close_conn(srv, c);
   femu_arena_destroy(&tmp);
 }
 
@@ -698,49 +671,51 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       continue;
     }
     /* Let the Hub apply Host, capability and browser checks before rejecting an unread export body. */
-    if (hub && req.headers_complete && (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE || req.body_chunked) &&
-        femu_slice_eq(req.method, femu_slice_from_cstr("POST")) &&
-        femu_slice_eq(req.path_raw, femu_slice_from_cstr("/_admin/export"))) {
+    if (femu_pp_hub_export_head_only(hub, req.headers_complete, we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE,
+                                     req.body_chunked,
+                                     femu_slice_eq(req.method, femu_slice_from_cstr("POST")) &&
+                                         femu_slice_eq(req.path_raw, femu_slice_from_cstr("/_admin/export")))) {
       req.keep_alive = false;
       req.body = femu_slice_from_bytes(NULL, 0);
       req.consumed_bytes = 0;
       req.body_chunked = false;
       we = FEMU_WIRE_OK;
     }
-    if (database && req.headers_complete) {
-      size_t received = req.body_chunked ? req.chunked_decoded_len : req.body.len;
-      if (received > ops_max_body(srv, ops)) {
-        refuse_large_body(srv, c, ops);
-        return;
-      }
-      if (we != FEMU_WIRE_OK && (we != FEMU_WIRE_NEED_MORE || c->peer_eof)) {
-        refuse(srv, c, 400U, "Bad Request", NULL, "Invalid request body.", false);
-        return;
-      }
+    size_t received = req.body_chunked ? req.chunked_decoded_len : req.body.len;
+    uint8_t body_action = femu_pp_database_body(database, req.headers_complete,
+                                                database && received > ops_max_body(srv, ops), we, c->peer_eof);
+    if (body_action == 1U) {
+      refuse_large_body(srv, c, ops);
+      return;
     }
-    if (we == FEMU_WIRE_NEED_MORE) {
-      if (c->peer_eof && req.headers_complete) {
-        refuse(srv, c, 400U, "Bad Request", NULL, "Invalid request body.", false);
-        return;
-      }
+    if (body_action == 2U) {
+      refuse(srv, c, 400U, "Bad Request", NULL, "Invalid request body.", false);
+      return;
+    }
+    uint8_t action = femu_pp_parse_action(we, req.headers_complete, c->peer_eof, hub);
+    if (action == 2U) {
+      refuse(srv, c, 400U, "Bad Request", NULL, "Invalid request body.", false);
+      return;
+    }
+    if (action == 1U) {
       if (pc->request_since_ms == 0ULL) pc->request_since_ms = femu_product_now_ms();
-      if (req.headers_complete && req.http_minor == 1U && req.expects_100_continue && !pc->expect_sent) {
+      if (femu_pp_send_continue(req.headers_complete, req.http_minor, req.expects_100_continue, pc->expect_sent)) {
         pc->expect_sent = true;
         static const uint8_t k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
         (void)product_write(srv, c, k100, sizeof(k100) - 1U);
       }
       return;
     }
-    if (we == FEMU_WIRE_ERR_HOST_FORBIDDEN) {
-      if (hub) {
-        refuse(srv, c, 403U, "Forbidden", "application/json",
-               "{\"error\":\"the Emulator Hub answers loopback Hosts only\"}", false);
-        return;
-      }
+    if (action == 3U) {
+      refuse(srv, c, 403U, "Forbidden", "application/json",
+             "{\"error\":\"the Emulator Hub answers loopback Hosts only\"}", false);
+      return;
+    }
+    if (action == 4U) {
       size_t hcnt = 0U;
       femu_slice_t hval = femu_slice_from_bytes(NULL, 0U);
       for (size_t i = 0U; i < req.header_count; i++) {
-        if (req.headers[i].name.len == 4U && strncasecmp((const char *)req.headers[i].name.ptr, "host", 4U) == 0) {
+        if (femu_pp_ascii_ieq(req.headers[i].name.ptr, req.headers[i].name.len, (const uint8_t *)"host", 4U)) {
           hcnt++;
           hval = req.headers[i].value;
         }
@@ -750,11 +725,11 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       refuse(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", hbody, false);
       return;
     }
-    if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
+    if (action == 5U) {
       refuse_large_body(srv, c, ops);
       return;
     }
-    if (we != FEMU_WIRE_OK) {
+    if (action == 6U) {
       const char *reason;
       uint16_t status = femu_http1_parse_error_status(we, femu_slice_from_bytes(c->rbuf, c->rlen), &reason);
       refuse(srv, c, status, reason, NULL, "", false);
@@ -776,12 +751,7 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
     femu_product_verdict_t v = ops->on_request(srv, port_ctx(srv, c), ref_of(srv, c), &req);
     if (!c->active) return;
     pc->in_handler = false;
-    bool consistent = (v == FEMU_PRODUCT_REPLIED && pc->replied && pc->mode == FEMU_PRODUCT_CONN_HTTP1) ||
-                      (v == FEMU_PRODUCT_HELD && pc->mode == FEMU_PRODUCT_CONN_HELD) ||
-                      (v == FEMU_PRODUCT_STREAMING && pc->mode == FEMU_PRODUCT_CONN_STREAMING) ||
-                      (v == FEMU_PRODUCT_UPGRADED && pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET) ||
-                      (v == FEMU_PRODUCT_DECLINED && !pc->replied);
-    if (!consistent) {
+    if (!femu_pp_verdict_consistent(v, pc->replied, pc->mode)) {
       /* A handler that said one thing and did another leaves the connection in no known state. */
       femu_server_close_conn(srv, c);
       return;
@@ -836,25 +806,31 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
   size_t max_buf = (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_ws_max(ops) : ops_max_body(srv, ops)) +
                    FEMU_HTTP1_MAX_HEADER_BYTES + 1024U;
   /* The end of input is not read while requests wait behind a large answer: it would end the connection first. */
-  for (size_t chunks = 0U; chunks < 8U && c->active && !c->close_after_write && !c->peer_eof && !(c->large_output && c->rlen > 0U); chunks++) {
+  for (size_t chunks = 0U;
+       femu_pp_keep_reading(chunks, c->active, c->close_after_write, c->peer_eof, c->large_output, c->rlen);
+       chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));
-    if (r < 0) {
-      if (errno == EINTR) continue;
-      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+    int read_errno = r < 0 ? errno : 0;
+    uint8_t outcome = femu_pp_read_outcome((int64_t)r, read_errno == EINTR,
+                                           read_errno == EAGAIN || read_errno == EWOULDBLOCK);
+    if (outcome == 1U) continue;
+    if (outcome == 2U) break;
+    if (outcome == 3U) {
       femu_server_close_conn(srv, c);
       return;
     }
-    if (r == 0) {
+    if (outcome == 4U) {
       c->peer_eof = true;
       if (c->proto == FEMU_CONN_PROTO_HTTP1 && pc->mode == FEMU_PRODUCT_CONN_HTTP1) http1_drain(srv, c);
       break;
     }
     if ((size_t)r > max_buf - c->rlen) {
       /* More than a request or a message can be: what is held is not answered out of turn. */
-      if (pc->mode == FEMU_PRODUCT_CONN_HTTP1) {
+      uint8_t action = femu_pp_oversize_action(pc->mode);
+      if (action == 0U) {
         refuse_large_body(srv, c, ops);
         if (c->active) femu_server_flush_conn(srv, c);
-      } else if (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET) {
+      } else if (action == 1U) {
         ws_send_close_and_end(srv, c, FEMU_WS_CLOSE_TOO_BIG);
       } else {
         femu_server_close_conn(srv, c);
@@ -862,9 +838,7 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
       return;
     }
     if (c->rlen + (size_t)r > c->rcap) {
-      size_t ncap = c->rcap < 16384U ? 16384U : c->rcap;
-      while (ncap < c->rlen + (size_t)r) ncap *= 2U;
-      if (ncap > max_buf) ncap = max_buf;
+      size_t ncap = femu_pp_grow_cap(c->rcap, c->rlen + (size_t)r, max_buf);
       uint8_t *nb = (uint8_t *)realloc(c->rbuf, ncap);
       if (nb == NULL) {
         femu_server_close_conn(srv, c);
@@ -884,12 +858,13 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
       }
       if (c->proto == FEMU_CONN_PROTO_H2C) pc->mode = FEMU_PRODUCT_CONN_H2C;
     }
-    if (c->proto == FEMU_CONN_PROTO_NEED_MORE) continue;
-    if (pc->mode == FEMU_PRODUCT_CONN_H2C) {
+    uint8_t route = femu_pp_readable_route(c->proto, pc->mode);
+    if (route == 0U) continue;
+    if (route == 1U) {
       femu_server_process_h2c(srv, c);
-    } else if (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET) {
+    } else if (route == 2U) {
       ws_drain(srv, c);
-    } else if (pc->mode == FEMU_PRODUCT_CONN_HTTP1) {
+    } else if (route == 3U) {
       http1_drain(srv, c);
     }
     /* HELD and STREAMING: what arrives waits for the answer (the next pipelined request). */
@@ -907,14 +882,15 @@ static void tick_stream(femu_server_t *srv, femu_conn_t *c, const femu_product_o
   if (c->peer_eof) return;
   struct femu_product_conn *pc = c->product;
   femu_stream_queue_t *queue = &pc->stream;
-  if (!queue->exhausted && ops->stream_keepalive_ms != 0U && ops->stream_keepalive.len != 0U) {
+  if (femu_pp_stream_ticks(queue->exhausted, ops->stream_keepalive_ms, ops->stream_keepalive.len)) {
     femu_stream_queue_tick(queue, now, ops->stream_keepalive_ms, ops->stream_keepalive_capacity);
     if (queue->exhausted) notify_stream_exhausted(srv, c, ops);
   }
-  if (c->wpos != c->wlen) return;
-  if (pc->body.bytes != NULL || queue->pending != 0U) {
+  uint8_t action = femu_pp_stream_tick_action(c->wpos == c->wlen, pc->body.bytes != NULL, queue->pending,
+                                              queue->exhausted);
+  if (action == 1U) {
     femu_server_flush_conn(srv, c);
-  } else if (queue->exhausted) {
+  } else if (action == 2U) {
     /* End from the reactor tick so resuming HTTP/1 can flush or process buffered requests safely. */
     (void)femu_product_stream_end(srv, ref_of(srv, c));
   }
@@ -928,27 +904,28 @@ void femu_product_port_tick(femu_server_t *srv) {
     struct femu_product_conn *pc = c->product;
     const femu_product_ops_t *ops = port_ops(srv, c);
     if (c->close_after_write) {
-      if (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET && now >= pc->close_started_ms &&
-          now - pc->close_started_ms >= ops_ws_idle(ops)) femu_server_close_conn(srv, c);
+      if (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET && femu_pp_elapsed(now, pc->close_started_ms, ops_ws_idle(ops)))
+        femu_server_close_conn(srv, c);
       continue;
     }
     if (pc->mode == FEMU_PRODUCT_CONN_HTTP1) {
       /* Slowloris: a request head or body that does not finish, or a connection that sends nothing, in time. */
-      uint64_t since = pc->request_since_ms != 0ULL ? pc->request_since_ms : pc->idle_since_ms;
-      if (now >= since && now - since >= ops_header_timeout(ops) && c->wpos == c->wlen) femu_server_close_conn(srv, c);
+      uint64_t since = femu_pp_http1_since(pc->request_since_ms, pc->idle_since_ms);
+      if (femu_pp_elapsed(now, since, ops_header_timeout(ops)) && c->wpos == c->wlen) femu_server_close_conn(srv, c);
     } else if (pc->mode == FEMU_PRODUCT_CONN_HELD) {
-      if (now >= pc->hold_deadline_ms) {
+      if (femu_pp_elapsed(now, pc->hold_deadline_ms, 0U)) {
         femu_conn_ref_t expired = ref_of(srv, c);
         uint64_t generation = pc->hold_generation;
         if (ops->on_hold_expired != NULL) ops->on_hold_expired(srv, port_ctx(srv, c), expired);
-        if (conn_of(srv, expired) && c->product->mode == FEMU_PRODUCT_CONN_HELD &&
-            c->product->hold_generation == generation) femu_server_close_conn(srv, c);
+        bool live = conn_of(srv, expired) != NULL;
+        if (live && femu_pp_hold_still_expired(live, c->product->mode, c->product->hold_generation, generation))
+          femu_server_close_conn(srv, c);
       }
     } else if (pc->mode == FEMU_PRODUCT_CONN_STREAMING) {
       tick_stream(srv, c, ops, now);
     } else if (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET) {
       /* Reference `run_realtime`: a connection silent past the idle time is closed with 1000. */
-      if (now >= pc->last_rx_ms && now - pc->last_rx_ms >= ops_ws_idle(ops)) {
+      if (femu_pp_elapsed(now, pc->last_rx_ms, ops_ws_idle(ops))) {
         ws_send_close_and_end(srv, c, FEMU_WS_CLOSE_NORMAL);
       }
     }

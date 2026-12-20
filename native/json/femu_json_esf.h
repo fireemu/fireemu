@@ -18,6 +18,10 @@ static inline size_t femu_json_esf_caret_begin(size_t position, size_t context_s
 /* Pure helper: ASCII hex nibble (`0..15`), or `16` when not a hex digit. */
 static inline uint8_t femu_json_esf_hex_nibble(uint8_t byte)
   _ensures(return <= 16U)
+  _ensures((byte >= 48 && byte <= 57) ==> return == byte - 48)
+  _ensures((byte >= 97 && byte <= 102) ==> return == byte - 87)
+  _ensures((byte >= 65 && byte <= 70) ==> return == byte - 55)
+  _ensures(!((byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102) || (byte >= 65 && byte <= 70)) ==> return == 16)
 {
   if (byte >= '0' && byte <= '9') return (uint8_t)(byte - '0');
   if (byte >= 'a' && byte <= 'f') return (uint8_t)(byte - 'a' + 10U);

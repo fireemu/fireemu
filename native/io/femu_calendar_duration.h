@@ -43,6 +43,18 @@ static inline uint8_t femu_clock_delta_unit(bool seconds, bool millis)
   return millis ? 2U : 0U;
 }
 
+/* The message a calendar move reports for the clock's answer: 0 none (ok), 1 would move backwards, 2 outside the
+ * runtime range, 3 overflow (any other error). */
+static inline uint8_t femu_calendar_outcome(int32_t result, int32_t ok, int32_t backwards, int32_t range)
+  _requires(ok != backwards && ok != range && backwards != range)
+  _ensures(return == (result == backwards ? 1 : (result == range ? 2 : (result == ok ? 0 : 3))))
+{
+  if (result == backwards) return 1U;
+  if (result == range) return 2U;
+  if (result == ok) return 0U;
+  return 3U;
+}
+
 #ifndef C2PULSE
 #include "femu_slice.h"
 
@@ -179,8 +191,9 @@ static bool femu_calendar_requested(const femu_json_val_t *body) {
 
 static const char *femu_calendar_apply(femu_vclock_t *trial, femu_i128_t reading, femu_i128_t start,
                                        femu_i128_t target, bool rewind, char detail[768]) {
-  femu_clock_err_t result = femu_vclock_set(trial, target, rewind, reading);
-  if (result == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
+  uint8_t outcome = femu_calendar_outcome(femu_vclock_set(trial, target, rewind, reading), FEMU_CLOCK_OK,
+                                          FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS, FEMU_CLOCK_ERR_FORMAT_RANGE);
+  if (outcome == 1U) {
     char a[FEMU_RFC3339_MAX_BYTES], b[FEMU_RFC3339_MAX_BYTES];
     if (femu_format_control_instant(start, a) || femu_format_control_instant(target, b)) {
       return "clock instant overflow";
@@ -188,8 +201,8 @@ static const char *femu_calendar_apply(femu_vclock_t *trial, femu_i128_t reading
     snprintf(detail, 768, "clock would move backwards from %s to %s", a, b);
     return detail;
   }
-  if (result == FEMU_CLOCK_ERR_FORMAT_RANGE) return "clock instant is outside the configured runtime range";
-  return result == FEMU_CLOCK_OK ? NULL : "clock instant overflow";
+  if (outcome == 2U) return "clock instant is outside the configured runtime range";
+  return outcome == 0U ? NULL : "clock instant overflow";
 }
 
 static const char *femu_calendar_move(const femu_json_val_t *body, const char *fallback, bool advance, bool forward_only,

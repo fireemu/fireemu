@@ -24,6 +24,12 @@ static uint32_t sha1_rotl32(uint32_t x, uint32_t n)
 #endif
 
 #include "FemuCrypto.h"
+#include "femu_crypto_scan.h"
+#include "femu_crypto_decide.h"
+_Static_assert(FEMU_JWT_HS256_MIN_SECRET_BYTES == 32U, "femu_crypto_hs256_secret_ok checks 32 bytes");
+_Static_assert(SIZE_MAX == UINT64_MAX, "the length kernels of femu_crypto_decide.h count in 64 bits");
+_Static_assert(FEMU_CRYPTO_ERR_OOM == 1 && FEMU_CRYPTO_ERR_MALFORMED_JWT == 4 && FEMU_CRYPTO_ERR_UNSUPPORTED_ALG == 5,
+               "femu_crypto_jwt_part_error and femu_crypto_jwt_none_verdict answer these codes");
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 _Thread_local bool femu_crypto_force_scalar;
@@ -86,12 +92,25 @@ uint64_t femu_sha256_hw_block_count(void) {
 #define FEMU_HW_CRC32C_ARM64 1
 #endif
 
+_include_pulse(FemuCrc32cSpec,
+  module U32 = FStar.UInt32
+  (* One bit of the reflected CRC-32C shift register (Castagnoli polynomial 0x1EDC6F41, reflected 0x82F63B78). *)
+  let step (c: U32.t) : U32.t =
+    if U32.logand c 1ul <> 0ul then U32.logxor (U32.shift_right c 1ul) 2197175160ul else U32.shift_right c 1ul
+  let rec steps (c: U32.t) (k: int) : Tot U32.t (decreases (if k > 0 then k else 0)) =
+    if k <= 0 then c else steps (step c) (k - 1)
+  (* The register after feeding one byte, low bit first. *)
+  let byte (crc: U32.t) (b: FStar.UInt8.t) : U32.t = steps (U32.logxor crc (FStar.Int.Cast.uint8_to_uint32 b)) 8
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
 uint32_t femu_crc32c_byte_sw(uint32_t crc, uint8_t b)
+  _ensures((_Bool)_inline_pulse($(return) == FemuCrc32cSpec.byte $(crc) $(b)))
 {
   uint32_t c = crc ^ (uint32_t)b;
   uint32_t bit = 0U;
   while (bit < 8U)
     _invariant(bit <= 8U)
+    _invariant((_Bool)_inline_pulse(FemuCrc32cSpec.steps $(c) (8 - FStar.UInt32.v $(bit)) == FemuCrc32cSpec.byte $(crc) $(b)))
   {
     if ((c & 1U) != 0U) {
       c = (c >> 1U) ^ 2197175160U; /* 0x82F63B78U (Castagnoli reflected polynomial) */
@@ -103,43 +122,194 @@ uint32_t femu_crc32c_byte_sw(uint32_t crc, uint8_t b)
   return c;
 }
 
-void femu_sha256_compress_block(_array uint32_t *state,
-                                _array const uint8_t *block,
-                                _array const uint32_t *k_tbl,
-                                _array uint32_t *w)
-  _requires(state._length == 8 && block._length == 64 && k_tbl._length == 64 && w._length == 64)
+_include_pulse(FemuSha256Sched,
+  module U32 = FStar.UInt32
+  (* FIPS 180-4 section 6.2.2 step 1: the message schedule recurrence for t from 16 to 63. *)
+  let rotr (x: U32.t) (n: nat) : U32.t =
+    if 0 < n && n < 32 then U32.uint_to_t (FStar.UInt.logor #32 (FStar.UInt.shift_right #32 (U32.v x) n) (FStar.UInt.shift_left #32 (U32.v x) (32 - n))) else x
+  let sig0 (x: U32.t) : U32.t = U32.logxor (U32.logxor (rotr x 7) (rotr x 18)) (U32.shift_right x 3ul)
+  let sig1 (x: U32.t) : U32.t = U32.logxor (U32.logxor (rotr x 17) (rotr x 19)) (U32.shift_right x 10ul)
+  let next (w16 w15 w7 w2: U32.t) : U32.t =
+    Pulse.Lib.C.UInt32.add_wrap (Pulse.Lib.C.UInt32.add_wrap (Pulse.Lib.C.UInt32.add_wrap w16 (sig0 w15)) w7) (sig1 w2)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+_include_pulse(FemuSha256Comp,
+  module U32 = FStar.UInt32
+  module U8 = FStar.UInt8
+  let add (x y: U32.t) : U32.t = Pulse.Lib.C.UInt32.add_wrap x y
+  let rotr (x: U32.t) (n: nat) : U32.t = FemuSha256Sched.rotr x n
+  let byte_at (blk: Seq.seq U8.t) (i: nat) : U32.t =
+    if i < Seq.length blk then FStar.Int.Cast.uint8_to_uint32 (Seq.index blk i) else 0ul
+  (* FIPS 180-4 section 6.2.2 step 1: word t of the schedule; words 0..15 are the block read big-endian. *)
+  let be (blk: Seq.seq U8.t) (t: nat) : U32.t =
+    U32.logor (U32.logor (U32.logor (U32.shift_left (byte_at blk (t * 4)) 24ul) (U32.shift_left (byte_at blk (t * 4 + 1)) 16ul))
+                         (U32.shift_left (byte_at blk (t * 4 + 2)) 8ul))
+              (byte_at blk (t * 4 + 3))
+  let rec wsp (blk: Seq.seq U8.t) (t: nat) : Tot U32.t (decreases t) =
+    if t < 16 then be blk t
+    else FemuSha256Sched.next (wsp blk (t - 16)) (wsp blk (t - 15)) (wsp blk (t - 7)) (wsp blk (t - 2))
+  let wsp_next (blk: Seq.seq U8.t) (t: nat) (w16 w15 w7 w2: U32.t)
+    : Lemma (requires t >= 16 /\ w16 == wsp blk (t - 16) /\ w15 == wsp blk (t - 15) /\ w7 == wsp blk (t - 7) /\ w2 == wsp blk (t - 2))
+            (ensures FemuSha256Sched.next w16 w15 w7 w2 == wsp blk t) = ()
+  (* Section 4.1.2 and 6.2.2 steps 3 and 4: the working variables after each round. *)
+  let bs0 (x: U32.t) : U32.t = U32.logxor (U32.logxor (rotr x 2) (rotr x 13)) (rotr x 22)
+  let bs1 (x: U32.t) : U32.t = U32.logxor (U32.logxor (rotr x 6) (rotr x 11)) (rotr x 25)
+  let ch (e f g: U32.t) : U32.t = U32.logxor (U32.logand e f) (U32.logand (U32.sub 4294967295ul e) g) (* 2^32 - 1 - e is the complement of e *)
+  let maj (a b c: U32.t) : U32.t = U32.logxor (U32.logxor (U32.logand a b) (U32.logand a c)) (U32.logand b c)
+  type st = { a: U32.t; b: U32.t; c: U32.t; d: U32.t; e: U32.t; f: U32.t; g: U32.t; h: U32.t }
+  let round (s: st) (kr wr: U32.t) : st =
+    let t1 = add (add (add (add s.h (bs1 s.e)) (ch s.e s.f s.g)) kr) wr in
+    let t2 = add (bs0 s.a) (maj s.a s.b s.c) in
+    { a = add t1 t2; b = s.a; c = s.b; d = s.c; e = add s.d t1; f = s.e; g = s.f; h = s.g }
+  let word (q: Seq.seq U32.t) (i: nat) : U32.t = if i < Seq.length q then Seq.index q i else 0ul
+  let init (q: Seq.seq U32.t) : st =
+    { a = word q 0; b = word q 1; c = word q 2; d = word q 3; e = word q 4; f = word q 5; g = word q 6; h = word q 7 }
+  let rec rounds (q: Seq.seq U32.t) (kt: Seq.seq U32.t) (blk: Seq.seq U8.t) (r: int) : Tot st (decreases (if r > 0 then r else 0)) =
+    if r <= 0 then init q else round (rounds q kt blk (r - 1)) (word kt (r - 1)) (wsp blk (r - 1))
+  (* at_round and out are opaque so that the callers do not unroll 64 rounds; the lemmas below open them. *)
+  [@@"opaque_to_smt"]
+  let at_round (q kt: Seq.seq U32.t) (blk: Seq.seq U8.t) (r: int) (a b c d e f g h: U32.t) : prop =
+    rounds q kt blk r == { a = a; b = b; c = c; d = d; e = e; f = f; g = g; h = h }
+  let round_start (q kt: Seq.seq U32.t) (blk: Seq.seq U8.t)
+    : Lemma (at_round q kt blk 0 (word q 0) (word q 1) (word q 2) (word q 3) (word q 4) (word q 5) (word q 6) (word q 7)) =
+    reveal_opaque (`%at_round) at_round
+  let round_step (q kt: Seq.seq U32.t) (blk: Seq.seq U8.t) (r: nat) (a b c d e f g h kr wr: U32.t)
+    : Lemma (requires at_round q kt blk r a b c d e f g h /\ r < Seq.length kt /\ kr == Seq.index kt r /\ wr == wsp blk r)
+            (ensures (let t1 = add (add (add (add h (bs1 e)) (ch e f g)) kr) wr in
+                      let t2 = add (bs0 a) (maj a b c) in
+                      at_round q kt blk (r + 1) (add t1 t2) a b c (add d t1) e f g)) =
+    reveal_opaque (`%at_round) at_round
+  (* Step 4: word i of the new hash value. *)
+  [@@"opaque_to_smt"]
+  let out (q kt: Seq.seq U32.t) (blk: Seq.seq U8.t) (i: nat) : U32.t =
+    let s = rounds q kt blk 64 in
+    add (word q i) (if i = 0 then s.a else if i = 1 then s.b else if i = 2 then s.c else if i = 3 then s.d
+                    else if i = 4 then s.e else if i = 5 then s.f else if i = 6 then s.g else s.h)
+  let out_words (q kt: Seq.seq U32.t) (blk: Seq.seq U8.t) (a b c d e f g h: U32.t)
+    : Lemma (requires at_round q kt blk 64 a b c d e f g h)
+            (ensures out q kt blk 0 == add (word q 0) a /\ out q kt blk 1 == add (word q 1) b
+                     /\ out q kt blk 2 == add (word q 2) c /\ out q kt blk 3 == add (word q 3) d
+                     /\ out q kt blk 4 == add (word q 4) e /\ out q kt blk 5 == add (word q 5) f
+                     /\ out q kt blk 6 == add (word q 6) g /\ out q kt blk 7 == add (word q 7) h) =
+    reveal_opaque (`%at_round) at_round;
+    reveal_opaque (`%out) out
+  (* Z3 finds no size_t for the literal index 3 of a goal by itself, so a `forall (k: size_t)` is not instantiated. *)
+  let at_index (i: FStar.SizeT.t) (n: nat) : prop = FStar.SizeT.v i == n
+  let indices8 (_: unit)
+    : Lemma (at_index 0sz 0 /\ at_index 1sz 1 /\ at_index 2sz 2 /\ at_index 3sz 3 /\ at_index 4sz 4 /\ at_index 5sz 5
+             /\ at_index 6sz 6 /\ at_index 7sz 7) = ()
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_SHA256_W(k) (_Bool)_inline_pulse($(w[k]) == FemuSha256Comp.wsp (reveal val_block) (SizeT.v $(k)))
+#define FEMU_SHA256_OUT(i) (_Bool)_inline_pulse($(state[i]) == FemuSha256Comp.out (reveal val_state) (reveal val_k_tbl) (reveal val_block) i)
+
+/* The small sigma functions of FIPS 180-4 section 4.1.2. */
+static inline uint32_t femu_sha256_sig0(uint32_t x)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Sched.sig0 $(x)))
 {
-#ifdef FEMU_ARM_SHA256
-  if (FEMU_USE_ARM_CRYPTO) {
-    sha256_arm(state, block, k_tbl, w);
-    return;
-  }
-#endif
-  uint32_t i = 0U;
-  while (i < 16U)
-    _invariant(i <= 16U && state._length == 8 && w._length == 64)
-  {
-    uint32_t off = i * 4U;
-    uint32_t b0 = (uint32_t)block[off];
-    uint32_t b1 = (uint32_t)block[off + 1U];
-    uint32_t b2 = (uint32_t)block[off + 2U];
-    uint32_t b3 = (uint32_t)block[off + 3U];
-    w[i] = (b0 << 24U) | (b1 << 16U) | (b2 << 8U) | b3;
-    i = i + 1U;
-  }
+  return femu_sha256_rotr32(x, 7U) ^ femu_sha256_rotr32(x, 18U) ^ (x >> 3U);
+}
 
+static inline uint32_t femu_sha256_sig1(uint32_t x)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Sched.sig1 $(x)))
+{
+  return femu_sha256_rotr32(x, 17U) ^ femu_sha256_rotr32(x, 19U) ^ (x >> 10U);
+}
+
+/* Expand the 16 message words in w[0..16) into the whole SHA-256 schedule, as FemuSha256Sched.next. */
+static void femu_sha256_schedule(_array uint32_t *w, _array const uint8_t *block)
+  _requires(w._length == 64 && block._length == 64)
+  _requires(_forall(size_t k, k < 16 ==> FEMU_SHA256_W(k)))
+  _ensures(_forall(size_t k, k < 64 ==> FEMU_SHA256_W(k)))
+  _ensures(w._length == 64)
+  _ensures(_forall(size_t k, k < 16 ==> w[k] == _old(w[k])))
+  _ensures(_forall(size_t k, (k >= 16 && k < 64) ==>
+                   (_Bool)_inline_pulse($(w[k]) == FemuSha256Sched.next $(w[k - 16]) $(w[k - 15]) $(w[k - 7]) $(w[k - 2]))))
+{
+  (void)block;
+  size_t i = 16U;
   while (i < 64U)
-    _invariant(i >= 16U && i <= 64U && state._length == 8 && w._length == 64)
+    _invariant(i >= 16U && i <= 64U && w._length == 64)
+    _invariant(_forall(size_t k, k < 16 ==> w[k] == _old(w[k])))
+    _invariant(_forall(size_t k, k < i ==> FEMU_SHA256_W(k)))
+    _invariant(_forall(size_t k, (k >= 16 && k < i) ==>
+                   (_Bool)_inline_pulse($(w[k]) == FemuSha256Sched.next $(w[k - 16]) $(w[k - 15]) $(w[k - 7]) $(w[k - 2]))))
   {
-    uint32_t x15 = w[i - 15U];
-    uint32_t x2  = w[i - 2U];
-    uint32_t s0 = femu_sha256_rotr32(x15, 7U) ^ femu_sha256_rotr32(x15, 18U) ^ (x15 >> 3U);
-    uint32_t s1 = femu_sha256_rotr32(x2, 17U) ^ femu_sha256_rotr32(x2, 19U) ^ (x2 >> 10U);
-    /* Unsigned 32-bit modular addition (FIPS 180-4 §6.2.2) */
-    w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+    uint32_t w16 = w[i - 16U];
+    uint32_t s0 = femu_sha256_sig0(w[i - 15U]);
+    uint32_t w7 = w[i - 7U];
+    uint32_t s1 = femu_sha256_sig1(w[i - 2U]);
+    _ghost_stmt(FemuSha256Comp.wsp_next (reveal val_block) (SizeT.v $(i)) $(w[i - 16U]) $(w[i - 15U]) $(w[i - 7U]) $(w[i - 2U]));
+    /* Unsigned 32-bit modular addition (FIPS 180-4 section 6.2.2) */
+    w[i] = w16 + s0 + w7 + s1;
     i = i + 1U;
   }
+}
 
+/* The big sigma functions, Ch and Maj of FIPS 180-4 section 4.1.2. */
+static inline uint32_t femu_sha256_bs0(uint32_t x)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Comp.bs0 $(x)))
+{
+  return femu_sha256_rotr32(x, 2U) ^ femu_sha256_rotr32(x, 13U) ^ femu_sha256_rotr32(x, 22U);
+}
+
+static inline uint32_t femu_sha256_bs1(uint32_t x)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Comp.bs1 $(x)))
+{
+  return femu_sha256_rotr32(x, 6U) ^ femu_sha256_rotr32(x, 11U) ^ femu_sha256_rotr32(x, 25U);
+}
+
+static inline uint32_t femu_sha256_ch(uint32_t e, uint32_t f, uint32_t g)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Comp.ch $(e) $(f) $(g)))
+{
+  return (e & f) ^ ((~e) & g);
+}
+
+static inline uint32_t femu_sha256_maj(uint32_t a, uint32_t b, uint32_t c)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Comp.maj $(a) $(b) $(c)))
+{
+  return (a & b) ^ (a & c) ^ (b & c);
+}
+
+/* Word i of a 64-byte block, read big-endian (FIPS 180-4 section 5.2.1). */
+static inline uint32_t femu_sha256_be_word(_array const uint8_t *block, size_t i)
+  _requires(block._length == 64 && i < 16)
+  _ensures((_Bool)_inline_pulse($(return) == FemuSha256Comp.be (reveal val_block) (SizeT.v $(i))))
+{
+  size_t off = i * 4U;
+  uint32_t b0 = (uint32_t)block[off];
+  uint32_t b1 = (uint32_t)block[off + 1U];
+  uint32_t b2 = (uint32_t)block[off + 2U];
+  uint32_t b3 = (uint32_t)block[off + 3U];
+  return (b0 << 24U) | (b1 << 16U) | (b2 << 8U) | b3;
+}
+
+/* The 16 message words of a block into w[0..16). */
+static inline void femu_sha256_load(_array uint32_t *w, _array const uint8_t *block)
+  _requires(w._length == 64 && block._length == 64)
+  _ensures(w._length == 64)
+  _ensures(_forall(size_t k, k < 16 ==> FEMU_SHA256_W(k)))
+{
+  size_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16U && w._length == 64)
+    _invariant(_forall(size_t k, k < i ==> FEMU_SHA256_W(k)))
+  {
+    w[i] = femu_sha256_be_word(block, i);
+    i = i + 1U;
+  }
+}
+
+/* The 64 rounds over an expanded schedule: the working variables a..h into out[0..8). */
+static inline void femu_sha256_rounds(_array const uint32_t *state, _array const uint8_t *block, _array const uint32_t *k_tbl,
+                                      _array const uint32_t *w, _array uint32_t *out)
+  _requires(state._length == 8 && block._length == 64 && k_tbl._length == 64 && w._length == 64 && out._length == 8)
+  _requires(_forall(size_t k, k < 64 ==> FEMU_SHA256_W(k)))
+  _ensures(out._length == 8)
+  _ensures((_Bool)_inline_pulse(FemuSha256Comp.at_round (reveal val_state) (reveal val_k_tbl) (reveal val_block) 64
+                                $(out[0]) $(out[1]) $(out[2]) $(out[3]) $(out[4]) $(out[5]) $(out[6]) $(out[7])))
+{
+  (void)block;
   uint32_t a = state[0U];
   uint32_t b = state[1U];
   uint32_t c = state[2U];
@@ -149,15 +319,20 @@ void femu_sha256_compress_block(_array uint32_t *state,
   uint32_t g = state[6U];
   uint32_t h = state[7U];
 
-  uint32_t r = 0U;
+  _ghost_stmt(FemuSha256Comp.round_start (reveal val_state) (reveal val_k_tbl) (reveal val_block));
+  size_t r = 0U;
   while (r < 64U)
-    _invariant(r <= 64U && state._length == 8 && w._length == 64)
+    _invariant(r <= 64U && out._length == 8)
+    _invariant((_Bool)_inline_pulse(FemuSha256Comp.at_round (reveal val_state) (reveal val_k_tbl) (reveal val_block) (SizeT.v $(r))
+                                    $(a) $(b) $(c) $(d) $(e) $(f) $(g) $(h)))
   {
-    uint32_t S1 = femu_sha256_rotr32(e, 6U) ^ femu_sha256_rotr32(e, 11U) ^ femu_sha256_rotr32(e, 25U);
-    uint32_t ch = (e & f) ^ ((~e) & g);
+    _ghost_stmt(FemuSha256Comp.round_step (reveal val_state) (reveal val_k_tbl) (reveal val_block) (SizeT.v $(r))
+                                          $(a) $(b) $(c) $(d) $(e) $(f) $(g) $(h) $(k_tbl[r]) $(w[r]));
+    uint32_t S1 = femu_sha256_bs1(e);
+    uint32_t ch = femu_sha256_ch(e, f, g);
     uint32_t temp1 = h + S1 + ch + k_tbl[r] + w[r];
-    uint32_t S0 = femu_sha256_rotr32(a, 2U) ^ femu_sha256_rotr32(a, 13U) ^ femu_sha256_rotr32(a, 22U);
-    uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    uint32_t S0 = femu_sha256_bs0(a);
+    uint32_t maj = femu_sha256_maj(a, b, c);
     uint32_t temp2 = S0 + maj;
 
     h = g;
@@ -171,18 +346,89 @@ void femu_sha256_compress_block(_array uint32_t *state,
     r = r + 1U;
   }
 
-  state[0U] = state[0U] + a;
-  state[1U] = state[1U] + b;
-  state[2U] = state[2U] + c;
-  state[3U] = state[3U] + d;
-  state[4U] = state[4U] + e;
-  state[5U] = state[5U] + f;
-  state[6U] = state[6U] + g;
-  state[7U] = state[7U] + h;
+  out[0U] = a;
+  out[1U] = b;
+  out[2U] = c;
+  out[3U] = d;
+  out[4U] = e;
+  out[5U] = f;
+  out[6U] = g;
+  out[7U] = h;
+}
+
+#define FEMU_SHA256_SUM(i) (_Bool)_inline_pulse($(state[i]) == FemuSha256Comp.add $(_old(state[i])) $(v[i]))
+
+/* Step 4: add the working variables to the hash value. */
+static inline void femu_sha256_add_words(_array uint32_t *state, _array const uint32_t *v)
+  _requires(state._length == 8 && v._length == 8)
+  _ensures(state._length == 8)
+  _ensures(FEMU_SHA256_SUM(0) && FEMU_SHA256_SUM(1) && FEMU_SHA256_SUM(2) && FEMU_SHA256_SUM(3))
+  _ensures(FEMU_SHA256_SUM(4) && FEMU_SHA256_SUM(5) && FEMU_SHA256_SUM(6) && FEMU_SHA256_SUM(7))
+{
+  size_t i = 0U;
+  while (i < 8U)
+    _invariant(i <= 8U && state._length == 8)
+    _invariant(_forall(size_t k, k < i ==> (_Bool)_inline_pulse($(state[k]) == FemuSha256Comp.add $(_old(state[k])) $(v[k]))))
+    _invariant(_forall(size_t k, (k >= i && k < 8) ==> state[k] == _old(state[k])))
+  {
+    state[i] = state[i] + v[i];
+    i = i + 1U;
+  }
+  _ghost_stmt(FemuSha256Comp.indices8 ());
+}
+
+static void femu_sha256_compress_block(_array uint32_t *state,
+                                _array const uint8_t *block,
+                                _array const uint32_t *k_tbl,
+                                _array uint32_t *w)
+  _requires(state._length == 8 && block._length == 64 && k_tbl._length == 64 && w._length == 64)
+  _ensures(state._length == 8)
+  _ensures(FEMU_SHA256_OUT(0) && FEMU_SHA256_OUT(1) && FEMU_SHA256_OUT(2) && FEMU_SHA256_OUT(3))
+  _ensures(FEMU_SHA256_OUT(4) && FEMU_SHA256_OUT(5) && FEMU_SHA256_OUT(6) && FEMU_SHA256_OUT(7))
+{
+#ifdef FEMU_ARM_SHA256
+  if (FEMU_USE_ARM_CRYPTO) {
+    sha256_arm(state, block, k_tbl, w);
+    return;
+  }
+#endif
+  femu_sha256_load(w, block);
+  femu_sha256_schedule(w, block);
+
+  uint32_t v[8] = {0U};
+  v[0U] = state[0U]; /* a write, so that PAL does not pass the constant initializer as the first implicit argument */
+  femu_sha256_rounds(state, block, k_tbl, w, v);
+  _ghost_stmt(FemuSha256Comp.out_words (reveal val_state) (reveal val_k_tbl) (reveal val_block) $(v[0U]) $(v[1U]) $(v[2U]) $(v[3U])
+                                       $(v[4U]) $(v[5U]) $(v[6U]) $(v[7U]));
+  femu_sha256_add_words(state, v);
 }
 
 /* ChaCha20 quarter round. Each pointer owns a different word of the state. */
-static inline void rsa_quarter(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+_include_pulse(FemuChachaSpec,
+  module U32 = FStar.UInt32
+  let add (x y: U32.t) : U32.t = Pulse.Lib.C.UInt32.add_wrap x y
+  let rotr (x: U32.t) (n: nat) : U32.t =
+    if 0 < n && n < 32 then U32.uint_to_t (FStar.UInt.logor #32 (FStar.UInt.shift_right #32 (U32.v x) n) (FStar.UInt.shift_left #32 (U32.v x) (32 - n))) else x
+  (* RFC 8439 section 2.1: a += b; d ^= a; d <<<= 16; c += d; b ^= c; b <<<= 12; a += b; d ^= a; d <<<= 8; c += d;
+     b ^= c; b <<<= 7. A left rotation by n is the right rotation by 32 - n. *)
+  let a1 (a b: U32.t) : U32.t = add a b
+  let d1 (a b d: U32.t) : U32.t = rotr (U32.logxor d (a1 a b)) 16
+  let c1 (a b c d: U32.t) : U32.t = add c (d1 a b d)
+  let b1 (a b c d: U32.t) : U32.t = rotr (U32.logxor b (c1 a b c d)) 20
+  let qa (a b c d: U32.t) : U32.t = add (a1 a b) (b1 a b c d)
+  let qd (a b c d: U32.t) : U32.t = rotr (U32.logxor (d1 a b d) (qa a b c d)) 24
+  let qc (a b c d: U32.t) : U32.t = add (c1 a b c d) (qd a b c d)
+  let qb (a b c d: U32.t) : U32.t = rotr (U32.logxor (b1 a b c d) (qc a b c d)) 25
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_CHACHA_Q(p, f) ((_Bool)_inline_pulse($(*p) == FemuChachaSpec.f $(_old(*a)) $(_old(*b)) $(_old(*c)) $(_old(*d))))
+
+static inline void rsa_quarter(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
+  _ensures(FEMU_CHACHA_Q(a, qa))
+  _ensures(FEMU_CHACHA_Q(b, qb))
+  _ensures(FEMU_CHACHA_Q(c, qc))
+  _ensures(FEMU_CHACHA_Q(d, qd))
+{
   uint32_t x = *a;
   uint32_t y = *b;
   uint32_t z = *c;
@@ -313,7 +559,8 @@ static bool decode_blocks(const uint8_t *src, size_t len, uint8_t *dst, bool url
     lo.val[2] = vsetq_lane_u8(62, lo.val[2], 13);
     hi.val[1] = vsetq_lane_u8(63, hi.val[1], 15);
   }
-  for (; len - *used >= 64; *used += 64, dst += 48) {
+  size_t blocks = femu_crypto_simd_blocks(len, *used);
+  for (size_t k = 0U; k < blocks; ++k, *used += 64, dst += 48) {
     uint8x16x4_t in = vld4q_u8(src + *used);
     uint8x16_t bad = vdupq_n_u8(0);
     for (unsigned j = 0; j < 4; ++j) {
@@ -528,18 +775,9 @@ femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
   if ((b64.len & 3U) != 0U) {
     return FEMU_CRYPTO_ERR_INVALID_BASE64;
   }
-  size_t pad = 0U;
-  if (b64.ptr[b64.len - 1U] == '=') {
-    pad += 1U;
-    if (b64.ptr[b64.len - 2U] == '=') {
-      pad += 1U;
-    }
-  }
+  size_t pad = femu_crypto_b64_pad(b64.ptr, b64.len);
   size_t unpadded_len = b64.len - pad;
-  size_t dec_len = (b64.len / 4U) * 3U - pad;
-  if (dec_len == 0U) {
-    return FEMU_CRYPTO_ERR_INVALID_BASE64;
-  }
+  size_t dec_len = femu_crypto_b64_decoded_len(b64.len, pad);
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, dec_len, 1U);
   if (dst == NULL) {
     return FEMU_CRYPTO_ERR_OOM;
@@ -571,7 +809,7 @@ femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
   if (pad == 2U) {
     uint8_t s0 = FemuCrypto_b64std_decode_byte(b64.ptr[i]);
     uint8_t s1 = FemuCrypto_b64std_decode_byte(b64.ptr[i + 1U]);
-    if ((s0 | s1) >= 64U || (s1 & 0x0FU) != 0U || unpadded_len != i + 2U) {
+    if (!femu_crypto_b64_tail_ok(s0, s1, 0U, 2U, unpadded_len == i + 2U)) {
       return FEMU_CRYPTO_ERR_INVALID_BASE64;
     }
     dst[o] = (uint8_t)((s0 << 2U) | (s1 >> 4U));
@@ -579,7 +817,7 @@ femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
     uint8_t s0 = FemuCrypto_b64std_decode_byte(b64.ptr[i]);
     uint8_t s1 = FemuCrypto_b64std_decode_byte(b64.ptr[i + 1U]);
     uint8_t s2 = FemuCrypto_b64std_decode_byte(b64.ptr[i + 2U]);
-    if ((s0 | s1 | s2) >= 64U || (s2 & 0x03U) != 0U || unpadded_len != i + 3U) {
+    if (!femu_crypto_b64_tail_ok(s0, s1, s2, 1U, unpadded_len == i + 3U)) {
       return FEMU_CRYPTO_ERR_INVALID_BASE64;
     }
     uint32_t bits = ((uint32_t)s0 << 12U) | ((uint32_t)s1 << 6U) | (uint32_t)s2;
@@ -724,8 +962,7 @@ bool femu_hmac_sha256_ok(femu_slice_t key,
     memset(out_mac, 0, FEMU_SHA256_DIGEST_BYTES);
     return false;
   }
-  if ((uint64_t)key.len > FEMU_SHA256_MAX_INPUT_BYTES ||
-      (uint64_t)message.len > FEMU_SHA256_MAX_INPUT_BYTES - FEMU_SHA256_BLOCK_BYTES) {
+  if (!femu_crypto_hmac_sha256_sizes_ok((uint64_t)key.len, (uint64_t)message.len)) {
     memset(out_mac, 0, FEMU_SHA256_DIGEST_BYTES);
     return false;
   }
@@ -733,7 +970,8 @@ bool femu_hmac_sha256_ok(femu_slice_t key,
   uint8_t k_pad[FEMU_SHA256_BLOCK_BYTES];
   memset(k_pad, 0, sizeof(k_pad));
   femu_sha256_ctx_t ctx;
-  if (key.len > FEMU_SHA256_BLOCK_BYTES) {
+  uint8_t key_mode = femu_crypto_hmac_key_mode(key.len, FEMU_SHA256_BLOCK_BYTES);
+  if (key_mode == 2U) {
     femu_sha256_init(&ctx);
     femu_sha256_update(&ctx, key.ptr, key.len);
     if (!femu_sha256_final_ok(&ctx, k_pad)) {
@@ -741,7 +979,7 @@ bool femu_hmac_sha256_ok(femu_slice_t key,
       memset(out_mac, 0, FEMU_SHA256_DIGEST_BYTES);
       return false;
     }
-  } else if (key.len > 0U) {
+  } else if (key_mode == 1U) {
     memcpy(k_pad, key.ptr, key.len);
   }
 
@@ -910,13 +1148,13 @@ void femu_md5_update(femu_md5_ctx_t *ctx, const uint8_t *data, size_t len) {
   size_t used = ctx->len % 64U;
   ctx->len += len;
   while (len) {
-    if (!used && len >= 64U) {
+    if (femu_crypto_block_direct(used, len)) {
       md5_compress_block(ctx->state, data);
       data += 64U;
       len -= 64U;
       continue;
     }
-    size_t n = len < 64U - used ? len : 64U - used;
+    size_t n = femu_crypto_block_take(used, len);
     memcpy(ctx->block + used, data, n);
     used += n;
     data += n;
@@ -940,7 +1178,7 @@ void femu_md5_final(femu_md5_ctx_t *ctx, uint8_t out_digest[FEMU_MD5_DIGEST_BYTE
     memcpy(tail, ctx->block, rest);
   }
   tail[rest] = 0x80U;
-  size_t tail_len = rest < 56U ? 64U : 128U;
+  size_t tail_len = femu_crypto_md_tail_len(rest);
   uint64_t bit_len = (uint64_t)len * 8ULL;
   for (uint32_t i = 0U; i < 8U; i++) {
     tail[tail_len - 8U + i] = (uint8_t)(bit_len >> (8U * i));
@@ -1029,8 +1267,7 @@ static void sha1_update(femu_sha1_ctx_t *ctx, const uint8_t *data, size_t len) {
   ctx->total_len += (uint64_t)len;
   size_t pos = 0U;
   while (pos < len) {
-    size_t take = 64U - ctx->block_len;
-    if (take > len - pos) take = len - pos;
+    size_t take = femu_crypto_block_take(ctx->block_len, len - pos);
     memcpy(ctx->block + ctx->block_len, data + pos, take);
     ctx->block_len += take;
     pos += take;
@@ -1069,9 +1306,10 @@ void femu_hmac_sha1(femu_slice_t key, femu_slice_t msg, uint8_t out_mac[FEMU_SHA
   uint8_t k0[64];
   memset(k0, 0, sizeof(k0));
   size_t key_len = key.ptr == NULL ? 0U : key.len;
-  if (key_len > 64U) {
+  uint8_t key_mode = femu_crypto_hmac_key_mode(key_len, 64U);
+  if (key_mode == 2U) {
     femu_sha1(key, k0);
-  } else if (key_len > 0U) {
+  } else if (key_mode == 1U) {
     memcpy(k0, key.ptr, key_len);
   }
   uint8_t pad[64];
@@ -1111,7 +1349,7 @@ femu_crypto_err_t femu_base32_encode(femu_slice_t raw, femu_arena_t *arena, femu
     *out_b32 = femu_slice_from_bytes((const uint8_t *)"", 0U);
     return FEMU_CRYPTO_OK;
   }
-  if (raw.len > (SIZE_MAX / 8U) - 5U) return FEMU_CRYPTO_ERR_OOM;
+  if (!femu_crypto_b32_fits((uint64_t)raw.len)) return FEMU_CRYPTO_ERR_OOM;
   size_t enc_len = ((raw.len + 4U) / 5U) * 8U;
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, enc_len, 1U);
   if (dst == NULL) return FEMU_CRYPTO_ERR_OOM;
@@ -1122,11 +1360,9 @@ femu_crypto_err_t femu_base32_encode(femu_slice_t raw, femu_arena_t *arena, femu
     memcpy(chunk, raw.ptr + i, n);
     uint64_t bits = ((uint64_t)chunk[0] << 32U) | ((uint64_t)chunk[1] << 24U) | ((uint64_t)chunk[2] << 16U) |
                     ((uint64_t)chunk[3] << 8U) | (uint64_t)chunk[4];
-    /* 1, 2, 3, 4 or 5 bytes carry 2, 4, 5, 7 or 8 symbols. */
-    static const size_t k_symbols[6] = {0U, 2U, 4U, 5U, 7U, 8U};
-    for (size_t s = 0U; s < 8U; s++) {
-      dst[o++] = s < k_symbols[n] ? (uint8_t)k_alphabet[(bits >> (35U - 5U * s)) & 0x1FU] : (uint8_t)'=';
-    }
+    size_t symbols = femu_crypto_b32_symbols(n);
+    for (size_t s = 0U; s < symbols; s++) dst[o++] = (uint8_t)k_alphabet[(bits >> (35U - 5U * s)) & 0x1FU];
+    for (size_t s = symbols; s < 8U; s++) dst[o++] = (uint8_t)'=';
   }
   *out_b32 = femu_slice_from_bytes(dst, enc_len);
   return FEMU_CRYPTO_OK;
@@ -1134,21 +1370,14 @@ femu_crypto_err_t femu_base32_encode(femu_slice_t raw, femu_arena_t *arena, femu
 
 bool femu_base32_decode(femu_slice_t b32, uint8_t *out, size_t cap, size_t *out_len) {
   if (out_len == NULL || (b32.len > 0U && b32.ptr == NULL)) return false;
-  size_t len = b32.len;
-  while (len > 0U && b32.ptr[len - 1U] == (uint8_t)'=') len--;
+  size_t len = b32.len == 0U ? 0U : femu_crypto_trim_end(b32.ptr, b32.len, (uint8_t)'=');
   uint64_t acc = 0U;
   unsigned bits = 0U;
   size_t o = 0U;
   for (size_t i = 0U; i < len; i++) {
     uint8_t ch = b32.ptr[i];
-    uint32_t v;
-    if (ch >= (uint8_t)'A' && ch <= (uint8_t)'Z') {
-      v = (uint32_t)(ch - (uint8_t)'A');
-    } else if (ch >= (uint8_t)'2' && ch <= (uint8_t)'7') {
-      v = 26U + (uint32_t)(ch - (uint8_t)'2');
-    } else {
-      return false;
-    }
+    uint32_t v = femu_crypto_b32_value(ch);
+    if (v == 32U) return false;
     acc = (acc << 5U) | v;
     bits += 5U;
     if (bits >= 8U) {
@@ -1169,12 +1398,13 @@ femu_crypto_err_t femu_jwt_encode_hs256(femu_slice_t payload_json,
                                         femu_arena_t *arena,
                                         femu_slice_t *out_token) {
   if (arena == NULL || out_token == NULL || (payload_json.len > 0U && payload_json.ptr == NULL) ||
-      secret.ptr == NULL || secret.len < FEMU_JWT_HS256_MIN_SECRET_BYTES) {
+      secret.ptr == NULL || !femu_crypto_hs256_secret_ok(secret.len)) {
     return FEMU_CRYPTO_ERR_INVALID_INPUT;
   }
   /* Fixed base64url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}") = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" */
   static const char kHdrB64[] = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
   const size_t hdr_len = sizeof(kHdrB64) - 1U;
+  _Static_assert(sizeof(kHdrB64) - 1U == 36U, "femu_crypto_jwt_token_fits counts a 36-byte header");
 
   femu_slice_t pay_b64;
   femu_crypto_err_t err = femu_base64url_encode(payload_json, arena, &pay_b64);
@@ -1183,7 +1413,7 @@ femu_crypto_err_t femu_jwt_encode_hs256(femu_slice_t payload_json,
   }
 
   /* Signing input: `<hdr>.<pay>` (`hdr_len + 1 + pay_b64.len`), followed by `.<sig_b64>` (43 chars) */
-  if (pay_b64.len > SIZE_MAX - (hdr_len + 45U)) {
+  if (!femu_crypto_jwt_token_fits((uint64_t)pay_b64.len)) {
     return FEMU_CRYPTO_ERR_OOM;
   }
   size_t signing_len = hdr_len + 1U + pay_b64.len;
@@ -1228,20 +1458,9 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
     return FEMU_CRYPTO_ERR_INVALID_INPUT;
   }
 
-  /* Locate exact two '.' separators using `size_t` indices (32-bit `ptrdiff_t` safe) */
-  size_t dot1 = SIZE_MAX, dot2 = SIZE_MAX;
-  for (size_t i = 0U; i < token.len; i++) {
-    if (token.ptr[i] == '.') {
-      if (dot1 == SIZE_MAX) {
-        dot1 = i;
-      } else if (dot2 == SIZE_MAX) {
-        dot2 = i;
-      } else {
-        return FEMU_CRYPTO_ERR_MALFORMED_JWT;
-      }
-    }
-  }
-  if (dot1 == SIZE_MAX || dot2 == SIZE_MAX || dot1 == 0U || dot2 == dot1 + 1U) {
+  /* Exactly two '.' separators, a non-empty header and a non-empty payload. */
+  size_t dot1 = 0U, dot2 = 0U;
+  if (!femu_crypto_jwt_split(token.ptr, token.len, &dot1, &dot2)) {
     return FEMU_CRYPTO_ERR_MALFORMED_JWT;
   }
 
@@ -1254,24 +1473,24 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
    * (RFC 4648 3.5 lets a decoder accept them; the MAC covers the encoded text, not the decoded bytes). */
   femu_crypto_err_t berr = femu_base64url_decode_ex(hdr_b64, false, arena, &hdr_raw);
   if (berr != FEMU_CRYPTO_OK) {
-    return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+    return (femu_crypto_err_t)femu_crypto_jwt_part_error(berr == FEMU_CRYPTO_ERR_OOM);
   }
   berr = femu_base64url_decode_ex(pay_b64, false, arena, &pay_raw);
   if (berr != FEMU_CRYPTO_OK) {
-    return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+    return (femu_crypto_err_t)femu_crypto_jwt_part_error(berr == FEMU_CRYPTO_ERR_OOM);
   }
 
   femu_json_val_t hdr_obj, pay_obj;
   femu_json_err_t jerr = femu_json_parse(hdr_raw, arena, &hdr_obj);
   if (jerr != FEMU_JSON_OK) {
-    return jerr == FEMU_JSON_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+    return (femu_crypto_err_t)femu_crypto_jwt_part_error(jerr == FEMU_JSON_ERR_OOM);
   }
   if (hdr_obj.kind != FEMU_JSON_OBJECT) {
     return FEMU_CRYPTO_ERR_MALFORMED_JWT;
   }
   jerr = femu_json_parse(pay_raw, arena, &pay_obj);
   if (jerr != FEMU_JSON_OK) {
-    return jerr == FEMU_JSON_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+    return (femu_crypto_err_t)femu_crypto_jwt_part_error(jerr == FEMU_JSON_ERR_OOM);
   }
   if (pay_obj.kind != FEMU_JSON_OBJECT) {
     return FEMU_CRYPTO_ERR_MALFORMED_JWT;
@@ -1297,15 +1516,16 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
     return FEMU_CRYPTO_ERR_MALFORMED_JWT;
   }
   femu_slice_t alg = alg_v->u.str_val;
+  uint8_t alg_code = femu_crypto_jwt_alg(alg.ptr, alg.len);
 
-  if (femu_slice_eq(alg, femu_slice_from_cstr("HS256"))) {
-    if (secret.ptr == NULL || secret.len < FEMU_JWT_HS256_MIN_SECRET_BYTES) {
+  if (alg_code == 1U) {
+    if (secret.ptr == NULL || !femu_crypto_hs256_secret_ok(secret.len)) {
       return FEMU_CRYPTO_ERR_INVALID_INPUT;
     }
     femu_slice_t sig_raw;
     berr = femu_base64url_decode_ex(sig_b64, false, arena, &sig_raw);
     if (berr != FEMU_CRYPTO_OK) {
-      return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
+      return (femu_crypto_err_t)femu_crypto_jwt_part_error(berr == FEMU_CRYPTO_ERR_OOM);
     }
     if (sig_raw.len != FEMU_SHA256_DIGEST_BYTES) {
       return FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH;
@@ -1320,15 +1540,11 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
     return FEMU_CRYPTO_OK;
   }
 
-  if (femu_slice_eq(alg, femu_slice_from_cstr("none"))) {
+  if (alg_code == 2U) {
     /* RFC 7519 §6.1 & `jwt.rs:89-95`: unsecured JWT is rejected unless `allow_alg_none` is true,
        AND MUST carry an empty signature segment (`header.payload.`). */
-    if (!allow_alg_none) {
-      return FEMU_CRYPTO_ERR_UNSUPPORTED_ALG;
-    }
-    if (sig_b64.len != 0U) {
-      return FEMU_CRYPTO_ERR_MALFORMED_JWT;
-    }
+    uint32_t verdict = femu_crypto_jwt_none_verdict(allow_alg_none, sig_b64.len);
+    if (verdict != 0U) return (femu_crypto_err_t)verdict;
     out_verified->alg = alg;
     out_verified->header = hdr_obj;
     out_verified->payload = pay_obj;
@@ -1383,8 +1599,9 @@ bool femu_crypto_random_bytes(uint8_t *out, size_t len) {
   size_t got = 0U;
   while (got < len) {
     ssize_t r = read(fd, out + got, len - got);
-    if (r < 0 && errno == EINTR) continue; /* a signal arrived before any byte: read again */
-    if (r <= 0) {
+    uint8_t step = femu_crypto_read_step((int64_t)r, r < 0 && errno == EINTR);
+    if (step == 0U) continue; /* a signal arrived before any byte: read again */
+    if (step == 1U) {
       close(fd);
       secure_zero_mem(out, len);
       return false;
@@ -1431,19 +1648,7 @@ static uint64_t rsa_sub(uint64_t *r, const uint64_t *a, const uint64_t *b, size_
 }
 
 /* r = mask ? a : b, for `mask` all ones or all zeroes; no branch on `mask`. */
-static void rsa_select(uint64_t *r, const uint64_t *a, const uint64_t *b, uint64_t mask, size_t k) {
-  for (size_t i = 0U; i < k; i++) {
-    r[i] = (a[i] & mask) | (b[i] & ~mask);
-  }
-}
 
-static bool rsa_limbs_equal(const uint64_t *a, const uint64_t *b, size_t k) {
-  uint64_t diff = 0ULL;
-  for (size_t i = 0U; i < k; i++) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff == 0ULL;
-}
 
 /* a = 2a mod n, for a < n. */
 static void rsa_mod_double(uint64_t *a, const uint64_t *n, size_t k) {
@@ -1455,7 +1660,7 @@ static void rsa_mod_double(uint64_t *a, const uint64_t *n, size_t k) {
   uint64_t reduced[RSA_MAX_LIMBS];
   uint64_t borrow = rsa_sub(reduced, a, n, k);
   uint64_t mask = 0ULL - (top | (1ULL - borrow));
-  rsa_select(a, reduced, a, mask, k);
+  rsa_select_into(a, reduced, mask, k);
 }
 
 /* `n` must be odd and greater than one. */
@@ -1510,7 +1715,8 @@ static void rsa_mont_mul(const rsa_mont_t *m, uint64_t *r, const uint64_t *a, co
   uint64_t reduced[RSA_MAX_LIMBS];
   uint64_t borrow = rsa_sub(reduced, t, m->n, k);
   uint64_t mask = 0ULL - (t[k] | (1ULL - borrow));
-  rsa_select(r, reduced, t, mask, k);
+  rsa_select_into(t, reduced, mask, k);
+  memcpy(r, t, k * sizeof(uint64_t));
   secure_zero_mem(t, sizeof(t));
   secure_zero_mem(reduced, sizeof(reduced));
 }
@@ -1532,7 +1738,7 @@ static void rsa_mont_pow(const rsa_mont_t *m,
     rsa_mont_mul(m, acc, acc, acc);
     rsa_mont_mul(m, product, acc, base_mont);
     uint64_t mask = 0ULL - ((exp[bit / 64U] >> (bit % 64U)) & 1ULL);
-    rsa_select(acc, product, acc, mask, k);
+    rsa_select_into(acc, product, mask, k);
   }
   memcpy(out_mont, acc, k * sizeof(uint64_t));
   secure_zero_mem(base_mont, sizeof(base_mont));
@@ -1799,14 +2005,12 @@ static void rsa_seed_block(rsa_seed_stream_t *stream, uint8_t out[64]) {
 
 /* num-bigint-dig tests just the first odd candidate coprime to the primes through 53 per draw. */
 static bool rsa_seed_adjust(uint64_t *p) {
-  static const uint8_t primes[] = {3,5,7,11,13,17,19,23,29,31,37,41,43,47,53};
+  /* 16294579238595022365 is the product of the odd primes from 3 to 53. */
   uint64_t rem = rsa_mod_small(p, RSA_PRIME_LIMBS, UINT64_C(16294579238595022365));
   for (unsigned delta = 0; delta < (1U << 20); delta += 2) {
-    size_t i = 0;
-    while (i < sizeof(primes) && (rem + delta) % primes[i]) ++i;
-    if (i != sizeof(primes)) continue;
+    if (!femu_crypto_small_prime_free(rem + delta)) continue;
     uint64_t carry = delta;
-    for (i = 0; i < RSA_PRIME_LIMBS && carry; ++i) {
+    for (size_t i = 0; i < RSA_PRIME_LIMBS && carry; ++i) {
       p[i] += carry;
       carry = p[i] < carry;
     }
@@ -1842,8 +2046,8 @@ static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS], rsa_seed_stream_t *s
     for (uint32_t d = 3U; d < RSA_SIEVE_LIMIT && !divisible; d += 2U) {
       if (!composite[d] && rsa_mod_small(p, RSA_PRIME_LIMBS, d) == 0ULL) divisible = true;
     }
-    if (divisible) continue;
-    if (!stream && rsa_mod_small(p, RSA_PRIME_LIMBS, RSA_PUBLIC_EXPONENT) == 1ULL) continue;
+    if (!femu_crypto_prime_worth_testing(divisible, stream != NULL,
+                                         divisible || stream ? 0U : rsa_mod_small(p, RSA_PRIME_LIMBS, RSA_PUBLIC_EXPONENT))) continue;
     if (rsa_is_probable_prime(p)) return true;
   }
   return false;

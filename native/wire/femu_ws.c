@@ -46,6 +46,138 @@ size_t femu_ws_encode_header(_array uint8_t *out, size_t out_len, uint8_t opcode
   return 10U;
 }
 
+/* The close code to answer a violation with: 1009 for a message too big (or one that could not be buffered), 1007
+ * for invalid UTF-8, 1002 for any other violation. */
+uint16_t femu_ws_close_code_for(femu_ws_status_t status) {
+  if (status == FEMU_WS_ERR_TOO_BIG || status == FEMU_WS_ERR_OOM) return FEMU_WS_CLOSE_TOO_BIG;
+  if (status == FEMU_WS_ERR_INVALID_UTF8) return FEMU_WS_CLOSE_INVALID_DATA;
+  return FEMU_WS_CLOSE_PROTOCOL;
+}
+
+/* A byte `HeaderValue::to_str` lets through: visible ASCII, space or tab. */
+#define FEMU_WS_KEY_BYTE(b) ((b) != 127 && ((b) >= 32 || (b) == 9) && (b) < 128)
+#define FEMU_WS_BLANK(b) ((b) == 32 || (b) == 9)
+
+/* Whether every byte of a `Sec-WebSocket-Key` value is one `HeaderValue::to_str` accepts. */
+static bool ws_key_bytes_ok(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return == _forall(size_t j, j < n ==> FEMU_WS_KEY_BYTE(p[j])))
+{
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= p._length)
+    _invariant(_forall(size_t j, j < i ==> FEMU_WS_KEY_BYTE(p[j])))
+    _decreases(n - i)
+  {
+    if (!FEMU_WS_KEY_BYTE(p[i])) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+/* The first byte from `lo` that is not a space or tab (or `n`): where `str::trim` starts. */
+static size_t ws_trim_start(_array const uint8_t *p, size_t n)
+  _requires(n <= p._length)
+  _ensures(return <= n)
+  _ensures(_forall(size_t j, j < return ==> FEMU_WS_BLANK(p[j])))
+  _ensures(return < n ==> !FEMU_WS_BLANK(p[return]))
+{
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= p._length)
+    _invariant(_forall(size_t j, j < i ==> FEMU_WS_BLANK(p[j])))
+    _decreases(n - i)
+  {
+    if (!FEMU_WS_BLANK(p[i])) return i;
+    i = i + 1U;
+  }
+  return i;
+}
+
+/* Where `str::trim` ends: after the last byte before `n` and from `lo` that is not a space or tab (or `lo`). */
+static size_t ws_trim_end(_array const uint8_t *p, size_t lo, size_t n)
+  _requires(lo <= n && n <= p._length)
+  _ensures(lo <= return && return <= n)
+  _ensures(_forall(size_t j, (return <= j && j < n) ==> FEMU_WS_BLANK(p[j])))
+  _ensures(return > lo ==> !FEMU_WS_BLANK(p[return - 1]))
+{
+  size_t e = n;
+  while (e > lo)
+    _invariant(lo <= e && e <= n && n <= p._length)
+    _invariant(_forall(size_t j, (e <= j && j < n) ==> FEMU_WS_BLANK(p[j])))
+    _decreases(e)
+  {
+    if (!FEMU_WS_BLANK(p[e - 1U])) return e;
+    e = e - 1U;
+  }
+  return e;
+}
+
+/* Where a frame whose header is `header_len` bytes and whose payload is `payload_len` bytes ends in a buffer of `len`
+ * bytes: 0 and `*end` when it is all there, 1 when more is needed, 6 when the end passes `limit` (`SIZE_MAX`). */
+static uint32_t ws_frame_end(size_t header_len, uint64_t payload_len, size_t len, size_t limit, _out size_t *end)
+  _requires(header_len <= limit)
+  _ensures(return == 0 || return == 1 || return == 6)
+  _ensures((return == 6) == ((_specint)payload_len > (_specint)limit - (_specint)header_len))
+  _ensures(return == 0 ==> ((_specint)*end == (_specint)header_len + (_specint)payload_len && *end <= len))
+  _ensures(return == 1 ==> (_specint)header_len + (_specint)payload_len > (_specint)len)
+{
+  *end = 0U;
+  uint64_t room = (uint64_t)(limit - header_len);
+  if (payload_len > room) return 6U;
+  size_t e = header_len + (size_t)payload_len;
+  if (len < e) return 1U;
+  *end = e;
+  return 0U;
+}
+
+/* Whether a data frame may go on (RFC 6455 section 5.4): 0 when it may, 7 for a continuation with no open message,
+ * 8 for a new message while one is open, 6 when the message would pass `max_message`, 3 for any other opcode. */
+static uint32_t ws_data_frame_status(uint8_t opcode, bool open, size_t payload_len, size_t max_message, size_t len)
+  _requires(len <= max_message)
+  _ensures(return == (opcode == 0 ? (!open ? 7 : (payload_len > max_message - len ? 6 : 0))
+                                  : ((opcode == 1 || opcode == 2) ? (open ? 8 : (payload_len > max_message ? 6 : 0)) : 3)))
+{
+  if (opcode == FEMU_WS_OP_CONTINUATION) {
+    if (!open) return 7U;
+    if (payload_len > max_message - len) return 6U;
+    return 0U;
+  }
+  if (opcode != FEMU_WS_OP_TEXT && opcode != FEMU_WS_OP_BINARY) return 3U;
+  if (open) return 8U;
+  if (payload_len > max_message) return 6U;
+  return 0U;
+}
+
+_include_pulse(FemuWsGrow,
+  (* A buffer grows from `c` by doubling until it holds `need`; past half of `limit` it takes `need` itself. *)
+  let rec grown (c: nat) (need: nat) (limit: nat) : Tot nat (decreases (if c >= need || c = 0 then 0 else need - c)) =
+    if c >= need || c = 0 then c
+    else if c > limit / 2 then need
+    else grown (c * 2) need limit
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The capacity to grow a reassembly buffer of `cap` bytes to for `need` bytes: doubling from at least 256, at most
+ * `max_message`; `limit` is `SIZE_MAX`. */
+static size_t ws_grow_cap(size_t cap, size_t need, size_t max_message, size_t limit)
+  _requires(cap < need && need <= max_message && max_message <= limit)
+  _ensures(need <= return && return <= max_message)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) ==
+             (let g = FemuWsGrow.grown (if SizeT.v $(cap) < 256 then 256 else SizeT.v $(cap)) (SizeT.v $(need)) (SizeT.v $(limit)) in
+              if g > SizeT.v $(max_message) then SizeT.v $(max_message) else g)))
+{
+  size_t ncap = cap < 256U ? 256U : cap;
+  while (ncap < need)
+    _invariant(ncap > 0)
+    _invariant((_Bool)_inline_pulse(FemuWsGrow.grown (SizeT.v $(ncap)) (SizeT.v $(need)) (SizeT.v $(limit)) ==
+                                    FemuWsGrow.grown (if SizeT.v $(cap) < 256 then 256 else SizeT.v $(cap)) (SizeT.v $(need)) (SizeT.v $(limit))))
+    _decreases(need - ncap)
+  {
+    ncap = ncap > limit / 2U ? need : ncap * 2U;
+  }
+  return ncap > max_message ? max_message : ncap;
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>
@@ -58,14 +190,10 @@ static const char k_ws_guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 bool femu_ws_accept_key(femu_slice_t key, char out[FEMU_WS_ACCEPT_KEY_CHARS + 1U]) {
   out[0] = '\0';
-  for (size_t i = 0U; i < key.len; i++) {
-    uint8_t b = key.ptr[i];
-    if (b == 0x7FU || (b < 0x20U && b != '\t') || b >= 0x80U) return false; /* `HeaderValue::to_str` */
-  }
-  size_t lo = 0U, hi = key.len;
+  if (!ws_key_bytes_ok(key.ptr, key.len)) return false; /* `HeaderValue::to_str` */
   /* `str::trim` on what `to_str` lets through: only spaces and tabs are white space there. */
-  while (lo < hi && (key.ptr[lo] == ' ' || key.ptr[lo] == '\t')) lo++;
-  while (hi > lo && (key.ptr[hi - 1U] == ' ' || key.ptr[hi - 1U] == '\t')) hi--;
+  size_t lo = ws_trim_start(key.ptr, key.len);
+  size_t hi = ws_trim_end(key.ptr, lo, key.len);
   size_t klen = hi - lo;
   size_t total = klen + sizeof(k_ws_guid) - 1U;
   uint8_t small[64U + sizeof(k_ws_guid)];
@@ -125,21 +253,15 @@ femu_ws_status_t femu_ws_decode_frame(uint8_t *buf, size_t len, uint64_t max_pay
   femu_ws_status_t st = femu_ws_decode_header(femu_slice_from_bytes(buf, len), max_payload, &h);
   if (st != FEMU_WS_OK) return st;
   /* `at + length` overflowing is the reference's TooBig; with `max_payload` bounded by memory it cannot happen. */
-  if (h.payload_len > (uint64_t)(SIZE_MAX - h.header_len)) return FEMU_WS_ERR_TOO_BIG;
-  size_t end = h.header_len + (size_t)h.payload_len;
-  if (len < end) return FEMU_WS_NEED_MORE;
+  size_t end = 0U;
+  uint32_t fit = ws_frame_end(h.header_len, h.payload_len, len, SIZE_MAX, &end);
+  if (fit != 0U) return (femu_ws_status_t)fit;
   femu_ws_unmask(buf + h.header_len, (size_t)h.payload_len, h.mask);
   out->fin = h.fin;
   out->opcode = h.opcode;
   out->payload = femu_slice_from_bytes(buf + h.header_len, (size_t)h.payload_len);
   out->consumed = end;
   return FEMU_WS_OK;
-}
-
-uint16_t femu_ws_close_code_for(femu_ws_status_t status) {
-  if (status == FEMU_WS_ERR_TOO_BIG || status == FEMU_WS_ERR_OOM) return FEMU_WS_CLOSE_TOO_BIG;
-  if (status == FEMU_WS_ERR_INVALID_UTF8) return FEMU_WS_CLOSE_INVALID_DATA;
-  return FEMU_WS_CLOSE_PROTOCOL;
 }
 
 void femu_ws_assembler_init(femu_ws_assembler_t *a, size_t max_message) {
@@ -171,9 +293,7 @@ static bool assembler_append(femu_ws_assembler_t *a, femu_slice_t payload) {
   if (payload.len == 0U) return true;
   size_t need = a->len + payload.len;
   if (need > a->cap) {
-    size_t ncap = a->cap < 256U ? 256U : a->cap;
-    while (ncap < need) ncap = ncap > SIZE_MAX / 2U ? need : ncap * 2U;
-    if (ncap > a->max_message) ncap = a->max_message;
+    size_t ncap = ws_grow_cap(a->cap, need, a->max_message, SIZE_MAX);
     uint8_t *nb = (uint8_t *)realloc(a->buf, ncap);
     if (nb == NULL) return false;
     a->buf = nb;
@@ -203,17 +323,15 @@ femu_ws_status_t femu_ws_assembler_push(femu_ws_assembler_t *a,
   if (opcode == FEMU_WS_OP_CLOSE) return close_message(payload, out);
   femu_slice_t whole;
   uint8_t kind_op;
+  /* The reference appends and then compares; refusing first keeps the buffer within the limit. */
+  uint32_t data = ws_data_frame_status(opcode, a->open, payload.len, a->max_message, a->len);
+  if (data != 0U) return (femu_ws_status_t)data;
   if (opcode == FEMU_WS_OP_CONTINUATION) {
-    if (!a->open) return FEMU_WS_ERR_UNEXPECTED_CONTINUATION;
-    /* The reference appends and then compares; refusing first keeps the buffer within the limit. */
-    if (payload.len > a->max_message - a->len) return FEMU_WS_ERR_TOO_BIG;
     if (!assembler_append(a, payload)) return FEMU_WS_ERR_OOM;
     if (!fin) return FEMU_WS_OK;
     whole = femu_slice_from_bytes(a->buf, a->len);
     kind_op = a->open_opcode;
-  } else if (opcode == FEMU_WS_OP_TEXT || opcode == FEMU_WS_OP_BINARY) {
-    if (a->open) return FEMU_WS_ERR_EXPECTED_CONTINUATION;
-    if (payload.len > a->max_message) return FEMU_WS_ERR_TOO_BIG;
+  } else {
     if (!fin) {
       a->open = true;
       a->open_opcode = opcode;
@@ -223,8 +341,6 @@ femu_ws_status_t femu_ws_assembler_push(femu_ws_assembler_t *a,
     }
     whole = payload; /* a whole message in one frame is not copied */
     kind_op = opcode;
-  } else {
-    return FEMU_WS_ERR_UNKNOWN_OPCODE;
   }
   a->open = false;
   a->len = 0U;

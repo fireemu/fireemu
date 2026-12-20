@@ -117,7 +117,8 @@ typedef struct {
 } femu_re2_prog_t;
 
 /* Caller-supplied scratch workspace for zero-allocation / CBMC-friendly PikeVM execution.
- * Every array must have length >= `prog->num_states`. */
+ * `cap_states` is at least `prog->num_states`; the visited, list and `eps_blocked` arrays hold `cap_states` entries
+ * and the `dfs_*` arrays, the explicit stack of the epsilon closure, `3 * cap_states`. */
 typedef struct {
   uint32_t cap_states;
   uint32_t *visited_dense;

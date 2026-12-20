@@ -55,6 +55,42 @@ static inline uint32_t femu_appcheck_binding_problem(bool duplicate, bool number
   return reused ? 4U : 0U;
 }
 
+/* The first ':' at or after `from` in `s[0..len)`, or `len` when there is none. */
+static inline size_t femu_appcheck_colon_at(_array const uint8_t *s, size_t len, size_t from)
+  _requires(from <= len && len <= s._length)
+  _ensures(from <= return && return <= len)
+  _ensures(return < len ==> s[return] == 58)
+  _ensures(_forall(size_t j, (from <= j && j < return) ==> s[j] != 58))
+{
+  size_t i = from;
+  while (i < len)
+    _invariant(from <= i && i <= len && len <= s._length)
+    _invariant(_forall(size_t j, (from <= j && j < i) ==> s[j] != 58))
+    _decreases(len - i)
+  {
+    if (s[i] == 58U) return i;
+    i++;
+  }
+  return i;
+}
+
+/* Whether `s[from..to)` holds only ASCII digits. */
+static inline bool femu_appcheck_digits(_array const uint8_t *s, size_t from, size_t to)
+  _requires(from <= to && to <= s._length)
+  _ensures(return == !_exists(size_t j, from <= j && j < to && (s[j] < 48 || s[j] > 57)))
+{
+  size_t i = from;
+  while (i < to)
+    _invariant(from <= i && i <= to && to <= s._length)
+    _invariant(!_exists(size_t j, from <= j && j < i && (s[j] < 48 || s[j] > 57)))
+    _decreases(to - i)
+  {
+    if (s[i] < 48U || s[i] > 57U) return false;
+    i++;
+  }
+  return true;
+}
+
 #ifndef C2PULSE
 #include "femu_appcheck.h"
 
@@ -63,28 +99,20 @@ _Static_assert(FEMU_APPCHECK_MIN_TOKEN_TTL_SECONDS == 1800 && FEMU_APPCHECK_MAX_
 
 static inline bool femu_appcheck_project_number_ok(femu_slice_t s) {
   if (s.len == 0U || s.len > FEMU_APPCHECK_MAX_PROJECT_NUMBER_BYTES || s.ptr[0] == '0') return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-  }
-  return true;
+  return femu_appcheck_digits(s.ptr, 0U, s.len);
 }
 
 /* The project number of a standard `1:{number}:{platform}:{id}` app ID. */
 static inline bool femu_appcheck_embedded_project_number(femu_slice_t app_id, femu_slice_t *out_number) {
-  size_t colons[3];
-  size_t found = 0U;
-  for (size_t i = 0U; i < app_id.len; i++) {
-    if (app_id.ptr[i] != ':') continue;
-    if (found == 3U) return false;
-    colons[found++] = i;
-  }
-  if (found != 3U || colons[0] != 1U || app_id.ptr[0] != '1') return false;
-  femu_slice_t number = femu_slice_from_bytes(app_id.ptr + 2U, colons[1] - 2U);
-  if (number.len == 0U) return false;
-  for (size_t i = 0U; i < number.len; i++) {
-    if (number.ptr[i] < '0' || number.ptr[i] > '9') return false;
-  }
-  *out_number = number;
+  /* Exactly three colons, the first at index 1 after the version '1'; digits up to the second. */
+  const uint8_t *p = app_id.ptr;
+  size_t len = app_id.len;
+  if (len < 2U || p[0] != '1' || p[1] != ':') return false;
+  size_t second = femu_appcheck_colon_at(p, len, 2U);
+  if (second == len || second == 2U || !femu_appcheck_digits(p, 2U, second)) return false;
+  size_t third = femu_appcheck_colon_at(p, len, second + 1U);
+  if (third == len || femu_appcheck_colon_at(p, len, third + 1U) != len) return false;
+  *out_number = femu_slice_from_bytes(p + 2U, second - 2U);
   return true;
 }
 

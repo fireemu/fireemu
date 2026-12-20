@@ -33,17 +33,21 @@ static inline size_t femu_read_regular(void *buf, size_t cap, FILE *fp) {
 }
 
 /* A pathname can change before open. Check the object we will actually read. */
+/* A stream over `fd` when fstat says it is a regular file; NULL with errno (EINVAL for any other kind) otherwise. */
+static inline FILE *femu_regular_fd_stream(int fd, struct stat *st) {
+  if (fstat(fd, st) != 0) return NULL;
+  if (!S_ISREG(st->st_mode)) {
+    errno = EINVAL;
+    return NULL;
+  }
+  return femu_regular_stream(fd);
+}
+
 static inline FILE *femu_open_regular(const char *path, struct stat *st) {
   int fd = femu_open_nonblocking(path);
   if (fd < 0) return NULL;
-  if (fstat(fd, st) == 0) {
-    if (S_ISREG(st->st_mode)) {
-      FILE *fp = femu_regular_stream(fd);
-      if (fp) return fp;
-    } else {
-      errno = EINVAL;
-    }
-  }
+  FILE *fp = femu_regular_fd_stream(fd, st);
+  if (fp) return fp;
   int error = errno;
   close(fd);
   errno = error;

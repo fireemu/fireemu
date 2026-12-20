@@ -74,8 +74,398 @@ static size_t scan_json_plain_run(_array const uint8_t *src, size_t len, size_t 
   return p;
 }
 
+/* --- Grammar steps of the parser and the writer, proved against the specs below --- */
+
+_include_pulse(FemuJsonGrammar,
+  module S = FStar.Seq
+  let byte (s: S.seq FStar.UInt8.t) (i: nat) : int = if i < S.length s then FStar.UInt8.v (S.index s i) else 256
+  let plain (b: int) = b >= 32 && b <> 34 && b <> 92
+  let digit (b: int) = b >= 48 && b <= 57
+  (* Where the string whose body starts at `i` closes, and how: 0 at the closing quote, 1 end of input, 2 a control
+     character, 3 a control character after a backslash. *)
+  let rec close (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) : Tot (nat & nat) (decreases (if i < n then n - i else 0)) =
+    if i >= n then (n, 1)
+    else let b = byte s i in
+      if b = 34 then (i, 0)
+      else if b < 32 then (i, 2)
+      else if b = 92 then (if i + 1 >= n then (n, 1) else if byte s (i + 1) < 32 then (i + 1, 3) else close s n (i + 2))
+      else close s n (i + 1)
+  let rec close_skips (s: S.seq FStar.UInt8.t) (n i k: nat) : Lemma
+    (requires i <= k /\ FStar.SizeT.fits k /\ (forall (j: FStar.SizeT.t). i <= FStar.SizeT.v j /\ FStar.SizeT.v j < k ==> plain (byte s (FStar.SizeT.v j))))
+    (ensures close s n i == close s n k) (decreases (k - i)) =
+    if i < k then (FStar.Pervasives.assert_spinoff (plain (byte s (FStar.SizeT.v (FStar.SizeT.uint_to_t i)))); close_skips s n (i + 1) k)
+  let rec digits_end (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) : Tot nat (decreases (if i < n then n - i else 0)) =
+    if i < n && digit (byte s i) then digits_end s n (i + 1) else i
+  let rec digits_end_at (s: S.seq FStar.UInt8.t) (n i k: nat) : Lemma
+    (requires i <= k /\ k <= n /\ FStar.SizeT.fits k /\ (forall (j: FStar.SizeT.t). i <= FStar.SizeT.v j /\ FStar.SizeT.v j < k ==> digit (byte s (FStar.SizeT.v j))) /\ (k = n \/ not (digit (byte s k))))
+    (ensures digits_end s n i == k) (decreases (k - i)) =
+    if i < k then (FStar.Pervasives.assert_spinoff (digit (byte s (FStar.SizeT.v (FStar.SizeT.uint_to_t i)))); digits_end_at s n (i + 1) k)
+  (* A number from `i`: its status (0 ok, 1 syntax, 2 leading zero), where the parser stands after it, and whether it is
+     an integer. *)
+  let exponent (s: S.seq FStar.UInt8.t) (n: nat) (f: nat) : (nat & nat) =
+    let e0 = f + 1 in
+    let e1 = if e0 < n && (byte s e0 = 43 || byte s e0 = 45) then e0 + 1 else e0 in
+    let e2 = digits_end s n e1 in
+    if e2 = e1 then (1, e1) else (0, e2)
+  let number (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) =
+    let d0 = if i < n && byte s i = 45 then i + 1 else i in
+    let d1 = digits_end s n d0 in
+    if d1 = d0 then (1, d0, 1)
+    else if d1 - d0 > 1 && byte s d0 = 48 then (2, d0, 1)
+    else if d1 < n && byte s d1 = 46 then
+      (let f = digits_end s n (d1 + 1) in
+       if f = d1 + 1 then (1, f, 0)
+       else if f < n && (byte s f = 101 || byte s f = 69) then (let (st, e) = exponent s n f in (st, e, 0))
+       else (0, f, 0))
+    else if d1 < n && (byte s d1 = 101 || byte s d1 = 69) then (let (st, e) = exponent s n d1 in (st, e, 0))
+    else (0, d1, 1)
+  (* The value of the digits from `from` up to before `to`. *)
+  let rec value (s: S.seq FStar.UInt8.t) (from: nat) (to: nat) : Tot int (decreases (if to > from then to - from else 0)) =
+    if to <= from then 0 else value s from (to - 1) * 10 + (byte s (to - 1) - 48)
+  let rec value_nonneg (s: S.seq FStar.UInt8.t) (from k to: nat) : Lemma
+    (requires from <= k /\ k <= to /\ FStar.SizeT.fits to /\ (forall (j: FStar.SizeT.t). from <= FStar.SizeT.v j /\ FStar.SizeT.v j < to ==> digit (byte s (FStar.SizeT.v j))))
+    (ensures value s from k >= 0) (decreases (k - from)) =
+    if k > from then (FStar.Pervasives.assert_spinoff (digit (byte s (FStar.SizeT.v (FStar.SizeT.uint_to_t (k - 1))))); value_nonneg s from (k - 1) to)
+  let rec value_grows (s: S.seq FStar.UInt8.t) (from k to: nat) : Lemma
+    (requires from <= k /\ k <= to /\ FStar.SizeT.fits to /\ (forall (j: FStar.SizeT.t). from <= FStar.SizeT.v j /\ FStar.SizeT.v j < to ==> digit (byte s (FStar.SizeT.v j))))
+    (ensures value s from k <= value s from to /\ value s from k >= 0) (decreases (to - k)) =
+    value_nonneg s from k to;
+    if k < to then (FStar.Pervasives.assert_spinoff (digit (byte s (FStar.SizeT.v (FStar.SizeT.uint_to_t k)))); value_grows s from (k + 1) to)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_JSON_PAIR(a, b) _inline_pulse(($(a), $(b)))
+
+/* After the backslash at `at`: 0 and the position after the escaped byte, 1 and `len` when the input ends, 3 and the
+ * position of a control character that follows. */
+static uint8_t json_escape_step(_array const uint8_t *src, size_t len, size_t at, _out size_t *next)
+  _requires(at < len && len <= src._length)
+  _ensures(return == (at + 1 >= len ? 1 : (src[at + 1] < 32 ? 3 : 0)))
+  _ensures(*next == (at + 1 >= len ? len : (src[at + 1] < 32 ? at + 1 : at + 2)))
+{
+  if (len - at < 2U) {
+    *next = len;
+    return 1U;
+  }
+  if (src[at + 1U] < 32U) {
+    *next = at + 1U;
+    return 3U;
+  }
+  *next = at + 2U;
+  return 0U;
+}
+
+/* The plain bytes from `at` (one at least) do not change where the string closes. */
+static size_t json_plain_skip(_array const uint8_t *src, size_t len, size_t at)
+  _requires(at < len && len <= src._length)
+  _requires(src[at] >= 32 && src[at] != 34 && src[at] != 92)
+  _ensures(at < return && return <= len)
+  _ensures(return < len ==> (src[return] < 32 || src[return] == 34 || src[return] == 92))
+  _ensures((_Bool)_inline_pulse(FemuJsonGrammar.close (reveal val_src) (SizeT.v $(len)) (SizeT.v $(at)) ==
+                                FemuJsonGrammar.close (reveal val_src) (SizeT.v $(len)) (SizeT.v $(return))))
+{
+  size_t next = scan_json_plain_run(src, len, at);
+  _ghost_stmt(FemuJsonGrammar.close_skips (reveal val_src) (SizeT.v $(len)) (SizeT.v $(at)) (SizeT.v $(next)));
+  return next;
+}
+
+/* One step of the scan at `at`: 4 and the next place to look, or the final answer (see json_string_close). */
+static uint8_t json_close_step(_array const uint8_t *src, size_t len, size_t at, _out size_t *next)
+  _requires(at < len && len <= src._length)
+  _ensures(return <= 4 && *next <= len)
+  _ensures(return == 4 ==> (at < *next && (_Bool)_inline_pulse(FemuJsonGrammar.close (reveal val_src) (SizeT.v $(len)) (SizeT.v $(at)) ==
+                                                                FemuJsonGrammar.close (reveal val_src) (SizeT.v $(len)) (SizeT.v $(*next)))))
+  _ensures(return != 4 ==> (_Bool)_inline_pulse(FemuJsonGrammar.close (reveal val_src) (SizeT.v $(len)) (SizeT.v $(at)) ==
+                                                (SizeT.v $(*next), UInt8.v $(return))))
+{
+  uint8_t b = src[at];
+  if (b == 34U) {
+    *next = at;
+    return 0U;
+  }
+  if (b < 32U) {
+    *next = at;
+    return 2U;
+  }
+  if (b == 92U) {
+    uint8_t status = json_escape_step(src, len, at, next);
+    return status == 0U ? 4U : status;
+  }
+  *next = json_plain_skip(src, len, at);
+  return 4U;
+}
+
+/* Where the string body from `from` closes (see FemuJsonGrammar.close): 0 at the closing quote `*stop`, 1 the input
+ * ends first (`*stop` is `len`), 2 a control character at `*stop`, 3 a control character after a backslash at
+ * `*stop`. */
+static uint8_t json_string_close(_array const uint8_t *src, size_t len, size_t from, _out size_t *stop)
+  _requires(from <= len && len <= src._length)
+  _ensures(return <= 3 && *stop <= len)
+  _ensures((_Bool)_inline_pulse(FemuJsonGrammar.close (reveal val_src) (SizeT.v $(len)) (SizeT.v $(from)) ==
+                                (SizeT.v $(*stop), UInt8.v $(return))))
+{
+  size_t scan = from;
+  *stop = len;
+  while (scan < len)
+    _invariant(from <= scan && scan <= len && len <= src._length)
+    _invariant((_Bool)_inline_pulse(FemuJsonGrammar.close (reveal val_src) (SizeT.v $(len)) (SizeT.v $(from)) ==
+                                    FemuJsonGrammar.close (reveal val_src) (SizeT.v $(len)) (SizeT.v $(scan))))
+    _decreases(len - scan)
+  {
+    size_t next = len;
+    uint8_t status = json_close_step(src, len, scan, &next);
+    if (status != 4U) {
+      *stop = next;
+      return status;
+    }
+    scan = next;
+  }
+  *stop = len;
+  return 1U;
+}
+
+/* The end of the digits from `start`, as FemuJsonGrammar.digits_end. */
+static size_t json_digits_end(_array const uint8_t *src, size_t len, size_t start)
+  _requires(start <= len && len <= src._length)
+  _ensures(start <= return && return <= len)
+  _ensures(_forall(size_t j, (start <= j && j < return) ==> (src[j] >= 48 && src[j] <= 57)))
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuJsonGrammar.digits_end (reveal val_src) (SizeT.v $(len)) (SizeT.v $(start))))
+{
+  size_t end = femu_decimal_end(src, len, start);
+  _ghost_stmt(FemuJsonGrammar.digits_end_at (reveal val_src) (SizeT.v $(len)) (SizeT.v $(start)) (SizeT.v $(end)));
+  return end;
+}
+
+/* The exponent after the `e` at `at`: 0 and its end, or 1 and where its digits should start. */
+static uint8_t json_exponent(_array const uint8_t *src, size_t len, size_t at, _out size_t *end)
+  _requires(at < len && len <= src._length)
+  _ensures(*end <= len)
+  _ensures((_Bool)_inline_pulse(FemuJsonGrammar.exponent (reveal val_src) (SizeT.v $(len)) (SizeT.v $(at)) ==
+                                (UInt8.v $(return), SizeT.v $(*end))))
+{
+  size_t e1 = at + 1U;
+  if (e1 < len && (src[e1] == 43U || src[e1] == 45U)) e1 = e1 + 1U;
+  size_t e2 = json_digits_end(src, len, e1);
+  if (e2 == e1) {
+    *end = e1;
+    return 1U;
+  }
+  *end = e2;
+  return 0U;
+}
+
+static bool json_is_exponent_mark(_array const uint8_t *src, size_t len, size_t at)
+  _requires(len <= src._length)
+  _ensures(return == (at < len && (src[at] == 101 || src[at] == 69)))
+{
+  return at < len && (src[at] == 101U || src[at] == 69U);
+}
+
+/* A number from `start` (FemuJsonGrammar.number): 0 well formed, 1 a syntax error, 2 a leading zero; `*end` is where
+ * the parser stands after it, `*is_int` whether it has neither fraction nor exponent. */
+static uint8_t json_number_scan(_array const uint8_t *src, size_t len, size_t start, _out size_t *end, _out bool *is_int)
+  _requires(start <= len && len <= src._length)
+  _ensures(*end <= len)
+  _ensures((_Bool)_inline_pulse(FemuJsonGrammar.number (reveal val_src) (SizeT.v $(len)) (SizeT.v $(start)) ==
+                                (UInt8.v $(return), SizeT.v $(*end), (if $(*is_int) then 1 else 0))))
+{
+  size_t d0 = (start < len && src[start] == 45U) ? start + 1U : start;
+  size_t d1 = json_digits_end(src, len, d0);
+  *is_int = true;
+  if (d1 == d0) {
+    *end = d0;
+    return 1U;
+  }
+  if (d1 - d0 > 1U && src[d0] == 48U) {
+    *end = d0;
+    return 2U;
+  }
+  if (d1 < len && src[d1] == 46U) {
+    *is_int = false;
+    size_t f = json_digits_end(src, len, d1 + 1U);
+    if (f == d1 + 1U) {
+      *end = f;
+      return 1U;
+    }
+    if (json_is_exponent_mark(src, len, f)) return json_exponent(src, len, f, end);
+    *end = f;
+    return 0U;
+  }
+  if (json_is_exponent_mark(src, len, d1)) {
+    *is_int = false;
+    return json_exponent(src, len, d1, end);
+  }
+  *end = d1;
+  return 0U;
+}
+
+/* The digits in [from, to) as an integer no greater than `limit`: false when the value exceeds it. */
+static bool json_digits_value(_array const uint8_t *src, size_t from, size_t to, uint64_t limit, _out uint64_t *acc)
+  _requires(from <= to && to <= src._length && limit >= 9)
+  _requires(_forall(size_t j, (from <= j && j < to) ==> (src[j] >= 48 && src[j] <= 57)))
+  _ensures(return == (_Bool)_inline_pulse(FemuJsonGrammar.value (reveal val_src) (SizeT.v $(from)) (SizeT.v $(to)) <= UInt64.v $(limit)))
+  _ensures(return ==> (_Bool)_inline_pulse(UInt64.v $(*acc) == FemuJsonGrammar.value (reveal val_src) (SizeT.v $(from)) (SizeT.v $(to))))
+{
+  uint64_t value = 0U;
+  size_t i = from;
+  *acc = 0U;
+  while (i < to)
+    _invariant(from <= i && i <= to && to <= src._length)
+    _invariant((_Bool)_inline_pulse(UInt64.v $(value) == FemuJsonGrammar.value (reveal val_src) (SizeT.v $(from)) (SizeT.v $(i))))
+    _invariant(value <= limit)
+    _decreases(to - i)
+  {
+    uint64_t next = 0U;
+    if (!femu_json_decimal_append(value, limit, (uint8_t)(src[i] - 48U), &next)) {
+      _ghost_stmt(FemuJsonGrammar.value_grows (reveal val_src) (SizeT.v $(from)) (SizeT.v $(i) + 1) (SizeT.v $(to)));
+      *acc = value;
+      return false;
+    }
+    value = next;
+    i = i + 1U;
+  }
+  *acc = value;
+  return true;
+}
+
+/* The literal that starts with `first` (`null`, `true` or `false`) at `at`. */
+static bool json_word_at(_array const uint8_t *src, size_t len, size_t at, uint8_t first)
+  _requires(at <= len && len <= src._length && (first == 110 || first == 116 || first == 102))
+  _ensures(return == (first == 110 ? (len - at >= 4 && src[at] == 110 && src[at + 1] == 117 && src[at + 2] == 108 && src[at + 3] == 108) :
+                      first == 116 ? (len - at >= 4 && src[at] == 116 && src[at + 1] == 114 && src[at + 2] == 117 && src[at + 3] == 101) :
+                      (len - at >= 5 && src[at] == 102 && src[at + 1] == 97 && src[at + 2] == 108 && src[at + 3] == 115 && src[at + 4] == 101)))
+{
+  if (first == 110U) {
+    return len - at >= 4U && src[at] == 110U && src[at + 1U] == 117U && src[at + 2U] == 108U && src[at + 3U] == 108U;
+  }
+  if (first == 116U) {
+    return len - at >= 4U && src[at] == 116U && src[at + 1U] == 114U && src[at + 2U] == 117U && src[at + 3U] == 101U;
+  }
+  return len - at >= 5U && src[at] == 102U && src[at + 1U] == 97U && src[at + 2U] == 108U && src[at + 3U] == 115U &&
+         src[at + 4U] == 101U;
+}
+
+/* After an item of an array or object: 0 a comma, 1 the closing bracket `close`, 2 anything else. */
+static uint8_t json_item_follow(uint8_t b, uint8_t close)
+  _ensures(return == (b == 44 ? 0 : (b == close ? 1 : 2)))
+{
+  if (b == 44U) return 0U;
+  return b == close ? 1U : 2U;
+}
+
+/* The UTF-8 encoding of the scalar `cp` in `out`, and its length. */
+static size_t encode_utf8_scalar(uint32_t cp, _array uint8_t *out)
+  _requires(cp <= 1114111 && out._length >= 4)
+  _ensures(out._length >= 4)
+  _ensures(return == (cp <= 127 ? 1 : (cp <= 2047 ? 2 : (cp <= 65535 ? 3 : 4))))
+  _ensures(return == 1 ==> out[0] == cp)
+  _ensures(return == 2 ==> (out[0] == 192 + cp / 64 && out[1] == 128 + cp % 64))
+  _ensures(return == 3 ==> (out[0] == 224 + cp / 4096 && out[1] == 128 + (cp / 64) % 64 && out[2] == 128 + cp % 64))
+  _ensures(return == 4 ==> (out[0] == 240 + cp / 262144 && out[1] == 128 + (cp / 4096) % 64 &&
+                            out[2] == 128 + (cp / 64) % 64 && out[3] == 128 + cp % 64))
+{
+  if (cp <= 127U) {
+    out[0] = (uint8_t)cp;
+    return 1U;
+  }
+  if (cp <= 2047U) {
+    out[0] = (uint8_t)(192U + cp / 64U);
+    out[1] = (uint8_t)(128U + cp % 64U);
+    return 2U;
+  }
+  if (cp <= 65535U) {
+    out[0] = (uint8_t)(224U + cp / 4096U);
+    out[1] = (uint8_t)(128U + (cp / 64U) % 64U);
+    out[2] = (uint8_t)(128U + cp % 64U);
+    return 3U;
+  }
+  out[0] = (uint8_t)(240U + cp / 262144U);
+  out[1] = (uint8_t)(128U + (cp / 4096U) % 64U);
+  out[2] = (uint8_t)(128U + (cp / 64U) % 64U);
+  out[3] = (uint8_t)(128U + cp % 64U);
+  return 4U;
+}
+
+/* The letter of the two-byte escape of `b`, or 0 when it takes `\u00XX`. */
+static uint8_t json_short_escape(uint8_t b, bool attributes)
+  _ensures(return == (b == 34 ? 34 : b == 92 ? 92 : b == 10 ? 110 : b == 13 ? 114 : b == 9 ? 116 :
+                      (!attributes && b == 8) ? 98 : (!attributes && b == 12) ? 102 : 0))
+{
+  if (b == 34U) return 34U;
+  if (b == 92U) return 92U;
+  if (b == 10U) return 110U;
+  if (b == 13U) return 114U;
+  if (b == 9U) return 116U;
+  if (!attributes && b == 8U) return 98U;
+  if (!attributes && b == 12U) return 102U;
+  return 0U;
+}
+
+/* How the writer escapes the byte `b` of a string (a quote, a backslash or a control character) into `out`, and the
+ * length: two bytes for the short escapes, `\u00XX` with lower-case hex digits otherwise. The attributes format writes
+ * backspace and form feed as `\u0008` and `\u000c`. */
+static size_t json_escape_text(uint8_t b, bool attributes, _array uint8_t *out)
+  _requires(out._length >= 6 && (b < 32 || b == 34 || b == 92))
+  _ensures(out._length >= 6)
+  _ensures(out[0] == 92)
+  _ensures(return == ((b == 34 || b == 92 || b == 10 || b == 13 || b == 9 || (!attributes && (b == 8 || b == 12))) ? 2 : 6))
+  _ensures(return == 2 ==> out[1] == (b == 34 ? 34 : b == 92 ? 92 : b == 10 ? 110 : b == 13 ? 114 : b == 9 ? 116 : b == 8 ? 98 : 102))
+  _ensures(return == 6 ==> (out[1] == 117 && out[2] == 48 && out[3] == 48 && out[4] == 48 + b / 16 &&
+                            out[5] == (b % 16 < 10 ? 48 + b % 16 : 87 + b % 16)))
+{
+  out[0] = 92U;
+  uint8_t short_form = json_short_escape(b, attributes);
+  if (short_form != 0U) {
+    out[1] = short_form;
+    return 2U;
+  }
+  uint8_t low = (uint8_t)(b % 16U);
+  out[1] = 117U;
+  out[2] = 48U;
+  out[3] = 48U;
+  out[4] = (uint8_t)(48U + b / 16U);
+  out[5] = (uint8_t)(low < 10U ? 48U + low : 87U + low);
+  return 6U;
+}
+
+_include_pulse(FemuJsonGrow,
+  (* The buffer of the writer grows from 128 by doubling until it holds `need`; past half of `max` it takes `need` itself. *)
+  let rec grown (c: nat) (need: nat) (max: nat) : Tot nat (decreases (if c >= need || c = 0 then 0 else need - c)) =
+    if c >= need || c = 0 then c
+    else if c > max / 2 then need
+    else grown (c * 2) need max
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The capacity that holds `len + add` bytes: false when the sum passes `max` (the caller gives SIZE_MAX). */
+static bool json_grown_capacity(size_t len, size_t cap, size_t add, size_t max, _out size_t *grown)
+  _requires(len <= cap && cap <= max && max >= 128 && add <= max)
+  _ensures(return == (len <= max - add))
+  _ensures(return ==> (_Bool)_inline_pulse(SizeT.v $(*grown) ==
+                                           FemuJsonGrow.grown (if SizeT.v $(cap) = 0 then 128 else SizeT.v $(cap)) (SizeT.v $(len) + SizeT.v $(add)) (SizeT.v $(max))))
+  _ensures(return ==> (*grown >= len + add && *grown <= max))
+{
+  *grown = cap;
+  if (len > max - add) return false;
+  size_t need = len + add;
+  size_t ncap = cap == 0U ? 128U : cap;
+  while (ncap < need)
+    _invariant(need == len + add && need <= max && ncap >= 1 && ncap <= max)
+    _invariant((_Bool)_inline_pulse(FemuJsonGrow.grown (SizeT.v $(ncap)) (SizeT.v $(need)) (SizeT.v $(max)) ==
+                                    FemuJsonGrow.grown (if SizeT.v $(cap) = 0 then 128 else SizeT.v $(cap)) (SizeT.v $(need)) (SizeT.v $(max))))
+    _decreases(need - ncap)
+  {
+    if (ncap > max / 2U) {
+      ncap = need;
+    } else {
+      ncap = ncap * 2U;
+    }
+  }
+  *grown = ncap;
+  return true;
+}
+
 #ifndef C2PULSE
 
+#include "femu_bytes_decide.h"
 #include <errno.h>
 #include <locale.h>
 #include <math.h>
@@ -263,29 +653,6 @@ typedef struct {
   femu_arena_t *arena;
 } json_parser_t;
 
-static size_t encode_utf8_scalar(uint32_t cp, uint8_t out[4]) {
-  if (cp <= 0x7FU) {
-    out[0U] = (uint8_t)cp;
-    return 1U;
-  }
-  if (cp <= 0x7FFU) {
-    out[0U] = (uint8_t)(0xC0U | (cp >> 6U));
-    out[1U] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 2U;
-  }
-  if (cp <= 0xFFFFU) {
-    out[0U] = (uint8_t)(0xE0U | (cp >> 12U));
-    out[1U] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
-    out[2U] = (uint8_t)(0x80U | (cp & 0x3FU));
-    return 3U;
-  }
-  out[0U] = (uint8_t)(0xF0U | (cp >> 18U));
-  out[1U] = (uint8_t)(0x80U | ((cp >> 12U) & 0x3FU));
-  out[2U] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
-  out[3U] = (uint8_t)(0x80U | (cp & 0x3FU));
-  return 4U;
-}
-
 static femu_json_err_t parse_string_slice(json_parser_t *p, femu_slice_t *out_str) {
   if (p->pos >= p->len || p->src[p->pos] != '"') {
     return FEMU_JSON_ERR_SYNTAX;
@@ -318,36 +685,13 @@ static femu_json_err_t parse_string_slice(json_parser_t *p, femu_slice_t *out_st
 
   /* Slow path (`stop == '\\'`): first locate closing `"` to bound exact arena buffer size.
      By `FemuJsonEscape.lemma_spec_decode_escape_sound`, decoded UTF-8 length <= raw_len! */
-  size_t scan = hit;
-  while (scan < p->len) {
-    uint8_t b = p->src[scan];
-    if (b == '"') {
-      break;
-    }
-    if (b < 0x20U) {
-      p->pos = scan;
-      return FEMU_JSON_ERR_CONTROL_CHAR;
-    }
-    if (b == '\\') {
-      if (scan + 1U >= p->len) {
-        p->pos = p->len;
-        return FEMU_JSON_ERR_EOF;
-      }
-      if (p->src[scan + 1U] < 0x20U) {
-        p->pos = scan + 1U;
-        return FEMU_JSON_ERR_BAD_ESCAPE;
-      }
-      scan += 2U;
-    } else {
-      scan = scan_json_plain_run(p->src, p->len, scan + 1U);
-    }
-  }
-  if (scan >= p->len) {
-    p->pos = p->len;
-    return FEMU_JSON_ERR_EOF;
+  size_t close_pos = p->len;
+  uint8_t closed = json_string_close(p->src, p->len, hit, &close_pos);
+  if (closed != 0U) {
+    p->pos = close_pos;
+    return closed == 1U ? FEMU_JSON_ERR_EOF : (closed == 2U ? FEMU_JSON_ERR_CONTROL_CHAR : FEMU_JSON_ERR_BAD_ESCAPE);
   }
 
-  size_t close_pos = scan;
   size_t raw_len = close_pos - start;
   if (close_pos > (size_t)UINT32_MAX) {
     return FEMU_JSON_ERR_INVALID_INPUT;
@@ -401,57 +745,19 @@ static femu_json_err_t parse_string_slice(json_parser_t *p, femu_slice_t *out_st
 
 static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out_val) {
   size_t start = p->pos;
-  bool neg = false;
-  if (p->pos < p->len && p->src[p->pos] == '-') {
-    neg = true;
-    p->pos += 1U;
-  }
-  size_t digits_start = p->pos;
-  p->pos = femu_decimal_end(p->src, p->len, p->pos);
-  if (p->pos == digits_start) {
-    return FEMU_JSON_ERR_SYNTAX;
-  }
-  if (p->pos - digits_start > 1U && p->src[digits_start] == '0') {
-    p->pos = digits_start;
-    return FEMU_JSON_ERR_LEADING_ZERO;
-  }
-
+  bool neg = p->pos < p->len && p->src[p->pos] == '-';
+  size_t digits_start = neg ? p->pos + 1U : p->pos;
   bool is_int = true;
-  if (p->pos < p->len && p->src[p->pos] == '.') {
-    is_int = false;
-    p->pos += 1U;
-    size_t frac_start = p->pos;
-    p->pos = femu_decimal_end(p->src, p->len, p->pos);
-    if (p->pos == frac_start) {
-      return FEMU_JSON_ERR_SYNTAX;
-    }
-  }
-  if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
-    is_int = false;
-    p->pos += 1U;
-    if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-')) {
-      p->pos += 1U;
-    }
-    size_t exp_start = p->pos;
-    p->pos = femu_decimal_end(p->src, p->len, p->pos);
-    if (p->pos == exp_start) {
-      return FEMU_JSON_ERR_SYNTAX;
-    }
+  uint8_t shape = json_number_scan(p->src, p->len, start, &p->pos, &is_int);
+  if (shape != 0U) {
+    return shape == 2U ? FEMU_JSON_ERR_LEADING_ZERO : FEMU_JSON_ERR_SYNTAX;
   }
 
   if (is_int) {
     uint64_t limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
     if (!neg && p->preserve_unsigned) limit = UINT64_MAX;
     uint64_t acc = 0ULL;
-    bool fits = true;
-    for (size_t i = digits_start; i < p->pos; i++) {
-      uint8_t digit = (uint8_t)(p->src[i] - '0');
-      if (!femu_json_decimal_append(acc, limit, digit, &acc)) {
-        fits = false;
-        break;
-      }
-    }
-    if (fits) {
+    if (json_digits_value(p->src, digits_start, p->pos, limit, &acc)) {
       if (p->preserve_negative_zero && neg && acc == 0ULL) {
         out_val->kind = FEMU_JSON_DOUBLE;
         out_val->u.double_val = -0.0;
@@ -557,7 +863,8 @@ femu_json_err_t femu_json_finalize_object(femu_json_obj_node_t *head,
   /* Last-wins deduplication matching `BTreeMap::insert` (`json.rs:392`) */
   size_t unique_count = 0U;
   for (size_t i = 0U; i < raw_count; i++) {
-    if (i + 1U < raw_count && femu_slice_eq(sorted[i].key, sorted[i + 1U].key)) {
+    if (i + 1U < raw_count && femu_bytes_eq(sorted[i].key.ptr, sorted[i].key.len, sorted[i + 1U].key.ptr,
+                                            sorted[i + 1U].key.len)) {
       /* Keep the first position of a repeated key and the last value. */
       sorted[i + 1U].node->repeated = true;
       sorted[i + 1U].node->seq_order = sorted[i].node->seq_order;
@@ -592,7 +899,7 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
   uint8_t b = p->src[p->pos];
   switch (b) {
     case 'n':
-      if (p->len - p->pos < 4U || memcmp(p->src + p->pos, "null", 4U) != 0) {
+      if (!json_word_at(p->src, p->len, p->pos, b)) {
         return FEMU_JSON_ERR_SYNTAX;
       }
       p->pos += 4U;
@@ -600,7 +907,7 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
       return FEMU_JSON_OK;
 
     case 't':
-      if (p->len - p->pos < 4U || memcmp(p->src + p->pos, "true", 4U) != 0) {
+      if (!json_word_at(p->src, p->len, p->pos, b)) {
         return FEMU_JSON_ERR_SYNTAX;
       }
       p->pos += 4U;
@@ -609,7 +916,7 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
       return FEMU_JSON_OK;
 
     case 'f':
-      if (p->len - p->pos < 5U || memcmp(p->src + p->pos, "false", 5U) != 0) {
+      if (!json_word_at(p->src, p->len, p->pos, b)) {
         return FEMU_JSON_ERR_SYNTAX;
       }
       p->pos += 5U;
@@ -668,13 +975,13 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
         if (p->pos >= p->len) {
           return FEMU_JSON_ERR_EOF;
         }
-        if (p->src[p->pos] == ',') {
-          p->pos += 1U;
-        } else if (p->src[p->pos] == ']') {
-          p->pos += 1U;
-          break;
-        } else {
+        uint8_t follow = json_item_follow(p->src[p->pos], (uint8_t)']');
+        if (follow == 2U) {
           return FEMU_JSON_ERR_SYNTAX;
+        }
+        p->pos += 1U;
+        if (follow == 1U) {
+          break;
         }
       }
 
@@ -751,13 +1058,13 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
         if (p->pos >= p->len) {
           return FEMU_JSON_ERR_EOF;
         }
-        if (p->src[p->pos] == ',') {
-          p->pos += 1U;
-        } else if (p->src[p->pos] == '}') {
-          p->pos += 1U;
-          break;
-        } else {
+        uint8_t follow = json_item_follow(p->src[p->pos], (uint8_t)'}');
+        if (follow == 2U) {
           return FEMU_JSON_ERR_SYNTAX;
+        }
+        p->pos += 1U;
+        if (follow == 1U) {
+          break;
         }
       }
 
@@ -879,7 +1186,7 @@ bool femu_json_value_eq(const femu_json_val_t *a, const femu_json_val_t *b) {
     case FEMU_JSON_DOUBLE:
       return a->u.double_val == b->u.double_val;
     case FEMU_JSON_STRING:
-      return femu_slice_eq(a->u.str_val, b->u.str_val);
+      return femu_bytes_eq(a->u.str_val.ptr, a->u.str_val.len, b->u.str_val.ptr, b->u.str_val.len);
     case FEMU_JSON_ARRAY:
       if (a->u.array_val.count != b->u.array_val.count) return false;
       for (size_t i = 0U; i < a->u.array_val.count; i++) {
@@ -891,7 +1198,8 @@ bool femu_json_value_eq(const femu_json_val_t *a, const femu_json_val_t *b) {
       for (size_t i = 0U; i < a->u.object_val.count; i++) {
         const femu_json_member_t *x = &a->u.object_val.members[i];
         const femu_json_member_t *y = &b->u.object_val.members[i];
-        if (!femu_slice_eq(x->key, y->key) || !femu_json_value_eq(x->value, y->value)) return false;
+        if (!femu_bytes_eq(x->key.ptr, x->key.len, y->key.ptr, y->key.len) || !femu_json_value_eq(x->value, y->value))
+          return false;
       }
       return true;
   }
@@ -912,17 +1220,9 @@ static bool jw_reserve(json_writer_t *w, size_t add) {
   if (add <= w->cap - w->len) {
     return true;
   }
-  if (w->len > SIZE_MAX - add) {
+  size_t ncap = w->cap;
+  if (!json_grown_capacity(w->len, w->cap, add, SIZE_MAX, &ncap)) {
     return false;
-  }
-  size_t need = w->len + add;
-  size_t ncap = w->cap == 0U ? 128U : w->cap;
-  while (ncap < need) {
-    if (ncap > SIZE_MAX / 2U) {
-      ncap = need;
-      break;
-    }
-    ncap *= 2U;
   }
   uint8_t *nbuf = (uint8_t *)femu_arena_alloc_aligned(w->arena, ncap, 1U);
   if (nbuf == NULL) {
@@ -951,7 +1251,6 @@ static bool jw_put_byte(json_writer_t *w, uint8_t b) {
 }
 
 static bool jw_write_escaped_str(json_writer_t *w, femu_slice_t s) {
-  static const char kHex[] = "0123456789abcdef";
   if (!jw_put_byte(w, '"')) return false;
   size_t cur = 0U;
   while (cur < s.len) {
@@ -961,21 +1260,9 @@ static bool jw_write_escaped_str(json_writer_t *w, femu_slice_t s) {
       cur = run;
     }
     if (cur < s.len) {
-      uint8_t b = s.ptr[cur++];
-      switch (b) {
-        case '"':  if (!jw_put_bytes(w, "\\\"", 2U)) return false; break;
-        case '\\': if (!jw_put_bytes(w, "\\\\", 2U)) return false; break;
-        case '\b': if (!jw_put_bytes(w, w->attributes ? "\\u0008" : "\\b", w->attributes ? 6U : 2U)) return false; break;
-        case '\f': if (!jw_put_bytes(w, w->attributes ? "\\u000c" : "\\f", w->attributes ? 6U : 2U)) return false; break;
-        case '\n': if (!jw_put_bytes(w, "\\n", 2U)) return false; break;
-        case '\r': if (!jw_put_bytes(w, "\\r", 2U)) return false; break;
-        case '\t': if (!jw_put_bytes(w, "\\t", 2U)) return false; break;
-        default: {
-          char esc[6] = {'\\', 'u', '0', '0', kHex[(b >> 4U) & 0xFU], kHex[b & 0xFU]};
-          if (!jw_put_bytes(w, esc, 6U)) return false;
-          break;
-        }
-      }
+      uint8_t esc[6];
+      size_t esc_len = json_escape_text(s.ptr[cur++], w->attributes, esc);
+      if (!jw_put_bytes(w, esc, esc_len)) return false;
     }
   }
   return jw_put_byte(w, '"');

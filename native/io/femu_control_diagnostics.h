@@ -2,6 +2,7 @@
 #define FEMU_CONTROL_DIAGNOSTICS_H
 
 #include "femu_slice.h"
+#include "femu_bytes_decide.h"
 #include <string.h>
 
 /* The raw suffix includes its slash. No percent decoding or method splitting precedes this comparison. */
@@ -46,29 +47,26 @@ static inline bool femu_resources_quiet(size_t leaks, size_t stale, size_t trunc
 }
 
 #ifndef C2PULSE
+/* The slices below are glue: the byte comparisons are the proved femu_bytes_prefix, femu_bytes_eq and
+ * femu_bytes_suffix. */
 static inline bool femu_control_clock_action(femu_slice_t action) {
-  static const char prefix[] = "/clock:";
-  return action.len >= sizeof(prefix) - 1U && memcmp(action.ptr, prefix, sizeof(prefix) - 1U) == 0;
+  return femu_bytes_prefix(action.ptr, action.len, (const uint8_t *)"/clock:", 7U, 0U);
 }
 
 /* All registered sessions use the same Functions timer queue. */
 static inline bool femu_control_runtime_due(bool has_runtime, femu_slice_t method, femu_slice_t action) {
-  return has_runtime && femu_slice_eq(method, femu_slice_from_cstr("POST")) &&
-         femu_slice_eq(action, femu_slice_from_cstr("/clock:runDue"));
+  return has_runtime && femu_bytes_eq(method.ptr, method.len, (const uint8_t *)"POST", 4U) &&
+         femu_bytes_eq(action.ptr, action.len, (const uint8_t *)"/clock:runDue", 13U);
 }
 
 static inline bool femu_control_diagnostic_ends_with(femu_slice_t path, const char *suffix, size_t len) {
-  size_t offset = femu_control_suffix_offset(path.len, len);
-  return offset < path.len && memcmp(path.ptr + offset, suffix, len) == 0;
+  return len > 0U && femu_bytes_suffix(path.ptr, path.len, (const uint8_t *)suffix, len, 0U);
 }
 
 static inline bool femu_control_function_diagnostic(femu_slice_t path) {
-  static const char prefix[] = "/v1/sessions/";
-  static const char history[] = "/functions/history";
-  static const char logs[] = "/functions/logs";
-  return path.len >= sizeof(prefix) - 1U && memcmp(path.ptr, prefix, sizeof(prefix) - 1U) == 0 &&
-         (femu_control_diagnostic_ends_with(path, history, sizeof(history) - 1U) ||
-          femu_control_diagnostic_ends_with(path, logs, sizeof(logs) - 1U));
+  return femu_bytes_prefix(path.ptr, path.len, (const uint8_t *)"/v1/sessions/", 13U, 0U) &&
+         (femu_control_diagnostic_ends_with(path, "/functions/history", 18U) ||
+          femu_control_diagnostic_ends_with(path, "/functions/logs", 15U));
 }
 #endif
 

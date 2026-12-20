@@ -1,4 +1,5 @@
 #include "femu_arena.h"
+#include "femu_bytes_decide.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -25,18 +26,46 @@ void femu_arena_zero_range(_array uint8_t *buf, uint32_t size, uint32_t first, u
   }
 }
 
+/* The alignments the arena hands out: powers of two up to 16. */
+static bool is_valid_align(size_t align)
+  _ensures(return == (align == 1 || align == 2 || align == 4 || align == 8 || align == 16))
+{
+  return align == 1U || align == 2U || align == 4U || align == 8U || align == 16U;
+}
+
+/* Whether `count` elements of `elem_size` bytes stay within `limit` bytes (SIZE_MAX for a size_t). */
+static bool arena_product_fits(uint64_t count, uint64_t elem_size, uint64_t limit)
+  _ensures(return == ((_specint)count * (_specint)elem_size <= (_specint)limit))
+{
+  if (count == 0U) return true;
+  return elem_size <= limit / count;
+}
+
+/* Where `req` bytes aligned to `align` would start in a chunk of `cap` bytes with `used` taken whose first byte is
+ * at total offset `base`, and whether they fit there under the budget `eff_max`: 0 they fit, ending at
+ * `*aligned + req`; 2 they fit the chunk but not the budget although no padding was needed, so no later chunk
+ * helps; 1 try the next chunk. */
+static uint32_t arena_chunk_fit(uint64_t base, uint64_t used, uint64_t cap, uint64_t align, uint64_t req,
+                                uint64_t eff_max, _out uint64_t *aligned)
+  _requires((align == 1 || align == 2 || align == 4 || align == 8 || align == 16) && used <= 18446744073709551615 - (align - 1))
+  _ensures(*aligned >= used && *aligned - used < align && *aligned % align == 0)
+  _ensures(return == ((*aligned <= cap && req <= cap - *aligned &&
+                       (_specint)base + (_specint)*aligned + (_specint)req <= (_specint)eff_max) ? 0 :
+                      ((*aligned <= cap && req <= cap - *aligned && *aligned == used) ? 2 : 1)))
+{
+  uint64_t a = femu_align_up_u64(used, align);
+  *aligned = a;
+  if (a > cap || req > cap - a) return 1U;
+  if (base <= eff_max && a <= eff_max - base && req <= eff_max - base - a) return 0U;
+  return a == used ? 2U : 1U;
+}
+
 #ifndef C2PULSE
 
 static inline uint64_t arena_effective_max_bytes(void) {
-  uint64_t smax_safe = (uint64_t)(SIZE_MAX - 16U);
-  return (uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES < smax_safe
-             ? (uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES
-             : smax_safe;
+  return femu_u64_min((uint64_t)FEMU_ARENA_MAX_TOTAL_BYTES, (uint64_t)(SIZE_MAX - 16U));
 }
 
-static bool is_valid_align(size_t align) {
-  return align == 1U || align == 2U || align == 4U || align == 8U || align == 16U;
-}
 
 #if FEMU_ARENA_ASAN
 /* ASan builds: each allocation is its own heap block of exactly `size` bytes, so ASan's heap redzones sit right
@@ -87,7 +116,7 @@ static void arena_asan_drop_from(femu_arena_t *arena, size_t target_off) {
 
 static femu_arena_chunk_t *alloc_chunk(size_t cap, size_t base_total) {
   uint64_t eff_max = arena_effective_max_bytes();
-  if (cap == 0U || (uint64_t)cap > eff_max) {
+  if (!femu_u64_within(cap, 1U, eff_max)) {
     return NULL;
   }
   femu_arena_chunk_t *chunk = (femu_arena_chunk_t *)malloc(sizeof(femu_arena_chunk_t));
@@ -212,31 +241,27 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
       /* `curr->data` is 16-byte aligned in `alloc_chunk`, and `align` divides 16,
          so aligning the intra-chunk offset `cur_used` aligns the returned pointer
          portably on all C11 targets. */
-      uint64_t aligned_u64 = femu_align_up_u64((uint64_t)cur_used, (uint64_t)align);
-      if (aligned_u64 <= (uint64_t)curr->cap) {
+      uint64_t aligned_u64 = 0U;
+      uint32_t fit = arena_chunk_fit((uint64_t)cur_base, (uint64_t)cur_used, (uint64_t)curr->cap, (uint64_t)align,
+                                     (uint64_t)req_size, eff_max, &aligned_u64);
+      if (fit == 0U) {
         size_t aligned_used = (size_t)aligned_u64;
-        size_t pad = aligned_used - cur_used;
-        if (req_size <= curr->cap - aligned_used) {
-          size_t delta = pad + req_size;
-          if ((uint64_t)cur_base + (uint64_t)cur_used <= eff_max - (uint64_t)delta) {
 #if FEMU_ARENA_ASAN
-            uint8_t *ptr = (uint8_t *)arena_asan_block(arena, cur_base + aligned_used, size, align);
-            if (ptr == NULL) {
-              goto failed;
-            }
-#else
-            uint8_t *ptr = curr->data + aligned_used;
-#endif
-            curr->base_total = cur_base;
-            curr->used = cur_used + delta;
-            arena->curr = curr;
-            arena->total_used = cur_base + curr->used;
-            return ptr;
-          }
-          if (pad == 0U) {
-            goto failed;
-          }
+        uint8_t *ptr = (uint8_t *)arena_asan_block(arena, cur_base + aligned_used, size, align);
+        if (ptr == NULL) {
+          goto failed;
         }
+#else
+        uint8_t *ptr = curr->data + aligned_used;
+#endif
+        curr->base_total = cur_base;
+        curr->used = aligned_used + req_size;
+        arena->curr = curr;
+        arena->total_used = cur_base + curr->used;
+        return ptr;
+      }
+      if (fit == 2U) {
+        goto failed;
       }
     }
 
@@ -280,7 +305,7 @@ failed:
 }
 
 void *femu_arena_calloc(femu_arena_t *arena, size_t count, size_t elem_size) {
-  if (count != 0U && elem_size > SIZE_MAX / count) {
+  if (!arena_product_fits((uint64_t)count, (uint64_t)elem_size, (uint64_t)SIZE_MAX)) {
     if (arena != NULL) arena->allocation_failed = true;
     return NULL;
   }

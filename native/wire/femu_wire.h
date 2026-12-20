@@ -176,7 +176,7 @@ typedef struct {
   uint32_t protocol_max_bytes; /* Negotiated ceiling (`<= 4096`) */
   uint32_t max_bytes;          /* Current active limit updated by `001xxxxx` */
   uint32_t used_bytes;         /* Sum of `(32 + name_len + val_len)` across `[0..count)` */
-  size_t count;
+  uint32_t count;              /* Not size_t, whose width `pal --portable` leaves open: its struct layout proof fails */
   femu_hpack_entry_t entries[FEMU_HPACK_MAX_ENTRIES];
 } femu_hpack_table_t;
 
@@ -185,12 +185,12 @@ typedef struct {
 /* Strict ASCII control / NUL detector (`0x00..0x1F` or `0x7F`, `50-input-canonicalization.md`) */
 bool femu_wire_has_strict_ctl(_array const uint8_t *buf, size_t len)
   _requires(buf._length == len)
-  _ensures(len == 0 ==> !return);
+  _ensures(!return == _forall(size_t k, k < len ==> (buf[k] >= 32 && buf[k] != 127)));
 
 /* HTTP header field-value control detector: rejects `0x00..0x1F` (except HTAB `0x09`) and `0x7F` */
 bool femu_wire_has_header_ctl(_array const uint8_t *buf, size_t len)
   _requires(buf._length == len)
-  _ensures(len == 0 ==> !return);
+  _ensures(!return == _forall(size_t k, k < len ==> ((buf[k] >= 32 || buf[k] == 9) && buf[k] != 127)));
 
 /* Exact 24-byte HTTP/2 client connection preface check (`"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`) */
 bool femu_wire_is_h2_preface24(_array const uint8_t *buf, size_t len)
@@ -259,6 +259,29 @@ femu_wire_err_t femu_http1_parse_request_with_policy(femu_slice_t buf,
                                                      femu_http1_origin_t *origin,
                                                      femu_http1_req_t *out_req);
 
+/* Where the walk of a chunked body stopped when the last parse of a connection's input answered FEMU_WIRE_NEED_MORE.
+ * The next parse of the same input, grown at its end, takes the walk up there instead of walking every chunk again: a
+ * body of many small chunks read in small pieces would otherwise take time quadratic in its length. Start it zeroed;
+ * the parser keeps it, and every answer but FEMU_WIRE_NEED_MORE clears it. Between two parses with the same resume the
+ * caller only appends to the input, or zeroes the resume first. */
+typedef struct {
+  const uint8_t *input; /* The input's first byte then; NULL when there is nothing to take up. */
+  size_t seen;          /* The input's length then: the walk is taken up only for an input at least as long. */
+  size_t body_at;       /* Where the chunked body began in the input. */
+  size_t max_body;      /* The body limit then. */
+  size_t line;          /* Offset in the body of the chunk-size line the walk is taken up at. */
+  size_t decoded;       /* Payload bytes of the chunks before that line. */
+} femu_http1_chunk_resume_t;
+
+/* As `femu_http1_parse_request_with_policy`, taking up a chunked body's walk where `resume` (NULL: none) says. */
+femu_wire_err_t femu_http1_parse_request_resumable(femu_slice_t buf,
+                                                   size_t max_body_bytes,
+                                                   const femu_host_policy_t *host_policy,
+                                                   bool accept_chunked,
+                                                   femu_http1_origin_t *origin,
+                                                   femu_http1_chunk_resume_t *resume,
+                                                   femu_http1_req_t *out_req);
+
 /* Decode chunked framing that `femu_http1_parse_request_ex` accepted into `dst` (at least `chunked_decoded_len`
  * bytes; may be `raw.ptr` itself to decode in place). Returns the decoded length, 0 for framing that does not
  * validate. */
@@ -314,7 +337,9 @@ bool femu_grpc_percent_encode_message(femu_slice_t msg,
                                       femu_slice_t *out_encoded);
 
 /* Decode an HPACK request header block (RFC 7541 static + connection dynamic table + Huffman) */
-void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes);
+void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes)
+  _ensures(tbl->protocol_max_bytes == (protocol_max_bytes > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES ? FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES : protocol_max_bytes))
+  _ensures(tbl->max_bytes == tbl->protocol_max_bytes && tbl->used_bytes == 0 && tbl->count == 0);
 
 /* Decode every field of an HPACK block (RFC 7541) against the connection table `dyn`, calling `sink` with each
  * name and value in order. A field the sink refuses sets `*out_rejected`; decoding still runs to the end so `dyn`
