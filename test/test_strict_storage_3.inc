@@ -4141,10 +4141,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_fields_units(void) {
 static FEMU_TEST_NOINLINE void test_strict_storage3_glob_units(void) {
   CHECK(s3_refused("[a-\\b]", NULL));
   CHECK(s3_glob("[a-\\b]", "b") && s3_glob("[a-\\b]", "a") && !s3_glob("[a-\\b]", "c"));
-  CHECK(!s3_glob("\xe3\x82\xa2", "\xe3\x82\xa4"));             /* ア, イ */
+  CHECK(!s3_glob("\xe3\x82\xa2", "\xe3\x82\xa4"));             /* U+30A2, U+30A4 */
   CHECK(!s3_glob("\xc3\xa9", "\xc3\xa8"));                     /* é, è */
   CHECK(!s3_glob("\xf0\x9f\x8c\xb8", "\xf0\x9f\x8c\xba"));     /* 🌸, 🌺 */
-  CHECK(s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "\xe3\x82\xa2")); /* [ぁ-語] holds ア */
+  CHECK(s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "\xe3\x82\xa2")); /* [U+3041-U+8A9E] holds U+30A2 */
   CHECK(!s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "a"));
   CHECK(s3_glob("[a-\xd0\xa8]", "b") && !s3_glob("[a-\xd0\xa8]", "\xd1\x89")); /* [a-Ш] holds b, not щ */
   /* The message buffer: untouched with no room, emptied with room for the terminator only. */

@@ -144,7 +144,7 @@ def run(out, cache, run_dir, lock_fds):
         print(log, end="", flush=True)
         success = sum(rc == 0 for rc in statuses.values())
         if success != len(jobs):
-            print(f"run_prog: {len(jobs)}件のハーネスのうち、rc=0で終わったのは{success}件", file=sys.stderr)
+            print(f"run_prog: {success} of {len(jobs)} harnesses finished with rc=0", file=sys.stderr)
             return 1
 
         # Match Bash's glob order without including any SSA left by another run.

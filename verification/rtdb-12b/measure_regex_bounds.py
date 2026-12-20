@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""RTDB-12bの検証: 製品の正規表現の受け入れ判定（native/rtdb/femu_rtdb_rules_regex.c）に病的なリテラルを掛け、
-Rulesファイル1つの読み込み（femu_cli diff-rtdb の ! 行、femu_rtdb_rules_load）ごとに答え・CPU時間・最大RSSを測る。
-1件ずつ別プロセスで流す。製品の上限は読み込み1回で状態250,000・辺1,000,000・1億ステップ。
+"""RTDB-12b verification: run pathological regex literals against the product acceptance check (native/rtdb/femu_rtdb_rules_regex.c),
+measuring result, CPU time, and peak RSS per Rules file load (femu_cli diff-rtdb '!' line, femu_rtdb_rules_load).
+Runs one case per process. Product limits per load: 250,000 states, 1,000,000 edges, 100,000,000 steps.
 
-    python3 -I verification/rtdb-12b/measure_regex_bounds.py build/femu_cli [--max-cpu 秒] [名前...]
+    python3 -I verification/rtdb-12b/measure_regex_bounds.py build/femu_cli [--max-cpu SEC] [name...]
 
---max-cpuを付けると、CPU時間がそれを超えた読み込みがあれば終了コード1（既定は表を出すだけ）。
-2026-12-10の実測（Apple Silicon、18コア）: 7ee36faでは`.{1,1000}{5,570}$`が約6.0〜6.4秒・269MiB、`.{1,50}{5,570}$`が約5.7秒・386MiB
-（ソートの比較が歩数に入っていなかった）。90d497cで`.{1,N}{5,570}$`族は1.46〜1.88秒・97MiB以下。
+With --max-cpu, exits 1 if any load exceeds that CPU time (default only prints the table).
+2026-12-10 measurements (Apple Silicon, 18 cores): on 7ee36fa `.{1,1000}{5,570}$` took ~6.0-6.4s / 269MiB, `.{1,50}{5,570}$` took ~5.7s / 386MiB
+(sort comparisons were not counted as steps). On 90d497c the `.{1,N}{5,570}$` family is 1.46-1.88s and <=97MiB.
 """
 import argparse, re, subprocess, sys
 
@@ -17,13 +17,13 @@ def alt(n, unit='a'):
 
 
 F = {}
-# (a|aa)* の入れ子
+# Nested (a|aa)*
 F['nest-ambig-3'] = ('^(((a|aa)*|(a|aa)*b)*c)*$', False)
 F['nest-ambig-deep'] = ('^' + '(' * 30 + 'a|aa' + ')*' * 30 + '$', False)
 F['blowup-20'] = ('^(a|b)*a(a|b){20}c$', False)
 F['blowup-12'] = ('^(a|b)*a(a|b){12}c$', False)
 F['blowup-unanch'] = ('a.{13}', False)
-# 巨大な回数
+# Huge repetition counts
 F['count-max'] = ('^a{2147483647}$', False)
 F['count-max-star'] = ('^(a*){2147483647}$', False)
 F['count-max-empty'] = ('^(){2147483647}$', False)
@@ -36,20 +36,20 @@ F['class-opt-4990'] = ('^([a-c]?){4990}$', False)
 F['nested-count'] = ('^((a{70}){70})$', False)
 F['nested-count-opt'] = ('^((a?){70}){70}$', False)
 F['nested-count-3'] = ('^(((a?){17}){17}){17}$', False)
-# 文字種の多い /i
+# Wide character classes with /i
 F['ci-wide-4990'] = ('^([À-�]?){4990}$', True)
 F['ci-wide-4999'] = ('^[À-�]{4999}$', True)
 F['ci-wide-neg-4999'] = ('^[^À-�]{4999}$', True)
 F['ci-wide-star-chain'] = ('^' + '[À-�]' * 2000 + '$', True)
 F['ci-two-wide'] = ('^([À-῿]?[ -�]?){2490}$', True)
 F['nonword-4999'] = ('^[^\\w]{4999}$', False)
-# 長大な選言
+# Huge alternations
 F['alt-100'] = ('^(' + alt(100) + ')$', False)
 F['alt-3000-words'] = ('^(' + '|'.join('w%04d' % i for i in range(830)) + ')$', False)
 F['alt-distinct-ci'] = ('^(' + '|'.join('k%03dZ' % i for i in range(700)) + ')$', True)
 F['alt-star-200'] = ('^(' + alt(60) + ')*$', False)
 F['alt-chars-5000'] = ('^(' + '|'.join(chr(0x4e00 + i) for i in range(4990)) + ')$', False)
-# 連結を何度も決定化させる
+# Force repeated determinization along concatenations
 F['chain-opt-groups'] = ('^' + '(a{0,60}b)?' * 80 + '$', False)
 F['chain-big-parts'] = ('^' + '(a{2400}b?)?' * 2 + '$', False)
 F['many-big-nodes'] = ('^' + '|'.join('(a?){%d}' % (4900 + i) for i in range(20)) + '$', False)
@@ -60,7 +60,7 @@ F['long-optional-chain'] = ('^' + 'a?' * 4990 + '$', False)
 F['deep-10k'] = ('^' + '(' * 10000 + 'a' + ')' * 10000 + '$', False)
 F['deep-star-2k'] = ('^' + '(' * 2000 + 'a' + ')*' * 2000 + '$', False)
 
-# 回数指定の入れ子に全域クラス`.`を置いた族（1ステップが重い。検証で見つけた最悪の族）
+# Nested repetitions over the wildcard class `.` (each step is expensive; worst family found during verification)
 for n in (20, 50, 100, 1000):
     F['dot-nested-%d' % n] = ('.{1,%d}{5,570}$' % n, False)
 F['dot-nested-1000-i'] = ('.{1,1000}{5,570}$', True)

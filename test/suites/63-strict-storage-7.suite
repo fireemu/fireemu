@@ -1,4 +1,4 @@
-# Storage strict 7: storage.maxStoredBytes（402）、容量の計算と再開可能アップロードの巻き戻し（test/test_strict_storage_7.inc）。
+# Storage strict 7: storage.maxStoredBytes (402), usage accounting, and resumable upload rewind (test/test_strict_storage_7.inc).
 test_strict_storage7_quota_config
 test_strict_storage7_quota_unit
 test_strict_storage7_quota_dialects

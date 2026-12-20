@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""test/rtdb12b/femu_rtdb_java21_case.cを、参照実装の表（regex_admission/java21_case.rs）から生成する。
+"""Generate test/rtdb12b/femu_rtdb_java21_case.c from the reference implementation's table (regex_admission/java21_case.rs).
 
-    python3 scripts/gen-rtdb-java21-case.py            生成して書き出す
-    python3 scripts/gen-rtdb-java21-case.py --check    生成結果とコミット済みのファイルを比べる（差があれば1）
+    python3 scripts/gen-rtdb-java21-case.py            generate and write
+    python3 scripts/gen-rtdb-java21-case.py --check    compare generated output against committed file (exit 1 on diff)
 
-参照実装の場所は FEMU_REFERENCE_ROOT（既定 ~/work/firebase-emulator）。表はJava 21の
-Character.isAlphabetic / toLowerCase / toUpperCase のBMP部分で、正規表現リテラルの`i`フラグの木を
-公式エミュレータと同じ形に組み立てるために使う。
+Reference location is FEMU_REFERENCE_ROOT (default ~/work/firebase-emulator). The tables hold the BMP subset of Java 21
+Character.isAlphabetic / toLowerCase / toUpperCase, used to build regex `i`-flag trees matching the official emulator.
 """
 import os
 import re

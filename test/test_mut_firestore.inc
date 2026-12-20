@@ -1,4 +1,4 @@
-/* Mutation-testing regressions for femu_services.c（Firestore REST・gRPC・クエリ検証）.
+/* Mutation-testing regressions for femu_services.c (Firestore REST, gRPC, and query validation).
    test/test_main.c includes this file; each suite here is listed in FEMU_TEST_SUITES_MUT_FIRESTORE and in
    test/suites/43-mut-firestore.suite, so the main table and the shared files need no edit to add one. */
 

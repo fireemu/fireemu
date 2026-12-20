@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
-"""参照実装（~/work/firebase-emulator）の適合テストをC版に掛けるための起動アダプタ。
+"""Launch adapter for running the reference implementation's (~/work/firebase-emulator) conformance tests against the C build.
 
-適合テストは `$FIREEMU_BIN exec [オプション] -- <子コマンド>` の形でエミュレータを起動する。C版の
-`femu_cli`には`exec`が無いので、このスクリプトが引数を`femu_cli up`向けに変換し、準備完了を待って
-子コマンドを実行し、終わったらデーモンを止める。
+Conformance tests invoke the emulator as `$FIREEMU_BIN exec [options] -- <child>`. Since C `femu_cli` has no `exec`
+subcommand, this script translates options for `femu_cli up`, waits for readiness, runs the child, and stops the daemon.
 
-- `firebase.json`（`--firebase-json`、または設定の`firebaseJson`）はC版が読む（Firestoreの節の名前付き
-  データベース・ルール・インデックスファイルと、Functionsのソース）。アダプタはStorageのルールだけを設定に移す
-  （C版はまだ`firebase.json`の`storage`を読まない）。
-- 設定ファイル（`--config`）は`femu_cli up --config`がそのまま読む。プロファイル（`strict`/`emulator`）、
-  `productionExact`、ポート、時計、`rules.source`、`storage.rules`、`functions.source`、`appCheck`を
-  C版が解釈し、参照実装と同じ文言で誤りを拒否する。相対パスは作業ディレクトリ、設定ファイルの
-  ディレクトリ、その親の順に探して絶対パスに直した写しを渡す。
-- プロファイルの行（`  profile: strict (...)`）はC版が実際に起動したプロファイルを出す。アダプタは
-  書かない（要求と違うプロファイルで起動したことを隠さない）。
-- C版に製品が無いオプション（`--eventarc-port`）は「未対応」として止める。C版が
-  解釈しない値付きオプションは捨て、何を捨てたかを標準エラーに出す（黙って捨てると「掛かっている
-  つもりで掛かっていない」検査ができるため）。
+- `firebase.json` (`--firebase-json`, or `firebaseJson` in config) is read by the C build (Firestore named databases,
+  rules, index file, and Functions source). This adapter copies only Storage rules into the config (C does not read
+  `storage` from `firebase.json` yet).
+- Config files (`--config`) are read directly by `femu_cli up --config`. The C build interprets profile (`strict`/`emulator`),
+  `productionExact`, ports, clock, `rules.source`, `storage.rules`, `functions.source`, and `appCheck`, rejecting errors
+  with the same messages as the reference. Relative paths are resolved against cwd, config dir, then its parent.
+- The profile line (`  profile: strict (...)`) is printed by the C build for the profile it actually started; this adapter
+  does not emit it (so a mismatched profile is never masked).
+- Options for products absent in C (`--eventarc-port`) abort as unsupported. Value-taking options ignored by C are dropped
+  and reported to stderr (never dropped silently).
 
 For fixed-port conformance checks, run tools/conformance/run-check.sh matrix:check.
 """
@@ -36,10 +33,10 @@ from conformance_lock import LockError, worker_lease
 REPO = Path(__file__).resolve().parent.parent.parent
 FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
 
-# 値を1つ取るオプションのうち、C版がそのまま受け付けるもの。
+# Value-taking options passed through unchanged to the C build.
 PASS_THROUGH = {"--firestore-port", "--http-port", "--auth-port", "--functions-port", "--functions", "--project", "--only",
                 "--storage-port", "--database-port", "--pubsub-port", "--tasks-port", "--logging-port", "--hub-port"}
-# 値を1つ取るが、C版に対応するものが無いオプション（その製品の無いC版では、0を渡されても意味が無い）。
+# Value-taking options with no C counterpart (passing 0 has no effect).
 DROPPED_WITH_VALUE = {"--ui-port",
                       "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
 # A conformance suite must use only this daemon's routes. Rust exec keeps inactive routes from the parent.
@@ -50,7 +47,7 @@ PRODUCT_HOST_VARIABLES = (
     "FIREEMU_FUNCTIONS_HOST", "CLOUD_TASKS_EMULATOR_HOST", "FIREEMU_HOSTING_HOST",
     "CLOUD_EVENTARC_EMULATOR_HOST", "FIREBASE_EMULATOR_HUB", "FIREBASE_LOGGING_EMULATOR_HOST",
 )
-# C版に製品が無いので、受け取ったら止めるオプション。
+# Options for products absent in the C build; abort if received.
 UNSUPPORTED = {"--eventarc-port": "Eventarc"}
 
 
@@ -59,7 +56,7 @@ def note(message: str) -> None:
 
 
 def resolve(path: str, bases) -> str:
-    """相対パスを、最初に見つかった基準ディレクトリからの絶対パスにする（無ければ先頭の基準）。"""
+    """Resolve a relative path against the first base where it exists (otherwise the first base)."""
     if os.path.isabs(path):
         return path
     for base in bases:
@@ -70,7 +67,7 @@ def resolve(path: str, bases) -> str:
 
 
 def firebase_json_entry(section, key):
-    """firebase.jsonの節（オブジェクトか配列）から、既定のデータベース／バケットの`key`を取る。"""
+    """Extract `key` for the default database/bucket from a firebase.json section (object or array)."""
     if isinstance(section, dict):
         return section.get(key), []
     if isinstance(section, list):
@@ -93,15 +90,15 @@ def firebase_json_entry(section, key):
 def main(lease_fd) -> int:
     argv = sys.argv[1:]
     if argv and argv[0] in ("--version", "-V"):
-        # 適合テストは記録に残すために`--version`を読む。C版自身の版を答える。
+        # Conformance tests read `--version` for logging; report the C build's own version.
         return subprocess.run([str(FEMU_CLI), *argv]).returncode
     if not argv or argv[0] != "exec" or "--" not in argv:
-        note("対応しているのは `exec [オプション] -- <子コマンド>` と `--version` だけ")
+        note("only `exec [options] -- <child>` and `--version` are supported")
         return 2
     split = argv.index("--")
     options, child = argv[1:split], argv[split + 1:]
     if not child:
-        note("子コマンドが無い")
+        note("missing child command")
         return 2
 
     up_args = []
@@ -112,7 +109,7 @@ def main(lease_fd) -> int:
     while i < len(options):
         opt = options[i]
         if opt in UNSUPPORTED:
-            note(f"{opt}: C版に{UNSUPPORTED[opt]}エミュレータが無い（未対応）")
+            note(f"{opt}: {UNSUPPORTED[opt]} emulator is not available in the C build (unsupported)")
             return 2
         if opt == "--config" and i + 1 < len(options):
             config_path = Path(options[i + 1])
@@ -128,10 +125,10 @@ def main(lease_fd) -> int:
             i += 2
         elif opt in DROPPED_WITH_VALUE and i + 1 < len(options):
             if options[i + 1] != "0":
-                note(f"C版に無いオプションを捨てた: {opt} {options[i + 1]}")
+                note(f"dropped option unsupported by the C build: {opt} {options[i + 1]}")
             i += 2
         else:
-            note(f"解釈できないオプション: {opt}")
+            note(f"unrecognized option: {opt}")
             return 2
 
     workdir = Path(tempfile.mkdtemp(prefix="femu-exec-"))
@@ -142,8 +139,8 @@ def main(lease_fd) -> int:
     if config_path is not None:
         config_bases = [Path.cwd(), config_path.parent, config_path.parent.parent]
         if config_path.suffix.lower() == ".toml":
-            # Python 3.9にはTOMLの読み手が無い。C版が直接読む（相対パスはC版の作業ディレクトリ基準）。
-            note("TOMLの設定はC版にそのまま渡す（相対パスの探索とfirestore.rulesの読み込みはしない）")
+            # Python 3.9 has no stdlib TOML parser; pass directly to C (relative paths resolve against C's cwd).
+            note("passing TOML config directly to C build (skipping relative path resolution and firestore.rules loading)")
             up_args += ["--config", str(config_path)]
             config_path = None
         else:
@@ -151,36 +148,36 @@ def main(lease_fd) -> int:
     if not isinstance(config, dict):
         config = {}
 
-    # firebase.json: C版が`--firebase-json`で読む（Firestoreの節とFunctionsのソース）。アダプタはStorageの
-    # ルールだけを設定に移す（設定ファイルが優先）。
+    # firebase.json: C reads `--firebase-json` (Firestore section and Functions source). Copy only Storage rules
+    # into config (config file takes precedence).
     if firebase_json is not None:
         up_args += ["--firebase-json", str(firebase_json.resolve())]
         fb = json.loads(firebase_json.read_text(encoding="utf-8"))
         fb_bases = [firebase_json.parent]
         srules, sothers = firebase_json_entry(fb.get("storage"), "rules")
         if sothers:
-            note(f"firebase.jsonの他のバケットのルールは読まない: {', '.join(map(str, sothers))}")
+            note(f"ignoring rules for other buckets in firebase.json: {', '.join(map(str, sothers))}")
         if srules and not (isinstance(config.get("storage"), dict) and config["storage"].get("rules")):
             config.setdefault("schemaVersion", 1)
             if not isinstance(config.get("storage"), dict):
                 config["storage"] = {}
             config["storage"]["rules"] = resolve(srules, fb_bases)
 
-    # 設定ファイルの相対パスを絶対パスにした写しをC版に渡す。
+    # Pass a copy of the config with relative paths resolved to absolute paths.
     if config:
         for section, key in (("rules", "source"), ("storage", "rules"), ("functions", "source"), ("firestore", "indexFile")):
             block = config.get(section)
             if isinstance(block, dict) and isinstance(block.get(key), str) and block[key]:
                 block[key] = resolve(block[key], config_bases)
-        # `firebaseJson`は設定ファイルのディレクトリ基準（参照実装 main.rs 2733）。写しは別の場所に置くので絶対パスにする。
+        # `firebaseJson` is relative to the config file directory (reference main.rs 2733); make absolute in the copy.
         if isinstance(config.get("firebaseJson"), str) and config["firebaseJson"] and config_path is not None:
             config["firebaseJson"] = str((config_path.parent / config["firebaseJson"]).resolve())
         config.setdefault("schemaVersion", 1)
         daemon_cfg = config.get("daemon")
         if isinstance(daemon_cfg, dict) and "clockStart" in daemon_cfg and "clock" not in daemon_cfg:
-            # 参照実装は`clockStart`だけなら時計を止める。C版の止まった時計ではSDKのシナリオ（`check`）が
-            # 進まなくなるので、開始時刻だけを合わせて実時間で進める。
-            note("daemon.clockStartの時計は止めずに、その時刻から実時間で進める（C版の止まった時計ではcheckが進まない）")
+            # The reference pauses the clock when only `clockStart` is given. A paused clock stalls SDK `check`
+            # scenarios in C, so keep the start time and advance in realtime.
+            note("daemon.clockStart will advance in realtime instead of pausing (paused clock stalls check in C)")
             daemon_cfg["clock"] = "realtime"
         copy = workdir / "fireemu.json"
         copy.write_text(json.dumps(config), encoding="utf-8")
@@ -188,7 +185,7 @@ def main(lease_fd) -> int:
 
     firestore_cfg = config.get("firestore", {}) if isinstance(config.get("firestore"), dict) else {}
     runner = REPO / "tools" / "runner-node" / "femu_runner.mjs"
-    # デーモンの標準出力（プロファイルの行を含む）はそのまま適合テストへ流す。
+    # Forward daemon stdout (including the profile line) directly to the conformance test.
     lifecycle = ["--owner-stdin"] if lease_fd is not None else []
     daemon = subprocess.Popen([str(FEMU_CLI), "up", "--ready-file", str(ready_file),
                                "--runner-script", str(runner), *lifecycle, *up_args],
@@ -207,10 +204,10 @@ def main(lease_fd) -> int:
         deadline = time.monotonic() + 30
         while not ready_file.exists():
             if daemon.poll() is not None:
-                note(f"femu_cliが起動中に終了した（終了コード{daemon.returncode}）")
+                note(f"femu_cli exited during startup (exit code {daemon.returncode})")
                 return 1
             if time.monotonic() > deadline:
-                note("ready fileが30秒以内に現れなかった")
+                note("ready file did not appear within 30 seconds")
                 return 1
             time.sleep(0.02)
         ready = json.loads(ready_file.read_text(encoding="utf-8"))
@@ -240,14 +237,14 @@ def main(lease_fd) -> int:
             try:
                 with urllib.request.urlopen(request, timeout=10) as response:
                     response.read()
-            except Exception as error:  # noqa: BLE001 起動時の設定失敗は理由ごと表示して止める
-                note(f"設定のルール（{rules_path}）を読み込ませられなかった: {error}")
+            except Exception as error:  # noqa: BLE001 report startup config failures with reason and exit
+                note(f"failed to load configured rules ({rules_path}): {error}")
                 return 1
 
-        # 準備がすべて済んでから、要求された場所へready fileを置く（途中の状態を見せない）。
+        # Write the requested ready file only after all setup finishes (never expose partial state).
         if requested_ready is not None:
             staging = requested_ready.with_name(requested_ready.name + ".femu-exec.tmp")
-            # ready fileは制御トークンを（構成によってはStorageの能力資格情報も）含むので、参照と同じく0600で置く。
+            # The ready file holds the control token (and Storage capability creds in some configs); write with 0600 like the reference.
             try:
                 staging.unlink()
             except FileNotFoundError:

@@ -1,23 +1,21 @@
 #!/bin/sh
-# 使い方: sh scripts/prove-kernel.sh [--translate-only] <label>...
+# Usage: sh scripts/prove-kernel.sh [--translate-only] <label>...
 #
-# 名指したPALカーネルだけを、verify-pal.sh と同じフラグ・検査（PALの診断、include名、依存モジュールの計画、
-# 契約の一致したカーネル間の信頼）で証明する。証明が頼るカーネル（翻訳単位がincludeするファイルを登録元とするもの、
-# 計画が求めた契約を証明するもの）も一緒に登録する。名指したカーネルが1つでも落ちたら非0で終わる。
+# Prove only the named PAL kernels with the exact same flags and checks as verify-pal.sh (PAL diagnostics, include
+# names, dependency module planning, trust across matching contracts). Also registers dependency kernels (included files
+# and kernels proving contracts requested during planning). Exits non-zero if any named kernel fails.
 #
-# - verify-pal.sh と verify-lib.sh は変えない（その内容がキャッシュの鍵）。登録だけを差し替えた写しを build/ に作り、
-#   $0 を scripts/verify-pal.sh として読み込むので、依存のカーネルは本来の成功証跡（build/pal-proof/*.ok）を使える。
-# - 名指したカーネルの証跡は使わない（FEMU_TRUSTED_STAMPS から外す）。毎回F*にかけ、.checked の再利用はF*が
-#   生成モジュールの内容で判定する。変異したソースは別の生成物になるので、前の成功を引き継がない。
-# - tmtc の --test-cmd に使える: tmtc は変異ごとにプロジェクトの写しを作り、その根でこのコマンドを流す。
-#   --build-cmd には --translate-only（PALの変換と診断の検査だけ）を渡すと、PALが受け付けない変異を「ビルド不能」に
-#   分けられる（証明の失敗と混ぜない）。
-# - 終了コード: 0 証明できた、1 F*が証明を拒んだ（ログに `* Error N` がある）、3 それ以外で判定できなかった（メモリの
-#   見張り番に止められた、道具の不具合、ゲートの拒否など）、2 使い方の誤り。tmtc 0.21.0 以降は --test-killed-exit 1 を
-#   付けると、3 を「検出」に数えず error として分ける。
-#   並列は FEMU_VERIFY_JOBS（写し1つあたりのF*の数）と tmtc -j の積で決まる。
+# - Leaves verify-pal.sh and verify-lib.sh untouched (their contents are part of the cache key). Runs a registry-filtered
+#   copy under build/ with $0 set to scripts/verify-pal.sh so dependency kernels can reuse build/pal-proof/*.ok stamps.
+# - Named kernels never reuse stamps (removed from FEMU_TRUSTED_STAMPS); they always run F*, which checks .checked reuse
+#   by generated module content. Mutated sources yield different modules and cannot inherit prior success.
+# - Usable as tmtc --test-cmd (tmtc creates a copy per mutant and runs this at its root). Pass --translate-only to
+#   --build-cmd so mutants rejected by PAL are classified as unbuildable rather than proof failures.
+# - Exit codes: 0 proved, 1 F* rejected the proof (log has `* Error N`), 3 inconclusive/other failure (memory watchdog,
+#   tool bug, gate rejection, etc.), 2 usage error. With tmtc 0.21.0+, --test-killed-exit 1 separates exit 3 as error.
+#   Concurrency is governed by FEMU_VERIFY_JOBS (F* per copy) times tmtc -j.
 set -eu
-# 枠1つにつきF*は既定で2本まで。指定がないとverify-pal.shはCPU数から決め（18コアのMacで12本）、下の枠の上限が効かない。
+# Default to at most 2 F* jobs per slot; otherwise verify-pal.sh picks from CPU count (12 on an 18-core Mac), bypassing slots.
 FEMU_VERIFY_JOBS=${FEMU_VERIFY_JOBS:-2}
 export FEMU_VERIFY_JOBS
 cd "$(dirname "$0")/.."
@@ -30,9 +28,9 @@ if [ "$#" -eq 0 ]; then
   echo "usage: sh scripts/prove-kernel.sh [--translate-only] <label>..." >&2
   exit 2
 fi
-# 並行するレーンの証明でMacが過負荷にならないよう、機械全体で同時に走る証明の数を抑える（2026-12-18に、5つのレーンの
-# F*が16本重なって負荷平均が85になった）。空きが出るまで1秒ごとに待つ。ロックはlockfのプロセスが持つので、落ちても残らない。
-# 変換だけの実行は短いので数えない。lockfのない機械（Linux）では、枠は scripts/verify-pal-remote.sh が管理する。
+# Cap machine-wide concurrent proofs so parallel lanes do not overload the Mac (on 2026-12-18, 5 lanes ran 16 F* procs
+# and load hit 85). Wait 1s between retries. lockf ties the lock to its process so crashes leave no stale lock.
+# Translate-only runs are brief and uncounted. On Linux without lockf, scripts/verify-pal-remote.sh manages slots.
 if [ -z "$mode" ] && [ -z "${FEMU_PROVE_SLOT_HELD:-}" ] && command -v lockf >/dev/null 2>&1; then
   slots=/private/tmp/femu-prove-slots.$(id -u)
   mkdir -p "$slots"
@@ -53,7 +51,7 @@ trap 'rm -rf "$work"' EXIT
 trap 'rm -rf "$work"; exit 130' INT
 trap 'rm -rf "$work"; exit 143' TERM
 
-# 使ってよい証跡の一覧。呼び出し側が FEMU_TRUSTED_STAMPS を渡したら、その中だけから選ぶ。
+# List of eligible stamps. If the caller passes FEMU_TRUSTED_STAMPS, select only from it.
 if [ -n "${FEMU_TRUSTED_STAMPS:-}" ]; then
   cp "$FEMU_TRUSTED_STAMPS" "$work/stamps.all"
 else
@@ -76,7 +74,7 @@ while :; do
   if [ -n "$mode" ]; then
     exit "$rc"
   fi
-  # 計画の段階で、写しに無いカーネルの契約を求められたら、それを証明するカーネルを足してやり直す（スケジュール前なので安い）。
+  # If planning requests a contract from a kernel absent in the copy, add it and retry (cheap since it runs before scheduling).
   need=$(sed -n 's/.*: no registered kernel proves this contract of \([A-Za-z0-9_]*\).*/\1/p' "$work/log" | LC_ALL=C sort -u)
   if [ "$rc" -eq 0 ] || [ -z "$need" ] || [ "$round" -ge 4 ] || grep -q '^\[pal [0-9]*\]' "$work/log"; then
     break
@@ -87,9 +85,9 @@ while :; do
   echo "[prove-kernel] adding the kernels that prove:$added"
 done
 
-# 名指したカーネルの判定を確かめる（依存のカーネルが落ちても非0になるのは verify-pal と同じ）。
-# 落ちた理由の最初の1行（F*のエラー番号、ゲートの拒否）を標準エラーに出す。tmtc --trial-stderr はこの末尾を記録するので、
-# 変異が契約で落ちたのか（Error 19: assertion failed など）、型や変換で落ちたのかを後から分けられる。
+# Check verdicts for named kernels (failing a dependency also exits non-zero, matching verify-pal).
+# Print the first failure line (F* error number or gate rejection) to stderr. tmtc --trial-stderr records this tail so
+# contract failures (Error 19: assertion failed, etc.) can later be separated from type or translation failures.
 status=0
 reason=$(grep -m1 -E '\* Error [0-9]+|^\[pal\] |error:' "$work/log" | cut -c1-240 || true)
 for label do

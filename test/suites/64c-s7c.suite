@@ -1,4 +1,4 @@
-# s7c: Storage参照テストの移植グループC（test/test_s7C.inc）。
+# s7c: Storage reference test ports, group C (test/test_s7C.inc).
 test_s7c_malformed_firebase_credentials
 test_s7c_survivors
 test_s7c_provisioning_matrix

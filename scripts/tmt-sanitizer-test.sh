@@ -1,11 +1,11 @@
 #!/bin/sh
-# tmtcのsanitizer_test_cmd。生き残った変異をASan+UBSanのビルドで全スイート流し直す。
-# tmtcはこれを最大-j本同時に流し、1本ごとにscripts/run-suites.shが約60グループのプロセスを同時に立てる。
-# Ubuntu機の-j 16では、24GBのメモリ上限を超えてカーネルに止められ、ASanの再判定が1件も残らなかった
-# （2026-12-10）。負荷によるタイムアウトやポートの衝突で、等価な変異が検出扱いになることもあった。
-# そこで、全スイートのASan実行をマシン全体でFEMU_SAN_SLOTS本（既定3）に絞る。枠を待つ時間もtmtcの
-# タイムアウト（通常のテストの3倍）に含まれるが、タイムアウトは検出扱いにならない（判定不能）。
-# 失敗したグループは単独で流し直し、そこでも失敗したものだけを失敗とする（FEMU_SUITES_RECHECK、run-suites.sh）。
+# tmtc sanitizer_test_cmd. Reruns surviving mutants across all suites under ASan+UBSan.
+# tmtc runs up to -j invocations in parallel, and each scripts/run-suites.sh spawns ~60 process groups at once.
+# On Ubuntu with -j 16, that exceeded the 24GB memory limit and got OOM-killed with zero ASan verdicts (2026-12-10).
+# Load-induced timeouts and port collisions could also mark equivalent mutants as killed.
+# Serialize full-suite ASan runs machine-wide to FEMU_SAN_SLOTS (default 3). Wait time counts toward tmtc's timeout
+# (3x normal test), though timeouts are recorded as inconclusive rather than killed.
+# Failed groups are rerun alone and only failures that repeat are kept (FEMU_SUITES_RECHECK, run-suites.sh).
 set -eu
 cd "$(dirname "$0")/.."
 slots=${FEMU_SAN_SLOTS:-3}

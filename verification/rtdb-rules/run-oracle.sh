@@ -1,22 +1,23 @@
 #!/bin/sh
-# RTDBのRulesの差分オラクル（tools/diff-oracle/src/rtdb_rules.rs）だけを、このworktreeのソースで流す。
+# Run only the RTDB Rules differential oracle (tools/diff-oracle/src/rtdb_rules.rs) against this worktree's sources.
 #
-# tools/diff-oracle/Cargo.tomlは参照実装を相対パス（../../../firebase-emulator）で指すので、.claude/worktrees/の下の
-# worktreeからはそのままビルドできない（scripts/run-diff-test.shはメインのチェックアウトのオラクルを使い、worktree側で
-# オラクルのソースを変えていると止まる）。ここでは作業用ディレクトリにオラクルのソースを写し、隣に参照実装への
-# シンボリックリンクを置いてビルドする。作業ツリーのbuild/は触らない（femu_cliは先に`make build/femu_cli`しておく）。
+# tools/diff-oracle/Cargo.toml references the reference implementation via a relative path (../../../firebase-emulator),
+# so it cannot be built directly from a worktree under .claude/worktrees/ (scripts/run-diff-test.sh uses the main checkout's
+# oracle and stops if the worktree modified oracle sources). This script copies the oracle sources into a working directory,
+# symlinks the reference implementation next to it, and builds there without touching the worktree's build/
+# (run `make build/femu_cli` first).
 #
-#   sh verification/rtdb-rules/run-oracle.sh <作業用ディレクトリ> [参照実装のチェックアウト]
+#   sh verification/rtdb-rules/run-oracle.sh <work-dir> [reference-checkout]
 #
-# FEMU_ORACLE_MODE=diff でオラクルの全項目（make diff-testと同じ）を流す（既定はrtdb-rules）。
-# FEMU_RTDB_RULES_SCALE（件数の倍率）、FEMU_RTDB_RULES_SEED（乱数の種）、FEMU_RTDB_RULES_TEXTS=1（拒否の文言ごとの件数）。
+# Set FEMU_ORACLE_MODE=diff to run all oracle checks (same as make diff-test); default is rtdb-rules.
+# FEMU_RTDB_RULES_SCALE (case count multiplier), FEMU_RTDB_RULES_SEED (RNG seed), FEMU_RTDB_RULES_TEXTS=1 (counts per rejection message).
 set -eu
 cd "$(dirname "$0")/../.."
 root=$(pwd)
-work=${1:?作業用ディレクトリを指定する}
+work=${1:?specify work directory}
 reference=${2:-$HOME/work/firebase-emulator}
-test -d "$reference/crates" || { echo "run-oracle: 参照実装が無い: $reference" >&2; exit 1; }
-test -x "$root/build/femu_cli" || { echo "run-oracle: build/femu_cliが無い（make build/femu_cli）" >&2; exit 1; }
+test -d "$reference/crates" || { echo "run-oracle: reference implementation not found: $reference" >&2; exit 1; }
+test -x "$root/build/femu_cli" || { echo "run-oracle: build/femu_cli not found (run make build/femu_cli)" >&2; exit 1; }
 mkdir -p "$work/tree/tools/diff-oracle"
 rm -rf "$work/tree/tools/diff-oracle/src"
 cp -R "$root/tools/diff-oracle/src" "$work/tree/tools/diff-oracle/src"

@@ -64,7 +64,7 @@ else
   want=$(wc -l < "$LIST" | tr -d ' ')
   done_ok=$(grep -c ' rc=0 ' "$out/jobs.log")
   if [ "$done_ok" -ne "$want" ]; then
-    echo "run_prog: ${want}件のハーネスのうち、rc=0で終わったのは${done_ok}件" >&2
+    echo "run_prog: ${done_ok} of ${want} harnesses finished with rc=0" >&2
     exit 1
   fi
   if ! python3 -I "$repo/verification/cbmc/tools/scan.py" "$run_dir"/*.ssa > "$out/scan.tsv"; then
@@ -78,7 +78,7 @@ else
 fi
 sus=$(grep -c "	SUS	" "$out/scan.tsv")
 direct=$(wc -l < "$out/scan2.tsv" | tr -d ' ')
-echo "scan.py SUS: $sus、scan2.py: $direct（詳細は $out/scan.tsv と $out/scan2.tsv）"
+echo "scan.py SUS: $sus, scan2.py: $direct (details in $out/scan.tsv and $out/scan2.tsv)"
 grep "	SUS	" "$out/scan.tsv"
 cat "$out/scan2.tsv"
 [ "$sus" -eq 0 ] && [ "$direct" -eq 0 ]

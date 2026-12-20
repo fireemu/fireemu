@@ -1,16 +1,16 @@
 #!/bin/sh
-# Authのプロジェクト設定の要求列を、参照実装またはC版に送って答えを記録する。
+# Send a sequence of Auth project config requests to the reference implementation or C version and record answers.
 #
-# 使い方: sh run.sh <ref|c> <emulator|strict|exact> <要求列.json> <出力ディレクトリ>
-#   ref: 参照実装のバイナリ（FIREEMU_REF、既定 ~/work/firebase-emulator/target/debug/fireemu）
-#   c:   tools/conformance/femu-exec 経由のC版（FEMU_CLI、既定 build/femu_cli）
-# 出力: <出力ディレクトリ>/out-<ref|c>-<profile>.json
+# Usage: sh run.sh <ref|c> <emulator|strict|exact> <requests.json> <output-dir>
+#   ref: reference binary (FIREEMU_REF, default ~/work/firebase-emulator/target/debug/fireemu)
+#   c:   C build via tools/conformance/femu-exec (FEMU_CLI, default build/femu_cli)
+# Output: <output-dir>/out-<ref|c>-<profile>.json
 #
-# 手順（test/test_strict_auth_config_golden.inc を作り直すとき）:
+# Steps (when regenerating test/test_strict_auth_config_golden.inc):
 #   python3 gen.py /tmp/x/requests.json
 #   for p in emulator strict exact; do sh run.sh ref $p /tmp/x/requests.json /tmp/x; done
-#   python3 gen_golden.py /tmp/x/requests.json /tmp/x/out-ref-<profile>.json <profile>  （3つを連結）
-# 突き合わせ: sh run.sh c <profile> ... の後、python3 cmp2.py out-ref-<p>.json out-c-<p>.json client.apiKey
+#   python3 gen_golden.py /tmp/x/requests.json /tmp/x/out-ref-<profile>.json <profile>  (concatenate the 3)
+# Comparison: after sh run.sh c <profile> ..., run python3 cmp2.py out-ref-<p>.json out-c-<p>.json client.apiKey
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)

@@ -1,4 +1,4 @@
-# 配線1: セッション署名トークンのFirestore・Storageでの検証、JWKS、Storageの能力資格情報、制御APIのルール（test/test_wiring_1.inc）。
+# Wiring 1: verification of session-signed tokens in Firestore/Storage, JWKS, Storage capability credentials, and control API rules (test/test_wiring_1.inc).
 test_wiring_1_issued_tokens
 test_wiring_1_token_matrix
 test_wiring_1_tenants_and_projects

@@ -35,14 +35,13 @@ EOF
   fi
 fi
 
-# モデルを並列に走らせるので軽いモデルのワーカー数は抑え、状態数が桁違いに多いモデルだけ全コアを使う。
+# Keep worker counts low for small models running in parallel; give all cores only to models with huge state spaces.
 TLC_WORKERS_LIGHT=${FEMU_TLC_WORKERS:-2}
 TLC_WORKERS_HEAVY=${FEMU_TLC_WORKERS_HEAVY:-auto}
 
-# TLCは標準モジュール（Naturals.tlaなど）をJavaの一時ディレクトリへ書き出して読む。モデルを並列に走らせると、
-# 別の実行が書き直している途中のファイルを読み、"Module-Table lookup failure"で落ちることがあった
-# （2026-12-10に2回、TokenEpochAgreementなど）。実行ごとに別の一時ディレクトリを使う。macOSのJavaはTMPDIRを
-# 見ないので、java.io.tmpdirで渡す。
+# TLC writes standard modules (Naturals.tla, etc.) to Java's temp dir and reads them back. Running models in parallel
+# caused "Module-Table lookup failure" when one read a file another was rewriting (twice on 2026-12-10, TokenEpochAgreement, etc.).
+# Give each run its own temp dir via java.io.tmpdir (macOS Java ignores TMPDIR).
 tlc() {
   tmp="$TLC_SCRATCH/jtmp-$1"
   shift
@@ -131,8 +130,7 @@ schedule_tlc() {
   femu_schedule "$name" - run_tlc_with_receipt "$name" "$name" "verification/tla/$name.cfg" positive "$workers" "" "$@"
 }
 
-# 不具合版の設定（`<モデル>.<不具合>.cfg`）では、名前を挙げた不変条件が破れることを確かめる。
-# モデルが不具合を見分けられることの確認で、破れなければ失敗にする。
+# Buggy-variant configs (`<model>.<variant>.cfg`) must violate the named invariant; fail if it does not.
 run_tlc_expect_violation() {
   name=$1
   variant=$2
@@ -158,7 +156,7 @@ schedule_tlc_violation() {
 }
 
 FEMU_SUMMARY_RE='^tla-summary:'
-# femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
+# femu-registry-begin: Between here and femu-registry-end is only verification registration. Each entry's cache key includes its own args and inputs, so this block is excluded from the script ID (adding one entry preserves other stamps).
 schedule_tlc HostingListeners "$TLC_WORKERS_LIGHT"
 schedule_tlc HostingProxyFin "$TLC_WORKERS_LIGHT"
 schedule_tlc TlaCachePublication "$TLC_WORKERS_LIGHT"
@@ -265,7 +263,7 @@ schedule_tlc FirestoreTxLocksWs "$TLC_WORKERS_LIGHT" verification/tla/FirestoreT
 schedule_tlc_violation FirestoreTxLocks ws_no_hold WsContentionWaits
 schedule_tlc_violation FirestoreTxLocks ws_overtake WsInOrder
 schedule_tlc_violation FirestoreTxLocks ws_no_cancel WsHeldOnlyLive
-# 製品ポートの接続のライフサイクル（native/io/femu_product_port.c）。約115万状態なのでワーカーを多めに使う。
+# Product port connection lifecycle (native/io/femu_product_port.c). ~1.15M states; use more workers.
 schedule_tlc ProductPortConn "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation ProductPortConn no_gen NoMisdelivery
 schedule_tlc UiForwardSegments "$TLC_WORKERS_LIGHT"
@@ -588,10 +586,10 @@ schedule_tlc_violation RtdbSsePatch duplicate OnlyOnce
 schedule_tlc_violation RtdbSsePatch missingAfterCommit SentBeforeReply
 schedule_tlc_violation ProductPortConn no_quota QuotaRespected
 schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
-# 制御APIのセッション登録簿（native/io/femu_control_sessions.c）。
+# Control API session registry (native/io/femu_control_sessions.c).
 schedule_tlc ControlSessions "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlSessions no_tenancy OneOwnerPerKey
-# FirestoreのWebChannelのセッション（native/services/femu_fs_webchannel.c）。古いmap・終了後の書き込み・置き換えられた後方チャネル・未commitのAIDを受け入れると破れる。
+# Firestore WebChannel sessions (native/services/femu_fs_webchannel.c). Fails on stale maps, writes after terminate, superseded backchannels, or uncommitted AIDs.
 schedule_tlc FsWebChannel "$TLC_WORKERS_LIGHT"
 schedule_tlc FsWebChannelStream "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelStream stale OnlyOwner
@@ -634,12 +632,12 @@ schedule_tlc_violation FsWebChannel write_after_terminate NoDeliveryAfterTermina
 schedule_tlc_violation FsWebChannel stale_backchannel OnlyOwnerCommits
 schedule_tlc_violation FsWebChannel ack_uncommitted AckWithinCommitted
 
-# Storageのバージョン管理（native/services/femu_storage_versions.c）。約173万状態。
+# Storage versioning (native/services/femu_storage_versions.c). ~1.73M states.
 schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"
-# テナントの作成・削除とアカウント操作（native/services/femu_auth_tenant.c）。リセットと復元を含む。削除したIDを使い直すと古いトークンが通る。
+# Tenant create/delete and account ops (native/services/femu_auth_tenant.c), including reset/restore. Reusing deleted ids lets stale tokens pass.
 schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
-# 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
+# Resumable upload App Check binding (native/services/femu_storage.c, femu_appcheck.c). ~700k states.
 schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 
 schedule_tlc CbmcCacheSeedAttempts "$TLC_WORKERS_LIGHT"
@@ -686,49 +684,49 @@ schedule_tlc_violation AppCheckDebugManagement per_app NeverReuse
 schedule_tlc_violation AppCheckDebugManagement no_full_reservation CounterExact
 schedule_tlc_violation AppCheckDebugManagement rewind CounterExact
 
-# 再開可能アップロードのセッションの終端状態と応答（native/services/femu_storage.c）。拒否されたセッションを取り消せると状態が書き換わる。
+# Resumable upload session terminal states and responses (native/services/femu_storage.c). Cancelling a denied session mutates state.
 schedule_tlc StorageXmlMpu "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageXmlMpu stale CurrentParts
 schedule_tlc_violation StorageXmlMpu replay Once
 schedule_tlc StorageSessionLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
-# 制御APIのリセットと復元（native/io/femu_server.c）。servicesを先に動かし、失敗したら何も変えない。サーバのストアを先に動かすと半端な状態が残る。
+# Control API reset and restore (native/io/femu_server.c). Moves services first and leaves state unchanged on failure; moving store first leaves partial state.
 schedule_tlc ResetRestoreWhole "$TLC_WORKERS_LIGHT"
 schedule_tlc RestoreReply "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RestoreReply borrow CorrectName
 schedule_tlc_violation ResetRestoreWhole store_first Whole
-# Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
+# Realtime Database tree update (native/rtdb/femu_rtdb_tree.c). Applies on a fork and swaps only on success.
 schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
-# リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）は世代を配り直す（古いリフレッシュトークンが通る）。
+# Design that drops sequence and deletion history across reset/restore (pre-fix femu_services_reset_all) reuses incarnations (stale refresh tokens pass).
 schedule_tlc_violation TenantLifecycle forget NoIncarnationReuse
-# 履歴を書く前に店を置き換える設計（修正前）は、書き込みの失敗で同じく世代を配り直す。
+# Design that swaps the store before writing history (pre-fix) likewise reuses incarnations on write failure.
 schedule_tlc_violation TenantLifecycle torn NoIncarnationReuse
-# 到達可能性: 削除したテナントが復元で生き返る列がある（NeverRevivedは破れる）。
+# Reachability: there is a trace where a deleted tenant is revived by restore (NeverRevived is violated).
 schedule_tlc_violation TenantLifecycle revive NeverRevived
-# Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
+# Firestore composite index gate and Admin index create/build/delete (native/services/femu_fs_index.c).
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
 schedule_tlc IndexUsage "$TLC_WORKERS_LIGHT"
-# strictのレガシートークンの発行と失効（native/services/femu_auth.c の auth_verify_legacy_token）。テナント・validSinceの検査を1つずつ外した変種はどれも不変条件を破る（期は参照と同じく持たない）。
+# Strict legacy token issuance and revocation (native/services/femu_auth.c auth_verify_legacy_token). Removing tenant or validSince checks violates invariants (carries no epoch, matching reference).
 schedule_tlc LegacyTokenLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation LegacyTokenLifecycle no_tenant TenantTokensRefused
 schedule_tlc_violation LegacyTokenLifecycle no_valid_since RevokedTokensRefused
-# リセット・復元の前に発行したIDトークンの判定が参照実装と両方向で一致すること（native/services/femu_auth.c、femu_bearer.c、femu_auth_tenant.c）。期を書いて比べる設計は参照が受理するトークンを拒否し、Storageがアカウントを読まない設計は参照が拒否するトークンを受理する。
+# Bidirectional agreement with reference for ID tokens issued before reset/restore (native/services/femu_auth.c, femu_bearer.c, femu_auth_tenant.c). Checking epochs rejects tokens reference accepts; skipping account checks in Storage accepts tokens reference rejects.
 schedule_tlc TokenEpochAgreement "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TokenEpochAgreement epoch NoStricterThanRef
 schedule_tlc_violation TokenEpochAgreement loose NoLooserThanRef
-# strictのimportで1つのメールアドレスを複数のアカウントが持つときの索引（native/services/femu_auth.c の auth_email_owners）。持ち主の集合・作成順・lookupの持ち主・パスワードのサインイン先・EMAIL_EXISTSの判定が参照実装の2つの索引と一致する。それまでの持ち主を記録しない変種は持ち主を1人失い、いまの持ち主の鍵だけで判定する変種はEMAIL_EXISTSを返し損ねる。
+# Shared-email index for strict import (native/services/femu_auth.c auth_email_owners). Matches reference owner set, order, lookup owner, password sign-in target, and EMAIL_EXISTS. Omitting previous owner drops an owner; checking only current owner key misses EMAIL_EXISTS.
 schedule_tlc EmailOwners "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation EmailOwners no_previous OwnersAgree
 schedule_tlc_violation EmailOwners active_only TakenAgrees
-# Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）: トピック削除と購読の切り離し、スナップショットの世代、IAMのetag比較更新、ページトークンの記憶。
+# Pub/Sub registry (native/pubsub/femu_ps_registry.c): topic deletion and subscription detach, snapshot incarnations, IAM etag CAS, page token memory.
 schedule_tlc PubsubRegistry "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubRegistry no_revision NoLostUpdate
 schedule_tlc_violation PubsubRegistry keep_cursors CursorsOfThisIncarnation
 schedule_tlc_violation PubsubRegistry no_detach AttachedToLiveIncarnation
 schedule_tlc_violation PubsubRegistry no_record IssuedCursorResolves
 schedule_tlc_violation PubsubRegistry snapshots_by_name TopicSnapshotsOfThisIncarnation
-# IDトークンの受け入れ（native/services/femu_bearer.c、femu_auth_view.c）: テナントの削除・復元・リセット、アカウントの無効化と、Storage・Firestoreの判定の交互。
+# ID token admission (native/services/femu_bearer.c, femu_auth_view.c): interleaving tenant delete/restore/reset and account disable with Storage/Firestore checks.
 schedule_tlc TokenAdmission "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TokenAdmission no_route StorageAdmitsOnlyLive
 schedule_tlc_violation TokenAdmission stale StorageAdmitsOnlyLive
@@ -779,7 +777,7 @@ schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageStoredBytes split WithinBound
 schedule_tlc_violation StorageStoredBytes counter CountMatches
 schedule_tlc_violation StorageStoredBytes no_rollback RefusalKeepsOffset
-# Pub/Subの配送（native/pubsub/femu_ps_delivery.c、femu_ps_publish.c）: 公開の展開、リース、期限切れと再配信、ack・期限変更、購読とトピックの削除との競合。
+# Pub/Sub delivery (native/pubsub/femu_ps_delivery.c, femu_ps_publish.c): publish fan-out, leases, expiry and redelivery, ack/modify deadline, races with subscription/topic delete.
 schedule_tlc PubsubLease "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubLease no_expire_before_ack NoLateAck
 schedule_tlc_violation PubsubLease per_sub_ack_ids NoForeignAck
@@ -787,18 +785,18 @@ schedule_tlc_violation PubsubLease modify_ignores_state AckedStaysAcked
 schedule_tlc_violation PubsubLease expire_early ExclusiveLease
 schedule_tlc_violation PubsubLease partial_fanout AllOrNothing
 schedule_tlc_violation PubsubLease keep_uniform UniformIsShared
-# Pub/Subの待つstrict Pull（native/pubsub/femu_ps_port.c、RESTの保留とgRPCのPullストリーム）: 1度だけ答える、去ったクライアントや答え済みのPullにリースしない、期限で必ず答える。約1.5万状態。
+# Pub/Sub blocking strict Pull (native/pubsub/femu_ps_port.c, REST hold and gRPC Pull stream): reply once, never lease to departed or answered Pull, always reply at deadline. ~15k states.
 schedule_tlc PubsubHeldPull "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubHeldPull keep_after_close NoLeaseToAbsent
 schedule_tlc_violation PubsubHeldPull keep_after_answer NoLeaseToAbsent
 schedule_tlc_violation PubsubHeldPull late_deadline WaitingWithinDeadline
-# Pub/SubのStreamingPull（native/pubsub/femu_ps_port.c）: フロー制御、出力の予算と受け付け、閉じたストリーム、リースの期限。約1080万状態（8並列で約2分）。リースの状態機械そのものはPubsubLease。
+# Pub/Sub StreamingPull (native/pubsub/femu_ps_port.c): flow control, output budget and admission, closed streams, lease expiry. ~10.8M states (~2m on 8 workers); lease state machine itself is PubsubLease.
 schedule_tlc PubsubStreamingPull "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubStreamingPull ignore_outstanding FlowControl
 schedule_tlc_violation PubsubStreamingPull forget_retained FlowControl
 schedule_tlc_violation PubsubStreamingPull lease_before_admit LeasedIsQueuedOrRead
 schedule_tlc_violation PubsubStreamingPull deliver_after_close ClosedTakesNothing
-# Pub/Subのpush配送（native/pubsub/femu_ps_pusher.c）: 購読ごとに1つ・全体で上限までのワーカー、バックオフ中は送らない、失敗で残りを返す、削除された世代は触らない。削除後に作り直した購読（配信状態が同じ番地に来ることがある）へ古いワーカーが送らない。約114万状態。
+# Pub/Sub push delivery (native/pubsub/femu_ps_pusher.c): one worker per subscription up to global cap, no send during backoff, return remaining on failure, never touch deleted incarnation or send from stale worker to recreated subscription (which may reuse delivery state address). ~1.14M states.
 schedule_tlc PubsubPush "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubPush two_workers OneWorker
 schedule_tlc_violation PubsubPush no_cap WorkerCap
@@ -821,20 +819,20 @@ schedule_tlc_violation PubsubRestUnsigned negative_zero_is_integer ExactAdmissio
 schedule_tlc_violation PubsubRestUnsigned float_is_integer ExactAdmission
 schedule_tlc_violation PubsubRestUnsigned commit_rejected RejectedRequestsPreserveBroker
 schedule_tlc_violation PubsubRestUnsigned stale_ack StaleAckPreservesBroker
-# Pub/Subのデッドレター転送（native/pubsub/femu_ps_dead_letter.c）: 転送が1度だけ、権限の再確認、順序キーの保留、ack・シークとの交錯。
+# Pub/Sub dead-letter forwarding (native/pubsub/femu_ps_dead_letter.c): forward once, recheck permissions, hold ordering keys, interleave with ack/seek.
 schedule_tlc PubsubDeadLetter "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce
 schedule_tlc_violation PubsubDeadLetter no_hold HoldWhileReserved
 schedule_tlc_violation PubsubDeadLetter no_recheck ForwardedAuthorized
 schedule_tlc_violation PubsubDeadLetter seek_keeps_pending OnlyExhausted
-# Pub/Subのスナップショットとシーク（native/pubsub/femu_ps_snapshot.c、femu_ps_delivery.c、femu_ps_publish.c）: 保持バイトの勘定と上限、準備と確定の間のスナップショット作成、シーク前のack IDと転送の無効化。約330万状態。
+# Pub/Sub snapshots and seek (native/pubsub/femu_ps_snapshot.c, femu_ps_delivery.c, femu_ps_publish.c): retained byte accounting and cap, snapshot creation between prepare and commit, invalidation of pre-seek ack IDs and forwards. ~3.3M states.
 schedule_tlc PubsubSeek "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubSeek seek_keeps_leases NoStaleEffect
 schedule_tlc_violation PubsubSeek seek_keeps_pending OnlyExhausted
 schedule_tlc_violation PubsubSeek commit_ignores_snapshots CapturesLater
 schedule_tlc_violation PubsubSeek commit_by_id NoStaleEffect
 schedule_tlc_violation PubsubSeek release_shared_always RetainedExact
-# 名前付きセッションのAuthストアと期（native/services/femu_session_scope.c、femu_auth_project.c）: 別セッションのストアで検証しない、reset・restore・削除の前の期のトークンを受理しない。約76万状態。
+# Named-session Auth store and epoch (native/services/femu_session_scope.c, femu_auth_project.c): never verify against another session's store, never accept tokens from before reset/restore/delete. ~760k states.
 schedule_tlc SessionAuthStores "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation SessionAuthStores fallback NoCrossSession
 schedule_tlc_violation SessionAuthStores no_bump_restore NoStaleEpoch
@@ -898,13 +896,13 @@ schedule_tlc_violation OidcProviderCommit bypass PublishedWithCurrentTrust
 schedule_tlc OidcRefreshAttributes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation OidcRefreshAttributes alias ExactHandleAttributes
 schedule_tlc_violation OidcRefreshAttributes partial NoPartialPublication
-# Firestoreの名前付きデータベースごとのルール（native/services/femu_services.c femu_services_firestore_ruleset）: strictは他のデータベースのルールで判定しない、宣言済みのルールは削除で消えない、コンパイル失敗は何も変えない。270状態。
+# Per-database Firestore rules (native/services/femu_services.c femu_services_firestore_ruleset): strict never evaluates with another database's rules, declared rules survive delete, compile failure changes nothing. 270 states.
 schedule_tlc RulesReport "$TLC_WORKERS_LIGHT"
 schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly
 schedule_tlc_violation FirestoreDatabaseRules forget_all SlotsHoldTheirLoads
 schedule_tlc_violation FirestoreDatabaseRules keep_on_fail SlotsHoldTheirLoads
-# RTDBのマルチパス更新（native/rtdb/femu_rtdb_rest.c handle_patch、femu_rtdb_tree.c femu_rtdb_tree_update_parsed）: 重なる経路は並べてから隣を比べて拒否する、途中で失敗しても何も変えない、全部書けたときだけ一度に公開する。約480万状態。
+# RTDB multi-path update (native/rtdb/femu_rtdb_rest.c handle_patch, femu_rtdb_tree.c femu_rtdb_tree_update_parsed): sort and reject overlapping paths by comparing neighbors, leave state unchanged on mid-way failure, publish atomically only when all writes succeed. ~4.8M states.
 schedule_tlc RtdbMultiPathUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbMultiPathUpdate no_fork AllOrNothing
 schedule_tlc_violation RtdbMultiPathUpdate no_sort NoOverlapWritten

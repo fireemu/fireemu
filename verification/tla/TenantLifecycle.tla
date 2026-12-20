@@ -1,30 +1,31 @@
 ---------------------------- MODULE TenantLifecycle ----------------------------
-(* テナントの作成・削除と、テナント内のアカウント操作（サインアップ、リフレッシュ、IDトークン利用、管理者の作成）が
-   交互に起きるときの不変条件。femu_auth_tenant.c の設計を写す:
-   - レジストリ reg[id] は現在の世代（0 はなし）、gone[id] はこの実行で削除された世代の集合。
-   - テナントの鍵 tn/<id>/ には世代を持たせない。削除はその接頭辞の鍵をすべて消し、tgone/<id> を書く。
-   - リフレッシュトークンは t.<id>.<世代>. を前に付け、MACにも世代を含める。IDトークンは firebase.tenant（id のみ）。
-   - サービスは単一スレッドなので、1要求（enter → 処理 → leave）は1つの原子的な遷移。
-   ReuseIds = TRUE は「削除した id を作り直しで再利用する」設計の比較用（実装は tgone で再利用しない）。
-   リセット（femu_services_reset_all）と、チェックポイントへの復元（femu_services_restore）も写す:
-   - 店は丸ごと置き換わる（リセットは空、復元はチェックポイント時点）。femu_auth_tenant_keep_history が置き換え前の
-     店から連番 tseq、削除の記録 tgone/<id>、消えたテナントの id（tpast/<id>）を引き継ぐ。
-   - 参照実装は next_tenant_id と deleted_tenants をリセットで消さない（store.rs apply_default_scope_reset）。
-   KeepHistory = FALSE は引き継がない設計（修正前の実装）の比較用で、連番と削除の記録が巻き戻る。
-   復元は、チェックポイントの後に削除されたテナントを同じ世代のまま生き返らせる（参照実装 store.rs
-   restore_tenants_snapshot「A captured tenant deleted since is published again under a fresh lifecycle epoch」）。
-   このとき置き換え先に生きているテナントの削除の記録は写さない（KeptGone）。生き返ったテナントでは:
-   - チェックポイントの時点で持っていたリフレッシュトークンは通る（世代が同じ。参照も同じ名前空間の復元では保つ）。
-     チェックポイントの後に発行されたリフレッシュトークンも、アカウントが残っていれば通る（参照は通さない。
-     C版のトークンは状態を持たないMACなので区別できない。参照との差として残っている）。
-   - リセット・復元より前に発行されたIDトークンも、テナントが生き返ってアカウントがあれば通る。参照実装の既定
-     プロジェクトの店はライフサイクルの期を持たず（store.rs 7009-7021）、テナントの期は親が持つときだけなので
-     （8285-8311）、トークンは期を持たない。署名鍵はプロセスの状態でリセットでも復元でも変わらない（6403-6405）。
-     Epochs = TRUE は期を書いて比べる以前の設計（8e47e68、参照と違う）の比較用。その判定の両方向の一致は
-     TokenEpochAgreement で確かめる。
-   履歴の書き込みはメモリ確保に失敗しうる。実装（femu_auth_tenant_stage_replacement）は置き換え後の店を先に作り、
-   履歴まで書けたときだけ差し替えるので、失敗は何も変えない（ReplaceFails）。Atomic = FALSE は店を先に置き換えて
-   から履歴を書く設計（修正前の実装）の比較用で、失敗すると履歴のない店が残る。 *)
+(* Invariants when tenant creation/deletion interleaves with tenant account operations (sign-up, refresh, ID token use,
+   admin create). Mirrors femu_auth_tenant.c:
+   - Registry reg[id] holds the current incarnation (0 = absent); gone[id] holds deleted incarnations in this run.
+   - Tenant keys tn/<id>/ carry no incarnation. Deletion removes all keys with that prefix and writes tgone/<id>.
+   - Refresh tokens are prefixed with t.<id>.<incarnation>. and bind the incarnation in the MAC. ID tokens carry
+     firebase.tenant (id only).
+   - The service is single-threaded, so one request (enter -> process -> leave) is one atomic transition.
+   ReuseIds = TRUE compares against a design that reuses deleted ids (implementation prevents reuse via tgone).
+   Also models reset (femu_services_reset_all) and checkpoint restore (femu_services_restore):
+   - The store is replaced wholesale (empty on reset, checkpoint state on restore). femu_auth_tenant_keep_history carries
+     over the sequence counter tseq, deletion records tgone/<id>, and vanished tenant ids (tpast/<id>) from the old store.
+   - The reference preserves next_tenant_id and deleted_tenants across reset (store.rs apply_default_scope_reset).
+   KeepHistory = FALSE models the pre-fix design without carry-over, where sequence and deletion records rewind.
+   Restore revives a tenant deleted after the checkpoint at the same incarnation (reference store.rs
+   restore_tenants_snapshot "A captured tenant deleted since is published again under a fresh lifecycle epoch").
+   In that case, deletion records for tenants live in the destination are not copied (KeptGone). For a revived tenant:
+   - Refresh tokens held at the checkpoint still pass (same incarnation; reference also preserves them in same-namespace restore).
+     Refresh tokens issued after the checkpoint also pass if the account remains (reference rejects them; C tokens are
+     stateless MACs and cannot distinguish them—a known difference from the reference).
+   - ID tokens issued before reset/restore also pass if the tenant is revived and the account exists. The reference's
+     default project store has no lifecycle epoch (store.rs 7009-7021), tenant epochs exist only when the parent has one
+     (8285-8311), so tokens carry no epoch. The signing key is process state unaffected by reset/restore (6403-6405).
+     Epochs = TRUE compares against the earlier epoch-checking design (8e47e68, different from reference). Bidirectional
+     agreement is checked in TokenEpochAgreement.
+   Writing history can fail on allocation. The implementation (femu_auth_tenant_stage_replacement) builds the replacement
+   store first and swaps only after history is written, so failure changes nothing (ReplaceFails). Atomic = FALSE compares
+   against the pre-fix design that swapped before writing history, leaving a store without history on failure. *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Ids, Uids, MaxSeq, ReuseIds, KeepHistory, MaxEpoch, Epochs, Atomic
@@ -74,7 +75,7 @@ Init ==
   /\ snap = [taken |-> FALSE, reg |-> [i \in Ids |-> 0], gone |-> [i \in Ids |-> {}], seq |-> 1, accounts |-> {},
              past |-> [i \in Ids |-> FALSE]]
 
-(* 生成IDの選択: 使用中の id は不可。ReuseIds = FALSE なら削除済みの id と、リセット・復元で消えた id も不可（tn_new_id）。 *)
+(* Choose generated id: active ids are disallowed. When ReuseIds = FALSE, deleted ids and ids vanished by reset/restore are also disallowed (tn_new_id). *)
 CanCreate(i) == reg[i] = 0 /\ (ReuseIds \/ (gone[i] = {} /\ ~past[i]))
 
 Create(i) ==
@@ -86,7 +87,7 @@ Create(i) ==
   /\ dup' = (dup \/ seq \in used)
   /\ UNCHANGED <<gone, accounts, refresh, idtok, accepted, past, snap, epoch, acceptedId, revived>>
 
-(* 削除: tenant/<id> を消し、tn/<id>/ の鍵（全世代のアカウント）を消し、tgone/<id> に世代を残す。 *)
+(* Delete: remove tenant/<id>, remove tn/<id>/ keys (all incarnations' accounts), and record incarnation in tgone/<id>. *)
 Delete(i) ==
   /\ reg[i] # 0
   /\ gone' = [gone EXCEPT ![i] = @ \cup {reg[i]}]
@@ -94,7 +95,7 @@ Delete(i) ==
   /\ accounts' = {a \in accounts : a[1] # i}
   /\ UNCHANGED <<seq, refresh, idtok, accepted, past, snap, epoch, acceptedId, revived, used, dup>>
 
-(* テナント内のアカウント（tn/<id>/ の鍵に世代はない: 店の現在の世代で読まれる）。 *)
+(* Account in tenant (tn/<id>/ keys carry no incarnation; read under the store's current incarnation). *)
 InStore(i, u) == \E n \in Incs : <<i, n, u>> \in accounts
 
 SignUp(i, u) ==
@@ -105,15 +106,15 @@ SignUp(i, u) ==
   /\ idtok' = idtok \cup {<<i, reg[i], u, epoch>>}
   /\ UNCHANGED <<reg, gone, seq, accepted, past, snap, epoch, acceptedId, revived, used, dup>>
 
-(* 管理者の作成（localId を指定できる）: トークンは出さない。 *)
+(* Admin create (allows specifying localId): issues no tokens. *)
 AdminCreate(i, u) ==
   /\ reg[i] # 0
   /\ ~InStore(i, u)
   /\ accounts' = accounts \cup {<<i, reg[i], u>>}
   /\ UNCHANGED <<reg, gone, seq, refresh, idtok, accepted, past, snap, epoch, acceptedId, revived, used, dup>>
 
-(* リフレッシュ: auth_tenant_enter は reg[i] = 世代 のときだけ店に入る。gone に世代があれば TENANT_DELETED。
-   店の中では uid のアカウントが要る。受理を accepted に記録する（トークンの世代, 受理時の世代）。 *)
+(* Refresh: auth_tenant_enter enters the store only when reg[i] = incarnation. If incarnation is in gone, returns TENANT_DELETED.
+   Inside the store, uid's account must exist. Records acceptance as (token incarnation, incarnation at acceptance). *)
 Refresh(i, n, u) ==
   /\ <<i, n, u>> \in refresh
   /\ reg[i] = n
@@ -122,9 +123,9 @@ Refresh(i, n, u) ==
   /\ accepted' = accepted \cup {<<i, n, reg[i], u>>}
   /\ UNCHANGED <<reg, gone, seq, accounts, refresh, past, snap, epoch, acceptedId, revived, used, dup>>
 
-(* IDトークンの利用（lookup など）: verify_id_token_uid は firebase.tenant = 現在のテナントの id を見る
-   （Epochs = TRUE の比較用の設計だけが、発行時の期 e = 現在の期も見る）。
-   世代は見ない（トークンに世代はない）。店に uid のアカウントがあれば受理。 *)
+(* Use ID token (lookup, etc.): verify_id_token_uid checks firebase.tenant = current tenant id
+   (only the Epochs = TRUE comparison design also checks issuance epoch e = current epoch).
+   Does not check incarnation (tokens carry no incarnation). Accepted if uid's account exists in store. *)
 UseIdToken(i, n, u, e) ==
   /\ <<i, n, u, e>> \in idtok
   /\ reg[i] # 0
@@ -134,9 +135,9 @@ UseIdToken(i, n, u, e) ==
   /\ acceptedId' = acceptedId \cup {<<e, epoch>>}
   /\ UNCHANGED <<reg, gone, seq, accounts, refresh, idtok, past, snap, epoch, revived, used, dup>>
 
-(* 置き換え後の店（newReg, newGone, newPast は置き換え先がもともと持つ記録）への引き継ぎ: 削除の記録は、置き換え後に
-   生きておらず、置き換え先に削除の記録もないテナントにだけ写す。消えたテナント（置き換え前に生きていて、置き換え後に
-   生きても削除済みでもない）は past に入る。連番は戻らない（大きいほうを残す）。 *)
+(* Carry-over into replacement store (newReg, newGone, newPast are records originally in the destination):
+   copy deletion records only for tenants neither live nor already marked deleted in the destination. Vanished tenants
+   (live before replacement, neither live nor deleted after) enter past. Sequence never goes backward (keep max). *)
 KeptGone(newReg, newGone) ==
   [i \in Ids |-> IF newReg[i] = 0 /\ newGone[i] = {} THEN gone[i] ELSE newGone[i]]
 
@@ -158,12 +159,12 @@ Replace(newReg, newGone, newSeq, newAccounts, newPast, keep) ==
             /\ seq' = newSeq
   /\ UNCHANGED <<refresh, idtok, accepted, acceptedId, used, dup>>
 
-(* リセット: 店は空になる。発行済みのトークンは利用者の手元に残る。 *)
+(* Reset: store becomes empty. Issued tokens remain with clients. *)
 Reset ==
   /\ Replace([i \in Ids |-> 0], [i \in Ids |-> {}], 1, {}, [i \in Ids |-> FALSE], KeepHistory)
   /\ UNCHANGED snap
 
-(* チェックポイント（1つ）と復元。 *)
+(* Checkpoint (single slot) and restore. *)
 Checkpoint ==
   /\ ~snap.taken
   /\ snap' = [taken |-> TRUE, reg |-> reg, gone |-> gone, seq |-> seq, accounts |-> accounts, past |-> past]
@@ -174,8 +175,8 @@ Restore ==
   /\ Replace(snap.reg, snap.gone, snap.seq, snap.accounts, snap.past, KeepHistory)
   /\ UNCHANGED snap
 
-(* 履歴の書き込みに失敗したリセット・復元。Atomic なら何も変わらない（呼び出し側には失敗が返る）。
-   Atomic = FALSE では店だけが置き換わり、履歴は写されない。 *)
+(* Reset/restore whose history write fails. If Atomic, nothing changes (failure returns to caller).
+   If Atomic = FALSE, the store is replaced without copying history. *)
 ReplaceFails ==
   IF Atomic
     THEN UNCHANGED vars
@@ -188,35 +189,35 @@ Next ==
   \/ \E i \in Ids, u \in Uids : SignUp(i, u) \/ AdminCreate(i, u)
   \/ \E i \in Ids, n \in Incs, u \in Uids : Refresh(i, n, u) \/ \E e \in Eps : UseIdToken(i, n, u, e)
   \/ Reset \/ Checkpoint \/ Restore \/ ReplaceFails
-  (* 全テナントが削除済み、または世代の上限（MaxSeq）で操作が尽きた状態は終端であってデッドロックではない。 *)
+  (* Terminal state where all tenants are deleted or MaxSeq is exhausted stutters rather than deadlocks. *)
   \/ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
-(* 削除されたテナントのアカウントは残らない: 店のアカウントはすべて現在の世代のもの。 *)
+(* No orphan accounts remain for deleted tenants: every account in store belongs to the current incarnation. *)
 NoOrphanAccounts == \A a \in accounts : reg[a[1]] = a[2]
 
-(* 世代は単調: 削除された世代は現在の世代ではない。 *)
+(* Incarnations are monotonic: a deleted incarnation is never the current incarnation. *)
 GoneIsPast == \A i \in Ids : reg[i] \notin gone[i]
 
-(* 受理されたトークンは、受理時の世代で発行されたものだけ（古い世代のトークンで新しいテナントに入れない）。 *)
+(* Accepted tokens were issued at the incarnation active at acceptance (old-incarnation tokens cannot enter a new tenant). *)
 NoStaleAcceptance == \A x \in accepted : x[2] = x[3]
 
-(* 世代は id をまたいで一意（リフレッシュトークンのMACと tgone の判定がこれに頼る）。 *)
+(* Incarnations are unique across ids (refresh token MACs and tgone checks rely on this). *)
 IncarnationsUnique ==
   \A i, j \in Ids : (i # j /\ reg[i] # 0) => (reg[i] # reg[j] /\ reg[i] \notin gone[j])
 
-(* id は二度と配られない: 生きている id は削除済みでも消えた id でもない。 *)
+(* Ids are never reused: a live id is neither deleted nor vanished. *)
 IdsNeverReused == \A i \in Ids : reg[i] # 0 => (gone[i] = {} /\ ~past[i])
 
-(* 以前の設計（Epochs = TRUE）の性質: リセット・復元より前に発行されたIDトークンは、その後は通らない。
-   参照実装はこれを持たないので、どの cfg も検査しない（記録として残す）。 *)
+(* Property of the earlier Epochs = TRUE design: ID tokens issued before reset/restore fail afterward.
+   The reference does not have this, so no cfg checks it (kept for record). *)
 IdTokensOfThisEpoch == \A x \in acceptedId : x[1] = x[2]
 
-(* 世代は二度と配られない（used と dup は検査用の記録で、リセット・復元でも消えない）。同じ世代が配り直されると、
-   前のテナントのリフレッシュトークン（MACは世代を含む）が、同じ id で作り直されたテナントで通る。 *)
+(* Incarnations are never reused (used and dup are auxiliary tracking, preserved across reset/restore). Reusing an
+   incarnation would let a prior tenant's refresh token (MAC includes incarnation) pass for a recreated tenant with the same id. *)
 NoIncarnationReuse == ~dup
 
-(* 到達可能性の確認用（成り立たないことを確かめる）: 削除されたテナントが復元で生き返る列がある。 *)
+(* Reachability check (expected to be violated): there is a trace where a deleted tenant is revived by restore. *)
 NeverRevived == ~revived
 =============================================================================

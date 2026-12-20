@@ -1,13 +1,13 @@
-/* libFuzzer / AFL++ 共通のファズハーネス。
+/* Shared fuzz harness for libFuzzer / AFL++.
  *
- * 1ファイルに全ターゲットを置き、-DFEMU_FUZZ_TARGET_<NAME> で1つを選んでビルドする
- * （scripts/run-fuzz.sh が全ターゲットを順にビルド・実行する）。
- * 外部から届くバイト列を直接解釈する層（JSON・HTTP/1.1・HPACK/gRPC・RE2・CEL・Functionsの
- * 設定パーサー）を対象にし、ASan+UBSanでメモリ安全性と未定義動作を、ハーネス内のabort()で
- * 往復不変条件を検査する。
+ * All targets live in one file; select one at build time with -DFEMU_FUZZ_TARGET_<NAME>
+ * (scripts/run-fuzz.sh builds and runs each target in sequence).
+ * Targets layers that directly parse untrusted bytes (JSON, HTTP/1.1, HPACK/gRPC, RE2, CEL,
+ * and Functions config parsers), checking memory safety and UB with ASan+UBSan and
+ * round-trip invariants via abort() in the harness.
  *
- * -DFEMU_FUZZ_STANDALONE を付けると、libFuzzerなしでコーパスのファイルを再生するmain()が入る
- * （Apple clangにはlibFuzzerランタイムが無いため、回帰コーパスの再生はこちらで行う）。 */
+ * With -DFEMU_FUZZ_STANDALONE, includes a main() that replays corpus files without libFuzzer
+ * (used for regression corpus replay on Apple clang, which lacks the libFuzzer runtime). */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -34,7 +34,7 @@
     }                                                                           \
   } while (0)
 
-/* 入力を最初の区切りバイトで2つに分ける（区切りが無ければ後半は空）。 */
+/* Split input in two at the first separator byte (second half is empty if absent). */
 __attribute__((unused)) static void fuzz_split(const uint8_t *data, size_t size, uint8_t sep, femu_slice_t *head, femu_slice_t *tail) {
   const uint8_t *cut = size > 0U ? memchr(data, sep, size) : NULL;
   if (cut == NULL) {
@@ -46,7 +46,7 @@ __attribute__((unused)) static void fuzz_split(const uint8_t *data, size_t size,
   }
 }
 
-/* NUL終端のC文字列を受けるAPI用に、入力の複製をヒープに作る（ASanが終端越えの読み出しを検出できる）。 */
+/* Heap-duplicate input for APIs expecting a NUL-terminated C string (lets ASan catch over-reads). */
 __attribute__((unused)) static char *fuzz_dup_cstr(femu_slice_t s) {
   char *out = malloc(s.len + 1U);
   FUZZ_REQUIRE(out != NULL);
@@ -56,7 +56,7 @@ __attribute__((unused)) static char *fuzz_dup_cstr(femu_slice_t s) {
 }
 
 #if defined(FEMU_FUZZ_TARGET_JSON)
-/* JSON: 解析に成功した入力は、正規化して書き出したものを再解析・再書き出しすると同じバイト列になる。 */
+/* JSON: canonicalized output of any accepted input must re-parse and re-emit identical bytes. */
 static int fuzz_one(const uint8_t *data, size_t size) {
   femu_arena_t arena;
   if (!femu_arena_init_bounded(&arena, 4096U, 64U * 1024U * 1024U)) return 0;
@@ -78,8 +78,8 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_HTTP1)
-/* HTTP/1.1: 生のリクエストを解析し、通ったものをサービス層のRESTディスパッチャ
- * （Firestore・Auth・Storage・Rules）へそのまま渡す。 */
+/* HTTP/1.1: parse a raw request and pass accepted ones straight into the service-layer REST
+ * dispatchers (Firestore, Auth, Storage, Rules). */
 static int fuzz_one(const uint8_t *data, size_t size) {
   femu_http1_req_t req;
   memset(&req, 0, sizeof(req));
@@ -102,7 +102,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   femu_services_t svc;
   if (femu_services_init(&svc, &tree)) {
     femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
-    /* 同じリクエストを2回流し、1回目が作った状態の上でも安全に処理できることを確かめる。 */
+    /* Replay the same request a second time to verify it is safe on top of state created by the first. */
     for (int round = 0; round < 2; round++) {
       uint16_t status = 0U;
       const char *reason = NULL, *content_type = NULL;
@@ -131,8 +131,8 @@ static bool fuzz_accept_field(void *ctx, femu_slice_t name, femu_slice_t value) 
   return true;
 }
 
-/* HTTP/2・HPACK・gRPC: フレームヘッダ、HPACKヘッダブロック（動的テーブルを2ブロックで共有）、
- * gRPCメッセージ枠、RESTパス分解、接続プロトコル判定。 */
+/* HTTP/2, HPACK, gRPC: frame header, HPACK header block (dynamic table shared across 2 blocks),
+ * gRPC message framing, REST path decomposition, and connection protocol detection. */
 static int fuzz_one(const uint8_t *data, size_t size) {
   femu_slice_t in = femu_slice_from_bytes(data, size);
   femu_arena_t arena;
@@ -179,7 +179,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_GRPC_DISPATCH)
-/* gRPC単項・サーバーストリーミングRPC: 「メソッド名 \n Protobuf本文」をFirestoreのgRPCディスパッチャへ渡す。 */
+/* gRPC unary and server-streaming RPCs: pass "method\nProtobuf body" to the Firestore gRPC dispatcher. */
 static int fuzz_one(const uint8_t *data, size_t size) {
   static const char *const methods[] = {
       "GetDocument", "CreateDocument", "UpdateDocument", "DeleteDocument", "ListDocuments",
@@ -219,7 +219,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_RE2)
-/* RE2: 「パターン \n 本文 \n 置換文字列」。コンパイルできたパターンで全体一致・置換・分割を実行する。 */
+/* RE2: "pattern\ntext\nreplacement". Run full-match, replace, and split on compiled patterns. */
 static int fuzz_one(const uint8_t *data, size_t size) {
   femu_slice_t pattern, rest, text, replacement;
   fuzz_split(data, size, '\n', &pattern, &rest);
@@ -247,7 +247,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_CEL)
-/* CEL: セキュリティルールのソースをコンパイルする（エラー位置の報告を含む）。 */
+/* CEL: compile security rule source (including error location reporting). */
 static int fuzz_one(const uint8_t *data, size_t size) {
   femu_cel_ruleset_t *rules = NULL;
   uint32_t err_line = 0U, err_col = 0U;
@@ -262,8 +262,8 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_FUNCTIONS)
-/* Cloud Functions: 先頭バイトで対象を選ぶ。
- * 0: パスパターンの解析と照合  1: dotenv  2: cron/Grocスケジュール  3: 関数マニフェストJSON */
+/* Cloud Functions: first byte selects target.
+ * 0: path pattern parse and match  1: dotenv  2: cron/Groc schedule  3: function manifest JSON */
 static int fuzz_one(const uint8_t *data, size_t size) {
   if (size < 1U) return 0;
   uint8_t which = (uint8_t)(data[0] % 4U);
@@ -302,7 +302,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   } else if (which == 2U) {
     femu_slice_t expr, tz;
     fuzz_split(in.ptr, in.len, '\n', &expr, &tz);
-    /* 埋め込みNULはC文字列APIでは表現できないので、その入力は捨てる。 */
+    /* Embedded NUL cannot be represented in C-string APIs, so discard such inputs. */
     if (memchr(expr.ptr, 0, expr.len) == NULL && memchr(tz.ptr, 0, tz.len) == NULL) {
       char *expr_c = fuzz_dup_cstr(expr);
       char *tz_c = fuzz_dup_cstr(tz);
@@ -348,9 +348,9 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 #elif defined(FEMU_FUZZ_TARGET_WS)
 #include "FemuWsSpec.h"
 #include "femu_ws.h"
-/* WebSocket（RFC 6455）: 先頭1バイトで上限を選び、残りをクライアントのバイト列として
- * フレーム解析・マスク解除・再組み立てに通す（femu_product_port.cのws_drainと同じ順）。
- * 解析できたフレームは、サーバー側の符号化で同じ長さに戻ることも確かめる。 */
+/* WebSocket (RFC 6455): first byte selects limits, remainder is fed as client bytes through
+ * frame parsing, unmasking, and reassembly (same order as ws_drain in femu_product_port.c).
+ * Also verifies parsed frames re-encode to the same length on the server side. */
 static int fuzz_one(const uint8_t *data, size_t size) {
   if (size < 1U) return 0;
   static const size_t limits[4] = {0U, 3U, 125U, 70000U};
@@ -359,8 +359,8 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   uint8_t *buf = malloc(len > 0U ? len : 1U);
   FUZZ_REQUIRE(buf != NULL);
   if (len > 0U) memcpy(buf, data + 1, len);
-  /* 同じバイト列をハンドシェイクの鍵としても使う。長さは問わず、参照のHeaderValue::to_strが拒む
-   * バイト（タブ以外の制御文字、0x7F、0x80以上）を含むときだけ拒否する。 */
+  /* Reuse the same bytes as the handshake key. Any length is allowed; reject only if it contains
+   * bytes refused by the reference HeaderValue::to_str (control chars other than tab, 0x7F, >= 0x80). */
   bool key_ok = true;
   for (size_t i = 0U; i < len; i++) {
     if (buf[i] == 0x7FU || (buf[i] < 0x20U && buf[i] != '\t') || buf[i] >= 0x80U) key_ok = false;
@@ -415,11 +415,11 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 #elif defined(FEMU_FUZZ_TARGET_PWHASH)
 #include "femu_auth_internal.h"
 #include "femu_pwhash.h"
-/* 取り込みパスワードハッシュ（accounts:batchCreateのhashAlgorithm）: 入力を改行で
- * 「オプションのJSON」「passwordHashのbase64」「saltのbase64」「パスワード」に分ける。
- * - base64は、妥当と判定した文字列だけが復号でき、長さは入力の3/4を超えない。
- * - 受理したオプションは作業量の上限に収まる（BCRYPTと128バイト超のPBKDF出力を除く）。
- * - 上限に収まり導出が軽い仕様は、照合が決定的で、保存形式へ書いて読み戻した照合と一致する。 */
+/* Imported password hashes (hashAlgorithm in accounts:batchCreate): split input on newlines into
+ * options JSON, passwordHash base64, salt base64, and password.
+ * - Only strings deemed valid base64 decode, and decoded length never exceeds 3/4 of input.
+ * - Accepted options stay within work limits (except BCRYPT and PBKDF outputs over 128 bytes).
+ * - For lightweight specs within limits, verification is deterministic and matches round-tripping through storage format. */
 static bool fuzz_pwhash_cheap(const femu_pwhash_spec_t *spec, femu_slice_t hash) {
   switch (spec->algorithm) {
     case FEMU_PWHASH_MD5:
@@ -473,7 +473,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
       FUZZ_REQUIRE(refusal[0] == '\0' || strlen(refusal) > 8U);
     }
   }
-  /* 保存形式として読めない文字列は、導出せずに「一致しない」と答える。 */
+  /* Strings that do not parse as storage format return mismatch without deriving. */
   if (size < 64U && (size == 0U || memchr(data, '}', size) == NULL)) {
     FUZZ_REQUIRE(auth_imported_hash_check(true, femu_slice_from_bytes(data, size), password, &arena) != AUTH_IMPORTED_MATCH);
   }
@@ -486,11 +486,11 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 #include "femu_ps_label.h"
 #include "femu_ps_message.h"
 #include "femu_ps_name.h"
-/* Pub/Sub（native/pubsub）: 先頭1バイトで対象を選び、残りを外部入力として渡す。
- * 0: 購読フィルタの構文解析と評価（256バイト超・入れ子・壊れたUTF-8を含む）。受理したら木の不変条件を確かめる。
- * 1: トピック名・購読名の解析。受理したら書き戻しが入力と一致する。
- * 2: メッセージの検査（0xFFで区切った鍵と値の組。0xFFはUTF-8に現れない）。受理したら鍵・値にNULが無い。
- * 3: ラベルの検査（0xFFで鍵と値に分ける）。 */
+/* Pub/Sub (native/pubsub): first byte selects target; remainder is untrusted input.
+ * 0: subscription filter parse and eval (including >256 bytes, nesting, invalid UTF-8); verify AST invariants if accepted.
+ * 1: topic/subscription name parsing; if accepted, formatting matches input.
+ * 2: message validation (0xFF-delimited key/value pairs; 0xFF never appears in UTF-8); accepted keys/values contain no NUL.
+ * 3: label validation (0xFF splits key and value). */
 static size_t ps_split(const uint8_t *data, size_t size, femu_slice_t *parts, size_t max) {
   size_t n = 0U;
   size_t start = 0U;
@@ -590,11 +590,11 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 #include "femu_arena.h"
 #include "femu_ps_pb_resource.h"
 #include "generated/femu_ps_pb_schema.h"
-/* Pub/Subのprotobuf符号化（native/pubsub/femu_ps_pb_wire.c）: 先頭1バイトでメッセージ型（87種）、次の1バイトで
- * アリーナの上限（小さい上限では資源エラーの経路を通す）を選び、残りを外部入力として復号する。
- * 受理したら: 符号化の長さが`encoded_len`と一致する。符号化したものは必ず復号でき、もう一度符号化しても同じバイト列になる。
- * Topic・Subscription・UpdateTopicRequest・UpdateSubscriptionRequestは未対応フィールドの検査も通す。
- * 拒否したら: prostの拒否（文言あり、スタックは101以下）か資源エラーのどちらか。 */
+/* Pub/Sub protobuf codec (native/pubsub/femu_ps_pb_wire.c): first byte picks message type (87 kinds),
+ * second byte picks arena bound (small bound exercises resource-error paths), remainder is decoded.
+ * If accepted: encoded length matches encoded_len, encoded bytes decode and re-encode identically.
+ * Topic, Subscription, UpdateTopicRequest, and UpdateSubscriptionRequest also run unsupported-field checks.
+ * If rejected: either a prost decode error (non-empty description, stack <= 101) or a resource error. */
 static int fuzz_one(const uint8_t *data, size_t size) {
   if (size < 2U) return 0;
   const femu_ps_pb_desc_t *desc = &femu_ps_pb_descs[data[0] % (uint32_t)FEMU_PS_PB_T_COUNT];
@@ -664,11 +664,12 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 #include "../rtdb12b/femu_rtdb_java21_case.c"
 #include "../rtdb12b/femu_rtdb_regex_admission.c"
 #include "../rtdb12b/femu_rtdb_regex_admission_dfa.c"
-/* RTDBのRulesの正規表現リテラルの受け入れ判定: 先頭1バイトがフラグ（bit0が`/i`）、残りがパターン。
-   製品の判定（rt12b_admit経由のfemu_rtdb_rules_regex_admit）と、テスト専用の第2実装（test/rtdb12b）に同じ入力を掛け、
-   答えが一致すること（どちらかが自前の上限で止まった場合は、製品が受理していないこと）を確かめる。
-   第2実装については、既定の上限と小さい上限の両方で判定し、作業量とメモリが上限に収まること、同じ入力は同じ答えに
-   なること、小さい上限が答えを変えるなら必ず「上限超過」になること（拒否が受理に化けない）も確かめる。 */
+/* RTDB Rules regex literal admission: first byte holds flags (bit0 is `/i`), remainder is pattern.
+   Feed the same input to the product check (femu_rtdb_rules_regex_admit via rt12b_admit) and the test-only
+   second implementation (test/rtdb12b), verifying they agree (if either hits its own limit, the product
+   must not accept). For the second implementation, run with both default and smaller limits to verify work
+   and memory stay within bounds, determinism holds, and a smaller limit can only turn a decision into
+   limit-exceeded (never turning rejection into acceptance). */
 #define RT12B_FUZZ_PRODUCT_STEPS 20000000U
 #define RT12B_FUZZ_SECOND_WORK (1ULL << 24)
 static int fuzz_one(const uint8_t *data, size_t size) {
@@ -713,7 +714,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
       case FEMU_RTDB_REGEX_REFUSED_CASE_RANGE: FUZZ_REQUIRE(product == RT12B_CASE_RANGE || product == RT12B_LIMIT); break;
       case FEMU_RTDB_REGEX_REFUSED_GRAMMAR: FUZZ_REQUIRE(product == RT12B_GRAMMAR || product == RT12B_LIMIT); break;
       case FEMU_RTDB_REGEX_REFUSED_ENCODING: FUZZ_REQUIRE(product == RT12B_ENCODING); break;
-      default: break; /* 第2実装の上限: 比べる答えが無い */
+      default: break; /* Second-implementation limit: no answer to compare against. */
     }
   }
   return 0;
@@ -724,15 +725,15 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_registry.h"
 #include "generated/femu_ps_pb_schema.h"
-/* Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）と配送系メッセージの変換（femu_ps_pb_delivery.c）。
- * 先頭1バイトでプロファイル（bit0: strict）と経路（bit1-2）を選ぶ。
- * 経路0: 残りを操作列として読み、1つのレジストリに流す（名前は小さな集合から選ぶので衝突・再作成・削除が起きる）。
- *        操作のたびに: 作成に成功したら存在しポリシーが読める。トピックを消したらそのトピックの購読は
- *        `_deleted-topic_`を報告し、トピックの購読一覧は空。etagが合わないSetIamPolicyはポリシーを変えない。
- *        strictのページを最後までたどると全件がちょうど1回ずつ名前順に出る。失敗には必ずコードがある。
- * 経路1: 残りをSubscriptionとして復号し、読めたら登録して組み立て直す（符号化できる）。
- * 経路2: 残りをackトークンとして復号する（受理したものは符号化し直すと元に戻る）。pushエンドポイントの判定も通す。
- * 経路3: 残りをPull・Acknowledge・ModifyAckDeadline・StreamingPull・Seek・UpdateSnapshot・UpdateSubscriptionの要求として読む。 */
+/* Pub/Sub registry (native/pubsub/femu_ps_registry.c) and delivery message conversion (femu_ps_pb_delivery.c).
+ * First byte picks profile (bit0: strict) and path (bit1-2).
+ * Path 0: read remainder as an op sequence on one registry (names from a small set induce collisions, recreates, deletes).
+ *         After each op: successful create exists with readable policy; deleting a topic makes its subscriptions report
+ *         `_deleted-topic_` and clears the topic's subscription list; SetIamPolicy with mismatched etag leaves policy unchanged;
+ *         exhausting strict pagination visits every item once in name order; failures always carry a code.
+ * Path 1: decode remainder as Subscription; if valid, register and re-serialize (must encode).
+ * Path 2: decode remainder as an ack token (accepted ones round-trip); also exercise push endpoint validation.
+ * Path 3: parse remainder as Pull, Acknowledge, ModifyAckDeadline, StreamingPull, Seek, UpdateSnapshot, or UpdateSubscription. */
 static femu_slice_t psr_s(const char *text) {
   return femu_slice_from_bytes((const uint8_t *)text, strlen(text));
 }
@@ -1126,12 +1127,12 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 #include "femu_ps_dead_letter.h"
 #include "femu_ps_delivery.h"
 #include "femu_ps_registry.h"
-/* Pub/Subの公開と配送（native/pubsub/femu_ps_publish.c、femu_ps_delivery.c、femu_ps_clock.c）とデッドレター転送（femu_ps_dead_letter.c）。
- * 入力を3バイトずつの操作列として読み、1つのレジストリに流す（名前は小さな集合から選ぶので、作り直し・削除・別購読が起きる）。
- * 操作: トピック・購読の作成と削除、公開（属性・順序キー・NUL・長大を含む）、pull、ack、期限変更（0秒・巨大を含む）、
- * 期限切れ、時計の切り替え、論理時計と配送時計の前進と巻き戻し。
- * 検査: 失敗には必ずコードがある。公開に成功したらIDの数はメッセージの数。pullで返ったack IDは長さ20で互いに異なり、
- * 返った直後はリース中。ackしたIDはリース中でなくなる。発行していないIDと別購読のIDは何もackしない。 */
+/* Pub/Sub publish/delivery (native/pubsub/femu_ps_publish.c, femu_ps_delivery.c, femu_ps_clock.c) and dead-lettering (femu_ps_dead_letter.c).
+ * Interpret input as 3-byte operations on one registry (small name set triggers recreates, deletes, cross-subscription ops).
+ * Ops: create/delete topic & subscription, publish (attributes, ordering key, NUL, oversized), pull, ack, deadline change (0s, huge),
+ * expiration, clock switch, advancing/rewinding logical and delivery clocks.
+ * Checks: failures always carry a code; successful publish returns one ID per message; pulled ack IDs are 20 bytes and distinct,
+ * leased right after pull, no longer leased after ack; unknown or foreign-subscription IDs ack nothing. */
 static femu_slice_t psd_s(const char *text) {
   return femu_slice_from_bytes((const uint8_t *)text, strlen(text));
 }
@@ -2154,14 +2155,14 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 #elif defined(FEMU_FUZZ_TARGET_RTDB_RULES)
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_rules_script.h"
-/* Realtime DatabaseのRulesファイルの読みと式の構文・静的検査（native/rtdb/femu_rtdb_rules_*.c）。
- * 先頭1バイトで入力の包み方を選ぶ: 0=残りをそのままファイルとして読む、1=残りを`.read`の式として包む、
- * 2=残りを正規表現リテラルの本体として包む、3=残りを`$w`の下の`.validate`の式として包む。
- * 次の1バイトが0でなければ、その番号に応じた回の確保を失敗させる（メモリ不足の経路）。
- * 確かめること: 落ちない。結果は必ず「読めた」「拒否（行:列と文言つき）」「メモリ不足」のどれか。同じ入力は同じ結果。
- * 読めたファイルの木は整合している（子はキーのバイト順で重複なし、式の節は範囲内、根の型は真偽値、
- * 名前つきの子はdescendで自分に届き、孤立サロゲートを含むキーには届かない）。
- * メモリ不足で読めたことにならない。正規表現の作業量の上限を下げても、読めていたものが拒否に変わるだけで逆は無い。 */
+/* Realtime Database Rules file loading and expression syntax/static checks (native/rtdb/femu_rtdb_rules_*.c).
+ * First byte chooses input wrapping: 0=parse remainder as file, 1=wrap as `.read` expression,
+ * 2=wrap as regex literal body, 3=wrap as `.validate` expression under `$w`.
+ * If the second byte is non-zero, fail the corresponding allocation index (exercises OOM paths).
+ * Checks: no crashes; result is always parsed, rejected (with line:col and message), or OOM; deterministic.
+ * Parsed trees are consistent (children in byte order with no duplicates, expr nodes in bounds, root type is bool,
+ * named children resolve to themselves via descend, and keys with lone surrogates are unreachable).
+ * OOM never yields success; lowering regex work limit can only turn accept into reject, never the reverse. */
 static void fuzz_rules_level(const femu_rtdb_rules_level_t *level, size_t depth) {
   FUZZ_REQUIRE(depth <= 1001U);
   const femu_rtdb_rules_rule_t *rules[3] = {level->read, level->write, level->validate};
@@ -2271,7 +2272,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
                                        "{\"rules\":{\"$w\":{\".validate\":\""};
   static const char *const tails[4] = {"", "\"}}", "/)\"}}", "\"}}}"};
   size_t head_len = strlen(heads[wrap]), tail_len = strlen(tails[wrap]);
-  /* 包むときは、式の文字がそのまま式に届くように`"`と`\`と制御文字をJSONのエスケープにする（最大6倍）。 */
+  /* When wrapping, JSON-escape `"`, `\`, and control bytes so expression characters arrive verbatim (up to 6x). */
   uint8_t *text = (uint8_t *)malloc(head_len + len * 6U + tail_len + 1U);
   if (text == NULL) return 0;
   size_t at = 0U;
@@ -2294,7 +2295,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   memcpy(exact, text, at);
   free(text);
 
-  /* 1回の読み込みの作業量を小さくして、探索が正規表現の決定化で止まらないようにする。 */
+  /* Keep per-load work small so fuzzing does not stall in regex determinization. */
   femu_rtdb_rules_regex_debug_max_work(2000000U);
   bool loaded = false, again_loaded = false;
   char *first = fuzz_rules_outcome(exact, at, &loaded);
@@ -2303,7 +2304,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   FUZZ_REQUIRE(loaded == again_loaded && strcmp(first, again) == 0);
   free(again);
 
-  /* 作業量の上限をさらに下げる: 読めていたものが拒否に変わることはあっても、拒否が受理に変わることは無い。 */
+  /* Lower work limit further: acceptance may turn into rejection, never rejection into acceptance. */
   femu_rtdb_rules_regex_debug_max_work(20000U);
   bool small_loaded = false;
   char *small = fuzz_rules_outcome(exact, at, &small_loaded);
@@ -2314,7 +2315,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   femu_rtdb_rules_regex_debug_max_work(2000000U);
 
   if (fail != 0U) {
-    /* 確保の失敗: メモリ不足か、失敗する回に届かずに同じ結果かのどちらか。 */
+    /* Allocation failure: either OOM or the failing allocation index was never reached (same result). */
     size_t nth = fail < 128U ? (size_t)fail : (size_t)(fail - 127U) * 37U;
     femu_rtdb_rules_debug_fail_at(nth);
     bool failed_loaded = false;
@@ -2820,13 +2821,13 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-  /* サイズ0でも有効なポインタを渡す（NULL+0の算術を避ける）。 */
+  /* Pass a valid pointer even for size 0 (avoid NULL+0 arithmetic). */
   static const uint8_t empty[1] = {0U};
   return fuzz_one(size > 0U ? data : empty, size);
 }
 
 #ifdef FEMU_FUZZ_STANDALONE
-/* コーパス再生用のmain(): 引数のファイルを1つずつ読み、ターゲットに流す。 */
+/* main() for corpus replay: read each argument file and feed it to the target. */
 int main(int argc, char **argv) {
   size_t replayed = 0U;
   for (int i = 1; i < argc; i++) {
@@ -2842,7 +2843,7 @@ int main(int argc, char **argv) {
       fclose(f);
       return 1;
     }
-    /* 入力ちょうどの大きさで確保し、ASanが末尾越えの読み出しを検出できるようにする。 */
+    /* Allocate the exact input size so ASan can catch over-reads past the end. */
     uint8_t *buf = malloc(file_len > 0 ? (size_t)file_len : 1U);
     if (buf == NULL) {
       fclose(f);

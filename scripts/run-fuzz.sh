@@ -1,13 +1,12 @@
 #!/bin/sh
-# ファズハーネス（test/fuzz/fuzz_targets.c）のビルドと実行。
+# Build and run fuzz harnesses (test/fuzz/fuzz_targets.c).
 #
-#   sh scripts/run-fuzz.sh replay            コミット済みコーパスをASan+UBSan付きで再生する（数秒。verify-allに含まれる）
-#   sh scripts/run-fuzz.sh fuzz [秒] [対象]   libFuzzerで各ターゲットを指定秒数（既定60）探索する
+#   sh scripts/run-fuzz.sh replay                 replay committed corpora under ASan+UBSan (seconds; part of verify-all)
+#   sh scripts/run-fuzz.sh fuzz [seconds] [tgt]   explore each target with libFuzzer for N seconds (default 60)
 #
-# replayはシステムのclangだけで動く。fuzzはlibFuzzerランタイムを持つclangが必要で
-# （Apple clangには無い）、FEMU_FUZZ_CC か Homebrewの llvm から探す。
-# 探索で増えたコーパスは build/fuzz/corpus/<対象>、クラッシュ入力は build/fuzz/artifacts/<対象> に出る。
-# クラッシュを直したら、その入力を test/fuzz/corpus/<対象>/ に回帰シードとして追加すること。
+# replay uses only system clang. fuzz requires clang with the libFuzzer runtime (absent in Apple clang); searches
+# FEMU_FUZZ_CC then Homebrew llvm. Expanded corpora go to build/fuzz/corpus/<target> and crashes to build/fuzz/artifacts/<target>.
+# After fixing a crash, add the crashing input to test/fuzz/corpus/<target>/ as a regression seed.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -29,7 +28,7 @@ TARGETS="$TARGETS fs_webchannel"
 TARGETS="$TARGETS toml"
 TARGETS="$TARGETS h2_conn"
 TARGETS="$TARGETS fs_json_syntax rest_json"
-# Makefileの変数を展開済みの値で読む（make -pnは展開前の`$(ICU_CFLAGS)`をそのまま出す）。
+# Read expanded Makefile variables (make -pn prints unexpanded `$(ICU_CFLAGS)`).
 make_value() {
   printf 'femu-print-value:\n\t@printf "%%s\\n" "$(%s)"\n' "$1" | make --no-print-directory -s -f Makefile -f - femu-print-value
 }
@@ -44,7 +43,7 @@ upper() { echo "$1" | tr 'a-z' 'A-Z'; }
 
 case "$mode" in
   replay)
-    # バイナリは`make fuzz-replay-bins`が作る（ライブラリを1回だけASan付きでコンパイルし、各対象はハーネスだけ）。
+    # Binaries are built by `make fuzz-replay-bins` (compiles the library once with ASan, then each harness).
     make --no-print-directory -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)" fuzz-replay-bins >"$out/replay-build.log" 2>&1 || {
       cat "$out/replay-build.log" >&2
       exit 1
@@ -78,8 +77,7 @@ case "$mode" in
     secs=${2:-60}
     only=${3:-}
     fcc=${FEMU_FUZZ_CC:-}
-    # Homebrewのclangは設定ファイルで古いSDKを --sysroot に固定していることがあるので、
-    # macOSではXcodeのSDKを明示して上書きする。
+    # Homebrew clang may pin an old SDK via --sysroot in its config file; override with Xcode SDK on macOS.
     sysroot_flags=""
     if command -v xcrun >/dev/null 2>&1; then
       sdk=$(xcrun --show-sdk-path 2>/dev/null | tail -n 1)
@@ -117,7 +115,7 @@ case "$mode" in
         continue
       fi
       echo "[fuzz] $t: ${secs}s ..."
-      # 先頭のディレクトリ（build側）に新しい入力が書かれ、コミット済みコーパスは読み取り専用のシードになる。
+      # New inputs are written to the first dir (build); the committed corpus is read-only seeds.
       if ASAN_OPTIONS=detect_leaks=0 "$out/fuzz_$t" -max_total_time="$secs" -timeout=10 -rss_limit_mb=4096 \
            -max_len=4096 -print_final_stats=1 -artifact_prefix="$out/artifacts/$t/" \
            "$out/corpus/$t" "test/fuzz/corpus/$t" >"$out/fuzz_$t.log" 2>&1; then

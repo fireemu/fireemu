@@ -1,4 +1,4 @@
-# femu_parse_f64 / femu_parse_f32に渡すテキストの形。期待値はRustの str::parse（scripts/dec2flt-diff.sh）。
+# Text shapes passed to femu_parse_f64 / femu_parse_f32. Expected values come from Rust str::parse (scripts/dec2flt-diff.sh).
 Sign: none, minus, plus
 Whole: empty, zeros, short, nineteen, twenty, long
 Fraction: none, bare_point, zeros, short, nonzero_last, long

@@ -1,18 +1,18 @@
 #!/bin/sh
-# リセット・復元の前に発行したIDトークンが、その後にlookup・Firestore・Cloud Storageで何を返すかを、参照実装の
-# daemon（fireemu exec）とC版（tools/conformance/femu-exec）で同じ手順で確かめる差分プローブ。
+# Differential probe checking what ID tokens issued before a reset/restore return from lookup, Firestore, and Cloud Storage
+# afterward, running identical steps against the reference daemon (fireemu exec) and C build (tools/conformance/femu-exec).
 #
-# 使い方:
-#   sh tools/conformance/epoch-probe/run.sh ref <出力先>   参照実装で流す（FIREEMU_REF_BIN、既定は
-#                                                         ~/work/firebase-emulator/target/debug/fireemu）
-#   sh tools/conformance/epoch-probe/run.sh c <出力先>     C版で流す（FEMU_CLIでC版のバイナリを選ぶ）
-#   python3 tools/conformance/epoch-probe/table.py <出力先>               表にする
-#   python3 tools/conformance/epoch-probe/table.py tools/conformance/epoch-probe/reference <出力先>
-#                                                         参照の記録（2026-12-10）と違う行だけを出す
-# 場面は scope:op:account（scope は default・default_tenant・session・session_tenant、op は reset・restore、
-# account は recreate・gone）と、tenant:<same|deleted|never>:- 。PROBE_SCENARIOS で絞れる。
-# 4つの構成（strict・emulator × 署名する・しない）で流す。トークンそのものは出力しない（状態コードとkid、期の
-# クレームの有無だけ）。C版には名前付きセッションがないので、session と session_tenant の行は参照とだけ一致しない。
+# Usage:
+#   sh tools/conformance/epoch-probe/run.sh ref <out-dir>   reference (FIREEMU_REF_BIN, default:
+#                                                           ~/work/firebase-emulator/target/debug/fireemu)
+#   sh tools/conformance/epoch-probe/run.sh c <out-dir>     C build (select binary via FEMU_CLI)
+#   python3 tools/conformance/epoch-probe/table.py <out-dir>               render table
+#   python3 tools/conformance/epoch-probe/table.py tools/conformance/epoch-probe/reference <out-dir>
+#                                                           print only rows differing from reference (2026-12-10)
+# Scenarios are scope:op:account (scope: default, default_tenant, session, session_tenant; op: reset, restore;
+# account: recreate, gone) and tenant:<same|deleted|never>:-. Filter with PROBE_SCENARIOS.
+# Runs all 4 configurations (strict/emulator x signed/unsigned). Never outputs tokens (only status codes, kid, and epoch
+# claim presence). The C build lacks named sessions, so session and session_tenant rows differ from the reference.
 set -u
 side=$1
 out=$2

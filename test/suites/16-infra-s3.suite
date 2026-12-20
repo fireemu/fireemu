@@ -1,4 +1,4 @@
-# S3: 設定・CLI・製品ポートの仮登録と、制御APIのルール削除・セッション（test/test_infra_s3.inc）。
+# S3: Config, CLI, provisional product port registration, and control API rule deletion/sessions (test/test_infra_s3.inc).
 test_hub_policy
 test_infra_s3_config_ports
 test_infra_s3_config_database

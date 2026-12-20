@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""prove-kernel.sh の下請け: 名指したPALカーネルと、その証明が頼るカーネルだけを登録した verify-pal.sh の写しを作る。
+"""Helper for prove-kernel.sh: generate a copy of verify-pal.sh registering only the named PAL kernels and their dependencies.
 
   prove-kernel.py select <launcher> <out-script> <stamps-in> <stamps-out> <label>... [--add <fn>...] [--translate-only]
 
-- <launcher>（scripts/verify-pal.sh）の登録（`# femu-registry-begin`〜`# femu-registry-end`）から、名指したラベルと、
-  その翻訳単位が（直接・間接に）includeするファイルを登録元とするカーネルを残す。includeの閉包は verify-pal.sh と同じ
-  INC・PAL_CPP で `clang -MM` に聞く。`--add <fn>` は、その関数を証明しているカーネルも残す（計画段階で
-  「no registered kernel proves this contract of <fn>」が出たときの追加）。
-- 写しは登録の外を1バイトも変えない（スクリプトIDは $0 の verify-pal.sh から計算されるので、外を変えると
-  キャッシュの鍵と中身がずれる）。外が同じであることをここで確かめる。
-- <stamps-in>（既存の成功証跡の名前、1行1件）から、名指したラベルの証跡を除いて <stamps-out> に書く。
-  依存のカーネルは証跡を使ってよいが、名指したカーネルは毎回F*にかける（.checked の再利用はF*自身が内容で判定する）。
-- `--translate-only` は、登録の後の計画・証明（schedule_kernels と femu_finish）を外し、PALの変換と診断の検査だけで
-  終わる写しを作る（tmtc の --build-cmd 用。変換できない変異は「ビルド不能」として証明の判定から外れる）。
-  成功証跡を書かないので、キャッシュには触れない。
-- 標準出力に、残したラベル（名指し・依存の別）を書く。
+- From <launcher>'s (scripts/verify-pal.sh) registry (`# femu-registry-begin`..`# femu-registry-end`), keep the named
+  labels plus kernels whose source files are directly or transitively included by those translation units. Include
+  closures come from `clang -MM` with the same INC and PAL_CPP as verify-pal.sh. `--add <fn>` also keeps kernels proving
+  that function (when planning reports "no registered kernel proves this contract of <fn>").
+- Bytes outside the registry are untouched (the script ID is computed from verify-pal.sh at $0, so changing anything
+  outside breaks cache key consistency). Verified here.
+- Writes <stamps-in> (existing stamp filenames, one per line) minus the named labels to <stamps-out>. Dependency kernels
+  may reuse stamps; named kernels always run F* (F* itself checks .checked reuse by content).
+- `--translate-only` strips planning/proving (schedule_kernels and femu_finish), ending after PAL translation and
+  diagnostic checks (for tmtc --build-cmd so untranslatable mutants are classified as unbuildable). Writes no stamps.
+- Prints kept labels (with target/dependency role) to stdout.
 """
 
 import os
@@ -36,7 +35,7 @@ def split_launcher(text):
 
 
 def entries(registry):
-    """登録の論理行（継続行を含む元の文字列）と、そのラベル・ソース・関数。"""
+    """Logical registry lines (preserving continuation lines) with label, source, and functions."""
     out, pending = [], []
     for line in registry.splitlines(keepends=True):
         pending.append(line)
@@ -62,7 +61,7 @@ def shell_value(head, name):
 
 
 def include_closure(src, inc, cpp):
-    """`src` が読むファイル（自身を含む）。verify-pal.sh と同じフラグで clang のプリプロセッサに聞く。"""
+    """Files read by `src` (including itself), queried via clang's preprocessor with verify-pal.sh's flags."""
     clang = "/usr/bin/clang" if os.access("/usr/bin/clang", os.X_OK) else "clang"
     result = subprocess.run([clang, "-x", "c", "-MM", "-MT", "t", *inc, *cpp, src],
                             capture_output=True, text=True, check=False)

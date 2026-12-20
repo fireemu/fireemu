@@ -1,4 +1,4 @@
-# SSA中の「添字に `* <stride>l` を含む配列添字」を、添字を受ける側の式の種類で分類する
+# Classify array subscripts in SSA containing `* <stride>l` by the expression kind of the receiver.
 import re, sys, collections
 mul = re.compile(r'\* (\d+)l')
 norm = re.compile(r'!0@\d+#\d+|#\d+|!0@\d+')
@@ -15,7 +15,7 @@ for path in sys.argv[1:]:
                     print(f"{path.split('/')[-1]}\tSUS\tKEY\t{key.group(1)}\t1\t{line.strip()!r}")
             if '* ' not in line: continue
             for m in mul.finditer(line):
-                # 直近の未対応 '[' を探す
+                # Find the nearest unmatched '['
                 depth = 0; i = m.start()
                 while i >= 0:
                     c = line[i]
@@ -28,7 +28,7 @@ for path in sys.argv[1:]:
                 pre = line[max(0, i-60):i]
                 if pre.endswith(' WITH '): kind = 'WITH'
                 else: kind = 'IDX'
-                # 受け側: 末尾の識別子/閉じ括弧
+                # Receiver: trailing identifier / closing bracket
                 tail = norm.sub('', pre)[-45:]
                 suspicious = bool(re.search(r'(\}|\]\]\.\.[A-Za-z_]\w*|\.[A-Za-z_]\w*)( WITH )?$', norm.sub('', pre)))
                 cnt[(suspicious, kind, m.group(1), tail)] += 1

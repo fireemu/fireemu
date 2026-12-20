@@ -1,15 +1,15 @@
 #!/bin/sh
-# 署名しない模擬トークン（alg none）を、自プロジェクト・別プロジェクトのaudでCloud StorageとFirestoreに送り、
-# 参照実装のdaemonとC版の答え（状態コードと本文）を比べる。strict・emulatorの2構成（どちらも署名しないセッション）。
+# Send unsigned mock tokens (alg none) with own-project and cross-project aud to Cloud Storage and Firestore,
+# comparing responses (status code and message) between the reference daemon and the C build across strict and emulator profiles (both unsigned).
 #
-# 使い方:
-#   sh tools/conformance/epoch-probe/aud-run.sh ref <出力先>   参照実装（FIREEMU_REF_BIN、既定は
-#                                                             ~/work/firebase-emulator/target/debug/fireemu）
-#   sh tools/conformance/epoch-probe/aud-run.sh c <出力先>     C版（FEMU_CLIでバイナリを選ぶ）
-# 出力は <出力先>/<profile>.jsonl（状態コードと、エラーのときの文言だけ。トークンや本文は書かない）。
-# 参照の記録（2026-12-10）は reference/aud-<profile>.jsonl。`cmp reference/aud-emulator.jsonl <出力先>/emulator.jsonl`
-# で比べる。emulatorプロファイルの参照は、別プロジェクトのaudの模擬トークンをStorageで受け付ける
-# （storage.rs 2753-2760: audを読まないfirebase-tools 15.28.2に合わせ、模擬トークンの検査をそのaudに対して行う）。
+# Usage:
+#   sh tools/conformance/epoch-probe/aud-run.sh ref <out-dir>   reference (FIREEMU_REF_BIN, default:
+#                                                               ~/work/firebase-emulator/target/debug/fireemu)
+#   sh tools/conformance/epoch-probe/aud-run.sh c <out-dir>     C build (select binary via FEMU_CLI)
+# Outputs <out-dir>/<profile>.jsonl (status codes and error messages only; no tokens or bodies).
+# Reference recordings (2026-12-10) live in reference/aud-<profile>.jsonl. Compare with
+# `cmp reference/aud-emulator.jsonl <out-dir>/emulator.jsonl`. In the emulator profile, the reference accepts
+# cross-project aud mock tokens in Storage (storage.rs 2753-2760: matches firebase-tools 15.28.2 which skips aud checks).
 set -u
 side=$1
 out=$2

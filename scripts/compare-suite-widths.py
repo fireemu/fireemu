@@ -70,7 +70,7 @@ def main():
                 log = output / f"{mode}-{width}-{step + 1}.log"
                 load_before = os.getloadavg()
                 result = measure(selector + suite_args, env, log)
-                went_green = re.search(rf"^run-suites: {len(groups)}グループの.*がすべて通った", log.read_text(errors="replace"), re.M)
+                went_green = re.search(rf"^run-suites: all {len(groups)} groups passed .*", log.read_text(errors="replace"), re.M)
                 result.update(mode=mode, width=width, round=step + 1, load_before=load_before,
                               full_manifest_passed=bool(went_green and result["exit"] == 0))
                 with (output / "results.jsonl").open("a") as report:

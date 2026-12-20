@@ -1,8 +1,8 @@
-// Firestoreが「SDKから使える」までの時間を、参照実装の tools/bench/bench.py と同じ定義で測る（macOS用の簡易版）。
-// 起点: エンジンのプロセスをspawnする直前。終点: 事前に読み込んだ firebase-admin のFirestore（gRPC）が
-// 文書を1件 set → get（値を照合）→ delete し終えた時点。TCPの受け付けは参考値として別に記録する。
-// 各試行は新しいプロセス・新しい作業ディレクトリ・新しいポート・新しいSDKアプリで行い、エンジンの順序は試行ごとに入れ替える。
-// 待機中のメモリは、準備完了の1秒後にプロセスグループ全体のRSSの合計を取る（参照実装はLinuxのPSSなので、値はそのまま比べない）。
+// Measure time until Firestore is usable from the SDK, matching the reference implementation's tools/bench/bench.py (simplified macOS version).
+// Start: right before spawning the engine process. End: when a preloaded firebase-admin Firestore (gRPC) client finishes
+// set -> get (verify value) -> delete on one document. TCP accept latency is recorded separately for reference.
+// Each trial uses a fresh process, work directory, ports, and SDK app, rotating engine order per block.
+// Idle memory is the sum of RSS across the process group 1 second after readiness (reference uses Linux PSS, so values are not directly comparable).
 import { createRequire } from 'node:module';
 import { spawn, execFileSync } from 'node:child_process';
 import net from 'node:net';

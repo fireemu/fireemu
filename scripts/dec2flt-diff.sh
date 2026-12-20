@@ -1,10 +1,11 @@
 #!/bin/sh
-# femu_parse_f64 / femu_parse_f32 を、Rustの str::parse::<f64> / <f32> とビット列で比べる（不一致が1件でもあれば非0で終わる）。
-# C側はASanとUBSanつきでビルドする。入力は test/dec2flt_cases.py（丸めの中点・境界・文献の難例・macOSのabort入力）と
-# test/dec2flt_diff.c の gen（乱数の桁列、RTDBの生成器の分布、表現できる値の近く、文法の揺らし）。
+# Compare femu_parse_f64 / femu_parse_f32 bit-for-bit against Rust str::parse::<f64> / <f32> (exits non-zero on any mismatch).
+# Builds the C side with ASan and UBSan. Inputs come from test/dec2flt_cases.py (rounding midpoints, boundaries, literature
+# hard cases, macOS abort inputs) and test/dec2flt_diff.c gen (random digit strings, RTDB generator distribution, near-representable
+# values, syntax perturbations).
 #
-# 使い方: sh scripts/dec2flt-diff.sh [乱数の件数（既定1000000）] [中点の件数（既定100000）] [seed（既定1）]
-# 流しながら比べるので、メモリは件数によらず小さい（中点の分だけはPythonが一度に持つ。20万件ごとに分けて流す）。
+# Usage: sh scripts/dec2flt-diff.sh [random count (default 1000000)] [midpoint count (default 100000)] [seed (default 1)]
+# Streams while comparing so memory stays small regardless of count (Python holds midpoint chunks of 200k at a time).
 set -eu
 cd "$(dirname "$0")/.."
 count=${1:-1000000}

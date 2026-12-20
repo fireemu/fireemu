@@ -1,8 +1,8 @@
 #!/bin/sh
-# 参照実装のEmulator UI（ui/、solid-js）をビルドし直し、native/ui/generated/femu_ui_bundle.cを作り直す。
-# 使い方: sh scripts/ui-bundle.sh [参照実装のリポジトリ]（既定は~/work/firebase-emulator）
-# 参照のui/node_modulesが要る（無ければ参照側で`pnpm -C ui install`）。ビルド出力は一時ディレクトリに置き、参照のui/distは触らない。
-# 参照の`pnpm build`は`tsc --noEmit`の後に`vite build`を流す。ここでも同じ順に流す。
+# Rebuild the reference Emulator UI (ui/, solid-js) and regenerate native/ui/generated/femu_ui_bundle.c.
+# Usage: sh scripts/ui-bundle.sh [reference repo] (default: ~/work/firebase-emulator)
+# Requires reference ui/node_modules (run `pnpm -C ui install` there if missing). Build output goes to a temp dir so
+# the reference ui/dist is untouched. Runs `tsc --noEmit` then `vite build`, matching the reference `pnpm build`.
 set -eu
 cd "$(dirname "$0")/.."
 ref=${1:-"$HOME/work/firebase-emulator"}

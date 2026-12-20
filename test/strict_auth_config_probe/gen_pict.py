@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""PICTの組み合わせ表（Profile×Mask×Member×Value）を、設定のPATCHとGETの要求列にする。
+"""Convert a PICT combination table (Profile x Mask x Member x Value) into config PATCH and GET requests.
 
-使い方: gen_pict.py <model.tsv> <requests.json>
-表のProfile列は使わず、全ての行を3つのプロファイルで流す（run.shのプロファイル指定で決まる）。
-各行はPATCHの後にGETを送り、拒否が何も変えないことも記録する。
+Usage: gen_pict.py <model.tsv> <requests.json>
+The Profile column in the table is ignored; every row is run against all 3 profiles (selected via run.sh).
+Each row sends a GET after PATCH to also record that rejections leave state unchanged.
 """
 import csv
 import json

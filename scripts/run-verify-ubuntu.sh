@@ -1,11 +1,11 @@
 #!/bin/bash
-# Ubuntu（x86_64）で scripts/verify-pal.sh を、Macと同じ版のツール（F* 2026.11.15 公式Linux版、同梱Z3、
-# PAL 067e98f を LLVM 22.1.8 でビルドしたもの）で、メモリ上限つきの一時サービスとして実行し、終わるまで待つ。
+# Run scripts/verify-pal.sh on Ubuntu (x86_64) as a memory-capped transient systemd unit using the same toolchain versions
+# as Mac (official Linux F* 2026.11.15, bundled Z3, PAL 067e98f built with LLVM 22.1.8), waiting until completion.
 #
-# 使い方: ./run-verify-ubuntu.sh [検証スクリプト] [verify-pal.shへの引数...]
-#   例: ./run-verify-ubuntu.sh                              # 全件（キャッシュあり）
-#       ./run-verify-ubuntu.sh scripts/verify-pal.sh --no-cache
-# 環境変数: FEMU_VERIFY_JOBS（既定12）、FEMU_MEM_MAX（既定48G）、FEMU_UNIT（既定femu-verify-pal）、FEMU_TIMEOUT_MIN（既定240）
+# Usage: ./run-verify-ubuntu.sh [verify-script] [args...]
+#   e.g.: ./run-verify-ubuntu.sh                              # full run (cached)
+#         ./run-verify-ubuntu.sh scripts/verify-pal.sh --no-cache
+# Env: FEMU_VERIFY_JOBS (default 12), FEMU_MEM_MAX (default 48G), FEMU_UNIT (default femu-verify-pal), FEMU_TIMEOUT_MIN (default 240)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
@@ -40,7 +40,7 @@ systemd-run --user --unit="$unit" -q \
   /bin/sh "$script" "$@"
 
 peak=0
-# RemainAfterExit=yes なので終了後も結果とMemoryPeakを読める。SubStateがrunningの間だけ待つ。
+# RemainAfterExit=yes keeps Result and MemoryPeak readable after exit; poll only while SubState is running.
 while [ "$(systemctl --user show -p SubState --value "$unit")" = running ]; do
   cur=$(systemctl --user show -p MemoryCurrent --value "$unit" 2>/dev/null || echo 0)
   case "$cur" in ''|*[!0-9]*) cur=0 ;; esac

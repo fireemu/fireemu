@@ -1,17 +1,17 @@
 ------------------------------ MODULE EmailOwners ------------------------------
-(* 1つのメールアドレスを複数のアカウントが持つときの索引（strictプロファイル）。参照実装（store.rs）は
-   local_ids_for_email（持ち主の集合）と local_id_for_email（「いまの」持ち主1つ）を持つ:
-   - add_email_owner（2016-2023）: 集合に足し、いまの持ち主にする。
-   - remove_email_owner（2036-2051）: 集合から外し、いまの持ち主はだれを外しても消す（ほかの持ち主に移さない）。
-   - users_by_email（5282）: 集合を作成順に。password_owner_by_email（5299）: いまの持ち主がいなければなし、
-     いればパスワードを持つ最も早い持ち主、いなければいまの持ち主。email_owned_by_other（2009）: 集合で判定。
-   - 本番は import（batchCreate）で重複を受け入れる（allow_shared_email、identity_toolkit.rs 12904）。サインアップ・
-     管理者の作成・メールの変更は、ほかの持ち主がいれば EMAIL_EXISTS。
-   C版（femu_auth.c）は「いまの持ち主」の鍵 email/<addr>（auth_email_key）をそのまま持ち、重複を受け入れた import
-   のときだけ、それまでのいまの持ち主と取り込んだアカウントを emailown/<addr>/<uid>（値は記録の順番）に書く。
-   記録は消さない（古くなってよい）。読むときに、アカウントがあり、いまそのアドレスを持つものだけを数える。
-   RecordPrevious = FALSE は「それまでのいまの持ち主を記録しない」誤りの比較用（持ち主が1人消える）、
-   TakenByAll = FALSE は「使われているか」をいまの持ち主の鍵だけで判定する誤りの比較用。 *)
+(* Index when multiple accounts share an email address (strict profile). The reference (store.rs) tracks
+   local_ids_for_email (set of owners) and local_id_for_email (the "current" single owner):
+   - add_email_owner (2016-2023): add to the set and make current owner.
+   - remove_email_owner (2036-2051): remove from the set and clear current owner regardless of who was removed.
+   - users_by_email (5282): set in creation order. password_owner_by_email (5299): none if no current owner,
+     else earliest owner with a password, else current owner. email_owned_by_other (2009): checked against the set.
+   - Production allows duplicates on import (batchCreate, allow_shared_email, identity_toolkit.rs 12904). Sign-up,
+     admin create, and email change return EMAIL_EXISTS if another owner exists.
+   The C build (femu_auth.c) keeps the "current owner" key email/<addr> (auth_email_key) and, only on a duplicate-allowing
+   import, writes the previous current owner and the imported account to emailown/<addr>/<uid> (value = record sequence).
+   Records are never deleted (may go stale); reads count only accounts that exist and currently hold that address.
+   RecordPrevious = FALSE models the bug of not recording the previous current owner (one owner disappears);
+   TakenByAll = FALSE models the bug of checking EMAIL_EXISTS using only the current-owner key. *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Uids, MaxSeq, RecordPrevious, TakenByAll
@@ -19,16 +19,16 @@ CONSTANTS Uids, MaxSeq, RecordPrevious, TakenByAll
 None == "none"
 
 VARIABLES
-  live,      \* uid -> アカウントがあるか
-  has,       \* uid -> そのアドレスを持つか
-  pw,        \* uid -> パスワードを持つか
-  created,   \* uid -> 作成の順番（参照の sequence）
-  next,      \* 次の作成の順番
-  refOwners, \* 参照: 持ち主の集合
-  refActive, \* 参照: いまの持ち主
-  cActive,   \* C版: email/<addr> の値
-  cRec,      \* C版: emailown/<addr>/<uid> の記録（uid -> 順番、0 はなし）
-  cNext      \* C版: 記録の次の順番
+  live,      \* uid -> whether the account exists
+  has,       \* uid -> whether the account holds this address
+  pw,        \* uid -> whether the account has a password
+  created,   \* uid -> creation order (reference sequence)
+  next,      \* next creation order
+  refOwners, \* reference: set of owners
+  refActive, \* reference: current owner
+  cActive,   \* C: value of email/<addr>
+  cRec,      \* C: emailown/<addr>/<uid> records (uid -> sequence, 0 = absent)
+  cNext      \* C: next record sequence
 
 vars == <<live, has, pw, created, next, refOwners, refActive, cActive, cRec, cNext>>
 
@@ -58,14 +58,14 @@ Init ==
   /\ cRec = [u \in Uids |-> 0]
   /\ cNext = 1
 
-(* C版が持ち主と数えるもの: 記録があるか、いまの持ち主で、アカウントがあり、いまそのアドレスを持つ。 *)
+(* What the C build counts as an owner: recorded or current owner, account exists, and currently holds this address. *)
 COwners == {u \in Uids : (cRec[u] # 0 \/ cActive = u) /\ live[u] /\ has[u]}
 
 CTaken(self) == IF TakenByAll THEN \E u \in COwners : u # self ELSE cActive # None /\ cActive # self
 
 RefTaken(self) == \E u \in refOwners : u # self
 
-(* サインアップ・管理者の作成: アドレスがほかの持ち主のものなら EMAIL_EXISTS（両方で同じ判定のとき作る）。 *)
+(* Sign-up / admin create: EMAIL_EXISTS if another owner holds the address (create only when both agree). *)
 Create(u, withPw) ==
   /\ ~live[u]
   /\ next <= MaxSeq
@@ -81,7 +81,7 @@ Create(u, withPw) ==
   /\ cActive' = u
   /\ UNCHANGED <<cRec, cNext>>
 
-(* import: 重複を受け入れる。C版は、ほかの持ち主がいるときだけ、それまでのいまの持ち主と自分を記録する。 *)
+(* Import: allows duplicates. C records the previous current owner and itself only when another owner exists. *)
 Import(u, withPw) ==
   /\ ~live[u]
   /\ next <= MaxSeq
@@ -102,8 +102,8 @@ Import(u, withPw) ==
                /\ cNext' = IF prev = {} THEN cNext + 1 ELSE cNext + 2
        ELSE UNCHANGED <<cRec, cNext>>
 
-(* 削除: このアドレスを持つアカウントなら、参照は集合から外し、いまの持ち主を消す。C版は email/<addr> を消す
-   （auth_staged_remove_user）。記録は残る。別のアドレスのアカウントの削除はこのアドレスに触れない。 *)
+(* Delete: if the account holds this address, reference removes it from the set and clears current owner.
+   C deletes email/<addr> (auth_staged_remove_user); records remain. Deleting another address's account does not touch this one. *)
 Delete(u) ==
   /\ live[u]
   /\ live' = [live EXCEPT ![u] = FALSE]
@@ -115,7 +115,7 @@ Delete(u) ==
        ELSE UNCHANGED <<refOwners, refActive, cActive>>
   /\ UNCHANGED <<pw, created, next, cRec, cNext>>
 
-(* メールを別のアドレスへ変える: 参照は remove_email_owner と同じ。C版は古いアドレスの鍵を消す。 *)
+(* Change email to another address: reference matches remove_email_owner. C deletes the old address's key. *)
 MoveAway(u) ==
   /\ live[u] /\ has[u]
   /\ has' = [has EXCEPT ![u] = FALSE]
@@ -124,7 +124,7 @@ MoveAway(u) ==
   /\ cActive' = None
   /\ UNCHANGED <<live, pw, created, next, cRec, cNext>>
 
-(* メールをこのアドレスへ変える: ほかの持ち主がいれば EMAIL_EXISTS。 *)
+(* Change email to this address: EMAIL_EXISTS if another owner holds it. *)
 MoveHere(u) ==
   /\ live[u] /\ ~has[u]
   /\ ~RefTaken(u)
@@ -142,20 +142,20 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-(* 作成順で最も早い持ち主（集合が空でないとき）。 *)
+(* Earliest owner in creation order (when set is non-empty). *)
 Earliest(S, order) == CHOOSE x \in S : \A y \in S : order[x] <= order[y]
 
-(* 持ち主の集合が一致する（lookup の email）。 *)
+(* Owner sets match (lookup by email). *)
 OwnersAgree == COwners = refOwners
 
-(* 作成順が一致する: C版の記録の順番で並べても、参照の作成順と同じ。 *)
+(* Creation order matches: sorting by C's record sequence matches the reference creation order. *)
 OrderAgrees ==
   \A x, y \in COwners : (cRec[x] # 0 /\ cRec[y] # 0) => ((cRec[x] < cRec[y]) = (created[x] < created[y]))
 
-(* いまの持ち主が一致する（createAuthUri など、1人を引く経路）。 *)
+(* Current owner matches (single-user lookup paths such as createAuthUri). *)
 ActiveAgrees == (IF cActive # None /\ live[cActive] /\ has[cActive] THEN cActive ELSE None) = refActive
 
-(* パスワードのサインインが着く先が一致する。 *)
+(* Password sign-in target matches. *)
 RefPasswordOwner ==
   IF refActive = None THEN None
   ELSE LET withPw == {x \in refOwners : pw[x]} IN IF withPw = {} THEN refActive ELSE Earliest(withPw, created)
@@ -168,6 +168,6 @@ CPasswordOwner ==
 
 PasswordOwnerAgrees == CPasswordOwner = RefPasswordOwner
 
-(* 「使われているか」の判定が一致する（EMAIL_EXISTS）。 *)
+(* "Already in use" (EMAIL_EXISTS) decision matches. *)
 TakenAgrees == \A u \in Uids : CTaken(u) = RefTaken(u)
 =============================================================================

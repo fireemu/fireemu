@@ -64,7 +64,7 @@ Drop == /\ ~dropped
 
 Next == \/ \E i \in Ids : Create(i) \/ Build(i) \/ Delete(i)
         \/ Withdraw \/ Drop
-        \* 有界モデルの終端（MaxSeqに達した状態）は足踏みであってデッドロックではない。
+        \* Terminal state of the bounded model (MaxSeq reached) stutters rather than deadlocks.
         \/ UNCHANGED vars
 
 \* --- The C decision ---

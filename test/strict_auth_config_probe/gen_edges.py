@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""設定の値の境界（数の文字列、期間、真偽値、ドメイン、パスワード方針、MFA、地域コード、電話番号）と、
-continueUrlの許可ドメインの照合を確かめる要求列を書く。ミューテーションテストで残った変異を、参照実装の答えで殺すための表。
+"""Write a request sequence checking config value boundaries (numeric strings, durations, booleans,
+domains, password policy, MFA, region codes, phone numbers) and continueUrl allow-domain matching.
+Used to kill surviving mutants with answers from the reference implementation.
 
-使い方: gen_edges.py <requests.json>
+Usage: gen_edges.py <requests.json>
 """
 import json
 import sys

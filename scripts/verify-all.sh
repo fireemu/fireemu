@@ -1,14 +1,15 @@
 #!/bin/sh
-# 全検証レイヤを並列に実行し、結果をレイヤ順にまとめて出す。
+# Run all verification layers in parallel and print a summary in layer order.
 #
-#   sh scripts/verify-all.sh                キャッシュを使う（形式検証 + 単体 + サニタイザ + fuzz-replay + diff-test）
-#   sh scripts/verify-all.sh --no-cache     すべて検証し直す（リリース前・ツール更新後）
-#   sh scripts/verify-all.sh --conformance  上記に加え、外部適合性検査（conformance、参照バイナリ指定時は conformance-reference）を実行
-#   sh scripts/verify-all.sh --all          上記に加え、時間がかかる VM/全製品E2E 適合性検査（conformance-slow）も実行
-#   sh scripts/verify-all.sh --milestone    mainへのマージ前の全検証。diff-testの代わりに適合レポート全項目（diff-testと公開RESTを含む）と
-#                                           Linux GCCのビルドを流す。どの試験も1回だけ流れる。FEMU_REFERENCE_REPOとFEMU_FIREEMU_REFERENCEが要る
+#   sh scripts/verify-all.sh                cached (formal + unit + sanitizer + fuzz-replay + diff-test)
+#   sh scripts/verify-all.sh --no-cache     rerun everything (before release or after toolchain updates)
+#   sh scripts/verify-all.sh --conformance  also run external conformance checks (plus conformance-reference if ref binary set)
+#   sh scripts/verify-all.sh --all          also run slow VM/full-product E2E conformance checks (conformance-slow)
+#   sh scripts/verify-all.sh --milestone    full pre-merge verification: replaces diff-test with full conformance report
+#                                           (including diff-test and public REST) plus Linux GCC build. Each test runs once.
+#                                           Requires FEMU_REFERENCE_REPO and FEMU_FIREEMU_REFERENCE.
 #
-# 形式検証（PICT / TLA+ / SMT / F* / PAL / CBMC）は互いに独立なので同時に走らせる。
+# Formal layers (PICT / TLA+ / SMT / F* / PAL / CBMC) are independent and run concurrently.
 # The default build order is serial. An up-to-date CLI can also serve the differential oracle while sanitizer checks run.
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -59,7 +60,7 @@ kill_tree() {
   kill -TERM "$1" 2>/dev/null || true
 }
 
-# 終了・中断時に、走っている層（とその下の検証プロセス）を残さず止める。
+# On exit/interrupt, stop all running layers and their child verification processes.
 cleanup() {
   trap - EXIT INT TERM
   for pid in $pids; do
@@ -128,7 +129,7 @@ run_make_chain() {
   fi
 }
 
-# 重い層に並列度を譲るため、同時に走る層の数だけ各層の並列度を控えめにする。
+# Keep per-layer concurrency modest since multiple layers run simultaneously.
 FEMU_VERIFY_JOBS=${FEMU_VERIFY_JOBS:-6}
 export FEMU_VERIFY_JOBS
 

@@ -253,7 +253,7 @@ def main():
             if reference is not None:
                 previous = execute(workspace, reference, mode, initial, retry, wait_state)
                 assert current.returncode == previous.returncode
-                assert re.sub(r"（[0-9]+秒）", "（0秒）", current.stdout) == previous.stdout
+                assert re.sub(r"\([0-9]+s\)", "(0s)", current.stdout) == previous.stdout
                 normalize = lambda output: re.sub(r"\([0-9]+\)(?= MallocStackLogging:)", "(PID)", output)
                 assert normalize(current.stderr) == normalize(previous.stderr)
             print(f"{mode} {initial} {retry} {wait_state} width={width}: passed")

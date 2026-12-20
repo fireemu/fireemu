@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""prove-kernel.py の選び方を、本物の scripts/verify-pal.sh の登録で確かめる（F*は動かさない）。"""
+"""Verify prove-kernel.py selection against the real scripts/verify-pal.sh registry (without running F*)."""
 
 from pathlib import Path
 import subprocess
@@ -28,7 +28,7 @@ def main():
     original = LAUNCHER.read_text()
     with tempfile.TemporaryDirectory() as name:
         tmp = Path(name)
-        # femu_auth_scan.h は femu_svc_ascii.h と femu_svc_decimal.h を読む。その2つのカーネルが依存に入り、関係ないものは入らない。
+        # femu_auth_scan.h includes femu_svc_ascii.h and femu_svc_decimal.h; those two become dependencies, unrelated kernels do not.
         result, chosen = select(tmp, "femu_auth_scan", stamps="femu_auth_scan@aa.ok\nfemu_svc_ascii@bb.ok\nother@cc.ok\n")
         assert result.returncode == 0, result.stderr
         assert chosen["femu_auth_scan"] == "target", chosen
@@ -36,14 +36,14 @@ def main():
         assert chosen.get("femu_svc_decimal") == "dependency", chosen
         assert "femu_wire_scalar" not in chosen, chosen
         copy = (tmp / "copy.sh").read_text()
-        # 登録の外は1バイトも変えない（スクリプトIDが $0 の verify-pal.sh から計算されるため）。
+        # Bytes outside the registry must not change (script ID is computed from verify-pal.sh at $0).
         assert outside(copy) == outside(original)
         registered = [line.split('"')[1] for line in copy.splitlines() if line.startswith("verify_kernel ")]
         assert sorted(registered) == sorted(chosen), (registered, chosen)
-        # 名指したカーネルの証跡は使わせない。依存と無関係の証跡は残す。
+        # Exclude the named kernel's stamp; keep dependency and unrelated stamps.
         assert (tmp / "stamps").read_text().split() == ["femu_svc_ascii@bb.ok", "other@cc.ok"]
 
-        # 継続行（\\）で書いた登録もそのまま写す。
+        # Entries written with continuation lines (\\) are copied verbatim.
         result, chosen = select(tmp, "femu_utf8")
         assert result.returncode == 0, result.stderr
         copy = (tmp / "copy.sh").read_text()
@@ -52,18 +52,18 @@ def main():
         entry = entry[:entry.index("\n", entry.index("\n") + 1) + 1]
         assert entry.endswith("\n") and "\\\n" in entry and entry in copy, entry
 
-        # --add は、その関数を証明するカーネルを足す。
+        # --add includes the kernel proving that function.
         result, chosen = select(tmp, "femu_wire_scalar", "--add", "femu_svc_lower")
         assert result.returncode == 0, result.stderr
         assert chosen.get("femu_svc_ascii") == "dependency", chosen
 
-        # --translate-only は計画と証明を外し、成功の要約も出さない。
+        # --translate-only strips planning and proving and omits the success summary.
         result, chosen = select(tmp, "femu_auth_scan", "--translate-only")
         assert result.returncode == 0, result.stderr
         copy = (tmp / "copy.sh").read_text()
         assert "schedule_kernels" not in copy[copy.index(END):] and "femu_finish" not in copy[copy.index(END):]
 
-        # 登録されていないラベル、どのカーネルも証明しない関数は拒む。
+        # Reject unregistered labels and functions proved by no kernel.
         result, _ = select(tmp, "no_such_kernel")
         assert result.returncode != 0 and "not registered" in result.stderr
         result, _ = select(tmp, "femu_auth_scan", "--add", "no_such_function")

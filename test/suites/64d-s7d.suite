@@ -1,4 +1,4 @@
-# Storage参照テストの移植D群（test/test_s7D.inc）。
+# Storage reference test ports, group D (test/test_s7D.inc).
 test_s7d_range_corpus
 test_s7d_cap_admit_paths
 test_s7d_s9_replay_strict

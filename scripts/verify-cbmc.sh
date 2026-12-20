@@ -113,7 +113,7 @@ cbmc_bin=${CBMC_EXE:-$(command -v cbmc 2>/dev/null || echo /opt/homebrew/bin/cbm
 cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
 
 # Targeted Model Checking (TMC: /Users/tk/work/targeted-model-checking/tmc).
-# FEMU_MODEL_CHECKER は auto（既定: TMC優先・UNKNOWN/未対応フラグ時CBMCフォールバック）/ tmc / cbmc。
+# FEMU_MODEL_CHECKER is auto (default: prefer TMC, fall back to CBMC on UNKNOWN/unsupported flags) / tmc / cbmc.
 checker_pref=${FEMU_MODEL_CHECKER:-auto}
 tmc_bin=""
 find_tmc() {
@@ -150,9 +150,9 @@ if [ -n "$tmc_bin" ]; then
 fi
 
 
-# 外部CDCL SATソルバ。FEMU_CBMC_SOLVER は auto（既定）/ cadical / kissat / builtin。
-# autoでは heavy=1 のハーネスだけを外部ソルバへ回し、軽いハーネスは内蔵MiniSATで解く
-# （小さいCNFではDIMACSの受け渡しとプロセス起動の方が高くつく）。
+# External CDCL SAT solver. FEMU_CBMC_SOLVER is auto (default) / cadical / kissat / builtin.
+# Under auto, only heavy=1 harnesses use the external solver; lighter ones use built-in MiniSAT
+# (DIMACS transfer and process startup cost more on small CNFs).
 solver_pref=${FEMU_CBMC_SOLVER:-auto}
 ext_solver_bin=""
 solver_id="builtin-minisat2"
@@ -260,7 +260,7 @@ run_cbmc() {
 
 FEMU_CBMC_MATCHED=","
 
-# harness <src> <fn> <heavy 0|1> <追加の-Dフラグ> <CBMC引数>
+# harness <src> <fn> <heavy 0|1> <extra -D flags> <CBMC args>
 harness() {
   src=$1
   fn=$2
@@ -290,10 +290,9 @@ harness() {
       fi ;;
   esac
 
-  # キャッシュキー: CBMCの版・ソルバ・全フラグ・関数名と、このハーネスの-Dフラグで
-  # プリプロセスした翻訳単位（取り込んだ実装とヘッダをすべて含む）のSHA-256。
-  # プリプロセスに失敗したらキーを作らずに止める（途中までの出力からキーを作ると、
-  # ソースを変えても同じキーになり得る）。
+  # Cache key: SHA-256 of CBMC version, solver, flags, function name, and the translation unit preprocessed with
+  # this harness's -D flags (including all included sources/headers). Abort if preprocessing fails rather than
+  # deriving a key from truncated output.
   pp_file="$FEMU_SCRATCH/pp_${fn}.i"
   # shellcheck disable=SC2086
   if ! "$cc_pre" -E -P $INC_FLAGS $extra_cpp "$src" >"$pp_file"; then
@@ -316,9 +315,9 @@ FEMU_SUMMARY_RE='^(\*\* [0-9]+ of [0-9]+ failed|(PASS|HIT|FAIL|UNKNOWN) )'
 }
 
 register_harnesses() {
-# femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
+# femu-registry-begin: Between here and femu-registry-end is only harness registration. Each entry's cache key includes its own args and inputs, so this block is excluded from the script ID (adding one entry preserves other stamps).
 
-# 所要時間の長いものから投入する（全体の実時間は最長ハーネスで決まる）。
+# Submit longest-running harnesses first (wall time is governed by the longest harness).
 BTREE_UPSERT_ARGS="--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
 BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get_attached.0:1,femu_btree_upsert_attached.0:1 --unwind 6"
 # One two-key leaf per Storage family. Keep the full key comparison and unwind checks on every path.
@@ -660,9 +659,8 @@ harness verification/cbmc/verify_ps_rest_unsigned.c proof_ps_rest_unsigned_admis
 harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_attempt_limit 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
 harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_project_number 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
 
-# 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
-# 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める
-# （理由と保証範囲は verify_functions.c のコメントを参照）。
+# Two-phase Outbox reservation (includes femu_functions.c with small bounds). Bounded per-operation scenario proofs;
+# each harness starts from a staged state built with constant-size heap objects (see verify_functions.c for scope).
 TWO_PHASE_CPP="-DCBMC_LINK_FUNCTIONS_C \
 -DFEMU_FN_ACTIVE_INIT_CAP=2U -DFEMU_FN_TX_INIT_CAP=1U \
 -DFEMU_FN_MAX_ACTIVE_RECORDS=2U -DFEMU_FN_MAX_HISTORY_RECORDS=2U \

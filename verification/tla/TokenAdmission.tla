@@ -1,22 +1,21 @@
 ---------------------------- MODULE TokenAdmission ----------------------------
-(* Cloud StorageとFirestoreがIDトークンを受けるかどうかの判定と、Auth側の状態変化（テナントの削除・復元・リセット、
-   アカウントの無効化・削除）が交互に起きるときの不変条件。native/services/femu_bearer.c と femu_auth_view.c の
-   設計を写す:
-   - トークンは発行時の範囲（プロジェクトか、1つのテナント）と期（セッションのepoch。署名するセッションでは署名鍵の
-     世代。リセットと復元のたびに進む）を持つ。
-   - Storage（参照 storage.rs principal_or_message、jwt.rs verify_for_project）: テナントのトークンはテナントが
-     今あること、期が今の期であること、トークンの範囲の店にアカウントがあり無効でないこと。
-   - Firestore（参照 rules.rs、jwt.rs verify_firestore_rules_token・…_of_removed_tenant）: 期が今の期であること、
-     テナントのトークンはテナントがあるか、この実行で削除されたものであること。アカウントは見ない。
-   - サービスは単一スレッドで、判定は要求の中で店を直接読む（femu_auth_view.c は写しを持たない）。したがって
-     判定は1つの原子的な遷移になる（Atomic = TRUE）。
-   Atomic = FALSE は、状態を先に読み（Read）、あとで判定する（Decide）設計の比較用。間にテナントの削除や
-   アカウントの無効化が挟まると、古い状態で通す窓ができる（StorageAdmitsOnlyLive が破れる）。
-   StorageRoutesTenant = FALSE は、Storageがテナントの存在とテナントのアカウントを見ない設計（修正前の実装）の
-   比較用で、削除済みテナントのトークンや、無効化されたテナントのアカウントのトークンが通る。
-   対象はstrictプロファイル（mockトークンを受けない判定）。SDKのmockトークンは範囲も期も持たないので、この
-   モデルの外にある（jwt.rs mock_fallback）。状態空間を有界にするため、通した判定は直近の1件（last）だけを持ち、
-   読みの持ち越しも1件までとする。不変条件は各判定の直後の状態で確かめるので、直近の1件で全判定を見たことになる。 *)
+(* Invariants when Cloud Storage / Firestore ID token admission interleaves with Auth state changes (tenant delete,
+   restore, reset; account disable, delete). Mirrors native/services/femu_bearer.c and femu_auth_view.c:
+   - Tokens carry their issuance scope (project or one tenant) and epoch (session epoch; signing key generation in
+     signed sessions; advances on every reset/restore).
+   - Storage (reference storage.rs principal_or_message, jwt.rs verify_for_project): tenant tokens require a live tenant,
+     matching epoch, and an existing enabled account in the token's scope store.
+   - Firestore (reference rules.rs, jwt.rs verify_firestore_rules_token / ..._of_removed_tenant): matching epoch;
+     tenant tokens require the tenant to exist or have been deleted in this run. Does not check accounts.
+   - The service is single-threaded and checks read the store directly inside the request (femu_auth_view.c holds no copy),
+     so each check is a single atomic transition (Atomic = TRUE).
+   Atomic = FALSE compares against reading state first (Read) and deciding later (Decide), opening a window where tenant
+   deletion or account disablement lets stale state pass (violates StorageAdmitsOnlyLive).
+   StorageRoutesTenant = FALSE compares against the pre-fix design where Storage ignored tenant existence and tenant
+   accounts, admitting tokens for deleted tenants or disabled tenant accounts.
+   Scope is the strict profile (mock tokens rejected). SDK mock tokens carry no scope or epoch and are outside this model
+   (jwt.rs mock_fallback). To bound state space, only the latest admission (last) and at most one pending read are stored;
+   invariants inspect immediately after each decision, covering all admissions. *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS MaxEpoch, Atomic, StorageRoutesTenant
@@ -55,14 +54,14 @@ Init ==
   /\ pending = None
   /\ last = None
 
-(* --- Authの状態変化 --- *)
+(* --- Auth state changes --- *)
 
 CreateTenant ==
   /\ tenant = "unknown"
   /\ tenant' = "live"
   /\ UNCHANGED <<acct, epoch, snap, tokens, pending, last>>
 
-(* 削除はテナントのアカウントも消す（tn/<id>/ の鍵）。 *)
+(* Deletion also removes the tenant's accounts (tn/<id>/ keys). *)
 DeleteTenant ==
   /\ tenant = "live"
   /\ tenant' = "deleted"
@@ -81,7 +80,7 @@ SetAccount(s, to) ==
   /\ acct' = [acct EXCEPT ![s] = to]
   /\ UNCHANGED <<tenant, epoch, snap, tokens, pending, last>>
 
-(* サインイン: 有効なアカウントに、今の期のトークンを出す。 *)
+(* Sign-in: issue a token for the current epoch to an active account. *)
 Issue(s) ==
   /\ HasStore(s) /\ acct[s] = "active"
   /\ tokens' = tokens \cup {[scope |-> s, ep |-> epoch]}
@@ -92,7 +91,7 @@ Checkpoint ==
   /\ snap' = [taken |-> TRUE, tenant |-> tenant, acct |-> acct]
   /\ UNCHANGED <<tenant, acct, epoch, tokens, pending, last>>
 
-(* リセット: 店は空になり、期が進む。発行済みのトークンは利用者の手元に残る。 *)
+(* Reset: store becomes empty and epoch advances. Issued tokens remain with clients. *)
 Reset ==
   /\ epoch < MaxEpoch
   /\ epoch' = epoch + 1
@@ -100,7 +99,7 @@ Reset ==
   /\ acct' = [s \in Scopes |-> "gone"]
   /\ UNCHANGED <<snap, tokens, pending, last>>
 
-(* 復元: チェックポイント時点の店に戻り（削除済みのテナントが生き返ることもある）、期が進む。 *)
+(* Restore: restore the checkpoint store (may revive deleted tenants) and advance epoch. *)
 Restore ==
   /\ snap.taken /\ epoch < MaxEpoch
   /\ epoch' = epoch + 1
@@ -108,7 +107,7 @@ Restore ==
   /\ acct' = snap.acct
   /\ UNCHANGED <<snap, tokens, pending, last>>
 
-(* --- 判定 --- *)
+(* --- Decisions --- *)
 
 Now == [tenant |-> tenant, acct |-> acct, epoch |-> epoch]
 SeenOf(t) == [tenant |-> tenant, acct |-> acct[t.scope], epoch |-> epoch]
@@ -126,14 +125,14 @@ FirestoreAdmits(t, seen) ==
 
 Admits(t, product, seen) == IF product = "storage" THEN StorageAdmits(t, seen) ELSE FirestoreAdmits(t, seen)
 
-(* 実装: 店を読んで、その場で決める。 *)
+(* Implementation: read store and decide immediately. *)
 Verify(t, product) ==
   /\ Atomic
   /\ t \in tokens
   /\ last' = IF Admits(t, product, SeenOf(t)) THEN [tok |-> t, product |-> product, at |-> SeenOf(t)] ELSE None
   /\ UNCHANGED <<tenant, acct, epoch, snap, tokens, pending>>
 
-(* 比較用: 読んだ状態を持ち越して、あとで決める。 *)
+(* Comparison: carry over read state and decide later. *)
 Read(t, product) ==
   /\ ~Atomic
   /\ t \in tokens /\ pending = None
@@ -154,31 +153,30 @@ Next ==
   \/ \E s \in Scopes : CreateAccount(s) \/ Issue(s) \/ SetAccount(s, "disabled") \/ SetAccount(s, "active") \/ SetAccount(s, "gone")
   \/ \E t \in Tokens, product \in Products : Verify(t, product) \/ Read(t, product)
   \/ Decide
-  (* 期の上限に達して操作が尽きた状態は終端であってデッドロックではない。 *)
+  (* Terminal state where epoch reached its bound and operations are exhausted stutters rather than deadlocks. *)
   \/ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
-(* 直近の判定が通したもの（無ければ空）。 *)
+(* Most recent admitted decision (empty if none). *)
 Admitted == IF last = None THEN {} ELSE {last}
 
-(* Storageが通したとき、その時点で: 期はトークンの期、テナントのトークンならテナントは今あり、
-   トークンの範囲のアカウントは有効。 *)
+(* When Storage admits a token: epoch matches token epoch; for tenant tokens, tenant is live; account in scope is active. *)
 StorageAdmitsOnlyLive ==
   \A a \in Admitted : a.product = "storage" =>
     /\ a.tok.ep = a.at.epoch
     /\ a.tok.scope = "tenant" => a.at.tenant = "live"
     /\ a.at.acct = "active"
 
-(* Firestoreが通したとき、その時点で: 期はトークンの期、テナントのトークンならテナントは未知ではない。 *)
+(* When Firestore admits a token: epoch matches token epoch; for tenant tokens, tenant is not unknown. *)
 FirestoreAdmitsOnlyThisEpoch ==
   \A a \in Admitted : a.product = "firestore" =>
     /\ a.tok.ep = a.at.epoch
     /\ a.tok.scope = "tenant" => a.at.tenant # "unknown"
 
-(* リセット・復元より前のトークンは、どちらの製品でも通らない。 *)
+(* Tokens from before reset/restore are never admitted by either product. *)
 NoTokenOfAnEarlierEpoch == \A a \in Admitted : a.tok.ep = a.at.epoch
 
-(* 到達可能性の確認用（成り立たないことを確かめる）: Storageがテナントのトークンを通す列がある。 *)
+(* Reachability check (expected to be violated): there is a trace where Storage admits a tenant token. *)
 StorageNeverAdmitsTenant == \A a \in Admitted : ~(a.product = "storage" /\ a.tok.scope = "tenant")
 =============================================================================

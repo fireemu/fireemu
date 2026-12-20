@@ -76,7 +76,7 @@ def main():
         ("long word in group x1, 4M", "^(" + "a" * 4100000 + "){1}$"),
         ("many small groups", "^" + "(a|b)" * 4990 + "$"),
         ("many small groups floating", "(a|b){0,2}" * 800),
-        # RTDB-12bの検証役が見つけた、ソートが重い形（全域クラスの回数指定の入れ子）。
+        # Sort-heavy shapes found by the RTDB-12b verifier (nested repetitions over wildcard classes).
         ("nested counts .{1,20}{5,570}", ".{1,20}{5,570}$"),
         ("nested counts .{1,50}{5,570}", ".{1,50}{5,570}$"),
         ("nested counts .{1,1000}{5,570}", ".{1,1000}{5,570}$"),

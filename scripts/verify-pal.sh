@@ -27,7 +27,7 @@ INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Ina
 PAL_CPP="-DC2PULSE -DFEMU_SCALAR_SCANS"
 FSTAR_FLAGS="--report_assumes error --z3rlimit 40 --warn_error -241-247-271-288"
 
-# ツール識別子: palバイナリ、PALのPulseサポートライブラリ、F*の版。
+# Tool identity: pal binary, PAL Pulse support library, and F* version.
 TOOL_ID=$(
   {
     cat "$pal" scripts/check-pal-diagnostics.py
@@ -45,7 +45,7 @@ run_kernel() {
   label=$1
   shift 1
   out="$FEMU_SCRATCH/$label"
-  # --no-cache のときは既存の .checked も使わず、空のディレクトリから検証し直す。
+  # Under --no-cache, ignore existing .checked files and reverify from an empty directory.
   mod_cache="$FEMU_CACHE_DIR/fstar_$label"
   if [ "$FEMU_NO_CACHE" = "1" ]; then
     mod_cache="$FEMU_SCRATCH/checked_$label"
@@ -115,10 +115,10 @@ run_kernel() {
   echo "pal-summary: $kernels kernels"
 }
 
-# verify_kernel <label> <src> <fn...>: 翻訳単位ごとに1ジョブ。
-# c2pulse変換は数十ミリ秒なので毎回ここで実行し、生成されたPulseモジュールの内容をキャッシュキーにする。
-# 同じ翻訳単位のカーネル以外の部分（サービス実装など）を変えてもキーは変わらない。
-# F*の .checked はモジュール別の --cache_dir に置き、並列ジョブが同じファイルを書き合わないようにする。
+# verify_kernel <label> <src> <fn...>: one job per translation unit.
+# c2pulse takes tens of milliseconds, so always run it and key the cache on the generated Pulse modules.
+# Changes outside the kernel (e.g., service code) in the same translation unit leave the key unchanged.
+# Put F* .checked files in a per-module --cache_dir so parallel jobs never contend on the same file.
 verify_kernel() {
   label=$1
   src=$2
@@ -176,7 +176,7 @@ schedule_kernels() {
 }
 
 FEMU_SUMMARY_RE='^pal-summary:'
-# femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
+# femu-registry-begin: Between here and femu-registry-end is only verification registration. Each entry's cache key includes its own args and inputs, so this block is excluded from the script ID (adding one entry preserves other stamps).
 
 verify_kernel "femu_wire_scalar" "native/wire/femu_wire.c" ascii_tolower host_hexdig host_reg_char is_tchar hex_digit_value hex_val http1_skip_ows http1_token_end wire_append_10 wire_append_16 wire_delimiter ipv6_group_end ipv4_append percent_pair
 verify_kernel "femu_ps_pb_wire_scalar" "native/pubsub/femu_ps_pb_wire.c" kind_is_varint kind_wire card_is_list kind_is_bytes kind_is_number kind_is_message pb_field_end

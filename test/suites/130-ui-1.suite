@@ -1,4 +1,4 @@
-# UI-1: Emulator UIのサーバ側（埋め込み資産、ブラウザ方針、データ・制御ポートへの転送）（test/test_ui_1.inc）。
+# UI-1: Emulator UI server side (embedded assets, browser policies, forwarding to data/control ports) (test/test_ui_1.inc).
 test_ui_1_asset_resolve
 test_ui_1_pure_checks
 test_ui_1_root_redirect

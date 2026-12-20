@@ -1,4 +1,4 @@
-# Auth strict 7: 名前付きセッションのAuthストアと期、第2要素のあるアカウントのIdPリンク（test/test_strict_auth_7.inc）。
+# Auth strict 7: named session Auth store and epochs, and IdP linking for accounts with a second factor (test/test_strict_auth_7.inc).
 test_strict_auth_7_epoch_claim
 test_strict_auth_7_probe_pict
 test_strict_auth_7_cross_session

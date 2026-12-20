@@ -101,7 +101,7 @@ Next ==
   \/ \E s \in Sessions, c \in Caller, d \in {"none", "match", "mismatch"} : Start(s, c, d)
   \/ \E s \in Sessions, c \in Caller : Append(s, c) \/ Finalize(s, c) \/ Cancel(s, c)
   \/ Rotate
-  (* 全セッションが終わりエポックも上限に達した状態は終端であってデッドロックではない。 *)
+  (* Terminal state where all sessions have ended and epoch reached its bound stutters rather than deadlocks. *)
   \/ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars

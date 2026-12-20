@@ -27,7 +27,7 @@ for arg in $FEMU_REST_ARGS; do
   esac
 done
 
-# --no-cache のときは既存の .checked も使わず、空のディレクトリから検証し直す。
+# Under --no-cache, ignore existing .checked files and reverify from an empty directory.
 CHECKED_DIR=$FEMU_CACHE_DIR
 if [ "$FEMU_NO_CACHE" = "1" ]; then
   CHECKED_DIR="$FEMU_SCRATCH/checked"
@@ -38,8 +38,8 @@ FSTAR_FLAGS="--report_assumes error --z3rlimit 30 --warn_error -288"
 KRML_FLAGS="-minimal -drop Prims -ftail-calls"
 TOOL_ID=$({ "$fstar" --version 2>/dev/null || true; "$krml" -version 2>/dev/null || true; cat "$krml"; } | femu_sha256_stdin)
 
-# モジュール1つの検証と、（抽出対象があれば）無改変KaRaMeL抽出と生成物の差分ゼロ検査。
-# F*モジュール同士は依存しないので、モジュール単位で並列に実行できる。
+# Verify one module and (if extraction entries are given) run unmodified KaRaMeL extraction and zero-diff check.
+# F* modules are independent and can run in parallel.
 run_module() {
   module=$1
   dest=$2
@@ -98,7 +98,7 @@ module() {
   if [ "$update" = "1" ]; then
     digest="-"
   else
-    # キャッシュキー: ツール・フラグ・エントリ一覧・証明ソース・コミット済みの抽出物。
+    # Cache key: tools, flags, entry list, proof source, and committed extraction.
     digest=$(
       {
         printf 'tool=%s\nfstar=%s\nkrml=%s\ndest=%s\nentries=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$KRML_FLAGS" "$dest" "$*"
@@ -113,7 +113,7 @@ module() {
 }
 
 FEMU_SUMMARY_RE='^fstar-summary:'
-# femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
+# femu-registry-begin: Between here and femu-registry-end is only verification registration. Each entry's cache key includes its own args and inputs, so this block is excluded from the script ID (adding one entry preserves other stamps).
 
 module FemuOrderSpec
 module FemuBTreeSpec

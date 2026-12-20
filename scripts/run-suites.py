@@ -160,7 +160,7 @@ def run(bin_path, leaks, groups, jobs, directory, processes):
             _, status = processes.wait()
             data = log.read_bytes()
             if status == 0 and COMPLETED.search(data):
-                print(f"run-suites: {group.stem} は単独で流し直すと通った（同時実行の負荷による失敗として扱わない）",
+                print(f"run-suites: {group.stem} passed when rerun alone (not treated as failure under parallel load)",
                       file=sys.stderr)
             else:
                 again.append(group)
@@ -168,10 +168,10 @@ def run(bin_path, leaks, groups, jobs, directory, processes):
         failed = again
     processes.check_interrupt()
     if failed:
-        print("run-suites: 失敗したグループ: " + " ".join(group.stem for group in failed), file=sys.stderr)
+        print("run-suites: failed groups: " + " ".join(group.stem for group in failed), file=sys.stderr)
         return 1
-    label = "テスト（リークなし）" if leaks else "テスト"
-    print(f"run-suites: {len(groups)}グループの{label}がすべて通った（{int(time.time()) - started}秒）")
+    label = "tests (no leaks)" if leaks else "tests"
+    print(f"run-suites: all {len(groups)} groups passed {label} ({int(time.time()) - started}s)")
     return 0
 
 

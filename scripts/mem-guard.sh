@@ -1,11 +1,11 @@
 #!/bin/sh
-# Mac用のメモリの見張り番。証明や検査の重いプロセス（z3、fstar.exe、テストの実行ファイル、cbmc、clang）が1つで
-# 上限を超えたら、または機械全体の空きが下限を切ったらその中で最大のものを、PIDとプロセス名を確かめてSIGTERM
-# （5秒後に残っていればSIGKILL）で止める。macOSでは ulimit -v が効かず、systemd-run のような上限もないため。
-# 2026-12-18、並行レーンの証明とASanの検査が重なった頃にMacがメモリ不足でハングした（原因は特定できていない）。
+# Memory watchdog for macOS. Verifies PID and process name before sending SIGTERM (SIGKILL after 5s) to any heavy
+# proof/check process (z3, fstar.exe, test binaries, cbmc, clang) exceeding the per-process limit, or the largest one
+# when system-wide free memory drops below the floor. Needed because ulimit -v and systemd-run do not apply on macOS.
+# On 2026-12-18 the Mac hung from OOM while parallel proof lanes and ASan checks overlapped (root cause unconfirmed).
 #
-# 使い方: sh scripts/mem-guard.sh   （止めるまで回る。ログは ~/.claude/logs/femu-mem-guard.log）
-#   FEMU_GUARD_PROC_GB（既定16）、FEMU_GUARD_MIN_LEVEL（kern.memorystatus_level の下限、既定25）
+# Usage: sh scripts/mem-guard.sh   (runs until stopped; logs to ~/.claude/logs/femu-mem-guard.log)
+#   FEMU_GUARD_PROC_GB (default 16), FEMU_GUARD_MIN_LEVEL (minimum kern.memorystatus_level, default 25)
 set -u
 limit_kb=$(( ${FEMU_GUARD_PROC_GB:-16} * 1048576 ))
 min_level=${FEMU_GUARD_MIN_LEVEL:-25}

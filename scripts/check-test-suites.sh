@@ -1,9 +1,9 @@
 #!/bin/sh
-# sortとcommを、言語設定によらず同じ順で比べる（日本語のLinuxでは順が変わる）。
+# Force locale-independent ordering for sort and comm (Japanese Linux locales change collation order).
 export LC_ALL=C
-# test/suites/*.suiteが、test/test_main.cの全スイートをちょうど1回ずつ含むことを確かめる。
-# tmtcのファイル別テスト選択はこのファイル群だけを実行するので、漏れたスイートは変異の判定に使われなくなる。
-# 使い方: sh scripts/check-test-suites.sh [テストバイナリ]（既定はbuild/test_main）
+# Verify that test/suites/*.suite contains every suite from test/test_main.c exactly once.
+# tmtc's per-file test selection runs only these manifests, so omitted suites never judge mutants.
+# Usage: sh scripts/check-test-suites.sh [test binary] (default: build/test_main)
 set -eu
 cd "$(dirname "$0")/.."
 bin=${1:-./build/test_main}

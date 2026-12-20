@@ -105,7 +105,7 @@ else
   echo "[smt] No PulseEquiv: the femu_simd_any_* scans are not proved in this run" >&2
   schedule_smt "verification/smt/verify_simd_equiv.smt2" 5
 fi
-# 重い順に並べる（先に投入したジョブほど早く走り始める）。
+# Order heaviest first so long jobs start earliest.
 schedule_smt "verification/smt/verify_number_order_equiv.smt2" 6
 schedule_smt "verification/smt/verify_fs_exact_sum.smt2" 3
 schedule_smt "verification/smt/verify_crypto_equiv.smt2" 8

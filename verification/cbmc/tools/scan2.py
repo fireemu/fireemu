@@ -1,5 +1,5 @@
-# 構造体要素のメンバ配列（field-sensitiveな X[[n]]..m、またはその要素を並べた配列リテラル）に
-# 非定数の添字（単一の [ ]）や WITH [ ] が付いている箇所を列挙する
+# List places where a struct-element member array (field-sensitive X[[n]]..m, or an array literal of its elements)
+# is indexed with a non-constant subscript (single [ ]) or WITH [ ].
 import re, sys, collections
 norm = re.compile(r'!0@\d+#\d+|#\d+|!0@\d+')
 memlit = re.compile(r'^\{ [^{}]*\[\[\d+\]\]\.\.\w+\[\[\d+\]\]')

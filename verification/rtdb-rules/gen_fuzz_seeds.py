@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""ファズターゲットrtdb_rules（test/fuzz/fuzz_targets.c）の種を、記録済みのファイルから作る。
+"""Generate seeds for the rtdb_rules fuzz target (test/fuzz/fuzz_targets.c) from recorded files.
 
     python3 verification/rtdb-rules/gen_fuzz_seeds.py test/fuzz/corpus/rtdb_rules
 
-種の形: 先頭1バイトが包み方（0=ファイルそのまま、1=`.read`の式、2=正規表現の本体、3=`$w`の`.validate`の式）、
-次の1バイトが確保を失敗させる回（0=失敗させない）、残りが本体。test/data/rtdb/rules-load-cases.tsvの全行
-（敵対的な入力と境界）と、rules-load-records.tsvから種類ごとに数行をファイルのまま入れ、式と正規表現の短い例を足す。
-出力のディレクトリは作り直す。"""
+Seed format: byte 0 is the wrapper mode (0=raw file, 1=`.read` expression, 2=regex body, 3=`$w` `.validate` expression),
+byte 1 is the allocation-failure index (0=no failure), and the rest is the payload. Includes every row from
+test/data/rtdb/rules-load-cases.tsv (adversarial inputs and boundaries), several rows per kind from rules-load-records.tsv
+as raw files, plus short expression and regex examples. Recreates the output directory."""
 import hashlib
 import os
 import re

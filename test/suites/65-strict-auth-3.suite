@@ -1,4 +1,4 @@
-# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
 test_strict_auth_3_reset_keeps_tenant_history
 test_strict_auth_3_restore_keeps_tenant_history
 test_strict_auth_3_pwhash_digests
