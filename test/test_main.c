@@ -31411,6 +31411,10 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_cov_eventarc.inc"
 #include "test_cov_hub_ui.inc"
 #include "test_cov_auth_providers.inc"
+#include "test_cov_config.inc"
+#include "test_cov_functions_rt.inc"
+#include "test_cov_hosting_rc.inc"
+#include "test_cov_rtdb_ws_ea.inc"
 
 /* A latest BatchGet returns a read time without reserving the next commit timestamp. */
 static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(void) {
@@ -31957,7 +31961,11 @@ void test_google_json(void);
   FEMU_TEST_SUITES_COV_MANAGED_EXPORT(X) \
   FEMU_TEST_SUITES_COV_EVENTARC(X) \
   FEMU_TEST_SUITES_COV_HUB_UI(X) \
-  FEMU_TEST_SUITES_COV_AUTH_PROVIDERS(X)
+  FEMU_TEST_SUITES_COV_AUTH_PROVIDERS(X) \
+  FEMU_TEST_SUITES_COV_CONFIG(X) \
+  FEMU_TEST_SUITES_COV_FUNCTIONS_RT(X) \
+  FEMU_TEST_SUITES_COV_HOSTING_RC(X) \
+  FEMU_TEST_SUITES_COV_RTDB_WS_EA(X)
 
 typedef struct {
   const char *name;
