@@ -22,6 +22,7 @@ static bool saml_certificate_text_ok(_array const uint8_t *bytes, size_t len)
 #ifndef C2PULSE
 #include "femu_auth_internal.h"
 #include "femu_auth_saml_store.h"
+#include "femu_auth_pair_scan.h"
 #include "femu_rtdb_rest.h"
 
 /* Management configuration only. Certificates are stored as text, as in Rust's parse_saml and patch_saml. */
@@ -30,6 +31,7 @@ static bool saml_certificate_text_ok(_array const uint8_t *bytes, size_t len)
 #define SAML_ID_BYTES 128U
 
 static const char kSamlPrefix[] = "saml/";
+#define SAML_KEY_PREFIX_BYTES (sizeof(kSamlPrefix) - 1U)
 static const char kSamlEnd[] = "saml0";
 
 typedef struct {
@@ -114,30 +116,11 @@ bool auth_saml_config_drop(femu_cow_btree_t *staged) {
   return ok;
 }
 
-static bool saml_eq(femu_slice_t s, const char *name) {
-  return femu_slice_eq(s, femu_slice_from_cstr(name));
-}
 
 static const femu_json_val_t *saml_member(const femu_json_val_t *obj, const char *name) {
   return femu_json_object_get(obj, femu_slice_from_cstr(name));
 }
 
-static bool saml_valid_id(femu_slice_t id) {
-  if (id.len <= 5U || id.len > SAML_ID_BYTES || memcmp(id.ptr, "saml.", 5U) != 0) return false;
-  for (size_t i = 5U; i < id.len; i++) {
-    uint8_t ch = id.ptr[i];
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
-          ch == '.' || ch == '-' || ch == '_')) return false;
-  }
-  return true;
-}
-
-static femu_slice_t saml_key(femu_slice_t id, uint8_t out[sizeof(kSamlPrefix) - 1U + SAML_ID_BYTES]) {
-  const size_t prefix = sizeof(kSamlPrefix) - 1U;
-  memcpy(out, kSamlPrefix, prefix);
-  memcpy(out + prefix, id.ptr, id.len);
-  return femu_slice_from_bytes(out, prefix + id.len);
-}
 
 static bool saml_string(const femu_json_val_t *value, bool optional, femu_slice_t *out) {
   if (optional && (value == NULL || value->kind == FEMU_JSON_NULL)) {
@@ -145,7 +128,7 @@ static bool saml_string(const femu_json_val_t *value, bool optional, femu_slice_
     return true;
   }
   if (value == NULL || value->kind != FEMU_JSON_STRING || (!optional && value->u.str_val.len == 0U) ||
-      !auth_idp_text_ok(value->u.str_val)) return false;
+      !femu_auth_plain_text_ok(value->u.str_val.ptr, value->u.str_val.len, AUTH_IDP_MAX_TEXT)) return false;
   *out = value->u.str_val;
   return true;
 }
@@ -172,27 +155,15 @@ static bool saml_certificates(const femu_json_val_t *value, const femu_json_val_
   return true;
 }
 
-/* The Rust URL grammar excludes Unicode whitespace and control scalars from the part after the scheme. */
-static bool saml_valid_url(femu_slice_t url) {
-  if (!auth_idp_valid_url(url, false) || femu_utf8_has_control_char(url)) return false;
-  size_t at = 0U;
-  while (at < url.len) {
-    size_t width = femu_utf8_step(url.ptr, url.len, at);
-    if (width == 0U) return false;
-    if (width == 2U && url.ptr[at] == 0xC2U && url.ptr[at + 1U] == 0xA0U) return false;
-    if (width == 3U) {
-      uint32_t cp = ((uint32_t)(url.ptr[at] & 0x0FU) << 12U) | ((uint32_t)(url.ptr[at + 1U] & 0x3FU) << 6U) |
-                    (uint32_t)(url.ptr[at + 2U] & 0x3FU);
-      if (cp == 0x1680U || (cp >= 0x2000U && cp <= 0x200AU) || cp == 0x2028U || cp == 0x2029U || cp == 0x202FU ||
-          cp == 0x205FU || cp == 0x3000U) return false;
-    }
-    at += width;
+/* Both addresses are URLs; the Rust URL grammar excludes Unicode whitespace and control scalars from the part after the
+ * scheme. */
+static bool saml_config_valid(const saml_config_t *config) {
+  const femu_slice_t urls[2] = {config->sso_url, config->callback_uri};
+  for (size_t i = 0U; i < 2U; i++) {
+    if (!femu_auth_valid_url(urls[i].ptr, urls[i].len, false) || !femu_utf8_validate(urls[i].ptr, urls[i].len) ||
+        femu_utf8_has_control_char(urls[i]) || femu_auth_wide_space(urls[i].ptr, urls[i].len)) return false;
   }
   return true;
-}
-
-static bool saml_config_valid(const saml_config_t *config) {
-  return saml_valid_url(config->sso_url) && saml_valid_url(config->callback_uri);
 }
 
 static bool saml_read_config(const femu_json_val_t *body, saml_config_t *config) {
@@ -259,20 +230,17 @@ static bool saml_apply_field(saml_config_t *config, const femu_json_val_t *body,
 static bool saml_query_params(femu_slice_t raw, bool patch, femu_arena_t *arena, femu_qparams_t *out) {
   memset(out, 0, sizeof(*out));
   for (size_t at = 0U; at < raw.len;) {
-    size_t start = at;
-    while (at < raw.len && raw.ptr[at] != '&' && raw.ptr[at] != '=') at++;
-    femu_slice_t key = femu_slice_from_bytes(raw.ptr + start, at - start);
-    if (at < raw.len && raw.ptr[at] == '=') at++;
-    start = at;
-    while (at < raw.len && raw.ptr[at] != '&') at++;
-    femu_slice_t value = femu_slice_from_bytes(raw.ptr + start, at - start);
-    if (at < raw.len) at++;
+    size_t key_end = at, value_start = at, value_end = at;
+    size_t next = femu_auth_query_pair(raw.ptr, at, raw.len, &key_end, &value_start, &value_end);
+    femu_slice_t key = femu_slice_from_bytes(raw.ptr + at, key_end - at);
+    femu_slice_t value = femu_slice_from_bytes(raw.ptr + value_start, value_end - value_start);
+    at = next;
     if (patch && (!femu_rtdb_escapes_well_formed(key.ptr, key.len) ||
                   !femu_rtdb_escapes_well_formed(value.ptr, value.len))) return false;
     if (key.len > 3U * (sizeof("inboundSamlConfigId") - 1U)) continue;
     if (memchr(key.ptr, '%', key.len) != NULL && !femu_rtdb_percent_decode(key.ptr, key.len, true, arena, &key)) return false;
-    bool wanted = patch ? saml_eq(key, "updateMask") : saml_eq(key, "inboundSamlConfigId") ||
-                  saml_eq(key, "pageSize") || saml_eq(key, "pageToken");
+    bool wanted = patch ? femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"updateMask", sizeof("updateMask") - 1U) : femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"inboundSamlConfigId", sizeof("inboundSamlConfigId") - 1U) ||
+                  femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"pageSize", sizeof("pageSize") - 1U) || femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"pageToken", sizeof("pageToken") - 1U);
     if (!wanted) continue;
     size_t slot = 0U;
     while (slot < out->count && !femu_slice_eq(out->keys[slot], key)) slot++;
@@ -297,7 +265,7 @@ static bool saml_patch(saml_config_t *config, const femu_json_val_t *body, femu_
     while (end < mask.len && mask.ptr[end] != ',') end++;
     femu_slice_t member = femu_slice_from_bytes(mask.ptr + start, end - start);
     size_t field = 0U;
-    while (field < SAML_FIELD_COUNT && !saml_eq(member, fields[field])) field++;
+    while (field < SAML_FIELD_COUNT && !femu_auth_text_is(member.ptr, member.len, (const uint8_t *)fields[field], strlen(fields[field]))) field++;
     if (field == SAML_FIELD_COUNT || seen[field] || !saml_apply_field(config, body, (saml_field_t)field)) return false;
     seen[field] = true;
     if (end == mask.len) break;
@@ -340,7 +308,7 @@ static bool saml_write_config(bool emulator, const saml_config_t *config, uint64
 }
 
 static bool saml_read_row(femu_slice_t id, femu_slice_t stored, saml_row_t *out) {
-  if (stored.len <= 10U || stored.ptr[8] != '{' || stored.ptr[stored.len - 1U] != '}') return false;
+  if (!femu_auth_saml_row_ok(stored.ptr, stored.len)) return false;
   *out = (saml_row_t){id, femu_slice_from_bytes(stored.ptr + 8U, stored.len - 8U), femu_tx_unpack_u64_be(stored.ptr)};
   return true;
 }
@@ -349,10 +317,11 @@ bool auth_saml_config_get_enabled(const femu_services_t *svc, femu_slice_t id, f
                                   bool *found, bool *enabled) {
   *found = false;
   *enabled = false;
-  if (!saml_valid_id(id)) return true;
+  if (!femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"saml.", 5U, SAML_ID_BYTES)) return true;
   uint8_t key[sizeof(kSamlPrefix) - 1U + SAML_ID_BYTES];
   femu_slice_t stored;
-  if (!femu_btree_get(&svc->auth_store, saml_key(id, key), &stored)) return true;
+  femu_auth_key_text((const uint8_t *)kSamlPrefix, SAML_KEY_PREFIX_BYTES, id.ptr, id.len, key, sizeof(key));
+  if (!femu_btree_get(&svc->auth_store, femu_slice_from_bytes(key, SAML_KEY_PREFIX_BYTES + id.len), &stored)) return true;
   saml_row_t row;
   femu_json_val_t document;
   if (!saml_read_row(id, stored, &row) || femu_json_parse(row.document, arena, &document) != FEMU_JSON_OK ||
@@ -458,7 +427,7 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
                              const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
   const char *invalid = "INVALID_ARGUMENT";
   const femu_slice_t absent = femu_slice_from_bytes(NULL, 0U);
-  bool get = saml_eq(req->method, "GET");
+  bool get = femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"GET", sizeof("GET") - 1U);
   bool creating = !has_id && !get;
   if (!has_id) {
     femu_qparams_t params;
@@ -466,14 +435,15 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
     if (get) return saml_list(svc, project, &params, arena, AUTH_OUT);
     (void)femu_svc_get_qparam(&params, "inboundSamlConfigId", &id);
   }
-  if (!saml_valid_id(id)) return auth_idp_reply_error(svc, arena, 400U, invalid, AUTH_OUT);
+  if (!femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"saml.", 5U, SAML_ID_BYTES)) return auth_idp_reply_error(svc, arena, 400U, invalid, AUTH_OUT);
 
   uint8_t key_buf[sizeof(kSamlPrefix) - 1U + SAML_ID_BYTES];
-  femu_slice_t key = saml_key(id, key_buf);
+  femu_auth_key_text((const uint8_t *)kSamlPrefix, SAML_KEY_PREFIX_BYTES, id.ptr, id.len, key_buf, sizeof(key_buf));
+  femu_slice_t key = femu_slice_from_bytes(key_buf, SAML_KEY_PREFIX_BYTES + id.len);
   femu_slice_t current;
   bool found = femu_btree_get(&svc->auth_store, key, &current);
   if (!creating && !found) return auth_idp_reply_error(svc, arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
-  if (saml_eq(req->method, "DELETE")) {
+  if (femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"DELETE", sizeof("DELETE") - 1U)) {
     if (!saml_commit(&svc->auth_store, key, absent, false, 0U)) return auth_reply_oom(arena, AUTH_OUT);
     *out_body = femu_slice_from_cstr("{}");
     return saml_reply(out_status, out_reason, out_content_type);

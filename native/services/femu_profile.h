@@ -7,6 +7,7 @@
 
 #include "femu_arena.h"
 #include "femu_clock.h"
+#include "femu_profile_labels.h"
 #include "femu_slice.h"
 
 /* The native package version reported by `GET /v1/capabilities`. */
@@ -356,15 +357,14 @@ void femu_profile_set_production_exact(femu_profile_t *p, bool exact);
 
 /* `parse_config` / `as_str`. */
 bool femu_profile_parse(femu_slice_t text, femu_profile_kind_t *out);
-const char *femu_profile_name(femu_profile_kind_t kind);
 
 /* `effective_allow_tenants` / `effective_auth_mfa`: the configured value, else the strict profile's development
  * default (allowed, SMS and TOTP enabled) unless `productionExact`. */
 femu_tristate_t femu_profile_effective_allow_tenants(const femu_profile_t *p);
 femu_mfa_state_t femu_profile_effective_mfa_state(const femu_profile_t *p);
 
-/* The startup banner's profile line (`main.rs`), without a newline: `  profile: <name> (<description>)`. */
-const char *femu_profile_banner_line(femu_profile_kind_t kind);
+/* The profile's name and the startup banner's line (`main.rs`, without a newline) are femu_profile_name and
+ * femu_profile_banner_line in femu_profile_labels.h. */
 
 /* Text and source label for a valid development-default key. */
 const char *femu_profile_development_default_value(const femu_profile_t *p, femu_devdef_key_t key, char scratch[16]);

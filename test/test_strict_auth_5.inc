@@ -2567,7 +2567,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_edges(void) {
     bool more;
     size_t items;
   } kSizes[] = {{"999", true, 999U}, {"1000", false, 1000U}, {"1001", false, 1000U}, {"0", true, 1U}, {"1", true, 1U},
-                {"0000000000000000002", true, 2U}, {"00000000000000000002", true, 20U}, {"2/", true, 20U}, {"2:", true, 20U}, {"", true, 20U}};
+                {"0000000000000000002", true, 2U}, {"00000000000000000002", true, 2U}, {"%2B5", true, 5U},
+                /* `usize::from_str`: any number of leading zeros, one `+`, and the default past u64. */
+                {"18446744073709551615", false, 1000U}, {"18446744073709551616", true, 20U}, {"%2B", true, 20U}, {"%2B%2B5", true, 20U}, {"2/", true, 20U}, {"2:", true, 20U}, {"", true, 20U}};
   for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
     CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), sa5_fmt(&e, "pageSize=%s", kSizes[i].size), "") == 200U);
     size_t items = 0U;

@@ -10,6 +10,17 @@
 
 #include "femu_pwhash.h"
 #include "femu_services_internal.h"
+#include "femu_auth_scan.h"
+#include "femu_auth_byte_scan.h"
+#include "femu_auth_oidc_scan.h"
+#include "femu_auth_token_scan.h"
+#include "femu_auth_text_scan.h"
+#include "femu_auth_name_scan.h"
+#include "femu_auth_route_scan.h"
+
+/* Whether the slice `s` is one of the names of the array `table` (see femu_auth_name_find). */
+#define FEMU_AUTH_NAMED(s, table) \
+  (femu_auth_name_find((const uint8_t *)(table), sizeof(table) - 1U, (s).ptr, (s).len) < sizeof(table) - 1U)
 
 /* --- An Extra Route --- */
 
@@ -88,8 +99,8 @@ bool auth_idp_reply_error(const femu_services_t *svc, femu_arena_t *arena,
 void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, auth_idp_collection_t collection, femu_slice_t id);
 /* `pageSize`: a whole number (else 20), within 1 to 1000. */
 size_t auth_idp_page_size(const femu_qparams_t *qp);
-/* Whether a member is one this build keeps: at most 4096 bytes, no control character. */
-bool auth_idp_text_ok(femu_slice_t s);
+/* Whether a member is one this build keeps: `femu_auth_plain_text_ok` with AUTH_IDP_MAX_TEXT. */
+#define AUTH_IDP_MAX_TEXT 4096U
 /* `defaultSupportedIdpConfigs` (`femu_auth_default_idps.c`): the route's project and ID are parsed by
  * `femu_auth_providers_route`, which has checked the owner's credential. */
 bool auth_default_idp_handle(femu_services_t *svc,
@@ -122,7 +133,6 @@ bool auth_provider_transfer_prefixed(const femu_cow_btree_t *source, femu_cow_bt
 bool auth_tenant_drop_providers(femu_cow_btree_t *staged);
 bool auth_tenant_restore_providers(const femu_cow_btree_t *live, femu_cow_btree_t *staged);
 /* URL grammar shared by provider configuration payloads. */
-bool auth_idp_valid_url(femu_slice_t url, bool https_only);
 /* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */
 bool auth_default_idp_reply_supported(femu_arena_t *arena,
                                       uint16_t *out_status,
@@ -154,7 +164,6 @@ typedef enum { AUTH_OIDC_JWS_OK = 0, AUTH_OIDC_JWS_UNPARSABLE } auth_oidc_jws_t;
 auth_oidc_jws_t auth_oidc_split_jws(femu_slice_t token, femu_slice_t out_parts[3]);
 
 /* Whether an IdP callback URI starts with an absolute URI scheme. */
-bool auth_idp_uri_is_absolute(femu_slice_t uri);
 
 /* What a verified ID token says: the provider and token of the request, the claims (an object), whose identity it
  * is, its nonce and expiry, the configuration that verified it, and the key of the nonce-bearing credential. */
@@ -239,13 +248,7 @@ const femu_profile_idp_issuer_t *auth_oidc_issuer(const femu_services_t *svc, fe
 
 /* --- `pendingToken` continuations (strict: `IdpContinuationPolicy::LocalBounded`) --- */
 
-#define FEMU_OIDC_AUTHORITY_SIGNED 1U
-#define FEMU_OIDC_AUTHORITY_FIXTURE 2U
-
-/* The authority's name (`idp_continuation_authority`), whose length counts toward the bounds. */
-static inline size_t oidc_authority_len(uint8_t authority) {
-  return authority == FEMU_OIDC_AUTHORITY_SIGNED ? sizeof("strict-signed-oidc-v1") - 1U : sizeof("fixture-idp-v1") - 1U;
-}
+/* FEMU_OIDC_AUTHORITY_SIGNED, FEMU_OIDC_AUTHORITY_FIXTURE and `oidc_authority_len` are in femu_auth_oidc_scan.h. */
 #define FEMU_OIDC_PENDING_TOKEN_MAX 256U
 
 /* One `signInWithIdp` request's continuation and reserved credential, kept by `femu_auth_dispatch_http1` around the
@@ -546,6 +549,8 @@ bool auth_config_allows_tenants(const femu_services_t *svc, femu_arena_t *arena)
 
 /* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
 bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project);
+/* Codes of a path's first eight segments and custom method for the route kernels of femu_auth_route_scan.h. */
+void auth_route_codes(const femu_rest_path_t *rp, uint8_t codes[8], uint8_t *method);
 bool auth_config_reply_invalid_project(femu_arena_t *arena, femu_slice_t project, bool v2, uint16_t *out_status,
                                        const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
 
@@ -615,6 +620,7 @@ size_t auth_json_array_count(const femu_json_val_t *obj, const char *name);
 /* `obj.outer.inner`, or NULL. */
 const femu_json_val_t *auth_json_path2(const femu_json_val_t *obj, const char *outer, const char *inner);
 /* Whether every member of `obj` is one of `names`. */
+bool auth_header_present(const femu_http1_req_t *req, const char *lower_name);
 bool auth_json_only_members(const femu_json_val_t *obj, const char *const *names, size_t count);
 /* Whether `v` is present and not JSON null. */
 bool auth_json_has_non_null(const femu_json_val_t *v);

@@ -904,6 +904,9 @@ static FEMU_TEST_NOINLINE void test_mut_auth_query_paging(void) {
       {"{\"offset\":0}", 200U, 3U, "q1"},
       {"{\"offset\":-1}", 500U, 0U, "INTERNAL"},
       {"{\"offset\":\"-1\"}", 500U, 0U, "INTERNAL"},
+      /* Rust's `i64::from_str` takes the smallest i64, so it is a negative offset, not an invalid one. */
+      {"{\"offset\":\"-9223372036854775808\"}", 500U, 0U, "INTERNAL"},
+      {"{\"offset\":\"-9223372036854775809\"}", 400U, 0U, "invalid offset"},
       {"{\"offset\":1.5}", 400U, 0U, "invalid offset"},
       {"{\"returnUserInfo\":false,\"offset\":1}", 400U, 0U, "limit and offset require returnUserInfo"},
   };

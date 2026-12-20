@@ -6,6 +6,13 @@
 extern size_t nondet_size_t(void);
 extern uint8_t nondet_u8(void);
 
+/* The size `tn_list` takes from a decoded `pageSize`: the same two calls. */
+static size_t page_size(const uint8_t *text, size_t len) {
+  int64_t wanted = 0;
+  const bool sized = femu_rtdb_parse_i64(text, len, &wanted) && wanted > 0;
+  return (size_t)femu_auth_page_size(sized, sized ? (uint64_t)wanted : 0U, 20U, 1000U);
+}
+
 void proof_auth_tenant_page_size_short(void) {
   uint8_t text[5];
   size_t len = nondet_size_t();
@@ -24,11 +31,11 @@ void proof_auth_tenant_page_size_short(void) {
   }
   size_t expected = 20U;
   if (positive_decimal && value != 0U) expected = value > 1000U ? 1000U : (size_t)value;
-  assert(tn_list_page_size(femu_slice_from_bytes(text, len)) == expected);
+  assert(page_size(text, len) == expected);
 }
 
 void proof_auth_tenant_page_size_boundaries(void) {
-#define CHECK_SIZE(text, value) assert(tn_list_page_size(femu_slice_from_bytes((const uint8_t *)(text), sizeof(text) - 1U)) == (value))
+#define CHECK_SIZE(text, value) assert(page_size((const uint8_t *)(text), sizeof(text) - 1U) == (value))
   CHECK_SIZE("9223372036854775807", 1000U);
   CHECK_SIZE("+9223372036854775807", 1000U);
   CHECK_SIZE("9223372036854775808", 20U);

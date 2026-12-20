@@ -53,7 +53,7 @@ int main(void) {
     size_t n = unhex(line + 2, buf, sizeof(buf));
     femu_slice_t input = femu_slice_from_bytes(buf, n);
 
-    bool uri_abs = auth_idp_uri_is_absolute(input);
+    bool uri_abs = femu_auth_uri_absolute(input.ptr, input.len);
     bool push_emu = femu_ps_pb_push_endpoint_is_http_uri(input);
     bool push_https = push_emu && femu_ps_pb_push_endpoint_is_https(input);
     bool push_local = femu_ps_pb_push_endpoint_is_local(input);

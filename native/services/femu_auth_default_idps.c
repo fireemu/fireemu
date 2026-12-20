@@ -39,9 +39,6 @@ typedef struct {
   femu_slice_t apple; /* the object as written, or empty for none */
 } didp_t;
 
-static bool didp_is(femu_slice_t s, const char *text) {
-  return femu_slice_eq(s, femu_slice_from_cstr(text));
-}
 
 static bool didp_ok_reply(femu_sbuf_t *b,
                           femu_arena_t *arena,
@@ -56,16 +53,6 @@ static bool didp_ok_reply(femu_sbuf_t *b,
   return true;
 }
 
-/* `valid_idp_id`: 1 to 128 letters, digits, periods, underscores and hyphens. */
-static bool didp_valid_id(femu_slice_t id) {
-  if (id.len == 0U || id.len > AUTH_DIDP_ID_MAX) return false;
-  for (size_t i = 0U; i < id.len; i++) {
-    uint8_t c = id.ptr[i];
-    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-    if (!ok) return false;
-  }
-  return true;
-}
 
 /* `optional_bool`: absent is false; anything but a boolean is refused. */
 static bool didp_bool(const femu_json_val_t *body, const char *name, bool *out) {
@@ -83,7 +70,7 @@ static bool didp_string(const femu_json_val_t *body, const char *name, bool *out
   *out_has = false;
   *out = femu_slice_from_bytes(NULL, 0U);
   if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
-  if (v->kind != FEMU_JSON_STRING || !auth_idp_text_ok(v->u.str_val)) return false;
+  if (v->kind != FEMU_JSON_STRING || !femu_auth_plain_text_ok(v->u.str_val.ptr, v->u.str_val.len, AUTH_IDP_MAX_TEXT)) return false;
   *out_has = true;
   *out = v->u.str_val;
   return true;
@@ -149,12 +136,8 @@ static bool didp_reply(const femu_services_t *svc,
 /* Reads a stored value back; `false` when it is not one this file wrote. */
 static bool didp_read(femu_slice_t id, femu_slice_t value, femu_arena_t *arena, uint64_t *out_seq, didp_t *out) {
   memset(out, 0, sizeof(*out));
-  if (value.len < 22U || value.ptr[20] != (uint8_t)' ') return false;
   uint64_t seq = 0U;
-  for (size_t i = 0U; i < 20U; i++) {
-    if (value.ptr[i] < '0' || value.ptr[i] > '9') return false;
-    seq = seq * 10U + (uint64_t)(value.ptr[i] - '0');
-  }
+  if (!femu_auth_stored_seq(value.ptr, value.len, &seq)) return false;
   femu_json_val_t doc;
   if (femu_json_parse(femu_slice_from_bytes(value.ptr + 21U, value.len - 21U), arena, &doc) != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
     return false;
@@ -340,16 +323,16 @@ static bool didp_patch(const femu_json_val_t *body, femu_slice_t mask, femu_aren
     size_t al = sizeof(kApple) - 1U;
     bool apple = f.len >= al && memcmp(f.ptr, kApple, al) == 0 && (f.len == al || f.ptr[al] == (uint8_t)'.');
     bool ok;
-    if (didp_is(f, "enabled")) {
+    if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"enabled", sizeof("enabled") - 1U)) {
       ok = didp_bool(body, "enabled", &c->enabled);
-    } else if (didp_is(f, "clientId")) {
+    } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"clientId", sizeof("clientId") - 1U)) {
       ok = didp_string(body, "clientId", &c->has_client_id, &c->client_id);
-    } else if (didp_is(f, "clientSecret")) {
+    } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"clientSecret", sizeof("clientSecret") - 1U)) {
       ok = didp_string(body, "clientSecret", &c->has_client_secret, &c->client_secret);
     } else if (apple) {
       ok = didp_apple(body, arena, &c->apple);
     } else {
-      ok = didp_is(f, "name");
+      ok = femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"name", sizeof("name") - 1U);
     }
     if (!ok) return false;
     i = j + 1U;
@@ -367,7 +350,7 @@ static bool didp_create(femu_services_t *svc,
                         const char **out_content_type,
                         femu_slice_t *out_body) {
   femu_slice_t id;
-  if (!femu_svc_get_qparam(qp, "idpId", &id) || !didp_valid_id(id)) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  if (!femu_svc_get_qparam(qp, "idpId", &id) || !femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"", 0U, AUTH_DIDP_ID_MAX)) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   femu_json_val_t body;
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) {
     return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
@@ -403,16 +386,16 @@ bool auth_default_idp_handle(femu_services_t *svc,
                              const char **out_content_type,
                              femu_slice_t *out_body) {
   if (!has_id) {
-    return didp_is(req->method, "POST") ? didp_create(svc, project, req, qp, arena, AUTH_OUT) : didp_list(svc, project, qp, arena, AUTH_OUT);
+    return femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", sizeof("POST") - 1U) ? didp_create(svc, project, req, qp, arena, AUTH_OUT) : didp_list(svc, project, qp, arena, AUTH_OUT);
   }
-  if (!didp_valid_id(id)) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  if (!femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"", 0U, AUTH_DIDP_ID_MAX)) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   didp_t c;
   bool found = false;
   uint64_t seq = 0U;
   if (!didp_load(svc, id, arena, &found, &seq, &c)) return auth_reply_oom(arena, AUTH_OUT);
   if (!found) return auth_idp_reply_error(svc, arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
-  if (didp_is(req->method, "GET")) return didp_reply(svc, project, &c, arena, AUTH_OUT);
-  if (didp_is(req->method, "DELETE")) {
+  if (femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"GET", sizeof("GET") - 1U)) return didp_reply(svc, project, &c, arena, AUTH_OUT);
+  if (femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"DELETE", sizeof("DELETE") - 1U)) {
     femu_slice_t key = didp_key(arena, id);
     if (key.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
     femu_cow_btree_t staged;

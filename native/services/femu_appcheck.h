@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "femu_appcheck_labels.h"
 #include "femu_arena.h"
 #include "femu_clock.h"
 #include "femu_json.h"
@@ -234,8 +235,8 @@ const char *femu_appcheck_key_id(femu_appcheck_t *ac);
 #define FEMU_APPCHECK_ADMIN_UNAVAILABLE "unavailable"
 
 /* The wire reason a failure is reported with (`no-matching-kid`, `invalid-signature`, `token-expired`, `malformed`,
- * `claims`, `not-yet-valid`, `unknown-app`), or `NULL` for `FEMU_APPCHECK_FAIL_NONE`. */
-const char *femu_appcheck_admin_rejection(femu_appcheck_failure_t failure);
+ * `claims`, `not-yet-valid`, `unknown-app`), or `NULL` for `FEMU_APPCHECK_FAIL_NONE`, is
+ * `femu_appcheck_admin_rejection` in femu_appcheck_labels.h. */
 
 /* Decides one Admin SDK verification by the runner of `runner_project`: `NULL` when the token verifies, else the wire
  * reason. A token for another project is `no-matching-kid` without reading that project; without App Check served the
@@ -468,7 +469,5 @@ bool femu_appcheck_mint_test_token(femu_appcheck_t *ac,
 /* The claim text of a project's current epoch (32 hexadecimal characters) into `out`, for tests that
  * build claims by hand. `false` for a project without one. Never log the value. */
 bool femu_appcheck_project_epoch_text(const femu_appcheck_t *ac, femu_slice_t project_id, char out[33]);
-
-const char *femu_appcheck_failure_code(femu_appcheck_failure_t failure);
 
 #endif

@@ -1,5 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
+#include "femu_auth_token_scan.h"
+#include "femu_auth_text_scan.h"
+#include "femu_appcheck_scan.h"
+#include "femu_appcheck_text_out.h"
+#include "femu_appcheck_labels.h"
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
 #include "femu_appcheck_metadata_pal.h"
@@ -15,6 +20,19 @@
 #include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_services_internal.h"
+#include "femu_auth_name_scan.h"
+
+/* The numbers in femu_appcheck_labels.h. */
+_Static_assert(FEMU_APPCHECK_SVC_AUTH == 0 && FEMU_APPCHECK_SVC_FIRESTORE == 1 && FEMU_APPCHECK_SVC_STORAGE == 2 &&
+                   FEMU_APPCHECK_SVC_FUNCTIONS == 3 && FEMU_APPCHECK_SVC_EXCHANGE == 4, "service labels");
+_Static_assert(FEMU_APPCHECK_FAIL_NONE == 0 && FEMU_APPCHECK_FAIL_MALFORMED == 1 && FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM == 2 &&
+                   FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID == 3 && FEMU_APPCHECK_FAIL_BAD_SIGNATURE == 4 &&
+                   FEMU_APPCHECK_FAIL_NOT_YET_VALID == 5 && FEMU_APPCHECK_FAIL_EXPIRED == 6 && FEMU_APPCHECK_FAIL_WRONG_ISSUER == 7 &&
+                   FEMU_APPCHECK_FAIL_WRONG_AUDIENCE == 8 && FEMU_APPCHECK_FAIL_UNKNOWN_APP == 9 && FEMU_APPCHECK_FAIL_APP_DISABLED == 10 &&
+                   FEMU_APPCHECK_FAIL_WRONG_PROJECT == 11 && FEMU_APPCHECK_FAIL_WRONG_EPOCH == 12, "failure codes");
+_Static_assert(FEMU_APPCHECK_MODE_UNENFORCED == 1 && FEMU_APPCHECK_MODE_ENFORCED == 2, "mode labels");
+_Static_assert(FEMU_APPCHECK_CRED_BYPASS == 0 && FEMU_APPCHECK_CRED_MISSING == 1 && FEMU_APPCHECK_CRED_VALID == 2,
+               "category labels");
 
 /* --- State --- */
 
@@ -161,110 +179,14 @@ struct femu_appcheck {
 
 /* --- Small helpers --- */
 
-static bool ac_slice_is(femu_slice_t s, const char *text) {
-  size_t n = strlen(text);
-  return s.len == n && (n == 0U || memcmp(s.ptr, text, n) == 0);
-}
 
-static bool ac_starts_with(femu_slice_t s, const char *prefix) {
-  size_t n = strlen(prefix);
-  return s.len >= n && memcmp(s.ptr, prefix, n) == 0;
-}
 
 static femu_slice_t ac_tail(femu_slice_t s, size_t from) {
   return femu_slice_from_bytes(s.ptr + from, s.len - from);
 }
 
-static bool ac_ieq(femu_slice_t s, const char *lower) {
-  size_t n = strlen(lower);
-  if (s.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t c = s.ptr[i];
-    if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32U);
-    if (c != (uint8_t)lower[i]) return false;
-  }
-  return true;
-}
 
-/* Dynamic registrations, observation labels and display names exclude control characters. */
-static bool ac_text_ok(femu_slice_t s, size_t max_bytes) {
-  if (s.len == 0U || s.len > max_bytes) return false;
-  if (!femu_utf8_validate(s.ptr, s.len)) return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t c = s.ptr[i];
-    if (c < 0x20U || c == 0x7FU) return false;
-    if (c == 0xC2U && i + 1U < s.len && s.ptr[i + 1U] >= 0x80U && s.ptr[i + 1U] <= 0x9FU) return false;
-  }
-  return true;
-}
 
-static void ac_hex(const uint8_t *bytes, size_t len, char *out) {
-  static const char k_hex[] = "0123456789abcdef";
-  for (size_t i = 0U; i < len; i++) {
-    out[2U * i] = k_hex[bytes[i] >> 4U];
-    out[2U * i + 1U] = k_hex[bytes[i] & 15U];
-  }
-  out[2U * len] = '\0';
-}
-
-static void ac_split_instant(femu_i128_t instant, int64_t *out_seconds, uint32_t *out_nanos) {
-  __int128 v = femu_i128_to_native(instant);
-  __int128 s = v / 1000000000;
-  __int128 r = v % 1000000000;
-  if (r < 0) {
-    r += 1000000000;
-    s -= 1;
-  }
-  *out_seconds = (int64_t)s;
-  *out_nanos = (uint32_t)r;
-}
-
-static const char *ac_service_label(uint8_t service) {
-  switch ((femu_appcheck_service_t)service) {
-    case FEMU_APPCHECK_SVC_AUTH: return "auth";
-    case FEMU_APPCHECK_SVC_FIRESTORE: return "firestore";
-    case FEMU_APPCHECK_SVC_STORAGE: return "storage";
-    case FEMU_APPCHECK_SVC_FUNCTIONS: return "functions";
-    case FEMU_APPCHECK_SVC_EXCHANGE: return "app-check";
-    default: return "unknown";
-  }
-}
-
-static const char *ac_mode_label(uint8_t mode) {
-  switch ((femu_appcheck_mode_t)mode) {
-    case FEMU_APPCHECK_MODE_UNENFORCED: return "unenforced";
-    case FEMU_APPCHECK_MODE_ENFORCED: return "enforced";
-    default: return "off";
-  }
-}
-
-static const char *ac_category_label(uint8_t category) {
-  switch ((femu_appcheck_category_t)category) {
-    case FEMU_APPCHECK_CRED_BYPASS: return "bypass";
-    case FEMU_APPCHECK_CRED_MISSING: return "missing";
-    case FEMU_APPCHECK_CRED_VALID: return "valid";
-    default: return "invalid";
-  }
-}
-
-const char *femu_appcheck_failure_code(femu_appcheck_failure_t failure) {
-  switch (failure) {
-    case FEMU_APPCHECK_FAIL_NONE: return "";
-    case FEMU_APPCHECK_FAIL_MALFORMED:
-    case FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM:
-    case FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID: return "APP_CHECK_MALFORMED";
-    case FEMU_APPCHECK_FAIL_BAD_SIGNATURE: return "APP_CHECK_BAD_SIGNATURE";
-    case FEMU_APPCHECK_FAIL_NOT_YET_VALID:
-    case FEMU_APPCHECK_FAIL_EXPIRED: return "APP_CHECK_EXPIRED";
-    case FEMU_APPCHECK_FAIL_WRONG_ISSUER:
-    case FEMU_APPCHECK_FAIL_WRONG_AUDIENCE:
-    case FEMU_APPCHECK_FAIL_WRONG_PROJECT: return "APP_CHECK_WRONG_PROJECT";
-    case FEMU_APPCHECK_FAIL_UNKNOWN_APP:
-    case FEMU_APPCHECK_FAIL_APP_DISABLED: return "APP_CHECK_UNKNOWN_APP";
-    case FEMU_APPCHECK_FAIL_WRONG_EPOCH: return "APP_CHECK_WRONG_EPOCH";
-  }
-  return "APP_CHECK_MALFORMED";
-}
 
 /* --- Registry --- */
 
@@ -296,7 +218,7 @@ static ac_project_t *ac_project_by_id(const ac_registry_t *reg, femu_slice_t id)
 
 static ac_project_t *ac_project_by_number(const ac_registry_t *reg, femu_slice_t number) {
   for (size_t i = 0U; i < reg->project_count; i++) {
-    if (ac_slice_is(number, reg->projects[i].number)) return &reg->projects[i];
+    if (femu_auth_text_is(number.ptr, number.len, (const uint8_t *)reg->projects[i].number, strlen(reg->projects[i].number))) return &reg->projects[i];
   }
   return NULL;
 }
@@ -339,7 +261,7 @@ typedef enum { AC_FROM_CONFIG, AC_FROM_EXCHANGE, AC_FROM_TEST_MINT } ac_registra
 
 static bool ac_source_id_ok(const ac_registry_t *reg, ac_registration_source_t source, femu_slice_t id, bool project) {
   if (source == AC_FROM_CONFIG) return ac_registration_id_ok(reg, id, project);
-  return ac_text_ok(id, project ? FEMU_APPCHECK_MAX_PROJECT_ID_BYTES : FEMU_APPCHECK_MAX_APP_ID_BYTES);
+  return femu_appcheck_text_ok(id.ptr, id.len, project ? FEMU_APPCHECK_MAX_PROJECT_ID_BYTES : FEMU_APPCHECK_MAX_APP_ID_BYTES, femu_utf8_validate(id.ptr, id.len));
 }
 
 /* The control plane's test mint allows an app ID without the project number or one already present in another project. A refusal leaves the registry unchanged. */
@@ -365,7 +287,7 @@ static const char *ac_register_app(ac_registry_t *reg,
   ac_project_t *project = ac_project_by_id(reg, project_id);
   ac_project_t *numbered = ac_project_by_number(reg, project_number);
   uint32_t conflict = femu_appcheck_binding_problem(project != NULL && ac_find_app(reg, project, app_id) != NULL,
-                                                    project != NULL && !ac_slice_is(project_number, project->number),
+                                                    project != NULL && !femu_auth_text_is(project_number.ptr, project_number.len, (const uint8_t *)project->number, strlen(project->number)),
                                                     numbered != NULL && numbered != project,
                                                     !relaxed && ac_app_known_anywhere(reg, app_id));
   if (conflict == 1U) return "duplicate app";
@@ -473,7 +395,7 @@ static bool ac_capture_read(const femu_appcheck_t *ac, const femu_slice_t *filte
   size_t count = 0U;
   for (size_t i = 0U; i < ac->reg.app_count; i++) {
     const char *project = ac->reg.projects[ac->reg.apps[i].project].id;
-    if (filter == NULL || ac_slice_is(*filter, project)) count++;
+    if (filter == NULL || femu_auth_text_is((*filter).ptr, (*filter).len, (const uint8_t *)project, strlen(project))) count++;
   }
   if (count > 0U) {
     out->apps = (ac_captured_app_t *)calloc(count, sizeof(*out->apps));
@@ -482,7 +404,7 @@ static bool ac_capture_read(const femu_appcheck_t *ac, const femu_slice_t *filte
   for (size_t i = 0U; i < ac->reg.app_count; i++) {
     const ac_app_t *app = &ac->reg.apps[i];
     const char *project = ac->reg.projects[app->project].id;
-    if (filter != NULL && !ac_slice_is(*filter, project)) continue;
+    if (filter != NULL && !femu_auth_text_is((*filter).ptr, (*filter).len, (const uint8_t *)project, strlen(project))) continue;
     if (!ac_capture_app(&out->apps[out->app_count++], femu_slice_from_cstr(project),
                         femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len),
                         app->dynamic, app->dynamic_count)) return false;
@@ -640,14 +562,8 @@ void femu_appcheck_select(femu_appcheck_t *ac, unsigned targets, bool profile_im
 
 femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service) {
   if (ac == NULL) return FEMU_APPCHECK_MODE_OFF;
-  switch (service) {
-    case FEMU_APPCHECK_SVC_AUTH:
-    case FEMU_APPCHECK_SVC_FIRESTORE:
-    case FEMU_APPCHECK_SVC_STORAGE:
-      return ac->reg.enabled ? ac->reg.modes[(size_t)service] : FEMU_APPCHECK_MODE_OFF;
-    case FEMU_APPCHECK_SVC_FUNCTIONS: return FEMU_APPCHECK_MODE_UNENFORCED;
-    default: return FEMU_APPCHECK_MODE_OFF;
-  }
+  const uint8_t configured = (unsigned)service <= (unsigned)FEMU_APPCHECK_SVC_STORAGE ? (uint8_t)ac->reg.modes[(size_t)service] : 0U;
+  return (femu_appcheck_mode_t)femu_appcheck_effective_mode((uint8_t)service, ac->reg.enabled, configured);
 }
 
 femu_appcheck_mode_t femu_appcheck_selected_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service) {
@@ -800,7 +716,7 @@ static ac_observed_project_t *ac_observed_find(femu_appcheck_t *ac, femu_slice_t
 static void ac_clear_project_observations(femu_appcheck_t *ac, femu_slice_t project) {
   for (size_t i = 0U; i < ac->observed_count; i++) {
     ac_observed_project_t *entry = &ac->observed[i];
-    if (!ac_slice_is(project, entry->project)) continue;
+    if (!femu_auth_text_is(project.ptr, project.len, (const uint8_t *)entry->project, strlen(entry->project))) continue;
     free(entry->ring);
     free(entry->counters);
     memmove(entry, entry + 1U, (ac->observed_count - i - 1U) * sizeof(*entry));
@@ -857,7 +773,7 @@ bool femu_appcheck_project_epoch_text(const femu_appcheck_t *ac, femu_slice_t pr
   if (ac == NULL) return false;
   const ac_project_t *p = ac_project_by_id(&ac->reg, project_id);
   if (p == NULL) return false;
-  ac_hex(p->epoch, AC_EPOCH_BYTES, out);
+  femu_appcheck_hex(p->epoch, AC_EPOCH_BYTES, (uint8_t *)out, 33U);
   return true;
 }
 
@@ -868,16 +784,6 @@ static bool ac_fail(char *err, size_t err_cap, const char *message) {
   return false;
 }
 
-static bool ac_parse_digest(femu_slice_t hex, uint8_t out[AC_DIGEST_BYTES]) {
-  if (hex.len != 2U * AC_DIGEST_BYTES) return false;
-  for (size_t i = 0U; i < hex.len; i++) {
-    uint8_t v = femu_appcheck_hex_value(hex.ptr[i]);
-    if (v == 16U) return false;
-    if ((i & 1U) == 0U) out[i / 2U] = (uint8_t)(v << 4U);
-    else out[i / 2U] |= v;
-  }
-  return true;
-}
 
 static const char *ac_configure_app(ac_registry_t *reg, const femu_json_val_t *entry) {
   if (entry->kind != FEMU_JSON_OBJECT) return "apps entries must be objects";
@@ -889,18 +795,18 @@ static const char *ac_configure_app(ac_registry_t *reg, const femu_json_val_t *e
   for (size_t i = 0U; i < entry->u.object_val.count; i++) {
     femu_slice_t key = entry->u.object_val.members[i].key;
     const femu_json_val_t *v = entry->u.object_val.members[i].value;
-    if (ac_slice_is(key, "projectId") && v->kind == FEMU_JSON_STRING) {
+    if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"projectId", sizeof("projectId") - 1U) && v->kind == FEMU_JSON_STRING) {
       project_id = v->u.str_val;
       has_project = true;
-    } else if (ac_slice_is(key, "projectNumber") && v->kind == FEMU_JSON_STRING) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"projectNumber", sizeof("projectNumber") - 1U) && v->kind == FEMU_JSON_STRING) {
       project_number = v->u.str_val;
       has_number = true;
-    } else if (ac_slice_is(key, "appId") && v->kind == FEMU_JSON_STRING) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"appId", sizeof("appId") - 1U) && v->kind == FEMU_JSON_STRING) {
       app_id = v->u.str_val;
       has_app = true;
-    } else if (ac_slice_is(key, "enabled") && v->kind == FEMU_JSON_BOOL) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"enabled", sizeof("enabled") - 1U) && v->kind == FEMU_JSON_BOOL) {
       enabled = v->u.bool_val;
-    } else if (ac_slice_is(key, "debugTokenSha256") && v->kind == FEMU_JSON_ARRAY) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"debugTokenSha256", sizeof("debugTokenSha256") - 1U) && v->kind == FEMU_JSON_ARRAY) {
       digests = v;
     } else {
       return "an apps entry has an unknown key or a value of the wrong type";
@@ -913,7 +819,7 @@ static const char *ac_configure_app(ac_registry_t *reg, const femu_json_val_t *e
   if (count > 0U && raw == NULL) return "out of memory";
   for (size_t i = 0U; i < count; i++) {
     const femu_json_val_t *d = &digests->u.array_val.items[i];
-    if (d->kind != FEMU_JSON_STRING || !ac_parse_digest(d->u.str_val, raw + i * AC_DIGEST_BYTES)) {
+    if (d->kind != FEMU_JSON_STRING || !femu_appcheck_digest(d->u.str_val.ptr, d->u.str_val.len, raw + i * AC_DIGEST_BYTES, AC_DIGEST_BYTES)) {
       free(raw);
       return "debugTokenSha256 entries are 64 lowercase hexadecimal characters";
     }
@@ -929,41 +835,41 @@ static const char *ac_configure_section(ac_registry_t *reg, const femu_json_val_
   for (size_t i = 0U; i < section->u.object_val.count; i++) {
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *v = section->u.object_val.members[i].value;
-    if (ac_slice_is(key, "enabled")) {
+    if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"enabled", sizeof("enabled") - 1U)) {
       if (v->kind != FEMU_JSON_BOOL) return "enabled must be a boolean";
       reg->enabled = v->u.bool_val;
       reg->enabled_named = true;
-    } else if (ac_slice_is(key, "tokenSigning")) {
-      if (v->kind != FEMU_JSON_STRING || !ac_slice_is(v->u.str_val, "instance-rsa")) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"tokenSigning", sizeof("tokenSigning") - 1U)) {
+      if (v->kind != FEMU_JSON_STRING || !femu_auth_text_is(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)"instance-rsa", sizeof("instance-rsa") - 1U)) {
         return "tokenSigning supports only \"instance-rsa\"";
       }
-    } else if (ac_slice_is(key, "tokenTtlSeconds")) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"tokenTtlSeconds", sizeof("tokenTtlSeconds") - 1U)) {
       if (v->kind != FEMU_JSON_INT64 || !femu_appcheck_ttl_valid(v->u.int64_val)) {
         return "tokenTtlSeconds must be an integer from 1800 to 604800";
       }
       reg->ttl_seconds = v->u.int64_val;
-    } else if (ac_slice_is(key, "debugTokens")) {
-      if (v->kind == FEMU_JSON_STRING && ac_slice_is(v->u.str_val, "any")) reg->open_exchange = true;
-      else if (v->kind == FEMU_JSON_STRING && ac_slice_is(v->u.str_val, "registered")) reg->open_exchange = false;
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"debugTokens", sizeof("debugTokens") - 1U)) {
+      if (v->kind == FEMU_JSON_STRING && femu_auth_text_is(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)"any", sizeof("any") - 1U)) reg->open_exchange = true;
+      else if (v->kind == FEMU_JSON_STRING && femu_auth_text_is(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)"registered", sizeof("registered") - 1U)) reg->open_exchange = false;
       else return "debugTokens must be \"any\" or \"registered\"";
-    } else if (ac_slice_is(key, "storageServerRequests")) {
-      if (v->kind == FEMU_JSON_STRING && ac_slice_is(v->u.str_val, "loopback")) reg->storage_loopback = true;
-      else if (v->kind == FEMU_JSON_STRING && ac_slice_is(v->u.str_val, "capability")) reg->storage_loopback = false;
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"storageServerRequests", sizeof("storageServerRequests") - 1U)) {
+      if (v->kind == FEMU_JSON_STRING && femu_auth_text_is(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)"loopback", sizeof("loopback") - 1U)) reg->storage_loopback = true;
+      else if (v->kind == FEMU_JSON_STRING && femu_auth_text_is(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)"capability", sizeof("capability") - 1U)) reg->storage_loopback = false;
       else return "storageServerRequests must be \"loopback\" or \"capability\"";
-    } else if (ac_slice_is(key, "services")) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"services", sizeof("services") - 1U)) {
       if (v->kind != FEMU_JSON_OBJECT) return "services must be an object";
       for (size_t j = 0U; j < v->u.object_val.count; j++) {
         femu_slice_t name = v->u.object_val.members[j].key;
         size_t slot;
-        if (ac_slice_is(name, "auth")) slot = (size_t)FEMU_APPCHECK_SVC_AUTH;
-        else if (ac_slice_is(name, "firestore")) slot = (size_t)FEMU_APPCHECK_SVC_FIRESTORE;
-        else if (ac_slice_is(name, "storage")) slot = (size_t)FEMU_APPCHECK_SVC_STORAGE;
+        if (femu_auth_text_is(name.ptr, name.len, (const uint8_t *)"auth", sizeof("auth") - 1U)) slot = (size_t)FEMU_APPCHECK_SVC_AUTH;
+        else if (femu_auth_text_is(name.ptr, name.len, (const uint8_t *)"firestore", sizeof("firestore") - 1U)) slot = (size_t)FEMU_APPCHECK_SVC_FIRESTORE;
+        else if (femu_auth_text_is(name.ptr, name.len, (const uint8_t *)"storage", sizeof("storage") - 1U)) slot = (size_t)FEMU_APPCHECK_SVC_STORAGE;
         else return "services knows auth, firestore and storage";
         if (!femu_appcheck_parse_mode(v->u.object_val.members[j].value, &reg->modes[slot])) {
           return "a service mode is \"off\", \"unenforced\" or \"enforced\"";
         }
       }
-    } else if (ac_slice_is(key, "apps")) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"apps", sizeof("apps") - 1U)) {
       if (v->kind != FEMU_JSON_ARRAY) return "apps must be an array";
       for (size_t j = 0U; j < v->u.array_val.count; j++) {
         const char *refusal = ac_configure_app(reg, &v->u.array_val.items[j]);
@@ -1033,20 +939,10 @@ bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char
 
 /* --- Observations --- */
 
-static void ac_copy_label(char *dst, size_t cap, femu_slice_t src) {
-  size_t n = src.len < cap - 1U ? src.len : cap - 1U;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t c = src.ptr[i];
-    bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
-                 c == '-' || c == ':';
-    dst[i] = plain ? (char)c : '_'; /* A request-chosen label never carries control or markup bytes */
-  }
-  dst[n] = '\0';
-}
 
 static ac_observed_project_t *ac_observed_find(femu_appcheck_t *ac, femu_slice_t project) {
   for (size_t i = 0U; i < ac->observed_count; i++) {
-    if (ac_slice_is(project, ac->observed[i].project)) return &ac->observed[i];
+    if (femu_auth_text_is(project.ptr, project.len, (const uint8_t *)ac->observed[i].project, strlen(ac->observed[i].project))) return &ac->observed[i];
   }
   return NULL;
 }
@@ -1054,7 +950,7 @@ static ac_observed_project_t *ac_observed_find(femu_appcheck_t *ac, femu_slice_t
 /* The ring of one project, created on first use. The table is bounded: when it is full, a project the
  * registry knows displaces the least recently used ring of one it does not, and anything else is dropped. */
 static ac_observed_project_t *ac_observed_open(femu_appcheck_t *ac, femu_slice_t project) {
-  if (project.len == 0U || project.len > FEMU_APPCHECK_MAX_PROJECT_ID_BYTES || !ac_text_ok(project, project.len)) {
+  if (project.len == 0U || project.len > FEMU_APPCHECK_MAX_PROJECT_ID_BYTES || !femu_appcheck_text_ok(project.ptr, project.len, project.len, femu_utf8_validate(project.ptr, project.len))) {
     return NULL;
   }
   ac_observed_project_t *entry = ac_observed_find(ac, project);
@@ -1160,7 +1056,7 @@ static void ac_record(femu_appcheck_t *ac,
   obs.failure = (uint8_t)failure;
   obs.admitted = admitted;
   obs.transport = transport;
-  ac_copy_label(obs.operation, sizeof(obs.operation), operation);
+  (void)femu_appcheck_copy_label(operation.ptr, operation.len, (uint8_t *)obs.operation, sizeof(obs.operation));
   if (app_id.len > 0U && app_id.len <= FEMU_APPCHECK_MAX_APP_ID_BYTES) {
     memcpy(obs.app_id, app_id.ptr, app_id.len);
   } else {
@@ -1184,7 +1080,7 @@ static void ac_record(femu_appcheck_t *ac,
 static int ac_counter_cmp(const void *a, const void *b) {
   const ac_counter_t *x = (const ac_counter_t *)a;
   const ac_counter_t *y = (const ac_counter_t *)b;
-  int c = strcmp(ac_service_label(x->service), ac_service_label(y->service));
+  int c = strcmp(femu_appcheck_service_label(x->service), femu_appcheck_service_label(y->service));
   if (c != 0) return c;
   c = strcmp(x->app_id, y->app_id);
   if (c != 0) return c;
@@ -1226,14 +1122,14 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
       const ac_counter_t *c = &entry->counters[i];
       if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
       (void)femu_sbuf_puts(&b, "{\"service\":\"");
-      (void)femu_sbuf_puts(&b, ac_service_label(c->service));
+      (void)femu_sbuf_puts(&b, femu_appcheck_service_label(c->service));
       (void)femu_sbuf_puts(&b, "\",\"appId\":");
       (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(c->app_id));
       (void)femu_sbuf_puts(&b, ",\"function\":");
       if (c->has_function) (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(c->function));
       else (void)femu_sbuf_puts(&b, "null");
       (void)femu_sbuf_puts(&b, ",\"category\":\"");
-      (void)femu_sbuf_puts(&b, ac_category_label(c->category));
+      (void)femu_sbuf_puts(&b, femu_appcheck_category_label(c->category));
       (void)femu_sbuf_puts(&b, c->admitted ? "\",\"outcome\":\"admitted\",\"count\":" : "\",\"outcome\":\"denied\",\"count\":");
       ac_put_u64(&b, c->count);
       (void)femu_sbuf_put_byte(&b, '}');
@@ -1246,19 +1142,19 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
     (void)femu_format_rfc3339(o->at, false, at, NULL);
     if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
     (void)femu_sbuf_puts(&b, "{\"service\":\"");
-    (void)femu_sbuf_puts(&b, ac_service_label(o->service));
+    (void)femu_sbuf_puts(&b, femu_appcheck_service_label(o->service));
     (void)femu_sbuf_puts(&b, "\",\"transport\":\"");
     (void)femu_sbuf_puts(&b, o->transport != NULL ? o->transport : "http");
     (void)femu_sbuf_puts(&b, "\",\"operation\":");
     (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(o->operation));
     (void)femu_sbuf_puts(&b, ",\"mode\":\"");
-    (void)femu_sbuf_puts(&b, ac_mode_label(o->mode));
+    (void)femu_sbuf_puts(&b, femu_appcheck_mode_label(o->mode));
     (void)femu_sbuf_puts(&b, "\",\"category\":\"");
-    (void)femu_sbuf_puts(&b, ac_category_label(o->category));
+    (void)femu_sbuf_puts(&b, femu_appcheck_category_label(o->category));
     (void)femu_sbuf_puts(&b, "\",\"reason\":");
     if (o->failure != (uint8_t)FEMU_APPCHECK_FAIL_NONE) {
       (void)femu_sbuf_put_byte(&b, '"');
-      (void)femu_sbuf_puts(&b, femu_appcheck_failure_code((femu_appcheck_failure_t)o->failure));
+      (void)femu_sbuf_puts(&b, femu_appcheck_failure_code((uint8_t)o->failure));
       (void)femu_sbuf_put_byte(&b, '"');
     } else {
       (void)femu_sbuf_puts(&b, "null");
@@ -1291,7 +1187,7 @@ static bool ac_generate_key(femu_appcheck_t *ac) {
   uint8_t digest[AC_DIGEST_BYTES];
   femu_sha256(femu_slice_from_bytes(ac->modulus, sizeof(ac->modulus)), digest);
   memcpy(ac->kid, "fireemu-app-check-", 18U);
-  ac_hex(digest, 8U, ac->kid + 18U);
+  femu_appcheck_hex(digest, 8U, (uint8_t *)ac->kid + 18U, sizeof(ac->kid) - 18U);
   atomic_store_explicit(&ac->key_state, AC_KEY_READY, memory_order_release);
   return true;
 }
@@ -1376,7 +1272,7 @@ static bool ac_issue(femu_appcheck_t *ac,
                      femu_arena_t *arena,
                      femu_slice_t *out_token) {
   char epoch[2U * AC_EPOCH_BYTES + 1U];
-  ac_hex(project->epoch, AC_EPOCH_BYTES, epoch);
+  femu_appcheck_hex(project->epoch, AC_EPOCH_BYTES, (uint8_t *)epoch, sizeof(epoch));
   uint64_t counter = project->jti_counter + 1U;
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 512U);
@@ -1495,12 +1391,12 @@ static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
   }
   const femu_json_val_t *alg = ac_member(&header, "alg", FEMU_JSON_STRING);
   if (alg == NULL) return FEMU_APPCHECK_FAIL_MALFORMED;
-  if (!ac_slice_is(alg->u.str_val, "RS256")) return FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM;
+  if (!femu_auth_text_is(alg->u.str_val.ptr, alg->u.str_val.len, (const uint8_t *)"RS256", sizeof("RS256") - 1U)) return FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM;
   const femu_json_val_t *typ = ac_member(&header, "typ", FEMU_JSON_STRING);
-  if (typ == NULL || !ac_slice_is(typ->u.str_val, "JWT")) return FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM;
+  if (typ == NULL || !femu_auth_text_is(typ->u.str_val.ptr, typ->u.str_val.len, (const uint8_t *)"JWT", sizeof("JWT") - 1U)) return FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM;
   if (!ac_ensure_key(ac)) return FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID;
   const femu_json_val_t *kid = ac_member(&header, "kid", FEMU_JSON_STRING);
-  if (kid == NULL || !ac_slice_is(kid->u.str_val, ac->kid)) return FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID;
+  if (kid == NULL || !femu_auth_text_is(kid->u.str_val.ptr, kid->u.str_val.len, (const uint8_t *)ac->kid, strlen(ac->kid))) return FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID;
 
   /* Signature, over the bytes as presented. No claim is read before it holds. */
   femu_slice_t sig;
@@ -1518,18 +1414,16 @@ static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
   const femu_json_val_t *iat = ac_member(&claims, "iat", FEMU_JSON_INT64);
   const femu_json_val_t *exp = ac_member(&claims, "exp", FEMU_JSON_INT64);
   if (iat == NULL || exp == NULL || exp->u.int64_val <= iat->u.int64_val) return FEMU_APPCHECK_FAIL_MALFORMED;
-  int64_t now_seconds;
-  uint32_t now_nanos;
-  ac_split_instant(now, &now_seconds, &now_nanos);
+  const int64_t now_seconds = femu_services_i128_to_ts(now).seconds;
   if (!allow_future_iat && now_seconds < iat->u.int64_val) return FEMU_APPCHECK_FAIL_NOT_YET_VALID;
   if (now_seconds >= exp->u.int64_val) return FEMU_APPCHECK_FAIL_EXPIRED;
 
   const ac_project_t *project = ac_project_by_id(&ac->reg, project_id);
   if (project == NULL) return FEMU_APPCHECK_FAIL_WRONG_PROJECT;
   const femu_json_val_t *iss = ac_member(&claims, "iss", FEMU_JSON_STRING);
-  if (iss == NULL || !ac_starts_with(iss->u.str_val, AC_ISSUER_PREFIX)) return FEMU_APPCHECK_FAIL_WRONG_ISSUER;
+  if (iss == NULL || !femu_svc_prefix(iss->u.str_val.ptr, iss->u.str_val.len, (const uint8_t *)AC_ISSUER_PREFIX, strlen(AC_ISSUER_PREFIX))) return FEMU_APPCHECK_FAIL_WRONG_ISSUER;
   femu_slice_t issuer_number = ac_tail(iss->u.str_val, sizeof(AC_ISSUER_PREFIX) - 1U);
-  if (!ac_slice_is(issuer_number, project->number)) {
+  if (!femu_auth_text_is(issuer_number.ptr, issuer_number.len, (const uint8_t *)project->number, strlen(project->number))) {
     return ac_project_by_number(&ac->reg, issuer_number) != NULL ? FEMU_APPCHECK_FAIL_WRONG_PROJECT
                                                                 : FEMU_APPCHECK_FAIL_WRONG_ISSUER;
   }
@@ -1547,7 +1441,7 @@ static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
   }
   if (!app->enabled) return FEMU_APPCHECK_FAIL_APP_DISABLED;
   char epoch[2U * AC_EPOCH_BYTES + 1U];
-  ac_hex(project->epoch, AC_EPOCH_BYTES, epoch);
+  femu_appcheck_hex(project->epoch, AC_EPOCH_BYTES, (uint8_t *)epoch, sizeof(epoch));
   const femu_json_val_t *claimed_epoch = ac_member(&claims, "fireemu_epoch", FEMU_JSON_STRING);
   if (claimed_epoch == NULL || !femu_ct_slice_eq(claimed_epoch->u.str_val, femu_slice_from_cstr(epoch))) {
     return FEMU_APPCHECK_FAIL_WRONG_EPOCH;
@@ -1571,33 +1465,6 @@ femu_appcheck_failure_t femu_appcheck_verify_token(femu_appcheck_t *ac,
 
 /* --- Admin SDK verification (reference `fireemu-core-app-check/src/admin.rs` and
  * `fireemu-adapter-functions/src/admin_app_check.rs`) --- */
-
-const char *femu_appcheck_admin_rejection(femu_appcheck_failure_t failure) {
-  switch (failure) {
-    case FEMU_APPCHECK_FAIL_NONE:
-      return NULL;
-    case FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID:
-    case FEMU_APPCHECK_FAIL_WRONG_EPOCH:
-      return "no-matching-kid";
-    case FEMU_APPCHECK_FAIL_BAD_SIGNATURE:
-      return "invalid-signature";
-    case FEMU_APPCHECK_FAIL_EXPIRED:
-      return "token-expired";
-    case FEMU_APPCHECK_FAIL_NOT_YET_VALID:
-      return "not-yet-valid";
-    case FEMU_APPCHECK_FAIL_WRONG_ISSUER:
-    case FEMU_APPCHECK_FAIL_WRONG_AUDIENCE:
-    case FEMU_APPCHECK_FAIL_WRONG_PROJECT:
-      return "claims";
-    case FEMU_APPCHECK_FAIL_UNKNOWN_APP:
-    case FEMU_APPCHECK_FAIL_APP_DISABLED:
-      return "unknown-app";
-    case FEMU_APPCHECK_FAIL_MALFORMED:
-    case FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM:
-    default:
-      return "malformed";
-  }
-}
 
 const char *femu_appcheck_verify_for_admin(femu_appcheck_t *ac,
                                            femu_slice_t runner_project,
@@ -1677,16 +1544,6 @@ bool femu_appcheck_answer_admin_frame(femu_appcheck_t *ac,
 
 /* --- Admission --- */
 
-/* One field instance, non-empty, bounded, visible ASCII and without a comma: anything else is malformed,
- * never the first or the last of several. */
-static bool ac_header_value_ok(femu_slice_t value) {
-  if (value.len == 0U || value.len > FEMU_APPCHECK_MAX_TOKEN_BYTES) return false;
-  for (size_t i = 0U; i < value.len; i++) {
-    uint8_t c = value.ptr[i];
-    if (c < 0x21U || c > 0x7EU || c == ',') return false;
-  }
-  return true;
-}
 
 void femu_appcheck_admit(femu_appcheck_t *ac,
                          femu_appcheck_service_t service,
@@ -1715,7 +1572,7 @@ void femu_appcheck_admit(femu_appcheck_t *ac,
     d.category = FEMU_APPCHECK_CRED_BYPASS; /* The presented value is not even parsed */
   } else if (header_value_count == 0U) {
     d.category = FEMU_APPCHECK_CRED_MISSING;
-  } else if (header_value_count != 1U || !ac_header_value_ok(header_values[0])) {
+  } else if (header_value_count != 1U || !femu_appcheck_header_value_ok(header_values[0].ptr, header_values[0].len, FEMU_APPCHECK_MAX_TOKEN_BYTES)) {
     d.category = FEMU_APPCHECK_CRED_INVALID;
     d.failure = FEMU_APPCHECK_FAIL_MALFORMED;
   } else {
@@ -1758,7 +1615,7 @@ void femu_appcheck_admit_http1(femu_appcheck_t *ac,
   size_t count = 0U;
   if (ac != NULL && femu_appcheck_service_mode(ac, service) != FEMU_APPCHECK_MODE_OFF) {
     for (size_t i = 0U; i < req->header_count; i++) {
-      if (!ac_ieq(req->headers[i].name, AC_HEADER_NAME)) continue;
+      if (!femu_svc_ieq(req->headers[i].name.ptr, req->headers[i].name.len, (const uint8_t *)AC_HEADER_NAME, strlen(AC_HEADER_NAME))) continue;
       if (count < AC_MAX_HEADER_VALUES) values[count] = req->headers[i].value;
       if (count < AC_MAX_HEADER_VALUES) count++;
     }
@@ -1768,9 +1625,8 @@ void femu_appcheck_admit_http1(femu_appcheck_t *ac,
 
 /* --- Denial shapes and product gates --- */
 
-static bool ac_required(const femu_appcheck_decision_t *d) {
-  return d->category == FEMU_APPCHECK_CRED_MISSING;
-}
+/* The operation names by `femu_appcheck_rest_operation` code (0 is the custom method itself). */
+static const char *const kAcRestOperations[6] = {"", "get", "create", "patch", "delete", "request"};
 
 static bool ac_deny_http(const femu_appcheck_decision_t *d,
                          const char *required_message,
@@ -1780,7 +1636,7 @@ static bool ac_deny_http(const femu_appcheck_decision_t *d,
                          const char **out_reason,
                          const char **out_content_type,
                          femu_slice_t *out_body) {
-  const char *message = ac_required(d) ? required_message : "App Check token is invalid.";
+  const char *message = d->category == FEMU_APPCHECK_CRED_MISSING ? required_message : "App Check token is invalid.";
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 384U);
   (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":403,\"message\":\"");
@@ -1807,15 +1663,6 @@ static bool ac_deny_http(const femu_appcheck_decision_t *d,
   return false;
 }
 
-static femu_slice_t ac_firestore_rest_operation(femu_slice_t method, femu_slice_t custom_method) {
-  if (custom_method.len > 0U) return custom_method;
-  if (femu_slice_eq(method, femu_slice_from_cstr("GET"))) return femu_slice_from_cstr("get");
-  if (femu_slice_eq(method, femu_slice_from_cstr("POST"))) return femu_slice_from_cstr("create");
-  if (femu_slice_eq(method, femu_slice_from_cstr("PATCH"))) return femu_slice_from_cstr("patch");
-  if (femu_slice_eq(method, femu_slice_from_cstr("DELETE"))) return femu_slice_from_cstr("delete");
-  return femu_slice_from_cstr("request");
-}
-
 bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
                                         const femu_http1_req_t *req,
                                         femu_slice_t project_id,
@@ -1829,8 +1676,9 @@ bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
                                         femu_slice_t *out_body) {
   if (femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_OFF) return true;
   femu_appcheck_decision_t d;
+  uint32_t operation = femu_appcheck_rest_operation(req->method.ptr, req->method.len, custom_method.len > 0U);
   femu_appcheck_admit_http1(ac, FEMU_APPCHECK_SVC_FIRESTORE, project_id,
-                            ac_firestore_rest_operation(req->method, custom_method),
+                            operation == 0U ? custom_method : femu_slice_from_cstr(kAcRestOperations[operation]),
                             owner ? FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER : FEMU_APPCHECK_BYPASS_NONE, req, now, arena, &d);
   if (d.allowed) return true;
   return ac_deny_http(&d, "App Check token is required by this project's Cloud Firestore enforcement.", 0, arena,
@@ -1857,7 +1705,7 @@ bool femu_appcheck_gate_firestore_grpc_with_reason(femu_appcheck_t *ac,
   if (d.allowed) return true;
   *out_public_reason = d.public_reason;
   *out_grpc_status = 7U; /* PERMISSION_DENIED */
-  *out_grpc_msg = ac_required(&d) ? "App Check token is required by this project's Cloud Firestore enforcement."
+  *out_grpc_msg = d.category == FEMU_APPCHECK_CRED_MISSING ? "App Check token is required by this project's Cloud Firestore enforcement."
                                   : "App Check token is invalid.";
   return false;
 }
@@ -1893,22 +1741,22 @@ bool femu_appcheck_gate_auth_http1(femu_appcheck_t *ac,
   size_t n = path->segment_count;
   femu_slice_t project = default_project_id;
   femu_appcheck_bypass_t bypass = FEMU_APPCHECK_BYPASS_NONE;
-  if (n >= 5U && ac_slice_is(seg[0], "emulator") && ac_slice_is(seg[1], "v1") && ac_slice_is(seg[2], "projects")) {
+  if (n >= 5U && femu_auth_text_is(seg[0].ptr, seg[0].len, (const uint8_t *)"emulator", sizeof("emulator") - 1U) && femu_auth_text_is(seg[1].ptr, seg[1].len, (const uint8_t *)"v1", sizeof("v1") - 1U) && femu_auth_text_is(seg[2].ptr, seg[2].len, (const uint8_t *)"projects", sizeof("projects") - 1U)) {
     /* Emulator inspection routes: a bypass only for the caller that presented the privileged credential. */
     project = seg[3];
     if (admin_bypass) bypass = FEMU_APPCHECK_BYPASS_CONTROL_API;
   } else {
-    if (n > 0U && (ac_slice_is(seg[0], "identitytoolkit.googleapis.com") || ac_slice_is(seg[0], "securetoken.googleapis.com"))) {
+    if (n > 0U && (femu_auth_text_is(seg[0].ptr, seg[0].len, (const uint8_t *)"identitytoolkit.googleapis.com", sizeof("identitytoolkit.googleapis.com") - 1U) || femu_auth_text_is(seg[0].ptr, seg[0].len, (const uint8_t *)"securetoken.googleapis.com", sizeof("securetoken.googleapis.com") - 1U))) {
       seg++;
       n--;
     }
-    bool versioned = n >= 2U && (ac_slice_is(seg[0], "v1") || ac_slice_is(seg[0], "v2"));
-    if (versioned && ac_slice_is(seg[1], "projects") && n >= 3U &&
-        ((n >= 4U && ac_slice_is(seg[3], "accounts")) || ac_slice_is(path->custom_method, "queryAccounts"))) {
+    bool versioned = n >= 2U && (femu_auth_text_is(seg[0].ptr, seg[0].len, (const uint8_t *)"v1", sizeof("v1") - 1U) || femu_auth_text_is(seg[0].ptr, seg[0].len, (const uint8_t *)"v2", sizeof("v2") - 1U));
+    if (versioned && femu_auth_text_is(seg[1].ptr, seg[1].len, (const uint8_t *)"projects", sizeof("projects") - 1U) && n >= 3U &&
+        ((n >= 4U && femu_auth_text_is(seg[3].ptr, seg[3].len, (const uint8_t *)"accounts", sizeof("accounts") - 1U)) || femu_auth_text_is(path->custom_method.ptr, path->custom_method.len, (const uint8_t *)"queryAccounts", sizeof("queryAccounts") - 1U))) {
       /* Admin SDK routes: a bypass only once the owner credential was presented. */
       project = seg[2];
       if (admin_bypass) bypass = FEMU_APPCHECK_BYPASS_IDENTITY_TOOLKIT_ADMIN;
-    } else if (!(versioned && (ac_slice_is(seg[1], "accounts") || ac_slice_is(seg[1], "token")))) {
+    } else if (!(versioned && (femu_auth_text_is(seg[1].ptr, seg[1].len, (const uint8_t *)"accounts", sizeof("accounts") - 1U) || femu_auth_text_is(seg[1].ptr, seg[1].len, (const uint8_t *)"token", sizeof("token") - 1U)))) {
       return true; /* Not an Auth route */
     }
   }
@@ -1923,7 +1771,7 @@ bool femu_appcheck_gate_auth_http1(femu_appcheck_t *ac,
 static bool ac_header(const femu_http1_req_t *req, const char *lower_name, femu_slice_t *out_value, size_t *out_count) {
   size_t count = 0U;
   for (size_t i = 0U; i < req->header_count; i++) {
-    if (!ac_ieq(req->headers[i].name, lower_name)) continue;
+    if (!femu_svc_ieq(req->headers[i].name.ptr, req->headers[i].name.len, (const uint8_t *)lower_name, strlen(lower_name))) continue;
     if (count == 0U) *out_value = req->headers[i].value;
     count++;
   }
@@ -1931,43 +1779,6 @@ static bool ac_header(const femu_http1_req_t *req, const char *lower_name, femu_
   return count > 0U;
 }
 
-/* Rust's `u16::from_str`: an optional `+`, then at least one decimal digit, at most 65535. */
-static bool ac_parse_port(femu_slice_t s) {
-  size_t i = 0U;
-  if (s.len > 0U && s.ptr[0] == '+') i = 1U;
-  if (i == s.len) return false;
-  uint32_t value = 0U;
-  for (; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    value = value * 10U + (uint32_t)(s.ptr[i] - '0');
-    if (value > 65535U) return false;
-  }
-  return true;
-}
-
-/* One dotted IPv4 address as Rust's `Ipv4Addr::from_str` reads it (four decimal octets, no leading zero). */
-static bool ac_parse_ipv4(femu_slice_t s, uint8_t out[4]) {
-  size_t i = 0U;
-  for (size_t octet = 0U; octet < 4U; octet++) {
-    if (octet > 0U) {
-      if (i == s.len || s.ptr[i] != '.') return false;
-      i++;
-    }
-    size_t st = i;
-    unsigned value = 0U;
-    while (i < s.len && s.ptr[i] >= '0' && s.ptr[i] <= '9' && i - st < 3U) value = value * 10U + (unsigned)(s.ptr[i++] - '0');
-    if (i == st || value > 255U || (s.ptr[st] == '0' && i - st > 1U)) return false;
-    out[octet] = (uint8_t)value;
-  }
-  return i == s.len;
-}
-
-static int ac_hex_digit(uint8_t ch) {
-  if (ch >= '0' && ch <= '9') return ch - '0';
-  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-  return -1;
-}
 
 /* Rust's `Ipv6Addr::from_str` followed by `is_loopback`: the address is `::1` however it is spelled (groups of one to
  * four hexadecimal digits, at most one `::`, an optional dotted IPv4 tail). */
@@ -1984,10 +1795,11 @@ static bool ac_ipv6_is_loopback(femu_slice_t s) {
     if (count == 8U) return false;
     size_t st = i;
     uint32_t value = 0U;
-    while (i < s.len && i - st < 4U && ac_hex_digit(s.ptr[i]) >= 0) value = value * 16U + (uint32_t)ac_hex_digit(s.ptr[i++]);
+    while (i < s.len && i - st < 4U && femu_appcheck_hex_digit(s.ptr[i]) != 16U) value = value * 16U + femu_appcheck_hex_digit(s.ptr[i++]);
     if (i < s.len && s.ptr[i] == '.') {
       uint8_t v4[4];
-      if (count > 6U || !ac_parse_ipv4(ac_tail(s, st), v4)) return false;
+      size_t d1 = 0U, d2 = 0U, d3 = 0U;
+      if (count > 6U || !femu_appcheck_ipv4(s.ptr, st, s.len, v4, &d1, &d2, &d3)) return false;
       groups[count++] = (uint16_t)((unsigned)v4[0] << 8U | v4[1]);
       groups[count++] = (uint16_t)((unsigned)v4[2] << 8U | v4[3]);
       break;
@@ -2025,7 +1837,7 @@ static bool ac_authority_is_loopback(femu_slice_t authority) {
     if (close == NULL) return false;
     size_t at = (size_t)(close - authority.ptr);
     femu_slice_t suffix = ac_tail(authority, at + 1U);
-    if (suffix.len > 0U && (suffix.ptr[0] != ':' || !ac_parse_port(ac_tail(suffix, 1U)))) return false;
+    if (suffix.len > 0U && (suffix.ptr[0] != ':' || !femu_appcheck_port_ok((ac_tail(suffix, 1U)).ptr, (ac_tail(suffix, 1U)).len))) return false;
     return ac_ipv6_is_loopback(femu_slice_from_bytes(authority.ptr + 1U, at - 1U));
   }
   femu_slice_t host = authority;
@@ -2033,10 +1845,11 @@ static bool ac_authority_is_loopback(femu_slice_t authority) {
   if (colon != NULL) {
     size_t at = (size_t)(colon - authority.ptr);
     host = femu_slice_from_bytes(authority.ptr, at);
-    if (!ac_parse_port(ac_tail(authority, at + 1U))) return false;
+    if (!femu_appcheck_port_ok((ac_tail(authority, at + 1U)).ptr, (ac_tail(authority, at + 1U)).len)) return false;
   }
   uint8_t v4[4];
-  return ac_ieq(host, "localhost") || (ac_parse_ipv4(host, v4) && v4[0] == 127U);
+  size_t d1 = 0U, d2 = 0U, d3 = 0U;
+  return femu_svc_ieq(host.ptr, host.len, (const uint8_t *)"localhost", sizeof("localhost") - 1U) || (femu_appcheck_ipv4(host.ptr, 0U, host.len, v4, &d1, &d2, &d3) && v4[0] == 127U);
 }
 
 /* Server-side JSON API traffic (the Admin SDK, `gcloud`): a loopback `Host`, no browser evidence and no
@@ -2064,7 +1877,7 @@ static bool ac_storage_server_side_shape(const femu_http1_req_t *req) {
     while (start < value.len && (value.ptr[start] == ' ' || value.ptr[start] == '\t')) start++;
     size_t end = start;
     while (end < value.len && value.ptr[end] != ' ' && value.ptr[end] != '\t') end++;
-    if (ac_ieq(femu_slice_from_bytes(value.ptr + start, end - start), "firebase")) return false;
+    if (femu_svc_ieq((femu_slice_from_bytes(value.ptr + start, end - start)).ptr, (femu_slice_from_bytes(value.ptr + start, end - start)).len, (const uint8_t *)"firebase", sizeof("firebase") - 1U)) return false;
   }
   return true;
 }
@@ -2096,11 +1909,6 @@ bool femu_appcheck_gate_storage_http1(femu_appcheck_t *ac,
                       arena, out_status, out_reason, out_content_type, out_body);
 }
 
-static void ac_wipe(void *p, size_t n) {
-  volatile uint8_t *vp = (volatile uint8_t *)p;
-  for (size_t i = 0U; i < n; i++) vp[i] = 0U;
-}
-
 bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capability) {
   if (ac == NULL || capability.len > 256U) return false;
   uint8_t *auth = NULL;
@@ -2117,7 +1925,7 @@ bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capa
     auth_len = 6U + 4U * ((n + 2U) / 3U);
     auth = (uint8_t *)malloc(auth_len);
     if (auth == NULL) {
-      ac_wipe(plain, sizeof(plain));
+      femu_auth_wipe(plain, sizeof(plain), sizeof(plain));
       return false;
     }
     memcpy(auth, "Basic ", 6U);
@@ -2129,7 +1937,7 @@ bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capa
       auth[o++] = i + 1U < n ? (uint8_t)k_b64[(v >> 6U) & 63U] : (uint8_t)'=';
       auth[o++] = i + 2U < n ? (uint8_t)k_b64[v & 63U] : (uint8_t)'=';
     }
-    ac_wipe(plain, sizeof(plain));
+    femu_auth_wipe(plain, sizeof(plain), sizeof(plain));
     /* The encoder fills the allocation exactly; anything else is no capability. */
     if (o != auth_len) {
       free(auth);
@@ -2137,7 +1945,7 @@ bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capa
     }
   }
   /* The previous value is wiped before it is released (nothing to do when there is none). */
-  ac_wipe(ac->storage_capability_auth, ac->storage_capability_auth_len);
+  femu_auth_wipe(ac->storage_capability_auth, ac->storage_capability_auth_len, ac->storage_capability_auth_len);
   free(ac->storage_capability_auth);
   ac->storage_capability_auth = auth;
   ac->storage_capability_auth_len = auth_len;
@@ -2240,61 +2048,53 @@ typedef struct {
   bool has_token_id;
 } ac_route_t;
 
-static bool ac_take_segment(femu_slice_t *rest, femu_slice_t *out_segment) {
-  size_t i = 0U;
-  while (i < rest->len && rest->ptr[i] != '/') i++;
-  if (i == 0U || i == rest->len) return false;
-  *out_segment = femu_slice_from_bytes(rest->ptr, i);
-  *rest = ac_tail(*rest, i + 1U);
-  return true;
-}
-
-static bool ac_has_slash(femu_slice_t s) {
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] == '/') return true;
-  }
-  return false;
-}
-
 static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
   memset(out, 0, sizeof(*out));
   femu_slice_t rest;
-  if (ac_starts_with(path, "/emulator/v1/projects/")) {
+  if (femu_svc_prefix(path.ptr, path.len, (const uint8_t *)"/emulator/v1/projects/", sizeof("/emulator/v1/projects/") - 1U)) {
     rest = ac_tail(path, strlen("/emulator/v1/projects/"));
-    if (!ac_take_segment(&rest, &out->project) || !ac_starts_with(rest, "apps/")) return false;
+    size_t cut = femu_svc_find(rest.ptr, 0U, rest.len, (uint8_t)'/');
+  if (cut == 0U || cut == rest.len) return false;
+  out->project = femu_slice_from_bytes(rest.ptr, cut);
+  rest = ac_tail(rest, cut + 1U);
+  if (!femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"apps/", sizeof("apps/") - 1U)) return false;
     rest = ac_tail(rest, 5U);
     size_t i = 0U;
     while (i < rest.len && rest.ptr[i] != '/') i++;
     if (i == 0U || i == rest.len) return false;
     out->app = femu_slice_from_bytes(rest.ptr, i);
     rest = ac_tail(rest, i + 1U);
-    if (ac_slice_is(rest, "debugTokens")) {
+    if (femu_auth_text_is(rest.ptr, rest.len, (const uint8_t *)"debugTokens", sizeof("debugTokens") - 1U)) {
       out->kind = AC_ROUTE_DEBUG_TOKENS;
       return true;
     }
-    if (!ac_starts_with(rest, "debugTokens/")) return false;
+    if (!femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"debugTokens/", sizeof("debugTokens/") - 1U)) return false;
     out->token_id = ac_tail(rest, strlen("debugTokens/"));
-    if (out->token_id.len == 0U || ac_has_slash(out->token_id)) return false;
+    if (out->token_id.len == 0U || (femu_svc_find(out->token_id.ptr, 0U, out->token_id.len, 47U) < out->token_id.len)) return false;
     out->has_token_id = true;
     out->kind = AC_ROUTE_DEBUG_TOKENS;
     return true;
   }
-  if (ac_starts_with(path, "/v1/")) rest = ac_tail(path, 4U);
-  else if (ac_starts_with(path, "/v1beta/")) rest = ac_tail(path, 8U);
+  if (femu_svc_prefix(path.ptr, path.len, (const uint8_t *)"/v1/", sizeof("/v1/") - 1U)) rest = ac_tail(path, 4U);
+  else if (femu_svc_prefix(path.ptr, path.len, (const uint8_t *)"/v1beta/", sizeof("/v1beta/") - 1U)) rest = ac_tail(path, 8U);
   else return false;
-  if (ac_slice_is(rest, "jwks")) {
+  if (femu_auth_text_is(rest.ptr, rest.len, (const uint8_t *)"jwks", sizeof("jwks") - 1U)) {
     out->kind = AC_ROUTE_JWKS;
     return true;
   }
-  if (!ac_starts_with(rest, "projects/")) return false;
+  if (!femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"projects/", sizeof("projects/") - 1U)) return false;
   rest = ac_tail(rest, 9U);
-  if (!ac_take_segment(&rest, &out->project) || !ac_starts_with(rest, "apps/")) return false;
+  size_t cut = femu_svc_find(rest.ptr, 0U, rest.len, (uint8_t)'/');
+  if (cut == 0U || cut == rest.len) return false;
+  out->project = femu_slice_from_bytes(rest.ptr, cut);
+  rest = ac_tail(rest, cut + 1U);
+  if (!femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"apps/", sizeof("apps/") - 1U)) return false;
   rest = ac_tail(rest, 5U);
-  if (ac_has_slash(rest)) return false;
+  if ((femu_svc_find(rest.ptr, 0U, rest.len, 47U) < rest.len)) return false;
   /* App IDs contain colons, so the verb is whatever follows the last one. */
   size_t colon = rest.len;
   while (colon > 0U && rest.ptr[colon - 1U] != ':') colon--;
-  if (colon <= 1U || !ac_slice_is(ac_tail(rest, colon), "exchangeDebugToken")) return false;
+  if (colon <= 1U || !femu_auth_text_is((ac_tail(rest, colon)).ptr, (ac_tail(rest, colon)).len, (const uint8_t *)"exchangeDebugToken", sizeof("exchangeDebugToken") - 1U)) return false;
   out->app = femu_slice_from_bytes(rest.ptr, colon - 1U);
   out->kind = AC_ROUTE_EXCHANGE;
   return true;
@@ -2307,41 +2107,22 @@ bool femu_appcheck_is_route(femu_slice_t path) {
 
 /* Percent-decodes one path segment (`+` stays a plus). `false` for a malformed escape. */
 static bool ac_percent_decode(femu_slice_t raw, femu_arena_t *arena, femu_slice_t *out) {
+  /* A path segment is far below 1 GiB (the request head is bounded); the bound is the kernel's. */
+  if (raw.len >= 1073741824U || femu_appcheck_bad_escape(raw.ptr, raw.len) != raw.len) return false;
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, raw.len + 1U);
   if (buf == NULL) return false;
   size_t n = 0U;
   for (size_t i = 0U; i < raw.len; i++) {
     uint8_t c = raw.ptr[i];
     if (c == '%') {
-      if (i + 2U >= raw.len) return false;
-      uint8_t v = 0U;
-      for (size_t k = 1U; k <= 2U; k++) {
-        uint8_t h = raw.ptr[i + k];
-        if (h >= '0' && h <= '9') v = (uint8_t)((v << 4U) | (h - '0'));
-        else if (h >= 'a' && h <= 'f') v = (uint8_t)((v << 4U) | (h - 'a' + 10U));
-        else if (h >= 'A' && h <= 'F') v = (uint8_t)((v << 4U) | (h - 'A' + 10U));
-        else return false;
-      }
-      c = v;
+      /* Every escape has its two digits (femu_appcheck_bad_escape). */
+      c = (uint8_t)(femu_appcheck_hex_digit(raw.ptr[i + 1U]) * 16U + femu_appcheck_hex_digit(raw.ptr[i + 2U]));
       i += 2U;
     }
     buf[n++] = c;
   }
   *out = femu_slice_from_bytes(buf, n);
   return true;
-}
-
-static const char *ac_http_reason(uint16_t status) {
-  switch (status) {
-    case 200U: return "OK";
-    case 400U: return "Bad Request";
-    case 403U: return "Forbidden";
-    case 404U: return "Not Found";
-    case 405U: return "Method Not Allowed";
-    case 429U: return "Too Many Requests";
-    case 501U: return "Not Implemented";
-    default: return "Internal Server Error";
-  }
 }
 
 static bool ac_reply_error_slice(femu_arena_t *arena,
@@ -2367,10 +2148,10 @@ static bool ac_reply_error_slice(femu_arena_t *arena,
   (void)femu_sbuf_puts(&b, status_name);
   (void)femu_sbuf_puts(&b, "\"}}");
   *out_status = status;
-  *out_reason = ac_http_reason(status);
+  *out_reason = femu_appcheck_http_reason(status);
   if (!femu_sbuf_finish_arena(&b, out_body)) {
     *out_status = 500U;
-    *out_reason = ac_http_reason(500U);
+    *out_reason = femu_appcheck_http_reason(500U);
     *out_body = femu_slice_from_cstr("{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}");
   }
   return true;
@@ -2390,23 +2171,6 @@ static bool ac_reply_error(femu_arena_t *arena,
 
 #define AC_INVALID(msg) ac_reply_error(arena, 400U, "INVALID_ARGUMENT", (msg), NULL, out_status, out_reason, out_body)
 
-/* A canonical UUIDv4 in lower case into `out` (36 characters and a NUL), or `false`. */
-static bool ac_canonical_debug_token(femu_slice_t token, char out[37]) {
-  if (token.len != 36U) return false;
-  for (size_t i = 0U; i < 36U; i++) {
-    uint8_t c = token.ptr[i];
-    if (i == 8U || i == 13U || i == 18U || i == 23U) {
-      if (c != '-') return false;
-    } else if (c >= 'A' && c <= 'F') {
-      c = (uint8_t)(c + 32U);
-    } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-      return false;
-    }
-    out[i] = (char)c;
-  }
-  out[36] = '\0';
-  return out[14] == '4' && (out[19] == '8' || out[19] == '9' || out[19] == 'a' || out[19] == 'b');
-}
 
 /* Whether `digest` is one of the app's debug-token digests. Every comparison is constant-time and the
  * number of comparisons does not depend on the app or on where a match is. */
@@ -2476,7 +2240,7 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
                                uint16_t *out_status,
                                const char **out_reason,
                                femu_slice_t *out_body) {
-  if (!ac_slice_is(req->method, "POST")) {
+  if (!femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", sizeof("POST") - 1U)) {
     return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "exchangeDebugToken accepts POST only", NULL, out_status,
                           out_reason, out_body);
   }
@@ -2487,8 +2251,8 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   }
   for (size_t i = 0U; i < body.u.object_val.count; i++) {
     femu_slice_t key = body.u.object_val.members[i].key;
-    if (!ac_slice_is(key, "debugToken") && !ac_slice_is(key, "debug_token") && !ac_slice_is(key, "limitedUse") &&
-        !ac_slice_is(key, "limited_use")) {
+    if (!femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"debugToken", sizeof("debugToken") - 1U) && !femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"debug_token", sizeof("debug_token") - 1U) && !femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"limitedUse", sizeof("limitedUse") - 1U) &&
+        !femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"limited_use", sizeof("limited_use") - 1U)) {
       return ac_unknown_field(arena, key, out_status, out_reason, out_body);
     }
   }
@@ -2511,10 +2275,10 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   femu_slice_t selector = femu_slice_from_cstr("");
   femu_slice_t app_id = selector;
   bool path_ok = ac_percent_decode(route->project, arena, &selector) && ac_percent_decode(route->app, arena, &app_id) &&
-                 ac_text_ok(selector, FEMU_APPCHECK_MAX_PROJECT_ID_BYTES) &&
-                 ac_text_ok(app_id, FEMU_APPCHECK_MAX_APP_ID_BYTES);
+                 femu_appcheck_text_ok(selector.ptr, selector.len, FEMU_APPCHECK_MAX_PROJECT_ID_BYTES, femu_utf8_validate(selector.ptr, selector.len)) &&
+                 femu_appcheck_text_ok(app_id.ptr, app_id.len, FEMU_APPCHECK_MAX_APP_ID_BYTES, femu_utf8_validate(app_id.ptr, app_id.len));
   char canonical[37];
-  bool well_formed = ac_canonical_debug_token(token->u.str_val, canonical);
+  bool well_formed = femu_appcheck_debug_token(token->u.str_val.ptr, token->u.str_val.len, (uint8_t *)canonical);
   ac_app_t *app = NULL;
   bool attested = false;
   if (path_ok && !limited_use) {
@@ -2545,9 +2309,7 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   }
   femu_slice_t issued = femu_slice_from_cstr("");
   if (attested) {
-    int64_t iat;
-    uint32_t nanos;
-    ac_split_instant(now, &iat, &nanos);
+    const int64_t iat = femu_services_i128_to_ts(now).seconds;
     project = &ac->reg.projects[app->project];
     if (!ac_issue(ac, project, app, iat, iat + ac->reg.ttl_seconds, arena, &issued)) {
       return ac_reply_error(arena, 500U, "INTERNAL", "the App Check signing key is unavailable", NULL, out_status,
@@ -2574,7 +2336,7 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
   *out_status = 200U;
-  *out_reason = ac_http_reason(200U);
+  *out_reason = femu_appcheck_http_reason(200U);
   return true;
 }
 
@@ -2584,14 +2346,14 @@ static bool ac_handle_jwks(femu_appcheck_t *ac,
                            uint16_t *out_status,
                            const char **out_reason,
                            femu_slice_t *out_body) {
-  if (!ac_slice_is(req->method, "GET")) {
+  if (!femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"GET", sizeof("GET") - 1U)) {
     return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "the JWKS endpoint is read-only", NULL, out_status,
                           out_reason, out_body);
   }
   femu_slice_t n64;
   if (!ac_ensure_key(ac)) {
     *out_status = 200U;
-    *out_reason = ac_http_reason(200U);
+    *out_reason = femu_appcheck_http_reason(200U);
     *out_body = femu_slice_from_cstr("{\"keys\":[]}");
     return true;
   }
@@ -2611,7 +2373,7 @@ static bool ac_handle_jwks(femu_appcheck_t *ac,
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
   *out_status = 200U;
-  *out_reason = ac_http_reason(200U);
+  *out_reason = femu_appcheck_http_reason(200U);
   return true;
 }
 
@@ -2621,7 +2383,7 @@ static void ac_put_debug_token(femu_sbuf_t *b, const ac_dynamic_token_t *t, cons
   char prefix[9];
   /* The Rust record uses the canonical logical instant, or an empty string outside RFC 3339 range. */
   (void)femu_format_rfc3339(t->created_at, false, at, NULL);
-  ac_hex(t->digest, 4U, prefix);
+  femu_appcheck_hex(t->digest, 4U, (uint8_t *)prefix, sizeof(prefix));
   snprintf(text, sizeof(text), "{\"tokenId\":\"dbg-%llu\",\"displayName\":", (unsigned long long)t->seq);
   (void)femu_sbuf_puts(b, text);
   (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(t->display_name));
@@ -2669,11 +2431,11 @@ static bool ac_create_debug_token(ac_registry_t *reg,
   for (size_t i = 0U; i < body.u.object_val.count; i++) {
     femu_slice_t key = body.u.object_val.members[i].key;
     const femu_json_val_t *v = body.u.object_val.members[i].value;
-    if (ac_slice_is(key, "displayName")) {
+    if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"displayName", sizeof("displayName") - 1U)) {
       name_field = v;
-    } else if (ac_slice_is(key, "debugToken")) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"debugToken", sizeof("debugToken") - 1U)) {
       supplied = v->kind == FEMU_JSON_STRING ? v : NULL;
-    } else if (ac_slice_is(key, "generate")) {
+    } else if (femu_auth_text_is(key.ptr, key.len, (const uint8_t *)"generate", sizeof("generate") - 1U)) {
       generate_field = v;
     } else {
       return ac_unknown_field(arena, key, out_status, out_reason, out_body);
@@ -2682,7 +2444,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
   femu_slice_t display_name = femu_slice_from_cstr("debug token");
   if (name_field != NULL && name_field->kind == FEMU_JSON_STRING) {
     display_name = name_field->u.str_val;
-    if (!ac_text_ok(display_name, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES)) {
+    if (!femu_appcheck_text_ok(display_name.ptr, display_name.len, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES, femu_utf8_validate(display_name.ptr, display_name.len))) {
       return AC_INVALID("the display name must be non-empty and at most 128 UTF-8 bytes");
     }
   }
@@ -2694,7 +2456,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
   if (generate && supplied != NULL) return AC_INVALID("pass either debugToken or generate, not both");
   char secret[37];
   if (supplied != NULL) {
-    if (!ac_canonical_debug_token(supplied->u.str_val, secret)) return AC_INVALID("debugToken must be a canonical UUIDv4");
+    if (!femu_appcheck_debug_token(supplied->u.str_val.ptr, supplied->u.str_val.len, (uint8_t *)secret)) return AC_INVALID("debugToken must be a canonical UUIDv4");
   } else if (generate) {
     uint8_t raw[16];
     if (!femu_crypto_random_bytes(raw, sizeof(raw))) {
@@ -2703,7 +2465,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
     raw[6] = (uint8_t)((raw[6] & 0x0FU) | 0x40U);
     raw[8] = (uint8_t)((raw[8] & 0x3FU) | 0x80U);
     char hex[33];
-    ac_hex(raw, sizeof(raw), hex);
+    femu_appcheck_hex(raw, sizeof(raw), (uint8_t *)hex, sizeof(hex));
     snprintf(secret, sizeof(secret), "%.8s-%.4s-%.4s-%.4s-%.12s", hex, hex + 8, hex + 12, hex + 16, hex + 20);
     memset(raw, 0, sizeof(raw));
   } else {
@@ -2739,7 +2501,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
   *out_status = 200U;
-  *out_reason = ac_http_reason(200U);
+  *out_reason = femu_appcheck_http_reason(200U);
   return true;
 }
 
@@ -2759,8 +2521,8 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
                           "<control token>",
                           NULL, out_status, out_reason, out_body);
   }
-  const bool deleting = ac_slice_is(req->method, "DELETE");
-  const bool creating = ac_slice_is(req->method, "POST");
+  const bool deleting = femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"DELETE", sizeof("DELETE") - 1U);
+  const bool creating = femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", sizeof("POST") - 1U);
   /* Rust dispatches by method and route shape before looking up the app. */
   if (route->has_token_id) {
     if (!deleting) {
@@ -2770,7 +2532,7 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
   } else if (deleting) {
     return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "DELETE needs a debug-token identifier", NULL,
                           out_status, out_reason, out_body);
-  } else if (!creating && !ac_slice_is(req->method, "GET")) {
+  } else if (!creating && !femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"GET", sizeof("GET") - 1U)) {
     return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "debugTokens accepts GET, POST and DELETE", NULL,
                           out_status, out_reason, out_body);
   }
@@ -2792,7 +2554,7 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
     for (size_t i = 0U; i < app->dynamic_count; i++) {
       char id[32];
       snprintf(id, sizeof(id), "dbg-%llu", (unsigned long long)app->dynamic[i].seq);
-      if (!ac_slice_is(token_id, id)) continue;
+      if (!femu_auth_text_is(token_id.ptr, token_id.len, (const uint8_t *)id, strlen(id))) continue;
       memmove(&app->dynamic[i], &app->dynamic[i + 1U], (app->dynamic_count - i - 1U) * sizeof(ac_dynamic_token_t));
       app->dynamic_count--;
       femu_sbuf_t b;
@@ -2802,7 +2564,7 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
       (void)femu_sbuf_puts(&b, "\"}");
       if (!femu_sbuf_finish_arena(&b, out_body)) break;
       *out_status = 200U;
-      *out_reason = ac_http_reason(200U);
+      *out_reason = femu_appcheck_http_reason(200U);
       return true;
     }
     return ac_reply_error(arena, 404U, "NOT_FOUND", "no such debug token", NULL, out_status, out_reason, out_body);
@@ -2819,7 +2581,7 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
   *out_status = 200U;
-  *out_reason = ac_http_reason(200U);
+  *out_reason = femu_appcheck_http_reason(200U);
   return true;
 }
 

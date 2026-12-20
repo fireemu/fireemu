@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 
+_Static_assert(FEMU_PROFILE_EMULATOR == 0 && FEMU_PROFILE_STRICT == 1, "profile labels");
+_Static_assert(FEMU_TRISTATE_UNSET == 0 && FEMU_MFA_STATE_UNSET == 0, "femu_profile_setup_default's unset");
+
 /* Reference `crates/fireemu/src/config.rs`: `CompatibilityProfile` (264-369), `set_profile` (5030-5058),
  * `set_production_exact` (5068-5155), `record_development_defaults` (5157-5330), `effective_allow_tenants` and
  * `effective_auth_mfa` (3551-3573); `main.rs` (5032-5037) for the banner; `control.rs` (1040-1052) for the manifest. */
@@ -84,43 +87,23 @@ bool femu_profile_parse(femu_slice_t text, femu_profile_kind_t *out) {
   return false;
 }
 
-const char *femu_profile_name(femu_profile_kind_t kind) {
-  return kind == FEMU_PROFILE_STRICT ? "strict" : "emulator";
-}
-
-/* The development default applies where neither the configuration nor production's setup says otherwise
- * (`setup_free_project_enablement`). */
-static bool setup_free_project_enablement(const femu_profile_t *p) {
-  return p->kind == FEMU_PROFILE_STRICT && !p->production_exact;
-}
-
 femu_tristate_t femu_profile_effective_allow_tenants(const femu_profile_t *p) {
-  if (p->auth_allow_tenants_configured != FEMU_TRISTATE_UNSET) return p->auth_allow_tenants_configured;
-  return setup_free_project_enablement(p) ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_UNSET;
+  return (femu_tristate_t)femu_profile_setup_default((uint8_t)p->auth_allow_tenants_configured, p->kind == FEMU_PROFILE_STRICT,
+                                                     p->production_exact, FEMU_TRISTATE_TRUE);
 }
 
 femu_mfa_state_t femu_profile_effective_mfa_state(const femu_profile_t *p) {
-  if (p->auth_mfa_configured != FEMU_MFA_STATE_UNSET) return p->auth_mfa_configured;
-  return setup_free_project_enablement(p) ? FEMU_MFA_STATE_ENABLED : FEMU_MFA_STATE_UNSET;
-}
-
-const char *femu_profile_banner_line(femu_profile_kind_t kind) {
-  return kind == FEMU_PROFILE_STRICT
-             ? "  profile: strict (behaves like production Firebase where the official emulators do not)"
-             : "  profile: emulator (reproduces the official emulators, including their documented limitations)";
-}
-
-static const char *bool_text(bool b) {
-  return b ? "true" : "false";
+  return (femu_mfa_state_t)femu_profile_setup_default((uint8_t)p->auth_mfa_configured, p->kind == FEMU_PROFILE_STRICT,
+                                                      p->production_exact, FEMU_MFA_STATE_ENABLED);
 }
 
 /* The value of one development default as `record_development_defaults` spells it; `scratch` holds a number. */
 const char *femu_profile_development_default_value(const femu_profile_t *p, femu_devdef_key_t key, char scratch[16]) {
   switch (key) {
     case FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS:
-      return bool_text(p->auth_allow_unsigned_custom_tokens);
+      return femu_profile_switch_text(p->auth_allow_unsigned_custom_tokens);
     case FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS:
-      return bool_text(p->auth_allow_unsigned_id_tokens);
+      return femu_profile_switch_text(p->auth_allow_unsigned_id_tokens);
     case FEMU_DEVDEF_AUTH_IDP_ASSERTIONS:
       return p->auth_idp_assertions_signed ? "signed" : "fixture";
     case FEMU_DEVDEF_EVENTARC_AUTHENTICATION:
@@ -167,7 +150,7 @@ const char *femu_profile_development_default_value(const femu_profile_t *p, femu
     case FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF:
       return p->functions_task_retry_backoff_production ? "production" : "declared";
     case FEMU_DEVDEF_AUTH_TOTP_REVEAL_CODES:
-      return bool_text(p->auth_totp_reveal_codes);
+      return femu_profile_switch_text(p->auth_totp_reveal_codes);
     case FEMU_DEVDEF_DAEMON_CALLER_TIMES:
       return p->caller_times_clock ? "clock" : "clockOrWall";
     case FEMU_DEVDEF_COUNT:
@@ -266,7 +249,7 @@ bool femu_profile_capabilities_json(const femu_profile_t *p, femu_arena_t *arena
   bool ok = put(buf, sizeof(buf), &len, "{\"developmentDefaults\":") &&
             put_development_defaults(p, buf, sizeof(buf), &len) &&
             put(buf, sizeof(buf), &len, ",\"functions\":true,\"h2cGrpc\":true,\"productionExact\":") &&
-            put(buf, sizeof(buf), &len, bool_text(p->production_exact)) &&
+            put(buf, sizeof(buf), &len, femu_profile_switch_text(p->production_exact)) &&
             put(buf, sizeof(buf), &len, ",\"profile\":\"") && put(buf, sizeof(buf), &len, femu_profile_name(p->kind)) &&
             put(buf, sizeof(buf), &len, "\",\"schemaVersion\":1,\"snapshots\":true,\"version\":\"" FEMU_VERSION
                                         "\",\"virtualClock\":true}");

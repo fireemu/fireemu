@@ -161,7 +161,7 @@ int main(int argc, char **argv) {
       size_t n = unhex(line + 2, a);
       femu_slice_t input = femu_slice_from_bytes(a, n);
       if (line[0] == 'I') {
-        printf("%d", auth_idp_uri_is_absolute(input));
+        printf("%d", femu_auth_uri_absolute(input.ptr, input.len));
       } else if (line[0] == 'A') {
         printf("%d", femu_ps_pb_push_endpoint_is_http_uri(input));
       } else {

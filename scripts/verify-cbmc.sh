@@ -334,7 +334,7 @@ register_harnesses() {
 BTREE_UPSERT_ARGS="--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
 BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get_attached.0:1,femu_btree_upsert_attached.0:1 --unwind 6"
 # One two-key leaf per Storage family. Keep the full key comparison and unwind checks on every path.
-STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --max-field-sensitivity-array-size 8 --symex-cache-dereferences --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_range_scan.0:1,femu_btree_range_scan.2:3,advance_forward_leaf.0:1,advance_forward_leaf.1:2,segment_after.0:8,femu_btree_key_prefix_be64.0:9,strlen.0:7"
+STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --max-field-sensitivity-array-size 8 --symex-cache-dereferences --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_range_scan.0:1,femu_btree_range_scan.2:3,advance_forward_leaf.0:1,advance_forward_leaf.1:2,femu_svc_find.0:8,femu_btree_key_prefix_be64.0:9,strlen.0:7"
 
 # Start proofs with a measured median of at least one minute first. Keep the same solver and bounds for each entry.
 harness verification/cbmc/verify_http1_framing.c proof_transfer_codings 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 11 --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2"
@@ -743,7 +743,7 @@ harness verification/cbmc/verify_auth_tenant_page_size.c proof_auth_tenant_page_
 harness verification/cbmc/verify_auth_tenant_list_query.c proof_auth_tenant_list_key_escape 0 "-Inative/rtdb" \
   "--drop-unused-functions --slice-formula --unwind 18"
 harness verification/cbmc/verify_auth_tenant_list_query.c proof_auth_tenant_list_query_last 0 "-Inative/rtdb" \
-  "--drop-unused-functions --slice-formula --unwind 13"
+  "--drop-unused-functions --slice-formula --unwind 52"
 
 # A selected tenant page token keeps valid percent escapes and replaces malformed UTF-8.
 harness verification/cbmc/verify_auth_tenant_page_token.c proof_auth_tenant_page_token_decode 0 "-Inative/rtdb" \
@@ -793,7 +793,7 @@ harness verification/cbmc/verify_auth_mfa_display.c proof_auth_mfa_display_order
 
 # Signed OIDC attributes projected into the issued Firebase token (two independently selected members).
 harness verification/cbmc/verify_auth_oidc_attributes.c proof_auth_oidc_sign_in_attributes 0 "" \
-  "--slice-formula --memory-leak-check --object-bits 12 --unwind 6 --unwindset oidc_is_standard_claim.0:35,strlen.0:7"
+  "--slice-formula --memory-leak-check --object-bits 12 --unwind 6 --unwindset femu_auth_name_find.0:35,femu_svc_find.0:22,strlen.0:7"
 
 # Pending OIDC MFA serialization and per-key restoration with abstract codec and arena contracts.
 harness verification/cbmc/verify_oidc_mfa_pending.c proof_oidc_mfa_pending_encode 0 "-Inative/rtdb -Inative/pubsub" \
