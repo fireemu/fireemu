@@ -3324,16 +3324,19 @@ static void rt_send_http_text(femu_fn_runtime_t *rt,
   femu_arena_t tmp;
   femu_slice_t wire;
   if (!femu_arena_init(&tmp, body_len + 512U)) return;
-  if (femu_http1_format_response(&tmp,
-                                 status,
-                                 reason,
-                                 content_type,
-                                 NULL,
-                                 0U,
-                                 femu_slice_from_bytes((const uint8_t *)body, body_len),
-                                 keep_alive,
-                                 &wire)) {
-    (void)femu_server_send_conn_raw(rt->srv, c, wire.ptr, wire.len, !keep_alive);
+  if (femu_http1_format_response_head(&tmp,
+                                      status,
+                                      reason,
+                                      content_type,
+                                      NULL,
+                                      0U,
+                                      body_len,
+                                      keep_alive,
+                                      &wire)) {
+    c->close_after_write = (bool)(c->close_after_write | !keep_alive);
+    femu_slice_t wire_body = {(const uint8_t *)body, (size_t)!c->http1_is_head * body_len};
+    (void)femu_server_queue_response(rt->srv, c, wire, wire_body);
+    femu_server_flush_conn(rt->srv, c);
   }
   femu_arena_destroy(&tmp);
 }
@@ -3516,11 +3519,13 @@ static void rt_send_callable_refusal(femu_fn_runtime_t *rt,
   femu_arena_t tmp;
   femu_slice_t wire;
   if (!body.oom && femu_arena_init(&tmp, body.len + origin.len + 512U)) {
-    if (femu_http1_format_response(&tmp, streaming ? 200U : status, streaming ? "OK" : reason,
-                                   streaming ? NULL : "application/json; charset=utf-8", cors, cors_count,
-                                   femu_slice_from_bytes((const uint8_t *)body.buf, body.len),
-                                   keep_alive, &wire)) {
-      (void)femu_server_send_conn_raw(rt->srv, c, wire.ptr, wire.len, !keep_alive);
+    if (femu_http1_format_response_head(&tmp, streaming ? 200U : status, streaming ? "OK" : reason,
+                                        streaming ? NULL : "application/json; charset=utf-8", cors, cors_count,
+                                        body.len, keep_alive, &wire)) {
+      if (!keep_alive) c->close_after_write = true;
+      femu_slice_t wire_body = c->http1_is_head ? femu_slice_from_bytes(NULL, 0U)
+                                                : femu_slice_from_bytes((const uint8_t *)body.buf, body.len);
+      if (femu_server_queue_response(rt->srv, c, wire, wire_body) && c->active) femu_server_flush_conn(rt->srv, c);
     }
     femu_arena_destroy(&tmp);
   }

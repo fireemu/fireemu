@@ -722,20 +722,16 @@ def c2pulse_in_kernel_bodies(contracts):
                     c2_lines.append(ln)
             elif kind == "elif":
                 if stack:
-                    if stack[-1][1]:
-                        enclosing_spans.append((stack[-1][0], ln))
-                    stack[-1] = [ln, stack[-1][1] or has_split]
+                    stack[-1][1] = stack[-1][1] or has_split
                 if has_split:
                     c2_lines.append(ln)
             elif kind == "else":
-                if stack and stack[-1][1]:
-                    enclosing_spans.append((stack[-1][0], ln))
-                    stack[-1][0] = ln
+                pass
             elif kind == "endif":
                 if stack:
-                    start_ln, was_split = stack.pop()
+                    chain_start_ln, was_split = stack.pop()
                     if was_split:
-                        enclosing_spans.append((start_ln, ln))
+                        enclosing_spans.append((chain_start_ln, ln))
         if not c2_lines:
             continue
         braces = parens = groups = 0

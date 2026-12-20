@@ -135,9 +135,11 @@ static void send_reply(femu_server_t *srv, femu_conn_t *c, femu_slice_t origin, 
     h[n++].value = reply->session_id;
   }
   femu_slice_t wire;
-  if (femu_http1_format_response(&arena, reply->status, reply->reason, reply->content_type, h, n, reply->body,
-                                 keep_alive, &wire)) {
-    (void)femu_server_send_conn_raw(srv, c, wire.ptr, wire.len, !keep_alive);
+  if (femu_http1_format_response_head(&arena, reply->status, reply->reason, reply->content_type, h, n, reply->body.len,
+                                      keep_alive, &wire)) {
+    if (!keep_alive) c->close_after_write = true;
+    femu_slice_t wire_body = c->http1_is_head ? femu_slice_from_bytes(NULL, 0U) : reply->body;
+    if (femu_server_queue_response(srv, c, wire, wire_body) && c->active) femu_server_flush_conn(srv, c);
   } else {
     femu_server_close_conn(srv, c);
   }
@@ -595,9 +597,13 @@ static void send_rest_discard(femu_server_t *srv, femu_conn_t *c, bool timeout, 
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 512U)) { femu_server_close_conn(srv, c); return; }
   femu_slice_t wire;
-  if (femu_http1_format_response(&arena, reply->code, reply->reason,
-                                 "application/json", NULL, 0U, femu_slice_from_cstr(reply->body), false, &wire)) {
-    (void)femu_server_send_conn_raw(srv, c, wire.ptr, wire.len, close_after);
+  femu_slice_t body_slice = femu_slice_from_cstr(reply->body);
+  if (femu_http1_format_response_head(&arena, reply->code, reply->reason,
+                                      "application/json", NULL, 0U, body_slice.len, false, &wire)) {
+    c->close_after_write = (bool)(c->close_after_write | close_after);
+    femu_slice_t wire_body = {body_slice.ptr, (size_t)!c->http1_is_head * body_slice.len};
+    (void)femu_server_queue_response(srv, c, wire, wire_body);
+    femu_server_flush_conn(srv, c);
   } else {
     femu_server_close_conn(srv, c);
   }
