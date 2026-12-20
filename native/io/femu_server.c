@@ -687,6 +687,7 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
   if (c->wpos == c->wlen) {
     c->wpos = 0U;
     c->wlen = 0U;
+#ifndef _WIN32
     /* Direct zero-copy writev fast path: when no output is queued and the response fits within the
      * regular socket buffer budget (not a large_output backpressure transfer), send head+body
      * directly to avoid wbuf copies and EVFILT_WRITE kevent registration/removal on loopback. */
@@ -730,6 +731,7 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
         return false;
       }
     }
+#endif
   }
   size_t limit = femu_server_conn_write_limit(c);
   size_t rem = c->wlen - c->wpos;

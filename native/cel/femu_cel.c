@@ -2643,13 +2643,15 @@ static int cel_map_diff_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, 
       b->u.diff_v.lhs_map,
       b->u.diff_v.rhs_map,
   };
-  static const int8_t k_res[6][6] = {
-      {CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR},
-      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR},
-      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_TRUE,     CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE},
-      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_TRUE,     CEL_EQ_FALSE,    CEL_EQ_FALSE},
-      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_TRUE,     CEL_EQ_FALSE},
-      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_TRUE},
+  /* Index = class + 2: 0=HARD_ERR(-2), 1=SOFT_ERR(-1), 2=absent(0), 3=removed(1), 4=added(2), 5=changed(3), 6=unchanged(4). */
+  static const int8_t k_res[7][7] = {
+      {CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR, CEL_EQ_HARD_ERR},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_SOFT_ERR},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_TRUE,     CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_TRUE,     CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_TRUE,     CEL_EQ_FALSE,    CEL_EQ_FALSE},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_TRUE,     CEL_EQ_FALSE},
+      {CEL_EQ_HARD_ERR, CEL_EQ_SOFT_ERR, CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_FALSE,    CEL_EQ_TRUE},
   };
   for (size_t m = 0U; m < 4U; m++) {
     for (size_t i = 0U; i < maps[m]->u.map_v.count; i++) {
