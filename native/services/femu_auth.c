@@ -9950,9 +9950,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                 out_body)) {
       return true;
     }
-    /* Reload live user after `beforeSignIn`, re-verify credential epoch & password hash,
-     * and apply ONLY hook deltas onto `live_u` so concurrent Admin SDK updates & indexes stay intact! */
-    {
+    /* Reload live user after `beforeSignIn` only when a blocking hook could have run,
+     * re-verifying credential epoch & password hash and applying ONLY hook deltas onto `live_u`. */
+    if (svc->on_auth_blocking != NULL && !svc->auth_named_project_active) {
       bool still_found = false;
       auth_user_rec_t live_u;
       if (!load_user_by_uid(&svc->auth_store, uid, arena, &still_found, &live_u, NULL)) {
@@ -9979,6 +9979,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
       urec = live_u;
+    } else if (imported_hash.ptr != NULL) {
+      urec.password_hash = femu_slice_from_bytes((const uint8_t *)got_hex, 64U);
     }
     /* Every completed sign-in is stored: it moves lastLoginAt and, with a secure token, lastRefreshAt. A legacy
      * token is no issuance (`sign_in_with_password` 10715-10731: `record_sign_in` alone). */

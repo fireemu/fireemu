@@ -395,18 +395,27 @@ static uint32_t leaf_lower_bound(const femu_btree_node_t *leaf,
                                  uint64_t target_pfx,
                                  bool *out_exact) {
   uint32_t count = (uint32_t)leaf->count;
-  uint32_t idx = femu_btree_prefix_lower_bound(leaf->prefixes, count, target_pfx);
-  while (idx < count && leaf->prefixes[idx] == target_pfx) {
-    int cmp = femu_slice_cmp(kv_key_slice(leaf->keys[idx]), target);
+  uint32_t lo = femu_btree_prefix_lower_bound(leaf->prefixes, count, target_pfx);
+  if (lo >= count || leaf->prefixes[lo] != target_pfx) {
+    *out_exact = false;
+    return lo;
+  }
+  uint32_t hi = (leaf->prefixes[count - 1U] == target_pfx) ? count : lo + 1U;
+  while (hi < count && leaf->prefixes[hi] == target_pfx) hi++;
+  while (lo < hi) {
+    uint32_t mid = lo + ((hi - lo) >> 1U);
+    int cmp = femu_slice_cmp(kv_key_slice(leaf->keys[mid]), target);
     if (cmp < 0) {
-      idx++;
+      lo = mid + 1U;
+    } else if (cmp > 0) {
+      hi = mid;
     } else {
-      *out_exact = (cmp == 0);
-      return idx;
+      *out_exact = true;
+      return mid;
     }
   }
   *out_exact = false;
-  return idx;
+  return lo;
 }
 
 /* Returns child index `ci` in `[0..node->count]` such that `keys[ci - 1] <= target < keys[ci]`. */
@@ -414,16 +423,20 @@ static uint32_t internal_child_index(const femu_btree_node_t *node,
                                      femu_slice_t target,
                                      uint64_t target_pfx) {
   uint32_t count = (uint32_t)node->count;
-  uint32_t idx = femu_btree_prefix_lower_bound(node->prefixes, count, target_pfx);
-  while (idx < count && node->prefixes[idx] == target_pfx) {
-    int cmp = femu_slice_cmp(target, kv_key_slice(node->keys[idx]));
+  uint32_t lo = femu_btree_prefix_lower_bound(node->prefixes, count, target_pfx);
+  if (lo >= count || node->prefixes[lo] != target_pfx) return lo;
+  uint32_t hi = (node->prefixes[count - 1U] == target_pfx) ? count : lo + 1U;
+  while (hi < count && node->prefixes[hi] == target_pfx) hi++;
+  while (lo < hi) {
+    uint32_t mid = lo + ((hi - lo) >> 1U);
+    int cmp = femu_slice_cmp(target, kv_key_slice(node->keys[mid]));
     if (cmp >= 0) {
-      idx++;
+      lo = mid + 1U;
     } else {
-      break;
+      hi = mid;
     }
   }
-  return idx;
+  return lo;
 }
 
 static uint64_t node_weight(femu_btree_node_t *n, uint64_t (*weight)(femu_slice_t key, femu_slice_t val)) {

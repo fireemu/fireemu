@@ -343,6 +343,9 @@ typedef struct {
   bool rc_stream_first;
   uint64_t rc_stream_sent;
   uint64_t rc_stream_gen;
+  uint32_t registered_ev_mask;
+  bool peer_ip_cached;
+  char peer_ip_text[64];
 } femu_conn_t;
 
 typedef struct femu_server {
@@ -406,6 +409,7 @@ typedef struct femu_server {
   femu_cow_btree_t store;
   femu_services_t services;
   femu_arena_t scratch_arena;
+  femu_arena_t product_reply_arena;
   size_t inflight_h2_data_bytes;
   uint64_t listen_backlog_bytes;
 

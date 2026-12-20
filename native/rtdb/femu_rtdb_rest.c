@@ -134,6 +134,9 @@ struct femu_rtdb_db {
   size_t index_cap;
   /* The rules loaded for each namespace (`self.rules`). */
   femu_rtdb_rules_store_t *loaded;
+  /* Reusable scratch arena for non-reentrant REST calls (avoids per-request malloc/free). */
+  femu_arena_t rest_arena;
+  bool rest_arena_busy;
 };
 
 void femu_rtdb_rest_options_init(femu_rtdb_rest_options_t *options) {
@@ -173,12 +176,14 @@ femu_rtdb_db_t *femu_rtdb_db_create(const femu_rtdb_rest_options_t *options, uin
   }
   rest_limits(db->options.arena_max_bytes, db->options.response_max_bytes, FEMU_RTDB_REST_ARENA_MAX_BYTES,
               FEMU_RTDB_REST_MAX_RESPONSE_BYTES, &db->options.arena_max_bytes, &db->options.response_max_bytes);
+  (void)femu_arena_init_bounded(&db->rest_arena, 8192U, db->options.arena_max_bytes);
   femu_rtdb_push_id_init(&db->push_ids, seed);
   return db;
 }
 
 void femu_rtdb_db_destroy(femu_rtdb_db_t *db) {
   if (db == NULL) return;
+  femu_arena_destroy(&db->rest_arena);
   for (size_t i = 0U; i < db->namespace_count; i++) {
     femu_rtdb_tree_destroy(&db->namespaces[i]->tree);
     free(db->namespaces[i]->name);
@@ -2140,23 +2145,37 @@ static void dispatch(rest_call_t *call) {
 
 void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
                                     const femu_rtdb_rest_observer_t *observer, femu_rtdb_response_t *response) {
-  femu_arena_t arena;
+  femu_arena_t local_arena;
+  femu_arena_t *arena = NULL;
+  bool reused = false;
   rest_call_t call;
   reset_answer(response);
-  if (!step_ok() || !femu_arena_init_bounded(&arena, 0U, db->options.arena_max_bytes)) {
+  if (!step_ok()) {
     answer_out_of_memory(response);
     return;
+  }
+  if (!db->rest_arena_busy && db->rest_arena.head != NULL) {
+    db->rest_arena_busy = true;
+    femu_arena_reset_state(&db->rest_arena);
+    arena = &db->rest_arena;
+    reused = true;
+  } else {
+    if (!femu_arena_init_bounded(&local_arena, 0U, db->options.arena_max_bytes)) {
+      answer_out_of_memory(response);
+      return;
+    }
+    arena = &local_arena;
   }
   memset(&call, 0, sizeof(call));
   call.db = db;
   call.request = request;
   call.response = response;
   call.observer = observer;
-  call.arena = &arena;
+  call.arena = arena;
   db->last_now_ms = now_ms;
   call.now_ms = now_ms;
   size_t path_len = rest_path_end(request->target.ptr, request->target.len);
-  bool settings = remote && femu_rtdb_names_settings(femu_slice_from_bytes(request->target.ptr, path_len), &arena);
+  bool settings = remote && femu_rtdb_names_settings(femu_slice_from_bytes(request->target.ptr, path_len), arena);
   bool escaped = !settings && femu_rtdb_escapes_well_formed(request->target.ptr, request->target.len);
   int entry = rest_entry(remote, settings, escaped);
   if (entry == 403) {
@@ -2170,7 +2189,12 @@ void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_
   if (!response_within_limit(&call)) {
     answer_error(response, 500U, "The answer is larger than this server sends");
   }
-  femu_arena_destroy(&arena);
+  if (reused) {
+    femu_arena_reset_state(&db->rest_arena);
+    db->rest_arena_busy = false;
+  } else {
+    femu_arena_destroy(&local_arena);
+  }
 }
 
 

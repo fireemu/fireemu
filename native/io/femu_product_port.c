@@ -164,24 +164,42 @@ static bool queue_reply(femu_server_t *srv, femu_conn_ref_t conn, uint16_t statu
   if (!answering || !text_safe(reason) || !text_safe(content_type) || !header_list_valid(headers, header_count)) {
     return false;
   }
-  femu_arena_t tmp;
   bool fail_alloc = false;
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   fail_alloc = femu_test_fail_reply_alloc;
   femu_test_fail_reply_alloc = false;
 #endif
-  if (fail_alloc || !femu_arena_init(&tmp, 1024U)) {
+  femu_arena_t tmp;
+  femu_arena_t *arena = NULL;
+  bool reused = false;
+  if (fail_alloc) {
     femu_server_close_conn(srv, c);
     return false;
   }
+  if (srv->product_reply_arena.head != NULL) {
+    femu_arena_reset_state(&srv->product_reply_arena);
+    arena = &srv->product_reply_arena;
+    reused = true;
+  } else {
+    if (!femu_arena_init(&tmp, 1024U)) {
+      femu_server_close_conn(srv, c);
+      return false;
+    }
+    arena = &tmp;
+  }
   femu_slice_t wire;
-  bool ok = femu_http1_format_response_head(&tmp, status, reason, content_type, header_count > 0U ? headers : NULL,
-                                       header_count, body.len, keep_alive && pc->keep_alive, &wire);
+  bool ok = femu_http1_format_response_head(arena, status, reason, content_type,
+                                            header_count > 0U ? headers : NULL, header_count, body.len,
+                                            keep_alive && pc->keep_alive, &wire);
   if (ok) {
     femu_slice_t wire_body = pc->is_head ? femu_slice_from_bytes(NULL, 0U) : body;
     ok = product_room(srv, c) && femu_server_queue_response(srv, c, wire, wire_body);
   }
-  femu_arena_destroy(&tmp);
+  if (reused) {
+    femu_arena_reset_state(&srv->product_reply_arena);
+  } else {
+    femu_arena_destroy(&tmp);
+  }
   if (!ok) {
     if (c->active) femu_server_close_conn(srv, c);
     return false;

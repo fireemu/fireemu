@@ -184,6 +184,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include <string.h>
 #ifndef _WIN32
 #include <sys/socket.h>
+#include <sys/uio.h>
 #endif
 #include <time.h>
 #include <unistd.h>
@@ -538,6 +539,7 @@ static void conn_release_socket(femu_server_t *srv, femu_conn_t *c) {
   if (c->fd < 0) return;
   if (c->in_event_loop) femu_event_loop_del(&srv->loop, c->fd);
   c->in_event_loop = false;
+  c->registered_ev_mask = 0U;
   femu_fd_close_safe(&c->fd);
 }
 
@@ -580,24 +582,29 @@ static bool output_holds_input(const femu_conn_t *c) {
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   if (!srv || !c || !c->active || c->fd < 0) return;
   if (c->close_draining) {
+    if (c->in_event_loop && c->registered_ev_mask == FEMU_EV_READ) return;
     uint8_t action = srv_poll_action(FEMU_EV_READ, c->in_event_loop);
     if (action == 2U) {
-      (void)femu_event_loop_mod(&srv->loop, c->fd, FEMU_EV_READ, c);
+      if (femu_event_loop_mod(&srv->loop, c->fd, FEMU_EV_READ, c)) c->registered_ev_mask = FEMU_EV_READ;
     } else if (action == 3U && femu_event_loop_add(&srv->loop, c->fd, FEMU_EV_READ, c)) {
       c->in_event_loop = true;
+      c->registered_ev_mask = FEMU_EV_READ;
     }
     return;
   }
   bool paused = (output_holds_input(c) || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
   uint32_t mask = srv_conn_mask(c->peer_eof, c->close_after_write, paused, c->rlen > 0U, c->wpos < c->wlen);
+  if (c->in_event_loop && mask != 0U && mask == c->registered_ev_mask) return;
   uint8_t action = srv_poll_action(mask, c->in_event_loop);
   if (action == 1U) {
     femu_event_loop_del(&srv->loop, c->fd);
     c->in_event_loop = false;
+    c->registered_ev_mask = 0U;
   } else if (action == 2U) {
-    (void)femu_event_loop_mod(&srv->loop, c->fd, mask, c);
+    if (femu_event_loop_mod(&srv->loop, c->fd, mask, c)) c->registered_ev_mask = mask;
   } else if (action == 3U && femu_event_loop_add(&srv->loop, c->fd, mask, c)) {
     c->in_event_loop = true;
+    c->registered_ev_mask = mask;
   }
 }
 
@@ -677,6 +684,49 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
   if (c->wpos == c->wlen) {
     c->wpos = 0U;
     c->wlen = 0U;
+    /* Direct zero-copy writev fast path: when no output is queued and the response fits within the
+     * regular socket buffer budget (not a large_output backpressure transfer), send head+body
+     * directly to avoid wbuf copies and EVFILT_WRITE kevent registration/removal on loopback. */
+    if (c->proto == FEMU_CONN_PROTO_HTTP1 && head.len > 0U && body.len > 0U && !c->hosting_remaining && !c->large_output && c->fd >= 0 && len <= 65536U) {
+      struct iovec iov[2];
+      int iovcnt = 0;
+      if (head.len > 0U) {
+        iov[iovcnt].iov_base = (void *)(uintptr_t)head.ptr;
+        iov[iovcnt].iov_len = head.len;
+        iovcnt++;
+      }
+      if (body.len > 0U) {
+        iov[iovcnt].iov_base = (void *)(uintptr_t)body.ptr;
+        iov[iovcnt].iov_len = body.len;
+        iovcnt++;
+      }
+#ifdef MSG_NOSIGNAL
+      struct msghdr msg;
+      memset(&msg, 0, sizeof(msg));
+      msg.msg_iov = iov;
+      msg.msg_iovlen = (size_t)iovcnt;
+      ssize_t w = sendmsg(c->fd, &msg, MSG_NOSIGNAL);
+#else
+      ssize_t w = writev(c->fd, iov, iovcnt);
+#endif
+      if (w == (ssize_t)len) {
+        return true;
+      }
+      if (w > 0) {
+        size_t sent = (size_t)w;
+        if (sent >= head.len) {
+          size_t bsent = sent - head.len;
+          head = femu_slice_from_bytes(NULL, 0U);
+          body = femu_slice_from_bytes(body.ptr + bsent, body.len - bsent);
+        } else {
+          head = femu_slice_from_bytes(head.ptr + sent, head.len - sent);
+        }
+        len -= sent;
+      } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        conn_close(srv, c);
+        return false;
+      }
+    }
   }
   size_t limit = femu_server_conn_write_limit(c);
   size_t rem = c->wlen - c->wpos;
@@ -2634,7 +2684,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     srv->services.auth_now_ctx = srv;
     char saved_peer_ip[sizeof(srv->services.auth_peer_ip)];
     memcpy(saved_peer_ip, srv->services.auth_peer_ip, sizeof(saved_peer_ip));
-    {
+    if (!c->peer_ip_cached) {
       struct sockaddr_storage ss;
       socklen_t sslen = sizeof(ss);
       const char *peer_str = "127.0.0.1";
@@ -2646,8 +2696,10 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
           if (inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&ss)->sin6_addr, ipbuf, sizeof(ipbuf)) != NULL) peer_str = ipbuf;
         }
       }
-      (void)snprintf(srv->services.auth_peer_ip, sizeof(srv->services.auth_peer_ip), "%s", peer_str);
+      (void)snprintf(c->peer_ip_text, sizeof(c->peer_ip_text), "%s", peer_str);
+      c->peer_ip_cached = true;
     }
+    memcpy(srv->services.auth_peer_ip, c->peer_ip_text, sizeof(srv->services.auth_peer_ip));
     bool saved_remote_peer = srv->services.current_remote_peer;
     srv->services.current_remote_peer = c->remote_peer;
     uint64_t minted = 0U;
@@ -5297,6 +5349,7 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
       conn_close(srv, slot);
     } else {
       slot->in_event_loop = true;
+      slot->registered_ev_mask = FEMU_EV_READ;
     }
   }
 }
@@ -5647,6 +5700,10 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     return false;
   }
   if (!femu_arena_init(&srv->scratch_arena, 65536U)) {
+    return false;
+  }
+  if (!femu_arena_init(&srv->product_reply_arena, 2048U)) {
+    femu_server_destroy(srv);
     return false;
   }
   if (!init_conn_pool(srv, cfg)) {
@@ -6092,6 +6149,7 @@ void femu_server_destroy(femu_server_t *srv) {
   srv->storage_capability_published = false;
   femu_services_destroy(&srv->services);
   femu_btree_destroy(&srv->store);
+  femu_arena_destroy(&srv->product_reply_arena);
   femu_arena_destroy(&srv->scratch_arena);
 }
 
