@@ -318,4 +318,42 @@ static inline uint8_t femu_cel_method_mask(_array const uint8_t *s, size_t n)
   return 0U;
 }
 
+/* `string_stop s i n q`: where a string literal's body from `i` stops: at the first `q`, CR or LF not escaped by a
+ * backslash, or at `n`. A backslash skips the byte after it. */
+_include_pulse(CelStringStop,
+  module S = FStar.Seq
+  let rec string_stop (s: S.seq FStar.UInt8.t) (i n: nat) (q: FStar.UInt8.t) : Tot nat (decreases (if i < n then n - i else 0)) =
+    if i >= n || i >= S.length s then n
+    else if S.index s i = 92uy then string_stop s (i + 2) n q
+    else if S.index s i = q || S.index s i = 10uy || S.index s i = 13uy then i
+    else string_stop s (i + 1) n q
+)
+
+/* Where the body of the string literal starting at `from` stops (see CelStringStop): the literal's bytes bound what
+ * decoding it writes, so the decoder's buffer is sized by them and not by the rest of the source. */
+static inline size_t femu_cel_string_stop(_array const uint8_t *s, size_t n, size_t from, uint8_t quote)
+  _requires(from <= n && n <= s._length)
+  _ensures(from <= return && return <= n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == CelStringStop.string_stop (reveal val_s) (SizeT.v $(from)) (SizeT.v $(n)) $(quote)))
+{
+  size_t i = from;
+  while (i < n)
+    _invariant(from <= i && i <= n && n <= s._length)
+    _invariant((_Bool)_inline_pulse(CelStringStop.string_stop (reveal val_s) (SizeT.v $(from)) (SizeT.v $(n)) $(quote) ==
+                                    CelStringStop.string_stop (reveal val_s) (SizeT.v $(i)) (SizeT.v $(n)) $(quote)))
+    _decreases(n - i)
+  {
+    uint8_t c = s[i];
+    if (c == 92U) {
+      if (n - i < 2U) return n;
+      i = i + 2U;
+    } else if (c == quote || c == 10U || c == 13U) {
+      return i;
+    } else {
+      i = i + 1U;
+    }
+  }
+  return n;
+}
+
 #endif

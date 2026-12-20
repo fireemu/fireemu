@@ -38,9 +38,30 @@ size_t femu_ps_filter_ident_end(_array const uint8_t *src, size_t len, size_t at
   return i;
 }
 
+/* --- C-with-PAL kernels --- */
+
+/* Rust's `char::is_whitespace`: the White_Space code points. */
+static bool is_unicode_whitespace(uint32_t c)
+  _ensures(return == ((c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+                      c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288))
+{
+  return (c >= 0x09U && c <= 0x0DU) || c == 0x20U || c == 0x85U || c == 0xA0U || c == 0x1680U ||
+         (c >= 0x2000U && c <= 0x200AU) || c == 0x2028U || c == 0x2029U || c == 0x202FU || c == 0x205FU ||
+         c == 0x3000U;
+}
+
+void femu_ps_filter_init_always(femu_ps_filter_t *f) {
+  f->source_len = 0U;
+  f->strings_len = 0U;
+  f->node_count = 0U;
+  f->root = 0U;
+}
+
 #ifndef C2PULSE
 
 #include <string.h>
+
+#include "femu_ps_core_rules.h"
 
 typedef enum {
   TOK_IDENT = 0,
@@ -85,23 +106,12 @@ static const char *tok_debug_name(tok_kind_t kind) {
   }
 }
 
-void femu_ps_filter_init_always(femu_ps_filter_t *f) {
-  f->source_len = 0U;
-  f->strings_len = 0U;
-  f->node_count = 0U;
-  f->root = 0U;
-}
 
 femu_slice_t femu_ps_filter_source(const femu_ps_filter_t *f) {
   return femu_slice_from_bytes(f->source, f->source_len);
 }
 
 /* `char::is_whitespace` (Unicode White_Space), which `str::trim` strips. */
-static bool is_unicode_whitespace(uint32_t c) {
-  return (c >= 0x09U && c <= 0x0DU) || c == 0x20U || c == 0x85U || c == 0xA0U || c == 0x1680U ||
-         (c >= 0x2000U && c <= 0x200AU) || c == 0x2028U || c == 0x2029U || c == 0x202FU || c == 0x205FU ||
-         c == 0x3000U;
-}
 
 static bool only_whitespace(const uint8_t *src, size_t len) {
   for (size_t at = 0U; at < len;) {
@@ -148,7 +158,7 @@ static size_t lex_string(parser_t *p, size_t start) {
         return 0U;
       }
       uint8_t next = p->src[i + 1U];
-      if (next != '"' && next != '\\') {
+      if (!femu_ps_filter_escape_ok(next)) {
         /* The reference shows the byte as `*other as char` (a Latin-1 reading). */
         femu_ps_buf_t m;
         femu_ps_buf_init(&m);
@@ -171,54 +181,47 @@ static size_t lex_string(parser_t *p, size_t start) {
 }
 
 static bool lex(parser_t *p) {
-  static const char kAttributes[] = "attributes";
+  static const uint8_t kAttributes[] = "attributes";
   size_t i = 0U;
   while (i < p->len) {
     uint8_t b = p->src[i];
-    if (femu_ps_filter_is_space(b)) {
-      i++;
-      continue;
-    }
-    tok_kind_t single = TOK_IDENT;
-    switch (b) {
-      case '(': single = TOK_LPAREN; break;
-      case ')': single = TOK_RPAREN; break;
-      case '.': single = TOK_DOT; break;
-      case ':': single = TOK_COLON; break;
-      case ',': single = TOK_COMMA; break;
-      case '=': single = TOK_EQ; break;
-      default: break;
-    }
-    if (single != TOK_IDENT) {
-      push_tok(p, single, i, 0U, 0U);
-      i++;
-    } else if (b == '!') {
-      if (i + 1U < p->len && p->src[i + 1U] == '=') {
+    bool next_eq = i + 1U < p->len && p->src[i + 1U] == '=';
+    switch (femu_ps_filter_lex_action(b, next_eq)) {
+      case 0U: i++; break;
+      case 1U:
+        push_tok(p, (tok_kind_t)femu_ps_filter_punct(b), i, 0U, 0U);
+        i++;
+        break;
+      case 2U:
         push_tok(p, TOK_NE, i, 0U, 0U);
         i += 2U;
-      } else {
-        return femu_ps_fail(p->err, FEMU_PS_INVALID_ARGUMENT, "'!' must be part of '!='");
+        break;
+      case 3U: return femu_ps_fail(p->err, FEMU_PS_INVALID_ARGUMENT, "'!' must be part of '!='");
+      case 4U: {
+        size_t next = lex_string(p, i);
+        if (next == 0U) return false;
+        i = next;
+        break;
       }
-    } else if (b == '"') {
-      size_t next = lex_string(p, i);
-      if (next == 0U) return false;
-      i = next;
-    } else if (femu_ps_filter_is_ident_start(b)) {
-      size_t end = femu_ps_filter_ident_end(p->src, p->len, i);
-      size_t n = end - i;
-      if (n == sizeof(kAttributes) - 1U && memcmp(p->src + i, kAttributes, n) == 0) {
-        push_tok(p, TOK_ATTRIBUTES, i, 0U, 0U);
-      } else {
-        size_t off = put_text(p, p->src + i, n);
-        push_tok(p, TOK_IDENT, i, off, n);
+      case 5U: {
+        size_t end = femu_ps_filter_ident_end(p->src, p->len, i);
+        size_t n = end - i;
+        if (femu_ps_filter_word_is(p->src + i, n, kAttributes, sizeof(kAttributes) - 1U, false)) {
+          push_tok(p, TOK_ATTRIBUTES, i, 0U, 0U);
+        } else {
+          size_t off = put_text(p, p->src + i, n);
+          push_tok(p, TOK_IDENT, i, off, n);
+        }
+        i = end;
+        break;
       }
-      i = end;
-    } else {
-      femu_ps_buf_t m;
-      femu_ps_buf_init(&m);
-      femu_ps_buf_str(&m, "unexpected character in filter at byte ");
-      femu_ps_buf_u64(&m, (uint64_t)i);
-      return femu_ps_fail_buf(p->err, FEMU_PS_INVALID_ARGUMENT, &m);
+      default: {
+        femu_ps_buf_t m;
+        femu_ps_buf_init(&m);
+        femu_ps_buf_str(&m, "unexpected character in filter at byte ");
+        femu_ps_buf_u64(&m, (uint64_t)i);
+        return femu_ps_fail_buf(p->err, FEMU_PS_INVALID_ARGUMENT, &m);
+      }
     }
   }
   return true;
@@ -235,15 +238,9 @@ static const tok_t *bump(parser_t *p) {
 }
 
 static bool ident_is(const parser_t *p, const tok_t *t, const char *word, bool ignore_case) {
-  size_t n = strlen(word);
-  if (t == NULL || t->kind != TOK_IDENT || t->text_len != n) return false;
-  const uint8_t *text = p->out->strings + t->text_off;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t c = text[i];
-    if (ignore_case && c >= 'a' && c <= 'z') c = (uint8_t)(c - 32U);
-    if (c != (uint8_t)word[i]) return false;
-  }
-  return true;
+  if (t == NULL || t->kind != TOK_IDENT) return false;
+  return femu_ps_filter_word_is(p->out->strings + t->text_off, t->text_len, (const uint8_t *)word, strlen(word),
+                                ignore_case);
 }
 
 static bool eat_keyword(parser_t *p, const char *upper) {
@@ -317,18 +314,8 @@ static bool parse_string(parser_t *p, const tok_t **value) {
     return true;
   }
   if (t != NULL && t->kind == TOK_EQ) {
-    size_t line = 1U;
     size_t column = 1U;
-    for (size_t at = 0U; at < t->start;) {
-      if (p->src[at] == '\n') {
-        line++;
-        column = 1U;
-        at++;
-      } else {
-        column++;
-        at += femu_utf8_step(p->src, p->len, at);
-      }
-    }
+    size_t line = femu_ps_filter_line_col(p->src, t->start, &column);
     femu_ps_buf_t m;
     femu_ps_buf_init(&m);
     femu_ps_buf_str(&m, "Invalid filter expression: failed to parse (syntax error at line ");
@@ -359,41 +346,49 @@ static int parse_has_prefix(parser_t *p) {
   return leaf(p, FEMU_PS_FILTER_HAS_PREFIX, key, prefix);
 }
 
+/* `attributes.key = "v"` or `attributes.key != "v"`, after the dot. */
+static int parse_comparison(parser_t *p) {
+  const tok_t *key = NULL;
+  const tok_t *value = NULL;
+  if (!parse_attr_key(p, &key)) return -1;
+  const tok_t *op = bump(p);
+  if (op == NULL || (op->kind != TOK_EQ && op->kind != TOK_NE)) {
+    return fail(p, "expected '=' or '!=' after attributes.key");
+  }
+  if (!parse_string(p, &value)) return -1;
+  /* FEMU_PS_FILTER_NE follows FEMU_PS_FILTER_EQ. */
+  return leaf(p, (femu_ps_filter_kind_t)(FEMU_PS_FILTER_EQ + (op->kind == TOK_NE)), key, value);
+}
+
 static int parse_attribute_term(parser_t *p) {
   p->pos++; /* attributes */
   const tok_t *t = bump(p);
   const tok_t *key = NULL;
-  const tok_t *value = NULL;
   if (t != NULL && t->kind == TOK_COLON) {
     if (!parse_attr_key(p, &key)) return -1;
     return leaf(p, FEMU_PS_FILTER_HAS, key, NULL);
   }
-  if (t != NULL && t->kind == TOK_DOT) {
-    if (!parse_attr_key(p, &key)) return -1;
-    const tok_t *op = bump(p);
-    if (op == NULL || (op->kind != TOK_EQ && op->kind != TOK_NE)) {
-      return fail(p, "expected '=' or '!=' after attributes.key");
-    }
-    if (!parse_string(p, &value)) return -1;
-    return leaf(p, op->kind == TOK_EQ ? FEMU_PS_FILTER_EQ : FEMU_PS_FILTER_NE, key, value);
-  }
+  if (t != NULL && t->kind == TOK_DOT) return parse_comparison(p);
   return fail(p, "expected ':' or '.' after 'attributes'");
+}
+
+/* `( expr )`. */
+static int parse_group(parser_t *p) {
+  p->pos++;
+  if (!enter(p)) return -1;
+  int inner = parse_or(p);
+  if (inner < 0) return -1;
+  p->depth--;
+  const tok_t *close = bump(p);
+  if (close == NULL || close->kind != TOK_RPAREN) {
+    return fail(p, "expected ')' in filter");
+  }
+  return inner;
 }
 
 static int parse_primary(parser_t *p) {
   const tok_t *t = peek(p);
-  if (t != NULL && t->kind == TOK_LPAREN) {
-    p->pos++;
-    if (!enter(p)) return -1;
-    int inner = parse_or(p);
-    if (inner < 0) return -1;
-    p->depth--;
-    const tok_t *close = bump(p);
-    if (close == NULL || close->kind != TOK_RPAREN) {
-      return fail(p, "expected ')' in filter");
-    }
-    return inner;
-  }
+  if (t != NULL && t->kind == TOK_LPAREN) return parse_group(p);
   if (ident_is(p, t, "hasPrefix", false)) {
     return parse_has_prefix(p);
   }
@@ -484,13 +479,11 @@ static bool eval(const femu_ps_filter_t *f, uint16_t idx, const femu_ps_attr_t *
   }
   const femu_ps_attr_t *a = femu_ps_attr_find(attrs, count, femu_slice_from_bytes(f->strings + n->a, n->b));
   const uint8_t *value = f->strings + n->c;
-  switch ((femu_ps_filter_kind_t)n->kind) {
-    case FEMU_PS_FILTER_HAS: return a != NULL;
-    case FEMU_PS_FILTER_EQ: return a != NULL && slice_eq(a->value, value, n->d);
-    case FEMU_PS_FILTER_NE: return a == NULL || !slice_eq(a->value, value, n->d);
-    default:
-      return a != NULL && a->value.len >= n->d && (n->d == 0U || memcmp(a->value.ptr, value, n->d) == 0);
-  }
+  femu_slice_t held = a != NULL ? a->value : femu_slice_from_bytes(value, 0U);
+  bool equal = slice_eq(held, value, n->d);
+  /* A value of the same length starts with the leaf's value exactly when it equals it. */
+  bool prefixed = equal || (held.len > n->d && (n->d == 0U || memcmp(held.ptr, value, n->d) == 0));
+  return femu_ps_filter_leaf_match(n->kind, a != NULL, equal, prefixed);
 }
 
 bool femu_ps_filter_matches(const femu_ps_filter_t *f, const femu_ps_attr_t *attrs, size_t count) {

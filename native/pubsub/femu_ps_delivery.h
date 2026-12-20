@@ -260,6 +260,9 @@ typedef struct femu_ps_broker {
 /* Frees what the broker owns (the project numbers). */
 void femu_ps_broker_free(femu_ps_broker_t *broker);
 
+/* The tag that separates the ack id stream from the message id stream of one seed. */
+#define FEMU_PS_ACK_STREAM_TAG 0x5053554241434b5fULL
+
 /* state.rs:284: the ack stream is the seed mixed with a fixed tag. */
 void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed);
 /* `clear` (state.rs:693): the identifier generators start again; the seed and the push minimum stay. */

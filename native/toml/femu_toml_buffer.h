@@ -1,6 +1,8 @@
 #ifndef FEMU_TOML_BUFFER_H
 #define FEMU_TOML_BUFFER_H
 #include "femu_toml.h"
+#include "femu_toml_value.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,16 +17,19 @@ typedef struct {
 
 static void tb_put(toml_buf_t *b, const void *src, size_t n) {
   if (b->oom || n == 0U) return;
-  if (b->len + n + 1U > b->cap) {
-    size_t cap = b->cap == 0U ? 256U : b->cap;
-    while (cap < b->len + n + 1U) cap *= 2U;
-    char *nb = (char *)realloc(b->buf, cap);
+  uint64_t cap = femu_toml_buf_capacity(b->cap, b->len, n, (uint64_t)SIZE_MAX);
+  if (cap == 0U) {
+    b->oom = true;
+    return;
+  }
+  if (cap != b->cap) {
+    char *nb = (char *)realloc(b->buf, (size_t)cap);
     if (nb == NULL) {
       b->oom = true;
       return;
     }
     b->buf = nb;
-    b->cap = cap;
+    b->cap = (size_t)cap;
   }
   memcpy(b->buf + b->len, src, n);
   b->len += n;
@@ -40,13 +45,13 @@ static inline void tb_put_json_string(toml_buf_t *b, femu_slice_t bytes) {
   tb_puts(b, "\"");
   for (size_t i = 0U; i < bytes.len; i++) {
     uint8_t ch = bytes.ptr[i];
-    if (ch == '"' || ch == '\\') {
+    uint32_t kind = femu_toml_json_escape(ch);
+    if (kind == 1U) {
       char esc[2] = {'\\', (char)ch};
       tb_put(b, esc, 2U);
-    } else if (ch < 0x20U || ch == 0x7FU) {
-      char esc[8];
-      (void)snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)ch);
-      tb_puts(b, esc);
+    } else if (kind == 2U) {
+      char esc[6] = {'\\', 'u', '0', '0', (char)femu_toml_hex_lower(ch / 16U), (char)femu_toml_hex_lower(ch % 16U)};
+      tb_put(b, esc, 6U);
     } else {
       tb_put(b, &ch, 1U);
     }
@@ -54,7 +59,9 @@ static inline void tb_put_json_string(toml_buf_t *b, femu_slice_t bytes) {
   tb_puts(b, "\"");
 }
 
-static inline bool is_bare_key_char(int ch) {
+static inline bool is_bare_key_char(int ch)
+  _ensures(return == ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 45))
+{
   return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
 }
 

@@ -4,18 +4,25 @@
 #include <string.h>
 
 #include "femu_ps_label.h"
+#include "femu_ps_core_rules.h"
+
+uint32_t femu_ps_utf8_scalar_at(_array const uint8_t *text, size_t len, size_t at, _out size_t *step) {
+  size_t n = femu_utf8_step(text, len, at);
+  *step = n;
+  uint32_t b0 = (uint32_t)text[at];
+  if (n == 2U) return (b0 % 32U) * 64U + (uint32_t)text[at + 1U] % 64U;
+  if (n == 3U) return (b0 % 16U) * 4096U + ((uint32_t)text[at + 1U] % 64U) * 64U + (uint32_t)text[at + 2U] % 64U;
+  if (n == 4U) {
+    return (b0 % 8U) * 262144U + ((uint32_t)text[at + 1U] % 64U) * 4096U + ((uint32_t)text[at + 2U] % 64U) * 64U +
+           (uint32_t)text[at + 3U] % 64U;
+  }
+  return b0;
+}
 
 const char *femu_ps_code_name(femu_ps_code_t code) {
-  switch (code) {
-    case FEMU_PS_OK: return "OK";
-    case FEMU_PS_INVALID_ARGUMENT: return "INVALID_ARGUMENT";
-    case FEMU_PS_NOT_FOUND: return "NOT_FOUND";
-    case FEMU_PS_ALREADY_EXISTS: return "ALREADY_EXISTS";
-    case FEMU_PS_FAILED_PRECONDITION: return "FAILED_PRECONDITION";
-    case FEMU_PS_RESOURCE_EXHAUSTED: return "RESOURCE_EXHAUSTED";
-    case FEMU_PS_UNIMPLEMENTED: return "UNIMPLEMENTED";
-  }
-  return "UNKNOWN";
+  static const char *const kNames[8] = {"OK", "INVALID_ARGUMENT", "NOT_FOUND", "ALREADY_EXISTS", "FAILED_PRECONDITION",
+                                        "RESOURCE_EXHAUSTED", "UNIMPLEMENTED", "UNKNOWN"};
+  return kNames[femu_ps_code_slot((uint32_t)code)];
 }
 
 void femu_ps_error_init(femu_ps_error_t *err) {
@@ -49,23 +56,19 @@ void femu_ps_buf_free(femu_ps_buf_t *b) {
 /* Makes room for `extra` more bytes plus the terminator. */
 static bool buf_reserve(femu_ps_buf_t *b, size_t extra) {
   if (b->failed) return false;
-  if (extra > SIZE_MAX - 1U - b->len) {
+  uint64_t cap = femu_ps_buf_target((uint64_t)b->len, (uint64_t)b->cap, (uint64_t)extra);
+  if (cap == 0U) {
     b->failed = true;
     return false;
   }
-  size_t need = b->len + extra + 1U;
-  if (need <= b->cap) return true;
-  size_t cap = b->cap < 64U ? 64U : b->cap;
-  while (cap < need) {
-    cap = cap > SIZE_MAX / 2U ? need : cap * 2U;
-  }
-  char *grown = realloc(b->ptr, cap);
+  if (cap == (uint64_t)b->cap) return true;
+  char *grown = realloc(b->ptr, (size_t)cap);
   if (grown == NULL) {
     b->failed = true;
     return false;
   }
   b->ptr = grown;
-  b->cap = cap;
+  b->cap = (size_t)cap;
   return true;
 }
 
@@ -96,45 +99,11 @@ void femu_ps_buf_u64(femu_ps_buf_t *b, uint64_t v) {
 }
 
 void femu_ps_buf_scalar(femu_ps_buf_t *b, uint32_t c) {
-  uint8_t out[4];
-  size_t n;
-  if (c < 0x80U) {
-    out[0] = (uint8_t)c;
-    n = 1U;
-  } else if (c < 0x800U) {
-    out[0] = (uint8_t)(0xC0U | (c >> 6));
-    out[1] = (uint8_t)(0x80U | (c & 0x3FU));
-    n = 2U;
-  } else if (c < 0x10000U) {
-    out[0] = (uint8_t)(0xE0U | (c >> 12));
-    out[1] = (uint8_t)(0x80U | ((c >> 6) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (c & 0x3FU));
-    n = 3U;
-  } else {
-    out[0] = (uint8_t)(0xF0U | (c >> 18));
-    out[1] = (uint8_t)(0x80U | ((c >> 12) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | ((c >> 6) & 0x3FU));
-    out[3] = (uint8_t)(0x80U | (c & 0x3FU));
-    n = 4U;
-  }
+  uint8_t out[4] = {0U, 0U, 0U, 0U};
+  uint32_t n = femu_ps_utf8_put(out, c);
   femu_ps_buf_bytes(b, out, n);
 }
 
-uint32_t femu_ps_utf8_scalar_at(const uint8_t *text, size_t len, size_t at, size_t *step) {
-  size_t n = femu_utf8_step(text, len, at);
-  *step = n;
-  uint8_t b0 = text[at];
-  switch (n) {
-    case 2U: return ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(text[at + 1U] & 0x3FU);
-    case 3U:
-      return ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)(text[at + 1U] & 0x3FU) << 6) |
-             (uint32_t)(text[at + 2U] & 0x3FU);
-    case 4U:
-      return ((uint32_t)(b0 & 0x07U) << 18) | ((uint32_t)(text[at + 1U] & 0x3FU) << 12) |
-             ((uint32_t)(text[at + 2U] & 0x3FU) << 6) | (uint32_t)(text[at + 3U] & 0x3FU);
-    default: return b0;
-  }
-}
 
 bool femu_ps_debug_escapes_scalar(uint32_t scalar) {
   return femu_ps_ranges_contain(femu_ps_debug_escape_first, femu_ps_debug_escape_last, femu_ps_debug_escape_count,
@@ -142,7 +111,6 @@ bool femu_ps_debug_escapes_scalar(uint32_t scalar) {
 }
 
 void femu_ps_buf_debug_str(femu_ps_buf_t *b, const uint8_t *text, size_t len) {
-  static const char kHex[] = "0123456789abcdef";
   femu_ps_buf_bytes(b, "\"", 1U);
   size_t at = 0U;
   while (at < len) {
@@ -154,29 +122,20 @@ void femu_ps_buf_debug_str(femu_ps_buf_t *b, const uint8_t *text, size_t len) {
       at++;
       continue;
     }
-    const char *esc = NULL;
-    switch (c) {
-      case '"': esc = "\\\""; break;
-      case '\\': esc = "\\\\"; break;
-      case '\n': esc = "\\n"; break;
-      case '\t': esc = "\\t"; break;
-      case '\r': esc = "\\r"; break;
-      case 0U: esc = "\\0"; break;
-      default: break;
-    }
-    if (esc != NULL) {
-      femu_ps_buf_str(b, esc);
+    uint8_t letter = femu_ps_debug_escape(c);
+    if (letter != 0U) {
+      char esc[2] = {'\\', (char)letter};
+      femu_ps_buf_bytes(b, esc, 2U);
     } else if (femu_ps_debug_escapes_scalar(c)) {
       char hex[8];
-      size_t n = 0U;
+      uint32_t n = femu_ps_hex_width(c);
       uint32_t v = c;
-      do {
-        hex[sizeof(hex) - 1U - n] = kHex[v & 0xFU];
-        v >>= 4;
-        n++;
-      } while (v != 0U);
+      for (uint32_t k = 0U; k < n; k++) {
+        hex[n - 1U - k] = (char)femu_ps_hex_char(v % 16U);
+        v /= 16U;
+      }
       femu_ps_buf_str(b, "\\u{");
-      femu_ps_buf_bytes(b, hex + sizeof(hex) - n, n);
+      femu_ps_buf_bytes(b, hex, n);
       femu_ps_buf_bytes(b, "}", 1U);
     } else {
       femu_ps_buf_bytes(b, text + at, step);
@@ -204,6 +163,12 @@ bool femu_ps_fail_buf(femu_ps_error_t *err, femu_ps_code_t code, femu_ps_buf_t *
   err->message_len = b->len;
   err->out_of_memory = false;
   femu_ps_buf_init(b);
+  return false;
+}
+
+bool femu_ps_fail_oom(femu_ps_error_t *err) {
+  femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+  if (err != NULL) err->out_of_memory = true;
   return false;
 }
 

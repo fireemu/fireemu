@@ -33,53 +33,21 @@ bool femu_ps_pb_strict_ack_deadline_ok(int32_t value)
 #include <string.h>
 
 #include "generated/femu_ps_pb_schema.h"
-
-static bool slice_is(femu_slice_t s, const char *text) {
-  size_t n = strlen(text);
-  return s.len == n && memcmp(s.ptr, text, n) == 0;
-}
-
-static bool slice_in(femu_slice_t s, const char *const *table, size_t count) {
-  for (size_t i = 0U; i < count; i++) {
-    if (slice_is(s, table[i])) return true;
-  }
-  return false;
-}
+#include "femu_ps_core_rules.h"
+#include "femu_ps_core_words.h"
+#include "femu_ps_pb_delivery_rules.h"
 
 #define TABLE_LEN(t) (sizeof(t) / sizeof((t)[0]))
 
-/* convert.rs:190 */
-static const char *const kSupportedSubscriptionFields[] = {
-    "name", "topic", "ack_deadline_seconds", "enable_message_ordering", "retain_acked_messages",
-    "message_retention_duration", "filter", "dead_letter_policy", "retry_policy", "push_config", "labels",
-    "expiration_policy", "state"};
-/* convert.rs:209 */
-static const char *const kUnsupportedSubscriptionFields[] = {
-    "bigquery_config", "cloud_storage_config", "bigtable_config", "detached", "enable_exactly_once_delivery",
-    "topic_message_retention_duration", "analytics_hub_subscription_info", "message_transforms", "tags"};
-/* convert.rs:234 */
-static const char *const kMutableSubscriptionFields[] = {
-    "ack_deadline_seconds", "push_config", "labels", "expiration_policy", "retain_acked_messages",
-    "message_retention_duration", "retry_policy", "dead_letter_policy"};
-/* convert.rs:249 */
-static const char *const kImmutableSubscriptionFields[] = {"name", "topic", "enable_message_ordering", "filter"};
-/* convert.rs:296 */
-static const char *const kSupportedTopicFields[] = {"name", "labels", "message_storage_policy", "kms_key_name",
-                                                    "tags", "state", "satisfies_pzs", "message_retention_duration"};
-/* convert.rs:310 */
-static const char *const kUnsupportedTopicFields[] = {"schema_settings", "ingestion_data_source_settings",
-                                                      "message_transforms"};
-/* convert.rs:318 */
-static const char *const kStrictRefusedTopicFields[] = {"message_storage_policy", "kms_key_name", "tags"};
+/* The field names are classified by femu_ps_subscription_field_kind and femu_ps_topic_field_kind
+ * (femu_ps_core_words.h), generated from convert.rs:190-318. */
 
 bool femu_ps_pb_is_declared_subscription_field(femu_slice_t field) {
-  return slice_in(field, kSupportedSubscriptionFields, TABLE_LEN(kSupportedSubscriptionFields)) ||
-         slice_in(field, kUnsupportedSubscriptionFields, TABLE_LEN(kUnsupportedSubscriptionFields));
+  return femu_ps_subscription_field_kind(field.ptr, field.len) != 0U;
 }
 
 bool femu_ps_pb_is_declared_topic_field(femu_slice_t field) {
-  return slice_in(field, kSupportedTopicFields, TABLE_LEN(kSupportedTopicFields)) ||
-         slice_in(field, kUnsupportedTopicFields, TABLE_LEN(kUnsupportedTopicFields));
+  return femu_ps_topic_field_kind(field.ptr, field.len) != 0U;
 }
 
 /* "<before><field><after>" as an error of `code`. Returns false. */
@@ -118,38 +86,33 @@ bool femu_ps_pb_validate_push_config_options(const femu_ps_pb_msg_t *push, femu_
 }
 
 bool femu_ps_pb_validate_subscription_options(const femu_ps_pb_msg_t *sub, femu_ps_error_t *err) {
-  const char *unsupported = NULL;
-  if (femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__BIGQUERY_CONFIG)) {
-    unsupported = "bigquery_config";
-  } else if (femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__CLOUD_STORAGE_CONFIG)) {
-    unsupported = "cloud_storage_config";
-  } else if (femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__BIGTABLE_CONFIG)) {
-    unsupported = "bigtable_config";
-  } else if (femu_ps_pb_bool(sub, FEMU_PS_PB_SUBSCRIPTION__DETACHED)) {
-    unsupported = "detached";
-  } else if (femu_ps_pb_bool(sub, FEMU_PS_PB_SUBSCRIPTION__ENABLE_EXACTLY_ONCE_DELIVERY)) {
-    unsupported = "enable_exactly_once_delivery";
-  } else if (femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__TOPIC_MESSAGE_RETENTION_DURATION)) {
-    unsupported = "topic_message_retention_duration";
-  } else if (femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__ANALYTICS_HUB_SUBSCRIPTION_INFO)) {
-    unsupported = "analytics_hub_subscription_info";
-  } else if (femu_ps_pb_count(sub, FEMU_PS_PB_SUBSCRIPTION__MESSAGE_TRANSFORMS) != 0U) {
-    unsupported = "message_transforms";
-  } else if (femu_ps_pb_count(sub, FEMU_PS_PB_SUBSCRIPTION__TAGS) != 0U) {
-    unsupported = "tags";
-  }
-  if (unsupported != NULL) return unsupported_subscription_field(err, unsupported);
+  /* convert.rs:209, in the reference's order. */
+  static const char *const kUnsupported[9] = {
+      "bigquery_config", "cloud_storage_config", "bigtable_config", "detached", "enable_exactly_once_delivery",
+      "topic_message_retention_duration", "analytics_hub_subscription_info", "message_transforms", "tags"};
+  uint32_t present = (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__BIGQUERY_CONFIG) |
+                     (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__CLOUD_STORAGE_CONFIG) << 1 |
+                     (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__BIGTABLE_CONFIG) << 2 |
+                     (uint32_t)femu_ps_pb_bool(sub, FEMU_PS_PB_SUBSCRIPTION__DETACHED) << 3 |
+                     (uint32_t)femu_ps_pb_bool(sub, FEMU_PS_PB_SUBSCRIPTION__ENABLE_EXACTLY_ONCE_DELIVERY) << 4 |
+                     (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__TOPIC_MESSAGE_RETENTION_DURATION) << 5 |
+                     (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__ANALYTICS_HUB_SUBSCRIPTION_INFO) << 6 |
+                     (uint32_t)(femu_ps_pb_count(sub, FEMU_PS_PB_SUBSCRIPTION__MESSAGE_TRANSFORMS) != 0U) << 7 |
+                     (uint32_t)(femu_ps_pb_count(sub, FEMU_PS_PB_SUBSCRIPTION__TAGS) != 0U) << 8;
+  uint32_t first = femu_ps_subscription_unsupported(present);
+  if (first < 9U) return unsupported_subscription_field(err, kUnsupported[first]);
   return femu_ps_pb_validate_push_config_options(femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG), err);
 }
 
 bool femu_ps_pb_validate_subscription_update_path(femu_slice_t path, femu_ps_error_t *err) {
-  if (slice_in(path, kMutableSubscriptionFields, TABLE_LEN(kMutableSubscriptionFields))) return true;
-  if (slice_in(path, kImmutableSubscriptionFields, TABLE_LEN(kImmutableSubscriptionFields))) {
+  uint32_t verdict = femu_ps_subscription_path_verdict(femu_ps_subscription_field_kind(path.ptr, path.len));
+  if (verdict == 0U) return true;
+  if (verdict == 1U) {
     return fail_about(err, FEMU_PS_INVALID_ARGUMENT,
                       "Invalid update_mask provided in the UpdateSubscriptionRequest: the '", path,
                       "' field in the Subscription is not mutable.");
   }
-  if (femu_ps_pb_is_declared_subscription_field(path)) {
+  if (verdict == 2U) {
     return fail_about(err, FEMU_PS_UNIMPLEMENTED, "updating ", path, " is not supported by the Pub/Sub emulator");
   }
   return fail_about(err, FEMU_PS_INVALID_ARGUMENT, "Invalid update_mask provided in the UpdateSubscriptionRequest: '",
@@ -171,14 +134,15 @@ bool femu_ps_pb_validate_subscription_update_mask(const femu_ps_pb_msg_t *mask, 
 
 /* `unsupported_topic_field` (convert.rs:328). */
 static bool unsupported_topic_field(femu_ps_error_t *err, femu_slice_t field, bool strict) {
-  bool refused = strict && slice_in(field, kStrictRefusedTopicFields, TABLE_LEN(kStrictRefusedTopicFields));
+  uint32_t kind = femu_ps_topic_field_kind(field.ptr, field.len);
+  bool refused = femu_ps_topic_path_verdict(kind, strict, false, false) == 1U && kind != 2U;
   femu_ps_buf_t b;
   femu_ps_buf_init(&b);
   femu_ps_buf_str(&b, "topic.");
   femu_ps_buf_slice(&b, field);
-  if (refused && !slice_is(field, "message_storage_policy")) {
+  if (refused && kind != 3U) {
     femu_ps_buf_str(&b, " is refused by the strict profile: ");
-    femu_ps_buf_str(&b, slice_is(field, "kms_key_name")
+    femu_ps_buf_str(&b, kind == 4U
                             ? "production checks the key against Cloud KMS and the Pub/Sub service agent's access to "
                               "it; Fireemu has no Cloud KMS inventory"
                             : "production checks Resource Manager tag keys and values and the caller's permission to "
@@ -201,21 +165,17 @@ static bool unsupported_topic_field(femu_ps_error_t *err, femu_slice_t field, bo
 }
 
 bool femu_ps_pb_validate_topic_options(const femu_ps_pb_msg_t *topic, bool strict, femu_ps_error_t *err) {
-  const char *unstored = NULL;
-  if (femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS)) {
-    unstored = "schema_settings";
-  } else if (femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__KMS_KEY_NAME).len != 0U && strict) {
-    unstored = "kms_key_name";
-  } else if (femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__MESSAGE_STORAGE_POLICY) && strict) {
-    unstored = "message_storage_policy";
-  } else if (femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__INGESTION_DATA_SOURCE_SETTINGS)) {
-    unstored = "ingestion_data_source_settings";
-  } else if (femu_ps_pb_count(topic, FEMU_PS_PB_TOPIC__MESSAGE_TRANSFORMS) != 0U) {
-    unstored = "message_transforms";
-  } else if (femu_ps_pb_count(topic, FEMU_PS_PB_TOPIC__TAGS) != 0U && strict) {
-    unstored = "tags";
-  }
-  return unstored == NULL || unsupported_topic_field(err, text(unstored), strict);
+  /* convert.rs:296-330, in the reference's order. */
+  static const char *const kUnstored[6] = {"schema_settings", "kms_key_name", "message_storage_policy",
+                                           "ingestion_data_source_settings", "message_transforms", "tags"};
+  uint32_t present = (uint32_t)femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS) |
+                     (uint32_t)(femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__KMS_KEY_NAME).len != 0U) << 1 |
+                     (uint32_t)femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__MESSAGE_STORAGE_POLICY) << 2 |
+                     (uint32_t)femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__INGESTION_DATA_SOURCE_SETTINGS) << 3 |
+                     (uint32_t)(femu_ps_pb_count(topic, FEMU_PS_PB_TOPIC__MESSAGE_TRANSFORMS) != 0U) << 4 |
+                     (uint32_t)(femu_ps_pb_count(topic, FEMU_PS_PB_TOPIC__TAGS) != 0U) << 5;
+  uint32_t first = femu_ps_topic_unstored(present, strict);
+  return first == 6U || unsupported_topic_field(err, text(kUnstored[first]), strict);
 }
 
 bool femu_ps_pb_validate_topic_update_options(const femu_ps_pb_msg_t *request, bool strict, femu_ps_error_t *err) {
@@ -227,22 +187,16 @@ bool femu_ps_pb_validate_topic_update_options(const femu_ps_pb_msg_t *request, b
   uint32_t count = femu_ps_pb_count(mask, FEMU_PS_PB_FIELD_MASK__PATHS);
   for (uint32_t i = 0U; i < count; i++) {
     femu_slice_t path = femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, i);
-    const uint8_t *dot = path.len > 0U ? memchr(path.ptr, '.', path.len) : NULL;
-    femu_slice_t head = dot != NULL ? femu_slice_from_bytes(path.ptr, (size_t)(dot - path.ptr)) : path;
-    if (slice_in(head, kUnsupportedTopicFields, TABLE_LEN(kUnsupportedTopicFields)) ||
-        (strict && slice_in(head, kStrictRefusedTopicFields, TABLE_LEN(kStrictRefusedTopicFields)))) {
-      return unsupported_topic_field(err, head, strict);
-    }
-    if (slice_is(head, "tags")) {
+    size_t dot = femu_ps_find_byte(path.ptr, 0U, path.len, '.');
+    femu_slice_t head = femu_slice_from_bytes(path.ptr, dot);
+    uint32_t verdict = femu_ps_topic_path_verdict(femu_ps_topic_field_kind(head.ptr, head.len), strict, dot < path.len,
+                                                  femu_ps_topic_policy_member(path.ptr, path.len));
+    if (verdict == 1U) return unsupported_topic_field(err, head, strict);
+    if (verdict == 2U) {
       return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
                           "topic.tags is immutable: tags can only be set when the topic is created");
     }
-    bool unknown_policy_member = slice_is(head, "message_storage_policy") && dot != NULL &&
-                                 !slice_is(path, "message_storage_policy.allowed_persistence_regions") &&
-                                 !slice_is(path, "message_storage_policy.enforce_in_transit");
-    if (!femu_ps_pb_is_declared_topic_field(head) || unknown_policy_member) {
-      return fail_about(err, FEMU_PS_INVALID_ARGUMENT, "unknown update_mask path ", path, "");
-    }
+    if (verdict == 3U) return fail_about(err, FEMU_PS_INVALID_ARGUMENT, "unknown update_mask path ", path, "");
   }
   return true;
 }
@@ -302,9 +256,9 @@ void femu_ps_pb_wire_error_message(const femu_ps_error_t *err, femu_ps_buf_t *ou
       size_t suffix_len = strlen(suffix);
       if (rest_len < suffix_len || memcmp(rest + rest_len - suffix_len, suffix, suffix_len) != 0) break;
       size_t name_len = rest_len - suffix_len;
-      size_t slash = name_len;
-      while (slash > 0U && rest[slash - 1U] != '/') slash--;
-      if (slash == 0U) break;
+      size_t last = femu_ps_last_byte((const uint8_t *)rest, 0U, name_len, '/');
+      if (last == name_len) break;
+      size_t slash = last + 1U;
       femu_ps_buf_str(out, prefix);
       femu_ps_buf_str(out, " (resource=");
       femu_ps_buf_bytes(out, rest + slash, name_len - slash);

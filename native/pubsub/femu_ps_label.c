@@ -25,6 +25,8 @@ bool femu_ps_ranges_contain(_array const uint32_t *first, _array const uint32_t 
 
 #ifndef C2PULSE
 
+#include "femu_ps_core_rules.h"
+
 bool femu_ps_is_lowercase_or_other_letter(uint32_t scalar) {
   return femu_ps_ranges_contain(femu_ps_letter_first, femu_ps_letter_last, femu_ps_letter_count, scalar);
 }
@@ -35,20 +37,14 @@ bool femu_ps_is_lowercase_other_letter_or_number(uint32_t scalar) {
 }
 
 bool femu_ps_is_label_value_char(uint32_t scalar) {
-  return scalar == '_' || scalar == '-' || femu_ps_is_lowercase_other_letter_or_number(scalar);
+  return femu_ps_label_value_char(scalar, false) || femu_ps_is_lowercase_other_letter_or_number(scalar);
 }
 
 static const char kInvalidPrefix[] =
     "You have passed an invalid argument to the service (argument=Invalid labels: Invalid field \"labels";
 
 /* Number of scalars in valid UTF-8. */
-static size_t scalar_count(femu_slice_t s) {
-  size_t count = 0U;
-  for (size_t at = 0U; at < s.len; at += femu_utf8_step(s.ptr, s.len, at)) {
-    count++;
-  }
-  return count;
-}
+static size_t scalar_count(femu_slice_t s) { return femu_ps_scalar_count(s.ptr, s.len); }
 
 bool femu_ps_label_validate(femu_slice_t key, femu_slice_t value, femu_ps_error_t *err) {
   if (!femu_utf8_validate(key.ptr, key.len) || !femu_utf8_validate(value.ptr, value.len)) {

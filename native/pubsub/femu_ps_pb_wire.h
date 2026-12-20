@@ -134,16 +134,25 @@ typedef struct {
 
 /* --- C-with-PAL kernels --- */
 
+/* 128 to the power `n`, for `n` up to 10: the values a varint of `n` bytes can hold stop below it. */
+#define FEMU_PS_PB_P128(n) (n == 1 ? 128 : n == 2 ? 16384 : n == 3 ? 2097152 : n == 4 ? 268435456 : \
+  n == 5 ? 34359738368 : n == 6 ? 4398046511104 : n == 7 ? 562949953421312 : n == 8 ? 72057594037927936 : \
+  n == 9 ? 9223372036854775808 : 1180591620717411303424)
+
 /* Splits a field key as prost's `decode_key` does. Returns 0 and sets `*tag` (1..2^29-1) and `*wire` (0..5); 1 when
  * the key exceeds 32 bits; 2 when the wire type is 6 or 7; 3 when the field number is 0. */
 uint8_t femu_ps_pb_key_split(uint64_t key, _out uint32_t *tag, _out uint8_t *wire)
   _ensures(return <= 3)
   _ensures(return == 1 ==> key > 4294967295ULL)
   _ensures(key > 4294967295ULL ==> return == 1)
-  _ensures(return == 0 ==> (*tag >= 1 && *tag <= 536870911 && *wire <= 5));
+  _ensures(return == 0 ==> (*tag >= 1 && *tag <= 536870911 && *wire <= 5))
+  _ensures((return == 2) == (key <= 4294967295ULL && key % 8 > 5))
+  _ensures((return == 3) == (key <= 4294967295ULL && key % 8 <= 5 && key / 8 == 0))
+  _ensures(return == 0 ==> (*tag == key / 8 && *wire == key % 8));
 /* Bytes of the varint encoding of `value` (1..10). */
 uint32_t femu_ps_pb_varint_len(uint64_t value)
-  _ensures(return >= 1 && return <= 10);
+  _ensures(return >= 1 && return <= 10)
+  _ensures((_specint)value < FEMU_PS_PB_P128(return) && (return == 1 || (_specint)value >= FEMU_PS_PB_P128(return - 1)));
 /* Writes the varint encoding of `value` into `out` (10 bytes of room) and returns its length. */
 uint32_t femu_ps_pb_varint_put(uint64_t value, _array uint8_t *out)
   _requires(out._length == 10)
@@ -155,7 +164,9 @@ bool femu_ps_pb_len_fits(uint64_t len, uint32_t pos, uint32_t size)
   _ensures(return == (len <= (uint64_t)(size - pos)));
 /* The int32 a varint decodes to (prost: `value as i32`), sign-extended. */
 int64_t femu_ps_pb_int32_from_varint(uint64_t value)
-  _ensures(return >= -2147483648LL && return <= 2147483647LL);
+  _ensures(return >= -2147483648LL && return <= 2147483647LL)
+  _ensures((_specint)return == ((_specint)value % 4294967296 >= 2147483648 ? (_specint)value % 4294967296 - 4294967296
+                                                                              : (_specint)value % 4294967296));
 
 /* --- Decoding --- */
 

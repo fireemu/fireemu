@@ -25,6 +25,7 @@
  * for a policy without a TTL, or a duration). A duration is <seconds> or <seconds>.<nanos>; `-` is none. In an
  * <update> an item of `_` is not selected. <bindings> is `;`-separated <role hex>=<member hex>+<member hex>... */
 #include "femu_ps_diff.h"
+#include "femu_ps_diff_rules.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -50,24 +51,13 @@ static void store_free(store_t *s) {
   s->count = 0U;
 }
 
-static int hex_val(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return -1;
-}
-
 /* Decodes `len` hex characters into bytes kept alive by `store`. */
 static bool unhex(store_t *store, const char *text, size_t len, femu_slice_t *out) {
   if (len % 2U != 0U || store->count >= REG_MAX_STORE) return false;
   uint8_t *bytes = malloc(len / 2U + 1U);
   if (bytes == NULL) return false;
   store->ptrs[store->count++] = bytes;
-  for (size_t i = 0U; i < len / 2U; i++) {
-    int hi = hex_val(text[2U * i]);
-    int lo = hex_val(text[2U * i + 1U]);
-    if (hi < 0 || lo < 0) return false;
-    bytes[i] = (uint8_t)((hi << 4) | lo);
-  }
+  if (!femu_ps_diff_unhex((const uint8_t *)text, len, false, bytes)) return false;
   *out = femu_slice_from_bytes(bytes, len / 2U);
   return true;
 }
@@ -95,7 +85,7 @@ static bool answer(FILE *out, bool ok, femu_ps_error_t *err) {
 static size_t split_at(char *text, char sep, char **items, size_t max) {
   size_t n = 0U;
   char *at = text;
-  while (n < max) {
+  while (femu_ps_diff_field_room(n, max)) {
     items[n++] = at;
     char *next = strchr(at, sep);
     if (next == NULL) break;
@@ -127,7 +117,7 @@ static void put_duration(FILE *out, femu_ps_duration_t d) {
 }
 
 static bool selected(const char *item) {
-  return strcmp(item, "_") != 0;
+  return !femu_ps_text_equals(FEMU_PS_DIFF_WORD(item, "_"));
 }
 
 /* Reads a <config> or an <update>: every selected item lands in `update`. */
@@ -148,7 +138,7 @@ static bool parse_items(store_t *store, char *field, femu_ps_subscription_update
   }
   if (selected(items[2])) {
     update->set_message_retention = true;
-    update->has_message_retention = strcmp(items[2], "-") != 0;
+    update->has_message_retention = !femu_ps_text_equals(FEMU_PS_DIFF_WORD(items[2], "-"));
     if (update->has_message_retention && !parse_duration(items[2], &update->message_retention)) return false;
   }
   if (selected(items[3])) *ordering = items[3][0] == '1';
@@ -158,7 +148,7 @@ static bool parse_items(store_t *store, char *field, femu_ps_subscription_update
   }
   if (selected(items[5])) {
     update->set_dead_letter_policy = true;
-    update->has_dead_letter_policy = strcmp(items[5], "-") != 0;
+    update->has_dead_letter_policy = !femu_ps_text_equals(FEMU_PS_DIFF_WORD(items[5], "-"));
     if (update->has_dead_letter_policy) {
       char *colon = strchr(items[5], ':');
       if (colon == NULL) return false;
@@ -168,7 +158,7 @@ static bool parse_items(store_t *store, char *field, femu_ps_subscription_update
   }
   if (selected(items[6])) {
     update->set_retry_policy = true;
-    update->has_retry_policy = strcmp(items[6], "-") != 0;
+    update->has_retry_policy = !femu_ps_text_equals(FEMU_PS_DIFF_WORD(items[6], "-"));
     if (update->has_retry_policy) {
       char *colon = strchr(items[6], ':');
       if (colon == NULL) return false;
@@ -185,8 +175,8 @@ static bool parse_items(store_t *store, char *field, femu_ps_subscription_update
   }
   if (selected(items[8])) {
     update->set_expiration_policy = true;
-    update->has_expiration_policy = strcmp(items[8], "-") != 0;
-    update->has_expiration_ttl = update->has_expiration_policy && strcmp(items[8], "n") != 0;
+    update->has_expiration_policy = !femu_ps_text_equals(FEMU_PS_DIFF_WORD(items[8], "-"));
+    update->has_expiration_ttl = update->has_expiration_policy && !femu_ps_text_equals(FEMU_PS_DIFF_WORD(items[8], "n"));
     if (update->has_expiration_ttl && !parse_duration(items[8], &update->expiration_ttl)) return false;
   }
   return true;
@@ -219,12 +209,10 @@ static void put_config(FILE *out, const femu_ps_subscription_config_t *c) {
   fputc(',', out);
   put_hex(out, c->push_endpoint);
   fputc(',', out);
-  if (!c->has_expiration_policy) {
-    fputc('-', out);
-  } else if (!c->has_expiration_ttl) {
-    fputc('n', out);
-  } else {
-    put_duration(out, c->expiration_ttl);
+  switch (femu_ps_diff_expiration_form(c->has_expiration_policy, c->has_expiration_ttl)) {
+  case 0U: fputc('-', out); break;
+  case 1U: fputc('n', out); break;
+  default: put_duration(out, c->expiration_ttl); break;
   }
 }
 
@@ -239,11 +227,11 @@ static void put_policy(FILE *out, const femu_ps_policy_t *p) {
   put_hex(out, p->etag);
   fputc('\t', out);
   for (size_t i = 0U; i < p->binding_count; i++) {
-    if (i > 0U) fputc(';', out);
+    if (femu_ps_diff_separated(i)) fputc(';', out);
     put_hex(out, p->bindings[i].role);
     fputc('=', out);
     for (size_t k = 0U; k < p->bindings[i].member_count; k++) {
-      if (k > 0U) fputc('+', out);
+      if (femu_ps_diff_separated(k)) fputc('+', out);
       put_hex(out, p->bindings[i].members[k]);
     }
   }
@@ -257,9 +245,11 @@ static bool parse_bindings(store_t *store, char *field, femu_ps_binding_t *bindi
   char *items[REG_MAX_BINDINGS];
   size_t n = split_at(field, ';', items, REG_MAX_BINDINGS);
   for (size_t i = 0U; i < n; i++) {
-    char *eq = strchr(items[i], '=');
-    if (eq == NULL) return false;
-    if (!unhex(store, items[i], (size_t)(eq - items[i]), &bindings[i].role)) return false;
+    size_t len = strlen(items[i]);
+    size_t at = femu_ps_diff_find((const uint8_t *)items[i], len, '=');
+    if (at == len) return false;
+    char *eq = items[i] + at;
+    if (!unhex(store, items[i], at, &bindings[i].role)) return false;
     bindings[i].members = members[i];
     bindings[i].member_count = 0U;
     if (eq[1] != '\0') {
@@ -276,7 +266,7 @@ static bool parse_bindings(store_t *store, char *field, femu_ps_binding_t *bindi
 }
 
 static int64_t seconds_to_nanos(const char *text) {
-  return (int64_t)strtoll(text, NULL, 10) * 1000000000LL;
+  return femu_ps_diff_seconds_nanos((int64_t)strtoll(text, NULL, 10));
 }
 
 static bool handle_list(FILE *out, store_t *store, char **f, size_t nf, femu_ps_error_t *err) {
@@ -290,15 +280,15 @@ static bool handle_list(FILE *out, store_t *store, char **f, size_t nf, femu_ps_
   bool strict = f[7][0] == '1';
   femu_ps_names_t names = {NULL, 0U};
   bool ok;
-  if (strcmp(f[2], "T") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[2], "T"))) {
     ok = femu_ps_registry_list_topics(g_reg, arg, &names);
-  } else if (strcmp(f[2], "S") == 0) {
+  } else if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[2], "S"))) {
     ok = femu_ps_registry_list_subscriptions(g_reg, arg, &names);
-  } else if (strcmp(f[2], "TS") == 0) {
+  } else if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[2], "TS"))) {
     ok = femu_ps_registry_topic_subscriptions(g_reg, arg, &names, err);
-  } else if (strcmp(f[2], "N") == 0) {
+  } else if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[2], "N"))) {
     ok = femu_ps_registry_list_snapshots(g_reg, arg, now, &names);
-  } else if (strcmp(f[2], "TN") == 0) {
+  } else if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[2], "TN"))) {
     ok = femu_ps_registry_list_topic_snapshots(g_reg, arg, now, &names, err);
   } else {
     return false;
@@ -325,8 +315,8 @@ static bool handle_subscription(FILE *out, store_t *store, char **f, size_t nf, 
   const char *op = f[1];
   femu_slice_t name;
   if (nf < 3U || !unhex_field(store, f[2], &name)) return false;
-  if (strcmp(op, "S-") == 0 && nf == 3U) return answer(out, femu_ps_registry_delete_subscription(g_reg, name, err), err);
-  if (strcmp(op, "SG") == 0 && nf == 3U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "S-")), nf, 3U)) return answer(out, femu_ps_registry_delete_subscription(g_reg, name, err), err);
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "SG")), nf, 3U)) {
     femu_ps_subscription_config_t config;
     if (!femu_ps_registry_get_subscription(g_reg, name, &config, err)) return answer(out, false, err);
     fputs("OK\t", out);
@@ -342,11 +332,11 @@ static bool handle_subscription(FILE *out, store_t *store, char **f, size_t nf, 
   bool ordering = false;
   bool set_filter = false;
   femu_slice_t filter = femu_slice_from_bytes(NULL, 0U);
-  if (strcmp(op, "SU") == 0 && nf == 5U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "SU")), nf, 5U)) {
     if (!parse_items(store, f[4], &update, &ordering, &set_filter, &filter)) return false;
     return answer(out, femu_ps_registry_update_subscription(g_reg, name, &update, f[3][0] == '1', err), err);
   }
-  if (strcmp(op, "S+") == 0 && nf == 5U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "S+")), nf, 5U)) {
     femu_ps_subscription_config_t config;
     memset(&config, 0, sizeof(config));
     config.name = name;
@@ -379,15 +369,15 @@ static bool handle_snapshot(FILE *out, store_t *store, char **f, size_t nf, femu
   femu_ps_snapshot_t snapshot;
   if (nf < 4U || !unhex_field(store, f[2], &name)) return false;
   bool ok;
-  if (strcmp(op, "N+") == 0 && nf == 5U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "N+")), nf, 5U)) {
     femu_slice_t subscription;
     if (!unhex_field(store, f[3], &subscription)) return false;
     femu_ps_snapshot_source_t source = {false, 0};
     ok = femu_ps_registry_create_snapshot(g_reg, name, subscription, NULL, 0U, seconds_to_nanos(f[4]), &source,
                                           &snapshot, err);
-  } else if (strcmp(op, "NG") == 0 && nf == 4U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "NG")), nf, 4U)) {
     ok = femu_ps_registry_get_snapshot(g_reg, name, seconds_to_nanos(f[3]), &snapshot, err);
-  } else if (strcmp(op, "N-") == 0 && nf == 4U) {
+  } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "N-")), nf, 4U)) {
     return answer(out, femu_ps_registry_delete_snapshot(g_reg, name, seconds_to_nanos(f[3]), err), err);
   } else {
     return false;
@@ -405,18 +395,18 @@ static bool handle_policy(FILE *out, store_t *store, char **f, size_t nf, femu_p
   femu_slice_t resource;
   femu_ps_policy_t policy;
   if (nf < 3U || !unhex_field(store, f[2], &resource)) return false;
-  if (strcmp(f[1], "PG") == 0 && nf == 3U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "PG")), nf, 3U)) {
     if (!femu_ps_registry_get_policy(g_reg, resource, &policy, err)) return answer(out, false, err);
     put_policy(out, &policy);
     return true;
   }
-  if (strcmp(f[1], "PS") == 0 && nf == 6U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "PS")), nf, 6U)) {
     femu_slice_t etag;
     femu_ps_binding_t bindings[REG_MAX_BINDINGS];
     static femu_slice_t members[REG_MAX_BINDINGS][REG_MAX_MEMBERS];
     size_t count = 0U;
     if (!unhex_field(store, f[3], &etag) || !parse_bindings(store, f[5], bindings, members, &count)) return false;
-    bool has_version = strcmp(f[4], "-") != 0;
+    bool has_version = !femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[4], "-"));
     uint32_t version = has_version ? (uint32_t)strtoul(f[4], NULL, 10) : 0U;
     if (!femu_ps_registry_set_policy(g_reg, resource, etag, has_version, version, bindings, count, &policy, err)) {
       return answer(out, false, err);
@@ -430,23 +420,23 @@ static bool handle_policy(FILE *out, store_t *store, char **f, size_t nf, femu_p
 static bool handle_topic(FILE *out, store_t *store, char **f, size_t nf, femu_ps_error_t *err) {
   femu_slice_t name;
   if (nf != 3U || !unhex_field(store, f[2], &name)) return false;
-  if (strcmp(f[1], "T+") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "T+"))) {
     femu_ps_topic_t topic;
     memset(&topic, 0, sizeof(topic));
     topic.name = name;
     return answer(out, femu_ps_registry_create_topic(g_reg, &topic, err), err);
   }
-  if (strcmp(f[1], "T-") == 0) return answer(out, femu_ps_registry_delete_topic(g_reg, name, err), err);
-  if (strcmp(f[1], "TX") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "T-"))) return answer(out, femu_ps_registry_delete_topic(g_reg, name, err), err);
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "TX"))) {
     fprintf(out, "OK\t%d\n", femu_ps_registry_topic_exists(g_reg, name) ? 1 : 0);
     return true;
   }
-  if (strcmp(f[1], "CP") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "CP"))) {
     femu_ps_registry_clear_project(g_reg, name);
     fputs("OK\n", out);
     return true;
   }
-  if (strcmp(f[1], "TOK") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "TOK"))) {
     char token[FEMU_PS_PAGE_TOKEN_LEN + 1U];
     femu_ps_page_token(name.ptr, name.len, token);
     fprintf(out, "OK\t%s\n", token);
@@ -456,8 +446,8 @@ static bool handle_topic(FILE *out, store_t *store, char **f, size_t nf, femu_ps
 }
 
 bool femu_ps_registry_diff_handle(FILE *out, char **f, size_t nf) {
-  if (nf < 2U || strcmp(f[0], "REG") != 0) return false;
-  if (strcmp(f[1], "NEW") == 0) {
+  if (nf < 2U || !femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[0], "REG"))) return false;
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "NEW"))) {
     femu_ps_registry_free(g_reg);
     g_reg = femu_ps_registry_new();
     if (g_reg == NULL) return false;
@@ -471,7 +461,7 @@ bool femu_ps_registry_diff_handle(FILE *out, char **f, size_t nf) {
   femu_ps_error_init(&err);
   bool understood;
   const char *op = f[1];
-  if (strcmp(op, "L") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "L"))) {
     understood = handle_list(out, &store, f, nf, &err);
   } else if (op[0] == 'S') {
     understood = handle_subscription(out, &store, f, nf, &err);

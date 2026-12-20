@@ -24,7 +24,7 @@ static inline size_t femu_toml_key_end(_array const uint8_t *s, size_t n, size_t
   return i;
 }
 
-static int hex_value(uint8_t ch)
+static inline int hex_value(uint8_t ch)
   _ensures(return == ((ch >= 48 && ch <= 57) ? ch - 48 : ((ch >= 97 && ch <= 102) ? ch - 87 : ((ch >= 65 && ch <= 70) ? ch - 55 : -1))))
 {
   if (ch >= '0' && ch <= '9') return ch - '0';

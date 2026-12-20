@@ -23,10 +23,8 @@
 #include "../../native/re2/femu_re2.c"
 #include "../../native/cel/generated/FemuCelSpec.c"
 
-/* Pull in only the PAL-verified pure CEL header & step kernel without `<math.h>` / `<stdio.h>` */
-#define C2PULSE 1
+/* Use the production clock conversions when including the CEL evaluator. */
 #include "../../native/cel/femu_cel.c"
-#undef C2PULSE
 
 uint8_t nondet_u8(void);
 uint16_t nondet_u16(void);

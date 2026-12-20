@@ -23,6 +23,7 @@
  * <messages> is ";"-joined <data>|<attributes>|<ordering key>, or `-` for none; an id list is ","-joined, `-` when
  * empty, and an item of `.` is the empty id. */
 #include "femu_ps_diff.h"
+#include "femu_ps_diff_rules.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -46,24 +47,13 @@ static void store_free(store_t *s) {
   s->count = 0U;
 }
 
-static int hex_val(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return -1;
-}
-
 static bool unhex(store_t *store, const char *text, femu_slice_t *out) {
   size_t len = strlen(text);
   if (len % 2U != 0U || store->count >= DLV_MAX_STORE) return false;
   uint8_t *bytes = malloc(len / 2U + 1U);
   if (bytes == NULL) return false;
   store->ptrs[store->count++] = bytes;
-  for (size_t i = 0U; i < len / 2U; i++) {
-    int hi = hex_val(text[2U * i]);
-    int lo = hex_val(text[2U * i + 1U]);
-    if (hi < 0 || lo < 0) return false;
-    bytes[i] = (uint8_t)((hi << 4) | lo);
-  }
+  if (!femu_ps_diff_unhex((const uint8_t *)text, len, false, bytes)) return false;
   *out = femu_slice_from_bytes(bytes, len / 2U);
   return true;
 }
@@ -86,7 +76,7 @@ static bool answer(FILE *out, bool ok, femu_ps_error_t *err) {
 static size_t split_at(char *text, char sep, char **items, size_t max) {
   size_t n = 0U;
   char *at = text;
-  while (n < max) {
+  while (femu_ps_diff_field_room(n, max)) {
     items[n++] = at;
     char *next = strchr(at, sep);
     if (next == NULL) break;
@@ -99,11 +89,11 @@ static size_t split_at(char *text, char sep, char **items, size_t max) {
 /* An id list: `-` is empty, `.` is the empty id. */
 static bool parse_ids(store_t *store, char *field, femu_slice_t *ids, size_t *count) {
   *count = 0U;
-  if (strcmp(field, "-") == 0) return true;
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(field, "-"))) return true;
   char *items[DLV_MAX_IDS];
   size_t n = split_at(field, ',', items, DLV_MAX_IDS);
   for (size_t i = 0U; i < n; i++) {
-    if (!unhex(store, strcmp(items[i], ".") == 0 ? "" : items[i], &ids[i])) return false;
+    if (!unhex(store, femu_ps_text_equals(FEMU_PS_DIFF_WORD(items[i], ".")) ? "" : items[i], &ids[i])) return false;
   }
   *count = n;
   return true;
@@ -114,7 +104,7 @@ static bool parse_message(store_t *store, char *field, femu_ps_message_t *messag
   if (split_at(field, '|', parts, 3U) != 3U) return false;
   memset(message, 0, sizeof(*message));
   if (!unhex(store, parts[0], &message->data) || !unhex(store, parts[2], &message->ordering_key)) return false;
-  if (strcmp(parts[1], "-") == 0) return true;
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(parts[1], "-"))) return true;
   char *pairs[DLV_MAX_ATTRS];
   size_t n = split_at(parts[1], ',', pairs, DLV_MAX_ATTRS);
   for (size_t i = 0U; i < n; i++) {
@@ -148,7 +138,7 @@ static bool handle_publish(FILE *out, femu_ps_registry_t *reg, store_t *store, c
   femu_ps_published_t published;
   femu_ps_published_init(&published);
   bool ok;
-  if (strcmp(f[1], "PUBN") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[1], "PUBN"))) {
     size_t count = (size_t)strtoull(f[4], NULL, 10);
     femu_slice_t data;
     if (!unhex(store, f[5], &data)) return false;
@@ -171,14 +161,14 @@ static bool handle_publish(FILE *out, femu_ps_registry_t *reg, store_t *store, c
   static femu_ps_message_t messages[DLV_MAX_MESSAGES];
   static femu_ps_attr_t attrs[DLV_MAX_MESSAGES][DLV_MAX_ATTRS];
   size_t count = 0U;
-  if (strcmp(f[4], "-") != 0) {
+  if (!femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[4], "-"))) {
     char *items[DLV_MAX_MESSAGES];
     count = split_at(f[4], ';', items, DLV_MAX_MESSAGES);
     for (size_t i = 0U; i < count; i++) {
       if (!parse_message(store, items[i], &messages[i], attrs[i])) return false;
     }
   }
-  if (strcmp(f[5], "-") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[5], "-"))) {
     ok = femu_ps_publish(reg, topic, messages, count, now, &published, err);
   } else {
     femu_slice_t ids[DLV_MAX_IDS];
@@ -202,7 +192,7 @@ static bool handle_pull(FILE *out, femu_ps_registry_t *reg, femu_slice_t sub, ch
   femu_ps_pull_request_t request;
   memset(&request, 0, sizeof(request));
   request.max = (size_t)strtoull(f[3], NULL, 10);
-  request.separate_unkeyed = strcmp(f[6], "1") == 0;
+  request.separate_unkeyed = femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[6], "1"));
   femu_ps_pull_result_t result;
   femu_ps_pull_result_init(&result);
   if (!femu_ps_pull(reg, sub, &request, parse_times(f[4], f[5]), &result, err)) return answer(out, false, err);
@@ -247,7 +237,9 @@ static bool handle_next(FILE *out, femu_ps_registry_t *reg, femu_slice_t sub, ch
   } else {
     fputc('-', out);
   }
-  fprintf(out, "\t%zu\n", ref.config->has_dead_letter_policy ? femu_ps_sub_pending_forward_count(ref.state) : 0U);
+  fprintf(out, "\t%zu\n", (size_t)femu_ps_diff_pending(ref.config->has_dead_letter_policy,
+                                                       ref.config->has_dead_letter_policy
+                                                           ? femu_ps_sub_pending_forward_count(ref.state) : 0U));
   return true;
 }
 
@@ -258,26 +250,26 @@ static bool handle_subscription(FILE *out, femu_ps_registry_t *reg, store_t *sto
   femu_slice_t ids[DLV_MAX_IDS];
   size_t count = 0U;
   if (nf < 3U || !unhex(store, f[2], &sub)) return false;
-  if (strcmp(op, "FN") == 0 && nf == 3U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "FN")), nf, 3U)) {
     return answer(out, femu_ps_registry_mark_function_subscription(reg, sub, err), err);
   }
-  if (strcmp(op, "PULL") == 0 && nf == 7U) return handle_pull(out, reg, sub, f, err);
-  if (strcmp(op, "NEXT") == 0 && nf == 5U) return handle_next(out, reg, sub, f, err);
-  if (strcmp(op, "ACK") == 0 && nf == 4U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "PULL")), nf, 7U)) return handle_pull(out, reg, sub, f, err);
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "NEXT")), nf, 5U)) return handle_next(out, reg, sub, f, err);
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "ACK")), nf, 4U)) {
     size_t acked = 0U;
     if (!parse_ids(store, f[3], ids, &count)) return false;
     if (!femu_ps_acknowledge(reg, sub, ids, count, &acked, err)) return answer(out, false, err);
     fprintf(out, "OK\t%zu\n", acked);
     return true;
   }
-  if (strcmp(op, "MOD") == 0 && nf == 7U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "MOD")), nf, 7U)) {
     if (!parse_ids(store, f[3], ids, &count)) return false;
     uint32_t seconds = (uint32_t)strtoul(f[4], NULL, 10);
     return answer(out, femu_ps_modify_ack_deadline(reg, sub, ids, count, seconds, parse_times(f[5], f[6]), err), err);
   }
-  if (strcmp(op, "MODS") == 0 && nf == 6U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "MODS")), nf, 6U)) {
     uint32_t seconds[DLV_MAX_IDS];
-    if (strcmp(f[3], "-") != 0) {
+    if (!femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[3], "-"))) {
       char *items[DLV_MAX_IDS];
       count = split_at(f[3], ',', items, DLV_MAX_IDS);
       for (size_t i = 0U; i < count; i++) {
@@ -290,7 +282,7 @@ static bool handle_subscription(FILE *out, femu_ps_registry_t *reg, store_t *sto
     }
     return answer(out, femu_ps_modify_ack_deadlines(reg, sub, ids, seconds, count, parse_times(f[4], f[5]), err), err);
   }
-  if (strcmp(op, "KEEP") == 0 && nf == 6U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "KEEP")), nf, 6U)) {
     if (!parse_ids(store, f[3], ids, &count)) return false;
     if (!femu_ps_retain_outstanding_ack_ids(reg, sub, ids, &count, parse_times(f[4], f[5]), err)) {
       return answer(out, false, err);
@@ -300,13 +292,13 @@ static bool handle_subscription(FILE *out, femu_ps_registry_t *reg, store_t *sto
     fputc('\n', out);
     return true;
   }
-  if (strcmp(op, "EXP") == 0 && nf == 5U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "EXP")), nf, 5U)) {
     return answer(out, femu_ps_expire_lapsed(reg, sub, parse_times(f[3], f[4]), err), err);
   }
-  if (strcmp(op, "CONV") == 0 && nf == 5U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "CONV")), nf, 5U)) {
     return answer(out, femu_ps_convert_to_lease_clock(reg, sub, parse_times(f[3], f[4]), err), err);
   }
-  if (strcmp(op, "DONE") == 0 && nf == 4U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "DONE")), nf, 4U)) {
     femu_slice_t message_id;
     bool completed = false;
     if (!unhex(store, f[3], &message_id)) return false;
@@ -319,19 +311,19 @@ static bool handle_subscription(FILE *out, femu_ps_registry_t *reg, store_t *sto
 
 bool femu_ps_delivery_diff_handle(FILE *out, char **f, size_t nf) {
   femu_ps_registry_t *reg = femu_ps_registry_diff_registry();
-  if (nf < 2U || strcmp(f[0], "DLV") != 0 || reg == NULL) return false;
+  if (nf < 2U || !femu_ps_text_equals(FEMU_PS_DIFF_WORD(f[0], "DLV")) || reg == NULL) return false;
   const char *op = f[1];
-  if (strcmp(op, "SEED") == 0 && nf == 3U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "SEED")), nf, 3U)) {
     femu_ps_set_seed(reg, strtoull(f[2], NULL, 10));
     fputs("OK\n", out);
     return true;
   }
-  if (strcmp(op, "PUSHMIN") == 0 && nf == 3U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "PUSHMIN")), nf, 3U)) {
     femu_ps_set_push_minimum_redelivery_interval(reg, strtoll(f[2], NULL, 10));
     fputs("OK\n", out);
     return true;
   }
-  if (strcmp(op, "EXPALL") == 0 && nf == 4U) {
+  if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "EXPALL")), nf, 4U)) {
     femu_ps_expire_all(reg, parse_times(f[2], f[3]));
     fputs("OK\n", out);
     return true;
@@ -341,7 +333,7 @@ bool femu_ps_delivery_diff_handle(FILE *out, char **f, size_t nf) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   bool understood;
-  if (strcmp(op, "PUB") == 0 || strcmp(op, "PUBN") == 0) {
+  if (femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "PUB")) || femu_ps_text_equals(FEMU_PS_DIFF_WORD(op, "PUBN"))) {
     understood = handle_publish(out, reg, &store, f, nf, &err);
   } else {
     understood = handle_subscription(out, reg, &store, f, nf, &err);

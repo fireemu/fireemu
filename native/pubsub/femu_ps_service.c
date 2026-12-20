@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_ps_flow_rules.h"
 #include "femu_ps_label.h"
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_pb_resource.h"
@@ -56,7 +57,7 @@ femu_ps_times_t femu_ps_service_times(femu_ps_service_t *svc, femu_ps_reading_t 
 /* --- Admission (admission.rs) --- */
 
 bool femu_ps_admit_max_messages(int64_t value, size_t *out, femu_ps_error_t *err) {
-  if (value <= 0) {
+  if (!femu_ps_max_messages_ok(value)) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
                         "You have passed an invalid argument to the service (argument=max_messages).");
   }
@@ -65,7 +66,7 @@ bool femu_ps_admit_max_messages(int64_t value, size_t *out, femu_ps_error_t *err
 }
 
 bool femu_ps_admit_ack_deadline(int64_t value, uint32_t *out, femu_ps_error_t *err) {
-  if (value < 0 || value > 600) {
+  if (!femu_ps_ack_deadline_admits(value)) {
     char text[160];
     (void)snprintf(text, sizeof(text),
                    "Invalid ack deadline given (ack_deadline=%lld). The ack deadline must be between 0 and 600 "
@@ -79,7 +80,9 @@ bool femu_ps_admit_ack_deadline(int64_t value, uint32_t *out, femu_ps_error_t *e
 
 bool femu_ps_admit_ack_ids(femu_arena_t *arena, const femu_slice_t *ids, size_t count, femu_slice_t *out,
                            femu_ps_error_t *err) {
-  if (count == 0U) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "You have not specified an ack ID in the request.");
+  if (femu_ps_no_ack_ids(count)) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "You have not specified an ack ID in the request.");
+  }
   for (size_t i = 0U; i < count; i++) {
     char internal[FEMU_PS_ACK_INTERNAL_LEN + 1U];
     if (!femu_ps_ack_token_decode(ids[i], internal)) {
@@ -99,12 +102,13 @@ bool femu_ps_admit_ack_ids(femu_arena_t *arena, const femu_slice_t *ids, size_t 
 }
 
 bool femu_ps_admit_message_count(size_t count, femu_ps_error_t *err) {
-  if (count == 0U) {
+  uint32_t check = femu_ps_message_count_check(count);
+  if (check == 1U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
                         "The value for message_count is too small. You passed 0 in the request, but the minimum value "
                         "is 1.");
   }
-  if (count > 1000U) {
+  if (check == 2U) {
     char text[160];
     (void)snprintf(text, sizeof(text),
                    "The value for message_count is too large. You passed %zu in the request, but the maximum value is "
@@ -116,10 +120,11 @@ bool femu_ps_admit_message_count(size_t count, femu_ps_error_t *err) {
 }
 
 bool femu_ps_admit_publish_request_size(uint64_t bytes, femu_ps_error_t *err) {
-  if (bytes > 10485760ULL) {
+  uint32_t check = femu_ps_request_size_check(bytes);
+  if (check == 1U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "Request payload size exceeds the limit: 10485760 bytes.");
   }
-  if (bytes > 10000000ULL) {
+  if (check == 2U) {
     char text[160];
     (void)snprintf(text, sizeof(text),
                    "The value for request_size is too large. You passed %llu in the request, but the maximum value is "
@@ -139,7 +144,7 @@ const char *femu_ps_missing_seek_target(bool strict) {
 
 bool femu_ps_service_publish(femu_ps_service_t *svc, femu_slice_t topic, const femu_ps_message_t *messages,
                              size_t count, femu_ps_reading_t at, femu_ps_published_t *out, femu_ps_error_t *err) {
-  if (svc->strict && count <= 1000U && femu_ps_registry_topic_exists(svc->reg, topic)) {
+  if (femu_ps_strict_batch(svc->strict, count) && femu_ps_registry_topic_exists(svc->reg, topic)) {
     /* `publish_locked`: the topic, the count and each message's own error come before the batch rule. */
     for (size_t i = 0U; i < count; i++) {
       if (!femu_ps_message_validate(&messages[i], err)) return false;
@@ -192,7 +197,7 @@ bool femu_ps_service_retain_outstanding(femu_ps_service_t *svc, femu_slice_t sub
 bool femu_ps_service_apply_stream_frame(femu_ps_service_t *svc, femu_slice_t subscription, const femu_slice_t *ack_ids,
                                         size_t ack_count, const femu_slice_t *modify_ids, const uint32_t *seconds,
                                         size_t modify_count, femu_ps_reading_t at, femu_ps_error_t *err) {
-  if (ack_count == 0U && modify_count == 0U) return true;
+  if (femu_ps_frame_empty(ack_count, modify_count)) return true;
   femu_ps_times_t times = femu_ps_service_times(svc, at);
   bool ok = femu_ps_expire_lapsed(svc->reg, subscription, times, err) &&
             (ack_count == 0U || femu_ps_acknowledge(svc->reg, subscription, ack_ids, ack_count, NULL, err)) &&
@@ -293,11 +298,10 @@ bool femu_ps_topic_from_pb(femu_arena_t *arena, const femu_ps_pb_msg_t *topic, b
   if (!map_pairs(arena, topic, FEMU_PS_PB_TOPIC__LABELS, &out->labels, &out->label_count)) {
     return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
   }
-  if (strict) {
-    /* `validate_labels` walks the map in key order; a decoded map is already sorted. */
-    for (size_t i = 0U; i < out->label_count; i++) {
-      if (!femu_ps_label_validate(out->labels[i].key, out->labels[i].value, err)) return false;
-    }
+  /* `validate_labels` (strict) walks the map in key order; a decoded map is already sorted. */
+  uint64_t checked = femu_ps_labels_to_check(strict, out->label_count);
+  for (size_t i = 0U; i < checked; i++) {
+    if (!femu_ps_label_validate(out->labels[i].key, out->labels[i].value, err)) return false;
   }
   const femu_ps_pb_msg_t *retention = femu_ps_pb_sub(topic, FEMU_PS_PB_TOPIC__MESSAGE_RETENTION_DURATION);
   if (retention != NULL) {
@@ -332,23 +336,17 @@ bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_
   *supported = false;
   uint32_t n = field_mask != NULL ? femu_ps_pb_count(field_mask, FEMU_PS_PB_FIELD_MASK__PATHS) : 0U;
   if (n == 0U) return true;
-  bool labels = false, kms = false, whole = false, regions = false, enforce = false;
+  uint32_t bits = 0U;
   for (uint32_t i = 0U; i < n; i++) {
     femu_slice_t path = femu_ps_pb_item_str(field_mask, FEMU_PS_PB_FIELD_MASK__PATHS, i);
-    if (path_is(path, "labels")) {
-      labels = true;
-    } else if (path_is(path, "kms_key_name")) {
-      kms = true;
-    } else if (path_is(path, "message_storage_policy")) {
-      whole = true;
-    } else if (path_is(path, "message_storage_policy.allowed_persistence_regions")) {
-      regions = true;
-    } else if (path_is(path, "message_storage_policy.enforce_in_transit")) {
-      enforce = true;
-    } else {
-      return true;
-    }
+    uint32_t bit = femu_ps_topic_mask_bit(path_is(path, "labels"), path_is(path, "kms_key_name"),
+                                          path_is(path, "message_storage_policy"),
+                                          path_is(path, "message_storage_policy.allowed_persistence_regions"),
+                                          path_is(path, "message_storage_policy.enforce_in_transit"));
+    if (bit == 0U) return true;
+    bits |= bit;
   }
+  bool labels = (bits & 1U) != 0U, kms = (bits & 2U) != 0U, regions = (bits & 8U) != 0U, enforce = (bits & 16U) != 0U;
   *supported = true;
   bool ok = true;
   if (labels) {
@@ -360,7 +358,8 @@ bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_
     out->kms_key_name = femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__KMS_KEY_NAME);
   }
   const femu_ps_pb_msg_t *requested = femu_ps_pb_sub(topic, FEMU_PS_PB_TOPIC__MESSAGE_STORAGE_POLICY);
-  if (ok && whole) {
+  uint32_t storage = femu_ps_storage_update(ok, bits);
+  if (storage == 1U) {
     out->set_storage_policy = true;
     out->has_storage_policy = requested != NULL;
     if (requested != NULL) {
@@ -368,17 +367,18 @@ bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_
                             &out->allowed_persistence_regions, &out->region_count);
       out->enforce_in_transit = femu_ps_pb_bool(requested, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ENFORCE_IN_TRANSIT);
     }
-  } else if (ok && (regions || enforce)) {
+  } else if (storage == 2U) {
     /* `topic_storage_policy`: the stored policy, or NOT_FOUND. Its strings are copied, since the update replaces
      * the storage they live in. */
     femu_ps_topic_t stored;
     if (!femu_ps_registry_get_topic(reg, name, &stored, err)) return false;
     out->set_storage_policy = true;
     out->has_storage_policy = true;
-    if (regions) {
+    uint32_t source = femu_ps_regions_source(regions, stored.has_storage_policy, stored.region_count);
+    if (source == 1U) {
       ok = repeated_strings(arena, requested, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ALLOWED_PERSISTENCE_REGIONS,
                             &out->allowed_persistence_regions, &out->region_count);
-    } else if (stored.has_storage_policy && stored.region_count > 0U) {
+    } else if (source == 2U) {
       femu_slice_t *copy = (femu_slice_t *)femu_arena_calloc(arena, stored.region_count, sizeof(femu_slice_t));
       ok = copy != NULL;
       for (size_t i = 0U; ok && i < stored.region_count; i++) {
@@ -387,10 +387,10 @@ bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_
       out->allowed_persistence_regions = copy;
       out->region_count = stored.region_count;
     }
-    out->enforce_in_transit =
-        enforce ? requested != NULL &&
-                      femu_ps_pb_bool(requested, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ENFORCE_IN_TRANSIT)
-                : stored.has_storage_policy && stored.enforce_in_transit;
+    out->enforce_in_transit = femu_ps_enforce_in_transit(
+        enforce, requested != NULL,
+        requested != NULL && femu_ps_pb_bool(requested, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ENFORCE_IN_TRANSIT),
+        stored.has_storage_policy, stored.enforce_in_transit);
   }
   if (!ok) return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
   return true;

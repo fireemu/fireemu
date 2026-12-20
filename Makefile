@@ -377,6 +377,15 @@ test-cli-hub-clients: build/femu_cli
 test-random-sources:
 	sh scripts/check-random-sources.sh
 
+# The libc fast paths of native/pubsub/femu_ps_core_rules.h against the scalar loops PAL proves (ASan/UBSan).
+.PHONY: test-ps-fast-paths
+test-ps-fast-paths:
+	@mkdir -p build/ps-fast-paths
+	$(SAN_CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror $(CPPFLAGS) -c test/ps_fast_paths_tu.c -o build/ps-fast-paths/fast.o
+	$(SAN_CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror $(CPPFLAGS) -DFEMU_SCALAR_SCANS -c test/ps_fast_paths_tu.c -o build/ps-fast-paths/scalar.o
+	$(SAN_CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror test/test_ps_fast_paths.c build/ps-fast-paths/fast.o build/ps-fast-paths/scalar.o -o build/ps-fast-paths/test
+	./build/ps-fast-paths/test
+
 .PHONY: test-report-script
 test-report-script:
 	python3 -B test/conformance/test_report.py
@@ -385,7 +394,7 @@ test-report-script:
 test-re2-tables:
 	python3 -B test/conformance/test_re2_tables.py
 
-test: test-report-script test-re2-tables check-proved-c check-cbmc-sources test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: test-report-script test-re2-tables check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi

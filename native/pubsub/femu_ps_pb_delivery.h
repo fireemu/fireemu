@@ -39,7 +39,8 @@ bool femu_ps_pb_ack_deadline_admitted(int64_t value)
   _ensures(return == (value >= 0 && value <= 600));
 /* The value of one character of the URL-safe base64 alphabet, or 255. */
 uint8_t femu_ps_pb_base64url_value(uint8_t c)
-  _ensures(return == 255 || return < 64);
+  _ensures(return == ((c >= 65 && c <= 90) ? c - 65 : ((c >= 97 && c <= 122) ? c - 71 :
+                      ((c >= 48 && c <= 57) ? c + 4 : (c == 45 ? 62 : (c == 95 ? 63 : 255))))));
 
 /* --- Push endpoints --- */
 
@@ -92,7 +93,10 @@ bool femu_ps_pb_subscription_update_read(femu_arena_t *arena, const femu_ps_regi
  * overflow). */
 bool femu_ps_ack_token_seed(femu_slice_t internal_id, uint64_t *seed);
 /* `encode`: the opaque id of a seed; `compact` is the REST form. Writes the terminator; returns the length. */
-size_t femu_ps_ack_token_encode(uint64_t seed, bool compact, char out[FEMU_PS_ACK_WIRE_LEN + 1U]);
+size_t femu_ps_ack_token_encode(uint64_t seed, bool compact, _array char *out)
+  _requires(out._length > 196)
+  _ensures(out._length == _old(out._length))
+  _ensures(return == (compact ? 195 : 196) && out[return] == 0);
 /* `wire` / `rest_wire`: the id a client sees. The emulator shows the broker id; strict shows the opaque form of every
  * id that is `ack-<hex>` and leaves any other id as it is. */
 void femu_ps_ack_token_wire(femu_slice_t internal_id, bool strict, bool compact, femu_ps_buf_t *out);

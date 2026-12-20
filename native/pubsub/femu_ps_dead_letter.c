@@ -64,23 +64,23 @@ bool femu_ps_project_number_ok(_array const uint8_t *number, size_t len)
 #include <string.h>
 
 #include "femu_clock.h"
+#include "femu_ps_core_rules.h"
+#include "femu_ps_core_words.h"
+#include "femu_ps_numbers.h"
+#include "femu_ps_pb_delivery_rules.h"
+#include "femu_ps_registry_rules.h"
 #include "femu_ps_name.h"
 
 static bool fail_oom(femu_ps_error_t *err) {
-  femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
-  if (err != NULL) err->out_of_memory = true;
-  return false;
+  return femu_ps_fail_oom(err);
 }
 
-static bool slice_eq(femu_slice_t a, femu_slice_t b) {
-  return a.len == b.len && (a.len == 0U || memcmp(a.ptr, b.ptr, a.len) == 0);
-}
+static bool slice_eq(femu_slice_t a, femu_slice_t b) { return femu_ps_bytes_equal(a.ptr, a.len, b.ptr, b.len); }
 
 static int slice_cmp(femu_slice_t a, femu_slice_t b) {
   size_t n = a.len < b.len ? a.len : b.len;
   int order = n == 0U ? 0 : memcmp(a.ptr, b.ptr, n);
-  if (order != 0) return order;
-  return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+  return femu_ps_order_of((int32_t)order, (uint64_t)a.len, (uint64_t)b.len);
 }
 
 /* --- Settings --- */
@@ -123,9 +123,7 @@ typedef struct {
 static int ordered_pair_cmp(const void *a, const void *b) {
   const ordered_pair_t *x = a;
   const ordered_pair_t *y = b;
-  int order = slice_cmp(x->project, y->project);
-  if (order != 0) return order;
-  return x->index < y->index ? -1 : (x->index > y->index ? 1 : 0);
+  return femu_ps_order_of((int32_t)slice_cmp(x->project, y->project), (uint64_t)x->index, (uint64_t)y->index);
 }
 
 bool femu_ps_set_project_numbers(femu_ps_registry_t *reg, const femu_ps_project_number_t *numbers, size_t count,
@@ -197,16 +195,10 @@ bool femu_ps_project_number(const femu_ps_registry_t *reg, femu_slice_t project,
   size_t lo = 0U;
   size_t hi = table->count;
   while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
-    int order = slice_cmp(table->pairs[mid].project, project);
-    if (order == 0) {
+    size_t mid = femu_ps_bisect_mid(lo, hi);
+    if (femu_ps_bisect_step(lo, hi, (int32_t)slice_cmp(table->pairs[mid].project, project), &lo, &hi)) {
       *number = table->pairs[mid].number;
       return true;
-    }
-    if (order < 0) {
-      lo = mid + 1U;
-    } else {
-      hi = mid;
     }
   }
   return false;
@@ -281,18 +273,10 @@ void femu_ps_resume_dead_letter(femu_ps_registry_t *reg, const femu_ps_forward_t
 }
 
 size_t femu_ps_dead_letter_publish_time(int64_t publish_nanos, char out[FEMU_PS_DEAD_LETTER_TIME_MAX + 1U]) {
-  int64_t seconds = publish_nanos / 1000000000LL;
-  int64_t nanos = publish_nanos % 1000000000LL;
-  if (nanos < 0) {
-    nanos += 1000000000LL;
-    seconds -= 1;
-  }
-  int64_t days = seconds / 86400LL;
-  int64_t of_day = seconds % 86400LL;
-  if (of_day < 0) {
-    of_day += 86400LL;
-    days -= 1;
-  }
+  int64_t nanos = 0;
+  int64_t seconds = femu_ps_floor_div(publish_nanos, 1000000000LL, &nanos);
+  int64_t of_day = 0;
+  int64_t days = femu_ps_floor_div(seconds, 86400LL, &of_day);
   int64_t year = 0;
   uint32_t month = 0U;
   uint32_t day = 0U;
@@ -305,8 +289,7 @@ size_t femu_ps_dead_letter_publish_time(int64_t publish_nanos, char out[FEMU_PS_
   size_t len = (size_t)n;
   uint32_t digits = femu_ps_fraction_digits((uint32_t)nanos);
   if (digits > 0U) {
-    uint32_t value = (uint32_t)nanos;
-    for (uint32_t i = digits; i < 9U; i++) value /= 10U;
+    uint32_t value = femu_ps_fraction_value((uint32_t)nanos, digits);
     n = snprintf(out + len, FEMU_PS_DEAD_LETTER_TIME_MAX + 1U - len, ".%0*u", (int)digits, (unsigned)value);
     len += (size_t)n;
   }
@@ -319,12 +302,7 @@ static const char *const kSourceAttributes[4] = {
     "CloudPubSubDeadLetterSourceSubscription", "CloudPubSubDeadLetterSourceSubscriptionProject",
     "CloudPubSubDeadLetterSourceDeliveryCount", "CloudPubSubDeadLetterSourceTopicPublishTime"};
 
-static bool is_source_attribute(femu_slice_t key) {
-  for (size_t i = 0U; i < 4U; i++) {
-    if (key.len == strlen(kSourceAttributes[i]) && memcmp(key.ptr, kSourceAttributes[i], key.len) == 0) return true;
-  }
-  return false;
-}
+static bool is_source_attribute(femu_slice_t key) { return femu_ps_dead_letter_source_attribute(key.ptr, key.len); }
 
 bool femu_ps_prepare_dead_letter_publication(femu_ps_registry_t *reg, const femu_ps_forward_t *forward,
                                              int64_t now_nanos, femu_ps_prepared_t **out, femu_ps_error_t *err) {
@@ -399,24 +377,48 @@ bool femu_ps_has_pending_dead_letters(const femu_ps_registry_t *reg) {
   return false;
 }
 
-bool femu_ps_pending_dead_letters(const femu_ps_registry_t *reg, femu_ps_forwards_t *out, femu_ps_error_t *err) {
-  femu_ps_forwards_init(out);
+/* How many forwards the subscriptions with a dead-letter policy have pending, and the bytes of their names. */
+static size_t count_pending(const femu_ps_registry_t *reg, size_t *bytes) {
   size_t subs = femu_ps_registry_subscription_count(reg);
   size_t total = 0U;
-  size_t bytes = 0U;
   for (size_t i = 0U; i < subs; i++) {
     femu_ps_sub_ref_t ref;
     femu_ps_registry_sub_ref_at(reg, i, &ref);
-    if (!ref.config->has_dead_letter_policy) continue;
-    size_t pending = femu_ps_sub_pending_forwards(ref.state, NULL, 0U);
+    size_t pending = ref.config->has_dead_letter_policy ? femu_ps_sub_pending_forwards(ref.state, NULL, 0U) : 0U;
     if (pending == 0U) continue;
     total += pending;
-    bytes += ref.config->name.len + ref.config->dead_letter_topic.len;
+    *bytes += ref.config->name.len + ref.config->dead_letter_topic.len;
   }
+  return total;
+}
+
+/* Appends the forwards one subscription has pending at `items`, its names copied at `*cursor`. Returns how many. */
+static size_t copy_pending(const femu_ps_sub_ref_t *ref, femu_ps_stored_t **records, size_t total,
+                           femu_ps_forward_t *items, uint8_t **cursor) {
+  size_t pending = ref->config->has_dead_letter_policy ? femu_ps_sub_pending_forwards(ref->state, records, total) : 0U;
+  if (pending == 0U) return 0U;
+  femu_slice_t source = femu_slice_from_bytes(*cursor, ref->config->name.len);
+  memcpy(*cursor, ref->config->name.ptr, ref->config->name.len);
+  *cursor += ref->config->name.len;
+  femu_slice_t topic = femu_slice_from_bytes(*cursor, ref->config->dead_letter_topic.len);
+  memcpy(*cursor, ref->config->dead_letter_topic.ptr, ref->config->dead_letter_topic.len);
+  *cursor += ref->config->dead_letter_topic.len;
+  for (size_t k = 0U; k < pending; k++) {
+    items[k].source_subscription = source;
+    items[k].dead_letter_topic = topic;
+    items[k].message = femu_ps_stored_retain(records[k]);
+  }
+  return pending;
+}
+
+bool femu_ps_pending_dead_letters(const femu_ps_registry_t *reg, femu_ps_forwards_t *out, femu_ps_error_t *err) {
+  femu_ps_forwards_init(out);
+  size_t bytes = 0U;
+  size_t total = count_pending(reg, &bytes);
   if (total == 0U) return true;
-  femu_ps_forward_t *items = femu_ps_alloc(total * sizeof(femu_ps_forward_t));
-  uint8_t *names = femu_ps_alloc(bytes == 0U ? 1U : bytes);
-  femu_ps_stored_t **records = femu_ps_alloc(total * sizeof(femu_ps_stored_t *));
+  femu_ps_forward_t *items = femu_ps_alloc((size_t)femu_ps_sat_mul(total, sizeof(femu_ps_forward_t)));
+  uint8_t *names = femu_ps_alloc(bytes + 1U);
+  femu_ps_stored_t **records = femu_ps_alloc((size_t)femu_ps_sat_mul(total, sizeof(femu_ps_stored_t *)));
   if (items == NULL || names == NULL || records == NULL) {
     free(items);
     free(names);
@@ -425,24 +427,11 @@ bool femu_ps_pending_dead_letters(const femu_ps_registry_t *reg, femu_ps_forward
   }
   uint8_t *cursor = names;
   size_t at = 0U;
+  size_t subs = femu_ps_registry_subscription_count(reg);
   for (size_t i = 0U; i < subs; i++) {
     femu_ps_sub_ref_t ref;
     femu_ps_registry_sub_ref_at(reg, i, &ref);
-    if (!ref.config->has_dead_letter_policy) continue;
-    size_t pending = femu_ps_sub_pending_forwards(ref.state, records, total);
-    if (pending == 0U) continue;
-    femu_slice_t source = femu_slice_from_bytes(cursor, ref.config->name.len);
-    memcpy(cursor, ref.config->name.ptr, ref.config->name.len);
-    cursor += ref.config->name.len;
-    femu_slice_t topic = femu_slice_from_bytes(cursor, ref.config->dead_letter_topic.len);
-    memcpy(cursor, ref.config->dead_letter_topic.ptr, ref.config->dead_letter_topic.len);
-    cursor += ref.config->dead_letter_topic.len;
-    for (size_t k = 0U; k < pending; k++) {
-      items[at].source_subscription = source;
-      items[at].dead_letter_topic = topic;
-      items[at].message = femu_ps_stored_retain(records[k]);
-      at++;
-    }
+    at += copy_pending(&ref, records, total, items + at, &cursor);
   }
   free(records);
   out->items = items;
@@ -451,29 +440,33 @@ bool femu_ps_pending_dead_letters(const femu_ps_registry_t *reg, femu_ps_forward
   return true;
 }
 
+/* Tries each forward once; returns how many were committed. A refused transfer stays pending (or went back to
+ * delivery); the next retry tries it again. */
+static size_t commit_each(femu_ps_registry_t *reg, const femu_ps_forwards_t *pending, int64_t now_nanos) {
+  size_t done = 0U;
+  for (size_t i = 0U; i < pending->count; i++) {
+    femu_ps_error_t ignored;
+    femu_ps_error_init(&ignored);
+    done += femu_ps_commit_dead_letter(reg, &pending->items[i], now_nanos, &ignored) ? 1U : 0U;
+    femu_ps_error_reset(&ignored);
+  }
+  return done;
+}
+
 bool femu_ps_retry_pending_dead_letters(femu_ps_registry_t *reg, int64_t now_nanos, size_t *forwarded,
                                         femu_ps_error_t *err) {
   if (forwarded != NULL) *forwarded = 0U;
   femu_ps_forwards_t pending;
   if (!femu_ps_pending_dead_letters(reg, &pending, err)) return false;
-  size_t done = 0U;
-  for (size_t i = 0U; i < pending.count; i++) {
-    /* A refused transfer stays pending (or went back to delivery); the next retry tries it again. */
-    femu_ps_error_t ignored;
-    femu_ps_error_init(&ignored);
-    if (femu_ps_commit_dead_letter(reg, &pending.items[i], now_nanos, &ignored)) done++;
-    femu_ps_error_reset(&ignored);
-  }
+  size_t done = commit_each(reg, &pending, now_nanos);
   femu_ps_forwards_free(&pending);
   if (forwarded != NULL) *forwarded = done;
   return true;
 }
 
-bool femu_ps_pull_forwarding(femu_ps_registry_t *reg, femu_slice_t subscription, const femu_ps_pull_request_t *request,
-                             femu_ps_times_t times, femu_ps_pull_result_t *result, size_t *forwarded,
-                             femu_ps_error_t *err) {
-  if (forwarded != NULL) *forwarded = 0U;
-  if (!femu_ps_pull(reg, subscription, request, times, result, err)) return false;
+/* Forwards the messages a pull dead-lettered; returns how many were committed. */
+static size_t forward_dead_lettered(femu_ps_registry_t *reg, femu_slice_t subscription,
+                                    const femu_ps_pull_result_t *result, int64_t now_nanos) {
   size_t done = 0U;
   for (size_t i = 0U; i < result->dead_letter_count; i++) {
     femu_ps_sub_ref_t ref;
@@ -482,9 +475,18 @@ bool femu_ps_pull_forwarding(femu_ps_registry_t *reg, femu_slice_t subscription,
     femu_ps_forward_t forward = {subscription, ref.config->dead_letter_topic, result->dead_lettered[i]};
     femu_ps_error_t ignored;
     femu_ps_error_init(&ignored);
-    if (femu_ps_commit_dead_letter(reg, &forward, times.logical, &ignored)) done++;
+    done += femu_ps_commit_dead_letter(reg, &forward, now_nanos, &ignored) ? 1U : 0U;
     femu_ps_error_reset(&ignored);
   }
+  return done;
+}
+
+bool femu_ps_pull_forwarding(femu_ps_registry_t *reg, femu_slice_t subscription, const femu_ps_pull_request_t *request,
+                             femu_ps_times_t times, femu_ps_pull_result_t *result, size_t *forwarded,
+                             femu_ps_error_t *err) {
+  if (forwarded != NULL) *forwarded = 0U;
+  if (!femu_ps_pull(reg, subscription, request, times, result, err)) return false;
+  size_t done = forward_dead_lettered(reg, subscription, result, times.logical);
   if (forwarded != NULL) *forwarded = done;
   return true;
 }
