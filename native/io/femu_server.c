@@ -775,7 +775,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
       if (large) {
         uint64_t generation = c->gen;
         femu_product_port_resume_input(srv, c);
-        if (!c->active || c->gen != generation) return;
+        if (!c->active || c->gen != generation || c->close_draining) return;
         continue;
       }
     }
