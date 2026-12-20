@@ -660,8 +660,8 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
     femu_http1_req_t req;
     bool database = ops == &femu_rtdb_product_ops;
     femu_wire_err_t we = femu_server_parse_http1(srv, c, database ? SIZE_MAX : ops_max_body(srv, ops), true, &req);
-    pc->is_head = (we == FEMU_WIRE_OK || we == FEMU_WIRE_NEED_MORE) && req.method.len == 4U &&
-                  memcmp(req.method.ptr, "HEAD", 4U) == 0;
+    pc->is_head = (req.method.len == 4U && memcmp(req.method.ptr, "HEAD", 4U) == 0) ||
+                  (req.method.len == 0U && c->rlen >= 5U && memcmp(c->rbuf + c->roff, "HEAD ", 5U) == 0);
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
      * long polling included. */
     bool hub = ops == &femu_hub_ops;
@@ -840,6 +840,7 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
       /* More than a request or a message can be: what is held is not answered out of turn. */
       uint8_t action = femu_pp_oversize_action(pc->mode);
       if (action == 0U) {
+        pc->is_head = c->rlen >= 5U && memcmp(c->rbuf + c->roff, "HEAD ", 5U) == 0;
         refuse_large_body(srv, c, ops);
         if (c->active) femu_server_flush_conn(srv, c);
       } else if (action == 1U) {

@@ -824,6 +824,13 @@ static void file_response(request *r, int fd, const char *path, int status, bool
     if (r->srv->services.profile.production_exact) set(&f, "Cache-Control", "max-age=3600");
     if (gzip && gzip_asset(r, &data, &len)) set(&f, "Content-Encoding", "gzip");
     if (status == 200) {
+      const char *if_range = *requested != 0 ? header(r->arena, r->req, "if-range") : "";
+      if (*if_range != 0) {
+        time_t ir_date = 0;
+        bool ir_ok = (*if_range == '"') ? (*tag != 0 && strcmp(if_range, tag) == 0)
+                                        : (hosting_parse_date(if_range, &ir_date) && (int64_t)st.st_mtime <= (int64_t)ir_date);
+        if (!ir_ok) requested = "";
+      }
       size_t bytes = len;
       status = byte_range(requested, len, &offset, &bytes);
       if (status == 416) {
