@@ -1,5 +1,7 @@
 #ifndef FEMU_APPCHECK_LABELS_H
 #define FEMU_APPCHECK_LABELS_H
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "pal.h"
 
@@ -95,6 +97,73 @@ static inline const char *femu_appcheck_http_reason(uint16_t status)
   if (status == 429U) return "Too Many Requests";
   if (status == 501U) return "Not Implemented";
   return "Internal Server Error";
+}
+
+/* The public code of a refused credential (`femu_appcheck_failure_t`); the empty text for none. */
+static inline const char *femu_appcheck_failure_code(uint8_t failure)
+  /* (empty) */
+  _ensures(failure == 0 ==> return == FEMU_APPCHECK_LITERAL(0y :: []))
+  /* APP_CHECK_BAD_SIGNATURE */
+  _ensures(failure == 4 ==> return == FEMU_APPCHECK_LITERAL(65y :: 80y :: 80y :: 95y :: 67y :: 72y :: 69y :: 67y :: 75y :: 95y :: 66y :: 65y :: 68y :: 95y :: 83y :: 73y :: 71y :: 78y :: 65y :: 84y :: 85y :: 82y :: 69y :: 0y :: []))
+  /* APP_CHECK_EXPIRED */
+  _ensures((failure == 5 || failure == 6) ==> return == FEMU_APPCHECK_LITERAL(65y :: 80y :: 80y :: 95y :: 67y :: 72y :: 69y :: 67y :: 75y :: 95y :: 69y :: 88y :: 80y :: 73y :: 82y :: 69y :: 68y :: 0y :: []))
+  /* APP_CHECK_WRONG_PROJECT */
+  _ensures((failure == 7 || failure == 8 || failure == 11) ==> return == FEMU_APPCHECK_LITERAL(65y :: 80y :: 80y :: 95y :: 67y :: 72y :: 69y :: 67y :: 75y :: 95y :: 87y :: 82y :: 79y :: 78y :: 71y :: 95y :: 80y :: 82y :: 79y :: 74y :: 69y :: 67y :: 84y :: 0y :: []))
+  /* APP_CHECK_UNKNOWN_APP */
+  _ensures((failure == 9 || failure == 10) ==> return == FEMU_APPCHECK_LITERAL(65y :: 80y :: 80y :: 95y :: 67y :: 72y :: 69y :: 67y :: 75y :: 95y :: 85y :: 78y :: 75y :: 78y :: 79y :: 87y :: 78y :: 95y :: 65y :: 80y :: 80y :: 0y :: []))
+  /* APP_CHECK_WRONG_EPOCH */
+  _ensures(failure == 12 ==> return == FEMU_APPCHECK_LITERAL(65y :: 80y :: 80y :: 95y :: 67y :: 72y :: 69y :: 67y :: 75y :: 95y :: 87y :: 82y :: 79y :: 78y :: 71y :: 95y :: 69y :: 80y :: 79y :: 67y :: 72y :: 0y :: []))
+  /* APP_CHECK_MALFORMED */
+  _ensures((failure != 0 && failure != 4 && failure != 5 && failure != 6 && failure != 7 && failure != 8 && failure != 11 && failure != 9 && failure != 10 && failure != 12) ==>
+           return == FEMU_APPCHECK_LITERAL(65y :: 80y :: 80y :: 95y :: 67y :: 72y :: 69y :: 67y :: 75y :: 95y :: 77y :: 65y :: 76y :: 70y :: 79y :: 82y :: 77y :: 69y :: 68y :: 0y :: []))
+{
+  if (failure == 0U) return "";
+  if (failure == 4U) return "APP_CHECK_BAD_SIGNATURE";
+  if (failure == 5U || failure == 6U) return "APP_CHECK_EXPIRED";
+  if (failure == 7U || failure == 8U || failure == 11U) return "APP_CHECK_WRONG_PROJECT";
+  if (failure == 9U || failure == 10U) return "APP_CHECK_UNKNOWN_APP";
+  if (failure == 12U) return "APP_CHECK_WRONG_EPOCH";
+  return "APP_CHECK_MALFORMED";
+}
+
+
+/* The reason the Admin SDK's own verification gives for a refused credential; `NULL` for none. */
+static inline const char *femu_appcheck_admin_rejection(uint8_t failure)
+  _ensures(failure == 0 ==> return == NULL)
+  /* no-matching-kid */
+  _ensures((failure == 3 || failure == 12) ==> return == FEMU_APPCHECK_LITERAL(110y :: 111y :: 45y :: 109y :: 97y :: 116y :: 99y :: 104y :: 105y :: 110y :: 103y :: 45y :: 107y :: 105y :: 100y :: 0y :: []))
+  /* invalid-signature */
+  _ensures(failure == 4 ==> return == FEMU_APPCHECK_LITERAL(105y :: 110y :: 118y :: 97y :: 108y :: 105y :: 100y :: 45y :: 115y :: 105y :: 103y :: 110y :: 97y :: 116y :: 117y :: 114y :: 101y :: 0y :: []))
+  /* token-expired */
+  _ensures(failure == 6 ==> return == FEMU_APPCHECK_LITERAL(116y :: 111y :: 107y :: 101y :: 110y :: 45y :: 101y :: 120y :: 112y :: 105y :: 114y :: 101y :: 100y :: 0y :: []))
+  /* not-yet-valid */
+  _ensures(failure == 5 ==> return == FEMU_APPCHECK_LITERAL(110y :: 111y :: 116y :: 45y :: 121y :: 101y :: 116y :: 45y :: 118y :: 97y :: 108y :: 105y :: 100y :: 0y :: []))
+  /* claims */
+  _ensures((failure == 7 || failure == 8 || failure == 11) ==> return == FEMU_APPCHECK_LITERAL(99y :: 108y :: 97y :: 105y :: 109y :: 115y :: 0y :: []))
+  /* unknown-app */
+  _ensures((failure == 9 || failure == 10) ==> return == FEMU_APPCHECK_LITERAL(117y :: 110y :: 107y :: 110y :: 111y :: 119y :: 110y :: 45y :: 97y :: 112y :: 112y :: 0y :: []))
+  /* malformed */
+  _ensures((failure != 0 && failure != 3 && failure != 12 && failure != 4 && failure != 6 && failure != 5 && failure != 7 && failure != 8 && failure != 11 && failure != 9 && failure != 10) ==>
+           return == FEMU_APPCHECK_LITERAL(109y :: 97y :: 108y :: 102y :: 111y :: 114y :: 109y :: 101y :: 100y :: 0y :: []))
+{
+  if (failure == 0U) return NULL;
+  if (failure == 3U || failure == 12U) return "no-matching-kid";
+  if (failure == 4U) return "invalid-signature";
+  if (failure == 6U) return "token-expired";
+  if (failure == 5U) return "not-yet-valid";
+  if (failure == 7U || failure == 8U || failure == 11U) return "claims";
+  if (failure == 9U || failure == 10U) return "unknown-app";
+  return "malformed";
+}
+
+
+/* The mode a product is served under (`femu_appcheck_mode_t`): Auth, Firestore and Storage as configured once App
+ * Check is on, callable Functions always classified and never refused here, anything else off. */
+static inline uint8_t femu_appcheck_effective_mode(uint8_t service, bool enabled, uint8_t configured)
+  _ensures(return == (service <= 2 ? (enabled ? configured : 0) : (service == 3 ? 1 : 0)))
+{
+  if (service <= 2U) return enabled ? configured : 0U;
+  return service == 3U ? 1U : 0U;
 }
 
 #endif

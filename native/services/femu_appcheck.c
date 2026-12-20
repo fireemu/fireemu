@@ -20,10 +20,16 @@
 #include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_services_internal.h"
+#include "femu_auth_name_scan.h"
 
 /* The numbers in femu_appcheck_labels.h. */
 _Static_assert(FEMU_APPCHECK_SVC_AUTH == 0 && FEMU_APPCHECK_SVC_FIRESTORE == 1 && FEMU_APPCHECK_SVC_STORAGE == 2 &&
                    FEMU_APPCHECK_SVC_FUNCTIONS == 3 && FEMU_APPCHECK_SVC_EXCHANGE == 4, "service labels");
+_Static_assert(FEMU_APPCHECK_FAIL_NONE == 0 && FEMU_APPCHECK_FAIL_MALFORMED == 1 && FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM == 2 &&
+                   FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID == 3 && FEMU_APPCHECK_FAIL_BAD_SIGNATURE == 4 &&
+                   FEMU_APPCHECK_FAIL_NOT_YET_VALID == 5 && FEMU_APPCHECK_FAIL_EXPIRED == 6 && FEMU_APPCHECK_FAIL_WRONG_ISSUER == 7 &&
+                   FEMU_APPCHECK_FAIL_WRONG_AUDIENCE == 8 && FEMU_APPCHECK_FAIL_UNKNOWN_APP == 9 && FEMU_APPCHECK_FAIL_APP_DISABLED == 10 &&
+                   FEMU_APPCHECK_FAIL_WRONG_PROJECT == 11 && FEMU_APPCHECK_FAIL_WRONG_EPOCH == 12, "failure codes");
 _Static_assert(FEMU_APPCHECK_MODE_UNENFORCED == 1 && FEMU_APPCHECK_MODE_ENFORCED == 2, "mode labels");
 _Static_assert(FEMU_APPCHECK_CRED_BYPASS == 0 && FEMU_APPCHECK_CRED_MISSING == 1 && FEMU_APPCHECK_CRED_VALID == 2,
                "category labels");
@@ -181,37 +187,6 @@ static femu_slice_t ac_tail(femu_slice_t s, size_t from) {
 
 
 
-
-static void ac_split_instant(femu_i128_t instant, int64_t *out_seconds, uint32_t *out_nanos) {
-  __int128 v = femu_i128_to_native(instant);
-  __int128 s = v / 1000000000;
-  __int128 r = v % 1000000000;
-  if (r < 0) {
-    r += 1000000000;
-    s -= 1;
-  }
-  *out_seconds = (int64_t)s;
-  *out_nanos = (uint32_t)r;
-}
-
-const char *femu_appcheck_failure_code(femu_appcheck_failure_t failure) {
-  switch (failure) {
-    case FEMU_APPCHECK_FAIL_NONE: return "";
-    case FEMU_APPCHECK_FAIL_MALFORMED:
-    case FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM:
-    case FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID: return "APP_CHECK_MALFORMED";
-    case FEMU_APPCHECK_FAIL_BAD_SIGNATURE: return "APP_CHECK_BAD_SIGNATURE";
-    case FEMU_APPCHECK_FAIL_NOT_YET_VALID:
-    case FEMU_APPCHECK_FAIL_EXPIRED: return "APP_CHECK_EXPIRED";
-    case FEMU_APPCHECK_FAIL_WRONG_ISSUER:
-    case FEMU_APPCHECK_FAIL_WRONG_AUDIENCE:
-    case FEMU_APPCHECK_FAIL_WRONG_PROJECT: return "APP_CHECK_WRONG_PROJECT";
-    case FEMU_APPCHECK_FAIL_UNKNOWN_APP:
-    case FEMU_APPCHECK_FAIL_APP_DISABLED: return "APP_CHECK_UNKNOWN_APP";
-    case FEMU_APPCHECK_FAIL_WRONG_EPOCH: return "APP_CHECK_WRONG_EPOCH";
-  }
-  return "APP_CHECK_MALFORMED";
-}
 
 /* --- Registry --- */
 
@@ -587,14 +562,8 @@ void femu_appcheck_select(femu_appcheck_t *ac, unsigned targets, bool profile_im
 
 femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service) {
   if (ac == NULL) return FEMU_APPCHECK_MODE_OFF;
-  switch (service) {
-    case FEMU_APPCHECK_SVC_AUTH:
-    case FEMU_APPCHECK_SVC_FIRESTORE:
-    case FEMU_APPCHECK_SVC_STORAGE:
-      return ac->reg.enabled ? ac->reg.modes[(size_t)service] : FEMU_APPCHECK_MODE_OFF;
-    case FEMU_APPCHECK_SVC_FUNCTIONS: return FEMU_APPCHECK_MODE_UNENFORCED;
-    default: return FEMU_APPCHECK_MODE_OFF;
-  }
+  const uint8_t configured = (unsigned)service <= (unsigned)FEMU_APPCHECK_SVC_STORAGE ? (uint8_t)ac->reg.modes[(size_t)service] : 0U;
+  return (femu_appcheck_mode_t)femu_appcheck_effective_mode((uint8_t)service, ac->reg.enabled, configured);
 }
 
 femu_appcheck_mode_t femu_appcheck_selected_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service) {
@@ -1185,7 +1154,7 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
     (void)femu_sbuf_puts(&b, "\",\"reason\":");
     if (o->failure != (uint8_t)FEMU_APPCHECK_FAIL_NONE) {
       (void)femu_sbuf_put_byte(&b, '"');
-      (void)femu_sbuf_puts(&b, femu_appcheck_failure_code((femu_appcheck_failure_t)o->failure));
+      (void)femu_sbuf_puts(&b, femu_appcheck_failure_code((uint8_t)o->failure));
       (void)femu_sbuf_put_byte(&b, '"');
     } else {
       (void)femu_sbuf_puts(&b, "null");
@@ -1445,9 +1414,7 @@ static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
   const femu_json_val_t *iat = ac_member(&claims, "iat", FEMU_JSON_INT64);
   const femu_json_val_t *exp = ac_member(&claims, "exp", FEMU_JSON_INT64);
   if (iat == NULL || exp == NULL || exp->u.int64_val <= iat->u.int64_val) return FEMU_APPCHECK_FAIL_MALFORMED;
-  int64_t now_seconds;
-  uint32_t now_nanos;
-  ac_split_instant(now, &now_seconds, &now_nanos);
+  const int64_t now_seconds = femu_services_i128_to_ts(now).seconds;
   if (!allow_future_iat && now_seconds < iat->u.int64_val) return FEMU_APPCHECK_FAIL_NOT_YET_VALID;
   if (now_seconds >= exp->u.int64_val) return FEMU_APPCHECK_FAIL_EXPIRED;
 
@@ -1498,33 +1465,6 @@ femu_appcheck_failure_t femu_appcheck_verify_token(femu_appcheck_t *ac,
 
 /* --- Admin SDK verification (reference `fireemu-core-app-check/src/admin.rs` and
  * `fireemu-adapter-functions/src/admin_app_check.rs`) --- */
-
-const char *femu_appcheck_admin_rejection(femu_appcheck_failure_t failure) {
-  switch (failure) {
-    case FEMU_APPCHECK_FAIL_NONE:
-      return NULL;
-    case FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID:
-    case FEMU_APPCHECK_FAIL_WRONG_EPOCH:
-      return "no-matching-kid";
-    case FEMU_APPCHECK_FAIL_BAD_SIGNATURE:
-      return "invalid-signature";
-    case FEMU_APPCHECK_FAIL_EXPIRED:
-      return "token-expired";
-    case FEMU_APPCHECK_FAIL_NOT_YET_VALID:
-      return "not-yet-valid";
-    case FEMU_APPCHECK_FAIL_WRONG_ISSUER:
-    case FEMU_APPCHECK_FAIL_WRONG_AUDIENCE:
-    case FEMU_APPCHECK_FAIL_WRONG_PROJECT:
-      return "claims";
-    case FEMU_APPCHECK_FAIL_UNKNOWN_APP:
-    case FEMU_APPCHECK_FAIL_APP_DISABLED:
-      return "unknown-app";
-    case FEMU_APPCHECK_FAIL_MALFORMED:
-    case FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM:
-    default:
-      return "malformed";
-  }
-}
 
 const char *femu_appcheck_verify_for_admin(femu_appcheck_t *ac,
                                            femu_slice_t runner_project,
@@ -1685,10 +1625,6 @@ void femu_appcheck_admit_http1(femu_appcheck_t *ac,
 
 /* --- Denial shapes and product gates --- */
 
-static bool ac_required(const femu_appcheck_decision_t *d) {
-  return d->category == FEMU_APPCHECK_CRED_MISSING;
-}
-
 /* The operation names by `femu_appcheck_rest_operation` code (0 is the custom method itself). */
 static const char *const kAcRestOperations[6] = {"", "get", "create", "patch", "delete", "request"};
 
@@ -1700,7 +1636,7 @@ static bool ac_deny_http(const femu_appcheck_decision_t *d,
                          const char **out_reason,
                          const char **out_content_type,
                          femu_slice_t *out_body) {
-  const char *message = ac_required(d) ? required_message : "App Check token is invalid.";
+  const char *message = d->category == FEMU_APPCHECK_CRED_MISSING ? required_message : "App Check token is invalid.";
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 384U);
   (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":403,\"message\":\"");
@@ -1769,7 +1705,7 @@ bool femu_appcheck_gate_firestore_grpc_with_reason(femu_appcheck_t *ac,
   if (d.allowed) return true;
   *out_public_reason = d.public_reason;
   *out_grpc_status = 7U; /* PERMISSION_DENIED */
-  *out_grpc_msg = ac_required(&d) ? "App Check token is required by this project's Cloud Firestore enforcement."
+  *out_grpc_msg = d.category == FEMU_APPCHECK_CRED_MISSING ? "App Check token is required by this project's Cloud Firestore enforcement."
                                   : "App Check token is invalid.";
   return false;
 }
@@ -1973,11 +1909,6 @@ bool femu_appcheck_gate_storage_http1(femu_appcheck_t *ac,
                       arena, out_status, out_reason, out_content_type, out_body);
 }
 
-static void ac_wipe(void *p, size_t n) {
-  volatile uint8_t *vp = (volatile uint8_t *)p;
-  for (size_t i = 0U; i < n; i++) vp[i] = 0U;
-}
-
 bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capability) {
   if (ac == NULL || capability.len > 256U) return false;
   uint8_t *auth = NULL;
@@ -1994,7 +1925,7 @@ bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capa
     auth_len = 6U + 4U * ((n + 2U) / 3U);
     auth = (uint8_t *)malloc(auth_len);
     if (auth == NULL) {
-      ac_wipe(plain, sizeof(plain));
+      femu_auth_wipe(plain, sizeof(plain), sizeof(plain));
       return false;
     }
     memcpy(auth, "Basic ", 6U);
@@ -2006,7 +1937,7 @@ bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capa
       auth[o++] = i + 1U < n ? (uint8_t)k_b64[(v >> 6U) & 63U] : (uint8_t)'=';
       auth[o++] = i + 2U < n ? (uint8_t)k_b64[v & 63U] : (uint8_t)'=';
     }
-    ac_wipe(plain, sizeof(plain));
+    femu_auth_wipe(plain, sizeof(plain), sizeof(plain));
     /* The encoder fills the allocation exactly; anything else is no capability. */
     if (o != auth_len) {
       free(auth);
@@ -2014,7 +1945,7 @@ bool femu_appcheck_set_storage_capability(femu_appcheck_t *ac, femu_slice_t capa
     }
   }
   /* The previous value is wiped before it is released (nothing to do when there is none). */
-  ac_wipe(ac->storage_capability_auth, ac->storage_capability_auth_len);
+  femu_auth_wipe(ac->storage_capability_auth, ac->storage_capability_auth_len, ac->storage_capability_auth_len);
   free(ac->storage_capability_auth);
   ac->storage_capability_auth = auth;
   ac->storage_capability_auth_len = auth_len;
@@ -2378,9 +2309,7 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   }
   femu_slice_t issued = femu_slice_from_cstr("");
   if (attested) {
-    int64_t iat;
-    uint32_t nanos;
-    ac_split_instant(now, &iat, &nanos);
+    const int64_t iat = femu_services_i128_to_ts(now).seconds;
     project = &ac->reg.projects[app->project];
     if (!ac_issue(ac, project, app, iat, iat + ac->reg.ttl_seconds, arena, &issued)) {
       return ac_reply_error(arena, 500U, "INTERNAL", "the App Check signing key is unavailable", NULL, out_status,

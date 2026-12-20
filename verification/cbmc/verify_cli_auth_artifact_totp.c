@@ -27,12 +27,12 @@ void proof_cli_auth_artifact_control_characters(void) {
   const uint8_t ascii = nondet_u8();
   __CPROVER_assume(ascii <= 0x7FU);
   const uint8_t ascii_text[3] = {'a', ascii, 'z'};
-  assert(auth_has_control_character(femu_slice_from_bytes(ascii_text, sizeof(ascii_text))) ==
+  assert(femu_auth_has_control(ascii_text, sizeof(ascii_text)) ==
          (ascii <= 0x1FU || ascii == 0x7FU));
 
   const uint8_t continuation = nondet_u8();
   __CPROVER_assume(continuation >= 0x80U && continuation <= 0xBFU);
   const uint8_t utf8_text[4] = {'a', 0xC2U, continuation, 'z'};
-  assert(auth_has_control_character(femu_slice_from_bytes(utf8_text, sizeof(utf8_text))) ==
+  assert(femu_auth_has_control(utf8_text, sizeof(utf8_text)) ==
          (continuation <= 0x9FU));
 }

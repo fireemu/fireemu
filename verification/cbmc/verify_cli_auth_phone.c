@@ -15,5 +15,5 @@ void proof_cli_auth_phone(void) {
     if (i > 0 && (text[i] < '0' || text[i] > '9')) digits = false;
   }
   bool expected = len >= 8 && len <= 16 && text[0] == '+' && digits;
-  assert(auth_phone_is_e164(femu_slice_from_bytes(text, len)) == expected);
+  assert(femu_auth_phone_e164(text, len) == expected);
 }

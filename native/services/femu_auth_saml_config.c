@@ -31,6 +31,7 @@ static bool saml_certificate_text_ok(_array const uint8_t *bytes, size_t len)
 #define SAML_ID_BYTES 128U
 
 static const char kSamlPrefix[] = "saml/";
+#define SAML_KEY_PREFIX_BYTES (sizeof(kSamlPrefix) - 1U)
 static const char kSamlEnd[] = "saml0";
 
 typedef struct {
@@ -121,13 +122,6 @@ static const femu_json_val_t *saml_member(const femu_json_val_t *obj, const char
 }
 
 
-static femu_slice_t saml_key(femu_slice_t id, uint8_t out[sizeof(kSamlPrefix) - 1U + SAML_ID_BYTES]) {
-  const size_t prefix = sizeof(kSamlPrefix) - 1U;
-  memcpy(out, kSamlPrefix, prefix);
-  memcpy(out + prefix, id.ptr, id.len);
-  return femu_slice_from_bytes(out, prefix + id.len);
-}
-
 static bool saml_string(const femu_json_val_t *value, bool optional, femu_slice_t *out) {
   if (optional && (value == NULL || value->kind == FEMU_JSON_NULL)) {
     *out = femu_slice_from_bytes(NULL, 0U);
@@ -161,27 +155,15 @@ static bool saml_certificates(const femu_json_val_t *value, const femu_json_val_
   return true;
 }
 
-/* The Rust URL grammar excludes Unicode whitespace and control scalars from the part after the scheme. */
-static bool saml_valid_url(femu_slice_t url) {
-  if (!femu_auth_valid_url(url.ptr, url.len, false) || femu_utf8_has_control_char(url)) return false;
-  size_t at = 0U;
-  while (at < url.len) {
-    size_t width = femu_utf8_step(url.ptr, url.len, at);
-    if (width == 0U) return false;
-    if (width == 2U && url.ptr[at] == 0xC2U && url.ptr[at + 1U] == 0xA0U) return false;
-    if (width == 3U) {
-      uint32_t cp = ((uint32_t)(url.ptr[at] & 0x0FU) << 12U) | ((uint32_t)(url.ptr[at + 1U] & 0x3FU) << 6U) |
-                    (uint32_t)(url.ptr[at + 2U] & 0x3FU);
-      if (cp == 0x1680U || (cp >= 0x2000U && cp <= 0x200AU) || cp == 0x2028U || cp == 0x2029U || cp == 0x202FU ||
-          cp == 0x205FU || cp == 0x3000U) return false;
-    }
-    at += width;
+/* Both addresses are URLs; the Rust URL grammar excludes Unicode whitespace and control scalars from the part after the
+ * scheme. */
+static bool saml_config_valid(const saml_config_t *config) {
+  const femu_slice_t urls[2] = {config->sso_url, config->callback_uri};
+  for (size_t i = 0U; i < 2U; i++) {
+    if (!femu_auth_valid_url(urls[i].ptr, urls[i].len, false) || !femu_utf8_validate(urls[i].ptr, urls[i].len) ||
+        femu_utf8_has_control_char(urls[i]) || femu_auth_wide_space(urls[i].ptr, urls[i].len)) return false;
   }
   return true;
-}
-
-static bool saml_config_valid(const saml_config_t *config) {
-  return saml_valid_url(config->sso_url) && saml_valid_url(config->callback_uri);
 }
 
 static bool saml_read_config(const femu_json_val_t *body, saml_config_t *config) {
@@ -338,7 +320,8 @@ bool auth_saml_config_get_enabled(const femu_services_t *svc, femu_slice_t id, f
   if (!femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"saml.", 5U, SAML_ID_BYTES)) return true;
   uint8_t key[sizeof(kSamlPrefix) - 1U + SAML_ID_BYTES];
   femu_slice_t stored;
-  if (!femu_btree_get(&svc->auth_store, saml_key(id, key), &stored)) return true;
+  femu_auth_key_text((const uint8_t *)kSamlPrefix, SAML_KEY_PREFIX_BYTES, id.ptr, id.len, key, sizeof(key));
+  if (!femu_btree_get(&svc->auth_store, femu_slice_from_bytes(key, SAML_KEY_PREFIX_BYTES + id.len), &stored)) return true;
   saml_row_t row;
   femu_json_val_t document;
   if (!saml_read_row(id, stored, &row) || femu_json_parse(row.document, arena, &document) != FEMU_JSON_OK ||
@@ -455,7 +438,8 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
   if (!femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"saml.", 5U, SAML_ID_BYTES)) return auth_idp_reply_error(svc, arena, 400U, invalid, AUTH_OUT);
 
   uint8_t key_buf[sizeof(kSamlPrefix) - 1U + SAML_ID_BYTES];
-  femu_slice_t key = saml_key(id, key_buf);
+  femu_auth_key_text((const uint8_t *)kSamlPrefix, SAML_KEY_PREFIX_BYTES, id.ptr, id.len, key_buf, sizeof(key_buf));
+  femu_slice_t key = femu_slice_from_bytes(key_buf, SAML_KEY_PREFIX_BYTES + id.len);
   femu_slice_t current;
   bool found = femu_btree_get(&svc->auth_store, key, &current);
   if (!creating && !found) return auth_idp_reply_error(svc, arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);

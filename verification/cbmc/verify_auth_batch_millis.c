@@ -36,9 +36,9 @@ void proof_auth_batch_millis(void) {
   }
   if (sign && text[0] == '-') expected = -expected;
   int64_t result = -1234;
-  bool accepted = auth_text_i64(femu_slice_from_bytes(text, count), &result);
+  bool accepted = femu_svc_decimal_i64(text, 0U, count, &result);
   assert(accepted == valid);
-  assert(result == (valid ? expected : -1234));
+  assert(result == (valid ? expected : 0));
 
   /* The same field can be a JSON integer, decimal string, null or another JSON kind. */
   uint8_t kind = nondet_byte();
@@ -56,5 +56,7 @@ void proof_auth_batch_millis(void) {
   assert(looked_up);
   assert(present == (supplied && kind != FEMU_JSON_NULL));
   assert(accepted == (!present || kind == FEMU_JSON_INT64 || (kind == FEMU_JSON_STRING && valid)));
-  assert(result == (!accepted || !present ? 42 : (kind == FEMU_JSON_INT64 ? -123 : expected)));
+  /* A refused text leaves 0, any other refused kind nothing; no caller reads either. */
+  assert(result == (!present || (!accepted && kind != FEMU_JSON_STRING) ? 42 :
+                    (kind == FEMU_JSON_INT64 ? -123 : (valid ? expected : 0))));
 }

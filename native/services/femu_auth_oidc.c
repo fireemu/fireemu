@@ -1,4 +1,6 @@
 #include "femu_auth_internal.h"
+#include "femu_appcheck_text_out.h"
+#include "femu_auth_time_scan.h"
 #include "femu_control_sessions.h"
 #include "femu_session_scope.h"
 
@@ -6,6 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The claims an ID token carries of its own; every other one goes to the raw user info. */
+static const char kOidcStandardClaims[] =
+    "iss\0" "sub\0" "aud\0" "exp\0" "iat\0" "auth_time\0" "nonce\0" "acr\0" "amr\0" "azp\0" "at_hash\0" "c_hash\0"
+    "nbf\0" "jti\0" "sid\0" "name\0" "given_name\0" "family_name\0" "middle_name\0" "nickname\0"
+    "preferred_username\0" "profile\0" "picture\0" "website\0" "email\0" "email_verified\0" "gender\0" "birthdate\0"
+    "zoneinfo\0" "locale\0" "phone_number\0" "phone_number_verified\0" "address\0" "updated_at\0";
 
 /* The strict profile's verification of a signed OIDC ID token in `accounts:signInWithIdp` (AUTH-FEDERATION owner
  * decision O4): the issuers' public keys are given at startup (`auth.idpSigners`) and none is ever fetched.
@@ -216,11 +225,6 @@ void femu_oidc_used_destroy(femu_oidc_used_t *u) {
 #define OIDC_PENDING_TTL_SECONDS 300
 #define OIDC_PENDING_TOTAL 16384U
 
-/* `PendingIdpCache::bytes` of one entry. */
-static size_t oidc_pending_bytes(const oidc_pending_entry_t *e) {
-  return e->token_len + e->request_len + oidc_authority_len(e->authority) + 256U;
-}
-
 femu_oidc_pending_t femu_oidc_pending_remember(femu_oidc_used_t **slot, const uint8_t ns[32], bool daemon, uint8_t authority,
                                                femu_slice_t request, int64_t now, char out_token[FEMU_OIDC_PENDING_TOKEN_MAX + 1U],
                                                size_t *out_token_len) {
@@ -240,7 +244,7 @@ femu_oidc_pending_t femu_oidc_pending_remember(femu_oidc_used_t **slot, const ui
   for (size_t i = 0U; i < u->pending_count; i++) {
     if (memcmp(u->pending[i].ns, ns, 32U) != 0) continue;
     in_ns++;
-    bytes += oidc_pending_bytes(&u->pending[i]);
+    bytes += femu_oidc_pending_size(u->pending[i].token_len, u->pending[i].request_len, oidc_authority_len(u->pending[i].authority));
   }
   if (in_ns >= OIDC_PENDING_PER_NAMESPACE || bytes + request.len + authority_len + 512U > OIDC_PENDING_NAMESPACE_BYTES ||
       u->pending_count >= OIDC_PENDING_TOTAL) {
@@ -620,18 +624,6 @@ static auth_oidc_outcome_t oidc_claims(const femu_json_val_t *claims, femu_slice
   return AUTH_OIDC_VERIFIED;
 }
 
-/* The lowercase hexadecimal SHA-256 of `raw`. */
-static void oidc_sha256_hex(femu_slice_t raw, char out[65]) {
-  uint8_t digest[32];
-  femu_sha256(raw, digest);
-  static const char kHex[] = "0123456789abcdef";
-  for (size_t i = 0U; i < 32U; i++) {
-    out[2U * i] = kHex[digest[i] >> 4U];
-    out[2U * i + 1U] = kHex[digest[i] & 0x0FU];
-  }
-  out[64] = '\0';
-}
-
 auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
                                            femu_slice_t project,
                                            const femu_json_val_t *body,
@@ -756,7 +748,9 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
     return oidc_refuse(arena, kDuplicate, out_message);
   }
   char hashed[65];
-  oidc_sha256_hex(raw, hashed);
+  uint8_t hashed_digest[32];
+  femu_sha256(raw, hashed_digest);
+  femu_appcheck_hex(hashed_digest, 32U, (uint8_t *)hashed, sizeof(hashed));
   if (!femu_slice_eq(out->nonce, femu_slice_from_bytes((const uint8_t *)hashed, 64U))) {
     femu_slice_t parts[5] = {OIDC_S("MISSING_OR_INVALID_NONCE : The nonce in ID Token \""), out->nonce,
                              OIDC_S("\" does not match the SHA256 hash of the raw nonce \""), raw,
@@ -853,27 +847,6 @@ bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, fem
   return true;
 }
 
-/* Standard top-level OIDC claims are excluded from sign-in attributes (Rust OIDC_STANDARD_CLAIMS). */
-static bool oidc_is_standard_claim(femu_slice_t name) {
-#define OIDC_CLAIM(name) {(const uint8_t *)(name), sizeof(name) - 1U}
-  static const femu_slice_t standard[] = {
-      OIDC_CLAIM("iss"), OIDC_CLAIM("sub"), OIDC_CLAIM("aud"), OIDC_CLAIM("exp"),
-      OIDC_CLAIM("iat"), OIDC_CLAIM("auth_time"), OIDC_CLAIM("nonce"), OIDC_CLAIM("acr"),
-      OIDC_CLAIM("amr"), OIDC_CLAIM("azp"), OIDC_CLAIM("at_hash"), OIDC_CLAIM("c_hash"),
-      OIDC_CLAIM("nbf"), OIDC_CLAIM("jti"), OIDC_CLAIM("sid"), OIDC_CLAIM("name"),
-      OIDC_CLAIM("given_name"), OIDC_CLAIM("family_name"), OIDC_CLAIM("middle_name"), OIDC_CLAIM("nickname"),
-      OIDC_CLAIM("preferred_username"), OIDC_CLAIM("profile"), OIDC_CLAIM("picture"), OIDC_CLAIM("website"),
-      OIDC_CLAIM("email"), OIDC_CLAIM("email_verified"), OIDC_CLAIM("gender"), OIDC_CLAIM("birthdate"),
-      OIDC_CLAIM("zoneinfo"), OIDC_CLAIM("locale"), OIDC_CLAIM("phone_number"), OIDC_CLAIM("phone_number_verified"),
-      OIDC_CLAIM("address"), OIDC_CLAIM("updated_at"),
-  };
-#undef OIDC_CLAIM
-  for (size_t i = 0U; i < sizeof(standard) / sizeof(standard[0]); i++) {
-    if (femu_slice_eq(name, standard[i])) return true;
-  }
-  return false;
-}
-
 bool auth_oidc_sign_in_attributes(const auth_oidc_verified_t *verified, femu_arena_t *arena, femu_json_val_t *out) {
   *out = (femu_json_val_t){.kind = FEMU_JSON_OBJECT};
   const femu_json_member_t *source = verified->claims.u.object_val.members;
@@ -881,7 +854,7 @@ bool auth_oidc_sign_in_attributes(const auth_oidc_verified_t *verified, femu_are
   femu_json_member_t *members = NULL;
   size_t used = 0U;
   for (size_t i = 0U; i < count; i++) {
-    if (oidc_is_standard_claim(source[i].key)) continue;
+    if (FEMU_AUTH_NAMED(source[i].key, kOidcStandardClaims)) continue;
     if (members == NULL) {
       members = femu_arena_calloc(arena, count, sizeof(*members));
       if (members == NULL) return false;
@@ -981,7 +954,9 @@ auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, const femu_j
   femu_slice_t state, raw_nonce, session_id;
   if (!oidc_opaque(arena, &state) || !oidc_opaque(arena, &raw_nonce) || !oidc_opaque(arena, &session_id)) return AUTH_OIDC_OOM;
   char nonce[65];
-  oidc_sha256_hex(raw_nonce, nonce);
+  uint8_t nonce_digest[32];
+  femu_sha256(raw_nonce, nonce_digest);
+  femu_appcheck_hex(nonce_digest, 32U, (uint8_t *)nonce, sizeof(nonce));
   /* `openid`, then `email` and `profile` when the issuer lists them, in that order. */
   femu_sbuf_t uri;
   femu_sbuf_init(&uri, arena, issuer->authorization_endpoint.len + config.client_id.len + continue_uri.len + 256U);

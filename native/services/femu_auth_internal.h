@@ -15,7 +15,12 @@
 #include "femu_auth_oidc_scan.h"
 #include "femu_auth_token_scan.h"
 #include "femu_auth_text_scan.h"
+#include "femu_auth_name_scan.h"
 #include "femu_auth_route_scan.h"
+
+/* Whether the slice `s` is one of the names of the array `table` (see femu_auth_name_find). */
+#define FEMU_AUTH_NAMED(s, table) \
+  (femu_auth_name_find((const uint8_t *)(table), sizeof(table) - 1U, (s).ptr, (s).len) < sizeof(table) - 1U)
 
 /* --- An Extra Route --- */
 
@@ -615,6 +620,7 @@ size_t auth_json_array_count(const femu_json_val_t *obj, const char *name);
 /* `obj.outer.inner`, or NULL. */
 const femu_json_val_t *auth_json_path2(const femu_json_val_t *obj, const char *outer, const char *inner);
 /* Whether every member of `obj` is one of `names`. */
+bool auth_header_present(const femu_http1_req_t *req, const char *lower_name);
 bool auth_json_only_members(const femu_json_val_t *obj, const char *const *names, size_t count);
 /* Whether `v` is present and not JSON null. */
 bool auth_json_has_non_null(const femu_json_val_t *v);

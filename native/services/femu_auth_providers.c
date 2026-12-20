@@ -1,5 +1,7 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_provider_seeds.h"
+#include "femu_auth_time_scan.h"
+#include "femu_svc_decimal.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -391,14 +393,11 @@ static bool idp_list_all(const femu_services_t *svc, femu_arena_t *arena, idp_li
 /* `pageSize` as the reference reads it (`paged_provider_list`). */
 size_t auth_idp_page_size(const femu_qparams_t *qp) {
   femu_slice_t v;
-  if (!femu_svc_get_qparam(qp, "pageSize", &v) || v.len == 0U || v.len > 19U) return AUTH_IDP_PAGE_DEFAULT;
-  uint64_t n = 0U;
-  for (size_t i = 0U; i < v.len; i++) {
-    if (v.ptr[i] < '0' || v.ptr[i] > '9') return AUTH_IDP_PAGE_DEFAULT;
-    n = n * 10U + (uint64_t)(v.ptr[i] - '0');
-  }
-  if (n < 1U) return 1U;
-  return n > AUTH_IDP_PAGE_MAX ? AUTH_IDP_PAGE_MAX : (size_t)n;
+  uint64_t asked = 0U;
+  bool given = femu_svc_get_qparam(qp, "pageSize", &v);
+  /* Rust's integer grammar: one `+` may stand before the digits. */
+  if (given) given = femu_svc_decimal_bounded(v.ptr, v.len > 1U && v.ptr[0] == (uint8_t)'+' ? 1U : 0U, v.len, UINT64_MAX, &asked);
+  return (size_t)femu_auth_page_size(given, asked, AUTH_IDP_PAGE_DEFAULT, AUTH_IDP_PAGE_MAX);
 }
 
 static bool idp_list(const femu_services_t *svc,

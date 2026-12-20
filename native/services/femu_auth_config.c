@@ -6,6 +6,7 @@
 #include "femu_auth_value_scan.h"
 #include "femu_auth_field_scan.h"
 #include "femu_auth_shape_scan.h"
+#include "femu_auth_labels.h"
 #include "femu_auth_artifact_settings.h"
 #include "femu_auth_settings_pal.h"
 #include "femu_dec2flt.h"
@@ -2141,10 +2142,12 @@ typedef struct {
   uint64_t max_tracked_buckets;
 } cfg_quota_sim_t;
 
-static cfg_quota_sim_t cfg_quota_sim_default(void) {
-  cfg_quota_sim_t q = {0, 100U, 4096U};
-  return q;
-}
+#define CFG_QUOTA_SIM_DEFAULT ((cfg_quota_sim_t){0, 100U, 4096U})
+
+static const char kQuotaFields[] =
+    "quota\0" "quota.signUpQuotaConfig\0" "quota.quotaSimulation\0" "quota.quotaSimulation.mode\0"
+    "quota.quotaSimulation.algorithm\0" "quota.quotaSimulation.defaultQuotaPerHour\0"
+    "quota.quotaSimulation.maxTrackedBuckets\0";
 
 static const char *const kQuotaModes[] = {"off", "observe", "enforce"};
 
@@ -2156,7 +2159,7 @@ static const femu_json_val_t *cfg_quota_sim_json(femu_arena_t *arena, const cfg_
 }
 
 static cfg_quota_sim_t cfg_quota_sim_from_stored(const femu_json_val_t *stored) {
-  cfg_quota_sim_t q = cfg_quota_sim_default();
+  cfg_quota_sim_t q = CFG_QUOTA_SIM_DEFAULT;
   const femu_json_val_t *mode = cj_get(stored, "mode");
   for (int i = 0; mode != NULL && mode->kind == FEMU_JSON_STRING && i < 3; i++) {
     if (femu_auth_text_is(mode->u.str_val.ptr, mode->u.str_val.len, (const uint8_t *)kQuotaModes[i], strlen(kQuotaModes[i]))) q.mode = i;
@@ -2316,12 +2319,6 @@ static bool cfg_quota_from_json(const femu_json_val_t *value, cfg_quota_sim_t *s
   return true;
 }
 
-static bool cfg_valid_quota_field(femu_slice_t f) {
-  return femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"quota", sizeof("quota") - 1U) || femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"quota.signUpQuotaConfig", sizeof("quota.signUpQuotaConfig") - 1U) || femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"quota.quotaSimulation", sizeof("quota.quotaSimulation") - 1U) ||
-         femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"quota.quotaSimulation.mode", sizeof("quota.quotaSimulation.mode") - 1U) || femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"quota.quotaSimulation.algorithm", sizeof("quota.quotaSimulation.algorithm") - 1U) ||
-         femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"quota.quotaSimulation.defaultQuotaPerHour", sizeof("quota.quotaSimulation.defaultQuotaPerHour") - 1U) || femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"quota.quotaSimulation.maxTrackedBuckets", sizeof("quota.quotaSimulation.maxTrackedBuckets") - 1U);
-}
-
 /* `quota_config_from_update`, for the simulation it leaves (`*out_changed` false when no quota field is masked). */
 static bool cfg_quota_from_update(const cfg_quota_sim_t *current, const femu_json_val_t *body, const femu_slice_t *fields, size_t field_count,
                                   femu_arena_t *arena, cfg_quota_sim_t *out, bool *out_changed, cfg_err_t *e) {
@@ -2329,7 +2326,7 @@ static bool cfg_quota_from_update(const cfg_quota_sim_t *current, const femu_jso
   size_t n = 0U;
   bool whole = false, sim_whole = false, sim_leaf = false, sign_up = false;
   for (size_t i = 0U; i < field_count; i++) {
-    if (!cfg_valid_quota_field(fields[i])) continue;
+    if (!FEMU_AUTH_NAMED(fields[i], kQuotaFields)) continue;
     n++;
     if (femu_auth_text_is(fields[i].ptr, fields[i].len, (const uint8_t *)"quota", sizeof("quota") - 1U)) whole = true;
     else if (femu_auth_text_is(fields[i].ptr, fields[i].len, (const uint8_t *)"quota.signUpQuotaConfig", sizeof("quota.signUpQuotaConfig") - 1U)) sign_up = true;
@@ -2339,7 +2336,7 @@ static bool cfg_quota_from_update(const cfg_quota_sim_t *current, const femu_jso
   if (n == 0U) return true;
   *out_changed = true;
   if (whole && n != 1U) return cfg_fail(e, CFG_ERR_INVALID);
-  cfg_quota_sim_t def = cfg_quota_sim_default();
+  cfg_quota_sim_t def = CFG_QUOTA_SIM_DEFAULT;
   const femu_json_val_t *defaults = cfg_quota_sim_json(arena, &def);
   const femu_json_val_t *quota = cj_get(body, "quota");
   *out = *current;
@@ -2354,7 +2351,7 @@ static bool cfg_quota_from_update(const cfg_quota_sim_t *current, const femu_jso
     } else if (sim_leaf) {
       const femu_json_val_t *sim = cj_obj(arena);
       for (size_t i = 0U; sim != NULL && i < field_count; i++) {
-        if (!cfg_valid_quota_field(fields[i]) || !femu_svc_prefix(fields[i].ptr, fields[i].len, (const uint8_t *)"quota.quotaSimulation.", sizeof("quota.quotaSimulation.") - 1U)) continue;
+        if (!FEMU_AUTH_NAMED(fields[i], kQuotaFields) || !femu_svc_prefix(fields[i].ptr, fields[i].len, (const uint8_t *)"quota.quotaSimulation.", sizeof("quota.quotaSimulation.") - 1U)) continue;
         femu_slice_t leaf = femu_slice_from_bytes(fields[i].ptr + 22U, fields[i].len - 22U);
         const femu_json_val_t *d = femu_json_object_get(defaults, leaf);
         if (d != NULL) sim = cj_set(arena, sim, leaf, d);
@@ -2377,7 +2374,7 @@ static bool cfg_quota_from_update(const cfg_quota_sim_t *current, const femu_jso
     const femu_json_val_t *given = cj_get(quota, "quotaSimulation");
     const femu_json_val_t *sim = cj_obj(arena);
     for (size_t i = 0U; sim != NULL && i < field_count; i++) {
-      if (!cfg_valid_quota_field(fields[i]) || !femu_svc_prefix(fields[i].ptr, fields[i].len, (const uint8_t *)"quota.quotaSimulation.", sizeof("quota.quotaSimulation.") - 1U)) continue;
+      if (!FEMU_AUTH_NAMED(fields[i], kQuotaFields) || !femu_svc_prefix(fields[i].ptr, fields[i].len, (const uint8_t *)"quota.quotaSimulation.", sizeof("quota.quotaSimulation.") - 1U)) continue;
       femu_slice_t leaf = femu_slice_from_bytes(fields[i].ptr + 22U, fields[i].len - 22U);
       const femu_json_val_t *v = cj_is_obj(given) ? femu_json_object_get(given, leaf) : NULL;
       if (cj_is_null(v)) v = femu_json_object_get(defaults, leaf);
@@ -2408,17 +2405,9 @@ static const femu_json_val_t *cfg_normalized_sign_up_quota(femu_arena_t *arena, 
 
 /* --- The Multi-Factor Configuration (`project_mfa.rs`) --- */
 
-static bool cfg_mfa_is_default(const auth_mfa_config_t *c) {
-  return c->state == AUTH_MFA_DISABLED && !c->phone_sms && !c->has_totp;
-}
-
-static const char *cfg_mfa_state_name(auth_mfa_state_t state) {
-  return state == AUTH_MFA_MANDATORY ? "MANDATORY" : (state == AUTH_MFA_ENABLED ? "ENABLED" : "DISABLED");
-}
-
 /* `mfa_config_json`: the read-back form, an interval of 0 left out. */
 static const femu_json_val_t *cfg_mfa_json(femu_arena_t *arena, const auth_mfa_config_t *c) {
-  const femu_json_val_t *out = cj_setc(arena, cj_obj(arena), "state", cj_cstr(arena, cfg_mfa_state_name(c->state)));
+  const femu_json_val_t *out = cj_setc(arena, cj_obj(arena), "state", cj_cstr(arena, femu_auth_mfa_state_name(c->state)));
   if (out != NULL && c->phone_sms) {
     const femu_json_val_t *sms = cj_cstr(arena, "PHONE_SMS");
     out = sms != NULL ? cj_setc(arena, out, "enabledProviders", cj_arr(arena, &sms, 1U)) : NULL;
@@ -2426,7 +2415,7 @@ static const femu_json_val_t *cfg_mfa_json(femu_arena_t *arena, const auth_mfa_c
   if (out != NULL && c->has_totp) {
     const femu_json_val_t *provider = cj_obj(arena);
     if (c->adjacent_intervals > 0U && c->adjacent_intervals != FEMU_AUTH_ADJACENT_UNSET) provider = cj_setc(arena, provider, "adjacentIntervals", cj_int(arena, c->adjacent_intervals));
-    const femu_json_val_t *entry = cj_setc(arena, cj_obj(arena), "state", cj_cstr(arena, cfg_mfa_state_name(c->totp_state)));
+    const femu_json_val_t *entry = cj_setc(arena, cj_obj(arena), "state", cj_cstr(arena, femu_auth_mfa_state_name(c->totp_state)));
     entry = entry != NULL && provider != NULL ? cj_setc(arena, entry, "totpProviderConfig", provider) : NULL;
     out = entry != NULL ? cj_setc(arena, out, "providerConfigs", cj_arr(arena, &entry, 1U)) : NULL;
   }
@@ -2909,7 +2898,7 @@ static const femu_json_val_t *cfg_emulator_document(femu_arena_t *arena, const c
   out = cj_setc(arena, out, "blockingFunctions", cj_obj(arena));
   out = cj_setc(arena, out, "emailPrivacyConfig",
                 cj_setc(arena, cj_obj(arena), "enableImprovedEmailPrivacy", cj_bool(arena, src->config.improved_email_privacy)));
-  if (!cfg_mfa_is_default(&src->mfa)) out = cj_setc(arena, out, "mfa", cfg_mfa_json(arena, &src->mfa));
+  if (src->mfa.state != AUTH_MFA_DISABLED || src->mfa.phone_sms || src->mfa.has_totp) out = cj_setc(arena, out, "mfa", cfg_mfa_json(arena, &src->mfa));
   const femu_json_val_t *perm = cj_get(doc, "permissions");
   bool signup = cfg_doc_bool(perm, "disabledUserSignup"), deletion = cfg_doc_bool(perm, "disabledUserDeletion");
   if (signup || deletion) {
@@ -3027,56 +3016,29 @@ static bool cfg_origin_is_local(const femu_http1_req_t *req) {
   return true;
 }
 
-static const char *const kSignInProviderFields[] = {
-    "signIn.email",       "signIn.email.enabled",       "signIn.email.passwordRequired",       "signIn.anonymous",
-    "signIn.anonymous.enabled", "signIn.phoneNumber", "signIn.phoneNumber.enabled", "signIn.phoneNumber.testPhoneNumbers",
-    "authorizedDomains",
-};
+static const char kSignInProviderFields[] =
+    "signIn.email\0" "signIn.email.enabled\0" "signIn.email.passwordRequired\0" "signIn.anonymous\0"
+    "signIn.anonymous.enabled\0" "signIn.phoneNumber\0" "signIn.phoneNumber.enabled\0"
+    "signIn.phoneNumber.testPhoneNumbers\0" "authorizedDomains\0";
 
-static const char *const kModelledFields[] = {
-    "mfa",
-    "mfa.state",
-    "signIn",
-    "signIn.allowDuplicateEmails",
-    "emailPrivacyConfig",
-    "emailPrivacyConfig.enableImprovedEmailPrivacy",
-    "client.permissions",
-    "client.permissions.disabledUserSignup",
-    "client.permissions.disabledUserDeletion",
-    "passwordPolicyConfig",
-    "passwordPolicyConfig.passwordPolicyEnforcementState",
-    "passwordPolicyConfig.forceUpgradeOnSignin",
-    "passwordPolicyConfig.passwordPolicyVersions",
-    "quota",
-    "quota.signUpQuotaConfig",
-    "quota.quotaSimulation",
-    "quota.quotaSimulation.mode",
-    "quota.quotaSimulation.algorithm",
-    "quota.quotaSimulation.defaultQuotaPerHour",
-    "quota.quotaSimulation.maxTrackedBuckets",
-    "blockingFunctions",
-    "blockingFunctions.triggers",
-    "blockingFunctions.triggers.beforeCreate",
-    "blockingFunctions.triggers.beforeSignIn",
-    "blockingFunctions.triggers.beforeSendEmail",
-    "blockingFunctions.triggers.beforeSendSms",
-    "blockingFunctions.forwardInboundCredentials",
-    "blockingFunctions.forwardInboundCredentials.idToken",
-    "blockingFunctions.forwardInboundCredentials.accessToken",
-    "blockingFunctions.forwardInboundCredentials.refreshToken",
-};
-
-static bool cfg_in_list(femu_slice_t field, const char *const *list, size_t count) {
-  for (size_t i = 0U; i < count; i++) {
-    if (femu_auth_text_is(field.ptr, field.len, (const uint8_t *)list[i], strlen(list[i]))) return true;
-  }
-  return false;
-}
+static const char kModelledFields[] =
+    "mfa\0" "mfa.state\0" "signIn\0" "signIn.allowDuplicateEmails\0" "emailPrivacyConfig\0"
+    "emailPrivacyConfig.enableImprovedEmailPrivacy\0" "client.permissions\0"
+    "client.permissions.disabledUserSignup\0" "client.permissions.disabledUserDeletion\0" "passwordPolicyConfig\0"
+    "passwordPolicyConfig.passwordPolicyEnforcementState\0" "passwordPolicyConfig.forceUpgradeOnSignin\0"
+    "passwordPolicyConfig.passwordPolicyVersions\0" "quota\0" "quota.signUpQuotaConfig\0" "quota.quotaSimulation\0"
+    "quota.quotaSimulation.mode\0" "quota.quotaSimulation.algorithm\0" "quota.quotaSimulation.defaultQuotaPerHour\0"
+    "quota.quotaSimulation.maxTrackedBuckets\0" "blockingFunctions\0" "blockingFunctions.triggers\0"
+    "blockingFunctions.triggers.beforeCreate\0" "blockingFunctions.triggers.beforeSignIn\0"
+    "blockingFunctions.triggers.beforeSendEmail\0" "blockingFunctions.triggers.beforeSendSms\0"
+    "blockingFunctions.forwardInboundCredentials\0" "blockingFunctions.forwardInboundCredentials.idToken\0"
+    "blockingFunctions.forwardInboundCredentials.accessToken\0"
+    "blockingFunctions.forwardInboundCredentials.refreshToken\0";
 
 /* `valid_project_config_field || stored_member_field`. */
 static bool cfg_modelled_field(femu_slice_t field) {
-  if (cfg_in_list(field, kModelledFields, CFG_N(kModelledFields)) ||
-      cfg_in_list(field, kSignInProviderFields, CFG_N(kSignInProviderFields))) {
+  if (FEMU_AUTH_NAMED(field, kModelledFields) ||
+      FEMU_AUTH_NAMED(field, kSignInProviderFields)) {
     return true;
   }
   for (size_t m = 0U; m < CFG_STORED_MEMBER_COUNT; m++) {
@@ -3102,7 +3064,7 @@ static bool cfg_validate_payload(const femu_json_val_t *body, bool strict, cfg_e
   }
   const femu_json_val_t *quota = cj_get(body, "quota");
   if (!cj_is_null(quota)) {
-    cfg_quota_sim_t sim = cfg_quota_sim_default();
+    cfg_quota_sim_t sim = CFG_QUOTA_SIM_DEFAULT;
     if (!cfg_quota_from_json(quota, &sim, e)) return false;
   }
   const femu_json_val_t *blocking = cj_get(body, "blockingFunctions");
@@ -3521,7 +3483,7 @@ static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_va
   bool has_temp = temp_quota != NULL && cfg_temporary_quota_valid(temp_quota, &temp_q, &temp_start, &temp_dur_ns, &temp_dur);
   if (temp_quota != NULL && !has_temp) return false;
   cfg_quota_sim_t sim = cfg_quota_sim_from_stored(quota_sim);
-  cfg_quota_sim_t def_sim = cfg_quota_sim_default();
+  cfg_quota_sim_t def_sim = CFG_QUOTA_SIM_DEFAULT;
   bool has_quota = has_temp || sim.mode != def_sim.mode ||
                    sim.default_quota_per_hour != def_sim.default_quota_per_hour ||
                    sim.max_tracked_buckets != def_sim.max_tracked_buckets;
@@ -3812,23 +3774,6 @@ bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_
   return true;
 }
 
-/* `GET` and `PATCH [identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`, the administrator's: the control
- * token, then a page on another origin, then another project are refused before anything is read or written. */
-static bool cfg_header_present(const femu_http1_req_t *req, const char *lower_name) {
-  size_t n = strlen(lower_name);
-  for (size_t i = 0U; i < req->header_count; i++) {
-    femu_slice_t name = req->headers[i].name;
-    bool same = name.len == n;
-    for (size_t k = 0U; same && k < n; k++) {
-      uint8_t ch = name.ptr[k];
-      if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + ('a' - 'A'));
-      same = ch == (uint8_t)lower_name[k];
-    }
-    if (same) return true;
-  }
-  return false;
-}
-
 /* `admin_request_guard` (identity_toolkit.rs 1735-1760) for a caller without the owner credential: without an
  * `Authorization` header an API key alone cannot address a project (400) and nothing at all is an unregistered
  * caller (403, `unregistered_caller` 1722); any other credential is 401 MISSING_OWNER_CREDENTIAL. */
@@ -3839,7 +3784,7 @@ static bool cfg_reply_admin_refusal(const femu_http1_req_t *req,
                                     const char **out_reason,
                                     const char **out_content_type,
                                     femu_slice_t *out_body) {
-  if (cfg_header_present(req, "authorization")) {
+  if (auth_header_present(req, "authorization")) {
     return auth_reply_identity_error(arena, 401U, "Unauthorized",
                                      "MISSING_OWNER_CREDENTIAL : project-scoped routes require 'Authorization: Bearer owner'",
                                      AUTH_OUT);
@@ -3968,14 +3913,7 @@ static const char *cfg_tenant_name_refusal(const femu_json_val_t *v) {
     return "MISSING_DISPLAY_NAME : Missing tenant with valid display_name.";
   }
   femu_slice_t s = v->u.str_val;
-  bool ok = s.len >= 4U && s.len <= 20U;
-  for (size_t i = 0U; ok && i < s.len; i++) {
-    uint8_t c = s.ptr[i];
-    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-    bool digit = c >= '0' && c <= '9';
-    ok = i == 0U ? alpha : (alpha || digit || c == '-');
-  }
-  return ok ? NULL
+  return femu_auth_tenant_name_ok(s.ptr, s.len) ? NULL
             : "INVALID_DISPLAY_NAME : display_name should start with a letter and only consist of letters, digits and "
               "hyphens with 4-20 characters.";
 }
@@ -4753,10 +4691,11 @@ static bool cfg_client_recaptcha_config(const femu_services_t *svc,
                                         const char **out_reason,
                                         const char **out_content_type,
                                         femu_slice_t *out_body) {
-  static const char *const kClientTypes[] = {"CLIENT_TYPE_UNSPECIFIED", "CLIENT_TYPE_WEB", "CLIENT_TYPE_ANDROID", "CLIENT_TYPE_IOS"};
+  static const char kClientTypes[] =
+      "CLIENT_TYPE_UNSPECIFIED\0" "CLIENT_TYPE_WEB\0" "CLIENT_TYPE_ANDROID\0" "CLIENT_TYPE_IOS\0";
   femu_slice_t client_type, version;
   if (qp == NULL || !femu_svc_get_qparam(qp, "clientType", &client_type)) return cfg_reply_refusal_c(arena, "MISSING_CLIENT_TYPE", AUTH_OUT);
-  if (!cfg_in_list(client_type, kClientTypes, CFG_N(kClientTypes))) {
+  if (!FEMU_AUTH_NAMED(client_type, kClientTypes)) {
     femu_slice_t message = femu_google_description(arena, FEMU_GOOGLE_INVALID, CFG_S("client_type"),
                                                    CFG_S("type.googleapis.com/google.cloud.identitytoolkit.v2.ClientType"), FEMU_GOOGLE_RAW, client_type);
     if (message.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);

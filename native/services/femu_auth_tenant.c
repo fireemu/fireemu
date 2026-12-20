@@ -1,6 +1,7 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_tenant_scan.h"
 #include "femu_auth_pair_scan.h"
+#include "femu_auth_time_scan.h"
 #include "femu_rtdb_rest.h"
 
 #include <inttypes.h>
@@ -196,13 +197,6 @@ bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *t
 
 /* --- Tenant IDs (`generated_tenant_id`) --- */
 
-static uint64_t tn_splitmix64(uint64_t seed) {
-  uint64_t z = seed + 0x9E3779B97F4A7C15ULL;
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31);
-}
-
 /* A display name of the documented form gives `<name>-<5 of [a-z0-9]>` drawn from the sequence; any other (the
  * emulator profile takes one) gives `fireemu-<sequence, 20 digits>`. */
 static femu_slice_t tn_generated_id(femu_arena_t *arena, const femu_json_val_t *display, uint64_t sequence) {
@@ -217,7 +211,7 @@ static femu_slice_t tn_generated_id(femu_arena_t *arena, const femu_json_val_t *
   char buf[64];
   int n;
   if (documented) {
-    uint64_t word = tn_splitmix64(sequence ^ 0x74656e616e746964ULL);
+    uint64_t word = femu_auth_splitmix(sequence ^ 0x74656e616e746964ULL);
     char suffix[6];
     for (size_t i = 0U; i < 5U; i++) {
       suffix[i] = kAlphabet[word % 36ULL];
@@ -293,14 +287,6 @@ static bool tn_is_management(const femu_rest_path_t *rp, femu_slice_t *out_proje
   return true;
 }
 
-/* Both profiles use a signed decimal page size (TenantList in the Rust adapter). */
-static size_t tn_list_page_size(femu_slice_t text) {
-  int64_t wanted;
-  if (!femu_rtdb_parse_i64(text.ptr, text.len, &wanted) || wanted <= 0) return 20U;
-  return wanted > 1000 ? 1000U : (size_t)wanted;
-}
-
-
 static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t project, bool strict, femu_arena_t *arena,
                     uint16_t *out_status, const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
   size_t from = 0U, to = 0U;
@@ -313,7 +299,10 @@ static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t
       (token.len != 0U && !femu_rtdb_percent_decode(token.ptr, token.len, true, arena, &token))) {
     return auth_reply_oom(arena, AUTH_OUT);
   }
-  size_t page_size = tn_list_page_size(size_text);
+  /* Both profiles use a signed decimal page size (TenantList in the Rust adapter). */
+  int64_t wanted = 0;
+  const bool sized = femu_rtdb_parse_i64(size_text.ptr, size_text.len, &wanted) && wanted > 0;
+  const size_t page_size = (size_t)femu_auth_page_size(sized, sized ? (uint64_t)wanted : 0U, 20U, 1000U);
   femu_slice_t after = femu_slice_from_bytes(NULL, 0U);
   if (token.len > 0U) {
     /* `t<hex of the last id>`; another token lists nothing under strict (manage#list-bad-token) and is the last
@@ -386,8 +375,7 @@ static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t
 /* `<prefix><id>` in `buf` (an ID is at most `FEMU_AUTH_TENANT_ID_MAX` bytes, a prefix at most 8). */
 static femu_slice_t tn_fixed_key(uint8_t buf[FEMU_AUTH_TENANT_ID_MAX + 8U], const char *prefix, femu_slice_t id) {
   size_t p = strlen(prefix);
-  memcpy(buf, prefix, p);
-  memcpy(buf + p, id.ptr, id.len);
+  femu_auth_key_text((const uint8_t *)prefix, p, id.ptr, id.len, buf, FEMU_AUTH_TENANT_ID_MAX + 8U);
   return femu_slice_from_bytes(buf, p + id.len);
 }
 
@@ -881,17 +869,11 @@ bool auth_tenant_strip_refresh_prefix(femu_slice_t token, femu_arena_t *arena, f
   return true;
 }
 
-/* An end user's method (`accounts:<m>`, `mfaSignIn:<m>`), empty for none. */
-static femu_slice_t tn_method(const femu_rest_path_t *rp) {
-  return rp->custom_method;
-}
-
-
 /* `tenant_policy_denial_with_metadata`: a tenant's own switches before an end user's route runs. */
 static const char *tn_policy_denial(const femu_json_val_t *doc, tn_route_t route, const femu_rest_path_t *rp,
                                     const femu_json_val_t *body, bool strict, bool *out_secure_token) {
   *out_secure_token = route == TN_ROUTE_SECURE_TOKEN;
-  femu_slice_t m = tn_method(rp);
+  femu_slice_t m = rp->custom_method;
   bool v2_mfa_finalize = rp->segment_count >= 1U && femu_auth_text_is((rp->segments[rp->segment_count - 1U]).ptr, (rp->segments[rp->segment_count - 1U]).len, (const uint8_t *)"mfaSignIn", sizeof("mfaSignIn") - 1U) && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"finalize", sizeof("finalize") - 1U);
   bool v1 = route == TN_ROUTE_END_USER && !(rp->segment_count >= 1U && (femu_auth_text_is((rp->segments[rp->segment_count - 1U]).ptr, (rp->segments[rp->segment_count - 1U]).len, (const uint8_t *)"mfaSignIn", sizeof("mfaSignIn") - 1U) ||
                                                                          femu_auth_text_is((rp->segments[rp->segment_count - 1U]).ptr, (rp->segments[rp->segment_count - 1U]).len, (const uint8_t *)"mfaEnrollment", sizeof("mfaEnrollment") - 1U)));
@@ -984,14 +966,11 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
 /* The official Admin account operations on the project's path (`official_admin_account_handler`): the create
  * (`POST accounts`), lookup, update, delete, batchCreate, batchDelete, query, sendOobCode and createSessionCookie. */
 static bool tn_official_admin_method(const femu_http1_req_t *req, const femu_rest_path_t *rp) {
-  static const char *const kMethods[] = {"lookup", "update", "delete", "batchCreate", "batchDelete", "query", "sendOobCode",
-                                         "createSessionCookie"};
+  static const char kMethods[] =
+      "lookup\0" "update\0" "delete\0" "batchCreate\0" "batchDelete\0" "query\0" "sendOobCode\0" "createSessionCookie\0";
   femu_slice_t m = rp->custom_method;
   if (m.len == 0U) return femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", sizeof("POST") - 1U) && femu_auth_text_is((rp->segments[rp->segment_count - 1U]).ptr, (rp->segments[rp->segment_count - 1U]).len, (const uint8_t *)"accounts", sizeof("accounts") - 1U);
-  for (size_t i = 0U; i < sizeof(kMethods) / sizeof(kMethods[0]); i++) {
-    if (femu_auth_text_is(m.ptr, m.len, (const uint8_t *)kMethods[i], strlen(kMethods[i]))) return true;
-  }
-  return false;
+  return FEMU_AUTH_NAMED(m, kMethods);
 }
 
 bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_arena_t *arena) {
@@ -1308,7 +1287,7 @@ bool auth_tenant_enter(femu_services_t *svc,
   /* A disabled tenant refuses its administrators' lookups too (identity_toolkit.rs 4956-4964). Only the
    * administrator is told so: any other caller gets the route's own refusal, which says nothing of the tenant. */
   if (strict && admin_bypass && (route == TN_ROUTE_TENANT_PATH || route == TN_ROUTE_PROJECT_ADMIN) &&
-      femu_auth_text_is((tn_method(&scope->rp)).ptr, (tn_method(&scope->rp)).len, (const uint8_t *)"lookup", sizeof("lookup") - 1U) && femu_auth_text_is((scope->rp.segments[scope->rp.segment_count - 1U]).ptr, (scope->rp.segments[scope->rp.segment_count - 1U]).len, (const uint8_t *)"accounts", sizeof("accounts") - 1U)) {
+      femu_auth_text_is(scope->rp.custom_method.ptr, scope->rp.custom_method.len, (const uint8_t *)"lookup", sizeof("lookup") - 1U) && femu_auth_text_is((scope->rp.segments[scope->rp.segment_count - 1U]).ptr, (scope->rp.segments[scope->rp.segment_count - 1U]).len, (const uint8_t *)"accounts", sizeof("accounts") - 1U)) {
     const femu_json_val_t *jdisable = femu_json_object_get(doc, femu_slice_from_cstr("disableAuth"));
     if (jdisable != NULL && jdisable->kind == FEMU_JSON_BOOL && jdisable->u.bool_val) return auth_reply_invalid(arena, "TENANT_DISABLED", AUTH_OUT);
   }
