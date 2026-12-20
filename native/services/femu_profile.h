@@ -11,7 +11,7 @@
 #include "femu_slice.h"
 
 /* The native package version reported by `GET /v1/capabilities`. */
-#define FEMU_VERSION "0.1.0"
+#define FEMU_VERSION "0.80.2"
 
 /* The compatibility profile (reference `config.rs` `CompatibilityProfile`): `emulator` reproduces the pinned official
  * emulators, `strict` behaves like production Firebase where they do not. The reference's default is `strict`; this

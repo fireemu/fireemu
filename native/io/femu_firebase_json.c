@@ -930,7 +930,7 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;
       if (femu_slice_eq(key, femu_slice_from_cstr("hosting")) || femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||
-          femu_slice_eq(key, femu_slice_from_cstr("emulators")) || femu_slice_eq(key, femu_slice_from_cstr("storage"))) {
+          femu_slice_eq(key, femu_slice_from_cstr("emulators")) || femu_slice_eq(key, femu_slice_from_cstr("storage")) || femu_slice_eq(key, femu_slice_from_cstr("database"))) {
         continue;
       }
       fbj_note(&c, "%.*s in firebase.json is not read by femu_cli and is ignored", (int)(key.len > 200U ? 200U : key.len),
