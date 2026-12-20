@@ -28,6 +28,8 @@ void proof_crypto_standard_alphabet(void) {
   uint8_t sextet = byte & 63U;
   assert(b64std_alphabet[sextet] == FemuCrypto_b64std_encode_sextet(sextet));
   assert(b64std_inverse[byte] == FemuCrypto_b64std_decode_byte(byte));
+  assert(b64url_alphabet[sextet] == FemuCrypto_b64url_encode_sextet(sextet));
+  assert(b64url_inverse[byte] == FemuCrypto_b64url_decode_byte(byte));
 }
 
 void proof_json_decimal_append(void) {

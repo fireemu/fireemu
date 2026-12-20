@@ -156,4 +156,66 @@ static inline bool femu_ctl_snapshot_gauges(bool default_store, bool named, uint
   return named || count == 0U;
 }
 
+/* Whether a control character (C0, DEL, C1) or a character that is invisible or changes the text direction (U+200B to
+ * U+200F, U+202A to U+202E, U+2060 to U+2069 but U+2065, U+FEFF) starts at `j` of UTF-8 text. */
+#define FEMU_CTL_HIDDEN(s, len, j) \
+  (s[j] < 32 || s[j] == 127 || (len - j >= 2 && s[j] == 194 && s[j + 1] <= 159) || \
+   (len - j >= 3 && ((s[j] == 239 && s[j + 1] == 187 && s[j + 2] == 191) || \
+                     (s[j] == 226 && s[j + 1] == 128 && ((s[j + 2] >= 139 && s[j + 2] <= 143) || \
+                                                         (s[j + 2] >= 170 && s[j + 2] <= 174))) || \
+                     (s[j] == 226 && s[j + 1] == 129 && s[j + 2] >= 160 && s[j + 2] <= 169 && s[j + 2] != 165))))
+static inline bool femu_ctl_hidden_at(_array const uint8_t *s, size_t len, size_t j)
+  _requires(len == s._length && j < len)
+  _ensures(return == FEMU_CTL_HIDDEN(s, len, j))
+{
+  uint8_t a = s[j];
+  if (a < 32U || a == 127U) return true;
+  size_t left = len - j;
+  if (left < 2U) return false;
+  uint8_t b = s[j + 1U];
+  if (a == 194U) return b <= 159U;
+  if (left < 3U) return false;
+  uint8_t c = s[j + 2U];
+  if (a == 239U) return b == 187U && c == 191U;
+  if (a != 226U) return false;
+  if (b == 128U) return (c >= 139U && c <= 143U) || (c >= 170U && c <= 174U);
+  return b == 129U && c >= 160U && c <= 169U && c != 165U;
+}
+
+/* Whether a text a request gives may be shown: nothing in it is hidden. */
+static inline bool femu_ctl_text_ok(_array const uint8_t *s, size_t len)
+  _requires(len == s._length)
+  _ensures(return == _forall(size_t j, j < len ==> !FEMU_CTL_HIDDEN(s, len, j)))
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(len == s._length && i <= len)
+    _invariant(_forall(size_t j, j < i ==> !FEMU_CTL_HIDDEN(s, len, j)))
+    _decreases(len - i)
+  {
+    if (femu_ctl_hidden_at(s, len, i)) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
+/* The end of the session name a path starts with: the first '/' (a sub-route) or ':' (a verb such as
+ * `default:awaitIdle`), or `len`. */
+static inline size_t femu_ctl_name_end(_array const uint8_t *s, size_t len)
+  _requires(len == s._length)
+  _ensures(return <= len && (return < len ==> (s[return] == 47 || s[return] == 58)))
+  _ensures(_forall(size_t k, k < return ==> (s[k] != 47 && s[k] != 58)))
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(len == s._length && i <= len)
+    _invariant(_forall(size_t k, k < i ==> (s[k] != 47 && s[k] != 58)))
+    _decreases(len - i)
+  {
+    if (s[i] == 47U || s[i] == 58U) return i;
+    i = i + 1U;
+  }
+  return i;
+}
+
 #endif

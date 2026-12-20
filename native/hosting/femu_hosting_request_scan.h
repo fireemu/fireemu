@@ -141,21 +141,21 @@ static inline bool hosting_seg_elem(_array const uint8_t *p, size_t n, size_t i,
   return true;
 }
 
-/* Whether a path segment decodes (percent escapes with two hex digits, a cut escape kept as is) to `.` (1) or `..`
+/* Whether the path segment [lo, n) decodes (percent escapes with two hex digits, a cut escape kept as is) to `.` (1) or `..`
  * (2); 0 otherwise. */
-static inline uint32_t hosting_seg_dots(_array const uint8_t *p, size_t n)
-  _requires(n <= p._length)
-  _ensures((_Bool)_inline_pulse(UInt32.v $(return) == FemuHostingDots.dots (reveal val_p) (SizeT.v $(n)) 0 0 0 0))
+static inline uint32_t hosting_seg_dots(_array const uint8_t *p, size_t lo, size_t n)
+  _requires(lo <= n && n <= p._length)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) == FemuHostingDots.dots (reveal val_p) (SizeT.v $(n)) (SizeT.v $(lo)) 0 0 0))
 {
-  size_t i = 0U;
+  size_t i = lo;
   uint32_t di = 0U;
   uint32_t d0 = 0U;
   uint32_t d1 = 0U;
   uint32_t value = 0U;
   size_t width = 1U;
   while (i < n)
-    _invariant(i <= n && n <= p._length && di <= 3)
-    _invariant((_Bool)_inline_pulse(FemuHostingDots.dots (reveal val_p) (SizeT.v $(n)) 0 0 0 0 ==
+    _invariant(lo <= i && i <= n && n <= p._length && di <= 3)
+    _invariant((_Bool)_inline_pulse(FemuHostingDots.dots (reveal val_p) (SizeT.v $(n)) (SizeT.v $(lo)) 0 0 0 ==
                                     FemuHostingDots.dots (reveal val_p) (SizeT.v $(n)) (SizeT.v $(i)) (UInt32.v $(di)) (UInt32.v $(d0)) (UInt32.v $(d1))))
     _decreases(n - i)
   {

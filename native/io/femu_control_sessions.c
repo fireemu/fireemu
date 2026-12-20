@@ -1517,17 +1517,8 @@ static bool resource_assert(femu_server_t *srv, femu_slice_t session, const femu
         const char *error = NULL;
         if (value == NULL || value->kind != FEMU_JSON_STRING) error = " (string) is required";
         else if (value->u.str_val.len == 0U || value->u.str_val.len > 256U) error = " must be 1 to 256 bytes";
-        else {
-          femu_slice_t s = value->u.str_val;
-          for (size_t j = 0U; j < s.len; j++) {
-            const uint8_t *p = s.ptr + j;
-            if (*p < 32U || *p == 127U || (s.len - j >= 2U && p[0] == 0xc2 && p[1] <= 0x9f) ||
-                (s.len - j >= 3U && ((p[0] == 0xef && p[1] == 0xbb && p[2] == 0xbf) ||
-                 (p[0] == 0xe2 && p[1] == 0x80 && ((p[2] >= 0x8b && p[2] <= 0x8f) || (p[2] >= 0xaa && p[2] <= 0xae))) ||
-                 (p[0] == 0xe2 && p[1] == 0x81 && p[2] >= 0xa0 && p[2] <= 0xa9 && p[2] != 0xa5))))
-              error = " must not contain control or bidi formatting characters";
-          }
-        }
+        else if (!femu_ctl_text_ok(value->u.str_val.ptr, value->u.str_val.len))
+          error = " must not contain control or bidi formatting characters";
         if (error != NULL) {
           char message[160];
           snprintf(message, sizeof(message), "INVALID_ARGUMENT : allow[].%s%s", keys[k], error);
@@ -1783,8 +1774,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
   femu_slice_t rest = femu_slice_from_bytes(p.ptr + cn + 1U, p.len - cn - 1U);
   /* The name ends at `/` (a sub-route; a lone trailing slash names the session itself) or at `:` (a custom verb
    * such as `default:awaitIdle`). */
-  size_t name_len = 0U;
-  while (name_len < rest.len && rest.ptr[name_len] != '/' && rest.ptr[name_len] != ':') name_len++;
+  size_t name_len = femu_ctl_name_end(rest.ptr, rest.len);
   femu_slice_t session = femu_slice_from_bytes(rest.ptr, name_len);
   size_t action_len = rest.len - name_len;
   if (action_len == 1U && rest.ptr[name_len] == '/') action_len = 0U;

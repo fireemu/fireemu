@@ -481,6 +481,36 @@ static bool fs_js_parse_strict_u64(_array const uint8_t *text, size_t len, uint6
   return true;
 }
 
+/* What the number token `text` is read as: 0 an integer, 1 a double (a fraction or an exponent, `floating`), 2 refused
+ * for a leading zero. `*negative` is whether it starts with `-`. */
+static uint8_t fs_js_number_class(_array const uint8_t *text, size_t len, bool floating, _out bool *negative)
+  _requires(len <= text._length)
+  _ensures(*negative == (len > 0 && text[0] == 45))
+  _ensures(return == (floating ? 1 : (*negative ? (len >= 3 && text[1] == 48) : (len >= 2 && text[0] == 48)) ? 2 : 0))
+{
+  bool minus = len > 0U && text[0] == 45U;
+  *negative = minus;
+  if (floating) return 1U;
+  if (minus) return (len >= 3U && text[1] == 48U) ? 2U : 0U;
+  return (len >= 2U && text[0] == 48U) ? 2U : 0U;
+}
+
+/* The signed value of an integer of `magnitude`: false when it only fits an unsigned one. */
+static bool fs_js_signed_value(uint64_t magnitude, bool negative, _out int64_t *value)
+  _requires(negative ==> magnitude <= 9223372036854775808ULL)
+  _ensures(return == (negative || magnitude <= 9223372036854775807))
+  _ensures(return ==> *value == (negative ? 0 - (_specint)magnitude : (_specint)magnitude))
+{
+  *value = 0;
+  if (!negative) {
+    if (magnitude > 9223372036854775807ULL) return false;
+    *value = (int64_t)magnitude;
+    return true;
+  }
+  if (magnitude > 0U) *value = -(int64_t)(magnitude - 1U) - 1;
+  return true;
+}
+
 static size_t fs_js_digits_end(_array const uint8_t *text, size_t len, size_t at)
   _requires(at <= len && len <= text._length)
   _ensures(at <= return && return <= len)
@@ -777,41 +807,24 @@ static femu_json_esf_status_t fs_js_number(fs_js_parser_t *p, femu_json_val_t *o
   }
   const uint8_t *text = p->body + start;
   size_t tlen = end - start;
-  bool negative = tlen > 0U && text[0] == '-';
-  bool octal = negative ? (tlen >= 3U && text[1] == '0') : (tlen >= 2U && text[0] == '0');
-
-  femu_json_esf_status_t st = FEMU_JSON_ESF_OK;
-  if (floating) {
-    st = fs_js_double(p, text, tlen, start, out_val);
-  } else if (octal) {
-    return fs_js_fail_pos(p, false, FEMU_JSON_ESF_OCTAL, start);
-  } else if (negative) {
-    uint64_t mag = 0ULL;
-    if (tlen >= 2U && fs_js_parse_strict_u64(text + 1U, tlen - 1U, 9223372036854775808ULL, &mag)) {
-      out_val->kind = FEMU_JSON_INT64;
-      if (mag == 9223372036854775808ULL) {
-        out_val->u.int64_val = (-9223372036854775807LL - 1LL);
-      } else {
-        out_val->u.int64_val = -(int64_t)mag;
-      }
-    } else {
-      st = fs_js_double(p, text, tlen, start, out_val);
-    }
+  bool negative = false;
+  uint8_t class = fs_js_number_class(text, tlen, floating, &negative);
+  if (class == 2U) return fs_js_fail_pos(p, false, FEMU_JSON_ESF_OCTAL, start);
+  size_t sign = negative ? 1U : 0U;
+  uint64_t magnitude = 0U;
+  if (class == 1U || !fs_js_parse_strict_u64(text + sign, tlen - sign, negative ? 9223372036854775808ULL : UINT64_MAX, &magnitude)) {
+    femu_json_esf_status_t st = fs_js_double(p, text, tlen, start, out_val);
+    if (st != FEMU_JSON_ESF_OK) return st;
   } else {
-    uint64_t uval = 0ULL;
-    if (fs_js_parse_strict_u64(text, tlen, UINT64_MAX, &uval)) {
-      if (uval <= (uint64_t)INT64_MAX) {
-        out_val->kind = FEMU_JSON_INT64;
-        out_val->u.int64_val = (int64_t)uval;
-      } else {
-        out_val->kind = FEMU_JSON_UINT64;
-        out_val->u.uint64_val = uval;
-      }
+    int64_t value = 0;
+    if (fs_js_signed_value(magnitude, negative, &value)) {
+      out_val->kind = FEMU_JSON_INT64;
+      out_val->u.int64_val = value;
     } else {
-      st = fs_js_double(p, text, tlen, start, out_val);
+      out_val->kind = FEMU_JSON_UINT64;
+      out_val->u.uint64_val = magnitude;
     }
   }
-  if (st != FEMU_JSON_ESF_OK) return st;
   p->at = end;
   return FEMU_JSON_ESF_OK;
 }

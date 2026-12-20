@@ -1,6 +1,7 @@
 #include "femu_pwhash.h"
 #include "femu_pwhash_scan.h"
 #include "femu_pwhash_decide.h"
+#include "femu_pwhash_step.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -133,7 +134,7 @@ bool femu_pwhash_hmac(femu_pwhash_family_t family, femu_slice_t key, femu_slice_
       return false;
     }
   }
-  for (size_t i = 0U; i < block; i++) inner[i] = k0[i] ^ 0x36U;
+  pw_xor_pad(k0, block, 0x36U, inner);
   if (message.len > 0U) memcpy(inner + block, message.ptr, message.len);
   uint8_t inner_digest[FEMU_PWHASH_MAX_DIGEST_BYTES];
   pw_digest(family, femu_slice_from_bytes(inner, block + message.len), inner_digest);
@@ -143,7 +144,7 @@ bool femu_pwhash_hmac(femu_pwhash_family_t family, femu_slice_t key, femu_slice_
     pw_wipe(stack, sizeof(stack));
   }
   uint8_t outer[PW_HMAC_MAX_BLOCK + FEMU_PWHASH_MAX_DIGEST_BYTES];
-  for (size_t i = 0U; i < block; i++) outer[i] = k0[i] ^ 0x5cU;
+  pw_xor_pad(k0, block, 0x5cU, outer);
   memcpy(outer + block, inner_digest, dlen);
   pw_digest(family, femu_slice_from_bytes(outer, block + dlen), out_mac);
   pw_wipe(k0, sizeof(k0));
@@ -154,9 +155,8 @@ bool femu_pwhash_hmac(femu_pwhash_family_t family, femu_slice_t key, femu_slice_
 
 bool femu_pwhash_pbkdf2(femu_pwhash_family_t family, femu_slice_t password, femu_slice_t salt, uint32_t rounds,
                         uint8_t *out, size_t out_len) {
-  if (rounds == 0U || out_len == 0U) return false;
   size_t dlen = femu_pwhash_digest_len(family);
-  if ((out_len - 1U) / dlen >= 0xFFFFFFFFULL) return false;
+  if (!pw_pbkdf2_params_ok(rounds, out_len, dlen)) return false;
   size_t first_len = 0U;
   uint8_t counter[4] = {0U, 0U, 0U, 0U};
   uint8_t *first = pw_concat(salt, femu_slice_from_bytes(counter, 4U), &first_len);
@@ -170,7 +170,7 @@ bool femu_pwhash_pbkdf2(femu_pwhash_family_t family, femu_slice_t password, femu
     memcpy(t, u, dlen);
     for (uint32_t i = 1U; ok && i < rounds; i++) {
       ok = femu_pwhash_hmac(family, password, femu_slice_from_bytes(u, dlen), u);
-      for (size_t j = 0U; j < dlen; j++) t[j] ^= u[j];
+      pw_xor_bytes(t, u, dlen);
     }
     size_t take = out_len - done < dlen ? out_len - done : dlen;
     if (ok) memcpy(out + done, t, take);
@@ -624,22 +624,19 @@ static void pw_blake2b_update_field(pw_blake2b_t *s, femu_slice_t field) {
 bool femu_pwhash_argon2(femu_argon2_variant_t variant, uint32_t version, uint32_t iterations, uint32_t memory_kib,
                         uint32_t parallelism, femu_slice_t password, femu_slice_t salt, femu_slice_t secret,
                         femu_slice_t associated_data, uint8_t *out, size_t out_len) {
-  if (version != 0x10U && version != 0x13U) return false;
-  if (iterations == 0U || parallelism == 0U || parallelism > 0xFFFFFFU) return false;
-  if (memory_kib < 8U || memory_kib / 8U < parallelism) return false;
-  if (salt.len < 8U || out_len < 4U || out_len > 0xFFFFFFFFULL) return false;
-  if (password.len > 0xFFFFFFFFULL || salt.len > 0xFFFFFFFFULL || secret.len > 0xFFFFFFFFULL ||
-      associated_data.len > 0xFFFFFFFFULL) {
+  _Static_assert(FEMU_PWHASH_MAX_WORK_BYTES == 131072ULL * 1024ULL, "pw_argon2_geometry assumes a 128 MiB work bound");
+  uint32_t segment = 0U;
+  if (!pw_argon2_geometry(version, iterations, memory_kib, parallelism, salt.len, out_len, password.len, secret.len,
+                          associated_data.len, &segment)) {
     return false;
   }
-  if ((uint64_t)memory_kib * 1024ULL > FEMU_PWHASH_MAX_WORK_BYTES) return false;
   pw_argon2_t a;
   a.variant = variant;
   a.version = version;
   a.passes = iterations;
   a.lanes = parallelism;
-  a.segment_length = memory_kib / (parallelism * PW_ARGON2_SYNC_POINTS);
-  a.lane_length = a.segment_length * PW_ARGON2_SYNC_POINTS;
+  a.segment_length = segment;
+  a.lane_length = segment * PW_ARGON2_SYNC_POINTS;
   a.memory_blocks = a.lane_length * parallelism;
   size_t bytes = (size_t)a.memory_blocks * PW_ARGON2_BLOCK_WORDS * sizeof(uint64_t);
   a.memory = (uint64_t *)malloc(bytes);
@@ -666,8 +663,7 @@ bool femu_pwhash_argon2(femu_argon2_variant_t variant, uint32_t version, uint32_
       pw_put_le32(h0 + 64U, first);
       pw_put_le32(h0 + 68U, lane);
       pw_argon2_long_hash(h0, sizeof(h0), block_bytes, sizeof(block_bytes));
-      uint64_t *block = a.memory + ((size_t)lane * a.lane_length + first) * PW_ARGON2_BLOCK_WORDS;
-      for (size_t i = 0U; i < PW_ARGON2_BLOCK_WORDS; i++) block[i] = pw_le64(block_bytes + 8U * i);
+      pw_load_block(block_bytes, a.memory + ((size_t)lane * a.lane_length + first) * PW_ARGON2_BLOCK_WORDS);
     }
   }
   for (uint32_t pass = 0U; pass < a.passes; pass++) {
@@ -679,10 +675,9 @@ bool femu_pwhash_argon2(femu_argon2_variant_t variant, uint32_t version, uint32_
   uint64_t final_block[PW_ARGON2_BLOCK_WORDS];
   memset(final_block, 0, sizeof(final_block));
   for (uint32_t lane = 0U; lane < a.lanes; lane++) {
-    const uint64_t *last = a.memory + ((size_t)lane * a.lane_length + a.lane_length - 1U) * PW_ARGON2_BLOCK_WORDS;
-    for (size_t i = 0U; i < PW_ARGON2_BLOCK_WORDS; i++) final_block[i] ^= last[i];
+    pw_xor_block(final_block, a.memory + ((size_t)lane * a.lane_length + a.lane_length - 1U) * PW_ARGON2_BLOCK_WORDS);
   }
-  for (size_t i = 0U; i < PW_ARGON2_BLOCK_WORDS; i++) pw_put_le64(block_bytes + 8U * i, final_block[i]);
+  pw_store_block(final_block, block_bytes);
   pw_argon2_long_hash(block_bytes, sizeof(block_bytes), out, out_len);
   pw_wipe(h0, sizeof(h0));
   pw_wipe(block_bytes, sizeof(block_bytes));
@@ -754,12 +749,10 @@ static bool pw_bcrypt_raw(uint32_t cost, const uint8_t salt[16], const uint8_t *
     pw_blowfish_expand(b, NULL, key, key_len);
     pw_blowfish_expand(b, NULL, salt, 16U);
   }
-  static const uint8_t kText[25] = "OrpheanBeholderScryDoubt";
+  /* "OrpheanBeholderScryDoubt" as big-endian words. */
+  static const uint32_t kText[6] = {0x4F727068U, 0x65616E42U, 0x65686F6CU, 0x64657253U, 0x63727944U, 0x6F756274U};
   for (size_t w = 0U; w < 6U; w += 2U) {
-    uint32_t l = ((uint32_t)kText[4U * w] << 24) | ((uint32_t)kText[4U * w + 1U] << 16) | ((uint32_t)kText[4U * w + 2U] << 8) |
-                 kText[4U * w + 3U];
-    uint32_t r = ((uint32_t)kText[4U * w + 4U] << 24) | ((uint32_t)kText[4U * w + 5U] << 16) |
-                 ((uint32_t)kText[4U * w + 6U] << 8) | kText[4U * w + 7U];
+    uint32_t l = kText[w], r = kText[w + 1U];
     for (int i = 0; i < 64; i++) pw_blowfish_encrypt(b, &l, &r);
     pw_put_be32(out + 4U * w, l);
     pw_put_be32(out + 4U * w + 4U, r);
@@ -826,28 +819,18 @@ static bool pw_parse_u32(femu_slice_t text, uint32_t *out) {
   return true;
 }
 
-static bool pw_token_is(femu_slice_t token, const char *text) {
-  return token.len == strlen(text) && memcmp(token.ptr, text, token.len) == 0;
-}
-
 bool femu_pwhash_bcrypt_verify(femu_slice_t password, femu_slice_t hash) {
   femu_slice_t tokens[3];
-  uint32_t cost;
+  uint32_t cost = 0U;
   if (!pw_bcrypt_tokens(hash, tokens, 3U)) return false;
-  if (!pw_token_is(tokens[0], "2a") && !pw_token_is(tokens[0], "2b") && !pw_token_is(tokens[0], "2x") &&
-      !pw_token_is(tokens[0], "2y")) {
-    return false;
-  }
-  if (!pw_parse_u32(tokens[1], &cost) || tokens[2].len != 53U) return false;
+  bool cost_read = pw_parse_u32(tokens[1], &cost);
+  if (!pw_bcrypt_shape_ok(tokens[0].ptr, tokens[0].len, cost_read, cost, tokens[2].len)) return false;
   uint8_t salt[16], stored[23], derived[24], key[72];
-  if (!pw_bcrypt_base64_decode(tokens[2].ptr, 22U, salt, sizeof(salt)) || cost < 4U || cost > 31U ||
+  if (!pw_bcrypt_base64_decode(tokens[2].ptr, 22U, salt, sizeof(salt)) ||
       !pw_bcrypt_base64_decode(tokens[2].ptr + 22U, 31U, stored, sizeof(stored))) {
     return false;
   }
-  /* The key is the password and its terminating NUL, cut to 72 bytes. */
-  size_t key_len = password.len < 72U ? password.len + 1U : 72U;
-  memset(key, 0, sizeof(key));
-  if (password.len > 0U) memcpy(key, password.ptr, password.len < 72U ? password.len : 72U);
+  size_t key_len = pw_bcrypt_key(password.ptr, password.len, key);
   bool equal = pw_bcrypt_raw(cost, salt, key, key_len, derived) &&
                femu_ct_slice_eq(femu_slice_from_bytes(stored, sizeof(stored)), femu_slice_from_bytes(derived, sizeof(stored)));
   pw_wipe(key, sizeof(key));
@@ -1104,11 +1087,7 @@ static uint8_t *pw_derive(const femu_pwhash_spec_t *spec, femu_slice_t password,
           memcpy(chained, x, FEMU_MD5_DIGEST_BYTES);
           femu_md5(femu_slice_from_bytes(chained, FEMU_MD5_DIGEST_BYTES + password.len), x);
         }
-        static const char kHex[] = "0123456789abcdef";
-        for (size_t i = 0U; i < FEMU_MD5_DIGEST_BYTES; i++) {
-          out[2U * i] = (uint8_t)kHex[x[i] >> 4];
-          out[2U * i + 1U] = (uint8_t)kHex[x[i] & 15U];
-        }
+        pw_lower_hex(x, FEMU_MD5_DIGEST_BYTES, out);
         *out_len = 2U * FEMU_MD5_DIGEST_BYTES;
       } else {
         free(out);

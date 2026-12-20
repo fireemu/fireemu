@@ -86,7 +86,8 @@ uint16_t femu_ws_close_code_for(femu_ws_status_t status)
 /* XORs `len` bytes with the four-byte masking key, starting at key offset 0 (RFC 6455 section 5.3). */
 void femu_ws_unmask(_array uint8_t *buf, size_t len, _array const uint8_t *mask)
   _requires(buf._length == len && mask._length == 4)
-  _ensures(buf._length == len);
+  _ensures(buf._length == len)
+  _ensures(_forall(size_t k, k < len ==> buf[k] == (uint8_t)((uint32_t)_old(buf[k]) ^ (uint32_t)mask[k % 4])));
 
 /* Writes the header of one final, unmasked server frame (reference `encode`: the shortest length form) and returns
  * its length: 2 for payloads up to 125 bytes, 4 up to 65535, 10 beyond. `out` holds at least 10 bytes. */

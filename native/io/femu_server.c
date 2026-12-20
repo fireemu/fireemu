@@ -146,56 +146,6 @@ static inline uint32_t server_rbuf_after(bool storage, size_t rcap, size_t rest,
   return rest == 0U ? 1U : 2U;
 }
 
-_include_pulse(FemuServerVarint,
-  (* Protobuf base-128 varints: 7 bits a byte, low groups first, the top bit set on every byte but the last. *)
-  let rec vlen (v: nat) : Tot pos (decreases v) = if v < 128 then 1 else 1 + vlen (v / 128)
-  let vbyte (v k: nat) : nat = (v / pow2 (7 * k)) % 128 + (if k + 1 < vlen v then 128 else 0)
-  let rec vlen_bound (v: nat) (n: pos) : Lemma (requires v < pow2 (7 * n)) (ensures vlen v <= n) (decreases n) =
-    assert_norm (pow2 7 = 128);
-    if v < 128 then ()
-    else if n = 1 then ()
-    else (FStar.Math.Lemmas.lemma_div_lt_nat v (7 * n) 7; vlen_bound (v / 128) (n - 1))
-  let step (r k: nat) : Lemma (r / pow2 (7 * k) / 128 = r / pow2 (7 * (k + 1))) =
-    assert_norm (pow2 7 = 128);
-    FStar.Math.Lemmas.division_multiplication_lemma r (pow2 (7 * k)) 128;
-    FStar.Math.Lemmas.pow2_plus (7 * k) 7
-  let start (r: nat) : Lemma (requires r < pow2 64) (ensures vlen r <= 10 /\ r / pow2 0 = r) =
-    FStar.Math.Lemmas.pow2_le_compat 70 64; vlen_bound r 10
-  (* Total forms for the C contracts, whose arguments are integers. *)
-  let vl (v: int) : nat = if v >= 0 then vlen v else 0
-  let vb (v k: int) : nat = if v >= 0 && k >= 0 then vbyte v k else 0
-  let group (v k: int) : int = if v >= 0 && k >= 0 then v / pow2 (7 * k) else 0
-); /* (the `;` ends the block for scripts/check-proved-c.py) */
-
-/* Write `v` as a protobuf varint at `dst` (room for 10 bytes) and return its length, as FemuServerVarint. */
-static size_t pb_write_varint(_array uint8_t *dst, uint64_t v)
-  _requires(dst._length >= 10)
-  _ensures((_Bool)_inline_pulse(SizeT.v $(return) == FemuServerVarint.vlen (UInt64.v $(v))))
-  _ensures(return >= 1 && return <= 10)
-  _ensures(_forall(size_t k, k < return ==>
-                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuServerVarint.vb (UInt64.v $(v)) (SizeT.v $(k)))))
-  _ensures(_forall(size_t k, (k >= return && k < dst._length) ==> dst[k] == _old(dst[k])))
-{
-  uint64_t rest = v;
-  _ghost_stmt(FemuServerVarint.start (UInt64.v $(v)));
-  size_t n = 0U;
-  while (rest >= 128U)
-    _invariant(n <= 9 && dst._length >= 10)
-    _invariant((_Bool)_inline_pulse(UInt64.v $(rest) == FemuServerVarint.group (UInt64.v $(v)) (SizeT.v $(n))))
-    _invariant((_Bool)_inline_pulse(FemuServerVarint.vl (UInt64.v $(v)) == SizeT.v $(n) + FemuServerVarint.vl (UInt64.v $(rest))))
-    _invariant(_forall(size_t k, k < n ==>
-                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) == FemuServerVarint.vb (UInt64.v $(v)) (SizeT.v $(k)))))
-    _invariant(_forall(size_t k, (k >= n && k < dst._length) ==> dst[k] == _old(dst[k])))
-  {
-    _ghost_stmt(FemuServerVarint.step (UInt64.v $(v)) (SizeT.v $(n)));
-    dst[n] = (uint8_t)(128U + rest % 128U);
-    rest = rest / 128U;
-    n = n + 1U;
-  }
-  dst[n] = (uint8_t)rest;
-  return n + 1U;
-}
-
 #ifndef C2PULSE
 #include "femu_server_scan.h"
 
@@ -234,6 +184,7 @@ static size_t pb_write_varint(_array uint8_t *dst, uint64_t v)
 #include "femu_storage_config.h"
 #include "femu_ps_port.h"
 #include "femu_stream_initial.h"
+#include "femu_stream_flow.h"
 #include "femu_h2_rest.h"
 #include "femu_server_decide.h"
 
@@ -357,17 +308,15 @@ static append_res_t buf_reserve_extra(uint8_t **buf,
                                   size_t *cap,
                                   size_t max_cap,
                                   size_t slen) {
-  if (slen == 0U) return APPEND_OK;
-  if (slen > max_cap || *len > max_cap - slen) return APPEND_LIMIT;
-  size_t need = *len + slen;
-  if (need > *cap) {
-    size_t ncap = buf_projected_cap(*cap, need, max_cap);
-    if (ncap < need) return APPEND_LIMIT;
-    uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
-    if (nb == NULL) return APPEND_OOM;
-    *buf = nb;
-    *cap = ncap;
-  }
+  uint8_t room = flow_room(*len, *cap, slen, max_cap);
+  if (room == FLOW_ROOM_LIMIT) return APPEND_LIMIT;
+  if (room == FLOW_ROOM_FITS) return APPEND_OK;
+  /* At least what is needed, which is at most `max_cap` (buf_projected_cap). */
+  size_t ncap = buf_projected_cap(*cap, *len + slen, max_cap);
+  uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+  if (nb == NULL) return APPEND_OOM;
+  *buf = nb;
+  *cap = ncap;
   return APPEND_OK;
 }
 
@@ -386,11 +335,7 @@ static append_res_t buf_append_ex(uint8_t **buf,
 
 static void h2_stream_release_resp_wire(femu_server_t *srv, femu_h2_stream_t *st) {
   if (srv != NULL && st->accounted_resp_bytes > 0U) {
-    if (srv->inflight_h2_data_bytes >= st->accounted_resp_bytes) {
-      srv->inflight_h2_data_bytes -= st->accounted_resp_bytes;
-    } else {
-      srv->inflight_h2_data_bytes = 0U;
-    }
+    srv->inflight_h2_data_bytes = flow_released(srv->inflight_h2_data_bytes, st->accounted_resp_bytes);
   }
   st->accounted_resp_bytes = 0U;
   free(st->resp_wire);
@@ -474,11 +419,7 @@ static void tx_wait_abandon(femu_server_t *srv, bool *paused, uint64_t *owner, u
 
 static void h2_stream_release_request_data(femu_server_t *srv, femu_h2_stream_t *st) {
   if (srv != NULL && st->accounted_data_bytes > 0U) {
-    if (srv->inflight_h2_data_bytes >= st->accounted_data_bytes) {
-      srv->inflight_h2_data_bytes -= st->accounted_data_bytes;
-    } else {
-      srv->inflight_h2_data_bytes = 0U;
-    }
+    srv->inflight_h2_data_bytes = flow_released(srv->inflight_h2_data_bytes, st->accounted_data_bytes);
   }
   st->accounted_data_bytes = 0U;
   free(st->data_buf);
@@ -2795,156 +2736,6 @@ static void send_h2_goaway(femu_server_t *srv, femu_conn_t *c, uint32_t err_code
   conn_flush_writes(srv, c);
 }
 
-static bool pb_extract_field1_string(femu_slice_t pb,
-                                     femu_slice_t *out_name,
-                                     bool *out_has_extra_fields) {
-  *out_name = femu_slice_from_bytes(NULL, 0U);
-  *out_has_extra_fields = false;
-  uint32_t pos = 0U;
-  uint32_t limit = (uint32_t)pb.len;
-  while (pos < limit) {
-    uint32_t fno = 0U, next = 0U;
-    uint8_t wtype = 0U;
-    if (FemuPbWire_pb_read_tag((uint8_t *)(uintptr_t)pb.ptr, limit, pos, limit, &fno, &wtype, &next) != 0U) {
-      return false;
-    }
-    pos = next;
-    uint8_t kind = srv_field1_kind(fno, wtype);
-    if (kind == 0U) {
-      uint32_t pfirst = 0U, plast = 0U;
-      if (FemuPbWire_pb_read_len_delim(
-              (uint8_t *)(uintptr_t)pb.ptr, limit, pos, limit, &pfirst, &plast) != 0U) {
-        return false;
-      }
-      *out_name = femu_slice_from_bytes(pb.ptr + pfirst, (size_t)(plast - pfirst));
-      pos = plast;
-    } else if (kind == 1U) {
-      return false;
-    } else {
-      uint32_t snext = 0U;
-      if (FemuPbWire_pb_skip_payload((uint8_t *)(uintptr_t)pb.ptr, limit, wtype, pos, limit, &snext) != 0U) {
-        return false;
-      }
-      *out_has_extra_fields = true;
-      pos = snext;
-    }
-  }
-  return true;
-}
-
-
-/* Encode a stored top-level JSON object into `google.firestore.v1.Document` (`1: name`, `2: fields`
- * map of scalar `Value`s). Returns `false` if the JSON contains nested arrays/objects (reserved for
- * Milestone 4's full Firestore service layer) so the caller answers `UNIMPLEMENTED` rather than
- * silently dropping fields. */
-static bool encode_json_doc_to_pb(femu_arena_t *arena,
-                                  femu_slice_t doc_name,
-                                  femu_slice_t stored_json,
-                                  femu_slice_t *out_pb,
-                                  bool *out_unimplemented) {
-  *out_unimplemented = false;
-  femu_json_val_t jdoc;
-  if (femu_json_parse(stored_json, arena, &jdoc) != FEMU_JSON_OK || jdoc.kind != FEMU_JSON_OBJECT) {
-    return false;
-  }
-  size_t cap = 32U + doc_name.len + stored_json.len * 3U + jdoc.u.object_val.count * 32U;
-  if (cap > 16000U) {
-    *out_unimplemented = true;
-    return false;
-  }
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, cap);
-  if (buf == NULL) return false;
-  size_t pos = 0U;
-
-  /* Field 1: `string name` */
-  buf[pos++] = 0x0AU;
-  pos += pb_write_varint(buf + pos, (uint64_t)doc_name.len);
-  memcpy(buf + pos, doc_name.ptr, doc_name.len);
-  pos += doc_name.len;
-
-  /* Field 2: `map<string, google.firestore.v1.Value> fields` */
-  for (size_t i = 0U; i < jdoc.u.object_val.count; i++) {
-    femu_slice_t k = jdoc.u.object_val.members[i].key;
-    const femu_json_val_t *v = jdoc.u.object_val.members[i].value;
-    uint8_t vbuf[32];
-    size_t vlen = 0U;
-    const uint8_t *vptr = vbuf;
-    uint8_t *dyn_v = NULL;
-
-    switch (v->kind) {
-      case FEMU_JSON_NULL:
-        /* `null_value = 11` (varint: `(11 << 3) | 0 = 0x58`, `0x00`) */
-        vbuf[0] = 0x58U;
-        vbuf[1] = 0x00U;
-        vlen = 2U;
-        break;
-      case FEMU_JSON_BOOL:
-        /* `boolean_value = 1` (`0x08`, `0`/`1`) */
-        vbuf[0] = 0x08U;
-        vbuf[1] = v->u.bool_val ? 1U : 0U;
-        vlen = 2U;
-        break;
-      case FEMU_JSON_INT64:
-        /* `integer_value = 2` (`0x10`, two's-complement uint64 varint) */
-        vbuf[0] = 0x10U;
-        vlen = 1U + pb_write_varint(vbuf + 1U, (uint64_t)v->u.int64_val);
-        break;
-      case FEMU_JSON_DOUBLE:
-        /* `double_value = 3` (fixed64: `(3 << 3) | 1 = 0x19` + 8-byte IEEE-754 LE) */
-        vbuf[0] = 0x19U;
-        memcpy(vbuf + 1U, &v->u.double_val, 8U);
-        vlen = 9U;
-        break;
-      case FEMU_JSON_STRING: {
-        /* `string_value = 17` (`(17 << 3) | 2 = 138 -> 0x8A, 0x01`) */
-        dyn_v = (uint8_t *)femu_arena_alloc(arena, 16U + v->u.str_val.len);
-        if (dyn_v == NULL) return false;
-        size_t vp = 0U;
-        dyn_v[vp++] = 0x8AU;
-        dyn_v[vp++] = 0x01U;
-        vp += pb_write_varint(dyn_v + vp, (uint64_t)v->u.str_val.len);
-        if (v->u.str_val.len > 0U) {
-          memcpy(dyn_v + vp, v->u.str_val.ptr, v->u.str_val.len);
-          vp += v->u.str_val.len;
-        }
-        vptr = dyn_v;
-        vlen = vp;
-        break;
-      }
-      default:
-        *out_unimplemented = true;
-        return false;
-    }
-
-    /* MapEntry: `1: key` (`0x0A`), `2: Value` (`0x12`) */
-    uint8_t klen_var[10], vlen_var[10];
-    size_t kl_n = pb_write_varint(klen_var, (uint64_t)k.len);
-    size_t vl_n = pb_write_varint(vlen_var, (uint64_t)vlen);
-    size_t entry_len = 1U + kl_n + k.len + 1U + vl_n + vlen;
-    if (pos + 12U + entry_len > cap) {
-      *out_unimplemented = true;
-      return false;
-    }
-    buf[pos++] = 0x12U; /* Document.fields = field 2, wire type 2 */
-    pos += pb_write_varint(buf + pos, (uint64_t)entry_len);
-    buf[pos++] = 0x0AU;
-    memcpy(buf + pos, klen_var, kl_n);
-    pos += kl_n;
-    if (k.len > 0U) {
-      memcpy(buf + pos, k.ptr, k.len);
-      pos += k.len;
-    }
-    buf[pos++] = 0x12U;
-    memcpy(buf + pos, vlen_var, vl_n);
-    pos += vl_n;
-    memcpy(buf + pos, vptr, vlen);
-    pos += vlen;
-  }
-
-  *out_pb = femu_slice_from_bytes(buf, pos);
-  return true;
-}
-
 /* Whether the shared transport budget covers a frame. */
 static bool h2_frame_fits(const femu_server_t *srv, size_t capacity) {
   return capacity <= 16U * 1024U * 1024U && femu_stream_initial_fits(srv->inflight_h2_data_bytes, capacity, FEMU_SERVER_MAX_H2_DATA_BYTES);
@@ -3008,7 +2799,8 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
       femu_arena_reset_state(&srv->scratch_arena);
       femu_http_header_t warn_hdrs[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
       size_t warn_cnt = 0U;
-      for (size_t wi = 0U; wi < st->fs_limit_warning_count && wi < FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS; wi++) {
+      size_t observed = srv_clamp(st->fs_limit_warning_count, FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS);
+      for (size_t wi = 0U; wi < observed; wi++) {
         const char *wval = NULL;
         switch (st->fs_limit_warnings[wi]) {
           case FEMU_FS_LIMIT_WARN_NOT_IN: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-NOT-IN-VALUES"; break;
@@ -3063,60 +2855,25 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
     if (producer_error != NULL) free(frame);
   }
   while (st->resp_wire_pos < st->resp_wire_len) {
-    int64_t avail = c->h2_peer_conn_window < st->peer_window ? c->h2_peer_conn_window : st->peer_window;
-    if (avail <= 0LL) {
-      return;
-    }
-    size_t rem = st->resp_wire_len - st->resp_wire_pos;
-    size_t chunk = rem;
-    if ((uint64_t)chunk > (uint64_t)avail) {
-      chunk = (size_t)avail;
-    }
-    uint32_t max_frame = c->h2_peer_max_frame_size >= 16384U ? c->h2_peer_max_frame_size : 16384U;
-    if (chunk > (size_t)max_frame) {
-      chunk = (size_t)max_frame;
-    }
-    /* Pause `DATA` queuing before `c->wbuf` hits the 16 MiB cap (reserving 1 MiB headroom for
-     * control frames & sibling stream headers/trailers); `conn_flush_writes` resumes once the
-     * socket drains `c->wbuf`, keeping sibling multiplexed RPCs alive! */
-    size_t wqueued = c->wlen - c->wpos;
-    if (wqueued + 9U >= wbudget) {
-      uint32_t mask = c->peer_eof ? FEMU_EV_WRITE : (FEMU_EV_READ | FEMU_EV_WRITE);
-      (void)femu_event_loop_mod(&srv->loop, c->fd, mask, c);
-      return;
-    }
-    if (chunk > wbudget - wqueued - 9U) {
-      chunk = wbudget - wqueued - 9U;
-    }
-    uint8_t dhdr[9];
-    uint8_t dflags = (st->is_rest && st->resp_wire_pos + chunk == st->resp_wire_len) ? FEMU_H2_FLAG_END_STREAM : 0U;
-    femu_h2_write_frame_header(dhdr, (uint32_t)chunk, FEMU_H2_FRAME_DATA, dflags, st->sid);
-    if (!conn_queue_write(srv, c, dhdr, 9U) ||
+    uint64_t size = 0U;
+    uint8_t next = flow_next_data(c->h2_peer_conn_window, st->peer_window, st->resp_wire_len - st->resp_wire_pos,
+                                  c->h2_peer_max_frame_size, c->wlen - c->wpos, wbudget, &size);
+    /* Output stops before `c->wbuf` hits its 16 MiB cap, which leaves 1 MiB for control frames and the headers and
+     * trailers of sibling streams. `conn_flush_writes` resumes once the socket drains it. */
+    if (next == FLOW_WAIT_SOCKET)
+      (void)femu_event_loop_mod(&srv->loop, c->fd, c->peer_eof ? FEMU_EV_WRITE : (FEMU_EV_READ | FEMU_EV_WRITE), c);
+    if (next != FLOW_SEND) return;
+    size_t chunk = (size_t)size;
+    uint8_t header[9];
+    uint8_t flags = (st->is_rest && st->resp_wire_pos + chunk == st->resp_wire_len) ? FEMU_H2_FLAG_END_STREAM : 0U;
+    femu_h2_write_frame_header(header, (uint32_t)chunk, FEMU_H2_FRAME_DATA, flags, st->sid);
+    if (!conn_queue_write(srv, c, header, 9U) ||
         !conn_queue_write(srv, c, st->resp_wire + st->resp_wire_pos, chunk)) {
       return; /* `conn_queue_write` already closed `c` */
     }
     if (!st->is_rest) {
-      /* Advance exact gRPC Length-Prefixed-Message boundary tracker across `chunk` */
-      size_t adv = 0U;
-      while (adv < chunk) {
-        if (st->resp_frame_rem == 0U) {
-          size_t p = st->resp_wire_pos + adv;
-          if (p + 5U <= st->resp_wire_len) {
-            uint32_t mlen = (((uint32_t)st->resp_wire[p + 1U]) << 24U) |
-                            (((uint32_t)st->resp_wire[p + 2U]) << 16U) |
-                            (((uint32_t)st->resp_wire[p + 3U]) << 8U) |
-                            ((uint32_t)st->resp_wire[p + 4U]);
-            size_t avail_wire = st->resp_wire_len - p;
-            st->resp_frame_rem = ((size_t)mlen <= avail_wire - 5U) ? (5U + (size_t)mlen) : avail_wire;
-          } else {
-            st->resp_frame_rem = st->resp_wire_len - p;
-          }
-        }
-        size_t take = chunk - adv;
-        if (take > st->resp_frame_rem) take = st->resp_frame_rem;
-        st->resp_frame_rem -= take;
-        adv += take;
-      }
+      st->resp_frame_rem =
+          flow_message_left(st->resp_wire, st->resp_wire_len, st->resp_wire_pos, st->resp_frame_rem, chunk);
       if (st->write_state != NULL) st->write_responded = true;
     }
     c->h2_peer_conn_window -= (int64_t)chunk;
@@ -3283,70 +3040,53 @@ static bool append_listen_output(void *ctx, const uint8_t *data, size_t len) {
                                  data, len, listen_temporary_file);
 }
 
+/* Puts a framed answer behind the output the stream still holds. False when it does not fit. */
+static bool append_stream_output(femu_server_t *srv, femu_h2_stream_t *st, const uint8_t *framed, size_t len) {
+  size_t rest = st->resp_wire_len - st->resp_wire_pos;
+  if (st->resp_wire_pos > 0U) {
+    if (rest > 0U) memmove(st->resp_wire, st->resp_wire + st->resp_wire_pos, rest);
+    st->resp_wire_len = rest;
+    st->resp_wire_pos = 0U;
+  }
+  if (len == 0U) return true;
+  if (flow_room(rest, st->resp_wire_cap, len, FEMU_LISTEN_BLOCK_BYTES) == FLOW_ROOM_LIMIT) return false;
+  size_t cap = buf_projected_cap(st->resp_wire_cap, rest + len, FEMU_LISTEN_BLOCK_BYTES);
+  if (!flow_may_grow(cap, st->accounted_resp_bytes, srv->inflight_h2_data_bytes, FEMU_SERVER_MAX_H2_DATA_BYTES) ||
+      buf_append_ex(&st->resp_wire, &st->resp_wire_len, &st->resp_wire_cap, FEMU_LISTEN_BLOCK_BYTES, framed, len) !=
+          APPEND_OK) return false;
+  srv->inflight_h2_data_bytes += flow_released(st->resp_wire_cap, st->accounted_resp_bytes);
+  st->accounted_resp_bytes = st->resp_wire_cap;
+  return true;
+}
+
+/* Queues a framed answer, which it owns, and sends what the peer's windows take. A stream whose answer has no room is
+ * reset. */
 static void queue_framed_grpc_or_wait_window(femu_server_t *srv,
                                              femu_conn_t *c,
                                              femu_h2_stream_t *st,
                                              uint8_t *framed_heap,
                                              size_t framed_len) {
-  const size_t kMaxStreamRespBytes = FEMU_LISTEN_BLOCK_BYTES;
-  if (st->listen_backlog || (st->listen_state &&
-      (femu_listen_block_full(st->resp_wire_len - st->resp_wire_pos, framed_len, kMaxStreamRespBytes) ||
-       !femu_stream_initial_fits(srv->inflight_h2_data_bytes, framed_len, FEMU_SERVER_MAX_H2_DATA_BYTES)))) {
-    listen_output_t output = {srv, st};
-    bool ok = framed_len == 0U || append_listen_output(&output, framed_heap, framed_len);
-    free(framed_heap);
-    if (!ok) {
-      uint32_t sid = st->sid;
-      h2_stream_free(srv, st);
-      send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
-      return;
-    }
-  } else if (st->resp_wire == NULL && !st->is_bidi) {
+  uint8_t place = flow_output_place(st->listen_backlog != NULL, st->listen_state != NULL,
+                                    st->resp_wire_len - st->resp_wire_pos, framed_len, FEMU_LISTEN_BLOCK_BYTES,
+                                    srv->inflight_h2_data_bytes, FEMU_SERVER_MAX_H2_DATA_BYTES, st->resp_wire != NULL,
+                                    st->is_bidi);
+  bool queued = true, adopted = place == FLOW_PUT_ANSWER;
+  if (place == FLOW_PUT_ANSWER) {
     h2_stream_adopt_answer(srv, st, framed_heap, framed_len, framed_len);
-  } else if (st->resp_wire == NULL) {
-    if (!h2_stream_adopt_frame(srv, st, framed_heap, framed_len, framed_len)) {
-      free(framed_heap);
-      uint32_t sid = st->sid;
-      h2_stream_free(srv, st);
-      send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
-      return;
-    }
+  } else if (place == FLOW_PUT_FRAME) {
+    queued = adopted = h2_stream_adopt_frame(srv, st, framed_heap, framed_len, framed_len);
+  } else if (place == FLOW_PUT_APPEND) {
+    queued = append_stream_output(srv, st, framed_heap, framed_len);
   } else {
-    if (st->resp_wire_pos > 0U) {
-      size_t rem = st->resp_wire_len - st->resp_wire_pos;
-      if (rem > 0U) memmove(st->resp_wire, st->resp_wire + st->resp_wire_pos, rem);
-      st->resp_wire_len = rem;
-      st->resp_wire_pos = 0U;
-    }
-    if (framed_len > 0U) {
-      if (framed_len > kMaxStreamRespBytes || st->resp_wire_len > kMaxStreamRespBytes - framed_len) {
-        free(framed_heap);
-        uint32_t sid = st->sid;
-        h2_stream_free(srv, st);
-        send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
-        return;
-      }
-      size_t ncap = buf_projected_cap(st->resp_wire_cap, st->resp_wire_len + framed_len, kMaxStreamRespBytes);
-      size_t delta = ncap > st->accounted_resp_bytes ? (ncap - st->accounted_resp_bytes) : 0U;
-      if (delta > FEMU_SERVER_MAX_H2_DATA_BYTES - srv->inflight_h2_data_bytes ||
-          buf_append_ex(&st->resp_wire,
-                        &st->resp_wire_len,
-                        &st->resp_wire_cap,
-                        kMaxStreamRespBytes,
-                        framed_heap,
-                        framed_len) != APPEND_OK) {
-        free(framed_heap);
-        uint32_t sid = st->sid;
-        h2_stream_free(srv, st);
-        send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
-        return;
-      }
-      size_t actual_delta =
-          st->resp_wire_cap > st->accounted_resp_bytes ? (st->resp_wire_cap - st->accounted_resp_bytes) : 0U;
-      st->accounted_resp_bytes = st->resp_wire_cap;
-      srv->inflight_h2_data_bytes += actual_delta;
-    }
-    free(framed_heap);
+    listen_output_t output = {srv, st};
+    queued = framed_len == 0U || append_listen_output(&output, framed_heap, framed_len);
+  }
+  if (!adopted) free(framed_heap);
+  if (!queued) {
+    uint32_t sid = st->sid;
+    h2_stream_free(srv, st);
+    send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
+    return;
   }
   st->resp_waiting_window = true;
   try_flush_h2_stream_response(srv, c, st);
@@ -3591,24 +3331,22 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
   const bool resuming_held = st->tx_wait_owner != 0ULL;
   if (!resuming_held && bidi_stream_input_refused(srv, c, st)) return;
 
-  while (c->active && st->active && !st->bidi_close_after_data && st->data_len >= 5U) {
-    if (st->data_buf[0] != 0U) {
+  while (c->active && st->active && !st->bidi_close_after_data) {
+    uint32_t mlen = 0U;
+    uint8_t input = flow_next_input(st->data_buf, st->data_len, FEMU_FIRESTORE_MAX_REQUEST_BYTES, &mlen);
+    if (input == FLOW_INPUT_PART) break; /* Wait for remaining bytes of this gRPC message */
+    if (input == FLOW_INPUT_COMPRESSED) {
       close_bidi_stream_with_status(
           srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "compressed gRPC messages are not supported");
       return;
     }
-    uint32_t mlen = (((uint32_t)st->data_buf[1]) << 24U) | (((uint32_t)st->data_buf[2]) << 16U) |
-                    (((uint32_t)st->data_buf[3]) << 8U) | ((uint32_t)st->data_buf[4]);
-    if (mlen > FEMU_FIRESTORE_MAX_REQUEST_BYTES) {
+    if (input == FLOW_INPUT_TOO_LARGE) {
       close_bidi_stream_with_status(
           srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
           "Request payload size exceeds the limit: 11534336 bytes.");
       return;
     }
     size_t frame_total = 5U + (size_t)mlen;
-    if (st->data_len < frame_total) {
-      break; /* Wait for remaining bytes of this gRPC message */
-    }
 
     if (!settle_listen_refresh(srv, c, st)) return;
     femu_arena_reset_state(&srv->scratch_arena);
@@ -3678,8 +3416,8 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
         uint64_t clock_ms = tx_wait_now_ms();
         if (st->write_token_deadline_ms == 0U) st->write_token_deadline_ms = clock_ms + 100U;
         if (femu_write_wait_for_end(true, last_request, st->end_stream_seen, clock_ms, st->write_token_deadline_ms)) {
-          if (srv->next_write_token_deadline_ms == 0U || st->write_token_deadline_ms < srv->next_write_token_deadline_ms)
-            srv->next_write_token_deadline_ms = st->write_token_deadline_ms;
+          srv->next_write_token_deadline_ms =
+              flow_earlier_deadline(srv->next_write_token_deadline_ms, st->write_token_deadline_ms);
           return;
         }
       }
@@ -3690,34 +3428,23 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
     /* Release consumed request bytes & shrink oversized trailing heap capacity so global
      * `inflight_h2_data_bytes` always equals actual allocated `sum(st->data_cap)`! */
     size_t rem = st->data_len - frame_total;
+    size_t kept = flow_kept_capacity(st->data_cap, rem);
     if (rem > 0U) {
       memmove(st->data_buf, st->data_buf + frame_total, rem);
       st->data_len = rem;
-      if (st->data_cap > 4096U && rem <= st->data_cap / 2U) {
-        size_t shrink_cap = rem < 4096U ? 4096U : rem;
-        uint8_t *sb = (uint8_t *)realloc(st->data_buf, shrink_cap);
-        if (sb != NULL) {
-          size_t freed_cap = st->data_cap - shrink_cap;
-          st->data_buf = sb;
-          st->data_cap = shrink_cap;
-          st->accounted_data_bytes = shrink_cap;
-          if (srv->inflight_h2_data_bytes >= freed_cap) {
-            srv->inflight_h2_data_bytes -= freed_cap;
-          } else {
-            srv->inflight_h2_data_bytes = 0U;
-          }
-        }
+      uint8_t *sb = kept < st->data_cap ? (uint8_t *)realloc(st->data_buf, kept) : NULL;
+      if (sb != NULL) {
+        srv->inflight_h2_data_bytes = flow_released(srv->inflight_h2_data_bytes, st->data_cap - kept);
+        st->data_buf = sb;
+        st->data_cap = kept;
+        st->accounted_data_bytes = kept;
       }
     } else {
       free(st->data_buf);
       st->data_buf = NULL;
       st->data_len = 0U;
       st->data_cap = 0U;
-      if (srv->inflight_h2_data_bytes >= st->accounted_data_bytes) {
-        srv->inflight_h2_data_bytes -= st->accounted_data_bytes;
-      } else {
-        srv->inflight_h2_data_bytes = 0U;
-      }
+      srv->inflight_h2_data_bytes = flow_released(srv->inflight_h2_data_bytes, st->accounted_data_bytes);
       st->accounted_data_bytes = 0U;
     }
 
@@ -3740,20 +3467,17 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       bidi_stream_input_refused(srv, c, st)) {
     return;
   }
-  if (c->active && st->active && !st->bidi_close_after_data && st->end_stream_seen) {
-    if (st->data_len > 0U) {
-      close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_INTERNAL, "truncated gRPC message frame");
-    } else if (st->route != NULL && st->route->on_half_close != NULL) {
-      /* The product may go on sending after the client half-closed; it ends the stream itself. */
-      if (!st->route_half_closed) {
-        st->route_half_closed = true;
-        femu_grpc_stream_ref_t ref = {(uint32_t)(c - srv->conns), c->gen, st->sid};
-        st->route->on_half_close(srv, ref, st->route_state);
-      }
-    } else {
-      if (!settle_listen_refresh(srv, c, st)) return;
-      close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_OK, "");
-    }
+  uint8_t end = flow_input_end(c->active && st->active && !st->bidi_close_after_data, st->end_stream_seen, st->data_len,
+                               st->route != NULL && st->route->on_half_close != NULL, st->route_half_closed);
+  if (end == FLOW_END_TRUNCATED) {
+    close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_INTERNAL, "truncated gRPC message frame");
+  } else if (end == FLOW_END_TELL_ROUTE) {
+    /* The product may go on sending after the client half-closed; it ends the stream itself. */
+    st->route_half_closed = true;
+    femu_grpc_stream_ref_t ref = {(uint32_t)(c - srv->conns), c->gen, st->sid};
+    st->route->on_half_close(srv, ref, st->route_state);
+  } else if (end == FLOW_END_CLOSE && settle_listen_refresh(srv, c, st)) {
+    close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_OK, "");
   }
 }
 
@@ -3857,6 +3581,18 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
   if (c->active) c->h2_active_rest_stream = NULL;
 }
 
+/* Sends the result of a unary method. `framed` is owned. */
+static void answer_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st, uint32_t status,
+                              const char *message, uint8_t *framed, size_t framed_len, bool mutated) {
+  if (status != FEMU_GRPC_OK) {
+    free(framed);
+    send_trailers_only_and_close_stream(srv, c, st, status, message);
+    return;
+  }
+  queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
+  if (mutated && c->active) notify_active_h2_listen_streams(srv, c);
+}
+
 static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   femu_arena_reset_state(&srv->scratch_arena);
   /* RFC 9113 §8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly */
@@ -3932,11 +3668,8 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     femu_server_grpc_unary_route_fn_t fn = srv->product_ops[c->product_port - 1U]->grpc_unary;
     if (fn == NULL || !fn(srv, path, auth_hdr, pb_msg, now, &gstatus, &gmsg, &framed, &framed_len, &mutated)) {
       send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
-    } else if (gstatus == FEMU_GRPC_OK) {
-      queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
     } else {
-      free(framed);
-      send_trailers_only_and_close_stream(srv, c, st, gstatus, gmsg);
+      answer_grpc_unary(srv, c, st, gstatus, gmsg, framed, framed_len, false);
     }
     return;
   }
@@ -3944,13 +3677,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     if (!k_grpc_unary_routes[i](srv, path, auth_hdr, pb_msg, now, &gstatus, &gmsg, &framed, &framed_len, &mutated)) {
       continue;
     }
-    if (gstatus == FEMU_GRPC_OK) {
-      queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
-      if (mutated && c->active) notify_active_h2_listen_streams(srv, c);
-    } else {
-      free(framed);
-      send_trailers_only_and_close_stream(srv, c, st, gstatus, gmsg);
-    }
+    answer_grpc_unary(srv, c, st, gstatus, gmsg, framed, framed_len, mutated);
     return;
   }
   tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
@@ -3974,27 +3701,14 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     return;
   }
   if (close_dropped_request(srv, c)) return;
-  if (handled) {
-    (void)pb_extract_field1_string;
-    (void)encode_json_doc_to_pb;
-    if (gstatus == FEMU_GRPC_OK) {
-      st->fs_limit_warning_count = srv->services.observed_limit_warning_count;
-      if (st->fs_limit_warning_count > 0U) {
-        memcpy(st->fs_limit_warnings, srv->services.observed_limit_warnings, st->fs_limit_warning_count);
-      }
-      queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
-      if (mutated && c->active) {
-        notify_active_h2_listen_streams(srv, c);
-      }
-    } else {
-      free(framed);
-      send_trailers_only_and_close_stream(srv, c, st, gstatus, gmsg);
-    }
+  if (!handled) {
+    send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
     return;
   }
-
-  send_trailers_only_and_close_stream(
-      srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
+  /* Sent with the response headers, so only with an answer that is OK. */
+  st->fs_limit_warning_count = srv->services.observed_limit_warning_count;
+  memcpy(st->fs_limit_warnings, srv->services.observed_limit_warnings, st->fs_limit_warning_count);
+  answer_grpc_unary(srv, c, st, gstatus, gmsg, framed, framed_len, mutated);
 }
 
 /* The HPACK decoder borrows scratch storage. Preserve one token until the first request

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "femu_wire.h"
+#include "femu_wire_emit.h"
 #include "femu_bytes_decide.h"
 
 static inline bool femu_h2_rest_name_ieq(femu_slice_t name, const char *lower) {
@@ -156,12 +157,11 @@ static inline bool femu_h2_encode_rest_headers_frames(uint32_t stream_id,
                                                       uint32_t peer_max_frame_size,
                                                       uint8_t **out_frames,
                                                       size_t *out_frames_len) {
-  if (out_frames == NULL || out_frames_len == NULL || stream_id == 0U || stream_id > 2147483647U ||
-      (stream_id & 1U) == 0U || status < 100U || status > 999U) {
+  if (out_frames == NULL || out_frames_len == NULL || !wire_reply_stream_ok(stream_id) || status < 100U || status > 999U) {
     return false;
   }
-  bool omit_cl = (status < 200U || status == 204U || status == 304U);
-  if (omit_cl && body_len > 0U) return false;
+  uint32_t length_rule = wire_length_rule(status, body_len > 0U);
+  if (length_rule == 2U) return false;
 
   bool has_cl = false;
   size_t ct_len = content_type != NULL ? strlen(content_type) : 0U;
@@ -175,32 +175,13 @@ static inline bool femu_h2_encode_rest_headers_frames(uint32_t stream_id,
       continue;
     }
     if (femu_h2_rest_name_ieq(extra_headers[i].name, "content-length")) has_cl = true;
-    size_t add = 24U + extra_headers[i].name.len + extra_headers[i].value.len;
-    if (add > SIZE_MAX - hpack_cap) return false;
-    hpack_cap += add;
+    if (!femu_bytes_budget_fits(extra_headers[i].name.len, extra_headers[i].value.len, hpack_cap, SIZE_MAX / 32U)) return false;
+    hpack_cap += 24U + extra_headers[i].name.len + extra_headers[i].value.len;
   }
 
   uint8_t *blk = (uint8_t *)malloc(hpack_cap);
   if (blk == NULL) return false;
-  size_t bp = 0U;
-
-  /* :status */
-  switch (status) {
-    case 200U: blk[bp++] = 0x88U; break;
-    case 204U: blk[bp++] = 0x89U; break;
-    case 206U: blk[bp++] = 0x8AU; break;
-    case 304U: blk[bp++] = 0x8BU; break;
-    case 400U: blk[bp++] = 0x8CU; break;
-    case 404U: blk[bp++] = 0x8DU; break;
-    case 500U: blk[bp++] = 0x8EU; break;
-    default:
-      blk[bp++] = 0x08U;
-      blk[bp++] = 0x03U;
-      blk[bp++] = (uint8_t)('0' + status / 100U);
-      blk[bp++] = (uint8_t)('0' + (status / 10U) % 10U);
-      blk[bp++] = (uint8_t)('0' + status % 10U);
-      break;
-  }
+  size_t bp = wire_status_field(blk, status, true);
 
   /* content-type (static index 31) */
   if (ct_len > 0U) {
@@ -212,7 +193,7 @@ static inline bool femu_h2_encode_rest_headers_frames(uint32_t stream_id,
   }
 
   /* content-length (static index 28) */
-  if (!omit_cl && !has_cl) {
+  if (length_rule == 0U && !has_cl) {
     char cl_str[24];
     int cn = snprintf(cl_str, sizeof(cl_str), "%zu", body_len);
     if (cn <= 0 || (size_t)cn >= sizeof(cl_str)) {
@@ -234,10 +215,8 @@ static inline bool femu_h2_encode_rest_headers_frames(uint32_t stream_id,
     if (femu_wire_has_strict_ctl(hn.ptr, hn.len) || femu_wire_has_header_ctl(hv.ptr, hv.len)) continue;
     blk[bp++] = 0x00U;
     bp += femu_h2_rest_prefix_int(blk + bp, 0x00U, 7U, hn.len);
-    for (size_t k = 0U; k < hn.len; k++) {
-      uint8_t ch = hn.ptr[k];
-      blk[bp++] = (ch >= 'A' && ch <= 'Z') ? (uint8_t)(ch + 32U) : ch;
-    }
+    wire_lower_copy(blk + bp, hn.ptr, hn.len);
+    bp += hn.len;
     bp += femu_h2_rest_prefix_int(blk + bp, 0x00U, 7U, hv.len);
     if (hv.len > 0U) {
       memcpy(blk + bp, hv.ptr, hv.len);
@@ -245,14 +224,8 @@ static inline bool femu_h2_encode_rest_headers_frames(uint32_t stream_id,
     }
   }
 
-  uint32_t frame_lim = peer_max_frame_size >= 16384U ? peer_max_frame_size : 16384U;
-  if (frame_lim > 65536U) frame_lim = 65536U;
-  size_t nframes = bp == 0U ? 1U : (bp + (size_t)frame_lim - 1U) / (size_t)frame_lim;
-  if (nframes > (SIZE_MAX - bp) / 9U) {
-    free(blk);
-    return false;
-  }
-  uint8_t *frames = (uint8_t *)malloc(bp + nframes * 9U);
+  const uint32_t frame_lim = wire_fragment_limit(peer_max_frame_size);
+  uint8_t *frames = (uint8_t *)malloc((size_t)wire_fragmented_size(bp, frame_lim));
   if (frames == NULL) {
     free(blk);
     return false;
@@ -260,21 +233,16 @@ static inline bool femu_h2_encode_rest_headers_frames(uint32_t stream_id,
 
   size_t off = 0U;
   size_t fpos = 0U;
-  for (size_t fi = 0U; fi < nframes; fi++) {
-    size_t rem = bp - off;
-    size_t chunk = rem > (size_t)frame_lim ? (size_t)frame_lim : rem;
-    uint8_t ftype = fi == 0U ? FEMU_H2_FRAME_HEADERS : FEMU_H2_FRAME_CONTINUATION;
+  do {
     uint8_t fflags = 0U;
-    if (fi == 0U && body_len == 0U) fflags |= FEMU_H2_FLAG_END_STREAM;
-    if (fi + 1U == nframes) fflags |= FEMU_H2_FLAG_END_HEADERS;
-    femu_h2_write_frame_header(frames + fpos, (uint32_t)chunk, ftype, fflags, stream_id);
+    uint32_t chunk = wire_fragment(bp - off, frame_lim, off == 0U, body_len == 0U, &fflags);
+    femu_h2_write_frame_header(frames + fpos, chunk, off == 0U ? FEMU_H2_FRAME_HEADERS : FEMU_H2_FRAME_CONTINUATION,
+                               fflags, stream_id);
     fpos += 9U;
-    if (chunk > 0U) {
-      memcpy(frames + fpos, blk + off, chunk);
-      fpos += chunk;
-      off += chunk;
-    }
-  }
+    memcpy(frames + fpos, blk + off, chunk);
+    fpos += chunk;
+    off += chunk;
+  } while (off < bp);
 
   free(blk);
   *out_frames = frames;

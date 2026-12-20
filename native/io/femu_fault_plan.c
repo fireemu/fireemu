@@ -42,6 +42,116 @@ static inline uint8_t femu_fault_action_kind(bool any, _array const uint8_t *typ
   return 0U;
 }
 
+/* The words of the action types that break the connection or the runner. */
+#define FEMU_FAULT_CONFLICT(s) ((s)[0] == 116 && (s)[1] == 114 && (s)[2] == 97 && (s)[3] == 110 && (s)[4] == 115 && (s)[5] == 97 && \
+  (s)[6] == 99 && (s)[7] == 116 && (s)[8] == 105 && (s)[9] == 111 && (s)[10] == 110 && (s)[11] == 67 && \
+  (s)[12] == 111 && (s)[13] == 110 && (s)[14] == 102 && (s)[15] == 108 && (s)[16] == 105 && (s)[17] == 99 && \
+  (s)[18] == 116)
+#define FEMU_FAULT_DROP(s) ((s)[0] == 100 && (s)[1] == 114 && (s)[2] == 111 && (s)[3] == 112 && (s)[4] == 67 && (s)[5] == 111 && \
+  (s)[6] == 110 && (s)[7] == 110 && (s)[8] == 101 && (s)[9] == 99 && (s)[10] == 116 && (s)[11] == 105 && \
+  (s)[12] == 111 && (s)[13] == 110)
+#define FEMU_FAULT_DEAD_LETTER(s) ((s)[0] == 100 && (s)[1] == 101 && (s)[2] == 97 && (s)[3] == 100 && (s)[4] == 76 && (s)[5] == 101 && \
+  (s)[6] == 116 && (s)[7] == 116 && (s)[8] == 101 && (s)[9] == 114)
+#define FEMU_FAULT_CRASH(s) ((s)[0] == 99 && (s)[1] == 114 && (s)[2] == 97 && (s)[3] == 115 && (s)[4] == 104 && (s)[5] == 82 && \
+  (s)[6] == 117 && (s)[7] == 110 && (s)[8] == 110 && (s)[9] == 101 && (s)[10] == 114)
+#define FEMU_FAULT_TIMEOUT(s) ((s)[0] == 116 && (s)[1] == 105 && (s)[2] == 109 && (s)[3] == 101 && (s)[4] == 111 && (s)[5] == 117 && \
+  (s)[6] == 116)
+
+/* How a fired action that is none of the three above refuses the operation: 1 transactionConflict, 2 dropConnection,
+ * 3 deadLetter, 4 crashRunner, 5 timeout, 0 any other type. */
+static inline uint8_t femu_fault_break_kind(_array const uint8_t *type, size_t len)
+  _requires(type._length == len)
+  _ensures(return <= 5)
+  _ensures((return == 1) == (len == 19 && FEMU_FAULT_CONFLICT(type)))
+  _ensures((return == 2) == (len == 14 && FEMU_FAULT_DROP(type)))
+  _ensures((return == 3) == (len == 10 && FEMU_FAULT_DEAD_LETTER(type)))
+  _ensures((return == 4) == (len == 11 && FEMU_FAULT_CRASH(type)))
+  _ensures((return == 5) == (len == 7 && FEMU_FAULT_TIMEOUT(type)))
+{
+  if (len == 19U) {
+    if (FEMU_FAULT_CONFLICT(type)) return 1U;
+    return 0U;
+  }
+  if (len == 14U) {
+    if (FEMU_FAULT_DROP(type)) return 2U;
+    return 0U;
+  }
+  if (len == 10U) {
+    if (FEMU_FAULT_DEAD_LETTER(type)) return 3U;
+    return 0U;
+  }
+  if (len == 11U) {
+    if (FEMU_FAULT_CRASH(type)) return 4U;
+    return 0U;
+  }
+  if (len == 7U) {
+    if (FEMU_FAULT_TIMEOUT(type)) return 5U;
+    return 0U;
+  }
+  return 0U;
+}
+
+#define FEMU_FAULT_NOTHING 0U
+#define FEMU_FAULT_COPIES 1U
+#define FEMU_FAULT_DELAYS 2U
+#define FEMU_FAULT_RETURNS 3U
+#define FEMU_FAULT_BREAKS 4U
+
+/* What one fired rule does to the operation. The first refusal stands, except for functions.invoke, where a later rule
+ * replaces it; a `count` duplicates whatever the type says; a missing or null type (`any`) delays. `kind` is
+ * femu_fault_action_kind's. */
+static inline uint8_t femu_fault_effect(bool refused, bool invoke, uint64_t copies, bool any, uint8_t kind)
+  _ensures(return <= 4)
+  _ensures((return == 0) == (refused && !invoke))
+  _ensures((return == 1) == ((!refused || invoke) && copies > 0))
+  _ensures((return == 2) == ((!refused || invoke) && copies == 0 && (any || kind == 2)))
+  _ensures((return == 3) == ((!refused || invoke) && copies == 0 && !any && kind == 1))
+{
+  if (refused && !invoke) return FEMU_FAULT_NOTHING;
+  if (copies > 0U) return FEMU_FAULT_COPIES;
+  if (any || kind == 2U) return FEMU_FAULT_DELAYS;
+  if (kind == 1U) return FEMU_FAULT_RETURNS;
+  return FEMU_FAULT_BREAKS;
+}
+
+/* Makes room for one more fired record and returns its slot: a full history gives up its oldest record, counted in
+ * `dropped`. */
+static inline size_t femu_fault_ring_add(size_t *start, size_t *count, uint64_t *dropped)
+  _requires(*start < 1000 && *count <= 1000)
+  _ensures(*start < 1000 && *count <= 1000 && return < 1000)
+  _ensures(_old(*count) < 1000 ==> *start == _old(*start) && *count == _old(*count) + 1 && *dropped == _old(*dropped))
+  _ensures(_old(*count) < 1000 ==> return == (_old(*start) + _old(*count)) % 1000)
+  _ensures(_old(*count) == 1000 ==> *start == (_old(*start) + 1) % 1000 && *count == 1000 && return == _old(*start))
+  _ensures(_old(*count) == 1000 && _old(*dropped) < 18446744073709551615ULL ==> *dropped == _old(*dropped) + 1)
+  _ensures(_old(*count) == 1000 && _old(*dropped) == 18446744073709551615ULL ==> *dropped == _old(*dropped))
+{
+  size_t first = *start;
+  size_t held = *count;
+  if (held < 1000U) {
+    *count = held + 1U;
+    return femu_fault_slot(first, held);
+  }
+  *start = femu_fault_slot(first, 1U);
+  *dropped = femu_fault_increment(*dropped);
+  return first;
+}
+
+#define FEMU_FAULT_DIGIT(c) ((c) >= 48 && (c) <= 57)
+
+/* The HTTP status a code of three digits names (100 to 999), 0 for any other code. */
+static inline uint16_t femu_fault_http_code(_array const uint8_t *code, size_t len)
+  _requires(code._length == len)
+  _ensures((return != 0) == (len == 3 && FEMU_FAULT_DIGIT(code[0]) && FEMU_FAULT_DIGIT(code[1]) && FEMU_FAULT_DIGIT(code[2]) && code[0] != 48))
+  _ensures(return != 0 ==> return == 100 * (code[0] - 48) + 10 * (code[1] - 48) + (code[2] - 48))
+{
+  if (len != 3U) return 0U;
+  uint8_t a = code[0];
+  uint8_t b = code[1];
+  uint8_t c = code[2];
+  if (!FEMU_FAULT_DIGIT(a) || !FEMU_FAULT_DIGIT(b) || !FEMU_FAULT_DIGIT(c) || a == 48U) return 0U;
+  return (uint16_t)(100U * ((uint32_t)a - 48U) + 10U * ((uint32_t)b - 48U) + ((uint32_t)c - 48U));
+}
+
 #ifndef C2PULSE
 #include "femu_fault_plan.h"
 #include "femu_server.h"
@@ -262,8 +372,8 @@ static void failure(femu_fault_t *out, const char *code, bool numeric) {
   out->grpc = g;
   out->status = names[g];
   out->http = statuses[g];
-  if (numeric && strlen(code) == 3 && strspn(code, "0123456789") == 3 && code[0] >= '1')
-    out->http = (uint16_t)atoi(code);
+  uint16_t http = numeric ? femu_fault_http_code((const uint8_t *)code, strlen(code)) : 0U;
+  if (http != 0U) out->http = http;
 }
 
 femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const char *op,
@@ -296,20 +406,20 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
         !femu_fault_occurrence(local && f && f->kind == FEMU_JSON_STRING, nth, global->value, local ? local->value : 0)) continue;
     const femu_json_val_t *a = field(rule, "action"), *type = field(a, "type");
     uint64_t seconds = number(field(a, "seconds")), copies = number(field(a, "count"));
-    if (p->count == HISTORY) {
-      p->start = femu_fault_slot(p->start, 1U);
-      p->dropped = femu_fault_increment(p->dropped);
-    } else p->count++;
-    record_t *r = &p->records[femu_fault_slot(p->start, p->count - 1U)];
+    bool any = type == NULL || type->kind == FEMU_JSON_NULL;
+    femu_slice_t word = !any && type->kind == FEMU_JSON_STRING ? type->u.str_val : femu_slice_from_bytes(NULL, 0U);
+    record_t *r = &p->records[femu_fault_ring_add(&p->start, &p->count, &p->dropped)];
     r->operation = global->key;
     r->occurrence = global->value;
     r->local = local ? local->value : 0;
     r->function = local ? local->key + strlen(op) + 1 : NULL;
     r->rule_index = i;
-    if (out.http && !invoke) continue;
-    if (copies) { out.copies += (unsigned)copies; continue; }
-    if (matches(type, "delay")) { out.delay = background ? seconds : out.delay + seconds; continue; }
-    bool returns = matches(type, "returnError");
+    uint8_t effect = femu_fault_effect(out.http != 0U, invoke, copies, any, femu_fault_action_kind(any, word.ptr, word.len));
+    if (effect == FEMU_FAULT_COPIES) out.copies += (unsigned)copies;
+    if (effect == FEMU_FAULT_DELAYS) out.delay = background ? seconds : out.delay + seconds;
+    if (effect < FEMU_FAULT_RETURNS) continue;
+    bool returns = effect == FEMU_FAULT_RETURNS;
+    uint8_t broken = femu_fault_break_kind(word.ptr, word.len);
     femu_slice_t code = returns ? field(a, "code")->u.str_val : femu_slice_from_cstr("");
     size_t capacity = 256 + code.len;
     char *msg = femu_arena_alloc(&srv->scratch_arena, capacity);
@@ -321,15 +431,15 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
       if (code.len < sizeof(status)) memcpy(status, code.ptr, code.len);
       failure(&out, status, storage || invoke);
       if (msg) snprintf(msg, capacity, "fault plan: %s returns %.*s", invoke && fn ? fn : op, (int)code.len, (const char *)code.ptr);
-    } else if (matches(type, "transactionConflict")) {
+    } else if (broken == 1U) {
       failure(&out, "ABORTED", storage);
       if (storage) out.http = 412;
       if (msg) snprintf(msg, 256, "fault plan: %s conflicts%s", op, storage ? "" : " (ABORTED)");
     } else {
-      out.drop = matches(type, "dropConnection");
-      out.dead_letter = matches(type, "deadLetter");
-      out.crash |= matches(type, "crashRunner");
-      failure(&out, matches(type, "timeout") ? "DEADLINE_EXCEEDED" : "UNAVAILABLE", storage);
+      out.drop = broken == 2U;
+      out.dead_letter = broken == 3U;
+      out.crash |= broken == 4U;
+      failure(&out, broken == 5U ? "DEADLINE_EXCEEDED" : "UNAVAILABLE", storage);
       if (msg) {
         if (out.drop) snprintf(msg, capacity, "fault plan: connection dropped during %s", op);
         else if (out.dead_letter) snprintf(msg, capacity, "fault plan: dead letter");

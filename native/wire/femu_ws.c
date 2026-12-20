@@ -2,15 +2,40 @@
 
 /* --- C-with-PAL verified kernels --- */
 
+_include_pulse(FemuWsMask,
+  let rem4 (i: FStar.SizeT.t) : Lemma (FStar.SizeT.v (FStar.SizeT.rem i 4sz) = FStar.SizeT.v i % 4) =
+    FStar.Math.Lemmas.euclidean_division_definition (FStar.SizeT.v i) 4
+  (* The exclusive or of two bytes is a byte. *)
+  let xor_byte (a b: FStar.UInt8.t)
+    : Lemma (FStar.UInt32.v (FStar.UInt32.logxor (FStar.Int.Cast.uint8_to_uint32 a) (FStar.Int.Cast.uint8_to_uint32 b)) < 256) =
+    let x = FStar.UInt32.v (FStar.Int.Cast.uint8_to_uint32 a) in
+    let y = FStar.UInt32.v (FStar.Int.Cast.uint8_to_uint32 b) in
+    FStar.UInt.shift_right_logxor_lemma #32 x y 8;
+    FStar.UInt.shift_right_value_lemma #32 x 8;
+    FStar.UInt.shift_right_value_lemma #32 y 8;
+    FStar.UInt.shift_right_value_lemma #32 (FStar.UInt.logxor #32 x y) 8;
+    assert_norm (pow2 8 = 256);
+    FStar.UInt.logxor_self #32 0
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
 void femu_ws_unmask(_array uint8_t *buf, size_t len, _array const uint8_t *mask)
   _requires(buf._length == len && mask._length == 4)
   _ensures(buf._length == len)
+  _ensures(_forall(size_t k, k < len ==> buf[k] == (uint8_t)((uint32_t)_old(buf[k]) ^ (uint32_t)mask[k % 4])))
 {
   size_t i = 0U;
   while (i < len)
     _invariant(i <= len && buf._length == len && mask._length == 4)
+    _invariant(_forall(size_t k, k < i ==> buf[k] == (uint8_t)((uint32_t)_old(buf[k]) ^ (uint32_t)mask[k % 4])))
+    _invariant(_forall(size_t k, (k >= i && k < len) ==> buf[k] == _old(buf[k])))
+    _decreases(len - i)
   {
-    buf[i] = (uint8_t)(buf[i] ^ mask[i % 4U]);
+    size_t m = i % 4U;
+    _ghost_stmt(FemuWsMask.rem4 $(i));
+    uint8_t byte = buf[i];
+    uint8_t key = mask[m];
+    _ghost_stmt(FemuWsMask.xor_byte $(byte) $(key));
+    buf[i] = (uint8_t)((uint32_t)byte ^ (uint32_t)key);
     i = i + 1U;
   }
 }
@@ -147,6 +172,19 @@ static uint32_t ws_data_frame_status(uint8_t opcode, bool open, size_t payload_l
   if (open) return 8U;
   if (payload_len > max_message) return 6U;
   return 0U;
+}
+
+/* What an admitted frame does to the message being assembled: 1 answer a ping, 2 note a pong, 3 read a close, 4 add to
+ * the open message and wait, 5 add to it and deliver it, 6 open a message with this part and wait, 7 deliver this frame
+ * alone, without a copy. */
+static uint32_t ws_frame_action(uint8_t opcode, bool fin)
+  _ensures(return == (opcode == 9 ? 1 : opcode == 10 ? 2 : opcode == 8 ? 3 : opcode == 0 ? (fin ? 5 : 4) : (fin ? 7 : 6)))
+{
+  if (opcode == FEMU_WS_OP_PING) return 1U;
+  if (opcode == FEMU_WS_OP_PONG) return 2U;
+  if (opcode == FEMU_WS_OP_CLOSE) return 3U;
+  if (opcode == FEMU_WS_OP_CONTINUATION) return fin ? 5U : 4U;
+  return fin ? 7U : 6U;
 }
 
 _include_pulse(FemuWsGrow,
@@ -311,46 +349,29 @@ femu_ws_status_t femu_ws_assembler_push(femu_ws_assembler_t *a,
                                         femu_ws_message_t *out) {
   memset(out, 0, sizeof(*out));
   out->kind = FEMU_WS_MSG_NONE;
-  if (opcode == FEMU_WS_OP_PING) {
-    out->kind = FEMU_WS_MSG_PING;
-    out->payload = payload;
+  const uint32_t action = ws_frame_action(opcode, fin);
+  if (action <= 3U) {
+    if (action == 3U) return close_message(payload, out);
+    out->kind = action == 1U ? FEMU_WS_MSG_PING : FEMU_WS_MSG_PONG;
+    if (action == 1U) out->payload = payload;
     return FEMU_WS_OK;
   }
-  if (opcode == FEMU_WS_OP_PONG) {
-    out->kind = FEMU_WS_MSG_PONG;
-    return FEMU_WS_OK;
-  }
-  if (opcode == FEMU_WS_OP_CLOSE) return close_message(payload, out);
-  femu_slice_t whole;
-  uint8_t kind_op;
   /* The reference appends and then compares; refusing first keeps the buffer within the limit. */
   uint32_t data = ws_data_frame_status(opcode, a->open, payload.len, a->max_message, a->len);
   if (data != 0U) return (femu_ws_status_t)data;
-  if (opcode == FEMU_WS_OP_CONTINUATION) {
-    if (!assembler_append(a, payload)) return FEMU_WS_ERR_OOM;
-    if (!fin) return FEMU_WS_OK;
-    whole = femu_slice_from_bytes(a->buf, a->len);
-    kind_op = a->open_opcode;
-  } else {
-    if (!fin) {
-      a->open = true;
-      a->open_opcode = opcode;
-      a->len = 0U;
-      if (!assembler_append(a, payload)) return FEMU_WS_ERR_OOM;
-      return FEMU_WS_OK;
-    }
-    whole = payload; /* a whole message in one frame is not copied */
-    kind_op = opcode;
+  if (action == 6U) {
+    a->open = true;
+    a->open_opcode = opcode;
+    a->len = 0U;
   }
+  if (action != 7U && !assembler_append(a, payload)) return FEMU_WS_ERR_OOM;
+  if (action == 4U || action == 6U) return FEMU_WS_OK;
+  const uint8_t kind = action == 5U ? a->open_opcode : opcode;
+  const femu_slice_t whole = action == 5U ? femu_slice_from_bytes(a->buf, a->len) : payload;
   a->open = false;
   a->len = 0U;
-  if (kind_op == FEMU_WS_OP_BINARY) {
-    out->kind = FEMU_WS_MSG_BINARY;
-    out->payload = whole;
-    return FEMU_WS_OK;
-  }
-  if (!femu_utf8_validate(whole.ptr, whole.len)) return FEMU_WS_ERR_INVALID_UTF8;
-  out->kind = FEMU_WS_MSG_TEXT;
+  if (kind != FEMU_WS_OP_BINARY && !femu_utf8_validate(whole.ptr, whole.len)) return FEMU_WS_ERR_INVALID_UTF8;
+  out->kind = kind == FEMU_WS_OP_BINARY ? FEMU_WS_MSG_BINARY : FEMU_WS_MSG_TEXT;
   out->payload = whole;
   return FEMU_WS_OK;
 }

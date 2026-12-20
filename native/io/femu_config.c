@@ -105,6 +105,8 @@ static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtu
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_ps_error.h"
 #include "femu_config_number.h"
+#include "femu_config_setting_decide.h"
+#include "femu_bytes_decide.h"
 #include "femu_svc_decimal.h"
 #include "femu_events_config.h"
 #include "femu_crypto.h"
@@ -128,6 +130,7 @@ typedef struct {
   void *note_ctx;
   femu_ps_buf_t *detail;
   bool inspection;
+  femu_arena_t *scratch; /* The document's arena, for values needed only while reading. */
 } cfg_ctx_t;
 
 static bool cfg_fail(cfg_ctx_t *c, const char *fmt, ...) {
@@ -554,6 +557,101 @@ static void note_unimplemented(cfg_ctx_t *c, const char *section, const femu_jso
   }
 }
 
+/* One member of an object, read by read_settings: the kernels of femu_config_setting_decide.h judge it, and an absent
+ * member leaves `out` alone (CFG_VALUE and CFG_TEXT set NULL and the empty text). */
+typedef enum {
+  CFG_VALUE, /* a value of kind `want`, its keys among `keys` when given: const femu_json_val_t * */
+  CFG_TEXT,  /* a string of at least one byte: femu_slice_t */
+  CFG_FLAG,  /* bool */
+  CFG_TRISTATE, /* femu_tristate_t */
+  CFG_WORD,     /* which of `words`: uint8_t */
+  CFG_SECOND,   /* whether the second of two words (written twice in `words`): bool */
+  CFG_NUMBER    /* a whole number from 1 to `maximum`: uint64_t */
+} cfg_type_t;
+
+typedef struct {
+  const char *name;
+  cfg_type_t type;
+  void *out;
+  const char *wrong;     /* what the message says of a refused value; NULL: must be an object, or a boolean */
+  const char *missing;   /* what it says of an absent one; NULL when the member is optional */
+  femu_json_kind_t want;
+  bool null_absent;
+  bool quote_unknown;    /* a string that is none of `words` is quoted: unknown <path> "..." */
+  const char *const *keys;
+  size_t key_count;
+  const char *words[3];
+  uint32_t strict_from;  /* the first word that needs the strict profile; 0 when none does */
+  uint64_t maximum;
+  bool *given;
+  uint32_t option;       /* CFG_OPTION of the development default that the member writes; 0 for none */
+} cfg_setting_t;
+
+#define CFG_OPTION(key) ((uint32_t)(key) + 1U)
+#define CFG_ABSENT 4U /* what a CFG_WORD starts from, to tell that the member was absent */
+#define CFG_OBJECT(member_name, known, to) \
+  {.name = (member_name), .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .keys = (known), .key_count = COUNT_OF(known), .out = (to)}
+#define CFG_BOOL(member_name, to) {.name = (member_name), .type = CFG_FLAG, .out = (to)}
+#define CFG_SWITCH(member_name, to) {.name = (member_name), .type = CFG_TRISTATE, .out = (to)}
+#define READ_SETTINGS(c, obj, prefix, ...)                           \
+  read_settings((c), (obj), (prefix), (const cfg_setting_t[]){__VA_ARGS__}, \
+                sizeof((const cfg_setting_t[]){__VA_ARGS__}) / sizeof(cfg_setting_t))
+
+/* Reads the members in the order of `rows`; the first one refused is reported by its path. `prefix` is the path of
+ * `obj` with its final dot, and an `obj` that is NULL has no members. */
+static bool read_settings(cfg_ctx_t *c, const femu_json_val_t *obj, const char *prefix, const cfg_setting_t *rows, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    const cfg_setting_t *s = &rows[i];
+    const femu_json_val_t *v = member(obj, s->name);
+    bool present = v != NULL, ok = true;
+    uint32_t kind = present ? (uint32_t)v->kind : 0U;
+    femu_slice_t text = kind == (uint32_t)FEMU_JSON_STRING ? v->u.str_val : femu_slice_from_bytes(NULL, 0U);
+    if (s->type == CFG_VALUE || s->type == CFG_TEXT) {
+      uint32_t want = s->type == CFG_TEXT ? (uint32_t)FEMU_JSON_STRING : (uint32_t)s->want;
+      uint8_t state = femu_config_member_state(present, kind, want, s->missing != NULL, s->null_absent);
+      if (state == FEMU_CONFIG_MEMBER_MISSING) return cfg_fail(c, "%s%s %s", prefix, s->name, s->missing);
+      present = state != FEMU_CONFIG_MEMBER_ABSENT;
+      ok = state != FEMU_CONFIG_MEMBER_WRONG_KIND && !(s->type == CFG_TEXT && present && text.len == 0U);
+      if (s->type == CFG_TEXT) *(femu_slice_t *)s->out = text;
+      else *(const femu_json_val_t **)s->out = present ? v : NULL;
+      if (ok && present && s->keys != NULL) {
+        char path[224];
+        (void)snprintf(path, sizeof(path), "%s%s", prefix, s->name);
+        if (!check_known(c, path, v, s->keys, s->key_count)) return false;
+      }
+    } else if (s->type == CFG_FLAG || s->type == CFG_TRISTATE) {
+      uint8_t flag = femu_config_flag(present, kind, kind == (uint32_t)FEMU_JSON_BOOL && v->u.bool_val);
+      ok = flag != FEMU_CONFIG_FLAG_REFUSED;
+      if (present && s->type == CFG_FLAG) *(bool *)s->out = flag == FEMU_CONFIG_FLAG_TRUE;
+      if (present && s->type == CFG_TRISTATE) *(femu_tristate_t *)s->out = (femu_tristate_t)flag;
+    } else if (s->type == CFG_NUMBER) {
+      ok = !present || femu_config_unsigned_number(v, 1U, s->maximum, (uint64_t *)s->out) == FEMU_CONFIG_NUMBER_OK;
+    } else if (present) {
+      const char *const *w = s->words;
+      uint8_t word = kind != (uint32_t)FEMU_JSON_STRING ? 3U
+                     : femu_config_word(text.ptr, text.len, (const uint8_t *)w[0], strlen(w[0]), (const uint8_t *)w[1],
+                                        strlen(w[1]), (const uint8_t *)w[2], strlen(w[2]));
+      uint8_t refusal = femu_config_word_refusal(word, s->strict_from, c->cfg->profile.kind == FEMU_PROFILE_STRICT);
+      if (refusal == 2U) return cfg_fail(c, "%s%s \"%s\" requires the strict profile", prefix, s->name, w[word]);
+      if (refusal == 1U && s->quote_unknown && kind == (uint32_t)FEMU_JSON_STRING) {
+        char quoted[160];
+        debug_quote(text, quoted, sizeof(quoted));
+        return cfg_fail(c, "unknown %s%s %s", prefix, s->name, quoted);
+      }
+      ok = refusal == 0U;
+      if (s->type == CFG_WORD) *(uint8_t *)s->out = word;
+      else *(bool *)s->out = word == 1U;
+    }
+    if (!ok) {
+      const char *wrong = s->type == CFG_VALUE ? "must be an object" : "must be a boolean";
+      return cfg_fail(c, "%s%s %s", prefix, s->name, s->wrong != NULL ? s->wrong : wrong);
+    }
+    if (s->given != NULL) *s->given = present;
+    if (s->option != 0U) c->cfg->profile.explicit_keys |= (uint32_t)present << (s->option - 1U);
+  }
+  return true;
+}
+
 static bool read_unimplemented_section(cfg_ctx_t *c, const femu_json_val_t *root, const cfg_section_t *s) {
   const femu_json_val_t *v = member(root, s->name);
   if (v == NULL) return true;
@@ -714,6 +812,7 @@ static bool read_profile(cfg_ctx_t *c, const femu_json_val_t *root) {
 }
 
 static femu_arena_t *auth_arena(cfg_ctx_t *c);
+static bool auth_copy(cfg_ctx_t *c, femu_slice_t s, femu_slice_t *out);
 
 /* Matches Rust `char::is_whitespace() || char::is_control()` over UTF-8. */
 static bool firestore_location_valid(femu_slice_t s) {
@@ -914,39 +1013,38 @@ static bool read_limits(cfg_ctx_t *c, const femu_json_val_t *root) {
 }
 
 static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
+  static const char at[] = "firestore.";
+  static const char location_rule[] = "must be a non-empty string without whitespace or control characters";
+  femu_config_t *cfg = c->cfg;
+  femu_profile_t *p = &cfg->profile;
   const femu_json_val_t *fs = member(root, "firestore");
   if (fs == NULL) return true;
   if (fs->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "firestore must be an object, found %s", kind_phrase(fs));
   if (!check_known(c, "firestore", fs, k_firestore_keys, COUNT_OF(k_firestore_keys))) return false;
   const femu_json_val_t *edition = member(fs, "edition");
-  if (edition != NULL) {
-    if (edition->kind != FEMU_JSON_STRING) {
-      return cfg_fail(c, "firestore.edition must be a string (one of \"standard\", \"enterprise\"), found %s",
-                      kind_phrase(edition));
-    }
-    bool standard = femu_config_same(edition->u.str_val.ptr, edition->u.str_val.len, FEMU_WORD("standard"));
-    bool enterprise = femu_config_same(edition->u.str_val.ptr, edition->u.str_val.len, FEMU_WORD("enterprise"));
-    if (!standard && !enterprise) {
-      char quoted[160];
-      debug_quote(edition->u.str_val, quoted, sizeof(quoted));
-      return cfg_fail(c, "unknown firestore.edition %s", quoted);
-    }
-    c->cfg->profile.firestore_enterprise = enterprise;
+  if (edition != NULL && edition->kind != FEMU_JSON_STRING) {
+    return cfg_fail(c, "firestore.edition must be a string (one of \"standard\", \"enterprise\"), found %s", kind_phrase(edition));
   }
-  if (!read_firestore_bounds(c, fs)) return false;
+  if (!READ_SETTINGS(c, fs, at,
+                     {.name = "edition", .type = CFG_SECOND, .words = {"standard", "enterprise", "enterprise"},
+                      .quote_unknown = true, .out = &p->firestore_enterprise}) ||
+      !read_firestore_bounds(c, fs)) {
+    return false;
+  }
   const femu_json_val_t *rules = member(fs, "rules");
   if (rules != NULL && rules->kind != FEMU_JSON_STRING) {
     return cfg_fail(c, "firestore.rules must be a string, found %s", kind_phrase(rules));
   }
-  const femu_json_val_t *created = member(fs, "databaseCreateTime");
-  if (created != NULL) {
-    if (created->kind != FEMU_JSON_STRING) return cfg_fail(c, "firestore.databaseCreateTime must be an RFC 3339 string");
-    size_t at = 0U;
-    if (femu_parse_rfc3339(created->u.str_val, &c->cfg->firestore_create_time, &at) != FEMU_CLOCK_OK) {
-      return cfg_fail(c, "firestore.databaseCreateTime: invalid RFC 3339 timestamp at byte %zu: expected %s",
-                      at, femu_rfc3339_expected(created->u.str_val, at));
-    }
-    c->cfg->has_firestore_create_time = true;
+  const femu_json_val_t *created, *location;
+  if (!READ_SETTINGS(c, fs, at,
+                     {.name = "databaseCreateTime", .type = CFG_VALUE, .want = FEMU_JSON_STRING,
+                      .wrong = "must be an RFC 3339 string", .out = &created, .given = &cfg->has_firestore_create_time})) {
+    return false;
+  }
+  size_t byte = 0U;
+  if (created != NULL && femu_parse_rfc3339(created->u.str_val, &cfg->firestore_create_time, &byte) != FEMU_CLOCK_OK) {
+    return cfg_fail(c, "firestore.databaseCreateTime: invalid RFC 3339 timestamp at byte %zu: expected %s", byte,
+                    femu_rfc3339_expected(created->u.str_val, byte));
   }
   const femu_json_val_t *cooldown = member(fs, "deletedDatabaseIdCooldownSeconds");
   if (cooldown != NULL) {
@@ -954,76 +1052,46 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
       return cfg_fail(c, "firestore.deletedDatabaseIdCooldownSeconds must be a whole number of seconds from 0 to "
                          "production's 300");
     }
-    c->cfg->has_deleted_database_id_cooldown = true;
-    c->cfg->deleted_database_id_cooldown_seconds = cooldown->u.int64_val;
+    cfg->has_deleted_database_id_cooldown = true;
+    cfg->deleted_database_id_cooldown_seconds = cooldown->u.int64_val;
   }
   /* `firestore.indexFile`: the default database's `firestore.indexes.json` (reference `config.rs` 6591, which reads
    * any other kind as absent). An empty path, control characters or an oversized one are refused here. */
   const femu_json_val_t *index_file = member(fs, "indexFile");
   if (index_file != NULL && index_file->kind == FEMU_JSON_STRING &&
-      !read_path(c, "firestore.indexFile", index_file, c->cfg->firestore_index_file)) {
+      !read_path(c, "firestore.indexFile", index_file, cfg->firestore_index_file)) {
     return false;
   }
-  /* `firestore.location` (reference `config.rs` 6519): non-empty string without whitespace or control chars. */
-  const femu_json_val_t *location = member(fs, "location");
+  if (!READ_SETTINGS(c, fs, at,
+                     {.name = "location", .type = CFG_VALUE, .want = FEMU_JSON_STRING, .wrong = location_rule, .out = &location})) {
+    return false;
+  }
   if (location != NULL) {
-    if (location->kind != FEMU_JSON_STRING || !firestore_location_valid(location->u.str_val)) {
-      return cfg_fail(c, "firestore.location must be a non-empty string without whitespace or control characters");
-    }
-    femu_arena_t *owned = auth_arena(c);
-    if (owned == NULL) return cfg_fail(c, "out of memory");
-    uint8_t *copy = (uint8_t *)femu_arena_alloc(owned, location->u.str_val.len + 1U);
-    if (copy == NULL) return cfg_fail(c, "out of memory");
-    memcpy(copy, location->u.str_val.ptr, location->u.str_val.len);
-    copy[location->u.str_val.len] = '\0';
-    c->cfg->profile.firestore_location = femu_slice_from_bytes(copy, location->u.str_val.len);
+    if (!firestore_location_valid(location->u.str_val)) return cfg_fail(c, "firestore.location %s", location_rule);
+    if (!auth_copy(c, location->u.str_val, &p->firestore_location)) return cfg_fail(c, "out of memory");
   }
-  /* `firestore.missingIndexes` (reference `config.rs` 6548): `refuse` requires the strict profile. */
-  const femu_json_val_t *missing = member(fs, "missingIndexes");
-  if (missing != NULL) {
-    bool report = missing->kind == FEMU_JSON_STRING && femu_config_same(missing->u.str_val.ptr, missing->u.str_val.len, FEMU_WORD("report"));
-    bool refuse = missing->kind == FEMU_JSON_STRING && femu_config_same(missing->u.str_val.ptr, missing->u.str_val.len, FEMU_WORD("refuse"));
-    if (!report && !refuse) return cfg_fail(c, "firestore.missingIndexes must be \"report\" or \"refuse\"");
-    if (refuse && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
-      return cfg_fail(c, "firestore.missingIndexes \"refuse\" requires the strict profile");
-    }
-    c->cfg->profile.missing_indexes = refuse ? FEMU_MISSING_INDEXES_REFUSE : FEMU_MISSING_INDEXES_REPORT;
+  uint8_t missing = CFG_ABSENT;
+  if (!READ_SETTINGS(c, fs, at,
+                     {.name = "missingIndexes", .type = CFG_WORD, .words = {"report", "refuse", "refuse"}, .strict_from = 1U,
+                      .wrong = "must be \"report\" or \"refuse\"", .out = &missing},
+                     {.name = "listenStreamLifetime", .type = CFG_SECOND, .words = {"unlimited", "oneHour", "oneHour"},
+                      .strict_from = 1U, .wrong = "must be \"oneHour\" or \"unlimited\"",
+                      .out = &p->listen_stream_lifetime_one_hour,
+                      .option = CFG_OPTION(FEMU_DEVDEF_FIRESTORE_LISTEN_STREAM_LIFETIME)})) {
+    return false;
   }
-  /* `firestore.listenStreamLifetime` (reference `config.rs` 6569): `oneHour` requires the strict profile. */
-  const femu_json_val_t *lifetime = member(fs, "listenStreamLifetime");
-  if (lifetime != NULL) {
-    bool one_hour =
-        lifetime->kind == FEMU_JSON_STRING && femu_config_same(lifetime->u.str_val.ptr, lifetime->u.str_val.len, FEMU_WORD("oneHour"));
-    bool unlimited =
-        lifetime->kind == FEMU_JSON_STRING && femu_config_same(lifetime->u.str_val.ptr, lifetime->u.str_val.len, FEMU_WORD("unlimited"));
-    if (!one_hour && !unlimited) {
-      return cfg_fail(c, "firestore.listenStreamLifetime must be \"oneHour\" or \"unlimited\"");
-    }
-    if (one_hour && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
-      return cfg_fail(c, "firestore.listenStreamLifetime \"oneHour\" requires the strict profile");
-    }
-    c->cfg->profile.listen_stream_lifetime_one_hour = one_hour;
-    c->cfg->profile.explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FIRESTORE_LISTEN_STREAM_LIFETIME;
+  if (missing != CFG_ABSENT) p->missing_indexes = missing == 1U ? FEMU_MISSING_INDEXES_REFUSE : FEMU_MISSING_INDEXES_REPORT;
+  const femu_json_val_t *limits = member(fs, "enforceLimits");
+  if (limits != NULL && limits->kind != FEMU_JSON_BOOL) {
+    return cfg_fail(c, "firestore.enforceLimits must be a boolean, found %s", kind_phrase(limits));
   }
-  const femu_json_val_t *enforce_limits = member(fs, "enforceLimits");
-  if (enforce_limits != NULL) {
-    if (enforce_limits->kind != FEMU_JSON_BOOL) {
-      return cfg_fail(c, "firestore.enforceLimits must be a boolean, found %s", kind_phrase(enforce_limits));
-    }
-    c->cfg->profile.enforce_limits = enforce_limits->u.bool_val;
-  }
+  if (limits != NULL) p->enforce_limits = limits->u.bool_val;
+  static const char *const k_read[] = {"apiMode", "history", "textIndexDefinitionFile", "ttlSweepIntervalSeconds",
+                                       "databaseCreateTime", "deletedDatabaseIdCooldownSeconds", "edition", "enforceLimits",
+                                       "indexFile", "listenStreamLifetime", "location", "missingIndexes"};
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;
-    static const char *const bounds[] = {"apiMode", "history", "textIndexDefinitionFile", "ttlSweepIntervalSeconds"};
-    if (key_in(key, bounds, COUNT_OF(bounds))) continue;
-    if (femu_config_same(key.ptr, key.len, FEMU_WORD("databaseCreateTime"))) continue;
-    if (femu_config_same(key.ptr, key.len, FEMU_WORD("deletedDatabaseIdCooldownSeconds"))) continue;
-    if (femu_config_same(key.ptr, key.len, FEMU_WORD("edition"))) continue;
-    if (femu_config_same(key.ptr, key.len, FEMU_WORD("enforceLimits"))) continue;
-    if (femu_config_same(key.ptr, key.len, FEMU_WORD("indexFile"))) continue;
-    if (femu_config_same(key.ptr, key.len, FEMU_WORD("listenStreamLifetime"))) continue;
-    if (femu_config_same(key.ptr, key.len, FEMU_WORD("location"))) continue;
-    if (femu_config_same(key.ptr, key.len, FEMU_WORD("missingIndexes"))) continue;
+    if (key_in(key, k_read, COUNT_OF(k_read))) continue;
     if (femu_config_same(key.ptr, key.len, FEMU_WORD("rules"))) {
       cfg_note(c, "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or "
                   "firestore.rules in firebase.json)");
@@ -1138,6 +1206,14 @@ static bool auth_copy(cfg_ctx_t *c, femu_slice_t s, femu_slice_t *out) {
   return true;
 }
 
+/* Room in the Auth arena for `count` rows; never NULL. The failure is reported. */
+static void *auth_rows(cfg_ctx_t *c, size_t count, size_t row) {
+  femu_arena_t *arena = auth_arena(c);
+  void *rows = arena != NULL ? femu_arena_alloc(arena, count * row) : NULL;
+  if (rows == NULL) (void)cfg_fail(c, "out of memory");
+  return rows;
+}
+
 /* `parse_auth_project_numbers` (config.rs 5513-5542): project IDs of lowercase letters, digits and `-`, numbers
  * as positive decimal strings without a leading zero that fit u64. */
 static bool read_auth_project_numbers(cfg_ctx_t *c, const femu_json_val_t *v) {
@@ -1168,27 +1244,21 @@ static bool read_auth_project_numbers(cfg_ctx_t *c, const femu_json_val_t *v) {
 static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_config_t *cfg = c->cfg;
   cfg->task_clock_only_caller_times = cfg->profile.production_exact;
-  const femu_json_val_t *d = member(root, "daemon");
+  const femu_json_val_t *d, *start;
+  uint8_t times = CFG_ABSENT, clock = CFG_ABSENT;
+  if (!READ_SETTINGS(c, root, "", CFG_OBJECT("daemon", k_daemon_keys, &d))) return false;
   if (d == NULL) return true;
-  if (d->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "daemon must be an object");
-  if (!check_known(c, "daemon", d, k_daemon_keys, COUNT_OF(k_daemon_keys))) return false;
-  const femu_json_val_t *caller_times = member(d, "callerTimes");
-  if (caller_times != NULL) {
-    if (caller_times->kind != FEMU_JSON_STRING ||
-        (!femu_config_same(caller_times->u.str_val.ptr, caller_times->u.str_val.len, FEMU_WORD("clock")) &&
-         !femu_config_same(caller_times->u.str_val.ptr, caller_times->u.str_val.len, FEMU_WORD("clockOrWall")))) {
-      return cfg_fail(c, "daemon.callerTimes must be \"clock\" or \"clockOrWall\"");
-    }
-    cfg->task_clock_only_caller_times = femu_config_same(caller_times->u.str_val.ptr, caller_times->u.str_val.len, FEMU_WORD("clock"));
+  if (!READ_SETTINGS(c, d, "daemon.",
+                     {.name = "callerTimes", .type = CFG_WORD, .words = {"clock", "clockOrWall", "clockOrWall"},
+                      .wrong = "must be \"clock\" or \"clockOrWall\"", .out = &times},
+                     {.name = "clockStart", .type = CFG_VALUE, .want = FEMU_JSON_STRING,
+                      .wrong = "must be an RFC 3339 time string", .out = &start, .given = &cfg->has_clock_start})) {
+    return false;
   }
-  const femu_json_val_t *start = member(d, "clockStart");
-  if (start != NULL) {
-    if (start->kind != FEMU_JSON_STRING) return cfg_fail(c, "daemon.clockStart must be an RFC 3339 time string");
-    size_t at = 0U;
-    if (femu_parse_rfc3339(start->u.str_val, &cfg->clock_start, &at) != FEMU_CLOCK_OK) {
-      return cfg_fail(c, "daemon.clockStart: invalid RFC 3339 timestamp at byte %zu", at);
-    }
-    cfg->has_clock_start = true;
+  if (times != CFG_ABSENT) cfg->task_clock_only_caller_times = times == 0U;
+  size_t at = 0U;
+  if (start != NULL && femu_parse_rfc3339(start->u.str_val, &cfg->clock_start, &at) != FEMU_CLOCK_OK) {
+    return cfg_fail(c, "daemon.clockStart: invalid RFC 3339 timestamp at byte %zu", at);
   }
   const femu_json_val_t *project = member(d, "authProject");
   if (project != NULL) {
@@ -1197,19 +1267,15 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   const femu_json_val_t *numbers = member(d, "authProjectNumbers");
   if (numbers != NULL && !read_auth_project_numbers(c, numbers)) return false;
-  /* `clock_frozen`: `daemon.clock` decides; without it a pinned start stands still. */
-  cfg->clock_frozen = cfg->has_clock_start;
-  const femu_json_val_t *mode = member(d, "clock");
-  if (mode != NULL) {
-    if (mode->kind == FEMU_JSON_STRING && femu_config_same(mode->u.str_val.ptr, mode->u.str_val.len, FEMU_WORD("realtime"))) {
-      cfg->clock_frozen = false;
-      cfg->clock_realtime = true;
-    } else if (mode->kind == FEMU_JSON_STRING && femu_config_same(mode->u.str_val.ptr, mode->u.str_val.len, FEMU_WORD("frozen"))) {
-      cfg->clock_frozen = true;
-    } else {
-      return cfg_fail(c, "daemon.clock must be \"realtime\" or \"frozen\"");
-    }
+  if (!READ_SETTINGS(c, d, "daemon.",
+                     {.name = "clock", .type = CFG_WORD, .words = {"realtime", "frozen", "frozen"},
+                      .wrong = "must be \"realtime\" or \"frozen\"", .out = &clock})) {
+    return false;
   }
+  /* `clock_frozen`: `daemon.clock` decides; without it a pinned start stands still. */
+  uint8_t state = femu_config_daemon_clock(clock, cfg->has_clock_start);
+  cfg->clock_realtime = state == 2U;
+  cfg->clock_frozen = state == 1U;
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "hostingPort", "pubsubPort",
                                        "databasePort", "hubPort", "loggingPort", "uiPort", "clockStart", "clock", "callerTimes", "authProject",
                                        "authProjectNumbers", "tasksPort", "eventarcPort", "seed"};
@@ -1278,21 +1344,6 @@ static bool read_storage_buckets(cfg_ctx_t *c, const femu_json_val_t *s, const c
   return true;
 }
 
-/* `storage.defaultBucket`: which of the project's two default bucket names exist under strict. */
-static bool read_storage_default_bucket(cfg_ctx_t *c, const femu_json_val_t *s) {
-  const femu_json_val_t *v = member(s, "defaultBucket");
-  if (v == NULL) return true;
-  static const char *const k_values[] = {"both", "firebasestorage.app", "appspot.com"};
-  for (size_t i = 0U; v->kind == FEMU_JSON_STRING && i < COUNT_OF(k_values); i++) {
-    if (!femu_config_same(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)(k_values[i]), strlen(k_values[i]))) continue;
-    femu_storage_settings_t *settings = storage_settings(c);
-    if (settings == NULL) return cfg_fail(c, "out of memory");
-    settings->default_buckets = (femu_storage_default_buckets_t)i;
-    return true;
-  }
-  return cfg_fail(c, "storage.defaultBucket must be \"both\", \"firebasestorage.app\" or \"appspot.com\"");
-}
-
 /* `parse_storage_cors`: an object from a bucket name to that bucket's `cors` list, each list read as the server reads
  * it, so a typo fails the start. Only the strict profile reads it (an empty object is accepted by both). */
 static bool read_storage_cors(cfg_ctx_t *c, const femu_json_val_t *s) {
@@ -1322,18 +1373,51 @@ static bool read_storage_cors(cfg_ctx_t *c, const femu_json_val_t *s) {
   return true;
 }
 
-/* `parse_storage_signed_url_keys`: file paths, each kept once; the files are read when the server starts. */
-static bool read_storage_signed_url_keys(cfg_ctx_t *c, const femu_json_val_t *s) {
-  const femu_json_val_t *v = member(s, "signedUrlKeys");
-  if (v == NULL) return true;
-  if (v->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "storage.signedUrlKeys must be an array of file paths");
-  if (!femu_config_u64_within(v->u.array_val.count, 0U, FEMU_STORAGE_SIGNER_MAX_KEYS)) {
+static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
+  static const char whole[] = "must be a whole number of bytes, at least 1";
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *s = member(root, "storage"), *keys;
+  if (s == NULL) return true;
+  if (s->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "storage must be an object, found %s", kind_phrase(s));
+  uint8_t defaults = CFG_ABSENT, undeclared = CFG_ABSENT;
+  /* inspect_json checks byte limits before buckets and their policies, regardless of document order. */
+  if (!READ_SETTINGS(c, s, "storage.",
+                     {.name = "maxObjectBytes", .type = CFG_NUMBER, .maximum = FEMU_STORAGE_CONFIG_MAX_OBJECT_BYTES,
+                      .wrong = "must be a whole number of bytes between 1 and 2143289343", .out = &p->storage_max_object_bytes},
+                     {.name = "bufferedBodyBudgetBytes", .type = CFG_NUMBER, .maximum = INT32_MAX,
+                      .wrong = "must be a whole number of bytes between 1 and 2147483647",
+                      .out = &p->storage_buffered_body_budget_bytes},
+                     {.name = "maxStoredBytes", .type = CFG_NUMBER, .maximum = UINT64_MAX, .wrong = whole,
+                      .out = &p->storage_max_stored_bytes},
+                     {.name = "spillObjectBytes", .type = CFG_NUMBER, .maximum = UINT64_MAX, .wrong = whole,
+                      .out = &p->storage_spill_object_bytes}) ||
+      !read_storage_buckets(c, s, "buckets", FEMU_STORAGE_LIST_BUCKETS) ||
+      !READ_SETTINGS(c, s, "storage.",
+                     {.name = "defaultBucket", .type = CFG_WORD, .words = {"both", "firebasestorage.app", "appspot.com"},
+                      .wrong = "must be \"both\", \"firebasestorage.app\" or \"appspot.com\"", .out = &defaults})) {
+    return false;
+  }
+  if (defaults != CFG_ABSENT) {
+    femu_storage_settings_t *settings = storage_settings(c);
+    if (settings == NULL) return cfg_fail(c, "out of memory");
+    settings->default_buckets = (femu_storage_default_buckets_t)defaults;
+  }
+  /* The emulator profile creates every bucket on first use, as the official emulator does: the other words need strict. */
+  if (!read_storage_buckets(c, s, "publicBuckets", FEMU_STORAGE_LIST_PUBLIC_BUCKETS) || !read_storage_cors(c, s) ||
+      !READ_SETTINGS(c, s, "storage.",
+                     {.name = "signedUrlKeys", .type = CFG_VALUE, .want = FEMU_JSON_ARRAY,
+                      .wrong = "must be an array of file paths", .out = &keys})) {
+    return false;
+  }
+  /* V4 signing keys: service-account files, resolved like the other paths and read by femu_storage_settings_load_keys. */
+  size_t count = keys != NULL ? keys->u.array_val.count : 0U;
+  if (!femu_config_u64_within(count, 0U, FEMU_STORAGE_SIGNER_MAX_KEYS)) {
     return cfg_fail(c, "storage.signedUrlKeys lists more than %u files", FEMU_STORAGE_SIGNER_MAX_KEYS);
   }
-  for (size_t i = 0U; i < v->u.array_val.count; i++) {
-    const femu_json_val_t *path = &v->u.array_val.items[i];
+  for (size_t i = 0U; i < count; i++) {
+    const femu_json_val_t *path = &keys->u.array_val.items[i];
     if (path->kind != FEMU_JSON_STRING || path->u.str_val.len == 0U ||
-        memchr(path->u.str_val.ptr, '\0', path->u.str_val.len) != NULL) {
+        !femu_config_no_nul(path->u.str_val.ptr, path->u.str_val.len)) {
       return cfg_fail(c, "storage.signedUrlKeys[%zu] must be a non-empty file path string", i);
     }
     femu_storage_settings_t *settings = storage_settings(c);
@@ -1341,61 +1425,14 @@ static bool read_storage_signed_url_keys(cfg_ctx_t *c, const femu_json_val_t *s)
       return cfg_fail(c, "out of memory");
     }
   }
-  if (v->u.array_val.count > 0U && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
-    return cfg_fail(c, "storage.signedUrlKeys requires the strict profile");
-  }
-  return true;
-}
-
-static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
-  femu_profile_t *p = &c->cfg->profile;
-  const femu_json_val_t *s = member(root, "storage");
-  if (s == NULL) return true;
-  if (s->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "storage must be an object, found %s", kind_phrase(s));
-  /* inspect_json checks byte limits before buckets and their policies, regardless of document order. */
-  const femu_json_val_t *max_object = member(s, "maxObjectBytes");
-  if (max_object != NULL) {
-    if (max_object->kind != FEMU_JSON_INT64 || max_object->u.int64_val < 1 ||
-        !femu_config_u64_within((uint64_t)max_object->u.int64_val, 1U, FEMU_STORAGE_CONFIG_MAX_OBJECT_BYTES)) {
-      return cfg_fail(c, "storage.maxObjectBytes must be a whole number of bytes between 1 and 2143289343");
-    }
-    p->storage_max_object_bytes = (uint64_t)max_object->u.int64_val;
-  }
-  const femu_json_val_t *body_budget = member(s, "bufferedBodyBudgetBytes");
-  if (body_budget != NULL) {
-    if (body_budget->kind != FEMU_JSON_INT64 || !femu_config_i64_within(body_budget->u.int64_val, 1, INT32_MAX)) {
-      return cfg_fail(c, "storage.bufferedBodyBudgetBytes must be a whole number of bytes between 1 and 2147483647");
-    }
-    p->storage_buffered_body_budget_bytes = (uint64_t)body_budget->u.int64_val;
-  }
-  const femu_json_val_t *max_stored = member(s, "maxStoredBytes");
-  if (max_stored != NULL && femu_config_unsigned_number(max_stored, 1U, UINT64_MAX, &p->storage_max_stored_bytes) != FEMU_CONFIG_NUMBER_OK) {
-    return cfg_fail(c, "storage.maxStoredBytes must be a whole number of bytes, at least 1");
-  }
-  const femu_json_val_t *spill = member(s, "spillObjectBytes");
-  if (spill != NULL && femu_config_unsigned_number(spill, 1U, UINT64_MAX, &p->storage_spill_object_bytes) != FEMU_CONFIG_NUMBER_OK) {
-    return cfg_fail(c, "storage.spillObjectBytes must be a whole number of bytes, at least 1");
-  }
-  if (!read_storage_buckets(c, s, "buckets", FEMU_STORAGE_LIST_BUCKETS) || !read_storage_default_bucket(c, s) ||
-      !read_storage_buckets(c, s, "publicBuckets", FEMU_STORAGE_LIST_PUBLIC_BUCKETS) || !read_storage_cors(c, s) ||
-      !read_storage_signed_url_keys(c, s)) {
+  if (count > 0U && p->kind != FEMU_PROFILE_STRICT) return cfg_fail(c, "storage.signedUrlKeys requires the strict profile");
+  if (!READ_SETTINGS(c, s, "storage.",
+                     {.name = "undeclaredBuckets", .type = CFG_WORD, .words = {"create", "warn", "refuse"}, .strict_from = 1U,
+                      .wrong = "must be \"create\", \"warn\" or \"refuse\"", .out = &undeclared,
+                      .option = CFG_OPTION(FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS)})) {
     return false;
   }
-  const femu_json_val_t *v = member(s, "undeclaredBuckets");
-  if (v != NULL) {
-    static const char *const k_modes[] = {"create", "warn", "refuse"};
-    size_t mode = COUNT_OF(k_modes);
-    for (size_t i = 0U; v->kind == FEMU_JSON_STRING && i < COUNT_OF(k_modes); i++) {
-      if (femu_config_same(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)(k_modes[i]), strlen(k_modes[i]))) mode = i;
-    }
-    if (mode == COUNT_OF(k_modes)) return cfg_fail(c, "storage.undeclaredBuckets must be \"create\", \"warn\" or \"refuse\"");
-    /* The emulator profile creates every bucket on first use, as the official emulator does. */
-    if (mode != 0U && p->kind != FEMU_PROFILE_STRICT) {
-      return cfg_fail(c, "storage.undeclaredBuckets \"%s\" requires the strict profile", k_modes[mode]);
-    }
-    p->undeclared_buckets = (femu_undeclared_buckets_t)mode;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS;
-  }
+  if (undeclared != CFG_ABSENT) p->undeclared_buckets = (femu_undeclared_buckets_t)undeclared;
   if (!check_known(c, "storage", s, k_storage_keys, COUNT_OF(k_storage_keys))) return false;
   const femu_json_val_t *rules = member(s, "rules");
   if (rules != NULL && !read_path(c, "storage.rules", rules, c->cfg->storage_rules)) return false;
@@ -1432,143 +1469,99 @@ static bool read_functions_runner(cfg_ctx_t *c, const femu_json_val_t *runner) {
   return true;
 }
 
-static bool read_task_retry_mode(cfg_ctx_t *c, const femu_json_val_t *functions, const char *key,
-                                 const char *alternative, femu_devdef_key_t option, bool *production) {
-  const femu_json_val_t *value = member(functions, key);
-  if (!value) return true;
-  unsigned mode = two_way(value, alternative, "production");
-  uint8_t refusal = femu_config_mode_refusal(mode, c->cfg->profile.kind == FEMU_PROFILE_STRICT);
-  if (refusal == 2U) return cfg_fail(c, "functions.%s \"production\" requires the strict profile", key);
-  if (refusal == 1U) return cfg_fail(c, "functions.%s must be \"%s\" or \"production\"", key, alternative);
-  *production = mode == 1U;
-  c->cfg->profile.explicit_keys |= 1U << (unsigned)option;
-  return true;
-}
-
 #include "femu_source_display.h"
 
 static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
-  femu_profile_t *p = &c->cfg->profile;
-  const femu_json_val_t *f = member(root, "functions");
+  static const char at[] = "functions.";
+  femu_config_t *cfg = c->cfg;
+  femu_profile_t *p = &cfg->profile;
+  const femu_json_val_t *f = member(root, "functions"), *clock;
   if (f == NULL) return true;
   if (f->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions must be an object, found %s", kind_phrase(f));
   if (!check_known(c, "functions", f, k_functions_keys, COUNT_OF(k_functions_keys))) return false;
-  const femu_json_val_t *v = member(f, "taskNameReuse");
-  if (v != NULL) {
-    static const char *const k_modes[] = {"retained", "immediate", "production"};
-    size_t mode = COUNT_OF(k_modes);
-    for (size_t i = 0U; v->kind == FEMU_JSON_STRING && i < COUNT_OF(k_modes); i++) {
-      if (femu_config_same(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)(k_modes[i]), strlen(k_modes[i]))) mode = i;
-    }
-    if (mode == COUNT_OF(k_modes)) {
-      return cfg_fail(c, "functions.taskNameReuse must be \"retained\", \"immediate\" or \"production\"");
-    }
-    if (mode == 2U && p->kind != FEMU_PROFILE_STRICT) {
-      return cfg_fail(c, "functions.taskNameReuse \"production\" requires the strict profile");
-    }
-    p->functions_task_name_reuse = (femu_task_name_reuse_t)mode;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_TASK_NAME_REUSE;
+  uint8_t reuse = CFG_ABSENT, unserved = CFG_ABSENT;
+  if (!READ_SETTINGS(c, f, at,
+                     {.name = "taskNameReuse", .type = CFG_WORD, .words = {"retained", "immediate", "production"},
+                      .strict_from = 2U, .wrong = "must be \"retained\", \"immediate\" or \"production\"", .out = &reuse,
+                      .given = &cfg->functions_task_name_hold_configured,
+                      .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_TASK_NAME_REUSE)})) {
+    return false;
+  }
+  if (reuse != CFG_ABSENT) {
+    p->functions_task_name_reuse = (femu_task_name_reuse_t)reuse;
+    cfg->functions_task_name_hold_ms = femu_config_task_name_hold(reuse);
   }
   const femu_json_val_t *source = member(f, "source");
   if (source != NULL && !femu_source_from_document(c->inspection, source->kind == FEMU_JSON_STRING) &&
-      !read_path(c, "functions.source", source, c->cfg->functions_source)) return false;
+      !read_path(c, "functions.source", source, cfg->functions_source)) {
+    return false;
+  }
   const femu_json_val_t *manifest = member(f, "manifest");
   if (manifest != NULL) {
-    if (manifest->kind != FEMU_JSON_STRING) {
-      return cfg_fail(c, "functions.manifest must be a string, found %s", kind_phrase(manifest));
-    }
-    if (manifest->u.str_val.len != 0U &&
-        !read_path(c, "functions.manifest", manifest, c->cfg->functions_manifest)) return false;
-    c->cfg->has_functions_manifest = true;
-  }
-  const femu_json_val_t *abt = member(f, "authBlockingToken");
-  if (abt != NULL) {
-    bool prod = abt->kind == FEMU_JSON_STRING && femu_config_same(abt->u.str_val.ptr, abt->u.str_val.len, FEMU_WORD("production"));
-    bool emu = abt->kind == FEMU_JSON_STRING && femu_config_same(abt->u.str_val.ptr, abt->u.str_val.len, FEMU_WORD("emulated"));
-    if (!prod && !emu) {
-      return cfg_fail(c, "functions.authBlockingToken must be \"emulated\" or \"production\"");
-    }
-    if (prod && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
-      return cfg_fail(c, "functions.authBlockingToken \"production\" requires the strict profile");
-    }
-    p->functions_auth_blocking_token_production = prod;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_AUTH_BLOCKING_TOKEN;
+    if (manifest->kind != FEMU_JSON_STRING) return cfg_fail(c, "functions.manifest must be a string, found %s", kind_phrase(manifest));
+    cfg->has_functions_manifest = true;
+    /* An empty manifest path is accepted and names no file. */
+    if (manifest->u.str_val.len != 0U && !read_path(c, "functions.manifest", manifest, cfg->functions_manifest)) return false;
   }
   const femu_json_val_t *runner = member(f, "runner");
-  if (runner != NULL && !read_functions_runner(c, runner)) return false;
-  const femu_json_val_t *unserved = member(f, "unservedTriggers");
-  if (unserved) {
-    if (unserved->kind == FEMU_JSON_STRING && femu_config_same(unserved->u.str_val.ptr, unserved->u.str_val.len, FEMU_WORD("report"))) {
-      p->functions_report_unserved = true;
-    } else if (unserved->kind != FEMU_JSON_STRING || !femu_config_same(unserved->u.str_val.ptr, unserved->u.str_val.len, FEMU_WORD("refuse"))) {
-      return cfg_fail(c, "functions.unservedTriggers must be \"refuse\" or \"report\"");
-    }
+  if (!READ_SETTINGS(c, f, at,
+                     {.name = "authBlockingToken", .type = CFG_SECOND, .words = {"emulated", "production", "production"},
+                      .strict_from = 1U, .wrong = "must be \"emulated\" or \"production\"",
+                      .out = &p->functions_auth_blocking_token_production,
+                      .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_AUTH_BLOCKING_TOKEN)}) ||
+      (runner != NULL && !read_functions_runner(c, runner)) ||
+      !READ_SETTINGS(c, f, at,
+                     {.name = "unservedTriggers", .type = CFG_WORD, .words = {"refuse", "report", "report"},
+                      .wrong = "must be \"refuse\" or \"report\"", .out = &unserved},
+                     {.name = "isolation", .type = CFG_SECOND, .words = {"codebase", "function", "function"},
+                      .wrong = "must be \"codebase\" or \"function\"", .out = &p->functions_isolation_function,
+                      .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_ISOLATION)})) {
+    return false;
   }
-  const femu_json_val_t *isolation = member(f, "isolation");
-  if (isolation != NULL) {
-    bool dedicated = isolation->kind == FEMU_JSON_STRING &&
-                     femu_config_same(isolation->u.str_val.ptr, isolation->u.str_val.len, FEMU_WORD("function"));
-    if (!dedicated && (isolation->kind != FEMU_JSON_STRING ||
-                       !femu_config_same(isolation->u.str_val.ptr, isolation->u.str_val.len, FEMU_WORD("codebase"))))
-      return cfg_fail(c, "functions.isolation must be \"codebase\" or \"function\"");
-    if (dedicated && runner != NULL)
-      return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "
-                         "a custom runner command is started once per codebase");
-    p->functions_isolation_function = dedicated;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_ISOLATION;
+  if (unserved == 1U) p->functions_report_unserved = true;
+  if (p->functions_isolation_function && runner != NULL) {
+    return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "
+                       "a custom runner command is started once per codebase");
   }
-  const femu_json_val_t *clock = member(f, "clock");
-  if (clock != NULL) {
-    if (clock->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions.clock must be an object");
-    for (size_t i = 0U; i < clock->u.object_val.count; ++i) {
-      const femu_json_member_t *entry = &clock->u.object_val.members[i];
-      const femu_json_val_t *mode = entry->value;
-      bool use_virtual = mode->kind == FEMU_JSON_STRING &&
-                         femu_config_same(mode->u.str_val.ptr, mode->u.str_val.len, FEMU_WORD("virtual"));
-      if (!use_virtual && (mode->kind != FEMU_JSON_STRING ||
-                           !femu_config_same(mode->u.str_val.ptr, mode->u.str_val.len, FEMU_WORD("real"))))
-        return cfg_fail(c, "functions.clock.%.*s must be real or virtual", (int)entry->key.len, (const char *)entry->key.ptr);
-      if (femu_config_same(entry->key.ptr, entry->key.len, FEMU_WORD("date"))) {
-        c->cfg->functions_date_configured = true;
-        c->cfg->functions_date_virtual = use_virtual;
-      } else if (femu_config_same(entry->key.ptr, entry->key.len, FEMU_WORD("tasks"))) c->cfg->functions_tasks_virtual = use_virtual;
-      else if (femu_config_same(entry->key.ptr, entry->key.len, FEMU_WORD("timers"))) c->cfg->functions_timers_virtual = use_virtual;
-      else return cfg_fail(c, "unknown config key functions.clock.%.*s", (int)entry->key.len, (const char *)entry->key.ptr);
-    }
-    if (c->cfg->functions_timers_virtual && !c->cfg->functions_date_virtual)
-      return cfg_fail(c, "virtual timers require virtual Date");
+  if (!READ_SETTINGS(c, f, at, {.name = "clock", .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .out = &clock})) return false;
+  bool *const targets[3] = {&cfg->functions_date_virtual, &cfg->functions_tasks_virtual, &cfg->functions_timers_virtual};
+  for (size_t i = 0U; clock != NULL && i < clock->u.object_val.count; ++i) {
+    femu_slice_t key = clock->u.object_val.members[i].key;
+    unsigned mode = two_way(clock->u.object_val.members[i].value, "real", "virtual");
+    uint8_t which = femu_config_clock_entry(
+        mode, femu_config_word(key.ptr, key.len, FEMU_WORD("date"), FEMU_WORD("tasks"), FEMU_WORD("timers")));
+    if (which == 3U) return cfg_fail(c, "functions.clock.%.*s must be real or virtual", (int)key.len, (const char *)key.ptr);
+    if (which == 4U) return cfg_fail(c, "unknown config key functions.clock.%.*s", (int)key.len, (const char *)key.ptr);
+    *targets[which] = mode == 1U;
+    if (which == 0U) cfg->functions_date_configured = true;
   }
-  const femu_json_val_t *reuse = member(f, "taskNameReuse");
-  if (reuse != NULL) {
-    const char *invalid = "functions.taskNameReuse must be \"retained\", \"immediate\" or \"production\"";
-    if (reuse->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s", invalid);
-    femu_slice_t value = reuse->u.str_val;
-    if (femu_config_same(value.ptr, value.len, FEMU_WORD("retained"))) c->cfg->functions_task_name_hold_ms = UINT64_MAX;
-    else if (femu_config_same(value.ptr, value.len, FEMU_WORD("immediate"))) c->cfg->functions_task_name_hold_ms = 0U;
-    else if (femu_config_same(value.ptr, value.len, FEMU_WORD("production"))) {
-      if (c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
-        return cfg_fail(c, "functions.taskNameReuse \"production\" requires the strict profile");
-      }
-      c->cfg->functions_task_name_hold_ms = 3600000U;
-    } else return cfg_fail(c, "%s", invalid);
-    c->cfg->functions_task_name_hold_configured = true;
+  if (clock != NULL && cfg->functions_timers_virtual && !cfg->functions_date_virtual) {
+    return cfg_fail(c, "virtual timers require virtual Date");
   }
   const femu_json_val_t *deadline = member(f, "taskDispatchDeadlineSeconds");
   if (deadline != NULL) {
     if (deadline->kind != FEMU_JSON_INT64 || !femu_config_i64_within(deadline->u.int64_val, 15, 1800)) {
       return cfg_fail(c, "functions.taskDispatchDeadlineSeconds must be an integer from 15 to 1800");
     }
-    if (c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
-      return cfg_fail(c, "functions.taskDispatchDeadlineSeconds requires the strict profile (the emulator profile keeps the official emulator's deadline)");
+    if (p->kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "functions.taskDispatchDeadlineSeconds requires the strict profile (the emulator profile keeps the "
+                         "official emulator's deadline)");
     }
-    c->cfg->functions_task_deadline_seconds = (uint32_t)deadline->u.int64_val;
-    p->functions_task_dispatch_deadline_seconds = c->cfg->functions_task_deadline_seconds;
+    cfg->functions_task_deadline_seconds = (uint32_t)deadline->u.int64_val;
+    p->functions_task_dispatch_deadline_seconds = cfg->functions_task_deadline_seconds;
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_TASK_DISPATCH_DEADLINE_SECONDS;
   }
-  if (!read_task_retry_mode(c, f, "taskRetryDefaults", "emulated", FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_DEFAULTS,
-                            &p->functions_task_retry_defaults_production) ||
-      !read_task_retry_mode(c, f, "taskRetryBackoff", "declared", FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF,
-                            &p->functions_task_retry_backoff_production)) return false;
+  if (!READ_SETTINGS(c, f, at,
+                     {.name = "taskRetryDefaults", .type = CFG_SECOND, .words = {"emulated", "production", "production"},
+                      .strict_from = 1U, .wrong = "must be \"emulated\" or \"production\"",
+                      .out = &p->functions_task_retry_defaults_production,
+                      .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_DEFAULTS)},
+                     {.name = "taskRetryBackoff", .type = CFG_SECOND, .words = {"declared", "production", "production"},
+                      .strict_from = 1U, .wrong = "must be \"declared\" or \"production\"",
+                      .out = &p->functions_task_retry_backoff_production,
+                      .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF)})) {
+    return false;
+  }
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
                                       "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "isolation", "authBlockingToken"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
@@ -1606,24 +1599,21 @@ static bool read_events(cfg_ctx_t *c, const femu_json_val_t *root) {
   return true;
 }
 
-/* `auth.apiKeys` (config.rs 6850-6872): a non-empty array of non-empty `[A-Za-z0-9._-]` strings. */
+/* `auth.apiKeys`: a non-empty list of keys, each judged by femu_config_api_key_ok. */
 static bool read_auth_api_keys(cfg_ctx_t *c, const femu_json_val_t *v) {
-  femu_profile_t *p = &c->cfg->profile;
-  if (v->kind != FEMU_JSON_ARRAY || !femu_config_u64_within(v->u.array_val.count, 1U, SIZE_MAX)) {
-    return cfg_fail(c, "auth.apiKeys must be a non-empty array of keys");
-  }
+  if (v->kind != FEMU_JSON_ARRAY || v->u.array_val.count == 0U) return cfg_fail(c, "auth.apiKeys must be a non-empty array of keys");
   size_t count = v->u.array_val.count;
-  femu_arena_t *arena = auth_arena(c);
-  femu_slice_t *keys = arena != NULL ? (femu_slice_t *)femu_arena_alloc(arena, count * sizeof(*keys)) : NULL;
-  if (keys == NULL) return cfg_fail(c, "out of memory");
+  femu_slice_t *keys = (femu_slice_t *)auth_rows(c, count, sizeof(*keys));
+  if (keys == NULL) return false;
   for (size_t i = 0U; i < count; i++) {
     const femu_json_val_t *k = &v->u.array_val.items[i];
-    bool ok = k->kind == FEMU_JSON_STRING && femu_config_api_key_ok(k->u.str_val.ptr, k->u.str_val.len);
-    if (!ok) return cfg_fail(c, "auth.apiKeys entries must be non-empty strings of [A-Za-z0-9._-]");
+    if (k->kind != FEMU_JSON_STRING || !femu_config_api_key_ok(k->u.str_val.ptr, k->u.str_val.len)) {
+      return cfg_fail(c, "auth.apiKeys entries must be non-empty strings of [A-Za-z0-9._-]");
+    }
     if (!auth_copy(c, k->u.str_val, &keys[i])) return cfg_fail(c, "out of memory");
   }
-  p->auth_api_keys = keys;
-  p->auth_api_key_count = count;
+  c->cfg->profile.auth_api_keys = keys;
+  c->cfg->profile.auth_api_key_count = count;
   return true;
 }
 
@@ -1641,77 +1631,93 @@ static const char *auth_rsa_key_error(femu_slice_t n, femu_slice_t e) {
   return "an RSA public key is not valid";
 }
 
-/* One JWK of a signer (`parse_jwk`, custom_token.rs 176-200). */
-static bool read_signer_key(cfg_ctx_t *c, femu_slice_t account, const femu_json_val_t *key,
-                            femu_profile_signer_key_t *out, femu_arena_t *scratch) {
-  char who[160];
-  snprintf(who, sizeof(who), "%.*s", (int)(account.len < 120U ? account.len : 120U), (const char *)account.ptr);
-  const femu_json_val_t *kty = key->kind == FEMU_JSON_OBJECT ? member(key, "kty") : NULL;
-  if (kty == NULL || kty->kind != FEMU_JSON_STRING || !femu_config_same(kty->u.str_val.ptr, kty->u.str_val.len, FEMU_WORD("RSA"))) {
-    return cfg_fail(c, "auth.customTokenSigners: %s: every key must have kty RSA", who);
+/* The non-empty `keys` list of a JWK set, or NULL. */
+static const femu_json_val_t *jwk_set_keys(const femu_json_val_t *jwks) {
+  const femu_json_val_t *keys = member(jwks, "keys");
+  return keys != NULL && keys->kind == FEMU_JSON_ARRAY && keys->u.array_val.count != 0U ? keys : NULL;
+}
+
+/* One RSA JWK, copied into the configuration: of an identity provider (`check_signing_key`, idp_signers.rs 258-276) or,
+ * less strictly, of a custom-token signer (`parse_jwk`, custom_token.rs 172-200). `who` starts the message: the setting
+ * and its account or issuer. femu_config_jwk_refusal holds the rules and their order. */
+static bool read_jwk(cfg_ctx_t *c, const char *who, const femu_json_val_t *key, bool idp, femu_slice_t *n_be, femu_slice_t *e_be,
+                     femu_slice_t *kid_out) {
+  static const char *const privates[] = {"d", "p", "q", "dp", "dq", "qi", "oth", "k"};
+  static const char *const marks[3][2] = {{"kty", "RSA"}, {"alg", "RS256"}, {"use", "sig"}};
+  static const char *const names[2] = {"n", "e"};
+  static const char *const why[] = {NULL, "a key carries private members", "every key must have kty RSA",
+                                    "every key must have alg RS256", "every key must have use sig",
+                                    "every key must be an RS256 key"};
+  bool carries_private = false, text[3], same[3];
+  for (size_t i = 0U; i < COUNT_OF(privates); i++) carries_private = carries_private || member(key, privates[i]) != NULL;
+  for (size_t i = 0U; i < 3U; i++) {
+    const femu_json_val_t *v = member(key, marks[i][0]);
+    text[i] = v != NULL && v->kind == FEMU_JSON_STRING;
+    same[i] = text[i] && femu_config_same(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)marks[i][1], strlen(marks[i][1]));
   }
-  const femu_json_val_t *alg = member(key, "alg");
-  if (alg != NULL && alg->kind == FEMU_JSON_STRING && !femu_config_same(alg->u.str_val.ptr, alg->u.str_val.len, FEMU_WORD("RS256"))) {
-    return cfg_fail(c, "auth.customTokenSigners: %s: every key must be an RS256 key", who);
-  }
-  femu_slice_t parts[2];
-  static const char *const kNames[2] = {"n", "e"};
+  uint8_t refusal = femu_config_jwk_refusal(idp, carries_private, same[0], text[1], same[1], same[2]);
+  if (refusal != 0U) return cfg_fail(c, "%s: %s", who, why[refusal]);
+  femu_slice_t number[2];
+  bool given[2];
   for (size_t i = 0U; i < 2U; i++) {
-    const femu_json_val_t *v = member(key, kNames[i]);
-    if (v == NULL || v->kind != FEMU_JSON_STRING ||
-        femu_base64url_decode_ex(v->u.str_val, false, scratch, &parts[i]) != FEMU_CRYPTO_OK || parts[i].len == 0U) {
-      return cfg_fail(c, "auth.customTokenSigners: %s: every key needs a base64url %s", who, kNames[i]);
-    }
-    while (parts[i].len > 0U && parts[i].ptr[0] == 0U) parts[i] = femu_slice_from_bytes(parts[i].ptr + 1U, parts[i].len - 1U);
+    const femu_json_val_t *v = member(key, names[i]);
+    given[i] = v != NULL && v->kind == FEMU_JSON_STRING;
+    number[i] = given[i] ? v->u.str_val : femu_slice_from_bytes(NULL, 0U);
   }
-  femu_slice_t n = parts[0], e = parts[1];
-  const char *error = auth_rsa_key_error(n, e);
-  if (error != NULL) return cfg_fail(c, "auth.customTokenSigners: %s: %s", who, error);
-  if (!auth_copy(c, n, &out->n_be) || !auth_copy(c, e, &out->e_be)) return cfg_fail(c, "out of memory");
+  if (idp && femu_config_idp_key_long(given[0], number[0].len, given[1], number[1].len)) {
+    return cfg_fail(c, "%s: a key's modulus or exponent is too long", who);
+  }
+  for (size_t i = 0U; i < 2U; i++) {
+    femu_slice_t raw;
+    if (!given[i] || femu_base64url_decode_ex(number[i], false, c->scratch, &raw) != FEMU_CRYPTO_OK || raw.len == 0U) {
+      return cfg_fail(c, "%s: every key needs a base64url %s", who, names[i]);
+    }
+    size_t zeros = femu_config_leading_zeros(raw.ptr, raw.len);
+    number[i] = femu_slice_from_bytes(raw.ptr + zeros, raw.len - zeros);
+  }
+  const char *error = auth_rsa_key_error(number[0], number[1]);
+  if (error != NULL) return cfg_fail(c, "%s: %s", who, error);
   const femu_json_val_t *kid = member(key, "kid");
   femu_slice_t kid_text = kid != NULL && kid->kind == FEMU_JSON_STRING ? kid->u.str_val : femu_slice_from_cstr("");
-  if (!auth_copy(c, account, &out->service_account) || !auth_copy(c, kid_text, &out->kid)) {
-    return cfg_fail(c, "out of memory");
-  }
-  return true;
+  if (idp && kid_text.len == 0U) return cfg_fail(c, "%s: every key needs a kid", who);
+  return (auth_copy(c, number[0], n_be) && auth_copy(c, number[1], e_be) && auth_copy(c, kid_text, kid_out)) ||
+         cfg_fail(c, "out of memory");
 }
 
 /* `auth.customTokenSigners` (`CustomTokenTrust::from_jwks`, custom_token.rs 85-104):
- * `{"<service account>": {"keys": [<RSA JWK>, ...]}}`. */
-static bool read_custom_token_signers(cfg_ctx_t *c, const femu_json_val_t *v, femu_arena_t *scratch) {
-  femu_profile_t *p = &c->cfg->profile;
-  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.customTokenSigners must be an object");
-  size_t total = 0U;
+ * `{"<service account>": {"keys": [<RSA JWK>, ...]}}`. Every account is checked before any key is read. The project of
+ * a service-account address (`service_account_project`, custom_token.rs 70-77) is
+ * `name@<project>.iam.gserviceaccount.com` or `<project>@appspot.gserviceaccount.com`. */
+static bool read_custom_token_signers(cfg_ctx_t *c, const femu_json_val_t *v) {
+  static const char at[] = "auth.customTokenSigners";
+  size_t total = 0U, n = 0U;
+  char who[160];
   for (size_t i = 0U; i < v->u.object_val.count; i++) {
     femu_slice_t account = v->u.object_val.members[i].key;
     if (!femu_config_service_account(account.ptr, account.len)) {
-      char quoted[160];
-      debug_quote(account, quoted, sizeof(quoted));
-      return cfg_fail(c, "auth.customTokenSigners: %s is not a service-account address", quoted);
+      debug_quote(account, who, sizeof(who));
+      return cfg_fail(c, "%s: %s is not a service-account address", at, who);
     }
-    const femu_json_val_t *jwks = v->u.object_val.members[i].value;
-    const femu_json_val_t *keys = jwks->kind == FEMU_JSON_OBJECT ? member(jwks, "keys") : NULL;
-    if (keys == NULL || keys->kind != FEMU_JSON_ARRAY || keys->u.array_val.count == 0U) {
-      return cfg_fail(c, "auth.customTokenSigners: %.*s: expected a JWK set with at least one key",
-                      (int)(account.len < 120U ? account.len : 120U), (const char *)account.ptr);
+    const femu_json_val_t *keys = jwk_set_keys(v->u.object_val.members[i].value);
+    if (keys == NULL) {
+      return cfg_fail(c, "%s: %.*s: expected a JWK set with at least one key", at, (int)femu_u64_min(account.len, 120U),
+                      (const char *)account.ptr);
     }
     total += keys->u.array_val.count;
   }
-  femu_arena_t *arena = auth_arena(c);
-  femu_profile_signer_key_t *out =
-      arena != NULL ? (femu_profile_signer_key_t *)femu_arena_alloc(arena, (total + 1U) * sizeof(*out)) : NULL;
-  if (out == NULL) return cfg_fail(c, "out of memory");
-  size_t n = 0U;
+  femu_profile_signer_key_t *out = (femu_profile_signer_key_t *)auth_rows(c, total, sizeof(*out));
+  if (out == NULL) return false;
   for (size_t i = 0U; i < v->u.object_val.count; i++) {
-    const femu_json_val_t *keys = member(v->u.object_val.members[i].value, "keys");
-    for (size_t k = 0U; k < keys->u.array_val.count; k++) {
-      if (!read_signer_key(c, v->u.object_val.members[i].key, &keys->u.array_val.items[k], &out[n++], scratch)) {
-        return false;
-      }
+    femu_slice_t account = v->u.object_val.members[i].key;
+    const femu_json_val_t *keys = jwk_set_keys(v->u.object_val.members[i].value);
+    (void)snprintf(who, sizeof(who), "%s: %.*s", at, (int)femu_u64_min(account.len, 120U), (const char *)account.ptr);
+    for (size_t k = 0U; k < keys->u.array_val.count; k++, n++) {
+      if (!read_jwk(c, who, &keys->u.array_val.items[k], false, &out[n].n_be, &out[n].e_be, &out[n].kid)) return false;
+      if (!auth_copy(c, account, &out[n].service_account)) return cfg_fail(c, "out of memory");
     }
   }
-  p->auth_custom_token_signers = out;
-  p->auth_custom_token_signer_count = n;
+  c->cfg->profile.auth_custom_token_signers = out;
+  c->cfg->profile.auth_custom_token_signer_count = n;
   return true;
 }
 
@@ -1736,123 +1742,58 @@ static bool read_idp_scopes(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile
   return true;
 }
 
-/* One key of an issuer (`IdpSignerTrust::from_jwks` 47-70, `check_signing_key` 258-276, custom_token.rs
- * `parse_jwk` 172-200), in the reference's order. */
-static bool read_idp_key(cfg_ctx_t *c, femu_slice_t issuer, const femu_json_val_t *key, femu_profile_idp_key_t *out,
-                         femu_arena_t *scratch) {
-  int il = (int)(issuer.len < 120U ? issuer.len : 120U);
-  const char *ip = (const char *)issuer.ptr;
-  static const char *const kPrivate[] = {"d", "p", "q", "dp", "dq", "qi", "oth", "k"};
-  if (key->kind == FEMU_JSON_OBJECT) {
-    for (size_t i = 0U; i < COUNT_OF(kPrivate); i++) {
-      if (member(key, kPrivate[i]) != NULL) return cfg_fail(c, "auth.idpSigners: %.*s: a key carries private members", il, ip);
-    }
-  }
-  static const char *const kFields[3] = {"kty", "alg", "use"};
-  static const char *const kValues[3] = {"RSA", "RS256", "sig"};
-  static const char *const kMessages[3] = {"every key must have kty RSA", "every key must have alg RS256",
-                                           "every key must have use sig"};
-  for (size_t i = 0U; i < 3U; i++) {
-    const femu_json_val_t *f = key->kind == FEMU_JSON_OBJECT ? member(key, kFields[i]) : NULL;
-    if (f == NULL || f->kind != FEMU_JSON_STRING || !femu_config_same(f->u.str_val.ptr, f->u.str_val.len, (const uint8_t *)(kValues[i]), strlen(kValues[i]))) {
-      return cfg_fail(c, "auth.idpSigners: %.*s: %s", il, ip, kMessages[i]);
-    }
-  }
-  const femu_json_val_t *nv = member(key, "n");
-  const femu_json_val_t *ev = member(key, "e");
-  if (femu_config_idp_key_long(nv != NULL && nv->kind == FEMU_JSON_STRING, nv != NULL ? nv->u.str_val.len : 0U,
-                               ev != NULL && ev->kind == FEMU_JSON_STRING, ev != NULL ? ev->u.str_val.len : 0U)) {
-    return cfg_fail(c, "auth.idpSigners: %.*s: a key's modulus or exponent is too long", il, ip);
-  }
-  femu_slice_t parts[2];
-  const femu_json_val_t *vals[2] = {nv, ev};
-  static const char *const kNames[2] = {"n", "e"};
-  for (size_t i = 0U; i < 2U; i++) {
-    if (vals[i] == NULL || vals[i]->kind != FEMU_JSON_STRING ||
-        femu_base64url_decode_ex(vals[i]->u.str_val, false, scratch, &parts[i]) != FEMU_CRYPTO_OK || parts[i].len == 0U) {
-      return cfg_fail(c, "auth.idpSigners: %.*s: every key needs a base64url %s", il, ip, kNames[i]);
-    }
-    while (parts[i].len > 0U && parts[i].ptr[0] == 0U) parts[i] = femu_slice_from_bytes(parts[i].ptr + 1U, parts[i].len - 1U);
-  }
-  femu_slice_t n = parts[0], e = parts[1];
-  const char *error = auth_rsa_key_error(n, e);
-  if (error != NULL) return cfg_fail(c, "auth.idpSigners: %.*s: %s", il, ip, error);
-  const femu_json_val_t *kid = member(key, "kid");
-  if (kid == NULL || kid->kind != FEMU_JSON_STRING || kid->u.str_val.len == 0U) {
-    return cfg_fail(c, "auth.idpSigners: %.*s: every key needs a kid", il, ip);
-  }
-  if (!auth_copy(c, n, &out->n_be) || !auth_copy(c, e, &out->e_be)) return cfg_fail(c, "out of memory");
-  if (!auth_copy(c, issuer, &out->issuer) || !auth_copy(c, kid->u.str_val, &out->kid)) return cfg_fail(c, "out of memory");
-  return true;
-}
-
 /* `auth.idpSigners` (`IdpSignerTrust::from_jwks`, idp_signers.rs 37-103; config.rs 6906-6911):
  * `{"<https issuer>": {"keys": [<RS256 public JWK with a kid>, ...], "authorization_endpoint"?: "<https URL>",
- * "scopes_supported"?: ["<scope>", ...]}}`, each issuer judged whole before the next, in key order. */
-static bool read_idp_signers(cfg_ctx_t *c, const femu_json_val_t *v, femu_arena_t *scratch) {
-  femu_profile_t *p = &c->cfg->profile;
-  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.idpSigners must be an object");
-  size_t total = 0U;
-  for (size_t i = 0U; i < v->u.object_val.count; i++) {
-    const femu_json_val_t *jwks = v->u.object_val.members[i].value;
-    const femu_json_val_t *keys = jwks->kind == FEMU_JSON_OBJECT ? member(jwks, "keys") : NULL;
-    if (keys != NULL && keys->kind == FEMU_JSON_ARRAY) total += keys->u.array_val.count;
+ * "scopes_supported"?: ["<scope>", ...]}}`, in key order, each issuer judged whole before the next. `valid_issuer`
+ * (300-305): `https://`, a non-empty host, no query, fragment or white space. */
+static bool read_idp_signers(cfg_ctx_t *c, const femu_json_val_t *v) {
+  size_t issuers = v->u.object_val.count, total = 0U, n = 0U;
+  for (size_t i = 0U; i < issuers; i++) {
+    const femu_json_val_t *keys = jwk_set_keys(v->u.object_val.members[i].value);
+    total += keys != NULL ? keys->u.array_val.count : 0U;
   }
-  femu_arena_t *arena = auth_arena(c);
-  size_t issuers = v->u.object_val.count;
-  femu_profile_idp_issuer_t *out_issuers =
-      arena != NULL ? (femu_profile_idp_issuer_t *)femu_arena_alloc(arena, (issuers + 1U) * sizeof(*out_issuers)) : NULL;
-  femu_profile_idp_key_t *out_keys =
-      arena != NULL ? (femu_profile_idp_key_t *)femu_arena_alloc(arena, (total + 1U) * sizeof(*out_keys)) : NULL;
-  if (out_issuers == NULL || out_keys == NULL) return cfg_fail(c, "out of memory");
-  size_t nk = 0U;
+  femu_profile_idp_issuer_t *out = (femu_profile_idp_issuer_t *)auth_rows(c, issuers, sizeof(*out));
+  femu_profile_idp_key_t *out_keys = (femu_profile_idp_key_t *)auth_rows(c, total, sizeof(*out_keys));
+  if (out == NULL || out_keys == NULL) return false;
   for (size_t i = 0U; i < issuers; i++) {
     femu_slice_t issuer = v->u.object_val.members[i].key;
-    int il = (int)(issuer.len < 120U ? issuer.len : 120U);
-    const char *ip = (const char *)issuer.ptr;
+    const femu_json_val_t *jwks = v->u.object_val.members[i].value, *keys = jwk_set_keys(jwks);
+    char who[160];
     if (!femu_config_https_url(issuer.ptr, issuer.len)) {
-      char quoted[160];
-      debug_quote(issuer, quoted, sizeof(quoted));
-      return cfg_fail(c, "auth.idpSigners: %s is not an https issuer URL without a query or fragment", quoted);
+      debug_quote(issuer, who, sizeof(who));
+      return cfg_fail(c, "auth.idpSigners: %s is not an https issuer URL without a query or fragment", who);
     }
-    const femu_json_val_t *jwks = v->u.object_val.members[i].value;
-    const femu_json_val_t *keys = jwks->kind == FEMU_JSON_OBJECT ? member(jwks, "keys") : NULL;
-    if (keys == NULL || keys->kind != FEMU_JSON_ARRAY || keys->u.array_val.count == 0U) {
-      return cfg_fail(c, "auth.idpSigners: %.*s: expected a JWK set with at least one key", il, ip);
-    }
-    size_t first = nk;
-    for (size_t k = 0U; k < keys->u.array_val.count; k++) {
-      if (!read_idp_key(c, issuer, &keys->u.array_val.items[k], &out_keys[nk], scratch)) return false;
-      for (size_t j = first; j < nk; j++) {
-        if (femu_config_same(out_keys[j].kid.ptr, out_keys[j].kid.len, out_keys[nk].kid.ptr, out_keys[nk].kid.len)) {
-          return cfg_fail(c, "auth.idpSigners: %.*s: the kid %.*s is repeated", il, ip,
-                          (int)(out_keys[nk].kid.len < 120U ? out_keys[nk].kid.len : 120U),
-                          (const char *)out_keys[nk].kid.ptr);
+    (void)snprintf(who, sizeof(who), "auth.idpSigners: %.*s", (int)femu_u64_min(issuer.len, 120U), (const char *)issuer.ptr);
+    if (keys == NULL) return cfg_fail(c, "%s: expected a JWK set with at least one key", who);
+    size_t first = n;
+    for (size_t k = 0U; k < keys->u.array_val.count; k++, n++) {
+      femu_slice_t *kid = &out_keys[n].kid;
+      if (!read_jwk(c, who, &keys->u.array_val.items[k], true, &out_keys[n].n_be, &out_keys[n].e_be, kid)) return false;
+      if (!auth_copy(c, issuer, &out_keys[n].issuer)) return cfg_fail(c, "out of memory");
+      for (size_t j = first; j < n; j++) {
+        if (femu_config_same(out_keys[j].kid.ptr, out_keys[j].kid.len, kid->ptr, kid->len)) {
+          return cfg_fail(c, "%s: the kid %.*s is repeated", who, (int)femu_u64_min(kid->len, 120U), (const char *)kid->ptr);
         }
       }
-      nk++;
     }
-    femu_profile_idp_issuer_t *is = &out_issuers[i];
-    memset(is, 0, sizeof(*is));
-    if (!auth_copy(c, issuer, &is->issuer)) return cfg_fail(c, "out of memory");
-    const femu_json_val_t *endpoint = member(jwks, "authorization_endpoint");
+    memset(&out[i], 0, sizeof(out[i]));
+    if (!auth_copy(c, issuer, &out[i].issuer)) return cfg_fail(c, "out of memory");
+    const femu_json_val_t *endpoint = member(jwks, "authorization_endpoint"), *scopes = member(jwks, "scopes_supported");
     if (endpoint != NULL) {
       if (endpoint->kind != FEMU_JSON_STRING || !femu_config_https_url(endpoint->u.str_val.ptr, endpoint->u.str_val.len)) {
-        return cfg_fail(c, "auth.idpSigners: %.*s: authorization_endpoint must be an https URL without a query or "
-                           "fragment", il, ip);
+        return cfg_fail(c, "%s: authorization_endpoint must be an https URL without a query or fragment", who);
       }
-      if (!auth_copy(c, endpoint->u.str_val, &is->authorization_endpoint)) return cfg_fail(c, "out of memory");
+      if (!auth_copy(c, endpoint->u.str_val, &out[i].authorization_endpoint)) return cfg_fail(c, "out of memory");
     }
-    const femu_json_val_t *scopes = member(jwks, "scopes_supported");
-    if (scopes != NULL && !read_idp_scopes(c, scopes, is)) {
-      return cfg_fail(c, "auth.idpSigners: %.*s: scopes_supported must list 1 to 32 scopes of 1 to 128 letters, "
-                         "digits and ._:/-", il, ip);
+    if (scopes != NULL && !read_idp_scopes(c, scopes, &out[i])) {
+      return cfg_fail(c, "%s: scopes_supported must list 1 to 32 scopes of 1 to 128 letters, digits and ._:/-", who);
     }
   }
-  p->auth_idp_issuers = out_issuers;
+  femu_profile_t *p = &c->cfg->profile;
+  p->auth_idp_issuers = out;
   p->auth_idp_issuer_count = issuers;
   p->auth_idp_keys = out_keys;
-  p->auth_idp_key_count = nk;
+  p->auth_idp_key_count = n;
   return true;
 }
 
@@ -1880,101 +1821,71 @@ static bool read_idp_assertions(cfg_ctx_t *c, const femu_json_val_t *a, bool has
   return true;
 }
 
-static bool read_auth_signin_flag(cfg_ctx_t *c, const femu_json_val_t *obj, const char *section, const char *key,
-                                  femu_tristate_t *out) {
-  const femu_json_val_t *v = member(obj, key); /* NULL for a NULL object */
-  if (v == NULL) return true;
-  if (v->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.%s must be a boolean", section, key);
-  *out = v->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
-  return true;
+/* `client.permissions` of the project's Auth configuration and of an override; `prefix` is the path of `obj` with its
+ * final dot. */
+static bool read_client_permissions(cfg_ctx_t *c, const femu_json_val_t *obj, const char *prefix, bool *given, bool *no_signup,
+                                    bool *no_deletion) {
+  static const char *const client_keys[] = {"permissions"};
+  static const char *const permission_keys[] = {"disabledUserSignup", "disabledUserDeletion"};
+  const femu_json_val_t *client, *permissions;
+  char path[192];
+  *no_signup = *no_deletion = false;
+  if (!READ_SETTINGS(c, obj, prefix, CFG_OBJECT("client", client_keys, &client))) return false;
+  (void)snprintf(path, sizeof(path), "%sclient.", prefix);
+  if (!READ_SETTINGS(c, client, path, CFG_OBJECT("permissions", permission_keys, &permissions))) return false;
+  *given = permissions != NULL;
+  (void)snprintf(path, sizeof(path), "%sclient.permissions.", prefix);
+  return READ_SETTINGS(c, permissions, path, CFG_BOOL("disabledUserSignup", no_signup), CFG_BOOL("disabledUserDeletion", no_deletion));
 }
 
-static bool read_auth_signin_member(cfg_ctx_t *c, const femu_json_val_t *sign_in, const char *name,
-                                    const char *const *keys, size_t count, const femu_json_val_t **out) {
-  *out = NULL;
-  const femu_json_val_t *v = member(sign_in, name);
-  if (v == NULL) return true;
-  char section[64];
-  snprintf(section, sizeof(section), "auth.signIn.%s", name);
-  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", section);
-  if (!check_known(c, section, v, keys, count)) return false;
-  *out = v;
-  return true;
-}
-
-static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth, femu_profile_t *profile) {
-  const femu_json_val_t *client = member(auth, "client");
-  if (client != NULL) {
-    static const char *const client_keys[] = {"permissions"};
-    if (client->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.client must be an object");
-    if (!check_known(c, "auth.client", client, client_keys, COUNT_OF(client_keys))) return false;
-    const femu_json_val_t *permissions = member(client, "permissions");
-    if (permissions != NULL) {
-      static const char *const permission_keys[] = {"disabledUserSignup", "disabledUserDeletion"};
-      if (permissions->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.client.permissions must be an object");
-      if (!check_known(c, "auth.client.permissions", permissions, permission_keys, COUNT_OF(permission_keys))) return false;
-      const femu_json_val_t *signup = member(permissions, "disabledUserSignup");
-      const femu_json_val_t *deletion = member(permissions, "disabledUserDeletion");
-      if (signup != NULL && signup->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.client.permissions.disabledUserSignup must be a boolean");
-      if (deletion != NULL && deletion->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.client.permissions.disabledUserDeletion must be a boolean");
-      profile->auth_client_permissions_explicit = true;
-      profile->auth_disable_user_signup = signup != NULL && signup->u.bool_val;
-      profile->auth_disable_user_deletion = deletion != NULL && deletion->u.bool_val;
-    }
+/* `auth.client.permissions` and `auth.signIn`: every shape first, then the test numbers (at most ten E.164 numbers, each
+ * with its code as text), then the switches. */
+static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth) {
+  static const char *const keys[] = {"allowDuplicateEmails", "email", "anonymous", "phoneNumber"};
+  static const char *const email_keys[] = {"enabled", "passwordRequired"};
+  static const char *const anon_keys[] = {"enabled"};
+  static const char *const phone_keys[] = {"enabled", "testPhoneNumbers"};
+  static const char numbers_at[] = "auth.signIn.phoneNumber.testPhoneNumbers: ";
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *sign_in, *email, *anon, *phone, *numbers;
+  bool given, no_signup, no_deletion;
+  if (!read_client_permissions(c, auth, "auth.", &given, &no_signup, &no_deletion)) return false;
+  if (given) {
+    p->auth_client_permissions_explicit = true;
+    p->auth_disable_user_signup = no_signup;
+    p->auth_disable_user_deletion = no_deletion;
   }
-  const femu_json_val_t *sign_in = member(auth, "signIn");
-  if (sign_in != NULL) {
-    static const char *const keys[] = {"allowDuplicateEmails", "email", "anonymous", "phoneNumber"};
-    if (sign_in->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.signIn must be an object");
-    if (!check_known(c, "auth.signIn", sign_in, keys, COUNT_OF(keys))) return false;
-    static const char *const email_keys[] = {"enabled", "passwordRequired"};
-    static const char *const anon_keys[] = {"enabled"};
-    static const char *const phone_keys[] = {"enabled", "testPhoneNumbers"};
-    const femu_json_val_t *email = NULL, *anon = NULL, *phone = NULL;
-    if (!read_auth_signin_member(c, sign_in, "email", email_keys, COUNT_OF(email_keys), &email) ||
-        !read_auth_signin_member(c, sign_in, "anonymous", anon_keys, COUNT_OF(anon_keys), &anon) ||
-        !read_auth_signin_member(c, sign_in, "phoneNumber", phone_keys, COUNT_OF(phone_keys), &phone)) {
-      return false;
-    }
-    if (phone != NULL) {
-      const femu_json_val_t *numbers = member(phone, "testPhoneNumbers");
-      if (numbers != NULL) {
-        static const char k_path[] = "auth.signIn.phoneNumber.testPhoneNumbers";
-        if (numbers->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", k_path);
-        if (!femu_auth_test_phone_count_ok(numbers->u.object_val.count)) {
-          return cfg_fail(c, "%s holds at most ten numbers", k_path);
-        }
-        profile->auth_signin_test_phones_present = true;
-        profile->auth_signin_test_phone_count = 0U;
-        for (size_t i = 0U; i < numbers->u.object_val.count; i++) {
-          femu_slice_t num = numbers->u.object_val.members[i].key;
-          const femu_json_val_t *code = numbers->u.object_val.members[i].value;
-          if (!femu_auth_e164_valid(num.ptr, num.len)) {
-            return cfg_fail_text(c, "auth.signIn.phoneNumber.testPhoneNumbers: ", num, " is not an E.164 number");
-          }
-          if (code->kind != FEMU_JSON_STRING) {
-            return cfg_fail_text(c, "auth.signIn.phoneNumber.testPhoneNumbers: the code of ", num, " is not text");
-          }
-          femu_auth_test_phone_t *dst = &profile->auth_signin_test_phones[profile->auth_signin_test_phone_count++];
-          memcpy(dst->phone, num.ptr, num.len);
-          dst->phone[num.len] = '\0';
-          if (!auth_copy(c, code->u.str_val, &dst->code)) return cfg_fail(c, "out of memory");
-        }
-      }
-    }
-    if (!read_auth_signin_flag(c, email, "auth.signIn.email", "enabled", &profile->auth_signin_email_enabled) ||
-        !read_auth_signin_flag(c, email, "auth.signIn.email", "passwordRequired", &profile->auth_signin_password_required) ||
-        !read_auth_signin_flag(c, anon, "auth.signIn.anonymous", "enabled", &profile->auth_signin_anonymous_enabled) ||
-        !read_auth_signin_flag(c, phone, "auth.signIn.phoneNumber", "enabled", &profile->auth_signin_phone_enabled)) {
-      return false;
-    }
-    const femu_json_val_t *duplicate = member(sign_in, "allowDuplicateEmails");
-    if (duplicate != NULL) {
-      if (duplicate->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.signIn.allowDuplicateEmails must be a boolean");
-      profile->auth_duplicate_emails_configured = duplicate->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
-    }
+  if (!READ_SETTINGS(c, auth, "auth.", CFG_OBJECT("signIn", keys, &sign_in)) ||
+      !READ_SETTINGS(c, sign_in, "auth.signIn.", CFG_OBJECT("email", email_keys, &email),
+                     CFG_OBJECT("anonymous", anon_keys, &anon), CFG_OBJECT("phoneNumber", phone_keys, &phone)) ||
+      !READ_SETTINGS(c, phone, "auth.signIn.phoneNumber.",
+                     {.name = "testPhoneNumbers", .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .out = &numbers})) {
+    return false;
   }
-  return true;
+  size_t count = numbers != NULL ? numbers->u.object_val.count : 0U;
+  if (!femu_auth_test_phone_count_ok(count)) {
+    return cfg_fail(c, "auth.signIn.phoneNumber.testPhoneNumbers holds at most ten numbers");
+  }
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t num = numbers->u.object_val.members[i].key;
+    const femu_json_val_t *code = numbers->u.object_val.members[i].value;
+    if (!femu_auth_e164_valid(num.ptr, num.len)) return cfg_fail_text(c, numbers_at, num, " is not an E.164 number");
+    if (code->kind != FEMU_JSON_STRING) {
+      return cfg_fail_text(c, "auth.signIn.phoneNumber.testPhoneNumbers: the code of ", num, " is not text");
+    }
+    memcpy(p->auth_signin_test_phones[i].phone, num.ptr, num.len);
+    p->auth_signin_test_phones[i].phone[num.len] = '\0';
+    if (!auth_copy(c, code->u.str_val, &p->auth_signin_test_phones[i].code)) return cfg_fail(c, "out of memory");
+  }
+  if (numbers != NULL) {
+    p->auth_signin_test_phones_present = true;
+    p->auth_signin_test_phone_count = (uint8_t)count;
+  }
+  return READ_SETTINGS(c, email, "auth.signIn.email.", CFG_SWITCH("enabled", &p->auth_signin_email_enabled),
+                       CFG_SWITCH("passwordRequired", &p->auth_signin_password_required)) &&
+         READ_SETTINGS(c, anon, "auth.signIn.anonymous.", CFG_SWITCH("enabled", &p->auth_signin_anonymous_enabled)) &&
+         READ_SETTINGS(c, phone, "auth.signIn.phoneNumber.", CFG_SWITCH("enabled", &p->auth_signin_phone_enabled)) &&
+         READ_SETTINGS(c, sign_in, "auth.signIn.", CFG_SWITCH("allowDuplicateEmails", &p->auth_duplicate_emails_configured));
 }
 
 static bool read_auth_pw_policy_obj(cfg_ctx_t *c, const femu_json_val_t *policy, const char *path,
@@ -2080,175 +1991,120 @@ static bool read_auth_password_policy(cfg_ctx_t *c, const femu_json_val_t *polic
   return true;
 }
 
-static bool valid_override_ns_id(cfg_ctx_t *c, femu_slice_t s, const char *path) {
-  if (!femu_config_override_id(s.ptr, s.len)) return cfg_fail(c, "%s must be a non-empty project or tenant ID", path);
-  return true;
+_Static_assert(offsetof(femu_auth_config_override_t, project_id) == offsetof(femu_auth_pw_override_t, project_id) &&
+                   offsetof(femu_auth_config_override_t, tenant_id) == offsetof(femu_auth_pw_override_t, tenant_id),
+               "read_override_namespace reads the namespace of both kinds of row");
+
+/* The namespace of the override entry at `path`, into row `i` of `rows` (`row` bytes each, the ones before it read):
+ * its keys, the project and the optional tenant, and that no earlier entry names the same. `at_root` tells whether it
+ * is the default project. */
+static bool read_override_namespace(cfg_ctx_t *c, const femu_json_val_t *entry, const char *path, const char *const keys[3],
+                                    const char *repeated, void *rows, size_t row, size_t i, bool *at_root) {
+  if (entry->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", path);
+  if (!check_known(c, path, entry, keys, 3U)) return false;
+  const cfg_setting_t parts[2] = {{.name = "projectId", .type = CFG_VALUE, .want = FEMU_JSON_STRING, .wrong = "must be a string",
+                                   .missing = "must be a string"},
+                                  {.name = "tenantId", .type = CFG_VALUE, .want = FEMU_JSON_STRING,
+                                   .wrong = "must be a non-empty string"}};
+  const size_t project_at = offsetof(femu_auth_pw_override_t, project_id), tenant_at = offsetof(femu_auth_pw_override_t, tenant_id);
+  uint8_t *bytes = (uint8_t *)rows;
+  femu_slice_t id[2];
+  char prefix[96];
+  (void)snprintf(prefix, sizeof(prefix), "%s.", path);
+  for (size_t part = 0U; part < 2U; part++) {
+    const femu_json_val_t *v;
+    cfg_setting_t setting = parts[part];
+    setting.out = &v;
+    if (!read_settings(c, entry, prefix, &setting, 1U)) return false;
+    id[part] = v != NULL ? v->u.str_val : femu_slice_from_bytes(NULL, 0U);
+    if (v != NULL && !femu_config_override_id(id[part].ptr, id[part].len)) {
+      return cfg_fail(c, "%s%s must be a non-empty project or tenant ID", prefix, setting.name);
+    }
+  }
+  for (size_t j = 0U; j < i; j++) {
+    const femu_slice_t *project = (const femu_slice_t *)(const void *)(bytes + j * row + project_at);
+    const femu_slice_t *tenant = (const femu_slice_t *)(const void *)(bytes + j * row + tenant_at);
+    if (femu_config_same_namespace(project->ptr, project->len, tenant->ptr, tenant->len, id[0].ptr, id[0].len, id[1].ptr, id[1].len)) {
+      return cfg_fail(c, "duplicate %s namespace at %s", repeated, path);
+    }
+  }
+  femu_slice_t root = c->cfg->auth_project.len > 0U ? c->cfg->auth_project : femu_slice_from_cstr("demo-app");
+  *at_root = femu_config_same(id[0].ptr, id[0].len, root.ptr, root.len);
+  femu_slice_t *own_tenant = (femu_slice_t *)(void *)(bytes + i * row + tenant_at);
+  *own_tenant = id[1];
+  return (auth_copy(c, id[0], (femu_slice_t *)(void *)(bytes + i * row + project_at)) &&
+          (id[1].len == 0U || auth_copy(c, id[1], own_tenant))) ||
+         cfg_fail(c, "out of memory");
 }
 
-static bool read_auth_config_overrides(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_t *p,
-                                       femu_slice_t default_project) {
+/* `auth.configOverrides`: what each project or tenant changes of `auth.client.permissions` and improvedEmailPrivacy. */
+static bool read_auth_config_overrides(cfg_ctx_t *c, const femu_json_val_t *v) {
+  static const char *const keys[3] = {"projectId", "tenantId", "config"};
+  static const char *const config_keys[] = {"client", "improvedEmailPrivacy"};
+  femu_profile_t *p = &c->cfg->profile;
   if (v->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "auth.configOverrides must be an array");
   size_t count = v->u.array_val.count;
-  if (count == 0U) {
-    p->auth_config_overrides = NULL;
-    p->auth_config_override_count = 0U;
-    return true;
-  }
-  femu_arena_t *arena = auth_arena(c);
-  femu_auth_config_override_t *rows =
-      arena != NULL ? (femu_auth_config_override_t *)femu_arena_alloc(arena, count * sizeof(*rows)) : NULL;
-  if (rows == NULL) return cfg_fail(c, "out of memory");
-  static const char *const k_entry_keys[] = {"projectId", "tenantId", "config"};
-  static const char *const k_cfg_keys[] = {"client", "improvedEmailPrivacy"};
-  static const char *const k_client_keys[] = {"permissions"};
-  static const char *const k_perm_keys[] = {"disabledUserSignup", "disabledUserDeletion"};
+  if (count == 0U) return true;
+  femu_auth_config_override_t *rows = (femu_auth_config_override_t *)auth_rows(c, count, sizeof(*rows));
+  if (rows == NULL) return false;
   for (size_t i = 0U; i < count; i++) {
-    char epath[96];
-    (void)snprintf(epath, sizeof(epath), "auth.configOverrides[%zu]", i);
-    const femu_json_val_t *entry = &v->u.array_val.items[i];
-    if (entry->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", epath);
-    if (!check_known(c, epath, entry, k_entry_keys, COUNT_OF(k_entry_keys))) return false;
-    const femu_json_val_t *jp = member(entry, "projectId");
-    if (jp == NULL || jp->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.projectId must be a string", epath);
-    char ppath[128];
-    (void)snprintf(ppath, sizeof(ppath), "%s.projectId", epath);
-    if (!valid_override_ns_id(c, jp->u.str_val, ppath)) return false;
-    femu_slice_t tenant_id = femu_slice_from_bytes(NULL, 0U);
-    const femu_json_val_t *jt = member(entry, "tenantId");
-    if (jt != NULL) {
-      if (jt->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.tenantId must be a non-empty string", epath);
-      char tpath[128];
-      (void)snprintf(tpath, sizeof(tpath), "%s.tenantId", epath);
-      if (!valid_override_ns_id(c, jt->u.str_val, tpath)) return false;
-      tenant_id = jt->u.str_val;
+    const femu_json_val_t *entry = &v->u.array_val.items[i], *config;
+    femu_auth_config_override_t *row = &rows[i];
+    char path[96], prefix[128];
+    bool at_root;
+    (void)snprintf(path, sizeof(path), "auth.configOverrides[%zu]", i);
+    (void)snprintf(prefix, sizeof(prefix), "%s.", path);
+    if (!read_override_namespace(c, entry, path, keys, "Auth config", rows, sizeof(*rows), i, &at_root) ||
+        !READ_SETTINGS(c, entry, prefix,
+                       {.name = "config", .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .missing = "is required",
+                        .keys = config_keys, .key_count = COUNT_OF(config_keys), .out = &config})) {
+      return false;
     }
-    for (size_t j = 0U; j < i; j++) {
-      if (femu_config_same(rows[j].project_id.ptr, rows[j].project_id.len, jp->u.str_val.ptr, jp->u.str_val.len) && femu_config_same(rows[j].tenant_id.ptr, rows[j].tenant_id.len, tenant_id.ptr, tenant_id.len)) {
-        return cfg_fail(c, "duplicate Auth config namespace at %s", epath);
-      }
+    (void)snprintf(prefix, sizeof(prefix), "%s.config.", path);
+    row->improved_email_privacy = false;
+    if (!read_client_permissions(c, config, prefix, &row->has_client_permissions, &row->disabled_user_signup,
+                                 &row->disabled_user_deletion) ||
+        !READ_SETTINGS(c, config, prefix,
+                       {.name = "improvedEmailPrivacy", .type = CFG_FLAG, .out = &row->improved_email_privacy,
+                        .given = &row->has_improved_email_privacy})) {
+      return false;
     }
-    const femu_json_val_t *jcfg = member(entry, "config");
-    if (jcfg == NULL) return cfg_fail(c, "%s.config is required", epath);
-    char cfgpath[128];
-    (void)snprintf(cfgpath, sizeof(cfgpath), "%s.config", epath);
-    if (jcfg->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", cfgpath);
-    if (!check_known(c, cfgpath, jcfg, k_cfg_keys, COUNT_OF(k_cfg_keys))) return false;
-    bool has_client_perms = false;
-    bool dis_signup = false;
-    bool dis_del = false;
-    const femu_json_val_t *jclient = member(jcfg, "client");
-    if (jclient != NULL) {
-      char clpath[144];
-      (void)snprintf(clpath, sizeof(clpath), "%s.client", cfgpath);
-      if (jclient->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", clpath);
-      if (!check_known(c, clpath, jclient, k_client_keys, COUNT_OF(k_client_keys))) return false;
-      const femu_json_val_t *jperm = member(jclient, "permissions");
-      if (jperm != NULL) {
-        char pmpath[160];
-        (void)snprintf(pmpath, sizeof(pmpath), "%s.permissions", clpath);
-        if (jperm->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", pmpath);
-        if (!check_known(c, pmpath, jperm, k_perm_keys, COUNT_OF(k_perm_keys))) return false;
-        const femu_json_val_t *jds = member(jperm, "disabledUserSignup");
-        if (jds != NULL) {
-          if (jds->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.disabledUserSignup must be a boolean", pmpath);
-          dis_signup = jds->u.bool_val;
-        }
-        const femu_json_val_t *jdd = member(jperm, "disabledUserDeletion");
-        if (jdd != NULL) {
-          if (jdd->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.disabledUserDeletion must be a boolean", pmpath);
-          dis_del = jdd->u.bool_val;
-        }
-        has_client_perms = true;
-      }
+    if (!femu_auth_override_config_nonempty((uint8_t)row->has_client_permissions, (uint8_t)row->has_improved_email_privacy)) {
+      return cfg_fail(c, "%s.config must specify client.permissions or improvedEmailPrivacy", path);
     }
-    bool has_privacy = false;
-    bool privacy = false;
-    const femu_json_val_t *jpriv = member(jcfg, "improvedEmailPrivacy");
-    if (jpriv != NULL) {
-      if (jpriv->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.improvedEmailPrivacy must be a boolean", cfgpath);
-      has_privacy = true;
-      privacy = jpriv->u.bool_val;
+    if (femu_auth_override_duplicates_root(at_root, row->tenant_id.len > 0U, p->auth_client_permissions_explicit,
+                                           row->has_client_permissions, p->auth_improved_email_privacy_explicit,
+                                           row->has_improved_email_privacy)) {
+      return cfg_fail(c, "auth config override at %s duplicates explicitly configured default-project settings", path);
     }
-    if (!femu_auth_override_config_nonempty(has_client_perms ? 1U : 0U, has_privacy ? 1U : 0U)) {
-      return cfg_fail(c, "%s must specify client.permissions or improvedEmailPrivacy", cfgpath);
-    }
-    if (femu_auth_override_duplicates_root(
-            femu_config_same(jp->u.str_val.ptr, jp->u.str_val.len, default_project.ptr, default_project.len), tenant_id.len > 0U,
-            p->auth_client_permissions_explicit, has_client_perms,
-            p->auth_improved_email_privacy_explicit, has_privacy)) {
-      return cfg_fail(c, "auth config override at %s duplicates explicitly configured default-project settings", epath);
-    }
-    if (!auth_copy(c, jp->u.str_val, &rows[i].project_id)) return cfg_fail(c, "out of memory");
-    if (tenant_id.len > 0U) {
-      if (!auth_copy(c, tenant_id, &rows[i].tenant_id)) return cfg_fail(c, "out of memory");
-    } else {
-      rows[i].tenant_id = femu_slice_from_bytes(NULL, 0U);
-    }
-    rows[i].has_client_permissions = has_client_perms;
-    rows[i].disabled_user_signup = dis_signup;
-    rows[i].disabled_user_deletion = dis_del;
-    rows[i].has_improved_email_privacy = has_privacy;
-    rows[i].improved_email_privacy = privacy;
   }
   p->auth_config_overrides = rows;
   p->auth_config_override_count = count;
   return true;
 }
 
-static bool read_auth_password_policy_overrides(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_t *p,
-                                                femu_slice_t default_project) {
+/* `auth.passwordPolicyOverrides`: the password policy of each project or tenant. */
+static bool read_auth_password_policy_overrides(cfg_ctx_t *c, const femu_json_val_t *v) {
+  static const char *const keys[3] = {"projectId", "tenantId", "passwordPolicy"};
+  femu_profile_t *p = &c->cfg->profile;
   if (v->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "auth.passwordPolicyOverrides must be an array");
   size_t count = v->u.array_val.count;
-  if (count == 0U) {
-    p->auth_pw_overrides = NULL;
-    p->auth_pw_override_count = 0U;
-    return true;
-  }
-  femu_arena_t *arena = auth_arena(c);
-  femu_auth_pw_override_t *rows =
-      arena != NULL ? (femu_auth_pw_override_t *)femu_arena_alloc(arena, count * sizeof(*rows)) : NULL;
-  if (rows == NULL) return cfg_fail(c, "out of memory");
-  static const char *const k_entry_keys[] = {"projectId", "tenantId", "passwordPolicy"};
+  if (count == 0U) return true;
+  femu_auth_pw_override_t *rows = (femu_auth_pw_override_t *)auth_rows(c, count, sizeof(*rows));
+  if (rows == NULL) return false;
   for (size_t i = 0U; i < count; i++) {
-    char epath[96];
-    (void)snprintf(epath, sizeof(epath), "auth.passwordPolicyOverrides[%zu]", i);
     const femu_json_val_t *entry = &v->u.array_val.items[i];
-    if (entry->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", epath);
-    if (!check_known(c, epath, entry, k_entry_keys, COUNT_OF(k_entry_keys))) return false;
-    const femu_json_val_t *jp = member(entry, "projectId");
-    if (jp == NULL || jp->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.projectId must be a string", epath);
-    char ppath[128];
-    (void)snprintf(ppath, sizeof(ppath), "%s.projectId", epath);
-    if (!valid_override_ns_id(c, jp->u.str_val, ppath)) return false;
-    femu_slice_t tenant_id = femu_slice_from_bytes(NULL, 0U);
-    const femu_json_val_t *jt = member(entry, "tenantId");
-    if (jt != NULL) {
-      if (jt->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.tenantId must be a non-empty string", epath);
-      char tpath[128];
-      (void)snprintf(tpath, sizeof(tpath), "%s.tenantId", epath);
-      if (!valid_override_ns_id(c, jt->u.str_val, tpath)) return false;
-      tenant_id = jt->u.str_val;
-    }
-    for (size_t j = 0U; j < i; j++) {
-      if (femu_config_same(rows[j].project_id.ptr, rows[j].project_id.len, jp->u.str_val.ptr, jp->u.str_val.len) && femu_config_same(rows[j].tenant_id.ptr, rows[j].tenant_id.len, tenant_id.ptr, tenant_id.len)) {
-        return cfg_fail(c, "duplicate password policy namespace at %s", epath);
-      }
-    }
-    if (femu_auth_pw_override_ambiguous(femu_config_same(jp->u.str_val.ptr, jp->u.str_val.len, default_project.ptr, default_project.len), tenant_id.len > 0U,
-                                        p->auth_password_policy_present)) {
+    char path[96], policy_path[144];
+    bool at_root;
+    (void)snprintf(path, sizeof(path), "auth.passwordPolicyOverrides[%zu]", i);
+    (void)snprintf(policy_path, sizeof(policy_path), "%s.passwordPolicy", path);
+    if (!read_override_namespace(c, entry, path, keys, "password policy", rows, sizeof(*rows), i, &at_root)) return false;
+    if (femu_auth_pw_override_ambiguous(at_root, rows[i].tenant_id.len > 0U, p->auth_password_policy_present)) {
       return cfg_fail(c, "auth.passwordPolicy and a default-project passwordPolicyOverrides entry are ambiguous");
     }
-    const femu_json_val_t *jpol = member(entry, "passwordPolicy");
-    if (jpol == NULL) return cfg_fail(c, "%s.passwordPolicy is required", epath);
-    char polpath[144];
-    (void)snprintf(polpath, sizeof(polpath), "%s.passwordPolicy", epath);
-    if (!read_auth_pw_policy_obj(c, jpol, polpath, &rows[i].policy)) return false;
-    if (!auth_copy(c, jp->u.str_val, &rows[i].project_id)) return cfg_fail(c, "out of memory");
-    if (tenant_id.len > 0U) {
-      if (!auth_copy(c, tenant_id, &rows[i].tenant_id)) return cfg_fail(c, "out of memory");
-    } else {
-      rows[i].tenant_id = femu_slice_from_bytes(NULL, 0U);
-    }
+    const femu_json_val_t *policy = member(entry, "passwordPolicy");
+    if (policy == NULL) return cfg_fail(c, "%s is required", policy_path);
+    if (!read_auth_pw_policy_obj(c, policy, policy_path, &rows[i].policy)) return false;
   }
   p->auth_pw_overrides = rows;
   p->auth_pw_override_count = count;
@@ -2371,62 +2227,49 @@ static bool read_protobuf_duration(cfg_ctx_t *c, const femu_json_val_t *v, const
   return true;
 }
 
-static bool read_auth_quota(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_t *p) {
-  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.quota must be an object");
-  static const char *const k_keys[] = {"signUpQuotaConfig"};
-  if (!check_known(c, "auth.quota", v, k_keys, COUNT_OF(k_keys))) return false;
+/* `auth.quota.signUpQuotaConfig`: a decimal int64 as text, a start time and a duration, all required. */
+static bool read_auth_quota(cfg_ctx_t *c, const femu_json_val_t *auth) {
+  static const char *const keys[] = {"signUpQuotaConfig"};
+  static const char *const config_keys[] = {"quota", "startTime", "quotaDuration"};
+  static const char at[] = "auth.quota.signUpQuotaConfig.";
+  static const char quota_rule[] = "must be a non-negative decimal int64 string";
+  static const char start_rule[] = "must be an RFC3339 string";
+  femu_profile_t *p = &c->cfg->profile;
+  const femu_json_val_t *quota, *config, *value, *start;
+  if (!READ_SETTINGS(c, auth, "auth.", CFG_OBJECT("quota", keys, &quota))) return false;
+  if (quota == NULL) return true;
   p->auth_signup_quota_explicit = true;
-  p->auth_signup_quota_present = false;
-  const femu_json_val_t *q = member(v, "signUpQuotaConfig");
-  if (q == NULL || q->kind == FEMU_JSON_NULL) return true;
-  if (q->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.quota.signUpQuotaConfig must be an object or null");
-  static const char *const k_sub[] = {"quota", "startTime", "quotaDuration"};
-  if (!check_known(c, "auth.quota.signUpQuotaConfig", q, k_sub, COUNT_OF(k_sub))) return false;
-  const femu_json_val_t *jq = member(q, "quota");
-  bool q_ok = jq != NULL && jq->kind == FEMU_JSON_STRING && jq->u.str_val.len > 0U;
-  uint64_t q_num = 0ULL;
-  for (size_t i = 0U; q_ok && i < jq->u.str_val.len; i++) {
-    uint8_t ch = jq->u.str_val.ptr[i];
-    if (ch < '0' || ch > '9') {
-      q_ok = false;
-      break;
-    }
-    uint64_t d = (uint64_t)(ch - '0');
-    if (!femu_auth_quota_int64_digit_ok(q_num, d)) {
-      q_ok = false;
-      break;
-    }
-    q_num = q_num * 10ULL + d;
-  }
-  if (!q_ok) return cfg_fail(c, "auth.quota.signUpQuotaConfig.quota must be a non-negative decimal int64 string");
-  const femu_json_val_t *jstart = member(q, "startTime");
-  if (jstart == NULL || jstart->kind != FEMU_JSON_STRING) {
-    return cfg_fail(c, "auth.quota.signUpQuotaConfig.startTime must be an RFC3339 string");
-  }
-  femu_i128_t start_ns;
-  size_t at = 0U;
-  if (femu_parse_rfc3339(jstart->u.str_val, &start_ns, &at) != FEMU_CLOCK_OK) {
-    return cfg_fail(c, "auth.quota.signUpQuotaConfig.startTime: invalid RFC 3339 timestamp at byte %zu: expected %s",
-                    at, femu_rfc3339_expected(jstart->u.str_val, at));
-  }
-  const femu_json_val_t *jdur = member(q, "quotaDuration");
-  if (jdur == NULL) return cfg_fail(c, "auth.quota.signUpQuotaConfig.quotaDuration is required");
-  femu_i128_t duration_ns = femu_i128_zero();
-  if (!read_protobuf_duration(c, jdur, "auth.quota.signUpQuotaConfig.quotaDuration", &duration_ns)) {
+  if (!READ_SETTINGS(c, quota, "auth.quota.",
+                     {.name = "signUpQuotaConfig", .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .null_absent = true,
+                      .wrong = "must be an object or null", .keys = config_keys, .key_count = COUNT_OF(config_keys),
+                      .out = &config})) {
     return false;
   }
-  femu_arena_t *owned = auth_arena(c);
-  if (owned == NULL) return cfg_fail(c, "out of memory");
-  uint8_t *qcopy = (uint8_t *)femu_arena_alloc(owned, jq->u.str_val.len + 1U);
-  if (qcopy == NULL) return cfg_fail(c, "out of memory");
-  memcpy(qcopy, jq->u.str_val.ptr, jq->u.str_val.len);
-  qcopy[jq->u.str_val.len] = '\0';
+  if (config == NULL) return true;
+  if (!READ_SETTINGS(c, config, at,
+                     {.name = "quota", .type = CFG_VALUE, .want = FEMU_JSON_STRING, .wrong = quota_rule, .missing = quota_rule,
+                      .out = &value})) {
+    return false;
+  }
+  femu_slice_t text = value->u.str_val;
+  if (!femu_svc_decimal_bounded(text.ptr, 0U, text.len, (uint64_t)INT64_MAX, &p->auth_signup_quota_num)) {
+    return cfg_fail(c, "%squota %s", at, quota_rule);
+  }
+  if (!READ_SETTINGS(c, config, at,
+                     {.name = "startTime", .type = CFG_VALUE, .want = FEMU_JSON_STRING, .wrong = start_rule, .missing = start_rule,
+                      .out = &start})) {
+    return false;
+  }
+  size_t byte = 0U;
+  if (femu_parse_rfc3339(start->u.str_val, &p->auth_signup_quota_start, &byte) != FEMU_CLOCK_OK) {
+    return cfg_fail(c, "%sstartTime: invalid RFC 3339 timestamp at byte %zu: expected %s", at, byte,
+                    femu_rfc3339_expected(start->u.str_val, byte));
+  }
+  const femu_json_val_t *duration = member(config, "quotaDuration");
+  if (duration == NULL) return cfg_fail(c, "%squotaDuration is required", at);
+  if (!read_protobuf_duration(c, duration, "auth.quota.signUpQuotaConfig.quotaDuration", &p->auth_signup_quota_duration)) return false;
   p->auth_signup_quota_present = true;
-  p->auth_signup_quota_value = femu_slice_from_bytes(qcopy, jq->u.str_val.len);
-  p->auth_signup_quota_num = q_num;
-  p->auth_signup_quota_start = start_ns;
-  p->auth_signup_quota_duration = duration_ns;
-  return true;
+  return auth_copy(c, text, &p->auth_signup_quota_value) || cfg_fail(c, "out of memory");
 }
 
 static bool read_auth_quota_simulation(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_t *p) {
@@ -2486,276 +2329,153 @@ static bool read_auth_quota_simulation(cfg_ctx_t *c, const femu_json_val_t *v, f
   return true;
 }
 
-static bool dup_arena_slice(femu_arena_t *arena, femu_slice_t src, femu_slice_t *dst) {
-  if (src.len == 0U) {
-    *dst = femu_slice_from_bytes(NULL, 0U);
-    return true;
-  }
-  uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, src.len);
-  if (copy == NULL) return false;
-  memcpy(copy, src.ptr, src.len);
-  *dst = femu_slice_from_bytes(copy, src.len);
-  return true;
-}
-
-static bool read_auth_blocking_trigger(cfg_ctx_t *c, const femu_json_val_t *v, const char *path,
-                                       bool *out_present, femu_slice_t *out_fn, femu_slice_t *out_region) {
-  static const char *const k_trigger_keys[] = {"function", "region"};
-  *out_present = false;
-  *out_fn = femu_slice_from_bytes(NULL, 0U);
-  *out_region = femu_slice_from_bytes(NULL, 0U);
-  if (v->kind == FEMU_JSON_NULL) return true;
-  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object or null", path);
-  if (!check_known(c, path, v, k_trigger_keys, COUNT_OF(k_trigger_keys))) return false;
-  const femu_json_val_t *fn = member(v, "function");
-  if (fn == NULL || fn->kind != FEMU_JSON_STRING || !femu_config_u64_within(fn->u.str_val.len, 1U, SIZE_MAX)) {
-    return cfg_fail(c, "%s.function must be a non-empty string", path);
-  }
-  const femu_json_val_t *reg = member(v, "region");
-  if (reg != NULL && (reg->kind != FEMU_JSON_STRING || !femu_config_u64_within(reg->u.str_val.len, 1U, SIZE_MAX))) {
-    return cfg_fail(c, "%s.region must be a non-empty string", path);
-  }
-  femu_arena_t *owned = auth_arena(c);
-  if (owned == NULL || !dup_arena_slice(owned, fn->u.str_val, out_fn) ||
-      (reg != NULL && !dup_arena_slice(owned, reg->u.str_val, out_region))) {
-    return cfg_fail(c, "%s: out of memory", path);
-  }
-  *out_present = true;
-  return true;
-}
-
-static bool read_auth_blocking_functions(cfg_ctx_t *c, const femu_json_val_t *blocking, femu_profile_t *p) {
-  static const char *const k_blocking_keys[] = {"triggers", "forwardInboundCredentials"};
-  static const char *const k_trigger_event_keys[] = {"beforeCreate", "beforeSignIn"};
-  static const char *const k_forward_keys[] = {"idToken", "accessToken", "refreshToken"};
-  if (blocking->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.blockingFunctions must be an object");
-  if (!check_known(c, "auth.blockingFunctions", blocking, k_blocking_keys, COUNT_OF(k_blocking_keys))) return false;
-
-  bool triggers_present = false;
-  bool bc_present = false, bsi_present = false;
-  femu_slice_t bc_fn = femu_slice_from_bytes(NULL, 0U), bc_reg = femu_slice_from_bytes(NULL, 0U);
-  femu_slice_t bsi_fn = femu_slice_from_bytes(NULL, 0U), bsi_reg = femu_slice_from_bytes(NULL, 0U);
-  const femu_json_val_t *triggers = member(blocking, "triggers");
-  if (triggers != NULL) {
-    if (triggers->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.blockingFunctions.triggers must be an object");
-    if (!check_known(c, "auth.blockingFunctions.triggers", triggers, k_trigger_event_keys,
-                     COUNT_OF(k_trigger_event_keys))) {
-      return false;
-    }
-    const femu_json_val_t *bc = member(triggers, "beforeCreate");
-    if (bc != NULL && !read_auth_blocking_trigger(c, bc, "auth.blockingFunctions.triggers.beforeCreate", &bc_present,
-                                                  &bc_fn, &bc_reg)) {
-      return false;
-    }
-    const femu_json_val_t *bsi = member(triggers, "beforeSignIn");
-    if (bsi != NULL && !read_auth_blocking_trigger(c, bsi, "auth.blockingFunctions.triggers.beforeSignIn", &bsi_present,
-                                                   &bsi_fn, &bsi_reg)) {
-      return false;
-    }
-    triggers_present = true;
-  }
-
-  bool forward_present = false;
-  bool id_token = false, access_token = false, refresh_token = false;
-  const femu_json_val_t *fwd = member(blocking, "forwardInboundCredentials");
-  if (fwd != NULL) {
-    if (fwd->kind != FEMU_JSON_OBJECT) {
-      return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials must be an object");
-    }
-    if (!check_known(c, "auth.blockingFunctions.forwardInboundCredentials", fwd, k_forward_keys,
-                     COUNT_OF(k_forward_keys))) {
-      return false;
-    }
-    const femu_json_val_t *jid = member(fwd, "idToken");
-    if (jid != NULL) {
-      if (jid->kind != FEMU_JSON_BOOL) {
-        return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials.idToken must be a boolean");
-      }
-      id_token = jid->u.bool_val;
-    }
-    const femu_json_val_t *jacc = member(fwd, "accessToken");
-    if (jacc != NULL) {
-      if (jacc->kind != FEMU_JSON_BOOL) {
-        return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials.accessToken must be a boolean");
-      }
-      access_token = jacc->u.bool_val;
-    }
-    const femu_json_val_t *jref = member(fwd, "refreshToken");
-    if (jref != NULL) {
-      if (jref->kind != FEMU_JSON_BOOL) {
-        return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials.refreshToken must be a boolean");
-      }
-      refresh_token = jref->u.bool_val;
-    }
-    if (!femu_auth_blocking_forward_ok(p->auth_forward_inbound_credentials ? 1U : 0U, id_token ? 1U : 0U,
-                                       access_token ? 1U : 0U, refresh_token ? 1U : 0U)) {
-      return cfg_fail(c,
-                      "auth.blockingFunctions.forwardInboundCredentials cannot enable a token while "
-                      "auth.forwardInboundCredentials is false");
-    }
-    forward_present = true;
-  }
-
-  p->auth_blocking_functions_configured = true;
-  p->auth_blocking_triggers_present = triggers_present;
-  p->auth_blocking_before_create_present = bc_present;
-  p->auth_blocking_before_create_function = bc_fn;
-  p->auth_blocking_before_create_region = bc_reg;
-  p->auth_blocking_before_sign_in_present = bsi_present;
-  p->auth_blocking_before_sign_in_function = bsi_fn;
-  p->auth_blocking_before_sign_in_region = bsi_reg;
-  p->auth_blocking_forward_present = forward_present;
-  p->auth_blocking_forward_id_token = id_token;
-  p->auth_blocking_forward_access_token = access_token;
-  p->auth_blocking_forward_refresh_token = refresh_token;
-  return true;
-}
-
-static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *scratch) {
+/* `auth.blockingFunctions`: at most one `{"function": "<name>", "region"?: "<region>"}` (or null for none) per event, and
+ * the credentials forwarded to them, which cannot give more than auth.forwardInboundCredentials. */
+static bool read_auth_blocking_functions(cfg_ctx_t *c, const femu_json_val_t *auth) {
+  static const char *const keys[] = {"triggers", "forwardInboundCredentials"};
+  static const char *const event_keys[] = {"beforeCreate", "beforeSignIn"};
+  static const char *const trigger_keys[] = {"function", "region"};
+  static const char *const forward_keys[] = {"idToken", "accessToken", "refreshToken"};
+  static const char at[] = "auth.blockingFunctions.", rule[] = "must be a non-empty string";
   femu_profile_t *p = &c->cfg->profile;
-  const femu_json_val_t *a = member(root, "auth");
+  const femu_json_val_t *blocking, *triggers, *forward;
+  bool id = false, access = false, refresh = false;
+  if (!READ_SETTINGS(c, auth, "auth.", CFG_OBJECT("blockingFunctions", keys, &blocking))) return false;
+  if (blocking == NULL) return true;
+  if (!READ_SETTINGS(c, blocking, at, CFG_OBJECT("triggers", event_keys, &triggers))) return false;
+  p->auth_blocking_functions_configured = true;
+  p->auth_blocking_triggers_present = triggers != NULL;
+  struct {
+    bool *present;
+    femu_slice_t *function, *region;
+  } const events[] = {{&p->auth_blocking_before_create_present, &p->auth_blocking_before_create_function,
+                       &p->auth_blocking_before_create_region},
+                      {&p->auth_blocking_before_sign_in_present, &p->auth_blocking_before_sign_in_function,
+                       &p->auth_blocking_before_sign_in_region}};
+  for (size_t i = 0U; i < COUNT_OF(events); i++) {
+    const femu_json_val_t *trigger;
+    femu_slice_t function, region;
+    char prefix[96];
+    (void)snprintf(prefix, sizeof(prefix), "%striggers.%s.", at, event_keys[i]);
+    if (!READ_SETTINGS(c, triggers, "auth.blockingFunctions.triggers.",
+                       {.name = event_keys[i], .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .null_absent = true,
+                        .wrong = "must be an object or null", .keys = trigger_keys, .key_count = COUNT_OF(trigger_keys),
+                        .out = &trigger, .given = events[i].present})) {
+      return false;
+    }
+    *events[i].function = *events[i].region = femu_slice_from_bytes(NULL, 0U);
+    if (trigger == NULL) continue;
+    if (!READ_SETTINGS(c, trigger, prefix, {.name = "function", .type = CFG_TEXT, .wrong = rule, .missing = rule, .out = &function},
+                       {.name = "region", .type = CFG_TEXT, .wrong = rule, .out = &region})) {
+      return false;
+    }
+    if (!auth_copy(c, function, events[i].function) || (region.len != 0U && !auth_copy(c, region, events[i].region))) {
+      return cfg_fail(c, "%striggers.%s: out of memory", at, event_keys[i]);
+    }
+  }
+  if (!READ_SETTINGS(c, blocking, at, CFG_OBJECT("forwardInboundCredentials", forward_keys, &forward)) ||
+      !READ_SETTINGS(c, forward, "auth.blockingFunctions.forwardInboundCredentials.", CFG_BOOL("idToken", &id),
+                     CFG_BOOL("accessToken", &access), CFG_BOOL("refreshToken", &refresh))) {
+    return false;
+  }
+  if (!femu_auth_blocking_forward_ok((uint8_t)p->auth_forward_inbound_credentials, (uint8_t)id, (uint8_t)access, (uint8_t)refresh)) {
+    return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials cannot enable a token while "
+                       "auth.forwardInboundCredentials is false");
+  }
+  p->auth_blocking_forward_present = forward != NULL;
+  p->auth_blocking_forward_id_token = id;
+  p->auth_blocking_forward_access_token = access;
+  p->auth_blocking_forward_refresh_token = refresh;
+  return true;
+}
+
+/* The `auth` section, in the reference's order: the first setting that is wrong is the one reported. */
+static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root) {
+  static const char at[] = "auth.";
+  femu_profile_t *p = &c->cfg->profile;
+  bool strict = p->kind == FEMU_PROFILE_STRICT;
+  const femu_json_val_t *a, *signers, *idp, *mt;
+  if (!READ_SETTINGS(c, root, "", CFG_OBJECT("auth", k_auth_keys, &a))) return false;
   if (a == NULL) return true;
-  if (a->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth must be an object");
-  if (!check_known(c, "auth", a, k_auth_keys, COUNT_OF(k_auth_keys))) return false;
-  const femu_json_val_t *signing = member(a, "idTokenSigning");
-  if (signing != NULL) {
-    if (signing->kind != FEMU_JSON_STRING) return cfg_fail(c, "auth.idTokenSigning must be a string");
-    if (femu_config_same(signing->u.str_val.ptr, signing->u.str_val.len, FEMU_WORD("session-rsa"))) {
-      p->id_token_signing_session_rsa = true;
-    } else if (femu_config_same(signing->u.str_val.ptr, signing->u.str_val.len, FEMU_WORD("unsigned-emulator"))) {
-      p->id_token_signing_session_rsa = false;
-    } else {
-      char quoted[160];
-      debug_quote(signing->u.str_val, quoted, sizeof(quoted));
-      return cfg_fail(c, "unknown auth.idTokenSigning %s", quoted);
-    }
+  const femu_json_val_t *api_keys = member(a, "apiKeys"), *providers = member(a, "providers"), *mfa = member(a, "mfa"),
+                        *domains = member(a, "authorizedDomains"), *tenants = member(a, "tenants"),
+                        *policy = member(a, "passwordPolicy"), *totp = member(a, "totp"), *simulation = member(a, "quotaSimulation"),
+                        *config_overrides = member(a, "configOverrides"), *policy_overrides = member(a, "passwordPolicyOverrides");
+  if (!READ_SETTINGS(c, a, at,
+                     {.name = "idTokenSigning", .type = CFG_SECOND, .words = {"unsigned-emulator", "session-rsa", "session-rsa"},
+                      .wrong = "must be a string", .quote_unknown = true, .out = &p->id_token_signing_session_rsa},
+                     CFG_BOOL("requireClientApiKey", &p->auth_require_client_api_key)) ||
+      (api_keys != NULL && !read_auth_api_keys(c, api_keys)) ||
+      !READ_SETTINGS(c, a, at,
+                     {.name = "tenantIdFormat", .type = CFG_SECOND, .words = {"readable", "generated", "generated"},
+                      .wrong = "must be \"readable\" or \"generated\"", .out = &p->auth_tenant_id_format_generated,
+                      .option = CFG_OPTION(FEMU_DEVDEF_AUTH_TENANT_ID_FORMAT)},
+                     {.name = "allowUnsignedCustomTokens", .type = CFG_FLAG, .out = &p->auth_allow_unsigned_custom_tokens,
+                      .option = CFG_OPTION(FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS)},
+                     {.name = "allowUnsignedIdTokens", .type = CFG_FLAG, .out = &p->auth_allow_unsigned_id_tokens,
+                      .option = CFG_OPTION(FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS)},
+                     {.name = "customTokenSigners", .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .out = &signers}) ||
+      (signers != NULL && !read_custom_token_signers(c, signers)) ||
+      !READ_SETTINGS(c, a, at, {.name = "idpSigners", .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .out = &idp}) ||
+      (idp != NULL && !read_idp_signers(c, idp)) || !read_idp_assertions(c, a, idp != NULL)) {
+    return false;
   }
-  const femu_json_val_t *req_key = member(a, "requireClientApiKey");
-  if (req_key != NULL) {
-    if (req_key->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.requireClientApiKey must be a boolean");
-    p->auth_require_client_api_key = req_key->u.bool_val;
-  }
-  const femu_json_val_t *keys = member(a, "apiKeys");
-  if (keys != NULL && !read_auth_api_keys(c, keys)) return false;
-  const femu_json_val_t *tenant_fmt = member(a, "tenantIdFormat");
-  if (tenant_fmt != NULL) {
-    if (tenant_fmt->kind == FEMU_JSON_STRING &&
-        femu_config_same(tenant_fmt->u.str_val.ptr, tenant_fmt->u.str_val.len, FEMU_WORD("readable"))) {
-      p->auth_tenant_id_format_generated = false;
-    } else if (tenant_fmt->kind == FEMU_JSON_STRING &&
-               femu_config_same(tenant_fmt->u.str_val.ptr, tenant_fmt->u.str_val.len, FEMU_WORD("generated"))) {
-      p->auth_tenant_id_format_generated = true;
-    } else {
-      return cfg_fail(c, "auth.tenantIdFormat must be \"readable\" or \"generated\"");
-    }
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_TENANT_ID_FORMAT;
-  }
-  const femu_json_val_t *allow_custom = member(a, "allowUnsignedCustomTokens");
-  if (allow_custom != NULL) {
-    if (allow_custom->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.allowUnsignedCustomTokens must be a boolean");
-    p->auth_allow_unsigned_custom_tokens = allow_custom->u.bool_val;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS;
-  }
-  const femu_json_val_t *allow_id = member(a, "allowUnsignedIdTokens");
-  if (allow_id != NULL) {
-    if (allow_id->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.allowUnsignedIdTokens must be a boolean");
-    p->auth_allow_unsigned_id_tokens = allow_id->u.bool_val;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS;
-  }
-  const femu_json_val_t *signers = member(a, "customTokenSigners");
-  if (signers != NULL && !read_custom_token_signers(c, signers, scratch)) return false;
-  const femu_json_val_t *idp_signers = member(a, "idpSigners");
-  if (idp_signers != NULL && !read_idp_signers(c, idp_signers, scratch)) return false;
-  if (!read_idp_assertions(c, a, idp_signers != NULL)) return false;
-  const femu_json_val_t *providers = member(a, "providers");
+  femu_arena_t *owned;
+  char err[512] = "";
   if (providers != NULL) {
-    femu_arena_t *owned = auth_arena(c);
-    if (owned == NULL) return cfg_fail(c, "auth.providers: out of memory");
-    char prov_err[512];
-    prov_err[0] = '\0';
-    if (!femu_auth_parse_provider_seeds(providers, p->kind == FEMU_PROFILE_STRICT, owned, scratch, p, prov_err,
-                                        sizeof(prov_err))) {
-      return cfg_fail(c, "%s", prov_err[0] != '\0' ? prov_err : "auth.providers: invalid");
+    if ((owned = auth_arena(c)) == NULL) return cfg_fail(c, "auth.providers: out of memory");
+    if (!femu_auth_parse_provider_seeds(providers, strict, owned, c->scratch, p, err, sizeof(err))) {
+      return cfg_fail(c, "%s", err[0] != '\0' ? err : "auth.providers: invalid");
     }
   }
-  const femu_json_val_t *fwd_in = member(a, "forwardInboundCredentials");
-  if (fwd_in != NULL) {
-    if (fwd_in->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.forwardInboundCredentials must be a boolean");
-    p->auth_forward_inbound_credentials = fwd_in->u.bool_val;
+  if (!READ_SETTINGS(c, a, at, CFG_BOOL("forwardInboundCredentials", &p->auth_forward_inbound_credentials),
+                     {.name = "improvedEmailPrivacy", .type = CFG_FLAG, .out = &p->auth_improved_email_privacy,
+                      .given = &p->auth_improved_email_privacy_explicit},
+                     CFG_BOOL("logActionCodes", &p->auth_log_action_codes)) ||
+      !read_auth_project_switches(c, a) || (config_overrides != NULL && !read_auth_config_overrides(c, config_overrides)) ||
+      !read_auth_blocking_functions(c, a) || (policy != NULL && !read_auth_password_policy(c, policy, p)) ||
+      (policy_overrides != NULL && !read_auth_password_policy_overrides(c, policy_overrides)) ||
+      (totp != NULL && !read_auth_totp(c, totp, p)) || !read_auth_quota(c, a) ||
+      (simulation != NULL && !read_auth_quota_simulation(c, simulation, p))) {
+    return false;
   }
-  const femu_json_val_t *privacy = member(a, "improvedEmailPrivacy");
-  if (privacy != NULL) {
-    if (privacy->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.improvedEmailPrivacy must be a boolean");
-    p->auth_improved_email_privacy = privacy->u.bool_val;
-    p->auth_improved_email_privacy_explicit = true;
+  if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && !femu_auth_parse_mfa_seed(mfa, p, err, sizeof(err))) {
+    return cfg_fail(c, "auth.mfa: %s", err);
   }
-  const femu_json_val_t *log_codes = member(a, "logActionCodes");
-  if (log_codes != NULL) {
-    if (log_codes->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.logActionCodes must be a boolean");
-    p->auth_log_action_codes = log_codes->u.bool_val;
-  }
-  if (!read_auth_project_switches(c, a, p)) return false;
-  femu_slice_t default_project =
-      c->cfg->auth_project.len > 0U ? c->cfg->auth_project : femu_slice_from_cstr("demo-app");
-  const femu_json_val_t *cfg_overrides = member(a, "configOverrides");
-  if (cfg_overrides != NULL && !read_auth_config_overrides(c, cfg_overrides, p, default_project)) return false;
-  const femu_json_val_t *blocking = member(a, "blockingFunctions");
-  if (blocking != NULL && !read_auth_blocking_functions(c, blocking, p)) return false;
-  const femu_json_val_t *policy = member(a, "passwordPolicy");
-  if (policy != NULL && !read_auth_password_policy(c, policy, p)) return false;
-  const femu_json_val_t *pw_overrides = member(a, "passwordPolicyOverrides");
-  if (pw_overrides != NULL && !read_auth_password_policy_overrides(c, pw_overrides, p, default_project)) return false;
-  const femu_json_val_t *totp = member(a, "totp");
-  if (totp != NULL && !read_auth_totp(c, totp, p)) return false;
-  const femu_json_val_t *quota = member(a, "quota");
-  if (quota != NULL && !read_auth_quota(c, quota, p)) return false;
-  const femu_json_val_t *quota_sim = member(a, "quotaSimulation");
-  if (quota_sim != NULL && !read_auth_quota_simulation(c, quota_sim, p)) return false;
-  const femu_json_val_t *mfa = member(a, "mfa");
-  char mfa_err[512];
-  if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && !femu_auth_parse_mfa_seed(mfa, p, mfa_err, sizeof(mfa_err))) {
-    return cfg_fail(c, "auth.mfa: %s", mfa_err);
-  }
-  const femu_json_val_t *domains = member(a, "authorizedDomains");
   if (domains != NULL && domains->kind != FEMU_JSON_NULL) {
-    femu_arena_t *owned = auth_arena(c);
-    if (owned == NULL) return cfg_fail(c, "auth.authorizedDomains: out of memory");
-    femu_slice_t dom_err = femu_slice_from_bytes(NULL, 0U);
-    if (!femu_auth_parse_authorized_domains_seed(domains, p->kind == FEMU_PROFILE_STRICT, owned, scratch,
-                                                 &p->auth_authorized_domains, &p->auth_authorized_domain_count,
-                                                 &dom_err)) {
-      return cfg_fail_text(c, "auth.authorizedDomains: ",
-                           dom_err.len > 0U ? dom_err : femu_slice_from_cstr("out of memory"), "");
-    }
+    if ((owned = auth_arena(c)) == NULL) return cfg_fail(c, "auth.authorizedDomains: out of memory");
+    femu_slice_t why = femu_slice_from_bytes(NULL, 0U);
     p->auth_authorized_domains_present = true;
-  }
-  const femu_json_val_t *mt = member(a, "multiTenant");
-  if (mt != NULL && mt->kind != FEMU_JSON_NULL) {
-    if (mt->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.multiTenant must be an object");
-    for (size_t i = 0U; i < mt->u.object_val.count; i++) {
-      femu_slice_t k = mt->u.object_val.members[i].key;
-      const femu_json_val_t *v = mt->u.object_val.members[i].value;
-      if (!femu_config_same(k.ptr, k.len, FEMU_WORD("allowTenants"))) {
-        char *quoted = femu_services_debug_string(k);
-        if (quoted == NULL) return cfg_fail(c, "out of memory");
-        bool r = cfg_fail_text(c, "auth.multiTenant: unknown key ", femu_slice_from_cstr(quoted), "");
-        free(quoted);
-        return r;
-      }
-      if (v->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.multiTenant.allowTenants must be a boolean");
-      p->auth_allow_tenants_configured = v->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
-      p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_MULTI_TENANT_ALLOW_TENANTS;
+    if (!femu_auth_parse_authorized_domains_seed(domains, strict, owned, c->scratch, &p->auth_authorized_domains,
+                                                 &p->auth_authorized_domain_count, &why)) {
+      return cfg_fail_text(c, "auth.authorizedDomains: ", why.len > 0U ? why : femu_slice_from_cstr("out of memory"), "");
     }
   }
-  const femu_json_val_t *tenants = member(a, "tenants");
+  if (!READ_SETTINGS(c, a, at, {.name = "multiTenant", .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .null_absent = true, .out = &mt})) {
+    return false;
+  }
+  /* Members come in key order, so the first one that is wrong is the one reported. */
+  for (size_t i = 0U; mt != NULL && i < mt->u.object_val.count; i++) {
+    femu_slice_t key = mt->u.object_val.members[i].key;
+    if (!femu_config_same(key.ptr, key.len, FEMU_WORD("allowTenants"))) {
+      char *quoted = femu_services_debug_string(key);
+      if (quoted == NULL) return cfg_fail(c, "out of memory");
+      (void)cfg_fail_text(c, "auth.multiTenant: unknown key ", femu_slice_from_cstr(quoted), "");
+      free(quoted);
+      return false;
+    }
+    if (!READ_SETTINGS(c, mt, "auth.multiTenant.",
+                       {.name = "allowTenants", .type = CFG_TRISTATE, .out = &p->auth_allow_tenants_configured,
+                        .option = CFG_OPTION(FEMU_DEVDEF_AUTH_MULTI_TENANT_ALLOW_TENANTS)})) {
+      return false;
+    }
+  }
   if (tenants != NULL && tenants->kind != FEMU_JSON_NULL) {
-    femu_arena_t *owned = auth_arena(c);
-    if (owned == NULL) return cfg_fail(c, "auth.tenants: out of memory");
-    char tn_err[512];
-    tn_err[0] = '\0';
-    if (!femu_auth_parse_tenant_seeds(tenants, p, owned, scratch, &p->auth_tenant_seeds,
-                                      &p->auth_tenant_seed_count, tn_err, sizeof(tn_err))) {
-      return cfg_fail(c, "%s", tn_err[0] != '\0' ? tn_err : "auth.tenants: invalid");
+    if ((owned = auth_arena(c)) == NULL) return cfg_fail(c, "auth.tenants: out of memory");
+    err[0] = '\0';
+    if (!femu_auth_parse_tenant_seeds(tenants, p, owned, c->scratch, &p->auth_tenant_seeds, &p->auth_tenant_seed_count, err,
+                                      sizeof(err))) {
+      return cfg_fail(c, "%s", err[0] != '\0' ? err : "auth.tenants: invalid");
     }
   }
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
@@ -2994,70 +2714,61 @@ static int compare_eventarc_scopes(const void *a, const void *b) {
   return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
 }
 
-static bool read_eventarc(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
-  const femu_json_val_t *section = member(root, "eventarc");
-  if (!section) return true;
-  const char *invalid = "eventarc.oauthCredentials must map lowercase SHA-256 digests to objects containing unique nonempty string scopes";
-  if (section->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s", invalid);
-  if (!check_known(c, "eventarc", section, k_eventarc_keys, COUNT_OF(k_eventarc_keys))) return false;
+/* `eventarc`: the authentication mode, and the credentials it accepts (`{"<sha256>": {"scopes": [...]}}`), which select
+ * the production mode in the strict profile unless it is written otherwise (femu_config_eventarc_credentials). */
+static bool read_eventarc(cfg_ctx_t *c, const femu_json_val_t *root) {
+  static const char invalid[] =
+      "eventarc.oauthCredentials must map lowercase SHA-256 digests to objects containing unique nonempty string scopes";
   femu_profile_t *p = &c->cfg->profile;
-  bool strict = p->kind == FEMU_PROFILE_STRICT;
-  const femu_json_val_t *auth = member(section, "authentication");
-  if (auth) {
-    bool production = auth->kind == FEMU_JSON_STRING && femu_config_same(auth->u.str_val.ptr, auth->u.str_val.len, FEMU_WORD("production"));
-    if (!production && (auth->kind != FEMU_JSON_STRING || !femu_config_same(auth->u.str_val.ptr, auth->u.str_val.len, FEMU_WORD("permissive"))))
-      return cfg_fail(c, "eventarc.authentication must be \"permissive\" or \"production\"");
-    if (production && !strict) return cfg_fail(c, "eventarc.authentication \"production\" requires the strict profile");
-    p->eventarc_authentication_production = production;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_EVENTARC_AUTHENTICATION;
+  const femu_json_val_t *section = member(root, "eventarc");
+  if (section == NULL) return true;
+  if (section->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s", invalid);
+  bool given;
+  if (!check_known(c, "eventarc", section, k_eventarc_keys, COUNT_OF(k_eventarc_keys)) ||
+      !READ_SETTINGS(c, section, "eventarc.",
+                     {.name = "authentication", .type = CFG_SECOND, .words = {"permissive", "production", "production"},
+                      .strict_from = 1U, .wrong = "must be \"permissive\" or \"production\"",
+                      .out = &p->eventarc_authentication_production, .given = &given,
+                      .option = CFG_OPTION(FEMU_DEVDEF_EVENTARC_AUTHENTICATION)})) {
+    return false;
   }
   const femu_json_val_t *catalog = member(section, "oauthCredentials");
-  if (!catalog) return true;
-  if (strict) {
-    if (auth && !p->eventarc_authentication_production)
-      return cfg_fail(c, "eventarc.oauthCredentials requires eventarc.authentication \"production\"");
-    p->eventarc_authentication_production = true;
-    p->eventarc_from_credentials = !auth;
-  }
+  if (catalog == NULL) return true;
+  uint8_t effect = femu_config_eventarc_credentials(p->kind == FEMU_PROFILE_STRICT, given, p->eventarc_authentication_production);
+  if (effect == 1U) return cfg_fail(c, "eventarc.oauthCredentials requires eventarc.authentication \"production\"");
+  if (effect == 2U) p->eventarc_from_credentials = p->eventarc_authentication_production = true;
   if (catalog->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s", invalid);
-  size_t ccount = catalog->u.object_val.count;
-  femu_arena_t *a_store = auth_arena(c);
-  femu_eventarc_oauth_cred_t *creds =
-      ccount && a_store ? (femu_eventarc_oauth_cred_t *)femu_arena_alloc(a_store, ccount * sizeof(*creds)) : NULL;
-  if (ccount && !creds) return cfg_fail(c, "out of memory");
-  for (size_t i = 0; i < ccount; ++i) {
-    femu_slice_t digest = catalog->u.object_val.members[i].key;
-    const femu_json_val_t *entry = catalog->u.object_val.members[i].value;
-    if (digest.len != 64 || entry->kind != FEMU_JSON_OBJECT || entry->u.object_val.count != 1)
+  size_t count = catalog->u.object_val.count;
+  femu_eventarc_oauth_cred_t *creds = NULL;
+  if (count > 0U && (creds = (femu_eventarc_oauth_cred_t *)auth_rows(c, count, sizeof(*creds))) == NULL) return false;
+  for (size_t i = 0U; i < count; ++i) {
+    femu_slice_t key = catalog->u.object_val.members[i].key;
+    const femu_json_val_t *v = catalog->u.object_val.members[i].value, *scopes = member(v, "scopes");
+    if (!femu_config_digest32(key.ptr, key.len, creds[i].digest) || scopes == NULL || v->u.object_val.count != 1U ||
+        scopes->kind != FEMU_JSON_ARRAY) {
       return cfg_fail(c, "%s", invalid);
-    if (!femu_config_lower_hex(digest.ptr, digest.len)) return cfg_fail(c, "%s", invalid);
-    for (size_t j = 0; j < 32U; ++j) {
-      uint8_t hv = femu_config_hex_value(digest.ptr[j * 2U]);
-      uint8_t lv = femu_config_hex_value(digest.ptr[j * 2U + 1U]);
-      creds[i].digest[j] = (uint8_t)((hv << 4) | lv);
     }
     creds[i].has_cloud_platform = false;
-    const femu_json_val_t *scopes = member(entry, "scopes");
-    if (!scopes || scopes->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "%s", invalid);
     size_t n = scopes->u.array_val.count;
-    if (!n) continue;
-    femu_slice_t *names = femu_arena_alloc(arena, n * sizeof(*names));
-    if (!names) return cfg_fail(c, "out of memory");
-    for (size_t j = 0; j < n; ++j) {
+    if (n == 0U) continue;
+    femu_slice_t *names = (femu_slice_t *)femu_arena_alloc(c->scratch, n * sizeof(*names));
+    if (names == NULL) return cfg_fail(c, "out of memory");
+    for (size_t j = 0U; j < n; ++j) {
       const femu_json_val_t *scope = &scopes->u.array_val.items[j];
-      if (scope->kind != FEMU_JSON_STRING || !scope->u.str_val.len) return cfg_fail(c, "%s", invalid);
+      if (scope->kind != FEMU_JSON_STRING || scope->u.str_val.len == 0U) return cfg_fail(c, "%s", invalid);
       names[j] = scope->u.str_val;
-      if (femu_config_same(scope->u.str_val.ptr, scope->u.str_val.len, FEMU_WORD("https://www.googleapis.com/auth/cloud-platform"))) {
+      if (femu_config_same(names[j].ptr, names[j].len, FEMU_WORD("https://www.googleapis.com/auth/cloud-platform"))) {
         creds[i].has_cloud_platform = true;
       }
     }
     qsort(names, n, sizeof(*names), compare_eventarc_scopes);
-    for (size_t j = 1; j < n; ++j)
-      if (femu_config_same(names[j - 1].ptr, names[j - 1].len, names[j].ptr, names[j].len)) return cfg_fail(c, "%s", invalid);
+    for (size_t j = 1U; j < n; ++j) {
+      if (femu_config_same(names[j - 1U].ptr, names[j - 1U].len, names[j].ptr, names[j].len)) return cfg_fail(c, "%s", invalid);
+    }
   }
   p->eventarc_oauth_configured = true;
   p->eventarc_oauth_creds = creds;
-  p->eventarc_oauth_count = ccount;
+  p->eventarc_oauth_count = count;
   return true;
 }
 
@@ -3110,51 +2821,49 @@ static bool read_pubsub_project_numbers(cfg_ctx_t *c, const femu_json_val_t *v) 
 }
 
 static bool read_pubsub(cfg_ctx_t *c, const femu_json_val_t *root) {
+  static const char at[] = "pubsub.";
   femu_config_t *cfg = c->cfg;
   femu_profile_t *p = &cfg->profile;
-  bool strict = p->kind == FEMU_PROFILE_STRICT;
   const femu_json_val_t *ps = member(root, "pubsub");
   if (ps == NULL) return true;
   if (ps->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "pubsub must be an object, found %s", kind_phrase(ps));
   if (!check_known(c, "pubsub", ps, k_pubsub_keys, COUNT_OF(k_pubsub_keys))) return false;
   const femu_json_val_t *v = member(ps, "authentication");
   if (v != NULL && !read_pubsub_authentication(c, v)) return false;
-  const femu_json_val_t *dead_letter = member(ps, "deadLetterAuthorization");
-  if (dead_letter != NULL) {
-    unsigned mode = two_way(dead_letter, "implicit", "iam");
-    if (mode == 2U) return cfg_fail(c, "pubsub.deadLetterAuthorization must be \"implicit\" or \"iam\"");
-    if (mode == 1U && !strict) return cfg_fail(c, "pubsub.deadLetterAuthorization \"iam\" requires the strict profile");
-    p->pubsub_dead_letter_iam = mode == 1U;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_PUBSUB_DEAD_LETTER_AUTHORIZATION;
+  uint8_t cache = CFG_ABSENT;
+  bool dead_letter_given;
+  if (!READ_SETTINGS(c, ps, at,
+                     {.name = "deadLetterAuthorization", .type = CFG_SECOND, .words = {"implicit", "iam", "iam"}, .strict_from = 1U,
+                      .wrong = "must be \"implicit\" or \"iam\"", .out = &p->pubsub_dead_letter_iam, .given = &dead_letter_given,
+                      .option = CFG_OPTION(FEMU_DEVDEF_PUBSUB_DEAD_LETTER_AUTHORIZATION)},
+                     {.name = "restNegativeCache", .type = CFG_WORD, .words = {"off", "production", "production"}, .strict_from = 1U,
+                      .wrong = "must be \"off\" or \"production\"", .out = &cache})) {
+    return false;
   }
-  v = member(ps, "restNegativeCache");
-  if (v != NULL) {
-    unsigned mode = two_way(v, "off", "production");
-    if (mode == 2U) return cfg_fail(c, "pubsub.restNegativeCache must be \"off\" or \"production\"");
-    if (mode == 1U && !strict) return cfg_fail(c, "pubsub.restNegativeCache \"production\" requires the strict profile");
-    cfg->pubsub_rest_negative_cache_production = mode == 1U;
-    p->pubsub_rest_negative_cache = mode == 1U;
-  }
+  if (cache != CFG_ABSENT) cfg->pubsub_rest_negative_cache_production = p->pubsub_rest_negative_cache = cache == 1U;
   v = member(ps, "projectNumbers");
   if (v != NULL) {
     if (!read_pubsub_project_numbers(c, v)) return false;
     /* The numbers only name the service agent a grant is for, so naming one asks for production's rule unless
      * the key above says otherwise. */
-    if (dead_letter == NULL && strict && cfg->pubsub_project_number_count > 0U) {
-      p->pubsub_dead_letter_iam = true;
-      p->pubsub_dead_letter_from_project_numbers = true;
+    if (!dead_letter_given && p->kind == FEMU_PROFILE_STRICT && cfg->pubsub_project_number_count > 0U) {
+      p->pubsub_dead_letter_iam = p->pubsub_dead_letter_from_project_numbers = true;
     }
   }
   v = member(ps, "pushMinimumRedeliveryIntervalMillis");
   if (v != NULL) {
-    if (v->kind != FEMU_JSON_INT64 || v->u.int64_val < 0) {
-      return cfg_fail(c, "pubsub.pushMinimumRedeliveryIntervalMillis must be a non-negative integer");
-    }
-    if (!femu_config_i64_within(v->u.int64_val, 0, FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_MAX_MILLIS)) {
+    bool whole = v->kind == FEMU_JSON_INT64; /* a number past INT64 is reported as no integer, not as too large */
+    int64_t millis = whole ? v->u.int64_val : 0;
+    uint32_t issue = femu_config_number_issue(whole, false, millis < 0, millis < 0 ? 0U : (uint64_t)millis, 0U,
+                                              FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_MAX_MILLIS);
+    if (issue == FEMU_CONFIG_NUMBER_HIGH) {
       return cfg_fail(c, "pubsub.pushMinimumRedeliveryIntervalMillis must not exceed %d",
                       FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_MAX_MILLIS);
     }
-    cfg->pubsub_push_minimum_redelivery_interval_millis = v->u.int64_val;
+    if (issue != FEMU_CONFIG_NUMBER_OK) {
+      return cfg_fail(c, "pubsub.pushMinimumRedeliveryIntervalMillis must be a non-negative integer");
+    }
+    cfg->pubsub_push_minimum_redelivery_interval_millis = millis;
   }
   return true;
 }
@@ -3216,25 +2925,16 @@ static bool config_accepts_schema(femu_slice_t url) {
 _Static_assert(FEMU_HOST_PARSE_ERR_SYNTAX == 1 && FEMU_HOST_PARSE_ERR_IP == 2, "femu_config_item_refusal issues");
 
 static bool read_network(cfg_ctx_t *c, const femu_json_val_t *root) {
-  const femu_json_val_t *net = member(root, "network");
-  if (net == NULL) return true;
-  if (net->kind != FEMU_JSON_OBJECT) {
-    return cfg_fail(c, "network must be an object");
+  const femu_json_val_t *net, *ah;
+  bool beyond = false, given;
+  if (!READ_SETTINGS(c, root, "", CFG_OBJECT("network", k_network_keys, &net))) return false;
+  if (!READ_SETTINGS(c, net, "network.", {.name = "allowNonLoopbackHosts", .type = CFG_FLAG, .out = &beyond, .given = &given},
+                     {.name = "allowedHosts", .type = CFG_VALUE, .want = FEMU_JSON_ARRAY, .wrong = "must be an array of strings",
+                      .out = &ah})) {
+    return false;
   }
-  if (!check_known(c, "network", net, k_network_keys, COUNT_OF(k_network_keys))) return false;
-  const femu_json_val_t *allow_nl = member(net, "allowNonLoopbackHosts");
-  if (allow_nl != NULL) {
-    if (allow_nl->kind != FEMU_JSON_BOOL) {
-      return cfg_fail(c, "network.allowNonLoopbackHosts must be a boolean");
-    }
-    c->cfg->allow_non_loopback_hosts = allow_nl->u.bool_val;
-    c->cfg->host_policy.single_label = allow_nl->u.bool_val;
-  }
-  const femu_json_val_t *ah = member(net, "allowedHosts");
+  if (given) c->cfg->allow_non_loopback_hosts = c->cfg->host_policy.single_label = beyond;
   if (ah != NULL) {
-    if (ah->kind != FEMU_JSON_ARRAY) {
-      return cfg_fail(c, "network.allowedHosts must be an array of strings");
-    }
     c->cfg->host_policy.count = 0U;
     for (size_t i = 0U; i < ah->u.array_val.count; i++) {
       const femu_json_val_t *item = &ah->u.array_val.items[i];
@@ -3268,6 +2968,7 @@ static bool read_network(cfg_ctx_t *c, const femu_json_val_t *root) {
 static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena,
                               const toml_node_t *toml_version) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
+  c->scratch = arena;
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
     femu_slice_t key = root->u.object_val.members[i].key;
     if (!key_in(key, k_top_level, COUNT_OF(k_top_level))) {
@@ -3304,13 +3005,13 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
   if (!read_firestore(c, root) || !read_projects(c, root)) return false;
   if (!read_daemon(c, root) || !read_rules(c, root) || !read_storage(c, root) || !read_functions(c, root) ||
       !read_events(c, root)) return false;
-  if (!read_eventarc(c, root, arena)) return false;
+  if (!read_eventarc(c, root)) return false;
   if (!read_pubsub(c, root) || !read_database(c, root) || !read_scheduler(c, root)) return false;
   if (!read_hosting(c, root)) return false;
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_database); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_database[i])) return false;
   }
-  if (!read_remote_config(c, root) || !read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
+  if (!read_remote_config(c, root) || !read_auth(c, root) || !read_appcheck(c, root, arena)) return false;
   if (!read_schema_numbers(c, root)) return false;
   /* Only explicit edition/catalog pairs constrain each other. */
   if (member(member(root, "firestore"), "edition")) {
@@ -3459,7 +3160,7 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
 
 bool femu_config_parse(femu_slice_t text, bool is_toml, const char *label, femu_config_t *out,
                        femu_config_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
-  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL, false};
+  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL, false, NULL};
   return config_parse_document(text, is_toml, label, &c, NULL, NULL);
 }
 
@@ -3489,13 +3190,13 @@ static bool config_load_document(const char *path, cfg_ctx_t *c, femu_arena_t *i
 
 bool femu_config_load(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
                       char *err, size_t err_cap) {
-  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL, false};
+  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL, false, NULL};
   return config_load_document(path, &c, NULL, NULL);
 }
 
 bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_t *arena, femu_json_val_t *document,
                                char *err, size_t err_cap) {
-  cfg_ctx_t c = {out, err, err_cap, NULL, NULL, NULL, true};
+  cfg_ctx_t c = {out, err, err_cap, NULL, NULL, NULL, true, NULL};
   return config_load_document(path, &c, arena, document);
 }
 
@@ -3512,7 +3213,7 @@ static bool inspect_cli(const char *path, femu_config_t *out, femu_config_note_f
   char err[512] = {0};
   femu_ps_buf_t detail;
   femu_ps_buf_init(&detail);
-  cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail, document != NULL};
+  cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail, document != NULL, NULL};
   bool ok = input == NULL ? config_load_document(path, &c, arena, document)
                           : config_parse_document(*input, femu_config_ends_with_toml((const uint8_t *)path, strlen(path)), path, &c, arena, document);
   if (!ok) {

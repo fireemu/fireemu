@@ -43,7 +43,8 @@ typedef struct {
 /* --- C-with-PAL verified Base64 length, SHA-256 block compression & CRC32C byte kernels --- */
 
 static inline bool femu_b64url_encoded_len(uint64_t raw_len, _out uint64_t *out_len)
-  _ensures(return ==> (raw_len == 0ULL ==> *out_len == 0ULL))
+  _ensures(return == (((_specint)raw_len * 4 + 2) / 3 <= 18446744073709551615))
+  _ensures(return ==> *out_len == ((_specint)raw_len * 4 + 2) / 3)
 {
   if (raw_len > 13835058055282163711ULL) { /* Exact max raw_len whose unpadded len <= UINT64_MAX */
     *out_len = 0ULL;
@@ -57,8 +58,8 @@ static inline bool femu_b64url_encoded_len(uint64_t raw_len, _out uint64_t *out_
 }
 
 static inline bool femu_b64url_decoded_len(uint64_t enc_len, _out uint64_t *out_len)
-  _ensures(return ==> *out_len <= enc_len)
-  _ensures((enc_len % 4ULL == 1ULL) ==> !return)
+  _ensures(return == (enc_len % 4 != 1))
+  _ensures(return ==> *out_len == (_specint)enc_len * 3 / 4)
 {
   uint64_t rem = enc_len % 4ULL;
   if (rem == 1ULL) {

@@ -70,37 +70,12 @@ static inline size_t femu_crypto_b64_decoded_len(size_t len, size_t pad)
   return len / 4U * 3U - pad;
 }
 
-/* Whether the last, padded quantum of base64 is canonical: its sextets are digits (below 64), the bits past the
- * last byte are zero, and it ends the text. With 2 `=` there are two sextets, with 1 there are three. */
-static inline bool femu_crypto_b64_tail_ok(uint8_t s0, uint8_t s1, uint8_t s2, size_t pad, bool at_end)
-  _requires(pad == 1 || pad == 2)
-  _ensures(pad == 2 ==> return == (s0 < 64 && s1 < 64 && s1 % 16 == 0 && at_end))
-  _ensures(pad == 1 ==> return == (s0 < 64 && s1 < 64 && s2 < 64 && s2 % 4 == 0 && at_end))
-{
-  if (!at_end || s0 >= 64U || s1 >= 64U) return false;
-  if (pad == 2U) return s1 % 16U == 0U;
-  return s2 < 64U && s2 % 4U == 0U;
-}
-
 /* Whether `len` bytes can be base32 encoded without the length `(len + 4) / 5 * 8` overflowing 64 bits. */
 static inline bool femu_crypto_b32_fits(uint64_t len)
   _ensures(return == (len <= 2305843009213693946))
   _ensures(return ==> ((_specint)len + 4) / 5 * 8 <= 18446744073709551615)
 {
   return len <= 2305843009213693946ULL;
-}
-
-/* The symbols that 1 to 5 input bytes carry in base32; the rest of the 8 are `=`. */
-static inline size_t femu_crypto_b32_symbols(size_t n)
-  _requires(n >= 1 && n <= 5)
-  _ensures(return == (n == 1 ? 2 : n == 2 ? 4 : n == 3 ? 5 : n == 4 ? 7 : 8))
-  _ensures(n * 8 <= return * 5 && return * 5 < n * 8 + 5)
-{
-  if (n == 1U) return 2U;
-  if (n == 2U) return 4U;
-  if (n == 3U) return 5U;
-  if (n == 4U) return 7U;
-  return 8U;
 }
 
 /* The value of a base32 symbol (`A`..`Z` then `2`..`7`), or 32 for any other byte. */
@@ -225,14 +200,34 @@ static inline uint8_t femu_crypto_jwt_alg(_array const uint8_t *a, size_t len)
   return 0U;
 }
 
-/* The answer to an unsecured (`alg: none`) JWT, as femu_crypto_err_t: refused unless allowed (5, unsupported
- * algorithm), malformed with a signature (4), accepted otherwise (0). */
-static inline uint32_t femu_crypto_jwt_none_verdict(bool allowed, size_t sig_len)
-  _ensures(return == (!allowed ? 5 : sig_len != 0 ? 4 : 0))
+/* The state of a JWS header's "crit" member (RFC 7515 4.1.11): 0 absent, 1 malformed (not an array, empty, or with a
+ * member that is not a non-empty string), 2 well formed. `named` counts the non-empty strings that lead its array. */
+static inline uint8_t femu_crypto_jwt_crit(bool present, bool is_array, size_t count, size_t named)
+  _requires(named <= count)
+  _ensures(return == (!present ? 0 : (is_array && count > 0 && named == count) ? 2 : 1))
 {
-  if (!allowed) return 5U;
-  if (sig_len != 0U) return 4U;
-  return 0U;
+  if (!present) return 0U;
+  if (!is_array || count == 0U || named < count) return 1U;
+  return 2U;
+}
+
+/* What a JWT whose header and payload are JSON objects comes to, as femu_crypto_err_t, or 7 when its HS256 signature
+ * decides. `crit` is femu_crypto_jwt_crit and `alg` is femu_crypto_jwt_alg of an "alg" that is a string (`has_alg`).
+ * Every critical extension is refused, since none is known. An unsecured token passes only when allowed and unsigned. */
+static inline uint32_t femu_crypto_jwt_verdict(uint8_t crit, bool has_alg, uint8_t alg, bool allow_none, size_t secret_len,
+                                               size_t sig_len)
+  _requires(crit <= 2 && alg <= 2)
+  _ensures(return == (crit == 1 ? 4 : crit == 2 ? 5 : !has_alg ? 4 :
+                      alg == 1 ? (secret_len >= 32 ? 7 : 2) :
+                      alg == 2 ? (!allow_none ? 5 : sig_len != 0 ? 4 : 0) : 5))
+  _ensures(return == 0 ==> (crit == 0 && has_alg && alg == 2 && allow_none && sig_len == 0))
+{
+  if (crit == 1U) return 4U;
+  if (crit == 2U) return 5U;
+  if (!has_alg) return 4U;
+  if (alg == 1U) return femu_crypto_hs256_secret_ok(secret_len) ? 7U : 2U;
+  if (alg != 2U || !allow_none) return 5U;
+  return sig_len != 0U ? 4U : 0U;
 }
 
 /* A failed decode or parse inside JWT verification keeps out of memory (1) and reads as a malformed token (4). */

@@ -398,4 +398,61 @@ static inline bool femu_pp_header_ok(_array const uint8_t *name, size_t name_len
   return femu_pp_name_plain(name, name_len);
 }
 
+_include_pulse(FemuPpSse,
+  module S = FStar.Seq
+  let byte (s: S.seq FStar.UInt8.t) (i: nat) : nat = if i < S.length s then FStar.UInt8.v (S.index s i) else 0
+  (* What byte i of the data adds to the event: a line end one newline and the next field name of 6 bytes, the LF of a
+     CR LF nothing more, any other byte itself. *)
+  let width (s: S.seq FStar.UInt8.t) (i: nat) : nat =
+    if byte s i = 10 && i > 0 && byte s (i - 1) = 13 then 0
+    else if byte s i = 10 || byte s i = 13 then 7 else 1
+  let rec size (s: S.seq FStar.UInt8.t) (i: nat) : nat = if i = 0 then 6 else size s (i - 1) + width s (i - 1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The bytes `data` takes as the `data: ` fields of one event, up to the newline that ends the last field: CR, LF and
+ * CR LF each end a line, and every line is one field. */
+static inline uint64_t femu_pp_sse_data_size(_array const uint8_t *data, size_t len)
+  _requires(data._length == len && len <= 576460752303423488)
+  _ensures((_Bool)_inline_pulse(UInt64.v $(return) = FemuPpSse.size (reveal val_data) (SizeT.v $(len))))
+  _ensures(return <= 6 + 7 * (_specint)len)
+{
+  uint64_t size = 6U;
+  bool after_cr = false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && data._length == len && len <= 576460752303423488 && size <= 6 + 7 * (_specint)i)
+    _invariant(after_cr == (i > 0 && data[i == 0 ? 0 : i - 1] == 13))
+    _invariant((_Bool)_inline_pulse(UInt64.v $(size) = FemuPpSse.size (reveal val_data) (SizeT.v $(i))))
+    _decreases(len - i)
+  {
+    uint8_t b = data[i];
+    if (b != 13U && b != 10U) size = size + 1U;
+    else if (b == 13U || !after_cr) size = size + 7U;
+    after_cr = b == 13U;
+    i = i + 1U;
+  }
+  return size;
+}
+
+/* Whether the rest of an admitted stream body stays with the stream: the response head, the `frame` bytes around the
+ * body and the body do not all fit what the connection may still queue. */
+static inline bool femu_pp_retain_body(uint64_t queued, uint64_t limit, uint64_t head, uint64_t frame, uint64_t body)
+  _ensures(return == ((_specint)head + (_specint)frame + (_specint)body > (queued < limit ? (_specint)limit - (_specint)queued : 0)))
+{
+  uint64_t room = queued < limit ? limit - queued : 0U;
+  if (head > room) return true;
+  if (frame > room - head) return true;
+  return body > room - head - frame;
+}
+
+/* Whether the server may send a WebSocket message: 0 no, 1 yes, 2 only when it is valid UTF-8. A control frame carries
+ * at most 125 bytes (RFC 6455 section 5.5); continuation and close frames do not go this way. */
+static inline uint8_t femu_pp_ws_sendable(uint8_t opcode, uint64_t len)
+  _ensures(return == (opcode == 1 ? 2 : opcode == 2 ? 1 : ((opcode == 9 || opcode == 10) && len <= 125) ? 1 : 0))
+{
+  if (opcode == 1U) return 2U;
+  if (opcode == 2U) return 1U;
+  return (opcode == 9U || opcode == 10U) && len <= 125U ? 1U : 0U;
+}
+
 #endif

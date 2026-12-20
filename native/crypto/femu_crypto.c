@@ -26,10 +26,13 @@ static uint32_t sha1_rotl32(uint32_t x, uint32_t n)
 #include "FemuCrypto.h"
 #include "femu_crypto_scan.h"
 #include "femu_crypto_decide.h"
+#include "femu_base32_scan.h"
+#include "femu_base64_scan.h"
+#include "femu_base64_skip.h"
 _Static_assert(FEMU_JWT_HS256_MIN_SECRET_BYTES == 32U, "femu_crypto_hs256_secret_ok checks 32 bytes");
 _Static_assert(SIZE_MAX == UINT64_MAX, "the length kernels of femu_crypto_decide.h count in 64 bits");
-_Static_assert(FEMU_CRYPTO_ERR_OOM == 1 && FEMU_CRYPTO_ERR_MALFORMED_JWT == 4 && FEMU_CRYPTO_ERR_UNSUPPORTED_ALG == 5,
-               "femu_crypto_jwt_part_error and femu_crypto_jwt_none_verdict answer these codes");
+_Static_assert(FEMU_CRYPTO_OK == 0 && FEMU_CRYPTO_ERR_OOM == 1 && FEMU_CRYPTO_ERR_INVALID_INPUT == 2 && FEMU_CRYPTO_ERR_MALFORMED_JWT == 4 && FEMU_CRYPTO_ERR_UNSUPPORTED_ALG == 5,
+               "femu_crypto_jwt_part_error and femu_crypto_jwt_verdict answer these codes");
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 _Thread_local bool femu_crypto_force_scalar;
@@ -505,7 +508,7 @@ bool femu_ct_slice_eq(femu_slice_t a, femu_slice_t b) {
 
 /* --- Base64url (unpadded RFC 7515) & Standard Base64 (padded RFC 4648) --- */
 
-/* CBMC compares both tables with the extracted F* functions for every input. */
+/* CBMC compares the four tables with the extracted F* functions for every input. */
 static const uint8_t b64std_alphabet[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static const uint8_t b64std_inverse[256] = {
@@ -515,6 +518,26 @@ static const uint8_t b64std_inverse[256] = {
    52,  53,  54,  55,  56,  57,  58,  59,  60,  61, 255, 255, 255, 255, 255, 255,
   255,   0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,
    15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25, 255, 255, 255, 255, 255,
+  255,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,
+   41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+};
+static const uint8_t b64url_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static const uint8_t b64url_inverse[256] = {
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  62, 255, 255,
+   52,  53,  54,  55,  56,  57,  58,  59,  60,  61, 255, 255, 255, 255, 255, 255,
+  255,   0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,
+   15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25, 255, 255, 255, 255,  63,
   255,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,
    41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51, 255, 255, 255, 255, 255,
   255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
@@ -603,34 +626,11 @@ femu_crypto_err_t femu_base64url_encode(femu_slice_t raw,
     return FEMU_CRYPTO_ERR_OOM;
   }
 
-  size_t i = 0U, o = 0U;
+  size_t i = 0U;
 #ifdef FEMU_ARM_BASE64
-  i = encode_blocks(raw, dst, (const uint8_t *)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
-  o = i / 3U * 4U;
+  i = encode_blocks(raw, dst, b64url_alphabet);
 #endif
-  while (raw.len - i >= 3U) {
-    uint32_t bits = ((uint32_t)raw.ptr[i] << 16U) |
-                    ((uint32_t)raw.ptr[i + 1U] << 8U) |
-                    (uint32_t)raw.ptr[i + 2U];
-    dst[o]      = FemuCrypto_b64url_encode_sextet((uint8_t)((bits >> 18U) & 0x3FU));
-    dst[o + 1U] = FemuCrypto_b64url_encode_sextet((uint8_t)((bits >> 12U) & 0x3FU));
-    dst[o + 2U] = FemuCrypto_b64url_encode_sextet((uint8_t)((bits >> 6U) & 0x3FU));
-    dst[o + 3U] = FemuCrypto_b64url_encode_sextet((uint8_t)(bits & 0x3FU));
-    i += 3U;
-    o += 4U;
-  }
-  size_t rem = raw.len - i;
-  if (rem == 1U) {
-    uint32_t bits = (uint32_t)raw.ptr[i] << 16U;
-    dst[o]      = FemuCrypto_b64url_encode_sextet((uint8_t)((bits >> 18U) & 0x3FU));
-    dst[o + 1U] = FemuCrypto_b64url_encode_sextet((uint8_t)((bits >> 12U) & 0x3FU));
-  } else if (rem == 2U) {
-    uint32_t bits = ((uint32_t)raw.ptr[i] << 16U) | ((uint32_t)raw.ptr[i + 1U] << 8U);
-    dst[o]      = FemuCrypto_b64url_encode_sextet((uint8_t)((bits >> 18U) & 0x3FU));
-    dst[o + 1U] = FemuCrypto_b64url_encode_sextet((uint8_t)((bits >> 12U) & 0x3FU));
-    dst[o + 2U] = FemuCrypto_b64url_encode_sextet((uint8_t)((bits >> 6U) & 0x3FU));
-  }
-
+  femu_b64_encode(b64url_alphabet, raw.ptr, raw.len, i, dst, i / 3U * 4U, false);
   *out_b64 = femu_slice_from_bytes(dst, enc_len);
   return FEMU_CRYPTO_OK;
 }
@@ -656,53 +656,13 @@ femu_crypto_err_t femu_base64url_decode_ex(femu_slice_t b64,
     return FEMU_CRYPTO_ERR_OOM;
   }
 
-  size_t i = 0U, o = 0U;
+  size_t i = 0U;
 #ifdef FEMU_ARM_BASE64
   if (!decode_blocks(b64.ptr, b64.len, dst, true, &i)) return FEMU_CRYPTO_ERR_INVALID_BASE64;
-  o = i / 4U * 3U;
 #endif
-  while (b64.len - i >= 4U) {
-    uint8_t s0 = FemuCrypto_b64url_decode_byte(b64.ptr[i]);
-    uint8_t s1 = FemuCrypto_b64url_decode_byte(b64.ptr[i + 1U]);
-    uint8_t s2 = FemuCrypto_b64url_decode_byte(b64.ptr[i + 2U]);
-    uint8_t s3 = FemuCrypto_b64url_decode_byte(b64.ptr[i + 3U]);
-    if ((s0 | s1 | s2 | s3) >= 64U) {
-      return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    }
-    uint32_t bits = ((uint32_t)s0 << 18U) | ((uint32_t)s1 << 12U) |
-                    ((uint32_t)s2 << 6U) | (uint32_t)s3;
-    dst[o]      = (uint8_t)(bits >> 16U);
-    dst[o + 1U] = (uint8_t)(bits >> 8U);
-    dst[o + 2U] = (uint8_t)bits;
-    i += 4U;
-    o += 3U;
+  if (!femu_b64_decode(b64url_inverse, b64.ptr, b64.len, i, dst, i / 4U * 3U, reject_nonzero_trailing_bits)) {
+    return FEMU_CRYPTO_ERR_INVALID_BASE64;
   }
-  size_t rem = b64.len - i;
-  if (rem == 2U) {
-    uint8_t s0 = FemuCrypto_b64url_decode_byte(b64.ptr[i]);
-    uint8_t s1 = FemuCrypto_b64url_decode_byte(b64.ptr[i + 1U]);
-    if ((s0 | s1) >= 64U) {
-      return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    }
-    if (reject_nonzero_trailing_bits && (s1 & 0x0FU) != 0U) {
-      return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    }
-    dst[o] = (uint8_t)((s0 << 2U) | (s1 >> 4U));
-  } else if (rem == 3U) {
-    uint8_t s0 = FemuCrypto_b64url_decode_byte(b64.ptr[i]);
-    uint8_t s1 = FemuCrypto_b64url_decode_byte(b64.ptr[i + 1U]);
-    uint8_t s2 = FemuCrypto_b64url_decode_byte(b64.ptr[i + 2U]);
-    if ((s0 | s1 | s2) >= 64U) {
-      return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    }
-    if (reject_nonzero_trailing_bits && (s2 & 0x03U) != 0U) {
-      return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    }
-    uint32_t bits = ((uint32_t)s0 << 12U) | ((uint32_t)s1 << 6U) | (uint32_t)s2;
-    dst[o]      = (uint8_t)(bits >> 10U);
-    dst[o + 1U] = (uint8_t)(bits >> 2U);
-  }
-
   *out_raw = femu_slice_from_bytes(dst, dec_len);
   return FEMU_CRYPTO_OK;
 }
@@ -727,37 +687,11 @@ femu_crypto_err_t femu_base64_std_encode(femu_slice_t raw,
     return FEMU_CRYPTO_ERR_OOM;
   }
 
-  size_t i = 0U, o = 0U;
+  size_t i = 0U;
 #ifdef FEMU_ARM_BASE64
   i = encode_blocks(raw, dst, b64std_alphabet);
-  o = i / 3U * 4U;
 #endif
-  while (raw.len - i >= 3U) {
-    uint32_t bits = ((uint32_t)raw.ptr[i] << 16U) |
-                    ((uint32_t)raw.ptr[i + 1U] << 8U) |
-                    (uint32_t)raw.ptr[i + 2U];
-    dst[o]      = b64std_alphabet[(bits >> 18U) & 0x3FU];
-    dst[o + 1U] = b64std_alphabet[(bits >> 12U) & 0x3FU];
-    dst[o + 2U] = b64std_alphabet[(bits >> 6U) & 0x3FU];
-    dst[o + 3U] = b64std_alphabet[bits & 0x3FU];
-    i += 3U;
-    o += 4U;
-  }
-  size_t rem = raw.len - i;
-  if (rem == 1U) {
-    uint32_t bits = (uint32_t)raw.ptr[i] << 16U;
-    dst[o]      = FemuCrypto_b64std_encode_sextet((uint8_t)((bits >> 18U) & 0x3FU));
-    dst[o + 1U] = FemuCrypto_b64std_encode_sextet((uint8_t)((bits >> 12U) & 0x3FU));
-    dst[o + 2U] = '=';
-    dst[o + 3U] = '=';
-  } else if (rem == 2U) {
-    uint32_t bits = ((uint32_t)raw.ptr[i] << 16U) | ((uint32_t)raw.ptr[i + 1U] << 8U);
-    dst[o]      = FemuCrypto_b64std_encode_sextet((uint8_t)((bits >> 18U) & 0x3FU));
-    dst[o + 1U] = FemuCrypto_b64std_encode_sextet((uint8_t)((bits >> 12U) & 0x3FU));
-    dst[o + 2U] = FemuCrypto_b64std_encode_sextet((uint8_t)((bits >> 6U) & 0x3FU));
-    dst[o + 3U] = '=';
-  }
-
+  femu_b64_encode(b64std_alphabet, raw.ptr, raw.len, i, dst, i / 3U * 4U, true);
   *out_b64 = femu_slice_from_bytes(dst, enc_len);
   return FEMU_CRYPTO_OK;
 }
@@ -783,48 +717,13 @@ femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
     return FEMU_CRYPTO_ERR_OOM;
   }
 
-  size_t full_limit = pad == 0U ? b64.len : (b64.len - 4U);
-  size_t i = 0U, o = 0U;
+  size_t i = 0U;
 #ifdef FEMU_ARM_BASE64
-  if (!decode_blocks(b64.ptr, full_limit, dst, false, &i)) return FEMU_CRYPTO_ERR_INVALID_BASE64;
-  o = i / 4U * 3U;
+  if (!decode_blocks(b64.ptr, unpadded_len, dst, false, &i)) return FEMU_CRYPTO_ERR_INVALID_BASE64;
 #endif
-  while (i < full_limit) {
-    uint8_t s0 = b64std_inverse[b64.ptr[i]];
-    uint8_t s1 = b64std_inverse[b64.ptr[i + 1U]];
-    uint8_t s2 = b64std_inverse[b64.ptr[i + 2U]];
-    uint8_t s3 = b64std_inverse[b64.ptr[i + 3U]];
-    if ((s0 | s1 | s2 | s3) >= 64U) {
-      return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    }
-    uint32_t bits = ((uint32_t)s0 << 18U) | ((uint32_t)s1 << 12U) |
-                    ((uint32_t)s2 << 6U) | (uint32_t)s3;
-    dst[o]      = (uint8_t)(bits >> 16U);
-    dst[o + 1U] = (uint8_t)(bits >> 8U);
-    dst[o + 2U] = (uint8_t)bits;
-    i += 4U;
-    o += 3U;
+  if (!femu_b64_decode(b64std_inverse, b64.ptr, unpadded_len, i, dst, i / 4U * 3U, true)) {
+    return FEMU_CRYPTO_ERR_INVALID_BASE64;
   }
-
-  if (pad == 2U) {
-    uint8_t s0 = FemuCrypto_b64std_decode_byte(b64.ptr[i]);
-    uint8_t s1 = FemuCrypto_b64std_decode_byte(b64.ptr[i + 1U]);
-    if (!femu_crypto_b64_tail_ok(s0, s1, 0U, 2U, unpadded_len == i + 2U)) {
-      return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    }
-    dst[o] = (uint8_t)((s0 << 2U) | (s1 >> 4U));
-  } else if (pad == 1U) {
-    uint8_t s0 = FemuCrypto_b64std_decode_byte(b64.ptr[i]);
-    uint8_t s1 = FemuCrypto_b64std_decode_byte(b64.ptr[i + 1U]);
-    uint8_t s2 = FemuCrypto_b64std_decode_byte(b64.ptr[i + 2U]);
-    if (!femu_crypto_b64_tail_ok(s0, s1, s2, 1U, unpadded_len == i + 3U)) {
-      return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    }
-    uint32_t bits = ((uint32_t)s0 << 12U) | ((uint32_t)s1 << 6U) | (uint32_t)s2;
-    dst[o]      = (uint8_t)(bits >> 10U);
-    dst[o + 1U] = (uint8_t)(bits >> 2U);
-  }
-
   *out_raw = femu_slice_from_bytes(dst, dec_len);
   return FEMU_CRYPTO_OK;
 }
@@ -836,21 +735,8 @@ femu_crypto_err_t femu_base64_std_decode_task_body(femu_slice_t b64, femu_arena_
   size_t capacity = (b64.len / 4U) * 3U + ((b64.len % 4U) * 3U) / 4U;
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, capacity == 0U ? 1U : capacity, 1U);
   if (dst == NULL) return FEMU_CRYPTO_ERR_OOM;
-  uint32_t acc = 0U;
-  unsigned bits = 0U;
   size_t out = 0U;
-  for (size_t i = 0U; i < b64.len; i++) {
-    uint8_t byte = b64.ptr[i];
-    if (byte == '=' || byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\f') continue;
-    uint8_t digit = FemuCrypto_b64std_decode_byte(byte);
-    if (digit >= 64U) return FEMU_CRYPTO_ERR_INVALID_BASE64;
-    acc = (acc << 6U) | (uint32_t)digit;
-    bits += 6U;
-    if (bits >= 8U) {
-      bits -= 8U;
-      dst[out++] = (uint8_t)(acc >> bits);
-    }
-  }
+  if (!femu_b64_decode_skipping(b64std_inverse, b64.ptr, b64.len, dst, &out)) return FEMU_CRYPTO_ERR_INVALID_BASE64;
   *out_raw = femu_slice_from_bytes(dst, out);
   return FEMU_CRYPTO_OK;
 }
@@ -1343,7 +1229,7 @@ uint32_t femu_hotp(femu_slice_t secret, uint64_t counter, unsigned digits) {
 }
 
 femu_crypto_err_t femu_base32_encode(femu_slice_t raw, femu_arena_t *arena, femu_slice_t *out_b32) {
-  static const char k_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  static const uint8_t k_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
   if (arena == NULL || out_b32 == NULL || (raw.len > 0U && raw.ptr == NULL)) return FEMU_CRYPTO_ERR_INVALID_INPUT;
   if (raw.len == 0U) {
     *out_b32 = femu_slice_from_bytes((const uint8_t *)"", 0U);
@@ -1353,17 +1239,7 @@ femu_crypto_err_t femu_base32_encode(femu_slice_t raw, femu_arena_t *arena, femu
   size_t enc_len = ((raw.len + 4U) / 5U) * 8U;
   uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, enc_len, 1U);
   if (dst == NULL) return FEMU_CRYPTO_ERR_OOM;
-  size_t o = 0U;
-  for (size_t i = 0U; i < raw.len; i += 5U) {
-    uint8_t chunk[5] = {0U, 0U, 0U, 0U, 0U};
-    size_t n = raw.len - i < 5U ? raw.len - i : 5U;
-    memcpy(chunk, raw.ptr + i, n);
-    uint64_t bits = ((uint64_t)chunk[0] << 32U) | ((uint64_t)chunk[1] << 24U) | ((uint64_t)chunk[2] << 16U) |
-                    ((uint64_t)chunk[3] << 8U) | (uint64_t)chunk[4];
-    size_t symbols = femu_crypto_b32_symbols(n);
-    for (size_t s = 0U; s < symbols; s++) dst[o++] = (uint8_t)k_alphabet[(bits >> (35U - 5U * s)) & 0x1FU];
-    for (size_t s = symbols; s < 8U; s++) dst[o++] = (uint8_t)'=';
-  }
+  femu_b32_encode(k_alphabet, raw.ptr, raw.len, dst, enc_len);
   *out_b32 = femu_slice_from_bytes(dst, enc_len);
   return FEMU_CRYPTO_OK;
 }
@@ -1445,6 +1321,40 @@ femu_crypto_err_t femu_jwt_encode_hs256(femu_slice_t payload_json,
   return FEMU_CRYPTO_OK;
 }
 
+/* The parts are read as the reference's jwt.rs base64url_decode reads them: unused trailing bits may be set
+ * (RFC 4648 3.5 lets a decoder accept them; the MAC covers the encoded text, not the decoded bytes). */
+static femu_crypto_err_t jwt_decode_part(femu_slice_t b64, femu_arena_t *arena, femu_slice_t *out) {
+  femu_crypto_err_t err = femu_base64url_decode_ex(b64, false, arena, out);
+  if (err == FEMU_CRYPTO_OK) return FEMU_CRYPTO_OK;
+  return (femu_crypto_err_t)femu_crypto_jwt_part_error(err == FEMU_CRYPTO_ERR_OOM);
+}
+
+static femu_crypto_err_t jwt_parse_object(femu_slice_t raw, femu_arena_t *arena, femu_json_val_t *out) {
+  femu_json_err_t err = femu_json_parse(raw, arena, out);
+  if (err == FEMU_JSON_OK && out->kind == FEMU_JSON_OBJECT) return FEMU_CRYPTO_OK;
+  return (femu_crypto_err_t)femu_crypto_jwt_part_error(err == FEMU_JSON_ERR_OOM);
+}
+
+static uint8_t jwt_crit_state(const femu_json_val_t *header) {
+  const femu_json_val_t *crit = femu_json_object_get(header, femu_slice_from_cstr("crit"));
+  if (crit == NULL || crit->kind != FEMU_JSON_ARRAY) return femu_crypto_jwt_crit(crit != NULL, false, 0U, 0U);
+  size_t count = crit->u.array_val.count, named = 0U;
+  const femu_json_val_t *items = crit->u.array_val.items;
+  while (named < count && items[named].kind == FEMU_JSON_STRING && items[named].u.str_val.len > 0U) named++;
+  return femu_crypto_jwt_crit(true, true, count, named);
+}
+
+static femu_crypto_err_t jwt_check_hs256(femu_slice_t secret, femu_slice_t signing_input, femu_slice_t sig_b64,
+                                         femu_arena_t *arena) {
+  femu_slice_t sig;
+  femu_crypto_err_t err = jwt_decode_part(sig_b64, arena, &sig);
+  if (err != FEMU_CRYPTO_OK) return err;
+  if (sig.len != FEMU_SHA256_DIGEST_BYTES || !femu_hmac_sha256_verify(secret, signing_input, sig.ptr)) {
+    return FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH;
+  }
+  return FEMU_CRYPTO_OK;
+}
+
 femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
                                              femu_slice_t secret,
                                              bool allow_alg_none,
@@ -1468,90 +1378,27 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
   femu_slice_t pay_b64 = femu_slice_from_bytes(token.ptr + dot1 + 1U, dot2 - dot1 - 1U);
   femu_slice_t sig_b64 = femu_slice_from_bytes(token.ptr + dot2 + 1U, token.len - dot2 - 1U);
 
+  /* Both parts are decoded before either is parsed, and the header is reported first. */
   femu_slice_t hdr_raw, pay_raw;
-  /* The parts are read as the reference's jwt.rs base64url_decode reads them: unused trailing bits may be set
-   * (RFC 4648 3.5 lets a decoder accept them; the MAC covers the encoded text, not the decoded bytes). */
-  femu_crypto_err_t berr = femu_base64url_decode_ex(hdr_b64, false, arena, &hdr_raw);
-  if (berr != FEMU_CRYPTO_OK) {
-    return (femu_crypto_err_t)femu_crypto_jwt_part_error(berr == FEMU_CRYPTO_ERR_OOM);
-  }
-  berr = femu_base64url_decode_ex(pay_b64, false, arena, &pay_raw);
-  if (berr != FEMU_CRYPTO_OK) {
-    return (femu_crypto_err_t)femu_crypto_jwt_part_error(berr == FEMU_CRYPTO_ERR_OOM);
-  }
-
   femu_json_val_t hdr_obj, pay_obj;
-  femu_json_err_t jerr = femu_json_parse(hdr_raw, arena, &hdr_obj);
-  if (jerr != FEMU_JSON_OK) {
-    return (femu_crypto_err_t)femu_crypto_jwt_part_error(jerr == FEMU_JSON_ERR_OOM);
-  }
-  if (hdr_obj.kind != FEMU_JSON_OBJECT) {
-    return FEMU_CRYPTO_ERR_MALFORMED_JWT;
-  }
-  jerr = femu_json_parse(pay_raw, arena, &pay_obj);
-  if (jerr != FEMU_JSON_OK) {
-    return (femu_crypto_err_t)femu_crypto_jwt_part_error(jerr == FEMU_JSON_ERR_OOM);
-  }
-  if (pay_obj.kind != FEMU_JSON_OBJECT) {
-    return FEMU_CRYPTO_ERR_MALFORMED_JWT;
-  }
-
-  /* RFC 7515 §4.1.11: reject malformed `"crit"` and fail closed on any unrecognized critical extension */
-  const femu_json_val_t *crit_v = femu_json_object_get(&hdr_obj, femu_slice_from_cstr("crit"));
-  if (crit_v != NULL) {
-    if (crit_v->kind != FEMU_JSON_ARRAY || crit_v->u.array_val.count == 0U) {
-      return FEMU_CRYPTO_ERR_MALFORMED_JWT;
-    }
-    for (size_t i = 0U; i < crit_v->u.array_val.count; i++) {
-      const femu_json_val_t *item = &crit_v->u.array_val.items[i];
-      if (item->kind != FEMU_JSON_STRING || item->u.str_val.len == 0U) {
-        return FEMU_CRYPTO_ERR_MALFORMED_JWT;
-      }
-    }
-    return FEMU_CRYPTO_ERR_UNSUPPORTED_ALG;
-  }
+  femu_crypto_err_t perr = jwt_decode_part(hdr_b64, arena, &hdr_raw);
+  if (perr == FEMU_CRYPTO_OK) perr = jwt_decode_part(pay_b64, arena, &pay_raw);
+  if (perr == FEMU_CRYPTO_OK) perr = jwt_parse_object(hdr_raw, arena, &hdr_obj);
+  if (perr == FEMU_CRYPTO_OK) perr = jwt_parse_object(pay_raw, arena, &pay_obj);
+  if (perr != FEMU_CRYPTO_OK) return perr;
 
   const femu_json_val_t *alg_v = femu_json_object_get(&hdr_obj, femu_slice_from_cstr("alg"));
-  if (alg_v == NULL || alg_v->kind != FEMU_JSON_STRING) {
-    return FEMU_CRYPTO_ERR_MALFORMED_JWT;
-  }
-  femu_slice_t alg = alg_v->u.str_val;
-  uint8_t alg_code = femu_crypto_jwt_alg(alg.ptr, alg.len);
-
-  if (alg_code == 1U) {
-    if (secret.ptr == NULL || !femu_crypto_hs256_secret_ok(secret.len)) {
-      return FEMU_CRYPTO_ERR_INVALID_INPUT;
-    }
-    femu_slice_t sig_raw;
-    berr = femu_base64url_decode_ex(sig_b64, false, arena, &sig_raw);
-    if (berr != FEMU_CRYPTO_OK) {
-      return (femu_crypto_err_t)femu_crypto_jwt_part_error(berr == FEMU_CRYPTO_ERR_OOM);
-    }
-    if (sig_raw.len != FEMU_SHA256_DIGEST_BYTES) {
-      return FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH;
-    }
-    femu_slice_t signing_input = femu_slice_from_bytes(token.ptr, dot2);
-    if (!femu_hmac_sha256_verify(secret, signing_input, sig_raw.ptr)) {
-      return FEMU_CRYPTO_ERR_SIGNATURE_MISMATCH;
-    }
-    out_verified->alg = alg;
-    out_verified->header = hdr_obj;
-    out_verified->payload = pay_obj;
-    return FEMU_CRYPTO_OK;
-  }
-
-  if (alg_code == 2U) {
-    /* RFC 7519 §6.1 & `jwt.rs:89-95`: unsecured JWT is rejected unless `allow_alg_none` is true,
-       AND MUST carry an empty signature segment (`header.payload.`). */
-    uint32_t verdict = femu_crypto_jwt_none_verdict(allow_alg_none, sig_b64.len);
-    if (verdict != 0U) return (femu_crypto_err_t)verdict;
-    out_verified->alg = alg;
-    out_verified->header = hdr_obj;
-    out_verified->payload = pay_obj;
-    return FEMU_CRYPTO_OK;
-  }
-
-  return FEMU_CRYPTO_ERR_UNSUPPORTED_ALG;
+  bool has_alg = alg_v != NULL && alg_v->kind == FEMU_JSON_STRING;
+  femu_slice_t alg = has_alg ? alg_v->u.str_val : (femu_slice_t){0};
+  uint32_t verdict = femu_crypto_jwt_verdict(jwt_crit_state(&hdr_obj), has_alg, femu_crypto_jwt_alg(alg.ptr, alg.len),
+                                             allow_alg_none, secret.len, sig_b64.len);
+  femu_crypto_err_t err = verdict == 7U ? jwt_check_hs256(secret, femu_slice_from_bytes(token.ptr, dot2), sig_b64, arena)
+                                        : (femu_crypto_err_t)verdict;
+  if (err != FEMU_CRYPTO_OK) return err;
+  out_verified->alg = alg;
+  out_verified->header = hdr_obj;
+  out_verified->payload = pay_obj;
+  return FEMU_CRYPTO_OK;
 }
 
 /* --- Operating-System CSPRNG --- */

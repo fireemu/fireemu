@@ -204,7 +204,10 @@ void femu_h2_write_frame_header(_array uint8_t *out,
                                 uint8_t flags,
                                 uint32_t stream_id31)
   _requires(out._length == 9 && len24 <= 16777215U && stream_id31 <= 2147483647U)
-  _ensures(out[3] == ftype && out[4] == flags && out[5] < 128U);
+  _ensures(out[0] == len24 / 65536 && out[1] == len24 / 256 % 256 && out[2] == len24 % 256)
+  _ensures(out[3] == ftype && out[4] == flags)
+  _ensures(out[5] == stream_id31 / 16777216 && out[6] == stream_id31 / 65536 % 256)
+  _ensures(out[7] == stream_id31 / 256 % 256 && out[8] == stream_id31 % 256);
 
 /* Write a 5-byte gRPC length-prefixed message header */
 void femu_grpc_write_frame_header(_array uint8_t *out, uint8_t compressed, uint32_t msg_len)

@@ -585,18 +585,6 @@ static inline bool srv_live_h2(bool active, bool h2)
   return active && h2;
 }
 
-/* Field 1 of a protobuf message read for its string: 0 the length-delimited string, 1 field 1 with another wire type
- * (malformed), 2 another field (skipped). */
-static inline uint8_t srv_field1_kind(uint32_t field, uint8_t wire_type)
-  _ensures((return == 0) == (field == 1 && wire_type == 2))
-  _ensures((return == 1) == (field == 1 && wire_type != 2))
-  _ensures((return == 2) == (field != 1))
-{
-  if (field != 1U) return 2U;
-  if (wire_type == 2U) return 0U;
-  return 1U;
-}
-
 /* A Realtime Database stream ends when the store was replaced (another generation) or went back before what it sent. */
 static inline bool srv_rc_stream_stale(uint64_t stream_gen, uint64_t generation, uint64_t head, uint64_t sent)
   _ensures(return == (stream_gen != generation || head < sent))
@@ -830,10 +818,53 @@ static inline bool srv_observations_tail(_array const uint8_t *p, size_t len)
   return SRV_LIT_OBSERVATIONS(p, tail);
 }
 
+_include_pulse(FemuServerPaths,
+  module S = FStar.Seq
+  let is (s: S.seq FStar.UInt8.t) (i: nat) (c: int) = i < S.length s && FStar.UInt8.v (S.index s i) = c
+  (* The first '/' of the first n bytes of s at `i` or after it, or `n`. *)
+  let rec next_slash (s: S.seq FStar.UInt8.t) (n: nat) (i: nat{i <= n}) : Tot (e: nat{i <= e /\ e <= n}) (decreases n - i) =
+    if i = n then n else if is s i 47 then i else next_slash s n (i + 1)
+  (* The text from `a` to `n` is `/snapshots`. *)
+  let snapshots_at (s: S.seq FStar.UInt8.t) (n: nat) (a: nat) =
+    n - a = 10 && is s (a + 0) 47 && is s (a + 1) 115 && is s (a + 2) 110 && is s (a + 3) 97 && is s (a + 4) 112 && is s (a + 5) 115 && is s (a + 6) 104 && is s (a + 7) 111 && is s (a + 8) 116 && is s (a + 9) 115
+  (* The text from `a` to `n` is `/snapshots/<id>:restore`, where <id> is not empty and holds no '/'. *)
+  let restore_at (s: S.seq FStar.UInt8.t) (n: nat) (a: nat) =
+    n - a > 19 && is s (a + 0) 47 && is s (a + 1) 115 && is s (a + 2) 110 && is s (a + 3) 97 && is s (a + 4) 112 && is s (a + 5) 115 && is s (a + 6) 104 && is s (a + 7) 111 && is s (a + 8) 116 && is s (a + 9) 115 && is s (a + 10) 47 &&
+    is s (n - 8 + 0) 58 && is s (n - 8 + 1) 114 && is s (n - 8 + 2) 101 && is s (n - 8 + 3) 115 && is s (n - 8 + 4) 116 && is s (n - 8 + 5) 111 && is s (n - 8 + 6) 114 && is s (n - 8 + 7) 101 &&
+    next_slash s n (a + 11) >= n - 8
+  (* The text after the 13 bytes `/v1/sessions/` is a session name that is not empty and one of the two actions. *)
+  let snapshots_route (s: S.seq FStar.UInt8.t) (n: nat) =
+    n > 13 && (let a = next_slash s n 13 in a > 13 && (snapshots_at s n a || restore_at s n a))
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+#define SRV_NEXT_SLASH(p, n, i) \
+  ((_specint)_inline_pulse(FemuServerPaths.next_slash (reveal val_##p) (SizeT.v $(n)) (SizeT.v $(i))))
+#define SRV_SNAPSHOTS_AT(p, n, a) \
+  ((_Bool)_inline_pulse(FemuServerPaths.snapshots_at (reveal val_##p) (SizeT.v $(n)) (SizeT.v $(a))))
+#define SRV_RESTORE_AT(p, n, a) \
+  ((_Bool)_inline_pulse(FemuServerPaths.restore_at (reveal val_##p) (SizeT.v $(n)) (SizeT.v $(a))))
+#define SRV_SNAPSHOTS_ROUTE(p, n) ((_Bool)_inline_pulse(FemuServerPaths.snapshots_route (reveal val_##p) (SizeT.v $(n))))
+
+/* The first '/' at `from` or after it, or `len`. */
+static inline size_t srv_next_slash(_array const uint8_t *p, size_t len, size_t from)
+  _requires(p._length == len && from <= len)
+  _ensures(from <= return && return <= len && (_specint)return == SRV_NEXT_SLASH(p, len, from))
+{
+  size_t i = from;
+  while (i < len)
+    _invariant(p._length == len && from <= i && i <= len)
+    _invariant(SRV_NEXT_SLASH(p, len, i) == SRV_NEXT_SLASH(p, len, from))
+    _decreases(len - i)
+  {
+    if (p[i] == 47U) return i;
+    i = i + 1U;
+  }
+  return i;
+}
+
 /* Whether the action at `a` is exactly `/snapshots`. */
 static inline bool srv_snapshots_at(_array const uint8_t *p, size_t len, size_t a)
   _requires(p._length == len && a <= len)
-  _ensures(return == (len - a == 10 && SRV_LIT_SNAPSHOTS(p, a)))
+  _ensures(return == SRV_SNAPSHOTS_AT(p, len, a))
 {
   if (len - a != 10U) return false;
   return SRV_LIT_SNAPSHOTS(p, a);
@@ -842,35 +873,23 @@ static inline bool srv_snapshots_at(_array const uint8_t *p, size_t len, size_t 
 /* Whether the action at `a` is `/snapshots/<id>:restore` with no '/' in the id. */
 static inline bool srv_restore_at(_array const uint8_t *p, size_t len, size_t a)
   _requires(p._length == len && a <= len)
-  _ensures(return == (len - a > 19 && SRV_LIT_SNAPSHOT_ITEM(p, a) && SRV_LIT_RESTORE(p, len - 8) &&
-                      _forall(size_t k, (a + 11 <= k && k < len - 8) ==> p[k] != 47)))
+  _ensures(return == SRV_RESTORE_AT(p, len, a))
 {
   if (len - a <= 19U) return false;
   if (!SRV_LIT_SNAPSHOT_ITEM(p, a)) return false;
   size_t restore = len - 8U;
   if (!SRV_LIT_RESTORE(p, restore)) return false;
-  return femu_bytes_find_byte(p, len, a + 11U, 47U) >= restore;
+  return srv_next_slash(p, len, a + 11U) >= restore;
 }
 
 /* Whether the path after `/v1/sessions/` is `<s>/snapshots` or `<s>/snapshots/<id>:restore`, where <s> is not empty and
- * holds no '/'. The contract says when it is true only for a one-byte <s>; srv_snapshots_at and srv_restore_at say it for
- * any position. */
+ * holds no '/'. */
 static inline bool srv_snapshots_route(_array const uint8_t *p, size_t len)
   _requires(p._length == len && len > 13)
-  _ensures(return ==> (p[13] != 47 && ((len >= 24 && SRV_LIT_SNAPSHOTS(p, len - 10)) ||
-                                       (len >= 33 && SRV_LIT_RESTORE(p, len - 8)))))
-  _ensures((len == 24 && p[13] != 47 && SRV_LIT_SNAPSHOTS(p, 14)) ==> return)
-  _ensures((len > 33 && p[13] != 47 && SRV_LIT_SNAPSHOT_ITEM(p, 14) && SRV_LIT_RESTORE(p, len - 8) &&
-            _forall(size_t k, (25 <= k && k < len - 8) ==> p[k] != 47)) ==> return)
+  _ensures(return == SRV_SNAPSHOTS_ROUTE(p, len))
 {
-  if (p[13] == 47U) return false;
-  if (len == 14U) return false;
-  /* A one-byte session name (the search would give the same 14); the constant position is what the contract needs. */
-  if (p[14] == 47U) {
-    if (srv_snapshots_at(p, len, 14U)) return true;
-    return srv_restore_at(p, len, 14U);
-  }
-  size_t a = femu_bytes_find_byte(p, len, 14U, 47U);
+  size_t a = srv_next_slash(p, len, 13U);
+  if (a == 13U) return false;
   if (srv_snapshots_at(p, len, a)) return true;
   return srv_restore_at(p, len, a);
 }
@@ -880,11 +899,8 @@ static inline bool srv_snapshots_route(_array const uint8_t *p, size_t len)
 static inline uint8_t srv_control_post_error(bool post, _array const uint8_t *p, size_t len)
   _requires(p._length == len)
   _ensures(return <= 2)
-  _ensures(return != 0 ==> (post && len > 13 && SRV_LIT_SESSIONS(p, 0)))
   _ensures((return == 1) == (post && len > 13 && SRV_LIT_SESSIONS(p, 0) && len >= 35 && SRV_LIT_OBSERVATIONS(p, len - 22)))
-  _ensures(return == 2 ==> (p[13] != 47 && ((len >= 24 && SRV_LIT_SNAPSHOTS(p, len - 10)) ||
-                                            (len >= 33 && SRV_LIT_RESTORE(p, len - 8)))))
-  _ensures((post && len == 24 && SRV_LIT_SESSIONS(p, 0) && p[13] != 47 && SRV_LIT_SNAPSHOTS(p, 14)) ==> return == 2)
+  _ensures((return == 2) == (post && len > 13 && SRV_LIT_SESSIONS(p, 0) && return != 1 && SRV_SNAPSHOTS_ROUTE(p, len)))
 {
   if (!post) return 0U;
   if (!srv_sessions_head(p, len)) return 0U;

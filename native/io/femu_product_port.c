@@ -3,6 +3,7 @@
 #endif
 #include "femu_product_port.h"
 #include "femu_stream_queue.h"
+#include "femu_wire_emit.h"
 #include "femu_product_port_decide.h"
 #ifndef C2PULSE
 #include "femu_hub.h"
@@ -309,9 +310,8 @@ static femu_product_initial_result_t stream_begin_initial(
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL || reason == NULL) return FEMU_PRODUCT_INITIAL_FAILED;
   struct femu_product_conn *pc = c->product;
-  bool answering = (pc->mode == FEMU_PRODUCT_CONN_HTTP1 && pc->in_handler && !pc->replied) ||
-                   pc->mode == FEMU_PRODUCT_CONN_HELD;
-  if (!answering || status < 200U || status == 204U || status == 304U || !text_safe(reason) ||
+  bool answering = pc->mode == FEMU_PRODUCT_CONN_HELD || femu_pp_can_answer(pc->replied, pc->mode, pc->in_handler, false);
+  if (!answering || wire_length_rule(status, false) != 0U || !text_safe(reason) ||
       !text_safe(content_type) || !header_list_valid(headers, header_count)) return FEMU_PRODUCT_INITIAL_FAILED;
   femu_arena_t tmp;
   if (!femu_arena_init(&tmp, 1024U)) {
@@ -330,9 +330,8 @@ static femu_product_initial_result_t stream_begin_initial(
             (initial.len == 0U || product_room(srv, c));
   bool retain = false;
   if (ok && owned && initial.len != 0U) {
-    size_t queue_limit = femu_server_conn_write_limit(c), queue_room = c->wlen < queue_limit ? queue_limit - c->wlen : 0U;
-    size_t overhead = head.len + (chunked ? FEMU_STREAM_SIZE_LINE_CAP + 2U : 0U);
-    retain = overhead > queue_room || initial.len > queue_room - overhead;
+    retain = femu_pp_retain_body(c->wlen, femu_server_conn_write_limit(c), head.len,
+                                 chunked ? FEMU_STREAM_SIZE_LINE_CAP + 2U : 0U, initial.len);
     if (retain) {
       size_t *retained = &srv->product_retained_initial_bytes[pc->port_index];
       size_t budget = port_ops(srv, c)->max_retained_initial_bytes;
@@ -440,12 +439,8 @@ bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char
   /* An event name with a line break would start another field (an injected event). */
   if (event != NULL && !femu_pp_no_line_break((const uint8_t *)event, elen)) return false;
   /* Every line of `data` (CR, LF and CRLF all end a line in the event stream) becomes one `data:` field. */
-  size_t lines = 1U;
-  for (size_t at = femu_pp_line_end(data.ptr, data.len, 0U); at < data.len;
-       at = femu_pp_line_end(data.ptr, data.len, femu_pp_line_next(data.ptr, data.len, at))) {
-    lines++;
-  }
-  size_t cap = elen + 8U + data.len + lines * 7U + 2U;
+  if (data.len > SIZE_MAX / 32U) return false;
+  size_t cap = elen + 8U + (size_t)femu_pp_sse_data_size(data.ptr, data.len) + 2U;
   uint8_t *buf = (uint8_t *)malloc(cap);
   if (buf == NULL) return false;
   size_t pos = 0U;
@@ -531,11 +526,8 @@ static bool ws_write_frame(femu_server_t *srv, femu_conn_t *c, uint8_t opcode, f
 bool femu_product_ws_send(femu_server_t *srv, femu_conn_ref_t conn, uint8_t opcode, femu_slice_t payload) {
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_WEBSOCKET || c->close_after_write) return false;
-  bool control = opcode == FEMU_WS_OP_PING || opcode == FEMU_WS_OP_PONG;
-  if (!(opcode == FEMU_WS_OP_TEXT || opcode == FEMU_WS_OP_BINARY || control) || (control && payload.len > 125U)) {
-    return false;
-  }
-  if (opcode == FEMU_WS_OP_TEXT && !femu_utf8_validate(payload.ptr, payload.len)) return false;
+  uint8_t sendable = femu_pp_ws_sendable(opcode, payload.len);
+  if (sendable == 0U || (sendable == 2U && !femu_utf8_validate(payload.ptr, payload.len))) return false;
   if (!ws_write_frame(srv, c, opcode, payload)) return false;
   femu_server_flush_conn(srv, c);
   return c->active;

@@ -1,5 +1,6 @@
 #include "femu_decimal_scan.h"
 #include "femu_wire.h"
+#include "femu_wire_emit.h"
 
 /* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
 
@@ -93,7 +94,10 @@ void femu_h2_write_frame_header(_array uint8_t *out,
                                 uint8_t flags,
                                 uint32_t stream_id31)
   _requires(out._length == 9 && len24 <= 16777215U && stream_id31 <= 2147483647U)
-  _ensures(out[3] == ftype && out[4] == flags && out[5] < 128U)
+  _ensures(out[0] == len24 / 65536 && out[1] == len24 / 256 % 256 && out[2] == len24 % 256)
+  _ensures(out[3] == ftype && out[4] == flags)
+  _ensures(out[5] == stream_id31 / 16777216 && out[6] == stream_id31 / 65536 % 256)
+  _ensures(out[7] == stream_id31 / 256 % 256 && out[8] == stream_id31 % 256)
 {
   out[0] = (uint8_t)((len24 / 65536U) % 256U);
   out[1] = (uint8_t)((len24 / 256U) % 256U);
@@ -1604,6 +1608,46 @@ static uint32_t hpack_huff_find(_array const hpack_huff_sym_t *tab, uint64_t bit
   return 257U;
 }
 
+_include_pulse(FemuHpackStep,
+  (* Names the index of EOS so that the prover applies what is known of every table entry to it. *)
+  let at_index (i: FStar.SizeT.t) (n: nat) : prop = FStar.SizeT.v i == n
+  let eos (_: unit) : Lemma (at_index 256sz 256) = ()
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* Take the next symbol off the `nbits` buffered bits: its number, and the bits after it in `*rest` and `*left`. 257 when
+ * another byte is needed, 256 to refuse: the EOS symbol itself, or more than 30 bits that start no symbol (RFC 7541
+ * section 5.2). Then `*rest` and `*left` are what was given. */
+static uint32_t hpack_huff_step(_array const hpack_huff_sym_t *tab, uint64_t bitbuf, uint32_t nbits, _out uint64_t *rest,
+                                _out uint32_t *left)
+  _requires(tab._length == 257 && nbits < 64)
+  _requires(_forall(size_t k, k < 257 ==> (tab[k].nbits >= 5 && tab[k].nbits <= 30)))
+  _ensures(return <= 257)
+  _ensures(return < 256 ==> (tab[return].nbits <= nbits && *left == nbits - tab[return].nbits &&
+                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[return].nbits)) = UInt32.v $(tab[return].code)) &&
+                             (_Bool)_inline_pulse(UInt64.v $(*rest) = UInt64.v $(bitbuf) % pow2 (UInt32.v $(*left)))))
+  _ensures(_forall(size_t k, (k < return && k < 256) ==> !(tab[k].nbits <= nbits &&
+                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[k].nbits)) = UInt32.v $(tab[k].code)))))
+  _ensures(return >= 256 ==> (*rest == bitbuf && *left == nbits))
+  _ensures(return == 257 ==> nbits <= 30)
+  _ensures(return >= 256 ==> ((return == 256) == (nbits > 30 || (tab[256].nbits <= nbits &&
+                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[256].nbits)) = UInt32.v $(tab[256].code))))))
+{
+  *rest = bitbuf;
+  *left = nbits;
+  _ghost_stmt(FemuHpackStep.eos ());
+  if (nbits < 5U) return 257U;
+  uint32_t sym = hpack_huff_find(tab, bitbuf, nbits);
+  if (sym >= 256U) {
+    if (sym == 256U) return 256U;
+    return nbits > 30U ? 256U : 257U;
+  }
+  uint32_t after = nbits - tab[sym].nbits;
+  _ghost_stmt(FemuHpackHuff.low_bits $(bitbuf) $(after));
+  *left = after;
+  *rest = bitbuf & ((1ULL << after) - 1ULL);
+  return sym;
+}
+
 /* Whether the bits left after the last symbol are valid padding (RFC 7541 section 5.2): at most 7 bits,
  * all ones, the start of EOS. */
 static bool hpack_huff_padding_ok(uint64_t bitbuf, uint32_t nbits)
@@ -2546,6 +2590,8 @@ static bool format_response(femu_arena_t *arena,
   if (arena == NULL || reason_phrase == NULL || out_wire == NULL) {
     return false;
   }
+  uint32_t length_rule = wire_length_rule(status_code, body.len > 0U);
+  if (length_rule == 2U) return false;
   size_t extra_bytes = 0U;
   for (size_t i = 0U; i < extra_count; i++) {
     if (femu_wire_has_strict_ctl(extra_headers[i].name.ptr, extra_headers[i].name.len) ||
@@ -2570,11 +2616,7 @@ static bool format_response(femu_arena_t *arena,
   dst[pos++] = ' ';
   memcpy(dst + pos, reason_phrase, rlen);
   pos += rlen;
-  bool omit_cl = (status_code < 200U || status_code == 204U || status_code == 304U);
-  if (omit_cl && body.len > 0U) {
-    return false;
-  }
-  if (!omit_cl) {
+  if (length_rule == 0U) {
     memcpy(dst + pos, "\r\nContent-Length: ", 18U);
     pos += 18U;
     pos += wire_write_dec(dst + pos, (uint64_t)body.len);
@@ -2778,28 +2820,14 @@ static bool grpc_encode_message(femu_slice_t msg, bool tonic,
   if (arena == NULL || out_encoded == NULL || (msg.len > 0U && msg.ptr == NULL)) {
     return false;
   }
-  if (msg.len > SIZE_MAX / 3U) return false;
-  size_t out_cap = 0U;
-  for (size_t i = 0U; i < msg.len; i++) {
-    out_cap += (tonic ? femu_grpc_tonic_escape(msg.ptr[i]) : FemuWireSpec_grpc_msg_needs_pct_encode(msg.ptr[i])) ? 3U : 1U;
-  }
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, out_cap > 0U ? out_cap : 1U);
+  if (msg.len > 1073741824U) return false;
+  uint32_t len = wire_pct_len(msg.ptr, (uint32_t)msg.len, tonic);
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, len > 0U ? len : 1U);
   if (dst == NULL) {
     return false;
   }
-  static const char kHexUpper[] = "0123456789ABCDEF";
-  size_t pos = 0U;
-  for (size_t i = 0U; i < msg.len; i++) {
-    uint8_t b = msg.ptr[i];
-    if (tonic ? femu_grpc_tonic_escape(b) : FemuWireSpec_grpc_msg_needs_pct_encode(b)) {
-      dst[pos++] = '%';
-      dst[pos++] = (uint8_t)kHexUpper[(b >> 4U) & 0xFU];
-      dst[pos++] = (uint8_t)kHexUpper[b & 0xFU];
-    } else {
-      dst[pos++] = b;
-    }
-  }
-  *out_encoded = femu_slice_from_bytes(dst, pos);
+  (void)wire_pct_write(dst, len, msg.ptr, (uint32_t)msg.len, tonic);
+  *out_encoded = femu_slice_from_bytes(dst, len);
   return true;
 }
 
@@ -2961,26 +2989,12 @@ static bool hpack_huffman_decode(femu_slice_t src, femu_arena_t *arena, femu_sli
   for (size_t i = 0U; i < src.len; i++) {
     bitbuf = (bitbuf << 8U) | (uint64_t)src.ptr[i];
     nbits += 8U;
-    while (nbits >= 5U) {
-      uint32_t sym = hpack_huff_find(kHpackHuff, bitbuf, nbits);
-      if (sym == 256U) {
-        /* Explicit EOS inside stream is a COMPRESSION_ERROR per RFC 7541 §5.2 */
-        return false;
-      }
-      if (sym == 257U) {
-        if (nbits > 30U) {
-          return false;
-        }
-        break;
-      }
+    uint32_t sym = hpack_huff_step(kHpackHuff, bitbuf, nbits, &bitbuf, &nbits);
+    while (sym < 256U) {
       dst[out_len++] = (uint8_t)sym;
-      nbits -= kHpackHuff[sym].nbits;
-      if (nbits == 0U) {
-        bitbuf = 0ULL;
-      } else {
-        bitbuf &= (1ULL << nbits) - 1ULL;
-      }
+      sym = hpack_huff_step(kHpackHuff, bitbuf, nbits, &bitbuf, &nbits);
     }
+    if (sym == 256U) return false; /* EOS inside the string, or bits that start no symbol */
   }
 
   /* Remaining padding bits MUST be <= 7 bits and all `'1'`s (prefix of EOS) per RFC 7541 §5.2 */
@@ -3236,41 +3250,21 @@ femu_wire_err_t femu_hpack_decode_fields(femu_slice_t block,
     bool emit = true;
 
     uint32_t op = hpack_opcode(b);
-    if (op == 0U) {
-      uint32_t idx = 0U, next = 0U;
-      if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, hpack_prefix_bits(op), &idx, &next) != 0U) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      pos = next;
-      if (!hpack_lookup_index(idx, dyn, arena, &name, &val)) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-    } else if (op == 1U) {
-      if (seen_any_header) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      uint32_t new_sz = 0U, next = 0U;
-      if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, hpack_prefix_bits(op), &new_sz, &next) != 0U ||
-          new_sz > dyn->protocol_max_bytes) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      dyn->max_bytes = new_sz;
-      hpack_dyn_evict_to(dyn, new_sz);
-      pos = next;
+    uint32_t idx = 0U, next = 0U;
+    bool read = FemuWireSpec_hpack_decode_prefix_u32((uint8_t *)(uintptr_t)block.ptr, limit, pos, limit,
+                                                     hpack_prefix_bits(op), &idx, &next) == 0U;
+    uint32_t step = wire_hpack_step(op, read, idx, seen_any_header, dyn->protocol_max_bytes);
+    if (step == 0U) return FEMU_WIRE_ERR_HPACK;
+    pos = next;
+    if (step == 1U) {
+      if (!hpack_lookup_index(idx, dyn, arena, &name, &val)) return FEMU_WIRE_ERR_HPACK;
+    } else if (step == 2U) {
+      dyn->max_bytes = idx;
+      hpack_dyn_evict_to(dyn, idx);
       emit = false;
     } else {
-      /* `01xxxxxx` adds to the table with a 6-bit index; `0000xxxx` and `0001xxxx` do not, with a 4-bit index. */
-      bool incremental = op == 2U;
-      uint32_t idx = 0U, next = 0U;
-      if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, hpack_prefix_bits(op), &idx, &next) != 0U) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      pos = next;
       femu_slice_t dummy;
-      if (idx == 0U) {
+      if (step == 3U) {
         femu_wire_err_t ne = hpack_decode_string(block.ptr, limit, &pos, arena, &name);
         if (ne != FEMU_WIRE_OK) return ne;
       } else if (!hpack_lookup_index(idx, dyn, arena, &name, &dummy)) {
@@ -3278,7 +3272,7 @@ femu_wire_err_t femu_hpack_decode_fields(femu_slice_t block,
       }
       femu_wire_err_t ve = hpack_decode_string(block.ptr, limit, &pos, arena, &val);
       if (ve != FEMU_WIRE_OK) return ve;
-      if (incremental) hpack_dyn_insert(dyn, name, val);
+      if (op == 2U) hpack_dyn_insert(dyn, name, val); /* the other literals leave the table alone */
     }
 
     if (emit) {
@@ -3375,6 +3369,11 @@ static size_t hpack_write_literal_without_index(uint8_t *dst, femu_slice_t name,
   return pos;
 }
 
+/* The field block every gRPC response starts with: `:status: 200` (static index 8) and `content-type: application/grpc`
+ * as a literal without indexing (static index 31). */
+static const uint8_t kGrpcInitialBlock[] = {0x88U, 0x0FU, 0x10U, 16U,  'a', 'p', 'p', 'l', 'i', 'c',
+                                            'a',   't',   'i',   'o', 'n', '/', 'g', 'r', 'p', 'c'};
+
 static bool grpc_encode_unary_response(femu_arena_t *arena,
                                      uint32_t stream_id,
                                      uint32_t grpc_status,
@@ -3384,22 +3383,16 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
                                      const femu_http_header_t *headers,
                                      size_t header_count,
                                      femu_slice_t *out_frames) {
-  if (arena == NULL || out_frames == NULL || stream_id == 0U || stream_id > 2147483647U ||
-      (stream_id & 1U) == 0U || (grpc_message.len > 0U && grpc_message.ptr == NULL) ||
+  if (arena == NULL || out_frames == NULL || !wire_reply_stream_ok(stream_id) ||
+      (grpc_message.len > 0U && grpc_message.ptr == NULL) ||
       (opt_pb_body != NULL && opt_pb_body->len > 0U && opt_pb_body->ptr == NULL)) {
     return false;
   }
-  if (opt_pb_body != NULL && opt_pb_body->len > 16384U - 5U) {
-    /* Check BEFORE adding 5U to prevent `size_t` wrap and enforce `SETTINGS_MAX_FRAME_SIZE = 16384` */
-    return false;
-  }
+  const bool has_body = opt_pb_body != NULL;
+  const size_t body_len = has_body ? opt_pb_body->len : 0U;
   femu_slice_t pct_msg = femu_slice_from_bytes(NULL, 0U);
-  if (grpc_message.len > 0U) {
-    if (!grpc_encode_message(grpc_message, tonic, arena, &pct_msg)) {
-      return false;
-    }
-  }
-  uint32_t headers_cap = femu_grpc_unary_metadata_cap(pct_msg.len, header_count, opt_pb_body != NULL);
+  if (grpc_message.len > 0U && !grpc_encode_message(grpc_message, tonic, arena, &pct_msg)) return false;
+  uint32_t headers_cap = femu_grpc_unary_metadata_cap(pct_msg.len, header_count, has_body);
   if (headers_cap == 0U || (header_count != 0U && headers == NULL)) return false;
   for (size_t i = 0U; i < header_count; i++) {
     if (headers[i].name.ptr == NULL || headers[i].value.ptr == NULL) return false;
@@ -3407,90 +3400,45 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
     headers_cap = femu_grpc_unary_add_metadata(headers_cap, headers[i].name.len, headers[i].value.len);
     if (headers_cap == 0U) return false;
   }
-  uint8_t status_buf[20];
-  size_t slen = wire_write_dec(status_buf, (uint64_t)grpc_status);
-  femu_slice_t status_slice = femu_slice_from_bytes(status_buf, slen);
-
-  size_t body_wire_len = opt_pb_body != NULL ? (5U + opt_pb_body->len) : 0U;
-  /* Open responses omit :status and content-type. Preserve the original 96-byte reservation for plain trailers. */
-  if (response_open && header_count == 0U) headers_cap = 96U + (uint32_t)pct_msg.len;
-  size_t cap = headers_cap + (opt_pb_body != NULL ? (9U + body_wire_len + 96U) : 0U);
+  uint32_t cap = wire_grpc_reply_room(headers_cap, (uint32_t)pct_msg.len, response_open && header_count == 0U,
+                                      has_body, body_len);
+  if (cap == 0U) return false;
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, cap);
-  if (buf == NULL) {
-    return false;
-  }
+  if (buf == NULL) return false;
 
-  static const femu_slice_t kContentTypeVal = {(const uint8_t *)"application/grpc", 16U};
   static const femu_slice_t kGrpcStatusName = {(const uint8_t *)"grpc-status", 11U};
   static const femu_slice_t kGrpcMsgName = {(const uint8_t *)"grpc-message", 12U};
+  uint8_t status_buf[20];
+  femu_slice_t status_slice = femu_slice_from_bytes(status_buf, wire_write_dec(status_buf, (uint64_t)grpc_status));
 
   size_t pos = 0U;
-  if (opt_pb_body == NULL) {
-    /* Final HEADERS. A trailers-only refusal must also carry the initial response headers. */
-    size_t hstart = pos + 9U;
-    size_t hp = hstart;
-    if (!response_open) {
-      buf[hp++] = 0x88U; /* Indexed `:status: 200` (static index 8) */
-      buf[hp++] = 0x0FU; /* Literal without indexing, static index 31 (`content-type`) */
-      buf[hp++] = 0x10U;
-      hp += hpack_write_int7(buf + hp, kContentTypeVal.len);
-      memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
-      hp += kContentTypeVal.len;
-    }
-    hp += hpack_write_literal_without_index(buf + hp, kGrpcStatusName, status_slice);
-    if (pct_msg.len > 0U) {
-      hp += hpack_write_literal_without_index(buf + hp, kGrpcMsgName, pct_msg);
-    }
-    for (size_t i = 0U; i < header_count; i++) {
-      hp += hpack_write_literal_without_index(buf + hp, headers[i].name, headers[i].value);
-    }
-    femu_h2_write_frame_header(buf + pos,
-                               (uint32_t)(hp - hstart),
-                               FEMU_H2_FRAME_HEADERS,
-                               FEMU_H2_FLAG_END_HEADERS | FEMU_H2_FLAG_END_STREAM,
-                               stream_id);
-    pos = hp;
-  } else {
-    /* 1. Initial `HEADERS` (`:status: 200`, `content-type: application/grpc`, `END_HEADERS`) */
-    size_t h1 = pos + 9U;
-    size_t hp = h1;
-    buf[hp++] = 0x88U;
-    buf[hp++] = 0x0FU;
-    buf[hp++] = 0x10U;
-    hp += hpack_write_int7(buf + hp, kContentTypeVal.len);
-    memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
-    hp += kContentTypeVal.len;
-    femu_h2_write_frame_header(
-        buf + pos, (uint32_t)(hp - h1), FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, stream_id);
-    pos = hp;
-
-    /* 2. `DATA` frame carrying 5-byte gRPC message header + Protobuf payload */
-    femu_h2_write_frame_header(
-        buf + pos, (uint32_t)body_wire_len, FEMU_H2_FRAME_DATA, 0U, stream_id);
-    pos += 9U;
-    femu_grpc_write_frame_header(buf + pos, 0U, (uint32_t)opt_pb_body->len);
-    pos += 5U;
-    if (opt_pb_body->len > 0U) {
-      memcpy(buf + pos, opt_pb_body->ptr, opt_pb_body->len);
-      pos += opt_pb_body->len;
-    }
-
-    /* 3. Trailing `HEADERS` (`grpc-status`, optional `grpc-message`, `END_HEADERS | END_STREAM`) */
-    size_t h2 = pos + 9U;
-    size_t tp = h2;
-    tp += hpack_write_literal_without_index(buf + tp, kGrpcStatusName, status_slice);
-    if (pct_msg.len > 0U) {
-      tp += hpack_write_literal_without_index(buf + tp, kGrpcMsgName, pct_msg);
-    }
-    femu_h2_write_frame_header(buf + pos,
-                               (uint32_t)(tp - h2),
-                               FEMU_H2_FRAME_HEADERS,
-                               FEMU_H2_FLAG_END_HEADERS | FEMU_H2_FLAG_END_STREAM,
-                               stream_id);
-    pos = tp;
+  if (has_body) {
+    /* The initial HEADERS, then one DATA frame with the 5-byte gRPC prefix and the payload. */
+    const size_t n = sizeof(kGrpcInitialBlock);
+    memcpy(buf + 9U, kGrpcInitialBlock, n);
+    femu_h2_write_frame_header(buf, (uint32_t)n, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, stream_id);
+    pos = 9U + n;
+    femu_h2_write_frame_header(buf + pos, (uint32_t)(5U + body_len), FEMU_H2_FRAME_DATA, 0U, stream_id);
+    femu_grpc_write_frame_header(buf + pos + 9U, 0U, (uint32_t)body_len);
+    pos += 14U;
+    if (body_len > 0U) memcpy(buf + pos, opt_pb_body->ptr, body_len);
+    pos += body_len;
   }
-
-  *out_frames = femu_slice_from_bytes(buf, pos);
+  /* The final HEADERS. A refusal without a body also carries the initial response fields. */
+  size_t hstart = pos + 9U;
+  size_t hp = hstart;
+  if (!has_body && !response_open) {
+    memcpy(buf + hp, kGrpcInitialBlock, sizeof(kGrpcInitialBlock));
+    hp += sizeof(kGrpcInitialBlock);
+  }
+  hp += hpack_write_literal_without_index(buf + hp, kGrpcStatusName, status_slice);
+  if (pct_msg.len > 0U) hp += hpack_write_literal_without_index(buf + hp, kGrpcMsgName, pct_msg);
+  for (size_t i = 0U; i < header_count; i++) {
+    hp += hpack_write_literal_without_index(buf + hp, headers[i].name, headers[i].value);
+  }
+  femu_h2_write_frame_header(buf + pos, (uint32_t)(hp - hstart), FEMU_H2_FRAME_HEADERS,
+                             FEMU_H2_FLAG_END_HEADERS | FEMU_H2_FLAG_END_STREAM, stream_id);
+  *out_frames = femu_slice_from_bytes(buf, hp);
   return true;
 }
 
@@ -3518,22 +3466,16 @@ bool femu_h2_encode_status_response(femu_arena_t *arena,
                                     uint16_t status,
                                     femu_slice_t body,
                                     femu_slice_t *out_frames) {
-  if (arena == NULL || out_frames == NULL || stream_id == 0U || stream_id > 2147483647U ||
-      (stream_id & 1U) == 0U || status < 100U || status > 999U || body.len > 16384U ||
+  if (arena == NULL || out_frames == NULL || !wire_reply_stream_ok(stream_id) || status < 100U || status > 999U || body.len > 16384U ||
       (body.len > 0U && body.ptr == NULL)) {
     return false;
   }
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 9U + 5U + 9U + body.len);
   if (buf == NULL) return false;
-  size_t pos = 9U;
-  buf[pos++] = 0x08U; /* Literal without indexing, static name 8 (`:status`) */
-  buf[pos++] = 0x03U;
-  buf[pos++] = (uint8_t)('0' + status / 100U);
-  buf[pos++] = (uint8_t)('0' + (status / 10U) % 10U);
-  buf[pos++] = (uint8_t)('0' + status % 10U);
-  femu_h2_write_frame_header(buf, 5U, FEMU_H2_FRAME_HEADERS,
-                             (uint8_t)(FEMU_H2_FLAG_END_HEADERS | (body.len == 0U ? FEMU_H2_FLAG_END_STREAM : 0U)),
-                             stream_id);
+  size_t pos = 9U + wire_status_field(buf + 9U, status, false);
+  uint8_t flags = 0U;
+  (void)wire_fragment(5U, 16384U, true, body.len == 0U, &flags);
+  femu_h2_write_frame_header(buf, 5U, FEMU_H2_FRAME_HEADERS, flags, stream_id);
   if (body.len > 0U) {
     femu_h2_write_frame_header(buf + pos, (uint32_t)body.len, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, stream_id);
     pos += 9U;
@@ -3549,33 +3491,20 @@ bool femu_grpc_encode_response_headers_with_metadata(femu_arena_t *arena,
                                                      const femu_http_header_t *headers,
                                                      size_t header_count,
                                                      femu_slice_t *out_frame) {
-  if (arena == NULL || out_frame == NULL || stream_id == 0U || stream_id > 2147483647U ||
-      (stream_id & 1U) == 0U) {
+  if (arena == NULL || out_frame == NULL || !wire_reply_stream_ok(stream_id)) {
     return false;
   }
-  static const femu_slice_t kContentTypeVal = {(const uint8_t *)"application/grpc", 16U};
-  size_t extra = 0U;
+  size_t cap = 64U;
   for (size_t i = 0U; i < header_count; i++) {
-    extra += 16U + headers[i].name.len + headers[i].value.len;
+    if (!femu_bytes_budget_fits(headers[i].name.len, headers[i].value.len, cap, SIZE_MAX / 2U)) return false;
+    cap += 24U + headers[i].name.len + headers[i].value.len;
   }
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 64U + extra);
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, cap);
   if (buf == NULL) return false;
-  size_t hp = 9U;
-  buf[hp++] = 0x88U;
-  buf[hp++] = 0x0FU;
-  buf[hp++] = 0x10U;
-  hp += hpack_write_int7(buf + hp, kContentTypeVal.len);
-  memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
-  hp += kContentTypeVal.len;
+  size_t hp = 9U + sizeof(kGrpcInitialBlock);
+  memcpy(buf + 9U, kGrpcInitialBlock, sizeof(kGrpcInitialBlock));
   for (size_t i = 0U; i < header_count; i++) {
-    if (headers[i].name.len == 0U) continue;
-    buf[hp++] = 0x00U;
-    hp += hpack_write_int7(buf + hp, headers[i].name.len);
-    memcpy(buf + hp, headers[i].name.ptr, headers[i].name.len);
-    hp += headers[i].name.len;
-    hp += hpack_write_int7(buf + hp, headers[i].value.len);
-    memcpy(buf + hp, headers[i].value.ptr, headers[i].value.len);
-    hp += headers[i].value.len;
+    if (headers[i].name.len > 0U) hp += hpack_write_literal_without_index(buf + hp, headers[i].name, headers[i].value);
   }
   femu_h2_write_frame_header(
       buf, (uint32_t)(hp - 9U), FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, stream_id);
