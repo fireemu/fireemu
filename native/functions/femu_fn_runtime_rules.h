@@ -2259,4 +2259,21 @@ static inline uint32_t femu_fn_rt_name_lookup(uint32_t held)
   return held == 1U || held == 3U ? 2U : 0U;
 }
 
+/* Number of bytes from a worker stderr line that fit into startup_err[cap] after `used` existing bytes
+ * (reserving 1 byte for a newline separator when used > 0 and 1 byte for the trailing NUL). */
+static inline size_t femu_fn_rt_startup_err_copy_len(size_t used, size_t cap, size_t line_len)
+  _requires(cap > 0 && used < cap)
+  _ensures(return <= line_len)
+  _ensures((used == 0 && return == (line_len < cap - 1 ? line_len : cap - 1)) ||
+           (used > 0 && used + 1 >= cap && return == 0) ||
+           (used > 0 && used + 1 < cap && return == (line_len < cap - 2 - used ? line_len : cap - 2 - used)))
+{
+  size_t avail = cap - 1U - used;
+  if (used > 0U) {
+    if (avail <= 1U) return 0U;
+    avail -= 1U;
+  }
+  return line_len < avail ? line_len : avail;
+}
+
 #endif

@@ -3309,9 +3309,6 @@ static void sa5_cli_provider_file_boundaries(void) {
   CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(ordinary), &e.arena) == NULL);
   /* Supply a synthetic stored row for each independent reason that an export must fail. */
   static const char *const fields[] = {
-      "\"createdAt\":\"0\",\"validSince\":\"0\",\"passwordHash\":\"marker\"",
-      "\"createdAt\":\"0\",\"validSince\":\"0\",\"customAuth\":true",
-      "\"createdAt\":\"0\",\"validSince\":\"0\",\"passwordUpdatedAt\":0",
       "\"validSince\":\"0\"",
       "\"createdAt\":\"0\"",
   };
@@ -3324,11 +3321,36 @@ static void sa5_cli_provider_file_boundaries(void) {
     CHECK(error != NULL && strcmp(error, "unsupported Auth account fields") == 0);
     CHECK(partial.ptr == NULL && partial.len == 0U);
   }
-  femu_slice_t supported = femu_slice_from_cstr("{\"localId\":\"last\",\"createdAt\":\"0\",\"validSince\":\"0\",\"customAuth\":false}");
+  femu_slice_t supported = femu_slice_from_cstr("{\"localId\":\"last\",\"createdAt\":\"0\",\"validSince\":\"0\",\"customAuth\":true,\"passwordUpdatedAt\":1234}");
   CHECK(femu_btree_upsert(&e.svc.auth_store, key, supported, NULL) == FEMU_STORE_OK);
+  /* Sign up an ordinary email/password user, export, re-import into a fresh service with a different secret,
+   * and verify signInWithPassword works with the right password and rejects a wrong password. */
+  CHECK(sa5_ok(&e, sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+      "{\"email\":\"pw-export@example.com\",\"password\":\"S3cretPass!\",\"returnSecureToken\":true}")));
   femu_slice_t saved;
   CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved) == NULL);
   CHECK(fsc_has(saved, "\"localId\":\"first\"") && fsc_has(saved, "\"localId\":\"last\""));
+  CHECK(fsc_has(saved, "\"femuHmacSha256:") && fsc_has(saved, "\"customAuth\":true"));
+
+  sac_env_t fresh;
+  sac_open(&fresh, SAC_EMULATOR);
+  CHECK(femu_auth_artifact_import_accounts(&fresh.svc, saved, &fresh.arena) == NULL);
+  CHECK(sa5_ok(&fresh, sac_req(&fresh, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword", "key=k", NULL,
+      "{\"email\":\"pw-export@example.com\",\"password\":\"S3cretPass!\",\"returnSecureToken\":true}")));
+  CHECK(sac_req(&fresh, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword", "key=k", NULL,
+      "{\"email\":\"pw-export@example.com\",\"password\":\"WrongPass!\",\"returnSecureToken\":true}") == 400U);
+  /* Official Firebase Emulator fakeHash convention imports and signs in cleanly. */
+  static const char fake_doc[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[{"
+      "\"localId\":\"fake-pw\",\"email\":\"fake@example.com\",\"createdAt\":\"0\",\"validSince\":\"0\","
+      "\"passwordHash\":\"fakeHash:salt=fakeSalt1:password=emuSecret99\",\"salt\":\"fakeSalt1\"}]}";
+  CHECK(femu_auth_artifact_import_accounts(&fresh.svc, femu_slice_from_cstr(fake_doc), &fresh.arena) == NULL);
+  CHECK(sa5_ok(&fresh, sac_req(&fresh, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword", "key=k", NULL,
+      "{\"email\":\"fake@example.com\",\"password\":\"emuSecret99\",\"returnSecureToken\":true}")));
+  /* Unrecognized passwordHash format is still rejected on import. */
+  static const char bad_pw[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[{"
+      "\"localId\":\"bad-pw\",\"createdAt\":\"0\",\"validSince\":\"0\",\"passwordHash\":\"synthetic-unsupported-field\"}]}";
+  CHECK(femu_auth_artifact_import_accounts(&fresh.svc, femu_slice_from_cstr(bad_pw), &fresh.arena) != NULL);
+  sac_close(&fresh);
   sac_close(&e);
 }
 

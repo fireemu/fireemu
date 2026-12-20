@@ -2564,6 +2564,8 @@ static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *rea
   (void)rt_spawn_worker(rt, serr, sizeof(serr));
 }
 
+static void rt_on_stderr_readable(femu_fn_runtime_t *rt);
+
 static void rt_on_stdout_readable(femu_fn_runtime_t *rt) {
   uint8_t buf[16384];
   for (int iter = 0; iter < 16 && rt->stdout_fd >= 0; iter++) {
@@ -2578,6 +2580,7 @@ static void rt_on_stdout_readable(femu_fn_runtime_t *rt) {
     }
     if (got == 4U) {
       if (!rt->hello_received) {
+        if (rt->stderr_fd >= 0) rt_on_stderr_readable(rt);
         rt->startup_failed = true;
         if (rt->startup_err[0] == '\0') {
           snprintf(rt->startup_err, sizeof(rt->startup_err), "worker exited before sending hello");
@@ -2666,8 +2669,14 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
     if (got == 4U) {
       rt_publish_stderr(rt, NULL, 0);
       if (rt->stderr_len > 0U) {
-        if (rt->startup_err[0] == '\0') {
-          snprintf(rt->startup_err, sizeof(rt->startup_err), "%.*s", (int)rt->stderr_len, rt->stderr_line);
+        if (!rt->hello_received) {
+          size_t used = strlen(rt->startup_err);
+          size_t copy = femu_fn_rt_startup_err_copy_len(used, sizeof(rt->startup_err), rt->stderr_len);
+          if (copy > 0U) {
+            if (used > 0U) rt->startup_err[used++] = '\n';
+            memcpy(rt->startup_err + used, rt->stderr_line, copy);
+            rt->startup_err[used + copy] = '\0';
+          }
         }
         femu_fn_outbox_append_log(
             &rt->outbox, rt_now_virtual_ms(rt), "STDERR", "", "", rt->stderr_line, rt->stderr_len);
@@ -2683,8 +2692,14 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       uint32_t kept = femu_fn_rt_stderr_byte((uint8_t)c, rt->stderr_len, sizeof(rt->stderr_line));
       if (kept == 0U) {
         if (rt->stderr_len > 0U) {
-          if (!rt->hello_received && rt->startup_err[0] == '\0') {
-            snprintf(rt->startup_err, sizeof(rt->startup_err), "%.*s", (int)rt->stderr_len, rt->stderr_line);
+          if (!rt->hello_received) {
+            size_t used = strlen(rt->startup_err);
+            size_t copy = femu_fn_rt_startup_err_copy_len(used, sizeof(rt->startup_err), rt->stderr_len);
+            if (copy > 0U) {
+              if (used > 0U) rt->startup_err[used++] = '\n';
+              memcpy(rt->startup_err + used, rt->stderr_line, copy);
+              rt->startup_err[used + copy] = '\0';
+            }
           }
           femu_fn_outbox_append_log(
               &rt->outbox, rt_now_virtual_ms(rt), "STDERR", "", "", rt->stderr_line, rt->stderr_len);

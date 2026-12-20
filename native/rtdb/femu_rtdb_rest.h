@@ -340,6 +340,16 @@ void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, 
 void femu_rtdb_visit_resources(const void *server, femu_rtdb_root_fn visit, void *context);
 void femu_rtdb_server_reset_scope(void *server, femu_slice_t project);
 
+/* Copy-on-write snapshot of one namespace (`project != NULL`: `<project>-default-rtdb`) or all namespaces
+ * (`project == NULL`: default session). */
+typedef struct femu_rtdb_snapshot femu_rtdb_snapshot_t;
+femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, const femu_slice_t *ns);
+bool femu_rtdb_db_snapshot_restore(femu_rtdb_db_t *db, const femu_rtdb_snapshot_t *snap, const femu_slice_t *ns);
+void femu_rtdb_snapshot_destroy(femu_rtdb_snapshot_t *snap);
+uint64_t femu_rtdb_snapshot_bytes(const femu_rtdb_snapshot_t *snap);
+femu_rtdb_snapshot_t *femu_rtdb_server_snapshot_capture(void *server, const femu_slice_t *project);
+bool femu_rtdb_server_snapshot_restore(void *server, const femu_rtdb_snapshot_t *snap, const femu_slice_t *project);
+
 /* What is not served yet (`femu_rtdb_rest_pending`). */
 typedef enum {
   FEMU_RTDB_PENDING_NONE = 0,

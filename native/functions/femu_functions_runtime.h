@@ -12,7 +12,7 @@
 #include "femu_rtdb_rest.h"
 
 /* Keep a full function name and the longest scheduler refusal through cold start. */
-#define FEMU_FN_STARTUP_ERROR_CAP 512U
+#define FEMU_FN_STARTUP_ERROR_CAP 2048U
 #define FEMU_FN_MAX_HTTP_PROXIES 16U
 #define FEMU_FN_MAX_REQUEST_BODY_BYTES (32U * 1024U * 1024U)
 #define FEMU_FN_MAX_RESPONSE_BYTES (64U * 1024U * 1024U)

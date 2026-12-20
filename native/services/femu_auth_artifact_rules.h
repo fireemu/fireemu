@@ -63,11 +63,24 @@ static inline uint32_t femu_auth_artifact_storage(bool ignored, bool account, bo
   return settings ? 3U : 0U;
 }
 
-/* The ordinary file format has no fields for password state or custom authentication. Both timestamps are required. */
-static inline bool femu_auth_artifact_exportable(size_t hash, bool custom, bool updated, bool created, bool valid_since)
-  _ensures(return == (hash == 0 && !custom && !updated && created && valid_since))
+/* Ordinary file export requires both timestamps; password state and customAuth are preserved. */
+static inline bool femu_auth_artifact_exportable(bool created, bool valid_since)
+  _ensures(return == (created && valid_since))
 {
-  return hash == 0U && !custom && !updated && created && valid_since;
+  return created && valid_since;
+}
+
+/* Decode one ASCII hex digit to 0..15, or 16 for any non-hex byte. */
+static inline uint32_t femu_auth_artifact_hex_nibble(uint8_t c)
+  _ensures(return <= 16)
+  _ensures(return == ((c >= 48 && c <= 57) ? (c - 48)
+                    : ((c >= 97 && c <= 102) ? (c - 87)
+                    : ((c >= 65 && c <= 70) ? (c - 55) : 16))))
+{
+  if (c >= (uint8_t)'0' && c <= (uint8_t)'9') return (uint32_t)(c - (uint8_t)'0');
+  if (c >= (uint8_t)'a' && c <= (uint8_t)'f') return (uint32_t)(c - (uint8_t)'a' + 10U);
+  if (c >= (uint8_t)'A' && c <= (uint8_t)'F') return (uint32_t)(c - (uint8_t)'A' + 10U);
+  return 16U;
 }
 
 /* Verify both the scan length and allocated element count before deciding whether sorting is necessary. */

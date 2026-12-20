@@ -899,6 +899,8 @@ static void clear_fault_snapshots(femu_server_t *srv) {
   for (size_t i = 0; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     femu_fault_destroy(srv->fault_snapshots[i]);
     srv->fault_snapshots[i] = NULL;
+    femu_rtdb_snapshot_destroy(srv->rtdb_snapshots[i]);
+    srv->rtdb_snapshots[i] = NULL;
   }
 }
 
@@ -913,6 +915,14 @@ static void save_snap_clock(femu_server_t *srv, femu_fault_plan_t *faults, femu_
     srv->fault_snapshots[idx] = faults;
     femu_rc_clear(srv->rc_snapshots[idx]);
     memcpy(srv->rc_snapshots[idx], saved, sizeof(srv->rc_snapshots[idx]));
+    femu_rtdb_snapshot_destroy(srv->rtdb_snapshots[idx]);
+    srv->rtdb_snapshots[idx] = NULL;
+    for (size_t p = 0U; p < FEMU_SERVER_MAX_PRODUCT_PORTS; p++) {
+      if (srv->product_ops[p] == &femu_rtdb_product_ops && srv->product_ctx[p] != NULL) {
+        srv->rtdb_snapshots[idx] = femu_rtdb_server_snapshot_capture(srv->product_ctx[p], NULL);
+        break;
+      }
+    }
     srv->snap_clock_valid[idx] = true;
     srv->snap_clock_name_len[idx] = (uint8_t)name.len;
     memcpy(srv->snap_clock_name[idx], name.ptr, name.len);
@@ -2103,6 +2113,14 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       rc_stream_abort_all(srv);
       (void)femu_btree_restore(&srv->store, sname);
       femu_btree_adopt_fork(&srv->store, &fs_next);
+      if (srv->rtdb_snapshots[cidx] != NULL) {
+        for (size_t p = 0U; p < FEMU_SERVER_MAX_PRODUCT_PORTS; p++) {
+          if (srv->product_ops[p] == &femu_rtdb_product_ops && srv->product_ctx[p] != NULL) {
+            (void)femu_rtdb_server_snapshot_restore(srv->product_ctx[p], srv->rtdb_snapshots[cidx], NULL);
+            break;
+          }
+        }
+      }
       bool wait_for_fn = true;
       if (req->body.len > 0U) {
         femu_json_val_t jrb;
@@ -2156,6 +2174,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         femu_fault_destroy(srv->fault_snapshots[cidx]);
         srv->fault_snapshots[cidx] = NULL;
         femu_rc_clear(srv->rc_snapshots[cidx]);
+        femu_rtdb_snapshot_destroy(srv->rtdb_snapshots[cidx]);
+        srv->rtdb_snapshots[cidx] = NULL;
         srv->snap_clock_valid[cidx] = false;
       }
       (void)femu_services_delete_checkpoint(&srv->services, sname);
@@ -5929,9 +5949,22 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
         cfg->has_functions_seed ? &cfg->functions_seed : NULL, fn_err,
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {
-      if (!srv->refused_function_count)
-        femu_diagnostic_line("femu_server_init: failed starting Functions runtime: %s",
-                fn_err[0] ? fn_err : "unknown error");
+      if (!srv->refused_function_count) {
+        const char *p = fn_err[0] ? fn_err : "unknown error";
+        const char *nl = strchr(p, '\n');
+        if (nl == NULL) {
+          femu_diagnostic_line("femu_server_init: failed starting Functions runtime: %s", p);
+        } else {
+          femu_diagnostic_line("femu_server_init: failed starting Functions runtime: %.*s", (int)(nl - p), p);
+          for (const char *line = nl + 1; *line != '\0';) {
+            const char *next = strchr(line, '\n');
+            size_t len = next != NULL ? (size_t)(next - line) : strlen(line);
+            femu_diagnostic_line("  %.*s", (int)len, line);
+            if (next == NULL) break;
+            line = next + 1;
+          }
+        }
+      }
       femu_server_destroy(srv);
       return false;
     }

@@ -666,7 +666,7 @@ static int resource_snapshot_order(const void *left, const void *right) {
   return femu_slice_cmp(*(const femu_slice_t *)left, *(const femu_slice_t *)right);
 }
 
-#define SNAPSHOT_PART_COUNT 7U
+#define SNAPSHOT_PART_COUNT 8U
 
 static void append_snapshot_resources(femu_sbuf_t *buf, const femu_cow_btree_t *store,
                                       const femu_session_snapshots_t *named) {
@@ -1120,8 +1120,8 @@ void femu_control_resources(femu_server_t *srv, femu_server_route_reply_t *reply
  * `snapshot_route` 2870-3060). Its snapshots are its own: a name the daemon's session or another session holds is
  * not found here. --- */
 
-/* The parts a named-session snapshot captures (RTDB is reset/dropped on session reset/delete, not snapshotted). */
-#define NAMED_SNAPSHOT_PARTS "\"firestore\",\"firestore field config\",\"storage\",\"auth\",\"faults\",\"text indexes\",\"pubsub\""
+/* The parts a named-session snapshot captures (including RTDB). */
+#define NAMED_SNAPSHOT_PARTS "\"firestore\",\"firestore field config\",\"storage\",\"auth\",\"faults\",\"text indexes\",\"pubsub\",\"database\""
 static const char kSnapshotParts[] = "[" NAMED_SNAPSHOT_PARTS "]";
 static const char kSnapshotPartsWithAppCheck[] = "[" NAMED_SNAPSHOT_PARTS ",\"app check\"]";
 #undef NAMED_SNAPSHOT_PARTS
@@ -1259,13 +1259,30 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
   if (outcome != 0U) return route_error(srv, reply, (uint16_t)reply_status, st == 400U ? kSnapshotNameRequired : "INTERNAL");
   uint64_t bytes = 0U;
   bool has_appcheck = false;
+  femu_session_snap_t *captured_snap = NULL;
   for (size_t i = 0U; i < snaps->count; i++) {
-    const femu_session_snap_t *snap = snaps->items[i];
+    femu_session_snap_t *snap = snaps->items[i];
     if (femu_slice_eq(femu_session_snap_name(snap), name->u.str_val)) {
-      bytes = femu_session_snap_bytes(snap);
+      captured_snap = snap;
       has_appcheck = femu_session_snap_has_appcheck(snap);
       break;
     }
+  }
+  if (captured_snap != NULL) {
+    const char *project_str = femu_sessions_project(reg, session);
+    if (project_str != NULL) {
+      femu_slice_t proj = femu_slice_from_cstr(project_str);
+      for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+        if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i] != NULL) {
+          femu_rtdb_snapshot_t *rsnap = femu_rtdb_server_snapshot_capture(srv->product_ctx[i], &proj);
+          if (rsnap != NULL) {
+            femu_session_snap_attach_rtdb(captured_snap, rsnap, femu_rtdb_snapshot_bytes(rsnap));
+          }
+          break;
+        }
+      }
+    }
+    bytes = femu_session_snap_bytes(captured_snap);
   }
   char text[640U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
   (void)snprintf(text, sizeof(text),
@@ -1298,6 +1315,27 @@ static bool reply_snapshot_restore(femu_server_t *srv, femu_server_route_reply_t
   if (outcome != 0U) return route_error(srv, reply, (uint16_t)reply_status, "INTERNAL");
   reply->notify_listeners = true;
   if (pubsub != NULL) femu_ps_port_invalidate_delivery(srv);
+  const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
+  if (snaps != NULL) {
+    const char *project_str = femu_sessions_project(reg, session);
+    if (project_str != NULL) {
+      femu_slice_t proj = femu_slice_from_cstr(project_str);
+      for (size_t i = 0U; i < snaps->count; i++) {
+        if (femu_slice_eq(femu_session_snap_name(snaps->items[i]), name)) {
+          femu_rtdb_snapshot_t *rsnap = femu_session_snap_rtdb(snaps->items[i]);
+          if (rsnap != NULL) {
+            for (size_t p = 0U; p < FEMU_SERVER_MAX_PRODUCT_PORTS; p++) {
+              if (srv->product_ops[p] == &femu_rtdb_product_ops && srv->product_ctx[p] != NULL) {
+                (void)femu_rtdb_server_snapshot_restore(srv->product_ctx[p], rsnap, &proj);
+                break;
+              }
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
   char text[256U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
   (void)snprintf(text, sizeof(text), "{\"clock\":\"%s\",\"name\":\"%.*s\",\"restored\":true,\"session\":\"%.*s\"}", clock,
                  (int)name.len, (const char *)name.ptr, (int)session.len, (const char *)session.ptr);

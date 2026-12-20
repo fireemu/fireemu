@@ -108,6 +108,60 @@ void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project) {
   femu_rtdb_db_remove_namespace(server->db, ns);
 }
 
+femu_rtdb_snapshot_t *femu_rtdb_server_snapshot_capture(void *ctx, const femu_slice_t *project) {
+  rtdb_server_t *server = (rtdb_server_t *)ctx;
+  if (server == NULL || server->db == NULL) return femu_rtdb_db_snapshot_capture(NULL, NULL);
+  if (project == NULL) return femu_rtdb_db_snapshot_capture(server->db, NULL);
+  static const char suffix[] = "-default-rtdb";
+  size_t suffix_len = sizeof(suffix) - 1U;
+  if (project->len == 0U || project->len + suffix_len > FEMU_RTDB_NAMESPACE_MAX_BYTES) {
+    return femu_rtdb_db_snapshot_capture(NULL, NULL);
+  }
+  uint8_t ns_buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+  memcpy(ns_buf, project->ptr, project->len);
+  memcpy(ns_buf + project->len, suffix, suffix_len);
+  femu_slice_t ns = femu_slice_from_bytes(ns_buf, project->len + suffix_len);
+  return femu_rtdb_db_snapshot_capture(server->db, &ns);
+}
+
+bool femu_rtdb_server_snapshot_restore(void *ctx, const femu_rtdb_snapshot_t *snap, const femu_slice_t *project) {
+  rtdb_server_t *server = (rtdb_server_t *)ctx;
+  if (server == NULL || server->db == NULL || snap == NULL) return true;
+  if (project != NULL) {
+    static const char suffix[] = "-default-rtdb";
+    size_t suffix_len = sizeof(suffix) - 1U;
+    if (project->len == 0U || project->len + suffix_len > FEMU_RTDB_NAMESPACE_MAX_BYTES) return true;
+    uint8_t ns_buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+    memcpy(ns_buf, project->ptr, project->len);
+    memcpy(ns_buf + project->len, suffix, suffix_len);
+    femu_slice_t ns = femu_slice_from_bytes(ns_buf, project->len + suffix_len);
+    for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
+      next = sub->next;
+      if (femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) (void)femu_product_close(server->srv, sub->conn);
+    }
+    for (rtdb_socket_t *s = server->sockets, *next; s != NULL; s = next) {
+      next = s->next;
+      if (femu_slice_eq(femu_rtdb_ws_namespace(s->ws), ns)) (void)femu_product_close(server->srv, s->conn);
+    }
+    lp_close_namespace(server, ns);
+    rtdb_drain_closed(server);
+    return femu_rtdb_db_snapshot_restore(server->db, snap, &ns);
+  }
+  for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
+    next = sub->next;
+    (void)femu_product_close(server->srv, sub->conn);
+  }
+  for (rtdb_socket_t *s = server->sockets, *next; s != NULL; s = next) {
+    next = s->next;
+    (void)femu_product_close(server->srv, s->conn);
+  }
+  for (size_t i = 0U; i < femu_rtdb_db_namespace_count(server->db); i++) {
+    lp_close_namespace(server, femu_rtdb_db_namespace_at(server->db, i));
+  }
+  rtdb_drain_closed(server);
+  return femu_rtdb_db_snapshot_restore(server->db, snap, NULL);
+}
+
 void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *context) {
   const rtdb_server_t *server = ctx;
   if (!server) return;

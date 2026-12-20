@@ -20,6 +20,7 @@
 #include "femu_crypto.h"
 #include "femu_session_registry.h"
 #include "femu_fault_plan.h"
+#include "femu_rtdb_rest.h"
 #endif
 
 typedef struct femu_session_snap {
@@ -32,6 +33,7 @@ typedef struct femu_session_snap {
   struct femu_appcheck_project_snapshot *appcheck;
   struct femu_fault_plan *faults;
   struct femu_ps_scope_snapshot *pubsub;
+  struct femu_rtdb_snapshot *rtdb;
 } femu_session_snap_t;
 
 femu_slice_t femu_session_snap_name(const femu_session_snap_t *snap)
@@ -59,6 +61,19 @@ bool femu_session_snap_has_appcheck(const femu_session_snap_t *snap)
 }
 
 #ifndef C2PULSE
+struct femu_rtdb_snapshot *femu_session_snap_rtdb(const femu_session_snap_t *snap) {
+  return snap != NULL ? snap->rtdb : NULL;
+}
+
+void femu_session_snap_attach_rtdb(femu_session_snap_t *snap, struct femu_rtdb_snapshot *rtdb, uint64_t bytes) {
+  if (snap == NULL) {
+    femu_rtdb_snapshot_destroy(rtdb);
+    return;
+  }
+  femu_rtdb_snapshot_destroy(snap->rtdb);
+  snap->rtdb = rtdb;
+  snap->bytes = scope_bytes_add(snap->bytes, bytes);
+}
 _Static_assert(sizeof(((femu_session_snap_t *)0)->name) == FEMU_SESSION_SNAPSHOT_NAME_MAX + 1U, "Snapshot names include their terminator.");
 
 _Static_assert(FEMU_SESSION_SNAPSHOT_NAME_MAX == 64U && FEMU_SESSION_SNAPSHOTS_MAX == 16U, "Snapshot name and slot limits.");
@@ -78,6 +93,7 @@ static void snap_free(femu_session_snap_t *snap) {
   femu_appcheck_project_snapshot_destroy(snap->appcheck);
   femu_fault_destroy(snap->faults);
   femu_ps_scope_snapshot_free(snap->pubsub);
+  femu_rtdb_snapshot_destroy(snap->rtdb);
   free(snap);
 }
 

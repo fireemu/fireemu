@@ -1045,13 +1045,14 @@ static bool auth_artifact_providers(const femu_json_val_t *row, auth_user_rec_t 
 }
 
 /* Decode each row before publishing any of an ordinary artifact's accounts. */
-static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena_t *arena, bool production,
-                                          auth_user_rec_t *rec) {
+static const char *auth_read_artifact_row(const femu_json_val_t *row, const femu_services_t *svc, femu_arena_t *arena,
+                                          bool production, auth_user_rec_t *rec) {
   const char *invalid = "invalid ordinary Auth account artifact";
   if (row->kind != FEMU_JSON_OBJECT) return invalid;
   static const char *const keys[] = {
       "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince", "mfaInfo",
       "lastLoginAt", "lastRefreshAt", "phoneNumber", "providerUserInfo", "customAttributes",
+      "passwordHash", "salt", "passwordUpdatedAt", "customAuth", "version",
   };
   if (!auth_json_only_members(row, keys, sizeof(keys) / sizeof(keys[0]))) return "unsupported Auth account fields";
   /* The HTTP import helpers accept null as missing. The file codec requires a value of the declared type. */
@@ -1059,17 +1060,89 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
     if (row->u.object_val.members[i].value->kind == FEMU_JSON_NULL) return invalid;
   }
   memset(rec, 0, sizeof(*rec));
-  femu_slice_t attributes, phone, created, since;
+  femu_slice_t attributes, phone, created, since, pw_hash, salt_text;
   if (!auth_artifact_optional_text(row, "phoneNumber", &phone) ||
       auth_read_import_profile(row, rec, &attributes) != NULL || !auth_artifact_providers(row, rec) ||
       !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
+      !auth_opt_bool(row, "customAuth", false, &rec->custom_auth) ||
       auth_read_import_display(row, rec) != NULL || auth_stored_import_profile(rec) != NULL ||
       femu_auth_profile_error(false, false, rec->display_name.len, rec->photo_url.len, FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) != 0U ||
       !auth_artifact_optional_text(row, "createdAt", &created) ||
       !auth_artifact_optional_text(row, "validSince", &since) ||
+      !auth_artifact_optional_text(row, "passwordHash", &pw_hash) ||
+      !auth_artifact_optional_text(row, "salt", &salt_text) ||
       (created.ptr != NULL && !femu_svc_decimal_i64(created.ptr, 0U, created.len, &rec->created_at_ms)) ||
       (since.ptr != NULL && !femu_svc_decimal_i64(since.ptr, 0U, since.len, &rec->valid_since_sec))) {
     return invalid;
+  }
+  const femu_json_val_t *jver = femu_json_object_get(row, femu_slice_from_cstr("version"));
+  if (jver != NULL && (jver->kind != FEMU_JSON_INT64 || jver->u.int64_val < 0)) return invalid;
+  const femu_json_val_t *jpwu = femu_json_object_get(row, femu_slice_from_cstr("passwordUpdatedAt"));
+  if (jpwu != NULL) {
+    if (jpwu->kind != FEMU_JSON_INT64) return invalid;
+    rec->has_password_updated_at = true;
+    rec->password_updated_at_ms = jpwu->u.int64_val;
+  }
+  if (pw_hash.ptr != NULL && pw_hash.len > 0U) {
+    static const char kHmacPrefix[] = "femuHmacSha256:";
+    static const char kImpPrefix[] = "femuImported:";
+    static const char kFakePrefix[] = "fakeHash:salt=";
+    static const char kFakePwSep[] = ":password=";
+    if (femu_svc_prefix(pw_hash.ptr, pw_hash.len, (const uint8_t *)kHmacPrefix, sizeof(kHmacPrefix) - 1U)) {
+      femu_slice_t b64 = femu_slice_from_bytes(pw_hash.ptr + sizeof(kHmacPrefix) - 1U,
+                                               pw_hash.len - (sizeof(kHmacPrefix) - 1U));
+      femu_slice_t digest = {0}, key_bytes = {0};
+      if (salt_text.ptr == NULL || salt_text.len == 0U || !femu_pwhash_base64_valid(b64) ||
+          !femu_pwhash_base64_valid(salt_text)) {
+        return invalid;
+      }
+      if (!femu_pwhash_base64_decode(b64, arena, &digest) || !femu_pwhash_base64_decode(salt_text, arena, &key_bytes)) {
+        return "out of memory";
+      }
+      if (digest.len != 32U || key_bytes.len == 0U || key_bytes.len > 64U) return invalid;
+      femu_pwhash_spec_t spec;
+      memset(&spec, 0, sizeof(spec));
+      spec.algorithm = FEMU_PWHASH_HMAC;
+      spec.family = FEMU_PWHASH_FAMILY_SHA256;
+      spec.key = key_bytes;
+      if (!auth_imported_hash_encode(&spec, digest, femu_slice_from_bytes(NULL, 0U), arena, &rec->password_hash)) {
+        return "out of memory";
+      }
+    } else if (femu_svc_prefix(pw_hash.ptr, pw_hash.len, (const uint8_t *)kImpPrefix, sizeof(kImpPrefix) - 1U)) {
+      femu_slice_t b64 = femu_slice_from_bytes(pw_hash.ptr + sizeof(kImpPrefix) - 1U,
+                                               pw_hash.len - (sizeof(kImpPrefix) - 1U));
+      femu_slice_t raw = {0};
+      if (!femu_pwhash_base64_valid(b64)) return invalid;
+      if (!femu_pwhash_base64_decode(b64, arena, &raw)) return "out of memory";
+      if (!auth_password_hash_is_imported(raw)) return invalid;
+      rec->password_hash = raw;
+    } else if (femu_svc_prefix(pw_hash.ptr, pw_hash.len, (const uint8_t *)kFakePrefix, sizeof(kFakePrefix) - 1U)) {
+      const uint8_t *rest = pw_hash.ptr + sizeof(kFakePrefix) - 1U;
+      size_t rest_len = pw_hash.len - (sizeof(kFakePrefix) - 1U);
+      size_t sep_len = sizeof(kFakePwSep) - 1U;
+      size_t found = rest_len + 1U;
+      for (size_t k = 0U; k + sep_len <= rest_len; k++) {
+        if (memcmp(rest + k, kFakePwSep, sep_len) == 0) {
+          found = k;
+          break;
+        }
+      }
+      if (found > rest_len) return invalid;
+      femu_slice_t plain = femu_slice_from_bytes(rest + found + sep_len, rest_len - found - sep_len);
+      if (svc != NULL) {
+        char *hex = (char *)femu_arena_alloc(arena, 65U);
+        if (hex == NULL) return "out of memory";
+        auth_hash_password_hex(svc, plain, hex);
+        rec->password_hash = femu_slice_from_bytes((const uint8_t *)hex, 64U);
+      }
+    } else if (femu_slice_eq(pw_hash, femu_slice_from_cstr(FEMU_AUTH_REDACTED_PASSWORD_HASH))) {
+      if (!auth_imported_hash_encode(NULL, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U), arena,
+                                     &rec->password_hash)) {
+        return "out of memory";
+      }
+    } else {
+      return invalid;
+    }
   }
   uint32_t action = femu_auth_attributes_input(attributes.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES);
   if (action == 2U) return invalid;
@@ -1122,7 +1195,7 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
   const char *refusal = NULL;
   for (size_t i = 0U; i < users->u.array_val.count; i++) {
     auth_user_rec_t rec;
-    refusal = auth_read_artifact_row(&users->u.array_val.items[i], arena, production, &rec);
+    refusal = auth_read_artifact_row(&users->u.array_val.items[i], svc, arena, production, &rec);
     if (refusal != NULL) break;
     if (imported_at != NULL) auth_advance_valid_since(&rec.has_emulator_valid_since, &rec.emulator_valid_since_sec, auth_millis_whole_second(auth_instant_millis(*imported_at)), true);
     femu_slice_t key = auth_uid_key(arena, rec.uid);
@@ -1209,8 +1282,7 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   }
   auth_user_rec_t rec;
   parse_stored_user(&parsed, &rec);
-  if (!femu_auth_artifact_exportable(rec.password_hash.len, rec.custom_auth, rec.has_password_updated_at,
-                                     rec.has_created_at, rec.has_valid_since)) {
+  if (!femu_auth_artifact_exportable(rec.has_created_at, rec.has_valid_since)) {
     export->error = "unsupported Auth account fields";
     return false;
   }
@@ -1258,6 +1330,57 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
     parse_stored_user(&parsed, &rec);
     rec.admin_created = true;
     rec.email_verified_recorded = true;
+    if (rec.password_hash.len > 0U) {
+      if (auth_password_hash_is_imported(rec.password_hash)) {
+        femu_slice_t b64 = {0};
+        if (femu_base64_std_encode(rec.password_hash, arena, &b64) != FEMU_CRYPTO_OK) {
+          femu_sbuf_free(&output);
+          return "out of memory";
+        }
+        static const char kImpPrefix[] = "femuImported:";
+        size_t pfx = sizeof(kImpPrefix) - 1U;
+        uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, pfx + b64.len);
+        if (buf == NULL) {
+          femu_sbuf_free(&output);
+          return "out of memory";
+        }
+        memcpy(buf, kImpPrefix, pfx);
+        if (b64.len > 0U) memcpy(buf + pfx, b64.ptr, b64.len);
+        rec.download_hash = femu_slice_from_bytes(buf, pfx + b64.len);
+        rec.download_salt = femu_slice_from_cstr("");
+      } else if (rec.password_hash.len == 64U) {
+        uint8_t raw_mac[32];
+        bool hex_ok = true;
+        for (size_t j = 0U; j < 32U; j++) {
+          uint32_t hi = femu_auth_artifact_hex_nibble(rec.password_hash.ptr[j * 2U]);
+          uint32_t lo = femu_auth_artifact_hex_nibble(rec.password_hash.ptr[j * 2U + 1U]);
+          if (hi >= 16U || lo >= 16U) {
+            hex_ok = false;
+            break;
+          }
+          raw_mac[j] = (uint8_t)((hi << 4) | lo);
+        }
+        if (hex_ok) {
+          femu_slice_t b64_mac = {0}, b64_key = {0};
+          if (femu_base64_std_encode(femu_slice_from_bytes(raw_mac, 32U), arena, &b64_mac) != FEMU_CRYPTO_OK ||
+              femu_base64_std_encode(svc->jwt_secret, arena, &b64_key) != FEMU_CRYPTO_OK) {
+            femu_sbuf_free(&output);
+            return "out of memory";
+          }
+          static const char kHmacPrefix[] = "femuHmacSha256:";
+          size_t pfx = sizeof(kHmacPrefix) - 1U;
+          uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, pfx + b64_mac.len);
+          if (buf == NULL) {
+            femu_sbuf_free(&output);
+            return "out of memory";
+          }
+          memcpy(buf, kHmacPrefix, pfx);
+          if (b64_mac.len > 0U) memcpy(buf + pfx, b64_mac.ptr, b64_mac.len);
+          rec.download_hash = femu_slice_from_bytes(buf, pfx + b64_mac.len);
+          rec.download_salt = b64_key;
+        }
+      }
+    }
     if (i > 0U) (void)femu_sbuf_put_byte(&output, ',');
     if (!auth_put_account_info(&output, &rec, arena, FEMU_PROFILE_EMULATOR, true)) {
       femu_sbuf_free(&output);

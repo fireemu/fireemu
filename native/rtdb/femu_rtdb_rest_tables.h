@@ -37,6 +37,14 @@ static inline size_t rest_shift_slots(size_t slot, size_t count, size_t capacity
   return count - slot;
 }
 
+/* Number of namespaces a snapshot captures: 1 when targeting a single present namespace, 0 if absent, else all. */
+static inline size_t rest_snapshot_count(bool single, bool found, size_t total)
+  _ensures(return == (single ? (found ? 1 : 0) : total))
+{
+  if (single) return found ? 1U : 0U;
+  return total;
+}
+
 /* A small map is emitted in insertion order. Advance only after storing the index of the current item. */
 static inline size_t rest_identity(size_t at, size_t count, _out size_t *entry)
   _requires(at < count)
