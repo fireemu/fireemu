@@ -2079,7 +2079,9 @@ static FEMU_TEST_NOINLINE void test_mut_server_h2_rest(void) {
   CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && rs.data_frames == 0U && rs.hdr[0] == 0x89U);
 
   ms_h2_collect_rest_stream(in, got, 11U, &rs);
-  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && rs.data_len == 10U && memcmp(rs.data, "Not Found\n", 10U) == 0);
+  /* RFC 9113 §8.1: HEAD response carries content-length: 10 in HEADERS with END_STREAM and zero DATA frames. */
+  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && rs.data_frames == 0U && rs.data_len == 0U &&
+        ms_has(rs.hdr, rs.hdr_len, "10"));
 
   /* 3. Content-length mismatch on h2c REST resets only that stream with PROTOCOL_ERROR. */
   fp = ms_h2_rest_req(frames, 1U, "POST", "/v1/projects/demo-h2rest/databases/(default)/documents:commit",

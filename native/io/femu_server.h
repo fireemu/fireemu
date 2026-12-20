@@ -302,6 +302,7 @@ typedef struct {
   /* One response over the queue limit is being sent. Later pipelined requests wait until it is out. */
   bool large_output;
   bool is_websocket;
+  bool http1_is_head;
   uint8_t *rbuf;
   size_t roff;
   size_t rlen;

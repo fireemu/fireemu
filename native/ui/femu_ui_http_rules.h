@@ -29,10 +29,10 @@ static inline bool femu_ui_length_width(uint64_t n)
   return n == 0U || n > 12U;
 }
 
-static inline bool femu_ui_no_payload(bool invoke, bool head, bool runner, uint32_t status)
-  _ensures(return == ((invoke && head) || (runner && (status == 204 || status == 304))))
+static inline bool femu_ui_no_payload(bool head, bool runner, uint32_t status)
+  _ensures(return == (head || (runner && (status == 204 || status == 304))))
 {
-  return (invoke && head) || (runner && (status == 204U || status == 304U));
+  return head || (runner && (status == 204U || status == 304U));
 }
 
 static inline bool femu_ui_copy_type(uint64_t n, uint64_t cap)

@@ -1191,7 +1191,7 @@ bool femu_ps_sub_seek_to_snapshot(femu_ps_sub_state_t *state, const femu_ps_subs
                                   const femu_ps_filter_t *filter, const femu_ps_snap_capture_t *capture,
                                   int64_t created_at_nanos, femu_ps_times_t times, femu_ps_error_t *err) {
   femu_ps_id_table_t existing;
-  femu_ps_id_table_init(&existing, false);
+  femu_ps_id_table_init(&existing, true);
   if (!femu_ps_id_table_reserve(&existing, state->count)) return femu_ps_fail_oom(err);
   for (size_t i = 0U; i < state->count; i++) (void)femu_ps_id_table_insert(&existing, state->entries[i].stored);
   size_t missing = 0U;

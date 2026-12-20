@@ -1891,6 +1891,11 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  "Too many active resumable upload sessions",
                                  out_status, out_reason, out_content_type, out_body);
       }
+      if (femu_storage_session_credential(admitted.bound, admitted.privileged)) {
+        u->ac_bound = true;
+        memcpy(u->ac_app_id, admitted.app_id, sizeof(u->ac_app_id));
+        memcpy(u->ac_epoch, admitted.epoch, sizeof(u->ac_epoch));
+      }
       if (!se_slot_set_text(u->bucket, sizeof(u->bucket), &u->bucket_len, bucket) ||
           !se_slot_set_text(u->obj_name, sizeof(u->obj_name), &u->obj_name_len, obj_name)) {
         storage_free_upload_slot(svc, u);
@@ -2237,6 +2242,11 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         return reply_storage_err(true, arena, 429U, "Too Many Requests", "rateLimitExceeded",
                                  "Too many active upload sessions",
                                  out_status, out_reason, out_content_type, out_body);
+      }
+      if (femu_storage_session_credential(admitted.bound, admitted.privileged)) {
+        u->ac_bound = true;
+        memcpy(u->ac_app_id, admitted.app_id, sizeof(u->ac_app_id));
+        memcpy(u->ac_epoch, admitted.epoch, sizeof(u->ac_epoch));
       }
       if (!se_slot_set_text(u->bucket, sizeof(u->bucket), &u->bucket_len, bucket) ||
           !se_slot_set_text(u->obj_name, sizeof(u->obj_name), &u->obj_name_len, obj_name)) {

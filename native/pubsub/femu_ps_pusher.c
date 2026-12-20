@@ -303,13 +303,12 @@ static step_t advance_request(worker_t *w, uint64_t now_ms) {
 
 /* `nack_push_if_current`: the message that failed and every one behind it go back at once. */
 static void nack_rest(worker_t *w, femu_ps_reading_t at) {
-  femu_ps_times_t times = femu_ps_service_times(w->owner->svc, at);
   for (size_t i = w->next; i < w->batch.received_count; i++) {
     const femu_ps_received_t *r = &w->batch.received[i];
     femu_slice_t id = femu_slice_from_bytes((const uint8_t *)r->ack_id, r->ack_id_len);
     femu_ps_error_t ignored;
     femu_ps_error_init(&ignored);
-    (void)femu_ps_modify_ack_deadline(w->owner->svc->reg, worker_name(w), &id, 1U, 0U, times, &ignored);
+    (void)femu_ps_service_modify_ack_deadline(w->owner->svc, worker_name(w), &id, 1U, 0U, at, &ignored);
     femu_ps_error_reset(&ignored);
   }
 }
@@ -344,10 +343,9 @@ static bool worker_run(worker_t *w, femu_ps_reading_t at, uint64_t now_ms) {
     femu_slice_t id = femu_slice_from_bytes((const uint8_t *)r->ack_id, r->ack_id_len);
     femu_ps_error_t err;
     femu_ps_error_init(&err);
-    bool acked = femu_ps_acknowledge(w->owner->svc->reg, worker_name(w), &id, 1U, NULL, &err);
+    bool acked = femu_ps_service_acknowledge(w->owner->svc, worker_name(w), &id, 1U, at, &err);
     femu_ps_error_reset(&err);
     if (!acked) return true;
-    femu_ps_service_retry_dead_letters(w->owner->svc, at);
     w->next++;
   }
 }

@@ -274,6 +274,7 @@ C2PULSE_BODY_ALLOWLIST = {
     ("native/services/femu_auth_quota_rules.h", "femu_auth_quota_compact"): "unused-parameter silencer under !C2PULSE",
     ("native/services/femu_auth_quota_rules.h", "femu_auth_quota_scan"): "unused-parameter silencer under !C2PULSE",
     ("native/services/femu_auth_shape_scan.h", "femu_auth_ascii_upper_copy"): "unused-parameter silencer under !C2PULSE",
+    ("native/services/femu_auth_tenant.c", "femu_auth_tenant_debug_fail_history_write"): "test-only debug hook guarded by FEMU_TEST_ALLOC_COUNTERS || C2PULSE (no #else split)",
     ("native/services/femu_auth_text_out.h", "femu_auth_owner_prefix_text"): "unused-parameter silencer under !C2PULSE",
     ("native/services/femu_auth_text_out.h", "femu_auth_uuid4_text"): "unused-parameter silencer under !C2PULSE",
     ("native/services/femu_auth_text_out.h", "femu_auth_base62_id"): "unused-parameter silencer under !C2PULSE",
@@ -688,28 +689,53 @@ def clauses(head, keyword):
 
 
 def c2pulse_in_kernel_bodies(contracts):
-    """Find registered kernels whose body contains a C2PULSE preprocessor conditional.
+    """Find registered kernels whose body or enclosing file-scope conditional splits on C2PULSE or FEMU_SCALAR_SCANS.
 
-    A C2PULSE branch inside a proved kernel body splits what PAL verifies from what the compiler ships.
-    Move harmless compiler hints (like asm barriers) into a macro outside the body that expands to nothing under C2PULSE."""
+    A C2PULSE/FEMU_SCALAR_SCANS branch inside or around a proved kernel splits what PAL verifies from what the compiler
+    ships. Move harmless compiler hints (like asm barriers) into a macro outside the body that expands to nothing under
+    C2PULSE."""
     by_file = {}
     for path, name in contracts:
         by_file.setdefault(path, set()).add(name)
+    pp_re = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(?:(?:[^\n]*\\\r?\n)*[^\n]*)", re.M)
+    split_macro = re.compile(r"\b(?:C2PULSE|FEMU_SCALAR_SCANS)\b")
     hits = {}
     for path, target_names in sorted(by_file.items()):
         file = ROOT / path
         if not file.is_file():
             continue
         source = file.read_text(errors="replace")
-        if "C2PULSE" not in source:
+        if "C2PULSE" not in source and "FEMU_SCALAR_SCANS" not in source:
             continue
         blank = lambda match: " " + "\n" * match[0].count("\n")
         text = re.sub(COMMENTS, blank, source, flags=re.S)
-        c2_lines = sorted(
-            text.count("\n", 0, m.start()) + 1
-            for m in C2PULSE_DIRECTIVE.finditer(text)
-            if re.search(r"\bC2PULSE\b", m.group(0))
-        )
+        c2_lines = []
+        enclosing_spans = []
+        stack = []
+        for m in pp_re.finditer(text):
+            kind = m[1]
+            ln = text.count("\n", 0, m.start()) + 1
+            has_split = bool(split_macro.search(m[0]))
+            if kind in ("if", "ifdef", "ifndef"):
+                stack.append([ln, has_split])
+                if has_split:
+                    c2_lines.append(ln)
+            elif kind == "elif":
+                if stack:
+                    if stack[-1][1]:
+                        enclosing_spans.append((stack[-1][0], ln))
+                    stack[-1] = [ln, stack[-1][1] or has_split]
+                if has_split:
+                    c2_lines.append(ln)
+            elif kind == "else":
+                if stack and stack[-1][1]:
+                    enclosing_spans.append((stack[-1][0], ln))
+                    stack[-1][0] = ln
+            elif kind == "endif":
+                if stack:
+                    start_ln, was_split = stack.pop()
+                    if was_split:
+                        enclosing_spans.append((start_ln, ln))
         if not c2_lines:
             continue
         braces = parens = groups = 0
@@ -731,8 +757,10 @@ def c2pulse_in_kernel_bodies(contracts):
                     fn, start_line = opened
                     if fn in target_names:
                         inside = [ln for ln in c2_lines if start_line <= ln <= end_line]
-                        if inside:
-                            hits.setdefault((path, fn), []).extend(inside)
+                        outer = [s for s, e in enclosing_spans if s < start_line and end_line < e]
+                        found = sorted(set(inside + outer))
+                        if found:
+                            hits.setdefault((path, fn), []).extend(found)
                     opened = None
             if braces or word in "{};":
                 if not braces:

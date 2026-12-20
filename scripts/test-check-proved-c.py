@@ -666,6 +666,22 @@ class MacroAndPreprocessed(unittest.TestCase):
             )
             hits = lint.c2pulse_in_kernel_bodies({("native/m.c", "f")})
             self.assertEqual(hits, {("native/m.c", "f"): [3]})
+            (lint.ROOT / "native/m.c").write_text(
+                "#ifdef C2PULSE\n"
+                "int split_fn(int x) { return x; }\n"
+                "#else\n"
+                "int split_fn(int x) { return x + 1; }\n"
+                "#endif\n"
+                "int scalar_fn(int x) {\n"
+                "#ifndef FEMU_SCALAR_SCANS\n"
+                "  return x + 1;\n"
+                "#endif\n"
+                "  return x;\n"
+                "}\n"
+            )
+            hits2 = lint.c2pulse_in_kernel_bodies({("native/m.c", "split_fn"), ("native/m.c", "scalar_fn")})
+            self.assertIn(("native/m.c", "split_fn"), hits2)
+            self.assertIn(("native/m.c", "scalar_fn"), hits2)
 
     def test_verify_pal_quoted_braces_do_not_corrupt_depth(self):
         import tempfile

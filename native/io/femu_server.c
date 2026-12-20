@@ -672,7 +672,7 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
     return false;
   }
   size_t len = head.len + body.len;
-  if (!c->active) return false;
+  if (!c->active || c->close_draining) return false;
   if (len == 0U) return true;
   if (c->wpos == c->wlen) {
     c->wpos = 0U;
@@ -719,6 +719,7 @@ static ssize_t socket_send_nosigpipe(int fd, const uint8_t *buf, size_t len) {
 static void flush_all_waiting_h2_streams(femu_server_t *srv, femu_conn_t *c);
 
 static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume_pipeline) {
+  if (!c->active || c->close_draining) return;
   for (;;) {
     while (c->wpos < c->wlen) {
       ssize_t w = socket_send_nosigpipe(c->fd, c->wbuf + c->wpos, c->wlen - c->wpos);
@@ -938,7 +939,8 @@ static void send_http1_slice(femu_server_t *srv,
                                  keep_alive,
                                  &wire)) {
     if (!keep_alive) c->close_after_write = true;
-    (void)femu_server_queue_response(srv, c, wire, body);
+    femu_slice_t wire_body = c->http1_is_head ? femu_slice_from_bytes(NULL, 0U) : body;
+    (void)femu_server_queue_response(srv, c, wire, wire_body);
   } else {
     conn_close(srv, c);
   }
@@ -996,17 +998,19 @@ static void send_conn_json_with_policy(femu_server_t *srv,
     return;
   }
   femu_slice_t wire;
-  if (femu_http1_format_response(&tmp,
-                                 status,
-                                 reason,
-                                 "application/json",
-                                 cors_cnt > 0U ? cors_hdrs : NULL,
-                                 cors_cnt,
-                                 femu_slice_from_cstr(json_cstr),
-                                 keep_alive,
-                                 &wire)) {
+  femu_slice_t body_slice = femu_slice_from_cstr(json_cstr);
+  if (femu_http1_format_response_head(&tmp,
+                                      status,
+                                      reason,
+                                      "application/json",
+                                      cors_cnt > 0U ? cors_hdrs : NULL,
+                                      cors_cnt,
+                                      body_slice.len,
+                                      keep_alive,
+                                      &wire)) {
     if (!keep_alive) c->close_after_write = true;
-    (void)conn_queue_write(srv, c, wire.ptr, wire.len);
+    femu_slice_t wire_body = c->http1_is_head ? femu_slice_from_bytes(NULL, 0U) : body_slice;
+    (void)femu_server_queue_response(srv, c, wire, wire_body);
     if (c->active) conn_flush_writes(srv, c);
   } else {
     conn_close(srv, c);
@@ -3582,12 +3586,12 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
 /* The HEADERS frames of a REST answer and a copy of its body (NULL when empty); false when either cannot be made. */
 static bool encode_rest_answer(const femu_conn_t *c, const femu_h2_stream_t *st, uint16_t status, const char *content_type,
                                const femu_http_header_t *extra_headers, size_t extra_count, femu_slice_t body,
-                               uint8_t **hdr_frames, size_t *hdr_frames_len, uint8_t **body_copy) {
+                               bool suppress_body, uint8_t **hdr_frames, size_t *hdr_frames_len, uint8_t **body_copy) {
   if (!femu_h2_encode_rest_headers_frames(st->sid, status, content_type, extra_headers, extra_count,
                                           body.len, c->h2_peer_max_frame_size, hdr_frames, hdr_frames_len)) {
     return false;
   }
-  if (body.len == 0U) return true;
+  if (body.len == 0U || suppress_body) return true;
   *body_copy = (uint8_t *)malloc(body.len);
   if (*body_copy == NULL) {
     free(*hdr_frames);
@@ -3611,11 +3615,13 @@ static void queue_h2_rest_response(femu_server_t *srv,
 
   /* Encode response HEADERS and copy body BEFORE freeing request buffers, because `extra_headers`
    * may borrow slices from `st->rest_hdr_blob` (e.g., echoed `Origin` or CORS requested headers). */
+  bool is_head = st->rest_req != NULL &&
+                 srv_bytes_eq(st->rest_req->method.ptr, st->rest_req->method.len, (const uint8_t *)"HEAD", 4U);
   uint8_t *hdr_frames = NULL;
   size_t hdr_frames_len = 0U;
   uint8_t *body_copy = NULL;
-  if (!encode_rest_answer(c, st, status, content_type, extra_headers, extra_count, body, &hdr_frames, &hdr_frames_len,
-                          &body_copy)) {
+  if (!encode_rest_answer(c, st, status, content_type, extra_headers, extra_count, body, is_head, &hdr_frames,
+                          &hdr_frames_len, &body_copy)) {
     uint32_t sid = st->sid;
     h2_stream_free(srv, st);
     send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
@@ -3630,11 +3636,12 @@ static void queue_h2_rest_response(femu_server_t *srv,
   free(st->rest_req);
   st->rest_req = NULL;
 
-  if (body.len > 0U) h2_stream_adopt_answer(srv, st, body_copy, body.len, body.len);
+  if (is_head && hdr_frames_len >= 9U) hdr_frames[4] |= 0x01U;
+  if (body.len > 0U && !is_head) h2_stream_adopt_answer(srv, st, body_copy, body.len, body.len);
   free(st->rest_resp_hdr);
   st->rest_resp_hdr = hdr_frames;
   st->rest_resp_hdr_len = hdr_frames_len;
-  st->rest_resp_end_stream_on_headers = (body.len == 0U);
+  st->rest_resp_end_stream_on_headers = (body.len == 0U || is_head);
   st->resp_waiting_window = true;
   try_flush_h2_stream_response(srv, c, st);
 }
@@ -4759,6 +4766,8 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
                                   (c->rlen >= 4U && memcmp(c->rbuf + c->roff, "PUT ", 4U) == 0));
     femu_wire_err_t we =
         femu_server_parse_http1(srv, c, max_body, c->is_storage_port || c->hosting_slot || shared_storage_upload, &req);
+    c->http1_is_head = (req.method.len == 4U && memcmp(req.method.ptr, "HEAD", 4U) == 0) ||
+                       (req.method.len == 0U && c->rlen >= 5U && memcmp(c->rbuf + c->roff, "HEAD ", 5U) == 0);
     /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
      * `has_forbidden_origin`, `storage_server.rs`): 403 as soon as the header block is in, before any route and before
      * the body (no `100 Continue`, no body limit), as hyper hands the request to the reference's service first. A body
@@ -5181,7 +5190,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     }
   }
 
-  if (!c->active) return;
+  if (!c->active || c->close_draining) return;
 
   if (c->paused_tx_lock) {
     /* A held request keeps reading so that its client going away is seen at once: the request is

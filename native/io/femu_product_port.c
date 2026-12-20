@@ -147,7 +147,7 @@ static void resume_http1(femu_server_t *srv, femu_conn_t *c) {
   pc->request_since_ms = 0ULL;
   if (!pc->keep_alive) c->close_after_write = true;
   if (!pc->in_handler && c->rlen > 0U && !c->close_after_write) http1_drain(srv, c);
-  if (c->active) femu_server_flush_conn(srv, c);
+  if (c->active && c->product == pc) femu_server_flush_conn(srv, c);
 }
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS

@@ -778,7 +778,7 @@ static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, ui_fwd_kind_t
   }
   size_t body_at = end + 4U;
   size_t avail = len - body_at;
-  uint32_t mode = femu_ui_payload_mode(femu_ui_no_payload(invoke, head, runner_framing, status), chunked, has_length, length, avail);
+  uint32_t mode = femu_ui_payload_mode(femu_ui_no_payload(head, runner_framing, status), chunked, has_length, length, avail);
   if (mode == FEMU_UI_PAYLOAD_EMPTY) avail = 0;
   else if (mode == FEMU_UI_PAYLOAD_CHUNKED) {
     if (!ui_dechunk_strict(buf + body_at, avail, buf + body_at, &avail)) return false;
