@@ -14,6 +14,7 @@
 #include "femu_rtdb_key.h"
 #include "femu_rtdb_put_scan.h"
 #include "femu_rtdb_sorted.h"
+#include "femu_simd_scan.h"
 #include "femu_slice.h"
 
 /* --- C-with-PAL verified kernels: the layout of Java's `Double.toString` --- */
@@ -1242,7 +1243,11 @@ static void put_string(renderer_t *r, const uint8_t *text, size_t len) {
   size_t from = 0U;
   put(r, "\"", 1U);
   while (from < len) {
-    size_t i = rtbdata_escape_end(text, len, from);
+    size_t scan = from;
+    while (len - scan >= 16U && !femu_simd_any_json_special16(text + scan)) {
+      scan += 16U;
+    }
+    size_t i = rtbdata_escape_end(text, len, scan);
     if (i == len) break;
     char escape[6] = {0};
     size_t n = rtbdata_json_escape(text[i], escape);

@@ -837,7 +837,32 @@ static femu_json_err_t parse_string_slice(json_parser_t *p, femu_slice_t *out_st
   }
   p->pos += 1U;
   size_t start = p->pos;
-  size_t hit = scan_json_plain_run(p->src, p->len, start);
+  /* 1-pass SIMD fast path for plain ASCII strings: skip 16-byte chunks containing neither
+   * control bytes, quotes, backslashes, nor non-ASCII bytes (`>= 0x80`). If the closing `"`
+   * is reached without seeing any non-ASCII byte, UTF-8 validity is already established. */
+  size_t scan = start;
+  while (p->len - scan >= 16U && !femu_simd_any_json_ascii_special16(p->src + scan)) {
+    scan += 16U;
+  }
+  while (scan < p->len) {
+    uint8_t c = p->src[scan];
+    if (c == '"') {
+      p->pos = scan + 1U;
+      *out_str = femu_slice_from_bytes(p->src + start, scan - start);
+      return FEMU_JSON_OK;
+    }
+    if (c < 0x20U) {
+      p->pos = scan;
+      return FEMU_JSON_ERR_CONTROL_CHAR;
+    }
+    if (c == '\\' || c >= 0x80U) break;
+    scan++;
+  }
+  if (scan >= p->len) {
+    p->pos = p->len;
+    return FEMU_JSON_ERR_EOF;
+  }
+  size_t hit = (p->src[scan] == '\\') ? scan : scan_json_plain_run(p->src, p->len, scan);
   if (hit >= p->len) {
     p->pos = p->len;
     return FEMU_JSON_ERR_EOF;
