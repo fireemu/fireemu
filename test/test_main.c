@@ -31353,7 +31353,16 @@ void test_google_json(void);
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
    those. `FEMU_TEST_LIST_SUITES=1` prints the names (scripts/check-test-suites.sh checks the files cover each once). */
 #include "test_logging_emulator.c"
+#include "test_public_entrypoints.inc"
 #define FEMU_TEST_SUITES(X) \
+  X(test_public_vclock) \
+  X(test_public_server_clock) \
+  X(test_public_functions_manifest) \
+  X(test_public_event_states) \
+  X(test_public_config_show) \
+  X(test_public_regex_storage) \
+  X(test_public_auth_lookup) \
+  X(test_public_listeners) \
   X(test_logging_emulator) \
   X(test_logging_websocket) \
   X(test_cli_doctor) \

@@ -23,3 +23,11 @@ test_proto_groups_and_deep_utf8
 test_serde_diagnostics
 test_dec2flt
 test_google_json
+test_public_vclock
+test_public_server_clock
+test_public_functions_manifest
+test_public_event_states
+test_public_config_show
+test_public_regex_storage
+test_public_auth_lookup
+test_public_listeners
