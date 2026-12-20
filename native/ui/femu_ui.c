@@ -41,6 +41,7 @@
 #include "femu_ui_bytes.h"
 #include "femu_ui_scan.h"
 #include "femu_ui_console.h"
+#include "femu_ui_labels.h"
 #include "femu_ui_selection.h"
 #include "femu_wire.h"
 
@@ -65,6 +66,11 @@ typedef enum {
   UI_FWD_CONFIG,       /* `GET /v1/sessions` for `GET /ui/api/config` */
   UI_FWD_BUCKETS       /* `GET /v1/sessions` for `GET /ui/api/storage/buckets` */
 } ui_fwd_kind_t;
+
+_Static_assert(UI_FWD_PS == 2 && UI_FWD_DISCOVER == 3 && UI_FWD_DB == 4, "UI forwarding labels");
+_Static_assert(FEMU_APPCHECK_MODE_ENFORCED == 2 && FEMU_APPCHECK_MODE_UNENFORCED == 1, "UI App Check labels");
+_Static_assert(FEMU_STORAGE_DEFAULT_BUCKETS_APPSPOT_COM == 2 && FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP == 1,
+               "UI storage labels");
 
 typedef struct {
   char *session, *project, *name, *target;
@@ -320,25 +326,6 @@ static bool query_param(femu_slice_t query, const char *name, char *out, size_t 
 
 /* --- Answers --- */
 
-/* The reason phrase of an answer this front makes itself (a relayed answer keeps the one its port wrote). */
-static const char *reason_of(uint16_t status) {
-  switch (status) {
-    case 200U: return "OK";
-    case 400U: return "Bad Request";
-    case 403U: return "Forbidden";
-    case 404U: return "Not Found";
-    case 405U: return "Method Not Allowed";
-    case 409U: return "Conflict";
-    case 413U: return "Payload Too Large";
-    case 429U: return "Too Many Requests";
-    case 500U: return "Internal Server Error";
-    case 501U: return "Not Implemented";
-    case 502U: return "Bad Gateway";
-    case 503U: return "Service Unavailable";
-    default: return "Gateway Timeout"; /* 504, the last of them */
-  }
-}
-
 #define UI_HDR(n, v) {{(const uint8_t *)(n), sizeof(n) - 1U}, {(const uint8_t *)(v), sizeof(v) - 1U}}
 
 static const femu_http_header_t k_nosniff = UI_HDR("x-content-type-options", "nosniff");
@@ -348,7 +335,7 @@ static const char k_json_type[] = "application/json; charset=utf-8";
 static void reply_json(femu_server_t *srv, femu_conn_ref_t conn, bool ka, uint16_t status, femu_slice_t body,
                        bool no_store) {
   femu_http_header_t h[2] = {k_nosniff, k_no_store};
-  (void)femu_product_reply(srv, conn, status, reason_of(status), k_json_type, h, no_store ? 2U : 1U, body, ka);
+  (void)femu_product_reply(srv, conn, status, femu_ui_reason(status), k_json_type, h, no_store ? 2U : 1U, body, ka);
 }
 
 /* An error in the control API's shape (reference `firebase_minimal`): `{"error":{"code":N,"message":"..."}}`. */
@@ -438,19 +425,6 @@ static void put_sessions(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   buf_puts(b, "]");
 }
 
-static const char *missing_indexes_mode(const femu_profile_t *p) {
-  if (p->kind == FEMU_PROFILE_EMULATOR) return "assume";
-  return p->missing_indexes == FEMU_MISSING_INDEXES_REFUSE ? "refuse" : "report";
-}
-
-static const char *default_bucket_setting(const femu_server_t *srv) {
-  switch (femu_storage_settings_default_buckets(srv->services.storage_settings)) {
-    case FEMU_STORAGE_DEFAULT_BUCKETS_APPSPOT_COM: return "appspot.com";
-    case FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP: return "firebasestorage.app";
-    default: return "both";
-  }
-}
-
 static bool bundled(void) {
   for (size_t i = 0U; i < femu_ui_bundle_file_count; i++) {
     if (strcmp(femu_ui_bundle_files[i].path, "index.html") == 0) return true;
@@ -482,7 +456,7 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   buf_putf(b, "\"firestoreEnabled\":%s,\"firestoreIndexesFile\":", firestore ? "true" : "false");
   if (srv->firestore_index_file != NULL) buf_json_str(b, femu_slice_from_cstr(srv->firestore_index_file));
   else buf_puts(b, "null");
-  buf_putf(b, ",\"firestoreMissingIndexesMode\":\"%s\",", missing_indexes_mode(&srv->services.profile));
+  buf_putf(b, ",\"firestoreMissingIndexesMode\":\"%s\",", femu_ui_missing_indexes(srv->services.profile.kind == FEMU_PROFILE_EMULATOR, srv->services.profile.missing_indexes == FEMU_MISSING_INDEXES_REFUSE));
   put_addr(b, "functionsAddr", srv->bind_hosts.functions, srv->bound_functions_port, functions);
   buf_putf(b, "\"functionsClockDate\":\"%s\",\"functionsConfigured\":%s,\"functionsSource\":",
            srv->functions_date_virtual ? "virtual" : "real", functions ? "true" : "false");
@@ -511,7 +485,7 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   buf_puts(b, ",");
   put_addr(b, "storageAddr", srv->bound_storage_port != 0U ? srv->bind_hosts.storage : srv->bind_hosts.firestore,
            storage_port, storage_port != 0U);
-  buf_putf(b, "\"storageDefaultBucket\":\"%s\",\"storageEnabled\":%s,", default_bucket_setting(srv),
+  buf_putf(b, "\"storageDefaultBucket\":\"%s\",\"storageEnabled\":%s,", femu_ui_bucket_setting(femu_storage_settings_default_buckets(srv->services.storage_settings)),
            storage_port != 0U ? "true" : "false");
   put_addr(b, "uiAddr", srv->bind_hosts.ui, femu_ui_bound_port(srv), true);
   buf_putf(b, "\"uiBundled\":%s,\"version\":", bundled() ? "true" : "false");
@@ -911,7 +885,7 @@ static void finish_buckets(femu_server_t *srv, ui_fwd_t *f, const femu_json_val_
     buf_free(&b);
     return;
   }
-  const char *setting = default_bucket_setting(srv);
+  const char *setting = femu_ui_bucket_setting(femu_storage_settings_default_buckets(srv->services.storage_settings));
   static const char *const k_both[] = {"appspot.com", "firebasestorage.app"};
   const char *const *suffixes = k_both;
   size_t suffix_count = 2U;
@@ -1138,12 +1112,6 @@ static void finish_invoke(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a)
 
 static void db_continue(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f, const ui_answer_t *answer);
 
-static const char *console_limit(ui_fwd_kind_t kind) {
-  if (kind == UI_FWD_PS) return "BAD_GATEWAY : Pub/Sub response exceeds console limit";
-  if (kind == UI_FWD_DB || kind == UI_FWD_DISCOVER) return "Database response exceeds the console limit";
-  return NULL;
-}
-
 static void fwd_finish(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
   ui_fwd_t saved = fwd_detach(srv, f);
   f = &saved;
@@ -1156,8 +1124,8 @@ static void fwd_finish(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
     if (f->kind == UI_FWD_DB || f->kind == UI_FWD_DISCOVER) message = k_db_transport;
     if (f->kind == UI_FWD_PS) message = "BAD_GATEWAY : Pub/Sub transport failed: malformed response from the functions runner";
     reply_error(srv, f->conn, f->keep_alive, 502U, message);
-  } else if (console_limit(f->kind) && a.body.len > 4U * 1024U * 1024U) {
-    reply_error(srv, f->conn, f->keep_alive, 502U, console_limit(f->kind));
+  } else if (femu_ui_console_limit(f->kind) && a.body.len > 4U * 1024U * 1024U) {
+    reply_error(srv, f->conn, f->keep_alive, 502U, femu_ui_console_limit(f->kind));
   } else if (f->kind == UI_FWD_DISCOVER) {
     db_continue(srv, ctx, f, &a);
   } else if (f->kind == UI_FWD_INVOKE) {
@@ -1194,7 +1162,7 @@ static void fwd_io_error(femu_server_t *srv, ui_fwd_t *f, int err, bool reading)
 }
 
 static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
-  if (console_limit(f->kind) && ui_now_ms() - f->started_ms >= (f->kind == UI_FWD_PS ? 25000U : 15000U)) {
+  if (femu_ui_console_limit(f->kind) && ui_now_ms() - f->started_ms >= (f->kind == UI_FWD_PS ? 25000U : 15000U)) {
     fwd_fail(srv, f, 504U, f->kind == UI_FWD_PS ?
                 "DEADLINE_EXCEEDED : Pub/Sub request timed out" : "Database response timed out; a write outcome is unknown");
     return;
@@ -1238,7 +1206,7 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
       if (cap > limit + 1U) cap = limit + 1U;
       uint8_t *p = (uint8_t *)realloc(f->in, cap);
       if (p == NULL) {
-        if (console_limit(f->kind)) fwd_fail(srv, f, 500U, "INTERNAL : out of memory");
+        if (femu_ui_console_limit(f->kind)) fwd_fail(srv, f, 500U, "INTERNAL : out of memory");
         else fwd_fail(srv, f, 502U, "BAD_GATEWAY : out of memory");
         return;
       }
@@ -1249,7 +1217,7 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
     if (r > 0) {
       f->in_len += (size_t)r;
       if (f->in_len > limit) {
-        const char *limit_error = console_limit(f->kind);
+        const char *limit_error = femu_ui_console_limit(f->kind);
         fwd_fail(srv, f, 502U, limit_error ? limit_error : f->kind == UI_FWD_INVOKE ? "BAD_GATEWAY : function response exceeds 67108864 bytes"
                                                  : "BAD_GATEWAY : the answer is too large to relay");
         return;
@@ -1566,14 +1534,6 @@ static femu_product_verdict_t front_control(femu_server_t *srv, ui_ctx_t *ctx, f
                       auth);
 }
 
-static const char *mode_name(femu_appcheck_mode_t m) {
-  switch (m) {
-    case FEMU_APPCHECK_MODE_ENFORCED: return "enforced";
-    case FEMU_APPCHECK_MODE_UNENFORCED: return "unenforced";
-    default: return "off";
-  }
-}
-
 static int app_summary_cmp(const void *a, const void *b) {
   const femu_appcheck_app_summary_t *x = a;
   const femu_appcheck_app_summary_t *y = b;
@@ -1637,9 +1597,9 @@ static femu_product_verdict_t app_check_summary(femu_server_t *srv, femu_conn_re
   buf_putf(&body,
            ",\"modes\":[{\"mode\":\"%s\",\"service\":\"auth\"},{\"mode\":\"%s\",\"service\":\"firestore\"},"
            "{\"mode\":\"%s\",\"service\":\"storage\"}],\"tokenTtlSeconds\":%lld}",
-           mode_name(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_AUTH)),
-           mode_name(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE)),
-           mode_name(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_STORAGE)), (long long)summary.token_ttl_seconds);
+           femu_ui_appcheck_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_AUTH)),
+           femu_ui_appcheck_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE)),
+           femu_ui_appcheck_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_STORAGE)), (long long)summary.token_ttl_seconds);
   if (body.oom) {
     buf_free(&body);
     return answered_error(srv, conn, req, 500U, "INTERNAL");
