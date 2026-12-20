@@ -54,7 +54,7 @@ NOT_A_NAME = {"__attribute__", "_Alignas", "_Static_assert", "__declspec"}
 # Names PAL gives the modules it generates. The PAL checker trusts their shape (a global's address and elements, a
 # struct's representation), so a hand-written `_include_pulse` module must not take one.
 GENERATED_MODULE = re.compile(r"(?:Func|FuncImpl|Global|Struct|Union|Enum|Typedef)_\w*|TranslationErrors", re.IGNORECASE)
-PAL_TOP_LEVEL = {"_include_pulse", "_let", "_let_rec", "_letimpure", "_type"}
+PAL_OPEN = re.compile(r"_(?:include_pulse|let|let_rec|letimpure|type)[ \t\n]*\(")
 TOP_LEVEL_TOKEN = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*|[A-Za-z_]\w*|[{}();]", re.M)
 
 
@@ -94,6 +94,9 @@ def without_pal_blocks(text, path="the source"):
     a `;`, a `}` or another block. A directive changes nothing, so a C function named like one (`int _type(int x)`,
     with or without a conditional between the type and the name) stays. A block inside a conditional, the include
     guard apart, is refused: another configuration could read it, or what surrounds it, otherwise."""
+    # Only the full token walk can locate declaration boundaries. Most views have no possible block at all.
+    if not PAL_OPEN.search(text):
+        return text
     kept, position, braces, parens, boundary = [], 0, 0, 0, True
     opened = []  # for every open conditional, whether it counts: the include guard, first in the file, does not
     guard = GUARD.match(text)
@@ -109,8 +112,7 @@ def without_pal_blocks(text, path="the source"):
             elif directive == "endif" and opened:
                 opened.pop()
             continue
-        opening = re.compile(r"[ \t\n]*\(").match(text, token.end())
-        if word in PAL_TOP_LEVEL and boundary and braces == 0 and parens == 0 and opening:
+        if boundary and braces == 0 and parens == 0 and (opening := PAL_OPEN.match(text, token.start())):
             if any(opened):
                 sys.exit(f"check-proved-c: a PAL block in {path} is inside a preprocessor conditional")
             named = re.compile(r"\s*([A-Za-z_][\w.]*)").match(text, opening.end())
@@ -146,11 +148,11 @@ def conditionals(text):
     return directives, places, sizes
 
 
-def branch(text, chosen, inner=None):
+def branch(text, chosen, inner=None, *, layout=None):
     """The text with one branch of every conditional (the last one when there are fewer): braces match. The directives
     stay, each on its own line. `inner` is the start of a branch to keep, whatever its place and those of the branches
     around it."""
-    directives, places, sizes = conditionals(text)
+    directives, places, sizes = layout if layout is not None else conditionals(text)
     wanted = {}
     while inner is not None:
         group, index, inner = places[inner]
@@ -176,13 +178,23 @@ def functions(source, path="the source", spans=None):
     """The names of the functions that a C file defines, in order, in any branch of its conditionals. With `spans`,
     also the bodies of each, from every branch (see definitions)."""
     text = re.sub(COMMENTS, " ", source, flags=re.S)
-    places = conditionals(text)[1]
+    layout = conditionals(text)
+    places = layout[1]
     views = [(chosen, None) for chosen in range(1 + max((index for _, index, _ in places.values()), default=0))]
     views += [(index, start) for start, (_, index, outer) in places.items() if outer is not None]
-    found = []
+    found, seen = [], {}
     for view in views:
-        code = LINE.sub("", without_pal_blocks(branch(text, *view), path))
-        found += [name for name in definitions(code, path, spans) if name not in found]
+        selected = branch(text, *view, layout=layout)
+        # A nested branch may select exactly the same text as an earlier view. Preserve the order and multiplicity
+        # of its bodies, including multiple definitions of one name in a view.
+        if selected in seen:
+            for name, bodies in seen[selected].items():
+                spans[name].extend(bodies)
+            continue
+        code = LINE.sub("", without_pal_blocks(selected, path))
+        names = definitions(code, path, spans)
+        found += [name for name in names if name not in found]
+        seen[selected] = {} if spans is None else {name: spans[name][-n:] for name, n in Counter(names).items()}
     return found
 
 
@@ -228,18 +240,23 @@ def definitions(text, path, spans=None):
     return found
 
 
-def defined():
+def defined(bodies=None):
+    """Find every definition. Keep each view's body for the two exception checks in this run."""
     files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "native", "tools"], cwd=ROOT, text=True)
     return {(path, name) for path in files.splitlines()
             if path.endswith((".c", ".h", ".inc")) and "/generated/" not in path and (ROOT / path).is_file()
-            for name in functions((ROOT / path).read_text(errors="replace"), path)}
+            for name in functions((ROOT / path).read_text(errors="replace"), path,
+                                  bodies.setdefault(path, {}) if bodies is not None else None)}
 
 
-def included(path):
-    """The names of the headers that a file includes, directly or not."""
-    by_name = {}
-    for header in subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "*.h"], cwd=ROOT, text=True).split():
-        by_name.setdefault(Path(header).name, []).append(header)
+def included(path, by_name=None):
+    """The names of the headers that a file includes, directly or not. Share the Git listing across roots in a check."""
+    if by_name is None:
+        by_name = {}
+    if not by_name:
+        files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "*.h"], cwd=ROOT, text=True)
+        for header in files.split():
+            by_name.setdefault(Path(header).name, []).append(header)
     seen, waiting = set(), [path]
     while waiting:
         file = ROOT / waiting.pop()
@@ -253,7 +270,7 @@ def included(path):
 
 def proved(all_functions):
     """What the registry names. A kernel registered with a .c file may lie in a header that the file includes."""
-    found, headers = set(), {}
+    found, headers, by_name = set(), {}, {}
     text = re.sub(r"(?m)(^|[ \t])#.*$", "", (ROOT / REGISTRY).read_text().replace("\\\n", " "))
     for path, names in re.findall(r'^verify_kernel "[^"]*" "([^"]+)"([^\n]*)', text, re.M):
         if not path.startswith(("native/", "tools/")):
@@ -263,7 +280,7 @@ def proved(all_functions):
                 found.add((path, name))
                 continue
             if path not in headers:
-                headers[path] = included(path)
+                headers[path] = included(path, by_name)
             places = {(header, name) for header in headers[path]} & all_functions
             if not places:
                 sys.exit(f"check-proved-c: registered for PAL but not found: {path}: {name}")
@@ -313,7 +330,15 @@ GLUE_BRANCHES = 3
 BRANCH = re.compile(r"\b(?:if|switch|while|for)\b|\?")
 
 
-def undelegated(exceptions, contracts):
+def exception_bodies(exceptions):
+    """Collect the same views when running an exception check on its own."""
+    bodies = {}
+    for path in {path for path, _ in exceptions}:
+        functions((ROOT / path).read_text(errors="replace"), path, bodies.setdefault(path, {}))
+    return bodies
+
+
+def undelegated(exceptions, contracts, bodies=None):
     """The excused functions that branch more than glue does, call no proved function and no CBMC harness calls, with
     their branch count."""
     proved_names = {name for _, name in contracts}
@@ -322,11 +347,8 @@ def undelegated(exceptions, contracts):
     for harness in sorted((ROOT / "verification/cbmc").glob("*.c")):
         harnessed |= set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", re.sub(COMMENTS, " ", harness.read_text(errors="replace"),
                                                                        flags=re.S)))
-    bodies = {}
-    for path in {path for path, _ in exceptions}:
-        spans = {}
-        functions((ROOT / path).read_text(errors="replace"), path, spans)
-        bodies[path] = spans
+    if bodies is None:
+        bodies = exception_bodies(exceptions)
     found = {}
     for path, name in exceptions:
         # Each branch of the file's conditionals gives a view; a body that is the same in several views counts once,
@@ -345,18 +367,15 @@ def listed(title, rows):
     return bool(rows)
 
 
-def miscategorized(exceptions):
+def miscategorized(exceptions, bodies=None):
     """Excused functions whose category the code does not bear out: `alloc:` that allocates or frees nothing,
     `syscall:` that calls no system interface, `fnptr:` neither taking a function pointer nor passed as one,
     `variadic:` with no variadic call, `test-hook:` with no test or debug name. A body without a branch passes (it
     decides nothing). A call to another excused function of the
     same category counts (a wrapper). `pal-bug:` and `debt:` are not checked here. Also returns the uncategorized."""
-    texts, bodies = {}, {}
-    for path in {path for path, _ in exceptions}:
-        texts[path] = re.sub(COMMENTS, " ", (ROOT / path).read_text(errors="replace"), flags=re.S)
-        spans = {}
-        functions((ROOT / path).read_text(errors="replace"), path, spans)
-        bodies[path] = spans
+    if bodies is None:
+        bodies = exception_bodies(exceptions)
+    texts = {}
     category, uncategorized = {}, set()
     for key, reason in exceptions.items():
         match = CATEGORY.match(reason)
@@ -369,12 +388,16 @@ def miscategorized(exceptions):
         by_category.setdefault(kind, set()).add(name)
 
     def evident(path, name, kind):
-        text, views = texts[path], bodies[path].get(name, [])
+        views = bodies[path].get(name, [])
         if not any(BRANCH.search(body) for body in views):
             return True  # no branch: it decides nothing, whatever it is called
         if kind == "test-hook":
             return bool(TEST_HOOK.search(name) or TEST_HOOK.search(path))
-        params = re.findall(rf"\b{re.escape(name)}\s*\(([^;{{]*?)\)\s*\{{", text)
+        if kind in ("fnptr", "variadic"):
+            if path not in texts:
+                texts[path] = re.sub(COMMENTS, " ", (ROOT / path).read_text(errors="replace"), flags=re.S)
+            text = texts[path]
+            params = re.findall(rf"\b{re.escape(name)}\s*\(([^;{{]*?)\)\s*\{{", text)
         wrappers = by_category.get(kind, set()) - {name}
 
         def calls(body):
@@ -458,7 +481,7 @@ def clauses(head, keyword):
 def weak(contracts):
     """Registered kernels whose proof says nothing a caller can rely on: no _ensures, only `true`/`x == x`, only a
     bound of the result by a constant, or a _requires that is false. Memory safety alone is not counted as proved."""
-    texts, headers = {}, {}
+    texts, headers, by_name = {}, {}, {}
 
     def text(path):
         if path not in texts:
@@ -470,7 +493,7 @@ def weak(contracts):
         if "_ensures" not in head:
             # The contract may sit on the declaration in a header that the file includes.
             if path not in headers:
-                headers[path] = sorted(included(path))
+                headers[path] = sorted(included(path, by_name))
             for header in headers[path]:
                 if "_ensures" in (other := contract_of(text(header), name)):
                     head = other
@@ -485,7 +508,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--prune", action="store_true", help="take out of the legacy list what is proved or gone")
     args = parser.parse_args()
-    all_functions, exceptions = defined(), read_exceptions()
+    bodies = {}
+    all_functions, exceptions = defined(bodies), read_exceptions()
     contracts = proved(all_functions)
     legacy = read_legacy((ROOT / LEGACY).read_text())
     open_functions = all_functions - contracts
@@ -499,7 +523,7 @@ def main():
     failed = listed("no PAL contract and no reason in " + EXCEPTIONS, open_functions - legacy - exceptions.keys())
     failed |= listed("proved or gone, run with --prune", legacy - open_functions)
     failed |= listed("the exception is proved or gone", exceptions.keys() - open_functions)
-    branching = set(undelegated(exceptions.keys() & open_functions, contracts))
+    branching = set(undelegated(exceptions.keys() & open_functions, contracts, bodies))
     allowed = read_legacy((ROOT / BRANCHING).read_text()) if (ROOT / BRANCHING).is_file() else set()
     if args.prune:
         header = [line for line in (ROOT / BRANCHING).read_text().splitlines() if line.startswith("#")]
@@ -511,7 +535,8 @@ def main():
     branching_before = legacy_before(BRANCHING)
     failed |= branching_before is not None and listed(f"added to {BRANCHING}, which only shrinks",
                                                       allowed - branching_before)
-    wrong, uncategorized = miscategorized({key: reason for key, reason in exceptions.items() if key in open_functions})
+    wrong, uncategorized = miscategorized({key: reason for key, reason in exceptions.items() if key in open_functions},
+                                         bodies)
     for (path, name), kind in sorted(wrong.items()):
         print(f"check-proved-c: excused as `{kind}:`, but its code shows no {kind} (move its decisions into a proved "
               f"kernel, or name the real obstacle): {path}: {name}", file=sys.stderr)

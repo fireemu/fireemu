@@ -1,10 +1,14 @@
 """The function finder of check-proved-c.py on the shapes of C that this repository uses."""
 
+from contextlib import redirect_stderr, redirect_stdout
+import csv
 import importlib
+import io
 from pathlib import Path
 import sys
 import subprocess
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 lint = importlib.import_module("check-proved-c")
@@ -13,7 +17,9 @@ functions = lint.functions
 
 class Functions(unittest.TestCase):
     def test_definitions(self):
-        self.assertEqual(functions("int a(void) { if (x) { b(); } }\nstatic inline T *c(int d) {}"), ["a", "c"])
+        with patch.object(lint, "TOP_LEVEL_TOKEN", wraps=lint.TOP_LEVEL_TOKEN) as tokens:
+            self.assertEqual(functions("int a(void) { if (x) { b(); } }\nstatic inline T *c(int d) {}"), ["a", "c"])
+        tokens.finditer.assert_not_called()
 
     def test_contract_between_the_head_and_the_body(self):
         self.assertEqual(functions("static bool a(_array const uint8_t *t, size_t n)\n  _requires(t._length == n)\n"
@@ -167,6 +173,17 @@ static int hidden(int x) { return x; }
         #endif"""
         self.assertEqual(sorted(functions(source)), ["a", "b", "c", "d"])
 
+    def test_repeated_views_keep_each_body_in_order(self):
+        source = "#if A\n#if B\nint a(void) {\n#define X 1\n return 1; }\n#else\nint a(void) { return 2; }\n#endif\n#endif"
+        self.assertEqual(lint.branch(source, 0), source.replace("\nint a(void) { return 2; }", ""))
+        spans = {}
+        with patch.object(lint, "definitions", wraps=lint.definitions) as parse, \
+                patch.object(lint, "conditionals", wraps=lint.conditionals) as split:
+            self.assertEqual(functions(source, spans=spans), ["a"])
+        self.assertEqual(spans, {"a": ["{\n\n return 1; }", "{ return 2; }"] * 2})
+        self.assertEqual(parse.call_count, 2)
+        self.assertEqual(split.call_count, 1)
+
     def test_braces_that_do_not_match_stop_the_check(self):
         with self.assertRaises(SystemExit):
             functions("void a(void) { {\n}\nvoid b(void) {}")
@@ -201,9 +218,10 @@ class Undelegated(unittest.TestCase):
         self.assertEqual(self.run_on(self.deciding, "void h(void) { glue(1); }"), {})
         self.assertEqual(self.run_on(self.deciding, "/* glue(1); */ void h(void) {}"), {("native/a.c", "glue"): 5})
 
+    allocating = "int glue(int x) { void *p = malloc(x); if (!p) return 1; while (x) {} return x ? 1 : 0; }"
+
     def test_glue_with_few_branches_passes(self):
-        self.assertEqual(self.run_on("int glue(int x) { void *p = malloc(x); if (!p) return 1; while (x) {} "
-                                     "return x ? 1 : 0; }"), {})
+        self.assertEqual(self.run_on(self.allocating), {})
 
     def test_a_body_seen_in_several_views_counts_once(self):
         glue = "int glue(int x) { if (x) {} if (x) {} return x ? 1 : 0; }\n"
@@ -216,6 +234,55 @@ class Undelegated(unittest.TestCase):
         self.assertEqual(self.run_on("int other(int x) { if (x) {} if (x) {} if (x) {} if (x) {} return 0; }\n"
                                      "int glue(int x) { return other(x); }"), {})
 
+
+class ExceptionChecks(unittest.TestCase):
+    """Both checks must see every view of the right file on each invocation."""
+
+    def test_one_parse_per_file_and_run(self):
+        import tempfile
+        table = lint.ROOT / "verification/pict/proved-c-lint.tsv"
+        with tempfile.TemporaryDirectory() as directory, table.open() as rows:
+            root = Path(directory)
+            for folder in ("native", "scripts", "verification/cbmc"):
+                (root / folder).mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / lint.REGISTRY).write_text("")
+            (root / lint.LEGACY).write_text("native/b.c\tother\n")
+            previous = {("native/b.c", "other")}
+            (root / "native/b.c").write_text(Undelegated.allocating + "\n" + Undelegated.deciding.replace("glue", "other"))
+            cases = csv.reader(rows, delimiter="\t")
+            self.assertEqual(next(cases), ["View", "Prefix", "Body"])
+            for view, prefix, body in cases:
+                with self.subTest(view=view, prefix=prefix, body=body):
+                    source = Undelegated.allocating if body == "Allocating" else Undelegated.deciding
+                    if view != "Single":
+                        source = "#if A\nint glue(int x) { return x; }\n#else\n" + source + "\n#endif\n"
+                    if view == "Nested":
+                        source = "#if B\n" + source + "#endif\n"
+                    if prefix == "Block":
+                        source = "_include_pulse (Spec, let x = 1)\n" + source
+                    if prefix == "Function":
+                        source = "static int _type(int x) { return x; }\n" + source
+                    (root / "native/a.c").write_text(source)
+                    harness = "void h(void) { glue(1); }" if body == "Harnessed" else ""
+                    (root / "verification/cbmc/h.c").write_text(harness)
+                    names = "glue _type" if prefix == "Function" else "glue"
+                    (root / lint.EXCEPTIONS).write_text(f"native/a.c\t{names}\talloc: grows a buffer\n"
+                                                        "native/b.c\tglue\talloc: grows a buffer\n")
+                    errors = io.StringIO()
+                    with patch.object(lint, "ROOT", root), patch.object(lint, "legacy_before", return_value=previous), \
+                            patch.object(sys, "argv", ["check-proved-c"]), patch.object(lint, "functions", wraps=functions) as parse, \
+                            redirect_stderr(errors), redirect_stdout(io.StringIO()):
+                        if body == "Allocating":
+                            lint.main()
+                        else:
+                            with self.assertRaises(SystemExit) as failure:
+                                lint.main()
+                            self.assertEqual(failure.exception.code, 1)
+                    self.assertEqual("branches more than" in errors.getvalue(), body == "Deciding")
+                    self.assertEqual("shows no alloc" in errors.getvalue(), body != "Allocating")
+                    self.assertTrue(all(line.endswith(": native/a.c: glue") for line in errors.getvalue().splitlines()))
+                    self.assertEqual(parse.call_count, 2)
 
 
 class Weak(unittest.TestCase):
@@ -256,6 +323,25 @@ class Weak(unittest.TestCase):
         self.assertEqual(self.run_on(source, "uint32_t k(size_t n) _ensures(true);"), {("native/a.c", "k")})
         self.assertEqual(self.run_on(source.replace('#include "a.h"', ""), "uint32_t k(size_t n) _ensures(return == n);"),
                          {("native/a.c", "k")})
+
+    def test_header_list_is_shared_only_within_one_check(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(subprocess, "check_output", wraps=subprocess.check_output) as git:
+            root = Path(directory)
+            (root / "native").mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            contracts = {("native/a.c", "k"), ("native/b.c", "k")}
+            for path, _ in contracts:
+                (root / path).write_text('#include "a.h"\nuint32_t k(size_t n) { return n; }')
+            with patch.object(lint, "ROOT", root):
+                (root / "native/a.h").write_text("uint32_t k(size_t n) _ensures(return == n);")
+                self.assertEqual(set(lint.weak(contracts)), set())
+                self.assertEqual(git.call_count, 1)
+                (root / "native/a.h").rename(root / "native/b.h")
+                self.assertEqual(set(lint.weak(contracts)), contracts)
+                self.assertEqual(git.call_count, 2)
+                self.assertEqual(lint.defined(), contracts)
+                self.assertEqual(lint.included("native/a.c"), set())
 
     def test_the_declaration_that_carries_the_contract_counts(self):
         self.assertEqual(self.run_on("uint32_t k(size_t n) _ensures(return == n);\nuint32_t k(size_t n) { return n; }"),
@@ -333,6 +419,24 @@ class Category(unittest.TestCase):
         self.assertEqual(both("int f(const m_t *m, int x) { if (x) {} return m->handler(x); }", "fnptr: dispatch"), {})
         self.assertEqual(both("int f(key_of_t key_of, int x) { if (x) {} return key_of(x); }", "fnptr: key"), {})
         self.assertEqual(both("int f(int x) { if (x) {} return g(x); }", "fnptr: dispatch"), {("native/a.c", "f"): "fnptr"})
+
+    def test_only_signature_checks_read_the_declarations_again(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(lint, "ROOT", Path(directory)):
+            (lint.ROOT / "native").mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=lint.ROOT, check=True)
+            callback = b"int/**/f(key_of_t key_of, int x) { if (x) {} return key_of(x); }\n"
+            (lint.ROOT / "native/a.c").write_bytes(callback + callback.replace(b"*/f", b"*/g") + b"/*\xff*/")
+            callbacks = {("native/a.c", name): "fnptr: callback" for name in ("f", "g")}
+            bodies = {}
+            self.assertEqual(lint.defined(bodies), set(callbacks))
+            self.assertEqual(lint.miscategorized(callbacks), ({}, set()))
+            with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+                self.assertEqual(lint.miscategorized(callbacks, bodies), ({}, set()))
+                self.assertEqual(read.call_count, 1)
+                wrong = lint.miscategorized({key: "alloc: buffer" for key in callbacks}, bodies)
+                self.assertEqual(wrong, ({key: "alloc" for key in callbacks}, set()))
+                self.assertEqual(read.call_count, 1)
 
     def test_a_diff_driver_is_a_test_hook(self):
         deciding = "int f(int x) { if (x) return 1; return 0; }"
