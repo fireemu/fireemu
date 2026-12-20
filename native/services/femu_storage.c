@@ -6397,7 +6397,10 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     return true;
   }
   if (!se_session_meta(c, u, &m)) return se_oom(c);
-  if (!se_session_hashes_hold(c, u, false)) return true;
+  if (!se_session_hashes_hold(c, u, false)) {
+    se_session_rollback(c, u, &mark);
+    return true;
+  }
   se_commit_t outcome = se_fb_commit(c, &m, femu_slice_from_bytes(NULL, 0U), u);
   if (outcome == SE_COMMIT_FAILED) {
     se_session_rollback(c, u, &mark);
@@ -7709,7 +7712,8 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (phase == 200U) {
     se_obj_meta_t stored;
     bool found = false;
-    if (!se_load(c, false, 0ULL, bucket, femu_slice_from_bytes((const uint8_t *)u->obj_name, u->obj_name_len), &stored, &found)) {
+    if (!se_load(c, u->final_generation != 0ULL, u->final_generation, bucket,
+                 femu_slice_from_bytes((const uint8_t *)u->obj_name, u->obj_name_len), &stored, &found)) {
       return se_oom(c);
     }
     return found ? se_reply_gcs_object(c, &stored) : se_plain_status(c, 404U);
@@ -7728,6 +7732,9 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     has_total = true;
     total = (uint64_t)c->req->body.len;
   }
+  if (start > (uint64_t)u->received) {
+    return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
+  }
   femu_slice_t size_mismatch = femu_slice_from_cstr("upload size mismatch");
   if (has_total) {
     uint32_t refusal = femu_storage_declared_size(total, femu_storage_object_limit(&c->svc->profile),
@@ -7740,9 +7747,6 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     }
     u->has_declared_total = true;
     u->declared_total = total;
-  }
-  if (start > (uint64_t)u->received) {
-    return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
   }
   bool finalize = femu_storage_end_upload(has_range, open_ended, has_total, end, total);
   /* Retries may cover retained bytes. Only the unseen suffix can affect the object or its digests. */
@@ -7772,11 +7776,20 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (!se_session_meta(c, u, &m)) return se_oom(c);
   /* The session URL carries the start's query, so its guards are read again at finalization. */
   se_pre_t pre;
-  if (!se_preconditions(c, "if", &pre) || !se_upload_guard(c, m.bucket, m.name, &pre)) return true;
+  if (!se_preconditions(c, "if", &pre) || !se_upload_guard(c, m.bucket, m.name, &pre)) {
+    se_session_rollback(c, u, &mark);
+    return true;
+  }
   se_acl_request(c, &m, "predefinedAcl", false, NULL);
-  if (!se_session_hashes_hold(c, u, true)) return true;
+  if (!se_session_hashes_hold(c, u, true)) {
+    se_session_rollback(c, u, &mark);
+    return true;
+  }
   (void)se_gcs_commit(c, &m, femu_slice_from_bytes(NULL, 0U), u);
-  if (*c->status == 200U) se_close_session(c, u, FEMU_ST_UPLOAD_FINAL);
+  if (*c->status == 200U) {
+    u->final_generation = m.generation;
+    se_close_session(c, u, FEMU_ST_UPLOAD_FINAL);
+  }
   se_session_rollback(c, u, &mark);
   return true;
 }

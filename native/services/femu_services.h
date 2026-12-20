@@ -327,6 +327,7 @@ typedef struct {
    * session is answered for it. */
   char origin[256];
   size_t origin_len;
+  uint64_t final_generation;
 } femu_storage_upload_t;
 
 #define FEMU_FS_MAX_DECLARED_DATABASES 16U
