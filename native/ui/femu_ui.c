@@ -39,6 +39,7 @@
 #include "femu_storage_config.h"
 #include "femu_ui_assets.h"
 #include "femu_ui_bytes.h"
+#include "femu_ui_scan.h"
 #include "femu_ui_console.h"
 #include "femu_ui_selection.h"
 #include "femu_wire.h"
@@ -201,11 +202,7 @@ bool femu_ui_has_control_chars(femu_slice_t s) {
 bool femu_ui_host_is_local(femu_slice_t host) {
   /* `authority_is_loopback` is the authority half of the origin check: `http://<host>` names the same authority,
    * once the characters an origin may end with (`/`) or that would end the authority are refused here. */
-  if (host.len == 0U || host.len > 253U + 8U) return false;
-  for (size_t i = 0U; i < host.len; i++) {
-    uint8_t c = host.ptr[i];
-    if (c == '/' || c == '?' || c == '#' || c <= 0x20U || c == 0x7FU) return false;
-  }
+  if (host.len == 0U || !femu_ui_host_bytes(host.ptr, host.len)) return false;
   uint8_t origin[300];
   memcpy(origin, "http://", 7U);
   memcpy(origin + 7U, host.ptr, host.len);
@@ -215,17 +212,11 @@ bool femu_ui_host_is_local(femu_slice_t host) {
 bool femu_ui_forward_path_ok(femu_slice_t path) {
   size_t seg_len = 0U; /* bytes of the current decoded segment */
   bool all_dots = true;
-  for (size_t i = 0U; i <= path.len; i++) {
-    int ch;
-    if (i == path.len) {
-      ch = '/';
-    } else if (path.ptr[i] == (uint8_t)'%' && i + 2U < path.len && femu_ui_hex_value(path.ptr[i + 1U]) >= 0 &&
-               femu_ui_hex_value(path.ptr[i + 2U]) >= 0) {
-      ch = femu_ui_hex_value(path.ptr[i + 1U]) * 16 + femu_ui_hex_value(path.ptr[i + 2U]);
-      i += 2U;
-    } else {
-      ch = path.ptr[i];
-    }
+  size_t i = 0U;
+  while (i < path.len) {
+    size_t width;
+    uint8_t ch = femu_ui_decode_byte(path.ptr + i, path.len - i, &width);
+    i += width;
     if (ch == '/') {
       if (all_dots && (seg_len == 1U || seg_len == 2U)) return false;
       seg_len = 0U;
@@ -235,7 +226,7 @@ bool femu_ui_forward_path_ok(femu_slice_t path) {
     seg_len++;
     if (ch != '.') all_dots = false;
   }
-  return true;
+  return !(all_dots && (seg_len == 1U || seg_len == 2U));
 }
 
 /* --- Configuration --- */
@@ -296,15 +287,14 @@ static bool query_param_raw(femu_slice_t query, const char *name, femu_slice_t *
   size_t nlen = strlen(name);
   size_t at = 0U;
   while (at < query.len) {
-    size_t end = at;
-    while (end < query.len && query.ptr[end] != (uint8_t)'&') end++;
+    size_t end = at + femu_ui_find_byte(query.ptr + at, query.len - at, '&');
     femu_slice_t kv = femu_slice_from_bytes(query.ptr + at, end - at);
-    size_t eq = 0U;
-    while (eq < kv.len && kv.ptr[eq] != (uint8_t)'=') eq++;
+    size_t eq = femu_ui_find_byte(kv.ptr, kv.len, '=');
     if (kv.len > 0U && eq == nlen && memcmp(kv.ptr, name, nlen) == 0) {
       *value = slice_after(kv, eq < kv.len ? eq + 1U : eq);
       return true;
     }
+    if (end == query.len) break;
     at = end + 1U;
   }
   return false;
@@ -315,12 +305,11 @@ static bool query_param(femu_slice_t query, const char *name, char *out, size_t 
   femu_slice_t value;
   if (!query_param_raw(query, name, &value)) return false;
   size_t o = 0U;
-  for (size_t i = 0U; i < value.len; i++) {
-    uint8_t c = value.ptr[i];
-    if (c == '%' && i + 2U < value.len && femu_ui_hex_value(value.ptr[i + 1U]) >= 0 && femu_ui_hex_value(value.ptr[i + 2U]) >= 0) {
-      c = (uint8_t)(femu_ui_hex_value(value.ptr[i + 1U]) * 16 + femu_ui_hex_value(value.ptr[i + 2U]));
-      i += 2U;
-    }
+  size_t i = 0U;
+  while (i < value.len) {
+    size_t width;
+    uint8_t c = femu_ui_decode_byte(value.ptr + i, value.len - i, &width);
+    i += width;
     if (o + 1U >= cap) return false;
     out[o++] = (char)c;
   }
@@ -1062,12 +1051,11 @@ typedef struct {
 static bool ui_conn_parse_value(femu_slice_t val, ui_conn_tokens_t *out) {
   size_t pos = 0U;
   while (pos < val.len) {
-    while (pos < val.len && (val.ptr[pos] == ' ' || val.ptr[pos] == '\t' || val.ptr[pos] == ',')) pos++;
-    if (pos >= val.len) break;
+    pos += femu_ui_token_start(val.ptr + pos, val.len - pos);
+    if (pos == val.len) break;
     size_t start = pos;
-    while (pos < val.len && val.ptr[pos] != ',') pos++;
-    size_t end = pos;
-    while (end > start && (val.ptr[end - 1U] == ' ' || val.ptr[end - 1U] == '\t')) end--;
+    pos += femu_ui_find_byte(val.ptr + start, val.len - start, ',');
+    size_t end = start + femu_ui_trim_end(val.ptr + start, pos - start);
     femu_slice_t tok = femu_slice_from_bytes(val.ptr + start, end - start);
     if (!femu_ui_token_valid(tok.ptr, tok.len)) return false;
     if (out->count < 64U) out->items[out->count++] = tok;

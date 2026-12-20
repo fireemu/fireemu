@@ -1677,3 +1677,5 @@ The PAL target `femu_fs_index_charge` proves the saturation branches of unsigned
 ## Emulator UI byte validation
 
 The `femu_ui_bytes` PAL target proves the exact hexadecimal and ASCII alphanumeric classifications and the acceptance conditions for control-byte detection, HTTP tokens and field values, console targets, Pub/Sub identifiers and database names. The array proofs cover the supplied length. Slice construction, C string termination, selection of the query mode, and routing remain caller responsibilities. The target uses the existing proofs of `femu_ui_target_byte` and `femu_rtdb_namespace_byte_ok`.
+
+The `femu_ui_scan` target proves where the first delimiter occurs, how much separator text to skip or trailing whitespace to trim, and which host bytes and lengths can be copied into an origin. It also proves the decoded byte and consumed width of a single nonempty input step. Only a percent sign followed by two hexadecimal digits consumes three bytes. The proofs do not cover the loopback decision, path traversal policy, or the surrounding request parser.
