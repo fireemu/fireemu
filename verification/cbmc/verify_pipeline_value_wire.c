@@ -25,5 +25,5 @@ void proof_pipeline_value_wire(void) {
     valid &= !padding && (plus || dash || letter || (c >= '0' && c <= '9'));
   }
   valid &= !(standard && url) && digits % 4U != 1U;
-  assert(femu_pipeline_bytes_valid(bytes, len) == valid);
+  assert(femu_pipeline_digits_valid(bytes, femu_pipeline_unpadded(bytes, len)) == valid);
 }

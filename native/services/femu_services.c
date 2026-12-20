@@ -1333,7 +1333,7 @@ static void fs_google_problem(svc_buf_t *buf, femu_google_form_t form, const cha
 
 /* The bytes of a ProtoJSON `bytes` member: either alphabet, line breaks skipped, padding left out or complete. */
 static femu_crypto_err_t fs_json_bytes_decode(femu_slice_t text, femu_arena_t *arena, femu_slice_t *out) {
-  if (!femu_fs_create_bytes_valid(text)) return FEMU_CRYPTO_ERR_INVALID_BASE64;
+  if (!femu_fs_create_bytes_text(text.ptr, text.len)) return FEMU_CRYPTO_ERR_INVALID_BASE64;
   uint8_t *bytes = femu_arena_alloc(arena, text.len / 4U * 3U + 3U);
   if (!bytes) return FEMU_CRYPTO_ERR_OOM;
   uint32_t bits = 0U;
@@ -1599,7 +1599,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
   }
   if (femu_slice_eq(tag, femu_slice_from_cstr("bytesValue"))) {
     if (payload->kind != FEMU_JSON_STRING) return "bytesValue must be a base64 string";
-    if (femu_fs_create_bytes_valid(payload->u.str_val)) return NULL;
+    if (femu_fs_create_bytes_text(payload->u.str_val.ptr, payload->u.str_val.len)) return NULL;
     if (!path) return "invalid base64";
     return fs_json_bytes_refusal(payload->u.str_val, path, arena, out_oom);
   }
@@ -5062,7 +5062,7 @@ static int cmp_query_cand(const void *a, const void *b) {
 static int cmp_query_path(const void *a, const void *b) {
   const query_cand_t *ca = (const query_cand_t *)a;
   const query_cand_t *cb = (const query_cand_t *)b;
-  return femu_fs_path_order(ca->doc.name, cb->doc.name);
+  return femu_fs_path_order_bytes(ca->doc.name.ptr, ca->doc.name.len, cb->doc.name.ptr, cb->doc.name.len);
 }
 
 static bool cursor_allows_key(femu_slice_t doc_skey,
@@ -15563,7 +15563,7 @@ bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_
 
 /* Whether a database exists without a request having created it (reference `local.rs`
  * `database_exists_unprompted`): `(default)`, or one declared. */
-static bool fs_database_exists_unprompted(const femu_services_t *svc, femu_slice_t db) {
+bool fs_database_exists_unprompted(const femu_services_t *svc, femu_slice_t db) {
   if (femu_slice_eq(db, femu_slice_from_cstr("(default)"))) return true;
   for (size_t i = 0U; i < svc->fs_declared_db_count; i++) {
     if (femu_slice_eq(femu_slice_from_bytes((const uint8_t *)svc->fs_declared_db[i], svc->fs_declared_db_len[i]), db)) {
@@ -21140,7 +21140,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
     }
     if (token && token->kind == FEMU_JSON_STRING) {
       femu_slice_t encoded = token->u.str_val;
-      if (!femu_fs_create_bytes_valid(encoded)) {
+      if (!femu_fs_create_bytes_text(encoded.ptr, encoded.len)) {
         *out_grpc_msg = "invalid base64";
         return true;
       }

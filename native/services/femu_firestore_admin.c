@@ -1,3 +1,6 @@
+#include "femu_fs_index_id.h"
+#include "femu_fs_scalar.h"
+#include "femu_fs_text_scan.h"
 #include "femu_firestore_admin.h"
 #include "femu_google_json.h"
 #include "femu_fs_bulk_delete.h"
@@ -8,6 +11,15 @@
 #include "femu_fs_json_syntax.h"
 #include "femu_fs_ids.h"
 #include "femu_fs_admin_text.h"
+#include "femu_fs_admin_scalar.h"
+#include "femu_fs_index_rules.h"
+#include "femu_storage_conditions.h"
+#include "femu_svc_text_out.h"
+#include "femu_storage_base64.h"
+#include "femu_storage_varint.h"
+#include "femu_text_slice.h"
+#include "femu_svc_ascii.h"
+#include "femu_svc_decimal.h"
 
 #include <inttypes.h>
 
@@ -176,8 +188,7 @@ struct femu_fs_admin {
 static bool fsa_grow(void **items, size_t *cap, size_t count, size_t size, size_t max) {
   if (count < *cap) return true;
   if (count >= max) return false;
-  size_t next = *cap == 0U ? 8U : *cap * 2U;
-  if (next > max) next = max;
+  size_t next = femu_fs_next_capacity(*cap, max);
   void *p = realloc(*items, next * size);
   if (p == NULL) return false;
   *items = p;
@@ -186,10 +197,7 @@ static bool fsa_grow(void **items, size_t *cap, size_t count, size_t size, size_
 }
 
 static bool fsa_copy_id(char out[FSA_ID_MAX], femu_slice_t s) {
-  if (s.len >= FSA_ID_MAX) return false;
-  if (s.len > 0U) memcpy(out, s.ptr, s.len);
-  out[s.len] = '\0';
-  return true;
+  return femu_svc_copy_text((uint8_t *)out, FSA_ID_MAX, s.ptr, s.len);
 }
 
 static bool fsa_eq(const char *a, femu_slice_t b) {
@@ -360,19 +368,9 @@ static void fsa_start(femu_fs_admin_t *a, femu_i128_t now) {
 }
 
 /* `next_uid` (`catalog.rs`): a version-4 UUID drawn from a SplitMix64 sequence. */
-static uint64_t fsa_splitmix(uint64_t *seed) {
-  *seed += 0x9e3779b97f4a7c15ULL;
-  uint64_t z = *seed;
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
-}
-
 static void fsa_next_uid(femu_fs_admin_t *a, char out[FSA_UID_LEN + 1U]) {
-  uint64_t high = fsa_splitmix(&a->uid_seed);
-  uint64_t low = fsa_splitmix(&a->uid_seed);
-  high = (high & 0xffffffffffff0fffULL) | 0x0000000000004000ULL;
-  low = (low & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
+  uint64_t high = femu_fs_uuid_high(femu_fs_splitmix64(&a->uid_seed));
+  uint64_t low = femu_fs_uuid_low(femu_fs_splitmix64(&a->uid_seed));
   (void)snprintf(out, FSA_UID_LEN + 1U, "%08llx-%04llx-%04llx-%04llx-%012llx", (unsigned long long)(high >> 32),
                  (unsigned long long)((high >> 16) & 0xffffU), (unsigned long long)(high & 0xffffU),
                  (unsigned long long)(low >> 48), (unsigned long long)(low & 0xffffffffffffULL));
@@ -380,78 +378,16 @@ static void fsa_next_uid(femu_fs_admin_t *a, char out[FSA_UID_LEN + 1U]) {
 
 /* `encode_index_id` (`indexes.rs`): a varint-framed id, URL-safe base64 without padding (12 characters). */
 static void fsa_encode_index_id(uint64_t seed, char out[16]) {
-  uint64_t z = seed;
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  z ^= z >> 31;
-  uint64_t value = (z & 0x00ffffffffffffffULL) | (1ULL << 49);
-  value &= (1ULL << 56) - 1ULL;
-  uint8_t bytes[12];
-  size_t n = 0U;
-  bytes[n++] = 0x08U;
-  for (;;) {
-    uint8_t byte = (uint8_t)(value & 0x7fU);
-    value >>= 7;
-    if (value == 0U) {
-      bytes[n++] = byte;
-      break;
-    }
-    bytes[n++] = (uint8_t)(byte | 0x80U);
-  }
-  static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  size_t o = 0U;
-  for (size_t i = 0U; i < n; i += 3U) {
-    uint32_t chunk = (uint32_t)bytes[i] << 16;
-    if (i + 1U < n) chunk |= (uint32_t)bytes[i + 1U] << 8;
-    if (i + 2U < n) chunk |= bytes[i + 2U];
-    out[o++] = k_b64[(chunk >> 18) & 63U];
-    out[o++] = k_b64[(chunk >> 12) & 63U];
-    if (i + 1U < n) out[o++] = k_b64[(chunk >> 6) & 63U];
-    if (i + 2U < n) out[o++] = k_b64[chunk & 63U];
-  }
-  out[o] = '\0';
-}
-
-/* `is_index_id`: URL-safe base64 of `0x08` and a terminated varint. */
-static bool fsa_is_index_id(femu_slice_t id) {
-  if (id.len == 0U) return false;
-  uint8_t first = 0U, last = 0U;
-  size_t n = 0U;
-  uint32_t acc = 0U;
-  unsigned bits = 0U;
-  for (size_t i = 0U; i < id.len; i++) {
-    uint8_t ch = id.ptr[i];
-    int v;
-    if (ch >= 'A' && ch <= 'Z') {
-      v = ch - 'A';
-    } else if (ch >= 'a' && ch <= 'z') {
-      v = ch - 'a' + 26;
-    } else if (ch >= '0' && ch <= '9') {
-      v = ch - '0' + 52;
-    } else if (ch == '-') {
-      v = 62;
-    } else if (ch == '_') {
-      v = 63;
-    } else {
-      return false;
-    }
-    acc = (acc << 6) | (uint32_t)v;
-    bits += 6U;
-    if (bits >= 8U) {
-      bits -= 8U;
-      last = (uint8_t)(acc >> bits);
-      if (n == 0U) first = last;
-      n++;
-      acc &= (1U << bits) - 1U;
-    }
-  }
-  if (id.len % 4U == 1U) return false;
-  return n >= 2U && first == 0x08U && (last & 0x80U) == 0U;
+  uint64_t state = seed - FEMU_FS_SPLITMIX_GAMMA; /* the generator advances by the gamma before it mixes */
+  uint8_t bytes[12] = {0x08U}, text[16];
+  size_t n = femu_storage_varint_put(femu_fs_index_number(femu_fs_splitmix64(&state)), bytes, 1U);
+  size_t len = femu_storage_base64(bytes, n, text, sizeof(text)); /* nine bytes: twelve characters, no padding */
+  for (size_t i = 0U; i < len; i++) out[i] = (char)(text[i] == '+' ? '-' : text[i] == '/' ? '_' : text[i]);
+  out[len] = '\0';
 }
 
 /* `opaque_id` (`operations.rs`): URL-safe base64 of SHA-256 digests of the seed and a counter, cut to `length`. */
 static void fsa_opaque_id(const char *seed, size_t length, char *out) {
-  static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
   size_t o = 0U;
   for (uint32_t counter = 0U; o < length; counter++) {
     femu_sha256_ctx_t ctx;
@@ -459,18 +395,16 @@ static void fsa_opaque_id(const char *seed, size_t length, char *out) {
     static const char k_tag[] = "fireemu:admin-operation:";
     femu_sha256_update(&ctx, (const uint8_t *)k_tag, sizeof(k_tag) - 1U);
     femu_sha256_update(&ctx, (const uint8_t *)seed, strlen(seed));
-    uint8_t be[4] = {(uint8_t)(counter >> 24), (uint8_t)(counter >> 16), (uint8_t)(counter >> 8), (uint8_t)counter};
+    uint8_t be[4];
+    femu_storage_be32_put(counter, be);
     femu_sha256_update(&ctx, be, 4U);
     uint8_t d[FEMU_SHA256_DIGEST_BYTES];
     femu_sha256_final(&ctx, d);
-    /* 32 bytes: ten full groups and two trailing bytes (three characters, padding trimmed). */
-    for (size_t i = 0U; i < 32U && o < length; i += 3U) {
-      uint32_t chunk = (uint32_t)d[i] << 16;
-      if (i + 1U < 32U) chunk |= (uint32_t)d[i + 1U] << 8;
-      if (i + 2U < 32U) chunk |= d[i + 2U];
-      size_t chars = i + 2U < 32U ? 4U : 3U;
-      for (size_t k = 0U; k < chars && o < length; k++) out[o++] = k_b64[(chunk >> (18U - 6U * k)) & 63U];
-    }
+    uint8_t text[43];
+    size_t chars = femu_svc_base64url(d, sizeof(d), text);
+    if (chars > length - o) chars = length - o;
+    memcpy(out + o, text, chars);
+    o += chars;
   }
   out[o] = '\0';
 }
@@ -555,13 +489,6 @@ static bool fsa_error_echo(fsa_reply_t *r, const char *code, const char *before,
   femu_slice_t text;
   if (!femu_sbuf_finish_arena(&m, &text)) return fsa_error(r, "INTERNAL", "Out of memory");
   return fsa_error(r, code, (const char *)text.ptr);
-}
-
-/* `str::trim` for the ASCII whitespace a query parameter can carry. */
-static femu_slice_t fsa_trim(femu_slice_t s) {
-  size_t start = femu_fs_trim_start(s.ptr, s.len);
-  size_t end = femu_fs_trim_end(s.ptr, start, s.len);
-  return femu_slice_from_bytes(s.ptr + start, end - start);
 }
 
 static bool fsa_errorf(fsa_reply_t *r, const char *code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -705,17 +632,6 @@ static bool fsa_database_json(femu_sbuf_t *b, const fsa_db_t *d, femu_i128_t now
   return femu_sbuf_puts(b, "\"}");
 }
 
-/* Whether `db` exists without a create (reference `rest.rs` `unprompted_databases`): `(default)` or declared. */
-static bool fsa_unprompted(const femu_services_t *svc, femu_slice_t db) {
-  if (femu_slice_eq(db, femu_slice_from_cstr("(default)"))) return true;
-  for (size_t i = 0U; i < svc->fs_declared_db_count; i++) {
-    if (femu_slice_eq(femu_slice_from_bytes((const uint8_t *)svc->fs_declared_db[i], svc->fs_declared_db_len[i]), db)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 static fsa_db_t *fsa_live(femu_fs_admin_t *a, femu_slice_t project, femu_slice_t database) {
   for (size_t i = 0U; i < a->db_count; i++) {
     if (fsa_eq(a->dbs[i].project, project) && fsa_eq(a->dbs[i].database, database)) return &a->dbs[i];
@@ -741,7 +657,7 @@ static fsa_db_t *fsa_insert_db(femu_fs_admin_t *a, const fsa_db_t *d) {
 static fsa_db_t *fsa_get(femu_services_t *svc, femu_fs_admin_t *a, femu_slice_t project, femu_slice_t database) {
   fsa_db_t *d = fsa_live(a, project, database);
   if (d != NULL) return d;
-  if (!fsa_unprompted(svc, database) || fsa_was_deleted(a, project, database)) return NULL;
+  if (!fs_database_exists_unprompted(svc, database) || fsa_was_deleted(a, project, database)) return NULL;
   fsa_db_t rec;
   memset(&rec, 0, sizeof(rec));
   if (!fsa_copy_id(rec.project, project) || !fsa_copy_id(rec.database, database)) return NULL;
@@ -985,15 +901,14 @@ static void fsa_put_fields(femu_sbuf_t *b, const femu_fs_index_def_t *d) {
     if (strcmp(d->fields[i].path, "__name__") == 0) names_document = true;
     if (d->fields[i].mode == FEMU_FS_INDEX_VECTOR && vector == SIZE_MAX) vector = i;
   }
+  bool has_vector = vector != SIZE_MAX;
+  size_t n = d->field_count, name_at = names_document ? SIZE_MAX : femu_fs_name_at(has_vector, vector, n);
   femu_fs_index_field_t implied = {NULL, FEMU_FS_INDEX_ASCENDING, 0U};
-  if (vector == SIZE_MAX && d->field_count > 0U && d->fields[d->field_count - 1U].mode == FEMU_FS_INDEX_DESCENDING) {
-    implied.mode = FEMU_FS_INDEX_DESCENDING;
-  }
+  if (femu_fs_name_descending(has_vector, n, n > 0U ? (uint32_t)d->fields[n - 1U].mode : 0U)) implied.mode = FEMU_FS_INDEX_DESCENDING;
   (void)femu_sbuf_put_byte(b, '[');
   bool first = true;
   for (size_t i = 0U; i <= d->field_count; i++) {
-    bool put_name = !names_document && ((vector != SIZE_MAX && i == vector) || (vector == SIZE_MAX && i == d->field_count));
-    if (put_name) {
+    if (i == name_at) {
       if (!first) (void)femu_sbuf_put_byte(b, ',');
       fsa_put_field(b, "__name__", &implied);
       first = false;
@@ -1032,7 +947,7 @@ static void fsa_put_index(femu_sbuf_t *b, const char *project, const char *datab
 }
 
 static bool fsa_index_ready(const fsa_index_t *ix, femu_i128_t now) {
-  if (fsa_mono_ns() - ix->started_mono_ns >= (uint64_t)FSA_INDEX_BUILD_NANOS) return true;
+  if (femu_fs_span_over(fsa_mono_ns(), ix->started_mono_ns, (uint64_t)FSA_INDEX_BUILD_NANOS)) return true;
   return femu_i128_to_native(now) - femu_i128_to_native(ix->start_time) >= (__int128)FSA_INDEX_BUILD_NANOS;
 }
 
@@ -1047,15 +962,14 @@ static void fsa_configured_id(const femu_fs_index_def_t *d, char out[16]) {
   femu_sha256_update(&ctx, &scope, 1U);
   for (size_t i = 0U; i < d->field_count; i++) {
     femu_sha256_update(&ctx, (const uint8_t *)d->fields[i].path, strlen(d->fields[i].path) + 1U);
-    uint8_t m[5] = {(uint8_t)d->fields[i].mode, (uint8_t)(d->fields[i].dimension >> 24), (uint8_t)(d->fields[i].dimension >> 16),
-                    (uint8_t)(d->fields[i].dimension >> 8), (uint8_t)d->fields[i].dimension};
-    femu_sha256_update(&ctx, m, sizeof(m));
+    uint8_t mode = (uint8_t)d->fields[i].mode, dimension[4];
+    femu_storage_be32_put(d->fields[i].dimension, dimension);
+    femu_sha256_update(&ctx, &mode, 1U);
+    femu_sha256_update(&ctx, dimension, sizeof(dimension));
   }
   uint8_t digest[FEMU_SHA256_DIGEST_BYTES];
   femu_sha256_final(&ctx, digest);
-  uint64_t word = 0U;
-  for (size_t i = 0U; i < 8U; i++) word = (word << 8) | digest[i];
-  fsa_encode_index_id(word, out);
+  fsa_encode_index_id(femu_fs_be64_get(digest), out);
 }
 
 static const fsa_configured_t *fsa_configured_of(const femu_fs_admin_t *a, femu_slice_t database) {
@@ -1126,7 +1040,6 @@ static fsa_view_t *fsa_view(femu_fs_admin_t *a, femu_slice_t project, femu_slice
 
 /* The shape checks every profile applies (`check_capacity`), then `check_necessary` when asked. NULL: fine. */
 static const char *fsa_shape_refusal(const femu_fs_index_def_t *d, bool necessary) {
-  if (d->field_count > FEMU_FS_INDEX_MAX_FIELDS) return "FS-LIMIT-FIELDS-PER-COMPOSITE-INDEX: maximum 100 fields";
   size_t arrays = 0U;
   bool names_document = false, vector = false;
   for (size_t i = 0U; i < d->field_count; i++) {
@@ -1134,11 +1047,10 @@ static const char *fsa_shape_refusal(const femu_fs_index_def_t *d, bool necessar
     if (d->fields[i].mode == FEMU_FS_INDEX_VECTOR) vector = true;
     if (strcmp(d->fields[i].path, "__name__") == 0) names_document = true;
   }
-  if (arrays > 1U) return "a composite index may contain only one array field";
-  if (necessary && d->field_count < 2U && !names_document && !vector) {
-    return "this index is not necessary, configure using single field index controls";
-  }
-  return NULL;
+  static const char *const k_refusals[] = {
+      NULL, "FS-LIMIT-FIELDS-PER-COMPOSITE-INDEX: maximum 100 fields", "a composite index may contain only one array field",
+      "this index is not necessary, configure using single field index controls"};
+  return k_refusals[femu_fs_composite_refusal(d->field_count, FEMU_FS_INDEX_MAX_FIELDS, arrays, names_document, vector, necessary)];
 }
 
 static bool fsa_def_add_field(femu_fs_index_def_t *d, femu_slice_t canonical, femu_fs_index_mode_t mode, uint32_t dim) {
@@ -1178,11 +1090,9 @@ static bool fsa_json_truthy(const femu_json_val_t *v) {
 static uint32_t fsa_dimension(const femu_json_val_t *config) {
   const femu_json_val_t *d = config->kind == FEMU_JSON_OBJECT ? femu_json_object_get(config, femu_slice_from_cstr("dimension")) : NULL;
   if (d == NULL) return 0U;
-  if (d->kind == FEMU_JSON_INT64 && d->u.int64_val >= 0 && d->u.int64_val <= (int64_t)UINT32_MAX) return (uint32_t)d->u.int64_val;
-  if (d->kind == FEMU_JSON_STRING) {
-    uint64_t v = 0U;
-    if (femu_svc_parse_u64_strict(d->u.str_val, &v) && v <= UINT32_MAX) return (uint32_t)v;
-  }
+  if (d->kind == FEMU_JSON_INT64) return femu_fs_dimension_value((uint64_t)d->u.int64_val);
+  uint64_t v = 0U;
+  if (d->kind == FEMU_JSON_STRING && femu_svc_parse_u64_strict(d->u.str_val, &v)) return femu_fs_dimension_value(v);
   return 0U;
 }
 
@@ -1511,7 +1421,7 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
                      "the value created under the specified tag key. For example: \"production\", or \"tagValues/456\".]");
   }
   /* `AdminCatalog::create`. */
-  bool unprompted = fsa_unprompted(c->svc, database);
+  bool unprompted = fs_database_exists_unprompted(c->svc, database);
   bool deleted = fsa_was_deleted(c->a, project, database) && fsa_live(c->a, project, database) == NULL;
   if (fsa_live(c->a, project, database) != NULL || (unprompted && !deleted)) {
     return fsa_error(&c->r, "ALREADY_EXISTS", "Database already exists. Please use another database_id");
@@ -1573,7 +1483,7 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
   for (size_t i = 0U; i <= raw.len && raw.len > 0U;) {
     size_t st = i;
     while (i < raw.len && raw.ptr[i] != ',') i++;
-    femu_slice_t p = fsa_trim(femu_slice_from_bytes(raw.ptr + st, i - st));
+    femu_slice_t p = femu_text_trim(femu_slice_from_bytes(raw.ptr + st, i - st));
     if (p.len > 0U) {
       bool protection = fsa_eq("deleteProtectionState", p) || fsa_eq("delete_protection_state", p);
       bool concurrency = fsa_eq("concurrencyMode", p) || fsa_eq("concurrency_mode", p);
@@ -1812,7 +1722,7 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
     return any ? fsa_ok(&c->r, out) : fsa_ok_cstr(&c->r, "{}");
   }
   if (rest_count == 1U && femu_slice_eq(method, femu_slice_from_cstr("GET"))) {
-    if (!fsa_is_index_id(id)) {
+    if (!(id.len <= 1000000000000U && femu_fs_index_id_ok(id.ptr, id.len))) {
       return fsa_error_echo(&c->r, "INVALID_ARGUMENT", "Invalid index resource id \"", id, "\".");
     }
     size_t n = 0U;
@@ -1953,7 +1863,7 @@ static bool fsa_operations(fsa_ctx_t *c, femu_slice_t method, femu_slice_t proje
       if (femu_slice_eq(c->qp.keys[i], femu_slice_from_cstr("filter"))) f = c->qp.vals[i], filter = -2;
     }
     if (filter == -2) {
-      f = fsa_trim(f);
+      f = femu_text_trim(f);
       filter = -1;
       if (f.len > 0U) {
         const uint8_t *eq = (const uint8_t *)memchr(f.ptr, '=', f.len);
@@ -1961,8 +1871,8 @@ static bool fsa_operations(fsa_ctx_t *c, femu_slice_t method, femu_slice_t proje
           return fsa_error_echo(&c->r, "INVALID_ARGUMENT", "Error evaluating filter: Filtering does not support GLOBAL comparator ",
                                 f, ".");
         }
-        femu_slice_t field = fsa_trim(femu_slice_from_bytes(f.ptr, (size_t)(eq - f.ptr)));
-        femu_slice_t value = fsa_trim(femu_slice_from_bytes(eq + 1, f.len - (size_t)(eq - f.ptr) - 1U));
+        femu_slice_t field = femu_text_trim(femu_slice_from_bytes(f.ptr, (size_t)(eq - f.ptr)));
+        femu_slice_t value = femu_text_trim(femu_slice_from_bytes(eq + 1, f.len - (size_t)(eq - f.ptr) - 1U));
         if (femu_slice_eq(field, femu_slice_from_cstr("done")) && femu_slice_eq(value, femu_slice_from_cstr("true"))) {
           filter = 1;
         } else if (femu_slice_eq(field, femu_slice_from_cstr("done")) && femu_slice_eq(value, femu_slice_from_cstr("false"))) {
@@ -2352,11 +2262,6 @@ static bool fsa_collect_all_kv(femu_slice_t key, femu_slice_t val, void *ctx) {
   return true;
 }
 
-static femu_slice_t fsa_export_last_seg(femu_slice_t prefix) {
-  size_t pos = femu_fs_last_segment_start(prefix.ptr, prefix.len);
-  return femu_slice_from_bytes(prefix.ptr + pos, prefix.len - pos);
-}
-
 static femu_slice_t fsa_join_prefix(femu_arena_t *arena, femu_slice_t prefix, femu_slice_t rel) {
   if (prefix.len == 0U) return rel;
   size_t total = prefix.len + 1U + rel.len;
@@ -2369,17 +2274,15 @@ static femu_slice_t fsa_join_prefix(femu_arena_t *arena, femu_slice_t prefix, fe
   return femu_slice_from_bytes(buf, total);
 }
 
-static bool fsa_is_default_bucket_name(femu_slice_t bucket) {
-  static const char k_appspot[] = ".appspot.com";
-  static const char k_app[] = ".firebasestorage.app";
-  return (bucket.len > sizeof(k_appspot) - 1U &&
-          memcmp(bucket.ptr + bucket.len - (sizeof(k_appspot) - 1U), k_appspot, sizeof(k_appspot) - 1U) == 0) ||
-         (bucket.len > sizeof(k_app) - 1U &&
-          memcmp(bucket.ptr + bucket.len - (sizeof(k_app) - 1U), k_app, sizeof(k_app) - 1U) == 0);
-}
+/* A project's default bucket name: `<id>.appspot.com` or `<id>.firebasestorage.app`. */
+static const uint8_t k_fsa_appspot[] = ".appspot.com";
+static const uint8_t k_fsa_storage_app[] = ".firebasestorage.app";
+#define FSA_DEFAULT_BUCKET(b)                                                                    \
+  (femu_fs_proper_suffix((b).ptr, (b).len, k_fsa_appspot, sizeof(k_fsa_appspot) - 1U) ||          \
+   femu_fs_proper_suffix((b).ptr, (b).len, k_fsa_storage_app, sizeof(k_fsa_storage_app) - 1U))
 
 static bool fsa_bucket_owner_permits(const femu_fs_admin_t *a, femu_slice_t project, femu_slice_t bucket) {
-  if (fsa_is_default_bucket_name(bucket)) return true; /* default buckets are checked by femu_storage_managed_* */
+  if (FSA_DEFAULT_BUCKET(bucket)) return true; /* default buckets are checked by femu_storage_managed_* */
   for (size_t i = 0U; i < a->bucket_owner_count; i++) {
     if (femu_slice_eq(bucket, femu_slice_from_cstr(a->bucket_owners[i].bucket))) {
       return femu_slice_eq(project, femu_slice_from_cstr(a->bucket_owners[i].project));
@@ -2389,7 +2292,7 @@ static bool fsa_bucket_owner_permits(const femu_fs_admin_t *a, femu_slice_t proj
 }
 
 static bool fsa_bucket_owner_claim(femu_fs_admin_t *a, femu_slice_t project, femu_slice_t bucket) {
-  if (fsa_is_default_bucket_name(bucket)) return true;
+  if (FSA_DEFAULT_BUCKET(bucket)) return true;
   if (bucket.len >= 256U || project.len >= FSA_ID_MAX) return false;
   for (size_t i = 0U; i < a->bucket_owner_count; i++) {
     if (femu_slice_eq(bucket, femu_slice_from_cstr(a->bucket_owners[i].bucket))) {
@@ -2522,7 +2425,8 @@ static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   femu_fs_managed_file_t *files = NULL;
   size_t file_count = 0U;
   uint64_t exp_docs = 0ULL, exp_bytes = 0ULL;
-  if (!femu_fs_managed_encode_export(fsa_export_last_seg(prefix), database, cols, col_count, nss, ns_count, start_us,
+  size_t last = femu_fs_last_segment_start(prefix.ptr, prefix.len);
+  if (!femu_fs_managed_encode_export(femu_slice_from_bytes(prefix.ptr + last, prefix.len - last), database, cols, col_count, nss, ns_count, start_us,
                                      end_us, docs, all_kv.count, c->arena, &files, &file_count, &exp_docs,
                                      &exp_bytes)) {
     return fsa_error(&c->r, "INTERNAL", "out of memory");
@@ -2605,7 +2509,7 @@ static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
     if (obj_names[i].ptr == NULL) prep_ok = false;
   }
   /* Pre-reserve bucket_owners slot so claim cannot fail after atomic Storage adopt. */
-  if (prep_ok && !fsa_is_default_bucket_name(bucket)) {
+  if (prep_ok && !FSA_DEFAULT_BUCKET(bucket)) {
     if (bucket.len >= 256U || project.len >= FSA_ID_MAX ||
         !fsa_grow((void **)&c->a->bucket_owners, &c->a->bucket_owner_cap, c->a->bucket_owner_count,
                   sizeof(*c->a->bucket_owners), 1U << 20)) {
@@ -2700,7 +2604,8 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
     }
   }
 
-  femu_slice_t exp_name = fsa_export_last_seg(prefix);
+  size_t last = femu_fs_last_segment_start(prefix.ptr, prefix.len);
+  femu_slice_t exp_name = femu_slice_from_bytes(prefix.ptr + last, prefix.len - last);
   static const char k_overall_suffix[] = ".overall_export_metadata";
   size_t orel_len = exp_name.len + sizeof(k_overall_suffix) - 1U;
   uint8_t *orel_buf = (uint8_t *)femu_arena_alloc(c->arena, orel_len + 1U);
@@ -3012,7 +2917,6 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   return fsa_ok(&c->r, init_s);
 }
 
-static char *fsa_strdup_cstr(const char *s, size_t n);
 
 static const femu_fs_ttl_catalog_t *fsa_policies(const femu_fs_admin_t *a, femu_slice_t project, femu_slice_t database) {
   for (const femu_fs_ttl_catalog_t *p = a->ttl; p; p = p->next)
@@ -3079,8 +2983,8 @@ static bool fsa_ttl_set(femu_fs_ttl_catalog_t *catalog, femu_slice_t group, femu
   }
   if (!enable) return true;
   if (catalog->count == FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE) return false;
-  char *g = fsa_strdup_cstr((const char *)group.ptr, group.len);
-  char *f = fsa_strdup_cstr((const char *)field.ptr, field.len);
+  char *g = fsa_strdup_slice(group);
+  char *f = fsa_strdup_slice(field);
   if (!g || !f) { free(g); free(f); return false; }
   memmove(item + 1, item, (catalog->count - i) * sizeof(*item));
   *item = (femu_fs_ttl_field_t){.group = g, .field = f};
@@ -3095,22 +2999,15 @@ static const char *fsa_ttl_offset(const femu_json_val_t *offset, char out[16]) {
   if (offset->kind != FEMU_JSON_STRING) return invalid;
   femu_slice_t value = offset->u.str_val;
   if (value.len < 2 || value.ptr[value.len - 1] != 's') return invalid;
-  size_t i = value.ptr[0] == '-' ? 1 : 0, start = i;
+  size_t end = value.len - 1, start = value.ptr[0] == '-' ? 1 : 0, i = femu_fs_digits_end(value.ptr, start, end);
   uint64_t seconds = 0;
-  for (; i < value.len - 1 && value.ptr[i] >= '0' && value.ptr[i] <= '9'; ++i)
-    if (seconds <= INT32_MAX) seconds = seconds * 10 + value.ptr[i] - '0';
   if (i == start) return invalid;
-  if (i < value.len - 1) {
-    if (value.ptr[i++] != '.' || i == value.len - 1 || value.len - 1 - i > 9) return invalid;
-    bool fractional = false;
-    for (; i < value.len - 1; ++i) {
-      if (value.ptr[i] < '0' || value.ptr[i] > '9') return invalid;
-      if (value.ptr[i] != '0') fractional = true;
-    }
-    if (fractional) return "ttlConfig.expirationOffset values more precise than seconds are rejected";
+  bool in_range = femu_svc_decimal_bounded(value.ptr, start, i, INT32_MAX, &seconds) && !(start && seconds);
+  if (i < end) {
+    if (value.ptr[i++] != '.' || i == end || end - i > 9 || femu_fs_digits_end(value.ptr, i, end) != end) return invalid;
+    if (!femu_fs_all_zeros(value.ptr, i, end)) return "ttlConfig.expirationOffset values more precise than seconds are rejected";
   }
-  if ((start && seconds) || seconds > INT32_MAX)
-    return "ttlConfig.expirationOffset seconds must be between 0 and 2147483647 inclusive";
+  if (!in_range) return "ttlConfig.expirationOffset seconds must be between 0 and 2147483647 inclusive";
   snprintf(out, 16, "%us", (unsigned)seconds);
   return NULL;
 }
@@ -3125,7 +3022,7 @@ static const femu_fs_sf_mode_t fsa_builtin[] = {
     {false, FEMU_FS_INDEX_ASCENDING, 0}, {false, FEMU_FS_INDEX_DESCENDING, 0}, {false, FEMU_FS_INDEX_CONTAINS, 0}};
 
 static bool fsa_field_ready(femu_i128_t start, uint64_t mono, femu_i128_t now) {
-  return !mono || fsa_mono_ns() - mono >= FSA_INDEX_BUILD_NANOS ||
+  return !mono || femu_fs_span_over(fsa_mono_ns(), mono, (uint64_t)FSA_INDEX_BUILD_NANOS) ||
          femu_i128_to_native(now) - femu_i128_to_native(start) >= FSA_INDEX_BUILD_NANOS;
 }
 
@@ -3169,7 +3066,7 @@ static femu_fs_field_override_t fsa_modes(const fsa_fields_t *f, const char *pat
     const femu_fs_field_override_t *v = &f->set.overrides[i];
     if (!fsa_eq(v->collection_group, f->group)) continue;
     size_t n = strlen(v->field);
-    if (n < best || n > len || (n && (memcmp(v->field, path, n) || (n != len && path[n] != '.')))) continue;
+    if (n < best || !femu_fs_field_covers((const uint8_t *)path, len, (const uint8_t *)v->field, n)) continue;
     best = n;
     result = *v;
     *ancestor = n != len && strcmp(path, "*") != 0;
@@ -3476,7 +3373,7 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
   if (fsa_param(c, "updateMask", &mask)) {
     for (size_t start = 0, i = 0; i <= mask.len; ++i) {
       if (i != mask.len && mask.ptr[i] != ',') continue;
-      femu_slice_t part = fsa_trim(femu_slice_from_bytes(mask.ptr + start, i - start));
+      femu_slice_t part = femu_text_trim(femu_slice_from_bytes(mask.ptr + start, i - start));
       start = i + 1;
       if (fsa_eq("indexConfig", part)) index = true;
       else if (fsa_eq("ttlConfig", part)) ttl = true;
@@ -3878,7 +3775,7 @@ bool femu_fs_admin_http1(femu_services_t *svc,
 
 void femu_fs_admin_set_deleted_id_cooldown(femu_services_t *svc, int64_t seconds) {
   femu_fs_admin_t *a = fsa_of(svc);
-  if (a != NULL) a->cooldown_seconds = seconds < 0 ? 0 : (seconds > FEMU_FS_ADMIN_DEFAULT_DELETE_COOLDOWN_SECONDS ? FEMU_FS_ADMIN_DEFAULT_DELETE_COOLDOWN_SECONDS : seconds);
+  if (a != NULL) a->cooldown_seconds = femu_fs_cooldown_seconds(seconds, FEMU_FS_ADMIN_DEFAULT_DELETE_COOLDOWN_SECONDS);
 }
 
 /* --- Configured indexes (`firestore.indexes.json`) --- */
@@ -3946,15 +3843,6 @@ static bool fsa_cfg_field(const femu_json_val_t *f, femu_arena_t *arena, femu_fs
   }
   if (!fsa_def_add_field(d, canonical, mode, dim)) return fsa_cfg_fail(err, cap, "out of memory");
   return true;
-}
-
-static char *fsa_strdup_cstr(const char *s, size_t n) {
-  char *d = (char *)malloc(n + 1U);
-  if (d != NULL) {
-    memcpy(d, s, n);
-    d[n] = '\0';
-  }
-  return d;
 }
 
 /* The where of a deploy refusal: `<file>: fieldOverrides[<entry>] (<collection>.<path>)`. */
@@ -4043,7 +3931,7 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
 }
 
 static const char *fsa_cfg_group_error(femu_slice_t group, char reason[128]) {
-  if (group.len && group.len <= FEMU_MAX_ID_UTF8_BYTES && memchr(group.ptr, '/', group.len)) return "identifier contains '/'";
+  if (group.len <= FEMU_MAX_ID_UTF8_BYTES && femu_svc_find(group.ptr, 0U, group.len, '/') < group.len) return "identifier contains '/'";
   return femu_fs_identifier_problem(group, reason);
 }
 
@@ -4156,8 +4044,8 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
       free(modes);
       break;
     }
-    o[m].collection_group = fsa_strdup_cstr((const char *)group.ptr, group.len);
-    o[m].field = fsa_strdup_cstr((const char *)canonical.ptr, canonical.len);
+    o[m].collection_group = fsa_strdup_slice(group);
+    o[m].field = fsa_strdup_slice(canonical);
     o[m].modes = modes;
     o[m].mode_count = nm;
     m++;
@@ -4311,16 +4199,16 @@ size_t femu_fs_admin_configured_indexes(const femu_services_t *svc, femu_slice_t
   return cfg != NULL ? cfg->count : 0U;
 }
 
+_Static_assert(FEMU_FS_ADMIN_DB_UNKNOWN == 0 && FEMU_FS_ADMIN_DB_LIVE == 1 && FEMU_FS_ADMIN_DB_DELETED == 2 &&
+                   FEMU_FS_ADMIN_DB_DATASTORE == 3 && FEMU_FS_ADMIN_DB_NO_NATIVE_ACCESS == 4, "database states");
+
 femu_fs_admin_db_state_t femu_fs_admin_database_state(const femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
   femu_fs_admin_t *a = svc->fs_admin;
   if (a == NULL) return FEMU_FS_ADMIN_DB_UNKNOWN;
   const fsa_db_t *d = fsa_live(a, project, database);
-  if (d != NULL) {
-    if (d->type == FSA_DATASTORE) return FEMU_FS_ADMIN_DB_DATASTORE;
-    if (!d->native_data_access) return FEMU_FS_ADMIN_DB_NO_NATIVE_ACCESS;
-    return FEMU_FS_ADMIN_DB_LIVE;
-  }
-  return fsa_was_deleted(a, project, database) ? FEMU_FS_ADMIN_DB_DELETED : FEMU_FS_ADMIN_DB_UNKNOWN;
+  bool live = d != NULL;
+  return (femu_fs_admin_db_state_t)femu_fs_database_state(live, live && d->type == FSA_DATASTORE, live && d->native_data_access,
+                                                          !live && fsa_was_deleted(a, project, database));
 }
 
 /* --- The data port's extra HTTP/1 route (`femu_server.h` "Extra Routes") --- */

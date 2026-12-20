@@ -64,7 +64,7 @@ extern const char femu_wc_emulator_unknown_session_body[];
 bool femu_wc_channel_path(femu_slice_t path, bool *is_listen);
 
 /* UTF-16 code units of well-formed UTF-8 (a four-byte scalar is two units, every other scalar one). */
-size_t femu_wc_utf16_units(const uint8_t *text, size_t len);
+uint64_t femu_wc_utf16_units(const uint8_t *text, size_t len);
 
 /* Decimal digits of `value` (1 for 0). */
 size_t femu_wc_decimal_digits(uint64_t value);

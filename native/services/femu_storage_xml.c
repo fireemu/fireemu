@@ -2,9 +2,18 @@
  * (reference `crates/fireemu-adapter-http/src/storage_xml.rs` 1-206) and the V4 signature (`storage_signature.rs`
  * `verify_v4`, `canonical_request`, 246-470). The handlers that use them are in `femu_storage.c`. */
 
+#include "femu_storage_percent.h"
+#include "femu_text_slice.h"
+#include "femu_svc_decimal.h"
+#include "femu_storage_scan.h"
+#include "femu_storage_escape_scan.h"
+#include "femu_storage_bytes_order.h"
+#include "femu_storage_path_scan.h"
+#include "femu_storage_digest_text.h"
 #include "femu_storage_xml.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -20,7 +29,10 @@ static int64_t sx_realtime_nanos(void) {
 
 int64_t (*femu_storage_wall_nanos)(void) = sx_realtime_nanos;
 
-static int sx_nibble(uint8_t c) {
+static int sx_nibble(uint8_t c)
+  _ensures(return == (c >= 48 && c <= 57 ? (_specint)c - 48 : c >= 65 && c <= 70 ? (_specint)c - 55 :
+                      c >= 97 && c <= 102 ? (_specint)c - 87 : -1))
+{
   if (c >= '0' && c <= '9') return (int)(c - '0');
   if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
   if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
@@ -28,15 +40,6 @@ static int sx_nibble(uint8_t c) {
 }
 
 /* `percent_escapes_are_well_formed`. */
-static bool sx_escapes_ok(femu_slice_t s) {
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] != '%') continue;
-    if (i + 2U >= s.len || sx_nibble(s.ptr[i + 1U]) < 0 || sx_nibble(s.ptr[i + 2U]) < 0) return false;
-    i += 2U;
-  }
-  return true;
-}
-
 /* `percent_decode_bytes` with a literal `+` (optionally a space first), then UTF-8 validated: `false` when not. */
 static bool sx_decode(femu_slice_t s, bool plus_space, femu_arena_t *arena, femu_slice_t *out) {
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, s.len + 1U);
@@ -64,7 +67,7 @@ static femu_slice_t sx_form_decode(femu_slice_t s, femu_arena_t *arena) {
   for (size_t i = 0U; i < s.len; i++) buf[i] = s.ptr[i] == '+' ? (uint8_t)' ' : s.ptr[i];
   spaced = femu_slice_from_bytes(buf, s.len);
   femu_slice_t decoded;
-  if (sx_escapes_ok(spaced) && sx_decode(spaced, false, arena, &decoded)) return decoded;
+  if (femu_storage_escapes_ok(spaced.ptr, spaced.len) && sx_decode(spaced, false, arena, &decoded)) return decoded;
   return spaced;
 }
 
@@ -92,22 +95,11 @@ bool femu_storage_query_occurrences(femu_slice_t query, femu_arena_t *arena, fem
   return true;
 }
 
-static bool sx_ieq(femu_slice_t a, const char *lit) {
-  size_t n = strlen(lit);
-  if (a.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t x = a.ptr[i];
-    if (x >= 'A' && x <= 'Z') x = (uint8_t)(x + 32U);
-    if (x != (uint8_t)lit[i]) return false;
-  }
-  return true;
-}
-
 /* The value of the last occurrence named `lower` (any case). */
 static bool sx_last(const femu_st_query_t *q, const char *lower, femu_slice_t *out) {
   bool found = false;
   for (size_t i = 0U; i < q->count; i++) {
-    if (sx_ieq(q->names[i], lower)) {
+    if (ascii_ieq_cstr(q->names[i], lower)) {
       *out = q->values[i];
       found = true;
     }
@@ -118,36 +110,6 @@ static bool sx_last(const femu_st_query_t *q, const char *lower, femu_slice_t *o
 static bool sx_has(const femu_st_query_t *q, const char *lower) {
   femu_slice_t ignored;
   return sx_last(q, lower, &ignored);
-}
-
-/* Rust's `u64::from_str` / `i64::from_str`: an optional sign (`+`, or `-` when signed), then decimal digits. */
-static bool sx_parse_int(femu_slice_t s, bool is_signed, int64_t *out_signed, uint64_t *out_unsigned) {
-  bool neg = false;
-  size_t i = 0U;
-  if (s.len > 0U && (s.ptr[0] == '+' || (is_signed && s.ptr[0] == '-'))) {
-    neg = s.ptr[0] == '-';
-    i = 1U;
-  }
-  if (i >= s.len) return false;
-  uint64_t v = 0U;
-  for (; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    uint64_t d = (uint64_t)(s.ptr[i] - '0');
-    if (v > (UINT64_MAX - d) / 10U) return false;
-    v = v * 10U + d;
-  }
-  if (!is_signed) {
-    *out_unsigned = v;
-    return true;
-  }
-  if (neg) {
-    if (v > (uint64_t)INT64_MAX + 1U) return false;
-    *out_signed = v == (uint64_t)INT64_MAX + 1U ? INT64_MIN : -(int64_t)v;
-  } else {
-    if (v > (uint64_t)INT64_MAX) return false;
-    *out_signed = (int64_t)v;
-  }
-  return true;
 }
 
 bool femu_storage_parse_v4_date(femu_slice_t text, int64_t *out_unix) {
@@ -169,7 +131,10 @@ bool femu_storage_parse_v4_date(femu_slice_t text, int64_t *out_unix) {
   return true;
 }
 
-static int64_t sx_sat_add(int64_t a, int64_t b) {
+static int64_t sx_sat_add(int64_t a, int64_t b)
+  _ensures((_specint)return == ((_specint)a + (_specint)b > 9223372036854775807 ? 9223372036854775807 :
+                                (_specint)a + (_specint)b < -9223372036854775808 ? -9223372036854775808 : (_specint)a + (_specint)b))
+{
   if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
   if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
   return a + b;
@@ -185,7 +150,7 @@ femu_st_signed_url_t femu_storage_check_signed_url(const femu_st_query_t *q, int
       return FEMU_ST_SIGNED_INVALID;
     }
     uint64_t seconds = 0U;
-    if (!sx_last(q, "x-goog-expires", &v) || !sx_parse_int(v, false, NULL, &seconds)) {
+    if (!sx_last(q, "x-goog-expires", &v) || !femu_storage_plus_decimal(v.ptr, 0U, v.len, UINT64_MAX, &seconds)) {
       *details = "X-Goog-Expires is missing or is not a whole number.";
       return FEMU_ST_SIGNED_INVALID;
     }
@@ -202,7 +167,7 @@ femu_st_signed_url_t femu_storage_check_signed_url(const femu_st_query_t *q, int
   }
   if (sx_has(q, "signature")) {
     int64_t expires = 0;
-    if (!sx_last(q, "expires", &v) || !sx_parse_int(v, true, &expires, NULL)) {
+    if (!sx_last(q, "expires", &v) || !femu_svc_decimal_i64(v.ptr, 0U, v.len, &expires)) {
       *details = "Expires is missing or is not a Unix time.";
       return FEMU_ST_SIGNED_INVALID;
     }
@@ -227,7 +192,7 @@ bool femu_storage_conflicting_signing_parameter(const femu_st_query_t *q) {
     bool seen = false;
     femu_slice_t first = femu_slice_from_bytes(NULL, 0U);
     for (size_t i = 0U; i < q->count; i++) {
-      if (!sx_ieq(q->names[i], k_names[n])) continue;
+      if (!ascii_ieq_cstr(q->names[i], k_names[n])) continue;
       if (!seen) {
         seen = true;
         first = q->values[i];
@@ -243,7 +208,7 @@ femu_slice_t femu_storage_v4_expiry_details(const femu_st_query_t *q, femu_arena
   femu_slice_t date_text, expires_text;
   int64_t date = 0, seconds = 0;
   if (!sx_last(q, "x-goog-date", &date_text) || !femu_storage_parse_v4_date(date_text, &date) ||
-      !sx_last(q, "x-goog-expires", &expires_text) || !sx_parse_int(expires_text, true, &seconds, NULL)) {
+      !sx_last(q, "x-goog-expires", &expires_text) || !femu_svc_decimal_i64(expires_text.ptr, 0U, expires_text.len, &seconds)) {
     return femu_slice_from_bytes(NULL, 0U);
   }
   if ((seconds > 0 && date > INT64_MAX - seconds) || (seconds < 0 && date < INT64_MIN - seconds)) {
@@ -266,23 +231,9 @@ femu_slice_t femu_storage_v4_expiry_details(const femu_st_query_t *q, femu_arena
 }
 
 femu_slice_t femu_storage_host_without_port(femu_slice_t host) {
-  size_t colon = host.len;
-  for (size_t i = host.len; i > 0U; i--) {
-    if (host.ptr[i - 1U] == ':') {
-      colon = i - 1U;
-      break;
-    }
-  }
-  if (colon == host.len) return host;
-  femu_slice_t name = femu_slice_from_bytes(host.ptr, colon);
-  femu_slice_t port = femu_slice_from_bytes(host.ptr + colon + 1U, host.len - colon - 1U);
-  if (port.len == 0U) return host;
-  for (size_t i = 0U; i < port.len; i++) {
-    if (port.ptr[i] < '0' || port.ptr[i] > '9') return host;
-  }
-  bool name_has_colon = memchr(name.ptr, ':', name.len) != NULL;
-  if (name_has_colon && !(name.len > 0U && name.ptr[name.len - 1U] == ']')) return host;
-  return name;
+  size_t after = femu_svc_after_last(host.ptr, 0U, host.len, ':');
+  if (after == 0U || !femu_storage_host_port_ok(host.ptr, host.len, after - 1U)) return host;
+  return femu_slice_from_bytes(host.ptr, after - 1U);
 }
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
@@ -343,22 +294,13 @@ static void sx_put(sx_buf_t *b, const void *src, size_t n) {
 static void sx_puts(sx_buf_t *b, const char *s) { sx_put(b, s, strlen(s)); }
 static void sx_put_slice(sx_buf_t *b, femu_slice_t s) { sx_put(b, s.ptr, s.len); }
 
-static bool sx_unreserved(uint8_t c) {
-  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-         c == '.' || c == '~';
-}
-
 /* `encode_component`, or `encode_path` (each `/`-separated segment encoded) when `keep_slash`. */
 static void sx_encode(sx_buf_t *b, femu_slice_t s, bool keep_slash) {
-  static const char k_hex[] = "0123456789ABCDEF";
   for (size_t i = 0U; i < s.len; i++) {
-    uint8_t c = s.ptr[i];
-    if (sx_unreserved(c) || (keep_slash && c == '/')) {
-      sx_put(b, &c, 1U);
-    } else {
-      char esc[3] = {'%', k_hex[c >> 4U], k_hex[c & 0x0FU]};
-      sx_put(b, esc, 3U);
-    }
+    uint8_t esc[3] = {s.ptr[i], 0U, 0U};
+    bool keep = femu_storage_unreserved(s.ptr[i]) || (keep_slash && s.ptr[i] == '/');
+    if (!keep) femu_storage_percent_put(s.ptr[i], esc);
+    sx_put(b, esc, keep ? 1U : 3U);
   }
 }
 
@@ -380,7 +322,7 @@ static bool sx_parse_query(femu_slice_t query, femu_arena_t *arena, femu_st_quer
     while (eq < kv.len && kv.ptr[eq] != '=') eq++;
     femu_slice_t k = femu_slice_from_bytes(kv.ptr, eq);
     femu_slice_t v = eq < kv.len ? femu_slice_from_bytes(kv.ptr + eq + 1U, kv.len - eq - 1U) : femu_slice_from_bytes(kv.ptr, 0U);
-    if (!sx_escapes_ok(k) || !sx_escapes_ok(v) || !sx_decode(k, false, arena, &out->names[out->count]) ||
+    if (!femu_storage_escapes_ok(k.ptr, k.len) || !femu_storage_escapes_ok(v.ptr, v.len) || !sx_decode(k, false, arena, &out->names[out->count]) ||
         !sx_decode(v, false, arena, &out->values[out->count])) {
       return false;
     }
@@ -391,7 +333,7 @@ static bool sx_parse_query(femu_slice_t query, femu_arena_t *arena, femu_st_quer
 
 static bool sx_first(const femu_st_query_t *q, const char *lower, femu_slice_t *out) {
   for (size_t i = 0U; i < q->count; i++) {
-    if (sx_ieq(q->names[i], lower)) {
+    if (ascii_ieq_cstr(q->names[i], lower)) {
       *out = q->values[i];
       return true;
     }
@@ -399,14 +341,20 @@ static bool sx_first(const femu_st_query_t *q, const char *lower, femu_slice_t *
   return false;
 }
 
-static int sx_cmp(femu_slice_t a, femu_slice_t b) {
-  size_t n = a.len < b.len ? a.len : b.len;
-  int c = n > 0U ? memcmp(a.ptr, b.ptr, n) : 0;
-  if (c != 0) return c;
-  return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+typedef struct {
+  femu_slice_t name, value;
+} sx_pair_t;
+
+/* qsort's order of encoded (name, value) pairs: by name, then by value. */
+static int sx_pair_cmp(const void *x, const void *y) {
+  const sx_pair_t *a = (const sx_pair_t *)x, *b = (const sx_pair_t *)y;
+  int c = femu_storage_bytes_cmp(a->name.ptr, a->name.len, b->name.ptr, b->name.len);
+  return c != 0 ? c : femu_storage_bytes_cmp(a->value.ptr, a->value.len, b->value.ptr, b->value.len);
 }
 
-static bool sx_is_space(uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0BU || c == 0x0CU; }
+static bool sx_is_space(uint8_t c)
+  _ensures(return == (c == 32 || (c >= 9 && c <= 13)))
+{ return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0BU || c == 0x0CU; }
 
 /* `collapse_whitespace`: the words of `value` joined by one space. */
 static void sx_collapsed(sx_buf_t *b, femu_slice_t value) {
@@ -437,7 +385,7 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
   sx_put_slice(&b, method);
   sx_puts(&b, "\n");
   femu_slice_t decoded;
-  if (sx_escapes_ok(path_raw) && sx_decode(path_raw, false, arena, &decoded)) {
+  if (femu_storage_escapes_ok(path_raw.ptr, path_raw.len) && sx_decode(path_raw, false, arena, &decoded)) {
     sx_encode(&b, decoded, true);
   } else {
     sx_put_slice(&b, path_raw);
@@ -445,15 +393,14 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
   sx_puts(&b, "\n");
   /* Every parameter but the signature, each side encoded, sorted as (name, value) pairs. */
   size_t n = q->count;
-  femu_slice_t *en = (femu_slice_t *)femu_arena_alloc_aligned(arena, (n + 1U) * sizeof(femu_slice_t), _Alignof(femu_slice_t));
-  femu_slice_t *ev = (femu_slice_t *)femu_arena_alloc_aligned(arena, (n + 1U) * sizeof(femu_slice_t), _Alignof(femu_slice_t));
-  if (en == NULL || ev == NULL) {
+  sx_pair_t *pairs = (sx_pair_t *)femu_arena_alloc_aligned(arena, (n + 1U) * sizeof(sx_pair_t), _Alignof(sx_pair_t));
+  if (pairs == NULL) {
     *oom = true;
     return femu_slice_from_bytes(NULL, 0U);
   }
   size_t kept = 0U;
   for (size_t i = 0U; i < n; i++) {
-    if (sx_ieq(q->names[i], "x-goog-signature") || sx_ieq(q->names[i], "x-amz-signature")) continue;
+    if (ascii_ieq_cstr(q->names[i], "x-goog-signature") || ascii_ieq_cstr(q->names[i], "x-amz-signature")) continue;
     sx_buf_t kb = {arena, NULL, 0U, 0U, false}, vb = {arena, NULL, 0U, 0U, false};
     sx_encode(&kb, q->names[i], false);
     sx_encode(&vb, q->values[i], false);
@@ -461,22 +408,17 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
       *oom = true;
       return femu_slice_from_bytes(NULL, 0U);
     }
-    femu_slice_t k = femu_slice_from_bytes(kb.p, kb.len), v = femu_slice_from_bytes(vb.p, vb.len);
-    size_t at = kept;
-    while (at > 0U && (sx_cmp(en[at - 1U], k) > 0 || (sx_cmp(en[at - 1U], k) == 0 && sx_cmp(ev[at - 1U], v) > 0))) {
-      en[at] = en[at - 1U];
-      ev[at] = ev[at - 1U];
-      at--;
-    }
-    en[at] = k;
-    ev[at] = v;
+    pairs[kept].name = femu_slice_from_bytes(kb.p, kb.len);
+    pairs[kept].value = femu_slice_from_bytes(vb.p, vb.len);
     kept++;
   }
+  /* Pairs that compare equal are equal bytes, so the order qsort leaves them in does not show. */
+  if (kept > 1U) qsort(pairs, kept, sizeof(pairs[0]), sx_pair_cmp);
   for (size_t i = 0U; i < kept; i++) {
     if (i > 0U) sx_puts(&b, "&");
-    sx_put_slice(&b, en[i]);
+    sx_put_slice(&b, pairs[i].name);
     sx_puts(&b, "=");
-    sx_put_slice(&b, ev[i]);
+    sx_put_slice(&b, pairs[i].value);
   }
   sx_puts(&b, "\n");
   femu_slice_t payload = femu_slice_from_cstr("UNSIGNED-PAYLOAD");
@@ -505,7 +447,7 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
       if (h->strip_host_port && femu_slice_eq(lname, femu_slice_from_cstr("host"))) {
         value = femu_storage_host_without_port(value);
       }
-      if (sx_ieq(lname, "x-goog-content-sha256")) payload = value;
+      if (ascii_ieq_cstr(lname, "x-goog-content-sha256")) payload = value;
       sx_collapsed(&b, value);
     }
     sx_puts(&b, "\n");
@@ -523,19 +465,15 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
 
 /* Use the exact payload field covered by RSA, including on the portless host retry. */
 bool femu_storage_v4_body_matches(femu_slice_t canonical, femu_slice_t body) {
-  size_t start = canonical.len;
-  while (start != 0U && canonical.ptr[start - 1U] != '\n') start--;
+  /* The payload hash is the canonical request's last line. */
+  size_t start = femu_svc_after_last(canonical.ptr, 0U, canonical.len, '\n');
   if (start == 0U) return false;
   femu_slice_t payload = femu_slice_from_bytes(canonical.ptr + start, canonical.len - start);
   if (femu_slice_eq(payload, femu_slice_from_cstr("UNSIGNED-PAYLOAD"))) return true;
   uint8_t digest[FEMU_SHA256_DIGEST_BYTES];
   if (payload.len != 2U * sizeof(digest)) return false;
   femu_sha256(body, digest);
-  for (size_t i = 0U; i < sizeof(digest); i++) {
-    if (!femu_storage_hex_matches(payload.ptr[2U * i], digest[i] >> 4U) ||
-        !femu_storage_hex_matches(payload.ptr[2U * i + 1U], digest[i] & 15U)) return false;
-  }
-  return true;
+  return femu_storage_hex_digest_eq(canonical.ptr, start, canonical.len, digest, sizeof(digest));
 }
 
 static femu_slice_t sx_string_to_sign(femu_slice_t date, femu_slice_t scope, femu_slice_t canonical, femu_arena_t *arena) {
@@ -603,7 +541,7 @@ femu_st_verdict_t femu_storage_verify_v4(const femu_storage_settings_t *keys,
       size_t eq = 0U;
       while (eq < part.len && part.ptr[eq] != '=') eq++;
       femu_slice_t name = femu_slice_from_bytes(part.ptr, eq), decoded;
-      if (sx_escapes_ok(name) && sx_decode(name, false, arena, &decoded) && sx_ieq(decoded, "x-goog-signature")) {
+      if (femu_storage_escapes_ok(name.ptr, name.len) && sx_decode(name, false, arena, &decoded) && ascii_ieq_cstr(decoded, "x-goog-signature")) {
         return FEMU_ST_VERDICT_MISMATCH;
       }
     }

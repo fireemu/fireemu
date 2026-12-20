@@ -11,8 +11,12 @@
 #include <stdint.h>
 
 #include "femu_arena.h"
+#include "femu_json.h"
 #include "femu_wire.h"
 #include "femu_slice.h"
+
+/* The string member `key` of a JSON object, or `false` when it is absent or not a string. */
+bool st_str_member(const femu_json_val_t *obj, const char *key, femu_slice_t *out);
 
 /* Which front end answers (`Wire`). `NONE`: a request shape the recordings do not cover, left unframed. */
 typedef enum {

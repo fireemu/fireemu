@@ -1,3 +1,6 @@
+#include "femu_fs_scalar.h"
+#include "femu_svc_ascii.h"
+
 #include "femu_rtdb_json.h"
 #include "femu_fs_pipeline.h"
 #include "femu_pipeline_value_wire.h"
@@ -159,14 +162,12 @@ static bool fs_pipeline_empty_options(const femu_json_val_t *object, size_t requ
 
 static bool fs_pipeline_plain_path(femu_slice_t path) {
   if (!path.ptr || path.len == 0U) return false;
-  size_t start = 0U;
-  for (size_t i = 0U; i <= path.len; i++) {
-    if (i == path.len || path.ptr[i] == '.') {
-      if (!femu_pipeline_plain_name(path.ptr + start, i - start)) return false;
-      start = i + 1U;
-    }
+  for (size_t start = 0U;;) {
+    size_t end = femu_svc_find(path.ptr, start, path.len, '.');
+    if (!femu_pipeline_plain_name(path.ptr + start, end - start)) return false;
+    if (end == path.len) return true;
+    start = end + 1U;
   }
-  return true;
 }
 
 static bool fs_pipeline_width_recorded(const femu_json_val_t *fields, const femu_json_val_t *stages) {
@@ -504,7 +505,7 @@ static bool fs_pipeline_bytes_problem(const femu_json_val_t *value) {
       if (item->kind == FEMU_JSON_STRING &&
           (femu_slice_eq(member->key, femu_slice_from_cstr("bytesValue")) ||
            femu_slice_eq(member->key, femu_slice_from_cstr("bytes_value"))) &&
-          !femu_pipeline_bytes_valid(item->u.str_val.ptr, item->u.str_val.len)) return true;
+          !femu_pipeline_digits_valid(item->u.str_val.ptr, femu_pipeline_unpadded(item->u.str_val.ptr, item->u.str_val.len))) return true;
       if (fs_pipeline_bytes_problem(item)) return true;
     }
   } else if (value->kind == FEMU_JSON_ARRAY) {
@@ -520,7 +521,7 @@ static const char *fs_pipeline_transaction_problem(const femu_json_val_t *option
   const femu_json_val_t *stamp = fs_pipeline_member(ro, "readTime", "read_time");
   if (stamp) return fs_json_timestamp_value_problem(arena, NULL, stamp, oom);
   const femu_json_val_t *retry = fs_pipeline_member(rw, "retryTransaction", "retry_transaction");
-  if (retry && retry->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_valid(retry->u.str_val)) {
+  if (retry && retry->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_text(retry->u.str_val.ptr, retry->u.str_val.len)) {
     svc_buf_t message;
     sbuf_init(&message, arena, 128U);
     fs_bytes_problem(&message, "new_transaction.read_write.retry_transaction", retry->u.str_val);
@@ -1634,9 +1635,6 @@ typedef struct {
   size_t ceiling; /* the arena's own limit while an evaluation has a lower one */
 } fs_pipeline_source_t;
 
-static size_t fs_pipeline_raise(size_t limit, uint64_t more, size_t ceiling) {
-  return more > ceiling || limit > ceiling - (size_t)more ? ceiling : limit + (size_t)more;
-}
 
 /* Reading a document raises the memory limit by its copy and by what stages may derive from it. */
 static femu_svc_err_t fs_pipeline_count_documents(fs_pipeline_source_t *src, const femu_fs_doc_t *docs, size_t count, uint64_t *size) {
@@ -1748,6 +1746,11 @@ static femu_svc_err_t fs_pipeline_read(fs_pipeline_source_t *src, const femu_jso
   return FEMU_SVC_OK;
 }
 
+/* A byte count in size_t, saturated. */
+static size_t fs_pipeline_bytes(uint64_t value) {
+  return value > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)value;
+}
+
 static femu_svc_err_t fs_pipeline_scan(void *context, const femu_json_val_t *stage, femu_fs_doc_t **docs, size_t *count) {
   fs_pipeline_source_t *src = context;
   size_t limit = src->arena->max_total_bytes, before = src->arena->total_used;
@@ -1755,8 +1758,8 @@ static femu_svc_err_t fs_pipeline_scan(void *context, const femu_json_val_t *sta
   src->arena->max_total_bytes = src->ceiling;
   femu_svc_err_t err = fs_pipeline_read(src, stage, docs, count);
   if (err == FEMU_SVC_OK) err = fs_pipeline_count_documents(src, *docs, *count, &size);
-  limit = fs_pipeline_raise(limit, src->arena->total_used - before, src->ceiling);
-  src->arena->max_total_bytes = fs_pipeline_raise(limit, size * FS_PIPELINE_MEMORY_RATIO, src->ceiling);
+  limit = femu_fs_budget_raise(limit, src->arena->total_used - before, src->ceiling);
+  src->arena->max_total_bytes = femu_fs_budget_raise(limit, fs_pipeline_bytes(size * FS_PIPELINE_MEMORY_RATIO), src->ceiling);
   return err;
 }
 
@@ -1833,7 +1836,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
         parse_database_resource_name(database->u.str_val, &project_id, &database_id) &&
         femu_slice_eq(project_id, proj) && femu_slice_eq(database_id, db));
     if (matches && !producer) {
-      if (!problem && existing && existing->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_valid(existing->u.str_val))
+      if (!problem && existing && existing->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_text(existing->u.str_val.ptr, existing->u.str_val.len))
         problem = "invalid base64";
       if (!problem && options_tx) problem = fs_pipeline_transaction_problem(options_tx, arena, &oom);
       if (!problem && read_time) problem = fs_json_timestamp_value_problem(arena, NULL, read_time, &oom);
@@ -1987,7 +1990,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       .remove = fs_pipeline_remove_field, .sort = fs_pipeline_order_stage, .literal = fs_pipeline_literal
     };
     bool failed_before = arena->allocation_failed;
-    arena->max_total_bytes = fs_pipeline_raise(arena->total_used, FS_PIPELINE_BASE_MEMORY + source.read * FS_PIPELINE_MEMORY_RATIO,
+    arena->max_total_bytes = femu_fs_budget_raise(arena->total_used, fs_pipeline_bytes(FS_PIPELINE_BASE_MEMORY + source.read * FS_PIPELINE_MEMORY_RATIO),
                                                source.ceiling);
     if (extended) err = femu_pipeline_transform(&env, stages, &docs, &count);
     else if (plan.sort) err = fs_pipeline_order_rows(&env, docs, count, sort_cursor, width, projected ? selection : NULL);

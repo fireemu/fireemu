@@ -15,11 +15,15 @@
 static inline bool femu_fs_json_syntax_ends_with(_array const uint8_t *path, size_t path_len,
                                                  _array const uint8_t *suffix, size_t suffix_len)
   _requires(path._length == path_len && suffix._length == suffix_len)
+  _ensures(return == (suffix_len <= path_len &&
+                      _forall(size_t k, k < suffix_len ==> path[path_len - suffix_len + k] == suffix[k])))
 {
   if (path_len < suffix_len) return false;
   size_t off = path_len - suffix_len;
   for (size_t i = 0U; i < suffix_len; i++)
-    _invariant(i <= suffix_len)
+    _invariant(i <= suffix_len && suffix_len <= path_len && off == path_len - suffix_len)
+    _invariant(path._length == path_len && suffix._length == suffix_len)
+    _invariant(_forall(size_t k, k < i ==> path[off + k] == suffix[k]))
     _decreases(suffix_len - i)
   {
     if (path[off + i] != suffix[i]) return false;

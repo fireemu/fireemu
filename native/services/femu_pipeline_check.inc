@@ -94,15 +94,6 @@ static const femu_json_val_t *fs_alias_fields(const femu_json_val_t *step, size_
   return fields && fields->kind == FEMU_JSON_OBJECT ? fields : NULL;
 }
 
-static bool fs_identifier(femu_slice_t name) {
-  for (size_t i = 0; i < name.len; ++i) {
-    uint8_t c = name.ptr[i];
-    bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
-    if (!letter && (!i || c < '0' || c > '9')) return false;
-  }
-  return name.len != 0;
-}
-
 static bool fs_name_selection_recorded(const femu_json_val_t *fields) {
   size_t identities = 0;
   bool plain = true;
@@ -116,7 +107,7 @@ static bool fs_name_selection_recorded(const femu_json_val_t *fields) {
       if (fields->u.object_val.count == 1) return k || v;
       ++identities;
     }
-    plain = plain && fs_identifier(key) && fs_identifier(value);
+    plain = plain && femu_fs_segment_simple(key.ptr, key.len) && femu_fs_segment_simple(value.ptr, value.len);
   }
   return !identities || (identities == 1 && plain);
 }
@@ -195,8 +186,8 @@ static bool fs_read_aliases(fs_check_t *c, const femu_json_val_t *step, bool sel
   femu_json_member_t *members = femu_arena_calloc(c->arena, total, sizeof(*members));
   if (!items || !members) return fs_check_error(c, FEMU_SVC_ERR_OOM);
   for (size_t m = 0, at = 0; m < 2; ++m) {
-    if (!maps[m]) continue;
-    size_t count = maps[m]->u.object_val.count;
+    size_t count = maps[m] ? maps[m]->u.object_val.count : 0U;
+    if (count == 0U) continue; /* an empty map has no members to copy */
     memcpy(members + at, maps[m]->u.object_val.members, count * sizeof(*members));
     qsort(members + at, count, sizeof(*members), c->grpc ? fs_member_key_cmp : femu_json_parsed_member_source_cmp);
     at += count;
@@ -374,7 +365,7 @@ static bool fs_canonical_path(const fs_alias_t *alias, femu_arena_t *arena, femu
   for (size_t i = 0; i < alias->depth; ++i) {
     femu_slice_t part = alias->path[i];
     if (i) (void)sbuf_put_byte(&text, '.');
-    if (fs_identifier(part)) {
+    if (femu_fs_segment_simple(part.ptr, part.len)) {
       (void)sbuf_put(&text, part.ptr, part.len);
       continue;
     }

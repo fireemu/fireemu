@@ -5,6 +5,8 @@
  * it corresponds to, and the JSON answer is read back into the protobuf message, so the two transports cannot
  * disagree. A request's resource name is checked against the kind of resource the method takes before it is routed,
  * so a name of another kind never reaches another method's REST route. */
+#include "femu_fs_duration.h"
+#include "femu_fs_text_scan.h"
 #include "femu_firestore_admin.h"
 
 #include <inttypes.h>
@@ -378,38 +380,6 @@ static void ga_put_seconds_nanos(ga_buf_t *b, uint32_t no, int64_t seconds, int3
   ga_msg_field(b, no, &m);
 }
 
-/* `"<s>[.<f>]s"` -> seconds and nanos. */
-static bool ga_parse_duration(femu_slice_t s, int64_t *seconds, int32_t *nanos) {
-  size_t i = 0U;
-  bool neg = false;
-  if (i < s.len && s.ptr[i] == '-') {
-    neg = true;
-    i++;
-  }
-  int64_t sec = 0;
-  size_t digits = 0U;
-  while (i < s.len && s.ptr[i] >= '0' && s.ptr[i] <= '9' && digits < 12U) {
-    sec = sec * 10 + (s.ptr[i++] - '0');
-    digits++;
-  }
-  if (digits == 0U) return false;
-  int32_t ns = 0;
-  if (i < s.len && s.ptr[i] == '.') {
-    i++;
-    size_t f = 0U;
-    while (i < s.len && s.ptr[i] >= '0' && s.ptr[i] <= '9' && f < 9U) {
-      ns = ns * 10 + (s.ptr[i++] - '0');
-      f++;
-    }
-    if (f == 0U) return false;
-    while (f++ < 9U) ns *= 10;
-  }
-  if (i + 1U != s.len || s.ptr[i] != 's') return false;
-  *seconds = neg ? -sec : sec;
-  *nanos = neg ? -ns : ns;
-  return true;
-}
-
 static bool ga_encode_value(const ga_field_t *f, const femu_json_val_t *v, ga_buf_t *out, uint32_t depth) {
   switch (f->kind) {
     case GA_STR:
@@ -466,7 +436,8 @@ static bool ga_encode_value(const ga_field_t *f, const femu_json_val_t *v, ga_bu
     case GA_DUR: {
       int64_t s = 0;
       int32_t ns = 0;
-      if (v->kind == FEMU_JSON_STRING && ga_parse_duration(v->u.str_val, &s, &ns)) ga_put_seconds_nanos(out, f->no, s, ns);
+      size_t dot = 0U;
+      if (v->kind == FEMU_JSON_STRING && femu_fs_duration_parse(v->u.str_val.ptr, v->u.str_val.len, &s, &ns, &dot)) ga_put_seconds_nanos(out, f->no, s, ns);
       return true;
     }
     case GA_ANY: {
@@ -824,16 +795,6 @@ static const char *ga_noun(ga_resource_t r, const char *const **shape, size_t *c
 }
 
 /* Whether the id segment `s` is non-empty and free of control characters (C0, DEL and the C1 range). */
-static bool ga_id_ok(femu_slice_t s) {
-  if (s.len == 0U) return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    uint8_t c = s.ptr[i];
-    if (c < 0x20U || c == 0x7FU) return false;
-    if (c == 0xC2U && i + 1U < s.len && s.ptr[i + 1U] >= 0x80U && s.ptr[i + 1U] <= 0x9FU) return false;
-  }
-  return true;
-}
-
 /* Appends `s` with what would change a REST route (`%?#:\` and space) percent-encoded (`routing_safe`). */
 static void ga_routing_safe(ga_buf_t *b, femu_slice_t s) {
   for (size_t i = 0U; i < s.len; i++) {
@@ -866,7 +827,7 @@ static bool ga_resource_path(femu_slice_t name, ga_resource_t kind, ga_buf_t *pa
     if (shape[seg] != NULL) {
       fits = femu_slice_eq(s, femu_slice_from_cstr(shape[seg]));
     } else {
-      fits = ga_id_ok(s);
+      fits = femu_fs_admin_id_ok(s.ptr, s.len);
     }
     /* Validate the entire credential name, but route only its database prefix. */
     if (kind != GA_USER_CREDS || seg < GA_N(k_ga_shape_database)) {

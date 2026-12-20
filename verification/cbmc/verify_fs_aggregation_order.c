@@ -17,5 +17,5 @@ void proof_fs_aggregation_order(bool aggregate, bool nearest, bool limited, uint
     int y = b[i - 1U] == '/' ? -1 : b[i - 1U];
     if (x != y) expected = x < y ? -1 : 1;
   }
-  assert(femu_fs_path_order(femu_slice_from_bytes(a, n), femu_slice_from_bytes(b, m)) == expected);
+  assert(femu_fs_path_order_bytes(a, n, b, m) == expected);
 }

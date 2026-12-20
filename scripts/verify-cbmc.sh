@@ -512,7 +512,7 @@ harness verification/cbmc/verify_pubsub_project_reset.c proof_pubsub_project_res
 harness verification/cbmc/verify_pubsub_snapshot_clock.c proof_pubsub_snapshot_clock 0 "-Inative/pubsub -Inative/ui" "--object-bits 12 --unsigned-overflow-check --unwind 7 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_appcheck_fields.c proof_appcheck_fields 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_upload_type.c proof_storage_upload_type 0 "" "--unwind 12 --unsigned-overflow-check"
-harness verification/cbmc/verify_storage_multipart_type.c proof_storage_multipart_type 0 "-Inative/pubsub -Inative/ui" "--unwind 53 --unwindset parse_multipart_two_parts.0:2,parse_multipart_two_parts.1:53,parse_multipart_two_parts.2:3,parse_multipart_two_parts.3:16,parse_multipart_two_parts.4:16,parse_multipart_two_parts.5:14,parse_multipart_two_parts.6:2,parse_multipart_two_parts.7:3,trim_ascii_ws.0:2,trim_ascii_ws.1:2,ascii_ieq_cstr.0:14 --unsigned-overflow-check"
+harness verification/cbmc/verify_storage_multipart_type.c proof_storage_multipart_type 0 "-Inative/pubsub -Inative/ui" "--unwind 53 --unwindset parse_multipart_two_parts.0:53,parse_multipart_two_parts.1:3,parse_multipart_two_parts.2:3,parse_multipart_two_parts.3:3 --unsigned-overflow-check"
 harness verification/cbmc/verify_control_port_pick.c proof_control_port_pick 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_auth_mfa_batch.c proof_auth_mfa_batch 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4 --unwindset memcmp.0:17,strlen.0:17,strcmp.0:75"
 harness verification/cbmc/verify_auth_batch_millis.c proof_auth_batch_millis 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 5 --unsigned-overflow-check"
@@ -863,6 +863,13 @@ harness verification/cbmc/verify_http1_framing.c proof_transfer_parameters 0 "-D
 harness verification/cbmc/verify_http1_framing.c proof_quoted_string 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_chunk_ext 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_absolute_form 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 16"
+# lane prove-services-store: vector distances against the reference's checked forms, bit for bit (PAL cannot state floats)
+# The sqrt and division circuits are what cost: those harnesses take one component, the dot product two.
+harness verification/cbmc/verify_vector_distance.c proof_vector_dot 1 "" "--unwind 3"
+for fn in proof_vector_euclidean proof_vector_euclidean_symmetric proof_vector_cosine proof_vector_scale proof_vector_pipeline_cosine; do
+  harness verification/cbmc/verify_vector_distance.c "$fn" 1 "-DFEMU_VD_N=1U" "--unwind 2"
+done
+# end lane prove-services-store
 # femu-registry-end
 }
 

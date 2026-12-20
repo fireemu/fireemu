@@ -29,6 +29,30 @@ static inline bool femu_storage_bucket_char(uint8_t ch)
   return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.';
 }
 
+#define FEMU_STORAGE_BUCKET_CHAR(c) ((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46)
+
+/* `BucketName::try_new`: 0 for a valid name, 1 empty, 2 longer than 222 bytes, 3 a byte outside [a-z0-9._-]. */
+static inline uint32_t femu_storage_bucket_problem(_array const uint8_t *name, size_t len)
+  _requires(len <= name._length)
+  _ensures(len == 0 ==> return == 1)
+  _ensures(len > 222 ==> return == 2)
+  _ensures((len >= 1 && len <= 222 && _forall(size_t k, k < len ==> FEMU_STORAGE_BUCKET_CHAR(name[k]))) ==> return == 0)
+  _ensures((len >= 1 && len <= 222 && !_forall(size_t k, k < len ==> FEMU_STORAGE_BUCKET_CHAR(name[k]))) ==> return == 3)
+{
+  if (len == 0U) return 1U;
+  if (len > 222U) return 2U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= name._length && len <= 222)
+    _invariant(_forall(size_t k, k < i ==> FEMU_STORAGE_BUCKET_CHAR(name[k])))
+    _decreases(len - i)
+  {
+    if (!femu_storage_bucket_char(name[i])) return 3U;
+    i++;
+  }
+  return 0U;
+}
+
 /* A primary Auth phone number contains a plus followed by seven to fifteen ASCII digits. */
 static inline bool femu_auth_phone_digits(_array const uint8_t *phone, uint32_t len)
   _requires(phone._length == len)

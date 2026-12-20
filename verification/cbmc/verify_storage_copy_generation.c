@@ -24,7 +24,7 @@ void proof_storage_copy_generation(void) {
   assert(selected == expected);
   if (selected != NULL) {
     uint64_t generation = 0U;
-    bool valid = se_parse_usize(*selected, &generation);
+    bool valid = femu_storage_plus_decimal(selected->ptr, 0U, selected->len, UINT64_MAX, &generation);
     assert(valid == (selected->len == 3U));
     if (valid) assert(generation == 123U);
   }

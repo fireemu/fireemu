@@ -116,6 +116,9 @@ static inline bool femu_sbuf_finish_arena(femu_sbuf_t *b, femu_slice_t *out) {
   return true;
 }
 
+/* `(default)` or a declared database: it exists without a request having created it. */
+bool fs_database_exists_unprompted(const femu_services_t *svc, femu_slice_t db);
+
 static inline femu_slice_t femu_svc_arena_dup(femu_arena_t *arena, femu_slice_t s) {
   uint8_t *p = (uint8_t *)femu_arena_alloc(arena, s.len == 0U ? 1U : s.len);
   if (p == NULL) return femu_slice_from_bytes(NULL, 0U);

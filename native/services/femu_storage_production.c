@@ -2,44 +2,26 @@
  * reference's `storage_production.rs` (`frame`, `plan`, `layout_json`, `set_production_etags`, `http_date`) and
  * `storage.rs` (`production_framing`, `google_error_layout`), which come from production recordings. */
 
+#include "femu_svc_decimal.h"
 #include "femu_storage_production.h"
+#include "femu_text_slice.h"
+#include "femu_storage_base64.h"
+#include "femu_storage_varint.h"
 
 #include "femu_services_internal.h"
 
 /* --- Etags and Dates --- */
 
-static void st_varint(uint64_t value, uint8_t *out, size_t *len) {
-  while (value >= 0x80ULL) {
-    out[(*len)++] = (uint8_t)((value & 0x7FULL) | 0x80ULL);
-    value >>= 7U;
-  }
-  out[(*len)++] = (uint8_t)value;
-}
-
-static size_t st_base64(const uint8_t *raw, size_t n, char *out, size_t cap) {
-  static const char k_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  size_t o = 0U;
-  for (size_t i = 0U; i < n && o + 4U < cap; i += 3U) {
-    uint32_t v = (uint32_t)raw[i] << 16U;
-    if (i + 1U < n) v |= (uint32_t)raw[i + 1U] << 8U;
-    if (i + 2U < n) v |= (uint32_t)raw[i + 2U];
-    out[o++] = k_alphabet[(v >> 18U) & 0x3FU];
-    out[o++] = k_alphabet[(v >> 12U) & 0x3FU];
-    out[o++] = i + 1U < n ? k_alphabet[(v >> 6U) & 0x3FU] : '=';
-    out[o++] = i + 2U < n ? k_alphabet[v & 0x3FU] : '=';
-  }
+size_t femu_storage_production_etag(uint64_t generation, uint64_t metageneration, char *out, size_t cap) {
+  /* The base64 of a two-field message: field 1 (varint) = generation, field 2 (varint) = metageneration. */
+  uint8_t msg[24];
+  msg[0] = 0x08U;
+  size_t len = femu_storage_varint_put(generation, msg, 1U);
+  msg[len] = 0x10U;
+  len = femu_storage_varint_put(metageneration, msg, len + 1U);
+  size_t o = femu_storage_base64(msg, len, (uint8_t *)out, cap);
   out[o] = '\0';
   return o;
-}
-
-size_t femu_storage_production_etag(uint64_t generation, uint64_t metageneration, char *out, size_t cap) {
-  uint8_t msg[24];
-  size_t len = 0U;
-  msg[len++] = 0x08U;
-  st_varint(generation, msg, &len);
-  msg[len++] = 0x10U;
-  st_varint(metageneration, msg, &len);
-  return st_base64(msg, len, out, cap);
 }
 
 void femu_storage_http_date(int64_t unix_seconds, char out[32]) {
@@ -109,23 +91,10 @@ static size_t st_rank(const st_order_t *order, femu_slice_t key) {
   return order->count;
 }
 
-static bool st_str_member(const femu_json_val_t *obj, const char *key, femu_slice_t *out) {
+bool st_str_member(const femu_json_val_t *obj, const char *key, femu_slice_t *out) {
   const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(key));
   if (v == NULL || v->kind != FEMU_JSON_STRING) return false;
   *out = v->u.str_val;
-  return true;
-}
-
-static bool st_u64_text(femu_slice_t s, uint64_t *out) {
-  if (s.len == 0U || s.len > 20U) return false;
-  uint64_t v = 0ULL;
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    uint64_t d = (uint64_t)(s.ptr[i] - '0');
-    if (v > (UINT64_MAX - d) / 10ULL) return false;
-    v = v * 10ULL + d;
-  }
-  *out = v;
   return true;
 }
 
@@ -136,8 +105,8 @@ static bool st_object_etag(const femu_json_val_t *obj, char out[40]) {
   uint64_t gen = 0ULL, meta = 0ULL;
   if (st_str_member(obj, "kind", &kind) && femu_slice_eq(kind, femu_slice_from_cstr("storage#bucket"))) return false;
   if (femu_json_object_get(obj, femu_slice_from_cstr("etag")) == NULL) return false;
-  if (!st_str_member(obj, "generation", &gen_text) || !st_u64_text(gen_text, &gen)) return false;
-  if (!st_str_member(obj, "metageneration", &meta_text) || !st_u64_text(meta_text, &meta)) return false;
+  if (!st_str_member(obj, "generation", &gen_text) || !(gen_text.len <= 20U && femu_svc_decimal_bounded(gen_text.ptr, 0U, gen_text.len, UINT64_MAX, &gen))) return false;
+  if (!st_str_member(obj, "metageneration", &meta_text) || !(meta_text.len <= 20U && femu_svc_decimal_bounded(meta_text.ptr, 0U, meta_text.len, UINT64_MAX, &meta))) return false;
   (void)femu_storage_production_etag(gen, meta, out, 40U);
   return true;
 }
@@ -262,23 +231,11 @@ bool femu_storage_layout_json(femu_st_wire_t wire, femu_slice_t body, femu_arena
 
 /* --- `production_framing` --- */
 
-static bool st_ieq(femu_slice_t s, const char *lit) {
-  size_t n = strlen(lit);
-  if (s.len != n) return false;
-  for (size_t i = 0U; i < n; i++) {
-    uint8_t a = s.ptr[i], b = (uint8_t)lit[i];
-    if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32U);
-    if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + 32U);
-    if (a != b) return false;
-  }
-  return true;
-}
-
 static bool st_istarts(const char *s, const char *prefix) {
   if (s == NULL) return false;
   size_t n = strlen(prefix);
   if (strlen(s) < n) return false;
-  return st_ieq(femu_slice_from_bytes((const uint8_t *)s, n), prefix);
+  return ascii_ieq_cstr(femu_slice_from_bytes((const uint8_t *)s, n), prefix);
 }
 
 /* `google_error_layout`: `{"error":{"code","message","errors":[{"message","domain","reason"}]}}` in the Google-fronted
@@ -348,7 +305,7 @@ typedef struct {
 
 static st_plan_t st_plan(const femu_st_shape_t *shape, uint16_t status, bool is_json, bool is_text) {
   st_plan_t p = {ST_CACHE_NONE, false, false, false, false};
-  bool get = st_ieq(shape->method, "GET");
+  bool get = ascii_ieq_cstr(shape->method, "GET");
   switch (shape->wire) {
     case FEMU_ST_WIRE_XML:
       p.cache = ST_CACHE_PRIVATE;
@@ -375,7 +332,7 @@ static st_plan_t st_plan(const femu_st_shape_t *shape, uint16_t status, bool is_
         return p;
       }
       if (is_text || !(is_json || status == 204U)) return p;
-      p.cache = (get || st_ieq(shape->method, "DELETE")) ? ST_CACHE_PRIVATE : ST_CACHE_NONE;
+      p.cache = (get || ascii_ieq_cstr(shape->method, "DELETE")) ? ST_CACHE_PRIVATE : ST_CACHE_NONE;
       p.firebase_cors = true;
       p.nosniff = status != 204U;
       return p;
@@ -389,11 +346,11 @@ static bool st_is_replaced(femu_slice_t name, bool is_media) {
   static const char *const k_always[] = {"cache-control", "expires", "pragma", "vary", "x-content-type-options",
                                          "x-gupload-uploadid"};
   for (size_t i = 0U; i < sizeof(k_always) / sizeof(k_always[0]); i++) {
-    if (st_ieq(name, k_always[i])) return true;
+    if (ascii_ieq_cstr(name, k_always[i])) return true;
   }
-  if (name.len >= 15U && st_ieq(femu_slice_from_bytes(name.ptr, 15U), "access-control-")) return true;
-  if (!is_media && (st_ieq(name, "content-disposition") || st_ieq(name, "content-encoding") ||
-                    st_ieq(name, "content-language"))) {
+  if (name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-")) return true;
+  if (!is_media && (ascii_ieq_cstr(name, "content-disposition") || ascii_ieq_cstr(name, "content-encoding") ||
+                    ascii_ieq_cstr(name, "content-language"))) {
     return true;
   }
   return false;
@@ -410,7 +367,7 @@ static void st_remove_where(femu_st_answer_t *a, bool is_media, bool access_cont
   size_t kept = 0U;
   for (size_t i = 0U; i < *a->hdr_cnt; i++) {
     femu_slice_t name = a->hdrs[i].name;
-    bool drop = access_control_only ? (name.len >= 15U && st_ieq(femu_slice_from_bytes(name.ptr, 15U), "access-control-"))
+    bool drop = access_control_only ? (name.len >= 15U && ascii_ieq_cstr(femu_slice_from_bytes(name.ptr, 15U), "access-control-"))
                                     : st_is_replaced(name, is_media);
     if (!drop) a->hdrs[kept++] = a->hdrs[i];
   }
@@ -424,7 +381,7 @@ static void st_reflect_origin(const femu_st_shape_t *shape, femu_st_answer_t *a)
   st_add(a, "access-control-allow-origin", shape->origin);
   st_add(a, "access-control-expose-headers", femu_slice_from_cstr(FEMU_STORAGE_EXPOSED_HEADERS));
   for (size_t i = 0U; i < *a->hdr_cnt; i++) {
-    if (st_ieq(a->hdrs[i].name, "vary")) return;
+    if (ascii_ieq_cstr(a->hdrs[i].name, "vary")) return;
   }
   st_add(a, "vary", femu_slice_from_cstr("Origin"));
 }

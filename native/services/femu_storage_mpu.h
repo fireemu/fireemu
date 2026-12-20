@@ -64,7 +64,7 @@ static bool mpu_active(const femu_storage_upload_t *u, femu_slice_t bucket) {
          femu_slice_eq(femu_slice_from_bytes((const uint8_t *)u->bucket, u->bucket_len), bucket);
 }
 
-static bool mpu_text(femu_slice_t v) { return femu_utf8_validate(v.ptr, v.len) && valid_json_meta_value(v); }
+static bool mpu_text(femu_slice_t v) { return femu_utf8_validate(v.ptr, v.len) && !femu_utf8_has_control_char(v); }
 
 static const char *mpu_storage_class(se_ctx_t *c) {
   static const char *const classes[] = {"STANDARD", "NEARLINE", "COLDLINE", "ARCHIVE", "MULTI_REGIONAL", "REGIONAL"};
@@ -169,7 +169,7 @@ static bool mpu_put(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t raw) {
   if (bytes.len > 5368709120ULL || bytes.len > femu_storage_object_limit(&c->svc->profile))
     return mpu_bad(c, "EntityTooLarge");
   if (se_hdr(c, "x-goog-content-sha256", &sha) &&
-      (!se_fwd(c, "x-goog-content-sha256", &sha) || sha.len > 64 || !se_header_safe(sha) ||
+      (!se_fwd(c, "x-goog-content-sha256", &sha) || sha.len > 64 || !femu_storage_header_safe(sha.ptr, sha.len) ||
        !femu_storage_v4_body_matches(se_fmt(c, "\n%.*s", (int)sha.len, sha.ptr), bytes)))
     return mpu_bad(c, "XAmzContentSHA256Mismatch");
   se_hashes_t h;
@@ -207,34 +207,23 @@ static bool mpu_put(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t raw) {
 }
 
 /* Parse only the completion grammar. No external entities or DTDs. */
-static bool mpu_space(uint8_t ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; }
-
 static femu_slice_t mpu_trim(femu_slice_t s) {
-  while (s.len && mpu_space(*s.ptr)) {
-    s.ptr++;
-    s.len--;
-  }
-  while (s.len && mpu_space(s.ptr[s.len - 1])) s.len--;
-  return s;
+  size_t start = femu_storage_vs_blank_end(s.ptr, 0U, s.len);
+  size_t end = femu_storage_vs_blank_start(s.ptr, start, s.len);
+  return femu_slice_from_bytes(s.ptr + start, end - start);
 }
 
 static bool mpu_take(femu_slice_t *s, const char *literal) {
   size_t n = strlen(literal);
-  if (s->len < n || memcmp(s->ptr, literal, n))
-    return false;
-  s->ptr += n;
-  s->len -= n;
-  while (s->len && mpu_space(*s->ptr)) {
-    s->ptr++;
-    s->len--;
-  }
+  if (!femu_svc_prefix(s->ptr, s->len, (const uint8_t *)literal, n)) return false;
+  size_t at = femu_storage_vs_blank_end(s->ptr, n, s->len);
+  s->ptr += at;
+  s->len -= at;
   return true;
 }
 
 static femu_slice_t mpu_value(femu_slice_t *s) {
-  size_t n = 0;
-  while (n < s->len && s->ptr[n] != '<')
-    n++;
+  size_t n = femu_svc_find(s->ptr, 0U, s->len, '<');
   femu_slice_t value = mpu_trim(femu_slice_from_bytes(s->ptr, n));
   s->ptr += n;
   s->len -= n;

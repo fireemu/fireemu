@@ -693,7 +693,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_backchannel(void) {
   {
     const char *inner = "[[1,[\"echo\",[0]]],[2,[\"echo\",\"\xC3\xA9\xF0\x9F\x98\x80\"]]]";
     char frame[128];
-    snprintf(frame, sizeof(frame), "%zu\n%s", femu_wc_utf16_units((const uint8_t *)inner, strlen(inner)), inner);
+    snprintf(frame, sizeof(frame), "%zu\n%s", (size_t)femu_wc_utf16_units((const uint8_t *)inner, strlen(inner)), inner);
     CHECK(fswc_body_is(&t, frame));
   }
   femu_wc_conn_closed(t.hub, &conn_a);

@@ -1,13 +1,38 @@
 #ifndef FEMU_FS_CREATE_BYTES_H
 #define FEMU_FS_CREATE_BYTES_H
 
-#include "femu_slice.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "pal.h"
+
+_include_pulse(FemuFsB64,
+  let digit (b: nat) : nat =
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 43 || b = 45 || b = 47 || b = 95
+    then 1 else 0
+
+  let step (st: nat) (b: nat) : nat =
+    if st = 6 || b = 10 || b = 13 then st
+    else if b = 61 then (if st = 2 then 4 else if st = 3 || st = 4 then 5 else 6)
+    else if st <= 3 && digit b = 1 then (st + 1) % 4
+    else 6
+
+  let rec run (s: Seq.seq FStar.UInt8.t) (k: nat) : Tot nat (decreases k) =
+    if k = 0 || k > Seq.length s then 0 else step (run s (k - 1)) (FStar.UInt8.v (Seq.index s (k - 1)))
+
+  let rec absorb (s: Seq.seq FStar.UInt8.t) (k m: nat)
+    : Lemma (requires run s k = 6 /\ k <= m /\ m <= Seq.length s) (ensures run s m = 6) (decreases m - k) =
+    if k = m then () else absorb s (k + 1) m
+)
+
+#define FEMU_FS_B64_RUN(s, k) ((_specint)_inline_pulse(FemuFsB64.run (reveal val_##s) $((_specint)(k))))
 
 /* States 0 through 3 count sextets modulo four. State 4 expects the second pad, 5
  * completes a padded quantum, and 6 rejects all remaining input. */
 static inline uint32_t femu_fs_create_bytes_step(uint32_t state, uint8_t byte)
   _requires(state <= 6)
   _ensures(return <= 6)
+  _ensures((_specint)return == (_specint)_inline_pulse(FemuFsB64.step (UInt32.v $(state)) (UInt8.v $(byte))))
   _ensures((state == 6 || byte == 10 || byte == 13) ==> return == state)
   _ensures((byte == 61 && state == 2) ==> return == 4)
   _ensures((byte == 61 && (state == 3 || state == 4)) ==> return == 5)
@@ -28,15 +53,28 @@ static inline uint32_t femu_fs_create_bytes_step(uint32_t state, uint8_t byte)
   return 6U;
 }
 
-#ifndef C2PULSE
-static inline bool femu_fs_create_bytes_valid(femu_slice_t text) {
+/* Base64 text that the create path accepts: the states that end a quantum, or none read. */
+static inline bool femu_fs_create_bytes_text(_array const uint8_t *text, size_t len)
+  _requires(len <= text._length)
+  _ensures(return == (FEMU_FS_B64_RUN(text, len) == 0 || FEMU_FS_B64_RUN(text, len) == 2 ||
+                      FEMU_FS_B64_RUN(text, len) == 3 || FEMU_FS_B64_RUN(text, len) == 5))
+{
   uint32_t state = 0U;
-  for (size_t i = 0U; i < text.len; i++) {
-    state = femu_fs_create_bytes_step(state, text.ptr[i]);
-    if (state == 6U) return false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= text._length && state <= 5)
+    _invariant((_specint)state == FEMU_FS_B64_RUN(text, i))
+    _decreases(len - i)
+  {
+    state = femu_fs_create_bytes_step(state, text[i]);
+    if (state == 6U) {
+      _ghost_stmt(FemuFsB64.absorb (reveal val_text) (SizeT.v $(i) + 1) (SizeT.v $(len)));
+      return false;
+    }
+    i++;
   }
   return state == 0U || state == 2U || state == 3U || state == 5U;
 }
-#endif
+
 
 #endif

@@ -5,6 +5,12 @@
 #include "femu_storage_versions.h"
 
 #include "femu_services_internal.h"
+#include "femu_storage_scan.h"
+#include "femu_storage_versions_scan.h"
+#include "femu_storage_name_hash.h"
+#include "femu_storage_base64.h"
+#include "femu_storage_varint.h"
+#include "femu_crypto.h"
 
 /* --- Bucket configuration --- */
 
@@ -125,27 +131,12 @@ bool femu_st_bucket_conf_label(femu_st_bucket_conf_t *conf, femu_slice_t key, fe
 }
 
 size_t femu_st_bucket_etag(uint64_t metageneration, char *out, size_t cap) {
-  static const char k_alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  /* The etag is the base64 of a one-field message: field 1 (varint) = the metageneration. */
   uint8_t msg[12];
-  size_t n = 0U;
-  msg[n++] = 0x08U;
-  uint64_t v = metageneration;
-  while (v >= 0x80ULL) {
-    msg[n++] = (uint8_t)((v & 0x7FULL) | 0x80ULL);
-    v >>= 7;
-  }
-  msg[n++] = (uint8_t)v;
-  size_t w = 0U;
-  for (size_t i = 0U; i < n && w + 4U < cap; i += 3U) {
-    uint32_t chunk = (uint32_t)msg[i] << 16;
-    if (i + 1U < n) chunk |= (uint32_t)msg[i + 1U] << 8;
-    if (i + 2U < n) chunk |= (uint32_t)msg[i + 2U];
-    out[w++] = k_alphabet[(chunk >> 18) & 0x3FU];
-    out[w++] = k_alphabet[(chunk >> 12) & 0x3FU];
-    out[w++] = i + 1U < n ? k_alphabet[(chunk >> 6) & 0x3FU] : '=';
-    out[w++] = i + 2U < n ? k_alphabet[chunk & 0x3FU] : '=';
-  }
-  if (cap > 0U) out[w < cap ? w : cap - 1U] = '\0';
+  msg[0] = 0x08U;
+  size_t n = femu_storage_varint_put(metageneration, msg, 1U);
+  size_t w = femu_storage_base64(msg, n, (uint8_t *)out, cap);
+  if (cap > 0U) out[w] = '\0';
   return w;
 }
 
@@ -182,17 +173,10 @@ bool femu_st_version_range(femu_slice_t bucket, femu_arena_t *arena, femu_slice_
 }
 
 bool femu_st_version_key_split(femu_slice_t key, femu_slice_t bucket, femu_slice_t *name, uint64_t *generation) {
+  if (bucket.len > key.len) return false;
+  uint64_t g = 0U;
+  if (!femu_storage_version_key_shape(key.ptr, key.len, bucket.ptr, bucket.len, &g)) return false;
   size_t head = 4U + bucket.len + 1U;
-  if (key.len < head + 21U || memcmp(key.ptr, "ver/", 4U) != 0 || memcmp(key.ptr + 4U, bucket.ptr, bucket.len) != 0 ||
-      key.ptr[4U + bucket.len] != '/' || key.ptr[key.len - 21U] != 0U) {
-    return false;
-  }
-  uint64_t g = 0ULL;
-  for (size_t i = key.len - 20U; i < key.len; i++) {
-    uint8_t c = key.ptr[i];
-    if (c < '0' || c > '9') return false;
-    g = g * 10ULL + (uint64_t)(c - '0');
-  }
   *name = femu_slice_from_bytes(key.ptr + head, key.len - 21U - head);
   *generation = g;
   return true;
@@ -200,33 +184,17 @@ bool femu_st_version_key_split(femu_slice_t key, femu_slice_t bucket, femu_slice
 
 /* --- The page token of a versions listing --- */
 
-/* Rust's `u64::from_str`: an optional `+`, then decimal digits, within range. */
-static bool vs_parse_u64(femu_slice_t s, uint64_t *out) {
-  size_t i = s.len > 0U && s.ptr[0] == '+' ? 1U : 0U;
-  if (i >= s.len) return false;
-  uint64_t v = 0ULL;
-  for (; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-    uint64_t d = (uint64_t)(s.ptr[i] - '0');
-    if (v > (UINT64_MAX - d) / 10ULL) return false;
-    v = v * 10ULL + d;
-  }
-  *out = v;
-  return true;
-}
-
 bool femu_st_version_cursor_parse(femu_slice_t token, femu_st_version_cursor_t *out) {
   memset(out, 0, sizeof(*out));
-  if (token.len >= 2U && memcmp(token.ptr, "p:", 2U) == 0) {
+  if (femu_svc_prefix(token.ptr, token.len, (const uint8_t *)"p:", 2U)) {
     out->prefix = true;
     out->name = femu_slice_from_bytes(token.ptr + 2U, token.len - 2U);
     return true;
   }
-  if (token.len < 2U || memcmp(token.ptr, "i:", 2U) != 0) return false;
-  size_t colon = 2U;
-  while (colon < token.len && token.ptr[colon] != ':') colon++;
+  if (!femu_svc_prefix(token.ptr, token.len, (const uint8_t *)"i:", 2U)) return false;
+  size_t colon = femu_svc_find(token.ptr, 2U, token.len, ':');
   if (colon >= token.len) return false;
-  if (!vs_parse_u64(femu_slice_from_bytes(token.ptr + 2U, colon - 2U), &out->generation)) return false;
+  if (!femu_storage_plus_decimal(token.ptr, 2U, colon, UINT64_MAX, &out->generation)) return false;
   out->name = femu_slice_from_bytes(token.ptr + colon + 1U, token.len - colon - 1U);
   return true;
 }
@@ -254,27 +222,43 @@ typedef struct {
   vs_mask_t *sub; /* NULL: the whole value */
 } vs_mask_entry_t;
 
+/* The entries in insertion order, and an open-addressing table of their positions (plus one; 0 is a free slot) keyed
+ * by femu_storage_name_hash under `base`, at most half full, so that finding a name takes constant time whatever the
+ * number of names a request lists. */
 struct vs_mask {
   vs_mask_entry_t *entries;
   size_t count, cap;
+  size_t *slots;
+  size_t nslots; /* a power of two, at least twice `cap`; 0 before the first name */
+  uint64_t base; /* below FEMU_STORAGE_NAME_HASH_PRIME */
 };
 
 static femu_slice_t vs_trim(femu_slice_t s) {
-  while (s.len > 0U && (s.ptr[0] == ' ' || s.ptr[0] == '\t' || s.ptr[0] == '\n' || s.ptr[0] == '\r')) {
-    s = femu_slice_from_bytes(s.ptr + 1U, s.len - 1U);
-  }
-  while (s.len > 0U && (s.ptr[s.len - 1U] == ' ' || s.ptr[s.len - 1U] == '\t' || s.ptr[s.len - 1U] == '\n' ||
-                        s.ptr[s.len - 1U] == '\r')) {
-    s.len--;
-  }
-  return s;
+  size_t start = femu_storage_vs_blank_end(s.ptr, 0U, s.len);
+  size_t end = femu_storage_vs_blank_start(s.ptr, start, s.len);
+  return femu_slice_from_bytes(s.ptr + start, end - start);
 }
 
-static vs_mask_entry_t *vs_mask_find(vs_mask_t *m, femu_slice_t name) {
-  for (size_t i = 0U; i < m->count; i++) {
-    if (femu_slice_eq(m->entries[i].name, name)) return &m->entries[i];
-  }
-  return NULL;
+/* The slot that holds `name`, or the free slot where it belongs. Needs `nslots > 0`. */
+static size_t vs_mask_slot(const vs_mask_t *m, femu_slice_t name) {
+  size_t mask = m->nslots - 1U;
+  size_t at = (size_t)femu_storage_name_hash(m->base, name.ptr, name.len) & mask;
+  while (m->slots[at] != 0U && !femu_slice_eq(m->entries[m->slots[at] - 1U].name, name)) at = (at + 1U) & mask;
+  return at;
+}
+
+static vs_mask_entry_t *vs_mask_find(const vs_mask_t *m, femu_slice_t name) {
+  if (m->nslots == 0U) return NULL;
+  size_t at = vs_mask_slot(m, name);
+  return m->slots[at] == 0U ? NULL : &m->entries[m->slots[at] - 1U];
+}
+
+static vs_mask_t *vs_mask_new(femu_arena_t *arena, uint64_t base) {
+  vs_mask_t *m = (vs_mask_t *)femu_arena_alloc(arena, sizeof(*m));
+  if (m == NULL) return NULL;
+  memset(m, 0, sizeof(*m));
+  m->base = base;
+  return m;
 }
 
 /* Inserts or replaces `name` (BTreeMap::insert). `false` when out of memory. */
@@ -287,35 +271,34 @@ static bool vs_mask_put(vs_mask_t *m, femu_slice_t name, vs_mask_t *sub, femu_ar
   if (m->count == m->cap) {
     size_t cap = m->cap == 0U ? 4U : m->cap * 2U;
     vs_mask_entry_t *n = (vs_mask_entry_t *)femu_arena_alloc(arena, cap * sizeof(*n));
-    if (n == NULL) return false;
+    size_t *slots = (size_t *)femu_arena_alloc(arena, 2U * cap * sizeof(*slots));
+    if (n == NULL || slots == NULL) return false;
     if (m->count > 0U) memcpy(n, m->entries, m->count * sizeof(*n));
+    memset(slots, 0, 2U * cap * sizeof(*slots));
     m->entries = n;
     m->cap = cap;
+    m->slots = slots;
+    m->nslots = 2U * cap;
+    for (size_t i = 0U; i < m->count; i++) m->slots[vs_mask_slot(m, m->entries[i].name)] = i + 1U;
   }
   m->entries[m->count].name = name;
   m->entries[m->count].sub = sub;
   m->count++;
+  m->slots[vs_mask_slot(m, name)] = m->count;
   return true;
 }
 
 /* The next part of `spec` from `*at` up to a comma outside parentheses (`split_top_level`); `false` past the end. */
 static bool vs_next_part(femu_slice_t spec, size_t *at, bool *done, femu_slice_t *part) {
   if (*done) return false;
-  size_t depth = 0U, start = *at;
-  for (size_t i = start; i < spec.len; i++) {
-    uint8_t c = spec.ptr[i];
-    if (c == '(') {
-      depth++;
-    } else if (c == ')') {
-      if (depth > 0U) depth--;
-    } else if (c == ',' && depth == 0U) {
-      *part = femu_slice_from_bytes(spec.ptr + start, i - start);
-      *at = i + 1U;
-      return true;
-    }
+  size_t start = *at;
+  size_t comma = femu_storage_fields_comma(spec.ptr, start, spec.len);
+  *part = femu_slice_from_bytes(spec.ptr + start, comma - start);
+  if (comma < spec.len) {
+    *at = comma + 1U;
+  } else {
+    *done = true;
   }
-  *part = femu_slice_from_bytes(spec.ptr + start, spec.len - start);
-  *done = true;
   return true;
 }
 
@@ -346,9 +329,8 @@ static bool vs_mask_add(vs_mask_t *m, femu_slice_t selector, femu_arena_t *arena
   if (existing != NULL && existing->sub == NULL) return true; /* A name selected whole stays whole. */
   vs_mask_t *sub = existing != NULL ? existing->sub : NULL;
   if (sub == NULL) {
-    sub = (vs_mask_t *)femu_arena_alloc(arena, sizeof(*sub));
+    sub = vs_mask_new(arena, m->base);
     if (sub == NULL) return false;
-    memset(sub, 0, sizeof(*sub));
   }
   if (rest.ptr[0] == '(') {
     femu_slice_t inner = femu_slice_from_bytes(rest.ptr + 1U, rest.len - 1U);
@@ -378,13 +360,14 @@ static bool vs_project(const femu_json_val_t *v, const vs_mask_t *mask, femu_are
     return true;
   }
   if (v->kind != FEMU_JSON_OBJECT) return true;
+  const vs_mask_entry_t *any = vs_mask_find(mask, femu_slice_from_cstr("*"));
   size_t n = v->u.object_val.count, kept = 0U;
   femu_json_member_t *members = (femu_json_member_t *)femu_arena_alloc(arena, (n + 1U) * sizeof(*members));
   if (members == NULL) return false;
   for (size_t i = 0U; i < n; i++) {
     const femu_json_member_t *mem = &v->u.object_val.members[i];
-    vs_mask_entry_t *sel = vs_mask_find((vs_mask_t *)mask, mem->key);
-    if (sel == NULL) sel = vs_mask_find((vs_mask_t *)mask, femu_slice_from_cstr("*"));
+    const vs_mask_entry_t *sel = vs_mask_find(mask, mem->key);
+    if (sel == NULL) sel = any;
     if (sel == NULL) continue;
     members[kept].key = mem->key;
     if (sel->sub == NULL) {
@@ -402,8 +385,16 @@ static bool vs_project(const femu_json_val_t *v, const vs_mask_t *mask, femu_are
 }
 
 bool femu_st_fields_project(femu_slice_t json, femu_slice_t spec, femu_arena_t *arena, femu_slice_t *out) {
+  uint8_t seed[8];
+  uint64_t base = 0U;
+  if (femu_crypto_random_bytes(seed, sizeof(seed))) {
+    for (size_t i = 0U; i < sizeof(seed); i++) base = (base << 8) | seed[i];
+  }
+  base %= FEMU_STORAGE_NAME_HASH_PRIME;
+  if (base < 2U) base = 131U; /* no entropy: still correct, only predictable */
   vs_mask_t mask;
   memset(&mask, 0, sizeof(mask));
+  mask.base = base;
   if (!vs_mask_add_all(&mask, spec, arena, 0U)) return false;
   femu_json_val_t root, projected;
   femu_slice_t copy = femu_svc_arena_dup(arena, json);
