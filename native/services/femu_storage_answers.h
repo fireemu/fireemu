@@ -72,12 +72,11 @@ static inline size_t femu_storage_xml_byte(uint8_t c, _array uint8_t *out)
   return 4U;
 }
 
-/* A refusal on an active finalizing session (400 malformed checksum/precondition, 402 quota, 412 precondition failed)
- * takes back the bytes that the session took since the mark. */
+/* A refusal for the project's quota (402) takes back the bytes that an active session took since the mark. */
 static inline bool femu_storage_rollback_due(uint32_t status, bool active, size_t mark, size_t received)
-  _ensures(return == ((status == 400 || status == 402 || status == 412) && active && mark != received))
+  _ensures(return == (status == 402 && active && mark != received))
 {
-  if ((status != 400U && status != 402U && status != 412U) || !active) return false;
+  if (status != 402U || !active) return false;
   return mark != received;
 }
 

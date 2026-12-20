@@ -6397,10 +6397,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
     return true;
   }
   if (!se_session_meta(c, u, &m)) return se_oom(c);
-  if (!se_session_hashes_hold(c, u, false)) {
-    se_session_rollback(c, u, &mark);
-    return true;
-  }
+  if (!se_session_hashes_hold(c, u, false)) return true;
   se_commit_t outcome = se_fb_commit(c, &m, femu_slice_from_bytes(NULL, 0U), u);
   if (outcome == SE_COMMIT_FAILED) {
     se_session_rollback(c, u, &mark);
@@ -7776,15 +7773,9 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (!se_session_meta(c, u, &m)) return se_oom(c);
   /* The session URL carries the start's query, so its guards are read again at finalization. */
   se_pre_t pre;
-  if (!se_preconditions(c, "if", &pre) || !se_upload_guard(c, m.bucket, m.name, &pre)) {
-    se_session_rollback(c, u, &mark);
-    return true;
-  }
+  if (!se_preconditions(c, "if", &pre) || !se_upload_guard(c, m.bucket, m.name, &pre)) return true;
   se_acl_request(c, &m, "predefinedAcl", false, NULL);
-  if (!se_session_hashes_hold(c, u, true)) {
-    se_session_rollback(c, u, &mark);
-    return true;
-  }
+  if (!se_session_hashes_hold(c, u, true)) return true;
   (void)se_gcs_commit(c, &m, femu_slice_from_bytes(NULL, 0U), u);
   if (*c->status == 200U) {
     u->final_generation = m.generation;
