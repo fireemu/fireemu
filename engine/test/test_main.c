@@ -56,6 +56,7 @@
 #include "femu_tzdb_bundle.h"
 #include "femu_server.h"
 #include "femu_control_sessions.h"
+#include "femu_storage_config.h"
 #include "femu_storage_form.h"
 #include "femu_storage_xml.h"
 #include "femu_services.h"
@@ -2978,6 +2979,18 @@ static FEMU_TEST_NOINLINE void test_m3_live_loopback_server_e2e(void) {
     memset(resp, 0, sizeof(resp));
     rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
     CHECK(strstr((const char *)resp, "401 Unauthorized") != NULL);
+
+    for (unsigned step = 0; step < 3; ++step) {
+      n = snprintf(req, sizeof(req),
+                   "%s /emulator/v1/projects/%s/accounts HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:5173\r\n"
+                   "%s%s\r\nConnection: close\r\n\r\n",
+                   step == 0 ? "OPTIONS" : "DELETE", cfg.project_id,
+                   step == 0 ? "Access-Control-Request-Method: DELETE" : step == 2 ? "Authorization: Bearer " : "Content-Length: 0",
+                   step == 2 ? srv.control_token : "");
+      rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+      CHECK(rlen && strstr((const char *)resp, step == 0 ? "204 No Content" : step == 1 ? "401 Unauthorized" : "200 OK"));
+      if (step != 1) CHECK(strstr((const char *)resp, "Access-Control-Allow-Origin: http://localhost:5173"));
+    }
 
     static const char kNulBody[] = "{\"email\":\"nul\\u0000@example.com\",\"password\":\"secret12\"}";
     n = snprintf(req, sizeof(req),
@@ -13642,6 +13655,7 @@ static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16
     CHECK(strstr((const char *)response, "/tasks/unknown?responseView=FULL&amp;other=x</pre>") != NULL);
   }
 
+  static const char collection[] = "/projects/demo-m7/locations/us-central1/queues/taskManage/tasks";
   FILE *rows = fopen("verification/pict/functions-tasks-admin.tsv", "r");
   char row[96];
   CHECK(rows != NULL && fgets(row, sizeof(row), rows) != NULL);
@@ -13662,17 +13676,25 @@ static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16
         CHECK(femu_format_rfc3339(target, true, when, NULL) == FEMU_CLOCK_OK);
         CHECK(snprintf(schedule, sizeof(schedule), "\"scheduleTime\":\"%s\",", when) > 0);
       }
-      int size = snprintf(body, sizeof(body),
-                          "{\"task\":{%s\"name\":\"projects/demo-m7/locations/us-central1/queues/taskManage/tasks/case-%u\","
-                          "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}", schedule, checks);
-      CHECK(size > 0 && (size_t)size < sizeof(body));
-      int n = snprintf(req, sizeof(req),
-                       "POST /projects/demo-m7/locations/us-central1/queues/taskManage/tasks HTTP/1.1\r\n"
-                       "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-                       size, body);
-      CHECK(n > 0 && (size_t)n < sizeof(req));
-      got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
-      CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+      for (unsigned attempt = 0; attempt < (pending && !strict ? 2U : 1U); ++attempt) {
+        const char *name = collection + (pending && !strict && !attempt ? 0 : 1);
+        int size = snprintf(body, sizeof(body),
+                            "{\"task\":{%s\"name\":\"%s/case-%u\","
+                            "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}", schedule, name, checks);
+        CHECK(size > 0 && (size_t)size < sizeof(body));
+        int n = snprintf(req, sizeof(req),
+                         "POST %s HTTP/1.1\r\n"
+                         "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                         collection, size, body);
+        CHECK(n > 0 && (size_t)n < sizeof(req));
+        got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
+        CHECK(got > 0U && strstr((const char *)response, attempt ? "409 Conflict" : "200 OK") != NULL);
+        if (!strict && pending && !attempt) {
+          char expected_name[256];
+          snprintf(expected_name, sizeof(expected_name), "\"name\":\"%s/case-%u\"", collection, checks);
+          CHECK(strstr((const char *)response, expected_name));
+        }
+      }
       got = loopback_exchange_eof(srv, control_port, (const uint8_t *)idle, sizeof(idle) - 1U, response, sizeof(response));
       check_task_idle_response(response, got);
       got = loopback_exchange_eof(srv, task_port, (const uint8_t *)stats, sizeof(stats) - 1U, response, sizeof(response));
@@ -14225,6 +14247,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-m7";
+  femu_storage_settings_t storage = {.default_buckets = FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP};
+  cfg.storage_settings = &storage;
   cfg.has_functions_seed = true;
   cfg.functions_seed = 0U;
   cfg.http_port = 0U;
@@ -14593,7 +14617,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
 
   n = snprintf(req, sizeof(req),
-               "POST /v0/b/demo-m7.appspot.com/o?name=notes.txt HTTP/1.1\r\n"
+               "POST /v0/b/demo-m7.firebasestorage.app/o?name=notes.txt HTTP/1.1\r\n"
                "Host: localhost\r\nAuthorization: Bearer owner\r\n"
                "Content-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
@@ -14669,7 +14693,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   static const char upload_with_precision[] =
-      "POST /upload/storage/v1/b/demo-m7.appspot.com/o?uploadType=media&name=timed.txt HTTP/1.1\r\n"
+      "POST /upload/storage/v1/b/demo-m7.firebasestorage.app/o?uploadType=media&name=timed.txt HTTP/1.1\r\n"
       "Host: localhost\r\nAuthorization: Bearer owner\r\n"
       "Content-Type: text/plain\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
   rlen = loopback_exchange_eof(&srv, srv.bound_storage_port, (const uint8_t *)upload_with_precision,

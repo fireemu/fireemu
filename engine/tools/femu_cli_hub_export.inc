@@ -344,7 +344,7 @@ static bool hub_storage(hub_stage_t *stage, int dir, femu_server_t *srv) {
   const femu_cow_btree_t *tree = &srv->services.storage_store;
   char bucket[sizeof(srv->project_id) + sizeof(".firebasestorage.app")];
   snprintf(bucket, sizeof(bucket), "%s.%s", srv->project_id,
-           femu_storage_default_suffix(srv->services.profile.kind == FEMU_PROFILE_STRICT, srv->services.storage_settings));
+           femu_storage_default_suffix(srv->services.storage_settings));
   hub_storage_t store = {.srv = srv, .stage = stage, .metadata = hub_dir(dir, "metadata"), .blobs = hub_dir(dir, "blobs")};
   size_t slots = hub_name_slots(0, tree->entry_count, SIZE_MAX);
   store.names = slots ? femu_arena_calloc(arena, slots, sizeof(*store.names)) : NULL;

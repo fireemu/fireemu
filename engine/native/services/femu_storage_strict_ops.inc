@@ -1906,7 +1906,7 @@ static int se_cmp_bucket_names(const void *lhs, const void *rhs) {
 static bool se_gcs_buckets(se_ctx_t *c) {
   const femu_storage_settings_t *settings = c->svc->storage_settings;
   femu_slice_t def = se_fmt(c, "%.*s.%s", (int)c->project.len, (const char *)c->project.ptr,
-                            femu_storage_default_suffix(c->strict, settings));
+                            femu_storage_default_suffix(settings));
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 512U);
   (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#buckets\",\"items\":[");

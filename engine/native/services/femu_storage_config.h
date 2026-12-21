@@ -113,15 +113,15 @@ bool femu_storage_settings_load_keys(femu_storage_settings_t *s, char *err, size
 /* Lookups (`s` may be `NULL`: every default). */
 bool femu_storage_settings_lists(const femu_storage_settings_t *s, femu_storage_list_t list, femu_slice_t name);
 femu_storage_default_buckets_t femu_storage_settings_default_buckets(const femu_storage_settings_t *s);
-/* Strict mode uses the app domain only when explicitly configured for it. */
-static inline bool sc_app_suffix(bool strict, femu_storage_default_buckets_t buckets)
-  _ensures(return == (strict && buckets == 1))
+/* 明示設定がある場合だけ新しいドメインを使う。 */
+static inline bool sc_app_suffix(femu_storage_default_buckets_t buckets)
+  _ensures(return == (buckets == 1))
 {
-  return strict && buckets == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP;
+  return buckets == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP;
 }
 
-static inline const char *femu_storage_default_suffix(bool strict, const femu_storage_settings_t *settings) {
-  return sc_app_suffix(strict, femu_storage_settings_default_buckets(strict ? settings : NULL))
+static inline const char *femu_storage_default_suffix(const femu_storage_settings_t *settings) {
+  return sc_app_suffix(femu_storage_settings_default_buckets(settings))
              ? "firebasestorage.app" : "appspot.com";
 }
 

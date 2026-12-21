@@ -3014,6 +3014,10 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   if (!strict) {
     if (given_name != NULL && given_name->kind == FEMU_JSON_STRING) {
       resource = given_name->u.str_val;
+      if (resource.len && resource.ptr[0] == '/') {
+        resource.ptr++;
+        resource.len--;
+      }
       leaf = femu_fn_task_leaf(resource);
       /* Preserve ordinary event labels. Task identity and dispatch use the unabridged slices. */
       if (femu_fn_rt_id_fits(leaf.ptr, leaf.len, FEMU_FN_REC_ID_CAP)) {
@@ -3095,10 +3099,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
         femu_slice_from_cstr(clock_text), femu_slice_from_cstr(creation), femu_slice_from_cstr(deadline_text), full, NULL, arena);
   } else {
     fn_db_puts(answer, "{\"task\":{\"name\":");
-    /* エミュレータの応答だけに先頭のスラッシュを補い、内部の識別子は維持する。 */
-    if (resource.len != 0U && resource.ptr[0] == '/') {
-      fn_db_put_json_str(answer, (const char *)resource.ptr, resource.len);
-    } else {
+    {
       char *path = resource.len < SIZE_MAX ? femu_arena_alloc(arena, resource.len + 1U) : NULL;
       if (path == NULL) {
         answer->oom = true;

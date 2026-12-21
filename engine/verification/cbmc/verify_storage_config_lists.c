@@ -16,14 +16,14 @@ void proof_storage_config_lists(void) {
   settings.public_buckets = (femu_storage_names_t){&names[1], 1U};
   settings.signed_url_key_paths = (femu_storage_names_t){&names[2], 1U};
   settings.default_buckets = (femu_storage_default_buckets_t)(nondet_byte() % 3U);
-  bool present = nondet_bool(), strict = nondet_bool();
+  bool present = nondet_bool();
   const femu_storage_settings_t *s = present ? &settings : NULL;
   assert(femu_storage_settings_lists(s, FEMU_STORAGE_LIST_BUCKETS, query) == (present && first == target));
   assert(femu_storage_settings_lists(s, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, query) == (present && second == target));
   assert(femu_storage_settings_lists(s, FEMU_STORAGE_LIST_KEY_PATHS, query) == (present && third == target));
   assert(femu_storage_settings_default_buckets(s) == (present ? settings.default_buckets : FEMU_STORAGE_DEFAULT_BUCKETS_BOTH));
-  const char *suffix = femu_storage_default_suffix(strict, s);
-  bool app = present && strict && settings.default_buckets == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP;
+  const char *suffix = femu_storage_default_suffix(s);
+  bool app = present && settings.default_buckets == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP;
   assert(strcmp(suffix, app ? "firebasestorage.app" : "appspot.com") == 0);
 
   /* A wildcard anywhere in a rule takes precedence over an exact origin, even when the literal query is a star. */

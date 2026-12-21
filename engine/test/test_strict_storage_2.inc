@@ -366,11 +366,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_default_buckets(void) {
   CHECK(s2_bucket_status(&s, SS_BUCKET) == 200U);
   s2_close(&s);
 
-  /* The emulator profile ignores the choice. */
+  /* エミュレータでも明示したバケットを先頭に返す。 */
   s2_open(&s, false, SS_ALLOW_ALL);
   femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_EMULATOR);
   s.settings->default_buckets = FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP;
-  CHECK(strcmp(s2_listed_first(&s, first, sizeof(first)), SS_BUCKET) == 0);
+  CHECK(strcmp(s2_listed_first(&s, first, sizeof(first)), S2_NEW_BUCKET) == 0);
   s2_close(&s);
 }
 

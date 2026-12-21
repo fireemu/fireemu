@@ -1168,7 +1168,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "GCLOUD_PROJECT=%s", rt->srv->project_id);
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_CLOUD_PROJECT=%s", rt->srv->project_id);
   const char *project = rt->srv->project_id;
-  const char *suffix = femu_storage_default_suffix(true, rt->srv->services.storage_settings);
+  const char *suffix = femu_storage_default_suffix(rt->srv->services.storage_settings);
   if (rt->is_python) {
     snprintf(fixed_vars[n_fixed++], 512U,
              "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\",\"databaseURL\":\"https://%s-default-rtdb.firebaseio.com\"}",
@@ -1489,7 +1489,7 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
                                     size_t err_cap) {
   char default_bucket[sizeof(rt->srv->project_id) + sizeof(".firebasestorage.app")];
   snprintf(default_bucket, sizeof(default_bucket), "%s.%s", rt->srv->project_id,
-           femu_storage_default_suffix(rt_strict(rt), rt->srv->services.storage_settings));
+           femu_storage_default_suffix(rt->srv->services.storage_settings));
   int64_t now = (int64_t)rt_now_virtual_ms(rt);
   bool production = rt->srv->services.profile.functions_task_retry_defaults_production;
   const char *default_zone = rt->srv->scheduler.default_time_zone;

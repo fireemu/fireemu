@@ -22,6 +22,9 @@ if __name__ == "__main__":
         for flags in (["--profile", "invalid"], ["--profile="], ["--profile"]):
             assert b"--profile" in check(cli, root, 2, "exec", *flags, "--", "true").stderr
         fb = root / "firebase.json"
+        for section in ("emulators", "firestore", "functions", "database", "hosting", "storage", "auth", "dataconnect", "extensions"):
+            fb.write_text(json.dumps({section: {}}))
+            assert b"--firebase-json instead" in check(cli, root, 1, "exec", "--config", fb, *plan).stderr, section
         for value in (True, False, "false"):
             fb.write_text(json.dumps({"functions": [{"source": "functions", "disallowLegacyRuntimeConfig": value}]}))
             result = check(cli, root, 1 if isinstance(value, str) else 0, "exec", "--firebase-json", fb, *plan)

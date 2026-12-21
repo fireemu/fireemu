@@ -2594,6 +2594,10 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   femu_slice_t origin;
   bool local_wipe = srv_local_wipe(wipe, local_bind, c->remote_peer,
                                    wipe && !origin_forbidden(req, &origin) && origin.len != 0U);
+  bool auth_preflight = local_wipe && rp.segment_count == 5U &&
+                        femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"));
+  if (c->is_control && srv->require_control_auth && rest_has_prefix(req->path_raw, "/emulator/") &&
+      !auth_preflight && !enforce_admission_or_reply(srv, c, req, true, true)) return;
   if (local_wipe) is_priv_route = false;
 
   if (femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
@@ -2703,7 +2707,9 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       refuse_remote_firestore_change(srv, c, req)) return;
   femu_http1_req_t dispatched_buf;
   const femu_http1_req_t *dispatched_req = NULL;
-  if (!prepare_data_request(srv, c, req, is_priv_route, &dispatched_buf, &dispatched_req)) return;
+  /* ローカル消去でも検証済みの制御トークンをAuth用のownerに変換する。 */
+  bool translate_token = local_wipe && request_token_matches(srv, req);
+  if (!prepare_data_request(srv, c, req, is_priv_route || translate_token, &dispatched_buf, &dispatched_req)) return;
   bool auth_json = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/") ||
                    rest_has_prefix(req->path_raw, "/securetoken.googleapis.com/") ||
                    rest_has_prefix(req->path_raw, "/www.googleapis.com/identitytoolkit/") ||
@@ -5114,10 +5120,6 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       size_t whn = with_cors_headers(wh, request_origin(&req));
       wh[whn++] = (femu_http_header_t){femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("no-store")};
       send_http1_slice(srv, c, wst, wreason, wct, wh, whn, wbody, req.keep_alive);
-    } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&
-               memcmp(req.path_raw.ptr, "/emulator/", 10U) == 0 &&
-               !enforce_admission_or_reply(srv, c, &req, true, true)) {
-      /* Refused: the emulator-management routes keep this port's token requirement. */
     } else {
       handle_firestore_http1(srv, c, &req);
     }
@@ -6163,8 +6165,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     }
     char discovery[768] = "";
     {
-      const char *suffix = femu_storage_default_suffix(srv->services.profile.kind == FEMU_PROFILE_STRICT,
-                                                       cfg->storage_settings);
+      const char *suffix = femu_storage_default_suffix(cfg->storage_settings);
       int used = snprintf(discovery, sizeof(discovery),
                           ",\"FIREEMU_CONTROL_TOKEN\":\"%s\",\"FIREEMU_CONTROL_URL\":\"http://%s:%u/v1/\"",
                           srv->control_token, control_host, (unsigned)srv->bound_http_port);

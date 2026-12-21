@@ -756,7 +756,7 @@ static bool firebase_config(const execution *x, femu_arena_t *arena) {
   femu_json_val_t id = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(project)};
   femu_slice_t quoted;
   if (femu_json_write(&id, arena, &quoted) != FEMU_JSON_OK || quoted.len < 2) return false;
-  const char *bucket = femu_storage_default_suffix(true, x->cfg.storage_settings);
+  const char *bucket = femu_storage_default_suffix(x->cfg.storage_settings);
   const char *escaped = (const char *)quoted.ptr + 1;
   int n = (int)quoted.len - 2;
   char *json = NULL;

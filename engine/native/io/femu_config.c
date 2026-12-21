@@ -3066,14 +3066,17 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
                               const toml_node_t *toml_version) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   c->scratch = arena;
+  static const char *const sections[] = {"emulators", "firestore", "functions", "database", "hosting", "storage",
+                                         "auth", "dataconnect", "extensions"};
+  bool firebase_section = false;
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
     femu_slice_t key = root->u.object_val.members[i].key;
+    bool firebase_key = key_in(key, sections, COUNT_OF(sections));
+    firebase_section |= firebase_key;
     if (!key_in(key, k_top_level, COUNT_OF(k_top_level))) {
       char quoted[160];
       debug_quote(key, quoted, sizeof(quoted));
-      static const char *const sections[] = {"emulators", "firestore", "functions", "database", "hosting", "storage",
-                                             "dataconnect", "extensions"};
-      if (key_in(key, sections, COUNT_OF(sections)))
+      if (firebase_key)
         return cfg_fail(c, "unknown config key %s (hint: if this is a firebase.json file, pass --firebase-json instead of --config)", quoted);
       return cfg_fail(c, "unknown config key %s", quoted);
     }
@@ -3088,6 +3091,8 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
       return cfg_fail(c, "schemaVersion must be 1");
   } else {
     const femu_json_val_t *version = member(root, "schemaVersion");
+    if (!version && firebase_section)
+      return cfg_fail(c, "schemaVersion must be 1 (hint: if this is a firebase.json file, pass --firebase-json instead of --config)");
     if (!version || version->kind != FEMU_JSON_INT64 || !femu_config_i64_within(version->u.int64_val, 1, 1))
       return cfg_fail(c, "schemaVersion must be 1");
   }

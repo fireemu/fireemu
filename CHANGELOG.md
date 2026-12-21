@@ -8,6 +8,24 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.4] - 2026-12-22
+
+### Added
+
+- Support `--profile <strict|emulator>` on `fireemu exec` and `fireemu up` (including `--profile=` form).
+- Accept `functions[].disallowLegacyRuntimeConfig` (boolean) in `firebase.json` as a known Firebase CLI key with an informational note.
+
+### Fixed
+
+- Cloud Storage (`strict`): preserve raw bytes and `ETag` on `alt=media` downloads for `Content-Type: application/json` objects across `/download/storage/v1/`, `/storage/v1/`, and `/v0/` routes instead of reformatting JSON payloads.
+- Browser-origin emulator wipes: allow loopback `Origin` (`localhost`, `127.0.0.1`, `[::1]`) `DELETE` and CORS `OPTIONS` preflight on `/emulator/v1/...` wipe routes while keeping external origins and `/v1/` control routes strictly protected, and handle allowed-Origin Auth wipe `OPTIONS` preflight cleanly under `--require-control-token`.
+- Firestore (`strict`): treat structurally valid pre-wipe generation Listen resume tokens as `RESET` after `/emulator/v1/.../documents` clears while still rejecting malformed tokens.
+- Cloud Tasks (`emulator`): prefix `task.name` with `/` to match official emulator SDK expectations and normalize leading `/` consistently across task registration, duplicate detection, and deletion.
+- Cloud Functions: list only HTTP-callable functions in HTTP 404 responses and print guidance when a scheduled trigger name is requested.
+- Firestore (`emulator`): evaluate Security Rules before `exists: true` preconditions on `updateDoc` so rules-denied collections return `PERMISSION_DENIED` instead of `NOT_FOUND`.
+- Unify explicit `storage.defaultBucket` handling across `FIREBASE_CONFIG`, Storage triggers, bucket listings, and ready files in both `strict` and `emulator` profiles.
+- Improve CLI/config diagnostics: add `--firebase-json` hint when `--config` receives a `firebase.json` file, clarify Web Frameworks `hosting.source` notes, and suggest `--only` when the configured `functions/` directory is missing.
+
 ## [1.0.0-rc.3] - 2026-12-21
 
 ### Added
