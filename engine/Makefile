@@ -817,7 +817,7 @@ $(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
 
 .PHONY: win32-link
 build/femu_cli.exe: $(WIN_OBJS) win32-link
-	$(WIN_CC) $(WIN_OBJS) $(WIN_ZLIB_LIBS) -lws2_32 -lbcrypt -lm -lpthread -o $@
+	$(WIN_CC) $(WIN_LDFLAGS) $(WIN_OBJS) $(WIN_ZLIB_LIBS) -lws2_32 -lbcrypt -lm -lpthread -o $@
 
 .PHONY: test-win32-poll
 test-win32-poll: build/test_win32_poll

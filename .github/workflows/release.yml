@@ -31,13 +31,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
-  # Reproducibility inputs. The compiler is pinned by rust-toolchain.toml; the two paths a
-  # build would otherwise embed (the checkout and the cargo home) are remapped to fixed names,
-  # so the same commit built in another directory, or by another machine, yields the same
-  # bytes. The `reproducible` job below rebuilds linux-x64 under another path and compares it
-  # with the packaged linux-x64 binary.
-  RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=/home/runner/.cargo=/cargo -D warnings
   SOURCE_DATE_EPOCH: 0
 
 jobs:
@@ -53,6 +46,8 @@ jobs:
       publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
@@ -75,15 +70,6 @@ jobs:
             publish=false
           fi
           node npm/scripts/stamp-version.mjs "$version" --print
-          # The binary embeds CARGO_PKG_VERSION, so a tag that disagrees with the workspace
-          # version would publish an npm package whose binary reports another version.
-          if [ "$publish" = "true" ]; then
-            workspace=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-            if [ "$workspace" != "$version" ]; then
-              echo "tag version ${version} does not match the workspace version ${workspace} in Cargo.toml" >&2
-              exit 1
-            fi
-          fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "publish=${publish}" >> "$GITHUB_OUTPUT"
           echo "releasing ${version} (publish: ${publish})"
@@ -105,7 +91,7 @@ jobs:
           path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
           overwrite: true
-          retention-days: 30
+          retention-days: 3
 
   # The Emulator UI is built once and reused by every platform, so every binary in a release
   # embeds byte-identical assets.
@@ -114,6 +100,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4.3.0
         with:
           version: 10.32.1
@@ -134,37 +122,21 @@ jobs:
   test:
     needs: [ui]
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/2", "2/2"]
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
           name: ui-dist
           path: ui/dist
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.0
-      - uses: taiki-e/install-action@v2.87.6
-        with:
-          tool: cargo-nextest@0.9.143
-      # The Functions runtime tests load the pinned real firebase-functions SDK from the conformance
-      # install (crates/fireemu-adapter-functions/tests/runtime.rs), as in ci.yml. No pnpm cache.
-      - uses: pnpm/action-setup@v4.3.0
-        with:
-          version: 10.32.1
-      - uses: actions/setup-node@v4.4.0
-        with:
-          node-version: 24
-      - name: the pinned real SDK for the Functions runtime tests
-        run: pnpm -C conformance install --frozen-lockfile
-      # No cache restore here or in the build jobs: the published binary is built from a clean target,
-      # so a cache entry written by any other run cannot reach it.
-      - run: cargo nextest run --workspace --profile pr -E 'not binary(leak_fixture)' --partition count:${{ matrix.shard }}
-      - if: matrix.shard == '1/2'
-        run: cargo nextest run -p fireemu --test leak_fixture --profile pr
+      - run: python3 engine/scripts/check-proved-c.py
+      - run: python3 engine/scripts/test-check-proved-c.py
+      - run: python3 engine/scripts/gen-ui-bundle.py ui/dist "$GITHUB_SHA" > engine/native/ui/generated/femu_ui_bundle.c
+      - name: Run the C engine suites
+        run: |
+          make -C engine -j4 build/test_main build/femu_cli
+          FEMU_SUITES_JOBS=4 sh engine/scripts/run-suites.sh "$PWD/engine/build/test_main"
 
   # Built in its own job so verify-artifact, strict-production and reproducible do not wait for
   # macOS or Windows platform builds before testing the linux-x64 package.
@@ -173,6 +145,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
@@ -183,38 +157,27 @@ jobs:
       - name: the UI bundle arrived
         shell: bash
         run: test -f ui/dist/index.html
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.0
-          targets: x86_64-unknown-linux-musl
       - name: musl toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      # The release-build marker set below makes the binary a release build, so `fireemu init` writes the
-      # schema URL of this release's tag.
-      - name: build the daemon
+      - name: Build and verify the engine
+        shell: bash
         env:
-          FIREEMU_RELEASE_BUILD: "1"
-        run: cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
-      - name: the UI is embedded in the artifact
-        shell: bash
-        run: ./target/x86_64-unknown-linux-musl/release/fireemu doctor
-      - name: the binary writes the schema URL of its own release tag
-        shell: bash
+          VERSION: ${{ needs.plan.outputs.version }}
+          PLATFORM: linux-x64
+          EXE: ""
+          CROSS: "false"
         run: |
-          binary="$PWD/target/x86_64-unknown-linux-musl/release/fireemu"
-          scratch="$(mktemp -d)"
-          (cd "$scratch" && "$binary" init --yes)
-          workspace=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          expected="#:schema https://raw.githubusercontent.com/fireemu/fireemu/v${workspace}/spec/config/fireemu.schema.json"
-          test "$(head -n 1 "$scratch/fireemu.toml")" = "$expected"
-      - name: assemble the platform package
-        shell: bash
-        run: |
-          node npm/platforms/build-platform.mjs \
-            --platform linux-x64 \
-            --binary target/x86_64-unknown-linux-musl/release/fireemu \
-            --out npm/platforms/build/linux-x64 \
-            --version ${{ needs.plan.outputs.version }}
+          binary="build/$PLATFORM/fireemu$EXE"
+          scripts/build-engine.sh --platform "$PLATFORM" --version "$VERSION" --schema-ref "v$VERSION" --ui-dist ui/dist --out "$binary"
+          if [[ "$CROSS" != true ]]; then
+            binary="$PWD/$binary"
+            "$binary" doctor
+            test "$("$binary" --version)" = "fireemu $VERSION"
+            scratch=$(mktemp -d)
+            (cd "$scratch" && "$binary" init --yes)
+            test "$(head -n 1 "$scratch/fireemu.toml")" = "#:schema https://raw.githubusercontent.com/fireemu/fireemu/v${VERSION}/spec/config/fireemu.schema.json"
+          fi
+          node npm/platforms/build-platform.mjs --platform "$PLATFORM" --binary "build/$PLATFORM/fireemu$EXE" --out "npm/platforms/build/$PLATFORM" --version "$VERSION"
       - name: archive
         shell: bash
         env:
@@ -247,6 +210,8 @@ jobs:
     runs-on: ${{ matrix.platform.runner }}
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
@@ -258,12 +223,6 @@ jobs:
         shell: bash
         run: test -f ui/dist/index.html
 
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.0
-          targets: ${{ matrix.platform.target }}
-
-      # musl needs its own C toolchain for the linkers Rust invokes.
       - name: musl toolchain
         if: contains(matrix.platform.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -272,50 +231,33 @@ jobs:
         if: matrix.platform.os == 'darwin'
         run: brew install gnu-tar
 
-      # The release-build marker set below makes the binary a release build, so `fireemu init` writes the
-      # schema URL of this release's tag (any other build writes the `main` location: a build
-      # from source between releases reports the last release's version but embeds a newer
-      # schema). The tag is checked to equal the workspace version in the plan job.
-      - name: build the daemon
+      - name: Install MSYS2 MinGW64 tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -S --needed --noconfirm make mingw-w64-x86_64-gcc"
+          "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+          "C:\msys64\usr\bin" >> $env:GITHUB_PATH
+
+      - name: Build and verify the engine
+        shell: bash
         env:
-          FIREEMU_RELEASE_BUILD: "1"
-        run: cargo build --release --locked -p fireemu --target ${{ matrix.platform.target }}
-
-      - name: the UI is embedded in the artifact
-        shell: bash
-        # `doctor` reports what the binary actually carries. A cross-compiled artifact cannot
-        # be run here, so it is checked on the host that can.
+          VERSION: ${{ needs.plan.outputs.version }}
+          PLATFORM: ${{ matrix.platform.name }}
+          EXE: ${{ matrix.platform.exe }}
+          CROSS: ${{ matrix.platform.cross }}
         run: |
-          if [ "${{ matrix.platform.cross }}" = "true" ]; then
-            echo "cross-compiled: checked on the host build of the same commit"
-          else
-            ./target/${{ matrix.platform.target }}/release/fireemu${{ matrix.platform.exe }} doctor
-          fi
-
-      - name: the binary writes the schema URL of its own release tag
-        shell: bash
-        # A build that lost the release-build marker would write the `main` location into every
-        # generated configuration. Cross-compiled artifacts are checked on the host build.
-        run: |
-          if [ "${{ matrix.platform.cross }}" = "true" ]; then
-            echo "cross-compiled: checked on the host build of the same commit"
-          else
-            binary="$PWD/target/${{ matrix.platform.target }}/release/fireemu${{ matrix.platform.exe }}"
-            scratch="$(mktemp -d)"
+          binary="build/$PLATFORM/fireemu$EXE"
+          scripts/build-engine.sh --platform "$PLATFORM" --version "$VERSION" --schema-ref "v$VERSION" --ui-dist ui/dist --out "$binary"
+          if [[ "$CROSS" != true ]]; then
+            binary="$PWD/$binary"
+            "$binary" doctor
+            test "$("$binary" --version)" = "fireemu $VERSION"
+            scratch=$(mktemp -d)
             (cd "$scratch" && "$binary" init --yes)
-            workspace=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-            expected="#:schema https://raw.githubusercontent.com/fireemu/fireemu/v${workspace}/spec/config/fireemu.schema.json"
-            test "$(head -n 1 "$scratch/fireemu.toml")" = "$expected"
+            test "$(head -n 1 "$scratch/fireemu.toml")" = "#:schema https://raw.githubusercontent.com/fireemu/fireemu/v${VERSION}/spec/config/fireemu.schema.json"
           fi
-
-      - name: assemble the platform package
-        shell: bash
-        run: |
-          node npm/platforms/build-platform.mjs \
-            --platform ${{ matrix.platform.name }} \
-            --binary target/${{ matrix.platform.target }}/release/fireemu${{ matrix.platform.exe }} \
-            --out npm/platforms/build/${{ matrix.platform.name }} \
-            --version ${{ needs.plan.outputs.version }}
+          node npm/platforms/build-platform.mjs --platform "$PLATFORM" --binary "build/$PLATFORM/fireemu$EXE" --out "npm/platforms/build/$PLATFORM" --version "$VERSION"
 
       # The archive attached to the GitHub Release is the same tree as the npm package, so a
       # user who does not want npm gets exactly what npm would have installed.
@@ -352,15 +294,14 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # The binary packaged by build-linux-x64 and a fresh build from a copy under another directory
-  # on an independent runner must produce the same bytes. Only linux-x64 is checked: it is the
-  # platform every CI container installs, and the other targets are built with the same flags on
-  # the same pinned compiler. The verdict is printed and blocks publication.
+  # Compare binaries built under different paths on independent runners.
   reproducible:
     needs: [plan, ui, build-linux-x64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
           name: ui-dist
@@ -369,10 +310,6 @@ jobs:
         with:
           name: package-linux-x64
           path: npm/platforms/build/linux-x64
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.0
-          targets: x86_64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: digest of the packaged linux-x64 binary
         run: |
@@ -380,14 +317,13 @@ jobs:
           sha256sum npm/platforms/build/linux-x64/bin/fireemu | tee first.sha256
       - name: second build, from a copy under another path
         env:
-          FIREEMU_RELEASE_BUILD: "1"
-          RUSTFLAGS: --remap-path-prefix=/tmp/fireemu-rebuild=/src --remap-path-prefix=/home/runner/.cargo=/cargo -D warnings
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
           rsync -a --exclude target --exclude npm/platforms/build --exclude .git ./ /tmp/fireemu-rebuild/
           cd /tmp/fireemu-rebuild
-          cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
-          sha256sum target/x86_64-unknown-linux-musl/release/fireemu | awk '{print $1}' > "$GITHUB_WORKSPACE/second.sha256"
+          scripts/build-engine.sh --platform linux-x64 --version "$VERSION" --schema-ref "v$VERSION" --ui-dist ui/dist --out build/linux-x64/fireemu
+          sha256sum build/linux-x64/fireemu | awk '{print $1}' > "$GITHUB_WORKSPACE/second.sha256"
       - name: the two builds are byte-identical
         run: |
           set -euo pipefail
@@ -403,12 +339,14 @@ jobs:
   # read-only checks, and then drive `pnpm -C conformance run check`, which compares the
   # emulator profile with the recordings of the official Local Emulator Suite. The strict
   # profile of the same package is compared with production by `strict-production` below. The
-  # npm SBOM of that installation is attached to the release next to the cargo one.
+  # npm SBOM of that installation is attached to the release next to the engine SBOM.
   verify-artifact:
     needs: [plan, build-linux-x64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4.3.0
         with:
           version: 10.32.1
@@ -420,8 +358,10 @@ jobs:
           name: package-linux-x64
           path: npm/platforms/build/linux-x64
       - name: pack the two packages at the release version
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          node npm/scripts/stamp-version.mjs ${{ needs.plan.outputs.version }}
+          node npm/scripts/stamp-version.mjs "$VERSION"
           node npm/scripts/prepare-launcher.mjs
           mkdir -p npm/dist
           (cd npm/platforms/build/linux-x64 && npm pack --pack-destination ../../../dist)
@@ -505,8 +445,10 @@ jobs:
           name: package-linux-x64
           path: npm/platforms/build/linux-x64
       - name: pack the two packages at the release version
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          node npm/scripts/stamp-version.mjs ${{ needs.plan.outputs.version }}
+          node npm/scripts/stamp-version.mjs "$VERSION"
           node npm/scripts/prepare-launcher.mjs
           mkdir -p npm/dist
           (cd npm/platforms/build/linux-x64 && npm pack --pack-destination ../../../dist)
@@ -593,6 +535,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
@@ -626,25 +570,16 @@ jobs:
         run: node npm/scripts/verify-publish-inputs.mjs "$VERSION"
 
       - name: stamp the version
-        run: node npm/scripts/stamp-version.mjs ${{ needs.plan.outputs.version }}
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: node npm/scripts/stamp-version.mjs "$VERSION"
       - name: prepare the launcher package
         run: node npm/scripts/prepare-launcher.mjs
 
-      # Software bills of materials: the Rust dependency graph of the daemon (CycloneDX from
-      # Cargo.lock, licences included) and the npm tree of an installation (from
-      # verify-artifact). Both are release assets and both are in SHA256SUMS.
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-      - uses: taiki-e/install-action@v2.87.6
-        with:
-          tool: cargo-cyclonedx
-      - name: the cargo SBOM
+      - name: Generate the engine SBOM
         env:
           VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          cargo cyclonedx --manifest-path crates/fireemu/Cargo.toml --format json --all
-          mv crates/fireemu/*.cdx.json "dist/fireemu-${VERSION}.cargo.cdx.json"
+        run: node scripts/generate-engine-sbom.mjs "$VERSION" "dist/fireemu-${VERSION}.engine.cdx.json"
       - name: collect the npm SBOM
         uses: actions/download-artifact@v8.0.2
         with:
@@ -681,7 +616,7 @@ jobs:
           if-no-files-found: error
           # A re-run of publish attests and uploads again.
           overwrite: true
-          retention-days: 30
+          retention-days: 3
 
       # Platform packages first: `fireemu` pins them exactly, so publishing the launcher before
       # them would leave a version on the registry that cannot be installed.
@@ -846,7 +781,7 @@ jobs:
           name: recovery-v0381-release-assets
           path: recovery-output/*
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 3
 
   recover-v0381-github-release:
     needs: [recover-v0381]

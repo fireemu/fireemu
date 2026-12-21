@@ -76,6 +76,9 @@ jobs:
 
           if [ -n "$INPUT_FIREEMU_VERSION" ]; then
             fe_ver="${INPUT_FIREEMU_VERSION#v}"
+            case "${fe_ver%%+*}" in
+              *-*) echo "Manual benchmarks require a stable fireemu version. Prereleases are unsupported." >&2; exit 1 ;;
+            esac
             fe_tag="v${fe_ver}"
           else
             fe_tag="$(gh release view --repo fireemu/fireemu --json tagName,isPrerelease --jq 'if .isPrerelease then "" else .tagName end')"

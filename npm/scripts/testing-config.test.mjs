@@ -83,7 +83,7 @@ test('TOML parser timeout retires its native child', { skip: process.platform ==
   const parser = join(root, 'slow-parser');
   await writeFile(parser, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);\n`, { mode: 0o700 });
   await writeFile(join(cwd, 'fireemu.toml'), 'schemaVersion = 1');
-  await assert.rejects(snapshotInputs({ cwd, config: 'fireemu.toml', binaryPath: parser, startupTimeoutMs: 500 }, world), error => {
+  await assert.rejects(snapshotInputs({ cwd, config: 'fireemu.toml', binaryPath: parser, snapshotTimeoutMs: 500 }, world), error => {
     assert.ok(error.message.includes('TOML'));
     assert.equal(error.cause.signal, 'SIGKILL');
     return true;

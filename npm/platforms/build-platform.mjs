@@ -118,7 +118,7 @@ export function platformReadme(platform, version) {
   return `# ${packageName(platform)}
 
 The [fireemu](https://www.npmjs.com/package/fireemu) daemon built for \`${platform.name}\`
-(Rust target \`${platform.target}\`), version ${version}.
+(target \`${platform.target}\`), version ${version}.
 
 ${platform.notes}
 

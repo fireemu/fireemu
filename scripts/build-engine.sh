@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+engine=$(cd "$(dirname "$0")/../engine" && pwd)
+platform='' version='' ref='' ui='' out='' jobs=''
+fail() { echo "build-engine: $*" >&2; exit 1; }
+while (($#)); do
+  [[ -n ${2:-} ]] || fail "missing value for $1"
+  case "$1" in
+    --platform) platform=$2 ;;
+    --version) version=$2 ;;
+    --schema-ref) ref=$2 ;;
+    --ui-dist) ui=$2 ;;
+    --out) out=$2 ;;
+    --jobs) jobs=$2 ;;
+    *) fail "unknown option $1" ;;
+  esac
+  shift 2
+done
+[[ -n $out ]] || fail "--out is required"
+jobs=${jobs:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || fail "invalid job count"
+if [[ -z $platform ]]; then
+  case $(uname -s) in
+    Darwin) os=darwin ;;
+    Linux) os=linux ;;
+    MINGW*|MSYS*|CYGWIN*) os=win32 ;;
+    *) fail "unsupported host" ;;
+  esac
+  case $(uname -m) in
+    arm64|aarch64) arch=arm64 ;;
+    x86_64|amd64) arch=x64 ;;
+    *) fail "unsupported architecture" ;;
+  esac
+  platform=$os-$arch
+fi
+flags="-std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -g0 -ffile-prefix-map=$engine=/src"
+[[ $version =~ ^[0-9A-Za-z.+-]*$ && $ref =~ ^[0-9A-Za-z._/+-]*$ ]] || fail "invalid version or schema ref"
+if [[ $version ]]; then flags+=" -DFEMU_VERSION=\\\"$version\\\""; fi
+if [[ $ref ]]; then flags+=" -DFEMU_SCHEMA_REF=\\\"$ref\\\""; fi
+if [[ $ui ]]; then
+  commit=${GITHUB_SHA:-$(git -C "$engine" rev-parse HEAD 2>/dev/null || printf '%040d' 0)}
+  bundle=$engine/native/ui/generated/femu_ui_bundle.c
+  python3 "$engine/scripts/gen-ui-bundle.py" "$ui" "$commit" > "$bundle.tmp"
+  mv "$bundle.tmp" "$bundle"
+fi
+
+build_zlib() (
+  mkdir -p "$zlib"
+  cd "$zlib"
+  archive="zlib-1.3.1.tar.gz"
+  if [[ ! -f $archive ]]; then
+    curl -fsSL --retry 3 "https://zlib.net/fossils/$archive" -o "$archive.tmp"
+    mv "$archive.tmp" "$archive"
+  fi
+  echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  $archive" | sha256sum -c -
+  tar -xzf "$archive" --strip-components=1
+  sources=(adler32 crc32 deflate infback inffast inflate inftrees trees zutil compress uncompr gzclose gzlib gzread gzwrite)
+  "$cc" -O2 -g0 -DHAVE_UNISTD_H -DHAVE_STDARG_H "-ffile-prefix-map=$zlib=/zlib" -c "${sources[@]/%/.c}"
+  rm -f libz.a
+  ar rcsD libz.a "${sources[@]/%/.o}"
+)
+
+target=build/femu_cli
+zlib=$engine/build/zlib-1.3.1-$platform
+case "$platform" in
+  darwin-arm64|darwin-x64)
+    arch=${platform#darwin-}
+    flags+=" -arch ${arch/x64/x86_64} -mmacosx-version-min=13.0"
+    args=(CC=/usr/bin/clang "LDFLAGS=-lm -pthread" LDLIBS=-lz) ;;
+  linux-x64|linux-arm64)
+    cc=musl-gcc
+    case "$platform:$(uname -m)" in
+      linux-x64:x86_64|linux-arm64:aarch64|linux-arm64:arm64) ;;
+      *) fail "use a native Linux runner" ;;
+    esac
+    build_zlib
+    flags+=" -fdebug-prefix-map=$engine=/src -I$zlib"
+    args=("CC=$cc" "LDFLAGS=-static -Wl,--build-id=none -L$zlib -lm -pthread" LDLIBS=-lz) ;;
+  win32-x64)
+    cc=gcc
+    if command -v x86_64-w64-mingw32-gcc >/dev/null; then cc=x86_64-w64-mingw32-gcc; fi
+    [[ $("$cc" -dumpmachine) == x86_64*mingw* ]] || fail "MinGW64 required"
+    build_zlib
+    target+=.exe
+    args=("WIN_CC=$cc" "WIN_ZLIB_CPPFLAGS=-I$zlib" "WIN_ZLIB_LIBS=$zlib/libz.a" WIN_LDFLAGS=-static) ;;
+  *) fail "unsupported platform $platform" ;;
+esac
+# Always recompile because make does not track changes to command-line defines.
+make -C "$engine" -B -j "$jobs" "$target" "OBJ_ROOT=build/obj/$platform" "CFLAGS=$flags" "${args[@]}"
+binary=$engine/$target
+if [[ $platform == linux-* ]]; then
+  headers=$(readelf -l "$binary")
+  dynamic=$(readelf -d "$binary")
+  [[ $headers != *INTERP* && $dynamic != *NEEDED* ]] || fail "dynamic linkage detected"
+fi
+mkdir -p "$(dirname "$out")"
+if [[ ! $binary -ef $out ]]; then cp "$binary" "$out"; fi
+if [[ $platform != win32-* ]]; then chmod 0755 "$out"; fi

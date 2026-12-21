@@ -30,9 +30,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   java-admin-sdk-smoke:
     # Bound cache tokens even if SDK or build code calls the cache API directly.
@@ -43,19 +40,14 @@ jobs:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@v2.9.2
-        with:
-          key: sdk-smoke-java
-          save-if: "false"
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: "21"
       - name: build fireemu from this commit
-        run: cargo build --locked -p fireemu
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          scripts/build-engine.sh --out build/fireemu
       # The wrapper jar is the one Gradle publishes for the version in
       # gradle-wrapper.properties (https://services.gradle.org/distributions/gradle-9.8.2-wrapper.jar.sha256).
       - name: the committed Gradle wrapper is the published one
@@ -69,7 +61,7 @@ jobs:
       - name: Java Admin SDK smoke under fireemu exec
         run: |
           set -eu
-          bin="$PWD/target/debug/fireemu"
+          bin="$PWD/build/fireemu"
           smoke="$PWD/tools/sdk-smoke-java/build/install/sdk-smoke-java/bin/sdk-smoke-java"
           cd "$RUNNER_TEMP"
           "$bin" exec --project demo-app --hub-port 0 -- "$smoke"

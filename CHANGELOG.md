@@ -8,6 +8,26 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2026-12-21
+
+### Added
+
+- Test Worlds can snapshot and restore Realtime Database state.
+- Auth export and import preserve password hashes and salts for password-based accounts.
+
+### Changed
+
+- The C11 engine uses F*, Pulse and PAL, with 7,305 PAL-proved contracts and zero legacy functions. The binary is about 7 MB and cold starts take under 10 ms.
+
+### Fixed
+
+- Functions startup errors now include multi-line diagnostics.
+- `fireemu init` pins the configuration schema to the full SemVer tag, including prerelease identifiers.
+
+### Known limitations
+
+- On Windows, `emulators:export` fails closed in this release candidate. Use macOS or Linux to export emulator data.
+
 ## [0.80.5] - 2026-12-17
 
 ### Fixed
