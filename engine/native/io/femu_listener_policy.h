@@ -54,6 +54,34 @@ static inline uint32_t femu_next_unconfigured_port(_array const uint16_t *ports,
   return port;
 }
 
+/* A listener on `localhost` (an empty bind host) has an IPv6 companion on the port its IPv4 listener bound. */
+static inline bool femu_companion_wanted(size_t host_len, uint16_t bound_port)
+  _ensures(return == (host_len == 0 && bound_port != 0))
+{
+  return host_len == 0U && bound_port != 0U;
+}
+
+/* A companion is registered under its IPv4 listener's tag plus `base`, which lies above every pointer the event loop
+ * holds. The answer is whether `ud` is a companion's; `*tag` is the listener's own tag, or `ud` for any other event. */
+#define FEMU_COMPANION_TAGS 131072U
+static inline bool femu_companion_tag(uint64_t ud, uint64_t base, _out uint64_t *tag)
+  _ensures(return == (ud > base && (_specint)ud - (_specint)base < 131072))
+  _ensures((_specint)*tag == (return ? (_specint)ud - (_specint)base : (_specint)ud))
+{
+  *tag = ud;
+  if (ud <= base || ud - base >= 131072U) return false;
+  *tag = ud - base;
+  return true;
+}
+
+/* The descriptor to accept from: the IPv4 listener, or its IPv6 companion when the event was the companion's. */
+static inline int32_t femu_listener_pick(bool companion, int32_t listener, int32_t ipv6)
+  _ensures(return == (companion ? ipv6 : listener))
+{
+  if (companion) return ipv6;
+  return listener;
+}
+
 #ifndef C2PULSE
 #ifndef FEMU_CONTROL_PICK_LIMIT
 #define FEMU_CONTROL_PICK_LIMIT 256U

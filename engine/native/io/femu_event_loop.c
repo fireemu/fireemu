@@ -73,7 +73,7 @@ int femu_tcp_listen_loopback(uint16_t requested_port, uint16_t *out_bound_port) 
   return femu_tcp_listen_host(NULL, requested_port, out_bound_port);
 }
 
-int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *out_bound_port) {
+static int tcp_listen(const char *host, uint16_t requested_port, bool v6only, uint16_t *out_bound_port) {
   if (host == NULL || !*host) host = "127.0.0.1";
   union { struct sockaddr_in v4; struct sockaddr_in6 v6; } addr = {0};
   bool v6 = femu_bytes_contains((const uint8_t *)host, strlen(host), (uint8_t)':');
@@ -92,6 +92,11 @@ int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *ou
     return -1;
   }
   if (!femu_set_nonblocking_cloexec(fd)) {
+    close(fd);
+    return -1;
+  }
+  int only = 1;
+  if (v6only && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only, (socklen_t)sizeof(only)) != 0) {
     close(fd);
     return -1;
   }
@@ -115,6 +120,14 @@ int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *ou
   }
   if (out_bound_port != NULL) *out_bound_port = ntohs(v6 ? addr.v6.sin6_port : addr.v4.sin_port);
   return fd;
+}
+
+int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *out_bound_port) {
+  return tcp_listen(host, requested_port, false, out_bound_port);
+}
+
+int femu_tcp_listen_ipv6_loopback(uint16_t port) {
+  return tcp_listen("::1", port, true, NULL);
 }
 
 int femu_tcp_accept_nonblocking(int listen_fd, bool *remote) {

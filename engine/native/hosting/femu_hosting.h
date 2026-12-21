@@ -8,6 +8,7 @@
 struct femu_site {
   const femu_json_val_t *config;
   int root, listener;
+  int companion; /* The IPv6 listener of a site on `localhost`, or -1. */
   uint16_t port;
   const char *path, *ignore_root, *name_json;
 };

@@ -28,6 +28,8 @@ void femu_log_serve(femu_log_bus_t *bus, int fd, uint32_t timeout_ms);
 /* Takes ownership of a nonblocking socket, including on rejection. */
 bool femu_log_dispatch(femu_log_bus_t *bus, int fd);
 bool femu_log_start(femu_log_bus_t *bus, int listener);
+/* Also accepts from `listener` (or none, for -1) once the log has started. The bus owns it. Call at most once. */
+void femu_log_set_companion(femu_log_bus_t *bus, int listener);
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 size_t femu_log_debug_retained(femu_log_bus_t *bus);
 #endif

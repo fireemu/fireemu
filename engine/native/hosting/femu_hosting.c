@@ -148,7 +148,7 @@ bool femu_hosting_prepare(femu_server_t *srv, const femu_server_config_t *cfg) {
   for (size_t i = 0; i < n; i++) {
     site *s = &h->sites[i];
     const json *v = multi ? item(sites, i) : sites;
-    *s = (site){.config = v, .root = -1, .listener = -1};
+    *s = (site){.config = v, .root = -1, .listener = -1, .companion = -1};
     h->count++;
     const json *path = get(v, "public");
     char *pub = str(a, path);
@@ -271,11 +271,15 @@ int femu_hosting_listener(const femu_server_t *srv, size_t i) {
   return srv->hosting->sites[i].listener;
 }
 
-/* Stop watching and close a site's listener and root directory, those it holds. */
+/* Stop watching and close a site's listeners and root directory, those it holds. */
 static void site_release(femu_server_t *srv, site *s) {
   if (s->listener >= 0) {
     femu_event_loop_del(&srv->loop, s->listener);
     close(s->listener);
+  }
+  if (s->companion >= 0) {
+    femu_event_loop_del(&srv->loop, s->companion);
+    close(s->companion);
   }
   if (s->root >= 0) close(s->root);
 }

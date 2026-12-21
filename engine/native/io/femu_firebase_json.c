@@ -652,7 +652,8 @@ static bool fbj_host(fbj_ctx_t *c, const femu_json_val_t *entry, const char *nam
   femu_slice_t value = host->u.str_val;
   uint8_t loopback = femu_fbj_loopback(value.ptr, value.len);
   if (loopback != 0U) {
-    strcpy(dest, loopback == 1U ? "127.0.0.1" : "::1");
+    static const char *const bound[] = {"", "127.0.0.1", "::1", ""}; /* `localhost` is the empty default */
+    strcpy(dest, bound[loopback]);
     return true;
   }
   size_t name_len = strlen(name);

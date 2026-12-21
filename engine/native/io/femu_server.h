@@ -40,6 +40,8 @@
 #ifndef FEMU_SERVER_MAX_PRODUCT_PORTS
 #define FEMU_SERVER_MAX_PRODUCT_PORTS 6U
 #endif
+/* Event tags below this one name listeners; a product port's tag is 16 plus its index. */
+#define FEMU_SERVER_LISTEN_TAGS (16U + FEMU_SERVER_MAX_PRODUCT_PORTS)
 #define FEMU_PRODUCT_PORT_DATABASE_DEFAULT 9000U
 #define FEMU_PRODUCT_PORT_PUBSUB_DEFAULT 8085U
 
@@ -362,6 +364,9 @@ typedef struct femu_server {
   int functions_listen_fd;
   int logging_listen_fd; /* Until the log takes it over at the end of the start. */
   int storage_listen_fd;
+  /* The IPv6 companions of the listeners on `localhost`, by the listener's event tag; -1 for none. Hosting sites and the
+   * log hold their own. */
+  int companion_listen_fd[FEMU_SERVER_LISTEN_TAGS];
   int owner_stdin_fd;
   bool auth_disabled;
   uint16_t bound_logging_port;
@@ -374,7 +379,7 @@ typedef struct femu_server {
   uint16_t bound_hosting_port;
   uint16_t bound_functions_port;
   uint16_t bound_storage_port; /* `0` while the Storage port is not open */
-  femu_bind_hosts_t bind_hosts; /* Configured listener bind hosts (empty = 127.0.0.1). */
+  femu_bind_hosts_t bind_hosts; /* Configured listener bind hosts (empty = localhost, reported as 127.0.0.1). */
   size_t storage_buffered_body_bytes;
   bool require_control_auth;
   bool non_loopback_control_auth;
