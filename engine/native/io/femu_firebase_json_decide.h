@@ -24,8 +24,8 @@ static inline uint8_t femu_fbj_section(bool present, uint32_t kind)
   return 3U;
 }
 
-/* A loopback spelling of `emulators.<name>.host`: 1 for `localhost` or `127.0.0.1` (bound as 127.0.0.1), 2 for `::1`
- * or `[::1]` (bound as ::1), 0 for anything else. */
+/* A loopback spelling of `emulators.<name>.host`: 1 for `127.0.0.1`, 2 for `::1` or `[::1]`, 3 for `localhost` (both
+ * families), 0 for anything else. */
 #define FEMU_FBJ_LOCALHOST(v) ((v)[0] == 108 && (v)[1] == 111 && (v)[2] == 99 && (v)[3] == 97 && (v)[4] == 108 && \
   (v)[5] == 104 && (v)[6] == 111 && (v)[7] == 115 && (v)[8] == 116)
 #define FEMU_FBJ_V4_LOOPBACK(v) ((v)[0] == 49 && (v)[1] == 50 && (v)[2] == 55 && (v)[3] == 46 && (v)[4] == 48 && \
@@ -33,14 +33,15 @@ static inline uint8_t femu_fbj_section(bool present, uint32_t kind)
 #define FEMU_FBJ_V6_LOOPBACK(v, at) ((v)[at] == 58 && (v)[(at) + 1] == 58 && (v)[(at) + 2] == 49)
 static inline uint8_t femu_fbj_loopback(_array const uint8_t *v, size_t len)
   _requires(v._length == len)
-  _ensures(return <= 2)
-  _ensures((return == 1) == (len == 9 && (FEMU_FBJ_LOCALHOST(v) || FEMU_FBJ_V4_LOOPBACK(v))))
+  _ensures(return <= 3)
+  _ensures((return == 1) == (len == 9 && FEMU_FBJ_V4_LOOPBACK(v)))
+  _ensures((return == 3) == (len == 9 && FEMU_FBJ_LOCALHOST(v)))
   _ensures((return == 2) == ((len == 3 && FEMU_FBJ_V6_LOOPBACK(v, 0)) ||
                              (len == 5 && v[0] == 91 && FEMU_FBJ_V6_LOOPBACK(v, 1) && v[4] == 93)))
 {
   if (len == 9U) {
     if (v[0] == 108U && v[1] == 111U && v[2] == 99U && v[3] == 97U && v[4] == 108U && v[5] == 104U && v[6] == 111U &&
-        v[7] == 115U && v[8] == 116U) return 1U;
+        v[7] == 115U && v[8] == 116U) return 3U;
     if (v[0] == 49U && v[1] == 50U && v[2] == 55U && v[3] == 46U && v[4] == 48U && v[5] == 46U && v[6] == 48U &&
         v[7] == 46U && v[8] == 49U) return 1U;
     return 0U;

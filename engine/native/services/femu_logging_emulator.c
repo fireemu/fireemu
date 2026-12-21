@@ -257,6 +257,7 @@ struct femu_log_bus {
   atomic_bool stop;
   pthread_t thread;
   int listener;
+  atomic_int companion; /* The IPv6 listener of a log on `localhost`, or -1. */
   unsigned clients;
   size_t subscribers;
   uint64_t first, seq;
@@ -274,6 +275,7 @@ femu_log_bus_t *femu_log_create(void) {
   femu_log_bus_t *b = calloc(1, sizeof(*b));
   if (!b) return NULL;
   b->listener = -1;
+  atomic_init(&b->companion, -1);
   atomic_init(&b->stop, false);
   if (pthread_mutex_init(&b->lock, NULL)) { free(b); return NULL; }
   if (pthread_cond_init(&b->drained, NULL)) {
@@ -606,19 +608,25 @@ bool femu_log_dispatch(femu_log_bus_t *b, int sock) {
   return accepted;
 }
 
+static void accept_client(femu_log_bus_t *b, const struct pollfd *listener) {
+  if (!listener->revents) return;
+  bool remote;
+  int sock = femu_tcp_accept_nonblocking(listener->fd, &remote);
+  int error = sock < 0 ? errno : 0;
+  uint32_t action = femu_log_accept_action(sock, error == EINTR || error == EAGAIN || error == EWOULDBLOCK, sock >= 0 && remote);
+  if (action == LOG_ACCEPT_RETRY) return;
+  if (action == LOG_ACCEPT_BACKOFF) { (void)poll(NULL, 0, 50); return; }
+  if (action == LOG_ACCEPT_CLOSE) { close(sock); return; }
+  (void)femu_log_dispatch(b, sock);
+}
+
 static void *accept_loop(void *arg) {
   femu_log_bus_t *b = arg;
-  struct pollfd fd = {b->listener, POLLIN, 0};
   while (!atomic_load(&b->stop)) {
-    if (poll(&fd, 1, 50) <= 0) continue;
-    bool remote;
-    int sock = femu_tcp_accept_nonblocking(fd.fd, &remote);
-    int error = sock < 0 ? errno : 0;
-    uint32_t action = femu_log_accept_action(sock, error == EINTR || error == EAGAIN || error == EWOULDBLOCK, sock >= 0 && remote);
-    if (action == LOG_ACCEPT_RETRY) continue;
-    if (action == LOG_ACCEPT_BACKOFF) { (void)poll(NULL, 0, 50); continue; }
-    if (action == LOG_ACCEPT_CLOSE) { close(sock); continue; }
-    (void)femu_log_dispatch(b, sock);
+    /* poll skips a companion of -1. */
+    struct pollfd fds[2] = {{b->listener, POLLIN, 0}, {atomic_load(&b->companion), POLLIN, 0}};
+    if (poll(fds, 2, 50) <= 0) continue;
+    for (size_t i = 0; i < 2; i++) accept_client(b, &fds[i]);
   }
   return NULL;
 }
@@ -628,6 +636,10 @@ bool femu_log_start(femu_log_bus_t *b, int listener) {
   if (!pthread_create(&b->thread, NULL, accept_loop, b)) return true;
   b->listener = -1;
   return false;
+}
+
+void femu_log_set_companion(femu_log_bus_t *b, int listener) {
+  atomic_store(&b->companion, listener);
 }
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
@@ -647,6 +659,8 @@ void femu_log_destroy(femu_log_bus_t *b) {
     pthread_join(b->thread, NULL);
     close(b->listener);
   }
+  int companion = atomic_load(&b->companion);
+  if (companion >= 0) close(companion);
   pthread_mutex_lock(&b->lock);
   while (b->clients) pthread_cond_wait(&b->drained, &b->lock);
   pthread_mutex_unlock(&b->lock);

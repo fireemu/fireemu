@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- Listen on both `127.0.0.1` and `::1` for every service whose `emulators.<name>.host` is `localhost` or unset, so clients that resolve `localhost` to `::1` no longer get `ECONNREFUSED`. The IPv6 listener is best effort (a host without IPv6, or a taken port, leaves the service on IPv4), the reported address stays `127.0.0.1`, and an explicit `127.0.0.1` or `::1` still binds that address alone.
+
 ## [1.0.0-rc.4] - 2026-12-22
 
 ### Added

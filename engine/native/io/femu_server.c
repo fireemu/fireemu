@@ -219,6 +219,12 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #define TAG_IS_LISTEN_PRODUCT(ud) \
   ((uintptr_t)(ud) >= TAG_LISTEN_PRODUCT_BASE && (uintptr_t)(ud) < TAG_LISTEN_PRODUCT_BASE + FEMU_SERVER_MAX_PRODUCT_PORTS)
 
+/* An IPv6 companion listens under its listener's tag plus this: the upper half of the address space, where no user-space
+ * pointer lies on the 64-bit targets. */
+#define TAG_COMPANION_BASE ((uint64_t)(UINTPTR_MAX / 2U) + 1U)
+_Static_assert(FEMU_SERVER_LISTEN_TAGS == TAG_LISTEN_PRODUCT_BASE + FEMU_SERVER_MAX_PRODUCT_PORTS, "listener tags");
+_Static_assert(FEMU_HOSTING_TAG + 65536U <= FEMU_COMPANION_TAGS, "a Hosting site's tag has a companion tag");
+
 #define H2_DEFAULT_WINDOW_SIZE 65535LL
 #define H2_MAX_WINDOW_SIZE     2147483647LL
 
@@ -5699,6 +5705,44 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
   return true;
 }
 
+/* Opens the IPv6 companion of a listener on `localhost`, or answers -1: without ::1, or with its port taken, the service
+ * stays on IPv4 alone. A `tag` of 0 is not watched by the server's loop. */
+static int listen_companion(femu_server_t *srv, const char *host, uint16_t port, uintptr_t tag) {
+  if (!femu_companion_wanted(host != NULL ? strlen(host) : 0U, port)) return -1;
+  int fd = femu_tcp_listen_ipv6_loopback(port);
+  if (fd >= 0 && tag != 0U &&
+      !femu_event_loop_add(&srv->loop, fd, FEMU_EV_READ, (void *)(uintptr_t)(TAG_COMPANION_BASE + tag))) femu_fd_close_safe(&fd);
+  return fd;
+}
+
+static void open_hosting_companions(femu_server_t *srv, const char *host) {
+  if (srv->hosting == NULL) return;
+  for (size_t i = 0U; i < srv->hosting->count; i++) {
+    struct femu_site *s = &srv->hosting->sites[i];
+    s->companion = listen_companion(srv, host, s->port, FEMU_HOSTING_TAG + i);
+  }
+}
+
+/* Runs after every configured listener is bound, so that no companion takes a port of ::1 that a service asked for. */
+static void open_companions(femu_server_t *srv, const femu_server_config_t *cfg) {
+  const struct { void *tag; const char *host; uint16_t port; } shared[] = {
+      {TAG_LISTEN_CONTROL, cfg->hosts.auth, srv->bound_http_port},
+      {TAG_LISTEN_FIRESTORE, cfg->hosts.firestore, srv->bound_firestore_port},
+      {TAG_LISTEN_FUNCTIONS, cfg->hosts.functions, srv->bound_functions_port},
+      {TAG_LISTEN_STORAGE, cfg->hosts.storage, srv->bound_storage_port}};
+  for (size_t i = 0U; i < sizeof(shared) / sizeof(shared[0]); i++) {
+    uintptr_t tag = (uintptr_t)shared[i].tag;
+    srv->companion_listen_fd[tag] = listen_companion(srv, shared[i].host, shared[i].port, tag);
+  }
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    uintptr_t tag = TAG_LISTEN_PRODUCT_BASE + i;
+    srv->companion_listen_fd[tag] = listen_companion(srv, product_host(cfg, i), srv->bound_product_port[i], tag);
+  }
+  open_hosting_companions(srv, cfg->hosts.hosting);
+  if (srv->services.logging != NULL)
+    femu_log_set_companion(srv->services.logging, listen_companion(srv, cfg->logging_host, srv->bound_logging_port, 0U));
+}
+
 /* The `environment` entries of the open product ports that name a variable, each with a leading comma (reference
  * `main.rs` 3388-3398: `PUBSUB_EMULATOR_HOST` and `FIREBASE_DATABASE_EMULATOR_HOST` are a bare `host:port`).
  * `false` when a name is not `[A-Z0-9_]` (it would need escaping) or the text does not fit. */
@@ -5802,6 +5846,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   srv->logging_listen_fd = -1;
   srv->owner_stdin_fd = -1;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) srv->product_listen_fd[i] = -1;
+  for (size_t i = 0U; i < FEMU_SERVER_LISTEN_TAGS; i++) srv->companion_listen_fd[i] = -1;
 
   const char *proj = (cfg->project_id != NULL && cfg->project_id[0] != '\0') ? cfg->project_id
                                                                              : "demo-fireemu";
@@ -6039,6 +6084,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     femu_server_destroy(srv);
     return false;
   }
+  open_companions(srv, cfg);
   if (srv->bound_functions_port) {
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
     srv->fn_rt = femu_fn_runtime_create(
@@ -6246,6 +6292,10 @@ static void release_watched_fd(femu_server_t *srv, int *fd, bool owned) {
   else *fd = -1;
 }
 
+static void release_companions(femu_server_t *srv) {
+  for (size_t i = 0U; i < FEMU_SERVER_LISTEN_TAGS; i++) release_watched_fd(srv, &srv->companion_listen_fd[i], true);
+}
+
 /* Close product port `i`: its listener, then its state. */
 static void release_product_port(femu_server_t *srv, size_t i) {
   release_watched_fd(srv, &srv->product_listen_fd[i], true);
@@ -6288,6 +6338,7 @@ void femu_server_destroy(femu_server_t *srv) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) release_product_port(srv, i);
   /* stdin is the owner's: only its registration goes (the loop is destroyed below anyway). */
   release_watched_fd(srv, &srv->owner_stdin_fd, false);
+  release_companions(srv);
   release_watched_fd(srv, &srv->control_listen_fd, true);
   release_watched_fd(srv, &srv->firestore_listen_fd, true);
   femu_hosting_stop(srv);
@@ -6336,7 +6387,9 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
     srv->stop_requested = true;
   }
   for (int i = 0; !srv->stop_requested && i < n; i++) {
-    void *ud = evs[i].user_data;
+    uint64_t tag;
+    bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
+    void *ud = (void *)(uintptr_t)tag;
     uint8_t route = srv_event_route((uint64_t)(uintptr_t)ud, srv->hosting ? (uint64_t)srv->hosting->count : 0U,
                                     srv->admission_closed_for_startup, srv->functions_listen_fd >= 0,
                                     srv->storage_listen_fd >= 0, srv->auth_disabled);
@@ -6350,19 +6403,20 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
     } else if (route == SRV_EV_SKIP) {
       continue;
     } else if (route == SRV_EV_FIRESTORE) {
-      accept_all(srv, srv->firestore_listen_fd, false, false, false, 0U, 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->firestore_listen_fd, srv->companion_listen_fd[tag]), false, false, false, 0U, 0U);
     } else if (route == SRV_EV_HOSTING) {
-      accept_all(srv, femu_hosting_listener(srv, (uintptr_t)ud - FEMU_HOSTING_TAG), false, false, false, 0U,
-                 (uintptr_t)ud - FEMU_HOSTING_TAG + 1U);
+      size_t site = (size_t)((uintptr_t)ud - FEMU_HOSTING_TAG);
+      accept_all(srv, femu_listener_pick(ipv6, femu_hosting_listener(srv, site), srv->hosting->sites[site].companion), false,
+                 false, false, 0U, site + 1U);
     } else if (route == SRV_EV_FUNCTIONS) {
-      accept_all(srv, srv->functions_listen_fd, false, true, false, 0U, 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->functions_listen_fd, srv->companion_listen_fd[tag]), false, true, false, 0U, 0U);
     } else if (route == SRV_EV_STORAGE) {
-      accept_all(srv, srv->storage_listen_fd, false, false, true, 0U, 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->storage_listen_fd, srv->companion_listen_fd[tag]), false, false, true, 0U, 0U);
     } else if (route == SRV_EV_PRODUCT) {
       size_t pi = (size_t)((uintptr_t)ud - TAG_LISTEN_PRODUCT_BASE);
-      accept_all(srv, srv->product_listen_fd[pi], false, false, false, (uint8_t)(pi + 1U), 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->product_listen_fd[pi], srv->companion_listen_fd[tag]), false, false, false, (uint8_t)(pi + 1U), 0U);
     } else if (route == SRV_EV_CONTROL) {
-      accept_all(srv, srv->control_listen_fd, true, false, false, 0U, 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->control_listen_fd, srv->companion_listen_fd[tag]), true, false, false, 0U, 0U);
     } else if (srv->fn_rt != NULL &&
                femu_fn_runtime_handle_io_event(srv->fn_rt, ud, evs[i].events)) {
       continue;
@@ -6489,22 +6543,25 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
     return false;
   }
   for (int i = 0; i < n; i++) {
-    void *ud = evs[i].user_data;
+    uint64_t tag;
+    bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
+    void *ud = (void *)(uintptr_t)tag;
     if (ud == TAG_LISTEN_CONTROL) {
-      accept_all(srv, srv->control_listen_fd, true, false, false, 0U, 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->control_listen_fd, srv->companion_listen_fd[tag]), true, false, false, 0U, 0U);
     } else if (ud == TAG_LISTEN_FIRESTORE) {
-      accept_all(srv, srv->firestore_listen_fd, false, false, false, 0U, 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->firestore_listen_fd, srv->companion_listen_fd[tag]), false, false, false, 0U, 0U);
     } else if (srv->hosting && (uintptr_t)ud - FEMU_HOSTING_TAG < srv->hosting->count) {
+      size_t site = (size_t)((uintptr_t)ud - FEMU_HOSTING_TAG);
       if (!srv->admission_closed_for_startup)
-        accept_all(srv, femu_hosting_listener(srv, (uintptr_t)ud - FEMU_HOSTING_TAG), false, false, false, 0U,
-                   (uintptr_t)ud - FEMU_HOSTING_TAG + 1U);
+        accept_all(srv, femu_listener_pick(ipv6, femu_hosting_listener(srv, site), srv->hosting->sites[site].companion), false,
+                   false, false, 0U, site + 1U);
     } else if (ud == TAG_LISTEN_FUNCTIONS && srv->functions_listen_fd >= 0) {
-      accept_all(srv, srv->functions_listen_fd, false, true, false, 0U, 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->functions_listen_fd, srv->companion_listen_fd[tag]), false, true, false, 0U, 0U);
     } else if (ud == TAG_LISTEN_STORAGE && srv->storage_listen_fd >= 0) {
-      accept_all(srv, srv->storage_listen_fd, false, false, true, 0U, 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->storage_listen_fd, srv->companion_listen_fd[tag]), false, false, true, 0U, 0U);
     } else if (TAG_IS_LISTEN_PRODUCT(ud)) {
       size_t pi = (size_t)((uintptr_t)ud - TAG_LISTEN_PRODUCT_BASE);
-      accept_all(srv, srv->product_listen_fd[pi], false, false, false, (uint8_t)(pi + 1U), 0U);
+      accept_all(srv, femu_listener_pick(ipv6, srv->product_listen_fd[pi], srv->companion_listen_fd[tag]), false, false, false, (uint8_t)(pi + 1U), 0U);
     } else if (ud == TAG_OWNER_STDIN) {
       uint8_t sink[64];
       ssize_t r = read(STDIN_FILENO, sink, sizeof(sink));

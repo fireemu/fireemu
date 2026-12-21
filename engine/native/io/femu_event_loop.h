@@ -74,6 +74,8 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
 bool femu_set_nonblocking_cloexec(int fd);
 int femu_tcp_listen_loopback(uint16_t requested_port, uint16_t *out_bound_port);
 int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *out_bound_port);
+/* Listens on [::1]:`port` alone (IPV6_V6ONLY), or -1 when the host has no IPv6 loopback or the port is taken. */
+int femu_tcp_listen_ipv6_loopback(uint16_t port);
 int femu_tcp_accept_nonblocking(int listen_fd, bool *remote);
 void femu_fd_close_safe(int *fd);
 
