@@ -149,8 +149,10 @@ const char *femu_hosting_validate(const femu_json_val_t *hosting, char *err, siz
     char message[768];
     const char *reason = hosting_site(site, message, sizeof(message), oom);
     if (reason) {
-      if (!array && reason != message) return reason;
-      if (!array) { snprintf(err, cap, "%s", reason); return err; }
+      if (!array) {
+        snprintf(err, cap, "%s", reason);
+        return err;
+      }
       snprintf(err, cap, "hosting[%zu]: %s", i, reason);
       return err;
     }

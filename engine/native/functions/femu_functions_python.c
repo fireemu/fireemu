@@ -190,7 +190,8 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
   char *fields[] = {env->version, env->sdk, env->admin};
   char line[2048], detail[2052] = "";
   for (size_t i = 0; i < 3 && fgets(line, sizeof line, out); ++i)
-    snprintf(fields[i], sizeof env->version, "%s", line + trim_line((uint8_t *)line, strlen(line)).start);
+    snprintf(fields[i], sizeof env->version, "%.*s", (int)(sizeof env->version - 1U),
+             line + trim_line((uint8_t *)line, strlen(line)).start);
   if (declared && *env->version && strcmp(env->version, bin + 6)) {
     snprintf(error, cap, "the virtual environment %s runs Python %s, but the runtime %s needs Python %s. Recreate it with '%s -m venv venv' and install the requirements again",
              env->venv, env->version, runtime, bin + 6, bin);

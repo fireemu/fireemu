@@ -1349,7 +1349,7 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
       handle_publish(input, world, out);
       return;
     case FEMU_EA_STRICT_ROUTE_GET_CHANNEL: {
-      char name[512], canonical[512];
+      char name[768], canonical[768];
       snprintf(name, sizeof(name), "projects/%s/locations/%s/channels/%s", r->project, r->location, r->channel);
       snprintf(canonical, sizeof(canonical), "projects/%s/locations/%s/channels/%s",
                world->project, r->location, r->channel);
@@ -1362,7 +1362,7 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
         error_resource(out, 404U, "NOT_FOUND", "was not found", name);
         return;
       }
-      snprintf(lk.view.name, sizeof(lk.view.name), "%s", name);
+      snprintf(lk.view.name, sizeof(lk.view.name), "%.*s", (int)(sizeof(lk.view.name) - 1U), name);
       femu_ea_buf_t b;
       femu_ea_buf_init(&b, 384U);
       femu_ea_channel_view_write_pretty(&b, &lk.view, false, 0);
@@ -1376,7 +1376,7 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
       handle_create_channel(input, world, out);
       return;
     case FEMU_EA_STRICT_ROUTE_DELETE_CHANNEL: {
-      char name[512];
+      char name[768];
       snprintf(name, sizeof(name), "projects/%s/locations/%s/channels/%s", r->project, r->location, r->channel);
       if (world->registry && femu_ea_registry_declares_channel(world->registry, name)) {
         error_unobserved(out, "the deletion of a channel that a loaded function declares");
@@ -1401,7 +1401,7 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
       return;
     }
     case FEMU_EA_STRICT_ROUTE_GET_OPERATION: {
-      char name[512];
+      char name[768];
       snprintf(name, sizeof(name), "projects/%s/locations/%s/operations/%s", r->project, r->location, r->operation);
       femu_ea_buf_t b;
       femu_ea_buf_init(&b, 512U);

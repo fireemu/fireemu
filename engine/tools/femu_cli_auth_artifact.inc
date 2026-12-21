@@ -14,7 +14,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
+#if defined(__has_include)
+#if __has_include(<linux/fs.h>)
 #include <linux/fs.h>
+#endif
+#endif
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1U << 1)
+#endif
 #include <sys/syscall.h>
 #endif
 

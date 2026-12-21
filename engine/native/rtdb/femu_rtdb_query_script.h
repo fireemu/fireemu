@@ -153,7 +153,7 @@ static void femu_rtdb_query_script_run(femu_rtdb_script_t *script, femu_arena_t 
 
 /* Runs one line (modified in place); the answer is appended to `out`. */
 static void femu_rtdb_query_script_line(femu_rtdb_script_t *script, char *line, femu_rtdb_script_out_t *out) {
-  char *cols[16];
+  char *cols[16] = {0};
   size_t n = 0U;
   femu_arena_t arena;
   char *p = line;
