@@ -402,19 +402,58 @@ static void fsa_opaque_id(const char *seed, size_t length, char *out) {
 
 /* --- Locations (`locations.json`: the regions and multi-regions Firestore offers) --- */
 
-static const char *const k_locations[] = {
-    "africa-south1", "asia-east1", "asia-east2", "asia-northeast1", "asia-northeast2", "asia-northeast3",
-    "asia-south1", "asia-south2", "asia-southeast1", "asia-southeast2", "australia-southeast1",
-    "australia-southeast2", "eur3", "europe-central2", "europe-north1", "europe-north2", "europe-southwest1",
-    "europe-west1", "europe-west10", "europe-west12", "europe-west2", "europe-west3", "europe-west4",
-    "europe-west6", "europe-west8", "europe-west9", "me-central1", "me-central2", "me-west1", "nam5", "nam7",
-    "northamerica-northeast1", "northamerica-northeast2", "northamerica-south1", "southamerica-east1",
-    "southamerica-west1", "us-central1", "us-east1", "us-east4", "us-east5", "us-south1", "us-west1", "us-west2",
-    "us-west3", "us-west4"};
+static const struct { const char *id, *fields; } k_locations[] = {
+    {"eur3", "\"locationId\":\"eur3\",\"displayName\":\"Europe\",\"labels\":{\"appengine.googleapis.com/geo\":\"europe-west\",\"cloud.googleapis.com/location\":\"eur3\",\"cloud.googleapis.com/geo\":\"eur3\"}"},
+    {"nam5", "\"locationId\":\"nam5\",\"displayName\":\"United States\",\"labels\":{\"appengine.googleapis.com/geo\":\"us-central\",\"cloud.googleapis.com/location\":\"nam5\",\"cloud.googleapis.com/geo\":\"nam5\"}"},
+    {"nam7", "\"locationId\":\"nam7\",\"displayName\":\"United States\",\"labels\":{\"cloud.googleapis.com/location\":\"nam7\",\"cloud.googleapis.com/geo\":\"nam7\"}"},
+    {"africa-south1", "\"locationId\":\"africa-south1\",\"displayName\":\"Johannesburg\",\"labels\":{\"cloud.googleapis.com/location\":\"africa-south1\",\"cloud.googleapis.com/region\":\"africa-south1\"}"},
+    {"asia-east1", "\"locationId\":\"asia-east1\",\"displayName\":\"Taiwan\",\"labels\":{\"appengine.googleapis.com/region\":\"asia-east1\",\"cloud.googleapis.com/location\":\"asia-east1\",\"cloud.googleapis.com/region\":\"asia-east1\"}"},
+    {"asia-east2", "\"locationId\":\"asia-east2\",\"displayName\":\"Hong Kong\",\"labels\":{\"appengine.googleapis.com/region\":\"asia-east2\",\"cloud.googleapis.com/location\":\"asia-east2\",\"cloud.googleapis.com/region\":\"asia-east2\"}"},
+    {"asia-northeast1", "\"locationId\":\"asia-northeast1\",\"displayName\":\"Tokyo\",\"labels\":{\"appengine.googleapis.com/region\":\"asia-northeast1\",\"cloud.googleapis.com/location\":\"asia-northeast1\",\"cloud.googleapis.com/region\":\"asia-northeast1\"}"},
+    {"asia-northeast2", "\"locationId\":\"asia-northeast2\",\"displayName\":\"Osaka\",\"labels\":{\"appengine.googleapis.com/region\":\"asia-northeast2\",\"cloud.googleapis.com/location\":\"asia-northeast2\",\"cloud.googleapis.com/region\":\"asia-northeast2\"}"},
+    {"asia-northeast3", "\"locationId\":\"asia-northeast3\",\"displayName\":\"Seoul\",\"labels\":{\"appengine.googleapis.com/region\":\"asia-northeast3\",\"cloud.googleapis.com/location\":\"asia-northeast3\",\"cloud.googleapis.com/region\":\"asia-northeast3\"}"},
+    {"asia-south1", "\"locationId\":\"asia-south1\",\"displayName\":\"Mumbai\",\"labels\":{\"appengine.googleapis.com/region\":\"asia-south1\",\"cloud.googleapis.com/location\":\"asia-south1\",\"cloud.googleapis.com/region\":\"asia-south1\"}"},
+    {"asia-south2", "\"locationId\":\"asia-south2\",\"displayName\":\"Delhi\",\"labels\":{\"cloud.googleapis.com/location\":\"asia-south2\",\"cloud.googleapis.com/region\":\"asia-south2\"}"},
+    {"asia-southeast1", "\"locationId\":\"asia-southeast1\",\"displayName\":\"Singapore\",\"labels\":{\"appengine.googleapis.com/region\":\"asia-southeast1\",\"cloud.googleapis.com/location\":\"asia-southeast1\",\"cloud.googleapis.com/region\":\"asia-southeast1\"}"},
+    {"asia-southeast2", "\"locationId\":\"asia-southeast2\",\"displayName\":\"Jakarta\",\"labels\":{\"appengine.googleapis.com/region\":\"asia-southeast2\",\"cloud.googleapis.com/location\":\"asia-southeast2\",\"cloud.googleapis.com/region\":\"asia-southeast2\"}"},
+    {"asia-southeast3", "\"locationId\":\"asia-southeast3\",\"displayName\":\"Bangkok\",\"labels\":{\"cloud.googleapis.com/location\":\"asia-southeast3\",\"cloud.googleapis.com/region\":\"asia-southeast3\"}"},
+    {"australia-southeast1", "\"locationId\":\"australia-southeast1\",\"displayName\":\"Sydney\",\"labels\":{\"appengine.googleapis.com/region\":\"australia-southeast1\",\"cloud.googleapis.com/location\":\"australia-southeast1\",\"cloud.googleapis.com/region\":\"australia-southeast1\"}"},
+    {"australia-southeast2", "\"locationId\":\"australia-southeast2\",\"displayName\":\"Melbourne\",\"labels\":{\"cloud.googleapis.com/location\":\"australia-southeast2\",\"cloud.googleapis.com/region\":\"australia-southeast2\"}"},
+    {"europe-central2", "\"locationId\":\"europe-central2\",\"displayName\":\"Warsaw\",\"labels\":{\"appengine.googleapis.com/region\":\"europe-central2\",\"cloud.googleapis.com/location\":\"europe-central2\",\"cloud.googleapis.com/region\":\"europe-central2\"}"},
+    {"europe-north1", "\"locationId\":\"europe-north1\",\"displayName\":\"Finland\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-north1\",\"cloud.googleapis.com/region\":\"europe-north1\"}"},
+    {"europe-north2", "\"locationId\":\"europe-north2\",\"displayName\":\"Stockholm\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-north2\",\"cloud.googleapis.com/region\":\"europe-north2\"}"},
+    {"europe-southwest1", "\"locationId\":\"europe-southwest1\",\"displayName\":\"Madrid\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-southwest1\",\"cloud.googleapis.com/region\":\"europe-southwest1\"}"},
+    {"europe-west1", "\"locationId\":\"europe-west1\",\"displayName\":\"Belgium\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-west1\",\"cloud.googleapis.com/region\":\"europe-west1\"}"},
+    {"europe-west10", "\"locationId\":\"europe-west10\",\"displayName\":\"Berlin\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-west10\",\"cloud.googleapis.com/region\":\"europe-west10\"}"},
+    {"europe-west12", "\"locationId\":\"europe-west12\",\"displayName\":\"Turin\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-west12\",\"cloud.googleapis.com/region\":\"europe-west12\"}"},
+    {"europe-west2", "\"locationId\":\"europe-west2\",\"displayName\":\"London\",\"labels\":{\"appengine.googleapis.com/region\":\"europe-west2\",\"cloud.googleapis.com/location\":\"europe-west2\",\"cloud.googleapis.com/region\":\"europe-west2\"}"},
+    {"europe-west3", "\"locationId\":\"europe-west3\",\"displayName\":\"Frankfurt\",\"labels\":{\"appengine.googleapis.com/region\":\"europe-west3\",\"cloud.googleapis.com/location\":\"europe-west3\",\"cloud.googleapis.com/region\":\"europe-west3\"}"},
+    {"europe-west4", "\"locationId\":\"europe-west4\",\"displayName\":\"Netherlands\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-west4\",\"cloud.googleapis.com/region\":\"europe-west4\"}"},
+    {"europe-west6", "\"locationId\":\"europe-west6\",\"displayName\":\"Zurich\",\"labels\":{\"appengine.googleapis.com/region\":\"europe-west6\",\"cloud.googleapis.com/location\":\"europe-west6\",\"cloud.googleapis.com/region\":\"europe-west6\"}"},
+    {"europe-west8", "\"locationId\":\"europe-west8\",\"displayName\":\"Milan\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-west8\",\"cloud.googleapis.com/region\":\"europe-west8\"}"},
+    {"europe-west9", "\"locationId\":\"europe-west9\",\"displayName\":\"Paris\",\"labels\":{\"cloud.googleapis.com/location\":\"europe-west9\",\"cloud.googleapis.com/region\":\"europe-west9\"}"},
+    {"me-central1", "\"locationId\":\"me-central1\",\"displayName\":\"Doha\",\"labels\":{\"cloud.googleapis.com/location\":\"me-central1\",\"cloud.googleapis.com/region\":\"me-central1\"}"},
+    {"me-central2", "\"locationId\":\"me-central2\",\"displayName\":\"Dammam\",\"labels\":{\"cloud.googleapis.com/location\":\"me-central2\",\"cloud.googleapis.com/region\":\"me-central2\"}"},
+    {"me-west1", "\"locationId\":\"me-west1\",\"displayName\":\"Tel Aviv\",\"labels\":{\"cloud.googleapis.com/location\":\"me-west1\",\"cloud.googleapis.com/region\":\"me-west1\"}"},
+    {"northamerica-northeast1", "\"locationId\":\"northamerica-northeast1\",\"displayName\":\"Montréal\",\"labels\":{\"appengine.googleapis.com/region\":\"northamerica-northeast1\",\"cloud.googleapis.com/location\":\"northamerica-northeast1\",\"cloud.googleapis.com/region\":\"northamerica-northeast1\"}"},
+    {"northamerica-northeast2", "\"locationId\":\"northamerica-northeast2\",\"displayName\":\"Toronto\",\"labels\":{\"cloud.googleapis.com/location\":\"northamerica-northeast2\",\"cloud.googleapis.com/region\":\"northamerica-northeast2\"}"},
+    {"northamerica-south1", "\"locationId\":\"northamerica-south1\",\"displayName\":\"Mexico\",\"labels\":{\"cloud.googleapis.com/location\":\"northamerica-south1\",\"cloud.googleapis.com/region\":\"northamerica-south1\"}"},
+    {"southamerica-east1", "\"locationId\":\"southamerica-east1\",\"displayName\":\"São Paulo\",\"labels\":{\"appengine.googleapis.com/region\":\"southamerica-east1\",\"cloud.googleapis.com/location\":\"southamerica-east1\",\"cloud.googleapis.com/region\":\"southamerica-east1\"}"},
+    {"southamerica-west1", "\"locationId\":\"southamerica-west1\",\"displayName\":\"Santiago\",\"labels\":{\"cloud.googleapis.com/location\":\"southamerica-west1\",\"cloud.googleapis.com/region\":\"southamerica-west1\"}"},
+    {"us-central1", "\"locationId\":\"us-central1\",\"displayName\":\"Iowa\",\"labels\":{\"cloud.googleapis.com/location\":\"us-central1\",\"cloud.googleapis.com/region\":\"us-central1\"}"},
+    {"us-east1", "\"locationId\":\"us-east1\",\"displayName\":\"South Carolina\",\"labels\":{\"appengine.googleapis.com/region\":\"us-east1\",\"cloud.googleapis.com/location\":\"us-east1\",\"cloud.googleapis.com/region\":\"us-east1\"}"},
+    {"us-east4", "\"locationId\":\"us-east4\",\"displayName\":\"Northern Virginia\",\"labels\":{\"appengine.googleapis.com/region\":\"us-east4\",\"cloud.googleapis.com/location\":\"us-east4\",\"cloud.googleapis.com/region\":\"us-east4\"}"},
+    {"us-east5", "\"locationId\":\"us-east5\",\"displayName\":\"Columbus\",\"labels\":{\"cloud.googleapis.com/location\":\"us-east5\",\"cloud.googleapis.com/region\":\"us-east5\"}"},
+    {"us-south1", "\"locationId\":\"us-south1\",\"displayName\":\"Dallas\",\"labels\":{\"cloud.googleapis.com/location\":\"us-south1\",\"cloud.googleapis.com/region\":\"us-south1\"}"},
+    {"us-west1", "\"locationId\":\"us-west1\",\"displayName\":\"Oregon\",\"labels\":{\"appengine.googleapis.com/region\":\"us-west1\",\"cloud.googleapis.com/location\":\"us-west1\",\"cloud.googleapis.com/region\":\"us-west1\"}"},
+    {"us-west2", "\"locationId\":\"us-west2\",\"displayName\":\"Los Angeles\",\"labels\":{\"appengine.googleapis.com/region\":\"us-west2\",\"cloud.googleapis.com/location\":\"us-west2\",\"cloud.googleapis.com/region\":\"us-west2\"}"},
+    {"us-west3", "\"locationId\":\"us-west3\",\"displayName\":\"Salt Lake City\",\"labels\":{\"appengine.googleapis.com/region\":\"us-west3\",\"cloud.googleapis.com/location\":\"us-west3\",\"cloud.googleapis.com/region\":\"us-west3\"}"},
+    {"us-west4", "\"locationId\":\"us-west4\",\"displayName\":\"Las Vegas\",\"labels\":{\"appengine.googleapis.com/region\":\"us-west4\",\"cloud.googleapis.com/location\":\"us-west4\",\"cloud.googleapis.com/region\":\"us-west4\"}"},
+};
 
 static bool fsa_location_exists(femu_slice_t location) {
   for (size_t i = 0U; i < sizeof(k_locations) / sizeof(k_locations[0]); i++) {
-    if (fsa_eq(k_locations[i], location)) return true;
+    if (fsa_eq(k_locations[i].id, location)) return true;
   }
   return false;
 }
@@ -1158,7 +1197,7 @@ static bool fsa_parse_index(femu_slice_t group, const femu_json_val_t *body, fem
 
 /* An index operation as it reads now (`operations.rs` `current_counted`, `index_rest.rs` `operation_json`). */
 static void fsa_put_index_operation(femu_sbuf_t *b, const char *project, const char *database, const char *op_id,
-                                    const femu_fs_index_def_t *d, const char *index_id, femu_i128_t start, bool ready) {
+                                    const femu_fs_index_def_t *d, const char *index_id, femu_i128_t start, bool ready, size_t count) {
   (void)femu_sbuf_puts(b, "{\"name\":\"projects/");
   (void)femu_sbuf_puts(b, project);
   (void)femu_sbuf_puts(b, "/databases/");
@@ -1178,7 +1217,13 @@ static void fsa_put_index_operation(femu_sbuf_t *b, const char *project, const c
     (void)femu_sbuf_puts(b, ",\"state\":\"INITIALIZING\"}}");
     return;
   }
-  (void)femu_sbuf_puts(b, ",\"state\":\"SUCCESSFUL\",\"progressDocuments\":{}},\"done\":true,\"response\":");
+  (void)femu_sbuf_puts(b, ",\"state\":\"SUCCESSFUL\",\"progressDocuments\":{");
+  if (count) {
+    char progress[128];
+    snprintf(progress, sizeof(progress), "\"estimatedWork\":\"%zu\",\"completedWork\":\"%zu\"", count, count);
+    (void)femu_sbuf_puts(b, progress);
+  }
+  (void)femu_sbuf_puts(b, "}},\"done\":true,\"response\":");
   fsa_put_index(b, project, database, d, index_id, true, true);
   (void)femu_sbuf_put_byte(b, '}');
 }
@@ -1648,7 +1693,7 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
     memcpy(op->index_id, ix->id, sizeof(op->index_id));
     femu_sbuf_t b;
     femu_sbuf_init(&b, c->arena, 512U);
-    fsa_put_index_operation(&b, ix->project, ix->database, ix->operation, &ix->def, ix->id, ix->start_time, false);
+    fsa_put_index_operation(&b, ix->project, ix->database, ix->operation, &ix->def, ix->id, ix->start_time, false, 0U);
     femu_slice_t out;
     if (!femu_sbuf_finish_arena(&b, &out)) return fsa_error(&c->r, "INTERNAL", "Out of memory");
     op->initial = fsa_strdup_slice(out);
@@ -1791,8 +1836,16 @@ static bool fsa_put_operation(fsa_ctx_t *c, femu_sbuf_t *b, const fsa_op_t *op) 
   for (size_t i = 0U; i < c->a->index_count; i++) {
     const fsa_index_t *ix = fsa_live_index(c->a, i, project, database);
     if (ix && strcmp(ix->id, op->index_id) == 0) {
+      fsa_progress_t progress = {.group = ix->def.collection_group};
+      char lo[200] = {0}, hi[200] = {0};
+      fsa_db_prefix(project, database, lo, hi, sizeof(lo), &progress.prefix_len);
+      if (progress.prefix_len && c->svc->firestore_store) {
+        femu_range_bound_t lower = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)lo, progress.prefix_len)};
+        femu_range_bound_t upper = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)hi, progress.prefix_len)};
+        (void)femu_btree_range_scan(c->svc->firestore_store, lower, upper, false, 0, SIZE_MAX, fsa_count_group, &progress);
+      }
       fsa_put_index_operation(b, ix->project, ix->database, op->id, &ix->def, ix->id, ix->start_time,
-                              femu_fs_catalog_ready(ix->start_time, ix->started_mono_ns, c->now, fsa_mono_ns(), false));
+                              femu_fs_catalog_ready(ix->start_time, ix->started_mono_ns, c->now, fsa_mono_ns(), false), progress.count);
       return true;
     }
   }
@@ -3370,7 +3423,7 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
       op.progress_at = b.len;
       femu_sbuf_puts(&b, "},\"done\":true,\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.Field\",\"name\":");
       fsa_field_name(&b, f, path, false);
-      if (index) fsa_index_config(&b, f, path, after, after_ancestor, NULL);
+      if (index) fsa_index_config(&b, f, path, after, false, NULL);
       else if (enable) fsa_ttl_json(&b, duration, true);
     } else femu_sbuf_puts(&b, ",\"state\":\"INITIALIZING\"");
     femu_sbuf_puts(&b, "}}");
@@ -3545,7 +3598,8 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
   }
   c.a = fsa_of(svc);
   if (c.a == NULL) return fsa_error(&c.r, "INTERNAL", "Out of memory");
-  femu_fs_catalog_start(&c.a->started, &c.a->created_at.hi, &c.a->created_at.lo, now.hi, now.lo);
+  femu_i128_t created = svc->has_grpc_fs_created_ns ? svc->grpc_fs_created_ns : now;
+  femu_fs_catalog_start(&c.a->started, &c.a->created_at.hi, &c.a->created_at.lo, created.hi, created.lo);
   femu_svc_parse_qparams(query_raw, arena, &c.qp);
   femu_slice_t project = seg[0];
   /* Production's refusal of another project when only the daemon's exists (scope decision C11). */
@@ -3568,32 +3622,27 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
   bool is_get = femu_slice_eq(method, femu_slice_from_cstr("GET"));
   if (route == 2U) {
     if (!is_get) return fsa_not_found_text(c.r.status, &c.r.body->ptr, &c.r.body->len);
-    if (nseg == 2U) {
-      femu_sbuf_t b;
-      femu_sbuf_init(&b, arena, 4096U);
-      femu_slice_t page;
-      uint64_t size = 0U;
-      bool paged = femu_svc_get_qparam(&c.qp, "pageSize", &page) && femu_svc_parse_u64_strict(page, &size);
-      (void)femu_sbuf_puts(&b, "{\"locations\":[");
-      size_t total = sizeof(k_locations) / sizeof(k_locations[0]);
-      size_t shown = femu_fs_admin_location_count((uint32_t)total, paged, size);
-      for (size_t i = 0U; i < shown; i++) {
-        char item[300];
-        (void)snprintf(item, sizeof(item), "%s{\"name\":\"projects/%.*s/locations/%s\",\"locationId\":\"%s\"}", i > 0U ? "," : "",
-                       (int)project.len, (const char *)project.ptr, k_locations[i], k_locations[i]);
-        (void)femu_sbuf_puts(&b, item);
-      }
-      (void)femu_sbuf_puts(&b, "]}");
-      femu_slice_t out;
-      if (!femu_sbuf_finish_arena(&b, &out)) return fsa_error(&c.r, "INTERNAL", "Out of memory");
-      return fsa_ok(c.r.status, &c.r.body->ptr, &c.r.body->len, out.ptr, out.len);
+    bool list = nseg == 2U;
+    if (!list && !fsa_location_exists(seg[2]))
+      return fsa_error(&c.r, "NOT_FOUND", "Requested entity was not found.");
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, arena, list ? 16384U : 512U);
+    if (list) (void)femu_sbuf_puts(&b, "{\"locations\":[");
+    for (size_t i = 0U; i < sizeof(k_locations) / sizeof(k_locations[0]); ++i) {
+      if (!list && !fsa_eq(k_locations[i].id, seg[2])) continue;
+      if (list && i) (void)femu_sbuf_put_byte(&b, ',');
+      (void)femu_sbuf_puts(&b, "{\"name\":\"projects/");
+      (void)femu_sbuf_put(&b, project.ptr, project.len);
+      (void)femu_sbuf_puts(&b, "/locations/");
+      (void)femu_sbuf_puts(&b, k_locations[i].id);
+      (void)femu_sbuf_puts(&b, "\",\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.LocationMetadata\"},");
+      (void)femu_sbuf_puts(&b, k_locations[i].fields);
+      (void)femu_sbuf_put_byte(&b, '}');
     }
-    if (!fsa_location_exists(seg[2])) return fsa_error(&c.r, "NOT_FOUND", "Location not found.");
-    char item[300];
-    (void)snprintf(item, sizeof(item), "{\"name\":\"projects/%.*s/locations/%.*s\",\"locationId\":\"%.*s\"}", (int)project.len,
-                   (const char *)project.ptr, (int)seg[2].len, (const char *)seg[2].ptr, (int)seg[2].len,
-                   (const char *)seg[2].ptr);
-    return fsa_ok_cstr(&c.r, item);
+    if (list) (void)femu_sbuf_puts(&b, "]}");
+    femu_slice_t out;
+    if (!femu_sbuf_finish_arena(&b, &out)) return fsa_error(&c.r, "INTERNAL", "Out of memory");
+    return fsa_ok(c.r.status, &c.r.body->ptr, &c.r.body->len, out.ptr, out.len);
   }
   if (route == 3U) {
     uint32_t call = femu_fs_admin_database_method(nseg, suffix, is_get, fsa_eq("POST", method),

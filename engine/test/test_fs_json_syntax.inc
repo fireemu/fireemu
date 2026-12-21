@@ -58,6 +58,12 @@ static FEMU_TEST_NOINLINE void test_fs_json_syntax_parser(void) {
   femu_arena_destroy(&tiny);
   diag.kind = (femu_json_esf_kind_t)(FEMU_JSON_ESF_TRAILING + 1);
   CHECK(!femu_json_esf_render(&diag, input, &arena, &message));
+  CHECK(femu_json_esf_parse(femu_slice_from_cstr("-0"), false, &arena, &val, NULL) == FEMU_JSON_ESF_OK);
+  CHECK(val.kind == FEMU_JSON_INT64 && val.u.int64_val == 0);
+  CHECK(femu_json_esf_visit_ex(femu_slice_from_cstr("-0"), false, true, &arena, &val, NULL, NULL, NULL) == FEMU_JSON_ESF_OK);
+  CHECK(val.kind == FEMU_JSON_DOUBLE && val.u.double_val == 0.0 && signbit(val.u.double_val));
+  CHECK(femu_json_esf_visit_ex(femu_slice_from_cstr("-1"), false, true, &arena, &val, NULL, NULL, NULL) == FEMU_JSON_ESF_OK);
+  CHECK(val.kind == FEMU_JSON_INT64 && val.u.int64_val == -1);
   CHECK(femu_json_esf_parse(femu_slice_from_cstr("9223372036854775807"), false, &arena, &val, NULL) == FEMU_JSON_ESF_OK);
   CHECK(val.kind == FEMU_JSON_INT64 && val.u.int64_val == INT64_MAX);
   CHECK(femu_json_esf_parse(femu_slice_from_cstr("9223372036854775808"), false, &arena, &val, NULL) == FEMU_JSON_ESF_OK);

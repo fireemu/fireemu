@@ -157,6 +157,7 @@ typedef struct {
   bool finishing;
   size_t leftover;
   bool official;
+  bool preserve_negative_zero;
   femu_arena_t *arena;
   femu_json_esf_error_t *err;
   femu_json_esf_visit_t visit;
@@ -483,14 +484,14 @@ static bool fs_js_parse_strict_u64(_array const uint8_t *text, size_t len, uint6
 
 /* What the number token `text` is read as: 0 an integer, 1 a double (a fraction or an exponent, `floating`), 2 refused
  * for a leading zero. `*negative` is whether it starts with `-`. */
-static uint8_t fs_js_number_class(_array const uint8_t *text, size_t len, bool floating, _out bool *negative)
+static uint8_t fs_js_number_class(_array const uint8_t *text, size_t len, bool floating, bool preserve_negative_zero, _out bool *negative)
   _requires(len <= text._length)
   _ensures(*negative == (len > 0 && text[0] == 45))
-  _ensures(return == (floating ? 1 : (*negative ? (len >= 3 && text[1] == 48) : (len >= 2 && text[0] == 48)) ? 2 : 0))
+  _ensures(return == ((floating || (preserve_negative_zero && *negative && len == 2 && text[1] == 48)) ? 1 : (*negative ? (len >= 3 && text[1] == 48) : (len >= 2 && text[0] == 48)) ? 2 : 0))
 {
   bool minus = len > 0U && text[0] == 45U;
   *negative = minus;
-  if (floating) return 1U;
+  if (floating || (preserve_negative_zero && minus && len == 2U && text[1] == 48U)) return 1U;
   if (minus) return (len >= 3U && text[1] == 48U) ? 2U : 0U;
   return (len >= 2U && text[0] == 48U) ? 2U : 0U;
 }
@@ -808,7 +809,7 @@ static femu_json_esf_status_t fs_js_number(fs_js_parser_t *p, femu_json_val_t *o
   const uint8_t *text = p->body + start;
   size_t tlen = end - start;
   bool negative = false;
-  uint8_t class = fs_js_number_class(text, tlen, floating, &negative);
+  uint8_t class = fs_js_number_class(text, tlen, floating, p->preserve_negative_zero, &negative);
   if (class == 2U) return fs_js_fail_pos(p, false, FEMU_JSON_ESF_OCTAL, start);
   size_t sign = negative ? 1U : 0U;
   uint64_t magnitude = 0U;
@@ -1055,6 +1056,12 @@ femu_json_esf_status_t femu_json_esf_parse(femu_slice_t body, bool official, fem
 femu_json_esf_status_t femu_json_esf_visit(femu_slice_t body, bool official, femu_arena_t *arena,
                                           femu_json_val_t *out_val, femu_json_esf_error_t *out_err,
                                           femu_json_esf_visit_t visit, void *ctx) {
+  return femu_json_esf_visit_ex(body, official, false, arena, out_val, out_err, visit, ctx);
+}
+
+femu_json_esf_status_t femu_json_esf_visit_ex(femu_slice_t body, bool official, bool preserve_negative_zero, femu_arena_t *arena,
+                                          femu_json_val_t *out_val, femu_json_esf_error_t *out_err,
+                                          femu_json_esf_visit_t visit, void *ctx) {
   if (out_err != NULL) {
     memset(out_err, 0, sizeof(*out_err));
   }
@@ -1066,6 +1073,7 @@ femu_json_esf_status_t femu_json_esf_visit(femu_slice_t body, bool official, fem
   p.finishing = false;
   p.leftover = 0U;
   p.official = official;
+  p.preserve_negative_zero = preserve_negative_zero;
   p.arena = arena;
   p.err = out_err;
   p.visit = visit;

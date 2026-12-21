@@ -714,6 +714,7 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
       ssize_t w = writev(c->fd, iov, iovcnt);
 #endif
       if (w == (ssize_t)len) {
+        c->pending_rest_tx = 0U;
         return true;
       }
       if (w > 0) {
@@ -4812,7 +4813,7 @@ static void send_host_refusal_http1(femu_server_t *srv, femu_conn_t *c, const fe
   size_t host_count = 0U;
   femu_slice_t host_val = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < req->header_count; i++) {
-    if (req->headers[i].name.len == 4U && strncasecmp((const char *)req->headers[i].name.ptr, "host", 4U) == 0) {
+    if (hdr_name_ieq(req->headers[i].name, "host")) {
       host_count++;
       host_val = req->headers[i].value;
     }

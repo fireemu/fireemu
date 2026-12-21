@@ -6099,7 +6099,7 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
       if (filter) {
         s_fs_map_detail = NULL;
         s_fs_decode_detail = NULL;
-        *error = unary ? fs_rq_unary_filter(filter, false, &decoded) : fs_rq_field_filter(filter, target->arena, &decoded);
+        *error = unary ? fs_rq_unary_filter(filter, false, &decoded) : fs_rq_field_filter(filter, false, target->arena, &decoded);
         if (*error == kFsQueryJsonRefused) *error = s_fs_map_detail;
         if (*error) return *error == kFsQueryOom ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INVALID_ARGUMENT;
       }

@@ -78,6 +78,9 @@ typedef void (*femu_json_esf_visit_t)(void *ctx, size_t depth, femu_slice_t key,
 femu_json_esf_status_t femu_json_esf_visit(femu_slice_t body, bool official, femu_arena_t *arena,
                                           femu_json_val_t *value, femu_json_esf_error_t *err,
                                           femu_json_esf_visit_t visit, void *ctx);
+femu_json_esf_status_t femu_json_esf_visit_ex(femu_slice_t body, bool official, bool preserve_negative_zero, femu_arena_t *arena,
+                                          femu_json_val_t *value, femu_json_esf_error_t *err,
+                                          femu_json_esf_visit_t visit, void *ctx);
 
 /* Render a syntax error against the original body. The resulting bytes belong to arena. */
 bool femu_json_esf_render(const femu_json_esf_error_t *err, femu_slice_t body,

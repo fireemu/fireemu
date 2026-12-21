@@ -1877,21 +1877,21 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_edges(void) {
     snprintf(path, sizeof(path), SF2_DBS "/%s/collectionGroups/-/indexes", id);
     CHECK(sf2_admin(&c, "GET", path, NULL, "owner", NULL, &rb) == 200U);
   }
-  /* Locations: a page size cuts the list; zero or one past the end shows all. */
+  /* 本番のロケーション一覧はpageSizeを指定しても全件を返す。 */
   CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations", "pageSize=2", "owner", NULL, &rb) == 200U);
   size_t two = 0U;
-  for (size_t i = 0U; i + 10U < rb.len; i++) two += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
-  CHECK(two == 2U);
+  for (size_t i = 0U; i + 12U <= rb.len; i++) two += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
+  CHECK(two >= 40U);
   CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations", "pageSize=0", "owner", NULL, &rb) == 200U);
   size_t all = 0U;
-  for (size_t i = 0U; i + 10U < rb.len; i++) all += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
-  CHECK(all > 2U);
+  for (size_t i = 0U; i + 12U <= rb.len; i++) all += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
+  CHECK(all == two);
   char page[32];
   snprintf(page, sizeof(page), "pageSize=%zu", all - 1U);
   CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations", page, "owner", NULL, &rb) == 200U);
   size_t less = 0U;
-  for (size_t i = 0U; i + 10U < rb.len; i++) less += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
-  CHECK(less == all - 1U);
+  for (size_t i = 0U; i + 12U <= rb.len; i++) less += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
+  CHECK(less == all);
   snprintf(page, sizeof(page), "pageSize=%zu", all);
   CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations", page, "owner", NULL, &rb) == 200U);
   /* A location that does not exist is echoed whole. */

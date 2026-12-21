@@ -101,7 +101,7 @@ femu_fs_json_syntax_status_t femu_fs_json_syntax_parse_rest_body(femu_slice_t pa
 
   bool pipeline = femu_fs_json_syntax_is_pipeline_path(path_raw);
   femu_json_esf_error_t diag;
-  femu_json_esf_status_t status = femu_json_esf_parse(body, pipeline && !strict, arena, out_val, &diag);
+  femu_json_esf_status_t status = femu_json_esf_visit_ex(body, pipeline && !strict, !pipeline, arena, out_val, &diag, NULL, NULL);
   if (status == FEMU_JSON_ESF_ERR_OOM) return FEMU_FS_JSON_SYNTAX_ERR_OOM;
   /* Render before fallback to preserve arena consumption and allocation failure precedence. */
   femu_slice_t message = {0};

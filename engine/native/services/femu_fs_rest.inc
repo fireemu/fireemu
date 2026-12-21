@@ -15,21 +15,6 @@ static const char kFsQueryValueRefused[] = "Invalid argument";
 static const char kFsQueryJsonRefused[] = "Invalid JSON value";
 static const char kFsQueryOom[] = "Out of memory";
 
-typedef struct {
-  const char *name;
-  int64_t number;
-} fs_tc_enum_value_t;
-
-typedef struct {
-  const char *type_url;
-  const fs_tc_enum_value_t *values;
-  size_t count;
-} fs_tc_enum_t;
-
-static const fs_tc_enum_value_t kFsFieldOperatorValues[] = {
-    {"OPERATOR_UNSPECIFIED", 0}, {"LESS_THAN", 1}, {"LESS_THAN_OR_EQUAL", 2}, {"GREATER_THAN", 3},
-    {"GREATER_THAN_OR_EQUAL", 4}, {"EQUAL", 5}, {"NOT_EQUAL", 6}, {"ARRAY_CONTAINS", 7},
-    {"IN", 8}, {"ARRAY_CONTAINS_ANY", 9}, {"NOT_IN", 10}};
 static const fs_tc_enum_value_t kFsCompositeOperatorValues[] = {{"OPERATOR_UNSPECIFIED", 0}, {"AND", 1}, {"OR", 2}};
 static const fs_tc_enum_value_t kFsUnaryOperatorValues[] = {
     {"OPERATOR_UNSPECIFIED", 0}, {"IS_NAN", 2}, {"IS_NULL", 3}, {"IS_NOT_NAN", 4}, {"IS_NOT_NULL", 5}};
@@ -152,14 +137,14 @@ static const char *fs_rq_enum_number(const femu_json_val_t *v,
   return NULL;
 }
 
-static const char *fs_rq_field_filter(const femu_json_val_t *filter, femu_arena_t *arena, fs_rq_simple_filter_t *out) {
+static const char *fs_rq_field_filter(const femu_json_val_t *filter, bool strict, femu_arena_t *arena, fs_rq_simple_filter_t *out) {
   const femu_json_val_t *field = fs_jget(filter, "field");
   const char *refusal = fs_rq_field_reference(field);
   if (refusal) return refusal;
   out->path = fs_jget(field, "fieldPath");
   const femu_json_val_t *op = fs_jget(filter, "op");
   refusal = fs_rq_enum_number(op, &kFsFieldOperator, kFsUnknownFieldOperator,
-                              "fieldFilter.op must be a string or enum number", true, false, &out->op);
+                              "fieldFilter.op must be a string or enum number", true, strict, &out->op);
   if (refusal) return refusal;
   const femu_json_val_t *value = fs_jget(filter, "value");
   out->has_value = value != NULL;
@@ -208,7 +193,7 @@ static const char *fs_rq_filter(const femu_json_val_t *v, bool strict, femu_aren
     return NULL;
   }
   fs_rq_simple_filter_t decoded;
-  if (kind == FEMU_FS_Q_FIELD) return fs_rq_field_filter(field, arena, &decoded);
+  if (kind == FEMU_FS_Q_FIELD) return fs_rq_field_filter(field, strict, arena, &decoded);
   return kind == FEMU_FS_Q_UNARY ? fs_rq_unary_filter(unary, strict, &decoded) : NULL;
 }
 
@@ -1357,6 +1342,26 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
     }
   }
 
+  if (path == FEMU_FS_TC_COLLECTION && svc->profile.kind == FEMU_PROFILE_STRICT) {
+    if (route->segment_count == 7U && fs_jget(parsed_body, "structuredQuery") != NULL) {
+      (void)reply_fs_field_violation("Invalid JSON payload received. Unknown name \"structuredQuery\" at 'document': Cannot find field.",
+                                     femu_slice_from_cstr("document"), arena, out_status, out_reason, out_ct, out_body);
+      return false;
+    }
+    svc_buf_t name;
+    sbuf_init(&name, arena, 128U);
+    for (size_t i = 1U; i < route->segment_count; i++) {
+      if (i > 1U) (void)sbuf_put_byte(&name, '/');
+      (void)sbuf_put(&name, route->segments[i].ptr, route->segments[i].len);
+    }
+    femu_value_t key = {.kind = FEMU_VAL_REFERENCE};
+    femu_svc_err_t error = FEMU_SVC_ERR_OOM;
+    if (sbuf_finish_arena(&name, &key.u.slice_val))
+      error = fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_cursor_document_refusal(&key, arena));
+    (void)reply_svc_err_stream(svc, error, arena, out_status, out_reason, out_ct, out_body);
+    return false;
+  }
+
   *out_json = *parsed_body;
   const femu_json_val_t *query = out_json->kind == FEMU_JSON_OBJECT
                                     ? fs_jget(out_json, "structuredQuery")
@@ -2210,6 +2215,31 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     bool database_missing = admit == FEMU_SVC_ERR_NOT_FOUND && valid_db &&
                             femu_fs_defer_missing(method, rp.segment_count, femu_slice_eq(req->method, femu_slice_from_cstr("GET")));
     if (admit != FEMU_SVC_OK && !database_missing) {
+      if (admit == FEMU_SVC_ERR_PERMISSION_DENIED && svc->fs_err_detail != NULL) {
+        svc_buf_t b;
+        sbuf_init(&b, arena, 1024U);
+        const char *consumer = fs_fmt(arena, "projects/%.*s", (int)proj.len, (const char *)proj.ptr);
+        if (!consumer) return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        femu_slice_t message = femu_slice_from_cstr(svc->fs_err_detail);
+        if (stream_read) (void)sbuf_put_byte(&b, '[');
+        (void)sbuf_puts(&b, "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":");
+        (void)sbuf_put_json_str(&b, message);
+        (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":\"googleapis.com\","
+                            "\"reason\":\"CONSUMER_INVALID\",\"metadata\":{\"service\":\"firestore.googleapis.com\",\"consumer\":");
+        (void)sbuf_put_json_str(&b, femu_slice_from_cstr(consumer));
+        (void)sbuf_puts(&b, ",\"containerInfo\":");
+        (void)sbuf_put_json_str(&b, proj);
+        (void)sbuf_puts(&b, "}},{\"@type\":\"type.googleapis.com/google.rpc.LocalizedMessage\",\"locale\":\"en-US\",\"message\":");
+        (void)sbuf_put_json_str(&b, message);
+        (void)sbuf_puts(&b, "},{\"@type\":\"type.googleapis.com/google.rpc.Help\",\"links\":[{\"description\":\"Google developers console\","
+                            "\"url\":\"https://console.developers.google.com\"}]}]}}");
+        if (stream_read) (void)sbuf_put_byte(&b, ']');
+        if (!sbuf_finish_arena(&b, out_body)) return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        *out_status = 403U;
+        *out_reason = "Forbidden";
+        *out_content_type = "application/json";
+        return true;
+      }
       /* A name that cannot be a database id names no database (`decode.rs` `UnknownDatabase`). */
       if (stream_read) {
         return reply_svc_err_stream(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
@@ -2494,6 +2524,21 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_structured_query_t sq;
       femu_aggregation_t aggs[5];
       size_t agg_cnt = 0U;
+      const femu_json_val_t *items = fs_jget(jsaq, "aggregations");
+      if (svc->profile.kind == FEMU_PROFILE_STRICT && items && items->kind == FEMU_JSON_ARRAY &&
+          items->u.array_val.count > sizeof(aggs) / sizeof(aggs[0])) {
+        size_t count = items->u.array_val.count;
+        const char *json = fs_fmt(arena, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\","
+            "\"message\":\"The maximum number of aggregations allowed in an aggregation query is 5. Received: %zu\","
+            "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":\"firestore.googleapis.com\","
+            "\"reason\":\"TOO_MANY_AGGREGATIONS\",\"metadata\":{\"actual_aggregations\":\"%zu\",\"max_aggregations\":\"5\"}}]}}]", count, count);
+        if (!json) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        *out_status = 400U;
+        *out_reason = "Bad Request";
+        *out_content_type = "application/json";
+        *out_body = femu_slice_from_cstr(json);
+        return true;
+      }
       if (!parse_json_structured_aggregation_query(jsaq, svc->profile.kind == FEMU_PROFILE_STRICT, parent_rel, arena, &sq, aggs, &agg_cnt)) {
         if (s_fs_decode_detail != NULL) (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, s_fs_decode_detail);
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
@@ -2898,7 +2943,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         if (i > 0U) (void)sbuf_put_byte(&rb, ',');
         fs_put_write_result_json(&rb, &staged[i]);
       }
-      if (wcnt > 0U || svc->profile.kind == FEMU_PROFILE_STRICT) {
+      if (wcnt > 0U || (matched_tx != NULL && svc->profile.kind == FEMU_PROFILE_STRICT)) {
         if (wcnt > 0U) (void)sbuf_puts(&rb, "],");
         (void)sbuf_puts(&rb, "\"commitTime\":\"");
         (void)sbuf_puts(&rb, ctime);

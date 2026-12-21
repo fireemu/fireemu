@@ -697,7 +697,7 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
             if (item->history[i].valid) femu_btree_destroy(&item->history[i].tree);
           }
           item->history_count = 0U;
-          fs_timeline_add_history(svc, item, svc->firestore_store, item->commit_ns);
+          fs_timeline_add_history(svc, item, svc->firestore_store, femu_i128_from_sec_nanos(-62135596800LL, 0U));
         }
       } else {
         *at = item->next;

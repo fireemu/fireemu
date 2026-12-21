@@ -885,6 +885,8 @@ static femu_svc_err_t validate_find_nearest_clause(femu_services_t *svc, const f
   if (fn->distance_result_field.len > 0U) {
     if (femu_slice_eq(fn->distance_result_field, femu_slice_from_cstr("__name__")))
       return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "The distanceResultField.property.name \"__name__\" is reserved.");
+    if (svc->profile.kind == FEMU_PROFILE_STRICT)
+      return femu_firestore_validate_field_name(fn->distance_result_field, false) == FEMU_PATH_OK ? FEMU_SVC_OK : FEMU_SVC_ERR_INVALID_ARGUMENT;
     if (!fs_field_path_is_valid(fn->distance_result_field))
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     femu_slice_t segs[32];
@@ -1313,6 +1315,7 @@ typedef struct {
   bool has_not_in;
   bool has_in_or_any; /* IN or ARRAY_CONTAINS_ANY */
   bool has_or;        /* an OR that keeps two or more distinct children */
+  bool kindless;
   bool production;    /* given: production's own refusals apply */
 } fs_filter_census_t;
 
@@ -1370,6 +1373,21 @@ static bool fs_validate_filter_node(const femu_query_filter_t *f,
   if (!fs_field_path_is_valid(f->field_path)) {
     *why = fs_field_path_refusal(arena, f->field_path);
     return false;
+  }
+  if (census->production) {
+    bool key = cmp_field_path_canonical(f->field_path, femu_slice_from_cstr("__name__")) == 0;
+    if (key && f->kind == FEMU_FILTER_UNARY) {
+      *why = "__key__ filter value must be a Key";
+      return false;
+    }
+    if (key && (f->fop == FEMU_QOP_ARRAY_CONTAINS || f->fop == FEMU_QOP_ARRAY_CONTAINS_ANY)) {
+      *why = "the name __key__ is reserved";
+      return false;
+    }
+    if (!key && census->kindless) {
+      *why = fs_fmt(arena, "kind is required for filter: %.*s", (int)f->field_path.len, (const char *)f->field_path.ptr);
+      return false;
+    }
   }
   uint32_t effect = femu_fs_query_census(f->kind, f->kind == FEMU_FILTER_UNARY ? (uint32_t)f->uop : (uint32_t)f->fop);
   if (f->kind == FEMU_FILTER_UNARY) {
@@ -1735,12 +1753,23 @@ static femu_svc_err_t validate_structured_query_shape(femu_services_t *svc,
   fs_filter_census_t census;
   memset(&census, 0, sizeof(census));
   census.production = svc->profile.kind == FEMU_PROFILE_STRICT;
+  census.kindless = q->collection_id.len == 0U;
   const char *why = NULL;
   if (!fs_validate_filter_node(canon, proj, db, 0U, &census, arena, &why)) {
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, why);
   }
   for (size_t i = 0U; i < q->order_count; i++) {
-    if (!fs_field_path_is_valid(q->order_by[i].field_path)) {
+    femu_slice_t field = q->order_by[i].field_path;
+    if (census.production && fs_field_path_is_valid(field)) {
+      if (census.kindless && (q->order_by[i].descending || cmp_field_path_canonical(field, femu_slice_from_cstr("__name__")) != 0))
+        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "kind is required for all orders except __key__ ascending");
+      for (size_t j = 0U; j < i; j++) {
+        if (cmp_field_path_canonical(field, q->order_by[j].field_path) == 0)
+          return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+              fs_fmt(arena, "order by clause cannot contain duplicate fields %.*s", (int)field.len, (const char *)field.ptr));
+      }
+    }
+    if (!fs_field_path_is_valid(field)) {
       return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, q->order_by[i].field_path));
     }
   }
@@ -2230,9 +2259,15 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     femu_slice_t dr_segs[32];
 
     uint8_t dr_segs_scratch[FS_PATH_SCRATCH];
-    size_t dr_scnt = fn->distance_result_field.len > 0U
-                         ? split_field_path(fn->distance_result_field, dr_segs, dr_segs_scratch)
-                         : 0U;
+    size_t dr_scnt = 0U;
+    if (fn->distance_result_field.len > 0U) {
+      if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+        dr_segs[0] = fn->distance_result_field;
+        dr_scnt = 1U;
+      } else {
+        dr_scnt = split_field_path(fn->distance_result_field, dr_segs, dr_segs_scratch);
+      }
+    }
     uint32_t distance = femu_fs_query_distance_projection(dr_scnt, projection);
     bool inject_dist = distance == 1U;
     if (distance == 2U) {
@@ -3856,6 +3891,24 @@ typedef struct {
 static const femu_json_val_t *fs_rest_member(const femu_json_val_t *object, const char *json, const char *proto, bool strict);
 static const char *fs_rq_unary_filter(const femu_json_val_t *filter, bool strict, fs_rq_simple_filter_t *out);
 
+typedef struct {
+  const char *name;
+  int64_t number;
+} fs_tc_enum_value_t;
+
+typedef struct {
+  const char *type_url;
+  const fs_tc_enum_value_t *values;
+  size_t count;
+} fs_tc_enum_t;
+
+static const fs_tc_enum_value_t kFsFieldOperatorValues[] = {
+    {"OPERATOR_UNSPECIFIED", 0}, {"LESS_THAN", 1}, {"LESS_THAN_OR_EQUAL", 2}, {"GREATER_THAN", 3},
+    {"GREATER_THAN_OR_EQUAL", 4}, {"EQUAL", 5}, {"NOT_EQUAL", 6}, {"ARRAY_CONTAINS", 7},
+    {"IN", 8}, {"ARRAY_CONTAINS_ANY", 9}, {"NOT_IN", 10}};
+static const fs_tc_enum_t kFsFieldOperator;
+static const fs_tc_enum_value_t *fs_tc_named_value(const fs_tc_enum_t *e, femu_slice_t text, bool fold);
+
 static bool parse_json_filter(const femu_json_val_t *jf,
                               bool strict,
                               femu_arena_t *arena,
@@ -3870,10 +3923,15 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     const femu_json_val_t *jop = femu_json_object_get(jff, femu_slice_from_cstr("op"));
     const femu_json_val_t *jval = femu_json_object_get(jff, femu_slice_from_cstr("value"));
     bool text = jop != NULL && jop->kind == FEMU_JSON_STRING;
-    bool unspecified = jop != NULL && fs_json_enum_unspecified(jop->kind,
+    const fs_tc_enum_value_t *op = text ? fs_tc_named_value(&kFsFieldOperator, jop->u.str_val, strict) : NULL;
+    if (strict && jop && jop->kind == FEMU_JSON_INT64 &&
+        jop->u.int64_val > 0 && jop->u.int64_val <= FEMU_QOP_NOT_IN) {
+      op = &kFsFieldOperatorValues[jop->u.int64_val];
+    }
+    bool unspecified = op ? op->number == 0 : jop != NULL && fs_json_enum_unspecified(jop->kind,
         text && femu_slice_eq(jop->u.str_val, femu_slice_from_cstr("OPERATOR_UNSPECIFIED")));
     uint32_t problem = femu_fs_filter_problem(jfield != NULL, jfield != NULL && jfield->kind == FEMU_JSON_OBJECT,
-                                               jop != NULL, unspecified, text, jval != NULL);
+                                               jop != NULL, unspecified, text || op != NULL, jval != NULL);
     if (problem == 1U) return femu_svc_request_refuse(&s_fs_decode_detail, FS_DECODE_EMPTY_PATH);
     if (problem == 2U) return false;
     if (problem == 3U) return femu_svc_request_refuse(&s_fs_decode_detail, "Unknown FieldFilter operator.");
@@ -3881,23 +3939,15 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     const femu_json_val_t *jfp = femu_json_object_get(jfield, femu_slice_from_cstr("fieldPath"));
     if (jfp == NULL || jfp->kind != FEMU_JSON_STRING) return false;
 
-    femu_slice_t os = jop->u.str_val;
-    if (femu_slice_eq(os, femu_slice_from_cstr("LESS_THAN"))) out->fop = FEMU_QOP_LESS_THAN;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("LESS_THAN_OR_EQUAL"))) out->fop = FEMU_QOP_LESS_THAN_OR_EQUAL;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("GREATER_THAN"))) out->fop = FEMU_QOP_GREATER_THAN;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("GREATER_THAN_OR_EQUAL"))) out->fop = FEMU_QOP_GREATER_THAN_OR_EQUAL;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("EQUAL"))) out->fop = FEMU_QOP_EQUAL;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("NOT_EQUAL"))) out->fop = FEMU_QOP_NOT_EQUAL;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("ARRAY_CONTAINS"))) out->fop = FEMU_QOP_ARRAY_CONTAINS;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("IN"))) out->fop = FEMU_QOP_IN;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("ARRAY_CONTAINS_ANY"))) out->fop = FEMU_QOP_ARRAY_CONTAINS_ANY;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("NOT_IN"))) out->fop = FEMU_QOP_NOT_IN;
-    else return false;
+    if (!op || op->number == 0) return false;
+    out->fop = (femu_query_fop_t)op->number;
 
     if (!femu_fs_json_to_value(jval, arena, &out->value) ||
         !fs_query_map_size_valid(jfp->u.str_val, &out->value, arena)) return false;
     out->kind = FEMU_FILTER_FIELD;
     out->field_path = femu_svc_arena_dup(arena, jfp->u.str_val);
+    if (strict && femu_slice_eq(out->field_path, femu_slice_from_cstr("`__name__`")))
+      out->field_path = femu_slice_from_cstr("__name__");
     return true;
   }
 
@@ -3952,8 +4002,8 @@ static bool parse_json_cursor(const femu_json_val_t *jc,
   if (jc == NULL || jc->kind != FEMU_JSON_OBJECT) return false;
   const femu_json_val_t *jvals = femu_json_object_get(jc, femu_slice_from_cstr("values"));
   const femu_json_val_t *jbef = femu_json_object_get(jc, femu_slice_from_cstr("before"));
-  if (jvals == NULL || jvals->kind != FEMU_JSON_ARRAY) return false;
-  size_t cnt = jvals->u.array_val.count;
+  if (jvals != NULL && jvals->kind != FEMU_JSON_ARRAY) return false;
+  size_t cnt = jvals ? jvals->u.array_val.count : 0U;
   femu_value_t *vs = (femu_value_t *)femu_arena_alloc(arena, (cnt == 0U ? 1U : cnt) * sizeof(femu_value_t));
   if (vs == NULL) return false;
   for (size_t i = 0U; i < cnt; i++) {
@@ -4003,7 +4053,7 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
   out->parent_doc = parent_rel;
 
   const femu_json_val_t *jfrom = femu_json_object_get(jsq, femu_slice_from_cstr("from"));
-  if (jfrom != NULL) {
+  if (jfrom != NULL && !(jfrom->kind == FEMU_JSON_ARRAY && jfrom->u.array_val.count == 0U)) {
     if (jfrom->kind == FEMU_JSON_ARRAY && femu_fs_query_cardinality_error(false, jfrom->u.array_val.count))
       return femu_svc_request_refuse(&s_fs_decode_detail, "StructuredQuery.from cannot have more than one collection selector.");
     if (jfrom->kind != FEMU_JSON_ARRAY || jfrom->u.array_val.count != 1U ||
@@ -4039,7 +4089,8 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
       if (oi->kind != FEMU_JSON_OBJECT) return false;
       const femu_json_val_t *jf = femu_json_object_get(oi, femu_slice_from_cstr("field"));
       const femu_json_val_t *jd = femu_json_object_get(oi, femu_slice_from_cstr("direction"));
-      if (jf == NULL || jf->kind != FEMU_JSON_OBJECT) return false;
+      if (jf == NULL) return femu_svc_request_refuse(&s_fs_decode_detail, FS_DECODE_EMPTY_PATH);
+      if (jf->kind != FEMU_JSON_OBJECT) return false;
       const femu_json_val_t *jfp = femu_json_object_get(jf, femu_slice_from_cstr("fieldPath"));
       if (jfp == NULL || jfp->kind != FEMU_JSON_STRING) return false;
       ords[i].field_path = femu_svc_arena_dup(arena, jfp->u.str_val);
@@ -4104,6 +4155,11 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
   const femu_json_val_t *jfn = femu_json_object_get(jsq, femu_slice_from_cstr("findNearest"));
   if (jfn != NULL) {
     if (jfn->kind != FEMU_JSON_OBJECT) return false;
+    if (strict) {
+      if (out->has_limit) return femu_svc_request_refuse(&s_fs_decode_detail, "A query limit cannot be used with FindNearest");
+      if (out->offset) return femu_svc_request_refuse(&s_fs_decode_detail, "A query offset cannot be used with FindNearest");
+      if (jstart || jend) return femu_svc_request_refuse(&s_fs_decode_detail, "A cursor cannot be used with FindNearest");
+    }
     const femu_json_val_t *jvf = femu_json_object_get(jfn, femu_slice_from_cstr("vectorField"));
     const femu_json_val_t *jqv = femu_json_object_get(jfn, femu_slice_from_cstr("queryVector"));
     const femu_json_val_t *jdm = femu_json_object_get(jfn, femu_slice_from_cstr("distanceMeasure"));
@@ -4159,7 +4215,9 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
       double dth = 0.0;
       if (jdth->kind == FEMU_JSON_DOUBLE) dth = jdth->u.double_val;
       else if (jdth->kind == FEMU_JSON_INT64) dth = (double)jdth->u.int64_val;
-      else if (jdth->kind == FEMU_JSON_OBJECT) {
+      else if (jdth->kind == FEMU_JSON_STRING) {
+        if (!femu_parse_f64(jdth->u.str_val.ptr, jdth->u.str_val.len, &dth)) return false;
+      } else if (jdth->kind == FEMU_JSON_OBJECT) {
         const femu_json_val_t *jdv = femu_json_object_get(jdth, femu_slice_from_cstr("value"));
         if (jdv != NULL && jdv->kind == FEMU_JSON_DOUBLE) dth = jdv->u.double_val;
         else if (jdv != NULL && jdv->kind == FEMU_JSON_INT64) dth = (double)jdv->u.int64_val;
@@ -4167,7 +4225,7 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
       } else {
         return false;
       }
-      if (!isfinite(dth)) return false;
+      if (!strict && !isfinite(dth)) return false;
       out->find_nearest.has_distance_threshold = true;
       out->find_nearest.distance_threshold = dth;
     }
@@ -4204,13 +4262,18 @@ static bool parse_json_structured_aggregation_query(const femu_json_val_t *jsaq,
     const femu_json_val_t *jal = femu_json_object_get(ai, femu_slice_from_cstr("alias"));
     if (jal != NULL) {
       if (jal->kind != FEMU_JSON_STRING) return false;
+      if (strict && jal->u.str_val.len > FEMU_MAX_FIELD_NAME_BYTES)
+        return femu_svc_request_refuse(&s_fs_decode_detail, "The property.name is longer than 1500 bytes.");
+      if (strict && jal->u.str_val.len && femu_fs_reserved_name(jal->u.str_val.ptr, jal->u.str_val.len))
+        return femu_svc_request_refuse(&s_fs_decode_detail, fs_fmt(arena, "The property.name \"%.*s\" is reserved.",
+            (int)jal->u.str_val.len, (const char *)jal->u.str_val.ptr));
       out_aggs[i].alias = femu_svc_arena_dup(arena, jal->u.str_val);
     }
     const femu_json_val_t *jcnt = femu_json_object_get(ai, femu_slice_from_cstr("count"));
     const femu_json_val_t *jsum = femu_json_object_get(ai, femu_slice_from_cstr("sum"));
     const femu_json_val_t *javg = femu_json_object_get(ai, femu_slice_from_cstr("avg"));
     uint32_t operation = femu_fs_aggregate_kind(jcnt != NULL, jsum != NULL, javg != NULL);
-    if (operation == 0U) return false;
+    if (operation == 0U) return femu_svc_request_refuse(&s_fs_decode_detail, "Operator field in Aggregation is not set.");
     if (operation == FEMU_AGG_COUNT) {
       if (jcnt->kind != FEMU_JSON_OBJECT) return false;
       out_aggs[i].op = FEMU_AGG_COUNT;
@@ -4234,7 +4297,8 @@ static bool parse_json_structured_aggregation_query(const femu_json_val_t *jsaq,
       const femu_json_val_t *jop_obj = operation == FEMU_AGG_SUM ? jsum : javg;
       if (jop_obj->kind != FEMU_JSON_OBJECT) return false;
       const femu_json_val_t *jf = femu_json_object_get(jop_obj, femu_slice_from_cstr("field"));
-      if (jf == NULL || jf->kind != FEMU_JSON_OBJECT) return false;
+      if (jf == NULL) return femu_svc_request_refuse(&s_fs_decode_detail, FS_DECODE_EMPTY_PATH);
+      if (jf->kind != FEMU_JSON_OBJECT) return false;
       const femu_json_val_t *jfp = femu_json_object_get(jf, femu_slice_from_cstr("fieldPath"));
       if (jfp == NULL || jfp->kind != FEMU_JSON_STRING || jfp->u.str_val.len == 0U) return false;
       out_aggs[i].op = (femu_agg_op_t)operation;

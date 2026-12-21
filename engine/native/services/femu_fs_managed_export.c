@@ -392,9 +392,9 @@ static void me_write_property(me_buf_t *out, femu_slice_t name, const femu_value
     }
     case FEMU_VAL_MAP: {
       me_buf_t nested = {0};
-      me_put_delim(&nested, 13U, NULL, 0U);
-      me_put_delim(&nested, 16U, NULL, 0U);
+      me_put_delim(&nested, 13U, (const uint8_t *)"\x6a\x00\x72\x00", 4U);
       me_write_entity_fields(&nested, v, depth + 1U);
+      me_put_delim(&nested, 16U, NULL, 0U);
       if (nested.oom) out->oom = true;
       me_put_delim(&pv, 3U, nested.p, nested.len);
       me_buf_free(&nested);
@@ -403,14 +403,14 @@ static void me_write_property(me_buf_t *out, femu_slice_t name, const femu_value
     case FEMU_VAL_VECTOR: {
       /* Managed export vector format (reference firestore.rs:733): nested EntityProto with repeated double `__vector__`. */
       me_buf_t nested = {0};
-      me_put_delim(&nested, 13U, NULL, 0U);
-      me_put_delim(&nested, 16U, NULL, 0U);
+      me_put_delim(&nested, 13U, (const uint8_t *)"\x6a\x00\x72\x00", 4U);
       for (size_t i = 0U; i < v->u.vector_val.count; i++) {
         femu_value_t dv;
         dv.kind = FEMU_VAL_DOUBLE;
         dv.u.double_val = v->u.vector_val.dims[i];
         me_write_property(&nested, femu_slice_from_cstr("__vector__"), &dv, true, depth + 1U);
       }
+      me_put_delim(&nested, 16U, NULL, 0U);
       if (nested.oom) out->oom = true;
       me_put_delim(&pv, 3U, nested.p, nested.len);
       me_buf_free(&nested);
@@ -433,8 +433,13 @@ static void me_write_property(me_buf_t *out, femu_slice_t name, const femu_value
 
 static void me_write_entity_fields(me_buf_t *out, const femu_value_t *map_val, unsigned depth) {
   if (map_val == NULL || !femu_fs_schema_walk(map_val->kind, depth)) return;
-  for (size_t i = 0U; i < map_val->u.map_val.count; i++) {
-    me_write_property(out, map_val->u.map_val.entries[i].key, map_val->u.map_val.entries[i].value, false, depth);
+  /* 空配列はフィールド14、その他の値はフィールド15にまとめる。 */
+  for (unsigned pass = 0U; pass < 2U; ++pass) {
+    for (size_t i = 0U; i < map_val->u.map_val.count; i++) {
+      const femu_value_t *value = map_val->u.map_val.entries[i].value;
+      bool empty = value->kind == FEMU_VAL_ARRAY && value->u.array_val.count == 0U;
+      if (empty == (pass == 0U)) me_write_property(out, map_val->u.map_val.entries[i].key, value, false, depth);
+    }
   }
 }
 
@@ -464,8 +469,8 @@ static bool me_encode_entity(const femu_fs_managed_doc_t *doc, femu_slice_t data
     me_put_slice(&key, 23U, database);
   }
   me_put_delim(out, 13U, key.p, key.len);
-  me_put_delim(out, 16U, group.p, group.len);
   me_write_entity_fields(out, &doc->fields_map, 0U);
+  me_put_delim(out, 16U, group.p, group.len);
   bool ok = !path.oom && !group.oom && !key.oom && !out->oom;
   me_buf_free(&path);
   me_buf_free(&group);
