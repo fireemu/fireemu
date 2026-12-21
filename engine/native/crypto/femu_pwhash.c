@@ -943,9 +943,12 @@ static const char *pw_standard_scrypt_spec(const femu_json_val_t *options, femu_
   cost = (uint64_t)v->u.int64_val;
   uint8_t log_n = pw_log2_exact(cost);
   if (log_n == 64U) return "INVALID_HASH_PARAMETER";
-  if (!pw_count_ok(pw_uint_member(options, "blockSize", 0xFFFFFFFFULL, &block_size), block_size) ||
-      !pw_count_ok(pw_uint_member(options, "parallelization", 0xFFFFFFFFULL, &parallelization), parallelization) ||
-      !pw_count_ok(pw_uint_member(options, "dkLen", FEMU_PWHASH_MAX_STANDARD_SCRYPT_DK_LEN, &dk_len), dk_len)) {
+  bool ok_bs = pw_uint_member(options, "blockSize", 0xFFFFFFFFULL, &block_size);
+  bool ok_par = pw_uint_member(options, "parallelization", 0xFFFFFFFFULL, &parallelization);
+  bool ok_dk = pw_uint_member(options, "dkLen", FEMU_PWHASH_MAX_STANDARD_SCRYPT_DK_LEN, &dk_len);
+  if (!pw_count_ok(ok_bs, block_size) ||
+      !pw_count_ok(ok_par, parallelization) ||
+      !pw_count_ok(ok_dk, dk_len)) {
     return "INVALID_HASH_PARAMETER";
   }
   out->algorithm = FEMU_PWHASH_STANDARD_SCRYPT;
@@ -962,11 +965,11 @@ static const char *pw_argon2_spec(const femu_json_val_t *options, femu_arena_t *
                                          "INVALID_ARGON2_PARALLELISM", "INVALID_ARGON2_HASH_LENGTH"};
   uint64_t memory = 0U, iterations = 0U, parallelism = 0U, hash_len = 0U;
   /* The documentation says a hash length of 4 to 1024; production accepted 3 (such a hash never matches). */
-  uint8_t refusal = pw_argon2_refusal(
-      pw_uint_member(params, "memoryCostKib", FEMU_PWHASH_MAX_ARGON2_MEMORY_KIB, &memory), memory,
-      pw_uint_member(params, "iterations", FEMU_PWHASH_MAX_ARGON2_ITERATIONS, &iterations), iterations,
-      pw_uint_member(params, "parallelism", FEMU_PWHASH_MAX_ARGON2_PARALLELISM, &parallelism), parallelism,
-      pw_uint_member(params, "hashLengthBytes", FEMU_PWHASH_MAX_ARGON2_HASH_LEN, &hash_len), hash_len);
+  bool ok_mem = pw_uint_member(params, "memoryCostKib", FEMU_PWHASH_MAX_ARGON2_MEMORY_KIB, &memory);
+  bool ok_iter = pw_uint_member(params, "iterations", FEMU_PWHASH_MAX_ARGON2_ITERATIONS, &iterations);
+  bool ok_par = pw_uint_member(params, "parallelism", FEMU_PWHASH_MAX_ARGON2_PARALLELISM, &parallelism);
+  bool ok_hlen = pw_uint_member(params, "hashLengthBytes", FEMU_PWHASH_MAX_ARGON2_HASH_LEN, &hash_len);
+  uint8_t refusal = pw_argon2_refusal(ok_mem, memory, ok_iter, iterations, ok_par, parallelism, ok_hlen, hash_len);
   if (refusal != 0U) return refusals[refusal];
   static const femu_argon2_variant_t variants[] = {FEMU_ARGON2_ID, FEMU_ARGON2_I, FEMU_ARGON2_D};
   uint8_t type = pw_text_code(pw_member(params, "hashType")); /* 15 ARGON2_ID, 16 ARGON2_I, 17 ARGON2_D */
@@ -1013,27 +1016,32 @@ const char *femu_pwhash_spec_from_options(const femu_json_val_t *options, femu_a
       out->salt_first = pw_order(options, false);
       if (!pw_bytes_member(options, "signerKey", arena, &out->key, &decoded)) return "";
       return pw_hmac_key_missing(out->key.len, out->family == FEMU_PWHASH_FAMILY_SHA512) ? "EMPTY_HASH_KEY" : NULL;
-    case 9U: case 10U: /* PBKDF_SHA1, PBKDF2_SHA256 */
+    case 9U: case 10U: /* PBKDF_SHA1, PBKDF2_SHA256 */ {
       out->algorithm = FEMU_PWHASH_PBKDF;
       out->family = families[code];
-      if (!pw_count_ok(pw_uint_member(options, "rounds", FEMU_PWHASH_MAX_PBKDF_ROUNDS, &n), n)) return "INVALID_HASH_ROUNDS";
+      bool ok_r = pw_uint_member(options, "rounds", FEMU_PWHASH_MAX_PBKDF_ROUNDS, &n);
+      if (!pw_count_ok(ok_r, n)) return "INVALID_HASH_ROUNDS";
       out->rounds = (uint32_t)n;
       return NULL;
-    case 11U: /* SCRYPT */
+    }
+    case 11U: /* SCRYPT */ {
       out->algorithm = FEMU_PWHASH_FIREBASE_SCRYPT;
       if (!pw_bytes_member(options, "signerKey", arena, &out->key, &decoded) ||
           !pw_bytes_member(options, "saltSeparator", arena, &out->separator, &decoded)) {
         return "";
       }
-      if (!pw_count_ok(pw_uint_member(options, "rounds", FEMU_PWHASH_MAX_FIREBASE_SCRYPT_ROUNDS, &n), n)) {
+      bool ok_r = pw_uint_member(options, "rounds", FEMU_PWHASH_MAX_FIREBASE_SCRYPT_ROUNDS, &n);
+      if (!pw_count_ok(ok_r, n)) {
         return "INVALID_HASH_ROUNDS";
       }
       out->rounds = (uint32_t)n;
-      if (!pw_count_ok(pw_uint_member(options, "memoryCost", FEMU_PWHASH_MAX_FIREBASE_SCRYPT_MEMORY_COST, &n), n)) {
+      bool ok_mc = pw_uint_member(options, "memoryCost", FEMU_PWHASH_MAX_FIREBASE_SCRYPT_MEMORY_COST, &n);
+      if (!pw_count_ok(ok_mc, n)) {
         return "INVALID_HASH_MEMORY_COSTS";
       }
       out->memory_cost = (uint8_t)n;
       return NULL;
+    }
     case 12U: return pw_standard_scrypt_spec(options, out); /* STANDARD_SCRYPT */
     case 13U: /* BCRYPT */
       out->algorithm = FEMU_PWHASH_BCRYPT;
