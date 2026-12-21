@@ -10,6 +10,7 @@
 #include "femu_cli_exec.h"
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <sys/resource.h>
 #endif
 #include <inttypes.h>
 #include <limits.h>
@@ -2513,6 +2514,20 @@ static int cmd_test_world_config(int argc, char **argv) {
 int main(int argc, char **argv) {
 #ifdef _WIN32
   if (!femu_win_init()) return 1;
+#else
+  struct rlimit files;
+  if (getrlimit(RLIMIT_NOFILE, &files) == 0) {
+    const rlim_t targets[] = {16384,
+#ifdef OPEN_MAX
+                              OPEN_MAX,
+#endif
+                              10240, 4096, 2048};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+      struct rlimit raised = files;
+      raised.rlim_cur = targets[i] < files.rlim_max ? targets[i] : files.rlim_max;
+      if (raised.rlim_cur > files.rlim_cur && setrlimit(RLIMIT_NOFILE, &raised) == 0) break;
+    }
+  }
 #endif
   if (argc >= 2 && !strcmp(argv[1], "__test-world-config")) return cmd_test_world_config(argc, argv);
   int help = femu_cli_help(argc, argv);

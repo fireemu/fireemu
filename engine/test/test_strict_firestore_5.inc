@@ -1063,6 +1063,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_route(void
   CHECK(sf5_http(&srv, "PATCH", other, NULL, kDoc) == 200U);
   CHECK(sf5_http(&srv, "PATCH", dflt, NULL, kDoc) == 403U);
   /* PICTで生成した4通りを同時に保持し、最後の更新後に全件を照合する。 */
+  for (unsigned i = 0; i < 64; ++i) {
+    char path[96];
+    snprintf(path, sizeof(path), "/emulator/v1/projects/demo-parallel-%u:securityRules", i);
+    CHECK(sf5_http(&srv, "PUT", path, tok, kOpen) == 200U);
+  }
   const char *worker = "/v1/projects/demo-worker/databases/(default)/documents/items/a";
   const char *worker_other = "/v1/projects/demo-worker/databases/other/documents/items/a";
   CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-worker:securityRules", tok, kOpen) == 200U);

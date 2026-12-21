@@ -653,15 +653,18 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_store_for(void) {
     CHECK(t_tok != NULL);
     CHECK(a7_all_ok(a7_surfaces(&a, A7_P, t, t_tok)));
     CHECK(a7_create_u1(&a, A7_P, NULL) == 200U);
-    if (!strict) {
+    {
       CHECK(sac_owner_post(&a.x.e, "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword",
-                           "{\"targetProjectId\":\"" A7_P "\",\"email\":\"u1@example.com\",\"password\":\"password123\"}") == 200U);
+                           "{\"targetProjectId\":\"" A7_P "\",\"email\":\"u1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
       const char *target_token = sa2_member(&a.x.e, "idToken");
       CHECK(target_token != NULL);
       femu_json_val_t claims;
       CHECK(a7_firebase(&a, target_token, &claims) != NULL);
       const femu_json_val_t *aud = femu_json_object_get(&claims, femu_slice_from_cstr("aud"));
       CHECK(aud != NULL && aud->kind == FEMU_JSON_STRING && femu_slice_eq(aud->u.str_val, named));
+      const femu_json_val_t *iss = femu_json_object_get(&claims, femu_slice_from_cstr("iss"));
+      CHECK(iss && iss->kind == FEMU_JSON_STRING &&
+            femu_slice_eq(iss->u.str_val, femu_slice_from_cstr("https://securetoken.google.com/" A7_P)));
     }
     const char *tok = a7_sign_in(&a, A7_P, NULL);
     CHECK(a7_all_ok(a7_surfaces(&a, A7_P, NULL, tok)));

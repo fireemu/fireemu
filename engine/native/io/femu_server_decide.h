@@ -318,6 +318,12 @@ static inline uint64_t srv_or_default(uint64_t configured, uint64_t fallback)
   return fallback;
 }
 
+static inline bool srv_idle_precedes(bool busy, bool selected, uint64_t activity, uint64_t oldest)
+  _ensures(return == (!busy && (!selected || activity < oldest)))
+{
+  return !busy && (!selected || activity < oldest);
+}
+
 /* Whether an accepted connection gets a slot: a free slot exists and its listener has room left. */
 static inline bool srv_accept_admits(bool free_slot, uint64_t in_use, uint64_t quota)
   _ensures(return == (free_slot && in_use < quota))

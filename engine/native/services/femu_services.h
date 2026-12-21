@@ -335,7 +335,7 @@ typedef struct {
 #define FEMU_FS_MAX_DECLARED_DATABASES 16U
 #define FEMU_FS_DATABASE_ID_MAX 64U
 /* The named databases that can hold a ruleset of their own (declared ones and ones loaded at run time). */
-#define FEMU_FS_MAX_DATABASE_RULESETS 32U
+#define FEMU_FS_MAX_DATABASE_RULESETS 512U
 
 /* A named database's own Security Rules (reference adapter-grpc `rules.rs`: `database_rules`, the ones `firebase.json`
  * declares, and `runtime_database_rules`, the ones loaded at run time). `(default)` keeps `active_rules`. */

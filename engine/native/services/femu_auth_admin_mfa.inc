@@ -3868,6 +3868,7 @@ static bool auth_mfa_enrollment_withdraw(femu_services_t *svc,
   const char *refusal = auth_mfa_session(svc, project_id, jb, production, now, arena, &u, &provider);
   if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
   femu_slice_t enrollment_id = auth_str_field(jb, "mfaEnrollmentId");
+  if (production && !enrollment_id.len) return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
   bool dropped = false;
   bool rebuilt = enrollment_id.ptr != NULL && auth_factors_rebuild(&u, enrollment_id, &dropped, NULL, now, arena);
   uint32_t result = femu_auth_mfa_withdraw(enrollment_id.ptr != NULL, rebuilt, dropped);

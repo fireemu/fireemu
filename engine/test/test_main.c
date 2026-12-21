@@ -18348,6 +18348,8 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_phone_second_factor(void) {
   CHECK(al_has(&c, "\"idToken\":\"") && al_has(&c, "\"refreshToken\":\"") && al_has(&c, "\"expiresIn\":\"3600\""));
   CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "idToken", other, sizeof(other)));
   CHECK(strstr(al_token_claims(&arena, other), "sign_in_second_factor") == NULL);
+  CHECK(al_req(&c, false, "POST", kWithdraw, mf_fmt("{\"idToken\":\"%s\",\"mfaEnrollmentId\":\"%s\"}", alice, enrollment)) == 400U);
+  CHECK(al_has(&c, "MFA_ENROLLMENT_NOT_FOUND"));
   CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"alice\"]}") == 200U);
   CHECK(!al_has(&c, "mfaInfo"));
   CHECK(al_req(&c, false, "POST", "/v1/accounts:signInWithPassword",

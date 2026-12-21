@@ -21,7 +21,7 @@
 _Static_assert(FEMU_CEL_VAL_BYTES == 6 && FEMU_CEL_VAL_NAMESPACE == 16 && FEMU_CEL_VAL_HARD_ERR == 18, "CEL kinds used by the trace policy.");
 _Static_assert(FEMU_CEL_METHOD_GET == 0 && FEMU_CEL_METHOD_LIST == 1 && FEMU_CEL_METHOD_CREATE == 2 && FEMU_CEL_METHOD_UPDATE == 3 && FEMU_CEL_METHOD_DELETE == 4, "CEL methods used by the trace policy.");
 _Static_assert(FEMU_CEL_OK == 0 && FEMU_CEL_TRACE_CAPACITY == 100U, "Trace slot sentinel.");
-_Static_assert(FEMU_FS_MAX_DATABASE_RULESETS == 32U && FEMU_STORAGE_RULE_TARGETS == 64U, "Trace sources per service.");
+_Static_assert(FEMU_FS_MAX_DATABASE_RULESETS == 512U && FEMU_STORAGE_RULE_TARGETS == 64U, "Trace sources per service.");
 _Static_assert(FEMU_JSON_NULL == 0 && FEMU_JSON_STRING == 4, "Optional field kinds.");
 _Static_assert(FEMU_SVC_OK == 0 && FEMU_SVC_ERR_INVALID_ARGUMENT == 2 && FEMU_SVC_ERR_PERMISSION_DENIED == 7, "Replay outcomes.");
 

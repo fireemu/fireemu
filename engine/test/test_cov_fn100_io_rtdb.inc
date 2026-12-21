@@ -320,6 +320,12 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_io_headers(void) {
   femu_host_policy_destroy(&dst);
   femu_host_policy_destroy(&src);
 
+  CHECK(!srv_idle_precedes(true, false, 0U, 0U));
+  CHECK(srv_idle_precedes(false, false, UINT64_MAX, 0U));
+  CHECK(srv_idle_precedes(false, true, 1U, 2U));
+  CHECK(!srv_idle_precedes(false, true, 2U, 2U));
+  CHECK(!srv_idle_precedes(false, true, 3U, 2U));
+
   /* srv_clock_resume_refusal */
   CHECK(srv_clock_resume_refusal(false, false, false, false) == 0U);
   CHECK(srv_clock_resume_refusal(true, true, true, true) == 0U);

@@ -997,13 +997,18 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   /* A request for another project a session registered runs in that project's store (`femu_auth_project.c`). */
   /* Resolve an explicit account target before selecting the store, so the account, issuer and audience agree. */
   femu_slice_t target = femu_slice_from_bytes(NULL, 0U);
-  if (svc->profile.kind == FEMU_PROFILE_EMULATOR) {
+  {
     uint8_t codes[8] = {0}, method = 0U;
     size_t at;
     auth_route_codes(rp, codes, &method);
     uint32_t endpoint = femu_auth_account_endpoint(codes, rp->segment_count, method, &at);
     if (at != 0U) target = rp->segments[at];
-    if (endpoint == 1U && req->body.len != 0U && femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
+    bool refresh = rp->custom_method.len == 0U &&
+        (rp->segment_count == 2U || (rp->segment_count == 3U &&
+         femu_slice_eq(rp->segments[0], femu_slice_from_cstr("securetoken.googleapis.com")))) &&
+        femu_slice_eq(rp->segments[rp->segment_count - 2U], femu_slice_from_cstr("v1")) &&
+        femu_slice_eq(rp->segments[rp->segment_count - 1U], femu_slice_from_cstr("token"));
+    if ((endpoint == 1U || refresh) && req->body.len != 0U && femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
       femu_json_val_t body;
       femu_json_err_t err = femu_json_parse(req->body, arena, &body);
       if (err == FEMU_JSON_ERR_OOM) return auth_reply_oom(arena, AUTH_OUT);

@@ -789,6 +789,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
         conn_close(srv, c);
         return;
       }
+      c->last_activity_ms = tx_wait_now_ms();
       c->wpos += (size_t)w;
     }
     c->pending_rest_tx = 0U;
@@ -5172,6 +5173,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
                   c->roff <= c->rcap && c->rlen <= c->rcap - c->roff &&
                   c->rcap - c->roff - c->rlen >= sizeof(tmp);
     ssize_t r = read(c->fd, direct ? c->rbuf + c->roff + c->rlen : tmp, sizeof(tmp));
+    if (r > 0) c->last_activity_ms = tx_wait_now_ms();
     if (r < 0) {
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -5360,10 +5362,19 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
                              : srv->shared_max_conns;
   for (size_t batch = 0U; batch < 16U; batch++) {
     bool remote;
-    int cfd = femu_tcp_accept_nonblocking(listen_fd, &remote);
-    if (cfd < 0) {
-      break;
+    int cfd;
+#ifdef __APPLE__
+    /* Darwin can dequeue the client before reporting EMFILE. Check capacity first. */
+    int probe = dup(listen_fd);
+    if (probe < 0) cfd = -1;
+    else {
+      close(probe);
+      cfd = femu_tcp_accept_nonblocking(listen_fd, &remote);
     }
+#else
+    cfd = femu_tcp_accept_nonblocking(listen_fd, &remote);
+#endif
+    if (cfd < 0 && errno != EMFILE && errno != ENFILE) break;
     femu_conn_t *slot = NULL;
     size_t in_use = 0U;
     for (size_t i = 0U; i < srv->max_conns; i++) {
@@ -5373,12 +5384,44 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
         slot = &srv->conns[i];
       }
     }
-    if (!srv_accept_admits(slot != NULL, in_use, quota)) {
-      close(cfd);
-      continue;
+    if (cfd < 0 || !srv_accept_admits(slot != NULL, in_use, quota)) {
+      femu_conn_t *oldest = NULL;
+      for (size_t i = 0; i < srv->conn_high_water; ++i) {
+        femu_conn_t *c = &srv->conns[i];
+        if (!c->active || (in_use >= quota && c->product_port != product_slot)) continue;
+        bool busy = !c->rbuf || c->rlen || c->wpos != c->wlen || c->pending_rest_tx || c->paused_tx_lock ||
+                    c->paused_fn_proxy || c->paused_await_idle || c->paused_reentrant || c->deferred_control ||
+                    c->hosting_remaining || c->is_websocket || c->rc_stream_active || webchannel_input_paused(c) ||
+                    c->wc_discard_remaining || c->wc_resume_pending || c->close_after_write || c->close_draining ||
+                    c->peer_eof || c->h2_continuation_sid || c->h2_active_rest_stream || c->product;
+        for (size_t j = 0; !busy && j < c->h2_stream_slots; ++j) busy = c->h2_streams[j].active;
+        if (!srv_idle_precedes(busy, oldest != NULL, c->last_activity_ms, oldest ? oldest->last_activity_ms : 0U)) continue;
+#ifndef _WIN32
+        /* Preserve requests already queued in the kernel before this batch of events. */
+        char byte;
+        if (recv(c->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) >= 0 ||
+            (errno != EAGAIN && errno != EWOULDBLOCK)) continue;
+#endif
+        oldest = c;
+      }
+      if (!oldest) {
+        if (cfd >= 0) {
+          close(cfd);
+          continue;
+        }
+#ifndef _WIN32
+        const struct timespec pause = {0, 10000000};
+        (void)nanosleep(&pause, NULL);
+#endif
+        break;
+      }
+      conn_close(srv, oldest);
+      if (cfd < 0) continue;
+      slot = oldest;
     }
     memset(slot, 0, sizeof(*slot));
     slot->active = true;
+    slot->last_activity_ms = tx_wait_now_ms();
     size_t slot_idx = (size_t)(slot - srv->conns);
     if (slot_idx + 1U > srv->conn_high_water) srv->conn_high_water = slot_idx + 1U;
     slot->fd = cfd;

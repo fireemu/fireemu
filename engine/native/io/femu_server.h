@@ -225,6 +225,7 @@ typedef struct {
 
 typedef struct {
   bool active;
+  uint64_t last_activity_ms;
   int fd;
   bool remote_peer;
   bool is_control;
