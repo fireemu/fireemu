@@ -2231,11 +2231,11 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
   if (planning || femu_slice_eq(mtype, femu_slice_from_cstr("hello"))) {
     const femu_json_val_t *jport = femu_json_object_get(&root, femu_slice_from_cstr("httpPort"));
     const femu_json_val_t *jman = femu_json_object_get(&root, femu_slice_from_cstr("manifest"));
-    /* Node omits httpPort when an empty codebase has no HTTP server. */
+    /* Node omits httpPort when the codebase has no HTTP server. */
     const femu_json_val_t zero_port = {.kind = FEMU_JSON_INT64, .u.int64_val = 0};
     if (!rt->is_python && !jport && jman && jman->kind == FEMU_JSON_OBJECT) {
       const femu_json_val_t *functions = femu_json_object_get(jman, femu_slice_from_cstr("functions"));
-      if (functions && functions->kind == FEMU_JSON_ARRAY && !functions->u.array_val.count) jport = &zero_port;
+      if (functions && functions->kind == FEMU_JSON_ARRAY) jport = &zero_port;
     }
     bool port_given = jport && jport->kind == FEMU_JSON_INT64;
     uint32_t serving = femu_fn_rt_hello_port(rt->is_python, jport && jport->kind == FEMU_JSON_NULL, port_given,
@@ -2430,6 +2430,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
       femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
           "warning", marker, rt_log_ms(rt), "functions", NULL, false, NULL});
     } else {
+      if (rt->srv->services.functions_console_active && user && user->kind == FEMU_JSON_BOOL && user->u.bool_val && mptr)
+        fprintf(stderr, "[functions] %.*s\n", (int)mlen, mptr);
       femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
           severity, femu_slice_from_bytes((const uint8_t *)mptr, mlen), rt_log_ms(rt),
           "functions", *fn_name ? fn_name : NULL, user && user->kind == FEMU_JSON_BOOL && user->u.bool_val, fields});

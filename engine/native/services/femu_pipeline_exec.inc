@@ -1120,7 +1120,7 @@ static femu_svc_err_t fs_pipeline_acquire(femu_services_t *svc, femu_slice_t pro
     femu_arena_t *arena, fs_pipeline_tx_t *tx, const femu_cow_btree_t **view, femu_i128_t *instant) {
   if (existing) {
     if (existing->kind != FEMU_JSON_STRING) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    femu_svc_err_t err = fs_decode_rest_transaction(svc, existing->u.str_val, arena, &tx->token);
+    femu_svc_err_t err = fs_decode_rest_transaction(svc, existing->u.str_val, arena, &tx->token, "transaction");
     if (err != FEMU_SVC_OK) return err;
   } else {
     const femu_json_val_t *ro = fs_pipeline_member(options, "readOnly", "read_only");
@@ -1133,7 +1133,7 @@ static femu_svc_err_t fs_pipeline_acquire(femu_services_t *svc, femu_slice_t pro
     if (femu_stage_tx_error(at != NULL, parsed, retry != NULL, retry && retry->kind == FEMU_JSON_STRING))
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     if (retry) {
-      femu_svc_err_t err = fs_decode_rest_transaction(svc, retry->u.str_val, arena, &retry_token);
+      femu_svc_err_t err = fs_decode_rest_transaction(svc, retry->u.str_val, arena, &retry_token, "new_transaction.read_write.retry_transaction");
       if (err != FEMU_SVC_OK) return err;
     }
     femu_svc_err_t err = tx_begin(svc, admin, ro != NULL, proj, db, rw == NULL, at != NULL, stamp, retry_token, now, tx->minted);

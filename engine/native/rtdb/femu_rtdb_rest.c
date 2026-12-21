@@ -736,6 +736,10 @@ static void answer_ordered(rest_call_t *call, const femu_rtdb_json_ordered_t *js
     return;
   }
   if (call->output.has_callback) add_header(response, "X-Content-Type-Options", "nosniff");
+  if (call->output.has_callback && !femu_rtdb_callback_is_safe(call->output.callback.ptr, call->output.callback.len)) {
+    add_header(response, "Cross-Origin-Resource-Policy", "same-origin");
+    add_header(response, "Content-Security-Policy", "sandbox");
+  }
   etag_headers(response, etag);
   bool emit, jsonp, newline;
   response->status = rest_reply(status, call->output.silent, spoken, call->output.has_callback,
@@ -2155,9 +2159,9 @@ static void dispatch(rest_call_t *call) {
     answer_refusal(call->response, &refusal);
     return;
   }
-  /* The reference writes any callback text into the script it answers; this server answers only a name that can
-   * run nothing else. */
-  if (call->output.has_callback && !femu_rtdb_callback_is_safe(call->output.callback.ptr, call->output.callback.len)) {
+  /* Production echoes the callback verbatim. Keep identifier validation in the emulator dialect. */
+  if (!call->db->options.core.production_shapes && call->output.has_callback &&
+      !femu_rtdb_callback_is_safe(call->output.callback.ptr, call->output.callback.len)) {
     answer_error(call->response, 400U, "callback must be a JavaScript identifier path (letters, digits, _, $ and .)");
     return;
   }

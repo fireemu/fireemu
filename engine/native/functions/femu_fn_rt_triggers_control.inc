@@ -410,8 +410,8 @@ static void rt_database_delta(fn_dynbuf_t *out, const femu_rtdb_json_t *old, con
     const femu_rtdb_json_t *left = side != 2U ? a->value : &absent, *right = side != 1U ? b->value : &absent;
     if (side != 2U) i++;
     if (side != 1U) j++;
-    if (strict && femu_fn_rt_bytes_eq(key->key, key->key_len, RT_LIT(".priority"))) continue;
-    if (femu_rtdb_sse_equal(left, right, !strict)) continue;
+    /* Compare priorities in the delta, even though the strict snapshot omits them. */
+    if (femu_rtdb_sse_equal(left, right, true)) continue;
     if (comma) fn_db_puts(out, ",");
     comma = true;
     fn_db_put_json_str(out, (const char *)key->key, key->key_len);

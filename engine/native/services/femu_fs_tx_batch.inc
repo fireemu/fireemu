@@ -1050,12 +1050,21 @@ static void tx_mint_token(const femu_services_t *svc,
   memcpy(out_tok + 24U, mac, 8U);
 }
 
+static femu_tx_entry_t *tx_find_slot(femu_services_t *svc, uint64_t tx_id) {
+  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+    if (femu_fs_tx_slot_matches(svc->txs[i].state, svc->txs[i].tx_id, tx_id)) {
+      return &svc->txs[i];
+    }
+  }
+  return NULL;
+}
+
 static femu_svc_err_t tx_verify_token_header(femu_services_t *svc,
                                              femu_slice_t proj,
                                              femu_slice_t db,
                                              femu_slice_t tok,
                                              uint64_t *out_tx_id,
-                                             uint64_t *out_db_hash64) {
+                                             const femu_i128_t *now) {
   if (!femu_fs_tx_token_kind(tok.len, tok.ptr != NULL)) {
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid transaction.");
   }
@@ -1069,10 +1078,19 @@ static femu_svc_err_t tx_verify_token_header(femu_services_t *svc,
   uint64_t tok_inc = femu_tx_unpack_u64_be(tok.ptr + 16U);
   uint64_t exp_dbh = tx_compute_db_hash64(proj, db);
   bool current = tx_id != 0ULL && tok_dbh == exp_dbh && femu_tx_incarnation_matches(tok_inc, fs_database_generation(svc, proj, db));
+  if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+    femu_tx_entry_t *entry = tx_find_slot(svc, tx_id);
+    if (entry && now && femu_fs_deadline_reached(*now, entry->created_ns, 300000000000ULL))
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid transaction.");
+    if (tok_dbh != exp_dbh) {
+      if (entry && entry->project_hash64 == tx_project_hash(proj))
+        return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid transaction.");
+    }
+  }
   uint32_t status = femu_fs_tx_identity(tx_id, tok_dbh, exp_dbh, current);
   if (status != FEMU_SVC_OK) return (femu_svc_err_t)status;
   *out_tx_id = tx_id;
-  if (out_db_hash64 != NULL) *out_db_hash64 = exp_dbh;
   return FEMU_SVC_OK;
 }
 
@@ -1085,15 +1103,6 @@ static femu_svc_err_t tx_refuse_missing_database_read(femu_services_t *svc, femu
   femu_svc_err_t err = tx_verify_token_header(svc, proj, db, tok, &tx_id, NULL);
   if (err == FEMU_SVC_ERR_INVALID_ARGUMENT) return fs_record_error(svc, err, "Invalid transaction.");
   return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
-}
-
-static femu_tx_entry_t *tx_find_slot(femu_services_t *svc, uint64_t tx_id) {
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
-    if (femu_fs_tx_slot_matches(svc->txs[i].state, svc->txs[i].tx_id, tx_id)) {
-      return &svc->txs[i];
-    }
-  }
-  return NULL;
 }
 
 static bool clone_value_to_arena(const femu_value_t *src, femu_arena_t *dst_arena, femu_value_t *out) {
@@ -1351,7 +1360,10 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
   }
   if (retry_tok.len > 0U) {
     uint64_t retry_id = 0ULL;
-    femu_svc_err_t rve = tx_verify_token_header(svc, proj, db, retry_tok, &retry_id, NULL);
+    femu_svc_err_t rve = tx_verify_token_header(svc, proj, db, retry_tok, &retry_id, &now);
+    femu_tx_entry_t *previous = rve == FEMU_SVC_OK ? tx_find_slot(svc, retry_id) : NULL;
+    if (previous && previous->state == FEMU_TX_SLOT_ACTIVE_RO && svc->profile.kind == FEMU_PROFILE_STRICT)
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cannot retry a read-only transaction");
     if (rve == FEMU_SVC_ERR_INVALID_ARGUMENT) {
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
@@ -1362,7 +1374,8 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
   for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
     femu_tx_entry_t *e = &svc->txs[i];
     uint32_t state = femu_fs_tx_slot_kind(e->state);
-    if (state == 3U && tx_entry_is_expired(now, e->created_ns, e->last_used_ns)) {
+    if (state == 3U && tx_entry_is_expired(now, e->created_ns, e->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
+      e->expired = true;
       tx_slot_release_resources(e);
       e->state = FEMU_TX_SLOT_TERMINATED;
     }
@@ -1385,7 +1398,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
 
   const femu_cow_btree_t *ro_src = NULL;
   femu_i128_t ro_ns = eff_firestore_now(svc, proj, db, now);
-  uint32_t pin = femu_fs_pin_policy(is_read_only, has_read_time);
+  uint32_t pin = femu_fs_pin_policy(is_read_only && (has_read_time || svc->profile.kind != FEMU_PROFILE_STRICT), has_read_time);
   if (pin != 0U) {
     if (pin == 2U) {
       femu_svc_err_t rte = resolve_read_time_tree(svc, proj, db, read_time_ns, now, &ro_src);
@@ -1428,13 +1441,17 @@ static femu_svc_err_t tx_rollback(femu_services_t *svc,
                                   femu_slice_t tok,
                                   femu_i128_t now) {
   uint64_t tx_id = 0ULL;
-  femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tok, &tx_id, NULL);
+  femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tok, &tx_id, &now);
   if (ve != FEMU_SVC_OK) return ve;
   if (tx_was_rolled_back(svc->rolled_back_ids, tx_id)) {
     return FEMU_SVC_OK; /* Idempotent rollback even after 64-slot eviction */
   }
   femu_tx_entry_t *tx = tx_find_slot(svc, tx_id);
-  uint32_t action = femu_fs_rollback_action(tx != NULL, tx != NULL ? tx->state : FEMU_TX_SLOT_FREE, tx != NULL && tx->commit_refused);
+  /* Production accepts rollback after idle expiry until the total lifetime ends. */
+  bool idle_only = tx && svc->profile.kind == FEMU_PROFILE_STRICT &&
+                   !femu_fs_deadline_reached(now, tx->created_ns, 270000000000ULL);
+  uint32_t action = femu_fs_rollback_action(tx != NULL, tx != NULL ? tx->state : FEMU_TX_SLOT_FREE,
+                                           tx && (tx->commit_refused || tx->deadlock_victim || (idle_only && tx->expired)));
   if (action == 1U) {
     /* A rollback of a transaction whose refused commit ended it answers OK (reference P02). */
     tx->commit_refused = false;
@@ -1449,7 +1466,8 @@ static femu_svc_err_t tx_rollback(femu_services_t *svc,
     svc->rolled_back_head = tx_remember_rolled_back(svc->rolled_back_ids, svc->rolled_back_head, tx_id);
     return FEMU_SVC_OK;
   }
-  if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
+  if (!idle_only && tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
+    tx->expired = true;
     tx_slot_release_resources(tx);
     tx->state = FEMU_TX_SLOT_TERMINATED;
     return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
@@ -1469,17 +1487,19 @@ static femu_svc_err_t tx_touch_for_read(femu_services_t *svc,
                                         const femu_cow_btree_t **out_tree,
                                         femu_i128_t *out_read_ns) {
   uint64_t tx_id = 0ULL;
-  femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tok, &tx_id, NULL);
+  femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tok, &tx_id, &now);
   if (ve != FEMU_SVC_OK) return ve;
   femu_tx_entry_t *tx = tx_find_slot(svc, tx_id);
   uint32_t error = femu_fs_read_tx_error(tx != NULL, tx != NULL ? tx->state : FEMU_TX_SLOT_FREE,
                                          tx != NULL && tx->commit_refused, tx != NULL && tx->deadlock_victim);
   if (error == FEMU_SVC_ERR_INVALID_ARGUMENT) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTxGone);
+  if (error == FEMU_SVC_ERR_ABORTED) return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
   if (error != FEMU_SVC_OK) return (femu_svc_err_t)error;
-  if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
+  if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
+    tx->expired = true;
     tx_slot_release_resources(tx);
     tx->state = FEMU_TX_SLOT_TERMINATED;
-    return FEMU_SVC_ERR_ABORTED;
+    return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
   }
   if (!tx->snapshot_pinned) {
     /* Pin the B-tree snapshot at the first read without raising the database's commit floor. */
@@ -1741,7 +1761,8 @@ static femu_svc_err_t tx_lock_check(femu_services_t *svc,
   for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
     femu_tx_entry_t *h = &svc->txs[i];
     if (!femu_fs_tx_holder(h == own, h->state, h->db_hash64, db_hash)) continue;
-    if (tx_entry_is_expired(now, h->created_ns, h->last_used_ns)) {
+    if (tx_entry_is_expired(now, h->created_ns, h->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
+      h->expired = true;
       /* A holder past its budget ends here and frees its locks (reference `prune_transactions`). */
       tx_slot_release_resources(h);
       h->state = FEMU_TX_SLOT_TERMINATED;
@@ -1798,7 +1819,24 @@ typedef struct {
   femu_slice_t retry_tok;
 } parsed_tx_opts_t;
 
-static bool parse_json_tx_options(const femu_json_val_t *jopt,
+static femu_svc_err_t fs_decode_rest_transaction(femu_services_t *svc, femu_slice_t encoded, femu_arena_t *arena,
+                                                 femu_slice_t *out, const char *field) {
+  femu_crypto_err_t decoded = fs_json_bytes_decode(encoded, arena, out);
+  uint32_t outcome = femu_fs_tx_decode(decoded);
+  if (outcome != FEMU_SVC_ERR_INVALID_ARGUMENT) return (femu_svc_err_t)outcome;
+  svc_buf_t message;
+  sbuf_init(&message, arena, 128U);
+  fs_bytes_problem(&message, field, encoded);
+  if (!sbuf_put_byte(&message, 0)) {
+    sbuf_free(&message);
+    return FEMU_SVC_ERR_OOM;
+  }
+  femu_slice_t text;
+  if (!sbuf_finish_arena(&message, &text)) return FEMU_SVC_ERR_OOM;
+  return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, (const char *)text.ptr);
+}
+
+static bool parse_json_tx_options(femu_services_t *svc, const femu_json_val_t *jopt,
                                   bool default_read_only,
                                   femu_arena_t *arena,
                                   parsed_tx_opts_t *out) {
@@ -1830,7 +1868,8 @@ static bool parse_json_tx_options(const femu_json_val_t *jopt,
     uint32_t action = femu_fs_retry_token_action(jret != NULL, jret != NULL && jret->kind == FEMU_JSON_NULL, text,
                                                  text ? jret->u.str_val.len : 0U);
     if (action == 1U) return false;
-    if (action == 2U && fs_json_bytes_decode(jret->u.str_val, arena, &out->retry_tok) != FEMU_CRYPTO_OK) return false;
+    if (action == 2U && fs_decode_rest_transaction(svc, jret->u.str_val, arena, &out->retry_tok,
+        default_read_only ? "new_transaction.read_write.retry_transaction" : "options.read_write.retry_transaction") != FEMU_SVC_OK) return false;
   }
   return true;
 }
@@ -1846,23 +1885,6 @@ typedef struct {
   femu_i128_t read_time;
 } fs_json_read_selector_t;
 
-static femu_svc_err_t fs_decode_rest_transaction(femu_services_t *svc, femu_slice_t encoded, femu_arena_t *arena,
-                                                 femu_slice_t *out) {
-  femu_crypto_err_t decoded = fs_json_bytes_decode(encoded, arena, out);
-  uint32_t outcome = femu_fs_tx_decode(decoded);
-  if (outcome != FEMU_SVC_ERR_INVALID_ARGUMENT) return (femu_svc_err_t)outcome;
-  svc_buf_t message;
-  sbuf_init(&message, arena, 128U);
-  fs_bytes_problem(&message, "transaction", encoded);
-  if (!sbuf_put_byte(&message, 0)) {
-    sbuf_free(&message);
-    return FEMU_SVC_ERR_OOM;
-  }
-  femu_slice_t text;
-  if (!sbuf_finish_arena(&message, &text)) return FEMU_SVC_ERR_OOM;
-  return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, (const char *)text.ptr);
-}
-
 /* Decode the selector without acquiring a transaction or observing the read clock. */
 static femu_svc_err_t fs_parse_json_read_selector(femu_services_t *svc, const femu_json_val_t *jbody,
                                                   femu_arena_t *arena, fs_json_read_selector_t *selector) {
@@ -1874,10 +1896,10 @@ static femu_svc_err_t fs_parse_json_read_selector(femu_services_t *svc, const fe
   selector->kind = (fs_json_read_kind_t)which;
   if (which == FS_READ_TRANSACTION) {
     if (jtx->kind != FEMU_JSON_STRING) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    return fs_decode_rest_transaction(svc, jtx->u.str_val, arena, &selector->transaction);
+    return fs_decode_rest_transaction(svc, jtx->u.str_val, arena, &selector->transaction, "transaction");
   }
   if (which == FS_READ_NEW_TRANSACTION) {
-    return parse_json_tx_options(jntx, true, arena, &selector->new_transaction) ? FEMU_SVC_OK : FEMU_SVC_ERR_INVALID_ARGUMENT;
+    return parse_json_tx_options(svc, jntx, true, arena, &selector->new_transaction) ? FEMU_SVC_OK : FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   if (which == FS_READ_TIME) {
     return jrt->kind == FEMU_JSON_STRING &&
@@ -2120,7 +2142,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   femu_tx_entry_t *tx = NULL;
   if (has_tx) {
     uint64_t tx_id = 0ULL;
-    femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tx_tok, &tx_id, NULL);
+    femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tx_tok, &tx_id, &now);
     if (ve != FEMU_SVC_OK) return ve;
     tx = tx_find_slot(svc, tx_id);
     uint32_t error = femu_fs_read_tx_error(tx != NULL, tx != NULL ? tx->state : FEMU_TX_SLOT_FREE,
@@ -2128,7 +2150,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     if (error == FEMU_SVC_ERR_INVALID_ARGUMENT) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTxGone);
     if (error == FEMU_SVC_ERR_DEADLOCK) return FEMU_SVC_ERR_DEADLOCK;
     if (error != FEMU_SVC_OK) return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
-    if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
+    if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
+      tx->expired = true;
       tx_slot_release_resources(tx);
       tx->state = FEMU_TX_SLOT_TERMINATED;
       return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
@@ -2254,7 +2277,11 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       held_precond_doc = op->doc_name;
     } else if (precondition == 3U) {
       femu_btree_destroy(out_final_tree);
-      if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+      if (tx != NULL) {
+        tx_slot_release_resources(tx);
+        tx->state = FEMU_TX_SLOT_TERMINATED;
+        tx->commit_refused = svc->profile.kind == FEMU_PROFILE_STRICT;
+      }
       return fs_precond_refusal(svc, perr, op->doc_name, arena, out_rest_precond_target);
     }
 
@@ -2497,7 +2524,11 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   }
   if (held_precond != FEMU_SVC_OK) {
     femu_btree_destroy(out_final_tree);
-    if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+    if (tx != NULL) {
+      tx_slot_release_resources(tx);
+      tx->state = FEMU_TX_SLOT_TERMINATED;
+      tx->commit_refused = svc->profile.kind == FEMU_PROFILE_STRICT;
+    }
     return fs_precond_refusal(svc, held_precond, held_precond_doc, arena, out_rest_precond_target);
   }
 

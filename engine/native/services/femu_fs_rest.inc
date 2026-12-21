@@ -2211,7 +2211,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
       const femu_json_val_t *jopt = femu_json_object_get(&fs_body, femu_slice_from_cstr("options"));
       parsed_tx_opts_t opts;
-      if (!parse_json_tx_options(jopt, false, arena, &opts)) {
+      if (!parse_json_tx_options(svc, jopt, false, arena, &opts)) {
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       uint8_t tok32[FEMU_TX_TOKEN_BYTES];
@@ -2246,11 +2246,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
       const femu_json_val_t *jtx = femu_json_object_get(&fs_body, femu_slice_from_cstr("transaction"));
       femu_slice_t tok_raw;
-      if (jtx == NULL || jtx->kind != FEMU_JSON_STRING || jtx->u.str_val.len == 0U ||
-          fs_json_bytes_decode(jtx->u.str_val, arena, &tok_raw) != FEMU_CRYPTO_OK) {
+      if (jtx == NULL || jtx->kind != FEMU_JSON_STRING || jtx->u.str_val.len == 0U) {
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
-      femu_svc_err_t re = tx_rollback(svc, proj, db, tok_raw, now);
+      femu_svc_err_t re = fs_decode_rest_transaction(svc, jtx->u.str_val, arena, &tok_raw, "transaction");
+      if (re == FEMU_SVC_OK) re = tx_rollback(svc, proj, db, tok_raw, now);
       if (re != FEMU_SVC_OK) {
         return reply_svc_err(svc, re, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -2884,8 +2884,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         if (i > 0U) (void)sbuf_put_byte(&rb, ',');
         fs_put_write_result_json(&rb, &staged[i]);
       }
-      if (wcnt > 0U) {
-        (void)sbuf_puts(&rb, "],\"commitTime\":\"");
+      if (wcnt > 0U || svc->profile.kind == FEMU_PROFILE_STRICT) {
+        if (wcnt > 0U) (void)sbuf_puts(&rb, "],");
+        (void)sbuf_puts(&rb, "\"commitTime\":\"");
         (void)sbuf_puts(&rb, ctime);
         (void)sbuf_put_byte(&rb, '"');
       }
@@ -3062,7 +3063,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           }
         } else if (has_q_tx) {
           femu_slice_t tok_raw;
-          femu_svc_err_t err = fs_decode_rest_transaction(svc, q_tx, arena, &tok_raw);
+          femu_svc_err_t err = fs_decode_rest_transaction(svc, q_tx, arena, &tok_raw, "transaction");
           if (err == FEMU_SVC_OK && database_missing) err = tx_refuse_missing_database_read(svc, proj, db, tok_raw);
           if (err == FEMU_SVC_OK && tok_raw.len == 0U) {
             err = fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "missing transaction");

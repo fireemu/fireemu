@@ -20,7 +20,7 @@ static uint32_t svc_err_to_grpc_code(const femu_services_t *svc, femu_svc_err_t 
       break;
     case FEMU_SVC_ERR_RESOURCE_EXHAUSTED: *out_msg = "Resource exhausted"; break;
     case FEMU_SVC_ERR_FAILED_PRECONDITION:*out_msg = fs_err_text(svc, err, "Precondition failed"); break;
-    case FEMU_SVC_ERR_ABORTED:            *out_msg = "Transaction aborted"; break;
+    case FEMU_SVC_ERR_ABORTED:            *out_msg = fs_err_text(svc, err, "Transaction aborted"); break;
     case FEMU_SVC_ERR_CONTENTION:         *out_msg = FS_TX_TOO_MUCH_CONTENTION; break;
     case FEMU_SVC_ERR_DEADLOCK:           *out_msg = FS_TX_CROSS_TRANSACTION_CONTENTION; break;
     case FEMU_SVC_ERR_UNIMPLEMENTED:      *out_msg = "Unimplemented"; break;
@@ -2998,7 +2998,8 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         pb_resp.oom = true;
       }
     }
-    if (wcnt != 0U && !encode_pb_timestamp_msg(&pb_resp, 2U, femu_services_i128_to_ts(commit_ns))) {
+    if ((wcnt != 0U || (svc->profile.kind == FEMU_PROFILE_STRICT && matched_tx && matched_tx->read_performed)) &&
+        !encode_pb_timestamp_msg(&pb_resp, 2U, femu_services_i128_to_ts(commit_ns))) {
       pb_resp.oom = true;
     }
     svc_buf_t wire;

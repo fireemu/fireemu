@@ -240,6 +240,7 @@ typedef struct {
   /* Terminated because its write commit was refused while read-only (strict): reads and commits on it then answer
    * INVALID_ARGUMENT, and a rollback OK (reference `store.rs` `TransactionState::CommitRefused`). */
   bool commit_refused;
+  bool expired; /* An idle timeout still permits rollback until the total deadline. */
   /* While a commit of this transaction waits for another's locks: the request that waits (a
    * server-chosen owner id, never `0`) and the writes it would make. */
   uint64_t wait_owner;
@@ -398,6 +399,7 @@ typedef struct {
   uint8_t observed_limit_warning_count;
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */
   struct femu_log_bus *logging;
+  bool functions_console_active; /* Forward function console output when the CLI is verbose. */
   bool auth_log_action_codes_active; /* True when `auth.logActionCodes` is enabled and `--log-verbosity` is not quiet. */
   bool rules_denial_log_active;      /* True when `rules.denialLog` is `"summary"` and `--log-verbosity` is not quiet. */
   bool auth_clock_frozen;            /* True when daemon clock is frozen (totpCodes.clockRunning = false). */

@@ -22,10 +22,11 @@ static inline bool femu_fs_deadline_reached(femu_i128_t now, femu_i128_t start, 
   return now.hi > start.hi + 1LL || now.lo >= budget - room - 1ULL;
 }
 
-static inline bool tx_entry_is_expired(femu_i128_t now, femu_i128_t created, femu_i128_t used)
-  _ensures(return == (FEMU_FS_DUE(now, created, 270000000000ULL) || FEMU_FS_DUE(now, used, 60000000000ULL)))
+static inline bool tx_entry_is_expired(femu_i128_t now, femu_i128_t created, femu_i128_t used, bool strict)
+  _ensures(return == (FEMU_FS_DUE(now, created, 270000000000ULL) || (strict ? FEMU_FS_DUE(now, used, 120000000000ULL) : FEMU_FS_DUE(now, used, 60000000000ULL))))
 {
   if (femu_fs_deadline_reached(now, created, 270000000000ULL)) return true;
+  if (strict) return femu_fs_deadline_reached(now, used, 120000000000ULL);
   return femu_fs_deadline_reached(now, used, 60000000000ULL);
 }
 

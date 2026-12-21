@@ -2404,6 +2404,7 @@ static int cmd_up(int argc, char **argv) {
   srv.services.fs_lexical_note_pending = true;
   srv.services.fs_sample_seed_set = cfg.has_functions_seed;
   srv.services.fs_sample_seed = cfg.functions_seed;
+  srv.services.functions_console_active = !log_quiet;
   srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
   srv.services.rules_denial_log_active = srv.services.profile.rules_denial_log && !log_quiet;
   if (owned.has_config) {
