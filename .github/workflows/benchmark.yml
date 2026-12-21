@@ -103,19 +103,17 @@ jobs:
           mkdir -p bench-bin
           if [ -f scripts/build-engine.sh ]; then
             bash scripts/build-engine.sh --platform linux-x64 --ui-dist ui/dist --out bench-bin/fireemu
-            engine_kind="c11"
             { echo "engine=c11"; musl-gcc --version | head -n 1; } > bench-bin/toolchain.txt
           else
             cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
             cp target/benchmark/x86_64-unknown-linux-musl/release/fireemu bench-bin/fireemu
-            engine_kind="rust"
             { echo "engine=rust"; rustc --version --verbose; } > bench-bin/toolchain.txt
           fi
           git rev-parse HEAD > bench-bin/commit.txt
           test "$(cat bench-bin/commit.txt)" = "$BUILD_COMMIT"
           node --version >> bench-bin/toolchain.txt
           pnpm --version >> bench-bin/toolchain.txt
-          printf '%s\n' "source_commit=$BUILD_COMMIT" "target=x86_64-unknown-linux-musl" "profile=release" "engine=$engine_kind" > bench-bin/build.txt
+          printf '%s\n' "source_commit=$BUILD_COMMIT" "target=x86_64-unknown-linux-musl" "profile=release" > bench-bin/build.txt
           (cd bench-bin && sha256sum fireemu commit.txt toolchain.txt build.txt > SHA256SUMS)
       - uses: actions/upload-artifact@v7.0.2
         with:
@@ -147,14 +145,14 @@ jobs:
             local directory="$1" expected="$2"
             (cd "$directory" && sha256sum -c SHA256SUMS)
             test "$(cat "$directory/commit.txt")" = "$expected"
-            local engine_line
-            engine_line=$(grep '^engine=' "$directory/build.txt")
-            test "$(cat "$directory/build.txt")" = "$(printf '%s\n' "source_commit=$expected" "target=x86_64-unknown-linux-musl" "profile=release" "$engine_line")"
+            test "$(cat "$directory/build.txt")" = "$(printf '%s\n' "source_commit=$expected" "target=x86_64-unknown-linux-musl" "profile=release")"
           }
           verify_binary bench-bin "$GITHUB_SHA"
           if [ -n "$BASELINE_COMMIT" ]; then
             verify_binary bench-baseline "$BASELINE_COMMIT"
-            if [ "$(head -n 1 bench-bin/toolchain.txt)" = "$(head -n 1 bench-baseline/toolchain.txt)" ]; then
+            t1=$(head -n 1 bench-bin/toolchain.txt)
+            t2=$(head -n 1 bench-baseline/toolchain.txt)
+            if [ "$t1" != "engine=c11" ] || [ "$t2" != "engine=rust" ]; then
               cmp bench-bin/toolchain.txt bench-baseline/toolchain.txt
             fi
           fi
