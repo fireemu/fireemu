@@ -161,11 +161,27 @@ static bool probe(const char *program, bool feature, char *out, char *error) {
 #endif
   char *const args[] = {(char *)program, feature ? "-p" : "--version",
                         feature ? "String(process.features?.require_module === true)" : NULL, NULL};
-  char *const env[] = {NULL};
 #ifdef _WIN32
+  /* Windows V8/libuv aborts (exit 134) without SystemRoot/WINDIR; keep NODE_OPTIONS stripped. */
+  char env_buf[3][PATH_MAX + 32];
+  char *env[4];
+  size_t env_n = 0;
+  static const char *const win_keys[3] = {"SystemRoot", "WINDIR", "SYSTEMDRIVE"};
+  for (size_t k = 0; k < 3; k++) {
+    const char *v = getenv(win_keys[k]);
+    if (v && v[0]) {
+      int n = snprintf(env_buf[env_n], sizeof(env_buf[env_n]), "%s=%s", win_keys[k], v);
+      if (n > 0 && (size_t)n < sizeof(env_buf[env_n])) {
+        env[env_n] = env_buf[env_n];
+        env_n++;
+      }
+    }
+  }
+  env[env_n] = NULL;
   pid = femu_win_spawn(program, args, env, NULL, -1, fd[1], -1);
   int err = pid < 0 ? errno : 0;
 #else
+  char *const env[] = {NULL};
   int err = posix_spawn_file_actions_init(&actions);
   if (!err) {
     err = posix_spawnattr_init(&attributes);
