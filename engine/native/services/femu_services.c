@@ -2899,7 +2899,9 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
                                   femu_arena_t *arena,
                                   femu_slice_t *out_name,
                                   femu_value_t *out_fields_map,
-                                  bool *out_oom) {
+                                  bool *out_oom,
+                                  const femu_slice_t *wanted,
+                                  size_t wanted_count, bool borrow) {
   if (out_oom != NULL) *out_oom = false;
   if (out_name != NULL) *out_name = femu_slice_from_bytes(NULL, 0U);
   memset(out_fields_map, 0, sizeof(*out_fields_map));
@@ -2907,8 +2909,9 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
   uint32_t lim = 0U;
   if (!femu_tail_pb_doc_limit_u32(pb_buf.len, &lim)) return false;
 
-  /* Copy `pb_buf` into `arena` once so all zero-copy slices inside `out_fields_map` live in `arena` */
-  femu_slice_t owned_pb = femu_svc_arena_dup(arena, pb_buf);
+  /* Borrow only when the caller consumes every slice within the immutable read snapshot. */
+  if (wanted && !wanted_count) return true;
+  femu_slice_t owned_pb = borrow ? pb_buf : femu_svc_arena_dup(arena, pb_buf);
   if (pb_buf.len > 0U && owned_pb.ptr == NULL) {
     if (out_oom != NULL) *out_oom = true;
     return false;
@@ -2951,6 +2954,8 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
     }
   }
 
+  /* FPB2 map keys are unique. The insertion check below also bounds malformed stored rows. */
+  if (wanted && wanted_count < entry_cnt) entry_cnt = wanted_count;
   uint32_t plan = femu_svc_collection_plan(entry_cnt, true, SIZE_MAX / sizeof(femu_value_t), SIZE_MAX / sizeof(femu_map_entry_t));
   if (plan == 0U) return true;
   if (plan == 2U) {
@@ -3014,11 +3019,26 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
         }
       }
 
-      if (!has_val || femu_firestore_validate_field_name(kslice, false) != FEMU_PATH_OK) {
+      if (!has_val || (parse_doc_name && femu_firestore_validate_field_name(kslice, false) != FEMU_PATH_OK)) {
         return false;
       }
-      femu_value_t decoded_v;
-      femu_codec_err_t cerr = fs_decode_pb_value(vslice, arena, &decoded_v);
+      if (wanted) {
+        size_t i = 0U;
+        while (i < wanted_count && !femu_slice_eq(wanted[i], kslice)) i++;
+        if (i == wanted_count) continue;
+      }
+      femu_value_t decoded_v = {0};
+      femu_codec_err_t cerr = FEMU_CODEC_OK;
+      /* FPB2 emits a single canonical string tag. Keep the checked length and fall back on any other encoding. */
+      uint32_t first = 0U, last = 0U;
+      if (!parse_doc_name && vslice.len >= 3U && vslice.ptr[0] == 0x8aU && vslice.ptr[1] == 1U &&
+          FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)vslice.ptr, (uint32_t)vslice.len, 2U,
+                                      (uint32_t)vslice.len, &first, &last) == 0U && last == vslice.len) {
+        decoded_v.kind = FEMU_VAL_STRING;
+        decoded_v.u.slice_val = femu_slice_from_bytes(vslice.ptr + first, last - first);
+      } else {
+        cerr = fs_decode_pb_value(vslice, arena, &decoded_v);
+      }
       uint32_t dstat = femu_tail_pb_entry_decode_status((uint32_t)cerr, (uint32_t)FEMU_CODEC_OK, (uint32_t)FEMU_CODEC_ERR_OOM);
       if (dstat != 0U) {
         if (dstat == 2U && out_oom != NULL) *out_oom = true;
@@ -3064,7 +3084,7 @@ bool femu_fs_pb_to_doc_fields(femu_slice_t doc_pb,
                               femu_arena_t *arena,
                               femu_slice_t *out_name,
                               femu_value_t *out_fields_map) {
-  return decode_pb_doc_entries(doc_pb, 2U, true, arena, out_name, out_fields_map, NULL);
+  return decode_pb_doc_entries(doc_pb, 2U, true, arena, out_name, out_fields_map, NULL, NULL, 0U, false);
 }
 
 /* --- Stored Document Load / Save + Security Rules Bridge --- */
@@ -3087,7 +3107,7 @@ static bool decode_stored_doc_bytes_ex(femu_slice_t doc_name,
     femu_svc_read_stamp(raw.ptr, 16U, (uint8_t *)&out_doc->update_time.seconds, (uint8_t *)&out_doc->update_time.nanos);
     femu_slice_t pb_tail = femu_slice_from_bytes(raw.ptr + 28U, raw.len - 28U);
     if (format == 2U) {
-      return decode_pb_doc_entries(pb_tail, 1U, false, arena, NULL, &out_doc->fields_map, out_oom);
+      return decode_pb_doc_entries(pb_tail, 1U, false, arena, NULL, &out_doc->fields_map, out_oom, NULL, 0U, false);
     }
     femu_slice_t pb_body = femu_svc_arena_dup(arena, pb_tail);
     if (pb_tail.len > 0U && pb_body.ptr == NULL) {

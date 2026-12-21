@@ -3370,8 +3370,9 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_fs_doc_t *docs = NULL;
     size_t dcnt = 0U;
     size_t skipped = 0U;
-    femu_svc_err_t qerr = femu_fs_run_query_ex(
-        svc, proj, db, &sq, rtree, true, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped);
+    femu_svc_err_t qerr = fs_consume_query(
+        svc, proj, db, &sq, rtree, true, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped,
+        false, sq.order_count, false, rtx == NULL && explain == FS_EXPLAIN_NONE);
     if (qerr != FEMU_SVC_OK) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, qerr, out_grpc_msg);
@@ -3446,16 +3447,19 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       sbuf_free(&hb);
     }
 
+    femu_arena_t row_arena;
+    bool scratch = dcnt && femu_arena_init(&row_arena, 4096U);
     for (size_t i = 0U; i < dcnt; i++) {
       femu_slice_t doc_pb;
       svc_buf_t row_pb;
       sbuf_init(&row_pb, arena, 128U);
       if (femu_fs_grpc_query_metrics(explain == FS_EXPLAIN_ANALYZE, i + 1U, dcnt)) fs_explain_put_pb(&row_pb, 11U, &metrics);
-      if (row_pb.oom || !femu_fs_doc_to_pb(&docs[i], NULL, arena, &doc_pb) ||
+      if (row_pb.oom || !femu_fs_doc_to_pb(&docs[i], NULL, scratch ? &row_arena : arena, &doc_pb) ||
           !sbuf_put_tag_len(&row_pb, 1U, doc_pb.len) ||
           !sbuf_put(&row_pb, doc_pb.ptr, doc_pb.len) ||
           !encode_pb_timestamp_msg(&row_pb, 3U, out_rts) ||
           !sbuf_put_grpc_frame(&wire, row_pb.buf, row_pb.len)) {
+        if (scratch) femu_arena_destroy(&row_arena);
         sbuf_free(&row_pb);
         sbuf_free(&wire);
         if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
@@ -3464,7 +3468,9 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         return true;
       }
       sbuf_free(&row_pb);
+      if (scratch) femu_arena_reset_state(&row_arena);
     }
+    if (scratch) femu_arena_destroy(&row_arena);
 
     if (!sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);

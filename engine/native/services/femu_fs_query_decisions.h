@@ -109,6 +109,13 @@ static inline bool femu_fs_query_cursor_allows(int32_t cmp, bool start, bool bef
   return before ? cmp < 0 : cmp <= 0;
 }
 
+/* Bits 0 and 1 select the lower endpoint and inclusion respectively. */
+static inline uint32_t femu_fs_query_endpoint(bool start, bool before, bool descending)
+  _ensures(return == ((start != descending ? 1 : 0) + (start == before ? 2 : 0)))
+{
+  return (start != descending ? 1U : 0U) + (start == before ? 2U : 0U);
+}
+
 /* Proof group: scope */
 
 /* The start of the last segment in s[0,n), or zero when there is no slash. */

@@ -1295,7 +1295,7 @@ static femu_svc_err_t compute_query_tree_digest(femu_services_t *svc,
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
   femu_svc_err_t qerr = fs_consume_query(
-      svc, proj, db, sq, tree, false, NULL, true, now, scratch_arena, &docs, &dcnt, NULL, false, 0U, true);
+      svc, proj, db, sq, tree, false, NULL, true, now, scratch_arena, &docs, &dcnt, NULL, false, 0U, true, false);
   if (qerr != FEMU_SVC_OK) {
     return qerr;
   }
