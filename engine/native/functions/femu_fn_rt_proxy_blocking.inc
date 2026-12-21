@@ -591,8 +591,13 @@ static const femu_fn_def_t *rt_find_http_def(const femu_fn_registry_t *reg,
   return NULL;
 }
 
+static femu_scheduler_overlap_t rt_scheduler_overlap(const femu_fn_runtime_t *rt);
+static bool rt_schedule_rejects_overlap(femu_fn_runtime_t *rt, const femu_fn_def_t *def, femu_scheduler_overlap_t overlap);
+static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt, const femu_fn_def_t *def,
+                                    femu_fn_schedule_time_t schedule, femu_ps_error_t *refusal);
+
 /* HTTPで呼べる関数をリージョン別にマニフェスト順で表示する。 */
-static void rt_append_trigger_keys(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
+static void rt_append_trigger_keys(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool schedules) {
   const femu_fn_registry_t *reg = &rt->registry;
   bool first = true;
   for (uint32_t r = 0U; r < reg->count; r++) {
@@ -604,12 +609,14 @@ static void rt_append_trigger_keys(const femu_fn_runtime_t *rt, fn_dynbuf_t *out
     if (seen_before) continue;
     for (uint32_t i = r; i < reg->count; i++) {
       const femu_fn_def_t *d = &reg->defs[i];
-      if (!femu_fn_rt_is_http(d->kind) || strcmp(d->region, region) != 0) continue;
+      bool schedule = schedules && d->kind == FEMU_FN_TRIG_SCHEDULE;
+      if ((!schedule && !femu_fn_rt_is_http(d->kind)) || strcmp(d->region, region) != 0) continue;
       if (!first) fn_db_puts(out, ", ");
       first = false;
       fn_db_puts(out, d->region);
       fn_db_puts(out, "-");
       fn_db_puts(out, d->name);
+      if (schedule) fn_db_printf(out, "-%" PRIu64, rt->sources[rt->owner[i]].revision);
     }
   }
 }
@@ -865,6 +872,26 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     return;
   }
   const femu_fn_def_t *def = rt_find_http_def(&rt->registry, route_region, route_function);
+  bool schedules = !rt->srv->services.profile.production_exact && femu_ps_port_service(rt->srv) == NULL;
+  bool scheduled = false;
+  if (!def) {
+    for (uint32_t i = 0U; i < rt->registry.count; i++) {
+      const femu_fn_def_t *candidate = &rt->registry.defs[i];
+      if (candidate->kind != FEMU_FN_TRIG_SCHEDULE || !femu_slice_eq(route_region, femu_slice_from_cstr(candidate->region))) continue;
+      char key[sizeof(candidate->name) + 21U];
+      int n = snprintf(key, sizeof(key), "%s-%" PRIu64, candidate->name, rt->sources[rt->owner[i]].revision);
+      bool indexed = femu_fn_rt_printed(n, sizeof(key)) && femu_slice_eq(route_function, femu_slice_from_cstr(key));
+      if (schedules && indexed) {
+        if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
+          rt_send_http_text(rt, client_conn, 405U, "Method Not Allowed", "text/plain", "", 0U, ka);
+          return;
+        }
+        def = candidate;
+        break;
+      }
+      if (!schedules && (indexed || femu_slice_eq(route_function, femu_slice_from_cstr(candidate->name)))) scheduled = true;
+    }
+  }
   if (!def) {
     fn_dynbuf_t sentence;
     fn_db_init(&sentence, 256U);
@@ -872,19 +899,10 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     fn_db_append(&sentence, (const char *)route_region.ptr, route_region.len);
     fn_db_puts(&sentence, "-");
     fn_db_append(&sentence, (const char *)route_function.ptr, route_function.len);
-    bool scheduled = false;
-    for (uint32_t i = 0U; i < rt->registry.count && !scheduled; i++) {
-      const femu_fn_def_t *d = &rt->registry.defs[i];
-      if (d->kind != FEMU_FN_TRIG_SCHEDULE || !femu_slice_eq(route_region, femu_slice_from_cstr(d->region))) continue;
-      char key[sizeof(d->name) + 21U];
-      int n = snprintf(key, sizeof(key), "%s-%" PRIu64, d->name, rt->sources[rt->owner[i]].revision);
-      scheduled = femu_slice_eq(route_function, femu_slice_from_cstr(d->name)) ||
-                  (femu_fn_rt_printed(n, sizeof(key)) && femu_slice_eq(route_function, femu_slice_from_cstr(key)));
-    }
     fn_db_puts(&sentence, scheduled
         ? " is a scheduled function. Trigger it when due via POST /v1/sessions/default/clock:runDue. The valid functions are: "
         : " does not exist, valid functions are: ");
-    rt_append_trigger_keys(rt, &sentence);
+    rt_append_trigger_keys(rt, &sentence, schedules);
     if (sentence.oom) {
       femu_server_send_conn_json(
           rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
@@ -975,6 +993,14 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
                         sizeof(k_invoker_unauth) - 1U, ka);
       return;
     }
+  }
+  if (def->kind == FEMU_FN_TRIG_SCHEDULE) {
+    femu_arena_destroy(&arena);
+    femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+    bool ok = !rt_schedule_rejects_overlap(rt, def, rt_scheduler_overlap(rt)) &&
+              rt_enqueue_schedule_run(rt, def, femu_fn_clock_manual(now), NULL);
+    rt_send_http_text(rt, client_conn, ok ? 200U : 500U, ok ? "OK" : "Internal Server Error", "text/plain", "", 0U, ka);
+    return;
   }
   /* Reference `http.rs` `respond`: a second-generation callable streams for exactly `Accept: text/event-stream`
    * (never its CORS preflight), a second-generation HTTP function for any caller that accepts an event stream. */

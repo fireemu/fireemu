@@ -533,6 +533,8 @@ typedef struct {
   /* The named Firestore databases that exist without a request having created them (reference `local.rs`
    * `declared_databases`): the configuration's, or ones a create path brought into being. `(default)` always
    * exists; under the strict profile every other database answers NOT_FOUND until it is declared here. */
+  bool auth_raw_token_noted;
+  femu_cow_btree_t fs_noted_databases;
   size_t fs_declared_db_count;
   uint8_t fs_declared_db_len[FEMU_FS_MAX_DECLARED_DATABASES];
   size_t fs_declared_db_capacity;

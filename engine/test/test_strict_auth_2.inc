@@ -670,7 +670,25 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_custom_token(void) {
                                           : (production ? "INVALID_CUSTOM_TOKEN" : "INVALID_CUSTOM_TOKEN : Invalid assertion format")));
       CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, ""), production ? format : "MISSING_CUSTOM_TOKEN"));
       CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithCustomToken", "{\"token\":7}"), "MISSING_CUSTOM_TOKEN"));
+      CHECK(sa2_refused_with(&e, sac_client(&e, "update", "{}"), "INVALID_REQ_TYPE : Unsupported request parameters."));
+      CHECK(sa2_refused_with(&e, sac_client(&e, "update", "{\"oobCode\":\"\"}"), "INVALID_OOB_CODE"));
+      FILE *notes = tmpfile();
+      int saved = dup(STDERR_FILENO);
+      CHECK(notes != NULL && saved >= 0 && dup2(fileno(notes), STDERR_FILENO) >= 0);
+      if (strict) CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, "   "), trusted == 1 ? format : "INVALID_CUSTOM_TOKEN"));
       st = sa2_custom_sign_in(&e, "{\\\"uid\\\":\\\"json-user\\\"}");
+      if (production) {
+        CHECK(sa2_refused_with(&e, st, trusted == 1 ? format : "INVALID_CUSTOM_TOKEN"));
+        st = sa2_custom_sign_in(&e, "{\\\"uid\\\":\\\"json-user\\\"}");
+      }
+      fflush(stderr);
+      CHECK(dup2(saved, STDERR_FILENO) >= 0);
+      close(saved);
+      rewind(notes);
+      char line[512];
+      if (strict) CHECK(fgets(line, sizeof(line), notes) && strstr(line, "note: auth:") && strstr(line, "--profile emulator"));
+      CHECK(fgets(line, sizeof(line), notes) == NULL);
+      fclose(notes);
       if (production) {
         CHECK(sa2_refused_with(&e, st, trusted == 1 ? format : "INVALID_CUSTOM_TOKEN"));
       } else {

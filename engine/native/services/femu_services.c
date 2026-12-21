@@ -744,6 +744,7 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   }
   svc->firestore_store = firestore_store;
   femu_btree_init(&svc->auth_store);
+  femu_btree_init(&svc->fs_noted_databases);
   femu_btree_init(&svc->storage_store);
   svc->next_uid_seq = 1ULL;
   svc->next_oob_seq = 1ULL;
@@ -961,6 +962,7 @@ void femu_services_destroy(femu_services_t *svc) {
     svc->snap_fs_timelines[i] = NULL;
   }
   femu_btree_destroy(&svc->auth_store);
+  femu_btree_destroy(&svc->fs_noted_databases);
   femu_btree_destroy(&svc->storage_store);
   if (svc->active_rules != NULL) {
     femu_cel_destroy(svc->active_rules);

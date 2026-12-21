@@ -3124,7 +3124,7 @@ static const char *auth_custom_token_payload(const femu_services_t *svc,
   bool decoded = auth_decode_unsigned_jwt(token, arena, out_payload);
   size_t start = !decoded && !signers && token.len > 0U ? femu_auth_token_start(token.ptr, token.len) : token.len;
   uint32_t route = femu_auth_custom_route(decoded, allow_unsigned, production, signers,
-                                          start < token.len && token.ptr[start] == (uint8_t)'{');
+                                          token.len > 0U && femu_auth_json_prefix(token.ptr, token.len, start));
   if (route == 1U) {
     if (!production) {
       const femu_json_val_t *aud = femu_json_object_get(out_payload, femu_slice_from_cstr("aud"));
@@ -3274,6 +3274,14 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
   if (input == 1U) refusal = "MISSING_CUSTOM_TOKEN";
   else if (input == 2U) refusal = kAuthAssertionFormat;
   else refusal = auth_custom_token_payload(svc, jtoken->u.str_val, project_id, production, false, arena, &payload, &jwt);
+  if (refusal != NULL && text && svc->profile.kind == FEMU_PROFILE_STRICT && !svc->auth_raw_token_noted) {
+    femu_slice_t token = jtoken->u.str_val;
+    size_t start = token.len ? femu_auth_token_start(token.ptr, token.len) : 0U;
+    if (token.len > 0U && femu_auth_json_prefix(token.ptr, token.len, start)) {
+      svc->auth_raw_token_noted = true;
+      fprintf(stderr, "note: auth: raw JSON custom tokens are an emulator convenience. Use a JWT (unsigned if enabled) or --profile emulator.\n");
+    }
+  }
   if (refusal == NULL && production && jwt) {
     refusal = auth_custom_token_time_refusal(svc, &payload, now, claims_refusal, sizeof(claims_refusal));
   }

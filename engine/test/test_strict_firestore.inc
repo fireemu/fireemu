@@ -204,6 +204,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_implicit_database(void) {
     sf_ctx_t c;
     sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
     femu_slice_t rb;
+    FILE *notes = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    CHECK(notes != NULL && saved >= 0 && dup2(fileno(notes), STDERR_FILENO) >= 0);
     const char *named = "/v1/projects/p1/databases/named-db/documents";
     char path[256];
     snprintf(path, sizeof(path), "%s/c/a", named);
@@ -263,6 +266,17 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_implicit_database(void) {
     /* Another undeclared id is still refused. */
     CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/other-db/documents/c/a", &msg) == 5U);
     CHECK(msg != NULL && (strncmp(msg, "The database other-db does not exist for project p1 ", 52U) == 0) == (strict != 0));
+    fflush(stderr);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    rewind(notes);
+    char line[512];
+    if (strict) {
+      CHECK(fgets(line, sizeof(line), notes) && strstr(line, "note: firestore:") && strstr(line, "named-db"));
+      CHECK(fgets(line, sizeof(line), notes) && strstr(line, "note: firestore:") && strstr(line, "other-db"));
+    }
+    CHECK(fgets(line, sizeof(line), notes) == NULL);
+    fclose(notes);
     /* Declarations are ids: an invalid one is refused, and the table is bounded. */
     CHECK(!femu_services_declare_database(&c.svc, femu_slice_from_cstr("Bad_Id")));
     CHECK(!femu_services_declare_database(&c.svc, femu_slice_from_cstr("")));
