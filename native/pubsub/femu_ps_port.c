@@ -9,8 +9,7 @@
 #include "femu_ps_clock_poll.h"
 #include "femu_ps_grpc.h"
 #include "femu_ps_grpc_rules.h"
-#include "femu_ps_numbers.h"
-#include "femu_ps_port_rules.h"
+#include "femu_ps_port_values.h"
 #include "femu_ps_rest.h"
 #include "femu_ps_pusher.h"
 #include "femu_ps_stream.h"
@@ -78,10 +77,6 @@ static uint64_t monotonic_ns(void) {
   struct timespec ts;
   (void)clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static int64_t i128_to_i64(femu_i128_t v) {
-  return femu_ps_i128_clamp(v.hi, v.lo);
 }
 
 /* One reading of the server's clocks. */
@@ -291,10 +286,6 @@ static bool held_add(ps_port_t *port, held_pull_t *h) {
 static void held_remove(ps_port_t *port, size_t index) {
   held_free(port->held[index]);
   port->held[index] = port->held[--port->held_count];
-}
-
-static bool same_conn(femu_conn_ref_t a, femu_conn_ref_t b) {
-  return femu_ps_same_conn(a.index, a.gen, b.index, b.gen);
 }
 
 /* --- gRPC --- */
@@ -584,10 +575,6 @@ static bool ps_neg_parse_sub_path(femu_slice_t path, femu_slice_t query, femu_sl
   *out_proj = femu_slice_from_bytes(path.ptr + 13U, sl - 13U);
   *out_id = femu_slice_from_bytes(path.ptr + sl + 15U, path.len - sl - 15U);
   return true;
-}
-
-static bool ps_neg_alive(int64_t armed_at_ns, int64_t now_ns) {
-  return femu_ps_neg_alive(armed_at_ns, now_ns);
 }
 
 static void ps_neg_prune(ps_port_t *port, int64_t now_ns) {

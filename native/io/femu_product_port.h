@@ -1,6 +1,7 @@
 #ifndef FEMU_PRODUCT_PORT_H
 #define FEMU_PRODUCT_PORT_H
 
+#include "femu_conn_ref.h"
 #include "femu_product_stream_policy.h"
 
 /* Product ports: the plumbing a product with its own port (Realtime Database on 9000, Pub/Sub on 8085) needs and the
@@ -38,11 +39,6 @@
 #define FEMU_PRODUCT_DEFAULT_HOLD_MS 90000U
 /* What a connection may queue for its client before it is closed as too slow. */
 #define FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES (64U * 1024U * 1024U)
-
-typedef struct {
-  uint32_t index;
-  uint64_t gen;
-} femu_conn_ref_t;
 
 typedef enum {
   FEMU_PRODUCT_REPLIED = 0, /* a whole answer was sent (`femu_product_reply`); the next request is read */
