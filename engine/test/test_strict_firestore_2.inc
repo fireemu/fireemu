@@ -59,13 +59,17 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void
   CHECK(fb.functions_source[0] == '\0' && notes[0] == '\0');
 
   /* `index` is read where `indexes` is absent; `indexes` wins when both are there. An absolute path stands. */
+  free(fb.databases);
   CHECK(sf2_parse("{\"firestore\":{\"index\":\"/abs/i.json\"}}", ".", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(fb.databases[0].indexes, "/abs/i.json") == 0 && fb.databases[0].rules[0] == '\0');
+  free(fb.databases);
   CHECK(sf2_parse("{\"firestore\":{\"index\":\"a.json\",\"indexes\":\"b.json\"}}", ".", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(fb.databases[0].indexes, "./b.json") == 0);
+  free(fb.databases);
   /* A base with a trailing slash is not doubled. */
   CHECK(sf2_parse("{\"firestore\":{\"rules\":\"r\"}}", "/p/", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(fb.databases[0].rules, "/p/r") == 0);
+  free(fb.databases);
 
   /* The array form: each entry declares its database with its own rules and index file. */
   notes[0] = '\0';
@@ -81,9 +85,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void
   CHECK(femu_firebase_json_database(&fb, "other") == &fb.databases[2]);
   CHECK(femu_firebase_json_database(&fb, "absent") == NULL);
   CHECK(strcmp(notes, "") == 0); /* a named entry's rules are its database's own (`femu_cli up` loads them) */
+  free(fb.databases);
   /* An entry without `database` is the default database; an empty array declares nothing. */
   CHECK(sf2_parse("{\"firestore\":[{\"rules\":\"r\"}]}", "/w", &fb, notes, err, sizeof(err)));
   CHECK(fb.database_count == 1U && strcmp(fb.databases[0].database, "(default)") == 0);
+  free(fb.databases);
   CHECK(sf2_parse("{\"firestore\":[]}", "/w", &fb, notes, err, sizeof(err)));
   CHECK(fb.database_count == 0U);
 
@@ -204,12 +210,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_refusals(vo
   {
     femu_firebase_json_t fb;
     char err[256] = {0};
-    char doc[2400];
+    char doc[4096];
     char longname[1100];
     memset(longname, 'a', 1020U);
     longname[1020] = '\0';
     snprintf(doc, sizeof(doc), "{\"firestore\":{\"rules\":\"%s\"}}", longname);
     CHECK(femu_firebase_json_parse(femu_slice_from_cstr(doc), "firebase.json", "/", &fb, NULL, NULL, err, sizeof(err)));
+    free(fb.databases);
     CHECK(!femu_firebase_json_parse(femu_slice_from_cstr(doc), "firebase.json", "/abcd", &fb, NULL, NULL, err, sizeof(err)));
     CHECK(strcmp(err, "firebase.json: firestore.rules is longer than 1023 bytes") == 0);
     size_t n = (size_t)snprintf(doc, sizeof(doc), "{\"firestore\":[{}");
@@ -217,9 +224,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_refusals(vo
     snprintf(doc + n, sizeof(doc) - n, "]}");
     CHECK(femu_firebase_json_parse(femu_slice_from_cstr(doc), "firebase.json", "/", &fb, NULL, NULL, err, sizeof(err)));
     CHECK(fb.database_count == FEMU_FIREBASE_JSON_MAX_DATABASES);
-    snprintf(doc + n, sizeof(doc) - n, ",{\"database\":\"db-99\"}]}");
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    CHECK(femu_firebase_json_declare(&fb, &c.svc, err, sizeof(err)));
+    CHECK(c.svc.fs_declared_db_count == 100U);
+    sf_close(&c);
+    free(fb.databases);
+    snprintf(doc + n, sizeof(doc) - n, ",{\"database\":\"db-101\"}]}");
     CHECK(!femu_firebase_json_parse(femu_slice_from_cstr(doc), "firebase.json", "/", &fb, NULL, NULL, err, sizeof(err)));
-    CHECK(strcmp(err, "firebase.json: firestore declares more than 17 databases, more than femu_cli holds") == 0);
+    CHECK(strcmp(err, "firebase.json: firestore declares more than 101 databases, more than femu_cli holds") == 0);
   }
 }
 
@@ -251,6 +264,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_profile(voi
                k_ids[i].id);
       CHECK(strcmp(err, want) == 0);
     }
+    free(fb.databases);
   }
   CHECK(!femu_firestore_database_id_creatable(femu_slice_from_cstr("")));
   CHECK(!femu_firestore_database_id_creatable(
@@ -262,6 +276,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_profile(voi
                                                       "{\"database\":\"x\"}]}"), "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_check_profile(&fb, FEMU_PROFILE_STRICT, err, sizeof(err)));
   CHECK(strstr(err, "database \"No\" cannot") != NULL);
+  free(fb.databases);
 }
 
 /* The declared databases exist before anything writes to them (reference `daemon.rs` 2604
@@ -278,6 +293,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_declares(vo
         NULL, NULL, err, sizeof(err)));
     CHECK(femu_firebase_json_declare(&fb, &c.svc, err, sizeof(err)));
     CHECK(c.svc.fs_declared_db_count == 1U);
+    free(fb.databases);
     const char *msg = NULL;
     femu_slice_t rb;
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", "/v1/projects/p1/databases/txn-0123/documents/c/a", "", "owner",
@@ -298,6 +314,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_declares(vo
     CHECK(!femu_firebase_json_declare(&fb, &c.svc, err, sizeof(err)));
     CHECK(strcmp(err, "firebase.json: the Firestore database \"Bad_Id\" cannot be declared: femu_cli takes database ids of "
                       "1-63 characters of [a-z0-9-] without a leading or trailing hyphen") == 0);
+    free(fb.databases);
     sf_close(&c);
   }
 }
@@ -1256,13 +1273,16 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_edges(void)
   /* A space is no control character; 0x1F is. */
   CHECK(sf2_parse("{\"firestore\":{\"rules\":\"my rules.rules\"}}", "/w", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(fb.databases[0].rules, "/w/my rules.rules") == 0);
+  free(fb.databases);
   CHECK(sf2_parse("{\"firestore\":{\"rules\":\" \"}}", "/w", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(fb.databases[0].rules, "/w/ ") == 0);
+  free(fb.databases);
   CHECK(!sf2_parse("{\"firestore\":{\"rules\":\"a\\u001fb\"}}", "/w", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(err, "firebase.json: firestore.rules must be a path without control characters") == 0);
   /* An empty base leaves a relative path as written. */
   CHECK(sf2_parse("{\"firestore\":{\"rules\":\"r.rules\"}}", "", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(fb.databases[0].rules, "r.rules") == 0);
+  free(fb.databases);
   /* Joining at the capacity: the result and its NUL must fit. */
   {
     char out[8];
@@ -1353,6 +1373,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_edges(void)
     CHECK(femu_firebase_json_load(path, &fb, NULL, NULL, err, sizeof(err)));
     snprintf(want, sizeof(want), "%s/r.rules", dir);
     CHECK(strcmp(fb.databases[0].rules, want) == 0);
+    free(fb.databases);
     unlink(path);
     rmdir(dir);
   }
@@ -1581,6 +1602,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_small_buffe
   CHECK(one[0] == '\0');
   CHECK(!femu_firebase_json_declare(&fb, &c.svc, NULL, 0U));
   sf_close(&c);
+  free(fb.databases);
   CHECK(sf2_parse("{\"functions\":[]}", "/w", &fb, notes, err, sizeof(err)));
   CHECK(fb.functions_source[0] == '\0');
 }
@@ -1936,7 +1958,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_collection_id_1500(void) 
   sf_close(&c);
 }
 
-/* The configured index files' edges: the 200-entry limit of fieldOverrides, the 17 files held, a file read again for the
+/* The configured index files' edges: fieldOverrides, the files held, a file read again for the
  * same database, the 63-byte database id, an empty scope, `collectionId` after an empty `collectionGroup`, the first
  * truthy mode, the v1beta1 `mode`, vector dimensions and the cut of an echoed scope. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(void) {
@@ -1946,25 +1968,25 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(vo
   const femu_fs_index_def_t *defs = NULL;
   static char doc[200000];
   static const char k_entry[] =
-      "{\"collectionGroup\":\"g\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\","
+      "{\"collectionGroup\":\"g%zu\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\","
       "\"order\":\"ASCENDING\"}]}";
   for (int list = 0; list < 2; list++) {
-    for (size_t want = 200U; want <= 201U; want++) {
+    for (size_t want = 200U; want <= 205U; want += 5U) {
       size_t n = (size_t)snprintf(doc, sizeof(doc), "{\"%s\":[", list == 0 ? "indexes" : "fieldOverrides");
       for (size_t i = 0U; i < want; i++) {
-        /* A valid override (reference `control.rs` 1195): the overrides are read since strict_firestore_3. */
-        n += (size_t)snprintf(doc + n, sizeof(doc) - n, "%s%s", i > 0U ? "," : "",
-                              list == 0 ? k_entry : "{\"collectionGroup\":\"tasks\",\"fieldPath\":\"a\",\"indexes\":[]}");
+        if (i) doc[n++] = ',';
+        if (list == 0) n += (size_t)snprintf(doc + n, sizeof(doc) - n, k_entry, i);
+        else n += (size_t)snprintf(doc + n, sizeof(doc) - n,
+                                   "{\"collectionGroup\":\"tasks\",\"fieldPath\":\"a%zu\",\"indexes\":[]}", i);
       }
       snprintf(doc + n, sizeof(doc) - n, "]}");
       bool ok = femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json",
                                                 err, sizeof(err));
-      CHECK(ok == (list == 0 || want == 200U));
-      if (!ok) {
-        char expect[200];
-        snprintf(expect, sizeof(expect), "f.json: %s exceeds the 200 configuration limit for the supported billing-disabled plan",
-                 list == 0 ? "indexes" : "fieldOverrides");
-        CHECK(strcmp(err, expect) == 0);
+      CHECK(ok);
+      if (list == 0 && want == 205U) {
+        CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == want);
+        femu_slice_t rb;
+        CHECK(sf2_admin(&c, "POST", SF2_DBS "/(default)/collectionGroups/items/indexes", NULL, "owner", SF2_COMPOSITE, &rb) == 200U);
       }
     }
   }
@@ -1973,17 +1995,17 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(vo
                                         femu_slice_from_cstr("{\"indexes\":[" "{\"collectionGroup\":\"g\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}" "]}"),
                                         "f.json", err, sizeof(err)));
   CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 1U);
-  /* 17 files are held, one per database; the 18th database is refused. */
-  for (int i = 0; i < 17; i++) {
+  /* 各データベースのファイルを上限まで登録し、上書きと超過を検査する。 */
+  for (int i = 0; i < 101; i++) {
     char db[16];
     snprintf(db, sizeof(db), "db%02d", i);
     bool ok = femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr(i == 0 ? "(default)" : db),
                                               femu_slice_from_cstr("{}"), "f.json", err, sizeof(err));
     CHECK(ok);
   }
-  CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("db16"), femu_slice_from_cstr("{}"), "f.json", err,
+  CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("db100"), femu_slice_from_cstr("{}"), "f.json", err,
                                         sizeof(err)));
-  CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("db17"), femu_slice_from_cstr("{}"), "f.json", err,
+  CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("db101"), femu_slice_from_cstr("{}"), "f.json", err,
                                          sizeof(err)));
   CHECK(strcmp(err, "f.json: more index files than femu_cli holds") == 0);
   sf_close(&c);

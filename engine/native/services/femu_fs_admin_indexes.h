@@ -134,11 +134,11 @@ static inline uint32_t femu_fs_admin_index_route(size_t rest, bool post, bool ge
 /* Duplicate definitions precede the plan limit. Reaching the limit prevents any attempt to allocate a runtime index. */
 static inline uint32_t femu_fs_admin_create_index(size_t duplicate, size_t count)
   _requires(duplicate <= count)
-  _ensures(return == (duplicate < count ? 1 : count >= 200 ? 2 : 0))
-  _ensures(return == 0 ==> count < 200)
+  _ensures(return == (duplicate < count ? 1 : count >= 8192 ? 2 : 0))
+  _ensures(return == 0 ==> count < 8192)
 {
   if (duplicate < count) return 1U;
-  return count >= 200U ? 2U : 0U;
+  return count >= 8192U ? 2U : 0U;
 }
 
 /* Ignore other ids. Once the id matches, a mismatched group terminates the lookup, even if there is another match later. */

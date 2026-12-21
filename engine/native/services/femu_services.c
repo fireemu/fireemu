@@ -965,6 +965,9 @@ void femu_services_destroy(femu_services_t *svc) {
   free(svc->active_rules_source);
   svc->active_rules_source = NULL;
   svc->active_rules_source_len = 0U;
+  free(svc->fs_declared_db);
+  svc->fs_declared_db = NULL;
+  svc->fs_declared_db_capacity = svc->fs_declared_db_count = 0U;
   fs_db_rulesets_destroy(svc);
   (void)femu_services_set_storage_rules(svc, femu_slice_from_cstr(""), NULL, NULL);
   femu_fs_admin_destroy(svc->fs_admin);

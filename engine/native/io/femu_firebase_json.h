@@ -38,7 +38,7 @@
 /* The longest path kept (after joining). */
 #define FEMU_FIREBASE_JSON_MAX_PATH 1024U
 /* The Firestore entries kept: `(default)` and the named databases the services can declare. */
-#define FEMU_FIREBASE_JSON_MAX_DATABASES 17U
+#define FEMU_FIREBASE_JSON_MAX_DATABASES 101U
 /* The longest database name kept (production's ids are at most 63 bytes; the emulator profile takes any name). */
 #define FEMU_FIREBASE_JSON_DATABASE_MAX 64U
 
@@ -85,7 +85,9 @@ typedef struct {
   size_t storage_count;
   femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
   size_t database_count;
-  femu_firebase_json_database_t databases[FEMU_FIREBASE_JSON_MAX_DATABASES];
+  /* 解析成功時の所有権は呼び出し側に移る。再利用前と終了時にfreeする。 */
+  femu_firebase_json_database_t *databases;
+  size_t database_capacity;
   bool has_functions;
   size_t codebase_count;
   femu_fn_codebase_t codebases[64];

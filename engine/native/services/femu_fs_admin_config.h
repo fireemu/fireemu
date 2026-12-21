@@ -73,13 +73,13 @@ static inline bool femu_fs_config_truncated(int32_t written, size_t capacity)
 /* A replacement is allowed even at capacity. Refusal preserves the slot count, and successful insertion claims one unused slot. */
 static inline uint32_t femu_fs_config_slot(bool replacing, size_t *count, _out size_t *slot)
   _ensures(*slot == _old(*count))
-  _ensures(return == (replacing ? 1 : *slot >= 17 ? 0 : 2))
+  _ensures(return == (replacing ? 1 : *slot >= 101 ? 0 : 2))
   _ensures((_specint)*count == (_specint)*slot + (return == 2 ? 1 : 0))
-  _ensures(return == 2 ==> *slot < 17)
+  _ensures(return == 2 ==> *slot < 101)
 {
   *slot = *count;
   if (replacing) return 1U;
-  if (*count >= 17U) return 0U;
+  if (*count >= 101U) return 0U;
   *count = *count + 1U;
   return 2U;
 }

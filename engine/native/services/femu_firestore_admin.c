@@ -70,19 +70,19 @@
 #define FSA_MAX_DATABASES 1024U
 #define FSA_MAX_DELETED 4096U
 #define FSA_MAX_INDEXES 8192U
-#define FSA_MAX_CONFIGURED_FILES 17U
+#define FSA_MAX_CONFIGURED_FILES 101U
 
 typedef enum { FSA_NATIVE = 0, FSA_DATASTORE = 1 } fsa_type_t;
 typedef enum { FSA_STANDARD = 0, FSA_ENTERPRISE = 1 } fsa_edition_t;
 typedef enum { FSA_PESSIMISTIC = 0, FSA_OPTIMISTIC = 1, FSA_OPTIMISTIC_EG = 2 } fsa_concurrency_t;
 
-_Static_assert(FSA_MAX_CONFIGURED_FILES == 17U, "Configuration slot bound");
+_Static_assert(FSA_MAX_CONFIGURED_FILES == 101U, "Configuration slot bound");
 _Static_assert(FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE == 64U && FEMU_FS_MAX_SWEEP_DELETES == 1024U, "TTL catalog and sweep bounds");
 _Static_assert(FEMU_JSON_NULL == 0 && FEMU_JSON_BOOL == 1 && FEMU_JSON_INT64 == 2 && FEMU_JSON_DOUBLE == 3 &&
                    FEMU_JSON_STRING == 4 && FEMU_JSON_UINT64 == 7, "Admin scalar JSON tags");
 _Static_assert(FSA_NATIVE == 0 && FSA_DATASTORE == 1 && FSA_STANDARD == 0 && FSA_ENTERPRISE == 1, "Database modes");
 _Static_assert(FSA_PESSIMISTIC == 0 && FSA_OPTIMISTIC == 1 && FSA_OPTIMISTIC_EG == 2, "Concurrency modes");
-_Static_assert(FSA_MAX_DATABASES == 1024 && FEMU_FS_MAX_DECLARED_DATABASES == 16, "Database cursor bounds");
+_Static_assert(FSA_MAX_DATABASES == 1024 && FEMU_FS_MAX_DECLARED_DATABASES == 100, "Database cursor bounds");
 _Static_assert(FEMU_FS_INDEX_MAX_FIELDS == 100 && FEMU_FS_MAX_COMPOSITE_INDEXES == FSA_MAX_INDEXES, "Index limits");
 _Static_assert(FEMU_FS_INDEX_ASCENDING == 1 && FEMU_FS_INDEX_DESCENDING == 2 && FEMU_FS_INDEX_CONTAINS == 3 &&
                    FEMU_FS_INDEX_VECTOR == 4, "Field mode ordinals");
@@ -208,7 +208,8 @@ struct femu_fs_admin {
   size_t dropped_count, dropped_cap;
   fsa_withdrawn_t *dropped;
   size_t configured_count;
-  fsa_configured_t configured[FSA_MAX_CONFIGURED_FILES];
+  size_t configured_capacity;
+  fsa_configured_t *configured;
   uint64_t delete_seq;
   /* Custom bucket -> owning project for managed export/import isolation (`managed_storage.rs`). */
   struct fsa_bucket_owner_s {
@@ -365,6 +366,7 @@ void femu_fs_admin_destroy(femu_fs_admin_t *a) {
     fsa_ttl_clear(&a->configured[i].shared_ttl);
     fsa_overrides_free(a->configured[i].overrides, a->configured[i].override_count);
   }
+  free(a->configured);
   free(a);
 }
 
@@ -1664,11 +1666,11 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
     free(view);
     if (issue == 2U) {
       fsa_def_free(&def);
-      return fsa_error(&c->r, "RESOURCE_EXHAUSTED", "Maximum number of composite indexes for a database: 200");
+      return fsa_error(&c->r, "RESOURCE_EXHAUSTED", "Maximum number of composite indexes for a database: 8192");
     }
     if (!fsa_grow((void **)&c->a->indexes, &c->a->index_cap, c->a->index_count, sizeof(fsa_index_t), FSA_MAX_INDEXES)) {
       fsa_def_free(&def);
-      return fsa_error(&c->r, "RESOURCE_EXHAUSTED", "Maximum number of composite indexes for a database: 200");
+      return fsa_error(&c->r, "RESOURCE_EXHAUSTED", "Maximum number of composite indexes for a database: 8192");
     }
     fsa_index_t *ix = &c->a->indexes[c->a->index_count];
     memset(ix, 0, sizeof(*ix));
@@ -3986,11 +3988,8 @@ bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
   for (size_t k = 0U; ok && k < 2U; k++) {
     const femu_json_val_t *list = femu_json_object_get(&root, femu_slice_from_cstr(k_lists[k]));
     if (list == NULL || list->kind != FEMU_JSON_ARRAY) continue;
-    if (k == 0U && list->u.array_val.count > FEMU_FS_MAX_COMPOSITE_INDEXES) {
-      ok = fsa_cfg_fail(err, err_cap, "%s: indexes exceeds the %u configuration limit", path, FEMU_FS_MAX_COMPOSITE_INDEXES);
-    } else if (k == 1U && list->u.array_val.count > 200U) {
-      ok = fsa_cfg_fail(err, err_cap, "%s: fieldOverrides exceeds the 200 configuration limit for the supported billing-disabled plan",
-                        path);
+    if (list->u.array_val.count > FEMU_FS_MAX_COMPOSITE_INDEXES) {
+      ok = fsa_cfg_fail(err, err_cap, "%s: %s exceeds the %u configuration limit", path, k_lists[k], FEMU_FS_MAX_COMPOSITE_INDEXES);
     }
   }
   const femu_json_val_t *list = ok ? femu_json_object_get(&root, femu_slice_from_cstr("indexes")) : NULL;
@@ -4063,15 +4062,19 @@ bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
     if (fsa_eq(a->configured[i].database, database)) slot = &a->configured[i];
   }
   size_t destination;
-  uint32_t action = femu_fs_config_slot(slot != NULL, &a->configured_count, &destination);
+  size_t next_count = a->configured_count;
+  uint32_t action = femu_fs_config_slot(slot != NULL, &next_count, &destination);
   if (action != 1U) {
-    if (!action) {
+    if (!action || !fsa_grow((void **)&a->configured, &a->configured_capacity, destination, sizeof(*a->configured),
+                             FSA_MAX_CONFIGURED_FILES)) {
       for (size_t i = 0U; i < count; i++) fsa_def_free(&defs[i]);
       free(defs);
       fsa_overrides_free(overrides, override_count);
       fsa_ttl_clear(&policies);
+      if (action) return fsa_cfg_fail(err, err_cap, "%s: out of memory", path);
       return fsa_cfg_fail(err, err_cap, "%s: more index files than femu_cli holds", path);
     }
+    a->configured_count = next_count;
     slot = &a->configured[destination];
     memset(slot, 0, sizeof(*slot));
     (void)femu_svc_copy_text((uint8_t *)slot->database, FSA_ID_MAX, database.ptr, database.len);

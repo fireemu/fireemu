@@ -1723,6 +1723,11 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   const char *hint = discovery && (o.config || o.firebase) ? femu_discovered_hint : "";
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 16384U)) return 1;
+  femu_firebase_json_t *fb = calloc(1U, sizeof(*fb));
+  if (!fb) {
+    femu_arena_destroy(&arena);
+    return 1;
+  }
   femu_config_t cfg = {0};
   femu_profile_init(&cfg.profile);
   femu_profile_set(&cfg.profile, FEMU_PROFILE_STRICT);
@@ -1768,7 +1773,6 @@ static int inspect_command(int argc, char **argv, bool manifest) {
     cfg.require_demo_prefix = true;
     cfg.pubsub_push_minimum_redelivery_interval_millis = FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS;
   }
-  femu_firebase_json_t fb = {0};
   if (o.firebase && !fb_text.ptr) {
     if (!inspect_read(o.firebase, discovery && !o.config, &arena, &fb_text)) goto done;
     if (!fb_text.ptr) o.firebase = NULL;
@@ -1787,12 +1791,12 @@ static int inspect_command(int argc, char **argv, bool manifest) {
     if (!fb_label) goto done;
     selected.given = selection.given;
     selected.named = selection.hosting;
-    if (!femu_firebase_json_parse_selected(cfg.allow_non_loopback_hosts, &selected, fb_text, fb_label, base, &fb, NULL, NULL, err, sizeof(err))) goto done;
+    if (!femu_firebase_json_parse_selected(cfg.allow_non_loopback_hosts, &selected, fb_text, fb_label, base, fb, NULL, NULL, err, sizeof(err))) goto done;
     if (femu_json_parse(fb_text, &arena, &fb_root) != FEMU_JSON_OK || !check_firebase_keys(&fb_root, fb_label, hint)) goto done;
-    if (*fb.hosting_reason) skip = fb.hosting_reason;
+    if (*fb->hosting_reason) skip = fb->hosting_reason;
     if (skip && o.show) femu_hosting_print_note(fb_label, skip);
   }
-  if (!femu_firebase_json_inspect_project(o.firebase, &fb, discovery, o.project, cfg.auth_project, err, sizeof(err))) goto done;
+  if (!femu_firebase_json_inspect_project(o.firebase, fb, discovery, o.project, cfg.auth_project, err, sizeof(err))) goto done;
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
@@ -1801,12 +1805,14 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   if (o.show && !femu_cli_apply_limits(&cfg)) goto done;
   if (o.show)
     result = report_show(&o, &arena, &cfg, &doc, path ? path : "", fb_label, source,
-                         o.firebase ? &fb : NULL, selection.appcheck_targets);
+                         o.firebase ? fb : NULL, selection.appcheck_targets);
   else result = report_inspection(&o, &arena, &cfg.profile, &doc, path, fb_label, skip);
 done:
   if (result && err[0]) fprintf(stderr, "error: %s%s\n", err, hint);
   free(path);
   femu_arena_destroy(&selected.arena);
+  free(fb->databases);
+  free(fb);
   free(fb_label);
   femu_config_destroy(&cfg);
   femu_arena_destroy(&arena);

@@ -1,3 +1,4 @@
+#include "femu_firebase_json.h"
 #include "femu_firestore_admin.h"
 /* The shared server scaffolding later products build on: product ports (`femu_product_port.h`), the WebSocket codec
    (`femu_ws.h`), long-lived HTTP/1 answers, routed gRPC streams (`femu_server.h`), and the configurable limits.
@@ -1028,6 +1029,7 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   cfg.max_conns = FEMU_CLI_MAX_CONNS;
   cfg.h2_max_concurrent_streams = FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT;
   CHECK(cfg.max_conns >= 1024U && cfg.h2_max_concurrent_streams >= 256U);
+  CHECK(FEMU_FS_MAX_DECLARED_DATABASES >= 100U && FEMU_FIREBASE_JSON_MAX_DATABASES >= 101U);
   CHECK(FEMU_FS_MAX_COMPOSITE_INDEXES >= 1000U && FEMU_MAX_ACTIVE_TX >= 256U);
   CHECK(FEMU_FS_MAX_DATABASE_RULESETS >= 256U && FEMU_PRODUCT_DEFAULT_MAX_CONNS >= 256U);
   CHECK(FEMU_FN_MAX_HTTP_PROXIES >= 128U && FEMU_MAX_STORAGE_UPLOADS >= 256U);

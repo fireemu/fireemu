@@ -16,7 +16,8 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Changed
 
-- Converted four fixed-capacity runtime tables to lazily allocated, dynamically grown heap arrays (reducing idle RSS by ~13.7%): Firestore active transactions (default 4,096, max 16,384), per-project Firestore Security Rulesets (max 4,096), Storage resumable uploads (max 4,096, with dynamically grown XML multipart part tables), and Functions concurrent HTTP proxies (max 1,024).
+- Converted four fixed-capacity runtime tables to lazily allocated, dynamically grown heap arrays (reducing idle RSS to ~3.9 MiB): Firestore active transactions (default 4,096, max 16,384), per-project Firestore Security Rulesets (max 4,096), Storage resumable uploads (max 4,096, with dynamically grown XML multipart part tables), and Functions concurrent HTTP proxies (max 1,024).
+- Raised remaining Spark-tier hardcoded 200 limits to Blaze-compatible ceilings (8,192) for `firestore.indexes.json` `fieldOverrides`, Firestore Admin API `CreateIndex`, and Enterprise `textIndexes`; accepted `limits.firestorePlan.billingEnabled = true`; and raised `firebase.json` Firestore database declarations from 17 to 101 (`(default)` + 100 named databases) with heap-backed storage.
 - Raised per-product port default concurrent connections from 64 to 256 with idle HTTP/1 keep-alive eviction.
 - Cached B-tree subtree byte weight in `femu_cow_btree`, added selective FPB2 field decoding, `__name__` cursor range bounds (PAL-proved), and per-row gRPC encode arena reuse for faster Firestore writes, queries, and aggregations with lower peak RSS.
 

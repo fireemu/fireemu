@@ -20,6 +20,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "femu_capacity.h"
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -136,6 +137,13 @@ static bool fbj_firestore_entry(fbj_ctx_t *c, const femu_json_val_t *entry, cons
   if (c->out->database_count >= FEMU_FIREBASE_JSON_MAX_DATABASES) {
     return fbj_fail(c, "firebase.json: firestore declares more than %u databases, more than femu_cli holds",
                     FEMU_FIREBASE_JSON_MAX_DATABASES);
+  }
+  if (c->out->database_count == c->out->database_capacity) {
+    size_t next = femu_capacity_next(c->out->database_capacity, FEMU_FIREBASE_JSON_MAX_DATABASES);
+    femu_firebase_json_database_t *entries = realloc(c->out->databases, next * sizeof(*entries));
+    if (!entries) return fbj_fail(c, "firebase.json: out of memory");
+    c->out->databases = entries;
+    c->out->database_capacity = next;
   }
   c->out->databases[c->out->database_count++] = db;
   return true;
@@ -943,7 +951,10 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
   if (ok && out->hosting) selected->arena = arena;
   else femu_arena_destroy(&arena);
   if (!ok && selected) selected->sites = NULL;
-  if (!ok) memset(out, 0, sizeof(*out));
+  if (!ok) {
+    free(out->databases);
+    memset(out, 0, sizeof(*out));
+  }
   return ok;
 }
 

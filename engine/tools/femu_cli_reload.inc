@@ -204,7 +204,11 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
 }
 
 static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, up_owned_t *owned) {
-  up_watch_t files[2U * FEMU_FIREBASE_JSON_MAX_DATABASES + FEMU_STORAGE_RULE_TARGETS + 3U] = {0};
+  up_watch_t *files = calloc(2U * owned->firebase_json.database_count + owned->firebase_json.storage_count + 3U, sizeof(*files));
+  if (!files) {
+    femu_diagnostic_line("femu_cli up: out of memory");
+    return 1;
+  }
   size_t count = 0;
   const femu_firebase_json_t *fb = &owned->firebase_json;
   if (!cfg->firestore_disabled) {
@@ -265,5 +269,6 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
     } while (femu_server_step(srv, timeout));
   }
   /* Capture the terminating signal and the same exit status as an unwatched server. */
+  free(files);
   return femu_server_run(srv);
 }

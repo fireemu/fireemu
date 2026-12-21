@@ -1721,6 +1721,7 @@ int femu_cli_exec(int argc, char **argv) {
   free(x.plans);
   free(x.import_error);
   femu_arena_destroy(&x.hosting.arena);
+  if (x.fb) free(x.fb->databases);
   free(x.fb);
   free(x.canonical);
   free(x.firebase_path);

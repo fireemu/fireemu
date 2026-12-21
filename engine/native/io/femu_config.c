@@ -554,7 +554,7 @@ const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, con
     for (size_t j = 0; j < i; j++) {
       if (!femu_config_same(ids[i].scope.ptr, ids[i].scope.len, ids[j].scope.ptr, ids[j].scope.len)) continue;
       if (femu_config_same(ids[i].id.ptr, ids[i].id.len, ids[j].id.ptr, ids[j].id.len)) return "duplicate text index id";
-      if (!femu_config_u64_within(++in_database, 1U, 200U)) return "more than 200 text indexes";
+      if (!femu_config_u64_within(++in_database, 1U, FEMU_FS_MAX_COMPOSITE_INDEXES)) return "more than 8192 text indexes";
     }
   }
   *out = entries;
@@ -1055,7 +1055,7 @@ static bool read_limits(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (!check_known(c, "limits.firestorePlan", v, keys, COUNT_OF(keys))) return false;
   const femu_json_val_t *billing = member(v, keys[0]);
   if (billing && billing->kind != FEMU_JSON_BOOL) return cfg_fail(c, "limits.firestorePlan.billingEnabled must be a boolean");
-  if (billing && billing->u.bool_val) return cfg_fail(c, "limits.firestorePlan.billingEnabled is not implemented; use false");
+  c->cfg->firestore_billing_enabled = billing && billing->u.bool_val;
   for (size_t i = 1; i < COUNT_OF(keys); i++) {
     const femu_json_val_t *field = member(v, keys[i]);
     if (!field || field->kind == FEMU_JSON_NULL) continue;

@@ -1484,6 +1484,13 @@ bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_
     }
   }
   if (svc->fs_declared_db_count >= FEMU_FS_MAX_DECLARED_DATABASES) return false;
+  if (svc->fs_declared_db_count == svc->fs_declared_db_capacity) {
+    size_t next = femu_capacity_next(svc->fs_declared_db_capacity, FEMU_FS_MAX_DECLARED_DATABASES);
+    void *entries = realloc(svc->fs_declared_db, next * sizeof(*svc->fs_declared_db));
+    if (!entries) return false;
+    svc->fs_declared_db = entries;
+    svc->fs_declared_db_capacity = next;
+  }
   size_t k = svc->fs_declared_db_count++;
   memcpy(svc->fs_declared_db[k], database_id.ptr, database_id.len);
   svc->fs_declared_db_len[k] = (uint8_t)database_id.len;

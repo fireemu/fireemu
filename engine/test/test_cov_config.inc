@@ -131,6 +131,9 @@ static FEMU_TEST_NOINLINE void test_cov_config_toml_and_cli_entrypoints(void) {
                                   &arena, &out_json, err, sizeof(err)));
   CHECK(strstr(err, "not UTF-8") != NULL);
 
+  CHECK(cov_cfg_parse_toml("schemaVersion = 1\n[limits.firestorePlan]\nbillingEnabled = true\n", &cfg, NULL, err, sizeof(err)));
+  CHECK(cfg.firestore_billing_enabled);
+  femu_config_destroy(&cfg);
   CHECK(!cov_cfg_parse_toml("schemaVersion = [", &cfg, NULL, err, sizeof(err)));
   CHECK(strstr(err, "fireemu.toml:") != NULL);
 
@@ -407,6 +410,17 @@ static FEMU_TEST_NOINLINE void test_cov_config_firestore_limits_rules_hosting_sc
       "\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"}]}}}],"
       "\"searchIndexOptions\":{\"textLanguage\":\"zh-Hant-TW\",\"textLanguageOverrideFieldPath\":\"lang\"}},"
       "\"xFirebaseTestd\":{\"state\":\"READY\",\"buildPolicy\":\"synchronous\"}}]}";
+    {
+      static char many[205U * sizeof(k_good_ti)];
+      const char *entry = strchr(k_good_ti, '[') + 1;
+      const char *suffix = strstr(entry, "idx_1") + 5;
+      size_t used = (size_t)snprintf(many, sizeof(many), "{\"schemaVersion\":1,\"indexes\":[");
+      for (unsigned i = 0; i < 205; i++)
+        used += (size_t)snprintf(many + used, sizeof(many) - used, "%s%.*s%u%.*s", i ? "," : "",
+                                 (int)(suffix - entry - 1), entry, i, (int)strlen(suffix) - 2, suffix);
+      strcpy(many + used, "]}");
+      CHECK(femu_config_text_indexes(femu_slice_from_cstr(many), &ta, &out) == NULL && out && out->u.array_val.count == 205U);
+    }
     CHECK(femu_config_text_indexes(femu_slice_from_cstr(k_good_ti), &ta, &out) == NULL && out != NULL);
 
     static const char *const k_bad_ti[] = {
@@ -495,7 +509,9 @@ static FEMU_TEST_NOINLINE void test_cov_config_firestore_limits_rules_hosting_sc
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"limits\":{\"firestorePlan\":1}}", &cfg, NULL, err, sizeof(err)));
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"limits\":{\"firestorePlan\":{\"bad\":1}}}", &cfg, NULL, err, sizeof(err)));
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"limits\":{\"firestorePlan\":{\"billingEnabled\":1}}}", &cfg, NULL, err, sizeof(err)));
-  CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"limits\":{\"firestorePlan\":{\"billingEnabled\":true}}}", &cfg, NULL, err, sizeof(err)));
+  CHECK(cov_cfg_parse_json("{\"schemaVersion\":1,\"limits\":{\"firestorePlan\":{\"billingEnabled\":true}}}", &cfg, NULL, err, sizeof(err)));
+  CHECK(cfg.firestore_billing_enabled);
+  femu_config_destroy(&cfg);
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"limits\":{\"firestorePlan\":{\"compositeIndexLimitOverride\":\"x\"}}}", &cfg, NULL, err, sizeof(err)));
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"limits\":{\"firestorePlan\":{\"compositeIndexLimitOverride\":10}}}", &cfg, NULL, err, sizeof(err)));
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"firestore\":{\"edition\":\"standard\"},\"limits\":{\"catalog\":\"firestore-enterprise-native-2025-01-01\"}}", &cfg, NULL, err, sizeof(err)));
@@ -503,6 +519,7 @@ static FEMU_TEST_NOINLINE void test_cov_config_firestore_limits_rules_hosting_sc
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"firestore\":{\"edition\":\"enterprise\"},\"limits\":{\"queryCatalog\":\"firestore-standard-query-2025-01-01\"}}", &cfg, NULL, err, sizeof(err)));
   CHECK(cov_cfg_parse_json("{\"schemaVersion\":1,\"firestore\":{\"edition\":\"enterprise\"},\"limits\":{\"catalog\":\"firestore-enterprise-native-2025-01-01\",\"queryCatalog\":null,\"rulesCatalog\":\"firebase-rules-2025-01-01\",\"enforcement\":\"observe\",\"warningThresholds\":[],\"perLimitWarningThresholds\":{},\"warningsAsErrors\":[],\"quotaAccounting\":\"off\",\"firestorePlan\":{\"billingEnabled\":false,\"compositeIndexLimitOverride\":null}}}",
                            &cfg, &notes, err, sizeof(err)));
+  CHECK(!cfg.firestore_billing_enabled);
   CHECK(cfg.ineffective_count == 4U);
   femu_config_destroy(&cfg);
 
@@ -922,6 +939,7 @@ static FEMU_TEST_NOINLINE void test_cov_fbj_sections_and_errors(void) {
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":{},\"extensions\":{},\"hosting\":{}}"),
                                   "firebase.json", ".", &fb, cov_cfg_note_cb, &notes, err, sizeof(err)));
   CHECK(notes.count == 1U && cov_cfg_notes_has(&notes, "extensions in firebase.json"));
+  free(fb.databases);
 
   /* Firestore section */
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":1}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
@@ -938,6 +956,7 @@ static FEMU_TEST_NOINLINE void test_cov_fbj_sections_and_errors(void) {
   CHECK(strcmp(femu_firebase_json_database(&fb, "(default)")->indexes, "/proj/a.idx") == 0);
   CHECK(strcmp(femu_firebase_json_database(&fb, "db-two")->rules, "/abs/b.rules") == 0);
   CHECK(femu_firebase_json_database(&fb, "missing") == NULL);
+  free(fb.databases);
 
   /* Storage section */
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"storage\":1}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
@@ -1113,10 +1132,12 @@ static FEMU_TEST_NOINLINE void test_cov_fbj_files_firebaserc_and_profile(void) {
   femu_services_t svc;
   CHECK(femu_services_init(&svc, &fs_store));
   CHECK(!femu_firebase_json_declare(&fb, &svc, err, sizeof(err)));
+  free(fb.databases);
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":[{\"database\":\"(default)\"},{\"database\":\"good-db\"}]}"),
                                   "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(femu_firebase_json_check_profile(&fb, FEMU_PROFILE_STRICT, err, sizeof(err)));
   CHECK(femu_firebase_json_declare(&fb, &svc, err, sizeof(err)));
+  free(fb.databases);
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
 

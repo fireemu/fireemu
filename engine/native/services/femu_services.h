@@ -332,7 +332,7 @@ typedef struct {
   uint64_t final_generation;
 } femu_storage_upload_t;
 
-#define FEMU_FS_MAX_DECLARED_DATABASES 16U
+#define FEMU_FS_MAX_DECLARED_DATABASES 100U
 #define FEMU_FS_DATABASE_ID_MAX 64U
 /* The named databases that can hold a ruleset of their own (declared ones and ones loaded at run time). */
 #define FEMU_FS_MAX_DATABASE_RULESETS 4096U
@@ -535,7 +535,8 @@ typedef struct {
    * exists; under the strict profile every other database answers NOT_FOUND until it is declared here. */
   size_t fs_declared_db_count;
   uint8_t fs_declared_db_len[FEMU_FS_MAX_DECLARED_DATABASES];
-  char fs_declared_db[FEMU_FS_MAX_DECLARED_DATABASES][FEMU_FS_DATABASE_ID_MAX];
+  size_t fs_declared_db_capacity;
+  char (*fs_declared_db)[FEMU_FS_DATABASE_ID_MAX];
 
   /* Production's text for the error the request being dispatched is answered with, under the strict profile
    * (NUL-terminated, static or in the request's arena), with the error it explains; NULL: the profile's generic

@@ -9,7 +9,7 @@
 
 /* Visit live entries first and then the declared list. The caller skips a declared entry when it has a tombstone. */
 static inline uint32_t femu_fs_catalog_next(size_t live, size_t declared, size_t *cursor, _out size_t *index)
-  _requires(live <= 1024 && declared <= 16)
+  _requires(live <= 1024 && declared <= 100)
   _ensures(return == (_old(*cursor) < live ? 1 : _old(*cursor) - live < declared ? 2 : 0))
   _ensures((_specint)*cursor == (_specint)_old(*cursor) + (return == 0 ? 0 : 1))
   _ensures(return == 0 ==> *index == 0)

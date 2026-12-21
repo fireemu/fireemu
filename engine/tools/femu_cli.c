@@ -1107,6 +1107,7 @@ static void up_owned_free(up_owned_t *o) {
     femu_arena_destroy(&o->text_files[i].arena);
   femu_arena_destroy(&o->text_arena);
   if (o->has_config) femu_config_destroy(&o->config);
+  free(o->firebase_json.databases);
   femu_arena_destroy(&o->hosting.arena);
   free(o->firestore_rules);
   free(o->storage_rules);
@@ -1119,7 +1120,7 @@ static void up_owned_free(up_owned_t *o) {
   free(o->hosting_roots_data);
   free(o->appcheck_config);
   free(o->pubsub_numbers);
-  memset(o, 0, sizeof(*o));
+  free(o);
 }
 
 static bool trusted_config_owner(uid_t owner) {
@@ -1797,8 +1798,7 @@ static int cmd_up(int argc, char **argv) {
   (void)femu_product_selection_parse(NULL, &selection, NULL, 0U);
   const char *import_dir = NULL, *export_dir = NULL;
   bool export_to_import = false;
-  up_owned_t owned;
-  memset(&owned, 0, sizeof(owned));
+  bool no_config_discovery = false;
   const char *hosting_roots_path = NULL;
   char *appcheck_config = NULL;
 
@@ -1838,7 +1838,7 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
       config_path = argv[++i];
     } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
-      owned.no_config_discovery = true;
+      no_config_discovery = true;
     } else if (strcmp(argv[i], "--owner-stdin") == 0 || strcmp(argv[i], "--require-control-token") == 0) {
       continue;
     } else if (i + 1 < argc) {
@@ -1846,58 +1846,64 @@ static int cmd_up(int argc, char **argv) {
       i = cli_value_position(i, argc, !strcmp(argv[i], "--export-on-exit"), argv[i + 1][0] == '-');
     }
   }
-  owned.hosting.given = selection.given;
-  owned.hosting.named = selection.hosting;
-  uint32_t config_plan = cli_config_plan(config_path != NULL, firebase_json_flag != NULL, owned.no_config_discovery);
+  up_owned_t *owned = calloc(1U, sizeof(*owned));
+  if (!owned) {
+    femu_diagnostic_line("femu_cli up: out of memory");
+    return 1;
+  }
+  owned->no_config_discovery = no_config_discovery;
+  owned->hosting.given = selection.given;
+  owned->hosting.named = selection.hosting;
+  uint32_t config_plan = cli_config_plan(config_path != NULL, firebase_json_flag != NULL, owned->no_config_discovery);
   if (config_plan == CLI_CONFIG_EXPLICIT) {
-    if (!femu_config_load_cli(config_path, &owned.config, print_config_note, (void *)(uintptr_t)config_path, NULL, NULL)) {
-      up_owned_free(&owned);
+    if (!femu_config_load_cli(config_path, &owned->config, print_config_note, (void *)(uintptr_t)config_path, NULL, NULL)) {
+      up_owned_free(owned);
       return 1;
     }
   } else if (config_plan == CLI_CONFIG_SEARCH) {
-    if (!discover_up_config(&config_path, &owned)) {
-      up_owned_free(&owned);
+    if (!discover_up_config(&config_path, owned)) {
+      up_owned_free(owned);
       return 1;
     }
-    if (config_path != NULL) owned.config_discovered = true;
+    if (config_path != NULL) owned->config_discovered = true;
   }
-  if (!femu_cli_apply_limits(&owned.config)) {
-    up_owned_free(&owned);
+  if (!femu_cli_apply_limits(&owned->config)) {
+    up_owned_free(owned);
     return 1;
   }
-  cfg.max_conns = (size_t)owned.config.max_connections;
-  cfg.h2_max_concurrent_streams = (uint32_t)owned.config.h2_max_concurrent_streams;
-  cfg.max_active_tx = (size_t)owned.config.max_active_transactions;
+  cfg.max_conns = (size_t)owned->config.max_connections;
+  cfg.h2_max_concurrent_streams = (uint32_t)owned->config.h2_max_concurrent_streams;
+  cfg.max_active_tx = (size_t)owned->config.max_active_transactions;
   bool has_hub_port_flag = false, hub_auto = false;
   uint16_t hub_port = 4400U;
   bool has_ui_port_flag = false;
-  if (config_path != NULL && !apply_up_config(&cfg, &owned)) {
-    up_owned_free(&owned);
+  if (config_path != NULL && !apply_up_config(&cfg, owned)) {
+    up_owned_free(owned);
     return 1;
   }
   {
     char referenced[FEMU_FIREBASE_JSON_MAX_PATH];
-    uint32_t plan = cli_firebase_plan(owned.discovered_json, firebase_json_flag != NULL, config_path != NULL,
-                                      owned.config.firebase_json[0] != '\0');
-    const char *firebase_json = plan == CLI_FIREBASE_DISCOVERED ? owned.firebase_json_path : firebase_json_flag;
+    uint32_t plan = cli_firebase_plan(owned->discovered_json, firebase_json_flag != NULL, config_path != NULL,
+                                      owned->config.firebase_json[0] != '\0');
+    const char *firebase_json = plan == CLI_FIREBASE_DISCOVERED ? owned->firebase_json_path : firebase_json_flag;
     if (plan == CLI_FIREBASE_REFERENCE) {
-      if (!femu_firebase_json_join(config_path, owned.config.firebase_json, referenced, sizeof(referenced))) {
+      if (!femu_firebase_json_join(config_path, owned->config.firebase_json, referenced, sizeof(referenced))) {
         femu_diagnostic_line("error: %s: firebaseJson: the path is too long", config_path);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 2;
       }
       firebase_json = referenced;
     }
-    if (firebase_json != NULL && !apply_up_firebase_json(firebase_json, &cfg, &owned)) {
-      up_owned_free(&owned);
+    if (firebase_json != NULL && !apply_up_firebase_json(firebase_json, &cfg, owned)) {
+      up_owned_free(owned);
       return 1;
     }
   }
 
-  cfg.logging_port = cli_launch_port(4500U, owned.config.has_logging_port, owned.config.logging_port,
-                                     owned.firebase_json.has_logging_port, owned.firebase_json.logging_port, false, 0U);
-  cfg.logging_pinned = owned.config.has_logging_port || owned.firebase_json.has_logging;
-  cfg.logging_host = owned.firebase_json.logging_host;
+  cfg.logging_port = cli_launch_port(4500U, owned->config.has_logging_port, owned->config.logging_port,
+                                     owned->firebase_json.has_logging_port, owned->firebase_json.logging_port, false, 0U);
+  cfg.logging_pinned = owned->config.has_logging_port || owned->firebase_json.has_logging;
+  cfg.logging_host = owned->firebase_json.logging_host;
   cfg.logging_enabled = cfg.logging_port != 0;
   for (int i = 2; i < argc; i++) {
     size_t product_id = 0U;
@@ -1917,7 +1923,7 @@ static int cmd_up(int argc, char **argv) {
       if (!digits || !femu_cli_parse_port(digits, &port)) {
         femu_cli_port_error(option, digits);
         free(appcheck_config);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 2;
       }
       if (strcmp(option, "--storage-port") == 0) {
@@ -1934,7 +1940,7 @@ static int cmd_up(int argc, char **argv) {
       if (!femu_cli_parse_port(argv[i + 1], &product_flag_port[product_id])) {
         femu_cli_port_error(argv[i], argv[i + 1]);
         free(appcheck_config);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 2;
       }
       product_flag_given[product_id] = true;
@@ -1976,6 +1982,7 @@ static int cmd_up(int argc, char **argv) {
       appcheck_config = read_regular_config(argv[++i], NULL);
       if (appcheck_config == NULL) {
         femu_diagnostic_line("femu_cli up: cannot read --app-check-config '%s'", argv[i]);
+        up_owned_free(owned);
         return 2;
       }
       cfg.appcheck_config_json = appcheck_config;
@@ -1985,7 +1992,7 @@ static int cmd_up(int argc, char **argv) {
       if (++i == argc || (!automatic && !femu_cli_parse_port(argv[i], &cfg.logging_port))) {
         femu_cli_port_error("--logging-port", argv[i]);
         free(appcheck_config);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 2;
       }
       cfg.logging_enabled = automatic || cfg.logging_port;
@@ -1996,7 +2003,7 @@ static int cmd_up(int argc, char **argv) {
       if (i + 1 == argc || (!hub_auto && !femu_cli_parse_port(argv[i + 1], &hub_port))) {
         femu_cli_port_error("--hub-port", argv[i + 1]);
         free(appcheck_config);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 2;
       }
       ++i;
@@ -2009,7 +2016,7 @@ static int cmd_up(int argc, char **argv) {
       } else if (!femu_cli_parse_port(argv[i + 1], &ui_port)) {
         femu_cli_port_error("--ui-port", argv[i + 1]);
         free(appcheck_config);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 2;
       } else if (ui_port != 0U) {
         femu_ui_enable(&cfg, ui_port);
@@ -2022,7 +2029,7 @@ static int cmd_up(int argc, char **argv) {
       if (!femu_cli_verbosity(argv[++i], &log_quiet)) {
         femu_diagnostic_line("error: --log-verbosity \"%s\" is not one of quiet, silent, info, debug", argv[i]);
         free(appcheck_config);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 2;
       }
     } else if (strcmp(argv[i], "--clock-start") == 0 && i + 1 < argc) {
@@ -2030,11 +2037,11 @@ static int cmd_up(int argc, char **argv) {
       if (!femu_cli_clock_start(argv[++i], &cfg.clock_start, &at)) {
         femu_diagnostic_line("error: --clock-start: invalid RFC 3339 timestamp at byte %zu", at);
         free(appcheck_config);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 2;
       }
       cfg.has_clock_start = true;
-      cfg.pinned_clock = !owned.config.clock_realtime;
+      cfg.pinned_clock = !owned->config.clock_realtime;
     } else {
       const char *arg = argv[i];
       if (!strcmp(arg, "--functions") || !strcmp(arg, "--import"))
@@ -2045,7 +2052,7 @@ static int cmd_up(int argc, char **argv) {
         femu_diagnostic_line("error: %s needs a value", femu_cli_project_flag(arg) ? "--project" : arg);
       else femu_diagnostic_line("error: unknown argument %s (run `fireemu %s --help` for the options)", arg, argv[1]);
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 2;
     }
   }
@@ -2053,14 +2060,14 @@ static int cmd_up(int argc, char **argv) {
   if (hosting_roots_path && (strcmp(argv[1], "up") || !cfg.owner_stdin || !cfg.ready_file)) {
     fprintf(stderr, "error: --test-world-hosting-roots requires up with --owner-stdin and --ready-file\n");
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 2;
   }
 
-  femu_profile_t *profile = owned.has_config ? &owned.config.profile : &default_profile;
+  femu_profile_t *profile = owned->has_config ? &owned->config.profile : &default_profile;
   if (inspect && femu_inspect_runner(cfg.functions_runner)) {
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 1;
   }
   if (inspect) snprintf(profile->functions_inspector, sizeof(profile->functions_inspector), "--inspect=%u", (unsigned)inspect_port);
@@ -2068,30 +2075,30 @@ static int cmd_up(int argc, char **argv) {
     if (profile->kind != FEMU_PROFILE_STRICT) {
       fprintf(stderr, "error: --write-missing-indexes requires the strict profile (the emulator profile assumes all composite indexes)\n");
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 1;
     }
     profile->missing_indexes = FEMU_MISSING_INDEXES_REPORT;
   }
-  femu_firebase_json_storage_port(&owned.firebase_json, storage_flag_given, storage_flag_port,
+  femu_firebase_json_storage_port(&owned->firebase_json, storage_flag_given, storage_flag_port,
                                   &cfg.storage_port_enabled, &cfg.storage_port);
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
   cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
-  if (!cfg.firestore_disabled && owned.config.has_text_index_file && !load_text_index_document(&owned)) {
+  if (!cfg.firestore_disabled && owned->config.has_text_index_file && !load_text_index_document(owned)) {
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 1;
   }
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
-  bool discovered = cli_project_discovered(owned.has_config, owned.has_firebase_json, owned.no_config_discovery,
-                                           owned.config_discovered, firebase_json_flag != NULL);
+  bool discovered = cli_project_discovered(owned->has_config, owned->has_firebase_json, owned->no_config_discovery,
+                                           owned->config_discovered, firebase_json_flag != NULL);
   bool start_database = cli_start_database(selection.given, selection.named[FEMU_PRODUCT_DATABASE],
-                                           owned.config.has_database_port, owned.firebase_json.has_database,
+                                           owned->config.has_database_port, owned->firebase_json.has_database,
                                            product_flag_given[FEMU_PRODUCT_DATABASE]);
-  if (!apply_up_project(&cfg, &owned, requested_project, discovered, start_database)) {
+  if (!apply_up_project(&cfg, owned, requested_project, discovered, start_database)) {
     free(appcheck_config);
-    int status = discovered || owned.hosting.target_error ? 1 : 2;
-    up_owned_free(&owned);
+    int status = discovered || owned->hosting.target_error ? 1 : 2;
+    up_owned_free(owned);
     return status;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
@@ -2099,21 +2106,21 @@ static int cmd_up(int argc, char **argv) {
                                            selection.appcheck_targets == FEMU_APPCHECK_TARGET_APPCHECK, selection.hosting,
                                            selection.named, FEMU_PRODUCT_COUNT);
   cfg.extended_appcheck_clock = exclusive == CLI_SELECTION_APPCHECK;
-  if (owned.firebase_json.has_hosting) {
-    cfg.hosting_config = owned.firebase_json_path;
-    cfg.hosting_sites = owned.firebase_json.hosting;
+  if (owned->firebase_json.has_hosting) {
+    cfg.hosting_config = owned->firebase_json_path;
+    cfg.hosting_sites = owned->firebase_json.hosting;
   }
   if (hosting_roots_path) {
-    const femu_json_val_t *sites = owned.hosting.sites;
+    const femu_json_val_t *sites = owned->hosting.sites;
     bool valid = false;
     if (!sites) {
       fprintf(stderr, "error: --test-world-hosting-roots requires configured Hosting sites\n");
-    } else if (!(owned.hosting_roots_data = read_regular_config(hosting_roots_path, NULL))) {
+    } else if (!(owned->hosting_roots_data = read_regular_config(hosting_roots_path, NULL))) {
       femu_diagnostic_line("error: cannot read %s: %s", hosting_roots_path, strerror(errno));
     } else {
-      femu_json_val_t *roots = &owned.hosting.ignore_roots;
+      femu_json_val_t *roots = &owned->hosting.ignore_roots;
       size_t count = sites->kind == FEMU_JSON_ARRAY ? sites->u.array_val.count : 1U;
-      valid = femu_json_parse(femu_slice_from_cstr(owned.hosting_roots_data), &owned.hosting.arena, roots) == FEMU_JSON_OK &&
+      valid = femu_json_parse(femu_slice_from_cstr(owned->hosting_roots_data), &owned->hosting.arena, roots) == FEMU_JSON_OK &&
               roots->kind == FEMU_JSON_ARRAY && roots->u.array_val.count == count;
       for (size_t i = 0; valid && i < count; ++i) {
         const femu_json_val_t *root = &roots->u.array_val.items[i];
@@ -2123,21 +2130,21 @@ static int cmd_up(int argc, char **argv) {
     }
     if (!valid) {
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 1;
     }
   }
   if (selection.hosting && !cfg.hosting_config) {
     fprintf(stderr, "error: --only hosting requires hosting.public in firebase.json\n");
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 1;
   }
   if (export_to_import) {
     if (import_dir == NULL) {
       fprintf(stderr, "error: --export-on-exit must be used with --import, or be given a directory of its own\n");
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 2;
     }
     export_dir = import_dir;
@@ -2149,31 +2156,31 @@ static int cmd_up(int argc, char **argv) {
    * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
    * is read whole (`apply_up_firebase_json`) and stands alone. */
   cfg.functions_selected = functions_selected;
-  uint32_t functions_source = cli_functions_source(functions_selected, cfg.functions_dir != NULL, owned.has_firebase_json,
-                                                    owned.no_config_discovery, owned.firebase_json.has_functions,
-                                                    cfg.functions_dir == owned.firebase_json.functions_source);
+  uint32_t functions_source = cli_functions_source(functions_selected, cfg.functions_dir != NULL, owned->has_firebase_json,
+                                                    owned->no_config_discovery, owned->firebase_json.has_functions,
+                                                    cfg.functions_dir == owned->firebase_json.functions_source);
   if (functions_source == CLI_FUNCTIONS_DISCOVER) {
     char error[512];
     if (!access("firebase.json", F_OK) &&
         !femu_firebase_json_load_selected("firebase.json", false, &(femu_hosting_config_t){.given = true},
-                                          &owned.firebase_json, NULL, NULL, error, sizeof error)) {
+                                          &owned->firebase_json, NULL, NULL, error, sizeof error)) {
       femu_diagnostic_line("error: %s", error);
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 1;
     }
   }
   if (functions_source == CLI_FUNCTIONS_DECLARED ||
-      (functions_source == CLI_FUNCTIONS_DISCOVER && owned.firebase_json.has_functions)) {
+      (functions_source == CLI_FUNCTIONS_DISCOVER && owned->firebase_json.has_functions)) {
     char error[512];
-    bool accepted = femu_firebase_select_functions(&owned.firebase_json, selection.functions_codebase,
+    bool accepted = femu_firebase_select_functions(&owned->firebase_json, selection.functions_codebase,
                                                   &cfg.codebases, &cfg.codebase_count, error, sizeof error);
     uint32_t result = cli_codebase_result(accepted, cfg.codebase_count, inspect_port);
     if (result != CLI_CODEBASE_OK) {
       fprintf(stderr, "error: %s\n", result == CLI_CODEBASE_DEBUG_PORT
               ? "multiple Functions codebases require a dynamic debugger port" : error);
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 1;
     }
     cfg.functions_dir = cfg.codebase_count ? cfg.codebases->source : NULL;
@@ -2186,7 +2193,7 @@ static int cmd_up(int argc, char **argv) {
   if (cfg.functions_dir && inspect_port && profile->functions_isolation_function) {
     fprintf(stderr, "error: functions.isolation \"function\" starts several runner processes per codebase, which cannot share one fixed debugger port. Use --inspect-functions=true to assign a dynamic port to each\n");
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 1;
   }
 
@@ -2197,37 +2204,37 @@ static int cmd_up(int argc, char **argv) {
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
       femu_product_port_request_init(&requests[id], (femu_product_id_t)id);
     }
-    if (owned.has_config) {
-      if (owned.config.has_tasks_port) {
-        femu_product_port_request_set(&requests[FEMU_PRODUCT_TASKS], true, owned.config.tasks_port);
+    if (owned->has_config) {
+      if (owned->config.has_tasks_port) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_TASKS], true, owned->config.tasks_port);
       }
-      if (owned.config.has_eventarc_port) {
-        femu_product_port_request_set(&requests[FEMU_PRODUCT_EVENTARC], true, owned.config.eventarc_port);
+      if (owned->config.has_eventarc_port) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_EVENTARC], true, owned->config.eventarc_port);
       }
-      if (owned.config.has_database_port) {
-        femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, owned.config.database_port);
+      if (owned->config.has_database_port) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, owned->config.database_port);
       }
-      if (owned.config.has_pubsub_port) {
-        femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], true, owned.config.pubsub_port);
+      if (owned->config.has_pubsub_port) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], true, owned->config.pubsub_port);
       }
-      cfg.sessions_allow_non_demo_projects = !owned.config.require_demo_prefix;
+      cfg.sessions_allow_non_demo_projects = !owned->config.require_demo_prefix;
     }
-    if (owned.has_firebase_json) {
-      if (owned.firebase_json.has_tasks) {
-        femu_product_port_request_set(&requests[FEMU_PRODUCT_TASKS], owned.firebase_json.has_tasks_port,
-                                      owned.firebase_json.tasks_port);
+    if (owned->has_firebase_json) {
+      if (owned->firebase_json.has_tasks) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_TASKS], owned->firebase_json.has_tasks_port,
+                                      owned->firebase_json.tasks_port);
       }
-      if (owned.firebase_json.has_eventarc) {
-        femu_product_port_request_set(&requests[FEMU_PRODUCT_EVENTARC], owned.firebase_json.has_eventarc_port,
-                                      owned.firebase_json.eventarc_port);
+      if (owned->firebase_json.has_eventarc) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_EVENTARC], owned->firebase_json.has_eventarc_port,
+                                      owned->firebase_json.eventarc_port);
       }
-      if (owned.firebase_json.has_database) {
-        femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], owned.firebase_json.has_database_port,
-                                      owned.firebase_json.database_port);
+      if (owned->firebase_json.has_database) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], owned->firebase_json.has_database_port,
+                                      owned->firebase_json.database_port);
       }
-      if (owned.firebase_json.has_pubsub) {
-        femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], owned.firebase_json.has_pubsub_port,
-                                      owned.firebase_json.pubsub_port);
+      if (owned->firebase_json.has_pubsub) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], owned->firebase_json.has_pubsub_port,
+                                      owned->firebase_json.pubsub_port);
       }
     }
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
@@ -2240,17 +2247,17 @@ static int cmd_up(int argc, char **argv) {
     if (!femu_only_startable(primary, support_named, support_configured)) {
       fprintf(stderr, "error: No emulators to start: Eventarc and Cloud Tasks are support emulators and a standalone --only selection must name a configured emulators.eventarc or emulators.tasks entry\n");
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 1;
     }
     /* The reference starts its Tasks and Eventarc listeners exclusively with a loaded Functions backend. */
     bool starts_functions = cfg.functions_dir != NULL && cfg.functions_dir[0] != '\0';
     bool eventarc_port_explicit = cli_support_port_pinned(product_flag_given[FEMU_PRODUCT_EVENTARC],
-                                                            owned.has_config, owned.config.has_eventarc_port,
-                                                            owned.has_firebase_json, owned.firebase_json.has_eventarc_port);
+                                                            owned->has_config, owned->config.has_eventarc_port,
+                                                            owned->has_firebase_json, owned->firebase_json.has_eventarc_port);
     bool tasks_port_explicit = cli_support_port_pinned(product_flag_given[FEMU_PRODUCT_TASKS],
-                                                       owned.has_config, owned.config.has_tasks_port,
-                                                       owned.has_firebase_json, owned.firebase_json.has_tasks_port);
+                                                       owned->has_config, owned->config.has_tasks_port,
+                                                       owned->has_firebase_json, owned->firebase_json.has_tasks_port);
     requests[FEMU_PRODUCT_TASKS].configured = starts_functions;
     selection.named[FEMU_PRODUCT_TASKS] = starts_functions;
     requests[FEMU_PRODUCT_EVENTARC].configured = starts_functions;
@@ -2258,10 +2265,10 @@ static int cmd_up(int argc, char **argv) {
     femu_product_ports_apply(&cfg, &selection, requests);
     if (!eventarc_port_explicit) cfg.product_ports[FEMU_PRODUCT_EVENTARC].relocatable = "Eventarc emulator";
     if (!tasks_port_explicit) cfg.product_ports[FEMU_PRODUCT_TASKS].relocatable = "Cloud Tasks emulator";
-    bool hub_config = owned.has_config && owned.config.has_hub_port;
-    bool hub_firebase = owned.has_firebase_json && owned.firebase_json.has_hub;
-    hub_port = cli_launch_port(hub_port, hub_config, owned.config.hub_port,
-                               hub_firebase && owned.firebase_json.has_hub_port, owned.firebase_json.hub_port,
+    bool hub_config = owned->has_config && owned->config.has_hub_port;
+    bool hub_firebase = owned->has_firebase_json && owned->firebase_json.has_hub;
+    hub_port = cli_launch_port(hub_port, hub_config, owned->config.hub_port,
+                               hub_firebase && owned->firebase_json.has_hub_port, owned->firebase_json.hub_port,
                                has_hub_port_flag, hub_port);
     if (hub_auto || hub_port != 0U) {
       cfg.product_ports[FEMU_HUB_SLOT] = (femu_server_product_port_t){
@@ -2270,11 +2277,11 @@ static int cmd_up(int argc, char **argv) {
           .best_effort = femu_hub_best_effort(has_hub_port_flag, hub_config, hub_firebase)};
     }
     if (!has_ui_port_flag) {
-      bool canonical = owned.has_config && owned.config.has_ui_port;
-      bool firebase = owned.has_firebase_json && owned.firebase_json.has_ui;
-      uint16_t port = cli_launch_port(4000U, canonical, owned.config.ui_port,
-                                      firebase && owned.firebase_json.has_ui_port, owned.firebase_json.ui_port, false, 0U);
-      uint32_t ui = cli_ui_listener(port, canonical, firebase, owned.firebase_json.has_ui_enabled, owned.firebase_json.ui_enabled);
+      bool canonical = owned->has_config && owned->config.has_ui_port;
+      bool firebase = owned->has_firebase_json && owned->firebase_json.has_ui;
+      uint16_t port = cli_launch_port(4000U, canonical, owned->config.ui_port,
+                                      firebase && owned->firebase_json.has_ui_port, owned->firebase_json.ui_port, false, 0U);
+      uint32_t ui = cli_ui_listener(port, canonical, firebase, owned->firebase_json.has_ui_enabled, owned->firebase_json.ui_enabled);
       if (ui != CLI_UI_DISABLED) {
         femu_ui_enable(&cfg, port);
         cfg.product_ports[FEMU_UI_PRODUCT_SLOT].best_effort = ui == CLI_UI_DEFAULT;
@@ -2283,28 +2290,28 @@ static int cmd_up(int argc, char **argv) {
     if (cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled) {
       /* `configured_pubsub_handle` (daemon.rs:3040): the profile, the token, the dead-letter grant rule, the project
        * numbers and the push redelivery floor. */
-      femu_ps_settings_t *ps = &owned.pubsub;
+      femu_ps_settings_t *ps = &owned->pubsub;
       memset(ps, 0, sizeof(*ps));
       ps->strict = cfg.profile != NULL && cfg.profile->kind == FEMU_PROFILE_STRICT;
       ps->dead_letter_grants_required = cfg.profile != NULL && cfg.profile->pubsub_dead_letter_iam;
       ps->seed = FEMU_PS_DEFAULT_SEED;
-      if (owned.has_config) {
-        ps->local_bearer_token = owned.config.pubsub_local_bearer_token;
-        ps->push_minimum_redelivery_nanos = owned.config.pubsub_push_minimum_redelivery_interval_millis * 1000000LL;
-        size_t count = owned.config.pubsub_project_number_count;
+      if (owned->has_config) {
+        ps->local_bearer_token = owned->config.pubsub_local_bearer_token;
+        ps->push_minimum_redelivery_nanos = owned->config.pubsub_push_minimum_redelivery_interval_millis * 1000000LL;
+        size_t count = owned->config.pubsub_project_number_count;
         if (count > 0U) {
-          owned.pubsub_numbers = (femu_ps_project_number_t *)calloc(count, sizeof(femu_ps_project_number_t));
-          if (owned.pubsub_numbers == NULL) {
+          owned->pubsub_numbers = (femu_ps_project_number_t *)calloc(count, sizeof(femu_ps_project_number_t));
+          if (owned->pubsub_numbers == NULL) {
             fprintf(stderr, "femu_cli up: out of memory\n");
             free(appcheck_config);
-            up_owned_free(&owned);
+            up_owned_free(owned);
             return 1;
           }
           for (size_t i = 0U; i < count; i++) {
-            owned.pubsub_numbers[i].project = owned.config.pubsub_project_numbers[i].project;
-            owned.pubsub_numbers[i].number = owned.config.pubsub_project_numbers[i].number;
+            owned->pubsub_numbers[i].project = owned->config.pubsub_project_numbers[i].project;
+            owned->pubsub_numbers[i].number = owned->config.pubsub_project_numbers[i].number;
           }
-          ps->project_numbers = owned.pubsub_numbers;
+          ps->project_numbers = owned->pubsub_numbers;
           ps->project_number_count = count;
         }
       }
@@ -2325,7 +2332,7 @@ static int cmd_up(int argc, char **argv) {
       if (!femu_auth_e164_runtime_valid((const uint8_t *)num, strlen(num))) {
         fprintf(stderr, "error: auth.signIn: InvalidPhoneNumber\n");
         free(appcheck_config);
-        up_owned_free(&owned);
+        up_owned_free(owned);
         return 1;
       }
     }
@@ -2341,7 +2348,7 @@ static int cmd_up(int argc, char **argv) {
       (void)femu_format_rfc3339(cfg.clock_start, false, start, NULL);
       fprintf(stderr, "error: firestore.databaseCreateTime %s is after the clock start %s\n", created, start);
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 1;
     }
   }
@@ -2352,7 +2359,7 @@ static int cmd_up(int argc, char **argv) {
     if (start_ns > max_i128 - dur_ns) {
       fprintf(stderr, "error: auth.quota.signUpQuotaConfig: IntervalOverflow\n");
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 1;
     }
   }
@@ -2360,7 +2367,7 @@ static int cmd_up(int argc, char **argv) {
       (cfg.functions_dir == NULL || cfg.functions_dir[0] == '\0')) {
     fprintf(stderr, "error: auth.blockingFunctions requires a running Functions runtime\n");
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 1;
   }
 
@@ -2376,7 +2383,7 @@ static int cmd_up(int argc, char **argv) {
     femu_diagnostic_line("femu_cli up: unsupported export destination '%s': %s", export_dir, strerror(errno));
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 2;
   }
   suite_import_t suite = {.root = -1};
@@ -2390,17 +2397,17 @@ static int cmd_up(int argc, char **argv) {
     femu_diagnostic_line("femu_cli up: cannot read export manifest or Auth data in '%s'", import_dir);
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 2;
   }
 
-  if (!up_validate_database_rules(&owned)) {
+  if (!up_validate_database_rules(owned)) {
     suite_close(&suite);
     femu_arena_destroy(&artifact_config.arena);
     free(import_accounts);
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 1;
   }
 
@@ -2420,7 +2427,7 @@ static int cmd_up(int argc, char **argv) {
       fprintf(stderr, "femu_cli up: failed to initialize server\n");
     }
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return 1;
   }
   if (!log_quiet) {
@@ -2433,48 +2440,48 @@ static int cmd_up(int argc, char **argv) {
     warn_exposed_listener("pubsub", cfg.hosts.pubsub, srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
     warn_exposed_listener("database", cfg.hosts.database, srv.bound_product_port[FEMU_PRODUCT_DATABASE]);
   }
-  if (owned.has_config && owned.config.has_deleted_database_id_cooldown) {
-    femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
+  if (owned->has_config && owned->config.has_deleted_database_id_cooldown) {
+    femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned->config.deleted_database_id_cooldown_seconds);
   }
-  srv.services.history_versions = owned.config.history_versions;
-  srv.services.history_bytes = owned.config.history_bytes;
-  srv.services.fs_text_indexes = owned.text_indexes;
+  srv.services.history_versions = owned->config.history_versions;
+  srv.services.history_bytes = owned->config.history_bytes;
+  srv.services.fs_text_indexes = owned->text_indexes;
   srv.services.fs_lexical_note_pending = true;
   srv.services.fs_sample_seed_set = cfg.has_functions_seed;
   srv.services.fs_sample_seed = cfg.functions_seed;
   srv.services.functions_console_active = !log_quiet;
   srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
   srv.services.rules_denial_log_active = srv.services.profile.rules_denial_log && !log_quiet;
-  if (owned.has_config) {
-    srv.ttl_sweep_interval_seconds = owned.config.ttl_sweep_seconds;
-    srv.non_loopback_control_auth = owned.config.allow_non_loopback_hosts;
-    if (!femu_host_policy_clone(&srv.host_policy, &owned.config.host_policy)) {
+  if (owned->has_config) {
+    srv.ttl_sweep_interval_seconds = owned->config.ttl_sweep_seconds;
+    srv.non_loopback_control_auth = owned->config.allow_non_loopback_hosts;
+    if (!femu_host_policy_clone(&srv.host_policy, &owned->config.host_policy)) {
       if (destination.parent >= 0) (void)close(destination.parent);
       femu_server_destroy(&srv);
       free(appcheck_config);
-      up_owned_free(&owned);
+      up_owned_free(owned);
       return 1;
     }
   }
   srv.clock_start_pinned = clock_start_pinned;
-  bool loaded = up_load_database_rules(&srv, &owned);
-  int declaration_status = loaded ? up_declare_firebase_json(&srv, &owned) : 1;
+  bool loaded = up_load_database_rules(&srv, owned);
+  int declaration_status = loaded ? up_declare_firebase_json(&srv, owned) : 1;
   if (declaration_status) {
     if (destination.parent >= 0) (void)close(destination.parent);
     femu_server_destroy(&srv);
     free(appcheck_config);
-    up_owned_free(&owned);
+    up_owned_free(owned);
     return declaration_status;
   }
   if (!log_quiet) {
-    up_banner(&srv, &cfg, &owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
+    up_banner(&srv, &cfg, owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
               !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
     fflush(stdout);
   }
   /* `exec` shares this stdout and starts its command when the file appears, so the file comes after the banner. */
   int ready_error = cfg.ready_file != NULL && *cfg.ready_file ? femu_server_publish_ready(&srv, cfg.ready_file) : 0;
   if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);
-  int rc = ready_error ? 1 : up_run_watched(&srv, &cfg, &owned);
+  int rc = ready_error ? 1 : up_run_watched(&srv, &cfg, owned);
   if (!log_quiet) femu_cli_announce_stop(srv.stop_signal);
   {
     const char *ack_path = getenv("FIREEMU_STOP_ACK_FILE");
@@ -2514,7 +2521,7 @@ static int cmd_up(int argc, char **argv) {
   if (destination.parent >= 0) (void)close(destination.parent);
   femu_server_destroy(&srv);
   free(appcheck_config);
-  up_owned_free(&owned);
+  up_owned_free(owned);
   return cli_shutdown_status(rc, indexes_ok, export_ok);
 }
 

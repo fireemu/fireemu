@@ -196,6 +196,7 @@ static int resolve(client_t *c, const char *requested) {
                      firebase ? "firebase.json (found in the working directory)" :
                      c->skipped_note ? c->skipped_note :
                      "none found (no fireemu.toml or fireemu.json in the working directory, no firebase.json in it or the parents the search may enter); built-in defaults apply, so no Security Rules are loaded";
+  if (fb) free(fb->databases);
   free(fb);
   if (config) femu_config_destroy(cfg);
   free(cfg);
