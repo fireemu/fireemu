@@ -1,5 +1,6 @@
 #include "femu_pipeline_shape_decisions.h"
 #include "femu_pipeline_shapes.inc"
+#include "femu_pipeline_refusals.inc"
 #include "femu_svc_same.h"
 
 /* Every descent consumes a token from a finite recording. The final NULL is never consumed. */
@@ -63,13 +64,18 @@ static bool fs_shape_value(fs_shape_cursor_t *cursor, const femu_json_val_t *val
 static bool fs_shape_call(fs_shape_cursor_t *cursor, const femu_json_val_t *call) {
   const femu_json_val_t *name = fs_jget(call, "name"), *args = fs_jget(call, "args"), *options = fs_jget(call, "options");
   bool object = call->kind == FEMU_JSON_OBJECT;
-  if (!femu_shape_call_fields(object, object ? call->u.object_val.count : 0U, args != NULL, options != NULL)) return false;
+  bool bogus = fs_jget(call, "bogus") != NULL;
+  if (!femu_shape_call_fields(object, object ? call->u.object_val.count - (size_t)bogus : 0U, args != NULL, options != NULL)) return false;
   if (!name || name->kind != FEMU_JSON_STRING || !fs_shape_take(cursor, name->u.str_val)) return false;
   bool map = options && options->kind == FEMU_JSON_OBJECT;
-  if (!femu_shape_args(options != NULL, map, map ? options->u.object_val.count : 0U, args != NULL,
+  const femu_json_val_t *index = map ? fs_jget(options, "index_field") : NULL;
+  if (!femu_shape_args(options != NULL, map, map ? options->u.object_val.count - (size_t)(index != NULL) : 0U, args != NULL,
                        args && args->kind == FEMU_JSON_ARRAY)) return false;
   for (size_t i = 0; args && i < args->u.array_val.count; ++i)
     if (!fs_shape_value(cursor, &args->u.array_val.items[i])) return false;
+  if (bogus && !fs_shape_take(cursor, femu_slice_from_cstr("+bogus"))) return false;
+  if (index && (!femu_pipeline_get(index, "fieldReferenceValue") ||
+                !fs_shape_take(cursor, femu_slice_from_cstr("+index_field")))) return false;
   return fs_shape_take(cursor, femu_slice_from_cstr(")"));
 }
 
@@ -145,7 +151,7 @@ static bool fs_search_recorded(const femu_json_val_t *stages, const char *messag
   return false;
 }
 
-/* A missing message requests the recorded diagnostic for an unknown function. */
+/* Without a message, look up registry and accumulator diagnostics by call shape. */
 static const char *fs_shape_match(const femu_json_val_t *root, const char *message, bool grpc) {
   if (!root) return NULL;
   const femu_json_val_t *structured = fs_pipeline_member(root, "structuredPipeline", "structured_pipeline");
@@ -156,12 +162,16 @@ static const char *fs_shape_match(const femu_json_val_t *root, const char *messa
                            fs_pipeline_empty_options(structured, 1U), array ? root->u.object_val.count : 0U,
                            fs_jget(root, "database") != NULL)) return NULL;
   if (message && fs_search_recorded(stages, message, grpc)) return message;
-  for (size_t i = 0; i < sizeof(fs_recorded_shapes)/sizeof(*fs_recorded_shapes); ++i) {
-    const char *candidate = fs_recorded_shapes[i].message;
+  const size_t base = sizeof(fs_recorded_shapes) / sizeof(*fs_recorded_shapes);
+  for (size_t i = 0; i < base + sizeof(fs_extra_shapes) / sizeof(*fs_extra_shapes); ++i) {
+    const char *candidate = i < base ? fs_recorded_shapes[i].message : fs_extra_shapes[i-base].message;
+    bool arity = !message && strstr(candidate, "The function '") &&
+                 (strstr(candidate, " takes [") || strstr(candidate, " does not accept "));
+    bool scalar = !message && !strcmp(candidate, "Field references are only allowed in a scalar expression.");
     if (!femu_shape_candidate(message != NULL, message && !strcmp(message, candidate),
-                              !message && strstr(candidate, "does not exist"),
-                              !message && strstr(candidate, "only be used in the search"))) continue;
-    fs_shape_cursor_t cursor = {fs_recorded_shapes[i].tokens, grpc};
+                              arity || (!message && strstr(candidate, "does not exist")),
+                              scalar || (!message && strstr(candidate, "only be used in the search")))) continue;
+    fs_shape_cursor_t cursor = {i < base ? fs_recorded_shapes[i].tokens : fs_extra_shapes[i-base].tokens, grpc};
     size_t j = 0;
     while (j < stages->u.array_val.count && fs_shape_call(&cursor, &stages->u.array_val.items[j])) ++j;
     if (j == stages->u.array_val.count && !*cursor.next) return candidate;

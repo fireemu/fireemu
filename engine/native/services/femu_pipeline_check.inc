@@ -448,7 +448,16 @@ static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_s
   femu_slice_t message = {0};
   fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc};
   femu_svc_err_t error = fs_prepare_expressions(step, c->arena, c->strict, &c->sorts, &message, &check);
+  if (fs_stage_is(op, "aggregate") && error == FEMU_SVC_OK) {
+    const char *candidate = fs_shape_match(c->root, NULL, c->grpc);
+    if (candidate) return fs_check_refuse(c, femu_slice_from_cstr(candidate), (femu_slice_t){0});
+  }
+  if (fs_stage_is(message, "Expressions can be at most 32 levels deep.") ||
+      fs_stage_is(message, "Values can be at most 20 levels deep."))
+    return fs_pipeline_invalid(c->svc, c->arena, message, (femu_slice_t){0}, false, c->status, c->reason, c->ct, c->out);
   femu_slice_t wrong_type = check.wrong_type;
+  if (wrong_type.len && fs_shape_recorded(c->root, "The 'select(...)' stage requires at least one field.", c->grpc))
+    return false;
   if (femu_check_detail(error == FEMU_SVC_ERR_INVALID_ARGUMENT, wrong_type.len != 0U, message.ptr != NULL, message.len) &&
       fs_shape_recorded(c->root, (const char *)message.ptr, c->grpc))
     return fs_pipeline_error_detail(c->svc, c->arena, message, wrong_type, (femu_slice_t){0}, false, NULL, c->status, c->reason, c->ct, c->out);
@@ -520,6 +529,10 @@ static bool fs_check_signature(fs_check_t *c, const femu_json_val_t *step, size_
   if (femu_check_sort_arity(op && op->kind == FEMU_JSON_STRING && fs_stage_is(op->u.str_val, "sort"),
                             args != NULL, args && args->kind == FEMU_JSON_NULL, array, array ? args->u.array_val.count : 0U))
     return fs_check_refuse(c, femu_slice_from_cstr(kSortArity), (femu_slice_t){0});
+  if (op && op->kind == FEMU_JSON_STRING && fs_stage_is(op->u.str_val, "aggregate")) {
+    const char *candidate = fs_shape_match(c->root, NULL, c->grpc);
+    if (candidate && strstr(candidate, "does not exist")) return fs_check_refuse(c, femu_slice_from_cstr(candidate), (femu_slice_t){0});
+  }
   return fs_stage_problem(c->svc, c->arena, step, true, stage_count, c->root, c->grpc, c->status, c->reason, c->ct, c->out);
 }
 

@@ -1009,7 +1009,7 @@ static Error report_argument_issues(const Env *env, const char *name, Policy pol
   if (fault == 4U) return refusal(env, name, "mixed null or wrong argument types");
   if (fault == 5U) return refusal(env, name, "a null beside an argument of the wrong type");
   if (fault == 6U) return FEMU_SVC_OK;
-  if (fault == 7U) return refusal(env, name, "an unrecorded index type");
+  if (fault == 7U && (!env->strict || !env->source || v[first].kind != FEMU_VAL_DOUBLE)) return refusal(env, name, "an unrecorded index type");
   if (fault == 8U) return invalid_suffix(env, "map_set keys must be of type STRING, given type is ",
       femu_slice_from_cstr(femu_pipeline_kind_name(v[first].kind)));
   if (expected == INTEGER && v[first].kind == FEMU_VAL_DOUBLE && policy != RECORDED_STRING && policy != FLOAT_INPUT) return int_argument(env, name, v[first]);
@@ -1070,6 +1070,13 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
     size_t doc = femu_pipeline_last_segment(path.ptr, path.len);
     size_t coll = doc ? femu_pipeline_last_segment(path.ptr, doc - 1) : 0;
     bool parent = is(op, "parent");
+    size_t slashes;
+    femu_pipeline_reference_scan(path.ptr, path.len, &slashes);
+    if (slashes == 4U && is(femu_slice_from_bytes(path.ptr + doc, path.len - doc), "documents")) {
+      if (parent) { *out = (Value){.kind = FEMU_VAL_NULL}; return FEMU_SVC_OK; }
+      return invalid(env, is(op, "document_id") ? "document_id(...) requires a non-empty path." :
+                                                 "collection_id(...) requires a non-empty path.");
+    }
     size_t start, count;
     if (!femu_unary_reference(doc, coll, path.len, parent, is(op, "document_id"), &start, &count)) return INVALID;
     if (parent) {
@@ -1411,9 +1418,21 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   if (is(op, "score")) return invalid(env, "The 'score' function can only be used in the search(...) stage.");
   if (!n && is(op, "current_timestamp")) {
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = env->now};
+    out->u.timestamp_val.nanos -= out->u.timestamp_val.nanos % 1000;
     return FEMU_SVC_OK;
   }
-  if (!n && is(op, "current_document")) { *out = row->fields_map; return FEMU_SVC_OK; }
+  if (!n && is(op, "current_document")) {
+    *out = row->fields_map;
+    if (row->name.len) {
+      Value ref = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = row->name};
+      Value created = {.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = row->create_time};
+      Value updated = {.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = row->update_time};
+      TRY(env->assign(out, femu_slice_from_cstr("__name__"), &ref, env->arena));
+      TRY(env->assign(out, femu_slice_from_cstr("__create_time__"), &created, env->arena));
+      TRY(env->assign(out, femu_slice_from_cstr("__update_time__"), &updated, env->arena));
+    }
+    return FEMU_SVC_OK;
+  }
   if (!n && is(op, "rand")) { *out = real((double)(femu_fs_splitmix64(env->expression_rng) >> 11) * 0x1p-53); return FEMU_SVC_OK; }
   if (!n && is(op, "autogen_document_id")) {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -1447,7 +1466,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
       entries[used++] = (femu_map_entry_t){values[i-1].u.slice_val, &values[i]};
     }
     if (used > 1) qsort(entries, used, sizeof(*entries), entry_order);
-    for (size_t i = 1; i < used; ++i) if (femu_slice_eq(entries[i-1].key, entries[i].key)) return INVALID;
+    for (size_t i = 1; i < used; ++i) if (femu_slice_eq(entries[i-1].key, entries[i].key))
+      return invalid_suffix(env, "map(...) constructor given duplicate key: ", entries[i].key);
     *out = map ? (Value){.kind = FEMU_VAL_MAP, .u.map_val = {entries, used}} :
                  (Value){.kind = FEMU_VAL_ARRAY, .u.array_val = {values, n}};
     return FEMU_SVC_OK;
@@ -1933,8 +1953,10 @@ static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t 
     }
     if (!femu_group_item(missing, v.kind == FEMU_VAL_NULL, predicate, v.kind == FEMU_VAL_BOOL && v.u.bool_val, sum || average, numeric(v))) continue;
     if (sum || average) {
-      if (seen) TRY(arithmetic(femu_slice_from_cstr("add"), *result, v, result));
-      else *result = v;
+      if (seen) {
+        if (arithmetic(femu_slice_from_cstr("add"), *result, v, result) != FEMU_SVC_OK)
+          return invalid(env, "Long overflow");
+      } else *result = v;
     } else if (low || high) {
       int c = 0;
       if (seen) TRY(compare(env, &v, result, &c));
@@ -2721,6 +2743,15 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       const Json *fields = aliases(arg);
       size_t width = fields ? fields->u.object_val.count : 0;
       if (length(args) != 1 || !width || !femu_group_projection(fields != NULL, width)) return INVALID;
+      /* Evaluate aliases in wire order without changing the parser's sorted lookup table. */
+      Json projection = *fields;
+      femu_json_member_t ordered[64];
+      if (env->source && select && width > 1U && width <= 64U) {
+        memcpy(ordered, fields->u.object_val.members, width * sizeof(*ordered));
+        qsort(ordered, width, sizeof(*ordered), femu_json_parsed_member_source_cmp);
+        projection.u.object_val.members = ordered;
+        fields = &projection;
+      }
       for (size_t i = 0; i < *n; ++i) {
         Row *r = &(*rows)[i];
         Value map = select ? (Value){.kind = FEMU_VAL_MAP} : r->fields_map;

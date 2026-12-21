@@ -40,6 +40,51 @@ static inline uint64_t femu_pipeline_boundary(uint64_t start, uint64_t end, uint
   return amount > end - start ? end : start + amount;
 }
 
+_include_pulse(FemuPipelineReference,
+  let slash (b: FStar.UInt8.t) : nat = if FStar.UInt8.v b = 47 then 1 else 0
+  let rec count (s: Seq.seq FStar.UInt8.t) (i: nat) : Tot nat (decreases i) =
+    if i = 0 || i > Seq.length s then 0 else count s (i - 1) + slash (Seq.index s (i - 1))
+  let rec clear (s: Seq.seq FStar.UInt8.t) (i: nat) : Tot nat (decreases i) =
+    if i < 2 || i > Seq.length s then 0 else
+    if slash (Seq.index s (i - 1)) = 0 || slash (Seq.index s (i - 2)) = 0 then clear s (i - 1) else 1
+  let extend (s: Seq.seq FStar.UInt8.t) (i: nat)
+    : Lemma (requires i < Seq.length s /\ clear s i == 0
+                       /\ (i == 0 \/ slash (Seq.index s i) == 0 \/ slash (Seq.index s (i - 1)) == 0))
+            (ensures clear s (i + 1) == 0) = ()
+  let step (s: Seq.seq FStar.UInt8.t) (i: nat)
+    : Lemma (requires i < Seq.length s) (ensures count s (i + 1) == count s i + slash (Seq.index s i)) = ()
+)
+
+/* Count separators up to the first empty interior segment. */
+static inline size_t femu_pipeline_reference_scan(_array const uint8_t *path, size_t len, _out size_t *slashes)
+  _requires(path._length == len)
+  _ensures(return <= len && *slashes <= return)
+  _ensures((_specint)_inline_pulse(FemuPipelineReference.clear (reveal val_path) $((_specint)return)) == 0)
+  _ensures((_specint)*slashes == (_specint)_inline_pulse(FemuPipelineReference.count (reveal val_path) $((_specint)return)))
+  _ensures(return < len ==> return > 0U && path[return - 1U] == 47U && path[return] == 47U)
+{
+  size_t pos = 0U;
+  size_t count = 0U;
+  *slashes = 0U;
+  while (pos < len)
+    _invariant(pos <= len && count <= pos)
+    _invariant((_specint)_inline_pulse(FemuPipelineReference.clear (reveal val_path) $((_specint)pos)) == 0)
+    _invariant((_specint)count == (_specint)_inline_pulse(FemuPipelineReference.count (reveal val_path) $((_specint)pos)))
+    _decreases(len - pos)
+  {
+    _ghost_stmt(FemuPipelineReference.step (reveal val_path) (SizeT.v $(pos)));
+    if (pos > 0U && path[pos - 1U] == 47U && path[pos] == 47U) {
+      *slashes = count;
+      return pos;
+    }
+    _ghost_stmt(FemuPipelineReference.extend (reveal val_path) (SizeT.v $(pos)));
+    if (path[pos] == 47U) count++;
+    pos++;
+  }
+  *slashes = count;
+  return len;
+}
+
 /* Start of the final path segment, or zero when there is no slash. */
 static inline size_t femu_pipeline_last_segment(_array const uint8_t *path, size_t len)
   _requires(path._length == len)

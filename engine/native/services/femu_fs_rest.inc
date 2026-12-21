@@ -958,6 +958,7 @@ static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max, in
 
 /* Whether the transcoder takes `v` for a scalar or enum member (`transcode.rs` check_scalar). */
 static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
+  if (f->kind == FS_TC_DOUBLE && v->kind == FEMU_JSON_UINT64) return true;
   switch (femu_fs_tc_scalar(f->kind, v->kind)) {
     case FEMU_FS_TC_SCALAR_VALID: return true;
     case FEMU_FS_TC_SCALAR_ENUM_NAME:

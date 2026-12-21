@@ -461,6 +461,8 @@ static bool fs_pipeline_recorded_member(const femu_json_val_t *root, const femu_
 
 /* Check malformed envelopes against the same schema as the REST query transcoder.
  * A recorded refusal includes the entire BadRequest. Other strict errors carry only the description. */
+static bool fs_shape_recorded(const femu_json_val_t *root, const char *message, bool grpc);
+
 static bool fs_pipeline_wire_error(femu_services_t *svc, femu_arena_t *arena, const femu_json_val_t *root,
                                    const femu_json_val_t *stages, uint16_t *status, const char **reason,
                                    const char **ct, femu_slice_t *out) {
@@ -479,6 +481,8 @@ static bool fs_pipeline_wire_error(femu_services_t *svc, femu_arena_t *arena, co
   femu_slice_t message = femu_slice_from_cstr(kFsPayloadInvalid);
   if (action == 2U && !fs_tc_descriptions(c, &message))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+  if (strict && c->count == 1U && fs_shape_recorded(root, (const char *)message.ptr, false))
+    return fs_reply_schema_refusal(root, &kTcExecutePipeline, true, arena, status, reason, ct, out);
   return fs_pipeline_invalid(svc, arena, message, femu_slice_from_cstr(""), unobserved,
                              status, reason, ct, out);
 }
@@ -555,6 +559,8 @@ static const char *fs_pipeline_geopoint_problem(const femu_json_val_t *value) {
 }
 
 #include "femu_pipeline_shape.inc"
+#include "femu_fs_utf16.h"
+#include <limits.h>
 #include "femu_pipeline_spelling_decisions.h"
 #include "femu_pipeline_operand_decisions.h"
 #include "femu_pipeline_stage_decisions.h"
@@ -740,9 +746,17 @@ static const char *fs_pipeline_value_problem(const femu_json_val_t *value, bool 
     for (size_t i = 0; i < count; ++i) {
       const femu_json_member_t *entry = &items->u.object_val.members[i];
       if (((const femu_json_obj_node_t *)entry->value)->repeated) repeated = true;
-      if (femu_fs_map_key_classify(entry->key, false) != 4U || femu_slice_eq(entry->key, femu_slice_from_cstr("__type__"))) continue;
+      if (!femu_fs_reserved_name(entry->key.ptr, entry->key.len) || femu_slice_eq(entry->key, femu_slice_from_cstr("__type__"))) continue;
       if (!sorted) sorted = entry;
       if (!first || femu_json_parsed_member_source_cmp(entry, first) < 0) first = entry;
+    }
+    if (first && !repeated) {
+      for (size_t i = 0; i < count; ++i) {
+        const femu_json_member_t *entry = &items->u.object_val.members[i];
+        if (femu_json_parsed_member_source_cmp(entry, first) >= 0) continue;
+        const char *error = fs_pipeline_value_problem(entry->value, false, false, false, arena, oom, strict);
+        if (error || *oom) return error;
+      }
     }
     if (first) {
       /* Duplicate keys invalidate the source order used by the reference decoder. */
@@ -758,6 +772,8 @@ static const char *fs_pipeline_value_problem(const femu_json_val_t *value, bool 
     const femu_json_val_t *entry = map ? items->u.object_val.members[i].value : &items->u.array_val.items[i];
     const char *error = fs_pipeline_value_problem(entry, false, aliases, false, arena, oom, strict);
     if (error || *oom) return error;
+    if (map && !aliases && !items->u.object_val.members[i].key.len && !fs_pipeline_expression_kind(entry))
+      return "Property names cannot be empty.";
   }
   return NULL;
 }
@@ -967,7 +983,7 @@ static bool fs_stage_problem(femu_services_t *svc, femu_arena_t *arena, const fe
       bool integer = sample && n && femu_pipeline_get(a, "integerValue");
       bool modes = integer && n == 3U && femu_pipeline_get(a + 1, "stringValue") && femu_pipeline_get(a + 2, "stringValue");
       bool recorded = recorded_shape && femu_stage_wrong_sample(n, count, sample, integer, modes);
-      if (!strcmp(op, "aggregate") || !strcmp(op, "distinct"))
+      if (!recorded || !strcmp(op, "aggregate") || !strcmp(op, "distinct"))
         recorded = fs_shape_recorded(root, msg, grpc);
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(msg), empty, !recorded, status, reason, ct, out);
     }
@@ -1274,6 +1290,7 @@ static femu_svc_err_t fs_check_function_arity(const fs_function_spec_t *spec, fe
 /* A literal container never introduces another operand, even inside a function. */
 typedef struct {
   bool strict, grpc, predicate, defer_constant;
+  unsigned value_depth;
   femu_slice_t wrong_type;
 } fs_operand_check_t;
 
@@ -1367,6 +1384,14 @@ static femu_svc_err_t fs_decode_operand(const femu_json_val_t *expr, femu_arena_
     femu_slice_t *message, fs_operand_check_t *check, const fs_alias_scope_t *scope, unsigned depth, bool literal) {
   bool strict = check->strict;
   if (depth > 100U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (depth >= 32U && fs_value_payload(expr, "functionValue")) {
+    *message = femu_slice_from_cstr("Expressions can be at most 32 levels deep.");
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
+  if (check->value_depth >= 20U && (fs_value_payload(expr, "arrayValue") || fs_value_payload(expr, "mapValue"))) {
+    *message = femu_slice_from_cstr("Values can be at most 20 levels deep.");
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
   const char *kind = literal ? fs_pipeline_expression_kind(expr) : NULL;
   if (kind) {
     const char *error = fs_fmt(arena, "Value type is not supported: %s", kind);
@@ -1380,8 +1405,31 @@ static femu_svc_err_t fs_decode_operand(const femu_json_val_t *expr, femu_arena_
       array && array->kind == FEMU_JSON_ARRAY ? array->u.array_val.count : 0;
   for (size_t i = 0; i < count; ++i) {
     const femu_json_val_t *child = map ? map->u.object_val.members[i].value : &array->u.array_val.items[i];
+    ++check->value_depth;
     femu_svc_err_t err = fs_decode_operand(child, arena, message, check, scope, depth + 1, true);
+    --check->value_depth;
     if (err != FEMU_SVC_OK) return err;
+  }
+  const femu_json_val_t *reference = fs_value_payload(expr, "referenceValue");
+  if (reference && reference->kind == FEMU_JSON_STRING && reference->u.str_val.len <= INT_MAX) {
+    femu_slice_t path = reference->u.str_val;
+    const char *s = path.len ? (const char *)path.ptr : "";
+    const char *error = NULL;
+    size_t slashes;
+    size_t end = femu_pipeline_reference_scan(path.ptr, path.len, &slashes);
+    if (path.len < 9U || memcmp(s, "projects/", 9U))
+      error = fs_fmt(arena, "Document parent name \"%.*s\" lacks \"projects\" at index 0.", (int)path.len, s);
+    else if (end < path.len)
+      error = fs_fmt(arena, "Document parent name \"%.*s\" lacks a resource id at index %zu.",
+                     (int)path.len, s, (size_t)femu_fs_utf16_units(path.ptr, end));
+    else if (slashes >= 5U && slashes % 2U)
+      error = fs_fmt(arena, "Document parent name \"%.*s\" lacks \"/\" at index %zu.",
+                     (int)path.len, s, (size_t)femu_fs_utf16_units(path.ptr, path.len));
+    if (arena->allocation_failed) return FEMU_SVC_ERR_OOM;
+    if (error) {
+      *message = femu_slice_from_cstr(error);
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
   }
   const femu_json_val_t *path = fs_value_payload(expr, "fieldReferenceValue");
   if (path && path->kind == FEMU_JSON_STRING) {
@@ -1416,7 +1464,7 @@ static femu_svc_err_t fs_decode_operand(const femu_json_val_t *expr, femu_arena_
     return FEMU_SVC_ERR_UNIMPLEMENTED;
   }
   const femu_json_val_t *options = fs_jget(fn, "options");
-  if (strict && options && options->kind == FEMU_JSON_OBJECT && options->u.object_val.count)
+  if (strict && options && options->kind == FEMU_JSON_OBJECT && options->u.object_val.count && !fs_stage_is(op, "document_id"))
     return fs_function_refusal(arena, op, true, message);
   size_t argc = args && args->kind == FEMU_JSON_ARRAY ? args->u.array_val.count : 0;
   const fs_function_spec_t *spec = &fs_pipeline_functions[n-1];
@@ -1661,6 +1709,7 @@ static femu_svc_err_t fs_pipeline_assign(femu_value_t *map, femu_slice_t path,
   uint32_t action = femu_row_missing(split, depth);
   if (action == 3U) return FEMU_SVC_ERR_OOM;
   if (!action) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (!value && depth > 1U) return femu_pipeline_select_missing(map, path, arena);
   return fs_pipeline_set_path(map, parts, depth, value, arena) ? FEMU_SVC_OK : FEMU_SVC_ERR_OOM;
 }
 
@@ -1894,6 +1943,22 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
     }
     if (matches && problem) {
+      if (strict_profile && stage_count > 1U) {
+        fs_check_t early = {.svc = svc, .arena = arena, .project = proj, .database = db, .root = shape_root,
+                            .grpc = producer != NULL, .strict = true, .status = status, .reason = reason, .ct = ct, .out = out};
+        for (size_t i = 1; i < stage_count; ++i) {
+          const femu_json_val_t *step = &stages->u.array_val.items[i];
+          const femu_json_val_t *name = fs_jget(step, "name");
+          if (!name || name->kind != FEMU_JSON_STRING || !fs_stage_is(name->u.str_val, "select")) continue;
+          const femu_json_val_t *fields = fs_alias_fields(step, 0U);
+          if (!fields || fields->kind != FEMU_JSON_OBJECT) continue;
+          for (size_t j = 0; j < fields->u.object_val.count; ++j) {
+            fs_alias_t alias;
+            femu_json_member_t member = fields->u.object_val.members[j];
+            if (fs_read_alias(&early, member.key, member.value, &alias)) return true;
+          }
+        }
+      }
       if (strict_profile && fs_shape_recorded(shape_root, problem, producer != NULL))
         return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(problem), femu_slice_from_cstr(""), false, status, reason, ct, out);
       uint32_t label = femu_result_local(strict_profile,
@@ -2038,7 +2103,8 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     femu_pipeline_env_t env = {
       .sort_cursor = &sort_cursor, .wrong_type = &wrong_type,
       .recorded_array_sum = fs_shape_recorded(shape_root, "The function array_sum(...) requires `Array` but got `LONG`.", producer != NULL),
-      .now = femu_services_i128_to_ts(now), .daemon_seed = daemon_seed,
+      /* Sample the server virtual clock once for all expressions, independently of the read snapshot. */
+      .now = femu_services_i128_to_ts(svc->auth_now_fn ? svc->auth_now_fn(svc->auth_now_ctx) : now), .daemon_seed = daemon_seed,
       .expression_rng = &expression_rng, .sample_requests = &svc->fs_sample_requests, .detail = &detail,
       .arena = arena, .source = &source, .indexes = svc->fs_text_indexes,
       .lexical_note_pending = &svc->fs_lexical_note_pending,
@@ -2068,8 +2134,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
         return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), (femu_slice_t){0}, true, status, reason, ct, out);
       if (typed == 2U)
         return fs_pipeline_error_detail(svc, arena, femu_slice_from_cstr(detail), wrong_type, (femu_slice_t){0}, false, NULL, status, reason, ct, out);
-      static const char coercion[] = "Cannot coerce Float64 (";
-      bool unobserved = !strncmp(detail, "FS_TEXT_QUERY: ", 15) || strncmp(detail, coercion, sizeof(coercion) - 1) == 0;
+      bool unobserved = !strncmp(detail, "FS_TEXT_QUERY: ", 15);
       if (strict_profile && !unobserved)
         unobserved = !fs_shape_recorded(shape_root, detail, producer != NULL);
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), unobserved, status, reason, ct, out);
