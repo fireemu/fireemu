@@ -95,6 +95,16 @@ static FEMU_TEST_NOINLINE void test_cov_config_toml_and_cli_entrypoints(void) {
   CHECK(femu_arena_init(&arena, 65536U));
 
   /* femu_config_release_number */
+  static const char *const valid_releases[] = {"1.0.0", "1.0.0-rc.1", "1.0.0-beta.2", "0.80.5-alpha.1", "1.2.3-A-b.0", "1.0.0-AZaz09.01b"};
+  static const char *const invalid_releases[] = {
+    "1.0", "1.0.0.0", "1.0-rc", "1.0.-rc", "1.0.0-", "1.0.0-.1", "1.0.0-rc..1", "1.0.0-rc/1",
+    "1.0.0-rc.1.", "1.0.0-rc.01", "1.0.0-rc_1", "1.0.0-rc\n", "1.0.0-../x", "1.0.0-rc+build",
+    "1.0.0-09", "1.0.0-:", "1.0.0-@", "1.0.0-[", "1.0.0-`", "1.0.0-{", "1.0./", "1.0.:"
+  };
+  for (size_t i = 0; i < sizeof(valid_releases) / sizeof(valid_releases[0]); ++i)
+    CHECK(femu_config_release_number((const uint8_t *)valid_releases[i], strlen(valid_releases[i])));
+  for (size_t i = 0; i < sizeof(invalid_releases) / sizeof(invalid_releases[0]); ++i)
+    CHECK(!femu_config_release_number((const uint8_t *)invalid_releases[i], strlen(invalid_releases[i])));
   CHECK(femu_config_release_number((const uint8_t *)"0.0.1", 5U));
   CHECK(femu_config_release_number((const uint8_t *)"1.23.456", 8U));
   CHECK(!femu_config_release_number((const uint8_t *)"1.2", 3U));
@@ -188,6 +198,12 @@ static FEMU_TEST_NOINLINE void test_cov_config_toml_and_cli_entrypoints(void) {
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"$schema\":123}", &cfg, NULL, err, sizeof(err)));
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"$schema\":\"https://example.com/s.json\"}", &cfg, NULL, err, sizeof(err)));
   CHECK(cov_cfg_parse_json("{\"schemaVersion\":1,\"$schema\":\"https://raw.githubusercontent.com/fireemu/fireemu/main/spec/config/fireemu.schema.json\"}",
+                           &cfg, NULL, err, sizeof(err)));
+  femu_config_destroy(&cfg);
+  CHECK(cov_cfg_parse_json("{\"schemaVersion\":1,\"$schema\":\"https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0-rc.1/spec/config/fireemu.schema.json\"}",
+                           &cfg, NULL, err, sizeof(err)));
+  femu_config_destroy(&cfg);
+  CHECK(cov_cfg_parse_toml("schemaVersion = 1\n\"$schema\" = \"https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0-rc.1/spec/config/fireemu.schema.json\"\n",
                            &cfg, NULL, err, sizeof(err)));
   femu_config_destroy(&cfg);
   CHECK(cov_cfg_parse_json("{\"schemaVersion\":1,\"$schema\":\"https://fireemu.dev/spec/config/fireemu.schema.json\"}",

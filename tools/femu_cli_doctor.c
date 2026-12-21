@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "femu_version.h"
 #include "femu_cli_doctor.h"
 #include "femu_cli_doctor_rules.h"
 #include "femu_cli_doctor_values.h"
@@ -139,7 +140,7 @@ static int node(void) {
 
 static bool report(void) {
   puts(
-      "ok fireemu                     0.80.2\nok target                      " OS "-" ARCH
+      "ok fireemu                     " FEMU_VERSION "\nok target                      " OS "-" ARCH
       "\nok vendored googleapis commit  1f38da6aa7661cf22e17247ad33d2d566a2c356e"
       "\nok limit catalogs              firebase-auth-2026-08-30, firebase-rules-2026-08-25, firestore-enterprise-native-2026-08-27, firestore-standard-2026-08-25, firestore-standard-query-2026-08-25");
   bool ui = femu_ui_bundle_file_count != 0;

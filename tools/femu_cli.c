@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "femu_version.h"
 #include "femu_diagnostic.h"
 #include "femu_hosting_config.h"
 #include "femu_cli_help.h"
@@ -2487,7 +2488,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "error: usage: fireemu --version\n");
       return 2;
     }
-    puts("fireemu 0.80.2");
+    puts("fireemu " FEMU_VERSION);
     return 0;
   }
   if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||

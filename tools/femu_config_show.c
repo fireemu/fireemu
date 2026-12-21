@@ -1,3 +1,4 @@
+#include "femu_version.h"
 #include "femu_diagnostic.h"
 #include "femu_config_show.h"
 #include "femu_json_pretty.h"
@@ -1313,7 +1314,7 @@ static bool print_manifest(femu_arena_t *arena, const femu_profile_t *profile) {
     }
     printf("\n    }");
   }
-  printf("\n  ],\n  \"productionExact\": %s,\n  \"profile\": \"%s\",\n  \"version\": \"0.80.2\"\n}\n",
+  printf("\n  ],\n  \"productionExact\": %s,\n  \"profile\": \"%s\",\n  \"version\": \"" FEMU_VERSION "\"\n}\n",
          profile->production_exact ? "true" : "false", femu_profile_name(profile->kind));
   return true;
 }

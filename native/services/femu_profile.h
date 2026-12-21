@@ -9,9 +9,7 @@
 #include "femu_clock.h"
 #include "femu_profile_labels.h"
 #include "femu_slice.h"
-
-/* The native package version reported by `GET /v1/capabilities`. */
-#define FEMU_VERSION "0.80.2"
+#include "femu_version.h"
 
 /* The compatibility profile (reference `config.rs` `CompatibilityProfile`): `emulator` reproduces the pinned official
  * emulators, `strict` behaves like production Firebase where they do not. The reference's default is `strict`; this

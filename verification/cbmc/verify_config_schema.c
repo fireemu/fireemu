@@ -62,8 +62,25 @@ void proof_config_schema_release_number(void) {
   if (first < len) {
     size_t second = first + 1U;
     while (second < len && bytes[second] != '.') second++;
+    size_t patch_end = second + 1U;
+    while (patch_end < len && bytes[patch_end] != '-') patch_end++;
     expected = second < len && release_component(bytes, 0U, first) &&
-               release_component(bytes, first + 1U, second) && release_component(bytes, second + 1U, len);
+               release_component(bytes, first + 1U, second) && release_component(bytes, second + 1U, patch_end);
+    if (expected && patch_end < len) {
+      size_t start = patch_end + 1U;
+      for (size_t end = start; end <= len; end++) {
+        if (end < len && bytes[end] != '.') continue;
+        bool numeric = true;
+        for (size_t j = start; j < end; j++) {
+          uint8_t ch = bytes[j];
+          if (ch >= '0' && ch <= '9') continue;
+          numeric = false;
+          if (ch != '-' && !(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z')) expected = false;
+        }
+        if (numeric && !release_component(bytes, start, end)) expected = false;
+        start = end + 1U;
+      }
+    }
   }
   assert(femu_config_release_number(bytes, len) == expected);
 }

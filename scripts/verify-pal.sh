@@ -263,7 +263,7 @@ verify_kernel "femu_wire_unary_metadata" "native/wire/femu_wire.c" \
 
 verify_kernel "femu_grpc_read_nanos" "native/wire/femu_wire.c" femu_grpc_read_nanos_class
 
-verify_kernel "femu_config_release_number" "native/io/femu_config.c" femu_config_release_number femu_config_zone_input femu_config_scheduler_refusal
+verify_kernel "femu_config_release_number" "native/io/femu_config.c" femu_config_identifier_byte femu_config_release_number femu_config_zone_input femu_config_scheduler_refusal
 
 # 10. femu_re2.{h,c} (6 kernels)
 verify_kernel "femu_re2" "native/re2/femu_re2.c" \

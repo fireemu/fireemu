@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "femu_version.h"
 #include "femu_hub_decide.h"
 #include "femu_format.h"
 #include "femu_diagnostic.h"
@@ -27,7 +28,6 @@
 #include <unistd.h>
 
 _Static_assert(FEMU_HUB_SLOT < FEMU_SERVER_MAX_PRODUCT_PORTS, "Hub needs a dedicated listener");
-#define HUB_VERSION "0.80.2"
 
 static const char *host(const char *bind) {
   const char *const choices[2] = {"127.0.0.1", bind};
@@ -133,7 +133,7 @@ void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *
   char path[1024], body[8192], address[64];
   if (!locator_path(project, path, sizeof(path))) return;
   int n = snprintf(body, sizeof(body),
-               "{\"version\":\"" HUB_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld,"
+               "{\"version\":\"" FEMU_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld,"
                "\"fireemuControlToken\":\"%s\",\"fireemuControlUrl\":\"http://%s:%u\","
                "\"fireemuEnvironment\":{\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
                femu_server_connect_host(srv->bind_hosts.hub, address), srv->bound_product_port[FEMU_HUB_SLOT],
@@ -479,7 +479,7 @@ static femu_product_verdict_t respond(femu_server_t *srv, void *ctx, femu_conn_r
   } else if (eq(req->method, "GET") && eq(path, "/")) {
     char body[512], address[64];
     unsigned port = srv->bound_product_port[FEMU_HUB_SLOT];
-    snprintf(body, sizeof(body), "{\"host\":\"%s\",\"port\":%u,\"version\":\"" HUB_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld}",
+    snprintf(body, sizeof(body), "{\"host\":\"%s\",\"port\":%u,\"version\":\"" FEMU_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld}",
              host(srv->bind_hosts.hub), port, femu_server_connect_host(srv->bind_hosts.hub, address), port, (long)getpid());
     femu_ps_buf_str(&out, body);
   } else {

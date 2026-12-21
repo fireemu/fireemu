@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "femu_version.h"
 #include "femu_cli_init.h"
 #include "femu_cli_init_rules.h"
 #include "femu_cli_ops_rules.h"
@@ -15,9 +16,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define FEMU_INIT_SCHEMA_URL "https://raw.githubusercontent.com/fireemu/fireemu/" FEMU_SCHEMA_REF "/spec/config/fireemu.schema.json"
+
 /* Documentation templates emitted by fireemu 0.79.3 init --reference. */
 static const char reference_toml[] =
-  "#:schema https://raw.githubusercontent.com/fireemu/fireemu/main/spec/config/fireemu.schema.json\n"
+  "#:schema " FEMU_INIT_SCHEMA_URL "\n"
   "# This reference file is not loaded by fireemu. Edit fireemu.toml to configure it.\n"
   "# Copying a key into fireemu.toml makes it explicit and stops productionExact from switching that key. Commented examples are not active defaults.\n"
   "\n"
@@ -31,7 +34,7 @@ static const char reference_toml[] =
   "\n"
   "# $schema:\n"
   "# No description in the schema. Default: no default.\n"
-  "# \"$schema\" = \"https://raw.githubusercontent.com/fireemu/fireemu/main/spec/config/fireemu.schema.json\"\n"
+  "# \"$schema\" = \"" FEMU_INIT_SCHEMA_URL "\"\n"
   "\n"
   "# eventarc:\n"
   "# No description in the schema. Default: no default.\n"
@@ -867,7 +870,7 @@ static const char reference_jsonc[] =
   "\n"
   "  // $schema:\n"
   "  // No description in the schema. Default: no default.\n"
-  "  // \"$schema\": \"https://raw.githubusercontent.com/fireemu/fireemu/main/spec/config/fireemu.schema.json\"\n"
+  "  // \"$schema\": \"" FEMU_INIT_SCHEMA_URL "\"\n"
   "\n"
   "  // eventarc:\n"
   "  // No description in the schema. Default: no default.\n"
@@ -2123,11 +2126,11 @@ int femu_cli_init(int argc, char **argv) {
       if (!quoted) goto oom;
     }
     if (check(dest, o.force, quoted, NULL) || (o.reference && check(ref, o.force, NULL, NULL))) goto done;
-    size_t size = femu_cli_reserve_size(quoted ? strlen(quoted) : 0U, 512U, SIZE_MAX);
+    size_t size = femu_cli_reserve_size(quoted ? strlen(quoted) : 0U, 512U + sizeof(FEMU_SCHEMA_REF), SIZE_MAX);
     if (!size) goto oom;
     document = malloc(size);
     if (!document) goto oom;
-    snprintf(document, size, "#:schema https://raw.githubusercontent.com/fireemu/fireemu/main/spec/config/fireemu.schema.json\nschemaVersion = 1\nprofile = \"%s\"\n%s%s%sfirestore.apiMode = \"native\"\nfirestore.edition = \"standard\"\n",
+    snprintf(document, size, "#:schema " FEMU_INIT_SCHEMA_URL "\nschemaVersion = 1\nprofile = \"%s\"\n%s%s%sfirestore.apiMode = \"native\"\nfirestore.edition = \"standard\"\n",
              o.profile ? o.profile : "strict", quoted ? "firebaseJson = " : "", quoted ? quoted : "", quoted ? "\n" : "");
     if (publish(dest, document, o.force, quoted)) goto done;
   }

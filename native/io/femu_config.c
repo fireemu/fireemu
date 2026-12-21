@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "femu_arena.h"
 #include "femu_diagnostic.h"
 #include "femu_auth_signin_config.h"
 #include "femu_auth_password_policy.h"
@@ -31,6 +32,12 @@ static inline bool femu_config_zone_input(_array const uint8_t *text, size_t len
   return true;
 }
 
+static inline bool femu_config_identifier_byte(uint8_t ch)
+  _ensures(return == (ch == 45 || (48 <= ch && ch <= 57) || (65 <= ch && ch <= 90) || (97 <= ch && ch <= 122)))
+{
+  return ch == 45U || (48U <= ch && ch <= 57U) || (65U <= ch && ch <= 90U) || (97U <= ch && ch <= 122U);
+}
+
 bool femu_config_release_number(_array const uint8_t *text, size_t len)
   _requires(text._length == len)
   _ensures(len < 5 ==> !return)
@@ -44,6 +51,10 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
     _invariant(text._length == len && i <= len && dots <= 2)
   {
     uint8_t ch = text[i];
+    if (ch == 45U) {
+      if (dots != 2U || !has_digit) return false;
+      break;
+    }
     if (ch == 46U) {
       if (!has_digit || dots == 2U) return false;
       dots = dots + 1U;
@@ -55,7 +66,31 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
     }
     i = i + 1U;
   }
-  return dots == 2U && has_digit;
+  if (i == len) return dots == 2U && has_digit;
+
+  /* A leading zero is allowed only if the identifier eventually contains a non-digit. */
+  i = i + 1U;
+  size_t start = i;
+  bool numeric = true;
+  bool padded = false;
+  while (i < len)
+    _invariant(text._length == len && start <= i && i <= len)
+  {
+    uint8_t ch = text[i];
+    if (ch == 46U) {
+      if (i == start || (numeric && padded)) return false;
+      start = i + 1U;
+      numeric = true;
+      padded = false;
+    } else {
+      if (!femu_config_identifier_byte(ch)) return false;
+      if (ch < 48U || ch > 57U) numeric = false;
+      if (i == start) leading_zero = ch == 48U;
+      else padded = leading_zero;
+    }
+    i = i + 1U;
+  }
+  return i > start && !(numeric && padded);
 }
 
 /* The pending buffer contains consecutive NUL-terminated notes. */

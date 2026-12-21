@@ -173,7 +173,7 @@ bool femu_config_inspect_text(const char *path, femu_slice_t input, femu_config_
 
 void femu_config_destroy(femu_config_t *cfg);
 
-/* Recognizes the plain major.minor.patch portion of a release schema URL. */
+/* Recognizes the major.minor.patch portion and optional SemVer prerelease suffix of a release schema URL. */
 bool femu_config_release_number(_array const uint8_t *text, size_t len)
   _requires(text._length == len)
   _ensures(len < 5 ==> !return);

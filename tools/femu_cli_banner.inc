@@ -1,4 +1,4 @@
-/* Startup diagnostics follow fireemu 0.80.2. The CLI reports the same compatibility version. */
+/* Startup diagnostics use the same version as the CLI. */
 #include "femu_cli_display.h"
 #include "femu_hosting.h"
 #include "femu_functions_discovery.h"
@@ -189,7 +189,7 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
   }
   if (s->blocking_kid[0])
     printf("  blocking tokens:  production (RS256 kid %s), key held in memory only\n", s->blocking_kid);
-  printf("fireemu %s (v0.80.2)\n", verb);
+  printf("fireemu %s (v" FEMU_VERSION ")\n", verb);
   banner_origin(o, config, firebase);
   if (only->given && !only->hosting) puts("  hosting:          not selected by --only (nothing is bound)");
   else if (!s->hosting) puts("  hosting:          not configured (hosting.public in firebase.json)");
