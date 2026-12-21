@@ -1684,7 +1684,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
   CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollStart, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", id))));
   const char *secret = sa5_field(&x.e, "sharedSecretKey");
   session = sa5_field(&x.e, "sessionInfo");
-  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollFinalize, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}", id, session, mf_totp_code(secret, A8_NOW)))));
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollFinalize, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"displayName\":\"Authenticator\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}", id, session, mf_totp_code(secret, A8_NOW)))));
   claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "idToken")).claims;
   factor_at = strstr(claims, "\"second_factor_identifier\":\"");
   CHECK(factor_at != NULL);
@@ -1801,7 +1801,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_pict(void) {
       body = sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"totpVerificationInfo\":{\"verificationCode\":\"%s\"}}", pending, factor, mf_totp_code(secret, now));
     }
     if (expired) {
-      CHECK(sa2_refused_with(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, body), "INVALID_MFA_PENDING_CREDENTIAL"));
+      CHECK(sa2_refused_with(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, body), "INVALID_PENDING_TOKEN"));
     } else {
       CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, body)));
       const char *tokens[] = {sa2_member(&x.e, "idToken"), NULL};
@@ -1823,11 +1823,11 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_pict(void) {
       if (consumed) {
         if (phone) {
           const char *again = sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending, factor);
-          CHECK(sa2_refused_with(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, again), "INVALID_MFA_PENDING_CREDENTIAL"));
+          CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, again)));
         } else {
           sa2_at(&x.e, now + 30, 0U);
           const char *again = sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"totpVerificationInfo\":{\"verificationCode\":\"%s\"}}", pending, factor, mf_totp_code(secret, now + 30));
-          CHECK(sa2_refused_with(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, again), "INVALID_MFA_PENDING_CREDENTIAL"));
+          CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, again)));
         }
       }
     }

@@ -595,10 +595,13 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_mfa_seed(void) {
       char secret[64], session[96];
       CHECK(m6_json_extract_string_field((const char *)e.c.body.ptr, "sharedSecretKey", secret, sizeof(secret)));
       CHECK(m6_json_extract_string_field((const char *)e.c.body.ptr, "sessionInfo", session, sizeof(session)));
+      CHECK(sac_req(&e, "POST", "/v2/accounts/mfaEnrollment:finalize", "", NULL,
+                    mf_fmt("{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\"}}", token, session)) == 400U);
+      CHECK(sac_has(&e, "MISSING_DISPLAY_NAME"));
       /* The code of the step before is inside the default window of one step. */
       const char *previous = mf_totp_code(secret, 1700004000LL - 30LL);
       CHECK(sac_req(&e, "POST", "/v2/accounts/mfaEnrollment:finalize", "", NULL,
-                    mf_fmt("{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
+                    mf_fmt("{\"idToken\":\"%s\",\"displayName\":\"Authenticator\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
                            token, session, previous)) == 200U);
     } else {
       CHECK(st == 400U);

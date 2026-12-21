@@ -17,6 +17,7 @@
 #include "femu_auth_import_fields.h"
 #include "femu_auth_import_factors.h"
 #include "femu_auth_artifact_rules.h"
+#include "femu_auth_action_rules.h"
 #include "femu_auth_admin_batch.h"
 #include "femu_auth_query_rules.h"
 #include "femu_auth_session_cookie.h"
@@ -353,6 +354,12 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   if (v != NULL && v->kind == FEMU_JSON_STRING) out->uid = v->u.str_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("email"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) out->email = v->u.str_val;
+  out->completed_totp_session = auth_json_str_member(ju, "completedTotpSession");
+  const femu_json_val_t *created_link = femu_json_object_get(ju, femu_slice_from_cstr("emailLinkCreated"));
+  out->email_link_created = created_link && created_link->kind == FEMU_JSON_BOOL && created_link->u.bool_val;
+  out->initial_email = auth_json_str_member(ju, "initialEmail");
+  const femu_json_val_t *link = femu_json_object_get(ju, femu_slice_from_cstr("emailLinkSignin"));
+  out->email_link_signin = link != NULL && link->kind == FEMU_JSON_BOOL && link->u.bool_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("emailVerified"));
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->email_verified = v->u.bool_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("emailVerifiedRecorded"));
@@ -462,6 +469,16 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
   (void)femu_sbuf_put_json_str(&b, u->uid);
   (void)femu_sbuf_puts(&b, ",\"email\":");
   (void)femu_sbuf_put_json_str(&b, u->email);
+  if (u->email_link_signin) (void)femu_sbuf_puts(&b, ",\"emailLinkSignin\":true");
+  if (u->email_link_created) (void)femu_sbuf_puts(&b, ",\"emailLinkCreated\":true");
+  if (u->completed_totp_session.len) {
+    (void)femu_sbuf_puts(&b, ",\"completedTotpSession\":");
+    (void)femu_sbuf_put_json_str(&b, u->completed_totp_session);
+  }
+  if (u->initial_email.len) {
+    (void)femu_sbuf_puts(&b, ",\"initialEmail\":");
+    (void)femu_sbuf_put_json_str(&b, u->initial_email);
+  }
   (void)femu_sbuf_puts(&b, u->email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
   if (u->email_verified_recorded) (void)femu_sbuf_puts(&b, ",\"emailVerifiedRecorded\":true");
   if (u->phone_number.len > 0U) {
@@ -641,7 +658,7 @@ static void auth_put_provider_entry(femu_sbuf_t *b,
 /* `,"providerUserInfo":[...]`: phone first, then federated identities in link order, then password; nothing
  * for an account without any. */
 static void auth_put_provider_user_info(femu_sbuf_t *b, const auth_user_rec_t *u) {
-  uint32_t plan = femu_auth_provider_list(u->phone_number.len, u->provider_count, u->email.len, u->password_hash.len);
+  uint32_t plan = femu_auth_provider_list(u->phone_number.len, u->provider_count, u->email.len, u->email_link_signin ? 1U : u->password_hash.len);
   if (plan == 0U) return;
   (void)femu_sbuf_puts(b, ",\"providerUserInfo\":[");
   bool first = true;
@@ -748,7 +765,7 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u, fem
   }
   /* Reported once a password was set or a custom token signed the account in, and (strict) for an account an
    * administrator created, whose sessions were revoked, or that an OIDC sign-in created (`user_json`). */
-  if (femu_auth_report_since(u->has_valid_since, u->password_hash.len > 0U, u->custom_auth, u->admin_created, u->tokens_revoked,
+  if (femu_auth_report_since(u->has_valid_since, u->email_link_created || u->password_hash.len > 0U, u->custom_auth, u->admin_created, u->tokens_revoked,
                              u->federated_created)) {
     int tn = snprintf(tb, sizeof(tb), ",\"validSince\":\"%" PRId64 "\"", u->valid_since_sec);
     (void)femu_sbuf_put(b, tb, (size_t)tn);
@@ -908,6 +925,8 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   (void)femu_sbuf_puts(b, "{\"localId\":");
   (void)femu_sbuf_put_json_str(b, u->uid);
   auth_put_profile_str(b, ",\"email\":", u->email, false);
+  if (u->email_link_signin) (void)femu_sbuf_puts(b, ",\"emailLinkSignin\":true");
+  auth_put_profile_str(b, ",\"initialEmail\":", u->initial_email, false);
   auth_put_email_verified(b, u);
   auth_put_profile_str(b, ",\"displayName\":", u->display_name, u->display_name_empty);
   auth_put_profile_str(b, ",\"photoUrl\":", u->photo_url, u->photo_url_empty);
@@ -3627,6 +3646,28 @@ static bool auth_staged_put_user(femu_cow_btree_t *staged, const auth_user_rec_t
   for (size_t i = 0U; i < u->provider_count; i++) {
     key = auth_idp_key(arena, u->providers[i].provider_id, u->providers[i].raw_id);
     if (!auth_add_owner(staged, arena, auth_provider_index(key), u->uid)) return false;
+  }
+  return true;
+}
+
+/* Take a snapshot of the code records before changing the staged tree. Kind zero denotes account deletion. */
+static bool auth_stage_retire_links(femu_cow_btree_t *staged, femu_arena_t *arena, uint8_t kind,
+                                    femu_slice_t uid, femu_slice_t email) {
+  auth_scan_ctx_t codes = {.arena = arena, .pfx = femu_slice_from_cstr("oob/")};
+  (void)femu_btree_range_scan(staged, (femu_range_bound_t){FEMU_BOUND_INCLUDED, codes.pfx},
+                              (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("oob0")},
+                              false, 0U, 0U, auth_scan_cb, &codes);
+  if (codes.oom) return false;
+  for (size_t i = 0U; i < codes.count; ++i) {
+    femu_json_val_t record;
+    int64_t stored_kind;
+    if (femu_json_parse(codes.vals[i], arena, &record) != FEMU_JSON_OK ||
+        !auth_json_int_member(&record, "kindId", &stored_kind)) return false;
+    bool owner = uid.len && femu_slice_eq(uid, auth_json_str_member(&record, "uid"));
+    bool address = email.len && femu_auth_email_equal(email, auth_json_str_member(&record, "email"));
+    if (!femu_auth_retire_link(kind, owner, address, stored_kind == kind)) continue;
+    femu_slice_t key = auth_oob_key(arena, codes.keys[i]);
+    if (!key.ptr || femu_btree_remove(staged, key, NULL) != FEMU_STORE_OK) return false;
   }
   return true;
 }

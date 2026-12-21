@@ -1,3 +1,4 @@
+#define FEMU_SCALAR_SCANS 1
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,8 +101,8 @@ void proof_oidc_mfa_pending_encode(void) {
   user.mfa_pending_json = sentinel;
   fail_write = nondet_bool(); fail_encode = nondet_bool(); fail_alloc = nondet_bool();
   encoded_written = false;
-  bool ok = auth_pending_rebuild(&user, femu_slice_from_cstr(""), femu_slice_from_cstr("key"),
-                                 femu_slice_from_cstr("oidc.test"), &attributes, (femu_i128_t){0}, &arena);
+  bool ok = auth_pending_rebuild_ex(&user, false, femu_slice_from_cstr(""), femu_slice_from_cstr("key"),
+                                    femu_slice_from_cstr("oidc.test"), &attributes, femu_slice_from_cstr(""), (femu_i128_t){0}, &arena);
   if (fail_write || fail_encode) assert(!ok);
   if (ok) {
     assert(encoded_written);

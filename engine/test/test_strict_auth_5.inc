@@ -1749,7 +1749,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
     const char *secret = sa5_field(&e, "sharedSecretKey");
     const char *session = sa5_field(&e, "sessionInfo");
     CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize,
-                            sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
+                            sa5_fmt(&e, "{\"idToken\":\"%s\",\"displayName\":\"Authenticator\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
                                     tt_tok, session, mf_totp_code(secret, 1700004000LL)))));
     CHECK(sac_has(&e, "\"totpAuthInfo\":{}") == strict);
     CHECK(sa5_lookup_has(&e, "tt", "\"mfaEnrollmentId\""));

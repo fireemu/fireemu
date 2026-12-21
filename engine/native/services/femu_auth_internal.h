@@ -329,6 +329,10 @@ typedef struct {
   femu_slice_t uid;
   femu_slice_t email;
   bool email_verified;
+  bool email_link_signin;
+  bool email_link_created;
+  femu_slice_t completed_totp_session;
+  femu_slice_t initial_email;
   bool email_verified_recorded; /* imported by a strict batchCreate: `emailVerified` is reported without an address */
   femu_slice_t phone_number;
   femu_slice_t display_name;

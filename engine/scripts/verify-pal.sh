@@ -406,6 +406,7 @@ verify_kernel "femu_auth_saml_conditions_rules" "native/services/femu_auth_saml_
 verify_kernel "femu_auth_saml_verify" "native/services/femu_auth_saml_verify_rules.h" saml_size_ok saml_space saml_live saml_expiry saml_selection saml_bits saml_methods saml_config_text saml_block_size
 
 # Bounded space accounting for stored OIDC refresh sessions.
+verify_kernel "femu_auth_action_rules" "native/services/femu_auth_action_rules.h" femu_auth_replace_link femu_auth_action_kind femu_auth_retire_link femu_auth_challenge_due
 verify_kernel "femu_auth_mfa_import_display" "native/services/femu_auth_mfa_import_display.h" femu_auth_mfa_import_error
 verify_kernel "femu_ui_selection" "native/ui/femu_ui_selection.h" femu_ui_service_port femu_ui_auth_uses_control femu_ui_database_method
 verify_kernel "femu_hosting_policy" "native/hosting/femu_hosting_policy.h" femu_hosting_redirect femu_hosting_copy_failed

@@ -122,7 +122,24 @@ static bool mauth_field(const mauth_t *m, const char *key, char *out, size_t cap
   return m6_json_extract_string_field(m->body, key, out, cap);
 }
 
+#include "femu_auth_action_rules.h"
+
 static FEMU_TEST_NOINLINE void test_mut_auth_boundaries(void) {
+  CHECK(!femu_auth_challenge_due(1, 300000, 300000));
+  CHECK(femu_auth_challenge_due(1, 300001, 300000));
+  CHECK(femu_auth_challenge_due(-1000, 601000, 602000));
+  CHECK(!femu_auth_challenge_due(INT64_MAX, INT64_MAX, 1));
+  CHECK(femu_auth_challenge_due(INT64_MAX - 1, INT64_MAX, 1));
+  for (uint8_t kind = 1U; kind <= 4U; ++kind) {
+    for (unsigned mask = 0U; mask < 4U; ++mask) {
+      bool strict = (mask & 1U) != 0U;
+      bool inspect = (mask & 2U) != 0U;
+      CHECK(femu_auth_replace_link(strict, kind) == (strict && kind != 3U));
+      CHECK(femu_auth_action_kind(strict, kind, inspect) == (inspect || (strict && kind == 2U) ? kind : 1U));
+      CHECK(femu_auth_retire_link(0U, strict, inspect, false) == (strict || inspect));
+      CHECK(femu_auth_retire_link(kind, true, strict, inspect) == (strict && inspect));
+    }
+  }
 }
 
 /* Which paths are the administrator's (`femu_auth_is_admin_route`, reference `routes.rs` `RouteClass::Admin`):
