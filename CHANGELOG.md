@@ -8,6 +8,16 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.2] - 2026-12-21
+
+### Fixed
+
+- Raise the `firestore.indexes.json` composite index limit from 200 to 8,192 in both `emulator` and `strict` profiles so Blaze-plan projects with more than 200 composite indexes start cleanly.
+- Raise the CLI default concurrent connection limit from 32 to 1,024 and HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` from 8 to 256 so parallel test runners and high-fanout `onSnapshot` listeners do not drop connections or time out.
+- Raise the concurrent active Firestore transaction limit from 64 to 256 and return an explicit `too many active transactions` diagnostic on both REST and gRPC.
+- Isolate Firestore Security Rules per `(project, database)` when loaded via `/emulator/v1/projects/{project}...:securityRules`, and reflect account-API project / admin `targetProjectId` in Auth ID token `aud` under the `emulator` profile.
+- Filter Functions Firestore background triggers by project ID and suppress queued background trigger delivery while `disableBackgroundTriggers` is active.
+
 ## [1.0.0-rc.1] - 2026-12-21
 
 ### Added
