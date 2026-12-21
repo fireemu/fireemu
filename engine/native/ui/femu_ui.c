@@ -2108,7 +2108,7 @@ const char *femu_ui_guard(femu_slice_t token, const femu_http1_req_t *req, uint1
   }
   /* Every API request presents the token in the header, with or without an `Origin`: browsers omit `Origin` on
    * navigations and sub-resource loads. A query parameter is never read (it would land in histories and logs). */
-  femu_slice_t authz;
+  femu_slice_t authz = {0};
   bool ok = false;
   if (req_header(req, "authorization", &authz) == 1U && starts_with(authz, "Bearer ")) {
     femu_slice_t presented = slice_after(authz, 7U);

@@ -5692,10 +5692,8 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   sigemptyset(&sa_term.sa_mask);
   (void)sigaction(SIGTERM, &sa_term, NULL);
   (void)sigaction(SIGINT, &sa_term, NULL);
-  if (cfg->product_ports[FEMU_HUB_SLOT].ops == &femu_hub_ops) {
-    (void)sigaction(SIGHUP, &sa_term, NULL);
-    (void)sigaction(SIGQUIT, &sa_term, NULL);
-  }
+  (void)sigaction(SIGHUP, &sa_term, NULL);
+  (void)sigaction(SIGQUIT, &sa_term, NULL);
 #endif
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
@@ -6067,7 +6065,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
       snprintf(log_urls, sizeof(log_urls), ",\"loggingAddr\":\"%s\",\"loggingUrl\":\"ws://%s\"", srv->logging_addr, srv->logging_addr);
     }
     char discovery[768] = "";
-    if (hub_running) {
+    {
       const char *suffix = femu_storage_default_suffix(srv->services.profile.kind == FEMU_PROFILE_STRICT,
                                                        cfg->storage_settings);
       int used = snprintf(discovery, sizeof(discovery),
