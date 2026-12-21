@@ -2618,7 +2618,9 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
         if (!svc->on_fs_stage_mutated(svc->trigger_ctx, name, before, after, auth, admin_bypass, commit_ns)) {
           if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
           femu_btree_destroy(final_tree);
-          return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+          /* A worker retrying a full reserve would hold the invocation needed to drain it. */
+          return fs_record_error(svc, svc->worker_firestore ? FEMU_SVC_ERR_FAILED_PRECONDITION : FEMU_SVC_ERR_RESOURCE_EXHAUSTED,
+                                 "Functions EventOutbox capacity exhausted");
         }
       }
     }

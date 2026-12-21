@@ -48,7 +48,7 @@ def sample(binary, reference, root, modules, profile, action):
         "schemaVersion": 1, "profile": profile, "appCheck": {"enabled": False},
         "daemon": {"clockStart": "2026-02-01T08:00:00Z", "clock": "frozen"},
         "scheduler": {"catchUp": "all", "maxCatchUpRuns": 4096, "overlap": "allow"},
-        "functions": {"source": "codebase", "maxGlobalConcurrency": 1},
+        "functions": {"source": "codebase", "maxGlobalConcurrency": 1, **({} if reference else {"maxOutboxRecords": 4096})},
     }))
     # Control files stay outside the watched codebase and remain shared across runner generations.
     (source / "index.cjs").write_text("const state = " + json.dumps(str(state)) + ";\n" + """

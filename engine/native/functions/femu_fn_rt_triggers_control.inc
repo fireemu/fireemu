@@ -333,6 +333,7 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
     }
     fn_db_puts(&ce, "}");
 
+    rt->staged_tx.worker_write = rt->srv->services.worker_firestore;
     bool ok = !ce.oom && !params_buf.oom &&
               femu_fn_outbox_stage_add(&rt->outbox,
                                        &rt->staged_tx,
@@ -788,9 +789,10 @@ static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
   char time[40];
   rt_format_rfc3339_ms_cut(at, time);
   uint64_t bytes;
-  bool fits = rt_auth_delivery_bytes(RT_AUTH_FIXED_BYTES, strlen(rt->srv->project_id), strlen(rt_auth_event_type(kind)),
+  bool fits = count <= rt->outbox.max_records &&
+              rt_auth_delivery_bytes(RT_AUTH_FIXED_BYTES, strlen(rt->srv->project_id), strlen(rt_auth_event_type(kind)),
                                      strlen(time), user.len, count, FEMU_FN_MAX_ACTIVE_BYTES, &bytes);
-  uint32_t hold = femu_fn_rt_hold_event(fits, rt->auth_pending_count, FEMU_FN_MAX_ACTIVE_RECORDS);
+  uint32_t hold = femu_fn_rt_hold_event(fits, rt->auth_pending_count, rt->outbox.max_records);
   if (hold == 1U) {
     rt->auth_drop_staged = "its deliveries can never fit the event queue";
     return true;
@@ -1282,7 +1284,7 @@ static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *contex
   if (!femu_fn_trigger_enabled(rt->outbox.background_triggers_enabled, rec->task_dispatch, schedule)) return false;
   bool parallel = rt->srv->scheduler.overlap == FEMU_SCHED_OVERLAP_ALLOW && schedule;
   uint32_t gate = femu_fn_rt_dispatch_gate(capacity->running_total, rt->srv->functions_max_running, rec->task_dispatch,
-                                           rt->late_event_count, FEMU_FN_MAX_ACTIVE_RECORDS, parallel,
+                                           rt->late_event_count, RT_MAX_LATE_EVENTS, parallel,
                                            capacity->ordinary_running);
   if (gate == 0U) return false;
   if (gate == 1U || gate == 2U) {
@@ -1349,7 +1351,7 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
     uint64_t sequence = rec->seq_id;
     bool task = rec->task_dispatch;
     if (!task) {
-      if (rt->late_event_count >= FEMU_FN_MAX_ACTIVE_RECORDS) {
+      if (rt->late_event_count >= RT_MAX_LATE_EVENTS) {
         i++;
         continue;
       }
@@ -2135,8 +2137,8 @@ static void rt_worker_logs_json(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, b
   fn_db_puts(out, "]");
 }
 
-#define FEMU_EA_OUTBOX_MAX_RECORDS 3072U
-#define FEMU_EA_OUTBOX_MAX_BYTES (48U * 1024U * 1024U)
+#define FEMU_EA_OUTBOX_MAX_RECORDS 65536U
+#define FEMU_EA_OUTBOX_MAX_BYTES (256U * 1024U * 1024U)
 
 char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
@@ -2167,7 +2169,7 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
                      "{\"id\":\"tasks.in_flight\",\"measure\":\"logical\",\"unit\":\"count\",\"current\":%u,"
                      "\"limit\":null,\"reclaimable\":0}],"
                      "\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
-               femu_fn_outbox_event_count(rt->outbox.active_count, activity.tasks_in_flight), FEMU_FN_MAX_ACTIVE_RECORDS,
+               femu_fn_outbox_event_count(rt->outbox.active_count, activity.tasks_in_flight), rt->outbox.max_records,
                bytes_outstanding, (uint64_t)FEMU_FN_MAX_ACTIVE_BYTES, eventarc_records, FEMU_EA_OUTBOX_MAX_RECORDS,
                eventarc_bytes, FEMU_EA_OUTBOX_MAX_BYTES,
                rt->ui_history.count, FEMU_UI_HISTORY_LIMIT, rt->ui_dead_letters.count, FEMU_UI_DEAD_LETTER_LIMIT,
@@ -3935,7 +3937,7 @@ static bool rt_stage_remote(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu
                                                 (uint32_t)strlen(rt->srv->project_id));
     if (!femu_fn_outbox_stage_add(&rt->outbox, tx, def, "remoteConfig", NULL,
                                   (const char *)event.ptr, event.len, NULL, 0U, now) ||
-        !femu_fn_outbox_can_admit(rt->outbox.active_count, tx->count, rt->outbox.active_bytes, tx->bytes + metadata)) {
+        !femu_fn_outbox_can_enqueue(&rt->outbox, tx->count, tx->bytes + metadata)) {
       return false;
     }
     tx->bytes += metadata;
@@ -4331,7 +4333,7 @@ static bool rt_stage_topic(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_
     fn_db_free(&ce);
     const char *type = "google.cloud.pubsub.topic.v1.messagePublished";
     uint64_t metadata = femu_ps_event_metadata((uint32_t)strlen(def->name), (uint32_t)strlen(type), (uint32_t)topic.len);
-    if (!ok || !femu_fn_outbox_can_admit(rt->outbox.active_count, tx->count, rt->outbox.active_bytes, tx->bytes + metadata))
+    if (!ok || !femu_fn_outbox_can_enqueue(&rt->outbox, tx->count, tx->bytes + metadata))
       return false;
     tx->bytes += metadata;
     tx->items[tx->count - 1U].retained_metadata_bytes = metadata;
@@ -5019,6 +5021,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   femu_fn_env_init(&rt->user_env);
   femu_fn_registry_init(&rt->registry);
   femu_fn_outbox_init(&rt->outbox);
+  rt->outbox.max_records = srv->functions_max_outbox_records ? srv->functions_max_outbox_records : FEMU_FN_MAX_ACTIVE_RECORDS;
   femu_btree_init(&rt->task_tombstone_index);
   rt->outbox.task_name_retired = rt_task_record_retired_name;
   rt->outbox.task_name_context = rt;

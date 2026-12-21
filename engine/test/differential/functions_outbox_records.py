@@ -65,7 +65,7 @@ exports.queue = onTaskDispatched(() => {});
     config.write_text(json.dumps({
         "schemaVersion": 1, "profile": profile, "appCheck": {"enabled": False},
         "daemon": {"clockStart": "2026-02-01T08:00:00Z", "clock": "frozen"},
-        "functions": {"source": "functions", "maxGlobalConcurrency": 1, "clock": {"tasks": "virtual"}},
+        "functions": {"source": "functions", "maxGlobalConcurrency": 1, **({} if reference else {"maxOutboxRecords": 4096}), "clock": {"tasks": "virtual"}},
     }))
     ready = root / "ready.json"
     args = [binary, "up", "--only", "functions", "--project", PROJECT,

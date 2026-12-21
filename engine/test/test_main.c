@@ -15558,6 +15558,9 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     CHECK(!femu_fn_outbox_can_enqueue(&box, 2U, 1U));
     CHECK(!femu_fn_outbox_can_enqueue(&box, 1U, 2U));
     CHECK(!femu_fn_outbox_can_enqueue(&box, UINT32_MAX, UINT64_MAX));
+    box.active_count++;
+    box.active_bytes++;
+    CHECK(femu_fn_outbox_can_enqueue(&box, 0, 0));
   }
 
   {
@@ -15575,6 +15578,43 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     CHECK(!femu_fn_registry_load_configured_manifest_json(&reg, rejected, sizeof(rejected) - 1U, NULL, 0, err, sizeof(err)));
     CHECK(strstr(err, "concurrency must be 1 to 1000") != NULL);
     femu_fn_registry_destroy(&reg);
+  }
+
+  {
+    femu_fn_outbox_t box;
+    femu_fn_outbox_init(&box);
+    CHECK(!box.active && !box.active_cap);
+    femu_fn_def_t def = {.name = "onItemCreated"};
+    for (unsigned i = 0; i < 6000; ++i)
+      CHECK(femu_fn_outbox_enqueue(&box, &def, "firestore", NULL, "{}", 2, NULL, 0, i, NULL));
+    CHECK(box.active_count == 6000 && box.active_bytes == 12000);
+    box.max_records = 1904;
+    femu_fn_outbox_tx_t tx = {.worker_write = true};
+    FILE *warnings = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    CHECK(warnings && saved >= 0 && dup2(fileno(warnings), STDERR_FILENO) >= 0);
+    bool first = femu_fn_outbox_stage_add(&box, &tx, &def, "firestore", NULL, "{}", 2, NULL, 0, 0);
+    bool second = femu_fn_outbox_stage_add(&box, &tx, &def, "firestore", NULL, "{}", 2, NULL, 0, 0);
+    fflush(stderr);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    rewind(warnings);
+    char warning[256];
+    CHECK(!first && !second && tx.count == 0 && fgets(warning, sizeof(warning), warnings));
+    CHECK(strstr(warning, "EventOutbox capacity exhausted (active=6000/6000") && strstr(warning, "FIREEMU_FN_MAX_OUTBOX_RECORDS"));
+    CHECK(fgetc(warnings) == EOF);
+    fclose(warnings);
+    femu_fn_outbox_destroy(&box);
+    FILE *rows = fopen("verification/pict/outbox.tsv", "r");
+    char line[128];
+    CHECK(rows && fgets(line, sizeof(line), rows));
+    while (fgets(line, sizeof(line), rows)) {
+      unsigned worker, records, bytes;
+      CHECK(sscanf(line, "%u%u%u", &worker, &records, &bytes) == 3);
+      CHECK(femu_fn_outbox_can_admit(records, 1, bytes, 1, 32, worker != 0) ==
+            (records < (worker ? 4128U : 32U) && bytes < (worker ? 285212672U : 268435456U)));
+    }
+    fclose(rows);
   }
 
   /* Discovery preserves exactly one separator after a nonempty directory that lacks one. */
@@ -16333,6 +16373,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   cfg.firestore_port = 0U;
   cfg.functions_port = 0U;
   cfg.project_id = "demo-r1";
+  cfg.functions_max_outbox_records = 4096U;
   cfg.has_functions_seed = true;
   cfg.functions_seed = 0U;
   cfg.functions_dir = fn_dir;
@@ -20878,6 +20919,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-r2";
+  cfg.functions_max_outbox_records = 4096U;
   cfg.functions_dir = fn_dir;
   cfg.functions_timers_virtual = true;
   cfg.pinned_clock = true;

@@ -647,6 +647,7 @@ public-rest-functions: public-rest-ready
 	run_pr hosting-functions-sdk python3 -B test/differential/hosting.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr eventarc.py python3 -B test/differential/eventarc.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_python.py env FIREEMU_REFERENCE="$$rust" python3 -B test/differential/functions_python.py; \
+	run_pr functions_outbox_progress.py python3 -B test/differential/functions_outbox_progress.py build/femu_cli "$$repo/conformance/node_modules"; \
 	run_pr functions_outbox_records.py python3 test/differential/functions_outbox_records.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr firebase_listener_ports.py python3 -B test/differential/firebase_listener_ports.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_storage_endpoint.py python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \

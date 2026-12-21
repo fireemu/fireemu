@@ -109,15 +109,18 @@
 (declare-const act_b (_ BitVec 64))
 (declare-const add_b (_ BitVec 64))
 
+(declare-const record_limit (_ BitVec 32))
+(declare-const byte_limit (_ BitVec 64))
+
 (define-fun impl_admit ((ar (_ BitVec 32)) (dr (_ BitVec 32)) (ab (_ BitVec 64)) (db (_ BitVec 64))) Bool
-  (and (bvule ar (_ bv4096 32))
-       (bvule dr (bvsub (_ bv4096 32) ar))
-       (bvule ab (_ bv67108864 64))
-       (bvule db (bvsub (_ bv67108864 64) ab))))
+  (and (bvule ar record_limit)
+       (bvule dr (bvsub record_limit ar))
+       (bvule ab byte_limit)
+       (bvule db (bvsub byte_limit ab))))
 
 (define-fun spec_admit_128 ((ar (_ BitVec 32)) (dr (_ BitVec 32)) (ab (_ BitVec 64)) (db (_ BitVec 64))) Bool
-  (and (bvule (bvadd ((_ zero_extend 32) ar) ((_ zero_extend 32) dr)) (_ bv4096 64))
-       (bvule (bvadd ((_ zero_extend 64) ab) ((_ zero_extend 64) db)) (_ bv67108864 128))))
+  (and (bvule (bvadd ((_ zero_extend 32) ar) ((_ zero_extend 32) dr)) ((_ zero_extend 32) record_limit))
+       (bvule (bvadd ((_ zero_extend 64) ab) ((_ zero_extend 64) db)) ((_ zero_extend 64) byte_limit))))
 
 (assert (not (= (impl_admit act_r add_r act_b add_b)
                 (spec_admit_128 act_r add_r act_b add_b))))

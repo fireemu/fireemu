@@ -213,6 +213,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #define TAG_LISTEN_FIRESTORE ((void *)(uintptr_t)2U)
 #define TAG_OWNER_STDIN      ((void *)(uintptr_t)3U)
 #define TAG_LISTEN_FUNCTIONS ((void *)(uintptr_t)4U)
+#define TAG_WORKER_FIRESTORE ((void *)(uintptr_t)6U)
 #define TAG_LISTEN_STORAGE   ((void *)(uintptr_t)5U)
 /* Product port `i` listens under tag `TAG_LISTEN_PRODUCT_BASE + i`. */
 #define TAG_LISTEN_PRODUCT_BASE 16U
@@ -2784,6 +2785,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     srv->services.pre_parsed_rp = &rp;
     srv->services.pre_parsed_rp_err = pe;
     srv->services.pre_parsed_rp_raw = req->path_raw;
+    bool previous_worker = srv->services.worker_firestore;
+    srv->services.worker_firestore = c->worker_firestore;
     bool handled_http1 = femu_services_dispatch_http1(&srv->services,
                                                       dispatched_req,
                                                       femu_slice_from_cstr(srv->project_id),
@@ -2795,6 +2798,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                                       extra,
                                                       &extra_cnt,
                                                       &rbody);
+    srv->services.worker_firestore = previous_worker;
     srv->services.pre_parsed_rp = prev_rp;
     srv->services.pre_parsed_rp_err = prev_rp_err;
     srv->services.pre_parsed_rp_raw = prev_rp_raw;
@@ -3620,6 +3624,8 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
                                              &framed_len, &sink);
     } else {
       tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
+      bool previous_worker = srv->services.worker_firestore;
+      srv->services.worker_firestore = c->worker_firestore;
       (void)femu_services_write_stream_step(&srv->services,
                                             st->write_state,
                                             auth_hdr,
@@ -3631,6 +3637,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
                                             &framed,
                                             &framed_len,
                                             &mutated);
+      srv->services.worker_firestore = previous_worker;
       if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms, st->tx_wait_virtual_start)) {
         /* Held: a contended step changes neither the store nor the stream's tokens, so the message
          * stays in `data_buf` and is stepped again (`retry_tx_lock_waiters`). */
@@ -3928,6 +3935,8 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   }
   tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
   srv->services.observed_limit_warning_count = 0U;
+  bool previous_worker = srv->services.worker_firestore;
+  srv->services.worker_firestore = c->worker_firestore;
   bool handled = femu_services_dispatch_grpc_streaming(&srv->services,
                                                     path,
                                                     auth_hdr,
@@ -3940,6 +3949,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
                                                     &framed_len,
                                                     &mutated,
                                                     &st->response_producer);
+  srv->services.worker_firestore = previous_worker;
   if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms, st->tx_wait_virtual_start)) {
     /* Held: the stream keeps its request and is dispatched again (`retry_tx_lock_waiters`). */
     free(framed);
@@ -5469,6 +5479,7 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     if (slot_idx + 1U > srv->conn_high_water) srv->conn_high_water = slot_idx + 1U;
     slot->fd = cfd;
     slot->remote_peer = remote;
+    slot->worker_firestore = listen_fd == srv->worker_firestore_listen_fd;
     slot->is_control = is_control;
     /* Hosting shares the Functions HTTP framing, origin forwarding and body limits. */
     slot->hosting_slot = hosting_slot;
@@ -5796,6 +5807,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
   srv->control_listen_fd = -1;
+  srv->worker_firestore_listen_fd = -1;
   srv->firestore_listen_fd = -1;
   srv->functions_listen_fd = -1;
   srv->storage_listen_fd = -1;
@@ -6040,6 +6052,15 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     return false;
   }
   if (srv->bound_functions_port) {
+    if (srv->bound_firestore_port) {
+      srv->worker_firestore_listen_fd = listen_service(srv, "firestore", "127.0.0.1", 0, &srv->worker_bound_firestore_port);
+      if (srv->worker_firestore_listen_fd < 0 ||
+          !femu_event_loop_add(&srv->loop, srv->worker_firestore_listen_fd, FEMU_EV_READ, TAG_WORKER_FIRESTORE)) {
+        femu_server_destroy(srv);
+        return false;
+      }
+    }
+    srv->functions_max_outbox_records = cfg->functions_max_outbox_records;
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
     srv->fn_rt = femu_fn_runtime_create(
         srv, cfg->functions_dir, cfg->codebases, cfg->codebase_count, cfg->functions_runtime, cfg->functions_ignore, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
@@ -6289,6 +6310,7 @@ void femu_server_destroy(femu_server_t *srv) {
   /* stdin is the owner's: only its registration goes (the loop is destroyed below anyway). */
   release_watched_fd(srv, &srv->owner_stdin_fd, false);
   release_watched_fd(srv, &srv->control_listen_fd, true);
+  release_watched_fd(srv, &srv->worker_firestore_listen_fd, true);
   release_watched_fd(srv, &srv->firestore_listen_fd, true);
   femu_hosting_stop(srv);
   release_watched_fd(srv, &srv->functions_listen_fd, true);
@@ -6337,6 +6359,11 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   }
   for (int i = 0; !srv->stop_requested && i < n; i++) {
     void *ud = evs[i].user_data;
+    if (ud == TAG_WORKER_FIRESTORE) {
+      if (!srv->admission_closed_for_startup)
+        accept_all(srv, srv->worker_firestore_listen_fd, false, false, false, 0U, 0U);
+      continue;
+    }
     uint8_t route = srv_event_route((uint64_t)(uintptr_t)ud, srv->hosting ? (uint64_t)srv->hosting->count : 0U,
                                     srv->admission_closed_for_startup, srv->functions_listen_fd >= 0,
                                     srv->storage_listen_fd >= 0, srv->auth_disabled);
@@ -6490,6 +6517,11 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   }
   for (int i = 0; i < n; i++) {
     void *ud = evs[i].user_data;
+    if (ud == TAG_WORKER_FIRESTORE) {
+      if (!srv->admission_closed_for_startup)
+        accept_all(srv, srv->worker_firestore_listen_fd, false, false, false, 0U, 0U);
+      continue;
+    }
     if (ud == TAG_LISTEN_CONTROL) {
       accept_all(srv, srv->control_listen_fd, true, false, false, 0U, 0U);
     } else if (ud == TAG_LISTEN_FIRESTORE) {

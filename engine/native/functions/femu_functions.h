@@ -15,10 +15,10 @@
 /* --- Milestone 7: Firebase Cloud Functions Domain Core, Schedule, Dotenv, & EventOutbox --- */
 
 #ifndef FEMU_FN_MAX_ACTIVE_RECORDS
-#define FEMU_FN_MAX_ACTIVE_RECORDS 4096U
+#define FEMU_FN_MAX_ACTIVE_RECORDS 65536U
 #endif
 #ifndef FEMU_FN_MAX_ACTIVE_BYTES
-#define FEMU_FN_MAX_ACTIVE_BYTES (64ULL * 1024ULL * 1024ULL)
+#define FEMU_FN_MAX_ACTIVE_BYTES 268435456ULL
 #endif
 #ifndef FEMU_FN_MAX_HISTORY_RECORDS
 #define FEMU_FN_MAX_HISTORY_RECORDS 1000U
@@ -469,7 +469,8 @@ typedef struct {
   uint64_t next_seq_id;
   bool background_triggers_enabled;
 
-  /* Active non-terminal queue (`<= 4096` records, `<= 64 MiB` payload bytes) */
+  uint32_t max_records;
+  uint64_t refusals[2];
   uint32_t active_count;
   uint32_t active_cap;
   uint64_t active_bytes;
@@ -544,9 +545,10 @@ bool femu_fn_outbox_can_enqueue(const femu_fn_outbox_t *ob,
                                 uint64_t add_bytes);
 
 /* Two-phase atomic Outbox staging transaction:
- * Reserves capacity (`<= 4096` records, `<= 64 MiB` bytes) and pre-allocates all payloads
+ * Reserves capacity and pre-allocates all payloads
  * BEFORE committing the source store mutation; `femu_fn_outbox_stage_commit` is infallible. */
 typedef struct {
+  bool worker_write;
   femu_fn_event_record_t *items;
   uint32_t count;
   uint32_t cap;

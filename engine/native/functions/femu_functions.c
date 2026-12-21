@@ -2473,14 +2473,14 @@ bool femu_fn_outbox_can_enqueue(const femu_fn_outbox_t *ob,
                                 uint32_t add_records,
                                 uint64_t add_bytes) {
   if (!ob) return false;
-  return femu_fn_outbox_can_admit(ob->active_count, add_records, ob->active_bytes, add_bytes);
+  return femu_fn_outbox_can_admit(ob->active_count, add_records, ob->active_bytes, add_bytes, ob->max_records, false);
 }
 
 static bool fn_outbox_ensure_active_cap(femu_fn_outbox_t *ob, uint32_t needed) {
-  if (needed > FEMU_FN_MAX_ACTIVE_RECORDS) return false;
+  if (needed > FEMU_FN_HARD_RECORDS) return false;
   if (needed <= ob->active_cap) return true;
   uint32_t new_cap =
-      (uint32_t)femu_fn_grown_cap(ob->active_cap, needed, FEMU_FN_ACTIVE_INIT_CAP, FEMU_FN_MAX_ACTIVE_RECORDS);
+      (uint32_t)femu_fn_grown_cap(ob->active_cap, needed, FEMU_FN_ACTIVE_INIT_CAP, FEMU_FN_HARD_RECORDS);
   femu_fn_event_record_t *grown =
       (femu_fn_event_record_t *)malloc((size_t)new_cap * sizeof(femu_fn_event_record_t));
   if (!grown) return false;
@@ -2589,19 +2589,22 @@ bool femu_fn_outbox_stage_add(femu_fn_outbox_t *ob,
                                def->kind == FEMU_FN_TRIG_SCHEDULE)) return true;
 
   uint64_t payload_bytes = 0U;
-  if (!femu_fn_stage_payload(event_json_len, params_json != NULL, params_json_len, FEMU_FN_MAX_ACTIVE_BYTES, &payload_bytes)) return false;
-  if (!femu_fn_outbox_can_admit(ob->active_count, tx->count, ob->active_bytes, tx->bytes)) {
-    return false;
-  }
-  if (!femu_fn_outbox_can_admit(
-          ob->active_count + tx->count, 1U, ob->active_bytes + tx->bytes, payload_bytes)) {
+  if (!femu_fn_stage_payload(event_json_len, params_json != NULL, params_json_len, FEMU_FN_MAX_ACTIVE_BYTES, &payload_bytes) ||
+      !femu_fn_outbox_can_admit(ob->active_count, tx->count, ob->active_bytes, tx->bytes, ob->max_records, tx->worker_write) ||
+      !femu_fn_outbox_can_admit(ob->active_count + tx->count, 1U, ob->active_bytes + tx->bytes, payload_bytes,
+                                ob->max_records, tx->worker_write)) {
+    if (ob->refusals[tx->worker_write ? 1 : 0]++ % 1024U == 0U)
+      fprintf(stderr, "warning: functions: EventOutbox capacity exhausted (active=%u/%u, bytes=%llu/%llu); "
+                      "raise functions.maxOutboxRecords or FIREEMU_FN_MAX_OUTBOX_RECORDS\n",
+              ob->active_count, (ob->max_records ? ob->max_records : FEMU_FN_MAX_ACTIVE_RECORDS) + (tx->worker_write ? FEMU_FN_RESERVE_RECORDS : 0U),
+              (unsigned long long)ob->active_bytes, FEMU_FN_MAX_ACTIVE_BYTES + (tx->worker_write ? FEMU_FN_RESERVE_BYTES : 0ULL));
     return false;
   }
   if (!fn_outbox_ensure_active_cap(ob, ob->active_count + tx->count + 1U)) {
     return false;
   }
   if (tx->count == tx->cap) {
-    uint32_t ncap = (uint32_t)femu_fn_next_cap(tx->cap, FEMU_FN_TX_INIT_CAP, FEMU_FN_MAX_ACTIVE_RECORDS);
+    uint32_t ncap = (uint32_t)femu_fn_next_cap(tx->cap, FEMU_FN_TX_INIT_CAP, FEMU_FN_HARD_RECORDS);
     femu_fn_event_record_t *ni =
         (femu_fn_event_record_t *)malloc((size_t)ncap * sizeof(femu_fn_event_record_t));
     if (!ni) return false;

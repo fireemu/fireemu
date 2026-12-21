@@ -23,14 +23,18 @@ static inline bool femu_fn_choose_python(bool declared, bool python, bool packag
 
 /* --- C-with-PAL Verified Cloud Functions & Event Outbox Kernels (Milestone 7) --- */
 
-/* 1. Two-phase EventOutbox admission check (`MAX_ACTIVE_EVENT_RECORDS = 4096`, `MAX_ACTIVE_EVENT_BYTES = 64 MiB`):
- *    Overflow-free reservation predicate under abstract pointer/integer width (`--portable`). */
+/* Shared queue limits. Only worker Firestore writes can use the reserve. */
 #ifndef FEMU_FN_MAX_ACTIVE_RECORDS
-#define FEMU_FN_MAX_ACTIVE_RECORDS 4096U
+#define FEMU_FN_MAX_ACTIVE_RECORDS 65536U
 #endif
 #ifndef FEMU_FN_MAX_ACTIVE_BYTES
-#define FEMU_FN_MAX_ACTIVE_BYTES 67108864ULL
+#define FEMU_FN_MAX_ACTIVE_BYTES 268435456ULL
 #endif
+
+#define FEMU_FN_MAX_CONFIGURED_RECORDS 262144U
+#define FEMU_FN_RESERVE_RECORDS 4096U
+#define FEMU_FN_RESERVE_BYTES 16777216ULL
+#define FEMU_FN_HARD_RECORDS (FEMU_FN_MAX_CONFIGURED_RECORDS + FEMU_FN_RESERVE_RECORDS)
 
 static inline uint64_t femu_fn_remote_metadata(uint32_t name, uint32_t type, uint32_t project)
   _ensures(return == (uint64_t)name + (uint64_t)type + (uint64_t)project + 9)
@@ -93,24 +97,30 @@ static inline uint32_t femu_fn_task_attempts(bool production, bool specified, ui
   return production ? 100U : 3U;
 }
 
+static inline uint32_t femu_fn_outbox_event_count(uint32_t active_count, uint32_t tasks_in_flight)
+  _requires(active_count <= FEMU_FN_HARD_RECORDS && tasks_in_flight <= active_count)
+  _ensures(return <= FEMU_FN_HARD_RECORDS && return + tasks_in_flight == active_count)
+{
+  return active_count - tasks_in_flight;
+}
+
 static inline bool femu_fn_outbox_can_admit(uint32_t active_records,
                                             uint32_t add_records,
                                             uint64_t active_bytes,
-                                            uint64_t add_bytes)
-  _ensures(return == (active_records <= FEMU_FN_MAX_ACTIVE_RECORDS &&
-                      add_records <= FEMU_FN_MAX_ACTIVE_RECORDS - active_records &&
-                      active_bytes <= FEMU_FN_MAX_ACTIVE_BYTES &&
-                      add_bytes <= FEMU_FN_MAX_ACTIVE_BYTES - active_bytes))
+                                            uint64_t add_bytes, uint32_t configured, bool worker)
+  _ensures(return == ((_specint)active_records + add_records <=
+                      ((configured == 0 || configured > 262144) ? FEMU_FN_MAX_ACTIVE_RECORDS : configured) +
+                      (worker ? 4096 : 0) &&
+                      (_specint)active_bytes + add_bytes <= FEMU_FN_MAX_ACTIVE_BYTES + (worker ? 16777216 : 0)))
 {
-  if (active_records > FEMU_FN_MAX_ACTIVE_RECORDS ||
-      add_records > FEMU_FN_MAX_ACTIVE_RECORDS - active_records) {
-    return false;
+  uint32_t records = configured == 0U || configured > FEMU_FN_MAX_CONFIGURED_RECORDS ? FEMU_FN_MAX_ACTIVE_RECORDS : configured;
+  uint64_t bytes = FEMU_FN_MAX_ACTIVE_BYTES;
+  if (worker) {
+    records += FEMU_FN_RESERVE_RECORDS;
+    bytes += FEMU_FN_RESERVE_BYTES;
   }
-  if (active_bytes > FEMU_FN_MAX_ACTIVE_BYTES ||
-      add_bytes > FEMU_FN_MAX_ACTIVE_BYTES - active_bytes) {
-    return false;
-  }
-  return true;
+  return active_records <= records && add_records <= records - active_records &&
+         active_bytes <= bytes && add_bytes <= bytes - active_bytes;
 }
 
 /* A retried task may be pending again, but it already owns its dispatch slot. */
