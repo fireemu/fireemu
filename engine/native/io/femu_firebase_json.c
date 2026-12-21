@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "femu_firebase_json.h"
 #include "femu_config.h"
 #include "femu_format.h"

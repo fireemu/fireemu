@@ -1038,11 +1038,16 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
 
   /* Bounds, inclusive. */
   si_config(&cfg, NULL);
+  cfg.max_active_tx = 16384U;
   cfg.max_conns = FEMU_SERVER_MAX_CONNS_LIMIT;
   cfg.h2_max_concurrent_streams = FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT;
   CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.services.max_active_tx == 16384U && !srv.services.txs && !srv.services.fs_db_rulesets);
   CHECK(srv.max_conns == FEMU_SERVER_MAX_CONNS_LIMIT && srv.h2_max_streams == FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT);
   femu_server_destroy(&srv);
+  cfg.max_active_tx = 16385U;
+  CHECK(!femu_server_init(&srv, &cfg));
+  cfg.max_active_tx = 0U;
   cfg.max_conns = FEMU_SERVER_MAX_CONNS_LIMIT + 1U;
   CHECK(!femu_server_init(&srv, &cfg));
   cfg.max_conns = 3U;
@@ -1348,6 +1353,10 @@ static void si_control_diagnostics(femu_server_t *srv) {
     }
   }
   si_control(srv, "POST", quiet, "{}", "200 OK", "\"allowed\":0");
+  CHECK(!srv->services.uploads && !srv->services.upload_capacity);
+  srv->services.uploads = calloc(1U, sizeof(*srv->services.uploads));
+  CHECK(srv->services.uploads != NULL);
+  srv->services.upload_capacity = 1U;
   femu_storage_upload_t *upload = &srv->services.uploads[0];
   CHECK(upload->state == FEMU_ST_UPLOAD_FREE);
   upload->state = FEMU_ST_UPLOAD_ACTIVE;

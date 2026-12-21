@@ -1166,7 +1166,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
   char long_origin[320];
   memset(long_origin, 'x', 280U);
   long_origin[280U] = '\0';
-  char long_hdr[360];
+  char long_hdr[sizeof long_origin + 64U];
   snprintf(long_hdr, sizeof(long_hdr), "Origin: https://%s.example\r\nContent-Type: application/json\r\n", long_origin);
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", "/demo-fnrt/us-central1/plainCall",
                          long_hdr, "{\"data\":{}}", g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));

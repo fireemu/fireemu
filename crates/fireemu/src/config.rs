@@ -2263,7 +2263,7 @@ pub const NO_EFFECT_SOURCE: &str = "accepted, no effect";
 /// and the start-up notes share this list; a schema leaf is either mapped to a runtime value in
 /// [`RuntimeConfig::config_show`] or listed here (a test enforces it, and that a listed key has
 /// no runtime value). Remove a key from the list when the daemon starts reading it.
-pub const NO_EFFECT_KEYS: [&str; 34] = [
+pub const NO_EFFECT_KEYS: [&str; 37] = [
     "bind",
     "limits.catalog",
     "limits.queryCatalog",
@@ -2295,6 +2295,9 @@ pub const NO_EFFECT_KEYS: [&str; 34] = [
     "auth.enabled",
     "auth.projectIssuer",
     "auth.secretMaterialization",
+    "daemon.maxConnections",
+    "daemon.h2MaxConcurrentStreams",
+    "daemon.maxActiveTransactions",
     "storage.persistence",
     "trace.enabled",
     "trace.canonical",
@@ -2818,7 +2821,10 @@ impl RuntimeConfig {
 }
 
 /// The keys of the `daemon` section (spec/config/fireemu.schema.json).
-pub(crate) const DAEMON_KEYS: [&str; 18] = [
+pub(crate) const DAEMON_KEYS: [&str; 21] = [
+    "maxConnections",
+    "h2MaxConcurrentStreams",
+    "maxActiveTransactions",
     "firestorePort",
     "storagePort",
     "httpPort",

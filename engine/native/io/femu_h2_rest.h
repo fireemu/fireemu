@@ -236,6 +236,11 @@ static inline bool femu_h2_encode_rest_headers_frames(uint32_t stream_id,
   do {
     uint8_t fflags = 0U;
     uint32_t chunk = wire_fragment(bp - off, frame_lim, off == 0U, body_len == 0U, &fflags);
+    if (off > hpack_cap || chunk > hpack_cap - off || chunk > bp - off) {
+      free(frames);
+      free(blk);
+      return false;
+    }
     femu_h2_write_frame_header(frames + fpos, chunk, off == 0U ? FEMU_H2_FRAME_HEADERS : FEMU_H2_FRAME_CONTINUATION,
                                fflags, stream_id);
     fpos += 9U;

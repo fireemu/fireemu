@@ -1847,7 +1847,7 @@ static femu_storage_upload_t *se_find_session(se_ctx_t *c, bool gcs, femu_slice_
 /* The session `id` whichever bucket it belongs to (the dialects kept apart as in `se_find_session`): the JSON API
  * judges a session's phase before the bucket its URL names. */
 static femu_storage_upload_t *se_find_session_anywhere(se_ctx_t *c, bool gcs, femu_slice_t id) {
-  for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  for (size_t i = 0U; i < c->svc->upload_capacity; i++) {
     femu_storage_upload_t *u = &c->svc->uploads[i];
     if (femu_storage_slot_open((uint8_t)u->upload_id[0], u->state != FEMU_ST_UPLOAD_FREE, c->strict || u->is_gcs == gcs,
                                u->upload_id_len, id.len) &&

@@ -31,9 +31,9 @@
 #endif
 
 /* The bounds a configuration may raise the connection pool and the HTTP/2 concurrency to. */
-#define FEMU_SERVER_MAX_CONNS_LIMIT 4096U
+#define FEMU_SERVER_MAX_CONNS_LIMIT 16384U
 #define FEMU_CLI_MAX_CONNS 1024U
-#define FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT 256U
+#define FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT 4096U
 
 /* Product ports: a later product (Realtime Database, Pub/Sub) listens on its own port and owns what its
  * connections carry (see `femu_product_port.h`). Reference `config.rs` 2131-2134: the default addresses. */
@@ -131,6 +131,7 @@ typedef struct {
   /* Connections the shared ports (control, data, Functions, Storage) hold at once (`0` = FEMU_SERVER_MAX_CONNS, at
    * most FEMU_SERVER_MAX_CONNS_LIMIT). Each product port has its own quota on top (`femu_product_ops_t`). */
   size_t max_conns;
+  size_t max_active_tx;
   /* Concurrent HTTP/2 streams per connection of the shared ports (`0` = FEMU_H2_MAX_CONCURRENT_STREAMS). */
   uint32_t h2_max_concurrent_streams;
   femu_server_product_port_t product_ports[FEMU_SERVER_MAX_PRODUCT_PORTS];

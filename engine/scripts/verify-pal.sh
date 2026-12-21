@@ -835,6 +835,7 @@ verify_kernel "femu_rtdb_r12_e_jd" "native/rtdb/femu_rtdb_json.c" layout_power l
 verify_kernel "femu_rtdb_r12_c_namespace" "native/rtdb/femu_rtdb_namespace.c" name_lower without_port first_dot is_numeric host_label femu_rtdb_namespace_project_len
 verify_kernel "femu_rtdb_r12_c_push_next" "native/rtdb/femu_rtdb_push_id.c" push_char femu_rtdb_push_id_from_state femu_rtdb_push_id_current femu_rtdb_push_id_next
 # Auth and Storage request checks (lane prove-auth-storage).
+verify_kernel "femu_capacity" "native/services/femu_capacity.h" femu_capacity_next
 verify_kernel "femu_svc_decimal" "native/services/femu_svc_decimal.h" femu_svc_decimal_bounded femu_svc_decimal_i64
 verify_kernel "femu_svc_ascii" "native/services/femu_svc_ascii.h" femu_svc_lower femu_svc_ieq femu_svc_prefix femu_svc_find femu_svc_after_last femu_svc_blank_end femu_svc_blank_start
 verify_kernel "femu_storage_scan" "native/services/femu_storage_scan.h" femu_storage_bucket_name_ok femu_storage_header_safe femu_storage_empty_segment femu_storage_unreadable_name femu_storage_no_control femu_storage_object_name_ok femu_storage_object_name_violation femu_storage_plus_decimal femu_storage_range_window femu_storage_range femu_storage_star femu_storage_any_case_unit femu_storage_declared_total femu_storage_span femu_storage_content_spec femu_storage_content_range femu_storage_open_range femu_storage_csv_count

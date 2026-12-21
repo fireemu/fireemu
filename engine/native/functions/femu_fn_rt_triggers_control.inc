@@ -1388,8 +1388,8 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   rt_auth_admit_pending(rt);
 
   /* 3. Check active HTTP/Callable proxy deadlines */
-  for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
-    femu_fn_http_proxy_t *px = &rt->proxies[i];
+  for (uint32_t i = 0U; i < rt->proxy_count; i++) {
+    femu_fn_http_proxy_t *px = rt->proxies[i];
     uint32_t step = femu_fn_rt_proxy_tick(px->active, px->stream_policy != RT_STREAM_NONE,
                                           px->client_conn != NULL && px->client_conn->peer_eof, now_m_ms,
                                           px->deadline_mono_ms);
@@ -1556,9 +1556,9 @@ bool femu_fn_runtime_handle_io_event(femu_fn_runtime_t *rt, void *user_data, uin
     rt_flush_ipc_writes(rt);
     return true;
   }
-  for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
-    if (user_data == &rt->proxies[i]) {
-      rt_on_proxy_io(rt, &rt->proxies[i], events);
+  for (uint32_t i = 0U; i < rt->proxy_count; i++) {
+    if (user_data == rt->proxies[i]) {
+      rt_on_proxy_io(rt, rt->proxies[i], events);
       femu_fn_await_poll(rt->srv);
       return true;
     }
@@ -1568,9 +1568,9 @@ bool femu_fn_runtime_handle_io_event(femu_fn_runtime_t *rt, void *user_data, uin
 
 void femu_fn_runtime_on_client_conn_closed(femu_fn_runtime_t *rt, femu_conn_t *c) {
   if (!rt || !c) return;
-  for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
-    if (rt->proxies[i].active && rt->proxies[i].client_conn == c) {
-      rt_proxy_close_slot(rt, &rt->proxies[i]);
+  for (uint32_t i = 0U; i < rt->proxy_count; i++) {
+    if (rt->proxies[i]->active && rt->proxies[i]->client_conn == c) {
+      rt_proxy_close_slot(rt, rt->proxies[i]);
     }
   }
 }
@@ -2206,10 +2206,10 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
     } else if (section == 4U) {
       snprintf(id, sizeof(id), "blocking-auth-%" PRIu64, rt->blocking_ids[index]);
     } else {
-      for (size_t j = 0; j < FEMU_FN_MAX_HTTP_PROXIES; j++) {
-        if (!rt->proxies[j].active) continue;
+      for (size_t j = 0; j < rt->proxy_count; j++) {
+        if (!rt->proxies[j]->active) continue;
         if (!index) {
-          snprintf(id, sizeof(id), "http-%" PRIu64, rt->proxies[j].history_event);
+          snprintf(id, sizeof(id), "http-%" PRIu64, rt->proxies[j]->history_event);
           break;
         }
         index--;
@@ -4941,9 +4941,6 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   rt->stdin_fd = -1;
   rt->stdout_fd = -1;
   rt->stderr_fd = -1;
-  for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
-    rt->proxies[i].fd = -1;
-  }
 
 
   snprintf(rt->python_ignore, sizeof rt->python_ignore, "%s", ignore && *ignore ? ignore : "[]");
@@ -5139,6 +5136,8 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
     for (size_t i = 0U; i < rt->runner_argc; i++) free(rt->runner_argv[i]);
     free(rt->runner_argv);
   }
+  for (size_t i = 0U; i < rt->proxy_count; ++i) free(rt->proxies[i]);
+  free(rt->proxies);
   free(rt->functions_source);
   fn_db_free(&rt->configured_manifest);
   femu_worker_logs_destroy(&rt->worker_logs);

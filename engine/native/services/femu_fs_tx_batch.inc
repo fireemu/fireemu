@@ -1,3 +1,5 @@
+#include "femu_capacity.h"
+
 /* --- HTTP/1.1 Response Formatting Helpers --- */
 
 static bool reply_json_err_fmt(femu_arena_t *arena,
@@ -1051,7 +1053,7 @@ static void tx_mint_token(const femu_services_t *svc,
 }
 
 static femu_tx_entry_t *tx_find_slot(femu_services_t *svc, uint64_t tx_id) {
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+  for (size_t i = 0U; i < svc->tx_capacity; i++) {
     if (femu_fs_tx_slot_matches(svc->txs[i].state, svc->txs[i].tx_id, tx_id)) {
       return &svc->txs[i];
     }
@@ -1371,7 +1373,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
 
   femu_tx_entry_t *slot = NULL;
   /* Reclaim expired active transactions first, then free/terminal slots */
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+  for (size_t i = 0U; i < svc->tx_capacity; i++) {
     femu_tx_entry_t *e = &svc->txs[i];
     uint32_t state = femu_fs_tx_slot_kind(e->state);
     if (state == 3U && tx_entry_is_expired(now, e->created_ns, e->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
@@ -1384,13 +1386,23 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
     }
   }
   if (slot == NULL) {
-    for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+    for (size_t i = 0U; i < svc->tx_capacity; i++) {
       if (femu_fs_tx_slot_kind(svc->txs[i].state) == 2U) {
         tx_slot_clear(&svc->txs[i]);
         slot = &svc->txs[i];
         break;
       }
     }
+  }
+  if (slot == NULL && svc->tx_capacity < svc->max_active_tx) {
+    size_t next = femu_capacity_next(svc->tx_capacity, svc->max_active_tx);
+    if (next > SIZE_MAX / sizeof(*svc->txs)) return FEMU_SVC_ERR_OOM;
+    femu_tx_entry_t *grown = (femu_tx_entry_t *)realloc(svc->txs, next * sizeof(*grown));
+    if (grown == NULL) return FEMU_SVC_ERR_OOM;
+    slot = grown + svc->tx_capacity;
+    memset(slot, 0, (next - svc->tx_capacity) * sizeof(*slot));
+    svc->txs = grown;
+    svc->tx_capacity = next;
   }
   if (slot == NULL) {
     return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, "too many active transactions");
@@ -1755,10 +1767,10 @@ static femu_svc_err_t tx_lock_check(femu_services_t *svc,
   /* Each attempt states its wait anew. */
   if (own != NULL) tx_wait_record_clear(own);
   if (n == 0U) return FEMU_SVC_OK;
-  femu_tx_entry_t *holders[FEMU_MAX_ACTIVE_TX];
-  uint8_t relation[FEMU_MAX_ACTIVE_TX];
+  femu_tx_entry_t **holders = NULL;
+  uint8_t *relation = NULL;
   size_t hn = 0U;
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+  for (size_t i = 0U; i < svc->tx_capacity; i++) {
     femu_tx_entry_t *h = &svc->txs[i];
     if (!femu_fs_tx_holder(h == own, h->state, h->db_hash64, db_hash)) continue;
     if (tx_entry_is_expired(now, h->created_ns, h->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
@@ -1770,9 +1782,18 @@ static femu_svc_err_t tx_lock_check(femu_services_t *svc,
     }
     if (own == NULL && h->optimistic_batch_read && h->query_count == 0U) continue;
     if (!tx_locks_cover(svc, h, chs, n, arena)) continue;
+    if (own == NULL) {
+      hn++;
+      continue;
+    }
+    if (holders == NULL) {
+      holders = (femu_tx_entry_t **)femu_arena_alloc(arena, svc->tx_capacity * sizeof(*holders));
+      relation = (uint8_t *)femu_arena_alloc(arena, svc->tx_capacity);
+      if (holders == NULL || relation == NULL) return FEMU_SVC_ERR_OOM;
+    }
     holders[hn] = h;
     relation[hn] = 0U;
-    if (own != NULL && tx_wait_collides(svc, h, own, arena)) {
+    if (tx_wait_collides(svc, h, own, arena)) {
       int32_t order = femu_i128_cmp(h->created_ns, own->created_ns);
       relation[hn] = tx_is_older(order, h->tx_id, own->tx_id) ? 2U : 1U;
     }

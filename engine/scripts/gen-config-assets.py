@@ -21,7 +21,9 @@ def main(root):
     source = (root / "crates/fireemu/src/config.rs").read_text()
     keys = source.split("pub const NO_EFFECT_KEYS:", 1)[1].split("];", 1)[0]
     print("static const ignored_setting_t ignored_settings[] = {")
-    for key in re.findall(r'"([a-zA-Z.]+)"', keys):
+    for key in re.findall(r'"([a-zA-Z0-9.]+)"', keys):
+        if key in {"daemon.maxConnections", "daemon.h2MaxConcurrentStreams", "daemon.maxActiveTransactions"}:
+            continue
         leaf = schema
         for part in key.split("."):
             leaf = leaf["properties"][part]

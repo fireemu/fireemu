@@ -783,6 +783,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "maxConnections": { "type": "integer", "minimum": 1, "maximum": 16384, "default": 1024, "description": "Maximum shared connections." },
+        "h2MaxConcurrentStreams": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 256, "description": "Maximum concurrent HTTP/2 streams per connection." },
+        "maxActiveTransactions": { "type": "integer", "minimum": 1, "maximum": 16384, "default": 4096, "description": "Maximum active Firestore transactions." },
         "firestorePort": { "type": "integer", "minimum": 0, "maximum": 65535 },
         "httpPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
         "storagePort": { "type": "integer", "minimum": 0, "maximum": 65535 },

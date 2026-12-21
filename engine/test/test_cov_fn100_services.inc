@@ -485,7 +485,7 @@ static void fn100_svc_headers_misc(void) {
   CHECK(gson_escape((const uint8_t *)"n", 1U, 0U, &next) == '\n' && next == 1U);
   CHECK(gson_escape((const uint8_t *)"x", 1U, 0U, &next) == GSON_INVALID_ESCAPE && next == 1U);
   CHECK(gson_escape(esc_u, 5U, 0U, &next) == 0x41U && next == 5U);
-  const uint8_t esc_short[] = "u01";
+  const uint8_t esc_short[] = "u0123";
   CHECK(gson_escape(esc_short, 3U, 0U, &next) == GSON_SHORT_ESCAPE && next == 3U);
 
   /* femu_listen_ids.h */

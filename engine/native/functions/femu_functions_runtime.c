@@ -32,6 +32,7 @@
 #include "femu_functions_task_lookup.h"
 #include "femu_functions_task_route.h"
 #include "femu_functions_runtime.h"
+#include "femu_capacity.h"
 #include "femu_firebase_json.h"
 #include "femu_fn_database.h"
 #include "femu_rtdb_sse_value.h"
@@ -495,7 +496,8 @@ struct femu_fn_runtime {
   uint32_t active_http_count;
   uint32_t active_blocking_count;
   uint64_t trigger_generation;
-  femu_fn_http_proxy_t proxies[FEMU_FN_MAX_HTTP_PROXIES];
+  femu_fn_http_proxy_t **proxies;
+  size_t proxy_count, proxy_capacity;
 };
 
 const femu_fn_registry_t *femu_fn_runtime_registry(const femu_fn_runtime_t *rt) {
@@ -881,8 +883,8 @@ static void rt_bad_runner_response(femu_fn_runtime_t *rt, femu_conn_t *c, bool k
 
 static void rt_abort_all_http_proxies(femu_fn_runtime_t *rt, bool worker_died) {
   bool closing_down = rt->shutting_down || (rt->srv && rt->srv->stop_requested);
-  for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
-    femu_fn_http_proxy_t *px = &rt->proxies[i];
+  for (uint32_t i = 0U; i < rt->proxy_count; i++) {
+    femu_fn_http_proxy_t *px = rt->proxies[i];
     if (!px->active) continue;
     femu_conn_t *c = px->client_conn;
     uint32_t plan = femu_fn_rt_abort_plan(closing_down, px->client_keep_alive, worker_died);

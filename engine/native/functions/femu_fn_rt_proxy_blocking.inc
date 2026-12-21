@@ -1131,10 +1131,26 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   }
 
   femu_fn_http_proxy_t *px = NULL;
-  for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
-    if (!rt->proxies[i].active) {
-      px = &rt->proxies[i];
+  for (size_t i = 0U; i < rt->proxy_count; i++) {
+    if (!rt->proxies[i]->active) {
+      px = rt->proxies[i];
       break;
+    }
+  }
+  /* The reactor retains each slot address as user_data, so only move the pointer array. */
+  if (!px && rt->proxy_count == rt->proxy_capacity && rt->proxy_capacity < FEMU_FN_MAX_HTTP_PROXIES) {
+    size_t capacity = femu_capacity_next(rt->proxy_capacity, FEMU_FN_MAX_HTTP_PROXIES);
+    femu_fn_http_proxy_t **grown = realloc(rt->proxies, capacity * sizeof(*grown));
+    if (grown) {
+      rt->proxies = grown;
+      rt->proxy_capacity = capacity;
+    }
+  }
+  if (!px && rt->proxy_count < rt->proxy_capacity) {
+    px = calloc(1U, sizeof(*px));
+    if (px) {
+      px->fd = -1;
+      rt->proxies[rt->proxy_count++] = px;
     }
   }
   if (!px) {

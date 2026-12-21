@@ -282,7 +282,7 @@ static const char *const k_top_level[] = {
 static const char *const k_daemon_keys[] = {
     "firestorePort", "storagePort", "httpPort", "functionsPort", "hostingPort", "eventarcPort", "tasksPort",
     "pubsubPort", "databasePort", "hubPort", "uiPort", "loggingPort", "clockStart", "clock", "callerTimes", "seed",
-    "authProject", "authProjectNumbers"};
+    "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "authProject", "authProjectNumbers"};
 static const char *const k_functions_keys[] = {
     "manifest", "source", "runner", "maxGlobalConcurrency", "unservedTriggers", "isolation", "authBlockingToken",
     "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
@@ -1237,6 +1237,12 @@ static bool read_schema_numbers(cfg_ctx_t *c, const femu_json_val_t *root) {
        !read_port(c, d, "hostingPort", &cfg->has_hosting_port, &cfg->hosting_port) ||
        !read_port(c, d, "functionsPort", &cfg->has_functions_port, &cfg->functions_port) ||
        !read_port(c, d, "httpPort", &cfg->has_http_port, &cfg->http_port) ||
+       (member(d, "maxConnections") != NULL && !read_schema_number(c, member(d, "maxConnections"), "daemon", "maxConnections",
+          1U, 16384U, &cfg->max_connections)) ||
+       (member(d, "h2MaxConcurrentStreams") != NULL && !read_schema_number(c, member(d, "h2MaxConcurrentStreams"), "daemon", "h2MaxConcurrentStreams",
+          1U, 4096U, &cfg->h2_max_concurrent_streams)) ||
+       (member(d, "maxActiveTransactions") != NULL && !read_schema_number(c, member(d, "maxActiveTransactions"), "daemon", "maxActiveTransactions",
+          1U, 16384U, &cfg->max_active_transactions)) ||
        !read_port(c, d, "pubsubPort", &cfg->has_pubsub_port, &cfg->pubsub_port) ||
        (member(d, "seed") != NULL && !read_schema_number(c, member(d, "seed"), "daemon", "seed", 0U, UINT64_MAX,
                                                           &cfg->functions_seed)) ||
@@ -1347,7 +1353,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   cfg->clock_frozen = state == 1U;
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "hostingPort", "pubsubPort",
                                        "databasePort", "hubPort", "loggingPort", "uiPort", "clockStart", "clock", "callerTimes", "authProject",
-                                       "authProjectNumbers", "tasksPort", "eventarcPort", "seed"};
+                                       "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "authProjectNumbers", "tasksPort", "eventarcPort", "seed"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }

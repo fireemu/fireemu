@@ -848,10 +848,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes_dialects(void
       }
     }
   }
-  /* A cancelled session's slot starts from nothing when it is used again: fill every slot, cancel them, start anew. */
+  /* A cancelled session's slot starts from nothing when it is used again: grow the table, cancel them, start anew. */
   for (int round = 0; round < 2; round++) {
-    const char *slots[FEMU_MAX_STORAGE_UPLOADS];
-    for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    const char *slots[65U];
+    for (size_t i = 0U; i < 65U; i++) {
       char name[32];
       snprintf(name, sizeof(name), "slot-%d-%zu.bin", round, i);
       CHECK(s5_json_start(&s, name, "{}") == 200U);
@@ -863,7 +863,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes_dialects(void
                          first) == 308U);
       CHECK(s5_is_incomplete(first));
     }
-    for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) CHECK(s5_req(&s, "DELETE", slots[i], S5_NONE, "") == 499U);
+    for (size_t i = 0U; i < 65U; i++) CHECK(s5_req(&s, "DELETE", slots[i], S5_NONE, "") == 499U);
   }
   /* Firebase start and chunk, then the JSON API continues the session. */
   CHECK(s5_fb_start(&s, "x.bin", "{}") == 200U);
@@ -1618,18 +1618,21 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_data_type(void)
   s2_close(&s);
 }
 
-/* Every session slot is searched when a session is addressed under another bucket: the last of the 32 a server
+/* Every session slot is searched when a session is addressed under another bucket: the last a server
  * holds, finalized, refuses a chunk with the 400 of a finalized session, and an unknown id stays a 404. */
 static FEMU_TEST_NOINLINE void test_strict_storage5_last_session_slot(void) {
   s2_env_t s;
   s5_open(&s, true, SS_ALLOW_ALL);
   const char *session = NULL;
   char name[32];
+  CHECK(!s.e.svc.uploads && s.e.svc.upload_capacity == 0U);
   for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    femu_arena_reset_state(&s.e.arena);
     snprintf(name, sizeof(name), "slot-%zu.bin", i);
     CHECK(s5_json_start(&s, name, "{}") == 200U);
     session = s5_session(&s, "location");
   }
+  CHECK(s.e.svc.upload_capacity == FEMU_MAX_STORAGE_UPLOADS);
   CHECK(s5_json_start(&s, "one-too-many.bin", "{}") == 429U);
   CHECK(s5_json_put(&s, session, "bytes 0-3/4", "abcd") == 200U);
   const char *id = strstr(session, "upload_id=");

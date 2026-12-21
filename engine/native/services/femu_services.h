@@ -185,7 +185,7 @@ typedef struct {
 
 /* --- MVCC Snapshot-Isolated Transactions & Retained Read History --- */
 
-#define FEMU_MAX_ACTIVE_TX       256U
+#define FEMU_MAX_ACTIVE_TX       4096U
 #define FEMU_TX_HISTORY_SLOTS    16U
 #define FEMU_TX_TOKEN_BYTES      32U
 #define FEMU_TX_LIFETIME_SECS    270LL
@@ -261,7 +261,7 @@ typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 
 /* --- Storage Resumable Upload Session State (`/v0` `X-Goog-Upload-*` & GCS `Content-Range`) --- */
 
-#define FEMU_MAX_STORAGE_UPLOADS              32U
+#define FEMU_MAX_STORAGE_UPLOADS              4096U
 #define FEMU_STORAGE_MAX_NOTED_BUCKETS        32U  /* Undeclared buckets noted once each, then one suppression line */
 #define FEMU_STORAGE_NOTED_BUCKET_CAP         224U /* A bucket name (at most 222 bytes) and its NUL */
 #define FEMU_MAX_STORAGE_OBJ_BYTES            (16ULL * 1024ULL * 1024ULL)
@@ -335,7 +335,7 @@ typedef struct {
 #define FEMU_FS_MAX_DECLARED_DATABASES 16U
 #define FEMU_FS_DATABASE_ID_MAX 64U
 /* The named databases that can hold a ruleset of their own (declared ones and ones loaded at run time). */
-#define FEMU_FS_MAX_DATABASE_RULESETS 512U
+#define FEMU_FS_MAX_DATABASE_RULESETS 4096U
 
 /* A named database's own Security Rules (reference adapter-grpc `rules.rs`: `database_rules`, the ones `firebase.json`
  * declares, and `runtime_database_rules`, the ones loaded at run time). `(default)` keeps `active_rules`. */
@@ -445,7 +445,9 @@ typedef struct {
   bool has_grpc_fs_created_ns;
   femu_i128_t grpc_fs_created_ns;
   femu_i128_t auth_seed_clock_ns;
-  femu_tx_entry_t txs[FEMU_MAX_ACTIVE_TX];
+  femu_tx_entry_t *txs;
+  size_t tx_capacity;
+  size_t max_active_tx;
   /* Lock contention handshake with the server, for the request being dispatched: the server sets
    * `tx_wait_owner` (`0` = the request cannot wait, so no wait record is kept) and clears
    * `tx_wait_contended`; a write refused because of another transaction's locks sets it, and the
@@ -454,7 +456,8 @@ typedef struct {
   bool tx_wait_contended;
   uint64_t rolled_back_ids[256];
   size_t rolled_back_head;
-  femu_storage_upload_t uploads[FEMU_MAX_STORAGE_UPLOADS];
+  femu_storage_upload_t *uploads;
+  size_t upload_capacity;
   size_t retained_upload_bytes;
   uint64_t retained_upload_spill_bytes;
   bool snap_valid[FEMU_BTREE_MAX_SNAPSHOTS];
@@ -480,7 +483,8 @@ typedef struct {
   size_t active_rules_source_len;
   /* The named databases' own rulesets (`femu_services_firestore_ruleset` chooses among them and `active_rules`). */
   size_t fs_db_ruleset_count;
-  femu_fs_database_ruleset_t fs_db_rulesets[FEMU_FS_MAX_DATABASE_RULESETS];
+  femu_fs_database_ruleset_t *fs_db_rulesets;
+  size_t fs_db_ruleset_cap;
   bool storage_disabled; /* The CLI selection excludes Storage on the shared listener too. */
   /* A successful global replacement detaches the borrowed target bindings, including on unload. */
   const femu_storage_targets_t *storage_targets;

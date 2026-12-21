@@ -11,6 +11,7 @@
 #include "femu_storage_routes.h"
 #include "femu_storage_answers.h"
 #include "femu_storage_lifecycle.h"
+#include "femu_capacity.h"
 #include "femu_storage_checkpoint.h"
 #include "femu_storage_metadata_plan.h"
 #include "femu_storage_http_plan.h"
@@ -117,9 +118,12 @@ static void storage_free_upload_slot(femu_services_t *svc, femu_storage_upload_t
 
 void femu_storage_clear_uploads(femu_services_t *svc) {
   if (svc == NULL) return;
-  for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  for (size_t i = 0U; i < svc->upload_capacity; i++) {
     storage_free_upload_slot(svc, &svc->uploads[i]);
   }
+  free(svc->uploads);
+  svc->uploads = NULL;
+  svc->upload_capacity = 0U;
   svc->retained_upload_bytes = 0U;
   svc->retained_upload_spill_bytes = 0U;
 }
@@ -1560,13 +1564,22 @@ static bool handle_storage_list(femu_services_t *svc,
 /* --- Resumable Upload Helpers (`/v0` `X-Goog-Upload-*` & GCS `Content-Range`) --- */
 
 static femu_storage_upload_t *alloc_upload_slot(femu_services_t *svc, bool is_gcs) {
-  size_t index = FEMU_MAX_STORAGE_UPLOADS;
-  for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  size_t index = svc->upload_capacity;
+  for (size_t i = 0U; i < svc->upload_capacity; i++) {
     femu_st_upload_state_t state = svc->uploads[i].state;
-    index = femu_storage_slot_step(i, index, FEMU_MAX_STORAGE_UPLOADS, state);
+    index = femu_storage_slot_step(i, index, svc->upload_capacity, state);
     if (state == FEMU_ST_UPLOAD_FREE) break;
   }
-  if (index == FEMU_MAX_STORAGE_UPLOADS) return NULL;
+  if (index == svc->upload_capacity) {
+    /* Preserve the original window of completed sessions for status queries. */
+    size_t next = index ? femu_capacity_next(index, FEMU_MAX_STORAGE_UPLOADS) : 32U;
+    if (next <= index) return NULL;
+    femu_storage_upload_t *grown = realloc(svc->uploads, next * sizeof(*grown));
+    if (!grown) return NULL;
+    memset(grown + index, 0, (next - index) * sizeof(*grown));
+    svc->uploads = grown;
+    svc->upload_capacity = next;
+  }
   femu_storage_upload_t *slot = &svc->uploads[index];
   if (slot->state != FEMU_ST_UPLOAD_FREE) storage_free_upload_slot(svc, slot);
   memset(slot, 0, sizeof(*slot));
@@ -1588,7 +1601,7 @@ static femu_storage_upload_t *alloc_upload_slot(femu_services_t *svc, bool is_gc
 }
 
 static femu_storage_upload_t *find_upload_slot(femu_services_t *svc, bool is_gcs, femu_slice_t id, femu_slice_t bucket) {
-  for (size_t i = 0U; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  for (size_t i = 0U; i < svc->upload_capacity; i++) {
     femu_storage_upload_t *u = &svc->uploads[i];
     if (femu_storage_slot_open((uint8_t)u->upload_id[0], u->state != FEMU_ST_UPLOAD_FREE, u->is_gcs == is_gcs,
                                u->upload_id_len, id.len) &&

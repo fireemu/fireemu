@@ -930,17 +930,18 @@ static void collect_resources(femu_server_t *srv, femu_sbuf_t *buf, const char *
   uint64_t transactions = 0, uploads = 0, received = 0, pending = 0, unacked = 0, acked = 0;
   uint8_t hash[32];
   femu_sha256(scope, hash);
-  bool seen[FEMU_MAX_ACTIVE_TX] = {0};
+  bool *seen = femu_arena_calloc(buf->arena, srv->services.tx_capacity, sizeof(*seen));
+  if (!seen && srv->services.tx_capacity) { buf->oom = true; return; }
   char id[2 * FEMU_MAX_PROJECT_DB_ID_BYTES + 64];
   history_usage_t history = {0};
   if (!femu_arena_init(&history.arena, 4096)) { buf->oom = true; return; }
-  for (size_t i = 0; i < FEMU_MAX_ACTIVE_TX; i++) {
+  for (size_t i = 0; i < srv->services.tx_capacity; i++) {
     const femu_tx_entry_t *tx = &srv->services.txs[i];
     if (seen[i] || tx->project_hash64 != femu_tx_unpack_u64_be(hash) ||
         (tx->state != FEMU_TX_SLOT_ACTIVE_RW && tx->state != FEMU_TX_SLOT_ACTIVE_RO)) continue;
     size_t count = 1;
     uint64_t ledger = transaction_bytes(&history, tx);
-    for (size_t j = i + 1; j < FEMU_MAX_ACTIVE_TX; j++) {
+    for (size_t j = i + 1; j < srv->services.tx_capacity; j++) {
       const femu_tx_entry_t *other = &srv->services.txs[j];
       if (other->db_hash64 == tx->db_hash64 && other->project_hash64 == tx->project_hash64 &&
           (other->state == FEMU_TX_SLOT_ACTIVE_RW || other->state == FEMU_TX_SLOT_ACTIVE_RO)) {
@@ -982,7 +983,7 @@ static void collect_resources(femu_server_t *srv, femu_sbuf_t *buf, const char *
   resource_usage(&fs, "history.historical_document_bytes", historical, false, true, 0);
   if (history.failed) buf->oom = true;
   femu_arena_destroy(&history.arena);
-  for (size_t i = 0; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  for (size_t i = 0; i < srv->services.upload_capacity; i++) {
     const femu_storage_upload_t *u = &srv->services.uploads[i];
     if (u->state != FEMU_ST_UPLOAD_ACTIVE) continue;
     const char *owner = srv->sessions ? femu_sessions_project_of_bucket(srv->sessions,

@@ -464,7 +464,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_pubsub_diff_registry_delivery_dlt_
   char *f_mod[] = {l_mod[0], l_mod[1], l_mod[2], l_mod[3], l_mod[4], l_mod[5], l_mod[6]};
   CHECK(femu_ps_delivery_diff_handle(fout, f_mod, 7U));
 
-  char l_mods[6][1024] = {"DLV", "MODS"};
+  char l_mods[6][1027] = {"DLV", "MODS"};
   (void)snprintf(l_mods[2], sizeof(l_mods[2]), "%s", h_sub);
   (void)snprintf(l_mods[3], sizeof(l_mods[3]), "%s=45", ack_id);
   (void)snprintf(l_mods[4], sizeof(l_mods[4]), "2000000000");

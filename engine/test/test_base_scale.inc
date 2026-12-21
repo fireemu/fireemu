@@ -628,7 +628,7 @@ static void bs_build_pb_map(bs_text_t *text, size_t n) {
   bs_put_bytes(text, "\x32", 1U);
   bs_varint(text, count * 17U);
   for (size_t i = 0; i < count; i++) {
-    char key[16];
+    char key[24];
     snprintf(key, sizeof key, "k%08zu", count - i);
     static const uint8_t head[4] = {0x0AU, 0x0FU, 0x0AU, 0x09U};
     static const uint8_t value[4] = {0x12U, 0x02U, 0x10U, 0x01U};
