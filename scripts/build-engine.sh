@@ -49,7 +49,7 @@ build_zlib() (
   cd "$zlib"
   archive="zlib-1.3.1.tar.gz"
   if [[ ! -f $archive ]]; then
-    curl -fsSL --retry 3 "https://zlib.net/fossils/$archive" -o "$archive.tmp"
+    curl -fsSL --retry 3 "https://github.com/madler/zlib/releases/download/v1.3.1/$archive" -o "$archive.tmp"
     mv "$archive.tmp" "$archive"
   fi
   echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  $archive" | sha256sum -c -

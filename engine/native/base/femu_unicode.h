@@ -37,7 +37,7 @@ static inline uint32_t fu_lookup(_array const fu_entry *table, size_t n, uint32_
   if (ranges || table[lo - 1].key == cp) return table[lo - 1].value;
   return 0;
 }
-#define FU_GET(table, cp) fu_lookup(table, FU_COUNT(table), cp, (table) == fu_props)
+#define FU_GET(table, cp) fu_lookup(table, FU_COUNT(table), cp, (const void *)(table) == (const void *)fu_props)
 static inline uint32_t fu_prop(uint32_t cp) {
   return cp <= 0x10ffff ? FU_GET(fu_props, cp) : 0;
 }

@@ -23,7 +23,6 @@ workflows:
         - 'actions/setup-go@v6.5.0'
         - 'actions/setup-node@v4.4.0'
         - 'pnpm/action-setup@v4.3.0'
-        - 'taiki-e/install-action@v2.87.30'
     '.github/workflows/compatibility-inventory.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-node@v4.4.0'

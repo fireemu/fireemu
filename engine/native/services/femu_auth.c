@@ -1821,7 +1821,7 @@ static size_t auth_js_number_text(double d, char out[40]) {
     int n = *p == 'e' ? atoi(p + 1) + 1 : 1;
     uint32_t notation = femu_auth_js_notation(n, k);
     size_t length = femu_auth_js_digits_len(n, k, notation);
-    for (size_t i = 0U; i < length; i++) out[o++] = (char)femu_auth_js_digit(digits, k, n, notation, i);
+    for (size_t i = 0U; i < length && o < 39U; i++) out[o++] = (char)femu_auth_js_digit(digits, k, n, notation, i);
     if (notation == 3U) {
       int suffix = snprintf(out + o, 40U - o, "e%c%d", n - 1 < 0 ? '-' : '+', n - 1 < 0 ? 1 - n : n - 1);
       o += femu_auth_formatted_size(suffix, 40U - o);
