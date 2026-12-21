@@ -397,7 +397,7 @@ static bool fs_handle_put_rules(femu_services_t *svc,
                           out_content_type, out_body);
   }
   if (status != 200U) {
-    const char *message = "Failed to compile security rules";
+    const char *message = firestore_route ? "Failed to compile security rules" : "INVALID_ARGUMENT : rules do not parse";
     char positioned[sizeof(report.message) + 64U];
     if (firestore_route && official_envelope && femu_cel_render_report(&report, true, positioned, sizeof(positioned))) {
       message = positioned;
@@ -2577,6 +2577,13 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
     }
     femu_btree_adopt_fork(svc->firestore_store, final_tree);
     record_firestore_commit(svc, timeline, commit_ns);
+    /* Retain one scoped change. Lagging streams and larger batches use the full resync. */
+    if (staged && wcnt == 1U && staged[0].doc_name.len < sizeof(svc->ui_change_path)) {
+      memcpy(svc->ui_change_path, staged[0].doc_name.ptr, staged[0].doc_name.len);
+      svc->ui_change_path[staged[0].doc_name.len] = 0;
+      svc->ui_change_kind = staged[0].is_delete ? "deleted" : staged[0].had_existing ? "updated" : "created";
+      svc->ui_change_seq = svc->mutation_seq;
+    }
     if (svc->on_trigger_batch_commit != NULL) {
       svc->on_trigger_batch_commit(svc->trigger_ctx);
     }

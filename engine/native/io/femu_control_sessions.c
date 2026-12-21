@@ -924,8 +924,8 @@ static bool bucket_object(femu_slice_t key, femu_slice_t value, void *context) {
 }
 
 static void collect_resources(femu_server_t *srv, femu_sbuf_t *buf, const char *project, bool is_default) {
-  resource_roots_t fs = {0}, storage = {0}, ps = {0}, db = {0}, rc = {0};
-  fs.items.arena = storage.items.arena = ps.items.arena = db.items.arena = rc.items.arena = buf->arena;
+  resource_roots_t auth = {0}, fs = {0}, storage = {0}, ps = {0}, db = {0}, rc = {0};
+  auth.items.arena = fs.items.arena = storage.items.arena = ps.items.arena = db.items.arena = rc.items.arena = buf->arena;
   femu_slice_t scope = femu_slice_from_cstr(project);
   uint64_t transactions = 0, uploads = 0, received = 0, pending = 0, unacked = 0, acked = 0;
   uint8_t hash[32];
@@ -953,7 +953,7 @@ static void collect_resources(femu_server_t *srv, femu_sbuf_t *buf, const char *
     transactions += count;
     add_root(&fs, "transactions", femu_slice_from_cstr(id), count, ledger, true);
   }
-  uint64_t live = 0, historical = 0;
+  uint64_t live = 0, historical = 0, session_bytes = 0;
   for (const femu_fs_timeline_t *item = srv->services.fs_timelines; item;) {
     femu_slice_t owner, db_name;
     item = femu_fs_timeline_resources(item, &owner, &db_name, history.views, &history.count);
@@ -970,12 +970,14 @@ static void collect_resources(femu_server_t *srv, femu_sbuf_t *buf, const char *
     history.overhead = history.count ? (history.count - 1) * 24 : 0;
     for (history.index = 0; history.index < history.count; history.index++)
       femu_btree_range_scan(history.views[history.index], from, to, false, 0, 0, history_document, &history);
+    session_bytes += history.live + history.historical + history.overhead;
     live += history.live;
     historical += history.historical;
     snprintf(id, sizeof(id), "%.*s/%.*s", (int)owner.len, (const char *)owner.ptr, (int)db_name.len, (const char *)db_name.ptr);
     add_root(&fs, "database", femu_slice_from_cstr(id), history.versions,
              history.live + history.historical + history.overhead, false);
   }
+  resource_usage(&fs, "history.session_bytes", session_bytes, false, true, 0);
   resource_usage(&fs, "history.live_document_bytes", live, false, true, 0);
   resource_usage(&fs, "history.historical_document_bytes", historical, false, true, 0);
   if (history.failed) buf->oom = true;
@@ -1063,6 +1065,12 @@ static void collect_resources(femu_server_t *srv, femu_sbuf_t *buf, const char *
   resource_usage(&db, "sse.subscriptions", database.sse, false, false, 0);
   resource_usage(&db, "realtime.listens", database.listens, false, false, 0);
   if (is_default) config_resources(srv, &rc);
+  const femu_cow_btree_t *users = is_default ? &srv->services.auth_store : femu_sessions_auth_store(srv->sessions, scope);
+  femu_range_bound_t first_uid = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")};
+  femu_range_bound_t past_uid = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")};
+  size_t count = users ? femu_btree_range_scan(users, first_uid, past_uid, false, 0, 0, NULL, NULL) : 0;
+  resource_usage(&auth, "users.count", count, false, false, 0);
+  finish_service(buf, "auth", &auth);
   finish_service(buf, "firestore", &fs);
   finish_service(buf, "storage", &storage);
   finish_service(buf, "pubsub", &ps);

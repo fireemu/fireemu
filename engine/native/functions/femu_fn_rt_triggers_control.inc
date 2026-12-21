@@ -2277,6 +2277,14 @@ char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
     if (def->configured_concurrency != 0U) fn_db_printf(&out, "%u", def->configured_concurrency);
     else fn_db_puts(&out, "null");
     rt_ui_trigger(&out, def);
+    int64_t next_ms;
+    femu_i128_t next;
+    if (def->kind == FEMU_FN_TRIG_SCHEDULE &&
+        femu_fn_schedule_next_after(&def->schedule, rt_i128_to_epoch_ms(now), &next_ms) &&
+        femu_i128_from_millis_checked(next_ms, &next) &&
+        femu_format_rfc3339(next, false, clock, NULL) == FEMU_CLOCK_OK) {
+      rt_ui_string(&out, "nextRun", clock);
+    }
     if (femu_fn_rt_kind_is(def->kind, FEMU_FN_TRIG_TASKS)) rt_ui_pending_tasks(rt, &out, def);
     fn_db_puts(&out, "}");
   }

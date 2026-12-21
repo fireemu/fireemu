@@ -423,6 +423,9 @@ typedef struct {
   uint64_t stream_epoch;
   femu_grpc_listen_stream_t *listeners;
   uint64_t mutation_seq;
+  uint64_t ui_change_seq;
+  char ui_change_path[6145];
+  const char *ui_change_kind;
   uint64_t next_tx_id;
   uint64_t *rest_handoff; /* Only set during synchronous REST dispatch. */
   const femu_rest_path_t *pre_parsed_rp;

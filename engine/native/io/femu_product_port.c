@@ -7,6 +7,7 @@
 #include "femu_product_port_decide.h"
 #ifndef C2PULSE
 #include "femu_hub.h"
+#include "femu_ui.h"
 #include "femu_rtdb_rest.h"
 
 #include <errno.h>
@@ -690,9 +691,11 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
      * long polling included. */
     bool hub = ops == &femu_hub_ops;
+    bool ui = ops == &femu_ui_ops;
     if ((req.headers_complete || (hub && we == FEMU_WIRE_ERR_HOST_FORBIDDEN)) && origin_forbidden(&req)) {
       bool whole = we == FEMU_WIRE_OK;
-      refuse(srv, c, 403U, "Forbidden", hub ? "application/json" : NULL,
+      refuse(srv, c, 403U, "Forbidden", hub || ui ? "application/json" : NULL,
+             ui ? "{\"error\":{\"code\":403,\"message\":\"FORBIDDEN_ORIGIN\"}}" :
              hub ? "{\"error\":\"forbidden origin\"}" : "forbidden origin", whole && req.keep_alive);
       if (!c->active || c->product != pc || !whole) break;
       c->roff += req.consumed_bytes;
@@ -741,6 +744,11 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
     if (action == 3U) {
       refuse(srv, c, 403U, "Forbidden", "application/json",
              "{\"error\":\"the Emulator Hub answers loopback Hosts only\"}", false);
+      return;
+    }
+    if (action == 4U && ui) {
+      refuse(srv, c, 403U, "Forbidden", "application/json",
+             "{\"error\":{\"code\":403,\"message\":\"FORBIDDEN_HOST\"}}", false);
       return;
     }
     if (action == 4U) {

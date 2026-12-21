@@ -25,6 +25,7 @@ const port = (name: string, fallback: number): number => {
 };
 
 export const PORTS = {
+  database: port("FIREEMU_E2E_DATABASE_PORT", 19000),
   firestore: port("FIREEMU_E2E_FIRESTORE_PORT", 18080),
   http: port("FIREEMU_E2E_HTTP_PORT", 19099),
   storage: port("FIREEMU_E2E_STORAGE_PORT", 19199),
@@ -69,10 +70,13 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   if (!bin) {
     throw new Error("no fireemu binary: cargo build -p fireemu first");
   }
+  process.env.FIREEMU_E2E_DATABASE_PORT = String(PORTS.database);
   const args = [
     "up",
     "--config",
     resolve(repo, "tools/sdk-smoke/fireemu.smoke.json"),
+    "--database-port",
+    String(PORTS.database),
     "--firestore-port",
     String(PORTS.firestore),
     "--http-port",

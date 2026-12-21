@@ -1701,7 +1701,7 @@ async function invoke(functions, manifest, msg, httpPort) {
           throw new Error(`unsupported trigger ${msg.trigger}`);
       }
     },
-    msg.invocationId,
+    msg.logInvocationId ?? msg.invocationId,
   );
 }
 
@@ -1791,7 +1791,7 @@ async function main() {
         .catch((error) => {
           const failure = invocationFailure(error);
           try {
-            log("error", failure.diagnostic, msg.invocationId, msg.function);
+            log("error", failure.diagnostic, msg.logInvocationId ?? msg.invocationId, msg.function);
           } catch {
             // Diagnostic output cannot suppress the invocation's failure result.
           }

@@ -131,6 +131,7 @@ typedef struct {
   femu_fn_ui_cursor_t cursor;
   uint64_t poll_ms;
   uint64_t seen_seq;
+  char scope[2U * FEMU_UI_PROJECT_MAX + 40U];
   uint64_t seen_incarnation;
   uint64_t beat_ms; /* the last heartbeat (0: none yet) */
 } ui_watch_t;
@@ -2023,6 +2024,8 @@ static femu_product_verdict_t front_stream(femu_server_t *srv, ui_ctx_t *ctx, fe
   w->active = true;
   w->conn = conn;
   w->seen_seq = srv->services.mutation_seq;
+  snprintf(w->scope, sizeof(w->scope), "projects/%.*s/databases/%.*s%s", (int)project_len, project,
+           (int)database_len, database, has_database ? "/documents/" : "");
   w->seen_incarnation = srv->services.db_incarnation;
   return FEMU_PRODUCT_STREAMING;
 }
@@ -2057,8 +2060,19 @@ static void watch_tick(femu_server_t *srv, ui_watch_t *w, uint64_t now_ms) {
     return;
   }
   if (femu_ui_resync_due(w->functions, w->seen_seq, srv->services.mutation_seq)) {
-    w->seen_seq = srv->services.mutation_seq;
-    if (!femu_product_sse_event(srv, w->conn, "resync", femu_slice_from_cstr("{}"))) {
+    const femu_services_t *svc = &srv->services;
+    bool single = w->seen_seq + 1U == svc->mutation_seq && svc->ui_change_seq == svc->mutation_seq && svc->ui_change_kind;
+    w->seen_seq = svc->mutation_seq;
+    ui_buf_t event = {0};
+    if (single && starts_with(femu_slice_from_cstr(svc->ui_change_path), w->scope)) {
+      buf_putf(&event, "{\"changes\":[{\"kind\":\"%s\",\"path\":", svc->ui_change_kind);
+      buf_json_str(&event, femu_slice_from_cstr(svc->ui_change_path));
+      buf_puts(&event, "}]}");
+    }
+    bool sent = !single || event.oom ? femu_product_sse_event(srv, w->conn, "resync", femu_slice_from_cstr("{}"))
+                                     : !event.len || femu_product_sse_event(srv, w->conn, "commit", femu_slice_from_cstr(event.p));
+    buf_free(&event);
+    if (!sent) {
       w->active = false;
       return;
     }
