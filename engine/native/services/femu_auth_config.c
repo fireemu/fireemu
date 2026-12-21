@@ -2579,7 +2579,7 @@ typedef struct {
   auth_mfa_config_t mfa;
 } cfg_sources_t;
 
-static const femu_json_val_t *cfg_strict_document(femu_arena_t *arena, const cfg_sources_t *src) {
+static const femu_json_val_t *cfg_strict_document(const femu_services_t *svc, femu_arena_t *arena, const cfg_sources_t *src) {
   femu_slice_t project = src->project;
   const femu_json_val_t *doc = src->doc;
   const femu_json_val_t *members = cfg_doc_members(doc);
@@ -2596,7 +2596,14 @@ static const femu_json_val_t *cfg_strict_document(femu_arena_t *arena, const cfg
   permissions = cj_setc(arena, permissions, "disabledUserDeletion", cj_bool(arena, cfg_doc_bool(perm, "disabledUserDeletion")));
   const femu_json_val_t *client = cj_setc(arena, cj_obj(arena), "permissions", permissions);
   client = cj_setc(arena, client, "firebaseSubdomain", cj_str(arena, project));
-  femu_slice_t name_parts[] = {CFG_S("projects/"), project, CFG_S("/config")};
+  if (femu_slice_eq(project, svc->project_id) && svc->profile.auth_api_key_count > 0U) {
+    femu_slice_t key = svc->profile.auth_api_keys[0];
+    for (size_t i = 1U; i < svc->profile.auth_api_key_count; ++i) {
+      if (femu_slice_cmp(svc->profile.auth_api_keys[i], key) < 0) key = svc->profile.auth_api_keys[i];
+    }
+    client = cj_setc(arena, client, "apiKey", cj_str(arena, key));
+  }
+  femu_slice_t name_parts[] = {CFG_S("projects/"), auth_project_number_or_id(svc, project, arena), CFG_S("/config")};
   const femu_json_val_t *out = cj_setc(arena, cj_obj(arena), "name", cj_str(arena, cfg_concat(arena, name_parts, 3U)));
   out = cj_setc(arena, out, "signIn", sign_in);
   out = cj_setc(arena, out, "quota", quota);
@@ -2715,7 +2722,7 @@ static const femu_json_val_t *cfg_document(const femu_services_t *svc, femu_slic
   src.doc = cfg_load_doc(svc, arena);
   src.config = auth_load_project_config(svc);
   src.mfa = auth_load_mfa_config(svc);
-  return cfg_strict((uint32_t)svc->profile.kind) ? cfg_strict_document(arena, &src) : cfg_emulator_document(arena, &src);
+  return cfg_strict((uint32_t)svc->profile.kind) ? cfg_strict_document(svc, arena, &src) : cfg_emulator_document(arena, &src);
 }
 
 /* `patch_answer`: the configuration without the email templates (strict). */
@@ -4266,7 +4273,7 @@ static const femu_json_val_t *cfg_client_project(const femu_services_t *svc, fem
     const femu_json_val_t *local = cj_cstr(arena, "localhost");
     domains = local != NULL ? cj_arr(arena, &local, 1U) : NULL;
   }
-  const femu_json_val_t *out = cj_setc(arena, cj_obj(arena), "projectId", cj_str(arena, project));
+  const femu_json_val_t *out = cj_setc(arena, cj_obj(arena), "projectId", cj_str(arena, auth_project_number_or_id(svc, project, arena)));
   return domains != NULL ? cj_setc(arena, out, "authorizedDomains", domains) : NULL;
 }
 

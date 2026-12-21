@@ -43,7 +43,7 @@ static bool auth_reply_secure_token_invalid(femu_arena_t *arena,
 
 /* The project's number as `daemon.authProjectNumbers` gives it, in decimal, or the project ID itself when none is
  * configured (`refresh`: `store.project_number()` or `store.project_id()`). */
-static femu_slice_t auth_project_number_or_id(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena) {
+femu_slice_t auth_project_number_or_id(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena) {
   for (size_t i = 0U; i < svc->profile.auth_project_number_count; i++) {
     if (!femu_slice_eq(svc->profile.auth_project_numbers[i].project, project)) continue;
     char text[24];
@@ -2302,11 +2302,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_puts(&rb, reg ? "true" : "false");
     (void)femu_sbuf_puts(&rb, ",\"sessionId\":");
     (void)femu_sbuf_put_json_str(&rb, sid_sl);
-    (void)femu_sbuf_puts(&rb, ",\"allProviders\":[");
-    (void)femu_sbuf_put(&rb, pm_sl.ptr, pm_sl.len);
-    (void)femu_sbuf_puts(&rb, "],\"signinMethods\":[");
-    (void)femu_sbuf_put(&rb, pm_sl.ptr, pm_sl.len);
-    (void)femu_sbuf_puts(&rb, "]}");
+    if (svc->profile.kind != FEMU_PROFILE_STRICT || pm_sl.len > 0U) {
+      (void)femu_sbuf_puts(&rb, ",\"allProviders\":[");
+      (void)femu_sbuf_put(&rb, pm_sl.ptr, pm_sl.len);
+      (void)femu_sbuf_puts(&rb, "],\"signinMethods\":[");
+      (void)femu_sbuf_put(&rb, pm_sl.ptr, pm_sl.len);
+      (void)femu_sbuf_puts(&rb, "]");
+    }
+    (void)femu_sbuf_put_byte(&rb, '}');
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
@@ -3195,6 +3198,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t uid_r;
+      if (svc->profile.kind == FEMU_PROFILE_STRICT && !femu_auth_email_storable(email.ptr, email.len, femu_utf8_validate(email.ptr, email.len)))
+        return auth_reply_invalid(arena, "INVALID_EMAIL", AUTH_OUT);
       femu_slice_t reset_key = auth_email_key(arena, email);
       if (reset_key.ptr == NULL) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3223,8 +3228,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!found) {
         return auth_reply_invalid(arena, "EMAIL_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
-      if (ur.disabled) {
-        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      if (ur.disabled && svc->profile.kind != FEMU_PROFILE_STRICT) {
+        return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
       }
       email = ur.email;
       has_uid_tver = true;
@@ -3246,6 +3251,17 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_slice_t link_key = auth_email_key(arena, email);
       if (link_key.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
       email = auth_stored_email(link_key);
+      if (!memchr(email.ptr, '@', email.len)) return auth_reply_invalid(arena, "INVALID_EMAIL", AUTH_OUT);
+      if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+        if (!auth_tenant_current().len && early_url.ptr == NULL) return auth_reply_invalid(arena, "MISSING_CONTINUE_URI", AUTH_OUT);
+        femu_slice_t owner;
+        if (femu_btree_get(&svc->auth_store, link_key, &owner)) {
+          bool found = false;
+          auth_user_rec_t ur;
+          if (!load_user_by_uid(&svc->auth_store, owner, arena, &found, &ur, NULL)) return auth_reply_oom(arena, AUTH_OUT);
+          if (found && ur.disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
+        }
+      }
     } else if (femu_slice_eq(rtype, femu_slice_from_cstr("VERIFY_EMAIL"))) {
       kind_id = 3U;
       mode_str = "verifyEmail";
@@ -3283,8 +3299,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!found) {
         return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
-      if (ur.disabled) {
-        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      if (ur.disabled && svc->profile.kind != FEMU_PROFILE_STRICT) {
+        return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
       }
       if (ur.email.len == 0U) {
         return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
@@ -3296,25 +3312,25 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       kind_id = 4U;
       mode_str = "verifyAndChangeEmail";
       const char *terr = "INVALID_ID_TOKEN";
-      if (!resolve_account_uid(svc, eff_proj, &jb, admin_bypass, now, arena, &target_uid, &terr)) {
-        if (admin_bypass && strcmp(terr, "MISSING_LOCAL_ID") == 0) {
-          /* Neither a session nor an account named: by address, as a verification is (reference
-           * `send_oob_code`): no address is MISSING_EMAIL, an unknown one USER_NOT_FOUND. */
-          if (jem == NULL || jem->kind != FEMU_JSON_STRING) {
-            return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
-          }
-          femu_slice_t uid_r;
-          femu_slice_t ek = auth_email_key(arena, email);
-          if (ek.ptr == NULL) {
-            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-          }
-          if (!femu_btree_get(&svc->auth_store, ek, &uid_r)) {
-            return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
-          }
-          target_uid = femu_svc_arena_dup(arena, uid_r);
-        } else {
-          return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
+      /* Strict Admin change links select the account by email even when a token is supplied. */
+      bool by_email = admin_bypass && svc->profile.kind == FEMU_PROFILE_STRICT;
+      if (!by_email && !resolve_account_uid(svc, eff_proj, &jb, admin_bypass, now, arena, &target_uid, &terr)) {
+        if (!admin_bypass || strcmp(terr, "MISSING_LOCAL_ID") != 0) return auth_reply_invalid(arena, terr, AUTH_OUT);
+        by_email = true;
+      }
+      if (by_email) {
+        if (jem == NULL || jem->kind != FEMU_JSON_STRING) {
+          return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
         }
+        femu_slice_t uid_r;
+        femu_slice_t ek = auth_email_key(arena, email);
+        if (ek.ptr == NULL) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (!femu_btree_get(&svc->auth_store, ek, &uid_r)) {
+          return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+        }
+        target_uid = femu_svc_arena_dup(arena, uid_r);
       }
       if (new_email.len == 0U) {
         return auth_reply_invalid(arena, "MISSING_NEW_EMAIL", out_status, out_reason, out_content_type, out_body);
@@ -3327,10 +3343,25 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!found) {
         return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
-      if (ur.disabled) {
-        return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
+      if (ur.disabled && svc->profile.kind != FEMU_PROFILE_STRICT) {
+        return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
       }
-      if (auth_email_taken(&svc->auth_store, arena, new_email, target_uid)) {
+      femu_slice_t change_key = auth_email_key(arena, new_email);
+      if (change_key.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
+      new_email = auth_stored_email(change_key);
+      if (svc->profile.kind == FEMU_PROFILE_STRICT && !femu_auth_email_storable(new_email.ptr, new_email.len, femu_utf8_validate(new_email.ptr, new_email.len)))
+        return auth_reply_invalid(arena, "INVALID_NEW_EMAIL", AUTH_OUT);
+      bool taken = auth_email_taken(&svc->auth_store, arena, new_email, target_uid);
+      auth_project_config_t config = auth_load_project_config(svc);
+      if (svc->profile.kind == FEMU_PROFILE_STRICT && config.improved_email_privacy && (taken || femu_slice_eq(new_email, ur.email))) {
+        femu_sbuf_t hidden;
+        femu_sbuf_init(&hidden, arena, 128U);
+        (void)femu_sbuf_puts(&hidden, "{\"kind\":\"identitytoolkit#GetOobConfirmationCodeResponse\",\"email\":");
+        (void)femu_sbuf_put_json_str(&hidden, ur.email);
+        (void)femu_sbuf_put_byte(&hidden, '}');
+        return auth_reply_json_ok(&hidden, arena, AUTH_OUT);
+      }
+      if (taken && !config.allow_duplicate_emails) {
         return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       orig_email = ur.email;
@@ -3359,6 +3390,17 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         return auth_reply_invalid(arena, "UNAUTHORIZED_DOMAIN : Domain not allowlisted by project", out_status, out_reason,
                                   out_content_type, out_body);
       }
+    }
+
+    bool mobile = false, in_app = false;
+    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+      if (auth_json_str_member(&jb, "linkDomain").len > 0U) {
+        return auth_reply_invalid(arena, "INVALID_HOSTING_LINK_DOMAIN : The provided hosting link domain is not configured in Firebase Hosting or is not owned by the current project. This cannot be a default hosting domain (web.app or firebaseapp.com).", AUTH_OUT);
+      }
+      const femu_json_val_t *handle = femu_json_object_get(&jb, femu_slice_from_cstr("canHandleCodeInApp"));
+      in_app = handle != NULL && handle->kind == FEMU_JSON_BOOL && handle->u.bool_val;
+      if (in_app && continue_url.ptr == NULL) return auth_reply_invalid(arena, "MISSING_CONTINUE_URI", AUTH_OUT);
+      mobile = auth_json_str_member(&jb, "iOSBundleId").len || auth_json_str_member(&jb, "androidPackageName").len;
     }
 
     /* Identity Platform invokes beforeSendEmail for password reset and email link sign-in. */
@@ -3402,18 +3444,39 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_puts(&lb, "&lang=en&oobCode=");
     (void)femu_sbuf_put(&lb, oob_code.ptr, oob_code.len);
     (void)femu_sbuf_puts(&lb, "&apiKey=fake-api-key");
-    const femu_json_val_t *jcont = femu_json_object_get(&jb, femu_slice_from_cstr("continueUrl"));
-    if (jcont != NULL && jcont->kind == FEMU_JSON_STRING && jcont->u.str_val.len > 0U) {
+    /* Mobile apps wrap either the entire action URL or only its continuation. */
+    femu_slice_t handler = {0};
+    if (mobile) {
+      femu_sbuf_t prefix;
+      femu_sbuf_init(&prefix, arena, 128U);
+      (void)femu_sbuf_puts(&prefix, "https://");
+      (void)femu_sbuf_put(&prefix, eff_proj.ptr, eff_proj.len);
+      (void)femu_sbuf_puts(&prefix, ".firebaseapp.com/__/auth/links?link=");
+      if (!femu_sbuf_finish_arena(&prefix, &handler)) return auth_reply_oom(arena, AUTH_OUT);
+    }
+    if (continue_url.len > 0U) {
       (void)femu_sbuf_puts(&lb, "&continueUrl=");
-      uint8_t escaped[3] = {0};
-      for (size_t ci = 0U; ci < jcont->u.str_val.len; ci++) {
-        size_t count = femu_auth_oob_uri_byte(jcont->u.str_val.ptr[ci], escaped);
-        (void)femu_sbuf_put(&lb, escaped, count);
+      femu_slice_t parts[] = {handler, continue_url};
+      for (size_t part = mobile && !in_app ? 0U : 1U; part < 2U; ++part) {
+        for (size_t ci = 0U; ci < parts[part].len; ++ci) {
+          uint8_t escaped[3];
+          size_t count = femu_auth_oob_uri_byte(parts[part].ptr[ci], escaped);
+          (void)femu_sbuf_put(&lb, escaped, count);
+        }
       }
     }
     femu_slice_t oob_link;
-    if (!femu_sbuf_finish_arena(&lb, &oob_link)) {
-      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    if (!femu_sbuf_finish_arena(&lb, &oob_link)) return auth_reply_oom(arena, AUTH_OUT);
+    if (mobile && in_app) {
+      femu_sbuf_t wrapped;
+      femu_sbuf_init(&wrapped, arena, 256U);
+      (void)femu_sbuf_put(&wrapped, handler.ptr, handler.len);
+      for (size_t ci = 0U; ci < oob_link.len; ++ci) {
+        uint8_t escaped[3];
+        size_t count = femu_auth_oob_uri_byte(oob_link.ptr[ci], escaped);
+        (void)femu_sbuf_put(&wrapped, escaped, count);
+      }
+      if (!femu_sbuf_finish_arena(&wrapped, &oob_link)) return auth_reply_oom(arena, AUTH_OUT);
     }
 
     femu_sbuf_t ob;
@@ -4158,7 +4221,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
   /* 3l. `accounts:update` (incl. `oobCode` `VERIFY_EMAIL` / `VERIFY_AND_CHANGE_EMAIL`, `deleteAttribute`, `deleteProvider`) */
   if (femu_slice_eq(cm, femu_slice_from_cstr("update"))) {
     const femu_json_val_t *joob = femu_json_object_get(&jb, femu_slice_from_cstr("oobCode"));
-    if (joob != NULL && joob->kind == FEMU_JSON_STRING && joob->u.str_val.len > 0U) {
+    const femu_json_val_t *session_token = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+    bool session_update = svc->profile.kind == FEMU_PROFILE_STRICT && session_token != NULL && session_token->kind != FEMU_JSON_NULL;
+    if (!session_update && joob != NULL && joob->kind == FEMU_JSON_STRING && joob->u.str_val.len > 0U) {
       femu_slice_t okey = auth_oob_key(arena, joob->u.str_val);
       femu_slice_t oref;
       uint8_t o_state = 0U, o_kind = 0U;

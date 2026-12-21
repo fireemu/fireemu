@@ -493,6 +493,7 @@ typedef struct {
 
 bool auth_config_load_signup_quota(const femu_services_t *svc, femu_arena_t *arena, auth_signup_quota_cfg_t *out);
 
+femu_slice_t auth_project_number_or_id(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena);
 auth_project_config_t auth_load_project_config(const femu_services_t *svc);
 /* These keys are preserved separately from the account list by the project artifact adapter. */
 bool auth_artifact_is_project_config_key(femu_slice_t key);

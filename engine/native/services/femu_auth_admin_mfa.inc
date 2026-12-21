@@ -3538,7 +3538,7 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
     return auth_send_mfa_code(svc, number, &purpose, "phoneSessionInfo", now, arena, AUTH_OUT);
   }
   if (femu_json_object_get(jb, femu_slice_from_cstr("totpEnrollmentInfo")) == NULL) {
-    return auth_reply_invalid(arena, "INVALID_ARGUMENT : totpEnrollmentInfo or phoneEnrollmentInfo is required", AUTH_OUT);
+    return auth_reply_invalid(arena, svc->profile.kind == FEMU_PROFILE_STRICT ? "Request contains an invalid argument." : "INVALID_ARGUMENT : totpEnrollmentInfo or phoneEnrollmentInfo is required", AUTH_OUT);
   }
   /* TOTP is on when the project's `mfa` config enables it (production). The fireemu `auth.totp` extension turns
    * it on too under the emulator profile (`mfa_enrollment_start` 13443-13452). */
@@ -3557,7 +3557,7 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
   size_t live = !u.disabled && factors < FEMU_AUTH_MAX_TOTP_FACTORS_PER_USER ? auth_live_pending_count(svc, &u, now) : 0U;
   uint32_t limit = femu_auth_mfa_limits(u.disabled, factors, FEMU_AUTH_MAX_TOTP_FACTORS_PER_USER, live, FEMU_AUTH_MAX_PENDING_PER_USER);
   if (limit == 1U) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
-  if (limit == 2U) return auth_reply_invalid(arena, "SECOND_FACTOR_EXISTS", AUTH_OUT);
+  if (limit == 2U) return auth_reply_invalid(arena, svc->profile.kind == FEMU_PROFILE_STRICT ? "SECOND_FACTOR_LIMIT_EXCEEDED : Too many TOTP based second factors enrolled for this account." : "SECOND_FACTOR_EXISTS", AUTH_OUT);
   if (limit == 3U) {
     return auth_reply_invalid(arena, "QUOTA_EXCEEDED : too many pending second-factor sessions for this user", AUTH_OUT);
   }
@@ -3665,6 +3665,11 @@ static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
   if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
   const femu_json_val_t *info = femu_json_object_get(jb, femu_slice_from_cstr("totpVerificationInfo"));
   femu_slice_t session = auth_str_field(info, "sessionInfo");
+  const femu_json_val_t *open = session.ptr == NULL ? NULL : auth_find_totp_session(u, session);
+  femu_slice_t display_name = auth_str_field(jb, "displayName");
+  if (auth_mfa_production(svc->profile.kind) && !auth_tenant_current().len) {
+    if (open == NULL) return auth_reply_invalid(arena, "INVALID_SESSION_INFO", AUTH_OUT);
+  }
   uint32_t code = 0U;
   if (session.ptr == NULL ||
       !auth_totp_code(info != NULL && info->kind == FEMU_JSON_OBJECT
@@ -3673,7 +3678,6 @@ static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
                       &code)) {
     return auth_reply_invalid(arena, "INVALID_CODE : missing sessionInfo or verificationCode", AUTH_OUT);
   }
-  const femu_json_val_t *open = auth_find_totp_session(u, session);
   bool expired = open != NULL && auth_totp_entry_expired_grace(open, auth_totp_ttl_secs(svc->profile.auth_totp_enrollment_session_ttl_seconds), 0, now);
   uint32_t state = femu_auth_mfa_expiration(open != NULL, expired, svc->profile.kind == FEMU_PROFILE_STRICT, u->disabled);
   if (state == 1U) return auth_reply_invalid(arena, "INVALID_SESSION_INFO", AUTH_OUT);
@@ -3694,7 +3698,6 @@ static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
     return auth_reply_invalid(arena, "INVALID_CODE", AUTH_OUT);
   }
   /* An empty name is none; a name is bounded and free of control characters (this emulator's rule). */
-  femu_slice_t display_name = auth_str_field(jb, "displayName");
   if (display_name.len == 0U) display_name = femu_slice_from_bytes(NULL, 0U);
   uint32_t name_error = femu_auth_mfa_name(femu_auth_has_control(display_name.ptr, display_name.len), display_name.len, FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES);
   if (name_error == 1U) {
@@ -3706,7 +3709,7 @@ static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
   /* Judged again here, so two sessions opened side by side cannot both enrol. */
   size_t total = u->mfa_factors != NULL ? u->mfa_factors->u.array_val.count : 0U;
   uint32_t room = femu_auth_mfa_room(true, auth_totp_factor_count(u), FEMU_AUTH_MAX_TOTP_FACTORS_PER_USER, total, FEMU_AUTH_MAX_FACTORS_PER_USER);
-  if (room == 1U) return auth_reply_invalid(arena, "SECOND_FACTOR_EXISTS", AUTH_OUT);
+  if (room == 1U) return auth_reply_invalid(arena, svc->profile.kind == FEMU_PROFILE_STRICT ? "SECOND_FACTOR_LIMIT_EXCEEDED : Too many TOTP based second factors enrolled for this account." : "SECOND_FACTOR_EXISTS", AUTH_OUT);
   if (room == 2U) {
     return auth_reply_invalid(arena, "SECOND_FACTOR_LIMIT_EXCEEDED", AUTH_OUT);
   }
@@ -3878,7 +3881,7 @@ static bool auth_mfa_sign_in_start(femu_services_t *svc,
   uint32_t challenge = femu_auth_mfa_challenge(found, !phone, factor != NULL);
   if (challenge == 1U) return auth_reply_invalid(arena, "INVALID_MFA_PENDING_CREDENTIAL", AUTH_OUT);
   if (challenge == 2U) {
-    return auth_reply_invalid(arena, "INVALID_ARGUMENT : TOTP sign-in has no start step; call mfaSignIn:finalize", AUTH_OUT);
+    return auth_reply_invalid(arena, svc->profile.kind == FEMU_PROFILE_STRICT ? "Request contains an invalid argument." : "INVALID_ARGUMENT : TOTP sign-in has no start step; call mfaSignIn:finalize", AUTH_OUT);
   }
   if (challenge == 3U) return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
   auth_code_purpose_t purpose = {"mfaSignIn", u.uid, pending, enrollment_id};
