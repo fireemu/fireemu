@@ -1210,11 +1210,11 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_SANDBOX=%s", rt->sandbox_dir);
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_WATCH=1");
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_ISOLATE=%d", isolated);
-    snprintf(fixed_vars[n_fixed++], 512U,
-             "FIREEMU_CLOCK_JSON={\"date\":\"%s\",\"instantNanos\":\"%s\",\"elapsedNanos\":\"%s\",\"following\":%s}",
-             rt->srv->functions_date_virtual ? "virtual" : "real", inst_dec, el_dec,
-             rt->srv->clock.following ? "true" : "false");
   }
+  snprintf(fixed_vars[n_fixed++], 512U,
+           "FIREEMU_CLOCK_JSON={\"date\":\"%s\",\"timers\":\"%s\",\"instantNanos\":\"%s\",\"elapsedNanos\":\"%s\",\"following\":%s}",
+           rt->srv->functions_date_virtual ? "virtual" : "real", rt->srv->functions_timers_virtual ? "virtual" : "real",
+           inst_dec, el_dec, rt->srv->clock.following ? "true" : "false");
   if (rt->srv->bound_product_port[FEMU_HUB_SLOT])
     snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_EMULATOR_HUB=%s:%u",
              femu_server_connect_host(rt->srv->bind_hosts.hub, host_buf),
@@ -1510,6 +1510,10 @@ static bool rt_refuse_callable_app_check(const femu_fn_runtime_t *rt,
                                          const femu_json_val_t *hello,
                                          char *err,
                                          size_t err_cap) {
+  /* HTTP-only codebases need no callable SDK instrumentation. */
+  uint32_t first = 0U;
+  while (first < reg->count && reg->defs[first].kind != FEMU_FN_TRIG_CALLABLE) ++first;
+  if (first == reg->count) return false;
   bool served = femu_appcheck_is_served(rt->srv->services.appcheck);
   const femu_json_val_t *report = served ? femu_json_object_get(hello, femu_slice_from_cstr("appCheck")) : NULL;
   const femu_json_val_t *instr =
@@ -2213,6 +2217,12 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
   if (planning || femu_slice_eq(mtype, femu_slice_from_cstr("hello"))) {
     const femu_json_val_t *jport = femu_json_object_get(&root, femu_slice_from_cstr("httpPort"));
     const femu_json_val_t *jman = femu_json_object_get(&root, femu_slice_from_cstr("manifest"));
+    /* Node omits httpPort when an empty codebase has no HTTP server. */
+    const femu_json_val_t zero_port = {.kind = FEMU_JSON_INT64, .u.int64_val = 0};
+    if (!rt->is_python && !jport && jman && jman->kind == FEMU_JSON_OBJECT) {
+      const femu_json_val_t *functions = femu_json_object_get(jman, femu_slice_from_cstr("functions"));
+      if (functions && functions->kind == FEMU_JSON_ARRAY && !functions->u.array_val.count) jport = &zero_port;
+    }
     bool port_given = jport && jport->kind == FEMU_JSON_INT64;
     uint32_t serving = femu_fn_rt_hello_port(rt->is_python, jport && jport->kind == FEMU_JSON_NULL, port_given,
                                              port_given ? jport->u.int64_val : 0);

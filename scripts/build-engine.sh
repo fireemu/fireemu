@@ -77,6 +77,7 @@ case "$platform" in
     flags+=" -fdebug-prefix-map=$engine=/src -I$zlib"
     args=("CC=$cc" "LDFLAGS=-static -Wl,--build-id=none -L$zlib -lm -pthread" LDLIBS=-lz) ;;
   win32-x64)
+    flags+=" -D__USE_MINGW_ANSI_STDIO=1"
     cc=gcc
     if command -v x86_64-w64-mingw32-gcc >/dev/null; then cc=x86_64-w64-mingw32-gcc; fi
     [[ $("$cc" -dumpmachine) == x86_64*mingw* ]] || fail "MinGW64 required"

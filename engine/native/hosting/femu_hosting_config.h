@@ -7,6 +7,7 @@ typedef struct femu_hosting_config {
   bool given, named;
   femu_arena_t arena;
   const femu_json_val_t *sites;
+  femu_json_val_t ignore_roots;
   femu_json_val_t *resolved;
   bool invalid, target_error;
 } femu_hosting_config_t;

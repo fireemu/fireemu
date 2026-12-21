@@ -1067,6 +1067,7 @@ typedef struct {
   femu_rtdb_bindings_t rtdb;
   char *rtdb_rules_text[FEMU_RTDB_RULE_BINDINGS];
   char project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
+  char *hosting_roots_data;
   char *appcheck_config;
   /* The `firebase.json` read (`--firebase-json`, else the configuration's `firebaseJson`). */
   bool has_firebase_json;
@@ -1113,6 +1114,7 @@ static void up_owned_free(up_owned_t *o) {
   free(o->storage_targets);
   (void)cli_rule_span(true, o->rtdb.count, FEMU_RTDB_RULE_BINDINGS, &releases);
   for (size_t i = 0U; i < releases; i++) free(o->rtdb_rules_text[i]);
+  free(o->hosting_roots_data);
   free(o->appcheck_config);
   free(o->pubsub_numbers);
   memset(o, 0, sizeof(*o));
@@ -1766,6 +1768,7 @@ static int cmd_up(int argc, char **argv) {
   bool export_to_import = false;
   up_owned_t owned;
   memset(&owned, 0, sizeof(owned));
+  const char *hosting_roots_path = NULL;
   char *appcheck_config = NULL;
 
   /* The configuration first, then the `firebase.json` (`--firebase-json` wins over the configuration's
@@ -1915,6 +1918,8 @@ static int cmd_up(int argc, char **argv) {
       export_to_import = value_at == i;
       export_dir = export_to_import ? NULL : argv[value_at];
       i = value_at;
+    } else if (!strcmp(argv[i], "--test-world-hosting-roots") && i + 1 < argc) {
+      hosting_roots_path = argv[++i];
     } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
       cfg.ready_file = argv[++i];
     } else if (femu_cli_project_flag(argv[i]) && i + 1 < argc) {
@@ -1997,7 +2002,7 @@ static int cmd_up(int argc, char **argv) {
       if (!strcmp(arg, "--functions") || !strcmp(arg, "--import"))
         femu_diagnostic_line("error: %s needs a directory", arg);
       else if (product_id < FEMU_PRODUCT_COUNT || femu_cli_project_flag(arg) || !strcmp(arg, "--ui-port") ||
-               !strcmp(arg, "--config") || !strcmp(arg, "--firebase-json") || !strcmp(arg, "--ready-file") ||
+               !strcmp(arg, "--test-world-hosting-roots") || !strcmp(arg, "--config") || !strcmp(arg, "--firebase-json") || !strcmp(arg, "--ready-file") ||
                !strcmp(arg, "--log-verbosity") || !strcmp(arg, "--clock-start"))
         femu_diagnostic_line("error: %s needs a value", femu_cli_project_flag(arg) ? "--project" : arg);
       else femu_diagnostic_line("error: unknown argument %s (run `fireemu %s --help` for the options)", arg, argv[1]);
@@ -2005,6 +2010,13 @@ static int cmd_up(int argc, char **argv) {
       up_owned_free(&owned);
       return 2;
     }
+  }
+
+  if (hosting_roots_path && (strcmp(argv[1], "up") || !cfg.owner_stdin || !cfg.ready_file)) {
+    fprintf(stderr, "error: --test-world-hosting-roots requires up with --owner-stdin and --ready-file\n");
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 2;
   }
 
   femu_profile_t *profile = owned.has_config ? &owned.config.profile : &default_profile;
@@ -2052,6 +2064,30 @@ static int cmd_up(int argc, char **argv) {
   if (owned.firebase_json.has_hosting) {
     cfg.hosting_config = owned.firebase_json_path;
     cfg.hosting_sites = owned.firebase_json.hosting;
+  }
+  if (hosting_roots_path) {
+    const femu_json_val_t *sites = owned.hosting.sites;
+    bool valid = false;
+    if (!sites) {
+      fprintf(stderr, "error: --test-world-hosting-roots requires configured Hosting sites\n");
+    } else if (!(owned.hosting_roots_data = read_regular_config(hosting_roots_path, NULL))) {
+      femu_diagnostic_line("error: cannot read %s: %s", hosting_roots_path, strerror(errno));
+    } else {
+      femu_json_val_t *roots = &owned.hosting.ignore_roots;
+      size_t count = sites->kind == FEMU_JSON_ARRAY ? sites->u.array_val.count : 1U;
+      valid = femu_json_parse(femu_slice_from_cstr(owned.hosting_roots_data), &owned.hosting.arena, roots) == FEMU_JSON_OK &&
+              roots->kind == FEMU_JSON_ARRAY && roots->u.array_val.count == count;
+      for (size_t i = 0; valid && i < count; ++i) {
+        const femu_json_val_t *root = &roots->u.array_val.items[i];
+        valid = root->kind == FEMU_JSON_STRING && !memchr(root->u.str_val.ptr, 0, root->u.str_val.len);
+      }
+      if (!valid) femu_diagnostic_line("error: %s: expected one authored public root per Hosting site", hosting_roots_path);
+    }
+    if (!valid) {
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
+    }
   }
   if (selection.hosting && !cfg.hosting_config) {
     fprintf(stderr, "error: --only hosting requires hosting.public in firebase.json\n");

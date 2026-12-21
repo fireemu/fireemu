@@ -9,7 +9,7 @@ struct femu_site {
   const femu_json_val_t *config;
   int root, listener;
   uint16_t port;
-  const char *path, *name_json;
+  const char *path, *ignore_root, *name_json;
 };
 
 #define FEMU_HOSTING_TAG 256U

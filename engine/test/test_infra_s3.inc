@@ -854,57 +854,50 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
   femu_server_t srv;
   femu_server_config_t cfg;
 
-  s3_config(&cfg, false, false);
-  cfg.ready_file = path;
-  CHECK(femu_server_init(&srv, &cfg));
-  size_t n = s3_read_file(path, text, sizeof(text));
-  snprintf(want, sizeof(want), "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\"}}", (unsigned)srv.bound_firestore_port);
-  CHECK(n > strlen(want) && strcmp(text + n - strlen(want), want) == 0);
-  CHECK(strstr(text, "DATABASE_EMULATOR_HOST") == NULL && strstr(text, "PUBSUB_EMULATOR_HOST") == NULL);
-  femu_server_destroy(&srv);
-
-  s3_config(&cfg, true, true);
-  cfg.ready_file = path;
-  CHECK(femu_server_init(&srv, &cfg));
-  n = s3_read_file(path, text, sizeof(text));
-  snprintf(want, sizeof(want),
-           "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\",\"FIREBASE_DATABASE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-           "\"PUBSUB_EMULATOR_HOST\":\"127.0.0.1:%u\"}}",
-           (unsigned)srv.bound_firestore_port, (unsigned)srv.bound_product_port[FEMU_PRODUCT_DATABASE],
-           (unsigned)srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
-  CHECK(n > strlen(want) && strcmp(text + n - strlen(want), want) == 0);
-  /* The document still parses, and every earlier key is there. */
-  femu_arena_t arena;
-  CHECK(femu_arena_init(&arena, 16384U));
-  femu_json_val_t doc;
-  CHECK(femu_json_parse(femu_slice_from_bytes((const uint8_t *)text, n), &arena, &doc) == FEMU_JSON_OK &&
-        doc.kind == FEMU_JSON_OBJECT);
-  const femu_json_val_t *env = femu_json_object_get(&doc, femu_slice_from_cstr("environment"));
-  CHECK(env != NULL && env->kind == FEMU_JSON_OBJECT && env->u.object_val.count == 9U);
-  const char *project_keys[] = {"GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"};
-  for (size_t i = 0U; i < 2U; ++i) {
-    const femu_json_val_t *id = femu_json_object_get(env, femu_slice_from_cstr(project_keys[i]));
-    CHECK(id != NULL && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(cfg.project_id)));
+  for (int enabled = 0; enabled < 4; ++enabled) {
+    s3_config(&cfg, (enabled & 1) != 0, (enabled & 2) != 0);
+    cfg.ready_file = path;
+    CHECK(femu_server_init(&srv, &cfg));
+    size_t n = s3_read_file(path, text, sizeof(text));
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 16384U));
+    femu_json_val_t doc;
+    CHECK(femu_json_parse(femu_slice_from_bytes((const uint8_t *)text, n), &arena, &doc) == FEMU_JSON_OK &&
+          doc.kind == FEMU_JSON_OBJECT);
+    const femu_json_val_t *env = femu_json_object_get(&doc, femu_slice_from_cstr("environment"));
+    CHECK(env != NULL && env->kind == FEMU_JSON_OBJECT);
+    const char *keys[] = {"STORAGE_EMULATOR_HOST", "FIREBASE_DATABASE_EMULATOR_HOST", "PUBSUB_EMULATOR_HOST",
+                          "FIREEMU_CONTROL_TOKEN", "FIREEMU_CONTROL_URL"};
+    unsigned ports[] = {srv.bound_firestore_port, srv.bound_product_port[FEMU_PRODUCT_DATABASE],
+                        srv.bound_product_port[FEMU_PRODUCT_PUBSUB]};
+    for (size_t i = 0; i < 5; ++i) {
+      const femu_json_val_t *value = femu_json_object_get(env, femu_slice_from_cstr(keys[i]));
+      if ((i == 1 || i == 2) && !(enabled & (int)i)) {
+        CHECK(value == NULL);
+        continue;
+      }
+      CHECK(value && value->kind == FEMU_JSON_STRING && value->u.str_val.len);
+      if (i < 3) {
+        snprintf(want, sizeof(want), "%s127.0.0.1:%u", i == 0 ? "http://" : "", ports[i]);
+        CHECK(femu_slice_eq(value->u.str_val, femu_slice_from_cstr(want)));
+      }
+    }
+    const char *project_keys[] = {"GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"};
+    for (size_t i = 0U; i < 2U; ++i) {
+      const femu_json_val_t *id = femu_json_object_get(env, femu_slice_from_cstr(project_keys[i]));
+      CHECK(id != NULL && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(cfg.project_id)));
+    }
+    snprintf(want, sizeof(want), "\"FIREBASE_FIRESTORE_EMULATOR_ADDRESS\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
+    CHECK(strstr(text, want) != NULL);
+    snprintf(want, sizeof(want), "\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
+    CHECK(strstr(text, want) != NULL);
+    snprintf(want, sizeof(want), "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_http_port);
+    CHECK(strstr(text, want) != NULL);
+    CHECK(femu_json_object_get(&doc, femu_slice_from_cstr("controlToken")) != NULL);
+    femu_arena_destroy(&arena);
+    femu_server_destroy(&srv);
   }
-  snprintf(want, sizeof(want), "\"FIREBASE_FIRESTORE_EMULATOR_ADDRESS\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
-  CHECK(strstr(text, want) != NULL);
-  snprintf(want, sizeof(want), "\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
-  CHECK(strstr(text, want) != NULL);
-  snprintf(want, sizeof(want), "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_http_port);
-  CHECK(strstr(text, want) != NULL);
-  CHECK(femu_json_object_get(&doc, femu_slice_from_cstr("controlToken")) != NULL);
-  femu_arena_destroy(&arena);
-  femu_server_destroy(&srv);
   CHECK(access(path, F_OK) != 0);
-
-  s3_config(&cfg, false, true);
-  cfg.ready_file = path;
-  CHECK(femu_server_init(&srv, &cfg));
-  n = s3_read_file(path, text, sizeof(text));
-  snprintf(want, sizeof(want), "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\",\"PUBSUB_EMULATOR_HOST\":\"127.0.0.1:%u\"}}",
-           (unsigned)srv.bound_firestore_port, (unsigned)srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
-  CHECK(n > strlen(want) && strcmp(text + n - strlen(want), want) == 0);
-  femu_server_destroy(&srv);
 
   /* A port without a variable adds nothing; the names `[A-Z0-9_]` are written, any other stops the start. */
   s3_config(&cfg, true, false);
@@ -919,7 +912,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
   cfg.product_ports[FEMU_PRODUCT_DATABASE].ready_env = "AZ_09";
   CHECK(femu_server_init(&srv, &cfg));
   s3_read_file(path, text, sizeof(text));
-  snprintf(want, sizeof(want), ",\"AZ_09\":\"127.0.0.1:%u\"}}", (unsigned)srv.bound_product_port[FEMU_PRODUCT_DATABASE]);
+  snprintf(want, sizeof(want), ",\"AZ_09\":\"127.0.0.1:%u\"", (unsigned)srv.bound_product_port[FEMU_PRODUCT_DATABASE]);
   CHECK(strstr(text, want) != NULL);
   femu_server_destroy(&srv);
   static const char *const k_refused[] = {"", "A\"B", "a", "A B", "A\\", "A-B", "A@", "A[", "A/", "A:", "A`", "A{"};
@@ -967,7 +960,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
       for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) five = five && srv.bound_product_port[i] >= 10000U;
       /* The arithmetic above assumes 5-digit ports, which the OS gives in practice. */
       if (five) CHECK(cases[c].extra == 0U);
-      n = s3_read_file(path, text, sizeof(text));
+      size_t n = s3_read_file(path, text, sizeof(text));
       CHECK(n > 0U && text[n - 1U] == '}' && strstr(text, long_name[FEMU_SERVER_MAX_PRODUCT_PORTS - 1U]) != NULL);
       if (cases[c].appcheck) {
         char discovery[160];

@@ -36,6 +36,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include "femu_re2.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -184,6 +185,13 @@ bool femu_hosting_prepare(femu_server_t *srv, const femu_server_config_t *cfg) {
     if (*base != '/') snprintf(absolute, sizeof(absolute), "%s/%s", cwd, rel);
     s->path = copy(a, femu_slice_from_cstr(*base == '/' ? base : absolute));
     if (!s->name_json || !s->path) return false;
+    const json *roots = &cfg->hosting_sites->ignore_roots;
+    char *root = roots->kind == FEMU_JSON_ARRAY ? str(a, item(roots, i)) : NULL;
+    if (roots->kind == FEMU_JSON_ARRAY && !root) return false;
+    if (root) {
+      for (char *p = root; *p; ++p) if (*p == '\\') *p = '/';
+    }
+    s->ignore_root = root ? root : s->path;
   }
   return true;
 }
@@ -498,6 +506,11 @@ static int asset(femu_arena_t *a, const site *s, const char *path) {
   if (hosting_find_byte((const uint8_t *)relative, 0U, rlen, ':') < rlen) return -1;
   relative += hosting_skip_any((const uint8_t *)relative, 0U, rlen, '/', '/', '/');
   const json *ignore = get(s->config, "ignore");
+#ifndef _WIN32
+  char resolved[PATH_MAX];
+  bool retried = false;
+check_ignore:
+#endif
   for (size_t i = 0; i < count(ignore) + 3; i++) {
     const char *pattern;
     if (i < 3) pattern = defaults[i];
@@ -507,17 +520,40 @@ static int asset(femu_arena_t *a, const site *s, const char *path) {
       return -1;
     }
     const char *candidate = relative;
-    if (*pattern == '/' && s->path) {
-      size_t len = strlen(s->path) + strlen(relative) + 2;
+    bool absolute_pattern = *pattern == '/';
+#ifdef _WIN32
+    absolute_pattern = absolute_pattern || (*pattern && pattern[1] == ':');
+#endif
+    if (absolute_pattern && s->ignore_root) {
+      size_t prefix = strlen(s->ignore_root);
+      while (prefix && s->ignore_root[prefix - 1] == '/') --prefix;
+      size_t len = prefix + strlen(relative) + 2;
       char *absolute = femu_arena_alloc(a, len);
       if (!absolute) return -2;
-      snprintf(absolute, len, "%s/%s", s->path, relative);
+      memcpy(absolute, s->ignore_root, prefix);
+      absolute[prefix] = '/';
+      memcpy(absolute + prefix + 1, relative, len - prefix - 1);
       candidate = absolute;
     }
     int verdict = hosting_ignore_verdict(match_pattern(pattern, false, candidate, NULL, NULL, 0));
     if (verdict) return verdict;
   }
-  return femu_hosting_open(s->root, relative);
+  int fd = femu_hosting_open(s->root, relative);
+#ifndef _WIN32
+  /* Test World snapshots preserve internal links. Check the target against the same
+   * rules, then reopen from the pinned directory with O_NOFOLLOW on every component. */
+  if (fd < 0 && !retried && s->ignore_root != s->path && hosting_open_path_ok((const uint8_t *)relative, strlen(relative))) {
+    char root[PATH_MAX], path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", s->path, relative);
+    if (n < 0 || (size_t)n >= sizeof(path) || !realpath(s->path, root) || !realpath(path, resolved)) return -1;
+    size_t prefix = strlen(root);
+    if (strncmp(root, resolved, prefix) || resolved[prefix] != '/') return -1;
+    relative = resolved + prefix + 1;
+    retried = true;
+    goto check_ignore;
+  }
+#endif
+  return fd;
 }
 
 

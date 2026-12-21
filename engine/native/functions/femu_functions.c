@@ -2014,14 +2014,21 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
         def->invoker_restricted = !has_public;
       }
       if (is_callable) {
-        const femu_json_val_t *enf = fn_jget(trig, "enforceAppCheck");
-        const femu_json_val_t *con = fn_jget(trig, "consumeAppCheckToken");
-        const bool enf_bool = enf != NULL && enf->kind == FEMU_JSON_BOOL, con_bool = con != NULL && con->kind == FEMU_JSON_BOOL;
-        /* Absent means `false`; any value other than a boolean (the runner writes "undetermined") is not
-         * evidence of `false`, so the callable is treated as enforcing and consuming. */
-        def->app_check_undetermined = (enf != NULL && !enf_bool) || (con != NULL && !con_bool);
-        def->enforce_app_check = femu_fn_app_check_on(enf_bool, enf_bool && enf->u.bool_val, def->app_check_undetermined);
-        def->consume_app_check_token = femu_fn_app_check_on(con_bool, con_bool && con->u.bool_val, def->app_check_undetermined);
+        const femu_json_val_t *options[] = {fn_jget(trig, "enforceAppCheck"), fn_jget(trig, "consumeAppCheckToken")};
+        bool enabled[2] = {false, false};
+        def->app_check_undetermined = false;
+        for (size_t k = 0; k < 2; ++k) {
+          const femu_json_val_t *option = options[k];
+          if (!option) continue;
+          if (option->kind == FEMU_JSON_BOOL) enabled[k] = option->u.bool_val;
+          else if (option->kind == FEMU_JSON_STRING && femu_slice_eq(option->u.str_val, femu_slice_from_cstr("enabled")))
+            enabled[k] = true;
+          else if (option->kind != FEMU_JSON_STRING || !femu_slice_eq(option->u.str_val, femu_slice_from_cstr("disabled")))
+            def->app_check_undetermined = true;
+        }
+        /* Either unknown option fails closed for both settings. */
+        def->enforce_app_check = femu_fn_app_check_on(options[0] != NULL, enabled[0], def->app_check_undetermined);
+        def->consume_app_check_token = femu_fn_app_check_on(options[1] != NULL, enabled[1], def->app_check_undetermined);
       }
     } else if (strcmp(ttype, "database") == 0) {
       def->kind = FEMU_FN_TRIG_DATABASE;
