@@ -86,7 +86,10 @@ export function invokeTask(spec, msg, port) {
     if (msg.attempt > 1) headers["x-cloudtasks-taskretryreason"] = "";
   }
   const additionalTaskHeaders = new Map();
-  const forbidden = new Set(["host", "connection", "content-length", "expect", "transfer-encoding", "trailer",
+  const forbidden = new Set(["x-fireemu-runner-secret", "x-fireemu-task-identity",
+    "x-fireemu-credential-verified", "x-fireemu-appcheck-verified", "x-fireemu-blocking-request-id",
+    "x-fireemu-verified-auth", "x-fireemu-verified-appcheck", "x-fireemu-owner-token", "x-fireemu-task-dispatch",
+    "host", "connection", "content-length", "expect", "transfer-encoding", "trailer",
     "te", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate"]);
   for (const [name, value] of Object.entries(msg.event.headers || {})) {
     const lower = name.toLowerCase();
@@ -95,7 +98,7 @@ export function invokeTask(spec, msg, port) {
       const previous = additionalTaskHeaders.get(lower) ?? [];
       previous.push(value);
       additionalTaskHeaders.set(lower, previous);
-    } else if (!lower.startsWith("x-fireemu-") && !forbidden.has(lower)) {
+    } else if ((msg.taskStrict || !lower.startsWith("x-fireemu-")) && !forbidden.has(lower)) {
       headers[lower] = value;
     }
   }

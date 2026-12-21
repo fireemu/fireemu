@@ -320,8 +320,9 @@ static void hosting_oom(femu_server_t *srv, struct femu_site *site) {
   exchange_request(srv, "OPTIONS", "/page.html", NULL, NULL, NULL, NULL, 500, NULL, "");
   CHECK(!femu_test_hosting_string);
   exchange_request(srv, "OPTIONS", "/page.html", NULL, NULL, NULL, NULL, 200, "Allow: GET, HEAD, OPTIONS", "");
-  exchange_asset(srv, "/bad%zz", NULL, NULL, 400, NULL, "Malformed URL");
+  exchange_asset(srv, "/bad%zz", NULL, NULL, 400, "Transfer-Encoding: chunked\r\n", "f\r\n400 Bad Request\r\n0\r\n\r\n");
   srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
+  exchange_asset(srv, "/bad%zz", NULL, NULL, 400, NULL, "Malformed URL");
 }
 
 /* The q of Accept-Language is `q.parse::<f32>()`: a text Rust refuses, or a value outside (0, 1], drops the language,

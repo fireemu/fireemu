@@ -1,3 +1,5 @@
+#include "femu_calendar_zone.h"
+
 /* --- Cross-Service Trigger Payload Builders (Firestore, Storage, Auth, Pub/Sub, Schedule) --- */
 
 static void rt_pb_append_varint(fn_dynbuf_t *b, uint64_t v) {
@@ -2760,6 +2762,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   const femu_json_val_t *when = rt_task_field(task, "scheduleTime");
   const femu_json_val_t *deadline = rt_task_field(task, "dispatchDeadline");
   femu_slice_t schedule = when != NULL && when->kind == FEMU_JSON_STRING ? when->u.str_val : (femu_slice_t){0};
+  char normalized[FEMU_RFC3339_MAX_BYTES];
   femu_i128_t due = instant;
   int64_t secs = 0;
   uint32_t frac = 0U;
@@ -2775,6 +2778,18 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
       return answer->oom ? 500U : 400U;
     }
     bool bad_time = schedule.ptr != NULL && femu_parse_rfc3339(schedule, &due, NULL) != FEMU_CLOCK_OK;
+    if (bad_time && schedule.len >= 20U && schedule.len < sizeof(normalized) &&
+        schedule.ptr[17] == '6' && schedule.ptr[18] == '0') {
+      memcpy(normalized, schedule.ptr, schedule.len);
+      normalized[17] = '5';
+      normalized[18] = '9';
+      if (femu_parse_rfc3339(femu_slice_from_bytes((uint8_t *)normalized, schedule.len), &due, NULL) == FEMU_CLOCK_OK &&
+          femu_i128_checked_add(due, femu_i128_from_i64(1000000000), &due) &&
+          femu_format_rfc3339(due, true, normalized, NULL) == FEMU_CLOCK_OK) {
+        schedule = femu_slice_from_cstr(normalized);
+        bad_time = false;
+      }
+    }
     bool bad_duration = deadline != NULL && deadline->kind == FEMU_JSON_STRING &&
                         !femu_fn_task_strict_duration(deadline->u.str_val, &secs, &frac);
     if (bad_time || bad_duration) {
@@ -2822,14 +2837,50 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   if (strict && given_name != NULL && given_name->kind == FEMU_JSON_STRING && given_name->u.str_val.len != 0U) {
     femu_slice_t full = given_name->u.str_val;
     size_t plen = (size_t)prefix_len;
-    if (!femu_fn_rt_has_prefix(full.ptr, full.len, (const uint8_t *)prefix, plen) ||
-        !femu_fn_rt_id_fits(full.ptr + plen, full.len - plen, sizeof(id)) ||
-        femu_fn_rt_find_byte(full.ptr, plen, full.len, '/') != full.len) {
-      *error = "the task name must address its own queue and a single task id";
-      return 400U;
+    const char *const labels[] = {"projects", "locations", "queues", "tasks"};
+    size_t start = 0U;
+    bool shaped = true;
+    for (size_t part = 0U; part < 8U; part++) {
+      size_t end = femu_fn_rt_find_byte(full.ptr, start, full.len, '/');
+      if (end == start || (end == full.len) != (part == 7U) ||
+          (part % 2U == 0U && !femu_slice_eq(femu_slice_from_bytes(full.ptr + start, end - start),
+                                             femu_slice_from_cstr(labels[part / 2U])))) {
+        shaped = false;
+        break;
+      }
+      if (part != 7U) start = end + 1U;
     }
-    if (!femu_fn_task_strict_id_valid(femu_slice_from_bytes(full.ptr + plen, full.len - plen))) {
-      *error = "Task ID can contain only letters ([A-Za-z]), numbers ([0-9]), hyphens (-), or underscores (_).";
+    femu_slice_t leaf = femu_slice_from_bytes(full.ptr + start, full.len - start);
+    if (!shaped || !femu_fn_rt_id_fits(leaf.ptr, leaf.len, sizeof(id)) || !femu_fn_task_strict_id_valid(leaf)) {
+      fn_db_puts(answer, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": ");
+      if (shaped) {
+        fn_dynbuf_t msg;
+        fn_db_init(&msg, 0U);
+        fn_db_puts(&msg, "Task ID \"");
+        fn_db_append(&msg, (const char *)leaf.ptr, leaf.len);
+        fn_db_puts(&msg, "\" can contain only letters ([A-Za-z]), numbers ([0-9]), hyphens (-), or underscores (_). Task ID must between 1 and 500 characters.");
+        if (msg.oom) answer->oom = true;
+        else fn_db_put_json_str(answer, msg.buf, msg.len);
+        fn_db_free(&msg);
+      } else {
+        const char *format = "Task name must be formatted: \"projects/<PROJECT_ID>/locations/<LOCATION_ID>/queues/<QUEUE_ID>/tasks/<TASK_ID>\".";
+        fn_db_put_json_str(answer, format, strlen(format));
+      }
+      fn_db_printf(answer, ",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n"
+                   "        \"@type\": \"type.googleapis.com/google.rpc.Help\",\n        \"links\": [\n          {\n"
+                   "            \"description\": \"Definition of task %s\",\n"
+                   "            \"url\": \"https://cloud.google.com/tasks/docs/reference/rest/v2/projects.locations.queues.tasks#Task.FIELDS.name\"\n"
+                   "          }\n        ]\n      }\n    ]\n  }\n}\n", shaped ? "ID" : "name");
+      return answer->oom ? 500U : 400U;
+    }
+    if (start != plen || !femu_fn_rt_has_prefix(full.ptr, full.len, (const uint8_t *)prefix, plen)) {
+      size_t suffix = strlen("/tasks/");
+      char *msg = femu_arena_alloc(arena, start + sizeof(prefix) + 128U);
+      if (!msg) { *error = "out of memory"; return 500U; }
+      snprintf(msg, start + sizeof(prefix) + 128U,
+               "The queue name from request ('%.*s') must be the same as the queue name in the named task ('%.*s').",
+               (int)(plen - suffix), prefix, (int)(start - suffix), (const char *)full.ptr);
+      *error = msg;
       return 400U;
     }
     memcpy(id, full.ptr + plen, full.len - plen);
@@ -2891,7 +2942,26 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     __int128 current = femu_i128_to_native(instant);
     if (target < current) due = instant;
     if (target - current > (__int128)2592000 * 1000000000) {
-      *error = "Schedule time must be no more than 720h in the future.";
+      femu_fn_schedule_t zone = {0};
+      int64_t utc = (int64_t)(target / 1000000000);
+      if (!femu_calendar_zone_open("America/Los_Angeles", &zone)) {
+        *error = "cannot resolve schedule time zone";
+        return 500U;
+      }
+      int64_t offset = femu_calendar_local(&zone, utc) - utc;
+      femu_i128_t local;
+      char *msg = femu_arena_alloc(arena, 256U);
+      if (!msg || !femu_i128_checked_add(due, femu_i128_from_i64(offset * 1000000000), &local) ||
+          femu_format_rfc3339(local, true, clock_text, NULL) != FEMU_CLOCK_OK) {
+        *error = "cannot format schedule time";
+        return 500U;
+      }
+      size_t digits = strlen(clock_text) - 1U;
+      while (digits > 19U && clock_text[digits-1] == '0') digits--;
+      if (digits > 19U && clock_text[digits-1] == '.') digits--;
+      snprintf(msg, 256U, "The Task.scheduleTime, %.*s%+03d:00, is too far in the future. Schedule time must be no more than 720h in the future.",
+               (int)digits, clock_text, (int)(offset / 3600));
+      *error = msg;
       return 400U;
     }
     int64_t micros = femu_fn_rt_floor_rem((int64_t)(femu_i128_to_native(due) % 1000), 1000);
@@ -3694,6 +3764,25 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
       rt_task_strict_error(&answer, status, error);
     }
     json_error = !answer.oom;
+  }
+  /* Production escapes HTML delimiters after rendering the strict JSON document. */
+  if (production_response && !html_error && !answer.oom && answer.buf && strpbrk(answer.buf, "<>&")) {
+    fn_dynbuf_t escaped;
+    fn_db_init(&escaped, answer.len);
+    for (size_t at = 0U; at < answer.len;) {
+      size_t run = strcspn(answer.buf + at, "<>&");
+      fn_db_append(&escaped, answer.buf + at, run);
+      at += run;
+      if (at < answer.len) fn_db_printf(&escaped, "\\u%04x", (unsigned char)answer.buf[at++]);
+    }
+    fn_db_free(&answer);
+    answer = escaped;
+    if (answer.oom) {
+      status = 500U;
+      reason = "Internal Server Error";
+      error = "out of memory";
+      json_error = false;
+    }
   }
   bool success = status == 200U && !answer.oom;
   if (status == 200U && !success) {
