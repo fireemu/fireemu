@@ -2669,6 +2669,28 @@ static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice
     const femu_json_val_t *token = rt_task_field(http, token_keys[i]);
     if (femu_fn_rt_stored_oidc(record != NULL, token != NULL, i)) token = rt_task_field(http, "oidc");
     if (token != NULL) {
+      /* ProtoJSON emits the service account before the optional scope or audience. */
+      if (token->kind == FEMU_JSON_OBJECT && token->u.object_val.count > 0U) {
+        fn_db_printf(out, ",\n    \"%s\": {", token_keys[i]);
+        size_t written = 0U;
+        for (unsigned pass = 0U; pass < 2U; ++pass) {
+          for (size_t j = 0U; j < token->u.object_val.count; ++j) {
+            const femu_json_member_t *field = &token->u.object_val.members[j];
+            if (femu_slice_eq(field->key, femu_slice_from_cstr("serviceAccountEmail")) != (pass == 0U)) continue;
+            femu_slice_t value;
+            if (femu_json_write(field->value, arena, &value) != FEMU_JSON_OK) {
+              out->oom = true;
+              return;
+            }
+            fn_db_puts(out, written++ ? ",\n      " : "\n      ");
+            fn_db_put_json_str(out, (const char *)field->key.ptr, field->key.len);
+            fn_db_puts(out, ": ");
+            fn_db_append(out, (const char *)value.ptr, value.len);
+          }
+        }
+        fn_db_puts(out, "\n    }");
+        continue;
+      }
       femu_slice_t serialized;
       if (femu_json_write(token, arena, &serialized) != FEMU_JSON_OK) {
         out->oom = true;

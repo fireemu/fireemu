@@ -2184,6 +2184,20 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (route == 2U) {
         return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
       }
+      if (post && !svc->profile.firestore_enterprise) {
+        /* Standard databases return a streamed FailedPrecondition with edition guidance. */
+        *out_status = 400U;
+        *out_reason = "Bad Request";
+        *out_content_type = "application/json";
+        *out_body = femu_slice_from_cstr(
+            "[{\"error\":{\"code\":400,\"message\":\"Pipeline Operations are only available for Firestore databases in Enterprise edition.\\n\\n"
+            "Please switch to an Enterprise edition database to take advantage of such functionality.\","
+            "\"status\":\"FAILED_PRECONDITION\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\","
+            "\"reason\":\"PIPELINE_REQUIRES_ENTERPRISE_EDITION\",\"domain\":\"firestore.googleapis.com\"},"
+            "{\"@type\":\"type.googleapis.com/google.rpc.Help\",\"links\":[{\"description\":\"Learn more about Firestore database editions\","
+            "\"url\":\"https://cloud.google.com/firestore/docs/editions\"}]}]}}]");
+        return true;
+      }
     }
 
     bool valid_db = femu_fs_database_id(db.ptr, db.len);
@@ -2271,7 +2285,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     }
     if (method == FEMU_FS_METHOD_LIST_IDS) {
       /* The parent is the database root or a document, never a collection. */
-      if (!femu_fs_route_parent(rp.segment_count)) {
+      if (svc->profile.kind != FEMU_PROFILE_STRICT && !femu_fs_route_parent(rp.segment_count)) {
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       svc_buf_t pr;

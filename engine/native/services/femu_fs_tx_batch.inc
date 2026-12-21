@@ -3454,8 +3454,8 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     if (rte != FEMU_SVC_OK) return rte;
   }
 
-  if (order_cnt == 1U && orders[0].descending &&
-      femu_slice_eq(orders[0].field_path, femu_slice_from_cstr("__name__"))) {
+  if ((strict && svc->profile.production_exact && order_cnt > 1U) || (order_cnt == 1U && orders[0].descending &&
+      femu_slice_eq(orders[0].field_path, femu_slice_from_cstr("__name__")))) {
     femu_svc_err_t index_err =
         fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
     if (index_err != FEMU_SVC_OK) return index_err;
@@ -4031,6 +4031,16 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   }
   jbody.u.object_val.members = normalized;
   jbody.u.object_val.count = field_count;
+  if (strict && !fs_parent_doc_is_valid(parent_rel) && femu_fs_document_name_quotable(parent_rel.len)) {
+    const char *path = fs_fmt(arena, "projects/%.*s/databases/%.*s/documents/%.*s",
+                              (int)proj.len, (const char *)proj.ptr, (int)db.len, (const char *)db.ptr,
+                              (int)parent_rel.len, (const char *)parent_rel.ptr);
+    if (!path) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
+    const femu_value_t reference = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = femu_slice_from_cstr(path)};
+    if (femu_fs_query_cursor_collection(reference.u.slice_val.ptr, reference.u.slice_val.len))
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", fs_cursor_document_refusal(&reference, arena),
+                            out_status, out_reason, out_content_type, out_body);
+  }
   if (!fs_parent_doc_is_valid(parent_rel)) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   if (fs_owner_only_refuses(svc, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
 
@@ -4040,6 +4050,9 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   const bool size_ok = strict ? (jsize == NULL || jsize->kind == FEMU_JSON_NULL ||
                                 fs_tc_integer(jsize, INT32_MIN, INT32_MAX, &requested))
                               : fs_json_int32(jsize, &requested);
+  if (strict && size_ok && requested < 0)
+    return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "page_size must be greater than or equal to zero.",
+                          out_status, out_reason, out_content_type, out_body);
   if (!size_ok || !femu_fs_page_size(requested, 0U, &page_size)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
@@ -4054,6 +4067,8 @@ static bool rest_list_collection_ids(femu_services_t *svc,
           return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsTokenForeign,
                                 out_status, out_reason, out_content_type, out_body);
         }
+        if (strict) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsTokenMalformed,
+                                          out_status, out_reason, out_content_type, out_body);
         FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
       }
       has_after = true;

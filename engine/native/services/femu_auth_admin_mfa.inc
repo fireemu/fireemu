@@ -89,7 +89,9 @@ static bool auth_admin_create(femu_services_t *svc,
   auth_user_rec_t rec;
   memset(&rec, 0, sizeof(rec));
   uint64_t next_seq = svc->next_uid_seq;
-  bool generated = want.uid.len == 0U;
+  const femu_json_val_t *local_id = femu_json_object_get(jb, femu_slice_from_cstr("localId"));
+  bool generated = want.uid.len == 0U &&
+                   (svc->profile.kind != FEMU_PROFILE_STRICT || !local_id || local_id->kind != FEMU_JSON_STRING);
   if (generated) {
     if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &rec.uid, &next_seq)) {
       return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);

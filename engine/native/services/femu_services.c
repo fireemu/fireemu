@@ -1545,7 +1545,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
                                 payload->kind == FEMU_JSON_STRING && femu_slice_eq(payload->u.str_val, femu_slice_from_cstr("NULL_VALUE"))) ? NULL : "nullValue must be null, a string, or an integer";
   if (tag_kind == 4U) {
     uint32_t dact = femu_tail_json_double_problem_action(payload->kind);
-    if (dact == 1U) return NULL;
+    if (dact == 1U || payload->kind == FEMU_JSON_UINT64) return NULL;
     if (dact == 0U) return "doubleValue must be a number";
     double parsed;
     if (femu_parse_f64(payload->u.str_val.ptr, payload->u.str_val.len, &parsed)) return NULL;
@@ -1866,7 +1866,8 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
   if (tag_kind == 4U) {
     double dv = 0.0;
     uint32_t dmode = femu_tail_json_decode_double_mode(femu_svc_json_number(pay->kind, true));
-    if (dmode == 2U) dv = pay->u.double_val;
+    if (pay->kind == FEMU_JSON_UINT64) dv = (double)pay->u.uint64_val;
+    else if (dmode == 2U) dv = pay->u.double_val;
     else if (dmode == 1U) dv = (double)pay->u.int64_val;
     else if (dmode == 3U) {
       if (!femu_parse_f64(pay->u.str_val.ptr, pay->u.str_val.len, &dv)) return false;

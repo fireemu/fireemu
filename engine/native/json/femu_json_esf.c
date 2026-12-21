@@ -812,7 +812,7 @@ static femu_json_esf_status_t fs_js_number(fs_js_parser_t *p, femu_json_val_t *o
   if (class == 2U) return fs_js_fail_pos(p, false, FEMU_JSON_ESF_OCTAL, start);
   size_t sign = negative ? 1U : 0U;
   uint64_t magnitude = 0U;
-  if (class == 1U || (negative && tlen == 2U && text[1] == '0') || !fs_js_parse_strict_u64(text + sign, tlen - sign, negative ? 9223372036854775808ULL : UINT64_MAX, &magnitude)) {
+  if (class == 1U || !fs_js_parse_strict_u64(text + sign, tlen - sign, negative ? 9223372036854775808ULL : UINT64_MAX, &magnitude)) {
     femu_json_esf_status_t st = fs_js_double(p, text, tlen, start, out_val);
     if (st != FEMU_JSON_ESF_OK) return st;
   } else {

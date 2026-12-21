@@ -1783,6 +1783,10 @@ static void grpc_list_collection_ids(femu_services_t *svc,
       !fs_parent_doc_is_valid(parent_rel)) {
     *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
     *out_grpc_msg = "Invalid parent";
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && femu_fs_query_cursor_collection(parent.ptr, parent.len)) {
+      const femu_value_t reference = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = parent};
+      *out_grpc_msg = fs_cursor_document_refusal(&reference, arena);
+    }
     if (parse_database_resource_name(parent, &proj, &db) && femu_fs_document_name_quotable(parent.len) && !memchr(parent.ptr, 0, parent.len)) {
       *out_grpc_msg = fs_fmt(arena, "invalid parent: %.*s", (int)parent.len, (const char *)parent.ptr);
       if (!*out_grpc_msg) {
@@ -1812,7 +1816,7 @@ static void grpc_list_collection_ids(femu_services_t *svc,
   femu_slice_t after = femu_slice_from_cstr("");
   if (token.len > 0U && !fs_page_token_decode(token, fs_collection_ids_identity(svc, proj, db), arena, &after, NULL)) {
     *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-    *out_grpc_msg = "Invalid page token";
+    *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT ? kFsTokenMalformed : "Invalid page token";
     return;
   }
   femu_slice_t *ids = NULL;
@@ -2019,6 +2023,10 @@ static void grpc_list_documents(femu_services_t *svc,
   if (!parse_parent_resource_name(parent, &proj, &db, &parent_rel) || !femu_fs_database_id(db.ptr, db.len)) {
     *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
     *out_grpc_msg = "Invalid parent";
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && femu_fs_query_cursor_collection(parent.ptr, parent.len)) {
+      const femu_value_t reference = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = parent};
+      *out_grpc_msg = fs_cursor_document_refusal(&reference, arena);
+    }
     return;
   }
   fs_list_documents_page_t page;
