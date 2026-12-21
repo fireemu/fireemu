@@ -284,7 +284,7 @@ static const char *const k_daemon_keys[] = {
     "pubsubPort", "databasePort", "hubPort", "uiPort", "loggingPort", "clockStart", "clock", "callerTimes", "seed",
     "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "authProject", "authProjectNumbers"};
 static const char *const k_functions_keys[] = {
-    "manifest", "source", "runner", "maxGlobalConcurrency", "unservedTriggers", "isolation", "authBlockingToken",
+    "manifest", "source", "runner", "maxGlobalConcurrency", "maxOutboxRecords", "unservedTriggers", "isolation", "authBlockingToken",
     "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
 static const char *const k_auth_keys[] = {
     "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
@@ -1262,6 +1262,9 @@ static bool read_schema_numbers(cfg_ctx_t *c, const femu_json_val_t *root) {
        !read_port(c, d, "hubPort", &cfg->has_hub_port, &cfg->hub_port) ||
        !read_port(c, d, "uiPort", &cfg->has_ui_port, &cfg->ui_port))) return false;
   cfg->has_functions_seed = d != NULL && member(d, "seed") != NULL;
+  const femu_json_val_t *records = member(member(root, "functions"), "maxOutboxRecords");
+  if (records && !read_schema_number(c, records, "functions", "maxOutboxRecords", 1U, 262144U,
+                                     &cfg->functions_max_outbox_records)) return false;
   const femu_json_val_t *maximum = member(member(root, "functions"), "maxGlobalConcurrency");
   return maximum == NULL || read_schema_number(c, maximum, "functions", "maxGlobalConcurrency", 1U, UINT64_MAX,
                                                 &cfg->functions_max_running);
@@ -1659,7 +1662,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     return false;
   }
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
-                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "isolation", "authBlockingToken"};
+                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "maxOutboxRecords", "isolation", "authBlockingToken"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }

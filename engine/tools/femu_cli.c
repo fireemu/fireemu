@@ -1752,6 +1752,8 @@ bool femu_cli_apply_limits(femu_config_t *cfg) {
   } limits[] = {
     {"FIREEMU_MAX_CONNECTIONS", &cfg->max_connections, &cfg->max_connections_env, FEMU_CLI_MAX_CONNS, FEMU_SERVER_MAX_CONNS_LIMIT},
     {"FIREEMU_H2_MAX_CONCURRENT_STREAMS", &cfg->h2_max_concurrent_streams, &cfg->h2_max_concurrent_streams_env, 256U, FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT},
+    {"FIREEMU_FN_MAX_OUTBOX_RECORDS", &cfg->functions_max_outbox_records, &cfg->functions_max_outbox_records_env,
+     FEMU_FN_MAX_ACTIVE_RECORDS, FEMU_FN_MAX_CONFIGURED_RECORDS},
     {"FIREEMU_MAX_ACTIVE_TRANSACTIONS", &cfg->max_active_transactions, &cfg->max_active_transactions_env, 4096U, 16384U},
   };
   for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
@@ -1934,6 +1936,7 @@ static int cmd_up(int argc, char **argv) {
   }
   cfg.max_conns = (size_t)owned->config.max_connections;
   cfg.h2_max_concurrent_streams = (uint32_t)owned->config.h2_max_concurrent_streams;
+  cfg.functions_max_outbox_records = (uint32_t)owned->config.functions_max_outbox_records;
   cfg.max_active_tx = (size_t)owned->config.max_active_transactions;
   bool has_hub_port_flag = false, hub_auto = false;
   uint16_t hub_port = 4400U;

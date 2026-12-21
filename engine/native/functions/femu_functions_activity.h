@@ -8,13 +8,6 @@
 _Static_assert(FEMU_FN_EV_PENDING == 0 && FEMU_FN_EV_LEASED == 1 && FEMU_FN_EV_RETRY_WAITING == 3,
                "Activity counters depend on the event state values");
 
-static inline uint32_t femu_fn_outbox_event_count(uint32_t active_count, uint32_t tasks_in_flight)
-  _requires(active_count <= FEMU_FN_MAX_ACTIVE_RECORDS && tasks_in_flight <= active_count)
-  _ensures(return <= FEMU_FN_MAX_ACTIVE_RECORDS && return + tasks_in_flight == active_count)
-{
-  return active_count - tasks_in_flight;
-}
-
 /* Task records remain active across attempts and leave the active array on retirement. */
 static inline femu_fn_activity_t femu_fn_active_records(const femu_fn_outbox_t *box) {
   femu_fn_activity_t activity = {0};

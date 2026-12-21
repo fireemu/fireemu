@@ -578,6 +578,9 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_functions_runner(view, cfg->functions_runner);
   show_priority_text(view, "functions.clock.tasks", NULL, cfg->functions_tasks_virtual ? "virtual" : "real");
   show_priority_text(view, "functions.clock.date", NULL, cfg->functions_date_virtual ? "virtual" : "real");
+  show_priority_number(view, "functions.maxOutboxRecords",
+                       cfg->functions_max_outbox_records_env ? "explicit (FIREEMU_FN_MAX_OUTBOX_RECORDS)" : NULL,
+                       cfg->functions_max_outbox_records);
   show_priority_number(view, "functions.maxGlobalConcurrency", NULL,
                        cli_default_number(true, cfg->functions_max_running, true, FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY));
   show_priority_number(view, "functions.taskDispatchDeadlineSeconds",

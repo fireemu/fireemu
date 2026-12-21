@@ -18,7 +18,7 @@ static uint32_t svc_err_to_grpc_code(const femu_services_t *svc, femu_svc_err_t 
     case FEMU_SVC_ERR_PERMISSION_DENIED:
       *out_msg = fs_err_text(svc, err, "Missing or insufficient permissions.");
       break;
-    case FEMU_SVC_ERR_RESOURCE_EXHAUSTED: *out_msg = "Resource exhausted"; break;
+    case FEMU_SVC_ERR_RESOURCE_EXHAUSTED: *out_msg = fs_err_text(svc, err, "Resource exhausted"); break;
     case FEMU_SVC_ERR_FAILED_PRECONDITION:*out_msg = fs_err_text(svc, err, "Precondition failed"); break;
     case FEMU_SVC_ERR_ABORTED:            *out_msg = fs_err_text(svc, err, "Transaction aborted"); break;
     case FEMU_SVC_ERR_CONTENTION:         *out_msg = FS_TX_TOO_MUCH_CONTENTION; break;
@@ -3030,7 +3030,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       *out_framed_heap = NULL;
       *out_framed_len = 0U;
       *out_grpc_status = svc_err_to_grpc_code(svc, publish_error, out_grpc_msg);
-      if (publish_error == FEMU_SVC_ERR_RESOURCE_EXHAUSTED) *out_grpc_msg = "Functions EventOutbox capacity exhausted";
       return true;
     }
     if (out_mutated != NULL) *out_mutated = (svc->mutation_seq != prev_mut);
@@ -4273,7 +4272,6 @@ static bool write_stream_step(bool web, femu_services_t *svc,
       *out_framed_len = 0U;
       ws->issued_seq = previous_seq;
       *out_grpc_status = svc_err_to_grpc_code(svc, publish_error, out_grpc_msg);
-      if (publish_error == FEMU_SVC_ERR_RESOURCE_EXHAUSTED) *out_grpc_msg = "Functions EventOutbox capacity exhausted";
       return true;
     }
   }

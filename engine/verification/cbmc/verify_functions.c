@@ -141,7 +141,7 @@ void proof_functions_outbox_and_pal_kernels(void) {
 
   uint32_t ar = nondet_u32(), dr = nondet_u32();
   uint64_t ab = nondet_u64(), db = nondet_u64();
-  bool adm = femu_fn_outbox_can_admit(ar, dr, ab, db);
+  bool adm = femu_fn_outbox_can_admit(ar, dr, ab, db, 0U, false);
   if (adm) {
     assert(ar <= FEMU_FN_MAX_ACTIVE_RECORDS && dr <= FEMU_FN_MAX_ACTIVE_RECORDS &&
            ar + dr <= FEMU_FN_MAX_ACTIVE_RECORDS);
@@ -182,7 +182,7 @@ void proof_functions_outbox_and_pal_kernels(void) {
  * `FEMU_FN_ACTIVE_INIT_CAP=2`, under `--malloc-may-fail --malloc-fail-null --memory-leak-check`. Each harness
  * checks exactly the listed start state; together they exercise every statement of stage_add / stage_abort /
  * stage_commit / ensure_active_cap at queue sizes 0..2. They are NOT a general induction up to the production
- * limits (4096 records, 3+ staged records): the unbounded admission arithmetic is proved separately by the PAL
+ * limits (65536 records by default, 3+ staged records): the unbounded admission arithmetic is proved separately by the PAL
  * kernel `femu_fn_outbox_can_admit`, and larger queues are covered by the unit / PICT / differential suites.
  *   add_first        : empty tx, empty live queue --stage_add--> count 0 (failed) or 1; live queue untouched; abort
  *   add_grow         : tx{count 1,cap 1} --stage_add--> count 1 (failed, first record intact) or 2 (staging array

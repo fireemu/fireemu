@@ -128,6 +128,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #undef FEMU_FN_RT_NO_LATER
 
 /* Identity Platform's deadline for a blocking function (reference `functions.rs` `BLOCKING_AUTH_DEADLINE`). */
+#define RT_MAX_LATE_EVENTS 4096U
 #define RT_BLOCKING_AUTH_DEADLINE_MS 7000U
 
 uint64_t femu_fn_blocking_wait_ms(uint32_t function_timeout_ms, bool strict, bool *out_own_timeout_first) {
@@ -446,7 +447,7 @@ struct femu_fn_runtime {
   size_t stderr_len;
 
   /* An ordinary handler that timed out may still owe a reply and occupy a worker slot. */
-  rt_late_event_t late_events[FEMU_FN_MAX_ACTIVE_RECORDS];
+  rt_late_event_t late_events[RT_MAX_LATE_EVENTS];
   uint32_t late_event_count;
 
   /* Pending `clock:runDue` IPC reply */
@@ -1103,7 +1104,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   }
 
   const uint16_t auth_port = femu_selected_port(rt->srv->auth_disabled, rt->srv->bound_http_port);
-  const uint16_t firestore_port = rt->srv->bound_firestore_port;
+  const uint16_t firestore_port = rt->srv->worker_bound_firestore_port ?
+      rt->srv->worker_bound_firestore_port : rt->srv->bound_firestore_port;
   const uint16_t storage_port = femu_fn_worker_storage_port(
       rt->srv->services.storage_disabled, rt->srv->bound_storage_port, rt->srv->bound_firestore_port);
 
@@ -1179,7 +1181,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   }
   char host_buf[64];
   if (firestore_port != 0U) {
-    const char *h = femu_server_connect_host(rt->srv->bind_hosts.firestore, host_buf);
+    const char *h = rt->srv->worker_bound_firestore_port ? "127.0.0.1" : femu_server_connect_host(rt->srv->bind_hosts.firestore, host_buf);
     snprintf(fixed_vars[n_fixed++], 512U, "FIRESTORE_EMULATOR_HOST=%s:%u", h, (unsigned)firestore_port);
     snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_FIRESTORE_EMULATOR_ADDRESS=%s:%u", h, (unsigned)firestore_port);
   }

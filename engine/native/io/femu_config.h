@@ -56,6 +56,8 @@ typedef struct {
   uint64_t functions_seed;
   bool functions_tasks_virtual;
   femu_scheduler_config_t scheduler;
+  uint64_t functions_max_outbox_records;
+  bool functions_max_outbox_records_env;
   uint64_t functions_max_running;
   bool functions_date_virtual;
   bool functions_timers_virtual;
