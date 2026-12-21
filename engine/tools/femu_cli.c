@@ -1761,6 +1761,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
   cfg.hosting_port = 5000U;
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
+  cfg.max_conns = FEMU_CLI_MAX_CONNS;
   cfg.h2_max_concurrent_streams = FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT;
   const char *requested_project = NULL;
   femu_product_selection_t selection;

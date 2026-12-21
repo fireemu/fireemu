@@ -5882,7 +5882,8 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
           bool parsed = femu_firestore_parse_document_path(odn, &dvw) == FEMU_PATH_OK;
           femu_slice_t ldb = parsed ? dvw.database_id : femu_slice_from_cstr("(default)");
           bool can_read_cur =
-              admin_bypass || (femu_services_firestore_ruleset(svc, ldb) == NULL && !fs_unruled_refuses(svc, ldb));
+              admin_bypass || (parsed && femu_services_firestore_ruleset(svc, dvw.project_id, ldb) == NULL &&
+                               !fs_unruled_refuses(svc, dvw.project_id, ldb));
           if (!can_read_cur && parsed) {
             femu_cel_method_t mth = t->is_docs_target ? FEMU_CEL_METHOD_GET : FEMU_CEL_METHOD_LIST;
             /* A query target is judged as its `list` was: with the nine-key `request.query` of the

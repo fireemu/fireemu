@@ -185,7 +185,7 @@ typedef struct {
 
 /* --- MVCC Snapshot-Isolated Transactions & Retained Read History --- */
 
-#define FEMU_MAX_ACTIVE_TX       64U
+#define FEMU_MAX_ACTIVE_TX       256U
 #define FEMU_TX_HISTORY_SLOTS    16U
 #define FEMU_TX_TOKEN_BYTES      32U
 #define FEMU_TX_LIFETIME_SECS    270LL
@@ -341,6 +341,8 @@ typedef struct {
  * declares, and `runtime_database_rules`, the ones loaded at run time). `(default)` keeps `active_rules`. */
 typedef struct {
   uint64_t generation;
+  uint8_t project_len;
+  char project[63];
   uint8_t database_len;
   char database[FEMU_FS_DATABASE_ID_MAX];
   bool declared;                 /* From the configuration: kept when the database is deleted */
@@ -730,7 +732,7 @@ femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
  * `rules_for_database`): the one `firebase.json` declared for it, `active_rules` for `(default)`, the one loaded at
  * run time for it, else, for a database with none of its own, `active_rules` under the emulator profile and none under
  * the strict profile (production governs a database only by its own release). NULL: the database has no ruleset. */
-const femu_cel_ruleset_t *femu_services_firestore_ruleset(const femu_services_t *svc, femu_slice_t database);
+const femu_cel_ruleset_t *femu_services_firestore_ruleset(const femu_services_t *svc, femu_slice_t project, femu_slice_t database);
 
 /* Declares the ruleset `firebase.json` gives the named database `database` (reference `daemon.rs` 2441): an empty
  * source declares it without rules. A declared ruleset is kept when the database is deleted. `(default)` is
@@ -753,7 +755,7 @@ femu_cel_err_t femu_services_set_database_rules(femu_services_t *svc,
 
 /* Drops the ruleset loaded at run time for `database`, as deleting the database does (reference `rules.rs`
  * `forget_database_rules`); `(default)` and declared databases are not touched. */
-void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t database);
+void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t project, femu_slice_t database);
 
 /* Replaces Storage's own ruleset; an empty source unloads it. A source that does not compile leaves
  * the loaded ruleset in force. */
@@ -766,7 +768,10 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
 static inline const femu_cel_ruleset_t *femu_services_storage_ruleset(const femu_services_t *svc, femu_slice_t bucket) {
   uint32_t policy = femu_svc_storage_policy(svc->storage_targets != NULL, svc->storage_rules != NULL);
   if (policy == 2U) return femu_storage_target_rules(svc->storage_targets, bucket);
-  return policy == 1U ? svc->storage_rules : svc->active_rules;
+  if (policy == 1U) return svc->storage_rules;
+  const char *owner = svc->storage_bucket_project ? svc->storage_bucket_project(svc->storage_bucket_project_ctx, bucket) : NULL;
+  return femu_services_firestore_ruleset(svc, owner ? femu_slice_from_cstr(owner) : svc->project_id,
+                                         femu_slice_from_cstr("(default)"));
 }
 
 /* Control-plane `GET` / `PUT` / `DELETE /v1/storage/rules` (the caller has checked the control token). */
@@ -811,7 +816,7 @@ bool femu_services_handle_put_rules(femu_services_t *svc,
 
 /* The same body loaded as `database`'s ruleset (`PUT /emulator/v1/projects/{p}/databases/{d}:securityRules`,
  * reference `rest/mod.rs` 1025-1041 and `rules.rs` `replace_database_source`). */
-bool femu_services_handle_put_database_rules(femu_services_t *svc,
+bool femu_services_handle_put_database_rules(femu_services_t *svc, femu_slice_t project,
                                              femu_slice_t database,
                                              femu_slice_t body,
                                              femu_arena_t *arena,

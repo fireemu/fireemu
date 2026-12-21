@@ -83,7 +83,7 @@ _Static_assert(FEMU_JSON_NULL == 0 && FEMU_JSON_BOOL == 1 && FEMU_JSON_INT64 == 
 _Static_assert(FSA_NATIVE == 0 && FSA_DATASTORE == 1 && FSA_STANDARD == 0 && FSA_ENTERPRISE == 1, "Database modes");
 _Static_assert(FSA_PESSIMISTIC == 0 && FSA_OPTIMISTIC == 1 && FSA_OPTIMISTIC_EG == 2, "Concurrency modes");
 _Static_assert(FSA_MAX_DATABASES == 1024 && FEMU_FS_MAX_DECLARED_DATABASES == 16, "Database cursor bounds");
-_Static_assert(FEMU_FS_INDEX_MAX_FIELDS == 100 && FEMU_FS_MAX_COMPOSITE_INDEXES == 200, "Index limits");
+_Static_assert(FEMU_FS_INDEX_MAX_FIELDS == 100 && FEMU_FS_MAX_COMPOSITE_INDEXES == FSA_MAX_INDEXES, "Index limits");
 _Static_assert(FEMU_FS_INDEX_ASCENDING == 1 && FEMU_FS_INDEX_DESCENDING == 2 && FEMU_FS_INDEX_CONTAINS == 3 &&
                    FEMU_FS_INDEX_VECTOR == 4, "Field mode ordinals");
 _Static_assert(FSA_OPERATIONS_PER_DATABASE == 128, "Per-database operation retention");
@@ -1619,7 +1619,8 @@ static bool fsa_delete_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t
     }
   }
   /* A database created again under the id starts without the rules set for this one (reference `admin/rest.rs` 899). */
-  femu_services_forget_database_rules(c->svc, database);
+  femu_services_forget_database_rules(c->svc, project, database);
+  femu_services_forget_database_rules(c->svc, femu_slice_from_cstr(""), database);
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 1024U);
   (void)fsa_database_json(&b, &tomb, c->now, true, true);
@@ -3984,9 +3985,12 @@ bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
   static const char *const k_lists[] = {"indexes", "fieldOverrides"};
   for (size_t k = 0U; ok && k < 2U; k++) {
     const femu_json_val_t *list = femu_json_object_get(&root, femu_slice_from_cstr(k_lists[k]));
-    if (list != NULL && list->kind == FEMU_JSON_ARRAY && list->u.array_val.count > FEMU_FS_MAX_COMPOSITE_INDEXES) {
-      ok = fsa_cfg_fail(err, err_cap, "%s: %s exceeds the 200 configuration limit for the supported billing-disabled plan",
-                        path, k_lists[k]);
+    if (list == NULL || list->kind != FEMU_JSON_ARRAY) continue;
+    if (k == 0U && list->u.array_val.count > FEMU_FS_MAX_COMPOSITE_INDEXES) {
+      ok = fsa_cfg_fail(err, err_cap, "%s: indexes exceeds the %u configuration limit", path, FEMU_FS_MAX_COMPOSITE_INDEXES);
+    } else if (k == 1U && list->u.array_val.count > 200U) {
+      ok = fsa_cfg_fail(err, err_cap, "%s: fieldOverrides exceeds the 200 configuration limit for the supported billing-disabled plan",
+                        path);
     }
   }
   const femu_json_val_t *list = ok ? femu_json_object_get(&root, femu_slice_from_cstr("indexes")) : NULL;

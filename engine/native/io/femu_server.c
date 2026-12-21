@@ -2659,7 +2659,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     const char *st_ct = "application/json";
     femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
     (void)femu_services_handle_put_database_rules(
-        &srv->services, sr_database, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
+        &srv->services, rp.segments[3], sr_database, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
     if (st_code == 200U) {
       /* The emulator route answers an empty object on success (reference `rest/mod.rs`). */
       rbody = femu_slice_from_cstr("{}");

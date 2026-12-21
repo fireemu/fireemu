@@ -16527,6 +16527,14 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "\"messageIds\":[\"22254408686996373\"]") != NULL);
 
+  /* A foreign create must not reserve even one event in the full local outbox. */
+  n = snprintf(req, 16384U,
+               "PATCH /v1/projects/demo-r1-worker/databases/(default)/documents/items/x1 HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\n"
+               "Content-Length: 13\r\nConnection: close\r\n\r\n{\"fields\":{}}");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
   /* 5. At full outbox capacity, Firestore, Storage, and manual Schedule refuse admission. Auth holds its event. */
   n = snprintf(req, 16384U,
                "PATCH /v1/projects/demo-r1/databases/(default)/documents/items/x1 HTTP/1.1\r\n"
@@ -16593,6 +16601,15 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
 
+  /* Disable while the worker is busy. A matching create must bypass the full queue. */
+  femu_fn_runtime_set_background_triggers(srv.fn_rt, false);
+  n = snprintf(req, 16384U,
+               "PATCH /v1/projects/demo-r1/databases/(default)/documents/items/disabled HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\n"
+               "Content-Length: 13\r\nConnection: close\r\n\r\n{\"fields\":{}}");
+  rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
   /* Fire `onHold`'s 60s virtual `setTimeout` via `clock:runDue` (`executed: 1`), freeing Outbox slots
    * so `onMinutely` catches up automatically and all 4,095 `onFill` events drain cleanly! */
   n = snprintf(req, 16384U,
@@ -16601,6 +16618,12 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"executed\":1") != NULL);
+
+  /* The running invocation can finish, but queued background events must wait for enable. */
+  for (int step = 0; step < 25; step++) femu_server_step(&srv, 2);
+  const femu_fn_outbox_t *paused = femu_fn_test_outbox(srv.fn_rt);
+  CHECK(paused != NULL && paused->active_count >= 4095U);
+  femu_fn_runtime_set_background_triggers(srv.fn_rt, true);
 
   static const char kIdlePoll[] = "{\"timeoutSeconds\":1}";
   n = snprintf(req, 16384U,

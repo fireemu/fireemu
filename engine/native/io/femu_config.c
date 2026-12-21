@@ -7,6 +7,7 @@
 #include "femu_auth_password_policy.h"
 #include "femu_auth_totp.h"
 #include "femu_firestore_location.h"
+#include "femu_firestore_admin.h"
 #include "femu_auth_quota.h"
 #include "femu_auth_blocking.h"
 #include "femu_auth_overrides.h"
@@ -473,7 +474,7 @@ const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t proj
   if (femu_config_nul_at(&root, nul_path, sizeof(nul_path), 0U)) return "the file has a text with U+0000";
   const femu_json_val_t *list = member(&root, "indexes");
   size_t n = list && list->kind == FEMU_JSON_ARRAY ? list->u.array_val.count : 0;
-  if (!femu_config_u64_within(n, 0U, 200U)) return "indexes exceeds the 200 configuration limit for the supported billing-disabled plan";
+  if (!femu_config_u64_within(n, 0U, FEMU_FS_MAX_COMPOSITE_INDEXES)) return "indexes exceeds the 8192 configuration limit";
   femu_json_val_t *items = femu_arena_calloc(arena, n, sizeof(*items));
   if (n && !items) return "out of memory";
   *out = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {items, 0}};

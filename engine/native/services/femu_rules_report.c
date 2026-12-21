@@ -310,8 +310,14 @@ bool femu_rules_report_data_route(femu_server_t *srv, const femu_http1_req_t *re
   if (status == 400U)
     return error_reply(&b, reply, 400, "INVALID_ARGUMENT : coverage requires GET and a named project");
   femu_services_t *svc = &srv->services;
-  femu_cel_coverage_t *c = femu_cel_coverage(svc->active_rules, FEMU_CEL_SERVICE_FIRESTORE);
+  femu_slice_t project = femu_slice_from_bytes(path.ptr + sizeof(prefix) - 1U, path.len - fixed);
+  const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, project, femu_slice_from_cstr("(default)"));
+  femu_cel_coverage_t *c = femu_cel_coverage(rules, FEMU_CEL_SERVICE_FIRESTORE);
   femu_slice_t source = femu_slice_from_bytes((const uint8_t *)svc->active_rules_source, svc->active_rules_source_len);
+  for (size_t i = 0; rules && i < svc->fs_db_ruleset_count; ++i) {
+    const femu_fs_database_ruleset_t *entry = &svc->fs_db_rulesets[i];
+    if (entry->rules == rules) source = femu_slice_from_bytes((const uint8_t *)entry->source, entry->source_len);
+  }
   const femu_cel_position_t **roots = NULL;
   size_t count = 0;
   if (c && c->size) {
@@ -474,7 +480,7 @@ static bool replay(femu_server_t *srv, femu_sbuf_t *b, const femu_json_val_t *bo
   (void)femu_sbuf_put(&name, path.ptr, path.len);
   femu_slice_t full;
   if (!femu_sbuf_finish_arena(&name, &full)) return error_reply(b, reply, 500, "INTERNAL");
-  const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, database);
+  const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, femu_slice_from_cstr(srv->project_id), database);
   if (!rules) return error_reply(b, reply, 409, "FAILED_PRECONDITION : no Firestore ruleset is loaded");
   const char *source = svc->active_rules_source;
   uint64_t generation = svc->rules_generation;

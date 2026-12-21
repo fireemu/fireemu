@@ -146,7 +146,12 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
   /* Extract database id between `/databases/` and `/documents/` */
   femu_slice_t db_id = femu_slice_from_cstr("(default)");
   size_t base = femu_fn_rt_find_text(doc_name.ptr, docs, RT_LIT("/databases/"));
-  if (base < docs) {
+  const size_t prefix = sizeof("projects/") - 1U;
+  if (base == docs || base <= prefix ||
+      !femu_fn_rt_bytes_eq(doc_name.ptr, prefix, RT_LIT("projects/")) ||
+      !femu_slice_eq(femu_slice_from_bytes(doc_name.ptr + prefix, base - prefix),
+                     femu_slice_from_cstr(rt->srv->project_id))) return true;
+  {
     size_t db_l = docs - base - 11U;
     if (db_l > 0U) db_id = femu_slice_from_bytes((const uint8_t *)raw + base + 11U, db_l);
   }
@@ -598,6 +603,11 @@ static bool rt_cb_st_stage_event(void *ctx,
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
   if (!rt || !rt->outbox.background_triggers_enabled || object_json.len == 0U) return true;
 
+  const femu_services_t *svc = &rt->srv->services;
+  if (svc->storage_bucket_project) {
+    const char *owner = svc->storage_bucket_project(svc->storage_bucket_project_ctx, bucket);
+    if (owner && !femu_slice_eq(femu_slice_from_cstr(owner), svc->project_id)) return true;
+  }
   femu_fn_storage_event_t kind = (femu_fn_storage_event_t)st_event_kind;
   const char *ev_type =
       (kind == FEMU_FN_ST_FINALIZED)
@@ -1268,7 +1278,9 @@ typedef struct {
 static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *context) {
   const rt_dispatch_capacity_t *capacity = context;
   const femu_fn_runtime_t *rt = capacity->rt;
-  bool parallel = rt->srv->scheduler.overlap == FEMU_SCHED_OVERLAP_ALLOW && strcmp(rec->trigger_type, "schedule") == 0;
+  bool schedule = strcmp(rec->trigger_type, "schedule") == 0;
+  if (!femu_fn_trigger_enabled(rt->outbox.background_triggers_enabled, rec->task_dispatch, schedule)) return false;
+  bool parallel = rt->srv->scheduler.overlap == FEMU_SCHED_OVERLAP_ALLOW && schedule;
   uint32_t gate = femu_fn_rt_dispatch_gate(capacity->running_total, rt->srv->functions_max_running, rec->task_dispatch,
                                            rt->late_event_count, FEMU_FN_MAX_ACTIVE_RECORDS, parallel,
                                            capacity->ordinary_running);

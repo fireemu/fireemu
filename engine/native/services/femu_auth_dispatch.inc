@@ -995,8 +995,30 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
   }
   /* A request for another project a session registered runs in that project's store (`femu_auth_project.c`). */
+  /* Resolve an explicit account target before selecting the store, so the account, issuer and audience agree. */
+  femu_slice_t target = femu_slice_from_bytes(NULL, 0U);
+  if (svc->profile.kind == FEMU_PROFILE_EMULATOR) {
+    uint8_t codes[8] = {0}, method = 0U;
+    size_t at;
+    auth_route_codes(rp, codes, &method);
+    uint32_t endpoint = femu_auth_account_endpoint(codes, rp->segment_count, method, &at);
+    if (at != 0U) target = rp->segments[at];
+    if (endpoint == 1U && req->body.len != 0U && femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
+      femu_json_val_t body;
+      femu_json_err_t err = femu_json_parse(req->body, arena, &body);
+      if (err == FEMU_JSON_ERR_OOM) return auth_reply_oom(arena, AUTH_OUT);
+      if (err == FEMU_JSON_OK && body.kind == FEMU_JSON_OBJECT) {
+        const femu_json_val_t *id = femu_json_object_get(&body, femu_slice_from_cstr("targetProjectId"));
+        if (id != NULL && id->kind == FEMU_JSON_STRING && id->u.str_val.len != 0U) {
+          if (!admin_bypass)
+            return auth_reply_invalid(arena, "INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.", AUTH_OUT);
+          target = id->u.str_val;
+        }
+      }
+    }
+  }
   auth_project_scope_t project;
-  if (!auth_project_enter(svc, req, rp, qp, default_project_id, arena, &project)) return auth_reply_oom(arena, AUTH_OUT);
+  if (!auth_project_enter(svc, req, rp, qp, default_project_id, arena, target, &project)) return auth_reply_oom(arena, AUTH_OUT);
   auth_oidc_request_t idp;
   memset(&idp, 0, sizeof(idp));
   idp.outer = svc->oidc_request;
@@ -1005,7 +1027,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   memset(&qres, 0, sizeof(qres));
   qres.outer = svc->auth_quota_res;
   svc->auth_quota_res = &qres;
-  bool answered = auth_dispatch_in_project(svc, req, rp, qp, project.active ? project.project : default_project_id, admin_bypass,
+  bool answered = auth_dispatch_in_project(svc, req, rp, qp, svc->auth_active_project, admin_bypass,
                                            now, arena, AUTH_OUT);
   svc->oidc_request = idp.outer;
   auth_signup_quota_release(svc, &qres);

@@ -941,13 +941,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_selection(
 
     /* a_deleted_database_gives_up_the_rules_set_for_it: forgetting never touches the default rules or a declared
      * database. */
-    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr("other"));
+    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr(""), femu_slice_from_cstr("other"));
     sf5_expect(&c, "other", NULL, false);
     CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(SF5_OPEN), NULL,
                                            NULL) == FEMU_CEL_OK);
-    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr("(default)"));
+    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr(""), femu_slice_from_cstr("(default)"));
     sf5_expect(&c, "(default)", NULL, true);
-    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr("staging"));
+    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr(""), femu_slice_from_cstr("staging"));
     sf5_expect(&c, "staging", NULL, true);
     /* A database id that is not a database's is refused, and nothing is loaded for it. */
     CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("Bad_Id"), femu_slice_from_cstr(SF5_OPEN), NULL,
@@ -997,7 +997,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_bounds(voi
   /* Replacing a held one still works when the table is full; forgetting one frees its place. */
   CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("db-0"), femu_slice_from_cstr(SF5_CLOSED), NULL,
                                          NULL) == FEMU_CEL_OK);
-  femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr("db-1"));
+  femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr(""), femu_slice_from_cstr("db-1"));
   char last[16];
   (void)snprintf(last, sizeof(last), "db-%u", (unsigned)FEMU_FS_MAX_DATABASE_RULESETS);
   CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr(last), femu_slice_from_cstr(SF5_OPEN), NULL, NULL) ==
@@ -1062,7 +1062,16 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_route(void
   CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/(default):securityRules", tok, kClosed) == 200U);
   CHECK(sf5_http(&srv, "PATCH", other, NULL, kDoc) == 200U);
   CHECK(sf5_http(&srv, "PATCH", dflt, NULL, kDoc) == 403U);
-  /* A source that does not compile is refused and leaves the database's rules as they were. */
+  /* PICTで生成した4通りを同時に保持し、最後の更新後に全件を照合する。 */
+  const char *worker = "/v1/projects/demo-worker/databases/(default)/documents/items/a";
+  const char *worker_other = "/v1/projects/demo-worker/databases/other/documents/items/a";
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-worker:securityRules", tok, kOpen) == 200U);
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-worker/databases/other:securityRules", tok, kClosed) == 200U);
+  CHECK(sf5_http(&srv, "PATCH", worker, NULL, kDoc) == 200U);
+  CHECK(sf5_http(&srv, "PATCH", dflt, NULL, kDoc) == 403U);
+  CHECK(sf5_http(&srv, "PATCH", worker_other, NULL, kDoc) == 403U);
+  CHECK(sf5_http(&srv, "PATCH", other, NULL, kDoc) == 200U);
+  /* コンパイル失敗時は直前の規則を保持する。 */
   CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/other:securityRules", tok,
                  "{\"rules\":{\"files\":[{\"content\":\"service cloud.firestore {\"}]}}") == 400U);
   CHECK(sf5_http(&srv, "PATCH", other, NULL, kDoc) == 200U);
@@ -1085,15 +1094,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_forgotten_
                                          NULL) == FEMU_CEL_OK);
   CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("kept"), femu_slice_from_cstr(SF5_OPEN), NULL,
                                          NULL) == FEMU_CEL_OK);
-  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("gone")) != NULL);
+  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr(""), femu_slice_from_cstr("gone")) != NULL);
   CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/gone", NULL, "owner", NULL, &rb) == 200U);
-  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("gone")) == NULL);
-  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("kept")) != NULL);
+  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr(""), femu_slice_from_cstr("gone")) == NULL);
+  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr(""), femu_slice_from_cstr("kept")) != NULL);
   sf5_seed(&c, "kept");
   sf5_expect(&c, "kept", NULL, true);
   /* A refused delete (another project's id) forgets nothing. */
   CHECK(sf2_admin(&c, "DELETE", "/v1/projects/p2/databases/kept", NULL, "owner", NULL, &rb) == 404U);
-  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("kept")) != NULL);
+  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr(""), femu_slice_from_cstr("kept")) != NULL);
   sf_close(&c);
 }
 

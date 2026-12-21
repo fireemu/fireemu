@@ -1022,6 +1022,20 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   femu_server_destroy(&srv);
   CHECK(!srv.bind_failure_reported && g_si.destroyed == 1 && ms_fd_closed(lfd));
 
+  /* Keep all peers connected until the CLI-sized pool has accepted them. */
+  si_config(&cfg, NULL);
+  cfg.max_conns = FEMU_CLI_MAX_CONNS;
+  CHECK(femu_server_init(&srv, &cfg));
+  int clients[48];
+  for (size_t i = 0; i < 48U; i++) {
+    clients[i] = m7_connect_loopback(srv.bound_firestore_port);
+    CHECK(clients[i] >= 0);
+    for (int j = 0; j < 10 && srv.conn_high_water <= i; j++) (void)femu_server_step(&srv, 5);
+    CHECK(srv.conn_high_water == i + 1U && srv.conns[i].active);
+  }
+  for (size_t i = 0; i < 48U; i++) close(clients[i]);
+  femu_server_destroy(&srv);
+
   /* Bounds, inclusive. */
   si_config(&cfg, NULL);
   cfg.max_conns = FEMU_SERVER_MAX_CONNS_LIMIT;

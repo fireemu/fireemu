@@ -300,7 +300,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
 
 /* --- HTTP/1.1 Auth, Storage, Security Rules, & Firestore v1 Dispatcher --- */
 
-static bool fs_handle_put_rules(femu_services_t *svc,
+static bool fs_handle_put_rules(femu_services_t *svc, femu_slice_t project,
                                 femu_slice_t database,
                                 bool firestore_route,
                                 femu_slice_t body,
@@ -388,7 +388,7 @@ static bool fs_handle_put_rules(femu_services_t *svc,
     }
   }
   femu_cel_report_t report = {0};
-  femu_cel_err_t cerr = fs_load_database_rules(svc, database, rsrc, false, NULL, NULL, &report);
+  femu_cel_err_t cerr = fs_load_database_rules(svc, project, database, rsrc, false, NULL, NULL, &report);
   uint16_t status = femu_fs_rules_load_outcome(cerr == FEMU_CEL_OK, cerr == FEMU_CEL_ERR_OOM,
                                                 !femu_slice_eq(database, femu_slice_from_cstr("(default)")));
   if (status == 429U) {
@@ -419,11 +419,11 @@ bool femu_services_handle_put_rules(femu_services_t *svc,
                                     const char **out_reason,
                                     const char **out_content_type,
                                     femu_slice_t *out_body) {
-  return fs_handle_put_rules(svc, femu_slice_from_cstr("(default)"), false, body, arena, out_status,
+  return fs_handle_put_rules(svc, femu_slice_from_cstr(""), femu_slice_from_cstr("(default)"), false, body, arena, out_status,
                              out_reason, out_content_type, out_body);
 }
 
-bool femu_services_handle_put_database_rules(femu_services_t *svc,
+bool femu_services_handle_put_database_rules(femu_services_t *svc, femu_slice_t project,
                                              femu_slice_t database,
                                              femu_slice_t body,
                                              femu_arena_t *arena,
@@ -431,7 +431,7 @@ bool femu_services_handle_put_database_rules(femu_services_t *svc,
                                              const char **out_reason,
                                              const char **out_content_type,
                                              femu_slice_t *out_body) {
-  return fs_handle_put_rules(svc, database, true, body, arena, out_status, out_reason, out_content_type, out_body);
+  return fs_handle_put_rules(svc, project, database, true, body, arena, out_status, out_reason, out_content_type, out_body);
 }
 
 typedef enum {
@@ -1393,7 +1393,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
     }
   }
   if (slot == NULL) {
-    return FEMU_SVC_ERR_FAILED_PRECONDITION;
+    return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, "too many active transactions");
   }
 
   const femu_cow_btree_t *ro_src = NULL;
@@ -2241,7 +2241,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
    * naming the method, and the store refuses a precondition that does not hold afterwards). The first failed
    * precondition waits here while the batch is staged as if it held; it is answered once every write passed the
    * rules, so a refused caller does not learn whether a document exists or when it changed. */
-  bool judged = !admin_bypass && (femu_services_firestore_ruleset(svc, db) != NULL || fs_unruled_refuses(svc, db));
+  bool judged = !admin_bypass && (femu_services_firestore_ruleset(svc, proj, db) != NULL || fs_unruled_refuses(svc, proj, db));
   uint32_t rules = femu_fs_rules_order(admin_bypass, judged, svc->profile.kind == FEMU_PROFILE_STRICT);
   femu_svc_err_t held_precond = FEMU_SVC_OK;
   femu_slice_t held_precond_doc = femu_slice_from_bytes(NULL, 0U);
@@ -3898,22 +3898,22 @@ static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, 
  * ruleset are refused (strict) (reference `rules.rs` require_owner). The reference asks only about the
  * default database, so its emulator profile lists the collections of a named database that has rules
  * of its own; here the rules of the database asked for count as well. */
-static bool fs_owner_only_refuses(const femu_services_t *svc, femu_slice_t database, bool admin_bypass) {
+static bool fs_owner_only_refuses(const femu_services_t *svc, femu_slice_t project, femu_slice_t database, bool admin_bypass) {
   bool defaults = false, named = false, deny_default = false, deny_named = false;
   if (!admin_bypass) {
-    defaults = svc->active_rules != NULL;
-    named = !defaults && femu_services_firestore_ruleset(svc, database) != NULL;
-    deny_default = !defaults && !named && fs_unruled_refuses(svc, femu_slice_from_cstr("(default)"));
-    deny_named = !defaults && !named && !deny_default && fs_unruled_refuses(svc, database);
+    defaults = femu_services_firestore_ruleset(svc, project, femu_slice_from_cstr("(default)")) != NULL;
+    named = !defaults && femu_services_firestore_ruleset(svc, project, database) != NULL;
+    deny_default = !defaults && !named && fs_unruled_refuses(svc, project, femu_slice_from_cstr("(default)"));
+    deny_named = !defaults && !named && !deny_default && fs_unruled_refuses(svc, project, database);
   }
   return femu_fs_listing_refused(admin_bypass, defaults, named, deny_default, deny_named);
 }
 
 /* The same for a gRPC message that names its database or a document in it. */
 static bool fs_owner_only_refuses_resource(const femu_services_t *svc, femu_slice_t resource, bool admin_bypass) {
-  femu_slice_t project, database = femu_slice_from_cstr("(default)");
+  femu_slice_t project = {0}, database = femu_slice_from_cstr("(default)");
   (void)fs_resource_database(resource, &project, &database);
-  return fs_owner_only_refuses(svc, database, admin_bypass);
+  return fs_owner_only_refuses(svc, project, database, admin_bypass);
 }
 
 /* The listing a `ListCollectionIds` token belongs to: a cursor of collection ids within one
@@ -4042,7 +4042,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                             out_status, out_reason, out_content_type, out_body);
   }
   if (!fs_parent_doc_is_valid(parent_rel)) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
-  if (fs_owner_only_refuses(svc, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
+  if (fs_owner_only_refuses(svc, proj, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
 
   int64_t requested = 0LL;
   size_t page_size = 0U;
@@ -4472,7 +4472,7 @@ static bool rest_partition_query(femu_services_t *svc,
              : !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
     FS_PARTITION_REFUSE(kFsPayloadInvalid);
   }
-  if (fs_owner_only_refuses(svc, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
+  if (fs_owner_only_refuses(svc, proj, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
   const femu_json_val_t *jsq = fs_rest_member(&jbody, "structuredQuery", "structured_query", strict);
   if (jsq == NULL) FS_PARTITION_REFUSE("Query is required.");
   fs_rest_query_counts_t counts;
@@ -4850,7 +4850,7 @@ static bool rest_batch_write(femu_services_t *svc,
     fs_google_problem(&message, FEMU_GOOGLE_UNKNOWN, NULL, NULL, FEMU_GOOGLE_RAW, unknown);
     return fs_reply_list_diagnostic(&message, "", out_status, out_reason, out_content_type, out_body);
   }
-  if (fs_owner_only_refuses(svc, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
+  if (fs_owner_only_refuses(svc, proj, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
 
   const femu_json_val_t *jwrites = femu_json_object_get(&jbody, femu_slice_from_cstr("writes"));
   if (jwrites != NULL && jwrites->kind != FEMU_JSON_ARRAY) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);

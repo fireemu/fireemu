@@ -906,24 +906,28 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_configured_indexes(
     CHECK(strstr(err, "segment 0 is 20000 bytes, maximum is 1500") != NULL);
     sf_close(&emulator);
   }
-  /* More than 200 indexes is over the plan's limit. */
-  {
-    size_t cap = 201U * 120U + 64U;
-    char *big = (char *)malloc(cap);
-    CHECK(big != NULL);
-    size_t n = (size_t)snprintf(big, cap, "{\"indexes\":[");
-    for (unsigned i = 0U; i < 201U; i++) {
-      n += (size_t)snprintf(big + n, cap - n, "%s{\"collectionGroup\":\"g%u\",\"fields\":[]}", i == 0U ? "" : ",", i);
-    }
-    snprintf(big + n, cap - n, "]}");
-    CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(big), "i.json",
-                                           err, sizeof(err)));
-    CHECK(strcmp(err, "i.json: indexes exceeds the 200 configuration limit for the supported billing-disabled plan") == 0);
-    free(big);
-  }
   /* A failed load keeps the earlier configuration. */
   CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 2U);
   sf_close(&c);
+  /* Large projects can load distinct composite indexes in either profile. */
+  size_t cap = 1024U * 160U + 64U;
+  char *big = (char *)malloc(cap);
+  CHECK(big != NULL);
+  size_t n = (size_t)snprintf(big, cap, "{\"indexes\":[");
+  for (unsigned i = 0U; i < 1024U; i++) {
+    n += (size_t)snprintf(big + n, cap - n, "%s{\"collectionGroup\":\"g%u\",\"fields\":[{\"fieldPath\":\"a\","
+                         "\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"DESCENDING\"}]}", i == 0U ? "" : ",", i);
+    CHECK(n < cap - 2U);
+  }
+  snprintf(big + n, cap - n, "]}");
+  for (int strict = 0; strict < 2; strict++) {
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(big),
+                                          "firestore.indexes.json", err, sizeof(err)));
+    CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 1024U);
+    sf_close(&c);
+  }
+  free(big);
 }
 
 /* Reference `local.rs` `admin_refusal`: the data plane refuses a Datastore-mode database and an Enterprise database
@@ -1932,7 +1936,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_collection_id_1500(void) 
   sf_close(&c);
 }
 
-/* The configured index files' edges: the 200-entry limit of both lists, the 17 files held, a file read again for the
+/* The configured index files' edges: the 200-entry limit of fieldOverrides, the 17 files held, a file read again for the
  * same database, the 63-byte database id, an empty scope, `collectionId` after an empty `collectionGroup`, the first
  * truthy mode, the v1beta1 `mode`, vector dimensions and the cut of an echoed scope. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(void) {
@@ -1955,7 +1959,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(vo
       snprintf(doc + n, sizeof(doc) - n, "]}");
       bool ok = femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json",
                                                 err, sizeof(err));
-      CHECK(ok == (want == 200U));
+      CHECK(ok == (list == 0 || want == 200U));
       if (!ok) {
         char expect[200];
         snprintf(expect, sizeof(expect), "f.json: %s exceeds the 200 configuration limit for the supported billing-disabled plan",

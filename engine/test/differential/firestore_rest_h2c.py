@@ -675,7 +675,7 @@ def check_cancelled_transactions(port):
     ]
     try:
         # Exceed FEMU_MAX_ACTIVE_TX on each route so even a leak confined to one route exhausts the pool.
-        max_active_tx = 64
+        max_active_tx = 256
         for index, (action, data) in enumerate(requests * (max_active_tx + 1)):
             sid = 2 * index + 1
             fields = [(":method", "POST"), (":scheme", "http"), (":path", DOCS + ":" + action),

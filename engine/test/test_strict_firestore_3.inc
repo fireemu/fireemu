@@ -2664,6 +2664,22 @@ static FEMU_TEST_NOINLINE void test_firestore_value_clock_and_query_reasons(void
     sf_ctx_t c;
     sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
     femu_slice_t body;
+    CHECK(FEMU_MAX_ACTIVE_TX > 64U);
+    for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; ++i) {
+      CHECK(sf3_post(&c, "beginTransaction", "{}", &body) == 200U);
+      CHECK(fsc_has(body, "\"transaction\""));
+      femu_arena_reset_state(&c.arena);
+    }
+    CHECK(sf3_post(&c, "beginTransaction", "{}", &body) == 400U);
+    CHECK(fsc_has(body, "FAILED_PRECONDITION"));
+    CHECK(fsc_has(body, "too many active transactions"));
+    uint8_t begin[64];
+    size_t begin_size = fsc_pb_str(begin, 0U, 1U, "projects/p1/databases/(default)");
+    const char *reason = NULL;
+    CHECK(sf3_grpc(&c, "BeginTransaction", begin, begin_size, &reason, NULL) == 9U);
+    CHECK(reason && !strcmp(reason, "too many active transactions"));
+    sf_close(&c);
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
     const char *path = SF3_DBS "/(default)/documents/qn/d";
     const char *doc = "{\"fields\":{\"v\":{\"integerValue\":null,\"stringValue\":\"x\"}}}";
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", doc, &body) == 200U);

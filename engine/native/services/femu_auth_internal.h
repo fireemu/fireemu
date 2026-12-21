@@ -727,6 +727,7 @@ bool auth_project_enter(femu_services_t *svc,
                         const femu_qparams_t *qp,
                         femu_slice_t default_project_id,
                         femu_arena_t *arena,
+                        femu_slice_t target,
                         auth_project_scope_t *scope);
 bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_arena_t *arena);
 /* A fork view of the store the named session serving `project` owns (`femu_sessions_auth_store`), with the daemon's

@@ -32,6 +32,7 @@
 
 /* The bounds a configuration may raise the connection pool and the HTTP/2 concurrency to. */
 #define FEMU_SERVER_MAX_CONNS_LIMIT 4096U
+#define FEMU_CLI_MAX_CONNS 1024U
 #define FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT 256U
 
 /* Product ports: a later product (Realtime Database, Pub/Sub) listens on its own port and owns what its

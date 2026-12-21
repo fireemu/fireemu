@@ -24,8 +24,8 @@
  * (`svc->fs_admin`, created on first use, freed by `femu_services_destroy`). */
 
 #define FEMU_FS_INDEX_MAX_FIELDS 100U
-/* Most composite indexes a database may have (the billing-disabled plan, `MAX_COMPOSITE_INDEXES`). */
-#define FEMU_FS_MAX_COMPOSITE_INDEXES 200U
+/* File capacity is independent of the billing-disabled Admin create quota. */
+#define FEMU_FS_MAX_COMPOSITE_INDEXES 8192U
 
 typedef enum {
   FEMU_FS_INDEX_ASCENDING = 1,

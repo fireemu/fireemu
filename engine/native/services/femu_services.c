@@ -753,10 +753,11 @@ bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store)
 
 
 /* The table entry of `database`, or NULL. */
-static femu_fs_database_ruleset_t *fs_db_ruleset_find(const femu_services_t *svc, femu_slice_t database) {
+static femu_fs_database_ruleset_t *fs_db_ruleset_find(const femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
   for (size_t i = 0U; i < svc->fs_db_ruleset_count; i++) {
     const femu_fs_database_ruleset_t *e = &svc->fs_db_rulesets[i];
-    if (femu_svc_name_matches(database.ptr, database.len, (const uint8_t *)e->database, e->database_len)) {
+    if (femu_svc_name_matches(project.ptr, project.len, (const uint8_t *)e->project, e->project_len) &&
+        femu_svc_name_matches(database.ptr, database.len, (const uint8_t *)e->database, e->database_len)) {
       return (femu_fs_database_ruleset_t *)(uintptr_t)e;
     }
   }
@@ -769,8 +770,10 @@ static void fs_db_ruleset_clear(femu_fs_database_ruleset_t *e) {
   memset(e, 0, sizeof(*e));
 }
 
-const femu_cel_ruleset_t *femu_services_firestore_ruleset(const femu_services_t *svc, femu_slice_t database) {
-  const femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, database);
+const femu_cel_ruleset_t *femu_services_firestore_ruleset(const femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
+  const femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, project, database);
+  if (project.len && e) return e->rules;
+  if (project.len) e = fs_db_ruleset_find(svc, femu_slice_from_cstr(""), database);
   uint32_t policy = femu_svc_rules_policy(e != NULL, e && e->declared, femu_fs_default_database(database.ptr, database.len),
                                            svc->profile.refuse_without_ruleset);
   if (policy == 1U) return e->rules;
@@ -810,18 +813,20 @@ _Static_assert(FEMU_FS_DATABASE_ID_MAX > 63U, "a database id fits femu_fs_databa
 
 /* Puts the compiled ruleset in the entry of `database`, a valid named database id (made when missing); false, with
  * nothing changed, when the table is full. */
-static bool fs_db_ruleset_store(femu_services_t *svc,
+static bool fs_db_ruleset_store(femu_services_t *svc, femu_slice_t project,
                                 femu_slice_t database,
                                 bool declare,
                                 femu_cel_ruleset_t *rules,
                                 char *source,
                                 size_t source_len) {
-  femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, database);
+  femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, project, database);
   uint32_t slot = femu_svc_rules_slot(e != NULL, svc->fs_db_ruleset_count, FEMU_FS_MAX_DATABASE_RULESETS);
   if (slot == 0U) return false;
   if (slot == 2U) {
     e = &svc->fs_db_rulesets[svc->fs_db_ruleset_count++];
     memset(e, 0, sizeof(*e));
+    if (project.len) memcpy(e->project, project.ptr, project.len);
+    e->project_len = (uint8_t)project.len;
     memcpy(e->database, database.ptr, database.len);
     e->database_len = (uint8_t)database.len;
   }
@@ -838,7 +843,7 @@ static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t ru
                                            uint32_t *out_line, uint32_t *out_col,
                                            femu_cel_report_t *report);
 
-static femu_cel_err_t fs_load_database_rules(femu_services_t *svc,
+static femu_cel_err_t fs_load_database_rules(femu_services_t *svc, femu_slice_t project,
                                              femu_slice_t database,
                                              femu_slice_t rules_source,
                                              bool declare,
@@ -846,14 +851,16 @@ static femu_cel_err_t fs_load_database_rules(femu_services_t *svc,
                                              uint32_t *out_col,
                                              femu_cel_report_t *report) {
   if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
-  if (femu_fs_default_database(database.ptr, database.len)) return fs_set_default_rules(svc, rules_source, out_line, out_col, report);
-  if (!femu_svc_named_rules_admit(femu_fs_database_id(database.ptr, database.len), declare, rules_source.len))
+  if (project.len > sizeof(svc->fs_db_rulesets[0].project)) return FEMU_CEL_ERR_SYNTAX;
+  bool def = femu_fs_default_database(database.ptr, database.len);
+  if (!project.len && def) return fs_set_default_rules(svc, rules_source, out_line, out_col, report);
+  if (!def && !femu_svc_named_rules_admit(femu_fs_database_id(database.ptr, database.len), declare, rules_source.len))
     return FEMU_CEL_ERR_SYNTAX;
   femu_cel_ruleset_t *rules = NULL;
   char *source = NULL;
   femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &rules, &source, out_line, out_col, report);
   if (err != FEMU_CEL_OK) return err;
-  if (!fs_db_ruleset_store(svc, database, declare, rules, source, rules_source.len)) {
+  if (!fs_db_ruleset_store(svc, project, database, declare, rules, source, rules_source.len)) {
     femu_cel_destroy(rules);
     free(source);
     return FEMU_CEL_ERR_OOM;
@@ -866,7 +873,7 @@ femu_cel_err_t femu_services_declare_database_rules(femu_services_t *svc,
                                                     femu_slice_t rules_source,
                                                     uint32_t *out_line,
                                                     uint32_t *out_col) {
-  return fs_load_database_rules(svc, database, rules_source, true, out_line, out_col, NULL);
+  return fs_load_database_rules(svc, femu_slice_from_cstr(""), database, rules_source, true, out_line, out_col, NULL);
 }
 
 femu_cel_err_t femu_services_set_database_rules(femu_services_t *svc,
@@ -874,11 +881,11 @@ femu_cel_err_t femu_services_set_database_rules(femu_services_t *svc,
                                                 femu_slice_t rules_source,
                                                 uint32_t *out_line,
                                                 uint32_t *out_col) {
-  return fs_load_database_rules(svc, database, rules_source, false, out_line, out_col, NULL);
+  return fs_load_database_rules(svc, femu_slice_from_cstr(""), database, rules_source, false, out_line, out_col, NULL);
 }
 
-void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t database) {
-  femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, database);
+void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
+  femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, project, database);
   size_t at = e ? (size_t)(e - svc->fs_db_rulesets) : svc->fs_db_ruleset_count;
   size_t last;
   uint32_t action = femu_svc_forget_rules(svc->fs_db_ruleset_count, at, e && e->declared, &last);
@@ -1195,6 +1202,7 @@ static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t ru
     femu_cel_destroy(svc->active_rules);
   }
   free(svc->active_rules_source);
+  femu_services_forget_database_rules(svc, svc->project_id, femu_slice_from_cstr("(default)"));
   svc->rules_generation++;
   svc->rules_interval = 0;
   svc->active_rules = compiled;
@@ -3866,8 +3874,8 @@ static femu_path_err_t fs_parse_doc_name(femu_arena_t *arena, femu_slice_t name,
 /* Whether an end user's request is refused because no Firestore ruleset is loaded (reference `rules.rs`
  * `without_ruleset`): production refuses every client request to a database without a `cloud.firestore` release
  * with its usual denial (the strict profile); the official emulator allows it (the emulator profile). */
-static bool fs_unruled_refuses(const femu_services_t *svc, femu_slice_t database) {
-  return femu_svc_rules_route(false, femu_services_firestore_ruleset(svc, database) != NULL,
+static bool fs_unruled_refuses(const femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
+  return femu_svc_rules_route(false, femu_services_firestore_ruleset(svc, project, database) != NULL,
                               svc->profile.refuse_without_ruleset) == 1U;
 }
 
@@ -3931,7 +3939,7 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
                                                   femu_cel_coverage_t *replay,
                                                   femu_arena_t *arena) {
   /* Bypassed requests do not consult the database's ruleset. */
-  const femu_cel_ruleset_t *rules = bypass_rules ? NULL : femu_services_firestore_ruleset(svc, vw->database_id);
+  const femu_cel_ruleset_t *rules = bypass_rules ? NULL : femu_services_firestore_ruleset(svc, vw->project_id, vw->database_id);
   uint32_t route = femu_svc_rules_route(bypass_rules, rules != NULL, !bypass_rules && svc->profile.refuse_without_ruleset);
   if (route != 2U) return route == 1U ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
 

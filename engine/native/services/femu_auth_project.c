@@ -81,12 +81,23 @@ bool auth_project_enter(femu_services_t *svc,
                         const femu_qparams_t *qp,
                         femu_slice_t default_project_id,
                         femu_arena_t *arena,
+                        femu_slice_t target,
                         auth_project_scope_t *scope) {
   memset(scope, 0, sizeof(*scope));
   scope->prev_active_project = svc->auth_active_project;
   scope->prev_named_project_active = svc->auth_named_project_active;
-  svc->auth_active_project = default_project_id;
-  femu_slice_t project = pj_selected(svc, req, rp, qp, default_project_id, arena);
+  svc->auth_active_project = target.len != 0U ? target : default_project_id;
+  femu_slice_t project = target;
+  if (target.len == 0U) {
+    project = pj_selected(svc, req, rp, qp, default_project_id, arena);
+  } else {
+    const femu_session_registry_t *reg = (const femu_session_registry_t *)svc->profile.auth_sessions;
+    bool same = femu_slice_eq(target, default_project_id);
+    if (!femu_auth_project_named(same, reg && femu_sessions_has_project(reg, target))) {
+      svc->auth_named_project_active = !same;
+      return true;
+    }
+  }
   if (project.ptr == NULL) return true;
   femu_cow_btree_t tree;
   if (!auth_project_build_store(svc, project, arena, &tree)) return false;

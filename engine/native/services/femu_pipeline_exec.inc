@@ -1870,7 +1870,7 @@ static bool fs_pipeline_internal(uint16_t *status, const char **reason, const ch
 static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
     femu_slice_t body, const femu_json_val_t *parsed_body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
     uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer, fs_pipeline_tx_t *tx) {
-  if (fs_owner_only_refuses(svc, db, admin))
+  if (fs_owner_only_refuses(svc, proj, db, admin))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_PERMISSION_DENIED, arena, status, reason, ct, out);
   femu_json_val_t root;
   if (parsed_body != NULL) {
