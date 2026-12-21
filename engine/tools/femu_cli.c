@@ -1805,6 +1805,7 @@ static int cmd_up(int argc, char **argv) {
   /* The configuration first, then the `firebase.json` (`--firebase-json` wins over the configuration's
    * `firebaseJson`), so the flags given beside them override what they say. */
   const char *firebase_json_flag = NULL;
+  const char *profile_flag = NULL;
   const char *config_path = NULL;
   /* Validate every --only occurrence before loading files. The last valid occurrence selects the products. */
   bool log_quiet = false, debug = false;
@@ -1827,6 +1828,15 @@ static int cmd_up(int argc, char **argv) {
         return 2;
       }
       write_indexes = file ? file + 1 : "";
+    } else if (!strcmp(argv[i], "--profile") || !strncmp(argv[i], "--profile=", 10)) {
+      profile_flag = argv[i][9] ? argv[i] + 10 : i + 1 < argc ? argv[++i] : NULL;
+      femu_profile_kind_t kind;
+      if (!profile_flag || !femu_profile_parse(femu_slice_from_cstr(profile_flag), &kind)) {
+        fprintf(stderr, "error: --profile expects strict or emulator\n");
+        return 2;
+      }
+      femu_profile_set(&default_profile, kind);
+      femu_profile_set_production_exact(&default_profile, false);
     } else if (strcmp(argv[i], "--only") == 0) {
       if (i + 1 == argc) {
         fprintf(stderr, "error: --only needs a list\n");
@@ -1855,6 +1865,7 @@ static int cmd_up(int argc, char **argv) {
   owned->hosting.given = selection.given;
   owned->hosting.named = selection.hosting;
   uint32_t config_plan = cli_config_plan(config_path != NULL, firebase_json_flag != NULL, owned->no_config_discovery);
+  femu_config_cli_profile = profile_flag;
   if (config_plan == CLI_CONFIG_EXPLICIT) {
     if (!femu_config_load_cli(config_path, &owned->config, print_config_note, (void *)(uintptr_t)config_path, NULL, NULL)) {
       up_owned_free(owned);
@@ -1867,6 +1878,7 @@ static int cmd_up(int argc, char **argv) {
     }
     if (config_path != NULL) owned->config_discovered = true;
   }
+  femu_config_cli_profile = NULL;
   if (!femu_cli_apply_limits(&owned->config)) {
     up_owned_free(owned);
     return 1;
@@ -1910,7 +1922,8 @@ static int cmd_up(int argc, char **argv) {
     while (product_id < (size_t)FEMU_PRODUCT_COUNT && strcmp(argv[i], k_product_port_flags[product_id]) != 0) {
       product_id++;
     }
-    if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--firebase-json") == 0) && i + 1 < argc) {
+    if (!strncmp(argv[i], "--profile=", 10)) continue;
+    if ((strcmp(argv[i], "--profile") == 0 || strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--firebase-json") == 0) && i + 1 < argc) {
       ++i; /* applied above */
     } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
       continue; /* applied above */

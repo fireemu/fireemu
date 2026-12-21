@@ -836,6 +836,9 @@ static bool read_path(cfg_ctx_t *c, const char *name, const femu_json_val_t *v, 
 
 /* --- Sections --- */
 
+/* CLIの起動時に指定された値を、各サービスの設定を読む前に適用する。 */
+_Thread_local const char *femu_config_cli_profile;
+
 static bool read_profile(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *v = member(root, "profile");
@@ -852,6 +855,12 @@ static bool read_profile(cfg_ctx_t *c, const femu_json_val_t *root) {
       debug_quote(v->u.str_val, quoted, sizeof(quoted));
       return cfg_fail(c, "unknown profile %s", quoted);
     }
+    femu_profile_set(p, kind);
+    femu_profile_set_production_exact(p, false);
+  }
+  if (femu_config_cli_profile) {
+    femu_profile_kind_t kind;
+    if (!femu_profile_parse(femu_slice_from_cstr(femu_config_cli_profile), &kind)) return cfg_fail(c, "invalid --profile");
     femu_profile_set(p, kind);
     femu_profile_set_production_exact(p, false);
   }
@@ -3062,6 +3071,10 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
     if (!key_in(key, k_top_level, COUNT_OF(k_top_level))) {
       char quoted[160];
       debug_quote(key, quoted, sizeof(quoted));
+      static const char *const sections[] = {"emulators", "firestore", "functions", "database", "hosting", "storage",
+                                             "dataconnect", "extensions"};
+      if (key_in(key, sections, COUNT_OF(sections)))
+        return cfg_fail(c, "unknown config key %s (hint: if this is a firebase.json file, pass --firebase-json instead of --config)", quoted);
       return cfg_fail(c, "unknown config key %s", quoted);
     }
   }
