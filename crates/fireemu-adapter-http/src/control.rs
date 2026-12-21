@@ -1122,7 +1122,14 @@ pub fn handle_with(
             };
             match LoadedRules::from_source(source) {
                 Ok(loaded) => match state.rules.replace_loaded(loaded) {
-                    Ok(_) => ok(json!({"loaded": true})),
+                    Ok(_) => {
+                        state
+                            .runtime_database_rules
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(|key, _| !key.ends_with("/databases/(default)"));
+                        ok(json!({"loaded": true}))
+                    }
                     Err(_) => error(500, "INTERNAL"),
                 },
                 Err(e) => error(400, &format!("INVALID_ARGUMENT : rules do not parse: {e}")),
@@ -1131,7 +1138,14 @@ pub fn handle_with(
         ("DELETE", "/v1/rules") => {
             let _admitted = state.barrier.as_ref().map(|b| b.admit());
             match state.rules.clear() {
-                Ok(_) => ok(json!({"loaded": false})),
+                Ok(_) => {
+                    state
+                        .runtime_database_rules
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|key, _| !key.ends_with("/databases/(default)"));
+                    ok(json!({"loaded": false}))
+                }
                 Err(_) => error(500, "INTERNAL"),
             }
         }

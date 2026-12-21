@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.7] - 2026-12-21
+
+### Fixed
+
+- Clear per-project `(default)` Firestore Security Rules overrides when `PUT /v1/rules` or `DELETE /v1/rules` updates or removes the default release, ensuring deleted releases refuse client requests with `PERMISSION_DENIED` under the `strict` profile.
+
 ## [0.80.6] - 2026-12-21
 
 ### Fixed
