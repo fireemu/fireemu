@@ -8,6 +8,24 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-21
+
+### Added
+
+- Configurable daemon concurrency limits in `fireemu.toml` / `fireemu.config.json` (`[daemon]` `maxConnections`, `h2MaxConcurrentStreams`, `maxActiveTransactions`) and environment variable overrides (`FIREEMU_MAX_CONNECTIONS`, `FIREEMU_H2_MAX_CONCURRENT_STREAMS`, `FIREEMU_MAX_ACTIVE_TRANSACTIONS`), with `fireemu config show` and JSON schema support.
+
+### Changed
+
+- Converted four fixed-capacity runtime tables to lazily allocated, dynamically grown heap arrays (reducing idle RSS by ~13.7%): Firestore active transactions (default 4,096, max 16,384), per-project Firestore Security Rulesets (max 4,096), Storage resumable uploads (max 4,096, with dynamically grown XML multipart part tables), and Functions concurrent HTTP proxies (max 1,024).
+- Raised per-product port default concurrent connections from 64 to 256 with idle HTTP/1 keep-alive eviction.
+- Cached B-tree subtree byte weight in `femu_cow_btree`, added selective FPB2 field decoding, `__name__` cursor range bounds (PAL-proved), and per-row gRPC encode arena reuse for faster Firestore writes, queries, and aggregations with lower peak RSS.
+
+### Fixed
+
+- Raise `RLIMIT_NOFILE` at CLI startup on POSIX and evict idle keep-alive connections (with backoff when unrecoverable) on `EMFILE`/`ENFILE`/slot exhaustion, fixing the busy-loop hang under high parallel load on macOS.
+- Align `strict` Auth ID token `aud`/`iss` with explicit target projects (including token refresh), and accept project-scoped signed ID tokens across Firestore, Cloud Storage, and Realtime Database while still rejecting mismatched audiences.
+- Reject empty MFA enrollment IDs on `accounts/mfaEnrollment:withdraw` under the `strict` profile.
+
 ## [1.0.0-rc.2] - 2026-12-21
 
 ### Fixed
