@@ -1574,6 +1574,11 @@ static femu_svc_err_t fs_admit_database(femu_services_t *svc, femu_slice_t proj,
   bool implicit = svc->profile.implicit_database_creation;
   bool declared = valid && !implicit && fs_database_exists_unprompted(svc, db);
   if (!femu_fs_database_available(valid, declared, implicit, false, false)) {
+    bool first = false;
+    if (valid && svc->profile.kind == FEMU_PROFILE_STRICT &&
+        femu_btree_upsert(&svc->fs_noted_databases, db, femu_slice_from_cstr(""), &first) == FEMU_STORE_OK && first) {
+      fprintf(stderr, "note: firestore: strict refuses undeclared database '%.*s' as production does. Declare it in the firebase.json firestore array or use --profile emulator.\n", (int)db.len, (const char *)db.ptr);
+    }
     return fs_record_error(svc, FEMU_SVC_ERR_NOT_FOUND, fs_unknown_database_text(arena, proj, db));
   }
   return FEMU_SVC_OK;

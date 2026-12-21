@@ -50,6 +50,14 @@ static inline size_t femu_auth_token_start(_array const uint8_t *token, size_t l
   return i;
 }
 
+/* A whitespace-only token has no first byte. */
+static inline bool femu_auth_json_prefix(_array const uint8_t *token, size_t length, size_t start)
+  _requires(length <= token._length)
+  _ensures(return == (start < length && token[start] == 123))
+{
+  return start < length && token[start] == 123U;
+}
+
 /* Strings are borrowed, integers are rendered and all other kinds lack an identifier. */
 static inline uint32_t femu_auth_custom_uid(uint32_t kind)
   _ensures(return == (kind == 4 ? 1 : (kind == 2 ? 2 : 0)))

@@ -1111,7 +1111,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
       "export const replayCall = call(async () => ({ ok: true }), { consumeAppCheckToken: true });\n"
       "export const onTopic = async () => {};\n"
       "onTopic.__femuTrigger = { generation: 2, trigger: { type: 'pubsub', topic: 'demo-topic' } };\n"
-      "export const onTick = async () => {};\n"
+      "import { writeFileSync } from 'node:fs'; export const onTick = async () => { writeFileSync(new URL('tick', import.meta.url), 'ok'); };\n"
       "onTick.__femuTrigger = { generation: 2, trigger: { type: 'schedule', schedule: 'every 5 minutes' } };\n"
       "export const onTask = async (req, res) => { res.status(204).end(); };\n"
       "onTask.__femuTrigger = { generation: 2, trigger: { type: 'tasks' } };\n"
@@ -1345,6 +1345,36 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
   CHECK(g_cov_fnrt_head_state.calls == 2);
 
   femu_server_destroy(&srv);
+  char marker[256];
+  snprintf(marker, sizeof(marker), "%s/tick", fn_dir);
+  CHECK(unlink(marker) == 0 || errno == ENOENT);
+  for (int mode = 0; mode < 4; mode++) {
+    femu_profile_t profile;
+    femu_profile_set(&profile, mode ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_profile_set_production_exact(&profile, mode == 3);
+    cfg.profile = &profile;
+    cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled = mode == 2;
+    CHECK(femu_server_init(&srv, &cfg));
+    if (mode < 2) {
+      cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "GET", scheduled_paths[1], NULL, NULL, g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+      CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 405U);
+    }
+    for (size_t i = 0; i < 2; i++) {
+      CHECK(access(marker, F_OK) != 0 && errno == ENOENT);
+      cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", scheduled_paths[i], NULL, "{}", g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+      if (mode < 2 && i == 1) {
+        CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 200U);
+        CHECK(strstr(g_cov_fnrt_resp, "Content-Length: 0") && !*cov_fnrt_body(g_cov_fnrt_resp));
+        for (int step = 0; step < 2000 && access(marker, F_OK); step++) (void)femu_server_step(&srv, 1);
+        CHECK(unlink(marker) == 0);
+      } else {
+        CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 404U);
+        const char *keys = strstr(cov_fnrt_body(g_cov_fnrt_resp), "valid functions are: ");
+        CHECK(keys && (strstr(keys, "us-central1-onTick-0") != NULL) == (mode < 2));
+      }
+    }
+    femu_server_destroy(&srv);
+  }
   cov_fnrt_rm_rf(fn_dir);
 }
 

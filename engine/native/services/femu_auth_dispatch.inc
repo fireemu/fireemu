@@ -4407,7 +4407,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     const femu_json_val_t *joob = femu_json_object_get(&jb, femu_slice_from_cstr("oobCode"));
     const femu_json_val_t *session_token = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
     bool session_update = svc->profile.kind == FEMU_PROFILE_STRICT && session_token != NULL && session_token->kind != FEMU_JSON_NULL;
-    if (!session_update && joob != NULL && joob->kind == FEMU_JSON_STRING && joob->u.str_val.len > 0U) {
+    if (!admin_bypass && jb.kind == FEMU_JSON_OBJECT && jb.u.object_val.count == 0U) {
+      return auth_reply_invalid(arena, "INVALID_REQ_TYPE : Unsupported request parameters.", out_status, out_reason, out_content_type, out_body);
+    }
+    if (joob != NULL && joob->kind == FEMU_JSON_STRING && joob->u.str_val.len == 0U) {
+      return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
+    }
+    if (!session_update && joob != NULL && joob->kind == FEMU_JSON_STRING) {
       femu_slice_t okey = auth_oob_key(arena, joob->u.str_val);
       femu_slice_t oref;
       uint8_t o_state = 0U, o_kind = 0U;
