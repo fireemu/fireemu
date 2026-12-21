@@ -42,7 +42,7 @@
           version = cargoToml.workspace.package.version;
           # Kept in sync with ui/pnpm-lock.yaml by scripts/flake-contract.rb.
           # Refresh with `scripts/update-flake-pnpm-hash.sh` whenever ui/pnpm-lock.yaml changes.
-          pnpmLockSha256 = "db8e0f90d58d698dc04a494c9620e8ec0cb846808e8ae2e8a58c2eb19e094446";
+          pnpmLockSha256 = "5619891eb8539a2fee8944a0da76e95a1c5c4921d2c9cca78229acdf5e78d628";
 
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           rustPlatform = pkgs.makeRustPlatform {
@@ -75,7 +75,7 @@
               inherit (finalAttrs) pname version src;
               pnpm = pkgs.pnpm_10;
               fetcherVersion = 5;
-              hash = "sha256-cKc9gBRs0B9jArTYcNWo76QD78tN7S287wHszpyLxcI=";
+              hash = "sha256-eWCtJdDyvRqm5lnEcmDR9ZwQRkTYLRkjJ58RFBX9s1I=";
             };
 
             nativeBuildInputs = [
