@@ -772,6 +772,15 @@ static FEMU_TEST_NOINLINE void test_wiring_1_storage_refusals(void) {
     w1_open(&x, strict != 0);
     w1_spec_t s = w1_good();
     const char *good = w1_token(&x, &s);
+    s.issuer = s.audience = "proj-b";
+    const char *worker = w1_bearer(&x, &s);
+    const char *doc = "/v1/projects/proj-b/databases/(default)/documents/c/a";
+    CHECK(sac_req(&x.e, "PATCH", doc, "", "Bearer owner", "{\"fields\":{}}") == 200U);
+    CHECK(w1_firestore(&x, doc, worker) == 200U);
+    CHECK(w1_firestore(&x, W1_DOC, worker) == (strict ? 403U : 401U));
+    CHECK(w1_storage(&x, "POST", "/v0/b/proj-b.appspot.com/o", "name=f.txt", "Bearer owner", "x") == 200U);
+    CHECK(w1_storage(&x, "GET", "/v0/b/proj-b.appspot.com/o/f.txt", "", worker, "") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", worker, "") == (strict ? 403U : 401U));
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", good), "") == 200U);
 
     s = w1_good();

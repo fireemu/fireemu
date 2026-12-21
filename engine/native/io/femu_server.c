@@ -5354,7 +5354,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
 
 /* `product_slot` is `1 +` the product port's index, `0` for the shared ports. The shared ports hold at most
  * `shared_max_conns` connections together and each product port its own quota, so long-lived product connections
- * never take the shared ports' slots. A connection past its port's quota is accepted and closed at once. */
+ * never take the shared ports' slots. At quota, only an idle connection of the same port can make room. */
 static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool is_functions_port,
                        bool is_storage_port, uint8_t product_slot, size_t hosting_slot) {
   const femu_product_ops_t *ops = product_slot != 0U ? srv->product_ops[product_slot - 1U] : NULL;
@@ -5393,7 +5393,12 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
                     c->paused_fn_proxy || c->paused_await_idle || c->paused_reentrant || c->deferred_control ||
                     c->hosting_remaining || c->is_websocket || c->rc_stream_active || webchannel_input_paused(c) ||
                     c->wc_discard_remaining || c->wc_resume_pending || c->close_after_write || c->close_draining ||
-                    c->peer_eof || c->h2_continuation_sid || c->h2_active_rest_stream || c->product;
+                    c->peer_eof || c->h2_continuation_sid || c->h2_active_rest_stream || c->large_output;
+        if (!busy && c->product) {
+          femu_product_conn_mode_t mode;
+          femu_conn_ref_t ref = {(uint32_t)i, c->gen};
+          busy = !femu_product_conn_mode(srv, ref, &mode) || mode != FEMU_PRODUCT_CONN_HTTP1;
+        }
         for (size_t j = 0; !busy && j < c->h2_stream_slots; ++j) busy = c->h2_streams[j].active;
         if (!srv_idle_precedes(busy, oldest != NULL, c->last_activity_ms, oldest ? oldest->last_activity_ms : 0U)) continue;
 #ifndef _WIN32

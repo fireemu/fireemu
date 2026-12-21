@@ -1419,6 +1419,8 @@ static bool se_adopt_claims(se_ctx_t *c, const femu_json_val_t *token_claims) {
   return true;
 }
 
+static bool st_default_bucket_project(femu_slice_t bucket, femu_slice_t *out_proj);
+
 /* The caller a token names where a token is verified: every session that signs its tokens
  * (`auth.idTokenSigning: session-rsa`), and the strict profile's unsigned session (reference `storage.rs`
  * `principal_or_message` 2684-2801; `jwt.rs` `verify_for_project`, `mock_fallback`), in the reference's order:
@@ -1447,15 +1449,19 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
     return se_refuse_token(c, &verified);
   }
   femu_slice_t owner = se_owner_project(c, NULL);
+  /* An explicit bucket assignment takes precedence over the conventional default bucket name. */
+  bool inferred = signs && c->gate_bucket.len &&
+                  (!svc->storage_bucket_project || !svc->storage_bucket_project(svc->storage_bucket_project_ctx, c->gate_bucket)) &&
+                  st_default_bucket_project(c->gate_bucket, &owner) && !femu_session_is_named(svc, owner);
   bool foreign = se_foreign_audience(&verified.claims, owner);
   if (c->strict && foreign) {
     (void)se_prod_err(c, 403U, "Permission denied.");
     return false;
   }
-  /* The tenant, the claims and the account are judged against the store of the bucket's project (`store_for`): the
-   * daemon's for its own buckets, a named session's own for its buckets, and none for any other project's (no token
-   * is verified there: the daemon's accounts never stand in for another project's). */
-  bool has_store = femu_slice_eq(owner, svc->project_id) || femu_session_is_named(svc, owner);
+  /* Named sessions retain their own accounts. A signed token for an unregistered default bucket
+   * uses the shared store only after the audience matches. Explicit assignments without a store
+   * keep their existing refusal. */
+  bool has_store = (inferred && !foreign) || femu_slice_eq(owner, svc->project_id) || femu_session_is_named(svc, owner);
   femu_services_t *scoped = (femu_services_t *)(uintptr_t)svc;
   femu_session_store_scope_t store;
   if (!femu_session_store_enter(scoped, owner, c->arena, &store)) {

@@ -261,7 +261,7 @@ typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 
 /* --- Storage Resumable Upload Session State (`/v0` `X-Goog-Upload-*` & GCS `Content-Range`) --- */
 
-#define FEMU_MAX_STORAGE_UPLOADS              32U
+#define FEMU_MAX_STORAGE_UPLOADS              256U
 #define FEMU_STORAGE_MAX_NOTED_BUCKETS        32U  /* Undeclared buckets noted once each, then one suppression line */
 #define FEMU_STORAGE_NOTED_BUCKET_CAP         224U /* A bucket name (at most 222 bytes) and its NUL */
 #define FEMU_MAX_STORAGE_OBJ_BYTES            (16ULL * 1024ULL * 1024ULL)

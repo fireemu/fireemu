@@ -1618,8 +1618,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_data_type(void)
   s2_close(&s);
 }
 
-/* Every session slot is searched when a session is addressed under another bucket: the last of the 32 a server
- * holds, finalized, refuses a chunk with the 400 of a finalized session, and an unknown id stays a 404. */
+/* Every session slot is searched when a session is addressed under another bucket: the last slot, once finalized, refuses a chunk with the 400 of a finalized session, and an unknown id stays a 404. */
 static FEMU_TEST_NOINLINE void test_strict_storage5_last_session_slot(void) {
   s2_env_t s;
   s5_open(&s, true, SS_ALLOW_ALL);

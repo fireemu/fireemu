@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "femu_bearer.h"
+#include "femu_session_scope.h"
 #include "femu_crypto.h"
 #include "femu_product_port.h"
 #include "femu_functions_runtime.h"
@@ -193,17 +194,15 @@ static bool is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena) {
  * without leeway, issue and sign-in times not in the future, the session epoch), then its account (it exists, is
  * not disabled, and the token is not older than a revocation); failing that, while unsigned ID tokens are allowed and
  * the session issues no signed ones, the SDK's exact mock token naming this project's audience and a subject
- * (`mock_fallback`). Only the daemon's project has accounts here; the instance of another project verifies none of its
- * tokens (registered sessions of other projects are not routed). A tenant's token is no user here (the reference verifies it against that tenant's accounts; this
- * build does not route it, so it refuses). */
+ * (`mock_fallback`). */
 static bool verify_id_token_strict(rtdb_server_t *server, femu_slice_t token, femu_slice_t project, femu_i128_t now,
                                    femu_arena_t *arena) {
   femu_services_t *svc = &server->srv->services;
   femu_slice_t uid;
   femu_json_val_t claims;
-  /* The accounts are the daemon's project's (the reference's `store_for` of another project answers the default
-   * store, whose issuer and audience are the daemon's, so a token of that project verifies against nothing). */
-  if (femu_slice_eq(project, svc->project_id) &&
+  /* A session signature binds an unregistered instance to its project. Never reuse the default account store for a named session. */
+  if ((femu_slice_eq(project, svc->project_id) ||
+       (femu_bearer_session_signs(svc) && !femu_session_is_named(svc, project))) &&
       femu_auth_verify_callable_token(svc, project, token, now, arena, &uid, &claims)) {
     return true;
   }

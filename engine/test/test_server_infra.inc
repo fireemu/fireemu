@@ -1,3 +1,4 @@
+#include "femu_firestore_admin.h"
 /* The shared server scaffolding later products build on: product ports (`femu_product_port.h`), the WebSocket codec
    (`femu_ws.h`), long-lived HTTP/1 answers, routed gRPC streams (`femu_server.h`), and the configurable limits.
    test/test_main.c includes this file; each suite here is listed in FEMU_TEST_SUITES_SERVER_INFRA and in
@@ -1025,7 +1026,13 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   /* Keep all peers connected until the CLI-sized pool has accepted them. */
   si_config(&cfg, NULL);
   cfg.max_conns = FEMU_CLI_MAX_CONNS;
+  cfg.h2_max_concurrent_streams = FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT;
+  CHECK(cfg.max_conns >= 1024U && cfg.h2_max_concurrent_streams >= 256U);
+  CHECK(FEMU_FS_MAX_COMPOSITE_INDEXES >= 1000U && FEMU_MAX_ACTIVE_TX >= 256U);
+  CHECK(FEMU_FS_MAX_DATABASE_RULESETS >= 256U && FEMU_PRODUCT_DEFAULT_MAX_CONNS >= 256U);
+  CHECK(FEMU_FN_MAX_HTTP_PROXIES >= 128U && FEMU_MAX_STORAGE_UPLOADS >= 256U);
   CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.shared_max_conns >= 1024U && srv.h2_max_streams >= 256U);
   int clients[48];
   for (size_t i = 0; i < 48U; i++) {
     clients[i] = m7_connect_loopback(srv.bound_firestore_port);
@@ -2322,10 +2329,13 @@ static FEMU_TEST_NOINLINE void test_server_infra_conn_limits(void) {
   close(s2);
   for (int i = 0; i < 20; i++) (void)femu_server_step(&srv, 1);
   int p5 = si_connect(&srv);
-  CHECK(ms_pump_until_closed(&srv, p5));
+  CHECK(ms_pump_until_closed(&srv, p2));
+  CHECK(g_si.closes == 2 && femu_product_port_conn_count(&srv, 0U) == 2U);
+  si_ask(&srv, p5, "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);
+  CHECK(!closed);
   close(p5);
   femu_server_destroy(&srv);
-  CHECK(g_si.closes == 3);
+  CHECK(g_si.closes == 4);
   close(p2);
   close(p4);
   close(s1);

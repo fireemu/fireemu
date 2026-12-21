@@ -12,7 +12,9 @@ typedef struct {
 typedef struct {
   char initiated[40];
   const char *storage_class;
-  se_mpu_part_t parts[10001];
+  /* Index zero is the sentinel used when validating the first part. */
+  size_t slots;
+  se_mpu_part_t parts[];
 } se_mpu_t;
 
 static bool mpu_bad(se_ctx_t *c, const char *code) {
@@ -153,13 +155,15 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (se_apply_patch(c, &check, doc, SE_PATCH_UPLOAD))
     return mpu_bad(c, se_metadata_budget_size(&check) > SE_MAX_CUSTOM_METADATA_BYTES ? "MetadataTooLarge" : "InvalidArgument");
   femu_storage_upload_t *u = se_open_session(c, true, bucket, name, ct, meta);
-  if (!u || !mpu_has_room(c->svc->retained_upload_bytes, sizeof(se_mpu_t), FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES) ||
-      !(u->buf = calloc(1, sizeof(se_mpu_t)))) {
+  const size_t initial = sizeof(se_mpu_t) + sizeof(se_mpu_part_t);
+  if (!u || !mpu_has_room(c->svc->retained_upload_bytes, initial, FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES) ||
+      !(u->buf = calloc(1, initial))) {
     if (u)
       storage_free_upload_slot(c->svc, u);
     return se_xml_error_text(c, 503, "SlowDown", "Too many active uploads.", NULL);
   }
-  u->cap = sizeof(se_mpu_t);
+  u->cap = initial;
+  ((se_mpu_t *)u->buf)->slots = 1U;
   c->svc->retained_upload_bytes += u->cap;
   u->upload_id[0] = 'x';
   ((se_mpu_t *)u->buf)->storage_class = storage_class;
@@ -216,6 +220,21 @@ static bool mpu_put(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t raw) {
   femu_svc_hex(digest, 16U, (uint8_t *)part.tag + 1U);
   part.tag[33] = '"';
   part.tag[34] = '\0';
+  /* Allocate only through the largest part seen, within the shared upload budget. */
+  size_t slots = ((se_mpu_t *)u->buf)->slots;
+  if (n >= slots) {
+    size_t next = femu_storage_upload_capacity(slots, (size_t)n + 1U, 10001U);
+    size_t delta = (next - slots) * sizeof(se_mpu_part_t);
+    if (!mpu_has_room(c->svc->retained_upload_bytes, delta, FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES))
+      return se_xml_error_text(c, 503, "SlowDown", "Too many active uploads.", NULL);
+    se_mpu_t *grown = realloc(u->buf, u->cap + delta);
+    if (!grown) return se_oom(c);
+    memset(grown->parts + slots, 0, delta);
+    grown->slots = next;
+    u->buf = (uint8_t *)grown;
+    u->cap += delta;
+    c->svc->retained_upload_bytes += delta;
+  }
   if (!femu_storage_spill_budget_admits(c->svc->retained_upload_spill_bytes, bytes.len) ||
       (!u->spill && !(u->spill = se_blob_open())))
     return mpu_spill_refusal(c);
@@ -306,6 +325,7 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
       return mpu_bad(c, "InvalidPart");
     if (!femu_mpu_follows(prev, n, store->parts[prev].length))
       return mpu_bad(c, n <= prev ? "InvalidPartOrder" : "InvalidArgument");
+    if (n >= store->slots) return mpu_bad(c, "InvalidPart");
     se_mpu_part_t *part = &store->parts[n];
     if (!part->tag[0] || !mpu_match(tag, part->tag))
       return mpu_bad(c, "InvalidPart");
@@ -398,7 +418,7 @@ static bool mpu_list_parts(se_ctx_t *c, femu_storage_upload_t *u, const se_list_
   se_mpu_part_t *parts = ((se_mpu_t *)u->buf)->parts;
   size_t end = marker, count = 0;
   bool more = false;
-  for (size_t n = marker + 1; n <= 10000; n++) {
+  for (size_t n = marker + 1; n < ((se_mpu_t *)u->buf)->slots; n++) {
     int step = mpu_page_step(parts[n].tag[0] != 0, count, max);
     if (step == MPU_SKIP_PART) continue;
     if (step == MPU_MORE_PARTS) {

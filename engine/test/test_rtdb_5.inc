@@ -902,7 +902,7 @@ static void rt5_sign_up(femu_server_t *srv, char *out, size_t cap) {
 
 /* `token` (an unsigned ID token the daemon issued for `demo-test`) with its issuer and audience naming `project`
    instead, every other claim (the subject, the times, the session epoch) kept; `out` holds it. */
-static void rt5_retarget(const char *token, const char *project, char *out, size_t cap) {
+static void rt5_retarget(const femu_services_t *svc, const char *token, const char *project, char *out, size_t cap) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 64U * 1024U));
   femu_slice_t claims, head, body;
@@ -921,6 +921,15 @@ static void rt5_retarget(const char *token, const char *project, char *out, size
     *at = '\0';
     CHECK((size_t)snprintf(text, sizeof(text), "%s%s%s", in, to[k], at + strlen(k_from[k])) < sizeof(text));
     snprintf(in, sizeof(in), "%s", text);
+  }
+  if (svc != NULL) {
+    femu_slice_t signed_token;
+    CHECK(auth_encode_session_jwt(svc, true, femu_slice_from_cstr(in), &arena, &signed_token));
+    CHECK(signed_token.len < cap);
+    memcpy(out, signed_token.ptr, signed_token.len);
+    out[signed_token.len] = 0;
+    femu_arena_destroy(&arena);
+    return;
   }
   CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"none\",\"typ\":\"JWT\"}"), &arena, &head) == FEMU_CRYPTO_OK);
   CHECK(femu_base64url_encode(femu_slice_from_cstr(in), &arena, &body) == FEMU_CRYPTO_OK);
@@ -982,11 +991,11 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_server(void) {
       /* The account exists in the daemon's project; a token naming another project's instance is no user of it, nor
          of that project (the reference verifies it against the default store, whose project is the daemon's). */
       static char forged[4096];
-      rt5_retarget(token, "evil", forged, sizeof(forged));
+      rt5_retarget(NULL, token, "evil", forged, sizeof(forged));
       snprintf(target, sizeof(target), "/a.json?ns=evil-default-rtdb&auth=%s", forged);
       CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 401U);
       /* The same claims re-encoded for the daemon's own project still name the account (the control). */
-      rt5_retarget(token, "demo-test", forged, sizeof(forged));
+      rt5_retarget(NULL, token, "demo-test", forged, sizeof(forged));
       snprintf(target, sizeof(target), "/a.json?ns=demo-test&auth=%s", forged);
       CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 200U);
       snprintf(target, sizeof(target), "/a.json?ns=demo-test-default-rtdb&auth=%s", forged);
@@ -1002,6 +1011,23 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_server(void) {
     /* The namespace list is the owner's under strict. */
     CHECK(rt5_port_get(&srv, "/.inspect/databases.json", NULL, resp, sizeof(resp)) == 401U);
     CHECK(rt5_port_get(&srv, "/.inspect/databases.json", "Authorization: Bearer owner\r\n", resp, sizeof(resp)) == 200U);
+    femu_server_destroy(&srv);
+  }
+
+  for (int strict = 0; strict <= 1; ++strict) {
+    rt5_daemon(&srv, &p, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, true);
+    rt5_sign_up(&srv, token, sizeof(token));
+    static char worker[4096];
+    rt5_retarget(&srv.services, token, "proj-b", worker, sizeof(worker));
+    const char *rules = "{\"rules\":{\".read\":\"auth != null\"}}";
+    for (int match = 0; match <= 1; ++match) {
+      const char *ns = match ? "proj-b-default-rtdb" : "demo-test";
+      snprintf(target, sizeof(target), "/.settings/rules.json?ns=%s", ns);
+      CHECK(rt5_status_of(s3_send(&srv, srv.bound_product_port[FEMU_PRODUCT_DATABASE], "PUT", target, RT5_OWNER "\r\n",
+                                  rules, strlen(rules), resp, sizeof(resp))) == 200U);
+      snprintf(target, sizeof(target), "/a.json?ns=%s&auth=%s", ns, worker);
+      CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == (match ? 200U : 401U));
+    }
     femu_server_destroy(&srv);
   }
 

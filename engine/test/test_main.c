@@ -12242,7 +12242,7 @@ static FEMU_TEST_NOINLINE void test_m6_r4_review_regressions(void) {
     /* Terminal transition (`FINAL`) MUST release BOTH chunk buffer AND metadata JSON (`retained_upload_bytes == 0`)! */
     CHECK(svc.retained_upload_bytes == 0U);
   }
-  /* After 33 completed uploads across 32 slots, slot 0 was recycled with a fresh `upload_id`,
+  /* After completing one more upload than there are slots, slot 0 was recycled with a fresh `upload_id`,
    * so querying `first_evicted_uid` MUST return `404 Not Found`! */
   char evicted_q[128];
   snprintf(evicted_q, sizeof(evicted_q), "name=slot-0.txt&upload_id=%s&upload_protocol=resumable", first_evicted_uid);
@@ -26961,6 +26961,14 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   snprintf(part, sizeof(part), "%s&partNumber=10001", query);
   CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "invalid") == 400U);
   snprintf(part, sizeof(part), "%s&partNumber=2", query);
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL,
+                "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber><ETag>x</ETag></Part></CompleteMultipartUpload>") == 400U);
+  CHECK(sp_body_has(&w, "<Code>InvalidPart</Code>"));
+  size_t retained_before_growth = svc.retained_upload_bytes;
+  svc.retained_upload_bytes = FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES;
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "old") == 503U);
+  CHECK(svc.retained_upload_bytes == FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES && svc.retained_upload_spill_bytes == 0U);
+  svc.retained_upload_bytes = retained_before_growth;
   svc.profile.storage_max_object_bytes = 3;
   CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "long") == 400U);
   CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "old") == 200U);
@@ -27097,7 +27105,7 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   CHECK(!sp_body_has(&w, "<Upload>"));
   CHECK(sp_text(&w, "GET", "/bucket1", "uploads&delimiter=/&max-uploads=1", NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "<NextKeyMarker>a/</NextKeyMarker>") && sp_body_has(&w, "<IsTruncated>true</IsTruncated>"));
-  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=z&max-uploads=30", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=z&max-uploads=1000", NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "<IsTruncated>false</IsTruncated>"));
   const char *ids[FEMU_MAX_STORAGE_UPLOADS];
   size_t count = 0;

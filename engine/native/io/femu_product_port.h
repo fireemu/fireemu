@@ -31,7 +31,7 @@
 #include "femu_ws.h"
 
 /* Defaults the ops' zero values stand for (reference `fireemu-adapter-database/src/server.rs` `ServerConfig`). */
-#define FEMU_PRODUCT_DEFAULT_MAX_CONNS 64U
+#define FEMU_PRODUCT_DEFAULT_MAX_CONNS 256U
 #define FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES (16U * 1024U * 1024U)
 #define FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE (16U * 1024U * 1024U)
 #define FEMU_PRODUCT_DEFAULT_HEADER_TIMEOUT_MS 30000U
