@@ -199,7 +199,7 @@ struct femu_btree_node {
   uint64_t prefixes[FEMU_BTREE_MAX_KEYS];
   femu_btree_kv_t *keys[FEMU_BTREE_MAX_KEYS];
   femu_btree_node_t *children[FEMU_BTREE_MAX_KEYS + 1U];
-  /* femu_btree_weight_sum's cache: the sum of `weight_fn` over this subtree, valid while `weight_fn` is set. A node
+  /* femu_btree_weight_sum's cache: the sum of `weight_fn` over this subtree, invalid when both fields are zero. A node
    * is not changed once shared; the in-place writes of an unshared path clear it along that path. */
   femu_btree_weight_fn weight_fn;
   uint64_t weight;
@@ -431,11 +431,16 @@ static uint32_t internal_child_index(const femu_btree_node_t *node,
 }
 
 static uint64_t node_weight(femu_btree_node_t *n, uint64_t (*weight)(femu_slice_t key, femu_slice_t val)) {
-  if (n->weight_fn == weight) return n->weight;
+  if (n->weight_fn == weight && (weight != NULL || n->weight != 0U)) return n->weight;
   uint64_t sum = 0U;
   uint32_t c = (uint32_t)n->count;
   if (n->is_leaf) {
-    for (uint32_t i = 0U; i < c; i++) sum = femu_btree_sat_add(sum, weight(kv_key_slice(n->keys[i]), kv_val_slice(n->keys[i])));
+    for (uint32_t i = 0U; i < c; i++) {
+      const femu_btree_kv_t *kv = n->keys[i];
+      uint64_t bytes = weight ? weight(kv_key_slice(kv), kv_val_slice(kv))
+                              : femu_btree_sat_add(kv->key_len, kv->val_len);
+      sum = femu_btree_sat_add(sum, bytes);
+    }
   } else {
     for (uint32_t i = 0U; i <= c; i++) sum = femu_btree_sat_add(sum, node_weight(n->children[i], weight));
   }
@@ -766,7 +771,10 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
   }
 
   if (all_unique && (exact || cur->count < FEMU_BTREE_MAX_KEYS)) {
-    for (uint32_t i = 0U; i < path_len; i++) path[i]->weight_fn = NULL; /* the path's sums change */
+    for (uint32_t i = 0U; i < path_len; i++) {
+      path[i]->weight_fn = NULL;
+      path[i]->weight = 0U;
+    }
   }
 
   if (all_unique && exact) {

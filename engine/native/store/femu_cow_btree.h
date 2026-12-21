@@ -139,6 +139,7 @@ typedef uint64_t (*femu_btree_weight_fn)(femu_slice_t key, femu_slice_t val);
  * for the last `weight` asked, and a write rebuilds only the nodes on its path (a copy-on-write write makes new nodes;
  * an in-place write forgets the sums on its path), so after the first call a sum costs O(MAX_KEYS * height) per
  * write since the last one. Snapshots and forks share the nodes, and their sums with them. */
+/* NULL counts key and value bytes, excluding attachments. */
 uint64_t femu_btree_weight_sum(const femu_cow_btree_t *tree, femu_btree_weight_fn weight);
 
 void femu_btree_init(femu_cow_btree_t *tree);

@@ -480,6 +480,7 @@ static uint64_t history_live_bytes(const femu_cow_btree_t *tree, femu_slice_t pr
 static bool history_fits_live_budget(const femu_services_t *svc, const femu_cow_btree_t *candidate_tree,
                                      femu_slice_t project, femu_slice_t database) {
   if (!svc || !svc->history_bytes) return true;
+  if (femu_svc_live_fits(svc->history_bytes, femu_btree_weight_sum(candidate_tree, NULL))) return true;
   return femu_svc_live_fits(svc->history_bytes, history_live_bytes(candidate_tree, project, database, svc->history_bytes));
 }
 
@@ -562,14 +563,21 @@ static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *it
   history_drop_from(svc, item, item->pending_keep);
   fs_timeline_add_history(svc, item, svc->firestore_store, commit_ns);
   if (svc->history_bytes) {
-    uint64_t live = history_live_bytes(svc->firestore_store, item->project, item->database, svc->history_bytes);
-    uint64_t remaining = femu_svc_remaining_bytes(svc->history_bytes, live);
-    for (size_t age = 1; age < item->history_count; age++) {
-      femu_tx_history_entry_t *entry = history_back(item, age);
-      if (!entry || !entry->valid) break;
-      if (!femu_svc_charge_retired(remaining, entry->retired_bytes, &remaining)) {
+    /* The whole tree bounds every namespace. Retry with the exact range before dropping any history. */
+    uint64_t live = femu_btree_weight_sum(svc->firestore_store, NULL);
+    for (unsigned pass = 0U; pass < 2U; pass++) {
+      uint64_t remaining = femu_svc_remaining_bytes(svc->history_bytes, live);
+      size_t age = 1U;
+      for (; age < item->history_count; age++) {
+        femu_tx_history_entry_t *entry = history_back(item, age);
+        if (!entry || !entry->valid) return;
+        if (!femu_svc_charge_retired(remaining, entry->retired_bytes, &remaining)) break;
+      }
+      if (age >= item->history_count) return;
+      if (pass == 0U) {
+        live = history_live_bytes(svc->firestore_store, item->project, item->database, svc->history_bytes);
+      } else {
         history_drop_from(svc, item, age);
-        break;
       }
     }
   }

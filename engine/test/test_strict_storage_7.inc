@@ -970,6 +970,20 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_cache_matches_scan(voi
   static const char *const k_prefixes[] = {"obj/", "ver/", "obj", "ob/", "upl/", "verx", "o", ""};
   femu_cow_btree_t tree, fork;
   femu_btree_init(&tree);
+  /* Switching weight functions and overwriting an unshared leaf must invalidate the cached byte count. */
+  femu_slice_t probe = femu_slice_from_cstr("key");
+  CHECK(femu_btree_weight_sum(&tree, NULL) == 0U);
+  CHECK(femu_btree_upsert(&tree, probe, femu_slice_from_cstr("one"), NULL) == FEMU_STORE_OK);
+  CHECK(femu_btree_weight_sum(&tree, NULL) == 6U);
+  CHECK(femu_storage_quota_stored_bytes(&tree) == 0U);
+  CHECK(femu_btree_weight_sum(&tree, NULL) == 6U);
+  CHECK(femu_btree_upsert(&tree, probe, femu_slice_from_cstr("four"), NULL) == FEMU_STORE_OK);
+  CHECK(femu_btree_weight_sum(&tree, NULL) == 7U);
+  femu_btree_fork_view(&tree, &fork);
+  CHECK(femu_btree_remove(&tree, probe, NULL) == FEMU_STORE_OK);
+  CHECK(femu_btree_weight_sum(&tree, NULL) == 0U);
+  CHECK(femu_btree_weight_sum(&fork, NULL) == 7U);
+  femu_btree_destroy(&fork);
   for (unsigned step = 0U; step < 6000U; step++) {
     uint64_t r = s7_next();
     char key[32], val[64];

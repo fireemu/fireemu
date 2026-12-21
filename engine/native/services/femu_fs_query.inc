@@ -171,6 +171,7 @@ typedef struct {
   const femu_structured_query_t *q;
   const femu_query_order_t *eff_orders;
   size_t eff_order_count;
+  femu_slice_t start_key, end_key;
   query_cand_t *cands;
   size_t count;
   size_t cap;
@@ -289,6 +290,16 @@ static bool doc_matches_collection_scope(const femu_doc_path_view_t *vw,
   return femu_fs_query_scope(all_descendants, start, collection_id.len, femu_slice_eq(col, collection_id));
 }
 
+static bool cursor_allows_key(femu_slice_t doc_skey,
+                              femu_slice_t cur_skey,
+                              bool is_start,
+                              bool before) {
+  /* `cur_skey` may be a prefix of `doc_skey` when cursor specifies fewer columns than `eff_orders` */
+  size_t pfx = femu_fs_query_cursor_prefix(doc_skey.len, cur_skey.len);
+  int c = pfx > 0U ? memcmp(doc_skey.ptr, cur_skey.ptr, pfx) : 0;
+  return femu_fs_query_cursor_allows(c, is_start, before);
+}
+
 static bool query_scan_visit_cb(femu_slice_t key, femu_slice_t val, void *user_ctx) {
   query_scan_ctx_t *ctx = (query_scan_ctx_t *)user_ctx;
   femu_doc_path_view_t vw;
@@ -327,6 +338,11 @@ static bool query_scan_visit_cb(femu_slice_t key, femu_slice_t val, void *user_c
     return true; /* Missing ordered field -> excluded */
   }
 
+  if (ctx->q->start_at.present &&
+      !cursor_allows_key(skey, ctx->start_key, true, ctx->q->start_at.before)) return true;
+  if (ctx->q->end_at.present &&
+      !cursor_allows_key(skey, ctx->end_key, false, ctx->q->end_at.before)) return true;
+
   if (ctx->count >= ctx->cap) {
     size_t ncap = femu_fs_query_grow(ctx->cap, SIZE_MAX / sizeof(query_cand_t));
     if (ncap == 0U) {
@@ -357,16 +373,6 @@ static int cmp_query_path(const void *a, const void *b) {
   const query_cand_t *ca = (const query_cand_t *)a;
   const query_cand_t *cb = (const query_cand_t *)b;
   return femu_fs_path_order_bytes(ca->doc.name.ptr, ca->doc.name.len, cb->doc.name.ptr, cb->doc.name.len);
-}
-
-static bool cursor_allows_key(femu_slice_t doc_skey,
-                              femu_slice_t cur_skey,
-                              bool is_start,
-                              bool before) {
-  /* `cur_skey` may be a prefix of `doc_skey` when cursor specifies fewer columns than `eff_orders` */
-  size_t pfx = femu_fs_query_cursor_prefix(doc_skey.len, cur_skey.len);
-  int c = pfx > 0U ? memcmp(doc_skey.ptr, cur_skey.ptr, pfx) : 0;
-  return femu_fs_query_cursor_allows(c, is_start, before);
 }
 
 /* Returns `true` iff `v` is an `Int64` or `Double` that shares an identical Firestore canonical
@@ -2131,6 +2137,8 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   sctx.collection_id = query->collection_id;
   sctx.all_descendants = query->all_descendants;
   sctx.q = query;
+  sctx.start_key = start_key;
+  sctx.end_key = end_key;
   sctx.eff_orders = eff_orders;
   sctx.eff_order_count = eff_cnt;
 
@@ -2169,14 +2177,6 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   size_t skipped = 0U;
   size_t staged_cnt = 0U;
   for (size_t i = 0U; i < sctx.count; i++) {
-    if (query->start_at.present &&
-        !cursor_allows_key(sctx.cands[i].composite_sort_key, start_key, true, query->start_at.before)) {
-      continue;
-    }
-    if (query->end_at.present &&
-        !cursor_allows_key(sctx.cands[i].composite_sort_key, end_key, false, query->end_at.before)) {
-      continue;
-    }
     uint32_t window = femu_fs_query_window(skipped, query->offset, staged_cnt, query->has_limit,
                                            query->has_limit ? query->limit : 0U);
     if (window == 1U) {
