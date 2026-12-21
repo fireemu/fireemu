@@ -1328,7 +1328,12 @@ static void missing(request *r) {
     memcpy(out, path + at, stop - at);
     out += stop - at;
     at = stop;
-    if (stop < len) out = stpcpy(out, entities[hosting_html_escape(path[stop])]);
+    if (stop < len) {
+      const char *ent = entities[hosting_html_escape(path[stop])];
+      size_t elen = strlen(ent);
+      memcpy(out, ent, elen);
+      out += elen;
+    }
   }
   strcpy(out, "</pre>\n</body>\n</html>\n");
   message(r, 404, "text/html; charset=utf-8", body);
