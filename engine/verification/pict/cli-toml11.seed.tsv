@@ -1,0 +1,5 @@
+Spacing	Tail	Key	Layout
+oneLine	plain	bare	root
+oneLine	comma	bare	root
+comment	comma	hex	nested
+crlf	plain	literal	section

@@ -1,0 +1,6 @@
+Route: json_list, json_object, json_download, json_bucket, short_list, short_root, short_bucket, short_bucket_patch, json_copy, short_acl_insert, short_acl_delete, json_upload, json_object_patch, form_upload, fb_list, fb_object, xml_get, fb_root, not_implemented, xml_delete
+Evidence: none, origin, sec_fetch_site, sec_fetch_dest, referer, cookie, all
+SecFetchMode: absent, cors
+ClientCredential: absent, firebase
+Host: ipv4_loopback, localhost, foreign, absent
+ServerRequests: loopback, capability

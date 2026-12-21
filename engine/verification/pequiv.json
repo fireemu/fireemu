@@ -1,0 +1,768 @@
+{
+  "schema_version": 1,
+  "suite": "fireemu-simd-equiv",
+  "base_dir": "..",
+  "builds": {
+    "first_non_ascii16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_non_ascii16",
+      "target": "arm64-apple-macos14"
+    },
+    "first_non_ascii16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_non_ascii16",
+      "target": "x86_64-apple-macos14"
+    },
+    "first_non_ascii16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_non_ascii16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "first_non_ascii16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_non_ascii16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "first_zero16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_zero16",
+      "target": "arm64-apple-macos14"
+    },
+    "first_zero16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_zero16",
+      "target": "x86_64-apple-macos14"
+    },
+    "first_zero16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_zero16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "first_zero16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_zero16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "first_zero_or_slash16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_zero_or_slash16",
+      "target": "arm64-apple-macos14"
+    },
+    "first_zero_or_slash16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_zero_or_slash16",
+      "target": "x86_64-apple-macos14"
+    },
+    "first_zero_or_slash16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_zero_or_slash16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "first_zero_or_slash16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_zero_or_slash16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "first_json_special16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_json_special16",
+      "target": "arm64-apple-macos14"
+    },
+    "first_json_special16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_json_special16",
+      "target": "x86_64-apple-macos14"
+    },
+    "first_json_special16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_json_special16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "first_json_special16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_json_special16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_non_ascii16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_non_ascii16",
+      "target": "arm64-apple-macos14"
+    },
+    "any_non_ascii16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_non_ascii16",
+      "target": "x86_64-apple-macos14"
+    },
+    "any_non_ascii16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_non_ascii16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_non_ascii16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_non_ascii16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_zero16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_zero16",
+      "target": "arm64-apple-macos14"
+    },
+    "any_zero16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_zero16",
+      "target": "x86_64-apple-macos14"
+    },
+    "any_zero16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_zero16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_zero16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_zero16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_zero_or_slash16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_zero_or_slash16",
+      "target": "arm64-apple-macos14"
+    },
+    "any_zero_or_slash16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_zero_or_slash16",
+      "target": "x86_64-apple-macos14"
+    },
+    "any_zero_or_slash16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_zero_or_slash16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_zero_or_slash16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_zero_or_slash16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_json_special16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_json_special16",
+      "target": "arm64-apple-macos14"
+    },
+    "any_json_special16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_json_special16",
+      "target": "x86_64-apple-macos14"
+    },
+    "any_json_special16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_json_special16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_json_special16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_json_special16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_strict_ctl16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_strict_ctl16",
+      "target": "arm64-apple-macos14"
+    },
+    "any_strict_ctl16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_strict_ctl16",
+      "target": "x86_64-apple-macos14"
+    },
+    "any_strict_ctl16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_strict_ctl16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_strict_ctl16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_strict_ctl16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_header_ctl16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_header_ctl16",
+      "target": "arm64-apple-macos14"
+    },
+    "any_header_ctl16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_header_ctl16",
+      "target": "x86_64-apple-macos14"
+    },
+    "any_header_ctl16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_header_ctl16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_header_ctl16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_header_ctl16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_json_ascii_special16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_json_ascii_special16",
+      "target": "arm64-apple-macos14"
+    },
+    "any_json_ascii_special16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_json_ascii_special16",
+      "target": "x86_64-apple-macos14"
+    },
+    "any_json_ascii_special16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_json_ascii_special16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    },
+    "any_json_ascii_special16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_any_json_ascii_special16",
+      "target": "x86_64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
+    }
+  },
+  "checks": [
+    {
+      "name": "first_non_ascii16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_non_ascii16_neon"
+      },
+      "b": {
+        "build": "first_non_ascii16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_non_ascii16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_non_ascii16_sse2"
+      },
+      "b": {
+        "build": "first_non_ascii16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_non_ascii16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_non_ascii16_neon"
+      },
+      "b": {
+        "build": "first_non_ascii16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_zero16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_zero16_neon"
+      },
+      "b": {
+        "build": "first_zero16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_zero16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_zero16_sse2"
+      },
+      "b": {
+        "build": "first_zero16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_zero16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_zero16_neon"
+      },
+      "b": {
+        "build": "first_zero16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_zero_or_slash16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_zero_or_slash16_neon"
+      },
+      "b": {
+        "build": "first_zero_or_slash16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_zero_or_slash16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_zero_or_slash16_sse2"
+      },
+      "b": {
+        "build": "first_zero_or_slash16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_zero_or_slash16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_zero_or_slash16_neon"
+      },
+      "b": {
+        "build": "first_zero_or_slash16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_json_special16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_json_special16_neon"
+      },
+      "b": {
+        "build": "first_json_special16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_json_special16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_json_special16_sse2"
+      },
+      "b": {
+        "build": "first_json_special16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_json_special16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_json_special16_neon"
+      },
+      "b": {
+        "build": "first_json_special16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_non_ascii16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_non_ascii16_neon"
+      },
+      "b": {
+        "build": "any_non_ascii16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_non_ascii16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_non_ascii16_sse2"
+      },
+      "b": {
+        "build": "any_non_ascii16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_non_ascii16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_non_ascii16_neon"
+      },
+      "b": {
+        "build": "any_non_ascii16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_zero16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_zero16_neon"
+      },
+      "b": {
+        "build": "any_zero16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_zero16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_zero16_sse2"
+      },
+      "b": {
+        "build": "any_zero16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_zero16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_zero16_neon"
+      },
+      "b": {
+        "build": "any_zero16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_zero_or_slash16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_zero_or_slash16_neon"
+      },
+      "b": {
+        "build": "any_zero_or_slash16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_zero_or_slash16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_zero_or_slash16_sse2"
+      },
+      "b": {
+        "build": "any_zero_or_slash16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_zero_or_slash16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_zero_or_slash16_neon"
+      },
+      "b": {
+        "build": "any_zero_or_slash16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_json_special16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_json_special16_neon"
+      },
+      "b": {
+        "build": "any_json_special16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_json_special16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_json_special16_sse2"
+      },
+      "b": {
+        "build": "any_json_special16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_json_special16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_json_special16_neon"
+      },
+      "b": {
+        "build": "any_json_special16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_strict_ctl16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_strict_ctl16_neon"
+      },
+      "b": {
+        "build": "any_strict_ctl16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_strict_ctl16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_strict_ctl16_sse2"
+      },
+      "b": {
+        "build": "any_strict_ctl16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_strict_ctl16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_strict_ctl16_neon"
+      },
+      "b": {
+        "build": "any_strict_ctl16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_header_ctl16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_header_ctl16_neon"
+      },
+      "b": {
+        "build": "any_header_ctl16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_header_ctl16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_header_ctl16_sse2"
+      },
+      "b": {
+        "build": "any_header_ctl16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_header_ctl16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_header_ctl16_neon"
+      },
+      "b": {
+        "build": "any_header_ctl16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_json_ascii_special16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_json_ascii_special16_neon"
+      },
+      "b": {
+        "build": "any_json_ascii_special16_scalar"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_json_ascii_special16 sse2=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_json_ascii_special16_sse2"
+      },
+      "b": {
+        "build": "any_json_ascii_special16_scalar_x86"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "any_json_ascii_special16 neon=sse2",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "any_json_ascii_special16_neon"
+      },
+      "b": {
+        "build": "any_json_ascii_special16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    }
+  ]
+}

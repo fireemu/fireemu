@@ -1,0 +1,4 @@
+# pict-order: 3
+Method: GET, DELETE, PATCH, POST, PUT
+Root: Bare, Slash
+Profile: emulator, strict

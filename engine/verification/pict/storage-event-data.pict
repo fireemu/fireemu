@@ -1,0 +1,9 @@
+Profile: strict, emulator
+Upload: media, multipart, resumable, split
+Disposition: absent, attachment, empty, x
+Name: plain, path, unicode
+Versioning: disabled, enabled
+Text: absent, empty, filled, mixed, cache, encoding, language
+IF [Upload] = "media" THEN [Disposition] = "absent";
+IF [Versioning] = "enabled" THEN [Profile] = "strict";
+IF [Upload] = "media" THEN [Text] = "absent";

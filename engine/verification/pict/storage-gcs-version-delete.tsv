@@ -1,0 +1,10 @@
+Profile	Flag	Target
+Emulator	Enabled	Archived
+Emulator	Disabled	Archived
+Strict	Enabled	Archived
+Emulator	Enabled	Invalid
+Emulator	Disabled	Live
+Strict	Disabled	Invalid
+Strict	Enabled	Live
+Emulator	Enabled	Missing
+Strict	Disabled	Missing

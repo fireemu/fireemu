@@ -1,0 +1,15 @@
+Database	Segments	Markers	Key	Values	Index	Scope
+equal	five	valid	both	same	present	child
+equal	seven	valid	duplicate	different	fallback	shadow
+other	five	valid	left	different	present	parent
+shorter	five	valid	right	same	present	missing
+empty	five	valid	neither	same	fallback	outside
+noreq	five	valid	both	different	fallback	child
+shortreq	five	valid	duplicate	same	present	shadow
+equal	zero	valid	both	same	present	child
+equal	four	valid	both	different	present	parent
+equal	six	valid	both	different	present	shadow
+equal	five	prefix	both	same	present	child
+equal	five	suffix	both	same	present	child
+equal	five	shorter	both	same	present	child
+equal	five	longer	both	same	present	child

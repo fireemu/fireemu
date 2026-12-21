@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Endpoint: start, end, both
+Order: implicit_name, explicit_n, inequality_n
+Arity: empty, one, two, three

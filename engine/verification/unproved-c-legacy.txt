@@ -1,0 +1,1 @@
+# Functions without a proof that were there when scripts/check-proved-c.py began (2026-12-17). Only --prune changes this list.

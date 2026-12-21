@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Case: full, partial, mismatch, beyond, reversed, overflow, unit, escaped
+Phase: empty, active
+IF [Case] IN {"full", "partial"} THEN [Phase] = "active";

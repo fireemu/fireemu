@@ -1,0 +1,11 @@
+Profile	Record	Content
+Emulator	Current	Default
+Emulator	Current	Empty
+Strict	Current	Empty
+Emulator	Legacy	Empty
+Strict	Legacy	Default
+Strict	Archived	Empty
+Strict	Archived	Normal
+Strict	Archived	Default
+Emulator	Legacy	Normal
+Emulator	Current	Normal

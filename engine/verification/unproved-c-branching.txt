@@ -1,0 +1,12 @@
+# Excused functions that branch more than glue does (scripts/check-proved-c.py, GLUE_BRANCHES) yet call no proved function and no CBMC harness calls them, from before that was checked (2026-12-18). It only shrinks: extract their decisions into proved kernels, then run check-proved-c.py --prune.
+native/hosting/femu_hosting_config.c	femu_hosting_validate
+native/hosting/femu_hosting_config.c	hosting_rules
+native/hosting/femu_hosting_config.c	hosting_site
+native/io/femu_firebase_json.c	femu_firebase_json_load_selected
+native/io/femu_firebase_json.c	femu_firebase_json_parse_selected
+native/io/femu_hub.c	femu_hub_live_suite
+native/io/femu_server.c	femu_server_report_bind
+native/io/femu_server.c	open_hub
+native/io/femu_server.c	open_listeners
+native/io/femu_server.c	open_logging
+native/services/femu_auth_custom_attributes.h	femu_auth_read_attributes

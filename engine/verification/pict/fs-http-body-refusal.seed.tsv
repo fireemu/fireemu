@@ -1,0 +1,8 @@
+Profile	Expect	Arrival	Outcome	Size	Route
+strict	no	split	complete	large	commit
+emulator	no	coalesced	complete	boundary	query
+strict	yes	head	timeout	boundary	commit
+emulator	yes	split	eof	large	query
+strict	no	head	reset	boundary	commit
+strict	no	split	early	large	query
+strict	no	split	waiting	large	commit

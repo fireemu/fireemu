@@ -1,0 +1,7 @@
+Field	Value	Index	Profile
+projectId	missing	0	strict
+appId	missing	0	emulator
+appId	null	1	strict
+appId	boolean	10	emulator
+projectNumber	number	10	strict
+projectId	object	1	emulator

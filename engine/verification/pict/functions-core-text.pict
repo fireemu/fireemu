@@ -1,0 +1,4 @@
+Capacity: 0, 1, 2, 8, 21, 46, 64
+Position: start, middle, last
+Source: empty, single, short, embedded, long
+Unsigned: zero, nine, ten, hundred, high, maximum

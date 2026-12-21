@@ -1,0 +1,9 @@
+Profile: emulator, strict
+ProductionExact: false, true
+Totp: unset, reveal_only_false, empty, custom
+RevealCodes: default, true, false
+
+IF [ProductionExact] = "true" THEN [Profile] = "strict";
+IF [Totp] = "unset" THEN [RevealCodes] = "default";
+IF [Totp] = "reveal_only_false" THEN [RevealCodes] = "false";
+IF [Totp] = "empty" THEN [RevealCodes] = "default";

@@ -1,0 +1,4 @@
+Service: pubsub, database
+Enabled: on, off
+Method: GET, PUT, POST, PATCH, DELETE
+Input: valid, malformed, unknown

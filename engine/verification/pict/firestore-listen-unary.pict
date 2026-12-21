@@ -1,0 +1,8 @@
+Transport: webchannel, grpc
+Profile: emulator, strict
+Operator: IS_NULL, IS_NAN, IS_NOT_NULL, IS_NOT_NAN
+Encoding: name, number
+Field: simple, nested
+Initial: null, nan, ordinary, missing
+Order: implicit, ascending
+IF [Transport] = "grpc" THEN [Encoding] = "number";

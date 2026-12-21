@@ -1,0 +1,7 @@
+Kind: TypeError, String, Object
+Validation: Valid, Syntax, Zone, Range
+Path: Absent, Present
+Collect: No, Yes
+Reference: None, Malformed, Incomplete
+Size: Short, Limit, Oversize
+Members: None, One, Many

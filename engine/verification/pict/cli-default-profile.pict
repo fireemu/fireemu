@@ -1,0 +1,5 @@
+Source: None, JSON, TOML
+Profile: Omitted, Emulator, Strict
+Exact: Omitted, False, True
+
+IF [Source] = "None" THEN [Profile] = "Omitted" AND [Exact] = "Omitted";

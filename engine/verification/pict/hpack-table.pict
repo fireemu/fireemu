@@ -1,0 +1,4 @@
+# Each literal x:a or x:b consumes 34 bytes (RFC 7541 section 4.1).
+Capacity: 1, 2
+DuplicateMethod: none, before, after
+Index: 62, 63, 64

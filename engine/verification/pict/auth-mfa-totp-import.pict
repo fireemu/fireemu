@@ -1,0 +1,7 @@
+Profile: Strict, Emulator
+Factor: Phone, Totp, TotpPublic, Mixed, TotpLower, TotpBad, TotpPhone
+Metadata: Omitted, Empty, Null, Fraction, Offset
+Order: Single, Chronological, Tied
+IF [Factor] = "TotpPublic" THEN [Order] = "Single";
+IF [Factor] = "Mixed" THEN [Order] <> "Single";
+IF [Factor] IN {"TotpLower", "TotpBad", "TotpPhone"} THEN [Order] = "Single";

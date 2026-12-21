@@ -1,0 +1,5 @@
+Queue: Work, Other
+Position: First, Second, Third
+Phase: Held, Released
+
+IF [Queue] = "Other" THEN [Position] = "First";

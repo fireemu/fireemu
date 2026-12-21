@@ -1,0 +1,11 @@
+Depth	Empty	Event
+0	1	open
+1	1	value
+1	0	value
+1	1	close
+1	0	close
+2	0	open
+6	0	close
+1073741822	1	open
+1073741823	0	value
+1073741823	0	close

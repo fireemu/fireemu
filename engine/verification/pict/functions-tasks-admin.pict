@@ -1,0 +1,4 @@
+Profile: Emulator, Strict
+State: Pending, Missing, Completed
+Queue: Local, Foreign
+IF [Queue] = "Foreign" THEN [State] = "Missing";

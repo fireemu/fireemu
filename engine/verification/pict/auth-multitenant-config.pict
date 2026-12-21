@@ -1,0 +1,5 @@
+Profile: emulator, strict
+ProductionExact: unset, false, true
+AllowTenants: unset, null_obj, empty_obj, true, false
+
+IF [ProductionExact] = "true" THEN [Profile] = "strict";

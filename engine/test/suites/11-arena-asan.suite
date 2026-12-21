@@ -1,0 +1,7 @@
+# Arena ASan mode: verifies out-of-bounds reads/writes around allocations and accesses after rewind abort under ASan (test/test_arena_asan.inc).
+test_arena_asan_mode
+test_arena_asan_pict
+test_arena_asan_rewinds
+test_arena_asan_many_blocks
+test_arena_asan_grpc_error_text
+test_arena_asan_child

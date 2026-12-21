@@ -1,0 +1,5 @@
+Profile: strict, emulator
+API: rest, grpc
+Creation: configured, default
+Point: before, equal, after
+First: beforeAdvance, afterAdvance

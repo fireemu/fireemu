@@ -1,0 +1,7 @@
+Profile	Count	Account	Input
+strict	five	new	valid
+strict	six	new	valid
+emulator	six	overwrite	valid
+strict	six	new	missing_email
+emulator	six	overwrite	unverified
+strict	six	new	invalid_phone

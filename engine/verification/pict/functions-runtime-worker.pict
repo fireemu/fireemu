@@ -1,0 +1,11 @@
+Used: Empty, Short, Full, Max
+Cursor: Start, Middle, End, Past
+Payload: Empty, Short, Full, Max
+Prefix: Partial, Ready, Invalid
+Member: Missing, Present, Tail
+Alive: No, Yes
+Mode: Shared, Isolated, Python, Reload
+Status: Startup, Failure, Ack, Rejected
+
+IF [Used] = "Empty" THEN [Cursor] <> "Middle";
+IF [Used] = "Max" THEN [Cursor] <> "Past";

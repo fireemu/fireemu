@@ -1,0 +1,13 @@
+Profile	Selection	Port	Dotenv	Environment
+strict	selected	default	absent	ordinary
+emulator	selected	default	fixture	ordinary
+strict	excluded	default	absent	ordinary
+emulator	excluded	default	absent	ordinary
+strict	excluded	cli_auto	fixture	ordinary
+emulator	selected	cli_auto	absent	ordinary
+strict	selected	firebase_auto	fixture	ordinary
+emulator	excluded	firebase_auto	absent	ordinary
+strict	selected	cli_override	absent	ordinary
+emulator	selected	cli_override	fixture	ordinary
+strict	selected	cli_auto	absent	maximum
+strict	excluded	cli_override	fixture	ordinary

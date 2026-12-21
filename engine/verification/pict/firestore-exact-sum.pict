@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Order: ASCENDING, DESCENDING
+Values: PositiveCancel, NegativeCancel, FinalTie, FinalOverflow, MixedPrefix, NonNumeric, Empty, InRange

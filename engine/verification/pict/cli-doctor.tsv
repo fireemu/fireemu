@@ -1,0 +1,14 @@
+Mode	Node	Runner
+offline	default	valid
+offline	missing	valid
+offline	bad	valid
+offline	volta	valid
+offline	default	truncated
+invalid	missing	truncated
+remote	bad	truncated
+remote	volta	truncated
+remote	default	valid
+remote	missing	valid
+invalid	volta	valid
+invalid	bad	truncated
+invalid	default	truncated

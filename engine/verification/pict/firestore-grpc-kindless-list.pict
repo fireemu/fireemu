@@ -1,0 +1,4 @@
+Profile: Strict, Emulator
+Parent: Root, Existing, Missing, Empty, Prefix
+Collection: Omitted, Empty, Named
+Options: Default, Page, NameAsc, NameDesc, FieldOrder, ShowMissing, ShowOrder, Mask

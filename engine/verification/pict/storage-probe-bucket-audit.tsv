@@ -1,0 +1,8 @@
+Corpus	Observations	Supervisor
+Recorded	RustMatch	ExpectedFailure
+Recorded	OfficialValue	ExpectedFailure
+Recorded	OtherRow	ExpectedFailure
+OtherValue	RustMatch	ExpectedFailure
+Recorded	RustMatch	OtherExit
+OtherValue	OfficialValue	OtherExit
+OtherValue	OtherRow	OtherExit

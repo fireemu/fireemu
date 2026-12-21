@@ -1,0 +1,8 @@
+Capacity	Append	Limit	Prior	Query	Plus
+Empty	None	Pointer	Ready	Empty	Space
+Small	Fit	Address	Ready	Pairs	Space
+Small	Grow	Pointer	Ready	Escaped	Literal
+Half	Grow	Pointer	Ready	Invalid	Space
+Full	Overflow	Address	Ready	Overflow	Literal
+Full	None	Address	Failed	Separators	Space
+Empty	Grow	Address	Ready	Max	Literal

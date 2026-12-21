@@ -1,0 +1,12 @@
+# PICT model for auth.tenants, auth.multiTenant.allowTenants, and auth.tenantIdFormat.
+Profile: strict, emulator
+ProductionExact: omit, false, true
+AllowTenants: omit, true, false
+IdFormat: omit, readable, generated
+Tenants: none, empty, readable_one, generated_one
+
+IF [ProductionExact] = "true" THEN [Profile] = "strict";
+IF [Tenants] = "readable_one" THEN [IdFormat] <> "generated";
+IF [Tenants] = "readable_one" AND [ProductionExact] = "true" THEN [IdFormat] = "readable";
+IF [Profile] = "strict" AND [Tenants] IN {"readable_one", "generated_one"} THEN [AllowTenants] <> "false";
+IF [Profile] = "strict" AND [ProductionExact] = "true" AND [Tenants] IN {"readable_one", "generated_one"} THEN [AllowTenants] = "true";

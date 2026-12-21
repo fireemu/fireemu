@@ -1,0 +1,10 @@
+Operation: Get, BatchGet, ListDocuments, ListCollectionIds, RunQuery, AggCount, AggSum, AggAvg, AggMixed, ExplainPlanQuery, ExplainAnalyzeQuery, ExplainPlanAgg, ExplainAnalyzeAgg, Listen, NoopCommitEmpty, NoopCommitVerify, NoopCommitSameUpdate
+Transport: REST, gRPC
+Transaction: None, ReadOnly, ReadWrite, NewReadOnly, NewReadWrite
+Profile: emulator, strict
+
+IF [Operation] = "Listen" THEN [Transport] = "gRPC" AND [Transaction] = "None";
+IF [Operation] = "ListCollectionIds" THEN [Transaction] = "None";
+IF [Operation] IN {"Get", "ListDocuments"} THEN [Transaction] IN {"None", "ReadOnly", "ReadWrite"};
+IF [Operation] = "NoopCommitEmpty" THEN [Transaction] IN {"None", "ReadOnly", "ReadWrite"};
+IF [Operation] IN {"NoopCommitVerify", "NoopCommitSameUpdate"} THEN [Transaction] IN {"None", "ReadWrite"};

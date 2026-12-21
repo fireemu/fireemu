@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Mask: none, whole, leaf, unknown, empty
+Member: signIn, emailPrivacy, permissions, domains, policy, quota, mfa, stored, blocking
+Value: valid, wrongType, outOfRange, nullOrAbsent

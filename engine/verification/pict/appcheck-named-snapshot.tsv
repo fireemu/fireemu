@@ -1,0 +1,6 @@
+Captured	Change	Restore
+Empty	Add	Success
+Registered	Delete	Success
+Registered	Add	EntropyFailure
+Empty	Add	EntropyFailure
+Registered	Delete	EntropyFailure

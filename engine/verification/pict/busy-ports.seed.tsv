@@ -1,0 +1,10 @@
+Service	Fault	Port	Host	Locator
+storage	busy	named	v4	none
+firestore	busy	named	v4	live
+auth	busy_two	named	v4	none
+hosting	busy_run	default	v4	none
+eventarc	busy	default	v4	none
+tasks	busy_run	default	v4	none
+logging	busy	default	v4	none
+hub	busy	default	v4	none
+firestore	none	default	v4	none

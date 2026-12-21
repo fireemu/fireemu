@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Field: ttlSweepIntervalSeconds, maxVersionsPerPath, maxBytes
+Bound: low, min, max, high, fractional

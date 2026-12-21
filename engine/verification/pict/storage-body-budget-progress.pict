@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Framing: chunk_boundary, chunk_partial, headers_only
+Release: finish, disconnect, refuse
+IF [Release] = "refuse" THEN [Framing] = "chunk_partial";

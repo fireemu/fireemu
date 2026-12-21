@@ -1,0 +1,9 @@
+Strict: No, Yes
+Period: Empty, Equal, Borrow, Positive
+Last: Zero, Carry, Full, Maximum
+Sweep: Initial, Forward, Reverse
+Cursor: Future, Current, Past
+Oldest: Available, Spent, Tied, ExhaustedTie
+Method: Get, Post, Unknown
+Tail: Empty, Bare, Slash, Name
+Size: Thin, Exact, Larger, Maximum

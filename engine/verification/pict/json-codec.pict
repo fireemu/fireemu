@@ -1,0 +1,4 @@
+TopShape: scalar_only, array_mix, object_unique_keys, object_duplicate_keys
+StringClass: ascii_short_zerocopy, ascii_long_simd_zerocopy, multibyte_utf8_zerocopy, basic_escapes, surrogate_pair_astral, lone_high_surrogate_err, lone_low_surrogate_err, raw_control_err
+NumberClass: zero, int64_min_max, int64_overflow_to_f64, fraction_and_exp, leading_zero_err, huge_exp_overflow_err
+DepthClass: shallow_2, exact_max_64, exceed_65_err

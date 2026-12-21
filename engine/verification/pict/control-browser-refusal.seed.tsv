@@ -1,0 +1,13 @@
+Endpoint	Browser	Credential
+observations	origin	missing
+observations	fetchSite	wrong
+observations	absent	missing
+observations	origin	valid
+defaultSnapshots	origin	missing
+defaultSnapshots	fetchSite	missing
+defaultSnapshots	origin	valid
+namedSnapshots	origin	missing
+namedSnapshots	origin	valid
+nestedObservations	origin	missing
+defaultRestore	fetchSite	missing
+namedRestore	origin	wrong

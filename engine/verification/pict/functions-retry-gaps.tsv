@@ -1,0 +1,9 @@
+Profile	Backoff	Queue
+strict	omitted	short
+strict	production	short
+exact	omitted	short
+exact	declared	short
+strict	production	long
+strict	declared	long
+exact	production	long
+strict	omitted	long

@@ -1,0 +1,8 @@
+Profile	Order	Missing
+Emulator	QuotedKey	Exclude
+Strict	QuotedKey	Exclude
+Emulator	Blank	Include
+Strict	Blank	Include
+Emulator	Empty	Include
+Strict	Empty	Include
+Strict	QuotedDesc	Exclude

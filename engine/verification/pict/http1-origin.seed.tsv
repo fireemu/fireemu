@@ -1,0 +1,6 @@
+Target	Storage	After
+absolute_query	enough	copy_clobber
+absolute_query	enough	reparse_other
+absolute_empty_query	enough	reparse_other
+absolute_query	none	as_parsed
+origin	none	as_parsed

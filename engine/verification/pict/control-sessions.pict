@@ -1,0 +1,8 @@
+# POST /v1/sessions (native/io/femu_control_sessions.c). The registry already holds the default session and one
+# session "demo-held" (project demo-held, bucket held-bucket, API key held-key) before each row.
+caller:      token, no_token, wrong_token, loopback_origin_token, loopback_origin_no_token, foreign_origin
+demo_prefix: required, not_required
+project:     demo_new, plain_new, missing, not_string, invalid, held, default_project
+name:        absent, valid, not_string, invalid, held, default_name
+buckets:     absent, not_array, empty, valid, own_default, not_string, invalid, held, other_default
+api_keys:    absent, not_array, empty, valid, not_string, invalid, held

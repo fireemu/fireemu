@@ -1,0 +1,5 @@
+grammar	body	prefix
+auth	object	plain
+auth	colon	plain
+event	duplicate	plain
+rtdb	invalidKey	crlf

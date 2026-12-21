@@ -1,0 +1,3 @@
+Profile: Emulator, Strict, Exact
+Attributes: Missing, Blank, Empty, Padded, Nested, Duplicate, Escapes, Unicode, Decimal, Exponent, Thousand, Over, EmptyName, Reserved, Malformed, Trailing, Array, Null, Object, Deep, TooDeep, Overflow, Expansion
+Position: Only, First, Last

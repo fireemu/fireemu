@@ -1,0 +1,3 @@
+Entry: Script, Raw
+Exit: Success, Error, Term, Kill
+Resource: None, Lease

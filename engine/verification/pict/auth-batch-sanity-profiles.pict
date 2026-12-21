@@ -1,0 +1,5 @@
+Profile: Emulator, Strict, Exact
+Member: displayName, photoUrl, email, localId, phoneNumber, customAttributes, emailVerified, disabled
+Value: Absent, Null, Empty, Nul, Del, C1, Space, Number, Text, At4096, At4097
+Prior: None, UidTaken, EmailTaken, Preflight, BadProvider, BadTime
+IF [Member] IN {"phoneNumber", "customAttributes", "emailVerified", "disabled"} THEN [Value] = "Number";

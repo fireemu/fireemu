@@ -1,0 +1,6 @@
+base: root, p, p-a, p-d, p-missing, p-a-priority
+entries: empty, one, siblings, five-hashed, nested-shared, overlap, null-delete, empties-node, priority-entry, priority-absent, value-entry, sv-timestamp, sv-increment, invalid-key, info-key, array-body, scalar-body, repeated-key
+print: none, pretty, silent, export
+etag: none, x-firebase-etag, if-match, if-none-match
+auth: none, owner, bearer-other, auth-user, auth-opaque
+profile: emulator-open, strict-open, strict-locked

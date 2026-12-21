@@ -1,0 +1,4 @@
+Profile: strict, exact, emulator
+Rows: one, pair, buckets, interleaved
+Quotes: basic, literal, mixed
+Methods: get, getpost, head

@@ -1,0 +1,11 @@
+Profile	Initial	Verb	Language	Encoding
+emulator	absent	PATCH	omitted	omitted
+emulator	absent	PATCH	empty	empty
+strict	text	PATCH	empty	empty
+strict	absent	PATCH	empty	omitted
+emulator	text	PATCH	omitted	empty
+emulator	empty	PATCH	omitted	omitted
+strict	empty	PATCH	null	text
+strict	empty	PATCH	text	null
+strict	empty	PUT	omitted	omitted
+emulator	text	PUT	empty	empty

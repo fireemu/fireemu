@@ -1,0 +1,28 @@
+[package]
+name = "conformance-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Reference oracles that replay the Rust fireemu code paths for differential conformance tests."
+
+[dependencies]
+# Pinned to the versions in the reference fireemu Cargo.lock (0.79.3) so the oracle parses exactly like the reference.
+toml = { version = "=0.9.12", default-features = false, features = ["parse", "serde", "display"] }
+toml_parser = "=1.1.5"
+toml_datetime = "=0.7.5"
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+# HTTP/2 framing and HPACK as the reference receives them (hyper's server uses h2 0.4.19); `unstable` exposes Codec.
+h2 = { version = "=0.4.19", features = ["unstable"] }
+http = "=1.5.0"
+bytes = "=1.12.1"
+tokio = { version = "=1.53.3", features = ["rt", "io-util"] }
+futures-util = { version = "=0.3.34", default-features = false }
+
+# The reference HTTP signer uses rsa's rand_core 0.6 interface.
+rand_chacha = "=0.3.1"
+rsa = "=0.9.10"
+
+[profile.release]
+codegen-units = 1
+
+[workspace]

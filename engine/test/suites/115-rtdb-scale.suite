@@ -1,0 +1,9 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Verifies processing time scales linearly on MiB-scale inputs for primary entry points (fails on quadratic growth).
+test_rtdb_scale_path
+test_rtdb_scale_query
+test_rtdb_scale_json
+test_rtdb_scale_body
+test_rtdb_scale_rules_file
+test_rtdb_scale_regex
+test_rtdb_scale_ws

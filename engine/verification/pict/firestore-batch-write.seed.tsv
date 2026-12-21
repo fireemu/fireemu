@@ -1,0 +1,13 @@
+Variant	Position	State
+missing-operation	middle	absent
+no-operation	middle	absent
+empty-field-name	middle	absent
+reserved-field-name	middle	absent
+undecodable-value	middle	absent
+bad-timestamp	middle	absent
+unknown-value-kind	middle	absent
+two-fields-bad-integer	middle	absent
+bad-integer	middle	absent
+competing-values	middle	absent
+precondition	middle	absent
+valid	middle	absent

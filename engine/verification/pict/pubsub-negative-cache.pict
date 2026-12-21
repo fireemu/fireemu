@@ -1,0 +1,4 @@
+Enabled: On, Off
+Prior: Miss, Seen
+Connection: Same, Other, Reopened
+Age: Fresh, Last, Expired

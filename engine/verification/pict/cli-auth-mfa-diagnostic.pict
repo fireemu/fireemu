@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Error: Time, Missing, Both
+Position: First, Second
+Activity: Valid, Invalid

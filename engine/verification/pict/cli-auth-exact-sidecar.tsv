@@ -1,0 +1,10 @@
+Origin	Destination	Publication
+Exact	Exact	Replace
+Strict	Strict	Fresh
+Emulator	Emulator	Fresh
+Exact	Strict	Fresh
+Strict	Exact	Replace
+Emulator	Exact	Fresh
+Strict	Emulator	Replace
+Exact	Emulator	Fresh
+Emulator	Strict	Replace

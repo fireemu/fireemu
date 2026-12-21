@@ -1,0 +1,7 @@
+Mode: parse, prefix, keys, claims, frame, replace, replaceAll, union, official, officialDeep, noting
+Shape: scalar, array, object, nested, dupKey, dupNull, valueWrapper, valueMixed, svMixed, priority, frame, authvar, claims
+Text: none, plain, escapes, multibyte, pair, loneHigh, loneLow, loneInKey, nulEscape, rawControl
+Number: none, int, i64Max, beyondI64, double, exponent, huge, underflow, leadingZero
+Layout: tight, spaced, trailingValue, trailingGarbage
+
+IF [Text] = "none" THEN [Number] <> "none";

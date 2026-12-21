@@ -1,0 +1,9 @@
+Profile	Dialect	Start	Continue	Framing	End
+strict	firebase	dedicated	shared	chunked	finalize
+emulator	firebase	shared	dedicated	length	finalize
+strict	gcs	shared	dedicated	length	finalize
+emulator	gcs	dedicated	shared	chunked	finalize
+strict	gcs	dedicated	shared	length	cancel
+emulator	gcs	dedicated	shared	chunked	cancel
+strict	gcs	shared	shared	chunked	finalize
+emulator	firebase	dedicated	shared	length	cancel

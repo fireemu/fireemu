@@ -1,0 +1,5 @@
+Text: ascii, empty, newline, nonascii, supplementary, high, low, malformed, short
+Cursor: increasing, same, earlier
+Issue: first, repeated
+Slots: open, collision, wrap, full
+Token: punct, ident, wrong, suffix, other

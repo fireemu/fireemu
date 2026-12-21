@@ -1,0 +1,10 @@
+Namespace	Validate	Match
+firebase	false	wildcard
+firebase	true	exact
+firebase-server	false	stale
+firebase-server	true	exact
+firebase	true	stale
+firebase-server	false	exact
+firebase	false	missing
+firebase-server	true	wildcard
+firebase-server	true	missing

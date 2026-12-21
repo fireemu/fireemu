@@ -1,0 +1,4 @@
+Profile: strict, emulator
+State: missing, found, empty
+Selector: latest, readTime
+Clock: fixed, advance

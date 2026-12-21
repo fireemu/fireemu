@@ -1,0 +1,7 @@
+Profile: emulator, strict
+Spelling: camel, proto
+Value: trueText, falseText, trueBool, falseBool, null, invalid, pipeline, read
+Other: absent, nullBefore, nullAfter, aliasTrue, aliasFalse, duplicateTrue, duplicateFalse
+Selector: none, past, future, historical, transactionMismatch, newMismatch, conflict
+IF [Selector] <> "none" THEN [Value] IN {"trueText","falseText","trueBool","falseBool"} AND [Other] = "absent";
+IF [Value] IN {"pipeline","read"} THEN [Other] IN {"nullBefore","nullAfter"};

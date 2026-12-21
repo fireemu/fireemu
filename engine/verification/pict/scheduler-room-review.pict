@@ -1,0 +1,12 @@
+Scenario: latest-reject, watchdog-sweep, late-manual, shared-room, full-skip, full-reject, backlog-room
+Overlap: allow, skip, reject, skip-in-flight
+Phase: Running, Completing, Late, Initial, Full, Backlog
+Cap: 1, 2
+
+IF [Scenario] = "latest-reject" THEN [Overlap] = "reject" AND [Phase] = "Running" AND [Cap] = 2;
+IF [Scenario] = "watchdog-sweep" THEN [Overlap] = "skip-in-flight" AND [Phase] = "Completing" AND [Cap] = 2;
+IF [Scenario] = "late-manual" THEN [Overlap] = "reject" AND [Phase] = "Late" AND [Cap] = 1;
+IF [Scenario] = "shared-room" THEN [Overlap] = "allow" AND [Phase] = "Initial" AND [Cap] = 1;
+IF [Scenario] = "full-skip" THEN [Overlap] = "skip" AND [Phase] = "Full" AND [Cap] = 1;
+IF [Scenario] = "full-reject" THEN [Overlap] = "reject" AND [Phase] = "Full" AND [Cap] = 1;
+IF [Scenario] = "backlog-room" THEN [Overlap] = "allow" AND [Phase] = "Backlog" AND [Cap] = 1;

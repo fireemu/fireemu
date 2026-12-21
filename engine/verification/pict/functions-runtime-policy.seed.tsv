@@ -1,0 +1,10 @@
+Used	Append	Capacity	Charge	Work	Owner
+0	0	0	JSON	Empty	Same
+3	4	8	JSON	Running	Same
+3	5	8	JSON	Late	Same
+7	0	8	Retained	Both	Other
+8	1	8	JSON	Late	Other
+0	MAX	8	Retained	Empty	Other
+0	MAX1	MAX	Retained	Both	Same
+MAX1	0	MAX	JSON	Running	Other
+MAX1	1	MAX	JSON	Both	Same

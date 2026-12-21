@@ -1,0 +1,4 @@
+Page: handler, iframe, unknown
+Verb: GET, POST
+Key: given, absent, empty
+Provider: direct, encoded, absent, empty, mismatch, repeated, malformed, bare

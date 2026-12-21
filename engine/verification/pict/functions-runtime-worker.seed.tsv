@@ -1,0 +1,9 @@
+Used	Cursor	Payload	Prefix	Member	Alive	Mode	Status
+Empty	Start	Short	Ready	Missing	Yes	Shared	Startup
+Short	Middle	Full	Partial	Present	No	Isolated	Ack
+Full	End	Empty	Invalid	Tail	No	Python	Failure
+Max	Start	Short	Ready	Present	Yes	Reload	Rejected
+Max	End	Max	Ready	Tail	Yes	Python	Ack
+Short	Past	Max	Partial	Missing	No	Shared	Startup
+Full	Middle	Full	Ready	Present	Yes	Isolated	Failure
+Empty	Past	Empty	Invalid	Tail	No	Reload	Ack

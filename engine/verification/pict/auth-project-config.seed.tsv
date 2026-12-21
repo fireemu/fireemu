@@ -1,0 +1,5 @@
+Profile	Subject	Method
+emulator	registered	GET
+strict	registered	GET
+emulator	registered	PATCH
+strict	registered	PATCH

@@ -1,0 +1,12 @@
+Profile	API	Language	Encoding	Cache
+emulator	gcs	omitted	omitted	omitted
+emulator	gcs	empty	omitted	omitted
+emulator	gcs	omitted	empty	omitted
+emulator	gcs	omitted	omitted	empty
+emulator	gcs	empty	empty	empty
+strict	gcs	empty	empty	empty
+strict	firebase	empty	empty	empty
+emulator	firebase	empty	empty	empty
+strict	gcs	text	text	text
+emulator	firebase	text	text	text
+strict	gcs	omitted	omitted	single

@@ -1,0 +1,14 @@
+First	Other	Cap
+probe	20	2
+probe	15	2
+other	15	2
+probe	4	1
+probe	every10	1
+other	every10	4
+other	20	1
+other	4	4
+other	4	2
+probe	every10	2
+probe	20	4
+other	15	1
+probe	15	4

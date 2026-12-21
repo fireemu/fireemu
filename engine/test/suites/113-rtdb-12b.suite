@@ -1,0 +1,16 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+test_rtdb_12b_kernels
+test_rtdb_12b_messages
+test_rtdb_12b_case_tables
+test_rtdb_12b_reader_trees
+test_rtdb_12b_reader_grammar_digests
+test_rtdb_12b_observed_refusals
+test_rtdb_12b_guard_boundaries
+test_rtdb_12b_counts
+test_rtdb_12b_canonical_automata
+test_rtdb_12b_encoding
+test_rtdb_12b_deep_nesting
+test_rtdb_12b_limits
+test_rtdb_12b_oom
+test_rtdb_12b_golden
+test_rtdb_12b_product_regressions

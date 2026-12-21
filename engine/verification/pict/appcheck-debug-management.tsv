@@ -1,0 +1,11 @@
+Target	FirstCapacity	Display
+First	Room	Omitted
+First	Room	Null
+First	Full	Null
+Second	Full	Explicit
+First	Full	Invalid
+First	Room	Explicit
+Second	Room	Omitted
+Second	Room	Invalid
+Second	Full	Omitted
+Second	Full	Null

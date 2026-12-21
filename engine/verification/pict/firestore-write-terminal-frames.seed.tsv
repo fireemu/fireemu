@@ -1,0 +1,17 @@
+Profile	Request	End
+strict	empty	same
+strict	empty	adjacent
+strict	empty	delayed
+strict	empty	open
+strict	firstToken	same
+strict	firstToken	adjacent
+strict	firstToken	delayed
+strict	firstToken	open
+emulator	empty	same
+emulator	empty	adjacent
+emulator	empty	delayed
+emulator	empty	open
+emulator	firstToken	same
+emulator	firstToken	adjacent
+emulator	firstToken	delayed
+emulator	firstToken	open

@@ -1,0 +1,10 @@
+Action	Anchor	Date	Zone	Duration	Rewind
+set	startOfDay	January	default	none	yes
+advanceTo	startOfDay	January	default	none	yes
+set	endOfDay	Leap	default	none	no
+set	endOfMonth	January	default	P1M	no
+advanceTo	startOfNextMonth	December	Asia/Tokyo	none	no
+set	endOfYear	Epoch	default	none	yes
+set	startOfYear	Leap	America/New_York	-P1D	yes
+advanceTo	startOfMonth	Gap	America/New_York	PT24H	yes
+set	endOfDay	Fold	America/New_York	PT24H	no

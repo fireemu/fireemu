@@ -1,0 +1,8 @@
+Profile: strict, emulator
+Route: gcsResumable, fbResumable
+Length: absent, null, nonString, empty, one, tab
+Header: missing, text, trimmed, tab, longTab, randomTab, nonText
+Conflict: none, custom, encoding, guard
+Read: gcs, firebase
+Range: whole, partial
+IF [Conflict] <> "none" THEN [Route] = "gcsResumable" AND [Length] = "absent" AND [Header] = "tab";

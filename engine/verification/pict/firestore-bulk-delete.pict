@@ -1,0 +1,4 @@
+# PICT model for Firestore Admin databases:bulkDeleteDocuments.
+Profile: strict, emulator
+Filter: empty, single_col, multi_col, subcol, missing_col, namespace_only
+Database: default, missing

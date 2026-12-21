@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Scope: group, collection, ancestor
+Filter: nullName, nan, notNull, notNan, number, lower, badName, boolean, unknown, overflow, nullOp, missingField, invalidPath, field, none
+Order: implicit, key, same, other
+Request: default, zeroCount, negativeSize, badCount, badToken, limit

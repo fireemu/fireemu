@@ -1,0 +1,20 @@
+# PS-2: the google.pubsub.v1 wire codec and resource conversions (test/test_ps_2.inc).
+test_ps_2_kernels
+test_ps_2_wire_pict
+test_ps_2_decode_errors
+test_ps_2_decode_strings
+test_ps_2_merge_semantics
+test_ps_2_recursion_budget
+test_ps_2_memory_bound
+test_ps_2_encode_vectors
+test_ps_2_accessors
+test_ps_2_schema_tables
+test_ps_2_subscription_options
+test_ps_2_topic_options
+test_ps_2_update_masks
+test_ps_2_time
+test_ps_2_wire_error_message
+test_ps_2_builders
+test_ps_2_synthetic_schema
+test_ps_2_map_order
+test_ps_2_index_bounds

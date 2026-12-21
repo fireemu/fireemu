@@ -1,0 +1,8 @@
+Scope	Shape	Kind	Explain	Policy	Data
+Collection	EqOrder	Query	None	Refuse	Some
+Collection	TwoRanges	Query	None	Refuse	Some
+Group	EqOrder	Count	Plan	Refuse	Some
+Collection	ArrayOrder	Query	Analyze	Refuse	Some
+Collection	SingleEq	Query	None	Refuse	Empty
+Collection	EqRange	Sum	Analyze	Report	Some
+Group	TwoOrders	Query	None	Emulator	Some

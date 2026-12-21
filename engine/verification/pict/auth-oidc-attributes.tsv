@@ -1,0 +1,7 @@
+Profile	Claims	Surface
+strict	standard	id_token
+exact	scalar	id_token
+exact	structured	cookie
+exact	standard	cookie
+strict	structured	id_token
+strict	scalar	cookie

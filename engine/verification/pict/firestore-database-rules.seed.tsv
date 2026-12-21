@@ -1,0 +1,9 @@
+Profile	Database	DefaultRules	OwnRules	Principal	Surface
+strict	unruled	open	-	anonymous	get
+strict	unruled	open	-	signed_in	grpc_get
+strict	runtime	open	closed	anonymous	query
+strict	declared	closed	open	anonymous	listen
+strict	declared_bare	open	-	signed_in	commit
+emulator	unruled	closed	-	anonymous	get
+emulator	declared_bare	closed	-	anonymous	get
+strict	default	open	-	anonymous	get

@@ -1,0 +1,4 @@
+# pict-order: 3
+Profile: strict, emulator
+Order: ownedFirst, foreignFirst
+Release: dropSnapshot, deleteSession

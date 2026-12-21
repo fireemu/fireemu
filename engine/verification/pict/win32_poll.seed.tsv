@@ -1,0 +1,6 @@
+Kind	Interest	State
+Pipe	Read	Closed
+Pipe	Read	Data
+Pipe	Read	Idle
+Socket	Read	Data
+Pipe	Write	Idle

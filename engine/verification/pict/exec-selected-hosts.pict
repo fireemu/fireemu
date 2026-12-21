@@ -1,0 +1,6 @@
+Only: default, auth, firestore, storage, appcheck, auth_storage, firestore_appcheck, storage_appcheck
+AppCheck: implicit, off, enabled, firestore
+Port: http, auth
+Parent: clean, inherited
+Rules: absent, present
+Profile: strict, emulator

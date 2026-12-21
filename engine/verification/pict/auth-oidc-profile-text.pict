@@ -1,0 +1,3 @@
+Field: subject, email, name, picture
+Text: unicode, c0, c1
+Profile: strict, exact

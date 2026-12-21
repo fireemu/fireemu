@@ -1,0 +1,13 @@
+# RFC 9112 section 6 message body length and section 7.1 chunked coding, request side.
+Version: one_one, one_zero
+Framing: none, length, chunked, both
+Length: na, plain, zeros, list_same, dup_same, dup_diff, signed, spaced, overflow, empty
+Coding: na, chunked, upper, trailing_comma, leading_comma, gzip_chunked, chunked_gzip, double, empty, quoted, param, two_lines
+Size: na, lower, upper, zeros, long_zeros, overflow, missing, hex_prefix
+Ext: na, none, flag, token, quoted, bws, trailing_ws, empty_name, unterminated, ctl
+Trailer: na, none, one, fold, space_colon, no_colon
+Eol: crlf, bare_lf, bare_cr
+
+IF [Framing] IN {"none", "chunked"} THEN [Length] = "na" ELSE [Length] <> "na";
+IF [Framing] IN {"none", "length"} THEN [Coding] = "na" AND [Size] = "na" AND [Ext] = "na" AND [Trailer] = "na"
+  ELSE [Coding] <> "na" AND [Size] <> "na" AND [Ext] <> "na" AND [Trailer] <> "na";

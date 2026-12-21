@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Domains: unset, null, empty, custom
+ContinueUrl: localhost, listed, unlisted

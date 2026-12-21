@@ -1,0 +1,22 @@
+#ifndef FEMU_SVC_LIMITS_H
+#define FEMU_SVC_LIMITS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "pal.h"
+
+static inline uint64_t femu_svc_object_limit(uint64_t configured)
+  _ensures(return == (configured != 0 ? configured : 16777216))
+{
+  return configured != 0U ? configured : 16777216ULL;
+}
+
+/* A configured target map always owns the verdict, even for an unknown bucket. */
+static inline uint32_t femu_svc_storage_policy(bool targets, bool storage_rules)
+  _ensures(return == (targets ? 2 : storage_rules ? 1 : 0))
+{
+  if (targets) return 2U;
+  return storage_rules ? 1U : 0U;
+}
+
+#endif

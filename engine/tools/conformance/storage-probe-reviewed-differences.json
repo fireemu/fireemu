@@ -1,0 +1,641 @@
+{
+  "project": "demo-storage-probe",
+  "matrixSha256": "f947b91c92bbbd2648c4e6b17ecb3e503e8597a163f23572139e188027b588d9",
+  "firebaseTools": "15.28.2",
+  "referenceCommit": "eaf9b954b23a6040a603a433d22e1c2ad7ea21a6",
+  "rustBinarySha256": "e664a6d0bea49d726b407aade50047e566a0198bbca63ffe82c5a3533179eb28",
+  "differences": [
+    {
+      "program": "gcs-unsupported-surface",
+      "step": "bucket-get",
+      "officialRowCommit": "2c0198c4d",
+      "official": {
+        "body": {
+          "error": {
+            "code": 404,
+            "errors": [
+              {
+                "domain": "global",
+                "message": "No such object: storage/v1/b/demo-storage-probe.appspot.com",
+                "reason": "notFound"
+              }
+            ],
+            "message": "No such object: storage/v1/b/demo-storage-probe.appspot.com"
+          }
+        },
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "status": 404
+      },
+      "rust": {
+        "body": {
+          "etag": "<etag>",
+          "id": "demo-storage-probe.appspot.com",
+          "kind": "storage#bucket",
+          "location": "US",
+          "locationType": "multi-region",
+          "metageneration": "1",
+          "name": "demo-storage-probe.appspot.com",
+          "projectNumber": "000000000000",
+          "selfLink": "http://<host>/v1/b/demo-storage-probe.appspot.com",
+          "storageClass": "STANDARD",
+          "timeCreated": "<timestamp>",
+          "updated": "<timestamp>"
+        },
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "status": 200
+      },
+      "status": "parity"
+    },
+    {
+      "program": "gcs-unsupported-surface",
+      "step": "acl-insert",
+      "official": {
+        "body": "Not Implemented",
+        "headers": {
+          "content-type": "text/plain; charset=utf-8"
+        },
+        "status": 501
+      },
+      "rust": {
+        "body": {
+          "bucket": "demo-storage-probe.appspot.com",
+          "entity": "allUsers",
+          "etag": "<etag>",
+          "generation": "<generation>",
+          "id": "demo-storage-probe.appspot.com/open/unsupported/o.txt/67/allUsers",
+          "kind": "storage#objectAccessControl",
+          "object": "open/unsupported/o.txt",
+          "role": "READER",
+          "selfLink": "http://<host>/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Funsupported%2Fo.txt/acl/allUsers"
+        },
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "status": 200
+      },
+      "status": "parity"
+    },
+    {
+      "program": "gcs-unsupported-surface",
+      "step": "signed-url-style-query",
+      "official": {
+        "body": "o",
+        "headers": {
+          "accept-ranges": "bytes",
+          "cache-control": "",
+          "content-disposition": "attachment; filename*=o.txt",
+          "content-encoding": "",
+          "content-type": "text/plain",
+          "etag": "<etag>",
+          "x-goog-generation": "<generation>",
+          "x-goog-hash": "crc32c=baj8Fw==,md5=2VZ5dSE0otnrYdvXuRxLzA==",
+          "x-goog-metadatageneration": "1",
+          "x-goog-storage-class": "STANDARD"
+        },
+        "status": 200
+      },
+      "rust": {
+        "body": "o",
+        "headers": {
+          "accept-ranges": "bytes",
+          "cache-control": "",
+          "content-disposition": "attachment; filename*=o.txt",
+          "content-encoding": "",
+          "content-type": "text/plain",
+          "etag": "<etag>",
+          "x-goog-generation": "<generation>",
+          "x-goog-hash": "crc32c=baj8Fw==,md5=2VZ5dSE0otnrYdvXuRxLzA==",
+          "x-goog-metadatageneration": "2",
+          "x-goog-storage-class": "STANDARD"
+        },
+        "status": 200
+      },
+      "status": "parity"
+    },
+    {
+      "program": "triggers",
+      "step": "finalize-on-firebase-media-upload",
+      "status": "documented-divergence",
+      "documents": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)",
+      "official": {
+        "events": [
+          {
+            "api": "v1",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentType": "text/plain",
+              "crc32c": "rYuNvw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+              "mediaLink": "http://<host>/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "http://<host>/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "10",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "eventType": "google.storage.object.finalize",
+            "hasEventId": true,
+            "hasTimestamp": true,
+            "params": {},
+            "resource": {
+              "name": "projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+              "service": "storage.googleapis.com",
+              "type": "storage#object"
+            }
+          },
+          {
+            "api": "v2",
+            "bucket": null,
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentType": "text/plain",
+              "crc32c": "rYuNvw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+              "mediaLink": "http://<host>/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "http://<host>/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "10",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "datacontenttype": null,
+            "hasId": true,
+            "hasTime": true,
+            "source": "//storage.googleapis.com/projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+            "specversion": "1.0",
+            "subject": null,
+            "type": "google.cloud.storage.object.v1.finalized"
+          }
+        ],
+        "status": 200
+      },
+      "fireemu": {
+        "events": [
+          {
+            "api": "v1",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentType": "text/plain",
+              "crc32c": "rYuNvw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "10",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "eventType": "google.storage.object.finalize",
+            "hasEventId": true,
+            "hasTimestamp": true,
+            "params": {},
+            "resource": {
+              "name": "projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+              "service": "storage.googleapis.com",
+              "type": "storage#object"
+            }
+          },
+          {
+            "api": "v2",
+            "bucket": "demo-storage-probe.appspot.com",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentType": "text/plain",
+              "crc32c": "rYuNvw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "10",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "datacontenttype": null,
+            "hasId": true,
+            "hasTime": true,
+            "source": "//storage.googleapis.com/projects/_/buckets/demo-storage-probe.appspot.com",
+            "specversion": "1.0",
+            "subject": "objects/open/trig/doc.txt",
+            "type": "google.cloud.storage.object.v1.finalized"
+          }
+        ],
+        "status": 200
+      },
+      "rust": {
+        "events": [
+          {
+            "api": "v1",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentDisposition": "inline; filename*=utf-8''doc.txt",
+              "contentType": "text/plain",
+              "crc32c": "rYuNvw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "10",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "eventType": "google.storage.object.finalize",
+            "hasEventId": true,
+            "hasTimestamp": true,
+            "params": {},
+            "resource": {
+              "name": "projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+              "service": "storage.googleapis.com",
+              "type": "storage#object"
+            }
+          },
+          {
+            "api": "v2",
+            "bucket": "demo-storage-probe.appspot.com",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentDisposition": "inline; filename*=utf-8''doc.txt",
+              "contentType": "text/plain",
+              "crc32c": "rYuNvw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "10",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "datacontenttype": null,
+            "hasId": true,
+            "hasTime": true,
+            "source": "//storage.googleapis.com/projects/_/buckets/demo-storage-probe.appspot.com",
+            "specversion": "1.0",
+            "subject": "objects/open/trig/doc.txt",
+            "type": "google.cloud.storage.object.v1.finalized"
+          }
+        ],
+        "status": 200
+      }
+    },
+    {
+      "program": "triggers",
+      "step": "finalize-on-overwrite",
+      "status": "documented-divergence",
+      "documents": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)",
+      "official": {
+        "events": [
+          {
+            "api": "v1",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentType": "text/plain",
+              "crc32c": "gARP2w==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "vMWX0w0C/1VTvq7tgvH1Vw==",
+              "mediaLink": "http://<host>/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "http://<host>/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "16",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "eventType": "google.storage.object.finalize",
+            "hasEventId": true,
+            "hasTimestamp": true,
+            "params": {},
+            "resource": {
+              "name": "projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+              "service": "storage.googleapis.com",
+              "type": "storage#object"
+            }
+          },
+          {
+            "api": "v2",
+            "bucket": null,
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentType": "text/plain",
+              "crc32c": "gARP2w==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "vMWX0w0C/1VTvq7tgvH1Vw==",
+              "mediaLink": "http://<host>/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "http://<host>/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "16",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "datacontenttype": null,
+            "hasId": true,
+            "hasTime": true,
+            "source": "//storage.googleapis.com/projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+            "specversion": "1.0",
+            "subject": null,
+            "type": "google.cloud.storage.object.v1.finalized"
+          }
+        ],
+        "status": 200
+      },
+      "fireemu": {
+        "events": [
+          {
+            "api": "v1",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentType": "text/plain",
+              "crc32c": "gARP2w==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "vMWX0w0C/1VTvq7tgvH1Vw==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "16",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "eventType": "google.storage.object.finalize",
+            "hasEventId": true,
+            "hasTimestamp": true,
+            "params": {},
+            "resource": {
+              "name": "projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+              "service": "storage.googleapis.com",
+              "type": "storage#object"
+            }
+          },
+          {
+            "api": "v2",
+            "bucket": "demo-storage-probe.appspot.com",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentType": "text/plain",
+              "crc32c": "gARP2w==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "vMWX0w0C/1VTvq7tgvH1Vw==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "16",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "datacontenttype": null,
+            "hasId": true,
+            "hasTime": true,
+            "source": "//storage.googleapis.com/projects/_/buckets/demo-storage-probe.appspot.com",
+            "specversion": "1.0",
+            "subject": "objects/open/trig/doc.txt",
+            "type": "google.cloud.storage.object.v1.finalized"
+          }
+        ],
+        "status": 200
+      },
+      "rust": {
+        "events": [
+          {
+            "api": "v1",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "cacheControl": "max-age=7",
+              "contentDisposition": "inline; filename*=utf-8''doc.txt",
+              "contentType": "text/plain",
+              "crc32c": "rYuNvw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>",
+                "touched": "yes"
+              },
+              "metageneration": "2",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "10",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "eventType": "google.storage.object.delete",
+            "hasEventId": true,
+            "hasTimestamp": true,
+            "params": {},
+            "resource": {
+              "name": "projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+              "service": "storage.googleapis.com",
+              "type": "storage#object"
+            }
+          },
+          {
+            "api": "v1",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentDisposition": "inline; filename*=utf-8''doc.txt",
+              "contentType": "text/plain",
+              "crc32c": "gARP2w==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "vMWX0w0C/1VTvq7tgvH1Vw==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "16",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "eventType": "google.storage.object.finalize",
+            "hasEventId": true,
+            "hasTimestamp": true,
+            "params": {},
+            "resource": {
+              "name": "projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+              "service": "storage.googleapis.com",
+              "type": "storage#object"
+            }
+          },
+          {
+            "api": "v2",
+            "bucket": "demo-storage-probe.appspot.com",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "cacheControl": "max-age=7",
+              "contentDisposition": "inline; filename*=utf-8''doc.txt",
+              "contentType": "text/plain",
+              "crc32c": "rYuNvw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>",
+                "touched": "yes"
+              },
+              "metageneration": "2",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "10",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "datacontenttype": null,
+            "hasId": true,
+            "hasTime": true,
+            "source": "//storage.googleapis.com/projects/_/buckets/demo-storage-probe.appspot.com",
+            "specversion": "1.0",
+            "subject": "objects/open/trig/doc.txt",
+            "type": "google.cloud.storage.object.v1.deleted"
+          },
+          {
+            "api": "v2",
+            "bucket": "demo-storage-probe.appspot.com",
+            "data": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "contentDisposition": "inline; filename*=utf-8''doc.txt",
+              "contentType": "text/plain",
+              "crc32c": "gARP2w==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+              "kind": "storage#object",
+              "md5Hash": "vMWX0w0C/1VTvq7tgvH1Vw==",
+              "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+              "metadata": {
+                "firebaseStorageDownloadTokens": "<uuid>"
+              },
+              "metageneration": "1",
+              "name": "open/trig/doc.txt",
+              "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+              "size": "16",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "datacontenttype": null,
+            "hasId": true,
+            "hasTime": true,
+            "source": "//storage.googleapis.com/projects/_/buckets/demo-storage-probe.appspot.com",
+            "specversion": "1.0",
+            "subject": "objects/open/trig/doc.txt",
+            "type": "google.cloud.storage.object.v1.finalized"
+          }
+        ],
+        "status": 200
+      }
+    }
+  ]
+}

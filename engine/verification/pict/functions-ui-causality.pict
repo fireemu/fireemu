@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Transition: empty, waiting, dispatching, completed, failed, event-running, event-completed, reset
+Clear: reset, restore

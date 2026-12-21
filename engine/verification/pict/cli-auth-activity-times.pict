@@ -1,0 +1,3 @@
+Profile: Emulator, Strict
+Login: Absent, Decimal, Signed, Min, Max, Malformed, Overflow, Null
+Refresh: Absent, Whole, Nanoseconds, Offset, LowerOutside, UpperOutside, Malformed, WrongType, Null

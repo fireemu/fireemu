@@ -1,0 +1,4 @@
+# Pairwise test model for network.allowNonLoopbackHosts + network.allowedHosts
+AllowNonLoopback: false, true
+AllowedEntry: none, exact, suffix, wildcard, invalid_ip, invalid_syntax
+RequestHost: localhost, ipv4, ipv6, internal, single_label, exact_match, suffix_root, suffix_sub, evil_com, bad_port

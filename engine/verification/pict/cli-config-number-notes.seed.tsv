@@ -1,0 +1,8 @@
+Format	Note	Result
+json	functions	port
+json	functions	accepted
+json	both	port
+toml	both	accepted
+json	both	appcheck
+json	firestore	concurrency
+json	none	accepted

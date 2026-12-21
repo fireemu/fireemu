@@ -1,0 +1,4 @@
+Profile: emulator, strict
+RequireKey: unset, false, true
+Route: identitytoolkit, securetoken
+Identity: none, api_key, auth_header

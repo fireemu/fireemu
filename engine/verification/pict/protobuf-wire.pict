@@ -1,0 +1,9 @@
+# Combinatorial model for Protobuf wire kernel & Firestore Value wire decoding
+WireType: varint_0, fixed64_1, len_delim_2, start_group_3_unsupported, fixed32_5, invalid_wire_type_6_7
+TagWidth: one_byte_tag, two_byte_tag, five_byte_tag_max, zero_field_number_invalid, overflow_tag_invalid
+PayloadBoundary: minimal_canonical, overlong_10byte_varint_valid, tenth_byte_overflow_varint, truncated_eof, exact_slice_end, length_exceeds_remaining
+ValueContext: scalar_value, nested_map_entry, vector_sentinel_map, depth_20_limit, depth_21_exceeded
+
+IF [PayloadBoundary] = "overlong_10byte_varint_valid" OR [PayloadBoundary] = "tenth_byte_overflow_varint" THEN [WireType] = "varint_0";
+IF [PayloadBoundary] = "length_exceeds_remaining" THEN [WireType] = "len_delim_2";
+IF [ValueContext] = "vector_sentinel_map" THEN [WireType] = "len_delim_2";

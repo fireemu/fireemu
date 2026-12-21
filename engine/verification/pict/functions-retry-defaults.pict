@@ -1,0 +1,4 @@
+Profile: emulator, strict, exact
+Defaults: omitted, emulated, production
+Manifest: sdk, file
+IF [Profile] = "emulator" THEN [Defaults] <> "production";

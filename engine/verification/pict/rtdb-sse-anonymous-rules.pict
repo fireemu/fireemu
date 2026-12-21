@@ -1,0 +1,4 @@
+profile: strict, emulator
+trigger: write, overlap, disjoint, foreign, denied, settings, badsettings, empty, ownerempty, same
+listener: anonymous, owner, override, filtered, opaque
+IF [listener] = "opaque" THEN [profile] = "emulator";

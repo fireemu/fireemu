@@ -1,0 +1,6 @@
+High: Zero, One, Millis, MaxPos, MinNeg, Max
+Low: Zero, One, Ten, MaxPos, MinNeg, Max
+Payload: Empty, One, Large, Max
+Targets: Empty, One, Full, Max
+Quota: Empty, One, Full, Max
+Width: Zero, Normal, Max

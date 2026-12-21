@@ -1,0 +1,8 @@
+Service	Outcome	Repeat
+firestore	yes	2
+storage	error	1
+firestore	error	1
+storage	yes	1
+storage	no	1
+storage	error	2
+firestore	no	2

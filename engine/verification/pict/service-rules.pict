@@ -1,0 +1,7 @@
+Reads: Fresh, Last, Full, Beyond
+Path: Distinct, Seen
+Eval: Allow, Deny, Error
+Mode: Normal, Replay
+Resource: Exists, Absent, Referenced
+AbsentFails: No, Yes
+Condition: None, Exists, Missing, Time, Stale, Both

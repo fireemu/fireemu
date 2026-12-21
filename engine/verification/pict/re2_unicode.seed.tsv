@@ -1,0 +1,4 @@
+Escape	Bracket	Fold
+positive	bare	exact
+negative	bracket	folded
+caret	bare	folded

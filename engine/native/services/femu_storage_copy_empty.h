@@ -1,0 +1,15 @@
+#ifndef FEMU_STORAGE_COPY_EMPTY_H
+#define FEMU_STORAGE_COPY_EMPTY_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include "pal.h"
+
+/* Copies retain explicit empty strings for both optional headers. Other operations retain their own field policy. */
+static inline bool femu_storage_empty_header(bool copy, bool preserve, bool text, size_t length)
+  _ensures(return == ((copy || preserve) && text && length == 0))
+{
+  return (copy || preserve) && text && length == 0U;
+}
+
+#endif

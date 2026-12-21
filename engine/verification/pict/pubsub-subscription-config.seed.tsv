@@ -1,0 +1,14 @@
+Profile	AckDeadline	Retention	Expiration	DeadLetter	Retry	Push	Labels
+strict	omitted	omitted	omitted	none	none	none	none
+emulator	omitted	omitted	omitted	none	none	none	none
+strict	ten	day	month	five	defaults	https	valid
+emulator	ten	day	month	five	defaults	http_remote	valid
+strict	max	max	month	hundred	max	http_local	valid
+strict	ten	day	day	none	none	none	none
+strict	ten	omitted	below_day	none	none	none	none
+strict	nine	omitted	omitted	none	none	none	none
+emulator	nine	omitted	omitted	none	none	none	invalid
+emulator	over	omitted	omitted	none	none	none	none
+strict	omitted	omitted	never	over	inverted	none	none
+strict	omitted	omitted	omitted	none	none	http_remote	none
+strict	omitted	omitted	omitted	unknown_topic	none	none	none

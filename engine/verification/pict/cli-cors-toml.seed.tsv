@@ -1,0 +1,5 @@
+Profile	Rows	Quotes	Methods
+strict	one	basic	get
+strict	interleaved	mixed	getpost
+exact	pair	literal	head
+emulator	buckets	basic	get

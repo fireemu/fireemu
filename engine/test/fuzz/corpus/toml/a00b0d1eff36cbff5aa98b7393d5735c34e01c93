@@ -1,0 +1,7 @@
+schemaVersion = 1
+[[appCheck.apps]]
+appId = "1:1:web:1"
+[fruit]
+apple.color = "red"
+[fruit.apple.texture]
+smooth = true

@@ -1,0 +1,7 @@
+Sign: positive, negative
+Range: minSubnormal, subnormal, negExp3, negExp2, belowMilli, atMilli, fraction, unit, thousands, belowTenMillion, atTenMillion, exp2, exp3, huge
+Digits: one, two, nine, sixteen, seventeen
+Neighbor: exact, next, previous
+
+IF [Range] = "minSubnormal" THEN [Digits] = "one" AND [Neighbor] = "exact";
+IF [Range] = "subnormal" THEN [Digits] IN {"one", "two"};

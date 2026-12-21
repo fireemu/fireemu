@@ -1,0 +1,7 @@
+# comment
+export API_URL="https://x.example/a?b=1"
+NAME='single quoted'
+MULTI="line1\nline2"
+EMPTY=
+FIREBASE_RESERVED=x
+ lower=bad

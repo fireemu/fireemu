@@ -1,0 +1,17 @@
+Profile	Input	Storage
+emulator	json	omitted
+strict	firebase	both
+exact	toml	spill
+exact	json	boundary
+strict	json	budget
+exact	firebase	omitted
+emulator	toml	budget
+emulator	firebase	both
+strict	json	spill
+strict	toml	boundary
+exact	firebase	budget
+emulator	firebase	spill
+exact	json	both
+strict	toml	omitted
+exact	toml	both
+emulator	firebase	boundary

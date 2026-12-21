@@ -1,0 +1,14 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+run_pict_re2_nfa_regex
+run_pict_cel_security_rules
+test_re2_unicode_classes
+test_cel_reference_builtin_parity
+test_cel_diff_fuzz_regressions
+test_cel_lone_surrogates_and_split
+test_rules_report
+test_rules_positions
+test_re2_linear_search
+test_re2_large_miss
+test_pipeline_dense_regex
+test_regex_oom

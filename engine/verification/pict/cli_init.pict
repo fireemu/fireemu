@@ -1,0 +1,4 @@
+Existing: empty, toml, json, link, firebase, reference
+Reference: off, on
+Force: off, on
+Profile: default, emulator

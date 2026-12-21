@@ -1,0 +1,273 @@
+{
+  "cases": {
+    "emulator": {
+      "('grpc', 'language-control')": {
+        "native": "8c690e552ab6b7b8993438af6b62052e10590a03f0a9706a784786eb4ea421eb",
+        "reason": "escaped-controls",
+        "reference": "618afd829c6c8be66ed4423e96eca593b7791ea6ce1105c93e572052a3298040"
+      },
+      "('grpc', 'language-cut')": {
+        "native": "b57900dc0050c4994de6b551e853042857e208969765452c8c0aba6a433563c4",
+        "reason": "language-echo",
+        "reference": "5066f0bad96decec014ebc8b49fe6c067a67af206eb7a8981ab12c2b747dd10f"
+      },
+      "('grpc', 'sample-control')": {
+        "native": "cee02c4e5b54cf9d37199cdd82daef0a3dbed5e86946f5374118257a239127b4",
+        "reason": "escaped-controls",
+        "reference": "83afda15ae36523f6f77c86d76c0b6802ee30a957bba490b24ce811641c63227"
+      },
+      "('grpc', 'search', 'range', 'limit')": {
+        "native": "8a392234d6b5471238f0df2bfc8bbb63c721df8cf7324078a10bdc0c463999f5",
+        "reason": "search-option-value",
+        "reference": "1f2daadbdbbd64e169ae851cdfc4a4bb2462a69a45599e02f543889c9ec9a22a"
+      },
+      "('grpc', 'search', 'range', 'offset')": {
+        "native": "4776af527ae25692ed2f54e76dccf459ac63bd2ff681583456e3feedae32f9f5",
+        "reason": "search-option-value",
+        "reference": "81c68c9762c03ed2c495541c915aceb7eb5d136b1555a3048e26deee5754287e"
+      },
+      "('grpc', 'search', 'wrong', 'add_fields')": {
+        "native": "2d465696d3de0ff3c5cabd3e688a50ee173d1a86665dc630a3dafa8ba5dd129b",
+        "reason": "search-option-value",
+        "reference": "856d50db5762cbfdd6d88968eeb62b5f157373c5937d6dafc2689ef591d943f5"
+      },
+      "('grpc', 'search', 'wrong', 'language_code')": {
+        "native": "ce7aeeabf82b35444e37a69a9b4d5888ff457c841f4cadb97d46b91bbdf6dd22",
+        "reason": "search-option-value",
+        "reference": "1410a2b50c965d85a8f9fb8453fc05f3235d431fecb5a60f8f62dce19b05658f"
+      },
+      "('grpc', 'search', 'wrong', 'limit')": {
+        "native": "8a392234d6b5471238f0df2bfc8bbb63c721df8cf7324078a10bdc0c463999f5",
+        "reason": "search-option-value",
+        "reference": "1f2daadbdbbd64e169ae851cdfc4a4bb2462a69a45599e02f543889c9ec9a22a"
+      },
+      "('grpc', 'search', 'wrong', 'offset')": {
+        "native": "4776af527ae25692ed2f54e76dccf459ac63bd2ff681583456e3feedae32f9f5",
+        "reason": "search-option-value",
+        "reference": "81c68c9762c03ed2c495541c915aceb7eb5d136b1555a3048e26deee5754287e"
+      },
+      "('grpc', 'search', 'wrong', 'query_enhancement')": {
+        "native": "9bb449064f43225804716ff6bb522c226dbe638f227755ef654beb38b3848d18",
+        "reason": "search-option-value",
+        "reference": "6745e8842427873e56070dd1aea9389c2d600e41c495cfce51bce1195cf62c34"
+      },
+      "('grpc', 'search', 'wrong', 'retrieval_depth')": {
+        "native": "3e3a6af5858c44c58fc92fc50bbcd6e35abda779040ae1aa593d7a08cd06d229",
+        "reason": "search-option-value",
+        "reference": "d43388a71417953f176390972f081eb74cd89edd7375fe6703ca983e6763e144"
+      },
+      "('grpc', 'search', 'wrong', 'select')": {
+        "native": "4912b3d699ff104b390d8264f25840135ee12dffc5a7370416a74fda46649dcb",
+        "reason": "search-option-value",
+        "reference": "6cbf338cf3c0ca2037912f9dbb676660fa0cd6d69a983229f827ba4749937ea2"
+      },
+      "('grpc', 'search', 'wrong', 'sort')": {
+        "native": "62aa2b780bbe121c13a6b119a10e9e78ea15fd4079d9fc10a5d1e8207019ef85",
+        "reason": "search-option-value",
+        "reference": "87a67fe0e4e430389f0a507397403d017cb7ebb0663a54ef1bd76e5a16b820ea"
+      },
+      "('rest', 'language-control')": {
+        "native": "53f7bf9ceeb64b846bc68aaaf927afc146a4613bdb82e2b797eb841bfa898d4a",
+        "reason": "escaped-controls",
+        "reference": "e0db51db0173a2fa2481ea1bd390e507fe1ea0739b9c9186035b3d267ffba115"
+      },
+      "('rest', 'language-cut')": {
+        "native": "3e40d4a499ca0d66cd51e57b81b90d9b7de615d255e1b0b0a3820fba18af0654",
+        "reason": "language-echo",
+        "reference": "76438470eec00d968307fa871c9fdffd613dc17b3a6ab894e1e9fdcfe30c0534"
+      },
+      "('rest', 'sample-control')": {
+        "native": "9d7f8412a6c6050c7803c93b73b8a47d322b48f46437d40555da55c16fd9f35a",
+        "reason": "escaped-controls",
+        "reference": "718ea95ec584166ea67e98c0ac602be5871fe61d8248cf6690a0ff182727da3d"
+      },
+      "('rest', 'search', 'range', 'limit')": {
+        "native": "51e99bf08ad862afba8380786a15819d716160bc2c126d99818988de6ba36db5",
+        "reason": "search-option-value",
+        "reference": "a1691da4fe7f36563921bd0278959b34f888ff9e97fb5ff86deb95bd073a738d"
+      },
+      "('rest', 'search', 'range', 'offset')": {
+        "native": "aa1a51d3f3e7260b0cf0c060fd70ac6e944c972a3002ccdabf73eb4b22df6fbe",
+        "reason": "search-option-value",
+        "reference": "a546e30738ace54f0e951a63f95a783f4642e967571c8cb4900e2837dbfa5814"
+      },
+      "('rest', 'search', 'wrong', 'add_fields')": {
+        "native": "bf551c878b637c15fffaaf8c19b68ae57542c506e3872c2b658220d0dc46e7f6",
+        "reason": "search-option-value",
+        "reference": "803fa34cc0c2f10bb3ce321d5431f5a34d7452b2ffa7d7861bae88e2690b72a3"
+      },
+      "('rest', 'search', 'wrong', 'language_code')": {
+        "native": "b74edecb795b0297fa1dc9e853701149019e3399c0b63717f78580d54d442018",
+        "reason": "search-option-value",
+        "reference": "8fc9037ee946aecf808f23e14c305dc3b690b598f11709e401d5120bdf581dbd"
+      },
+      "('rest', 'search', 'wrong', 'limit')": {
+        "native": "51e99bf08ad862afba8380786a15819d716160bc2c126d99818988de6ba36db5",
+        "reason": "search-option-value",
+        "reference": "a1691da4fe7f36563921bd0278959b34f888ff9e97fb5ff86deb95bd073a738d"
+      },
+      "('rest', 'search', 'wrong', 'offset')": {
+        "native": "aa1a51d3f3e7260b0cf0c060fd70ac6e944c972a3002ccdabf73eb4b22df6fbe",
+        "reason": "search-option-value",
+        "reference": "a546e30738ace54f0e951a63f95a783f4642e967571c8cb4900e2837dbfa5814"
+      },
+      "('rest', 'search', 'wrong', 'query_enhancement')": {
+        "native": "33d52a5f15aba63c5620cc49a3daafbaeee8a5de0df82d3486e6aa81dd6537e6",
+        "reason": "search-option-value",
+        "reference": "a2e33bf4821f30ed9e3500b9064507a7369de035977a50a89012c44e765a8975"
+      },
+      "('rest', 'search', 'wrong', 'retrieval_depth')": {
+        "native": "afa469046cff8a95e5af1917817427ca0af80c3d93a3eb14c5b21bf5b1128c53",
+        "reason": "search-option-value",
+        "reference": "24d93633369073d3e47d629ae417a709af6403f27012f7493cb0e2a73a29c74a"
+      },
+      "('rest', 'search', 'wrong', 'select')": {
+        "native": "bbdcfc7d1081cebada7f26276209e5862be3c18d79e1d3609259f320da2784b2",
+        "reason": "search-option-value",
+        "reference": "6917169fa34ae8ce934d3eecac65521e2f9cbbcc8242c36a919bcdca72613c8f"
+      },
+      "('rest', 'search', 'wrong', 'sort')": {
+        "native": "f6101aa2db4a4c34c6b86a7d8dad28bc6ef530803925028eb7a46b8f25fdaead",
+        "reason": "search-option-value",
+        "reference": "cf0c1edb97da2a43a6103e6a15cadd8feb33ab3a6083f39441f704112d9ce5eb"
+      }
+    },
+    "strict": {
+      "('grpc', 'language-control')": {
+        "native": "dc0479da7cc0c0cbf48cd8e966e34d81f24df02db35b6bcc55e60374b49b5065",
+        "reason": "escaped-controls",
+        "reference": "5aa4bc35f1a8cfb55f06aee977ddedbaf1cce4231805a1ce7171bb0cc610e7de"
+      },
+      "('grpc', 'language-cut')": {
+        "native": "070102a3c7921ad162b4c6ae7a350a86e6767dbab404e8fa710fdf1d56a01716",
+        "reason": "language-echo",
+        "reference": "6fb8ed06414f330a61b1df752eeddf3ac8b3e18844b1129ed3a4ead4fad8bcce"
+      },
+      "('grpc', 'sample-control')": {
+        "native": "cee02c4e5b54cf9d37199cdd82daef0a3dbed5e86946f5374118257a239127b4",
+        "reason": "escaped-controls",
+        "reference": "83afda15ae36523f6f77c86d76c0b6802ee30a957bba490b24ce811641c63227"
+      },
+      "('grpc', 'search', 'range', 'limit')": {
+        "native": "d484f40952958f02a8aa8704340011d889f1b12816d4b0e70ff1848530edb2d7",
+        "reason": "search-option-value",
+        "reference": "d6df686ce2813c530fb5962f56de456ef55dafa4c6b02231fba767113a44a58c"
+      },
+      "('grpc', 'search', 'range', 'offset')": {
+        "native": "5e5b7dab5d14aaba9be2e043b71b3393904d60017e9583da5d0e9d3aae3c49dd",
+        "reason": "search-option-value",
+        "reference": "16d963842b84903e06fbf817b4029ed679bee5d7812b2e7a805de55e09340035"
+      },
+      "('grpc', 'search', 'wrong', 'add_fields')": {
+        "native": "c5f7df764442976ccb23e8810c6ee4c71ccf9bcd61baf4b1ebb1c0b28d7cc3d0",
+        "reason": "search-option-value",
+        "reference": "1e153a4d8fc0f0d908aa7c27bfd9fc6a8f077e346c74bfb429bb8c9174b7e90f"
+      },
+      "('grpc', 'search', 'wrong', 'language_code')": {
+        "native": "5fac9f23d464a8528ca454f92f5a2fe234dcae2e8c50d728ecfc34eecbbb2764",
+        "reason": "search-option-value",
+        "reference": "923212bcdcf85bf3eb67aea846f9995200fef6b5b0cdf77885985f42bed4299e"
+      },
+      "('grpc', 'search', 'wrong', 'limit')": {
+        "native": "d484f40952958f02a8aa8704340011d889f1b12816d4b0e70ff1848530edb2d7",
+        "reason": "search-option-value",
+        "reference": "d6df686ce2813c530fb5962f56de456ef55dafa4c6b02231fba767113a44a58c"
+      },
+      "('grpc', 'search', 'wrong', 'offset')": {
+        "native": "5e5b7dab5d14aaba9be2e043b71b3393904d60017e9583da5d0e9d3aae3c49dd",
+        "reason": "search-option-value",
+        "reference": "16d963842b84903e06fbf817b4029ed679bee5d7812b2e7a805de55e09340035"
+      },
+      "('grpc', 'search', 'wrong', 'query_enhancement')": {
+        "native": "3f5cf59a1e48cb81f3f682a3169b89805b17f6589f2b6b4f4239ddedda63bcbd",
+        "reason": "search-option-value",
+        "reference": "79d2703e752c57ca557d3b9c8cb636025e58428574dd75ccb67b2f90bd28bf9c"
+      },
+      "('grpc', 'search', 'wrong', 'retrieval_depth')": {
+        "native": "2530038c0200d31a39d39673e587d99326226a90605c6aec30d5bfbdc89e10e4",
+        "reason": "search-option-value",
+        "reference": "808baf189fe8d1c0981f2a0a6045d42bf1f6885148879b4cc947abe64f4af25e"
+      },
+      "('grpc', 'search', 'wrong', 'select')": {
+        "native": "89aee7f8980ba5cf88622357be9a54fe3e20e6be51ffa2b303816b3449cb2091",
+        "reason": "search-option-value",
+        "reference": "2fd0451bf47019901c196e69f2fd3a696feb9db16c542c077cb541e6e39d7000"
+      },
+      "('grpc', 'search', 'wrong', 'sort')": {
+        "native": "b0521d29d22be070a7960b47d2b1431a3c9a81cc371d6b117907894c75b9831d",
+        "reason": "search-option-value",
+        "reference": "5f9ffbb654ac30b69f4f195021b7f59723b7fafcc4654422367a7f7377ed830e"
+      },
+      "('rest', 'language-control')": {
+        "native": "fd346d364a92289113efbbe66adf3aef93bd7c1db6ec09b3f1628f36e1b9b3eb",
+        "reason": "escaped-controls",
+        "reference": "1ead546cf647759d1f8460cf77e27bc65b8a1be9950f19c27a248e16dfb56143"
+      },
+      "('rest', 'language-cut')": {
+        "native": "196c2f81d0334085a7816c4c443575bf3e244aa0a261348a45cc4408a18c180e",
+        "reason": "language-echo",
+        "reference": "bda66216273c75f1dae51183c33a633fafc70b48c7f04a5b678bed9f4ab8ce0d"
+      },
+      "('rest', 'sample-control')": {
+        "native": "9d7f8412a6c6050c7803c93b73b8a47d322b48f46437d40555da55c16fd9f35a",
+        "reason": "escaped-controls",
+        "reference": "718ea95ec584166ea67e98c0ac602be5871fe61d8248cf6690a0ff182727da3d"
+      },
+      "('rest', 'search', 'range', 'limit')": {
+        "native": "f5371c5b155e770c3b685a1fd855f1837946878905911c9beea95cb7f8570f41",
+        "reason": "search-option-value",
+        "reference": "0a644d4cbdff9afd18cdd19755f16fb093f9c61b442abdb4fedab34c13cb3c5b"
+      },
+      "('rest', 'search', 'range', 'offset')": {
+        "native": "0a6d822a17deb5bcc7bfa85a9799625155532205dd7da0ea99a6074b9cc8b171",
+        "reason": "search-option-value",
+        "reference": "b8df958db2e81c482ae83306fc92ffb414ae1cc44c2030f5c63038df6e13f6f5"
+      },
+      "('rest', 'search', 'wrong', 'add_fields')": {
+        "native": "0f82a2da2b5e927f22dee2b495fba0c673b7240eb443ba6a9caf8cb1fd2dc39a",
+        "reason": "search-option-value",
+        "reference": "ee0261ac4a6bdbbb011b116fc9def36bda500058a9c0158ba30287064b7993b0"
+      },
+      "('rest', 'search', 'wrong', 'language_code')": {
+        "native": "3d0f5eb51308daaab2f68434a095545b3bcfd49513ee7ce444cbfa6b2bea00ca",
+        "reason": "search-option-value",
+        "reference": "014e2782c4e965493351df93169f9f73444ddefea878983c82641542ae61ff37"
+      },
+      "('rest', 'search', 'wrong', 'limit')": {
+        "native": "f5371c5b155e770c3b685a1fd855f1837946878905911c9beea95cb7f8570f41",
+        "reason": "search-option-value",
+        "reference": "0a644d4cbdff9afd18cdd19755f16fb093f9c61b442abdb4fedab34c13cb3c5b"
+      },
+      "('rest', 'search', 'wrong', 'offset')": {
+        "native": "0a6d822a17deb5bcc7bfa85a9799625155532205dd7da0ea99a6074b9cc8b171",
+        "reason": "search-option-value",
+        "reference": "b8df958db2e81c482ae83306fc92ffb414ae1cc44c2030f5c63038df6e13f6f5"
+      },
+      "('rest', 'search', 'wrong', 'query_enhancement')": {
+        "native": "617159f50d8517ac07d10b9ba7afe64c811cc5bcd041168da84ddf5c443af5c3",
+        "reason": "search-option-value",
+        "reference": "52965613e68e4fd2218abceff347f675fc5e7d4e7c7432a63b84ee010fe4c5b3"
+      },
+      "('rest', 'search', 'wrong', 'retrieval_depth')": {
+        "native": "52c4d187b2645de70a662f2939303096e9e46363691ffb791ac7f86cfe69c199",
+        "reason": "search-option-value",
+        "reference": "783b114a68b048742fb499312e57bc43ec5ccc25bc21b9bd733cf0381e43534a"
+      },
+      "('rest', 'search', 'wrong', 'select')": {
+        "native": "7fab2a4f00129901719917e9baec49b5c79b328fea64d0c84c4cc50c67177ad8",
+        "reason": "search-option-value",
+        "reference": "995d05704a79e6a96af8e1aac483c9fde15df282ad1684c46298ffc4ad70363a"
+      },
+      "('rest', 'search', 'wrong', 'sort')": {
+        "native": "52f9fc0f65be0edf0c79a68caf2c576b623a9a2c821300977c4ca54f6b67c703",
+        "reason": "search-option-value",
+        "reference": "4f7e18262e06da90da9e141677bb6fb82aba2725259eb04a319b27e9a4a688da"
+      }
+    }
+  },
+  "reasons": {
+    "escaped-controls": "v0.80.2 echoes decoded CR, LF and NUL. Escape controls before constructing either transport's diagnostic.",
+    "language-echo": "v0.80.2 formats language_code without the shared echo bound. Apply the same UTF-8-safe 1024-byte bound as sample.",
+    "search-option-value": "v0.80.2 check_options falls through to 'no such option' for a known search option with an invalid value. Report the required type or range instead."
+  }
+}

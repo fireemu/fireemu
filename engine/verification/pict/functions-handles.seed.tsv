@@ -1,0 +1,8 @@
+Kind	Delay	Action
+once	one	keep
+interval	overflow	keep
+once	max	refresh
+interval	one	close
+once	fractional	dispose
+interval	one	numeric
+once	overflow	unref

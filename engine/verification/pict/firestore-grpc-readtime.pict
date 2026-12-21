@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Method: GetDocument, BatchGetDocuments, ListDocuments, ListCollectionIds, RunQuery, RunAggregationQuery
+Instant: current, before-creation, future, submicrosecond, invalid-nanos, oldest, older, inside

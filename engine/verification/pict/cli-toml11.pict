@@ -1,0 +1,4 @@
+Spacing: oneLine, lf, crlf, comment
+Tail: comma, plain
+Key: bare, hex, literal
+Layout: root, section, nested

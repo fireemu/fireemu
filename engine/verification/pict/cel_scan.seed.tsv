@@ -1,0 +1,10 @@
+Text	Cursor	Issue	Slots	Token
+ascii	increasing	first	open	punct
+empty	same	repeated	full	ident
+newline	earlier	first	collision	suffix
+nonascii	earlier	repeated	wrap	other
+supplementary	same	repeated	wrap	wrong
+high	increasing	first	open	ident
+low	earlier	repeated	full	punct
+malformed	same	first	wrap	other
+short	increasing	repeated	collision	suffix

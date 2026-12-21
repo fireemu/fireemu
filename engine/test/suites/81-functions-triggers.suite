@@ -1,0 +1,4 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_m7_r3_firestore_trigger_change_detection
+test_m7_r1_review_regressions

@@ -1,0 +1,4 @@
+# pict-order: 3
+Profile: Strict, Emulator
+Transport: REST, gRPC
+Allocation: Granted, Denied

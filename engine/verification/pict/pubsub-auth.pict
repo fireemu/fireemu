@@ -1,0 +1,12 @@
+# Pub/Sub PS-7: authentication of a call over the network (native/pubsub/femu_ps_rest.c `femu_ps_authenticate`,
+# femu_ps_grpc.c; reference: crates/fireemu-adapter-pubsub/src/authentication.rs). Only the strict profile checks:
+# no credential is refused (PERMISSION_DENIED, REST 403) when a token is configured and accepted otherwise; exactly
+# one `authorization` equal to `Bearer <token>` is accepted; anything else (a wrong token, a lowercase scheme, a bare
+# token, an API key, two values) is UNAUTHENTICATED (REST 401). Authentication comes before the method is found and
+# before the body is read, so an unknown method and an undecodable body are refused the same way. test_ps_7_auth_pict
+# (test/test_ps_7.inc) runs each row on a service holding demo-app's topic and subscription.
+Profile: emulator, strict
+Token: none, configured
+Credential: absent, right, wrong, lowercase, bare, api-key, repeated
+Transport: rest, grpc
+Call: publisher, subscriber, unknown, bad-body

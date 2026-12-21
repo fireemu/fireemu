@@ -1,0 +1,5 @@
+Profile	Time	Queue
+Strict	FirstBefore	Work
+Strict	FirstAt	Other
+Emulator	SecondBefore	Other
+Emulator	SecondAt	Work

@@ -1,0 +1,17 @@
+Body	First	Last
+Json	OK	OK
+Raw	Reject	OK
+Empty	RejectClose	OK
+Json	OK	Disconnect
+Raw	Close	Malformed
+Raw	OK	Reject
+Empty	Close	Disconnect
+Json	Reject	Malformed
+Json	Close	Reject
+Raw	RejectClose	Reject
+Empty	OK	Malformed
+Empty	Reject	Reject
+Json	RejectClose	Malformed
+Raw	Reject	Disconnect
+Json	Close	OK
+Empty	RejectClose	Disconnect

@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Selectors: transaction-readTime, transaction-newTransaction, readTime-newTransaction, all, transaction-null, all-null
+Documents: valid, non-array, non-string, null, bad-path
+Mask: absent, bad
+IF [Selectors] IN {"transaction-null", "all-null"} THEN [Documents] <> "bad-path" AND [Mask] = "absent";

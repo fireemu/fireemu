@@ -1,0 +1,4 @@
+Profile: Strict, Emulator, Exact
+Field: Name, Photo, Both
+Value: Missing, Null, Empty, Text, Number, Bool, Array, Object
+Position: First, Second

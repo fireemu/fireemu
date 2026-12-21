@@ -1,0 +1,12 @@
+Value	Offset	Project
+Past	Zero	Same
+Equal	Zero	Same
+Past	Two	Same
+Past	Zero	Other
+Subsecond	Zero	Same
+Equal	Two	Other
+Text	Zero	Same
+Subsecond	Two	Other
+Future	Two	Other
+Future	Zero	Same
+Text	Two	Other

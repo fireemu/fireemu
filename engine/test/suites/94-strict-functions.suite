@@ -1,0 +1,13 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_strict_functions_blocking_wait
+test_strict_functions_forwarding_headers
+test_strict_functions_default_content_type
+test_strict_functions_timeout_answers
+test_strict_functions_callable_credentials
+test_strict_functions_body_parse_failure
+test_strict_functions_express_content_types
+test_strict_functions_runner_environment
+test_strict_functions_blocking_own_timeout
+test_strict_functions_ingress_pairwise
+test_blocking_signer_seed

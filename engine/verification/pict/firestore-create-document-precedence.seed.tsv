@@ -1,0 +1,10 @@
+Profile	Depth	Order
+emulator	document	valid
+emulator	document	reserved-integer
+strict	document	reserved-integer
+emulator	document	bytes-integer
+strict	document	bytes-integer
+strict	map	bytes-integer
+strict	array	bytes-integer
+strict	document	integer-bytes
+strict	document	incomplete-padding

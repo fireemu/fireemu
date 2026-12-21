@@ -1,0 +1,10 @@
+High	Low	Payload	Targets	Quota	Width
+Zero	Zero	Empty	Empty	Empty	Zero
+Zero	One	One	One	Full	Normal
+Zero	Ten	Large	Full	Full	Normal
+One	Zero	One	Max	Max	Max
+MaxPos	Max	Max	Full	Empty	Normal
+MinNeg	Zero	Large	One	One	Max
+Max	Max	Max	Max	Max	Max
+Max	Zero	Empty	Full	Full	Normal
+Millis	MinNeg	Large	One	Max	Zero

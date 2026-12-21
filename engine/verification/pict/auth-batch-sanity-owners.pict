@@ -1,0 +1,5 @@
+Profile: Emulator, Strict, Exact
+Order: Ascending, Descending, Middle
+Check: Enabled, Disabled
+Action: DeleteFirst, DeleteMiddle, Replace, Refresh, DeleteAll
+Value: Simple, Path, Colon

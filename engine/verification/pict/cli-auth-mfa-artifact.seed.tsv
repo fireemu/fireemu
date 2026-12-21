@@ -1,0 +1,7 @@
+Profile	Factors	Source
+Emulator	Phone	REST
+Emulator	Totp	REST
+Emulator	Mixed	File
+Strict	Mixed	File
+Strict	Phone	REST
+Exact	Totp	File

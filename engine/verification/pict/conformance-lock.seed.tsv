@@ -1,0 +1,5 @@
+Entry	Exit	Resource
+Script	Success	None
+Script	Error	None
+Raw	Term	Lease
+Raw	Kill	Lease

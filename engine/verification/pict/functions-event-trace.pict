@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Trigger: finalized, deleted
+Failures: 1, 2

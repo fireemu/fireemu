@@ -1,0 +1,58 @@
+{
+  "reasons": {
+    "missing": "Both return 400. The Rust Host guard returns a JSON diagnostic and the native parser closes with an empty body.",
+    "multiple": "Both return 400. The Rust Host guard returns a JSON diagnostic and the native parser closes with an empty body.",
+    "invalid": "Both return 400. The Rust Host guard returns a JSON diagnostic and the native parser closes with an empty body.",
+    "coding": "Rust v0.80.2 rejects the unsupported coding with 400. Native returns 501 as recommended by RFC 9112 section 6.1."
+  },
+  "reference": {
+    "emulator/missing": [
+      400,
+      "application/json; charset=utf-8",
+      94,
+      true
+    ],
+    "emulator/multiple": [
+      400,
+      "application/json; charset=utf-8",
+      101,
+      true
+    ],
+    "emulator/coding": [
+      400,
+      null,
+      0,
+      true
+    ],
+    "emulator/invalid": [
+      400,
+      "application/json; charset=utf-8",
+      123,
+      true
+    ],
+    "strict/missing": [
+      400,
+      "application/json; charset=utf-8",
+      94,
+      true
+    ],
+    "strict/multiple": [
+      400,
+      "application/json; charset=utf-8",
+      101,
+      true
+    ],
+    "strict/coding": [
+      400,
+      null,
+      0,
+      true
+    ],
+    "strict/invalid": [
+      400,
+      "application/json; charset=utf-8",
+      123,
+      true
+    ]
+  }
+}

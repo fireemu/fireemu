@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Order: only, beforeLimit, afterLimit, beforeSort, afterSort, repeated, select
+Offset: -1, 0, 1, 2, 3, 9223372036854775807, -9223372036854775808

@@ -1,0 +1,10 @@
+# What an ID token of a named session's project (or of its tenant), issued before a transition of that session,
+# answers afterwards on lookup, Firestore and Cloud Storage: a reset, a restore of a snapshot taken before the token,
+# or the session deleted and registered again under the same project. The reference daemon's answers are the
+# session rows of tools/conformance/epoch-probe/reference (2026-12-10); a session deleted and registered again
+# answers as a reset (an empty store with a new epoch). test_strict_auth_7_probe_pict runs every row.
+Profile: strict, emulator
+Signing: signed, unsigned
+Scope: project, tenant
+Op: reset, restore, recreate_session
+Account: recreate, gone

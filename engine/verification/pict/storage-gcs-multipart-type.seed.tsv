@@ -1,0 +1,7 @@
+Profile	Upload	ResourceType	Header
+Strict	Multipart	Absent	None
+Strict	Multipart	Absent	Present
+Emulator	Multipart	Absent	Present
+Strict	Multipart	Value	Present
+Strict	Media	Absent	Present
+Emulator	Media	Absent	None

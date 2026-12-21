@@ -1,0 +1,6 @@
+Profile	Running	Due	Overlap	CatchUp
+strict	None	3	allow	all
+strict	None	3	skip-in-flight	all
+strict	Same	3	skip-in-flight	all
+strict	None	3	allow	latest
+strict	None	3	allow	none

@@ -1,0 +1,12 @@
+Profile	Body	Guard
+Strict	Empty	Omit
+Emulator	Empty	Omit
+Strict	Space	Stale
+Strict	LastNewline	Current
+Emulator	Multiline	Stale
+Strict	PaddedObject	Current
+Strict	Below	Current
+Strict	Exact	Current
+Strict	Above	Current
+Strict	Above	Stale
+Emulator	Above	Stale

@@ -1,0 +1,6 @@
+Profile: strict, emulator
+Dialect: firebase, gcs
+Start: dedicated, shared
+Continue: dedicated, shared
+Framing: length, chunked
+End: finalize, cancel

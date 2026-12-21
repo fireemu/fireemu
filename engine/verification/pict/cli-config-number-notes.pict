@@ -1,0 +1,3 @@
+Format: json, toml
+Note: functions, firestore, both, none
+Result: port, concurrency, appcheck, accepted

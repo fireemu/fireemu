@@ -1,0 +1,12 @@
+State: 0, 1, 2, 3, 4
+CheckMode: 0, 1
+Declared: 0, 1
+Implicit: 0, 1
+Timeline: 0, 1
+Valid: 0, 1
+Strict: 0, 1
+Refuse: 0, 1
+Project: 0, 1, 63
+Kind: 0, 7, 9, 10, 11
+Depth: 0, 19, 20, 21
+Written: -1, 0, 1, 319, 320, 321

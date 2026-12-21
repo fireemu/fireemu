@@ -1,0 +1,4 @@
+Profile	RootClient	RootPrivacy	RootPwPolicy	CfgOverrideScope	CfgOverrideField	PwOverrideScope
+strict	omit	omit	omit	default_project	both	default_project
+emulator	true	false	enforce	other_project	perms	other_project
+strict	omit	omit	enforce	tenant	privacy	tenant

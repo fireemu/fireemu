@@ -1,0 +1,6 @@
+Sequence: single, overwrite, abort, combine, reverse, mismatch
+Number: 1, 10000, 0, 10001
+Size: tiny, below, minimum
+Access: unsigned, signed, expired, wrongHash
+Profile: emulator, strict
+IF [Access] = "wrongHash" THEN [Profile] = "strict";

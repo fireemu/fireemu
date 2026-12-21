@@ -1,0 +1,4 @@
+Magnitude: zero, one, large, day_bound, max, min
+Unit: ns, ms, s, h, d, w
+Method: seconds, nanos, toMillis, hours, minutes, date_seconds, time_seconds, year, dayOfWeek, dayOfYear, month, day
+Profile: emulator, strict

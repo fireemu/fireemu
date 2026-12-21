@@ -1,0 +1,13 @@
+{
+ "why": {
+  "word-boundary-inside-utf8": "RE2's byte-oriented NFA matches \\B inside a multi-byte UTF-8 sequence (e.g. between bytes 0xc2 and 0x80 of U+0080 in a\\u0080b); both Rust core_regex.rs and C femu_re2.c match only on Unicode scalar boundaries. Splitting there would produce invalid UTF-8 Firestore strings."
+ },
+ "reference_differences": {},
+ "re2_differences": {
+  "\\B": {
+   "count": 337,
+   "why": "word-boundary-inside-utf8",
+   "sha256": "d7a327a1b6a29e97045c70dccc6de2072da8510ab82915a46ff0eb5362a4e8a0"
+  }
+ }
+}

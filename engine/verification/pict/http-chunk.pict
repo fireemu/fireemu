@@ -1,0 +1,4 @@
+Hex: lower, upper, padded, sixteen
+Extension: none, flag, token, quoted
+Trailer: none, one, two
+Coding: lower, mixed

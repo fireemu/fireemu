@@ -1,0 +1,5 @@
+Signing: absent, valid, typo, control, unicode, wrongType
+TTL: absent, min, max, below, above, string, float, unsigned
+Digest: absent, valid, invalid, wrongType, wrongEntry, excess
+Registration: valid, missing, empty, long, project, number, mismatch, duplicate
+Service: absent, invalid, disabled

@@ -1,0 +1,10 @@
+Session	Read	Action	Preview	Mode	Allow
+named	default	advance	no	later	no
+named	sibling	set	no	earlier	yes
+named	self	advanceTo	no	earlier	yes
+named	sibling	advance	yes	later	no
+named	default	set	yes	earlier	yes
+named	self	advanceTo	yes	later	no
+named	default	advance	no	invalid	no
+deleted	sibling	set	no	later	yes
+missing	default	advanceTo	yes	invalid	no

@@ -1,0 +1,4 @@
+Profile: strict, exact
+Route: client, tenant_path, project_admin
+BodyTenant: absent, empty, a, b, unknown, deleted, number
+TokenTenant: project, a, b, deleted

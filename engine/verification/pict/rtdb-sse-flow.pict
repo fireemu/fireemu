@@ -1,0 +1,3 @@
+protocol: http11, http10
+size: small, large
+reader: drain, drop

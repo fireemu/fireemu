@@ -1,0 +1,16 @@
+Profile	ProductionExact	AllowTenants	IdFormat	Tenants
+strict	omit	omit	omit	readable_one
+strict	true	true	omit	generated_one
+emulator	omit	false	readable	readable_one
+emulator	omit	true	generated	none
+strict	true	true	readable	readable_one
+strict	false	false	omit	none
+strict	true	omit	generated	empty
+emulator	false	omit	readable	empty
+strict	true	false	readable	none
+emulator	false	omit	generated	none
+emulator	omit	false	generated	generated_one
+emulator	omit	false	omit	empty
+strict	false	omit	readable	generated_one
+emulator	false	true	readable	readable_one
+strict	true	true	readable	empty

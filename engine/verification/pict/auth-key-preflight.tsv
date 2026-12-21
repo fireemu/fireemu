@@ -1,0 +1,14 @@
+Profile	Key	Tenant
+strict	unknown	none
+strict	known	none
+strict	unknown	query
+strict	unknown	empty
+strict	unknown	body
+strict	unknown	refresh
+emulator	unknown	none
+emulator	unknown	query
+emulator	known	none
+emulator	known	body
+strict	known	query
+emulator	known	refresh
+emulator	known	empty

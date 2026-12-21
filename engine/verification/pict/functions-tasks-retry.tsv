@@ -1,0 +1,14 @@
+Outcome	Attempt	Entry
+Success	BelowLimit	Task
+ClientResponse	BelowLimit	Task
+ServerResponse	Extended	Task
+Transport	Extended	Task
+Transport	Expired	Task
+ClientResponse	BelowLimit	Background
+ServerResponse	BelowLimit	Background
+ClientResponse	Expired	Background
+Success	Extended	Background
+ClientResponse	Extended	Task
+Success	Expired	Background
+Transport	BelowLimit	Background
+ServerResponse	Expired	Task

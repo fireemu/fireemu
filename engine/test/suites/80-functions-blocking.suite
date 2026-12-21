@@ -1,0 +1,7 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_m7_refused_new_account_is_kept
+test_m7_blocking_auth_new_account_matrix
+test_m7_account_timestamps
+test_m7_blocking_response_update_mask
+test_m7_r3_blocking_auth_coverage_and_races

@@ -1,0 +1,7 @@
+# pict-order: 4
+Route: auth, control, emulator, token, off, data
+Phase: startup, running
+Socket: fresh, accepted
+Finish: normal, half
+
+IF [Route] = "data" THEN [Phase] = "running";

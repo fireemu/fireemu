@@ -1,0 +1,6 @@
+Existing: absent, leaf, leafPrio, children, childrenPrio, underLeaf, underLeafPrio, onlyChildOfPrio
+Value: null, bool, int, double, string, emptyObject, nullMember, children, array, wrapper, wrapperPrio, childrenPrio, svTimestamp, svIncrement, svIncrementPrio, badValueSibling, badPriority, badKey, badSv
+PathKind: child, deep, root, priority
+Relation: fresh, sameForm, otherForm
+
+IF [PathKind] = "root" THEN [Existing] IN {"absent", "leaf", "leafPrio", "children", "childrenPrio"};

@@ -1,0 +1,16 @@
+caller	demo_prefix	project	name	buckets	api_keys
+token	required	demo_new	absent	absent	absent
+token	required	demo_new	absent	absent	valid
+token	required	demo_new	valid	valid	valid
+token	not_required	plain_new	absent	own_default	valid
+token	required	plain_new	absent	absent	absent
+no_token	required	demo_new	absent	absent	valid
+wrong_token	required	demo_new	absent	absent	valid
+loopback_origin_no_token	required	demo_new	absent	absent	valid
+loopback_origin_token	required	demo_new	absent	absent	valid
+foreign_origin	required	demo_new	absent	absent	valid
+token	required	demo_new	absent	held	held
+token	required	demo_new	held	valid	valid
+token	required	held	valid	valid	valid
+token	required	demo_new	absent	other_default	valid
+token	required	demo_new	absent	valid	held

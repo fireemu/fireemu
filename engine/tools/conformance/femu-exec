@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Launch adapter for running the reference implementation's (~/work/firebase-emulator) conformance tests against the C build.
+
+Conformance tests invoke the emulator as `$FIREEMU_BIN exec [options] -- <child>`. Since C `femu_cli` has no `exec`
+subcommand, this script translates options for `femu_cli up`, waits for readiness, runs the child, and stops the daemon.
+
+- `firebase.json` (`--firebase-json`, or `firebaseJson` in config) is read by the C build (Firestore named databases,
+  rules, index file, and Functions source). This adapter copies only Storage rules into the config (C does not read
+  `storage` from `firebase.json` yet).
+- Config files (`--config`) are read directly by `femu_cli up --config`. The C build interprets profile (`strict`/`emulator`),
+  `productionExact`, ports, clock, `rules.source`, `storage.rules`, `functions.source`, and `appCheck`, rejecting errors
+  with the same messages as the reference. Relative paths are resolved against cwd, config dir, then its parent.
+- The profile line (`  profile: strict (...)`) is printed by the C build for the profile it actually started; this adapter
+  does not emit it (so a mismatched profile is never masked).
+- Options for products absent in C (`--eventarc-port`) abort as unsupported. Value-taking options ignored by C are dropped
+  and reported to stderr (never dropped silently).
+
+For fixed-port conformance checks, run tools/conformance/run-check.sh matrix:check.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+from conformance_lock import LockError, worker_lease
+
+REPO = Path(__file__).resolve().parent.parent.parent
+FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
+
+# Value-taking options passed through unchanged to the C build.
+PASS_THROUGH = {"--firestore-port", "--http-port", "--auth-port", "--functions-port", "--functions", "--project", "--only",
+                "--storage-port", "--database-port", "--pubsub-port", "--tasks-port", "--logging-port", "--hub-port"}
+# Value-taking options with no C counterpart (passing 0 has no effect).
+DROPPED_WITH_VALUE = {"--ui-port",
+                      "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
+# A conformance suite must use only this daemon's routes. Rust exec keeps inactive routes from the parent.
+PRODUCT_HOST_VARIABLES = (
+    "FIREBASE_AUTH_EMULATOR_HOST", "FIRESTORE_EMULATOR_HOST", "FIREBASE_FIRESTORE_EMULATOR_ADDRESS",
+    "FIREBASE_STORAGE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST", "FIREEMU_APP_CHECK_EMULATOR_HOST",
+    "FIREEMU_APP_CHECK_JWKS_URL", "FIREBASE_DATABASE_EMULATOR_HOST", "PUBSUB_EMULATOR_HOST",
+    "FIREEMU_FUNCTIONS_HOST", "CLOUD_TASKS_EMULATOR_HOST", "FIREEMU_HOSTING_HOST",
+    "CLOUD_EVENTARC_EMULATOR_HOST", "FIREBASE_EMULATOR_HUB", "FIREBASE_LOGGING_EMULATOR_HOST",
+)
+# Options for products absent in the C build; abort if received.
+UNSUPPORTED = {"--eventarc-port": "Eventarc"}
+
+
+def note(message: str) -> None:
+    print(f"femu-exec: {message}", file=sys.stderr, flush=True)
+
+
+def resolve(path: str, bases) -> str:
+    """Resolve a relative path against the first base where it exists (otherwise the first base)."""
+    if os.path.isabs(path):
+        return path
+    for base in bases:
+        candidate = Path(base) / path
+        if candidate.exists():
+            return str(candidate.resolve())
+    return str((Path(bases[0]) / path).resolve())
+
+
+def firebase_json_entry(section, key):
+    """Extract `key` for the default database/bucket from a firebase.json section (object or array)."""
+    if isinstance(section, dict):
+        return section.get(key), []
+    if isinstance(section, list):
+        others = []
+        chosen = None
+        for entry in section:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("database", entry.get("bucket", entry.get("codebase")))
+            if chosen is None and name in (None, "(default)", "default"):
+                chosen = entry.get(key)
+            elif entry.get(key):
+                others.append(name)
+        if chosen is None and section and isinstance(section[0], dict) and not others:
+            chosen = section[0].get(key)
+        return chosen, others
+    return None, []
+
+
+def main(lease_fd) -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("--version", "-V"):
+        # Conformance tests read `--version` for logging; report the C build's own version.
+        return subprocess.run([str(FEMU_CLI), *argv]).returncode
+    if not argv or argv[0] != "exec" or "--" not in argv:
+        note("only `exec [options] -- <child>` and `--version` are supported")
+        return 2
+    split = argv.index("--")
+    options, child = argv[1:split], argv[split + 1:]
+    if not child:
+        note("missing child command")
+        return 2
+
+    up_args = []
+    config_path = None
+    firebase_json = None
+    requested_ready = None
+    i = 0
+    while i < len(options):
+        opt = options[i]
+        if opt in UNSUPPORTED:
+            note(f"{opt}: {UNSUPPORTED[opt]} emulator is not available in the C build (unsupported)")
+            return 2
+        if opt == "--config" and i + 1 < len(options):
+            config_path = Path(options[i + 1])
+            i += 2
+        elif opt == "--firebase-json" and i + 1 < len(options):
+            firebase_json = Path(options[i + 1])
+            i += 2
+        elif opt == "--ready-file" and i + 1 < len(options):
+            requested_ready = Path(options[i + 1])
+            i += 2
+        elif opt in PASS_THROUGH and i + 1 < len(options):
+            up_args += [opt, options[i + 1]]
+            i += 2
+        elif opt in DROPPED_WITH_VALUE and i + 1 < len(options):
+            if options[i + 1] != "0":
+                note(f"dropped option unsupported by the C build: {opt} {options[i + 1]}")
+            i += 2
+        else:
+            note(f"unrecognized option: {opt}")
+            return 2
+
+    workdir = Path(tempfile.mkdtemp(prefix="femu-exec-"))
+    ready_file = workdir / "ready.json"
+
+    config = {}
+    config_bases = [Path.cwd()]
+    if config_path is not None:
+        config_bases = [Path.cwd(), config_path.parent, config_path.parent.parent]
+        if config_path.suffix.lower() == ".toml":
+            # Python 3.9 has no stdlib TOML parser; pass directly to C (relative paths resolve against C's cwd).
+            note("passing TOML config directly to C build (skipping relative path resolution and firestore.rules loading)")
+            up_args += ["--config", str(config_path)]
+            config_path = None
+        else:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        config = {}
+
+    # firebase.json: C reads `--firebase-json` (Firestore section and Functions source). Copy only Storage rules
+    # into config (config file takes precedence).
+    if firebase_json is not None:
+        up_args += ["--firebase-json", str(firebase_json.resolve())]
+        fb = json.loads(firebase_json.read_text(encoding="utf-8"))
+        fb_bases = [firebase_json.parent]
+        srules, sothers = firebase_json_entry(fb.get("storage"), "rules")
+        if sothers:
+            note(f"ignoring rules for other buckets in firebase.json: {', '.join(map(str, sothers))}")
+        if srules and not (isinstance(config.get("storage"), dict) and config["storage"].get("rules")):
+            config.setdefault("schemaVersion", 1)
+            if not isinstance(config.get("storage"), dict):
+                config["storage"] = {}
+            config["storage"]["rules"] = resolve(srules, fb_bases)
+
+    # Pass a copy of the config with relative paths resolved to absolute paths.
+    if config:
+        for section, key in (("rules", "source"), ("storage", "rules"), ("functions", "source"), ("firestore", "indexFile")):
+            block = config.get(section)
+            if isinstance(block, dict) and isinstance(block.get(key), str) and block[key]:
+                block[key] = resolve(block[key], config_bases)
+        # `firebaseJson` is relative to the config file directory (reference main.rs 2733); make absolute in the copy.
+        if isinstance(config.get("firebaseJson"), str) and config["firebaseJson"] and config_path is not None:
+            config["firebaseJson"] = str((config_path.parent / config["firebaseJson"]).resolve())
+        config.setdefault("schemaVersion", 1)
+        daemon_cfg = config.get("daemon")
+        if isinstance(daemon_cfg, dict) and "clockStart" in daemon_cfg and "clock" not in daemon_cfg:
+            # The reference pauses the clock when only `clockStart` is given. A paused clock stalls SDK `check`
+            # scenarios in C, so keep the start time and advance in realtime.
+            note("daemon.clockStart will advance in realtime instead of pausing (paused clock stalls check in C)")
+            daemon_cfg["clock"] = "realtime"
+        copy = workdir / "fireemu.json"
+        copy.write_text(json.dumps(config), encoding="utf-8")
+        up_args += ["--config", str(copy)]
+
+    firestore_cfg = config.get("firestore", {}) if isinstance(config.get("firestore"), dict) else {}
+    runner = REPO / "tools" / "runner-node" / "femu_runner.mjs"
+    # Forward daemon stdout (including the profile line) directly to the conformance test.
+    lifecycle = ["--owner-stdin"] if lease_fd is not None else []
+    daemon = subprocess.Popen([str(FEMU_CLI), "up", "--ready-file", str(ready_file),
+                               "--runner-script", str(runner), *lifecycle, *up_args],
+                              stdin=subprocess.PIPE if lifecycle else subprocess.DEVNULL,
+                              pass_fds=(lease_fd,) if lifecycle else ())
+    child_proc = None
+
+    def stop(*_):
+        for proc in (child_proc, daemon):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+
+    signal.signal(signal.SIGTERM, lambda *_: (stop(), sys.exit(143)))
+    signal.signal(signal.SIGINT, lambda *_: (stop(), sys.exit(130)))
+    try:
+        deadline = time.monotonic() + 30
+        while not ready_file.exists():
+            if daemon.poll() is not None:
+                note(f"femu_cli exited during startup (exit code {daemon.returncode})")
+                return 1
+            if time.monotonic() > deadline:
+                note("ready file did not appear within 30 seconds")
+                return 1
+            time.sleep(0.02)
+        ready = json.loads(ready_file.read_text(encoding="utf-8"))
+
+        env = dict(os.environ)
+        for name in PRODUCT_HOST_VARIABLES:
+            env.pop(name, None)
+        # The daemon already resolves service selection, aliases and implicit App Check activation.
+        listeners = ready.get("environment", {})
+        env.update(listeners)
+        project = ready["projectId"]
+        env["GCLOUD_PROJECT"] = project
+        env["GOOGLE_CLOUD_PROJECT"] = project
+        env["FIREEMU_CONTROL_URL"] = ready["controlUrl"].rstrip("/") + "/v1/"
+        env["FIREEMU_CONTROL_TOKEN"] = ready.get("controlToken", "")
+
+        # Some historical conformance scenarios rely on this adapter loading firestore.rules.
+        # The reference ignores that setting. Never read it or send a request when Firestore is absent.
+        rules = firestore_cfg.get("rules")
+        if rules and "FIRESTORE_EMULATOR_HOST" in listeners:
+            rules_path = Path(resolve(rules, config_bases))
+            body = json.dumps({"rules": {"files": [{"name": "firestore.rules",
+                                                    "content": rules_path.read_text(encoding="utf-8")}]}})
+            request = urllib.request.Request(
+                f"http://{listeners['FIRESTORE_EMULATOR_HOST']}/emulator/v1/projects/{project}:securityRules",
+                data=body.encode("utf-8"), method="PUT", headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    response.read()
+            except Exception as error:  # noqa: BLE001 report startup config failures with reason and exit
+                note(f"failed to load configured rules ({rules_path}): {error}")
+                return 1
+
+        # Write the requested ready file only after all setup finishes (never expose partial state).
+        if requested_ready is not None:
+            staging = requested_ready.with_name(requested_ready.name + ".femu-exec.tmp")
+            # The ready file holds the control token (and Storage capability creds in some configs); write with 0600 like the reference.
+            try:
+                staging.unlink()
+            except FileNotFoundError:
+                pass
+            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(ready_file.read_text(encoding="utf-8"))
+            os.replace(staging, requested_ready)
+
+        child_proc = subprocess.Popen(child, env=env)
+        return child_proc.wait()
+    finally:
+        stop()
+        try:
+            daemon.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+            daemon.wait()
+        if requested_ready is not None:
+            try:
+                requested_ready.unlink()
+            except FileNotFoundError:
+                pass
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        with worker_lease() as fd:
+            sys.exit(main(fd))
+    except (LockError, OSError) as error:
+        note(str(error))
+        sys.exit(1)

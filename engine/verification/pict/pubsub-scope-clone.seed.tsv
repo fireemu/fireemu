@@ -1,0 +1,6 @@
+Log	Clock	FirstDestroyed	Failure
+empty	pull	source	none
+ready	pull	source	log
+leased	pull	source	none
+leased	push	clone	index
+leased	push	source	state

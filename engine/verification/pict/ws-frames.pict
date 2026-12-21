@@ -1,0 +1,10 @@
+Opcode: cont, text, binary, op3, close, ping, pong, opB
+Fin: fin, nofin
+Mask: masked, unmasked
+Rsv: clear, rsv1
+LenEnc: l0, l1, l125, l126, l65535, l65536, l64msb
+Utf8: valid, invalid
+Fragment: idle, open_text, open_binary
+Interleave: none, ping_before, pong_before
+
+IF [LenEnc] = "l0" THEN [Utf8] = "valid";

@@ -1,0 +1,6 @@
+Profile	Action	Observation
+strict	reset	cleared
+emulator	drain	held
+emulator	drain	cleared
+emulator	reset	cleared
+strict	drain	cleared

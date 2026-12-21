@@ -1,0 +1,15 @@
+# Shared dimensions exercise the Write, Listen and WebChannel adapter policies.
+Web: 0, 1
+Strict: 0, 1
+Open: 0, 1
+Database: absent, string, other
+ID: 0, 1
+Token: 0, 15, 16, 17
+Body: empty, operation, missing
+Target: neither, add, remove, both
+Documents: 0, 1
+ResumeTime: 0, 1
+Readable: 0, 1
+Projected: 0, 1
+Count: 0, 1, 2, 127, 128, 129
+Wire: 0, 2

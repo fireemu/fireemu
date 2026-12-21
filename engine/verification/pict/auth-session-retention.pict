@@ -1,0 +1,7 @@
+Live: 0, 1, 30, 31, 32, 33
+Reserve: 0, 1
+Add: 0, 1
+Incumbent: live, expired
+Candidate: live, expired
+Order: earlier, equal, later
+Failure: none, store, finish

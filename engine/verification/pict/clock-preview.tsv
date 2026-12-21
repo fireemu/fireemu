@@ -1,0 +1,13 @@
+Action	Form	Direction	Rewind	Date
+advance	legacy	later	no	January
+advance	calendar	earlier	yes	Leap
+set	legacy	earlier	yes	Epoch
+set	calendar	same	no	January
+advanceTo	calendar	earlier	yes	Epoch
+advanceTo	legacy	later	no	Leap
+advance	legacy	same	yes	Epoch
+set	calendar	later	no	Epoch
+advanceTo	calendar	earlier	yes	January
+set	legacy	later	yes	Leap
+advanceTo	calendar	same	yes	Leap
+set	calendar	earlier	no	Leap

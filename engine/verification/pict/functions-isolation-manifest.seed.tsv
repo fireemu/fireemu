@@ -1,0 +1,14 @@
+Isolation	Exports	Manifest
+function	two	alpha
+function	over	alpha
+function	over	discovered
+function	none	discovered
+function	none	empty
+function	two	empty
+function	two	discovered
+codebase	two	alpha
+codebase	none	discovered
+function	limit	discovered
+function	over	empty
+codebase	limit	empty
+function	limit	alpha

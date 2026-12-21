@@ -1,0 +1,8 @@
+Profile	Route	Setting	Value	Destination	StartupOverride
+Emulator	Emulator	Privacy	Enabled	Fresh	Default
+Strict	Emulator	Privacy	Disabled	Replace	Default
+Emulator	Emulator	Duplicate	Enabled	Replace	Default
+Strict	Admin	Combined	Enabled	Replace	Opposite
+Emulator	Admin	Combined	Disabled	Fresh	Opposite
+Strict	Admin	Signup	Enabled	Fresh	Default
+Emulator	Admin	Deletion	Enabled	Fresh	Default

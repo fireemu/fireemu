@@ -1,0 +1,7 @@
+Direction	Order	Data
+Ascending	SortSelectLimit	Missing
+Descending	SelectSortLimit	Present
+Descending	LimitSortSelect	Present
+Ascending	LimitSelectSort	Missing
+Descending	SortLimitSelect	Missing
+Ascending	SelectLimitSort	Present
