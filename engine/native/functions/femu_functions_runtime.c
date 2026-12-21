@@ -2420,6 +2420,36 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           severity, femu_slice_from_bytes((const uint8_t *)mptr, mlen), rt_log_ms(rt),
           "functions", *fn_name ? fn_name : NULL, user && user->kind == FEMU_JSON_BOOL && user->u.bool_val, fields});
     }
+  } else if (rt->waiting_clock_ran &&
+             (femu_slice_eq(mtype, femu_slice_from_cstr("clock:ran")) ||
+              femu_slice_eq(mtype, femu_slice_from_cstr("result"))) &&
+             femu_json_object_get(&root, femu_slice_from_cstr("invocationId")) != NULL &&
+             femu_json_object_get(&root, femu_slice_from_cstr("invocationId"))->kind == FEMU_JSON_STRING &&
+             femu_slice_eq(femu_json_object_get(&root, femu_slice_from_cstr("invocationId"))->u.str_val,
+                           femu_slice_from_cstr(rt->clock_invocation))) {
+    const femu_json_val_t *timers = femu_json_object_get(&root, femu_slice_from_cstr("timers"));
+    const femu_json_val_t *error = femu_json_object_get(&root, femu_slice_from_cstr("error"));
+    const femu_json_val_t *rows = femu_json_object_get(&root, femu_slice_from_cstr("codebases"));
+    bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
+    fn_dynbuf_t *reply = rt->clock_report;
+    femu_slice_t text;
+    if (reply && error && error->kind == FEMU_JSON_STRING) {
+      rt->clock_failed = true;
+      fn_db_puts(reply, "{\"error\":{\"code\":503,\"message\":");
+      fn_db_put_json_str(reply, (const char *)error->u.str_val.ptr, error->u.str_val.len);
+      fn_db_puts(reply, "}}");
+    } else if (reply && femu_function_timer_rows(isolated || rt->supervise_sources, rows && rows->kind == FEMU_JSON_ARRAY) &&
+               femu_json_write(rows, &arena, &text) == FEMU_JSON_OK) {
+      fn_db_puts(reply, "{\"codebases\":");
+      fn_db_append(reply, (const char *)text.ptr, text.len);
+      fn_db_puts(reply, "}");
+    } else if (reply && timers && timers->kind == FEMU_JSON_OBJECT &&
+               femu_json_write(timers, &arena, &text) == FEMU_JSON_OK) {
+      fn_db_puts(reply, "{\"codebases\":[{\"codebase\":\"default\",\"timers\":");
+      fn_db_append(reply, (const char *)text.ptr, text.len);
+      fn_db_puts(reply, "}]}");
+    }
+    rt->waiting_clock_ran = false;
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("result"))) {
     const femu_json_val_t *jinv = femu_json_object_get(&root, femu_slice_from_cstr("invocationId"));
     const femu_json_val_t *jok = femu_json_object_get(&root, femu_slice_from_cstr("ok"));

@@ -2724,7 +2724,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
           if (inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&ss)->sin6_addr, ipbuf, sizeof(ipbuf)) != NULL) peer_str = ipbuf;
         }
       }
-      (void)snprintf(c->peer_ip_text, sizeof(c->peer_ip_text), "%s", peer_str);
+      (void)snprintf(c->peer_ip_text, sizeof(c->peer_ip_text), "%.*s", (int)(sizeof(c->peer_ip_text) - 1U), peer_str);
       c->peer_ip_cached = true;
     }
     memcpy(srv->services.auth_peer_ip, c->peer_ip_text, sizeof(srv->services.auth_peer_ip));
@@ -5605,19 +5605,19 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
  * `main.rs` 3388-3398: `PUBSUB_EMULATOR_HOST` and `FIREBASE_DATABASE_EMULATOR_HOST` are a bare `host:port`).
  * `false` when a name is not `[A-Z0-9_]` (it would need escaping) or the text does not fit. */
 /* An unspecified bind address is advertised on loopback in the same address family. */
-static const char *connectable_host(const char *host, char buf[INET6_ADDRSTRLEN + 2]) {
+static const char *connectable_host(const char *host, char *buf, size_t cap) {
   if (host == NULL || srv_ipv4_wildcard((const uint8_t *)host, strlen(host))) return "127.0.0.1";
   struct in6_addr ip;
   if (inet_pton(AF_INET6, host, &ip) != 1) return host;
   if (srv_ipv6_unspecified(ip.s6_addr)) return "[::1]";
   char literal[INET6_ADDRSTRLEN];
   if (inet_ntop(AF_INET6, &ip, literal, sizeof(literal)) == NULL) return "[::1]";
-  snprintf(buf, INET6_ADDRSTRLEN + 2, "[%s]", literal);
+  snprintf(buf, cap, "[%.*s]", (int)(cap > 3U ? cap - 3U : 0U), literal);
   return buf;
 }
 
 const char *femu_server_connect_host(const char *bind_host, char buf[64]) {
-  return connectable_host(bind_host, buf);
+  return connectable_host(bind_host, buf, 64U);
 }
 
 const char *femu_server_connect_addr(const char *bind_host, char buf[64]) {
@@ -5639,7 +5639,7 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
     char buf[INET6_ADDRSTRLEN + 2];
     const char *prefix = (i == FEMU_PRODUCT_EVENTARC) ? "http://" : "";
     int n = snprintf(out + len, cap - len, ",\"%s\":\"%s%s:%u\"", name, prefix,
-                     connectable_host(product_host(cfg, i), buf), (unsigned)srv->bound_product_port[i]);
+                     connectable_host(product_host(cfg, i), buf, sizeof(buf)), (unsigned)srv->bound_product_port[i]);
     if (!srv_formatted_fits((int32_t)n, cap - len)) return false;
     len += (size_t)n;
   }
@@ -5907,7 +5907,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   }
   if (srv->logging_listen_fd >= 0) {
     char host[64];
-    const char *logging_name = connectable_host(cfg->logging_host, host);
+    const char *logging_name = connectable_host(cfg->logging_host, host, sizeof(host));
     uint16_t logging_port = srv->bound_logging_port;
     srv->services.logging = femu_log_create();
     if (!srv->services.logging || !femu_log_start(srv->services.logging, srv->logging_listen_fd)) {
@@ -5930,7 +5930,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
       if (!started[i].port) continue;
       char message[160];
       snprintf(message, sizeof(message), "%s emulator started on %s:%u", started[i].name,
-               connectable_host(started[i].host, host), (unsigned)started[i].port);
+               connectable_host(started[i].host, host, sizeof(host)), (unsigned)started[i].port);
       int64_t ms = (int64_t)(femu_i128_to_native(server_auth_now(srv)) / 1000000);
       femu_log_publish(srv->services.logging, &(femu_log_input_t){"info", femu_slice_from_cstr(message), ms, started[i].name, NULL, false, NULL});
     }
@@ -5998,10 +5998,10 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   bool hub_running = srv->product_ops[FEMU_HUB_SLOT] == &femu_hub_ops;
   if (ready_requested || hub_running) {
     char addresses[4][INET6_ADDRSTRLEN + 2];
-    const char *control_host = connectable_host(cfg->auth_disabled ? NULL : cfg->hosts.auth, addresses[0]);
-    const char *fs_host = connectable_host(cfg->hosts.firestore, addresses[1]);
-    const char *fn_host = connectable_host(cfg->hosts.functions, addresses[2]);
-    const char *st_host = srv->bound_storage_port ? connectable_host(cfg->hosts.storage, addresses[3]) : fs_host;
+    const char *control_host = connectable_host(cfg->auth_disabled ? NULL : cfg->hosts.auth, addresses[0], sizeof(addresses[0]));
+    const char *fs_host = connectable_host(cfg->hosts.firestore, addresses[1], sizeof(addresses[1]));
+    const char *fn_host = connectable_host(cfg->hosts.functions, addresses[2], sizeof(addresses[2]));
+    const char *st_host = srv->bound_storage_port ? connectable_host(cfg->hosts.storage, addresses[3], sizeof(addresses[3])) : fs_host;
     char desc[65536 + 2 * sizeof(srv->project_id) + 64];
     char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U];
     if (!format_product_env(srv, cfg, product_env, sizeof(product_env))) {
@@ -6057,7 +6057,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://%s:%u\"", fn_host, fn) : 0;
     char ui_host[64];
     int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://%s:%u/ui/\"",
-                              connectable_host(cfg->hosts.ui, ui_host), ui_p) : 4;
+                              connectable_host(cfg->hosts.ui, ui_host, sizeof(ui_host)), ui_p) : 4;
     /* Each enabled product contributes a leading comma after the two project variables. */
     char log_env[112] = "", log_urls[192] = "";
     if (*srv->logging_addr) {
@@ -6080,7 +6080,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     char hosting_env[128] = "", hosting_host[64];
     if (srv->bound_hosting_port)
       snprintf(hosting_env, sizeof(hosting_env), ",\"FIREEMU_HOSTING_HOST\":\"%s:%u\"",
-               connectable_host(cfg->hosts.hosting, hosting_host), srv->bound_hosting_port);
+               connectable_host(cfg->hosts.hosting, hosting_host, sizeof(hosting_host)), srv->bound_hosting_port);
     char env[sizeof(hosting_env) + sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
              sizeof(product_env) + sizeof(appcheck_env) + sizeof(discovery) + sizeof(log_env)];
     int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s%s%s%s",

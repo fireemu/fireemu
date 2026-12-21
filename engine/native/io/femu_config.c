@@ -2089,8 +2089,8 @@ static bool read_override_namespace(cfg_ctx_t *c, const femu_json_val_t *entry, 
   const size_t project_at = offsetof(femu_auth_pw_override_t, project_id), tenant_at = offsetof(femu_auth_pw_override_t, tenant_id);
   uint8_t *bytes = (uint8_t *)rows;
   femu_slice_t id[2];
-  char prefix[96];
-  (void)snprintf(prefix, sizeof(prefix), "%s.", path);
+  char prefix[128];
+  (void)snprintf(prefix, sizeof(prefix), "%.*s.", (int)(sizeof(prefix) - 2U), path);
   for (size_t part = 0U; part < 2U; part++) {
     const femu_json_val_t *v;
     cfg_setting_t setting = parts[part];
