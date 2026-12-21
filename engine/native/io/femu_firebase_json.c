@@ -530,6 +530,12 @@ static bool fbj_function_entry(fbj_ctx_t *c, const femu_json_val_t *chosen, cons
   if (chosen->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: %s must be an object", label);
   for (size_t i = 0; i < chosen->u.object_val.count; ++i) {
     femu_slice_t key = chosen->u.object_val.members[i].key;
+    if (femu_slice_eq(key, femu_slice_from_cstr("disallowLegacyRuntimeConfig"))) {
+      if (chosen->u.object_val.members[i].value->kind != FEMU_JSON_BOOL)
+        return fbj_fail(c, "firebase.json: %s.disallowLegacyRuntimeConfig must be a boolean", label);
+      fbj_note(c, "%s.disallowLegacyRuntimeConfig in firebase.json is not read by femu_cli and is ignored", label);
+      continue;
+    }
     bool known = false;
     for (size_t j = 0; j < sizeof keys / sizeof *keys; ++j)
       if (femu_slice_eq(key, femu_slice_from_cstr(keys[j]))) known = true;

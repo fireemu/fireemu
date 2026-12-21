@@ -88,10 +88,13 @@ static const char *hosting_regex(femu_slice_t pattern, char *message, size_t cap
   return hosting_regex_refused(pattern, message, cap);
 }
 
+static const char frameworks[] = "Web Frameworks hosting (hosting.source) is not emulated";
+
 void femu_hosting_print_note(const char *path, const char *reason) {
   fputs("note: ", stderr);
   femu_diagnostic_text(stderr, path);
-  fprintf(stderr, ": hosting: %s; Hosting is not started (name it in --only to make this an error)\n", reason);
+  fprintf(stderr, ": hosting: %s; Hosting is not started (%s)\n", reason,
+          !strcmp(reason, frameworks) ? "run your framework dev/start server directly" : "name it in --only to make this an error");
 }
 
 static const char *hosting_rule(const femu_json_val_t *rule, const char *not_object, char *message, size_t cap, bool *oom) {
@@ -130,6 +133,7 @@ static bool absent_or_bool(const femu_json_val_t *value) {
 static const char *hosting_site(const femu_json_val_t *site, char *message, size_t cap, bool *oom) {
   if (site->kind != FEMU_JSON_OBJECT) return "hosting site must be an object";
   const femu_json_val_t *directory = member(site, "public");
+  if (!directory && member(site, "source")) return frameworks;
   if (!directory || directory->kind != FEMU_JSON_STRING) return "hosting.public must be a string";
   if (!absent_or_named(member(site, "site"))) return "hosting.site must be a string";
   if (!absent_or_named(member(site, "target"))) return "hosting.target must be a string";

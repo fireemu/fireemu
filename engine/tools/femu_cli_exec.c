@@ -27,6 +27,7 @@
 #include "femu_config_show.h"
 #include "femu_firebase_json.h"
 #include "femu_profile.h"
+#include "femu_diagnostic.h"
 #include "femu_ps_error.h"
 #include "femu_cli_ops_json.h"
 #include "femu_product_registry.h"
@@ -86,6 +87,7 @@ typedef struct {
   bool up_mode, attach, inspect;
   char *seed, *seed_ready, *write_indexes;
   char **allow_list;
+  const char *profile;
   const char *config, *firebase, *import_dir, *export_dir;
   char *canonical, *firebase_path;
   char description[4096], id[FEMU_MAX_PROJECT_DB_ID_BYTES + 1], source[1200];
@@ -184,6 +186,16 @@ static int parse(execution *x, int argc, char **argv) {
       if (++i == end) return usage(seed ? "--seed needs a command" : "--seed-ready-file needs a value");
       if (seed) x->seed = argv[i];
       else x->seed_ready = argv[i];
+      continue;
+    }
+    if (!strcmp(arg, "--profile") || !strncmp(arg, "--profile=", 10)) {
+      bool separate = !strcmp(arg, "--profile");
+      if (separate && ++i == end) return usage("--profile needs strict or emulator");
+      x->profile = separate ? argv[i] : arg + 10;
+      femu_profile_kind_t kind;
+      if (!femu_profile_parse(femu_slice_from_cstr(x->profile), &kind)) return usage("--profile expects strict or emulator");
+      x->up[x->count++] = arg;
+      if (separate) x->up[x->count++] = argv[i];
       continue;
     }
     if (!strcmp(arg, "--inspect-functions")) {
@@ -388,7 +400,9 @@ static int load_configuration(execution *x) {
   if (!x->fb) return 1;
   femu_firebase_json_t *fb = x->fb;
   femu_profile_init(&cfg->profile);
-  femu_profile_set(&cfg->profile, FEMU_PROFILE_STRICT);
+  femu_profile_kind_t kind = FEMU_PROFILE_STRICT;
+  if (x->profile) femu_profile_parse(femu_slice_from_cstr(x->profile), &kind);
+  femu_profile_set(&cfg->profile, kind);
   femu_profile_set_production_exact(&cfg->profile, false);
   const char *config = x->config, *firebase = x->firebase;
   uint32_t source = femu_exec_config_source(config != NULL, firebase != NULL, x->no_discovery);
@@ -742,7 +756,7 @@ static bool firebase_config(const execution *x, femu_arena_t *arena) {
   femu_json_val_t id = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(project)};
   femu_slice_t quoted;
   if (femu_json_write(&id, arena, &quoted) != FEMU_JSON_OK || quoted.len < 2) return false;
-  const char *bucket = femu_storage_default_suffix(x->cfg.profile.kind == FEMU_PROFILE_STRICT, x->cfg.storage_settings);
+  const char *bucket = femu_storage_default_suffix(true, x->cfg.storage_settings);
   const char *escaped = (const char *)quoted.ptr + 1;
   int n = (int)quoted.len - 2;
   char *json = NULL;
@@ -949,7 +963,7 @@ static int supervise(execution *x) {
     if (owner_closed(x)) { rc = 0; break; }
     pid_t result = collect(daemon, &status, WNOHANG);
     if (result != 0) {
-      fprintf(stderr, "error: up stopped before ready.json was available\n");
+      fprintf(stderr, "error: emulator startup failed\n");
       rc = femu_exec_early_exit(result > 0, result > 0 ? status_code(status) : 0);
       daemon = -1;
       break;
@@ -1695,6 +1709,14 @@ static int execute(execution *x) {
     for (size_t i = 0; i < ROUTES; ++i)
       if (x->warnings[i] && !x->started[routes[i].service]) fprintf(stderr, "warning: %s\n", x->warnings[i]);
   }
+  for (size_t i = 0; i < x->plan_count; ++i) {
+    struct stat st;
+    const char *source = x->plans[i].function_source;
+    if (stat(source, &st) || !S_ISDIR(st.st_mode)) {
+      femu_diagnostic_line("error: Functions source \"%s\" is not an accessible directory. Check the path or use --only to exclude functions (for example, --only auth,firestore).", source);
+      return 1;
+    }
+  }
   return supervise(x);
 }
 
@@ -1706,7 +1728,9 @@ int femu_cli_exec(int argc, char **argv) {
   if (!x.up) return 1;
   x.allow_list = calloc((size_t)argc, sizeof(char *));
   int rc = x.allow_list ? parse(&x, argc, argv) : 1;
+  femu_config_cli_profile = x.profile;
   if (!rc) rc = execute(&x);
+  femu_config_cli_profile = NULL;
   for (size_t i = 0; i < ROUTES; ++i) {
     free(x.values[i]);
     free(x.display[i]);

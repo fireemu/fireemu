@@ -67,9 +67,11 @@ static const char up_page[] =
   "\n"
   "options:\n"
   "  --config <file>\n"
-  "        Configuration file: TOML (.toml) or JSON (any other extension), with schemaVersion 1, or a firebase.json. Default: ./fireemu.toml or ./fireemu.json when neither --config nor --firebase-json is given (both present is an error; remove one), else the nearest firebase.json (see --no-config-discovery), else the built-in defaults.\n"
+  "        Configuration file: TOML (.toml) or JSON (any other extension), with schemaVersion 1. For firebase.json use --firebase-json. Default: ./fireemu.toml or ./fireemu.json when neither --config nor --firebase-json is given (both present is an error; remove one), else the nearest firebase.json (see --no-config-discovery), else the built-in defaults.\n"
   "  --firebase-json <file>\n"
   "        Read ports, rules, indexes and Functions codebases from this firebase.json. Takes precedence over one referenced by --config. Default: the one ./fireemu.toml or ./fireemu.json names, else, without either, the nearest firebase.json in the current directory or a parent.\n"
+  "  --profile strict|emulator\n"
+  "        Override the configuration profile (default: strict). Also accepts --profile=<value>.\n"
   "  --no-config-discovery\n"
   "        Do not search for ./fireemu.toml, ./fireemu.json or the nearest firebase.json when neither --config nor --firebase-json is given; use the built-in defaults. Also silences the warning for a discovered file that was skipped because of its owner or permissions. Default: the search is on.\n"
   "  -P, --project <id|alias>\n"
@@ -154,9 +156,11 @@ static const char exec_page[] =
   "\n"
   "options:\n"
   "  --config <file>\n"
-  "        Configuration file: TOML (.toml) or JSON (any other extension), with schemaVersion 1, or a firebase.json. Default: ./fireemu.toml or ./fireemu.json when neither --config nor --firebase-json is given (both present is an error; remove one), else the nearest firebase.json (see --no-config-discovery), else the built-in defaults.\n"
+  "        Configuration file: TOML (.toml) or JSON (any other extension), with schemaVersion 1. For firebase.json use --firebase-json. Default: ./fireemu.toml or ./fireemu.json when neither --config nor --firebase-json is given (both present is an error; remove one), else the nearest firebase.json (see --no-config-discovery), else the built-in defaults.\n"
   "  --firebase-json <file>\n"
   "        Read ports, rules, indexes and Functions codebases from this firebase.json. Takes precedence over one referenced by --config. Default: the one ./fireemu.toml or ./fireemu.json names, else, without either, the nearest firebase.json in the current directory or a parent.\n"
+  "  --profile strict|emulator\n"
+  "        Override the configuration profile (default: strict). Also accepts --profile=<value>.\n"
   "  --no-config-discovery\n"
   "        Do not search for ./fireemu.toml, ./fireemu.json or the nearest firebase.json when neither --config nor --firebase-json is given; use the built-in defaults. Also silences the warning for a discovered file that was skipped because of its owner or permissions. Default: the search is on.\n"
   "  -P, --project <id|alias>\n"
@@ -386,8 +390,8 @@ typedef struct {
 
 static const topic_t topics[] = {
   {"init", init_page, {"--profile", "--firebase-json", NULL}},
-  {"up", up_page, {"--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", NULL}},
-  {"exec", exec_page, {"--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", NULL}},
+  {"up", up_page, {"--profile", "--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", NULL}},
+  {"exec", exec_page, {"--profile", "--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", NULL}},
   {"env", env_page, {"-P", "--project", NULL}},
   {"clock", clock_page, {"-P", "--project", NULL}},
   {"ctl", ctl_page, {"-P", "--project", NULL}},
@@ -399,9 +403,9 @@ static const topic_t topics[] = {
 
 static const char usage[] =
   "usage: fireemu init [--profile strict|emulator] [--firebase-json <file>] [--interactive|--yes|--no-interactive] [--force]\n"
-  "       fireemu up|emulators:start [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>]\n"
-  "       fireemu exec|emulators:exec [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>] [--ui] \"shell script\"\n"
-  "       fireemu exec|emulators:exec [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>] [--ui] -- <command...>\n"
+  "       fireemu up|emulators:start [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--profile strict|emulator] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>]\n"
+  "       fireemu exec|emulators:exec [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--profile strict|emulator] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>] [--ui] \"shell script\"\n"
+  "       fireemu exec|emulators:exec [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--profile strict|emulator] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>] [--ui] -- <command...>\n"
   "       fireemu emulators:export <dir> [--project <id>] [--force]\n"
   "       fireemu doctor\n"
   "       fireemu capabilities\n"

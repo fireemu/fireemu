@@ -12,6 +12,8 @@
 #include "femu_profile.h"
 #include "femu_slice.h"
 
+extern _Thread_local const char *femu_config_cli_profile;
+
 /* The canonical configuration file (`fireemu.json` / `fireemu.toml`, reference `config.rs` `RuntimeConfig::from_json`
  * and `main.rs` `parse_config_text`), the part this build reads: `profile`, `productionExact`, the project ID, ports and clock
  * of `daemon` (the Realtime Database and Pub/Sub ports among them), `rules.source`, `storage.rules`,
