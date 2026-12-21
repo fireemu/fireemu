@@ -4524,7 +4524,7 @@ static void detach_listeners(femu_services_t *svc) {
 void femu_services_replace_project(femu_services_t *svc, femu_slice_t project) {
   femu_svc_replace_generation(svc->db_incarnation, svc->mutation_seq, &svc->db_incarnation, &svc->mutation_seq);
   uint64_t owner = tx_project_hash(project);
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+  for (size_t i = 0U; i < svc->tx_capacity; i++) {
     femu_tx_entry_t *tx = &svc->txs[i];
     if (femu_tx_replaced(tx->state != FEMU_TX_SLOT_FREE, tx->project_hash64, owner)) tx_slot_clear(tx);
   }

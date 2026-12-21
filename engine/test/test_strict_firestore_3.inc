@@ -2664,12 +2664,17 @@ static FEMU_TEST_NOINLINE void test_firestore_value_clock_and_query_reasons(void
     sf_ctx_t c;
     sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
     femu_slice_t body;
-    CHECK(FEMU_MAX_ACTIVE_TX > 64U);
-    for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; ++i) {
+    CHECK(c.svc.max_active_tx == 4096U);
+    CHECK(c.svc.txs == NULL && c.svc.tx_capacity == 0U);
+    if (strict) c.svc.max_active_tx = 257U;
+    for (size_t i = 0U; i < c.svc.max_active_tx; ++i) {
       CHECK(sf3_post(&c, "beginTransaction", "{}", &body) == 200U);
       CHECK(fsc_has(body, "\"transaction\""));
       femu_arena_reset_state(&c.arena);
     }
+    CHECK(c.svc.tx_capacity == c.svc.max_active_tx);
+    CHECK(c.svc.txs[0].state == FEMU_TX_SLOT_ACTIVE_RW);
+    CHECK(c.svc.txs[256].tx_id != c.svc.txs[0].tx_id);
     CHECK(sf3_post(&c, "beginTransaction", "{}", &body) == 400U);
     CHECK(fsc_has(body, "FAILED_PRECONDITION"));
     CHECK(fsc_has(body, "too many active transactions"));

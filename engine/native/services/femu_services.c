@@ -19,6 +19,7 @@ femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now)
 #ifndef C2PULSE
 
 #include "femu_services.h"
+#include "femu_capacity.h"
 #include "femu_fs_webchannel_write.h"
 #include "FemuCrypto.h"
 #include "femu_google_json.h"
@@ -292,7 +293,7 @@ void femu_oidc_used_destroy(struct femu_oidc_used *u);
 /* Match by immutable allocation ID so delayed cancellation cannot clear a reused slot. */
 void femu_services_cancel_rest_tx(femu_services_t *svc, uint64_t id) {
   if (!svc || !id) return;
-  for (size_t i = 0; i < FEMU_MAX_ACTIVE_TX; ++i) {
+  for (size_t i = 0; i < svc->tx_capacity; ++i) {
     femu_tx_entry_t *tx = &svc->txs[i];
     if (femu_fs_rest_cancel_owned(id, tx->tx_id, femu_svc_tx_live(tx->state))) {
       tx_slot_clear(tx);
@@ -303,16 +304,18 @@ void femu_services_cancel_rest_tx(femu_services_t *svc, uint64_t id) {
 
 void femu_services_tx_wait_cancel(femu_services_t *svc, uint64_t owner) {
   if (svc == NULL || owner == 0ULL) return;
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+  for (size_t i = 0U; i < svc->tx_capacity; i++) {
     if (femu_svc_wait_owned(svc->txs[i].wait_owner, owner)) tx_wait_record_clear(&svc->txs[i]);
   }
 }
 
 size_t femu_services_tx_wait_count(const femu_services_t *svc) {
   if (!svc) return 0U;
-  bool active[FEMU_MAX_ACTIVE_TX];
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) active[i] = svc->txs[i].wait_owner != 0ULL;
-  return femu_svc_wait_count(active, FEMU_MAX_ACTIVE_TX);
+  size_t count = 0U;
+  for (size_t i = 0U; i < svc->tx_capacity; i++) {
+    if (svc->txs[i].wait_owner != 0ULL) count++;
+  }
+  return count;
 }
 
 static uint64_t tx_compute_db_hash64(femu_slice_t proj, femu_slice_t db);
@@ -393,7 +396,7 @@ static void history_invalidate_evicted_txs(femu_services_t *svc, const femu_fs_t
                                            femu_i128_t min_retained_ns) {
   if (!svc || !db) return;
   uint64_t db_hash = tx_compute_db_hash64(db->project, db->database);
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+  for (size_t i = 0U; i < svc->tx_capacity; i++) {
     femu_tx_entry_t *tx = &svc->txs[i];
     int order = tx->snapshot_pinned ? femu_i128_cmp(tx->pinned_read_ns, min_retained_ns) : 0;
     if (femu_svc_tx_evict(tx->state, tx->snapshot_pinned, tx->db_hash64, db_hash, order)) {
@@ -720,7 +723,7 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
 
 static void tx_clear_all(femu_services_t *svc) {
   if (svc == NULL) return;
-  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) tx_slot_clear(&svc->txs[i]);
+  for (size_t i = 0U; i < svc->tx_capacity; i++) tx_slot_clear(&svc->txs[i]);
   memset(svc->rolled_back_ids, 0, sizeof(svc->rolled_back_ids));
   svc->rolled_back_head = 0U;
 }
@@ -730,6 +733,7 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_csprng_fn_t rng_fn) {
   if (svc == NULL || rng_fn == NULL) return false;
   memset(svc, 0, sizeof(*svc));
+  svc->max_active_tx = FEMU_MAX_ACTIVE_TX;
   if (!rng_fn(svc->jwt_secret_buf, sizeof(svc->jwt_secret_buf))) {
     memset(svc, 0, sizeof(*svc));
     return false;
@@ -831,6 +835,13 @@ static bool fs_db_ruleset_store(femu_services_t *svc, femu_slice_t project,
   uint32_t slot = femu_svc_rules_slot(e != NULL, svc->fs_db_ruleset_count, FEMU_FS_MAX_DATABASE_RULESETS);
   if (slot == 0U) return false;
   if (slot == 2U) {
+    if (svc->fs_db_ruleset_count == svc->fs_db_ruleset_cap) {
+      size_t next = femu_capacity_next(svc->fs_db_ruleset_cap, FEMU_FS_MAX_DATABASE_RULESETS);
+      femu_fs_database_ruleset_t *grown = realloc(svc->fs_db_rulesets, next * sizeof(*grown));
+      if (!grown) return false;
+      svc->fs_db_rulesets = grown;
+      svc->fs_db_ruleset_cap = next;
+    }
     e = &svc->fs_db_rulesets[svc->fs_db_ruleset_count++];
     memset(e, 0, sizeof(*e));
     if (project.len) memcpy(e->project, project.ptr, project.len);
@@ -906,6 +917,9 @@ void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t proj
 
 static void fs_db_rulesets_destroy(femu_services_t *svc) {
   for (size_t i = 0U; i < svc->fs_db_ruleset_count; i++) fs_db_ruleset_clear(&svc->fs_db_rulesets[i]);
+  free(svc->fs_db_rulesets);
+  svc->fs_db_rulesets = NULL;
+  svc->fs_db_ruleset_cap = 0U;
   svc->fs_db_ruleset_count = 0U;
 }
 
@@ -933,6 +947,9 @@ void femu_services_destroy(femu_services_t *svc) {
   detach_listeners(svc);
   femu_storage_clear_uploads(svc);
   tx_clear_all(svc);
+  free(svc->txs);
+  svc->txs = NULL;
+  svc->tx_capacity = 0U;
   femu_fs_timeline_list_destroy(svc->fs_timelines);
   svc->fs_timelines = NULL;
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {

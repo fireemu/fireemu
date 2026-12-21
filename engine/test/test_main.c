@@ -12217,7 +12217,7 @@ static FEMU_TEST_NOINLINE void test_m6_r4_review_regressions(void) {
   static const char kSmallMeta[] = "{\"contentType\":\"text/plain\",\"metadata\":{\"k\":\"val\"}}";
   const size_t kSmallMetaLen = sizeof(kSmallMeta) - 1U;
   char first_evicted_uid[64] = {0};
-  for (size_t si = 0U; si <= FEMU_MAX_STORAGE_UPLOADS; si++) {
+  for (size_t si = 0U; si <= 32U; si++) {
     char qn[64];
     snprintf(qn, sizeof(qn), "name=slot-%zu.txt", si);
     CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v0/b/b1/o", qn, v0_st_h, 3U,
@@ -20550,6 +20550,42 @@ static FEMU_TEST_NOINLINE void test_m7_functions_port_reference_routing_cors_tim
    *    content type, and the worker that hosts every other function keeps running. */
   n = snprintf(req, sizeof(req),
                "GET /demo-route/us-central1/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  /* All 17 requests must reach the worker before the first timeout. */
+  int pending[17];
+  srv.functions_max_running = 32U;
+  struct sockaddr_in endpoint = {0};
+  endpoint.sin_family = AF_INET;
+  endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  endpoint.sin_port = htons(fnport);
+  for (size_t i = 0U; i < 17U; ++i) {
+    pending[i] = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(pending[i] >= 0);
+    CHECK(connect(pending[i], (struct sockaddr *)&endpoint, sizeof(endpoint)) == 0);
+    CHECK(write(pending[i], req, (size_t)n) == n);
+    CHECK(femu_set_nonblocking_cloexec(pending[i]));
+    (void)femu_server_step(&srv, 0);
+  }
+  size_t paused = 0U;
+  for (int spin = 0; spin < 500 && paused < 17U; ++spin) {
+    (void)femu_server_step(&srv, 1);
+    paused = 0U;
+    for (size_t i = 0U; i < srv.max_conns; ++i)
+      if (srv.conns[i].active && srv.conns[i].paused_fn_proxy) ++paused;
+  }
+  CHECK(paused == 17U);
+  for (size_t i = 0U; i < 17U; ++i) {
+    size_t got = 0U;
+    for (int spin = 0; spin < 5000 && got + 1U < sizeof(resp); ++spin) {
+      (void)femu_server_step(&srv, 1);
+      ssize_t nr = read(pending[i], resp + got, sizeof(resp) - 1U - got);
+      if (nr == 0) break;
+      if (nr > 0) got += (size_t)nr;
+    }
+    resp[got] = 0;
+    close(pending[i]);
+    CHECK(strstr((const char *)resp, "500 Internal Server Error") != NULL);
+    CHECK(strcmp(m7_http_body(resp), "{\"code\":\"ECONNRESET\"}") == 0);
+  }
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "500 Internal Server Error") != NULL);
   CHECK(strcasestr((const char *)resp, "Content-Type") == NULL);
@@ -27086,10 +27122,10 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   CHECK(sp_text(&w, "GET", path, "", NULL, NULL, NULL) == 200U);
   CHECK(w.body.len == minimum + 1 && !memcmp(w.body.ptr, data, minimum) && w.body.ptr[minimum] == 'a');
   free(data);
-  for (unsigned i = 0; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  enum { page_fixture = 32 };
+  for (unsigned i = 0; i < page_fixture; i++) {
     CHECK(sp_text(&w, "POST", i == 0 ? "/bucket1/a/b" : i == 2 ? "/bucket1/a/c" : "/bucket1/z", "uploads", NULL, NULL, "") == 200U);
   }
-  CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 503U);
   CHECK(sp_text(&w, "GET", "/bucket1", "uploads&max-uploads=3", NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "<Key>a/b</Key>") && sp_body_has(&w, "<Key>a/c</Key>") && sp_body_has(&w, "<Key>z</Key>"));
   CHECK(sp_body_has(&w, "<NextKeyMarker>z</NextKeyMarker>"));
@@ -27107,9 +27143,9 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   CHECK(sp_body_has(&w, "<NextKeyMarker>a/</NextKeyMarker>") && sp_body_has(&w, "<IsTruncated>true</IsTruncated>"));
   CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=z&max-uploads=1000", NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "<IsTruncated>false</IsTruncated>"));
-  const char *ids[FEMU_MAX_STORAGE_UPLOADS];
+  const char *ids[page_fixture];
   size_t count = 0;
-  for (size_t i = 1; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  for (size_t i = 1; i < page_fixture; i++) {
     if (i == 2) continue;
     size_t j = count++;
     while (j && strcmp(ids[j - 1], svc.uploads[i].upload_id) > 0) {
@@ -27137,10 +27173,20 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   CHECK(sp_body_has(&w, query) && sp_body_has(&w, "<IsTruncated>true</IsTruncated>"));
   snprintf(query, sizeof(query), "<NextUploadIdMarker>%s</NextUploadIdMarker>", ids[16]);
   CHECK(sp_body_has(&w, query));
-  snprintf(query, sizeof(query), "uploadId=%s", svc.uploads[FEMU_MAX_STORAGE_UPLOADS - 1].upload_id);
+  snprintf(query, sizeof(query), "uploadId=%s", svc.uploads[page_fixture - 1].upload_id);
   CHECK(sp_text(&w, "DELETE", "/bucket1/z", query, NULL, NULL, NULL) == 204U);
   CHECK(sp_text(&w, "DELETE", "/bucket1/z", query, NULL, NULL, NULL) == 404U);
+  size_t active = 0U;
+  for (size_t i = 0U; i < svc.upload_capacity; i++)
+    if (svc.uploads[i].state == FEMU_ST_UPLOAD_ACTIVE) active++;
+  size_t room = FEMU_MAX_STORAGE_UPLOADS - active;
+  size_t budget_room = (FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES - svc.retained_upload_bytes) / svc.uploads[0].cap;
+  if (budget_room < room) room = budget_room;
+  for (size_t i = 0; i < room; i++)
+    CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 200U);
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 503U);
   femu_storage_clear_uploads(&svc);
+  CHECK(!svc.uploads && svc.upload_capacity == 0U);
   CHECK(svc.retained_upload_bytes == 0);
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);

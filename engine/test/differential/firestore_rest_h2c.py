@@ -492,6 +492,9 @@ def h1_request(port, method, path, headers=None, body=b""):
         conn.close()
 
 
+NATIVE_TX_LIMIT = 256
+
+
 def start_server(binary, profile, reference, tmp):
     ready = Path(tmp) / f"ready-{profile}-{'ref' if reference else 'nat'}"
     config = Path(tmp) / f"cfg-{profile}-{'ref' if reference else 'nat'}.json"
@@ -501,7 +504,10 @@ def start_server(binary, profile, reference, tmp):
             "--ready-file", str(ready), "--owner-stdin", "--config", str(config)]
     if reference:
         args += ["--ui-port", "0", "--hub-port", "0", "--logging-port", "0", "--eventarc-port", "0"]
-    child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env = os.environ.copy()
+    if not reference:
+        env["FIREEMU_MAX_ACTIVE_TRANSACTIONS"] = str(NATIVE_TX_LIMIT)
+    child = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 10.0
     while not ready.exists() or ready.stat().st_size == 0:
         if child.poll() is not None or time.monotonic() >= deadline:
@@ -674,9 +680,8 @@ def check_cancelled_transactions(port):
             "structuredQuery": query, "aggregations": [{"count": {}, "alias": "total"}]}, "newTransaction": {}}),
     ]
     try:
-        # Exceed FEMU_MAX_ACTIVE_TX on each route so even a leak confined to one route exhausts the pool.
-        max_active_tx = 256
-        for index, (action, data) in enumerate(requests * (max_active_tx + 1)):
+        # Exceed the configured limit on each route so even a leak confined to one route exhausts the pool.
+        for index, (action, data) in enumerate(requests * (NATIVE_TX_LIMIT + 1)):
             sid = 2 * index + 1
             fields = [(":method", "POST"), (":scheme", "http"), (":path", DOCS + ":" + action),
                       (":authority", f"127.0.0.1:{port}"), *headers]

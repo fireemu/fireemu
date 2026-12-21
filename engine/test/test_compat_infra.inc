@@ -1590,6 +1590,25 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   const char *const config[] = {"femu_cli", "config", "bogus", NULL};
   CHECK(ci_run_cli(config, out, sizeof(out), errout, sizeof(errout)) == 2);
   CHECK(!*out && strstr(errout, "error: unknown config command bogus; usage: fireemu config show") == errout);
+  const char *const limit_show[] = {"femu_cli", "config", "show", "--config", strict_cfg, "--explicit", "--json", NULL};
+  fp = fopen(strict_cfg, "wb");
+  CHECK(fp != NULL && fputs("{\"schemaVersion\":1,\"daemon\":{\"maxConnections\":42,\"h2MaxConcurrentStreams\":43,\"maxActiveTransactions\":44}}", fp) >= 0 && fclose(fp) == 0);
+  const char *const variables[] = {"FIREEMU_MAX_CONNECTIONS", "FIREEMU_H2_MAX_CONCURRENT_STREAMS", "FIREEMU_MAX_ACTIVE_TRANSACTIONS"};
+  const char *const invalid[] = {"-1", "4097", "0"};
+  const char *const valid[] = {"1201", "1202", "1203"};
+  for (size_t i = 0U; i < 3U; ++i) {
+    CHECK(setenv(variables[i], invalid[i], 1) == 0);
+    CHECK(ci_run_cli(k_plain, out, sizeof(out), errout, sizeof(errout)) == 1 && strstr(errout, variables[i]));
+    CHECK(setenv(variables[i], valid[i], 1) == 0);
+  }
+  CHECK(ci_run_cli(limit_show, out, sizeof(out), errout, sizeof(errout)) == 0);
+  for (size_t i = 0U; i < 3U; ++i) {
+    CHECK(strstr(out, variables[i]) && strstr(out, valid[i]));
+    CHECK(setenv(variables[i], "", 1) == 0);
+  }
+  CHECK(ci_run_cli(limit_show, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "42") && strstr(out, "43") && strstr(out, "44"));
+  for (size_t i = 0U; i < 3U; ++i) CHECK(unsetenv(variables[i]) == 0);
   const char *const pinned[] = {"femu_cli", "up", "--only", "auth", "--http-port", "0", "--hub-port", "0",
                                 "--logging-port", "0", "--ui-port", "0", "--clock-start", "2026-08-29T12:01:00Z",
                                 "--owner-stdin", NULL};

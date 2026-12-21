@@ -6,12 +6,16 @@ export LC_ALL=C
 # Usage: sh scripts/check-test-suites.sh [test binary] (default: build/test_main)
 set -eu
 cd "$(dirname "$0")/.."
-# Keep the CLI assignments tied to the constants exercised by test_server_infra_config_limits.
-for binding in max_conns=FEMU_CLI_MAX_CONNS h2_max_concurrent_streams=FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT; do
+# Keep the CLI assignments tied to the validated daemon limits (fireemu.toml / FIREEMU_* overrides).
+for binding in \
+  "max_conns=(size_t)owned.config.max_connections" \
+  "h2_max_concurrent_streams=(uint32_t)owned.config.h2_max_concurrent_streams" \
+  "max_active_tx=(size_t)owned.config.max_active_transactions"
+do
   field=${binding%%=*}
   actual=$(sed -n "s/^[[:space:]]*cfg[.]${field}[[:space:]]*=[[:space:]]*\([^;]*\);.*/\1/p" tools/femu_cli.c)
   if [ "$actual" != "${binding#*=}" ]; then
-    echo "check-test-suites: expected CLI $binding" >&2
+    echo "check-test-suites: expected CLI $binding (got: $actual)" >&2
     exit 1
   fi
 done

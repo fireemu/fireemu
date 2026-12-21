@@ -64,10 +64,10 @@ static inline bool femu_report_html_span(size_t cursor, size_t start, size_t end
 
 /* Default Firestore and Storage, followed by named databases and buckets. */
 static inline size_t femu_report_slots(size_t databases, size_t buckets)
-  _ensures(return == (databases <= 512 && buckets <= 64 ? 2 + databases + buckets : 0))
-  _ensures(return <= 578)
+  _ensures(return == (databases <= 4096 && buckets <= 64 ? 2 + databases + buckets : 0))
+  _ensures(return <= 4162)
 {
-  if (databases > 512U || buckets > 64U) return 0U;
+  if (databases > 4096U || buckets > 64U) return 0U;
   return 2U + databases + buckets;
 }
 

@@ -5462,11 +5462,11 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
 /* The pool: the shared ports' connections and each enabled product port's quota (all on the heap, so a large pool
  * costs only what its connections touch). False for a limit past its bound or a product port without handlers. */
 static bool init_conn_pool(femu_server_t *srv, const femu_server_config_t *cfg) {
-  _Static_assert(FEMU_SERVER_MAX_CONNS_LIMIT == 4096U && FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT == 256U,
+  _Static_assert(FEMU_SERVER_MAX_CONNS_LIMIT == 16384U && FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT == 4096U,
                  "srv_pool_limits_ok spells these limits out");
   size_t shared = (size_t)srv_or_default(cfg->max_conns, FEMU_SERVER_MAX_CONNS);
   uint32_t h2_streams = (uint32_t)srv_or_default(cfg->h2_max_concurrent_streams, FEMU_H2_MAX_CONCURRENT_STREAMS);
-  if (!srv_pool_limits_ok(shared, h2_streams)) return false;
+  if (cfg->max_active_tx > 16384U || !srv_pool_limits_ok(shared, h2_streams)) return false;
   size_t pool = shared;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     const femu_server_product_port_t *pp = &cfg->product_ports[i];
@@ -5817,6 +5817,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     femu_server_destroy(srv);
     return false;
   }
+  if (cfg->max_active_tx != 0U) srv->services.max_active_tx = cfg->max_active_tx;
   /* The audience an ID token must name on Firestore, Storage and callables. */
   srv->services.project_id = femu_slice_from_cstr(srv->project_id);
   if (cfg->profile != NULL) srv->services.profile = *cfg->profile;

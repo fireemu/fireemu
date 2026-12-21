@@ -338,19 +338,19 @@ static inline bool srv_accept_http1(bool control, bool functions, bool storage)
   return control || functions || storage;
 }
 
-/* The shared connection and HTTP/2 stream counts stay within FEMU_SERVER_MAX_CONNS_LIMIT (4096) and
- * FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT (256). */
+/* The shared connection and HTTP/2 stream counts stay within FEMU_SERVER_MAX_CONNS_LIMIT (16384) and
+ * FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT (4096). */
 static inline bool srv_pool_limits_ok(uint64_t conns, uint64_t h2_streams)
-  _ensures(return == (conns <= 4096 && h2_streams <= 256))
+  _ensures(return == (conns <= 16384 && h2_streams <= 4096))
 {
-  return conns <= 4096U && h2_streams <= 256U;
+  return conns <= 16384U && h2_streams <= 4096U;
 }
 
 /* An enabled product port needs operations with a request handler, within the same limits. */
 static inline bool srv_product_port_ok(bool has_ops, bool has_handler, uint64_t max_conns, uint64_t h2_streams)
-  _ensures(return == (has_ops && has_handler && max_conns <= 4096 && h2_streams <= 256))
+  _ensures(return == (has_ops && has_handler && max_conns <= 16384 && h2_streams <= 4096))
 {
-  return has_ops && has_handler && max_conns <= 4096U && h2_streams <= 256U;
+  return has_ops && has_handler && max_conns <= 16384U && h2_streams <= 4096U;
 }
 
 /* An origin the server may echo in Access-Control-Allow-Origin: 1 to 1024 bytes without an ASCII control character. */

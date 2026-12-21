@@ -32,6 +32,7 @@
 #include "femu_config_port_source.h"
 #include "femu_auth_signin_config.h"
 #include "femu_config.h"
+#include "femu_svc_decimal.h"
 #include "femu_regular_file.h"
 #include "femu_cli_hub_clients.h"
 #include "femu_config_show.h"
@@ -1736,6 +1737,35 @@ _Static_assert(ART_AUTH == 1 && ART_FIRESTORE == 2 && ART_STORAGE == 4 && ART_DA
 _Static_assert(FEMU_APPCHECK_TARGET_AUTH != FEMU_APPCHECK_TARGET_APPCHECK,
                "The exclusive Auth and App Check selections must be distinct.");
 
+bool femu_cli_apply_limits(femu_config_t *cfg) {
+  const struct {
+    const char *name;
+    uint64_t *value;
+    bool *from_env;
+    uint64_t fallback;
+    uint64_t maximum;
+  } limits[] = {
+    {"FIREEMU_MAX_CONNECTIONS", &cfg->max_connections, &cfg->max_connections_env, FEMU_CLI_MAX_CONNS, FEMU_SERVER_MAX_CONNS_LIMIT},
+    {"FIREEMU_H2_MAX_CONCURRENT_STREAMS", &cfg->h2_max_concurrent_streams, &cfg->h2_max_concurrent_streams_env, 256U, FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT},
+    {"FIREEMU_MAX_ACTIVE_TRANSACTIONS", &cfg->max_active_transactions, &cfg->max_active_transactions_env, 4096U, 16384U},
+  };
+  for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+    const char *text = getenv(limits[i].name);
+    if (text != NULL && *text != '\0') {
+      uint64_t value;
+      if (!femu_svc_decimal_bounded((const uint8_t *)text, 0U, strlen(text), limits[i].maximum, &value) || value == 0U) {
+        fprintf(stderr, "error: %s must be an integer from 1 to %u\n", limits[i].name, (unsigned)limits[i].maximum);
+        return false;
+      }
+      *limits[i].value = value;
+      *limits[i].from_env = true;
+    } else if (*limits[i].value == 0U) {
+      *limits[i].value = limits[i].fallback;
+    }
+  }
+  return true;
+}
+
 static int cmd_up(int argc, char **argv) {
   /* `--database-port` / `--pubsub-port`, in `femu_product_id_t` order. */
   static const char *const k_product_port_flags[FEMU_PRODUCT_COUNT] = {
@@ -1762,8 +1792,6 @@ static int cmd_up(int argc, char **argv) {
   cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
   cfg.hosting_port = 5000U;
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
-  cfg.max_conns = FEMU_CLI_MAX_CONNS;
-  cfg.h2_max_concurrent_streams = FEMU_H2_MAX_CONCURRENT_STREAMS_LIMIT;
   const char *requested_project = NULL;
   femu_product_selection_t selection;
   (void)femu_product_selection_parse(NULL, &selection, NULL, 0U);
@@ -1833,6 +1861,13 @@ static int cmd_up(int argc, char **argv) {
     }
     if (config_path != NULL) owned.config_discovered = true;
   }
+  if (!femu_cli_apply_limits(&owned.config)) {
+    up_owned_free(&owned);
+    return 1;
+  }
+  cfg.max_conns = (size_t)owned.config.max_connections;
+  cfg.h2_max_concurrent_streams = (uint32_t)owned.config.h2_max_concurrent_streams;
+  cfg.max_active_tx = (size_t)owned.config.max_active_transactions;
   bool has_hub_port_flag = false, hub_auto = false;
   uint16_t hub_port = 4400U;
   bool has_ui_port_flag = false;

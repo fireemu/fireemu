@@ -74,6 +74,9 @@ static const struct { const char *key; const char *description; } kPriorityMetad
     {"auth.mfa.state", "The project's multi-factor state. Under the strict profile it is ENABLED when auth.mfa is absent (a development default), and unset under productionExact; a declared auth.mfa decides."},
     {"auth.improvedEmailPrivacy",
      "Email enumeration protection, as production enables it for every new project: wrong-password and unknown-address sign-ins answer INVALID_LOGIN_CREDENTIALS and a password reset for an unknown address is acknowledged. Defaults to true under the strict profile and to false, the official Auth emulator's default, under the emulator profile; false gives the official Auth emulator's EMAIL_NOT_FOUND and INVALID_PASSWORD answers."},
+    {"daemon.maxConnections", "Maximum shared connections."},
+    {"daemon.h2MaxConcurrentStreams", "Maximum concurrent HTTP/2 streams per connection."},
+    {"daemon.maxActiveTransactions", "Maximum active Firestore transactions."},
     {"daemon.clock",
      "How the virtual clock moves. realtime runs it with real time from its start; clock:advance, clock:advanceTo and clock:set add an offset on top. frozen keeps it still until it is moved. Unset, the clock follows real time from the start time of the daemon, and a pinned daemon.clockStart (a reproducible run, which a virtual functions.clock also needs) keeps it still. This is the mode the daemon starts in: clock:freeze and clock:resume switch it while the daemon runs."},
     {"daemon.databasePort",
@@ -514,6 +517,9 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_boolean(view, "projects.requireDemoPrefix", NULL, cfg->require_demo_prefix);
   show_priority_text(view, "projects.unknownProjects", NULL, p->refuse_unknown_projects ? "refuse" : "serve");
 
+  show_priority_number(view, "daemon.maxConnections", cfg->max_connections_env ? "explicit (FIREEMU_MAX_CONNECTIONS)" : NULL, cfg->max_connections);
+  show_priority_number(view, "daemon.h2MaxConcurrentStreams", cfg->h2_max_concurrent_streams_env ? "explicit (FIREEMU_H2_MAX_CONCURRENT_STREAMS)" : NULL, cfg->h2_max_concurrent_streams);
+  show_priority_number(view, "daemon.maxActiveTransactions", cfg->max_active_transactions_env ? "explicit (FIREEMU_MAX_ACTIVE_TRANSACTIONS)" : NULL, cfg->max_active_transactions);
   show_priority_number(view, "daemon.seed", NULL, cli_default_number(cfg->has_functions_seed, cfg->functions_seed, false, 42U));
   show_priority_time(view, "daemon.clockStart", cfg->has_clock_start, cfg->clock_start);
   show_priority_text(view, "daemon.clock", NULL, cfg->clock_frozen ? "frozen" : "realtime");
@@ -1792,6 +1798,7 @@ static int inspect_command(int argc, char **argv, bool manifest) {
 #endif
   for (size_t i = 0; o.show && path && i < cfg.ineffective_count; ++i)
     fprintf(stderr, "note: %s: %s" FEMU_CONFIG_NO_EFFECT "\n", path, cfg.ineffective[i]);
+  if (o.show && !femu_cli_apply_limits(&cfg)) goto done;
   if (o.show)
     result = report_show(&o, &arena, &cfg, &doc, path ? path : "", fb_label, source,
                          o.firebase ? &fb : NULL, selection.appcheck_targets);

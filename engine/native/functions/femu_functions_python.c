@@ -1,7 +1,7 @@
-#include "femu_fn_core_paths.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "femu_fn_core_paths.h"
 #include "femu_fn_core_rules.h"
 #include "femu_process_group.h"
 #include "femu_functions_python.h"

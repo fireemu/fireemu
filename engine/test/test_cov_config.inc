@@ -580,6 +580,12 @@ static FEMU_TEST_NOINLINE void test_cov_config_daemon_storage_functions_events_p
   cov_cfg_notes_t notes;
   char err[512];
 
+  CHECK(cov_cfg_parse_toml("schemaVersion = 1\n[daemon]\nmaxConnections = 16384\nh2MaxConcurrentStreams = 4096\nmaxActiveTransactions = 1\n", &cfg, NULL, err, sizeof(err)));
+  CHECK(cfg.max_connections == 16384U && cfg.h2_max_concurrent_streams == 4096U && cfg.max_active_transactions == 1U);
+  femu_config_destroy(&cfg);
+  CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"daemon\":{\"maxConnections\":16385}}", &cfg, NULL, err, sizeof(err)));
+  CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"daemon\":{\"h2MaxConcurrentStreams\":4097}}", &cfg, NULL, err, sizeof(err)));
+  CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"daemon\":{\"maxActiveTransactions\":0}}", &cfg, NULL, err, sizeof(err)));
   /* Daemon */
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"daemon\":1}", &cfg, NULL, err, sizeof(err)));
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"daemon\":{\"x\":1}}", &cfg, NULL, err, sizeof(err)));

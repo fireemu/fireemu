@@ -476,9 +476,13 @@ static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket, const se_list_que
     femu_slice_t name, id;
     se_mpu_t *upload;
   } item_t;
-  item_t items[FEMU_MAX_STORAGE_UPLOADS];
+  item_t *items = NULL;
+  if (c->svc->upload_capacity) {
+    items = femu_arena_alloc(c->arena, c->svc->upload_capacity * sizeof(*items));
+    if (!items) return se_oom(c);
+  }
   size_t count = 0;
-  for (size_t i = 0; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  for (size_t i = 0; i < c->svc->upload_capacity; i++) {
     femu_storage_upload_t *u = &c->svc->uploads[i];
     if (!mpu_active(u, bucket) || !femu_appcheck_storage_may_continue(&c->ac, u->ac_bound, u->ac_app_id, u->ac_epoch))
       continue;
@@ -552,7 +556,7 @@ static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se
     return mpu_list_uploads(c, bucket, q);
   if (route == MPU_START)
     return mpu_start(c, bucket, name);
-  for (size_t i = 0; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+  for (size_t i = 0; i < c->svc->upload_capacity; i++) {
     femu_storage_upload_t *u = &c->svc->uploads[i];
     if (!mpu_active(u, bucket) || !femu_ct_slice_eq(id, femu_slice_from_cstr(u->upload_id)) ||
         !femu_slice_eq(name, femu_slice_from_cstr(u->obj_name)))
