@@ -858,7 +858,7 @@ static const fsi_path_t **fsi_sorted_eq(fsi_ctx_t *c, const fsi_req_t *r) {
     c->oom = true;
     return NULL;
   }
-  if (r->neq > 0U) memcpy(eq, r->eq, r->neq * sizeof(fsi_path_t *));
+  for (size_t i = 0U; i < r->neq; i++) eq[i] = r->eq[i];
   if (r->neq > 1U) qsort(eq, r->neq, sizeof(fsi_path_t *), fsi_path_ptr_cmp);
   return eq;
 }
