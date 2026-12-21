@@ -982,6 +982,7 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
 
 static bool rt_daemon_route(const char *key) {
   static const char *const k_daemon_routes[] = {
+      "FIREBASE_DEBUG_MODE", "FIREBASE_DEBUG_FEATURES",
       "FIREBASE_LOGGING_EMULATOR_HOST", "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
       "FIREEMU_AUTH_BLOCKING_JWKS", "FIREEMU_HTTP_PROFILE", "CLOUD_TASKS_EMULATOR_HOST", "FIREEMU_DATE_MODE",
   };
@@ -1149,6 +1150,19 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   /* The profile the runner serves HTTP under (reference runner `FIREEMU_HTTP_PROFILE`): the strict profile leaves the
    * SDK's `enableCors` off and answers a body the parser refuses with production's page. */
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_HTTP_PROFILE=%s", rt_strict(rt) ? "strict" : "emulator");
+  /* Match functions.rs runner_debug_features for the SDK runner. The proxy strips
+   * caller context headers and forwards only credentials verified by the daemon. */
+  const char *script_name = strrchr(rt->runner_script, '/');
+  if (!custom && !rt->is_python && script_name && !strcmp(script_name + 1, "index.mjs")) {
+    bool trusted = femu_appcheck_is_served(rt->srv->services.appcheck);
+    if (trusted || !rt_strict(rt)) {
+      snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_DEBUG_MODE=true");
+      snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_DEBUG_FEATURES=%s",
+               !trusted ? "{\"enableCors\":true}" :
+               rt_strict(rt) ? "{\"skipTokenVerification\":true}" :
+                               "{\"skipTokenVerification\":true,\"enableCors\":true}");
+    }
+  }
   snprintf(fixed_vars[n_fixed++], 512U, "GCLOUD_PROJECT=%s", rt->srv->project_id);
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_CLOUD_PROJECT=%s", rt->srv->project_id);
   const char *project = rt->srv->project_id;

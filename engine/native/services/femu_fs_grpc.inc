@@ -3163,6 +3163,9 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     sbuf_init(&wire, arena, 256U);
 
     if (minted_tx) {
+      /* SDK transactions opened on the first read can await an independent write
+       * inside the callback. Validate the pinned read set at commit in emulator mode. */
+      rtx->optimistic_batch_read = svc->profile.kind != FEMU_PROFILE_STRICT;
       /* Frame 0: `BatchGetDocumentsResponse { 3: bytes transaction }` */
       uint8_t tx_frame[2U + FEMU_TX_TOKEN_BYTES];
       tx_frame[0] = 0x1AU;

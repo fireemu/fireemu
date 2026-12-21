@@ -1747,6 +1747,7 @@ static femu_svc_err_t tx_lock_check(femu_services_t *svc,
       h->state = FEMU_TX_SLOT_TERMINATED;
       continue;
     }
+    if (own == NULL && h->optimistic_batch_read && h->query_count == 0U) continue;
     if (!tx_locks_cover(svc, h, chs, n, arena)) continue;
     holders[hn] = h;
     relation[hn] = 0U;

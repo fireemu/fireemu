@@ -222,6 +222,7 @@ typedef struct {
   femu_i128_t created_ns;
   femu_i128_t last_used_ns;
   bool snapshot_pinned;
+  bool optimistic_batch_read;
   bool read_performed;
   femu_i128_t pinned_read_ns;
   femu_cow_btree_t pinned_tree;

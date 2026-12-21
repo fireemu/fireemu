@@ -1965,13 +1965,24 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
       if (srv->store.snapshots[i].valid) retained++;
     }
-    char body[256];
-    snprintf(body,
-             sizeof(body),
-             "{\"session\":\"default\",\"retained\":%zu,\"limit\":%u,\"remaining\":%zu}",
-             retained,
-             (unsigned)FEMU_BTREE_MAX_SNAPSHOTS,
-             (size_t)FEMU_BTREE_MAX_SNAPSHOTS - retained);
+    char body[256U + FEMU_BTREE_MAX_SNAPSHOTS * (FEMU_BTREE_MAX_SNAP_NAME_LEN + FEMU_RFC3339_MAX_BYTES + 32U)];
+    size_t used = (size_t)snprintf(body, sizeof(body),
+        "{\"session\":\"default\",\"retained\":%zu,\"limit\":%u,\"remaining\":%zu,\"snapshots\":[",
+        retained, (unsigned)FEMU_BTREE_MAX_SNAPSHOTS, (size_t)FEMU_BTREE_MAX_SNAPSHOTS - retained);
+    const char *sep = "";
+    for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
+      const femu_btree_snapshot_t *snap = &srv->store.snapshots[i];
+      if (!snap->valid) continue;
+      /* Checkpoint names are bounded JSON-safe ASCII and may fill the entire slot. */
+      int slot = find_snap_clock_slot(srv, femu_slice_from_bytes((const uint8_t *)snap->name, snap->name_len));
+      char rfc[FEMU_RFC3339_MAX_BYTES];
+      if (slot < 0 || femu_format_rfc3339(srv->snap_clocks[slot].instant, false, rfc, NULL) != FEMU_CLOCK_OK)
+        rfc[0] = 0;
+      used += (size_t)snprintf(body + used, sizeof(body) - used, "%s{\"name\":\"%.*s\",\"clock\":\"%s\"}",
+                               sep, (int)snap->name_len, snap->name, rfc);
+      sep = ",";
+    }
+    memcpy(body + used, "]}", 3U);
     send_http1_json(srv, c, 200U, "OK", body, ka);
     return;
   }

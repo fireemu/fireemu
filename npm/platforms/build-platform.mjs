@@ -75,6 +75,7 @@ export const RUNNER_FILES = [
   "invocation-error.mjs",
   "schedule-delivery.mjs",
   "task-auth.mjs",
+  "task-dispatch.mjs",
 ];
 
 function parseArgs(argv) {
