@@ -1,20 +1,18 @@
 import { defineConfig } from "vitest/config";
 import pulsec from "@pulsec/vite";
 import pulsecVitest from "@pulsec/vitest";
-import solid from "vite-plugin-solid";
 import tailwindcss from "@tailwindcss/vite";
 
 // The app is served by the daemon under /ui; in development `vite` proxies the API to a
 // running daemon (FIREEMU_UI_PROXY, default http://127.0.0.1:4000).
 const proxyTarget = process.env.FIREEMU_UI_PROXY ?? "http://127.0.0.1:4000";
 
-// pulsec compiles the `.ts` modules. tsconfig sets `jsx: "preserve"`, so it leaves `.tsx` to
-// vite-plugin-solid, which owns the Solid JSX transform.
-const typescript = process.env.VITEST ? pulsecVitest() : pulsec();
+// pulsec compiles both `.ts` and Solid `.tsx`/`.jsx` modules natively.
+const typescript = process.env.VITEST ? pulsecVitest({ jsx: "solid" }) : pulsec({ jsx: "solid" });
 
 export default defineConfig({
   base: "/ui/",
-  plugins: [typescript, solid(), tailwindcss()],
+  plugins: [typescript, tailwindcss()],
   build: {
     outDir: "dist",
     emptyOutDir: true,
