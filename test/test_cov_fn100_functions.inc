@@ -635,7 +635,7 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
   }
   CHECK(srv.fn_rt != NULL);
 
-  /* Trigger blocking auth beforeCreate + beforeSignIn under production_exact ->
+  /* Trigger blocking auth beforeCreate + beforeSignIn + signInWithIdp under production_exact ->
    * rt_cb_auth_blocking_policy, rt_append_json_str_member, rt_append_prod_blocking_user_record. */
   fn100_fn_http(&srv, srv.bound_http_port, "POST",
                 "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo",
@@ -647,15 +647,23 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
                 "Content-Type: application/json\r\n",
                 "{\"email\":\"alice@example.com\",\"password\":\"pw123456\",\"returnSecureToken\":true}",
                 fn100_fn_resp, sizeof(fn100_fn_resp));
+  fn100_fn_http(&srv, srv.bound_http_port, "POST",
+                "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=demo",
+                "Content-Type: application/json\r\n",
+                "{\"postBody\":\"id_token=eyJhbGciOiJub25lIn0.eyJzdWIiOiJpZHAxIiwiZW1haWwiOiJpZHAxQGV4YW1wbGUuY29tIn0.&providerId=google.com\","
+                "\"requestUri\":\"http://localhost\",\"returnSecureToken\":true}",
+                fn100_fn_resp, sizeof(fn100_fn_resp));
   fn100_fn_step_ms(&srv, 30U);
 
-  /* Advance virtual clock past multiple minutes ->
+  /* Freeze and advance virtual clock past multiple minutes ->
    * femu_fn_schedule_before, rt_schedule_latest, rt_publish_schedule. */
   char auth_hdr[192];
   snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s\r\nContent-Type: application/json\r\n", srv.control_token);
-  fn100_fn_http(&srv, srv.bound_http_port, "POST", "/v1/sessions/default/clock:advance",
-                auth_hdr, "{\"seconds\":300}", fn100_fn_resp, sizeof(fn100_fn_resp));
-  fn100_fn_step_ms(&srv, 30U);
+  fn100_fn_http(&srv, srv.bound_http_port, "POST", "/v1/clock/freeze",
+                auth_hdr, "{}", fn100_fn_resp, sizeof(fn100_fn_resp));
+  fn100_fn_http(&srv, srv.bound_http_port, "POST", "/v1/clock/advance",
+                auth_hdr, "{\"ms\":300000}", fn100_fn_resp, sizeof(fn100_fn_resp));
+  fn100_fn_step_ms(&srv, 50U);
 
   /* Enqueue a strict task and inspect it after dispatch -> rt_task_timestamp_micros. */
   uint16_t tasks_port = srv.bound_product_port[FEMU_PRODUCT_TASKS];
@@ -723,6 +731,11 @@ static void fn100_fn_cover_multi_codebase(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_cov_fn100_functions(void) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  const char *refresh_frames[] = {"{\"type\":\"python:refresh\",\"snapshot\":\"../invalid\"}"};
+  femu_fn_test_python_state_t refresh_states[1];
+  CHECK(!femu_fn_test_python_hellos(refresh_frames, 1U, false, false, refresh_states));
+#endif
   fn100_fn_cover_headers_and_pure();
   fn100_fn_cover_remote_pubsub_await();
   fn100_fn_cover_strict_manifest_sched();

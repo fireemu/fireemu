@@ -625,6 +625,10 @@ static void fn100_svc_headers_misc(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_cov_fn100_services_headers(void) {
+  const uint8_t zeros[] = {'0', '0', '0'};
+  const uint8_t nonzero[] = {'0', '1', '0'};
+  CHECK(fn100_svc_femu_fs_all_zeros_unused(zeros, 0U, sizeof(zeros)));
+  CHECK(!fn100_svc_femu_fs_all_zeros_unused(nonzero, 0U, sizeof(nonzero)));
   fn100_svc_headers_auth();
   fn100_svc_headers_firestore();
   fn100_svc_headers_misc();
@@ -886,7 +890,7 @@ static void fn100_svc_test_auth_and_config(void) {
     (void)femu_sessions_add(reg, &sreq, smsg, sizeof(smsg));
     memset(&req, 0, sizeof(req));
     req.method = femu_slice_from_cstr("POST");
-    req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/other-proj/accounts:lookup");
+    req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/accounts:lookup");
     req.query_raw = femu_slice_from_cstr("key=unknown-key");
     req.headers[0].name = femu_slice_from_cstr("content-type");
     req.headers[0].value = femu_slice_from_cstr("application/json");
@@ -950,16 +954,23 @@ static void fn100_svc_test_firestore_paths(void) {
   CHECK(imp == FEMU_SVC_OK);
   femu_btree_destroy(&staged);
 
-  /* fs_composite_has_ambiguous_number via REST runQuery EQUAL on a map containing an integer. */
+  /* fs_composite_has_ambiguous_number via REST runQuery EQUAL on a map containing an integer
+   * with Security Rules active (no Bearer owner). */
+  const char *rules_src =
+      "rules_version = '2';\n"
+      "service cloud.firestore {\n"
+      "  match /databases/{database}/documents {\n"
+      "    match /items/{doc} { allow read: if resource.data.meta == {'n': 1}; }\n"
+      "  }\n"
+      "}\n";
+  (void)femu_services_set_rules(&e.svc, femu_slice_from_cstr(rules_src), NULL, NULL);
   femu_http1_req_t req;
   memset(&req, 0, sizeof(req));
   req.method = femu_slice_from_cstr("POST");
   req.path_raw = femu_slice_from_cstr("/v1/projects/demo-proj/databases/(default)/documents:runQuery");
   req.headers[0].name = femu_slice_from_cstr("content-type");
   req.headers[0].value = femu_slice_from_cstr("application/json");
-  req.headers[1].name = femu_slice_from_cstr("authorization");
-  req.headers[1].value = femu_slice_from_cstr("Bearer owner");
-  req.header_count = 2U;
+  req.header_count = 1U;
   req.body = femu_slice_from_cstr(
       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}],"
       "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"m\"},\"op\":\"EQUAL\","
@@ -1003,8 +1014,76 @@ static void fn100_svc_test_firestore_paths(void) {
   fn100_svc_env_close(&e);
 }
 
+/* Exercise femu_fs_webchannel_server.c: send_part via loopback WebChannel back-channel GET. */
+static void fn100_svc_test_webchannel_send_part(void) {
+  femu_server_t *srv = (femu_server_t *)calloc(1U, sizeof(*srv));
+  CHECK(srv != NULL);
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-wc-fn100";
+  CHECK(femu_server_init(srv, &cfg));
+  uint16_t port = srv->bound_firestore_port;
+  CHECK(port != 0U);
+
+  /* Step 1: Open WebChannel session (POST VER=8&RID=1). */
+  int fd1 = femu_test_connect_loopback(port);
+  CHECK(fd1 >= 0);
+  const char *body1 = "count=0";
+  char req1[1024];
+  int n1 = snprintf(
+      req1, sizeof(req1),
+      "POST /google.firestore.v1.Firestore/Listen/channel?database=projects%%2Fdemo-wc-fn100%%2Fdatabases%%2F(default)"
+      "&VER=8&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid HTTP/1.1\r\n"
+      "Host: 127.0.0.1:%u\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+      (unsigned)port, strlen(body1), body1);
+  CHECK(n1 > 0);
+  femu_test_send_all(srv, fd1, req1, (size_t)n1);
+  char resp1[4096];
+  size_t got1 = 0U;
+  for (int i = 0; i < 60 && got1 + 1U < sizeof(resp1); i++) {
+    (void)femu_server_step(srv, 5);
+    ssize_t r = recv(fd1, resp1 + got1, sizeof(resp1) - 1U - got1, MSG_DONTWAIT);
+    if (r > 0) got1 += (size_t)r;
+    else if (r == 0) break;
+  }
+  resp1[got1] = '\0';
+  close(fd1);
+
+  /* Extract SID from response body (format: [[0,["c","<SID>",...]]]). */
+  char sid[128] = {0};
+  const char *cpos = strstr(resp1, "[\"c\",\"");
+  if (cpos != NULL) {
+    cpos += 6;
+    size_t k = 0U;
+    while (cpos[k] != '\0' && cpos[k] != '"' && k + 1U < sizeof(sid)) {
+      sid[k] = cpos[k];
+      k++;
+    }
+    sid[k] = '\0';
+  }
+  if (sid[0] != '\0') {
+    int fd2 = femu_test_connect_loopback(port);
+    if (fd2 >= 0) {
+      char req2[1024];
+      int n2 = snprintf(
+          req2, sizeof(req2),
+          "GET /google.firestore.v1.Firestore/Listen/channel?database=projects%%2Fdemo-wc-fn100%%2Fdatabases%%2F(default)"
+          "&VER=8&RID=rpc&SID=%s&CI=0&AID=0&TYPE=xmlhttp HTTP/1.1\r\n"
+          "Host: 127.0.0.1:%u\r\nConnection: keep-alive\r\n\r\n",
+          sid, (unsigned)port);
+      if (n2 > 0) femu_test_send_all(srv, fd2, req2, (size_t)n2);
+      for (int i = 0; i < 30; i++) (void)femu_server_step(srv, 5);
+      close(fd2);
+    }
+  }
+  femu_server_destroy(srv);
+  free(srv);
+}
+
 static FEMU_TEST_NOINLINE void test_cov_fn100_services_integration(void) {
   fn100_svc_test_storage_restore_and_spill();
   fn100_svc_test_auth_and_config();
   fn100_svc_test_firestore_paths();
+  fn100_svc_test_webchannel_send_part();
 }

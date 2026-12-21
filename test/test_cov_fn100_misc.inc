@@ -468,6 +468,19 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_misc_json_re2_runtime(void) {
       CHECK(femu_json_esf_render(&diag, body, &arena, &msg));
       CHECK(msg.len > 0U);
     }
+    /* Non-strict UTF-8 parse error whose caret excerpt includes invalid UTF-8 -> femu_json_esf_invalid_utf8_prefix. */
+    {
+      const uint8_t bad_ctx[] = {'{', '"', 'a', 0xF0U, 0x90U, 0x80U, '"', ':', ' ', '@', '}'};
+      femu_json_val_t val;
+      femu_json_esf_error_t diag;
+      memset(&diag, 0, sizeof(diag));
+      femu_slice_t body = femu_slice_from_bytes(bad_ctx, sizeof(bad_ctx));
+      femu_json_esf_status_t st = femu_json_esf_parse(body, false, &arena, &val, &diag);
+      CHECK(st == FEMU_JSON_ESF_ERR_SYNTAX);
+      femu_slice_t msg = {0};
+      CHECK(femu_json_esf_render(&diag, body, &arena, &msg));
+      CHECK(msg.len > 0U);
+    }
     femu_arena_destroy(&arena);
   }
 
@@ -671,6 +684,9 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_misc_toml_ui_wire(void) {
     socklen_t slen = sizeof(sin);
     CHECK(getsockname(lfd, (struct sockaddr *)&sin, &slen) == 0);
     uint16_t fake_port = ntohs(sin.sin_port);
+    /* Close the listener before forwarding so connect/send fails with ECONNREFUSED -> fwd_io_error. */
+    close(lfd);
+    lfd = -1;
 
     femu_server_t srv;
     femu_server_config_t cfg;
@@ -696,23 +712,14 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_misc_toml_ui_wire(void) {
     femu_conn_ref_t dummy = {0U, 0U};
     (void)femu_ui_ops.on_request(&srv, ctx, dummy, &req);
 
-    struct pollfd pfd = {lfd, POLLIN, 0};
-    if (poll(&pfd, 1, 200) > 0) {
-      int afd = accept(lfd, NULL, NULL);
-      if (afd >= 0) {
-        struct linger lg = {1, 0};
-        (void)setsockopt(afd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
-        close(afd);
-      }
-    }
     for (int i = 0; i < 20; i++) {
+      (void)femu_server_step(&srv, 5);
       femu_ui_ops.on_tick(&srv, ctx, 1000ULL + (uint64_t)i);
-      (void)poll(NULL, 0, 5);
     }
 
     femu_ui_ops.destroy(ctx);
     femu_server_destroy(&srv);
-    close(lfd);
+    if (lfd >= 0) close(lfd);
   }
 
   /* wire: femu_grpc_encoding_valid */
