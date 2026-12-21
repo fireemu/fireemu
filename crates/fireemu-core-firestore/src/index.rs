@@ -84,9 +84,11 @@ pub struct IndexDefinition {
 /// Most fields a composite index may have (`FS-LIMIT-FIELDS-PER-COMPOSITE-INDEX`).
 pub const MAX_COMPOSITE_INDEX_FIELDS: usize = 100;
 
-/// Most composite indexes a database may have: 200, the billing-disabled plan
-/// (`FS-LIMIT-COMPOSITE-INDEXES`), which is the one fireemu models.
-pub const MAX_COMPOSITE_INDEXES: usize = 200;
+/// Local capacity for each index configuration list, independent of billing quotas.
+pub const MAX_CONFIG_INDEX_ENTRIES: usize = 8_192;
+
+/// Configured and runtime composite indexes share one database capacity.
+pub const MAX_COMPOSITE_INDEXES: usize = MAX_CONFIG_INDEX_ENTRIES;
 
 /// Why a composite index definition is refused, whichever way it arrives: the index file,
 /// or `collectionGroups/{g}/indexes.create`.

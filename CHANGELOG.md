@@ -13,6 +13,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 ### Fixed
 
 - Clear per-project `(default)` Firestore Security Rules overrides when `PUT /v1/rules` or `DELETE /v1/rules` updates or removes the default release, ensuring deleted releases refuse client requests with `PERMISSION_DENIED` under the `strict` profile.
+- Raise remaining Spark-tier hardcoded 200 limits to 8,192 for `firestore.indexes.json` `fieldOverrides`, Firestore Admin API `CreateIndex`, and Enterprise `textIndexes`, and accept `limits.firestorePlan.billingEnabled = true` in configuration.
 
 ## [0.80.6] - 2026-12-21
 

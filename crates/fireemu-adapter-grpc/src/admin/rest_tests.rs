@@ -754,7 +754,7 @@ fn an_index_create_applies_the_index_file_shape_rules() {
 }
 
 /// FS-11: the index file's composite indexes and the ones created at run time count
-/// together against the 200 of a database.
+/// together against the database capacity.
 #[test]
 fn composite_indexes_of_the_file_and_of_the_run_count_together() {
     use fireemu_core_firestore::index::{
@@ -767,7 +767,7 @@ fn composite_indexes_of_the_file_and_of_the_run_count_together() {
         "/v1/projects/p/databases?databaseId=capdb",
         native(),
     );
-    let configured: Vec<IndexDefinition> = (0..199)
+    let configured: Vec<IndexDefinition> = (0..8_191)
         .map(|i| IndexDefinition {
             collection_group: fireemu_core_types::ids::CollectionId::try_new(format!("c{i}"))
                 .unwrap(),
@@ -798,10 +798,14 @@ fn composite_indexes_of_the_file_and_of_the_run_count_together() {
         )
     };
     let (status, answer) = create("one");
-    assert_eq!(status, 200, "the 200th index is accepted: {answer}");
+    assert_eq!(status, 200, "the 8192nd index is accepted: {answer}");
     let (status, answer) = create("two");
-    assert_eq!(status, 429, "the 201st is refused: {answer}");
+    assert_eq!(status, 429, "the 8193rd is refused: {answer}");
     assert_eq!(answer["error"]["status"], "RESOURCE_EXHAUSTED");
+    assert!(answer["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("8192"));
     // A duplicate of an existing index is still ALREADY_EXISTS, not a capacity refusal.
     let (status, answer) = create("one");
     assert_eq!(status, 409, "{answer}");

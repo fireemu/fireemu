@@ -1054,6 +1054,8 @@ pub struct RuntimeConfig {
     /// (`firestore.enforceLimits`; profile default). When it does not, each violation is
     /// reported as an `FS_LIMIT_OBSERVED:<id>` warning and the query runs.
     pub enforce_limits: bool,
+    /// Billing profile for plan-dependent Firestore limits.
+    pub firestore_plan: fireemu_core_limits::plan::FirestorePlanProfile,
     /// How a caller's ID token is verified on the Firestore, Storage and Realtime Database Rules surfaces
     /// (profile-derived; there is no key of its own).
     pub token_acceptance: TokenAcceptance,
@@ -2051,6 +2053,7 @@ impl Default for RuntimeConfig {
             firestore_location: "nam5".to_owned(),
             firestore_missing_indexes: profile.missing_indexes(),
             enforce_limits: profile.enforce_limits(),
+            firestore_plan: fireemu_core_limits::plan::FirestorePlanProfile::default(),
             production_exact: false,
             development_defaults: Vec::new(),
             token_acceptance: profile.token_acceptance(),
@@ -2671,7 +2674,7 @@ impl RuntimeConfig {
             "limits.warningThresholds" | "limits.warningsAsErrors" => Some(json!([])),
             "limits.perLimitWarningThresholds" => Some(json!({})),
             "limits.quotaAccounting" => Some(json!("off")),
-            "limits.firestorePlan.billingEnabled" => Some(json!(false)),
+            "limits.firestorePlan.billingEnabled" => Some(json!(self.firestore_plan.billing_enabled)),
             "limits.firestorePlan.compositeIndexLimitOverride" | "limits.firestorePlan.singleFieldConfigLimitOverride" | "limits.firestorePlan.enterpriseIndexLimitOverride" => Some(Value::Null),
             "firestore.pipeline.unknownStagePolicy" => Some(json!("reject")),
             "firestore.pipeline.writeStagePolicy" => Some(json!("reject-unimplemented")),
@@ -3827,7 +3830,7 @@ impl RuntimeConfig {
         }
     }
 
-    fn parse_firestore_plan(limits: &Map<String, Value>) -> Result<(), ConfigError> {
+    fn parse_firestore_plan(&mut self, limits: &Map<String, Value>) -> Result<(), ConfigError> {
         let Some(value) = limits.get("firestorePlan") else {
             return Ok(());
         };
@@ -3842,14 +3845,9 @@ impl RuntimeConfig {
             }
         }
         if let Some(value) = plan.get("billingEnabled") {
-            let enabled = value.as_bool().ok_or_else(|| {
+            self.firestore_plan.billing_enabled = value.as_bool().ok_or_else(|| {
                 ConfigError("limits.firestorePlan.billingEnabled must be a boolean".to_owned())
             })?;
-            if enabled {
-                return Err(ConfigError(
-                    "limits.firestorePlan.billingEnabled is not implemented; use false".to_owned(),
-                ));
-            }
         }
         for key in FIRESTORE_PLAN_OVERRIDE_KEYS {
             let Some(value) = plan.get(key) else {
@@ -3916,7 +3914,7 @@ impl RuntimeConfig {
         Ok(())
     }
 
-    fn parse_limits(limits: &Value) -> Result<(), ConfigError> {
+    fn parse_limits(&mut self, limits: &Value) -> Result<(), ConfigError> {
         let limits = limits
             .as_object()
             .ok_or_else(|| ConfigError("limits must be an object".to_owned()))?;
@@ -3938,7 +3936,7 @@ impl RuntimeConfig {
         Self::parse_per_limit_warning_thresholds(limits)?;
         Self::parse_warnings_as_errors(limits)?;
         Self::parse_quota_accounting(limits)?;
-        Self::parse_firestore_plan(limits)
+        self.parse_firestore_plan(limits)
     }
 
     /// Applies the parts of a `firebase.json` the daemon can honour. Paths are relative to
@@ -6477,7 +6475,7 @@ impl RuntimeConfig {
             cfg.set_production_exact(exact);
         }
         if let Some(limits) = obj.get("limits") {
-            Self::parse_limits(limits)?;
+            cfg.parse_limits(limits)?;
         }
         if let Some(bind) = obj.get("bind").and_then(Value::as_str) {
             loopback_host(bind, "bind")?;
@@ -9912,6 +9910,30 @@ mod tests {
     }
 
     #[test]
+    fn billing_plan_is_reported_for_both_boolean_values() {
+        for enabled in [false, true] {
+            let input = json!({"schemaVersion": 1, "limits": {"firestorePlan": {"billingEnabled": enabled}}});
+            let cfg = RuntimeConfig::from_json(&input).unwrap();
+            let rows = cfg.config_show(&input);
+            let row = rows
+                .iter()
+                .find(|row| row["key"] == "limits.firestorePlan.billingEnabled")
+                .unwrap();
+            assert_eq!(row["value"], enabled);
+            assert_eq!(row["source"], "explicit");
+        }
+    }
+
+    #[test]
+    fn firebase_json_accepts_default_and_one_hundred_named_databases() {
+        let mut entries = vec![json!({"database": "(default)"})];
+        entries.extend((0..100).map(|i| json!({"database": format!("database-{i}")})));
+        let cfg = layered(&json!({"firestore": entries}));
+        assert_eq!(cfg.firestore_databases.len(), 101);
+        assert!(cfg.firestore_databases.contains_key("database-99"));
+    }
+
+    #[test]
     fn unsupported_limits_values_are_rejected_with_their_paths() {
         let cases = [
             (json!({"enforcement": "strict"}), "limits.enforcement"),
@@ -9934,10 +9956,6 @@ mod tests {
             (
                 json!({"quotaAccounting": "observe"}),
                 "limits.quotaAccounting",
-            ),
-            (
-                json!({"firestorePlan": {"billingEnabled": true}}),
-                "limits.firestorePlan.billingEnabled",
             ),
             (
                 json!({"firestorePlan": {"compositeIndexLimitOverride": 100}}),
