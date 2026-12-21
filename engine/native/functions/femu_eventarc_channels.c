@@ -70,7 +70,8 @@ void femu_ea_rfc3339(uint64_t nanos, char out[40]) {
   struct tm tm_utc;
   memset(&tm_utc, 0, sizeof(tm_utc));
   /* Unsigned 64-bit nanoseconds span 1970 through 2554, always a four-digit year. */
-  if (!gmtime_r(&secs, &tm_utc) || strftime(out, 40U, "%Y-%m-%dT%H:%M:%S", &tm_utc) != 19U) {
+  struct tm *utc_p = gmtime_r(&secs, &tm_utc);
+  if (utc_p == NULL || strftime(out, 40U, "%Y-%m-%dT%H:%M:%S", utc_p) != 19U) {
     out[0] = '\0';
     return;
   }
