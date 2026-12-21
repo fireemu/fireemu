@@ -804,7 +804,7 @@ impl RulesEnforcer {
         }
     }
 
-    fn project_rules(&self, project: &str, database: &str) -> Arc<RulesetSlot> {
+    pub(crate) fn project_rules(&self, project: &str, database: &str) -> Arc<RulesetSlot> {
         let key = format!("projects/{project}/databases/{database}");
         let slot = self
             .runtime_database_rules

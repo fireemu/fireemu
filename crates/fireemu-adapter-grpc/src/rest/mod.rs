@@ -1067,7 +1067,10 @@ impl RestState {
                 "this daemon evaluates no Security Rules, so it reports no coverage",
             ));
         };
-        let loaded = rules.rules().snapshot().map_err(Status::internal)?;
+        let loaded = rules
+            .project_rules(project, "(default)")
+            .snapshot()
+            .map_err(Status::internal)?;
         let snapshot = coverage_snapshot(&loaded)?;
         Ok(coverage_body(&loaded, &snapshot, html))
     }
