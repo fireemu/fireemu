@@ -152,8 +152,14 @@ static inline size_t femu_visible_copy(_array uint8_t *dst, _array const uint8_t
  * (scripts/check-format-directives.py finds one in the sources). */
 femu_slice_t femu_format(femu_arena_t *arena, bool visible, const char *fmt, va_list args);
 
+#if defined(__MINGW32__) && defined(__MINGW_PRINTF_FORMAT)
+#define FEMU_PRINTF_FMT __MINGW_PRINTF_FORMAT
+#else
+#define FEMU_PRINTF_FMT printf
+#endif
+
 /* The same text, NULs visible, as a C string in the `cap` bytes at `dst`, cut to fit. Returns `dst`. */
-char *femu_format_bounded(char *dst, size_t cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+char *femu_format_bounded(char *dst, size_t cap, const char *fmt, ...) __attribute__((format(FEMU_PRINTF_FMT, 3, 4)));
 
 /* `text` as a C string in `arena`, its NULs made visible; a fixed text when out of memory, so never NULL. */
 const char *femu_visible_text(femu_arena_t *arena, femu_slice_t text);

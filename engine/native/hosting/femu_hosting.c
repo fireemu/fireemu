@@ -524,13 +524,14 @@ check_ignore:
 #ifdef _WIN32
     absolute_pattern = absolute_pattern || (*pattern && pattern[1] == ':');
 #endif
-    if (absolute_pattern && s->ignore_root) {
-      size_t prefix = strlen(s->ignore_root);
-      while (prefix && s->ignore_root[prefix - 1] == '/') --prefix;
+    const char *root_dir = s->ignore_root ? s->ignore_root : s->path;
+    if (absolute_pattern && root_dir) {
+      size_t prefix = strlen(root_dir);
+      while (prefix && root_dir[prefix - 1] == '/') --prefix;
       size_t len = prefix + strlen(relative) + 2;
       char *absolute = femu_arena_alloc(a, len);
       if (!absolute) return -2;
-      memcpy(absolute, s->ignore_root, prefix);
+      memcpy(absolute, root_dir, prefix);
       absolute[prefix] = '/';
       memcpy(absolute + prefix + 1, relative, len - prefix - 1);
       candidate = absolute;

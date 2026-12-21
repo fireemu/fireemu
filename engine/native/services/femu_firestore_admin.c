@@ -484,7 +484,7 @@ static bool fsa_error_echo(fsa_reply_t *r, const char *code, const char *before,
   return fsa_error(r, code, (const char *)text.ptr);
 }
 
-static bool fsa_errorf(fsa_reply_t *r, const char *code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static bool fsa_errorf(fsa_reply_t *r, const char *code, const char *fmt, ...) __attribute__((format(FEMU_PRINTF_FMT, 3, 4)));
 static bool fsa_errorf(fsa_reply_t *r, const char *code, const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);

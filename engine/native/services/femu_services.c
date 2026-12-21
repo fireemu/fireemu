@@ -1246,7 +1246,7 @@ static void fs_put_rust_debug_str(svc_buf_t *b, femu_slice_t s);
 
 
 static bool fs_rust_parse_int(femu_slice_t text, bool wide, int64_t *out);
-static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) __attribute__((format(FEMU_PRINTF_FMT, 2, 3)));
 
 /* A JSON conversion error precedes Firestore's map-key rules. Keep the protobuf path
  * on the stack and allocate only when rendering a diagnostic. */

@@ -19,7 +19,11 @@ static inline void femu_diagnostic_text(FILE *out, const char *text) { femu_diag
 
 /* Format before escaping so precision limits apply to the original input, NULs included. */
 #if defined(__GNUC__)
+#if defined(__MINGW32__) && defined(__MINGW_PRINTF_FORMAT)
+__attribute__((format(__MINGW_PRINTF_FORMAT, 1, 2)))
+#else
 __attribute__((format(printf, 1, 2)))
+#endif
 #endif
 static inline void femu_diagnostic_line(const char *format, ...) {
   femu_arena_t arena;

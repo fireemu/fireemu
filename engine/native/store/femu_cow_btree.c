@@ -22,15 +22,6 @@ bool femu_btree_is_valid_snap_name(_array const uint8_t *name, size_t len)
     }
     i = i + 1U;
   }
-  /* Reject reserved baseline identifier `"__fireemu_baseline__"` (20 ASCII bytes) */
-  if (len == 20U &&
-      name[0U] == 95U && name[1U] == 95U && name[2U] == 102U && name[3U] == 105U &&
-      name[4U] == 114U && name[5U] == 101U && name[6U] == 101U && name[7U] == 109U &&
-      name[8U] == 117U && name[9U] == 95U && name[10U] == 98U && name[11U] == 97U &&
-      name[12U] == 115U && name[13U] == 101U && name[14U] == 108U && name[15U] == 105U &&
-      name[16U] == 110U && name[17U] == 101U && name[18U] == 95U && name[19U] == 95U) {
-    return false;
-  }
   return true;
 }
 

@@ -1279,8 +1279,8 @@ static FEMU_TEST_NOINLINE void test_cow_btree_snapshots_and_splits(void) {
 
   /* Snapshot name validation (`control.rs:2913-2925`) */
   CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("")) == FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
-  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("__fireemu_baseline__")) ==
-        FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
+  CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("__fireemu_baseline__")) == FEMU_STORE_OK);
+  CHECK(femu_btree_delete_checkpoint(&tree, femu_slice_from_cstr("__fireemu_baseline__")) == FEMU_STORE_OK);
   CHECK(femu_btree_checkpoint(&tree, femu_slice_from_cstr("bad/name")) ==
         FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
 

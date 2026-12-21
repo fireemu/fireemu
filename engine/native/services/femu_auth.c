@@ -265,7 +265,7 @@ static const char kAuthBlockingReservedClaims[] =
 
 /* One line of text on stdout and in the log: `message` ends with the line feed, which the log keeps. Whatever the quoted
  * values hold, they reach both whole, and none of them starts a line of its own. */
-static void auth_log_notice(femu_services_t *svc, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void auth_log_notice(femu_services_t *svc, const char *fmt, ...) __attribute__((format(FEMU_PRINTF_FMT, 2, 3)));
 static void auth_log_notice(femu_services_t *svc, const char *fmt, ...) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 1024U)) return;
