@@ -2819,6 +2819,23 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_pict(void) {
       const femu_json_val_t *display = femu_json_object_get(phone, femu_slice_from_cstr("displayName"));
       CHECK(named ? display != NULL && display->kind == FEMU_JSON_STRING && femu_slice_eq(display->u.str_val, femu_slice_from_cstr("Phone")) : display == NULL);
     }
+    if (!pending) {
+      const femu_json_val_t *uid = femu_json_object_get(totp, femu_slice_from_cstr("mfaEnrollmentId"));
+      CHECK(uid && uid->kind == FEMU_JSON_STRING);
+      const char *id = sa5_fmt(&e, "%.*s", (int)uid->u.str_val.len, uid->u.str_val.ptr);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_fmt(&e, "{\"localId\":\"display\",\"mfa\":{\"enrollments\":[{\"totpInfo\":{},\"mfaEnrollmentId\":\"%s\"},{\"phoneInfo\":\"+16505550109\",\"mfaEnrollmentId\":\"mobile\"}]}}", id))));
+      const char *withdraw = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:withdraw";
+      const char *removed = list ? "mobile" : id;
+      const char *kept = list ? id : "mobile";
+      CHECK(sa5_ok(&e, sa5_v2(&e, withdraw, sa5_fmt(&e, "{\"idToken\":\"%s\",\"mfaEnrollmentId\":\"%s\"}", token, removed))));
+      token = sa2_member(&e, "idToken");
+      CHECK(sa5_v2(&e, withdraw, sa5_fmt(&e, "{\"idToken\":\"%s\",\"mfaEnrollmentId\":\"%s\"}", token, removed)) == 400U);
+      CHECK(sac_has(&e, "MFA_ENROLLMENT_NOT_FOUND"));
+      CHECK(sa5_lookup_has(&e, "display", kept) && !sac_has(&e, removed));
+      CHECK(sa5_ok(&e, sa5_v2(&e, withdraw, sa5_fmt(&e, "{\"idToken\":\"%s\",\"mfaEnrollmentId\":\"%s\"}", token, kept))));
+      CHECK(sa5_ok(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", sa2_member(&e, "idToken")))));
+      CHECK(!sac_has(&e, "mfaEnrollmentId"));
+    }
     sac_close(&e);
     rows++;
   }
@@ -3117,6 +3134,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
   CHECK(sa5_lookup_has(&e, "admin", "\"mfaEnrollmentId\""));
   const char *next_admin_id = sa5_field(&e, "mfaEnrollmentId");
   CHECK(strcmp(next_admin_id, admin_id) != 0 && strcmp(next_admin_id, imported_id) != 0);
+  CHECK(sa5_lookup_has(&e, "admin", "\"enrolledAt\""));
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"admin\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+16505550103\",\"mfaEnrollmentId\":\"keep\",\"enrolledAt\":\"2020-01-02T03:04:05.123Z\"}]}}")));
+  CHECK(sa5_lookup_has(&e, "admin", "\"mfaEnrollmentId\":\"keep\""));
+  CHECK(sac_has(&e, "2020-01-02T03:04:05.123Z"));
   uint64_t seq = e.svc.next_oob_seq;
   CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", "{\"users\":[{\"localId\":\"bad\",\"email\":\"bad@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"mfaEnrollmentId\":\"same\",\"phoneInfo\":\"+16505550101\"},{\"mfaEnrollmentId\":\"same\",\"phoneInfo\":\"+16505550102\"}]},{\"localId\":\"after\",\"email\":\"after@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550103\"}]}]}")));
   CHECK(sac_has(&e, "an imported second factor has an empty enrollment id, or two share one"));

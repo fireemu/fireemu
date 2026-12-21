@@ -9,6 +9,10 @@
 #include "femu_cli_init.h"
 #include "femu_cli_exec.h"
 #ifndef _WIN32
+#include "femu_cli_diagnostic.h"
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
 #include <arpa/inet.h>
 #include <sys/resource.h>
 #endif
@@ -1767,6 +1771,51 @@ bool femu_cli_apply_limits(femu_config_t *cfg) {
   return true;
 }
 
+#ifndef _WIN32
+/* Readiness cannot reserve space against a concurrent writer. Only this relay may block on the inherited description.
+ * The reactor writes to a private, bounded nonblocking socket. Diagnostics are best effort under backpressure. */
+struct diagnostic_sink { int input, output; };
+
+static void *diagnostic_forward(void *context) {
+  struct diagnostic_sink *sink = context;
+  char bytes[PIPE_BUF];
+  for (;;) {
+    ssize_t n = read(sink->input, bytes, sizeof(bytes));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    struct pollfd target = {sink->output, POLLOUT, 0};
+    bool ready = poll(&target, 1, 0) > 0;
+    if (femu_forward_ready(ready, (target.revents & POLLOUT) != 0, (target.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0))
+      (void)write(sink->output, bytes, (size_t)n);
+  }
+  close(sink->output);
+  close(sink->input);
+  return NULL;
+}
+
+static bool diagnostic_redirect(int fd, struct diagnostic_sink *sink) {
+  struct stat st;
+  if (fstat(fd, &st) != 0) return errno == EBADF;
+  if (!femu_capture_stream(S_ISFIFO(st.st_mode), S_ISSOCK(st.st_mode))) return true;
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
+  sink->input = pair[0];
+  sink->output = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  pthread_t thread;
+  if (sink->output >= 0 && !fcntl(pair[0], F_SETFD, FD_CLOEXEC) &&
+      !fcntl(pair[1], F_SETFL, O_NONBLOCK) && !pthread_create(&thread, NULL, diagnostic_forward, sink)) {
+    (void)pthread_detach(thread);
+    int result = dup2(pair[1], fd);
+    close(pair[1]);
+    return result >= 0;
+  }
+  if (sink->output >= 0) close(sink->output);
+  close(pair[0]);
+  close(pair[1]);
+  return false;
+}
+#endif
+
 static int cmd_up(int argc, char **argv) {
   /* `--database-port` / `--pubsub-port`, in `femu_product_id_t` order. */
   static const char *const k_product_port_flags[FEMU_PRODUCT_COUNT] = {
@@ -2491,6 +2540,16 @@ static int cmd_up(int argc, char **argv) {
               !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
     fflush(stdout);
   }
+#ifndef _WIN32
+  static struct diagnostic_sink sinks[2] = {{-1, -1}, {-1, -1}};
+  if (!diagnostic_redirect(STDOUT_FILENO, &sinks[0]) || !diagnostic_redirect(STDERR_FILENO, &sinks[1])) {
+    if (destination.parent >= 0) (void)close(destination.parent);
+    femu_server_destroy(&srv);
+    free(appcheck_config);
+    up_owned_free(owned);
+    return 1;
+  }
+#endif
   /* `exec` shares this stdout and starts its command when the file appears, so the file comes after the banner. */
   int ready_error = cfg.ready_file != NULL && *cfg.ready_file ? femu_server_publish_ready(&srv, cfg.ready_file) : 0;
   if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);
@@ -2535,6 +2594,14 @@ static int cmd_up(int argc, char **argv) {
   femu_server_destroy(&srv);
   free(appcheck_config);
   up_owned_free(owned);
+#ifndef _WIN32
+  /* Allow ordinary captures to drain, with a bounded wait even if another writer won the readiness race. */
+  fflush(NULL);
+  for (int i = 0; i < 2; i++) {
+    struct pollfd relay = {i == 0 ? STDOUT_FILENO : STDERR_FILENO, POLLIN, 0};
+    if (sinks[i].input >= 0 && !shutdown(relay.fd, SHUT_WR)) (void)poll(&relay, 1, 100);
+  }
+#endif
   return cli_shutdown_status(rc, indexes_ok, export_ok);
 }
 

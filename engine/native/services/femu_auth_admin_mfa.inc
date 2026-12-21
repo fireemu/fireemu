@@ -51,7 +51,7 @@ static const char *auth_admin_create_parse(const femu_services_t *svc,
 static const char *auth_admin_phone_factors(const femu_services_t *svc,
                                             const femu_json_val_t *entries,
                                             bool account_disabled,
-                                            size_t totp_factors,
+                                            const auth_user_rec_t *existing,
                                             femu_i128_t now,
                                             femu_arena_t *arena,
                                             femu_slice_t *out_json,
@@ -73,7 +73,7 @@ static bool auth_admin_create(femu_services_t *svc,
   if (refusal != NULL) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
   femu_slice_t factors_json;
   size_t factor_count = 0U;
-  refusal = auth_admin_phone_factors(svc, femu_json_object_get(jb, femu_slice_from_cstr("mfaInfo")), want.disabled, 0U, now,
+  refusal = auth_admin_phone_factors(svc, femu_json_object_get(jb, femu_slice_from_cstr("mfaInfo")), want.disabled, NULL, now,
                                      arena, &factors_json, &factor_count);
   if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
   if (refusal != NULL) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
@@ -1595,16 +1595,15 @@ static bool auth_admin_batch_create(femu_services_t *svc,
 
 /* --- The Administrator's Factors (`parse_phone_factors`, `check_phone_factors`, `set_phone_factors`) --- */
 
-/* An administrator's list of factors (`mfaInfo` of a creation, `mfa.enrollments` of an update) as the account's
- * whole set of factors: each entry a phone factor with a new id (drawn for sequence numbers from
- * `svc->next_oob_seq` on; `*out_count` of them, which the caller advances once it stores the account) and
- * enrolled now. Every entry is judged before anything is built; a non-empty list needs an enabled account and,
- * with the account's `totp_factors` (which the list then replaces too), at most FEMU_AUTH_MAX_FACTORS_PER_USER
- * factors. NULL when it holds, "" when out of memory. */
+static size_t auth_totp_factor_count(const auth_user_rec_t *u);
+static bool auth_totp_last_step(const femu_json_val_t *factor, uint64_t *out);
+static const femu_json_val_t *auth_find_totp_factor(const auth_user_rec_t *u, femu_slice_t enrollment_id);
+
+/* Replace the complete list. Only the server's stored TOTP secret and replay state may be retained. */
 static const char *auth_admin_phone_factors(const femu_services_t *svc,
                                             const femu_json_val_t *entries,
                                             bool account_disabled,
-                                            size_t totp_factors,
+                                            const auth_user_rec_t *existing,
                                             femu_i128_t now,
                                             femu_arena_t *arena,
                                             femu_slice_t *out_json,
@@ -1615,6 +1614,7 @@ static const char *auth_admin_phone_factors(const femu_services_t *svc,
     return NULL;
   }
   if (entries->kind != FEMU_JSON_ARRAY) return "INVALID_ARGUMENT : enrollments must be an array";
+  size_t unlisted = existing ? auth_totp_factor_count(existing) : 0U;
   size_t n = entries->u.array_val.count;
   for (size_t i = 0U; i < n; i++) {
     const femu_json_val_t *item = &entries->u.array_val.items[i];
@@ -1625,6 +1625,12 @@ static const char *auth_admin_phone_factors(const femu_services_t *svc,
     femu_slice_t name;
     bool text = number && auth_opt_str(item, "displayName", &name);
     uint32_t error = femu_auth_admin_enrollment(phone.ptr != NULL, totp != NULL && totp->kind != FEMU_JSON_NULL, number, text);
+    if (error == 1U && existing && totp->kind == FEMU_JSON_OBJECT &&
+        auth_find_totp_factor(existing, auth_json_str_member(item, "mfaEnrollmentId"))) {
+      if (!auth_opt_str(item, "displayName", &name)) return "INVALID_ARGUMENT : displayName must be a string";
+      if (unlisted) unlisted--;
+      continue;
+    }
     if (error == 1U) return "UNSUPPORTED_SECOND_FACTOR : attempting to add a new TOTP enrollment";
     if (error == 2U) return "INVALID_ARGUMENT : only phone second factors (phoneInfo) can be enrolled by an admin";
     if (error == 3U) return "INVALID_PHONE_NUMBER : Invalid format.";
@@ -1636,13 +1642,31 @@ static const char *auth_admin_phone_factors(const femu_services_t *svc,
     if (femu_auth_has_control(name.ptr, name.len)) return "INVALID_ARGUMENT : displayName must not contain control characters";
     if (name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) return "INVALID_ARGUMENT : a profile member is too long";
   }
-  uint32_t limit = femu_auth_admin_factor_limit(n, totp_factors, FEMU_AUTH_MAX_FACTORS_PER_USER, account_disabled);
+  uint32_t limit = femu_auth_admin_factor_limit(n, unlisted, FEMU_AUTH_MAX_FACTORS_PER_USER, account_disabled);
   if (limit == 1U) return "USER_DISABLED";
   if (limit == 2U) return "SECOND_FACTOR_LIMIT_EXCEEDED";
   if (limit == 0U) {
     *out_json = femu_slice_from_cstr("");
     return NULL;
   }
+  femu_slice_t ids[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  femu_i128_t times[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  bool production = auth_mfa_production(svc->profile.kind);
+  for (size_t i = 0U; i < n; i++) {
+    const femu_json_val_t *item = &entries->u.array_val.items[i];
+    femu_slice_t when = {0};
+    ids[i] = (femu_slice_t){0};
+    if (existing && (!auth_opt_str(item, "mfaEnrollmentId", &ids[i]) ||
+                     ids[i].len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || femu_auth_has_control(ids[i].ptr, ids[i].len)))
+      return "INVALID_ARGUMENT : invalid mfaEnrollmentId";
+    if (!ids[i].len) ids[i] = auth_new_enrollment_id(svc, svc->next_oob_seq + (uint64_t)i, arena);
+    if (!ids[i].ptr) return "";
+    times[i] = auth_factor_time(production, now, true);
+    if (existing && (!auth_opt_str(item, "enrolledAt", &when) ||
+                     (when.len && femu_parse_rfc3339(when, &times[i], NULL) != FEMU_CLOCK_OK)))
+      return "INVALID_ARGUMENT : invalid enrolledAt";
+  }
+  if (auth_import_duplicate_factor_ids(ids, n)) return "INVALID_ARGUMENT : duplicate mfaEnrollmentId";
   femu_sbuf_t b;
   size_t capacity = femu_auth_admin_factor_capacity(n, SIZE_MAX);
   if (capacity == 0U) return "";
@@ -1652,14 +1676,24 @@ static const char *auth_admin_phone_factors(const femu_services_t *svc,
     const femu_json_val_t *item = &entries->u.array_val.items[i];
     femu_slice_t name;
     (void)auth_opt_str(item, "displayName", &name);
-    femu_slice_t id = auth_new_enrollment_id(svc, svc->next_oob_seq + (uint64_t)i, arena);
-    if (id.ptr == NULL) {
-      femu_sbuf_free(&b);
-      return "";
-    }
     if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
-    auth_put_stored_phone_factor(&b, id, name, auth_factor_time(auth_mfa_production(svc->profile.kind), now, true), auth_mfa_production(svc->profile.kind),
-                                 auth_json_str_member(item, "phoneInfo"));
+    femu_slice_t phone = auth_json_str_member(item, "phoneInfo");
+    if (phone.ptr) {
+      auth_put_stored_phone_factor(&b, ids[i], name, times[i], production, phone);
+    } else {
+      const femu_json_val_t *stored = auth_find_totp_factor(existing, ids[i]);
+      char timestamp[FEMU_RFC3339_MAX_BYTES];
+      size_t length = 0U;
+      if (!stored || femu_format_rfc3339(times[i], production, timestamp, &length) != FEMU_CLOCK_OK) {
+        femu_sbuf_free(&b);
+        return "";
+      }
+      femu_slice_t when = femu_slice_from_bytes((const uint8_t *)timestamp, length);
+      if (!name.ptr) name = auth_json_str_member(stored, "displayName");
+      uint64_t step;
+      auth_put_stored_totp_factor(&b, ids[i], name, when, auth_json_str_member(stored, "totpSecret"),
+                                  auth_totp_last_step(stored, &step) ? &step : NULL);
+    }
   }
   (void)femu_sbuf_put_byte(&b, ']');
   if (!femu_sbuf_finish_arena(&b, out_json)) return "";

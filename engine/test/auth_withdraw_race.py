@@ -29,7 +29,7 @@ def post(path, body, admin=False, barrier=None, expected_error=None):
         reply = client.getresponse()
         data = json.loads(reply.read())
         if barrier:
-            return reply.status, data.get("error", {}).get("message")
+            return reply.status, data.get("error", {}).get("message"), data.get("idToken")
         if expected_error:
             assert reply.status == 400 and data["error"]["message"] == expected_error
             return
@@ -68,19 +68,40 @@ def run():
         return stored
 
     phones = ["+15555550111", "+15555550112"]
+    stamp = "2021-03-04T05:06:07Z"
+    factors = [dict(phoneInfo=phones[0], mfaEnrollmentId="stable", enrolledAt=""),
+               dict(phoneInfo=phones[1], mfaEnrollmentId="", enrolledAt=stamp)]
+    post(ADMIN + "update", dict(localId=uid, mfa=dict(enrollments=factors)), True)
+    def lookup():
+        return post(ADMIN + "lookup", dict(localId=[uid]), True)["users"][0].get("mfaInfo", [])
+
+    stored = {f["phoneInfo"]: f for f in lookup()}
+    assert stored[phones[0]]["mfaEnrollmentId"] == "stable"
+    assert stored[phones[0]]["enrolledAt"] and stored[phones[0]]["enrolledAt"] != stamp
+    assert stored[phones[1]]["enrolledAt"] == stamp and stored[phones[1]]["mfaEnrollmentId"]
+    for item, message in [(dict(enrolledAt="invalid"), "invalid enrolledAt"),
+                          (dict(mfaEnrollmentId="stable"), "duplicate mfaEnrollmentId")]:
+        bad = [factors[0], dict(factors[1], **item)]
+        post(ADMIN + "update", dict(localId=uid, mfa=dict(enrollments=bad)), True,
+             expected_error="INVALID_ARGUMENT : " + message)
+        assert {f["phoneInfo"]: f for f in lookup()} == stored
     replace(phones)
     replace(phones[1:])
     replace([])
     fresh = post(CLIENT + "signInWithPassword", account)
-    factor = replace(phones[:1])[0]
-    body = dict(idToken=fresh["idToken"], mfaEnrollmentId=factor["mfaEnrollmentId"])
-    post(WITHDRAW, dict(body, mfaEnrollmentId=""), expected_error="MFA_ENROLLMENT_NOT_FOUND")
-    barrier = threading.Barrier(2)
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        results = sorted(pool.map(lambda _: post(WITHDRAW, body, barrier=barrier), range(2)))
-    print(results)
-    assert results[0][0] == 200 and results[1][0] == 400
-    assert results[1][1] in ("TOKEN_EXPIRED", "MFA_ENROLLMENT_NOT_FOUND")
+    factor, other = replace(phones)
+    token = fresh["idToken"]
+    for target, remaining in [(factor, [other]), (other, [])]:
+        body = dict(idToken=token, mfaEnrollmentId=target["mfaEnrollmentId"])
+        post(WITHDRAW, dict(body, mfaEnrollmentId=""), expected_error="MFA_ENROLLMENT_NOT_FOUND")
+        barrier = threading.Barrier(2)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            results = sorted(pool.map(lambda _: post(WITHDRAW, body, barrier=barrier), range(2)))
+        assert results[0][0] == 200 and results[1][0] == 400
+        assert results[1][1] in ("TOKEN_EXPIRED", "MFA_ENROLLMENT_NOT_FOUND")
+        token = results[0][2]
+        assert token and lookup() == remaining
+        assert post(CLIENT + "lookup", dict(idToken=token))["users"][0]["localId"] == uid
     assert post(CLIENT + "signInWithPassword", account)["idToken"]
 
 

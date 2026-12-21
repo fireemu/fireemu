@@ -3950,22 +3950,6 @@ static void fs_rules_log_denial(const femu_services_t *svc,
                                 const femu_cel_auth_t *auth,
                                 const char *reason) {
   if (svc == NULL || !svc->rules_denial_log_active) return;
-#ifndef _WIN32
-  /* The reactor cannot wait for a parent to drain captured diagnostics. Limit nonblocking mode to this notice because inherited descriptors can share file status flags. */
-  struct stat sink;
-  int fd = fileno(stderr);
-  if (fstat(fd, &sink) != 0) return;
-  int restore = -1;
-  if (S_ISFIFO(sink.st_mode) || S_ISSOCK(sink.st_mode)) {
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0) return;
-    if (!(flags & O_NONBLOCK)) {
-      if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return;
-      restore = flags;
-    }
-  }
-  int prior_error = ferror(stderr);
-#endif
   const char *loc_prefix = strcmp(service, "storage") == 0 ? "bucket " : "database ";
   static const char *const methods[] = {"get", "list", "create", "update", "delete", "read"};
   fprintf(stderr, "note: %s: Security Rules denied %s on ", service, methods[fs_cel_method_name(method)]);
@@ -3983,10 +3967,6 @@ static void fs_rules_log_denial(const femu_services_t *svc,
   }
   fprintf(stderr, ": %s\n", reason != NULL ? reason : "denied by Security Rules");
   fflush(stderr);
-#ifndef _WIN32
-  if (restore >= 0) (void)fcntl(fd, F_SETFL, restore);
-  if (!prior_error && ferror(stderr) && (errno == EAGAIN || errno == EWOULDBLOCK)) clearerr(stderr);
-#endif
 }
 
 static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,

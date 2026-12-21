@@ -4715,7 +4715,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       const femu_json_val_t *jenr =
           jmfa->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jmfa, femu_slice_from_cstr("enrollments")) : NULL;
       const char *mfa_refusal =
-          auth_admin_phone_factors(svc, jenr, urec.disabled, auth_totp_factor_count(&urec), now, arena, &urec.mfa_factors_json,
+          auth_admin_phone_factors(svc, jenr, urec.disabled, &urec, now, arena, &urec.mfa_factors_json,
                                    &mfa_factor_count);
       if (mfa_refusal != NULL && mfa_refusal[0] == '\0') {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);

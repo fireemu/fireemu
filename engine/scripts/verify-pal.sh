@@ -210,6 +210,7 @@ verify_kernel "femu_fs_rest_json_syntax" "native/services/femu_fs_rest_json_synt
   femu_fs_json_bare_letter femu_fs_json_digit femu_fs_json_frontend_ws femu_fs_json_missing_first_colon femu_fs_json_caret_start femu_fs_json_caret_end femu_fs_json_invalid_utf8_prefix
 verify_kernel "femu_fs_rest_transaction" "native/services/femu_services.c" femu_fs_rest_selectors_conflict femu_fs_rest_cancel_owned
 verify_kernel "femu_rtdb_root" "native/rtdb/femu_rtdb_root.h" femu_rtdb_root_key_fits
+verify_kernel "femu_cli_diagnostic" "tools/femu_cli_diagnostic.h" femu_capture_stream femu_forward_ready
 verify_kernel "femu_cli_reload" "tools/femu_cli_reload.h" femu_reload_delay femu_reload_warn femu_reload_stable
 verify_kernel "femu_wc_document_resume_policy" "native/services/femu_services.c" femu_wc_resume_action
 verify_kernel "femu_wc_resume" "native/services/femu_fs_webchannel_server.c" \
