@@ -1143,6 +1143,16 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "GET", "/demo-fnrt/us-central1/missing", NULL, NULL, g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
   CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 404U);
   CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "does not exist, valid functions are:") != NULL);
+  CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "us-central1-echo") != NULL);
+  CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "onTick") == NULL);
+  CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "onTopic") == NULL);
+  const char *scheduled_paths[] = {"/demo-fnrt/us-central1/onTick", "/demo-fnrt/us-central1/onTick-0"};
+  for (size_t i = 0U; i < 2U; i++) {
+    cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", scheduled_paths[i], NULL, "{}", g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+    CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 404U);
+    CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "scheduled function") != NULL);
+    CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "POST /v1/sessions/default/clock:runDue") != NULL);
+  }
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "HEAD", "/demo-fnrt/us-central1/missing", NULL, NULL, g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
   CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 404U);
 

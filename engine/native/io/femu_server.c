@@ -1151,7 +1151,7 @@ static const char k_minimal_browser_token_error[] =
  * deliberately excluding `sec-fetch-mode` for Node `undici` compatibility) classify web-page
  * callers, enforce loopback `Origin`, and require `Authorization: Bearer <controlToken>` on
  * privileged mutations even when `require_control_auth == false`. */
-static route_admission_t check_route_admission(const femu_server_t *srv,
+static route_admission_t check_route_admission(femu_server_t *srv,
                                                const femu_http1_req_t *req,
                                                bool require_token_for_process,
                                                bool is_privileged) {
@@ -1177,7 +1177,17 @@ static route_admission_t check_route_admission(const femu_server_t *srv,
   bool token_ok = request_token_matches(srv, req);
   static const route_admission_t answers[] = {ADMIT_OK, ADMIT_UNAUTHORIZED_401, ADMIT_FORBIDDEN_ORIGIN_403,
                                               ADMIT_BROWSER_TOKEN_REQUIRED_403};
-  return answers[srv_admission(origin_count, loopback, require_token_for_process, token_ok, from_browser, is_privileged)];
+  route_admission_t result = answers[srv_admission(origin_count, loopback, require_token_for_process, token_ok,
+                                                    from_browser, is_privileged)];
+  if (result == ADMIT_BROWSER_TOKEN_REQUIRED_403 && !srv->browser_token_warned) {
+    srv->browser_token_warned = true;
+    femu_diagnostic_line("CONTROL_TOKEN_REQUIRED route=%.*s origin=%.*s. Set FIREEMU_CONTROL_TOKEN and send it as "
+                         "Authorization: Bearer <token> from a loopback origin.",
+                         (int)(req->path_raw.len > 256U ? 256U : req->path_raw.len), (const char *)req->path_raw.ptr,
+                         (int)(single_origin.len > 128U ? 128U : single_origin.len),
+                         single_origin.ptr ? (const char *)single_origin.ptr : "");
+  }
+  return result;
 }
 
 static bool enforce_admission_with_headers(femu_server_t *srv,
@@ -2572,6 +2582,20 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   }
   bool is_priv_route = is_privileged_data_route(req, pe, &rp);
 
+  /* 通常表記の消去経路だけを対象とし、ルールや認証コードの管理には適用しない。 */
+  bool wipe = pe == FEMU_WIRE_OK && project_management_route(req->path_raw) && rp.custom_method.len == 0U &&
+              (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) ||
+               femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) &&
+              ((rp.segment_count == 5U && femu_slice_eq(rp.segments[4], femu_slice_from_cstr("accounts"))) ||
+               (rp.segment_count == 7U && femu_slice_eq(rp.segments[4], femu_slice_from_cstr("databases")) &&
+                femu_slice_eq(rp.segments[6], femu_slice_from_cstr("documents"))));
+  const char *host = c->is_control ? srv->bind_hosts.auth : srv->bind_hosts.firestore;
+  bool local_bind = !*host || strcmp(host, "127.0.0.1") == 0 || strcmp(host, "::1") == 0;
+  femu_slice_t origin;
+  bool local_wipe = srv_local_wipe(wipe, local_bind, c->remote_peer,
+                                   wipe && !origin_forbidden(req, &origin) && origin.len != 0U);
+  if (local_wipe) is_priv_route = false;
+
   if (femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
     if (is_priv_route) {
       if (!enforce_admission_or_reply(srv, c, req, false, true)) {
@@ -2604,7 +2628,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       !femu_wire_has_strict_ctl(rp.segments[5].ptr, rp.segments[5].len) &&
       femu_slice_eq(rp.segments[6], femu_slice_from_cstr("documents"))) {
     if (refuse_remote_firestore_change(srv, c, req)) return;
-    if (!enforce_admission_or_reply(srv, c, req, false, true)) {
+    if (!local_wipe && !enforce_admission_or_reply(srv, c, req, false, true)) {
       return;
     }
     if (!clear_scoped_documents(srv, rp.segments[3], rp.segments[5])) {
@@ -2613,7 +2637,9 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       return;
     }
     abort_active_h2_bidi_streams(srv, c);
-    send_http1_json(srv, c, 200U, "OK", "{}", ka);
+    femu_http_header_t headers[FEMU_CORS_MAX_HEADERS];
+    size_t count = local_wipe ? with_cors_headers(headers, origin) : 0U;
+    send_http1_slice(srv, c, 200U, "OK", "application/json", headers, count, femu_slice_from_cstr("{}"), ka);
     return;
   }
 
@@ -4901,8 +4927,18 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     }
     if (req.headers_complete && !c->is_functions_port && origin_forbidden(&req, &gate_origin)) {
       bool whole = we == FEMU_WIRE_OK;
-      send_http1_slice(srv, c, 403U, "Forbidden", NULL, NULL, 0U, femu_slice_from_cstr("forbidden origin"),
-                       whole && req.keep_alive);
+      bool management = project_management_route(req.path_raw) && !request_token_matches(srv, &req) &&
+                        (femu_slice_eq(req.method, femu_slice_from_cstr("DELETE")) ||
+                         femu_slice_eq(req.method, femu_slice_from_cstr("OPTIONS")));
+      if (management && !srv->browser_token_warned) {
+        srv->browser_token_warned = true;
+        femu_diagnostic_line("CONTROL_TOKEN_REQUIRED route=%.*s origin=%.*s. Use a loopback origin and configure "
+                             "FIREEMU_CONTROL_TOKEN for privileged routes.",
+                             (int)(req.path_raw.len > 256U ? 256U : req.path_raw.len), (const char *)req.path_raw.ptr,
+                             (int)(gate_origin.len > 128U ? 128U : gate_origin.len), (const char *)gate_origin.ptr);
+      }
+      send_http1_slice(srv, c, 403U, "Forbidden", management ? "application/json" : NULL, NULL, 0U,
+                       femu_slice_from_cstr(management ? k_browser_token_error : "forbidden origin"), whole && req.keep_alive);
       c->sent_100_continue = false;
       if (!c->active) return;
       if (!whole) break; /* Closing: nothing more is read from this connection. */

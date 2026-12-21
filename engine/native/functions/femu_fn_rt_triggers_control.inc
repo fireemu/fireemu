@@ -3095,7 +3095,19 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
         femu_slice_from_cstr(clock_text), femu_slice_from_cstr(creation), femu_slice_from_cstr(deadline_text), full, NULL, arena);
   } else {
     fn_db_puts(answer, "{\"task\":{\"name\":");
-    fn_db_put_json_str(answer, (const char *)resource.ptr, resource.len);
+    /* エミュレータの応答だけに先頭のスラッシュを補い、内部の識別子は維持する。 */
+    if (resource.len != 0U && resource.ptr[0] == '/') {
+      fn_db_put_json_str(answer, (const char *)resource.ptr, resource.len);
+    } else {
+      char *path = resource.len < SIZE_MAX ? femu_arena_alloc(arena, resource.len + 1U) : NULL;
+      if (path == NULL) {
+        answer->oom = true;
+      } else {
+        path[0] = '/';
+        if (resource.len != 0U) memcpy(path + 1U, resource.ptr, resource.len);
+        fn_db_put_json_str(answer, path, resource.len + 1U);
+      }
+    }
     fn_db_puts(answer, ",\"httpRequest\":{\"url\":");
     fn_db_put_json_str(answer, uri, strlen(uri));
     fn_db_puts(answer, ",\"body\":");

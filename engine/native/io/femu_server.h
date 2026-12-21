@@ -384,6 +384,7 @@ typedef struct femu_server {
   bool nested_pump; /* Saved and restored across nested worker waits. */
   bool fatal_error;
   char project_id[64];
+  bool browser_token_warned;
   char control_token[65];
   /* The per-run Storage capability (reference `daemon.rs` `storage_admin_capability`): 32 hex digits drawn from the
    * operating system at startup, installed in App Check, wiped at shutdown. It is written to exactly one place, the

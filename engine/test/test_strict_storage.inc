@@ -1329,6 +1329,42 @@ static FEMU_TEST_NOINLINE void test_strict_storage_media_headers(void) {
       CHECK(ss_wide_is(&gcs, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
       CHECK(ss_wide_is(&gcs, "x-goog-meta-color", NULL));
       CHECK(ss_wide_is(&gcs, "pragma", "no-cache"));
+
+      /* JSONメタデータと同じキーを含んでいても、ダウンロードでは保存したバイト列をそのまま返す。 */
+      static const char json[] = " {\"kind\":\"storage#object\",\"etag\":\"user\",\"a\":1}\n";
+      static const uint8_t compressed[] = {
+          0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x53, 0xa8, 0x56, 0xca, 0xce, 0xcc,
+          0x4b, 0x51, 0xb2, 0x52, 0x2a, 0x2e, 0xc9, 0x2f, 0x4a, 0x4c, 0x4f, 0x55, 0xce, 0x4f, 0xca, 0x4a,
+          0x4d, 0x2e, 0x51, 0xd2, 0x51, 0x4a, 0x2d, 0x49, 0x4c, 0x07, 0x8a, 0x97, 0x16, 0xa7, 0x16, 0x01,
+          0x79, 0x89, 0x4a, 0x56, 0x86, 0xb5, 0x5c, 0x00, 0x97, 0xde, 0xe3, 0x35, 0x2f, 0x00, 0x00, 0x00};
+      static const char *const paths[] = {"/download/storage/v1/b/" SS_BUCKET "/o/data.json",
+                                          "/storage/v1/b/" SS_BUCKET "/o/data.json",
+                                          "/v0/b/" SS_BUCKET "/o/data.json"};
+      femu_http_header_t upload[] = {
+          {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")},
+          {femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("application/json")}};
+      for (int gzip = 0; gzip < 2; gzip++) {
+        femu_slice_t bytes = gzip ? femu_slice_from_bytes(compressed, sizeof(compressed)) : femu_slice_from_cstr(json);
+        CHECK(sp_call(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=data.json",
+                      upload, 2U, bytes) == 200U);
+        if (gzip) {
+          CHECK(ss_owner(&e.w, "PATCH", paths[1], "", "application/json", "{\"contentEncoding\":\"gzip\"}") == 200U);
+        }
+        char length[32];
+        snprintf(length, sizeof(length), "%zu", bytes.len);
+        for (size_t i = 0U; i < sizeof(paths) / sizeof(paths[0]); i++) {
+          ss_wide_t r;
+          CHECK(ss_wide(&e.w, &r, paths[i], "alt=media", "Bearer owner", NULL) == 200U);
+          CHECK(femu_slice_eq(r.body, bytes));
+          CHECK(ss_wide_is(&r, "x-goog-stored-content-length", length));
+          CHECK(ss_wide_is(&r, "content-encoding", gzip ? "gzip" : NULL));
+          size_t count = 0U;
+          CHECK(ss_wide_header(&r, "etag", buf, sizeof(buf), &count) != NULL && count == 1U && strcmp(buf, "user") != 0);
+          /* 先頭の空白だけを除いた範囲も有効なJSONになる。 */
+          CHECK(ss_wide(&e.w, &r, paths[i], "alt=media", "Bearer owner", "bytes=1-") == 206U);
+          CHECK(femu_slice_eq(r.body, femu_slice_from_bytes(bytes.ptr + 1U, bytes.len - 1U)));
+        }
+      }
     } else {
       CHECK(ss_wide_is(&v0, "x-goog-metadatageneration", "1"));
       CHECK(ss_wide_is(&v0, "content-encoding", ""));

@@ -591,10 +591,7 @@ static const femu_fn_def_t *rt_find_http_def(const femu_fn_registry_t *reg,
   return NULL;
 }
 
-/* Every trigger key as the official emulator spells them (`runtime.rs` `trigger_keys`): grouped by
- * region in order of first appearance, in manifest order within a region; `<region>-<name>` for an
- * HTTP or callable function and `<region>-<name>-<generation>` for an event one. The generation
- * counts successful source reloads. */
+/* HTTPで呼べる関数をリージョン別にマニフェスト順で表示する。 */
 static void rt_append_trigger_keys(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
   const femu_fn_registry_t *reg = &rt->registry;
   bool first = true;
@@ -607,15 +604,12 @@ static void rt_append_trigger_keys(const femu_fn_runtime_t *rt, fn_dynbuf_t *out
     if (seen_before) continue;
     for (uint32_t i = r; i < reg->count; i++) {
       const femu_fn_def_t *d = &reg->defs[i];
-      if (strcmp(d->region, region) != 0) continue;
+      if (!femu_fn_rt_is_http(d->kind) || strcmp(d->region, region) != 0) continue;
       if (!first) fn_db_puts(out, ", ");
       first = false;
       fn_db_puts(out, d->region);
       fn_db_puts(out, "-");
       fn_db_puts(out, d->name);
-      if (femu_fn_rt_key_has_generation((uint32_t)d->kind)) {
-        fn_db_printf(out, "-%" PRIu64, rt->sources[rt->owner[i]].revision);
-      }
     }
   }
 }
@@ -878,7 +872,18 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     fn_db_append(&sentence, (const char *)route_region.ptr, route_region.len);
     fn_db_puts(&sentence, "-");
     fn_db_append(&sentence, (const char *)route_function.ptr, route_function.len);
-    fn_db_puts(&sentence, " does not exist, valid functions are: ");
+    bool scheduled = false;
+    for (uint32_t i = 0U; i < rt->registry.count && !scheduled; i++) {
+      const femu_fn_def_t *d = &rt->registry.defs[i];
+      if (d->kind != FEMU_FN_TRIG_SCHEDULE || !femu_slice_eq(route_region, femu_slice_from_cstr(d->region))) continue;
+      char key[sizeof(d->name) + 21U];
+      int n = snprintf(key, sizeof(key), "%s-%" PRIu64, d->name, rt->sources[rt->owner[i]].revision);
+      scheduled = femu_slice_eq(route_function, femu_slice_from_cstr(d->name)) ||
+                  (femu_fn_rt_printed(n, sizeof(key)) && femu_slice_eq(route_function, femu_slice_from_cstr(key)));
+    }
+    fn_db_puts(&sentence, scheduled
+        ? " is a scheduled function. Trigger it when due via POST /v1/sessions/default/clock:runDue. The valid functions are: "
+        : " does not exist, valid functions are: ");
     rt_append_trigger_keys(rt, &sentence);
     if (sentence.oom) {
       femu_server_send_conn_json(

@@ -2292,7 +2292,10 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     const femu_fs_precond_t *pc_ptr = op->has_precond ? &op->precond : NULL;
     femu_svc_err_t perr = femu_svc_precondition(
         pc_ptr ? *pc_ptr : (femu_fs_precond_t){0}, staged[i].had_existing, staged[i].before_doc.update_time);
-    uint32_t precondition = femu_fs_stage_precondition(perr, rules == 2U, held_precond != FEMU_SVC_OK);
+    /* updateDocでは両プロファイルとも、ルールで拒否した文書の不存在を明かさない。 */
+    bool requires_existing = kind == FEMU_WOP_UPDATE && pc_ptr != NULL && pc_ptr->has_exists && pc_ptr->exists;
+    bool rules_first = rules == 2U || (rules == 1U && requires_existing);
+    uint32_t precondition = femu_fs_stage_precondition(perr, rules_first, held_precond != FEMU_SVC_OK);
     if (precondition == 1U) {
       held_precond = perr;
       held_precond_doc = op->doc_name;

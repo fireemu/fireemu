@@ -12335,6 +12335,37 @@ static FEMU_TEST_NOINLINE void test_m6_r4_review_regressions(void) {
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"localId\":\"v1\"") != NULL);
 
+  /* 消去とプリフライトは同じOrigin制約を満たす。 */
+  static const char *origins[] = {"http://localhost", "http://localhost:3000", "http://127.0.0.1",
+                                  "http://127.0.0.1:8080", "http://[::1]", "http://[::1]:5000", "https://evil.example"};
+  for (size_t oi = 0; oi < sizeof(origins) / sizeof(origins[0]); ++oi) {
+    for (unsigned route = 0; route < 2; ++route) {
+      for (unsigned pre = 0; pre < 2; ++pre) {
+        n = snprintf(req, sizeof(req),
+                     "%s /emulator/v1/projects/demo-test/%s HTTP/1.1\r\nHost: localhost\r\nOrigin: %s\r\n"
+                     "%sConnection: close\r\n\r\n", pre ? "OPTIONS" : "DELETE",
+                     route ? "databases/(default)/documents" : "accounts", origins[oi],
+                     pre ? "Access-Control-Request-Method: DELETE\r\n" : "");
+        rlen = loopback_exchange(&srv, route ? fport : srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+        const char *reply = (const char *)resp;
+        CHECK(rlen > 0U);
+        if (oi == 6U) {
+          CHECK(strstr(reply, "403 Forbidden") && strstr(reply, "CONTROL_TOKEN_REQUIRED"));
+          CHECK(!strstr(reply, "Access-Control-Allow-Origin"));
+        } else {
+          CHECK(strstr(reply, pre ? "204 No Content" : "200 OK"));
+          CHECK(strstr(reply, "Access-Control-Allow-Origin") && strstr(reply, origins[oi]));
+          if (pre) CHECK(strstr(reply, "Access-Control-Allow-Methods") && strstr(reply, "DELETE"));
+        }
+      }
+    }
+  }
+
+  strcpy(srv.bind_hosts.firestore, "0.0.0.0");
+  n = snprintf(req, sizeof(req), "DELETE /emulator/v1/projects/demo-test/databases/(default)/documents HTTP/1.1\r\n"
+               "Host: localhost\r\nOrigin: http://localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") && strstr((const char *)resp, "CONTROL_TOKEN_REQUIRED"));
   femu_server_destroy(&srv);
 }
 
@@ -14294,9 +14325,9 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
     CHECK(rlen > 0U && strstr((const char *)resp, "404") != NULL &&
           strstr((const char *)resp, "unexpected task invocation") == NULL);
-    CHECK(strstr((const char *)resp, "us-central1-task0,") != NULL);
-    CHECK(strstr((const char *)resp, "us-central1-helloHttp,") != NULL);
-    CHECK(strstr((const char *)resp, "us-central1-api-echoCall,") != NULL);
+    CHECK(strstr((const char *)resp, "us-central1-task0,") == NULL);
+    CHECK(strstr((const char *)resp, "us-central1-helloHttp") != NULL);
+    CHECK(strstr((const char *)resp, "us-central1-api-echoCall") != NULL);
   }
 
   uint16_t task_port = srv.bound_product_port[FEMU_PRODUCT_TASKS];
@@ -14798,6 +14829,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                  size, task_body);
     rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
     CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    CHECK(strstr((const char *)resp, "\"task\":{\"name\":\"/projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/") != NULL);
     CHECK(strstr((const char *)resp, named == 0U ? "/taskDelivery/tasks/3" : "/taskDelivery/tasks/4") != NULL);
   }
 
@@ -20413,13 +20445,10 @@ static FEMU_TEST_NOINLINE void test_m7_functions_port_reference_routing_cors_tim
   char req[2048];
   uint8_t resp[8192];
   static const char kKeys[] =
-      "us-central1-add, us-central1-echo, us-central1-onJob-0, us-central1-slow, europe-west1-regional";
+      "us-central1-add, us-central1-echo, us-central1-slow, europe-west1-regional";
   char want[512];
 
-  /* 1. A route whose function does not exist names the key it looked for and lists every key,
-   *    grouped by region in export order (an ES module namespace lists its exports by name, so
-   *    `regional` sits between `onJob` and `slow` there and is still listed after its region's
-   *    predecessors); an event trigger carries the reload generation. */
+  /* HTTPで呼べる関数だけをリージョン別に表示する。 */
   int n = snprintf(req, sizeof(req),
                    "GET /demo-route/us-central1/nope HTTP/1.1\r\nHost: localhost\r\n"
                    "Origin: https://evil.example\r\nConnection: close\r\n\r\n");
@@ -27811,6 +27840,49 @@ static FEMU_TEST_NOINLINE void test_m8_token_audience_per_project(void) {
   CHECK(aud_listen(&svc, &arena, "projects/p1/databases/(default)", "projects/p1/databases/(default)/documents/c/d",
                    tok_other) == 16U);
 
+  /* 同じバージョンでも世代が変わったら再同期し、破損したトークンは拒否する。 */
+  svc.profile.kind = FEMU_PROFILE_STRICT;
+  uint8_t resume[16] = {0};
+  for (unsigned pass = 0; pass < 5; pass++) {
+    if (pass == 2) {
+      femu_services_bump_incarnation(&svc);
+      femu_services_bump_incarnation(&svc);
+    }
+    if (pass == 3) resume[0] ^= 1U;
+    if (pass == 4) { resume[0] ^= 1U; resume[15] ^= 1U; }
+    uint8_t docs[128], target[192], req[300];
+    size_t dn = m5_pb_cstr(docs, 2U, "projects/p1/databases/(default)/documents/c/d");
+    size_t tn = m5_pb_bytes(target, 3U, docs, dn);
+    if (pass) tn += m5_pb_bytes(target + tn, 4U, resume, sizeof(resume));
+    tn += m5_pb_varint_field(target + tn, 5U, 1U);
+    size_t rn = m5_pb_cstr(req, 1U, "projects/p1/databases/(default)");
+    rn += m5_pb_bytes(req + rn, 2U, target, tn);
+    femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(&svc);
+    CHECK(ls != NULL);
+    uint32_t st = 99U;
+    const char *msg = NULL;
+    uint8_t *frames = NULL;
+    size_t len = 0U;
+    CHECK(femu_services_listen_stream_step(&svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn),
+                                          now, &arena, &st, &msg, &frames, &len));
+    CHECK(st == FEMU_GRPC_OK);
+    bool reset = false, refused = false, issued = false, current = false;
+    for (size_t k = 0; k + 4 <= len; k++) {
+      if (!memcmp(frames + k, "\x08\x04\x10\x01", 4)) reset = true;
+      if (!memcmp(frames + k, "\x08\x03\x10\x01", 4)) current = true;
+      if (k + 16 <= len && !memcmp(frames + k, "bad resume token", 16)) refused = true;
+      if (!pass && k + 18 <= len && frames[k] == 0x22 && frames[k + 1] == 16) {
+        memcpy(resume, frames + k + 2, 16);
+        issued = true;
+      }
+    }
+    CHECK(pass || issued);
+    CHECK(reset == (pass == 2) && refused == (pass >= 3) && current == (pass < 3));
+    free(frames);
+    femu_services_listen_stream_destroy(ls);
+  }
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
+
   /* Storage on this port: its buckets are the emulator's project's. */
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o", "", &ho, 1U, femu_slice_from_cstr(""), xh, &xhc, &body) ==
         401U);
@@ -31329,7 +31401,31 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
     CHECK(!og_header(rs[i], "etag", v, sizeof(v)));
     CHECK(!og_header(rs[i], "last-modified", v, sizeof(v)));
   }
-  (void)resp;
+  femu_server_destroy(&srv);
+
+  /* HTTP層が追加する長さも保存済みの長さと一致する。 */
+  femu_profile_t strict;
+  femu_profile_init(&strict);
+  femu_profile_set(&strict, FEMU_PROFILE_STRICT);
+  cfg.storage_port_enabled = true;
+  cfg.profile = &strict;
+  CHECK(femu_server_init(&srv, &cfg));
+  static const char json[] = " {\"kind\":\"storage#object\",\"etag\":\"user\",\"a\":1}\n";
+  static const char owner[] = "Authorization: Bearer owner\r\nContent-Type: application/json\r\n";
+  const char *upload = ao_send(&srv, srv.bound_storage_port, "POST",
+                               "/upload/storage/v1/b/demo-test.appspot.com/o?uploadType=media&name=data.json",
+                               owner, json, resp, sizeof(resp));
+  CHECK(strstr(upload, "200 OK"));
+  const char *paths[] = {"/download/storage/v1/b/demo-test.appspot.com/o/data.json?alt=media",
+                         "/storage/v1/b/demo-test.appspot.com/o/data.json?alt=media",
+                         "/v0/b/demo-test.appspot.com/o/data.json?alt=media"};
+  for (size_t i = 0U; i < 3U; ++i) {
+    char stored[64];
+    const char *r = ao_send(&srv, srv.bound_storage_port, "GET", paths[i], owner, "", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK") && strstr(r, "\r\n\r\n") && strcmp(strstr(r, "\r\n\r\n") + 4, json) == 0);
+    CHECK(og_header(r, "content-length", v, sizeof(v)) && strtoul(v, NULL, 10) == strlen(json));
+    CHECK(og_header(r, "x-goog-stored-content-length", stored, sizeof(stored)) && strcmp(v, stored) == 0);
+  }
   femu_server_destroy(&srv);
 }
 

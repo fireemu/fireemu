@@ -1920,7 +1920,7 @@ static uint16_t sf4_commit(sf_ctx_t *c, const char *bearer, const char *doc1, co
  * against its preview before the store applies it, the precondition only naming the method ("the precondition then
  * refuses it if it does not hold"); `encode.rs` `status_from_error` (333-335) words the refusal of a create.
  * So under the strict profile a caller the rules refuse learns nothing about the document: not that it exists, not
- * that it is missing, not its update time. The emulator profile keeps answering the precondition first. */
+ * that it is missing, not its update time. Emulator updates with exists=true also check rules first. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_before_preconditions(void) {
   static const char kAbsent[] = "{\"exists\":false}";
   static const char kPresent[] = "{\"exists\":true}";
@@ -1943,7 +1943,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_before_precondition
     CHECK(got == (strict ? 403U : 409U));
     CHECK(!strict || fsc_has(rb, "Missing or insufficient permissions."));
     got = sf4_commit(&c, bob, "own/alice/docs/missing", kPresent, NULL, NULL, &rb);
-    CHECK(got == (strict ? 403U : 404U));
+    CHECK(got == 403U && fsc_has(rb, "PERMISSION_DENIED"));
+    got = sf4_commit(&c, alice, "own/alice/docs/missing", kPresent, "own/bob/docs/y", NULL, &rb);
+    CHECK(got == 403U && fsc_has(rb, "PERMISSION_DENIED"));
     got = sf4_commit(&c, bob, "own/alice/docs/x", kStale, NULL, NULL, &rb);
     CHECK(got == (strict ? 403U : 400U));
     CHECK(!strict || !fsc_has(rb, "FAILED_PRECONDITION"));

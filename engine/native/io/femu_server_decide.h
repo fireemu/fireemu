@@ -476,6 +476,12 @@ static inline uint8_t srv_observations_refusal(bool token_ok, bool has_project, 
   return 0U;
 }
 
+static inline bool srv_local_wipe(bool wipe, bool local_bind, bool remote, bool local_origin)
+  _ensures(return == (wipe && local_bind && !remote && local_origin))
+{
+  return wipe && local_bind && !remote && local_origin;
+}
+
 /* Admission of a control route: 0 admitted, 1 401 (the process needs the token), 2 403 forbidden origin (more than one
  * Origin, or one that is not loopback), 3 403 a browser reaching a privileged route without the token. */
 static inline uint8_t srv_admission(uint64_t origins, bool loopback, bool require_token, bool token_ok, bool from_browser,

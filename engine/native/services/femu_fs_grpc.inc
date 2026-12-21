@@ -4828,10 +4828,20 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
   const femu_fs_timeline_t *timeline = fs_timeline_get(svc, project, database);
   if (timeline == NULL) return FEMU_SVC_ERR_OOM;
   *version = timeline->wc_version;
-  if (ls->webchannel) listen_bind_tag(timeline->generation, ls->wc_database_identity, ls->wc_database_tag);
+  if (ls->webchannel) {
+    listen_bind_tag(timeline->generation, ls->wc_database_identity, ls->wc_database_tag);
+  } else {
+    /* 消去後に同じバージョンが再利用されても、世代を含む識別子で区別する。 */
+    uint8_t packed[8], snapshot[8];
+    femu_tx_pack_u64_be(packed, *version);
+    listen_bind_tag(timeline->generation, packed, snapshot);
+    *version = femu_tx_unpack_u64_be(snapshot);
+  }
   for (size_t i = 0U; i < ls->target_capacity; i++) {
     listen_target_t *t = &ls->targets[i];
-    if (femu_fs_listen_rebind(t->active, t->tag_generation, timeline->generation)) {
+    if (!ls->webchannel && t->active && t->is_docs_target) {
+      listen_bind_tag(*version, t->target_identity, t->target_tag8);
+    } else if (femu_fs_listen_rebind(t->active, t->tag_generation, timeline->generation)) {
       listen_bind_tag(timeline->generation, t->target_identity, t->target_tag8);
       t->tag_generation = timeline->generation;
     }
@@ -5490,7 +5500,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     /* Keep the target identity independent of the database generation so live targets can rebind on replay. */
     {
       uint8_t pre[32] = {0};
-      femu_tx_pack_u64_be(pre, svc->stream_epoch);
+      femu_tx_pack_u64_be(pre, has_dt && !ls->webchannel ? 0U : svc->stream_epoch);
       uint32_t pl = (uint32_t)ls->project_id_len, dl = (uint32_t)ls->database_id_len;
       femu_fs_listen_pack_length(pre + 8U, pl);
       femu_fs_listen_pack_length(pre + 12U, dl);
@@ -5548,11 +5558,17 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     uint32_t resume = femu_fs_listen_resume(ls->webchannel, has_dt, has_resume_tok, has_resume_rt);
     if (resume == FEMU_FS_LISTEN_WEB || resume == FEMU_FS_LISTEN_DOC_TOKEN) {
       if (resume_tok_sl.ptr != NULL) {
-        bool valid = ls->webchannel
-                         ? wc_listen_token_matches(svc, resume_tok_sl, ls->wc_database_tag) ||
-                               (!strict && wc_listen_token_matches(svc, resume_tok_sl, slot->target_tag8))
-                         : resume_tok_sl.len == 16U && memcmp(resume_tok_sl.ptr + 8U, slot->target_tag8, 8U) == 0;
-        uint64_t version = valid ? femu_tx_unpack_u64_be(resume_tok_sl.ptr) : 0U;
+        uint64_t version = resume_tok_sl.len >= 8U ? femu_tx_unpack_u64_be(resume_tok_sl.ptr) : 0U;
+        bool valid = false;
+        if (ls->webchannel) {
+          valid = wc_listen_token_matches(svc, resume_tok_sl, ls->wc_database_tag) ||
+                  (!strict && wc_listen_token_matches(svc, resume_tok_sl, slot->target_tag8));
+        } else if (resume_tok_sl.len == 16U) {
+          /* 再同期の要否を判定する前に、世代に依存しないターゲット識別子で照合する。 */
+          uint8_t expected[8];
+          listen_bind_tag(version, slot->target_identity, expected);
+          valid = memcmp(resume_tok_sl.ptr + 8U, expected, sizeof(expected)) == 0;
+        }
         uint32_t action = femu_wc_resume_action(valid, strict && has_resume_tok, version, snapshot_version);
         if (action == FEMU_WC_RESUME_REFUSE) {
           listen_target_clear(slot);

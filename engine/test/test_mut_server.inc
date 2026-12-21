@@ -572,9 +572,7 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_hello_port(void) {
   }
 }
 
-/* The 404 of a function route that names no function lists every trigger key, grouped by region in order of first
- * appearance (reference `runtime.rs` `trigger_keys`): a region that first appears with the last function is listed
- * too. */
+/* バックグラウンド関数を除外し、最後のリージョンまで表示する。 */
 static FEMU_TEST_NOINLINE void test_mut_server_fn_trigger_keys(void) {
   static const char kHello[] =
       "{\"type\":\"hello\",\"runner\":\"node\",\"httpPort\":9,\"manifest\":{\"functions\":["
@@ -593,7 +591,7 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_trigger_keys(void) {
   CHECK(strncmp(r, "HTTP/1.1 404 Not Found\r\n", 24U) == 0);
   CHECK(strcmp(m7_http_body(resp),
                "Function us-central1-missing does not exist, valid functions are: us-central1-a, us-central1-c, "
-               "europe-west1-b-0, asia-east1-d") == 0);
+               "asia-east1-d") == 0);
   femu_server_destroy(&srv);
   ms_fake_fn_cleanup(&f);
 }

@@ -342,7 +342,9 @@ bool femu_storage_production_frame(const femu_st_shape_t *shape, femu_st_answer_
   bool is_text = st_istarts((const uint8_t *)type, type_len, (const uint8_t *)"text/plain", 10U);
   femu_slice_t object_etag = femu_slice_from_bytes(NULL, 0U);
   femu_json_val_t root;
-  if (is_json && st_parse(*a->body, arena, &root)) {
+  int media = st_media_mode(shape->media, shape->end_user_read, *a->status);
+  bool media_answer = media == ST_OPEN_MEDIA || media == ST_PRIVATE_MEDIA;
+  if (!media_answer && is_json && st_parse(*a->body, arena, &root)) {
     femu_slice_t kind;
     char etag[40];
     if (shape->wire == FEMU_ST_WIRE_GCS && *a->status == 200U && root.kind == FEMU_JSON_OBJECT &&
@@ -359,14 +361,12 @@ bool femu_storage_production_frame(const femu_st_shape_t *shape, femu_st_answer_
     femu_slice_t laid;
     if (st_layout_value(shape->wire, *a->body, &root, arena, &laid)) *a->body = laid;
   }
-  int media = st_media_mode(shape->media, shape->end_user_read, *a->status);
   bool private_method = ascii_ieq_cstr(shape->method, "GET") || ascii_ieq_cstr(shape->method, "DELETE");
   st_plan_t plan = st_plan(shape->wire, media, *a->status, shape->list || shape->object_read, private_method, is_json, is_text);
   if (plan.cache == ST_CACHE_NONE && !plan.firebase_cors && !plan.vary && !plan.vary_origin) {
     st_reflect_origin(shape, a);
     return true;
   }
-  bool media_answer = media == ST_OPEN_MEDIA || media == ST_PRIVATE_MEDIA;
   st_remove_where(a, media_answer, false);
   if (plan.cache != ST_CACHE_NONE) {
     if (plan.cache == ST_CACHE_NO_CACHE) {
