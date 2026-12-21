@@ -648,7 +648,7 @@ static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_aren
   return doc;
 }
 
-static const femu_json_val_t *cfg_load_doc(const femu_services_t *svc, femu_arena_t *arena) {
+const femu_json_val_t *cfg_load_doc(const femu_services_t *svc, femu_arena_t *arena) {
   femu_slice_t stored;
   bool present = femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthDocKey), &stored);
   femu_json_val_t *doc = NULL;
@@ -2612,7 +2612,33 @@ static const femu_json_val_t *cfg_strict_document(const femu_services_t *svc, fe
   out = cj_setc(arena, out, "subtype", cj_cstr(arena, "IDENTITY_PLATFORM"));
   out = cj_setc(arena, out, "client", client);
   out = cj_setc(arena, out, "mfa", cfg_mfa_json(arena, &src->mfa));
-  out = cj_setc(arena, out, "blockingFunctions", cj_obj(arena));
+  const femu_json_val_t *blocking = cj_obj(arena);
+  if (svc->on_auth_blocking_policy && !svc->auth_named_project_active) {
+    static const char *const events[] = {"beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"};
+    const femu_json_val_t *triggers = cj_obj(arena);
+    for (uint8_t event = 0; event < CFG_N(events); ++event) {
+      const char *region = NULL, *name = NULL;
+      (void)svc->on_auth_blocking_policy(svc->trigger_ctx, event, &region, &name);
+      if (!region || !name) continue;
+      femu_slice_t parts[] = {CFG_S("https://"), CFG_S(region), CFG_S("-"), project, CFG_S(".cloudfunctions.net/"), CFG_S(name)};
+      const femu_json_val_t *entry = cj_setc(arena, cj_obj(arena), "functionUri", cj_str(arena, cfg_concat(arena, parts, CFG_N(parts))));
+      char stamp[FEMU_RFC3339_MAX_BYTES];
+      size_t len;
+      if (femu_format_rfc3339(svc->auth_seed_clock_ns, false, stamp, &len) == FEMU_CLOCK_OK)
+        entry = cj_setc(arena, entry, "updateTime", cj_str(arena, femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)stamp, len))));
+      triggers = cj_setc(arena, triggers, events[event], entry);
+    }
+    if (!triggers) return NULL;
+    if (triggers->u.object_val.count) blocking = cj_setc(arena, blocking, "triggers", triggers);
+    if (triggers->u.object_val.count || svc->profile.auth_blocking_forward_present) {
+      const femu_json_val_t *forward = cj_obj(arena);
+      if (svc->profile.auth_blocking_forward_id_token) forward = cj_setc(arena, forward, "idToken", cj_bool(arena, true));
+      if (svc->profile.auth_blocking_forward_access_token) forward = cj_setc(arena, forward, "accessToken", cj_bool(arena, true));
+      if (svc->profile.auth_blocking_forward_refresh_token) forward = cj_setc(arena, forward, "refreshToken", cj_bool(arena, true));
+      blocking = cj_setc(arena, blocking, "forwardInboundCredentials", forward);
+    }
+  }
+  out = cj_setc(arena, out, "blockingFunctions", blocking);
   out = cj_setc(arena, out, "emailPrivacyConfig",
                 cj_setc(arena, cj_obj(arena), "enableImprovedEmailPrivacy", cj_bool(arena, src->config.improved_email_privacy)));
   out = cj_setc(arena, out, "defaultHostingSite", cj_str(arena, project));
@@ -3048,7 +3074,7 @@ static bool cfg_temporary_quota_valid(const femu_json_val_t *sq, int64_t *out_qu
 
 /* Formats an instant at Rust `import_export.rs::rfc3339_text` millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`),
  * supporting years outside `0000..=9999` (e.g. `-001-12-31T23:59:00.000Z`) identically to Rust. */
-static bool cfg_format_rfc3339_millis(femu_i128_t instant, char out[48], size_t *out_len) {
+bool cfg_format_rfc3339_millis(femu_i128_t instant, char out[48], size_t *out_len) {
   __int128 ns = femu_i128_to_native(instant);
   uint32_t nanos;
   bool borrow = femu_authcfg_subsecond((int64_t)(ns % 1000000000), &nanos);
@@ -4287,6 +4313,7 @@ static const char kNonAlphanumericOrder[] = "^$*.[]{}()?\"!@#%&/\\,><':;|_~`-";
 const char *auth_config_password_policy_refusal(const femu_services_t *svc,
                                                 femu_slice_t password,
                                                 bool sign_in,
+                                                femu_slice_t *notifications,
                                                 femu_arena_t *arena) {
   femu_slice_t stored;
   const femu_json_val_t *doc = NULL;
@@ -4312,10 +4339,36 @@ const char *auth_config_password_policy_refusal(const femu_services_t *svc,
     if (doc == NULL || arena->allocation_failed) return "";
   }
   cfg_policy_t p = cfg_policy_from_stored(cj_get(doc, "passwordPolicyConfig"));
-  if (!femu_authcfg_checks_password(p.state, sign_in, p.force_upgrade_on_signin)) return NULL;
+  if (!femu_authcfg_checks_password(p.state, false, false)) return NULL;
   if ((uint64_t)password.len > UINT64_C(4611686018427387903)) return "";
   femu_authcfg_password_t seen = femu_authcfg_password_scan(password.ptr, password.len);
   femu_authcfg_violations_t v = femu_authcfg_violations(p, seen);
+  if (!femu_authcfg_checks_password(p.state, sign_in, p.force_upgrade_on_signin)) {
+    if (notifications == NULL) return NULL;
+    const bool missing[] = {v.too_short, v.too_long, v.lower, v.upper, v.numeric, v.punctuation};
+    static const char *const codes[] = {"MINIMUM_PASSWORD_LENGTH", "MAXIMUM_PASSWORD_LENGTH", "MISSING_LOWERCASE_CHARACTER",
+        "MISSING_UPPERCASE_CHARACTER", "MISSING_NUMERIC_CHARACTER", "MISSING_NON_ALPHANUMERIC_CHARACTER"};
+    char min[96], max[96];
+    snprintf(min, sizeof(min), "Password must be at least %" PRId64 " characters", p.min_length);
+    snprintf(max, sizeof(max), "Password must be at most %" PRId64 " characters", p.max_length);
+    const char *messages[] = {min, max, "Password must contain a lower case character", "Password must contain an upper case character",
+        "Password must contain a numeric character", "Password must contain a non-alphanumeric character"};
+    femu_sbuf_t notes;
+    femu_sbuf_init(&notes, arena, 256U);
+    bool first = true;
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
+      if (!missing[i]) continue;
+      (void)femu_sbuf_puts(&notes, first ? "[" : ",");
+      first = false;
+      (void)femu_sbuf_puts(&notes, "{\"notificationCode\":");
+      (void)femu_sbuf_put_json_str(&notes, CFG_S(codes[i]));
+      (void)femu_sbuf_puts(&notes, ",\"notificationMessage\":");
+      (void)femu_sbuf_put_json_str(&notes, CFG_S(messages[i]));
+      (void)femu_sbuf_put_byte(&notes, '}');
+    }
+    if (!first) (void)femu_sbuf_put_byte(&notes, ']');
+    return femu_sbuf_finish_arena(&notes, notifications) ? NULL : "";
+  }
   femu_authcfg_verdict_t verdict = femu_authcfg_password_verdict(v, sign_in, seen.units);
   if (verdict == FEMU_AUTHCFG_PASS) return NULL;
   if (verdict == FEMU_AUTHCFG_WEAK) return "WEAK_PASSWORD : Password should be at least 6 characters";

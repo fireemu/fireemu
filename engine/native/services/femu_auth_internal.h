@@ -116,8 +116,9 @@ bool auth_default_idp_handle(femu_services_t *svc,
                              femu_slice_t *out_body);
 /* The shared provider router has checked the owner credential. */
 /* Looks up the registered SAML provider in the installed scope. */
+bool cfg_format_rfc3339_millis(femu_i128_t instant, char out[48], size_t *out_len);
 bool auth_saml_config_get_enabled(const femu_services_t *svc, femu_slice_t id, femu_arena_t *arena,
-                                  bool *found, bool *enabled);
+                                  bool *found, bool *enabled, femu_json_val_t *out_doc);
 bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project, bool has_id,
                              femu_slice_t id, femu_arena_t *arena, uint16_t *out_status,
                              const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
@@ -172,6 +173,7 @@ typedef struct {
   femu_slice_t id_token;
   femu_json_val_t claims;
   femu_slice_t subject;
+  femu_slice_t saml_config;
   bool has_nonce;
   femu_slice_t nonce;
   int64_t expires;
@@ -238,8 +240,8 @@ bool auth_oidc_put_answer_base(const auth_oidc_verified_t *v, bool email_verifie
 /* Strict `createAuthUri` with a `providerId` (`create_auth_uri`, `strict_oidc_auth_uri`): NOT_FOUND for a provider
  * without a configuration, then the continue URI's refusals, DISABLED (REFUSED with the message); the authorization
  * endpoint's URI of the ID-token flow (VERIFIED, the answer in `out_answer`) for an issuer of `auth.idpSigners` with
- * one; NOT_MINE (not implemented) otherwise. */
-auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,
+ * one, or an unsigned SAML AuthnRequest for a SAML provider. */
+auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, femu_i128_t now, const femu_json_val_t *body, femu_arena_t *arena,
                                               femu_slice_t *out_answer, femu_slice_t *out_message);
 /* Clears used credentials, pending handles and in-flight continuations of the installed Auth scope. */
 void auth_oidc_forget_scope(femu_services_t *svc, femu_slice_t project);
@@ -519,9 +521,11 @@ typedef struct {
 #define FEMU_AUTH_ADJACENT_UNSET 0xFFU
 
 auth_mfa_config_t auth_load_mfa_config(const femu_services_t *svc);
+const femu_json_val_t *cfg_load_doc(const femu_services_t *svc, femu_arena_t *arena);
 const char *auth_config_password_policy_refusal(const femu_services_t *svc,
                                                 femu_slice_t password,
                                                 bool sign_in,
+                                                femu_slice_t *notifications,
                                                 femu_arena_t *arena);
 
 /* The sign-in providers and client permissions (`SignInConfig`, `ProjectAuthConfig`) as the sign-in routes read

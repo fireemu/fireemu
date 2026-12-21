@@ -1402,15 +1402,17 @@ static bool rt_append_filtered_blocking_context(fn_dynbuf_t *body,
   return !body->oom;
 }
 
-static uint8_t rt_cb_auth_blocking_policy(void *ctx, uint8_t blocking_kind) {
+static uint8_t rt_cb_auth_blocking_policy(void *ctx, uint8_t blocking_kind, const char **region, const char **name) {
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
   if (!rt || rt_is_stopping(rt)) return 0U;
   const femu_profile_t *p = &rt->srv->services.profile;
-  if (!p->auth_forward_inbound_credentials) return 0U;
   const femu_fn_def_t *def = NULL;
   if (!rt_resolve_blocking_def(&rt->registry, p, (femu_fn_blocking_event_t)blocking_kind, &def, NULL, 0U) || !def) {
     return 0U;
   }
+  if (region) *region = def->region;
+  if (name) *name = def->name;
+  if (!p->auth_forward_inbound_credentials) return 0U;
   uint8_t mask = 0U;
   if (femu_auth_blocking_token_allowed(1U, def->blocking_id_token ? 1U : 0U,
                                        p->auth_blocking_forward_present ? 1U : 0U,
@@ -1654,7 +1656,7 @@ static bool rt_cb_auth_blocking(void *ctx,
   fn_dynbuf_t body;
   fn_db_init(&body, femu_fn_rt_allocation_hint(user_record_json.len, event_context_json.len, 512U, SIZE_MAX));
   bool prod_token = rt->srv->blocking_kid[0] != 0;
-  if (prod_token) {
+  if (prod_token || rt_strict(rt)) {
     fn_dynbuf_t ctx_buf;
     fn_db_init(&ctx_buf, femu_fn_rt_allocation_hint(event_context_json.len, 0U, 64U, SIZE_MAX));
     if (ctx_buf.oom ||
@@ -1761,7 +1763,8 @@ static bool rt_cb_auth_blocking(void *ctx,
     femu_slice_t hdr_b64 = {0}, pay_b64 = {0}, sig_b64 = {0};
     if (claims_ok && femu_arena_init(&jwt_arena, claims.len * 2U + 1024U)) {
       char kHdr[80];
-      snprintf(kHdr, sizeof kHdr, "{\"alg\":\"RS256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", rt->srv->blocking_kid);
+      if (!prod_token) snprintf(kHdr, sizeof kHdr, "{\"alg\":\"none\",\"typ\":\"JWT\"}");
+      else snprintf(kHdr, sizeof kHdr, "{\"alg\":\"RS256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", rt->srv->blocking_kid);
       if (femu_base64url_encode(femu_slice_from_cstr(kHdr), &jwt_arena, &hdr_b64) == FEMU_CRYPTO_OK &&
           femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)claims.buf, claims.len), &jwt_arena, &pay_b64) ==
               FEMU_CRYPTO_OK) {
@@ -1771,18 +1774,18 @@ static bool rt_cb_auth_blocking(void *ctx,
         fn_db_puts(&signing_input, ".");
         fn_db_append(&signing_input, (const char *)pay_b64.ptr, pay_b64.len);
         uint8_t sig_raw[FEMU_RSA2048_BYTES];
-        if (!signing_input.oom &&
+        if (!signing_input.oom && (!prod_token || (
             femu_rsa2048_sign_pkcs1_sha256(&rt->srv->blocking_key,
                                            femu_slice_from_bytes((const uint8_t *)signing_input.buf, signing_input.len),
                                            sig_raw) &&
             femu_base64url_encode(femu_slice_from_bytes(sig_raw, sizeof(sig_raw)), &jwt_arena, &sig_b64) ==
-                FEMU_CRYPTO_OK) {
+                FEMU_CRYPTO_OK))) {
           fn_db_puts(&body, "{\"data\":{\"jwt\":\"");
           fn_db_append(&body, (const char *)hdr_b64.ptr, hdr_b64.len);
           fn_db_puts(&body, ".");
           fn_db_append(&body, (const char *)pay_b64.ptr, pay_b64.len);
           fn_db_puts(&body, ".");
-          fn_db_append(&body, (const char *)sig_b64.ptr, sig_b64.len);
+          if (prod_token) fn_db_append(&body, (const char *)sig_b64.ptr, sig_b64.len);
           fn_db_puts(&body, "\"}}");
           signed_ok = !body.oom;
         }

@@ -116,6 +116,8 @@ This is an experimental cross-build. Run `femu_cli.exe doctor` on Windows to che
 
 ## Quick Start
 
+All native targets compile the same C11 SAML verifier using the engine’s own crypto primitives.
+
 ```sh
 make build           # Build test suite and CLI daemon (`femu_cli`)
 make test            # Run unit, live loopback E2E, + 604 PICT combinatorial test cases (each test/suites group in its own process, at once)

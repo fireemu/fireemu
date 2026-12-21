@@ -663,6 +663,12 @@ An ordinary account wipe invalidates the in-flight continuations for the install
 - Before minting another handle, the cache reclaims pending entries whose named registry serial was retired. The current daemon and other live named sessions retain their entries. `OidcPendingPrune` checks that a retired entry cannot consume the bounded issuance quota and that live entries are preserved. Its keep-retired variant violates `NoRetiredOnIssuance`. The `auth-oidc-pending-prune` PICT tests cover ordinary reset, restore and removal, including issuance in an unaffected session and after registering the same project again.
 - These checks cover the pending handle and used-credential state. General account publication during nested project or tenant dispatch and refresh-token state have separate lifecycles.
 
+## Strict Auth sign-in and blocking events
+
+The PAL contracts in `femu_authcfg_policy_rules.h` and `femu_auth_refresh_rules.h` cover SMS candidate membership decisions, dynamic link availability, identity visibility, event password-provider selection and the choice to retain blocking session claims. The configuration readers, region table, JSON and JWT serialization, and staged refresh writes remain within the existing C integration boundary.
+
+The C11 verifier uses exclusive XML canonicalization and configured RSA public keys. XML tree handling, certificate decoding, request storage and JSON serialization are outside the PAL proofs. The R16 and R17 release comparisons exercise signed assertions, time and audience checks, request correlation, and rejection of unsigned or tampered responses. The request map is process-wide, keyed by namespace digest, generation and random session ID, with a one-hour lifetime and 10,000-entry limit. A missing or expired session omits request correlation as in the reference. Certificate signature verification still applies.
+
 ## Strict inbound SAML provider configuration
 
 The strict management route stores SAML provider settings and returns them in creation order within the selected project or tenant. Supplied IdP certificate text is opaque management data. Assertion verification and generated SP certificates are outside this route.

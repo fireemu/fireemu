@@ -24,7 +24,7 @@ zig cc -target x86_64-linux-musl -std=c11 -O2 -Wall -Wextra -Werror -static \
   native/wire/femu_ws.c native/wire/generated/FemuWsSpec.c \
   native/base/femu_utf8.c native/base/femu_arena.c native/base/femu_dec2flt.c \
   native/json/femu_json.c native/json/generated/FemuJsonEscape.c \
-  native/crypto/femu_crypto.c native/crypto/generated/FemuCrypto.c \
+  native/crypto/femu_crypto.c native/crypto/femu_pwhash.c native/crypto/generated/FemuCrypto.c \
   -lm -o "$out/ws_autobahn_server"
 
 rm -f "$out/index.json" "$out/vault.txt" "$out/vault.err"

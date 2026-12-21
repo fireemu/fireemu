@@ -125,6 +125,11 @@ void femu_sha256_init(femu_sha256_ctx_t *ctx);
 void femu_sha256_update(femu_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
 bool femu_sha256_final_ok(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
 void femu_sha256_final(femu_sha256_ctx_t *ctx, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
+/* SAML XMLDSig supports 160, 256, 384 and 512 bits. Supply bits / 8 bytes for the digest. */
+void femu_saml_hash(femu_slice_t message, unsigned bits, uint8_t *digest);
+bool femu_saml_cert_ok(femu_slice_t pem);
+bool femu_saml_rsa(femu_slice_t pem, femu_slice_t message, femu_slice_t signature, unsigned bits);
+
 void femu_sha256(femu_slice_t data, uint8_t out_digest[FEMU_SHA256_DIGEST_BYTES]);
 
 bool femu_hmac_sha256_ok(femu_slice_t key,

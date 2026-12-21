@@ -836,14 +836,14 @@ static FEMU_TEST_NOINLINE void test_cov_auth_config_client_seeds_and_artifacts(v
     svc.profile.auth_disable_user_signup = true;
 
     /* Password policy refusal paths via seeded override. */
-    CHECK(strcmp(auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("abc"), false, &arena),
+    CHECK(strcmp(auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("abc"), false, NULL, &arena),
                  "WEAK_PASSWORD : Password should be at least 6 characters") == 0);
-    const char *msg = auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("abcdefg"), true, &arena);
+    const char *msg = auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("abcdefg"), true, NULL, &arena);
     CHECK(msg != NULL && strstr(msg, "PASSWORD_DOES_NOT_MEET_REQUIREMENTS") != NULL &&
           strstr(msg, "at least 8 characters") != NULL);
-    msg = auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("Ab1!xxxxxxxxxxxx"), false, &arena);
+    msg = auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("Ab1!xxxxxxxxxxxx"), false, NULL, &arena);
     CHECK(msg != NULL && strstr(msg, "at most 12 characters") != NULL);
-    CHECK(auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("Ab1!good"), true, &arena) == NULL);
+    CHECK(auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("Ab1!good"), true, NULL, &arena) == NULL);
 
     /* Exporting a seeded passwordPolicyConfig is reported as unsupported. */
     femu_auth_artifact_project_t exported;

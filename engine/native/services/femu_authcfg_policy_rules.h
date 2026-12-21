@@ -64,6 +64,21 @@ static inline femu_authcfg_update_t femu_authcfg_policy_update(bool whole, size_
   return FEMU_AUTHCFG_FRESH;
 }
 
+/* A NANP number may also be interpreted as US regardless of its area code. */
+static inline bool femu_authcfg_sms_denied(bool known, bool nanp, bool allowlist, bool populated, bool listed, bool us)
+  _ensures(return == (known && populated && ((allowlist && !listed && (!nanp || !us)) || (!allowlist && listed && (!nanp || us)))))
+{
+  if (!known || !populated) return false;
+  if (allowlist) return !listed && (!nanp || !us);
+  return listed && (!nanp || us);
+}
+
+static inline bool femu_authcfg_dynamic_unavailable(bool in_app, bool mobile, bool dynamic)
+  _ensures(return == (in_app && mobile && dynamic))
+{
+  return in_app && mobile && dynamic;
+}
+
 static inline bool femu_authcfg_checks_password(cfg_policy_state_t state, bool sign_in, bool upgrade)
   _ensures(return == (state == 1 && (!sign_in || upgrade)))
 {

@@ -60,7 +60,7 @@ typedef bool (*femu_svc_auth_blocking_fn_t)(void *ctx,
                                             char *out_overrides_json,
                                             size_t overrides_cap);
 /* Bitmask of inbound credential tokens allowed for `blocking_kind` (`1=idToken, 2=accessToken, 4=refreshToken`). */
-typedef uint8_t (*femu_svc_auth_blocking_policy_fn_t)(void *ctx, uint8_t blocking_kind);
+typedef uint8_t (*femu_svc_auth_blocking_policy_fn_t)(void *ctx, uint8_t blocking_kind, const char **region, const char **name);
 typedef bool (*femu_svc_auth_stage_event_fn_t)(void *ctx,
                                                uint8_t auth_event_kind,
                                                femu_slice_t user_record_json,

@@ -73,6 +73,26 @@ static inline bool femu_auth_firebase_claim(bool provider, bool strict, bool ten
   return provider || strict || tenant || epoch;
 }
 
+/* Custom sign-ins expose the identities map even under the emulator profile. */
+static inline bool femu_auth_show_identities(bool strict, bool custom)
+  _ensures(return == (strict || custom))
+{
+  return strict || custom;
+}
+
+/* Only a refreshable strict session carries the blocking hook's transient claims. */
+static inline bool femu_auth_store_session_claims(bool strict, bool legacy, bool claims)
+  _ensures(return == (strict && !legacy && claims))
+{
+  return strict && !legacy && claims;
+}
+
+static inline bool femu_auth_event_password_provider(bool email, bool password, bool email_link)
+  _ensures(return == (email && (password || email_link)))
+{
+  return email && (password || email_link);
+}
+
 /* Only the original strict custom-token sign-in includes developer claims in the refresh credential. */
 static inline bool femu_auth_refresh_with_claims(bool strict, bool refreshed, bool custom)
   _ensures(return == (strict && !refreshed && custom))

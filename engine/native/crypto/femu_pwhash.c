@@ -67,9 +67,17 @@ static void pw_sha512_block(uint64_t h[8], const uint8_t block[128]) {
   h[7] += hh;
 }
 
-void femu_sha512(femu_slice_t data, uint8_t out_digest[FEMU_SHA512_DIGEST_BYTES]) {
+void femu_saml_hash(femu_slice_t data, unsigned bits, uint8_t *out_digest) {
+  /* SHA-384 uses the SHA-512 compression function with its own IV (FIPS 180-4 section 5.3.4). */
+  static const uint64_t sha384_iv[8] = {
+    0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+    0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL
+  };
+  if (bits == 160U) { femu_sha1(data, out_digest); return; }
+  if (bits == 256U) { femu_sha256(data, out_digest); return; }
+  if (bits != 384U && bits != 512U) return;
   uint64_t h[8];
-  memcpy(h, kPwSha512Iv, sizeof(h));
+  memcpy(h, bits == 384U ? sha384_iv : kPwSha512Iv, sizeof(h));
   size_t off = 0U;
   for (; data.len - off >= 128U; off += 128U) pw_sha512_block(h, data.ptr + off);
   /* The tail, 0x80, zeros and the 128-bit big-endian bit length: one block, or two when the tail leaves no room. */
@@ -83,8 +91,12 @@ void femu_sha512(femu_slice_t data, uint8_t out_digest[FEMU_SHA512_DIGEST_BYTES]
   pw_put_be64(tail + total - 8U, (uint64_t)data.len << 3);
   pw_sha512_block(h, tail);
   if (total == 256U) pw_sha512_block(h, tail + 128U);
-  for (size_t i = 0U; i < 8U; i++) pw_put_be64(out_digest + 8U * i, h[i]);
+  for (size_t i = 0U; i < bits / 64U; i++) pw_put_be64(out_digest + 8U * i, h[i]);
   pw_wipe(tail, sizeof(tail));
+}
+
+void femu_sha512(femu_slice_t data, uint8_t out_digest[FEMU_SHA512_DIGEST_BYTES]) {
+  femu_saml_hash(data, 512U, out_digest);
 }
 
 /* --- Digest Families, HMAC (RFC 2104) and PBKDF2 (RFC 8018) --- */

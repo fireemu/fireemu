@@ -1,4 +1,5 @@
 #include "femu_crypto.h"
+#include "femu_auth_saml_crypto_rules.h"
 
 #include <string.h>
 
@@ -1553,17 +1554,22 @@ static uint64_t rsa_mod_small(const uint64_t *a, size_t k, uint64_t divisor) {
   return (uint64_t)rem;
 }
 
-/* EMSA-PKCS1-v1_5 (RFC 8017 section 9.2) of SHA-256(`message`) for a modulus of len bytes. */
-static void rsa_emsa_pkcs1_sha256(femu_slice_t message, uint8_t *em, size_t len) {
-  static const uint8_t k_digest_info[19] = {0x30U, 0x31U, 0x30U, 0x0DU, 0x06U, 0x09U, 0x60U, 0x86U, 0x48U, 0x01U,
-                                            0x65U, 0x03U, 0x04U, 0x02U, 0x01U, 0x05U, 0x00U, 0x04U, 0x20U};
-  size_t pad_end = len - sizeof(k_digest_info) - FEMU_SHA256_DIGEST_BYTES - 1U;
-  em[0] = 0x00U;
-  em[1] = 0x01U;
+/* RFC 8017 section 9.2. The key validator guarantees space for every supported DigestInfo. */
+static void rsa_emsa_pkcs1(femu_slice_t message, uint8_t *em, size_t len, unsigned bits) {
+  static const uint8_t sha1_info[] = {0x30,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0,0x04,0x14};
+  uint8_t sha2_info[] = {0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,1,0x05,0,0x04,0x20};
+  size_t digest_len = bits / 8U;
+  sha2_info[1] = (uint8_t)(17U + digest_len);
+  sha2_info[14] = saml_sha2_arc(bits);
+  sha2_info[18] = (uint8_t)digest_len;
+  size_t info_len = bits == 160U ? sizeof(sha1_info) : sizeof(sha2_info);
+  size_t pad_end = len - info_len - digest_len - 1U;
+  em[0] = 0U;
+  em[1] = 1U;
   memset(em + 2U, 0xFF, pad_end - 2U);
-  em[pad_end] = 0x00U;
-  memcpy(em + pad_end + 1U, k_digest_info, sizeof(k_digest_info));
-  femu_sha256(message, em + pad_end + 1U + sizeof(k_digest_info));
+  em[pad_end] = 0U;
+  memcpy(em + pad_end + 1U, bits == 160U ? sha1_info : sha2_info, info_len);
+  femu_saml_hash(message, bits, em + len - digest_len);
 }
 
 /* Only public exponents may control the multiplication schedule. */
@@ -1607,7 +1613,7 @@ static void rsa_import(uint64_t *out, size_t k, femu_slice_t bytes) {
   }
 }
 
-bool femu_rsa_verify_pkcs1_sha256(femu_slice_t n, femu_slice_t e, femu_slice_t message, femu_slice_t signature) {
+static bool rsa_verify_pkcs1(femu_slice_t n, femu_slice_t e, femu_slice_t message, femu_slice_t signature, unsigned bits) {
   if (!femu_rsa_public_key_valid(n, e) || signature.ptr == NULL || signature.len != n.len ||
       (message.ptr == NULL && message.len != 0U) || memcmp(signature.ptr, n.ptr, n.len) >= 0) return false;
   size_t k = (n.len + 7U) / 8U;
@@ -1620,10 +1626,94 @@ bool femu_rsa_verify_pkcs1_sha256(femu_slice_t n, femu_slice_t e, femu_slice_t m
   rsa_public_pow(&m, opened, sig, exp, 8U * e.len);
 
   uint8_t em[FEMU_RSA_MAX_BYTES];
-  rsa_emsa_pkcs1_sha256(message, em, n.len);
+  rsa_emsa_pkcs1(message, em, n.len, bits);
   uint64_t expected[RSA_MAX_LIMBS];
   rsa_import(expected, k, femu_slice_from_bytes(em, n.len));
   return rsa_limbs_equal(opened, expected, k);
+}
+
+bool femu_rsa_verify_pkcs1_sha256(femu_slice_t n, femu_slice_t e, femu_slice_t message, femu_slice_t signature) {
+  return rsa_verify_pkcs1(n, e, message, signature, 256U);
+}
+
+/* Read one definite-length DER value. All slices borrow the decoded certificate. */
+static bool saml_der_take(femu_slice_t *src, uint8_t tag, femu_slice_t *value) {
+  const uint8_t *p = src->ptr;
+  if (src->len < 2U || p[0] != tag) return false;
+  size_t len = p[1], header = 2U;
+  if (len >= 128U) {
+    header += len - 128U;
+    if (header == 2U || !saml_der_fits(src->len, header, 0U) || !p[2]) return false;
+    len = 0U;
+    for (size_t i = 2U; i < header; ++i) len = (len << 8U) | p[i];
+    if (len < 128U) return false;
+  }
+  if (!saml_der_fits(src->len, header, len)) return false;
+  *value = femu_slice_from_bytes(p + header, len);
+  *src = femu_slice_from_bytes(p + header + len, src->len - header - len);
+  return true;
+}
+
+static bool saml_der_integer(femu_slice_t *src, femu_slice_t *value) {
+  if (!saml_der_take(src, 2U, value) || !value->len ||
+      !saml_positive_integer(value->ptr[0], value->len > 1U ? value->ptr[1] : 0U, value->len)) return false;
+  if (value->ptr[0] == 0U) *value = femu_slice_from_bytes(value->ptr + 1U, value->len - 1U);
+  return true;
+}
+
+/* The configured certificate pins the key. No chain validation or XML KeyInfo lookup. */
+static bool saml_cert_key(femu_slice_t pem, femu_arena_t *arena, femu_slice_t *n, femu_slice_t *e) {
+  static const char begin[] = "-----BEGIN CERTIFICATE-----";
+  static const char end[] = "-----END CERTIFICATE-----";
+  static const uint8_t rsa_id[] = {6,9,0x2a,0x86,0x48,0x86,0xf7,0x0d,1,1,1,5,0};
+  if (!pem.ptr || pem.len == SIZE_MAX || memchr(pem.ptr, 0, pem.len)) return false;
+  char *text = femu_arena_alloc_aligned(arena, pem.len + 1U, 1U);
+  if (!text) return false;
+  memcpy(text, pem.ptr, pem.len);
+  text[pem.len] = 0;
+  char *body = strstr(text, begin);
+  if (!body) return false;
+  body += sizeof(begin) - 1U;
+  char *stop = strstr(body, end);
+  if (stop) *stop = 0;
+  size_t len = 0U;
+  bool padding = false;
+  for (char *p = body; *p; ++p) {
+    if (saml_pem_space((uint8_t)*p)) continue;
+    if (*p == '=') { padding = true; continue; }
+    if (padding) return false;
+    body[len++] = *p;
+  }
+  femu_slice_t der, cert, fields, skip, spki, algorithm, bits, key;
+  if (femu_base64_std_decode_task_body(femu_slice_from_bytes((const uint8_t *)body, len), arena, &der) != FEMU_CRYPTO_OK ||
+      !saml_der_take(&der, 0x30, &cert) || !saml_der_take(&cert, 0x30, &fields)) return false;
+  if (fields.len && fields.ptr[0] == 0xa0 && !saml_der_take(&fields, 0xa0, &skip)) return false;
+  if (!saml_der_take(&fields, 2, &skip)) return false;
+  for (unsigned i = 0; i < 4; ++i) if (!saml_der_take(&fields, 0x30, &skip)) return false;
+  if (!saml_der_take(&fields, 0x30, &spki) || !saml_der_take(&spki, 0x30, &algorithm) ||
+      algorithm.len != sizeof(rsa_id) || memcmp(algorithm.ptr, rsa_id, sizeof(rsa_id)) ||
+      !saml_der_take(&spki, 3, &bits) || spki.len || !bits.len || bits.ptr[0]) return false;
+  bits = femu_slice_from_bytes(bits.ptr + 1U, bits.len - 1U);
+  return saml_der_take(&bits, 0x30, &key) && !bits.len && saml_der_integer(&key, n) &&
+         saml_der_integer(&key, e) && !key.len && femu_rsa_public_key_valid(*n, *e);
+}
+
+bool femu_saml_cert_ok(femu_slice_t pem) {
+  femu_arena_t arena;
+  femu_slice_t n, e;
+  if (!femu_arena_init(&arena, 4096U)) return false;
+  bool ok = saml_cert_key(pem, &arena, &n, &e);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
+bool femu_saml_rsa(femu_slice_t pem, femu_slice_t message, femu_slice_t signature, unsigned bits) {
+  femu_arena_t arena;
+  femu_slice_t n, e;
+  if (!saml_hash_supported(bits) || !femu_arena_init(&arena, 4096U)) return false;
+  bool ok = saml_cert_key(pem, &arena, &n, &e) && rsa_verify_pkcs1(n, e, message, signature, bits);
+  femu_arena_destroy(&arena);
+  return ok;
 }
 
 bool femu_rsa2048_verify_pkcs1_sha256(const uint8_t n_be[FEMU_RSA2048_BYTES],
@@ -1642,7 +1732,7 @@ bool femu_rsa2048_sign_pkcs1_sha256(const femu_rsa2048_key_t *key,
   uint8_t em[FEMU_RSA2048_BYTES];
   uint64_t em_limbs[FEMU_RSA2048_LIMBS];
   uint64_t sig[FEMU_RSA2048_LIMBS];
-  rsa_emsa_pkcs1_sha256(message, em, sizeof(em));
+  rsa_emsa_pkcs1(message, em, sizeof(em), 256U);
   rsa_limbs_from_be(em_limbs, FEMU_RSA2048_LIMBS, em);
   rsa_mont_t m;
   rsa_mont_init(&m, key->n, FEMU_RSA2048_LIMBS);

@@ -1451,7 +1451,7 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
       (void)femu_sbuf_puts(&pb, session_epoch);
       (void)femu_sbuf_puts(&pb, "\",");
     }
-    if (strict) {
+    if (femu_auth_show_identities(strict, femu_slice_eq(sign_in_provider, femu_slice_from_cstr("custom")))) {
       auth_put_identities_claim(&pb, u);
       (void)femu_sbuf_put_byte(&pb, ',');
       if (sign_in_attributes != NULL && sign_in_attributes->u.object_val.count > 0U) {
@@ -1622,7 +1622,7 @@ static void auth_format_whole_second(int64_t ms, char out[FEMU_RFC3339_MAX_BYTES
  * view a blocking function gets: the sign-in in progress counts as the last one, and so does the creation. */
 static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
                                              bool signing_in,
-                                             bool signed_token,
+                                             bool signed_token, bool email_link,
                                              femu_i128_t now,
                                              femu_arena_t *arena,
                                              femu_slice_t *out_json) {
@@ -1669,7 +1669,7 @@ static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
   }
   (void)femu_sbuf_puts(&b, "},\"providerData\":[");
   bool first_p = true;
-  if (u->email.len > 0U && u->password_hash.len > 0U) {
+  if (femu_auth_event_password_provider(u->email.len > 0U, u->password_hash.len > 0U, email_link)) {
     (void)femu_sbuf_puts(&b, "{\"uid\":");
     (void)femu_sbuf_put_json_str(&b, u->email);
     (void)femu_sbuf_puts(&b, ",\"providerId\":\"password\",\"email\":");
@@ -1735,7 +1735,7 @@ static bool auth_stage_user_event(femu_services_t *svc,
                                   femu_arena_t *arena) {
   if (svc->on_auth_stage_event == NULL || svc->auth_named_project_active) return true;
   femu_slice_t uev_json;
-  if (!serialize_auth_event_user_record(u, false, false, now, arena, &uev_json)) return false;
+  if (!serialize_auth_event_user_record(u, false, false, false, now, arena, &uev_json)) return false;
   bool accepted = svc->on_auth_stage_event(svc->trigger_ctx, kind, uev_json, now);
   uint32_t action = femu_auth_stage_outcome(accepted, svc->on_trigger_batch_abort != NULL);
   if (action == 2U) svc->on_trigger_batch_abort(svc->trigger_ctx);
@@ -1757,6 +1757,7 @@ typedef struct {
   bool disabled;
   bool has_email_verified;
   bool email_verified;
+  femu_slice_t custom_attributes_text;
   bool has_custom_claims;
   const femu_json_val_t *custom_claims;
 } auth_blocking_delta_t;
@@ -1769,7 +1770,7 @@ static void auth_apply_blocking_delta(auth_user_rec_t *u, const auth_blocking_de
                         &u->disabled, &u->email_verified);
   if (d->has_custom_claims) {
     u->custom_claims = d->custom_claims;
-    u->custom_attributes_text = femu_slice_from_bytes(NULL, 0U);
+    u->custom_attributes_text = d->custom_attributes_text;
   }
 }
 
@@ -2044,8 +2045,14 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   if (svc->on_auth_blocking == NULL || svc->auth_named_project_active) return true;
 
   femu_slice_t uev_json = femu_slice_from_cstr("{}");
-  bool signed_token = svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.functions_auth_blocking_token_production;
-  if (u != NULL && !serialize_auth_event_user_record(u, true, signed_token, now, arena, &uev_json)) {
+  bool token_record = svc->profile.kind == FEMU_PROFILE_STRICT;
+  bool email_link = false;
+  if (token_record && u && !u->password_hash.len && u->email.len) {
+    femu_json_val_t context;
+    if (femu_json_parse(ctx_json, arena, &context) == FEMU_JSON_OK)
+      email_link = femu_slice_eq(auth_json_str_member(&context, "signInMethod"), femu_slice_from_cstr("emailLink"));
+  }
+  if (u != NULL && !serialize_auth_event_user_record(u, true, token_record, email_link, now, arena, &uev_json)) {
     (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     return false;
   }
@@ -2220,6 +2227,16 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   if (custom_claims != NULL) {
     delta.has_custom_claims = true;
     delta.custom_claims = custom_claims;
+    /* The runner preserves JSON.stringify order for the Admin customAttributes string. */
+    femu_slice_t original = auth_json_str_member(&jroot, "fireemuCustomClaimsText");
+    if (original.len) {
+      femu_json_val_t parsed;
+      femu_slice_t a, b;
+      if (femu_json_parse(original, arena, &parsed) == FEMU_JSON_OK &&
+          femu_json_write(&parsed, arena, &a) == FEMU_JSON_OK &&
+          femu_json_write(custom_claims, arena, &b) == FEMU_JSON_OK && femu_slice_eq(a, b))
+        delta.custom_attributes_text = original;
+    }
     mod = true;
   }
   if (session_claims != NULL && out_session_claims != NULL) *out_session_claims = session_claims;
@@ -4047,4 +4064,5 @@ static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
 
 
 #include "femu_auth_admin_mfa.inc"
+#include "femu_authcfg_policy_rules.h"
 #include "femu_auth_dispatch.inc"

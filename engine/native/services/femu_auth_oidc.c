@@ -16,8 +16,15 @@
 #include "femu_control_sessions.h"
 #include "femu_session_scope.h"
 
+#include "femu_auth_outbound_uri.h"
+#include <limits.h>
+#include "femu_auth_saml_verify_rules.h"
 #include <stdlib.h>
 #include <string.h>
+
+extern bool femu_saml_remember(const uint8_t scope[32], uint64_t generation, femu_slice_t session, femu_slice_t request, int64_t now);
+extern size_t femu_saml_verify(const uint8_t scope[32], uint64_t generation, femu_slice_t session, const femu_json_val_t *config,
+                               femu_slice_t payload, int64_t seconds, uint32_t nanos, uint8_t *output, size_t capacity);
 
 /* The claims an ID token carries of its own; every other one goes to the raw user info. */
 static const char kOidcStandardClaims[] =
@@ -622,9 +629,30 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
   if (!found) {
     if (provider == FEMU_OIDC_SAML) {
       bool enabled;
-      if (!auth_saml_config_get_enabled(svc, provider_id, arena, &found, &enabled)) return AUTH_OIDC_OOM;
+      femu_json_val_t doc;
+      if (!auth_saml_config_get_enabled(svc, provider_id, arena, &found, &enabled, &doc)) return AUTH_OIDC_OOM;
       if (!found) return oidc_refuse(arena, kNotFound, out_message);
-      return oidc_refuse(arena, enabled ? kUnobserved : kDisabled, out_message);
+      if (!enabled) return oidc_refuse(arena, kDisabled, out_message);
+      femu_slice_t payload;
+      if (!oidc_param(&params, "SAMLResponse", &payload)) return oidc_refuse(arena, kUnobserved, out_message);
+      if (femu_json_write(&doc, arena, &out->saml_config) != FEMU_JSON_OK) return AUTH_OIDC_OOM;
+      bool daemon;
+      oidc_namespace(svc, project, auth_tenant_current(), auth_tenant_current_incarnation(), out->namespace_digest, &daemon);
+      femu_slice_t session = resuming ? (femu_slice_t){0} : oidc_text(body, "sessionId");
+      femu_timestamp_t at = femu_services_i128_to_ts(now);
+      const size_t capacity = 1024U * 1024U;
+      uint8_t *result = femu_arena_alloc(arena, capacity);
+      if (!result) return AUTH_OIDC_OOM;
+      size_t len = femu_saml_verify(out->namespace_digest, daemon ? svc->oidc_daemon_generation : 0U, session,
+                                    &doc, payload, at.seconds, at.nanos, result, capacity);
+      if (!len || len > capacity || femu_json_parse(femu_slice_from_bytes(result, len), arena, &out->claims) != FEMU_JSON_OK)
+        return AUTH_OIDC_OOM;
+      femu_slice_t error = oidc_text(&out->claims, "error");
+      if (error.ptr) return oidc_refuse_parts(arena, &error, 1U, out_message);
+      out->subject = oidc_text(&out->claims, "sub");
+      out->provider_id = provider_id;
+      if (out->subject.len) return AUTH_OIDC_VERIFIED;
+      return oidc_refuse(arena, kUnobserved, out_message);
     }
     /* A built-in provider with a configuration strict cannot verify without a network fetch: a Google ID token that
      * does not parse is quoted (record-saml 7789f0); the rest is unobserved. */
@@ -758,7 +786,7 @@ auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_jso
   bool found;
   bool enabled;
   if (provider == FEMU_OIDC_SAML) {
-    if (!auth_saml_config_get_enabled(svc, provider_id, arena, &found, &enabled)) return AUTH_OIDC_OOM;
+    if (!auth_saml_config_get_enabled(svc, provider_id, arena, &found, &enabled, NULL)) return AUTH_OIDC_OOM;
   } else {
     auth_oidc_config_t config;
     if (!auth_oidc_config_get(svc, provider_id, arena, &found, &config)) return AUTH_OIDC_OOM;
@@ -786,7 +814,7 @@ bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, fem
                          bool *out_email_verified, femu_slice_t *out_name, femu_slice_t *out_picture) {
   *out_sub = v->subject;
   femu_slice_t email = oidc_text(&v->claims, "email");
-  *out_email = femu_slice_from_cstr("");
+  *out_email = email;
   if (email.ptr != NULL && email.len > 0U) {
     /* `canonicalize_email`: lowercased (ASCII here; the reference lowercases every letter). */
     uint8_t *lower = (uint8_t *)femu_arena_alloc(arena, email.len);
@@ -805,6 +833,12 @@ bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, fem
 
 bool auth_oidc_sign_in_attributes(const auth_oidc_verified_t *verified, femu_arena_t *arena, femu_json_val_t *out) {
   *out = (femu_json_val_t){.kind = FEMU_JSON_OBJECT};
+  if (verified->saml_config.ptr) {
+    const femu_json_val_t *attributes = femu_json_object_get(&verified->claims, OIDC_S("attributes"));
+    if (!attributes || attributes->kind != FEMU_JSON_OBJECT) return false;
+    *out = *attributes;
+    return true;
+  }
   const femu_json_member_t *source = verified->claims.u.object_val.members;
   size_t count = verified->claims.u.object_val.count;
   femu_json_member_t *members = NULL;
@@ -828,7 +862,8 @@ bool auth_oidc_put_answer_base(const auth_oidc_verified_t *v, bool email_verifie
   bool claimed_verified = false;
   if (!auth_oidc_user_info(v, arena, &sub, &email, &claimed_verified, &name, &picture)) return false;
   femu_slice_t raw_user_info;
-  if (femu_json_write(&v->claims, arena, &raw_user_info) != FEMU_JSON_OK) return false;
+  const femu_json_val_t *raw = v->saml_config.ptr ? femu_json_object_get(&v->claims, OIDC_S("attributes")) : &v->claims;
+  if (!raw || femu_json_write(raw, arena, &raw_user_info) != FEMU_JSON_OK) return false;
   (void)femu_sbuf_puts(b, "\"kind\":\"identitytoolkit#VerifyAssertionResponse\",\"providerId\":");
   (void)femu_sbuf_put_json_str(b, v->provider_id);
   /* `strict_oidc_answer`: the federated ID names the provider; no context, raw ID or access token. */
@@ -840,8 +875,12 @@ bool auth_oidc_put_answer_base(const auth_oidc_verified_t *v, bool email_verifie
   femu_auth_scope_tail(federated + v->provider_id.len, sub.len > 0U ? sub.ptr : (const uint8_t *)"", sub.len);
   (void)femu_sbuf_puts(b, ",\"federatedId\":");
   (void)femu_sbuf_put_json_str(b, femu_slice_from_bytes(federated, federated_len));
-  (void)femu_sbuf_puts(b, ",\"oauthIdToken\":");
-  (void)femu_sbuf_put_json_str(b, v->id_token);
+  if (v->saml_config.ptr) {
+    (void)femu_sbuf_puts(b, ",\"context\":\"\"");
+  } else {
+    (void)femu_sbuf_puts(b, ",\"oauthIdToken\":");
+    (void)femu_sbuf_put_json_str(b, v->id_token);
+  }
   /* `idp_response_base`: the name twice, the screen name, the address and its verification, the picture, and the
    * claims as the raw user information. */
   if (name.len > 0U || oidc_text(&v->claims, "name").ptr != NULL) {
@@ -864,6 +903,7 @@ bool auth_oidc_put_answer_base(const auth_oidc_verified_t *v, bool email_verifie
     (void)femu_sbuf_puts(b, ",\"photoUrl\":");
     (void)femu_sbuf_put_json_str(b, picture);
   }
+  if (v->saml_config.ptr && !raw->u.object_val.count) return true;
   (void)femu_sbuf_puts(b, ",\"rawUserInfo\":");
   (void)femu_sbuf_put_json_str(b, raw_user_info);
   return true;
@@ -879,15 +919,16 @@ static bool oidc_opaque(femu_arena_t *arena, femu_slice_t *out) {
   return femu_base64url_encode(femu_slice_from_bytes(random, sizeof(random)), arena, out) == FEMU_CRYPTO_OK;
 }
 
-auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,
+auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, femu_i128_t now, const femu_json_val_t *body, femu_arena_t *arena,
                                               femu_slice_t *out_answer, femu_slice_t *out_message) {
   femu_slice_t provider_id = oidc_text(body, "providerId");
   bool saml = provider_id.len >= 5U && femu_svc_prefix(provider_id.ptr, provider_id.len, (const uint8_t *)"saml.", 5U);
   auth_oidc_config_t config = {0};
   bool enabled;
   bool found;
+  femu_json_val_t saml_doc = {0};
   if (saml) {
-    if (!auth_saml_config_get_enabled(svc, provider_id, arena, &found, &enabled)) return AUTH_OIDC_OOM;
+    if (!auth_saml_config_get_enabled(svc, provider_id, arena, &found, &enabled, &saml_doc)) return AUTH_OIDC_OOM;
   } else {
     if (!auth_oidc_config_get(svc, provider_id, arena, &found, &config)) return AUTH_OIDC_OOM;
     enabled = config.enabled;
@@ -899,39 +940,107 @@ auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, const femu_j
   if (issue == FEMU_OIDC_URI_MISSING) return oidc_refuse(arena, "MISSING_CONTINUE_URI", out_message);
   if (issue == FEMU_OIDC_URI_INVALID) return oidc_refuse(arena, "INVALID_CONTINUE_URI", out_message);
   if (issue == FEMU_OIDC_URI_DISABLED) return oidc_refuse(arena, kDisabled, out_message);
-  if (issue == FEMU_OIDC_URI_SAML) return AUTH_OIDC_NOT_MINE;
-  /* Only an issuer with a configured authorization endpoint (no discovery document is fetched), and the ID-token
-   * flow; anything else is not implemented. */
-  const femu_profile_idp_issuer_t *issuer = svc->profile.auth_idp_assertions_signed ? auth_oidc_issuer(svc, config.issuer) : NULL;
-  if (!femu_oidc_endpoint(issuer != NULL, issuer != NULL ? issuer->authorization_endpoint.len : 0U, config.id_token)) return AUTH_OIDC_NOT_MINE;
   femu_slice_t state, raw_nonce, session_id;
   if (!oidc_opaque(arena, &state) || !oidc_opaque(arena, &raw_nonce) || !oidc_opaque(arena, &session_id)) return AUTH_OIDC_OOM;
   char nonce[65];
   uint8_t nonce_digest[32];
   femu_sha256(raw_nonce, nonce_digest);
   femu_appcheck_hex(nonce_digest, 32U, (uint8_t *)nonce, sizeof(nonce));
-  /* `openid`, then `email` and `profile` when the issuer lists them, in that order. */
   femu_sbuf_t uri;
-  size_t uri_space = femu_idp_document_space(issuer->authorization_endpoint.len, config.client_id.len, continue_uri.len, 0U, SIZE_MAX);
-  if (uri_space == 0U) return AUTH_OIDC_OOM;
-  femu_sbuf_init(&uri, arena, uri_space);
-  (void)femu_sbuf_put(&uri, issuer->authorization_endpoint.ptr, issuer->authorization_endpoint.len);
-  (void)femu_sbuf_puts(&uri, "?response_type=id_token&client_id=");
-  (void)femu_sbuf_put(&uri, config.client_id.ptr, config.client_id.len);
-  (void)femu_sbuf_puts(&uri, "&redirect_uri=");
-  (void)femu_sbuf_put(&uri, continue_uri.ptr, continue_uri.len);
-  (void)femu_sbuf_puts(&uri, "&state=");
-  (void)femu_sbuf_put(&uri, state.ptr, state.len);
-  (void)femu_sbuf_puts(&uri, "&scope=openid");
-  bool email = false, profile = false;
-  for (size_t i = 0U; issuer->has_scopes && i < issuer->scope_count && !(email && profile); i++) {
-    femu_slice_t scope = issuer->scopes[i];
-    femu_oidc_scope_step(scope.len == 0U ? (const uint8_t *)"" : scope.ptr, scope.len, &email, &profile);
+  if (issue == FEMU_OIDC_URI_SAML) {
+    const femu_json_val_t *idp = femu_json_object_get(&saml_doc, OIDC_S("idpConfig"));
+    const femu_json_val_t *sp = femu_json_object_get(&saml_doc, OIDC_S("spConfig"));
+    const femu_json_val_t *sign = femu_json_object_get(idp, OIDC_S("signRequest"));
+    if (sign && sign->kind == FEMU_JSON_BOOL && sign->u.bool_val) return AUTH_OIDC_NOT_MINE;
+    femu_slice_t endpoint = oidc_text(idp, "ssoUrl");
+    femu_slice_t fields[] = {continue_uri, endpoint, oidc_text(sp, "spEntityId")};
+    char instant[48];
+    if (!cfg_format_rfc3339_millis(now, instant, NULL)) return AUTH_OIDC_OOM;
+    femu_sbuf_t xml;
+    femu_sbuf_init(&xml, arena, 512U);
+    (void)femu_sbuf_puts(&xml, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><saml2p:AuthnRequest xmlns:saml2p=\"urn:oasis:names:tc:SAML:2.0:protocol\" AssertionConsumerServiceURL=\"");
+    for (size_t f = 0; f < 3U; ++f) {
+      for (size_t i = 0; i < fields[f].len; ++i) {
+        switch (fields[f].ptr[i]) {
+          case '&': (void)femu_sbuf_puts(&xml, "&amp;"); break;
+          case '<': (void)femu_sbuf_puts(&xml, "&lt;"); break;
+          case '>': (void)femu_sbuf_puts(&xml, "&gt;"); break;
+          case '"': (void)femu_sbuf_puts(&xml, "&quot;"); break;
+          default: (void)femu_sbuf_put_byte(&xml, fields[f].ptr[i]); break;
+        }
+      }
+      if (f == 0U) (void)femu_sbuf_puts(&xml, "\" Destination=\"");
+      if (f == 1U) {
+        (void)femu_sbuf_puts(&xml, "\" ID=\"_");
+        (void)femu_sbuf_put(&xml, nonce, 32U);
+        (void)femu_sbuf_puts(&xml, "\" IssueInstant=\"");
+        (void)femu_sbuf_puts(&xml, instant);
+        (void)femu_sbuf_puts(&xml, "\" ProtocolBinding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\" Version=\"2.0\"><saml2:Issuer xmlns:saml2=\"urn:oasis:names:tc:SAML:2.0:assertion\">");
+      }
+    }
+    (void)femu_sbuf_puts(&xml, "</saml2:Issuer></saml2p:AuthnRequest>");
+    femu_slice_t request, encoded;
+    if (!femu_sbuf_finish_arena(&xml, &request) || request.len > UINT_MAX) return AUTH_OIDC_OOM;
+    /* RFC 1951の非圧縮ブロック。長さとその補数をリトルエンディアンで書く。 */
+    femu_sbuf_t blocks;
+    femu_sbuf_init(&blocks, arena, 1024U);
+    size_t offset = 0;
+    do {
+      size_t chunk = saml_block_size(request.len - offset);
+      uint16_t inverse = (uint16_t)(65535U - chunk);
+      uint8_t header[5] = {offset + chunk == request.len, (uint8_t)chunk, (uint8_t)(chunk >> 8),
+                           (uint8_t)inverse, (uint8_t)(inverse >> 8)};
+      if (!femu_sbuf_put(&blocks, header, sizeof header) ||
+          !femu_sbuf_put(&blocks, request.ptr + offset, chunk)) return AUTH_OIDC_OOM;
+      offset += chunk;
+    } while (offset < request.len);
+    femu_slice_t compressed;
+    if (!femu_sbuf_finish_arena(&blocks, &compressed) ||
+        femu_base64_std_encode(compressed, arena, &encoded) != FEMU_CRYPTO_OK) return AUTH_OIDC_OOM;
+    femu_sbuf_init(&uri, arena, 1024U);
+    (void)femu_sbuf_put(&uri, endpoint.ptr, endpoint.len);
+    (void)femu_sbuf_puts(&uri, "?SAMLRequest=");
+    for (size_t i = 0; i < encoded.len; ++i) {
+      uint8_t escaped[3];
+      size_t count = femu_auth_oob_uri_byte(encoded.ptr[i], escaped);
+      (void)femu_sbuf_put(&uri, escaped, count);
+    }
+    (void)femu_sbuf_puts(&uri, "&RelayState=");
+    (void)femu_sbuf_put(&uri, state.ptr, state.len);
+    uint8_t scope[32];
+    bool daemon;
+    femu_slice_t project = svc->auth_active_project.len ? svc->auth_active_project : svc->project_id;
+    oidc_namespace(svc, project, auth_tenant_current(), auth_tenant_current_incarnation(), scope, &daemon);
+    if (!femu_saml_remember(scope, daemon ? svc->oidc_daemon_generation : 0U, session_id,
+                            femu_slice_from_bytes((const uint8_t *)nonce, 32U), femu_services_i128_to_ts(now).seconds))
+      return AUTH_OIDC_OOM;
+  } else {
+    /* Only an issuer with a configured authorization endpoint (no discovery document is fetched), and the ID-token
+     * flow; anything else is not implemented. */
+    const femu_profile_idp_issuer_t *issuer = svc->profile.auth_idp_assertions_signed ? auth_oidc_issuer(svc, config.issuer) : NULL;
+    if (!femu_oidc_endpoint(issuer != NULL, issuer != NULL ? issuer->authorization_endpoint.len : 0U, config.id_token)) return AUTH_OIDC_NOT_MINE;
+    /* `openid`, then `email` and `profile` when the issuer lists them, in that order. */
+    size_t uri_space = femu_idp_document_space(issuer->authorization_endpoint.len, config.client_id.len, continue_uri.len, 0U, SIZE_MAX);
+    if (uri_space == 0U) return AUTH_OIDC_OOM;
+    femu_sbuf_init(&uri, arena, uri_space);
+    (void)femu_sbuf_put(&uri, issuer->authorization_endpoint.ptr, issuer->authorization_endpoint.len);
+    (void)femu_sbuf_puts(&uri, "?response_type=id_token&client_id=");
+    (void)femu_sbuf_put(&uri, config.client_id.ptr, config.client_id.len);
+    (void)femu_sbuf_puts(&uri, "&redirect_uri=");
+    (void)femu_sbuf_put(&uri, continue_uri.ptr, continue_uri.len);
+    (void)femu_sbuf_puts(&uri, "&state=");
+    (void)femu_sbuf_put(&uri, state.ptr, state.len);
+    (void)femu_sbuf_puts(&uri, "&scope=openid");
+    bool email = false, profile = false;
+    for (size_t i = 0U; issuer->has_scopes && i < issuer->scope_count && !(email && profile); i++) {
+      femu_slice_t scope = issuer->scopes[i];
+      femu_oidc_scope_step(scope.len == 0U ? (const uint8_t *)"" : scope.ptr, scope.len, &email, &profile);
+    }
+    if (email) (void)femu_sbuf_puts(&uri, "+email");
+    if (profile) (void)femu_sbuf_puts(&uri, "+profile");
+    (void)femu_sbuf_puts(&uri, "&nonce=");
+    (void)femu_sbuf_put(&uri, nonce, 64U);
   }
-  if (email) (void)femu_sbuf_puts(&uri, "+email");
-  if (profile) (void)femu_sbuf_puts(&uri, "+profile");
-  (void)femu_sbuf_puts(&uri, "&nonce=");
-  (void)femu_sbuf_put(&uri, nonce, 64U);
   femu_slice_t auth_uri;
   if (!femu_sbuf_finish_arena(&uri, &auth_uri)) return AUTH_OIDC_OOM;
   femu_sbuf_t b;
@@ -1078,6 +1187,16 @@ auth_oidc_outcome_t auth_oidc_recheck_provider(const femu_services_t *svc, const
   if (ctx == NULL || !femu_oidc_scope_matches(oidc_scope_generation_matches(svc, ctx), femu_slice_eq(ctx->tenant, auth_tenant_current()),
                                                ctx->tenant_incarnation, auth_tenant_current_incarnation())) {
     return AUTH_OIDC_REFUSED;
+  }
+  /* Bind the verified assertion to the exact configuration used before the hook unlocked Auth. */
+  if (verified->saml_config.ptr) {
+    bool found, enabled;
+    femu_json_val_t doc;
+    femu_slice_t current;
+    if (!auth_saml_config_get_enabled(svc, verified->provider_id, arena, &found, &enabled, &doc)) return AUTH_OIDC_OOM;
+    if (!found || !enabled) return AUTH_OIDC_REFUSED;
+    if (femu_json_write(&doc, arena, &current) != FEMU_JSON_OK) return AUTH_OIDC_OOM;
+    return femu_slice_eq(current, verified->saml_config) ? AUTH_OIDC_VERIFIED : AUTH_OIDC_REFUSED;
   }
   auth_oidc_config_t current;
   bool found;

@@ -313,7 +313,7 @@ static bool saml_read_row(femu_slice_t id, femu_slice_t stored, saml_row_t *out)
 }
 
 bool auth_saml_config_get_enabled(const femu_services_t *svc, femu_slice_t id, femu_arena_t *arena,
-                                  bool *found, bool *enabled) {
+                                  bool *found, bool *enabled, femu_json_val_t *out_doc) {
   *found = false;
   *enabled = false;
   if (!femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"saml.", 5U, SAML_ID_BYTES)) return true;
@@ -325,6 +325,7 @@ bool auth_saml_config_get_enabled(const femu_services_t *svc, femu_slice_t id, f
   femu_json_val_t document;
   if (!saml_read_row(id, stored, &row) || femu_json_parse(row.document, arena, &document) != FEMU_JSON_OK ||
       document.kind != FEMU_JSON_OBJECT || !saml_bool(femu_json_object_get(&document, femu_slice_from_cstr("enabled")), false, enabled)) return false;
+  if (out_doc) *out_doc = document;
   *found = true;
   return true;
 }
