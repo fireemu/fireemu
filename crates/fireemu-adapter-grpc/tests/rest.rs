@@ -2401,6 +2401,33 @@ fn the_emulator_security_rules_route_replaces_the_ruleset_and_reports_the_compil
     let (status, _) = call_as(&s, "GET", &format!("{DOCS}/notes/secret"), json!({}), None);
     assert_eq!(status, 403);
 
+    let other = DOCS.replace("demo-app", "demo-other");
+    assert_eq!(
+        call_as(&s, "GET", &format!("{other}/notes/a"), json!({}), None).0,
+        403
+    );
+    let deny = "service cloud.firestore { match /databases/{db}/documents { match /notes/{id} { allow read: if false; } } }";
+    for target in [
+        "demo-other/databases/(default)",
+        "demo-app/databases/secondary",
+    ] {
+        assert_eq!(
+            call_as(
+                &s,
+                "PUT",
+                &format!("/emulator/v1/projects/{target}:securityRules"),
+                json!({"rules":{"files":[{"content":deny}]}}),
+                None
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call_as(&s, "GET", &format!("{DOCS}/notes/a"), json!({}), None).0,
+            404
+        );
+    }
+
     // A source that does not compile is refused, and the previous ruleset stays in force.
     let (status, body) = put_rules(
         &s,

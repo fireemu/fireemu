@@ -8,6 +8,14 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.6] - 2026-12-21
+
+### Fixed
+
+- Raise the `firestore.indexes.json` composite index limit from 200 to 8,192 in both `emulator` and `strict` profiles so Blaze-plan projects with more than 200 composite indexes start cleanly.
+- Isolate Firestore Security Rules per `(project, database)` when loaded via `/emulator/v1/projects/{project}...:securityRules`, and align Auth ID token `aud`/`iss` with the targeted project store under the `emulator` profile.
+- Suppress dispatch of queued Functions background events while `disableBackgroundTriggers` is active and wake dispatch when re-enabled.
+
 ## [0.80.5] - 2026-12-17
 
 ### Fixed

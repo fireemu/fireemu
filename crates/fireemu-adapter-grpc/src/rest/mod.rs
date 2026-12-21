@@ -899,9 +899,9 @@ impl RestState {
     /// unaffected. The Emulator UI reaches it through its own front, which has already required
     /// the control token.
     ///
-    /// `PUT .../{project}:securityRules` replaces the session's Firestore ruleset, which is
+    /// `PUT .../{project}:securityRules` replaces the project's Firestore ruleset, which is
     /// what `@firebase/rules-unit-testing` calls from `initializeTestEnvironment` and from
-    /// `loadFirestoreRules`. Replacing the authorization policy of the whole run is a
+    /// `loadFirestoreRules`. Replacing the authorization policy of a project is a
     /// privileged operation and this surface does answer a CORS preflight for any loopback
     /// origin, so the route applies the shared privileged-route policy on top of the loopback
     /// listener: a request that carries browser metadata must come from a loopback origin and
@@ -983,13 +983,7 @@ impl RestState {
     /// none, so the list is empty) or `400` whose message names the first rejected position
     /// as `L<line>:<column>`, which is the form the CLI and the test libraries print.
     ///
-    /// fireemu keeps one Firestore ruleset per session rather than per project -- exactly as
-    /// `PUT /v1/rules` on the control API does, and as the official emulator's
-    /// `singleProjectMode` does -- so the project in the path is validated but names no
-    /// separate slot. The second form loads the rules of one database: a named database that
-    /// `firebase.json` declares has its own, and one created at run time has none until this
-    /// sets them, so a client request to it is refused (production governs a database by its
-    /// own release only).
+    /// A project override shadows the configured rules for this database only.
     fn security_rules_route(
         &self,
         req: &RestRequest,
@@ -1035,11 +1029,7 @@ impl RestState {
         })?;
         let barrier = self.local.barrier();
         let _admitted = barrier.admit();
-        let replaced = if database == fireemu_core_types::ids::DatabaseId::DEFAULT {
-            rules.replace_source(source)
-        } else {
-            rules.replace_database_source(database, source)
-        };
+        let replaced = rules.replace_project_source(project, database, source);
         match replaced {
             // No issues: `{}`, the proto3 JSON of an empty list (what the official
             // emulator answers).
@@ -1625,11 +1615,7 @@ impl RestState {
         )
         .map_err(|e| bad(&e))?;
         if let Some(rules) = &self.rules {
-            rules.require_owner(
-                principal,
-                crate::rules::database_id_of(resource),
-                "listCollectionIds",
-            )?;
+            rules.require_owner(principal, resource, "listCollectionIds")?;
         }
         let read_time = body
             .get("readTime")
@@ -1705,11 +1691,7 @@ impl RestState {
     ) -> Result<RestResponse, Status> {
         // Owner first, as over gRPC.
         if let Some(rules) = &self.rules {
-            rules.require_owner(
-                principal,
-                crate::rules::database_id_of(database),
-                "ExecutePipeline",
-            )?;
+            rules.require_owner(principal, database, "ExecutePipeline")?;
         }
         if self.gateway.ctx.edition != fireemu_core_types::edition::FirestoreEdition::Enterprise {
             return Err(crate::production_status::pipeline_requires_enterprise());
@@ -2012,11 +1994,7 @@ impl RestState {
         )
         .map_err(|e| bad(&e))?;
         if let Some(rules) = &self.rules {
-            rules.require_owner(
-                principal,
-                crate::rules::database_id_of(resource),
-                "partitionQuery",
-            )?;
+            rules.require_owner(principal, resource, "partitionQuery")?;
         }
         let Some(sq) = body.get("structuredQuery") else {
             return Err(Status::invalid_argument(
@@ -2138,11 +2116,7 @@ impl RestState {
         }
         // End users may not call batchWrite at all (FS-RULES, 2026-09-24).
         if let Some(rules) = &self.rules {
-            rules.require_owner(
-                principal,
-                crate::rules::database_id_of(&req.database),
-                "batchWrite",
-            )?;
+            rules.require_owner(principal, &req.database, "batchWrite")?;
         }
         let guard = self.write_guard(principal);
         let response = self.local.batch_write_with(&req, &*guard)?;

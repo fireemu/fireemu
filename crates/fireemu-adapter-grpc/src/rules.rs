@@ -804,10 +804,35 @@ impl RulesEnforcer {
         }
     }
 
-    /// Replaces the ruleset of `database`, as `PUT /emulator/v1/projects/{p}/databases/{d}:securityRules`
-    /// does: the `(default)` database's, the one `firebase.json` declared for a named
-    /// database, or the first one a database created at run time gets. The swap is atomic: a
-    /// source that does not compile leaves what was in force.
+    fn project_rules(&self, project: &str, database: &str) -> Arc<RulesetSlot> {
+        let key = format!("projects/{project}/databases/{database}");
+        let slot = self
+            .runtime_database_rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        slot.unwrap_or_else(|| self.rules_for_database(database))
+    }
+
+    pub(crate) fn replace_project_source(
+        &self,
+        project: &str,
+        database: &str,
+        source: &str,
+    ) -> Result<(), RulesLoadError> {
+        let loaded = LoadedRules::from_source(source).map_err(RulesLoadError::Compile)?;
+        let slot = Arc::new(self.rules.empty_like());
+        slot.replace_loaded(loaded)
+            .map_err(RulesLoadError::Publish)?;
+        self.runtime_database_rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(format!("projects/{project}/databases/{database}"), slot);
+        Ok(())
+    }
+
+    /// Replaces the configured fallback for one database.
     pub fn replace_database_source(
         &self,
         database: &str,
@@ -1078,11 +1103,20 @@ impl RulesEnforcer {
         database: &str,
         what: &str,
     ) -> Result<(), Status> {
+        let resource = database;
+        let (project, database) = if resource.starts_with("projects/") {
+            (
+                resource.split('/').nth(1).unwrap_or_default(),
+                database_id_of(resource),
+            )
+        } else {
+            ("", resource)
+        };
         if matches!(principal, Principal::Owner) {
             return Ok(());
         }
         let rules = self
-            .rules_for_database(database)
+            .project_rules(project, database)
             .snapshot()
             .map_err(Status::internal)?;
         if !rules.is_loaded() {
@@ -1118,7 +1152,7 @@ impl RulesEnforcer {
             return Ok(());
         }
         let rules = self
-            .rules_for_database(path.database().as_str())
+            .project_rules(path.project().as_str(), path.database().as_str())
             .snapshot()
             .map_err(Status::internal)?;
         let Some(ruleset) = &rules.ruleset else {
@@ -1192,7 +1226,8 @@ impl RulesEnforcer {
             return Ok(());
         }
         let rules = self
-            .rules_for_database(
+            .project_rules(
+                first.map_or("", |path| path.project().as_str()),
                 first.map_or(fireemu_core_types::ids::DatabaseId::DEFAULT, |path| {
                     path.database().as_str()
                 }),
@@ -1267,7 +1302,7 @@ impl RulesEnforcer {
             return Ok(());
         }
         let rules = self
-            .rules_for_database(parent.database.as_str())
+            .project_rules(parent.project.as_str(), parent.database.as_str())
             .snapshot()
             .map_err(Status::internal)?;
         let Some(ruleset) = &rules.ruleset else {
@@ -1369,7 +1404,7 @@ impl RulesEnforcer {
             return Ok(());
         }
         let rules = self
-            .rules_for_database(parent.database.as_str())
+            .project_rules(parent.project.as_str(), parent.database.as_str())
             .snapshot()
             .map_err(Status::internal)?;
         let Some(ruleset) = &rules.ruleset else {

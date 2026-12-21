@@ -2586,15 +2586,16 @@ impl FunctionsRuntime {
     /// Turns background (event) trigger delivery on or off, as the Emulator Hub's
     /// `PUT /functions/{disable,enable}BackgroundTriggers` routes do.
     ///
-    /// Disabling drops what arrives while it is off. Events already accepted keep their
-    /// place in the outbox and are still delivered and retried, exactly as upstream's
-    /// `disableBackgroundTriggers` drains the work queue it had already taken on.
+    /// Disabling drops new background events and pauses queued deliveries until re-enabled.
     pub fn set_background_triggers(&self, enabled: bool) {
         self.background_triggers
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
         // Held Auth events are dropped by contract when the triggers go off, never kept for a
         // later replay.
         self.admit_pending_auth();
+        if enabled {
+            self.wake.notify_one();
+        }
     }
 
     /// Whether background (event) triggers deliver.
@@ -7747,6 +7748,14 @@ impl FunctionsRuntime {
             let Some(spec) = self.manifest.get(&function_name) else {
                 continue;
             };
+            if !self.background_triggers_enabled()
+                && !matches!(
+                    spec.trigger,
+                    Trigger::Schedule { .. } | Trigger::TaskQueue { .. }
+                )
+            {
+                continue;
+            }
             let index = self.owner.get(&function_name).copied().unwrap_or(0);
             let Some(runner) = runners.get(index).filter(|r| r.is_alive()) else {
                 // The pending delivery asks for a replacement. Healthy codebases keep going.

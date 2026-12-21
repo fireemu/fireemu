@@ -2186,6 +2186,11 @@ async fn invocation_encoding_does_not_hold_the_global_queue_lock() {
             None
         ));
     }
+    runtime.set_background_triggers(false);
+    runtime.dispatch_ready();
+    assert!(!acquired.load(Ordering::SeqCst));
+    assert_eq!(runtime.inner.lock().unwrap().outbox.len(), 1);
+    runtime.set_background_triggers(true);
     runtime.dispatch_ready();
     let idle = runtime.await_idle(Duration::from_secs(10)).await;
     runtime.shutdown().await;
