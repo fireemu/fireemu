@@ -14,6 +14,15 @@ if __name__ == "__main__":
     cli = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        check(cli, root, 0, "exec", "--profile=strict", "--project=demo-test", "--only=auth", "--", "true")
+        for command in ("exec", "up"):
+            tail = ["--", "true"] if command == "exec" else []
+            for name in ("project", "only", "config", "firebase-json", "import", "export-on-exit",
+                         "http-port", "firestore-port", "auth-port", "storage-port", "functions-port",
+                         "database-port", "pubsub-port", "hub-port", "ui-port"):
+                flag = "--" + name
+                assert flag.encode() in check(cli, root, 2, command, flag + "=", *tail).stderr
+            check(cli, root, 0, command, "--project=demo-test", "--only=auth", "--http-port=9099", "--plan", *tail)
         plan = ["--plan", "--json", "--only", "auth", "--", "true"]
         for profile in ("strict", "emulator"):
             for flags in (["--profile", profile], ["--profile=" + profile]):

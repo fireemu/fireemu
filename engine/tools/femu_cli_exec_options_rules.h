@@ -112,10 +112,11 @@ static inline uint32_t femu_exec_positional(bool up, bool attach, bool duplicate
   return attach ? FEMU_EXEC_ATTACH_POSITIONAL : FEMU_EXEC_EXTRA_POSITIONAL;
 }
 
-enum { FEMU_EXEC_VALUE, FEMU_EXEC_LIST, FEMU_EXEC_DIRECTORY };
-static inline uint32_t femu_exec_missing_value(bool only, bool functions, bool importing)
-  _ensures(return == (only ? 1 : functions || importing ? 2 : 0))
+enum { FEMU_EXEC_VALUE, FEMU_EXEC_LIST, FEMU_EXEC_DIRECTORY, FEMU_EXEC_PRESENT };
+static inline uint32_t femu_exec_missing_value(size_t length, bool only, bool functions, bool importing)
+  _ensures(return == (length > 0 ? 3 : only ? 1 : functions || importing ? 2 : 0))
 {
+  if (length > 0U) return FEMU_EXEC_PRESENT;
   if (only) return FEMU_EXEC_LIST;
   return functions || importing ? FEMU_EXEC_DIRECTORY : FEMU_EXEC_VALUE;
 }

@@ -37,6 +37,7 @@
 #include "femu_clock.h"
 #include "femu_auth_session_retention.h"
 #include "femu_auth_lookup_set.h"
+#include "femu_auth_field_scan.h"
 #include "femu_auth_mfa_start.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
@@ -3004,6 +3005,12 @@ static FEMU_TEST_NOINLINE void test_m3_live_loopback_server_e2e(void) {
     /* Sign-up input validation in the reference's order and wording (`sign_up`, `storable_email`,
        `validate_password`): the email is missing before the password is; 6 UTF-16 units is the shortest
        password, counted in units (two astral characters are 4); no control or whitespace character. */
+    static const char *const invalid_emails[] = {"invalid", "invalid@", "@invalid", "a@b@c.com", " lead@example.com"};
+    static const char *const valid_emails[] = {"invalid@invalid", "user@example.com", "a..b@example.com", "a@-example.com", "a@b"};
+    for (size_t i = 0; i < sizeof invalid_emails / sizeof *invalid_emails; ++i)
+      CHECK(!femu_auth_email_storable((const uint8_t *)invalid_emails[i], strlen(invalid_emails[i]), true));
+    for (size_t i = 0; i < sizeof valid_emails / sizeof *valid_emails; ++i)
+      CHECK(femu_auth_email_storable((const uint8_t *)valid_emails[i], strlen(valid_emails[i]), true));
     static const struct {
       const char *body;
       const char *expect;

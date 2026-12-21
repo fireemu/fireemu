@@ -2655,8 +2655,52 @@ int main(int argc, char **argv) {
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
   if (argc >= 2 && !strcmp(argv[1], "__exec-daemon")) return cmd_up(argc, argv);
-  if (femu_cli_supervised_up(argc, argv)) return femu_cli_exec(argc, argv);
-  if (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec"))) return femu_cli_exec(argc, argv);
+  bool up = argc >= 2 && (!strcmp(argv[1], "up") || !strcmp(argv[1], "emulators:start"));
+  if (up || (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec")))) {
+    /* 両方の起動経路で同じ引数列を使う。分離形式の値と子コマンドは展開しない。 */
+    static char *const options[] = {
+        "--project", "--only", "--config", "--firebase-json", "--import", "--export-on-exit",
+        "--http-port", "--firestore-port", "--auth-port", "--storage-port", "--functions-port",
+        "--database-port", "--pubsub-port", "--hub-port", "--ui-port", "--hosting-port",
+        "--eventarc-port", "--tasks-port", "--logging-port", "--ready-file", "--functions",
+        "--log-verbosity", "--clock-start", "--seed", "--seed-ready-file", "--allow-inherited-emulator-env",
+        "--control-token", "--app-check-config"};
+    if (argc > INT_MAX / 2) return 2;
+    char **args = calloc((size_t)argc * 2U, sizeof(*args));
+    if (!args) return 1;
+    args[0] = argv[0];
+    args[1] = argv[1];
+    int count = 2;
+    for (int i = 2; i < argc; ++i) {
+      char *arg = argv[i];
+      if (!strcmp(arg, "--")) {
+        while (i < argc) args[count++] = argv[i++];
+        break;
+      }
+      args[count++] = arg;
+      bool required = !strcmp(arg, "-P") || !strcmp(arg, "--profile");
+      for (size_t j = 0; j < sizeof options / sizeof *options; ++j) {
+        char *name = options[j];
+        size_t n = strlen(name);
+        if (strncmp(arg, name, n)) continue;
+        if (!arg[n]) required = strcmp(name, "--export-on-exit") != 0;
+        if (arg[n] != '=') continue;
+        char *value = arg + n + 1;
+        if (femu_exec_missing_value(strlen(value), false, false, false) != FEMU_EXEC_PRESENT) {
+          fprintf(stderr, "error: %s needs a non-empty value\n", name);
+          free(args);
+          return 2;
+        }
+        args[count - 1] = name;
+        args[count++] = value;
+        break;
+      }
+      if (required && i + 1 < argc && strcmp(argv[i + 1], "--")) args[count++] = argv[++i];
+    }
+    int result = !up || femu_cli_supervised_up(count, args) ? femu_cli_exec(count, args) : cmd_up(count, args);
+    free(args);
+    return result;
+  }
   if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);
   if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "version") == 0)) {
@@ -2673,9 +2717,6 @@ int main(int argc, char **argv) {
   }
   if (argc >= 2 && (strcmp(argv[1], "config") == 0 || strcmp(argv[1], "capabilities") == 0)) {
     return femu_cli_config_show(argc, argv);
-  }
-  if (argc >= 2 && (strcmp(argv[1], "up") == 0 || strcmp(argv[1], "emulators:start") == 0)) {
-    return cmd_up(argc, argv);
   }
   if (argc >= 2 && strcmp(argv[1], "diff-pubsub") == 0) {
     return femu_ps_diff_main(stdin, stdout);

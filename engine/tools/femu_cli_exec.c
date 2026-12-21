@@ -260,7 +260,7 @@ static int parse(execution *x, int argc, char **argv) {
         continue;
       }
       if (++i == end) {
-        uint32_t expected = femu_exec_missing_value(!strcmp(arg, "--only"), !strcmp(arg, "--functions"), !strcmp(arg, "--import"));
+        uint32_t expected = femu_exec_missing_value(0U, !strcmp(arg, "--only"), !strcmp(arg, "--functions"), !strcmp(arg, "--import"));
         fprintf(stderr, "error: %s needs a %s\n", femu_cli_project_flag(original) ? "--project" : original,
                 expected == FEMU_EXEC_LIST ? "list" : expected == FEMU_EXEC_DIRECTORY ? "directory" : "value");
         return 2;

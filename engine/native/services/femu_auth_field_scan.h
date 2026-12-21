@@ -56,11 +56,12 @@ static inline uint64_t femu_auth_session_seq(_array const uint8_t *s, size_t len
 #define FEMU_AUTH_EMAIL_BAD_END(s, j) \
   FEMU_AUTH_EMAIL_BAD3((j >= 2 ? s[j - 2] : 0), (j >= 1 ? s[j - 1] : 0), s[j])
 
-/* The reference's `storable_email` over valid UTF-8 (`utf8_ok` is femu_utf8_validate's answer): an `@` and no control
- * or white-space character. In valid UTF-8 each pattern above ends only a whole code point, so a byte scan suffices. */
+/* 有効なUTF-8で、両側に文字がある唯一の@を含み、空白と制御文字を含まない。 */
 static inline bool femu_auth_email_storable(_array const uint8_t *s, size_t len, bool utf8_ok)
   _requires(len <= s._length)
   _ensures(return == (utf8_ok && _exists(size_t j, j < len && s[j] == 64) &&
+                      _forall(size_t j, (j < len && s[j] == 64) ==> (j > 0 && j + 1 < len &&
+                        _forall(size_t k, (j < k && k < len) ==> s[k] != 64))) &&
                       _forall(size_t j, j < len ==> !FEMU_AUTH_EMAIL_BAD_END(s, j))))
 {
   if (!utf8_ok) return false;
@@ -78,7 +79,9 @@ static inline bool femu_auth_email_storable(_array const uint8_t *s, size_t len,
     p1 = c;
     i++;
   }
-  return femu_svc_find(s, 0U, len, 64U) < len;
+  size_t at = femu_svc_find(s, 0U, len, 64U);
+  if (at == len || at == 0U || at + 1U == len) return false;
+  return femu_svc_find(s, at + 1U, len, 64U) == len;
 }
 
 /* ASCII upper case of a byte. */
