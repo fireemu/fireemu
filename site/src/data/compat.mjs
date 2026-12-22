@@ -215,41 +215,6 @@ export function verifiedAreaCount(closures) {
 	return closures.filter((record) => AREA_STATUS[record.parentStatus] === 'Verified against production').length;
 }
 
-/**
- * The archived Rust implementation some closure records cite. Its sources are not in the main
- * branch, so tools/compat-inventory/closure_records.py pins the cited files at this branch.
- */
-const LEGACY_REF = 'legacy/rust-v0';
-const LEGACY_PREFIXES = ['crates/', 'verification/quint/', 'verification/kani/'];
-const REPOSITORY_URL = 'https://github.com/fireemu/fireemu';
-
-/**
- * The archived file a closure string cites (`crates/…`, or any path as `legacy/rust-v0:<path>`),
- * with its link, or null for any other string.
- * @param {string} text
- */
-export function archivedEvidence(text) {
-	const explicit = text.startsWith(`${LEGACY_REF}:`);
-	const [path] = (explicit ? text.slice(LEGACY_REF.length + 1) : text).match(/^[A-Za-z0-9_][A-Za-z0-9_./()-]*(?=[#:\s]|$)/) ?? [];
-	if (!path || !(explicit || LEGACY_PREFIXES.some((prefix) => path.startsWith(prefix)))) return null;
-	return { path, href: `${REPOSITORY_URL}/blob/${LEGACY_REF}/${path}` };
-}
-
-function* strings(value) {
-	if (typeof value === 'string') yield value;
-	else if (value && typeof value === 'object') for (const item of Object.values(value)) yield* strings(item);
-}
-
-/** Every archived file a record cites, once each, by path. */
-function archivedEvidenceOf(record) {
-	const byPath = new Map();
-	for (const text of strings(record)) {
-		const evidence = archivedEvidence(text);
-		if (evidence) byPath.set(evidence.path, evidence);
-	}
-	return [...byPath.values()].sort((a, b) => (a.path < b.path ? -1 : 1));
-}
-
 /** @param {Array<Record<string, any>>} closures */
 export function productionAreaRows(closures) {
 	const rows = closures.map((record) => {
@@ -273,7 +238,6 @@ export function productionAreaRows(closures) {
 				status: c.status,
 			})),
 			knownDifferences: differenceTexts(record),
-			archivedEvidence: archivedEvidenceOf(record),
 		};
 	});
 	const order = Object.keys(AREAS);
@@ -346,7 +310,7 @@ export async function loadRepositoryData() {
 		.sort();
 	return {
 		contract: await readJson('spec/compatibility/contract.json'),
-		capabilities: await readJson('spec/compatibility/capabilities.json'),
+		capabilities: await readJson('spec/capabilities.json'),
 		closures: await Promise.all(names.map((name) => readJson(path.join(closureDir, name)))),
 	};
 }

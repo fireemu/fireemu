@@ -91,8 +91,8 @@ def normalize(raw, root, binary):
     value = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z", "<time>", value)
     value = re.sub(r"""(?i)(control_token["' =:]+)[\w.-]+""", r'\1<token>', value)
     value = re.sub(r'("pid":\s*)\d+', r'\1<pid>', value)
-    value = re.sub(r"(?m)^(fireemu (?:exec|up) \(v|ok fireemu +)\d+\.\d+\.\d+", r"\1<version>", value)
-    return re.sub(r'(?m)^(fireemu )\d+\.\d+\.\d+$', r'\1<version>', value)
+    value = re.sub(r"(?m)^(fireemu (?:exec|up) \(v|ok fireemu +)\d+\.\d+\.\d+(?:-[\w.-]+)?", r"\1<version>", value)
+    return re.sub(r'(?m)^(fireemu )\d+\.\d+\.\d+(?:-[\w.-]+)?$', r'\1<version>', value)
 
 
 # `doctor` looks for runner-node/index.mjs beside the binary and in its parent; the native build also looks for its

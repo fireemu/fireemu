@@ -44,10 +44,10 @@ Ad-hoc, unverified handwritten C is **strictly forbidden**. Every module in this
 
 - **F\* / Pulse (`targeted-mutation-fstar`)**:
   - Run `targeted-mutation-fstar` against `proof/fstar/` (`--fail-on-gaps`) to catch `SPEC GAP`s where weakened implementations still typecheck.
-  - Record any bugs, false positives, CLI friction, or feature requests encountered while using `targeted-mutation-fstar` as Markdown issues under `/Users/tk/work/targeted-mutation-pulse/docs.local/issues/open/YYYY-MM-DD-<slug>.md` and notify the user.
+  - Record any bugs, false positives, CLI friction, or feature requests encountered while using `targeted-mutation-fstar` as Markdown issues under `$HOME/work/targeted-mutation-pulse/docs.local/issues/open/YYYY-MM-DD-<slug>.md` and notify the user.
 - **C11 (`targeted-mutation-c` / `tmtc`)**:
   - Run `tmtc` (`CC=tmt-cc` instrumentation) against `native/` to catch `INPUT GAP`s and `ASSERTION GAP`s.
-  - Record any bugs, false positives, CLI friction, or feature requests encountered while using `targeted-mutation-c` as Markdown issues under `/Users/tk/work/targeted-mutation-c/docs.local/issues/open/YYYY-MM-DD-<slug>.md` and notify the user.
+  - Record any bugs, false positives, CLI friction, or feature requests encountered while using `targeted-mutation-c` as Markdown issues under `$HOME/work/targeted-mutation-c/docs.local/issues/open/YYYY-MM-DD-<slug>.md` and notify the user.
 
 ## 5. Performance Mandate & Cross-Model Reviews
 

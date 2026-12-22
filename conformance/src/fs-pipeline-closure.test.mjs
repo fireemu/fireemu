@@ -636,18 +636,18 @@ test("the sources of the coverage rules are pinned in the record", () => {
 test("the published capability manifest equals the one the Rust daemon embeds", (t) => {
   const embedded = new URL("../../crates/fireemu/src/capabilities.json", import.meta.url);
   if (!existsSync(embedded)) return t.skip("the Rust implementation is archived at legacy/rust-v0");
-  assert.equal(text("spec/compatibility/capabilities.json"), readFileSync(embedded, "utf8"));
+  assert.equal(text("spec/capabilities.json"), readFileSync(embedded, "utf8"));
 });
 
 test("the capability and generated inventory describe recorded unnest and base64 behavior", () => {
-  const capabilities = text("spec/compatibility/capabilities.json");
+  const capabilities = text("spec/capabilities.json");
   const features = text("spec/compatibility/features.json");
   const inventory = text("docs/compatibility/firestore-enterprise-native.md");
   for (const source of [capabilities, features, inventory]) {
     assert.ok(!source.includes("union, unnest and sample remain unsupported"));
     assert.ok(source.includes("recorded unnest"));
   }
-  const unimplemented = json("spec/compatibility/capabilities.json")["FS-PIPE-RPC-1"].unimplemented;
+  const unimplemented = json("spec/capabilities.json")["FS-PIPE-RPC-1"].unimplemented;
   assert.ok(!unimplemented[0].includes("union, unnest, sample"));
   for (const name of [
     "array_slice",

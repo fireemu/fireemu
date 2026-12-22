@@ -17,7 +17,6 @@ from fixed_ports import bind_fixed
 
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / "build/femu_cli"
-RUST = Path("/Users/tk/work/fireemu-fstar/docs.local/handoff/codex-takeover/ref-0793/reference/target/debug/fireemu")
 ENV = "FIREBASE_LOGGING_EMULATOR_HOST"
 
 
@@ -219,7 +218,9 @@ def compare_config(native, reference):
 
 def main():
     args = [arg for arg in sys.argv[1:] if arg != "--config-only"]
-    native, reference = (map(lambda p: Path(p).resolve(), args) if args else (NATIVE, RUST))
+    if not args and not os.environ.get("FIREEMU_REFERENCE"):
+        sys.exit("Pass the native and reference executables, or set FIREEMU_REFERENCE")
+    native, reference = map(lambda p: Path(p).resolve(), args or (NATIVE, os.environ["FIREEMU_REFERENCE"]))
     compare_config(native, reference)
     if "--config-only" in sys.argv:
         return

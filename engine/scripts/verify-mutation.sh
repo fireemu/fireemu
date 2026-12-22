@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-tmfstar=${TMFSTAR_EXE:-$(command -v targeted-mutation-fstar 2>/dev/null || echo /Users/tk/work/targeted-mutation-pulse/build/targeted-mutation-fstar)}
+tmfstar=${TMFSTAR_EXE:-$(command -v targeted-mutation-fstar 2>/dev/null || echo "$HOME/work/targeted-mutation-pulse/build/targeted-mutation-fstar")}
 tmtc=${TMTC_EXE:-$(command -v tmtc 2>/dev/null || echo "$HOME/.local/bin/tmtc")}
 
 if [ ! -x "$tmfstar" ]; then

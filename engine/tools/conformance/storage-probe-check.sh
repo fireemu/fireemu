@@ -20,7 +20,7 @@ trap 'exit 143' TERM
 revision=$(git -C "$reference" rev-parse HEAD)
 printf '%s\n' "$revision" > "$run/reference-commit"
 git -C "$reference" archive -o "$scratch/reference.tar" "$revision" \
-  conformance docs README.md crates/fireemu/src/capabilities.json
+  conformance docs README.md spec/capabilities.json
 tar -xf "$scratch/reference.tar" -C "$scratch"
 suite="$scratch/conformance"
 ln -s "$reference/conformance/node_modules" "$suite/node_modules"

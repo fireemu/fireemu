@@ -11,7 +11,7 @@ on:
       - "spec/compatibility/contract.json"
       - "spec/compatibility/closure/*.json"
       - "spec/config/fireemu.schema.json"
-      - "spec/compatibility/capabilities.json"
+      - "spec/capabilities.json"
       - ".github/workflows/pages.yml"
   push:
     branches: [main]
@@ -20,7 +20,7 @@ on:
       - "spec/compatibility/contract.json"
       - "spec/compatibility/closure/*.json"
       - "spec/config/fireemu.schema.json"
-      - "spec/compatibility/capabilities.json"
+      - "spec/capabilities.json"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
     inputs:

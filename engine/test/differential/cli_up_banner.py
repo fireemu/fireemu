@@ -73,6 +73,7 @@ def banner(binary, root, args, runner=None):
         if not started or child.returncode:
             raise RuntimeError(f"{binary} {args} failed ({child.returncode}): {error}")
     output = output.replace(str(root), "<dir>")
+    output = re.sub(r"(?m)(?<=^fireemu up \(v)[^)\n]+", "<version>", output)
     # Preserve equality across endpoint URLs and environment hints.
     ports = {}
     def alias(match):

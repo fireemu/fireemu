@@ -8,7 +8,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-REFERENCE = Path(os.getenv("FIREEMU_REFERENCE", "/Users/tk/work/fireemu-fstar/docs.local/handoff/codex-takeover/ref-0793/reference/target/debug/fireemu"))
+REFERENCE = Path(os.environ.get("FIREEMU_REFERENCE") or sys.exit("Set FIREEMU_REFERENCE to the reference executable"))
 
 
 def plan(binary, directory):

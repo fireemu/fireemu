@@ -3,6 +3,7 @@
 from contextlib import closing
 from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +12,6 @@ import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
-REFERENCE = Path("/Users/tk/work/fireemu-fstar/docs.local/handoff/codex-takeover/ref-0793/reference/target/debug/fireemu")
 SITE = {
     "public": "www", "target": "primary", "cleanUrls": True, "trailingSlash": False,
     "ignore": ["**/hidden.txt"], "i18n": {"root": "languages"},
@@ -98,7 +98,10 @@ def observe(binary, root, sdk=None, is_reference=False):
 
 def main():
     native = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build/femu_cli"
-    reference = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else REFERENCE
+    reference = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("FIREEMU_REFERENCE")
+    if not reference:
+        sys.exit("Pass the reference executable as the second argument, or set FIREEMU_REFERENCE")
+    reference = Path(reference).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "firebase.json").write_text(json.dumps({"hosting": [SITE, {"site": "second", "public": "two",

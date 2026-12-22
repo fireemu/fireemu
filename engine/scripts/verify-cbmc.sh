@@ -112,12 +112,12 @@ fi
 cbmc_bin=${CBMC_EXE:-$(command -v cbmc 2>/dev/null || echo /opt/homebrew/bin/cbmc)}
 cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
 
-# Targeted Model Checking (TMC: /Users/tk/work/targeted-model-checking/tmc).
+# Targeted Model Checking (TMC: tmc on PATH, or $HOME/work/targeted-model-checking/tmc).
 # FEMU_MODEL_CHECKER is auto (default: prefer TMC, fall back to CBMC on UNKNOWN/unsupported flags) / tmc / cbmc.
 checker_pref=${FEMU_MODEL_CHECKER:-auto}
 tmc_bin=""
 find_tmc() {
-  for cand in "${TMC_EXE:-}" "$(command -v tmc 2>/dev/null || true)" "/Users/tk/work/targeted-model-checking/tmc" "$HOME/work/targeted-model-checking/tmc"; do
+  for cand in "${TMC_EXE:-}" "$(command -v tmc 2>/dev/null || true)" "$HOME/work/targeted-model-checking/tmc"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       echo "$cand"
       return 0

@@ -1982,7 +1982,7 @@ static const char manifest_prefix[] =
   "      \"implemented\": [\n"
   "        \"onSchedule with cron and App Engine schedules driven by the virtual clock (scheduler.catchUp = all | latest | none; all is capped per advance with the remainder kept due; latest and none compute the run they keep without walking the missed ones, and record one skipped summary per job and clock change whose count is exact up to scheduler.maxCatchUpRuns and \\\"at least N\\\" beyond it)\",\n"
   "        \"manual runs via POST /v1/sessions/{s}/functions/{name}:run\",\n"
-  "        \"IANA time zones with daylight-saving rules (chrono-tz; gaps skipped, ambiguous times run once)\",\n"
+  "        \"IANA time zones with daylight-saving rules (jiff/IANA tzdb; gaps skipped, ambiguous times run once)\",\n"
   "        \"scheduler.overlap = allow | skip | queue | reject | skip-in-flight (the strict profile's default: an occurrence is dropped while a handler of the function that started before the clock move is still executing; the emulator profile's default is allow)\"\n"
   "      ],\n"
   "      \"notes\": [\n"

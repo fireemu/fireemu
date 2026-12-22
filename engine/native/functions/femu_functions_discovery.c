@@ -123,8 +123,10 @@ void femu_find_runner(femu_runner_location_t *r) {
     return;
   for (int i = 0; i < 8; i++) {
     dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
-    char cargo[PATH_MAX];
-    if (join(cargo, PATH_MAX, dir, strlen(dir), "Cargo.toml", strlen("Cargo.toml")) && regular(cargo, false) &&
+    /* A runner is trusted only in a Fireemu checkout. A parent directory that merely holds the runner path is not one. */
+    char marker[PATH_MAX];
+    if (join(marker, PATH_MAX, dir, strlen(dir), "engine/Makefile", strlen("engine/Makefile")) && regular(marker, false) &&
+        join(marker, PATH_MAX, dir, strlen(dir), "spec/config/fireemu.schema.json", strlen("spec/config/fireemu.schema.json")) && regular(marker, false) &&
         join(r->path, PATH_MAX, dir, strlen(dir), "tools/runner-node/index.mjs", strlen("tools/runner-node/index.mjs")) && regular(r->path, false)) {
       r->workspace = true;
       if (!env)

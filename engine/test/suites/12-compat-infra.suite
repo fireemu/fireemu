@@ -18,6 +18,7 @@ test_compat_infra_count_power
 test_compat_infra_vector_distance
 test_compat_infra_publish_ready
 test_compat_infra_cli
+test_compat_infra_checkout_runner
 test_compat_infra_auth_token_flags
 test_cli_exec
 test_toml_diagnostic_order

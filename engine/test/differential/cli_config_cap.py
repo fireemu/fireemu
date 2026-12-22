@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,8 @@ def main(native, rust):
                     out.write_bytes(b"old")
                     out.chmod(0o640)
                 proc = subprocess.run([tool, *args], cwd=root, capture_output=True)
-                results.append((proc.returncode, proc.stdout, proc.stderr, out.read_bytes() if out.exists() else None))
+                stdout = re.sub(rb'(?m)^(  "version": )"[^"]+"', rb'\1"<version>"', proc.stdout)
+                results.append((proc.returncode, stdout, proc.stderr, out.read_bytes() if out.exists() else None))
                 if out.exists():
                     assert out.stat().st_mode & 0o777 == 0o640
             for expected, actual in zip(*results):
