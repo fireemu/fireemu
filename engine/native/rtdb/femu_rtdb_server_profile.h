@@ -7,6 +7,20 @@
 
 #include "pal.h"
 
+/* A default operation excludes every named owner, including projects claimed after capture. */
+static inline bool port_scope_selected(bool single, bool matches, bool named)
+  _ensures(return == (single ? matches : !named))
+{
+  return single ? matches : !named;
+}
+
+/* Reserve the suffix only for deletion. Reset and restore never drop configuration. */
+static inline bool port_delete_suffix(bool deleting, size_t len, size_t capacity)
+  _ensures(return == (deleting && len > 0 && (_specint)len + 13 <= capacity))
+{
+  return deleting && len > 0U && capacity >= 13U && len <= capacity - 13U;
+}
+
 /* The rules mode follows the default lock. A strict profile also protects the inspector when the default is open. */
 static inline uint32_t port_profile(bool strict, bool locked, _out bool *inspector)
   _ensures(return == (locked ? 1 : 0) && *inspector == (strict || locked))

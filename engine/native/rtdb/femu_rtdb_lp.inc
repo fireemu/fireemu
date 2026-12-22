@@ -166,9 +166,9 @@ static bool lp_dispose_closed(rtdb_server_t *server) {
   return false;
 }
 
-static void lp_close_namespace(rtdb_server_t *server, femu_slice_t ns) {
+static void lp_close_namespace(rtdb_server_t *server, const femu_slice_t *project) {
   for (lp_session_t *lp = server->polls; lp; lp = lp->next) {
-    if (femu_slice_eq(femu_rtdb_ws_namespace(lp->ws), ns)) {
+    if (owns_namespace(server, project, femu_rtdb_ws_namespace(lp->ws))) {
       lp_release(lp, lp_nothing);
       lp->closed = true;
     }

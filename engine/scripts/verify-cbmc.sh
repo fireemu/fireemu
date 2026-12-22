@@ -839,6 +839,7 @@ harness verification/cbmc/verify_fs_bulk_delete.c proof_fs_bulk_delete 0 "" "--u
 harness verification/cbmc/verify_events_config.c proof_events_config 0 "" ""
 harness verification/cbmc/verify_host_guard.c proof_host_guard 0 "" "--unwind 32"
 harness verification/cbmc/verify_fs_managed_export.c proof_fs_managed_export 0 "" "--unwind 22"
+harness verification/cbmc/verify_fs_admin_catalog.c proof_fsadmin_catalog_reset 0 "-DFEMU_SCALAR_SCANS -Inative/pubsub -Inative/ui -Inative/rtdb -Inative/hosting" "--unwind 4 --drop-unused-functions --slice-formula --object-bits 16 --memory-leak-check"
 harness verification/cbmc/verify_fsadmin_managed_wire.c proof_fsadmin_managed_path 0 "" "--unwind 12"
 harness verification/cbmc/verify_fsadmin_managed_wire.c proof_fsadmin_managed_scalar 0 "" "--unwind 12"
 harness verification/cbmc/verify_fsadmin_managed_wire.c proof_fsadmin_managed_group 0 "" "--unwind 12"

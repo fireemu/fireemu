@@ -928,6 +928,69 @@ static void fs_db_rulesets_destroy(femu_services_t *svc) {
   svc->fs_db_ruleset_count = 0U;
 }
 
+/* Snapshots own their compiled rules and source text. Configured bucket targets are immutable server configuration. */
+typedef struct femu_rules_snapshot {
+  femu_cel_ruleset_t *firestore, *storage;
+  char *fs_source, *storage_source;
+  size_t fs_len, storage_len;
+  const femu_storage_targets_t *targets;
+  femu_fs_database_ruleset_t *entries;
+  size_t count, capacity;
+} rules_snapshot_t;
+
+static void rules_snapshot_free(rules_snapshot_t *rules) {
+  if (!rules) return;
+  femu_cel_destroy(rules->firestore);
+  femu_cel_destroy(rules->storage);
+  free(rules->fs_source);
+  free(rules->storage_source);
+  for (size_t i = 0U; i < rules->count; i++) fs_db_ruleset_clear(&rules->entries[i]);
+  free(rules->entries);
+  free(rules);
+}
+
+/* Capture the default scope, or combine a saved default scope with the current named projects before publishing. */
+static rules_snapshot_t *rules_snapshot_prepare(const femu_services_t *svc, const rules_snapshot_t *saved) {
+  rules_snapshot_t *next = calloc(1U, sizeof(*next));
+  if (!next) return NULL;
+  next->targets = saved ? saved->targets : svc->storage_targets;
+  next->fs_len = saved ? saved->fs_len : svc->active_rules_source_len;
+  next->storage_len = saved ? saved->storage_len : svc->storage_rules_source_len;
+  const char *fs = saved ? saved->fs_source : svc->active_rules_source;
+  const char *storage = saved ? saved->storage_source : svc->storage_rules_source;
+  if (fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)fs, next->fs_len),
+                         &next->firestore, &next->fs_source, NULL, NULL, NULL) != FEMU_CEL_OK ||
+      fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)storage, next->storage_len),
+                         &next->storage, &next->storage_source, NULL, NULL, NULL) != FEMU_CEL_OK) goto fail;
+  for (unsigned pass = 0U; pass < (saved ? 2U : 1U); pass++) {
+    bool from_snapshot = saved && pass == 0U;
+    size_t count = from_snapshot ? saved->count : svc->fs_db_ruleset_count;
+    const femu_fs_database_ruleset_t *entries = from_snapshot ? saved->entries : svc->fs_db_rulesets;
+    for (size_t i = 0U; i < count; i++) {
+      const femu_fs_database_ruleset_t *src = &entries[i];
+      femu_slice_t project = femu_slice_from_bytes((const uint8_t *)src->project, src->project_len);
+      if (femu_session_is_named(svc, project) != (pass == 1U)) continue;
+      if (!femu_svc_rules_slot(false, next->count, FEMU_FS_MAX_DATABASE_RULESETS)) goto fail;
+      if (next->count == next->capacity) {
+        size_t cap = femu_capacity_next(next->capacity, FEMU_FS_MAX_DATABASE_RULESETS);
+        femu_fs_database_ruleset_t *grown = realloc(next->entries, cap * sizeof(*grown));
+        if (!grown) goto fail;
+        next->entries = grown;
+        next->capacity = cap;
+      }
+      femu_fs_database_ruleset_t *dst = &next->entries[next->count];
+      *dst = *src;
+      if (fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)src->source, src->source_len),
+                             &dst->rules, &dst->source, NULL, NULL, NULL) != FEMU_CEL_OK) goto fail;
+      next->count++;
+    }
+  }
+  return next;
+fail:
+  rules_snapshot_free(next);
+  return NULL;
+}
+
 static void detach_listeners(femu_services_t *svc);
 
 size_t femu_services_clear_missing(femu_services_t *svc, const char *project) {
@@ -960,6 +1023,8 @@ void femu_services_destroy(femu_services_t *svc) {
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     femu_fs_timeline_list_destroy(svc->snap_fs_timelines[i]);
     svc->snap_fs_timelines[i] = NULL;
+    rules_snapshot_free(svc->snap_rules[i]);
+    svc->snap_rules[i] = NULL;
   }
   femu_btree_destroy(&svc->auth_store);
   femu_btree_destroy(&svc->fs_noted_databases);
@@ -1016,9 +1081,11 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   femu_cow_btree_t storage;
   bool has_timeline = femu_fs_timeline_capture(svc, NULL, &captured);
   bool has_storage = has_timeline && femu_session_scope_stage_default_storage(svc, &storage);
-  bool has_tokens = has_storage && femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot);
+  rules_snapshot_t *rules = has_storage ? rules_snapshot_prepare(svc, NULL) : NULL;
+  bool has_tokens = rules && femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot);
   uint32_t release;
   if (!femu_svc_capture_ready(has_timeline, has_storage, has_tokens, &release)) {
+    rules_snapshot_free(rules);
     if (release == 2U) femu_btree_destroy(&storage);
     if (release) femu_fs_timeline_list_destroy(captured);
     return FEMU_STORE_ERR_OOM;
@@ -1036,6 +1103,8 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   svc->snap_storage_gen[slot] = svc->next_storage_gen;
   femu_fs_timeline_list_destroy(svc->snap_fs_timelines[slot]);
   svc->snap_fs_timelines[slot] = captured;
+  rules_snapshot_free(svc->snap_rules[slot]);
+  svc->snap_rules[slot] = rules;
   return FEMU_STORE_OK;
 }
 
@@ -1060,14 +1129,34 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   bool has_storage = has_auth && femu_session_scope_stage_tree(&svc->storage_store, &name, &storage_next);
   bool has_named = has_storage && femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next);
   femu_fs_timeline_t *restored = NULL;
-  bool has_history = has_named && femu_fs_timeline_clone_list(svc->snap_fs_timelines[slot], &restored);
+  rules_snapshot_t *rules = has_named ? rules_snapshot_prepare(svc, svc->snap_rules[slot]) : NULL;
+  bool has_history = rules && femu_fs_timeline_clone_list(svc->snap_fs_timelines[slot], &restored);
   uint32_t release;
   femu_store_err_t status = femu_svc_restore_status(has_auth, has_storage, has_named, has_history, &release);
   if (status != FEMU_STORE_OK) {
+    rules_snapshot_free(rules);
     if (release) femu_btree_destroy(&auth_next);
     if (release == 2U) femu_btree_destroy(&storage_next);
     return status;
   }
+  fs_db_rulesets_destroy(svc);
+  femu_cel_destroy(svc->active_rules);
+  femu_cel_destroy(svc->storage_rules);
+  free(svc->active_rules_source);
+  free(svc->storage_rules_source);
+  svc->active_rules = rules->firestore;
+  svc->active_rules_source = rules->fs_source;
+  svc->active_rules_source_len = rules->fs_len;
+  svc->storage_rules = rules->storage;
+  svc->storage_rules_source = rules->storage_source;
+  svc->storage_rules_source_len = rules->storage_len;
+  svc->storage_targets = rules->targets;
+  svc->fs_db_rulesets = rules->entries;
+  svc->fs_db_ruleset_count = rules->count;
+  svc->fs_db_ruleset_cap = rules->capacity;
+  svc->rules_generation++;
+  svc->rules_interval = 0U;
+  free(rules);
   (void)femu_btree_restore(&svc->auth_store, name);
   femu_btree_adopt_fork(&svc->auth_store, &auth_next);
   /* The session key is process state and stays (store.rs `restore_into` 6403-6405); the project's store has no
@@ -1095,6 +1184,8 @@ femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slic
     svc->snap_name_len[slot] = 0U;
     femu_fs_timeline_list_destroy(svc->snap_fs_timelines[slot]);
     svc->snap_fs_timelines[slot] = NULL;
+    rules_snapshot_free(svc->snap_rules[slot]);
+    svc->snap_rules[slot] = NULL;
     femu_appcheck_drop_dynamic_tokens_capture(svc->appcheck, (size_t)slot);
   }
   (void)femu_btree_delete_checkpoint(&svc->auth_store, name);
@@ -1145,12 +1236,14 @@ bool femu_services_reset_all(femu_services_t *svc) {
     return false;
   }
   /* The reference's session reset forgets the Admin catalog's databases, indexes and operations (`catalog.rs` `reset`). */
-  femu_fs_admin_reset(svc->fs_admin);
+  femu_fs_admin_reset(svc->fs_admin, femu_session_default_owns, svc);
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     svc->snap_valid[i] = false;
     svc->snap_name_len[i] = 0U;
     femu_fs_timeline_list_destroy(svc->snap_fs_timelines[i]);
     svc->snap_fs_timelines[i] = NULL;
+    rules_snapshot_free(svc->snap_rules[i]);
+    svc->snap_rules[i] = NULL;
     femu_appcheck_drop_dynamic_tokens_capture(svc->appcheck, i); /* The dynamic tokens themselves survive a reset */
     uint32_t targets = femu_svc_reset_targets(svc->auth_store.snapshots[i].valid, svc->storage_store.snapshots[i].valid);
     if (targets & 1U) {

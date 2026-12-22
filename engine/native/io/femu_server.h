@@ -444,6 +444,7 @@ typedef struct femu_server {
   struct femu_rc_store *remote_config[2];
   struct femu_fault_plan *fault_snapshots[FEMU_BTREE_MAX_SNAPSHOTS];
   struct femu_rc_store *rc_snapshots[FEMU_BTREE_MAX_SNAPSHOTS][2];
+  struct femu_ps_scope_snapshot *ps_snapshots[FEMU_BTREE_MAX_SNAPSHOTS];
   struct femu_rtdb_snapshot *rtdb_snapshots[FEMU_BTREE_MAX_SNAPSHOTS];
   uint64_t remote_generation;
   femu_rsa2048_key_t blocking_key;

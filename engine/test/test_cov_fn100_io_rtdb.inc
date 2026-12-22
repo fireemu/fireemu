@@ -510,8 +510,8 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_rtdb_core_and_snapshots(void) {
   fn100_ior_rtdb_rest_get_expect(db, "/k.json?ns=beta-default-rtdb", 200U, "{\"v\":2}");
 
   /* Direct femu_rtdb_db_remove_namespace on present + missing. */
-  femu_rtdb_db_remove_namespace(db, absent);
-  femu_rtdb_db_remove_namespace(db, alpha);
+  femu_rtdb_db_remove_namespace(db, absent, true);
+  femu_rtdb_db_remove_namespace(db, alpha, true);
   CHECK(femu_rtdb_db_namespace_count(db) == 1U);
 
   femu_rtdb_snapshot_destroy(snap_alpha);
@@ -522,7 +522,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_rtdb_core_and_snapshots(void) {
   /* RTDB server-level wrappers: snapshot capture/restore, reset_scope,
    * visit_resources, lp_close_namespace, lp_frame. */
   femu_rtdb_visit_resources(NULL, fn100_ior_visit_counter, NULL);
-  femu_rtdb_server_reset_scope(NULL, femu_slice_from_cstr("demo"));
+  femu_rtdb_server_reset_scope(NULL, femu_slice_from_cstr("demo"), false);
   femu_rtdb_snapshot_t *srv_null = femu_rtdb_server_snapshot_capture(NULL, NULL);
   CHECK(srv_null != NULL);
   femu_rtdb_snapshot_destroy(srv_null);
@@ -596,7 +596,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_rtdb_core_and_snapshots(void) {
     CHECK(rrep.status == 200U && rrep.body.ptr != NULL &&
           strstr((const char *)rrep.body.ptr, "sse_subscription") != NULL);
   }
-  femu_rtdb_server_reset_scope(rtdb_ctx, proj);
+  femu_rtdb_server_reset_scope(rtdb_ctx, proj, false);
   close(sse_fd);
 
   femu_rtdb_snapshot_destroy(psnap);

@@ -858,6 +858,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_bucket_project_server(void) 
               "{\"buckets\":[],\"created\":true,\"name\":\"two\",\"project\":\"demo-two\"}"));
   s3_send(&srv, port, "GET", "/v0/b/demo-test.appspot.com/o/f.txt", headers, NULL, 0U, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
+  /* Registration clears the previous owner's data. Seed a new object to test authorization independently. */
+  s3_send(&srv, port, "GET", "/v0/b/demo-two.appspot.com/o/f.txt", "Authorization: Bearer owner\r\n", NULL, 0U, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 404 ") == resp);
+  s3_send(&srv, port, "POST", "/v0/b/demo-two.appspot.com/o?name=f.txt",
+          "Authorization: Bearer owner\r\nContent-Type: text/plain\r\n", "y", 1U, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
   s3_send(&srv, port, "GET", "/v0/b/demo-two.appspot.com/o/f.txt", headers, NULL, 0U, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 403 ") == resp && strstr(resp, "eyJ") == NULL);
   s3_send(&srv, port, "DELETE", "/v0/b/demo-two.appspot.com/o/f.txt", headers, NULL, 0U, resp, sizeof(resp));

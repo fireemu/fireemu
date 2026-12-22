@@ -19,10 +19,10 @@ void proof_fsadmin_catalog_reset(void) {
     admin.ttl->count = 1U;
     admin.ttl->fields[0].group = malloc(1U);
   }
-  femu_fs_admin_reset(&admin);
+  femu_fs_admin_reset(&admin, NULL, NULL);
   assert(!admin.started && admin.ops == NULL && admin.op_count == 0U && admin.op_cap == 0U);
   assert(admin.ttl == NULL && admin.configured_count == 1U && admin.cooldown_seconds == 23);
-  femu_fs_admin_reset(&admin);
+  femu_fs_admin_reset(&admin, NULL, NULL);
   assert(!admin.started && admin.ops == NULL && admin.ttl == NULL && admin.configured_count == 1U);
 }
 
