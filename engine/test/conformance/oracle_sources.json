@@ -186,6 +186,10 @@
         "sha256": "2a7518391ed00119d0ec5e5198a5540406d805b6181a84bdfdf8de64a9969964",
         "source": "crates/fireemu-core-firestore/tests/fixtures/lean-index-merge.corpus"
       },
+      "test/data/firestore/pipeline-regex-production.json": {
+        "sha256": "a87729706013b8fa1157e82abd53cce3ddddfb4f3d41bab554895f8b1ff317b2",
+        "source": "crates/fireemu-adapter-grpc/src/pipeline_regex/production_rows.json"
+      },
       "test/data/firestore/pipeline.tsv": {
         "sha256": "43c34d9d2eaa59d1d5f08bffc4c0899361b5b67b1ca8f3f5f96aeeb38ce5c54a"
       },

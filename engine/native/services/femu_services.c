@@ -1396,6 +1396,8 @@ static void fs_put_rust_debug_str(svc_buf_t *b, femu_slice_t s);
 
 
 static bool fs_rust_parse_int(femu_slice_t text, bool wide, int64_t *out);
+static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max, int64_t *out);
+static bool fs_tc_double_text(femu_slice_t text, double *out);
 static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) __attribute__((format(FEMU_PRINTF_FMT, 2, 3)));
 
 /* A JSON conversion error precedes Firestore's map-key rules. Keep the protobuf path
@@ -1641,8 +1643,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
   const uint32_t tag_kind = tag.ptr ? femu_tail_value_tag_kind(tag.ptr, tag.len) : 0U;
   if (tag_kind == 3U) {
     uint32_t input = femu_svc_integer_input(payload->kind);
-    int64_t parsed = 0;
-    bool parsed_ok = input == 2U && fs_rust_parse_int(payload->u.str_val, true, &parsed);
+    bool parsed_ok = fs_tc_integer(payload, INT64_MIN, INT64_MAX, NULL);
     uint32_t prob = femu_tail_json_int_problem(input, parsed_ok, path != NULL);
     if (prob == 0U) return NULL;
     if (prob == 1U) return "integerValue must be an int64";
@@ -1698,7 +1699,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     if (dact == 1U || payload->kind == FEMU_JSON_UINT64) return NULL;
     if (dact == 0U) return "doubleValue must be a number";
     double parsed;
-    if (femu_parse_f64(payload->u.str_val.ptr, payload->u.str_val.len, &parsed)) return NULL;
+    if (fs_tc_double_text(payload->u.str_val, &parsed)) return NULL;
     svc_buf_t buf;
     sbuf_init(&buf, arena, 128U);
     (void)sbuf_puts(&buf, "doubleValue ");
@@ -2002,13 +2003,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
   }
   if (tag_kind == 3U) {
     int64_t iv = 0LL;
-    uint32_t imode = femu_tail_json_decode_int_mode(femu_svc_integer_input(pay->kind));
-    if (imode == 1U) iv = pay->u.int64_val;
-    else if (imode == 2U) {
-      if (!fs_rust_parse_int(pay->u.str_val, true, &iv)) return false;
-    } else {
-      return false;
-    }
+    if (!fs_tc_integer(pay, INT64_MIN, INT64_MAX, &iv)) return false;
     out_val->kind = FEMU_VAL_INT64;
     out_val->u.int64_val = iv;
     return true;
@@ -2020,7 +2015,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
     else if (dmode == 2U) dv = pay->u.double_val;
     else if (dmode == 1U) dv = (double)pay->u.int64_val;
     else if (dmode == 3U) {
-      if (!femu_parse_f64(pay->u.str_val.ptr, pay->u.str_val.len, &dv)) return false;
+      if (!fs_tc_double_text(pay->u.str_val, &dv)) return false;
     } else {
       return false;
     }

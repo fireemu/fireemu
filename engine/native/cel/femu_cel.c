@@ -44,9 +44,9 @@ uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
 #include "femu_cel_lex.h"
 #include "femu_cel_abstract.h"
 #include "femu_cel_arithmetic.h"
-#include "femu_cel_decimal.h"
 #include "femu_cel_document.h"
 #include "femu_cel_graph.h"
+#include "femu_cel_java.h"
 #include "femu_cel_text.h"
 #include "femu_cel_rules.h"
 _Static_assert(FEMU_CEL_MAX_FN_ARGS == 7U, "femu_cel_arity_over counts on 7 arguments");
@@ -57,6 +57,8 @@ _Static_assert(FEMU_CEL_MAX_FN_ARGS == 7U, "femu_cel_arity_over counts on 7 argu
 #include "femu_cel_scan.h"
 #include "femu_cel_source.h"
 #include "femu_cel_timestamp.h"
+#include "femu_rtdb_json.h"
+#include "femu_rtdb_key.h"
 
 #define CEL_LITERAL_BYTES(literal) ((const uint8_t *)("" literal)), (sizeof("" literal) - 1U)
 #define CEL_PATH_MARKERS CEL_LITERAL_BYTES(FEMU_CEL_ABSTRACT_SEGMENT), CEL_LITERAL_BYTES(FEMU_CEL_ABSTRACT_PREFIX), CEL_LITERAL_BYTES(FEMU_CEL_ABSTRACT_LIST_PREFIX)
@@ -2614,6 +2616,9 @@ enum { CEL_EQ_FALSE = 0, CEL_EQ_TRUE = 1, CEL_EQ_SOFT_ERR = 2, CEL_EQ_HARD_ERR =
 
 static int cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps);
 static int cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps);
+
+/* What cel_compare_ord gives for a number and NaN, which no order relation holds between. */
+#define CEL_UNORDERED 2
 static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, int *out_cmp);
 
 /* Exact `int64` vs `double` comparison via Z3-proved 80-bit `femu_encode_*_number_key` */
@@ -2700,7 +2705,7 @@ static int cel_bounded_relation(const femu_cel_val_t *v, cel_binop_t op, const f
       return equality ? CEL_EQ_FALSE : CEL_EQ_SOFT_ERR;
     }
     int cmp = 0;
-    if (!cel_compare_ord(c, bound->val, &cmp)) return CEL_EQ_SOFT_ERR;
+    if (!cel_compare_ord(c, bound->val, &cmp) || cmp == CEL_UNORDERED) return CEL_EQ_SOFT_ERR;
     uint32_t side = femu_cel_bound_side(form, femu_cel_sign(cmp));
     below = below || side == 1U;
     above = above || side == 2U;
@@ -2843,19 +2848,28 @@ static int cel_list_holds(const femu_cel_val_t *list, const femu_cel_val_t *item
   return CEL_EQ_FALSE;
 }
 
+/* The order of two values: -1, 0, 1 or CEL_UNORDERED; false when CEL does not order them. */
 static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, int *out_cmp) {
   /* Only numbers, strings, bytes, timestamps and durations are ordered: `[1, 2] < [1, 3]`
    * and `false < true` raise (`eval.rs:5782`, `comparison-018`). */
   uint32_t order = femu_cel_order_class((uint32_t)a->kind, (uint32_t)b->kind);
   if (order == 0U) return false;
-  if (order == 1U) return cel_cmp_numbers(a, b, out_cmp);
+  if (order == 1U) {
+    if (!cel_cmp_numbers(a, b, out_cmp)) *out_cmp = CEL_UNORDERED;
+    return true;
+  }
   /* Ordered comparison requires well-formed UTF-8 strings (`eval.rs:5787`). */
   if (order == 2U && (cel_text_has_lone_unit(a->u.slice_v.ptr, a->u.slice_v.len) || cel_text_has_lone_unit(b->u.slice_v.ptr, b->u.slice_v.len))) return false;
   if (order == 4U) {
     *out_cmp = (int)femu_i128_cmp(a->u.time_ns, b->u.time_ns);
     return true;
   }
-  *out_cmp = femu_slice_cmp(a->u.slice_v, b->u.slice_v);
+  if (order == 2U) {
+    /* Java's `String.compareTo` compares UTF-16 code units, so a supplementary character precedes U+E000..U+FFFF. */
+    *out_cmp = femu_rtdb_utf16_cmp(a->u.slice_v.ptr, a->u.slice_v.len, b->u.slice_v.ptr, b->u.slice_v.len);
+    return true;
+  }
+  *out_cmp = femu_cel_sign(femu_slice_cmp(a->u.slice_v, b->u.slice_v));
   return true;
 }
 
@@ -2973,69 +2987,6 @@ static femu_slice_t format_path_canonical(const femu_cel_val_t *pv, femu_arena_t
   return femu_slice_from_bytes(buf, pos);
 }
 
-/* Longest text of a finite double in positional notation: sign, `0.`, 323 zeros, 17 digits */
-#define CEL_FLOAT_TEXT_CAP 352U
-
-/* The text Rust's `f64::to_string` gives, which is what `string(float)` answers
- * (`eval.rs:6764` `format_float`): the shortest digits that read back as the same double,
- * written without an exponent; a whole number has no fraction (`2.0` is `2`). */
-static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
-  if (isnan(f)) {
-    memcpy(out, "NaN", 3U);
-    return 3U;
-  }
-  if (isinf(f)) {
-    size_t n = f < 0.0 ? 4U : 3U;
-    memcpy(out, f < 0.0 ? "-inf" : "inf", n);
-    return n;
-  }
-  /* The JSON formatter tries both the nearest decimal and the next larger magnitude. At a power of two only the latter may round back. */
-  char text[FEMU_JSON_F64_MAX_BYTES];
-  size_t len = femu_json_format_f64(fabs(f), text);
-  const uint8_t *bytes = (const uint8_t *)text;
-  size_t point = 0U;
-  size_t mantissa_end = femu_cel_number_end(bytes, len, 0U, &point);
-  int64_t exponent = 0;
-  if (point == 0U || (mantissa_end < len && (bytes[mantissa_end] != 'e' || !femu_cel_int_text(bytes + mantissa_end + 1U, len - mantissa_end - 1U, &exponent))) ||
-      exponent < -324 || exponent > 308) {
-    out[0] = '0';
-    return 1U;
-  }
-  uint8_t mantissa[FEMU_JSON_F64_MAX_BYTES];
-  uint32_t count = femu_cel_float_digits(bytes, (uint32_t)point, (uint32_t)mantissa_end, mantissa);
-  count = femu_cel_trim_zeros(mantissa, count);
-  uint32_t first = femu_cel_float_first(mantissa, count);
-  uint8_t *digits = mantissa + first;
-  uint32_t digit_count = count - first;
-  int32_t exp10 = (int32_t)exponent + (int32_t)point - 1 - (int32_t)first;
-  if (digit_count > 17U || exp10 < -324 || exp10 > 308) {
-    out[0] = '0';
-    return 1U;
-  }
-  bool negative = signbit(f) != 0;
-  /* Rust `f64::to_string` rounds exact halfway ties away from zero, whereas `snprintf` rounds
-   * ties-to-even. For `p = -k > 0` fractional digits, a binary fraction scaled by 10^p is a
-   * half-integer iff scaling by 2^p gives a half-integer (ending in 2.5 or 7.5); only 2.5
-   * differs between ties-to-even (2) and ties-away-from-zero (3) (same theorem as femu_json.c). */
-  int k = (exp10 + 1) - (int)digit_count;
-  if (femu_cel_float_tie_candidate(exp10, digit_count, digits[digit_count - 1U])) {
-    double whole = 0.0;
-    if (modf(ldexp(fabs(f), -k), &whole) == 0.5) {
-      digits[digit_count - 1U] = '3';
-    }
-  }
-
-  if (exp10 < 0) {
-    return femu_cel_float_render_fraction(negative, digits, digit_count, exp10, (uint8_t *)out);
-  }
-  if (digit_count <= (size_t)exp10 + 1U) {
-    return femu_cel_float_render_integer(negative, digits, digit_count, exp10, (uint8_t *)out);
-  }
-  uint32_t end = femu_cel_float_render_point(negative ? 1U : 0U, digits, digit_count, exp10, (uint8_t *)out);
-  if (negative) out[0] = '-';
-  return end;
-}
-
 static int cel_kv_ptr_cmp(const void *lhs, const void *rhs) {
   const femu_cel_kv_t *a = *(const femu_cel_kv_t *const *)lhs;
   const femu_cel_kv_t *b = *(const femu_cel_kv_t *const *)rhs;
@@ -3051,6 +3002,64 @@ static const femu_cel_kv_t **cel_map_entries_by_key(const femu_cel_val_t *m, fem
   for (size_t i = 0U; i < cnt; i++) sorted[i] = &m->u.map_v.entries[i];
   qsort(sorted, cnt, sizeof(sorted[0]), cel_kv_ptr_cmp);
   return sorted;
+}
+
+static uint64_t cel_f64_bits(double d) {
+  uint64_t bits = 0U;
+  memcpy(&bits, &d, sizeof(bits));
+  return bits;
+}
+
+/* The double nearest a literal femu_cel_hex_float took. */
+static double cel_hex_double(const uint8_t *text, size_t len) {
+  uint64_t mant = 0U;
+  int64_t scale = 0;
+  bool fraction = false;
+  size_t at = 2U;
+  for (; at < len && text[at] != 'p' && text[at] != 'P'; at++) {
+    if (text[at] == '.') {
+      fraction = true;
+      continue;
+    }
+    uint64_t next = femu_cel_hex_append(mant, femu_cel_hex_digit(text[at]));
+    bool held = mant < (1ULL << 56U);
+    mant = next;
+    if (held && fraction) scale -= 4;
+    if (!held && !fraction) scale += 4;
+  }
+  at++;
+  bool negative = text[at] == '-';
+  if (negative || text[at] == '+') at++;
+  int64_t exponent = 0;
+  for (; at < len; at++) exponent = femu_cel_exponent_append(exponent, (uint8_t)(text[at] - '0'));
+  scale += negative ? -exponent : exponent;
+  uint32_t excess = femu_cel_hex_excess(mant, scale);
+  scale += (int64_t)excess;
+  /* Rounded to 53 bits already, so ldexp is exact or overflows to infinity. */
+  return ldexp((double)femu_cel_nearest_even(mant, 1ULL << excess), scale > 2000 ? 2000 : scale < -2000 ? -2000 : (int)scale);
+}
+
+/* `float(string)` reads what Java's `Double.parseDouble` does: a trimmed, optionally signed `NaN`, `Infinity`, decimal
+ * or hexadecimal literal, the literals with an optional type suffix. False when it is no double. */
+static bool cel_parse_java_double(femu_slice_t s, double *out) {
+  size_t at = femu_cel_trim_start(s.ptr, s.len);
+  size_t end = femu_cel_trim_end(s.ptr, s.len, at);
+  bool negative = at < end && s.ptr[at] == '-';
+  if (negative || (at < end && s.ptr[at] == '+')) at++;
+  const uint8_t *text = s.ptr + at;
+  uint8_t kind = femu_cel_java_double_kind(text, end - at);
+  if (kind == 0U) return false;
+  double value = kind == 1U ? NAN : INFINITY;
+  if (kind == 3U) {
+    size_t len = femu_cel_java_suffix_start(text, end - at);
+    if (femu_cel_hex_float(text, len)) {
+      value = cel_hex_double(text, len);
+    } else if (!femu_parse_f64(text, len, &value)) {
+      return false;
+    }
+  }
+  *out = negative ? -value : value;
+  return true;
 }
 
 /* `string(x)` (`eval.rs:5820` `convert("string", ..)`), also what `join` does to each member */
@@ -3070,8 +3079,10 @@ static femu_cel_val_t cel_stringify(femu_arena_t *arena, const femu_cel_val_t *v
       return text.ptr == NULL ? make_hard_err() : make_str_val(text);
     }
     case 4U: {
-      char buf[CEL_FLOAT_TEXT_CAP];
-      size_t n = cel_format_float(v->u.float_v, buf);
+      /* Production writes a float as Java's `Double.toString` does: `2.0`, `1.0E7`, `Infinity`. */
+      char buf[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES];
+      size_t n = femu_rtdb_java_double(v->u.float_v, buf);
+      if (n == 0U) return make_hard_err();
       femu_slice_t text = arena_dup_slice(arena, (const uint8_t *)buf, n);
       return text.ptr == NULL ? make_hard_err() : make_str_val(text);
     }
@@ -3260,12 +3271,8 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
   if (femu_slice_eq(name, femu_slice_from_cstr("int")) && argc == 1U) {
     if (args[0].kind == FEMU_CEL_VAL_INT) return args[0];
     if (args[0].kind == FEMU_CEL_VAL_FLOAT) {
-      /* Truncates; the magnitude must stay below 2^63 (`eval.rs:5811`) */
-      double d = args[0].u.float_v;
-      if (isnan(d) || isinf(d) || !(fabs(trunc(d)) < 9223372036854775808.0)) {
-        return make_soft_err();
-      }
-      return make_int_val((int64_t)d);
+      /* Java's narrowing cast: truncates, NaN is 0 and the rest stays within the ends of `long`. */
+      return make_int_val(femu_cel_f64_to_i64(cel_f64_bits(args[0].u.float_v), false));
     }
     if (args[0].kind == FEMU_CEL_VAL_STRING) {
       /* Rust `i64::from_str`: an optional sign, then digits only (`eval.rs:5808`) */
@@ -3279,11 +3286,8 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
     if (args[0].kind == FEMU_CEL_VAL_FLOAT) return args[0];
     if (args[0].kind == FEMU_CEL_VAL_INT) return make_float_val((double)args[0].u.int_v);
     if (args[0].kind == FEMU_CEL_VAL_STRING) {
-      /* What Rust's `f64::from_str` reads (`eval.rs:5815`) */
-      femu_slice_t s = args[0].u.slice_v;
       double dv = 0.0;
-      if (!femu_parse_f64(s.ptr, s.len, &dv)) return make_soft_err();
-      return make_float_val(dv);
+      return cel_parse_java_double(args[0].u.slice_v, &dv) ? make_float_val(dv) : make_soft_err();
     }
     return make_soft_err();
   }
@@ -3357,13 +3361,10 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
             return make_float_val(floor(v));
           }
           /* Alone among them `round` answers an int, and a half goes towards positive
-           * infinity: `math.round(-1.5)` is -1 (`eval.rs:4189`). */
+           * infinity: `math.round(-1.5)` is -1. This is Java's `Math.round`: exact, NaN is 0, and a magnitude past
+           * `long` stays at its end. */
           if (femu_slice_eq(mname, femu_slice_from_cstr("round"))) {
-            double r = floor(v + 0.5);
-            if (isnan(r) || isinf(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) {
-              return make_soft_err();
-            }
-            return make_int_val((int64_t)r);
+            return make_int_val(femu_cel_f64_to_i64(cel_f64_bits(v), true));
           }
           if (femu_slice_eq(mname, femu_slice_from_cstr("sqrt"))) {
             return make_float_val(sqrt(v));
@@ -3562,53 +3563,9 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("trim"))) {
       if (cel_text_has_lone_unit(s.ptr, s.len)) return make_soft_err();
-      /* Match Rust `str::trim()` (Unicode `White_Space`, `eval.rs:5967`). */
-      size_t lo = 0U;
-      size_t hi = 0U;
-      bool seen_non_ws = false;
-      size_t at = 0U;
-      while (at < s.len) {
-        size_t w = cel_text_step(s.ptr, s.len, at);
-        if (w == 0U) {
-          if (!seen_non_ws) {
-            lo = at;
-            seen_non_ws = true;
-          }
-          hi = s.len;
-          break;
-        }
-        uint32_t cp = 0U;
-        if (w == 1U) {
-          cp = s.ptr[at];
-        } else if (w == 2U) {
-          cp = ((uint32_t)(s.ptr[at] & 0x1FU) << 6U) | (uint32_t)(s.ptr[at + 1U] & 0x3FU);
-        } else if (w == 3U) {
-          cp = ((uint32_t)(s.ptr[at] & 0x0FU) << 12U) |
-               ((uint32_t)(s.ptr[at + 1U] & 0x3FU) << 6U) |
-               (uint32_t)(s.ptr[at + 2U] & 0x3FU);
-        } else {
-          cp = ((uint32_t)(s.ptr[at] & 0x07U) << 18U) |
-               ((uint32_t)(s.ptr[at + 1U] & 0x3FU) << 12U) |
-               ((uint32_t)(s.ptr[at + 2U] & 0x3FU) << 6U) |
-               (uint32_t)(s.ptr[at + 3U] & 0x3FU);
-        }
-        bool is_ws = (cp >= 0x0009U && cp <= 0x000DU) || cp == 0x0020U || cp == 0x0085U ||
-                     cp == 0x00A0U || cp == 0x1680U || (cp >= 0x2000U && cp <= 0x200AU) ||
-                     cp == 0x2028U || cp == 0x2029U || cp == 0x202FU || cp == 0x205FU ||
-                     cp == 0x3000U;
-        if (!is_ws) {
-          if (!seen_non_ws) {
-            lo = at;
-            seen_non_ws = true;
-          }
-          hi = at + w;
-        }
-        at += w;
-      }
-      if (!seen_non_ws) {
-        lo = 0U;
-        hi = 0U;
-      }
+      /* Java's `String.trim`: only characters up to U+0020 go, so U+00A0 and U+3000 stay. */
+      size_t lo = femu_cel_trim_start(s.ptr, s.len);
+      size_t hi = femu_cel_trim_end(s.ptr, s.len, lo);
       return make_str_val(femu_slice_from_bytes(s.ptr + lo, hi - lo));
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("toUtf8"))) {
@@ -4279,10 +4236,8 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
         return r == CEL_EQ_SOFT_ERR ? make_soft_err() : make_bool_val(r == CEL_EQ_TRUE);
       }
       if (!cel_compare_ord(a, b, &cmp)) return make_soft_err();
-      if (op == CEL_BOP_LT) return make_bool_val(cmp < 0);
-      if (op == CEL_BOP_LE) return make_bool_val(cmp <= 0);
-      if (op == CEL_BOP_GT) return make_bool_val(cmp > 0);
-      return make_bool_val(cmp >= 0);
+      uint32_t relation = op == CEL_BOP_LT ? 0U : op == CEL_BOP_LE ? 1U : op == CEL_BOP_GT ? 2U : 3U;
+      return make_bool_val(femu_cel_order_holds(relation, cmp == CEL_UNORDERED, cmp));
     }
     case CEL_BOP_IN: {
       if (b->kind == FEMU_CEL_VAL_LIST || b->kind == FEMU_CEL_VAL_SET) {

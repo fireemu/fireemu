@@ -33,7 +33,7 @@ static FEMU_TEST_NOINLINE void test_mut_core_boundaries(void) {
 }
 
 /* `string(float)`, `math.round` / `math.pow`, `int(float)`, `path()`, bytes and list methods, float `%`:
- * the boundaries of `cel_format_float`, `eval_global_builtin`, `eval_method_call` and `eval_binop_values`. */
+ * the boundaries of `cel_stringify`, `eval_global_builtin`, `eval_method_call` and `eval_binop_values`. */
 static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 65536U));
@@ -48,14 +48,14 @@ static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
       {"string(1.9) == '1.9'", FEMU_CEL_DECISION_ALLOW},                        /* a `9` digit */
       {"string(123.456) == '123.456'", FEMU_CEL_DECISION_ALLOW},
       {"string(100.5) == '100.5'", FEMU_CEL_DECISION_ALLOW},                    /* exponent 2 with a fraction */
-      {"string(100.0) == '100'", FEMU_CEL_DECISION_ALLOW},                      /* whole digits past the significant ones */
-      {"string(100000000000000000000.0) == '100000000000000000000'", FEMU_CEL_DECISION_ALLOW},
-      {"string(0.0) == '0'", FEMU_CEL_DECISION_ALLOW},
-      {"string(0.0 * -1.0) == '-0'", FEMU_CEL_DECISION_ALLOW},                  /* negative zero keeps its sign */
+      {"string(100.0) == '100.0'", FEMU_CEL_DECISION_ALLOW},                      /* whole digits past the significant ones */
+      {"string(100000000000000000000.0) == '1.0E20'", FEMU_CEL_DECISION_ALLOW},
+      {"string(0.0) == '0.0'", FEMU_CEL_DECISION_ALLOW},
+      {"string(0.0 * -1.0) == '-0.0'", FEMU_CEL_DECISION_ALLOW},                  /* negative zero keeps its sign */
       {"string(-2.5) == '-2.5'", FEMU_CEL_DECISION_ALLOW},
       /* `math.round` answers an int in [-2^63, 2^63) (`eval.rs:4189`) */
       {"math.round(-9223372036854775808.0) == -9223372036854775807 - 1", FEMU_CEL_DECISION_ALLOW},
-      {"math.round(9223372036854775808.0) == 9223372036854775807", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"math.round(9223372036854775808.0) == 9223372036854775807", FEMU_CEL_DECISION_ALLOW},
       {"math.round(9223372036854774784.0) == 9223372036854774784", FEMU_CEL_DECISION_ALLOW},
       /* `math.pow` takes ints and floats in either place and answers a float */
       {"math.pow(2, 10) == 1024.0", FEMU_CEL_DECISION_ALLOW},
@@ -71,8 +71,8 @@ static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
       {"int(-2.7) == -2", FEMU_CEL_DECISION_ALLOW},
       {"int(9223372036854774784.0) == 9223372036854774784", FEMU_CEL_DECISION_ALLOW},
       {"int(-9223372036854774784.0) == -9223372036854774784", FEMU_CEL_DECISION_ALLOW},
-      {"int(9223372036854775808.0) == 9223372036854775807", FEMU_CEL_DECISION_SOFT_ERROR},
-      {"int(-9223372036854775808.0) == -9223372036854775807 - 1", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"int(9223372036854775808.0) == 9223372036854775807", FEMU_CEL_DECISION_ALLOW},
+      {"int(-9223372036854775808.0) == -9223372036854775807 - 1", FEMU_CEL_DECISION_ALLOW},
       /* `int(string)` is Rust's `i64::from_str`: one optional sign, then ASCII digits (`eval.rs:5808`) */
       {"int('0') == 0 && int('9') == 9 && int('123') == 123", FEMU_CEL_DECISION_ALLOW},
       {"int('-123') == -123 && int('+7') == 7", FEMU_CEL_DECISION_ALLOW},
@@ -95,10 +95,12 @@ static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
       {"float('1.5') == 1.5 && float('-2.5e1') == -25.0 && float('+1e2') == 100.0", FEMU_CEL_DECISION_ALLOW},
       {"float('.5') == 0.5 && float('1.') == 1.0 && float('1.e5') == 100000.0", FEMU_CEL_DECISION_ALLOW},
       {"float('1E-5') == 0.00001 && float('00012') == 12.0", FEMU_CEL_DECISION_ALLOW},
-      {"float('inf') == 1.0 / 0.0 && float('-Infinity') == -1.0 / 0.0 && float('INF') == 1.0 / 0.0", FEMU_CEL_DECISION_ALLOW},
-      {"math.isNaN(float('NaN')) && math.isNaN(float('-nan'))", FEMU_CEL_DECISION_ALLOW},
-      {"float(' 1.5') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
-      {"float('\\t1') == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('Infinity') == 1.0 / 0.0 && float('-Infinity') == -1.0 / 0.0", FEMU_CEL_DECISION_ALLOW},
+      {"float('inf') == 1.0 / 0.0", FEMU_CEL_DECISION_SOFT_ERROR}, {"float('INF') == 1.0 / 0.0", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"math.isNaN(float('NaN')) && math.isNaN(float('-NaN'))", FEMU_CEL_DECISION_ALLOW},
+      {"math.isNaN(float('-nan'))", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float(' 1.5') == 1.5", FEMU_CEL_DECISION_ALLOW},
+      {"float('\\t1') == 1.0", FEMU_CEL_DECISION_ALLOW},
       {"float('0x10') == 16.0", FEMU_CEL_DECISION_SOFT_ERROR},
       {"math.isNaN(float('nan(1)'))", FEMU_CEL_DECISION_SOFT_ERROR},
       {"float('infinit') > 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
@@ -110,13 +112,13 @@ static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
       {"float('') == 0.0", FEMU_CEL_DECISION_SOFT_ERROR},
       {"float('-') == 0.0", FEMU_CEL_DECISION_SOFT_ERROR},
       {"float('1.5x') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
-      {"float('1.5 ') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
+      {"float('1.5 ') == 1.5", FEMU_CEL_DECISION_ALLOW},
       {"float('1,5') == 1.5", FEMU_CEL_DECISION_SOFT_ERROR},
       {"float('+-1') == -1.0", FEMU_CEL_DECISION_SOFT_ERROR},
       {"float('5') == 5.0 && float('9.5') == 9.5 && float('0') == 0.0 && float('-9') == -9.0", FEMU_CEL_DECISION_ALLOW},
-      {"float('NAN') != 0.0 && float('nAn') != 0.0 && float('iNfInItY') == 1.0 / 0.0", FEMU_CEL_DECISION_ALLOW},
-      {"float(' 12') == 12.0", FEMU_CEL_DECISION_SOFT_ERROR}, /* as long as `inf` */
-      {"float(' 0x1p+03') == 8.0", FEMU_CEL_DECISION_SOFT_ERROR}, /* as long as `infinity` */
+      {"math.isNaN(float('NaN')) && float('Infinity') == 1.0 / 0.0 && float('-Infinity') == -1.0 / 0.0", FEMU_CEL_DECISION_ALLOW},
+      {"float(' 12') == 12.0", FEMU_CEL_DECISION_ALLOW},
+      {"float(' 0x1p+03') == 8.0", FEMU_CEL_DECISION_ALLOW},
       /* A substring is read to its own end, not to the end of the string it was cut from */
       {"float('15'[0:1]) == 1.0 && float('1.5'[0:1]) == 1.0 && float('1e5'[0:1]) == 1.0", FEMU_CEL_DECISION_ALLOW},
       {"float('1e56'[0:3]) == 100000.0 && float('1e+56'[0:4]) == 100000.0", FEMU_CEL_DECISION_ALLOW},
@@ -125,7 +127,7 @@ static FEMU_TEST_NOINLINE void test_mut_core_cel_values(void) {
       {"float(3) == 3.0 && float(3) is float && float(2.5) == 2.5", FEMU_CEL_DECISION_ALLOW},
       {"float(true) == 1.0", FEMU_CEL_DECISION_SOFT_ERROR},
       /* Infinities and NaN as strings, and a path */
-      {"string(1.0 / 0.0) == 'inf' && string(-1.0 / 0.0) == '-inf'", FEMU_CEL_DECISION_ALLOW},
+      {"string(1.0 / 0.0) == 'Infinity' && string(-1.0 / 0.0) == '-Infinity'", FEMU_CEL_DECISION_ALLOW},
       {"string(0.0 / 0.0) == 'NaN'", FEMU_CEL_DECISION_ALLOW},
       {"string(path('/a/b')) == '/a/b'", FEMU_CEL_DECISION_ALLOW},
       /* `hashing.sha256` takes bytes as well as a string */

@@ -227,7 +227,7 @@ static bool re2_scalar(uint64_t value)
 }
 
 static bool re2_octal_step(uint32_t value, uint32_t c, _out uint32_t *next)
-  _requires(value <= 7)
+  _requires(value <= 63)
   _ensures(return == (c >= 48 && c <= 55))
   _ensures(*next == (return ? value * 8 + (c - 48) : value))
 {
@@ -456,7 +456,7 @@ static bool re2_nesting_too_deep(_array const uint32_t *cps, size_t len, uint32_
 /* --- Parser decisions --- */
 
 /* What the code point after a backslash starts: 1 \d, 2 \D, 3 \w, 4 \W, 5 \s, 6 \S, 7 a control letter
- * (n t r f v a), 8 an octal escape (0), 9 a backreference (1 to 9, refused), 10 \x, 11 \p, 12 \P,
+ * (n t r f v a), 8 an octal escape (0), 9 an octal escape or a backreference (1 to 9, the latter refused), 10 \x, 11 \p, 12 \P,
  * 13 an assertion (b B A z), 14 a literal punctuation character or space, 0 an unknown escape. */
 static uint32_t re2_escape_kind(uint32_t e)
   _ensures(return == (e == 100 ? 1 : (e == 68 ? 2 : (e == 119 ? 3 : (e == 87 ? 4 : (e == 115 ? 5 : (e == 83 ? 6 :
@@ -547,19 +547,22 @@ static uint32_t re2_repeat_clamp(uint64_t count)
   return count > 10000U ? 10000U : (uint32_t)count;
 }
 
-/* What follows `(?`: 0 a non-capturing group (:), 1 a lookaround or named group RE2 refuses (= ! < > P), 2 flags. */
+/* What follows `(?`: 0 a non-capturing group (:), 1 a lookaround or an atomic group, which RE2 refuses (= ! < >), 3 a
+ * named group (P), 2 flags. */
 static uint32_t re2_group_opener(uint32_t c)
-  _ensures(return == (c == 58 ? 0 : ((c == 61 || c == 33 || c == 60 || c == 62 || c == 80) ? 1 : 2)))
+  _ensures(return == (c == 58 ? 0 : ((c == 61 || c == 33 || c == 60 || c == 62) ? 1 : (c == 80 ? 3 : 2))))
 {
   if (c == 58U) return 0U;
-  if (c == 61U || c == 33U || c == 60U || c == 62U || c == 80U) return 1U;
+  if (c == 61U || c == 33U || c == 60U || c == 62U) return 1U;
+  if (c == 80U) return 3U;
   return 2U;
 }
 
 /* A character of `(?flags)` or `(?flags:`: 1 i, 2 s, 3 m, 4 U (accepted, no effect), 5 the negation -,
- * 6 the colon that opens the group, 7 the parenthesis that ends a flag-only group, 0 refused. */
+ * 6 the colon that opens the group, 7 the parenthesis that ends a flag-only group, 8 u (pipeline patterns only),
+ * 0 refused. */
 static uint32_t re2_flag_kind(uint32_t c)
-  _ensures(return == (c == 105 ? 1 : (c == 115 ? 2 : (c == 109 ? 3 : (c == 85 ? 4 : (c == 45 ? 5 : (c == 58 ? 6 : (c == 41 ? 7 : 0))))))))
+  _ensures(return == (c == 105 ? 1 : (c == 115 ? 2 : (c == 109 ? 3 : (c == 85 ? 4 : (c == 45 ? 5 : (c == 58 ? 6 : (c == 41 ? 7 : (c == 117 ? 8 : 0)))))))))
 {
   if (c == 105U) return 1U;
   if (c == 115U) return 2U;
@@ -568,6 +571,7 @@ static uint32_t re2_flag_kind(uint32_t c)
   if (c == 45U) return 5U;
   if (c == 58U) return 6U;
   if (c == 41U) return 7U;
+  if (c == 117U) return 8U;
   return 0U;
 }
 
@@ -921,6 +925,7 @@ static size_t re2_filter_width(size_t dist)
 
 #define FEMU_RE2_FLAG_ICASE   1U
 #define FEMU_RE2_FLAG_DOT_ALL 2U
+#define FEMU_RE2_FLAG_ASCII   4U /* FEMU_RE2_FLAG_ICASE folds ASCII letters only (pipeline patterns) */
 
 #include "femu_re2_groups.h"
 #include "femu_re2_decide.h"
@@ -1016,23 +1021,43 @@ typedef enum {
 _Static_assert(RE2_AST_CHAR == 1 && RE2_AST_ANY == 2 && RE2_AST_CLASS == 3 && RE2_AST_ASSERT == 4,
                "re2_leaf_op numbers the leaf nodes this way");
 
+/* `aux` of an EMPTY node that stands for `(?flags)`. */
+#define RE2_EMPTY_FLAGS 1U
+
 typedef struct re2_ast_node re2_ast_node_t;
 
 struct re2_ast_node {
   re2_ast_kind_t kind;
   uint8_t flags;
-  uint16_t aux; /* class index, assert kind, or group index (`0` = non-capturing) */
+  uint16_t aux; /* class index, assert kind, group index (`0` = non-capturing), or RE2_EMPTY_FLAGS */
   uint32_t cp;
   uint32_t min_rep;
   uint32_t max_rep;
   bool has_max;
   bool greedy;
   re2_ast_node_t *left;
-  re2_ast_node_t *right;
   re2_ast_node_t *next_sibling;
 };
 
-#define RE2_MAX_AST_NODES 4096U
+/* The shortest named group is `(?P<a>)`. */
+#define RE2_MAX_NAMED_GROUPS (FEMU_RE2_MAX_PATTERN_BYTES / 7U)
+
+/* A group name as a range of the pattern's code points. */
+typedef struct {
+  uint32_t group;
+  uint32_t start;
+  uint32_t len;
+} re2_name_span_t;
+
+/* What only a pipeline pattern is asked (femu_re2_compile_pipeline). */
+typedef struct {
+  bool on;
+  bool refused;            /* holds `(?m)` or a POSIX class: a syntax error once the rest of the pattern parses */
+  bool unobserved;         /* holds a construct no production answer records */
+  bool ungreedy;           /* holds `(?U)` */
+  bool ungreedy_sensitive; /* holds something `(?U)` could change */
+  bool plain_error;        /* the parse failed in a way production answers as a syntax error */
+} re2_pipeline_t;
 
 typedef struct {
   const uint32_t *cps;
@@ -1044,6 +1069,9 @@ typedef struct {
   uint32_t depth;
   femu_re2_err_t err;
   femu_re2_diagnostic_t *detail;
+  re2_pipeline_t pipeline;
+  re2_name_span_t names[RE2_MAX_NAMED_GROUPS];
+  uint32_t name_count;
 
   femu_re2_class_t *class_buf;
   uint32_t class_cap;
@@ -1114,8 +1142,18 @@ static void re2_cause(femu_re2_diagnostic_t *detail, const char *prefix, const u
   }
 }
 
+/* Reads up to `more` further octal digits after an escape whose first digits gave `value`. */
+static uint32_t parse_octal_digits(re2_parser_t *p, uint32_t value, uint32_t more) {
+  for (uint32_t k = 0U; k < more && p->pos < p->len; k++) {
+    if (!re2_octal_step(value, p->cps[p->pos], &value)) break;
+    p->pos++;
+  }
+  return value;
+}
+
 static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *out) {
   if (p->pos >= p->len) {
+    p->pipeline.plain_error = true;
     p->err = FEMU_RE2_ERR_SYNTAX;
     if (p->detail != NULL) p->detail->prefix = "dangling escape";
     return false;
@@ -1127,23 +1165,35 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
     case 2U: out->kind = ESC_PERL_DIGIT; out->positive = false; return true;
     case 3U: out->kind = ESC_PERL_WORD;  out->positive = true; return true;
     case 4U: out->kind = ESC_PERL_WORD;  out->positive = false; return true;
-    case 5U: out->kind = ESC_PERL_SPACE; out->positive = true; return true;
-    case 6U: out->kind = ESC_PERL_SPACE; out->positive = false; return true;
-    case 7U: out->kind = ESC_CHAR; out->val = re2_escape_control(e); return true;
-    case 8U: {
-      uint32_t val = 0U;
-      for (uint32_t k = 0U; k < 2U && p->pos < p->len; k++) {
-        uint32_t d = p->cps[p->pos];
-        if (!re2_octal_step(val, d, &val)) break;
-        p->pos++;
+    case 5U:
+    case 6U:
+      out->kind = ESC_PERL_SPACE;
+      out->positive = e == 's';
+      out->val = p->pipeline.on; /* only a pipeline's \s holds VT */
+      return true;
+    case 7U:
+      p->pipeline.unobserved |= e != 't';
+      out->kind = ESC_CHAR;
+      out->val = re2_escape_control(e);
+      return true;
+    case 8U:
+      p->pipeline.unobserved = true;
+      out->kind = ESC_CHAR;
+      out->val = parse_octal_digits(p, 0U, 2U);
+      return true;
+    case 9U: {
+      /* RE2 reads a nonzero digit as octal only when another octal digit follows. */
+      uint32_t first = 0U;
+      size_t start = p->pos;
+      p->pipeline.unobserved = true;
+      if (re2_octal_step(0U, e, &first)) out->val = parse_octal_digits(p, first, 2U);
+      if (p->pos == start) {
+        p->err = FEMU_RE2_ERR_BACKREF_UNSUPPORTED;
+        return false;
       }
       out->kind = ESC_CHAR;
-      out->val = val;
       return true;
     }
-    case 9U:
-      p->err = FEMU_RE2_ERR_BACKREF_UNSUPPORTED;
-      return false;
     case 10U: {
       uint64_t val = 0ULL;
       size_t count = 0U;
@@ -1157,6 +1207,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
           val = re2_hex_step(val, hv);
         }
         if (p->pos >= p->len || p->cps[p->pos] != '}') {
+          p->pipeline.plain_error = p->pos >= p->len;
           p->err = FEMU_RE2_ERR_SYNTAX;
           if (p->detail != NULL) p->detail->prefix = "unterminated \\x{...}";
           return false;
@@ -1171,6 +1222,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
         for (uint32_t k = 0U; k < 2U; k++) {
           uint32_t hv = 0U;
           if (p->pos >= p->len || !parse_hex_digit(p->cps[p->pos], &hv)) {
+            p->pipeline.plain_error = p->pos >= p->len;
             p->err = FEMU_RE2_ERR_SYNTAX;
             if (p->detail != NULL) p->detail->prefix = "\\x needs two hex digits";
             return false;
@@ -1192,13 +1244,15 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
     case 12U: {
       size_t name_start = p->pos;
       size_t name_len = 0U;
-      if (p->pos < p->len && p->cps[p->pos] == '{') {
+      bool braces = p->pos < p->len && p->cps[p->pos] == '{';
+      if (braces) {
         p->pos++;
         name_start = p->pos;
         while (p->pos < p->len && p->cps[p->pos] != '}') {
           p->pos++;
         }
         if (p->pos >= p->len || p->cps[p->pos] != '}') {
+          p->pipeline.plain_error = true;
           p->err = FEMU_RE2_ERR_SYNTAX;
           if (p->detail != NULL) p->detail->prefix = "unterminated \\p{...}";
           return false;
@@ -1207,6 +1261,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
         p->pos++;
       } else {
         if (p->pos >= p->len) {
+          p->pipeline.plain_error = true;
           p->err = FEMU_RE2_ERR_SYNTAX;
           if (p->detail != NULL) p->detail->prefix = "dangling \\p";
           return false;
@@ -1222,6 +1277,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
         re2_cause(p->detail, "unknown class \\p{", p->cps + name_start, name_len, "}");
         return false;
       }
+      p->pipeline.unobserved |= in_class || e != 'p' || !re2_property_recorded(p->cps, name_start, name_len, braces);
       out->kind = ESC_NAMED;
       out->positive = (e == 'p') != invert;
       out->val = bit;
@@ -1233,11 +1289,13 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
         if (p->detail != NULL) p->detail->prefix = "invalid escape in class";
         return false;
       }
+      p->pipeline.unobserved |= e == 'A' || e == 'z';
       out->kind = ESC_ASSERT;
       out->val = re2_escape_assert(e);
       return true;
     }
     case 14U:
+      p->pipeline.unobserved |= !re2_meta_cp(e);
       out->kind = ESC_CHAR;
       out->val = e;
       return true;
@@ -1248,9 +1306,13 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
   }
 }
 
-static bool add_class_range(femu_re2_class_t *cls, uint32_t lo, uint32_t hi, femu_re2_err_t *err) {
-  for (uint32_t b = 0U; b < 128U; b++)
-    cls->ascii_bits[b / 64U] |= (uint64_t)cp_in_range_folded(lo, hi, b, cls->case_insensitive) << (b % 64U);
+/* Adds a range. With `ascii_fold` it also holds the other case of its ASCII letters, whose class does not fold. */
+static bool add_class_range(femu_re2_class_t *cls, uint32_t lo, uint32_t hi, bool ascii_fold, femu_re2_err_t *err) {
+  for (uint32_t b = 0U; b < 128U; b++) {
+    bool held = cp_in_range_folded(lo, hi, b, cls->case_insensitive) ||
+                (ascii_fold && cp_in_range_folded(lo, hi, re2_ascii_other_case(b), false));
+    cls->ascii_bits[b / 64U] |= (uint64_t)held << (b % 64U);
+  }
   return re2_class_push_range(cls, lo, hi, err);
 }
 
@@ -1283,7 +1345,7 @@ static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc)
       break;
     case ESC_PERL_SPACE:
       for (uint32_t b = 0U; b < 128U; b++) {
-        bool is_s = re2_perl_space(b);
+        bool is_s = re2_perl_space(b) || (esc->val != 0U && b == 0x0BU);
         if (is_s == esc->positive) femu_re2_bitset256_set(cls->ascii_bits, (uint8_t)b);
       }
       if (!esc->positive) {
@@ -1312,6 +1374,8 @@ static void finalize_class(femu_re2_class_t *cls) {
 static re2_ast_node_t *parse_alt(re2_parser_t *p);
 
 static re2_ast_node_t *make_single_esc_class(re2_parser_t *p, const re2_esc_item_t *esc) {
+  p->pipeline.ungreedy_sensitive = true;
+  p->pipeline.unobserved |= re2_folds_when(p->pipeline.on, p->flags);
   if (p->class_count >= p->class_cap) {
     p->err = FEMU_RE2_ERR_STATE_LIMIT;
     return NULL;
@@ -1320,7 +1384,7 @@ static re2_ast_node_t *make_single_esc_class(re2_parser_t *p, const re2_esc_item
   femu_re2_class_t *cls = &p->class_buf[idx];
   memset(cls, 0, sizeof(*cls));
   cls->negated = false;
-  cls->case_insensitive = (p->flags & FEMU_RE2_FLAG_ICASE) != 0U;
+  cls->case_insensitive = re2_folds_when(!p->pipeline.on, p->flags);
   apply_esc_to_class(cls, esc);
   finalize_class(cls);
 
@@ -1332,6 +1396,9 @@ static re2_ast_node_t *make_single_esc_class(re2_parser_t *p, const re2_esc_item
 }
 
 static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
+  bool ascii_fold = re2_folds_when(p->pipeline.on, p->flags);
+  p->pipeline.ungreedy_sensitive = true;
+  p->pipeline.unobserved |= ascii_fold;
   if (p->class_count >= p->class_cap) {
     p->err = FEMU_RE2_ERR_STATE_LIMIT;
     return NULL;
@@ -1339,7 +1406,7 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
   uint32_t idx = p->class_count++;
   femu_re2_class_t *cls = &p->class_buf[idx];
   memset(cls, 0, sizeof(*cls));
-  cls->case_insensitive = (p->flags & FEMU_RE2_FLAG_ICASE) != 0U;
+  cls->case_insensitive = re2_folds_when(!p->pipeline.on, p->flags);
 
   if (p->pos < p->len && p->cps[p->pos] == '^') {
     cls->negated = true;
@@ -1365,6 +1432,7 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
       size_t name_len = p->pos - name_start;
       if (p->pos + 1U < p->len && p->cps[p->pos] == ':' && p->cps[p->pos + 1U] == ']') {
         p->pos += 2U;
+        p->pipeline.refused = true;
         re2_posix_kind_t pk = RE2_POSIX_ALNUM;
         if (!parse_posix_name(&p->cps[name_start], name_len, &pk)) {
           p->err = FEMU_RE2_ERR_SYNTAX;
@@ -1388,10 +1456,13 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
     }
 
     if (p->pos >= p->len) {
+      p->pipeline.plain_error = true;
       p->err = FEMU_RE2_ERR_SYNTAX;
       if (p->detail != NULL) p->detail->prefix = "unterminated class";
       return NULL;
     }
+    /* The reference reads `&&`, `--`, `~~` and a nested `[` as set notation, which no production answer records. */
+    p->pipeline.unobserved |= p->cps[p->pos] == '[' || re2_set_operator(p->cps, p->len, p->pos);
     uint32_t c = p->cps[p->pos++];
     if (c == ']' && !first) {
       break;
@@ -1440,9 +1511,9 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
         if (p->detail != NULL) p->detail->prefix = "invalid range";
         return NULL;
       }
-      if (!add_class_range(cls, lo, hi, &p->err)) return NULL;
+      if (!add_class_range(cls, lo, hi, ascii_fold, &p->err)) return NULL;
     } else {
-      if (!add_class_range(cls, lo, lo, &p->err)) return NULL;
+      if (!add_class_range(cls, lo, lo, ascii_fold, &p->err)) return NULL;
     }
   }
 
@@ -1452,6 +1523,26 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
   n->flags = p->flags;
   n->aux = (uint16_t)idx;
   return n;
+}
+
+/* Reads the name and closing `>` of a named group from `p->pos`, and records it for the group `p` opens next. */
+static bool parse_group_name(re2_parser_t *p) {
+  size_t start = p->pos;
+  size_t end = re2_name_end(p->cps, p->len, start);
+  bool ok = end > start && re2_cp_is(p->cps, p->len, end, '>') && p->name_count < RE2_MAX_NAMED_GROUPS;
+  if (ok && p->pipeline.on) ok = p->cps[start] < '0' || p->cps[start] > '9';
+  for (uint32_t i = 0U; ok && i < p->name_count; i++) {
+    ok = p->names[i].len != end - start ||
+         memcmp(p->cps + p->names[i].start, p->cps + start, (end - start) * sizeof(uint32_t)) != 0;
+  }
+  if (!ok) {
+    p->err = FEMU_RE2_ERR_SYNTAX;
+    if (p->detail != NULL) p->detail->prefix = "bad group name";
+    return false;
+  }
+  p->names[p->name_count++] = (re2_name_span_t){p->groups + 1U, (uint32_t)start, (uint32_t)(end - start)};
+  p->pos = end + 1U;
+  return true;
 }
 
 static re2_ast_node_t *parse_group(re2_parser_t *p) {
@@ -1469,20 +1560,34 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
     p->pos++;
     capturing = false;
     if (p->pos >= p->len) {
+      p->pipeline.plain_error = true;
       p->err = FEMU_RE2_ERR_SYNTAX;
       if (p->detail != NULL) p->detail->prefix = "bad group";
       p->depth--;
       return NULL;
     }
     uint32_t opener = re2_group_opener(p->cps[p->pos]);
+    /* Only a pipeline also reads `(?<name>...)`. */
+    bool bare_name = p->pipeline.on && p->cps[p->pos] == '<' && !re2_cp_is(p->cps, p->len, p->pos + 1U, '=') &&
+                     !re2_cp_is(p->cps, p->len, p->pos + 1U, '!');
     if (opener == 0U) {
       p->pos++;
-    } else if (opener == 1U) {
+    } else if (bare_name || (opener == 3U && re2_cp_is(p->cps, p->len, p->pos + 1U, '<'))) {
+      p->pipeline.unobserved |= bare_name;
+      p->pos += bare_name ? 1U : 2U;
+      capturing = true;
+      if (!parse_group_name(p)) {
+        p->depth--;
+        return NULL;
+      }
+    } else if (opener == 1U || opener == 3U) {
       p->err = FEMU_RE2_ERR_LOOKAROUND_UNSUPPORTED;
       p->depth--;
       return NULL;
     } else {
       bool negate = false;
+      uint32_t letters = 0U;
+      uint32_t letter = 0U;
       for (;;) {
         if (p->pos >= p->len) {
           p->err = FEMU_RE2_ERR_SYNTAX;
@@ -1491,6 +1596,19 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
           return NULL;
         }
         uint32_t flag = re2_flag_kind(p->cps[p->pos++]);
+        if (flag >= 6U && flag <= 7U) {
+          p->pipeline.unobserved |= !re2_flags_recorded(flag == 7U, letters, negate, letter);
+          if (p->pipeline.on && letters == 0U) {
+            /* `(?)` lacks its flags, which production answers as a missing repetition operand; `(?-)` and `(?-:` do not. */
+            p->pipeline.plain_error = !negate;
+            flag = 0U;
+          }
+        } else if (flag == 5U) {
+          letter = 0U;
+        } else {
+          letters++;
+          letter = flag;
+        }
         if (flag == 1U) {
           if (negate) p->flags &= (uint8_t)~FEMU_RE2_FLAG_ICASE;
           else p->flags |= FEMU_RE2_FLAG_ICASE;
@@ -1499,8 +1617,11 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
           else p->flags |= FEMU_RE2_FLAG_DOT_ALL;
         } else if (flag == 3U) {
           p->multi_line = !negate;
+          p->pipeline.refused |= !negate;
         } else if (flag == 4U) {
-          /* Accepted flag in `regex.rs` */
+          p->pipeline.ungreedy = true; /* accepted without effect */
+        } else if (flag == 8U && p->pipeline.on) {
+          /* Production reads \d, \s, \w and \b as ASCII with and without `u`. */
         } else if (flag == 5U) {
           negate = true;
         } else if (flag == 6U) {
@@ -1508,7 +1629,9 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
         } else if (flag == 7U) {
           /* Inline `(?flags)` keeps modified flags active in enclosing scope (`regex.rs:614`) */
           p->depth--;
-          return alloc_ast(p, RE2_AST_EMPTY);
+          re2_ast_node_t *flags_only = alloc_ast(p, RE2_AST_EMPTY);
+          if (flags_only != NULL) flags_only->aux = RE2_EMPTY_FLAGS;
+          return flags_only;
         } else {
           p->err = FEMU_RE2_ERR_SYNTAX;
           if (p->detail != NULL) p->detail->prefix = "bad group flags";
@@ -1533,6 +1656,7 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
     return NULL;
   }
   if (p->pos >= p->len || p->cps[p->pos] != ')') {
+    p->pipeline.plain_error = true;
     p->err = FEMU_RE2_ERR_SYNTAX;
     if (p->detail != NULL) p->detail->prefix = "unterminated group";
     p->depth--;
@@ -1556,8 +1680,15 @@ static re2_ast_node_t *parse_atom(re2_parser_t *p) {
     return NULL;
   }
   uint32_t c = p->cps[p->pos++];
+  if (c == '{' && p->pipeline.on) {
+    /* The reference has no literal `{`: one with nothing before it lacks its operand. */
+    p->pipeline.plain_error = true;
+    p->err = FEMU_RE2_ERR_SYNTAX;
+    return NULL;
+  }
   switch (re2_atom_kind(c)) {
     case 1U: { /* . */
+      p->pipeline.ungreedy_sensitive = true;
       re2_ast_node_t *n = alloc_ast(p, RE2_AST_ANY);
       if (n != NULL) n->flags = p->flags;
       return n;
@@ -1571,6 +1702,7 @@ static re2_ast_node_t *parse_atom(re2_parser_t *p) {
     case 4U: /* ( */
       return parse_group(p);
     case 5U: /* ) * + ? */
+      p->pipeline.plain_error = true;
       p->err = FEMU_RE2_ERR_SYNTAX;
       re2_cause(p->detail, "nothing to repeat before ", p->cps + p->pos - 1U, 1U, "");
       return NULL;
@@ -1626,37 +1758,31 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
     has_max = true;
     p->pos++;
   } else if (c == '{') {
-    size_t save = p->pos;
-    p->pos++;
+    p->pipeline.unobserved = true;
     uint64_t mn = 0ULL;
-    size_t end1 = re2_digits_end(p->cps, p->len, p->pos);
-    bool empty1 = end1 == p->pos;
-    bool overflow = re2_count_run(p->cps, p->pos, end1, &mn);
-    p->pos = end1;
-    if (empty1) {
-      /* Literal `'{'` when not followed by digits (`regex.rs:494`) */
-      p->pos = save;
-      return atom;
-    }
+    size_t start1 = p->pos + 1U;
+    size_t end1 = re2_digits_end(p->cps, p->len, start1);
+    bool written = re2_count_written(start1, end1, end1 > start1 ? p->cps[start1] : 0U);
+    bool overflow = re2_count_run(p->cps, start1, end1, &mn);
     uint64_t mx = mn;
+    size_t close = end1;
     has_max = true;
-    if (p->pos < p->len && p->cps[p->pos] == ',') {
-      p->pos++;
-      size_t end2 = re2_digits_end(p->cps, p->len, p->pos);
-      bool empty2 = end2 == p->pos;
-      bool overflow2 = re2_count_run(p->cps, p->pos, end2, &mx);
-      overflow = overflow || overflow2;
-      p->pos = end2;
-      if (empty2) {
-        has_max = false;
+    if (re2_cp_is(p->cps, p->len, end1, ',')) {
+      size_t start2 = end1 + 1U;
+      close = re2_digits_end(p->cps, p->len, start2);
+      has_max = close > start2;
+      if (has_max) {
+        written = written && re2_count_written(start2, close, p->cps[start2]);
+        overflow = re2_count_run(p->cps, start2, close, &mx) || overflow;
       }
     }
-    if (p->pos >= p->len || p->cps[p->pos] != '}') {
+    if (!written || !re2_cp_is(p->cps, p->len, close, '}')) {
+      /* RE2 reads a `{` that opens no repeat count as a literal, which the next atom takes; a pipeline refuses it. */
+      if (!p->pipeline.on) return atom;
       p->err = FEMU_RE2_ERR_SYNTAX;
-      if (p->detail != NULL) p->detail->prefix = overflow ? "bad repeat" : "unterminated repeat";
       return NULL;
     }
-    p->pos++;
+    p->pos = close + 1U;
     uint32_t min32 = re2_repeat_clamp(mn);
     uint32_t max32 = re2_repeat_clamp(mx);
     if (!femu_re2_repeat_bounds_valid(min32, max32, has_max)) {
@@ -1675,6 +1801,12 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
     greedy = false;
     p->pos++;
   }
+  if (p->pipeline.on && atom->kind == RE2_AST_EMPTY && atom->aux == RE2_EMPTY_FLAGS) {
+    p->pipeline.plain_error = true;
+    p->err = FEMU_RE2_ERR_SYNTAX;
+    return NULL;
+  }
+  p->pipeline.ungreedy_sensitive |= !greedy || atom->kind != RE2_AST_CHAR;
 
   re2_ast_node_t *rep = alloc_ast(p, RE2_AST_REPEAT);
   if (rep == NULL) return NULL;
@@ -1714,19 +1846,22 @@ static re2_ast_node_t *parse_seq(re2_parser_t *p) {
   return seq;
 }
 
+/* The alternatives are siblings under one node, so their number does not deepen the recursion. */
 static re2_ast_node_t *parse_alt(re2_parser_t *p) {
   re2_ast_node_t *first = parse_seq(p);
   if (first == NULL) return NULL;
-  if (!re2_cp_is(p->cps, p->len, p->pos, '|')) {
-    return first;
+  re2_ast_node_t *last = first;
+  while (re2_cp_is(p->cps, p->len, p->pos, '|')) {
+    p->pos++;
+    re2_ast_node_t *next = parse_seq(p);
+    if (next == NULL) return NULL;
+    last->next_sibling = next;
+    last = next;
   }
-  p->pos++;
-  re2_ast_node_t *rest = parse_alt(p);
-  if (rest == NULL) return NULL;
+  if (last == first) return first;
   re2_ast_node_t *alt = alloc_ast(p, RE2_AST_ALT);
   if (alt == NULL) return NULL;
   alt->left = first;
-  alt->right = rest;
   return alt;
 }
 
@@ -1790,18 +1925,27 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
       return true;
     }
     case RE2_AST_ALT: {
-      uint32_t split_pc = 0U;
-      if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &split_pc)) return false;
-      uint32_t a_start = e->count;
-      if (!emit_ast(e, n->left)) return false;
-      uint32_t jmp_pc = 0U;
-      if (!emit_alloc(e, FEMU_RE2_OP_JMP, &jmp_pc)) return false;
-      uint32_t b_start = e->count;
-      if (!emit_ast(e, n->right)) return false;
-      uint32_t end_pc = e->count;
-      e->insts[split_pc].out = a_start;
-      e->insts[split_pc].out1 = b_start;
-      e->insts[jmp_pc].out = end_pc;
+      /* Each alternative but the last is SPLIT, body, JMP. The jumps to the end, unknown until the last alternative
+       * is emitted, are chained through their own targets. */
+      uint32_t chain = UINT32_MAX;
+      const re2_ast_node_t *cur = n->left;
+      for (; cur->next_sibling != NULL; cur = cur->next_sibling) {
+        uint32_t split_pc = 0U;
+        uint32_t jmp_pc = 0U;
+        if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &split_pc) || !emit_ast(e, cur) ||
+            !emit_alloc(e, FEMU_RE2_OP_JMP, &jmp_pc)) {
+          return false;
+        }
+        e->insts[split_pc].out1 = e->count;
+        e->insts[jmp_pc].out = chain;
+        chain = jmp_pc;
+      }
+      if (!emit_ast(e, cur)) return false;
+      while (chain != UINT32_MAX) {
+        uint32_t next = e->insts[chain].out;
+        e->insts[chain].out = e->count;
+        chain = next;
+      }
       return true;
     }
     case RE2_AST_REPEAT: {
@@ -1809,6 +1953,7 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
       for (uint32_t r = 0U; r < n->min_rep; r++) {
         body = e->count;
         if (!emit_ast(e, n->left)) return false;
+        if (e->count == body) break; /* further copies of an empty body add nothing */
       }
       if (n->has_max) {
         /* A bounded copy cannot cycle. Let its preferred empty path reach the continuation. */
@@ -1842,8 +1987,30 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
   return false;
 }
 
+/* Copies the group names of the parsed pattern into the program, in one allocation with their (ASCII) texts. */
+static bool store_names(const re2_parser_t *p, femu_re2_prog_t *prog) {
+  if (p->name_count == 0U) return true;
+  size_t bytes = 0U;
+  for (uint32_t i = 0U; i < p->name_count; i++) bytes += p->names[i].len;
+  femu_re2_group_name_t *names = (femu_re2_group_name_t *)malloc(p->name_count * sizeof(*names) + bytes);
+  if (names == NULL) return false;
+  uint8_t *text = (uint8_t *)(names + p->name_count);
+  for (uint32_t i = 0U; i < p->name_count; i++) {
+    const re2_name_span_t *span = &p->names[i];
+    names[i] = (femu_re2_group_name_t){span->group, span->len, text};
+    re2_copy_name(p->cps + span->start, span->len, text);
+    text += span->len;
+  }
+  prog->names = names;
+  prog->num_names = p->name_count;
+  return true;
+}
+
+/* `pipeline` selects the pipeline syntax and receives what it found. With `keep_names` the caller owns
+ * `out_prog->names`. */
 static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
                                         bool allow_wtf8, femu_re2_diagnostic_t *detail,
+                                        re2_pipeline_t *pipeline, bool keep_names,
                                         femu_re2_inst_t *inst_buf,
                                         uint32_t inst_cap,
                                         femu_re2_class_t *class_buf,
@@ -1861,7 +2028,7 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
     return FEMU_RE2_ERR_INVALID_UTF8;
   }
 
-  /* Decode UTF-8/WTF-8 pattern and expand `\Q...\E` quoted literals (`<= 2 * 2048` codepoints) */
+  /* Decode UTF-8/WTF-8 pattern and expand `\Q...\E` quoted literals (at most twice the pattern's code points) */
   uint32_t small_raw_cps[32];
   uint32_t small_exp_cps[66];
   uint32_t *raw_cps = small_raw_cps;
@@ -1896,6 +2063,7 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
 
   size_t exp_len = 0U;
   bool quoting = false;
+  bool quoted = false;
   size_t idx = 0U;
   while (idx < raw_len) {
     uint32_t c = raw_cps[idx];
@@ -1914,6 +2082,7 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
       if (c == '\\' && idx + 1U < raw_len) {
         if (raw_cps[idx + 1U] == 'Q') {
           quoting = true;
+          quoted = true;
           idx += 2U;
           continue;
         }
@@ -1941,7 +2110,8 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
   uint32_t ast_cap = 64U;
   bool heap_ast = false;
   if (exp_len > 24U) {
-    ast_pool = (re2_ast_node_t *)malloc(RE2_MAX_AST_NODES * sizeof(re2_ast_node_t));
+    ast_cap = re2_ast_capacity(exp_len);
+    ast_pool = (re2_ast_node_t *)malloc(ast_cap * sizeof(re2_ast_node_t));
     if (ast_pool == NULL) {
       if (heap_cps_bufs) {
         free(raw_cps);
@@ -1949,7 +2119,6 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
       }
       return FEMU_RE2_ERR_OOM;
     }
-    ast_cap = RE2_MAX_AST_NODES;
     heap_ast = true;
   }
 
@@ -1962,8 +2131,17 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
   p.class_cap = class_cap;
   p.ast_pool = ast_pool;
   p.ast_cap = ast_cap;
+  if (pipeline != NULL) {
+    p.pipeline.on = true;
+    p.pipeline.unobserved = quoted;
+    p.flags = FEMU_RE2_FLAG_ASCII;
+  }
 
   re2_ast_node_t *root = parse_alt(&p);
+  if (pipeline != NULL) {
+    *pipeline = p.pipeline;
+    if (root != NULL && p.pos < p.len) pipeline->plain_error = true;
+  }
   if (root == NULL) {
     if (heap_ast) free(ast_pool);
     if (heap_cps_bufs) {
@@ -1981,9 +2159,14 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
     }
     return FEMU_RE2_ERR_SYNTAX;
   }
+  bool named = !keep_names || store_names(&p, out_prog);
   if (heap_cps_bufs) {
     free(raw_cps);
     free(exp_cps);
+  }
+  if (!named) {
+    if (heap_ast) free(ast_pool);
+    return FEMU_RE2_ERR_OOM;
   }
 
   re2_emitter_t em;
@@ -1998,6 +2181,9 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
   }
   if (heap_ast) free(ast_pool);
   if (!ok) {
+    free(out_prog->names);
+    out_prog->names = NULL;
+    out_prog->num_names = 0U;
     return em.err != FEMU_RE2_OK ? em.err : FEMU_RE2_ERR_STATE_LIMIT;
   }
   inst_buf[match_pc].out = match_pc;
@@ -2005,6 +2191,7 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
   out_prog->num_states = em.count;
   out_prog->start_pc = 0U;
   out_prog->num_groups = p.groups <= FEMU_RE2_MAX_GROUPS ? p.groups : FEMU_RE2_MAX_GROUPS;
+  out_prog->group_count = p.groups;
   out_prog->heap_owned = false;
   out_prog->insts = inst_buf;
   out_prog->num_classes = p.class_count;
@@ -2018,11 +2205,11 @@ femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
                                      femu_re2_class_t *class_buf,
                                      uint32_t class_cap,
                                      femu_re2_prog_t *out_prog) {
-  return compile_into_mode(pattern, false, NULL, inst_buf, inst_cap, class_buf, class_cap, out_prog);
+  return compile_into_mode(pattern, false, NULL, NULL, false, inst_buf, inst_cap, class_buf, class_cap, out_prog);
 }
 
 static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_re2_prog_t *out_prog,
-                                   femu_re2_diagnostic_t *detail) {
+                                   femu_re2_diagnostic_t *detail, re2_pipeline_t *pipeline) {
   if (out_prog == NULL) return FEMU_RE2_ERR_SYNTAX;
   memset(out_prog, 0, sizeof(*out_prog));
 
@@ -2038,7 +2225,7 @@ static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_r
 
   femu_re2_prog_t tmp;
   femu_re2_err_t err = compile_into_mode(
-      pattern, allow_wtf8, detail, inst_tmp, FEMU_RE2_MAX_STATES, cls_tmp, FEMU_RE2_MAX_CLASSES, &tmp);
+      pattern, allow_wtf8, detail, pipeline, true, inst_tmp, FEMU_RE2_MAX_STATES, cls_tmp, FEMU_RE2_MAX_CLASSES, &tmp);
   if (err != FEMU_RE2_OK) {
     free(inst_tmp);
     free(cls_tmp);
@@ -2052,6 +2239,7 @@ static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_r
     shrunk_cls = (femu_re2_class_t *)malloc(tmp.num_classes * sizeof(femu_re2_class_t));
   }
   if (!re2_copies_ok(shrunk_inst != NULL, tmp.num_classes, shrunk_cls != NULL)) {
+    free(tmp.names);
     free(shrunk_inst);
     free(shrunk_cls);
     free(inst_tmp);
@@ -2081,24 +2269,41 @@ femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog)
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   if (femu_test_fail_compile_alloc) return FEMU_RE2_ERR_OOM;
 #endif
-  return compile_mode(pattern, false, out_prog, NULL);
+  return compile_mode(pattern, false, out_prog, NULL, NULL);
 }
 
 femu_re2_err_t femu_re2_compile_wtf8(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   if (femu_test_fail_compile_alloc) return FEMU_RE2_ERR_OOM;
 #endif
-  return compile_mode(pattern, true, out_prog, NULL);
+  return compile_mode(pattern, true, out_prog, NULL, NULL);
+}
+
+femu_re2_err_t femu_re2_compile_pipeline(femu_slice_t pattern, femu_re2_prog_t *out_prog, bool *out_unobserved) {
+  *out_unobserved = false;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_fail_compile_alloc) return FEMU_RE2_ERR_OOM;
+#endif
+  re2_pipeline_t pipeline = {0};
+  femu_re2_err_t err = compile_mode(pattern, false, out_prog, NULL, &pipeline);
+  bool unparsed = err == FEMU_RE2_ERR_SYNTAX || err == FEMU_RE2_ERR_REPEAT_RANGE ||
+                  err == FEMU_RE2_ERR_BACKREF_UNSUPPORTED || err == FEMU_RE2_ERR_LOOKAROUND_UNSUPPORTED;
+  bool unrecorded = pipeline.unobserved || (pipeline.ungreedy && pipeline.ungreedy_sensitive);
+  uint32_t outcome = re2_pipeline_outcome(unparsed, pipeline.plain_error, pipeline.refused, unrecorded);
+  *out_unobserved = outcome % 2U == 1U;
+  if (outcome < 2U) return err;
+  if (err == FEMU_RE2_OK) femu_re2_destroy(out_prog);
+  return FEMU_RE2_ERR_SYNTAX;
 }
 
 femu_re2_err_t femu_re2_compile_diagnostic(femu_slice_t pattern, bool allow_wtf8,
                                             femu_re2_prog_t *out_prog, femu_re2_diagnostic_t *detail) {
-  if (detail == NULL) return compile_mode(pattern, allow_wtf8, out_prog, NULL);
+  if (detail == NULL) return compile_mode(pattern, allow_wtf8, out_prog, NULL, NULL);
   detail->category = "syntax";
   detail->prefix = "invalid syntax";
   detail->suffix = "";
   detail->length = 0U;
-  femu_re2_err_t err = compile_mode(pattern, allow_wtf8, out_prog, detail);
+  femu_re2_err_t err = compile_mode(pattern, allow_wtf8, out_prog, detail, NULL);
   switch (err) {
     case FEMU_RE2_OK: detail->category = "ok"; detail->prefix = ""; break;
     case FEMU_RE2_ERR_PATTERN_TOO_LONG: detail->category = "limit"; detail->prefix = "pattern too long"; break;
@@ -2122,6 +2327,7 @@ void femu_re2_destroy(femu_re2_prog_t *prog) {
   if (prog->heap_owned) {
     free(prog->insts);
     free(prog->classes);
+    free(prog->names);
   }
   memset(prog, 0, sizeof(*prog));
 }
@@ -2271,6 +2477,9 @@ static bool inst_consumes_cp(const femu_re2_prog_t *prog,
   bool dot_all = (inst->flags & FEMU_RE2_FLAG_DOT_ALL) != 0U;
   switch (inst->op) {
     case FEMU_RE2_OP_CHAR:
+      if ((inst->flags & FEMU_RE2_FLAG_ASCII) != 0U) {
+        return cp == inst->cp || (icase && cp == re2_ascii_other_case(inst->cp));
+      }
       return cp_equals_folded(cp, inst->cp, icase);
     case FEMU_RE2_OP_ANY:
       return dot_all || cp != '\n';
@@ -2680,52 +2889,78 @@ static bool dyn_buf_append(re2_dyn_buf_t *b, const uint8_t *src, size_t n) {
   return true;
 }
 
-static bool expand_replacement(re2_dyn_buf_t *out,
-                               femu_slice_t rep,
-                               femu_slice_t text,
-                               const size_t *byte_offs,
-                               size_t start_cp,
-                               size_t end_cp,
-                               const int32_t *caps,
-                               uint32_t num_groups) {
-  size_t i = 0U;
-  while (i < rep.len) {
-    if (rep.ptr[i] != '$') {
-      if (!dyn_buf_append(out, &rep.ptr[i], 1U)) return false;
-      i++;
-      continue;
-    }
-    i++;
-    if (i < rep.len && rep.ptr[i] == '$') {
-      uint8_t dollar = '$';
-      if (!dyn_buf_append(out, &dollar, 1U)) return false;
-      i++;
-    } else if (i < rep.len && rep.ptr[i] >= '0' && rep.ptr[i] <= '9') {
-      uint64_t n = 0ULL;
-      while (i < rep.len && rep.ptr[i] >= '0' && rep.ptr[i] <= '9') {
-        n = re2_capped_digit(n, (uint32_t)(rep.ptr[i] - '0'));
-        i++;
-      }
-      uint8_t ref = re2_group_ref(n, num_groups);
-      if (ref == 0U) {
-        size_t b0 = byte_offs[start_cp];
-        size_t b1 = byte_offs[end_cp];
-        if (!dyn_buf_append(out, text.ptr + b0, b1 - b0)) return false;
-      } else if (ref == 1U) {
-        int32_t c0 = caps[2U * (uint32_t)n];
-        int32_t c1 = caps[2U * (uint32_t)n + 1U];
-        if (re2_span_ok(c0, c1)) {
-          size_t b0 = byte_offs[(size_t)c0];
-          size_t b1 = byte_offs[(size_t)c1];
-          if (!dyn_buf_append(out, text.ptr + b0, b1 - b0)) return false;
-        }
-      }
-    } else {
-      uint8_t dollar = '$';
-      if (!dyn_buf_append(out, &dollar, 1U)) return false;
+/* One match and what its replacement is written from. */
+typedef struct {
+  const femu_re2_prog_t *prog;
+  femu_slice_t text;
+  const size_t *byte_offs;
+  size_t start_cp;
+  size_t end_cp;
+  const int32_t *caps;
+} re2_match_ref_t;
+
+/* Appends group `n` of the match; a group that took no part appends nothing. */
+static femu_re2_err_t append_group(re2_dyn_buf_t *out, const re2_match_ref_t *m, uint32_t n) {
+  uint8_t ref = re2_group_ref(n, m->prog->num_groups, m->prog->group_count);
+  if (ref == 2U) return FEMU_RE2_ERR_SYNTAX;
+  if (ref == 3U) return FEMU_RE2_ERR_STATE_LIMIT; /* matched but not recorded: refuse rather than drop its text */
+  size_t from = m->start_cp;
+  size_t to = m->end_cp;
+  if (ref == 1U) {
+    int32_t c0 = m->caps[2U * n];
+    int32_t c1 = m->caps[2U * n + 1U];
+    if (!re2_span_ok(c0, c1)) return FEMU_RE2_OK;
+    from = (size_t)c0;
+    to = (size_t)c1;
+  }
+  size_t b0 = m->byte_offs[from];
+  return dyn_buf_append(out, m->text.ptr + b0, m->byte_offs[to] - b0) ? FEMU_RE2_OK : FEMU_RE2_ERR_OOM;
+}
+
+/* Appends the group named by the replacement text after `${`, and moves `*at` past the closing `}`. */
+static femu_re2_err_t append_named_group(re2_dyn_buf_t *out, const re2_match_ref_t *m, femu_slice_t rep, size_t *at) {
+  const uint8_t *name = rep.ptr + *at;
+  const uint8_t *close = (const uint8_t *)memchr(name, '}', rep.len - *at);
+  if (close == NULL) return FEMU_RE2_ERR_SYNTAX;
+  size_t len = (size_t)(close - name);
+  for (uint32_t i = 0U; i < m->prog->num_names; i++) {
+    const femu_re2_group_name_t *known = &m->prog->names[i];
+    if (known->len == len && memcmp(known->text, name, len) == 0) {
+      *at += len + 1U;
+      return append_group(out, m, known->group);
     }
   }
-  return true;
+  return FEMU_RE2_ERR_SYNTAX;
+}
+
+/* Appends the replacement of one match, as RE2/J's `Matcher.appendReplacement` reads it. */
+static femu_re2_err_t expand_replacement(re2_dyn_buf_t *out, femu_slice_t rep, const re2_match_ref_t *m) {
+  size_t i = 0U;
+  while (i < rep.len) {
+    uint8_t c = rep.ptr[i];
+    uint8_t next = i + 1U < rep.len ? rep.ptr[i + 1U] : 0U;
+    femu_re2_err_t err = FEMU_RE2_OK;
+    if (c == '$' && next >= '0' && next <= '9') {
+      uint32_t n = (uint32_t)next - '0';
+      i += 2U;
+      while (i < rep.len && rep.ptr[i] >= '0' && rep.ptr[i] <= '9' &&
+             re2_ref_extends(n, (uint32_t)rep.ptr[i] - '0', m->prog->group_count)) {
+        n = n * 10U + ((uint32_t)rep.ptr[i] - '0');
+        i++;
+      }
+      err = append_group(out, m, n);
+    } else if (c == '$' && next == '{') {
+      i += 2U;
+      err = append_named_group(out, m, rep, &i);
+    } else {
+      /* A backslash gives way to the character after it; one at the end stands for itself. */
+      if (c == '\\' && i + 1U < rep.len) i++;
+      if (!dyn_buf_append(out, &rep.ptr[i], 1U)) err = FEMU_RE2_ERR_OOM;
+      i++;
+    }
+    if (err != FEMU_RE2_OK) return err;
+  }
+  return FEMU_RE2_OK;
 }
 
 struct femu_re2_iter {
@@ -2860,29 +3095,28 @@ static femu_re2_err_t replace_all_mode(const femu_re2_prog_t *prog,
   re2_dyn_buf_t out = {NULL, 0U, 0U};
   size_t i = 0U;
   re2_filter_t filter = {0};
-  bool ok = true;
+  femu_re2_err_t err = FEMU_RE2_OK;
 
   while (i <= cp_len) {
     int32_t best_caps[FEMU_RE2_MAX_CAPTURE_SLOTS];
     for (uint32_t k = 0U; k < num_slots; k++) best_caps[k] = -1;
     size_t end_cp = i;
-    if (!filter_prepare(&filter, prog, cps, cp_len)) { ok = false; break; }
+    if (!filter_prepare(&filter, prog, cps, cp_len)) { err = FEMU_RE2_ERR_OOM; break; }
     bool found = run_pikevm(prog, &sc, cps, cp_len, i, false, &filter, true,
                             &end_cp, best_caps, num_slots);
     size_t begin = found ? (size_t)best_caps[0] : cp_len;
     if (begin > i && !dyn_buf_append(&out, text.ptr + offs[i], offs[begin] - offs[i])) {
-      ok = false;
+      err = FEMU_RE2_ERR_OOM;
       break;
     }
     if (!found) break;
-    if (!expand_replacement(&out, replacement, text, offs, begin, end_cp, best_caps, prog->num_groups)) {
-      ok = false;
-      break;
-    }
+    re2_match_ref_t match = {prog, text, offs, begin, end_cp, best_caps};
+    err = expand_replacement(&out, replacement, &match);
+    if (err != FEMU_RE2_OK) break;
     i = end_cp;
     if (begin == end_cp) {
       if (i < cp_len && !dyn_buf_append(&out, text.ptr + offs[i], offs[i+1] - offs[i])) {
-        ok = false;
+        err = FEMU_RE2_ERR_OOM;
         break;
       }
       ++i;
@@ -2894,9 +3128,9 @@ static femu_re2_err_t replace_all_mode(const femu_re2_prog_t *prog,
   free(cps);
   free(offs);
 
-  if (!ok) {
+  if (err != FEMU_RE2_OK) {
     free(out.buf);
-    return FEMU_RE2_ERR_OOM;
+    return err;
   }
 
   uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, out.len == 0U ? 1U : out.len);

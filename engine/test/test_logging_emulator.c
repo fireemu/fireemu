@@ -60,6 +60,11 @@ static FEMU_TEST_NOINLINE void test_logging_emulator(void) {
   json = femu_log_bundle(&in);
   CHECK(json && strstr(json, "\"n\":2") && strstr(json, "\"level\":\"warn\",\"message\":\"override\""));
   free(json);
+  /* A level holding a NUL keeps its whole text. */
+  CHECK(femu_json_parse(femu_slice_from_cstr("[{\"metadata\":{\"level\":\"WA\\u0000RN\",\"message\":\"m\"}}]"), &a, &splats) == FEMU_JSON_OK);
+  json = femu_log_bundle(&in);
+  CHECK(json && strstr(json, "\"level\":\"wa\\u0000rn\",\"message\":\"m\""));
+  free(json);
   in.fields = NULL;
   femu_log_bus_t *bus = femu_log_create();
   CHECK(bus);
