@@ -249,6 +249,8 @@ typedef femu_rtdb_token_result_t (*femu_rtdb_id_token_fn)(void *ctx, femu_slice_
 /* `RestOptions`. */
 typedef struct {
   femu_rtdb_options_t core;
+  bool (*owns_namespace)(const void *ctx, const femu_slice_t *project, femu_slice_t ns);
+  const void *scope_ctx;
   /* The namespace of requests that name none (`fake-server`); it must be a valid name. */
   const char *default_namespace;
   femu_rtdb_rules_mode_t rules;
@@ -301,7 +303,7 @@ const femu_rtdb_tree_t *femu_rtdb_db_tree(const femu_rtdb_db_t *db, femu_slice_t
 /* The namespaces a request reached. */
 size_t femu_rtdb_db_namespace_count(const femu_rtdb_db_t *db);
 femu_slice_t femu_rtdb_db_namespace_at(const femu_rtdb_db_t *db, size_t index);
-void femu_rtdb_db_remove_namespace(femu_rtdb_db_t *db, femu_slice_t ns);
+void femu_rtdb_db_remove_namespace(femu_rtdb_db_t *db, femu_slice_t ns, bool deleting);
 
 /* `load_rules`: loads `text` (any bytes) as the rules of `ns`, as `PUT /.settings/rules.json` would. False when the
  * name is not one the router answers, the text does not compile (`*detail`, malloc'ed, is the 400 text the request
@@ -338,10 +340,10 @@ struct femu_rtdb_db *femu_rtdb_server_db(void *ctx);
 typedef void (*femu_rtdb_root_fn)(void *context, femu_slice_t ns, uint64_t client, size_t count, bool sse);
 void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, void *context);
 void femu_rtdb_visit_resources(const void *server, femu_rtdb_root_fn visit, void *context);
-void femu_rtdb_server_reset_scope(void *server, femu_slice_t project);
+void femu_rtdb_server_reset_scope(void *server, femu_slice_t project, bool deleting);
 
-/* Copy-on-write snapshot of one namespace (`project != NULL`: `<project>-default-rtdb`) or all namespaces
- * (`project == NULL`: default session). */
+/* Server snapshots select a project or all unclaimed projects. Standalone databases select an exact namespace or all.
+ * Restoring a NULL snapshot clears the selected trees without removing rules or indexes. */
 typedef struct femu_rtdb_snapshot femu_rtdb_snapshot_t;
 femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, const femu_slice_t *ns);
 bool femu_rtdb_db_snapshot_restore(femu_rtdb_db_t *db, const femu_rtdb_snapshot_t *snap, const femu_slice_t *ns);

@@ -78,101 +78,63 @@ typedef struct {
 femu_rtdb_db_t *femu_rtdb_server_db(void *ctx) { return ctx != NULL ? ((rtdb_server_t *)ctx)->db : NULL; }
 
 static void rtdb_drain_closed(rtdb_server_t *server);
-static void lp_close_namespace(rtdb_server_t *server, femu_slice_t ns);
+static void lp_close_namespace(rtdb_server_t *server, const femu_slice_t *project);
 
-void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project) {
-  rtdb_server_t *server = (rtdb_server_t *)ctx;
+static bool owns_namespace(const void *ctx, const femu_slice_t *project, femu_slice_t ns) {
+  const rtdb_server_t *server = ctx;
+  femu_slice_t owner = femu_rtdb_namespace_project(ns);
+  return port_scope_selected(project != NULL, project && femu_slice_eq(owner, *project),
+                             !project && femu_session_is_named(&server->srv->services, owner));
+}
+
+void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project, bool deleting) {
+  rtdb_server_t *server = ctx;
+  if (!server || !server->db) return;
+  (void)femu_rtdb_server_snapshot_restore(ctx, NULL, project.len ? &project : NULL);
+  if (!deleting || !project.len) return;
+  /* Rules may exist even if the namespace has never had a tree. */
+  femu_rtdb_db_remove_namespace(server->db, project, true);
   static const char suffix[] = "-default-rtdb";
-  size_t suffix_len = sizeof(suffix) - 1U;
-  if (server == NULL || server->db == NULL || project.len == 0U ||
-      project.len + suffix_len > FEMU_RTDB_NAMESPACE_MAX_BYTES) {
-    return;
-  }
-  uint8_t ns_buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
-  memcpy(ns_buf, project.ptr, project.len);
-  memcpy(ns_buf + project.len, suffix, suffix_len);
-  femu_slice_t ns = femu_slice_from_bytes(ns_buf, project.len + suffix_len);
-  /* A close must not drain inside the loops: an `onDisconnect` write can free the socket they visit next. */
-  bool dispatching = server->dispatching;
-  server->dispatching = true;
-  for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
-    next = sub->next;
-    if (femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) {
-      (void)femu_product_close(server->srv, sub->conn);
-    }
-  }
-  for (rtdb_socket_t *s = server->sockets, *next; s != NULL; s = next) {
-    next = s->next;
-    if (femu_slice_eq(femu_rtdb_ws_namespace(s->ws), ns)) {
-      (void)femu_product_close(server->srv, s->conn);
-    }
-  }
-  lp_close_namespace(server, ns);
-  server->dispatching = dispatching;
-  rtdb_drain_closed(server);
-  femu_rtdb_db_remove_namespace(server->db, ns);
+  uint8_t buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+  _Static_assert(sizeof(suffix) == 14U, "The namespace suffix occupies thirteen bytes");
+  if (!port_delete_suffix(deleting, project.len, sizeof(buf))) return;
+  memcpy(buf, project.ptr, project.len);
+  memcpy(buf + project.len, suffix, sizeof(suffix) - 1U);
+  femu_rtdb_db_remove_namespace(server->db, femu_slice_from_bytes(buf, project.len + sizeof(suffix) - 1U), true);
 }
 
 femu_rtdb_snapshot_t *femu_rtdb_server_snapshot_capture(void *ctx, const femu_slice_t *project) {
-  rtdb_server_t *server = (rtdb_server_t *)ctx;
-  if (server == NULL || server->db == NULL) return femu_rtdb_db_snapshot_capture(NULL, NULL);
-  if (project == NULL) return femu_rtdb_db_snapshot_capture(server->db, NULL);
-  static const char suffix[] = "-default-rtdb";
-  size_t suffix_len = sizeof(suffix) - 1U;
-  if (project->len == 0U || project->len + suffix_len > FEMU_RTDB_NAMESPACE_MAX_BYTES) {
-    return femu_rtdb_db_snapshot_capture(NULL, NULL);
-  }
-  uint8_t ns_buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
-  memcpy(ns_buf, project->ptr, project->len);
-  memcpy(ns_buf + project->len, suffix, suffix_len);
-  femu_slice_t ns = femu_slice_from_bytes(ns_buf, project->len + suffix_len);
-  return femu_rtdb_db_snapshot_capture(server->db, &ns);
+  return femu_rtdb_db_snapshot_capture(femu_rtdb_server_db(ctx), project);
 }
 
 bool femu_rtdb_server_snapshot_restore(void *ctx, const femu_rtdb_snapshot_t *snap, const femu_slice_t *project) {
-  rtdb_server_t *server = (rtdb_server_t *)ctx;
-  if (server == NULL || server->db == NULL || snap == NULL) return true;
-  if (project != NULL) {
-    static const char suffix[] = "-default-rtdb";
-    size_t suffix_len = sizeof(suffix) - 1U;
-    if (project->len == 0U || project->len + suffix_len > FEMU_RTDB_NAMESPACE_MAX_BYTES) return true;
-    uint8_t ns_buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
-    memcpy(ns_buf, project->ptr, project->len);
-    memcpy(ns_buf + project->len, suffix, suffix_len);
-    femu_slice_t ns = femu_slice_from_bytes(ns_buf, project->len + suffix_len);
-    /* A close must not drain inside the loops: an `onDisconnect` write can free the socket they visit next. */
-    bool dispatching = server->dispatching;
-    server->dispatching = true;
-    for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
-      next = sub->next;
-      if (femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) (void)femu_product_close(server->srv, sub->conn);
-    }
-    for (rtdb_socket_t *s = server->sockets, *next; s != NULL; s = next) {
-      next = s->next;
-      if (femu_slice_eq(femu_rtdb_ws_namespace(s->ws), ns)) (void)femu_product_close(server->srv, s->conn);
-    }
-    lp_close_namespace(server, ns);
-    server->dispatching = dispatching;
-    rtdb_drain_closed(server);
-    return femu_rtdb_db_snapshot_restore(server->db, snap, &ns);
+  rtdb_server_t *server = ctx;
+  if (!server || !server->db) return true;
+  /* Closing a connection can recycle the request arena that supplied the project. */
+  uint8_t key[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+  femu_slice_t stable;
+  if (project) {
+    if (!port_copy_name(project->ptr, project->len, key, sizeof(key))) return false;
+    stable = femu_slice_from_bytes(key, project->len);
+    project = &stable;
   }
-  /* A close must not drain inside the loops: an `onDisconnect` write can free the socket they visit next. */
+  /* Drain only after traversal because an onDisconnect write can free the next socket. */
   bool dispatching = server->dispatching;
   server->dispatching = true;
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     next = sub->next;
-    (void)femu_product_close(server->srv, sub->conn);
+    if (owns_namespace(server, project, femu_slice_from_bytes(sub->ns, sub->ns_len)))
+      (void)femu_product_close(server->srv, sub->conn);
   }
   for (rtdb_socket_t *s = server->sockets, *next; s != NULL; s = next) {
     next = s->next;
-    (void)femu_product_close(server->srv, s->conn);
+    if (owns_namespace(server, project, femu_rtdb_ws_namespace(s->ws)))
+      (void)femu_product_close(server->srv, s->conn);
   }
-  for (size_t i = 0U; i < femu_rtdb_db_namespace_count(server->db); i++) {
-    lp_close_namespace(server, femu_rtdb_db_namespace_at(server->db, i));
-  }
+  lp_close_namespace(server, project);
   server->dispatching = dispatching;
   rtdb_drain_closed(server);
-  return femu_rtdb_db_snapshot_restore(server->db, snap, NULL);
+  return femu_rtdb_db_snapshot_restore(server->db, snap, project);
 }
 
 void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *context) {
@@ -250,6 +212,8 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
     if (result != FEMU_RTDB_TOKEN_VALID) return (femu_rtdb_token_result_t)result;
     return femu_rtdb_jwt_claims_text(token, arena, claims);
   }
+  /* Only the unsigned emulator verifier uses a bare namespace as its audience. */
+  if (!femu_bearer_session_signs(&server->srv->services)) project = femu_rtdb_namespace_project(ns);
   femu_cel_auth_t auth;
   bool admin = false;
   _Static_assert(sizeof(k_bearer) == 8U, "The service adapter reserves the scheme and a spare byte");
@@ -281,6 +245,8 @@ static void *rtdb_create(femu_server_t *srv) {
   options.rules = (femu_rtdb_rules_mode_t)port_profile(strict, profile->database_default_access_locked,
                                                        &options.inspect_needs_owner);
   options.credentials_strict = profile->token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED;
+  options.owns_namespace = owns_namespace;
+  options.scope_ctx = server;
   options.id_tokens = verify_id_token;
   options.id_tokens_ctx = server;
   /* The owner credential is required under strict or with locked default access; otherwise the emulator profile

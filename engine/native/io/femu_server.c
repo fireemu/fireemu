@@ -908,12 +908,15 @@ static void clear_fault_snapshots(femu_server_t *srv) {
   for (size_t i = 0; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     femu_fault_destroy(srv->fault_snapshots[i]);
     srv->fault_snapshots[i] = NULL;
+    femu_ps_scope_snapshot_free(srv->ps_snapshots[i]);
+    srv->ps_snapshots[i] = NULL;
     femu_rtdb_snapshot_destroy(srv->rtdb_snapshots[i]);
     srv->rtdb_snapshots[i] = NULL;
   }
 }
 
-static void save_snap_clock(femu_server_t *srv, femu_fault_plan_t *faults, femu_rc_store_t *saved[2], femu_slice_t name, femu_vclock_checkpoint_t cp) {
+static void save_snap_clock(femu_server_t *srv, femu_fault_plan_t *faults, femu_rc_store_t *saved[2], femu_slice_t name, femu_vclock_checkpoint_t cp,
+                            femu_ps_scope_snapshot_t *ps, femu_rtdb_snapshot_t *database) {
   int idx = find_snap_clock_slot(srv, name);
   if (idx < 0) {
     size_t free_slot = srv_first_free(srv->snap_clock_valid, FEMU_BTREE_MAX_SNAPSHOTS);
@@ -925,13 +928,9 @@ static void save_snap_clock(femu_server_t *srv, femu_fault_plan_t *faults, femu_
     femu_rc_clear(srv->rc_snapshots[idx]);
     memcpy(srv->rc_snapshots[idx], saved, sizeof(srv->rc_snapshots[idx]));
     femu_rtdb_snapshot_destroy(srv->rtdb_snapshots[idx]);
-    srv->rtdb_snapshots[idx] = NULL;
-    for (size_t p = 0U; p < FEMU_SERVER_MAX_PRODUCT_PORTS; p++) {
-      if (srv->product_ops[p] == &femu_rtdb_product_ops && srv->product_ctx[p] != NULL) {
-        srv->rtdb_snapshots[idx] = femu_rtdb_server_snapshot_capture(srv->product_ctx[p], NULL);
-        break;
-      }
-    }
+    srv->rtdb_snapshots[idx] = database;
+    femu_ps_scope_snapshot_free(srv->ps_snapshots[idx]);
+    srv->ps_snapshots[idx] = ps;
     srv->snap_clock_valid[idx] = true;
     srv->snap_clock_name_len[idx] = (uint8_t)name.len;
     memcpy(srv->snap_clock_name[idx], name.ptr, name.len);
@@ -1944,6 +1943,10 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     srv->remote_generation++;
     rc_stream_abort_all(srv);
     femu_ps_port_reset_scope(srv, NULL);
+    for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+      if (srv->product_ops[i] == &femu_rtdb_product_ops)
+        femu_rtdb_server_reset_scope(srv->product_ctx[i], femu_slice_from_bytes(NULL, 0U), false);
+    }
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
     if (srv->fn_rt != NULL &&
@@ -2059,17 +2062,30 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     femu_rc_store_t *saved[2] = {0};
     femu_fault_plan_t *faults = NULL;
-    if (!femu_fault_clone(femu_fault_lookup(srv->sessions, femu_slice_from_cstr(srv->project_id)), &faults) ||
+    femu_ps_service_t *pub = femu_ps_port_service(srv);
+    femu_ps_error_t err;
+    femu_ps_error_init(&err);
+    femu_ps_scope_snapshot_t *ps = pub ? femu_ps_registry_capture_scope(pub->reg, femu_session_default_owns, &srv->services, &err) : NULL;
+    femu_ps_error_reset(&err);
+    void *db = NULL;
+    for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+      if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i]) db = srv->product_ctx[i];
+    }
+    femu_rtdb_snapshot_t *database = db ? femu_rtdb_server_snapshot_capture(db, NULL) : NULL;
+    if ((pub && !ps) || (db && !database) ||
+        !femu_fault_clone(femu_fault_lookup(srv->sessions, femu_slice_from_cstr(srv->project_id)), &faults) ||
         !femu_rc_save(saved, srv) ||
         femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
       femu_fault_destroy(faults);
+      femu_ps_scope_snapshot_free(ps);
+      femu_rtdb_snapshot_destroy(database);
       femu_rc_clear(saved);
       send_http1_json(srv, c, 500U, "Internal Server Error",
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
     (void)femu_btree_checkpoint(&srv->store, jname->u.str_val);
-    save_snap_clock(srv, faults, saved, jname->u.str_val, cp);
+    save_snap_clock(srv, faults, saved, jname->u.str_val, cp, ps, database);
     char body[256];
     snprintf(body, sizeof(body), "{\"name\":\"%.*s\",\"clock\":\"%s\"}",
              (int)jname->u.str_val.len, (const char *)jname->u.str_val.ptr, rfc);
@@ -2127,9 +2143,16 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       }
       femu_rc_store_t *rc_next[2] = {0};
       femu_fault_plan_t *faults = NULL;
-      if (!fs_staged || !femu_fault_clone(srv->fault_snapshots[cidx], &faults) || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
+      femu_ps_service_t *pub = femu_ps_port_service(srv);
+      femu_ps_error_t err;
+      femu_ps_error_init(&err);
+      femu_ps_scope_restore_t *ps = pub && srv->ps_snapshots[cidx] ?
+          femu_ps_registry_prepare_scope_restore(pub->reg, srv->ps_snapshots[cidx], femu_session_default_owns, &srv->services, &err) : NULL;
+      femu_ps_error_reset(&err);
+      if ((srv->ps_snapshots[cidx] && !ps) || !fs_staged || !femu_fault_clone(srv->fault_snapshots[cidx], &faults) || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
           femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
         femu_fault_destroy(faults);
+        femu_ps_scope_restore_free(ps);
         femu_rc_clear(rc_next);
         if (fs_staged) femu_btree_destroy(&fs_next);
         send_http1_json(srv, c, 500U, "Internal Server Error",
@@ -2137,6 +2160,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         return;
       }
       /* Cannot fail: `sidx` found this checkpoint under a valid name, and a restore only swaps the root. */
+      if (ps) femu_ps_scope_restore_commit(ps);
       femu_rc_clear(srv->remote_config);
       femu_fault_replace(srv->sessions, femu_slice_from_cstr("default"), faults);
       memcpy(srv->remote_config, rc_next, sizeof(rc_next));
@@ -2205,6 +2229,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         femu_fault_destroy(srv->fault_snapshots[cidx]);
         srv->fault_snapshots[cidx] = NULL;
         femu_rc_clear(srv->rc_snapshots[cidx]);
+        femu_ps_scope_snapshot_free(srv->ps_snapshots[cidx]);
+        srv->ps_snapshots[cidx] = NULL;
         femu_rtdb_snapshot_destroy(srv->rtdb_snapshots[cidx]);
         srv->rtdb_snapshots[cidx] = NULL;
         srv->snap_clock_valid[cidx] = false;

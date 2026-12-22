@@ -1796,7 +1796,7 @@ verify_kernel "femu_rtbrules_decisions_1" "native/rtdb/femu_rtdb_rules_decisions
 verify_kernel "femu_rtbrules_decisions_2" "native/rtdb/femu_rtdb_rules_decisions_scan.h" femu_rtdb_decision_callable femu_rtdb_decision_chain femu_rtdb_decision_grants
 verify_kernel "femu_rtbrules_datum_1" "native/rtdb/femu_rtdb_rules_datum_scan.h" node_text
 # rtbrest-c11
-verify_kernel "femu_rtdb_zr_server_profile_0" "native/rtdb/femu_rtdb_server_profile.h" port_profile port_token_capacity port_token_result port_copy_name
+verify_kernel "femu_rtdb_zr_server_profile_0" "native/rtdb/femu_rtdb_server_profile.h" port_scope_selected port_delete_suffix port_profile port_token_capacity port_token_result port_copy_name
 verify_kernel "femu_rtdb_zr_server_stream_0" "native/rtdb/femu_rtdb_server_stream.h" port_set_action port_child_action port_stream_action port_patch_effect port_member_slot port_patch_update
 verify_kernel "femu_rtdb_zr_server_stream_1" "native/rtdb/femu_rtdb_server_stream.h" port_patch_route port_observers
 verify_kernel "femu_rtdb_zr_server_dispatch_0" "native/rtdb/femu_rtdb_server_dispatch.h" port_begin_finish port_drain_action port_message_action port_upgrade port_route port_take_header

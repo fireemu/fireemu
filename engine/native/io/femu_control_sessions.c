@@ -292,7 +292,7 @@ static bool copy_sorted_set(const femu_slice_t *items, size_t count, char ***out
 }
 
 static uint16_t sessions_add(femu_session_registry_t *reg, const femu_session_request_t *request,
-                             const femu_services_t *services, char *message, size_t message_cap) {
+                             femu_services_t *services, char *message, size_t message_cap) {
   if (!request->has_project) return refuse(message, message_cap, 400U, "INVALID_ARGUMENT : project is required");
   femu_slice_t project = request->project;
   if (!valid_id(project)) {
@@ -368,19 +368,17 @@ static uint16_t sessions_add(femu_session_registry_t *reg, const femu_session_re
     session_release(&row);
     return refuse(message, message_cap, 500U, "INTERNAL");
   }
-  femu_appcheck_t *appcheck = services != NULL ? services->appcheck : NULL;
-  femu_appcheck_project_restore_t *prepared;
-  if (!femu_appcheck_prepare_session_transition(appcheck, project, &prepared)) {
-    session_release(&row);
-    return refuse(message, message_cap, 500U, "INTERNAL");
-  }
-  row.serial = ++reg->last_serial;
+  if (!services) row.serial = ++reg->last_serial;
   size_t at = 0U;
   while (at < reg->count && strcmp(reg->rows[at].name, row.name) < 0) at++;
   memmove(&reg->rows[at + 1U], &reg->rows[at], (reg->count - at) * sizeof(reg->rows[0]));
   reg->rows[at] = row;
   reg->count++;
-  femu_appcheck_commit_session_refresh(appcheck, prepared);
+  /* The staged reset needs the new bucket mappings and Auth store. Publish the serial only on success. */
+  if (services && femu_session_scope_reset(services, reg, name) != 200U) {
+    (void)femu_sessions_remove(reg, name);
+    return refuse(message, message_cap, 500U, "INTERNAL");
+  }
   return 200U;
 }
 
@@ -584,6 +582,14 @@ static bool read_string_list(femu_arena_t *arena, const femu_json_val_t *body, c
   return true;
 }
 
+static void reset_rtdb_scope(femu_server_t *srv, femu_slice_t project, bool deleting) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i] != NULL) {
+      femu_rtdb_server_reset_scope(srv->product_ctx[i], project, deleting);
+    }
+  }
+}
+
 static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
                            femu_session_registry_t *reg) {
   femu_arena_t *arena = &srv->scratch_arena;
@@ -615,6 +621,8 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
   uint16_t status = sessions_add(reg, &request, &srv->services, message, sizeof(message));
   if (status != 200U) return route_error(srv, reply, status, message);
   femu_ps_port_reset_scope(srv, &request.project);
+  reset_rtdb_scope(srv, request.project, false);
+  reply->notify_listeners = true;
   /* The answer repeats `buckets` as they were sent (order and repeats), the registry keeps the set. */
   size_t cap = 96U + 2U * (FEMU_SESSION_ID_MAX + 1U);
   for (size_t i = 0U; i < request.bucket_count; i++) cap = femu_u64_sat_add(cap, request.buckets[i].len + 3U);
@@ -1152,14 +1160,6 @@ static bool reply_no_snapshot(femu_server_t *srv, femu_server_route_reply_t *rep
   return route_error(srv, reply, 404U, message);
 }
 
-static void reset_rtdb_scope(femu_server_t *srv, femu_slice_t project) {
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
-    if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i] != NULL) {
-      femu_rtdb_server_reset_scope(srv->product_ctx[i], project);
-    }
-  }
-}
-
 static bool reply_session_reset(femu_server_t *srv, femu_server_route_reply_t *reply, femu_session_registry_t *reg,
                                 femu_slice_t session, const char *project) {
   uint16_t st = femu_session_scope_reset(&srv->services, reg, session);
@@ -1168,7 +1168,7 @@ static bool reply_session_reset(femu_server_t *srv, femu_server_route_reply_t *r
   femu_slice_t owner = femu_slice_from_cstr(project);
   femu_sessions_clear_plan(reg, session);
   femu_ps_port_reset_scope(srv, &owner);
-  reset_rtdb_scope(srv, owner);
+  reset_rtdb_scope(srv, owner, false);
   char body[96U + 4U * (FEMU_SESSION_ID_MAX + 1U)];
   (void)snprintf(body, sizeof(body), "{\"project\":\"%s\",\"reset\":true,\"scope\":\"project\",\"session\":\"%.*s\"}", project,
                  (int)session.len, (const char *)session.ptr);
@@ -1875,7 +1875,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
     (void)femu_services_clear_missing(&srv->services, project_copy);
     femu_services_auth_quota_drop_project(&srv->services, owner);
     femu_ps_port_reset_scope(srv, &owner);
-    reset_rtdb_scope(srv, owner);
+    reset_rtdb_scope(srv, owner, true);
     out_t o;
     (void)out_init(&o, &srv->scratch_arena, sizeof(body));
     (void)snprintf(body, sizeof(body), "{\"deleted\":true,\"project\":\"%s\",\"session\":\"%.*s\"}", project_copy,

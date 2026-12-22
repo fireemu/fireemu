@@ -81,6 +81,9 @@ typedef struct {
 bool femu_session_store_enter(femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_session_store_scope_t *scope);
 void femu_session_store_leave(femu_services_t *svc, femu_session_store_scope_t *scope);
 
+/* Predicate for default reset, capture and restore. The context is the live services instance. */
+bool femu_session_default_owns(void *ctx, femu_slice_t project);
+
 /* Whether `project` is a registered session other than the daemon's. */
 bool femu_session_is_named(const femu_services_t *svc, femu_slice_t project);
 

@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "femu_appcheck.h"
+#include "femu_firestore_admin.h"
 #include "femu_auth_internal.h"
 #include "femu_auth_text_scan.h"
 #include "femu_crypto.h"
@@ -376,6 +377,14 @@ static uint16_t scope_project(const femu_session_registry_t *reg, femu_slice_t s
   return status;
 }
 
+bool femu_session_default_owns(void *ctx, femu_slice_t project) {
+  return !femu_session_is_named(ctx, project);
+}
+
+static bool scope_owns_project(void *ctx, femu_slice_t project) {
+  return femu_slice_eq(*(const femu_slice_t *)ctx, project);
+}
+
 uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session) {
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
@@ -386,6 +395,7 @@ uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t 
     femu_appcheck_project_restore_destroy(appcheck);
     return 500U;
   }
+  femu_fs_admin_reset(svc->fs_admin, scope_owns_project, &project);
   femu_fs_timeline_replace(svc, &project, NULL);
   femu_appcheck_commit_session_refresh(svc->appcheck, appcheck);
   (void)femu_sessions_advance(reg, session);
@@ -412,10 +422,6 @@ uint64_t femu_session_snapshots_bytes(const femu_session_snapshots_t *snaps) {
   uint64_t total = 0U;
   for (size_t i = 0U; i < snaps->count; i++) total = scope_bytes_add(total, femu_session_snap_bytes(snaps->items[i]));
   return total;
-}
-
-static bool pubsub_owns_project(void *ctx, femu_slice_t project) {
-  return femu_slice_eq(*(const femu_slice_t *)ctx, project);
 }
 
 uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session,
@@ -477,7 +483,7 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
   ok = ok && femu_appcheck_capture_project(svc->appcheck, project, &snap->appcheck);
   if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_appcheck_project_snapshot_bytes(snap->appcheck));
   if (ok && pubsub != NULL) {
-    snap->pubsub = femu_ps_registry_capture_scope(pubsub, pubsub_owns_project, &project, ps_error);
+    snap->pubsub = femu_ps_registry_capture_scope(pubsub, scope_owns_project, &project, ps_error);
     ok = snap->pubsub != NULL;
     if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_ps_scope_snapshot_retained_bytes(snap->pubsub));
   }
@@ -532,7 +538,7 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
   if (action == SCOPE_CLOSED_PUBSUB) {
     (void)femu_ps_fail(ps_error, FEMU_PS_FAILED_PRECONDITION, "the Pub/Sub listener is closed");
   } else if (action == SCOPE_PREPARE_PUBSUB) {
-    prepared = femu_ps_registry_prepare_scope_restore(pubsub, snap->pubsub, pubsub_owns_project, &project, ps_error);
+    prepared = femu_ps_registry_prepare_scope_restore(pubsub, snap->pubsub, scope_owns_project, &project, ps_error);
   }
   femu_fault_plan_t *faults = NULL;
   if ((action != SCOPE_NO_PUBSUB && prepared == NULL) || !femu_fault_clone(snap->faults, &faults) ||
@@ -586,6 +592,7 @@ uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t
     femu_appcheck_project_restore_destroy(appcheck);
     return 500U;
   }
+  femu_fs_admin_reset(svc->fs_admin, scope_owns_project, &project);
   femu_fs_timeline_replace(svc, &project, NULL);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   return femu_sessions_remove(reg, session);

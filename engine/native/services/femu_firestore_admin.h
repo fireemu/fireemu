@@ -89,7 +89,7 @@ void femu_fs_admin_destroy(femu_fs_admin_t *admin);
 void femu_fs_admin_set_deleted_id_cooldown(femu_services_t *svc, int64_t seconds);
 
 /* Forgets what requests created (databases, indexes, operations); the configured index files and the cooldown stay. */
-void femu_fs_admin_reset(femu_fs_admin_t *admin);
+void femu_fs_admin_reset(femu_fs_admin_t *a, bool (*includes)(void *, femu_slice_t), void *ctx);
 
 /* Optional pre-commit hook (used by gRPC adapter to pre-encode protobuf + allocate the gRPC frame
  * before managed operations publish state). Returning false aborts the staged mutation with INTERNAL. */

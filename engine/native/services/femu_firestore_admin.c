@@ -318,16 +318,39 @@ static void fsa_ttl_drop(femu_fs_ttl_catalog_t **link) {
   free(old);
 }
 
-void femu_fs_admin_reset(femu_fs_admin_t *a) {
+void femu_fs_admin_reset(femu_fs_admin_t *a, bool (*includes)(void *, femu_slice_t), void *ctx) {
   if (a == NULL) return;
-  for (size_t i = 0U; i < a->op_count; i++) fsa_op_free(&a->ops[i]);
-  for (size_t i = 0U; i < a->index_count; i++) fsa_def_free(&a->indexes[i].def);
-  while (a->fields) {
-    fsa_override_t *p = a->fields;
-    a->fields = p->next;
-    fsa_override_free(p);
+  /* Compact each owning array in order. Only the retained prefix owns payloads after this pass. */
+#define SELECTED(row) (!includes || includes(ctx, femu_slice_from_cstr((row).project)))
+#define FILTER(rows, count, release) do { \
+    size_t kept = 0U; \
+    for (size_t i = 0U; i < a->count; i++) { \
+      if (SELECTED(a->rows[i])) { release; } \
+      else a->rows[kept++] = a->rows[i]; \
+    } \
+    a->count = kept; \
+  } while (0)
+  FILTER(dbs, db_count, (void)0);
+  FILTER(deleted, deleted_count, (void)0);
+  FILTER(ops, op_count, fsa_op_free(&a->ops[i]));
+  FILTER(indexes, index_count, fsa_def_free(&a->indexes[i].def));
+  FILTER(withdrawn, withdrawn_count, (void)0);
+  FILTER(dropped, dropped_count, (void)0);
+  FILTER(bucket_owners, bucket_owner_count, (void)0);
+#undef FILTER
+  for (fsa_override_t **link = &a->fields; *link;) {
+    fsa_override_t *p = *link;
+    if (SELECTED(*p)) {
+      *link = p->next;
+      fsa_override_free(p);
+    } else link = &p->next;
   }
-  while (a->ttl) fsa_ttl_drop(&a->ttl);
+  for (femu_fs_ttl_catalog_t **link = &a->ttl; *link;) {
+    if (SELECTED(**link)) fsa_ttl_drop(link);
+    else link = &(*link)->next;
+  }
+#undef SELECTED
+  if (includes) return;
   free(a->dbs);
   free(a->deleted);
   free(a->ops);
@@ -359,7 +382,7 @@ static void fsa_overrides_free(femu_fs_field_override_t *o, size_t n) {
 
 void femu_fs_admin_destroy(femu_fs_admin_t *a) {
   if (a == NULL) return;
-  femu_fs_admin_reset(a);
+  femu_fs_admin_reset(a, NULL, NULL);
   for (size_t i = 0U; i < a->configured_count; i++) {
     for (size_t k = 0U; k < a->configured[i].count; k++) fsa_def_free(&a->configured[i].defs[k]);
     free(a->configured[i].defs);

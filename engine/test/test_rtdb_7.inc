@@ -1855,7 +1855,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_reset_cascade(void) {
     int writer_fd = rt_ws_dial(&srv, k_disconnect, &writer);
     si_peer_reset(&srv, listener.index, listener_fd);
     if (mode == RESET) {
-      femu_rtdb_server_reset_scope(ctx, project);
+      femu_rtdb_server_reset_scope(ctx, project, false);
     } else {
       CHECK(femu_rtdb_server_snapshot_restore(ctx, snap, mode == RESTORE_PROJECT ? &project : NULL));
     }

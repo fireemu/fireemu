@@ -1,0 +1,4 @@
+Action: Reset, Restore, Create, Delete
+Target: Default, Named
+Namespace: Bare, Suffix
+IF [Target] = "Default" THEN [Action] <> "Create" AND [Action] <> "Delete";

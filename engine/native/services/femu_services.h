@@ -473,6 +473,7 @@ typedef struct {
   uint64_t snap_uid_seq[FEMU_BTREE_MAX_SNAPSHOTS];
   uint64_t snap_oob_seq[FEMU_BTREE_MAX_SNAPSHOTS];
   uint64_t snap_storage_gen[FEMU_BTREE_MAX_SNAPSHOTS];
+  struct femu_rules_snapshot *snap_rules[FEMU_BTREE_MAX_SNAPSHOTS];
   femu_fs_timeline_t *snap_fs_timelines[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t jwt_secret_buf[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
