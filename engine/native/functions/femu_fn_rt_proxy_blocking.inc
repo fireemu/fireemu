@@ -766,9 +766,9 @@ static bool rt_peer_address(const femu_conn_t *c, char *out, size_t cap) {
   struct sockaddr_storage peer = {0};
   socklen_t len = (socklen_t)sizeof(peer);
   if (getpeername(c->fd, (struct sockaddr *)&peer, &len) != 0) return false;
-  if (peer.ss_family == AF_INET && len >= sizeof(struct sockaddr_in))
+  if (peer.ss_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in))
     return inet_ntop(AF_INET, &((struct sockaddr_in *)&peer)->sin_addr, out, (socklen_t)cap) != NULL;
-  if (peer.ss_family == AF_INET6 && len >= sizeof(struct sockaddr_in6))
+  if (peer.ss_family == AF_INET6 && len >= (socklen_t)sizeof(struct sockaddr_in6))
     return inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&peer)->sin6_addr, out, (socklen_t)cap) != NULL;
   return false;
 }

@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.7] - 2026-12-22
+
+### Fixed
+
+- Cloud Functions (Windows/MinGW): cast `sizeof(struct sockaddr_in)` / `sizeof(struct sockaddr_in6)` to `socklen_t` in `rt_peer_address` to fix `-Werror=sign-compare` on `win32-x64` release builds (includes all changes from `1.0.0-rc.6`, which was not published).
+
 ## [1.0.0-rc.6] - 2026-12-22
 
 ### Added
