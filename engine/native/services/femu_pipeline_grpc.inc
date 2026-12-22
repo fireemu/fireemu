@@ -229,40 +229,6 @@ bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, si
   return true;
 }
 
-/* Strict gRPC admits only the exact recorded 65-field request, apart from its database. */
-static bool fs_pg_recorded_width(femu_slice_t json, femu_arena_t *arena, bool *recorded) {
-  *recorded = false;
-  femu_json_val_t root;
-  femu_json_err_t parsed = femu_json_parse(json, arena, &root);
-  if (parsed != FEMU_JSON_OK) return parsed != FEMU_JSON_ERR_OOM;
-  const femu_json_val_t *structured = femu_json_object_get(&root, femu_slice_from_cstr("structuredPipeline"));
-  const femu_json_val_t *pipeline = femu_json_object_get(structured, femu_slice_from_cstr("pipeline"));
-  const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
-  bool stages_array = stages && stages->kind == FEMU_JSON_ARRAY;
-  if (!femu_pg_exact_array(stages != NULL, stages_array, stages_array ? stages->u.array_val.count : 0U, 2U)) return true;
-  const femu_json_val_t *source_args = femu_json_object_get(&stages->u.array_val.items[0], femu_slice_from_cstr("args"));
-  bool source_args_array = source_args && source_args->kind == FEMU_JSON_ARRAY;
-  if (!femu_pg_exact_array(source_args != NULL, source_args_array, source_args_array ? source_args->u.array_val.count : 0U, 1U)) return true;
-  const femu_json_val_t *ref = femu_json_object_get(&source_args->u.array_val.items[0], femu_slice_from_cstr("referenceValue"));
-  if (!ref || ref->kind != FEMU_JSON_STRING || !femu_slice_eq(ref->u.str_val, femu_slice_from_cstr("/wide"))) return true;
-  const femu_json_val_t *args = femu_json_object_get(&stages->u.array_val.items[1], femu_slice_from_cstr("args"));
-  bool args_array = args && args->kind == FEMU_JSON_ARRAY;
-  if (!femu_pg_exact_array(args != NULL, args_array, args_array ? args->u.array_val.count : 0U, 1U)) return true;
-  const femu_json_val_t *map = femu_json_object_get(&args->u.array_val.items[0], femu_slice_from_cstr("mapValue"));
-  const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
-  if (!fields || fields->kind != FEMU_JSON_OBJECT || fields->u.object_val.count != 65U) return true;
-  for (size_t i = 0U; i < 65U; i++) {
-    char name[4] = {'a', (char)('0' + i / 10U), (char)('0' + i % 10U), 0};
-    const femu_json_val_t *entry = femu_json_object_get(fields, femu_slice_from_cstr(name));
-    const femu_json_val_t *field = femu_json_object_get(entry, femu_slice_from_cstr("fieldReferenceValue"));
-    bool object = entry && entry->kind == FEMU_JSON_OBJECT, string = field && field->kind == FEMU_JSON_STRING;
-    if (!femu_pg_recorded_entry(object, object ? entry->u.object_val.count : 0U, string,
-                                string && femu_slice_eq(field->u.str_val, femu_slice_from_cstr("i")))) return true;
-  }
-  *recorded = true;
-  return true;
-}
-
 static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const femu_cel_auth_t *auth, bool admin,
     femu_i128_t now, femu_arena_t *arena, uint32_t *status, const char **message, femu_grpc_producer_t **out_producer) {
   femu_grpc_producer_t *producer = NULL;
@@ -288,7 +254,22 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   while (pos < structured.len) {
     if (!grpc_pb_next_field(structured, &pos, &f)) goto invalid;
     if (femu_pg_subfield(f.number, f.wire_type, 1U)) pipeline = f.bytes;
-    else goto unsupported;
+    else if (f.number == 2U && f.wire_type == 2U) {
+      uint32_t at = 0U;
+      grpc_pb_field_t entry;
+      while (at < f.bytes.len) {
+        if (!grpc_pb_next_field(f.bytes, &at, &entry)) goto invalid;
+        if (entry.number != 1U || entry.wire_type != 2U) continue;
+        if (femu_slice_eq(entry.bytes, femu_slice_from_cstr("explainOptions")) ||
+            femu_slice_eq(entry.bytes, femu_slice_from_cstr("explain_options")) ||
+            femu_slice_eq(entry.bytes, femu_slice_from_cstr("explain"))) {
+          *status = FEMU_GRPC_UNIMPLEMENTED;
+          *message = "explainOptions is not supported on ExecutePipeline";
+          return;
+        }
+      }
+      goto unsupported;
+    } else goto unsupported;
   }
   if (!pipeline.ptr) goto invalid;
   femu_slice_t proj, db;
@@ -313,11 +294,8 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     return;
   }
   if (commit_error) {
-    bool strict = commit_error == 3U;
-    *status = strict ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INVALID_ARGUMENT;
-    *message = strict
-                   ? "auto_commit_transaction requires a transaction or new_transaction consistency selector; production has not refused a request of this shape with this text, so this refusal is not observed locally"
-                   : "auto_commit_transaction requires a transaction or new_transaction consistency selector";
+    *status = FEMU_GRPC_INVALID_ARGUMENT;
+    *message = "auto_commit_transaction requires a transaction or new_transaction consistency selector";
     return;
   }
   svc_buf_t request; sbuf_init(&request, arena, 256U);
@@ -325,7 +303,7 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     bool out_of_memory = request.oom || arena->allocation_failed;
     sbuf_free(&request);
     if (out_of_memory) goto oom;
-    goto unsupported;
+    goto invalid;
   }
   femu_slice_t json;
   if (!sbuf_finish_arena(&request, &json)) goto oom;
@@ -350,8 +328,8 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   }
   /* Preserve the static diagnostic identity for trailers only after the shared admission checks. */
   if (femu_pg_empty_result(http_status, pipeline.len)) {
-    *status = http_status == 501U ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INVALID_ARGUMENT;
-    *message = http_status == 501U ? kPipelineEmptyStrict : kPipelineEmptyEmulator;
+    *status = FEMU_GRPC_INVALID_ARGUMENT;
+    *message = kPipelineEmptyEmulator;
     femu_grpc_producer_free(producer);
     return;
   }
@@ -361,32 +339,16 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   const femu_json_val_t *error = femu_json_object_get(&root.u.array_val.items[0], femu_slice_from_cstr("error"));
   const femu_json_val_t *text = femu_json_object_get(error, femu_slice_from_cstr("message"));
   if (!text || text->kind != FEMU_JSON_STRING) goto unsupported;
-  static const char width_prefix[] = "The 'select(...)' stage is limited to ";
-  bool width_refusal = svc->profile.kind == FEMU_PROFILE_STRICT && http_status == 400U &&
-      text->u.str_val.len >= sizeof(width_prefix) - 1U &&
-      memcmp(text->u.str_val.ptr, width_prefix, sizeof(width_prefix) - 1U) == 0;
-  bool recorded_width = false;
-  if (width_refusal && !fs_pg_recorded_width(json, arena, &recorded_width)) goto oom;
-  bool unrecorded_width = width_refusal && !recorded_width;
-  const char *suffix = "; production has not refused a request of this shape with this text, so this refusal is not observed locally";
-  size_t extra = unrecorded_width ? strlen(suffix) : 0U;
   const char *visible = femu_visible_text(arena, text->u.str_val);
-  size_t visible_len = strlen(visible);
-  size_t copy_size = (size_t)femu_pg_text_size(visible_len, extra, SIZE_MAX);
-  if (arena->allocation_failed || !copy_size) goto oom;
-  char *copy = femu_arena_alloc(arena, copy_size);
-  if (!copy) goto oom;
-  memcpy(copy, visible, visible_len);
-  if (extra) memcpy(copy + visible_len, suffix, extra);
-  copy[copy_size - 1U] = 0;
-  *status = femu_pg_status(http_status, unrecorded_width);
+  if (arena->allocation_failed) goto oom;
+  *status = femu_pg_status(http_status, false);
   if (producer->admission != FEMU_SVC_OK) {
     /* The response text now lives in the request arena. Preserve the original gRPC status,
      * including FAILED_PRECONDITION, which shares HTTP 400 with INVALID_ARGUMENT. */
     const char *unused;
     *status = svc_err_to_grpc_code(svc, producer->admission, &unused);
   }
-  *message = copy;
+  *message = visible;
   femu_grpc_producer_free(producer);
   return;
 invalid:

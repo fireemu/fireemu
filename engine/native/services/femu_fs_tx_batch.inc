@@ -2404,9 +2404,11 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
 
       bool tf_oom = false;
       const char *problem = NULL;
+      femu_timestamp_t request_ts = commit_ts;
+      request_ts.nanos = femu_fs_request_nanos(commit_ts.nanos, svc->profile.kind == FEMU_PROFILE_EMULATOR);
       if (!apply_field_transforms_ast(op->transforms,
                                       op->transform_count,
-                                      commit_ts,
+                                      request_ts,
                                       &merged,
                                       arena,
                                       &staged[i].transform_results,

@@ -158,8 +158,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_7_filter_keys(void) {
 }
 
 /* A cursor at a numeric ID is a position before every string ID, whatever byte the string starts with. It does not bound
- * the stored keys, which are in byte order: `0doc` and `Adoc` are stored before `__id0__`. The strict profile takes only
- * a document's name as a cursor and refuses these. */
+ * the stored keys, which are in byte order: `0doc` and `Adoc` are stored before `__id0__`. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_7_numeric_cursor(void) {
   static const char *const k_ids[] = {"0doc", "Adoc", "adoc"};
   static const char *const k_numbers[] = {"-9223372036854775808", "-1", "0", "9223372036854775807"};
@@ -183,13 +182,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_7_numeric_cursor(void) {
                  "\"direction\":\"%s\"}],\"%s\":{\"before\":%s,\"values\":[{\"referenceValue\":\"" SF4_NAME "c/__id%s__\"}]}}}",
                  descending ? "DESCENDING" : "ASCENDING", start ? "startAt" : "endAt", before ? "true" : "false", k_numbers[n]);
         uint16_t st = sf7_post(&c, ":runQuery", "owner", body, &rb);
-        if (st != (strict ? 400U : 200U)) fprintf(stderr, "strict %d: %u %.*s\n", strict, st, (int)rb.len, (const char *)rb.ptr);
-        CHECK(st == (strict ? 400U : 200U));
-        if (strict) {
-          /* Descending order needs an index of its own, whose absence is reported first. */
-          CHECK(descending || fsc_has(rb, "Cursor __key__ value is not a document reference."));
+        if (strict && descending) {
+          CHECK(st == 400U && fsc_has(rb, "index"));
           continue;
         }
+        CHECK(st == 200U);
         size_t want = start != descending ? IDS : 0U;
         size_t got = fsc_count(rb, "\"name\":\"");
         if (got != want) fprintf(stderr, "strict %d number %s bits %d: %zu documents, not %zu\n", strict, k_numbers[n], bits, got, want);

@@ -3259,7 +3259,8 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   bool production_scope = srv_grpc_production_scope(c->product_port != 0U, srv->services.profile.kind == FEMU_PROFILE_STRICT,
                                                     srv->services.profile.enforce_limits);
   bool sent;
-  if (production_scope) {
+  /* Commit the streaming RPC before reporting a refusal. A trailers-only response lets the SDK retry it. */
+  if (production_scope || !strcmp(st->path, "/google.firestore.v1.Firestore/ExecutePipeline")) {
     femu_slice_t initial;
     sent = femu_grpc_encode_response_headers(&srv->scratch_arena, st->sid, &initial) &&
            femu_grpc_encode_response_trailers_with_metadata(&srv->scratch_arena, st->sid, grpc_status,

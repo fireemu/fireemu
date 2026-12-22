@@ -85,6 +85,7 @@ femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now)
 #include "femu_partition_grpc.h"
 #include "femu_fs_create_collection_path.h"
 #include "femu_fs_document_name.h"
+#include "femu_order_key_decide.h"
 #include "femu_fs_batch_write.h"
 #include "femu_rtdb_rest.h"
 #include "femu_firestore_admin.h"
@@ -3754,7 +3755,11 @@ static const char *fs_doc_name_refusal(femu_arena_t *arena, femu_slice_t name, b
     bool collection = femu_fs_document_segment_is_collection(index);
     if (femu_tail_doc_name_coll_too_long(collection, seg.len, FEMU_MAX_ID_UTF8_BYTES))
       return "The key path element kind is longer than 1500 bytes.";
-    uint32_t fault = femu_svc_segment_fault(collection, quotable, rest, femu_firestore_validate_id(seg));
+    femu_path_err_t validation = femu_firestore_validate_id(seg);
+    uint64_t key;
+    if (!collection && validation == FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED && femu_ok_numeric_id(seg.ptr, seg.len, &key))
+      validation = FEMU_PATH_OK;
+    uint32_t fault = femu_svc_segment_fault(collection, quotable, rest, validation);
     if (fault == 1U) {
       return fs_fmt(arena, "Document name \"%.*s\" contains a collection id \"%.*s\" at index %zu.", name_len,
                     (const char *)name.ptr, (int)seg.len, (const char *)seg.ptr, seg_start);

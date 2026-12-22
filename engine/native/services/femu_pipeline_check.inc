@@ -75,8 +75,9 @@ static const char *fs_check_recorded_text(fs_check_t *c, femu_slice_t message) {
   return out;
 }
 
-/* Strict answers a refusal only where production was recorded giving it. */
+/* The REST compatibility envelope distinguishes recorded diagnostics. */
 static bool fs_check_refuse(fs_check_t *c, femu_slice_t message, femu_slice_t field) {
+  if (c->grpc) return fs_pipeline_invalid(c->svc, c->arena, message, field, false, c->status, c->reason, c->ct, c->out);
   const char *text = message.len && femu_svc_find(message.ptr, 0U, message.len, 0U) == message.len ? fs_check_recorded_text(c, message) : NULL;
   bool recorded = text && fs_shape_recorded(c->root, text, c->grpc);
   return fs_pipeline_invalid(c->svc, c->arena, message, field, !recorded, c->status, c->reason, c->ct, c->out);
@@ -293,7 +294,7 @@ static bool fs_check_select(fs_check_t *c, const femu_json_val_t *stages, const 
     char message[128];
     snprintf(message, sizeof(message), "The 'select(...)' stage is limited to 64 fields but this stage has %zu.", fields->u.object_val.count);
     return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(message), (femu_slice_t){0},
-                               !c->root || !fs_pipeline_width_recorded(fields, stages), c->status, c->reason, c->ct, c->out);
+                               !c->grpc && (!c->root || !fs_pipeline_width_recorded(fields, stages)), c->status, c->reason, c->ct, c->out);
   }
   if (c->strict && !fs_name_selection_recorded(fields))
     return fs_check_unsupported(c, "selecting __name__ as itself, other than alone, is not observed locally");
@@ -471,7 +472,7 @@ static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_s
     return fs_pipeline_error(c->svc, c->arena, message, (femu_slice_t){0}, true, NULL, c->status, c->reason, c->ct, c->out);
   }
   if (fs_stage_is(message, "An internal error occurred.")) return fs_pipeline_internal(c->status, c->reason, c->ct, c->out);
-  if (femu_check_unrecorded(c->strict, message.len >= 11U && !memcmp(message.ptr, "field path ", 11U),
+  if (!c->grpc && femu_check_unrecorded(c->strict, message.len >= 11U && !memcmp(message.ptr, "field path ", 11U),
                             fs_stage_is(op, "remove_fields"), message.len >= 10U && !memcmp(message.ptr, "function \"", 10U)))
     return fs_pipeline_error(c->svc, c->arena, message, (femu_slice_t){0}, true, "; this text is not observed locally",
                              c->status, c->reason, c->ct, c->out);
@@ -489,7 +490,7 @@ static bool fs_check_options(fs_check_t *c, const femu_json_val_t *step, const f
     for (size_t j = 0U; count == 1U && !variadic && !single && j < sizeof(unary) / sizeof(unary[0]); ++j)
       single = fs_stage_is(op->u.str_val, unary[j]);
     if (femu_check_option_arity(variadic, fs_stage_is(op->u.str_val, "aggregate"), single, count))
-      return fs_pipeline_option_refusal(c->svc, c->arena, bad, op, c->status, c->reason, c->ct, c->out);
+      return fs_pipeline_option_refusal(c->svc, c->arena, bad, op, c->grpc, c->status, c->reason, c->ct, c->out);
   }
   return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
 }
@@ -555,7 +556,7 @@ static bool fs_check_registry(fs_check_t *c, const femu_json_val_t *step) {
     femu_slice_t message;
     if (!fs_check_text(c, before, name, after, &message)) return fs_check_error(c, FEMU_SVC_ERR_OOM);
     if (error != 3U) return fs_check_unsupported(c, (const char *)message.ptr);
-    return fs_pipeline_error(c->svc, c->arena, message, (femu_slice_t){0}, c->strict, c->strict ? "; this text is not observed locally" : NULL,
+    return fs_pipeline_error(c->svc, c->arena, message, (femu_slice_t){0}, c->strict && !c->grpc, c->strict && !c->grpc ? "; this text is not observed locally" : NULL,
                              c->status, c->reason, c->ct, c->out);
   }
   if (!fs_stage_is(name, "sort") && !fs_stage_lookup(name)) {

@@ -29,8 +29,10 @@ static bool fs_source_path(fs_check_t *c, femu_slice_t path, bool collection) {
     bool kind = femu_fs_document_segment_is_collection(segments++);
     const char *what = kind ? "collection" : "resource";
     if (!id.len && i < path.len) empty = true;
+    uint64_t numeric_key;
+    bool reserved = collection && femu_fs_reserved_name(id.ptr, id.len) && (kind || !femu_ok_numeric_id(id.ptr, id.len, &numeric_key));
     problem = femu_src_segment(collection, empty, collection && femu_fs_dot_name(id.ptr, id.len),
-                               collection && femu_fs_reserved_name(id.ptr, id.len), id.len);
+                               reserved, id.len);
     if (problem == 1U)
       return fs_source_invalid(c, fs_fmt(c->arena, "Collection name \"%.*s\" lacks a %s id at index %zu.", n, s, what, units));
     if (problem == 2U)
@@ -184,8 +186,8 @@ static bool fs_source_registry(fs_check_t *c, const femu_json_val_t *stage, cons
     const char *msg = fs_fmt(c->arena, "stage \"%s\" takes %u argument(s), got %zu", database ? "database" : "collection",
                              database ? 0U : 1U, n);
     if (!msg) return fs_check_error(c, FEMU_SVC_ERR_OOM);
-    return fs_pipeline_error(c->svc, c->arena, femu_slice_from_cstr(msg), (femu_slice_t){0}, c->strict,
-        c->strict ? "; this text is not observed locally" : NULL, c->status, c->reason, c->ct, c->out);
+    return fs_pipeline_error(c->svc, c->arena, femu_slice_from_cstr(msg), (femu_slice_t){0}, c->strict && !c->grpc,
+        c->strict && !c->grpc ? "; this text is not observed locally" : NULL, c->status, c->reason, c->ct, c->out);
   }
   if (fs_pipeline_empty_options(stage, fs_jget(stage, "args") ? 2U : 1U)) return false;
   const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(stage, "options", NULL), false);
@@ -193,7 +195,7 @@ static bool fs_source_registry(fs_check_t *c, const femu_json_val_t *stage, cons
   if (!collection && !c->strict) return fs_check_unsupported(c, database ? "pipeline stage \"database\" is unsupported locally" :
       fs_stage_is(op->u.str_val, "documents") ? "pipeline stage \"documents\" is unsupported locally" :
                                               "pipeline stage \"collection_group\" is unsupported locally");
-  return fs_pipeline_option_refusal(c->svc, c->arena, bad, op, c->status, c->reason, c->ct, c->out);
+  return fs_pipeline_option_refusal(c->svc, c->arena, bad, op, c->grpc, c->status, c->reason, c->ct, c->out);
 }
 
 static bool fs_check_source(fs_check_t *c, const femu_json_val_t *stages, unsigned depth) {
