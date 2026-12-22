@@ -5109,6 +5109,7 @@ mod tests {
             caller_times: fireemu_adapter_http::CallerTimes::default(),
             token_acceptance: fireemu_core_auth::jwt::TokenAcceptance::default(),
             allow_unsigned_id_tokens: false,
+            allow_cross_project_id_tokens: false,
             control_token: None,
         });
         let database = Arc::new(Mutex::new(fireemu_adapter_database::rest::Database::new(
@@ -5528,6 +5529,7 @@ mod tests {
             caller_times: fireemu_adapter_http::CallerTimes::default(),
             token_acceptance: fireemu_core_auth::jwt::TokenAcceptance::default(),
             allow_unsigned_id_tokens: false,
+            allow_cross_project_id_tokens: false,
             control_token: None,
         });
         let endpoints = super::Endpoints {
@@ -6605,6 +6607,7 @@ mod tests {
                 caller_times: fireemu_adapter_http::CallerTimes::default(),
                 token_acceptance: fireemu_core_auth::jwt::TokenAcceptance::default(),
                 allow_unsigned_id_tokens: false,
+                allow_cross_project_id_tokens: false,
                 control_token: None,
             });
             (backend, storage)
@@ -7408,6 +7411,7 @@ mod tests {
             caller_times: fireemu_adapter_http::CallerTimes::default(),
             token_acceptance: fireemu_core_auth::jwt::TokenAcceptance::default(),
             allow_unsigned_id_tokens: false,
+            allow_cross_project_id_tokens: false,
             control_token: None,
         });
         let endpoints = super::Endpoints {
@@ -8159,6 +8163,7 @@ mod tests {
             caller_times: fireemu_adapter_http::CallerTimes::default(),
             token_acceptance: fireemu_core_auth::jwt::TokenAcceptance::default(),
             allow_unsigned_id_tokens: false,
+            allow_cross_project_id_tokens: false,
             control_token: None,
         });
         let database = Arc::new(Mutex::new(fireemu_adapter_database::rest::Database::new(

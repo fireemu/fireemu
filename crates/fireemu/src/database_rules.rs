@@ -41,6 +41,7 @@ pub(crate) fn credentials(cfg: &RuntimeConfig, registry: &Arc<AuthRegistry>) -> 
     let daemon_project = cfg.auth_project.clone();
     let strict = cfg.token_acceptance == TokenAcceptance::Verified;
     let any_mock_audience = !strict && cfg.auth_allow_unsigned_id_tokens;
+    let allow_cross_project = cfg.auth_allow_cross_project_id_tokens;
     Credentials {
         strict,
         id_tokens: Some(Arc::new(move |token: &str, instance: &str, now: i64| {
@@ -71,7 +72,11 @@ pub(crate) fn credentials(cfg: &RuntimeConfig, registry: &Arc<AuthRegistry>) -> 
                 return Some(decoded.payload_json);
             }
             let project = match &audience {
-                Some(audience) if unsigned_mock => audience,
+                Some(audience)
+                    if (unsigned_mock || allow_cross_project) && !audience.is_empty() =>
+                {
+                    audience
+                }
                 _ => project_of_instance(instance, &daemon_project),
             };
             let store = match tenant {

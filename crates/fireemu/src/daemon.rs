@@ -995,6 +995,7 @@ fn firestore_profile_settings(
             cfg.token_acceptance,
             cfg.auth_allow_unsigned_id_tokens,
         ))
+        .with_allow_cross_project_id_tokens(cfg.auth_allow_cross_project_id_tokens)
         .with_refusal_without_ruleset(cfg.refuse_without_ruleset)
         .with_end_user_transactions(cfg.end_user_transactions)
         .with_official_query_answers(cfg.profile.official_query_answers())

@@ -1036,6 +1036,10 @@ pub struct StorageState {
     /// `request.auth` built from its claims (owner ledger 1393). Only the token's admission
     /// follows it; every other answer stays the profile's.
     pub allow_unsigned_id_tokens: bool,
+    /// `auth.allowCrossProjectIdTokens`: whether ID tokens whose `aud` names another project
+    /// are accepted after verifying signature, issuer-audience match, expiry and revocation
+    /// against the token's own `aud` project.
+    pub allow_cross_project_id_tokens: bool,
     /// The run's control token, as [`crate::control::ControlState::control_token`] holds it.
     /// `PUT /internal/setRules` is the one privileged route on this port, and a browser
     /// request (one carrying `Origin` or any `Sec-Fetch-*` field) has to present it, exactly
@@ -2681,6 +2685,7 @@ impl StorageState {
             })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn principal_or_message(
         &self,
         authorization: Option<&str>,
@@ -2753,7 +2758,13 @@ impl StorageState {
         // 15.28.2, which never reads `aud`, and lets the mock-token check below bind the
         // token to its own audience.
         let foreign = aud != expected_rules_project;
-        if foreign && self.token_acceptance != TokenAcceptance::EmulatorMock {
+        if foreign
+            && self.token_acceptance != TokenAcceptance::EmulatorMock
+            && !self.allow_cross_project_id_tokens
+        {
+            return Err(PrincipalRefusal::ForeignAudience);
+        }
+        if foreign && self.allow_cross_project_id_tokens && aud.is_empty() {
             return Err(PrincipalRefusal::ForeignAudience);
         }
         let expected_rules_project = if foreign { aud } else { expected_rules_project };
@@ -2764,6 +2775,14 @@ impl StorageState {
             .and_then(fireemu_core_types::json::JsonValue::as_str)
             .map(str::to_owned);
         drop(parent);
+        let (owner_project, store_arc) = if foreign && self.allow_cross_project_id_tokens {
+            match self.auth.store_for(&expected_rules_project) {
+                Some(foreign_store) => (expected_rules_project.clone(), foreign_store),
+                None => (owner_project, store_arc),
+            }
+        } else {
+            (owner_project, store_arc)
+        };
         if tenant.is_some() && expected_rules_project != owner_project {
             return Err(
                 "invalid ID token: tenant claims require a registered project"

@@ -55,6 +55,7 @@ fn emulator_storage_state() -> StorageState {
         caller_times: fireemu_adapter_http::CallerTimes::default(),
         token_acceptance: TokenAcceptance::EmulatorMock,
         allow_unsigned_id_tokens: true,
+        allow_cross_project_id_tokens: false,
         control_token: None,
     }
 }

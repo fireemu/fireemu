@@ -50,6 +50,7 @@ fn state(acceptance: TokenAcceptance, allow_unsigned_id_tokens: bool) -> Storage
         caller_times: fireemu_adapter_http::CallerTimes::default(),
         token_acceptance: acceptance,
         allow_unsigned_id_tokens,
+        allow_cross_project_id_tokens: false,
         control_token: None,
     }
 }
@@ -244,4 +245,33 @@ fn a_mock_token_of_an_unknown_tenant_is_refused_whatever_the_setting() {
             "setting {allow}"
         );
     }
+}
+
+#[test]
+fn strict_cross_project_id_token_opt_in_admits_foreign_audience() {
+    let foreign = token(
+        r#"{"alg":"none","type":"JWT"}"#,
+        &mock_payload("alice", "other-project"),
+        "",
+    );
+    let credential = format!("Firebase {foreign}");
+
+    // Default strict refuses foreign audience with 403.
+    let refusing = state(TokenAcceptance::Verified, true);
+    let (status, _) = read(&refusing, "alice", &credential);
+    assert_eq!(status, 403, "default strict must refuse foreign audience");
+
+    // With allow_cross_project_id_tokens = true, alice passes rules (404 = object missing, authorized).
+    let mut allowing = state(TokenAcceptance::Verified, true);
+    allowing.allow_cross_project_id_tokens = true;
+    let (status, _) = read(&allowing, "alice", &credential);
+    assert_eq!(
+        status, 404,
+        "allowCrossProjectIdTokens must authorize alice on Storage"
+    );
+    let (status, _) = read(&allowing, "bob", &credential);
+    assert_eq!(
+        status, 403,
+        "Storage rules must still deny bob's object to alice"
+    );
 }

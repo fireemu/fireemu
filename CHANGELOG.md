@@ -8,6 +8,16 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.8] - 2026-12-22
+
+### Added
+
+- Add opt-in `auth.allowCrossProjectIdTokens` (`fireemu.toml`) and `FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS=true` (default `false`) to allow ID tokens whose `aud` names another project on Firestore, Cloud Storage, and Realtime Database Security Rules surfaces under `strict` while still verifying signature, issuer-audience consistency, expiry, and revocation against the token's own `aud` project.
+
+### Fixed
+
+- Firestore reference ordering: canonical `__id<i64>__` numeric ID sentinel segments now sort before all string document IDs in signed `i64` order (`cmp_reference`, `DocumentPath::cmp_reference`, `DocumentPath::cmp_resource_name`), fixing Admin SDK `recursiveDelete()` collection scans so documents starting with digits or uppercase letters are not skipped.
+
 ## [0.80.7] - 2026-12-21
 
 ### Fixed

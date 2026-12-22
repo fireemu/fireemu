@@ -470,6 +470,10 @@ pub struct RulesEnforcer {
     /// verify is admitted as a mock token. `None` keeps the profile's default (the emulator
     /// profile admits them, `strict` does not).
     unsigned_id_tokens: Option<bool>,
+    /// `auth.allowCrossProjectIdTokens`: whether ID tokens whose `aud` names another project
+    /// are accepted after verifying signature, issuer-audience match, expiry and revocation
+    /// against the token's own `aud` project.
+    allow_cross_project_id_tokens: bool,
     /// Whether a client request is refused while its database has no ruleset: production
     /// refuses every client request without a `cloud.firestore` release (the `strict`
     /// profile); the official emulator allows everything (the `emulator` profile).
@@ -542,6 +546,7 @@ impl RulesEnforcer {
             registry: None,
             acceptance: TokenAcceptance::default(),
             unsigned_id_tokens: None,
+            allow_cross_project_id_tokens: false,
             refuse_without_ruleset: false,
             end_user_transactions: true,
             official_query_answers: true,
@@ -887,6 +892,14 @@ impl RulesEnforcer {
         self
     }
 
+    /// Sets `auth.allowCrossProjectIdTokens`: whether ID tokens whose `aud` names another
+    /// project are accepted after verifying against the token's own `aud` project.
+    #[must_use]
+    pub const fn with_allow_cross_project_id_tokens(mut self, allow: bool) -> Self {
+        self.allow_cross_project_id_tokens = allow;
+        self
+    }
+
     /// Sets the profile's acceptance and `auth.allowUnsignedIdTokens` together, so neither
     /// falls back to a default: the construction the daemon uses for its Firestore enforcer.
     #[must_use]
@@ -977,6 +990,7 @@ impl RulesEnforcer {
         self.principal_from_authorization_with_project(value, Some(expected_project))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn principal_from_authorization_with_project(
         &self,
         value: Option<&str>,
@@ -1050,7 +1064,12 @@ impl RulesEnforcer {
             .lock()
             .map_err(|_| Status::internal("auth store lock poisoned"))?;
         let policy = self.token_policy();
-        let verified = match (self.token_semantics, expected_project) {
+        let effective_expected = if self.allow_cross_project_id_tokens {
+            None
+        } else {
+            expected_project
+        };
+        let verified = match (self.token_semantics, effective_expected) {
             // Firestore does not look a token's tenant up (AUTH-FS-CROSS stage 1).
             (TokenSemantics::Firestore, _) if removed_tenant => {
                 verify_firestore_rules_token_of_removed_tenant(
@@ -1058,12 +1077,12 @@ impl RulesEnforcer {
                     &store,
                     now,
                     policy,
-                    expected_project,
+                    effective_expected,
                     removed_epochs.as_ref(),
                 )
             }
             (TokenSemantics::Firestore, _) => {
-                verify_firestore_rules_token(token, &store, now, policy, expected_project)
+                verify_firestore_rules_token(token, &store, now, policy, effective_expected)
             }
             (TokenSemantics::IdToken, Some(project)) => {
                 verify_rules_token_for_project(token, &store, now, policy, project)
@@ -1088,6 +1107,16 @@ impl RulesEnforcer {
 
     /// Whether a user token is for `project`, refused in this enforcer's profile's shape.
     pub fn check_audience(&self, principal: &Principal, project: &str) -> Result<(), Status> {
+        if self.allow_cross_project_id_tokens {
+            if let Principal::User(ctx) = principal {
+                if matches!(
+                    ctx.token.get("aud"),
+                    Some(fireemu_core_rules::value::RulesValue::String(aud)) if !aud.is_empty()
+                ) {
+                    return Ok(());
+                }
+            }
+        }
         audience_refusal(
             principal,
             project,

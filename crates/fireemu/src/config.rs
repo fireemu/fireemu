@@ -1424,6 +1424,11 @@ pub struct RuntimeConfig {
     /// tokens are verified as before, and a session that signs its own tokens
     /// (`auth.idTokenSigning: session-rsa`) admits no unsigned token.
     pub auth_allow_unsigned_id_tokens: bool,
+    /// Allow ID tokens whose `aud` names another project on Firestore, Storage and Realtime
+    /// Database Security Rules surfaces (`auth.allowCrossProjectIdTokens`, default false).
+    /// Signature, issuer-audience match, expiry and revocation are still verified against the
+    /// token's own `aud` project.
+    pub auth_allow_cross_project_id_tokens: bool,
     /// OIDC issuers whose signed ID tokens the strict profile verifies, each with its public
     /// JWK set (`auth.idpSigners`, AUTH-FEDERATION owner decision O4). No key is fetched from
     /// an issuer; without an entry, strict refuses the issuer's sign-ins.
@@ -2190,6 +2195,7 @@ impl Default for RuntimeConfig {
             auth_allow_unsigned_custom_tokens: true,
             auth_tenant_id_format: fireemu_adapter_http::identity_toolkit::TenantIdFormat::Readable,
             auth_allow_unsigned_id_tokens: true,
+            auth_allow_cross_project_id_tokens: false,
             auth_custom_token_signers: None,
             auth_idp_signers: None,
             auth_idp_assertions: IdpAssertionMode::Fixture,
@@ -2572,6 +2578,7 @@ pub const NOT_SECRET_CONFIG_KEYS: &[(&str, &str)] = &[
     ("storage.signedUrlKeys", "paths to public verification keys"),
     ("auth.allowUnsignedCustomTokens", "boolean switch"),
     ("auth.allowUnsignedIdTokens", "boolean switch"),
+    ("auth.allowCrossProjectIdTokens", "boolean switch"),
     ("auth.idTokenSigning", "signing mode name"),
     ("auth.forwardInboundCredentials", "boolean switch"),
     ("auth.requireClientApiKey", "boolean switch"),
@@ -2773,6 +2780,7 @@ impl RuntimeConfig {
             "auth.idTokenSigning" => Some(json!(match self.id_token_signing { fireemu_core_auth::jwt::SigningMode::UnsignedEmulator => "unsigned-emulator", fireemu_core_auth::jwt::SigningMode::SessionRsa => "session-rsa" })),
             "auth.apiKeys" => Some(json!(self.auth_api_keys)),
             "auth.requireClientApiKey" => Some(json!(self.auth_require_client_api_key)),
+            "auth.allowCrossProjectIdTokens" => Some(json!(self.auth_allow_cross_project_id_tokens)),
             "auth.customTokenSigners" => Some(json!(self.auth_custom_token_signers)),
             "auth.idpSigners" => Some(json!(self.auth_idp_signers)),
             "auth.authorizedDomains" => Some(json!(self.auth_authorized_domains)),
@@ -2892,7 +2900,7 @@ pub(crate) const FUNCTIONS_KEYS: [&str; 12] = [
 ];
 
 /// The keys of the `auth` section (spec/config/fireemu.schema.json).
-pub(crate) const AUTH_KEYS: [&str; 29] = [
+pub(crate) const AUTH_KEYS: [&str; 30] = [
     "enabled",
     "apiKeys",
     "requireClientApiKey",
@@ -2901,6 +2909,7 @@ pub(crate) const AUTH_KEYS: [&str; 29] = [
     "customTokenSigners",
     "allowUnsignedCustomTokens",
     "allowUnsignedIdTokens",
+    "allowCrossProjectIdTokens",
     "idpSigners",
     "idpAssertions",
     "providers",
@@ -6904,6 +6913,11 @@ impl RuntimeConfig {
                     ConfigError("auth.allowUnsignedIdTokens must be a boolean".to_owned())
                 })?;
             }
+            if let Some(value) = auth.get("allowCrossProjectIdTokens") {
+                cfg.auth_allow_cross_project_id_tokens = value.as_bool().ok_or_else(|| {
+                    ConfigError("auth.allowCrossProjectIdTokens must be a boolean".to_owned())
+                })?;
+            }
             if let Some(signers) = auth.get("customTokenSigners") {
                 let signers = signers.as_object().ok_or_else(|| {
                     ConfigError("auth.customTokenSigners must be an object".to_owned())
@@ -7468,6 +7482,7 @@ mod tests {
             ("auth.requireClientApiKey", json!(false), "default"),
             ("auth.allowUnsignedCustomTokens", json!(true), "default"),
             ("auth.allowUnsignedIdTokens", json!(true), "default"),
+            ("auth.allowCrossProjectIdTokens", json!(false), "default"),
             ("auth.customTokenSigners", json!(null), "unset"),
             ("auth.providers.oidc", json!(null), "unset"),
             ("auth.providers.saml", json!(null), "unset"),
@@ -8126,6 +8141,10 @@ mod tests {
                 (
                     "auth.allowUnsignedIdTokens",
                     json!(cfg.auth_allow_unsigned_id_tokens),
+                ),
+                (
+                    "auth.allowCrossProjectIdTokens",
+                    json!(cfg.auth_allow_cross_project_id_tokens),
                 ),
                 ("auth.totp.revealCodes", json!(cfg.auth_totp_reveal_codes)),
                 (

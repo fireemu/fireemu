@@ -82,6 +82,7 @@ fn state(acceptance: TokenAcceptance) -> (StorageState, Seen) {
         caller_times: fireemu_adapter_http::CallerTimes::default(),
         token_acceptance: acceptance,
         allow_unsigned_id_tokens: acceptance == TokenAcceptance::EmulatorMock,
+        allow_cross_project_id_tokens: false,
         control_token: Some("storage-test-control-token".to_owned()),
     };
     (state, seen)

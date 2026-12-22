@@ -283,3 +283,37 @@ fn strict_near_misses_get_the_same_refusal_whatever_the_setting() {
         assert_eq!(with.message(), without.message(), "{name}");
     }
 }
+
+#[test]
+fn strict_cross_project_id_token_opt_in_admits_foreign_audience_after_verification() {
+    let default_enforcer = enforcer(TokenAcceptance::Verified, Some(true));
+    let cross_enforcer =
+        enforcer(TokenAcceptance::Verified, Some(true)).with_allow_cross_project_id_tokens(true);
+    let foreign_tok = mock_user_token("alice");
+    let worker_project = "demo-worker-118";
+
+    // Default strict refuses a token whose `aud` is PROJECT when reading worker_project.
+    let principal = default_enforcer
+        .principal_from_authorization_for_project(Some(&format!("Bearer {foreign_tok}")), PROJECT)
+        .expect("valid for own project");
+    assert!(
+        default_enforcer
+            .check_audience(&principal, worker_project)
+            .is_err(),
+        "default strict must refuse cross-project audience"
+    );
+
+    // With auth.allowCrossProjectIdTokens = true, the same verified token is accepted for worker_project.
+    let principal = cross_enforcer
+        .principal_from_authorization_for_project(
+            Some(&format!("Bearer {foreign_tok}")),
+            worker_project,
+        )
+        .expect("verified against its own aud project");
+    assert!(
+        cross_enforcer
+            .check_audience(&principal, worker_project)
+            .is_ok(),
+        "allowCrossProjectIdTokens must admit cross-project audience"
+    );
+}
