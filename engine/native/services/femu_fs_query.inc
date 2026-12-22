@@ -1,6 +1,8 @@
 /* --- `StructuredQuery` Evaluator (Memcomparable Order Keys + Composite Filters + Cursors) --- */
 
 #include "femu_fs_query_decisions.h"
+#include "femu_order_key_decide.h"
+#include "femu_fsi_catalog_steps.h"
 #include "femu_fs_query_shape.h"
 #include "femu_fs_query_execution.h"
 #include "femu_fs_query_index.h"
@@ -24,6 +26,9 @@ _Static_assert(FEMU_CODEC_OK == 0 && FEMU_CODEC_ERR_OOM == 1, "Numeric twins dis
 _Static_assert(FEMU_MAX_VECTOR_DIMENSIONS == 2048 && FEMU_DIST_EUCLIDEAN == 1 && FEMU_DIST_COSINE == 2 && FEMU_DIST_DOT_PRODUCT == 3,
                "Nearest-neighbor validation follows the supported measures and dimension limit");
 
+/* Scratch space of the arena: a document of a scan, the keys of a list and the keys of one comparison, one in another. */
+enum { kFsDocCkpt = 0x46530001, kFsKeyListCkpt = 0x46530002, kFsKeyCkpt = 0x46530003 };
+
 static bool fs_val_is_nan(const femu_value_t *v) {
   return v != NULL && v->kind == FEMU_VAL_DOUBLE && isnan(v->u.double_val);
 }
@@ -33,12 +38,89 @@ static int fs_cmp_values_checked(const femu_value_t *a,
                                  femu_arena_t *arena,
                                  bool *io_oom) {
   femu_slice_t ka, kb;
+  bool scratch = femu_arena_checkpoint(arena, kFsKeyCkpt);
   femu_codec_err_t ea = femu_encode_order_key(a, arena, &ka);
   femu_codec_err_t eb = ea == FEMU_CODEC_OK ? femu_encode_order_key(b, arena, &kb) : ea;
   uint32_t status = femu_fs_query_key_status(ea, eb);
+  int order = status == 1U ? femu_compare_order_keys(ka, kb) : 0;
+  if (scratch) (void)femu_arena_restore(arena, kFsKeyCkpt);
   if (status == 2U && io_oom != NULL) *io_oom = true;
-  if (status != 1U) return 0;
-  return femu_compare_order_keys(ka, kb);
+  return order;
+}
+
+/* --- One list of values looked up by many ---
+ * The values of the list are encoded once and sorted; each value looked up is encoded into scratch space that is given
+ * back at once. So N values against M take the memory of M keys and one more, not of N times M. */
+
+typedef struct {
+  femu_slice_t key;
+  size_t index; /* Its place in the list. */
+} fs_value_key_t;
+
+static int fs_value_key_cmp(const void *a, const void *b) {
+  const fs_value_key_t *x = (const fs_value_key_t *)a, *y = (const fs_value_key_t *)b;
+  int order = femu_compare_order_keys(x->key, y->key);
+  return order ? order : (x->index > y->index) - (x->index < y->index);
+}
+
+/* The keys of `values` by key and then place, or false when out of memory. A value without a key equals nothing and is
+ * left out; so, for a query, are null and NaN. */
+static bool fs_value_keys(const femu_value_t *values, size_t count, bool query, femu_arena_t *arena, fs_value_key_t **out,
+                          size_t *out_count) {
+  *out = NULL;
+  *out_count = 0U;
+  if (count == 0U) return true;
+  if (count > SIZE_MAX / sizeof(**out)) return false;
+  fs_value_key_t *keys = (fs_value_key_t *)femu_arena_alloc(arena, count * sizeof(*keys));
+  if (keys == NULL) return false;
+  size_t n = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    uint8_t rank = fs_val_type_rank(values[i].kind);
+    if (query && femu_fs_query_comparison(FEMU_QOP_EQUAL, rank, rank, fs_val_is_nan(&values[i])) != 2U) continue;
+    femu_codec_err_t error = femu_encode_order_key(&values[i], arena, &keys[n].key);
+    if (error == FEMU_CODEC_ERR_OOM) return false;
+    if (error == FEMU_CODEC_OK) keys[n++].index = i;
+  }
+  qsort(keys, n, sizeof(*keys), fs_value_key_cmp);
+  *out = keys;
+  *out_count = n;
+  return true;
+}
+
+/* The first of `keys` equal to `value`, or `count`. */
+static size_t fs_value_keys_find(const fs_value_key_t *keys, size_t count, const femu_value_t *value, femu_arena_t *arena,
+                                 bool *io_oom) {
+  if (count == 0U) return 0U;
+  femu_slice_t key;
+  bool scratch = femu_arena_checkpoint(arena, kFsKeyCkpt);
+  femu_codec_err_t error = femu_encode_order_key(value, arena, &key);
+  size_t found = count;
+  if (error == FEMU_CODEC_OK) {
+    size_t lo = 0U, hi = count, at = count / 2U;
+    while (lo < hi) at = femu_fsi_stable_slot(lo, hi, femu_compare_order_keys(keys[at].key, key) < 0 ? -1 : 1, false, &lo, &hi);
+    if (lo < count && femu_compare_order_keys(keys[lo].key, key) == 0) found = lo;
+  }
+  if (scratch) (void)femu_arena_restore(arena, kFsKeyCkpt);
+  if (error == FEMU_CODEC_ERR_OOM && io_oom != NULL) *io_oom = true;
+  return found;
+}
+
+/* Whether a query takes one of `values` for equal to one of `wanted`. */
+static bool fs_query_lists(const femu_value_t *values, size_t count, const femu_value_t *wanted, size_t wanted_count,
+                           femu_arena_t *arena, bool *io_oom) {
+  fs_value_key_t *keys;
+  size_t key_count;
+  bool oom = false, found = false;
+  bool scratch = femu_arena_checkpoint(arena, kFsKeyListCkpt);
+  if (!fs_value_keys(wanted, wanted_count, true, arena, &keys, &key_count)) oom = true;
+  for (size_t i = 0U; !oom && !found && key_count > 0U && i < count; i++) {
+    uint8_t rank = fs_val_type_rank(values[i].kind);
+    if (femu_fs_query_comparison(FEMU_QOP_EQUAL, rank, rank, fs_val_is_nan(&values[i])) != 2U) continue;
+    found = fs_value_keys_find(keys, key_count, &values[i], arena, &oom) < key_count;
+  }
+  if (scratch) (void)femu_arena_restore(arena, kFsKeyListCkpt);
+  if (oom && io_oom != NULL) *io_oom = true;
+  return found && !oom;
 }
 
 static bool fs_values_query_eq_checked(const femu_value_t *a,
@@ -111,21 +193,11 @@ static bool eval_query_filter_checked(const femu_fs_doc_t *doc,
         }
         case FEMU_QOP_ARRAY_CONTAINS: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          for (size_t i = 0U; i < fv->u.array_val.count; i++) {
-            bool m = fs_values_query_eq_checked(&fv->u.array_val.items[i], &f->value, arena, io_oom);
-            if (io_oom != NULL && *io_oom) return false;
-            if (m) return true;
-          }
-          return false;
+          return fs_query_lists(fv->u.array_val.items, fv->u.array_val.count, &f->value, 1U, arena, io_oom);
         }
         case FEMU_QOP_IN: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          for (size_t i = 0U; i < f->value.u.array_val.count; i++) {
-            bool m = fs_values_query_eq_checked(fv, &f->value.u.array_val.items[i], arena, io_oom);
-            if (io_oom != NULL && *io_oom) return false;
-            if (m) return true;
-          }
-          return false;
+          return fs_query_lists(fv, 1U, f->value.u.array_val.items, f->value.u.array_val.count, arena, io_oom);
         }
         case FEMU_QOP_NOT_IN: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
@@ -133,24 +205,13 @@ static bool eval_query_filter_checked(const femu_fs_doc_t *doc,
             /* A null candidate makes NOT_IN match nothing */
             if (f->value.u.array_val.items[i].kind == FEMU_VAL_NULL) return false;
           }
-          for (size_t i = 0U; i < f->value.u.array_val.count; i++) {
-            bool m = fs_values_query_eq_checked(fv, &f->value.u.array_val.items[i], arena, io_oom);
-            if (io_oom != NULL && *io_oom) return false;
-            if (m) return false;
-          }
-          return true;
+          bool m = fs_query_lists(fv, 1U, f->value.u.array_val.items, f->value.u.array_val.count, arena, io_oom);
+          return !m && !(io_oom != NULL && *io_oom);
         }
         case FEMU_QOP_ARRAY_CONTAINS_ANY: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          for (size_t i = 0U; i < fv->u.array_val.count; i++) {
-            for (size_t j = 0U; j < f->value.u.array_val.count; j++) {
-              bool m = fs_values_query_eq_checked(
-                  &fv->u.array_val.items[i], &f->value.u.array_val.items[j], arena, io_oom);
-              if (io_oom != NULL && *io_oom) return false;
-              if (m) return true;
-            }
-          }
-          return false;
+          return fs_query_lists(fv->u.array_val.items, fv->u.array_val.count, f->value.u.array_val.items,
+                                f->value.u.array_val.count, arena, io_oom);
         }
       }
     }
@@ -308,8 +369,7 @@ static bool cursor_allows_key(femu_slice_t doc_skey,
   return femu_fs_query_cursor_allows(c, is_start, before);
 }
 
-static bool query_scan_visit_cb(femu_slice_t key, femu_slice_t val, void *user_ctx) {
-  query_scan_ctx_t *ctx = (query_scan_ctx_t *)user_ctx;
+static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice_t val) {
   if (ctx->prefix_len) {
     /* The B-tree bounds already establish the exact collection prefix. */
     if (key.len <= ctx->prefix_len || memchr(key.ptr + ctx->prefix_len, '/', key.len - ctx->prefix_len)) return true;
@@ -384,6 +444,16 @@ static bool query_scan_visit_cb(femu_slice_t key, femu_slice_t val, void *user_c
   ctx->cands[ctx->count].composite_sort_key = skey;
   ctx->count++;
   return !ctx->natural || !ctx->q->has_limit || ctx->count < (uint64_t)ctx->q->offset + ctx->q->limit;
+}
+
+/* A document that is not a result gives back the memory it was decoded and compared in, so a scan holds its results only. */
+static bool query_scan_visit_cb(femu_slice_t key, femu_slice_t val, void *user_ctx) {
+  query_scan_ctx_t *ctx = (query_scan_ctx_t *)user_ctx;
+  size_t before = ctx->count;
+  bool scratch = femu_arena_checkpoint(ctx->arena, kFsDocCkpt);
+  bool more = query_scan_visit(ctx, key, val);
+  if (scratch && ctx->count == before) (void)femu_arena_restore(ctx->arena, kFsDocCkpt);
+  return more;
 }
 
 static int cmp_query_cand(const void *a, const void *b) {
@@ -476,146 +546,525 @@ static bool fs_composite_has_ambiguous_number(const femu_value_t *v, femu_arena_
   return false;
 }
 
+/* --- What a query proves of the documents it returns (reference `rules.rs` `abstract_resource`) ---
+ * The filter is taken one disjunct of its DNF at a time, by number, so no cross product is built. The atoms of a
+ * disjunct gather in a tree of field path segments, and the tree becomes the `resource.data` its rule is judged on. */
+
+/* One comparison a disjunct holds a field to. */
 typedef struct {
-  femu_cel_kv_t kvs[32];
-  femu_cel_val_t vals[32];
-  femu_value_t raw_vals[32];
-  bool conflicted[32];
-  size_t count;
-  size_t ambig_slots[4];
-  femu_cel_val_t ambig_alt0[4];
-  femu_cel_val_t ambig_alt1[4];
-  size_t ambig_count;
-  femu_slice_t exact_name;
-  bool exact_name_conflict;
-  bool oom;
-} query_eq_plan_t;
+  femu_slice_t field_path;
+  uint32_t form; /* What `femu_fs_query_proof_atom` makes of its operator. */
+  const femu_value_t *value;
+} fs_proof_atom_t;
 
-/* Collect top-level `field == value` constraints (and optional `__name__ == <doc_path>`) from a query branch */
-static void collect_query_eq_constraints(const femu_query_filter_t *f,
-                                         femu_arena_t *arena,
-                                         query_eq_plan_t *plan) {
-  if (f == NULL || plan->oom) return;
-  uint32_t op = f->kind == FEMU_FILTER_FIELD ? f->fop : f->kind == FEMU_FILTER_UNARY ? f->uop : 0U;
-  uint32_t action = femu_fs_query_constraint(f->kind, op);
-  if (action == 1U) {
+/* How many disjuncts `f` has (reference `dnf_of`). An empty `in` matches nothing and stays one unconstrained disjunct. */
+static uint64_t fs_proof_branches(const femu_query_filter_t *f) {
+  if (f == NULL) return 1U;
+  if (f->kind != FEMU_FILTER_AND && f->kind != FEMU_FILTER_OR) {
+    bool field = f->kind == FEMU_FILTER_FIELD, array = field && f->value.kind == FEMU_VAL_ARRAY;
+    uint64_t rows = femu_fs_query_leaf_rows(field, field ? f->fop : 0U, array, array ? f->value.u.array_val.count : 0U);
+    return rows == 0U ? 1U : rows;
+  }
+  uint64_t rows = f->kind == FEMU_FILTER_AND ? 1U : 0U;
+  for (size_t i = 0U; i < f->sub_count; i++) {
+    uint64_t child = fs_proof_branches(&f->subfilters[i]);
+    rows = f->kind == FEMU_FILTER_AND ? femu_fs_sat_mul_u64(rows, child) : femu_fs_sat_add_u64(rows, child);
+  }
+  return rows == 0U ? 1U : rows;
+}
+
+/* Appends the atoms of disjunct `branch` of `f` to `out`, which holds a leaf count of them. */
+static void fs_proof_atoms(const femu_query_filter_t *f, uint64_t branch, fs_proof_atom_t *out, size_t *count) {
+  if (f == NULL) return;
+  if (f->kind == FEMU_FILTER_AND || f->kind == FEMU_FILTER_OR) {
     for (size_t i = 0U; i < f->sub_count; i++) {
-      collect_query_eq_constraints(&f->subfilters[i], arena, plan);
-      if (plan->oom) return;
-    }
-    return;
-  }
-  femu_query_filter_t null_constraint;
-  if (action == 2U) {
-    /* Rules see the concrete null selected by IS_NULL (reference abstract_resource). */
-    null_constraint = *f;
-    null_constraint.kind = FEMU_FILTER_FIELD;
-    null_constraint.fop = FEMU_QOP_EQUAL;
-    null_constraint.value = (femu_value_t){.kind = FEMU_VAL_NULL};
-    f = &null_constraint;
-  }
-  if (action == 3U) {
-    /* An `in` makes its field one of the candidates (reference `rules.rs` `abstract_resource`, `RulesValue::OneOf`),
-     * and a comparison with them is decided only when every candidate answers the same (`eval.rs` `unanimous`). The
-     * proof here holds a field to one value, so only a list of one value (or of that value repeated) constrains it,
-     * as its equality does; any other list leaves the field undetermined. A `__name__` `in` names no exact document. */
-    if (f->value.kind != FEMU_VAL_ARRAY || f->value.u.array_val.count == 0U ||
-        (f->field_path.len > 0U && femu_fs_query_name(f->field_path.ptr, f->field_path.len))) {
-      return;
-    }
-    const femu_value_t *items = f->value.u.array_val.items;
-    for (size_t i = 1U; i < f->value.u.array_val.count; i++) {
-      bool same = fs_values_query_eq_checked(&items[0], &items[i], arena, &plan->oom);
-      if (plan->oom || !same) return;
-    }
-    femu_query_filter_t eq = *f;
-    eq.fop = FEMU_QOP_EQUAL;
-    eq.value = items[0];
-    collect_query_eq_constraints(&eq, arena, plan);
-    return;
-  }
-  if (action == 2U || action == 4U) {
-    if (f->field_path.len > 0U && femu_fs_query_name(f->field_path.ptr, f->field_path.len)) {
-      bool named = f->value.kind == FEMU_VAL_REFERENCE || f->value.kind == FEMU_VAL_STRING;
-      size_t bytes = named ? f->value.u.slice_val.len : 0U;
-      bool previous = plan->exact_name.len > 0U;
-      uint32_t binding = femu_fs_query_exact_name(f->value.kind, bytes, previous,
-                                                  previous && bytes > 0U && femu_slice_eq(plan->exact_name, f->value.u.slice_val));
-      if (binding == 2U) plan->exact_name_conflict = true;
-      if (binding == 1U) plan->exact_name = f->value.u.slice_val;
-      return;
-    }
-    /* Only top-level single-segment field equalities are placed directly in `PartialMap`.
-     * Decode backtick-quoted single segments so `` `owner` `` collides with `owner` and
-     * quoted names containing dots or hyphens (e.g. `` `tenant-id` ``) map to their key. */
-    femu_slice_t key_seg = f->field_path;
-    if (f->field_path.len != 0U) {
-      uint8_t seg_scratch[FS_PATH_SCRATCH];
-      size_t pos = 0U;
-      if (!fs_next_field_segment(f->field_path, &pos, seg_scratch, sizeof(seg_scratch), &key_seg, NULL)) return;
-      if (pos < f->field_path.len) return;
-      if (key_seg.ptr == seg_scratch) {
-        key_seg = femu_svc_arena_dup(arena, key_seg);
-        if (key_seg.ptr == NULL) {
-          plan->oom = true;
-          return;
-        }
-      }
-    }
-    for (size_t i = 0U; i < plan->count; i++) {
-      if (femu_slice_eq(plan->kvs[i].key, key_seg)) {
-        if (!plan->conflicted[i]) {
-          /* Identical null constraints agree even though a query equality to null matches no value. */
-          bool eq = (plan->raw_vals[i].kind == FEMU_VAL_NULL && f->value.kind == FEMU_VAL_NULL) ||
-                    fs_values_query_eq_checked(&plan->raw_vals[i], &f->value, arena, &plan->oom);
-          if (plan->oom) return;
-          if (!eq) {
-            plan->conflicted[i] = true;
-            plan->vals[i].kind = FEMU_CEL_VAL_SOFT_ERR;
-          }
-        }
+      uint64_t child = fs_proof_branches(&f->subfilters[i]);
+      if (f->kind == FEMU_FILTER_AND) {
+        fs_proof_atoms(&f->subfilters[i], branch % child, out, count);
+        branch /= child;
+      } else if (branch < child) {
+        fs_proof_atoms(&f->subfilters[i], branch, out, count);
         return;
-      }
-    }
-    if (plan->count >= 32U) return;
-
-    femu_cel_val_t alt0, alt1;
-    size_t idx = plan->count;
-    if ((f->value.kind == FEMU_VAL_ARRAY || f->value.kind == FEMU_VAL_MAP) &&
-        fs_composite_has_ambiguous_number(&f->value, arena, &plan->oom)) {
-      memset(&plan->vals[idx], 0, sizeof(plan->vals[idx]));
-      plan->vals[idx].kind = FEMU_CEL_VAL_SOFT_ERR;
-    } else if (plan->oom) {
-      return;
-    } else if (fs_number_cross_type_twin(&f->value, arena, &alt0, &alt1, &plan->oom)) {
-      if (plan->ambig_count < 4U) {
-        size_t a = plan->ambig_count++;
-        plan->ambig_slots[a] = idx;
-        plan->ambig_alt0[a] = alt0;
-        plan->ambig_alt1[a] = alt1;
-        plan->vals[idx] = alt0;
       } else {
-        memset(&plan->vals[idx], 0, sizeof(plan->vals[idx]));
-        plan->vals[idx].kind = FEMU_CEL_VAL_SOFT_ERR;
-      }
-    } else if (plan->oom) {
-      return;
-    } else {
-      if (!femu_cel_val_from_firestore(&f->value, arena, &plan->vals[idx])) {
-        plan->oom = true;
-        return;
+        branch -= child;
       }
     }
-    plan->raw_vals[idx] = f->value;
-    plan->kvs[idx].key = key_seg;
-    plan->kvs[idx].val = &plan->vals[idx];
-    plan->count++;
+    return;
+  }
+  bool field = f->kind == FEMU_FILTER_FIELD;
+  bool listed = field && f->value.kind == FEMU_VAL_ARRAY && f->value.u.array_val.count > 0U;
+  fs_proof_atom_t *atom = &out[(*count)++];
+  atom->field_path = f->field_path;
+  atom->form = femu_fs_query_proof_atom(f->kind, field ? f->fop : (uint32_t)f->uop, listed);
+  atom->value = femu_fs_query_proof_expands(atom->form) ? &f->value.u.array_val.items[branch] : &f->value;
+}
+
+typedef struct fs_proof_item {
+  uint32_t form;
+  const femu_value_t *value;
+  struct fs_proof_item *next;
+} fs_proof_item_t;
+
+/* A field of the documents, or a map on the way to one. */
+typedef struct fs_proof_node {
+  femu_slice_t key;
+  struct fs_proof_node *first, *last, *next;
+  size_t children;
+  const femu_value_t *exact;
+  bool conflicted; /* Equal to two values, which no document is. */
+  fs_proof_item_t *items;
+} fs_proof_node_t;
+
+/* A number the documents may hold as an integer or as a double: the proof answers for each. `only_alt` leaves the
+ * value as it is unless its alternative is taken. */
+typedef struct {
+  femu_cel_val_t *slot;
+  femu_cel_val_t primary, alternative;
+  bool only_alt;
+} fs_proof_twin_t;
+
+enum { FS_PROOF_TWINS = 4 };
+
+typedef struct {
+  femu_arena_t *arena;
+  fs_proof_twin_t twins[FS_PROOF_TWINS];
+  size_t twin_count;
+  bool oom;
+} fs_proof_t;
+
+/* The node of `path` under `root`, created with every map above it. NULL for the document name, which is no field, when out
+ * of memory, or when the path does not decode, which leaves the field out of the proof. */
+static fs_proof_node_t *fs_proof_field(fs_proof_t *proof, fs_proof_node_t *root, femu_slice_t path) {
+  if (femu_fs_query_name(path.ptr, path.len)) return NULL;
+  uint8_t scratch[FS_PATH_SCRATCH];
+  size_t pos = 0U;
+  fs_proof_node_t *node = root;
+  while (pos < path.len) {
+    femu_slice_t segment;
+    if (!fs_next_field_segment(path, &pos, scratch, sizeof(scratch), &segment, NULL)) return NULL;
+    fs_proof_node_t *child = node->first;
+    while (child != NULL && !femu_slice_eq(child->key, segment)) child = child->next;
+    if (child == NULL) {
+      child = (fs_proof_node_t *)femu_arena_calloc(proof->arena, 1U, sizeof(*child));
+      if (child != NULL && segment.ptr == scratch) segment = femu_svc_arena_dup(proof->arena, segment);
+      if (child == NULL || (segment.len > 0U && segment.ptr == NULL)) {
+        proof->oom = true;
+        return NULL;
+      }
+      child->key = segment;
+      if (node->last != NULL) node->last->next = child;
+      else node->first = child;
+      node->last = child;
+      node->children++;
+    }
+    node = child;
+  }
+  return node == root ? NULL : node;
+}
+
+static void fs_proof_hold(fs_proof_t *proof, fs_proof_node_t *node, uint32_t form, const femu_value_t *value) {
+  fs_proof_item_t *item = (fs_proof_item_t *)femu_arena_alloc(proof->arena, sizeof(*item));
+  if (item == NULL) {
+    proof->oom = true;
+    return;
+  }
+  item->form = form;
+  item->value = value;
+  item->next = node->items;
+  node->items = item;
+}
+
+static const femu_value_t k_fs_proof_null = {.kind = FEMU_VAL_NULL};
+
+/* Adds what `atom` says of its field. The field itself is one every result has, whatever its filter says of it. */
+static void fs_proof_add(fs_proof_t *proof, fs_proof_node_t *root, const fs_proof_atom_t *atom) {
+  fs_proof_node_t *node = fs_proof_field(proof, root, atom->field_path);
+  if (node == NULL) return;
+  const femu_value_t *value = atom->value;
+  switch (atom->form) {
+    case FEMU_FS_PROOF_NULL:
+      value = &k_fs_proof_null;
+      /* fall through */
+    case FEMU_FS_PROOF_EQUAL:
+    case FEMU_FS_PROOF_EQUAL_ITEM:
+      if (node->exact == NULL) {
+        node->exact = value;
+      } else if (!(node->exact->kind == FEMU_VAL_NULL && value->kind == FEMU_VAL_NULL) &&
+                 !fs_values_query_eq_checked(node->exact, value, proof->arena, &proof->oom)) {
+        node->conflicted = true;
+      }
+      return;
+    case FEMU_FS_PROOF_EXCLUDE_LIST:
+      for (size_t i = 0U; i < value->u.array_val.count && !proof->oom; i++) {
+        fs_proof_hold(proof, node, FEMU_FS_PROOF_EXCLUDE, &value->u.array_val.items[i]);
+      }
+      return;
+    case FEMU_FS_PROOF_ABOVE:
+    case FEMU_FS_PROOF_AT_LEAST:
+    case FEMU_FS_PROOF_BELOW:
+    case FEMU_FS_PROOF_AT_MOST:
+      if (femu_fs_query_proof_class(value->kind, value->kind == FEMU_VAL_DOUBLE && isnan(value->u.double_val)) == 0U) return;
+      fs_proof_hold(proof, node, atom->form, value);
+      return;
+    case FEMU_FS_PROOF_EXCLUDE:
+    case FEMU_FS_PROOF_HOLDS:
+      fs_proof_hold(proof, node, atom->form, value);
+      return;
+    case FEMU_FS_PROOF_HOLDS_ITEM:
+      fs_proof_hold(proof, node, FEMU_FS_PROOF_HOLDS, value);
+      return;
+    default:
+      return;
   }
 }
 
-/* Authorize a `list` query purely from its scope + `where` constraints (`rules.rs:1278`),
- * independent of stored documents, `offset`, or `limit`, universally checking both `Int` and
- * `Float` representations for any cross-numerically ambiguous `EQUAL` literal! */
+/* A value the documents hold somewhere, as a constant: undetermined when a number inside it may have two forms, which
+ * the elements of a list or a map distinguish. */
+static void fs_proof_constant(fs_proof_t *proof, const femu_value_t *value, femu_cel_val_t *out) {
+  bool composite = value->kind == FEMU_VAL_ARRAY || value->kind == FEMU_VAL_MAP;
+  if (composite && fs_composite_has_ambiguous_number(value, proof->arena, &proof->oom)) {
+    *out = (femu_cel_val_t){.kind = FEMU_CEL_VAL_SOFT_ERR};
+    return;
+  }
+  if (!femu_cel_val_from_firestore(value, proof->arena, out)) proof->oom = true;
+}
+
+/* The value a field is equal to. A number that an integer and a double can both hold becomes a twin, and a zero also
+ * its other sign; past the room for twins it stays undetermined. */
+static void fs_proof_exact(fs_proof_t *proof, const femu_value_t *value, femu_cel_val_t *out) {
+  femu_cel_val_t primary, twin;
+  if (!fs_number_cross_type_twin(value, proof->arena, &primary, &twin, &proof->oom)) {
+    if (!proof->oom) fs_proof_constant(proof, value, out);
+    return;
+  }
+  double real = primary.kind == FEMU_CEL_VAL_FLOAT ? primary.u.float_v : twin.u.float_v;
+  _Static_assert(FS_PROOF_TWINS == 4, "femu_fs_query_proof_twins counts them");
+  size_t need = femu_fs_query_proof_twins(proof->twin_count, real == 0.0);
+  if (need == 0U) {
+    *out = (femu_cel_val_t){.kind = FEMU_CEL_VAL_SOFT_ERR};
+    return;
+  }
+  *out = primary;
+  proof->twins[proof->twin_count++] = (fs_proof_twin_t){out, primary, twin, false};
+  if (need == 2U) {
+    femu_cel_val_t other = {.kind = FEMU_CEL_VAL_FLOAT};
+    other.u.float_v = -real;
+    proof->twins[proof->twin_count++] = (fs_proof_twin_t){out, primary, other, true};
+  }
+}
+
+/* The `count` items of `node` that make up `shape`, as a value. */
+static void fs_proof_items(fs_proof_t *proof, const fs_proof_node_t *node, uint32_t shape, size_t count, femu_cel_val_t *out) {
+  static const char *const texts[] = {">", ">=", "<", "<=", "!="};
+  bool list = shape == FEMU_FS_SHAPE_LIST;
+  femu_cel_val_t *values = (femu_cel_val_t *)femu_arena_calloc(proof->arena, count, sizeof(*values));
+  femu_cel_kv_t *entries = list ? NULL : (femu_cel_kv_t *)femu_arena_calloc(proof->arena, count, sizeof(*entries));
+  if (values == NULL || (!list && entries == NULL)) {
+    proof->oom = true;
+    return;
+  }
+  size_t n = 0U;
+  for (const fs_proof_item_t *item = node->items; item != NULL && !proof->oom; item = item->next) {
+    if (!femu_fs_query_proof_selects(shape, item->form)) continue;
+    if (list) {
+      fs_proof_constant(proof, item->value, &values[n]);
+    } else {
+      if (!femu_cel_val_from_firestore(item->value, proof->arena, &values[n])) proof->oom = true;
+      entries[n].key = femu_slice_from_cstr(texts[item->form - FEMU_FS_PROOF_ABOVE]);
+      entries[n].val = &values[n];
+    }
+    n++;
+  }
+  memset(out, 0, sizeof(*out));
+  if (list) {
+    out->kind = FEMU_CEL_VAL_PARTIAL_LIST;
+    out->u.list_v.items = values;
+    out->u.list_v.count = n;
+  } else {
+    out->kind = FEMU_CEL_VAL_BOUNDED;
+    out->u.map_v.entries = entries;
+    out->u.map_v.count = n;
+  }
+}
+
+/* `resource.data`, or the part of it below `node`, as every document of the disjunct has it. */
+static void fs_proof_value(fs_proof_t *proof, const fs_proof_node_t *node, bool root, femu_cel_val_t *out) {
+  size_t ranges = 0U, excluded = 0U, known = 0U;
+  uint32_t class = 0U;
+  bool mixed = false;
+  for (const fs_proof_item_t *item = node->items; item != NULL; item = item->next) {
+    if (item->form == FEMU_FS_PROOF_EXCLUDE) {
+      excluded++;
+    } else if (item->form == FEMU_FS_PROOF_HOLDS) {
+      known++;
+    } else {
+      uint32_t c = femu_fs_query_proof_class(item->value->kind, false);
+      mixed = mixed || (ranges > 0U && c != class);
+      class = c;
+      ranges++;
+    }
+  }
+  memset(out, 0, sizeof(*out));
+  out->kind = FEMU_CEL_VAL_SOFT_ERR;
+  switch (femu_fs_query_proof_shape(node->conflicted, node->exact != NULL, root || node->children > 0U, ranges, mixed, known, excluded)) {
+    case FEMU_FS_SHAPE_EXACT:
+      fs_proof_exact(proof, node->exact, out);
+      return;
+    case FEMU_FS_SHAPE_BOUNDED:
+      fs_proof_items(proof, node, FEMU_FS_SHAPE_BOUNDED, ranges + excluded, out);
+      return;
+    case FEMU_FS_SHAPE_LIST:
+      fs_proof_items(proof, node, FEMU_FS_SHAPE_LIST, known, out);
+      return;
+    case FEMU_FS_SHAPE_MAP:
+      break;
+    default:
+      return;
+  }
+  femu_cel_kv_t *entries = (femu_cel_kv_t *)femu_arena_calloc(proof->arena, node->children + 1U, sizeof(*entries));
+  femu_cel_val_t *values = (femu_cel_val_t *)femu_arena_calloc(proof->arena, node->children + 3U, sizeof(*values));
+  if (entries == NULL || values == NULL) {
+    proof->oom = true;
+    return;
+  }
+  size_t n = 0U;
+  for (const fs_proof_node_t *child = node->first; child != NULL && !proof->oom; child = child->next, n++) {
+    fs_proof_value(proof, child, false, &values[n]);
+    entries[n].key = child->key;
+    entries[n].val = &values[n];
+  }
+  out->kind = root ? FEMU_CEL_VAL_QUERY_DATA : FEMU_CEL_VAL_PARTIAL_MAP;
+  out->u.map_v.entries = entries;
+  out->u.map_v.count = n;
+  if (root || excluded == 0U || proof->oom) return;
+  /* The map is also none of the values excluded for it as a whole. */
+  femu_cel_val_t *known_part = &values[node->children + 1U], *none_of = &values[node->children + 2U];
+  *known_part = *out;
+  fs_proof_items(proof, node, FEMU_FS_SHAPE_MAP, excluded, none_of);
+  memset(out, 0, sizeof(*out));
+  out->kind = FEMU_CEL_VAL_PARTIAL_MAP_EXCLUDING;
+  out->u.diff_v.lhs_map = known_part;
+  out->u.diff_v.rhs_map = none_of;
+}
+
+/* A document some disjunct names with `__name__ ==`. */
+typedef struct fs_proof_name {
+  femu_slice_t name;
+  struct fs_proof_name *next;
+} fs_proof_name_t;
+
+/* Everything the proofs of one query share. */
+typedef struct {
+  femu_services_t *svc;
+  femu_slice_t project_id, database_id;
+  const femu_structured_query_t *query;
+  const femu_cow_btree_t *read_tree; /* What a transaction or a read time reads, or NULL. */
+  const femu_cow_btree_t *tree;      /* What the query reads. */
+  const femu_cel_auth_t *auth;
+  femu_i128_t now;
+  femu_arena_t *arena;
+  const femu_cel_ruleset_t *rules;
+  bool direct; /* A listing of the children of one document. */
+  svc_read_budget_t budget; /* `get()` and `exists()` of the whole query (`rules.rs` `AggregateReader`). */
+  femu_cel_val_t request_query; /* One `request.query` for every proof (`rules.rs:1299`, `rules.rs:1472`). */
+  fs_proof_atom_t *atoms; /* Room for the atoms of one disjunct. */
+  size_t atom_count;
+  fs_proof_name_t *names; /* The distinct documents named so far. */
+} fs_query_proof_t;
+
+/* The documents the current disjunct names, added to `p->names`: how many distinct ones, or zero when one of them is
+ * not a document of the query's scope (reference `name_plan`). */
+static size_t fs_proof_named(fs_query_proof_t *p, bool *oom) {
+  fs_proof_name_t *branch = NULL;
+  size_t count = 0U;
+  for (size_t i = 0U; i < p->atom_count; i++) {
+    const fs_proof_atom_t *atom = &p->atoms[i];
+    if (!femu_fs_query_proof_names(atom->form, atom->value->kind) ||
+        !femu_fs_query_name(atom->field_path.ptr, atom->field_path.len)) {
+      continue;
+    }
+    femu_slice_t name = atom->value->u.slice_val;
+    femu_doc_path_view_t vw;
+    if (femu_firestore_parse_document_path(name, &vw) != FEMU_PATH_OK || !femu_slice_eq(vw.project_id, p->project_id) ||
+        !femu_slice_eq(vw.database_id, p->database_id) ||
+        !doc_matches_collection_scope(&vw, p->query->parent_doc, p->query->collection_id,
+                                      !p->direct && p->query->all_descendants)) {
+      return 0U;
+    }
+    const fs_proof_name_t *seen = branch;
+    while (seen != NULL && !femu_slice_eq(seen->name, name)) seen = seen->next;
+    if (seen != NULL) continue;
+    fs_proof_name_t *node = (fs_proof_name_t *)femu_arena_alloc(p->arena, sizeof(*node));
+    if (node == NULL) {
+      *oom = true;
+      return 0U;
+    }
+    *node = (fs_proof_name_t){name, branch};
+    branch = node;
+    count++;
+  }
+  while (branch != NULL) {
+    fs_proof_name_t *next = branch->next;
+    const fs_proof_name_t *seen = p->names;
+    while (seen != NULL && !femu_slice_eq(seen->name, branch->name)) seen = seen->next;
+    if (seen == NULL) {
+      branch->next = p->names;
+      p->names = branch;
+    }
+    branch = next;
+  }
+  return count;
+}
+
+/* Judges a `list` of the stored document `name` (reference `authorize_exact_names`). */
+static femu_svc_err_t fs_authorize_named(fs_query_proof_t *p, femu_slice_t name) {
+  femu_doc_path_view_t vw;
+  if (femu_firestore_parse_document_path(name, &vw) != FEMU_PATH_OK) return FEMU_SVC_ERR_PERMISSION_DENIED;
+  femu_fs_doc_t doc;
+  bool exists = false;
+  if (!load_stored_doc(p->tree, name, p->arena, &exists, &doc)) return FEMU_SVC_ERR_OOM;
+  return check_firestore_rules_query(p->svc,
+                                     &vw,
+                                     FEMU_CEL_METHOD_LIST,
+                                     p->auth,
+                                     false,
+                                     p->now,
+                                     exists ? &doc.fields_map : NULL,
+                                     false,
+                                     NULL,
+                                     p->query->has_limit,
+                                     (int64_t)p->query->limit,
+                                     p->query->offset > 0U,
+                                     (int64_t)p->query->offset,
+                                     p->read_tree,
+                                     NULL,
+                                     FEMU_CEL_DOC_READS_MULTI, /* `list`: the multi-document budget */
+                                     &p->budget,
+                                     true, /* `rules.rs:1477`: missing doc + `resource` read -> deny */
+                                     &p->request_query, NULL,
+                                     p->arena);
+}
+
+/* The path every result of the query has, in `segs`: the unknown parts are the query-proof markers. Zero when it does
+ * not fit. */
+static size_t fs_proof_path(const fs_query_proof_t *p, femu_slice_t segs[FEMU_CEL_MAX_PATH_SEGS]) {
+  const femu_structured_query_t *query = p->query;
+  size_t scnt = 0U;
+  segs[scnt++] = femu_slice_from_cstr("databases");
+  segs[scnt++] = p->database_id;
+  segs[scnt++] = femu_slice_from_cstr("documents");
+  size_t pos = 0U;
+  while (pos < query->parent_doc.len) {
+    if (scnt + 4U > FEMU_CEL_MAX_PATH_SEGS) return 0U;
+    size_t st = pos;
+    pos = femu_fs_byte_at(query->parent_doc.ptr, query->parent_doc.len, pos, '/');
+    if (pos > st) segs[scnt++] = femu_slice_from_bytes(query->parent_doc.ptr + st, pos - st);
+    if (pos < query->parent_doc.len && query->parent_doc.ptr[pos] == '/') pos++;
+  }
+  if (query->all_descendants) segs[scnt++] = femu_slice_from_cstr(FEMU_CEL_ABSTRACT_PREFIX);
+  if (query->collection_id.len > 0U) {
+    segs[scnt++] = query->collection_id;
+  } else if (p->direct) {
+    /* A kindless direct listing leaves both child segments unknown. */
+    segs[scnt++] = femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT);
+  }
+  segs[scnt++] = femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT);
+  return scnt;
+}
+
+/* Proves the current disjunct from its constraints, for both forms of every number it may hold as either. */
+static femu_svc_err_t fs_authorize_disjunct(fs_query_proof_t *p) {
+  fs_proof_t proof;
+  memset(&proof, 0, sizeof(proof));
+  proof.arena = p->arena;
+  fs_proof_node_t root;
+  memset(&root, 0, sizeof(root));
+  for (size_t i = 0U; i < p->atom_count && !proof.oom; i++) fs_proof_add(&proof, &root, &p->atoms[i]);
+  /* A result has every field the query orders by (reference `require_result_fields`). */
+  for (size_t i = 0U; i < p->query->order_count && !proof.oom; i++) {
+    fs_proof_atom_t ordered = {p->query->order_by[i].field_path, FEMU_FS_PROOF_PRESENT, NULL};
+    fs_proof_add(&proof, &root, &ordered);
+  }
+  femu_cel_val_t data;
+  fs_proof_value(&proof, &root, true, &data);
+  if (proof.oom) return FEMU_SVC_ERR_OOM;
+
+  femu_slice_t segs[FEMU_CEL_MAX_PATH_SEGS];
+  size_t scnt = fs_proof_path(p, segs);
+  if (scnt == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  femu_cel_val_t unk_val = {.kind = FEMU_CEL_VAL_SOFT_ERR};
+  femu_cel_kv_t res_ents[3] = {
+      {femu_slice_from_cstr("data"), &data},
+      {femu_slice_from_cstr("id"), &unk_val},
+      {femu_slice_from_cstr("__name__"), &unk_val}};
+  femu_cel_val_t abs_res;
+  memset(&abs_res, 0, sizeof(abs_res));
+  abs_res.kind = FEMU_CEL_VAL_MAP;
+  abs_res.u.map_v.entries = res_ents;
+  abs_res.u.map_v.count = 3U;
+
+  uint32_t combos = femu_fs_query_combinations(proof.twin_count);
+  if (combos == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  for (uint32_t mask = 0U; mask < combos; mask++) {
+    for (size_t a = 0U; a < proof.twin_count; a++) {
+      const fs_proof_twin_t *twin = &proof.twins[a];
+      bool alternative = ((mask >> a) & 1U) != 0U;
+      if (alternative) *twin->slot = twin->alternative;
+      else if (!twin->only_alt) *twin->slot = twin->primary;
+    }
+
+    svc_rules_lookup_ctx_t lctx = {p->svc, p->project_id, p->read_tree, NULL, &p->budget};
+    femu_cel_eval_req_t ereq;
+    memset(&ereq, 0, sizeof(ereq));
+    ereq.service = FEMU_CEL_SERVICE_FIRESTORE;
+    ereq.method = FEMU_CEL_METHOD_LIST;
+    ereq.path_segs = segs;
+    ereq.path_seg_count = scnt;
+    ereq.request_time = p->now;
+    if (p->auth != NULL) ereq.auth = *p->auth;
+    ereq.has_existing_resource = true;
+    ereq.existing_resource = &abs_res;
+    ereq.include_request_resource = false;
+    ereq.has_query_limit = p->query->has_limit;
+    ereq.query_limit = (int64_t)p->query->limit;
+    ereq.has_query_offset = p->query->offset > 0U;
+    ereq.query_offset = (int64_t)p->query->offset;
+    ereq.request_query = &p->request_query;
+    ereq.abstract_path = true;
+    /* A query's rule may read as many documents as a multi-document request (reference `eval.rs` 733-742). */
+    ereq.max_doc_reads = FEMU_CEL_DOC_READS_MULTI;
+    ereq.doc_lookup = svc_doc_lookup_cb;
+    ereq.non_document_access_fails = p->svc->profile.kind == FEMU_PROFILE_STRICT;
+    ereq.doc_lookup_ctx = &lctx;
+
+    femu_cel_eval_res_t eres;
+    if (femu_rules_evaluate(p->svc, p->rules, p->project_id, &ereq, p->arena, &eres) != FEMU_CEL_OK) {
+      return FEMU_SVC_ERR_OOM;
+    }
+    uint32_t denial = femu_fs_query_rule_result(p->budget.exceeded, eres.decision == FEMU_CEL_DECISION_ALLOW);
+    if (denial != 0U) {
+      femu_slice_t qpath = p->query->collection_id;
+      if (p->query->parent_doc.len > 0U) {
+        femu_sbuf_t qp;
+        femu_sbuf_init(&qp, p->arena, p->query->parent_doc.len + p->query->collection_id.len + 2U);
+        (void)femu_sbuf_put(&qp, p->query->parent_doc.ptr, p->query->parent_doc.len);
+        (void)femu_sbuf_put_byte(&qp, '/');
+        (void)femu_sbuf_put(&qp, p->query->collection_id.ptr, p->query->collection_id.len);
+        (void)femu_sbuf_finish_arena(&qp, &qpath);
+      }
+      fs_rules_log_denial(p->svc, "firestore", FEMU_CEL_METHOD_LIST, qpath, p->database_id, p->auth,
+                          denial == 2U ? "read budget exceeded" : "no allow rule matched");
+      return FEMU_SVC_ERR_PERMISSION_DENIED;
+    }
+  }
+  return FEMU_SVC_OK;
+}
+
+static size_t fs_filter_leaf_count(const femu_query_filter_t *f);
+
+/* Authorize a `list` query purely from its scope + `where` constraints (`rules.rs:1278`), independent of stored
+ * documents, `offset`, or `limit`. Every disjunct has to pass: one that names a single document is judged on that
+ * document as it is stored, any other is proven from its constraints. */
 static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
                                                        femu_slice_t project_id,
                                                        femu_slice_t database_id,
@@ -632,165 +1081,49 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
     return svc->profile.refuse_without_ruleset ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
   }
 
-  bool is_or = query->where != NULL && query->where->kind == FEMU_FILTER_OR;
-  size_t children = is_or ? query->where->sub_count : 0U;
-  size_t bcnt = femu_fs_query_branches(is_or, children);
-  if (bcnt == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  uint64_t branches = fs_proof_branches(query->where);
+  size_t leaves = fs_filter_leaf_count(query->where);
+  /* A query of more disjuncts is refused before it gets here. */
+  if (femu_fs_query_expansion_limit(branches, true) == 1U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
 
-  svc_read_budget_t q_budget;
-  memset(&q_budget, 0, sizeof(q_budget));
-
-  /* One `request.query` for every proof of this query (`rules.rs:1299`, `rules.rs:1472`). */
-  femu_cel_val_t request_query;
-  if (!build_request_query_value(database_id, query, arena, &request_query)) {
+  fs_query_proof_t p;
+  memset(&p, 0, sizeof(p));
+  p.svc = svc;
+  p.project_id = project_id;
+  p.database_id = database_id;
+  p.query = query;
+  p.read_tree = read_tree_override;
+  p.tree = read_tree_override != NULL ? read_tree_override : svc->firestore_store;
+  p.auth = auth;
+  p.now = now;
+  p.arena = arena;
+  p.rules = rules;
+  p.direct = kindless_direct_list;
+  p.atoms = (fs_proof_atom_t *)femu_arena_calloc(arena, leaves + 1U, sizeof(*p.atoms));
+  uint8_t *named = (uint8_t *)femu_arena_calloc(arena, (size_t)branches, 1U);
+  if (p.atoms == NULL || named == NULL || !build_request_query_value(database_id, query, arena, &p.request_query)) {
     return FEMU_SVC_ERR_OOM;
   }
 
-  for (size_t b = 0U; b < bcnt; b++) {
-    query_eq_plan_t plan;
-    memset(&plan, 0, sizeof(plan));
-    collect_query_eq_constraints(children ? &query->where->subfilters[b] : query->where, arena, &plan);
-    if (plan.oom) return FEMU_SVC_ERR_OOM;
-
-    if (plan.exact_name.len > 0U && !plan.exact_name_conflict) {
-      femu_doc_path_view_t vw;
-      if (femu_firestore_parse_document_path(plan.exact_name, &vw) != FEMU_PATH_OK) {
-        return FEMU_SVC_ERR_PERMISSION_DENIED;
-      }
-      if (femu_slice_eq(vw.project_id, project_id) &&
-          femu_slice_eq(vw.database_id, database_id) &&
-          doc_matches_collection_scope(&vw, query->parent_doc, query->collection_id,
-                                       !kindless_direct_list && query->all_descendants)) {
-        femu_fs_doc_t ex_doc;
-        bool exists = false;
-        const femu_cow_btree_t *rtree =
-            read_tree_override != NULL ? read_tree_override : svc->firestore_store;
-        if (!load_stored_doc(rtree, plan.exact_name, arena, &exists, &ex_doc)) {
-          return FEMU_SVC_ERR_OOM;
-        }
-        femu_svc_err_t rerr = check_firestore_rules_query(svc,
-                                                          &vw,
-                                                          FEMU_CEL_METHOD_LIST,
-                                                          auth,
-                                                          false,
-                                                          now,
-                                                          exists ? &ex_doc.fields_map : NULL,
-                                                          false,
-                                                          NULL,
-                                                          query->has_limit,
-                                                          (int64_t)query->limit,
-                                                          query->offset > 0U,
-                                                          (int64_t)query->offset,
-                                                          read_tree_override,
-                                                          NULL,
-                                                          FEMU_CEL_DOC_READS_MULTI, /* `list`: the multi-document budget */
-                                                          &q_budget,
-                                                          true, /* `rules.rs:1477`: missing doc + `resource` read -> deny */
-                                                          &request_query, NULL,
-                                                          arena);
-        if (rerr != FEMU_SVC_OK) return rerr;
-        continue;
-      }
-    }
-
-    /* Abstract document path for the query. A kindless direct listing leaves both child segments unknown. */
-    femu_slice_t segs[FEMU_CEL_MAX_PATH_SEGS];
-    size_t scnt = 0U;
-    segs[scnt++] = femu_slice_from_cstr("databases");
-    segs[scnt++] = database_id;
-    segs[scnt++] = femu_slice_from_cstr("documents");
-    size_t p = 0U;
-    while (p < query->parent_doc.len) {
-      if (scnt + 4U > FEMU_CEL_MAX_PATH_SEGS) {
-        return FEMU_SVC_ERR_INVALID_ARGUMENT;
-      }
-      size_t st = p;
-      p = femu_fs_byte_at(query->parent_doc.ptr, query->parent_doc.len, p, '/');
-      if (p > st) segs[scnt++] = femu_slice_from_bytes(query->parent_doc.ptr + st, p - st);
-      if (p < query->parent_doc.len && query->parent_doc.ptr[p] == '/') p++;
-    }
-    if (query->all_descendants) {
-      segs[scnt++] = femu_slice_from_cstr(FEMU_CEL_ABSTRACT_PREFIX);
-    }
-    if (query->collection_id.len > 0U) {
-      segs[scnt++] = query->collection_id;
-    } else if (kindless_direct_list) {
-      segs[scnt++] = femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT);
-    }
-    segs[scnt++] = femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT);
-
-    /* Abstract `resource` = `{"data": PartialMap(plan.kvs), "id": SoftErr, "__name__": SoftErr}` */
-    femu_cel_val_t data_pmap;
-    memset(&data_pmap, 0, sizeof(data_pmap));
-    data_pmap.kind = FEMU_CEL_VAL_PARTIAL_MAP;
-    data_pmap.u.map_v.entries = plan.count > 0U ? plan.kvs : NULL;
-    data_pmap.u.map_v.count = plan.count;
-
-    femu_cel_val_t unk_val = {.kind = FEMU_CEL_VAL_SOFT_ERR};
-    femu_cel_kv_t res_ents[3] = {
-        {femu_slice_from_cstr("data"), &data_pmap},
-        {femu_slice_from_cstr("id"), &unk_val},
-        {femu_slice_from_cstr("__name__"), &unk_val}};
-    femu_cel_val_t abs_res;
-    memset(&abs_res, 0, sizeof(abs_res));
-    abs_res.kind = FEMU_CEL_VAL_MAP;
-    abs_res.u.map_v.entries = res_ents;
-    abs_res.u.map_v.count = 3U;
-
-    uint32_t combos = femu_fs_query_combinations(plan.ambig_count);
-    if (combos == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    for (uint32_t mask = 0U; mask < combos; mask++) {
-      for (size_t a = 0U; a < plan.ambig_count; a++) {
-        size_t slot = plan.ambig_slots[a];
-        if (!plan.conflicted[slot]) {
-          plan.vals[slot] = ((mask & (1U << (uint32_t)a)) != 0U) ? plan.ambig_alt1[a] : plan.ambig_alt0[a];
-        }
-      }
-
-      svc_rules_lookup_ctx_t lctx = {svc, project_id, read_tree_override, NULL, &q_budget};
-      femu_cel_eval_req_t ereq;
-      memset(&ereq, 0, sizeof(ereq));
-      ereq.service = FEMU_CEL_SERVICE_FIRESTORE;
-      ereq.method = FEMU_CEL_METHOD_LIST;
-      ereq.path_segs = segs;
-      ereq.path_seg_count = scnt;
-      ereq.request_time = now;
-      if (auth != NULL) ereq.auth = *auth;
-      ereq.has_existing_resource = true;
-      ereq.existing_resource = &abs_res;
-      ereq.include_request_resource = false;
-      ereq.has_query_limit = query->has_limit;
-      ereq.query_limit = (int64_t)query->limit;
-      ereq.has_query_offset = query->offset > 0U;
-      ereq.query_offset = (int64_t)query->offset;
-      ereq.request_query = &request_query;
-      ereq.abstract_path = true;
-      /* A query's rule may read as many documents as a multi-document request (reference `eval.rs` 733-742). */
-      ereq.max_doc_reads = FEMU_CEL_DOC_READS_MULTI;
-      ereq.doc_lookup = svc_doc_lookup_cb;
-      ereq.non_document_access_fails = svc->profile.kind == FEMU_PROFILE_STRICT;
-      ereq.doc_lookup_ctx = &lctx;
-
-      femu_cel_eval_res_t eres;
-      if (femu_rules_evaluate(svc, rules, project_id, &ereq, arena, &eres) != FEMU_CEL_OK) {
-        return FEMU_SVC_ERR_OOM;
-      }
-      uint32_t denial = femu_fs_query_rule_result(q_budget.exceeded, eres.decision == FEMU_CEL_DECISION_ALLOW);
-      if (denial != 0U) {
-        femu_slice_t qpath = query->collection_id;
-        if (query->parent_doc.len > 0U) {
-          femu_sbuf_t qp;
-          femu_sbuf_init(&qp, arena, query->parent_doc.len + query->collection_id.len + 2U);
-          (void)femu_sbuf_put(&qp, query->parent_doc.ptr, query->parent_doc.len);
-          (void)femu_sbuf_put_byte(&qp, '/');
-          (void)femu_sbuf_put(&qp, query->collection_id.ptr, query->collection_id.len);
-          (void)femu_sbuf_finish_arena(&qp, &qpath);
-        }
-        fs_rules_log_denial(svc, "firestore", FEMU_CEL_METHOD_LIST, qpath, database_id, auth,
-                            denial == 2U ? "read budget exceeded" : "no allow rule matched");
-        return FEMU_SVC_ERR_PERMISSION_DENIED;
-      }
-    }
+  bool unnamed = false, oom = false;
+  for (uint64_t b = 0U; b < branches; b++) {
+    p.atom_count = 0U;
+    fs_proof_atoms(query->where, b, p.atoms, &p.atom_count);
+    size_t names = fs_proof_named(&p, &oom);
+    if (oom) return FEMU_SVC_ERR_OOM;
+    unnamed = unnamed || names == 0U;
+    named[b] = names == 1U;
+  }
+  for (const fs_proof_name_t *name = p.names; name != NULL; name = name->next) {
+    femu_svc_err_t err = fs_authorize_named(&p, name->name);
+    if (err != FEMU_SVC_OK) return err;
+  }
+  for (uint64_t b = 0U; b < branches; b++) {
+    if (femu_fs_query_name_decides(svc->profile.kind == FEMU_PROFILE_STRICT, named[b] != 0U, unnamed)) continue;
+    p.atom_count = 0U;
+    fs_proof_atoms(query->where, b, p.atoms, &p.atom_count);
+    femu_svc_err_t err = fs_authorize_disjunct(&p);
+    if (err != FEMU_SVC_OK) return err;
   }
   return FEMU_SVC_OK;
 }
@@ -1215,6 +1548,29 @@ static femu_slice_t fs_quotable_database(femu_slice_t name) {
   return femu_slice_from_bytes(name.ptr, end);
 }
 
+/* Whether `name`, already known to lie in a database, has the shape of a document name: pairs of a collection and an ID,
+ * or one of the two bounds of a collection that the Admin SDK's `recursiveDelete` compares with. */
+static bool fs_reference_names_document(femu_slice_t name) {
+  _Static_assert(FEMU_PATH_OK == 0 && FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED == 7, "femu_fs_query_key_segment names these faults");
+  size_t after_database;
+  size_t start = femu_svc_document_start(name.ptr, name.len, &after_database);
+  if (start == 0U) return false;
+  size_t segments = femu_svc_document_segments(name.ptr, start, name.len);
+  if (segments % 2U != 0U || femu_svc_name_limit(segments, name.len - start) != 0U) return false;
+  bool collection = true;
+  for (size_t at = start; at <= name.len; ++at) {
+    size_t end = femu_svc_find(name.ptr, at, name.len, '/');
+    const uint8_t *segment = name.ptr + at;
+    size_t bytes = femu_fs_query_key_bytes(segment, end - at, collection);
+    uint64_t number;
+    uint32_t fault = (uint32_t)femu_firestore_validate_id(femu_slice_from_bytes(segment, bytes));
+    if (!femu_fs_query_key_segment(fault, collection, femu_ok_numeric_id(segment, bytes, &number))) return false;
+    collection = !collection;
+    at = end;
+  }
+  return true;
+}
+
 /* A reference used as a document key must lie in the database the request addresses. Production also refuses one that
  * names no document; the emulator profile compares it as it is. */
 static bool fs_reference_in_database(const femu_value_t *value, femu_slice_t project, femu_slice_t database, bool production,
@@ -1222,8 +1578,7 @@ static bool fs_reference_in_database(const femu_value_t *value, femu_slice_t pro
   bool is_reference = value->kind == FEMU_VAL_REFERENCE;
   femu_slice_t name = is_reference ? value->u.slice_val : (femu_slice_t){0};
   bool same_database = is_reference && fs_reference_within(name, project, database);
-  femu_doc_path_view_t view;
-  bool parsed = same_database && production && femu_firestore_parse_document_path(name, &view) == FEMU_PATH_OK;
+  bool parsed = same_database && production && fs_reference_names_document(name);
   uint32_t action = femu_fs_query_reference_action(is_reference, same_database, production, parsed);
   if (action == 0U) return true;
   if (action == 1U) {

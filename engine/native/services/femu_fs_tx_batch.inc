@@ -455,19 +455,41 @@ typedef struct {
 _Static_assert(FEMU_CODEC_OK == 0 && FEMU_CODEC_ERR_OOM == 1, "Order key encoding status");
 _Static_assert(FEMU_VAL_NULL == 0 && FEMU_VAL_INT64 == 2 && FEMU_VAL_DOUBLE == 3, "Transform operand tags");
 
-/* Canonical `IndexValue` equality (`store.rs:7498-7529`):
- * `Int(1) == Double(1.0)`, `0 == +0.0 == -0.0`, and `Double(NaN) == Double(NaN)`! */
-static bool fs_values_canonical_eq(const femu_value_t *a,
-                                   const femu_value_t *b,
-                                   femu_arena_t *arena,
-                                   bool *io_oom) {
-  femu_slice_t ka, kb;
-  femu_codec_err_t ea = femu_encode_order_key(a, arena, &ka);
-  femu_codec_err_t eb = ea == FEMU_CODEC_OK ? femu_encode_order_key(b, arena, &kb) : FEMU_CODEC_OK;
-  uint32_t result = femu_fs_encoding_result(ea, eb);
-  if (result == 2U && io_oom != NULL) *io_oom = true;
-  if (result != 1U) return false;
-  return femu_slice_eq(ka, kb);
+/* The array transforms. Elements are equal by their order keys, the canonical `IndexValue` equality (`store.rs:7498-7529`):
+ * `Int(1) == Double(1.0)`, `0 == +0.0 == -0.0`, and `Double(NaN) == Double(NaN)`! `out` holds the base and, to append,
+ * the operands too. False when out of memory. */
+static bool fs_array_transform(bool append, const femu_value_t *base, size_t base_count, const femu_value_t *operands,
+                               size_t operand_count, femu_arena_t *arena, femu_value_t *out, size_t *out_count) {
+  fs_value_key_t *keys;
+  size_t key_count, n = 0U;
+  bool oom = false;
+  if (!fs_value_keys(operands, operand_count, false, arena, &keys, &key_count)) return false;
+  /* The operands of APPEND_MISSING_ELEMENTS that are there already, by their place among the keys and then in the list. */
+  bool *present = NULL, *skip = NULL;
+  if (append && operand_count > 0U) {
+    present = (bool *)femu_arena_alloc(arena, operand_count);
+    skip = (bool *)femu_arena_alloc(arena, operand_count);
+    if (present == NULL || skip == NULL) return false;
+    memset(present, 0, operand_count);
+    memset(skip, 0, operand_count);
+  }
+  for (size_t i = 0U; i < base_count; i++) {
+    size_t found = fs_value_keys_find(keys, key_count, &base[i], arena, &oom);
+    if (oom) return false;
+    if (append && found < key_count) present[found] = true;
+    if (femu_fs_array_keeps(append, found < key_count)) out[n++] = base[i];
+  }
+  if (append) {
+    for (size_t k = 0U, first = 0U; k < key_count; k++) {
+      if (femu_compare_order_keys(keys[first].key, keys[k].key) != 0) first = k;
+      skip[keys[k].index] = !femu_fs_array_appends(k == first, present[first]);
+    }
+    for (size_t j = 0U; j < operand_count; j++) {
+      if (!skip[j]) out[n++] = operands[j];
+    }
+  }
+  *out_count = n;
+  return true;
 }
 
 enum { FEMU_FS_MAX_FIELD_TRANSFORMS = 500U };
@@ -613,47 +635,10 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
       }
       size_t out_cnt = 0U;
 
-      if (tf->kind == FEMU_FT_APPEND_MISSING) {
-        for (size_t i = 0U; i < base_cnt; i++) {
-          out_items[out_cnt++] = base_items[i];
-        }
-        for (size_t j = 0U; j < op_cnt; j++) {
-          bool present = false;
-          for (size_t i = 0U; i < out_cnt; i++) {
-            bool eq_oom = false;
-            bool eq = fs_values_canonical_eq(&out_items[i], &op_items[j], arena, &eq_oom);
-            if (eq_oom) {
-              if (out_oom != NULL) *out_oom = true;
-              return false;
-            }
-            if (eq) {
-              present = true;
-              break;
-            }
-          }
-          if (!present) {
-            out_items[out_cnt++] = op_items[j];
-          }
-        }
-      } else {
-        for (size_t i = 0U; i < base_cnt; i++) {
-          bool remove_it = false;
-          for (size_t j = 0U; j < op_cnt; j++) {
-            bool eq_oom = false;
-            bool eq = fs_values_canonical_eq(&base_items[i], &op_items[j], arena, &eq_oom);
-            if (eq_oom) {
-              if (out_oom != NULL) *out_oom = true;
-              return false;
-            }
-            if (eq) {
-              remove_it = true;
-              break;
-            }
-          }
-          if (!remove_it) {
-            out_items[out_cnt++] = base_items[i];
-          }
-        }
+      if (!fs_array_transform(tf->kind == FEMU_FT_APPEND_MISSING, base_items, base_cnt, op_items, op_cnt, arena, out_items,
+                              &out_cnt)) {
+        if (out_oom != NULL) *out_oom = true;
+        return false;
       }
 
       femu_value_t arr_v;
@@ -1362,12 +1347,18 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
   }
   if (retry_tok.len > 0U) {
     uint64_t retry_id = 0ULL;
-    femu_svc_err_t rve = tx_verify_token_header(svc, proj, db, retry_tok, &retry_id, &now);
-    femu_tx_entry_t *previous = rve == FEMU_SVC_OK ? tx_find_slot(svc, retry_id) : NULL;
-    if (previous && previous->state == FEMU_TX_SLOT_ACTIVE_RO && svc->profile.kind == FEMU_PROFILE_STRICT)
-      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cannot retry a read-only transaction");
-    if (rve == FEMU_SVC_ERR_INVALID_ARGUMENT) {
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    bool issued = tx_verify_token_header(svc, proj, db, retry_tok, &retry_id, &now) == FEMU_SVC_OK;
+    femu_tx_entry_t *previous = issued ? tx_find_slot(svc, retry_id) : NULL;
+    /* An expired attempt keeps answering as an expired one; the sweep below ends it. */
+    bool live = previous && previous->state == FEMU_TX_SLOT_ACTIVE_RW &&
+                !tx_entry_is_expired(now, previous->created_ns, previous->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT);
+    uint32_t action = femu_fs_retry_action(issued, previous != NULL, previous != NULL && previous->read_only, live);
+    if (action == 1U) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid transaction.");
+    if (action == 2U) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cannot retry a read-only transaction");
+    if (action == 3U) {
+      tx_slot_release_resources(previous);
+      previous->state = FEMU_TX_SLOT_ROLLED_BACK;
+      svc->rolled_back_head = tx_remember_rolled_back(svc->rolled_back_ids, svc->rolled_back_head, retry_id);
     }
   }
 
@@ -1428,6 +1419,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
   uint64_t tx_id = svc->next_tx_id++;
   uint64_t db_hash = tx_compute_db_hash64(proj, db);
   slot->state = is_read_only ? FEMU_TX_SLOT_ACTIVE_RO : FEMU_TX_SLOT_ACTIVE_RW;
+  slot->read_only = is_read_only;
   slot->tx_id = tx_id;
   slot->db_hash64 = db_hash;
   if (db.len < sizeof(slot->database)) {

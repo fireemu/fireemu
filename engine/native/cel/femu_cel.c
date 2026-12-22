@@ -42,6 +42,7 @@ uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
 #include "femu_dec2flt.h"
 #include "femu_json.h"
 #include "femu_cel_lex.h"
+#include "femu_cel_abstract.h"
 #include "femu_cel_arithmetic.h"
 #include "femu_cel_decimal.h"
 #include "femu_cel_document.h"
@@ -2585,8 +2586,19 @@ static femu_cel_val_t kleene4_to_val(uint8_t k4)
   return make_soft_err();
 }
 
+_Static_assert(FEMU_CEL_VAL_PARTIAL_MAP == 14 && FEMU_CEL_VAL_SOFT_ERR == 17 && FEMU_CEL_VAL_PARTIAL_LIST == 19 &&
+               FEMU_CEL_VAL_QUERY_DATA == 22, "femu_cel_abstract_kind uses the value kind IDs");
+_Static_assert(CEL_BOP_EQ == 2 && CEL_BOP_NE == 3 && CEL_BOP_LT == 4 && CEL_BOP_LE == 5 && CEL_BOP_GT == 6 &&
+               CEL_BOP_GE == 7, "femu_cel_bound_answer uses the bytecode operator IDs");
+_Static_assert(CEL_IS_BYTES == 1 && CEL_IS_FLOAT == 3 && CEL_IS_INT == 4 && CEL_IS_NUMBER == 8 && CEL_IS_STRING == 11 &&
+               CEL_IS_TIMESTAMP == 12, "femu_cel_bound_type uses the type test IDs");
+
+/* The entry of a map, or of the known part of a partial one. */
 static const femu_cel_val_t *cel_map_lookup(const femu_cel_val_t *m, femu_slice_t key) {
-  if (m == NULL || (m->kind != FEMU_CEL_VAL_MAP && m->kind != FEMU_CEL_VAL_PARTIAL_MAP)) return NULL;
+  if (m != NULL && m->kind == FEMU_CEL_VAL_PARTIAL_MAP_EXCLUDING) m = m->u.diff_v.lhs_map;
+  if (m == NULL || (m->kind != FEMU_CEL_VAL_MAP && m->kind != FEMU_CEL_VAL_PARTIAL_MAP && m->kind != FEMU_CEL_VAL_QUERY_DATA)) {
+    return NULL;
+  }
   if (m->u.map_v.count == 0U) return NULL;
   const femu_cel_kv_t *entries = m->u.map_v.entries;
   for (size_t i = 0U; i < m->u.map_v.count; i++) {
@@ -2602,6 +2614,7 @@ enum { CEL_EQ_FALSE = 0, CEL_EQ_TRUE = 1, CEL_EQ_SOFT_ERR = 2, CEL_EQ_HARD_ERR =
 
 static int cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps);
 static int cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps);
+static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, int *out_cmp);
 
 /* Exact `int64` vs `double` comparison via Z3-proved 80-bit `femu_encode_*_number_key` */
 static bool cel_cmp_numbers(const femu_cel_val_t *a, const femu_cel_val_t *b, int *out_cmp) {
@@ -2665,12 +2678,68 @@ static int cel_map_diff_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, 
   return CEL_EQ_TRUE;
 }
 
+/* `member op c` for every member of the BOUNDED value `v` at once (reference `eval.rs` `range_relation` and the
+ * `NotOneOf` arms): true or false when they all agree, a soft error otherwise. `op` is `==` or an order, and `c` a
+ * concrete value. */
+static int cel_bounded_relation(const femu_cel_val_t *v, cel_binop_t op, const femu_cel_val_t *c, uint32_t *steps) {
+  bool equality = op == CEL_BOP_EQ;
+  bool ranged = false, below = false, above = false, at_lower = false, at_upper = false;
+  for (size_t i = 0U; i < v->u.map_v.count; i++) {
+    const femu_cel_kv_t *bound = &v->u.map_v.entries[i];
+    uint32_t form = femu_cel_bound_form(bound->key.ptr[0], bound->key.len);
+    if (form == 0U) {
+      if (!equality) continue;
+      int eq = cel_values_equal(bound->val, c, steps);
+      if (eq == CEL_EQ_HARD_ERR) return CEL_EQ_HARD_ERR;
+      if (eq == CEL_EQ_TRUE) return CEL_EQ_FALSE;
+      continue;
+    }
+    ranged = true;
+    if (femu_cel_order_class((uint32_t)bound->val->kind, (uint32_t)c->kind) == 0U) {
+      /* No member is of the constant's class: none equals it, and none can be ordered against it. */
+      return equality ? CEL_EQ_FALSE : CEL_EQ_SOFT_ERR;
+    }
+    int cmp = 0;
+    if (!cel_compare_ord(c, bound->val, &cmp)) return CEL_EQ_SOFT_ERR;
+    uint32_t side = femu_cel_bound_side(form, femu_cel_sign(cmp));
+    below = below || side == 1U;
+    above = above || side == 2U;
+    at_lower = at_lower || side == 3U;
+    at_upper = at_upper || side == 4U;
+  }
+  if (!ranged) return CEL_EQ_SOFT_ERR;
+  uint32_t answer = femu_cel_bound_answer((uint32_t)op, below, above, at_lower, at_upper);
+  return answer == 2U ? CEL_EQ_SOFT_ERR : (answer == 1U ? CEL_EQ_TRUE : CEL_EQ_FALSE);
+}
+
+/* Equality where at least one side stands for several values (reference `eval.rs` `partial_map_relation`): false when
+ * no value it stands for equals the other side, true only for a range of one value, a soft error otherwise. */
+static int cel_abstract_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps) {
+  if (!femu_cel_abstract_kind((uint32_t)a->kind)) return cel_abstract_equal(b, a, steps);
+  if (femu_cel_abstract_kind((uint32_t)b->kind)) return CEL_EQ_SOFT_ERR;
+  if (a->kind == FEMU_CEL_VAL_BOUNDED) return cel_bounded_relation(a, CEL_BOP_EQ, b, steps);
+  if (a->kind == FEMU_CEL_VAL_PARTIAL_MAP_EXCLUDING) {
+    int excluded = cel_bounded_relation(a->u.diff_v.rhs_map, CEL_BOP_EQ, b, steps);
+    if (excluded != CEL_EQ_SOFT_ERR) return excluded;
+    a = a->u.diff_v.lhs_map;
+  }
+  if (a->kind != FEMU_CEL_VAL_PARTIAL_MAP && a->kind != FEMU_CEL_VAL_QUERY_DATA) return CEL_EQ_SOFT_ERR;
+  if (b->kind != FEMU_CEL_VAL_MAP) return CEL_EQ_FALSE;
+  for (size_t i = 0U; i < a->u.map_v.count; i++) {
+    const femu_cel_val_t *other = cel_map_lookup(b, a->u.map_v.entries[i].key);
+    if (other == NULL) return CEL_EQ_FALSE;
+    int eq = cel_strict_equal(a->u.map_v.entries[i].val, other, steps);
+    if (eq == CEL_EQ_HARD_ERR || eq == CEL_EQ_FALSE) return eq;
+  }
+  return CEL_EQ_SOFT_ERR;
+}
+
 /* Container element equality (`eval.rs:5562`: `[1] == [1.0]` is `false`) */
 static int cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, uint32_t *steps) {
   if (++(*steps) > CEL_EQ_MAX_STEPS) return CEL_EQ_HARD_ERR;
   if (a->kind == FEMU_CEL_VAL_HARD_ERR || b->kind == FEMU_CEL_VAL_HARD_ERR) return CEL_EQ_HARD_ERR;
   if (a->kind == FEMU_CEL_VAL_SOFT_ERR || b->kind == FEMU_CEL_VAL_SOFT_ERR) return CEL_EQ_SOFT_ERR;
-  if (a->kind == FEMU_CEL_VAL_PARTIAL_MAP || b->kind == FEMU_CEL_VAL_PARTIAL_MAP) return CEL_EQ_SOFT_ERR;
+  if (femu_cel_abstract_kind((uint32_t)a->kind) || femu_cel_abstract_kind((uint32_t)b->kind)) return cel_abstract_equal(a, b, steps);
   switch (femu_cel_strict_form((uint32_t)a->kind, (uint32_t)b->kind)) {
     case 1U:
       return CEL_EQ_TRUE;
@@ -2734,7 +2803,7 @@ static int cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, ui
   if (++(*steps) > CEL_EQ_MAX_STEPS) return CEL_EQ_HARD_ERR;
   if (a->kind == FEMU_CEL_VAL_HARD_ERR || b->kind == FEMU_CEL_VAL_HARD_ERR) return CEL_EQ_HARD_ERR;
   if (a->kind == FEMU_CEL_VAL_SOFT_ERR || b->kind == FEMU_CEL_VAL_SOFT_ERR) return CEL_EQ_SOFT_ERR;
-  if (a->kind == FEMU_CEL_VAL_PARTIAL_MAP || b->kind == FEMU_CEL_VAL_PARTIAL_MAP) return CEL_EQ_SOFT_ERR;
+  if (femu_cel_abstract_kind((uint32_t)a->kind) || femu_cel_abstract_kind((uint32_t)b->kind)) return cel_abstract_equal(a, b, steps);
   uint32_t route = femu_cel_equal_route((uint32_t)a->kind, (uint32_t)b->kind);
   if (route == 0U) {
     int cmp = 0;
@@ -2763,6 +2832,15 @@ static int cel_values_equal(const femu_cel_val_t *a, const femu_cel_val_t *b, ui
     return outer_soft ? CEL_EQ_SOFT_ERR : CEL_EQ_TRUE;
   }
   return cel_strict_equal(a, b, steps);
+}
+
+/* Whether one of the items of a (partial) list equals `item`: true, a hard error, or false for "not known to". */
+static int cel_list_holds(const femu_cel_val_t *list, const femu_cel_val_t *item) {
+  for (size_t i = 0U; i < list->u.list_v.count; i++) {
+    int eq = cel_values_equal(&list->u.list_v.items[i], item, NULL);
+    if (eq == CEL_EQ_HARD_ERR || eq == CEL_EQ_TRUE) return eq;
+  }
+  return CEL_EQ_FALSE;
 }
 
 static bool cel_compare_ord(const femu_cel_val_t *a, const femu_cel_val_t *b, int *out_cmp) {
@@ -3855,8 +3933,34 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     return make_soft_err();
   }
 
+  /* A list known in part proves only what its known items do (reference `eval.rs` 5881-5918). */
+  if (recv->kind == FEMU_CEL_VAL_PARTIAL_LIST) {
+    bool any = femu_slice_eq(mname, femu_slice_from_cstr("hasAny"));
+    if (argc != 1U || args[0].kind != FEMU_CEL_VAL_LIST || (!any && !femu_slice_eq(mname, femu_slice_from_cstr("hasAll")))) {
+      return make_soft_err();
+    }
+    size_t known = 0U;
+    for (size_t j = 0U; j < args[0].u.list_v.count; j++) {
+      int held = cel_list_holds(recv, &args[0].u.list_v.items[j]);
+      if (held == CEL_EQ_HARD_ERR) return make_hard_err();
+      if (held == CEL_EQ_TRUE) known++;
+    }
+    return known > 0U && (any || known == args[0].u.list_v.count) ? make_bool_val(true) : make_soft_err();
+  }
+
+  if (recv->kind == FEMU_CEL_VAL_QUERY_DATA) {
+    if ((argc == 0U && (femu_slice_eq(mname, femu_slice_from_cstr("keys")) || femu_slice_eq(mname, femu_slice_from_cstr("size")))) ||
+        (argc == 2U && femu_slice_eq(mname, femu_slice_from_cstr("get")) && args[0].kind == FEMU_CEL_VAL_STRING &&
+         !femu_cel_abstract_kind((uint32_t)args[1].kind))) {
+      femu_cel_val_t closed = *recv;
+      closed.kind = FEMU_CEL_VAL_MAP;
+      return eval_method_call(vm, &closed, mname, args, argc, regex_slot);
+    }
+    return make_soft_err();
+  }
+
   /* Partial Map methods (used for query constraint authorization) */
-  if (recv->kind == FEMU_CEL_VAL_PARTIAL_MAP) {
+  if (recv->kind == FEMU_CEL_VAL_PARTIAL_MAP || recv->kind == FEMU_CEL_VAL_PARTIAL_MAP_EXCLUDING) {
     if (argc == 2U && femu_slice_eq(mname, femu_slice_from_cstr("get")) &&
         args[0].kind == FEMU_CEL_VAL_STRING &&
         !cel_text_has_lone_unit(args[0].u.slice_v.ptr, args[0].u.slice_v.len)) {
@@ -3917,6 +4021,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
               cel_text_has_lone_unit(args[0].u.list_v.items[i].u.slice_v.ptr, args[0].u.list_v.items[i].u.slice_v.len)) {
             return make_soft_err();
           }
+          /* The default stands only for a key known to be missing. */
+          if (cur != NULL && femu_cel_abstract_kind((uint32_t)cur->kind)) return make_soft_err();
           if (cur == NULL || cur->kind != FEMU_CEL_VAL_MAP) return args[1];
           cur = cel_map_lookup(cur, args[0].u.list_v.items[i].u.slice_v);
         }
@@ -4113,6 +4219,22 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
   return make_soft_err();
 }
 
+/* `v is type` for a value that stands for several (reference `eval.rs` 4576-4632). */
+static femu_cel_val_t cel_abstract_is(const femu_cel_val_t *v, cel_is_type_t type) {
+  if (v->kind == FEMU_CEL_VAL_PARTIAL_LIST) return type == CEL_IS_LIST ? make_bool_val(true) : make_soft_err();
+  if (v->kind == FEMU_CEL_VAL_PARTIAL_MAP || v->kind == FEMU_CEL_VAL_QUERY_DATA ||
+      v->kind == FEMU_CEL_VAL_PARTIAL_MAP_EXCLUDING) {
+    return type == CEL_IS_MAP ? make_bool_val(true) : make_soft_err();
+  }
+  for (size_t i = 0U; v->kind == FEMU_CEL_VAL_BOUNDED && i < v->u.map_v.count; i++) {
+    const femu_cel_kv_t *bound = &v->u.map_v.entries[i];
+    if (femu_cel_bound_form(bound->key.ptr[0], bound->key.len) == 0U) continue;
+    uint32_t answer = femu_cel_bound_type((uint32_t)bound->val->kind, (uint32_t)type);
+    return answer == 2U ? make_soft_err() : make_bool_val(answer == 1U);
+  }
+  return make_soft_err();
+}
+
 static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
                                         cel_binop_t op,
                                         const femu_cel_val_t *a,
@@ -4148,6 +4270,14 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
     case CEL_BOP_GT:
     case CEL_BOP_GE: {
       int cmp = 0;
+      if (femu_cel_abstract_kind((uint32_t)a->kind) || femu_cel_abstract_kind((uint32_t)b->kind)) {
+        bool left = a->kind == FEMU_CEL_VAL_BOUNDED;
+        const femu_cel_val_t *bounded = left ? a : b, *c = left ? b : a;
+        if (bounded->kind != FEMU_CEL_VAL_BOUNDED || femu_cel_abstract_kind((uint32_t)c->kind)) return make_soft_err();
+        uint32_t steps = 0U;
+        int r = cel_bounded_relation(bounded, left ? op : (cel_binop_t)femu_cel_mirrored((uint32_t)op), c, &steps);
+        return r == CEL_EQ_SOFT_ERR ? make_soft_err() : make_bool_val(r == CEL_EQ_TRUE);
+      }
       if (!cel_compare_ord(a, b, &cmp)) return make_soft_err();
       if (op == CEL_BOP_LT) return make_bool_val(cmp < 0);
       if (op == CEL_BOP_LE) return make_bool_val(cmp <= 0);
@@ -4169,9 +4299,18 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
           !cel_text_has_lone_unit(a->u.slice_v.ptr, a->u.slice_v.len)) {
         return make_bool_val(cel_map_lookup(b, a->u.slice_v) != NULL);
       }
-      if (b->kind == FEMU_CEL_VAL_PARTIAL_MAP && a->kind == FEMU_CEL_VAL_STRING &&
-          !cel_text_has_lone_unit(a->u.slice_v.ptr, a->u.slice_v.len)) {
-        return cel_map_lookup(b, a->u.slice_v) != NULL ? make_bool_val(true) : make_soft_err();
+      if (b->kind == FEMU_CEL_VAL_PARTIAL_LIST) {
+        int held = cel_list_holds(b, a);
+        if (held == CEL_EQ_HARD_ERR) return make_hard_err();
+        return held == CEL_EQ_TRUE ? make_bool_val(true) : make_soft_err();
+      }
+      if ((b->kind == FEMU_CEL_VAL_PARTIAL_MAP || b->kind == FEMU_CEL_VAL_QUERY_DATA ||
+           b->kind == FEMU_CEL_VAL_PARTIAL_MAP_EXCLUDING) &&
+          a->kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(a->u.slice_v.ptr, a->u.slice_v.len)) {
+        /* Production answers a key the query does not constrain as absent (`fs-rules-v1/diffs/queries#blocked-nofilter`).
+         * Reading that key stays undetermined. */
+        if (cel_map_lookup(b, a->u.slice_v) != NULL) return make_bool_val(true);
+        return b->kind == FEMU_CEL_VAL_PARTIAL_MAP_EXCLUDING ? make_soft_err() : make_bool_val(false);
       }
       return make_soft_err();
     }
@@ -4607,8 +4746,8 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           break;
         }
         femu_cel_val_t out = make_soft_err();
-        if ((obj.kind == FEMU_CEL_VAL_MAP || obj.kind == FEMU_CEL_VAL_PARTIAL_MAP) &&
-            idx.kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(idx.u.slice_v.ptr, idx.u.slice_v.len)) {
+        if (idx.kind == FEMU_CEL_VAL_STRING && !cel_text_has_lone_unit(idx.u.slice_v.ptr, idx.u.slice_v.len)) {
+          /* NULL when `obj` is not a map. */
           const femu_cel_val_t *found = cel_map_lookup(&obj, idx.u.slice_v);
           if (found != NULL) out = *found;
         } else if (obj.kind == FEMU_CEL_VAL_LIST && idx.kind == FEMU_CEL_VAL_INT) {
@@ -4765,6 +4904,10 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           vm->vstack[vm->vsp - 1U] = make_soft_err();
           break;
         }
+        if (femu_cel_abstract_kind((uint32_t)v.kind)) {
+          vm->vstack[vm->vsp - 1U] = cel_abstract_is(&v, (cel_is_type_t)in->subop);
+          break;
+        }
         /* Note: `Set` returns `false` on ALL `is <type>` checks (`eval.rs:6492`)! */
         bool ok = false;
         switch ((cel_is_type_t)in->subop) {
@@ -4775,7 +4918,7 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           case CEL_IS_INT:       ok = (v.kind == FEMU_CEL_VAL_INT); break;
           case CEL_IS_LATLNG:    ok = (v.kind == FEMU_CEL_VAL_LATLNG); break;
           case CEL_IS_LIST:      ok = (v.kind == FEMU_CEL_VAL_LIST); break;
-          case CEL_IS_MAP:       ok = (v.kind == FEMU_CEL_VAL_MAP || v.kind == FEMU_CEL_VAL_PARTIAL_MAP); break;
+          case CEL_IS_MAP:       ok = (v.kind == FEMU_CEL_VAL_MAP); break;
           case CEL_IS_NUMBER:    ok = (v.kind == FEMU_CEL_VAL_INT || v.kind == FEMU_CEL_VAL_FLOAT); break;
           case CEL_IS_PATH:      ok = (v.kind == FEMU_CEL_VAL_PATH); break;
           case CEL_IS_SET:       ok = false; break;
@@ -4793,7 +4936,7 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         bool soft = false;
         for (uint16_t i = 0U; i < cnt; i++) {
           if (base[i].kind == FEMU_CEL_VAL_HARD_ERR) return make_hard_err();
-          if (base[i].kind == FEMU_CEL_VAL_SOFT_ERR) soft = true;
+          if (femu_cel_abstract_kind((uint32_t)base[i].kind)) soft = true;
         }
         vm->vsp -= cnt;
         if (soft) {
@@ -4822,7 +4965,7 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         bool soft = false;
         for (uint32_t i = 0U; i < pair_slots; i++) {
           if (base[i].kind == FEMU_CEL_VAL_HARD_ERR) return make_hard_err();
-          if (base[i].kind == FEMU_CEL_VAL_SOFT_ERR) soft = true;
+          if (femu_cel_abstract_kind((uint32_t)base[i].kind)) soft = true;
         }
         vm->vsp -= pair_slots;
         if (soft) {

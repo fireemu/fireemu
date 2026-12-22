@@ -16,6 +16,9 @@ EXTENDS Naturals, FiniteSets, Sequences
      is aborted (retryable), which releases its locks;
    - a waiting request whose connection drops, or whose wait times out, leaves
      no wait record behind;
+   - a transaction begun as the retry of a live one (its commit was refused and
+     the client gave it up) rolls that one back first, so its locks hold up
+     neither the new attempt nor anyone else (store.rs retry_transaction);
    - on the gRPC Write stream (streams.rs write_stream, handle_write_request)
      the requests of one stream are handled one at a time, in order: a write
      that runs into the locks is held on its stream, the requests the client
@@ -37,7 +40,8 @@ EXTENDS Naturals, FiniteSets, Sequences
      "ws_no_hold"   a contended Write-stream write is answered ABORTED at once;
      "ws_overtake"  a request queued behind a held Write-stream write is handled
                     before it;
-     "ws_no_cancel" a Write stream that is reset keeps its held record.
+     "ws_no_cancel" a Write stream that is reset keeps its held record;
+     "retry_keeps"  a retry leaves the live attempt it names with its locks.
    Only "fixed" satisfies every invariant (see FirestoreTxLocks*.cfg).
    `MaxWsReqs` bounds the requests of the Write stream: FirestoreTxLocks.cfg
    leaves the stream idle (0) for the two-transaction checks, and
@@ -48,7 +52,7 @@ CONSTANTS Keys, Txs, MaxVer, MaxResets, MaxWsReqs, Variant
 ASSUME Txs \subseteq Nat
 ASSUME MaxWsReqs \in Nat
 ASSUME Variant \in {"fixed", "optimistic", "no_cancel", "no_deadlock",
-                    "ws_no_hold", "ws_overtake", "ws_no_cancel"}
+                    "ws_no_hold", "ws_overtake", "ws_no_cancel", "retry_keeps"}
 
 WsLive == {"open", "halfclosed"}
 
@@ -76,13 +80,14 @@ VARIABLES
   wsApplied,    \* Seq(index): the stream's requests whose writes were applied, in order
   wsEarly,      \* a contended stream write was refused before its wait passed
   \* History variables for the safety properties
+  retried,      \* SUBSET Txs: transactions a retry named
   lockBroken,   \* a document read by an active transaction changed under it
   wroteBy       \* SUBSET Txs: transactions whose writes were applied
 
 wsVars == <<wsConn, wsQ, wsSent, wsHeld, wsApplied, wsEarly>>
 
 vars == <<ver, txState, pinned, snap, readSet, readVer, commitReq, commitW, waitRec,
-          victim, oobReq, oobKey, resets, lockBroken, wroteBy, wsVars>>
+          victim, oobReq, oobKey, resets, retried, lockBroken, wroteBy, wsVars>>
 
 ZeroMap == [k \in Keys |-> 0]
 
@@ -100,6 +105,7 @@ Init ==
   /\ oobReq = "none"
   /\ oobKey \in Keys
   /\ resets = 0
+  /\ retried = {}
   /\ lockBroken = FALSE
   /\ wroteBy = {}
   /\ wsConn = "open"
@@ -126,6 +132,20 @@ Begin(t) ==
   /\ txState' = [txState EXCEPT ![t] = "active"]
   /\ UNCHANGED <<ver, pinned, snap, readSet, readVer, commitReq, commitW, waitRec, victim,
                  oobReq, oobKey, resets, lockBroken, wroteBy>>
+  /\ UNCHANGED <<retried, wsVars>>
+
+\* `beginTransaction` with `retryTransaction` = p: the retry t begins, and p ends if it is still live. A Commit of p that
+\* waits is answered by its next attempt.
+Retry(t, p) ==
+  /\ txState[t] = "idle"
+  /\ txState[p] # "idle"
+  /\ txState' = [txState EXCEPT ![t] = "active",
+                                ![p] = IF @ = "active" /\ Variant # "retry_keeps" THEN "aborted" ELSE @]
+  /\ readSet' = IF Variant = "retry_keeps" THEN readSet ELSE [readSet EXCEPT ![p] = {}]
+  /\ waitRec' = IF Variant = "retry_keeps" THEN waitRec ELSE [waitRec EXCEPT ![p] = {}]
+  /\ retried' = retried \cup {p}
+  /\ UNCHANGED <<ver, pinned, snap, readVer, commitReq, commitW, victim, oobReq, oobKey, resets,
+                 lockBroken, wroteBy>>
   /\ UNCHANGED wsVars
 
 \* A read in the transaction: pins the snapshot at the first read and locks the document.
@@ -140,7 +160,7 @@ Read(t, k) ==
        /\ readVer' = [readVer EXCEPT ![t][k] = s[k]]
   /\ UNCHANGED <<ver, txState, commitReq, commitW, waitRec, victim, oobReq, oobKey, resets,
                  lockBroken, wroteBy>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 \* A transaction ends without writing: rollback, or its idle or lifetime budget runs out.
 Finish(t) ==
@@ -150,7 +170,7 @@ Finish(t) ==
   /\ waitRec' = [waitRec EXCEPT ![t] = {}]
   /\ UNCHANGED <<ver, pinned, snap, readVer, commitReq, commitW, victim, oobReq, oobKey,
                  resets, lockBroken, wroteBy>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 \* One attempt of transaction t's Commit (on arrival, and on every retry while it waits).
 CommitAttempt(t, w) ==
@@ -208,14 +228,14 @@ CommitSend(t, w) ==
   /\ commitW' = [commitW EXCEPT ![t] = w]
   /\ CommitAttempt(t, w)
   /\ UNCHANGED <<pinned, snap, readVer, oobReq, oobKey, resets>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 \* A waiting Commit is attempted again (a release, or the poll interval).
 CommitRetry(t) ==
   /\ commitReq[t] = "waiting"
   /\ CommitAttempt(t, commitW[t])
   /\ UNCHANGED <<commitW, pinned, snap, readVer, oobReq, oobKey, resets>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 \* The wait bound passes: ABORTED ("Too much contention"), the transaction stays active.
 CommitTimeout(t) ==
@@ -224,7 +244,7 @@ CommitTimeout(t) ==
   /\ waitRec' = [waitRec EXCEPT ![t] = {}]
   /\ UNCHANGED <<ver, txState, pinned, snap, readSet, readVer, commitW, victim, oobReq, oobKey,
                  resets, lockBroken, wroteBy>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 \* The client's connection (or gRPC stream) goes away while the Commit waits.
 CommitDrop(t) ==
@@ -233,7 +253,7 @@ CommitDrop(t) ==
   /\ waitRec' = IF Variant = "no_cancel" THEN waitRec ELSE [waitRec EXCEPT ![t] = {}]
   /\ UNCHANGED <<ver, txState, pinned, snap, readSet, readVer, commitW, victim, oobReq, oobKey,
                  resets, lockBroken, wroteBy>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 \* One attempt of the write outside any transaction.
 OobAttempt ==
@@ -251,21 +271,21 @@ OobSend ==
   /\ OobAttempt
   /\ UNCHANGED <<txState, pinned, snap, readSet, readVer, commitReq, commitW, waitRec, victim,
                  oobKey, resets, wroteBy>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 OobRetry ==
   /\ oobReq = "waiting"
   /\ OobAttempt
   /\ UNCHANGED <<txState, pinned, snap, readSet, readVer, commitReq, commitW, waitRec, victim,
                  oobKey, resets, wroteBy>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 OobEnd ==
   /\ oobReq = "waiting"
   /\ oobReq' \in {"aborted", "dropped"}
   /\ UNCHANGED <<ver, txState, pinned, snap, readSet, readVer, commitReq, commitW, waitRec,
                  victim, oobKey, resets, lockBroken, wroteBy>>
-  /\ UNCHANGED wsVars
+  /\ UNCHANGED <<retried, wsVars>>
 
 \* Reset of the data, or a snapshot restore: every transaction is forgotten (its token is of
 \* the previous incarnation), so every lock and wait record goes. Waiting requests stay and are
@@ -284,12 +304,12 @@ Reset ==
             /\ wsHeld' = FALSE
        ELSE UNCHANGED <<wsConn, wsQ, wsHeld>>
   /\ UNCHANGED <<pinned, snap, readVer, commitReq, commitW, victim, oobReq, oobKey,
-                 lockBroken, wroteBy, wsSent, wsApplied, wsEarly>>
+                 retried, lockBroken, wroteBy, wsSent, wsApplied, wsEarly>>
 
 \* --- The gRPC Write stream ---
 
 TxVars == <<txState, pinned, snap, readSet, readVer, commitReq, commitW, waitRec, victim,
-            oobReq, oobKey, resets, wroteBy>>
+            oobReq, oobKey, resets, retried, wroteBy>>
 
 \* The client sends one more WriteRequest that writes `k`; it queues behind any request not yet
 \* answered.
@@ -396,6 +416,7 @@ Next ==
   \/ Reset
   \/ \E k \in Keys : WsSend(k)
   \/ WsAttempt \/ WsOvertake \/ WsTimeout \/ WsHalfClose \/ WsFinish \/ WsDrop
+  \/ \E t, p \in Txs : Retry(t, p)
   \/ Quiet
 
 \* The wait bound is a wall-clock timer: a waiting request is eventually answered.
@@ -418,6 +439,7 @@ TypeOK ==
   /\ oobReq \in ReqStates
   /\ resets \in 0..MaxResets
   /\ wroteBy \subseteq Txs
+  /\ retried \subseteq Txs
   /\ wsConn \in WsLive \cup {"ok", "aborted", "reset"}
   /\ wsSent \in 0..MaxWsReqs
   /\ wsHeld \in BOOLEAN
@@ -425,6 +447,9 @@ TypeOK ==
 
 \* Locks are released whenever a transaction ends (commit, rollback, expiry, deadlock, reset).
 LocksOnlyForActive == \A t \in Txs : ~Active(t) => readSet[t] = {}
+
+\* The attempt a retry named holds nothing up.
+RetriedHoldsNothing == \A t \in retried : readSet[t] = {} /\ waitRec[t] = {}
 
 \* A document an active transaction read never changes under it.
 ReadLocksHonoured == ~lockBroken

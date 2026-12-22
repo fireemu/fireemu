@@ -6,5 +6,5 @@ Caller:  Alice, Bob, None
 Profile: Strict, Emulator
 Extra:   None, SameEq, OtherField
 
-# An equality and an `in` on the same field are combined only where they agree (the reference keeps the later atom).
+# Each candidate of the `in` is its own disjunct; an equality on the same field beside it is combined only with candidates that repeat it.
 IF [Extra] = "SameEq" THEN [Values] IN {"One", "Repeat"};

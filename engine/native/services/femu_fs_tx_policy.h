@@ -198,6 +198,19 @@ static inline uint32_t femu_fs_rollback_action(bool found, uint32_t state, bool 
   return state == 3U ? 3U : 0U;
 }
 
+/* What `beginTransaction` does with the transaction its `retryTransaction` names: 0 begin the new attempt, 1 refuse a token
+ * this database never issued, 2 refuse a read-only transaction, whether or not it is over, 3 roll the named attempt back
+ * and then begin. The client that retries a live attempt gave it up, so its locks must not hold up the attempts of others
+ * or the new one. An issued token whose slot was reused names an attempt that is over. */
+static inline uint32_t femu_fs_retry_action(bool issued, bool found, bool read_only, bool live)
+  _ensures(return == (!issued ? 1 : found && read_only ? 2 : found && live ? 3 : 0))
+{
+  if (!issued) return 1U;
+  if (!found) return 0U;
+  if (read_only) return 2U;
+  return live ? 3U : 0U;
+}
+
 /* A read must distinguish a refused commit, a deadlock victim and an ordinary missing or inactive slot. */
 static inline uint32_t femu_fs_read_tx_error(bool found, uint32_t state, bool refused, bool victim)
   _ensures(return == (found && refused ? 2 : !found || (state != 1 && state != 2) ? (found && victim ? 12 : 6) : 0))

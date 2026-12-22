@@ -1,0 +1,10 @@
+Op	Rule	Path	Nest	Profile
+Equal	Is	Top	Alone	Strict
+Two	OneOf	Caller	Alone	Emulator
+Any	HoldsAny	Top	Alone	Strict
+Any	Holds	Top	Alone	Strict
+Outside	NoneOf	Top	Alone	Strict
+Below	UpTo	Nested	And	Strict
+Equal	Is	Top	Or	Strict
+Equal	Is	Top	AndOr	Strict
+None	Not	Top	Alone	Strict

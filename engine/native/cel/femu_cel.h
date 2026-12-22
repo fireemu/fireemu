@@ -105,11 +105,20 @@ typedef enum {
   FEMU_CEL_VAL_LIST,
   FEMU_CEL_VAL_SET,
   FEMU_CEL_VAL_MAP,
-  FEMU_CEL_VAL_PARTIAL_MAP, /* Query proof `resource.data`: missing keys are undetermined (`SoftErr`) */
+  FEMU_CEL_VAL_PARTIAL_MAP, /* Query proof: a map known in part; reading a missing key is undetermined (`SoftErr`) */
   FEMU_CEL_VAL_MAP_DIFF,
   FEMU_CEL_VAL_NAMESPACE,
   FEMU_CEL_VAL_SOFT_ERR,
-  FEMU_CEL_VAL_HARD_ERR
+  FEMU_CEL_VAL_HARD_ERR,
+  /* The kinds below stand for every value a query proof has to answer for (reference `value.rs`). */
+  FEMU_CEL_VAL_PARTIAL_LIST, /* `list_v`: a list holding at least these items */
+  /* `map_v`: a value satisfying every entry, whose key is `<`, `<=`, `>`, `>=` or `!=` and whose value is the operand.
+   * The operands of the four ranges are of one ordered class. */
+  FEMU_CEL_VAL_BOUNDED,
+  FEMU_CEL_VAL_PARTIAL_MAP_EXCLUDING, /* `diff_v`: the PARTIAL_MAP `lhs_map` that is none of the `!=` operands of `rhs_map` */
+  /* `map_v`: the `resource.data` of a `list`. It answers as a partial map, and `keys()`, `size()` and `get(key, default)`
+   * from the keys the query constrains only, as production does. */
+  FEMU_CEL_VAL_QUERY_DATA
 } femu_cel_val_kind_t;
 
 typedef struct femu_cel_val femu_cel_val_t;

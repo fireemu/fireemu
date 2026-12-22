@@ -270,7 +270,7 @@ static void node_html(femu_sbuf_t *b, femu_slice_t source, const femu_cel_covera
     femu_sbuf_puts(b, "<span class=\"coverage-expr\" title=\"");
     for (const femu_cel_observation_t *v = n->values; v; v = v->next) {
       const char *label = v->value.kind == FEMU_CEL_VAL_BOOL ? femu_report_boolean(v->value.u.bool_v) :
-                          v->value.kind >= FEMU_CEL_VAL_SOFT_ERR ? "undefined" : "value";
+                          v->value.kind == FEMU_CEL_VAL_SOFT_ERR || v->value.kind == FEMU_CEL_VAL_HARD_ERR ? "undefined" : "value";
       format(b, "%s x%" PRIu64 " ", label, v->count);
     }
     femu_sbuf_puts(b, "\">");

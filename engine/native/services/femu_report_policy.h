@@ -6,11 +6,14 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* CEL's composite kinds occupy 6 through 16. The last label covers fragments and unknown kinds. */
+/* CEL's composite kinds occupy 6 through 16. A list (19) or a map (21, 22) known in part is reported as a list or a map.
+ * The last label covers fragments and unknown kinds. */
 static inline uint32_t femu_report_composite(uint32_t kind)
-  _ensures(return == (kind >= 6 && kind <= 16 ? kind - 6 : 11))
+  _ensures(return == (kind >= 6 && kind <= 16 ? kind - 6 : kind == 19 ? 5 : kind == 21 || kind == 22 ? 7 : 11))
   _ensures(return <= 11)
 {
+  if (kind == 19U) return 5U;
+  if (kind == 21U || kind == 22U) return 7U;
   if (kind < 6U || kind > 16U) return 11U;
   return kind - 6U;
 }
