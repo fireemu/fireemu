@@ -1524,7 +1524,9 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
   }
   femu_session_store_leave(scoped, &store);
   uint32_t source = femu_storage_claim_source(verdict == FEMU_BEARER_OK, signs, svc->profile.auth_allow_unsigned_id_tokens);
-  if (source == 1U || (source == 2U && !verified.cross_project && femu_bearer_is_sdk_mock_token(tok, c->arena))) {
+  if (source == 1U ||
+      (source == 2U && (!verified.cross_project || svc->profile.auth_allow_cross_project_id_tokens) &&
+       femu_bearer_is_sdk_mock_token(tok, c->arena))) {
     if (se_adopt_claims(c, &verified.claims)) return true;
     /* A mock token without a subject keeps the refusal of its verification (`mock_fallback`). */
     if (verdict == FEMU_BEARER_OK) verified.verdict = FEMU_BEARER_MALFORMED;

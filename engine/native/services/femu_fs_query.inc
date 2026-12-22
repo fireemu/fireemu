@@ -4135,15 +4135,25 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
   const femu_json_val_t *jsub = femu_json_object_get(claims, femu_slice_from_cstr("sub"));
   if (jaud && jaud->kind == FEMU_JSON_STRING && jaud->u.str_val.len && !femu_slice_eq(jaud->u.str_val, project)) {
     if (!svc->profile.auth_allow_cross_project_id_tokens) goto refused;
-    if (!femu_slice_eq(jaud->u.str_val, svc->project_id) && !femu_session_is_named(svc, jaud->u.str_val)) return false;
-    femu_bearer_result_t foreign = {.claims = *claims, .decoded = true, .cross_project = true};
-    femu_bearer_policy_t policy = {jaud->u.str_val, femu_services_i128_to_ts(now).seconds, 0, true};
-    femu_session_store_scope_t store;
-    if (!femu_session_store_enter(svc, policy.project, arena, &store)) return false;
-    bool valid = femu_bearer_check_claims(svc, &policy, arena, &foreign) == FEMU_BEARER_OK &&
-                 femu_bearer_check_account(svc, arena, &foreign) == FEMU_BEARER_OK;
-    femu_session_store_leave(svc, &store);
-    if (!valid) return false;
+    bool valid = false;
+    if (femu_slice_eq(jaud->u.str_val, svc->project_id) || femu_session_is_named(svc, jaud->u.str_val)) {
+      femu_bearer_result_t foreign = {.claims = *claims, .decoded = true, .cross_project = true};
+      femu_bearer_policy_t policy = {jaud->u.str_val, femu_services_i128_to_ts(now).seconds, 0, true};
+      femu_session_store_scope_t store;
+      if (!femu_session_store_enter(svc, policy.project, arena, &store)) return false;
+      valid = femu_bearer_check_claims(svc, &policy, arena, &foreign) == FEMU_BEARER_OK &&
+              femu_bearer_check_account(svc, arena, &foreign) == FEMU_BEARER_OK;
+      femu_session_store_leave(svc, &store);
+    }
+    if (!valid) {
+      bool permitted = svc->profile.auth_allow_unsigned_id_tokens;
+      femu_slice_t raw;
+      bool sdk_header = permitted && shape == 2U &&
+                        femu_base64url_decode(femu_slice_from_bytes(tok.ptr, first), arena, &raw) == FEMU_CRYPTO_OK &&
+                        femu_slice_eq(raw, femu_slice_from_cstr("{\"alg\":\"none\",\"type\":\"JWT\"}"));
+      bool sub_ok = jsub != NULL && jsub->kind == FEMU_JSON_STRING;
+      if (!femu_fs_mock_allowed(permitted, shape, sdk_header, true, sub_ok)) return false;
+    }
     goto accepted;
   }
   bool aud_ok = project.len > 0U && jaud != NULL && jaud->kind == FEMU_JSON_STRING && femu_slice_eq(jaud->u.str_val, project);

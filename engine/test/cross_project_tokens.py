@@ -49,6 +49,21 @@ def exercise(enabled):
         for changes in [{"exp": 1}, {"iss": "https://securetoken.google.com/project-b"}, {"aud": ""}, {"sub": ""}]:
             raw = json.dumps({**claims, **changes}).encode()
             cases.append((uid, head + "." + base64.urlsafe_b64encode(raw).decode().rstrip("=") + ".", False))
+    if enabled and not sig:
+        sdk_mock = ".".join(
+            base64.urlsafe_b64encode(json.dumps(part, separators=(",", ":")).encode()).decode().rstrip("=")
+            for part in ({"alg": "none", "type": "JWT"},
+                         {"aud": "project-a", "sub": "mock-user", "iat": 0, "exp": 3600,
+                          "iss": "https://securetoken.google.com/project-a"})
+        ) + "."
+        for service, method, path, body, expected_status in [
+            ("FIRESTORE", "PATCH", "/v1/projects/project-b/databases/(default)/documents/users/mock-user", '{"fields":{}}', 200),
+            ("FIRESTORE", "PATCH", "/v1/projects/project-b/databases/(default)/documents/users/other-user", '{"fields":{}}', 403),
+            ("FIREBASE_STORAGE", "POST", "/v0/b/project-b.appspot.com/o?uploadType=media&name=mock-user", "data", 200),
+            ("FIREBASE_STORAGE", "POST", "/v0/b/project-b.appspot.com/o?uploadType=media&name=other-user", "data", 403),
+        ]:
+            status, data = request(service, method, path, body, sdk_mock)
+            assert status == expected_status, (service, "sdk_mock", path, status, data)
     if enabled:
         cases.append((uid, token, False))
     for index, (name, jwt, allow) in enumerate(cases):
