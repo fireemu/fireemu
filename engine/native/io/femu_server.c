@@ -4998,6 +4998,17 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       storage_body_release(srv, c);
       continue;
     }
+    if (c->is_storage_port && srv->services.profile.kind == FEMU_PROFILE_STRICT && req.headers_complete &&
+        we != FEMU_WIRE_ERR_HOST_FORBIDDEN && req.target.len >= 16384U) {
+      bool whole = we == FEMU_WIRE_OK;
+      send_http1_slice(srv, c, 400U, "Bad Request", "text/plain; charset=utf-8", NULL, 0U,
+                       femu_slice_from_cstr("Bad Request"), whole && req.keep_alive);
+      c->sent_100_continue = false;
+      if (!c->active || !whole) break;
+      consume_http1_request(c, req.consumed_bytes, is_st_head);
+      storage_body_release(srv, c);
+      continue;
+    }
     if (is_st_head && !is_st_set_rules && req.headers_complete &&
         (we == FEMU_WIRE_OK || we == FEMU_WIRE_NEED_MORE) && !storage_reserve_body(srv, c, &req)) {
       static const femu_http_header_t k_retry[] = {

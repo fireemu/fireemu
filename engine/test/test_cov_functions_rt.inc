@@ -1353,7 +1353,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
   snprintf(marker, sizeof(marker), "%s/tick", fn_dir);
   CHECK(unlink(marker) == 0 || errno == ENOENT);
   for (int mode = 0; mode < 4; mode++) {
-    femu_profile_t profile;
+    femu_profile_t profile = {0};
     femu_profile_set(&profile, mode ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
     femu_profile_set_production_exact(&profile, mode == 3);
     cfg.profile = &profile;

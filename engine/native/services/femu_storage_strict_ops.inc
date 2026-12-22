@@ -3731,7 +3731,8 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   }
   c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   /* Production Google Front End refuses Storage URLs of 16 KiB or longer with 400 Bad Request. */
-  size_t target_len = req->path_raw.len + (req->query_raw.len > 0U ? 1U + req->query_raw.len : 0U);
+  size_t target_len = req->target.len > 0U ? req->target.len
+                                           : (req->path_raw.len + (req->query_raw.len > 0U ? 1U + req->query_raw.len : 0U));
   if (c.strict && target_len >= 16384U) {
     return se_plain_text(&c, 400U, "Bad Request");
   }

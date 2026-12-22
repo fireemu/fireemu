@@ -8,6 +8,22 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.8] - 2026-12-22
+
+### Added
+
+- Test Worlds: formal TLA+ specification (`NamedRestore.tla`) and negative violation configurations verifying named session snapshot restore atomicity, ID-token epoch preservation, OIDC lifecycle rotation, and per-project runtime Firestore Security Rules rollback, registered in `verify-tla.sh`.
+
+### Fixed
+
+- Cloud Storage & Firestore (`strict`): allow unsigned `@firebase/rules-unit-testing` mock ID tokens (`alg: "none"`) across projects when `auth.allowCrossProjectIdTokens = true` is configured, enforcing Security Rules `request.auth.uid` checks on both Firestore and Cloud Storage.
+- Cloud Storage (`strict`): reject request targets of `16 KiB` or longer (`>= 16,384` bytes, including trailing `?` and before body admission) with `400 Bad Request`, matching live Google Front End behavior on `firebasestorage.googleapis.com` and `storage.googleapis.com`.
+- Test Worlds (Realtime Database): authenticate named session Auth users under `strict` when accessing `<session>-default-rtdb` or bare `<session>` namespaces, and inherit startup `database.rules.json` rules and indexes onto `<project>-default-rtdb` on `POST /v1/sessions` (failing closed with `500` on error).
+- Test Worlds (Cloud Storage Rules): resolve `firestore.get()` and `firestore.exists()` against the bucket's owning project rather than always reading the default project.
+- Test Worlds (Session Lifecycle & Snapshots): delete per-project runtime Firestore Security Rules on `DELETE /v1/sessions/{name}` and creation rollback, capture and restore per-project runtime Firestore Security Rules in named session snapshots, and preserve pre-snapshot ID token validity while rotating OIDC lifecycle epoch during `POST /v1/sessions/{name}:restore`.
+- Server concurrency: raise default per-product listener connection limit from `256` to `1,024`, propagate `daemon.maxConnections` consistently across product listeners, and emit a rate-limited `stderr` warning when the limit is reached.
+- Tests: deflake `49w-fs-webchannel` under parallel load and zero-initialize `femu_profile_t` in `test_cov_functions_rt.inc`.
+
 ## [1.0.0-rc.7] - 2026-12-22
 
 ### Fixed
