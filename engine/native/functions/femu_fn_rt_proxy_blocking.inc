@@ -761,15 +761,16 @@ static void rt_send_callable_refusal(femu_fn_runtime_t *rt,
   fn_db_free(&body);
 }
 
-/* The caller's address as dotted text (`std::net::IpAddr` `Display`). The listeners are IPv4 only
- * (`femu_event_loop.c`), so an IPv4 peer is the only kind; false when the socket cannot name one, and nothing is then
- * claimed about where the request came from. */
+/* Use the socket peer even when the client supplies forwarding headers. */
 static bool rt_peer_address(const femu_conn_t *c, char *out, size_t cap) {
-  struct sockaddr_in peer;
+  struct sockaddr_storage peer = {0};
   socklen_t len = (socklen_t)sizeof(peer);
-  memset(&peer, 0, sizeof(peer));
-  if (getpeername(c->fd, (struct sockaddr *)&peer, &len) != 0 || peer.sin_family != AF_INET) return false;
-  return inet_ntop(AF_INET, &peer.sin_addr, out, (socklen_t)cap) != NULL;
+  if (getpeername(c->fd, (struct sockaddr *)&peer, &len) != 0) return false;
+  if (peer.ss_family == AF_INET && len >= sizeof(struct sockaddr_in))
+    return inet_ntop(AF_INET, &((struct sockaddr_in *)&peer)->sin_addr, out, (socklen_t)cap) != NULL;
+  if (peer.ss_family == AF_INET6 && len >= sizeof(struct sockaddr_in6))
+    return inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&peer)->sin6_addr, out, (socklen_t)cap) != NULL;
+  return false;
 }
 
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
@@ -1152,7 +1153,7 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     return;
   }
   uint32_t occupied = rt_running_worker_count(rt->outbox.running_count, rt->active_http_count, rt->active_blocking_count, rt->late_event_count);
-  if (femu_fn_rt_run_refusal(occupied, rt->srv->functions_max_running, 0U) != 0U) {
+  if (femu_fn_rt_run_refusal(occupied, rt->srv->functions_max_running) != 0U) {
     char message[256];
     (void)snprintf(message, sizeof(message), "function %s is at its concurrency limit; retry later", def->name);
     femu_arena_destroy(&arena);
@@ -1261,7 +1262,7 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   if (strict) {
     /* Where the request came from, as production's front end sets it (reference `http.rs`
      * `add_strict_forwarding_headers`); the caller's own fields were dropped above. */
-    char peer[INET_ADDRSTRLEN];
+    char peer[INET6_ADDRSTRLEN];
     if (rt_peer_address(client_conn, peer, sizeof(peer))) fn_db_printf(&ureq, "X-Forwarded-For: %s\r\n", peer);
     fn_db_puts(&ureq, "X-Forwarded-Proto: https\r\n");
   }
@@ -1663,17 +1664,10 @@ static bool rt_cb_auth_blocking(void *ctx,
     return true;
   }
   uint32_t occupied = rt_running_worker_count(rt->outbox.running_count, rt->active_http_count, rt->active_blocking_count, rt->late_event_count);
-  uint32_t full = femu_fn_rt_run_refusal(occupied, rt->srv->functions_max_running, rt->active_blocking_count);
-  if (full == 1U) {
+  if (femu_fn_rt_run_refusal(occupied, rt->srv->functions_max_running) != 0U) {
     if (out_http_status) *out_http_status = FEMU_SVC_AUTH_BLOCKING_CAPACITY;
     if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
     if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "function %s is at its concurrency limit; retry later", def->name);
-    return false;
-  }
-  if (full == 2U) {
-    if (out_http_status) *out_http_status = 503U;
-    if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
-    if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function recursion limit exceeded");
     return false;
   }
 
@@ -1909,11 +1903,16 @@ static bool rt_cb_auth_blocking(void *ctx,
   bool io_err = false;
   rt_python_lease_t lease = {0};
   rt_python_acquire(rt, &lease);
-  rt->blocking_ids[rt->active_blocking_count++] = blocking_req_id;
+  /* The control view reports at most the first 64 roots. */
+  if (rt->active_blocking_count < sizeof(rt->blocking_ids) / sizeof(rt->blocking_ids[0]))
+    rt->blocking_ids[rt->active_blocking_count] = blocking_req_id;
+  rt->active_blocking_count++;
 
-  while (!rt_is_stopping(rt) && rt_mono_ms() < deadline && !eof_seen && !io_err) {
+  while (!rt_is_stopping(rt) && !eof_seen && !io_err) {
+    /* Nested calls may have kept us off the socket past the deadline. Drain once without writing or waiting. */
+    bool expired = rt_mono_ms() >= deadline;
     bool made_progress = false;
-    while (wpos < req_wire.len) {
+    while (!expired && wpos < req_wire.len) {
       ssize_t w = write(bfd, req_wire.buf + wpos, req_wire.len - wpos);
       uint32_t step = femu_fn_rt_write_step(w, errno == EINTR, errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOTCONN);
       if (w > 0) {
@@ -1927,6 +1926,13 @@ static bool rt_cb_auth_blocking(void *ctx,
         io_err = true;
         break;
       }
+    }
+
+    /* Finish the loopback request before another signup can suspend this frame with its request unsent. */
+    if (!expired && !io_err && wpos < req_wire.len) {
+      struct pollfd connect_fd = {.fd = bfd, .events = POLLOUT};
+      if (poll(&connect_fd, 1, 5) < 0 && errno != EINTR) io_err = true;
+      continue;
     }
 
     char rbuf[4096];
@@ -1953,6 +1959,7 @@ static bool rt_cb_auth_blocking(void *ctx,
       }
     }
 
+    if (expired) break;
     if (!eof_seen && !io_err && !rt_is_stopping(rt)) {
       /* Pump re-entrant server connections + worker stdio pipes so SDK calls inside Blocking Auth complete! */
       femu_server_pump_reentrant_once(rt->srv, made_progress ? 0 : 5);

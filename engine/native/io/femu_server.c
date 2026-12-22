@@ -6391,6 +6391,8 @@ static bool is_valid_conn_udata(const femu_server_t *srv, const void *ud) {
                            (uint64_t)(uintptr_t)&srv->conns[srv->max_conns], (uint64_t)sizeof(femu_conn_t));
 }
 
+static void resume_deferred_requests(femu_server_t *srv);
+
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   if (srv == NULL) return;
   if (g_femu_sig_stop != 0) {
@@ -6464,6 +6466,9 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
       }
     }
   }
+  /* Retry lock waiters and expire write tokens while the outer dispatch is still paused. */
+  srv->next_write_token_deadline_ms = 0U;
+  resume_deferred_requests(srv);
   srv->nested_pump = nested;
   femu_arena_destroy(&srv->scratch_arena);
   srv->scratch_arena = saved_arena;

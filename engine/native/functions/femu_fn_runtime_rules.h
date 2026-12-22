@@ -1751,12 +1751,11 @@ static inline uint32_t femu_fn_rt_blocking_woken(bool stopping, bool discovered,
   return stopping || !hello || port == 0U || !found ? 3U : 0U;
 }
 
-/* Why a call may not start: 1 the runtime is at its concurrency limit, 2 four blocking calls already nest. */
-static inline uint32_t femu_fn_rt_run_refusal(uint64_t running, uint64_t limit, uint32_t nested)
-  _ensures(return == (running >= limit ? 1 : (nested >= 4 ? 2 : 0)))
+/* Independent Auth calls share the same worker budget as HTTP calls. */
+static inline uint32_t femu_fn_rt_run_refusal(uint64_t running, uint64_t limit)
+  _ensures(return == (running >= limit ? 1 : 0))
 {
-  if (running >= limit) return 1U;
-  return nested >= 4U ? 2U : 0U;
+  return running >= limit ? 1U : 0U;
 }
 
 /* What a blocking call that ran out of time does to the worker: 0 nothing (it was already replaced), 1 recycle the
