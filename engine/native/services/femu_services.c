@@ -920,48 +920,56 @@ void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t proj
   svc->fs_db_ruleset_count = last;
 }
 
-static void fs_db_rulesets_destroy(femu_services_t *svc) {
-  for (size_t i = 0U; i < svc->fs_db_ruleset_count; i++) fs_db_ruleset_clear(&svc->fs_db_rulesets[i]);
+void fs_db_rulesets_destroy(femu_services_t *svc, const femu_slice_t *owner) {
+  size_t kept = 0U;
+  for (size_t i = 0U; i < svc->fs_db_ruleset_count; i++) {
+    femu_fs_database_ruleset_t *entry = &svc->fs_db_rulesets[i];
+    if (owner && !femu_svc_name_matches(owner->ptr, owner->len, (const uint8_t *)entry->project, entry->project_len)) {
+      svc->fs_db_rulesets[kept++] = *entry;
+    } else {
+      fs_db_ruleset_clear(entry);
+    }
+  }
+  if (owner) {
+    if (kept != svc->fs_db_ruleset_count) {
+      svc->rules_generation++;
+      svc->rules_interval = 0U;
+    }
+    svc->fs_db_ruleset_count = kept;
+    return;
+  }
   free(svc->fs_db_rulesets);
   svc->fs_db_rulesets = NULL;
   svc->fs_db_ruleset_cap = 0U;
   svc->fs_db_ruleset_count = 0U;
 }
 
-/* Snapshots own their compiled rules and source text. Configured bucket targets are immutable server configuration. */
-typedef struct femu_rules_snapshot {
-  femu_cel_ruleset_t *firestore, *storage;
-  char *fs_source, *storage_source;
-  size_t fs_len, storage_len;
-  const femu_storage_targets_t *targets;
-  femu_fs_database_ruleset_t *entries;
-  size_t count, capacity;
-} rules_snapshot_t;
-
-static void rules_snapshot_free(rules_snapshot_t *rules) {
+void rules_snapshot_free(rules_snapshot_t *rules) {
   if (!rules) return;
   femu_cel_destroy(rules->firestore);
   femu_cel_destroy(rules->storage);
   free(rules->fs_source);
   free(rules->storage_source);
-  for (size_t i = 0U; i < rules->count; i++) fs_db_ruleset_clear(&rules->entries[i]);
+  for (size_t i = 0U; i < rules->owned; i++) fs_db_ruleset_clear(&rules->entries[i]);
   free(rules->entries);
   free(rules);
 }
 
-/* Capture the default scope, or combine a saved default scope with the current named projects before publishing. */
-static rules_snapshot_t *rules_snapshot_prepare(const femu_services_t *svc, const rules_snapshot_t *saved) {
+/* Capture one scope or stage its replacement. Only the default scope owns global rules. */
+rules_snapshot_t *rules_snapshot_prepare(const femu_services_t *svc, const rules_snapshot_t *saved, const femu_slice_t *owner) {
   rules_snapshot_t *next = calloc(1U, sizeof(*next));
   if (!next) return NULL;
-  next->targets = saved ? saved->targets : svc->storage_targets;
-  next->fs_len = saved ? saved->fs_len : svc->active_rules_source_len;
-  next->storage_len = saved ? saved->storage_len : svc->storage_rules_source_len;
-  const char *fs = saved ? saved->fs_source : svc->active_rules_source;
-  const char *storage = saved ? saved->storage_source : svc->storage_rules_source;
-  if (fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)fs, next->fs_len),
-                         &next->firestore, &next->fs_source, NULL, NULL, NULL) != FEMU_CEL_OK ||
-      fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)storage, next->storage_len),
-                         &next->storage, &next->storage_source, NULL, NULL, NULL) != FEMU_CEL_OK) goto fail;
+  if (!owner) {
+    next->targets = saved ? saved->targets : svc->storage_targets;
+    next->fs_len = saved ? saved->fs_len : svc->active_rules_source_len;
+    next->storage_len = saved ? saved->storage_len : svc->storage_rules_source_len;
+    const char *fs = saved ? saved->fs_source : svc->active_rules_source;
+    const char *storage = saved ? saved->storage_source : svc->storage_rules_source;
+    if (fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)fs, next->fs_len),
+                           &next->firestore, &next->fs_source, NULL, NULL, NULL) != FEMU_CEL_OK ||
+        fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)storage, next->storage_len),
+                           &next->storage, &next->storage_source, NULL, NULL, NULL) != FEMU_CEL_OK) goto fail;
+  }
   for (unsigned pass = 0U; pass < (saved ? 2U : 1U); pass++) {
     bool from_snapshot = saved && pass == 0U;
     size_t count = from_snapshot ? saved->count : svc->fs_db_ruleset_count;
@@ -969,7 +977,8 @@ static rules_snapshot_t *rules_snapshot_prepare(const femu_services_t *svc, cons
     for (size_t i = 0U; i < count; i++) {
       const femu_fs_database_ruleset_t *src = &entries[i];
       femu_slice_t project = femu_slice_from_bytes((const uint8_t *)src->project, src->project_len);
-      if (femu_session_is_named(svc, project) != (pass == 1U)) continue;
+      bool selected = owner ? femu_slice_eq(project, *owner) : !femu_session_is_named(svc, project);
+      if (selected != (pass == 0U)) continue;
       if (!femu_svc_rules_slot(false, next->count, FEMU_FS_MAX_DATABASE_RULESETS)) goto fail;
       if (next->count == next->capacity) {
         size_t cap = femu_capacity_next(next->capacity, FEMU_FS_MAX_DATABASE_RULESETS);
@@ -980,9 +989,14 @@ static rules_snapshot_t *rules_snapshot_prepare(const femu_services_t *svc, cons
       }
       femu_fs_database_ruleset_t *dst = &next->entries[next->count];
       *dst = *src;
+      if (owner && pass == 1U) {
+        next->count++;
+        continue;
+      }
       if (fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)src->source, src->source_len),
                              &dst->rules, &dst->source, NULL, NULL, NULL) != FEMU_CEL_OK) goto fail;
       next->count++;
+      next->owned++;
     }
   }
   return next;
@@ -1039,7 +1053,7 @@ void femu_services_destroy(femu_services_t *svc) {
   free(svc->fs_declared_db);
   svc->fs_declared_db = NULL;
   svc->fs_declared_db_capacity = svc->fs_declared_db_count = 0U;
-  fs_db_rulesets_destroy(svc);
+  fs_db_rulesets_destroy(svc, NULL);
   (void)femu_services_set_storage_rules(svc, femu_slice_from_cstr(""), NULL, NULL);
   femu_fs_admin_destroy(svc->fs_admin);
   svc->fs_admin = NULL;
@@ -1081,7 +1095,7 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   femu_cow_btree_t storage;
   bool has_timeline = femu_fs_timeline_capture(svc, NULL, &captured);
   bool has_storage = has_timeline && femu_session_scope_stage_default_storage(svc, &storage);
-  rules_snapshot_t *rules = has_storage ? rules_snapshot_prepare(svc, NULL) : NULL;
+  rules_snapshot_t *rules = has_storage ? rules_snapshot_prepare(svc, NULL, NULL) : NULL;
   bool has_tokens = rules && femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot);
   uint32_t release;
   if (!femu_svc_capture_ready(has_timeline, has_storage, has_tokens, &release)) {
@@ -1129,7 +1143,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   bool has_storage = has_auth && femu_session_scope_stage_tree(&svc->storage_store, &name, &storage_next);
   bool has_named = has_storage && femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next);
   femu_fs_timeline_t *restored = NULL;
-  rules_snapshot_t *rules = has_named ? rules_snapshot_prepare(svc, svc->snap_rules[slot]) : NULL;
+  rules_snapshot_t *rules = has_named ? rules_snapshot_prepare(svc, svc->snap_rules[slot], NULL) : NULL;
   bool has_history = rules && femu_fs_timeline_clone_list(svc->snap_fs_timelines[slot], &restored);
   uint32_t release;
   femu_store_err_t status = femu_svc_restore_status(has_auth, has_storage, has_named, has_history, &release);
@@ -1139,7 +1153,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
     if (release == 2U) femu_btree_destroy(&storage_next);
     return status;
   }
-  fs_db_rulesets_destroy(svc);
+  fs_db_rulesets_destroy(svc, NULL);
   femu_cel_destroy(svc->active_rules);
   femu_cel_destroy(svc->storage_rules);
   free(svc->active_rules_source);

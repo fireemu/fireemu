@@ -2,9 +2,8 @@
 
    A session registered for another project (`POST /v1/sessions {"project":"demo-second"}`) has its own Auth store
    (accounts, tenants, configuration), and the ID tokens issued there name the session's lifecycle epoch
-   (`firebase.fireemu_session_epoch`); a reset or a restore of that session moves the epoch on, so a token of before
-   is refused on every surface that verifies one (lookup INVALID_ID_TOKEN, Firestore 403 under strict and 401 in the
-   emulator profile, Cloud Storage 401), while the daemon's own project keeps no epoch. Firestore and Cloud Storage
+   (`firebase.fireemu_session_epoch`). Reset and re-registration invalidate earlier tokens. Strict restore
+   recovers the snapshot's ID token epoch and checks restored accounts. Firestore and Cloud Storage
    verify a token against the store of the token's project (`store_for`), never another session's.
 
    Reference: core-auth store.rs `AuthLifecycleEpoch` 1290-1311, `clear` 2222-2248, `restore_into` 6409-6413,
@@ -223,7 +222,7 @@ static bool a7_is_epoch(const char *epoch) {
 
 /* A session's tokens name its epoch as the first member of `firebase` (claims.rs `write_firebase`), in both
    profiles, signed or not; a tenant's epoch is its own; the daemon's project names none, and neither does the
-   project's tenant. The epoch moves at a reset and a restore, never at a sign-in. */
+   project's tenant. Reset rotates the epoch. Sign-in preserves it. */
 static FEMU_TEST_NOINLINE void test_strict_auth_7_epoch_claim(void) {
   for (int cfg = 0; cfg < 4; cfg++) {
     bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0;
@@ -279,6 +278,8 @@ typedef struct {
    token; this build keeps the reading it has for the daemon's own tenants (test_strict_auth_6.inc `a6_expected`):
    INVALID_ID_TOKEN, and 401. */
 static a7_answer_t a7_expected_after(const a7_row_t *r) {
+  if (r->strict && r->op == 1)
+    return r->recreate ? (a7_answer_t){"200", 200U, 200U} : (a7_answer_t){"USER_NOT_FOUND", 403U, 401U};
   a7_answer_t want;
   bool tenant_gone = r->tenant && r->op != 1;
   want.lookup = tenant_gone && r->strict ? "INVALID_TENANT_ID" : "INVALID_ID_TOKEN";
@@ -324,7 +325,7 @@ static void a7_run_row(const a7_row_t *r) {
   if (!(r->tenant && r->op != 1)) {
     if (a7_create_u1(&a, A7_P, tenant) != 200U) CHECK(sac_has(&a.x.e, "DUPLICATE_LOCAL_ID"));
     const char *fresh = a7_sign_in(&a, A7_P, tenant);
-    CHECK(fresh != NULL && strcmp(a7_epoch(&a, fresh), a7_epoch(&a, tok)) != 0);
+    CHECK(fresh != NULL && (strcmp(a7_epoch(&a, fresh), a7_epoch(&a, tok)) == 0) == (r->strict && r->op == 1));
     CHECK(a7_all_ok(a7_surfaces(&a, A7_P, tenant, fresh)));
   }
   /* The daemon's u1 was never touched. */

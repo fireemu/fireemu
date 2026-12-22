@@ -38,6 +38,75 @@ def exercise(desc, action, target, namespace):
     def ctl(path, body=None, method="POST"):
         return call(control, method, "/v1/sessions" + path, body, desc["controlToken"])
 
+    if action == "Strict":
+        fs = desc["environment"]["FIRESTORE_EMULATOR_HOST"]
+        auth = desc["environment"]["FIREBASE_AUTH_EMULATOR_HOST"]
+        world = {"name": "w1", "project": "demo-w1", "apiKeys": ["key-w1"]}
+
+        def rules(project, expression):
+            source = ("service cloud.firestore { match /databases/{d}/documents { match /{x=**} { "
+                      "allow read: if " + expression + "; } } }")
+            for db in ("", "/databases/other"):
+                call(fs, "PUT", "/emulator/v1/projects/" + project + db + ":securityRules",
+                     {"rules": {"files": [{"name": "rules", "content": source}]}}, desc["controlToken"])
+
+        def check(project, status):
+            for db in ("(default)", "other"):
+                call(fs, "GET", f"/v1/projects/{project}/databases/{db}/documents/items/missing", expected=(status,))
+
+        def signup(user):
+            return call(auth, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=key-w1",
+                        {"email": user + "@example.com", "password": "password1", "returnSecureToken": True})["idToken"]
+
+        def create_db(project):
+            call(fs, "POST", f"/v1/projects/{project}/databases?databaseId=other",
+                 {"locationId": "us-central1", "type": "FIRESTORE_NATIVE"}, "owner")
+
+        ctl("", world)
+        ctl("", {"name": "w2", "project": "demo-w2"})
+        for project in ("demo-w1", "demo-w2", "demo-main"):
+            create_db(project)
+        if target == "Delete":
+            rules("demo-w1", "true")
+            check("demo-w1", 404)
+            ctl("/w1", method="DELETE")
+            create_db("demo-w1")
+            check("demo-w1", 403)
+            rules("demo-w1", "true")
+            ctl("", world)
+            create_db("demo-w1")
+            check("demo-w1", 403)
+            return
+        ctl("/w1/snapshots", {"name": "empty"})
+        doc = "/v1/projects/demo-w1/databases/(default)/documents/items/a"
+        call(fs, "PATCH", doc, {"fields": {}}, "owner")
+        rules("demo-w1", "request.auth != null" if target == "Token" else "true")
+        before = signup("before")
+        call(fs, "GET", doc, token=before)
+        ctl("/w1/snapshots", {"name": "s"})
+        after = signup("after")
+        call(fs, "GET", doc, token=after)
+        if target == "Rules":
+            rules("demo-w1", "false")
+            check("demo-w1", 403)
+            for project in ("demo-w2", "demo-main"):
+                rules(project, "true")
+        ctl("/w1/snapshots/s:restore")
+        if target == "Rules":
+            for project in ("demo-w1", "demo-w2", "demo-main"):
+                check(project, 404)
+            ctl("/w1/snapshots/empty:restore")
+            check("demo-w1", 403)
+            check("demo-w2", 404)
+        else:
+            call(fs, "GET", doc, token=before)
+            call(fs, "GET", doc, token=after, expected=(403,))
+            ctl("/w1/reset")
+            ctl("/w1/snapshots/s:restore")
+            call(fs, "GET", doc, token=before)
+            call(fs, "GET", doc, token=after, expected=(403,))
+        return
+
     suffix = "-default-rtdb" if namespace == "Suffix" else ""
     paths = ["/item.json?ns=" + project + suffix for project in PROJECTS]
     if action == "Restore" and target == "Default":
@@ -157,8 +226,8 @@ def run(binary, row):
         ready, log = root / "ready.json", root / "daemon.log"
         (root / "database.rules.json").write_text(json.dumps({"rules": {".read": False, ".write": False, ".indexOn": "rank"}}))
         (root / "firebase.json").write_text(json.dumps({"database": {"rules": "database.rules.json"}}))
-        (root / "fireemu.json").write_text(json.dumps({"schemaVersion": 1, "profile": "emulator"}))
-        args = [binary, "up", "--config", "fireemu.json", "--only", "database,firestore,pubsub,storage", "--project", PROJECTS[0],
+        (root / "fireemu.json").write_text(json.dumps({"schemaVersion": 1, "profile": "strict" if row[0] == "Strict" else "emulator"}))
+        args = [binary, "up", "--config", "fireemu.json", "--only", "auth,database,firestore,pubsub,storage", "--project", PROJECTS[0],
                 "--firebase-json", "firebase.json", "--owner-stdin", "--ready-file", ready]
         for port in ("http", "firestore", "database", "pubsub", "storage", "ui"):
             args.extend(["--" + port + "-port", "0"])
@@ -175,6 +244,9 @@ def run(binary, row):
 
 
 if __name__ == "__main__":
+    for case in ("Delete", "Rules", "Token"):
+        run(Path(sys.argv[1]).resolve(), ("Strict", case, "Bare"))
+        print("Strict", case)
     with TABLE.open() as table:
         for row in list(csv.reader(table, delimiter="\t"))[1:]:
             run(Path(sys.argv[1]).resolve(), row)

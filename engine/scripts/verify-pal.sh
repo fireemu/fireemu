@@ -1364,7 +1364,7 @@ verify_kernel "femu_misc_log_authority" "native/services/femu_log_limits.h" femu
 verify_kernel "femu_misc_log_limits" "native/services/femu_log_limits.h" femu_log_take_slot femu_log_poll femu_log_meta_layout femu_log_millis femu_log_deadline
 verify_kernel "femu_misc_log_json" "native/services/femu_log_json.h" femu_log_object femu_log_string
 verify_kernel "femu_misc_scope_access" "native/services/femu_session_scope.c" femu_session_snap_name femu_session_snap_clock femu_session_snap_bytes femu_session_snap_has_appcheck
-verify_kernel "femu_misc_scope_epoch" "native/services/femu_scope_epoch.h" femu_scope_epoch_layout femu_scope_epoch_claim femu_scope_store_switch femu_scope_project_status
+verify_kernel "femu_misc_scope_epoch" "native/services/femu_scope_epoch.h" femu_scope_token_serial femu_scope_epoch_layout femu_scope_epoch_claim femu_scope_store_switch femu_scope_project_status
 verify_kernel "femu_misc_scope_names" "native/services/femu_scope_snapshots.h" femu_scope_search femu_scope_insert
 verify_kernel "femu_misc_scope_slots" "native/services/femu_scope_snapshots.h" femu_scope_drop femu_scope_budget femu_scope_clock
 verify_kernel "femu_misc_scope_owner" "native/services/femu_scope_keys.h" femu_scope_project_prefix femu_scope_owner

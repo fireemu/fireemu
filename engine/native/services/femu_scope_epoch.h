@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* OIDC always follows the live lifecycle. Strict ID tokens can follow a restored snapshot. */
+static inline uint64_t femu_scope_token_serial(bool token, uint64_t live, uint64_t restored)
+  _ensures(return == (token && restored != 0 ? restored : live))
+{
+  return token && restored != 0U ? restored : live;
+}
+
 /* Include each terminating NUL before the next field, then append the eight-byte serial. */
 static inline size_t femu_scope_epoch_layout(size_t project, size_t tenant, _out size_t *tenant_at, _out size_t *serial_at)
   _ensures((return != 0) == (project <= 63 && tenant <= 128))

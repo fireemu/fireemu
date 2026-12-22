@@ -14,6 +14,7 @@ typedef struct {
   /* The lifecycle serial of a named session (0 for the default one): drawn from the registry's counter when the
    * session is registered and at each reset and restore (`femu_session_scope.h`). */
   uint64_t serial;
+  uint64_t restored_serial; /* Strict ID token epoch only. Zero selects the live serial. */
   femu_session_snapshots_t snapshots;
   /* The Auth store of a named session (empty for the default one, whose store is the daemon's): a request for the
    * project and a verification of its tokens work on a fork view of it (`femu_auth_project.c`). */
@@ -44,11 +45,12 @@ static const session_t *find_project(const femu_session_registry_t *reg, femu_sl
   return NULL;
 }
 
-bool femu_sessions_named_serial(const femu_session_registry_t *reg, femu_slice_t project, uint64_t *out_serial) {
+bool femu_sessions_named_serial(const femu_session_registry_t *reg, femu_slice_t project, uint64_t *out_serial, uint64_t *restored) {
   if (femu_slice_eq(project, femu_slice_from_cstr(reg->default_project))) return false;
   const session_t *s = find_project(reg, project);
   if (s == NULL) return false;
   *out_serial = s->serial;
+  if (restored) *restored = s->restored_serial;
   return true;
 }
 

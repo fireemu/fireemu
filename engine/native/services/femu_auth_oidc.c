@@ -303,7 +303,7 @@ static void oidc_pending_prune_sessions(femu_oidc_used_t *u, const femu_session_
   for (size_t i = 0U; i < projects; i++) {
     femu_slice_t project = femu_slice_from_cstr(femu_sessions_project_at(registry, i));
     uint64_t serial;
-    if (femu_sessions_named_serial(registry, project, &serial) &&
+    if (femu_sessions_named_serial(registry, project, &serial, NULL) &&
         !femu_oidc_snapshot_serial(live.serials, FEMU_SESSIONS_MAX, serial, &live.count)) return;
   }
   qsort(live.serials, live.count, sizeof(live.serials[0]), oidc_compare_session_serial);
@@ -315,7 +315,7 @@ static femu_oidc_pending_t oidc_pending_remember_for_scope(femu_services_t *svc,
                                                            size_t *token_len) {
   const femu_session_registry_t *registry = svc->profile.auth_sessions;
   uint64_t serial = 0U;
-  bool known = !ctx->daemon && registry != NULL && femu_sessions_named_serial(registry, ctx->project, &serial);
+  bool known = !ctx->daemon && registry != NULL && femu_sessions_named_serial(registry, ctx->project, &serial, NULL);
   if (!femu_oidc_scope_known(ctx->daemon, registry != NULL, known)) {
     return FEMU_OIDC_PENDING_FULL;
   }
@@ -371,7 +371,7 @@ static void oidc_namespace(const femu_services_t *svc, femu_slice_t project, fem
   uint8_t incarnation[20];
   size_t start = femu_tn_decimal(tenant_incarnation, false, incarnation);
   char epoch[FEMU_SESSION_EPOCH_HEX + 1U];
-  bool named = femu_session_epoch(svc, project, tenant, epoch);
+  bool named = femu_session_epoch(svc, project, tenant, false, epoch);
   femu_slice_t parts[4] = {project, tenant, femu_slice_from_bytes(incarnation + start, sizeof(incarnation) - start),
                            named ? femu_slice_from_bytes((const uint8_t *)epoch, FEMU_SESSION_EPOCH_HEX)
                                  : femu_slice_from_bytes(NULL, 0U)};

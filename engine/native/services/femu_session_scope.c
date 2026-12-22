@@ -30,6 +30,8 @@ typedef struct femu_session_snap {
   char clock[64];
   femu_cow_btree_t trees[3]; /* views of the session's Auth store and of the Cloud Storage and Firestore trees */
   uint64_t bytes;
+  uint64_t token_serial;
+  struct femu_rules_snapshot *rules;
   struct femu_fs_timeline *fs_timelines;
   struct femu_appcheck_project_snapshot *appcheck;
   struct femu_fault_plan *faults;
@@ -91,6 +93,7 @@ static void snap_free(femu_session_snap_t *snap) {
   if (snap == NULL) return;
   for (size_t i = 0U; i < 3U; i++) femu_btree_destroy(&snap->trees[i]);
   femu_fs_timeline_list_destroy(snap->fs_timelines);
+  rules_snapshot_free(snap->rules);
   femu_appcheck_project_snapshot_destroy(snap->appcheck);
   femu_fault_destroy(snap->faults);
   femu_ps_scope_snapshot_free(snap->pubsub);
@@ -108,19 +111,20 @@ void femu_session_snapshots_clear(femu_session_snapshots_t *snaps) {
 bool femu_session_is_named(const femu_services_t *svc, femu_slice_t project) {
   const femu_session_registry_t *reg = scope_registry(svc);
   uint64_t serial;
-  return reg != NULL && femu_sessions_named_serial(reg, project, &serial);
+  return reg != NULL && femu_sessions_named_serial(reg, project, &serial, NULL);
 }
 
 /* The longest tenant ID an epoch is derived for: a longer one names no tenant this build makes. */
 #define SCOPE_EPOCH_TENANT_MAX 128U
 
-bool femu_session_epoch(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant, char out[FEMU_SESSION_EPOCH_HEX + 1U]) {
+bool femu_session_epoch(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant, bool token, char out[FEMU_SESSION_EPOCH_HEX + 1U]) {
   out[0] = '\0';
   const femu_session_registry_t *reg = scope_registry(svc);
-  uint64_t serial;
+  uint64_t serial, restored;
   size_t tenant_at, serial_at;
   size_t n = femu_scope_epoch_layout(project.len, tenant.len, &tenant_at, &serial_at);
-  if (!reg || !n || !femu_sessions_named_serial(reg, project, &serial)) return false;
+  if (!reg || !n || !femu_sessions_named_serial(reg, project, &serial, &restored)) return false;
+  serial = femu_scope_token_serial(token, serial, restored);
   /* HMAC(secret, label NUL project NUL tenant NUL serial-big-endian). */
   static const char kLabel[] = "femu-session-epoch";
   uint8_t msg[sizeof(kLabel) + FEMU_SESSION_ID_MAX + 1U + SCOPE_EPOCH_TENANT_MAX + 1U + 8U] = {0};
@@ -141,7 +145,7 @@ bool femu_session_epoch_value_admits(const femu_services_t *svc, femu_slice_t pr
   /* No registry: no session was ever registered, and no token of this process names an epoch to judge. */
   if (reg == NULL || femu_slice_eq(project, femu_slice_from_cstr(femu_sessions_default_project(reg)))) return true;
   char expected[FEMU_SESSION_EPOCH_HEX + 1U];
-  bool current = femu_session_epoch(svc, project, tenant, expected);
+  bool current = femu_session_epoch(svc, project, tenant, true, expected);
   bool named = !current && !epoch && femu_session_is_named(svc, project);
   uint32_t kind = current && epoch ? epoch->kind : FEMU_JSON_NULL;
   size_t length = kind == FEMU_JSON_STRING ? epoch->u.str_val.len : 0U;
@@ -162,7 +166,10 @@ bool femu_session_epoch_admits(const femu_services_t *svc, femu_slice_t project,
 /* --- `store_for` --- */
 
 bool femu_session_store_enter(femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_session_store_scope_t *scope) {
-  bool named = femu_session_is_named(svc, project);
+  const femu_session_registry_t *reg = scope_registry(svc);
+  uint64_t serial, restored;
+  bool named = reg && femu_sessions_named_serial(reg, project, &serial, &restored);
+  scope->restored_tokens = named && restored != 0U;
   femu_cow_btree_t tree;
   bool opened = named && auth_project_build_store(svc, project, arena, &tree);
   bool ok = femu_scope_store_switch(named, opened, &scope->active);
@@ -200,7 +207,7 @@ static bool sel_match(const scope_sel_t *sel, femu_slice_t key) {
   femu_slice_t project = firestore ? segment : femu_slice_from_cstr(femu_sessions_project_of_bucket(sel->reg, segment));
   if (sel->project.len > 0U) return femu_slice_eq(project, sel->project);
   uint64_t serial;
-  return femu_sessions_named_serial(sel->reg, project, &serial);
+  return femu_sessions_named_serial(sel->reg, project, &serial, NULL);
 }
 
 typedef struct {
@@ -398,7 +405,7 @@ uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t 
   femu_fs_admin_reset(svc->fs_admin, scope_owns_project, &project);
   femu_fs_timeline_replace(svc, &project, NULL);
   femu_appcheck_commit_session_refresh(svc->appcheck, appcheck);
-  (void)femu_sessions_advance(reg, session);
+  (void)femu_sessions_advance(reg, session, 0U);
   return 200U;
 }
 
@@ -478,6 +485,16 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
   }
   femu_arena_destroy(&arena);
   ok = ok && femu_fault_clone(femu_fault_lookup(reg, project), &snap->faults);
+  if (ok) {
+    uint64_t serial, restored;
+    ok = femu_sessions_named_serial(reg, project, &serial, &restored);
+    if (ok) snap->token_serial = femu_scope_token_serial(true, serial, restored);
+    snap->rules = rules_snapshot_prepare(svc, NULL, &project);
+    ok = ok && snap->rules != NULL;
+    for (size_t i = 0U; ok && i < snap->rules->count; i++) {
+      snap->bytes = scope_bytes_add(snap->bytes, snap->rules->entries[i].source_len);
+    }
+  }
   if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_fault_snapshot_bytes(snap->faults));
   ok = ok && femu_fs_timeline_capture(svc, &project, &snap->fs_timelines);
   ok = ok && femu_appcheck_capture_project(svc->appcheck, project, &snap->appcheck);
@@ -541,8 +558,10 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
     prepared = femu_ps_registry_prepare_scope_restore(pubsub, snap->pubsub, scope_owns_project, &project, ps_error);
   }
   femu_fault_plan_t *faults = NULL;
-  if ((action != SCOPE_NO_PUBSUB && prepared == NULL) || !femu_fault_clone(snap->faults, &faults) ||
+  rules_snapshot_t *rules = rules_snapshot_prepare(svc, snap->rules, &project);
+  if (!rules || (action != SCOPE_NO_PUBSUB && prepared == NULL) || !femu_fault_clone(snap->faults, &faults) ||
       !scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
+    rules_snapshot_free(rules);
     femu_fault_destroy(faults);
     femu_fs_timeline_list_destroy(clock);
     femu_appcheck_project_restore_destroy(appcheck);
@@ -555,7 +574,18 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
   femu_fault_replace(reg, session, faults);
   femu_fs_timeline_replace(svc, &project, clock);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
-  (void)femu_sessions_advance(reg, session);
+  /* The prepared table borrows the unaffected entries until this ownership transfer. */
+  fs_db_rulesets_destroy(svc, &project);
+  free(svc->fs_db_rulesets);
+  svc->fs_db_rulesets = rules->entries;
+  svc->fs_db_ruleset_count = rules->count;
+  svc->fs_db_ruleset_cap = rules->capacity;
+  if (rules->owned) {
+    svc->rules_generation++;
+    svc->rules_interval = 0U;
+  }
+  free(rules);
+  (void)femu_sessions_advance(reg, session, svc->profile.kind == FEMU_PROFILE_STRICT ? snap->token_serial : 0U);
   if (out_clock != NULL) *out_clock = femu_session_snap_clock(snap);
   return 200U;
 }
@@ -595,6 +625,7 @@ uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t
   femu_fs_admin_reset(svc->fs_admin, scope_owns_project, &project);
   femu_fs_timeline_replace(svc, &project, NULL);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
+  fs_db_rulesets_destroy(svc, &project);
   return femu_sessions_remove(reg, session);
 }
 

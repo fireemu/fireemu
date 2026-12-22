@@ -8,7 +8,7 @@
  * A session registered for project p (not the daemon's) owns:
  *   - its Auth store: a tree of its own that the registry's row holds (`femu_sessions_auth_store`), its tenants
  *     included, as the reference gives each session its own `AuthStore`;
- *   - its Firestore documents: the keys `projects/<p>/` of the Firestore tree;
+ *   - its runtime Firestore rules and documents: the keys `projects/<p>/` of the Firestore tree;
  *   - its Cloud Storage objects: the keys `obj/`, `ver/` and `bkt/` of the buckets the registry gives to p.
  * A reset of the session wipes its data and nothing else (its Auth configuration stays); its snapshots hold views of
  * its Auth store and of the two other trees. Public snapshots also hold the project's Pub/Sub resources when the
@@ -19,7 +19,7 @@
  * The lifecycle epoch (reference store.rs `AuthLifecycleEpoch` 1290-1311, `register_session` 7803-7880, `clear`
  * 2222-2248, `restore_into` 6409-6413): every registration, reset and restore of a named session draws the next value
  * of one daemon-wide serial (the registry's), and the ID tokens issued in that project and its tenants name an epoch
- * derived from it (`firebase.fireemu_session_epoch`). A verification for that project takes only the current one
+ * derived from it (`firebase.fireemu_session_epoch`). Strict restores recover the saved ID token epoch while OIDC keeps the fresh serial. Verification checks the selected epoch
  * (jwt.rs `validate_token_claims` 1418-1430, `WrongSessionEpoch`). The daemon's project has no epoch and judges none.
  * The epoch is an HMAC under the process's secret, so a restart moves it as well, and it tells nothing of the secret.
  *
@@ -31,6 +31,20 @@
 
 #include "femu_json.h"
 #include "femu_services.h"
+
+/* Snapshots own their compiled rules and source text. Configured bucket targets are immutable server configuration. */
+typedef struct femu_rules_snapshot {
+  femu_cel_ruleset_t *firestore, *storage;
+  char *fs_source, *storage_source;
+  size_t fs_len, storage_len;
+  const femu_storage_targets_t *targets;
+  femu_fs_database_ruleset_t *entries;
+  size_t count, capacity, owned; /* Owned prefix followed by borrowed sibling entries during named restore. */
+} rules_snapshot_t;
+
+void rules_snapshot_free(rules_snapshot_t *rules);
+rules_snapshot_t *rules_snapshot_prepare(const femu_services_t *svc, const rules_snapshot_t *saved, const femu_slice_t *owner);
+void fs_db_rulesets_destroy(femu_services_t *svc, const femu_slice_t *owner);
 
 typedef struct femu_session_registry femu_session_registry_t;
 
@@ -52,9 +66,9 @@ void femu_session_snapshots_clear(femu_session_snapshots_t *snaps);
 
 /* --- The lifecycle epoch --- */
 
-/* The epoch the ID tokens of `project` (and of its tenant `tenant`, empty for the project) carry: `true` and 64
+/* Select the ID token epoch when token is true and the live lifecycle epoch otherwise. Returns true and 64
  * lowercase hex digits plus a NUL in `out` when `project` is a registered session other than the daemon's. */
-bool femu_session_epoch(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant, char out[FEMU_SESSION_EPOCH_HEX + 1U]);
+bool femu_session_epoch(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant, bool token, char out[FEMU_SESSION_EPOCH_HEX + 1U]);
 
 /* Whether `claims` (a token's payload) carry the epoch a verification for `project` expects: the daemon's project
  * expects none and judges none; a registered session's project expects exactly its current one for the tenant the
@@ -70,6 +84,7 @@ bool femu_session_epoch_value_admits(const femu_services_t *svc, femu_slice_t pr
 
 typedef struct {
   bool active;
+  bool restored_tokens;
   femu_cow_btree_t daemon_store;
 } femu_session_store_scope_t;
 

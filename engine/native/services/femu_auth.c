@@ -1462,7 +1462,7 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
   femu_slice_t tenant = auth_tenant_current();
   /* A named session's tokens carry its lifecycle epoch first in `firebase` (claims.rs `write_firebase` 408-413). */
   char session_epoch[FEMU_SESSION_EPOCH_HEX + 1U];
-  bool has_epoch = femu_session_epoch(svc, project_id, tenant, session_epoch);
+  bool has_epoch = femu_session_epoch(svc, project_id, tenant, true, session_epoch);
   if (femu_auth_firebase_claim(sign_in_provider.len > 0U, strict, tenant.len > 0U, has_epoch)) {
     (void)femu_sbuf_puts(&pb, ",\"firebase\":{");
     if (has_epoch) {
@@ -2664,7 +2664,7 @@ static bool auth_issue_legacy_token(const femu_services_t *svc,
   }
   /* A named session's lifecycle epoch, as a claim of its own (jwt.rs `legacy_token_payload` 944-949). */
   char epoch[FEMU_SESSION_EPOCH_HEX + 1U];
-  if (femu_session_epoch(svc, project, tenant, epoch)) {
+  if (femu_session_epoch(svc, project, tenant, true, epoch)) {
     (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
     (void)femu_sbuf_puts(&pb, epoch);
     (void)femu_sbuf_put_byte(&pb, '"');

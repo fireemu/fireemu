@@ -126,7 +126,7 @@ static void ora_pict_row(const char *scope, const char *claims, const char *surf
       ora_expect_refresh_refusal(&x, active_query, newer, "INVALID_REFRESH_TOKEN");
     }
     token = ora_refresh(&x, active_query, refresh, expected, A8_NOW);
-    if (named) CHECK(!femu_slice_eq(old_epoch, ora_session_epoch(&x, token)));
+    if (named) CHECK(femu_slice_eq(old_epoch, ora_session_epoch(&x, token)));
   }
   if (cookie) {
     const char *path = tenant != NULL

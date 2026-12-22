@@ -52,9 +52,9 @@ const char *femu_sessions_default_project(const femu_session_registry_t *reg);
 /* The project of the `i`-th session in name order (`NULL` past the end). */
 const char *femu_sessions_project_at(const femu_session_registry_t *reg, size_t i);
 /* The lifecycle serial of the named session (not the default one) serving `project`; `false`: none serves it. */
-bool femu_sessions_named_serial(const femu_session_registry_t *reg, femu_slice_t project, uint64_t *out_serial);
+bool femu_sessions_named_serial(const femu_session_registry_t *reg, femu_slice_t project, uint64_t *out_serial, uint64_t *restored);
 /* Draws the next daemon-wide serial for the named session `name`; `false`: no such named session. */
-bool femu_sessions_advance(femu_session_registry_t *reg, femu_slice_t name);
+bool femu_sessions_advance(femu_session_registry_t *reg, femu_slice_t name, uint64_t restored_serial);
 /* The Auth store of the named session (not the default one) serving `project` (`NULL`: none serves it), keys as the
  * daemon's own store has them. Owned by the session's row and released with it: a caller holds it for one call only
  * (a registration or removal moves the rows), and takes a `femu_btree_fork_view` of it to keep it longer. */

@@ -196,6 +196,11 @@ schedule_tlc FunctionsOutboxResources "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsOutboxResources count_tasks PublicCountsAgree
 schedule_tlc_violation FunctionsOutboxResources omit_retry PublicCountsAgree
 schedule_tlc FunctionsInventoryHistory "$TLC_WORKERS_LIGHT"
+schedule_tlc NamedRestore "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation NamedRestore rotate Isolation
+schedule_tlc_violation NamedRestore leak Isolation
+schedule_tlc_violation NamedRestore skipaccount Isolation
+schedule_tlc_violation NamedRestore skiprules Isolation
 schedule_tlc Worlds "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation Worlds foreign Isolation
 schedule_tlc ResourcesSessionScope "$TLC_WORKERS_LIGHT"

@@ -47,7 +47,7 @@ static void ps_named_failure_open(ps_named_failure_fixture_t *f) {
   CHECK(femu_ps_registry_create_topic(f->pubsub, &topic, NULL));
   CHECK(fsc_req(&f->fs.svc, &f->fs.arena, f->fs.now, "PATCH", PS_NAMED_FAILURE_DOCS "later",
                 "", "owner", "{\"fields\":{}}", &body) == 200U);
-  CHECK(femu_sessions_named_serial(f->sessions, f->session, &f->serial));
+  CHECK(femu_sessions_named_serial(f->sessions, f->session, &f->serial, NULL));
 }
 
 static void ps_named_failure_close(ps_named_failure_fixture_t *f) {
@@ -64,7 +64,7 @@ static void ps_named_failure_check_preserved(ps_named_failure_fixture_t *f) {
   CHECK(strcmp(femu_session_snap_clock(snapshots->items[0]), kPsNamedOriginalClock) == 0);
   CHECK(femu_session_snapshots_bytes(snapshots) == f->retained_bytes);
   uint64_t serial;
-  CHECK(femu_sessions_named_serial(f->sessions, f->session, &serial) && serial == f->serial);
+  CHECK(femu_sessions_named_serial(f->sessions, f->session, &serial, NULL) && serial == f->serial);
 
   femu_slice_t body;
   CHECK(fsc_req(&f->fs.svc, &f->fs.arena, f->fs.now, "GET", PS_NAMED_FAILURE_DOCS "later",
@@ -78,7 +78,7 @@ static void ps_named_failure_check_original_restores(ps_named_failure_fixture_t 
                                               f->pubsub, NULL, &clock) == 200U);
   CHECK(clock != NULL && strcmp(clock, kPsNamedOriginalClock) == 0);
   uint64_t serial;
-  CHECK(femu_sessions_named_serial(f->sessions, f->session, &serial) && serial != f->serial);
+  CHECK(femu_sessions_named_serial(f->sessions, f->session, &serial, NULL) && serial != f->serial);
   femu_slice_t body;
   CHECK(fsc_req(&f->fs.svc, &f->fs.arena, f->fs.now, "GET", PS_NAMED_FAILURE_DOCS "first",
                 "", "owner", NULL, &body) == 200U);

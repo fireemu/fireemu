@@ -180,10 +180,11 @@ static session_t *find_named(femu_session_registry_t *reg, femu_slice_t name) {
   return s != NULL && strcmp(s->project, reg->default_project) != 0 ? s : NULL;
 }
 
-bool femu_sessions_advance(femu_session_registry_t *reg, femu_slice_t name) {
+bool femu_sessions_advance(femu_session_registry_t *reg, femu_slice_t name, uint64_t restored_serial) {
   session_t *s = find_named(reg, name);
   if (s == NULL) return false;
   s->serial = ++reg->last_serial;
+  s->restored_serial = restored_serial;
   return true;
 }
 
@@ -379,6 +380,7 @@ static uint16_t sessions_add(femu_session_registry_t *reg, const femu_session_re
     (void)femu_sessions_remove(reg, name);
     return refuse(message, message_cap, 500U, "INTERNAL");
   }
+  if (services) fs_db_rulesets_destroy(services, &request->project);
   return 200U;
 }
 

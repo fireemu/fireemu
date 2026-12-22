@@ -3969,7 +3969,7 @@ static bool auth_session_token_caller(const femu_services_t *svc, bool firestore
     return false;
   }
   *out_verdict = femu_bearer_check_claims(svc, &policy, arena, verified);
-  if (*out_verdict == FEMU_BEARER_OK && verified->cross_project) {
+  if (*out_verdict == FEMU_BEARER_OK && (verified->cross_project || store.restored_tokens)) {
     *out_verdict = femu_bearer_check_account(svc, arena, verified);
   }
   femu_session_store_leave(scoped, &store);
@@ -4175,6 +4175,13 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
     femu_session_store_scope_t store;
     if (!femu_session_store_enter(svc, project, arena, &store)) return false;
     if (femu_bearer_unsigned_claims_refused(svc, project, claims, arena)) verified = false;
+    if (verified && store.restored_tokens) {
+      femu_bearer_result_t restored = {.claims = *claims, .decoded = true};
+      if (femu_bearer_check_account(svc, arena, &restored) != FEMU_BEARER_OK) {
+        femu_session_store_leave(svc, &store);
+        return false;
+      }
+    }
     femu_session_store_leave(svc, &store);
   }
   if (verified) {
@@ -4398,6 +4405,8 @@ static femu_bearer_verdict_t fs_foreign_run_query_caller(femu_services_t *svc,
   femu_bearer_policy_t policy = {
       issuer_project, femu_services_i128_to_ts(now).seconds, FS_TOKEN_EXPIRY_LEEWAY_SECS, true};
   femu_bearer_verdict_t verdict = femu_bearer_check_claims(svc, &policy, arena, signed_result);
+  if (verdict == FEMU_BEARER_OK && scope.restored_tokens)
+    verdict = femu_bearer_check_account(svc, arena, signed_result);
   femu_session_store_leave(svc, &scope);
   return verdict;
 }
