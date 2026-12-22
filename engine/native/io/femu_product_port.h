@@ -30,8 +30,10 @@
 #include "femu_server.h"
 #include "femu_ws.h"
 
-/* Defaults the ops' zero values stand for (reference `fireemu-adapter-database/src/server.rs` `ServerConfig`). */
-#define FEMU_PRODUCT_DEFAULT_MAX_CONNS 256U
+/* Defaults the ops' zero values stand for (reference `fireemu-adapter-database/src/server.rs` `ServerConfig`). The
+ * connection quota is the CLI's own default for the shared ports (FEMU_CLI_MAX_CONNS), so parallel test suites that keep
+ * one WebSocket per client reach neither first. */
+#define FEMU_PRODUCT_DEFAULT_MAX_CONNS 1024U
 #define FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES (16U * 1024U * 1024U)
 #define FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE (16U * 1024U * 1024U)
 #define FEMU_PRODUCT_DEFAULT_HEADER_TIMEOUT_MS 30000U
@@ -58,7 +60,8 @@ typedef enum {
 
 typedef struct femu_product_ops {
   const char *name;
-  size_t max_conns;           /* this port's connection quota (0 = FEMU_PRODUCT_DEFAULT_MAX_CONNS) */
+  size_t max_conns;           /* this port's connection quota (0 = the server's configured `max_conns`, else
+                               * FEMU_PRODUCT_DEFAULT_MAX_CONNS) */
   size_t max_body_bytes;      /* HTTP/1 request body limit (0 = FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES) */
   size_t strict_max_body_bytes; /* Strict override when nonzero */
   size_t ws_max_message;      /* WebSocket frame and message limit (0 = FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE) */

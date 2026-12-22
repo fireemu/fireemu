@@ -27,7 +27,7 @@ The C CLI reads positive integers from the `[daemon]` table of `fireemu.toml` or
 | `h2MaxConcurrentStreams` | `FIREEMU_H2_MAX_CONCURRENT_STREAMS` | 256 | 4096 |
 | `maxActiveTransactions` | `FIREEMU_MAX_ACTIVE_TRANSACTIONS` | 4096 | 16384 |
 
-The connection limit applies to shared ports. The HTTP/2 limit applies per connection. Firestore allocates transaction slots on demand and reuses them after transactions end. The same growth strategy supports up to 4096 project and database rulesets, 4096 Storage upload sessions and 1024 Functions HTTP proxies. Storage byte budgets and Functions execution limits still apply.
+The connection limit applies to the shared ports together and to each product port (Realtime Database, Pub/Sub, Tasks, Eventarc, the UI, and the hub) separately. A product port that refuses connections at its limit writes a warning to standard error, at most once every 10 seconds. The HTTP/2 limit applies per connection. Firestore allocates transaction slots on demand and reuses them after transactions end. The same growth strategy supports up to 4096 project and database rulesets, 4096 Storage upload sessions and 1024 Functions HTTP proxies. Storage byte budgets and Functions execution limits still apply.
 
 ## Auth file artifacts
 

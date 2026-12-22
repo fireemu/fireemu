@@ -1420,11 +1420,8 @@ static bool se_refuse_token(se_ctx_t *c, const femu_bearer_result_t *refused) {
 /* The project that owns the request's bucket (`project_of_bucket`): the session registry's answer, or this
  * service's project when there is none. */
 static femu_slice_t se_owner_project(const se_ctx_t *c, const femu_slice_t *explicit_bucket) {
-  const femu_services_t *svc = c->svc;
-  if (svc->storage_bucket_project == NULL || (explicit_bucket == NULL && c->gate_bucket.len == 0U)) return svc->project_id;
-  femu_slice_t bucket = explicit_bucket == NULL ? c->gate_bucket : *explicit_bucket;
-  const char *owner = svc->storage_bucket_project(svc->storage_bucket_project_ctx, bucket);
-  return owner != NULL ? femu_slice_from_cstr(owner) : svc->project_id;
+  if (explicit_bucket == NULL && c->gate_bucket.len == 0U) return c->svc->project_id;
+  return femu_services_bucket_project(c->svc, explicit_bucket == NULL ? c->gate_bucket : *explicit_bucket);
 }
 
 /* Whether the claims' audience is not `owner` (`foreign`; a token without a string `aud` names none). */
@@ -2005,7 +2002,7 @@ static bool se_authorize(se_ctx_t *c,
   bool null_empty_metadata = c->strict && method == FEMU_CEL_METHOD_CREATE;
   if ((existing != NULL && !se_cel_resource(existing, false, c->arena, &existing_cel)) ||
       (incoming != NULL && !se_cel_resource(incoming, null_empty_metadata, c->arena, &incoming_cel)) ||
-      !femu_services_eval_storage_rules(c->svc, rules, c->project, method, segs, seg_count, method == FEMU_CEL_METHOD_LIST,
+      !femu_services_eval_storage_rules(c->svc, rules, se_owner_project(c, &bucket), method, segs, seg_count, method == FEMU_CEL_METHOD_LIST,
                                         &c->auth, c->now, existing != NULL, existing != NULL ? &existing_cel : NULL,
                                         incoming != NULL || method == FEMU_CEL_METHOD_DELETE, incoming != NULL,
                                         incoming != NULL ? &incoming_cel : NULL, c->arena, &allowed)) {

@@ -398,6 +398,15 @@ bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t t
   return true;
 }
 
+bool femu_rtdb_db_inherit_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text) {
+  if (femu_rtdb_rules_store_get(db->loaded, ns, NULL) != NULL) return true;
+  char *detail = NULL;
+  size_t detail_len = 0U;
+  bool loaded = step_ok() && femu_rtdb_db_load_rules(db, ns, text, &detail, &detail_len);
+  free(detail);
+  return loaded;
+}
+
 bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path, femu_slice_t spec) {
   if (db->index_count == db->index_cap) {
     size_t cap = rest_grow(db->index_cap, SIZE_MAX / sizeof(*db->indexes));

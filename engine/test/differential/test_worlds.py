@@ -12,6 +12,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from storage_large_objects import wait_ready
+import world_products
 
 PROJECTS = ["demo-main", "demo-one", "demo-two"]
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/worlds.tsv"
@@ -179,3 +180,4 @@ if __name__ == "__main__":
         for row in list(csv.reader(table, delimiter="\t"))[1:]:
             run(Path(sys.argv[1]).resolve(), row)
             print(*row)
+    world_products.run_all(Path(sys.argv[1]).resolve())

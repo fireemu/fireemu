@@ -590,6 +590,17 @@ static void reset_rtdb_scope(femu_server_t *srv, femu_slice_t project, bool dele
   }
 }
 
+/* Gives a new session's default database the rules the daemon's own started with. False when that failed. */
+static bool inherit_rtdb_rules(femu_server_t *srv, femu_slice_t project) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i] != NULL &&
+        !femu_rtdb_server_inherit_rules(srv->product_ctx[i], project)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 enum { SESSION_ANSWER_PROJECT, SESSION_ANSWER_NAME, SESSION_ANSWER_BUCKETS };
 
 /* The project, the name and the buckets of `request` in one block of their own, or NULL without memory. Closing a
@@ -655,6 +666,12 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
   femu_ps_port_reset_scope(srv, &created);
   reset_rtdb_scope(srv, created, false);
   reply->notify_listeners = true;
+  /* A session whose database would lack the rules is not created: without rules every request may be allowed. */
+  if (!inherit_rtdb_rules(srv, created)) {
+    (void)femu_sessions_remove(reg, session);
+    free(answer);
+    return route_error(srv, reply, 500U, "INTERNAL");
+  }
   /* The answer repeats `buckets` as they were sent (order and repeats), the registry keeps the set. */
   size_t cap = 96U + 2U * (FEMU_SESSION_ID_MAX + 1U);
   for (size_t i = 0U; i < bucket_count; i++) cap = femu_u64_sat_add(cap, buckets[i].len + 3U);

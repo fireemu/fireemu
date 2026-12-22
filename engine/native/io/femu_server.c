@@ -5443,14 +5443,29 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
+#define PRODUCT_QUOTA_NOTE_INTERVAL_MS 10000U
+
+/* Says on standard error that product port `index` refused a connection at its quota, at most once per interval. The
+ * client only sees a closed connection, which an SDK retries in silence. */
+static void note_product_quota(femu_server_t *srv, size_t index) {
+  srv->product_refused[index]++;
+  uint64_t now = tx_wait_now_ms();
+  if (!srv_quota_note_due(srv->product_noted[index], now, srv->product_noted_ms[index], PRODUCT_QUOTA_NOTE_INTERVAL_MS)) return;
+  fprintf(stderr, "warning: %s: the port holds its limit of %zu connections and refused %" PRIu64 " more; close unused "
+                  "clients or raise daemon.maxConnections or FIREEMU_MAX_CONNECTIONS\n",
+          srv->product_ops[index]->name, srv->product_max_conns[index], srv->product_refused[index]);
+  srv->product_noted[index] = true;
+  srv->product_noted_ms[index] = now;
+  srv->product_refused[index] = 0U;
+}
+
 /* `product_slot` is `1 +` the product port's index, `0` for the shared ports. The shared ports hold at most
  * `shared_max_conns` connections together and each product port its own quota, so long-lived product connections
  * never take the shared ports' slots. At quota, only an idle connection of the same port can make room. */
 static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool is_functions_port,
                        bool is_storage_port, uint8_t product_slot, size_t hosting_slot) {
   const femu_product_ops_t *ops = product_slot != 0U ? srv->product_ops[product_slot - 1U] : NULL;
-  size_t quota = ops != NULL ? (size_t)srv_or_default(ops->max_conns, FEMU_PRODUCT_DEFAULT_MAX_CONNS)
-                             : srv->shared_max_conns;
+  size_t quota = ops != NULL ? srv->product_max_conns[product_slot - 1U] : srv->shared_max_conns;
   for (size_t batch = 0U; batch < 16U; batch++) {
     bool remote;
     int cfd;
@@ -5503,6 +5518,7 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
       if (!oldest) {
         if (cfd >= 0) {
           close(cfd);
+          if (ops != NULL && in_use >= quota) note_product_quota(srv, product_slot - 1U);
           continue;
         }
 #ifndef _WIN32
@@ -5567,7 +5583,10 @@ static bool init_conn_pool(femu_server_t *srv, const femu_server_config_t *cfg) 
                              pp->ops != NULL ? pp->ops->max_conns : 0U, pp->ops != NULL ? pp->ops->h2_max_streams : 0U)) {
       return false;
     }
-    pool += (size_t)srv_or_default(pp->ops->max_conns, FEMU_PRODUCT_DEFAULT_MAX_CONNS);
+    /* A product without a quota of its own follows the configured count, as the shared ports do. */
+    srv->product_max_conns[i] =
+        (size_t)srv_or_default(pp->ops->max_conns, srv_or_default(cfg->max_conns, FEMU_PRODUCT_DEFAULT_MAX_CONNS));
+    pool += srv->product_max_conns[i];
   }
   srv->conns = (femu_conn_t *)calloc(pool, sizeof(femu_conn_t));
   if (srv->conns == NULL) return false;

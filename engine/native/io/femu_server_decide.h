@@ -331,6 +331,15 @@ static inline bool srv_accept_admits(bool free_slot, uint64_t in_use, uint64_t q
   return free_slot && in_use < quota;
 }
 
+/* Whether a port that refuses connections at its quota writes a note now: the first time, then once per `interval`. A
+ * clock that reads earlier than the last note waits. */
+static inline bool srv_quota_note_due(bool noted, uint64_t now, uint64_t last, uint64_t interval)
+  _ensures(return == (!noted || (now >= last && (_specint)now - (_specint)last >= (_specint)interval)))
+{
+  if (!noted) return true;
+  return now >= last && now - last >= interval;
+}
+
 /* Control, Functions (and hosting) and Storage connections speak HTTP/1; others are sniffed for HTTP/2. */
 static inline bool srv_accept_http1(bool control, bool functions, bool storage)
   _ensures(return == (control || functions || storage))
