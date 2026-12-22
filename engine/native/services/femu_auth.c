@@ -18,6 +18,8 @@
 #include "femu_auth_import_factors.h"
 #include "femu_auth_artifact_rules.h"
 #include "femu_auth_action_rules.h"
+#include "femu_auth_code_limits.h"
+#include "femu_clock_age.h"
 #include "femu_auth_admin_batch.h"
 #include "femu_auth_query_rules.h"
 #include "femu_auth_session_cookie.h"

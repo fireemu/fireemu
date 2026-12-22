@@ -419,7 +419,7 @@ test-report-script:
 test-re2-tables:
 	python3 -B test/conformance/test_re2_tables.py
 
-test: test-fs-grpc-wire test-report-script test-re2-tables check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: test-fs-grpc-wire test-report-script test-re2-tables check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
@@ -430,9 +430,10 @@ test: test-fs-grpc-wire test-report-script test-re2-tables check-proved-c check-
 	python3 -B test/test_cli_config_boundaries.py build/femu_cli
 	python3 -B test/test_cli_profile.py build/femu_cli
 	python3 -B test/test_cli_dx.py build/femu_cli
+	python3 -B test/test_cli_import_limits.py build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
-test-serial: test-fs-grpc-wire test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test-serial: test-fs-grpc-wire test-win32-poll test-event-loop-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
@@ -835,6 +836,15 @@ test-win32-poll: build/test_win32_poll
 build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h native/runtime/pal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@
+
+# The backend Windows waits with, built and driven on this system.
+.PHONY: test-event-loop-poll
+test-event-loop-poll: build/test_event_loop_poll
+	./build/test_event_loop_poll
+
+build/test_event_loop_poll: test/test_event_loop_poll.c native/io/femu_event_loop.c $(wildcard native/io/*.h) native/runtime/pal.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL test/test_event_loop_poll.c native/io/femu_event_loop.c -o $@
 
 # Google JSON refusal rendering is linked into tests only.
 GOOGLE_JSON_TEST := native/json/femu_google_json.c test/test_google_json.c

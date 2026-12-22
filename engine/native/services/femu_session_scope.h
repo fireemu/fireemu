@@ -154,6 +154,10 @@ bool femu_session_scope_stage_default_storage(const femu_services_t *svc, femu_c
 
 /* Removes from `next` what a named session owns, and copies in what it owns in `live`. `false` when out of memory
  * (`next` is then partly written: the caller drops it). Nothing to do without named sessions. */
+/* Drops the resumable uploads of one session's project, or, with `project` NULL, those of the daemon's own session: a
+ * reset, restore or removal ends the uploads of the world it replaces and of no other. */
+void femu_session_scope_clear_uploads(femu_services_t *svc, const femu_slice_t *project);
+
 bool femu_session_scope_carry_named(const femu_services_t *svc, femu_session_tree_t kind, const femu_cow_btree_t *live,
                                     femu_cow_btree_t *next);
 

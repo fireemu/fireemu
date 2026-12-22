@@ -1178,7 +1178,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
    * lifecycle epoch to move on (store.rs 7009-7021, 6413 maps `None` to `None`). */
   (void)femu_btree_restore(&svc->storage_store, name);
   femu_btree_adopt_fork(&svc->storage_store, &storage_next);
-  femu_storage_clear_uploads(svc);
+  femu_session_scope_clear_uploads(svc, NULL);
   svc->next_uid_seq = svc->snap_uid_seq[slot];
   svc->next_oob_seq = femu_svc_restore_sequence(svc->next_oob_seq, svc->snap_oob_seq[slot]);
   svc->next_storage_gen = svc->snap_storage_gen[slot];
@@ -1277,7 +1277,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   /* The session key stays, and the project's store has no lifecycle epoch to move on (store.rs `clear` 2246-2248). */
   (void)femu_btree_reset_state(&svc->storage_store);
   femu_btree_adopt_fork(&svc->storage_store, &storage_next);
-  femu_storage_clear_uploads(svc);
+  femu_session_scope_clear_uploads(svc, NULL);
   svc->next_uid_seq = 1ULL;
   svc->next_storage_gen = 1ULL;
   femu_fs_timeline_replace(svc, NULL, NULL);

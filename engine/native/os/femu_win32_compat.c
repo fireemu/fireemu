@@ -65,7 +65,8 @@ int femu_win_clock(int id, struct timespec *t) {
 }
 
 /* The reactor uses int keys. Reserve a range above the CRT descriptor limit. */
-enum { SOCKET_BASE = 65536, SOCKET_COUNT = 16384 };
+/* The table holds the largest configured connection pool (16384 per listener) and its listeners. */
+enum { SOCKET_BASE = 65536, SOCKET_COUNT = 65536 };
 static SOCKET sockets[SOCKET_COUNT];
 static SRWLOCK socket_lock = SRWLOCK_INIT;
 
@@ -187,14 +188,10 @@ ssize_t femu_win_write(int fd, const void *buf, size_t n) {
 }
 
 /* WSAPoll accepts sockets only. Sample worker pipes between bounded waits. */
-int femu_win_poll(struct pollfd *fds, nfds_t count, int timeout, int(WSAAPI *wait_sockets)(WSAPOLLFD *, ULONG, INT)) {
-  WSAPOLLFD net[256];
-  ULONG index[256], used = 0;
+static int poll_with(struct pollfd *fds, nfds_t count, int timeout, int(WSAAPI *wait_sockets)(WSAPOLLFD *, ULONG, INT),
+                     WSAPOLLFD *net, ULONG *index) {
+  ULONG used = 0;
   ULONGLONG start = GetTickCount64();
-  if (count > 256) {
-    errno = EINVAL;
-    return -1;
-  }
   for (ULONG i = 0; i < count; ++i) {
     int fd = (int)fds[i].fd;
     fds[i].revents = 0;
@@ -266,6 +263,25 @@ int femu_win_poll(struct pollfd *fds, nfds_t count, int timeout, int(WSAAPI *wai
     if (ready || !delay || used == count)
       return ready;
   }
+}
+
+int femu_win_poll(struct pollfd *fds, nfds_t count, int timeout, int(WSAAPI *wait_sockets)(WSAPOLLFD *, ULONG, INT)) {
+  WSAPOLLFD few[64];
+  ULONG few_index[64];
+  if (count <= 64)
+    return poll_with(fds, count, timeout, wait_sockets, few, few_index);
+  WSAPOLLFD *net = calloc(count, sizeof(*net));
+  ULONG *index = calloc(count, sizeof(*index));
+  int rc = -1;
+  if (net && index)
+    rc = poll_with(fds, count, timeout, wait_sockets, net, index);
+  else
+    errno = ENOMEM;
+  int failure = errno;
+  free(net);
+  free(index);
+  errno = failure;
+  return rc;
 }
 
 static int file_error(void) {

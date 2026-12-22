@@ -21,6 +21,7 @@
 #include "femu_ps_port.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -236,12 +237,71 @@ static void message(femu_ps_buf_t *out, bool error, const char *text) {
   femu_ps_buf_str(out, "\n}");
 }
 
+void femu_import_limit_text(uint32_t kind, char *text, size_t capacity) {
+  static const char *const units[FEMU_IMPORT_LIMIT_COUNT] = {"document per-file", "byte cumulative", "object",
+                                                             "byte cumulative", "byte cumulative", "byte per-file"};
+  (void)snprintf(text, capacity, "%" PRIu64 " %s import limit", femu_import_limit(kind), units[kind]);
+}
+
+static void storage_warning(const femu_hub_omissions_t *lost, char *text, size_t capacity) {
+  const size_t values[] = {lost->noncurrent, lost->versioned, lost->labeled, lost->public_read};
+  static const char *const labels[] = {"noncurrent generation(s)", "bucket(s) with versioning configuration",
+                                       "bucket(s) with custom bucket metadata/labels", "publicRead object(s)"};
+  char list[256] = "";
+  size_t used = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    if (!values[i]) continue;
+    int n = snprintf(list + used, sizeof(list) - used, "%s%zu %s", used ? ", " : "", values[i], labels[i]);
+    if (!femu_text_fits(n, sizeof(list) - used, false)) break;
+    used += (size_t)n;
+  }
+  (void)snprintf(text, capacity, "storage export preserves live objects and uniformBucketLevelAccess only; omitted %s "
+                 "(use Test World checkpoints to preserve historical generations, bucket settings, and publicRead ACLs)", list);
+}
+
+static void providers_text(const femu_hub_omissions_t *lost, char *text, size_t capacity) {
+  (void)snprintf(text, capacity, "CLI export omits Auth identity provider configurations (%zu OIDC, %zu SAML, %zu default provider(s)); "
+                 "declare them in the configuration file or create them again after an import",
+                 lost->auth_oidc, lost->auth_saml, lost->auth_default_idps);
+}
+
+bool femu_hub_export_warning(const femu_hub_omissions_t *lost, uint32_t *cursor, char *text, size_t capacity) {
+  enum { WARN_STORAGE, WARN_TENANTS, WARN_PROVIDERS, WARN_LIMITS };
+  while (*cursor < WARN_LIMITS) {
+    uint32_t at = (*cursor)++;
+    if (at == WARN_STORAGE && femu_hub_storage_lost(lost->noncurrent, lost->versioned, lost->labeled, lost->public_read)) {
+      storage_warning(lost, text, capacity);
+      return true;
+    }
+    if (at == WARN_TENANTS && lost->auth_tenants) {
+      (void)snprintf(text, capacity, "CLI export omits Auth tenants and their accounts");
+      return true;
+    }
+    if (at == WARN_PROVIDERS && femu_hub_providers_lost(lost->auth_oidc, lost->auth_saml, lost->auth_default_idps)) {
+      providers_text(lost, text, capacity);
+      return true;
+    }
+  }
+  static const char *const parts[FEMU_IMPORT_LIMIT_COUNT] = {"a Firestore output file", "the Firestore export", "the Storage export",
+                                                             "the Storage export", "the Realtime Database export", "accounts.json"};
+  uint32_t kind = femu_import_exceeded(lost->measured, *cursor - WARN_LIMITS);
+  if (kind == FEMU_IMPORT_LIMIT_COUNT) return false;
+  *cursor = WARN_LIMITS + kind + 1U;
+  char limit[96];
+  femu_import_limit_text(kind, limit, sizeof(limit));
+  (void)snprintf(text, capacity, "%s holds %" PRIu64 ", which exceeds the %s; --import refuses this export", parts[kind],
+                 lost->measured[kind], limit);
+  return true;
+}
+
 static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omissions_t lost) {
   femu_ps_service_t *ps = femu_ps_port_service(srv);
   bool tasks = srv->bound_product_port[FEMU_PRODUCT_TASKS] != 0;
   bool appcheck = femu_appcheck_is_served(srv->services.appcheck) && !femu_appcheck_is_implicit(srv->services.appcheck);
   bool storage = femu_hub_storage_lost(lost.noncurrent, lost.versioned, lost.labeled, lost.public_read);
-  if (!ps && !tasks && !appcheck && !storage && !lost.auth_tenants) {
+  bool providers = femu_hub_providers_lost(lost.auth_oidc, lost.auth_saml, lost.auth_default_idps);
+  bool oversized = femu_import_exceeded(lost.measured, 0U) != FEMU_IMPORT_LIMIT_COUNT;
+  if (!ps && !tasks && !appcheck && !storage && !lost.auth_tenants && !providers && !oversized) {
     message(out, false, "OK");
     return;
   }
@@ -267,14 +327,17 @@ static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omiss
     femu_ps_names_free(&topics);
     femu_ps_names_free(&subscriptions);
   }
-  const char *services[] = {"pubsub", "tasks", "appcheck", "auth.tenants"};
+  const char *services[] = {"pubsub", "tasks", "appcheck", "auth.tenants", "auth.providers"};
+  char provider_reason[320];
+  providers_text(&lost, provider_reason, sizeof(provider_reason));
   const char *reasons[] = {
     "CLI export does not include Pub/Sub broker state; use Test World checkpoints to save and restore topics and subscriptions",
     "CLI export does not include tasks state (scheduled tasks and in-flight events are not preserved by CLI exports or Test World checkpoints)",
     "CLI export does not include App Check state (debug token registrations and metrics are not preserved by CLI exports)",
-    "CLI export omits Auth tenants and their accounts"
+    "CLI export omits Auth tenants and their accounts",
+    provider_reason
   };
-  bool omitted[] = {ps != NULL, tasks, appcheck, lost.auth_tenants};
+  bool omitted[] = {ps != NULL, tasks, appcheck, lost.auth_tenants, providers};
   femu_ps_buf_t warnings;
   femu_ps_buf_init(&warnings);
   if (storage) {
@@ -282,19 +345,11 @@ static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omiss
     snprintf(report, sizeof(report), "],\"storageOmitted\":{\"noncurrentGenerations\":%zu,\"versionedBuckets\":%zu,"
              "\"labeledBuckets\":%zu,\"publicReadObjects\":%zu}", lost.noncurrent, lost.versioned, lost.labeled, lost.public_read);
     femu_ps_buf_str(out, report);
-    size_t values[] = {lost.noncurrent, lost.versioned, lost.labeled, lost.public_read};
-    const char *labels[] = {" noncurrent generation(s)", " bucket(s) with versioning configuration",
-                            " bucket(s) with custom bucket metadata/labels", " publicRead object(s)"};
-    femu_ps_buf_str(&warnings, "\"storage export preserves live objects and uniformBucketLevelAccess only; omitted ");
-    bool separator = false;
-    for (size_t i = 0; i < 4; ++i) {
-      if (!values[i]) continue;
-      if (separator) femu_ps_buf_str(&warnings, ", ");
-      femu_ps_buf_u64(&warnings, values[i]);
-      femu_ps_buf_str(&warnings, labels[i]);
-      separator = true;
-    }
-    femu_ps_buf_str(&warnings, " (use Test World checkpoints to preserve historical generations, bucket settings, and publicRead ACLs)\"");
+    char text[512];
+    storage_warning(&lost, text, sizeof(text));
+    femu_ps_buf_str(&warnings, "\"");
+    femu_ps_buf_str(&warnings, text);
+    femu_ps_buf_str(&warnings, "\"");
   } else femu_ps_buf_str(out, "]");
   femu_ps_buf_str(out, ",\"omittedServices\":[");
   comma = false;
@@ -323,6 +378,17 @@ static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omiss
       femu_ps_buf_str(&warnings, "\"");
     }
     femu_ps_buf_str(out, "\"}");
+  }
+  for (uint32_t kind = femu_import_exceeded(lost.measured, 0U); kind < FEMU_IMPORT_LIMIT_COUNT;
+       kind = femu_import_exceeded(lost.measured, kind + 1U)) {
+    femu_hub_omissions_t one = {0};
+    one.measured[kind] = lost.measured[kind];
+    uint32_t cursor = 0U;
+    char text[512];
+    if (!femu_hub_export_warning(&one, &cursor, text, sizeof(text))) break;
+    femu_ps_buf_str(&warnings, warnings.len ? ",\"" : "\"");
+    femu_ps_buf_str(&warnings, text);
+    femu_ps_buf_str(&warnings, "\"");
   }
   femu_ps_buf_str(out, "],\"warnings\":[");
   if (warnings.failed) out->failed = true;

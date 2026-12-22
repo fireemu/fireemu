@@ -20,6 +20,8 @@
 #include "femu_fs_admin_catalog_names.h"
 #include "femu_fs_admin_indexes.h"
 #include "femu_fs_admin_operations.h"
+#include "femu_fs_admin_snapshot.h"
+#include "femu_snapshot_bytes.h"
 #include "femu_fs_admin_reply.h"
 #include "femu_fs_admin_batch.h"
 #include "femu_fs_admin_batch_time.h"
@@ -70,6 +72,7 @@
 #define FSA_MAX_DATABASES 1024U
 #define FSA_MAX_DELETED 4096U
 #define FSA_MAX_INDEXES 8192U
+#define FSA_MAX_OPERATIONS (1U << 20)
 #define FSA_MAX_CONFIGURED_FILES 101U
 
 typedef enum { FSA_NATIVE = 0, FSA_DATASTORE = 1 } fsa_type_t;
@@ -695,6 +698,245 @@ static fsa_db_t *fsa_insert_db(femu_fs_admin_t *a, const fsa_db_t *d) {
   return &a->dbs[a->db_count++];
 }
 
+/* --- Named-session snapshots --- */
+
+/* False when `from` is a string there is no room for. */
+static bool fsa_text_copy(const char *from, char **to) {
+  *to = from ? strdup(from) : NULL;
+  return !from || *to;
+}
+
+static bool fsa_op_copy(const fsa_op_t *from, fsa_op_t *to) {
+  *to = *from;
+  bool group = fsa_text_copy(from->field_group, &to->field_group);
+  bool initial = fsa_text_copy(from->initial, &to->initial);
+  bool current = fsa_text_copy(from->current, &to->current);
+  if (group && initial && current) return true;
+  fsa_op_free(to);
+  return false;
+}
+
+static bool fsa_def_copy(const femu_fs_index_def_t *from, femu_fs_index_def_t *to) {
+  *to = (femu_fs_index_def_t){.collection_group_scope = from->collection_group_scope};
+  to->fields = calloc(from->field_count ? from->field_count : 1U, sizeof(*to->fields));
+  bool ok = fsa_text_copy(from->collection_group, &to->collection_group) && to->fields;
+  while (ok && to->field_count < from->field_count) {
+    size_t at = to->field_count++; /* counted first, so a half-made field is freed with the others */
+    to->fields[at] = from->fields[at];
+    ok = fsa_text_copy(from->fields[at].path, &to->fields[at].path);
+  }
+  if (!ok) fsa_def_free(to);
+  return ok;
+}
+
+static fsa_override_t *fsa_override_copy(const fsa_override_t *from) {
+  size_t prior = femu_fs_batch_bytes(from->before.mode_count, sizeof(from->prior[0]), SIZE_MAX - sizeof(*from));
+  if (!prior && from->before.mode_count) return NULL;
+  fsa_override_t *to = malloc(sizeof(*to) + prior);
+  if (!to) return NULL;
+  memcpy(to, from, sizeof(*to));
+  if (prior) memcpy(to->prior, from->prior, prior);
+  to->next = NULL;
+  to->value.collection_group = strdup(from->value.collection_group);
+  to->value.field = strdup(from->value.field);
+  if (!to->value.collection_group || !to->value.field) {
+    fsa_override_free(to);
+    return NULL;
+  }
+  /* The rest points into the row itself or borrows the two strings, as `fsa_prepare_override` lays it out. */
+  to->value.modes = to->modes;
+  to->before.modes = to->prior;
+  if (from->previous.modes) to->previous.modes = to->applied;
+  if (from->previous.field) {
+    to->previous.collection_group = to->value.collection_group;
+    to->previous.field = to->value.field;
+  }
+  return to;
+}
+
+static femu_fs_ttl_catalog_t *fsa_ttl_copy(const femu_fs_ttl_catalog_t *from) {
+  femu_fs_ttl_catalog_t *to = calloc(1U, sizeof(*to));
+  if (!to) return NULL;
+  memcpy(to->project, from->project, sizeof(to->project));
+  memcpy(to->database, from->database, sizeof(to->database));
+  while (to->count < from->count) {
+    femu_fs_ttl_field_t field = from->fields[to->count];
+    field.group = strdup(field.group);
+    field.field = strdup(field.field);
+    to->fields[to->count++] = field; /* counted first, so a half-made row is freed with the others */
+    if (!field.group || !field.field) {
+      fsa_ttl_clear(to);
+      free(to);
+      return NULL;
+    }
+  }
+  return to;
+}
+
+/* The field overrides of `project`, in the order they are in. */
+static bool fsa_capture_overrides(femu_fs_admin_t *copy, const femu_fs_admin_t *live, femu_slice_t project) {
+  fsa_override_t **field = &copy->fields;
+  for (const fsa_override_t *p = live->fields; p; p = p->next) {
+    if (!fsa_eq(p->project, project)) continue;
+    if ((*field = fsa_override_copy(p)) == NULL) return false;
+    field = &(*field)->next;
+  }
+  return true;
+}
+
+/* And its TTL policies. */
+static bool fsa_capture_ttl(femu_fs_admin_t *copy, const femu_fs_admin_t *live, femu_slice_t project) {
+  femu_fs_ttl_catalog_t **ttl = &copy->ttl;
+  for (const femu_fs_ttl_catalog_t *p = live->ttl; p; p = p->next) {
+    if (!fsa_eq(p->project, project)) continue;
+    if ((*ttl = fsa_ttl_copy(p)) == NULL) return false;
+    ttl = &(*ttl)->next;
+  }
+  return true;
+}
+
+typedef struct {
+  const void *rows; /* each starts with its project */
+  size_t count, size, most;
+  bool (*own)(const void *from, void *to); /* copies what a row's bytes point to; NULL when they point to nothing */
+} fsa_rows_t;
+
+_Static_assert(offsetof(fsa_db_t, project) == 0 && offsetof(fsa_op_t, project) == 0 && offsetof(fsa_index_t, project) == 0 &&
+                   offsetof(fsa_withdrawn_t, project) == 0, "fsa_capture_rows reads a row's project at its start");
+
+static bool fsa_capture_row(fsa_rows_t from, const char *row, char *copy) {
+  memcpy(copy, row, from.size);
+  return from.own == NULL || from.own(row, copy);
+}
+
+/* Copies the rows of `project` to `*to`. A row whose copy fails is not counted. */
+static bool fsa_capture_rows(fsa_rows_t from, femu_slice_t project, void **to, size_t *count, size_t *cap) {
+  for (size_t i = 0U; i < from.count; i++) {
+    const char *row = (const char *)from.rows + i * from.size;
+    if (!fsa_eq(row, project)) continue;
+    if (!fsa_grow(to, cap, *count, from.size, from.most) ||
+        !fsa_capture_row(from, row, (char *)*to + *count * from.size)) return false;
+    (*count)++;
+  }
+  return true;
+}
+
+static bool fsa_op_own(const void *from, void *to) { return fsa_op_copy(from, to); }
+
+static bool fsa_index_own(const void *from, void *to) {
+  return fsa_def_copy(&((const fsa_index_t *)from)->def, &((fsa_index_t *)to)->def);
+}
+
+femu_fs_admin_t *femu_fs_admin_capture(const femu_fs_admin_t *live, femu_slice_t project) {
+  femu_fs_admin_t *copy = calloc(1U, sizeof(*copy));
+  if (copy == NULL || live == NULL) return copy;
+#define ROWS(rows, count, cap, most, own) \
+  fsa_capture_rows((fsa_rows_t){live->rows, live->count, sizeof(*live->rows), most, own}, project, (void **)&copy->rows, &copy->count, &copy->cap)
+  bool ok = ROWS(dbs, db_count, db_cap, FSA_MAX_DATABASES, NULL) &&
+            ROWS(deleted, deleted_count, deleted_cap, FSA_MAX_DELETED, NULL) &&
+            ROWS(withdrawn, withdrawn_count, withdrawn_cap, FSA_MAX_INDEXES, NULL) &&
+            ROWS(dropped, dropped_count, dropped_cap, FSA_MAX_DELETED, NULL) &&
+            ROWS(ops, op_count, op_cap, FSA_MAX_OPERATIONS, fsa_op_own) &&
+            ROWS(indexes, index_count, index_cap, FSA_MAX_INDEXES, fsa_index_own) &&
+            fsa_capture_overrides(copy, live, project) && fsa_capture_ttl(copy, live, project);
+#undef ROWS
+  if (ok) return copy;
+  femu_fs_admin_destroy(copy);
+  return NULL;
+}
+
+static uint64_t fsa_text_bytes(const char *text) { return text ? strlen(text) + 1U : 0U; }
+
+uint64_t femu_fs_admin_captured_bytes(const femu_fs_admin_t *captured) {
+  /* The row counts are bounded by the catalog's limits, so the products fit. */
+  uint64_t total = sizeof(*captured);
+  total += (uint64_t)(captured->db_count + captured->deleted_count) * sizeof(fsa_db_t);
+  total += (uint64_t)(captured->withdrawn_count + captured->dropped_count) * sizeof(fsa_withdrawn_t);
+  for (size_t i = 0U; i < captured->op_count; i++) {
+    const fsa_op_t *op = &captured->ops[i];
+    total = scope_bytes_add(total, sizeof(*op) + fsa_text_bytes(op->field_group));
+    total = scope_bytes_add(total, fsa_text_bytes(op->initial) + fsa_text_bytes(op->current));
+  }
+  for (size_t i = 0U; i < captured->index_count; i++) {
+    const femu_fs_index_def_t *def = &captured->indexes[i].def;
+    total = scope_bytes_add(total, sizeof(captured->indexes[i]) + fsa_text_bytes(def->collection_group));
+    for (size_t k = 0U; k < def->field_count; k++) {
+      total = scope_bytes_add(total, sizeof(def->fields[k]) + fsa_text_bytes(def->fields[k].path));
+    }
+  }
+  for (const fsa_override_t *p = captured->fields; p; p = p->next) {
+    total = scope_bytes_add(total, sizeof(*p) + p->before.mode_count * sizeof(p->prior[0]));
+    total = scope_bytes_add(total, fsa_text_bytes(p->value.collection_group) + fsa_text_bytes(p->value.field));
+  }
+  for (const femu_fs_ttl_catalog_t *p = captured->ttl; p; p = p->next) {
+    total = scope_bytes_add(total, sizeof(*p));
+    for (size_t i = 0U; i < p->count; i++) {
+      total = scope_bytes_add(total, fsa_text_bytes(p->fields[i].group) + fsa_text_bytes(p->fields[i].field));
+    }
+  }
+  return total;
+}
+
+bool femu_fs_admin_prepare_restore(femu_services_t *svc, const femu_fs_admin_t *captured, femu_slice_t project,
+                                   femu_fs_admin_t **prepared) {
+  *prepared = NULL;
+  femu_fs_admin_t *live = fsa_of(svc);
+  if (live == NULL) return false;
+#define RESERVE(rows, count, cap, most) do { \
+    size_t own = 0U, needed; \
+    for (size_t i = 0U; i < live->count; i++) own += fsa_eq(live->rows[i].project, project) ? 1U : 0U; \
+    if (!femu_fs_admin_restored_rows(live->count, own, captured->count, (most), &needed)) return false; \
+    while (live->cap < needed) { \
+      if (!fsa_grow((void **)&live->rows, &live->cap, live->cap, sizeof(*live->rows), (most))) return false; \
+    } \
+  } while (0)
+  RESERVE(dbs, db_count, db_cap, FSA_MAX_DATABASES);
+  RESERVE(deleted, deleted_count, deleted_cap, FSA_MAX_DELETED);
+  RESERVE(withdrawn, withdrawn_count, withdrawn_cap, FSA_MAX_INDEXES);
+  RESERVE(dropped, dropped_count, dropped_cap, FSA_MAX_DELETED);
+  RESERVE(ops, op_count, op_cap, FSA_MAX_OPERATIONS);
+  RESERVE(indexes, index_count, index_cap, FSA_MAX_INDEXES);
+#undef RESERVE
+  *prepared = femu_fs_admin_capture(captured, project);
+  return *prepared != NULL;
+}
+
+static bool fsa_is_project(void *ctx, femu_slice_t project) { return femu_slice_eq(*(const femu_slice_t *)ctx, project); }
+
+void femu_fs_admin_commit_restore(femu_services_t *svc, femu_slice_t project, femu_fs_admin_t *prepared) {
+  femu_fs_admin_t *live = svc->fs_admin;
+  size_t owners = live->bucket_owner_count;
+  live->bucket_owner_count = 0U; /* a restore gives no bucket back */
+  femu_fs_admin_reset(live, fsa_is_project, &project);
+  live->bucket_owner_count = owners;
+  /* The rows move, so `prepared` keeps none of the memory they point to. */
+#define MOVE(rows, count) do { \
+    if (prepared->count) memcpy(live->rows + live->count, prepared->rows, prepared->count * sizeof(*live->rows)); \
+    live->count += prepared->count; \
+    prepared->count = 0U; \
+  } while (0)
+  MOVE(dbs, db_count);
+  MOVE(deleted, deleted_count);
+  MOVE(withdrawn, withdrawn_count);
+  MOVE(dropped, dropped_count);
+  MOVE(ops, op_count);
+  MOVE(indexes, index_count);
+#undef MOVE
+  fsa_override_t **field = &live->fields;
+  while (*field) field = &(*field)->next;
+  *field = prepared->fields;
+  prepared->fields = NULL;
+  /* The policies are kept in project order (`fsa_store_ttl`). */
+  femu_fs_ttl_catalog_t **ttl = &live->ttl;
+  while (*ttl && femu_slice_cmp(femu_slice_from_cstr((*ttl)->project), project) < 0) ttl = &(*ttl)->next;
+  femu_fs_ttl_catalog_t *after = *ttl;
+  *ttl = prepared->ttl;
+  while (*ttl) ttl = &(*ttl)->next;
+  *ttl = after;
+  prepared->ttl = NULL;
+  femu_fs_admin_destroy(prepared);
+}
+
 /* `AdminCatalog::get`: a record, made on first sight for a database that exists without a create and was never
  * deleted. NULL: none (or out of room). */
 static fsa_db_t *fsa_get(femu_services_t *svc, femu_fs_admin_t *a, femu_slice_t project, femu_slice_t database) {
@@ -731,7 +973,7 @@ static fsa_op_t *fsa_push_op(femu_fs_admin_t *a, femu_slice_t project, femu_slic
       break;
     }
   }
-  if (!fsa_grow((void **)&a->ops, &a->op_cap, a->op_count, sizeof(fsa_op_t), 1U << 20)) return NULL;
+  if (!fsa_grow((void **)&a->ops, &a->op_cap, a->op_count, sizeof(fsa_op_t), FSA_MAX_OPERATIONS)) return NULL;
   fsa_op_t *op = &a->ops[a->op_count++];
   memset(op, 0, sizeof(*op));
   (void)femu_svc_copy_text((uint8_t *)op->project, FSA_ID_MAX, project.ptr, project.len);
@@ -2233,7 +2475,7 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
   char *init_dup = init_ok ? fsa_strdup_slice(init_s) : NULL;
   char *done_dup = done_ok ? fsa_strdup_slice(done_s) : NULL;
   bool cap_ok = (init_dup != NULL && done_dup != NULL) &&
-                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), 1U << 20);
+                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), FSA_MAX_OPERATIONS);
   bool accepted = cap_ok && c->precommit && c->precommit(c->precommit_ctx, init_s);
   uint32_t publish = femu_fs_batch_publish(cap_ok, c->precommit != NULL, accepted, has_staged);
   if (publish < 2U) {
@@ -2500,7 +2742,7 @@ static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   char *init_dup = init_ok ? fsa_strdup_slice(init_s) : NULL;
   char *done_dup = done_ok ? fsa_strdup_slice(done_s) : NULL;
   bool cap_ok = (init_dup != NULL && done_dup != NULL) &&
-                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), 1U << 20);
+                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), FSA_MAX_OPERATIONS);
   bool accepted = cap_ok && c->precommit && c->precommit(c->precommit_ctx, init_s);
   uint32_t publish = femu_fs_batch_publish(cap_ok, c->precommit != NULL, accepted, false);
   if (publish < 2U) {
@@ -2856,7 +3098,7 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   char *init_dup = init_ok ? fsa_strdup_slice(init_s) : NULL;
   char *done_dup = done_ok ? fsa_strdup_slice(done_s) : NULL;
   bool cap_ok = (init_dup != NULL && done_dup != NULL) &&
-                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), 1U << 20);
+                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), FSA_MAX_OPERATIONS);
   bool accepted = cap_ok && c->precommit && c->precommit(c->precommit_ctx, init_s);
   uint32_t publish = femu_fs_batch_publish(cap_ok, c->precommit != NULL, accepted, has_staged);
   if (publish < 2U || !fsa_bucket_owner_claim(c->a, project, bucket)) {
@@ -3465,7 +3707,7 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
   op.field_group = fsa_strdup_slice(f->group);
   op.initial = fsa_strdup_slice(replies[0]);
   op.current = fsa_strdup_slice(replies[1]);
-  if (!op.field_group || !op.initial || !op.current || !fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(op), 1U << 20) ||
+  if (!op.field_group || !op.initial || !op.current || !fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(op), FSA_MAX_OPERATIONS) ||
       (c->precommit && !c->precommit(c->precommit_ctx, replies[0]))) goto fail;
   if (index) {
     fsa_override_free(*slot);

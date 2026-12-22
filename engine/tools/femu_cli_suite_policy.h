@@ -190,20 +190,21 @@ static inline int32_t suite_bucket_mode(size_t name_len, bool invalid_name, bool
   return present && enabled ? 1 : 0;
 }
 
-/* 0 skips unrelated files, 1 restores the stem, 2 rejects an empty stem or a full Storage directory. */
+/* 0 skips unrelated files, 1 restores the stem, 2 rejects an empty stem, 3 rejects an object over the import's count
+ * limit (FEMU_IMPORT_MAX_OBJECTS). */
 #define FEMU_SUITE_JSON_FILE(name, n) \
   ((n) >= 5 && (name)[n - 5] == 46 && (name)[n - 4] == 106 && (name)[n - 3] == 115 && \
    (name)[n - 2] == 111 && (name)[n - 1] == 110)
 
 static inline uint32_t suite_file_action(_array const uint8_t *name, size_t len, bool storage, size_t count)
   _requires(len <= name._length)
-  _ensures(return == (!FEMU_SUITE_JSON_FILE(name, len) ? 0 : (len == 5 || (storage && count >= 10000) ? 2 : 1)))
-  _ensures(return == 1 ==> len > 5 && (!storage || count < 10000))
+  _ensures(return == (!FEMU_SUITE_JSON_FILE(name, len) ? 0 : (len == 5 ? 2 : (storage && count >= 1000000 ? 3 : 1))))
+  _ensures(return == 1 ==> len > 5 && (!storage || count < 1000000))
 {
   if (len < 5 || name[len - 5] != '.' || name[len - 4] != 'j' || name[len - 3] != 's' ||
       name[len - 2] != 'o' || name[len - 1] != 'n') return 0;
-  if (len == 5 || (storage && count >= 10000)) return 2;
-  return 1;
+  if (len == 5) return 2;
+  return storage && count >= 1000000 ? 3 : 1;
 }
 
 #undef FEMU_SUITE_JSON_FILE

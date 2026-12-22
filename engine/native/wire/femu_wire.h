@@ -177,6 +177,7 @@ typedef struct {
   uint32_t max_bytes;          /* Current active limit updated by `001xxxxx` */
   uint32_t used_bytes;         /* Sum of `(32 + name_len + val_len)` across `[0..count)` */
   uint32_t count;              /* Not size_t, whose width `pal --portable` leaves open: its struct layout proof fails */
+  uint32_t head;               /* Slot of the newest entry. Entry `i` is `entries[(head + i) % FEMU_HPACK_MAX_ENTRIES]` */
   femu_hpack_entry_t entries[FEMU_HPACK_MAX_ENTRIES];
 } femu_hpack_table_t;
 
@@ -342,7 +343,7 @@ bool femu_grpc_percent_encode_message(femu_slice_t msg,
 /* Decode an HPACK request header block (RFC 7541 static + connection dynamic table + Huffman) */
 void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes)
   _ensures(tbl->protocol_max_bytes == (protocol_max_bytes > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES ? FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES : protocol_max_bytes))
-  _ensures(tbl->max_bytes == tbl->protocol_max_bytes && tbl->used_bytes == 0 && tbl->count == 0);
+  _ensures(tbl->max_bytes == tbl->protocol_max_bytes && tbl->used_bytes == 0 && tbl->count == 0 && tbl->head == 0);
 
 /* Decode every field of an HPACK block (RFC 7541) against the connection table `dyn`, calling `sink` with each
  * name and value in order. A field the sink refuses sets `*out_rejected`; decoding still runs to the end so `dyn`

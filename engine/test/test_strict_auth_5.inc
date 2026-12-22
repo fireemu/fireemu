@@ -3332,8 +3332,13 @@ static void sa5_cli_attribute_files(void) {
   const char *keys[] = {"oob/x", "vcode/x", "legacy/issued", "or1.x", "or#budget", "tenant/x", "tn/x", "tseq", "tgone/x", "tpast/x"};
   for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
     CHECK(femu_btree_upsert(&e.svc.auth_store, femu_slice_from_cstr(keys[i]), femu_slice_from_cstr("x"), NULL) == FEMU_STORE_OK);
-  bool tenants = false;
-  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &again, &tenants) == NULL && tenants && femu_slice_eq(saved, again));
+  for (size_t i = 0; i < 3U; ++i) {
+    static const char *const providers[] = {"oidc/one", "saml/one", "didp/google.com"};
+    CHECK(femu_btree_upsert(&e.svc.auth_store, femu_slice_from_cstr(providers[i]), femu_slice_from_cstr("x"), NULL) == FEMU_STORE_OK);
+  }
+  femu_auth_artifact_omissions_t omitted = {0};
+  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &again, &omitted) == NULL && femu_slice_eq(saved, again));
+  CHECK(omitted.tenants && omitted.oidc == 1U && omitted.saml == 1U && omitted.default_idps == 1U);
   CHECK(fsc_has(saved, "\"customAttributes\":\"{\\\"a\\\":[1e-5,0.0001],\\\"b\\\":\\\"\\\\u0008\\\\u000c\\\",\\\"z\\\":1e20}\""));
   sac_env_t restored;
   sac_open(&restored, SAC_STRICT);

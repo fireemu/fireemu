@@ -65,6 +65,9 @@
 #include "femu_storage_list_cursor.h"
 #include "femu_storage_form.h"
 #include "femu_storage_scan.h"
+#include "femu_storage_retention.h"
+#include "femu_clock_age.h"
+#include "femu_hub.h"
 #include "femu_storage_conditions.h"
 #include "femu_storage_base64_loose.h"
 #include "femu_storage_percent.h"
@@ -129,6 +132,29 @@ void femu_storage_clear_uploads(femu_services_t *svc) {
   svc->upload_capacity = 0U;
   svc->retained_upload_bytes = 0U;
   svc->retained_upload_spill_bytes = 0U;
+}
+
+void femu_storage_clear_uploads_of(femu_services_t *svc, bool (*owns)(void *, femu_slice_t bucket), void *ctx) {
+  for (size_t i = 0U; i < svc->upload_capacity; i++) {
+    femu_storage_upload_t *u = &svc->uploads[i];
+    if (u->state == FEMU_ST_UPLOAD_FREE) continue;
+    if (owns(ctx, femu_slice_from_bytes((const uint8_t *)u->bucket, u->bucket_len))) storage_free_upload_slot(svc, u);
+  }
+}
+
+/* Drops the resumable sessions, finished ones included, that began more than seven days of virtual time ago, so an
+ * abandoned one gives its slot and bytes back before a new one is refused. XML multipart uploads (ids that start with
+ * `x`) have no such lifetime in Cloud Storage and stay. */
+static void storage_expire_uploads(femu_services_t *svc, femu_i128_t now) {
+  if (svc->upload_capacity == 0U || !femu_clock_aged(svc->uploads_oldest_ns, now, FEMU_STORAGE_UPLOAD_LIFETIME_NS)) return;
+  femu_i128_t oldest = now;
+  for (size_t i = 0U; i < svc->upload_capacity; i++) {
+    femu_storage_upload_t *u = &svc->uploads[i];
+    if (u->state == FEMU_ST_UPLOAD_FREE || u->upload_id[0] == 'x') continue;
+    if (femu_clock_aged(u->created_at_ns, now, FEMU_STORAGE_UPLOAD_LIFETIME_NS)) storage_free_upload_slot(svc, u);
+    else if (femu_i128_cmp(u->created_at_ns, oldest) < 0) oldest = u->created_at_ns;
+  }
+  svc->uploads_oldest_ns = oldest;
 }
 
 /* --- Error Envelope Helpers (Firebase `/v0` vs GCS JSON API) --- */
@@ -1564,13 +1590,14 @@ static bool handle_storage_list(femu_services_t *svc,
 
 /* --- Resumable Upload Helpers (`/v0` `X-Goog-Upload-*` & GCS `Content-Range`) --- */
 
-static femu_storage_upload_t *alloc_upload_slot(femu_services_t *svc, bool is_gcs) {
+static femu_storage_upload_t *alloc_upload_slot(femu_services_t *svc, bool is_gcs, femu_i128_t now) {
   size_t index = svc->upload_capacity;
   for (size_t i = 0U; i < svc->upload_capacity; i++) {
     femu_st_upload_state_t state = svc->uploads[i].state;
     index = femu_storage_slot_step(i, index, svc->upload_capacity, state);
     if (state == FEMU_ST_UPLOAD_FREE) break;
   }
+  if (svc->upload_capacity == 0U || femu_i128_cmp(now, svc->uploads_oldest_ns) < 0) svc->uploads_oldest_ns = now;
   if (index == svc->upload_capacity) {
     /* Preserve the original window of completed sessions for status queries. */
     size_t next = index ? femu_capacity_next(index, FEMU_MAX_STORAGE_UPLOADS) : 32U;
@@ -1598,6 +1625,7 @@ static femu_storage_upload_t *alloc_upload_slot(femu_services_t *svc, bool is_gc
   slot->upload_id_len = femu_storage_format_length(n, sizeof(slot->upload_id));
   slot->state = FEMU_ST_UPLOAD_ACTIVE;
   slot->is_gcs = is_gcs;
+  slot->created_at_ns = now;
   return slot;
 }
 
@@ -1742,6 +1770,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     return true;
   }
 
+  storage_expire_uploads(svc, now);
   bool is_gcs = (pkind != ST_PATH_FB_V0);
   if (entry == 4U) {
     return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
@@ -1908,7 +1937,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
 
-      femu_storage_upload_t *u = alloc_upload_slot(svc, false);
+      femu_storage_upload_t *u = alloc_upload_slot(svc, false, now);
       if (u == NULL) {
         return reply_storage_err(false, arena, 429U, "Too Many Requests", "rateLimitExceeded",
                                  "Too many active resumable upload sessions",
@@ -2259,7 +2288,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         return true;
       }
 
-      femu_storage_upload_t *u = alloc_upload_slot(svc, true);
+      femu_storage_upload_t *u = alloc_upload_slot(svc, true, now);
       if (u == NULL) {
         return reply_storage_err(true, arena, 429U, "Too Many Requests", "rateLimitExceeded",
                                  "Too many active upload sessions",

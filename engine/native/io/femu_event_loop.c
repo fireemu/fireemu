@@ -5,6 +5,7 @@
 #include "femu_listener_policy.h"
 #include "femu_event_loop_decide.h"
 #include "femu_bytes_decide.h"
+#include "femu_capacity.h"
 
 #ifndef C2PULSE
 
@@ -27,7 +28,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+/* FEMU_EVENT_LOOP_POLL builds the backend Windows uses on any system (test-event-loop-poll). */
+#if defined(FEMU_EVENT_LOOP_POLL)
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #define FEMU_USE_KQUEUE 1
 #include <sys/event.h>
 #include <sys/time.h>
@@ -152,6 +155,23 @@ int femu_tcp_accept_nonblocking(int listen_fd, bool *remote) {
 
 /* --- Reactor Implementation --- */
 
+#if !defined(FEMU_USE_KQUEUE) && !defined(FEMU_USE_EPOLL)
+/* Room for one more descriptor. A failure leaves every registered one in place. */
+static bool poll_reserve(femu_event_loop_t *loop) {
+  if (loop->poll_count < loop->poll_capacity) return true;
+  size_t next = loop->poll_capacity ? femu_capacity_next(loop->poll_capacity, FEMU_EVENT_LOOP_MAX_FDS) : 64U;
+  if (next <= loop->poll_capacity) return false;
+  femu_poll_slot_t *slots = realloc(loop->poll_slots, next * sizeof(*slots));
+  if (slots == NULL) return false;
+  loop->poll_slots = slots;
+  struct pollfd *set = realloc(loop->poll_set, next * sizeof(*set));
+  if (set == NULL) return false;
+  loop->poll_set = set;
+  loop->poll_capacity = next;
+  return true;
+}
+#endif
+
 bool femu_event_loop_init(femu_event_loop_t *loop) {
   if (loop == NULL) return false;
   memset(loop, 0, sizeof(*loop));
@@ -185,7 +205,11 @@ bool femu_event_loop_init(femu_event_loop_t *loop) {
 void femu_event_loop_destroy(femu_event_loop_t *loop) {
   if (loop == NULL || !loop->initialized) return;
   femu_fd_close_safe(&loop->backend_fd);
-  loop->poll_count = 0U;
+  free(loop->poll_slots);
+  free(loop->poll_set);
+  loop->poll_slots = NULL;
+  loop->poll_set = NULL;
+  loop->poll_count = loop->poll_capacity = 0U;
   loop->initialized = false;
 }
 
@@ -211,11 +235,8 @@ bool femu_event_loop_add(femu_event_loop_t *loop, int fd, uint32_t mask, void *u
   if ((mask & FEMU_EV_WRITE) != 0U) ev.events |= EPOLLOUT;
   return epoll_ctl(loop->backend_fd, EPOLL_CTL_ADD, fd, &ev) == 0;
 #else
-  if (loop->poll_count >= FEMU_EVENT_LOOP_MAX_FDS) return false;
-  size_t idx = loop->poll_count++;
-  loop->poll_fds[idx] = fd;
-  loop->poll_masks[idx] = mask;
-  loop->poll_udata[idx] = user_data;
+  if (!poll_reserve(loop)) return false;
+  loop->poll_slots[loop->poll_count++] = (femu_poll_slot_t){fd, mask, user_data};
   return true;
 #endif
 }
@@ -248,9 +269,9 @@ bool femu_event_loop_mod(femu_event_loop_t *loop, int fd, uint32_t mask, void *u
   return epoll_ctl(loop->backend_fd, EPOLL_CTL_MOD, fd, &ev) == 0;
 #else
   for (size_t i = 0U; i < loop->poll_count; i++) {
-    if (loop->poll_fds[i] == fd) {
-      loop->poll_masks[i] = mask;
-      loop->poll_udata[i] = user_data;
+    if (loop->poll_slots[i].fd == fd) {
+      loop->poll_slots[i].mask = mask;
+      loop->poll_slots[i].user_data = user_data;
       return true;
     }
   }
@@ -269,11 +290,8 @@ void femu_event_loop_del(femu_event_loop_t *loop, int fd) {
   (void)epoll_ctl(loop->backend_fd, EPOLL_CTL_DEL, fd, NULL);
 #else
   for (size_t i = 0U; i < loop->poll_count; i++) {
-    if (loop->poll_fds[i] == fd) {
-      size_t last = loop->poll_count - 1U;
-      loop->poll_fds[i] = loop->poll_fds[last];
-      loop->poll_masks[i] = loop->poll_masks[last];
-      loop->poll_udata[i] = loop->poll_udata[last];
+    if (loop->poll_slots[i].fd == fd) {
+      loop->poll_slots[i] = loop->poll_slots[loop->poll_count - 1U];
       loop->poll_count -= 1U;
       return;
     }
@@ -326,13 +344,14 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
   }
   return n;
 #else
-  struct pollfd pfds[FEMU_EVENT_LOOP_MAX_FDS];
+  struct pollfd none;
+  struct pollfd *pfds = loop->poll_set != NULL ? loop->poll_set : &none;
   for (size_t i = 0U; i < loop->poll_count; i++) {
-    pfds[i].fd = loop->poll_fds[i];
+    pfds[i].fd = loop->poll_slots[i].fd;
     pfds[i].events = 0;
     pfds[i].revents = 0;
-    if ((loop->poll_masks[i] & FEMU_EV_READ) != 0U) pfds[i].events |= POLLIN;
-    if ((loop->poll_masks[i] & FEMU_EV_WRITE) != 0U) pfds[i].events |= POLLOUT;
+    if ((loop->poll_slots[i].mask & FEMU_EV_READ) != 0U) pfds[i].events |= POLLIN;
+    if ((loop->poll_slots[i].mask & FEMU_EV_WRITE) != 0U) pfds[i].events |= POLLOUT;
   }
 #ifdef _WIN32
   int rc = femu_win_poll(pfds, (nfds_t)loop->poll_count, timeout_ms, WSAPoll);
@@ -347,9 +366,9 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
     if (pfds[i].revents == 0) continue;
     uint32_t m = femu_evl_mask((pfds[i].revents & POLLIN) != 0, (pfds[i].revents & POLLOUT) != 0,
                                (pfds[i].revents & POLLHUP) != 0, (pfds[i].revents & (POLLERR | POLLNVAL)) != 0);
-    out_events[out_n].fd = pfds[i].fd;
+    out_events[out_n].fd = loop->poll_slots[i].fd;
     out_events[out_n].events = m;
-    out_events[out_n].user_data = loop->poll_udata[i];
+    out_events[out_n].user_data = loop->poll_slots[i].user_data;
     out_n++;
   }
   return (int)out_n;

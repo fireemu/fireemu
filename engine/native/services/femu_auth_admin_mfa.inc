@@ -1254,7 +1254,7 @@ typedef struct {
   auth_artifact_item_t *items;
   size_t count;
   size_t capacity;
-  bool tenants;
+  femu_auth_artifact_omissions_t omitted;
 } auth_artifact_export_t;
 
 static int auth_artifact_item_cmp(const void *a, const void *b) {
@@ -1266,9 +1266,12 @@ static int auth_artifact_item_cmp(const void *a, const void *b) {
 static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void *opaque) {
   auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
   if (femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tenant/", 7U)) {
-    export->tenants = true;
+    export->omitted.tenants = true;
     return true;
   }
+  if (femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"oidc/", 5U)) export->omitted.oidc++;
+  if (femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"saml/", 5U)) export->omitted.saml++;
+  if (femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"didp/", 5U)) export->omitted.default_idps++;
   bool ignored = femu_slice_eq(key, femu_slice_from_cstr("tseq")) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tn/", 3U) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tgone/", 6U) ||
@@ -1321,14 +1324,14 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   return true;
 }
 
-const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out, bool *omitted_tenants) {
+const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out, femu_auth_artifact_omissions_t *omitted) {
   femu_sbuf_t output;
   femu_sbuf_init(&output, arena, 256U);
   (void)femu_sbuf_puts(&output, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[");
   auth_artifact_export_t export = {.arena = arena};
   femu_range_bound_t bound = {FEMU_BOUND_UNBOUNDED, femu_slice_from_cstr("")};
   (void)femu_btree_range_scan(&svc->auth_store, bound, bound, false, 0U, 0U, auth_artifact_export_one, &export);
-  if (omitted_tenants) *omitted_tenants = export.tenants;
+  if (omitted) *omitted = export.omitted;
   if (export.error != NULL) {
     femu_sbuf_free(&output);
     return export.error;
@@ -2249,6 +2252,101 @@ femu_slice_t auth_str_field(const femu_json_val_t *obj, const char *name) {
   femu_slice_t v = {0};
   if (obj != NULL && obj->kind == FEMU_JSON_OBJECT) (void)auth_opt_str(obj, name, &v);
   return v;
+}
+
+/* --- Outstanding codes (store.rs `sweep_transient_credentials`, `create_oob_code`, `send_verification_code`) --- */
+
+typedef enum { AUTH_CODES_LINK, AUTH_CODES_PHONE, AUTH_CODES_PROOF } auth_codes_t;
+typedef enum { AUTH_ROOM_MADE, AUTH_ROOM_FULL, AUTH_ROOM_OOM } auth_room_t;
+
+#define FEMU_AUTH_OOB_CODE_TTL_SECONDS 3600U
+#define FEMU_AUTH_OOB_CODE_RETENTION_SECONDS 86400U /* strict answers EXPIRED_OOB_CODE for a day more */
+#define FEMU_AUTH_OOB_CODE_YIELD_SECONDS 3900U      /* production still answered an email link this old */
+#define FEMU_AUTH_ENROLL_CODE_YIELD_SECONDS 1805U   /* and a phone enrollment session this old */
+#define FEMU_AUTH_TEMPORARY_PROOF_TTL_SECONDS 3600U
+#define AUTH_CODES_FULL_ERROR "QUOTA_EXCEEDED : too many outstanding codes; consume or expire some first"
+
+/* What `record` is at `now`, by femu_auth_code_standing. An enrollment session gives its place up only to its own
+ * account, `enrolling`. */
+static uint32_t auth_code_standing(const femu_services_t *svc, auth_codes_t kind, const femu_json_val_t *record,
+                                   femu_slice_t enrolling, femu_i128_t now, int64_t *created) {
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  *created = 0;
+  bool timed = auth_json_int_member(record, kind == AUTH_CODES_LINK ? "createdMs" : "createdAt", created);
+  if (!timed) return 0U;
+  if (kind == AUTH_CODES_LINK) {
+    int64_t action = 0;
+    bool lasting = auth_json_int_member(record, "kindId", &action) && strict && action != 1;
+    uint32_t kept = FEMU_AUTH_OOB_CODE_TTL_SECONDS + FEMU_AUTH_OOB_CODE_RETENTION_SECONDS;
+    return femu_auth_code_standing(timed, lasting, femu_clock_millis_aged(*created, now, FEMU_AUTH_OOB_CODE_TTL_SECONDS),
+                                   strict && !femu_clock_millis_aged(*created, now, kept),
+                                   femu_clock_millis_aged(*created, now, FEMU_AUTH_OOB_CODE_YIELD_SECONDS));
+  }
+  if (kind == AUTH_CODES_PROOF) {
+    return femu_auth_code_standing(timed, false, femu_clock_millis_aged(*created, now, FEMU_AUTH_TEMPORARY_PROOF_TTL_SECONDS), false, false);
+  }
+  bool lasting = strict && !auth_tenant_current().len &&
+                 femu_slice_eq(auth_json_str_member(record, "purpose"), femu_slice_from_cstr("enroll"));
+  bool own = enrolling.len > 0U && femu_slice_eq(auth_json_str_member(record, "uid"), enrolling);
+  return femu_auth_code_standing(timed, lasting, femu_clock_millis_aged(*created, now, FEMU_AUTH_SMS_CODE_TTL_SECONDS), false,
+                                 own && femu_clock_millis_aged(*created, now, FEMU_AUTH_ENROLL_CODE_YIELD_SECONDS));
+}
+
+/* Whether an email action code is over outside strict, where each lives an hour and is unknown afterwards. Strict
+ * answers an expired one where it reads it. */
+static bool auth_link_lapsed(const femu_services_t *svc, const femu_json_val_t *record, femu_i128_t now) {
+  int64_t created;
+  return svc->profile.kind != FEMU_PROFILE_STRICT &&
+         auth_code_standing(svc, AUTH_CODES_LINK, record, (femu_slice_t){0}, now, &created) == 1U;
+}
+
+/* Drops from `staged` the codes of `kind` that are over, and says whether one more may be added. `enrolling` is the
+ * account a phone enrollment session under production's rules is for, else empty. */
+static auth_room_t auth_make_code_room(const femu_services_t *svc, femu_cow_btree_t *staged, auth_codes_t kind,
+                                       femu_slice_t enrolling, femu_i128_t now, femu_arena_t *arena) {
+  bool link = kind == AUTH_CODES_LINK;
+  auth_scan_ctx_t codes = {.arena = arena, .pfx = femu_slice_from_cstr(link ? "oob/" : "vcode/")};
+  (void)femu_btree_range_scan(staged, (femu_range_bound_t){FEMU_BOUND_INCLUDED, codes.pfx},
+                              (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(link ? "oob0" : "vcode0")},
+                              false, 0U, 0U, auth_scan_cb, &codes);
+  if (codes.oom) return AUTH_ROOM_OOM;
+  size_t total = 0U, own = 0U, expired = 0U;
+  femu_slice_t oldest = {0};
+  int64_t oldest_created = 0;
+  uint64_t oldest_sequence = 0U;
+  for (size_t i = 0U; i < codes.count; i++) {
+    bool proof = femu_svc_prefix(codes.keys[i].ptr, codes.keys[i].len, (const uint8_t *)"proof-", 6U);
+    if (proof != (kind == AUTH_CODES_PROOF)) continue;
+    codes.keys[i] = link ? auth_oob_key(arena, codes.keys[i]) : auth_vcode_key(arena, codes.keys[i]);
+    femu_json_val_t record;
+    if (codes.keys[i].ptr == NULL || femu_json_parse(codes.vals[i], arena, &record) != FEMU_JSON_OK) return AUTH_ROOM_OOM;
+    int64_t created;
+    uint32_t standing = auth_code_standing(svc, kind, &record, enrolling, now, &created);
+    if (standing == 1U) {
+      if (femu_btree_remove(staged, codes.keys[i], NULL) != FEMU_STORE_OK) return AUTH_ROOM_OOM;
+      continue;
+    }
+    total++;
+    if (enrolling.len > 0U && femu_slice_eq(auth_json_str_member(&record, "uid"), enrolling) &&
+        femu_slice_eq(auth_json_str_member(&record, "purpose"), femu_slice_from_cstr("enroll"))) own++;
+    if (standing == 2U) codes.keys[expired++] = codes.keys[i];
+    size_t from, to;
+    uint64_t sequence = femu_auth_code_number(codes.keys[i].ptr, codes.keys[i].len, &from, &to);
+    if (standing == 3U && femu_auth_code_older(oldest.ptr != NULL, created, sequence, oldest_created, oldest_sequence)) {
+      oldest = codes.keys[i];
+      oldest_created = created;
+      oldest_sequence = sequence;
+    }
+  }
+  if (!femu_auth_codes_full(total, own)) return AUTH_ROOM_MADE;
+  for (size_t i = 0U; i < expired; i++) {
+    if (femu_btree_remove(staged, codes.keys[i], NULL) != FEMU_STORE_OK) return AUTH_ROOM_OOM;
+  }
+  total -= expired;
+  if (!femu_auth_codes_full(total, own)) return AUTH_ROOM_MADE;
+  if (oldest.ptr == NULL) return AUTH_ROOM_FULL;
+  if (femu_btree_remove(staged, oldest, NULL) != FEMU_STORE_OK) return AUTH_ROOM_OOM;
+  return femu_auth_codes_full(total - 1U, own > 0U ? own - 1U : 0U) ? AUTH_ROOM_FULL : AUTH_ROOM_MADE;
 }
 
 /* What a phone code is for. */
@@ -3365,7 +3463,15 @@ static bool auth_send_mfa_code(femu_services_t *svc,
   (void)femu_sbuf_puts(&b, "}}");
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
-  bool stored = femu_btree_upsert(&staged, key, val, NULL) == FEMU_STORE_OK;
+  /* Under production's rules an enrollment session has no lifetime, so its account is held to a number of them. */
+  bool lasting = purpose != NULL && purpose->purpose != NULL && strcmp(purpose->purpose, "enroll") == 0 &&
+                 svc->profile.kind == FEMU_PROFILE_STRICT && !auth_tenant_current().len;
+  auth_room_t room = auth_make_code_room(svc, &staged, AUTH_CODES_PHONE, lasting ? purpose->uid : (femu_slice_t){0}, now, arena);
+  if (room == AUTH_ROOM_FULL) {
+    femu_btree_destroy(&staged);
+    return auth_reply_invalid(arena, AUTH_CODES_FULL_ERROR, AUTH_OUT);
+  }
+  bool stored = room == AUTH_ROOM_MADE && femu_btree_upsert(&staged, key, val, NULL) == FEMU_STORE_OK;
   bool finished = stored && femu_sbuf_finish_arena(&b, out_body);
   uint64_t next;
   if (!femu_auth_mfa_published(stored, finished, svc->next_oob_seq, &next)) {

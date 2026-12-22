@@ -17,8 +17,9 @@
 #define FEMU_EVENT_LOOP_MAX_EVENTS 64U
 #endif
 
+/* The poll backend's descriptors grow up to this many: every connection the server may be configured for, and more. */
 #ifndef FEMU_EVENT_LOOP_MAX_FDS
-#define FEMU_EVENT_LOOP_MAX_FDS 256U
+#define FEMU_EVENT_LOOP_MAX_FDS 131072U
 #endif
 
 typedef struct {
@@ -27,13 +28,22 @@ typedef struct {
   void *user_data;
 } femu_io_event_t;
 
+struct pollfd;
+
+/* One descriptor of the poll backend. */
+typedef struct {
+  int fd;
+  uint32_t mask;
+  void *user_data;
+} femu_poll_slot_t;
+
 typedef struct {
   bool initialized;
   int backend_fd; /* kqueue fd on BSD/macOS, epoll fd on Linux, -1 on poll fallback */
-  size_t poll_count;
-  int poll_fds[FEMU_EVENT_LOOP_MAX_FDS];
-  uint32_t poll_masks[FEMU_EVENT_LOOP_MAX_FDS];
-  void *poll_udata[FEMU_EVENT_LOOP_MAX_FDS];
+  /* The poll backend only: `poll_capacity` slots, and as many entries to hand to the wait. */
+  size_t poll_count, poll_capacity;
+  femu_poll_slot_t *poll_slots;
+  struct pollfd *poll_set;
 } femu_event_loop_t;
 
 typedef struct {

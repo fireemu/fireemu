@@ -275,6 +275,8 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       bool *out_allowed);
 
 void femu_storage_clear_uploads(femu_services_t *svc);
+/* Drops the uploads, of either dialect and finished ones too, to the buckets `owns` accepts. */
+void femu_storage_clear_uploads_of(femu_services_t *svc, bool (*owns)(void *, femu_slice_t bucket), void *ctx);
 
 bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  const femu_http1_req_t *req,
