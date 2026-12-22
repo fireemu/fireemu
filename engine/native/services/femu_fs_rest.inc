@@ -482,7 +482,7 @@ static const char *fs_rq_find_nearest(const femu_json_val_t *v, femu_arena_t *ar
   return NULL;
 }
 
-static const char *fs_rq_from_order(const femu_json_val_t *v, femu_arena_t *arena) {
+static const char *fs_rq_from_order_select(const femu_json_val_t *v, femu_arena_t *arena) {
   if (v->kind != FEMU_JSON_OBJECT) return "structuredQuery must be an object";
   const femu_json_val_t *from = fs_jget(v, "from");
   if (!fs_jnull(from)) {
@@ -508,12 +508,6 @@ static const char *fs_rq_from_order(const femu_json_val_t *v, femu_arena_t *aren
       if ((refusal = fs_rq_field_reference(fs_jget(item, "field"))) != NULL) return refusal;
     }
   }
-  return NULL;
-}
-
-static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t *arena, bool strict, bool counts_checked) {
-  const char *refusal = fs_rq_from_order(v, arena);
-  if (refusal) return refusal;
   const femu_json_val_t *select = fs_jget(v, "select");
   const femu_json_val_t *fields = fs_jget(select, "fields");
   uint32_t shape = femu_fs_query_items(select ? select->kind : FEMU_FS_Q_MISSING, true, fields ? fields->kind : FEMU_FS_Q_MISSING);
@@ -524,6 +518,12 @@ static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t
       if ((refusal = fs_rq_field_reference(&fields->u.array_val.items[i])) != NULL) return refusal;
     }
   }
+  return NULL;
+}
+
+static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t *arena, bool strict, bool counts_checked) {
+  const char *refusal = fs_rq_from_order_select(v, arena);
+  if (refusal) return refusal;
   const femu_json_val_t *find_nearest = fs_jget(v, "findNearest");
   if (!fs_jnull(find_nearest) && (refusal = fs_rq_find_nearest(find_nearest, arena)) != NULL) return refusal;
   const femu_json_val_t *where = fs_jget(v, "where");

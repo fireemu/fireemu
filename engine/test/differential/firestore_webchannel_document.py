@@ -336,6 +336,91 @@ def check_resume_refusals(binary, profile, reference):
                 assert value(documents(rows, "documentChange")[0]["document"]) == "2", rows
 
 
+def check_listen_targets(binary):
+    with daemon(binary, "emulator", False) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        parent = DATABASE + "/documents"
+
+        def name(key):
+            return parent + "/items/" + key
+
+        def integer(n):
+            return {"integerValue": str(n)}
+
+        def put(key, n, is_null=True):
+            fields = {"n": integer(n), "flag": {"nullValue": None} if is_null else {"booleanValue": True}}
+            status, _, body = request(host, "PATCH", "/v1/" + name(key), json.dumps({"fields": fields}))
+            assert status == 200, body
+
+        def field(op, n):
+            return {"fieldFilter": {"field": {"fieldPath": "n"}, "op": op, "value": integer(n)}}
+
+        def composite(op, filters):
+            return {"compositeFilter": {"op": op, "filters": filters}}
+
+        def query(**clauses):
+            return {"query": {"parent": parent, "structuredQuery": {"from": [{"collectionId": "items"}], **clauses}}}
+
+        def changes(rows):
+            return {row["document"]["name"]: row["document"]["fields"] for row in documents(rows, "documentChange")}
+
+        for n in range(1, 6):
+            put(str(n), n, n != 3)
+        both = composite("AND", [field("GREATER_THAN_OR_EQUAL", 2), field("LESS_THAN_OR_EQUAL", 3),
+                                 {"unaryFilter": {"field": {"fieldPath": "flag"}, "op": "IS_NULL"}}])
+        either = composite("OR", [field("EQUAL", 1), both])
+        targets = {
+            "docs": {"documents": {"documents": [name("1"), name("3")]}, "readTime": STAMP, "expectedCount": 2},
+            "and": query(where=both),
+            "or": query(where=either),
+            "range": query(select={"fields": [{"fieldPath": "n"}]},
+                           orderBy=[{"field": {"fieldPath": "n"}, "direction": "ASCENDING"}],
+                           startAt={"values": [integer(2)], "before": True},
+                           endAt={"values": [integer(4)], "before": True}, offset=1, limit=1),
+        }
+        expected = {"docs": "13", "and": "2", "or": "12", "range": "3"}
+        with Path(__file__).with_name("listen_targets.tsv").open() as table:
+            for case in csv.DictReader(table, delimiter="\t"):
+                kind, once = case["Target"], case["Once"] == "yes"
+                payload = {"database": DATABASE, "addTarget": {"targetId": 2, "once": once, **targets[kind]}}
+                if case["Labels"] == "yes":
+                    payload["labels"] = {"goog-listen-rts": "default"}
+                sub = Subscription(host, payload)
+                rows = sub.until(lambda rows: any(target_change(r) == ("REMOVE", [2]) if once else boundary(r) for r in rows))
+                assert ("CURRENT", [2]) in event_sequence(rows), rows
+                assert set(changes(rows)) == {name(k) for k in expected[kind]}, (case, rows)
+                if kind == "range":
+                    assert changes(rows)[name("3")] == {"n": integer(3)}, rows
+                if kind == "or" and not once:
+                    for n in (1, 2):
+                        put("live", n)
+                        rows = sub.until(lambda rows: any(map(boundary, rows)))
+                        assert set(changes(rows)) == {name("live")} and changes(rows)[name("live")]["n"] == integer(n), rows
+                    assert request(host, "DELETE", "/v1/" + name("live"))[0] == 200
+                    rows = sub.until(lambda rows: any(map(boundary, rows)))
+                    deletion, = documents(rows, "documentDelete")
+                    assert deletion["document"] == name("live") and deletion["removedTargetIds"] == [2], rows
+                if not once:
+                    sub.forward({"removeTarget": 2})
+                    sub.until(lambda rows: ("REMOVE", [2]) in event_sequence(rows))
+
+        for end_before, limit, keys in [(True, 5, "3"), (False, 5, "34"), (False, 1, "3")]:
+            clauses = dict(targets["range"]["query"]["structuredQuery"])
+            clauses["endAt"] = {"values": [integer(4)], "before": end_before}
+            clauses["limit"] = limit
+            sub = Subscription(host, {"database": DATABASE, "addTarget": {"targetId": 2, "once": True, **query(**clauses)}})
+            rows = sub.until(lambda rows: ("REMOVE", [2]) in event_sequence(rows))
+            assert set(changes(rows)) == {name(k) for k in keys}, rows
+
+        deep = field("EQUAL", 1)
+        for _ in range(17):
+            deep = composite(1, [deep])
+        for where in (composite("XOR", [both]), composite(3, [both]), composite("OR", {}), deep):
+            sub = Subscription(host, {"database": DATABASE, "addTarget": {"targetId": 2, **query(where=where)}})
+            rows = sub.poll()
+            assert rows[0]["error"]["status"] == "INVALID_ARGUMENT", rows
+
+
 def check_unsupported(binary):
     with daemon(binary, "emulator", False) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
@@ -343,15 +428,7 @@ def check_unsupported(binary):
                                   json.dumps({"fields": {"n": {"integerValue": "17"}}}))
         assert status == 200, (status, body)
         subscription = Subscription(host, add_target())
-        subscription.forward({"database": DATABASE, "addTarget": {
-            "targetId": 3, "query": {"parent": DATABASE + "/documents", "structuredQuery": {
-                "from": [{"collectionId": "items"}],
-                "where": {"compositeFilter": {"op": "AND", "filters": [
-                    {"fieldFilter": {"field": {"fieldPath": "n"}, "op": "EQUAL", "value": {"integerValue": "17"}}},
-                    {"fieldFilter": {"field": {"fieldPath": "n"}, "op": "EQUAL", "value": {"integerValue": "18"}}},
-                ]}},
-            }},
-        }})
+        subscription.forward({"database": DATABASE, "requestOptions": {}, "removeTarget": 2})
         messages = subscription.poll()
         assert len(messages) == 1 and messages[0]["error"]["status"] == "UNIMPLEMENTED", messages
 
@@ -546,6 +623,7 @@ def main():
             check_resume_refusals(args.reference.resolve(), profile, True)
     check_streams(args.native.resolve(), args.reference.resolve() if args.reference else None)
     check_unsupported(args.native.resolve())
+    check_listen_targets(args.native.resolve())
     check_resume(args.native.resolve(), args.reference.resolve() if args.reference is not None else None)
 
 

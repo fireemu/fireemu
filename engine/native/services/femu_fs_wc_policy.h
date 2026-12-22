@@ -28,14 +28,13 @@ static inline uint32_t femu_fs_wc_target(bool documents, bool query)
   return query ? FEMU_FS_WC_QUERY : 0U;
 }
 
-/* An unsupported array cardinality is distinct from a malformed object, array or name. */
+/* Require a nonempty array of string names. */
 static inline uint32_t femu_fs_wc_documents(bool object, size_t members, bool array, size_t count, bool string)
-  _ensures(return == (!object || members != 1 || !array ? 3 : count != 1 ? 12 : string ? 0 : 3))
-  _ensures(return == 0 ==> object && members == 1 && array && count == 1 && string)
+  _ensures(return == (!object || members != 1 || !array ? 3 : count > 0 && string ? 0 : 3))
+  _ensures(return == 0 ==> object && members == 1 && array && count > 0 && string)
 {
   if (!object || members != 1U || !array) return 3U;
-  if (count != 1U) return 12U;
-  return string ? 0U : 3U;
+  return count > 0U && string ? 0U : 3U;
 }
 
 static inline uint32_t femu_fs_wc_decode(bool valid, bool exhausted)
