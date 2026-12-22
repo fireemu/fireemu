@@ -1,0 +1,4 @@
+Mode: verifyEmail, resetPassword, verifyAndChangeEmail, signIn
+Selector: other, missing, unknown
+Redirect: yes, no
+IF [Mode] = "signIn" THEN [Redirect] = "yes";

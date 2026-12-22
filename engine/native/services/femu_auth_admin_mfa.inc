@@ -1265,15 +1265,15 @@ static int auth_artifact_item_cmp(const void *a, const void *b) {
 
 static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void *opaque) {
   auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
-  if (femu_slice_eq(key, femu_slice_from_cstr("tseq")) ||
-      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tenant/", 7U) ||
-      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tn/", 3U) ||
-      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tgone/", 6U) ||
-      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tpast/", 6U)) {
+  if (femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tenant/", 7U)) {
     export->tenants = true;
     return true;
   }
-  bool ignored = femu_slice_eq(key, femu_slice_from_cstr(kAuthLegacyIssuedKey)) ||
+  bool ignored = femu_slice_eq(key, femu_slice_from_cstr("tseq")) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tn/", 3U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tgone/", 6U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tpast/", 6U) ||
+      femu_slice_eq(key, femu_slice_from_cstr(kAuthLegacyIssuedKey)) ||
       femu_slice_eq(key, femu_slice_from_cstr(kOidcRefreshBudgetKey)) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)kOidcRefreshPrefix, sizeof(kOidcRefreshPrefix) - 1U) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"vcode/", 6U) ||

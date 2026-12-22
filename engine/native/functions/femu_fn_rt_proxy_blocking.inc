@@ -1664,7 +1664,7 @@ static bool rt_cb_auth_blocking(void *ctx,
     return true;
   }
   uint32_t occupied = rt_running_worker_count(rt->outbox.running_count, rt->active_http_count, rt->active_blocking_count, rt->late_event_count);
-  if (femu_fn_rt_run_refusal(occupied, rt->srv->functions_max_running) != 0U) {
+  if (femu_fn_rt_blocking_refusal(occupied, rt->srv->functions_max_running, rt->active_blocking_count) != 0U) {
     if (out_http_status) *out_http_status = FEMU_SVC_AUTH_BLOCKING_CAPACITY;
     if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
     if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "function %s is at its concurrency limit; retry later", def->name);

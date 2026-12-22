@@ -996,6 +996,11 @@ schedule_tlc_violation H2RestGrpcMux double_resp RespondAtMostOnce
 schedule_tlc BlockingSigner "$TLC_WORKERS_LIGHT"
 schedule_tlc AppCheckBanner "$TLC_WORKERS_LIGHT"
 schedule_tlc GrpcDiag "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsOutboxSelfTrigger "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsOutboxSelfTrigger no_reserve NoDeadlock
+schedule_tlc BlockingAuthReentrantPump "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation BlockingAuthReentrantPump no_resume NoDeadlock
+schedule_tlc_violation BlockingAuthReentrantPump unbounded_depth BoundedDepth
 schedule_tlc FunctionWait "$TLC_WORKERS_LIGHT"
 schedule_tlc Re2Iteration "$TLC_WORKERS_LIGHT"
 # femu-registry-end

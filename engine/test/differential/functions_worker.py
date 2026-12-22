@@ -73,7 +73,7 @@ exports.probe.__endpoint = {platform:"gcfv2", httpsTrigger:{},
 """
 
 
-def check(binary, modules, root, row):
+def check(binary, modules, root, row, node_dir):
     strict = row["Profile"] == "strict"
     limit = 10 if row["File"] == "env.local" else 8
     src = root / "functions"
@@ -93,7 +93,7 @@ def check(binary, modules, root, row):
         cfg["firebaseJson"] = "firebase.json"
         (root / "firebase.json").write_text('{"emulators":{"functions":{"host":"[::1]"}}}')
     (root / "config.json").write_text(json.dumps(cfg))
-    env = {"HOME": str(root), "TMPDIR": str(root), "PATH": os.environ["PATH"]}
+    env = {"HOME": str(root), "TMPDIR": str(root), "PATH": node_dir + os.pathsep + os.environ["PATH"]}
     if row["Parent"] == "yes":
         env.update(APP_MARKER="parent", APP_VALUE="parent", CLOUDSDK_CORE_PROJECT="fake",
                    OTHER_EMULATOR_HOST="fake", FIREEMU_FAKE="fake", GOOGLE_APPLICATION_CREDENTIALS="/fake/parent.json",
@@ -155,8 +155,10 @@ def check(binary, modules, root, row):
 
 
 if __name__ == "__main__":
+    # Resolve Node before replacing HOME. A version manager shim may need the caller's configuration.
+    node = subprocess.check_output(["node", "-p", "process.execPath"], text=True, timeout=10).strip()
     with (ROOT / "verification/pict/functions-worker.tsv").open() as table:
         for case in csv.DictReader(table, delimiter="\t"):
             with tempfile.TemporaryDirectory() as directory:
-                check(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(directory), case)
+                check(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(directory), case, os.path.dirname(node))
                 print("PASS", case)

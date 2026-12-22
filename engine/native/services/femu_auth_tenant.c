@@ -1229,6 +1229,18 @@ bool auth_tenant_enter(femu_services_t *svc,
   (void)now;
   memset(scope, 0, sizeof(*scope));
   g_tenant.active = false;
+  if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
+      femu_slice_eq(req->path_raw, femu_slice_from_cstr("/emulator/action"))) {
+    femu_slice_t tenant;
+    if (!femu_svc_get_qparam(qp, "tenantId", &tenant)) return false;
+    uint64_t inc;
+    const femu_json_val_t *doc;
+    if (!tenant.len || !tn_load(&svc->auth_store, tenant, arena, &inc, &doc))
+      return auth_reply_invalid(arena, "INVALID_OOB_CODE", AUTH_OUT);
+    scope->rp = *rp;
+    if (!tn_install(svc, tenant, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
+    return false;
+  }
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   femu_slice_t path_tenant = femu_slice_from_bytes(NULL, 0U);
   tn_route_t route = tn_classify(rp, &path_tenant, &scope->rp);

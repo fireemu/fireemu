@@ -1758,6 +1758,13 @@ static inline uint32_t femu_fn_rt_run_refusal(uint64_t running, uint64_t limit)
   return running >= limit ? 1U : 0U;
 }
 
+/* Each synchronous pump retains a connection read buffer on the C stack. */
+static inline uint32_t femu_fn_rt_blocking_refusal(uint64_t running, uint64_t limit, uint32_t depth)
+  _ensures(return == (running >= limit || depth >= 32 ? 1 : 0))
+{
+  return running >= limit || depth >= 32U ? 1U : 0U;
+}
+
 /* What a blocking call that ran out of time does to the worker: 0 nothing (it was already replaced), 1 recycle the
  * function's own worker, 2 restart the shared one. */
 static inline uint32_t femu_fn_rt_timeout_action(bool replaced, bool isolated)

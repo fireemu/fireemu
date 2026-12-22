@@ -1,0 +1,13 @@
+Mode	Selector	Redirect
+verifyEmail	other	yes
+resetPassword	other	no
+verifyAndChangeEmail	other	no
+signIn	other	yes
+verifyAndChangeEmail	missing	yes
+resetPassword	unknown	yes
+signIn	unknown	yes
+resetPassword	missing	no
+signIn	missing	yes
+verifyEmail	unknown	no
+verifyEmail	missing	no
+verifyAndChangeEmail	unknown	yes

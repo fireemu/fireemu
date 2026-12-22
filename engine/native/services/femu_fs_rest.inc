@@ -2162,7 +2162,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                out_reason,
                                out_content_type,
                                out_body)) {
-    if (*out_status == 302U && location.len)
+    if (*out_status == 303U && location.len)
       out_extra_hdrs[(*out_extra_hdr_count)++] = (femu_http_header_t){femu_slice_from_cstr("Location"), location};
     return true;
   }

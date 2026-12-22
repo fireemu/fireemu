@@ -18,7 +18,7 @@ def run(root, table, portctl):
     dest = root / "data"
     flags = ["--export-on-exit", str(dest)]
     with running(binary, False, config, flags, portctl) as address:
-        def request(path, body=None, owner=False, expected=200):
+        def request(path, body=None, owner=False, expected=200, method=None):
             client = http.client.HTTPConnection(address, timeout=5)
             try:
                 headers = {"Content-Type": "application/json"}
@@ -26,11 +26,11 @@ def run(root, table, portctl):
                     headers["Authorization"] = "Bearer owner"
                 if body is not None and not path.startswith("/"):
                     path = "/identitytoolkit.googleapis.com/v1/accounts:" + path + "?key=fake-api-key"
-                client.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+                client.request(method or ("GET" if body is None else "POST"), path, None if body is None else json.dumps(body), headers)
                 response = client.getresponse()
                 data = response.read()
                 assert response.status == expected, (response.status, expected, data[:160])
-                return response.getheader("Location") if expected == 302 else json.loads(data)
+                return response.getheader("Location") if expected == 303 else json.loads(data or b"{}")
             finally:
                 client.close()
 
@@ -65,20 +65,73 @@ def run(root, table, portctl):
         signin = request("sendOobCode", dict(requestType="EMAIL_SIGNIN", email=email, returnOobLink=True,
                                              continueUrl="http://localhost/app?mode=old&mode=older&keep=yes#end"), True)
         target = link.path + "?" + urlsplit(signin["oobLink"]).query
-        redirect = urlsplit(request(target, expected=302))
+        redirect = urlsplit(request(target, expected=303))
         params = parse_qs(redirect.query)
         assert redirect.fragment == "end" and params["mode"] == ["signIn"] and params["keep"] == ["yes"]
         assert params["oobCode"] == [signin["oobCode"]] and "continueUrl" not in params
-        request(target, expected=302)
+        request(target, expected=303)
         request(target.replace("signIn", "recoverEmail"), expected=400)
         changed = "changed@example.com"
         change = request("sendOobCode", dict(requestType="VERIFY_AND_CHANGE_EMAIL", email=email,
                                              newEmail=changed, returnOobLink=True), True)
         assert request(link.path + "?" + urlsplit(change["oobLink"]).query)["newEmail"] == changed
         request("sendOobCode", dict(requestType="PASSWORD_RESET", email=changed))
-        request(f"/identitytoolkit.googleapis.com/v2/projects/{PROJECT}/tenants", dict(displayName="example-org"), True)
+        tenants = f"/identitytoolkit.googleapis.com/v2/projects/{PROJECT}/tenants"
+
+        def create(name):
+            result = request(tenants, dict(displayName=name, allowPasswordSignup=True, enableEmailLinkSignin=True), True)
+            return result["name"].split("/")[-1]
+
+        tenant, other = create("first"), create("second")
+        types = {"verifyEmail": "VERIFY_EMAIL", "resetPassword": "PASSWORD_RESET",
+                 "verifyAndChangeEmail": "VERIFY_AND_CHANGE_EMAIL", "signIn": "EMAIL_SIGNIN"}
+        with (ROOT / "verification/pict/tenant-action.tsv").open() as rows:
+            for index, row in enumerate(csv.DictReader(rows, delimiter="\t")):
+                mode = row["Mode"]
+                user = f"user{index}@example.com"
+                account = dict(email=user, password="password123", tenantId=tenant, returnSecureToken=True)
+                token = request("signUp", account)["idToken"]
+                payload = dict(requestType=types[mode], tenantId=tenant, email=user, returnOobLink=True)
+                if mode == "verifyAndChangeEmail":
+                    payload["newEmail"] = f"new{index}@example.com"
+                if row["Redirect"] == "yes":
+                    payload["continueUrl"] = "http://localhost/app"
+                sent = request("sendOobCode", payload, True)
+                action = urlsplit(sent["oobLink"])
+                params = parse_qs(action.query)
+                assert params["tenantId"] == [tenant] and params["mode"] == [mode]
+                if mode == "resetPassword":
+                    params["newPassword"] = ["second123"]
+                wrong = dict(params)
+                if row["Selector"] == "missing":
+                    del wrong["tenantId"]
+                else:
+                    wrong["tenantId"] = [other if row["Selector"] == "other" else "unknown"]
+                request(action.path + "?" + urlencode(wrong, doseq=True), expected=400)
+                target = action.path + "?" + urlencode(params, doseq=True)
+                if "continueUrl" in payload:
+                    dest_url = request(target, expected=303)
+                    if mode == "signIn":
+                        query = parse_qs(urlsplit(dest_url).query)
+                        assert query["tenantId"] == [tenant] and query["oobCode"] == [sent["oobCode"]]
+                        request("signInWithEmailLink", dict(email=user, tenantId=tenant, oobCode=sent["oobCode"]))
+                    else:
+                        assert dest_url == payload["continueUrl"]
+                else:
+                    request(target)
+                request(target, expected=400)
+                if mode == "verifyEmail":
+                    assert request("lookup", dict(idToken=token, tenantId=tenant))["users"][0]["emailVerified"]
+                elif mode in ("resetPassword", "verifyAndChangeEmail"):
+                    account.update(email=payload.get("newEmail", user))
+                    if mode == "resetPassword":
+                        account.update(password="second123")
+                    assert request("signInWithPassword", account)["localId"]
 
     assert "omits Auth tenants" in (root / "daemon.log").read_text()
+    with running(binary, False, config, ["--export-on-exit", str(root / "empty")], portctl) as address:
+        request(tenants + "/" + create("removed"), owner=True, method="DELETE")
+    assert "omits Auth tenants" not in (root / "daemon.log").read_text()
 
     path = dest / "auth_export/accounts.json"
     doc = json.loads(path.read_text())

@@ -770,6 +770,7 @@ static bool auth_refuse_caller(const femu_services_t *svc,
 }
 
 static bool auth_dispatch_routes(femu_services_t *svc,
+                                 femu_slice_t *location,
                                  const femu_http1_req_t *req,
                                  const femu_rest_path_t *rp,
                                  const femu_qparams_t *qp,
@@ -1060,6 +1061,39 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
                                      const char **out_reason,
                                      const char **out_content_type,
                                      femu_slice_t *out_body) {
+  /* A request for a tenant runs in that tenant's store (`femu_auth_tenant.c`). */
+  auth_tenant_scope_t scope;
+  if (auth_tenant_enter(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, &scope, AUTH_OUT)) return true;
+  {
+    const char *service = auth_api_service(rp);
+    femu_slice_t mp_key = femu_slice_from_bytes(NULL, 0U);
+    if (service != NULL && auth_resolve_api_key(svc, req, qp, arena, &mp_key) &&
+        femu_auth_api_key_refused(true, svc->profile.auth_api_key_count > 0U, auth_key_in_default_list(svc, mp_key),
+                                  auth_project_api_key_registered(svc, mp_key), auth_project_has_named_sessions(svc),
+                                  auth_project_path_has_project(rp))) {
+      if (scope.active && !auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);
+      return auth_reply_identity_text(arena, 400U, "Bad Request", auth_reply_invalid_api_key(strcmp(service, "identitytoolkit.googleapis.com") == 0), 640U, AUTH_OUT);
+    }
+  }
+  if (!scope.active) return auth_dispatch_routes(svc, location, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
+  bool answered = auth_dispatch_routes(svc, location, req, &scope.rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
+  if (!auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);
+  return answered;
+}
+
+static bool auth_dispatch_routes(femu_services_t *svc,
+                                 femu_slice_t *location,
+                                 const femu_http1_req_t *req,
+                                 const femu_rest_path_t *rp,
+                                 const femu_qparams_t *qp,
+                                 femu_slice_t default_project_id,
+                                 bool admin_bypass,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 uint16_t *out_status,
+                                 const char **out_reason,
+                                 const char **out_content_type,
+                                 femu_slice_t *out_body) {
   if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
       femu_slice_eq(req->path_raw, femu_slice_from_cstr("/emulator/action"))) {
     femu_slice_t mode = {0}, code = {0}, key = {0}, password = {0}, url = {0};
@@ -1162,7 +1196,7 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
       }
       (void)femu_sbuf_put_byte(&body, '}');
       if (!femu_sbuf_finish_arena(&body, &post.body)) return auth_reply_oom(arena, AUTH_OUT);
-      if (!auth_dispatch_routes(svc, &post, &path, qp, default_project_id, false, now, arena, AUTH_OUT))
+      if (!auth_dispatch_routes(svc, location, &post, &path, qp, default_project_id, false, now, arena, AUTH_OUT))
         return auth_reply_not_found(AUTH_OUT);
       if (*out_status != 200U) return true;
       if (!url.len) {
@@ -1178,44 +1212,12 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
       }
     }
     *location = url;
-    *out_status = 302U;
-    *out_reason = "Found";
+    *out_status = 303U;
+    *out_reason = "See Other";
     *out_content_type = "text/plain";
     *out_body = femu_slice_from_cstr("");
     return true;
   }
-  /* A request for a tenant runs in that tenant's store (`femu_auth_tenant.c`). */
-  auth_tenant_scope_t scope;
-  if (auth_tenant_enter(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, &scope, AUTH_OUT)) return true;
-  {
-    const char *service = auth_api_service(rp);
-    femu_slice_t mp_key = femu_slice_from_bytes(NULL, 0U);
-    if (service != NULL && auth_resolve_api_key(svc, req, qp, arena, &mp_key) &&
-        femu_auth_api_key_refused(true, svc->profile.auth_api_key_count > 0U, auth_key_in_default_list(svc, mp_key),
-                                  auth_project_api_key_registered(svc, mp_key), auth_project_has_named_sessions(svc),
-                                  auth_project_path_has_project(rp))) {
-      if (scope.active && !auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);
-      return auth_reply_identity_text(arena, 400U, "Bad Request", auth_reply_invalid_api_key(strcmp(service, "identitytoolkit.googleapis.com") == 0), 640U, AUTH_OUT);
-    }
-  }
-  if (!scope.active) return auth_dispatch_routes(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
-  bool answered = auth_dispatch_routes(svc, req, &scope.rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
-  if (!auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);
-  return answered;
-}
-
-static bool auth_dispatch_routes(femu_services_t *svc,
-                                 const femu_http1_req_t *req,
-                                 const femu_rest_path_t *rp,
-                                 const femu_qparams_t *qp,
-                                 femu_slice_t default_project_id,
-                                 bool admin_bypass,
-                                 femu_i128_t now,
-                                 femu_arena_t *arena,
-                                 uint16_t *out_status,
-                                 const char **out_reason,
-                                 const char **out_content_type,
-                                 femu_slice_t *out_body) {
   for (size_t i = 0U; i < femu_auth_extra_route_count(); i++) {
     if (k_auth_extra_routes[i](svc, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT)) return true;
   }
@@ -3647,6 +3649,15 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_puts(&lb, "&oobCode=");
     (void)femu_sbuf_put(&lb, oob_code.ptr, oob_code.len);
     (void)femu_sbuf_puts(&lb, "&apiKey=fake-api-key");
+    femu_slice_t action_tenant = auth_tenant_current();
+    if (action_tenant.len) {
+      (void)femu_sbuf_puts(&lb, "&tenantId=");
+      for (size_t i = 0; i < action_tenant.len; ++i) {
+        uint8_t escaped[3];
+        size_t count = femu_auth_oob_uri_byte(action_tenant.ptr[i], escaped);
+        (void)femu_sbuf_put(&lb, escaped, count);
+      }
+    }
     /* Mobile apps wrap either the entire action URL or only its continuation. */
     femu_slice_t handler = {0};
     if (mobile) {

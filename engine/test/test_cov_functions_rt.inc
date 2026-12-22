@@ -772,6 +772,10 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_console_and_ingress(void) {
   CHECK(femu_fn_rt_blocking_woken(false, true, false, 1U, true, true) == 3U);
   CHECK(femu_fn_rt_blocking_woken(false, true, true, 8080U, true, true) == 0U);
 
+  for (uint32_t depth = 0; depth <= 33U; ++depth)
+    CHECK(femu_fn_rt_blocking_refusal(depth, 1000U, depth) == (depth >= 32U));
+  CHECK(femu_fn_rt_blocking_refusal(999U, 1000U, 1U) == 0U);
+  CHECK(femu_fn_rt_blocking_refusal(8U, 8U, 1U) == 1U);
   CHECK(femu_fn_rt_run_refusal(8U, 8U) == 1U);
   CHECK(femu_fn_rt_run_refusal(7U, 8U) == 0U);
   CHECK(femu_fn_rt_run_refusal(8U, 9U) == 0U);
