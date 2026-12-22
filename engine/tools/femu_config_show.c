@@ -577,6 +577,19 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_text(view, "functions.manifest", cli_source_labels[cli_priority_source(cfg->has_functions_manifest, true, false, false)],
                      cfg->has_functions_manifest ? cfg->functions_manifest : NULL);
   show_functions_runner(view, cfg->functions_runner);
+  (void)femu_sbuf_put_byte(view.out, ',');
+  show_row(view.out, view.path, "functions.passthroughEnv", "Host variable names forwarded under strict isolation",
+           cfg->functions_passthrough_env_override ? "explicit (FIREEMU_FN_PASSTHROUGH_ENV)" : show_source(view.document, "functions.passthroughEnv"));
+  (void)femu_sbuf_put_byte(view.out, '[');
+  const char *names = p->functions_passthrough_env;
+  for (const char *name = names; *name;) {
+    size_t len = strcspn(name, ",");
+    if (name != names) (void)femu_sbuf_put_byte(view.out, ',');
+    (void)femu_sbuf_put_json_str(view.out, femu_slice_from_bytes((const uint8_t *)name, len));
+    name += len;
+    if (*name) ++name;
+  }
+  (void)femu_sbuf_puts(view.out, "]}");
   show_priority_text(view, "functions.clock.tasks", NULL, cfg->functions_tasks_virtual ? "virtual" : "real");
   show_priority_text(view, "functions.clock.date", NULL, cfg->functions_date_virtual ? "virtual" : "real");
   show_priority_number(view, "functions.maxOutboxRecords",

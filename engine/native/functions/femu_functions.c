@@ -293,7 +293,7 @@ void femu_fn_env_destroy(femu_fn_env_t *env) {
   env->cap = 0U;
 }
 
-bool femu_fn_env_validate_user_key(const char *key,
+bool femu_fn_env_validate_user_key(bool passthrough, const char *key,
                                    size_t key_len,
                                    char *err_buf,
                                    size_t err_cap) {
@@ -301,6 +301,11 @@ bool femu_fn_env_validate_user_key(const char *key,
     fn_set_err(err_buf, err_cap, "Key is empty or too long.");
     return false;
   }
+  if (passthrough && ((key_len >= 9U && !memcmp(key, "CLOUDSDK_", 9U)) ||
+                      (key_len >= 8U && !memcmp(key, "FIREEMU_", 8U)) ||
+                      (key_len == 30U && !memcmp(key, "GOOGLE_APPLICATION_CREDENTIALS", 30U)) ||
+                      (key_len == 18U && !memcmp(key, "FUNCTIONS_EMULATOR", 18U)) ||
+                      (key_len >= 14U && !memcmp(key + key_len - 14U, "_EMULATOR_HOST", 14U)))) return false;
   for (size_t i = 0U; i < 19U; i++) {
     size_t rlen = strlen(k_reserved_keys[i]);
     if (key_len == rlen && memcmp(key, k_reserved_keys[i], rlen) == 0) {
@@ -552,7 +557,7 @@ bool femu_fn_dotenv_parse(const char *content,
     char kerr[256];
     for (size_t i = 0U; i < staged.count; i++) {
       if (!femu_fn_env_validate_user_key(
-              staged.entries[i].key, strlen(staged.entries[i].key), kerr, sizeof(kerr))) {
+              false, staged.entries[i].key, strlen(staged.entries[i].key), kerr, sizeof(kerr))) {
         fn_set_err(err_buf,
                    err_cap,
                    "Validation failed: Failed to validate key %s: %s",

@@ -4964,6 +4964,8 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   rt->pubsub_message_position = femu_fn_rt_message_mix(&state) % FEMU_PS_MESSAGE_ID_SPAN;
   rt->schedule_suffix = femu_fn_rt_message_mix(&state) % 10000000000000000ULL;
   rt->srv = srv;
+  if (rt_strict(rt) && !srv->services.profile.functions_passthrough_env[0])
+    fprintf(stderr, "note: strict profile does not inherit host environment variables into Functions; set functions.passthroughEnv = [\"VAR_NAME\"] or FIREEMU_FN_PASSTHROUGH_ENV to forward specific variables.\n");
   snprintf(rt->functions_dir, sizeof(rt->functions_dir), "%s", abs_dir);
   free(abs_dir);
 

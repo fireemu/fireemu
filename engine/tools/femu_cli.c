@@ -1747,6 +1747,27 @@ _Static_assert(FEMU_APPCHECK_TARGET_AUTH != FEMU_APPCHECK_TARGET_APPCHECK,
                "The exclusive Auth and App Check selections must be distinct.");
 
 bool femu_cli_apply_limits(femu_config_t *cfg) {
+  const char *names = getenv("FIREEMU_FN_PASSTHROUGH_ENV");
+  if (names) {
+    size_t size = strlen(names);
+    if (size >= sizeof cfg->profile.functions_passthrough_env) {
+      fprintf(stderr, "FIREEMU_FN_PASSTHROUGH_ENV exceeds 4095 bytes\n");
+      return false;
+    }
+    if (size) {
+      for (const char *name = names;;) {
+        size_t len = strcspn(name, ",");
+        if (!femu_fn_env_validate_user_key(true, name, len, NULL, 0U)) {
+          fprintf(stderr, "invalid or reserved FIREEMU_FN_PASSTHROUGH_ENV name\n");
+          return false;
+        }
+        if (!name[len]) break;
+        name += len + 1U;
+      }
+    }
+    memcpy(cfg->profile.functions_passthrough_env, names, size + 1U);
+    cfg->functions_passthrough_env_override = true;
+  }
   const struct {
     const char *name;
     uint64_t *value;
@@ -2173,6 +2194,8 @@ static int cmd_up(int argc, char **argv) {
   }
 
   femu_profile_t *profile = owned->has_config ? &owned->config.profile : &default_profile;
+  if (!owned->has_config) memcpy(profile->functions_passthrough_env, owned->config.profile.functions_passthrough_env,
+                                 sizeof profile->functions_passthrough_env);
   if (owned->firebase_json.has_edition) profile->firestore_enterprise = owned->firebase_json.enterprise;
   const char *cross = getenv("FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS");
   if (cross && *cross) {
@@ -3516,7 +3539,7 @@ int main(int argc, char **argv) {
         size_t l1 = 0U;
         if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;
         b1[l1] = '\0';
-        printf("%s\n", femu_fn_env_validate_user_key((const char *)b1, l1, NULL, 0U) ? "OK" : "ERR");
+        printf("%s\n", femu_fn_env_validate_user_key(false, (const char *)b1, l1, NULL, 0U) ? "OK" : "ERR");
       } else if (strcmp(op, "DOTENV") == 0 && nt == 2U) {
         size_t l1 = 0U;
         if (!decode_hex(toks[1], strlen(toks[1]), b1, sizeof(b1) - 1U, &l1)) return 2;

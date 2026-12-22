@@ -683,6 +683,7 @@ public-rest-functions: public-rest-ready
 	run_pr functions_retry_defaults.py python3 -B test/differential/functions_retry_defaults.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_retry_gaps.py python3 -B test/differential/functions_retry_gaps.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_clock_mode.py python3 -B test/differential/functions_clock_mode.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_passthrough.py python3 -B test/differential/functions_passthrough.py build/femu_cli; \
 	run_pr functions_unserved.py python3 -B test/differential/functions_unserved.py build/femu_cli "$$rust"; \
 	run_pr functions_products.py python3 -B test/differential/functions_products.py build/femu_cli "$$rust"; \
 	run_pr functions_remote_publish.py python3 -B test/differential/functions_remote_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \

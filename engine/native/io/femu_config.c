@@ -12,6 +12,7 @@
 #include "femu_auth_blocking.h"
 #include "femu_auth_overrides.h"
 #include "femu_config.h"
+#include "femu_functions.h"
 #include "femu_config_scan.h"
 #include "femu_format.h"
 #include "femu_text_fit.h"
@@ -285,7 +286,7 @@ static const char *const k_daemon_keys[] = {
     "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "authProject", "authProjectNumbers"};
 static const char *const k_functions_keys[] = {
     "manifest", "source", "runner", "maxGlobalConcurrency", "maxOutboxRecords", "unservedTriggers", "isolation", "authBlockingToken",
-    "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
+    "passthroughEnv", "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
 static const char *const k_auth_keys[] = {
     "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
     "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "allowCrossProjectIdTokens", "idpSigners", "idpAssertions", "providers", "totp", "mfa",
@@ -1577,6 +1578,23 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (f == NULL) return true;
   if (f->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions must be an object, found %s", kind_phrase(f));
   if (!check_known(c, "functions", f, k_functions_keys, COUNT_OF(k_functions_keys))) return false;
+  const femu_json_val_t *names = member(f, "passthroughEnv");
+  if (names) {
+    if (names->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "functions.passthroughEnv must be an array");
+    size_t used = 0U;
+    for (size_t i = 0; i < names->u.array_val.count; ++i) {
+      const femu_json_val_t *name = &names->u.array_val.items[i];
+      if (name->kind != FEMU_JSON_STRING ||
+          !femu_fn_env_validate_user_key(true, (const char *)name->u.str_val.ptr, name->u.str_val.len, NULL, 0U))
+        return cfg_fail(c, "invalid or reserved functions.passthroughEnv name");
+      if (name->u.str_val.len + (i != 0U) >= sizeof p->functions_passthrough_env - used)
+        return cfg_fail(c, "functions.passthroughEnv exceeds 4095 bytes");
+      if (i) p->functions_passthrough_env[used++] = ',';
+      memcpy(p->functions_passthrough_env + used, name->u.str_val.ptr, name->u.str_val.len);
+      used += name->u.str_val.len;
+    }
+    p->functions_passthrough_env[used] = 0;
+  }
   uint8_t reuse = CFG_ABSENT, unserved = CFG_ABSENT;
   if (!READ_SETTINGS(c, f, at,
                      {.name = "taskNameReuse", .type = CFG_WORD, .words = {"retained", "immediate", "production"},

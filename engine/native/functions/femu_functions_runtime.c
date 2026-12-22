@@ -1299,9 +1299,23 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       for (size_t j = 0; j < sizeof(k_host_allow) / sizeof(k_host_allow[0]); ++j)
         if (femu_fn_rt_bytes_eq((const uint8_t *)entry, len, (const uint8_t *)k_host_allow[j], strlen(k_host_allow[j])))
           allowed = true;
+      const char *name = rt->srv->services.profile.functions_passthrough_env;
+      while (!allowed && *name) {
+        size_t width = strcspn(name, ",");
+        if (width == len && !memcmp(name, entry, len) && femu_utf8_validate((const uint8_t *)(eq + 1), strlen(eq + 1)))
+          allowed = true;
+        name += width;
+        if (*name) ++name;
+      }
+      if (!allowed) continue;
+      /* Secrets travel separately to the runner. Never fill their names with host values. */
+      for (size_t j = 0; j < rt->user_env.count; ++j) {
+        const femu_fn_env_entry_t *item = &rt->user_env.entries[j];
+        if (item->is_secret && strlen(item->key) == len && !memcmp(item->key, entry, len)) allowed = false;
+      }
       if (!allowed) continue;
     } else {
-      if (!femu_fn_env_validate_user_key(entry, len, NULL, 0U) ||
+      if (!femu_fn_env_validate_user_key(false, entry, len, NULL, 0U) ||
           !femu_utf8_validate((const uint8_t *)(eq + 1), strlen(eq + 1))) continue;
       const size_t suffix_len = sizeof("_EMULATOR_HOST") - 1U;
       if (len >= suffix_len && !memcmp(eq - suffix_len, "_EMULATOR_HOST", suffix_len)) continue;

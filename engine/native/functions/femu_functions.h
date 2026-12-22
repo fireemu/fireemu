@@ -95,7 +95,7 @@ typedef struct {
 
 void femu_fn_env_init(femu_fn_env_t *env);
 void femu_fn_env_destroy(femu_fn_env_t *env);
-bool femu_fn_env_validate_user_key(const char *key,
+bool femu_fn_env_validate_user_key(bool passthrough, const char *key,
                                    size_t key_len,
                                    char *err_buf,
                                    size_t err_cap);

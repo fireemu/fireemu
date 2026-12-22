@@ -671,8 +671,9 @@ static FEMU_TEST_NOINLINE void test_cov_config_daemon_storage_functions_events_p
   CHECK(cov_cfg_parse_json("{\"schemaVersion\":1,\"functions\":{\"source\":\"functions\",\"manifest\":\"\",\"runner\":[\"node\",\"run.js\"],"
                            "\"taskNameReuse\":\"production\",\"authBlockingToken\":\"production\",\"unservedTriggers\":\"report\","
                            "\"isolation\":\"codebase\",\"clock\":{\"date\":\"virtual\",\"tasks\":\"virtual\",\"timers\":\"virtual\"},"
-                           "\"taskDispatchDeadlineSeconds\":60,\"taskRetryDefaults\":\"production\",\"taskRetryBackoff\":\"production\"}}",
+                           "\"passthroughEnv\":[\"MY_FLAG\"],\"taskDispatchDeadlineSeconds\":60,\"taskRetryDefaults\":\"production\",\"taskRetryBackoff\":\"production\"}}",
                            &cfg, NULL, err, sizeof(err)));
+  CHECK(strcmp(cfg.profile.functions_passthrough_env, "MY_FLAG") == 0);
   CHECK(cfg.has_functions_manifest && cfg.functions_runner != NULL && strcmp(cfg.functions_runner[0], "node") == 0);
   CHECK(cfg.functions_date_virtual && cfg.functions_tasks_virtual && cfg.functions_timers_virtual && cfg.functions_task_deadline_seconds == 60U);
   femu_config_destroy(&cfg);
