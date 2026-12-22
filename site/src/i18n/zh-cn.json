@@ -19,6 +19,7 @@
 	"table.conditions": "{count} 个条件",
 	"table.knownDifference": "已知差异",
 	"table.knownDifferences": "已知差异（{count}）",
+	"table.archivedEvidence": "已归档 Rust 实现的证据（{count}）",
 	"table.productOrSurface": "产品或接口",
 	"table.fireemu": "Fireemu",
 	"table.defaultPort": "默认端口",

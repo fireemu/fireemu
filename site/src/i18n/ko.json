@@ -19,6 +19,7 @@
 	"table.conditions": "조건 {count}개",
 	"table.knownDifference": "알려진 차이",
 	"table.knownDifferences": "알려진 차이 ({count})",
+	"table.archivedEvidence": "보관된 Rust 구현의 증거 ({count})",
 	"table.productOrSurface": "제품 또는 API",
 	"table.fireemu": "Fireemu",
 	"table.defaultPort": "기본 포트",

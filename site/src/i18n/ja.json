@@ -19,6 +19,7 @@
 	"table.conditions": "{count}件の条件",
 	"table.knownDifference": "既知の差異",
 	"table.knownDifferences": "既知の差異（{count}）",
+	"table.archivedEvidence": "アーカイブ済みRust実装の証跡（{count}）",
 	"table.productOrSurface": "プロダクト・機能",
 	"table.fireemu": "Fireemu",
 	"table.defaultPort": "既定ポート",

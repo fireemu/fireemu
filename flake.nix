@@ -3,17 +3,12 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      rust-overlay,
     }:
     let
       systems = [
@@ -22,33 +17,22 @@
         "x86_64-darwin"
         "aarch64-darwin"
       ];
-      forAllSystems =
-        f:
-        nixpkgs.lib.genAttrs systems (
-          system:
-          f (
-            import nixpkgs {
-              inherit system;
-              overlays = [ (import rust-overlay) ];
-            }
-          )
-        );
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      # The engine's version header is the only version source; scripts/flake-contract.rb checks its shape.
+      versionPrefix = "#define FEMU_VERSION \"";
+      versionLine = nixpkgs.lib.findFirst (nixpkgs.lib.hasPrefix versionPrefix)
+        (throw "engine/native/services/femu_version.h defines no FEMU_VERSION")
+        (nixpkgs.lib.splitString "\n" (builtins.readFile ./engine/native/services/femu_version.h));
+      version = nixpkgs.lib.removeSuffix "\"" (nixpkgs.lib.removePrefix versionPrefix versionLine);
     in
     {
       packages = forAllSystems (
         pkgs:
         let
-          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
-          version = cargoToml.workspace.package.version;
           # Kept in sync with ui/pnpm-lock.yaml by scripts/flake-contract.rb.
           # Refresh with `scripts/update-flake-pnpm-hash.sh` whenever ui/pnpm-lock.yaml changes.
           pnpmLockSha256 = "d443ea35768670a3ecd4267089334b004e80e7db779dc503531444b296ab968a";
-
-          rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
-          };
 
           uiSrc = pkgs.lib.cleanSourceWith {
             src = ./ui;
@@ -98,56 +82,56 @@
             '';
           });
 
-          fireemu = rustPlatform.buildRustPackage {
+          fireemu = pkgs.stdenv.mkDerivation {
             pname = "fireemu";
             inherit version;
-            src = pkgs.lib.cleanSourceWith {
-              src = self;
-              filter =
-                path: type:
-                let
-                  base = baseNameOf (toString path);
-                in
-                !(builtins.elem base [
-                  "target"
-                  "node_modules"
-                  ".git"
-                  ".worktree"
-                  ".worktrees"
-                  "docs.local"
-                  ".coverage-ledger"
-                  ".pnpm-store"
-                  "mutants.out"
-                  "mutants.out.old"
-                  "states"
-                ]);
+            # Only what the build reads.
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./engine/Makefile
+                ./engine/native
+                ./engine/scripts/gen-ui-bundle.py
+                (pkgs.lib.fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h" || file.hasExt "inc") ./engine/tools)
+                ./tools/runner-node
+                ./tools/runner-python
+              ];
             };
 
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-            };
+            nativeBuildInputs = [ pkgs.python3 ];
+            buildInputs = [ pkgs.zlib ];
 
-            cargoBuildFlags = [
-              "-p"
-              "fireemu"
-            ];
+            enableParallelBuilding = true;
 
-            doCheck = false;
-
-            nativeBuildInputs = [
-              pkgs.pkg-config
-            ];
-
-            preBuild = ''
-              mkdir -p ui/dist
-              cp -r ${fireemu-ui}/. ui/dist/
+            # The same bundle step as scripts/build-engine.sh, without its zlib download and compiler choice.
+            # The Makefile otherwise prefers /usr/bin/clang, and its -Werror would tie the build to one compiler.
+            buildPhase = ''
+              runHook preBuild
+              bundle=engine/native/ui/generated/femu_ui_bundle.c
+              python3 engine/scripts/gen-ui-bundle.py ${fireemu-ui} ${self.rev or "0000000000000000000000000000000000000000"} > "$bundle.tmp"
+              mv "$bundle.tmp" "$bundle"
+              make -C engine -j"$NIX_BUILD_CORES" build/femu_cli \
+                CC="$CC" \
+                CFLAGS="-std=c11 -O3 -ffp-contract=off -Wall -Wextra"
+              runHook postBuild
             '';
 
-            postInstall = ''
+            # The daemon looks for its runners beside the binary's directory.
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 engine/build/femu_cli $out/bin/fireemu
               mkdir -p $out/runner-node $out/runner-python
               find tools/runner-node -maxdepth 1 -type f -name '*.mjs' ! -name '*.test.mjs' -exec cp {} $out/runner-node/ \;
               cp tools/runner-python/runner.py $out/runner-python/
               cp -r tools/runner-python/fireemu_runner $out/runner-python/
+              runHook postInstall
+            '';
+
+            doInstallCheck = true;
+            installCheckPhase = ''
+              runHook preInstallCheck
+              test "$($out/bin/fireemu --version)" = "fireemu ${version}"
+              runHook postInstallCheck
             '';
 
             meta = with pkgs.lib; {
@@ -172,27 +156,15 @@
         };
       });
 
-      devShells = forAllSystems (
-        pkgs:
-        let
-          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
-          version = cargoToml.workspace.package.version;
-          # Kept in sync with ui/pnpm-lock.yaml by scripts/flake-contract.rb.
-          # Refresh with `scripts/update-flake-pnpm-hash.sh` whenever ui/pnpm-lock.yaml changes.
-          pnpmLockSha256 = "d386d9d9700d8d31e54138709c17538bf822cc51ff36c78fdba88795baba160d";
-
-          rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-        in
-        {
-          default = pkgs.mkShell {
-            packages = [
-              rustToolchain
-              pkgs.nodejs_24
-              pkgs.pnpm_10
-              pkgs.pkg-config
-            ];
-          };
-        }
-      );
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            pkgs.nodejs_24
+            pkgs.pnpm_10
+            pkgs.python3
+            pkgs.zlib
+          ];
+        };
+      });
     };
 }

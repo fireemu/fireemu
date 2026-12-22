@@ -111,6 +111,10 @@ jobs:
           persist-credentials: false
       - name: Install uv
         run: python3 -m pip install uv==0.11.28
+      # The check compares the pinned digests of the archived Rust evidence with this commit, and
+      # the closure contracts read the archived fixtures from it.
+      - name: Fetch the archived Rust implementation (legacy/rust-v0)
+        run: git fetch --no-tags --depth=1 origin "$(jq -er .legacyRust.commit spec/compatibility/closure/record-digests.json)"
       - name: Check cited records and the shard plan
         run: |
           uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-inventory/closure_records.py --check

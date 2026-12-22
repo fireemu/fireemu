@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
+import { readRepositoryFile } from "./legacy-rust.mjs";
+
 const closurePath = fileURLToPath(
   new URL("../../spec/compatibility/closure/AUTH-TENANT-BLOCKING.json", import.meta.url),
 );
@@ -131,8 +133,7 @@ const LOCAL_ONLY = new Set([
 /** The lanes a recorded row may wait for before it is compared again (TB11). */
 const AWAITED_LANES = new Set(["AUTH-FEDERATION", "FUNCTIONS-HTTP"]);
 
-const repoText = (path) =>
-  readFileSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)), "utf8");
+const repoText = (path) => readRepositoryFile(path).toString("utf8");
 const readJson = (path) => JSON.parse(repoText(path));
 const covers = (recipe, programId) => programId === recipe || programId.startsWith(`${recipe}/`);
 
