@@ -31,3 +31,4 @@ test_fs_webchannel_reentrant_budget
 test_fs_webchannel_listen_document_public
 test_fs_webchannel_listen_appcheck
 test_fs_webchannel_listen_reset
+test_fs_webchannel_listen_read_time

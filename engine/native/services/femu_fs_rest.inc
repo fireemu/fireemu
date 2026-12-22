@@ -2087,9 +2087,13 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     audience = http_request_audience(svc, req, arena);
   }
   femu_bearer_result_t signed_result = {0};
+  static const char kStorage[] = "/v0/b/";
+  bool storage = !firestore && femu_svc_prefix(req->path_raw.ptr, req->path_raw.len, (const uint8_t *)kStorage, sizeof(kStorage) - 1U);
   bool auth_ok = firestore
                      ? fs_extract_bearer(svc, auth_hdr, audience, now, arena, &auth, &admin_bypass, &auth_err,
                                          &signed_result)
+                 : storage
+                     ? femu_auth_extract_storage_bearer(svc, auth_hdr, now, arena, &auth, &admin_bypass)
                      : auth_extract_bearer_checked(svc, auth_hdr, audience, now, 0, arena, &auth, &admin_bypass, NULL);
   if (!auth_ok) {
     const char *rpc = firestore ? fs_rest_transcoded_method(req) : NULL;

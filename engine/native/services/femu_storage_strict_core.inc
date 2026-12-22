@@ -1479,7 +1479,7 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
   }
   femu_slice_t owner = se_owner_project(c, NULL);
   /* An explicit bucket assignment takes precedence over the conventional default bucket name. */
-  bool inferred = (signs || svc->profile.auth_allow_cross_project_id_tokens) && c->gate_bucket.len &&
+  bool inferred = (signs || (c->strict && svc->profile.auth_allow_cross_project_id_tokens)) && c->gate_bucket.len &&
                   (!svc->storage_bucket_project || !svc->storage_bucket_project(svc->storage_bucket_project_ctx, c->gate_bucket)) &&
                   st_default_bucket_project(c->gate_bucket, &owner) && !femu_session_is_named(svc, owner);
   bool foreign = se_foreign_audience(&verified.claims, owner);
@@ -1534,8 +1534,10 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
 
 /* The emulator profile's unsigned session takes an unsigned token as the mock user it names
  * (`se_resolve_principal`), but routes it first as the reference does: one that names a tenant must name a tenant
- * that exists, and be of this project. `false` after writing the 401. */
-static bool se_route_mock_tenant(se_ctx_t *c, femu_slice_t tok) {
+ * that exists, and be of this project. While `auth.allowCrossProjectIdTokens` is set, another project's token that is
+ * refused here is verified against its own project. `false` after writing the refusal. */
+static bool se_route_mock_tenant(se_ctx_t *c, femu_slice_t tok, bool *out_resolved) {
+  *out_resolved = false;
   femu_bearer_result_t decoded;
   if (femu_bearer_decode_unsigned(tok, c->arena, &decoded) != FEMU_BEARER_OK) return true;
   femu_slice_t owner = se_owner_project(c, NULL);
@@ -1550,7 +1552,12 @@ static bool se_route_mock_tenant(se_ctx_t *c, femu_slice_t tok) {
   femu_bearer_verdict_t routed =
       femu_bearer_route_storage_tenant(c->svc, se_foreign_audience(&decoded.claims, owner), has_store, c->arena, &decoded);
   femu_session_store_leave(scoped, &store);
-  return routed == FEMU_BEARER_OK ? true : se_refuse_token(c, &decoded);
+  uint32_t route = femu_storage_mock_route(routed == FEMU_BEARER_OK, c->svc->profile.auth_allow_cross_project_id_tokens,
+                                           femu_bearer_names_other_project(c->svc, tok, owner, c->arena));
+  if (route == 0U) return true;
+  if (route == 1U) return se_refuse_token(c, &decoded);
+  *out_resolved = se_resolve_verified_principal(c, tok, false);
+  return *out_resolved;
 }
 
 /* Resolves the caller from an `Authorization` value. `Bearer owner` is the owner; a token the Auth
@@ -1578,8 +1585,10 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
    * over-long value is no token at all, in either profile, as before. */
   uint32_t path = femu_storage_token_path(femu_bearer_session_signs(c->svc), c->strict,
                                           c->svc->profile.auth_allow_unsigned_id_tokens, tok.len);
-  if (path == 0U || c->svc->profile.auth_allow_cross_project_id_tokens) return se_resolve_verified_principal(c, tok, offset == 9U);
-  if (path == 1U && !se_route_mock_tenant(c, tok)) return false;
+  if (path == 0U) return se_resolve_verified_principal(c, tok, offset == 9U);
+  bool resolved = false;
+  if (path == 1U && !se_route_mock_tenant(c, tok, &resolved)) return false;
+  if (resolved) return true;
   femu_slice_t bearer = se_fmt(c, "Bearer %.*s", (int)(tok.len > 8192U ? 0U : tok.len), (const char *)tok.ptr);
   bool admin = false;
   if (tok.len <= 8192U && femu_auth_extract_bearer(c->svc, bearer, c->now, c->arena, &c->auth, &admin) && !admin &&

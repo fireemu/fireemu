@@ -37,6 +37,7 @@
   X(test_fs_webchannel_listen_document_public) \
   X(test_fs_webchannel_listen_appcheck) \
   X(test_fs_webchannel_listen_reset) \
+  X(test_fs_webchannel_listen_read_time) \
   X(test_fs_webchannel_resume_reentrant) \
   X(test_fs_webchannel_reentrant_budget)
 
@@ -2587,6 +2588,61 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_appcheck(void) {
     femu_arena_destroy(&arena); femu_server_destroy(&srv); rows++;
   }
   fclose(table); CHECK(rows == 20U);
+}
+
+/* A target resumed at a read time, without a token: the client may hold documents changed or deleted since then, so
+ * RESET comes before the current ones, as on the gRPC stream. A target that resumes nothing has no RESET. */
+static void fswc_listen_read_time_case(bool query, bool existing, bool resumed, bool strict) {
+  static const char rules[] = "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2'; service cloud.firestore { match /databases/{d}/documents { match /{p=**} { allow read: if true; } } }\"}]}}";
+  femu_profile_t profile;
+  femu_server_t srv;
+  fswc_server_open(&srv, &profile, strict);
+  femu_vclock_init_frozen(&srv.clock, femu_i128_from_sec_nanos(1700000000LL, 123456789U), true);
+  fswc_document_http(&srv, "PUT", "/emulator/v1/projects/demo-wc:securityRules", rules);
+  fswc_document_http(&srv, "PATCH", "/v1/" FSWC_LISTEN_DOC, "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}");
+  CHECK(femu_vclock_set(&srv.clock, femu_i128_from_sec_nanos(1700000005LL, 0U), false, femu_i128_zero()) == FEMU_CLOCK_OK);
+  if (existing) fswc_document_http(&srv, "PATCH", "/v1/" FSWC_LISTEN_DOC, "{\"fields\":{\"n\":{\"integerValue\":\"7\"}}}");
+  else fswc_document_http(&srv, "DELETE", "/v1/" FSWC_LISTEN_DOC, "");
+
+  char listen[1024], sid[40], response[16384];
+  snprintf(listen, sizeof(listen), "count=1&ofs=0&req0___data__={\"database\":\"" FSWC_LISTEN_DB "\",\"addTarget\":{%s,%s\"targetId\":2}}",
+           query ? "\"query\":{\"parent\":\"" FSWC_LISTEN_DB "/documents\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]}}"
+                 : "\"documents\":{\"documents\":[\"" FSWC_LISTEN_DOC "\"]}",
+           resumed ? "\"readTime\":\"2023-11-14T22:13:22Z\"," : "");
+  fswc_document_open(&srv, listen, sid);
+  int fd = fswc_document_poll(&srv, sid, 0U);
+  size_t got = 0U;
+  fswc_live_read(&srv, fd, response, sizeof(response), &got, 2000, true);
+  close(fd);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_json_val_t root;
+  const femu_json_val_t *items = fswc_document_array(response, &arena, &root);
+  const char *const wanted[] = {"ADD", resumed ? "RESET" : NULL, existing ? "7" : NULL, "CURRENT"};
+  uint64_t aid = 0U;
+  for (size_t i = 0U; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+    if (wanted[i] == NULL) continue;
+    CHECK(aid < root.u.array_val.count);
+    const femu_json_val_t *message = fswc_document_message(items + aid, aid + 1U);
+    aid++;
+    if (i == 2U) {
+      fswc_document_value(fswc_json_get(message, "documentChange"), wanted[i]);
+      continue;
+    }
+    const femu_json_val_t *change = fswc_json_get(message, "targetChange");
+    fswc_json_string_eq(fswc_json_get(change, "targetChangeType"), wanted[i]);
+    fswc_document_target_id(change, "targetIds");
+  }
+  CHECK(root.u.array_val.count == aid + 1U);
+  const femu_json_val_t *boundary = fswc_json_get(fswc_document_message(items + aid, aid + 1U), "targetChange");
+  CHECK(fswc_json_get(boundary, "readTime") != NULL && fswc_json_get(boundary, "resumeToken") != NULL);
+  femu_arena_destroy(&arena);
+  femu_server_destroy(&srv);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_read_time(void) {
+  for (unsigned bits = 0U; bits < 16U; bits++)
+    fswc_listen_read_time_case((bits & 1U) != 0U, (bits & 2U) != 0U, (bits & 4U) != 0U, (bits & 8U) != 0U);
 }
 
 static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_reset(void) {

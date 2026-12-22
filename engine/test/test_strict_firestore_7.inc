@@ -9,6 +9,7 @@
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE_7(X) \
   X(test_strict_firestore_7_recursive_delete) \
   X(test_strict_firestore_7_filter_keys) \
+  X(test_strict_firestore_7_numeric_cursor) \
   X(test_strict_firestore_7_retry_releases_locks) \
   X(test_strict_firestore_7_retry_refusals) \
   X(test_strict_firestore_7_array_equality) \
@@ -152,6 +153,60 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_7_filter_keys(void) {
                    "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":"
                    "\"__name__\"},\"op\":\"GREATER_THAN\",\"value\":{\"referenceValue\":\"projects/p2/databases/(default)/documents/c/__id7__\"}}}}}",
                    &rb) == 400U);
+    sf_close(&c);
+  }
+}
+
+/* A cursor at a numeric ID is a position before every string ID, whatever byte the string starts with. It does not bound
+ * the stored keys, which are in byte order: `0doc` and `Adoc` are stored before `__id0__`. The strict profile takes only
+ * a document's name as a cursor and refuses these. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_7_numeric_cursor(void) {
+  static const char *const k_ids[] = {"0doc", "Adoc", "adoc"};
+  static const char *const k_numbers[] = {"-9223372036854775808", "-1", "0", "9223372036854775807"};
+  enum { IDS = 3 };
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    char doc[96], body[1024];
+    femu_slice_t rb;
+    for (size_t i = 0U; i < IDS; ++i) {
+      snprintf(doc, sizeof(doc), "c/%s", k_ids[i]);
+      sf7_put(&c, doc, "");
+    }
+    sf7_put(&c, "b/zdoc", "");
+    sf7_put(&c, "d/0doc", "");
+    for (size_t n = 0U; n < sizeof(k_numbers) / sizeof(*k_numbers); ++n) {
+      for (int bits = 0; bits < 8; ++bits) {
+        bool start = (bits & 1) != 0, before = (bits & 2) != 0, descending = (bits & 4) != 0;
+        snprintf(body, sizeof(body),
+                 "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},"
+                 "\"direction\":\"%s\"}],\"%s\":{\"before\":%s,\"values\":[{\"referenceValue\":\"" SF4_NAME "c/__id%s__\"}]}}}",
+                 descending ? "DESCENDING" : "ASCENDING", start ? "startAt" : "endAt", before ? "true" : "false", k_numbers[n]);
+        uint16_t st = sf7_post(&c, ":runQuery", "owner", body, &rb);
+        if (st != (strict ? 400U : 200U)) fprintf(stderr, "strict %d: %u %.*s\n", strict, st, (int)rb.len, (const char *)rb.ptr);
+        CHECK(st == (strict ? 400U : 200U));
+        if (strict) {
+          /* Descending order needs an index of its own, whose absence is reported first. */
+          CHECK(descending || fsc_has(rb, "Cursor __key__ value is not a document reference."));
+          continue;
+        }
+        size_t want = start != descending ? IDS : 0U;
+        size_t got = fsc_count(rb, "\"name\":\"");
+        if (got != want) fprintf(stderr, "strict %d number %s bits %d: %zu documents, not %zu\n", strict, k_numbers[n], bits, got, want);
+        CHECK(got == want);
+        for (size_t i = 0U; want && i < IDS; ++i) {
+          snprintf(doc, sizeof(doc), SF4_NAME "c/%s\"", k_ids[i]);
+          CHECK(fsc_has(rb, doc));
+        }
+      }
+    }
+    /* A string ID, even one shaped almost like a number, still bounds the scan at its bytes. */
+    CHECK(sf7_post(&c, ":runQuery", "owner",
+                   "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},"
+                   "\"direction\":\"ASCENDING\"}],\"startAt\":{\"before\":true,\"values\":[{\"referenceValue\":\"" SF4_NAME
+                   "c/_id0_\"}]}}}",
+                   &rb) == 200U);
+    CHECK(fsc_count(rb, "\"name\":\"") == 1U && fsc_has(rb, SF4_NAME "c/adoc\""));
     sf_close(&c);
   }
 }

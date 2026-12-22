@@ -99,12 +99,13 @@ static inline bool femu_fs_listen_admitted(bool web, bool documents, bool precon
 #define FEMU_FS_LISTEN_DOC_TOKEN 2U
 #define FEMU_FS_LISTEN_QUERY_TOKEN 3U
 #define FEMU_FS_LISTEN_READ_TIME 4U
+/* A read time resumes a target on either transport. The parser refuses one next to a token, so the token never loses. */
 static inline uint32_t femu_fs_listen_resume(bool web, bool documents, bool token, bool time)
-  _ensures(return == (web ? 1 : documents && token ? 2 : token ? 3 : time ? 4 : 0))
+  _ensures(return == (time && !token ? 4 : web ? 1 : documents && token ? 2 : token ? 3 : 0))
 {
+  if (time && !token) return FEMU_FS_LISTEN_READ_TIME;
   if (web) return FEMU_FS_LISTEN_WEB;
   if (token) return documents ? FEMU_FS_LISTEN_DOC_TOKEN : FEMU_FS_LISTEN_QUERY_TOKEN;
-  if (time) return FEMU_FS_LISTEN_READ_TIME;
   return 0U;
 }
 

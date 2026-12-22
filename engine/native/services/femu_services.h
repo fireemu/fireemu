@@ -957,6 +957,15 @@ bool femu_auth_extract_bearer(const femu_services_t *svc,
                               femu_cel_auth_t *out_auth,
                               bool *out_is_admin_bypass);
 
+/* `femu_auth_extract_bearer` for the Storage routes of the Firestore listener: a token it refuses can still name an
+ * account of another project while `auth.allowCrossProjectIdTokens` is set. */
+bool femu_auth_extract_storage_bearer(femu_services_t *svc,
+                                      femu_slice_t auth_header,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      femu_cel_auth_t *out_auth,
+                                      bool *out_is_admin_bypass);
+
 /* `femu_auth_extract_bearer` against the project a request names (empty: the emulator's own). */
 bool femu_auth_extract_bearer_for_project(const femu_services_t *svc,
                                           femu_slice_t auth_header,

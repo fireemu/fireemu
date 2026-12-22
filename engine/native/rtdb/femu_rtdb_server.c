@@ -93,8 +93,9 @@ void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project, bool deleting
   if (!server || !server->db) return;
   (void)femu_rtdb_server_snapshot_restore(ctx, NULL, project.len ? &project : NULL);
   if (!deleting || !project.len) return;
-  /* Rules may exist even if the namespace has never had a tree. */
-  femu_rtdb_db_remove_namespace(server->db, project, true);
+  /* Rules may exist even if the namespace has never had a tree. A bare namespace that ends in the default suffix belongs
+   * to the project before the suffix, not to the project of the same name. */
+  if (owns_namespace(server, &project, project)) femu_rtdb_db_remove_namespace(server->db, project, true);
   static const char suffix[] = "-default-rtdb";
   uint8_t buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
   _Static_assert(sizeof(suffix) == 14U, "The namespace suffix occupies thirteen bytes");
@@ -196,59 +197,10 @@ static bool verify_id_token_strict(rtdb_server_t *server, femu_slice_t token, fe
          sub->kind == FEMU_JSON_STRING;
 }
 
-/* `Credentials::id_tokens`: an `auth=` ID token is a user when the daemon's Auth accepts it as a token of the
- * project of the namespace: under strict as the reference verifies one (`verify_id_token_strict`), in the emulator
- * profile as Firestore's Rules read one. Anything else names no one. */
-static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms, femu_arena_t *arena,
-                            femu_slice_t *claims) {
+/* The emulator profile's reading of a token of `project`, as Firestore's Rules read one. */
+static femu_rtdb_token_result_t read_emulator_token(rtdb_server_t *server, femu_slice_t token, femu_slice_t project,
+                                                    femu_i128_t now, femu_arena_t *arena, femu_slice_t *claims) {
   static const char k_bearer[] = "Bearer ";
-  rtdb_server_t *server = (rtdb_server_t *)ctx;
-  femu_i128_t now;
-  if (!femu_i128_from_millis_checked(now_ms, &now)) return FEMU_RTDB_TOKEN_INVALID;
-  femu_slice_t project = project_of_instance(server->srv, ns);
-  femu_services_t *svc = &server->srv->services;
-  bool signs = femu_bearer_session_signs(svc);
-  bool allow_cross = svc->profile.auth_allow_cross_project_id_tokens;
-  bool strict = svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED;
-  if (strict) {
-    if (verify_id_token_strict(server, token, project, now, arena)) return femu_rtdb_jwt_claims_text(token, arena, claims);
-    if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
-  }
-  if (allow_cross || strict) {
-    femu_bearer_result_t decoded;
-    femu_bearer_verdict_t verdict = signs ? femu_bearer_decode(svc, token, arena, &decoded)
-                                          : femu_bearer_decode_unsigned(token, arena, &decoded);
-    if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
-    if (verdict != FEMU_BEARER_OK) return FEMU_RTDB_TOKEN_INVALID;
-    const femu_json_val_t *aud = femu_json_object_get(&decoded.claims, femu_slice_from_cstr("aud"));
-    if (!aud || aud->kind != FEMU_JSON_STRING || !aud->u.str_val.len) return FEMU_RTDB_TOKEN_INVALID;
-    if (!femu_slice_eq(aud->u.str_val, project)) {
-      /* Only a known issuer can distinguish a foreign caller from an invalid credential.
-       * A session signature can also bind an unregistered project to the shared store on opt-in. */
-      if ((!allow_cross || !signs) && !femu_slice_eq(aud->u.str_val, svc->project_id) &&
-          !femu_session_is_named(svc, aud->u.str_val)) return FEMU_RTDB_TOKEN_INVALID;
-      femu_session_store_scope_t store;
-      if (!femu_session_store_enter(svc, aud->u.str_val, arena, &store)) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
-      decoded.cross_project = true;
-      femu_bearer_policy_t policy = {aud->u.str_val, femu_services_i128_to_ts(now).seconds, 0, true};
-      bool valid = femu_bearer_check_claims(svc, &policy, arena, &decoded) == FEMU_BEARER_OK &&
-                   femu_bearer_check_account(svc, arena, &decoded) == FEMU_BEARER_OK;
-      femu_session_store_leave(svc, &store);
-      if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
-      if (!valid) return FEMU_RTDB_TOKEN_INVALID;
-      if (!allow_cross) return FEMU_RTDB_TOKEN_FOREIGN;
-      return femu_rtdb_jwt_claims_text(token, arena, claims);
-    }
-  }
-  if (strict) return FEMU_RTDB_TOKEN_INVALID;
-  if (!svc->profile.auth_allow_unsigned_id_tokens) {
-    bool valid = verify_id_token_strict(server, token, project, now, arena);
-    uint32_t result = port_token_result(arena->allocation_failed, valid, false, true);
-    if (result != FEMU_RTDB_TOKEN_VALID) return (femu_rtdb_token_result_t)result;
-    return femu_rtdb_jwt_claims_text(token, arena, claims);
-  }
-  /* Only the unsigned emulator verifier uses a bare namespace as its audience. */
-  if (!femu_bearer_session_signs(&server->srv->services)) project = femu_rtdb_namespace_project(ns);
   femu_cel_auth_t auth;
   bool admin = false;
   _Static_assert(sizeof(k_bearer) == 8U, "The service adapter reserves the scheme and a spare byte");
@@ -265,6 +217,73 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   /* `auth=owner` is not the owner credential: only an access token is. */
   uint32_t result = port_token_result(verified == FEMU_SVC_ERR_OOM, verified == FEMU_SVC_OK, admin, auth.present);
   if (result != FEMU_RTDB_TOKEN_VALID) return (femu_rtdb_token_result_t)result;
+  return femu_rtdb_jwt_claims_text(token, arena, claims);
+}
+
+/* The emulator profile's reading of a token of the namespace's own project. An unsigned session takes a bare namespace as
+ * the audience. With cross-project tokens allowed it also takes the project that serves a bare namespace, the daemon's. */
+static femu_rtdb_token_result_t verify_emulator_token(rtdb_server_t *server, femu_slice_t token, femu_slice_t ns,
+                                                      femu_slice_t project, femu_i128_t now, femu_arena_t *arena,
+                                                      femu_slice_t *claims) {
+  const femu_services_t *svc = &server->srv->services;
+  if (!svc->profile.auth_allow_unsigned_id_tokens) {
+    bool valid = verify_id_token_strict(server, token, project, now, arena);
+    uint32_t result = port_token_result(arena->allocation_failed, valid, false, true);
+    if (result != FEMU_RTDB_TOKEN_VALID) return (femu_rtdb_token_result_t)result;
+    return femu_rtdb_jwt_claims_text(token, arena, claims);
+  }
+  if (femu_bearer_session_signs(svc)) return read_emulator_token(server, token, project, now, arena, claims);
+  femu_slice_t audience = femu_rtdb_namespace_project(ns);
+  femu_rtdb_token_result_t result = read_emulator_token(server, token, audience, now, arena, claims);
+  if (result != FEMU_RTDB_TOKEN_INVALID || !svc->profile.auth_allow_cross_project_id_tokens ||
+      femu_slice_eq(audience, project)) return result;
+  return read_emulator_token(server, token, project, now, arena, claims);
+}
+
+/* `Credentials::id_tokens`: an `auth=` ID token is a user when the daemon's Auth accepts it as a token of the
+ * project of the namespace: under strict as the reference verifies one (`verify_id_token_strict`), in the emulator
+ * profile as Firestore's Rules read one. Only a token that names nobody this way is read as another project's, so
+ * allowing those never refuses a token. Anything else names no one. */
+static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms, femu_arena_t *arena,
+                            femu_slice_t *claims) {
+  rtdb_server_t *server = (rtdb_server_t *)ctx;
+  femu_i128_t now;
+  if (!femu_i128_from_millis_checked(now_ms, &now)) return FEMU_RTDB_TOKEN_INVALID;
+  femu_slice_t project = project_of_instance(server->srv, ns);
+  femu_services_t *svc = &server->srv->services;
+  bool signs = femu_bearer_session_signs(svc);
+  bool allow_cross = svc->profile.auth_allow_cross_project_id_tokens;
+  bool strict = svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED;
+  if (strict) {
+    if (verify_id_token_strict(server, token, project, now, arena)) return femu_rtdb_jwt_claims_text(token, arena, claims);
+    if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  } else {
+    femu_rtdb_token_result_t local = verify_emulator_token(server, token, ns, project, now, arena, claims);
+    if (local != FEMU_RTDB_TOKEN_INVALID || !allow_cross) return local;
+  }
+  femu_bearer_result_t decoded;
+  femu_bearer_verdict_t verdict = signs ? femu_bearer_decode(svc, token, arena, &decoded)
+                                        : femu_bearer_decode_unsigned(token, arena, &decoded);
+  if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  if (verdict != FEMU_BEARER_OK) return FEMU_RTDB_TOKEN_INVALID;
+  const femu_json_val_t *aud = femu_json_object_get(&decoded.claims, femu_slice_from_cstr("aud"));
+  if (!aud || aud->kind != FEMU_JSON_STRING || !aud->u.str_val.len || femu_slice_eq(aud->u.str_val, project)) {
+    return FEMU_RTDB_TOKEN_INVALID;
+  }
+  /* Only a known issuer can distinguish a foreign caller from an invalid credential.
+   * A session signature can also bind an unregistered project to the shared store on opt-in. */
+  if ((!allow_cross || !signs) && !femu_slice_eq(aud->u.str_val, svc->project_id) &&
+      !femu_session_is_named(svc, aud->u.str_val)) return FEMU_RTDB_TOKEN_INVALID;
+  femu_session_store_scope_t store;
+  if (!femu_session_store_enter(svc, aud->u.str_val, arena, &store)) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  decoded.cross_project = true;
+  femu_bearer_policy_t policy = {aud->u.str_val, femu_services_i128_to_ts(now).seconds, 0, true};
+  bool valid = femu_bearer_check_claims(svc, &policy, arena, &decoded) == FEMU_BEARER_OK &&
+               femu_bearer_check_account(svc, arena, &decoded) == FEMU_BEARER_OK;
+  femu_session_store_leave(svc, &store);
+  if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  if (!valid) return FEMU_RTDB_TOKEN_INVALID;
+  if (!allow_cross) return FEMU_RTDB_TOKEN_FOREIGN;
   return femu_rtdb_jwt_claims_text(token, arena, claims);
 }
 

@@ -68,6 +68,10 @@ femu_bearer_verdict_t femu_bearer_decode_unsigned(femu_slice_t token, femu_arena
  * carries `typ` and is not that shape. */
 bool femu_bearer_is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena);
 
+/* Whether this session can read `token` (its signature stands, or it is unsigned where tokens are) and the token's
+ * audience is a nonempty name other than `project`. The claims and the account are not judged. */
+bool femu_bearer_names_other_project(const femu_services_t *svc, femu_slice_t token, femu_slice_t project, femu_arena_t *arena);
+
 /* The claims of a decoded token (`validate_token_claims`): issuer, audience, tenant
  * (`femu_auth_view_tenant_claim_admitted`), a named session's lifecycle epoch (`femu_session_epoch_admits`; the
  * daemon's project has none, store.rs 7009-7021), expiry, issue and sign-in times, subject. The tenant and the

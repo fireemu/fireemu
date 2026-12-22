@@ -2557,6 +2557,9 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       if (!cur->present || cur->value_count != 1U || cur->values[0].kind != FEMU_VAL_REFERENCE) continue;
       femu_slice_t ref = cur->values[0].u.slice_val;
       if (ref.len <= n || memcmp(ref.ptr, pfx, n) || memchr(ref.ptr + n, '/', ref.len - n)) continue;
+      /* Numeric IDs come before every string ID and in the order of their numbers, not in the order of the stored keys. */
+      uint64_t number;
+      if (femu_ok_numeric_id(ref.ptr + n, ref.len - n, &number)) continue;
       uint32_t endpoint = femu_fs_query_endpoint(i == 0U, cur->before, eff_orders[0].descending);
       femu_range_bound_t bound = {(endpoint & 2U) ? FEMU_BOUND_INCLUDED : FEMU_BOUND_EXCLUDED, ref};
       if (endpoint & 1U) lo = bound;
@@ -4205,8 +4208,41 @@ refused:
   return false;
 }
 
+/* While `auth.allowCrossProjectIdTokens` is set, the caller that a token of a project other than `audience` names,
+ * verified against its own project. For a token that the caller's own reading has refused; it leaves no error text. */
+static bool fs_extract_cross_project(femu_services_t *svc,
+                                     femu_slice_t auth_header,
+                                     femu_slice_t audience,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     femu_cel_auth_t *out_auth,
+                                     bool *out_is_admin_bypass) {
+  if (!svc->profile.auth_allow_cross_project_id_tokens ||
+      femu_fs_bearer_kind(auth_header.len ? auth_header.ptr : (const uint8_t *)"", auth_header.len) != 3U ||
+      !femu_bearer_names_other_project(svc, femu_slice_from_bytes(auth_header.ptr + 7U, auth_header.len - 7U), audience,
+                                       arena)) {
+    return false;
+  }
+  femu_svc_err_t ignored;
+  bool accepted =
+      fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, &ignored, NULL);
+  svc->fs_err_detail = NULL;
+  return accepted;
+}
+
+bool femu_auth_extract_storage_bearer(femu_services_t *svc,
+                                      femu_slice_t auth_header,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      femu_cel_auth_t *out_auth,
+                                      bool *out_is_admin_bypass) {
+  return femu_auth_extract_bearer(svc, auth_header, now, arena, out_auth, out_is_admin_bypass) ||
+         fs_extract_cross_project(svc, auth_header, svc->project_id, now, arena, out_auth, out_is_admin_bypass);
+}
+
 /* The caller of a Firestore request: the strict profile verifies the token (`fs_extract_bearer_verified`); the
- * emulator profile reads it as `auth_extract_bearer_checked` does, refusing with UNAUTHENTICATED. */
+ * emulator profile reads it as `auth_extract_bearer_checked` does, refusing with UNAUTHENTICATED. What the emulator
+ * profile refuses may still be another project's token, so allowing those never refuses a token. */
 static bool fs_extract_bearer(femu_services_t *svc,
                               femu_slice_t auth_header,
                               femu_slice_t project,
@@ -4226,7 +4262,7 @@ static bool fs_extract_bearer(femu_services_t *svc,
     return true;
   }
   femu_slice_t audience = project.len > 0U ? project : svc->project_id;
-  if (route != 3U || svc->profile.auth_allow_cross_project_id_tokens) {
+  if (route != 3U) {
     bool ok = fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err,
                                          out_signed_result);
     if (!ok && route == 2U) {
@@ -4237,7 +4273,8 @@ static bool fs_extract_bearer(femu_services_t *svc,
   }
   *out_err = FEMU_SVC_ERR_UNAUTHENTICATED;
   return auth_extract_bearer_checked(svc, auth_header, audience, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth,
-                                     out_is_admin_bypass, NULL);
+                                     out_is_admin_bypass, NULL) ||
+         fs_extract_cross_project(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass);
 }
 
 /* The audience an HTTP request's token must name: the project of a `v1/projects/{p}/...` path, else the emulator's
