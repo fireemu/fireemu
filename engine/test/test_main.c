@@ -11688,11 +11688,11 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   post_reset_up[u2e - (u2p + 10)] = '\0';
   CHECK(strcmp(pre_reset_up, post_reset_up) != 0);
 
-  /* Transport body limit: Storage route allows > 11 MiB up to 16 MiB and rejects > 16 MiB+64 KiB with `413`,
+  /* Transport body limit: Storage route allows > 11 MiB up to 256 MiB and rejects > 256 MiB+64 KiB with `413`,
    * whereas Firestore waits for the oversized body before its `400` response. */
   n = snprintf(req, sizeof(req),
                "POST /v0/b/b1/o?name=huge.bin HTTP/1.1\r\nHost: localhost\r\n"
-               "Content-Length: 20000000\r\nConnection: close\r\n\r\n");
+               "Content-Length: 268500993\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "413 Payload Too Large") != NULL);

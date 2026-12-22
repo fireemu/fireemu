@@ -8,9 +8,25 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.5] - 2026-12-22
+
 ### Added
 
 - Listen on both `127.0.0.1` and `::1` for every service whose `emulators.<name>.host` is `localhost` or unset, so clients that resolve `localhost` to `::1` no longer get `ECONNREFUSED`. The IPv6 listener is best effort (a host without IPv6, or a taken port, leaves the service on IPv4), the reported address stays `127.0.0.1`, and an explicit `127.0.0.1` or `::1` still binds that address alone.
+- Support `--opt=value` syntax across all 15 value-taking CLI options on `fireemu exec` and `fireemu up` (`--project=`, `--only=`, `--config=`, `--firebase-json=`, `--import=`, `--export-on-exit=`, `--*-port=`), preserving explicit values starting with `-`.
+- Support configurable Functions EventOutbox capacity (`functions.maxOutboxRecords` and `FIREEMU_FN_MAX_OUTBOX_RECORDS`, 1–262,144, default 65,536 records / 256 MiB) and emit rate-limited `stderr` warnings when outbox capacity is exhausted.
+- Support `POST /<project>/<region>/<name>-<index>` manual HTTP invocation of `onSchedule` functions when Pub/Sub is inactive (matching official `firebase-tools` behavior).
+- Emit one-time `stderr` diagnostic notes in `strict` profile when refusing undeclared named Firestore databases (bounded to 32 noted databases) or raw JSON custom tokens without altering production HTTP/gRPC response bodies.
+
+### Fixed
+
+- Cloud Functions EventOutbox deadlock: break self-triggering write deadlocks under high parallel load by routing Functions workers through a dedicated loopback Firestore endpoint with a +4,096 record / +16 MiB worker reserve (returning non-retriable `FAILED_PRECONDITION` if the hard reserve is exhausted), raising Eventarc outbox parity to 65,536 records, propagating the worker flag through WebChannel writes, and switching outbox retirement from O(N²) `memmove` to an O(1) circular doubly-linked FIFO.
+- Daemon runtime logging: route POSIX daemon `stdout`/`stderr` through a nonblocking diagnostic relay with enlarged socket buffers and short-write retries so a full parent pipe can never stall the reactor and large (`>8 KiB`) logs are not truncated when drained.
+- Firebase Auth (MFA): preserve caller-supplied `mfaEnrollmentId` and `enrolledAt` (and retain existing TOTP secrets, replay state, and `enrolledAt` when omitted) during Admin `accounts:update` multi-factor updates.
+- Firebase Auth: match live Identity Platform production on `accounts:update` empty `oobCode` (`INVALID_OOB_CODE`) and empty `{}` body (`INVALID_REQ_TYPE`), and reject malformed email addresses (`invalid@`, `@invalid`, `a@b@c.com`) with `INVALID_EMAIL`.
+- `--export-on-exit` and `--import`: keep objects stored in another project's default bucket (`other.appspot.com`, `other.firebasestorage.app`) while enforcing project ownership on Firestore managed export/import.
+- Cloud Storage: accept objects up to 256 MiB when `storage.maxObjectBytes` is not set, as `config show` reports, and apply the configured limit to resumable uploads (1 GiB total budget) and `--import` as well.
+- Pub/Sub, Realtime Database and gRPC: fix use-after-free crashes when a client's connection breaks while the server is sending to it, during a StreamingPull delivery, during a reset or snapshot restore with `onDisconnect` writes pending, and when an HTTP/2 stream error meets a full output queue.
 
 ## [1.0.0-rc.4] - 2026-12-22
 

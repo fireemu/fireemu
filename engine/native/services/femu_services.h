@@ -265,14 +265,19 @@ typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 #define FEMU_FS_MAX_NOTED_DATABASES           32U
 #define FEMU_STORAGE_MAX_NOTED_BUCKETS        32U  /* Undeclared buckets noted once each, then one suppression line */
 #define FEMU_STORAGE_NOTED_BUCKET_CAP         224U /* A bucket name (at most 222 bytes) and its NUL */
-#define FEMU_MAX_STORAGE_OBJ_BYTES            (16ULL * 1024ULL * 1024ULL)
-_Static_assert(FEMU_MAX_STORAGE_OBJ_BYTES == 16777216ULL, "Storage default changed");
-/* Ordinary uploads honor an explicit size limit. The legacy resumable spool has a separate ceiling. */
+/* The object limit when `storage.maxObjectBytes` is not set (`FEMU_STORAGE_CONFIG_DEFAULT_OBJECT_BYTES`). */
+#define FEMU_MAX_STORAGE_OBJ_BYTES            (256ULL * 1024ULL * 1024ULL)
+_Static_assert(FEMU_MAX_STORAGE_OBJ_BYTES == 268435456ULL, "femu_svc_object_limit spells the default out");
+/* The largest upload body the shared port's own dispatcher answers (a larger one goes to the Storage handler), and the
+ * answer size every connection's output queue has room for. Not a limit on objects. */
+#define FEMU_STORAGE_SHARED_BODY_BYTES        (16ULL * 1024ULL * 1024ULL)
+/* Every upload, resumable or not, and `--import` honor the same limit. */
 static inline uint64_t femu_storage_object_limit(const femu_profile_t *profile) {
   return femu_svc_object_limit(profile->storage_max_object_bytes);
 }
 #define FEMU_MAX_STORAGE_META_JSON_BYTES      (64ULL * 1024ULL)
-#define FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES  (32ULL * 1024ULL * 1024ULL)
+/* Bytes all resumable sessions may hold at once; memory is taken as chunks arrive. */
+#define FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES  (1024ULL * 1024ULL * 1024ULL)
 
 typedef enum {
   FEMU_ST_UPLOAD_FREE = 0,

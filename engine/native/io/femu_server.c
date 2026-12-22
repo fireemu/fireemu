@@ -122,8 +122,8 @@ static inline bool grpc_content_type_rest_ok(size_t len, uint8_t at16)
 }
 
 /* The bytes a connection may queue: 64 MiB for a function's answer, else the larger of the Storage object limit
- * and 16 MiB, each with 256 KiB for the head (FEMU_FN_MAX_RESPONSE_BYTES and FEMU_MAX_STORAGE_OBJ_BYTES, checked
- * below). */
+ * and 16 MiB, each with 256 KiB for the head (FEMU_FN_MAX_RESPONSE_BYTES and FEMU_STORAGE_SHARED_BODY_BYTES,
+ * checked below). */
 static inline uint64_t server_write_limit(bool functions_port, uint64_t storage_cap)
   _requires(storage_cap <= 18446744073709289471ULL)
   _ensures(functions_port ==> return == 67371008)
@@ -677,7 +677,7 @@ static void conn_begin_close_drain(femu_server_t *srv, femu_conn_t *c) {
 }
 
 _Static_assert(sizeof(size_t) == sizeof(uint64_t), "the output limit kernels compute in 64 bits");
-_Static_assert(FEMU_FN_MAX_RESPONSE_BYTES == 67108864U && FEMU_MAX_STORAGE_OBJ_BYTES == 16777216U,
+_Static_assert(FEMU_FN_MAX_RESPONSE_BYTES == 67108864U && FEMU_STORAGE_SHARED_BODY_BYTES == 16777216U,
                "server_write_limit spells these limits out");
 size_t femu_server_conn_write_limit(const femu_conn_t *c) {
   return (size_t)server_write_limit(c->is_functions_port, (uint64_t)c->storage_response_cap);
@@ -3501,9 +3501,9 @@ bool femu_server_grpc_stream_send(femu_server_t *srv, femu_grpc_stream_ref_t ref
   femu_grpc_write_frame_header(framed, 0U, (uint32_t)pb_msg.len);
   if (pb_msg.len > 0U) memcpy(framed + 5U, pb_msg.ptr, pb_msg.len);
   queue_framed_grpc_or_wait_window(srv, c, st, framed, 5U + pb_msg.len);
-  bool alive = c->active && st->active && st->sid == ref.sid;
   if (c->active) conn_flush_writes(srv, c);
-  return alive;
+  /* Either call can close the connection, which ends the route and frees its state: `st` is stale here, look again. */
+  return routed_stream_at(srv, ref, &c) != NULL;
 }
 
 bool femu_server_grpc_stream_close(femu_server_t *srv, femu_grpc_stream_ref_t ref, uint32_t status, const char *message) {
@@ -3870,8 +3870,10 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     return;
   }
   if (refusal == 3U) {
-    send_h2_rst_stream(srv, c, st->sid, FEMU_H2_PROTOCOL_ERROR);
+    /* Free first: a RST_STREAM that does not fit the output queue closes the connection and frees `h2_streams`. */
+    uint32_t sid = st->sid;
     h2_stream_free(srv, st);
+    send_h2_rst_stream(srv, c, sid, FEMU_H2_PROTOCOL_ERROR);
     return;
   }
   if (refusal == 4U) {
@@ -4468,8 +4470,10 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
         femu_h2_stream_t *st = h2_find_stream(c, fh.stream_id);
         if (st != NULL) {
           if (st->peer_window > H2_MAX_WINDOW_SIZE - (int64_t)inc) {
-            send_h2_rst_stream(srv, c, fh.stream_id, FEMU_H2_FLOW_CONTROL_ERROR);
+            /* Free first: sending can close the connection and free `h2_streams`. */
+            uint32_t sid = st->sid;
             h2_stream_free(srv, st);
+            send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
           } else {
             st->peer_window += (int64_t)inc;
             try_flush_h2_stream_response(srv, c, st);

@@ -863,6 +863,19 @@ static FEMU_TEST_NOINLINE void test_cov_managed_export_filters_and_merge(void) {
   }
   CHECK(saw_u1 && saw_k1);
 
+  /* An export in another project's default bucket reads as absent, whichever of the two names the bucket has. */
+  static const char *const k_buckets[] = {"p1.appspot.com", "p1.firebasestorage.app"};
+  for (size_t i = 0U; i < 2U; i++) {
+    char body[128];
+    snprintf(body, sizeof(body), "{\"outputUriPrefix\":\"gs://%s/owned\",\"collectionIds\":[\"users\"]}", k_buckets[i]);
+    CHECK(cme_admin(&src, "/v1/projects/p1/databases/(default):exportDocuments", body, &rb) == 200U);
+    CHECK(cme_admin(&src, "/v1/projects/p2/databases/(default):exportDocuments", body, &rb) == 404U);
+    snprintf(body, sizeof(body), "{\"inputUriPrefix\":\"gs://%s/owned\"}", k_buckets[i]);
+    CHECK(cme_admin(&src, "/v1/projects/p2/databases/(default):importDocuments", body, &rb) == 404U);
+    CHECK(cme_slice_contains(rb, "file does not exist"));
+    CHECK(cme_admin(&src, "/v1/projects/p1/databases/(default):importDocuments", body, &rb) == 200U);
+  }
+
   /* Requesting unavailable collection on import returns 400. */
   CHECK(cme_admin(&dst, "/v1/projects/p1/databases/(default):importDocuments",
                   "{\"inputUriPrefix\":\"gs://p1.appspot.com/col_exp\",\"collectionIds\":[\"missing_col\"]}",

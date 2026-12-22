@@ -21,6 +21,7 @@ test_ps_7_stream_lease
 test_ps_7_stream_half_close
 test_ps_7_stream_bounds
 test_ps_7_stream_port
+test_ps_7_stream_peer_reset
 test_ps_7_push_endpoint
 test_ps_7_push_request
 test_ps_7_push_response

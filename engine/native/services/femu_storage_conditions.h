@@ -25,14 +25,6 @@ static inline uint32_t femu_storage_precondition(bool present, uint64_t generati
   return has_meta_not && metageneration == meta_not_match ? 1U : 0U;
 }
 
-/* The size limit of the legacy resumable spool: the configured limit, or the spool's own ceiling when none is set or the
- * limit is larger. Ordinary uploads use `femu_storage_object_limit`, which has no ceiling. */
-static inline uint64_t femu_storage_spool_limit(uint64_t configured, uint64_t ceiling)
-  _ensures(return == ((configured != 0 && configured < ceiling) ? configured : ceiling))
-{
-  return configured != 0U && configured < ceiling ? configured : ceiling;
-}
-
 /* An object version that a page cursor has passed already: `name_order` compares its name with the cursor's, and within
  * the same name older generations come first. A cursor at a prefix has passed no version of that name. */
 static inline bool femu_storage_before_cursor(int name_order, bool cursor_prefix, uint64_t generation,

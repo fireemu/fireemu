@@ -8,6 +8,7 @@
   X(test_rtdb_ws_edges) \
   X(test_rtdb_lp_port) \
   X(test_rtdb_ws_port) \
+  X(test_rtdb_ws_reset_cascade) \
   X(test_rtdb_ws_protocol) \
   X(test_rtdb_7_initial_stream) \
   X(test_rtdb_7_initial_stream_memory) \
@@ -1798,6 +1799,78 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_port(void) {
   rt_ws_port_case(true, false);
   rt_ws_port_case(true, true);
   femu_product_port_set_clock(NULL);
+}
+
+/* Opens a WebSocket on the live port and sends `msg`; the server has handled both when it returns. */
+static int rt_ws_dial(femu_server_t *srv, const char *msg, femu_conn_ref_t *ref) {
+  static const char request[] = "GET /.ws?v=5&ns=demo-test-default-rtdb HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+  static const uint8_t mask[] = {1, 2, 3, 4};
+  uint8_t wire[512], buf[4096];
+  int fd = m7_connect_loopback(srv->bound_product_port[FEMU_PRODUCT_DATABASE]);
+  m7_send_all(srv, fd, request, sizeof(request) - 1U);
+  size_t n = si_client_frame(wire, true, FEMU_WS_OP_TEXT, (const uint8_t *)msg, strlen(msg), mask);
+  m7_send_all(srv, fd, (const char *)wire, n);
+  size_t got = si_read_until(srv, fd, buf, sizeof(buf), 0U, "\"s\":\"ok\"", NULL);
+  CHECK(memmem(buf, got, "\"s\":\"ok\"", 8U) != NULL);
+  struct sockaddr_in local, peer;
+  socklen_t len = sizeof(local);
+  CHECK(getsockname(fd, (struct sockaddr *)&local, &len) == 0);
+  for (uint32_t i = 0U; i < srv->max_conns; i++) {
+    len = sizeof(peer);
+    if (srv->conns[i].active && getpeername(srv->conns[i].fd, (struct sockaddr *)&peer, &len) == 0 &&
+        peer.sin_port == local.sin_port) {
+      *ref = (femu_conn_ref_t){i, srv->conns[i].gen};
+      return fd;
+    }
+  }
+  CHECK(false);
+  return -1;
+}
+
+/* A reset or a restore closes every socket of the namespace. The first one's `onDisconnect` write goes to the second,
+ * whose client has vanished: that send closes and frees the second socket while the close loop still has it next. The
+ * write itself does not survive the reset or the restore. */
+static FEMU_TEST_NOINLINE void test_rtdb_ws_reset_cascade(void) {
+  static const char k_listen[] = "{\"t\":\"d\",\"d\":{\"r\":1,\"a\":\"q\",\"b\":{\"p\":\"/w\",\"h\":\"\"}}}";
+  static const char k_disconnect[] = "{\"t\":\"d\",\"d\":{\"r\":1,\"a\":\"o\",\"b\":{\"p\":\"/w\",\"d\":\"left\"}}}";
+  const femu_slice_t project = femu_slice_from_cstr("demo-test");
+  enum { RESET, RESTORE_PROJECT, RESTORE_ALL, MODES };
+  for (int mode = RESET; mode < MODES; mode++) {
+    femu_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.project_id = "demo-test";
+    cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled = true;
+    cfg.product_ports[FEMU_PRODUCT_DATABASE].ops = &femu_rtdb_product_ops;
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+    void *ctx = srv.product_ctx[FEMU_PRODUCT_DATABASE];
+    femu_rtdb_db_t *db = femu_rtdb_server_db(ctx);
+    CHECK(rt5_do(db, "PUT", "/w.json?ns=demo-test-default-rtdb", RT5_OWNER, "\"kept\"") == 200U);
+    femu_rtdb_snapshot_t *snap = femu_rtdb_server_snapshot_capture(ctx, mode == RESTORE_PROJECT ? &project : NULL);
+    CHECK(snap != NULL);
+    /* Newest first: the socket with the `onDisconnect` is visited before the subscriber. */
+    femu_conn_ref_t listener, writer;
+    int listener_fd = rt_ws_dial(&srv, k_listen, &listener);
+    int writer_fd = rt_ws_dial(&srv, k_disconnect, &writer);
+    si_peer_reset(&srv, listener.index, listener_fd);
+    if (mode == RESET) {
+      femu_rtdb_server_reset_scope(ctx, project);
+    } else {
+      CHECK(femu_rtdb_server_snapshot_restore(ctx, snap, mode == RESTORE_PROJECT ? &project : NULL));
+    }
+    CHECK(femu_product_port_conn_count(&srv, FEMU_PRODUCT_DATABASE) == 0U);
+    close(writer_fd);
+    /* The port still serves: nothing of the closed sockets is left to run after the reset, and a later socket's
+     * `onDisconnect` does run. */
+    int again = rt_ws_dial(&srv, k_disconnect, &writer);
+    CHECK(rt5_do(db, "GET", "/w.json?ns=demo-test-default-rtdb", RT5_OWNER, NULL) == 200U &&
+          rt5_body_is(mode == RESET ? "null" : "\"kept\""));
+    rt7_close_reader(&srv, again);
+    CHECK(rt5_do(db, "GET", "/w.json?ns=demo-test-default-rtdb", RT5_OWNER, NULL) == 200U && rt5_body_is("\"left\""));
+    femu_rtdb_snapshot_destroy(snap);
+    femu_server_destroy(&srv);
+  }
 }
 
 static femu_rtdb_ws_t *rt_ws_open_test(femu_rtdb_db_t *db, rt_ws_log_t *log) {

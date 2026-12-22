@@ -587,7 +587,8 @@ typedef struct femu_grpc_stream_route {
   void (*on_end)(femu_server_t *srv, void *state, bool cancelled);
 } femu_grpc_stream_route_t;
 
-/* Sends one message (gRPC-framed here, flow-controlled by HTTP/2). */
+/* Sends one message (gRPC-framed here, flow-controlled by HTTP/2). `false`: the stream is gone, possibly closed by this
+ * very send, in which case `on_end` has already run and the route state must not be used again. */
 bool femu_server_grpc_stream_send(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t pb_msg);
 /* Ends the stream with trailers carrying `status` and `message` once what was sent has drained. */
 bool femu_server_grpc_stream_close(femu_server_t *srv, femu_grpc_stream_ref_t ref, uint32_t status, const char *message);

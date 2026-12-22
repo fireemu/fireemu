@@ -2257,7 +2257,14 @@ static const uint8_t k_fsa_storage_app[] = ".firebasestorage.app";
    femu_fs_proper_suffix((b).ptr, (b).len, k_fsa_storage_app, sizeof(k_fsa_storage_app) - 1U))
 
 static bool fsa_bucket_owner_permits(const femu_fs_admin_t *a, femu_slice_t project, femu_slice_t bucket) {
-  if (FSA_DEFAULT_BUCKET(bucket)) return true; /* default buckets are checked by femu_storage_managed_* */
+  if (FSA_DEFAULT_BUCKET(bucket)) {
+    /* Only its own project may use a default bucket; to any other it answers as absent (reference
+     * managed_storage.rs `BucketOwners::permits`). */
+    size_t suffix = femu_fs_proper_suffix(bucket.ptr, bucket.len, k_fsa_appspot, sizeof(k_fsa_appspot) - 1U)
+                        ? sizeof(k_fsa_appspot) - 1U
+                        : sizeof(k_fsa_storage_app) - 1U;
+    return femu_slice_eq(project, femu_slice_from_bytes(bucket.ptr, bucket.len - suffix));
+  }
   for (size_t i = 0U; i < a->bucket_owner_count; i++) {
     if (femu_slice_eq(bucket, femu_slice_from_cstr(a->bucket_owners[i].bucket))) {
       return femu_slice_eq(project, femu_slice_from_cstr(a->bucket_owners[i].project));

@@ -6,9 +6,9 @@
 #include "pal.h"
 
 static inline uint64_t femu_svc_object_limit(uint64_t configured)
-  _ensures(return == (configured != 0 ? configured : 16777216))
+  _ensures(return == (configured != 0 ? configured : 268435456))
 {
-  return configured != 0U ? configured : 16777216ULL;
+  return configured != 0U ? configured : 268435456ULL;
 }
 
 /* A configured target map always owns the verdict, even for an unknown bucket. */

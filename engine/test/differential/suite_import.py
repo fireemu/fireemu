@@ -83,6 +83,9 @@ def run(binary):
         named = doc.replace("(default)", "other")
         ttl = f"/v1/projects/{PROJECT}/databases/other/collectionGroups/logs/fields/end?updateMask=ttlConfig"
         bucket = f"/storage/v1/b/{PROJECT}.appspot.com/o"
+        # Another project's default buckets, which uploads accept, and an object over 16 MiB.
+        others = [f"/storage/v1/b/other-proj.{suffix}/o" for suffix in ("appspot.com", "firebasestorage.app")]
+        large = bytes(range(256)) * (17 * 4096)
         item = f"/item.json?ns={PROJECT}"
         auth_config = f"/emulator/v1/projects/{PROJECT}/config"
         with daemon(binary, root, ["auth", "firestore", "storage", "database"], "--export-on-exit", "snapshot") as call:
@@ -97,6 +100,9 @@ def run(binary):
             call("firestore", "PATCH", ttl, '{"ttlConfig":{"expirationOffset":"60s"}}')
             call("storage", "POST", "/upload" + bucket + "?uploadType=media&name=sample", b"binary\0data")
             call("storage", "PATCH", bucket + "/sample", '{"metadata":{"key":"value"},"contentType":"text/plain"}')
+            for other in others:
+                call("storage", "POST", "/upload" + other + "?uploadType=media&name=foreign", other.encode())
+            call("storage", "POST", "/upload" + bucket + "?uploadType=media&name=large", large)
             call("database", "PUT", item, "43")
             call("database", "PUT", item + "-default-rtdb", "45")
         with (ROOT / "verification/pict/suite_import.tsv").open() as table:
@@ -115,6 +121,9 @@ def run(binary):
                         meta = json.loads(call("storage", "GET", bucket + "/sample"))
                         assert meta["contentType"] == "text/plain" and meta["metadata"]["key"] == "value"
                         assert call("storage", "GET", bucket + "/sample?alt=media") == b"binary\0data"
+                        for other in others:
+                            assert call("storage", "GET", other + "/foreign?alt=media") == other.encode()
+                        assert call("storage", "GET", bucket + "/large?alt=media") == large
                     if "database" in enabled:
                         assert json.loads(call("database", "GET", item)) == 43
                         assert json.loads(call("database", "GET", item + "-default-rtdb")) == 45

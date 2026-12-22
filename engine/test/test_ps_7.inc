@@ -42,6 +42,7 @@
   X(test_ps_7_stream_half_close)  \
   X(test_ps_7_stream_bounds)      \
   X(test_ps_7_stream_port)        \
+  X(test_ps_7_stream_peer_reset)  \
   X(test_ps_7_push_endpoint)      \
   X(test_ps_7_push_request)       \
   X(test_ps_7_push_response)      \
@@ -2314,6 +2315,57 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_port(void) {
     femu_server_destroy(&srv);
     femu_product_port_set_clock(NULL);
   }
+}
+
+/* A subscriber that vanishes with messages waiting: the port's poll delivers, its write finds the connection reset, and
+ * the stream's state is freed inside that send. The delivery loop must stop there. */
+static FEMU_TEST_NOINLINE void test_ps_7_stream_peer_reset(void) {
+  g_ps7_now = 5000U;
+  femu_product_port_set_clock(ps7_clock);
+  femu_ps_settings_t settings;
+  memset(&settings, 0, sizeof(settings));
+  settings.seed = PS7_SEED;
+  femu_server_t srv;
+  ps7_port_start(&srv, &settings);
+  static fws_rx_t rx;
+  memset(&rx, 0, sizeof(rx));
+  int fd = m7_connect_loopback(srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
+  uint8_t msg[256];
+  size_t n = si_h2_preface(msg);
+  m7_send_all(&srv, fd, (const char *)msg, n);
+  int status = -1;
+  size_t count = 0U;
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/topics/orders");
+  ps7_grpc_send(&srv, fd, 1U, "/google.pubsub.v1.Publisher/CreateTopic", NULL, msg, n);
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, PS7_SUB);
+  ps7_pb_bytes(msg, &n, 0x12U, "projects/demo-app/topics/orders");
+  ps7_grpc_send(&srv, fd, 3U, "/google.pubsub.v1.Subscriber/CreateSubscription", NULL, msg, n);
+  fws_pump(&srv, fd, &rx, 3U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 3U, &status, &count, NULL) && status == 0);
+  ps7_grpc_open(&srv, fd, 5U, "/google.pubsub.v1.Subscriber/StreamingPull", NULL);
+  n = ps7_stream_opener(msg, PS7_SUB, 10, 0);
+  ps7_grpc_data(&srv, fd, 5U, msg, n, false);
+  ps7_spin(&srv, fd, &rx);
+  CHECK(!ps7_grpc_ended(&rx, 5U, &status, &count, NULL) && count == 0U);
+
+  uint32_t index = 0U;
+  while (index < srv.max_conns && (!srv.conns[index].active || srv.conns[index].product_port == 0U)) index++;
+  CHECK(index < srv.max_conns);
+  si_peer_reset(&srv, index, fd);
+  femu_ps_message_t m;
+  memset(&m, 0, sizeof(m));
+  m.data = femu_slice_from_cstr("unseen");
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  CHECK(femu_ps_service_publish(femu_ps_port_service(&srv), femu_slice_from_cstr("projects/demo-app/topics/orders"), &m,
+                                1U, ps7_reading(), NULL, &err));
+  g_ps7_now += 25U;
+  femu_product_port_tick(&srv);
+  CHECK(!srv.conns[index].active && femu_product_port_conn_count(&srv, FEMU_PRODUCT_PUBSUB) == 0U);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
 }
 
 /* --- Push (femu_ps_push.c, femu_ps_pusher.c) --- */

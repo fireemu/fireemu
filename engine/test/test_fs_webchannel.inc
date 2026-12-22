@@ -1656,7 +1656,7 @@ static FEMU_TEST_NOINLINE void test_shared_storage_response_cap(void) {
     if (srv.conns[i].active && srv.conns[i].proto == FEMU_CONN_PROTO_HTTP1) shared = &srv.conns[i];
   }
   CHECK(shared != NULL);
-  CHECK(femu_server_conn_write_limit(shared) == FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
+  CHECK(femu_server_conn_write_limit(shared) == FEMU_STORAGE_SHARED_BODY_BYTES + 262144U);
   const char firestore[] = "GET /v1/projects/demo-wc/databases/(default)/documents/items/missing HTTP/1.1\r\n"
                            "Host: 127.0.0.1\r\nAuthorization: Bearer owner\r\n\r\n";
   m7_send_all(&srv, fd, firestore, sizeof(firestore) - 1U);
@@ -1664,7 +1664,7 @@ static FEMU_TEST_NOINLINE void test_shared_storage_response_cap(void) {
   got = 0U;
   fswc_live_read(&srv, fd, response, sizeof(response), &got, 2000, true);
   CHECK(strstr(response, "HTTP/1.1 404") != NULL);
-  CHECK(shared->active && femu_server_conn_write_limit(shared) == FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
+  CHECK(shared->active && femu_server_conn_write_limit(shared) == FEMU_STORAGE_SHARED_BODY_BYTES + 262144U);
   close(fd);
   femu_server_destroy(&srv);
 }

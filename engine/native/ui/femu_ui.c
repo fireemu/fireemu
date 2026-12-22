@@ -2649,13 +2649,13 @@ static void ui_on_close(femu_server_t *srv, void *vctx, femu_conn_ref_t conn, vo
 }
 
 /* An answer at the bound, its head grown by the headers the front adds, still fits what the server queues. */
-_Static_assert((size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM + 4096U <= (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U,
+_Static_assert((size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM + 4096U <= (size_t)FEMU_STORAGE_SHARED_BODY_BYTES + 262144U,
                "the relay bound must stay under the server's write bound");
 
 const femu_product_ops_t femu_ui_ops = {
     .name = "ui",
-    /* The largest body is a Storage upload (the data port's own bound); JSON routes check theirs. */
-    .max_body_bytes = (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 65536U,
+    /* The largest body is a Storage upload, bounded to what the front relays; JSON routes check theirs. */
+    .max_body_bytes = (size_t)FEMU_STORAGE_SHARED_BODY_BYTES + 65536U,
     .max_retained_initial_bytes = 64U * 1024U * 1024U,
     .stream_keepalive_capacity = 1024U,
     .hold_ms = UI_HOLD_MS,

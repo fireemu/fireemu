@@ -72,6 +72,9 @@
 #include "femu_svc_text_out.h"
 #include "femu_text_slice.h"
 
+_Static_assert(FEMU_MAX_STORAGE_OBJ_BYTES == FEMU_STORAGE_CONFIG_DEFAULT_OBJECT_BYTES,
+               "the enforced default is the one `config show` reports");
+
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -970,7 +973,7 @@ static bool commit_storage_object(femu_services_t *svc,
                                   const char **out_ct,
                                   femu_slice_t *out_body) {
   if (out_retained_resp_copy != NULL) *out_retained_resp_copy = NULL;
-  if ((uint64_t)media_bytes.len > femu_storage_spool_limit(svc->profile.storage_max_object_bytes, FEMU_MAX_STORAGE_OBJ_BYTES)) {
+  if ((uint64_t)media_bytes.len > femu_storage_object_limit(&svc->profile)) {
     return reply_storage_err(is_gcs, arena, 413U, "Payload Too Large", "uploadTooLarge",
                              "Object too large", out_status, out_reason, out_ct, out_body);
   }
@@ -1858,7 +1861,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                    "Invalid X-Goog-Upload-Header-Content-Length",
                                    out_status, out_reason, out_content_type, out_body);
         }
-        if (decl_len > femu_storage_spool_limit(svc->profile.storage_max_object_bytes, FEMU_MAX_STORAGE_OBJ_BYTES)) {
+        if (decl_len > femu_storage_object_limit(&svc->profile)) {
           return reply_storage_err(false, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                    "Declared upload exceeds object size limit",
                                    out_status, out_reason, out_content_type, out_body);
@@ -2077,7 +2080,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       }
       uint64_t next_rec = 0ULL;
       uint8_t step_rc = FemuStorageAuthSpec_st_resumable_chunk_step(
-          (uint64_t)u->received, off_val, (uint64_t)req->body.len, femu_storage_spool_limit(svc->profile.storage_max_object_bytes, FEMU_MAX_STORAGE_OBJ_BYTES), &next_rec);
+          (uint64_t)u->received, off_val, (uint64_t)req->body.len, femu_storage_object_limit(&svc->profile), &next_rec);
       uint32_t chunk = femu_storage_compat_chunk(step_rc, false, u->has_declared_total, false, next_rec, u->declared_total);
       if (chunk == 1U) {
         return reply_storage_err(false, arena, 400U, "Bad Request", "invalid",
@@ -2095,7 +2098,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       if (!c_final) {
-        upload_append_result_t appended = upload_append_bytes(svc, u, req->body, femu_storage_spool_limit(svc->profile.storage_max_object_bytes, FEMU_MAX_STORAGE_OBJ_BYTES));
+        upload_append_result_t appended = upload_append_bytes(svc, u, req->body, femu_storage_object_limit(&svc->profile));
         if (appended != UPLOAD_APPENDED) {
           return appended != UPLOAD_ALLOCATION_FAILED ? reply_storage_err(false, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                             "Upload capacity exceeded", out_status, out_reason, out_content_type, out_body)
@@ -2400,8 +2403,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       do_finalize = false;
     } else if (!has_cr || is_star_zero) {
       uint32_t whole = femu_storage_compat_whole(is_star_zero, u->received, req->body.len,
-                                                femu_storage_spool_limit(svc->profile.storage_max_object_bytes,
-                                                                         FEMU_MAX_STORAGE_OBJ_BYTES),
+                                                femu_storage_object_limit(&svc->profile),
                                                 u->has_declared_total, u->declared_total);
       if (whole == 1U) {
         return reply_storage_err(true, arena, 400U, "Bad Request", "invalid",
@@ -2429,7 +2431,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       bool is_fin = false;
       uint8_t grc = FemuStorageAuthSpec_st_gcs_range_step(
           (uint64_t)u->received, so, eo, (uint64_t)req->body.len, has_tot, tot,
-          femu_storage_spool_limit(svc->profile.storage_max_object_bytes, FEMU_MAX_STORAGE_OBJ_BYTES), &next_rec, &is_fin);
+          femu_storage_object_limit(&svc->profile), &next_rec, &is_fin);
       uint32_t chunk = femu_storage_compat_chunk(grc, has_tot, u->has_declared_total, is_fin, next_rec, u->declared_total);
       if (chunk == 1U) {
         return reply_storage_err(true, arena, 400U, "Bad Request", "invalid",
@@ -2452,7 +2454,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       if (!is_fin) {
-        upload_append_result_t appended = upload_append_bytes(svc, u, req->body, femu_storage_spool_limit(svc->profile.storage_max_object_bytes, FEMU_MAX_STORAGE_OBJ_BYTES));
+        upload_append_result_t appended = upload_append_bytes(svc, u, req->body, femu_storage_object_limit(&svc->profile));
         if (appended != UPLOAD_APPENDED) {
           return appended != UPLOAD_ALLOCATION_FAILED ? reply_storage_err(true, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                             "Upload capacity exceeded", out_status, out_reason, out_content_type, out_body)

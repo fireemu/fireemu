@@ -92,6 +92,9 @@ void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project) {
   memcpy(ns_buf, project.ptr, project.len);
   memcpy(ns_buf + project.len, suffix, suffix_len);
   femu_slice_t ns = femu_slice_from_bytes(ns_buf, project.len + suffix_len);
+  /* A close must not drain inside the loops: an `onDisconnect` write can free the socket they visit next. */
+  bool dispatching = server->dispatching;
+  server->dispatching = true;
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     next = sub->next;
     if (femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) {
@@ -105,6 +108,7 @@ void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project) {
     }
   }
   lp_close_namespace(server, ns);
+  server->dispatching = dispatching;
   rtdb_drain_closed(server);
   femu_rtdb_db_remove_namespace(server->db, ns);
 }
@@ -136,6 +140,9 @@ bool femu_rtdb_server_snapshot_restore(void *ctx, const femu_rtdb_snapshot_t *sn
     memcpy(ns_buf, project->ptr, project->len);
     memcpy(ns_buf + project->len, suffix, suffix_len);
     femu_slice_t ns = femu_slice_from_bytes(ns_buf, project->len + suffix_len);
+    /* A close must not drain inside the loops: an `onDisconnect` write can free the socket they visit next. */
+    bool dispatching = server->dispatching;
+    server->dispatching = true;
     for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
       next = sub->next;
       if (femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) (void)femu_product_close(server->srv, sub->conn);
@@ -145,9 +152,13 @@ bool femu_rtdb_server_snapshot_restore(void *ctx, const femu_rtdb_snapshot_t *sn
       if (femu_slice_eq(femu_rtdb_ws_namespace(s->ws), ns)) (void)femu_product_close(server->srv, s->conn);
     }
     lp_close_namespace(server, ns);
+    server->dispatching = dispatching;
     rtdb_drain_closed(server);
     return femu_rtdb_db_snapshot_restore(server->db, snap, &ns);
   }
+  /* A close must not drain inside the loops: an `onDisconnect` write can free the socket they visit next. */
+  bool dispatching = server->dispatching;
+  server->dispatching = true;
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     next = sub->next;
     (void)femu_product_close(server->srv, sub->conn);
@@ -159,6 +170,7 @@ bool femu_rtdb_server_snapshot_restore(void *ctx, const femu_rtdb_snapshot_t *sn
   for (size_t i = 0U; i < femu_rtdb_db_namespace_count(server->db); i++) {
     lp_close_namespace(server, femu_rtdb_db_namespace_at(server->db, i));
   }
+  server->dispatching = dispatching;
   rtdb_drain_closed(server);
   return femu_rtdb_db_snapshot_restore(server->db, snap, NULL);
 }

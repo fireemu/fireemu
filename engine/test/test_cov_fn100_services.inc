@@ -709,6 +709,47 @@ static FEMU_TEST_NOINLINE void test_cov_fn100_services_public(void) {
   fn100_svc_env_close(&e);
 }
 
+/* An export reads and an import writes every stored bucket, another project's default bucket included, and an import
+ * takes an object of any size up to the configured limit. The managed Firestore bridge stays inside its project. */
+static void fn100_svc_test_storage_suite_buckets(void) {
+  static const char *const k_foreign[] = {"other-proj.appspot.com", "other-proj.firebasestorage.app"};
+  fn100_svc_env_t e;
+  fn100_svc_env_open(&e, FEMU_PROFILE_EMULATOR);
+  femu_slice_t project = femu_slice_from_cstr("demo-app"), other = femu_slice_from_cstr("other-proj");
+  femu_slice_t name = femu_slice_from_cstr("a.txt"), next = femu_slice_from_cstr("b.txt"), body = femu_slice_from_cstr("kept");
+  femu_i128_t now = femu_i128_from_sec_nanos(1735689600LL, 0U);
+  femu_json_val_t meta;
+  CHECK(femu_json_parse(femu_slice_from_cstr("{\"contentType\":\"text/plain\",\"generation\":42,\"metageneration\":2,\"size\":4}"),
+                        &e.arena, &meta) == FEMU_JSON_OK);
+  femu_slice_t got;
+  bool found;
+  for (size_t i = 0U; i < 2U; i++) {
+    femu_slice_t bucket = femu_slice_from_cstr(k_foreign[i]);
+    CHECK(femu_storage_restore_object(&e.svc, project, bucket, name, body, &meta, now, &e.arena));
+    CHECK(!femu_storage_restore_object(&e.svc, project, bucket, name, body, &meta, now, &e.arena));
+    CHECK(femu_storage_managed_get(&e.svc, project, bucket, name, 0U, &e.arena, &got, &found, NULL));
+    CHECK(found && femu_slice_eq(got, body));
+    CHECK(!femu_storage_managed_bucket_exists(&e.svc, project, bucket, &e.arena));
+    CHECK(!femu_storage_managed_put_batch(&e.svc, project, bucket, &next, &body, 1U, now, &e.arena));
+    CHECK(femu_storage_managed_put_batch(&e.svc, other, bucket, &next, &body, 1U, now, &e.arena));
+  }
+  CHECK(!femu_storage_restore_object(&e.svc, project, femu_slice_from_cstr("Not_A_Bucket!"), name, body, &meta, now, &e.arena));
+
+  const size_t large = 16U * 1024U * 1024U + 1U;
+  uint8_t *bytes = calloc(large, 1U);
+  CHECK(bytes != NULL);
+  femu_slice_t big = femu_slice_from_bytes(bytes, large), bucket = femu_slice_from_cstr("demo-app.appspot.com");
+  CHECK(femu_json_parse(femu_slice_from_cstr("{\"generation\":43,\"metageneration\":1,\"size\":16777217}"), &e.arena, &meta) ==
+        FEMU_JSON_OK);
+  CHECK(femu_storage_restore_object(&e.svc, project, bucket, name, big, &meta, now, &e.arena));
+  e.svc.profile.storage_max_object_bytes = large - 1U;
+  CHECK(!femu_storage_restore_object(&e.svc, project, bucket, next, big, &meta, now, &e.arena));
+  e.svc.profile.storage_max_object_bytes = large;
+  CHECK(femu_storage_restore_object(&e.svc, project, bucket, next, big, &meta, now, &e.arena));
+  free(bytes);
+  fn100_svc_env_close(&e);
+}
+
 static void fn100_svc_test_storage_restore_and_spill(void) {
   fn100_svc_env_t e;
   fn100_svc_env_open(&e, FEMU_PROFILE_STRICT);
@@ -1082,6 +1123,7 @@ static void fn100_svc_test_webchannel_send_part(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_cov_fn100_services_integration(void) {
+  fn100_svc_test_storage_suite_buckets();
   fn100_svc_test_storage_restore_and_spill();
   fn100_svc_test_auth_and_config();
   fn100_svc_test_firestore_paths();

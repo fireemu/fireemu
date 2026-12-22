@@ -33,6 +33,8 @@
   X(test_server_infra_h2_stream_limit)     \
   X(test_server_infra_grpc_stream_route)   \
   X(test_server_infra_last_slots)          \
+  X(test_server_infra_grpc_send_peer_reset) \
+  X(test_server_infra_h2_reset_full_queue) \
   X(test_server_infra_http1_413_drain)     \
   X(test_server_infra_http1_pipeline_offset)
 
@@ -2815,6 +2817,105 @@ static FEMU_TEST_NOINLINE void test_server_infra_grpc_stream_route(void) {
   femu_server_destroy(&srv);
   CHECK(g_si.ended == 4 && g_si.ended_cancelled == 3 && g_si.closes == 2 && g_si.destroyed == 1);
   close(fd);
+}
+
+/* Resets the client's connection and waits until the server's socket has seen it, without the server reading: its next
+ * write is what finds the connection gone. */
+static void si_peer_reset(femu_server_t *srv, uint32_t conn_index, int fd) {
+  struct linger now = {.l_onoff = 1, .l_linger = 0};
+  CHECK(setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof(now)) == 0);
+  close(fd);
+  struct pollfd p = {.fd = srv->conns[conn_index].fd, .events = POLLIN};
+  CHECK(poll(&p, 1U, 5000) == 1);
+}
+
+/* A send whose flush finds the connection reset ends the stream before it returns, and says so. */
+static FEMU_TEST_NOINLINE void test_server_infra_grpc_send_peer_reset(void) {
+  femu_product_ops_t ops;
+  si_ops(&ops);
+  femu_server_t srv;
+  si_start(&srv, &ops);
+  uint8_t out[1024];
+  size_t op = si_h2_preface(out);
+  op += si_h2_call(out + op, 1U, "/test.Subscriber/StreamingPull", true, "application/grpc", NULL, false);
+  int fd = si_connect(&srv);
+  m7_send_all(&srv, fd, (const char *)out, op);
+  for (int i = 0; i < 50 && g_si.opened < 1; i++) (void)femu_server_step(&srv, 1);
+  femu_grpc_stream_ref_t sref = g_si.sref;
+  CHECK(g_si.opened == 1 && femu_server_grpc_stream_send(&srv, sref, femu_slice_from_cstr("open")));
+  si_peer_reset(&srv, sref.conn_index, fd);
+  CHECK(!femu_server_grpc_stream_send(&srv, sref, femu_slice_from_cstr("gone")));
+  CHECK(g_si.ended == 1 && g_si.ended_cancelled == 1 && g_si.closes == 1);
+  CHECK(femu_product_port_conn_count(&srv, 0U) == 0U);
+  femu_server_destroy(&srv);
+}
+
+/* Queues output the client never reads until not one more byte fits the connection's bound. The kernel passes bytes on
+ * in the background, so the socket counts as full once it has taken nothing for a while. */
+static void si_fill_queue(femu_server_t *srv, femu_conn_t *c) {
+  static const uint8_t filler[65536];
+  size_t limit = femu_server_conn_write_limit(c);
+  for (size_t stalled = 0U; stalled < 20U;) {
+    size_t held = c->wlen - c->wpos;
+    size_t n = limit - held < sizeof(filler) ? limit - held : sizeof(filler);
+    CHECK(femu_server_queue_conn(srv, c, filler, n));
+    size_t queued = c->wlen - c->wpos;
+    femu_server_flush_conn(srv, c);
+    CHECK(c->active);
+    stalled = queued == limit && c->wlen - c->wpos == limit ? stalled + 1U : 0U;
+    if (stalled > 0U) (void)poll(NULL, 0U, 2);
+  }
+}
+
+/* A stream error answered while the output queue is full: the RST_STREAM does not fit, so the connection and its
+ * streams are gone when it returns. Case 0 overflows the stream's window, case 1 ends a request short of its
+ * `content-length`. */
+static FEMU_TEST_NOINLINE void test_server_infra_h2_reset_full_queue(void) {
+  for (int unary = 0; unary < 2; unary++) {
+    femu_product_ops_t ops;
+    si_ops(&ops);
+    femu_server_t srv;
+    si_start(&srv, &ops);
+    uint8_t out[1024];
+    size_t op = si_h2_preface(out);
+    size_t head = op;
+    op += si_h2_call(out + op, 1U, unary ? "/test.Publisher/Publish" : "/test.Subscriber/StreamingPull", true,
+                     "application/grpc", NULL, false);
+    if (unary) {
+      op += ms_hp_lit(out + op, 28U, (const uint8_t *)"99", 2U);
+      femu_h2_write_frame_header(out + head, (uint32_t)(op - head - 9U), FEMU_H2_FRAME_HEADERS,
+                                 FEMU_H2_FLAG_END_HEADERS, 1U);
+    }
+    int fd = si_connect(&srv);
+    m7_send_all(&srv, fd, (const char *)out, op);
+    femu_conn_t *c = NULL;
+    for (int i = 0; i < 50 && c == NULL; i++) {
+      (void)femu_server_step(&srv, 1);
+      for (size_t k = 0U; k < srv.max_conns; k++) {
+        if (srv.conns[k].active && srv.conns[k].h2_stream_slots > 0U && srv.conns[k].h2_streams[0].headers_done) c = &srv.conns[k];
+      }
+    }
+    CHECK(c != NULL && g_si.opened == (unary ? 0 : 1));
+    int small = 65536;
+    CHECK(setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0);
+    if (unary) {
+      op = si_h2_msg(out, 1U, "short", true);
+    } else {
+      femu_h2_write_frame_header(out, 4U, FEMU_H2_FRAME_WINDOW_UPDATE, 0U, 1U);
+      memcpy(out + 9U, "\x7f\xff\xff\xff", 4U);
+      op = 13U;
+    }
+    CHECK(write(fd, out, op) == (ssize_t)op);
+    struct pollfd arrived = {.fd = c->fd, .events = POLLIN};
+    CHECK(poll(&arrived, 1U, 5000) == 1);
+    si_fill_queue(&srv, c);
+    for (int i = 0; i < 200 && c->active; i++) (void)femu_server_step(&srv, 1);
+    CHECK(!c->active && c->h2_streams == NULL);
+    CHECK(g_si.closes == 1 && g_si.ended == g_si.opened && g_si.ended_cancelled == g_si.opened);
+    close(fd);
+    femu_server_destroy(&srv);
+  }
 }
 
 /* The last pool slot and the last stream slot are visited like the others: a product stream there is notified, and a

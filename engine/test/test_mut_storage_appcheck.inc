@@ -3109,8 +3109,8 @@ static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
   femu_arena_destroy(&arena);
 }
 
-/* Size bounds that need large inputs: an object of exactly 16 MiB is stored in either dialect and one byte more is
- * refused, and a JSON API page holds at most 1000 entries even when more are asked for. */
+/* Size bounds that need large inputs: under a 16 MiB limit an object of exactly 16 MiB is stored in either dialect and
+ * one byte more is refused, the default limit takes that byte, and a JSON API page holds at most 1000 entries even when more are asked for. */
 static FEMU_TEST_NOINLINE void test_mut_storage_large_bounds(void) {
   femu_arena_t arena;
   femu_cow_btree_t fs_store;
@@ -3122,6 +3122,7 @@ static FEMU_TEST_NOINLINE void test_mut_storage_large_bounds(void) {
   CHECK(big != NULL);
   if (big != NULL) {
     memset(big, 'b', k_max + 1U);
+    svc.profile.storage_max_object_bytes = k_max;
     femu_http_header_t ct = {femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("text/plain")};
     CHECK(sp_call(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=g16", &ct, 1U,
                   femu_slice_from_bytes(big, k_max)) == 200U);
@@ -3132,6 +3133,10 @@ static FEMU_TEST_NOINLINE void test_mut_storage_large_bounds(void) {
     CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=f16", fh, 2U, femu_slice_from_bytes(big, k_max)) == 200U);
     CHECK(sp_body_has(&w, "\"size\":\"16777216\""));
     CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=f17", fh, 2U, femu_slice_from_bytes(big, k_max + 1U)) == 413U);
+    svc.profile.storage_max_object_bytes = 0U;
+    CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=f17", fh, 2U, femu_slice_from_bytes(big, k_max + 1U)) == 200U);
+    CHECK(sp_body_has(&w, "\"size\":\"16777217\""));
+    CHECK(sp_text(&w, "DELETE", "/storage/v1/b/b1/o/f17", "", NULL, NULL, NULL) == 204U);
     free(big);
   }
   CHECK(sp_text(&w, "DELETE", "/storage/v1/b/b1/o/g16", "", NULL, NULL, NULL) == 204U);

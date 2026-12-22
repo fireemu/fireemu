@@ -3659,7 +3659,7 @@ bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, cons
   if (femu_storage_shared_put(path == ST_PATH_GCS_OBJ, name.len, method == 5U)) return true;
   /* The upload collection's DELETE always addresses a session. The handler owns
    * the missing-ID and unknown-ID responses even when spilling is disabled. */
-  bool large = svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_MAX_STORAGE_OBJ_BYTES;
+  bool large = svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_STORAGE_SHARED_BODY_BYTES;
   uint32_t kind = femu_storage_handler_kind(method, (uint32_t)path, name.len == 0U, large);
   if (kind != 2U) return kind == 1U;
   femu_slice_t key;
@@ -3939,12 +3939,9 @@ static bool se_restore_metadata(se_ctx_t *c, se_obj_meta_t *m, const femu_json_v
 static bool se_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
                                     const femu_slice_t *object_names, const femu_slice_t *bodies, size_t count,
                                     femu_i128_t now, femu_arena_t *arena, const femu_json_val_t *metadata) {
-  femu_slice_t owner_proj = {0};
-  bool def = st_default_bucket_project(bucket, &owner_proj);
-  bool owned = def && femu_slice_eq(owner_proj, project);
-  if (femu_storage_managed_scope(def, owned, (!def || owned) && femu_storage_bucket_violation(bucket) == NULL, false) == 0U) return false;
+  if (femu_storage_bucket_violation(bucket) != NULL) return false;
   if (count == 0U) return true;
-  uint64_t obj_limit = femu_storage_spool_limit(svc->profile.storage_max_object_bytes, FEMU_MAX_STORAGE_OBJ_BYTES);
+  uint64_t obj_limit = femu_storage_object_limit(&svc->profile);
   for (size_t i = 0U; i < count; i++) {
     uint32_t item = femu_storage_managed_item(se_object_name_violation(object_names[i]) == NULL, (uint64_t)bodies[i].len, obj_limit, i != 0U);
     if (item == 0U) return false;
@@ -4037,6 +4034,9 @@ static bool se_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_
 bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
                                     const femu_slice_t *object_names, const femu_slice_t *bodies, size_t count,
                                     femu_i128_t now, femu_arena_t *arena) {
+  femu_slice_t owner_proj = {0};
+  bool def = st_default_bucket_project(bucket, &owner_proj);
+  if (femu_storage_managed_scope(def, def && femu_slice_eq(owner_proj, project), true, false) == 0U) return false;
   return se_put_batch(svc, project, bucket, object_names, bodies, count, now, arena, NULL);
 }
 
@@ -4054,12 +4054,6 @@ bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t project, femu_s
   *out_bytes = femu_slice_from_bytes(NULL, 0U);
   *out_found = false;
   if (out_too_large != NULL) *out_too_large = false;
-  femu_slice_t owner_proj = {0};
-  bool def = st_default_bucket_project(bucket, &owner_proj);
-  if (femu_storage_managed_scope(def, def && femu_slice_eq(owner_proj, project), true, false) == 0U) {
-    /* Another project's default bucket answers as absent (reference managed_storage.rs:289). */
-    return true;
-  }
   se_ctx_t c;
   memset(&c, 0, sizeof(c));
   c.svc = svc;
