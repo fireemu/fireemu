@@ -2,7 +2,7 @@
 
 ## C11 engine
 
-Start with the [engine verification inventory](../engine/VERIFICATION.md). Record the revision, suite or proof name, assumptions and result for each requirement. Use the suite groups under `engine/test/suites/` for runtime evidence and the named seeds under `engine/test/fuzz/corpus/` for regression inputs.
+See the [engine verification inventory](../engine/VERIFICATION.md) for proof scope and trust boundaries. When recording verification evidence for a requirement, note the commit revision, suite or proof name, stated assumptions, and outcome. Runtime evidence lives in the suite groups under `engine/test/suites/`, and regression inputs live under `engine/test/fuzz/corpus/`:
 
 ```sh
 make -C engine
@@ -13,11 +13,11 @@ sh engine/scripts/verify-tla.sh
 make -C engine fuzz-replay
 ```
 
-Run `sh engine/scripts/verify-fstar.sh` for F* and Pulse proofs and `sh engine/scripts/verify-cbmc.sh` for bounded C checks. A passing model covers only its stated assumptions. Link the corresponding implementation tests separately.
+For full formal checks, also run `sh engine/scripts/verify-fstar.sh` (F* and Pulse proofs) and `sh engine/scripts/verify-cbmc.sh` (bounded C model checking). Because a passing model covers only its stated assumptions, link the corresponding implementation tests alongside it.
 
 ## Archived 0.x ledger
 
-The following reference describes the ledger and gates on `legacy/rust-v0`. Historical proofs apply to that implementation only.
+The reference below describes the requirement ledger and gates from `legacy/rust-v0`; those historical proofs apply only to the Rust 0.x implementation.
 
 `verification/requirements/requirements.json` is the traceability ledger: it lists the
 requirements the project claims to hold and, for each one, the artifacts that prove it.

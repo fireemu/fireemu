@@ -18,8 +18,8 @@ Recording mode lets those queries run and merges the reported definitions into t
 
 ## Local migration settings
 
-Enable only the settings your tests need in `fireemu.toml`.
+Enable only the relaxations your local tests need in `fireemu.toml`:
 
-- `functions.passthroughEnv` defaults to `[]`. In strict mode, list host variable names such as `["APP_MODE"]` to forward them before loading dotenv files. Reserved names and credential variables are rejected.
-- `functions.allowLocalhostOrigins` defaults to `false`. Set it to `true` to allow HTTP and HTTPS origins on `localhost`, `127.0.0.1` and `[::1]` in strict Node Functions CORS allowlists.
-- `auth.allowCrossProjectIdTokens` defaults to `false`. Enable it only for cross-project tests. Firestore, Storage and Realtime Database Security Rules then validate ID tokens against the project in the token's audience even when it differs from the target project.
+- `functions.passthroughEnv` (default `[]`): under `strict`, forwards named host environment variables (for example `["APP_MODE"]`) into Functions before dotenv files are loaded. Reserved names and credential variables are rejected.
+- `functions.allowLocalhostOrigins` (default `false`): under `strict`, admits HTTP and HTTPS origins on `localhost`, `127.0.0.1`, and `[::1]` in Node Functions CORS allowlists.
+- `auth.allowCrossProjectIdTokens` (default `false`): for cross-project tests only; lets Firestore, Storage, and Realtime Database Security Rules validate an ID token against the project in the token's audience even when it differs from the target project.

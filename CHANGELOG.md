@@ -2,7 +2,7 @@
 
 All notable changes to fireemu are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Starting with 1.0.0, breaking changes to the public API require a major release. Minor releases add backward-compatible functionality and patch releases provide backward-compatible fixes.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). From 1.0.0 onward, breaking changes to the public API require a major release, while minor and patch releases stay backward-compatible.
 
 Each release is a Git tag; the binaries and the npm packages are built from that tag by the release workflow. Behavior described as "matching production" was measured against a real Firebase project on the date named in the commit that introduced it.
 

@@ -2,7 +2,7 @@
 
 ## C11 engine
 
-Install `tmtc` from `targeted-mutation-c` on your PATH or set `TMTC_EXE` to its absolute path. Run from the repository root.
+Put `tmtc` (from `targeted-mutation-c`) on your `PATH`, or point `TMTC_EXE` at its absolute path, and run from the repository root:
 
 ```sh
 make -C engine
@@ -11,9 +11,9 @@ sh engine/scripts/run-mutation.sh --help
 make -C engine verify-mutation
 ```
 
-For a focused run, pass the desired `tmtc analyze` options to `sh engine/scripts/run-mutation.sh`. The wrapper checks the groups in `engine/test/suites/` and prepares objects for replay. The configuration lives in `engine/tmt.toml`. Keep the build directory idle during instrumentation and replay.
+For a focused campaign, pass `tmtc analyze` options through `sh engine/scripts/run-mutation.sh`. The wrapper uses `engine/tmt.toml`, checks the suite groups in `engine/test/suites/`, and prepares object files for replay; avoid concurrent builds in `engine/build/` while instrumentation or replay is running.
 
-Inspect surviving and unreached mutations separately. For a survivor, identify an observable result that should change and add an assertion. For an unreached edit, check the suite grouping and inputs first. Rerun the original suite and the same mutation selection to verify the improvement.
+Treat surviving and unreached mutants separately: for a survivor, add an assertion for an observable result that should have changed; for an unreached edit, check the suite selection and inputs first. Rerun both the ordinary suite and the same mutation selection to confirm the gap is closed.
 
 ## UI: targeted-mutation
 

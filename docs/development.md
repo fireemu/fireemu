@@ -2,7 +2,7 @@
 
 ## Build and test the C11 engine
 
-Run these commands from the repository root. The build produces `engine/build/femu_cli` and `engine/build/test_main`. The suite runner changes into `engine` before resolving the executable path.
+Run these commands from the repository root (`make -C engine` builds `engine/build/femu_cli` and `engine/build/test_main`; `run-suites.sh` switches into `engine/` before resolving `./build/test_main`):
 
 ```sh
 make -C engine
@@ -13,9 +13,9 @@ sh engine/scripts/verify-tla.sh
 make -C engine fuzz-replay
 ```
 
-Use `FEMU_SUITES_JOBS=2` before the suite command to cap concurrency. Run `make -C engine test` for the additional build and source checks and `make -C engine test-asan` for sanitizer coverage. Keep each worktree's build directory private to one build at a time.
+Prefix the suite command with `FEMU_SUITES_JOBS=2` to cap concurrency. Run `make -C engine test` for additional build and source checks, and `make -C engine test-asan` for sanitizer coverage. Avoid running concurrent builds against the same worktree's build directory.
 
-See the [verification guide](../engine/VERIFICATION.md) for tool prerequisites and proof scope, [fuzzing](fuzzing.md) for corpus updates and [mutation testing](mutation-testing.md) for checking whether the tests detect behavioral changes.
+See the [verification guide](../engine/VERIFICATION.md) for tool prerequisites and proof scope, [fuzzing](fuzzing.md) for corpus updates, and [mutation testing](mutation-testing.md) for local mutation campaigns.
 
 ## Workflow action versions
 

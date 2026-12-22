@@ -112,7 +112,7 @@ Two profiles are declared as configuration key sets, and the canonical schema's 
 A profile's `sets` lists exactly what the daemon derives from it — `firestore.enforceLimits`,
 which an explicit key may still override; the other derived settings, how composite indexes are
 validated and how a caller's ID token is verified on the Firestore, Storage and Realtime Database Security Rules
-surfaces, have no key of their own and follow the profile. Compare `sets` with the effective engine configuration. Every other key a profile names is under `declared`, each with a `status`:
+surfaces, have no key of their own and follow the profile. Keep `sets` in sync with the engine's effective configuration. Every other key a profile names is under `declared`, each with a `status`:
 `hand-written` means the loader reads the key but does not derive it from the profile, and
 `not-implemented` means the loader refuses the value or reads nothing of the section, so the
 value is a statement of intent and not a switch (`events.delivery = at-least-once` and
@@ -189,7 +189,7 @@ The release workflow checks both profiles on the linux-x64 package it publishes,
 
 `spec/capabilities.json` holds the manifest entries. `engine/scripts/gen-config-assets.py`
 generates `engine/tools/femu_config_assets.inc` from it, and the engine compiles that file in, so
-`GET /v1/capabilities` publishes the entries of the data file. Compare the running daemon’s response with [the manifest](../spec/capabilities.json) after rebuilding.
+`GET /v1/capabilities` publishes the entries of the data file. After rebuilding, check that the running daemon's response matches [the manifest](../spec/capabilities.json).
 
 ## The rules
 
@@ -205,7 +205,7 @@ generates `engine/tools/femu_config_assets.inc` from it, and the engine compiles
 | `CC-08` | a compatibility profile that sets or declares a configuration key the canonical schema does not define, or a value it does not allow; a `declared` key without a `hand-written` / `not-implemented` status and a note, or one that is also under `sets`; a profile name the schema's `profile` key does not accept (a profile no run can select is a document, not a switch), and a name that key accepts which the contract does not declare |
 | `CC-09` | a conformance fixture cited as evidence that carries an unresolved `debt` step the claim does not exclude by name with its owning issue; an exclusion without an issue or a reason, or one whose step is no longer debt (stale); a fixture with no `parity` or `documented-divergence` step, which nothing local answered and which is therefore not evidence; and a step status the conformance suite does not define |
 
-For C11 changes, identify the executing suite in `engine/test/suites/`, use repository-relative paths for integration evidence and cite conformance fixtures under `conformance/fixtures/`. Historical test names refer to the release that recorded them.
+For C11 changes, name the executing suite in `engine/test/suites/`, use repository-relative paths for integration evidence, and cite conformance fixtures under `conformance/fixtures/`. Historical test names refer to the release that recorded them.
 
 `CC-05` and `CC-06` read the README differently on purpose. The claim sentence is matched with
 whitespace normalized, so wrapping it is allowed. A prohibited term is matched one line at a
@@ -241,7 +241,7 @@ sh engine/scripts/run-suites.sh ./build/test_main
 node --test site/src/data/*.test.mjs
 ```
 
-The suites exercise engine behavior and the site tests check the presentation of compatibility data. Review the rules above separately when updating claims.
+The suites exercise engine behavior, and the site tests check how compatibility data is rendered. Review the rules above when updating claims.
 
 ## The ledger entries
 

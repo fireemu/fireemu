@@ -6,7 +6,7 @@
 
 **Test against Firebase as it behaves in production.**
 
-Fireemu 1.0.0 is a Firebase emulator written in C11. It ships as a single native binary (about 7 MB), requires no JVM and can cold-start in under 10 ms. Test against production-like validation — plus services and features missing from the official emulator, from Remote Config and App Check to TOTP MFA and a virtual clock.
+Fireemu 1.0.0 is a single-binary C11 Firebase emulator (about 7 MB) with no JVM that can cold-start in under 10 ms. Test against production-like validation — plus services and features missing from the official emulator, from Remote Config and App Check to TOTP MFA and a virtual clock.
 
 Fireemu is an independent open-source project and is not affiliated with Google or Firebase.
 
@@ -123,7 +123,7 @@ Some production setup adds friction to local tests, such as signing keys, signed
 
 ### Verification scope
 
-The [engine verification guide](engine/VERIFICATION.md) describes how F* and Pulse verify selected kernels, PAL checks C contracts, PulseEquiv checks equivalence, Z3 discharges SMT obligations and TLA+ models concurrent behavior. The legacy Rust 0.x implementation is archived on the [legacy/rust-v0 branch](https://github.com/fireemu/fireemu/tree/legacy/rust-v0).
+The [engine verification guide](engine/VERIFICATION.md) covers the formal verification layers: F* and Pulse for selected kernels, PAL for C contracts, PulseEquiv for equivalence, Z3 for SMT obligations, and TLA+ for concurrent behavior. The legacy Rust 0.x implementation is archived on the [legacy/rust-v0 branch](https://github.com/fireemu/fireemu/tree/legacy/rust-v0).
 
 Fireemu's behavior is checked against recordings taken from real Firebase projects for the recorded cases listed in the [compatibility tables](https://fireemu.github.io/fireemu/compatibility/) (some recordings and harnesses are kept outside the public tree and are excluded from automated release replay); [docs/compatibility-contract.md](docs/compatibility-contract.md) documents how the checks run.
 
@@ -174,7 +174,7 @@ By default, all listeners bind to localhost. Read [CI and containers](https://fi
 
 ## Performance
 
-The [cold-start benchmark](engine/README.md) measures daemon readiness. SDK readiness also includes client setup and communication. In an earlier benchmark run on a GitHub Actions Linux runner (`emulator` profile, Firestore only, median of five paired trials), it was ready for the Firestore SDK in 140 ms and used 11 MiB of idle memory with an empty database (3,043 ms and 390 MiB for the official Firestore emulator in the same run). See [Performance](https://fireemu.github.io/fireemu/compatibility/performance/) for the method, the conditions and the full results.
+The [cold-start benchmark](engine/README.md) measures daemon readiness, whereas SDK readiness also includes client setup and communication. In an earlier benchmark run on a GitHub Actions Linux runner (`emulator` profile, Firestore only, median of five paired trials), Fireemu was ready for the Firestore SDK in 140 ms and used 11 MiB of idle memory with an empty database (3,043 ms and 390 MiB for the official Firestore emulator in the same run). See [Performance](https://fireemu.github.io/fireemu/compatibility/performance/) for the method, the conditions and the full results.
 
 ## Reporting issues and contributing
 

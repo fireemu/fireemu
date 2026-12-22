@@ -4,7 +4,7 @@ What happens to every trigger namespace the `firebase-functions` Node SDK export
 
 Statuses:
 
-- `served`: discovered, registered and invoked by fireemu; the evidence column lists related suite groups and fixtures.
+- `served`: discovered, registered and invoked by fireemu; the evidence column lists the suite groups, tests, and fixtures that exercise it.
 - `deferred`: the product has no emulator in fireemu's active surface yet; the endpoint is reported as ignored with that reason and discovery continues.
 - `not-planned`: the product has no local emulator anywhere; reported as ignored with that reason.
 - `unsupported`: a shape neither the official emulator nor the runner recognises; reported as ignored (`Unsupported trigger`) exactly as the official emulator does.

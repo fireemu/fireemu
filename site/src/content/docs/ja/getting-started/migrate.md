@@ -58,6 +58,16 @@ Fireemuは既存の`firebase.json`をそのまま読み込み、同じ既定ポ�
 - インデックスを段階的に追加したい間は、`firestore.missingIndexes = "report"`を設定します。クエリ自体は通しつつ、不足しているインデックスごとにデータベース単位で1回、本番の拒否文言と`firestore.indexes.json`用エントリを標準エラーへ出力します。この設定は`productionExact`では上書きされません。
 - 複数ブランチのインデックスが必要なORクエリでは、不足している全ブランチの定義を標準エラーの補足診断でまとめて出力します（重複排除・上限付きキャッシュあり）。`strict`で`"refuse"`のときはSDKエラーに最初の作成リンクが返り、`emulator`プロファイルではクエリが実行されます。
 
+**不足しているインデックスの自動記録**
+
+`strict`で`fireemu exec`を終えると、インデックス不足で拒否されたクエリ件数（重複を含む）が表示されます。不足分の定義をまとめて集めるには、記録モードで同じテストを再実行します。
+
+```sh
+fireemu exec --profile strict --write-missing-indexes -- npm test
+```
+
+記録モードでは該当クエリを通したうえで、不足分の定義を設定済みのインデックスファイル（未設定時は`firestore.indexes.json`）にマージします。特定のデータベース用ファイルへ書き出す場合は`--write-missing-indexes=path/to/indexes.json`を指定してください。差分を確認したらフラグを外して再実行し、通常の`strict`動作で通ることを確かめます。記録モードはFirebaseへデプロイしません。
+
 ### 本番プロジェクトを反映する設定
 
 本番プロジェクト側で既定と異なる設定にしている場合は、プロファイルを変えずに該当項目だけ合わせてください。
@@ -67,6 +77,14 @@ Fireemuは既存の`firebase.json`をそのまま読み込み、同じ既定ポ�
 | `auth.improvedEmailPrivacy` | メール列挙保護です。新しい本番プロジェクトに合わせて既定でオンになっています。本番でオフにしている場合のみ`false`にしてください（サインイン時に`EMAIL_NOT_FOUND`や`INVALID_PASSWORD`が返るようになります）。 |
 | `auth.mfa` | 多要素認証の設定です。テストしやすいよう`strict`ではSMS・TOTPが既定で有効になっており、`productionExact`では新規本番プロジェクトと同じくオフで始まります（[Authenticationの多要素認証](../../products/auth/#多要素認証)）。 |
 | `firestore.enforceLimits` | 本番で常に適用されるStandardエディションのクエリ制限です。特別な事情がない限りオンのままにしてください。`strict`ではこのキーはクエリ制限だけを制御します。 |
+
+**ローカル移行時の設定**
+
+ローカルテストで個別の緩和が必要な場合は、必要な項目だけを`fireemu.toml`で有効にしてください。
+
+- `functions.passthroughEnv`（既定：`[]`）：`strict`で`["APP_MODE"]`のように指定したホスト環境変数を、dotenvファイルの読み込み前にFunctionsへ渡します。予約名と認証情報用の変数は拒否されます。
+- `functions.allowLocalhostOrigins`（既定：`false`）：`true`にすると、`strict`のNode Functions CORS許可リストで`localhost`・`127.0.0.1`・`[::1]`のHTTP/HTTPSオリジンを許可します。
+- `auth.allowCrossProjectIdTokens`（既定：`false`）：複数プロジェクトにまたがるテストでのみ有効にしてください。Firestore・Storage・Realtime DatabaseのSecurity Rulesで、IDトークンの`aud`がアクセス先プロジェクトと異なっていても、`aud`側のプロジェクトとして検証します。
 
 ## 公式CLIとの違い
 
@@ -80,21 +98,3 @@ Fireemuは既存の`firebase.json`をそのまま読み込み、同じ既定ポ�
 - [プロファイルとproductionExact](../../guides/profiles/)
 - [互換性の表](../../compatibility/)
 - [制限事項](../../compatibility/limitations/)
-
-**ローカル移行時の設定**
-
-テストに必要な項目だけを`fireemu.toml`で有効にします。
-
-- `functions.passthroughEnv`の既定値は`[]`です。`strict`では`["APP_MODE"]`のように指定したホストの環境変数をdotenvファイルの読み込み前に渡します。予約名や認証情報用の変数は指定できません。
-- `functions.allowLocalhostOrigins`の既定値は`false`です。`true`にすると、`strict`でNode FunctionsのCORS許可リストに`localhost`、`127.0.0.1`、`[::1]`のHTTPとHTTPSのオリジンを追加できます。
-- `auth.allowCrossProjectIdTokens`の既定値は`false`です。複数プロジェクトにまたがるテストでのみ有効にしてください。Firestore、Storage、Realtime Databaseのセキュリティルールでは、アクセス先と異なる場合でもIDトークンの`aud`が示すプロジェクトでトークンを検証します。
-
-**不足しているFirestoreインデックスの記録**
-
-`strict`でインデックス不足による`FAILED_PRECONDITION`が発生したら、次のコマンドでテストを再実行します。
-
-```sh
-fireemu exec --profile strict --write-missing-indexes -- npm test
-```
-
-記録中は該当するクエリを通し、設定済みのファイル（既定は`firestore.indexes.json`）に不足分をマージします。`--write-missing-indexes=path/to/indexes.json`で出力先を指定できます。差分を確認し、フラグを外して再実行してください。Firebaseへのデプロイは行いません。
