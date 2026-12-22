@@ -3,7 +3,6 @@ native/hosting/femu_hosting_config.c	femu_hosting_validate
 native/hosting/femu_hosting_config.c	hosting_rules
 native/hosting/femu_hosting_config.c	hosting_site
 native/io/femu_firebase_json.c	femu_firebase_json_load_selected
-native/io/femu_firebase_json.c	femu_firebase_json_parse_selected
 native/io/femu_hub.c	femu_hub_live_suite
 native/io/femu_server.c	femu_server_report_bind
 native/io/femu_server.c	open_hub

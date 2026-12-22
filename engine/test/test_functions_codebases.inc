@@ -1,6 +1,14 @@
 #include "femu_firebase_json.h"
+#include "femu_firebase_json_decide.h"
 
 static void test_functions_codebases(void) {
+  /* Sentinels make reads past a shorter logical slice observable. */
+  uint8_t bom[] = {239, 187, 191, 47, 47};
+  CHECK(femu_fbj_mask(bom, 2) == 0 && bom[0] == 239);
+  CHECK(femu_fbj_mask(bom, 3) == 0 && bom[0] == 32 && bom[1] == 32 && bom[2] == 32);
+  CHECK(femu_fbj_mask(bom + 3, 1) == 0 && bom[3] == 47);
+  uint8_t line[] = {47, 47, 65, 0};
+  CHECK(femu_fbj_mask(line, 2) == 3 && line[0] == 32 && line[1] == 32 && line[2] == 65);
   static femu_firebase_json_t fb;
   char error[512];
   const char *json = "{\"functions\":[{\"source\":\"api\",\"codebase\":\"api-1_2\",\"runtime\":\"nodejs22\"},"
@@ -15,7 +23,11 @@ static void test_functions_codebases(void) {
       "{\"source\":\"a\",\"codebase\":\"api\"}", "{\"source\":\"b\",\"codebase\":\"lastX\"}",
       "{\"source\":\"b\",\"codebase\":\"\"}", "{\"source\":\"b\",\"codebase\":5}",
       "{\"source\":\"b\",\"ignore\":[0]}", "{\"source\":\"b\",\"runtime\":1}",
-      "{\"source\":\"b\",\"typo\":true}", "{\"codebase\":\"missing\"}", "null"};
+      "{\"source\":false}", "null"};
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":[{\"codebase\":\"api\"},{\"source\":\"jobs\"}]}"),
+                                 "firebase.json", "root", &fb, NULL, NULL, error, sizeof error));
+  CHECK(fb.codebases[0].default_source && !strcmp(fb.codebases[0].source, "root/functions"));
+  CHECK(!fb.codebases[1].default_source);
   char doc[256];
   for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
     snprintf(doc, sizeof doc, "{\"functions\":[{\"source\":\"a\",\"codebase\":\"api\"},%s]}", invalid[i]);

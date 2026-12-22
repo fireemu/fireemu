@@ -1,0 +1,7 @@
+BOM	Comment	Shape
+no	none	object
+yes	block	array
+yes	none	array
+no	line	array
+yes	line	object
+no	block	object

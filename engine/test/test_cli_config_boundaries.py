@@ -167,7 +167,49 @@ def database(cli, root):
             assert target.name.encode() in result.stderr, row
 
 
-def issue_query():
+def firebase_config(cli, root):
+    project = root / "firebase-config"
+    project.mkdir()
+    (project / "functions").mkdir()
+    path = project / "firebase.json"
+    comments = {"line": "// line\n", "block": "/* block\ncomment */", "none": ""}
+    for row in cases("firebase"):
+        base = {"codebase": "api", "kit": {}, "instances": [], "sourcePackage": {}, "port": 5001}
+        config = {"functions": [base] if row["Shape"] == "array" else base,
+                  "firestore": {"location": "nam5", "database": "(default)", "rules": "firestore.rules",
+                                "indexes": "firestore.indexes.json", "edition": "enterprise",
+                                "dataAccessMode": "native", "target": "main", "predeploy": ['"https://host/*path*/"']}}
+        prefix = "\ufeff" if row["BOM"] == "yes" else ""
+        path.write_text(prefix + comments[row["Comment"]] + json.dumps(config))
+        plan = check(cli, project, 0, "up", "--plan")
+        assert b"source: functions (default)" in plan.stdout and b"unknown key" not in plan.stderr
+        assert b'firestore.edition = "enterprise"' in check(cli, project, 0, "config", "show").stdout
+        check(cli, project, 0, "config", "lint")
+    for edition, override in (("enterprise", "standard"), ("standard", "enterprise")):
+        path.write_text(json.dumps({"firestore": {"edition": edition}, "emulators": {"firestore": {"edition": override}}}))
+        assert f'firestore.edition = "{override}"'.encode() in check(cli, project, 0, "config", "show").stdout
+    path.write_text('{"emulators":{"firestore":{"porrt":3}}}')
+    assert b"unknown key emulators.firestore.porrt" in check(cli, project, 0, "up", "--plan").stderr
+    check(cli, project, 1, "config", "lint")
+    path.write_text('{"firestore":{"typo":3}}')
+    assert b"warning: firebase.json: unknown key firestore.typo" in check(cli, project, 0, "up", "--plan").stderr
+    assert b"unknown key" in check(cli, project, 1, "config", "lint").stderr
+    path.write_text('/* a\nb */{\n"firestore":{"edition":"other"},\n"functions":false}')
+    for args in (("doctor",), ("init",), ("up", "--plan")):
+        result = check(cli, project, 1, *args)
+        for token in (b"firestore.edition", b"functions", b"line 3", b"line 4"):
+            assert token in result.stderr, result.stderr
+        assert b"firebase.json: firebase.json:" not in result.stderr
+        assert b"next: fireemu up" not in result.stdout and b"ok configuration" not in result.stdout
+    assert not (project / "fireemu.toml").exists()
+    path.write_text('{} /* unclosed')
+    assert b"unterminated" in check(cli, project, 1, "up", "--plan").stderr
+    path.write_text('\ufeff// valid\n{}')
+    for cmd in ("init", "doctor"):
+        assert b"ok configuration" in check(cli, project, 0, cmd).stdout
+
+
+def issue_query(rejected=False):
     conn = http.client.HTTPConnection(os.environ["FIRESTORE_EMULATOR_HOST"], timeout=5)
     try:
         request = {"structuredQuery": {"from": [{"collectionId": "items", "allDescendants": True}],
@@ -176,7 +218,10 @@ def issue_query():
                      {"Content-Type": "application/json", "Authorization": "Bearer owner"})
         response = conn.getresponse()
         body = response.read()
-        assert response.status == 200, body
+        if rejected:
+            assert response.status == 400 and b"FAILED_PRECONDITION" in body, body
+        else:
+            assert response.status == 200, body
     finally:
         conn.close()
 
@@ -191,6 +236,10 @@ def field_overrides(cli, root):
     args = ["exec", "--only", "firestore", "--firestore-port", "0", "--hub-port", "0", "--logging-port", "0",
             "--write-missing-indexes=indexes.json", "--log-verbosity", "quiet", "--", sys.executable, Path(__file__).resolve(), "query"]
     check(cli, root, 0, *args)
+    strict = [arg for arg in args[:-1] if not str(arg).startswith("--write-missing-indexes")]
+    rejected = check(cli, root, 0, *strict, "reject")
+    assert b"2 queries rejected for missing indexes" in rejected.stderr, rejected.stderr
+    assert b"FAILED_PRECONDITION" in rejected.stderr and b"--write-missing-indexes" in rejected.stderr
     published = settings.read_bytes()
     doc = json.loads(published)
     entries = doc["fieldOverrides"]
@@ -202,11 +251,15 @@ def field_overrides(cli, root):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["reject"]:
+        issue_query(True)
+        issue_query(True)
+        sys.exit(0)
     if sys.argv[1:] == ["query"]:
         issue_query()
         sys.exit(0)
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "build/femu_cli").resolve()
     with tempfile.TemporaryDirectory() as folder:
-        for group in (fixtures, discovery, inspection, startup, database, field_overrides):
+        for group in (fixtures, discovery, inspection, startup, database, field_overrides, firebase_config):
             group(binary, Path(folder))
     print("CLI configuration boundary checks passed")

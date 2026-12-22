@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_version.h"
 #include "femu_cli_init.h"
+#include "femu_cli_exec.h"
+#include "femu_firebase_json_decide.h"
 #include "femu_cli_init_rules.h"
 #include "femu_cli_ops_rules.h"
 #include "femu_cli_boundary_rules.h"
@@ -2014,7 +2016,8 @@ static int validate(const char *path) {
     if (!feof(in)) continue;
     femu_arena_t arena;
     if (!femu_arena_init(&arena, 65536U)) { rc = error(1, "out of memory"); break; }
-    rc = validate_document(path, buf, size, &arena);
+    uint8_t state = femu_fbj_mask((uint8_t *)buf, size);
+    rc = state >= 4 && state <= 6 ? error(1, "unterminated comment in %s", path) : validate_document(path, buf, size, &arena);
     femu_arena_destroy(&arena);
     break;
   }
@@ -2129,7 +2132,8 @@ int femu_cli_init(int argc, char **argv) {
     if (o.firebase) {
       source = join(cwd, o.firebase);
       if (!source) goto oom;
-      if (validate(source)) goto done;
+      char *plan[] = {argv[0], "up", "--plan", "--firebase-json", source, NULL};
+      if (validate(source) || femu_cli_exec(5, plan, true)) goto done;
       quoted = quoted_path(o.firebase);
       if (!quoted) goto oom;
     }
@@ -2147,6 +2151,9 @@ int femu_cli_init(int argc, char **argv) {
     printf("created %s\n", ref);
   }
   if (!only) printf("created %s\n", dest);
+  char *plan[] = {argv[0], "up", "--plan", NULL};
+  if (femu_cli_exec(3, plan, true)) goto done;
+  puts("ok configuration: up --plan passed");
   printf("next: fireemu up (%s in this directory is loaded automatically)\n", json ? "fireemu.json" : "fireemu.toml");
   rc = 0;
   goto done;

@@ -3,6 +3,7 @@
 #endif
 #include "femu_version.h"
 #include "femu_cli_doctor.h"
+#include "femu_cli_exec.h"
 #include "femu_cli_doctor_rules.h"
 #include "femu_cli_doctor_values.h"
 #include "femu_cli_ops_rules.h"
@@ -799,6 +800,9 @@ int femu_cli_doctor(int argc, char **argv) {
         stderr);
     return 2;
   }
+  char *plan[] = {argv[0], "up", "--plan", NULL};
+  if (femu_cli_exec(3, plan, true)) return 1;
+  puts("ok configuration               up --plan passed");
   bool ok = report();
   if (mode == FEMU_DOCTOR_CONNECT) {
     export_path = NULL;
