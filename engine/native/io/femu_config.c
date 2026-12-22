@@ -1681,7 +1681,8 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     return false;
   }
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
-                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "maxOutboxRecords", "isolation", "authBlockingToken"};
+                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "maxOutboxRecords", "isolation", "authBlockingToken",
+                                      "passthroughEnv"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }
