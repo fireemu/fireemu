@@ -35,7 +35,8 @@ export function isPrereleaseVersion(version) {
 }
 
 function publishTagArgs(version) {
-  return isPrereleaseVersion(version) ? ["--tag", "next"] : [];
+  if (isPrereleaseVersion(version)) return ["--tag", "next"];
+  return version.startsWith("0.") ? ["--tag", "legacy-v0"] : [];
 }
 
 function queryPublishedDist(spec, run) {
@@ -92,12 +93,13 @@ function assertVerifiedPublishedDist(spec, existing, localIntegrity, context) {
  *
  * - Prerelease versions (e.g. `0.0.0-dev`, `0.78.2-rc.1`) automatically pass `--tag next`
  *   because npm 11+ refuses to publish or dry-run prerelease versions under `latest`.
- * - In dry-run mode, runs `npm publish <dir> --dry-run --access public [--tag next]`.
+ * - Stable 0.x hotfixes use legacy-v0 to preserve latest for GA releases.
+ * - In dry-run mode, runs `npm publish <dir> --dry-run --access public [--tag <tag>]`.
  * - In publish mode, compares the local packed tarball integrity AND SLSA provenance attestation
  *   with any already-published version on the registry:
  *   - Matching integrity + valid SLSA provenance: skips publication.
  *   - Mismatching integrity or missing provenance: throws loudly.
- *   - Not yet published: runs `npm publish <dir> --provenance --access public [--tag next]`.
+ *   - Not yet published: runs `npm publish <dir> --provenance --access public [--tag <tag>]`.
  *     If publish exits non-zero (e.g. Rekor 409 collision), re-queries registry `dist` and
  *     recovers only if BOTH integrity AND SLSA provenance attestation match.
  */

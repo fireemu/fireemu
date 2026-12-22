@@ -30,6 +30,8 @@ test("release SBOM is deterministic and identifies the embedded components", (t)
   assert.deepEqual(licenses, {
     zlib: "Zlib",
     musl: "MIT",
+    "mime-types": "MIT",
+    Unicode: "Unicode-3.0",
     "IANA tzdb": "Public domain",
     "Emulator UI": "Apache-2.0",
   });

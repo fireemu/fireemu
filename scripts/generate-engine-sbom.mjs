@@ -34,6 +34,17 @@ const bom = {
     },
     {
       type: "data",
+      name: "mime-types",
+      version: "2.1.35",
+      licenses: [{ license: { id: "MIT" } }],
+    },
+    {
+      type: "data",
+      name: "Unicode",
+      licenses: [{ license: { id: "Unicode-3.0" } }],
+    },
+    {
+      type: "data",
       name: "IANA tzdb",
       licenses: [{ license: { name: "Public domain" } }],
     },
