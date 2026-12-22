@@ -129,6 +129,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_refuse_without_ruleset(void
       CHECK(sf_grpc_get(&c, b == 0U ? "" : authz, FSC_NAME "/c/a", &msg) == (strict ? 7U : 0U));
       if (strict) CHECK(msg != NULL && strcmp(msg, "Missing or insufficient permissions.") == 0);
     }
+    /* `fireemu exec` reminds its user of the missing rules with this count: eight refusals for each caller. */
+    uint64_t refusals = strict ? 16U : 0U;
+    CHECK(c.svc.unruled_denials.firestore == refusals);
     /* The owner is not an end user. */
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/a", "", "owner", NULL, &rb) == 200U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":listCollectionIds", "", "owner", "{}", &rb) == 200U);
@@ -139,6 +142,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_refuse_without_ruleset(void
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/a", "", NULL, NULL, &rb) == 200U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/a", "", user, NULL, &rb) == 200U);
     CHECK(sf_grpc_get(&c, "", FSC_NAME "/c/a", &msg) == 0U);
+    CHECK(c.svc.unruled_denials.firestore == refusals && c.svc.unruled_denials.storage == 0U);
     sf_close(&c);
   }
 }

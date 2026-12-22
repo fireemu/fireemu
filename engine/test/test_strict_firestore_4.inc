@@ -26,6 +26,7 @@
   X(test_strict_firestore_4_rules_query_in) \
   X(test_strict_firestore_4_rules_query_null) \
   X(test_strict_firestore_4_rest_credentials_missing) \
+  X(test_strict_firestore_4_edition_hint_grpc) \
   X(test_strict_firestore_4_rules_list_budget) \
   X(test_strict_firestore_4_rules_budget_then_true) \
   X(test_strict_firestore_4_rules_query_in_pairwise)
@@ -3205,6 +3206,33 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rest_credentials_missing(
   sf_allow_all(&c);
   (void)sf4_rest_as(&c, "GET", FSC_DOCS "/c/d", "Bearer not-a-jwt", "", &rb);
   CHECK(!sf_bytes_have(rb.ptr, rb.len, "CREDENTIALS_MISSING"));
+  sf_close(&c);
+}
+
+/* A pipeline call over gRPC to a Standard database uses up the hint for the terminal, whose text no answer carries: the
+ * second call and one without the hint are answered alike. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_edition_hint_grpc(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  uint8_t request[128];
+  size_t n = m5_pb_cstr(request, 1U, "projects/p1/databases/(default)");
+  for (int hinted = 0; hinted < 2; hinted++) {
+    c.svc.fs_edition_note_pending = hinted != 0;
+    for (int call = 0; call < 2; call++) {
+      uint32_t status = 0U;
+      const char *message = NULL;
+      uint8_t *frames = NULL;
+      size_t length = 0U;
+      bool mutated = false;
+      CHECK(femu_services_dispatch_grpc_framed(&c.svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+                                               femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, n), c.now,
+                                               &c.arena, &status, &message, &frames, &length, &mutated));
+      CHECK(status == 9U && length == 0U && !mutated && !c.svc.fs_edition_note_pending);
+      CHECK(message != NULL && strcmp(message, "Pipeline Operations are only available for Firestore databases in Enterprise "
+                                               "edition.\n\nPlease switch to an Enterprise edition database to take advantage "
+                                               "of such functionality.") == 0);
+    }
+  }
   sf_close(&c);
 }
 

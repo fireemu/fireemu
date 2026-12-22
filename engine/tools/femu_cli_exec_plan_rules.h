@@ -143,6 +143,16 @@ static inline uint32_t femu_exec_runner(bool missing, bool custom, bool python)
   return python ? FEMU_EXEC_PYTHON : FEMU_EXEC_NODE;
 }
 
+/* Why no bundled runner can load a codebase without a custom runner: 0 one can, 1 it is a Dart package, 2 it holds
+ * neither a Node.js nor a Python entry. Node.js accepts package.json, index.js or index.mjs, as the runner does. */
+enum { FEMU_EXEC_SOURCE_OK, FEMU_EXEC_SOURCE_DART, FEMU_EXEC_SOURCE_UNKNOWN };
+static inline uint32_t femu_exec_unsupported_source(bool package, bool index, bool requirements, bool main, bool pubspec)
+  _ensures(return == (package || index || requirements || main ? 0 : pubspec ? 1 : 2))
+{
+  if (package || index || requirements || main) return FEMU_EXEC_SOURCE_OK;
+  return pubspec ? FEMU_EXEC_SOURCE_DART : FEMU_EXEC_SOURCE_UNKNOWN;
+}
+
 /* The JSON plan elides the command for up. The text plan renders an explicit script first. */
 enum { FEMU_EXEC_ARGV, FEMU_EXEC_NO_COMMAND, FEMU_EXEC_SHELL };
 static inline uint32_t femu_exec_command(bool json, bool up, bool script)

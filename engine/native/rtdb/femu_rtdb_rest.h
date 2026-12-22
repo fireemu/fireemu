@@ -255,6 +255,8 @@ typedef struct {
   /* The namespace of requests that name none (`fake-server`); it must be a valid name. */
   const char *default_namespace;
   femu_rtdb_rules_mode_t rules;
+  /* Counts the requests refused only because their namespace has no rules; NULL: not counted. */
+  uint64_t *unruled_denials;
   /* `Credentials::strict`: only `owner` is an administrator, and a credential that names no one is refused. */
   bool credentials_strict;
   /* NULL: the claims of an `auth=` token are read unverified. */

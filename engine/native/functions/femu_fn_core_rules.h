@@ -623,6 +623,41 @@ static inline size_t femu_fn_bad_utf8_prefix(_array const uint8_t *b, size_t len
   return 3U;
 }
 
+/* What the dotenv decoder writes for one position: the bytes as they are, a line feed (CRLF and bare CR), or U+FFFD. */
+#define FEMU_FN_DOTENV_COPY 0U
+#define FEMU_FN_DOTENV_NEWLINE 1U
+#define FEMU_FN_DOTENV_REPLACE 2U
+
+/* `step` is the width of the well-formed UTF-8 sequence at `byte` (0: ill-formed) and `bad` the bytes an ill-formed one
+ * gives up. `*width` is the input consumed. */
+static inline uint32_t femu_fn_dotenv_unit(uint8_t byte, bool lf_follows, size_t step, size_t bad, _out size_t *width)
+  _requires(step <= 4 && bad >= 1 && bad <= 3)
+  _ensures(return == (byte == 13 ? 1 : step == 0 ? 2 : 0))
+  _ensures(*width == (byte == 13 ? (lf_follows ? 2 : 1) : step == 0 ? bad : step))
+  _ensures(*width >= 1)
+{
+  if (byte == 13U) {
+    *width = lf_follows ? 2U : 1U;
+    return FEMU_FN_DOTENV_NEWLINE;
+  }
+  if (step == 0U) {
+    *width = bad;
+    return FEMU_FN_DOTENV_REPLACE;
+  }
+  *width = step;
+  return FEMU_FN_DOTENV_COPY;
+}
+
+/* Room for `len` decoded dotenv bytes and a NUL, when each byte may grow to the three of U+FFFD. 0: it does not fit
+ * `limit`. */
+static inline size_t femu_fn_dotenv_room(size_t len, size_t limit)
+  _requires(limit >= 1)
+  _ensures(return == (len > (limit - 1) / 3 ? 0 : (_specint)len * 3 + 1))
+{
+  if (len > (limit - 1U) / 3U) return 0U;
+  return len * 3U + 1U;
+}
+
 /* The slot `index` places after `head` in a ring of `cap` slots. */
 static inline uint64_t femu_fn_ring_at(uint64_t head, uint64_t index, uint64_t cap)
   _requires(cap > 0 && (_specint)head + index <= 18446744073709551615ULL)

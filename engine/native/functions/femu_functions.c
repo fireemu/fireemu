@@ -17,6 +17,8 @@
 #include "femu_fn_schedule_limits.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -24,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "femu_arena.h"
 #include "femu_dec2flt.h"
@@ -31,6 +34,7 @@
 #include "femu_format.h"
 #include "femu_fn_manifest_name.h"
 #include "femu_text_fit.h"
+#include "femu_bytes_decide.h"
 #include "femu_tzdb_bundle.h"
 
 #define fn_set_err(err_buf, err_cap, ...) ((void)femu_format_bounded((err_buf), (err_buf) ? (err_cap) : 0U, __VA_ARGS__))
@@ -410,6 +414,31 @@ const char *femu_fn_env_get(const femu_fn_env_t *env, const char *key) {
 #define fn_dotenv_space_at(value, available) femu_fn_dotenv_space((const uint8_t *)(value), 0U, (available))
 #define fn_skip_dotenv_space(text, pos, end) femu_fn_dotenv_skip((const uint8_t *)(text), (pos), (end))
 
+/* The text of a dotenv file as Node.js reads it with "utf8": each ill-formed sequence becomes U+FFFD, so no value can
+ * put raw bytes into the runner's JSON frames. CRLF and bare CR become LF (`env.rs:141`). NULL: out of memory. */
+static char *fn_dotenv_decode(const uint8_t *content, size_t len, size_t *out_len) {
+  size_t room = femu_fn_dotenv_room(len, SIZE_MAX);
+  char *text = room != 0U ? (char *)malloc(room) : NULL;
+  if (!text) return NULL;
+  size_t used = 0U;
+  for (size_t at = 0U; at < len;) {
+    size_t width;
+    /* Zeros after the end: a sequence the file cuts short is one ill-formed sequence, as before any other byte. */
+    uint8_t ahead[4] = {0};
+    memcpy(ahead, content + at, len - at < sizeof(ahead) ? len - at : sizeof(ahead));
+    uint32_t unit = femu_fn_dotenv_unit(ahead[0], ahead[1] == '\n', femu_utf8_step(content, len, at),
+                                        femu_fn_bad_utf8_prefix(ahead, sizeof(ahead)), &width);
+    size_t written = unit == FEMU_FN_DOTENV_NEWLINE ? 1U : unit == FEMU_FN_DOTENV_REPLACE ? 3U : width;
+    memcpy(text + used, unit == FEMU_FN_DOTENV_NEWLINE ? "\n" : unit == FEMU_FN_DOTENV_REPLACE ? "\xef\xbf\xbd" :
+           (const char *)content + at, written);
+    used += written;
+    at += width;
+  }
+  text[used] = '\0';
+  *out_len = used;
+  return text;
+}
+
 bool femu_fn_dotenv_parse(const char *content,
                           size_t content_len,
                           bool validate_keys,
@@ -425,24 +454,12 @@ bool femu_fn_dotenv_parse(const char *content,
     return false;
   }
 
-  /* Normalize CRLF and bare CR to LF (`env.rs:141`). */
-  char *norm = (char *)malloc(content_len + 1U);
+  size_t nlen = 0U;
+  char *norm = fn_dotenv_decode((const uint8_t *)content, content_len, &nlen);
   if (!norm) {
     fn_set_err(err_buf, err_cap, "out of memory");
     return false;
   }
-  size_t nlen = 0U;
-  for (size_t i = 0U; i < content_len; i++) {
-    if (content[i] == '\r') {
-      if (i + 1U < content_len && content[i + 1U] == '\n') {
-        i++;
-      }
-      norm[nlen++] = '\n';
-    } else {
-      norm[nlen++] = content[i];
-    }
-  }
-  norm[nlen] = '\0';
 
   femu_fn_env_t staged;
   femu_fn_env_init(&staged);
@@ -562,13 +579,17 @@ bool femu_fn_dotenv_parse(const char *content,
   return true;
 }
 
-static bool fn_read_optional_file(const char *path, char **out_buf, size_t *out_len, bool *out_exists) {
+/* Opened relative to its directory, so the length of the directory's path cannot shorten or refuse the file's name. */
+static bool fn_read_optional_file(int dir, const char *name, char **out_buf, size_t *out_len, bool *out_exists) {
   *out_buf = NULL;
   *out_len = 0U;
   *out_exists = false;
-  FILE *fp = fopen(path, "rb");
+  int fd = openat(dir, name, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return true;
+  FILE *fp = fdopen(fd, "rb");
   if (!fp) {
-    return true;
+    close(fd);
+    return false;
   }
   *out_exists = true;
   if (fseek(fp, 0L, SEEK_END) != 0) {
@@ -609,21 +630,29 @@ bool femu_fn_dotenv_load_dir(const char *functions_dir,
   char proj_file[256];
   proj_file[0] = '\0';
   if (project_id && project_id[0] != '\0') {
-    (void)snprintf(proj_file, sizeof(proj_file), ".env.%s", project_id);
+    int n = snprintf(proj_file, sizeof(proj_file), ".env.%s", project_id);
+    /* No file can have a longer name; a shortened one would name another file. */
+    if (!femu_text_fits(n, sizeof(proj_file), false)) proj_file[0] = '\0';
   }
 
   const char *files[4] = {".env", proj_file[0] ? proj_file : NULL, ".env.local", ".secret.local"};
   bool is_secret_flags[4] = {false, false, false, true};
 
+  int dir = open(functions_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir < 0) {
+    if (errno == ENOENT || errno == ENOTDIR) return true; /* no directory, no files */
+    fn_set_err(err_buf, err_cap, "failed opening %s: %s", functions_dir, strerror(errno));
+    return false;
+  }
+
   for (size_t i = 0U; i < 4U; i++) {
     if (!files[i]) continue;
-    char full_path[1024];
-    (void)snprintf(full_path, sizeof(full_path), "%s/%s", functions_dir, files[i]);
     char *data = NULL;
     size_t dlen = 0U;
     bool exists = false;
-    if (!fn_read_optional_file(full_path, &data, &dlen, &exists)) {
-      fn_set_err(err_buf, err_cap, "failed reading %s", full_path);
+    if (!fn_read_optional_file(dir, files[i], &data, &dlen, &exists)) {
+      fn_set_err(err_buf, err_cap, "failed reading %s in %s", files[i], functions_dir);
+      close(dir);
       femu_fn_env_destroy(out_env);
       return false;
     }
@@ -631,18 +660,19 @@ bool femu_fn_dotenv_load_dir(const char *functions_dir,
     bool ok = femu_fn_dotenv_parse(data, dlen, true, is_secret_flags[i], out_env, err_buf, err_cap);
     free(data);
     if (!ok) {
+      close(dir);
       femu_fn_env_destroy(out_env);
       return false;
     }
   }
 
   /* Optional `.runtimeconfig.json` -> `CLOUD_RUNTIME_CONFIG` */
-  char rc_path[1024];
-  (void)snprintf(rc_path, sizeof(rc_path), "%s/.runtimeconfig.json", functions_dir);
   char *rc_data = NULL;
   size_t rc_len = 0U;
   bool rc_exists = false;
-  if (fn_read_optional_file(rc_path, &rc_data, &rc_len, &rc_exists) && rc_exists) {
+  bool rc_read = fn_read_optional_file(dir, ".runtimeconfig.json", &rc_data, &rc_len, &rc_exists);
+  close(dir);
+  if (rc_read && rc_exists) {
     if (femu_fn_find_byte((const uint8_t *)rc_data, 0U, rc_len, 0U) < rc_len) {
       free(rc_data);
       fn_set_err(err_buf, err_cap, "Invalid .runtimeconfig.json: embedded NUL byte");

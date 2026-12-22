@@ -429,6 +429,7 @@ test: test-fs-grpc-wire test-report-script test-re2-tables check-proved-c check-
 	@$(MAKE) --no-print-directory test-cli-hub-clients
 	python3 -B test/test_cli_config_boundaries.py build/femu_cli
 	python3 -B test/test_cli_profile.py build/femu_cli
+	python3 -B test/test_cli_dx.py build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
 test-serial: test-fs-grpc-wire test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config

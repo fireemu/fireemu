@@ -6,6 +6,14 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* `exec` under strict explains, when it ends, the requests refused for want of Security Rules, unless the output is
+ * quiet. */
+static inline bool cli_unruled_report(bool exec, bool strict, bool quiet, uint64_t firestore, uint64_t storage, uint64_t database)
+  _ensures(return == (exec && strict && !quiet && (firestore > 0 || storage > 0 || database > 0)))
+{
+  return exec && strict && !quiet && (firestore > 0U || storage > 0U || database > 0U);
+}
+
 #define CLI_CLOCK_UNSET 0U
 #define CLI_CLOCK_AT_START 1U
 #define CLI_CLOCK_FREEZE_NOW 2U

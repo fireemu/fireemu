@@ -55,6 +55,13 @@ static inline bool femu_fs_custom_suffix(uint32_t id, bool strict, size_t separa
   return id != FEMU_FS_METHOD_QUERY && id != FEMU_FS_METHOD_AGGREGATE && id != FEMU_FS_METHOD_PARTITION;
 }
 
+/* A pipeline of the database root that only the configured Standard edition refuses. */
+static inline bool femu_fs_pipeline_edition_refused(size_t segments, bool enterprise, bool post)
+  _ensures(return == (segments == 6 && post && !enterprise))
+{
+  return segments == 6U && post && !enterprise;
+}
+
 /* Run the pipeline before database admission (1), answer a route miss (2), or keep the normal admission order (0). */
 static inline uint32_t femu_fs_pipeline_route(size_t segments, bool strict, bool enterprise, bool post)
   _ensures(return == (segments != 6 ? 2 : enterprise && post ? 1 : !enterprise && !strict ? 2 : 0))

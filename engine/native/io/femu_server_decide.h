@@ -73,6 +73,13 @@ static inline uint8_t srv_clock_op(_array const uint8_t *op, size_t len)
   return 0U;
 }
 
+/* An advance (1, 2: srv_clock_op) that the functions' Date.now() does not follow is explained once. */
+static inline bool srv_clock_note_due(bool pending, uint8_t op, bool functions, bool date_virtual)
+  _ensures(return == (pending && (op == 1 || op == 2) && functions && !date_virtual))
+{
+  return pending && (op == 1U || op == 2U) && functions && !date_virtual;
+}
+
 /* What the reactor does with an event, by its tag (femu_server.c TAG_*: 1 control, 2 Firestore, 3 stdin, 4 Functions,
  * 5 Storage, 16 + i product port i of 6, 256 + i hosting site i; anything else is a runtime handle or a connection). */
 #define SRV_EV_STDIN 1U

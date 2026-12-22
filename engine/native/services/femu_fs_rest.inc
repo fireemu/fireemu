@@ -2218,6 +2218,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return fs_pipeline_collection(svc, proj, db, req->body, &fs_body, &auth, admin_bypass, now, arena,
                                       out_status, out_reason, out_content_type, out_body, NULL);
       }
+      if (femu_fs_pipeline_edition_refused(rp.segment_count, svc->profile.firestore_enterprise, post)) fs_edition_note(svc);
       if (route == 2U) {
         return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
       }

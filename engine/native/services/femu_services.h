@@ -402,8 +402,14 @@ typedef struct femu_missing_report {
   const char *message; /* Stored after the fragment in the same allocation. */
 } femu_missing_report_t;
 
+/* End users' requests refused only because no Security Rules are loaded. `fireemu exec` sums them up when it ends. */
+typedef struct {
+  uint64_t firestore, storage, database;
+} femu_unruled_denials_t;
+
 typedef struct {
   uint64_t rejected_missing_indexes;
+  femu_unruled_denials_t unruled_denials;
   femu_missing_report_t *missing_reports;
   uint8_t observed_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
   uint8_t observed_limit_warning_count;
@@ -526,6 +532,7 @@ typedef struct {
   const femu_json_val_t *fs_text_indexes;
   /* Only the single-threaded server event loop may check and consume this one-time notice. */
   bool fs_lexical_note_pending;
+  bool fs_edition_note_pending; /* The next pipeline refused by the Standard edition explains firestore.edition. */
   bool fs_cross_project_noted;
 
   /* Storage's note under strict `undeclaredBuckets: "warn"` (reference `daemon.rs` note_undeclared_bucket): where a

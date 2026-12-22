@@ -19,4 +19,12 @@ static inline uint32_t femu_svc_storage_policy(bool targets, bool storage_rules)
   return storage_rules ? 1U : 0U;
 }
 
+/* Whether a Storage refusal is for want of rules: under policy 0 the Firestore rules decide, and they say nothing about
+ * Storage unless their file has a firebase.storage service. */
+static inline bool femu_svc_storage_unruled(bool allowed, uint32_t policy, bool storage_service)
+  _ensures(return == (!allowed && policy == 0 && !storage_service))
+{
+  return !allowed && policy == 0U && !storage_service;
+}
+
 #endif

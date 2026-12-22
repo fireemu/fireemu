@@ -2316,6 +2316,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       return true;
     }
     if (!svc->profile.firestore_enterprise) {
+      fs_edition_note(svc);
       *out_grpc_status = FEMU_GRPC_FAILED_PRECONDITION;
       *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT ? kPipelineStandardStrict : kPipelineStandardEmulator;
       return true;

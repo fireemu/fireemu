@@ -84,8 +84,7 @@ def discovery(binary):
 
 if __name__ == "__main__":
     cli, rust = map(lambda p: Path(p).resolve(), sys.argv[1:])
-    for args in ([], ["unknown"], ["unknown", "extra", "--help"]):
-        compare(args)
+    compare([])
     for data in (b"{}\x00junk", b"{}" + b" " * 8190 + b"\x00junk"):
         compare(["init"], data)
     for name in ('a"\x07b', 'a"\x7fb', "a'b\x07"):
@@ -114,7 +113,7 @@ if __name__ == "__main__":
     compare(["init", "--reference", "--profile", "strict"], "json")
     compare(["init", "--reference", "--profile", "strict"], "toml")
     compare(["version", "--help"])
-    compare(["unknown", "--help"])
+    # An unknown command is answered with one line here and with the whole usage in the reference (test_cli_dx.py).
     compare(["init"], "linked")
     compare(["init", "--firebase-json", "--help"])
     compare(["init", "--firebase-json", 'a"b'], 'a"b')
