@@ -8,17 +8,29 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.9] - 2026-12-22
+
 ### Added
 
+- `functions.passthroughEnv` (`fireemu.toml` / `fireemu.json`, default `[]`) and `FIREEMU_FN_PASSTHROUGH_ENV` to forward selected host environment variables into Cloud Functions workers under `strict` (while continuing to block credential/emulator override variables), plus a one-time `strict` startup note when unset.
 - `fireemu/testing`: `world.faults.set(rules)`, `world.faults.get()` and `world.faults.clear()`, with TypeScript types that accept only the operation and action pairs the daemon allows, and a [fault injection guide](docs/fault-injection.md) covering every operation, match key and action.
 - `fireemu/testing`: with `functionsSnapshotMode: 'copy'` (the default), `createTestWorld()` prints one `stderr` warning per process when copying the Functions sources and dependencies exceeds 5,000 files, 100 MiB or 2 seconds, and names the faster mode. The [test worlds guide](docs/test-worlds.md#choose-a-functions-snapshot-mode) compares the modes.
+- CLI DX: validate `firebase.json` during `fireemu doctor` and `fireemu init`, report multiple configuration errors with line numbers without duplicating prefixes, print end-of-`exec` summaries for missing indexes (`--write-missing-indexes`, documented in `docs/firebase-migration.md`) and unconfigured Security Rules denials, detect unsupported Functions runtimes in `up --plan`, suggest close commands for unknown subcommands, clarify Hub locator contention warnings, and emit one-time `stderr` hints for `functions.clock.date = "virtual"` on `clock advance` and `firestore.edition = "enterprise"` on Enterprise-only rejections.
+- Formal TLA+ specifications (`AuthRefreshProvider.tla`, `SessionUploads.tla`) and production conformance fixtures (`rules-fs-java-parity-production.json`, `storage-url-length-production.json`, `auth-oob-email-validation-production.json`).
 
 ### Changed
 
 - `fireemu/testing`: an inline `config` object that mixes fireemu settings with `firebase.json` keys is now rejected with a message naming one key of each. Previously some of those settings were silently ignored.
+- `--import`: raise the Cloud Storage object import cap from `10,000` to `1,000,000`, report the exact exceeded limit name and value on import failure, and warn on export when an output exceeds import bounds.
 
 ### Fixed
 
+- `firebase.json` loading: accept `firestore.location` (written by `firebase init firestore`), default omitted `functions.source` to `"functions"`, strip UTF-8 BOM and JSONC `//` / `/* */` comments, accept official schema keys (`firestore.edition`, `firestore.dataAccessMode`, `firestore.target`, `functions.kit`, `functions.instances`, `functions.sourcePackage`, `functions.port`), honor `emulators.firestore.edition`, and warn instead of failing startup on unknown keys (while keeping `config lint` strict).
+- Cloud Functions runtime: populate `FIREBASE_CONFIG.databaseURL` and `FIREBASE_DATABASE_EMULATOR_HOST` for Node.js workers, register all regions of multi-region Gen 1 and Gen 2 functions, populate `event.additionalUserInfo` and sign-in method suffixes on Blocking Auth events, sanitize invalid UTF-8 in `.env` / `.secret.local` to U+FFFD, and avoid silent 1,024-byte path truncation on long non-ASCII Functions directories.
+- Firebase Auth: preserve the issuing `firebase.sign_in_provider` and second-factor claim across `securetoken.googleapis.com/v1/token` refresh-token exchanges (e.g. password accounts signed in via `google.com`), evict expired OOB and phone verification codes, and enforce a 1,000-entry per-kind cap.
+- Firestore, Security Rules & RE2/J (live production Java parity): add Pipeline-specific regex preprocessing (matching all 272 recorded production steps), align Rules string `<`/`>` comparison to UTF-16 code unit order, `trim()` to `<= U+0020`, `string(float)` to Java `Double.toString`, `math.round`/`int()`/`float()` and NaN ordering comparisons to live production, raise regex nesting limit to 20 and pattern length to 4,096 with named groups/`\Q...\E`/octal/RE2/J `replace()`, allow canonical Datastore numeric document IDs (`__id<int64>__`), round `serverTimestamp()` to milliseconds in `emulator` profile, fail Enterprise `ExecutePipeline` `explainOptions` promptly (2–42 ms instead of ~7 s) with `INVALID_ARGUMENT` for malformed paths, validate REST write `doubleValue` and `integerValue: 5.0` against production, and preserve embedded NUL in Logging `level`.
+- Cloud Storage & Test Worlds stability: scope resumable uploads to their owning session on default and named reset/restore/delete, expire resumable uploads after 7 days on the virtual clock, capture and restore `fs_admin` (field config, TTL, indexes) in named session snapshots, align strict Storage URL cutoff to `> 16,384` bytes matching live Google Front End, preserve `storageClass` and report Auth/Storage omissions on export, and use `femu_hub_temp_dir` (`GetTempPathA`) for Windows spill files.
+- Wire, Event Loop & Fault Injection: replace HPACK dynamic table `memmove` with a ring buffer, dynamically allocate poll backend FD arrays (supporting `> 256` connections on Windows), and strictly reject unknown fault plan status codes and `match` keys with valid-operation diagnostics.
 - `fireemu/testing`: `createTestWorld({ config: { firestore: { missingIndexes: 'report' } } })` and other inline fireemu configurations without `schemaVersion` no longer fail with `firebase.json: unknown key`; `schemaVersion: 1` is filled in without changing the caller's object. Inline `firebase.json` content is still accepted.
 
 ## [1.0.0-rc.8] - 2026-12-22

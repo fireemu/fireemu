@@ -171,6 +171,7 @@ def firebase_config(cli, root):
     project = root / "firebase-config"
     project.mkdir()
     (project / "functions").mkdir()
+    (project / "functions" / "index.js").write_text("")
     path = project / "firebase.json"
     comments = {"line": "// line\n", "block": "/* block\ncomment */", "none": ""}
     for row in cases("firebase"):
