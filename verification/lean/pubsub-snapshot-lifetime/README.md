@@ -8,7 +8,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-snapshot-lifetime.corpus
+lake exe corpus > lean-pubsub-snapshot-lifetime.corpus
 ```
 
 From the workspace root:

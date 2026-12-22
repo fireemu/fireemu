@@ -85,6 +85,37 @@ def test_build_receipt_must_bind_the_artifact_and_all_runtime_inputs():
             validate_build(receipt, artifact, inputs)
 
 
+def test_a_build_receipt_names_the_command_of_the_implementation_its_inputs_belong_to():
+    engine, rust = {"engine/Makefile": "x"}, {"crates/x.rs": "x"}
+    commands = {"engine": owned_runner.BUILD_COMMAND, "rust": owned_runner.RUST_BUILD_COMMAND}
+    for inputs, expected in [(engine, "engine"), (rust, "rust")]:
+        for name, command in commands.items():
+            receipt = {"artifactSha256": "a", "inputs": inputs, "command": command, "exitCode": 0}
+            if name == expected:
+                validate_build(receipt, "a", inputs)
+                continue
+            with pytest.raises(ValueError, match="build/artifact"):
+                validate_build(receipt, "a", inputs)
+
+
+def test_the_artifact_build_refuses_a_mutation_output_and_binds_the_engine_sources(tmp_path, monkeypatch):
+    engine = tmp_path / "engine"
+    (engine / "native").mkdir(parents=True)
+    (engine / "native/x.c").write_text("int x;")
+    recipe = "build/femu_cli:\n\t@mkdir -p build && printf daemon > build/femu_cli\n"
+    (engine / "Makefile").write_text(recipe)
+    (tmp_path / ".gitignore").write_text("engine/build/\n")
+    __import__("subprocess").run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    monkeypatch.setattr(owned_runner, "ROOT", tmp_path)
+    binary, build = owned_runner.build_artifact()
+    assert binary.read_bytes() == b"daemon"
+    assert set(build["inputs"]) == {"engine/Makefile", "engine/native/x.c"}
+    validate_build(build, __import__("hashlib").sha256(b"daemon").hexdigest(), build["inputs"])
+    (engine / "build" / owned_runner.MUTATION_OUTPUT_MARKER).write_text("{}")
+    with pytest.raises(ValueError, match="mutation"):
+        owned_runner.build_artifact()
+
+
 def test_artifact_binding_rejects_launch_copy_substitution(tmp_path):
     source = tmp_path / "source-fireemu"
     launch = tmp_path / "launch-fireemu"
@@ -623,7 +654,7 @@ def test_run_build_reports_a_hung_build_and_reaps_the_child():
         )
     assert time.monotonic() - started < 30
     assert "1 seconds" in str(raised.value)
-    assert "cargo build -p fireemu" in str(raised.value)
+    assert "make -C engine build/femu_cli" in str(raised.value)
     assert BUILD_TIMEOUT_VARIABLE in str(raised.value)
     listing = subprocess.run(
         ["ps", "-A", "-o", "args="], text=True, stdout=subprocess.PIPE, check=True

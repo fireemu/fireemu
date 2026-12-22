@@ -30,7 +30,7 @@ Run these commands in this directory with the pinned toolchain installed.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-session/tests/fixtures/lean-clock-calendar.corpus
+lake exe corpus > lean-clock-calendar.corpus
 ```
 
 The Rust integration test is `crates/fireemu-core-session/tests/clock_calendar_lean_corpus.rs`. It uses the checked-in fixture directly.

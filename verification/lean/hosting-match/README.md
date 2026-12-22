@@ -6,5 +6,5 @@ The Lean theorems cover rule precedence, first-match order, the dot shield and a
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu/tests/fixtures/lean-hosting-match.corpus
+lake exe corpus > lean-hosting-match.corpus
 ```

@@ -40,6 +40,10 @@ jobs:
         run: |
           gh extension install github/gh-actions-lock --pin v0.4.1
           gh actions-lock --verify
+      - name: cache access, credentials and release cache isolation of the workflows
+        run: |
+          ruby scripts/actions-security-contract.rb
+          ruby scripts/actions-security-contract.test.rb
       - name: install and run actionlint
         run: |
           curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
@@ -57,12 +61,50 @@ jobs:
           persist-credentials: false
       - name: Run the C engine suites
         run: |
-          make -C engine -j4 build/test_main build/femu_cli
-          FEMU_SUITES_JOBS=4 sh engine/scripts/run-suites.sh "$PWD/engine/build/test_main"
+          # The suites also execute build/femu_cli, so both targets are built.
+          make -C engine -j"$(nproc)" build/test_main build/femu_cli
+          FEMU_SUITES_JOBS="$(nproc)" sh engine/scripts/run-suites.sh "$PWD/engine/build/test_main"
+
+  # One release build of the daemon, with the Emulator UI embedded, for every job below that runs it.
+  # Those jobs take the binary of this commit from the artifact instead of compiling it again.
+  build-daemon:
+    name: build the daemon
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4.3.0
+        with:
+          version: "10.32.1"
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: build the UI bundle
+        run: |
+          pnpm -C ui install --frozen-lockfile
+          pnpm -C ui build
+      - name: build the daemon with the UI embedded
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          scripts/build-engine.sh --ui-dist ui/dist --out target/release/fireemu
+          target/release/fireemu --version
+      # The paths keep their place under the workspace root (their common parent), so a download into
+      # the workspace restores target/release/fireemu and ui/dist. The artifact drops the executable bit.
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fireemu-daemon
+          path: |
+            target/release/fireemu
+            ui/dist
+          if-no-files-found: error
+          retention-days: 7
 
   runner-node:
     name: runner node tests (${{ matrix.os }})
-    needs: [lint]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -82,6 +124,8 @@ jobs:
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
+          cache: pnpm
+          cache-dependency-path: conformance/pnpm-lock.yaml
       - name: the pinned real SDK for the runner tests
         run: pnpm -C conformance install --frozen-lockfile
       # tools/sdk-smoke pins the same firebase-functions 7.3.2 as the conformance install; the SDK
@@ -112,29 +156,38 @@ jobs:
           node-version: 24
       - name: the pinned SDKs for the database smoke tests
         run: npm ci --prefix tools/sdk-smoke-database --ignore-scripts
+      # The browser build follows the locked Playwright version. The install step below stays unconditional:
+      # it downloads nothing on a hit, and it always installs the system libraries, which are not cached.
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('tools/sdk-smoke-database/package-lock.json') }}
       - name: Chromium for the residual page tests
         run: npx --prefix tools/sdk-smoke-database playwright install --with-deps chromium
       - name: database smoke tests
         run: npm test --prefix tools/sdk-smoke-database
 
   # tools/sdk-smoke-python: the Python Admin SDK (firebase-admin, google-cloud-firestore) against a
-  # fireemu built from this commit, under `fireemu exec` so the clients get the emulator hosts the
+  # fireemu of this commit, under `fireemu exec` so the clients get the emulator hosts the
   # command really receives. ubuntu-24.04's system python3 is 3.12, so no setup action is needed; the
   # requirements are hash-locked. The suite runs under the default profile and under strict.
   sdk-smoke-python:
     # Bound cache tokens even when the Python SDK code under `fireemu exec` calls the cache API.
     cache-mode: read
     name: Python Admin SDK smoke
+    needs: [build-daemon]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - name: build fireemu from this commit
-        run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          scripts/build-engine.sh --out build/fireemu
+      - name: the daemon built from this commit
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: fireemu-daemon
+          path: .
+      - run: chmod +x target/release/fireemu
       - name: the pinned Python SDKs
         run: |
           set -eu
@@ -143,15 +196,16 @@ jobs:
           "$RUNNER_TEMP/sdk-smoke-python/bin/pip" install --require-hashes -r tools/sdk-smoke-python/requirements.txt
       - name: Python Admin SDK smoke (default profile)
         run: |
-          build/fireemu exec --project demo-app --hub-port 0 -- \
+          target/release/fireemu exec --project demo-app --hub-port 0 -- \
             "$RUNNER_TEMP/sdk-smoke-python/bin/python" -m pytest -p no:cacheprovider tools/sdk-smoke-python
       - name: Python Admin SDK smoke (strict profile)
         run: |
-          build/fireemu exec --config tools/sdk-smoke-python/fireemu.strict.json --project demo-app --hub-port 0 -- \
+          target/release/fireemu exec --config tools/sdk-smoke-python/fireemu.strict.json --project demo-app --hub-port 0 -- \
             "$RUNNER_TEMP/sdk-smoke-python/bin/python" -m pytest -p no:cacheprovider tools/sdk-smoke-python
 
   sdk-smoke-go:
     name: Go Admin SDK smoke
+    needs: [build-daemon]
     # The job runs third-party SDK code: bound its cache tokens to reads.
     cache-mode: read
     runs-on: ubuntu-latest
@@ -165,10 +219,12 @@ jobs:
         with:
           go-version-file: tools/sdk-smoke-go/go.mod
           cache: false
-      - name: build fireemu from this commit
-        run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          scripts/build-engine.sh --out build/fireemu
+      - name: the daemon built from this commit
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: fireemu-daemon
+          path: .
+      - run: chmod +x target/release/fireemu
       - name: Go smoke format, vet and offline guard tests
         run: |
           set -eu
@@ -180,13 +236,14 @@ jobs:
           go build -o "$RUNNER_TEMP/sdk-smoke-go" .
       - name: Go Admin SDK smoke (default configuration)
         id: go-default
-        run: build/fireemu exec --project demo-app --hub-port 0 -- "$RUNNER_TEMP/sdk-smoke-go"
+        run: target/release/fireemu exec --project demo-app --hub-port 0 -- "$RUNNER_TEMP/sdk-smoke-go"
       # A failure of the default run must not hide the strict run.
       - name: Go Admin SDK smoke (strict exact configuration)
         if: ${{ !cancelled() && steps.go-default.conclusion != 'skipped' }}
-        run: build/fireemu exec --config tools/sdk-smoke-go/fireemu.strict.json --project demo-app --hub-port 0 -- "$RUNNER_TEMP/sdk-smoke-go"
+        run: target/release/fireemu exec --config tools/sdk-smoke-go/fireemu.strict.json --project demo-app --hub-port 0 -- "$RUNNER_TEMP/sdk-smoke-go"
 
   package:
+    needs: [build-daemon]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -200,13 +257,18 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
+          cache-dependency-path: |
+            ui/pnpm-lock.yaml
+            conformance/pnpm-lock.yaml
+      - name: the daemon built from this commit
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: fireemu-daemon
+          path: .
+      - run: chmod +x target/release/fireemu
+      # The type tests compile their consumers with the TypeScript of the ui install.
       - run: pnpm -C ui install --frozen-lockfile
-      - run: pnpm -C ui build
       - run: node --test npm/**/*.test.mjs
-      - run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          scripts/build-engine.sh --ui-dist ui/dist --out target/release/fireemu
       - run: pnpm -C conformance install --frozen-lockfile
       - name: Test World Rules, Hosting, and Remote Config with the release daemon
         env:
@@ -224,6 +286,7 @@ jobs:
       - run: node npm/scripts/verify-install.mjs --dist npm/dist
 
   ui:
+    needs: [build-daemon]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -237,7 +300,15 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
+          cache-dependency-path: |
+            ui/pnpm-lock.yaml
+            conformance/pnpm-lock.yaml
+      - name: the daemon built from this commit
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: fireemu-daemon
+          path: .
+      - run: chmod +x target/release/fireemu
       - name: install UI dependencies
         run: pnpm -C ui install --frozen-lockfile
       - name: install Functions fixture dependencies
@@ -252,12 +323,12 @@ jobs:
         run: pnpm -C ui fmt:check
       - name: unit tests
         run: pnpm -C ui test
-      - name: build the UI bundle
-        run: pnpm -C ui build
-      - name: build the daemon with the UI embedded
-        run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          scripts/build-engine.sh --ui-dist ui/dist --out target/release/fireemu
+      # The browser build follows the locked Playwright version. The install step below stays unconditional:
+      # it downloads nothing on a hit, and it always installs the system libraries, which are not cached.
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
       - name: install the Playwright browser
         run: pnpm -C ui exec playwright install --with-deps chromium
       - name: browser E2E (parity flows and the security suite)

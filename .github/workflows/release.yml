@@ -136,8 +136,8 @@ jobs:
       - run: python3 engine/scripts/gen-ui-bundle.py ui/dist "$GITHUB_SHA" > engine/native/ui/generated/femu_ui_bundle.c
       - name: Run the C engine suites
         run: |
-          make -C engine -j4 build/test_main build/femu_cli
-          FEMU_SUITES_JOBS=4 sh engine/scripts/run-suites.sh "$PWD/engine/build/test_main"
+          make -C engine -j"$(nproc)" build/test_main build/femu_cli
+          FEMU_SUITES_JOBS="$(nproc)" sh engine/scripts/run-suites.sh "$PWD/engine/build/test_main"
 
   # Built in its own job so verify-artifact, strict-production and reproducible do not wait for
   # macOS or Windows platform builds before testing the linux-x64 package.

@@ -8,7 +8,7 @@ The guarded theorems cover the strict density threshold, the bound on a successf
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-database/tests/fixtures/lean-rtdb-node-json-shape.corpus
+lake exe corpus > ../../../engine/test/data/rtdb/lean-rtdb-node-json-shape.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-database --test rtdb_node_json_shape_lean_corpus`.

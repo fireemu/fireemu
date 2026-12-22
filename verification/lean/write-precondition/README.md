@@ -40,7 +40,7 @@ No outstanding proof obligations within the stated scope.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-write-precondition.corpus
+lake exe corpus > lean-write-precondition.corpus
 ```
 
 The Rust side is `crates/fireemu-core-firestore/tests/write_precondition_lean_corpus.rs`. It checks the case count, replays each outcome and reported time, and uses the crate's existing proptest dependency for the general rule properties.

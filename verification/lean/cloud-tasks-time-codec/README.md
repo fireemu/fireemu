@@ -8,7 +8,7 @@ The corpus checks the public timestamp and duration parsers, duration formatting
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-functions/tests/fixtures/lean-cloud-tasks-time-codec.corpus
+lake exe corpus > ../../../tools/runner-fixtures/lean-cloud-tasks-time-codec.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-adapter-functions --test cloud_tasks_time_codec_lean_corpus`.

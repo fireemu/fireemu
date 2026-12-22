@@ -8,7 +8,7 @@ Lean proves that accepting a piece in a bounded queue preserves the two bounds, 
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-database/tests/fixtures/lean-rtdb-long-poll.corpus
+lake exe corpus > lean-rtdb-long-poll.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-adapter-database --test rtdb_long_poll_lean_corpus`.

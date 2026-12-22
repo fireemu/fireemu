@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { readRepositoryFile } from "../legacy-rust.mjs";
 import { compareBurst } from "./burst-compare.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -341,10 +342,10 @@ export function conditionEvidence(
   };
 }
 
-/** The evidence derived from the committed files. */
+/** The evidence derived from the committed files; an archived Rust path is read from its archive. */
 const repositoryText = (file) => {
   try {
-    return readFileSync(root + file, "utf8");
+    return readRepositoryFile(file).toString("utf8");
   } catch {
     return null;
   }

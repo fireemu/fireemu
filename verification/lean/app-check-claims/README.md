@@ -12,7 +12,7 @@ The model is scoped to the public helpers. The claim constructor accepts any sig
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-app-check/tests/fixtures/lean-app-check-claims.corpus
+lake exe corpus > lean-app-check-claims.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-app-check --test integration app_check_claims_lean_corpus`. Issuance rows provide input times, TTLs, and expected claims. Admission rows give a mode, a preclassified credential, and its public decision. Configuration rows give the TTL and the expected validation result. The replay does not invoke Lean.

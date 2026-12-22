@@ -8,11 +8,9 @@ import { spawnOwnedProcess, stopOwnedProcess } from "../src/lib/processTarget";
 // functions project and a pinned clock, and retains its child handle for teardown.
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../..");
-const candidates = [
-  process.env.FIREEMU_BIN,
-  resolve(repo, "target/release/fireemu"),
-  resolve(repo, "target/debug/fireemu"),
-].filter((p): p is string => Boolean(p));
+const candidates = [process.env.FIREEMU_BIN, resolve(repo, "target/release/fireemu")].filter(
+  (p): p is string => Boolean(p),
+);
 
 const port = (name: string, fallback: number): number => {
   const raw = process.env[name];
@@ -68,7 +66,9 @@ const waitFor = async (
 export default async function globalSetup(): Promise<() => Promise<void>> {
   const bin = candidates.find((p) => existsSync(p));
   if (!bin) {
-    throw new Error("no fireemu binary: cargo build -p fireemu first");
+    throw new Error(
+      "no fireemu binary: run scripts/build-engine.sh --ui-dist ui/dist --out target/release/fireemu first",
+    );
   }
   process.env.FIREEMU_E2E_DATABASE_PORT = String(PORTS.database);
   const args = [

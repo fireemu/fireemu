@@ -10,6 +10,6 @@ The Rust replayer exercises `record`, `merge`, `trace_entries`, and `omitted_at`
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-rules/tests/fixtures/lean-rules-coverage-merge.corpus
+lake exe corpus > lean-rules-coverage-merge.corpus
 cargo test -p fireemu-core-rules --test rules_coverage_merge_lean_corpus
 ```

@@ -68,6 +68,7 @@ from evidence_common import (
     dependency_info_in_test_only_trees,
     dependency_info_paths,
     runtime_inputs,
+    runtime_inputs_at_commit,
     source_files_including_test_only_trees,
     ui_bundled,
 )
@@ -116,6 +117,21 @@ def test_the_binary_inputs_are_the_runtime_inputs_without_the_test_only_trees(tm
     # a source file that only looks like a test stays bound: it may be inline code of the binary
     assert "crates/a/src/lib_tests.rs" in binary_inputs(root)
     assert "crates/a/src/service/tests/mod.rs" in binary_inputs(root)
+
+
+def test_a_tree_without_the_rust_workspace_is_bound_by_its_engine_sources(tmp_path):
+    files = {
+        "engine/Makefile": "rules",
+        "engine/native/a.c": "source",
+        "engine/tools/cli.c": "cli",
+        "engine/scripts/gen-ui-bundle.py": "generator",
+        "engine/test/test_a.c": "a test, not an input of the daemon",
+        "docs/a.md": "text",
+    }
+    root = repo(tmp_path, files)
+    expected = {name for name in files if name.startswith("engine/") and "/test/" not in name}
+    assert set(runtime_inputs(root)) == expected
+    assert runtime_inputs_at_commit(head(root), root) == runtime_inputs(root)
 
 
 def test_a_change_to_a_test_tree_does_not_move_the_binary_inputs_and_any_other_change_does(tmp_path):

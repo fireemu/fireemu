@@ -6,6 +6,6 @@ The proofs show that percent decoding cannot grow the byte stream and that JSON 
 
 ~~~sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-types/tests/fixtures/lean-wire-codecs.corpus
+lake exe corpus > lean-wire-codecs.corpus
 cargo test -p fireemu-core-types --test wire_codecs_lean_corpus
 ~~~

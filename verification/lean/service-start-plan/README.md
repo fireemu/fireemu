@@ -6,5 +6,5 @@ The Rust test uses the real `up --plan --json` command with a cleared environmen
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu/tests/fixtures/lean-service-start-plan.corpus
+lake exe corpus > lean-service-start-plan.corpus
 ```

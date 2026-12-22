@@ -10,7 +10,7 @@ The corpus holds 720 combinations of operation, base, slot and injected clock. T
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-database/tests/fixtures/lean-rtdb-server-value.corpus
+lake exe corpus > ../../../engine/test/data/rtdb/lean-rtdb-server-value.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-database --test rtdb_server_value_lean_corpus`.

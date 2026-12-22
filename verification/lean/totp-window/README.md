@@ -26,7 +26,7 @@ The Lean 4 version is pinned in `lean-toolchain`.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-auth/tests/fixtures/lean-totp-window.corpus
+lake exe corpus > lean-totp-window.corpus
 ```
 
 The Rust side is `crates/fireemu-core-auth/tests/totp_window_lean_corpus.rs`. It replays every case through the public API and uses the crate's `proptest` development dependency to check the corresponding properties against arithmetic and bounded-window references.

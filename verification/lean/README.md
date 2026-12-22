@@ -1,6 +1,8 @@
 # Fireemu specifications in Lean 4
 
-Each package defines a reference contract, checks its theorems, and generates the golden corpus replayed against Fireemu. The package README records its scope, case format, and test entry point. Rust, Node.js, and Python tests consume the checked-in fixtures, so the ordinary build has no Lean toolchain dependency.
+Each package defines a reference contract, checks its theorems, and generates a golden corpus. The package README records its scope, case format, and test entry point. CI regenerates every corpus and compares it byte-for-byte with the checked-in fixture. C, Node.js, and Python tests read the fixtures they replay from `engine/test/data`, `tools/runner-fixtures`, `tools/runner-node`, `tools/runner-python`, and `npm/scripts/fixtures`; the other corpora sit next to their package. The ordinary build has no Lean toolchain dependency.
+
+Many packages were first written against the Rust implementation. A `crates/` path or a `cargo` command in a package README names that implementation, archived on the [`legacy/rust-v0`](https://github.com/fireemu/fireemu/tree/legacy/rust-v0) branch.
 
 ## Package index
 
@@ -42,6 +44,6 @@ Each package defines a reference contract, checks its theorems, and generates th
 
 ## Reproduce a package
 
-Run the commands in the package README from that package directory. Use its pinned Lean toolchain. A clean check builds the guarded theorems, compares fresh corpus output byte-for-byte with the tracked fixture, and runs the corresponding integration test.
+Run the commands in the package README from that package directory. Use its pinned Lean toolchain. A clean check builds the guarded theorems, compares fresh corpus output byte-for-byte with the tracked fixture, and runs the corresponding replay test where the tree has one.
 
-Theorems describe the reference model and its stated assumptions. The replayers compare selected implementation behavior, including error order and exact byte representations where the model specifies them. Use the package scope when drawing conclusions about Rust behavior.
+Theorems describe the reference model and its stated assumptions. The replayers compare selected implementation behavior, including error order and exact byte representations where the model specifies them. Use the package scope when drawing conclusions about implementation behavior.

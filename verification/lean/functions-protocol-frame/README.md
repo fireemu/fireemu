@@ -10,7 +10,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-functions/tests/fixtures/lean-functions-protocol-frame.corpus
+lake exe corpus > ../../../tools/runner-fixtures/lean-functions-protocol-frame.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-adapter-functions --test functions_protocol_frame_lean_corpus`. The Rust replay uses the checked-in fixture alone.

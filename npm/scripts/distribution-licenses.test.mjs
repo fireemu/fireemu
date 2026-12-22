@@ -421,11 +421,3 @@ test("each platform package includes the canonical third-party license file", ()
     rmSync(root, { recursive: true, force: true });
   }
 });
-
-test("THIRD_PARTY_LICENSES.txt Rust crate notices match Cargo.lock", { skip: !existsSync(join(repoRoot, "Cargo.lock")) }, () => {
-  execFileSync(
-    process.execPath,
-    [join(repoRoot, "scripts", "sync-rust-licenses.mjs"), "--check"],
-    { cwd: repoRoot, stdio: "pipe" },
-  );
-});

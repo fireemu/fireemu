@@ -10,7 +10,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-limits/tests/fixtures/lean-limit-evaluation.corpus
+lake exe corpus > lean-limit-evaluation.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-limits --test limit_evaluation_lean_corpus`. The Rust replay uses the checked-in fixture alone.

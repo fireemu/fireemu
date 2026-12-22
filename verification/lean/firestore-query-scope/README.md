@@ -12,7 +12,7 @@ From this directory with the pinned Lean toolchain:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-firestore-query-scope.corpus
+lake exe corpus > lean-firestore-query-scope.corpus
 ```
 
 From the repository root:

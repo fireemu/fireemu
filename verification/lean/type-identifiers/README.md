@@ -6,6 +6,6 @@ Theorems prove the size bound of a successful constructor, agreement of collecti
 
 ~~~sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-types/tests/fixtures/lean-type-identifiers.corpus
+lake exe corpus > lean-type-identifiers.corpus
 cargo test -p fireemu-core-types --test type_identifiers_lean_corpus
 ~~~

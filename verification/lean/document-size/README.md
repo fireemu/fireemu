@@ -39,7 +39,7 @@ The toolchain is pinned in `lean-toolchain`.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-document-size.corpus
+lake exe corpus > lean-document-size.corpus
 ```
 
 `crates/fireemu-core-firestore/tests/document_size_lean_corpus.rs` checks the corpus count, replays every case through the public API, and tests the proved formulas and laws with the crate's existing proptest dev-dependency.

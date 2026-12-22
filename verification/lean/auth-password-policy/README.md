@@ -14,7 +14,7 @@ From this directory, regenerate the fixture and check the proof with the pinned 
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-auth/tests/fixtures/lean-auth-password-policy.corpus
+lake exe corpus > lean-auth-password-policy.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-auth --test auth_password_policy_lean_corpus`. The first line of the fixture declares its case count. Policy rows contain the enforcement state, force flag, operation, requirement profile, candidate, ordered violations, and rejection decision. Configuration rows contain the bounds, punctuation sample, and result. The replay requires no Lean executable.
