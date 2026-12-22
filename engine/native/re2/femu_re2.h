@@ -10,11 +10,11 @@
 #include "pal.h"
 
 #ifndef FEMU_RE2_MAX_PATTERN_BYTES
-#define FEMU_RE2_MAX_PATTERN_BYTES 2048U /* Matches `fireemu_core_rules::regex` cap */
+#define FEMU_RE2_MAX_PATTERN_BYTES 4096U /* The longest pattern production Security Rules accept */
 #endif
 
 #ifndef FEMU_RE2_MAX_GROUP_DEPTH
-#define FEMU_RE2_MAX_GROUP_DEPTH 8U /* Matches `PARSE_DEPTH_BUDGET` */
+#define FEMU_RE2_MAX_GROUP_DEPTH 20U /* Production Security Rules accept 20 nested groups and refuse 21 */
 #endif
 
 #ifndef FEMU_RE2_MAX_REPEAT_BOUND
@@ -99,17 +99,27 @@ typedef struct {
 
 typedef struct {
   uint8_t op;    /* `femu_re2_op_t` */
-  uint8_t flags; /* bit 0 = case_insensitive, bit 1 = dot_all */
+  uint8_t flags; /* bit 0 = case_insensitive, bit 1 = dot_all, bit 2 = case_insensitive folds ASCII only */
   uint16_t aux;  /* save slot index, class index, or assertion kind */
   uint32_t cp;   /* expected codepoint for `FEMU_RE2_OP_CHAR` */
   uint32_t out;  /* primary target PC */
   uint32_t out1; /* secondary target PC (`FEMU_RE2_OP_SPLIT`) */
 } femu_re2_inst_t;
 
+/* The name of the capturing group `(?P<name>...)`. */
+typedef struct {
+  uint32_t group;
+  uint32_t len;
+  const uint8_t *text;
+} femu_re2_group_name_t;
+
 typedef struct {
   uint32_t num_states;
   uint32_t start_pc;
-  uint32_t num_groups; /* Number of `( ... )` capturing groups */
+  uint32_t num_groups;  /* Number of `( ... )` capturing groups, at most FEMU_RE2_MAX_GROUPS */
+  uint32_t group_count; /* Number of capturing groups in the pattern, recorded or not */
+  uint32_t num_names;
+  femu_re2_group_name_t *names; /* One allocation with the texts; NULL from femu_re2_compile_into */
   bool heap_owned;
   femu_re2_inst_t *insts;
   uint32_t num_classes;
@@ -213,6 +223,12 @@ femu_re2_err_t femu_re2_compile_diagnostic(femu_slice_t pattern, bool allow_wtf8
 
 /* Heap-backed compile / destroy */
 femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog);
+
+/* Compile a Firestore pipeline pattern, whose syntax production reads differently from Security Rules: `(?i)` folds
+ * ASCII letters only, `\s` holds VT, `(?u)`, `(?-u)` and `(?U)` have no effect, and `(?m)` and POSIX classes are syntax
+ * errors. `*out_unobserved` says that the pattern holds a construct, or fails in a way, that no recorded production
+ * answer covers. It is written on success and on failure. */
+femu_re2_err_t femu_re2_compile_pipeline(femu_slice_t pattern, femu_re2_prog_t *out_prog, bool *out_unobserved);
 void femu_re2_destroy(femu_re2_prog_t *prog);
 
 /* Full-string anchored match (`string.matches(re)` semantics) in guaranteed O(|S| * |N|) time */
@@ -241,7 +257,10 @@ bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
 bool femu_re2_find_from(const femu_re2_prog_t *prog, femu_slice_t text, size_t start_byte,
                         femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U]);
 
-/* Replace all non-overlapping matches expanding `$0..$9` and `$$` (`string.replace(re, sub)`) */
+/* Replace all non-overlapping matches (`string.replace(re, sub)`), reading the replacement as RE2/J `replaceAll` does:
+ * `$n` is a group, taking further digits only while they still name one; `${name}` is a named group; `\` makes the next
+ * character literal; any other `$` is literal. A reference to a group the pattern lacks is FEMU_RE2_ERR_SYNTAX, raised
+ * only when there is a match to replace. */
 femu_re2_err_t femu_re2_replace_all(const femu_re2_prog_t *prog,
                                     femu_slice_t text,
                                     femu_slice_t replacement,

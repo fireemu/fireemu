@@ -172,22 +172,153 @@ static inline uint64_t re2_grow_cap(uint64_t cap, uint64_t need)
   return c;
 }
 
-/* One digit of a replacement's group number; past 1000 the number stops growing (it names no group either way). */
-static inline uint64_t re2_capped_digit(uint64_t n, uint32_t d)
+/* Whether digit `d` extends the group number `n` of a replacement: only while the longer number still names one of
+ * the pattern's `count` groups, so `$10` is group 1 and a literal 0 when there are fewer than ten. */
+static inline bool re2_ref_extends(uint32_t n, uint32_t d, uint32_t count)
   _requires(d <= 9)
-  _ensures(return == (n <= 1000 ? n * 10 + d : n))
+  _ensures(return == ((_specint)n * 10 + (_specint)d <= (_specint)count))
 {
-  if (n <= 1000U) return n * 10U + (uint64_t)d;
-  return n;
+  if (d > count) return false;
+  return n <= (count - d) / 10U;
 }
 
-/* What `$n` in a replacement inserts: 0 the whole match, 1 group n, 2 nothing (no such group). */
-static inline uint8_t re2_group_ref(uint64_t n, uint32_t num_groups)
-  _ensures(return == (n == 0 ? 0 : n <= num_groups ? 1 : 2))
+/* What `$n` in a replacement inserts: 0 the whole match, 1 recorded group n, 2 an error (the pattern has no such
+ * group), 3 a group of the pattern past the `recorded` ones. */
+static inline uint8_t re2_group_ref(uint32_t n, uint32_t recorded, uint32_t count)
+  _ensures(return == (n == 0 ? 0 : n > count ? 2 : n <= recorded ? 1 : 3))
 {
   if (n == 0U) return 0U;
-  if (n <= (uint64_t)num_groups) return 1U;
-  return 2U;
+  if (n > count) return 2U;
+  if (n <= recorded) return 1U;
+  return 3U;
+}
+
+/* Whether the digits from `start` up to before `end`, the first of them `first`, are a repeat count: at least one
+ * digit and no leading zero. RE2 reads the `{` of any other text as a literal. */
+static inline bool re2_count_written(size_t start, size_t end, uint32_t first)
+  _requires(start <= end)
+  _ensures(return == (end > start && !(end - start >= 2 && first == 48)))
+{
+  if (end == start) return false;
+  return end - start < 2U || first != 48U;
+}
+
+/* Where the group name starting at `start` ends: past its last letter, digit or `_`. */
+static inline size_t re2_name_end(_array const uint32_t *cps, size_t len, size_t start)
+  _requires(cps._length == len && start <= len)
+  _ensures(start <= return && return <= len)
+  _ensures(_forall(size_t i, (start <= i && i < return) ==> RE2_WORD_CP(cps[i])))
+  _ensures(return < len ==> !RE2_WORD_CP(cps[return]))
+{
+  size_t at = start;
+  while (at < len && RE2_WORD_CP(cps[at]))
+    _invariant(cps._length == len && start <= at && at <= len)
+    _invariant(_forall(size_t i, (start <= i && i < at) ==> RE2_WORD_CP(cps[i])))
+    _decreases(len - at)
+  {
+    at = at + 1U;
+  }
+  return at;
+}
+
+/* The other case of an ASCII letter; any other code point is its own. */
+static inline uint32_t re2_ascii_other_case(uint32_t c)
+  _ensures(return == ((c >= 65 && c <= 90) ? c + 32 : (c >= 97 && c <= 122) ? c - 32 : c))
+{
+  if (c >= 65U && c <= 90U) return c + 32U;
+  if (c >= 97U && c <= 122U) return c - 32U;
+  return c;
+}
+
+/* Whether a backslash before `c` only quotes a character with a meaning of its own: \ . + * ? ( ) | [ ] { } ^ $ # & - ~ */
+static inline bool re2_meta_cp(uint32_t c)
+  _ensures(return == (c == 92 || c == 46 || c == 43 || c == 42 || c == 63 || c == 40 || c == 41 || c == 124 || c == 91 ||
+                      c == 93 || c == 123 || c == 125 || c == 94 || c == 36 || c == 35 || c == 38 || c == 45 || c == 126))
+{
+  if (c >= 40U && c <= 43U) return true;
+  if (c >= 91U && c <= 94U) return true;
+  if (c >= 123U && c <= 126U) return true;
+  return c == 46U || c == 63U || c == 36U || c == 35U || c == 38U || c == 45U;
+}
+
+/* Whether a class set operator (`&&`, `--` or `~~`) starts at `pos`. */
+static inline bool re2_set_operator(_array const uint32_t *cps, size_t len, size_t pos)
+  _requires(cps._length == len && pos <= len)
+  _ensures(return == (len - pos >= 2 && cps[pos] == cps[pos + 1] && (cps[pos] == 38 || cps[pos] == 45 || cps[pos] == 126)))
+{
+  if (len - pos < 2U) return false;
+  uint32_t c = cps[pos];
+  return c == cps[pos + 1U] && (c == 38U || c == 45U || c == 126U);
+}
+
+/* Whether production answered a pipeline pattern with these flags: `letters` flag letters, the last of kind `kind`
+ * (re2_flag_kind), after a dash when `negated`. Recorded are `(?i)`, `(?s)`, `(?m)`, `(?U)`, `(?u)`, `(?-i)`, `(?-u)`,
+ * `(?:` and `(?i:`. */
+static inline bool re2_flags_recorded(bool standalone, uint32_t letters, bool negated, uint32_t kind)
+  _ensures(return == (standalone ? (letters == 1 && (kind == 1 || kind == 8 || (!negated && kind >= 2 && kind <= 4)))
+                                 : (!negated && (letters == 0 || (letters == 1 && kind == 1)))))
+{
+  if (!standalone) return !negated && (letters == 0U || (letters == 1U && kind == 1U));
+  if (letters != 1U) return false;
+  if (kind == 1U || kind == 8U) return true;
+  return !negated && kind >= 2U && kind <= 4U;
+}
+
+/* Whether production answered a pipeline pattern with the Unicode class of `n` code points from `start`: `\pL` and
+ * `\p{Nd}`. */
+static inline bool re2_property_recorded(_array const uint32_t *cps, size_t start, size_t n, bool braces)
+  _requires(start <= cps._length && n <= cps._length - start)
+  _ensures(return == (braces ? (n == 2 && cps[start] == 78 && cps[start + 1] == 100) : (n == 1 && cps[start] == 76)))
+{
+  if (braces) {
+    if (n != 2U) return false;
+    return cps[start] == 78U && cps[start + 1U] == 100U;
+  }
+  if (n != 1U) return false;
+  return cps[start] == 76U;
+}
+
+/* The nodes the parser may allocate for a pattern of `len` code points: a node per code point, and one more for each
+ * operator that adds an empty operand or a sequence. */
+static inline uint32_t re2_ast_capacity(size_t len)
+  _requires(len <= 1000000)
+  _ensures((_specint)return == 2 * (_specint)len + 2)
+{
+  return (uint32_t)len * 2U + 2U;
+}
+
+/* Whether letters fold under `flags` (bit 0 is `(?i)`) for a parser that is `selected`. */
+static inline bool re2_folds_when(bool selected, uint32_t flags)
+  _ensures(return == (selected && flags % 2 == 1))
+{
+  return selected && flags % 2U == 1U;
+}
+
+/* What a compiled pipeline pattern comes to: 2 or 3 a syntax error, 0 or 1 what the compiler answered. The odd ones hold
+ * a construct that no production recording covers. */
+static inline uint32_t re2_pipeline_outcome(bool unparsed, bool plain_error, bool refused, bool unrecorded)
+  _ensures(return == (unparsed ? (plain_error ? 2 : 3) : refused ? 2 : unrecorded ? 1 : 0))
+{
+  if (unparsed) return plain_error ? 2U : 3U;
+  if (refused) return 2U;
+  return unrecorded ? 1U : 0U;
+}
+
+/* Copy the code points of a group name, all of them ASCII, as bytes. */
+static inline void re2_copy_name(_array const uint32_t *cps, size_t len, _array uint8_t *out)
+  _requires(cps._length == len && out._length == len)
+  _requires(_forall(size_t i, i < len ==> cps[i] < 128))
+  _ensures(out._length == len)
+  _ensures(_forall(size_t i, i < len ==> out[i] == cps[i]))
+{
+  for (size_t at = 0U; at < len; at++)
+    _invariant(at <= len && cps._length == len && out._length == len)
+    _invariant(_forall(size_t i, i < len ==> cps[i] < 128))
+    _invariant(_forall(size_t i, i < at ==> out[i] == cps[i]))
+    _decreases(len - at)
+  {
+    out[at] = (uint8_t)cps[at];
+  }
 }
 
 /* Whether a capture participated: both ends set, in order. */

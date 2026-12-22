@@ -956,6 +956,12 @@ static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max, in
   return true;
 }
 
+/* A double from its text: exactly `NaN`, `Infinity` or `-Infinity`, else a decimal that stays finite. */
+static bool fs_tc_double_text(femu_slice_t text, double *out) {
+  if (!femu_parse_f64(text.ptr, text.len, out)) return false;
+  return isfinite(*out) || femu_fs_tc_nonfinite_text(text.ptr, text.len);
+}
+
 /* Whether the transcoder takes `v` for a scalar or enum member (`transcode.rs` check_scalar). */
 static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
   if (f->kind == FS_TC_DOUBLE && v->kind == FEMU_JSON_UINT64) return true;
@@ -968,10 +974,8 @@ static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
     case FEMU_FS_TC_SCALAR_BOOL_TEXT:
       return v->u.str_val.len && femu_fs_tc_boolean_text(v->u.str_val.ptr, v->u.str_val.len);
     case FEMU_FS_TC_SCALAR_DOUBLE_TEXT: {
-      femu_slice_t s = v->u.str_val;
-      if (s.len && femu_fs_tc_nonfinite_text(s.ptr, s.len)) return true;
       double d = 0.0;
-      return femu_parse_f64(s.ptr, s.len, &d) && isfinite(d);
+      return fs_tc_double_text(v->u.str_val, &d);
     }
     default: return false;
   }

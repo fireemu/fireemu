@@ -119,16 +119,16 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_boundaries(void) {
       {"1e9", "\"a\":{\"doubleValue\":1000000000.0}"},
       {"1E19", "\"a\":{\"doubleValue\":1e+19}"},
       {"-0", "\"a\":{\"doubleValue\":-0.0}"},
-      {"+Infinity", "\"a\":{\"doubleValue\":\"Infinity\"}"},
-      {"INF", "\"a\":{\"doubleValue\":\"Infinity\"}"},
-      {"-nan", "\"a\":{\"doubleValue\":\"NaN\"}"},
+      {"Infinity", "\"a\":{\"doubleValue\":\"Infinity\"}"},
+      {"-Infinity", "\"a\":{\"doubleValue\":\"-Infinity\"}"},
+      {"NaN", "\"a\":{\"doubleValue\":\"NaN\"}"},
   };
   for (size_t i = 0U; i < sizeof(kDoubles) / sizeof(kDoubles[0]); i++) {
     CHECK(mf_double_text(&e, kDoubles[i].text) == 200U);
     CHECK(mf_has(&e, kDoubles[i].json));
   }
   static const char *const kBad[] = {"1e+", "1e-", "e5", "+", "-", "+.", "1.5e5.5", "--1", "1/2", "1:2", "nan1",
-                                     "infinit", "1e5e5", "1..5"};
+                                     "infinit", "1e5e5", "1..5", "+Infinity", "INF", "inf", "-nan", "1e999", "-1e999"};
   for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
     CHECK(mf_double_text(&e, kBad[i]) == 400U);
   }

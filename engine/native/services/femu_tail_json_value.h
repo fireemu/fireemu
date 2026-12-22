@@ -134,16 +134,15 @@ static inline uint32_t femu_tail_vector_sentinel_shape(bool is_obj, size_t field
   return 1U;
 }
 
-/* `integerValue` validation outcome: 0=ok, 1=not int64 (float/uint), 2=wrong type, 3=pathed refusal, 4=unpathed refusal. */
+/* `integerValue` validation outcome: 0=ok (`parsed_ok`: a number or text with an int64 value, `5.0` included),
+ * 1=not int64 (fraction/uint), 2=wrong type, 3=pathed refusal, 4=unpathed refusal. */
 static inline uint32_t femu_tail_json_int_problem(uint32_t input_kind, bool parsed_ok, bool has_path)
-  _ensures(return == (input_kind == 1 ? 0 :
+  _ensures(return == (parsed_ok || input_kind == 1 ? 0 :
                       input_kind != 2 ? (input_kind == 3 ? 1 : 2) :
-                      parsed_ok ? 0 :
                       has_path ? 3 : 4))
 {
-  if (input_kind == 1U) return 0U;
+  if (parsed_ok || input_kind == 1U) return 0U;
   if (input_kind != 2U) return input_kind == 3U ? 1U : 2U;
-  if (parsed_ok) return 0U;
   return has_path ? 3U : 4U;
 }
 
@@ -267,15 +266,6 @@ static inline uint32_t femu_tail_json_decode_vector_alloc(size_t count, size_t m
   if (count == 0U) return 0U;
   if (count > max_elems) return 2U;
   return 1U;
-}
-
-/* `integerValue` decode dispatch: 0=invalid, 1=direct int64, 2=parse string. */
-static inline uint32_t femu_tail_json_decode_int_mode(uint32_t input_kind)
-  _ensures(return == (input_kind == 1 ? 1 : input_kind == 2 ? 2 : 0))
-{
-  if (input_kind == 1U) return 1U;
-  if (input_kind == 2U) return 2U;
-  return 0U;
 }
 
 /* `doubleValue` decode dispatch: 0=invalid, 1=int64->double, 2=double, 3=parse string. */

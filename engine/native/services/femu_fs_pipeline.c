@@ -308,13 +308,32 @@ static Error change_case(const Env *env, femu_slice_t input, bool upper, Value *
   return FEMU_SVC_OK;
 }
 
+static Error refusal(const Env *env, const char *name, const char *reason);
+
+/* Compiles the pattern of a `regex_*` function, or of the one `like` builds from its own wildcards. */
+static Error compile_regex(const Env *env, femu_slice_t op, femu_slice_t pattern, femu_re2_prog_t *re) {
+  bool like = is(op, "like"), unobserved_syntax = false;
+  femu_re2_err_t err = like ? femu_re2_compile(pattern, re) : femu_re2_compile_pipeline(pattern, re, &unobserved_syntax);
+  const char *name = is(op, "regex_match") ? "regex_match" : is(op, "regex_contains") ? "regex_contains" :
+                     is(op, "regex_find") ? "regex_find" : is(op, "regex_find_all") ? "regex_find_all" : "like";
+  bool limited = err == FEMU_RE2_ERR_PATTERN_TOO_LONG || err == FEMU_RE2_ERR_NESTING_TOO_DEEP || err == FEMU_RE2_ERR_STATE_LIMIT;
+  switch (femu_expr_regex_compiled(err == FEMU_RE2_OK, err == FEMU_RE2_ERR_OOM, env->strict && unobserved_syntax, limited)) {
+    case 0U: return FEMU_SVC_OK;
+    case 1U: return OOM;
+    case 2U:
+      if (err == FEMU_RE2_OK) femu_re2_destroy(re);
+      return refusal(env, name, "a regex construct no production row records");
+    case 3U: return refusal(env, name, "regex compilation exceeded local resources");
+    default: return invalid(env, "Unsupported regex syntax.");
+  }
+}
+
 static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_slice_t pattern, Value *out) {
   femu_re2_prog_t re;
-  femu_re2_err_t compiled = femu_re2_compile(pattern, &re);
-  if (compiled == FEMU_RE2_ERR_OOM) return OOM;
-  if (compiled != FEMU_RE2_OK) return invalid(env, "Unsupported regex syntax.");
+  Error uncompiled = compile_regex(env, op, pattern, &re);
+  if (uncompiled != FEMU_SVC_OK) return uncompiled;
   Error rc = FEMU_SVC_OK;
-  uint32_t mode = femu_expr_regex(is(op, "regex_match"), is(op, "regex_contains"), is(op, "regex_find_all"), re.num_groups);
+  uint32_t mode = femu_expr_regex(is(op, "regex_match") || is(op, "like"), is(op, "regex_contains"), is(op, "regex_find_all"), re.num_groups);
   bool all = mode == 4U, contains = mode == 2U;
   if (mode == 1U) {
     bool match = false;
@@ -1322,7 +1341,7 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
           pattern[used++] = c;
         }
       }
-      return regex_result(env, femu_slice_from_cstr("regex_match"), x, femu_slice_from_bytes(pattern, used), out);
+      return regex_result(env, op, x, femu_slice_from_bytes(pattern, used), out);
     } else if (is(op, "regex_contains") || is(op, "regex_match") || is(op, "regex_find") || is(op, "regex_find_all")) {
       return regex_result(env, op, x, y, out);
     } else return UNSUPPORTED;

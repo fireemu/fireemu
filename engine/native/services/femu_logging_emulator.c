@@ -209,11 +209,12 @@ static char *bundle(femu_arena_t *a, const femu_log_input_t *in) {
   }
   size_t len = severity.len, bytes;
   if (!femu_log_sum(len, 1U, SIZE_MAX, &bytes)) return NULL;
-  char *lower = femu_arena_alloc(a, bytes);
+  /* The level keeps its own length: it may hold a NUL. */
+  uint8_t *lower = femu_arena_alloc(a, bytes);
   if (!lower) return NULL;
-  for (size_t i = 0; i < len; i++) lower[i] = (char)tolower(severity.ptr[i]);
+  for (size_t i = 0; i < len; i++) lower[i] = (uint8_t)tolower(severity.ptr[i]);
   lower[len] = 0;
-  value_t level = femu_log_string(femu_slice_from_cstr(lower)), time = {.kind = FEMU_JSON_INT64, .u.int64_val = in->timestamp};
+  value_t level = femu_log_string(femu_slice_from_bytes(lower, len)), time = {.kind = FEMU_JSON_INT64, .u.int64_val = in->timestamp};
   value_t msg = femu_log_string(clean(a, message));
   if (message.len && !msg.u.str_val.ptr) return NULL;
   member_t fields[] = {FIELD("data", data), FIELD("level", level), FIELD("message", msg), FIELD("timestamp", time)};

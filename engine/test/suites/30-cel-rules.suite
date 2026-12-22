@@ -11,4 +11,6 @@ test_rules_positions
 test_re2_linear_search
 test_re2_large_miss
 test_pipeline_dense_regex
+test_cel_java_parity
+test_re2_java_syntax
 test_regex_oom

@@ -5408,9 +5408,9 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
       {"debug(1) == 1", CEL_T},
       {"debug([1, 2]).size() == 2", CEL_T},
       {"debug(1, 2) == 1", CEL_E},
-      /* At 2^89 the upper decimal rounds back before the nearest one does. */
-      {"string(math.pow(2, 89)) == '618970019642690200000000000'", CEL_T},
-      {"[-math.pow(2, 89)].join(',') == '-618970019642690200000000000'", CEL_T},
+      /* At a power of two the shortest digits lie closer to one neighbor than to the other. */
+      {"string(math.pow(2, 89)) == '6.189700196426902E26'", CEL_T},
+      {"[-math.pow(2, 89)].join(',') == '-6.189700196426902E26'", CEL_T},
       /* Split the full timestamp into days and time before narrowing any result. */
       {"(timestamp.value(0) + duration.value(9223372036854775807, 'h')).hours() == 7", CEL_T},
       {"(timestamp.value(0) + duration.value(9223372036854775807, 'h')).time().seconds() == 25200", CEL_T},
@@ -5424,8 +5424,8 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
       {"math.round(-2.6) == -3", CEL_T},
       {"math.round(1.2) is int", CEL_T},
       {"math.round(7) == 7 && math.round(7) is int", CEL_T},
-      {"math.round(math.pow(10.0, 30.0)) == 1", CEL_E},
-      {"math.round(0.0 / 0.0) == 1", CEL_E},
+      {"math.round(math.pow(10.0, 30.0)) == 9223372036854775807", CEL_T},
+      {"math.round(0.0 / 0.0) == 0", CEL_T},
       /* `ceil`, `floor` and `sqrt` answer a float, also for an int */
       {"math.floor(1.8) is float", CEL_T},
       {"math.floor(1.8) == 1.0", CEL_T},
@@ -5454,7 +5454,7 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
       /* `join` stringifies its members */
       {"[1, 2].join(',') == '1,2'", CEL_T},
       {"[1, 2].join(',') == '12'", CEL_F},
-      {"[1.5, true, null, 'a', 2.0].join('-') == '1.5-true-null-a-2'", CEL_T},
+      {"[1.5, true, null, 'a', 2.0].join('-') == '1.5-true-null-a-2.0'", CEL_T},
       {"[].join(',') == ''", CEL_T},
       {"['a'].join(',') == 'a'", CEL_T},
       {"[[1]].join(',') == '1'", CEL_E},
@@ -5676,19 +5676,19 @@ static FEMU_TEST_NOINLINE void test_cel_diff_fuzz_regressions(void) {
       {"[1, 2, 3].toSet().hasAny([2])", CEL_T},
       {"[1, 2].toSet().hasOnly([1, 2, 3].toSet())", CEL_T},
       /* 4. `latlng.distance()` matches Rust IEEE-754 unfused haversine bit-for-bit. */
-      {"string(latlng.value(0.0, 0.0).distance(latlng.value(90.0, 180.0))) == '10007543.398010284'", CEL_T},
-      {"string(latlng.value(0.0, 0.0).distance(latlng.value(-90.0, -180.0))) == '10007543.398010284'", CEL_T},
-      /* 5. `string.trim()` strips all Unicode White_Space (matching Rust `str::trim`). */
-      {"'\\u00a0abc\\u3000'.trim() == 'abc'", CEL_T},
+      {"string(latlng.value(0.0, 0.0).distance(latlng.value(90.0, 180.0))) == '1.0007543398010284E7'", CEL_T},
+      {"string(latlng.value(0.0, 0.0).distance(latlng.value(-90.0, -180.0))) == '1.0007543398010284E7'", CEL_T},
+      /* 5. `string.trim()` strips only characters up to U+0020 (Java `String.trim`), not Unicode white space. */
+      {"'\\u00a0abc\\u3000'.trim() == '\\u00a0abc\\u3000'", CEL_T},
       {"'\\x0babc\\x0c'.trim() == 'abc'", CEL_T},
-      {"'\\u0085\\u2000\\u2028\\u2029\\u202f\\u205f'.trim() == ''", CEL_T},
+      {"'\\u0085\\u2000\\u2028\\u2029\\u202f\\u205f'.trim().size() == 6", CEL_T},
       /* 6. `MapDiff == MapDiff` compares added/removed/changed/unchanged key sets. */
       {"{'a': 1}.diff({'a': 2}) == {'a': 1}.diff({'a': 3})", CEL_T},
       {"{'a': 1}.diff({'a': 2}) == {'a': 1}.diff({'a': 1})", CEL_F},
       {"{'a': 1}.diff({'b': 2}) == {'b': 2}.diff({'a': 1})", CEL_F},
-      /* 7. `string(float)` rounds exact halfway ties away from zero like Rust `f64::to_string`. */
-      {"string(0.1 * 9007199254740992) == '900719925474099.3'", CEL_T},
-      {"string(-0.1 * 9007199254740992) == '-900719925474099.3'", CEL_T},
+      /* 7. `string(float)` of a value halfway between two shortest texts takes the even digit (Java `Double.toString`). */
+      {"string(0.1 * 9007199254740992) == '9.007199254740992E14'", CEL_T},
+      {"string(-0.1 * 9007199254740992) == '-9.007199254740992E14'", CEL_T},
       /* 8. Unary `-` applies only to int and float, not duration (`eval.rs:4481`). */
       {"-(duration.value(1, 'w')) == duration.value(-1, 'w')", CEL_E},
   };
@@ -6268,7 +6268,7 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 65536U));
 
-  /* 1. `femu_re2` multi-group submatch captures (`$1`, `$2`, `$$`), lazy `*?` / `+?`, & `split` trailing empties */
+  /* 1. `femu_re2` multi-group submatch captures (`$1`, `$2`, a literal `$$`), lazy `*?` / `+?`, & `split` trailing empties */
   femu_re2_prog_t re_cap;
   CHECK(femu_re2_compile(femu_slice_from_cstr("([a-z]+)=([0-9]+)"), &re_cap) == FEMU_RE2_OK);
   femu_slice_t rep_out;
@@ -6277,7 +6277,7 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
                              femu_slice_from_cstr("$2:$1($$)"),
                              &arena,
                              &rep_out) == FEMU_RE2_OK);
-  CHECK(femu_slice_eq(rep_out, femu_slice_from_cstr("12:k($), 345:z($)!")));
+  CHECK(femu_slice_eq(rep_out, femu_slice_from_cstr("12:k($$), 345:z($$)!")));
   femu_re2_destroy(&re_cap);
 
   femu_re2_prog_t re_lazy, re_empty, re_comma;
@@ -23007,11 +23007,12 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_writes_and_gets(void) {
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/wr/dbl", "", "owner",
                 "{\"fields\":{\"a\":{\"doubleValue\":\"1.5\"},\"b\":{\"doubleValue\":\"-1e3\"},"
                 "\"c\":{\"doubleValue\":\".5\"},\"d\":{\"doubleValue\":\"+5.\"},"
-                "\"e\":{\"doubleValue\":\"-inf\"}}}", &rb) == 200U);
+                "\"e\":{\"doubleValue\":\"-Infinity\"}}}", &rb) == 200U);
   CHECK(fsc_has(rb, "\"a\":{\"doubleValue\":1.5}") && fsc_has(rb, "\"b\":{\"doubleValue\":-1000") &&
         fsc_has(rb, "\"c\":{\"doubleValue\":0.5}") && fsc_has(rb, "\"d\":{\"doubleValue\":5") &&
         fsc_has(rb, "\"e\":{\"doubleValue\":\"-Infinity\"}"));
-  static const char *const kBadDoubles[] = {"", " 1.5", "1.5 ", "0x10", ".", "1e", "1.5f", "abc", "1,5"};
+  static const char *const kBadDoubles[] = {"", " 1.5", "1.5 ", "0x10", ".", "1e", "1.5f", "abc", "1,5",
+                                            "1e999", "-1e999", "inf", "-inf", "INF", "+Infinity", "infinity", "nan", "-nan"};
   for (size_t i = 0U; i < sizeof(kBadDoubles) / sizeof(kBadDoubles[0]); i++) {
     char body[128];
     snprintf(body, sizeof(body), "{\"fields\":{\"a\":{\"doubleValue\":\"%s\"}}}", kBadDoubles[i]);
@@ -31721,6 +31722,7 @@ static void check_regex_http(const char *condition, const char *fault, uint16_t 
 #include "test_strict_firestore_7.inc"
 #include "test_mut_storage_appcheck.inc"
 #include "test_mut_core.inc"
+#include "test_java_parity.inc"
 /* PubSub 1..6 and RTDB 1..4, 12, 12b are compiled in parallel TUs (`test_tu_pubsub.c`, `test_tu_rtdb.c`).
  * Provide the minimal shared helpers referenced by `test_ps_7.inc` and `test_rtdb_5/6.inc`. */
 #include "femu_ps_registry.h"
@@ -32184,6 +32186,10 @@ void test_google_json(void);
   X(test_re2_large_miss) \
   X(test_regex_oom) \
   X(test_pipeline_dense_regex) \
+  X(test_cel_java_parity) \
+  X(test_re2_java_syntax) \
+  X(test_pipeline_regex_production) \
+  X(test_firestore_rest_write_numbers) \
   X(test_re2_linear_search) \
   X(test_re2_unicode_classes) \
   X(test_rules_report) \

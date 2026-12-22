@@ -51,6 +51,17 @@ static inline uint32_t femu_expr_case(uint64_t bytes)
   return bytes == 0U ? 1U : 0U;
 }
 
+/* What a compiled regex_* pattern answers: 0 the program, 1 out of memory, 2 the refusal of an unrecorded construct,
+ * 3 the refusal of a local limit, 4 the syntax error. */
+static inline uint32_t femu_expr_regex_compiled(bool compiled, bool no_memory, bool unrecorded, bool limited)
+  _ensures(return == (no_memory ? 1 : unrecorded ? 2 : limited ? 3 : compiled ? 0 : 4))
+{
+  if (no_memory) return 1U;
+  if (unrecorded) return 2U;
+  if (limited) return 3U;
+  return compiled ? 0U : 4U;
+}
+
 /* Full match and containment allow multiple capture groups. Extraction accepts zero or one. */
 static inline uint32_t femu_expr_regex(bool full, bool contains, bool all, uint32_t groups)
   _ensures(return == (full ? 1 : contains ? 2 : groups > 1 ? 0 : all ? 4 : 3))
