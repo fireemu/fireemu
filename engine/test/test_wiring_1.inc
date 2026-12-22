@@ -74,7 +74,7 @@ static uint16_t w1_storage(w1_env_t *x, const char *method, const char *path, co
   femu_http_header_t xh[40];
   size_t xhc = 0U;
   x->st_status = 0U;
-  CHECK(femu_storage_serve_http1(&x->e.svc, &req, femu_slice_from_cstr("p1"), x->e.c.now, &x->e.arena, &x->st_status,
+  CHECK(femu_test_storage_serve(&x->e.svc, &req, femu_slice_from_cstr("p1"), x->e.c.now, &x->e.arena, &x->st_status,
                                  &reason, &ct, xh, 40U, &xhc, &x->st_body, true));
   return x->st_status;
 }

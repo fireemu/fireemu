@@ -310,6 +310,8 @@ typedef struct {
   bool large_output;
   bool is_websocket;
   bool http1_is_head;
+  /* Whether the client has sent anything yet. `rbuf` does not tell: a large one is freed once its request is consumed. */
+  bool received_input;
   uint8_t *rbuf;
   size_t roff;
   size_t rlen;

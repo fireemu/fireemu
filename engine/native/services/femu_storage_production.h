@@ -39,7 +39,7 @@ typedef struct {
   int64_t now_unix_seconds;
 } femu_st_shape_t;
 
-/* The answer being framed, in the storage port's out-parameters. */
+/* The answer being framed, in the storage port's out-parameters. `hdrs` has room for FEMU_ST_FRAME_MAX_HEADERS more. */
 typedef struct {
   uint16_t *status;
   const char **ct;
@@ -64,6 +64,10 @@ bool femu_storage_layout_json(femu_st_wire_t wire, femu_slice_t body, femu_arena
 /* `production_framing`: upper-case charsets, a bare `application/json` on a JSON API 204 without a content type, and
  * the JSON API's error envelope in the Google-fronted layout. `gcs` is the JSON API dialect. */
 void femu_storage_production_charset(bool gcs, femu_st_answer_t *a, femu_arena_t *arena);
+
+/* The most headers `femu_storage_production_frame` adds: three for the caching, two `Vary`, the origin's `Vary`, the
+ * entity tag, two for the Firebase CORS, `nosniff`, and the three of a reflected origin. */
+#define FEMU_ST_FRAME_MAX_HEADERS 13U
 
 /* `frame`: production's header set and body layout for a covered request shape. Returns `true` when the answer was
  * framed (the caller then stamps no emulator CORS headers over it). */

@@ -800,7 +800,7 @@ bool femu_storage_handle_rules_route(femu_services_t *svc,
                                      femu_slice_t *out_body);
 
 /* Serves one request of the dedicated Storage port. Every path is answered (unknown ones with 501);
- * up to `out_header_cap` response headers are written. The caller applies the control-token check
+ * the response headers are in `arena`, however many there are. The caller applies the control-token check
  * to `PUT /internal/setRules` first. */
 bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, const femu_http1_req_t *req,
                                                 femu_arena_t *arena);
@@ -813,8 +813,7 @@ bool femu_storage_serve_http1(femu_services_t *svc,
                               uint16_t *out_status,
                               const char **out_reason,
                               const char **out_content_type,
-                              femu_http_header_t *out_headers,
-                              size_t out_header_cap,
+                              const femu_http_header_t **out_headers,
                               size_t *out_header_count,
                               femu_slice_t *out_body,
                               bool dedicated_storage_port);

@@ -61,6 +61,7 @@ typedef struct {
   femu_http_header_t *hdrs;
   size_t *hdr_cnt;
   size_t hdr_cap;
+  bool hdr_oom; /* The arena had no room for a header or its value: the answer becomes a 500 (`se_finish_headers`) */
   femu_slice_t *body;
 } se_ctx_t;
 
@@ -78,17 +79,45 @@ static bool se_reply(se_ctx_t *c, uint16_t status, const char *ct, femu_slice_t 
   return true;
 }
 
-static void se_hdr_out(se_ctx_t *c, const char *name_cstr, femu_slice_t val) {
+/* Room for `more` headers after the ones held, in the request arena. */
+static bool se_hdr_reserve(se_ctx_t *c, size_t more) {
+  size_t capacity = femu_storage_header_capacity(*c->hdr_cnt, more, c->hdr_cap, SIZE_MAX / sizeof(femu_http_header_t));
+  if (capacity != 0U && capacity == c->hdr_cap) return true;
+  femu_http_header_t *grown =
+      capacity == 0U ? NULL : (femu_http_header_t *)femu_arena_alloc(c->arena, capacity * sizeof(femu_http_header_t));
+  if (grown == NULL) {
+    c->hdr_oom = true;
+    return false;
+  }
+  if (*c->hdr_cnt > 0U) memcpy(grown, c->hdrs, *c->hdr_cnt * sizeof(femu_http_header_t));
+  c->hdrs = grown;
+  c->hdr_cap = capacity;
+  return true;
+}
+
+static void se_hdr_put(se_ctx_t *c, femu_slice_t name, femu_slice_t val) {
+  if (!se_hdr_reserve(c, 1U)) return;
   size_t at = *c->hdr_cnt;
   size_t next = femu_storage_header_next(at, c->hdr_cap);
   if (at == next) return;
-  c->hdrs[at].name = femu_slice_from_cstr(name_cstr);
+  c->hdrs[at].name = name;
   c->hdrs[at].value = val;
   *c->hdr_cnt = next;
 }
 
+static void se_hdr_out(se_ctx_t *c, const char *name_cstr, femu_slice_t val) {
+  se_hdr_put(c, femu_slice_from_cstr(name_cstr), val);
+}
+
+/* A header whose value was made in the arena. It is never empty, so an empty one is an allocation that failed. */
+static void se_hdr_made(se_ctx_t *c, const char *name_cstr, femu_slice_t val) {
+  if (val.len == 0U) c->hdr_oom = true;
+  else se_hdr_out(c, name_cstr, val);
+}
+
 static bool se_oom(se_ctx_t *c) {
   *c->hdr_cnt = 0U;
+  c->hdr_oom = false;
   return se_reply(c, 500U, SE_CT_JSON,
                   femu_slice_from_cstr("{\"error\":{\"code\":500,\"message\":\"Out of memory\"}}"));
 }
@@ -2199,13 +2228,12 @@ static void se_drop_header(se_ctx_t *c, const char *name) {
 
 /* The completion tag identifies the initial metadata revision. Later revisions have their own entity tags. */
 static void se_multipart_headers(se_ctx_t *c, const se_obj_meta_t *m, uint32_t tag) {
-  se_hdr_out(c, "etag", tag == 2U ? m->mpu_tag : se_etag(c->arena, m));
-  se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s", (int)m->crc32c_b64.len, m->crc32c_b64.ptr));
+  se_hdr_made(c, "etag", tag == 2U ? m->mpu_tag : se_etag(c->arena, m));
+  se_hdr_made(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s", (int)m->crc32c_b64.len, m->crc32c_b64.ptr));
 }
 
 /* `production_media_headers`: the stored encoding and length, the metageneration, the dialect's disposition,
- * validator and checksum spelling, and on the Firebase dialect the custom metadata and the download tokens as
- * `x-goog-meta-*`. */
+ * validator and checksum spelling. */
 static void se_production_media_headers(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style) {
   static const char *const k_dropped[] = {"x-goog-metadatageneration", "content-disposition", "cache-control",
                                           "x-goog-hash", "etag"};
@@ -2240,35 +2268,40 @@ static void se_production_media_headers(se_ctx_t *c, const se_obj_meta_t *m, se_
     (void)femu_sbuf_put_byte(&hex, '"');
     femu_slice_t etag;
     if (femu_sbuf_finish_arena(&hex, &etag)) se_hdr_out(c, "etag", etag);
+    else c->hdr_oom = true;
   } else {
     char etag[40];
     (void)femu_storage_production_etag(m->generation, m->metageneration, etag, sizeof(etag));
-    se_hdr_out(c, "etag", femu_svc_arena_dup(c->arena, femu_slice_from_cstr(etag)));
+    se_hdr_made(c, "etag", femu_svc_arena_dup(c->arena, femu_slice_from_cstr(etag)));
   }
   femu_i128_t created = femu_i128_zero();
   char date[32];
   (void)femu_parse_rfc3339(m->time_created, &created, NULL);
   femu_storage_http_date((int64_t)(femu_i128_to_native(created) / (__int128)1000000000), date);
-  se_hdr_out(c, "last-modified", femu_svc_arena_dup(c->arena, femu_slice_from_cstr(date)));
-  se_hdr_out(c, "x-goog-metageneration", se_fmt(c, "%" PRIu64, m->metageneration));
+  se_hdr_made(c, "last-modified", femu_svc_arena_dup(c->arena, femu_slice_from_cstr(date)));
+  se_hdr_made(c, "x-goog-metageneration", se_fmt(c, "%" PRIu64, m->metageneration));
   se_hdr_out(c, "x-goog-stored-content-encoding",
              m->content_encoding.len > 0U ? m->content_encoding : femu_slice_from_cstr("identity"));
-  se_hdr_out(c, "x-goog-stored-content-length", se_fmt(c, "%" PRIu64, m->size));
+  se_hdr_made(c, "x-goog-stored-content-length", se_fmt(c, "%" PRIu64, m->size));
   if (tag < 2U)
-    se_hdr_out(c, "x-goog-hash",
-               se_fmt(c, "crc32c=%.*s%smd5=%.*s", (int)m->crc32c_b64.len, (const char *)m->crc32c_b64.ptr,
-                      tag == 1U ? ", " : ",", (int)m->md5_b64.len, (const char *)m->md5_b64.ptr));
-  if (style == SE_MEDIA_GCS) {
-    se_hdr_out(c, "vary", femu_slice_from_cstr("Origin, X-Origin"));
-    return;
-  }
-  if (m->download_tokens.len > 0U) se_hdr_out(c, "x-goog-meta-firebasestoragedownloadtokens", m->download_tokens);
+    se_hdr_made(c, "x-goog-hash",
+                se_fmt(c, "crc32c=%.*s%smd5=%.*s", (int)m->crc32c_b64.len, (const char *)m->crc32c_b64.ptr,
+                       tag == 1U ? ", " : ",", (int)m->md5_b64.len, (const char *)m->md5_b64.ptr));
+  if (style == SE_MEDIA_GCS) se_hdr_out(c, "vary", femu_slice_from_cstr("Origin, X-Origin"));
+}
+
+/* The custom metadata as `x-goog-meta-*`, on the Firebase dialect after the download tokens. These come last: their
+ * number is the object's, and the headers a client needs to read the body stand before them. */
+static void se_custom_media_headers(se_ctx_t *c, const se_obj_meta_t *m, bool with_tokens) {
+  if (with_tokens && m->download_tokens.len > 0U)
+    se_hdr_out(c, "x-goog-meta-firebasestoragedownloadtokens", m->download_tokens);
+  if (!se_hdr_reserve(c, m->custom_count)) return;
   for (size_t i = 0U; i < m->custom_count; i++) {
-    const char *name = (const char *)se_fmt(c, "x-goog-meta-%.*s", (int)m->custom[i].key.len,
-                                            (const char *)m->custom[i].key.ptr).ptr;
-    if (name != NULL && femu_storage_header_safe(m->custom[i].key.ptr, m->custom[i].key.len) && femu_storage_header_safe(m->custom[i].val.ptr, m->custom[i].val.len)) {
-      se_hdr_out(c, name, m->custom[i].val);
-    }
+    femu_slice_t key = m->custom[i].key, val = m->custom[i].val;
+    if (!femu_storage_header_safe(key.ptr, key.len) || !femu_storage_header_safe(val.ptr, val.len)) continue;
+    femu_slice_t name = se_fmt(c, "x-goog-meta-%.*s", (int)key.len, (const char *)key.ptr);
+    if (name.len == 0U) c->hdr_oom = true;
+    else se_hdr_put(c, name, val);
   }
 }
 
@@ -2277,9 +2310,10 @@ static void se_production_media_headers(se_ctx_t *c, const se_obj_meta_t *m, se_
 static bool se_firebase_range_not_satisfiable(se_ctx_t *c, const se_obj_meta_t *m, femu_slice_t range_hdr) {
   *c->hdr_cnt = 0U;
   se_hdr_out(c, "accept-ranges", femu_slice_from_cstr("bytes"));
-  se_hdr_out(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m->generation));
+  se_hdr_made(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m->generation));
   se_hdr_out(c, "x-goog-storage-class", se_storage_class(m->storage_class, femu_slice_from_cstr("STANDARD")));
   se_production_media_headers(c, m, SE_MEDIA_FIREBASE);
+  se_custom_media_headers(c, m, true);
   femu_sbuf_t b;
   femu_slice_t asked = trim_ascii_ws(range_hdr), out;
   femu_sbuf_init(&b, c->arena, femu_storage_wire_size(200U, asked.len, 5U, SIZE_MAX));
@@ -2306,7 +2340,7 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
                               : SE_RANGE_NONE;
   uint32_t delivery = femu_storage_media_range(range, style);
   if (delivery == 4U) {
-    se_hdr_out(c, "content-range", se_fmt(c, "bytes */%zu", total));
+    se_hdr_made(c, "content-range", se_fmt(c, "bytes */%zu", total));
     return se_html_text(c, 416U, femu_slice_from_cstr("Request range not satisfiable"));
   }
   if (delivery == 5U) {
@@ -2319,31 +2353,25 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   se_hdr_out(c, "accept-ranges", femu_slice_from_cstr("bytes"));
   se_hdr_out(c, "content-disposition", disposition);
   se_hdr_out(c, "content-encoding", m->content_encoding);
-  if (!m->mpu_tag.len) se_hdr_out(c, "etag", se_etag(c->arena, m));
+  if (!m->mpu_tag.len) se_hdr_made(c, "etag", se_etag(c->arena, m));
   se_hdr_out(c, "cache-control", m->cache_control);
-  se_hdr_out(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m->generation));
-  se_hdr_out(c, "x-goog-metadatageneration", se_fmt(c, "%" PRIu64, m->metageneration));
+  se_hdr_made(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m->generation));
+  se_hdr_made(c, "x-goog-metadatageneration", se_fmt(c, "%" PRIu64, m->metageneration));
   se_hdr_out(c, "x-goog-storage-class", se_storage_class(m->storage_class, femu_slice_from_cstr("STANDARD")));
   if (!m->mpu_tag.len)
-    se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s,md5=%.*s", (int)m->crc32c_b64.len,
-                                        (const char *)m->crc32c_b64.ptr, (int)m->md5_b64.len,
-                                        (const char *)m->md5_b64.ptr));
-  const char *ct = (const char *)se_fmt(c, "%.*s", (int)m->content_type.len, (const char *)m->content_type.ptr).ptr;
+    se_hdr_made(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s,md5=%.*s", (int)m->crc32c_b64.len,
+                                         (const char *)m->crc32c_b64.ptr, (int)m->md5_b64.len,
+                                         (const char *)m->md5_b64.ptr));
+  femu_slice_t ct_text = se_fmt(c, "%.*s", (int)m->content_type.len, (const char *)m->content_type.ptr);
+  if (ct_text.len != m->content_type.len) return se_oom(c);
+  const char *ct = (const char *)ct_text.ptr;
   bool formatted = ct != NULL && ct[0] != '\0';
   uint32_t type = femu_storage_media_type(m->content_type.len, formatted,
                                          formatted && femu_storage_header_safe(m->content_type.ptr, m->content_type.len));
   if (type == 1U) ct = "application/octet-stream";
   if (style != SE_MEDIA_EMULATOR) se_production_media_headers(c, m, style);
-  else if (m->mpu_tag.len) {
-    se_multipart_headers(c, m, femu_storage_media_tag(style, m->mpu_tag.len, m->metageneration));
-    for (size_t i = 0; i < m->custom_count; i++) {
-      femu_slice_t key = m->custom[i].key;
-      if (femu_storage_header_safe(key.ptr, key.len) && femu_storage_header_safe(m->custom[i].val.ptr, m->custom[i].val.len)) {
-        const char *header = (const char *)se_fmt(c, "x-goog-meta-%.*s", (int)key.len, key.ptr).ptr;
-        if (header != NULL) se_hdr_out(c, header, m->custom[i].val);
-      }
-    }
-  }
+  else if (m->mpu_tag.len) se_multipart_headers(c, m, femu_storage_media_tag(style, m->mpu_tag.len, m->metageneration));
+  bool custom = style == SE_MEDIA_FIREBASE || (style == SE_MEDIA_EMULATOR && m->mpu_tag.len != 0U);
   if (type == 0U) {
     /* The wire formatter omits an empty primary Content-Type. Extra headers preserve it on 200 and 206. */
     se_hdr_out(c, "Content-Type", m->content_type);
@@ -2359,7 +2387,8 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   if (delivery == 1U || delivery == 2U) {
     /* The JSON API's partial answers carry no checksum of the whole object; the Firebase dialect keeps it. */
     if (delivery == 2U) se_drop_header(c, "x-goog-hash");
-    se_hdr_out(c, "content-range", se_fmt(c, "bytes %" PRIu64 "-%" PRIu64 "/%zu", start, end, total));
+    se_hdr_made(c, "content-range", se_fmt(c, "bytes %" PRIu64 "-%" PRIu64 "/%zu", start, end, total));
+    if (custom) se_custom_media_headers(c, m, style == SE_MEDIA_FIREBASE);
     size_t length = (size_t)femu_storage_media_extent(total, start, end);
     if (m->blob != NULL) {
       if (!se_blob_read(m->blob, (size_t)start, length, c->arena, &bytes)) return se_oom(c);
@@ -2368,6 +2397,7 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
     }
     return se_reply(c, 206U, ct, bytes);
   }
+  if (custom) se_custom_media_headers(c, m, style == SE_MEDIA_FIREBASE);
   if (m->blob != NULL && !se_blob_read(m->blob, 0U, total, c->arena, &bytes)) return se_oom(c);
   return se_reply(c, 200U, ct, bytes);
 }

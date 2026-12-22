@@ -49,7 +49,7 @@ static bool ms_fd_closed(int fd) {
 
 static size_t ms_active_conns(const femu_server_t *srv) {
   size_t n = 0U;
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
+  for (size_t i = 0U; i < srv->max_conns; i++) {
     if (srv->conns[i].active) n++;
   }
   return n;

@@ -120,7 +120,7 @@ static uint16_t a4_send(a4_env_t *a, const char *host, const char *method, const
   req.header_count = n;
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
-  CHECK(femu_storage_serve_http1(&a->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a->now, 0U),
+  CHECK(femu_test_storage_serve(&a->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a->now, 0U),
                                  &a->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   CHECK(reason != NULL);
   return g_s2.status;
@@ -1063,7 +1063,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_header_contract(void) {
     req.header_count = 3U;
     const char *reason = NULL;
     memset(&g_s2, 0, sizeof(g_s2));
-    CHECK(femu_storage_serve_http1(&a.e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a.now, 0U),
+    CHECK(femu_test_storage_serve(&a.e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a.now, 0U),
                                    &a.e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
     CHECK(a4_refused(&a, "APP_CHECK_INVALID"));
   }
@@ -1190,7 +1190,7 @@ static uint16_t a4_send_bytes(a4_env_t *a, const char *method, const char *targe
   req.header_count = count;
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
-  CHECK(femu_storage_serve_http1(&a->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a->now, 0U),
+  CHECK(femu_test_storage_serve(&a->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(a->now, 0U),
                                  &a->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   return g_s2.status;
 }

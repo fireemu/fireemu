@@ -795,7 +795,7 @@ static void fn100_svc_test_storage_restore_and_spill(void) {
   femu_http_header_t out_hdrs[16];
   size_t out_hcnt = 0U;
   femu_slice_t out_body = femu_slice_from_bytes(NULL, 0U);
-  CHECK(femu_storage_serve_http1(&e.svc, &req, proj, now, &e.arena, &status, &reason, &ct,
+  CHECK(femu_test_storage_serve(&e.svc, &req, proj, now, &e.arena, &status, &reason, &ct,
                                  out_hdrs, 16U, &out_hcnt, &out_body, true));
   CHECK(status == 403U);
 
@@ -814,7 +814,7 @@ static void fn100_svc_test_storage_restore_and_spill(void) {
   req.header_count = 2U;
   out_hcnt = 0U;
   status = 0U;
-  CHECK(femu_storage_serve_http1(&e.svc, &req, proj, now, &e.arena, &status, &reason, &ct,
+  CHECK(femu_test_storage_serve(&e.svc, &req, proj, now, &e.arena, &status, &reason, &ct,
                                  out_hdrs, 16U, &out_hcnt, &out_body, true));
   if (status == 200U) {
     femu_slice_t loc = femu_slice_from_bytes(NULL, 0U);
@@ -839,7 +839,7 @@ static void fn100_svc_test_storage_restore_and_spill(void) {
       req.body = femu_slice_from_cstr("0123456789");
       out_hcnt = 0U;
       status = 0U;
-      CHECK(femu_storage_serve_http1(&e.svc, &req, proj, now, &e.arena, &status, &reason, &ct,
+      CHECK(femu_test_storage_serve(&e.svc, &req, proj, now, &e.arena, &status, &reason, &ct,
                                      out_hdrs, 16U, &out_hcnt, &out_body, true));
       CHECK(status == 503U);
     }

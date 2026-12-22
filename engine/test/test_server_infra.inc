@@ -35,6 +35,9 @@
   X(test_server_infra_last_slots)          \
   X(test_server_infra_grpc_send_peer_reset) \
   X(test_server_infra_h2_reset_full_queue) \
+  X(test_server_infra_h2_drop_while_notifying) \
+  X(test_server_infra_h2_clear_full_queue) \
+  X(test_server_infra_large_upload_evicted) \
   X(test_server_infra_http1_413_drain)     \
   X(test_server_infra_http1_pipeline_offset)
 
@@ -1256,7 +1259,7 @@ static void test_server_infra_fault_engine(void) {
   uint16_t status;
   size_t count;
   femu_slice_t body;
-  CHECK(femu_storage_serve_http1(svc, &read, project, (femu_i128_t){0}, &srv->scratch_arena, &status, &reason,
+  CHECK(femu_test_storage_serve(svc, &read, project, (femu_i128_t){0}, &srv->scratch_arena, &status, &reason,
                                  &ct, headers, 32, &count, &body, true));
   CHECK(status == 429);
   for (unsigned i = 0; i < 1001; i++) {
@@ -2914,6 +2917,135 @@ static FEMU_TEST_NOINLINE void test_server_infra_h2_reset_full_queue(void) {
     CHECK(!c->active && c->h2_streams == NULL);
     CHECK(g_si.closes == 1 && g_si.ended == g_si.opened && g_si.ended_cancelled == g_si.opened);
     close(fd);
+    femu_server_destroy(&srv);
+  }
+}
+
+/* The first connection with at least `streams` open HTTP/2 streams, once their headers are in (NULL if none). */
+static femu_conn_t *si_h2_conn_with_streams(femu_server_t *srv, size_t streams) {
+  for (int i = 0; i < 200; i++) {
+    for (size_t k = 0U; k < srv->max_conns; k++) {
+      femu_conn_t *c = &srv->conns[k];
+      size_t open = 0U;
+      for (size_t s = 0U; c->active && s < c->h2_stream_slots; s++) open += c->h2_streams[s].active && c->h2_streams[s].headers_done;
+      if (open >= streams) return c;
+    }
+    (void)femu_server_step(srv, 1);
+  }
+  return NULL;
+}
+
+/* A message of a Write stream whose commit is announced to a Listen stream of the same connection, where a fault plan
+ * drops the connection: the loop over the Write stream's input ends on a connection that is already closed and freed, and
+ * reads nothing of it. A later connection is served. */
+static FEMU_TEST_NOINLINE void test_server_infra_h2_drop_while_notifying(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static fws_rx_t rx;
+  uint8_t token[16], documents[128], target[160], request[256];
+  int fd = fws_open(&srv, srv.bound_firestore_port, &rx, token);
+  m5_h2_open_grpc_stream(fd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
+  size_t n = m5_pb_cstr(documents, 2U, FSW_NAME "/tx/watched");
+  size_t tn = m5_pb_bytes(target, 3U, documents, n);
+  tn += m5_pb_varint_field(target + tn, 5U, 7ULL);
+  n = m5_pb_cstr(request, 1U, "projects/demo-txw/databases/(default)");
+  n += m5_pb_bytes(request + n, 2U, target, tn);
+  m5_h2_send_grpc_msg(fd, &srv, 3U, request, n, false);
+  fws_pump(&srv, fd, &rx, 3U, 2U, 2000);
+  femu_conn_t *c = si_h2_conn_with_streams(&srv, 2U);
+  CHECK(c != NULL);
+  si_fault_request(&srv, "PUT", "{\"rules\":[{\"match\":{\"operation\":\"firestore.read\"},"
+                   "\"action\":{\"type\":\"dropConnection\"}}]}");
+  fws_send_set(&srv, fd, "tx/watched", 1, token, false);
+  for (int i = 0; i < 200 && c->active; i++) (void)femu_server_step(&srv, 1);
+  CHECK(!c->active && c->h2_streams == NULL);
+  close(fd);
+  si_fault_request(&srv, "DELETE", "");
+  fd = fws_open(&srv, srv.bound_firestore_port, &rx, token);
+  CHECK(fws_doc_has(&srv, srv.bound_firestore_port, "tx/watched", "\"integerValue\":\"1\""));
+  close(fd);
+  femu_server_destroy(&srv);
+}
+
+/* Clearing the documents over HTTP/2 REST ends the sibling Write stream first. Its trailers do not fit the full output
+ * queue, which closes the connection and frees the request being answered: no reply is made from its `Origin`. */
+static FEMU_TEST_NOINLINE void test_server_infra_h2_clear_full_queue(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static fws_rx_t rx;
+  uint8_t token[16], out[1024];
+  int fd = fws_open(&srv, srv.bound_firestore_port, &rx, token);
+  fws_send_set(&srv, fd, "tx/cleared", 1, token, false);
+  fws_pump(&srv, fd, &rx, 1U, 2U, 2000);
+  femu_conn_t *c = si_h2_conn_with_streams(&srv, 1U);
+  CHECK(c != NULL);
+  int small = 65536;
+  CHECK(setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+  CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0);
+  size_t n = ms_h2_rest_req(out, 3U, "DELETE", "/emulator/v1/projects/demo-txw/databases/(default)/documents", NULL, NULL,
+                            "http://localhost:3000", NULL, NULL, 0U);
+  CHECK(write(fd, out, n) == (ssize_t)n);
+  struct pollfd arrived = {.fd = c->fd, .events = POLLIN};
+  CHECK(poll(&arrived, 1U, 5000) == 1);
+  si_fill_queue(&srv, c);
+  for (int i = 0; i < 200 && c->active; i++) (void)femu_server_step(&srv, 1);
+  CHECK(!c->active && c->h2_streams == NULL);
+  close(fd);
+  CHECK(!fws_doc_has(&srv, srv.bound_firestore_port, "tx/cleared", "\"integerValue\""));
+  femu_server_destroy(&srv);
+}
+
+/* The table is full of kept-alive Storage connections whose large receive buffer was freed with their upload. They are
+ * idle, so the longest idle one makes room; a connection that has not sent a byte yet is never taken. */
+static FEMU_TEST_NOINLINE void test_server_infra_large_upload_evicted(void) {
+  enum { TABLE = 2, BODY = 70000 };
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.storage_port_enabled = true;
+  cfg.max_conns = TABLE;
+  static char body[BODY + 1];
+  memset(body, 'u', BODY);
+  static uint8_t resp[8192];
+  for (int fresh = 0; fresh < 2; fresh++) {
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+    int held[TABLE];
+    uint64_t gens[TABLE];
+    for (int i = 0; i < TABLE; i++) {
+      held[i] = m7_connect_loopback(srv.bound_storage_port);
+      for (int k = 0; k < 200 && !srv.conns[i].active; k++) (void)femu_server_step(&srv, 1);
+      CHECK(srv.conns[i].active);
+      gens[i] = srv.conns[i].gen;
+      if (fresh && i == 0) continue;
+      char head[256];
+      int n = snprintf(head, sizeof(head),
+                       "POST /upload/storage/v1/b/demo-test.appspot.com/o?uploadType=media&name=u%d HTTP/1.1\r\n"
+                       "Host: 127.0.0.1\r\nAuthorization: Bearer owner\r\nContent-Length: %d\r\n\r\n", i, (int)BODY);
+      m7_send_all(&srv, held[i], head, (size_t)n);
+      m7_send_all(&srv, held[i], body, BODY);
+      CHECK(m7_keepalive_read_one_http_resp(&srv, held[i], resp, sizeof(resp)) > 0U);
+      CHECK(strstr((const char *)resp, "200 OK") != NULL);
+      CHECK(srv.conns[i].active && srv.conns[i].rbuf == NULL && srv.conns[i].rlen == 0U);
+      (void)poll(NULL, 0U, 5); /* The next connection is active later on the millisecond clock. */
+    }
+    int next = m7_connect_loopback(srv.bound_storage_port);
+    static const char k_read[] = "GET /storage/v1/b/demo-test.appspot.com/o/u1 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                 "Authorization: Bearer owner\r\n\r\n";
+    m7_send_all(&srv, next, k_read, sizeof(k_read) - 1U);
+    CHECK(m7_keepalive_read_one_http_resp(&srv, next, resp, sizeof(resp)) > 0U);
+    CHECK(strstr((const char *)resp, "200 OK") != NULL);
+    CHECK(ms_active_conns(&srv) == TABLE);
+    int kept = fresh ? 0 : 1;
+    CHECK(srv.conns[kept].gen == gens[kept] && srv.conns[1 - kept].gen != gens[1 - kept]);
+    close(next);
+    for (int i = 0; i < TABLE; i++) close(held[i]);
     femu_server_destroy(&srv);
   }
 }
