@@ -211,8 +211,10 @@ class BenchmarkWorkflowTests(unittest.TestCase):
                 self.assertIn(key,listed,use);self.assertIn(key,locked,use)
             self.assertNotIn('actions/checkout@v4','\n'.join(sorted(listed-locked)))
             self.assertNotIn('persist-credentials: true',workflow)
-            channel=re.search(r'^channel = "([^"]+)"$',(Path(__file__).resolve().parents[2]/'rust-toolchain.toml').read_text(),re.M).group(1)
-            self.assertIn(f"RUSTUP_TOOLCHAIN: '{channel}'",workflow)
+            toolchain = Path(__file__).resolve().parents[2] / "rust-toolchain.toml"
+            if toolchain.exists():
+                channel = re.search(r'^channel = "([^"]+)"$', toolchain.read_text(), re.M).group(1)
+                self.assertIn(f"RUSTUP_TOOLCHAIN: '{channel}'", workflow)
             self.assertIn("role: ${{ fromJSON(inputs.baseline_commit != '' && '[\"candidate\",\"baseline\"]' || '[\"candidate\"]') }}",workflow)
             for step in ['Validate baseline source pin','Verify source-bound benchmark binaries','Build release-equivalent UI assets and optimized daemon (not timed)','Paired measurements, sequential on this single runner']:
                 self.assertNotIn('${{',self.step(step))

@@ -558,7 +558,7 @@
 .lp-perf-cards {
 	margin: 0;
 	display: grid;
-	grid-template-columns: repeat(3, minmax(0, 1fr));
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
 	gap: 1px;
 	background: var(--fe-border);
 	border: 1px solid var(--fe-border);

@@ -416,7 +416,8 @@ def metadata(args,c):
           'binary_sha256':sha(args.fireemu),'binary_version':capture([args.fireemu,'--version']),
           'firebase_version':None if args.baseline_fireemu else capture([shutil.which('node'),args.firebase_cli,'--version']),
           'conformance_lock_sha256':sha(root/'conformance/pnpm-lock.yaml'),
-          'cargo_lock_sha256':sha(root/'Cargo.lock'),
+          'binaryBytes':Path(args.fireemu).stat().st_size,
+          'engine_makefile_sha256':sha(root/'engine/Makefile'),
           'harness_sha256':{str(p.relative_to(HERE)):sha(p) for p in sorted(HERE.glob('*')) if p.suffix in ['.py','.mjs','.json','.c']},
           'exec_helper_sha256':sha(ensure_launcher()),'exec_helper_accounting':'included in cgroup peak, no persistent supervisor in engine cgroup',
           'sampling_interval_ms':args.sample_ms,'recovery_seconds':args.recovery_seconds}

@@ -336,6 +336,14 @@ const resources = [
 							</div>
 						))
 					}
+					{bench.headline.binarySizeMiB !== undefined && (
+						<div class="lp-perf-card">
+							<dt class="lp-perf-label">{t('landing.perf.binarySize.label')}</dt>
+							<dd class="lp-perf-stat">
+								<span class="lp-perf-figure">{formatMetricValue(bench.headline.binarySizeMiB, 'MiB')}</span>
+							</dd>
+						</div>
+					)}
 				</dl>
 				<p class="lp-perf-caption">
 					<Fragment set:html={perfCaption} />
