@@ -8,6 +8,23 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.10] - 2026-12-22
+
+### Added
+
+- `functions.allowLocalhostOrigins` (`fireemu.toml` / `fireemu.json`, default `false`) and `FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS` to extend Functions CORS allowlists with exact loopback origins (`localhost`, `127.0.0.1`, `[::1]`) under `strict` without overriding `cors: false`, plus a one-time `stderr` hint when a loopback origin is refused by a function's CORS allowlist.
+- Binary size metric support in the benchmark harness (`tools/bench/`) and landing page (`site/`, all 6 locales).
+
+### Changed
+
+- Removed legacy Rust crates, Cargo manifests, and Rust-only verification workflows from `v1-rc` (preserved on the `legacy/rust-v0` branch), relocated `capabilities.json` to `spec/capabilities.json` and runner fixtures to `tools/runner-fixtures/`, switched Nix `flake.nix` to an offline C11 build, updated licenses/SBOM and `0.x` `legacy-v0` npm dist-tag protection, updated documentation and GH Pages guides for C11, and sped up CI by sharing the prebuilt daemon artifact across smoke/package/UI jobs with Playwright/pnpm caching.
+
+### Fixed
+
+- `functions.passthroughEnv`: suppress the false `is not implemented by femu_cli and is ignored` startup note when `functions.passthroughEnv` is configured.
+- Cloud Functions discovery: detect repository checkouts using C11 project markers instead of `Cargo.toml`.
+- Realtime Database Rules regex: guard two NULL-pointer offset calculations found during C11 fuzz-replay verification.
+
 ## [1.0.0-rc.9] - 2026-12-22
 
 ### Added
