@@ -9,6 +9,8 @@
   X(test_rtdb_lp_port) \
   X(test_rtdb_ws_port) \
   X(test_rtdb_ws_reset_cascade) \
+  X(test_rtdb_ws_session_cascade) \
+  X(test_rtdb_7_delete_scope) \
   X(test_rtdb_ws_protocol) \
   X(test_rtdb_7_initial_stream) \
   X(test_rtdb_7_initial_stream_memory) \
@@ -1871,6 +1873,79 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_reset_cascade(void) {
     femu_rtdb_snapshot_destroy(snap);
     femu_server_destroy(&srv);
   }
+}
+
+/* Creating a session closes the sockets already on its namespace, with the same cascade. The answer still repeats the
+ * project, the name and the buckets as they were sent. */
+static FEMU_TEST_NOINLINE void test_rtdb_ws_session_cascade(void) {
+  static const char k_listen[] = "{\"t\":\"d\",\"d\":{\"r\":1,\"a\":\"q\",\"b\":{\"p\":\"/w\",\"h\":\"\"}}}";
+  static const char k_disconnect[] = "{\"t\":\"d\",\"d\":{\"r\":1,\"a\":\"o\",\"b\":{\"p\":\"/w\",\"d\":\"left\"}}}";
+  static const char k_body[] = "{\"project\":\"demo-test\",\"name\":\"w\\u006frld\",\"buckets\":[\"zz-b\\u0075cket\",\"aa-bucket\",\"zz-bucket\"]}";
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-main";
+  cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled = true;
+  cfg.product_ports[FEMU_PRODUCT_DATABASE].ops = &femu_rtdb_product_ops;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  femu_conn_ref_t listener, writer;
+  int listener_fd = rt_ws_dial(&srv, k_listen, &listener);
+  int writer_fd = rt_ws_dial(&srv, k_disconnect, &writer);
+  si_peer_reset(&srv, listener.index, listener_fd);
+  char req[1024], response[4096];
+  int n = snprintf(req, sizeof(req), "POST /v1/sessions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n"
+                   "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   srv.control_token, sizeof(k_body) - 1U, k_body);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  size_t got = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, (uint8_t *)response, sizeof(response) - 1U);
+  CHECK(got < sizeof(response));
+  response[got] = '\0';
+  if (strstr(response, "{\"buckets\":[\"zz-bucket\",\"aa-bucket\",\"zz-bucket\"],\"created\":true,\"name\":\"world\",\"project\":\"demo-test\"}") == NULL) {
+    fprintf(stderr, "%s\n", response);
+    CHECK(false);
+  }
+  CHECK(femu_product_port_conn_count(&srv, FEMU_PRODUCT_DATABASE) == 0U);
+  close(writer_fd);
+  femu_server_destroy(&srv);
+}
+
+/* A project may be named like another project's default namespace. Deleting it takes its own default namespace, not the
+ * other project's, with its data and its rules. */
+static FEMU_TEST_NOINLINE void test_rtdb_7_delete_scope(void) {
+  static const char k_rules[] = "{\"rules\":{\".read\":\"auth == null\",\".write\":false}}";
+  femu_server_t srv;
+  femu_profile_t p;
+  rt5_daemon(&srv, &p, FEMU_PROFILE_EMULATOR, false, false);
+  void *ctx = srv.product_ctx[FEMU_PRODUCT_DATABASE];
+  femu_rtdb_db_t *db = femu_rtdb_server_db(ctx);
+#define RT7_ONE "?ns=demo-one-default-rtdb"
+#define RT7_LONG "?ns=demo-one-default-rtdb-default-rtdb"
+#define RT7_BARE "?ns=demo-one"
+  static const char *const k_ns[] = {RT7_ONE, RT7_LONG, RT7_BARE};
+  char target[128];
+  for (size_t i = 0U; i < 3U; i++) {
+    snprintf(target, sizeof(target), "/.settings/rules.json%s", k_ns[i]);
+    CHECK(rt5_do(db, "PUT", target, RT5_OWNER, k_rules) == 200U);
+    snprintf(target, sizeof(target), "/w.json%s", k_ns[i]);
+    CHECK(rt5_do(db, "PUT", target, RT5_OWNER, "1") == 200U);
+  }
+  femu_rtdb_server_reset_scope(ctx, femu_slice_from_cstr("demo-one-default-rtdb"), true);
+  CHECK(rt5_do(db, "GET", "/w.json" RT7_LONG, RT5_OWNER, NULL) == 200U && rt5_body_is("null"));
+  CHECK(rt5_do(db, "PUT", "/w.json" RT7_LONG, NULL, "2") == 200U);
+  CHECK(rt5_do(db, "GET", "/w.json" RT7_ONE, RT5_OWNER, NULL) == 200U && rt5_body_is("1"));
+  CHECK(rt5_do(db, "PUT", "/w.json" RT7_ONE, NULL, "2") == 401U);
+  CHECK(rt5_do(db, "GET", "/w.json" RT7_BARE, RT5_OWNER, NULL) == 200U && rt5_body_is("1"));
+  femu_rtdb_server_reset_scope(ctx, femu_slice_from_cstr("demo-one"), true);
+  static const char *const k_deleted[] = {RT7_ONE, RT7_BARE};
+  for (size_t i = 0U; i < 2U; i++) {
+    snprintf(target, sizeof(target), "/w.json%s", k_deleted[i]);
+    CHECK(rt5_do(db, "GET", target, RT5_OWNER, NULL) == 200U && rt5_body_is("null"));
+    CHECK(rt5_do(db, "PUT", target, NULL, "2") == 200U);
+  }
+#undef RT7_ONE
+#undef RT7_LONG
+#undef RT7_BARE
+  femu_server_destroy(&srv);
 }
 
 static femu_rtdb_ws_t *rt_ws_open_test(femu_rtdb_db_t *db, rt_ws_log_t *log) {

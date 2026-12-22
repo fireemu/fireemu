@@ -228,6 +228,15 @@ static inline uint32_t femu_storage_token_path(bool signs, bool strict, bool all
   return strict ? 2U : 1U;
 }
 
+/* What a mock token does after the tenant route: 0 it is read as the mock user, 1 it is refused, 2 it is verified against
+ * its own project, which only a refused token of another project is while cross-project tokens are allowed. */
+static inline uint32_t femu_storage_mock_route(bool routed, bool allow_cross, bool other_project)
+  _ensures(return == (routed ? 0 : allow_cross && other_project ? 2 : 1))
+{
+  if (routed) return 0U;
+  return allow_cross && other_project ? 2U : 1U;
+}
+
 /* Anonymous fallback after a decoding failure follows the recorded nonempty, dot-free Firebase case under strict. */
 static inline bool femu_storage_anonymous(bool strict, bool firebase, size_t len, bool has_dot)
   _ensures(return == (!strict || (firebase && len > 0 && !has_dot)))

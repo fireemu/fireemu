@@ -5614,9 +5614,10 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
         /* Mutations/deletions or target/DB mismatch: emit RESET so the client synchronizes. */
         emit_reset_first = true;
       }
-    } else if (resume == FEMU_FS_LISTEN_READ_TIME) {
-      emit_reset_first = true;
     }
+    /* The view at an earlier read time is not kept: RESET makes the client replace what it holds, including documents
+     * deleted since then. */
+    if (resume == FEMU_FS_LISTEN_READ_TIME) emit_reset_first = true;
 
     bool ok_frames = encode_listen_target_change_frame(
         &wire, arena, 1U /* ADD */, &tid, 1U, false, 0U, NULL, femu_slice_from_bytes(NULL, 0U), false, read_ts);

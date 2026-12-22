@@ -120,6 +120,16 @@ bool femu_bearer_is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena) {
          femu_auth_text_is(raw.ptr, raw.len, (const uint8_t *)kSdkMockHeader, sizeof(kSdkMockHeader) - 1U);
 }
 
+bool femu_bearer_names_other_project(const femu_services_t *svc, femu_slice_t token, femu_slice_t project, femu_arena_t *arena) {
+  femu_bearer_result_t decoded;
+  femu_bearer_verdict_t verdict = femu_bearer_session_signs(svc) ? femu_bearer_decode(svc, token, arena, &decoded)
+                                                                 : femu_bearer_decode_unsigned(token, arena, &decoded);
+  if (verdict != FEMU_BEARER_OK) return false;
+  const femu_json_val_t *aud = bearer_string(&decoded.claims, "aud");
+  return aud != NULL && aud->u.str_val.len > 0U &&
+         !femu_auth_text_is(aud->u.str_val.ptr, aud->u.str_val.len, project.ptr, project.len);
+}
+
 /* The `firebase.tenant` claim when it is a string (`NULL` when absent or of another kind). */
 static const femu_json_val_t *bearer_tenant_claim(const femu_json_val_t *claims) {
   const femu_json_val_t *fb = femu_json_object_get(claims, femu_slice_from_cstr("firebase"));

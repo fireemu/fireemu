@@ -2016,7 +2016,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                out_status, out_reason, out_content_type, out_body);
     }
     if (starter == 2U) {
-      if (!femu_auth_extract_bearer(svc, saved_hdr, now, arena, &eff_auth, &eff_admin)) {
+      if (!femu_auth_extract_storage_bearer(svc, saved_hdr, now, arena, &eff_auth, &eff_admin)) {
         return femu_services_reply_svc_err(
             FEMU_SVC_ERR_UNAUTHENTICATED, arena, out_status, out_reason, out_content_type, out_body);
       }

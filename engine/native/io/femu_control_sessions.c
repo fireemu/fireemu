@@ -590,6 +590,29 @@ static void reset_rtdb_scope(femu_server_t *srv, femu_slice_t project, bool dele
   }
 }
 
+enum { SESSION_ANSWER_PROJECT, SESSION_ANSWER_NAME, SESSION_ANSWER_BUCKETS };
+
+/* The project, the name and the buckets of `request` in one block of their own, or NULL without memory. Closing a
+ * connection can recycle the arena that holds the request. */
+static femu_slice_t *copy_session_answer(const femu_session_request_t *request) {
+  size_t count = SESSION_ANSWER_BUCKETS + request->bucket_count;
+  femu_slice_t name = request->has_name ? request->name : request->project;
+  size_t size = femu_u64_sat_add(count * sizeof(femu_slice_t), femu_u64_sat_add(request->project.len, name.len));
+  for (size_t i = 0U; i < request->bucket_count; i++) size = femu_u64_sat_add(size, request->buckets[i].len);
+  femu_slice_t *copy = (femu_slice_t *)malloc(size);
+  if (copy == NULL) return NULL;
+  uint8_t *at = (uint8_t *)(copy + count);
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t from = i == SESSION_ANSWER_PROJECT ? request->project
+                        : i == SESSION_ANSWER_NAME  ? name
+                                                    : request->buckets[i - SESSION_ANSWER_BUCKETS];
+    if (from.len > 0U) memcpy(at, from.ptr, from.len);
+    copy[i] = femu_slice_from_bytes(at, from.len);
+    at += from.len;
+  }
+  return copy;
+}
+
 static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
                            femu_session_registry_t *reg) {
   femu_arena_t *arena = &srv->scratch_arena;
@@ -617,29 +640,38 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
       !read_string_list(arena, body, "apiKeys", &request.api_keys, &request.api_key_is_string, &request.api_key_count)) {
     return route_error(srv, reply, 500U, "INTERNAL");
   }
+  femu_slice_t *answer = copy_session_answer(&request);
+  if (answer == NULL) return route_error(srv, reply, 500U, "INTERNAL");
   char message[512];
   uint16_t status = sessions_add(reg, &request, &srv->services, message, sizeof(message));
-  if (status != 200U) return route_error(srv, reply, status, message);
-  femu_ps_port_reset_scope(srv, &request.project);
-  reset_rtdb_scope(srv, request.project, false);
+  if (status != 200U) {
+    free(answer);
+    return route_error(srv, reply, status, message);
+  }
+  const size_t bucket_count = request.bucket_count;
+  const femu_slice_t created = answer[SESSION_ANSWER_PROJECT], session = answer[SESSION_ANSWER_NAME];
+  const femu_slice_t *buckets = answer + SESSION_ANSWER_BUCKETS;
+  /* From here on only `answer` is read: these close connections. */
+  femu_ps_port_reset_scope(srv, &created);
+  reset_rtdb_scope(srv, created, false);
   reply->notify_listeners = true;
   /* The answer repeats `buckets` as they were sent (order and repeats), the registry keeps the set. */
   size_t cap = 96U + 2U * (FEMU_SESSION_ID_MAX + 1U);
-  for (size_t i = 0U; i < request.bucket_count; i++) cap = femu_u64_sat_add(cap, request.buckets[i].len + 3U);
-  femu_slice_t session = request.has_name ? request.name : request.project;
+  for (size_t i = 0U; i < bucket_count; i++) cap = femu_u64_sat_add(cap, buckets[i].len + 3U);
   out_t o;
   (void)out_init(&o, arena, cap);
   out_puts(&o, "{\"buckets\":[");
-  for (size_t i = 0U; i < request.bucket_count; i++) {
+  for (size_t i = 0U; i < bucket_count; i++) {
     out_puts(&o, i == 0U ? "\"" : ",\"");
-    out_put(&o, (const char *)request.buckets[i].ptr, request.buckets[i].len);
+    out_put(&o, (const char *)buckets[i].ptr, buckets[i].len);
     out_puts(&o, "\"");
   }
   out_puts(&o, "],\"created\":true,\"name\":\"");
   out_put(&o, (const char *)session.ptr, session.len);
   out_puts(&o, "\",\"project\":\"");
-  out_put(&o, (const char *)request.project.ptr, request.project.len);
+  out_put(&o, (const char *)created.ptr, created.len);
   out_puts(&o, "\"}");
+  free(answer);
   return route_reply(reply, 200U, &o);
 }
 
