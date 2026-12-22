@@ -261,14 +261,18 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
     fn_db_puts(&ce, ",\"document\":");
     fn_db_put_json_str(&ce, rel_path, rel_len);
     if (def->fs_with_auth_context) {
-      uint32_t author = femu_fn_rt_write_author(auth_opt && auth_opt->present, auth_opt ? auth_opt->uid.len : 0U, is_admin_bypass);
-      if (author == 1U) {
-        fn_db_puts(&ce, ",\"authtype\":\"api_key\",\"authid\":");
-        fn_db_put_json_str(&ce, (const char *)auth_opt->uid.ptr, auth_opt->uid.len);
-      } else if (author == 2U) {
-        fn_db_puts(&ce, ",\"authtype\":\"unknown\",\"authid\":\"owner\"");
+      if (!rt_strict(rt)) {
+        fn_db_puts(&ce, ",\"authtype\":\"unknown\",\"authid\":\"fake-auth-id@gmail.com\"");
       } else {
-        fn_db_puts(&ce, ",\"authtype\":\"unauthenticated\"");
+        uint32_t author = femu_fn_rt_write_author(auth_opt && auth_opt->present, auth_opt ? auth_opt->uid.len : 0U, is_admin_bypass);
+        if (author == 1U) {
+          fn_db_puts(&ce, ",\"authtype\":\"api_key\",\"authid\":");
+          fn_db_put_json_str(&ce, (const char *)auth_opt->uid.ptr, auth_opt->uid.len);
+        } else if (author == 2U) {
+          fn_db_puts(&ce, ",\"authtype\":\"unknown\",\"authid\":\"owner\"");
+        } else {
+          fn_db_puts(&ce, ",\"authtype\":\"unauthenticated\"");
+        }
       }
     }
 

@@ -8,7 +8,9 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
-## [1.0.0-rc.10] - 2026-12-22
+## [1.0.0] - 2026-12-23
+
+First general-availability release of the single-binary C11 engine (replacing the 0.x Rust implementation, which remains archived on the `legacy/rust-v0` branch). Includes all additions and fixes from `1.0.0-rc.1` through `1.0.0-rc.9`, plus the changes below.
 
 ### Added
 
@@ -17,13 +19,15 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Changed
 
-- Removed legacy Rust crates, Cargo manifests, and Rust-only verification workflows from `v1-rc` (preserved on the `legacy/rust-v0` branch), relocated `capabilities.json` to `spec/capabilities.json` and runner fixtures to `tools/runner-fixtures/`, switched Nix `flake.nix` to an offline C11 build, updated licenses/SBOM and `0.x` `legacy-v0` npm dist-tag protection, updated documentation and GH Pages guides for C11, and sped up CI by sharing the prebuilt daemon artifact across smoke/package/UI jobs with Playwright/pnpm caching.
+- Promoted the C11 engine to `main` and removed legacy Rust crates, Cargo manifests, and Rust-only verification workflows (preserved on `legacy/rust-v0`), relocated `capabilities.json` to `spec/capabilities.json` and runner fixtures to `tools/runner-fixtures/`, switched Nix `flake.nix` to an offline C11 build, updated licenses/SBOM and `0.x` `legacy-v0` npm dist-tag protection, updated documentation and GH Pages guides for C11, and sped up CI by sharing the prebuilt daemon artifact across smoke/package/UI jobs with Playwright/pnpm caching.
 
 ### Fixed
 
 - `functions.passthroughEnv`: suppress the false `is not implemented by femu_cli and is ignored` startup note when `functions.passthroughEnv` is configured.
+- Cloud Functions (`v1` Firestore triggers): populate `context.params` from the top-level IPC `params` payload so wildcard path parameters are delivered to 1st-gen Firestore handlers.
+- Cloud Functions (`emulator` profile): emit the official emulator's `authtype: "unknown"` and `authid: "fake-auth-id@gmail.com"` on Firestore `*.withAuthContext` events.
 - Cloud Functions discovery: detect repository checkouts using C11 project markers instead of `Cargo.toml`.
-- Realtime Database Rules regex: guard two NULL-pointer offset calculations found during C11 fuzz-replay verification.
+- Realtime Database Rules regex: guard two NULL-pointer offset calculations found during C11 fuzz-replay verification, and account for UTF-16 mid-surrogate splitting in the RE2 fuzz invariant.
 
 ## [1.0.0-rc.9] - 2026-12-22
 

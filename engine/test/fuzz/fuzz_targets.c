@@ -238,7 +238,9 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     if (femu_re2_split(&prog, text, &arena, &parts, &part_count) == FEMU_RE2_OK) {
       size_t total = 0U;
       for (size_t i = 0; i < part_count; i++) total += parts[i].len;
-      FUZZ_REQUIRE(total <= text.len);
+      /* A 4-byte supplementary UTF-8 scalar split mid-surrogate emits two 3-byte
+       * lone-surrogate / U+FFFD encodings (4 -> 6 bytes). */
+      FUZZ_REQUIRE(total <= text.len + (text.len / 4U) * 2U);
     }
     femu_arena_destroy(&arena);
   }

@@ -1253,7 +1253,7 @@ function v1Context(msg) {
         )
           ? `projects/${event.project}/databases/${event.database}/documents/${event.document}`
           : event.source,
-        params: event.params || {},
+        params: msg.params || event.params || {},
         // Production's Gen1 Firestore context has an empty `notSupported` member (all 60 recorded frames).
         notSupported: {},
       };
