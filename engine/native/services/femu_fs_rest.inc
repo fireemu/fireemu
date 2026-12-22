@@ -1297,7 +1297,11 @@ static bool fs_partition_parse_refusal(const femu_json_val_t *body,
 static bool fs_note_rest_parent(const femu_rest_path_t *route, size_t end, femu_arena_t *arena) {
   if (femu_fs_tc_parent(end, FEMU_REST_MAX_SEGMENTS) != FEMU_FS_TC_DOCUMENT) return false;
   bool refused = false;
-  for (size_t i = 6U; i < end && !refused; i++) refused = femu_firestore_validate_id(route->segments[i]) != FEMU_PATH_OK;
+  for (size_t i = 6U; i < end && !refused; i++) {
+    femu_slice_t id = route->segments[i];
+    uint64_t key;
+    refused = !femu_fs_query_key_segment(femu_firestore_validate_id(id), i % 2U == 0U, femu_ok_numeric_id(id.ptr, id.len, &key));
+  }
   if (!refused) return false;
   svc_buf_t name;
   sbuf_init(&name, arena, 128U);

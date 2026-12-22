@@ -231,6 +231,7 @@ static inline uint32_t femu_path_segments_next(uint32_t count)
 }
 
 #ifndef C2PULSE
+#include "femu_order_key_decide.h"
 
 bool femu_utf8_has_control_char(femu_slice_t s) {
   if (s.len == 0U || s.ptr == NULL) {
@@ -362,6 +363,9 @@ femu_path_err_t femu_firestore_parse_document_path(femu_slice_t resource_name,
     if (i == rel.len || rel.ptr[i] == '/') {
       femu_slice_t seg = femu_slice_from_bytes(rel.ptr + seg_start, i - seg_start);
       femu_path_err_t err = femu_firestore_validate_id(seg);
+      uint64_t key;
+      if (err == FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED && (seg_count & 1U) && femu_ok_numeric_id(seg.ptr, seg.len, &key))
+        err = FEMU_PATH_OK;
       if (err != FEMU_PATH_OK) {
         return err;
       }

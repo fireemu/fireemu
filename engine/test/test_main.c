@@ -8108,6 +8108,7 @@ static void m5_h2_send_grpc_msg(int fd,
 }
 
 typedef struct {
+  size_t header_count;
   size_t data_frame_count;
   size_t grpc_msg_count;
   uint8_t data_concat[16384];
@@ -8151,6 +8152,7 @@ static void m5_h2_pump_collect(int fd,
           out->data_len += fh.length;
           if ((fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) out->got_end_stream = true;
         } else if (fh.type == FEMU_H2_FRAME_HEADERS) {
+          out->header_count++;
           /* Scan HPACK literal `grpc-status` (`11, "grpc-status", vlen, "<digits>"`) */
           for (size_t hp = 0U; hp + 13U <= (size_t)fh.length; hp++) {
             if (pl[hp] == 11U && memcmp(pl + hp + 1U, "grpc-status", 11U) == 0) {
@@ -8937,6 +8939,27 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
                srv.control_token);
   rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* A trailers-only refusal lets streaming clients retry for several seconds. */
+  {
+    femu_profile_t saved = srv.services.profile;
+    srv.services.profile.kind = FEMU_PROFILE_EMULATOR;
+    srv.services.profile.firestore_enterprise = true;
+    int fd = m5_h2_open(&srv, fport);
+    m5_h2_open_grpc_stream(fd, &srv, 1U, "/google.firestore.v1.Firestore/ExecutePipeline", "Bearer owner");
+    uint8_t option[64], structured[96] = {10U, 0U}, pb[192];
+    size_t on = m5_pb_cstr(option, 1U, "explain_options");
+    size_t sn = 2U + m5_pb_bytes(structured + 2U, 2U, option, on);
+    size_t pn = m5_pb_cstr(pb, 1U, "projects/demo-m5/databases/(default)");
+    pn += m5_pb_bytes(pb + pn, 2U, structured, sn);
+    m5_h2_send_grpc_msg(fd, &srv, 1U, pb, pn, true);
+    m5_h2_stream_collect_t result;
+    size_t received = 0;
+    m5_h2_pump_collect(fd, &srv, resp, &received, sizeof(resp), 1U, 0U, true, &result);
+    CHECK(result.got_end_stream && result.grpc_status == 12 && result.header_count == 2U);
+    close(fd);
+    srv.services.profile = saved;
+  }
 
   /* 4a. Persistent `h2c` connection #1: open Bidirectional `Listen` on stream 1 */
   int listen_fd = m5_h2_open(&srv, fport);
@@ -21776,7 +21799,7 @@ static void check_pipeline_empty_source(void) {
     femu_arena_t arena;
     CHECK(femu_arena_init(&arena, 65536U));
     femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
-    const char *expected = strict ? "a pipeline needs at least an input stage; this text is not observed locally" :
+    const char *expected = strict && !strcmp(transport, "rest") ? "a pipeline needs at least an input stage; this text is not observed locally" :
                                     "a pipeline needs at least an input stage";
     if (strcmp(transport, "rest") == 0) {
       const char *json = strcmp(source, "omitted") == 0 ? "{\"structuredPipeline\":{\"pipeline\":{}}}" :
@@ -21800,12 +21823,12 @@ static void check_pipeline_empty_source(void) {
       CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
           femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, n), now, &arena,
           &status, &message, &frames, &length, &mutated));
-      CHECK(status == (strict ? 12U : 3U) && frames == NULL && length == 0U && !mutated);
+      CHECK(status == 3U && frames == NULL && length == 0U && !mutated);
       CHECK(message && strcmp(message, expected) == 0);
       femu_http_header_t headers[2];
       CHECK(femu_services_grpc_error_headers("/google.firestore.v1.Firestore/ExecutePipeline", status, message, headers) == 1U);
       CHECK(fsc_is(headers[0].name, "fireemu-code"));
-      CHECK(fsc_is(headers[0].value, strict ? "FS_PIPE_UNSUPPORTED_STAGE" : "FS_PIPE_INVALID"));
+      CHECK(fsc_is(headers[0].value, "FS_PIPE_INVALID"));
     }
     femu_arena_destroy(&arena);
     femu_services_destroy(&svc);
@@ -22156,6 +22179,29 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
     femu_arena_t arena; CHECK(femu_arena_init(&arena, 262144U));
     femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
     femu_slice_t body;
+    if (!strcmp(stage, "Collection") && !strcmp(collection, "Many")) {
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/__id7__/doc", "", "owner", "{}", &body) == 400);
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/nums/field", "", "owner", "{\"fields\":{\"__id7__\":{\"integerValue\":\"1\"}}}", &body) == 400);
+      const char *ids[] = {"__id7__", "__id-5__", "__id10__", "__id007__", "__foo__", "__id__", "__id9223372036854775808__"};
+      for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
+        char path[160];
+        snprintf(path, sizeof(path), FSC_DOCS "/nums/%s", ids[i]);
+        CHECK(fsc_req(&svc, &arena, now, "PATCH", path, "", "owner", "{}", &body) == (i < 3 ? 200 : 400));
+        if (i < 3) CHECK(fsc_req(&svc, &arena, now, "GET", path, "", "owner", "", &body) == 200 && fsc_has(body, ids[i]));
+      }
+      const char *query = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"nums\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"ASCENDING\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"__name__\"},\"op\":\"GREATER_THAN\",\"value\":{\"referenceValue\":\"" FSC_NAME "/nums/__id-5__\"}}}}}";
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", query, &body) == 200);
+      CHECK(!fsc_has(body, ids[1]) && fsc_has(body, ids[0]) && fsc_has(body, ids[2]));
+      for (size_t i = 0; i + 7 <= body.len; i++) {
+        if (!memcmp(body.ptr + i, ids[0], 7)) break;
+        CHECK(memcmp(body.ptr + i, ids[2], 7));
+      }
+      const char *write = "{\"writes\":[{\"transform\":{\"document\":\"" FSC_NAME "/nums/__id7__\",\"fieldTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}}]}";
+      CHECK(fsc_req(&svc, &arena, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 123456789U), "POST", FSC_DOCS ":commit", "", "owner", write, &body) == 200);
+      const char *stamp = !strcmp(profile, "Strict") ? "\"timestampValue\":\"2026-08-29T12:01:00.123456Z\"" : "\"timestampValue\":\"2026-08-29T12:01:00.123Z\"";
+      CHECK(fsc_has(body, stamp));
+      CHECK(fsc_req(&svc, &arena, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1, 0), "GET", FSC_DOCS "/nums/__id7__", "", "owner", "", &body) == 200 && fsc_has(body, stamp));
+    }
     if (strcmp(collection, "Empty") != 0)
       CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &body) == 200U);
     if (strcmp(collection, "Many") == 0)
@@ -22181,12 +22227,30 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
     size_t wn = m5_pb_bytes(wrapped, 1U, pipeline, pn);
     size_t rn = m5_pb_cstr(request, 1U, "projects/p1/databases/(default)"); rn += m5_pb_bytes(request + rn, 2U, wrapped, wn);
     uint32_t status = 99U; const char *message = NULL; uint8_t *framed = NULL; size_t framed_len = 0U; bool mutated = false;
+    if (!strcmp(stage, "Select")) {
+      uint8_t option[64];
+      size_t on = m5_pb_cstr(option, 1U, "explain_options");
+      size_t extra = m5_pb_bytes(wrapped + wn, 2U, option, on);
+      size_t start = m5_pb_cstr(request, 1U, "projects/p1/databases/(default)");
+      size_t size = start + m5_pb_bytes(request + start, 2U, wrapped, wn + extra);
+      femu_grpc_producer_t *producer = NULL;
+      CHECK(femu_services_dispatch_grpc_streaming(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, size), now, &arena, &status, &message, &framed, &framed_len, &mutated, &producer));
+      CHECK(status == 12U && strstr(message, "explainOptions") && !producer);
+      rn = start + m5_pb_bytes(request + start, 2U, wrapped, wn);
+      CHECK(request[rn - 1] == 'v');
+      request[rn - 1] = '.';
+      CHECK(femu_services_dispatch_grpc_streaming(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, rn), now, &arena, &status, &message, &framed, &framed_len, &mutated, &producer));
+      CHECK(status == 3U && !producer);
+      request[rn - 1] = 'v';
+    }
     CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
       femu_slice_from_cstr(strcmp(caller, "Owner") == 0 ? "Bearer owner" : ""), femu_slice_from_bytes(request, rn),
       now, &arena, &status, &message, &framed, &framed_len, &mutated));
     bool negative = strcmp(stage, "LimitNegative") == 0 || strcmp(stage, "LimitMin") == 0;
     if (negative) {
-      CHECK(status == (strcmp(profile, "Strict") == 0 && strcmp(stage, "LimitMin") == 0 ? 12U : 3U));
+      CHECK(status == 3U);
       CHECK(message != NULL && strstr(message, "cannot have a negative value") != NULL && framed == NULL && framed_len == 0U);
       femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
       continue;
@@ -22269,7 +22333,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_map_entry(void) 
     bool valid = strcmp(key, "Present") == 0 && strcmp(value, "Present") == 0;
     /* An entry without a key is an output with an empty name. */
     bool empty_name = strcmp(key, "Missing") == 0 && strcmp(value, "Present") == 0;
-    CHECK(status == (valid ? 0U : empty_name ? 3U : 12U));
+    CHECK(status == (valid ? 0U : 3U));
     if (empty_name) CHECK(strcmp(message, "Invalid empty property path string.") == 0);
     if (valid) CHECK(framed != NULL && framed_len > 5U); else CHECK(framed == NULL && framed_len == 0U);
     free(framed); femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
@@ -22305,7 +22369,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_width(void) {
       uint32_t status = 99U; const char *message = NULL; uint8_t *framed = NULL; size_t framed_len = 0U; bool mutated = false;
       CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
         femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, rn), now, &arena, &status, &message, &framed, &framed_len, &mutated));
-      CHECK(status == (strict && variant != 0U ? 12U : 3U));
+      CHECK(status == 3U);
       CHECK(message != NULL && strstr(message, "limited to 64 fields") != NULL && framed == NULL && framed_len == 0U);
       femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree);
     }

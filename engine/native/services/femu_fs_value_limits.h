@@ -6,6 +6,15 @@
 #include <stdint.h>
 #include "pal.h"
 
+static inline uint32_t femu_fs_request_nanos(uint32_t nanos, bool emulator)
+  _requires(nanos < 1000000000)
+  _ensures(return == (emulator ? nanos / 1000000 * 1000000 : nanos / 1000 * 1000))
+  _ensures(return <= nanos)
+{
+  uint32_t unit = emulator ? 1000000U : 1000U;
+  return nanos / unit * unit;
+}
+
 /* `0001-01-01T00:00:00Z` ..= `9999-12-31T23:59:59Z` in seconds. */
 static inline bool femu_fs_timestamp_seconds_ok(int64_t seconds)
   _ensures(return == (seconds >= -62135596800 && seconds <= 253402300799))

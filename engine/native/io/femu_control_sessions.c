@@ -93,6 +93,7 @@ static size_t session_bucket_bad_at(_array const uint8_t *s, size_t len)
 
 #include "femu_session_lookup.inc"
 #include "femu_fault_plan.h"
+#include <strings.h>
 
 /* The saturating byte and capacity sums (femu_u64_sat_add) work in uint64_t and are stored in size_t. */
 _Static_assert(sizeof(size_t) == sizeof(uint64_t), "size_t is 64 bits");
@@ -1492,6 +1493,12 @@ static const char *put_fault_rule(femu_sbuf_t *buf, const femu_json_val_t *rule)
       "storage.delete", "storage.list", "storage.request", "functions.invoke", "functions.deliver"};
   const femu_json_val_t *match = control_field(rule, "match");
   if (match == NULL) return ".match is required";
+  if (match->kind != FEMU_JSON_OBJECT) return ".match must be an object";
+  for (size_t i = 0; i < match->u.object_val.count; i++) {
+    femu_slice_t key = match->u.object_val.members[i].key;
+    if (!slice_is(key, "operation") && !slice_is(key, "nth") && !slice_is(key, "function") && !slice_is(key, "eventType"))
+      return ".match contains an unknown key; supported keys: operation, nth, function, eventType";
+  }
   femu_slice_t op = control_string(match, "operation");
   const femu_json_val_t *event = control_field(match, "eventType");
   if (control_field(match, "operation") == NULL && event != NULL && event->kind == FEMU_JSON_STRING)
@@ -1519,6 +1526,14 @@ static const char *put_fault_rule(femu_sbuf_t *buf, const femu_json_val_t *rule)
   if (slice_is(type, "returnError")) {
     femu_slice_t code = control_string(action, "code");
     if (code.len == 0U) return ".action.code is required";
+    bool valid = false;
+    for (size_t i = 1U; i < sizeof(femu_fault_codes) / sizeof(*femu_fault_codes); i++)
+      if (code.len == strlen(femu_fault_codes[i]) && !strncasecmp((const char *)code.ptr, femu_fault_codes[i], code.len))
+        valid = true;
+    bool http = slice_is(op, "functions.invoke") || (op.len >= 8U && !memcmp(op.ptr, "storage.", 8U));
+    if (http && code.len == 3U && (code.ptr[0] == '4' || code.ptr[0] == '5') &&
+        code.ptr[1] >= '0' && code.ptr[1] <= '9' && code.ptr[2] >= '0' && code.ptr[2] <= '9') valid = true;
+    if (!valid) return ".action.code must be one of CANCELLED, UNKNOWN, INVALID_ARGUMENT, DEADLINE_EXCEEDED, NOT_FOUND, ALREADY_EXISTS, PERMISSION_DENIED, RESOURCE_EXHAUSTED, FAILED_PRECONDITION, ABORTED, OUT_OF_RANGE, UNIMPLEMENTED, INTERNAL, UNAVAILABLE, DATA_LOSS, UNAUTHENTICATED or HTTP 400-599 for storage and functions.invoke";
     (void)femu_sbuf_puts(buf, ",\"code\":");
     (void)femu_sbuf_put_json_str(buf, code);
   } else if (slice_is(type, "delay")) {
@@ -1536,8 +1551,13 @@ static const char *put_fault_rule(femu_sbuf_t *buf, const femu_json_val_t *rule)
   if (!femu_fault_action_allowed(slice_is(op, "functions.deliver"), slice_is(op, "functions.invoke"),
                                  slice_is(op, "firestore.commit") || slice_is(op, "storage.upload"),
                                  slice_is(type, "duplicate"), slice_is(type, "crashRunner") || slice_is(type, "deadLetter"),
-                                 slice_is(type, "transactionConflict")))
-    return ": action does not apply to operation";
+                                 slice_is(type, "transactionConflict"))) {
+    if (slice_is(type, "duplicate")) return ": action does not apply to operation; supported operations: functions.deliver";
+    if (slice_is(type, "transactionConflict")) return ": action does not apply to operation; supported operations: firestore.commit, storage.upload";
+    if (slice_is(type, "crashRunner") || slice_is(type, "deadLetter"))
+      return ": action does not apply to operation; supported operations: functions.invoke";
+    return ": action does not apply to operation; supported operations: firestore.commit, firestore.read, firestore.beginTransaction, storage.upload, storage.read, storage.delete, storage.list, storage.request, functions.invoke";
+  }
   (void)femu_sbuf_puts(buf, "}}");
   return NULL;
 }

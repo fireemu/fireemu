@@ -1503,7 +1503,9 @@ static bool fs_parent_doc_is_valid(femu_slice_t rel) {
   for (;;) {
     size_t end = femu_fs_byte_at(rel.ptr, rel.len, start, '/');
     femu_slice_t id = femu_slice_from_bytes(rel.ptr + start, end - start);
-    uint32_t step = femu_fs_query_parent_step(femu_firestore_validate_id(id) == FEMU_PATH_OK, end == rel.len, document);
+    uint64_t key;
+    bool valid = femu_fs_query_key_segment(femu_firestore_validate_id(id), !document, femu_ok_numeric_id(id.ptr, id.len, &key));
+    uint32_t step = femu_fs_query_parent_step(valid, end == rel.len, document);
     if (step != 1U) return step == 2U;
     start = end + 1U;
     document = !document;
@@ -2549,6 +2551,15 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     else if (!femu_fs_query_name(path.ptr, path.len)) sctx.wanted[sctx.wanted_count++] = path;
   }
   bool by_name = prefix && eff_cnt == 1U && femu_fs_query_name(eff_orders[0].field_path.ptr, eff_orders[0].field_path.len);
+  /* Byte-order limits and cursor bounds are safe only if the collection has no numeric ID candidates. */
+  if (by_name) {
+    const char *first = fs_fmt(arena, "%s__id", pfx);
+    const char *after = fs_fmt(arena, "%s__ie", pfx);
+    if (!first || !after) return FEMU_SVC_ERR_OOM;
+    femu_range_bound_t begin = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(first)};
+    femu_range_bound_t end = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(after)};
+    by_name = femu_btree_range_scan(scan_tree, begin, end, false, 0U, 1U, NULL, NULL) == 0U;
+  }
   sctx.natural = by_name && !query->start_at.present && !query->end_at.present && !eff_orders[0].descending;
   if (by_name) {
     const femu_query_cursor_t *bounds[] = {&query->start_at, &query->end_at};

@@ -1322,7 +1322,7 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_argument_shapes(void) {
     bool mutated = false;
     CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
         femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, rn), now, &arena, &status, &message, &frame, &len, &mutated));
-    CHECK(status == (mode == 1 ? 12U : 3U));
+    CHECK(status == 3U);
     free(frame);
   }
 #ifdef FEMU_TEST_ALLOC_COUNTERS

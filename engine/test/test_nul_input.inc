@@ -323,10 +323,9 @@ static FEMU_TEST_NOINLINE void test_nul_fault_code(void) {
                                                        "\"action\":{\"type\":\"returnError\",\"code\":\"\"}}]}")};
   femu_server_route_reply_t reply = {0};
   CHECK(femu_control_sessions_route(srv, &req, true, (femu_i128_t){0}, &reply) && reply.status == 400);
-  si_fault_request(srv, "PUT", "{\"rules\":[{\"match\":{\"operation\":\"storage.read\"},"
+  req.body = femu_slice_from_cstr( "{\"rules\":[{\"match\":{\"operation\":\"storage.read\"},"
                                "\"action\":{\"type\":\"returnError\",\"code\":\"429\\u0000x\"}}]}");
-  femu_fault_t fault = femu_fault_decide(svc, svc->project_id, "storage.read", NULL, NULL);
-  CHECK(fault.http != 429 && fault.message != NULL && strstr(fault.message, "storage.read returns 429\\0x") != NULL);
+  CHECK(femu_control_sessions_route(srv, &req, true, (femu_i128_t){0}, &reply) && reply.status == 400);
   femu_arena_destroy(&srv->scratch_arena);
   free(srv);
 }

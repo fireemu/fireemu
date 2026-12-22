@@ -1,6 +1,9 @@
 #ifndef FEMU_FAULT_PLAN_H
 #define FEMU_FAULT_PLAN_H
 #include "femu_services_internal.h"
+static const char *const femu_fault_codes[] = {"OK","CANCELLED","UNKNOWN","INVALID_ARGUMENT","DEADLINE_EXCEEDED",
+    "NOT_FOUND","ALREADY_EXISTS","PERMISSION_DENIED","RESOURCE_EXHAUSTED","FAILED_PRECONDITION","ABORTED",
+    "OUT_OF_RANGE","UNIMPLEMENTED","INTERNAL","UNAVAILABLE","DATA_LOSS","UNAUTHENTICATED"};
 struct femu_session_registry;
 
 typedef struct femu_fault_plan femu_fault_plan_t;
