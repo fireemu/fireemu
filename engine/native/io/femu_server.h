@@ -132,7 +132,8 @@ typedef struct {
   femu_slice_t storage_rules;       /* Storage's own ruleset loaded likewise (empty = none) */
   const struct femu_storage_settings *storage_settings; /* The configuration's `storage` settings, borrowed (`NULL` = defaults) */
   /* Connections the shared ports (control, data, Functions, Storage) hold at once (`0` = FEMU_SERVER_MAX_CONNS, at
-   * most FEMU_SERVER_MAX_CONNS_LIMIT). Each product port has its own quota on top (`femu_product_ops_t`). */
+   * most FEMU_SERVER_MAX_CONNS_LIMIT). Each product port has a quota of its own on top: what its `femu_product_ops_t`
+   * says, else this count (`0` = FEMU_PRODUCT_DEFAULT_MAX_CONNS). */
   size_t max_conns;
   size_t max_active_tx;
   /* Concurrent HTTP/2 streams per connection of the shared ports (`0` = FEMU_H2_MAX_CONCURRENT_STREAMS). */
@@ -434,6 +435,12 @@ typedef struct femu_server {
   femu_conn_t *conns;
   size_t max_conns;
   size_t shared_max_conns;
+  size_t product_max_conns[FEMU_SERVER_MAX_PRODUCT_PORTS]; /* `0` while that product port is not enabled */
+  /* Connections each product port refused at its quota since the last note about it, and when that note was written
+   * (milliseconds of the monotonic clock). */
+  uint64_t product_refused[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  uint64_t product_noted_ms[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  bool product_noted[FEMU_SERVER_MAX_PRODUCT_PORTS];
   uint64_t next_conn_gen;
   uint32_t h2_max_streams;
   int product_listen_fd[FEMU_SERVER_MAX_PRODUCT_PORTS];

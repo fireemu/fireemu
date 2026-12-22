@@ -242,7 +242,7 @@ bool femu_services_reply_svc_err(femu_svc_err_t err,
 
 bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       const femu_cel_ruleset_t *st_rules,
-                                      femu_slice_t default_project_id,
+                                      femu_slice_t owner_project,
                                       femu_cel_method_t method,
                                       const femu_slice_t *path_segs,
                                       size_t path_seg_count,
@@ -260,7 +260,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
     *out_allowed = svc->storage_targets == NULL;
     return true;
   }
-  svc_rules_lookup_ctx_t lctx = {svc, default_project_id, NULL, NULL, NULL};
+  svc_rules_lookup_ctx_t lctx = {svc, owner_project, NULL, NULL, NULL};
   femu_cel_eval_req_t ereq;
   memset(&ereq, 0, sizeof(ereq));
   ereq.service = FEMU_CEL_SERVICE_STORAGE;
@@ -280,7 +280,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
   ereq.doc_lookup_ctx = &lctx;
 
   femu_cel_eval_res_t eres;
-  bool evaluated = femu_rules_evaluate(svc, st_rules, default_project_id, &ereq, arena, &eres) == FEMU_CEL_OK;
+  bool evaluated = femu_rules_evaluate(svc, st_rules, owner_project, &ereq, arena, &eres) == FEMU_CEL_OK;
   uint32_t result = femu_fs_storage_result(evaluated, evaluated && eres.decision == FEMU_CEL_DECISION_ALLOW,
                                            evaluated && svc->rules_denial_log_active);
   *out_allowed = result == 1U;

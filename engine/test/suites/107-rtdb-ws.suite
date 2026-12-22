@@ -6,6 +6,7 @@ test_rtdb_ws_edges
 test_rtdb_ws_port
 test_rtdb_ws_reset_cascade
 test_rtdb_ws_session_cascade
+test_rtdb_session_inherits_rules
 test_rtdb_7_delete_scope
 test_rtdb_ws_protocol
 test_rtdb_ws_oom

@@ -1434,11 +1434,12 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
   for (size_t i = 0U; i < count; i++) {
     const char *path = o->rtdb.items[i].path;
     const char *instance = o->rtdb.items[i].instance;
-    femu_rtdb_db_t *db = femu_rtdb_server_db(srv->product_ctx[FEMU_PRODUCT_DATABASE]);
+    void *database = srv->product_ctx[FEMU_PRODUCT_DATABASE];
     const char *text = o->rtdb_rules_text[i];
     char *detail = NULL;
     size_t len = 0U;
-    bool ok = db && text && femu_rtdb_db_load_rules(db, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
+    bool ok = database && text &&
+              femu_rtdb_server_load_startup_rules(database, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
     if (!ok) {
       fputs("error: Failed to load initial Realtime Database rules:\n", stderr);
       size_t precision;

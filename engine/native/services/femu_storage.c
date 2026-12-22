@@ -956,7 +956,6 @@ static bool parse_multipart_two_parts(femu_slice_t body,
 
 static bool commit_storage_object(femu_services_t *svc,
                                   bool is_gcs,
-                                  femu_slice_t default_project_id,
                                   femu_slice_t bucket,
                                   femu_slice_t obj_name,
                                   femu_slice_t media_bytes,
@@ -1079,7 +1078,7 @@ static bool commit_storage_object(femu_services_t *svc,
     bool allowed = false;
     bool evaluated = femu_services_eval_storage_rules(svc,
                                                       femu_services_storage_ruleset(svc, bucket),
-                                                      default_project_id,
+                                                      femu_services_bucket_project(svc, bucket),
                                                       FEMU_CEL_METHOD_CREATE,
                                                       segs,
                                                       scnt,
@@ -1255,7 +1254,6 @@ static int cmp_list_entries(const void *a, const void *b) {
 static bool handle_storage_list(femu_services_t *svc,
                                 bool is_gcs,
                                 const femu_qparams_t *qp,
-                                femu_slice_t default_project_id,
                                 femu_slice_t bucket,
                                 bool enforce_rules,
                                 const femu_cel_auth_t *auth,
@@ -1343,7 +1341,7 @@ static bool handle_storage_list(femu_services_t *svc,
     bool allowed = false;
     bool evaluated = femu_services_eval_storage_rules(svc,
                                                       femu_services_storage_ruleset(svc, bucket),
-                                                      default_project_id,
+                                                      femu_services_bucket_project(svc, bucket),
                                                       FEMU_CEL_METHOD_LIST,
                                                       segs,
                                                       scnt,
@@ -1807,7 +1805,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
   uint32_t route = femu_storage_compat_route(get, obj_name.len != 0U, is_gcs, pkind == ST_PATH_GCS_UPLOAD,
                                             firebase, resumable, upload_id.len);
   if (route == 1U) {
-    return handle_storage_list(svc, is_gcs, qp, default_project_id, bucket, enforce_st_rules,
+    return handle_storage_list(svc, is_gcs, qp, bucket, enforce_st_rules,
                                auth, now, arena, out_status, out_reason, out_content_type, out_body);
   }
 
@@ -2166,7 +2164,6 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     bool ok = commit_storage_object(
         svc,
         false,
-        default_project_id,
         final_bucket,
         femu_slice_from_bytes((const uint8_t *)u->obj_name, u->obj_name_len),
         final_media,
@@ -2521,7 +2518,6 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     bool ok = commit_storage_object(
         svc,
         true,
-        default_project_id,
         femu_slice_from_bytes((const uint8_t *)u->bucket, u->bucket_len),
         femu_slice_from_bytes((const uint8_t *)u->obj_name, u->obj_name_len),
         final_media,
@@ -2608,7 +2604,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
     femu_slice_t dl_tok = femu_slice_from_cstr("");
     (void)femu_svc_get_qparam(qp, "downloadTokens", &dl_tok);
-    return commit_storage_object(svc, is_gcs, default_project_id, bucket, obj_name, media_part,
+    return commit_storage_object(svc, is_gcs, bucket, obj_name, media_part,
                                  &in_meta, dl_tok, &precond, enforce_st_rules, auth, now, arena,
                                  NULL, out_status, out_reason, out_content_type, out_body);
   }
@@ -2640,7 +2636,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     in_meta.content_type = ct;
     femu_slice_t dl_tok = femu_slice_from_cstr("");
     (void)femu_svc_get_qparam(qp, "downloadTokens", &dl_tok);
-    return commit_storage_object(svc, is_gcs, default_project_id, bucket, obj_name, req->body,
+    return commit_storage_object(svc, is_gcs, bucket, obj_name, req->body,
                                  &in_meta, dl_tok, &precond, enforce_st_rules, auth, now, arena,
                                  NULL, out_status, out_reason, out_content_type, out_body);
   }
@@ -2800,7 +2796,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      bool evaluated = femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+      bool evaluated = femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), femu_services_bucket_project(svc, bucket),
                                                         FEMU_CEL_METHOD_UPDATE,
                                                         segs, scnt, false, auth, now, true, &ex_cel,
                                                         true, true, &rq_cel, arena, &allowed);
@@ -2865,7 +2861,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      bool evaluated = femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+      bool evaluated = femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), femu_services_bucket_project(svc, bucket),
                                                         FEMU_CEL_METHOD_GET,
                                                         segs, scnt, false, auth, now, ex_found,
                                                         ex_found ? &ex_cel : NULL, false, false, NULL, arena, &allowed);
@@ -2951,7 +2947,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      bool evaluated = femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+      bool evaluated = femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), femu_services_bucket_project(svc, bucket),
                                                         FEMU_CEL_METHOD_DELETE,
                                                         segs, scnt, false, auth, now, ex_found,
                                                         ex_found ? &ex_cel : NULL, false, false, NULL, arena, &allowed);

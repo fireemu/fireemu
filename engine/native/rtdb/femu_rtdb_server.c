@@ -67,6 +67,9 @@ typedef struct {
   femu_rtdb_db_t *db;
   rtdb_subscription_t *subscriptions;
   uint64_t subscription_serial;
+  /* The rules the daemon's own default instance started with (`femu_rtdb_server_inherit_rules`); NULL without any. */
+  uint8_t *startup_rules;
+  size_t startup_rules_len;
 } rtdb_server_t;
 
 typedef struct {
@@ -88,6 +91,16 @@ static bool owns_namespace(const void *ctx, const femu_slice_t *project, femu_sl
                              !project && femu_session_is_named(&server->srv->services, owner));
 }
 
+/* `<project>-default-rtdb` in `buf`; empty for a name no instance can have. */
+static femu_slice_t default_namespace(femu_slice_t project, uint8_t buf[FEMU_RTDB_NAMESPACE_MAX_BYTES]) {
+  static const char suffix[] = "-default-rtdb";
+  _Static_assert(sizeof(suffix) == 14U, "The namespace suffix occupies thirteen bytes");
+  if (!port_delete_suffix(true, project.len, FEMU_RTDB_NAMESPACE_MAX_BYTES)) return femu_slice_from_bytes(NULL, 0U);
+  memcpy(buf, project.ptr, project.len);
+  memcpy(buf + project.len, suffix, sizeof(suffix) - 1U);
+  return femu_slice_from_bytes(buf, project.len + sizeof(suffix) - 1U);
+}
+
 void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project, bool deleting) {
   rtdb_server_t *server = ctx;
   if (!server || !server->db) return;
@@ -96,13 +109,37 @@ void femu_rtdb_server_reset_scope(void *ctx, femu_slice_t project, bool deleting
   /* Rules may exist even if the namespace has never had a tree. A bare namespace that ends in the default suffix belongs
    * to the project before the suffix, not to the project of the same name. */
   if (owns_namespace(server, &project, project)) femu_rtdb_db_remove_namespace(server->db, project, true);
-  static const char suffix[] = "-default-rtdb";
   uint8_t buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
-  _Static_assert(sizeof(suffix) == 14U, "The namespace suffix occupies thirteen bytes");
   if (!port_delete_suffix(deleting, project.len, sizeof(buf))) return;
-  memcpy(buf, project.ptr, project.len);
-  memcpy(buf + project.len, suffix, sizeof(suffix) - 1U);
-  femu_rtdb_db_remove_namespace(server->db, femu_slice_from_bytes(buf, project.len + sizeof(suffix) - 1U), true);
+  femu_rtdb_db_remove_namespace(server->db, default_namespace(project, buf), true);
+}
+
+static bool keep_startup_rules(rtdb_server_t *server, femu_slice_t text) {
+  uint8_t *copy = (uint8_t *)malloc(text.len + 1U);
+  if (copy == NULL) return false;
+  if (text.len > 0U) memcpy(copy, text.ptr, text.len);
+  free(server->startup_rules);
+  server->startup_rules = copy;
+  server->startup_rules_len = text.len;
+  return true;
+}
+
+bool femu_rtdb_server_load_startup_rules(void *ctx, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len) {
+  rtdb_server_t *server = ctx;
+  *detail = NULL;
+  *detail_len = 0U;
+  if (server == NULL || !femu_rtdb_db_load_rules(server->db, ns, text, detail, detail_len)) return false;
+  uint8_t buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+  bool own = femu_slice_eq(ns, default_namespace(femu_slice_from_cstr(server->srv->project_id), buf));
+  return !own || keep_startup_rules(server, text);
+}
+
+bool femu_rtdb_server_inherit_rules(void *ctx, femu_slice_t project) {
+  rtdb_server_t *server = ctx;
+  if (!server || !server->startup_rules) return true;
+  uint8_t buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+  return femu_rtdb_db_inherit_rules(server->db, default_namespace(project, buf),
+                                    femu_slice_from_bytes(server->startup_rules, server->startup_rules_len));
 }
 
 femu_rtdb_snapshot_t *femu_rtdb_server_snapshot_capture(void *ctx, const femu_slice_t *project) {
@@ -147,10 +184,11 @@ void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *c
   femu_rtdb_visit_listens(server->db, visit, context);
 }
 
-/* `project_of_instance`: the project of `<project>-default-rtdb`, else the daemon's. */
+/* `project_of_instance`: the project of `<project>-default-rtdb`, the named session's project a bare namespace is called
+ * after (`@firebase/rules-unit-testing` connects to that one), else the daemon's. */
 static femu_slice_t project_of_instance(const femu_server_t *srv, femu_slice_t ns) {
   size_t project_len = femu_rtdb_namespace_project_len(ns.ptr, ns.len);
-  if (project_len != ns.len) return femu_slice_from_bytes(ns.ptr, project_len);
+  if (project_len != ns.len || femu_session_is_named(&srv->services, ns)) return femu_slice_from_bytes(ns.ptr, project_len);
   return femu_slice_from_cstr(srv->project_id);
 }
 
@@ -170,19 +208,23 @@ static bool is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena) {
  * without leeway, issue and sign-in times not in the future, the session epoch), then its account (it exists, is
  * not disabled, and the token is not older than a revocation); failing that, while unsigned ID tokens are allowed and
  * the session issues no signed ones, the SDK's exact mock token naming this project's audience and a subject
- * (`mock_fallback`). */
+ * (`mock_fallback`). The accounts are those of the project's own store (`store_for`): a named session's are never looked
+ * up among the daemon's. */
 static bool verify_id_token_strict(rtdb_server_t *server, femu_slice_t token, femu_slice_t project, femu_i128_t now,
                                    femu_arena_t *arena) {
   femu_services_t *svc = &server->srv->services;
-  femu_slice_t uid;
-  femu_json_val_t claims;
-  /* A session signature binds an unregistered instance to its project. Never reuse the default account store for a named session. */
-  if ((femu_slice_eq(project, svc->project_id) ||
-       (femu_bearer_session_signs(svc) && !femu_session_is_named(svc, project))) &&
-      femu_auth_verify_callable_token(svc, project, token, now, arena, &uid, &claims)) {
-    return true;
+  bool signs = femu_bearer_session_signs(svc);
+  /* A session signature binds an unregistered instance to its project, so that one may use the daemon's store. */
+  if (port_has_accounts(signs, femu_slice_eq(project, svc->project_id), femu_session_is_named(svc, project))) {
+    femu_slice_t uid;
+    femu_json_val_t claims;
+    femu_session_store_scope_t store;
+    if (!femu_session_store_enter(svc, project, arena, &store)) return false;
+    bool verified = femu_auth_verify_callable_token(svc, project, token, now, arena, &uid, &claims);
+    femu_session_store_leave(svc, &store);
+    if (verified) return true;
   }
-  if (arena->allocation_failed || !svc->profile.auth_allow_unsigned_id_tokens || femu_bearer_session_signs(svc) ||
+  if (!port_mock_fallback(arena->allocation_failed, svc->profile.auth_allow_unsigned_id_tokens, signs) ||
       !is_sdk_mock_token(token, arena)) {
     return false;
   }
@@ -221,7 +263,7 @@ static femu_rtdb_token_result_t read_emulator_token(rtdb_server_t *server, femu_
 }
 
 /* The emulator profile's reading of a token of the namespace's own project. An unsigned session takes a bare namespace as
- * the audience. With cross-project tokens allowed it also takes the project that serves a bare namespace, the daemon's. */
+ * the audience. With cross-project tokens allowed a bare namespace also takes the daemon's project. */
 static femu_rtdb_token_result_t verify_emulator_token(rtdb_server_t *server, femu_slice_t token, femu_slice_t ns,
                                                       femu_slice_t project, femu_i128_t now, femu_arena_t *arena,
                                                       femu_slice_t *claims) {
@@ -236,8 +278,8 @@ static femu_rtdb_token_result_t verify_emulator_token(rtdb_server_t *server, fem
   femu_slice_t audience = femu_rtdb_namespace_project(ns);
   femu_rtdb_token_result_t result = read_emulator_token(server, token, audience, now, arena, claims);
   if (result != FEMU_RTDB_TOKEN_INVALID || !svc->profile.auth_allow_cross_project_id_tokens ||
-      femu_slice_eq(audience, project)) return result;
-  return read_emulator_token(server, token, project, now, arena, claims);
+      audience.len != ns.len || femu_slice_eq(audience, svc->project_id)) return result;
+  return read_emulator_token(server, token, svc->project_id, now, arena, claims);
 }
 
 /* `Credentials::id_tokens`: an `auth=` ID token is a user when the daemon's Auth accepts it as a token of the
@@ -321,6 +363,7 @@ static void rtdb_destroy(void *ctx) {
   if (server == NULL) return;
   lp_destroy(server);
   femu_rtdb_db_destroy(server->db);
+  free(server->startup_rules);
   free(server);
 }
 

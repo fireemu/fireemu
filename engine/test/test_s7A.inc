@@ -37,6 +37,7 @@
   X(test_s7a_rewrite_preconditions_and_conditional_reads) \
   X(test_s7a_rules_read_firestore) \
   X(test_s7a_rules_firestore_read_cache_and_bound) \
+  X(test_s7a_rules_read_the_bucket_owner) \
   X(test_s7a_worker_project_resumable_audience) \
   X(test_s7a_boundary_bytes_multipart_is_refused) \
   X(test_s7a_media_answer_has_bytes_and_cors)   \
@@ -1483,6 +1484,31 @@ static FEMU_TEST_NOINLINE void test_s7a_rules_firestore_read_cache_and_bound(voi
 static const char *s7a_bucket_project(const void *ctx, femu_slice_t bucket) {
   (void)ctx;
   return s7a_slice_has(bucket, "demo-b") ? "demo-b" : NULL;
+}
+
+/* A Storage rule reads the documents of the project that owns the bucket. The same document in the daemon's project
+ * allows nothing in another project's bucket, and the other way round. Both profiles. */
+static FEMU_TEST_NOINLINE void test_s7a_rules_read_the_bucket_owner(void) {
+  static const char k_rules[] =
+      "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o/{file} {\n    allow create: if "
+      "firestore.exists(/databases/(default)/documents/flags/open);\n  }\n}";
+  static const char *const k_projects[] = {"p1", "demo-b"};
+  for (int strict = 1; strict >= 0; strict--) {
+    for (size_t holder = 0U; holder < 2U; holder++) {
+      g_s7a_strict = strict;
+      w1_env_t x;
+      s7a_open_gated(&x, strict != 0, k_rules, "a.txt");
+      x.e.svc.storage_bucket_project = s7a_bucket_project;
+      char path[160];
+      snprintf(path, sizeof(path), "/v1/projects/%s/databases/(default)/documents/flags/open", k_projects[holder]);
+      CHECK(sac_req(&x.e, "PATCH", path, "", "Bearer owner", "{\"fields\":{}}") == 200U);
+      for (size_t owner = 0U; owner < 2U; owner++) {
+        snprintf(path, sizeof(path), "/v0/b/%s.appspot.com/o", k_projects[owner]);
+        CHECK(w1_storage(&x, "POST", path, "uploadType=media&name=new.txt", NULL, "x") == (owner == holder ? 200U : 403U));
+      }
+      w1_close(&x);
+    }
+  }
 }
 
 /* Ports `a_copy_into_another_session_needs_the_owner_credential_or_the_capability` (storage.rs:5343; reference

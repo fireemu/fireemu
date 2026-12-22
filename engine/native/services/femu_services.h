@@ -782,14 +782,18 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
                                                uint32_t *out_line,
                                                uint32_t *out_col);
 
+/* The project that owns `bucket`: the session registry's answer, or this service's project when there is none. */
+static inline femu_slice_t femu_services_bucket_project(const femu_services_t *svc, femu_slice_t bucket) {
+  const char *owner = svc->storage_bucket_project ? svc->storage_bucket_project(svc->storage_bucket_project_ctx, bucket) : NULL;
+  return owner ? femu_slice_from_cstr(owner) : svc->project_id;
+}
+
 /* Target mode has no fallback, including to Firestore's active rules. */
 static inline const femu_cel_ruleset_t *femu_services_storage_ruleset(const femu_services_t *svc, femu_slice_t bucket) {
   uint32_t policy = femu_svc_storage_policy(svc->storage_targets != NULL, svc->storage_rules != NULL);
   if (policy == 2U) return femu_storage_target_rules(svc->storage_targets, bucket);
   if (policy == 1U) return svc->storage_rules;
-  const char *owner = svc->storage_bucket_project ? svc->storage_bucket_project(svc->storage_bucket_project_ctx, bucket) : NULL;
-  return femu_services_firestore_ruleset(svc, owner ? femu_slice_from_cstr(owner) : svc->project_id,
-                                         femu_slice_from_cstr("(default)"));
+  return femu_services_firestore_ruleset(svc, femu_services_bucket_project(svc, bucket), femu_slice_from_cstr("(default)"));
 }
 
 /* Control-plane `GET` / `PUT` / `DELETE /v1/storage/rules` (the caller has checked the control token). */

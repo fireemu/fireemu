@@ -47,6 +47,22 @@ static inline uint32_t port_token_result(bool exhausted, bool valid, bool admin,
   return 0U;
 }
 
+/* Whether a token of a project can name an account: the project is the daemon's own or a named session's, or the
+ * session's signature binds the token to it. Any other project has no accounts here. */
+static inline bool port_has_accounts(bool signs, bool own, bool named)
+  _ensures(return == (signs || own || named))
+{
+  return signs || own || named;
+}
+
+/* The SDK's unsigned mock token is a user only where unsigned tokens are allowed and tokens are not signed. After a
+ * failed allocation nobody is. */
+static inline bool port_mock_fallback(bool exhausted, bool allow_unsigned, bool signs)
+  _ensures(return == (!exhausted && allow_unsigned && !signs))
+{
+  return !exhausted && allow_unsigned && !signs;
+}
+
 /* Keep only an owned namespace in a subscription. A long name never leaves a partially overwritten buffer. */
 static inline bool port_copy_name(_array const uint8_t *src, size_t len, _array uint8_t *dst, size_t cap)
   _requires(len <= src._length && cap <= dst._length)

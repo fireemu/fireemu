@@ -255,9 +255,11 @@ bool femu_services_reply_svc_err(femu_svc_err_t err,
                                  const char **out_ct,
                                  femu_slice_t *out_body);
 
+/* `owner_project` owns the bucket (`femu_services_bucket_project`). `firestore.get()` and `firestore.exists()` read its
+ * documents, never another project's. */
 bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       const femu_cel_ruleset_t *st_rules,
-                                      femu_slice_t default_project_id,
+                                      femu_slice_t owner_project,
                                       femu_cel_method_t method,
                                       const femu_slice_t *path_segs,
                                       size_t path_seg_count,

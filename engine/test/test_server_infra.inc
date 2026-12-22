@@ -1050,6 +1050,20 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   for (size_t i = 0; i < 48U; i++) close(clients[i]);
   femu_server_destroy(&srv);
 
+  /* A product without a quota of its own follows the configured count, up or down; one with a quota keeps it. */
+  CHECK(FEMU_PRODUCT_DEFAULT_MAX_CONNS == FEMU_CLI_MAX_CONNS);
+  static const size_t k_counts[][3] = {{0U, 0U, FEMU_PRODUCT_DEFAULT_MAX_CONNS}, {7U, 0U, 7U}, {2000U, 0U, 2000U}, {2000U, 5U, 5U}, {7U, 9U, 9U}};
+  for (size_t i = 0U; i < sizeof(k_counts) / sizeof(k_counts[0]); i++) {
+    femu_product_ops_t own = ops;
+    own.max_conns = k_counts[i][1];
+    si_config(&cfg, &own);
+    cfg.max_conns = k_counts[i][0];
+    CHECK(femu_server_init(&srv, &cfg));
+    CHECK(srv.product_max_conns[0] == k_counts[i][2] && srv.product_max_conns[1] == 0U);
+    CHECK(srv.max_conns == srv.shared_max_conns + k_counts[i][2]);
+    femu_server_destroy(&srv);
+  }
+
   /* Bounds, inclusive. */
   si_config(&cfg, NULL);
   cfg.max_active_tx = 16384U;
@@ -2320,9 +2334,23 @@ static FEMU_TEST_NOINLINE void test_server_infra_conn_limits(void) {
 
   int p1 = si_connect(&srv), p2 = si_connect(&srv);
   CHECK(femu_product_port_conn_count(&srv, 0U) == 2U);
+  /* The first refusal is noted, the next one within the interval only counted. */
+  CHECK(!srv.product_noted[0] && srv.product_refused[0] == 0U);
   int p3 = si_connect(&srv);
   CHECK(ms_pump_until_closed(&srv, p3));
   close(p3);
+  CHECK(srv.product_noted[0] && srv.product_refused[0] == 0U);
+  p3 = si_connect(&srv);
+  CHECK(ms_pump_until_closed(&srv, p3));
+  close(p3);
+  CHECK(srv.product_refused[0] == 1U);
+  /* Once the interval is over, the note says how many were refused meanwhile. */
+  CHECK(srv.product_noted_ms[0] >= 10000U);
+  srv.product_noted_ms[0] -= 10000U;
+  p3 = si_connect(&srv);
+  CHECK(ms_pump_until_closed(&srv, p3));
+  close(p3);
+  CHECK(srv.product_refused[0] == 0U && !srv.product_noted[1]);
   CHECK(femu_product_port_conn_count(&srv, 0U) == 2U && g_si.closes == 0);
   /* The shared ports still take theirs, up to their own quota. */
   int s1 = m7_connect_loopback(srv.bound_firestore_port), s2 = m7_connect_loopback(srv.bound_http_port);

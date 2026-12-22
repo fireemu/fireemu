@@ -310,6 +310,8 @@ void femu_rtdb_db_remove_namespace(femu_rtdb_db_t *db, femu_slice_t ns, bool del
  * name is not one the router answers, the text does not compile (`*detail`, malloc'ed, is the 400 text the request
  * would answer; NULL otherwise) or memory ran out. */
 bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len);
+/* Loads `text` as the rules of `ns` unless it already has rules, which stay. False when `ns` is left without any. */
+bool femu_rtdb_db_inherit_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text);
 
 /* `declare_index`: declares `.indexOn: spec` at `path` of `ns` (the rules will declare them; tests do directly). */
 bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path, femu_slice_t spec);
@@ -342,6 +344,13 @@ typedef void (*femu_rtdb_root_fn)(void *context, femu_slice_t ns, uint64_t clien
 void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, void *context);
 void femu_rtdb_visit_resources(const void *server, femu_rtdb_root_fn visit, void *context);
 void femu_rtdb_server_reset_scope(void *server, femu_slice_t project, bool deleting);
+/* `femu_rtdb_db_load_rules` for the rules a daemon starts with. Those of the daemon's `<project>-default-rtdb` are kept
+ * for the sessions created later. */
+bool femu_rtdb_server_load_startup_rules(void *server, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len);
+/* Gives `<project>-default-rtdb` the startup rules (with their `.indexOn`) of the daemon's own default instance. Rules
+ * the instance already has stay. True when there is nothing to inherit; false when the instance would be left without
+ * the rules, so the caller must not serve it. */
+bool femu_rtdb_server_inherit_rules(void *server, femu_slice_t project);
 
 /* Server snapshots select a project or all unclaimed projects. Standalone databases select an exact namespace or all.
  * Restoring a NULL snapshot clears the selected trees without removing rules or indexes. */

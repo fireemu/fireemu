@@ -10,6 +10,7 @@
   X(test_rtdb_ws_port) \
   X(test_rtdb_ws_reset_cascade) \
   X(test_rtdb_ws_session_cascade) \
+  X(test_rtdb_session_inherits_rules) \
   X(test_rtdb_7_delete_scope) \
   X(test_rtdb_ws_protocol) \
   X(test_rtdb_7_initial_stream) \
@@ -1906,6 +1907,52 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_session_cascade(void) {
   }
   CHECK(femu_product_port_conn_count(&srv, FEMU_PRODUCT_DATABASE) == 0U);
   close(writer_fd);
+  femu_server_destroy(&srv);
+}
+
+static unsigned rt7_sessions(femu_server_t *srv, const char *method, const char *body, char *resp, size_t cap) {
+  char headers[256];
+  snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\nContent-Type: application/json\r\n", srv->control_token);
+  return rt5_status_of(s3_send(srv, srv->bound_http_port, method, "/v1/sessions", headers, body, body ? strlen(body) : 0U, resp, cap));
+}
+
+/* A named session's default instance takes the rules the daemon's own started with. When they cannot be loaded the
+ * session is not created, so nothing is served without them; the next try creates it. */
+static FEMU_TEST_NOINLINE void test_rtdb_session_inherits_rules(void) {
+  static const char k_body[] = "{\"project\":\"demo-w1\",\"name\":\"w1\"}";
+  static const char k_put[] = "/a.json?ns=demo-w1-default-rtdb";
+  static char resp[16384];
+  femu_server_t srv;
+  femu_profile_t p;
+  rt5_daemon(&srv, &p, FEMU_PROFILE_STRICT, false, false);
+  void *ctx = srv.product_ctx[FEMU_PRODUCT_DATABASE];
+  femu_rtdb_db_t *db = femu_rtdb_server_db(ctx);
+  uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+  const femu_slice_t deny = femu_slice_from_cstr("{\"rules\":{\".read\":false,\".write\":false}}");
+  char *detail = NULL;
+  size_t len = 0U;
+  /* Rules of another instance are nobody's to inherit, and rules that do not compile are refused. */
+  CHECK(femu_rtdb_server_load_startup_rules(ctx, femu_slice_from_cstr("demo-other"), deny, &detail, &len));
+  CHECK(femu_rtdb_server_inherit_rules(ctx, femu_slice_from_cstr("demo-w0")));
+  CHECK(rt5_do(db, "PUT", "/a.json?ns=demo-w0-default-rtdb", NULL, "1") == 200U);
+  CHECK(!femu_rtdb_server_load_startup_rules(ctx, femu_slice_from_cstr("demo-test-default-rtdb"),
+                                             femu_slice_from_cstr("{\"rules\":{\".read\":1+}}"), &detail, &len));
+  CHECK(detail != NULL);
+  free(detail);
+  CHECK(!femu_rtdb_server_load_startup_rules(NULL, femu_slice_from_cstr("demo-test-default-rtdb"), deny, &detail, &len));
+  CHECK(femu_rtdb_server_inherit_rules(NULL, femu_slice_from_cstr("demo-w0")));
+  CHECK(femu_rtdb_server_load_startup_rules(ctx, femu_slice_from_cstr("demo-test-default-rtdb"), deny, &detail, &len));
+
+  femu_rtdb_rest_debug_fail_at(1U);
+  CHECK(rt7_sessions(&srv, "POST", k_body, resp, sizeof(resp)) == 500U);
+  femu_rtdb_rest_debug_fail_at(0U);
+  CHECK(rt7_sessions(&srv, "GET", NULL, resp, sizeof(resp)) == 200U && strstr(resp, "demo-w1") == NULL);
+  CHECK(!femu_session_is_named(&srv.services, femu_slice_from_cstr("demo-w1")));
+
+  CHECK(rt7_sessions(&srv, "POST", k_body, resp, sizeof(resp)) == 200U);
+  CHECK(rt7_sessions(&srv, "GET", NULL, resp, sizeof(resp)) == 200U && strstr(resp, "demo-w1") != NULL);
+  CHECK(rt5_status_of(s3_send(&srv, port, "PUT", k_put, NULL, "1", 1U, resp, sizeof(resp))) == 401U);
+  CHECK(rt5_status_of(s3_send(&srv, port, "PUT", k_put, RT5_OWNER "\r\n", "1", 1U, resp, sizeof(resp))) == 200U);
   femu_server_destroy(&srv);
 }
 
