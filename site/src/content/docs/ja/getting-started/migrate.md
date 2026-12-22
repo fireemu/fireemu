@@ -80,3 +80,21 @@ Fireemuは既存の`firebase.json`をそのまま読み込み、同じ既定ポ�
 - [プロファイルとproductionExact](../../guides/profiles/)
 - [互換性の表](../../compatibility/)
 - [制限事項](../../compatibility/limitations/)
+
+**ローカル移行時の設定**
+
+テストに必要な項目だけを`fireemu.toml`で有効にします。
+
+- `functions.passthroughEnv`の既定値は`[]`です。`strict`では`["APP_MODE"]`のように指定したホストの環境変数をdotenvファイルの読み込み前に渡します。予約名や認証情報用の変数は指定できません。
+- `functions.allowLocalhostOrigins`の既定値は`false`です。`true`にすると、`strict`でNode FunctionsのCORS許可リストに`localhost`、`127.0.0.1`、`[::1]`のHTTPとHTTPSのオリジンを追加できます。
+- `auth.allowCrossProjectIdTokens`の既定値は`false`です。複数プロジェクトにまたがるテストでのみ有効にしてください。Firestore、Storage、Realtime Databaseのセキュリティルールでは、アクセス先と異なる場合でもIDトークンの`aud`が示すプロジェクトでトークンを検証します。
+
+**不足しているFirestoreインデックスの記録**
+
+`strict`でインデックス不足による`FAILED_PRECONDITION`が発生したら、次のコマンドでテストを再実行します。
+
+```sh
+fireemu exec --profile strict --write-missing-indexes -- npm test
+```
+
+記録中は該当するクエリを通し、設定済みのファイル（既定は`firestore.indexes.json`）に不足分をマージします。`--write-missing-indexes=path/to/indexes.json`で出力先を指定できます。差分を確認し、フラグを外して再実行してください。Firebaseへのデプロイは行いません。

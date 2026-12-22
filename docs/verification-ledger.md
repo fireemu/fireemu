@@ -1,4 +1,23 @@
-# The requirement ledger and how its artifacts are resolved
+# Verification evidence
+
+## C11 engine
+
+Start with the [engine verification inventory](../engine/VERIFICATION.md). Record the revision, suite or proof name, assumptions and result for each requirement. Use the suite groups under `engine/test/suites/` for runtime evidence and the named seeds under `engine/test/fuzz/corpus/` for regression inputs.
+
+```sh
+make -C engine
+sh engine/scripts/run-suites.sh ./build/test_main
+sh engine/scripts/verify-pal.sh
+sh engine/scripts/verify-smt.sh
+sh engine/scripts/verify-tla.sh
+make -C engine fuzz-replay
+```
+
+Run `sh engine/scripts/verify-fstar.sh` for F* and Pulse proofs and `sh engine/scripts/verify-cbmc.sh` for bounded C checks. A passing model covers only its stated assumptions. Link the corresponding implementation tests separately.
+
+## Archived 0.x ledger
+
+The following reference describes the ledger and gates on `legacy/rust-v0`. Historical proofs apply to that implementation only.
 
 `verification/requirements/requirements.json` is the traceability ledger: it lists the
 requirements the project claims to hold and, for each one, the artifacts that prove it.
@@ -9,7 +28,7 @@ CI when the ledger and the repository disagree.
 The rule the gate enforces is simple: **a requirement that claims to be built names artifacts
 that exist**. A name that resolves to nothing is a false green, not evidence (ADR-010).
 
-## Requirement fields
+### Requirement fields
 
 | Field | Meaning |
 | --- | --- |
@@ -21,27 +40,27 @@ that exist**. A name that resolves to nothing is a false green, not evidence (AD
 | `note` | Optional prose; the place to explain what is still missing. |
 | `artifacts` | The evidence, per category (below). |
 
-## Artifact categories and how each one resolves
+### Artifact categories and how each one resolves
 
 | Category | Shape | Resolves against |
 | --- | --- | --- |
 | `quint` | `Model.qnt::Property` | The model and property must be registered in `verification/quint/src/model.rs`, the spec must exist under `verification/quint/specs`, and its evidence must validate. |
 | `loom` | list of snake_case names | Defined in `verification/loom/scenarios.json` **and** present as `fn <name>(` under `verification/loom/src`. |
 | `kani` | snake_case function name | A `#[kani::proof]` function of that name under `verification/kani`. An attribute such as `#[kani::unwind(4)]` may sit between the proof attribute and the function; a name that appears only in a comment does not resolve. |
-| `property` | snake_case function name | A function of that name defined in a Rust file under a `tests/` directory anywhere in the workspace (`proptest!` bodies count: they expand to `fn <name>(...)`). Property artifacts for the core invariants live in `verification/property/tests`. |
-| `fuzz` | snake_case target name | A file `fuzz/fuzz_targets/<name>.rs` under the repository root or under any crate. |
+| `property` | snake_case function name | A named property test in the archived test inventory. |
+| `fuzz` | snake_case target name | A registered fuzz target in the corresponding release. |
 | `mutation` | list of mutant IDs | `verification/mutants/catalog.json`. |
 | `conformance` | repository-relative path | The file or directory must exist. |
 | `integration` | list of repository-relative paths | Each must be an existing file. |
 
-## Status decides how strictly artifacts are resolved
+### Status decides how strictly artifacts are resolved
 
 - `implemented` and `partial`: every artifact must resolve, or be explicitly marked pending.
 - `planned`: the requirement describes work that does not exist yet, so its artifacts are not
   resolved. `integration` paths are the exception; they are always checked, because a stale test
   path is a mistake at any status.
 
-## Pending artifacts
+### Pending artifacts
 
 An artifact that is decided but not written yet is marked with the `pending:` prefix, keeping
 the intended name visible:
@@ -61,7 +80,7 @@ A pending artifact:
 Use it on `partial` requirements to say precisely which half is missing, and record the reason
 in `note`.
 
-## The gate for critical requirements
+### The gate for critical requirements
 
 A requirement with `criticality: critical` and `status: implemented` must have all three of:
 
@@ -72,20 +91,6 @@ A requirement with `criticality: critical` and `status: implemented` must have a
 
 Only resolved artifacts count. Every critical mutant in the catalog must also be referenced by
 at least one requirement.
-
-## Running it
-
-```sh
-cargo run -p traceability-check              # the gate; exits non-zero on any problem
-cargo test -p traceability-check             # the checker's own fixtures
-cargo test -p fireemu-verification-property      # the property artifacts
-python3 verification/kani/run.py                # executes every required Kani proof
-```
-
-`tools/traceability-check/tests/artifact_references.rs` holds table-driven fixtures: for every
-category, a missing reference must fail with the requirement ID and the artifact name, and a real
-one must pass. The last fixture runs the checker over this repository, so `cargo nextest run`
-fails as soon as the ledger and the repository drift apart.
 
 The Kani CI gate runs the pinned supported verifier through `verification/kani/run.py` and requires actual successful execution of the exact proof inventory. Missing tools, source inventory drift, empty selections, incomplete output, timeouts and failed proofs fail the gate. Merely compiling the ordinary empty-under-`cfg(kani)` verification crate does not execute a proof.
 

@@ -1,59 +1,21 @@
 # Development
 
-## Isolated Cargo builds
+## Build and test the C11 engine
 
-Concurrent agent sessions in the same checkout must not share Cargo artifacts. Run Cargo through the session wrapper with a short stable identifier:
-
-```sh
-scripts/cargo-session --session parser-fix -- cargo check -p fireemu-core-rules
-scripts/cargo-session --session parser-fix -- cargo nextest run -p fireemu-core-rules
-```
-
-The wrapper places artifacts in `target/agent/<session>/normal`. It rejects an existing `CARGO_TARGET_DIR` so an inherited environment cannot silently redirect several sessions into one directory. Worktrees already have independent repository-local `target` directories, but the wrapper also protects two writers using the same checkout.
-
-Modes that change compiler flags use independent artifacts. Loom runs use the dedicated mode:
+Run these commands from the repository root. The build produces `engine/build/femu_cli` and `engine/build/test_main`. The suite runner changes into `engine` before resolving the executable path.
 
 ```sh
-scripts/cargo-session --session concurrency --mode loom -- cargo test -p fireemu-verification-loom --release
+make -C engine
+sh engine/scripts/run-suites.sh ./build/test_main
+sh engine/scripts/verify-pal.sh
+sh engine/scripts/verify-smt.sh
+sh engine/scripts/verify-tla.sh
+make -C engine fuzz-replay
 ```
 
-The wrapper preserves existing `RUSTFLAGS` and appends `--cfg loom`. Do not use CI's `RUSTFLAGS=-D warnings` in local commands; workspace lint configuration already enforces repository warnings.
+Use `FEMU_SUITES_JOBS=2` before the suite command to cap concurrency. Run `make -C engine test` for the additional build and source checks and `make -C engine test-asan` for sanitizer coverage. Keep each worktree's build directory private to one build at a time.
 
-Use the default nextest profile for a focused inner loop. It stops after the first failure and does not pay the pull-request profile's process-leak observation period:
-
-```sh
-scripts/cargo-session --session parser-fix -- cargo nextest run -p fireemu-core-rules
-```
-
-Use `cargo nextest run --workspace --profile pr` as the full local gate. Do not add `--test-threads=1`; tests that require serialization must declare a nextest test group instead of disabling parallelism for the suite.
-
-## Local regression gate
-
-Every job in `.github/workflows/ci.yml` runs on pull requests, on pushes to `main` and on demand (`workflow_dispatch`); a change confined to `site/` skips it unless it touches the docs pages in `site/src/content/docs/`: the required `pr` job formats and compiles every target and runs the offline `pnpm -C conformance selftest` with full Git history, frozen Node dependencies, Node 24, Python 3.13, uv and pinned OpenSSL, and the `lint`, `test`, `verify`, platform, `package` and `ui` jobs run the runtime suite. Runtime tests also run locally. To record a local run as evidence, run nextest through the gate:
-
-```sh
-scripts/local-regression-gate --session compat --report docs.local/gates/compat.json -- -p fireemu-core-firestore -p fireemu-adapter-grpc
-```
-
-The gate runs `cargo nextest run --profile pr` (choose another profile with `--profile`) through `scripts/cargo-session` and writes a JSON report naming the commit, whether the tree was dirty, the profile, the arguments, the nextest and rustc versions, and the counts of tests run, passed, failed and skipped. It exits non-zero when a test fails, when cargo-nextest is not installed (`missing-dependency`) and when no test ran (`no-tests`), so an empty filter or a missing tool is never recorded as a pass. Cite the report, not the exit status, in work logs and issue closures. `scripts/local-regression-gate.test.sh` is its self-test.
-
-The report path must be new: existing files and symlinks are rejected before tests
-start. A same-directory temporary report is published exclusively, so concurrent
-runs cannot overwrite each other's receipts. A log/write/publication failure is
-not a test pass. Parsed successful runs must account for every executed test as
-passed; malformed or inconsistent summaries are rejected. `exitStatus` is normalized
-before publication to match the process result. The raw summary is retained.
-
-The shell-only fault tests need Python/pytest but do not need Rust:
-
-```sh
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest scripts/test_local_regression_gate.py
-```
-
-They inject a **fake nextest**, so they validate only the gate's reporting and file
-handling. The native self-test and the real workspace still have to run. Exclusive
-publication is not a power-loss durability guarantee, nor a complete source-tree
-attestation; the report's `commit` and `dirty` fields retain their existing scope.
+See the [verification guide](../engine/VERIFICATION.md) for tool prerequisites and proof scope, [fuzzing](fuzzing.md) for corpus updates and [mutation testing](mutation-testing.md) for checking whether the tests detect behavioral changes.
 
 ## Workflow action versions
 
@@ -70,48 +32,13 @@ gh actions-lock --verify   # what the ci.yml lint job runs
 
 Review the lockfile diff as a code change: a changed `commit` is new code in CI, and a changed `owner_id` or `repo_id` means the name now points at another repository or owner. The contract scripts read the lockfile without the network (`scripts/actions-lock-contract.rb`): every workflow must be in it, every external step must have a commit in it, and `heavy-verification.yml` and `kani.yml` must run the commits their contracts name, so a version change there also updates the commit in `scripts/heavy-verification-contract.rb` or `scripts/kani-ci-contract.rb`. `release.yml` must use one version of each action throughout. Dependabot (`.github/dependabot.yml`) checks weekly for new action versions and keeps at most five update pull requests open. Check that each one changes the lockfile entry along with the tag (`gh actions-lock --verify` in the lint job fails if it does not; run `gh actions-lock` on the branch then), and where the contracts name a commit, add that update to the branch. A reusable workflow call is outside the lockfile and needs a full commit SHA. `.github/workflows/quint.yml` is an input of the Quint evidence, so a change to it regenerates `verification/quint/evidence/`.
 
-`dtolnay/rust-toolchain` is named as `@v1` with an explicit `toolchain:` input. Its per-toolchain branches such as `stable` are rebuilt on every upstream change, which leaves an older commit of them unreachable from any ref, and the lockfile refuses an unreachable commit.
-
-## Post-pressure recovery harness
-
-`crates/fireemu/tests/recovery.rs` drives a real daemon through four phases (baseline, saturate, release, reuse) and samples what it retains after each: the logical Firestore charge and version count from `GET /v1/sessions/default/resources`, the retained snapshot bytes, the session count, and the process RSS, open file descriptors and child processes. The verdict is about retention, not speed: every logical gauge must return to its baseline after the release, and the reuse phase must be fully admitted and charge the store again. RSS is recorded but never asserted, because an allocator cache keeps it high after the logical charge is gone. A measurement that fails is recorded as missing with its reason and fails the verdict; it is never written as zero. The test also holds a snapshot across one release on purpose and checks that the verdict names it as a leak.
-
-```sh
-cargo nextest run -p fireemu --test recovery
-FIREEMU_RECOVERY_LONG=1 FIREEMU_RECOVERY_REPORT=docs.local/recovery/$(git rev-parse --short HEAD).json cargo nextest run -p fireemu --test recovery
-```
-
-Every run writes a JSON artifact (under the target tmpdir unless `FIREEMU_RECOVERY_REPORT` names a file) with the commit, dirty state, machine, toolchain, build profile, dataset, per-phase samples, verdict and the cleanup result. Compare runs only when the profile, dataset and machine match. The long dataset is opt-in and not part of any automatic job.
-
 ## Inspecting a running daemon
 
 `fireemu doctor` stays offline. `fireemu doctor --connect http://127.0.0.1:<control port>` adds what the running daemon retains for the default session, read from `GET /v1/sessions/default/resources`: every gauge with its measure (`logical`, `estimate` or `process`), current value, limit and reclaimable part, the refused admissions, and the outstanding retention roots. Only a loopback control URL is accepted. The same report drives the Runtime page of the UI and the `resources:assertQuiescent` assertion tests use.
 
-## Removing stale artifacts
-
-After renaming a crate, clean every session target that built the old name before continuing. Resolve and clean one exact target at a time:
-
-```sh
-target_dir=$(scripts/cargo-session --session parser-fix --print-target-dir)
-cargo clean --target-dir "$target_dir"
-```
-
-For periodic pruning, `cargo-sweep` may be used as an optional local maintenance tool. Always inspect the selected files first, run it only from the intended worktree, and use a bounded age:
-
-```sh
-cargo sweep --dry-run --time 7
-cargo sweep --time 7
-```
-
-Do not run recursive pruning over a parent that contains active worktrees. The repository does not install or invoke `cargo-sweep` automatically.
-
-If an unexpectedly warm build spends more system CPU time than user CPU time, first inspect free disk space, count the directories under the exact target's `debug/incremental` directory, and check for another Cargo process using that target. On macOS, a stalled security assessment process can also delay newly linked binaries; inspect the process state before attributing the delay to the compiler.
-
-The default Cargo development profile retains line tables for workspace crates while omitting dependency debug information. Use `--profile debugging` when full debug information is required; it has a separate artifact identity.
-
 ## Emulator UI size report
 
-`pnpm -C ui build` writes Vite's build manifest to `ui/dist/.vite/manifest.json`; the daemon does not embed that directory. The size report reads it to separate the initial bundle (the entry and its static imports) from route chunks loaded on demand and chunks several routes share, counts every emitted file once, and compresses with fixed gzip and Brotli settings:
+`pnpm -C ui build` writes Vite's build manifest to `ui/dist/.vite/manifest.json`. The size report reads it to separate the initial bundle (the entry and its static imports) from route chunks loaded on demand and chunks several routes share, counts every emitted file once, and compresses with fixed gzip and Brotli settings:
 
 ```sh
 pnpm -C ui build

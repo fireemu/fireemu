@@ -80,3 +80,23 @@ If your production Firebase project uses non-default settings, configure those d
 - [Profiles and productionExact](../../guides/profiles/)
 - [Compatibility tables](../../compatibility/)
 - [Limitations](../../compatibility/limitations/)
+
+**Local migration settings**
+
+Enable only the settings your tests need in `fireemu.toml`.
+
+- `functions.passthroughEnv` defaults to `[]`. In strict mode, list host variable names such as `["APP_MODE"]` to forward them before loading dotenv files. Reserved names and credential variables are rejected.
+- `functions.allowLocalhostOrigins` defaults to `false`. Set it to `true` to allow HTTP and HTTPS origins on `localhost`, `127.0.0.1` and `[::1]` in strict Node Functions CORS allowlists.
+- `auth.allowCrossProjectIdTokens` defaults to `false`. Enable it only for cross-project tests. Firestore, Storage and Realtime Database Security Rules then validate ID tokens against the project in the token's audience even when it differs from the target project.
+
+**Recording missing Firestore indexes**
+
+Run your tests with the strict profile. A query that needs a missing index fails with `FAILED_PRECONDITION`. On exit, `fireemu exec` reports how many queries were rejected, including repeated queries.
+
+To collect the missing definitions, rerun the same tests in recording mode.
+
+```sh
+fireemu exec --profile strict --write-missing-indexes -- npm test
+```
+
+Recording mode lets those queries run and merges the reported definitions into the configured index file, falling back to `firestore.indexes.json`. Use `--write-missing-indexes=path/to/indexes.json` to select an output file for a specific database. Review the diff and rerun the tests without the flag to verify the indexes under normal strict behavior. Recording does not deploy indexes to Firebase.
