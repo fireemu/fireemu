@@ -134,12 +134,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_refusals(vo
       {"[]", "f.json: firebase.json must be an object"},
       {"{\"schemaVersion\":1}",
        "f.json: this is a fireemu canonical configuration (it has schemaVersion), not a firebase.json; pass it with --config"},
-      {"{", "f.json: firebase.json does not parse"},
+      {"{", "f.json: firebase.json does not parse at line 1; check commas and quotes"},
       {"{\"firestore\":3}", "firebase.json: firestore must be an object or an array"},
       {"{\"firestore\":\"x\"}", "firebase.json: firestore must be an object or an array"},
       {"{\"firestore\":[{},1]}", "firebase.json: firestore[1] must be an object"},
-      {"{\"firestore\":{\"rulez\":\"x\"}}", "firebase.json: unknown key firestore.rulez"},
-      {"{\"firestore\":[{\"database\":\"a\",\"zzz\":1}]}", "firebase.json: unknown key firestore[0].zzz"},
       {"{\"firestore\":[{\"database\":7}]}", "firebase.json: firestore[0].database must be a string"},
       {"{\"firestore\":[{\"database\":\"abcd\"},{\"database\":\"abcd\"}]}",
        "firebase.json: firestore declares the database abcd twice"},
@@ -1324,13 +1322,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_edges(void)
     static char doc[600];
     char key[202];
     for (size_t len = 199U; len <= 201U; len++) {
+      notes[0] = 0;
       memset(key, 'k', len);
       key[len] = '\0';
       snprintf(doc, sizeof(doc), "{\"firestore\":{\"%s\":1}}", key);
-      CHECK(!sf2_parse(doc, "/w", &fb, notes, err, sizeof(err)));
+      CHECK(sf2_parse(doc, "/w", &fb, notes, err, sizeof(err)));
+      free(fb.databases);
       char want[300];
-      snprintf(want, sizeof(want), "firebase.json: unknown key firestore.%.*s", (int)(len > 200U ? 200U : len), key);
-      CHECK(strcmp(err, want) == 0);
+      snprintf(want, sizeof(want), "warning: unknown key firestore.%.*s ignored\n", (int)(len > 200U ? 200U : len), key);
+      CHECK(strcmp(notes, want) == 0);
       notes[0] = '\0';
       snprintf(doc, sizeof(doc), "{\"%s\":1}", key);
       CHECK(sf2_parse(doc, "/w", &fb, notes, err, sizeof(err)));

@@ -72,7 +72,7 @@ static const struct { const char *key; enum service service; } routes[] = {
 typedef struct {
   const char *name, *runtime;
   const char *function_source;
-  bool missing_function_source;
+  bool missing_function_source, default_source;
   char absolute_source[PATH_MAX];
   femu_python_env_t python;
   bool is_python;
@@ -375,7 +375,7 @@ static bool discover(execution *x, const char **config, const char **firebase) {
     femu_slice_t input = femu_slice_from_bytes(data, n);
     if (!ferror(f)) ok = *config ?
       femu_config_parse(input, toml != NULL, toml ? "" : name, &x->cfg, NULL, NULL, error, sizeof(error)) :
-      femu_firebase_json_parse_selected(false, &x->hosting, input, name, base, x->fb, NULL, NULL, error, sizeof(error));
+      femu_firebase_json_parse_selected(false, &x->hosting, input, name, base, x->fb, x->plan ? print_config_note : NULL, (void *)name, error, sizeof(error));
     free(data);
   }
   fclose(f);
@@ -435,10 +435,11 @@ static int load_configuration(execution *x) {
   }
   uint32_t origin = femu_exec_firebase_source(firebase != NULL, x->firebase != NULL, config != NULL);
   if (origin != FEMU_EXEC_FB_NONE) {
-    if (origin != FEMU_EXEC_FB_DISCOVERED && !femu_firebase_json_load_selected(firebase, cfg->allow_non_loopback_hosts, &x->hosting, fb, NULL, NULL, error, sizeof(error))) {
+    if (origin != FEMU_EXEC_FB_DISCOVERED && !femu_firebase_json_load_selected(firebase, cfg->allow_non_loopback_hosts, &x->hosting, fb, x->plan ? print_config_note : NULL, (void *)firebase, error, sizeof(error))) {
       fprintf(stderr, "error: %s\n", error);
       return 1;
     }
+    if (fb->has_edition) cfg->profile.firestore_enterprise = fb->enterprise;
     if (x->plan && !x->quiet && *fb->hosting_reason)
       femu_hosting_print_note(firebase, fb->hosting_reason);
     x->firebase_path = absolute_path(firebase);
@@ -540,6 +541,7 @@ static bool resolve(execution *x) {
           source = x->plans[i].absolute_source;
         }
         x->plans[i].function_source = source;
+        x->plans[i].default_source = bases && bases[i].default_source;
       }
       x->started[FUNCTIONS] = true;
     }
@@ -1568,7 +1570,8 @@ static void plan_text(const execution *x, const char *cwd) {
   for (size_t k = 0; k < x->plan_count; ++k) {
     const function_plan *plan = &x->plans[k];
     printf("\nFunctions codebase %s: ", plan->name);
-    display(plan->function_source);
+    if (plan->default_source) printf("source: functions (default)");
+    else display(plan->function_source);
     putchar('\n');
     if (plan->runner.source) printf("  runner: %s\n", plan->runner.path);
     if (plan->is_python && plan->runner.source) {
@@ -1645,7 +1648,7 @@ static bool check_functions(const execution *run, function_plan *x) {
   return true;
 }
 
-static int execute(execution *x) {
+static int execute(execution *x, bool validate_only) {
   if (x->attach) {
     if (femu_cli_attach_environment(x->project) || !handlers(notify, false)) return 1;
     pid_t daemon = 0;
@@ -1693,8 +1696,10 @@ static int execute(execution *x) {
       free(cwd);
       return 1;
     }
-    if (x->json) plan_json(x, cwd);
-    else plan_text(x, cwd);
+    if (!validate_only) {
+      if (x->json) plan_json(x, cwd);
+      else plan_text(x, cwd);
+    }
     fflush(stdout);
     free(cwd);
     if (x->hosting_error) fprintf(stderr, "error: %s\n", x->hosting_error);
@@ -1726,7 +1731,7 @@ static int execute(execution *x) {
   return supervise(x);
 }
 
-int femu_cli_exec(int argc, char **argv) {
+int femu_cli_exec(int argc, char **argv, bool validate_only) {
   execution x = {0};
   size_t capacity = femu_cli_reserve_size((size_t)argc, 8U, SIZE_MAX);
   if (!capacity) return 1;
@@ -1735,7 +1740,7 @@ int femu_cli_exec(int argc, char **argv) {
   x.allow_list = calloc((size_t)argc, sizeof(char *));
   int rc = x.allow_list ? parse(&x, argc, argv) : 1;
   femu_config_cli_profile = x.profile;
-  if (!rc) rc = execute(&x);
+  if (!rc) rc = execute(&x, validate_only);
   femu_config_cli_profile = NULL;
   for (size_t i = 0; i < ROUTES; ++i) {
     free(x.values[i]);

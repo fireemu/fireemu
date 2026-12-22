@@ -4,7 +4,7 @@
 
 /* A selected document owns the JSON slices until the command finishes. */
 typedef struct femu_hosting_config {
-  bool given, named;
+  bool given, named, strict_keys;
   femu_arena_t arena;
   const femu_json_val_t *sites;
   femu_json_val_t ignore_roots;

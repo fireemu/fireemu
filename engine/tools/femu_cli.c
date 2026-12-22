@@ -1023,8 +1023,10 @@ static char *read_regular_config(const char *path, struct stat *info) {
 
 /* --- `up --config` --- */
 
-static void print_config_note(void *ctx, const char *text) {
-  femu_diagnostic_line("note: %s: %s", (const char *)ctx, text);
+void print_config_note(void *ctx, const char *text) {
+  if (!strncmp(text, "warning: ", 9)) femu_diagnostic_line("warning: %s: %s", (const char *)ctx, text + 9);
+  else if (strstr(text, "in firebase.json is not read")) femu_diagnostic_line("warning: %s: %s", (const char *)ctx, text);
+  else femu_diagnostic_line("note: %s: %s", (const char *)ctx, text);
 }
 
 /* A rules file a configuration names (read from the working directory when relative); `NULL` after printing
@@ -2147,6 +2149,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   femu_profile_t *profile = owned->has_config ? &owned->config.profile : &default_profile;
+  if (owned->firebase_json.has_edition) profile->firestore_enterprise = owned->firebase_json.enterprise;
   const char *cross = getenv("FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS");
   if (cross && *cross) {
     size_t len = strlen(cross);
@@ -2601,6 +2604,9 @@ static int cmd_up(int argc, char **argv) {
       }
     }
   }
+  if (!strcmp(argv[1], "__exec-daemon") && srv.services.rejected_missing_indexes && !write_indexes)
+    femu_diagnostic_line("note: %" PRIu64 " %s rejected for missing indexes; re-run with --write-missing-indexes to record them.",
+                         srv.services.rejected_missing_indexes, srv.services.rejected_missing_indexes == 1 ? "query" : "queries");
   bool indexes_ok = !write_indexes || write_missing_indexes(&srv, write_indexes, log_quiet);
   bool export_ok = true;
   if (rc == 0 && export_dir != NULL) {
@@ -2733,7 +2739,7 @@ int main(int argc, char **argv) {
       }
       if (required && i + 1 < argc && strcmp(argv[i + 1], "--")) args[count++] = argv[++i];
     }
-    int result = !up || femu_cli_supervised_up(count, args) ? femu_cli_exec(count, args) : cmd_up(count, args);
+    int result = !up || femu_cli_supervised_up(count, args) ? femu_cli_exec(count, args, false) : cmd_up(count, args);
     free(args);
     return result;
   }

@@ -944,7 +944,8 @@ static FEMU_TEST_NOINLINE void test_cov_fbj_sections_and_errors(void) {
   /* Firestore section */
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":1}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":[1]}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
-  CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":{\"x\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":{\"x\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
+  free(fb.databases);
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":{\"database\":\"\"}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":{\"database\":\"a\\nb\"}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":{\"database\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
@@ -973,7 +974,7 @@ static FEMU_TEST_NOINLINE void test_cov_fbj_sections_and_errors(void) {
   /* RTDB database section */
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":1}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":[1]}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
-  CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":{\"x\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":{\"x\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":{\"rules\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":[{\"instance\":\"i\"}]}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":[{\"rules\":\"r\"}]}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
@@ -986,12 +987,12 @@ static FEMU_TEST_NOINLINE void test_cov_fbj_sections_and_errors(void) {
   /* Functions section & femu_firebase_select_functions */
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":1}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":[1]}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
-  CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":{\"x\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":{\"x\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":{\"source\":\"f\",\"codebase\":\"BAD!\"}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":{\"source\":\"f\",\"runtime\":\"\"}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":{\"source\":\"f\",\"ignore\":1}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":{\"source\":\"f\",\"ignore\":[1]}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
-  CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":{}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":{}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":[{\"source\":\"a\",\"codebase\":\"dup\"},{\"source\":\"b\",\"codebase\":\"dup\"}]}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"functions\":[{\"source\":\"fn-a\",\"codebase\":\"alpha\",\"runtime\":\"nodejs20\",\"ignore\":[\"node_modules\"]},{\"source\":\"fn-d\",\"codebase\":\"default\"}]}"),
                                   "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));

@@ -45,6 +45,7 @@
 #define FEMU_FN_CODEBASE_LIMIT 32U
 typedef struct femu_fn_codebase {
   char name[64], runtime[64];
+  bool default_source;
   char source[FEMU_FIREBASE_JSON_MAX_PATH];
   char ignore[8192];
 } femu_fn_codebase_t;
@@ -84,6 +85,7 @@ typedef struct {
   femu_firebase_rtdb_entry_t rtdb[FEMU_RTDB_RULE_FILES];
   size_t storage_count;
   femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
+  bool has_edition, enterprise, strict_keys;
   size_t database_count;
   /* 解析成功時の所有権は呼び出し側に移る。再利用前と終了時にfreeする。 */
   femu_firebase_json_database_t *databases;

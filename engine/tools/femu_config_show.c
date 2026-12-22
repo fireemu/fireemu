@@ -27,6 +27,7 @@
 #include "femu_config.h"
 #include "femu_config_port_source.h"
 #include "femu_firebase_json.h"
+#include "femu_firebase_json_decide.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_registry.h"
 #include "femu_ps_rest_json.h"
@@ -1482,6 +1483,10 @@ static bool discover_inspection(inspect_options_t *o, char *parent, size_t cap) 
 const char femu_discovered_hint[] = " (this file was found by searching from the working directory, not named on the command line; pass --config or --firebase-json to choose the file, or --no-config-discovery to use none)";
 
 void femu_config_discovery_error(const char *name, bool toml, const char *message) {
+  if (!toml && !strncmp(message, name, strlen(name)) && message[strlen(name)] == ':') {
+    femu_diagnostic_line("error: %s", message);
+    return;
+  }
   const char *separator = toml && message[0] == ':' ? "" : ": ";
   femu_diagnostic_line("error: %s%s%s%s", name, separator, message, toml ? femu_discovered_hint : "");
 }
@@ -1779,7 +1784,12 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   if (o.firebase && !fb_text.ptr) {
     if (!inspect_read(o.firebase, discovery && !o.config, &arena, &fb_text)) goto done;
     if (!fb_text.ptr) o.firebase = NULL;
-    else if (!valid_config_json(fb_text, o.firebase, hint)) goto done;
+    else {
+      uint8_t *bytes = (uint8_t *)fb_text.ptr;
+      uint8_t state = femu_fbj_mask(bytes, fb_text.len);
+      if (state >= 4 && state <= 6) { fprintf(stderr, "error: unterminated comment in firebase.json\n"); goto done; }
+      if (!valid_config_json(fb_text, o.firebase, hint)) goto done;
+    }
   }
   if (o.firebase) {
     fb_label = femu_config_display_path(o.firebase);
@@ -1794,8 +1804,10 @@ static int inspect_command(int argc, char **argv, bool manifest) {
     if (!fb_label) goto done;
     selected.given = selection.given;
     selected.named = selection.hosting;
+    selected.strict_keys = !o.show && !manifest;
     if (!femu_firebase_json_parse_selected(cfg.allow_non_loopback_hosts, &selected, fb_text, fb_label, base, fb, NULL, NULL, err, sizeof(err))) goto done;
     if (femu_json_parse(fb_text, &arena, &fb_root) != FEMU_JSON_OK || !check_firebase_keys(&fb_root, fb_label, hint)) goto done;
+    if (fb->has_edition) cfg.profile.firestore_enterprise = fb->enterprise;
     if (*fb->hosting_reason) skip = fb->hosting_reason;
     if (skip && o.show) femu_hosting_print_note(fb_label, skip);
   }

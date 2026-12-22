@@ -77,6 +77,7 @@ static inline void femu_cli_announce_stop(int sig) {
 int femu_inspect_port(const char *value, uint16_t *port);
 int femu_inspect_runner(char *const *runner);
 FILE *femu_discover_firebase(char *path, char *base, size_t cap);
-int femu_cli_exec(int argc, char **argv);
+void print_config_note(void *ctx, const char *text);
+int femu_cli_exec(int argc, char **argv, bool validate_only);
 #endif
 #endif

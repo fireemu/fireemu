@@ -3134,6 +3134,8 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
     fs_report_missing(svc, proj, db, p, arena);
   uint32_t refusal = femu_fs_query_index_refusal(p->kind, explain);
   if (refusal == 0U) return FEMU_SVC_OK;
+  if (svc->rejected_missing_indexes++ == 0)
+    fprintf(stderr, "note: FAILED_PRECONDITION: missing Firestore index; re-run with --write-missing-indexes to record missing indexes.\n");
   if (refusal == 1U) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_PLAN_ONLY_MISSING_INDEX);
   char id[16];
   const char *message;

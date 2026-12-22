@@ -403,6 +403,7 @@ typedef struct femu_missing_report {
 } femu_missing_report_t;
 
 typedef struct {
+  uint64_t rejected_missing_indexes;
   femu_missing_report_t *missing_reports;
   uint8_t observed_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
   uint8_t observed_limit_warning_count;

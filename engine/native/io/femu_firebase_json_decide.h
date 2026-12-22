@@ -7,6 +7,59 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* States: outside, string, escape, line, block opener, block, block star, closing slash. */
+static inline uint8_t femu_fbj_step(uint8_t state, uint8_t ch, uint8_t next)
+  _requires(state <= 7)
+  _ensures(return <= 7)
+  _ensures(state == 1 && ch == 92 ==> return == 2)
+  _ensures(state == 2 ==> return == 1)
+  _ensures(state == 0 && ch == 47 && next == 47 ==> return == 3)
+  _ensures(state == 0 && ch == 47 && next == 42 ==> return == 4)
+  _ensures(state == 6 && ch == 47 ==> return == 7)
+{
+  if (state == 1U) return ch == 92U ? 2U : ch == 34U ? 0U : 1U;
+  if (state == 2U) return 1U;
+  if (state == 3U) return ch == 10U || ch == 13U ? 0U : 3U;
+  if (state == 4U) return 5U;
+  if (state == 6U && ch == 47U) return 7U;
+  if (state == 5U || state == 6U) return ch == 42U ? 6U : 5U;
+  if (ch == 47U && next == 47U) return 3U;
+  if (ch == 47U && next == 42U) return 4U;
+  return ch == 34U ? 1U : 0U;
+}
+
+/* Mask comments in place. Return the final scanner state for unterminated blocks. */
+static inline uint8_t femu_fbj_mask(_array uint8_t *s, size_t len)
+  _requires(s._length == len)
+  _ensures(return <= 7)
+  _ensures(len == 0 ==> return == 0)
+  _ensures(_forall(size_t k, k < len ==> (s[k] == _old(s[k]) || (s[k] == 32 && _old(s[k]) != 10 && _old(s[k]) != 13))))
+{
+  size_t i = 0U;
+  uint8_t state = 0U;
+  while (i < len)
+    _invariant(s._length == len && i <= len && state <= 7)
+    _invariant(i == 0 ==> state == 0)
+    _invariant(_forall(size_t k, k < len ==> (s[k] == _old(s[k]) || (k < i && s[k] == 32 && _old(s[k]) != 10 && _old(s[k]) != 13))))
+    _decreases(len - i)
+  {
+    uint8_t ch = s[i];
+    uint8_t next = 0U;
+    if (i + 1U < len) next = s[i + 1U];
+    if (i == 0U && len >= 3U && ch == 239U && next == 187U && s[2] == 191U) {
+      s[0] = 32U;
+      s[1] = 32U;
+      s[2] = 32U;
+      i = 3U;
+      continue;
+    }
+    state = femu_fbj_step(state, ch, next);
+    if (state >= 3U && ch != 10U && ch != 13U) s[i] = 32U;
+    i = i + 1U;
+  }
+  return state;
+}
+
 /* JSON kinds as femu_json_kind_t numbers them. */
 #define FEMU_FBJ_KIND_ARRAY 5
 #define FEMU_FBJ_KIND_OBJECT 6
