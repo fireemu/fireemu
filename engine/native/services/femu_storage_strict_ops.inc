@@ -551,7 +551,7 @@ static femu_storage_upload_t *se_open_session(se_ctx_t *c,
                                 (size_t)FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES) != 0U) {
     return NULL;
   }
-  femu_storage_upload_t *u = alloc_upload_slot(svc, gcs);
+  femu_storage_upload_t *u = alloc_upload_slot(svc, gcs, c->now);
   if (u == NULL) return NULL;
   /* The session records the app App Check admitted its start for (none when privileged or not enforced). */
   if (femu_storage_session_credential(c->ac.bound, c->ac.privileged)) {
@@ -3766,6 +3766,7 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   c.shape.has_origin = has_origin;
   c.shape.origin = origin;
   c.shape.now_unix_seconds = (int64_t)(femu_i128_to_native(now) / (__int128)1000000000);
+  storage_expire_uploads(svc, now);
   (void)se_route(&c);
   if (femu_storage_note_success(c.note_bucket.len, c.note_bucket.len == 0U ? 0U : *out_status)) se_note_undeclared_bucket(&c, c.note_bucket);
   bool framed = false;
@@ -3926,6 +3927,12 @@ static bool se_restore_metadata(se_ctx_t *c, se_obj_meta_t *m, const femu_json_v
   }
   se_patch_text(doc, "timeCreated", false, &m->time_created);
   se_patch_text(doc, "updated", false, &m->updated);
+  /* STANDARD is what an absent class means. Any other text is ignored: the class is answered in a header. */
+  const femu_json_val_t *class = femu_json_object_get(doc, femu_slice_from_cstr("storageClass"));
+  if (class != NULL && class->kind == FEMU_JSON_STRING && femu_storage_class_token(class->u.str_val.ptr, class->u.str_val.len) &&
+      !se_is(class->u.str_val, "STANDARD")) {
+    m->storage_class = class->u.str_val;
+  }
   const femu_json_val_t *tokens = femu_json_object_get(doc, femu_slice_from_cstr("downloadTokens"));
   if (!tokens) return true;
   if (tokens->kind != FEMU_JSON_ARRAY) return false;

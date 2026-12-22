@@ -45,13 +45,16 @@ static bool artifact_write_project_json(const femu_auth_artifact_project_t *proj
   return n > 0 && (size_t)n < cap;
 }
 
-/* Read one owned bounded regular file. The caller holds the containing directory open. */
+/* Read one owned bounded regular file. The caller holds the containing directory open. A file over `limit` fails with
+ * EFBIG. */
 static char *artifact_read_limited(int parent, const char *name, femu_slice_t *out, size_t limit) {
   int fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return NULL;
   struct stat st;
   char *data = NULL;
-  size_t cap = fstat(fd, &st) == 0
+  bool inspected = fstat(fd, &st) == 0;
+  bool oversized = inspected && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size > limit;
+  size_t cap = inspected
       ? (size_t)artifact_read_capacity(S_ISREG(st.st_mode), st.st_size, limit, SIZE_MAX) : 0;
   if (cap) {
     size_t used = 0;
@@ -71,6 +74,7 @@ static char *artifact_read_limited(int parent, const char *name, femu_slice_t *o
     }
   }
   (void)close(fd);
+  if (oversized) errno = EFBIG;
   return data;
 }
 

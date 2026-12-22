@@ -201,6 +201,11 @@ schedule_tlc_violation NamedRestore rotate Isolation
 schedule_tlc_violation NamedRestore leak Isolation
 schedule_tlc_violation NamedRestore skipaccount Isolation
 schedule_tlc_violation NamedRestore skiprules Isolation
+schedule_tlc SessionUploads "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation SessionUploads clearall Isolation
+schedule_tlc_violation SessionUploads keepown Isolation
+schedule_tlc_violation SessionUploads skipcatalog Isolation
+schedule_tlc_violation SessionUploads latescan Isolation
 schedule_tlc Worlds "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation Worlds foreign Isolation
 schedule_tlc ResourcesSessionScope "$TLC_WORKERS_LIGHT"

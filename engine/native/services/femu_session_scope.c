@@ -37,6 +37,7 @@ typedef struct femu_session_snap {
   struct femu_fault_plan *faults;
   struct femu_ps_scope_snapshot *pubsub;
   struct femu_rtdb_snapshot *rtdb;
+  struct femu_fs_admin *fs_admin; /* databases, indexes, field configuration and TTL policies */
 } femu_session_snap_t;
 
 femu_slice_t femu_session_snap_name(const femu_session_snap_t *snap)
@@ -98,6 +99,7 @@ static void snap_free(femu_session_snap_t *snap) {
   femu_fault_destroy(snap->faults);
   femu_ps_scope_snapshot_free(snap->pubsub);
   femu_rtdb_snapshot_destroy(snap->rtdb);
+  femu_fs_admin_destroy(snap->fs_admin);
   free(snap);
 }
 
@@ -208,6 +210,25 @@ static bool sel_match(const scope_sel_t *sel, femu_slice_t key) {
   if (sel->project.len > 0U) return femu_slice_eq(project, sel->project);
   uint64_t serial;
   return femu_sessions_named_serial(sel->reg, project, &serial, NULL);
+}
+
+typedef struct {
+  const femu_session_registry_t *reg;
+  const femu_slice_t *project; /* NULL: the daemon's own session */
+} upload_owner_t;
+
+static bool upload_owned(void *ctx, femu_slice_t bucket) {
+  const upload_owner_t *owner = ctx;
+  femu_slice_t project = femu_slice_from_cstr(femu_sessions_project_of_bucket(owner->reg, bucket));
+  if (owner->project != NULL) return femu_slice_eq(project, *owner->project);
+  uint64_t serial;
+  return !femu_sessions_named_serial(owner->reg, project, &serial, NULL);
+}
+
+void femu_session_scope_clear_uploads(femu_services_t *svc, const femu_slice_t *project) {
+  upload_owner_t owner = {scope_registry(svc), project};
+  if (owner.reg != NULL) femu_storage_clear_uploads_of(svc, upload_owned, &owner);
+  else if (project == NULL) femu_storage_clear_uploads(svc); /* no registry: every bucket is the daemon's */
 }
 
 typedef struct {
@@ -370,7 +391,10 @@ static bool scope_put_back(femu_services_t *svc, femu_session_registry_t *reg, f
     }
   }
   femu_arena_destroy(&arena);
-  if (ok) femu_services_replace_project(svc, project); /* reads and transactions of before see no more of it */
+  if (ok) {
+    femu_session_scope_clear_uploads(svc, &project); /* no upload of before commits an object into what replaces it */
+    femu_services_replace_project(svc, project); /* reads and transactions of before see no more of it */
+  }
   return ok;
 }
 
@@ -497,6 +521,11 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
   }
   if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_fault_snapshot_bytes(snap->faults));
   ok = ok && femu_fs_timeline_capture(svc, &project, &snap->fs_timelines);
+  if (ok) {
+    snap->fs_admin = femu_fs_admin_capture(svc->fs_admin, project);
+    ok = snap->fs_admin != NULL;
+    if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_fs_admin_captured_bytes(snap->fs_admin));
+  }
   ok = ok && femu_appcheck_capture_project(svc->appcheck, project, &snap->appcheck);
   if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_appcheck_project_snapshot_bytes(snap->appcheck));
   if (ok && pubsub != NULL) {
@@ -558,11 +587,14 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
     prepared = femu_ps_registry_prepare_scope_restore(pubsub, snap->pubsub, scope_owns_project, &project, ps_error);
   }
   femu_fault_plan_t *faults = NULL;
+  femu_fs_admin_t *fs_admin = NULL;
   rules_snapshot_t *rules = rules_snapshot_prepare(svc, snap->rules, &project);
   if (!rules || (action != SCOPE_NO_PUBSUB && prepared == NULL) || !femu_fault_clone(snap->faults, &faults) ||
+      !femu_fs_admin_prepare_restore(svc, snap->fs_admin, project, &fs_admin) ||
       !scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
     rules_snapshot_free(rules);
     femu_fault_destroy(faults);
+    femu_fs_admin_destroy(fs_admin);
     femu_fs_timeline_list_destroy(clock);
     femu_appcheck_project_restore_destroy(appcheck);
     femu_ps_scope_restore_free(prepared);
@@ -572,6 +604,7 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
    * observe this transition in progress. */
   if (prepared != NULL) femu_ps_scope_restore_commit(prepared);
   femu_fault_replace(reg, session, faults);
+  femu_fs_admin_commit_restore(svc, project, fs_admin);
   femu_fs_timeline_replace(svc, &project, clock);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   /* The prepared table borrows the unaffected entries until this ownership transfer. */

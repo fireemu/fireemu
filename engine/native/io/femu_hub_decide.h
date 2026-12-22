@@ -170,4 +170,11 @@ static inline bool femu_hub_storage_lost(uint64_t noncurrent, uint64_t versioned
   return noncurrent != 0U || versioned != 0U || labeled != 0U || public_read != 0U;
 }
 
+/* Whether an export left out identity provider configurations: OIDC, inbound SAML or default provider entries. */
+static inline bool femu_hub_providers_lost(uint64_t oidc, uint64_t saml, uint64_t default_idps)
+  _ensures(return == (oidc != 0 || saml != 0 || default_idps != 0))
+{
+  return oidc != 0U || saml != 0U || default_idps != 0U;
+}
+
 #endif

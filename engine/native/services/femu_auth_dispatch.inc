@@ -347,7 +347,6 @@ static const char *auth_check_sign_in_code(const femu_services_t *svc,
  * a link to a number another account holds, and a credential for that number's owner for an hour. It is stored
  * beside the phone codes as `vcode/proof-<sequence>-<128 keyed bits>` in state 2, which no code check accepts and
  * no listing shows, so that whatever ends the codes (a reset, a restore, a project's removal) ends it too. */
-#define FEMU_AUTH_TEMPORARY_PROOF_TTL_SECONDS 3600LL
 #define FEMU_AUTH_TEMPORARY_PROOF_STATE 2LL
 #define FEMU_AUTH_TEMPORARY_PROOF_MAX_LEN 96U
 
@@ -400,7 +399,12 @@ static bool auth_reply_temporary_proof(femu_services_t *svc,
   }
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
-  bool removed = femu_btree_remove(&staged, code_key, NULL) == FEMU_STORE_OK;
+  auth_room_t room = auth_make_code_room(svc, &staged, AUTH_CODES_PROOF, (femu_slice_t){0}, now, arena);
+  if (room == AUTH_ROOM_FULL) {
+    femu_btree_destroy(&staged);
+    return auth_reply_invalid(arena, AUTH_CODES_FULL_ERROR, AUTH_OUT);
+  }
+  bool removed = room == AUTH_ROOM_MADE && femu_btree_remove(&staged, code_key, NULL) == FEMU_STORE_OK;
   bool stored = removed && femu_btree_upsert(&staged, key, record, NULL) == FEMU_STORE_OK;
   uint64_t next;
   if (!femu_auth_mfa_published(removed, stored, seq, &next)) {
@@ -1271,6 +1275,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         if (femu_json_parse(sc.vals[i], arena, &jo) != FEMU_JSON_OK || jo.kind != FEMU_JSON_OBJECT) continue;
         const femu_json_val_t *jst = femu_json_object_get(&jo, femu_slice_from_cstr("state"));
         if (jst != NULL && jst->kind == FEMU_JSON_INT64 && jst->u.int64_val != 1LL) continue;
+        if (auth_link_lapsed(svc, &jo, now)) continue;
         const femu_json_val_t *jem = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
         const femu_json_val_t *jrt = femu_json_object_get(&jo, femu_slice_from_cstr("requestType"));
         const femu_json_val_t *jlk = femu_json_object_get(&jo, femu_slice_from_cstr("oobLink"));
@@ -1331,6 +1336,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         if (femu_json_parse(sc.vals[i], arena, &jv) != FEMU_JSON_OK || jv.kind != FEMU_JSON_OBJECT) continue;
         const femu_json_val_t *jst = femu_json_object_get(&jv, femu_slice_from_cstr("state"));
         if (jst != NULL && jst->kind == FEMU_JSON_INT64 && jst->u.int64_val != 1LL) continue;
+        int64_t created;
+        if (auth_code_standing(svc, AUTH_CODES_PHONE, &jv, (femu_slice_t){0}, now, &created) == 1U) continue;
         const femu_json_val_t *jph = femu_json_object_get(&jv, femu_slice_from_cstr("phoneNumber"));
         const femu_json_val_t *jcd = femu_json_object_get(&jv, femu_slice_from_cstr("code"));
         if (em > 0U) (void)femu_sbuf_put_byte(&rb, ',');
@@ -3706,12 +3713,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&ob, new_email);
     (void)femu_sbuf_puts(&ob, ",\"uid\":");
     (void)femu_sbuf_put_json_str(&ob, target_uid);
-    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
-      char stamp[64];
-      int len = snprintf(stamp, sizeof(stamp), ",\"createdMs\":%" PRId64, auth_instant_millis(now));
-      (void)femu_sbuf_put(&ob, stamp, (size_t)len);
-      has_uid_tver = false;
-    }
+    char stamp[64];
+    int stamp_len = snprintf(stamp, sizeof(stamp), ",\"createdMs\":%" PRId64, auth_instant_millis(now));
+    (void)femu_sbuf_put(&ob, stamp, (size_t)stamp_len);
+    if (svc->profile.kind == FEMU_PROFILE_STRICT) has_uid_tver = false;
     if (has_uid_tver) {
       char tvb[64];
       int tvbn = snprintf(tvb, sizeof(tvb), ",\"hasUidTver\":true,\"uidTver\":%" PRIu64, uid_tver);
@@ -3751,7 +3756,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return auth_reply_oom(arena, AUTH_OUT);
     }
-    if (femu_btree_upsert(&staged, okey, orec_sl, NULL) != FEMU_STORE_OK) {
+    auth_room_t room = auth_make_code_room(svc, &staged, AUTH_CODES_LINK, (femu_slice_t){0}, now, arena);
+    if (room == AUTH_ROOM_FULL) {
+      femu_btree_destroy(&staged);
+      return auth_reply_invalid(arena, AUTH_CODES_FULL_ERROR, AUTH_OUT);
+    }
+    if (room == AUTH_ROOM_OOM || femu_btree_upsert(&staged, okey, orec_sl, NULL) != FEMU_STORE_OK) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
@@ -3813,6 +3823,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         femu_auth_expired(created, 0U, 3600, AUTH_SECONDS_NANOS(now))) {
       return auth_reply_invalid(arena, "EXPIRED_OOB_CODE", AUTH_OUT);
     }
+    if (auth_link_lapsed(svc, &jo, now)) o_state = 0U;
     uint8_t req_kind = o_kind >= 1U && o_kind <= 4U ? femu_auth_action_kind(production, o_kind, inspect_only) : 1U;
     uint8_t trc = FemuStorageAuthSpec_auth_oob_transition(o_state, inspect_only || req_kind == 2U, req_kind, o_kind);
     if (trc == 0U) {
@@ -4000,6 +4011,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         if (jk != NULL && jk->kind == FEMU_JSON_INT64) o_kind = (uint8_t)jk->u.int64_val;
       }
     }
+    if (o_state != 0U && auth_link_lapsed(svc, &jo, now)) o_state = 0U;
     if (FemuStorageAuthSpec_auth_oob_transition(o_state, false, 2U /* EMAIL_SIGNIN */, o_kind) != 2U) {
       return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
     }
@@ -4284,7 +4296,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     femu_cow_btree_t staged;
     femu_btree_fork_view(&svc->auth_store, &staged);
-    if (femu_btree_upsert(&staged, vkey, vrec_sl, NULL) != FEMU_STORE_OK) {
+    auth_room_t room = auth_make_code_room(svc, &staged, AUTH_CODES_PHONE, (femu_slice_t){0}, now, arena);
+    if (room == AUTH_ROOM_FULL) {
+      femu_btree_destroy(&staged);
+      return auth_reply_invalid(arena, AUTH_CODES_FULL_ERROR, AUTH_OUT);
+    }
+    if (room == AUTH_ROOM_OOM || femu_btree_upsert(&staged, vkey, vrec_sl, NULL) != FEMU_STORE_OK) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
@@ -4565,6 +4582,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           if (jk != NULL && jk->kind == FEMU_JSON_INT64) o_kind = (uint8_t)jk->u.int64_val;
         }
       }
+      if (o_state != 0U && auth_link_lapsed(svc, &jo, now)) o_state = 0U;
       if (o_state != 1U || (o_kind != 3U && o_kind != 4U)) {
         return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
       }

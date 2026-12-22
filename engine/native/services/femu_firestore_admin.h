@@ -91,6 +91,23 @@ void femu_fs_admin_set_deleted_id_cooldown(femu_services_t *svc, int64_t seconds
 /* Forgets what requests created (databases, indexes, operations); the configured index files and the cooldown stay. */
 void femu_fs_admin_reset(femu_fs_admin_t *a, bool (*includes)(void *, femu_slice_t), void *ctx);
 
+/* One project's part of the catalog (databases, indexes, field overrides, TTL policies, operations) for a named-session
+ * snapshot, as a catalog of its own that `femu_fs_admin_destroy` frees; `live` may be NULL. NULL: out of memory. The
+ * owners of managed-export buckets are no part of it: they guard other projects. */
+femu_fs_admin_t *femu_fs_admin_capture(const femu_fs_admin_t *live, femu_slice_t project);
+
+/* The memory a captured catalog holds, for the snapshot byte budget. */
+uint64_t femu_fs_admin_captured_bytes(const femu_fs_admin_t *captured);
+
+/* Does everything of a restore that can fail: `*prepared` is a copy of `captured` and the live catalog has room for it.
+ * `false`: out of memory or over the catalog's limits, and nothing changed. */
+bool femu_fs_admin_prepare_restore(femu_services_t *svc, const femu_fs_admin_t *captured, femu_slice_t project,
+                                   femu_fs_admin_t **prepared);
+
+/* Replaces the project's part of the live catalog with `prepared` and frees it. The counters that make ids stay, so an
+ * id given out since the snapshot is not given out again. */
+void femu_fs_admin_commit_restore(femu_services_t *svc, femu_slice_t project, femu_fs_admin_t *prepared);
+
 /* Optional pre-commit hook (used by gRPC adapter to pre-encode protobuf + allocate the gRPC frame
  * before managed operations publish state). Returning false aborts the staged mutation with INTERNAL. */
 typedef bool (*femu_fs_admin_precommit_fn)(void *ctx, femu_slice_t json_reply);

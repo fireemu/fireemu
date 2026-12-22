@@ -355,8 +355,8 @@ static void se_session_release_spill(femu_services_t *svc, femu_storage_upload_t
 }
 
 static se_blob_t *se_blob_open(void) {
-  const char *root = getenv("TMPDIR");
-  if (root == NULL || root[0] == '\0') root = "/tmp";
+  char user_tmp[PATH_MAX];
+  const char *root = femu_hub_temp_dir(user_tmp, sizeof(user_tmp));
   const char suffix[] = "/femu-storage-blob.XXXXXX";
   size_t len = strlen(root);
   size_t capacity = femu_storage_blob_capacity(len, sizeof(se_blob_t), sizeof(suffix), SIZE_MAX);

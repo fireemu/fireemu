@@ -1850,6 +1850,23 @@ static uint32_t hpack_drop_bytes(uint32_t used, uint32_t size)
   return used >= size ? used - size : 0U;
 }
 
+/* The slot of entry `i` (0 the newest) in the ring of 128 entries whose newest entry is in slot `head`. */
+static uint32_t hpack_ring_slot(uint32_t head, uint32_t i)
+  _requires(head < 128 && i < 128)
+  _ensures(return == (head + i) % 128)
+{
+  return (head + i) % 128U;
+}
+
+/* The slot a new entry takes: the one before the newest, so every retained entry moves one index up in place. */
+static uint32_t hpack_ring_push(uint32_t head)
+  _requires(head < 128)
+  _ensures(return == (head == 0 ? 127 : head - 1))
+  _ensures((return + 1) % 128 == head)
+{
+  return head == 0U ? 127U : head - 1U;
+}
+
 /* Whether a decoded field still fits the header list limit `max`: each field counts 32 bytes more than its
  * name and value (RFC 9113 section 6.5.2), so a small block cannot expand without bound. */
 static bool h2_list_admits(size_t used, size_t name_len, size_t val_len, size_t max)
@@ -2004,6 +2021,7 @@ void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes)
   tbl->max_bytes = cap;
   tbl->used_bytes = 0U;
   tbl->count = 0U;
+  tbl->head = 0U;
 }
 
 #ifndef C2PULSE
@@ -3050,13 +3068,20 @@ static femu_wire_err_t hpack_decode_string(const uint8_t *buf,
 }
 
 
+/* The caller has checked that entry `i` exists. */
+static femu_hpack_entry_t *hpack_dyn_entry(const femu_hpack_table_t *dyn, uint32_t i) {
+  _Static_assert(FEMU_HPACK_MAX_ENTRIES == 128U, "hpack_ring_slot and hpack_ring_push wrap at 128 entries");
+  return (femu_hpack_entry_t *)(uintptr_t)&dyn->entries[hpack_ring_slot(dyn->head, i)];
+}
+
+static void hpack_dyn_evict_oldest(femu_hpack_table_t *dyn) {
+  const femu_hpack_entry_t *last = hpack_dyn_entry(dyn, dyn->count - 1U);
+  dyn->used_bytes = hpack_drop_bytes(dyn->used_bytes, 32U + (uint32_t)last->name_len + (uint32_t)last->val_len);
+  dyn->count -= 1U;
+}
+
 static void hpack_dyn_evict_to(femu_hpack_table_t *dyn, uint32_t target_bytes) {
-  while (dyn->count > 0U && dyn->used_bytes > target_bytes) {
-    size_t last = dyn->count - 1U;
-    uint32_t esz = 32U + (uint32_t)dyn->entries[last].name_len + (uint32_t)dyn->entries[last].val_len;
-    dyn->used_bytes = hpack_drop_bytes(dyn->used_bytes, esz);
-    dyn->count -= 1U;
-  }
+  while (dyn->count > 0U && dyn->used_bytes > target_bytes) hpack_dyn_evict_oldest(dyn);
 }
 
 static bool hpack_lookup_index(uint32_t idx,
@@ -3073,10 +3098,9 @@ static bool hpack_lookup_index(uint32_t idx,
     *out_val = femu_slice_from_cstr(kHpackStatic[idx].value);
     return true;
   }
-  size_t didx = (size_t)(idx - 62U);
   /* Copy out of `dyn` into `arena` so subsequent dynamic-table insertions/evictions in the same
    * header block can never invalidate returned slices! */
-  const femu_hpack_entry_t *ent = &dyn->entries[didx];
+  const femu_hpack_entry_t *ent = hpack_dyn_entry(dyn, idx - 62U);
   size_t total = (size_t)ent->name_len + (size_t)ent->val_len;
   uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, total > 0U ? total : 1U);
   if (copy == NULL) {
@@ -3101,16 +3125,10 @@ static void hpack_dyn_insert(femu_hpack_table_t *dyn, femu_slice_t name, femu_sl
     return;
   }
   hpack_dyn_evict_to(dyn, dyn->max_bytes - entry_sz);
-  if (dyn->count >= FEMU_HPACK_MAX_ENTRIES) {
-    size_t last = dyn->count - 1U;
-    uint32_t esz = 32U + (uint32_t)dyn->entries[last].name_len + (uint32_t)dyn->entries[last].val_len;
-    dyn->used_bytes = hpack_drop_bytes(dyn->used_bytes, esz);
-    dyn->count -= 1U;
-  }
-  if (dyn->count > 0U) {
-    memmove(&dyn->entries[1], &dyn->entries[0], dyn->count * sizeof(femu_hpack_entry_t));
-  }
-  femu_hpack_entry_t *dst = &dyn->entries[0];
+  if (dyn->count >= FEMU_HPACK_MAX_ENTRIES) hpack_dyn_evict_oldest(dyn);
+  /* The table is a ring: an insert writes one slot and copies no retained entry. */
+  dyn->head = hpack_ring_push(dyn->head);
+  femu_hpack_entry_t *dst = hpack_dyn_entry(dyn, 0U);
   dst->name_len = (uint16_t)name.len;
   dst->val_len = (uint16_t)val.len;
   if (name.len > 0U) {

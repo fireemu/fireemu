@@ -2490,7 +2490,7 @@ static int cmd_up(int argc, char **argv) {
                                                 &import_document, &import_accounts, &artifact_config)) {
     suite_close(&suite);
     femu_arena_destroy(&artifact_config.arena);
-    femu_diagnostic_line("femu_cli up: cannot read export manifest or Auth data in '%s'", import_dir);
+    if (!suite.diagnosed) femu_diagnostic_line("femu_cli up: cannot read export manifest or Auth data in '%s'", import_dir);
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
     up_owned_free(owned);
@@ -2611,7 +2611,10 @@ static int cmd_up(int argc, char **argv) {
     memset(&lost, 0, sizeof(lost));
     hub_export_ctx_t ectx = {&srv, &lost};
     const char *error = artifact_publish(&destination, hub_write_suite, &ectx, NULL);
-    if (!error && lost.auth_tenants) fprintf(stderr, "warning: CLI export omits Auth tenants and their accounts\n");
+    char warning[512];
+    for (uint32_t cursor = 0U; !error && femu_hub_export_warning(&lost, &cursor, warning, sizeof(warning));) {
+      fprintf(stderr, "warning: %s\n", warning);
+    }
     if (error) {
       fprintf(stderr, "femu_cli up: cannot export emulator data to '%s': %s%s%s\n", export_dir, error,
               errno ? ": " : "", errno ? strerror(errno) : "");

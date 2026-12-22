@@ -337,6 +337,7 @@ typedef struct {
   char origin[256];
   size_t origin_len;
   uint64_t final_generation;
+  femu_i128_t created_at_ns; /* virtual time of the start: the session expires seven days later */
 } femu_storage_upload_t;
 
 #define FEMU_FS_MAX_DECLARED_DATABASES 100U
@@ -466,6 +467,8 @@ typedef struct {
   size_t rolled_back_head;
   femu_storage_upload_t *uploads;
   size_t upload_capacity;
+  /* No upload that can expire is older than this, so a request scans the table only when one may be due. */
+  femu_i128_t uploads_oldest_ns;
   size_t retained_upload_bytes;
   uint64_t retained_upload_spill_bytes;
   bool snap_valid[FEMU_BTREE_MAX_SNAPSHOTS];
@@ -712,7 +715,12 @@ bool femu_auth_artifact_restore_project(femu_services_t *svc, femu_arena_t *aren
                                         const femu_auth_artifact_project_t *settings);
 const char *femu_auth_artifact_check_accounts(femu_slice_t document, femu_arena_t *arena);
 const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_arena_t *arena);
-const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out, bool *omitted_tenants);
+/* Auth state the accounts artifact has no place for. */
+typedef struct {
+  bool tenants;
+  size_t oidc, saml, default_idps;
+} femu_auth_artifact_omissions_t;
+const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out, femu_auth_artifact_omissions_t *omitted);
 
 /* Coordinate Auth and Storage snapshots. Named sessions require filtering the default Storage view. */
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name);

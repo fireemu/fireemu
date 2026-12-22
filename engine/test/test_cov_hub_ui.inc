@@ -565,7 +565,10 @@ static FEMU_TEST_NOINLINE void test_cov_hub_ui_hub_export_and_locator(void) {
   char ac_err[128];
   CHECK(femu_appcheck_configure(srv.services.appcheck, femu_slice_from_cstr(ac_cfg), ac_err, sizeof(ac_err)));
   g_cov_hu_export.return_err = NULL;
-  g_cov_hu_export.omissions = (femu_hub_omissions_t){1U, 2U, 3U, 4U, true};
+  g_cov_hu_export.omissions = (femu_hub_omissions_t){.noncurrent = 1U, .versioned = 2U, .labeled = 3U, .public_read = 4U,
+                                                     .auth_tenants = true, .auth_oidc = 1U, .auth_saml = 2U,
+                                                     .auth_default_idps = 3U};
+  g_cov_hu_export.omissions.measured[FEMU_IMPORT_OBJECTS] = FEMU_IMPORT_MAX_OBJECTS + 1U;
   cov_hu_hub_send(&srv, "POST", "/_admin/export", "127.0.0.1", auth, "{\"path\":\"/tmp/snap\"}");
   CHECK(cov_hu_status(g_cov_hu_resp) == 200U);
   const char *body = cov_hu_body(g_cov_hu_resp);
@@ -576,7 +579,10 @@ static FEMU_TEST_NOINLINE void test_cov_hub_ui_hub_export_and_locator(void) {
   CHECK(strstr(body, "\"service\":\"tasks\"") != NULL);
   CHECK(strstr(body, "\"service\":\"appcheck\"") != NULL);
   CHECK(strstr(body, "\"service\":\"auth.tenants\"") != NULL);
+  CHECK(strstr(body, "{\"service\":\"auth.providers\",\"reason\":\"CLI export omits Auth identity provider configurations "
+                     "(1 OIDC, 2 SAML, 3 default provider(s))") != NULL);
   CHECK(strstr(body, "\"warnings\":[") != NULL);
+  CHECK(strstr(body, "the Storage export holds 1000001, which exceeds the 1000000 object import limit") != NULL);
   femu_server_destroy(&srv);
 
   /* Simple export with no omissions/pubsub/tasks/appcheck => {"message":"OK"}. */

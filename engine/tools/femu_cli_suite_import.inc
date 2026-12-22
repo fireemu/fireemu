@@ -2,6 +2,7 @@
 #include "femu_storage_targets.h"
 #include "femu_fs_ids.h"
 #include "femu_svc_ascii.h"
+#include "femu_import_limits.h"
 #include <limits.h>
 
 typedef struct {
@@ -14,7 +15,24 @@ typedef struct {
   femu_server_t *srv;
   femu_slice_t project;
   size_t remaining;
+  const char *product; /* the section being restored, for diagnostics */
+  uint32_t budget;     /* the import limit `remaining` counts down */
 } suite_import_t;
+
+_Static_assert(FEMU_IMPORT_MAX_OBJECTS == 1000000U, "suite_file_action refuses the same object count");
+
+/* Names the limit that ended the import: `error: --import <dir>: <product>: <subject> exceeds the <limit>`. */
+static void suite_over_limit(suite_import_t *s, const char *subject, uint32_t kind) {
+  char limit[96];
+  femu_import_limit_text(kind, limit, sizeof(limit));
+  femu_diagnostic_line("error: --import %s: %s: %s exceeds the %s", s->source_path, s->product, subject, limit);
+  s->diagnosed = true;
+}
+
+static void suite_over_file(suite_import_t *s, const char *file, uint64_t limit) {
+  femu_diagnostic_line("error: --import %s: %s exceeds the %" PRIu64 " byte per-file import limit", s->source_path, file, limit);
+  s->diagnosed = true;
+}
 
 static const femu_json_val_t *suite_get(const femu_json_val_t *obj, const char *key) {
   return femu_json_object_get(obj, femu_slice_from_cstr(key));
@@ -46,7 +64,9 @@ static int suite_dir(int root, femu_slice_t path) {
   return fd;
 }
 
-static bool suite_read(suite_import_t *s, int dir, femu_slice_t path, femu_slice_t *out) {
+/* Read at most `limit` bytes into the arena. A larger file fails with EFBIG. */
+static bool suite_read_limited(suite_import_t *s, int dir, femu_slice_t path, size_t limit, femu_slice_t *out) {
+  errno = 0;
   if (!path.len || !suite_path_bytes(path.ptr, path.len, SIZE_MAX)) return false;
   size_t pos = femu_svc_after_last(path.ptr, 0, path.len, '/');
   if (!suite_leaf_fits(path.len, pos, NAME_MAX)) return false;
@@ -56,13 +76,24 @@ static bool suite_read(suite_import_t *s, int dir, femu_slice_t path, femu_slice
   int parent = pos ? suite_dir(dir, femu_slice_from_bytes(path.ptr, pos - 1)) : dir;
   if (parent < 0) return false;
   femu_slice_t raw = {0};
-  char *data = artifact_read_limited(parent, name, &raw, s->remaining);
+  char *data = artifact_read_limited(parent, name, &raw, limit);
+  bool oversized = !data && errno == EFBIG;
   if (pos) close(parent);
+  errno = oversized ? EFBIG : 0;
   if (!data) return false;
-  s->remaining -= raw.len;
   *out = femu_ps_jv_copy(&s->arena, raw);
   free(data);
   return out->ptr != NULL;
+}
+
+/* Read a file against the section's budget and charge it. */
+static bool suite_read(suite_import_t *s, int dir, femu_slice_t path, femu_slice_t *out) {
+  if (!suite_read_limited(s, dir, path, s->remaining, out)) {
+    if (errno == EFBIG && s->srv) suite_over_limit(s, "the section", s->budget);
+    return false;
+  }
+  s->remaining -= out->len;
+  return true;
 }
 
 static bool suite_json(suite_import_t *s, int dir, const char *name, femu_json_val_t *out) {
@@ -121,9 +152,10 @@ static bool suite_prepare(suite_import_t *s, const char *path, const char *proje
     if (!allowed) {
       s->root = root;
       s->selected = target->sections;
-      s->remaining = 4U * 1024U * 1024U;
+      s->remaining = FEMU_IMPORT_MAX_MANIFEST_BYTES;
       if (!femu_arena_init(&s->arena, 4096) || !suite_json(s, root, k_artifact_manifest, &s->manifest) ||
           !suite_manifest(&s->manifest)) {
+        if (errno == EFBIG) suite_over_file(s, k_artifact_manifest, FEMU_IMPORT_MAX_MANIFEST_BYTES);
         close(parent);
         return false;
       }
@@ -131,11 +163,22 @@ static bool suite_prepare(suite_import_t *s, const char *path, const char *proje
       allowed = true;
       if (section && (s->selected & ART_AUTH)) {
         int auth = suite_dir(root, suite_string(section, "path"));
+        const char *file = k_artifact_config;
+        uint64_t limit = AUTH_ARTIFACT_MAX_FILE;
+        errno = 0;
         allowed = auth >= 0 && femu_arena_init(&config->arena, 4096) &&
                   artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings) &&
-                  artifact_load_config_at(auth, &config->arena, config) &&
-                  artifact_load_settings_at(auth, project, &config->arena, &config->project) &&
-                  (*data = artifact_read_limited(auth, k_artifact_accounts, accounts, 64U * 1024U * 1024U)) != NULL;
+                  artifact_load_config_at(auth, &config->arena, config);
+        if (allowed) {
+          file = k_artifact_settings;
+          allowed = artifact_load_settings_at(auth, project, &config->arena, &config->project);
+        }
+        if (allowed) {
+          file = k_artifact_accounts;
+          limit = FEMU_IMPORT_MAX_ACCOUNT_BYTES;
+          allowed = (*data = artifact_read_limited(auth, file, accounts, FEMU_IMPORT_MAX_ACCOUNT_BYTES)) != NULL;
+        }
+        if (!allowed && errno == EFBIG) suite_over_file(s, file, limit);
         if (auth >= 0) close(auth);
       }
     } else close(root);
@@ -153,10 +196,12 @@ static bool suite_output(suite_import_t *s, int dir, femu_slice_t file, femu_sli
   femu_fs_managed_doc_t *docs;
   size_t count;
   uint64_t total;
-  const char *error;
-  if (!suite_read(s, dir, file, &bytes) ||
-      femu_fs_managed_read_output(bytes, 1000000, &s->arena, &docs, &count, &total, &error) != FEMU_FS_IMP_OK)
-    return false;
+  const char *error = NULL;
+  if (!suite_read(s, dir, file, &bytes)) return false;
+  femu_fs_import_err_t outcome =
+      femu_fs_managed_read_output(bytes, FEMU_IMPORT_MAX_DOCUMENTS, &s->arena, &docs, &count, &total, &error);
+  if (outcome == FEMU_FS_IMP_LIMIT) suite_over_limit(s, "an output file", FEMU_IMPORT_DOCUMENTS);
+  if (outcome != FEMU_FS_IMP_OK) return false;
   if (!suite_add_totals(documents, payload, framed, count, total, bytes.len)) return false;
   if (!count) return true;
   femu_slice_t *projects = femu_arena_calloc(&s->arena, count, sizeof(*projects));
@@ -271,11 +316,24 @@ static bool suite_object(suite_import_t *s, int metadata, int blobs, const char 
   femu_slice_t body;
   if (!suite_json(s, metadata, file, &doc)) return false;
   const femu_json_val_t *size = suite_get(&doc, "size");
-  if (!size || size->kind != FEMU_JSON_INT64 ||
-      !suite_object_fits(size->u.int64_val, femu_storage_object_limit(&s->srv->services.profile), s->remaining)) return false;
-  size_t budget = s->remaining, declared = (size_t)size->u.int64_val, left;
-  s->remaining = declared;
-  if (!suite_read(s, blobs, id, &body) || !suite_charge_blob(budget, declared, body.len, &left)) return false;
+  if (!size || size->kind != FEMU_JSON_INT64) return false;
+  uint64_t object_limit = femu_storage_object_limit(&s->srv->services.profile);
+  if (!suite_object_fits(size->u.int64_val, object_limit, s->remaining)) {
+    if (size->u.int64_val >= 0 && (uint64_t)size->u.int64_val > object_limit) {
+      femu_diagnostic_line("error: --import %s: storage: the object of metadata/%s holds %" PRId64 " bytes, which exceeds the %"
+                           PRIu64 " byte object limit", s->source_path, file, size->u.int64_val, object_limit);
+      s->diagnosed = true;
+    } else if (size->u.int64_val >= 0) suite_over_limit(s, "the section", s->budget);
+    return false;
+  }
+  size_t declared = (size_t)size->u.int64_val, left;
+  bool read = suite_read_limited(s, blobs, id, declared, &body);
+  if ((!read && errno == EFBIG) || (read && body.len != declared)) {
+    femu_diagnostic_line("error: --import %s: storage: the blob of metadata/%s does not have the size its metadata records",
+                         s->source_path, file);
+    s->diagnosed = true;
+  }
+  if (!read || !suite_charge_blob(s->remaining, declared, body.len, &left)) return false;
   s->remaining = left;
   femu_slice_t bucket = suite_string(&doc, "bucket"), name = suite_string(&doc, "name");
   if (!bucket.len || !name.len) return false;
@@ -332,7 +390,11 @@ static bool suite_files(suite_import_t *s, int dir, int blobs) {
     if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) || S_ISLNK(st.st_mode)) { ok = false; break; }
     uint32_t action = suite_file_action((const uint8_t *)name, len, blobs >= 0, count);
     if (action == 0) continue;
-    if (action == 2) { ok = false; break; }
+    if (action >= 2) {
+      if (action == 3) suite_over_limit(s, "the section", FEMU_IMPORT_OBJECTS);
+      ok = false;
+      break;
+    }
     if (blobs >= 0) ++count;
     femu_slice_t id = femu_slice_from_bytes((const uint8_t *)name, len - 5);
     ok = blobs >= 0 ? suite_object(s, dir, blobs, name, id) : suite_namespace(s, dir, name, id);
@@ -395,10 +457,13 @@ static bool suite_restore(femu_server_t *srv, void *context) {
   s->srv = srv;
   s->project = femu_slice_from_cstr(srv->project_id);
   const char *keys[] = {"firestore", "storage", "database"};
+  const uint32_t budgets[] = {FEMU_IMPORT_FIRESTORE_BYTES, FEMU_IMPORT_STORAGE_BYTES, FEMU_IMPORT_DATABASE_BYTES};
   for (size_t i = 0; i < 3; ++i) {
     unsigned product = suite_selected_product(s->selected, i);
     if (!product) continue;
-    s->remaining = 1024U * 1024U * 1024U;
+    s->remaining = FEMU_IMPORT_MAX_SECTION_BYTES;
+    s->product = keys[i];
+    s->budget = budgets[i];
     const femu_json_val_t *section = suite_get(&s->manifest, keys[i]);
     if (!section) continue;
     if (!suite_section(s, product, section, femu_slice_from_cstr("(default)")) ||
