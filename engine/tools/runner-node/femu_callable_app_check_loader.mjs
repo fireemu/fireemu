@@ -80,6 +80,10 @@ export async function load(url, context, nextLoad) {
   const name = targets.get(url);
   if (!name) return result;
   const source = sourceText(result.source);
+  if (name === "httpCors") {
+    return { ...result, source: source.replace('import cors from "cors";',
+      `import originalCors from "cors"; const cors = ${REGISTRY}.wrapCors(originalCors);`) };
+  }
   try {
     const transformed = transform(source, name);
     return { ...result, source: `${REGISTRY}.moduleLoaded(${JSON.stringify(name)});\n${transformed}` };

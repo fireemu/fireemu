@@ -767,6 +767,13 @@ static void show_schema_settings(show_document_t view, const femu_config_t *cfg)
       continue;
     }
     const char *setting_source = cli_source_labels[cli_priority_source(value != NULL, false, false, false)];
+    if (strcmp(key, "functions.allowLocalhostOrigins") == 0) {
+      (void)femu_sbuf_put_byte(view.out, ',');
+      show_row(view.out, view.path, key, field->description,
+               cfg->functions_allow_localhost_origins_override ? "explicit (FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS)" : setting_source);
+      (void)femu_sbuf_puts(view.out, profile->functions_allow_localhost_origins ? "true}" : "false}");
+      continue;
+    }
     if (strcmp(key, "auth.logActionCodes") == 0) {
       (void)femu_sbuf_put_byte(view.out, ',');
       show_row(view.out, view.path, key, field->description, setting_source);

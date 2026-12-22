@@ -1,0 +1,3 @@
+Config: absent, true, false
+Env: absent, true, false, 1, 0
+Profile: strict, emulator

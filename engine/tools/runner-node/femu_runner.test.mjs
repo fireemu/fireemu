@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { symlink, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,19 +11,20 @@ const PROJECT = "demo-runner";
 const SECRET = "runner-test-secret";
 
 // Load `source` in a real runner and pass its manifest and a caller for its loopback port to `body`.
-async function withRunner(source, body) {
+async function withRunner(source, body, env = {}, modules) {
   const root = await mkdtemp(join(tmpdir(), "femu-runner-"));
   await writeFile(join(root, "package.json"), '{"main":"index.cjs"}');
   await writeFile(join(root, "index.cjs"), source);
+  if (modules) await symlink(modules, join(root, "node_modules"));
   const child = spawn(process.execPath, [RUNNER, "--source", root], {
-    env: { ...process.env, GCLOUD_PROJECT: PROJECT, FIREEMU_RUNNER_SECRET: SECRET, FIREBASE_CONFIG: `{"projectId":"${PROJECT}"}` },
+    env: { ...process.env, ...env, GCLOUD_PROJECT: PROJECT, FIREEMU_RUNNER_SECRET: SECRET, FIREBASE_CONFIG: `{"projectId":"${PROJECT}"}` },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const closed = new Promise((resolve) => child.once("close", resolve));
   try {
+    let diagnostics = "";
     const hello = await new Promise((resolve, reject) => {
       let buf = Buffer.alloc(0);
-      let diagnostics = "";
       child.stderr.on("data", (chunk) => { diagnostics += chunk; });
       child.once("error", reject);
       child.once("close", (code) => reject(new Error(`runner exited ${code}: ${diagnostics}`)));
@@ -46,7 +47,7 @@ async function withRunner(source, body) {
       });
       return { status: response.status, body: await response.text() };
     };
-    await body(hello.manifest, call);
+    await body(hello.manifest, call, hello.httpPort, () => diagnostics);
   } finally {
     child.stdin.end();
     const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
@@ -184,3 +185,52 @@ test("email and SMS events carry the address and no user", async () => {
     }
   });
 });
+
+const modules = process.env.FIREEMU_TEST_NODE_MODULES;
+for (const enabled of [false, true]) {
+  test(`strict SDK CORS with loopback extension ${enabled}`, { skip: !modules && "Set FIREEMU_TEST_NODE_MODULES to the SDK smoke node_modules directory" }, async () => {
+    await withRunner(`
+      const {onRequest, onCall} = require("firebase-functions/v2/https");
+      const handler = (req, res) => res.end("ok");
+      const cors = ["https://prod.example"];
+      exports.http = onRequest({cors}, handler);
+      exports.wild = onRequest({cors: "*"}, handler);
+      exports.allowed = onRequest({cors: /^https?:/}, handler);
+      exports.multiple = onRequest({cors: [...cors, "https://other.example"]}, handler);
+      exports.text = onRequest({cors: cors[0]}, handler);
+      exports.regex = onRequest({cors: /^https:\\/\\/prod[.]example$/}, handler);
+      exports.off = onRequest({cors: false}, handler);
+      exports.plain = onRequest(handler);
+      exports.call = onCall({cors}, () => "ok");
+      exports.disabled = onCall({cors: false}, () => "ok");
+    `, async (_, __, port, diagnostics) => {
+      const local = ["http://localhost:3000", "http://127.0.0.1:5173", "http://[::1]:3000", "https://localhost", "https://localhost:65535"];
+      for (const name of ["wild", "allowed"]) {
+        const response = await fetch(`http://127.0.0.1:${port}/${PROJECT}/us-central1/${name}`, {
+          headers: { origin: local[0], "x-fireemu-runner-secret": SECRET },
+        });
+        await response.text();
+        assert.equal(response.headers.get("access-control-allow-origin"), name === "wild" ? "*" : local[0]);
+      }
+      for (const name of ["off", "plain", "disabled", "http", "multiple", "text", "regex", "call"]) {
+        const active = !["off", "plain", "disabled"].includes(name);
+        for (const origin of ["https://evil.example", "http://localhost.evil.example", "http://127.0.0.1.evil.com",
+          "http://localhost:65536", "http://localhost/", "https://prod.example", ...local]) {
+          for (const method of ["OPTIONS", name === "call" || name === "disabled" ? "POST" : "GET"]) {
+            const r = await fetch(`http://127.0.0.1:${port}/${PROJECT}/us-central1/${name}`, {
+              method, headers: { origin, "x-fireemu-runner-secret": SECRET, "content-type": "application/json" },
+              body: method === "POST" ? '{"data":{}}' : undefined,
+            });
+            await r.text();
+            const granted = active && (origin === "https://prod.example" || enabled && local.includes(origin));
+            assert.equal(r.headers.get("access-control-allow-origin") === origin, granted, JSON.stringify({name, origin, method}));
+            if (granted && local.includes(origin)) assert.match(r.headers.get("vary"), /\bOrigin\b/i);
+            if (!active) assert.equal(r.headers.get("access-control-allow-origin"), null);
+          }
+        }
+        if (!active) assert.doesNotMatch(diagnostics(), /allowLocalhostOrigins/);
+      }
+      assert.equal(diagnostics().split("functions.allowLocalhostOrigins").length - 1, enabled ? 0 : 1);
+    }, { FIREEMU_HTTP_PROFILE: "strict", FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS: String(Number(enabled)) }, modules);
+  });
+}

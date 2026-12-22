@@ -448,6 +448,7 @@ struct femu_fn_runtime {
   uint64_t next_ui_event_id;
 
   /* Worker `stderr_fd` diagnostic line buffer */
+  bool cors_note_shown;
   char stderr_line[4096];
   size_t stderr_len;
 
@@ -1125,6 +1126,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER_SECRET=%s", rt->runner_secret);
   /* The profile the runner serves HTTP under (reference runner `FIREEMU_HTTP_PROFILE`): the strict profile leaves the
    * SDK's `enableCors` off and answers a body the parser refuses with production's page. */
+  snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS=%d",
+           rt_strict(rt) && rt->srv->services.profile.functions_allow_localhost_origins);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_HTTP_PROFILE=%s", rt_strict(rt) ? "strict" : "emulator");
   /* Match functions.rs runner_debug_features for the SDK runner. The proxy strips
    * caller context headers and forwards only credentials verified by the daemon. */
@@ -2839,6 +2842,12 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
               memcpy(rt->startup_err + used, rt->stderr_line, copy);
               rt->startup_err[used + copy] = '\0';
             }
+          }
+          static const char prefix[] = "note: strict profile did not grant CORS to loopback origin ";
+          if (!rt->cors_note_shown && rt_strict(rt) && !rt->srv->services.profile.functions_allow_localhost_origins &&
+              rt->stderr_len >= sizeof prefix - 1U && !memcmp(rt->stderr_line, prefix, sizeof prefix - 1U)) {
+            rt->cors_note_shown = true;
+            fprintf(stderr, "%.*s\n", (int)rt->stderr_len, rt->stderr_line);
           }
           femu_fn_outbox_append_log(
               &rt->outbox, rt_now_virtual_ms(rt), "STDERR", "", "", rt->stderr_line, rt->stderr_len);

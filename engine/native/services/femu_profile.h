@@ -285,6 +285,7 @@ typedef struct {
   bool functions_task_retry_defaults_production;
   bool functions_task_retry_backoff_production;
   bool functions_isolation_function;  /* `functions.isolation`: `function` (true) or `codebase` */
+  bool functions_allow_localhost_origins;
   char functions_passthrough_env[4096];
   char functions_inspector[24]; /* Node option for the current CLI run, empty when disabled. */
   bool hosting_cache_control_production;

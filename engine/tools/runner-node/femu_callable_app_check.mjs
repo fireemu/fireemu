@@ -71,7 +71,7 @@ function isPatchable(target, name) {
 /// Installs the hooks before any user code loads. `optionsOf(exportedFunction)` then answers
 /// `{ enforceAppCheck, consumeAppCheckToken }` for a callable declared through the instrumented SDK, and
 /// `undefined` for anything else.
-export function instrumentCallables(sourceDir) {
+export function instrumentCallables(sourceDir, wrapCors) {
   let root;
   let version;
   let require;
@@ -119,6 +119,7 @@ export function instrumentCallables(sourceDir) {
           consumeAppCheckToken: (opts ?? {}).consumeAppCheckToken === true,
           // Read by the runner's own callable protocol (the wrapper itself is not run): the heartbeat interval
           // (`undefined` is the SDK default) and the v2 `authPolicy`.
+          cors: opts?.cors?.origin,
           heartbeatSeconds: (opts ?? {}).heartbeatSeconds,
           authPolicy: typeof (opts ?? {}).authPolicy === "function" ? opts.authPolicy : undefined,
         }),
@@ -144,11 +145,28 @@ export function instrumentCallables(sourceDir) {
     return fn;
   };
 
+  // Bind only the SDK provider to the wrapper, restoring the application's cors export immediately.
+  let cors;
+  if (wrapCors) {
+    const provider = join(root, "lib/v2/providers/https.js");
+    const sdkRequire = createRequire(provider);
+    const original = sdkRequire("cors");
+    const entry = sdkRequire.cache[sdkRequire.resolve("cors")];
+    cors = wrapCors(original);
+    try {
+      entry.exports = cors;
+      sdkRequire(provider);
+    } finally {
+      entry.exports = original;
+    }
+  }
+
   // The ES module build: the loader hook reports each target module as transformed or not.
   const esmLoaded = new Set();
   const esmFailed = new Map();
   Object.defineProperty(globalThis, REGISTRY_SYMBOL, {
     value: Object.freeze({
+      wrapCors,
       observe,
       carry,
       moduleLoaded(name) {
@@ -165,6 +183,7 @@ export function instrumentCallables(sourceDir) {
   const esmTargets = Object.fromEntries(
     Object.entries(ESM_MODULES).map(([name, relative]) => [pathToFileURL(join(root, relative)).href, name]),
   );
+  if (wrapCors) esmTargets[pathToFileURL(join(root, "lib/esm/v2/providers/https.mjs")).href] = "httpCors";
   try {
     register(new URL("./femu_callable_app_check_loader.mjs", import.meta.url), { data: { targets: esmTargets } });
   } catch (e) {
@@ -191,6 +210,7 @@ export function instrumentCallables(sourceDir) {
         : `firebase-functions ${version} ESM callable instrumentation ${status}`;
     },
     version,
+    cors,
     sdkInstalled: true,
     optionsOf: (fn) => options.get(fn),
   };

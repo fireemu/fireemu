@@ -170,6 +170,7 @@
 {"scheduler.overlap", "", "null", NULL, NULL},
 {"functions.authBlockingToken", "The development default is emulated; productionExact selects production, which requires the strict profile. Production delivers a signed token and the Python runner verifies it using the SDK rules. Node functions receive the same production-shaped token but do not verify it, so they behave as before.", "\"emulated\"", NULL, "\"production\""},
 {"functions.taskNameReuse", NULL, NULL, NULL, NULL},
+{"functions.allowLocalhostOrigins", "Allow exact HTTP and HTTPS localhost, 127.0.0.1 and [::1] origins for Node Functions CORS allowlists in strict mode. FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS overrides this setting.", "false", NULL, NULL},
 {"functions.passthroughEnv", NULL, NULL, NULL, NULL},
 {"functions.taskDispatchDeadlineSeconds", NULL, NULL, NULL, NULL},
 {"functions.taskRetryDefaults", "The retry settings of a task queue function for each field it does not declare. emulated is the official emulator's (3 attempts); productionExact selects production, which requires the strict profile: 100 attempts, with a 0.1 second minimum backoff, a 3600 second maximum backoff and 16 doublings, which is what Cloud Tasks gave a function that declared no retry options (queue read-back, both recordings of 2026-11-11). A declared value is always kept. An explicit value wins over productionExact.", "\"emulated\"", NULL, "\"production\""},

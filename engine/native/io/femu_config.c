@@ -286,7 +286,7 @@ static const char *const k_daemon_keys[] = {
     "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "authProject", "authProjectNumbers"};
 static const char *const k_functions_keys[] = {
     "manifest", "source", "runner", "maxGlobalConcurrency", "maxOutboxRecords", "unservedTriggers", "isolation", "authBlockingToken",
-    "passthroughEnv", "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
+    "allowLocalhostOrigins", "passthroughEnv", "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
 static const char *const k_auth_keys[] = {
     "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
     "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "allowCrossProjectIdTokens", "idpSigners", "idpAssertions", "providers", "totp", "mfa",
@@ -1598,6 +1598,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   uint8_t reuse = CFG_ABSENT, unserved = CFG_ABSENT;
   if (!READ_SETTINGS(c, f, at,
+                     CFG_BOOL("allowLocalhostOrigins", &p->functions_allow_localhost_origins),
                      {.name = "taskNameReuse", .type = CFG_WORD, .words = {"retained", "immediate", "production"},
                       .strict_from = 2U, .wrong = "must be \"retained\", \"immediate\" or \"production\"", .out = &reuse,
                       .given = &cfg->functions_task_name_hold_configured,
@@ -1682,7 +1683,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
                                       "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "maxOutboxRecords", "isolation", "authBlockingToken",
-                                      "passthroughEnv"};
+                                      "allowLocalhostOrigins", "passthroughEnv"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }
