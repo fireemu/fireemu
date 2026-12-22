@@ -1102,7 +1102,7 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
         if (url.ptr[i] <= 32U || url.ptr[i] == 127U) return auth_reply_invalid(arena, "INVALID_CONTINUE_URI", AUTH_OUT);
     }
     if (signin) {
-      /* アプリがリンクを消費するため、ここではコードを残す。 */
+      /* Preserve the OOB code so the target app can consume the link itself. */
       size_t query;
       size_t fragment = femu_auth_idp_parts(url.ptr, url.len, &query);
       femu_qparams_t original = {0};
@@ -1122,7 +1122,7 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
         femu_slice_t name = existing ? original.keys[i] : qp->keys[i - original.count];
         femu_slice_t value = existing ? original.vals[i] : qp->vals[i - original.count];
         if (!existing && femu_slice_eq(name, femu_slice_from_cstr("continueUrl"))) continue;
-        /* 同名の値は最初の位置で置き換え、重複を取り除く。 */
+        /* Replace matching parameter names in-place at their first occurrence and drop duplicates. */
         size_t index = 0;
         while (index < qp->count && !femu_slice_eq(name, qp->keys[index])) ++index;
         if (index < qp->count && !femu_slice_eq(name, femu_slice_from_cstr("continueUrl"))) {
@@ -1145,7 +1145,7 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
       (void)femu_sbuf_put(&dest, url.ptr + fragment, url.len - fragment);
       if (!femu_sbuf_finish_arena(&dest, &url)) return auth_reply_oom(arena, AUTH_OUT);
     } else {
-      /* 通常のAPIと同じ検証と単回消費を行い、アカウントの内部情報は返さない。 */
+      /* Run the same validation and single-use consumption as the standard API without exposing internal account fields. */
       femu_http1_req_t post = *req;
       post.method = femu_slice_from_cstr("POST");
       femu_rest_path_t path = {.segment_count = 3U,
