@@ -467,6 +467,7 @@ typedef struct femu_server {
   uint32_t functions_max_outbox_records;
   uint64_t functions_max_running;
   bool functions_date_virtual;
+  bool functions_clock_note_pending; /* The next advance explains that Date.now() in the functions stays real. */
   bool functions_timers_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;

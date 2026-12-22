@@ -340,6 +340,7 @@ static void *rtdb_create(femu_server_t *srv) {
   femu_rtdb_options_init(&options.core, strict);
   options.rules = (femu_rtdb_rules_mode_t)port_profile(strict, profile->database_default_access_locked,
                                                        &options.inspect_needs_owner);
+  options.unruled_denials = &srv->services.unruled_denials.database;
   options.credentials_strict = profile->token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED;
   options.owns_namespace = owns_namespace;
   options.scope_ctx = server;

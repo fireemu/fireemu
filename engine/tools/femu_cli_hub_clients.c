@@ -864,6 +864,13 @@ static int run(client_t *c, int argc, char **argv) {
   if (!femu_hub_status_ok(false, c->status))
     return error(1, "control API %s %s returned HTTP %ld: %s", c->method, c->path, c->status, response);
   puts(response);
+  bool advanced = clock ? args[0] && !strcmp(args[0], "advance") : !strcmp(c->method, "POST") && strstr(c->path, "/clock:advance");
+  const femu_json_val_t *date = field(&c->locator, "fireemuFunctionsClockDate");
+  if (advanced && date && date->kind == FEMU_JSON_STRING && femu_slice_eq(date->u.str_val, femu_slice_from_cstr("real"))) {
+    /* Standard output stays the Control API's JSON. */
+    fflush(stdout);
+    fputs(FEMU_FUNCTIONS_CLOCK_NOTE "\n", stderr);
+  }
   return 0;
 }
 

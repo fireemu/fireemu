@@ -1078,7 +1078,9 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
   if (bypass_rules) return FEMU_SVC_OK;
   const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, project_id, database_id);
   if (rules == NULL) {
-    return svc->profile.refuse_without_ruleset ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
+    if (!svc->profile.refuse_without_ruleset) return FEMU_SVC_OK;
+    svc->unruled_denials.firestore++;
+    return FEMU_SVC_ERR_PERMISSION_DENIED;
   }
 
   uint64_t branches = fs_proof_branches(query->where);

@@ -90,6 +90,7 @@ def functions_plan(binary):
                 assert bool(plan["functions"][0]["error"]) != valid, row
         config.write_text('{"schemaVersion":1}')
         (root / "firebase.json").write_text('{"functions":{"source":"src"}}')
+        (source / "index.js").touch()
         env = {"PATH": "/missing", "VOLTA_HOME": "/missing", "FIREEMU_RUNNER_NODE": str(config)}
         failed = observe(binary, directory, [*args, "true"], {**env, "FIREEMU_NODE": str(runner)}, 1)
         assert failed["functions"][0]["source"] == "src" and "Node.js" in failed["errors"][0]
@@ -150,9 +151,13 @@ def main(native, rust, plans_only=False):
         for binary in (local, str(Path(rust).resolve())):
             failed = observe(binary, directory, missing, {}, 1)
             assert failed["functions"][0]["error"] in failed["errors"]
+        manifest = Path(directory) / "package.json"
+        manifest.write_text("{}")
         codebase = ["exec", "--plan", "--json", "--functions", ".", "--", "true"]
         unavailable = observe(local, directory, codebase, {"FIREEMU_NODE": "/nonexistent", "FIREEMU_RUNNER_NODE": str(config)}, 1)
         assert "Node.js" in unavailable["errors"][0]
+        assert "unsupported runtime" not in unavailable["errors"][0]
+        manifest.unlink()
         plan = ["exec", "--plan", "--json", *AUTH, "--import", "snapshot", "true"]
         compare(plan, 1)
         compare(["exec", "--plan", *AUTH, "--import", "./snapshot", "true"], 1)

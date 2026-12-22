@@ -1,5 +1,7 @@
 #include "femu_cli_help.h"
 #include "femu_cli_help_policy.h"
+#include "femu_bytes_decide.h"
+#include "femu_diagnostic.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -419,6 +421,39 @@ int femu_cli_usage(void) {
   return 2;
 }
 
+/* The command that starts what other tools call by this name, or the one a typing slip came from. NULL: none is close. */
+static const char *closest_command(const char *name) {
+  static const struct { const char *typed, *command; } aliases[] = {
+    {"start", "up"}, {"serve", "up"}, {"emulators", "up"}, {"run", "exec"}, {"test", "exec"}, {"export", "emulators:export"},
+  };
+  for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++)
+    if (!strcmp(aliases[i].typed, name)) return aliases[i].command;
+  size_t len = strlen(name), best = SIZE_MAX;
+  const char *found = NULL;
+  for (size_t t = 0; t < sizeof topics / sizeof topics[0] + 2U; t++) {
+    size_t extra = t - sizeof topics / sizeof topics[0];
+    const char *command = t < sizeof topics / sizeof topics[0] ? topics[t].name : extra ? "emulators:exec" : "emulators:start";
+    size_t n = strlen(command);
+    size_t prefix = femu_bytes_common((const uint8_t *)name, len, (const uint8_t *)command, n);
+    size_t suffix = cli_common_suffix((const uint8_t *)name, len, (const uint8_t *)command, n, (len < n ? len : n) - prefix);
+    size_t gap = cli_typo_gap(len, n, prefix, suffix);
+    if (!cli_typo_better(gap, len, best)) continue;
+    best = gap;
+    found = command;
+  }
+  return found;
+}
+
+int femu_cli_unknown_command(const char *name) {
+  if (*name == '-') return femu_cli_usage();
+  const char *command = closest_command(name);
+  if (command)
+    femu_diagnostic_line("error: unknown command '%s'. Did you mean '%s'? Run 'fireemu --help' for usage.", name, command);
+  else
+    femu_diagnostic_line("error: unknown command '%s'. Run 'fireemu --help' for usage.", name);
+  return 2;
+}
+
 /* Skip required option values just as the help scanner does. */
 int femu_cli_supervised_up(int argc, char **argv) {
   if (argc < 2 || (strcmp(argv[1], "up") && strcmp(argv[1], "emulators:start"))) return 0;
@@ -493,7 +528,7 @@ int femu_cli_help(int argc, char **argv) {
     if (!strcmp(name, "--version") || !strcmp(name, "-V") || !strcmp(name, "version"))
       fputs("error: usage: fireemu --version\n", stderr);
     else
-      return femu_cli_usage();
+      return femu_cli_unknown_command(name);
     return 2;
   }
   return -1;

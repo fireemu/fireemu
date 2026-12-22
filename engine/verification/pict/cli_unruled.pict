@@ -1,0 +1,7 @@
+# The reminder after `fireemu exec`: which runs count refusals for want of Security Rules, and which print them.
+# Read by test/test_cli_dx.py.
+command: exec, up
+profile: strict, emulator
+rules: none, firestore, all
+verbosity: info, quiet
+caller: anonymous, owner

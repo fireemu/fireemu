@@ -15931,6 +15931,104 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     char p1[160];
     snprintf(p1, sizeof(p1), "%s/.env", ddir); (void)unlink(p1);
     snprintf(p1, sizeof(p1), "%s/.env.local", ddir); (void)unlink(p1);
+
+    /* Ill-formed UTF-8 is read as Node.js reads it: one U+FFFD for each maximal prefix that no character starts with. */
+#define UFFFD "\xef\xbf\xbd"
+    static const struct { const char *text, *expected; } decoded[] = {
+        {"FOO=caf\xe9", "caf" UFFFD},                              /* Latin-1 */
+        {"FOO=\"\x93\xfa\x96{\"", UFFFD UFFFD UFFFD "{"},           /* Shift_JIS, double quotes */
+        {"FOO='\xff\xfe'", UFFFD UFFFD},
+        {"FOO=\xe3\x81\r\nBAR=1", UFFFD},                         /* truncated before CRLF */
+        {"FOO=\xe3\x81", UFFFD},                                  /* truncated at the end of the file */
+        {"FOO=\xf0\x9f\x98x", UFFFD "x"},
+        {"FOO=\xf0\x9f\x98", UFFFD}, {"FOO=\xf0\x9f", UFFFD}, {"FOO=\xe0\x80", UFFFD UFFFD},
+        {"FOO=\xed\xa0\x80", UFFFD UFFFD UFFFD},                  /* surrogate */
+        {"FOO=\xc0\xaf", UFFFD UFFFD},                            /* overlong */
+        {"FOO=\xf4\x90\x80\x80", UFFFD UFFFD UFFFD UFFFD},        /* above U+10FFFF */
+        {"FOO=\x80", UFFFD},
+        {"FOO=" UFFFD, UFFFD},
+        {"FOO=\xe6\x97\xa5\xe6\x9c\xac\xf0\x9f\x98\x80", "\xe6\x97\xa5\xe6\x9c\xac\xf0\x9f\x98\x80"},
+    };
+    for (size_t i = 0U; i < sizeof(decoded) / sizeof(decoded[0]); i++) {
+      femu_fn_env_init(&env);
+      CHECK(femu_fn_dotenv_parse(decoded[i].text, strlen(decoded[i].text), true, false, &env, err, sizeof(err)));
+      const char *value = femu_fn_env_get(&env, "FOO");
+      CHECK(value != NULL && strcmp(value, decoded[i].expected) == 0);
+      femu_fn_env_destroy(&env);
+    }
+    /* Every byte growing to three still fits. */
+    char grown[4U + 512U];
+    memcpy(grown, "FOO=", 4U);
+    memset(grown + 4, 0xff, 512U);
+    femu_fn_env_init(&env);
+    CHECK(femu_fn_dotenv_parse(grown, sizeof(grown), true, false, &env, err, sizeof(err)));
+    CHECK(femu_fn_env_get(&env, "FOO") != NULL && strlen(femu_fn_env_get(&env, "FOO")) == 1536U);
+    femu_fn_env_destroy(&env);
+    m7_write_text_file(ddir, ".env", "PLAIN=\x83\x65\n");
+    m7_write_text_file(ddir, ".secret.local", "SECRET=a\xff\n");
+    femu_fn_env_init(&env);
+    CHECK(femu_fn_dotenv_load_dir(ddir, "proj1", &env, err, sizeof(err)));
+    CHECK(femu_fn_env_get(&env, "PLAIN") != NULL && strcmp(femu_fn_env_get(&env, "PLAIN"), UFFFD "e") == 0);
+    CHECK(femu_fn_env_get(&env, "SECRET") != NULL && strcmp(femu_fn_env_get(&env, "SECRET"), "a" UFFFD) == 0);
+    femu_fn_env_destroy(&env);
+#undef UFFFD
+    snprintf(p1, sizeof(p1), "%s/.secret.local", ddir); (void)unlink(p1);
+    snprintf(p1, sizeof(p1), "%s/.env", ddir); (void)unlink(p1);
+
+    /* A directory path of 1018 bytes: cut at 1023 bytes, the path of `.env.local` would name `.env`. */
+    char deep[1019];
+    /* /tmp may be a link, whose target would count towards the system's limit. */
+    char *real = realpath(ddir, NULL);
+    CHECK(real != NULL && strlen(real) < 256U);
+    size_t base = strlen(real), used = base;
+    memcpy(deep, real, base);
+    free(real);
+    while (used < sizeof(deep) - 1U) {
+      size_t part = sizeof(deep) - 1U - used > 220U ? 201U : sizeof(deep) - 1U - used;
+      deep[used] = '/';
+      /* Three-byte letters, as a path in Japanese has, then ASCII for the rest. */
+      size_t at = 1U;
+      for (; at + 3U <= part; at += 3U) memcpy(deep + used + at, "\xe3\x81\x82", 3U);
+      for (; at < part; at++) deep[used + at] = 'x';
+      used += part;
+      deep[used] = '\0';
+      CHECK(mkdir(deep, 0700) == 0);
+    }
+    CHECK(strlen(deep) == 1018U);
+    static const struct { const char *name, *text; } files[] = {
+        {".env", "WHO=env\n"}, {".env.proj1", "WHO=project\n"}, {".env.local", "WHO=local\n"}, {".secret.local", "SECRET=s\n"},
+        {".runtimeconfig.json", "{\"a\":{\"b\":\"c\"}}"}};
+    int deep_fd = open(deep, O_RDONLY | O_DIRECTORY);
+    CHECK(deep_fd >= 0);
+    for (size_t i = 0U; i < sizeof(files) / sizeof(files[0]); i++) {
+      int fd = openat(deep_fd, files[i].name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+      CHECK(fd >= 0 && write(fd, files[i].text, strlen(files[i].text)) == (ssize_t)strlen(files[i].text));
+      CHECK(close(fd) == 0);
+    }
+    femu_fn_env_init(&env);
+    CHECK(femu_fn_dotenv_load_dir(deep, "proj1", &env, err, sizeof(err)));
+    CHECK(femu_fn_env_get(&env, "WHO") != NULL && strcmp(femu_fn_env_get(&env, "WHO"), "local") == 0);
+    CHECK(femu_fn_env_get(&env, "SECRET") != NULL && strcmp(femu_fn_env_get(&env, "SECRET"), "s") == 0);
+    CHECK(femu_fn_env_get(&env, "CLOUD_RUNTIME_CONFIG") != NULL);
+    femu_fn_env_destroy(&env);
+    for (size_t i = 0U; i < sizeof(files) / sizeof(files[0]); i++) CHECK(unlinkat(deep_fd, files[i].name, 0) == 0);
+    CHECK(close(deep_fd) == 0);
+    while (strlen(deep) > base) {
+      CHECK(rmdir(deep) == 0);
+      *strrchr(deep, '/') = '\0';
+    }
+
+    /* A path the system cannot open is reported; an absent directory has no files. */
+    char endless[5001];
+    memset(endless, 'a', sizeof(endless) - 1U);
+    for (size_t i = 0U; i < sizeof(endless); i += 2U) endless[i] = '/';
+    endless[sizeof(endless) - 1U] = '\0';
+    femu_fn_env_init(&env);
+    err[0] = '\0';
+    CHECK(!femu_fn_dotenv_load_dir(endless, "proj1", &env, err, sizeof(err)) && strncmp(err, "failed opening ", 15U) == 0);
+    femu_fn_env_init(&env);
+    CHECK(femu_fn_dotenv_load_dir("/tmp/femu-no-such-directory", "proj1", &env, err, sizeof(err)) && env.count == 0U);
+    femu_fn_env_destroy(&env);
     (void)rmdir(ddir);
   }
 

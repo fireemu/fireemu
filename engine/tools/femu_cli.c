@@ -1832,6 +1832,30 @@ static bool diagnostic_redirect(int fd, struct diagnostic_sink *sink) {
 }
 #endif
 
+/* Say why requests were refused when the project has no rules file, with one to start from. */
+static void unruled_reminder(const femu_unruled_denials_t *denials) {
+  const struct { const char *file, *key, *rules; uint64_t count; } products[] = {
+    {"firestore.rules", "\"firestore\": {\"rules\": \"firestore.rules\"}",
+     "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { match /{document=**} { allow read, write: if true; } } }",
+     denials->firestore},
+    {"storage.rules", "\"storage\": {\"rules\": \"storage.rules\"}",
+     "rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match /{path=**} { allow read, write: if true; } } }",
+     denials->storage},
+    {"database.rules.json", "\"database\": {\"rules\": \"database.rules.json\"}",
+     "{\"rules\": {\".read\": true, \".write\": true}}", denials->database},
+  };
+  fflush(stdout);
+  fputs("note: requests were refused (PERMISSION_DENIED, or HTTP 400 from Cloud Storage) because no Security Rules are configured.\n"
+        "Set them in firebase.json (a fireemu.toml or fireemu.json must name it with firebaseJson). "
+        "These examples allow everything, so use them only for local tests:\n", stderr);
+  for (size_t i = 0; i < sizeof(products) / sizeof(products[0]); i++) {
+    if (products[i].count == 0U) continue;
+    fprintf(stderr, "  %" PRIu64 " request%s without %s; firebase.json: %s; %s:\n    %s\n", products[i].count,
+            products[i].count == 1U ? "" : "s", products[i].file, products[i].key, products[i].file, products[i].rules);
+  }
+  fflush(stderr);
+}
+
 static int cmd_up(int argc, char **argv) {
   /* `--database-port` / `--pubsub-port`, in `femu_product_id_t` order. */
   static const char *const k_product_port_flags[FEMU_PRODUCT_COUNT] = {
@@ -2543,6 +2567,8 @@ static int cmd_up(int argc, char **argv) {
   srv.services.history_bytes = owned->config.history_bytes;
   srv.services.fs_text_indexes = owned->text_indexes;
   srv.services.fs_lexical_note_pending = true;
+  srv.services.fs_edition_note_pending = !log_quiet;
+  srv.functions_clock_note_pending = !log_quiet;
   srv.services.fs_sample_seed_set = cfg.has_functions_seed;
   srv.services.fs_sample_seed = cfg.functions_seed;
   srv.services.functions_console_active = !log_quiet;
@@ -2589,6 +2615,9 @@ static int cmd_up(int argc, char **argv) {
   if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);
   int rc = ready_error ? 1 : up_run_watched(&srv, &cfg, owned);
   if (!log_quiet) femu_cli_announce_stop(srv.stop_signal);
+  const femu_unruled_denials_t *denials = &srv.services.unruled_denials;
+  if (cli_unruled_report(!strcmp(argv[1], "__exec-daemon"), srv.services.profile.kind == FEMU_PROFILE_STRICT, log_quiet,
+                         denials->firestore, denials->storage, denials->database)) unruled_reminder(denials);
   {
     const char *ack_path = getenv("FIREEMU_STOP_ACK_FILE");
     const char *launcher_pid = getenv("FIREEMU_LAUNCHER_PID");
@@ -3678,5 +3707,5 @@ int main(int argc, char **argv) {
     uint64_t iters = argc >= 3 ? (uint64_t)strtoull(argv[2], NULL, 10) : 500000ULL;
     return cmd_bench(iters);
   }
-  return femu_cli_usage();
+  return argc < 2 ? femu_cli_usage() : femu_cli_unknown_command(argv[1]);
 }

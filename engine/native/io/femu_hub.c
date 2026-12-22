@@ -132,17 +132,26 @@ void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *
   const char *project = *srv->project_id ? srv->project_id : "demo-no-project";
   char path[1024], body[8192], address[64];
   if (!locator_path(project, path, sizeof(path))) return;
+  /* `fireemu clock advance` warns when the functions keep reading real time. */
+  const char *functions = !srv->fn_rt ? "" : srv->functions_date_virtual ? "\"fireemuFunctionsClockDate\":\"virtual\"," :
+                          "\"fireemuFunctionsClockDate\":\"real\",";
   int n = snprintf(body, sizeof(body),
                "{\"version\":\"" FEMU_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld,"
                "\"fireemuControlToken\":\"%s\",\"fireemuControlUrl\":\"http://%s:%u\","
-               "\"fireemuEnvironment\":{\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
+               "%s\"fireemuEnvironment\":{\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
                femu_server_connect_host(srv->bind_hosts.hub, address), srv->bound_product_port[FEMU_HUB_SLOT],
                (long)getpid(), srv->control_token, control_host, srv->bound_http_port,
-               project, project, env);
+               functions, project, project, env);
   if (femu_text_fits(n, sizeof(body), true)) {
     reclaim_locator(path);
-    if (!femu_ready_file_publish(&srv->hub_locator, path, femu_slice_from_cstr(body)))
-      femu_diagnostic_line("note: cannot publish Hub locator at %s; discovery may point elsewhere", path);
+    if (femu_ready_file_publish(&srv->hub_locator, path, femu_slice_from_cstr(body))) return;
+    long pid = femu_hub_live_suite(project);
+    if (pid != 0)
+      femu_diagnostic_line("note: another fireemu instance is already running for project '%s'; pass a distinct --project to run instances in "
+                           "parallel. Until then `fireemu env`, `clock` and `ctl` reach that instance (pid %ld), not this one.", project, pid);
+    else
+      femu_diagnostic_line("note: cannot publish the Hub locator at %s, so `fireemu env`, `clock` and `ctl` cannot find this instance; "
+                           "check that the directory is writable, or remove that file if no fireemu is running for project '%s'", path, project);
   }
 }
 

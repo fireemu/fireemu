@@ -77,6 +77,7 @@ typedef struct {
   femu_python_env_t python;
   bool is_python;
   char *function_error;
+  bool unsupported; /* No bundled runner loads this codebase; function_error says why. */
   femu_runner_location_t runner;
   femu_node_location_t node;
 } function_plan;
@@ -1378,6 +1379,13 @@ static bool check_text_file(execution *x, const char *cwd) {
   return asprintf(&x->text_error, "text index file %s: %s (os error %d)", path, strerror(error), error) >= 0;
 }
 
+/* What the plan prints for a service: a codebase that no runner loads stops the run before Functions start. */
+static const char *unsupported_functions(const execution *x) {
+  for (size_t i = 0; i < x->plan_count; ++i)
+    if (x->plans[i].unsupported) return "a Functions codebase has no supported runtime (see its error)";
+  return NULL;
+}
+
 static void plan_json(const execution *x, const char *cwd) {
   writer output = {0, true}, *w = &output;
   begin(w, NULL, '{');
@@ -1428,7 +1436,7 @@ static void plan_json(const execution *x, const char *cwd) {
     string(w, "codebase", plan->name);
     string(w, "source", plan->missing_function_source ? NULL : plan->function_source);
     string(w, "error", plan->function_error);
-    string(w, "language", plan->is_python ? "python" : "node");
+    string(w, "language", plan->unsupported ? NULL : plan->is_python ? "python" : "node");
     string(w, "declaredRuntime", *plan->runtime ? plan->runtime : NULL);
     begin(w, "notes", '[');
     end(w, ']');
@@ -1507,12 +1515,13 @@ static void plan_json(const execution *x, const char *cwd) {
   begin(w, "services", '[');
   for (int i = 0; i < DATACONNECT; ++i) {
     begin(w, NULL, '{');
+    const char *refused = i == FUNCTIONS ? unsupported_functions(x) : NULL;
     string(w, "address", *x->address[i] ? x->address[i] : NULL);
     boolean(w, "auxiliary", i >= HUB);
     string(w, "name", names[i]);
     string(w, "note", x->note[i]);
-    string(w, "reason", x->reason[i]);
-    boolean(w, "start", x->started[i]);
+    string(w, "reason", refused ? refused : x->reason[i]);
+    boolean(w, "start", !refused && x->started[i]);
     end(w, '}');
   }
   end(w, ']');
@@ -1560,8 +1569,9 @@ static void plan_text(const execution *x, const char *cwd) {
   }
   puts("\nservices");
   for (int i = 0; i < DATACONNECT; ++i) {
-    printf("  %-10s %-5s ", names[i], x->started[i] ? "start" : "off");
-    print_one_line(x->started[i] ? x->address[i] : x->reason[i]);
+    const char *refused = i == FUNCTIONS ? unsupported_functions(x) : NULL;
+    printf("  %-10s %-5s ", names[i], refused ? "unsupported" : x->started[i] ? "start" : "off");
+    print_one_line(refused ? refused : x->started[i] ? x->address[i] : x->reason[i]);
     if (x->note[i]) printf(" (%s)", x->note[i]);
     putchar('\n');
   }
@@ -1570,6 +1580,7 @@ static void plan_text(const execution *x, const char *cwd) {
     printf("\nFunctions codebase %s: ", plan->name);
     display(plan->function_source);
     putchar('\n');
+    if (plan->unsupported) puts("  unsupported: no bundled runner loads this codebase (see the error below)");
     if (plan->runner.source) printf("  runner: %s\n", plan->runner.path);
     if (plan->is_python && plan->runner.source) {
       printf("  python %s (%s)\n", plan->python.version, plan->python.interpreter);
@@ -1608,6 +1619,14 @@ static void plan_text(const execution *x, const char *cwd) {
   puts("\nNo port was probed and nothing was started; the run binds its ports when it starts.");
 }
 
+static bool source_has(const char *source, const char *name) {
+  char *path = NULL;
+  if (asprintf(&path, "%s/%s", source, name) < 0) return false;
+  bool found = !access(path, F_OK);
+  free(path);
+  return found;
+}
+
 static bool check_functions(const execution *run, function_plan *x) {
   const char *runtime = x->runtime;
   if (!femu_functions_runtime_supported(runtime)) {
@@ -1629,6 +1648,16 @@ static bool check_functions(const execution *run, function_plan *x) {
     if (realpath(x->function_source, dir) && femu_resolve_custom_runner(run->cfg.functions_runner[0], dir, executable))
       return true;
     return asprintf(&x->function_error, "the Functions codebase \"%s\": functions.runner executable not found or not executable", x->name) >= 0;
+  }
+  uint32_t entry = femu_exec_unsupported_source(source_has(x->function_source, "package.json"),
+                                                source_has(x->function_source, "index.js") || source_has(x->function_source, "index.mjs"),
+                                                source_has(x->function_source, "requirements.txt"),
+                                                source_has(x->function_source, "main.py"), source_has(x->function_source, "pubspec.yaml"));
+  if (entry != FEMU_EXEC_SOURCE_OK) {
+    x->unsupported = true;
+    return asprintf(&x->function_error, "the Functions codebase \"%s\": unsupported runtime: %s; fireemu runs Node.js (package.json or index.js) and "
+                    "Python (requirements.txt or main.py) codebases. Set functions.runner to run it with your own runner, or leave functions out with --only",
+                    x->name, entry == FEMU_EXEC_SOURCE_DART ? "Dart (pubspec.yaml)" : "the source directory has no Node.js or Python entry file") >= 0;
   }
   if (runner == FEMU_EXEC_PYTHON) {
     char error[8192];

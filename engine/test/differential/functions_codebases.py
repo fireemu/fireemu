@@ -35,6 +35,7 @@ def compare_plans(binary, reference):
         for i in range(33):
             name = f"base-{i}"
             (root / name).mkdir()
+            (root / name / "index.js").touch()
             entries.append(dict(source=name, codebase=name, runtime="nodejs22"))
         for size, only in [(1, "functions"), (2, "functions"), (2, "functions:missing"),
                            (32, "functions"), (33, "functions"), (33, "functions:base-32")]:

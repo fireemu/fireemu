@@ -993,19 +993,31 @@ static femu_rtdb_requester_t requester_of(const rest_call_t *call)
   return who;
 }
 
-/* `may_read`: whether the request may read its path with `query` (NULL: none), as a read of `kind`. */
-static bool may_read(const rest_call_t *call, const femu_rtdb_query_t *query, femu_rtdb_read_kind_t kind) {
+/* A request is refused because its namespace has no rules. */
+static void note_unruled(const rest_call_t *call) {
+  if (call->db->options.unruled_denials != NULL) *call->db->options.unruled_denials += 1U;
+}
+
+static bool read_allowed(const rest_call_t *call, const femu_rtdb_query_t *query, femu_rtdb_read_kind_t kind,
+                         const femu_rtdb_rules_t *rules) {
   if (bypasses(call)) return true;
-  const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
   if (rules == NULL) return rules_mode_allows(call);
   femu_rtdb_requester_t who = requester_of(call);
   return femu_rtdb_rules_can_read(rules, femu_rtdb_db_tree(call->db, call->ns), &call->path, query, kind, &who);
 }
 
+/* `may_read`: whether the request may read its path with `query` (NULL: none), as a read of `kind`. */
+static bool may_read(const rest_call_t *call, const femu_rtdb_query_t *query, femu_rtdb_read_kind_t kind) {
+  const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
+  bool allowed = read_allowed(call, query, kind, rules);
+  if (!allowed && rules == NULL) note_unruled(call);
+  return allowed;
+}
+
 bool femu_rtdb_rest_anonymous_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
                                          const femu_rtdb_query_t *query, int64_t now_ms) {
   rest_call_t read = {.db = db, .ns = ns, .path = *path, .now_ms = now_ms, .access = FEMU_RTDB_ACCESS_ANONYMOUS};
-  return may_read(&read, query, FEMU_RTDB_READ_STREAM);
+  return read_allowed(&read, query, FEMU_RTDB_READ_STREAM, femu_rtdb_rules_store_get(db->loaded, ns, NULL));
 }
 
 static void ws_notify(const rest_call_t *call, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
@@ -1050,7 +1062,11 @@ _Static_assert(WRITE_DENIED == 0 && WRITE_ALLOWED == 1 && WRITE_OOM == 2, "rest_
 static write_verdict_t may_write(rest_call_t *call, const femu_rtdb_path_t *path, const femu_rtdb_json_t *value) {
   if (bypasses(call)) return WRITE_ALLOWED;
   const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
-  if (rules == NULL) return rules_mode_allows(call) ? WRITE_ALLOWED : WRITE_DENIED;
+  if (rules == NULL) {
+    if (rules_mode_allows(call)) return WRITE_ALLOWED;
+    note_unruled(call);
+    return WRITE_DENIED;
+  }
   const femu_rtdb_limits_t *limits = &call->db->options.core.limits;
   femu_rtdb_tree_t *after = (femu_rtdb_tree_t *)femu_arena_alloc(call->arena, sizeof(*after));
   if (after == NULL) return WRITE_OOM;
@@ -1683,6 +1699,7 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
   if (route <= 0) {
     /* Default access is decided before joined path checks, as it was before Rules evaluation was available. */
     if (route < 0) {
+      note_unruled(call);
       answer_error(call->response, 401U, "Permission denied");
       return;
     }

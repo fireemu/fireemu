@@ -49,4 +49,41 @@ static inline bool cli_help_supervised(bool attach, bool inspector, bool plan, b
   return attach || inspector || plan || json || seed || seed_ready || deny_inherited || allow_inherited;
 }
 
+/* The length of the longest common suffix of `a` and `b`, at most `limit`. */
+static inline size_t cli_common_suffix(_array const uint8_t *a, size_t alen, _array const uint8_t *b, size_t blen, size_t limit)
+  _requires(alen <= a._length && blen <= b._length && limit <= alen && limit <= blen)
+  _ensures(return <= limit)
+  _ensures(_forall(size_t j, j < return ==> a[alen - 1 - j] == b[blen - 1 - j]))
+  _ensures(return < limit ==> a[alen - 1 - return] != b[blen - 1 - return])
+{
+  size_t n = 0U;
+  while (n < limit)
+    _invariant(alen <= a._length && blen <= b._length && limit <= alen && limit <= blen && n <= limit)
+    _invariant(_forall(size_t j, j < n ==> a[alen - 1 - j] == b[blen - 1 - j]))
+    _decreases(limit - n)
+  {
+    if (a[alen - 1U - n] != b[blen - 1U - n]) return n;
+    n = n + 1U;
+  }
+  return n;
+}
+
+/* The bytes left between the common prefix and the common suffix of the longer word: 1 for one wrong, missing or extra
+ * letter, 2 for two swapped neighbours. */
+static inline size_t cli_typo_gap(size_t alen, size_t blen, size_t prefix, size_t suffix)
+  _requires(prefix <= alen && prefix <= blen && suffix <= alen - prefix && suffix <= blen - prefix)
+  _ensures((_specint)return == (_specint)(alen > blen ? alen : blen) - prefix - suffix)
+{
+  size_t longer = alen > blen ? alen : blen;
+  return longer - prefix - suffix;
+}
+
+/* A known command is suggested when at most two bytes differ, some of the typed word is kept, and it is closer than the
+ * best one so far. */
+static inline bool cli_typo_better(size_t gap, size_t typed, size_t best)
+  _ensures(return == (gap <= 2 && gap < typed && gap < best))
+{
+  return gap <= 2U && gap < typed && gap < best;
+}
+
 #endif

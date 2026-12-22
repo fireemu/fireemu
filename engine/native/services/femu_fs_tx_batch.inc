@@ -258,6 +258,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       bool *out_allowed) {
   if (st_rules == NULL) {
     *out_allowed = svc->storage_targets == NULL;
+    if (!*out_allowed) svc->unruled_denials.storage++;
     return true;
   }
   svc_rules_lookup_ctx_t lctx = {svc, owner_project, NULL, NULL, NULL};
@@ -285,6 +286,9 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
                                            evaluated && svc->rules_denial_log_active);
   *out_allowed = result == 1U;
   if (result == 0U) return false;
+  if (femu_svc_storage_unruled(*out_allowed, femu_svc_storage_policy(svc->storage_targets != NULL, svc->storage_rules != NULL),
+                               femu_cel_coverage(st_rules, FEMU_CEL_SERVICE_STORAGE)->storage_source.ptr != NULL))
+    svc->unruled_denials.storage++;
   if (result == 3U) {
     femu_slice_t bucket = (path_seg_count >= 2U) ? path_segs[1] : femu_slice_from_cstr("");
     femu_sbuf_t pb;
@@ -3916,7 +3920,7 @@ static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, 
  * ruleset are refused (strict) (reference `rules.rs` require_owner). The reference asks only about the
  * default database, so its emulator profile lists the collections of a named database that has rules
  * of its own; here the rules of the database asked for count as well. */
-static bool fs_owner_only_refuses(const femu_services_t *svc, femu_slice_t project, femu_slice_t database, bool admin_bypass) {
+static bool fs_owner_only_refuses(femu_services_t *svc, femu_slice_t project, femu_slice_t database, bool admin_bypass) {
   bool defaults = false, named = false, deny_default = false, deny_named = false;
   if (!admin_bypass) {
     defaults = femu_services_firestore_ruleset(svc, project, femu_slice_from_cstr("(default)")) != NULL;
@@ -3924,11 +3928,12 @@ static bool fs_owner_only_refuses(const femu_services_t *svc, femu_slice_t proje
     deny_default = !defaults && !named && fs_unruled_refuses(svc, project, femu_slice_from_cstr("(default)"));
     deny_named = !defaults && !named && !deny_default && fs_unruled_refuses(svc, project, database);
   }
+  if (deny_default || deny_named) svc->unruled_denials.firestore++;
   return femu_fs_listing_refused(admin_bypass, defaults, named, deny_default, deny_named);
 }
 
 /* The same for a gRPC message that names its database or a document in it. */
-static bool fs_owner_only_refuses_resource(const femu_services_t *svc, femu_slice_t resource, bool admin_bypass) {
+static bool fs_owner_only_refuses_resource(femu_services_t *svc, femu_slice_t resource, bool admin_bypass) {
   femu_slice_t project = {0}, database = femu_slice_from_cstr("(default)");
   (void)fs_resource_database(resource, &project, &database);
   return fs_owner_only_refuses(svc, project, database, admin_bypass);

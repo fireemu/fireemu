@@ -4040,6 +4040,17 @@ static bool fs_unruled_refuses(const femu_services_t *svc, femu_slice_t project,
                               svc->profile.refuse_without_ruleset) == 1U;
 }
 
+/* Explain, once per run and only on stderr, how to serve the edition a refused pipeline needs. The answer itself is
+ * production's, which cannot name a local setting. */
+static void fs_edition_note(femu_services_t *svc) {
+  if (!svc->fs_edition_note_pending) return;
+  svc->fs_edition_note_pending = false;
+  fputs("hint: Firestore refused a pipeline because Pipeline Operations need the Enterprise edition and this suite serves "
+        "Standard; set firestore.edition = \"enterprise\" in fireemu.toml (or \"firestore\": {\"edition\": \"enterprise\"} "
+        "in fireemu.json) and restart\n", stderr);
+  fflush(stderr);
+}
+
 static void fs_rules_fput_quoted(FILE *out, const char *prefix, femu_slice_t s, size_t length) {
   fputc('"', out);
   fputs(prefix, out);
@@ -4102,6 +4113,7 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   /* Bypassed requests do not consult the database's ruleset. */
   const femu_cel_ruleset_t *rules = bypass_rules ? NULL : femu_services_firestore_ruleset(svc, vw->project_id, vw->database_id);
   uint32_t route = femu_svc_rules_route(bypass_rules, rules != NULL, !bypass_rules && svc->profile.refuse_without_ruleset);
+  if (route == 1U && replay == NULL) svc->unruled_denials.firestore++;
   if (route != 2U) return route == 1U ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
 
   femu_slice_t segs[FEMU_CEL_MAX_PATH_SEGS];

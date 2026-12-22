@@ -1715,6 +1715,11 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
   char body[256];
   snprintf(body, sizeof(body), "{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s}",
            backwards, rfc, running ? "true" : "false");
+  if (srv_clock_note_due(srv->functions_clock_note_pending, kind, srv->fn_rt != NULL, srv->functions_date_virtual)) {
+    srv->functions_clock_note_pending = false;
+    fputs(FEMU_FUNCTIONS_CLOCK_NOTE "\n", stderr);
+    fflush(stderr);
+  }
   clock_response(srv, reply, 200U, "OK", body);
   return;
 }
