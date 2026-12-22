@@ -337,13 +337,18 @@ typedef struct {
   rt_causal_phase_t phases[RT_CAUSAL_PHASE_LIMIT];
 } rt_causal_entry_t;
 
+typedef struct {
+  char name[FEMU_FN_REC_NAME_CAP];
+  char region[64];
+} rt_auth_target_t;
+
 typedef struct rt_auth_pending {
   struct rt_auth_pending *next;
   femu_i128_t at;
   femu_fn_auth_event_t kind;
   uint32_t count;
   size_t user_len;
-  char targets[][FEMU_FN_REC_NAME_CAP];
+  rt_auth_target_t targets[];
 } rt_auth_pending_t;
 
 struct femu_fn_runtime {
@@ -1138,15 +1143,25 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_CLOUD_PROJECT=%s", rt->srv->project_id);
   const char *project = rt->srv->project_id;
   const char *suffix = femu_storage_default_suffix(rt->srv->services.storage_settings);
-  if (rt->is_python) {
+  char host_buf[64];
+  const uint16_t database_port = rt->srv->bound_product_port[FEMU_PRODUCT_DATABASE];
+  if (rt->is_python || database_port == 0U) {
     snprintf(fixed_vars[n_fixed++], 512U,
              "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\",\"databaseURL\":\"https://%s-default-rtdb.firebaseio.com\"}",
              project, project, suffix, project);
   } else {
-    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\"}",
-             project, project, suffix);
+    /* The official emulator names its own listener here. The namespace is the default instance everything else uses. */
+    snprintf(fixed_vars[n_fixed++], 512U,
+             "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\","
+             "\"databaseURL\":\"http://%s:%u/?ns=%s-default-rtdb\"}",
+             project, project, suffix, femu_server_connect_host(rt->srv->bind_hosts.database, host_buf),
+             (unsigned)database_port, project);
   }
-  char host_buf[64];
+  /* Without it, an app initialized with an explicit production URL would leave the emulator. */
+  if (database_port != 0U) {
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_DATABASE_EMULATOR_HOST=%s:%u",
+             femu_server_connect_host(rt->srv->bind_hosts.database, host_buf), (unsigned)database_port);
+  }
   if (firestore_port != 0U) {
     const char *h = rt->srv->worker_bound_firestore_port ? "127.0.0.1" : femu_server_connect_host(rt->srv->bind_hosts.firestore, host_buf);
     snprintf(fixed_vars[n_fixed++], 512U, "FIRESTORE_EMULATOR_HOST=%s:%u", h, (unsigned)firestore_port);
@@ -1184,10 +1199,6 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     snprintf(fixed_vars[n_fixed++], 512U, "K_REVISION=1");
     snprintf(fixed_vars[n_fixed++], 512U, "PORT=80");
     snprintf(fixed_vars[n_fixed++], 512U, "TZ=UTC");
-    if (rt->srv->bound_product_port[FEMU_PRODUCT_DATABASE])
-      snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_DATABASE_EMULATOR_HOST=%s:%u",
-               femu_server_connect_host(rt->srv->bind_hosts.database, host_buf),
-               (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_DATABASE]);
     if (rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB])
       snprintf(fixed_vars[n_fixed++], 512U, "PUBSUB_EMULATOR_HOST=%s:%u",
                femu_server_connect_host(rt->srv->bind_hosts.pubsub, host_buf),
@@ -1416,7 +1427,7 @@ static bool rt_configured_manifest_agrees(const femu_fn_runtime_t *rt,
   bool appcheck = femu_appcheck_is_served(rt->srv->services.appcheck);
   for (uint32_t i = 0U; i < configured->count; i++) {
     femu_fn_def_t *a = &configured->defs[i];
-    const femu_fn_def_t *b = femu_fn_registry_find(discovered, a->name);
+    const femu_fn_def_t *b = femu_fn_registry_find(discovered, a->name, NULL);
     bool differ = b != NULL && (a->enforce_app_check != b->enforce_app_check ||
                                 a->consume_app_check_token != b->consume_app_check_token ||
                                 a->app_check_undetermined != b->app_check_undetermined);
@@ -1465,10 +1476,10 @@ static bool rt_resolve_blocking_def(const femu_fn_registry_t *reg,
   uint32_t match_count = 0U;
   for (uint32_t i = 0U; i < reg->count; i++) {
     const femu_fn_def_t *d = &reg->defs[i];
-    if (femu_slice_eq(femu_slice_from_cstr(d->name), want_fn)) {
-      if (!found) found = d;
-      match_count++;
-    }
+    if (!femu_slice_eq(femu_slice_from_cstr(d->name), want_fn)) continue;
+    /* The configured region chooses among the regions one export is deployed to. */
+    if (!found || (want_region.len > 0U && femu_slice_eq(femu_slice_from_cstr(d->region), want_region))) found = d;
+    match_count = want_region.len > 0U ? 1U : match_count + 1U;
   }
   int fn_shown = (int)femu_fn_rt_clip(want_fn.len, 120U);
   uint32_t choice = femu_fn_rt_blocking_choice(
@@ -1677,7 +1688,8 @@ static femu_fn_event_record_t *rt_result_record(femu_fn_runtime_t *rt, const fem
 }
 
 static void rt_advance_due_schedules(femu_fn_runtime_t *rt, int64_t now_ms_i64,
-                                     uint64_t now_ms, bool forward_progress, const char *completing);
+                                     uint64_t now_ms, bool forward_progress, const char *completing,
+                                     const char *completing_region);
 
 static uint64_t rt_ui_next_event(femu_fn_runtime_t *rt) {
   rt->schedule_suffix = femu_ps_schedule_next(rt->schedule_suffix);
@@ -1764,7 +1776,7 @@ static void rt_commit_trigger_batch(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *
     femu_fault_t fault = femu_fault_decide(&rt->srv->services, rt->srv->services.project_id, "functions.deliver",
                                           source.function_name, source.causal_event_type);
     if (!fault.copies) continue;
-    const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, source.function_name);
+    const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, source.function_name, source.region);
     for (unsigned j = 0; j < fault.copies; j++) {
       uint32_t before = tx->count;
       bool added = femu_fn_outbox_stage_add(&rt->outbox, tx, def, source.trigger_type, source.event_id,
@@ -1788,9 +1800,10 @@ static void rt_auth_admit_pending(femu_fn_runtime_t *rt);
 
 static bool rt_complete_attempt_inner(femu_fn_runtime_t *rt, bool sweep, femu_fn_event_record_t *rec, bool ok,
     const char *failure, uint64_t now_ms, uint16_t status, bool has_response, bool history_timeout, const char *history_error) {
-  char completing[FEMU_FN_REC_NAME_CAP] = "";
+  char completing[FEMU_FN_REC_NAME_CAP] = "", completing_region[sizeof(rec->region)] = "";
   if (!rec->task_dispatch && rt->srv->scheduler.max_catch_up_runs != 0U) {
     memcpy(completing, rec->function_name, sizeof(completing));
+    memcpy(completing_region, rec->region, sizeof(completing_region));
   }
   const uint64_t seq = rec->seq_id;
   const uint32_t attempt = rec->attempt;
@@ -1842,7 +1855,7 @@ static bool rt_complete_attempt_inner(femu_fn_runtime_t *rt, bool sweep, femu_fn
   if ((plan & 16U) != 0U) rt_auth_admit_pending(rt);
   if ((plan & 32U) != 0U) {
     int64_t instant = rt_i128_to_epoch_ms(femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
-    rt_advance_due_schedules(rt, instant, now_ms, true, completing);
+    rt_advance_due_schedules(rt, instant, now_ms, true, completing, completing_region);
   }
   return settled;
 }
@@ -2307,6 +2320,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           if (planning) {
             uint32_t counts[FEMU_FN_CODEBASE_LIMIT] = {0}, largest = 0;
             for (uint32_t i = 0; i < next_reg.count; ++i) {
+              /* The regions of one export share its worker. */
+              if (femu_fn_registry_find(&next_reg, next_reg.defs[i].name, NULL) != &next_reg.defs[i]) continue;
               uint32_t count = ++counts[rt->owner[i]];
               if (count > largest) largest = count;
             }
@@ -2329,7 +2344,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           if (rt->ever_discovered) {
             for (uint32_t ni = 0U; ni < next_reg.count; ni++) {
               if (next_reg.defs[ni].kind == FEMU_FN_TRIG_SCHEDULE) {
-                const femu_fn_def_t *prev = femu_fn_registry_find(&rt->registry, next_reg.defs[ni].name);
+                const femu_fn_def_t *prev = femu_fn_registry_find(&rt->registry, next_reg.defs[ni].name,
+                                                                   next_reg.defs[ni].region);
                 if (prev && prev->kind == FEMU_FN_TRIG_SCHEDULE && prev->has_last_scheduled) {
                   next_reg.defs[ni].has_last_scheduled = true;
                   next_reg.defs[ni].last_scheduled_ms = prev->last_scheduled_ms;
@@ -2403,7 +2419,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         int64_t reported = pid_given ? jpid->u.int64_val : 0;
         uint32_t update = femu_fn_rt_group_update(rt->is_python, alive->u.bool_val, pid_given, reported, rt->worker_pgids[i]);
         if (update != 0U) rt->worker_pgids[i] = update == 1U ? (pid_t)reported : 0;
-        break;
+        /* One worker serves every region of the export, so the report is about each of its definitions. */
       }
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("appCheck:verify"))) {

@@ -13504,8 +13504,8 @@ static void check_functions_task_manifest(void) {
   femu_fn_registry_init(&registry);
   char error[128];
   CHECK(femu_fn_registry_load_manifest_json(&registry, manifest, sizeof(manifest) - 1U, NULL, 0, error, sizeof(error)));
-  const femu_fn_def_t *defaults = femu_fn_registry_find(&registry, "defaults");
-  const femu_fn_def_t *custom = femu_fn_registry_find(&registry, "custom");
+  const femu_fn_def_t *defaults = femu_fn_registry_find(&registry, "defaults", NULL);
+  const femu_fn_def_t *custom = femu_fn_registry_find(&registry, "custom", NULL);
   CHECK(defaults != NULL && defaults->kind == FEMU_FN_TRIG_TASKS && custom != NULL && custom->kind == FEMU_FN_TRIG_TASKS);
   const femu_fn_task_queue_options_t *d = &defaults->task_queue;
   const femu_fn_task_queue_options_t *c = &custom->task_queue;
@@ -13533,12 +13533,32 @@ static void check_functions_task_manifest(void) {
   CHECK(!femu_fn_registry_load_manifest_json(&registry, unknown_scope, sizeof(unknown_scope) - 1U,
                                             NULL, 0, error, sizeof(error)));
   CHECK(strstr(error, "unknown scope") != NULL);
-  const char duplicate_name[] =
-      "{\"functions\":[{\"name\":\"dup\",\"trigger\":{\"type\":\"http\"}},"
-      "{\"name\":\"dup\",\"region\":\"europe-west1\",\"trigger\":{\"type\":\"http\"}}]}";
-  CHECK(!femu_fn_registry_load_manifest_json(&registry, duplicate_name, sizeof(duplicate_name) - 1U,
-                                            NULL, 0, error, sizeof(error)));
-  CHECK(strstr(error, "declared twice") != NULL);
+  /* A name belongs to one export. Its entries differ only by region. */
+  const char *repeated[] = {
+      "\"trigger\":{\"type\":\"http\"}",
+      "\"region\":\"europe-west1\",\"trigger\":{\"type\":\"tasks\"}",
+      "\"region\":\"europe-west1\",\"entryPoint\":\"other\",\"trigger\":{\"type\":\"http\"}",
+  };
+  for (size_t i = 0U; i < sizeof(repeated) / sizeof(repeated[0]); i++) {
+    char invalid[256];
+    int len = snprintf(invalid, sizeof(invalid),
+                       "{\"functions\":[{\"name\":\"dup\",\"trigger\":{\"type\":\"http\"}},{\"name\":\"dup\",%s}]}", repeated[i]);
+    CHECK(len > 0 && (size_t)len < sizeof(invalid));
+    CHECK(!femu_fn_registry_load_manifest_json(&registry, invalid, (size_t)len, NULL, 0, error, sizeof(error)));
+    CHECK(strstr(error, "declared twice") != NULL);
+  }
+  const char two_regions[] =
+      "{\"functions\":[{\"name\":\"both\",\"region\":\"us-west1\",\"trigger\":{\"type\":\"http\"}},"
+      "{\"name\":\"both\",\"region\":\"us-east1\",\"trigger\":{\"type\":\"http\"}}]}";
+  CHECK(femu_fn_registry_load_manifest_json(&registry, two_regions, sizeof(two_regions) - 1U, NULL, 0, error, sizeof(error)));
+  CHECK(registry.count == 2U);
+  CHECK(femu_fn_registry_find(&registry, "both", NULL) == &registry.defs[0]);
+  CHECK(femu_fn_registry_find(&registry, "both", "us-west1") == &registry.defs[0]);
+  CHECK(femu_fn_registry_find(&registry, "both", "us-east1") == &registry.defs[1]);
+  CHECK(femu_fn_registry_find(&registry, "both", "us-central1") == NULL);
+  CHECK(femu_fn_registry_find_http(&registry, "us-west1", "both") == &registry.defs[0]);
+  CHECK(femu_fn_registry_find_http(&registry, "us-east1", "both") == &registry.defs[1]);
+  CHECK(femu_fn_registry_find_http(&registry, "us-central1", "both") == NULL);
   femu_fn_registry_destroy(&registry);
 }
 
@@ -14426,7 +14446,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     CHECK(snprintf(name, sizeof(name), "task%u", i) > 0);
     CHECK(snprintf(quoted, sizeof(quoted), "\"%s\"", name) > 0);
     CHECK(strstr((const char *)resp, quoted) != NULL);
-    const femu_fn_def_t *def = femu_fn_registry_find(registry, name);
+    const femu_fn_def_t *def = femu_fn_registry_find(registry, name, NULL);
     CHECK(def != NULL && strcmp(def->name, name) == 0 && strcmp(def->entry_point, name) == 0);
     CHECK(strcmp(def->region, "us-central1") == 0 && def->generation == task_generation[i]);
     CHECK(def->kind == FEMU_FN_TRIG_TASKS);
@@ -16022,11 +16042,11 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     femu_fn_registry_init(&reg);
     CHECK(femu_fn_registry_load_manifest_json(&reg, kMultiMan, sizeof(kMultiMan) - 1U, "b", 0LL, NULL, 0U));
     CHECK(reg.count == 3U);
-    const femu_fn_def_t *fa = femu_fn_registry_find(&reg, "alpha");
-    const femu_fn_def_t *fb = femu_fn_registry_find(&reg, "beta");
+    const femu_fn_def_t *fa = femu_fn_registry_find(&reg, "alpha", NULL);
+    const femu_fn_def_t *fb = femu_fn_registry_find(&reg, "beta", NULL);
     CHECK(fa != NULL && strcmp(fa->name, "alpha") == 0);
     CHECK(fb != NULL && strcmp(fb->name, "beta") == 0);
-    CHECK(femu_fn_registry_find(&reg, "gamma") == NULL);
+    CHECK(femu_fn_registry_find(&reg, "gamma", NULL) == NULL);
     CHECK(femu_fn_registry_find_http(&reg, "us-central1", "alpha") == fa);
     CHECK(femu_fn_registry_find_http(&reg, "us-central1", "beta") == NULL);
     CHECK(femu_fn_registry_find_blocking(&reg, FEMU_FN_BLOCK_BEFORE_SEND_SMS) != NULL);

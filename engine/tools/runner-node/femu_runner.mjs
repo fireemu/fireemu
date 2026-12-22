@@ -388,6 +388,35 @@ function validateClaimsMap(label, claims) {
   }
 }
 
+// The event type and `additionalUserInfo` as firebase-functions builds them from a blocking token
+// (`common/providers/identity` `parseAuthEventContext` and `parseAdditionalUserInfo`). The trigger names
+// the event as `beforeCreate` or by its full type. The sign-in method, when there is one, follows it.
+function blockingEventDetails(triggerType, { signInMethod, rawUserInfo, email, phoneNumber, recaptchaScore }) {
+  const event = String(triggerType).split(/[./]/).at(-1);
+  let profile;
+  if (rawUserInfo) {
+    try {
+      profile = JSON.parse(rawUserInfo);
+    } catch {
+      // The SDK also delivers the event without a profile it cannot parse.
+    }
+  }
+  const username = signInMethod === "github.com" ? profile?.login
+    : signInMethod === "twitter.com" ? profile?.screen_name : undefined;
+  return {
+    eventType: `providers/cloud.auth/eventTypes/user.${event}${signInMethod ? `:${signInMethod}` : ""}`,
+    additionalUserInfo: {
+      providerId: signInMethod === "emailLink" ? "password" : signInMethod,
+      profile,
+      username,
+      isNewUser: event === "beforeCreate",
+      recaptchaScore,
+      email,
+      phoneNumber,
+    },
+  };
+}
+
 function buildBlockingResponse(value, eventType) {
   if (value === undefined || value === null) return {};
   if (typeof value !== "object" || Array.isArray(value)) {
@@ -1125,18 +1154,28 @@ function functionEventConcurrency(options, generation, configured) {
   return hasCpu ? 80 : 1;
 }
 
+// Every region an export is deployed to, in declaration order and once each.
+function declaredRegions(raw) {
+  const declared = Array.isArray(raw) ? raw : [raw];
+  const named = declared.map((region) => String(resolveVal(region) || "us-central1"));
+  return named.length > 0 ? [...new Set(named)] : ["us-central1"];
+}
+
+// `regions` lists every deployment of the export. The manifest gets one entry for each.
 function describeFunction(name, entryPoint, fn) {
   // Support direct standalone `__femuTrigger` descriptor for lightweight zero-dependency tests.
   if (fn.__femuTrigger && typeof fn.__femuTrigger === "object") {
     const ft = fn.__femuTrigger;
     const configuredConcurrency = configuredFunctionConcurrency(ft);
+    const regions = declaredRegions(ft.region);
     return {
       name,
       entryPoint,
       generation: ft.generation === 1 ? 1 : 2,
       eventConcurrency: functionEventConcurrency(ft, ft.generation === 1 ? 1 : 2, configuredConcurrency),
       configuredConcurrency,
-      region: ft.region || "us-central1",
+      region: regions[0],
+      regions,
       ...(ft.timeoutSeconds ? { timeoutSeconds: Number(ft.timeoutSeconds) } : {}),
       retry: Boolean(ft.retry),
       ...(ft.secrets ? { secrets: ft.secrets } : {}),
@@ -1148,8 +1187,7 @@ function describeFunction(name, entryPoint, fn) {
   if (ep && typeof ep === "object" && Object.keys(ep).length > 0) {
     const platform = ep.platform;
     const generation = platform === "gcfv2" ? 2 : 1;
-    const rawRegion = resolveVal(ep.region);
-    const region = Array.isArray(rawRegion) ? String(resolveVal(rawRegion[0]) || "us-central1") : String(rawRegion || "us-central1");
+    const regions = declaredRegions(resolveVal(ep.region));
     const timeoutSec = Number(resolveVal(ep.timeoutSeconds) || 0);
     const secrets = Array.isArray(ep.secretEnvironmentVariables)
       ? ep.secretEnvironmentVariables.map((s) => s?.key).filter(Boolean)
@@ -1159,7 +1197,8 @@ function describeFunction(name, entryPoint, fn) {
       name,
       entryPoint,
       generation,
-      region,
+      region: regions[0],
+      regions,
       eventConcurrency: functionEventConcurrency(ep, generation, configuredConcurrency),
       configuredConcurrency,
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
@@ -1292,13 +1331,14 @@ function describeFunction(name, entryPoint, fn) {
 
   const tr = fn.__trigger;
   if (tr && typeof tr === "object") {
-    const region = Array.isArray(tr.regions) && tr.regions.length > 0 ? String(tr.regions[0]) : "us-central1";
+    const regions = declaredRegions(tr.regions);
     const timeoutSec = tr.timeout ? Number(String(tr.timeout).replace(/s$/, "")) || 0 : 0;
     const base = {
       name,
       entryPoint,
       generation: 1,
-      region,
+      region: regions[0],
+      regions,
       eventConcurrency: functionEventConcurrency(tr, 1, configuredFunctionConcurrency(tr)),
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
     };
@@ -2175,16 +2215,15 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
     const spec = manifest.functions.find(
       (f) =>
         f.name === nameSeg &&
+        (f.region || "us-central1") === regionSeg &&
         (taskDispatch ? f.trigger?.type === "tasks" :
           f.trigger?.type === "http" || f.trigger?.type === "blockingAuth"),
     );
     const fnEntry = spec ? functionsMap.get(spec.name) : undefined;
-    const specRegion = spec?.region || "us-central1";
     if (
       !spec ||
       !fnEntry ||
-      (expectedProject && projectSeg !== expectedProject) ||
-      regionSeg !== specRegion
+      (expectedProject && projectSeg !== expectedProject)
     ) {
       res.statusCode = 404;
       res.setHeader("content-type", "text/plain; charset=utf-8");
@@ -2282,14 +2321,8 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
                     ...(claims.oauth_refresh_token ? { refreshToken: claims.oauth_refresh_token } : {}),
                   }
                 : undefined;
-              const fullEventType = claims.event_type
-                ? (claims.event_type.startsWith("providers/")
-                    ? claims.event_type
-                    : `providers/cloud.auth/eventTypes/user.${claims.event_type}`)
-                : undefined;
               context = {
                 ...(claims.event_id ? { eventId: claims.event_id } : {}),
-                ...(fullEventType ? { eventType: fullEventType } : {}),
                 ...(claims.locale ? { locale: claims.locale } : {}),
                 ...(claims.ip_address ? { ipAddress: claims.ip_address } : {}),
                 ...(claims.user_agent ? { userAgent: claims.user_agent } : {}),
@@ -2298,12 +2331,21 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
                 ...(claims.sign_in_method ? { signInMethod: claims.sign_in_method } : {}),
                 ...(claims.tenant_id ? { tenantId: claims.tenant_id } : {}),
                 ...(credential ? { credential } : {}),
+                ...blockingEventDetails(spec.trigger.eventType, {
+                  signInMethod: claims.sign_in_method, rawUserInfo: claims.raw_user_info, email: claims.email,
+                  phoneNumber: claims.phone_number, recaptchaScore: claims.recaptcha_score,
+                }),
               };
             }
+          } else {
+            context = { ...context, ...blockingEventDetails(spec.trigger.eventType, context) };
           }
+          // An email or SMS event carries no user, and a first generation handler gets its context alone.
+          const userless = /beforeSend(Email|Sms)/.test(spec.trigger.eventType);
+          if (userless) user = undefined;
           const target = typeof fn.run === "function" ? fn.run : fn;
           const val = await (spec.generation === 1
-            ? target(user, context)
+            ? (userless ? target(context) : target(user, context))
             : target({ ...context, data: user }));
           const payload = buildBlockingResponse(val, spec.trigger.eventType);
           if (!res.writableEnded && !res.destroyed) {
@@ -2895,7 +2937,8 @@ async function main() {
       ignored.push({ name: desc.name, region: desc.region || "us-central1", ...desc.ignored });
       continue;
     }
-    specs.push(desc);
+    const { regions, ...spec } = desc;
+    for (const region of regions) specs.push({ ...spec, region });
   }
 
   // A callable whose App Check options could not be read is served fail-closed; say which and why.
@@ -2903,7 +2946,7 @@ async function main() {
   if (undetermined.length > 0) {
     emitLog(
       "WARNING",
-      `enforceAppCheck / consumeAppCheckToken of callable(s) ${undetermined.map((s) => s.name).join(", ")} could not ` +
+      `enforceAppCheck / consumeAppCheckToken of callable(s) ${[...new Set(undetermined.map((s) => s.name))].join(", ")} could not ` +
         `be read (${callableInstrumentation.reason ?? "the callable was not declared through onCallHandler"}); ` +
         "with App Check enabled Functions does not start, otherwise every call is refused (401 UNAUTHENTICATED " +
         "without a verified App Check token, 501 UNIMPLEMENTED with one)",

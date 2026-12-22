@@ -96,7 +96,7 @@ static FEMU_TEST_NOINLINE void test_public_functions_manifest(void) {
   femu_fn_registry_init(&registry);
   char error[128] = {0};
   CHECK(femu_fn_registry_load_configured_manifest_json(&registry, valid, sizeof(valid) - 1U, NULL, 0, error, sizeof(error)));
-  const femu_fn_def_t *def = femu_fn_registry_find(&registry, "edge");
+  const femu_fn_def_t *def = femu_fn_registry_find(&registry, "edge", NULL);
   CHECK(def != NULL && def->configured_concurrency == 1000U && def->event_concurrency == 1000U);
   CHECK(!femu_fn_registry_load_configured_manifest_json(&registry, invalid, sizeof(invalid) - 1U, NULL, 0, error, sizeof(error)));
   CHECK(strcmp(error, "function bad concurrency must be 1 to 1000 for generation 2") == 0);
@@ -109,7 +109,7 @@ static FEMU_TEST_NOINLINE void test_public_functions_manifest(void) {
                "{\"functions\":[{\"name\":\"edge\",\"trigger\":{\"type\":\"http\",\"callable\":true,\"%s\":%s}}]}",
                k ? "consumeAppCheckToken" : "enforceAppCheck", values[i]);
       CHECK(femu_fn_registry_load_manifest_json(&registry, manifest, strlen(manifest), NULL, 0, error, sizeof(error)));
-      def = femu_fn_registry_find(&registry, "edge");
+      def = femu_fn_registry_find(&registry, "edge", NULL);
       bool enabled = i == 0 || i == 2;
       CHECK(def && def->app_check_undetermined == (i >= 4));
       CHECK(def->enforce_app_check == (i >= 4 || (!k && enabled)));

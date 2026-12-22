@@ -976,3 +976,37 @@ test("the callers of a lone shared worker stay connected until the supervisor ex
     await rm(folder, { recursive: true });
   }
 });
+
+test("a codebase may deploy one export to several regions, but two codebases may not share a name", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "femu-regions-"));
+  const functions = ["us-west1", "us-east1"].map(region => ({ name: "alpha", region, generation: 2, trigger: { type: "http" } }));
+  const start = async names => {
+    const stdin = new PassThrough();
+    const sent = [];
+    const sources = names.map(name => ({ name, source: folder, ignore: [], secrets: {} }));
+    const spawnImpl = () => {
+      const child = makeFakeChild();
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest: { codebase: "default", functions } }));
+      return child;
+    };
+    try {
+      await supervise({
+        managed: true, isolated: false, Reader: TestReader, localSecrets: new Map(), admitted: () => true, spawnImpl, stdin,
+        onSigterm: () => {}, exit: () => {},
+        send: message => {
+          sent.push(message);
+          if (message.type === "sources:refresh") queueMicrotask(() => stdin.write(encodeFrame({ type: "sources:plan", sources })));
+        },
+      });
+      return sent.find(message => message.type === "hello").manifest.functions;
+    } finally {
+      stdin.write(encodeFrame({ type: "shutdown" }));
+    }
+  };
+  try {
+    assert.deepEqual(await start(["default"]), functions);
+    await assert.rejects(start(["default", "other"]), /Duplicate function name across codebases: alpha/);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
