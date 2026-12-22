@@ -15,7 +15,7 @@ const SHARED_SECTIONS={
   storage:{fireemu:['buckets','bufferedBodyBudgetBytes','cors','defaultBucket','maxObjectBytes','maxStoredBytes','mode','objectNameNormalization','persistence','publicBuckets','signedUrlKeys','spillObjectBytes','undeclaredBuckets'],either:['rules']},
   database:{fireemu:['defaultAccess']},
   hosting:{fireemu:['cacheControl','clientCountry']},
-  functions:{fireemu:['authBlockingToken','clock','isolation','manifest','maxGlobalConcurrency','maxOutboxRecords','passthroughEnv','runner','taskDispatchDeadlineSeconds','taskNameReuse','taskRetryBackoff','taskRetryDefaults','unservedTriggers'],either:['source']},
+  functions:{fireemu:['allowLocalhostOrigins','authBlockingToken','clock','isolation','manifest','maxGlobalConcurrency','maxOutboxRecords','passthroughEnv','runner','taskDispatchDeadlineSeconds','taskNameReuse','taskRetryBackoff','taskRetryDefaults','unservedTriggers'],either:['source']},
 };
 // Internal: read by the schema test.
 export const configKeys={fireemuSections:[...FIREEMU_SECTIONS],sharedSections:SHARED_SECTIONS};

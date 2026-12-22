@@ -1747,6 +1747,19 @@ _Static_assert(FEMU_APPCHECK_TARGET_AUTH != FEMU_APPCHECK_TARGET_APPCHECK,
                "The exclusive Auth and App Check selections must be distinct.");
 
 bool femu_cli_apply_limits(femu_config_t *cfg) {
+  const char *cors = getenv("FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS");
+  if (cors && *cors) {
+    cfg->functions_allow_localhost_origins_override = true;
+    size_t len = strlen(cors);
+    if (!strcmp(cors, "1") || femu_bytes_ieq_lower((const uint8_t *)cors, len, (const uint8_t *)"true", 4U)) {
+      cfg->profile.functions_allow_localhost_origins = true;
+    } else if (!strcmp(cors, "0") || femu_bytes_ieq_lower((const uint8_t *)cors, len, (const uint8_t *)"false", 5U)) {
+      cfg->profile.functions_allow_localhost_origins = false;
+    } else {
+      fprintf(stderr, "error: FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS must be true, false, 1 or 0\n");
+      return false;
+    }
+  }
   const char *names = getenv("FIREEMU_FN_PASSTHROUGH_ENV");
   if (names) {
     size_t size = strlen(names);
@@ -2194,6 +2207,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   femu_profile_t *profile = owned->has_config ? &owned->config.profile : &default_profile;
+  if (!owned->has_config) profile->functions_allow_localhost_origins = owned->config.profile.functions_allow_localhost_origins;
   if (!owned->has_config) memcpy(profile->functions_passthrough_env, owned->config.profile.functions_passthrough_env,
                                  sizeof profile->functions_passthrough_env);
   if (owned->firebase_json.has_edition && (!owned->has_config || !owned->config.firestore_edition_explicit))

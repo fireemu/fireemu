@@ -1935,6 +1935,40 @@ function decorateExpressLike(req, res, rawBody) {
   };
 }
 
+// Use the raw header. URL parsing would canonicalize alternate IP spellings and strip paths.
+function loopbackOrigin(origin) {
+  if (typeof origin !== "string") return false;
+  const match = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?$/i.exec(origin);
+  return !!match && (match[1] === undefined || Number(match[1]) <= 65535);
+}
+
+const allowLocalhost = process.env.FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS === "1";
+let warnedLoopback = false;
+let callableCors;
+
+// Only wrap the SDK's middleware. Preserve the original options and response for every other request.
+function wrapCors(cors) {
+  return (options) => {
+    const original = cors(options);
+    const policy = options?.origin;
+    if (!(typeof policy === "string" && policy && policy !== "*" ||
+          Array.isArray(policy) && policy.length || policy instanceof RegExp)) return original;
+    return (req, res, next) => {
+      const origin = req.headers.origin;
+      if (!loopbackOrigin(origin)) return original(req, res, next);
+      if (allowLocalhost) return cors({ ...options, origin: true })(req, res, next);
+      const name = invocationAls.getStore()?.functionName;
+      res.once("finish", () => {
+        const granted = res.getHeader("access-control-allow-origin");
+        if (warnedLoopback || granted === "*" || granted === origin) return;
+        warnedLoopback = true;
+        process.stderr.write(`note: strict profile did not grant CORS to loopback origin '${origin}'${name ? ` on function '${name}'` : ""}. Set functions.allowLocalhostOrigins = true or FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS=true for development.\n`);
+      });
+      return original(req, res, next);
+    };
+  };
+}
+
 // The headers `cors({ origin: true, methods: "POST" })` sets, which is what the SDK's callable
 // wrapper runs under the emulator's `enableCors`: the request's Origin is reflected (and nothing
 // is set when there is none), a preflight allows POST and reflects the requested headers, and
@@ -2034,7 +2068,15 @@ class CallableRefusal extends Error {
 }
 
 async function handleCallableDirect(spec, fn, req, res, verifiedAuth, verifiedAppCheck, httpsErrorCtors) {
-  setCallableCors(req, res);
+  const policy = callableAppCheckOptionsOf(fn)?.cors;
+  if (callableCors && policy !== undefined) {
+    // Let the direct protocol handler below finish the preflight.
+    callableCors({ origin: policy, methods: "POST", preflightContinue: true })(req, res, (err) => {
+      if (err) throw err;
+    });
+  } else {
+    setCallableCors(req, res);
+  }
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
     res.end();
@@ -2894,7 +2936,8 @@ async function main() {
   process.stdin.resume();
 
   // Before the user's code loads: callable App Check options live only in the SDK wrapper's closure.
-  const callableInstrumentation = instrumentCallables(args.source);
+  const callableInstrumentation = instrumentCallables(args.source, strictProfile() ? wrapCors : undefined);
+  callableCors = callableInstrumentation.cors;
   callableAppCheckOptionsOf = callableInstrumentation.optionsOf;
   callableSdkInstalled = callableInstrumentation.sdkInstalled;
   const adminAppCheck = await instrumentAdminAppCheck(args.source, adminChannel);

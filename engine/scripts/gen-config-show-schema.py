@@ -87,6 +87,7 @@ scheduler.catchUp
 scheduler.maxCatchUpRuns
 scheduler.overlap
 functions.authBlockingToken
+functions.allowLocalhostOrigins
 functions.taskRetryDefaults
 functions.taskRetryBackoff
 functions.clock.timers
