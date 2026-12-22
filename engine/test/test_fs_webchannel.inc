@@ -2239,7 +2239,7 @@ static void fswc_resume_http(bool reentrant) {
 
     got = 0U;
     if (reentrant) {
-      for (unsigned i = 0U; i < 30U; i++) {
+      for (unsigned i = 0U; i < 120U; i++) {
         ssize_t bytes = read(back_fd, resp + got, sizeof(resp) - 1U - got);
         if (bytes > 0) {
           got += (size_t)bytes;

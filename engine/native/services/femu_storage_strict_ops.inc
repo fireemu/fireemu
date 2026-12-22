@@ -3730,6 +3730,11 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     return se_plain_text(&c, 403U, "forbidden origin");
   }
   c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  /* Production Google Front End refuses Storage URLs of 16 KiB or longer with 400 Bad Request. */
+  size_t target_len = req->path_raw.len + (req->query_raw.len > 0U ? 1U + req->query_raw.len : 0U);
+  if (c.strict && target_len >= 16384U) {
+    return se_plain_text(&c, 400U, "Bad Request");
+  }
   /* Under strict, the JSON API's own CORS policy or the bucket's `storage.cors` decides the CORS headers. */
   femu_storage_cors_route_t cors_route;
   memset(&cors_route, 0, sizeof(cors_route));

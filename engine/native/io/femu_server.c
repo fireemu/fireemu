@@ -5053,6 +5053,10 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     if (we != FEMU_WIRE_OK) {
       const char *reason;
       uint16_t status = femu_http1_parse_error_status(we, femu_slice_from_bytes(c->rbuf + c->roff, c->rlen), &reason);
+      if (c->is_storage_port && srv->services.profile.kind == FEMU_PROFILE_STRICT && status == 414U) {
+        status = 400U;
+        reason = "Bad Request";
+      }
       send_http1_slice(srv, c, status, reason, NULL, NULL, 0U, femu_slice_from_bytes(NULL, 0U), false);
       break;
     }

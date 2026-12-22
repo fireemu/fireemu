@@ -61,6 +61,8 @@ def exercise(enabled):
             ("FIRESTORE", "PATCH", "/v1/projects/project-b/databases/(default)/documents/users/other-user", '{"fields":{}}', 403),
             ("FIREBASE_STORAGE", "POST", "/v0/b/project-b.appspot.com/o?uploadType=media&name=mock-user", "data", 200),
             ("FIREBASE_STORAGE", "POST", "/v0/b/project-b.appspot.com/o?uploadType=media&name=other-user", "data", 403),
+            ("FIREBASE_STORAGE", "GET", "/v0/b/project-b.appspot.com/o/x?pad=" + "a" * 16384, "", 400),
+            ("FIREBASE_STORAGE", "GET", "/v0/b/project-b.appspot.com/o/x?pad=" + "a" * 35000, "", 400),
         ]:
             status, data = request(service, method, path, body, sdk_mock)
             assert status == expected_status, (service, "sdk_mock", path, status, data)
