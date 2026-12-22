@@ -295,6 +295,21 @@ Consulta [mundos de prueba](https://github.com/fireemu/fireemu/blob/main/docs/te
 
 Activa `hub: true` para exportar un mundo de prueba e importar sus datos en uno nuevo; consulta [Exportar mundos de prueba independientes](../data/#exportar-mundos-de-prueba-independientes).
 
+## Inyectar fallos
+
+`world.faults` permite hacer que determinadas operaciones de Firestore, Storage y Functions fallen, se retrasen o se repitan, para probar reintentos y manejo de errores:
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// Ejecute el código bajo prueba y compruebe que el fallo se disparó.
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+Consulte la [guía de inyección de fallos](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md) para ver todas las operaciones, claves de coincidencia y acciones.
+
 ## Coste de las instantáneas
 
 Un mundo copia las fuentes de Functions, los enlaces de dependencias y las raíces de `NODE_PATH` solo cuando carga Functions: con `services` omitido (la selección predeterminada incluye Functions cuando la configuración nombra una fuente o un manifiesto), o listando `functions` o `functions:<codebase>`.

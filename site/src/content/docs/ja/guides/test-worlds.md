@@ -303,6 +303,21 @@ UIはデフォルトでは無効です。デバッグUIでワールドを確認�
 
 `hub: true`を有効にすると、テストワールドをエクスポートし、そのデータを新しいワールドにインポートできます。[独立したテストワールドをエクスポートする](../data/#独立したテストワールドをエクスポートする)を参照してください。
 
+## 障害を注入する
+
+`world.faults`を使うと、指定したFirestore・Storage・Functionsの操作を失敗・遅延・重複させて、リトライやエラーハンドリングをテストできます。
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// テスト対象コードを実行後、障害が発火したことを確認します。
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+指定できる操作・マッチキー・アクションの一覧は[障害注入ガイド](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md)を参照してください。
+
 ## スナップショットのコスト
 
 ワールドがFunctionsのソース、依存関係のリンク、`NODE_PATH`のルートをコピーするのは、Functionsを読み込む場合のみです。つまり、`services`を省略した場合(デフォルトの選択は、設定にソースまたはマニフェストが指定されていればFunctionsを含みます)、または`functions`か`functions:<codebase>`を列挙した場合です。

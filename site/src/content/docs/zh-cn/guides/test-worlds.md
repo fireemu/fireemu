@@ -295,6 +295,21 @@ UI 默认禁用。要在调试 UI 中检查某个世界，向 `createTestWorld()
 
 启用 `hub: true` 即可导出一个测试世界，并将其数据导入一个新的世界；见[导出相互独立的测试世界](../data/#export-independent-test-worlds)。
 
+## 注入故障
+
+`world.faults` 可以让指定的 Firestore、Storage 和 Functions 操作失败、延迟或重复，以便测试重试与错误处理逻辑：
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// 运行被测代码，然后检查故障是否已触发。
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+所有支持的操作、匹配键与动作请参见[故障注入指南](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md)。
+
 ## 快照开销
 
 世界只有在加载 Functions 时才会复制 Functions 源码、依赖链接和 `NODE_PATH` 根目录：省略 `services`（当配置指定了源码或清单时，默认选择包含 Functions），或列出 `functions` 或 `functions:<codebase>`。

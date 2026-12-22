@@ -295,6 +295,21 @@ Ein interaktives Beispiel finden Sie unter [Testwelten](https://github.com/firee
 
 Aktivieren Sie `hub: true`, um eine Testwelt zu exportieren und ihre Daten in eine frische zu importieren; siehe [Unabhängige Testwelten exportieren](../data/#unabhängige-testwelten-exportieren).
 
+## Fehler injizieren
+
+`world.faults` lässt ausgewählte Firestore-, Storage- und Functions-Operationen fehlschlagen, verzögern oder wiederholen, um Retry- und Fehlerbehandlung zu testen:
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// Führen Sie den zu testenden Code aus und prüfen Sie dann, ob der Fehler ausgelöst wurde.
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+Alle Operationen, Match-Keys und Aktionen sind im [Leitfaden zur Fehlerinjektion](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md) beschrieben.
+
 ## Kosten des Snapshots
 
 Eine Welt kopiert Functions-Quellen, Abhängigkeits-Links und `NODE_PATH`-Wurzeln nur, wenn sie Functions lädt: `services` weggelassen (die Standardauswahl enthält Functions, wenn die Konfiguration eine Quelle oder ein Manifest nennt) oder mit `functions` oder `functions:<codebase>` in der Liste.

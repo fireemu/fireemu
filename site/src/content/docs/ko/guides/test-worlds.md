@@ -295,6 +295,21 @@ UI는 기본적으로 비활성화되어 있습니다. 디버그 UI에서 월드
 
 테스트 월드를 내보내고 그 데이터를 새 월드로 가져오려면 `hub: true`를 활성화하십시오. [독립된 테스트 월드 내보내기](../data/#독립-테스트-월드-내보내기)를 참조하십시오.
 
+## 장애 주입
+
+`world.faults`를 사용하면 선택한 Firestore, Storage, Functions 작업이 실패하거나 지연되거나 반복되도록 하여 재시도 및 오류 처리를 테스트할 수 있습니다.
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// 테스트 대상 코드를 실행한 뒤 장애가 발생했는지 확인합니다.
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+지원되는 모든 작업, 매치 키, 액션은 [장애 주입 가이드](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md)를 참조하십시오.
+
 ## 스냅샷 비용
 
 월드는 Functions를 로드할 때만 Functions 소스, 의존성 링크, `NODE_PATH` 루트를 복사합니다. `services`를 생략한 경우(구성에 소스나 매니페스트가 지정되어 있으면 기본 선택에 Functions가 포함됩니다), 또는 `functions`나 `functions:<codebase>`를 나열한 경우입니다.
