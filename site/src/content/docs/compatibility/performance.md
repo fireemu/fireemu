@@ -15,7 +15,7 @@ We benchmark Fireemu and Google's official Firestore emulator on the same SDK wo
 | Idle memory with empty database (PSS) | 388.65 MiB | 7.73 MiB | 50.44× smaller |
 | Peak memory during trial (cgroup) | 846.75 MiB | 53.94 MiB | 14.77× smaller |
 | Firestore throughput across 20 workloads | — | — | 1.18× to 13.37× higher |
-| Binary size (`linux-x64` static) | — | 8.95 MiB | Single binary |
+| Binary size (`linux-x64` static vs Firestore JAR alone, excl. JVM & CLI) | 130.37 MiB | 8.95 MiB | 14.56× smaller |
 
 **Historical comparison (`emulator` profile).** Measured from a single `standard` tier run at commit `f3b942c` against the Firestore emulator bundled with `firebase-tools` 15.28.2 on JDK 21.0.8. Ratios come from five paired trials; absolute numbers vary by hardware and runner load.
 

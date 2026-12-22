@@ -15,7 +15,8 @@
     "javaVersion": "",
     "jars": {
       "cloud-firestore-emulator-v1.22.0.jar": "9b6498b7f62714d67f48f59b3818883cd682dbcd46b9f59511de81c97bb5166c"
-    }
+    },
+    "jarBytes": 136707194
   },
   "environment": {
     "runner": "ubuntu-24.04",
@@ -57,6 +58,7 @@
       "advantageClaimAllowed": true
     },
     "binarySizeMiB": 8.953338623046875,
+    "officialBinarySizeMiB": 130.3741397857666,
     "idleMemoryMiB": {
       "metric": "idle-empty/pss_bytes",
       "displayUnit": "MiB",

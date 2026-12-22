@@ -48,6 +48,20 @@ const perfCards = [
 		figure: formatReductionPercent(bench.headline.peakMemoryMiB),
 	},
 ];
+if (bench.headline.binarySizeMiB !== undefined && bench.headline.officialBinarySizeMiB !== undefined) {
+	const sizeMetric = {
+		fireemuMedian: bench.headline.binarySizeMiB,
+		officialMedian: bench.headline.officialBinarySizeMiB,
+		advantageClaimAllowed: true,
+	};
+	perfCards.push({
+		...bars(sizeMetric),
+		label: t('landing.perf.binarySize.label'),
+		fireemu: formatMetricValue(bench.headline.binarySizeMiB, 'MiB'),
+		official: formatMetricValue(bench.headline.officialBinarySizeMiB, 'MiB'),
+		figure: formatReductionPercent(sizeMetric),
+	});
+}
 const perfCaption = t(
 	bench.fireemu.profile === bench.fireemu.defaultProfile ? 'landing.perf.captionDefault' : 'landing.perf.caption',
 	{
@@ -336,7 +350,7 @@ const resources = [
 							</div>
 						))
 					}
-					{bench.headline.binarySizeMiB !== undefined && (
+					{bench.headline.binarySizeMiB !== undefined && bench.headline.officialBinarySizeMiB === undefined && (
 						<div class="lp-perf-card">
 							<dt class="lp-perf-label">{t('landing.perf.binarySize.label')}</dt>
 							<dd class="lp-perf-stat">

@@ -478,7 +478,9 @@ def main():
             p.error(f'--strict-cache requires exactly 1 Storage JAR in {cache}, found {len(storage_jars)}')
         jars+=storage_jars
     all_cache_jars_before={} if args.baseline_fireemu else {p.name:sha(p) for p in sorted(cache.glob('*.jar'))}
-    meta=metadata(args,c);meta['jars']={p.name:sha(p) for p in jars};meta['cache_jars']=all_cache_jars_before;dump(out/'manifest.json',meta)
+    meta=metadata(args,c);meta['jars']={p.name:sha(p) for p in jars};meta['cache_jars']=all_cache_jars_before
+    if jars: meta['officialJarBytes']=sum(p.stat().st_size for p in jars)
+    dump(out/'manifest.json',meta)
     failures=0
     roles=('baseline-fireemu','candidate-fireemu') if args.baseline_fireemu else ('official','fireemu')
     for block,discard,order in paired_orders(c['pairs'],c['discardPairs'],plan['seed'],roles):

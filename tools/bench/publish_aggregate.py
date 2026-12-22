@@ -144,6 +144,10 @@ def aggregate(
     if any(type(size) is not int or size <= 0 for size in sizes) or len(set(sizes)) > 1:
         raise ValueError("invalid or inconsistent binaryBytes")
     binary_bytes = sizes[0] if sizes else None
+    jar_sizes = [manifest["officialJarBytes"] for manifest, _ in loaded if "officialJarBytes" in manifest]
+    if any(type(size) is not int or size <= 0 for size in jar_sizes) or len(set(jar_sizes)) > 1:
+        raise ValueError("invalid or inconsistent officialJarBytes")
+    official_jar_bytes = jar_sizes[0] if jar_sizes else None
 
     for idx, (manifest, summary) in enumerate(loaded[1:], start=1):
         for key in ("binary_sha256", "jars", "profile", "tier"):
@@ -210,6 +214,7 @@ def aggregate(
             "firebaseToolsVersion": firebase_tools_version or ref_manifest.get("firebase_tools_version") or "",
             "javaVersion": ref_manifest.get("java_version") or "",
             "jars": ref_manifest.get("jars") or {},
+            **({"jarBytes": official_jar_bytes} if official_jar_bytes else {}),
         },
         "environment": {
             "runner": ref_manifest.get("runner_os") or "ubuntu-24.04",
@@ -222,6 +227,7 @@ def aggregate(
         "headline": {
             "startupMs": headline["startup/sdk-usable-ms"],
             **({"binarySizeMiB": binary_bytes / 2**20} if binary_bytes else {}),
+            **({"officialBinarySizeMiB": official_jar_bytes / 2**20} if official_jar_bytes else {}),
             "idleMemoryMiB": headline["idle-empty/pss_bytes"],
             "peakMemoryMiB": headline["runtime/cgroup-memory-peak-through-prestop"],
             "throughput": throughput_summary,
