@@ -1631,6 +1631,12 @@ static bool rt_cb_auth_blocking(void *ctx,
     return false;
   }
   if (ready == 4U) {
+    if (rt->active_blocking_count >= 32U) {
+      if (out_http_status) *out_http_status = FEMU_SVC_AUTH_BLOCKING_CAPACITY;
+      if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+      if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function worker recovery at concurrency limit; retry later");
+      return false;
+    }
     if (!rt_is_stopping(rt)) {
       char serr[256] = {0};
       if (rt->worker_pid <= 0) {
@@ -1639,7 +1645,9 @@ static bool rt_cb_auth_blocking(void *ctx,
         (void)rt_spawn_worker(rt, serr, sizeof(serr));
       }
       if (rt->worker_pid > 0) {
+        rt->active_blocking_count++;
         (void)rt_wait_for_hello(rt, 5000ULL, serr, sizeof(serr));
+        rt->active_blocking_count--;
       }
     }
     sel_err[0] = '\0';

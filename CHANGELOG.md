@@ -8,13 +8,26 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.0-rc.6] - 2026-12-22
+
+### Added
+
+- Opt-in `auth.allowCrossProjectIdTokens` (`fireemu.toml` / `fireemu.json`, default `false`) and `FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS=true` across Firestore, Cloud Storage (dedicated and shared listeners), and Realtime Database Security Rules, verifying signature, issuer-audience match, expiry, and revocation against the token's own `aud` project while emitting a one-time `strict` `stderr` hint when cross-project audience refusal occurs.
+- `GET /emulator/action` handler for email verification, password reset, email change, and email-link sign-in links (including tenant-scoped `&tenantId=` links and `303 See Other` redirects).
+- Full WebChannel `Listen` query and target parity with gRPC `Listen`: recursive `AND`/`OR` `compositeFilter`, `select`, `startAt`, `endAt`, `offset`, `orderBy`, `limit`, multiple `documents` targets, `once`, `readTime` (`RESET` resume), `expectedCount`, and `labels`.
+- Formal TLA+ deadlock models (`FunctionsOutboxSelfTrigger.tla`, `BlockingAuthReentrantPump.tla`) and negative violation configurations registered in `verify-tla.sh`.
+
 ### Fixed
 
-- Firestore: `recursiveDelete(collection)` of the Admin SDK no longer leaves documents whose IDs start with a digit or an uppercase letter. Numeric IDs (`__id<int64>__`) now sort before every other ID, in integer order.
+- Firestore: `recursiveDelete(collection)` of the Admin SDK no longer leaves documents whose IDs start with a digit or an uppercase letter. Canonical numeric IDs (`__id<int64>__`) now sort before every other ID in signed integer order, and single-collection `__name__` cursor scans no longer skip them via raw string B-tree bounds.
 - Firestore (`strict`): accept the reference bounds that the Admin SDK's `recursiveDelete` puts in its query filters instead of answering `INVALID_ARGUMENT`.
-- Firestore Security Rules: prove a `list` rule from nested field paths, every value of `in` and `documentId() in`, `array-contains`, `array-contains-any`, `<`, `<=`, `>`, `>=`, `!=`, `not-in`, and an `OR` below an `AND` (each branch has to satisfy the rule). A field the query does not constrain still never satisfies a condition on its value, and `resource.get([...], default)` no longer answers the default for such a field.
-- Firestore: `beginTransaction` with `retryTransaction` releases the locks of the attempt it replaces, and refuses a token this database did not issue or one of a read-only transaction.
-- Firestore: `arrayUnion`, `arrayRemove`, `array-contains-any` and `in` on large arrays use memory in proportion to the two lists instead of their product.
+- Firestore Security Rules: prove `list` queries from nested field paths, every value of `in` and `documentId() in`, `array-contains`, `array-contains-any`, `<`, `<=`, `>`, `>=`, `!=`, `not-in`, and `OR` below `AND` (each branch must satisfy the rule), and fix `resource.get([...], default)` on unconstrained fields.
+- Firestore: `beginTransaction` with `retryTransaction` releases the locks of the attempt it replaces, and refuses tokens not issued by this database or belonging to a read-only transaction.
+- Firestore: `arrayUnion`, `arrayRemove`, `array-contains-any`, and `in` on large arrays now allocate memory proportional to the sum of operand sizes rather than their product.
+- Cloud Functions: resume deferred Firestore transaction lock waits inside `femu_server_pump_reentrant_once`, isolate `.env`/`.secret.local` from overriding `GOOGLE_APPLICATION_CREDENTIALS`/`CLOUDSDK_*`, inherit non-credential parent environment variables in `emulator` profile, drain buffered Blocking Auth worker replies before declaring timeout, align Blocking Auth concurrency with `functions.maxGlobalConcurrency` with a 32-frame synchronous nesting depth cap, and support IPv6 peer addresses in `X-Forwarded-For`.
+- Test Worlds & Realtime Database: preserve `database.rules.json` and declared indexes on reset/restore, exclude named sessions from default RTDB/PubSub/Firestore Admin reset and restore, clear pre-existing project state atomically on named session creation (with rollback), capture and restore Firestore/Storage Rules and Pub/Sub backlog in default snapshots, check `-default-rtdb` ownership before removing bare namespaces on session delete, and match bare RTDB namespaces for unsigned emulator tokens.
+- Firebase Auth: ignore ephemeral OOB/SMS/rate-limit keys during export and report active-tenant omissions without aborting multi-product exports, restore `emailLinkSignin` and `initialEmail` on import, raise `--only auth` `accounts.json` inspection limit to 64 MiB, and fix MFA sign-in SMS log matching and 64-byte TOTP secret decoding.
+- Core & Cloud Storage: guard `process_bidi_stream_data` and `abort_active_h2_bidi_streams` against closed connections/freed slots, replace `!c->rbuf` idle check with `received_input`, synchronize poll events via `femu_server_sync_conn_events`, and dynamically allocate Storage media response headers (`Content-Range` and `Content-Type` before `x-goog-meta-*`).
 
 ## [1.0.0-rc.5] - 2026-12-22
 
