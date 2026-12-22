@@ -49,6 +49,7 @@
   X(test_s7b_strict_header_sets_by_kind_of_read) \
   X(test_s7b_strict_partial_answers_checksums) \
   X(test_s7b_delete_content_lengths_on_the_wire) \
+  X(test_s7b_media_headers_on_the_wire) \
   X(test_s7b_rules_list_prefixes) \
   X(test_s7b_rules_list_concrete_marker_names) \
   X(test_s7b_rules_list_unknown_attachment) \
@@ -95,7 +96,7 @@ static uint16_t s7b_send(s2_env_t *s, const char *project, const char *method, c
   req.header_count = n;
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
-  CHECK(femu_storage_serve_http1(&s->e.svc, &req, femu_slice_from_cstr(project), femu_i128_from_sec_nanos(S2_START, 0U),
+  CHECK(femu_test_storage_serve(&s->e.svc, &req, femu_slice_from_cstr(project), femu_i128_from_sec_nanos(S2_START, 0U),
                                  &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
   CHECK(reason != NULL);
   return g_s2.status;
@@ -589,7 +590,7 @@ static uint16_t s7b_w1_read(w1_env_t *x, const char *authz, char *hdrs, size_t c
   femu_http_header_t xh[40];
   size_t xhc = 0U;
   x->st_status = 0U;
-  CHECK(femu_storage_serve_http1(&x->e.svc, &req, femu_slice_from_cstr("p1"), x->e.c.now, &x->e.arena, &x->st_status, &reason,
+  CHECK(femu_test_storage_serve(&x->e.svc, &req, femu_slice_from_cstr("p1"), x->e.c.now, &x->e.arena, &x->st_status, &reason,
                                  &ct, xh, 40U, &xhc, &x->st_body, true));
   size_t at = 0U;
   hdrs[0] = '\0';
@@ -1502,6 +1503,32 @@ static const char *s7b_length_of(const char *head) {
     line = next != NULL ? next + 2 : NULL;
   }
   return NULL;
+}
+
+/* A partial read of an object with 32 custom metadata entries through the daemon's Storage port sends every header. */
+static FEMU_TEST_NOINLINE void test_s7b_media_headers_on_the_wire(void) {
+  static char resp[16384], body[4096];
+  s7b_daemon_t d;
+  s7b_daemon_open(&d, S7B_ALLOW_ALL);
+  size_t len = s7_media_upload_body(body, sizeof(body), 32U, true, true);
+  s3_send(&d.srv, d.srv.bound_storage_port, "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=multipart&name=m.txt",
+          "Authorization: Bearer owner\r\nContent-Type: multipart/related; boundary=ssb\r\n", body, len, resp, sizeof(resp));
+  CHECK(s7b_code(resp) == 200U);
+  s7b_to_storage(&d, "GET", "/v0/b/" S7B_BUCKET "/o/m.txt?alt=media",
+                 "Authorization: Bearer owner\r\nRange: bytes=2-5\r\nOrigin: http://localhost:5173\r\n", NULL, resp, sizeof(resp));
+  const char *end = strstr(resp, "\r\n\r\n");
+  CHECK(s7b_code(resp) == 206U && end != NULL && strcmp(end + 4, "2345") == 0);
+  const char *head = s7b_head_of(resp);
+  CHECK(strstr(head, "\r\ncontent-range: bytes 2-5/10\r\n") != NULL);
+  CHECK(strstr(head, "\r\ncontent-encoding: br\r\n") != NULL);
+  CHECK(strstr(head, "\r\ncontent-type: text/plain\r\n") != NULL);
+  CHECK(strstr(head, "\r\naccess-control-allow-origin: ") != NULL);
+  for (int i = 0; i < 32; i++) {
+    char want[64];
+    snprintf(want, sizeof(want), "\r\nx-goog-meta-k%02d: value-%d\r\n", i, i);
+    CHECK(strstr(head, want) != NULL);
+  }
+  femu_server_destroy(&d.srv);
 }
 
 /* Ports `object_deletes_send_recorded_content_lengths_on_the_wire` (storage.rs:10266), both profiles, over the daemon's real

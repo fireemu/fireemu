@@ -32,7 +32,9 @@
   X(test_strict_storage7_quota_cache_matches_scan) \
   X(test_strict_storage7_quota_linear)       \
   X(test_strict_storage7_fields_mask_linear) \
-  X(test_strict_storage7_signed_query_linear)
+  X(test_strict_storage7_signed_query_linear) \
+  X(test_strict_storage7_media_headers)      \
+  X(test_strict_storage7_media_headers_no_memory)
 
 #include "femu_storage_quota.h"
 #include "femu_storage_versions.h"
@@ -1144,4 +1146,170 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_signed_query_linear(void) {
   if (small < 0.005) small = 0.005;
   fprintf(stderr, "signed_query_linear: %.3fs for 1 MiB, %.3fs for 4 MiB (ratio %.1f)\n", small, large, large / small);
   CHECK(large / small < 10.0);
+}
+
+/* --- Media headers of an object with much custom metadata --- */
+
+#define S7_MEDIA_BODY "0123456789"
+
+/* The JSON API multipart upload of `S7_MEDIA_BODY` with `keys` custom metadata entries `k00`.. (`value-0`..). */
+static size_t s7_media_upload_body(char *out, size_t cap, size_t keys, bool encoded, bool token) {
+  size_t n = (size_t)snprintf(out, cap,
+                              "--ssb\r\nContent-Type: application/json\r\n\r\n{\"contentType\":\"text/plain\"%s",
+                              encoded ? ",\"contentEncoding\":\"br\"" : "");
+  if (keys > 0U || token) {
+    const char *sep = "";
+    n += (size_t)snprintf(out + n, cap - n, ",\"metadata\":{");
+    for (size_t i = 0U; i < keys; i++, sep = ",") {
+      n += (size_t)snprintf(out + n, cap - n, "%s\"k%02zu\":\"value-%zu\"", sep, i, i);
+    }
+    if (token) n += (size_t)snprintf(out + n, cap - n, "%s\"firebaseStorageDownloadTokens\":\"tok-1\"", sep);
+    n += (size_t)snprintf(out + n, cap - n, "}");
+  }
+  n += (size_t)snprintf(out + n, cap - n, "}\r\n--ssb\r\nContent-Type: text/plain\r\n\r\n" S7_MEDIA_BODY "\r\n--ssb--");
+  CHECK(n < cap);
+  return n;
+}
+
+static void s7_media_seed(s2_env_t *s, size_t keys, bool encoded, bool token) {
+  char body[4096];
+  size_t len = s7_media_upload_body(body, sizeof(body), keys, encoded, token);
+  static const s2_hdr_t k_type[] = {{"content-type", "multipart/related; boundary=ssb"}};
+  CHECK(s2_send_body(s, S2_START, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=m.txt", k_type, 1U,
+                     body, len) == 200U);
+}
+
+/* Where the last answer's first header `name` (a prefix when `prefix`) stands; the header count when there is none. */
+static size_t s7_header_at(const char *name, bool prefix) {
+  size_t len = strlen(name), i = 0U;
+  for (; i < g_s2.n; i++) {
+    femu_slice_t got = g_s2.h[i].name;
+    if (prefix ? got.len >= len && s2_ieq(femu_slice_from_bytes(got.ptr, len), name) : s2_ieq(got, name)) break;
+  }
+  return i;
+}
+
+/* The last answer carries `keys` entries of custom metadata, each once and with its value, and no other. */
+static bool s7_custom_is(size_t keys, bool token) {
+  size_t custom = 0U;
+  for (size_t i = 0U; i < g_s2.n; i++) {
+    femu_slice_t name = g_s2.h[i].name;
+    if (name.len >= 12U && s2_ieq(femu_slice_from_bytes(name.ptr, 12U), "x-goog-meta-")) custom++;
+  }
+  bool ok = custom == keys + (token ? 1U : 0U) &&
+            s2_header_is("x-goog-meta-firebasestoragedownloadtokens", token ? "tok-1" : NULL);
+  for (size_t i = 0U; i < keys; i++) {
+    char name[32], value[32];
+    snprintf(name, sizeof(name), "x-goog-meta-k%02zu", i);
+    snprintf(value, sizeof(value), "value-%zu", i);
+    ok = ok && s2_header_is(name, value);
+  }
+  return ok;
+}
+
+typedef struct {
+  size_t keys;
+  bool window, unsatisfiable, encoded, origin, token, firebase;
+} s7_media_row_t;
+
+static uint16_t s7_media_read(s2_env_t *s, const s7_media_row_t *row) {
+  const s2_hdr_t headers[] = {{"range", row->window ? "bytes=2-5" : row->unsatisfiable ? "bytes=50-60" : NULL},
+                              {"origin", row->origin ? S2_ORIGIN : NULL}};
+  return s2_send(s, "GET", row->firebase ? "/v0/b/" SS_BUCKET "/o/m.txt?alt=media" : "/storage/v1/b/" SS_BUCKET "/o/m.txt?alt=media",
+                 headers, 2U);
+}
+
+/* Every header a media answer must have, whatever the object's metadata. */
+static bool s7_media_complete(const s7_media_row_t *row) {
+  bool ok = s2_header_is("content-range", row->window                           ? "bytes 2-5/10"
+                                          : row->unsatisfiable && !row->firebase ? "bytes */10"
+                                                                                 : NULL);
+  if (row->unsatisfiable && !row->firebase) return ok && g_s2.status == 416U;
+  ok = ok && g_s2.status == (row->window ? 206U : row->unsatisfiable ? 416U : 200U);
+  if (row->unsatisfiable) return ok && s7_custom_is(row->keys, row->token);
+  ok = ok && femu_slice_eq(g_s2.body, femu_slice_from_cstr(row->window ? "2345" : S7_MEDIA_BODY));
+  ok = ok && g_s2.ct != NULL && strcmp(g_s2.ct, "text/plain") == 0;
+  ok = ok && s2_header_is("content-encoding", row->encoded ? "br" : NULL);
+  ok = ok && s2_header_is("x-goog-stored-content-encoding", row->encoded ? "br" : "identity");
+  ok = ok && s2_header_is("x-goog-stored-content-length", "10") && s2_header("etag") != NULL;
+  ok = ok && (row->firebase ? s7_custom_is(row->keys, row->token) : s7_header_at("x-goog-meta-", true) == g_s2.n);
+  if (row->window && row->firebase) ok = ok && s7_header_at("content-range", false) <= s7_header_at("x-goog-meta-", true);
+  if (row->origin) ok = ok && s2_header("access-control-allow-origin") != NULL;
+  return ok;
+}
+
+/* Strict media answers keep `content-range`, the stored encoding, the CORS headers and every custom metadata entry
+ * however many entries the object has. */
+static FEMU_TEST_NOINLINE void test_strict_storage7_media_headers(void) {
+  FILE *table = fopen("verification/pict/storage-media-headers.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Metadata\tRange\tEncoding\tOrigin\tTokens\tRead\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char range[16], encoding[8], origin[8], tokens[8], read[16];
+    s7_media_row_t row = {0};
+    CHECK(sscanf(line, "%zu %15s %7s %7s %7s %15s", &row.keys, range, encoding, origin, tokens, read) == 6);
+    row.window = strcmp(range, "window") == 0;
+    row.unsatisfiable = strcmp(range, "unsatisfiable") == 0;
+    row.encoded = strcmp(encoding, "set") == 0;
+    row.origin = strcmp(origin, "set") == 0;
+    row.token = strcmp(tokens, "set") == 0;
+    row.firebase = strcmp(read, "firebase") == 0;
+    s2_env_t s;
+    s2_open(&s, false, SS_ALLOW_ALL);
+    s7_media_seed(&s, row.keys, row.encoded, row.token);
+    (void)s7_media_read(&s, &row);
+    bool ok = s7_media_complete(&row);
+    if (!ok) {
+      fprintf(stderr, "media headers row %s status %u\n", line, g_s2.status);
+      for (size_t i = 0U; i < g_s2.n; i++) {
+        fprintf(stderr, "  %.*s: %.*s\n", (int)g_s2.h[i].name.len, (const char *)g_s2.h[i].name.ptr,
+                (int)g_s2.h[i].value.len, (const char *)g_s2.h[i].value.ptr);
+      }
+    }
+    CHECK(ok);
+    s2_close(&s);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 30U);
+  CHECK(fclose(table) == 0);
+}
+
+/* Whatever allocation of a media read fails, the answer is the whole one or a 500: never one that lost a header. (The
+ * request path is decoded before any header is made; without memory for that the answer is a plain 400.) */
+static FEMU_TEST_NOINLINE void test_strict_storage7_media_headers_no_memory(void) {
+  static const s7_media_row_t k_rows[] = {
+      {.keys = 32U, .window = true, .encoded = true, .origin = true, .token = true, .firebase = true},
+      {.keys = 32U, .encoded = true, .origin = true, .token = true, .firebase = true},
+      {.keys = 9U, .window = true, .firebase = true},
+      {.window = true, .firebase = true}, /* `content-range` is the last value made */
+      {.window = true}};
+  for (size_t r = 0U; r < sizeof(k_rows) / sizeof(k_rows[0]); r++) {
+    s2_env_t s;
+    s2_open(&s, false, SS_ALLOW_ALL);
+    s7_media_seed(&s, k_rows[r].keys, k_rows[r].encoded, k_rows[r].token);
+    size_t limit = s.e.arena.max_total_bytes, before = s.e.arena.total_used;
+    (void)s7_media_read(&s, &k_rows[r]);
+    CHECK(s7_media_complete(&k_rows[r]));
+    size_t need = s.e.arena.total_used - before, failed = 0U;
+    for (size_t room = 0U; room <= need + 64U; room += 4U) {
+      s.e.arena.max_total_bytes = s.e.arena.total_used + room;
+      s.e.arena.allocation_failed = false;
+      (void)s7_media_read(&s, &k_rows[r]);
+      s.e.arena.max_total_bytes = limit;
+      bool whole = s7_media_complete(&k_rows[r]);
+      if (!whole) failed++;
+      bool undecoded = g_s2.status == 400U && s2_body_is("Bad Request") && s7_header_at("x-goog-", true) == g_s2.n;
+      if (!whole && !undecoded && g_s2.status != 500U) {
+        fprintf(stderr, "row %zu, %zu of %zu bytes: status %u with %zu headers: %.*s\n", r, room, need, g_s2.status, g_s2.n,
+                (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+      }
+      CHECK(whole || undecoded || g_s2.status == 500U);
+      if (room == 0U) CHECK(!whole);
+    }
+    CHECK(failed > 0U && s7_media_complete(&k_rows[r]));
+    s.e.arena.allocation_failed = false;
+    s2_close(&s);
+  }
 }

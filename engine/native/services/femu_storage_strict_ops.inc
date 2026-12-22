@@ -3310,10 +3310,16 @@ static void se_ac_classify(se_ctx_t *c, const se_path_t *p) {
   }
 }
 
+/* Headers an answer has room for before the array grows: more than any answer without custom metadata carries, so a write
+ * that succeeded never fails for its headers. */
+#define SE_HEADER_ROOM 48U
+_Static_assert(SE_HEADER_ROOM >= 2U * FEMU_ST_FRAME_MAX_HEADERS, "Storage answer headers");
+
 static bool se_route(se_ctx_t *c) {
   femu_slice_t method = c->req->method;
   se_path_t p;
   if (!se_split_path(c, &p)) return se_plain_status(c, 400U);
+  if (!se_hdr_reserve(c, SE_HEADER_ROOM)) return se_oom(c);
   se_ac_classify(c, &p);
   if (p.count > SE_MAX_ROUTE_SEGMENTS) return se_fallthrough(c, &p);
   uint32_t verb = femu_storage_method_code(method.ptr, method.len);
@@ -3484,12 +3490,7 @@ static void se_with_bucket_cors(se_ctx_t *c, const femu_storage_cors_headers_t *
       }
     }
     if (repeated_vary) continue;
-    size_t at = *c->hdr_cnt;
-    size_t next = femu_storage_header_next(at, c->hdr_cap);
-    if (at == next) return;
-    c->hdrs[at].name = matched->name[i];
-    c->hdrs[at].value = matched->value[i];
-    *c->hdr_cnt = next;
+    se_hdr_put(c, matched->name[i], matched->value[i]);
   }
 }
 
@@ -3536,12 +3537,7 @@ static bool se_configured_preflight(se_ctx_t *c, const femu_storage_bucket_cors_
         bool names = headers && has_requested && femu_storage_names_any(requested.ptr, requested.len);
         uint32_t source = femu_storage_preflight_field(firebase, methods, headers, has_requested, names);
         if (source == 3U) continue;
-        size_t at = *c->hdr_cnt;
-        size_t next = femu_storage_header_next(at, c->hdr_cap);
-        if (next == at) continue;
-        c->hdrs[at].name = matched.name[i];
-        c->hdrs[at].value = source == 1U ? method : source == 2U ? requested : matched.value[i];
-        *c->hdr_cnt = next;
+        se_hdr_put(c, matched.name[i], source == 1U ? method : source == 2U ? requested : matched.value[i]);
       }
     } else if (cors->rule_count > 0U && !firebase) {
       se_hdr_out(c, "vary", femu_slice_from_cstr("Origin"));
@@ -3678,6 +3674,13 @@ bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, cons
          femu_btree_get_attached(store, key, NULL, &attachment) && attachment != NULL;
 }
 
+/* Hands the answer's headers out, or a 500 when one of them had no memory. */
+static bool se_finish_headers(se_ctx_t *c, const femu_http_header_t **out_headers) {
+  if (c->hdr_oom) (void)se_oom(c);
+  *out_headers = c->hdrs;
+  return true;
+}
+
 bool femu_storage_serve_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               femu_slice_t default_project_id,
@@ -3686,8 +3689,7 @@ bool femu_storage_serve_http1(femu_services_t *svc,
                               uint16_t *out_status,
                               const char **out_reason,
                               const char **out_content_type,
-                              femu_http_header_t *out_headers,
-                              size_t out_header_cap,
+                              const femu_http_header_t **out_headers,
                               size_t *out_header_count,
                               femu_slice_t *out_body,
                               bool dedicated_storage_port) {
@@ -3705,10 +3707,9 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   c.status = out_status;
   c.reason = out_reason;
   c.ct = out_content_type;
-  c.hdrs = out_headers;
   c.hdr_cnt = out_header_count;
-  c.hdr_cap = femu_storage_header_reserve(out_header_cap, 3U); /* Room for the CORS headers */
   c.body = out_body;
+  *out_headers = NULL;
   *out_header_count = 0U;
   c.host = femu_slice_from_cstr("127.0.0.1");
   femu_slice_t host = {0};
@@ -3738,10 +3739,12 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   if (se_is(req->method, "OPTIONS")) {
     femu_slice_t requested;
     bool rules_route = se_is(req->path_raw, "/internal/setRules");
-    c.hdr_cap = out_header_cap;
     uint32_t kind = femu_storage_preflight_kind(json_api_cors, bucket_cors != NULL, rules_route);
-    if (kind == 1U) return se_json_api_preflight(&c, has_origin, origin);
-    if (kind == 2U) return se_configured_preflight(&c, bucket_cors, has_origin, origin, cors_route.firebase);
+    if (kind == 1U || kind == 2U) {
+      if (kind == 1U) (void)se_json_api_preflight(&c, has_origin, origin);
+      else (void)se_configured_preflight(&c, bucket_cors, has_origin, origin, cors_route.firebase);
+      return se_finish_headers(&c, out_headers);
+    }
     se_hdr_out(&c, "access-control-allow-methods",
                femu_slice_from_cstr(kind == 3U ? "GET,HEAD,PATCH,POST,DELETE" : "GET,HEAD,PUT,PATCH,POST,DELETE"));
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
@@ -3750,7 +3753,8 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     if (se_hdr(&c, "access-control-request-headers", &requested) && femu_storage_header_safe(requested.ptr, requested.len)) {
       se_hdr_out(&c, "access-control-allow-headers", requested);
     }
-    return se_reply(&c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
+    (void)se_reply(&c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
+    return se_finish_headers(&c, out_headers);
   }
   c.shape.method = req->method;
   c.shape.has_origin = has_origin;
@@ -3762,12 +3766,12 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   uint32_t frame = femu_storage_frame_policy(c.strict, se_is(req->path_raw, "/internal/setRules"), c.ac_denied, c.invalid_bucket_refused);
   if (frame != 0U) {
     /* `production_framing`, then `frame` for a request shape the recordings cover. */
-    femu_st_answer_t answer = {out_status, out_content_type, out_headers, out_header_count, out_header_cap, out_body};
+    if (!se_hdr_reserve(&c, FEMU_ST_FRAME_MAX_HEADERS)) return se_finish_headers(&c, out_headers);
+    femu_st_answer_t answer = {out_status, out_content_type, c.hdrs, out_header_count, c.hdr_cap, out_body};
     /* App Check and invalid bucket refusals return before production_framing but still pass through frame. */
     if (frame == 2U) femu_storage_production_charset(!c.fb_dialect, &answer, arena);
     framed = femu_storage_production_frame(&c.shape, &answer, arena);
   }
-  c.hdr_cap = out_header_cap;
   /* The server's stamps on an answer not framed with production's header set (reference `storage_server::serve`,
    * `cors`). Strict stamps every such answer, `Origin` or not, with `nosniff` too; the emulator profile keeps its
    * stamps on a browser request only. */
@@ -3787,7 +3791,7 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     se_json_api_cors(&c, origin);
   }
   if (bucket_cors != NULL) se_apply_bucket_cors(&c, bucket_cors, has_origin, origin, cors_route.firebase);
-  return true;
+  return se_finish_headers(&c, out_headers);
 }
 
 /* --- Control Plane: Storage Ruleset --- */

@@ -902,6 +902,7 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
     }
     memcpy(c->rbuf + c->roff + c->rlen, tmp, (size_t)r);
     c->rlen += (size_t)r;
+    c->received_input = true;
     pc->last_rx_ms = femu_product_now_ms();
     if (c->proto == FEMU_CONN_PROTO_NEED_MORE) {
       c->proto = femu_wire_sniff_connection_proto(femu_slice_from_bytes(c->rbuf + c->roff, c->rlen));

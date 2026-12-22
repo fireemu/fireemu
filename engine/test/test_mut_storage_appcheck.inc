@@ -1240,7 +1240,7 @@ static uint16_t mst_call(sp_world_t *w, femu_slice_t project, const char *method
   w->status = 0U;
   w->ct = NULL;
   w->xhc = 0U;
-  CHECK(femu_storage_serve_http1(w->svc, &req, project, femu_i128_from_sec_nanos(1700002000LL, 0U), w->arena, &w->status,
+  CHECK(femu_test_storage_serve(w->svc, &req, project, femu_i128_from_sec_nanos(1700002000LL, 0U), w->arena, &w->status,
                                  &rsn, &w->ct, w->xh, 16U, &w->xhc, &w->body, true));
   return w->status;
 }
@@ -2741,8 +2741,8 @@ static FEMU_TEST_NOINLINE void test_mut_storage_resumable_chunks(void) {
   femu_arena_destroy(&arena);
 }
 
-/* One request served straight through the Storage entry point, with a chosen header capacity; slots past the
- * request's header count may hold leftovers the server must not read. */
+/* One request served straight through the Storage entry point; slots past the request's header count may hold leftovers
+ * the server must not read. */
 typedef struct {
   femu_http_header_t out[16];
   size_t count;
@@ -2750,13 +2750,13 @@ typedef struct {
   uint16_t status;
 } mst_served_t;
 
-static void mst_serve(sp_world_t *w, femu_http1_req_t *req, size_t cap, mst_served_t *r) {
+static void mst_serve(sp_world_t *w, femu_http1_req_t *req, mst_served_t *r) {
   const char *reason = NULL, *ct = NULL;
   for (size_t i = 0U; i < 16U; i++) r->out[i] = (femu_http_header_t){femu_slice_from_cstr("sentinel"), femu_slice_from_cstr("")};
   r->count = 0U;
   r->status = 0U;
-  CHECK(femu_storage_serve_http1(w->svc, req, femu_slice_from_cstr(w->project), femu_i128_from_sec_nanos(1700002000LL, 0U),
-                                 w->arena, &r->status, &reason, &ct, r->out, cap, &r->count, &r->body, true));
+  CHECK(femu_test_storage_serve(w->svc, req, femu_slice_from_cstr(w->project), femu_i128_from_sec_nanos(1700002000LL, 0U),
+                                 w->arena, &r->status, &reason, &ct, r->out, 16U, &r->count, &r->body, true));
 }
 
 static bool mst_slice_has(femu_slice_t s, const char *needle) {
@@ -2778,8 +2778,8 @@ static bool mst_served_names(const mst_served_t *r, const char *const *names, si
   return true;
 }
 
-/* Response header capacity: route headers stop three short of the capacity so the CORS headers fit, nothing is
- * written past it, and request header slots past the count are never read. Then routing by segment count: the
+/* An answer's own headers come before its CORS headers, and request header slots past the count are never read. Then
+ * routing by segment count: the
  * XML-style read of a path longer than the route table, a two-segment read, and a Firebase path with a sixth segment. */
 static FEMU_TEST_NOINLINE void test_mut_storage_serve_bounds(void) {
   femu_arena_t arena;
@@ -2802,18 +2802,8 @@ static FEMU_TEST_NOINLINE void test_mut_storage_serve_bounds(void) {
   static const char *const k_all[] = {"x-goog-upload-chunk-granularity", "x-goog-upload-control-url", "x-goog-upload-status",
                                       "x-gupload-uploadid", "x-goog-upload-url", "access-control-allow-origin",
                                       "access-control-expose-headers", "vary"};
-  static const char *const k_cap7[] = {"x-goog-upload-chunk-granularity", "x-goog-upload-control-url",
-                                       "x-goog-upload-status", "x-gupload-uploadid", "access-control-allow-origin",
-                                       "access-control-expose-headers", "vary"};
-  static const char *const k_cap2[] = {"access-control-allow-origin", "access-control-expose-headers"};
-  mst_serve(&w, &req, 8U, &r);
+  mst_serve(&w, &req, &r);
   CHECK(r.status == 200U && mst_served_names(&r, k_all, 8U));
-  mst_serve(&w, &req, 7U, &r);
-  CHECK(r.status == 200U && mst_served_names(&r, k_cap7, 7U));
-  mst_serve(&w, &req, 3U, &r);
-  CHECK(r.status == 200U && mst_served_names(&r, k_all + 5, 3U));
-  mst_serve(&w, &req, 2U, &r);
-  CHECK(r.status == 200U && mst_served_names(&r, k_cap2, 2U));
 
   /* Leftovers past the header count: a second Origin and a Host. */
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=x", NULL, "text/plain", "x") == 200U);
@@ -2823,11 +2813,11 @@ static FEMU_TEST_NOINLINE void test_mut_storage_serve_bounds(void) {
   req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Origin"), femu_slice_from_cstr("http://localhost")};
   req.headers[1] = (femu_http_header_t){femu_slice_from_cstr("Origin"), femu_slice_from_cstr("http://localhost")};
   req.header_count = 1U;
-  mst_serve(&w, &req, 16U, &r);
+  mst_serve(&w, &req, &r);
   CHECK(r.status == 200U);
   req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Host"), femu_slice_from_cstr("leftover")};
   req.header_count = 0U;
-  mst_serve(&w, &req, 16U, &r);
+  mst_serve(&w, &req, &r);
   CHECK(r.status == 200U && mst_slice_has(r.body, "\"selfLink\":\"http://127.0.0.1/"));
 
   /* Routing by segment count. */

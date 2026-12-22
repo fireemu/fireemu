@@ -40,12 +40,22 @@ static inline size_t femu_storage_header_next(size_t count, size_t capacity)
   return count + 1U;
 }
 
-static inline size_t femu_storage_header_reserve(size_t capacity, size_t reserved)
-  _ensures(capacity <= reserved ==> return == 0)
-  _ensures(capacity > reserved ==> (_specint)return + reserved == capacity)
-  _ensures(return <= capacity)
+/* The capacity of a header array that takes `more` headers after `count`: the present one when they fit, else twice it
+ * or exactly what is needed, whichever is larger. Zero when more than `limit` headers would be needed. */
+static inline size_t femu_storage_header_capacity(size_t count, size_t more, size_t capacity, size_t limit)
+  _requires(capacity <= limit)
+  _ensures((_specint)count + more > limit ==> return == 0)
+  _ensures((_specint)count + more <= capacity ==> return == capacity)
+  _ensures(((_specint)count + more > capacity && (_specint)count + more <= limit) ==>
+           (_specint)return == (((_specint)capacity * 2 <= limit && (_specint)capacity * 2 > (_specint)count + more)
+                                    ? (_specint)capacity * 2 : (_specint)count + more))
+  _ensures(return <= limit)
 {
-  return capacity > reserved ? capacity - reserved : 0U;
+  if (count > limit || more > limit - count) return 0U;
+  size_t needed = count + more;
+  if (needed <= capacity) return capacity;
+  if (capacity <= limit / 2U && capacity * 2U > needed) return capacity * 2U;
+  return needed;
 }
 
 /* Stable in-place deletion. The output prefix ends at or before the next unread header. */

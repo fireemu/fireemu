@@ -2677,6 +2677,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       return;
     }
     abort_active_h2_bidi_streams(srv, c);
+    if (!c->active) return; /* Ending a sibling stream closed the connection and freed the request, `origin` included. */
     femu_http_header_t headers[FEMU_CORS_MAX_HEADERS];
     size_t count = local_wipe ? with_cors_headers(headers, origin) : 0U;
     send_http1_slice(srv, c, 200U, "OK", "application/json", headers, count, femu_slice_from_cstr("{}"), ka);
@@ -2924,8 +2925,7 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   uint16_t st_code = 500U;
   const char *st_reason = "Internal Server Error";
   const char *st_ct = "application/json";
-  /* Strict media reads carry production's header set (up to 20 with the custom metadata the cap keeps). */
-  femu_http_header_t extra[24];
+  const femu_http_header_t *extra = NULL; /* In the scratch arena, as many as the answer has */
   size_t extra_cnt = 0U;
   femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
@@ -2934,8 +2934,7 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   c->paused_reentrant = true;
   srv->services.current_remote_peer = c->remote_peer;
   (void)femu_storage_serve_http1(&srv->services, req, femu_slice_from_cstr(srv->project_id), now, &srv->scratch_arena,
-                                 &st_code, &st_reason, &st_ct, extra, sizeof(extra) / sizeof(extra[0]), &extra_cnt,
-                                 &rbody, c->is_storage_port);
+                                 &st_code, &st_reason, &st_ct, &extra, &extra_cnt, &rbody, c->is_storage_port);
   srv->services.current_remote_peer = saved_remote_peer;
   c->paused_reentrant = prev_paused;
   if (close_dropped_request(srv, c)) return;
@@ -3137,8 +3136,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
                                   c->h2_peer_max_frame_size, c->wlen - c->wpos, wbudget, &size);
     /* Output stops before `c->wbuf` hits its 16 MiB cap, which leaves 1 MiB for control frames and the headers and
      * trailers of sibling streams. `conn_flush_writes` resumes once the socket drains it. */
-    if (next == FLOW_WAIT_SOCKET)
-      (void)femu_event_loop_mod(&srv->loop, c->fd, c->peer_eof ? FEMU_EV_WRITE : (FEMU_EV_READ | FEMU_EV_WRITE), c);
+    if (next == FLOW_WAIT_SOCKET) femu_server_sync_conn_events(srv, c);
     if (next != FLOW_SEND) return;
     size_t chunk = (size_t)size;
     uint8_t header[9];
@@ -3743,12 +3741,11 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       notify_active_h2_listen_streams(srv, c);
     }
   }
+  /* An answer or a notification above may have closed the connection, which frees its streams. */
+  if (!c->active || !st->active) return;
 
-  if (resuming_held && c->active && st->active && !st->bidi_close_after_data &&
-      bidi_stream_input_refused(srv, c, st)) {
-    return;
-  }
-  uint8_t end = flow_input_end(c->active && st->active && !st->bidi_close_after_data, st->end_stream_seen, st->data_len,
+  if (resuming_held && !st->bidi_close_after_data && bidi_stream_input_refused(srv, c, st)) return;
+  uint8_t end = flow_input_end(!st->bidi_close_after_data, st->end_stream_seen, st->data_len,
                                st->route != NULL && st->route->on_half_close != NULL, st->route_half_closed);
   if (end == FLOW_END_TRUNCATED) {
     close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_INTERNAL, "truncated gRPC message frame");
@@ -5260,7 +5257,10 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
                   c->roff <= c->rcap && c->rlen <= c->rcap - c->roff &&
                   c->rcap - c->roff - c->rlen >= sizeof(tmp);
     ssize_t r = read(c->fd, direct ? c->rbuf + c->roff + c->rlen : tmp, sizeof(tmp));
-    if (r > 0) c->last_activity_ms = tx_wait_now_ms();
+    if (r > 0) {
+      c->received_input = true;
+      c->last_activity_ms = tx_wait_now_ms();
+    }
     if (r < 0) {
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -5476,7 +5476,7 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
       for (size_t i = 0; i < srv->conn_high_water; ++i) {
         femu_conn_t *c = &srv->conns[i];
         if (!c->active || (in_use >= quota && c->product_port != product_slot)) continue;
-        bool busy = !c->rbuf || c->rlen || c->wpos != c->wlen || c->pending_rest_tx || c->paused_tx_lock ||
+        bool busy = !c->received_input || c->rlen || c->wpos != c->wlen || c->pending_rest_tx || c->paused_tx_lock ||
                     c->paused_fn_proxy || c->paused_await_idle || c->paused_reentrant || c->deferred_control ||
                     c->hosting_remaining || c->is_websocket || c->rc_stream_active || webchannel_input_paused(c) ||
                     c->wc_discard_remaining || c->wc_resume_pending || c->close_after_write || c->close_draining ||

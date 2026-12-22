@@ -1251,7 +1251,7 @@ static uint16_t ss_wide(sp_world_t *w, ss_wide_t *out, const char *path, const c
     req.headers[req.header_count++] = (femu_http_header_t){femu_slice_from_cstr("Range"), femu_slice_from_cstr(range)};
   }
   const char *rsn = NULL;
-  CHECK(femu_storage_serve_http1(w->svc, &req, femu_slice_from_cstr(w->project),
+  CHECK(femu_test_storage_serve(w->svc, &req, femu_slice_from_cstr(w->project),
                                  femu_i128_from_sec_nanos(1700002000LL, 0U), w->arena, &out->status, &rsn, &out->ct,
                                  out->xh, 32U, &out->xhc, &out->body, true));
   return out->status;

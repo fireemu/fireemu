@@ -447,10 +447,12 @@ typedef struct {
   const char *name, *value;
 } s2_hdr_t;
 
+#define S2_MAX_HEADERS 80U
+
 typedef struct {
   uint16_t status;
   const char *ct;
-  femu_http_header_t h[40];
+  femu_http_header_t h[S2_MAX_HEADERS];
   size_t n;
   femu_slice_t body;
 } s2_answer_t;
@@ -487,8 +489,8 @@ static uint16_t s2_send_body(s2_env_t *s, int64_t now, const char *method, const
   req.header_count = n;
   const char *reason = NULL;
   memset(&g_s2, 0, sizeof(g_s2));
-  CHECK(femu_storage_serve_http1(&s->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(now, 0U),
-                                 &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body, true));
+  CHECK(femu_test_storage_serve(&s->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(now, 0U),
+                                 &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, S2_MAX_HEADERS, &g_s2.n, &g_s2.body, true));
   CHECK(reason != NULL);
   return g_s2.status;
 }
@@ -537,8 +539,8 @@ static size_t s2_cors_count(void) {
 
 /* The last answer's headers other than CORS, `vary` and `date`, as sorted `name: value` lines. */
 static void s2_non_cors(char *out, size_t cap) {
-  const char *lines[40];
-  char store[40][256];
+  const char *lines[S2_MAX_HEADERS];
+  char store[S2_MAX_HEADERS][256];
   size_t count = 0U;
   for (size_t i = 0U; i < g_s2.n; i++) {
     femu_slice_t name = g_s2.h[i].name;

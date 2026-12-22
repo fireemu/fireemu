@@ -72,6 +72,19 @@ int femu_test_connect_loopback(uint16_t port);
 void femu_test_send_all(femu_server_t *srv, int fd, const char *bytes, size_t len);
 void femu_test_write_text_file(const char *dir, const char *rel_name, const char *content);
 
+/* `femu_storage_serve_http1` with the answer's headers copied to `headers`, which must have room for all of them. */
+static inline bool femu_test_storage_serve(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project,
+                                           femu_i128_t now, femu_arena_t *arena, uint16_t *status, const char **reason,
+                                           const char **ct, femu_http_header_t *headers, size_t cap, size_t *count,
+                                           femu_slice_t *body, bool dedicated_storage_port) {
+  const femu_http_header_t *made = NULL;
+  bool served = femu_storage_serve_http1(svc, req, project, now, arena, status, reason, ct, &made, count, body,
+                                         dedicated_storage_port);
+  CHECK(*count <= cap);
+  if (*count > 0U) memcpy(headers, made, *count * sizeof(*headers));
+  return served;
+}
+
 static inline size_t femu_test_split_tsv_cols(char *line, char *cols[], size_t max_cols) {
   size_t n = 0U;
   char *p = line;
