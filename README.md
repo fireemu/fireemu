@@ -108,7 +108,7 @@ See [Test worlds](https://fireemu.github.io/fireemu/guides/test-worlds/), [Time 
 
 App Hosting and Data Connect are deferred, and Firebase Extensions is not planned. Fireemu also includes a local [Emulator UI](https://fireemu.github.io/fireemu/guides/ui/) for inspecting data, rules decisions, functions, and the virtual clock.
 
-For detailed API coverage, see [Limitations](https://fireemu.github.io/fireemu/compatibility/limitations/), `npx fireemu capabilities` ([capabilities.json](crates/fireemu/src/capabilities.json)), and the [Functions export inventory](docs/functions-export-inventory.md).
+For detailed API coverage, see [Limitations](https://fireemu.github.io/fireemu/compatibility/limitations/), `npx fireemu capabilities` ([capabilities.json](spec/compatibility/capabilities.json)), and the [Functions export inventory](docs/functions-export-inventory.md).
 
 ## Compatibility and profiles
 

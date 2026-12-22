@@ -79,7 +79,7 @@
     "conformance/src/fs-ent-pipeline/o7-order-policy-data.json": "d35013550cfc3a78fae2b9b158821d33042836281093575e2e4d6567fe368a09",
     "conformance/src/fs-ent-pipeline/o7-order-policy.mjs": "4b2846e23f7e9b170403d8ec2045b6f83d19a05b4cd985b96fc9769548ac3a47",
     "conformance/src/fs-ent-text-refusal-evidence.test.mjs": "142b80fd6a7ee87c85efdb32d3a99fd7a0b00619cc31178ed9f73daa288ba03e",
-    "conformance/src/fs-pipeline-closure.test.mjs": "824ce14c2f3047c61233b6bdaf456caeae718da8c7fd9c78b9d9b4f7c8fa17ae",
+    "conformance/src/fs-pipeline-closure.test.mjs": "7f8d7abe602f4cdfc5ad9a00d4a9327c6e4de3370c95711720665e14b75f2dfd",
     "conformance/src/fs-query-index/run.mjs": "1801c727f385fa48439e47e3ca1275e3e0c254c87db980360d2d3b1283b82843",
     "conformance/src/functions-python-closure.test.mjs": "06514720111f5e6b9202c97ef56aa07c32e9b1c10b99a4184b72b7274cb3e070",
     "conformance/src/functions-python-replay.test.mjs": "cbcc02cb8ac4d53bdbb5a43ba5a98e5d8f6bfdd149050513904c545994192e1f",
@@ -110,7 +110,7 @@
     "conformance/src/remote-config-web/program.mjs": "913aee9b17edb36f7eda9581aa9f405ae3c4128519445037bbe17f9eef50522e",
     "conformance/src/remote-config-web/record.mjs": "02e60f7751eb3fe1ac9ac93c0167349b89aae8a16724cf462c7b874ec69349c6",
     "conformance/src/remote-config-web/sanitise.mjs": "322e88b3962f88f46bfb2f6eb2437f112989e698a42d848031494e7626c604fd",
-    "conformance/src/rtdb-finite-families-closure.test.mjs": "ad7c99d52e740d98a42234713cdf8f8498ef48382ab58d1219a1cb4c2056d9bd",
+    "conformance/src/rtdb-finite-families-closure.test.mjs": "3a372971a100b89cebe606af2f962bc4aadead0d147daf8f05c9c08e8a77bc26",
     "conformance/src/rtdb-functions/breadth-compare.test.mjs": "5fcac52df61d08ceb9297081aa98c12ef6c0bc91ecff537e52122e0cde46e8dc",
     "conformance/src/rtdb-functions/breadth-judge.mjs": "57bf34e08d09184e7ba5895c69f39e58f34921c703cd8a22e27622bb48b599ac",
     "conformance/src/rtdb-functions/breadth-judge.test.mjs": "126dd4f106ff657ec7cf42c38c3d30907d2e243614122227f1e3875586a0897d",
@@ -351,5 +351,462 @@
     "spec/compatibility/gaps.json": "d20fe030f9e2bdff1a587421ffae216c73b30fb7ff7468e7383be5bccbd3df9d",
     "spec/compatibility/hosting-production-packet.md": "024b9c30cb6e30e234f8fed0d509866063cc5d554e718706e6bb8d7351ed6cbe",
     "spec/limits/firestore-standard-2026-08-25.json": "9b0cb1621d70220e3636ce6c01b8db68fdc5938ff5ca41b7d315fd35680fdb85"
+  },
+  "legacyRust": {
+    "ref": "legacy/rust-v0",
+    "commit": "e899eefd146cfe8892f2badcde6273954981388f",
+    "prefixes": [
+      "crates/",
+      "verification/quint/",
+      "verification/kani/"
+    ],
+    "records": {
+      "crates/fireemu-adapter-database/src/on_disconnect.rs": {
+        "sha256": "08ade3d2a352bbdefe07eda033d544eda58e88691bf039d576ed09993220b97c",
+        "fragments": [
+          "tests"
+        ]
+      },
+      "crates/fireemu-adapter-database/src/scala_map.rs": {
+        "sha256": "febbb44deec7b50944f92b3dd3bc2cb89c34e75054af7aa4f227c18a84f2398d",
+        "fragments": [
+          "tests"
+        ]
+      },
+      "crates/fireemu-adapter-database/tests/fixtures/rules-lone-claims-official-emulator-4.11.2.json": {
+        "sha256": "8c2c933a8389d6b8612fd2f0f3cc3b66f779d5f98e1a8fc5b3dfe5852a276690",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/fixtures/rules-lone-query-values-official-emulator-4.11.2.json": {
+        "sha256": "0d3b5ec9119e5139ccc337e6e9bb696ecb1ab8979982b6ff5ac94a4ce9cf3d51",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/fixtures/ws-authvar-lone-official-emulator-4.11.2.json": {
+        "sha256": "fa2cb0b6816f547cdb3c2daa758a5c457f5a790c4fc8a23ae9c1f6590672fe45",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/fixtures/ws-merge-depth-official-emulator-4.11.2.json": {
+        "sha256": "0042819085ef343b694fec4833e04a3dd3debaf1f1ad3e91c48424f8d778e815",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/functions_bridge.rs": {
+        "sha256": "afe3fe2a2108e8c50c8800f3f3b88824cc8d2e9f51a41d01a99b6b66ca4c1cd7",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/import_export.rs": {
+        "sha256": "6c4058e72732af7b7263d15d6e9e45d40a355af507ec7f885c0215cb2837cfda",
+        "fragments": [
+          "import_export_and_owner_data_clear_preserve_rules_coverage"
+        ]
+      },
+      "crates/fireemu-adapter-database/tests/json_replacing.rs": {
+        "sha256": "79078474ee14019be8c905c9b41bc8e5fe6a0621554a66aa359fa41f559290cf",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/lone_surrogate_frames.rs": {
+        "sha256": "1f9ac359c580d12e620e54a05a9f7859a86584c4d787325634cddc1572f9d2d8",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/multi_path_order.rs": {
+        "sha256": "cfa0838c78947462feb8dcb1e21b60a4eea80a7d33517a565c0a3c95f02da274",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/on_disconnect_priority_drop.rs": {
+        "sha256": "da2358b26653c6df441f5cfc930eb51a16fc6308205c1670940dd3dcbb8107a4",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/prepared_import.rs": {
+        "sha256": "a999e2acc61d8889788cc022c4149ba41bac03966429b1d9ab7a3217a613df0d",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/realtime.rs": {
+        "sha256": "50ba6aa062dea3d9c478c4bccf4835ddccafd29f2385a6a5b0c486c9d76c6e34",
+        "fragments": [
+          "production_stale_transaction_rows_replay_as_recorded",
+          "transactions_compare_the_current_hash"
+        ]
+      },
+      "crates/fireemu-adapter-database/tests/rest.rs": {
+        "sha256": "fa6cf76d35b462ef0cc3b77a9daa3ac6455dab7e840be9d8566b11fa1ef2851d",
+        "fragments": [
+          "admin_auth_override_replays_two_native_uid_rounds"
+        ]
+      },
+      "crates/fireemu-adapter-database/tests/rules.rs": {
+        "sha256": "5205aa5f589597691ce635b70baa1da722727cc84ea5e15611496f5f547e3ec1",
+        "fragments": [
+          "a_refused_gauth_signs_the_connection_out_under_strict",
+          "coverage_consumes_seeded_pairwise_lifecycle_cases",
+          "coverage_html_embeds_the_same_data_and_escapes_script_breakers",
+          "coverage_html_preserves_prototype_named_rule_children_as_json_data",
+          "coverage_lifetime_is_scoped_to_source_and_namespace",
+          "coverage_local_decoded_coordinates_keep_raw_unicode_and_escape_anchors_separate",
+          "coverage_replays_the_observed_compound_tree_and_primitive_histograms",
+          "coverage_same_source_reload_still_revalidates_streams",
+          "coverage_valid_callees_record_arguments_and_invalid_callees_keep_completed_children",
+          "gauth_refusal_profile_shape_and_prior_access_matrix",
+          "realtime_credentials_follow_the_profile"
+        ]
+      },
+      "crates/fireemu-adapter-database/tests/rules_cells.rs": {
+        "sha256": "a59d7f779db4361712b6297219c645f7d5d660f938ede25ad827205424887000",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/rules_syntax_production.rs": {
+        "sha256": "f2484272db5677bc05c0acacc8df7c11ebf09411cab6e5fef7d58b677f300c4f",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-database/tests/server.rs": {
+        "sha256": "24977de0a16961bf93c2be7b31640879bcf257c354b39cf45ef3ee47db741a71",
+        "fragments": [
+          "production_sse_round_replays_the_recorded_events_and_refusal"
+        ]
+      },
+      "crates/fireemu-adapter-database/tests/snapshot.rs": {
+        "sha256": "0e7487902bd162b77ca14eb4c364d1c3252867a225911cba76b7b8a56da0d7f4",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/src/events.rs": {
+        "sha256": "cdeb8d3bad8da8fa7c0f8ea794dac08607f5ac686781e59fc6f6976d308bb9b6",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/src/http.rs": {
+        "sha256": "2868fcbeccae596bfa8570b740383c6f259898e0d365af0e42ee28d43608f187",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/src/runtime/schedule_capacity_tests.rs": {
+        "sha256": "843134ba696959155f1fbe8bce48cadf952ebe6d716a2e1855d7339d86616470",
+        "fragments": [
+          "a_first_generation_schedule_publishes_its_message_at_each_occurrence"
+        ]
+      },
+      "crates/fireemu-adapter-functions/src/task_scheduler.rs": {
+        "sha256": "961b96109f9569acbaa476ea25ab2c7ea9292df5f5b398b2c039ee700e52c14d",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/tests/app_check_callable.rs": {
+        "sha256": "0163a8912f5ded34ba24a9d40ce9d29f0a22b191d9404e8094d151d407923f73",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/tests/database_event_priority.rs": {
+        "sha256": "96c5c1b22ce069603805f1233132c376098dc2275bea3f320bc92aa3f4eb960b",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/tests/database_event_shape.rs": {
+        "sha256": "8a921909cf389ba5e584d6ad866127b5492864025873cdfe9b2082e34e2cd2c0",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/tests/database_events.rs": {
+        "sha256": "ecbb6e21866db3bcebc3fdcf4a239a919f1eb4718dda311982962f27c7fa58f6",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/tests/runtime.rs": {
+        "sha256": "833ae1222a79147eab6521fdd01e4e6ed5d2eba4d3d1e465e02103eaa02199bb",
+        "fragments": [
+          "a_first_generation_retry_count_is_one_attempt",
+          "a_first_generation_retry_window_without_a_count_is_one_attempt",
+          "events_are_dispatched_and_retried_in_virtual_time"
+        ]
+      },
+      "crates/fireemu-adapter-functions/tests/scheduler_fractional_retry.rs": {
+        "sha256": "1e93f02d39f402f146c91e999256956960341d902c4f19b5714bcdc1edce577e",
+        "fragments": [
+          "the_recorded_declaration_is_listed_and_the_accepted_one_is_not"
+        ]
+      },
+      "crates/fireemu-adapter-functions/tests/strict_task_bearer.rs": {
+        "sha256": "bfafd130c8ae00361164af82577d6072a0ac58519e080dd697d1ceb0e28787df",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/tests/task_schedule_time.rs": {
+        "sha256": "350c58c4349b63708403fa8b39e92ebd375e8050bd630478a5511e9c3f491b44",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-functions/tests/task_strict_admission.rs": {
+        "sha256": "5a6075919a5c9ea36cd5adecfebde435b57086d36a86761670f016482d6c5e01",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-grpc/src/admin/grpc_tests.rs": {
+        "sha256": "7c3159bca577e43bf73bf0acb00cf3fef4d97cfc3ea31e07611a974b22a933cb",
+        "fragments": [
+          "configured_enterprise_native_text_index_wire_matches_rest"
+        ]
+      },
+      "crates/fireemu-adapter-grpc/src/admin/rest_tests.rs": {
+        "sha256": "72c80abfe7944fb35afae8d439ae8aa687a46f7949298051135ab1d4aa00e974",
+        "fragments": [
+          "native_text_admin_cross_group_list_is_database_scoped_and_keeps_item_scope",
+          "native_text_admin_failed_operation_stays_terminal_after_source_and_index_deletion",
+          "native_text_admin_language_failures_use_the_actual_typed_source_value",
+          "native_text_admin_language_values_never_poison_the_database",
+          "native_text_admin_multiple_fields_preserve_definition_and_search_both_fields",
+          "native_text_admin_omitted_override_defaults_to_observed_language_field",
+          "native_text_admin_schema_roundtrips_fields_and_refuses_unknown_options",
+          "native_text_admin_success_shares_catalog_wire_schema_and_terminal_operation"
+        ]
+      },
+      "crates/fireemu-adapter-grpc/src/decode.rs": {
+        "sha256": "3ebf21ee1667e299732234d338616b49d81acf7337d33f13c03ac652f05a56c9",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-grpc/src/pipeline_shape.rs": {
+        "sha256": "27d0f5c1698878a12e9ac378d261922b178604603c31fba194878417a5c210ee",
+        "fragments": [
+          "exact_text_requests_and_neighbors"
+        ]
+      },
+      "crates/fireemu-adapter-grpc/src/pipeline_shape/tests.rs": {
+        "sha256": "9ba9fb1400b94cf992a3a0d052c51e49667e59d4dfc79be8c9ae4244cd36bd3e",
+        "fragments": [
+          "every_recorded_refusal_has_a_shape"
+        ]
+      },
+      "crates/fireemu-adapter-grpc/src/rest/transaction_tests.rs": {
+        "sha256": "6ab18939d439cb7f0a2389cd0f8c2b6e5a4e417092d0c4d0ef783be5a273e7fd",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-grpc/src/serve.rs": {
+        "sha256": "18b3c8862754e2bcae1aeb108ccf20e2361f9db1b26fcfcd66a2605ebf438ada",
+        "fragments": [
+          "MAX_GRPC_MESSAGE_BYTES",
+          "MAX_REST_BODY_BYTES"
+        ]
+      },
+      "crates/fireemu-adapter-grpc/src/service/tests/query_transaction_tests.rs": {
+        "sha256": "db0417a21adcb136706d355a5a33e3e16bff4621dc3fbd6397341b8b5859b009",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-grpc/src/text_search.rs": {
+        "sha256": "2968e1fb0d33025b6bf8dd2840d23f28af2ae454c67c9270d3f73f63f780fda0",
+        "fragments": [
+          "production_option_refusals_match_recorded_rest_and_grpc_contracts",
+          "production_search_batches_all_hits_in_one_response"
+        ]
+      },
+      "crates/fireemu-adapter-grpc/src/webchannel.rs": {
+        "sha256": "c27d3a3fa2b058a81fb1c05daf491167ec9e727092b45241693d9cbe7d2a2909",
+        "fragments": [
+          "max_form_bytes"
+        ]
+      },
+      "crates/fireemu-adapter-grpc/tests/pipeline_replay.rs": {
+        "sha256": "6faca92723d1bc3d0fc6163a35101feb31e2ec734e82d0e53bc381d45a94b141",
+        "fragments": [
+          "the_pipeline_corpus_replays_as_production_answered"
+        ]
+      },
+      "crates/fireemu-adapter-grpc/tests/text_search.rs": {
+        "sha256": "77fe8ba0e756bba93bfa9d7bdc1028aceccbb88c63de107d826ca6786a7c0708",
+        "fragments": [
+          "empty_searches_answer_the_recorded_execution_time_only_body",
+          "production_boundary_membership_reaches_core_through_a_ready_english_index",
+          "score_projection_paging_and_downstream_select_keep_unprojected_search_fields",
+          "strict_enterprise_search_root_or_matches_the_production_error",
+          "strict_search_root_or_neighbors_remain_unobserved",
+          "strict_text_option_refusals_follow_the_recorded_shape_not_its_literals"
+        ]
+      },
+      "crates/fireemu-adapter-http/src/remote_config.rs": {
+        "sha256": "bbeb0c7560f3e7addc0849e70dc5b826b207377cf065f957482fe87092b54022",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/remote_config_client.rs": {
+        "sha256": "cd8495565c09e07eed449bbe7d41e17f50fd796268e6fccf864cdf5a9dd50190",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/remote_config_client_tests.rs": {
+        "sha256": "d850e6f013ccb47f6d0d5415c8fc361a1dd0cf3057ec25e57188eab680c5c68b",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/remote_config_conditions.rs": {
+        "sha256": "ac7157153211dbcf49f099b192a0b3e14b7970afcffd11909992af7b017bff0e",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/remote_config_defaults.rs": {
+        "sha256": "7f66fed1bc9c30eedeb56d2ed4a7439f37afa5bf6b94256df10bad5165df6fe6",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/remote_config_http.rs": {
+        "sha256": "5a843f460edc6119fbd83d9eaa5423da9635b19c740e2c8bf336b9d24f08f850",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/remote_config_testdata/server_conditions_dataplane.json": {
+        "sha256": "e2458097e0e956ad78058ed6a909773265dd16ec464d57d2752edd7794f56ede",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/remote_config_wire_tests.rs": {
+        "sha256": "3bae90a3280e4b51d6202b8e3aaa5a0c4016544899c591414f37b055ef80bc30",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/server.rs": {
+        "sha256": "b1e1c8e94d12297efc4419ae100a48fe2c57d6dd36db457ee2896858bfbcafa0",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/src/storage.rs": {
+        "sha256": "75346507d98561752c1b38430ae275bf691af35a06c3624ccd481bc0ec1c2d3e",
+        "fragments": [
+          "authorize",
+          "fb_get",
+          "principal"
+        ]
+      },
+      "crates/fireemu-adapter-http/tests/auth_blocking_send_email.rs": {
+        "sha256": "8ee5b668f65f7ae03be385c824827ddd3a3774288156382773dcdb103f3fdd52",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/tests/control.rs": {
+        "sha256": "44c66c364d3abfd29e4ce6763e7bcb2d49432ee36c3edda4a73212e0df8f38b2",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/tests/identity_toolkit.rs": {
+        "sha256": "04a9bbd14d5c62fbb6f9a51777abe83a1d0444e32bd82fdb9df61b98074c0767",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-http/tests/remote_config_templates.rs": {
+        "sha256": "bd8bbc1bca2c46285f3401fa8013ad92c84fa55afb372c443e20400616bb552a",
+        "fragments": []
+      },
+      "crates/fireemu-adapter-ui/tests/database.rs": {
+        "sha256": "daf4239c292ae2ae0bb4d8803a8d12b8139d238b3615df8995089a3eef4b9efc",
+        "fragments": []
+      },
+      "crates/fireemu-core-auth/src/store.rs": {
+        "sha256": "12b9fef3a07e584f9dae5d28536a9ab00dee9a5f274254169f6ed9a76d4c65b4",
+        "fragments": []
+      },
+      "crates/fireemu-core-auth/tests/tenants.rs": {
+        "sha256": "0e08b3328da349d0b238c5d638b86c8af8c206725a0ec7e151e505abf7b3bd38",
+        "fragments": []
+      },
+      "crates/fireemu-core-database/src/rules/eval.rs": {
+        "sha256": "7d572048448508ce8983ccd4c5499e54d5b59ecc4d99d1f49f96bf93878cf8d9",
+        "fragments": []
+      },
+      "crates/fireemu-core-database/tests/fixtures/rules-expressions-3-official-emulator-4.11.2.json": {
+        "sha256": "261256f3837276090f300410caf1a612e6843e2438fdcb30351f0aa4e63ce0de",
+        "fragments": []
+      },
+      "crates/fireemu-core-database/tests/fixtures/rules-lone-surrogates-official-emulator-4.11.2.json": {
+        "sha256": "7a80b60127121e4f48b13a1ca2c0c1660f9b6f8d09288476df8bf0e686304b6f",
+        "fragments": []
+      },
+      "crates/fireemu-core-database/tests/fixtures/rules-query-orderby-official-emulator-4.11.2.json": {
+        "sha256": "b153dc32a598626e774a5278b425250907209cb7c4517ab1bffa234997b36148",
+        "fragments": []
+      },
+      "crates/fireemu-core-database/tests/fixtures/rules-query-syntax-official-emulator-4.11.2.json": {
+        "sha256": "e0a31a56633957c70234b7e9b5292ba1f527aeb4dce5677a4c2d190fa9b28e86",
+        "fragments": []
+      },
+      "crates/fireemu-core-database/tests/fixtures/rules-regex-dialect-official-emulator-4.11.2.json": {
+        "sha256": "3d3a7bf619fd781c33d88a43510354e70d6370c78c7bf260331528b41caa85c5",
+        "fragments": []
+      },
+      "crates/fireemu-core-database/tests/fixtures/rules-regex-escapes-and-units-official-emulator-4.11.2.json": {
+        "sha256": "4658551ee6094595a6a29f43dd92a9f9d3790154e898243a704c2707ddb228e7",
+        "fragments": []
+      },
+      "crates/fireemu-core-database/tests/rules.rs": {
+        "sha256": "2555016de6781e2366662c53c0a72e66f86ba1fd18ab45a36eef1d9f6ee3ef95",
+        "fragments": [
+          "coverage_keeps_local_escaped_literal_and_multiline_spans",
+          "coverage_observation_can_be_disabled_without_changing_authorization",
+          "coverage_trace_preserves_read_and_write_decisions"
+        ]
+      },
+      "crates/fireemu-core-firestore/tests/fixtures/production_text_boundary.json": {
+        "sha256": "68ff627d6d38d5de2799f752dc00fe1692e65f124e77040975c9c88aa69309ad",
+        "fragments": []
+      },
+      "crates/fireemu-core-firestore/tests/fixtures/production_text_membership.json": {
+        "sha256": "cb4648a4ea301fc7f9fc75dd60bfe56b9ef823e56ab4d6e84871f51ec065eac1",
+        "fragments": []
+      },
+      "crates/fireemu-core-firestore/tests/fixtures/production_text_order.json": {
+        "sha256": "255b7975fe54f7a3ef1d506519efcf49db8c797331e5427f9c7de78467f3e18d",
+        "fragments": []
+      },
+      "crates/fireemu-core-firestore/tests/store.rs": {
+        "sha256": "5f49a7778e86653a4e60663d869e98ea0680164e88cca46b5ff777955963961e",
+        "fragments": []
+      },
+      "crates/fireemu-core-firestore/tests/support/text_known_differences.rs": {
+        "sha256": "b734d699777b10cec9fd73acd2b9ccbc565d703b864f227245f3c6d4f4317a11",
+        "fragments": [
+          "UNEXPLAINED"
+        ]
+      },
+      "crates/fireemu-core-firestore/tests/text_closure_comparison.rs": {
+        "sha256": "e528f4b73a39372ac69df709547fb5681b98a291ba2bdc7cbd794dc73f8bbcc0",
+        "fragments": [
+          "committed_closure_comparison_equals_the_replay",
+          "common_member_order_needs_two_common_members",
+          "only_named_membership_differences_are_known_differences",
+          "score_sorted_and_boundary_rows_all_match"
+        ]
+      },
+      "crates/fireemu-core-firestore/tests/text_membership_replay.rs": {
+        "sha256": "d77d234149ef00b5a22eb756da867f4b4201947f7ef1c55033a5c77f7ed62f94",
+        "fragments": [
+          "pinned_cases_name_their_closure_known_difference",
+          "recorded_production_memberships_replay_exactly"
+        ]
+      },
+      "crates/fireemu-core-firestore/tests/text_score_order.rs": {
+        "sha256": "c44eed672835b1119762d7e128d95612fc2e55b358bc3a7e5f7bd72db050909d",
+        "fragments": [
+          "adjacency_counts_only_in_query_order_within_one_field",
+          "equal_scores_keep_newest_first_then_path_order",
+          "recorded_production_default_orders_replay_exactly",
+          "recorded_production_score_orders_replay_exactly"
+        ]
+      },
+      "crates/fireemu-core-firestore/tests/text_search.rs": {
+        "sha256": "1901d45f84df46d02a111511fc28885fa12fc7a604810c9dfe5f1169e30d5c9b",
+        "fragments": [
+          "production_text_boundary_membership_matches_both_finite_rounds"
+        ]
+      },
+      "crates/fireemu-core-functions/tests/scheduler_refusal.rs": {
+        "sha256": "037d3d94c3e5dc1278eb5dd2e7cd5722113dccea2802a0c2a3660f3b37241089",
+        "fragments": [
+          "the_recorded_declaration_is_refused_and_the_default_is_not"
+        ]
+      },
+      "crates/fireemu/src/functions.rs": {
+        "sha256": "4aaef4089a11c1796ff55a2d2682e49e2b54ec9b601a06d570e29aacbec026a6",
+        "fragments": []
+      },
+      "crates/fireemu/src/import_export.rs": {
+        "sha256": "440aab43c626c3f3926c440e2ae56cefc099296b496a248bf3e12dabe8c68f70",
+        "fragments": []
+      },
+      "crates/fireemu/src/resources.rs": {
+        "sha256": "0410c4cf3a38608de03acc65a5587d1a4fc36e3c416b05783891f8813fd7cf39",
+        "fragments": []
+      },
+      "crates/fireemu/src/sessions.rs": {
+        "sha256": "3896e403aa2a3aed2aeb7ab0b07572190dcded6e03691dc17a1d88b012ae68d8",
+        "fragments": []
+      },
+      "crates/fireemu/src/snapshots.rs": {
+        "sha256": "fd6b0c79ae5642870e9361b8755c6caff67902317aadc84a7f72db3322fa4f26",
+        "fragments": []
+      },
+      "crates/fireemu/tests/database.rs": {
+        "sha256": "4a1e3cfaf6602422277ded6cff6dea17c9e2359b9f356ad2a3dc894c9974548e",
+        "fragments": [
+          "locally_signed_users_match_twenty_native_auth_rules_cases"
+        ]
+      },
+      "crates/fireemu/tests/fixtures/rtdb-genuine-auth-native.json": {
+        "sha256": "f5e9a45110daf46bdf384d69b21d0f26b65752a1bd8e98c7d7e7db53c5f8e2d7",
+        "fragments": []
+      },
+      "crates/fireemu/tests/functions_remote_config.rs": {
+        "sha256": "ab0a672efa0dafc0aefbd8357997082f5649af78ef04ef49cc087124e6331a59",
+        "fragments": []
+      }
+    }
   }
 }

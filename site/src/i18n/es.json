@@ -19,6 +19,7 @@
 	"table.conditions": "{count} condiciones",
 	"table.knownDifference": "diferencia conocida",
 	"table.knownDifferences": "Diferencias conocidas ({count})",
+	"table.archivedEvidence": "Evidencia de la implementación archivada en Rust ({count})",
 	"table.productOrSurface": "Producto o superficie",
 	"table.fireemu": "Fireemu",
 	"table.defaultPort": "Puerto predeterminado",
