@@ -25409,6 +25409,61 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_refusal_reference_rows(
  * a rule reading `request.query.orderBy` still allows it and the document goes as a change that
  * names the target in `removed_target_ids`, not as a `DocumentRemove`. */
 static FEMU_TEST_NOINLINE void test_fs_conformance_listen_request_query(void) {
+  {
+#define WC_QUERY(body) "{\"addTarget\":{\"query\":{\"structuredQuery\":{" body "}}}}"
+#define WC_FIELD(op) "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"n\"},\"op\":\"" op "\",\"value\":{\"integerValue\":\"1\"}}}"
+#define WC_NEST(child) "{\"compositeFilter\":{\"op\":1,\"filters\":[" child "]}}"
+#define WC_FOUR(child) WC_NEST(WC_NEST(WC_NEST(WC_NEST(child))))
+#define WC_DEPTH16 WC_FOUR(WC_FOUR(WC_FOUR(WC_FOUR(WC_FIELD("EQUAL")))))
+#define WC_AND "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" WC_FIELD("EQUAL") "," WC_FIELD("GREATER_THAN_OR_EQUAL") "," \
+                 "{\"unaryFilter\":{\"op\":\"IS_NULL\",\"field\":{\"fieldPath\":\"x\"}}}]}}"
+    static const struct { const char *json; uint32_t code; } cases[] = {
+        {WC_QUERY("\"where\":" WC_DEPTH16), FEMU_GRPC_OK},
+        {WC_QUERY("\"where\":" WC_NEST(WC_DEPTH16)), FEMU_GRPC_INVALID_ARGUMENT},
+        {WC_QUERY("\"where\":" WC_AND), FEMU_GRPC_OK},
+        {WC_QUERY("\"where\":{\"compositeFilter\":{\"op\":2,\"filters\":[" WC_AND "," WC_FIELD("EQUAL") "]}}"), FEMU_GRPC_OK},
+        {WC_QUERY("\"select\":{\"fields\":[{\"fieldPath\":\"n\"}]},\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"},\"direction\":\"ASCENDING\"}],"
+                  "\"startAt\":{\"values\":[{\"integerValue\":\"1\"}],\"before\":true},\"endAt\":{\"values\":[{\"integerValue\":\"3\"}]},\"limit\":1,\"offset\":1"), FEMU_GRPC_OK},
+        {WC_QUERY("\"where\":{\"compositeFilter\":{\"op\":\"XOR\",\"filters\":[" WC_AND "]}}"), FEMU_GRPC_INVALID_ARGUMENT},
+        {WC_QUERY("\"where\":{\"compositeFilter\":{\"op\":1,\"filters\":{}}}"), FEMU_GRPC_INVALID_ARGUMENT},
+        {WC_QUERY("\"startAt\":{\"values\":{}}"), FEMU_GRPC_INVALID_ARGUMENT},
+        {WC_QUERY("\"endAt\":{\"before\":1}"), FEMU_GRPC_INVALID_ARGUMENT},
+        {WC_QUERY("\"offset\":2147483648"), FEMU_GRPC_INVALID_ARGUMENT},
+        {WC_QUERY("\"select\":{\"fields\":[{}]}"), FEMU_GRPC_INVALID_ARGUMENT},
+        {"{\"addTarget\":{\"documents\":{\"documents\":[]}}}", FEMU_GRPC_INVALID_ARGUMENT},
+        {"{\"addTarget\":{\"documents\":{\"documents\":[\"a\",3]}}}", FEMU_GRPC_INVALID_ARGUMENT},
+        {"{\"labels\":{\"k\":1},\"removeTarget\":1}", FEMU_GRPC_INVALID_ARGUMENT},
+        {"{\"addTarget\":{\"readTime\":\"bad\"}}", FEMU_GRPC_INVALID_ARGUMENT},
+        {"{\"addTarget\":{\"once\":1}}", FEMU_GRPC_INVALID_ARGUMENT},
+        {"{\"addTarget\":{\"readTime\":\"1970-01-01T00:00:01Z\",\"resumeToken\":\"\"}}", FEMU_GRPC_INVALID_ARGUMENT},
+    };
+#undef WC_DEPTH16
+#undef WC_FOUR
+#undef WC_NEST
+#undef WC_AND
+#undef WC_FIELD
+#undef WC_QUERY
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      femu_arena_t arena;
+      CHECK(femu_arena_init(&arena, 8192U));
+      femu_slice_t request, project;
+      const char *error = NULL;
+      CHECK(femu_services_wc_listen_request(femu_slice_from_cstr(cases[i].json), &arena, &request, &project, &error) == cases[i].code);
+      femu_arena_destroy(&arena);
+    }
+
+    const char *json = "{\"addTarget\":{\"targetId\":7,\"documents\":{\"documents\":[\"a\",\"b\"]},\"once\":true,"
+                       "\"readTime\":\"1970-01-01T00:00:01.000000002Z\",\"expectedCount\":2},\"labels\":{\"goog-listen-rts\":\"default\"}}";
+    static const uint8_t wire[] = {18, 22, 40, 7, 26, 6, 18, 1, 'a', 18, 1, 'b', 48, 1, 90, 4, 8, 1, 16, 2, 98, 2, 8, 2};
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 8192U));
+    femu_slice_t request, project;
+    const char *error = NULL;
+    CHECK(femu_services_wc_listen_request(femu_slice_from_cstr(json), &arena, &request, &project, &error) == FEMU_GRPC_OK);
+    CHECK(femu_slice_eq(request, femu_slice_from_bytes(wire, sizeof(wire))));
+    femu_arena_destroy(&arena);
+  }
+
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-fsl";

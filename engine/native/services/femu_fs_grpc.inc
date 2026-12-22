@@ -759,11 +759,13 @@ static bool encode_pb_write_result_msg(svc_buf_t *b, uint32_t field_no, const fs
   return ok;
 }
 
+#define FEMU_FS_FILTER_MAX_DEPTH 16U
+
 static bool pb_parse_filter_msg(femu_slice_t pb,
                                 femu_arena_t *arena,
                                 uint32_t depth,
                                 femu_query_filter_t *out) {
-  if (depth > 16U) return false;
+  if (depth > FEMU_FS_FILTER_MAX_DEPTH) return false;
   memset(out, 0, sizeof(*out));
   femu_slice_t owned = femu_svc_arena_dup(arena, pb);
   if (pb.len > 0U && owned.ptr == NULL) return false;
@@ -6056,37 +6058,65 @@ static bool wc_listen_message(svc_buf_t *out, uint32_t field, const svc_buf_t *m
 }
 
 /* Preserve absent operands and unknown enum numbers until the stream has admitted the target ID. */
-static bool wc_listen_simple_filter(svc_buf_t *structured, const fs_rq_simple_filter_t *filter, bool unary) {
-  if (!filter) return sbuf_put_tag_len(structured, 3U, 0U);
+static const char *wc_listen_filter(svc_buf_t *out, uint32_t tag, const femu_json_val_t *node, unsigned depth) {
+  if (depth > FEMU_FS_FILTER_MAX_DEPTH || node->kind != FEMU_JSON_OBJECT || node->u.object_val.count > 1U) return kFsPayloadInvalid;
+  const femu_json_val_t *composite = fs_jget(node, "compositeFilter");
+  if (composite) {
+    int64_t op = 0;
+    const char *error = fs_rq_enum_number(fs_jget(composite, "op"), &kFsCompositeOperator,
+                                          "unknown composite filter operator", kFsPayloadInvalid, false, false, &op);
+    if (error) return error;
+    const femu_json_val_t *children = fs_jget(composite, "filters");
+    if ((op != 1 && op != 2) || !children || children->kind != FEMU_JSON_ARRAY || !children->u.array_val.count)
+      return kFsPayloadInvalid;
+    svc_buf_t body, wrapper;
+    sbuf_init(&body, out->arena, 0U);
+    sbuf_init(&wrapper, out->arena, 0U);
+    bool ok = sbuf_put_byte(&body, 8U) && sbuf_put_varint(&body, (uint64_t)op);
+    for (size_t i = 0; ok && !error && i < children->u.array_val.count; ++i)
+      error = wc_listen_filter(&body, 2U, &children->u.array_val.items[i], depth + 1U);
+    ok = ok && !error && wc_listen_message(&wrapper, 1U, &body) && wc_listen_message(out, tag, &wrapper);
+    sbuf_free(&wrapper);
+    sbuf_free(&body);
+    return error ? error : ok ? NULL : kFsQueryOom;
+  }
+  const femu_json_val_t *operand = fs_jget(node, "fieldFilter");
+  bool unary = !operand;
+  if (unary) operand = fs_jget(node, "unaryFilter");
+  if (!operand) return sbuf_put_tag_len(out, tag, 0U) ? NULL : kFsQueryOom;
+  fs_rq_simple_filter_t decoded;
+  const char *error = unary ? fs_rq_unary_filter(operand, false, &decoded)
+                            : fs_rq_field_filter(operand, false, out->arena, &decoded);
+  if (error) return error;
   svc_buf_t field, item, where;
-  sbuf_init(&field, structured->arena, 0U);
-  sbuf_init(&item, structured->arena, 0U);
-  sbuf_init(&where, structured->arena, 0U);
+  sbuf_init(&field, out->arena, 0U);
+  sbuf_init(&item, out->arena, 0U);
+  sbuf_init(&where, out->arena, 0U);
   uint32_t path_field, filter_field;
   uint8_t op_tag;
   femu_fs_wc_filter_tags(unary, &path_field, &op_tag, &filter_field);
   bool ok = true;
-  if (filter->path) {
-    femu_slice_t path = filter->path->u.str_val;
+  if (decoded.path) {
+    femu_slice_t path = decoded.path->u.str_val;
     ok = sbuf_put_tag_len(&item, 2U, path.len) && sbuf_put(&item, path.ptr, path.len) &&
          wc_listen_message(&field, path_field, &item);
   }
-  ok = ok && sbuf_put_byte(&field, op_tag) && sbuf_put_varint(&field, (uint64_t)filter->op);
-  if (ok && filter->has_value) {
+  ok = ok && sbuf_put_byte(&field, op_tag) && sbuf_put_varint(&field, (uint64_t)decoded.op);
+  if (ok && decoded.has_value) {
     item.len = 0U;
-    ok = encode_pb_value_mode(&item, &filter->value, 0U, false) && wc_listen_message(&field, 3U, &item);
+    ok = encode_pb_value_mode(&item, &decoded.value, 0U, false) && wc_listen_message(&field, 3U, &item);
   }
-  ok = ok && wc_listen_message(&where, filter_field, &field) && wc_listen_message(structured, 3U, &where);
+  ok = ok && wc_listen_message(&where, filter_field, &field) && wc_listen_message(out, tag, &where);
   sbuf_free(&where);
   sbuf_free(&item);
   sbuf_free(&field);
-  return ok;
+  return ok ? NULL : kFsQueryOom;
 }
 
 /* Keep selector presence on the wire. The stream must decide parent and cardinality errors after ID admission. */
 static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *target, const char **error) {
   static const char *const keys[] = {"parent", "structuredQuery"};
-  static const char *const clauses[] = {"from", "orderBy", "where", "limit"};
+  static const char *const clauses[] = {"select", "from", "orderBy", "where", "startAt", "endAt", "offset", "limit"};
   if (query->kind != FEMU_JSON_OBJECT) {
     *error = "query must be an object";
     return FEMU_GRPC_INVALID_ARGUMENT;
@@ -6101,32 +6131,20 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
     *error = "query.parent must be a string";
     return FEMU_GRPC_INVALID_ARGUMENT;
   }
-  const femu_json_val_t *from = NULL, *orders = NULL, *where = NULL, *filter = NULL;
-  bool unary = false;
-  fs_rq_simple_filter_t decoded;
+  const femu_json_val_t *from = fs_jget(sq, "from"), *orders = fs_jget(sq, "orderBy");
+  const femu_json_val_t *where = fs_jget(sq, "where");
+  s_fs_map_detail = NULL;
+  s_fs_decode_detail = NULL;
   if (!fs_jnull(sq)) {
     if (sq->kind == FEMU_JSON_OBJECT && !wc_listen_known_keys(sq, clauses, sizeof(clauses) / sizeof(clauses[0])))
       return FEMU_GRPC_UNIMPLEMENTED;
-    *error = fs_rq_from_order(sq, target->arena);
+    *error = fs_rq_from_order_select(sq, target->arena);
     if (*error) return *error == kFsQueryOom ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INVALID_ARGUMENT;
-    where = fs_jget(sq, "where");
-    if (!fs_jnull(where)) {
-      if (fs_jget(where, "compositeFilter")) return FEMU_GRPC_UNIMPLEMENTED;
-      filter = fs_jget(where, "fieldFilter");
-      if (!filter) {
-        filter = fs_jget(where, "unaryFilter");
-        unary = true;
-      }
-      if (filter) {
-        s_fs_map_detail = NULL;
-        s_fs_decode_detail = NULL;
-        *error = unary ? fs_rq_unary_filter(filter, false, &decoded) : fs_rq_field_filter(filter, false, target->arena, &decoded);
-        if (*error == kFsQueryJsonRefused) *error = s_fs_map_detail;
-        if (*error) return *error == kFsQueryOom ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INVALID_ARGUMENT;
-      }
-    }
-    from = fs_jget(sq, "from");
-    orders = fs_jget(sq, "orderBy");
+  }
+  int64_t offset;
+  if (!wc_listen_int32(fs_jget(sq, "offset"), &offset)) {
+    *error = "offset must be an int32";
+    return FEMU_GRPC_INVALID_ARGUMENT;
   }
   const femu_json_val_t *limit = fs_jnull(sq) ? NULL : fs_jget(sq, "limit");
   int64_t count;
@@ -6161,7 +6179,10 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
       ok = wc_listen_message(&structured, 2U, &selector);
     }
   }
-  if (ok && !fs_jnull(where)) ok = wc_listen_simple_filter(&structured, filter ? &decoded : NULL, unary);
+  if (ok && !fs_jnull(where)) {
+    *error = wc_listen_filter(&structured, 3U, where, 0U);
+    ok = !*error;
+  }
   if (!fs_jnull(orders)) {
     svc_buf_t order;
     sbuf_init(&order, target->arena, 0U);
@@ -6191,11 +6212,52 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
     ok = sbuf_put_byte(&selector, 8U) && sbuf_put_varint(&selector, femu_fs_listen_varint((int32_t)count)) &&
          wc_listen_message(&structured, 5U, &selector);
   }
+  if (ok && offset) ok = sbuf_put_byte(&structured, 48U) && sbuf_put_varint(&structured, femu_fs_listen_varint((int32_t)offset));
+  const femu_json_val_t *select = fs_jget(sq, "select");
+  if (ok && !fs_jnull(select)) {
+    const femu_json_val_t *fields = fs_jget(select, "fields");
+    svc_buf_t projection;
+    sbuf_init(&projection, target->arena, 0U);
+    for (size_t i = 0; ok && !fs_jnull(fields) && i < fields->u.array_val.count; ++i) {
+      const femu_json_val_t *path = fs_jget(&fields->u.array_val.items[i], "fieldPath");
+      selector.len = 0U;
+      ok = path && sbuf_put_tag_len(&selector, 2U, path->u.str_val.len) &&
+           sbuf_put(&selector, path->u.str_val.ptr, path->u.str_val.len) && wc_listen_message(&projection, 2U, &selector);
+    }
+    ok = ok && wc_listen_message(&structured, 1U, &projection);
+    sbuf_free(&projection);
+  }
+  for (uint32_t tag = 7U; ok && tag <= 8U; ++tag) {
+    const femu_json_val_t *cursor = fs_jget(sq, tag == 7U ? "startAt" : "endAt");
+    if (fs_jnull(cursor)) continue;
+    const femu_json_val_t *values = fs_jget(cursor, "values"), *before = fs_jget(cursor, "before");
+    uint32_t shape = femu_fs_query_items(cursor->kind, true, values ? values->kind : FEMU_FS_Q_MISSING);
+    if (shape == FEMU_FS_Q_BAD_OUTER) *error = "cursor must be an object";
+    else if (shape == FEMU_FS_Q_BAD_INNER) *error = "cursor.values must be an array";
+    else if (!fs_jnull(before) && before->kind != FEMU_JSON_BOOL) *error = "cursor.before must be a boolean";
+    if (*error) {
+      ok = false;
+      break;
+    }
+    svc_buf_t body;
+    sbuf_init(&body, target->arena, 0U);
+    for (size_t i = 0; ok && !fs_jnull(values) && i < values->u.array_val.count; ++i) {
+      femu_value_t value;
+      selector.len = 0U;
+      *error = fs_rq_decode_value(&values->u.array_val.items[i], target->arena, &value);
+      ok = !*error && encode_pb_value_mode(&selector, &value, 0U, false) && wc_listen_message(&body, 1U, &selector);
+    }
+    if (ok && !fs_jnull(before) && before->u.bool_val) ok = sbuf_put_byte(&body, 16U) && sbuf_put_byte(&body, 1U);
+    ok = ok && wc_listen_message(&structured, tag, &body);
+    sbuf_free(&body);
+  }
   if (ok && !fs_jnull(sq)) ok = wc_listen_message(&qt, 2U, &structured);
   if (ok) ok = wc_listen_message(target, 2U, &qt);
   sbuf_free(&selector);
   sbuf_free(&structured);
   sbuf_free(&qt);
+  if (*error == kFsQueryJsonRefused) *error = s_fs_map_detail;
+  if (*error && *error != kFsQueryOom) return FEMU_GRPC_INVALID_ARGUMENT;
   return ok ? FEMU_GRPC_OK : FEMU_GRPC_RESOURCE_EXHAUSTED;
 }
 
@@ -6215,8 +6277,12 @@ static uint32_t wc_listen_add_target(const femu_json_val_t *add, femu_arena_t *a
     uint32_t status = wc_listen_query_target(query, target, request_error);
     if (status != FEMU_GRPC_OK) return status;
   }
-  if (femu_json_object_get(add, femu_slice_from_cstr("readTime")) ||
-      femu_json_object_get(add, femu_slice_from_cstr("once"))) return FEMU_GRPC_UNIMPLEMENTED;
+  const femu_json_val_t *once = fs_jget(add, "once"), *time = fs_jget(add, "readTime");
+  if (!fs_jnull(once) && once->kind != FEMU_JSON_BOOL) return FEMU_GRPC_INVALID_ARGUMENT;
+  femu_i128_t instant;
+  if (!fs_jnull(time) && (!fs_jnull(fs_jget(add, "resumeToken")) || time->kind != FEMU_JSON_STRING ||
+                          femu_parse_rfc3339(time->u.str_val, &instant, NULL) != FEMU_CLOCK_OK))
+    return FEMU_GRPC_INVALID_ARGUMENT;
   const femu_json_val_t *id = femu_json_object_get(add, femu_slice_from_cstr("targetId"));
   const femu_json_val_t *list = NULL;
   if (type == FEMU_FS_WC_DOCUMENTS) {
@@ -6224,7 +6290,9 @@ static uint32_t wc_listen_add_target(const femu_json_val_t *add, femu_arena_t *a
     list = object ? femu_json_object_get(doc, femu_slice_from_cstr("documents")) : NULL;
     bool array = list && list->kind == FEMU_JSON_ARRAY;
     size_t count = array ? list->u.array_val.count : 0U;
-    bool string = count == 1U && list->u.array_val.items[0].kind == FEMU_JSON_STRING;
+    bool string = true;
+    for (size_t i = 0; i < count; ++i)
+      if (list->u.array_val.items[i].kind != FEMU_JSON_STRING) string = false;
     uint32_t status = femu_fs_wc_documents(object, object ? doc->u.object_val.count : 0U, array, count, string);
     if (status != FEMU_GRPC_OK) return status;
   }
@@ -6242,24 +6310,34 @@ static uint32_t wc_listen_add_target(const femu_json_val_t *add, femu_arena_t *a
     *request_error = "targetId must be an int32";
     return FEMU_GRPC_INVALID_ARGUMENT;
   }
-  /* Only resumed queries use the count to select an existence filter. Every target validates it. */
   int64_t expected_count;
-  if (!wc_listen_int32(femu_json_object_get(add, femu_slice_from_cstr("expectedCount")), &expected_count)) {
+  bool has_expected_count;
+  if (!fs_json_query_count(fs_jget(add, "expectedCount"), &has_expected_count, &expected_count) ||
+      !femu_fs_int32_ok(expected_count)) {
     *request_error = "expectedCount must be an int32";
     return FEMU_GRPC_INVALID_ARGUMENT;
   }
   bool ok = sbuf_put_byte(target, 40U) && sbuf_put_varint(target, femu_fs_listen_varint((int32_t)target_id));
   if (ok && type == FEMU_FS_WC_DOCUMENTS) {
-    femu_slice_t name = list->u.array_val.items[0].u.str_val;
     svc_buf_t documents;
     sbuf_init(&documents, arena, 128U);
-    (void)sbuf_put_tag_len(&documents, 2U, name.len);
-    (void)sbuf_put(&documents, name.ptr, name.len);
-    ok = !documents.oom && sbuf_put_tag_len(target, 3U, documents.len) && sbuf_put(target, documents.buf, documents.len);
+    for (size_t i = 0; ok && i < list->u.array_val.count; ++i) {
+      femu_slice_t name = list->u.array_val.items[i].u.str_val;
+      ok = sbuf_put_tag_len(&documents, 2U, name.len) && sbuf_put(&documents, name.ptr, name.len);
+    }
+    ok = ok && wc_listen_message(target, 3U, &documents);
     sbuf_free(&documents);
   }
-  if (ok && has_token) {
+  if (ok && has_token)
     ok = sbuf_put_tag_len(target, 4U, raw_token.len) && sbuf_put(target, raw_token.ptr, raw_token.len);
+  if (ok && !fs_jnull(once) && once->u.bool_val) ok = sbuf_put_byte(target, 48U) && sbuf_put_byte(target, 1U);
+  if (ok && !fs_jnull(time)) ok = encode_pb_timestamp_msg(target, 11U, femu_services_i128_to_ts(instant));
+  if (ok && has_expected_count) {
+    svc_buf_t wrapper;
+    sbuf_init(&wrapper, arena, 0U);
+    ok = sbuf_put_byte(&wrapper, 8U) && sbuf_put_varint(&wrapper, femu_fs_listen_varint((int32_t)expected_count)) &&
+         wc_listen_message(target, 12U, &wrapper);
+    sbuf_free(&wrapper);
   }
   return ok ? FEMU_GRPC_OK : FEMU_GRPC_RESOURCE_EXHAUSTED;
 }
@@ -6275,8 +6353,13 @@ uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena,
   if (decoded != FEMU_GRPC_OK) return decoded;
   static const char *const keys[] = {"database", "addTarget", "removeTarget", "labels", "requestOptions"};
   if (!wc_listen_known_keys(&root, keys, sizeof(keys) / sizeof(keys[0]))) return FEMU_GRPC_INVALID_ARGUMENT;
-  if (femu_json_object_get(&root, femu_slice_from_cstr("labels")) ||
-      femu_json_object_get(&root, femu_slice_from_cstr("requestOptions"))) return FEMU_GRPC_UNIMPLEMENTED;
+  if (fs_jget(&root, "requestOptions")) return FEMU_GRPC_UNIMPLEMENTED;
+  const femu_json_val_t *labels = fs_jget(&root, "labels");
+  if (labels) {
+    if (labels->kind != FEMU_JSON_OBJECT) return FEMU_GRPC_INVALID_ARGUMENT;
+    for (size_t i = 0; i < labels->u.object_val.count; ++i)
+      if (labels->u.object_val.members[i].value->kind != FEMU_JSON_STRING) return FEMU_GRPC_INVALID_ARGUMENT;
+  }
   const femu_json_val_t *db = femu_json_object_get(&root, femu_slice_from_cstr("database"));
   const femu_json_val_t *add = femu_json_object_get(&root, femu_slice_from_cstr("addTarget"));
   const femu_json_val_t *rem = femu_json_object_get(&root, femu_slice_from_cstr("removeTarget"));

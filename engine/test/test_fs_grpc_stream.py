@@ -74,8 +74,10 @@ def check(lib):
             expect("arm", request(database != "absent", 4 if db_len else 0, add, remove), expected)
             count, wire = int(row["Count"]), int(row["Wire"])
             for string in (False, True):
-                expected = 12 if count != 1 else 0 if string else 3
+                expected = 0 if count > 0 and string else 3
                 expect("documents", documents(True, 1, True, count, string), expected)
+            for shape in [(False, 1, True), (True, 0, True), (True, 2, True), (True, 1, False)]:
+                expect("documents shape", documents(*shape, 2, True), 3)
             for field in range(8):
                 for consumed in (count, count + 1):
                     expected = field in (2, 3, 4, 5, 6) and wire == 2 and consumed == count
