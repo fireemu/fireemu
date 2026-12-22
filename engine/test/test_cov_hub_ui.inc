@@ -565,7 +565,7 @@ static FEMU_TEST_NOINLINE void test_cov_hub_ui_hub_export_and_locator(void) {
   char ac_err[128];
   CHECK(femu_appcheck_configure(srv.services.appcheck, femu_slice_from_cstr(ac_cfg), ac_err, sizeof(ac_err)));
   g_cov_hu_export.return_err = NULL;
-  g_cov_hu_export.omissions = (femu_hub_omissions_t){1U, 2U, 3U, 4U};
+  g_cov_hu_export.omissions = (femu_hub_omissions_t){1U, 2U, 3U, 4U, true};
   cov_hu_hub_send(&srv, "POST", "/_admin/export", "127.0.0.1", auth, "{\"path\":\"/tmp/snap\"}");
   CHECK(cov_hu_status(g_cov_hu_resp) == 200U);
   const char *body = cov_hu_body(g_cov_hu_resp);
@@ -575,6 +575,7 @@ static FEMU_TEST_NOINLINE void test_cov_hub_ui_hub_export_and_locator(void) {
   CHECK(strstr(body, "\"service\":\"pubsub\"") != NULL);
   CHECK(strstr(body, "\"service\":\"tasks\"") != NULL);
   CHECK(strstr(body, "\"service\":\"appcheck\"") != NULL);
+  CHECK(strstr(body, "\"service\":\"auth.tenants\"") != NULL);
   CHECK(strstr(body, "\"warnings\":[") != NULL);
   femu_server_destroy(&srv);
 

@@ -1054,7 +1054,7 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, const femu
   static const char *const keys[] = {
       "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince", "mfaInfo",
       "lastLoginAt", "lastRefreshAt", "phoneNumber", "providerUserInfo", "customAttributes",
-      "passwordHash", "salt", "passwordUpdatedAt", "customAuth", "version",
+      "passwordHash", "salt", "passwordUpdatedAt", "customAuth", "version", "initialEmail", "emailLinkSignin",
   };
   if (!auth_json_only_members(row, keys, sizeof(keys) / sizeof(keys[0]))) return "unsupported Auth account fields";
   /* The HTTP import helpers accept null as missing. The file codec requires a value of the declared type. */
@@ -1067,6 +1067,8 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, const femu
       auth_read_import_profile(row, rec, &attributes) != NULL || !auth_artifact_providers(row, rec) ||
       !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
       !auth_opt_bool(row, "customAuth", false, &rec->custom_auth) ||
+      !auth_opt_bool(row, "emailLinkSignin", false, &rec->email_link_signin) ||
+      !auth_artifact_optional_text(row, "initialEmail", &rec->initial_email) ||
       auth_read_import_display(row, rec) != NULL || auth_stored_import_profile(rec) != NULL ||
       femu_auth_profile_error(false, false, rec->display_name.len, rec->photo_url.len, FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) != 0U ||
       !auth_artifact_optional_text(row, "createdAt", &created) ||
@@ -1252,6 +1254,7 @@ typedef struct {
   auth_artifact_item_t *items;
   size_t count;
   size_t capacity;
+  bool tenants;
 } auth_artifact_export_t;
 
 static int auth_artifact_item_cmp(const void *a, const void *b) {
@@ -1262,7 +1265,20 @@ static int auth_artifact_item_cmp(const void *a, const void *b) {
 
 static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void *opaque) {
   auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
-  bool ignored = femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"phone/", sizeof("phone/") - 1U) || femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"phoneown/", sizeof("phoneown/") - 1U) ||
+  if (femu_slice_eq(key, femu_slice_from_cstr("tseq")) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tenant/", 7U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tn/", 3U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tgone/", 6U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tpast/", 6U)) {
+    export->tenants = true;
+    return true;
+  }
+  bool ignored = femu_slice_eq(key, femu_slice_from_cstr(kAuthLegacyIssuedKey)) ||
+      femu_slice_eq(key, femu_slice_from_cstr(kOidcRefreshBudgetKey)) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)kOidcRefreshPrefix, sizeof(kOidcRefreshPrefix) - 1U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"vcode/", 6U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"oob/", 4U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"phone/", sizeof("phone/") - 1U) || femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"phoneown/", sizeof("phoneown/") - 1U) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"email/", sizeof("email/") - 1U) || femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"emailown/", sizeof("emailown/") - 1U) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"idp/", sizeof("idp/") - 1U) || femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"idpown/", sizeof("idpown/") - 1U) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"oidc/", sizeof("oidc/") - 1U) || femu_slice_eq(key, femu_slice_from_cstr("oidcseq")) ||
@@ -1305,13 +1321,14 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   return true;
 }
 
-const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out) {
+const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out, bool *omitted_tenants) {
   femu_sbuf_t output;
   femu_sbuf_init(&output, arena, 256U);
   (void)femu_sbuf_puts(&output, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[");
   auth_artifact_export_t export = {.arena = arena};
   femu_range_bound_t bound = {FEMU_BOUND_UNBOUNDED, femu_slice_from_cstr("")};
   (void)femu_btree_range_scan(&svc->auth_store, bound, bound, false, 0U, 0U, auth_artifact_export_one, &export);
+  if (omitted_tenants) *omitted_tenants = export.tenants;
   if (export.error != NULL) {
     femu_sbuf_free(&output);
     return export.error;
@@ -3358,7 +3375,7 @@ static bool auth_send_mfa_code(femu_services_t *svc,
   femu_btree_adopt_fork(&svc->auth_store, &staged);
   svc->next_oob_seq = next;
   if (svc->auth_log_action_codes_active) {
-    const char *verb = (purpose != NULL && purpose->purpose != NULL && strcmp(purpose->purpose, "mfa-signin") == 0)
+    const char *verb = (purpose != NULL && purpose->purpose != NULL && strcmp(purpose->purpose, "mfaSignIn") == 0)
                            ? "To sign in with MFA using"
                            : "To enroll MFA with";
     auth_log_notice(svc, "%s %.*s, use the code %.*s.\n", verb, (int)phone.len, (const char *)phone.ptr,
@@ -3511,7 +3528,7 @@ static bool auth_begin_second_factor_staged_ex(femu_services_t *svc,
       if (f->kind != FEMU_JSON_OBJECT) continue;
       femu_slice_t secret = auth_json_str_member(f, "totpSecret");
       if (secret.len == 0U) continue;
-      uint8_t dec_raw[FEMU_AUTH_TOTP_SECRET_BYTES];
+      uint8_t dec_raw[64];
       size_t dec_len = 0U;
       if (!femu_base32_decode(secret, dec_raw, sizeof(dec_raw), &dec_len)) continue;
       uint32_t tcode = auth_totp_code_at(svc, dec_raw, dec_len, step);

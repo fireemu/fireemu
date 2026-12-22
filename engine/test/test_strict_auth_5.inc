@@ -1594,6 +1594,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_verify_email_answer(void) {
     }
     /* The code is spent. */
     CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"oobCode\":\"%s\"}", code)), "INVALID_OOB_CODE"));
+    CHECK(sac_client(&e, "signUp", "{\"email\":\"link@example.com\",\"password\":\"password123\"}") == 200U);
+    tok = sa2_member(&e, "idToken");
+    CHECK(sac_client(&e, "sendOobCode", sa5_fmt(&e, "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\"}", tok)) == 200U);
+    CHECK(sac_owner(&e, "GET", kCodes, "", "") == 200U);
+    const char *link = strstr(sa2_cstr(&e.arena, e.c.body), "/emulator/action?");
+    CHECK(link != NULL);
+    link += sizeof("/emulator/action?") - 1U;
+    const char *query = sa5_fmt(&e, "%.*s", (int)strcspn(link, "\""), link);
+    CHECK(sac_req(&e, "GET", "/emulator/action", query, NULL, "") == 200U);
+    CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U && sac_has(&e, "\"emailVerified\":true"));
+    CHECK(sac_req(&e, "GET", "/emulator/action", query, NULL, "") == 400U);
     sac_close(&e);
   }
 }
@@ -3208,7 +3219,7 @@ static void sa5_cli_phone_provider_artifacts(void) {
   const char *input = sa5_fmt(&e, row, "phone-user", metadata);
   CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(input), &e.arena) == NULL);
   femu_slice_t published;
-  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &published) == NULL);
+  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &published, NULL) == NULL);
   CHECK(fsc_has(published, "\"providerUserInfo\":[{\"providerId\":\"phone\",\"rawId\":\"+15550100101\",\"phoneNumber\":\"+15550100101\"}]"));
   CHECK(!fsc_has(published, "+15550100202"));
 
@@ -3217,17 +3228,17 @@ static void sa5_cli_phone_provider_artifacts(void) {
   CHECK(femu_auth_artifact_import_accounts(&restored.svc, published, &restored.arena) == NULL);
   uint64_t version = restored.svc.next_token_version;
   femu_slice_t output;
-  CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output) == NULL);
+  CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output, NULL) == NULL);
   CHECK(femu_slice_eq(output, published));
   for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
     const char *bad = sa5_fmt(&restored, row, "invalid-user", invalid[i]);
     CHECK(femu_auth_artifact_import_accounts(&restored.svc, femu_slice_from_cstr(bad), &restored.arena) != NULL);
     CHECK(restored.svc.next_token_version == version);
-    CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output) == NULL);
+    CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output, NULL) == NULL);
     CHECK(femu_slice_eq(output, published));
   }
   CHECK(sa5_ok(&restored, sac_owner_post(&restored, kSa5Update, "{\"localId\":\"phone-user\",\"deleteProvider\":[\"phone\"]}")));
-  CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output) == NULL);
+  CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output, NULL) == NULL);
   CHECK(!fsc_has(output, "\"providerUserInfo\"") && !fsc_has(output, "\"phoneNumber\""));
   femu_slice_t index;
   CHECK(!femu_btree_get(&restored.svc.auth_store, femu_slice_from_cstr("phone/"), &index));
@@ -3274,9 +3285,14 @@ static void sa5_attribute_limits(void) {
 
 static void sa5_cli_attribute_files(void) {
   const char *format = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
-      "{\"localId\":\"first\"},{\"localId\":\"second\",\"customAttributes\":\"%s\"}]}";
+      "{\"localId\":\"first\"},{\"localId\":\"second\",\"emailLinkSignin\":true,\"initialEmail\":\"first@example.com\",\"customAttributes\":\"%s\"}]}";
   sac_env_t e;
   sac_open(&e, SAC_STRICT);
+  const char *wrong_types[] = {"\"initialEmail\":false", "\"emailLinkSignin\":\"true\""};
+  for (size_t i = 0; i < sizeof(wrong_types) / sizeof(wrong_types[0]); ++i) {
+    const char *bad_row = sa5_fmt(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[{\"localId\":\"bad\",%s}]}", wrong_types[i]);
+    CHECK(femu_auth_artifact_check_accounts(femu_slice_from_cstr(bad_row), &e.arena) != NULL);
+  }
   uint64_t before = e.svc.next_token_version;
   static const char *const bad[] = {"[]", "false", "{", "{}x", "{\\\"\\\":true}", "{\\\"a\\\":1,\\\"email\\\":0}"};
   for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -3295,7 +3311,7 @@ static void sa5_cli_attribute_files(void) {
     femu_arena_t tight;
     CHECK(femu_arena_init_bounded(&tight, cap, cap));
     femu_slice_t partial = {0};
-    const char *error = femu_auth_artifact_export_accounts(&e.svc, &tight, &partial);
+    const char *error = femu_auth_artifact_export_accounts(&e.svc, &tight, &partial, NULL);
     if (error != NULL) {
       CHECK(tight.allocation_failed && partial.ptr == NULL);
       failed_during_write = strcmp(error, "could not serialize the Auth account or its MFA factors") == 0;
@@ -3305,12 +3321,18 @@ static void sa5_cli_attribute_files(void) {
   }
   CHECK(failed_during_write);
   femu_slice_t saved, again;
-  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved) == NULL);
+  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved, NULL) == NULL);
+  CHECK(fsc_has(saved, "\"emailLinkSignin\":true") && fsc_has(saved, "\"initialEmail\":\"first@example.com\""));
+  const char *keys[] = {"oob/x", "vcode/x", "legacy/issued", "or1.x", "or#budget", "tenant/x", "tn/x", "tseq", "tgone/x", "tpast/x"};
+  for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+    CHECK(femu_btree_upsert(&e.svc.auth_store, femu_slice_from_cstr(keys[i]), femu_slice_from_cstr("x"), NULL) == FEMU_STORE_OK);
+  bool tenants = false;
+  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &again, &tenants) == NULL && tenants && femu_slice_eq(saved, again));
   CHECK(fsc_has(saved, "\"customAttributes\":\"{\\\"a\\\":[1e-5,0.0001],\\\"b\\\":\\\"\\\\u0008\\\\u000c\\\",\\\"z\\\":1e20}\""));
   sac_env_t restored;
   sac_open(&restored, SAC_STRICT);
   CHECK(femu_auth_artifact_import_accounts(&restored.svc, saved, &restored.arena) == NULL);
-  CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &again) == NULL);
+  CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &again, NULL) == NULL);
   CHECK(femu_slice_eq(saved, again));
   sac_close(&restored);
   sac_close(&e);
@@ -3343,7 +3365,7 @@ static void sa5_cli_provider_file_boundaries(void) {
     const char *row = sa5_fmt(&e, "{\"localId\":\"last\",%s}", fields[i]);
     CHECK(femu_btree_upsert(&e.svc.auth_store, key, femu_slice_from_cstr(row), NULL) == FEMU_STORE_OK);
     femu_slice_t partial = {0};
-    error = femu_auth_artifact_export_accounts(&e.svc, &e.arena, &partial);
+    error = femu_auth_artifact_export_accounts(&e.svc, &e.arena, &partial, NULL);
     CHECK(error != NULL && strcmp(error, "unsupported Auth account fields") == 0);
     CHECK(partial.ptr == NULL && partial.len == 0U);
   }
@@ -3354,7 +3376,7 @@ static void sa5_cli_provider_file_boundaries(void) {
   CHECK(sa5_ok(&e, sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
       "{\"email\":\"pw-export@example.com\",\"password\":\"S3cretPass!\",\"returnSecureToken\":true}")));
   femu_slice_t saved;
-  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved) == NULL);
+  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved, NULL) == NULL);
   CHECK(fsc_has(saved, "\"localId\":\"first\"") && fsc_has(saved, "\"localId\":\"last\""));
   CHECK(fsc_has(saved, "\"femuHmacSha256:") && fsc_has(saved, "\"customAuth\":true"));
 
@@ -3494,7 +3516,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_multi_atomic(void) {
       CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/zulu"), &value));
       CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/alpha"), &value));
       femu_slice_t exported;
-      CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &exported) == NULL);
+      CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &exported, NULL) == NULL);
       const char *text = sa2_cstr(&e.arena, exported);
       const char *old_at = strstr(text, "\"localId\":\"old\"");
       const char *zulu_at = strstr(text, "\"localId\":\"zulu\"");

@@ -627,6 +627,7 @@ public-rest-core: public-rest-ready
 	run_pr cli_auth_activity_times.py python3 -B test/differential/cli_auth_activity_times.py --native build/femu_cli --reference "$$rust"; \
 	run_pr cli_auth_mfa_artifact.py python3 -B test/differential/cli_auth_mfa_artifact.py --native build/femu_cli --reference "$$rust"; \
 	run_pr cli_auth_exact_sidecar.py python3 -B test/differential/cli_auth_exact_sidecar.py --native build/femu_cli --reference "$$rust"; \
+	run_pr cli_auth_action.py python3 -B test/differential/cli_auth_action.py; \
 	run_pr cli_auth_file_roundtrip.py python3 -B test/differential/cli_auth_file_roundtrip.py --native build/femu_cli --reference "$$rust"; \
 	run_pr auth_provider_display_types.py python3 test/differential/auth_provider_display_types.py --native build/femu_cli --reference "$$rust"; \
 	run_pr auth_provider_display.py python3 test/differential/auth_provider_display.py --native build/femu_cli --reference "$$rust"; \

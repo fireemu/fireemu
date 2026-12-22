@@ -1634,7 +1634,7 @@ verify_kernel "femu_auth_refusal_bytes" "native/services/femu_auth_refusal_bytes
 verify_kernel "femu_auth_session_age" "native/services/femu_auth_session_age.h" femu_auth_totp_expired
 verify_kernel "femu_auth_lookup_budget" "native/services/femu_auth_lookup_budget.h" femu_auth_lookup_allocation
 verify_kernel "femu_auth_update_values" "native/services/femu_auth_update_values.h" femu_auth_valid_since_text femu_auth_update_password
-verify_kernel "femu_auth_outbound_uri" "native/services/femu_auth_outbound_uri.h" femu_auth_idp_parts femu_auth_oob_uri_byte
+verify_kernel "femu_auth_outbound_uri" "native/services/femu_auth_outbound_uri.h" femu_auth_idp_parts femu_auth_oob_uri_byte femu_auth_action_matches
 verify_kernel "femu_auth_key_replies" "native/services/femu_auth_key_replies.h" auth_reply_unregistered auth_reply_invalid_api_key auth_reply_emulator_missing_api_key
 # cel-c10
 verify_kernel "femu_cel_constants" "native/cel/femu_cel_constants.h" const_with_str

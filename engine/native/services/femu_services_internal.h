@@ -302,6 +302,7 @@ bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
                                           const char **out_content_type,
                                           femu_slice_t *out_body);
 bool femu_auth_dispatch_http1(femu_services_t *svc,
+                              femu_slice_t *location,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
                               const femu_qparams_t *qp,

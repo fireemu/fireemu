@@ -38,4 +38,15 @@ static inline size_t femu_auth_oob_uri_byte(uint8_t c, _array uint8_t *out)
   return 3U;
 }
 
+/* 発行済みで未使用のコードだけを、発行時と同じ操作に使える。 */
+static inline bool femu_auth_action_matches(int64_t state, int64_t kind, bool reset, bool signin, bool change)
+  _ensures(return == (state == 1 && ((reset && kind == 1) || (!reset && signin && kind == 2) ||
+            (!reset && !signin && change && kind == 4) || (!reset && !signin && !change && kind == 3))))
+{
+  if (state != 1) return false;
+  if (reset) return kind == 1;
+  if (signin) return kind == 2;
+  return change ? kind == 4 : kind == 3;
+}
+
 #endif

@@ -33,7 +33,7 @@ static const char *hub_auth(hub_stage_t *stage, int root, const femu_services_t 
   if (error) return error;
   uint32_t sidecar = hub_auth_sidecar(project.sidecar.len, AUTH_ARTIFACT_MAX_FILE);
   if (sidecar == HUB_SIDECAR_TOO_LARGE) return "Auth project settings exceed the supported file size";
-  error = femu_auth_artifact_export_accounts(svc, &stage->arena, &accounts);
+  error = femu_auth_artifact_export_accounts(svc, &stage->arena, &accounts, &stage->lost->auth_tenants);
   if (error) return error;
   int auth = hub_dir(root, k_artifact_auth);
   if (auth < 0) return "cannot create the Auth export directory";
@@ -45,9 +45,15 @@ static const char *hub_auth(hub_stage_t *stage, int root, const femu_services_t 
   return ok ? NULL : "cannot write Auth artifacts";
 }
 
+typedef struct {
+  femu_server_t *srv;
+  femu_hub_omissions_t *lost;
+} hub_export_ctx_t;
+
 static const char *hub_write_auth_only(int root, void *ctx) {
-  femu_server_t *srv = ctx;
-  hub_stage_t stage = {0};
+  hub_export_ctx_t *export = ctx;
+  femu_server_t *srv = export->srv;
+  hub_stage_t stage = {.lost = export->lost};
   if (!femu_arena_init(&stage.arena, 4096)) return "out of memory";
   const char *error = hub_auth(&stage, root, &srv->services);
   if (!error && !hub_file(root, k_artifact_manifest, femu_slice_from_cstr(k_artifact_manifest_json)))
@@ -373,17 +379,12 @@ static bool hub_storage(hub_stage_t *stage, int dir, femu_server_t *srv) {
   return femu_ps_jv_put(doc, "buckets", buckets) && hub_json_file(dir, "buckets.json", doc);
 }
 
-typedef struct {
-  femu_server_t *srv;
-  femu_hub_omissions_t *lost;
-} hub_export_ctx_t;
-
 static const char *hub_write_suite(int root, void *ctx) {
   hub_export_ctx_t *export = ctx;
   femu_server_t *srv = export->srv;
   uint32_t selected = hub_sections(srv->auth_disabled, srv->bound_firestore_port != 0, srv->services.storage_disabled,
                                    srv->bound_product_port[FEMU_PRODUCT_DATABASE] != 0);
-  if (selected == ART_AUTH) return hub_write_auth_only(root, srv);
+  if (selected == ART_AUTH) return hub_write_auth_only(root, ctx);
   bool fs = (selected & ART_FIRESTORE) != 0, auth = (selected & ART_AUTH) != 0;
   bool storage = (selected & ART_STORAGE) != 0, db = (selected & ART_DATABASE) != 0;
   hub_stage_t stage = {.lost = export->lost};

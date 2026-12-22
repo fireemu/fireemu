@@ -709,7 +709,7 @@ bool femu_auth_artifact_restore_project(femu_services_t *svc, femu_arena_t *aren
                                         const femu_auth_artifact_project_t *settings);
 const char *femu_auth_artifact_check_accounts(femu_slice_t document, femu_arena_t *arena);
 const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_arena_t *arena);
-const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out);
+const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out, bool *omitted_tenants);
 
 /* Coordinate Auth and Storage snapshots. Named sessions require filtering the default Storage view. */
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name);

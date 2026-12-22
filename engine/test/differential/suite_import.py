@@ -93,6 +93,10 @@ def run(binary):
             original = json.loads(call("auth", "GET", auth_config))["emailPrivacyConfig"][privacy]
             call("auth", "PATCH", auth_config, json.dumps({"emailPrivacyConfig": {privacy: not original}}))
             call("auth", "POST", ROUTE + ":batchCreate", json.dumps({"users": [ACCOUNT]}))
+            call("auth", "POST", f"/identitytoolkit.googleapis.com/v2/projects/{PROJECT}/tenants",
+                 json.dumps({"displayName": "example-org"}))
+            call("auth", "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=fake-api-key",
+                 json.dumps({"requestType": "VERIFY_EMAIL", "email": ACCOUNT["email"], "returnOobLink": True}))
             call("firestore", "PATCH", doc, '{"fields":{"value":{"integerValue":"42"}}}')
             call("firestore", "POST", f"/v1/projects/{PROJECT}/databases?databaseId=other",
                  '{"locationId":"nam5","type":"FIRESTORE_NATIVE"}')

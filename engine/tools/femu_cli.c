@@ -2595,6 +2595,7 @@ static int cmd_up(int argc, char **argv) {
     memset(&lost, 0, sizeof(lost));
     hub_export_ctx_t ectx = {&srv, &lost};
     const char *error = artifact_publish(&destination, hub_write_suite, &ectx, NULL);
+    if (!error && lost.auth_tenants) fprintf(stderr, "warning: CLI export omits Auth tenants and their accounts\n");
     if (error) {
       fprintf(stderr, "femu_cli up: cannot export emulator data to '%s': %s%s%s\n", export_dir, error,
               errno ? ": " : "", errno ? strerror(errno) : "");

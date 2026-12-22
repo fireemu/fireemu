@@ -232,7 +232,7 @@ static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omiss
   bool tasks = srv->bound_product_port[FEMU_PRODUCT_TASKS] != 0;
   bool appcheck = femu_appcheck_is_served(srv->services.appcheck) && !femu_appcheck_is_implicit(srv->services.appcheck);
   bool storage = femu_hub_storage_lost(lost.noncurrent, lost.versioned, lost.labeled, lost.public_read);
-  if (!ps && !tasks && !appcheck && !storage) {
+  if (!ps && !tasks && !appcheck && !storage && !lost.auth_tenants) {
     message(out, false, "OK");
     return;
   }
@@ -258,13 +258,14 @@ static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omiss
     femu_ps_names_free(&topics);
     femu_ps_names_free(&subscriptions);
   }
-  const char *services[] = {"pubsub", "tasks", "appcheck"};
+  const char *services[] = {"pubsub", "tasks", "appcheck", "auth.tenants"};
   const char *reasons[] = {
     "CLI export does not include Pub/Sub broker state; use Test World checkpoints to save and restore topics and subscriptions",
     "CLI export does not include tasks state (scheduled tasks and in-flight events are not preserved by CLI exports or Test World checkpoints)",
-    "CLI export does not include App Check state (debug token registrations and metrics are not preserved by CLI exports)"
+    "CLI export does not include App Check state (debug token registrations and metrics are not preserved by CLI exports)",
+    "CLI export omits Auth tenants and their accounts"
   };
-  bool omitted[] = {ps != NULL, tasks, appcheck};
+  bool omitted[] = {ps != NULL, tasks, appcheck, lost.auth_tenants};
   femu_ps_buf_t warnings;
   femu_ps_buf_init(&warnings);
   if (storage) {
@@ -288,7 +289,7 @@ static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omiss
   } else femu_ps_buf_str(out, "]");
   femu_ps_buf_str(out, ",\"omittedServices\":[");
   comma = false;
-  for (size_t i = 0; i < 3; ++i) {
+  for (size_t i = 0; i < sizeof(omitted) / sizeof(omitted[0]); ++i) {
     if (!omitted[i]) continue;
     if (comma) femu_ps_buf_str(out, ",");
     comma = true;

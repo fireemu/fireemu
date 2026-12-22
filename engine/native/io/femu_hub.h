@@ -7,6 +7,7 @@
 #define FEMU_HUB_BODY_LIMIT 65536U
 typedef struct {
   size_t noncurrent, versioned, labeled, public_read;
+  bool auth_tenants;
 } femu_hub_omissions_t;
 
 typedef const char *(*femu_hub_export_fn)(femu_server_t *, const char *, femu_hub_omissions_t *);

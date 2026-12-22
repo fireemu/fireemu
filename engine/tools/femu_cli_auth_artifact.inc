@@ -209,7 +209,7 @@ static char *artifact_load_auth_at(int root, const char *project, femu_slice_t *
     if (artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings) &&
         artifact_read_manifest(root, &config->arena) && artifact_load_config_at(auth, &config->arena, config) &&
         artifact_load_settings_at(auth, project, &config->arena, &config->project)) {
-      data = artifact_read_at(auth, k_artifact_accounts, accounts);
+      data = artifact_read_limited(auth, k_artifact_accounts, accounts, 64U * 1024U * 1024U);
     }
   }
   if (auth >= 0) (void)close(auth);

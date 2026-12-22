@@ -2148,7 +2148,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                      out_reason, out_content_type, out_body)) {
     return true; /* App Check denied the request before any Auth work */
   }
+  femu_slice_t location = {0};
   if (femu_auth_dispatch_http1(svc,
+                               &location,
                                req,
                                &rp,
                                &qp,
@@ -2160,6 +2162,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                out_reason,
                                out_content_type,
                                out_body)) {
+    if (*out_status == 302U && location.len)
+      out_extra_hdrs[(*out_extra_hdr_count)++] = (femu_http_header_t){femu_slice_from_cstr("Location"), location};
     return true;
   }
 

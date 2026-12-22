@@ -783,6 +783,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                  femu_slice_t *out_body);
 
 static bool auth_dispatch_in_project(femu_services_t *svc,
+                                     femu_slice_t *location,
                                      const femu_http1_req_t *req,
                                      const femu_rest_path_t *rp,
                                      const femu_qparams_t *qp,
@@ -967,6 +968,7 @@ static bool auth_signup_quota_commit(femu_services_t *svc, femu_i128_t fallback_
 }
 
 bool femu_auth_dispatch_http1(femu_services_t *svc,
+                              femu_slice_t *location,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
                               const femu_qparams_t *qp,
@@ -1032,7 +1034,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   memset(&qres, 0, sizeof(qres));
   qres.outer = svc->auth_quota_res;
   svc->auth_quota_res = &qres;
-  bool answered = auth_dispatch_in_project(svc, req, rp, qp, svc->auth_active_project, admin_bypass,
+  bool answered = auth_dispatch_in_project(svc, location, req, rp, qp, svc->auth_active_project, admin_bypass,
                                            now, arena, AUTH_OUT);
   svc->oidc_request = idp.outer;
   auth_signup_quota_release(svc, &qres);
@@ -1046,6 +1048,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 }
 
 static bool auth_dispatch_in_project(femu_services_t *svc,
+                                     femu_slice_t *location,
                                      const femu_http1_req_t *req,
                                      const femu_rest_path_t *rp,
                                      const femu_qparams_t *qp,
@@ -1057,6 +1060,130 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
                                      const char **out_reason,
                                      const char **out_content_type,
                                      femu_slice_t *out_body) {
+  if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
+      femu_slice_eq(req->path_raw, femu_slice_from_cstr("/emulator/action"))) {
+    femu_slice_t mode = {0}, code = {0}, key = {0}, password = {0}, url = {0};
+    if (!femu_svc_get_qparam(qp, "apiKey", &key) || !key.len)
+      return auth_reply_invalid(arena, "missing apiKey query parameter", AUTH_OUT);
+    if (!femu_svc_get_qparam(qp, "oobCode", &code) || !code.len)
+      return auth_reply_invalid(arena, "missing oobCode query parameter", AUTH_OUT);
+    (void)femu_svc_get_qparam(qp, "mode", &mode);
+    (void)femu_svc_get_qparam(qp, "continueUrl", &url);
+    bool reset = femu_slice_eq(mode, femu_slice_from_cstr("resetPassword"));
+    bool signin = femu_slice_eq(mode, femu_slice_from_cstr("signIn"));
+    bool change = femu_slice_eq(mode, femu_slice_from_cstr("verifyAndChangeEmail"));
+    if (femu_slice_eq(mode, femu_slice_from_cstr("recoverEmail")))
+      return auth_reply_invalid(arena, "Requested mode does not match the OOB code provided.", AUTH_OUT);
+    if (!reset && !signin && !change && !femu_slice_eq(mode, femu_slice_from_cstr("verifyEmail")))
+      return auth_reply_invalid(arena, "Invalid mode", AUTH_OUT);
+
+    femu_slice_t stored, lookup = auth_oob_key(arena, code);
+    femu_json_val_t entry;
+    int64_t state, kind, created;
+    if (!lookup.ptr) return auth_reply_oom(arena, AUTH_OUT);
+    if (!femu_btree_get(&svc->auth_store, lookup, &stored) ||
+        femu_json_parse(femu_svc_arena_dup(arena, stored), arena, &entry) != FEMU_JSON_OK ||
+        !auth_json_int_member(&entry, "state", &state) ||
+        !auth_json_int_member(&entry, "kindId", &kind) ||
+        !femu_auth_action_matches(state, kind, reset, signin, change) ||
+        (auth_json_int_member(&entry, "createdMs", &created) &&
+         femu_auth_expired(created, 0U, 3600, AUTH_SECONDS_NANOS(now))))
+      return auth_reply_invalid(arena, "INVALID_OOB_CODE", AUTH_OUT);
+    if (reset && (!femu_svc_get_qparam(qp, "newPassword", &password) || !password.len ||
+                  femu_slice_eq(password, femu_slice_from_cstr("NEW_PASSWORD_HERE"))))
+      return auth_reply_invalid(arena, "Specify a new password with &newPassword=NEW_PASSWORD_HERE", AUTH_OUT);
+    if (signin && !url.len) return auth_reply_invalid(arena, "Missing continueUrl query parameter", AUTH_OUT);
+    if (url.len) {
+      femu_slice_t host;
+      if ((!femu_svc_prefix(url.ptr, url.len, (const uint8_t *)"https://", 8U) &&
+           !femu_svc_prefix(url.ptr, url.len, (const uint8_t *)"http://", 7U)) || !auth_absolute_uri_host(url, &host))
+        return auth_reply_invalid(arena, "INVALID_CONTINUE_URI", AUTH_OUT);
+      for (size_t i = 0; i < url.len; ++i)
+        if (url.ptr[i] <= 32U || url.ptr[i] == 127U) return auth_reply_invalid(arena, "INVALID_CONTINUE_URI", AUTH_OUT);
+    }
+    if (signin) {
+      /* アプリがリンクを消費するため、ここではコードを残す。 */
+      size_t query;
+      size_t fragment = femu_auth_idp_parts(url.ptr, url.len, &query);
+      femu_qparams_t original = {0};
+      if (query < fragment) {
+        femu_slice_t raw = femu_slice_from_bytes(url.ptr + query + 1U, fragment - query - 1U);
+        if (femu_svc_count_qparams(raw) > sizeof(original.keys) / sizeof(original.keys[0]))
+          return auth_reply_invalid(arena, "INVALID_CONTINUE_URI", AUTH_OUT);
+        femu_svc_parse_qparams(raw, arena, &original);
+      }
+      femu_sbuf_t dest;
+      femu_sbuf_init(&dest, arena, 128U);
+      (void)femu_sbuf_put(&dest, url.ptr, query);
+      bool written[sizeof(qp->keys) / sizeof(qp->keys[0])] = {false};
+      bool first = true;
+      for (size_t i = 0; i < original.count + qp->count; ++i) {
+        bool existing = i < original.count;
+        femu_slice_t name = existing ? original.keys[i] : qp->keys[i - original.count];
+        femu_slice_t value = existing ? original.vals[i] : qp->vals[i - original.count];
+        if (!existing && femu_slice_eq(name, femu_slice_from_cstr("continueUrl"))) continue;
+        /* 同名の値は最初の位置で置き換え、重複を取り除く。 */
+        size_t index = 0;
+        while (index < qp->count && !femu_slice_eq(name, qp->keys[index])) ++index;
+        if (index < qp->count && !femu_slice_eq(name, femu_slice_from_cstr("continueUrl"))) {
+          if (written[index]) continue;
+          written[index] = true;
+          value = qp->vals[index];
+        }
+        (void)femu_sbuf_put_byte(&dest, first ? '?' : '&');
+        first = false;
+        femu_slice_t parts[] = {name, value};
+        for (size_t j = 0; j < 2; ++j) {
+          if (j) (void)femu_sbuf_put_byte(&dest, '=');
+          for (size_t k = 0; k < parts[j].len; ++k) {
+            uint8_t escaped[3];
+            size_t n = femu_auth_oob_uri_byte(parts[j].ptr[k], escaped);
+            (void)femu_sbuf_put(&dest, escaped, n);
+          }
+        }
+      }
+      (void)femu_sbuf_put(&dest, url.ptr + fragment, url.len - fragment);
+      if (!femu_sbuf_finish_arena(&dest, &url)) return auth_reply_oom(arena, AUTH_OUT);
+    } else {
+      /* 通常のAPIと同じ検証と単回消費を行い、アカウントの内部情報は返さない。 */
+      femu_http1_req_t post = *req;
+      post.method = femu_slice_from_cstr("POST");
+      femu_rest_path_t path = {.segment_count = 3U,
+          .segments = {femu_slice_from_cstr("identitytoolkit.googleapis.com"), femu_slice_from_cstr("v1"),
+                       femu_slice_from_cstr("accounts")},
+          .custom_method = femu_slice_from_cstr(reset ? "resetPassword" : "update")};
+      femu_sbuf_t body;
+      femu_sbuf_init(&body, arena, 128U);
+      (void)femu_sbuf_puts(&body, "{\"oobCode\":");
+      (void)femu_sbuf_put_json_str(&body, code);
+      if (reset) {
+        (void)femu_sbuf_puts(&body, ",\"newPassword\":");
+        (void)femu_sbuf_put_json_str(&body, password);
+      }
+      (void)femu_sbuf_put_byte(&body, '}');
+      if (!femu_sbuf_finish_arena(&body, &post.body)) return auth_reply_oom(arena, AUTH_OUT);
+      if (!auth_dispatch_routes(svc, &post, &path, qp, default_project_id, false, now, arena, AUTH_OUT))
+        return auth_reply_not_found(AUTH_OUT);
+      if (*out_status != 200U) return true;
+      if (!url.len) {
+        femu_sbuf_t result;
+        femu_sbuf_init(&result, arena, 128U);
+        (void)femu_sbuf_puts(&result, reset ? "{\"success\":\"Password reset.\",\"email\":" :
+            change ? "{\"success\":\"The email has been successfully changed.\",\"newEmail\":" :
+                     "{\"success\":\"The email has been successfully verified.\",\"email\":");
+        (void)femu_sbuf_put_json_str(&result, auth_json_str_member(&entry, change ? "newEmail" : "email"));
+        (void)femu_sbuf_put_byte(&result, '}');
+        if (!femu_sbuf_finish_arena(&result, out_body)) return auth_reply_oom(arena, AUTH_OUT);
+        return true;
+      }
+    }
+    *location = url;
+    *out_status = 302U;
+    *out_reason = "Found";
+    *out_content_type = "text/plain";
+    *out_body = femu_slice_from_cstr("");
+    return true;
+  }
   /* A request for a tenant runs in that tenant's store (`femu_auth_tenant.c`). */
   auth_tenant_scope_t scope;
   if (auth_tenant_enter(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, &scope, AUTH_OUT)) return true;

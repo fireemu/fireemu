@@ -867,7 +867,7 @@ static void fn100_svc_test_auth_and_config(void) {
   const char *imp_err = femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(mfa_doc), &e.arena);
   if (imp_err == NULL) {
     femu_slice_t exported = femu_slice_from_bytes(NULL, 0U);
-    CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &exported) == NULL);
+    CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &exported, NULL) == NULL);
     CHECK(exported.len > 0U);
   }
 

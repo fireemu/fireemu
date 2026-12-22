@@ -1249,7 +1249,8 @@ static bool public_auth_route(femu_slice_t path) {
     size_t n = strlen(kPrefixes[i]);
     if (path.len >= n && memcmp(path.ptr, kPrefixes[i], n) == 0) return true;
   }
-  return femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/handler")) ||
+  return femu_slice_eq(path, femu_slice_from_cstr("/emulator/action")) ||
+         femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/handler")) ||
          femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/iframe"));
 }
 
@@ -2603,9 +2604,11 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                    wipe && !origin_forbidden(req, &origin) && origin.len != 0U);
   bool auth_preflight = local_wipe && rp.segment_count == 5U &&
                         femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"));
-  if (c->is_control && srv->require_control_auth && rest_has_prefix(req->path_raw, "/emulator/") &&
+  bool action = !srv->auth_disabled && femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
+                femu_slice_eq(req->path_raw, femu_slice_from_cstr("/emulator/action"));
+  if (!action && c->is_control && srv->require_control_auth && rest_has_prefix(req->path_raw, "/emulator/") &&
       !auth_preflight && !enforce_admission_or_reply(srv, c, req, true, true)) return;
-  if (local_wipe) is_priv_route = false;
+  if (local_wipe || action) is_priv_route = false;
 
   if (femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
     if (is_priv_route) {
