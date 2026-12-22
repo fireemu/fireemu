@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const hosting = fileURLToPath(new URL("../../../crates/fireemu/src/hosting/", import.meta.url));
+const hosting = fileURLToPath(new URL("./", import.meta.url));
 const officialRequire = createRequire(
   createRequire(import.meta.url).resolve("firebase-tools/package.json"),
 );
