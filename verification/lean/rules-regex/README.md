@@ -31,7 +31,7 @@ From this directory, build the proofs and regenerate the golden corpus:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-rules/tests/fixtures/lean-rules-regex.corpus
+lake exe corpus > lean-rules-regex.corpus
 ```
 
 The Rust replay and property tests are in `crates/fireemu-core-rules/tests/regex_lean_corpus.rs`. The integration test target is `regex_lean_corpus` in package `fireemu-core-rules`.

@@ -1,0 +1,9 @@
+Reads	Path	Eval	Mode	Resource	AbsentFails	Condition
+Fresh	Distinct	Allow	Normal	Exists	No	None
+Last	Distinct	Allow	Normal	Absent	Yes	Missing
+Full	Distinct	Allow	Normal	Referenced	Yes	Time
+Full	Seen	Allow	Normal	Referenced	Yes	Exists
+Full	Seen	Deny	Normal	Referenced	Yes	Stale
+Full	Distinct	Allow	Replay	Referenced	Yes	Both
+Beyond	Distinct	Error	Normal	Absent	Yes	None
+Beyond	Seen	Deny	Replay	Absent	No	Time

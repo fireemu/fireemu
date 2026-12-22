@@ -1,0 +1,3 @@
+Profile: emulator, strict
+EnforceLimits: omit, false, true
+QueryKind: not_in_11, ineq_11, components_101, disjunctions_31, array_contains_combo

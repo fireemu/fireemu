@@ -11,6 +11,8 @@ import { functionsSelected, snapshotInputs, prepareGeneration, removeSnapshotTre
 import { createWorldQueue, waitRequestTimeoutMs } from './testing-queue.mjs';
 import { createControlClient } from './control.mjs';
 import { advanceBody, toBody } from './testing-clock.mjs';
+import { formatSnapshotBytes, warnFunctionsCopy } from './testing-copy-warning.mjs';
+import { createFaults } from './testing-faults.mjs';
 
 const endpointVariables = {firestore:'FIRESTORE_EMULATOR_HOST',auth:'FIREBASE_AUTH_EMULATOR_HOST',storage:'FIREBASE_STORAGE_EMULATOR_HOST',functions:'FIREEMU_FUNCTIONS_HOST',hosting:'FIREEMU_HOSTING_HOST',eventarc:'CLOUD_EVENTARC_EMULATOR_HOST',tasks:'CLOUD_TASKS_EMULATOR_HOST',pubsub:'PUBSUB_EMULATOR_HOST',database:'FIREBASE_DATABASE_EMULATOR_HOST',appcheck:'FIREEMU_APP_CHECK_EMULATOR_HOST',hub:'FIREBASE_EMULATOR_HUB',logging:'FIREBASE_LOGGING_EMULATOR_HOST'};
 const emulatorVariables = new Set([...Object.values(endpointVariables),'FIREBASE_CONFIG','NODE_PATH','FIREBASE_FIRESTORE_EMULATOR_ADDRESS','STORAGE_EMULATOR_HOST','FIREEMU_CONTROL_TOKEN','FIREEMU_CONTROL_URL','FIREEMU_APP_CHECK_EMULATOR_HOST','FIREEMU_APP_CHECK_JWKS_URL','FIREEMU_APP_CHECK_DEBUG_TOKEN_URL','FIREBASE_DATABASE_EMULATOR_HOST']);
@@ -86,13 +88,6 @@ function snapshotBudget(options,timeout){
     check(){if(Date.now()>=deadline&&!controller.signal.aborted)controller.abort(timedOut());controller.signal.throwIfAborted();},
     close(){clearTimeout(timer);options.signal?.removeEventListener('abort',relay);},
   };
-}
-
-function formatSnapshotBytes(bytes){
-  if(bytes<1024)return `${bytes} B`;
-  if(bytes<1024*1024)return `${(bytes/1024).toFixed(1)} KiB`;
-  if(bytes<1024*1024*1024)return `${(bytes/(1024*1024)).toFixed(1)} MiB`;
-  return `${(bytes/(1024*1024*1024)).toFixed(2)} GiB`;
 }
 
 function largestCopiedTree(trees){
@@ -589,6 +584,7 @@ export async function createTestWorld(options={}){
       invocations:()=>control('GET','/v1/sessions/default/functions/history'),
       logs:()=>control('GET','/v1/sessions/default/functions/logs'),
     }),
+    faults:createFaults(control),
     logs:()=>control('GET','/v1/sessions/default/functions/logs'),
     awaitIdle,
     resources:()=>control('GET','/v1/sessions/default/resources'),
@@ -667,6 +663,7 @@ export async function createTestWorld(options={}){
     initialSnapshotTrees=[...progress.trees];
     snapshotLog.initial=Object.freeze({...snapshot.stats,functions:snapshot.functionsSkipped?'skipped':'included'});
     logSnapshotStats('initial',snapshotLog.initial);
+    warnFunctionsCopy(progress.functionsSnapshotMode,initialSnapshotTrees);
     services??=['auth','firestore','storage',...(snapshot.functionsConfigured?['functions']:[])];
     progress.initial={...snapshot.stats,trees:initialSnapshotTrees};
     progress.phase='generation 1 preparation';

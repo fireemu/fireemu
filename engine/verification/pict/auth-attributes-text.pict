@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Route: Batch, Update
+Value: Spaced, Empty, Escapes, Duplicate, Exponent, Unicode, Newlines, Sorted, Limit, Over, EmptyName, NonObject, Missing, Null, Number, Reserved, Broken, Blank, Existing, Braces, IdeographicSpace, NoBreakSpace, VerticalTab, QuotedLimit, QuotedOver, QuotedRawLimit, AllSpaces, ZeroWidthSpace, PrefixedObject
+Next: Read, Display, Replace, Invalid

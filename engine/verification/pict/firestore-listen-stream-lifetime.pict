@@ -1,0 +1,7 @@
+Profile: emulator, strict
+ProductionExact: false, true
+Lifetime: unset, unlimited, oneHour
+FirestoreSelected: true, false
+
+IF [ProductionExact] = "true" THEN [Profile] = "strict";
+IF [Lifetime] = "oneHour" THEN [Profile] = "strict";

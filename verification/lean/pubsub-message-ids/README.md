@@ -1,6 +1,6 @@
 # Pub/Sub message IDs in Lean 4
 
-This reference describes the three generators and runtime position update in [pubsub_message_id.rs](../../../crates/fireemu-core-types/src/pubsub_message_id.rs). It models the emulator's deterministic permutation and decimal ID range. The range is an emulator choice based on examples in the recorded production fixtures.
+This reference describes the three generators and runtime position update in [pubsub_message_id.rs](https://github.com/fireemu/fireemu/blob/legacy/rust-v0/crates/fireemu-core-types/src/pubsub_message_id.rs). It models the emulator's deterministic permutation and decimal ID range. The range is an emulator choice based on examples in the recorded production fixtures.
 
 ## Properties
 
@@ -16,7 +16,7 @@ The broker partition assumes counters in `1..=BROKER_SPAN`. The arbitrary-counte
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-types/tests/fixtures/lean-pubsub-message-ids.corpus
+lake exe corpus > lean-pubsub-message-ids.corpus
 ```
 
 Run `cargo nextest run -p fireemu-core-types -E 'binary(pubsub_message_ids_lean_corpus)'` from the repository root. The Rust test checks all three generators and the position update on the full boundary matrix of sessions, counters and counts. Rust does not need Lean to read the checked-in corpus.

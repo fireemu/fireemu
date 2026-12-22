@@ -1,0 +1,4 @@
+{
+  "http2/3.5 | Sends invalid connection preface": "RFC 9113 3.4 lets the server omit GOAWAY after an invalid preface; the server closes the connection at once, as the reference does (h2_frames.py invalid_preface)",
+  "http2/5.1 | closed: Sends a HEADERS frame": "h2spec expects the RFC 7540 connection error STREAM_CLOSED. RFC 9113 5.1 makes that a MAY and allows minimal processing instead: the server keeps HPACK in step and resets only that stream, so other RPCs on the connection go on"
+}

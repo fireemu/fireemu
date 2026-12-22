@@ -1,0 +1,9 @@
+Profile	Transport	Allocation
+Strict	REST	Granted
+Strict	REST	Denied
+Strict	gRPC	Granted
+Strict	gRPC	Denied
+Emulator	REST	Granted
+Emulator	REST	Denied
+Emulator	gRPC	Granted
+Emulator	gRPC	Denied

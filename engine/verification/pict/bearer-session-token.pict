@@ -1,0 +1,12 @@
+# An ID token presented to Firestore or Cloud Storage while the session signs its tokens
+# (auth.idTokenSigning: session-rsa; native/services/femu_bearer.c). The token is admitted only when every
+# factor is its first value, or the expiry is within_firestore_leeway on Firestore, or the tenant is live or deleted.
+profile:   strict, emulator
+surface:   firestore, storage
+alg:       RS256, none, HS256
+signature: session_key, other_key, broken, empty
+kid:       session, other, absent
+expiry:    fresh, within_firestore_leeway, expired
+audience:  own_project, other_project
+issuer:    own_project, other_project
+tenant:    none, live, deleted, never_made

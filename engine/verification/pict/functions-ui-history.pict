@@ -1,0 +1,12 @@
+Profile: strict, emulator
+Phase: startup, waiting, http, task_success, task_failure, schedule_success, schedule_failure, reset
+Latest: empty, http_200, http_204, http_500, ok, failed
+DeadLetter: absent, retained
+
+IF [Phase] IN {"startup", "waiting"} THEN [Latest] = "empty";
+IF [Phase] = "http" THEN [Latest] = "http_200";
+IF [Phase] = "task_success" THEN [Latest] = "http_204";
+IF [Phase] = "task_failure" THEN [Latest] = "http_500";
+IF [Phase] = "schedule_success" THEN [Latest] = "ok";
+IF [Phase] IN {"schedule_failure", "reset"} THEN [Latest] = "failed";
+IF [Latest] = "failed" THEN [DeadLetter] = "retained" ELSE [DeadLetter] = "absent";

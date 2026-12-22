@@ -10,7 +10,7 @@ The fixture uses ASCII data so each scalar is exactly one byte. The Rust replay 
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-http/tests/fixtures/lean-storage-http-range.corpus
+lake exe corpus > lean-storage-http-range.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-adapter-http --test storage_http_range_lean_corpus`.

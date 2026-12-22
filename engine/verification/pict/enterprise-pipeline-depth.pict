@@ -1,0 +1,5 @@
+Profile: Emulator, Strict
+Operation: Collection, Select
+Depth: 19, 20
+Transport: Grpc
+{Profile, Operation, Depth}@3

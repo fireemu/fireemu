@@ -5,7 +5,7 @@
 # runners, and symlinks `fireemu` into FIREEMU_BIN_DIR.
 #
 # Environment variables:
-#   FIREEMU_VERSION             Release version (e.g. "0.74.0" or "v0.74.0") or "latest" (default)
+#   FIREEMU_VERSION             Release version (e.g. "1.0.0" or "v1.0.0") or "latest" (default)
 #   FIREEMU_INSTALL_DIR         Installation root (default: "$HOME/.local/share/fireemu")
 #   FIREEMU_BIN_DIR             Symlink directory on PATH (default: "$HOME/.local/bin")
 #   FIREEMU_REPO                GitHub repository (default: "fireemu/fireemu")

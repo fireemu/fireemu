@@ -5,9 +5,13 @@ import copy
 import importlib.util
 import json
 import random
+import sys
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compat-inventory"))
+from legacy_rust import read_text as read_legacy  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("account_federation_corpus", Path(__file__).with_name("corpus.py"))
 assert SPEC and SPEC.loader
@@ -120,7 +124,7 @@ def test_shuffling_user_insertion_order_does_not_change_local_query_results():
 def test_native_tests_consume_the_checked_in_corpus_without_python_execution_claims():
     name = "auth-account-federation-local-v1.json"
     for target in ("identity_toolkit.rs", "auth_flows.rs"):
-        source = (corpus.ROOT / "crates/fireemu-adapter-http/tests" / target).read_text()
+        source = read_legacy(f"crates/fireemu-adapter-http/tests/{target}")
         assert name in source and "include_str!" in source
     ids = [case["id"] for case in corpus.build()["account"]["cases"]]
     assert len(ids) == len(set(ids))

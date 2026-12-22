@@ -1,0 +1,5 @@
+Program	Search	Source
+empty	local	config
+missing	local	config
+command	local	config
+relative	isolated	flag

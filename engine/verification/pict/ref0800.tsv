@@ -1,0 +1,11 @@
+Profile	Method	Body
+emulator	POST	forbidden
+strict	PUT	lone
+strict	POST	wide
+emulator	PUT	duplicate
+emulator	POST	lone
+emulator	PUT	nested
+strict	POST	nested
+strict	POST	duplicate
+strict	PUT	forbidden
+emulator	PUT	wide

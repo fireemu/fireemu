@@ -1,0 +1,12 @@
+{
+  "controlId": {
+    "reason": "The CLI escapes untrusted control bytes in collection names to prevent log injection.",
+    "reference": "indexes.json: fieldOverride a\tbc.end: identifier contains a control character at byte offset 1",
+    "escape": true
+  },
+  "control": {
+    "reason": "The CLI escapes untrusted control bytes in field paths to prevent log injection.",
+    "reference": "indexes.json: fieldOverride items.a.`é\tx`: control character at byte 2",
+    "escape": true
+  }
+}

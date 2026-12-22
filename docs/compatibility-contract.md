@@ -1,15 +1,13 @@
 # The compatibility contract and how it is gated
 
 `spec/compatibility/contract.json` is the one machine-readable statement of what `fireemu`
-claims about Firebase emulator compatibility. `tools/compat-check` is the gate:
-`cargo run -p compat-check` exits non-zero whenever the contract, the capability manifest, the
-README and the executed evidence disagree.
+claims about Firebase emulator compatibility. Check it against the capability manifest, README and executed evidence when changing a claim.
 
 The rule the gate enforces is the same one the requirement ledger enforces
 (`docs/verification-ledger.md`): **a statement that claims to hold names artifacts that exist**.
 A claim nothing executes is not a claim, it is marketing.
 
-The [generated compatibility inventory](compatibility/README.md) adds a separate source-to-requirement view for Auth and Firestore. Existing artifact references establish traceability; they do not establish that a particular release, configuration or SDK run succeeded. The normal `compat-check` CLI also validates the inventory and its generated pages. Regenerate them with `cargo run -p compat-check -- --write-inventory`; schema 1 accepts discovery pointers and mappings, but cannot accept completed source reviews or feature execution receipts. Unknown and deferred scope remains visible.
+The [generated compatibility inventory](compatibility/README.md) adds a separate source-to-requirement view for Auth and Firestore. Existing artifact references establish traceability; they do not establish that a particular release, configuration or SDK run succeeded. Unknown and deferred scope remains visible.
 
 ## Why a contract at all
 
@@ -114,9 +112,7 @@ Two profiles are declared as configuration key sets, and the canonical schema's 
 A profile's `sets` lists exactly what the daemon derives from it — `firestore.enforceLimits`,
 which an explicit key may still override; the other derived settings, how composite indexes are
 validated and how a caller's ID token is verified on the Firestore, Storage and Realtime Database Security Rules
-surfaces, have no key of their own and follow the profile. A unit test in
-`crates/fireemu/src/config.rs` reads the contract and fails when `sets` and what `set_profile`
-derives disagree. Every other key a profile names is under `declared`, each with a `status`:
+surfaces, have no key of their own and follow the profile. Keep `sets` in sync with the engine's effective configuration. Every other key a profile names is under `declared`, each with a `status`:
 `hand-written` means the loader reads the key but does not derive it from the profile, and
 `not-implemented` means the loader refuses the value or reads nothing of the section, so the
 value is a statement of intent and not a switch (`events.delivery = at-least-once` and
@@ -126,7 +122,7 @@ value is a statement of intent and not a switch (`events.delivery = at-least-onc
 
 ### Development defaults
 
-fireemu is run mostly by tests in CI and on a developer's machine. Where production behaviour needs setup a test should not have to do (signed tokens, signing keys, enabling a feature through an Admin API call), the default in both profiles is a development behaviour, each with its own configuration key (owner decisions 1196 and 1396 of 2026-10-10 and 2026-10-12). The top-level `productionExact` key, accepted only with the `strict` profile, gives every such key production's value; an explicit key still decides over it. `RuntimeConfig::set_production_exact` in `crates/fireemu/src/config.rs` writes these defaults, and the table below lists the same set. One rule sits outside it: under the strict profile, a setting that only the production behaviour reads selects that behaviour when the key itself is absent (`auth.idpSigners` selects `auth.idpAssertions: "signed"` and `eventarc.oauthCredentials` selects `eventarc.authentication: "production"`), so a configuration that declares verification keys keeps verifying with them:
+fireemu is run mostly by tests in CI and on a developer's machine. Where production behaviour needs setup a test should not have to do (signed tokens, signing keys, enabling a feature through an Admin API call), the default in both profiles is a development behaviour, each with its own configuration key (owner decisions 1196 and 1396 of 2026-10-10 and 2026-10-12). The top-level `productionExact` key, accepted only with the `strict` profile, gives every such key production's value; an explicit key still decides over it. The table below lists these defaults. One rule sits outside it: under the strict profile, a setting that only the production behaviour reads selects that behaviour when the key itself is absent (`auth.idpSigners` selects `auth.idpAssertions: "signed"` and `eventarc.oauthCredentials` selects `eventarc.authentication: "production"`), so a configuration that declares verification keys keeps verifying with them:
 
 | Key | Development default | `productionExact` |
 |---|---|---|
@@ -182,7 +178,7 @@ configuration key or the profile-derived behaviour. Two are recorded today:
 - Unsigned emulator ID tokens on the Rules surfaces (`auth.allowUnsignedIdTokens`, default `true` in both profiles, `false` under `productionExact`; owner decisions of 2026-10-12, `docs.local/instructions/owner-decisions.md`): Firestore and Storage Security Rules admit `@firebase/rules-unit-testing`'s unsigned mock token after the profile's own verification has refused it, with `request.auth` built from its claims, so `authenticatedContext()` and the client SDKs' `mockUserToken` work under the `strict` profile too. Normal verification always runs first and its successful result is accepted regardless of this setting. Under `strict` the fallback admits only the exact shape `createMockUserToken` of `@firebase/util` (1.15.3, read from its source) writes: exactly three `.`-separated segments, a header segment that is base64url of exactly the bytes `{"alg":"none","type":"JWT"}` (another member order, spacing or an extra member is not that shape), and an empty signature segment. The token must name a subject and carry the routed project as its audience; its `exp` is not checked, because the SDK sets `iat: 0` and `exp: 3600` by default. Every other token keeps every check, expiry included. This covers the unsigned ID tokens fireemu issues under `auth.idTokenSigning: unsigned-emulator`, whose header carries `typ` instead of `type`, so an expired one is refused as before. A token that claims a signature (`RS256` or any other `alg`, or `none` with a non-empty signature) gets the same refusal whatever the setting. A session with `auth.idTokenSigning: session-rsa` admits no unsigned token. Under `strict` every token the setting does not admit keeps the answer it had before (Firestore: an expired token `UNAUTHENTICATED` "Missing or invalid authentication.", any other `PERMISSION_DENIED`; Storage: 401, a foreign audience production's 403). The other strict checks of the request (credential shapes, foreign-audience refusal, rules refusal bytes) are unchanged. A `firebase.tenant` claim is read as for any token: Storage refuses a token naming a tenant its project does not have, whatever the setting, while Firestore checks a token of an unknown tenant against its project and so admits such a mock token. With `false` or `productionExact`, the mock-token fallback is disabled; a token that passes normal verification is still accepted, including fireemu-issued unsigned ID tokens. Changing only an issued token's header to the SDK shape can still pass normal verification of its payload. To test refusal, use the SDK helper's default `iat: 0` / `exp: 3600`, or the exact SDK header and empty signature with those times, a subject and the routed project as audience, with a clock after expiry including Firestore's 30-second allowance. Use `auth.idTokenSigning: "session-rsa"` to refuse all unsigned ID tokens. The `emulator` profile admits any unsigned token by default, as before and as the official emulator does (its Storage also admits another project's token, as described below). With `false` its fallback is disabled too; normal verification still applies. The setting does not reach callable Functions (their verifier keeps the full verification in both profiles), Identity Toolkit or App Check.
 - ID token verification on the Rules surfaces: the official emulators verify nothing at all — the Storage emulator runs `jwt.decode` and the Firestore emulator was measured to admit an unknown subject, a 1970 expiry, a missing issuer, another project's audience and a garbage `RS256` signature. The `emulator` profile reproduces the part `@firebase/rules-unit-testing` depends on and keeps two differences from the official emulators: on Firestore the audience must name the routed resource project, and a token that fails verification is never admitted as its claimed user (Firestore refuses it; Storage treats the caller as anonymous). Both are refusals of requests the official emulator admits, which is why they are recorded rather than left implicit. On Storage the emulator profile admits a token minted for another project, as firebase-tools 15.28.2 does (it never reads `aud`); the strict profile refuses it with production's 403 `Permission denied.` (measured: stage 3 v9, `token-foreign-project`), so the emulator profile accepts a foreign-project ID token on Storage where production does not. The Storage refusal bodies differ the same way: the strict profile answers a rules refusal with production's recorded bytes (`Permission denied.`, pretty-printed JSON, `application/json; charset=UTF-8`), while the emulator profile keeps the official emulator's `Permission denied. No READ|WRITE|LIST permission.` envelope. The Cloud Storage JSON API differs the same way for a credential: the strict profile refuses a malformed `Bearer` credential on `PATCH /storage/v1/b/<bucket>/o/<object>` with production's recorded 401 `Invalid Credentials` (measured: stage 3 v9, the `precedence-*-gcs-malformed-*` rows; the other JSON API routes were not recorded and are not refused), while the emulator profile ignores the credential on every JSON API route, as the official emulator does. In that profile, an unregistered Firestore project owned by the default session can use a rules-unit-testing mock token whose audience names the routed project. The configured default Auth project is not substituted for the resource namespace. Storage continues to use the owning session for tenancy, App Check, fault injection, resumable-upload state and object storage; a tenant-qualified request cannot use this fallback, and no session or bucket registry entry is created.
 
-`compat-check` checks every key and value both profiles name against
+The archived 0.x `compat-check` gate checks every key and value both profiles name against
 `spec/config/fireemu.schema.json`, and checks that the profile names the contract declares are
 exactly the values that schema's `profile` key accepts, so neither the sets nor the names can
 drift from the configuration surface.
@@ -191,12 +187,9 @@ The release workflow checks both profiles on the linux-x64 package it publishes,
 
 ## The capability manifest is a data file
 
-`crates/fireemu/src/capabilities.json` holds the manifest entries and
-`crates/fireemu/src/control.rs` embeds it with `include_str!`. The checker therefore reads
-exactly what `GET /v1/capabilities` publishes without linking or starting the binary, and the
-manifest cannot drift from the contract behind a compilation step.
-`crates/fireemu/tests/capabilities.rs` still reads the manifest from a running daemon, so a
-malformed file fails the test suite as well.
+`spec/capabilities.json` holds the manifest entries. `engine/scripts/gen-config-assets.py`
+generates `engine/tools/femu_config_assets.inc` from it, and the engine compiles that file in, so
+`GET /v1/capabilities` publishes the entries of the data file. After rebuilding, check that the running daemon's response matches [the manifest](../spec/capabilities.json).
 
 ## The rules
 
@@ -212,10 +205,7 @@ malformed file fails the test suite as well.
 | `CC-08` | a compatibility profile that sets or declares a configuration key the canonical schema does not define, or a value it does not allow; a `declared` key without a `hand-written` / `not-implemented` status and a note, or one that is also under `sets`; a profile name the schema's `profile` key does not accept (a profile no run can select is a document, not a switch), and a name that key accepts which the contract does not declare |
 | `CC-09` | a conformance fixture cited as evidence that carries an unresolved `debt` step the claim does not exclude by name with its owning issue; an exclusion without an issue or a reason, or one whose step is no longer debt (stale); a fixture with no `parity` or `documented-divergence` step, which nothing local answered and which is therefore not evidence; and a step status the conformance suite does not define |
 
-Evidence names resolve the way `tools/traceability-check` resolves them, so the two gates agree
-on what "an existing test" means: a `tests` name is a function defined in a Rust file under a
-`tests/` directory anywhere in the workspace, an `integration` name is a repository-relative file
-that exists, and a `conformance` name is a fixture under `conformance/fixtures/`.
+For C11 changes, name the executing suite in `engine/test/suites/`, use repository-relative paths for integration evidence, and cite conformance fixtures under `conformance/fixtures/`. Historical test names refer to the release that recorded them.
 
 `CC-05` and `CC-06` read the README differently on purpose. The claim sentence is matched with
 whitespace normalized, so wrapping it is allowed. A prohibited term is matched one line at a
@@ -243,18 +233,15 @@ Two shapes, both mechanical:
 Adding a term to `sharedTerms` is a deliberate act, which is the point: the contract owns the
 vocabulary that more than one document uses, so the two documents cannot drift apart quietly.
 
-## Running it
+## Checking C11 changes
 
 ```sh
-cargo run -p compat-check              # the gate; exits non-zero on any problem
-cargo test -p compat-check             # the checker's own fixtures, one per failure class
-cargo run -p traceability-check        # the sibling gate for the requirement ledger
+make -C engine
+sh engine/scripts/run-suites.sh ./build/test_main
+node --test site/src/data/*.test.mjs
 ```
 
-`tools/compat-check/tests/contract_rules.rs` holds the table-driven fixtures: each case builds a
-throw-away repository root that passes every rule, mutates exactly one thing and asserts which
-rule fires. The last case runs the checker over this repository, so `cargo nextest run` fails as
-soon as the contract, the manifest and the README drift apart.
+The suites exercise engine behavior, and the site tests check how compatibility data is rendered. Review the rules above when updating claims.
 
 ## The ledger entries
 

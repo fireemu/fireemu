@@ -1,0 +1,11 @@
+Profile	Selector	Commit	Source	Spelling
+emulator	newDefault	manual	items	json
+strict	newRW	auto	items	json
+strict	newRO	manual	missing	json
+strict	existingRW	auto	items	json
+emulator	existingRW	manual	items	json
+strict	existingOld	manual	items	json
+emulator	newOld	manual	items	proto
+strict	newOld	auto	items	json
+strict	invalid	auto	items	json
+emulator	empty	manual	items	json

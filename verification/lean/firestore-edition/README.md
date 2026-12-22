@@ -6,6 +6,6 @@ The theorems characterize Core and Pipeline capability for every admitted config
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-types/tests/fixtures/lean-firestore-edition.corpus
+lake exe corpus > lean-firestore-edition.corpus
 cargo test -p fireemu-core-types --test firestore_edition_lean_corpus
 ```

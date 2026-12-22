@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Algorithm: Omitted, Null, Number, Bool, Unknown, Valid, InvalidOptions
+Times: Absent, Both, Zero
+Row: Ordinary, Raw, ProfileError

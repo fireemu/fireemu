@@ -1,0 +1,17 @@
+Operation	Object	Key
+put	absent	plain
+put	present	plain
+initiate	absent	plain
+complete	present	plain
+abort	present	plain
+put	absent	encoded
+put	present	repeated
+abort	absent	repeated
+initiate	present	encoded
+abort	absent	encoded
+complete	absent	repeated
+list	present	plain
+complete	present	encoded
+list	absent	repeated
+initiate	present	repeated
+list	absent	encoded

@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Size: default, plus, zero, one, plusZero, overflow, cap, rawPlus
+Token: absent, item, prefix, folded, missing, base64, short, invalid, nonUtf8, padded, plus
+Delimiter: slash, none
+Layout: mixed, prefixes, empty

@@ -1,0 +1,253 @@
+{
+  "version": 1,
+  "recordedAgainst": {
+    "target": "production Firebase Rules v1 (:test) and Firestore REST v1, Standard edition, Native API",
+    "project": "demo-firestore-probe",
+    "note": "RULES-FS-JAVA-PARITY-20261222: two recordings per case (diffs=0)."
+  },
+  "programs": {
+    "rules-java-parity/probes/cel-re2": {
+      "recordedAt": "2026-12-22T08:49:20Z",
+      "steps": {
+        "m2-emoji-lt-fullwidth": {
+          "expression": "'😀' < '～'",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m3-trim-u3000": {
+          "expression": "'\\u3000'.trim().size() == 1",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m3-trim-u00a0": {
+          "expression": "'\\u00a0'.trim().size() == 1",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m3-trim-u0001": {
+          "expression": "'\\u0001a'.trim() == 'a'",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m4-string-2-0": {
+          "expression": "string(2.0) == '2.0'",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m4-string-1e7": {
+          "expression": "string(10000000.0) == '1.0E7'",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m4-string-inf": {
+          "expression": "string(1.0 / 0.0) == 'Infinity'",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m5-nest-20": {
+          "expression": "'a'.matches('((((((((((((((((((((a))))))))))))))))))))')",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m5-nest-21": {
+          "expression": "'a'.matches('(((((((((((((((((((((a)))))))))))))))))))))')",
+          "status": 200,
+          "state": null,
+          "issues": [
+            "Regular expression too many nested groupings. Maximum allowed nested groupings: 20 Pattern: (((((((((((((((((((((a)))))))))))))))))))))."
+          ]
+        },
+        "m5-named-group": {
+          "expression": "'2026'.matches('(?P<y>[0-9]{4})')",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m5-quote-qe": {
+          "expression": "'a.b'.matches('\\\\Qa.b\\\\E')",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m5-octal-101": {
+          "expression": "'A'.matches('\\\\101')",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "m5-brace-2x": {
+          "expression": "'a{2x}'.matches('a{2x}')",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s3-replace-dd": {
+          "expression": "'a'.replace('a', '$$') == '$$'",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s3-replace-g10": {
+          "expression": "'a'.replace('(a)', '$10') == 'a0'",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s3-replace-oob-g1": {
+          "expression": "'a'.replace('a', '$1') == ''",
+          "status": 200,
+          "state": "FAILURE",
+          "issues": []
+        },
+        "s3-replace-esc-dollar": {
+          "expression": "'a'.replace('a', '\\\\$0') == '$0'",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s4-round-big": {
+          "expression": "math.round(4503599627370497.0) == 4503599627370497",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s4-round-half-minus-eps": {
+          "expression": "math.round(0.49999999999999994) == 0",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s4-round-nan": {
+          "expression": "math.round(math.sqrt(-1.0)) == 0",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s4-int-nan": {
+          "expression": "int(math.sqrt(-1.0)) == 0",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s4-float-inf": {
+          "expression": "float('inf') > 0.0",
+          "status": 200,
+          "state": "FAILURE",
+          "issues": []
+        },
+        "s4-float-ws": {
+          "expression": "float(' 1.5 ') == 1.5",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s4-float-hex": {
+          "expression": "float('0x1p4') == 16.0",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        },
+        "s5-nan-lt": {
+          "expression": "!(math.sqrt(-1.0) < 0.0)",
+          "status": 200,
+          "state": "SUCCESS",
+          "issues": []
+        }
+      }
+    },
+    "fs-rest-write-parity/probes/scalars-and-numeric-id": {
+      "recordedAt": "2026-12-22T08:49:20Z",
+      "steps": {
+        "p1-4-numeric-doc-id": {
+          "docId": "__id7__",
+          "status": 200,
+          "fields": {
+            "x": {
+              "integerValue": "1"
+            }
+          }
+        },
+        "s1-double-1e999": {
+          "docId": "s1_1e999",
+          "status": 400,
+          "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Invalid value at 'document.fields[0].value.double_value' (TYPE_DOUBLE), \"1e999\""
+          }
+        },
+        "s1-double-inf": {
+          "docId": "s1_inf",
+          "status": 400,
+          "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Invalid value at 'document.fields[0].value.double_value' (TYPE_DOUBLE), \"inf\""
+          }
+        },
+        "s1-double-INF": {
+          "docId": "s1_INF",
+          "status": 400,
+          "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Invalid value at 'document.fields[0].value.double_value' (TYPE_DOUBLE), \"INF\""
+          }
+        },
+        "s1-double-plus-infinity": {
+          "docId": "s1_pinf",
+          "status": 400,
+          "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Invalid value at 'document.fields[0].value.double_value' (TYPE_DOUBLE), \"+Infinity\""
+          }
+        },
+        "s1-double-neg-nan": {
+          "docId": "s1_nnan",
+          "status": 400,
+          "error": {
+            "code": 400,
+            "status": "INVALID_ARGUMENT",
+            "message": "Invalid value at 'document.fields[0].value.double_value' (TYPE_DOUBLE), \"-nan\""
+          }
+        },
+        "s1-double-Infinity": {
+          "docId": "s1_Infinity",
+          "status": 200,
+          "fields": {
+            "a": {
+              "doubleValue": "Infinity"
+            }
+          }
+        },
+        "s1-double-NaN": {
+          "docId": "s1_NaN",
+          "status": 200,
+          "fields": {
+            "a": {
+              "doubleValue": "NaN"
+            }
+          }
+        },
+        "s2-int-5-0": {
+          "docId": "s2_int5",
+          "status": 200,
+          "fields": {
+            "a": {
+              "integerValue": "5"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Name: marker, double, child, duplicate, regular, nested, self
+Delimiter: slash, none, dash
+Page: one, many

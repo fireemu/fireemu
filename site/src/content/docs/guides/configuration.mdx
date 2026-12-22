@@ -18,7 +18,7 @@ Keep Fireemu-specific settings in `fireemu.toml` instead of editing `firebase.js
 <TabItem label="TOML">
 
 ```toml
-#:schema https://raw.githubusercontent.com/fireemu/fireemu/v0.64.0/spec/config/fireemu.schema.json
+#:schema https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0/spec/config/fireemu.schema.json
 # Configuration schema version: 1.
 schemaVersion = 1
 # Compatibility profile: "strict" or "emulator".
@@ -120,6 +120,24 @@ Two commands show what a configuration resolves to:
 - `fireemu capabilities` prints the capability manifest for the profile your configuration resolves to.
 - `fireemu up --plan` and `fireemu exec --plan -- <command>` print everything the run resolves from your files, the command line and the environment (project, services, ports, files, Functions runtime, inherited variables) without starting it. See [Plan a run](../../reference/cli/#plan-a-run).
 
+**Local migration settings**
+
+Enable only the relaxations your local tests need in `fireemu.toml`:
+
+- `functions.passthroughEnv` (default `[]`): under `strict`, forwards named host environment variables (for example `["APP_MODE"]`) into Functions before dotenv files are loaded. Reserved names and credential variables are rejected.
+- `functions.allowLocalhostOrigins` (default `false`): under `strict`, admits HTTP and HTTPS origins on `localhost`, `127.0.0.1`, and `[::1]` in Node Functions CORS allowlists.
+- `auth.allowCrossProjectIdTokens` (default `false`): for cross-project tests only; lets Firestore, Storage, and Realtime Database Security Rules validate an ID token against the project in the token's audience even when it differs from the target project.
+
+**Recording missing Firestore indexes**
+
+Under `strict`, a query missing a composite index fails with `FAILED_PRECONDITION`, and `fireemu exec` prints the rejected query count (including repeats) on exit. To collect those definitions in one pass, rerun in recording mode:
+
+```sh
+fireemu exec --profile strict --write-missing-indexes -- npm test
+```
+
+Recording mode lets those queries run and merges the missing definitions into the configured index file (falling back to `firestore.indexes.json`). Pass `--write-missing-indexes=path/to/indexes.json` to target a specific database's file. Review the diff and rerun without the flag to verify under normal `strict` enforcement; recording never deploys indexes to Firebase.
+
 ## Generate a reference file
 
 `fireemu init --reference` also writes `fireemu.reference.toml`, a commented reference generated from the schema. With an existing `fireemu.json`, it writes `fireemu.reference.jsonc` instead, so the reference keys match your configuration format. Fireemu never loads this file.
@@ -142,7 +160,7 @@ Fireemu validates against its bundled schema and does not fetch the annotation U
 
 TOML files use the same JSON Schema, validation and defaults as JSON files.
 
-- Start a file with `#:schema https://raw.githubusercontent.com/fireemu/fireemu/v0.64.0/spec/config/fireemu.schema.json` (`v0.64.0` is an example; use the tag of the version you run) to select the schema in Taplo or Even Better TOML.
+- Start a file with `#:schema https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0/spec/config/fireemu.schema.json` (`v1.0.0` is an example; use the tag of the version you run) to select the schema in Taplo or Even Better TOML.
 - Quote timestamp values. TOML datetimes are refused with the key name because the schema has no datetime type.
 
 TOML has no `null`. For every nullable setting below, omit the key in its containing table; for nullable array items, omit the item. Keep the containing table or array when its presence is intentional. Empty arrays and empty tables retain their existing meaning.

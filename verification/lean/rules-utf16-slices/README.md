@@ -10,6 +10,6 @@ The guarded proofs cover the asymmetric empty-range rule, full-range identity, e
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-rules/tests/fixtures/lean-rules-utf16-slices.corpus
+lake exe corpus > lean-rules-utf16-slices.corpus
 cargo test -p fireemu-core-rules --test rules_utf16_slices_lean_corpus
 ```

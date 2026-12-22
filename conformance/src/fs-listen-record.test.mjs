@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { tempDir } from "./test-tmpdir.mjs";
@@ -827,27 +827,19 @@ const fakeGit =
     if (value instanceof Error) throw value;
     return value;
   };
-const SOURCES = "crates Cargo.toml Cargo.lock rust-toolchain.toml .cargo";
-const NOT_TEST_ONLY = [
-  ":(exclude,glob)crates/*/tests/**",
-  ":(exclude,glob)crates/*/benches/**",
-  ":(exclude,glob)crates/*/examples/**",
-  ":(exclude,glob)crates/*/proptest-regressions/**",
-].join(" ");
+const SOURCES = "engine/Makefile engine/native";
 const LS_TREE = [
-  "100644 blob aaa111\tCargo.lock",
-  "100644 blob bbb222\tCargo.toml",
-  "100644 blob ccc333\tcrates/x/src/lib.rs",
-  "100644 blob ddd444\tcrates/x/tests/it.rs",
+  "100644 blob aaa111\tengine/Makefile",
+  "100644 blob bbb222\tengine/native/io/femu_server.h",
 ].join("\n");
 const GIT = {
   "rev-parse HEAD": "abc123",
   [`ls-tree -r HEAD -- ${SOURCES}`]: LS_TREE,
-  [`status --porcelain -- ${SOURCES} ${NOT_TEST_ONLY}`]: "",
-  [`log -1 --format=%ct -- ${SOURCES} ${NOT_TEST_ONLY}`]: "1000",
+  [`status --porcelain -- ${SOURCES}`]: "",
+  [`log -1 --format=%ct -- ${SOURCES}`]: "1000",
 };
 
-test("localProvenance binds a binary to the inputs of its build: the commit, the tree of crates, the lock file, whether they are clean, and whether the binary is newer than their last change", async () => {
+test("localProvenance binds a binary to the inputs of its build: the commit, the native tree, an optional legacy lock file, whether they are clean, and whether the binary is newer than their last change", async () => {
   const bytes = { "/b/fireemu": Buffer.from("binary bytes"), "/r/Cargo.lock": Buffer.from("lock") };
   const sha = (buffer) => createHashHex(buffer);
   const read = [];
@@ -884,7 +876,7 @@ test("localProvenance binds a binary to the inputs of its build: the commit, the
     readBytes: async (path) => bytes[path],
     git: fakeGit({
       ...GIT,
-      [`status --porcelain -- ${SOURCES} ${NOT_TEST_ONLY}`]: " M crates/x/src/lib.rs",
+      [`status --porcelain -- ${SOURCES}`]: " M engine/native/io/femu_server.h",
     }),
     mtimeSecondsOf: async () => 999,
   });
@@ -974,11 +966,7 @@ test("localProvenance asks the real git of this tree for the same answers the co
           "-r",
           "HEAD",
           "--",
-          "crates",
-          "Cargo.toml",
-          "Cargo.lock",
-          "rust-toolchain.toml",
-          ".cargo",
+          ...SOURCES.split(" "),
         ],
         { cwd: root },
       )
@@ -990,25 +978,25 @@ test("localProvenance asks the real git of this tree for the same answers the co
   }
 });
 
-test("localProvenance with its own defaults reads the binary, the lock file of this tree and the modification time exactly", async () => {
+test("localProvenance with its own defaults reads the binary, no legacy lock file and the modification time exactly", async () => {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const root = new URL("../../", import.meta.url).pathname;
   const dir = tempDir("provenance-defaults-");
   const binary = join(dir, "fireemu");
   writeFileSync(binary, "binary bytes");
-  const lock = join(root, "Cargo.lock");
+
   const defaults = await localProvenance({ target: "local", binaryPath: binary });
   assert.equal(defaults.binarySha256, createHashHex("binary bytes"));
   assert.equal(
     defaults.buildInputs.cargoLockSha256,
-    existsSync(lock) ? createHashHex(readFileSync(lock)) : null,
+    null,
   );
   let changedAt = null;
   try {
     const out = await promisify(execFile)(
       "git",
-      ["log", "-1", "--format=%ct", "--", ...SOURCES.split(" "), ...NOT_TEST_ONLY.split(" ")],
+      ["log", "-1", "--format=%ct", "--", ...SOURCES.split(" ")],
       { cwd: root },
     );
     changedAt = Number(out.stdout.trim());

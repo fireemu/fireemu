@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Identity: duplicate, distinct, case
+Account: new, overwrite
+Position: adjacent, separated

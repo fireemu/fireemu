@@ -1,0 +1,6 @@
+Profile: strict, emulator
+Runtime: Disabled, Enabled
+Target: Owned, Peer, Gone, Absent, Default, Encoded, Nested, Empty
+Scope: Omitted, All, Runnable, Invalid
+Broker: Omitted, Yes, No, Invalid
+Compact: Omitted, Yes, No, Invalid

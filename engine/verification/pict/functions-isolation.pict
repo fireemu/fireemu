@@ -1,0 +1,6 @@
+# pict-order: 4
+Profile: emulator, strict
+ProductionExact: implicit, enabled
+Isolation: implicit, codebase, function
+Exports: flat, nested
+IF [Profile] = "emulator" THEN [ProductionExact] = "implicit";

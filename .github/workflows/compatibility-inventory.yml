@@ -111,10 +111,14 @@ jobs:
           persist-credentials: false
       - name: Install uv
         run: python3 -m pip install uv==0.11.28
+      # The check compares the pinned digests of the archived Rust evidence with this commit, and
+      # the closure contracts read the archived fixtures from it.
+      - name: Fetch the archived Rust implementation (legacy/rust-v0)
+        run: git fetch --no-tags --depth=1 origin "$(jq -er .legacyRust.commit spec/compatibility/closure/record-digests.json)"
       - name: Check cited records and the shard plan
         run: |
           uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-inventory/closure_records.py --check
-          uv run --project tools/compat-inventory --locked --python 3.12 -m pytest tools/compat-inventory/test_closure_records.py tools/compat-inventory/test_broad_shards.py -q
+          uv run --project tools/compat-inventory --locked --python 3.12 -m pytest tools/compat-inventory/test_closure_records.py tools/compat-inventory/test_broad_shards.py tools/compat-inventory/test_legacy_rust.py -q
           uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-inventory/broad_shards.py --shards 7
       - uses: pnpm/action-setup@v4.3.0
         with:
@@ -122,40 +126,30 @@ jobs:
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
+          cache: pnpm
+          cache-dependency-path: conformance/pnpm-lock.yaml
       - name: Run the closure contracts
         run: |
           pnpm -C conformance install --frozen-lockfile
           node --test conformance/src/*-closure.test.mjs
 
   feature-inventory-integrity:
+    # The published capability list and the site data derived from it, the register that justifies every
+    # documented divergence, and the pinned claims of the evidence policy.
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - name: Install the repository-pinned Rust toolchain
-        run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: actions/setup-node@v4.4.0
         with:
-          key: compatibility-inventory
-      - name: Validate requirement references and generated feature tables
-        run: cargo run --locked -p compat-check
-      - name: Test the feature inventory integrity gate
-        run: cargo test --locked -p compat-check
-      - name: Test current update field authorization and maximum boundary
-        run: |
-          cargo test --locked -p fireemu-adapter-http --test identity_toolkit admin_fields
-          cargo test --locked -p fireemu-adapter-http --test identity_toolkit password_maximum_update
-          cargo test --locked -p fireemu-adapter-http --test identity_toolkit disabled_account_preserves
-          cargo test --locked -p fireemu-core-auth --test jwt disabled_user
-          cargo test --locked -p fireemu-core-auth deleted_refresh
-          cargo test --locked -p fireemu-adapter-http --test identity_toolkit deleted_account_credentials
-          cargo test --locked -p fireemu-adapter-http --test identity_toolkit lookup_authorization
-          cargo test --locked -p fireemu-adapter-http --test auth_flows oob_authorization
-          cargo test --locked -p fireemu-adapter-http --test auth_flows two_party
-          cargo test --locked -p fireemu-adapter-http --test auth_flows pending_retry
-          cargo test --locked -p fireemu-core-auth --test mfa pending_retry
+          node-version: 24
+      - name: Validate the capability list and the site data read from it
+        run: node --test site/src/data/*.test.mjs
+      - name: Validate the divergence register against its recorded fixtures
+        run: node --test conformance/src/divergence-authority.test.mjs
+
   offline-acquisition-integrity:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -272,9 +266,8 @@ jobs:
             uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-inventory/production_denominator.py --check
           fi
           uv run --project tools/compat-inventory --locked --python 3.12 -m pytest tools/compat-inventory/test_production_denominator_v2.py -q
-          uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-inventory/production_denominator_v2.py --check
-          uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-inventory/production_denominator_v2_auth_time.py --check
-          uv run --project tools/compat-inventory --locked --python 3.12 -m pytest tools/compat-inventory/test_mutation_cargo.py -q
+          uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-inventory/denominator_v2.py --check
+          uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-inventory/denominator_v2.py --check --auth-time
       - name: Check broad catalog and batch adapter
         run: |
           uv run --project tools/compat-inventory --locked --python 3.12 tools/compat-broad/broad.py --check-catalog

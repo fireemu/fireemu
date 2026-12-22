@@ -1,0 +1,14 @@
+# Firestore value order: pairs of values for diff-oracle order-fuzz --pict (each row gives 20 pairs, both orders,
+# compared with the reference's canonical_cmp). TypeA and TypeB are the kinds of the two values; Nearness says
+# whether B is generated on its own, is A changed a little (one ulp, one character, one element, an integer and its
+# equal double), or is A itself; Depth bounds the nesting of arrays and maps.
+# pict-order: 2
+TypeA: Null, Boolean, Integer, Double, Timestamp, String, Bytes, Reference, GeoPoint, Vector, Array, Map
+TypeB: Null, Boolean, Integer, Double, Timestamp, String, Bytes, Reference, GeoPoint, Vector, Array, Map
+Nearness: independent, nudged, same
+Depth: 0, 1, 2, 3
+
+# A changed or repeated value keeps A's kind as the row names it.
+IF [Nearness] <> "independent" THEN [TypeB] = [TypeA];
+# An array or a map at depth 0 holds nothing.
+IF [Depth] = 0 THEN [TypeA] NOT IN {"Array", "Map"} AND [TypeB] NOT IN {"Array", "Map"};

@@ -1,0 +1,7 @@
+Existing	Reference	Force	Profile
+empty	off	off	default
+empty	on	off	default
+toml	on	off	default
+json	on	off	default
+link	off	on	default
+reference	on	off	default

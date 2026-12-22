@@ -1,0 +1,3 @@
+Boundary: short, max, over, absent
+Body: complete, empty, unclosed, no_parts, unnamed, unnamed_second
+Eol: crlf, lf

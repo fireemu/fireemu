@@ -1,0 +1,6 @@
+Profile	Filter	Scope	Origin
+emulator	all	default	defaults
+strict	all	default	direct
+strict	explicit	appcheck	shadow
+exact	changed	all	overlay
+strict	changed	storage	direct

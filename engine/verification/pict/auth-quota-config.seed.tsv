@@ -1,0 +1,7 @@
+Profile	Quota	SimMode
+emulator	unset	unset
+strict	unset	unset
+strict	empty	observe
+strict	null_cfg	off
+strict	active	enforce
+emulator	active	observe

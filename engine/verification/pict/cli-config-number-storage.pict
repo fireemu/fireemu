@@ -1,0 +1,4 @@
+Size: maxStoredBytes, maxObjectBytes, bufferedBodyBudgetBytes, spillObjectBytes
+Other: defaultBucket, buckets, publicBuckets, signedUrlKeys, cors, undeclaredBuckets, rules, unknown
+Value: zero, negative, string
+Layout: sizeFirst, sizeLast, toml

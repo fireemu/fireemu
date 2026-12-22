@@ -1,0 +1,6 @@
+Route: redirects, rewrites, ignore, headers
+Fault: compile, scratch, pattern, glob, source, destination, key, value
+Later: yes, no
+IF [Fault] = "destination" THEN [Route] IN {"redirects", "rewrites"};
+IF [Fault] IN {"key", "value"} THEN [Route] = "headers";
+IF [Fault] IN {"glob", "source"} THEN [Route] <> "ignore";

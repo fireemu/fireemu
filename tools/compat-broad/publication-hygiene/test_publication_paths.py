@@ -26,21 +26,6 @@ ALLOWLIST = {
         "conformance/dataconnect/fixtures/provenance.json. The match is the "
         "container-internal XDG_CONFIG_HOME under /work, not a personal path."
     ),
-    "tools/compat-explain-reference/test_evaluate.py": (
-        "Digest-bound: its sha256 is pinned in "
-        "spec/compatibility/broad-runs/query-explain-reference-evaluator-v2.json "
-        "and listed in tools/compat-explain-reference/evaluate.py SOURCE_FILES. "
-        "The anchor also replays the bytes out of a pinned source commit, so an "
-        "edit requires re-running the evaluator against the private saved "
-        "collection and republishing both the v2 and v3 anchors."
-    ),
-    "tools/compat-explain-reference-v3/test_evaluate_v3.py": (
-        "Digest-bound: its sha256 is pinned in "
-        "spec/compatibility/broad-runs/query-explain-reference-evaluator-v3.json "
-        "and listed in tools/compat-explain-reference-v3/evaluate.py "
-        "SOURCE_FILES, which also replays the bytes out of a pinned source "
-        "commit. Same regeneration path as the v2 evaluator test."
-    ),
     "tools/compat-broad/fs-listen-resume/test_o6_listen_sdk_local_shadow.py": (
         "The prefixes appear inside that lane's own assertions that its shadow "
         "evidence carries no absolute paths."

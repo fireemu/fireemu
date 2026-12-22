@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Listener: dedicated, shared
+Spill: off, on
+Target: upload, object
+Id: missing, empty, unknown, active

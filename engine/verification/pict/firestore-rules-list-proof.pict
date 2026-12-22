@@ -1,0 +1,12 @@
+# The proof of a `list` rule from the filters of the query (test_strict_firestore_7_list_proof_pairs).
+# Op:   the filter on the ruled field; Two and Any hold "a" and "b", Outside holds "x" and "y", Below is `< "c"`.
+# Rule: what the condition asks of that field (Is "a", OneOf "a" and "b", Holds "a", HoldsAny of "a" and "b", UpTo "m", Not "x", NoneOf "x" and "y").
+# Nest: the filter alone, beside an equality on another field, beside an OR of two of them, or as one branch of an OR.
+Op:      None, Equal, One, Two, Contains, Any, Below, Unequal, Outside
+Rule:    Is, OneOf, Holds, HoldsAny, UpTo, Not, NoneOf
+Path:    Top, Nested, Caller
+Nest:    Alone, And, AndOr, Or
+Profile: Strict, Emulator
+
+# `not-in` beside an OR is an invalid query.
+IF [Op] = "Outside" THEN [Nest] IN {"Alone", "And"};

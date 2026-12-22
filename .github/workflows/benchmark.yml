@@ -7,7 +7,7 @@ on:
       baseline_commit:
         type: string
         default: ''
-        description: Optional full lowercase 40-hex ancestor commit in this repository; empty compares with official
+        description: Optional full lowercase 40-hex ancestor commit with the C11 engine; empty compares with official
       tier:
         type: choice
         options: [smoke, standard, extended]
@@ -55,10 +55,6 @@ jobs:
       matrix:
         role: ${{ fromJSON(inputs.baseline_commit != '' && '["candidate","baseline"]' || '["candidate"]') }}
     env:
-      RUSTC_WRAPPER: ''
-      RUSTUP_TOOLCHAIN: '1.100.0'
-      CARGO_TARGET_DIR: target/benchmark
-      RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=/home/runner/.cargo=/cargo -D warnings
       SOURCE_DATE_EPOCH: '0'
     steps:
       - uses: actions/checkout@v4.4.0
@@ -87,10 +83,6 @@ jobs:
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: '1.100.0' # Keep in sync with rust-toolchain.toml.
-          targets: x86_64-unknown-linux-musl
       - name: Build release-equivalent UI assets and optimized daemon (not timed)
         env:
           BUILD_COMMIT: ${{ matrix.role == 'baseline' && inputs.baseline_commit || github.sha }}
@@ -99,12 +91,15 @@ jobs:
           pnpm -C ui build
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          cargo build --release --locked -p fireemu --target x86_64-unknown-linux-musl
           mkdir -p bench-bin
-          cp target/benchmark/x86_64-unknown-linux-musl/release/fireemu bench-bin/fireemu
+          if [ ! -f scripts/build-engine.sh ]; then
+            echo "$BUILD_COMMIT predates the C11 engine and cannot be a baseline" >&2
+            exit 1
+          fi
+          bash scripts/build-engine.sh --platform linux-x64 --ui-dist ui/dist --out bench-bin/fireemu
+          { echo "engine=c11"; musl-gcc --version | head -n 1; } > bench-bin/toolchain.txt
           git rev-parse HEAD > bench-bin/commit.txt
           test "$(cat bench-bin/commit.txt)" = "$BUILD_COMMIT"
-          rustc --version --verbose > bench-bin/toolchain.txt
           node --version >> bench-bin/toolchain.txt
           pnpm --version >> bench-bin/toolchain.txt
           printf '%s\n' "source_commit=$BUILD_COMMIT" "target=x86_64-unknown-linux-musl" "profile=release" > bench-bin/build.txt

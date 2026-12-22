@@ -1,0 +1,6 @@
+Field: httpPort, deletedDatabaseIdCooldownSeconds, maxObjectBytes, taskDispatchDeadlineSeconds, maxGlobalConcurrency, pushMinimumRedeliveryIntervalMillis, tokenTtlSeconds, maxStoredBytes, spillObjectBytes
+Value: minimum, maximum, below, above, zero, negativeZero, negativeZeroFloat, wholeFloat, fraction, exponent, string, unsigned
+Format: json, toml
+Profile: default, emulator, exact
+IF [Format] = "toml" THEN [Value] IN {"minimum", "maximum", "below", "above", "zero", "negativeZero", "string"};
+IF [Format] = "toml" AND [Field] IN {"maxGlobalConcurrency", "maxStoredBytes", "spillObjectBytes"} THEN [Value] NOT IN {"maximum", "above"};

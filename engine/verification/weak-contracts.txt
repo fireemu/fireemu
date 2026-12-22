@@ -1,0 +1,7 @@
+# Registered PAL kernels whose contract promises the caller nothing (no _ensures, only true, only a constant bound on the result).
+# Proved only memory-safe. Only shrinks: state what the result means, then run scripts/check-proved-c.py --prune.
+native/services/femu_fs_managed_export.h	femu_fs_managed_output_name_local
+native/services/femu_fs_managed_export.h	femu_fs_managed_parse_gcs
+native/services/femu_fs_managed_export.h	femu_leveldb_mask_crc
+native/services/femu_fs_rest_json_syntax.h	femu_fs_json_bare_letter
+native/services/femu_fs_rest_json_syntax.h	femu_fs_json_digit

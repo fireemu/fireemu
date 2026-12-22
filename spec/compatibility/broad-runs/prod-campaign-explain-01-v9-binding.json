@@ -10,9 +10,9 @@
   },
   "indeterminateOnIncompleteLifecycle": true,
   "kind": "production-campaign-explain-01-comparison-v3",
-  "manifestDigest": "0685c1fcf03dfb9af37013cbfb16470e13376fc111382cdfdebd74aca3aa6b96",
+  "manifestDigest": "f1e8af6bfe59738e51df185e75d30ec00e60d1671dabceb3cee52056efdf2139",
   "normalization": "shared-campaign-typed-json-v2",
-  "observerSha256": "fbe0fc272778b71f287c7f67a79acacaf5191fd79e1f44140b701cf592020645",
+  "observerSha256": "ac0379e8c67549dfe1200211bc378d4a17db56fa5df703f9ff3f682af2f1119d",
   "requireSameObserver": true,
   "retainMismatch": true
 }

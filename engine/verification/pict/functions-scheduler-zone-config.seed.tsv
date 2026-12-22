@@ -1,0 +1,9 @@
+Profile	Source	Generation	Zone	Default
+strict	sdk	v1	implicit	Europe/Paris
+strict	sdk	v1	absent	UTC
+strict	manifest	v1	implicit	Europe/Paris
+strict	manifest	v2	absent	UTC
+emulator	sdk	v2	implicit	Europe/Paris
+emulator	manifest	v1	absent	Europe/Paris
+emulator	sdk	v1	utc	Europe/Paris
+strict	manifest	v2	named	UTC

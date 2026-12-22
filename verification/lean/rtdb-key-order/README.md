@@ -12,7 +12,7 @@ From this directory, build the proofs and generate the corpus.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-database/tests/fixtures/lean-rtdb-key-order.corpus
+lake exe corpus > ../../../engine/test/data/rtdb/lean-rtdb-key-order.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-database --test rtdb_key_order_lean_corpus`.

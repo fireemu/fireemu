@@ -18,17 +18,12 @@ jobs:
     timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-      CARGO_BUILD_JOBS: '2'
-      RUSTC_WRAPPER: ''
       CI: 'true'
       JAVA_TOOL_OPTIONS: -Xmx512m
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: '24.14.0'
@@ -48,13 +43,14 @@ jobs:
           python3 -m unittest test_run.py
           npm ci --ignore-scripts --cache .cache/npm
       - name: Build this commit's fireemu
-        run: cargo build --locked -p fireemu
+        run: |
+          scripts/build-engine.sh --out build/fireemu --jobs 2
       - name: Apple SDK against fireemu
         id: fireemu
         continue-on-error: true
         working-directory: tools/sdk-smoke-swift
         run: |
-          ../../target/debug/fireemu exec --project demo-app --no-config-discovery --firebase-json firebase.json --only auth,firestore,storage,database --firestore-port 0 --http-port 0 --storage-port 0 --database-port 0 --hub-port 0 --logging-port 0 --log-verbosity silent -- python3 run.py --binary .build/debug/sdk-smoke-swift --output logs/fireemu
+          ../../build/fireemu exec --project demo-app --no-config-discovery --firebase-json firebase.json --only auth,firestore,storage,database --firestore-port 0 --http-port 0 --storage-port 0 --database-port 0 --hub-port 0 --logging-port 0 --log-verbosity silent -- python3 run.py --binary .build/debug/sdk-smoke-swift --output logs/fireemu
       - name: Same Apple SDK against pinned official emulators
         id: official
         continue-on-error: true

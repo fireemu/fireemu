@@ -1,0 +1,6 @@
+Source: flag, linked, override, configOnly, bare
+Project: omitted, named, literal, default
+Mapping: absent, empty, valid, self, invalidProjects, invalidSelected, invalidUnused, malformed
+Service: auth, firestore, storage, authStorage, pubsub
+Canonical: absent, set, nonString
+IF [Source] = "bare" THEN [Canonical] = "absent";

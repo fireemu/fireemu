@@ -1,0 +1,377 @@
+[
+  {
+    "difference": [
+      28,
+      "original",
+      "canonical",
+      "6835c0cd7e63f2e34becade43beee99335c68c1455488da5b320cf13dc0a0ed5"
+    ],
+    "reason": "google-cloud-storage 3.4.1 (googleapis/python-storage@5ee391db2b2a9ffe92113359333151803acea259, google/cloud/storage/blob.py:623-634 and _signing.py:609-627) puts the bucket in the virtual host and signs /test-object. The fixture URL, signed digest and RSA signature agree. Only expectedCanonicalRequest incorrectly repeats /test-bucket in the path."
+  },
+  {
+    "difference": [
+      28,
+      "reordered",
+      "canonical",
+      "6835c0cd7e63f2e34becade43beee99335c68c1455488da5b320cf13dc0a0ed5"
+    ],
+    "reason": "google-cloud-storage 3.4.1 (googleapis/python-storage@5ee391db2b2a9ffe92113359333151803acea259, google/cloud/storage/blob.py:623-634 and _signing.py:609-627) puts the bucket in the virtual host and signs /test-object. The fixture URL, signed digest and RSA signature agree. Only expectedCanonicalRequest incorrectly repeats /test-bucket in the path."
+  },
+  {
+    "http1": "head-open",
+    "c": "incomplete",
+    "rust": "refuse",
+    "inputs": ["mutant:1007", "mutant:1009", "mutant:1052", "mutant:1062", "mutant:1090", "mutant:1110", "mutant:1130", "mutant:1161", "mutant:1193", "mutant:1198", "mutant:1230", "mutant:1238", "mutant:124", "mutant:1251", "mutant:1265", "mutant:1276", "mutant:1290", "mutant:1292", "mutant:133", "mutant:1335", "mutant:1362", "mutant:1377", "mutant:1400", "mutant:1401", "mutant:1408", "mutant:1420", "mutant:1425", "mutant:145", "mutant:1486", "mutant:1490", "mutant:1514", "mutant:1519", "mutant:1569", "mutant:160", "mutant:1626", "mutant:1648", "mutant:1668", "mutant:1706", "mutant:1714", "mutant:1717", "mutant:1772", "mutant:1820", "mutant:1865", "mutant:1898", "mutant:1908", "mutant:1991", "mutant:2008", "mutant:202", "mutant:2021", "mutant:2058", "mutant:2072", "mutant:2140", "mutant:2159", "mutant:2220", "mutant:2232", "mutant:2253", "mutant:2256", "mutant:2268", "mutant:2274", "mutant:2329", "mutant:2333", "mutant:2366", "mutant:2399", "mutant:2413", "mutant:2422", "mutant:2556", "mutant:2615", "mutant:2617", "mutant:2655", "mutant:2700", "mutant:2795", "mutant:2822", "mutant:2831", "mutant:2834", "mutant:2846", "mutant:2864", "mutant:2901", "mutant:2986", "mutant:3053", "mutant:3058", "mutant:3151", "mutant:3212", "mutant:3221", "mutant:3255", "mutant:33", "mutant:3329", "mutant:3332", "mutant:3369", "mutant:3494", "mutant:3521", "mutant:3564", "mutant:3597", "mutant:360", "mutant:3630", "mutant:3637", "mutant:3656", "mutant:3688", "mutant:3697", "mutant:3726", "mutant:3822", "mutant:3857", "mutant:3904", "mutant:3980", "mutant:3984", "mutant:401", "mutant:4021", "mutant:404", "mutant:4058", "mutant:407", "mutant:4085", "mutant:4131", "mutant:4134", "mutant:4139", "mutant:4153", "mutant:4154", "mutant:4186", "mutant:4262", "mutant:427", "mutant:4382", "mutant:4388", "mutant:4401", "mutant:4405", "mutant:4428", "mutant:4457", "mutant:4487", "mutant:450", "mutant:4503", "mutant:451", "mutant:4514", "mutant:4519", "mutant:4524", "mutant:453", "mutant:4536", "mutant:4550", "mutant:4588", "mutant:46", "mutant:4603", "mutant:4615", "mutant:465", "mutant:4676", "mutant:4688", "mutant:47", "mutant:4782", "mutant:4785", "mutant:4811", "mutant:4832", "mutant:4865", "mutant:4875", "mutant:4878", "mutant:4899", "mutant:4929", "mutant:4943", "mutant:4961", "mutant:5019", "mutant:5031", "mutant:5080", "mutant:5090", "mutant:5111", "mutant:5118", "mutant:5119", "mutant:5127", "mutant:5137", "mutant:5155", "mutant:5160", "mutant:5176", "mutant:5190", "mutant:5259", "mutant:5287", "mutant:5292", "mutant:5320", "mutant:5338", "mutant:5339", "mutant:5355", "mutant:5379", "mutant:5406", "mutant:544", "mutant:5533", "mutant:5582", "mutant:5595", "mutant:5601", "mutant:5636", "mutant:5638", "mutant:5665", "mutant:5717", "mutant:572", "mutant:5729", "mutant:5732", "mutant:5759", "mutant:5780", "mutant:5925", "mutant:5971", "mutant:5992", "mutant:623", "mutant:655", "mutant:672", "mutant:709", "mutant:722", "mutant:726", "mutant:793", "mutant:809", "mutant:814", "mutant:819", "mutant:82", "mutant:84", "mutant:851", "mutant:883", "mutant:904", "mutant:921", "mutant:922", "mutant:925", "mutant:97", "mutant:980", "mutant:981", "mutant:993", "named:open-head-bad-method"],
+    "reason": "The head is not complete. httparse refuses an invalid prefix as soon as it sees it; the product judges the head once it has all of it (bounded by 32 KiB and the header read timeout). RFC 9112 leaves when to refuse to the recipient."
+  },
+  {
+    "http1": "bare-lf",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["llhttp:invalid:Missing CR between headers", "mutant:113", "mutant:1192", "mutant:1245", "mutant:1329", "mutant:1343", "mutant:1393", "mutant:1433", "mutant:1449", "mutant:1503", "mutant:1515", "mutant:1530", "mutant:1701", "mutant:1768", "mutant:1881", "mutant:1903", "mutant:2040", "mutant:2084", "mutant:2147", "mutant:2176", "mutant:2230", "mutant:2396", "mutant:2441", "mutant:2449", "mutant:2624", "mutant:2661", "mutant:278", "mutant:2932", "mutant:3011", "mutant:3085", "mutant:3089", "mutant:3190", "mutant:3232", "mutant:3345", "mutant:3422", "mutant:3441", "mutant:3447", "mutant:3495", "mutant:3518", "mutant:3530", "mutant:3542", "mutant:3658", "mutant:3675", "mutant:3689", "mutant:3897", "mutant:4010", "mutant:4078", "mutant:4181", "mutant:420", "mutant:4237", "mutant:4273", "mutant:4380", "mutant:4383", "mutant:4485", "mutant:4491", "mutant:4580", "mutant:4606", "mutant:4730", "mutant:4733", "mutant:4834", "mutant:4905", "mutant:4983", "mutant:5001", "mutant:5041", "mutant:5236", "mutant:5362", "mutant:5400", "mutant:5421", "mutant:5464", "mutant:5479", "mutant:5551", "mutant:556", "mutant:5567", "mutant:5616", "mutant:5656", "mutant:5691", "mutant:5722", "mutant:5758", "mutant:5787", "mutant:5882", "mutant:601", "mutant:747", "mutant:91", "mutant:961", "named:bare-lf-all", "named:bare-lf-end", "named:bare-lf-field", "named:bare-lf-line", "named:leading-lf", "pict:one_zero,none,na,na,na,na,na,bare_lf"],
+    "reason": "RFC 9112 section 2.2: a recipient MAY take a bare LF as a line end. The product refuses it, as llhttp's strict mode does; httparse takes it."
+  },
+  {
+    "http1": "bare-lf",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["llhttp:invalid:Empty headers separated by LF", "llhttp:invalid:Headers separated by LF", "mutant:10", "mutant:1336", "mutant:2394", "mutant:2600", "mutant:2741", "mutant:3059", "mutant:3699", "mutant:3978", "mutant:4047", "mutant:468", "mutant:5240", "mutant:5689", "mutant:5834", "mutant:604", "named:bare-lf-end-incomplete", "named:chunk-end-lf", "named:chunk-trailer-lf"],
+    "reason": "RFC 9112 section 2.2 lets a recipient take or refuse a bare LF, not wait on it. hyper refuses a bare LF after a chunk size or chunk data but waits forever on one in the trailer section (Rust issue 2026-12-15-http1-framing-chunk-lines); it also waits on a bare LF in an unfinished head, where the product refuses at once."
+  },
+  {
+    "http1": "cl-duplicate",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["mutant:1038", "mutant:1099", "mutant:1172", "mutant:1331", "mutant:1367", "mutant:1383", "mutant:1450", "mutant:1992", "mutant:2032", "mutant:2344", "mutant:2381", "mutant:246", "mutant:2480", "mutant:2549", "mutant:2669", "mutant:2679", "mutant:2912", "mutant:2943", "mutant:2947", "mutant:3005", "mutant:305", "mutant:3285", "mutant:3617", "mutant:3661", "mutant:4125", "mutant:4142", "mutant:4187", "mutant:4332", "mutant:4368", "mutant:439", "mutant:4437", "mutant:4548", "mutant:4641", "mutant:4686", "mutant:4824", "mutant:4868", "mutant:4896", "mutant:4932", "mutant:4987", "mutant:5247", "mutant:5460", "mutant:5604", "mutant:5684", "mutant:5719", "mutant:5861", "mutant:5867", "mutant:5922", "mutant:684", "mutant:720", "mutant:745", "mutant:804", "mutant:820", "mutant:847", "named:cl-dup-same", "named:cl-dup-zeros", "pict:one_one,length,dup_same,na,na,na,na,crlf"],
+    "reason": "RFC 9110 section 8.6: a recipient MAY take repeated identical Content-Length fields as one, or refuse them. The product refuses; hyper takes them."
+  },
+  {
+    "http1": "chunk-ext",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["llhttp:transfer-encoding:No extension after semicolon", "llhttp:transfer-encoding:Space after chunk header", "mutant:1169", "mutant:3612", "mutant:4097", "mutant:4173", "mutant:4221", "mutant:4818", "mutant:5021", "named:chunk-ext-bad-name", "named:chunk-ext-bad-value", "named:chunk-ext-ctl", "named:chunk-ext-empty", "named:chunk-ext-empty-name", "named:chunk-ext-empty-value", "named:chunk-ext-nul", "named:chunk-ext-quoted-bad-escape", "named:chunk-ext-quoted-ctl", "named:chunk-ext-trailing-ws", "named:chunk-ext-two-values", "named:chunk-ext-unterminated", "named:chunk-size-trailing-space", "named:chunk-size-trailing-tab"],
+    "reason": "RFC 9112 section 7.1.1 chunk-ext grammar (BWS \";\" BWS token [BWS \"=\" BWS token/quoted-string]). hyper skips extension bytes up to the CR without checking them and allows whitespace after the size (Rust issue 2026-12-15-http1-framing-chunk-lines)."
+  },
+  {
+    "http1": "chunk-ext",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["llhttp:transfer-encoding:Unbalanced chunk extensions quoting", "mutant:1055", "mutant:1346", "mutant:1372", "mutant:1413", "mutant:5113"],
+    "reason": "An invalid chunk extension the product refuses at once; hyper skips it and then waits for the rest of a body framed by the wrong size (same Rust issue as chunk-ext/accept)."
+  },
+  {
+    "http1": "te-chunked-twice",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["mutant:1406", "mutant:1835", "mutant:1861", "mutant:2088", "mutant:2495", "mutant:2837", "mutant:3583", "mutant:4155", "mutant:4407", "mutant:4431", "mutant:4951", "mutant:5437", "mutant:670", "named:te-double", "named:te-two-chunked-lines"],
+    "reason": "RFC 9112 section 7: chunked MUST NOT be applied more than once. hyper looks only at the last coding and decodes one layer, passing chunk framing on as content (Rust issue 2026-12-15-http1-framing-transfer-codings)."
+  },
+  {
+    "http1": "te-chunked-twice",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["mutant:1206", "mutant:1940", "named:open-te-twice"],
+    "reason": "As te-chunked-twice/accept, with the body cut short: the product refuses at the head, hyper waits for chunks."
+  },
+  {
+    "http1": "te-unknown-coding",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["mutant:2962", "named:te-custom", "named:te-gzip-chunked", "named:te-identity-chunked", "named:te-param-escaped-quote", "named:te-param-gzip", "named:te-param-quoted-comma", "named:te-two-lines", "pict:one_one,chunked,na,gzip_chunked,lower,none,none,crlf"],
+    "reason": "RFC 9112 section 6.1: a server SHOULD answer 501 to a transfer coding it does not understand. The product refuses (501); hyper strips the chunked layer and hands the still gzip-coded bytes to the service as the body (Rust issue 2026-12-15-http1-framing-transfer-codings)."
+  },
+  {
+    "http1": "te-syntax",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["named:te-bad-param"],
+    "reason": "RFC 9112 section 7 transfer-coding grammar: `gzip;` is not a coding. hyper checks only the last element."
+  },
+  {
+    "http1": "te-and-cl",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["mutant:1409", "mutant:2039", "mutant:2630", "mutant:3490", "mutant:389", "mutant:5057", "named:cl-te", "named:te-cl", "named:te-cl-bad", "pict:one_one,both,plain,chunked,lower,none,none,crlf"],
+    "reason": "RFC 9112 section 6.1: a server MAY reject a request with both Transfer-Encoding and Content-Length (and MUST close the connection after responding if it does not). The product rejects it; hyper frames the body by Transfer-Encoding."
+  },
+  {
+    "http1": "te-and-cl",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["mutant:2494", "mutant:5408", "named:open-te-cl"],
+    "reason": "As te-and-cl/accept, with the chunked body cut short."
+  },
+  {
+    "http1": "list-empty-element",
+    "c": "accept",
+    "rust": "refuse",
+    "inputs": ["named:te-commas", "named:te-trailing-comma", "pict:one_one,chunked,na,trailing_comma,lower,bws,one,crlf"],
+    "reason": "RFC 9110 section 5.6.1: a recipient MUST ignore empty list elements, so `chunked,` is `chunked`. hyper reads the element after the last comma, finds it empty and answers 400 (Rust issue 2026-12-15-http1-framing-transfer-codings)."
+  },
+  {
+    "http1": "list-empty-element",
+    "c": "incomplete",
+    "rust": "refuse",
+    "inputs": ["mutant:1159", "mutant:1550", "mutant:3580", "mutant:479", "named:open-te-empty-element"],
+    "reason": "As list-empty-element/accept: the product takes `chunked,` and waits for the chunks; hyper refuses the head."
+  },
+  {
+    "http1": "limit-body",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["mutant:0", "mutant:1478", "mutant:1482", "mutant:176", "mutant:244", "mutant:377", "mutant:3865", "mutant:5004", "mutant:558", "named:chunk-size-max", "named:cl-body-limit"],
+    "reason": "The comparison caps bodies at 16 MiB (the product's per-service limit); hyper has no cap and waits for the declared bytes."
+  },
+  {
+    "http1": "limit-fields",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["named:fields-100", "named:fields-65"],
+    "reason": "The product takes up to 64 field lines, hyper 100 (RFC 9112 leaves the limit to the server; 431)."
+  },
+  {
+    "http1": "limit-head",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["named:head-32769", "named:head-32770"],
+    "reason": "The product's head limit is 32 KiB, hyper's read buffer about 400 KiB (RFC 9112 leaves the limit to the server; 431)."
+  },
+  {
+    "http1": "limit-chunk-line",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["named:chunk-ext-long"],
+    "reason": "The product takes chunk-size lines up to 256 bytes, hyper up to 16 KiB of extensions in total."
+  },
+  {
+    "http1": "target-chars",
+    "c": "accept",
+    "rust": "refuse",
+    "inputs": ["llhttp:uri:Quotes in URI", "mutant:1956", "mutant:2014", "mutant:330", "mutant:5114", "named:target-backtick", "named:target-lt"],
+    "reason": "RFC 9112 section 3.2: a server SHOULD answer 400 to a request-target with invalid characters. The product takes the visible ASCII the official Realtime Database emulator takes (curl examples send raw quotes); Rust takes them only on the Database listener (TargetEscaper) and refuses `<`, `>` and the backtick in a path and `\"`, `<` and `>` in a query elsewhere."
+  },
+  {
+    "http1": "target-fragment",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["llhttp:transfer-encoding:POST with `chunked` as last transfer-encoding", "llhttp:transfer-encoding:POST with `chunked` as last transfer-encoding (multiple headers)", "llhttp:uri:Fragment in URI", "mutant:179", "mutant:3213", "mutant:3235", "mutant:4213", "mutant:4327", "mutant:5330", "named:absolute-fragment", "named:query-fragment", "named:target-fragment"],
+    "reason": "RFC 9112 section 3.2 excludes fragments. Reject with 400 to avoid routing a write to a different resource. Hyper accepts the request and removes the fragment."
+  },
+  {
+    "http1": "target-fragment",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["named:open-fragment"],
+    "reason": "The parser rejects a raw fragment before consuming the body (RFC 9112 section 3.2). Hyper drops it and waits for the remaining body bytes."
+  },
+  {
+    "http1": "target-fragment",
+    "c": "refuse",
+    "llhttp": "accept",
+    "inputs": ["llhttp:transfer-encoding:POST with `chunked` as last transfer-encoding", "llhttp:transfer-encoding:POST with `chunked` as last transfer-encoding (multiple headers)", "llhttp:uri:Fragment in URI"],
+    "reason": "RFC 9112 section 3.2 excludes fragments. Reject with 400 to avoid routing a write to a different resource. The llhttp corpus permits a raw fragment in a request target."
+  },
+  {
+    "http1": "target-fragment",
+    "c": "any",
+    "llhttp-rfc": "accept",
+    "inputs": ["llhttp:transfer-encoding:POST with `chunked` as last transfer-encoding", "llhttp:transfer-encoding:POST with `chunked` as last transfer-encoding (multiple headers)", "llhttp:uri:Fragment in URI"],
+    "reason": "RFC 9112 section 3.2 excludes fragments. Reject with 400 to avoid routing a write to a different resource. The llhttp corpus permits a raw fragment in a request target."
+  },
+  {
+    "http1": "target-chars",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["mutant:3398", "named:target-utf8"],
+    "reason": "The product refuses octets outside US-ASCII in the request-target as hyper does; here the request is refused for another reason the model records after the target (for example an unknown transfer coding)."
+  },
+  {
+    "http1": "authority-form",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["llhttp:method:CONNECT request", "llhttp:method:CONNECT request with CAPS", "llhttp:method:CONNECT with body", "llhttp:uri:Underscore in hostname", "named:target-authority"],
+    "reason": "CONNECT with an authority-form target: no fireemu listener is a proxy, so the product refuses (RFC 9110 section 9.3.6 allows 405/501); hyper passes it to the service."
+  },
+  {
+    "http1": "asterisk-form-method",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["llhttp:method:M-SEARCH request", "llhttp:method:PRI request HTTP2", "mutant:3145", "named:target-asterisk-get"],
+    "reason": "RFC 9112 section 3.2.4: the asterisk-form is only for OPTIONS; the product refuses it with other methods, hyper passes it on."
+  },
+  {
+    "http1": "target-form",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["mutant:2454", "mutant:3603", "mutant:4966", "named:target-word"],
+    "reason": "A request-target in none of the four forms (RFC 9112 section 3.2, SHOULD answer 400); the http crate takes some of them, such as `F`, as an authority."
+  },
+  {
+    "http1": "absolute-form-scheme",
+    "c": "refuse",
+    "rust": "accept",
+    "inputs": ["named:target-absolute-ftp"],
+    "reason": "An absolute-form target with a scheme other than http or https names a resource this server does not serve."
+  },
+  {
+    "http1": "head-open",
+    "c": "incomplete",
+    "llhttp": "refuse",
+    "inputs": ["llhttp:content-length:Error on `Content-Length` overflow", "llhttp:content-length:Error on duplicate `Content-Length`", "llhttp:invalid:Invalid HTTP version", "llhttp:invalid:Invalid space after start line"],
+    "reason": "The head is not complete. llhttp refuses an invalid prefix as soon as it sees it; the product judges the head once it has all of it."
+  },
+  {
+    "http1": "head-open",
+    "c": "any",
+    "llhttp-rfc": "refuse",
+    "inputs": ["llhttp:content-length:Error on `Content-Length` overflow", "llhttp:content-length:Error on duplicate `Content-Length`", "llhttp:invalid:Invalid HTTP version", "llhttp:invalid:Invalid space after start line"],
+    "reason": "The model allows only waiting for an incomplete head; llhttp may refuse early what is already visibly invalid there (version 5.6, a duplicate or overflowing Content-Length)."
+  },
+  {
+    "http1": "authority-form",
+    "c": "refuse",
+    "llhttp": "accept",
+    "inputs": ["llhttp:method:CONNECT request", "llhttp:method:CONNECT request with CAPS", "llhttp:method:CONNECT with body", "llhttp:uri:Underscore in hostname"],
+    "reason": "CONNECT is accepted by llhttp as a proxy request; no fireemu listener is a proxy."
+  },
+  {
+    "http1": "version-syntax",
+    "c": "refuse",
+    "llhttp": "accept",
+    "inputs": ["llhttp:method:ANNOUNCE request with RTSP", "llhttp:method:OPTIONS request with RTSP", "llhttp:method:SOURCE request with ICE"],
+    "reason": "llhttp also parses RTSP and ICE request lines; they are not HTTP/1.1 (RFC 9112 section 2.3)."
+  },
+  {
+    "http1": "version-syntax",
+    "c": "any",
+    "llhttp-rfc": "accept",
+    "inputs": ["llhttp:method:ANNOUNCE request with RTSP", "llhttp:method:OPTIONS request with RTSP", "llhttp:method:SOURCE request with ICE"],
+    "reason": "llhttp also parses RTSP and ICE request lines; they are not HTTP/1.1 (RFC 9112 section 2.3)."
+  },
+  {
+    "http1": "llhttp:invalid:Invalid method",
+    "c": "accept",
+    "llhttp": "refuse",
+    "inputs": ["llhttp:invalid:Invalid method"],
+    "reason": "llhttp knows a fixed list of methods; RFC 9110 section 9.1 makes any token a method (501 when not implemented is up to the service)."
+  },
+  {
+    "http1": "llhttp:invalid:Invalid method",
+    "c": "any",
+    "llhttp-rfc": "refuse",
+    "inputs": ["llhttp:invalid:Invalid method"],
+    "reason": "llhttp knows a fixed list of methods; RFC 9110 section 9.1 makes any token a method."
+  },
+  {
+    "http1": "llhttp:invalid:HTTP protocol and ANNOUNCE method",
+    "c": "accept",
+    "llhttp": "refuse",
+    "inputs": ["llhttp:invalid:HTTP protocol and ANNOUNCE method"],
+    "reason": "llhttp ties ANNOUNCE to RTSP; for HTTP it is an extension method like any token (RFC 9110 section 9.1)."
+  },
+  {
+    "http1": "llhttp:invalid:HTTP protocol and ANNOUNCE method",
+    "c": "any",
+    "llhttp-rfc": "refuse",
+    "inputs": ["llhttp:invalid:HTTP protocol and ANNOUNCE method"],
+    "reason": "llhttp ties ANNOUNCE to RTSP; for HTTP it is an extension method like any token (RFC 9110 section 9.1)."
+  },
+  {
+    "http1": "host-policy",
+    "c": "refuse",
+    "llhttp": "accept",
+    "inputs": ["llhttp:sample:Firefox GET", "llhttp:sample:curl GET"],
+    "reason": "Host `0.0.0.0=5000` is a valid reg-name but not a DNS name; the product's Host guard refuses it, as fireemu's Rust guard does. llhttp checks no Host."
+  },
+  {
+    "http1": "absolute-form-userinfo",
+    "c": "refuse",
+    "llhttp": "accept",
+    "inputs": ["llhttp:uri:`host:port` and basic auth"],
+    "reason": "RFC 9110 section 4.2.4: userinfo SHOULD be treated as an error."
+  },
+  {
+    "http1": "asterisk-form-method",
+    "c": "refuse",
+    "llhttp": "accept",
+    "inputs": ["llhttp:method:M-SEARCH request"],
+    "reason": "M-SEARCH * is SSDP, not HTTP/1.1: the asterisk-form is for OPTIONS only (RFC 9112 section 3.2.4)."
+  },
+  {
+    "http1": "request-line",
+    "c": "refuse",
+    "llhttp": "accept",
+    "inputs": ["llhttp:sample:No HTTP version"],
+    "reason": "llhttp still takes an HTTP/0.9 request line; RFC 9112 section 3 requires the version."
+  },
+  {
+    "http1": "request-line",
+    "c": "any",
+    "llhttp-rfc": "accept",
+    "inputs": ["llhttp:sample:No HTTP version"],
+    "reason": "llhttp still takes an HTTP/0.9 request line; RFC 9112 section 3 requires the version."
+  },
+  {
+    "http1": "line-open",
+    "c": "incomplete",
+    "rust": "refuse",
+    "inputs": ["llhttp:invalid:Invalid HTTP version", "llhttp:invalid:Invalid space after start line", "mutant:1011", "mutant:1042", "mutant:1103", "mutant:1121", "mutant:1145", "mutant:1221", "mutant:13", "mutant:1303", "mutant:1455", "mutant:147", "mutant:1537", "mutant:1559", "mutant:156", "mutant:1572", "mutant:1699", "mutant:1910", "mutant:199", "mutant:2104", "mutant:2144", "mutant:2162", "mutant:2241", "mutant:2266", "mutant:2298", "mutant:2305", "mutant:2411", "mutant:2433", "mutant:2561", "mutant:264", "mutant:2683", "mutant:2707", "mutant:2770", "mutant:2798", "mutant:2940", "mutant:2959", "mutant:306", "mutant:3093", "mutant:3172", "mutant:364", "mutant:3711", "mutant:3714", "mutant:3770", "mutant:3902", "mutant:3908", "mutant:3916", "mutant:3939", "mutant:4075", "mutant:4377", "mutant:4452", "mutant:4581", "mutant:4596", "mutant:4624", "mutant:4696", "mutant:4787", "mutant:4883", "mutant:5147", "mutant:5157", "mutant:5313", "mutant:5328", "mutant:5617", "mutant:5683", "mutant:5697", "mutant:5733", "mutant:5869", "mutant:5871", "mutant:5995", "mutant:75", "mutant:760", "mutant:824", "mutant:848", "mutant:862"],
+    "reason": "A line (request line, field line or chunk-size line) has not ended. hyper refuses a byte that cannot belong to it as it arrives; the product judges the line once it ends (bounded by the head limit, 32 KiB, or 256 bytes for a chunk-size line). The model records only that the line is open, so it allows waiting alone; refusing early is also within RFC 9112."
+  },
+  {
+    "http1": "section-open",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["named:open-trailer-no-colon"],
+    "reason": "The trailer section has not ended. The product refuses an invalid trailer line as soon as the line ends; hyper reads the whole trailer section first. RFC 9112 leaves the timing to the recipient."
+  },
+  {
+    "http1": "cl-duplicate",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["named:open-cl-dup"],
+    "reason": "As cl-duplicate/accept, with the body cut short: the product refuses at the head, hyper waits for the body."
+  },
+  {
+    "http1": "te-unknown-coding",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["named:open-te-gzip"],
+    "reason": "As te-unknown-coding/accept, with the body cut short."
+  },
+  {
+    "http1": "obs-fold",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["named:open-trailer-fold"],
+    "reason": "RFC 9112 section 5.2: obs-fold MUST be refused or replaced. In a trailer section that has not ended yet, the product refuses the folded line at once, hyper waits for the section to end."
+  },
+  {
+    "http1": "target-form",
+    "c": "refuse",
+    "rust": "incomplete",
+    "inputs": ["named:open-target-relative"],
+    "reason": "As target-form/accept, with the body cut short."
+  },
+  {
+    "http1": "cl-duplicate",
+    "c": "400",
+    "rust-status": "403",
+    "inputs": ["mutant:629"],
+    "reason": "The product refuses repeated Content-Length lines (400, RFC 9110 section 8.6 allows it) while reading the head, before its Host guard runs; hyper takes them and fireemu's Host guard then refuses the Host value (403)."
+  },
+  {
+    "http1": "limit-body",
+    "c": "413",
+    "rust-status": "431",
+    "inputs": ["named:cl-max"],
+    "reason": "A Content-Length above the 16 MiB body limit: the product answers 413 (RFC 9110 section 15.5.14); hyper answers 431 for a length it will not take."
+  },
+  {
+    "http1": "host-policy",
+    "c": "403",
+    "rust-status": "400",
+    "inputs": ["named:host-empty"],
+    "reason": "RFC 9112 section 3.2 allows an empty Host when the authority is undefined. Native refuses it under host policy. The v0.80.2 guard classifies it as a syntax error."
+  }
+]

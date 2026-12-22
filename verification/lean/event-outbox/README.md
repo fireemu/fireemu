@@ -10,7 +10,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-events/tests/fixtures/lean-event-outbox.corpus
+lake exe corpus > lean-event-outbox.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-events --test event_outbox_lean_corpus`. The Rust replay uses the checked-in fixture alone.

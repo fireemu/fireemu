@@ -1,0 +1,10 @@
+Target	Once	Labels
+docs	yes	yes
+or	no	no
+docs	no	yes
+and	yes	no
+and	no	yes
+docs	no	no
+range	no	yes
+or	yes	yes
+range	yes	no

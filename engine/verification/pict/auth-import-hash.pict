@@ -1,0 +1,12 @@
+Profile: strict, emulator
+Algorithm: none, MD5, SHA256, HMAC_SHA256, PBKDF2_SHA256, SCRYPT, STANDARD_SCRYPT, BCRYPT, ARGON2, unknown
+Params: valid, missing, over_bound, wrong_type
+Hash: base64, base64url, not_base64, empty, fake_hash
+Salt: none, base64, not_base64
+RowPassword: hash_only, raw_password, none
+Password: right, wrong
+
+IF [Algorithm] = "none" THEN [Params] = "valid";
+IF [Algorithm] = "unknown" THEN [Params] = "valid";
+IF [Algorithm] = "BCRYPT" THEN [Params] = "valid";
+IF [RowPassword] = "none" THEN [Hash] = "empty";

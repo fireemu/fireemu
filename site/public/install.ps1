@@ -4,7 +4,7 @@
 # Functions runners, and exposes `fireemu.exe` under %LOCALAPPDATA%\fireemu\bin.
 #
 # Environment variables:
-#   FIREEMU_VERSION             Release version (e.g. "0.74.0" or "v0.74.0") or "latest" (default)
+#   FIREEMU_VERSION             Release version (e.g. "1.0.0" or "v1.0.0") or "latest" (default)
 #   FIREEMU_INSTALL_DIR         Installation root (default: "$env:LOCALAPPDATA\fireemu")
 #   FIREEMU_REPO                GitHub repository (default: "fireemu/fireemu")
 #   FIREEMU_DOWNLOAD_BASE_URL   Override base URL (default: "https://github.com/$Repo/releases")

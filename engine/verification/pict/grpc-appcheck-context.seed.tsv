@@ -1,0 +1,15 @@
+Route	Project	Credential
+Commit	Default	Minted
+UpdateDocument	Secondary	Minted
+Write	Secondary	Owner
+Listen	Secondary	Minted
+EmptyWrite	Default	Missing
+EmptyListen	Default	Missing
+Unknown	Default	Missing
+OtherService	Default	Missing
+Commit	Default	Missing
+Commit	Default	Invalid
+Listen	Default	Missing
+Listen	Default	Invalid
+Write	Default	Missing
+Write	Default	Invalid

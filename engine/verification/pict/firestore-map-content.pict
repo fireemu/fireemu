@@ -1,0 +1,4 @@
+Wire: REST, gRPC
+Key: Ordinary, EmptyMap, EmptyKey, PathLimit, PathAbove, Limit, Overlong, Reserved, Name, Type, TypeBeforeReserved, ReservedBeforeType, DeferredThenType
+Level: Direct, Nested
+State: Fresh, Existing

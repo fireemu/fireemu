@@ -1,0 +1,8 @@
+# One service per row takes Host; the others stay on 127.0.0.1. test_localhost_dual_stack runs every row.
+Service: control, firestore, storage, functions, hosting, database, pubsub, tasks, eventarc, hub, ui, logging
+Host: localhost, ipv4, ipv6
+Port: ephemeral, fixed
+Ipv6Port: free, taken
+
+# Another program can hold the port of ::1 only when the port is known, and an ::1 service would fail to start.
+IF [Ipv6Port] = "taken" THEN [Port] = "fixed" AND [Host] <> "ipv6";

@@ -4,6 +4,6 @@ A normalized environment policy gives explicit opt-out priority, then explicit f
 
 ~~~sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-support/tests/fixtures/lean-adapter-terminal-policy.corpus
+lake exe corpus > lean-adapter-terminal-policy.corpus
 cargo test -p fireemu-adapter-support --test adapter_terminal_policy_lean_corpus
 ~~~

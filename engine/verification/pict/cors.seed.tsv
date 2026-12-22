@@ -1,0 +1,4 @@
+Config	Env	Profile
+absent	absent	strict
+true	absent	strict
+absent	true	strict

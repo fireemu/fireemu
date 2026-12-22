@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Upload: dedicated, multipart, resumable, fbMultipart, fbResumable
+Initial: empty, text, mixed
+Patch: keep, clear, empty, text
+Remove: shared, dedicated

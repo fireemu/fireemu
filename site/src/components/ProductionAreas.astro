@@ -36,6 +36,12 @@ const products = [...new Set(rows.map((row) => row.product))];
 									<ul>{row.knownDifferences.map((text) => <li>{text}</li>)}</ul>
 								</details>
 							)}
+							{row.archivedEvidence.length > 0 && (
+								<details>
+									<summary>{t('table.archivedEvidence', { count: row.archivedEvidence.length })}</summary>
+									<ul>{row.archivedEvidence.map(({ path, href }) => <li><a href={href}><code>{path}</code></a></li>)}</ul>
+								</details>
+							)}
 						</td>
 						<td><span class:list={['status', row.status === 'Verified against production' ? 'status-supported' : 'status-partially']}>{statusLabel(locale, row.status)}</span></td>
 						<td>{row.verified} / {row.total}</td>

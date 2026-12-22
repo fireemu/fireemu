@@ -1,7 +1,7 @@
 import "./storage-signed-put/test-preload.mjs";
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -10,7 +10,8 @@ import { CASE_ROWS, conditionOf } from "./storage-rules-s9/plan-case.mjs";
 const file = fileURLToPath(
   new URL("../../crates/fireemu-core-rules/tests/storage_case_mapping.rs", import.meta.url),
 );
-const text = readFileSync(file, "utf8");
+const legacy = existsSync(new URL("../../Cargo.toml", import.meta.url));
+const text = legacy ? readFileSync(file, "utf8") : "";
 
 /** A Rust string literal body to the string it spells (escapes `\u{..}`, `\"`, `\\`). */
 const unescape = (body) =>
@@ -28,7 +29,7 @@ const rustRows = [...text.matchAll(ROW)].map((m) => ({
   allowed: [m[5], m[6], m[7]].map((v) => v === "true"),
 }));
 
-describe("the Rust strict-side table of the case family", () => {
+describe("the Rust strict-side table of the case family", { skip: !legacy }, () => {
   it("is ASCII, so no tool can normalize a probe in it", () => {
     assert.ok([...text].every((c) => c.charCodeAt(0) < 0x80));
   });

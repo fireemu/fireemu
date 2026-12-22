@@ -1,0 +1,3 @@
+Profile: Emulator, Strict
+Method: Copy, Rewrite
+Override: Omit, Empty, Short, Max255, Len256, Long, Null, Number, Control

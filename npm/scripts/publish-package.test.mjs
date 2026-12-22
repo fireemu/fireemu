@@ -59,8 +59,8 @@ test("partial publish re-run skips already-published matching packages with prov
     assert.equal(r3.status, "published");
     const publishCalls = calls.filter((a) => a[0] === "publish");
     assert.equal(publishCalls.length, 2);
-    assert.deepEqual(publishCalls[0], ["publish", linux, "--provenance", "--access", "public"]);
-    assert.deepEqual(publishCalls[1], ["publish", launcher, "--provenance", "--access", "public"]);
+    assert.deepEqual(publishCalls[0], ["publish", linux, "--provenance", "--access", "public", "--tag", "legacy-v0"]);
+    assert.deepEqual(publishCalls[1], ["publish", launcher, "--provenance", "--access", "public", "--tag", "legacy-v0"]);
   } finally {
     rmSync(darwin, { recursive: true, force: true });
     rmSync(linux, { recursive: true, force: true });
@@ -170,9 +170,9 @@ test("recovers when npm publish fails with Rekor 409 after uploading matching ta
   }
 });
 
-test("dry-run passes --tag next for prerelease versions like 0.0.0-dev and omits --tag for stable versions", () => {
+test("dry-run passes --tag next for prerelease versions like 0.0.0-dev and omits --tag for stable versions from v1 onward", () => {
   const prerelease = makeTempPkg("fireemu", "0.0.0-dev");
-  const stable = makeTempPkg("fireemu", "0.78.2");
+  const stable = makeTempPkg("fireemu", "1.0.0");
   const calls = [];
   const run = (_cmd, args) => {
     calls.push(args);
@@ -190,5 +190,22 @@ test("dry-run passes --tag next for prerelease versions like 0.0.0-dev and omits
   } finally {
     rmSync(prerelease, { recursive: true, force: true });
     rmSync(stable, { recursive: true, force: true });
+  }
+});
+
+test("a stable 0.x hotfix targets legacy-v0 even in dry-run mode", () => {
+  const pkg = makeTempPkg("fireemu", "0.80.9");
+  try {
+    publishPackage(pkg, {
+      publish: false,
+      run(command, args) {
+        assert.equal(command, "npm");
+        assert.deepEqual(args, ["publish", pkg, "--dry-run", "--access", "public", "--tag", "legacy-v0"]);
+        return { status: 0, stdout: "", stderr: "" };
+      },
+      log: () => {},
+    });
+  } finally {
+    rmSync(pkg, { recursive: true, force: true });
   }
 });

@@ -6,5 +6,5 @@ The Rust fixtures use `IndexDefinition::check_capacity` and `IndexDefinition::ch
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu/tests/fixtures/lean-firestore-index-config.corpus
+lake exe corpus > lean-firestore-index-config.corpus
 ```

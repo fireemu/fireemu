@@ -1,0 +1,6 @@
+Term: exists, eq, ne, prefix, empty_prefix
+Wrap: none, not, paren, not_paren, and_true, or_false
+KeyForm: ident, quoted, quoted_dot
+KeywordCase: upper, lower, mixed
+Value: absent, empty, equal, prefix_of, case_diff, unicode, quoted_chars
+Spacing: single, multi, none

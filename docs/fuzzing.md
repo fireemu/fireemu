@@ -1,74 +1,25 @@
-# Fuzzing
+# Fuzzing the C11 engine
 
-fireemu reads bytes it did not write: request bodies, rules sources, regular expressions, tokens,
-WebSocket frames and the files of an import directory. The hand-written readers of those bytes
-have coverage-guided fuzz targets in `fuzz/`, run by libFuzzer through
-[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) with AddressSanitizer on.
+The harnesses in `engine/test/fuzz/fuzz_targets.c` exercise the engine's parsers and dispatch paths, with one committed seed directory per target under `engine/test/fuzz/corpus/`.
 
-Property tests (proptest) stay the first tool for stating what a reader must do. The fuzz targets
-answer a narrower question, for inputs nobody thought to generate: does any input make a reader
-panic, overflow the stack, run without bound or, in the one module that calls C, misuse memory?
+## Replaying committed seeds
 
-## Targets
+Run `make -C engine fuzz-replay` from the repository root. Replay compiles with Clang under AddressSanitizer and UndefinedBehaviorSanitizer and does not need a libFuzzer runtime.
 
-| Target | Input | Reader |
-|---|---|---|
-| `rules_parse` | Firestore / Storage rules source | `fireemu_core_rules::parse::parse_ruleset` |
-| `rules_regex` | a rules regular expression and a subject | `fireemu_core_rules::regex::Regex` |
-| `rtdb_rules` | a Realtime Database rules file | `fireemu_adapter_database::rules_file::compile` |
-| `rtdb_json` | a Realtime Database request body | `body_text::decode_as_official`, `json_parse::*`, `json_text::parse` |
-| `firestore_rest_json` | a Firestore REST request body | `fireemu_adapter_grpc::rest::json_syntax::*` |
-| `core_json` | JSON text | `fireemu_core_types::json::parse` |
-| `export_archives` | a file of an import directory | `fireemu_core_export::{leveldb, firestore, managed}` |
-| `rtdb_websocket` | client bytes on the database WebSocket | `fireemu_adapter_database::websocket::decode` |
-| `logging_wire` | the logging WebSocket handshake and frames | `fireemu_adapter_logging::wire` |
-| `auth_tokens` | an ID token, a TOTP secret | `fireemu_core_auth::{jwt, base32}` |
-| `fd_acl` | file content and mode (macOS) | the ACL calls of `fireemu-fd-acl`, the workspace's only `unsafe` module ([ADR-007](adr/ADR-007-no-unsafe-in-project-source.md)) |
+## Fuzzing for new inputs
 
-## Running
+Fuzzing requires a Clang build with libFuzzer. On macOS, point `FEMU_FUZZ_CC` at an LLVM Clang binary if the default toolchain lacks the libFuzzer runtime:
 
-```bash
-cargo install cargo-fuzz --version 0.13.2 --locked   # once
-tools/ci/fuzz-run.sh                    # every target, 60 seconds each
-tools/ci/fuzz-run.sh 600 rtdb_json      # one target, ten minutes
+```sh
+make -C engine fuzz FUZZ_SECONDS=300        # five minutes per target
+sh engine/scripts/run-fuzz.sh fuzz 60 json   # JSON parser only, one minute
 ```
 
-`fuzz/` is a workspace of its own and pins a nightly compiler in `fuzz/rust-toolchain.toml`
-(cargo-fuzz needs `-Zsanitizer`); rustup installs it on first use. Nothing in `fuzz/` is built by
-`cargo build --workspace` or shipped.
+Generated corpora and crash artifacts are written per target under `engine/build/fuzz/corpus/` and `engine/build/fuzz/artifacts/`.
 
-The `fuzz` workflow runs every target each night on Linux, and `fd_acl` on macOS, starting from
-the committed seeds in `fuzz/seeds/`. It can also be dispatched on a branch with a chosen time per
-target.
+## Recording a regression
 
-## When a target reports a finding
-
-libFuzzer writes the input to `fuzz/artifacts/<target>/` and prints the command that replays it
-(`cargo fuzz run <target> <file>`). Then:
-
-1. Minimise it: `cargo fuzz tmin <target> <file>`.
-2. Add the minimised input as a named regression test next to the reader's other tests, and watch
-   it fail.
-3. Fix the reader. Where the same answer is measured against production or the official emulator,
-   the fix keeps that answer; a crash is never the compatible behaviour.
-4. Add the input to `fuzz/seeds/<target>/` when it reaches code the other seeds do not.
-
-## Adding a target
-
-A new hand-written reader of client or import bytes gets a target in the same change: a file in
-`fuzz/fuzz_targets/`, a `[[bin]]` entry in `fuzz/Cargo.toml`, one or two seeds, and a row in the
-table above. Keep a target to one kind of input, call the public entry points the adapters call,
-and assert only what must hold for every input.
-
-## What is not used, and why
-
-- **ThreadSanitizer.** Project source forbids `unsafe`, so the data races it finds cannot be
-  written here; interleavings of the concurrent protocols are explored exhaustively with Loom and
-  modelled in Quint.
-- **UndefinedBehaviorSanitizer, CompCert, Vale, Alive2.** These check C, hand-written assembly or
-  compiler passes. The shipped workspace has none: it contains no C or assembly sources and its
-  build compiles none.
-- **Miri.** The only `unsafe` module is a set of calls into the macOS C library, which Miri cannot
-  execute; the `fd_acl` target runs those calls under AddressSanitizer instead.
-- **AFL++.** It would exercise the same targets as libFuzzer; one coverage-guided engine is enough
-  until a target stops finding new coverage.
+1. Minimize the crashing input and verify that it still reproduces the failure.
+2. Strip any sensitive data, then copy the reproducer into the target's directory under `engine/test/fuzz/corpus/`.
+3. Replay the seed before and after the fix, keeping the sanitizer report alongside the compiler version and target name.
+4. If the input also exposed a wrong response, add a targeted assertion to the test suite.

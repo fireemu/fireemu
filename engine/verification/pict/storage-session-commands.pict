@@ -1,0 +1,11 @@
+# Commands sent into a resumable upload session (reference storage.rs fb_resumable_command, gcs_resumable_put,
+# gcs_upload DELETE; store.rs append_upload_owned, cancel_upload). test_strict_storage5_session_matrix runs the whole
+# product, which contains every row here, and derives the expected status from the reference's rules.
+Profile: Strict, Emulator
+Dialect: Firebase, Json
+Phase: Active, Final, Denied, Cancelled, Mismatched, Missing
+Command: Chunk, Finalize, ChunkFinalize, Cancel, Query
+
+# The JSON API is not under the rules; only strict holds an upload to its declared checksums.
+IF [Dialect] = "Json" THEN [Phase] <> "Denied";
+IF [Profile] = "Emulator" THEN [Phase] <> "Mismatched";

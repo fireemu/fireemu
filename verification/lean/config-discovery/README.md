@@ -6,5 +6,5 @@ The replayer uses synthetic paths and in-memory callbacks and checks the selecte
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu/tests/fixtures/lean-config-discovery.corpus
+lake exe corpus > lean-config-discovery.corpus
 ```

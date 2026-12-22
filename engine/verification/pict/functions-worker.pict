@@ -1,0 +1,3 @@
+Profile: emulator, strict
+File: env, env.local, secret.local
+Parent: yes, no

@@ -1,0 +1,4 @@
+# pict-order: 3
+Port: firestore, auth, database, pubsub, functions, hosting, storage, ui, hub, control, eventarc, tasks, logging
+Profile: emulator, strict
+Section: 2.2_cr, 2.3_version, 3.1_method, 3_long, 3.2_target, 5_name, 5_value, 5_del, 5.1_space, 5.2_fold, 5_count, 6.3_length, 6.3_conflict, 6.3_coding, missing, multiple, invalid, fragment, coding, disallowed, absolute, forbidden, pri, short, chunk_eof, chunk, trailer, pipeline, upgrade

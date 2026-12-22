@@ -1,0 +1,9 @@
+Clock	Scope	Hook	Controls	Data	Rows
+Host	Missing	Absent	Disabled	Missing	Empty
+Zero	Named	One	All	Nested	Multiple
+Carry	Default	One	Subset	Quoted	Truncated
+Maximum	Full	Duplicate	All	Invalid	Truncated
+Host	Default	Wrong	Stopping	Empty	Single
+Maximum	Named	OtherRegion	All	Nested	Multiple
+Zero	Missing	Disabled	All	Quoted	Empty
+Host	Default	One	Stopping	Nested	Single

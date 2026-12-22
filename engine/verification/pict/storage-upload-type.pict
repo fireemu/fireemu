@@ -1,0 +1,6 @@
+Profile: strict, emulator
+Route: media, multipart, resumable, gcs
+Type: generic, explicit, uppercase, absent, named, namedGeneric, namedEmpty, namedNull, namedFalse
+Name: txt, binary, upper, hidden, folderHidden, dotted, trailing, slashDot, mixed, tooShort, noDot, unicode, middle, near, random
+IF [Type] IN {"named", "namedGeneric", "namedEmpty", "namedNull", "namedFalse"} THEN [Route] = "multipart";
+IF [Type] = "absent" THEN [Route] = "media";

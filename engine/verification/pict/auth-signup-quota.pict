@@ -1,0 +1,9 @@
+# PICT model for Auth SignupQuota runtime enforcement and totpCodes.clockRunning.
+Profile: strict, emulator
+Mode: off, observe, enforce
+DefaultQuota: 1, 2
+TempQuota: none, active_higher, active_zero, expired
+Clock: frozen, realtime
+
+IF [Mode] = "off" THEN [TempQuota] = "none";
+IF [TempQuota] <> "none" THEN [Clock] = "frozen";

@@ -1,0 +1,11 @@
+Frame	Target	Defect
+HEADERS	idle	none
+PRIORITY	conn0	none
+PRIORITY	idle	badlength
+PRIORITY	idle	selfdep
+HEADERS	idle	selfdep
+GOAWAY	idle	none
+HEADERS	skipped	none
+HEADERS	closed	none
+HEADERS	open	none
+GOAWAY	conn0	badlength

@@ -4,15 +4,16 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { PROGRAMS } from "./fs-ent-pipeline/corpus.mjs";
 import { COVERAGE, allowsClockValue, coveredBy } from "./fs-ent-pipeline/coverage.mjs";
+import { readRepositoryFile } from "./legacy-rust.mjs";
 import { planComparisons, RUNS } from "./release-strict-regression.mjs";
 
 const repo = (path) => new URL(`../../${path}`, import.meta.url);
-const text = (path) => readFileSync(repo(path), "utf8");
+const text = (path) => readRepositoryFile(path).toString("utf8");
 const json = (path) => JSON.parse(text(path));
 const sha256 = (path) =>
   createHash("sha256")
@@ -631,15 +632,22 @@ test("the sources of the coverage rules are pinned in the record", () => {
   for (const path of read) assert.ok(pinned.has(path), `${path} is pinned`);
 });
 
+// The Rust daemon embeds its own copy of the manifest while crates/ is in the tree.
+test("the published capability manifest equals the one the Rust daemon embeds", (t) => {
+  const embedded = new URL("../../crates/fireemu/src/capabilities.json", import.meta.url);
+  if (!existsSync(embedded)) return t.skip("the Rust implementation is archived at legacy/rust-v0");
+  assert.equal(text("spec/capabilities.json"), readFileSync(embedded, "utf8"));
+});
+
 test("the capability and generated inventory describe recorded unnest and base64 behavior", () => {
-  const capabilities = text("crates/fireemu/src/capabilities.json");
+  const capabilities = text("spec/capabilities.json");
   const features = text("spec/compatibility/features.json");
   const inventory = text("docs/compatibility/firestore-enterprise-native.md");
   for (const source of [capabilities, features, inventory]) {
     assert.ok(!source.includes("union, unnest and sample remain unsupported"));
     assert.ok(source.includes("recorded unnest"));
   }
-  const unimplemented = json("crates/fireemu/src/capabilities.json")["FS-PIPE-RPC-1"].unimplemented;
+  const unimplemented = json("spec/capabilities.json")["FS-PIPE-RPC-1"].unimplemented;
   assert.ok(!unimplemented[0].includes("union, unnest, sample"));
   for (const name of [
     "array_slice",

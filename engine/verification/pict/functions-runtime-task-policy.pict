@@ -1,0 +1,9 @@
+Strict: No, Yes
+Clock: Wall, Date, Tasks, Both
+CallerOnly: No, Yes
+Schedule: Implicit, Supplied
+Bytes: Empty, Fold, Limit, Excess, Max
+Name: Ordinary, Extended, Emulator
+Push: Active, Ready, Deferred
+Wait: Idle, Timeout, Suspended
+Scope: Default, Named, Omitted

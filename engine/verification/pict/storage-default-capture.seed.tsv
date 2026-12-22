@@ -1,0 +1,5 @@
+Registration	BucketName	Setting
+Deleted	Explicit	UniformAccess
+Deleted	Conventional	Versioning
+Retained	Explicit	Versioning
+Retained	Conventional	UniformAccess

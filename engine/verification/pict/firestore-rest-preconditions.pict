@@ -1,0 +1,7 @@
+Profile: emulator, strict
+Route: update, commit-delete, verify, atomic, patch, delete, create
+Condition: missing-exists, present-absent, stale-time, missing-time, matching-time, unconditional
+Path: root, nested
+IF [Route] = "create" THEN [Condition] = "present-absent";
+IF [Route] = "atomic" THEN [Condition] IN {"missing-exists", "stale-time"};
+IF [Condition] = "unconditional" THEN [Route] IN {"update", "commit-delete", "patch", "delete"};

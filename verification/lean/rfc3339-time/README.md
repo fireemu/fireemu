@@ -34,7 +34,7 @@ The toolchain is pinned in `lean-toolchain`. From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-types/tests/fixtures/lean-rfc3339-time.corpus
+lake exe corpus > lean-rfc3339-time.corpus
 ```
 
 The Rust side is `crates/fireemu-core-types/tests/rfc3339_lean_corpus.rs`. It checks the corpus count, replays each row through the four public functions, compares parse errors by byte offset and expectation, and exercises the proved properties with the crate's existing proptest dependency. The private wide civil conversion is exercised through formatting, including both `i128` extremes.

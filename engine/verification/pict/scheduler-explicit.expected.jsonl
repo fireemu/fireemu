@@ -1,0 +1,21 @@
+{"profile": "strict", "running": "None", "due": "1", "overlap": "queue", "catchUp": "all", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": [1]}
+{"profile": "strict", "running": "None", "due": "1", "overlap": "skip", "catchUp": "none", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": []}
+{"profile": "strict", "running": "None", "due": "2", "overlap": "allow", "catchUp": "none", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": []}
+{"profile": "strict", "running": "None", "due": "2", "overlap": "reject", "catchUp": "all", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": [1]}
+{"profile": "strict", "running": "None", "due": "3", "overlap": "allow", "catchUp": "all", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": [1, 2, 3]}
+{"profile": "strict", "running": "None", "due": "3", "overlap": "allow", "catchUp": "latest", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": [3]}
+{"profile": "strict", "running": "None", "due": "3", "overlap": "allow", "catchUp": "none", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": []}
+{"profile": "strict", "running": "None", "due": "3", "overlap": "skip", "catchUp": "all", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": [1]}
+{"profile": "strict", "running": "None", "due": "3", "overlap": "skip-in-flight", "catchUp": "all", "manual": null, "heldStatus": null, "idle": [200, true, "runnable", null], "runs": [1, 2]}
+{"profile": "strict", "running": "Same", "due": "1", "overlap": "allow", "catchUp": "all", "manual": 200, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1, 2, 2, 3]}
+{"profile": "strict", "running": "Same", "due": "1", "overlap": "reject", "catchUp": "none", "manual": 400, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1]}
+{"profile": "strict", "running": "Same", "due": "1", "overlap": "skip-in-flight", "catchUp": "latest", "manual": 200, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1, 2]}
+{"profile": "strict", "running": "Same", "due": "2", "overlap": "queue", "catchUp": "latest", "manual": 200, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1, 2, 2, 4]}
+{"profile": "strict", "running": "Same", "due": "2", "overlap": "skip", "catchUp": "latest", "manual": 400, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1]}
+{"profile": "strict", "running": "Same", "due": "2", "overlap": "skip-in-flight", "catchUp": "none", "manual": 200, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1, 2]}
+{"profile": "strict", "running": "Same", "due": "3", "overlap": "queue", "catchUp": "none", "manual": 200, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1, 2]}
+{"profile": "strict", "running": "Same", "due": "3", "overlap": "reject", "catchUp": "latest", "manual": 400, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1]}
+{"profile": "strict", "running": "Same", "due": "3", "overlap": "skip-in-flight", "catchUp": "all", "manual": 200, "heldStatus": 504, "idle": [200, true, "runnable", null], "runs": [1, 2]}
+{"profile": "strict", "running": "None", "due": "6", "overlap": "skip-in-flight", "catchUp": "all", "manual": null, "heldStatus": null, "idle": [504, null, "runnable", true], "runs": [1, 2]}
+{"overlap": "allow", "beforeRelease": 2, "afterRelease": 2}
+{"overlap": "queue", "beforeRelease": 1, "afterRelease": 2}

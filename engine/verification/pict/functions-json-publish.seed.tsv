@@ -1,0 +1,9 @@
+Profile	Data	Json
+emulator	absent	object
+strict	null	object
+strict	empty	object
+strict	string	text
+emulator	absent	null
+strict	absent	array
+strict	absent	number
+emulator	absent	missing

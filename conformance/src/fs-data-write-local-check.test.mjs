@@ -10,7 +10,7 @@ import { runLocalCheck } from "./fs-data-write-local-check.mjs";
 async function createSourceRoot() {
   const root = await mkdtemp(join(tmpdir(), "fs-local-binding-"));
   await mkdir(join(root, "conformance/src/firestore-probe"), { recursive: true });
-  await mkdir(join(root, "target/debug"), { recursive: true });
+  await mkdir(join(root, "engine/build"), { recursive: true });
   await mkdir(join(root, "conformance/.runs/fs-data-write-local-run"), { recursive: true });
   await writeFile(join(root, "conformance/fs-data-write-sandbox.fireemu.json"), "{}\n");
   await writeFile(join(root, "conformance/src/fs-data-write-sandbox-run.mjs"), "// runner\n");
@@ -18,11 +18,10 @@ async function createSourceRoot() {
     join(root, "conformance/src/firestore-probe/sandbox-session.mjs"),
     "// session\n",
   );
-  await writeFile(join(root, "Cargo.toml"), "[workspace]\n");
-  await writeFile(join(root, "Cargo.lock"), "version = 4\n");
-  await writeFile(join(root, "target/debug/fireemu"), "binary bytes\n");
+  await writeFile(join(root, "engine/Makefile"), "[workspace]\n");
+  await writeFile(join(root, "engine/build/femu_cli"), "binary bytes\n");
   execFileSync("git", ["init", "-q"], { cwd: root });
-  execFileSync("git", ["add", "Cargo.toml", "Cargo.lock", "conformance"], { cwd: root });
+  execFileSync("git", ["add", "engine/Makefile", "conformance"], { cwd: root });
   execFileSync(
     "git",
     ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"],
@@ -66,7 +65,7 @@ test("persists source, executable, config, and runtime bindings before preservin
 
     assert.equal(code, 1);
     assert.equal(calls.at(-1).args[1], "compare-local");
-    assert.deepEqual(calls[0], { command: "cargo", args: ["build", "--locked", "-p", "fireemu"] });
+    assert.deepEqual(calls[0], { command: "make", args: ["-C", "engine", "build/femu_cli"] });
     const binding = JSON.parse(
       await readFile(
         join(root, "conformance/.runs/fs-data-write-local-run/local-run-binding.json"),
@@ -104,7 +103,7 @@ test("refuses to launch from a tracked dirty source worktree", async () => {
   const root = await createSourceRoot();
   let launched = false;
   try {
-    await writeFile(join(root, "Cargo.toml"), "[workspace]\n# changed\n");
+    await writeFile(join(root, "engine/Makefile"), "[workspace]\n# changed\n");
     await assert.rejects(
       runLocalCheck({
         root,
@@ -135,7 +134,7 @@ test("rejects an executable changed by the local child before writing a binding"
         root,
         run: async (_command, args) => {
           if (args[0] === "exec") {
-            await writeFile(join(root, "target/debug/fireemu"), "changed binary\n");
+            await writeFile(join(root, "engine/build/femu_cli"), "changed binary\n");
             return {
               output: `${JSON.stringify({ runDir: join(root, "conformance/.runs/fs-data-write-local-run") })}\n`,
               code: 0,
@@ -168,7 +167,7 @@ test("rejects tracked source edits made by the local child before writing bindin
             };
           }
           if (args[0] === "exec") {
-            await writeFile(join(root, "Cargo.toml"), "[workspace]\n# modified during child\n");
+            await writeFile(join(root, "engine/Makefile"), "[workspace]\n# modified during child\n");
             return {
               output: `${JSON.stringify({ runDir: join(root, "conformance/.runs/fs-data-write-local-run") })}\n`,
               code: 0,
@@ -204,8 +203,8 @@ test("rejects a source HEAD change made by the local child before writing bindin
             };
           }
           if (args[0] === "exec") {
-            await writeFile(join(root, "Cargo.toml"), "[workspace]\n# committed during child\n");
-            execFileSync("git", ["add", "Cargo.toml"], { cwd: root });
+            await writeFile(join(root, "engine/Makefile"), "[workspace]\n# committed during child\n");
+            execFileSync("git", ["add", "engine/Makefile"], { cwd: root });
             execFileSync(
               "git",
               [

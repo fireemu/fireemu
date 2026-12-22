@@ -1,0 +1,5 @@
+GET /v0/b/demo-project.appspot.com/o?prefix=a%2F&delimiter=%2F&maxResults=10 HTTP/1.1
+Host: localhost:8080
+Authorization: Bearer owner
+Content-Length: 0
+

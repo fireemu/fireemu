@@ -1,0 +1,7 @@
+Profile	Path	Name	Update
+strict	full	plain	text
+strict	full	escaped	empty
+emulator	short	escaped	text
+strict	full	plain	missing
+strict	full	plain	stale
+emulator	short	plain	malformed

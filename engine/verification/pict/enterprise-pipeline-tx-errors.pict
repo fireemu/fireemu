@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Spelling: camel, proto
+Source: default, empty, missing
+Fault: badTime, badRetry, past, future, bytes, padding, mixed, url, space, lone, nullStamp, nullBytes, latitude, longitude, nested, badArg

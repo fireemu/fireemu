@@ -1,0 +1,11 @@
+Profile	Algorithm	Params	Hash	Salt	RowPassword	Password
+strict	SCRYPT	valid	base64	base64	hash_only	right
+strict	BCRYPT	valid	base64	none	hash_only	right
+strict	STANDARD_SCRYPT	over_bound	base64	base64	hash_only	right
+strict	none	valid	base64	none	hash_only	right
+strict	SHA256	valid	not_base64	none	hash_only	right
+strict	MD5	valid	base64	not_base64	raw_password	right
+strict	HMAC_SHA256	missing	base64	base64	hash_only	right
+strict	PBKDF2_SHA256	valid	fake_hash	none	hash_only	wrong
+emulator	SCRYPT	valid	base64	base64	hash_only	right
+strict	ARGON2	valid	base64url	base64	hash_only	wrong

@@ -1,0 +1,15 @@
+Program	Search	Source
+empty	local	config
+missing	local	config
+command	local	config
+relative	isolated	flag
+empty	isolated	config
+relative	local	config
+missing	local	flag
+directory	local	flag
+absent	isolated	flag
+absent	local	config
+command	isolated	flag
+directory	isolated	config
+missing	isolated	flag
+empty	isolated	flag

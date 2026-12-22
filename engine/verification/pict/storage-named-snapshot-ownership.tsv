@@ -1,0 +1,9 @@
+Profile	Order	Release
+strict	ownedFirst	dropSnapshot
+emulator	foreignFirst	deleteSession
+emulator	ownedFirst	dropSnapshot
+emulator	foreignFirst	dropSnapshot
+strict	foreignFirst	deleteSession
+strict	ownedFirst	deleteSession
+emulator	ownedFirst	deleteSession
+strict	foreignFirst	dropSnapshot

@@ -1,0 +1,5 @@
+Profile	ProductionExact	AuthBlockingToken	LogActionCodes
+strict	true	omit	false
+strict	true	emulated	true
+strict	false	production	omit
+emulator	omit	emulated	false

@@ -1,0 +1,586 @@
+[
+ {
+  "source": "RFC 1321 A.5",
+  "request": [
+   "md5",
+   "-"
+  ],
+  "expect": "d41d8cd98f00b204e9800998ecf8427e"
+ },
+ {
+  "source": "RFC 1321 A.5",
+  "request": [
+   "md5",
+   "61"
+  ],
+  "expect": "0cc175b9c0f1b6a831c399e269772661"
+ },
+ {
+  "source": "RFC 1321 A.5",
+  "request": [
+   "md5",
+   "616263"
+  ],
+  "expect": "900150983cd24fb0d6963f7d28e17f72"
+ },
+ {
+  "source": "RFC 1321 A.5",
+  "request": [
+   "md5",
+   "6d65737361676520646967657374"
+  ],
+  "expect": "f96b697d7cb7938d525a2f31aaf161d0"
+ },
+ {
+  "source": "RFC 1321 A.5",
+  "request": [
+   "md5",
+   "6162636465666768696a6b6c6d6e6f707172737475767778797a"
+  ],
+  "expect": "c3fcd3d76192e4007dfb496cca67e13b"
+ },
+ {
+  "source": "RFC 1321 A.5",
+  "request": [
+   "md5",
+   "4142434445464748494a4b4c4d4e4f505152535455565758595a6162636465666768696a6b6c6d6e6f707172737475767778797a30313233343536373839"
+  ],
+  "expect": "d174ab98d277d9f5a5611c2c9f419d9f"
+ },
+ {
+  "source": "RFC 1321 A.5",
+  "request": [
+   "md5",
+   "3132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930"
+  ],
+  "expect": "57edf4a22be3c955ac49da2e2107b67a"
+ },
+ {
+  "source": "RFC 3720 B.4",
+  "request": [
+   "crc32c",
+   "0000000000000000000000000000000000000000000000000000000000000000"
+  ],
+  "expect": "8a9136aa"
+ },
+ {
+  "source": "RFC 3720 B.4",
+  "request": [
+   "crc32c",
+   "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  ],
+  "expect": "62a8ab43"
+ },
+ {
+  "source": "RFC 3720 B.4",
+  "request": [
+   "crc32c",
+   "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  ],
+  "expect": "46dd794e"
+ },
+ {
+  "source": "RFC 3720 B.4",
+  "request": [
+   "crc32c",
+   "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100"
+  ],
+  "expect": "113fdb5c"
+ },
+ {
+  "source": "RFC 7693 Appendix A",
+  "request": [
+   "blake2b",
+   "64",
+   "616263"
+  ],
+  "expect": "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+ },
+ {
+  "source": "RFC 7914 section 12",
+  "request": [
+   "scrypt",
+   "-",
+   "-",
+   "4",
+   "1",
+   "1",
+   "64"
+  ],
+  "expect": "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+ },
+ {
+  "source": "RFC 7914 section 12",
+  "request": [
+   "scrypt",
+   "70617373776f7264",
+   "4e61436c",
+   "10",
+   "8",
+   "16",
+   "64"
+  ],
+  "expect": "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640"
+ },
+ {
+  "source": "RFC 7914 section 12",
+  "request": [
+   "scrypt",
+   "706c656173656c65746d65696e",
+   "536f6469756d43686c6f72696465",
+   "14",
+   "8",
+   "1",
+   "64"
+  ],
+  "expect": "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887"
+ },
+ {
+  "source": "RFC 7914 section 12",
+  "request": [
+   "scrypt",
+   "706c656173656c65746d65696e",
+   "536f6469756d43686c6f72696465",
+   "20",
+   "8",
+   "1",
+   "64"
+  ],
+  "expect": "2101cb9b6a511aaeaddbbe09cf70f881ec568d574a2ffd4dabe5ee9820adaa478e56fd8f4ba5d09ffa1c6d927c40f4c337304049e8a952fbcbf45c6fa77a41a4"
+ },
+ {
+  "source": "RFC 9106 section 5.1",
+  "request": [
+   "argon2",
+   "d",
+   "19",
+   "3",
+   "32",
+   "4",
+   "0101010101010101010101010101010101010101010101010101010101010101",
+   "02020202020202020202020202020202",
+   "0303030303030303",
+   "040404040404040404040404",
+   "32"
+  ],
+  "expect": "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb"
+ },
+ {
+  "source": "RFC 9106 section 5.2",
+  "request": [
+   "argon2",
+   "i",
+   "19",
+   "3",
+   "32",
+   "4",
+   "0101010101010101010101010101010101010101010101010101010101010101",
+   "02020202020202020202020202020202",
+   "0303030303030303",
+   "040404040404040404040404",
+   "32"
+  ],
+  "expect": "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"
+ },
+ {
+  "source": "RFC 9106 section 5.3",
+  "request": [
+   "argon2",
+   "id",
+   "19",
+   "3",
+   "32",
+   "4",
+   "0101010101010101010101010101010101010101010101010101010101010101",
+   "02020202020202020202020202020202",
+   "0303030303030303",
+   "040404040404040404040404",
+   "32"
+  ],
+  "expect": "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "0",
+   "6"
+  ],
+  "expect": "755224"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "1",
+   "6"
+  ],
+  "expect": "287082"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "2",
+   "6"
+  ],
+  "expect": "359152"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "3",
+   "6"
+  ],
+  "expect": "969429"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "4",
+   "6"
+  ],
+  "expect": "338314"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "5",
+   "6"
+  ],
+  "expect": "254676"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "6",
+   "6"
+  ],
+  "expect": "287922"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "7",
+   "6"
+  ],
+  "expect": "162583"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "8",
+   "6"
+  ],
+  "expect": "399871"
+ },
+ {
+  "source": "RFC 4226 Appendix D",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "9",
+   "6"
+  ],
+  "expect": "520489"
+ },
+ {
+  "source": "RFC 6238 Appendix B",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "1",
+   "8"
+  ],
+  "expect": "94287082"
+ },
+ {
+  "source": "RFC 6238 Appendix B",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "37037036",
+   "8"
+  ],
+  "expect": "07081804"
+ },
+ {
+  "source": "RFC 6238 Appendix B",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "37037037",
+   "8"
+  ],
+  "expect": "14050471"
+ },
+ {
+  "source": "RFC 6238 Appendix B",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "41152263",
+   "8"
+  ],
+  "expect": "89005924"
+ },
+ {
+  "source": "RFC 6238 Appendix B",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "66666666",
+   "8"
+  ],
+  "expect": "69279037"
+ },
+ {
+  "source": "RFC 6238 Appendix B",
+  "request": [
+   "hotp",
+   "3132333435363738393031323334353637383930",
+   "666666666",
+   "8"
+  ],
+  "expect": "65353130"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_enc",
+   "-"
+  ],
+  "expect": "-"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_dec",
+   "-"
+  ],
+  "expect": "-"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_enc",
+   "66"
+  ],
+  "expect": "5a673d3d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_dec",
+   "5a673d3d"
+  ],
+  "expect": "66"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_enc",
+   "666f"
+  ],
+  "expect": "5a6d383d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_dec",
+   "5a6d383d"
+  ],
+  "expect": "666f"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_enc",
+   "666f6f"
+  ],
+  "expect": "5a6d3976"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_dec",
+   "5a6d3976"
+  ],
+  "expect": "666f6f"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_enc",
+   "666f6f62"
+  ],
+  "expect": "5a6d397659673d3d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_dec",
+   "5a6d397659673d3d"
+  ],
+  "expect": "666f6f62"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_enc",
+   "666f6f6261"
+  ],
+  "expect": "5a6d3976596d453d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_dec",
+   "5a6d3976596d453d"
+  ],
+  "expect": "666f6f6261"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_enc",
+   "666f6f626172"
+  ],
+  "expect": "5a6d3976596d4679"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b64std_dec",
+   "5a6d3976596d4679"
+  ],
+  "expect": "666f6f626172"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32enc",
+   "-"
+  ],
+  "expect": "-"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32dec",
+   "-"
+  ],
+  "expect": "-"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32enc",
+   "66"
+  ],
+  "expect": "4d593d3d3d3d3d3d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32dec",
+   "4d593d3d3d3d3d3d"
+  ],
+  "expect": "66"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32enc",
+   "666f"
+  ],
+  "expect": "4d5a58513d3d3d3d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32dec",
+   "4d5a58513d3d3d3d"
+  ],
+  "expect": "666f"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32enc",
+   "666f6f"
+  ],
+  "expect": "4d5a5857363d3d3d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32dec",
+   "4d5a5857363d3d3d"
+  ],
+  "expect": "666f6f"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32enc",
+   "666f6f62"
+  ],
+  "expect": "4d5a58573659513d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32dec",
+   "4d5a58573659513d"
+  ],
+  "expect": "666f6f62"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32enc",
+   "666f6f6261"
+  ],
+  "expect": "4d5a585736595442"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32dec",
+   "4d5a585736595442"
+  ],
+  "expect": "666f6f6261"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32enc",
+   "666f6f626172"
+  ],
+  "expect": "4d5a5857365954424f493d3d3d3d3d3d"
+ },
+ {
+  "source": "RFC 4648 section 10",
+  "request": [
+   "b32dec",
+   "4d5a5857365954424f493d3d3d3d3d3d"
+  ],
+  "expect": "666f6f626172"
+ }
+]

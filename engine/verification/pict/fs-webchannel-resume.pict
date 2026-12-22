@@ -1,0 +1,3 @@
+Completion: replace, terminate, forward
+Buffered: readiness, missing, none
+Disposition: keep, close

@@ -1,0 +1,3 @@
+Product: analytics, dataconnect, remoteconfig, ailogic, testing, other
+Shape: v1, v2, legacy, blocking, legacyBlocking
+Policy: omitted, report, refuse

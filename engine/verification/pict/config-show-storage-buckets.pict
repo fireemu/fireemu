@@ -1,0 +1,3 @@
+Profile: emulator, strict, exact
+DefaultBucket: omitted, both, appspot.com, firebasestorage.app
+Buckets: omitted, empty, repeated

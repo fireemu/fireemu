@@ -1,0 +1,5 @@
+Profile: Emulator, Strict
+Sidecar: Absent, Allow
+FileFlags: Enabled, Disabled
+Override: Absent, AllOff, AllOn, Partial
+Operation: Read, Reset, Named

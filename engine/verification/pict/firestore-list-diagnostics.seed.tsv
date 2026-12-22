@@ -1,0 +1,10 @@
+Profile	Input	Presence
+Strict	Read	Duplicate
+Emulator	EmptyRead	Duplicate
+Strict	Page	Duplicate
+Emulator	Overflow	Single
+Strict	Transaction	Duplicate
+Emulator	EmptyTransaction	Single
+Strict	ReadFraction	Single
+Emulator	ReadOffset	Single
+Strict	Oneof	Duplicate

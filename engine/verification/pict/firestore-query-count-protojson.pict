@@ -1,0 +1,6 @@
+Profile: strict, emulator
+Field: limit, offset, both, limit_invalid_offset_negative, limit_negative_offset_invalid
+Encoding: number, string, wrapper, nested, wrapper_extra, empty_wrapper
+Value: min, underflow, negative, zero, positive, max, overflow, whole, fraction, null, bool
+IF [Field] IN {"limit_invalid_offset_negative", "limit_negative_offset_invalid"} THEN [Encoding] = "number";
+IF [Field] IN {"limit_invalid_offset_negative", "limit_negative_offset_invalid"} THEN [Value] IN {"underflow", "overflow", "fraction", "bool"};

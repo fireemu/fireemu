@@ -42,7 +42,7 @@ The toolchain is pinned in `lean-toolchain`; `elan` downloads it on first use.
 
 ```sh
 lake build                 # checks every proof and builds the generator
-lake exe corpus > ../../../crates/fireemu-core-session/tests/fixtures/lean-virtual-clock.corpus
+lake exe corpus > lean-virtual-clock.corpus
 ```
 
 The Rust side is `crates/fireemu-core-session/tests/clock_lean_corpus.rs`: it replays every

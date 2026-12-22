@@ -1,0 +1,5 @@
+Action	Target	Namespace
+Restore	Default	Suffix
+Reset	Default	Suffix
+Create	Named	Suffix
+Delete	Named	Suffix

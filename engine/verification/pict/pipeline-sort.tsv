@@ -1,0 +1,9 @@
+Profile	Style	Position
+emulator	camel	plain
+strict	snake	union
+strict	camel	empty
+emulator	camel	union
+emulator	snake	empty
+emulator	snake	where
+strict	snake	plain
+strict	camel	where

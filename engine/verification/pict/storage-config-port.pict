@@ -1,0 +1,6 @@
+# pict-order: 3
+Source: flag, reference, override
+Daemon: absent, fixed, auto
+Firebase: absent, empty, fixed, auto
+CLI: absent, fixed, auto
+Selection: storage, default, mixed, auth

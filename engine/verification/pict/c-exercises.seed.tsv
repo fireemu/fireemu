@@ -1,0 +1,9 @@
+Inventory	Match	Symbol	Path	Test	CLI
+Exception	Exact	Global	Absolute	Once	Absent
+Exception	Exact	Static	Relative	Absent	Once
+Exception	Exact	Static	Absolute	Zero	Zero
+Legacy	Exact	Global	Absolute	Absent	Absent
+Legacy	Exact	Static	Relative	Many	Many
+Exception	OtherFile	Static	Absolute	Many	Many
+Exception	OtherFunction	Global	Relative	Once	Once
+Exception	Exact	Global	Relative	Zero	Many

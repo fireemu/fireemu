@@ -2,11 +2,187 @@
 
 All notable changes to fireemu are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until 1.0.0, a minor release may change configuration, unsupported behavior, and edge-case semantics.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). From 1.0.0 onward, breaking changes to the public API require a major release, while minor and patch releases stay backward-compatible.
 
 Each release is a Git tag; the binaries and the npm packages are built from that tag by the release workflow. Behavior described as "matching production" was measured against a real Firebase project on the date named in the commit that introduced it.
 
 ## [Unreleased]
+
+## [1.0.0] - 2026-12-23
+
+First general-availability release of the single-binary C11 engine (replacing the 0.x Rust implementation, which remains archived on the `legacy/rust-v0` branch). Includes all additions and fixes from `1.0.0-rc.1` through `1.0.0-rc.9`, plus the changes below.
+
+### Added
+
+- `functions.allowLocalhostOrigins` (`fireemu.toml` / `fireemu.json`, default `false`) and `FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS` to extend Functions CORS allowlists with exact loopback origins (`localhost`, `127.0.0.1`, `[::1]`) under `strict` without overriding `cors: false`, plus a one-time `stderr` hint when a loopback origin is refused by a function's CORS allowlist.
+- Binary size metric support in the benchmark harness (`tools/bench/`) and landing page (`site/`, all 6 locales).
+
+### Changed
+
+- Promoted the C11 engine to `main` and removed legacy Rust crates, Cargo manifests, and Rust-only verification workflows (preserved on `legacy/rust-v0`), relocated `capabilities.json` to `spec/capabilities.json` and runner fixtures to `tools/runner-fixtures/`, switched Nix `flake.nix` to an offline C11 build, updated licenses/SBOM and `0.x` `legacy-v0` npm dist-tag protection, updated documentation and GH Pages guides for C11, and sped up CI by sharing the prebuilt daemon artifact across smoke/package/UI jobs with Playwright/pnpm caching.
+
+### Fixed
+
+- `functions.passthroughEnv`: suppress the false `is not implemented by femu_cli and is ignored` startup note when `functions.passthroughEnv` is configured.
+- Cloud Functions (`v1` Firestore triggers): populate `context.params` from the top-level IPC `params` payload so wildcard path parameters are delivered to 1st-gen Firestore handlers.
+- Cloud Functions (`emulator` profile): emit the official emulator's `authtype: "unknown"` and `authid: "fake-auth-id@gmail.com"` on Firestore `*.withAuthContext` events.
+- Cloud Functions discovery: detect repository checkouts using C11 project markers instead of `Cargo.toml`.
+- Realtime Database Rules regex: guard two NULL-pointer offset calculations found during C11 fuzz-replay verification, and account for UTF-16 mid-surrogate splitting in the RE2 fuzz invariant.
+
+## [1.0.0-rc.9] - 2026-12-22
+
+### Added
+
+- `functions.passthroughEnv` (`fireemu.toml` / `fireemu.json`, default `[]`) and `FIREEMU_FN_PASSTHROUGH_ENV` to forward selected host environment variables into Cloud Functions workers under `strict` (while continuing to block credential/emulator override variables), plus a one-time `strict` startup note when unset.
+- `fireemu/testing`: `world.faults.set(rules)`, `world.faults.get()` and `world.faults.clear()`, with TypeScript types that accept only the operation and action pairs the daemon allows, and a [fault injection guide](docs/fault-injection.md) covering every operation, match key and action.
+- `fireemu/testing`: with `functionsSnapshotMode: 'copy'` (the default), `createTestWorld()` prints one `stderr` warning per process when copying the Functions sources and dependencies exceeds 5,000 files, 100 MiB or 2 seconds, and names the faster mode. The [test worlds guide](docs/test-worlds.md#choose-a-functions-snapshot-mode) compares the modes.
+- CLI DX: validate `firebase.json` during `fireemu doctor` and `fireemu init`, report multiple configuration errors with line numbers without duplicating prefixes, print end-of-`exec` summaries for missing indexes (`--write-missing-indexes`, documented in `docs/firebase-migration.md`) and unconfigured Security Rules denials, detect unsupported Functions runtimes in `up --plan`, suggest close commands for unknown subcommands, clarify Hub locator contention warnings, and emit one-time `stderr` hints for `functions.clock.date = "virtual"` on `clock advance` and `firestore.edition = "enterprise"` on Enterprise-only rejections.
+- Formal TLA+ specifications (`AuthRefreshProvider.tla`, `SessionUploads.tla`) and production conformance fixtures (`rules-fs-java-parity-production.json`, `storage-url-length-production.json`, `auth-oob-email-validation-production.json`).
+
+### Changed
+
+- `fireemu/testing`: an inline `config` object that mixes fireemu settings with `firebase.json` keys is now rejected with a message naming one key of each. Previously some of those settings were silently ignored.
+- `--import`: raise the Cloud Storage object import cap from `10,000` to `1,000,000`, report the exact exceeded limit name and value on import failure, and warn on export when an output exceeds import bounds.
+
+### Fixed
+
+- `firebase.json` loading: accept `firestore.location` (written by `firebase init firestore`), default omitted `functions.source` to `"functions"`, strip UTF-8 BOM and JSONC `//` / `/* */` comments, accept official schema keys (`firestore.edition`, `firestore.dataAccessMode`, `firestore.target`, `functions.kit`, `functions.instances`, `functions.sourcePackage`, `functions.port`), honor `emulators.firestore.edition`, and warn instead of failing startup on unknown keys (while keeping `config lint` strict).
+- Cloud Functions runtime: populate `FIREBASE_CONFIG.databaseURL` and `FIREBASE_DATABASE_EMULATOR_HOST` for Node.js workers, register all regions of multi-region Gen 1 and Gen 2 functions, populate `event.additionalUserInfo` and sign-in method suffixes on Blocking Auth events, sanitize invalid UTF-8 in `.env` / `.secret.local` to U+FFFD, and avoid silent 1,024-byte path truncation on long non-ASCII Functions directories.
+- Firebase Auth: preserve the issuing `firebase.sign_in_provider` and second-factor claim across `securetoken.googleapis.com/v1/token` refresh-token exchanges (e.g. password accounts signed in via `google.com`), evict expired OOB and phone verification codes, and enforce a 1,000-entry per-kind cap.
+- Firestore, Security Rules & RE2/J (live production Java parity): add Pipeline-specific regex preprocessing (matching all 272 recorded production steps), align Rules string `<`/`>` comparison to UTF-16 code unit order, `trim()` to `<= U+0020`, `string(float)` to Java `Double.toString`, `math.round`/`int()`/`float()` and NaN ordering comparisons to live production, raise regex nesting limit to 20 and pattern length to 4,096 with named groups/`\Q...\E`/octal/RE2/J `replace()`, allow canonical Datastore numeric document IDs (`__id<int64>__`), round `serverTimestamp()` to milliseconds in `emulator` profile, fail Enterprise `ExecutePipeline` `explainOptions` promptly (2–42 ms instead of ~7 s) with `INVALID_ARGUMENT` for malformed paths, validate REST write `doubleValue` and `integerValue: 5.0` against production, and preserve embedded NUL in Logging `level`.
+- Cloud Storage & Test Worlds stability: scope resumable uploads to their owning session on default and named reset/restore/delete, expire resumable uploads after 7 days on the virtual clock, capture and restore `fs_admin` (field config, TTL, indexes) in named session snapshots, align strict Storage URL cutoff to `> 16,384` bytes matching live Google Front End, preserve `storageClass` and report Auth/Storage omissions on export, and use `femu_hub_temp_dir` (`GetTempPathA`) for Windows spill files.
+- Wire, Event Loop & Fault Injection: replace HPACK dynamic table `memmove` with a ring buffer, dynamically allocate poll backend FD arrays (supporting `> 256` connections on Windows), and strictly reject unknown fault plan status codes and `match` keys with valid-operation diagnostics.
+- `fireemu/testing`: `createTestWorld({ config: { firestore: { missingIndexes: 'report' } } })` and other inline fireemu configurations without `schemaVersion` no longer fail with `firebase.json: unknown key`; `schemaVersion: 1` is filled in without changing the caller's object. Inline `firebase.json` content is still accepted.
+
+## [1.0.0-rc.8] - 2026-12-22
+
+### Added
+
+- Test Worlds: formal TLA+ specification (`NamedRestore.tla`) and negative violation configurations verifying named session snapshot restore atomicity, ID-token epoch preservation, OIDC lifecycle rotation, and per-project runtime Firestore Security Rules rollback, registered in `verify-tla.sh`.
+
+### Fixed
+
+- Cloud Storage & Firestore (`strict`): allow unsigned `@firebase/rules-unit-testing` mock ID tokens (`alg: "none"`) across projects when `auth.allowCrossProjectIdTokens = true` is configured, enforcing Security Rules `request.auth.uid` checks on both Firestore and Cloud Storage.
+- Cloud Storage (`strict`): reject request targets of `16 KiB` or longer (`>= 16,384` bytes, including trailing `?` and before body admission) with `400 Bad Request`, matching live Google Front End behavior on `firebasestorage.googleapis.com` and `storage.googleapis.com`.
+- Test Worlds (Realtime Database): authenticate named session Auth users under `strict` when accessing `<session>-default-rtdb` or bare `<session>` namespaces, and inherit startup `database.rules.json` rules and indexes onto `<project>-default-rtdb` on `POST /v1/sessions` (failing closed with `500` on error).
+- Test Worlds (Cloud Storage Rules): resolve `firestore.get()` and `firestore.exists()` against the bucket's owning project rather than always reading the default project.
+- Test Worlds (Session Lifecycle & Snapshots): delete per-project runtime Firestore Security Rules on `DELETE /v1/sessions/{name}` and creation rollback, capture and restore per-project runtime Firestore Security Rules in named session snapshots, and preserve pre-snapshot ID token validity while rotating OIDC lifecycle epoch during `POST /v1/sessions/{name}:restore`.
+- Server concurrency: raise default per-product listener connection limit from `256` to `1,024`, propagate `daemon.maxConnections` consistently across product listeners, and emit a rate-limited `stderr` warning when the limit is reached.
+- Tests: deflake `49w-fs-webchannel` under parallel load and zero-initialize `femu_profile_t` in `test_cov_functions_rt.inc`.
+
+## [1.0.0-rc.7] - 2026-12-22
+
+### Fixed
+
+- Cloud Functions (Windows/MinGW): cast `sizeof(struct sockaddr_in)` / `sizeof(struct sockaddr_in6)` to `socklen_t` in `rt_peer_address` to fix `-Werror=sign-compare` on `win32-x64` release builds (includes all changes from `1.0.0-rc.6`, which was not published).
+
+## [1.0.0-rc.6] - 2026-12-22
+
+### Added
+
+- Opt-in `auth.allowCrossProjectIdTokens` (`fireemu.toml` / `fireemu.json`, default `false`) and `FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS=true` across Firestore, Cloud Storage (dedicated and shared listeners), and Realtime Database Security Rules, verifying signature, issuer-audience match, expiry, and revocation against the token's own `aud` project while emitting a one-time `strict` `stderr` hint when cross-project audience refusal occurs.
+- `GET /emulator/action` handler for email verification, password reset, email change, and email-link sign-in links (including tenant-scoped `&tenantId=` links and `303 See Other` redirects).
+- Full WebChannel `Listen` query and target parity with gRPC `Listen`: recursive `AND`/`OR` `compositeFilter`, `select`, `startAt`, `endAt`, `offset`, `orderBy`, `limit`, multiple `documents` targets, `once`, `readTime` (`RESET` resume), `expectedCount`, and `labels`.
+- Formal TLA+ deadlock models (`FunctionsOutboxSelfTrigger.tla`, `BlockingAuthReentrantPump.tla`) and negative violation configurations registered in `verify-tla.sh`.
+
+### Fixed
+
+- Firestore: `recursiveDelete(collection)` of the Admin SDK no longer leaves documents whose IDs start with a digit or an uppercase letter. Canonical numeric IDs (`__id<int64>__`) now sort before every other ID in signed integer order, and single-collection `__name__` cursor scans no longer skip them via raw string B-tree bounds.
+- Firestore (`strict`): accept the reference bounds that the Admin SDK's `recursiveDelete` puts in its query filters instead of answering `INVALID_ARGUMENT`.
+- Firestore Security Rules: prove `list` queries from nested field paths, every value of `in` and `documentId() in`, `array-contains`, `array-contains-any`, `<`, `<=`, `>`, `>=`, `!=`, `not-in`, and `OR` below `AND` (each branch must satisfy the rule), and fix `resource.get([...], default)` on unconstrained fields.
+- Firestore: `beginTransaction` with `retryTransaction` releases the locks of the attempt it replaces, and refuses tokens not issued by this database or belonging to a read-only transaction.
+- Firestore: `arrayUnion`, `arrayRemove`, `array-contains-any`, and `in` on large arrays now allocate memory proportional to the sum of operand sizes rather than their product.
+- Cloud Functions: resume deferred Firestore transaction lock waits inside `femu_server_pump_reentrant_once`, isolate `.env`/`.secret.local` from overriding `GOOGLE_APPLICATION_CREDENTIALS`/`CLOUDSDK_*`, inherit non-credential parent environment variables in `emulator` profile, drain buffered Blocking Auth worker replies before declaring timeout, align Blocking Auth concurrency with `functions.maxGlobalConcurrency` with a 32-frame synchronous nesting depth cap, and support IPv6 peer addresses in `X-Forwarded-For`.
+- Test Worlds & Realtime Database: preserve `database.rules.json` and declared indexes on reset/restore, exclude named sessions from default RTDB/PubSub/Firestore Admin reset and restore, clear pre-existing project state atomically on named session creation (with rollback), capture and restore Firestore/Storage Rules and Pub/Sub backlog in default snapshots, check `-default-rtdb` ownership before removing bare namespaces on session delete, and match bare RTDB namespaces for unsigned emulator tokens.
+- Firebase Auth: ignore ephemeral OOB/SMS/rate-limit keys during export and report active-tenant omissions without aborting multi-product exports, restore `emailLinkSignin` and `initialEmail` on import, raise `--only auth` `accounts.json` inspection limit to 64 MiB, and fix MFA sign-in SMS log matching and 64-byte TOTP secret decoding.
+- Core & Cloud Storage: guard `process_bidi_stream_data` and `abort_active_h2_bidi_streams` against closed connections/freed slots, replace `!c->rbuf` idle check with `received_input`, synchronize poll events via `femu_server_sync_conn_events`, and dynamically allocate Storage media response headers (`Content-Range` and `Content-Type` before `x-goog-meta-*`).
+
+## [1.0.0-rc.5] - 2026-12-22
+
+### Added
+
+- Listen on both `127.0.0.1` and `::1` for every service whose `emulators.<name>.host` is `localhost` or unset, so clients that resolve `localhost` to `::1` no longer get `ECONNREFUSED`. The IPv6 listener is best effort (a host without IPv6, or a taken port, leaves the service on IPv4), the reported address stays `127.0.0.1`, and an explicit `127.0.0.1` or `::1` still binds that address alone.
+- Support `--opt=value` syntax across all 15 value-taking CLI options on `fireemu exec` and `fireemu up` (`--project=`, `--only=`, `--config=`, `--firebase-json=`, `--import=`, `--export-on-exit=`, `--*-port=`), preserving explicit values starting with `-`.
+- Support configurable Functions EventOutbox capacity (`functions.maxOutboxRecords` and `FIREEMU_FN_MAX_OUTBOX_RECORDS`, 1–262,144, default 65,536 records / 256 MiB) and emit rate-limited `stderr` warnings when outbox capacity is exhausted.
+- Support `POST /<project>/<region>/<name>-<index>` manual HTTP invocation of `onSchedule` functions when Pub/Sub is inactive (matching official `firebase-tools` behavior).
+- Emit one-time `stderr` diagnostic notes in `strict` profile when refusing undeclared named Firestore databases (bounded to 32 noted databases) or raw JSON custom tokens without altering production HTTP/gRPC response bodies.
+
+### Fixed
+
+- Cloud Functions EventOutbox deadlock: break self-triggering write deadlocks under high parallel load by routing Functions workers through a dedicated loopback Firestore endpoint with a +4,096 record / +16 MiB worker reserve (returning non-retriable `FAILED_PRECONDITION` if the hard reserve is exhausted), raising Eventarc outbox parity to 65,536 records, propagating the worker flag through WebChannel writes, and switching outbox retirement from O(N²) `memmove` to an O(1) circular doubly-linked FIFO.
+- Daemon runtime logging: route POSIX daemon `stdout`/`stderr` through a nonblocking diagnostic relay with enlarged socket buffers and short-write retries so a full parent pipe can never stall the reactor and large (`>8 KiB`) logs are not truncated when drained.
+- Firebase Auth (MFA): preserve caller-supplied `mfaEnrollmentId` and `enrolledAt` (and retain existing TOTP secrets, replay state, and `enrolledAt` when omitted) during Admin `accounts:update` multi-factor updates.
+- Firebase Auth: match live Identity Platform production on `accounts:update` empty `oobCode` (`INVALID_OOB_CODE`) and empty `{}` body (`INVALID_REQ_TYPE`), and reject malformed email addresses (`invalid@`, `@invalid`, `a@b@c.com`) with `INVALID_EMAIL`.
+- `--export-on-exit` and `--import`: keep objects stored in another project's default bucket (`other.appspot.com`, `other.firebasestorage.app`) while enforcing project ownership on Firestore managed export/import.
+- Cloud Storage: accept objects up to 256 MiB when `storage.maxObjectBytes` is not set, as `config show` reports, and apply the configured limit to resumable uploads (1 GiB total budget) and `--import` as well.
+- Pub/Sub, Realtime Database and gRPC: fix use-after-free crashes when a client's connection breaks while the server is sending to it, during a StreamingPull delivery, during a reset or snapshot restore with `onDisconnect` writes pending, and when an HTTP/2 stream error meets a full output queue.
+
+## [1.0.0-rc.4] - 2026-12-22
+
+### Added
+
+- Support `--profile <strict|emulator>` on `fireemu exec` and `fireemu up` (including `--profile=` form).
+- Accept `functions[].disallowLegacyRuntimeConfig` (boolean) in `firebase.json` as a known Firebase CLI key with an informational note.
+
+### Fixed
+
+- Cloud Storage (`strict`): preserve raw bytes and `ETag` on `alt=media` downloads for `Content-Type: application/json` objects across `/download/storage/v1/`, `/storage/v1/`, and `/v0/` routes instead of reformatting JSON payloads.
+- Browser-origin emulator wipes: allow loopback `Origin` (`localhost`, `127.0.0.1`, `[::1]`) `DELETE` and CORS `OPTIONS` preflight on `/emulator/v1/...` wipe routes while keeping external origins and `/v1/` control routes strictly protected, and handle allowed-Origin Auth wipe `OPTIONS` preflight cleanly under `--require-control-token`.
+- Firestore (`strict`): treat structurally valid pre-wipe generation Listen resume tokens as `RESET` after `/emulator/v1/.../documents` clears while still rejecting malformed tokens.
+- Cloud Tasks (`emulator`): prefix `task.name` with `/` to match official emulator SDK expectations and normalize leading `/` consistently across task registration, duplicate detection, and deletion.
+- Cloud Functions: list only HTTP-callable functions in HTTP 404 responses and print guidance when a scheduled trigger name is requested.
+- Firestore (`emulator`): evaluate Security Rules before `exists: true` preconditions on `updateDoc` so rules-denied collections return `PERMISSION_DENIED` instead of `NOT_FOUND`.
+- Unify explicit `storage.defaultBucket` handling across `FIREBASE_CONFIG`, Storage triggers, bucket listings, and ready files in both `strict` and `emulator` profiles.
+- Improve CLI/config diagnostics: add `--firebase-json` hint when `--config` receives a `firebase.json` file, clarify Web Frameworks `hosting.source` notes, and suggest `--only` when the configured `functions/` directory is missing.
+
+## [1.0.0-rc.3] - 2026-12-21
+
+### Added
+
+- Configurable daemon concurrency limits in `fireemu.toml` / `fireemu.config.json` (`[daemon]` `maxConnections`, `h2MaxConcurrentStreams`, `maxActiveTransactions`) and environment variable overrides (`FIREEMU_MAX_CONNECTIONS`, `FIREEMU_H2_MAX_CONCURRENT_STREAMS`, `FIREEMU_MAX_ACTIVE_TRANSACTIONS`), with `fireemu config show` and JSON schema support.
+
+### Changed
+
+- Converted four fixed-capacity runtime tables to lazily allocated, dynamically grown heap arrays (reducing idle RSS to ~3.9 MiB): Firestore active transactions (default 4,096, max 16,384), per-project Firestore Security Rulesets (max 4,096), Storage resumable uploads (max 4,096, with dynamically grown XML multipart part tables), and Functions concurrent HTTP proxies (max 1,024).
+- Raised remaining Spark-tier hardcoded 200 limits to Blaze-compatible ceilings (8,192) for `firestore.indexes.json` `fieldOverrides`, Firestore Admin API `CreateIndex`, and Enterprise `textIndexes`; accepted `limits.firestorePlan.billingEnabled = true`; and raised `firebase.json` Firestore database declarations from 17 to 101 (`(default)` + 100 named databases) with heap-backed storage.
+- Raised per-product port default concurrent connections from 64 to 256 with idle HTTP/1 keep-alive eviction.
+- Cached B-tree subtree byte weight in `femu_cow_btree`, added selective FPB2 field decoding, `__name__` cursor range bounds (PAL-proved), and per-row gRPC encode arena reuse for faster Firestore writes, queries, and aggregations with lower peak RSS.
+
+### Fixed
+
+- Raise `RLIMIT_NOFILE` at CLI startup on POSIX and evict idle keep-alive connections (with backoff when unrecoverable) on `EMFILE`/`ENFILE`/slot exhaustion, fixing the busy-loop hang under high parallel load on macOS.
+- Align `strict` Auth ID token `aud`/`iss` with explicit target projects (including token refresh), and accept project-scoped signed ID tokens across Firestore, Cloud Storage, and Realtime Database while still rejecting mismatched audiences.
+- Reject empty MFA enrollment IDs on `accounts/mfaEnrollment:withdraw` under the `strict` profile.
+
+## [1.0.0-rc.2] - 2026-12-21
+
+### Fixed
+
+- Raise the `firestore.indexes.json` composite index limit from 200 to 8,192 in both `emulator` and `strict` profiles so Blaze-plan projects with more than 200 composite indexes start cleanly.
+- Raise the CLI default concurrent connection limit from 32 to 1,024 and HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` from 8 to 256 so parallel test runners and high-fanout `onSnapshot` listeners do not drop connections or time out.
+- Raise the concurrent active Firestore transaction limit from 64 to 256 and return an explicit `too many active transactions` diagnostic on both REST and gRPC.
+- Isolate Firestore Security Rules per `(project, database)` when loaded via `/emulator/v1/projects/{project}...:securityRules`, and reflect account-API project / admin `targetProjectId` in Auth ID token `aud` under the `emulator` profile.
+- Filter Functions Firestore background triggers by project ID and suppress queued background trigger delivery while `disableBackgroundTriggers` is active.
+
+## [1.0.0-rc.1] - 2026-12-21
+
+### Added
+
+- Test Worlds can snapshot and restore Realtime Database state.
+- Auth export and import preserve password hashes and salts for password-based accounts.
+
+### Changed
+
+- The C11 engine uses F*, Pulse and PAL, with 7,305 PAL-proved contracts and zero legacy functions. The binary is about 7 MB and cold starts take under 10 ms.
+
+### Fixed
+
+- Functions startup errors now include multi-line diagnostics.
+- `fireemu init` pins the configuration schema to the full SemVer tag, including prerelease identifiers.
+
+### Known limitations
+
+- On Windows, `emulators:export` fails closed in this release candidate. Use macOS or Linux to export emulator data.
 
 ## [0.80.8] - 2026-12-22
 

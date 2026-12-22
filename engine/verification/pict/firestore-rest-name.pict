@@ -1,0 +1,4 @@
+Operation: Commit, BatchGet, BatchWrite, Delete
+Name: Collection, Parent, Dot, DotDot, Reserved, ReservedCollection, Long, Limit, Nested, Control, Empty, OddReserved, CollectionDot, LongCollection, Normal
+Profile: emulator, strict
+IF [Operation] = "Delete" THEN [Name] IN {"Collection", "Reserved", "ReservedCollection", "Long", "Limit", "Nested", "OddReserved", "LongCollection", "Normal"};

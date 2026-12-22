@@ -1,0 +1,7 @@
+# A target expands multiple instances using the same file. A tail is a separate instance after the expanded target.
+Layout: single, target, tail
+Count: 1, 17, 18, 256, 257
+Rules: valid, missing, malformed, syntax, nul, large
+IF [Layout] = "single" THEN [Count] = 1;
+IF [Layout] = "target" THEN [Count] <> 1 AND [Rules] = "valid";
+IF [Layout] = "tail" THEN [Count] = 18 AND [Rules] <> "valid";

@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Transport: rest, grpc
+Source: empty, collection, omitted, null
+{Profile, Transport}@2
+IF [Transport] = "grpc" THEN [Source] IN {"empty", "collection"};

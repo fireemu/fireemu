@@ -1,0 +1,5 @@
+Profile: strict
+Running: None, Same
+Due: 1, 2, 3
+Overlap: allow, skip, queue, reject, skip-in-flight
+CatchUp: all, latest, none

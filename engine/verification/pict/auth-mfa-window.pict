@@ -1,0 +1,4 @@
+Profile: strict, emulator, exact
+State: MANDATORY, ENABLED, DISABLED
+Window: missing, zero, one, ten
+Extra: none, before, after

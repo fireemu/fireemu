@@ -1,0 +1,11 @@
+Profile	Primary	Factor
+Strict	Shared	Primary
+Emulator	Shared	Different
+Exact	Distinct	Primary
+Strict	Absent	Primary
+Emulator	Absent	Absent
+Strict	Distinct	Absent
+Emulator	Distinct	Primary
+Exact	Shared	Absent
+Exact	Absent	Different
+Strict	Distinct	Different

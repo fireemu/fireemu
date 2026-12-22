@@ -27,6 +27,7 @@ import { blockingFailure } from "./blocking-error.mjs";
 import { blockingEvent, loadIdentityParsers, portedIdentityParsers } from "./blocking-event.mjs";
 import { blockingResult } from "./blocking-response.mjs";
 import { boundLogMessage, createInvocationLogger } from "./log-context.mjs";
+import { invokeTask } from "./task-dispatch.mjs";
 import { installTaskAuthEnvironment, runWithTaskAuth, takeTaskIdentityMarker } from "./task-auth.mjs";
 import { invocationFailure } from "./invocation-error.mjs";
 import { InvocationBudget, readFrames } from "./protocol.mjs";
@@ -1252,7 +1253,7 @@ function v1Context(msg) {
         )
           ? `projects/${event.project}/databases/${event.database}/documents/${event.document}`
           : event.source,
-        params: event.params || {},
+        params: msg.params || event.params || {},
         // Production's Gen1 Firestore context has an empty `notSupported` member (all 60 recorded frames).
         notSupported: {},
       };
@@ -1623,11 +1624,14 @@ function writtenFirestoreEvent(event) {
   return { ...event, datacontenttype: "application/protobuf", data: Buffer.from(writtenFirestoreCodec.encode(message).finish()) };
 }
 
-async function invoke(functions, manifest, msg) {
+async function invoke(functions, manifest, msg, httpPort) {
   const spec = manifest.functions.find((f) => f.name === msg.function);
   if (!spec) throw new Error("unknown function");
   if (msg.entryPoint !== undefined && msg.entryPoint !== spec.entryPoint) {
     throw new Error("entry point does not match the function manifest");
+  }
+  if (msg.trigger === "tasks" && spec.trigger?.type === "tasks" && httpPort) {
+    return invokeTask(spec, msg, httpPort);
   }
   if (msg.trigger !== spec.trigger?.type ||
       !["schedule", "database", "firestore", "storage", "pubsub", "eventarc", "auth", "remoteConfig"].includes(msg.trigger)) {
@@ -1697,7 +1701,7 @@ async function invoke(functions, manifest, msg) {
           throw new Error(`unsupported trigger ${msg.trigger}`);
       }
     },
-    msg.invocationId,
+    msg.logInvocationId ?? msg.invocationId,
   );
 }
 
@@ -1781,12 +1785,13 @@ async function main() {
       // Retire on overflow; never report an unexecuted request as successful or
       // retry uncertain in-flight side effects inside this runner.
       const release = activeInvocations.reserve(msg.invocationId, payloadBytes);
-      invoke(functions, manifest, msg)
-        .then(() => send({ type: "result", invocationId: msg.invocationId, ok: true }))
+      invoke(functions, manifest, msg, httpPort)
+        .then(status => send({ type: "result", invocationId: msg.invocationId, ok: true,
+          taskStatus: msg.trigger === "tasks" ? status : undefined }))
         .catch((error) => {
           const failure = invocationFailure(error);
           try {
-            log("error", failure.diagnostic, msg.invocationId, msg.function);
+            log("error", failure.diagnostic, msg.logInvocationId ?? msg.invocationId, msg.function);
           } catch {
             // Diagnostic output cannot suppress the invocation's failure result.
           }
@@ -1794,6 +1799,8 @@ async function main() {
             type: "result",
             invocationId: msg.invocationId,
             ok: false,
+            taskStatus: msg.trigger === "tasks" ? error?.taskStatus : undefined,
+            taskTimedOut: msg.trigger === "tasks" && error?.taskTimedOut === true ? true : undefined,
             error: failure.message,
           });
         })

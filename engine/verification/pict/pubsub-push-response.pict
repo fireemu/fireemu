@@ -1,0 +1,12 @@
+# Pub/Sub PS-7: reading a push endpoint's answer and judging it (native/pubsub/femu_ps_push.c
+# `femu_ps_push_response_read` and `femu_ps_push_is_ack`; reference: crates/fireemu-adapter-pubsub/src/push.rs
+# `read_http_response_status` and `PushAckPolicy`). Up to 8 informational responses (100 Continue) may come before the
+# final one, a 9th is refused; 102 alone at the close is a final status; 204 and 304 end at their head whatever the
+# framing says; other answers end with their Content-Length body, their last chunk or the close. Strict acknowledges
+# 102, 200, 201, 202 and 204 only; the emulator any 2xx. Arrival "bytewise" feeds every prefix (each must ask for
+# more) before the whole answer. test_ps_7_push_pict (test/test_ps_7.inc) runs each row.
+Profile: emulator, strict
+Status: 102, 200, 201, 202, 203, 204, 206, 299, 304, 404, 500, 078
+Informational: 0, 1, 8, 9
+Framing: length, chunked, close
+Arrival: whole, bytewise

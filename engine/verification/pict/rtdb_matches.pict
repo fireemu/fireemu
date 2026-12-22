@@ -1,0 +1,4 @@
+Pattern: ascii, unicode, count, complement, escape, range, nested, units, shorthand, operator, union
+Subject: empty, ascii, number, emoji, newline, accented, pair
+Negated: yes, no
+Dialect: strict, emulator

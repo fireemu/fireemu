@@ -263,3 +263,114 @@ console.log(JSON.stringify(calls));
   const { stdout } = await execFileAsync(process.execPath, [script], { cwd: root });
   assert.deepEqual(JSON.parse(stdout.trim()), ['beforeAll', 'beforeEach', 'afterAll']);
 });
+
+test('an inline config without schemaVersion starts a world with its fireemu settings', { skip: !hasBinary }, async () => {
+  const config = { firestore: { missingIndexes: 'report' } };
+  const world = await createTestWorld({ binaryPath, services: ['firestore'], config });
+  try {
+    assert.equal((await world.clock.get()).session, 'default');
+    assert.deepEqual(config, { firestore: { missingIndexes: 'report' } });
+  } finally {
+    await world.dispose();
+  }
+});
+
+const commit = async (world, id) => (await fetch(
+  `${world.endpoints.firestore.url}/v1/projects/${world.projectId}/databases/(default)/documents/items?documentId=${id}`,
+  { method: 'POST', headers: { authorization: 'Bearer owner', 'content-type': 'application/json' }, body: '{"fields":{}}' },
+)).status;
+
+test('world.faults installs, reports and clears a plan, and state rewinds restore the captured one', { skip: !hasBinary }, async () => {
+  const world = await createTestWorld({ binaryPath, services: ['firestore'] });
+  try {
+    const empty = { session: 'default', plan: null, fired: [], droppedFired: 0, counters: {} };
+    assert.deepEqual(await world.faults.get(), empty);
+    const rules = [{ match: { operation: 'firestore.commit', nth: 2 }, action: { type: 'returnError', code: 'ABORTED' } }];
+    assert.deepEqual(await world.faults.set(rules), { session: 'default', installed: true, rules: 1 });
+    assert.deepEqual([await commit(world, 'one'), await commit(world, 'two'), await commit(world, 'three')], [200, 409, 200]);
+    const report = await world.faults.get();
+    assert.deepEqual(report, {
+      session: 'default',
+      plan: { seed: 0, rules: [{ match: { operation: 'firestore.commit', nth: 2, function: null, eventType: null }, action: { type: 'returnError', code: 'ABORTED' } }] },
+      fired: [{ operation: 'firestore.commit', occurrence: 2, functionOccurrence: null, function: null, action: 'returnError ABORTED' }],
+      droppedFired: 0,
+      counters: { 'firestore.commit': 3 },
+    });
+
+    await assert.rejects(world.faults.set([{ match: { operation: 'firestore.read' }, action: { type: 'duplicate', count: 1 } }]), error => {
+      assert.equal(error.status, 400);
+      assert.match(error.message, /rules\[0\].*action does not apply to operation/);
+      return true;
+    });
+    assert.deepEqual(await world.faults.get(), report, 'a refused plan keeps the installed one');
+
+    // A checkpoint captures the plan with its counters.
+    await world.faults.set(rules);
+    assert.equal(await commit(world, 'four'), 200);
+    const checkpoint = await world.checkpoint();
+    await world.faults.clear();
+    assert.deepEqual(await world.faults.get(), empty);
+    await world.restore(checkpoint);
+    assert.deepEqual((await world.faults.get()).counters, { 'firestore.commit': 1 });
+    assert.equal(await commit(world, 'five'), 409);
+
+    // The startup baseline has no plan until rebaseline() captures one.
+    await world.resetState();
+    assert.deepEqual(await world.faults.get(), empty);
+    await world.faults.set(rules);
+    await world.rebaseline();
+    await world.faults.clear();
+    await world.resetState();
+    assert.equal((await world.faults.get()).plan.rules.length, 1);
+    await world.reset();
+    assert.deepEqual(await world.faults.get(), empty);
+  } finally {
+    await world.dispose();
+  }
+});
+
+test('a delay fault moves the virtual clock instead of waiting', { skip: !hasBinary }, async () => {
+  const world = await createTestWorld({ binaryPath, services: ['firestore'], clockStart: '2026-01-01T00:00:00Z' });
+  try {
+    await world.faults.set([{ match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'delay', seconds: 90 } }]);
+    assert.equal(await commit(world, 'delayed'), 200);
+    assert.equal((await world.clock.now()).toISOString(), '2026-01-01T00:01:30.000Z');
+  } finally {
+    await world.dispose();
+  }
+});
+
+// The table of docs/fault-injection.md and the FaultRule type state these pairs.
+test('the daemon accepts exactly the documented operation and action pairs', { skip: !hasBinary }, async () => {
+  const common = ['returnError', 'delay', 'timeout', 'dropConnection'];
+  const allowed = {
+    'firestore.commit': [...common, 'transactionConflict'],
+    'firestore.read': common,
+    'firestore.beginTransaction': common,
+    'storage.upload': [...common, 'transactionConflict'],
+    'storage.read': common,
+    'storage.delete': common,
+    'storage.list': common,
+    'storage.request': common,
+    'functions.invoke': [...common, 'crashRunner', 'deadLetter'],
+    'functions.deliver': ['duplicate'],
+  };
+  const actions = [
+    { type: 'returnError', code: 'UNAVAILABLE' }, { type: 'delay', seconds: 1 }, { type: 'timeout' }, { type: 'dropConnection' },
+    { type: 'transactionConflict' }, { type: 'crashRunner' }, { type: 'deadLetter' }, { type: 'duplicate', count: 1 },
+  ];
+  const world = await createTestWorld({ binaryPath, services: ['firestore'] });
+  try {
+    for (const [operation, types] of Object.entries(allowed)) {
+      for (const action of actions) {
+        const accepted = await world.faults.set([{ match: { operation }, action }]).then(() => true, error => {
+          assert.equal(error.status, 400, error.message);
+          return false;
+        });
+        assert.equal(accepted, types.includes(action.type), `${operation} with ${action.type}`);
+      }
+    }
+  } finally {
+    await world.dispose();
+  }
+});

@@ -1,0 +1,4 @@
+Command: show, up
+Service: auth, firestore, storage, functions, eventarc, tasks, pubsub, database, appcheck, hosting, remoteconfig, apphosting, ui, unknown
+Qualifier: bare, empty, demo, nested
+List: single, spaced, firstBad, lastBad

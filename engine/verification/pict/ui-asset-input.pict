@@ -1,0 +1,5 @@
+name: root, index, marker, parent, doubledot, known, missing, directory, encoded, dotted_dir
+prefix: none, slash, many
+page: both, first, missing, short
+config: blank, plain, lt, script
+nonce: absent, short, normal

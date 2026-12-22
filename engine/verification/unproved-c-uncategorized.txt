@@ -1,0 +1,1 @@
+# Excused functions from before the category rule (2026-12-18). Only shrinks: give each a category, then run scripts/check-proved-c.py --prune.

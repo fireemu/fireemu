@@ -1,0 +1,10 @@
+Profile	Order	Offset
+emulator	only	0
+strict	only	-1
+strict	only	1
+emulator	beforeLimit	1
+emulator	afterLimit	1
+strict	beforeSort	1
+strict	afterSort	1
+strict	repeated	9223372036854775807
+strict	only	-9223372036854775808

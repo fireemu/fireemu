@@ -1,0 +1,7 @@
+Operation	Pairs	Parameter
+create	small	duplicate
+create	after_32	single
+list_size	after_32	encoded_duplicate
+list_token	small	duplicate
+patch	after_32	single
+patch	after_32	encoded_duplicate

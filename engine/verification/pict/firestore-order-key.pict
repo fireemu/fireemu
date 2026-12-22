@@ -1,0 +1,13 @@
+# Combinatorial model for Firestore Value Canonical Order Key (memcomparable encoding)
+LeftKind: null, bool, nan, int64, double, timestamp, string, bytes, reference, geopoint, array, vector, map
+RightKind: same_kind, cross_int_double, adjacent_rank, distant_rank
+NumericEdge: none, neg_zero_pos_zero, nan_payload_variants, pow2_53_boundary, i64_min_exact_f64, i64_max_vs_pow2_63, inf_edges, fractional_mid
+ByteStringEdge: none, embedded_nul_0x00, slash_vs_bang_ref, bmp_vs_astral_utf8, prefix_extension
+ContainerEdge: flat, empty_vs_singleton, vector_len_vs_elem, map_key_order_tiebreak
+
+IF [RightKind] = "cross_int_double" THEN [LeftKind] = "int64" OR [LeftKind] = "double";
+IF [NumericEdge] <> "none" THEN [LeftKind] = "nan" OR [LeftKind] = "int64" OR [LeftKind] = "double" OR [LeftKind] = "geopoint" OR [LeftKind] = "vector";
+IF [ByteStringEdge] = "slash_vs_bang_ref" THEN [LeftKind] = "reference";
+IF [ByteStringEdge] = "bmp_vs_astral_utf8" THEN [LeftKind] = "string" OR [LeftKind] = "reference" OR [LeftKind] = "map";
+IF [ContainerEdge] = "vector_len_vs_elem" THEN [LeftKind] = "vector";
+IF [ContainerEdge] = "map_key_order_tiebreak" THEN [LeftKind] = "map";

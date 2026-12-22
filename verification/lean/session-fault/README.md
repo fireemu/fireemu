@@ -10,7 +10,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-session/tests/fixtures/lean-session-fault.corpus
+lake exe corpus > lean-session-fault.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-session --test session_fault_lean_corpus`. The Rust replay uses the checked-in fixture alone.

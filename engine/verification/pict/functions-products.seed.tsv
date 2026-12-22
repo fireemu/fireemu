@@ -1,0 +1,7 @@
+Product	Shape	Policy
+analytics	v1	omitted
+dataconnect	v2	refuse
+remoteconfig	legacy	report
+ailogic	blocking	report
+testing	legacyBlocking	omitted
+other	v2	omitted

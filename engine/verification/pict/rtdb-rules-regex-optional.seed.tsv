@@ -1,0 +1,10 @@
+Operand	Copies	Context
+literal	short	anchored
+literal	previous-edge-limit	anchored
+literal	above-edge-limit	anchored
+literal	at-guard	anchored
+literal	past-guard	anchored
+range	above-edge-limit	anchored
+any	short	anchored
+equivalent	short	counted-child
+different	short	anchored

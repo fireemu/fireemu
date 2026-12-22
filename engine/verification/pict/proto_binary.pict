@@ -1,0 +1,3 @@
+Type: int32, bool, fixed32, fixed64, sint64
+Form: packed, unpacked, mixed
+Group: absent, before, after

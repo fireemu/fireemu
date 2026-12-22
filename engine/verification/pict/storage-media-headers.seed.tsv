@@ -1,0 +1,8 @@
+Metadata	Range	Encoding	Origin	Tokens	Read
+0	none	none	none	none	firebase
+8	window	none	set	set	firebase
+9	none	none	set	set	firebase
+32	window	set	set	set	firebase
+32	none	set	set	set	firebase
+32	unsatisfiable	set	set	set	firebase
+32	window	set	set	set	json

@@ -8,7 +8,7 @@ Theorems cover exact literal anchoring, slash exclusion from segment wildcards a
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-storage/tests/fixtures/lean-storage-glob.corpus
+lake exe corpus > lean-storage-glob.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-core-storage --test storage_glob_lean_corpus`.

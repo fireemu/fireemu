@@ -1,0 +1,14 @@
+# PICT model for auth.configOverrides and auth.passwordPolicyOverrides.
+Profile: strict, emulator
+RootClient: omit, true
+RootPrivacy: omit, false
+RootPwPolicy: omit, enforce
+CfgOverrideScope: none, default_project, other_project, tenant
+CfgOverrideField: perms, privacy, both
+PwOverrideScope: none, default_project, other_project, tenant
+
+IF [CfgOverrideScope] = "none" THEN [CfgOverrideField] = "perms";
+IF [CfgOverrideScope] = "default_project" AND [CfgOverrideField] = "perms" THEN [RootClient] = "omit";
+IF [CfgOverrideScope] = "default_project" AND [CfgOverrideField] = "privacy" THEN [RootPrivacy] = "omit";
+IF [CfgOverrideScope] = "default_project" AND [CfgOverrideField] = "both" THEN [RootClient] = "omit" AND [RootPrivacy] = "omit";
+IF [PwOverrideScope] = "default_project" THEN [RootPwPolicy] = "omit";

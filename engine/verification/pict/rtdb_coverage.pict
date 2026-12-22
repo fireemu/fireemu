@@ -1,0 +1,4 @@
+Format: json, html
+Actor: anonymous, owner
+Action: read, write
+Reload: same, changed, invalid, none

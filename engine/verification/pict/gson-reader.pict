@@ -1,0 +1,8 @@
+Prefix: Plain, Bom, Guard, Both
+Space: None, Mixed, Hash, Line, Block
+Context: Root, Array, Object, Nested
+Name: Bare, Single, Double, Escape
+Separator: Colon, Equals, Arrow
+Delimiter: Comma, Semicolon
+Token: Word, Null, Truth, False, Number, Escape, Pair, Line, Slots, Empty
+Tail: Clean, White, Junk, Comment

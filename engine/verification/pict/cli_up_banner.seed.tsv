@@ -1,0 +1,6 @@
+Only	Config	Rules	Profile	Exact	Ports	Blocking
+all	none	absent	strict	false	zero	default
+all	json	present	emulator	false	fixed	default
+all	toml	absent	strict	true	auto	default
+combined	json	absent	emulator	false	zero	default
+all	json	absent	strict	false	zero	production

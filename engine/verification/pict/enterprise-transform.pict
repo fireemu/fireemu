@@ -1,0 +1,3 @@
+Stage: where, add_fields, remove_fields, aggregate, distinct, unnest, replace_with, sample, union, find_nearest
+Input: all, one
+Output: all, one

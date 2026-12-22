@@ -1,0 +1,5 @@
+Depth: 0, 1, 2, 6, 1073741822, 1073741823
+Empty: 0, 1
+Event: value, open, close
+IF [Depth] = 0 THEN [Event] <> "close";
+IF [Depth] = 1073741823 THEN [Event] <> "open";

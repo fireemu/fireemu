@@ -1,0 +1,11 @@
+Profile	Defaults	Manifest
+strict	production	file
+strict	production	sdk
+exact	omitted	sdk
+exact	emulated	file
+emulator	omitted	sdk
+strict	omitted	sdk
+emulator	emulated	sdk
+strict	emulated	sdk
+emulator	omitted	file
+exact	production	file

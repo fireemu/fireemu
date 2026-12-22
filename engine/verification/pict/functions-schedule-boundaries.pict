@@ -1,0 +1,5 @@
+# pict-order: 3
+Platform: gcfv1, gcfv2, unknown, legacy
+Record: valid, null, false, empty, zero
+Zone: undefined, resetExpression
+IF [Record] <> "valid" THEN [Zone] = "undefined";

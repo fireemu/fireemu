@@ -1,0 +1,7 @@
+Field	Boundary	Profile
+Id	Nul	Strict
+Name	Del	Emulator
+Phone	C1Start	Strict
+ClearPhone	C1End	Exact
+Phone	BeforeDel	Strict
+ClearPhone	AfterC1	Emulator

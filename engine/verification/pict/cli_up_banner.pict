@@ -1,0 +1,10 @@
+Only: all, auth, firestore, storage, database, pubsub, appcheck, combined
+Config: none, json, toml
+Rules: absent, present
+Profile: strict, emulator
+Exact: false, true
+Ports: zero, auto, fixed
+Blocking: default, production
+IF [Blocking] = "production" THEN [Only] = "all" AND [Config] = "json" AND [Profile] = "strict" AND [Exact] = "false";
+IF [Config] = "none" THEN [Profile] = "strict" AND [Exact] = "false" AND [Rules] = "absent";
+IF [Profile] = "emulator" THEN [Exact] = "false";

@@ -1,0 +1,9 @@
+Contexts	Version	Details
+none	zero	none
+v1	zero	none
+v2	zero	none
+both	max	full
+both	overflow	full
+both	minusZero	none
+v1	zero	badEmail
+v2	max	badRollback

@@ -1,0 +1,7 @@
+Profile	Selectors	Documents	Mask
+emulator	transaction-readTime	valid	absent
+strict	transaction-readTime	valid	absent
+emulator	transaction-null	valid	absent
+strict	all-null	null	absent
+strict	transaction-readTime	non-array	bad
+emulator	transaction-newTransaction	non-string	bad

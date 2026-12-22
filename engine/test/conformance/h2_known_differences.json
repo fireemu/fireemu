@@ -1,0 +1,32 @@
+{
+  "priority_bad_length": {
+    "native": "RST_STREAM 1 FRAME_SIZE_ERROR",
+    "reference": "GOAWAY PROTOCOL_ERROR",
+    "why": "RFC 9113 6.3 makes a PRIORITY frame of the wrong length a stream error (FRAME_SIZE_ERROR); the reference's h2 crate ends the whole connection with PROTOCOL_ERROR"
+  },
+  "goaway_on_stream": {
+    "native": "GOAWAY PROTOCOL_ERROR",
+    "reference": "GOAWAY NO_ERROR",
+    "why": "RFC 9113 6.8 makes GOAWAY on a stream a connection error of type PROTOCOL_ERROR; the reference's h2 crate takes it as the client going away and answers GOAWAY NO_ERROR"
+  },
+  "headers_on_closed_stream": {
+    "native": "RST_STREAM 1 STREAM_CLOSED",
+    "reference": "GOAWAY PROTOCOL_ERROR",
+    "why": "RFC 9113 5.1 allows a stream error after minimal processing; the server resets only that stream so other RPCs on the connection go on, where h2 ends the connection"
+  },
+  "discarded_block_continuation": {
+    "native": "RST_STREAM 1 STREAM_CLOSED / HEADERS 3 / RST_STREAM 3 STREAM_CLOSED / HEADERS 5",
+    "reference": "GOAWAY PROTOCOL_ERROR / closed / closed / closed",
+    "why": "same as headers_on_closed_stream, with the block split across CONTINUATION: the server keeps the connection and its HPACK table, where h2 ends the connection"
+  },
+  "discarded_block_bad_hpack": {
+    "native": "GOAWAY COMPRESSION_ERROR / closed",
+    "reference": "GOAWAY PROTOCOL_ERROR / closed",
+    "why": "RFC 7541 and RFC 9113 4.3 make a block that cannot be decompressed a COMPRESSION_ERROR; h2 answers PROTOCOL_ERROR because it ends the connection for the late HEADERS before decoding the block"
+  },
+  "skipped_stream_ids": {
+    "native": "1: RST_STREAM 1 STREAM_CLOSED / 7: RST_STREAM 7 STREAM_CLOSED / 3: GOAWAY PROTOCOL_ERROR / 5: GOAWAY PROTOCOL_ERROR / 1: GOAWAY PROTOCOL_ERROR / 7: GOAWAY PROTOCOL_ERROR / 31: GOAWAY PROTOCOL_ERROR / 3: GOAWAY PROTOCOL_ERROR / 3: RST_STREAM 3 STREAM_CLOSED",
+    "reference": "1: GOAWAY PROTOCOL_ERROR / 7: GOAWAY PROTOCOL_ERROR / 3: GOAWAY PROTOCOL_ERROR / 5: GOAWAY PROTOCOL_ERROR / 1: GOAWAY PROTOCOL_ERROR / 7: GOAWAY PROTOCOL_ERROR / 31: GOAWAY PROTOCOL_ERROR / 3: GOAWAY PROTOCOL_ERROR / 3: GOAWAY PROTOCOL_ERROR",
+    "why": "a late HEADERS on a stream that ran and closed is a stream error here (as in headers_on_closed_stream); h2 makes every id at or below the last one a connection error"
+  }
+}

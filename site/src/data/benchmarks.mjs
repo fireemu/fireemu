@@ -30,6 +30,10 @@ export function loadLatestBenchmark(data = latestBenchmark) {
 			throw new Error(`Invalid benchmark headline metric: ${key}`);
 		}
 	}
+	if ('binarySizeMiB' in data.headline) {
+		const size = data.headline.binarySizeMiB;
+		if (!Number.isFinite(size) || size <= 0) throw new Error('Invalid binarySizeMiB');
+	}
 	return data;
 }
 

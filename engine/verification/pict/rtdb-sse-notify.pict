@@ -1,0 +1,3 @@
+listener: owner, public, ranged
+location: child, same, ancestor, disjoint, foreign
+effect: put, delete, equal

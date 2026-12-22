@@ -10,7 +10,7 @@ The Rust replay crosses all five public sort fields, both directions, empty and 
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-auth/tests/fixtures/lean-auth-user-pagination.corpus
+lake exe corpus > lean-auth-user-pagination.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-auth --test auth_user_pagination_lean_corpus`. Each row contains the field, direction, filter recipe, offset, limit, match count, and returned local IDs. The replay requires no Lean executable.

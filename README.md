@@ -6,7 +6,7 @@
 
 **Test against Firebase as it behaves in production.**
 
-Fireemu is a fast, single-binary Firebase emulator with no JVM. Test against production-like validation — plus services and features missing from the official emulator, from Remote Config and App Check to TOTP MFA and a virtual clock.
+Fireemu 1.0.0 is a single-binary C11 Firebase emulator (about 7 MB) with no JVM that can cold-start in under 10 ms. Test against production-like validation — plus services and features missing from the official emulator, from Remote Config and App Check to TOTP MFA and a virtual clock.
 
 Fireemu is an independent open-source project and is not affiliated with Google or Firebase.
 
@@ -90,7 +90,7 @@ await withTestWorld(
 
 Use `world.resetState()` to restore the startup state while keeping the daemon endpoints, `world.rebaseline()` to recapture the baseline after `beforeAll` setup (such as `@firebase/rules-unit-testing` rule uploads), or `world.checkpoint()` and `world.restore()` for named restore points. The package also provides suite and worker fixtures via `fireemu/vitest` and `fireemu/playwright`.
 
-See [Test worlds](https://fireemu.github.io/fireemu/guides/test-worlds/), [Time and scheduled functions](https://fireemu.github.io/fireemu/guides/time/), and [docs/test-worlds.md](docs/test-worlds.md).
+See [Test worlds](https://fireemu.github.io/fireemu/guides/test-worlds/), [Time and scheduled functions](https://fireemu.github.io/fireemu/guides/time/), [docs/test-worlds.md](docs/test-worlds.md), and [Fault injection](docs/fault-injection.md) for testing retries and error handling.
 
 ## Supported services
 
@@ -108,7 +108,7 @@ See [Test worlds](https://fireemu.github.io/fireemu/guides/test-worlds/), [Time 
 
 App Hosting and Data Connect are deferred, and Firebase Extensions is not planned. Fireemu also includes a local [Emulator UI](https://fireemu.github.io/fireemu/guides/ui/) for inspecting data, rules decisions, functions, and the virtual clock.
 
-For detailed API coverage, see [Limitations](https://fireemu.github.io/fireemu/compatibility/limitations/), `npx fireemu capabilities` ([capabilities.json](crates/fireemu/src/capabilities.json)), and the [Functions export inventory](docs/functions-export-inventory.md).
+For detailed API coverage, see [Limitations](https://fireemu.github.io/fireemu/compatibility/limitations/), `npx fireemu capabilities` ([capabilities.json](spec/capabilities.json)), and the [Functions export inventory](docs/functions-export-inventory.md).
 
 ## Compatibility and profiles
 
@@ -122,6 +122,8 @@ Fireemu ships with two compatibility profiles:
 Some production setup adds friction to local tests, such as signing keys, signed mock tokens, or enabling MFA and multi-tenancy through Admin API calls. Both profiles keep sensible development defaults for these, each with its own config key. In `strict`, `productionExact = true` turns production behavior back on for all of them (the `emulator` profile rejects it), and explicit settings still take precedence. See [Profiles and productionExact](https://fireemu.github.io/fireemu/guides/profiles/).
 
 ### Verification scope
+
+The [engine verification guide](engine/VERIFICATION.md) covers the formal verification layers: F* and Pulse for selected kernels, PAL for C contracts, PulseEquiv for equivalence, Z3 for SMT obligations, and TLA+ for concurrent behavior. The legacy Rust 0.x implementation is archived on the [legacy/rust-v0 branch](https://github.com/fireemu/fireemu/tree/legacy/rust-v0).
 
 Fireemu's behavior is checked against recordings taken from real Firebase projects for the recorded cases listed in the [compatibility tables](https://fireemu.github.io/fireemu/compatibility/) (some recordings and harnesses are kept outside the public tree and are excluded from automated release replay); [docs/compatibility-contract.md](docs/compatibility-contract.md) documents how the checks run.
 
@@ -145,7 +147,7 @@ See [spec/compatibility/contract.json](spec/compatibility/contract.json) for the
 `npx fireemu init` creates a minimal `fireemu.toml`:
 
 ```toml
-#:schema https://raw.githubusercontent.com/fireemu/fireemu/v0.64.0/spec/config/fireemu.schema.json
+#:schema https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0/spec/config/fireemu.schema.json
 schemaVersion = 1
 profile = "strict"
 firestore.apiMode = "native"
@@ -154,7 +156,7 @@ firestore.edition = "standard"
 
 Keep Fireemu-specific options in `fireemu.toml` and point it at your existing `firebase.json` with `npx fireemu init --firebase-json firebase.json`. If `fireemu.toml` already exists, set top-level `firebaseJson = "firebase.json"` before any `[table]` header (or replace an existing `firebaseJson` entry) and verify with `npx fireemu up --plan` instead of overwriting the file with `--force`. Rules, indexes, Functions codebases, and ports are read from `firebase.json` on each start.
 
-In a released binary, the `#:schema` line names the schema of that release (`v0.64.0` above is an example), so the editor checks against what the installed version accepts. A build from source writes the `main` location.
+In a released binary, the `#:schema` line names the schema of that release (`v1.0.0` above is an example), so the editor checks against what the installed version accepts. A build from source writes the `main` location.
 
 Useful config commands:
 
@@ -172,7 +174,7 @@ By default, all listeners bind to localhost. Read [CI and containers](https://fi
 
 ## Performance
 
-Fireemu is a single native binary. In one benchmark run on a GitHub Actions Linux runner (`emulator` profile, Firestore only, median of five paired trials), it was ready for the Firestore SDK in 140 ms and used 11 MiB of idle memory with an empty database (3,043 ms and 390 MiB for the official Firestore emulator in the same run). See [Performance](https://fireemu.github.io/fireemu/compatibility/performance/) for the method, the conditions and the full results.
+The [cold-start benchmark](engine/README.md) measures daemon readiness, whereas SDK readiness also includes client setup and communication. In an earlier benchmark run on a GitHub Actions Linux runner (`emulator` profile, Firestore only, median of five paired trials), Fireemu was ready for the Firestore SDK in 140 ms and used 11 MiB of idle memory with an empty database (3,043 ms and 390 MiB for the official Firestore emulator in the same run). See [Performance](https://fireemu.github.io/fireemu/compatibility/performance/) for the method, the conditions and the full results.
 
 ## Reporting issues and contributing
 

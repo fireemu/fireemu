@@ -6,7 +6,7 @@ The Lean laws prove the split into a page and its remainder, page capacity, the 
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-pagination.corpus
+lake exe corpus > ../../../engine/test/data/pubsub/lean-pubsub-pagination.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-core-pubsub -E 'binary(pubsub_pagination_lean_corpus)'`.

@@ -1,0 +1,17 @@
+Profile	GlobalForward	BlockingShape
+strict	true	full
+emulator	false	triggers_only
+strict	omit	empty
+strict	false	omit
+emulator	true	omit
+emulator	omit	forward_false
+emulator	omit	omit
+strict	false	forward_false
+strict	omit	triggers_only
+strict	true	forward_id_token
+strict	true	triggers_only
+emulator	true	full
+emulator	false	empty
+emulator	true	empty
+emulator	true	forward_false
+emulator	true	forward_id_token

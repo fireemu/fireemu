@@ -1,0 +1,5 @@
+Style	Ending	Prefix	Body	Tail
+basic	lf	immediate	plain	zero
+basic	crlf	newline	continuation	two
+literal	lf	blank	pair	one
+literal	crlf	newline	multiline	two

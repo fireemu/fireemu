@@ -12,7 +12,7 @@ From this directory with the pinned toolchain:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-grpc/tests/fixtures/lean-firestore-partition-query.corpus
+lake exe corpus > ../../../engine/test/data/firestore/lean-firestore-partition-query.corpus
 ```
 
 From the repository root:

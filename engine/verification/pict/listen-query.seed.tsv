@@ -1,0 +1,11 @@
+Profile	Scope	Initial	Order	Expected
+emulator	root	empty	implicit	absent
+strict	root	many	ascending	zero
+emulator	nested	many	ascending	wrapper
+strict	nested	empty	implicit	absent
+emulator	group	many	implicit	absent
+strict	group	many	ascending	wrapper
+emulator	all	many	implicit	absent
+strict	all	many	implicit	absent
+emulator	direct	many	implicit	absent
+strict	direct	many	implicit	absent

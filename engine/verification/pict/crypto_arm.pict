@@ -1,0 +1,4 @@
+Length: 0, 47, 48, 49, 96, 256, 16384
+Url: 0, 1
+Invalid: 0, 1
+IF [Length] = 0 THEN [Invalid] = 0;

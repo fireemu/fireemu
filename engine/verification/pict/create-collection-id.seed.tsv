@@ -1,0 +1,8 @@
+Profile	Path	Inputs
+Emulator	Recorded	Document
+Strict	Recorded	Document
+Strict	Recorded	BadField
+Emulator	Lowercase	BoundQuery
+Strict	EarlierSlash	Document
+Emulator	DocumentPath	Document
+Strict	CustomAction	Document

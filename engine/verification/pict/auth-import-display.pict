@@ -1,0 +1,3 @@
+Profile: Emulator, Strict
+Flags: Omitted, False, True
+Operation: Fresh, Duplicate, Overwrite, Update

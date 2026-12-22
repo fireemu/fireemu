@@ -1,0 +1,3 @@
+Profile: Emulator, Strict
+Destination: SameParent, OtherParent, OtherDatabase, OtherProject
+Spelling: Canonical, Proto, Both

@@ -1,0 +1,4 @@
+Namespace: Same, OtherDatabase, OtherProject
+TargetBefore: Empty, Seeded
+SourceWrites: One, Two, Churn
+IF [Namespace] = "Same" THEN [SourceWrites] <> "Churn";

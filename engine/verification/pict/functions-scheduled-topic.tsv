@@ -1,0 +1,16 @@
+Profile	Generation	Region	Shape	Listener
+emulator	1	us-central1	alone	open
+emulator	2	europe-west1	alone	open
+strict	1	europe-west1	alone	open
+strict	2	us-central1	alone	open
+strict	1	us-central1	first	open
+strict	1	europe-west1	last	open
+emulator	1	us-central1	first	open
+emulator	2	europe-west1	last	open
+strict	2	europe-west1	first	open
+strict	1	europe-west1	separate	open
+emulator	2	us-central1	separate	open
+strict	1	us-central1	alone	closed
+emulator	2	europe-west1	first	closed
+emulator	1	us-central1	last	closed
+strict	2	europe-west1	separate	closed

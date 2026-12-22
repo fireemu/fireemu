@@ -1,0 +1,6 @@
+Profile: Emulator, Strict, Exact
+Address: Ascii, Grow, Shrink, Final, Medial, Marks, Supplementary, Distinct, Mixed
+Route: New, Signup, Provider, Confirm
+Spelling: RawLower, LowerRaw, RawRaw, LowerLower
+
+IF [Profile] = "Exact" THEN [Route] IN {"New", "Signup"};

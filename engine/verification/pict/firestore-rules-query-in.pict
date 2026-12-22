@@ -1,0 +1,10 @@
+# Firestore rules query proof of an `in` filter (test_strict_firestore_4_rules_query_in_pairwise).
+# Values: the candidate list (Self = the signed-in caller's uid "alice", Other = "bob").
+Values:  One, Repeat, Mixed, OtherOne, Empty
+Rule:    EqUid, EqConst, Either, IsString
+Caller:  Alice, Bob, None
+Profile: Strict, Emulator
+Extra:   None, SameEq, OtherField
+
+# Each candidate of the `in` is its own disjunct; an equality on the same field beside it is combined only with candidates that repeat it.
+IF [Extra] = "SameEq" THEN [Values] IN {"One", "Repeat"};

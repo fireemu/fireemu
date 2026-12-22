@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Route: Batch, Update
+Attributes: Valid, Absent, Null, EmptyName, ObjectOverflow, NotObject, Oversize, NegativeZero, Large, Type, Fraction, Overflow, DeepOk, Deep, Depth127, Depth128
+Condition: Clean, Duplicate, InvalidPhone, ExistingEmail, LongId

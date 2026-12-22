@@ -10,7 +10,7 @@ This package specifies three validators from `crates/fireemu-core-storage/src/na
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-storage/tests/fixtures/lean-storage-names.corpus
+lake exe corpus > lean-storage-names.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-core-storage --test storage_names_lean_corpus`.

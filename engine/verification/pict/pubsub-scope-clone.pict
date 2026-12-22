@@ -1,0 +1,9 @@
+# pict-order: 4
+
+Log: empty, ready, leased
+Clock: pull, push
+FirstDestroyed: source, clone
+Failure: none, state, log, index
+
+IF [Log] = "empty" THEN [Failure] <> "log";
+IF [Log] <> "leased" THEN [Failure] <> "index";

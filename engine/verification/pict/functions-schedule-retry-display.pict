@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Source: v1, v2, manifest
+Options: defaults, custom, zeros, partial, fractions, negative, overflow, nonnumeric, large
+IF [Options] IN {"fractions", "negative", "overflow", "nonnumeric", "large"} THEN [Profile] = "emulator";
+IF [Options] IN {"negative", "overflow", "nonnumeric", "large"} THEN [Source] = "manifest";

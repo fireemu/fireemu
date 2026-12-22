@@ -1,0 +1,3 @@
+Host: localhost, foreign, absent
+Origin: local, foreign, absent
+Upgrade: websocket, other

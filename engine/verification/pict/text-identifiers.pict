@@ -1,0 +1,4 @@
+Kind: dot, parent, reserved, nul, control, long
+Key: collectionGroup, collectionId
+Phase: startup, reload
+Profile: emulator, strict

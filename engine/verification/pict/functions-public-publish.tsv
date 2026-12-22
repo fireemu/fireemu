@@ -1,0 +1,10 @@
+Profile	Payload	Order	Width	Fanout
+emulator	text	absent	single	one
+strict	binary	named	triple	two
+strict	attributes	absent	single	one
+emulator	binary	named	triple	two
+strict	text	named	single	two
+strict	text	named	triple	one
+strict	binary	absent	single	one
+emulator	attributes	absent	triple	two
+strict	attributes	named	triple	one

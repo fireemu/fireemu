@@ -1,0 +1,6 @@
+Stage	Input	Output
+where	all	all
+aggregate	all	all
+unnest	all	all
+union	all	all
+find_nearest	all	all

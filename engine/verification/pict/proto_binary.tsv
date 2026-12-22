@@ -1,0 +1,17 @@
+Type	Form	Group
+int32	packed	absent
+bool	mixed	before
+fixed64	unpacked	after
+sint64	packed	before
+bool	packed	after
+bool	unpacked	absent
+sint64	unpacked	before
+fixed64	mixed	before
+sint64	mixed	absent
+fixed32	mixed	after
+fixed32	unpacked	absent
+int32	mixed	after
+sint64	unpacked	after
+fixed64	packed	absent
+int32	unpacked	before
+fixed32	packed	before

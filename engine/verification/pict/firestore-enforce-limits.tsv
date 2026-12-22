@@ -1,0 +1,16 @@
+Profile	EnforceLimits	QueryKind
+strict	false	ineq_11
+emulator	true	not_in_11
+strict	omit	components_101
+emulator	omit	disjunctions_31
+strict	true	array_contains_combo
+strict	omit	not_in_11
+strict	false	disjunctions_31
+emulator	omit	ineq_11
+emulator	true	components_101
+emulator	omit	array_contains_combo
+emulator	false	components_101
+strict	true	disjunctions_31
+strict	false	array_contains_combo
+emulator	false	not_in_11
+strict	true	ineq_11

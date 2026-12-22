@@ -1,0 +1,10 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_rtdb_6_reference_trace
+test_rtdb_6_patch_trace
+test_rtdb_6_write_order
+test_rtdb_6_atomicity
+test_rtdb_6_access
+test_rtdb_6_namespaces
+test_rtdb_6_input_limits
+test_rtdb_6_out_of_memory

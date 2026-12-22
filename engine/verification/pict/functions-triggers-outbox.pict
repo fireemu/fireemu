@@ -1,0 +1,17 @@
+# Milestone 7: Cloud Functions Trigger Dispatch, Dotenv/Schedule Validation, & Outbox Lifecycle
+TriggerKind: HttpOnRequest, CallableOnCall, FirestoreWritten, StorageFinalized, AuthBlocking, ScheduleCron, PubSubTopic
+Generation: Gen1, Gen2
+PatternOrRoute: ExactLiteral, SingleCapture, MultiCapture, CollectionOddInvalid, SubpathSuffix, WrongRegionOrName
+AuthAndEnv: NoAuthValidDotenv, UserJwtValidDotenv, BearerOwnerRejectedOnCall, ForgedCallableHdrStripped, ReservedDotenvKeyRejected, AllowedPrefixWithSuffix
+OutcomeOrRetry: ReturnOk, ThrowHttpsError, FailRetryFalse, FailRetryTrue, StaleEpochDiscarded
+LifecycleGate: NormalActive, BackgroundDisabled, SnapshotQuiescentCheck, RestoreEpochReset
+
+# Constraints preventing impossible combinations
+IF [TriggerKind] IN {"HttpOnRequest", "CallableOnCall"} THEN [PatternOrRoute] IN {"ExactLiteral", "SubpathSuffix", "WrongRegionOrName"};
+IF [TriggerKind] = "CallableOnCall" THEN [PatternOrRoute] <> "SubpathSuffix";
+IF [TriggerKind] = "FirestoreWritten" THEN [PatternOrRoute] IN {"ExactLiteral", "SingleCapture", "MultiCapture", "CollectionOddInvalid"};
+IF [TriggerKind] IN {"StorageFinalized", "AuthBlocking", "ScheduleCron", "PubSubTopic"} THEN [PatternOrRoute] = "ExactLiteral";
+IF [AuthAndEnv] IN {"BearerOwnerRejectedOnCall", "ForgedCallableHdrStripped"} THEN [TriggerKind] = "CallableOnCall";
+IF [OutcomeOrRetry] = "ThrowHttpsError" THEN [TriggerKind] IN {"CallableOnCall", "AuthBlocking"};
+IF [OutcomeOrRetry] IN {"FailRetryFalse", "FailRetryTrue", "StaleEpochDiscarded"} THEN [TriggerKind] IN {"FirestoreWritten", "StorageFinalized", "ScheduleCron", "PubSubTopic"};
+IF [LifecycleGate] = "BackgroundDisabled" THEN [TriggerKind] IN {"FirestoreWritten", "StorageFinalized", "ScheduleCron", "PubSubTopic"};

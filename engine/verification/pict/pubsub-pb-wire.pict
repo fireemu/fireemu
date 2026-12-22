@@ -1,0 +1,18 @@
+# Pub/Sub PS-2: the google.pubsub.v1 wire codec (native/pubsub/femu_ps_pb_wire.c) against prost's rules.
+# Field picks one representative schema field per (value kind, cardinality) pair the schema uses.
+# Wire is the wire type the field arrives with, Occurs how often, Payload whether its bytes are complete,
+# Neighbour where an unknown field sits around it. test_ps_2_wire_pict (test/test_ps_2.inc) drives the table.
+Field: int32_singular, int32_repeated, int64_singular, bool_singular, enum_singular, double_oneof, string_singular, string_optional, string_repeated, string_map, string_oneof, bytes_singular, message_optional, message_repeated, message_map, message_oneof, bool_oneof, enum_oneof
+Wire: varint, fixed64, len, group, fixed32
+Occurs: once, twice, absent
+Payload: complete, truncated
+Neighbour: none, before, after
+
+# prost never checks the wire type of a map field: it always reads a length. Keep the wire type so the verdict is
+# decided by the table's rules rather than by how the payload happens to parse.
+IF [Field] IN {"string_map", "message_map"} THEN [Wire] = "len";
+# A truncated payload must be the last thing in the input.
+IF [Payload] = "truncated" THEN [Neighbour] <> "after";
+IF [Occurs] = "absent" THEN [Payload] = "complete";
+# A group has no payload of its own to truncate.
+IF [Wire] = "group" THEN [Payload] = "complete";

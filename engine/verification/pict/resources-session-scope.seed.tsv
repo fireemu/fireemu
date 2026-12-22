@@ -1,0 +1,11 @@
+Functions	Session	Caller
+enabled	default	control
+enabled	named	control
+disabled	default	control
+disabled	unknown	control
+disabled	named	browserWithoutToken
+enabled	deleted	control
+enabled	recreated	control
+enabled	encoded	control
+enabled	longUnknown	control
+disabled	longUnknown	control

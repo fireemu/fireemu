@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Payload: binary, text, attributes
+Order: absent, named
+Width: single, triple
+Fanout: one, two

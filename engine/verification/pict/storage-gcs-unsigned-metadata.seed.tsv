@@ -1,0 +1,15 @@
+Profile	Value	Shape
+Strict	Zero	Scalar
+Emulator	Zero	Scalar
+Strict	SignedPrecise	Scalar
+Strict	SignedMin	Scalar
+Strict	SignedMax	Scalar
+Strict	FirstU64	Scalar
+Strict	U64PlusOne	Scalar
+Emulator	U64PlusOne	Scalar
+Strict	U64Max	Array
+Strict	U64Max	Duplicate
+Emulator	U64PlusOne	Object
+Strict	Overflow	Scalar
+Strict	NegativeOverflow	Scalar
+Strict	Quoted	Scalar

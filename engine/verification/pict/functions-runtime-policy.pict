@@ -1,0 +1,9 @@
+Used: 0, 3, 7, 8, MAX1
+Append: 0, 1, 4, 5, MAX1, MAX
+Capacity: 0, 8, 256, MAX
+Charge: JSON, Retained
+Work: Empty, Running, Late, Both
+Owner: Same, Other
+
+IF [Used] <> "0" THEN [Capacity] <> "0";
+IF [Used] = "MAX1" THEN [Capacity] = "MAX";

@@ -1,0 +1,9 @@
+Profile	Values	Order	Window	Scope
+strict	Cancel	implicit	all	direct
+strict	Cancel	implicit	limit	direct
+emulator	Cancel	DESCENDING	zero	direct
+strict	Cancel	name	all	direct
+strict	Tail	ASCENDING	offset	direct
+emulator	Cancel	implicit	all	group
+emulator	Cancel	last	all	direct
+emulator	Tail	last	limit	group

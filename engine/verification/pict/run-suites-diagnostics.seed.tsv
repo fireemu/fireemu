@@ -1,0 +1,13 @@
+Mode	Initial	Retry	Wait	Width
+Normal	Pass	Off	Retained	0
+Normal	Pass	Off	Reaped	1
+Normal	Exit	Off	Retained	2
+Normal	Missing	Pass	Retained	0
+Normal	Exit	Fail	Retained	1
+Normal	Exit127	Off	Reaped	2
+Normal	Exit127	Fail	Reaped	0
+Leaks	Pass	Off	Retained	1
+Leaks	Pass	Off	Reaped	2
+Leaks	Exit	Off	Retained	0
+Leaks	Leak	Off	Retained	1
+Leaks	Leak	Fail	Retained	2

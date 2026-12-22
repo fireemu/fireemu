@@ -10,7 +10,7 @@ The corpus crosses the 36 selected generation and metageneration boundary values
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-storage/tests/fixtures/lean-storage-etag.corpus
+lake exe corpus > lean-storage-etag.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-core-storage --test storage_etag_lean_corpus`.

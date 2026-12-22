@@ -1,0 +1,4 @@
+Payload: integer, floating, both
+Shape: empty, sparse, collisions, wrapped, full
+Query: first, second, shorter, copy, empty
+Index: present, fallback

@@ -1,0 +1,4 @@
+leader: empty, rooted, nested
+segment: empty, dot, encoded, parent, mixed, triple, suffix, bad, plus, doubled
+separator: slash, upper, lower, end
+query: bare, empty, full, double, trailing, extra

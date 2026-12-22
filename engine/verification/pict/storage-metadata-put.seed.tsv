@@ -1,0 +1,12 @@
+Profile	Method	Prior	Disposition	Cache
+emulator	PATCH	absent	omitted	omitted
+emulator	PATCH	absent	empty	empty
+strict	PATCH	text	empty	empty
+strict	PUT	text	empty	empty
+emulator	PUT	absent	empty	empty
+strict	PATCH	empty	omitted	omitted
+emulator	PUT	empty	omitted	omitted
+strict	PATCH	empty	null	null
+strict	PUT	empty	null	null
+emulator	PATCH	empty	text	text
+strict	PUT	empty	text	text

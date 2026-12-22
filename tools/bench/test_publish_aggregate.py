@@ -126,6 +126,18 @@ class PublishAggregateTests(unittest.TestCase):
             self.assertEqual(doc["headline"]["idleMemoryMiB"]["fireemuMedian"], 15.4)
             self.assertEqual(doc["headline"]["throughput"]["workloadCount"], 1)
 
+    def test_optional_binary_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = _make_runner_dir(Path(tmp), "r1")
+            self.assertNotIn("binarySizeMiB", aggregate([runner])["headline"])
+            path = runner / "manifest.json"
+            manifest = json.loads(path.read_text())
+            manifest["binaryBytes"] = 1572864
+            path.write_text(json.dumps(manifest))
+            doc = aggregate([runner])
+            self.assertEqual(doc["headline"]["binarySizeMiB"], 1.5)
+            self.assertEqual(doc["fireemu"]["binaryBytes"], 1572864)
+
     def test_ci_crossing_one_disables_advantage_claim(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

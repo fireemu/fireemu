@@ -1,0 +1,3 @@
+Contexts: none, v1, v2, both
+Version: zero, max, overflow, negative, minusZero, float, string
+Details: none, full, badEmail, badRollback

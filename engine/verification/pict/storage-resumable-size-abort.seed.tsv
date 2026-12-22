@@ -1,0 +1,7 @@
+Profile	Dialect	Case
+strict	gcs	declared
+emulator	gcs	declared
+strict	firebase	accumulate
+emulator	firebase	finalize
+strict	gcs	finalize
+emulator	gcs	accumulate

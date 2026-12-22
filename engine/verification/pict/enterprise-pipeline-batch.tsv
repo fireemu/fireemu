@@ -1,0 +1,8 @@
+DocumentSize	Count	Projection
+Large	Two	Source
+Large	Two	Select
+Small	Empty	Source
+Large	One	Source
+Large	Empty	Select
+Small	One	Select
+Small	Two	Source

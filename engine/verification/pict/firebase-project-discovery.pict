@@ -1,0 +1,6 @@
+Source: bare, configOnly, flag, off
+Project: omitted, named
+Kind: regular, link, invalid, directory, absent, broken
+Mode: owner, group, world, unreadable
+Parent: owner, group, world, ancestor
+IF [Kind] IN {"directory", "absent", "broken"} THEN [Mode] = "owner";

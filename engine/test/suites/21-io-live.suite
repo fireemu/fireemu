@@ -1,0 +1,8 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_m3_live_loopback_server_e2e
+test_m3_r1_review_regressions
+test_m3_r2_review_regressions
+test_m3_r3_review_regressions
+test_m3_r4_review_regressions
+test_http1_origin_live

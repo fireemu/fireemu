@@ -1,0 +1,17 @@
+Profile	Route	Expression	Info	Sort	Order	Page
+Emulator	Query	Absent	Absent	Absent	Absent	Absent
+Emulator	QueryAccounts	Absent	Absent	Absent	Absent	Absent
+Emulator	Query	Selector	No	Email	Desc	Invalid
+Emulator	QueryAccounts	Invalid	No	Invalid	Number	Negative
+Emulator	Query	Oversize	Absent	Absent	Absent	Absent
+Emulator	QueryAccounts	Empty	Yes	Email	Desc	Slice
+Emulator	Query	Absent	No	Absent	Absent	Slice
+Emulator	QueryAccounts	Null	No	Email	Desc	Invalid
+Emulator	Query	Object	Text	Email	Lower	Zero
+Emulator	QueryAccounts	Text	Number	Name	Number	Beyond
+Strict	Query	Absent	Absent	Absent	Absent	Absent
+Strict	QueryAccounts	Selector	Yes	Email	Desc	Slice
+Strict	Query	Absent	No	Absent	Absent	Slice
+Exact	QueryAccounts	Absent	Absent	Absent	Absent	Absent
+Exact	Query	Empty	Yes	Email	Desc	Slice
+Exact	QueryAccounts	Selector	No	Absent	Absent	Absent

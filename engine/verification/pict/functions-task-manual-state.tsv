@@ -1,0 +1,7 @@
+Profile	Background	First	Release
+strict	enabled	tasks	one
+emulator	disabled	tasks	one
+strict	disabled	schedule	all
+emulator	enabled	schedule	all
+strict	enabled	schedule	one
+strict	enabled	tasks	all

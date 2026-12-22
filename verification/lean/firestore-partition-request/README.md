@@ -6,7 +6,7 @@ The fixture exercises every combination of these flags through the Rust adapter'
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-grpc/tests/fixtures/lean-firestore-partition-request.corpus
+lake exe corpus > ../../../engine/test/data/firestore/lean-firestore-partition-request.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-adapter-grpc --test firestore_partition_request_lean_corpus --profile pr`.

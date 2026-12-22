@@ -1,0 +1,10 @@
+{
+  "pipeline": {
+    "results": [[200, 404], [200]],
+    "reason": "The Rust daemon drops the buffered GET after FIN. Native preserves HTTP/1.1 pipeline order and delivers both responses (RFC 9112 sections 9.3.2 and 9.6)."
+  },
+  "call_depth": {
+    "results": ["bounded", "full"],
+    "reason": "Rust prints all caller names. Native retains the source position and depth limit when the message would exceed its 512-byte report buffer."
+  }
+}

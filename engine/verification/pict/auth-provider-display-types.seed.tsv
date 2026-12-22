@@ -1,0 +1,6 @@
+Profile	Field	Value	Position
+Strict	Name	Number	First
+Emulator	Photo	Object	Second
+Exact	Both	Bool	Second
+Strict	Both	Null	First
+Exact	Photo	Empty	Second

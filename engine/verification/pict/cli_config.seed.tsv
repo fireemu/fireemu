@@ -1,0 +1,4 @@
+Profile	Field	Bound
+strict	ttlSweepIntervalSeconds	min
+strict	maxVersionsPerPath	max
+strict	maxBytes	high

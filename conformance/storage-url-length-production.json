@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "recordedAgainst": {
+    "target": "production firebasestorage.googleapis.com and storage.googleapis.com (Google Front End)",
+    "project": "demo-storage-probe",
+    "note": "STORAGE-URL-LENGTH-20261222: two recordings per case (diffs=0)."
+  },
+  "programs": {
+    "storage-url-length/probes/gfe-16kib-boundary": {
+      "recordedAt": "2026-12-22T08:51:14Z",
+      "steps": {
+        "firebase-storage-16384": {
+          "host": "https://firebasestorage.googleapis.com",
+          "targetLength": 16384,
+          "status": 404,
+          "contentType": "application/json",
+          "layer": "backend-json"
+        },
+        "firebase-storage-16385": {
+          "host": "https://firebasestorage.googleapis.com",
+          "targetLength": 16385,
+          "status": 400,
+          "contentType": "text/html",
+          "layer": "gfe-html"
+        },
+        "firebase-storage-35000": {
+          "host": "https://firebasestorage.googleapis.com",
+          "targetLength": 35000,
+          "status": 400,
+          "contentType": "text/html",
+          "layer": "gfe-html"
+        },
+        "gcs-json-16384": {
+          "host": "https://storage.googleapis.com",
+          "targetLength": 16384,
+          "status": 404,
+          "contentType": "application/json",
+          "layer": "backend-json"
+        },
+        "gcs-json-16385": {
+          "host": "https://storage.googleapis.com",
+          "targetLength": 16385,
+          "status": 400,
+          "contentType": "text/html",
+          "layer": "gfe-html"
+        },
+        "gcs-json-35000": {
+          "host": "https://storage.googleapis.com",
+          "targetLength": 35000,
+          "status": 400,
+          "contentType": "text/html",
+          "layer": "gfe-html"
+        }
+      }
+    }
+  }
+}

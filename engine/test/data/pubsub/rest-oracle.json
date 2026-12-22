@@ -1,0 +1,3961 @@
+[
+ {
+  "set": "main-emulator",
+  "strict": false,
+  "token": null,
+  "cases": [
+   {
+    "name": "list-empty",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "create-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/orders",
+    "headers": [],
+    "body": "{}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"name\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "create-topic-labels",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"labels\": {\"team\": \"a\", \"env\": \"dev\"}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"labels\":{\"env\":\"dev\",\"team\":\"a\"},\"name\":\"projects/demo-app/topics/labelled\"}"
+   },
+   {
+    "name": "create-topic-dup",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/orders",
+    "headers": [],
+    "body": "{}",
+    "status": 409,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":409,\"message\":\"Resource already exists in the project (resource=orders).\",\"status\":\"ALREADY_EXISTS\"}}"
+   },
+   {
+    "name": "create-topic-bad-name",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/a",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"Invalid resource name given (name=projects/demo-app/topics/a). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-topic-goog",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/goog-x",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"Invalid resource name given (name=projects/demo-app/topics/goog-x). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-topic-unknown-field",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/unk1",
+    "headers": [],
+    "body": "{\"bogus\": 1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"description\":\"Invalid JSON payload received. Unknown name \\\"bogus\\\": Cannot find field.\"}]}],\"message\":\"Invalid JSON payload received. Unknown name \\\"bogus\\\": Cannot find field.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-topic-twice-spelled",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/unk2",
+    "headers": [],
+    "body": "{\"kmsKeyName\": \"\", \"kms_key_name\": \"\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"topic names the same field twice: kmsKeyName and kms_key_name\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-topic-body-name-mismatch",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/unk3",
+    "headers": [],
+    "body": "{\"name\": \"projects/other/topics/u3\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"topic.name must match the request path\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-topic-retention",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/kept",
+    "headers": [],
+    "body": "{\"messageRetentionDuration\": \"3600s\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"messageRetentionDuration\":\"3600s\",\"name\":\"projects/demo-app/topics/kept\"}"
+   },
+   {
+    "name": "create-topic-bad-label",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badlabel",
+    "headers": [],
+    "body": "{\"labels\": {\"Upper\": \"x\"}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"labels\":{\"Upper\":\"x\"},\"name\":\"projects/demo-app/topics/badlabel\"}"
+   },
+   {
+    "name": "create-topic-labels-not-object",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/unk4",
+    "headers": [],
+    "body": "{\"labels\": []}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"labels must be an object\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "get-topic",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"labels\":{\"env\":\"dev\",\"team\":\"a\"},\"name\":\"projects/demo-app/topics/labelled\"}"
+   },
+   {
+    "name": "get-topic-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/missing",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=missing).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "list-topics",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"labels\":{\"Upper\":\"x\"},\"name\":\"projects/demo-app/topics/badlabel\"},{\"messageRetentionDuration\":\"3600s\",\"name\":\"projects/demo-app/topics/kept\"},{\"labels\":{\"env\":\"dev\",\"team\":\"a\"},\"name\":\"projects/demo-app/topics/labelled\"},{\"name\":\"projects/demo-app/topics/orders\"}]}"
+   },
+   {
+    "name": "list-topics-page",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?pageSize=1",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"nextPageToken\":\"projects/demo-app/topics/kept\",\"topics\":[{\"labels\":{\"Upper\":\"x\"},\"name\":\"projects/demo-app/topics/badlabel\"}]}"
+   },
+   {
+    "name": "list-topics-bad-size",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?pageSize=x",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"labels\":{\"Upper\":\"x\"},\"name\":\"projects/demo-app/topics/badlabel\"},{\"messageRetentionDuration\":\"3600s\",\"name\":\"projects/demo-app/topics/kept\"},{\"labels\":{\"env\":\"dev\",\"team\":\"a\"},\"name\":\"projects/demo-app/topics/labelled\"},{\"name\":\"projects/demo-app/topics/orders\"}]}"
+   },
+   {
+    "name": "list-topics-bad-token",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?pageToken=zzz",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "list-topics-other-project",
+    "method": "GET",
+    "path": "/v1/projects/demo-other/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "patch-topic-labels",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"topic\": {\"labels\": {\"team\": \"b\"}}, \"updateMask\": \"labels\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"labels\":{\"team\":\"b\"},\"name\":\"projects/demo-app/topics/labelled\"}"
+   },
+   {
+    "name": "patch-topic-empty-mask",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"topic\": {}, \"updateMask\": \"\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"Invalid update_mask provided in the UpdateSubscriptionRequest: '' is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "patch-topic-unsupported",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"topic\": {}, \"updateMask\": \"messageRetentionDuration\"}",
+    "status": 501,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":501,\"message\":\"UpdateTopic is not supported by the Pub/Sub emulator\",\"status\":\"UNIMPLEMENTED\"}}"
+   },
+   {
+    "name": "patch-topic-unknown-path",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"topic\": {}, \"updateMask\": \"nope\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"unknown update_mask path nope\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "topic-method-not-allowed",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders",
+    "headers": [],
+    "body": "{}",
+    "status": 405,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":405,\"message\":\"method is not supported for this Pub/Sub resource\",\"status\":\"METHOD_NOT_ALLOWED\"}}"
+   },
+   {
+    "name": "create-sub",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":10,\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/orders-sub\",\"pushConfig\":{},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "create-sub-dup",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\"}",
+    "status": 409,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":409,\"message\":\"Resource already exists in the project (resource=orders-sub).\",\"status\":\"ALREADY_EXISTS\"}}"
+   },
+   {
+    "name": "create-sub-missing-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/sub2",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/missing\"}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=missing).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "create-sub-no-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/sub3",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"topic must be a non-empty string\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-sub-options",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"ackDeadlineSeconds\": 30, \"retainAckedMessages\": true, \"messageRetentionDuration\": \"3600s\", \"labels\": {\"k\": \"v\"}, \"enableMessageOrdering\": true, \"expirationPolicy\": {\"ttl\": \"86400s\"}, \"filter\": \"attributes.kind = \\\"a\\\"\", \"retryPolicy\": {\"minimumBackoff\": \"10s\", \"maximumBackoff\": \"600s\"}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":30,\"enableMessageOrdering\":true,\"expirationPolicy\":{\"ttl\":\"86400s\"},\"filter\":\"attributes.kind = \\\"a\\\"\",\"labels\":{\"k\":\"v\"},\"messageRetentionDuration\":\"3600s\",\"name\":\"projects/demo-app/subscriptions/full\",\"pushConfig\":{},\"retainAckedMessages\":true,\"retryPolicy\":{\"maximumBackoff\":\"600s\",\"minimumBackoff\":\"10s\"},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "create-sub-bad-filter",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/badf",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"filter\": \"attributes.kind =\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"expected a quoted string\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-sub-unsupported",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/bqsub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"bigqueryConfig\": {}}",
+    "status": 501,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":501,\"message\":\"subscription.bigquery_config is not supported by the Pub/Sub emulator\",\"status\":\"UNIMPLEMENTED\"}}"
+   },
+   {
+    "name": "create-sub-unknown",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/unk",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"whatever\": 1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"description\":\"Invalid JSON payload received. Unknown name \\\"whatever\\\": Cannot find field.\"}]}],\"message\":\"Invalid JSON payload received. Unknown name \\\"whatever\\\": Cannot find field.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-sub-ack-601",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/ack601",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"ackDeadlineSeconds\": 601}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"ackDeadlineSeconds must be 1..=600\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "create-sub-ack-5",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/ack5",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"ackDeadlineSeconds\": 5}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":5,\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/ack5\",\"pushConfig\":{},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "create-sub-cross-project-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-other/subscriptions/xsub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":10,\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-other/subscriptions/xsub\",\"pushConfig\":{},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "create-sub-dead-letter",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/dlsub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"deadLetterPolicy\": {\"deadLetterTopic\": \"projects/demo-app/topics/kept\", \"maxDeliveryAttempts\": 5}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":10,\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-app/topics/kept\",\"maxDeliveryAttempts\":5},\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/dlsub\",\"pushConfig\":{},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "create-sub-push",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/pushed",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/kept\", \"pushConfig\": {\"pushEndpoint\": \"https://example.com/push\", \"attributes\": {\"a\": \"b\"}}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":10,\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/pushed\",\"pushConfig\":{\"attributes\":{\"a\":\"b\"},\"pushEndpoint\":\"https://example.com/push\"},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/kept\"}"
+   },
+   {
+    "name": "get-sub",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":30,\"enableMessageOrdering\":true,\"expirationPolicy\":{\"ttl\":\"86400s\"},\"filter\":\"attributes.kind = \\\"a\\\"\",\"labels\":{\"k\":\"v\"},\"messageRetentionDuration\":\"3600s\",\"name\":\"projects/demo-app/subscriptions/full\",\"pushConfig\":{},\"retainAckedMessages\":true,\"retryPolicy\":{\"maximumBackoff\":\"600s\",\"minimumBackoff\":\"10s\"},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "get-sub-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions/nope",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=nope).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "list-subs",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"subscriptions\":[{\"ackDeadlineSeconds\":5,\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/ack5\",\"pushConfig\":{},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"},{\"ackDeadlineSeconds\":10,\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-app/topics/kept\",\"maxDeliveryAttempts\":5},\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/dlsub\",\"pushConfig\":{},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"},{\"ackDeadlineSeconds\":30,\"enableMessageOrdering\":true,\"expirationPolicy\":{\"ttl\":\"86400s\"},\"filter\":\"attributes.kind = \\\"a\\\"\",\"labels\":{\"k\":\"v\"},\"messageRetentionDuration\":\"3600s\",\"name\":\"projects/demo-app/subscriptions/full\",\"pushConfig\":{},\"retainAckedMessages\":true,\"retryPolicy\":{\"maximumBackoff\":\"600s\",\"minimumBackoff\":\"10s\"},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"},{\"ackDeadlineSeconds\":10,\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/orders-sub\",\"pushConfig\":{},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"},{\"ackDeadlineSeconds\":10,\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/pushed\",\"pushConfig\":{\"attributes\":{\"a\":\"b\"},\"pushEndpoint\":\"https://example.com/push\"},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/kept\"}]}"
+   },
+   {
+    "name": "topic-subs",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/orders/subscriptions",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"subscriptions\":[\"projects/demo-app/subscriptions/ack5\",\"projects/demo-app/subscriptions/dlsub\",\"projects/demo-app/subscriptions/full\",\"projects/demo-app/subscriptions/orders-sub\",\"projects/demo-other/subscriptions/xsub\"]}"
+   },
+   {
+    "name": "topic-subs-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/missing/subscriptions",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "topic-snapshots",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/orders/snapshots",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "patch-sub",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "{\"subscription\": {\"ackDeadlineSeconds\": 60, \"labels\": {\"z\": \"y\"}}, \"updateMask\": \"ackDeadlineSeconds,labels\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":60,\"enableMessageOrdering\":true,\"expirationPolicy\":{\"ttl\":\"86400s\"},\"filter\":\"attributes.kind = \\\"a\\\"\",\"labels\":{\"z\":\"y\"},\"messageRetentionDuration\":\"3600s\",\"name\":\"projects/demo-app/subscriptions/full\",\"pushConfig\":{},\"retainAckedMessages\":true,\"retryPolicy\":{\"maximumBackoff\":\"600s\",\"minimumBackoff\":\"10s\"},\"state\":\"ACTIVE\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "patch-sub-no-mask",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "{\"subscription\": {}, \"updateMask\": \"\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"The update_mask in the UpdateSubscriptionRequest must be set, and must contain a non-empty paths list.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "patch-sub-bad-path",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "{\"subscription\": {}, \"updateMask\": \"topic\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"Invalid update_mask provided in the UpdateSubscriptionRequest: the 'topic' field in the Subscription is not mutable.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "publish",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"aGVsbG8=\", \"attributes\": {\"kind\": \"a\"}}]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"messageIds\":[\"22256180339887499\"]}"
+   },
+   {
+    "name": "publish-two",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"b25l\"}, {\"data\": \"dHdv\", \"attributes\": {\"kind\": \"b\"}}]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"messageIds\":[\"22252360679774998\",\"22258541019662497\"]}"
+   },
+   {
+    "name": "publish-ordered",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"eA==\", \"orderingKey\": \"k1\"}]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"messageIds\":[\"22254721359549996\"]}"
+   },
+   {
+    "name": "publish-mixed-keys",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"eA==\", \"orderingKey\": \"k1\"}, {\"data\": \"eQ==\"}]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"messageIds\":[\"22250901699437495\",\"22257082039324994\"]}"
+   },
+   {
+    "name": "publish-bad-base64",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"!!\"}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"message data is not base64: Invalid symbol 33, offset 0.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "publish-bad-base64-pad",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"aGVsbG8\"}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"message data is not base64: Invalid padding\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "publish-empty",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": []}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"messageIds\":[]}"
+   },
+   {
+    "name": "publish-empty-message",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"One or more messages in the publish request is empty. Each message must contain either non-empty data, or at least one attribute.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "publish-no-messages",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"publish requires a messages array\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "publish-missing-topic",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/missing:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"eA==\"}]}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=missing).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "publish-attr-nul",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"eA==\", \"attributes\": {\"a\\u0000b\": \"c\"}}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"attribute key \\\"a\\\\0b\\\" contains a NUL byte\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "pull",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 2, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"receivedMessages\":[{\"ackId\":\"ack-3d2cc302dc5ae34a\",\"message\":{\"attributes\":{\"kind\":\"a\"},\"data\":\"aGVsbG8=\",\"messageId\":\"22256180339887499\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-aae598bf3465aacf\",\"message\":{\"data\":\"b25l\",\"messageId\":\"22252360679774998\",\"publishTime\":\"2026-01-02T03:04:05Z\"}}]}"
+   },
+   {
+    "name": "pull-zero",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 0, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "pull-missing",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/nope:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 1, \"returnImmediately\": true}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=nope).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "pull-push-sub",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/pushed:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 1, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "ack",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:acknowledge",
+    "headers": [],
+    "body": "{\"ackIds\": [\"ack-3d2cc302dc5ae34a\", \"ack-aae598bf3465aacf\"]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "ack-bad-id",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:acknowledge",
+    "headers": [],
+    "body": "{\"ackIds\": [\"not-an-ack-id\"]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "ack-empty",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:acknowledge",
+    "headers": [],
+    "body": "{\"ackIds\": []}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "ack-not-array",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:acknowledge",
+    "headers": [],
+    "body": "{\"ackIds\": \"x\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"ackIds must be an array\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "pull-again",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 10, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"receivedMessages\":[{\"ackId\":\"ack-2dd78e44e76eb176\",\"message\":{\"attributes\":{\"kind\":\"b\"},\"data\":\"dHdv\",\"messageId\":\"22258541019662497\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-b89a3e79bdb6576d\",\"message\":{\"data\":\"eA==\",\"messageId\":\"22254721359549996\",\"orderingKey\":\"k1\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-f901f923f8d1c183\",\"message\":{\"data\":\"eA==\",\"messageId\":\"22250901699437495\",\"orderingKey\":\"k1\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-53c8253078bd404c\",\"message\":{\"data\":\"eQ==\",\"messageId\":\"22257082039324994\",\"publishTime\":\"2026-01-02T03:04:05Z\"}}]}"
+   },
+   {
+    "name": "modack",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:modifyAckDeadline",
+    "headers": [],
+    "body": "{\"ackIds\": [\"ack-2dd78e44e76eb176\", \"ack-b89a3e79bdb6576d\", \"ack-f901f923f8d1c183\", \"ack-53c8253078bd404c\"], \"ackDeadlineSeconds\": 0}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "modack-601",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:modifyAckDeadline",
+    "headers": [],
+    "body": "{\"ackIds\": [\"x\"], \"ackDeadlineSeconds\": 601}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "modack-missing-deadline",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:modifyAckDeadline",
+    "headers": [],
+    "body": "{\"ackIds\": [\"x\"]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"modifyAckDeadline requires ackDeadlineSeconds\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "pull-after-nack",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 10, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"receivedMessages\":[{\"ackId\":\"ack-19ba79c700c4e899\",\"message\":{\"attributes\":{\"kind\":\"b\"},\"data\":\"dHdv\",\"messageId\":\"22258541019662497\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-69fbf2234d96e5b1\",\"message\":{\"data\":\"eA==\",\"messageId\":\"22254721359549996\",\"orderingKey\":\"k1\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-aeaadc7447cb4807\",\"message\":{\"data\":\"eA==\",\"messageId\":\"22250901699437495\",\"orderingKey\":\"k1\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-a49b7b34a2718296\",\"message\":{\"data\":\"eQ==\",\"messageId\":\"22257082039324994\",\"publishTime\":\"2026-01-02T03:04:05Z\"}}]}"
+   },
+   {
+    "name": "seek-none",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"seek requires a time or a snapshot\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "seek-both",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"time\":\"2026-01-02T03:04:05Z\",\"snapshot\":\"x\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"seek takes either a time or a snapshot\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "seek-both-rev",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"snapshot\":\"x\",\"time\":\"2026-01-02T03:04:05Z\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"seek takes either a time or a snapshot\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "seek-bad-time",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"time\": \"yesterday\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"seek time must be an RFC 3339 string\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "seek-time",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"time\": \"2026-01-02T03:04:05Z\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "pull-after-seek",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 10, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"receivedMessages\":[{\"ackId\":\"ack-a0679cd8ad823c22\",\"message\":{\"attributes\":{\"kind\":\"a\"},\"data\":\"aGVsbG8=\",\"messageId\":\"22256180339887499\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-8165c99db121f7ac\",\"message\":{\"data\":\"b25l\",\"messageId\":\"22252360679774998\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-57a59e3d52046a7a\",\"message\":{\"attributes\":{\"kind\":\"b\"},\"data\":\"dHdv\",\"messageId\":\"22258541019662497\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-9fdf9de116e7e703\",\"message\":{\"data\":\"eA==\",\"messageId\":\"22254721359549996\",\"orderingKey\":\"k1\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-333f83a084fb23a5\",\"message\":{\"data\":\"eA==\",\"messageId\":\"22250901699437495\",\"orderingKey\":\"k1\",\"publishTime\":\"2026-01-02T03:04:05Z\"}},{\"ackId\":\"ack-e7f74d94e0bf4e12\",\"message\":{\"data\":\"eQ==\",\"messageId\":\"22257082039324994\",\"publishTime\":\"2026-01-02T03:04:05Z\"}}]}"
+   },
+   {
+    "name": "snapshot-create",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/orders-sub\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"expireTime\":\"2026-01-09T03:04:05Z\",\"name\":\"projects/demo-app/snapshots/snap\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "snapshot-create-dup",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/orders-sub\"}",
+    "status": 409,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":409,\"message\":\"Resource already exists in the project (resource=snap).\",\"status\":\"ALREADY_EXISTS\"}}"
+   },
+   {
+    "name": "snapshot-create-missing-sub",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap2",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/nope\"}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=nope).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "snapshot-create-topic-field",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap3",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/orders-sub\", \"topic\": \"x\"}",
+    "status": 501,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":501,\"message\":\"snapshot.topic is not supported by the Pub/Sub emulator\",\"status\":\"UNIMPLEMENTED\"}}"
+   },
+   {
+    "name": "snapshot-create-unknown",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap4",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/orders-sub\", \"zzz\": 1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"unknown snapshot field zzz\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "snapshot-get",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"expireTime\":\"2026-01-09T03:04:05Z\",\"name\":\"projects/demo-app/snapshots/snap\",\"topic\":\"projects/demo-app/topics/orders\"}"
+   },
+   {
+    "name": "snapshot-get-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/snapshots/nope",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=nope).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "snapshot-list",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/snapshots",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"snapshots\":[{\"expireTime\":\"2026-01-09T03:04:05Z\",\"name\":\"projects/demo-app/snapshots/snap\",\"topic\":\"projects/demo-app/topics/orders\"}]}"
+   },
+   {
+    "name": "seek-snapshot",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"snapshot\": \"projects/demo-app/snapshots/snap\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "seek-snapshot-missing",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"snapshot\": \"projects/demo-app/snapshots/nope\"}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=nope).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "snapshot-delete",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "snapshot-delete-again",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=snap).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "iam-get",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/orders:getIamPolicy",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"etag\":\"AAAB\"}"
+   },
+   {
+    "name": "iam-set",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:setIamPolicy",
+    "headers": [],
+    "body": "{\"policy\": {\"bindings\": [{\"role\": \"roles/pubsub.publisher\", \"members\": [\"user:a@example.com\"]}], \"etag\": \"ACAB\"}}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"resource policy etag does not match\",\"status\":\"FAILED_PRECONDITION\"}}"
+   },
+   {
+    "name": "iam-set-bad-etag",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:setIamPolicy",
+    "headers": [],
+    "body": "{\"policy\": {\"etag\": \"zzz\"}}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"resource policy etag does not match\",\"status\":\"FAILED_PRECONDITION\"}}"
+   },
+   {
+    "name": "iam-get-sub",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:getIamPolicy?options.requestedPolicyVersion=3",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"etag\":\"AAAF\"}"
+   },
+   {
+    "name": "iam-get-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/missing:getIamPolicy",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"resource projects/demo-app/topics/missing not found\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "modify-push",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:modifyPushConfig",
+    "headers": [],
+    "body": "{\"pushConfig\": {}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "bad-json",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing an object at line 1 column 1\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-trailing",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{} x",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: trailing characters at line 1 column 4\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x0",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"topic must be an object\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x1",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: recursion limit exceeded at line 1 column 128\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x2",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"description\":\"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\"}]}],\"message\":\"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x3",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"\\udc00\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: lone leading surrogate in hex escape at line 1 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x4",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"\\ud800\\u0041\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: lone leading surrogate in hex escape at line 1 column 13\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x5",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"\\ud800x\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: unexpected end of hex escape at line 1 column 8\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x6",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "1e99999999999",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: number out of range at line 1 column 12\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x7",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "0e99999999999",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"topic must be an object\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x8",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "-",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 1\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x9",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "-a",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: invalid number at line 1 column 2\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x10",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": " 1 2",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: trailing characters at line 1 column 4\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x11",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: number out of range at line 1 column 401\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x12",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\n{\"a\":tx}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: expected ident at line 2 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x13",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1.5e3, \"b\":[true,false,null,-0.0,\"\\u00e9\\n\"]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"description\":\"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\"}]}],\"message\":\"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x14",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"\\u12G4\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: invalid escape at line 1 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x15",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":\"\\",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a string at line 1 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x16",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "1.e5",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: invalid number at line 1 column 3\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-x17",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1e+]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: invalid number at line 1 column 5\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-0",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing an object at line 1 column 4\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-1",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 5\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-2",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing an object at line 1 column 6\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-3",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1,",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-4",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a list at line 1 column 1\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-5",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a list at line 1 column 2\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-6",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1,",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 3\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-7",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[tru",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 4\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-8",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[true",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a list at line 1 column 5\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-9",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[true ",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a list at line 1 column 6\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-10",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"abc",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a string at line 1 column 4\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-11",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "1.",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 2\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-12",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "1e",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 2\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-13",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "nul",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 3\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-14",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\" 1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: expected `:` at line 1 column 6\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-15",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{a:1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: key must be a string at line 1 column 2\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-16",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1 \"b\":2}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: expected `,` or `}` at line 1 column 8\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-17",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1 2]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: expected `,` or `]` at line 1 column 4\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-18",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: expected value at line 1 column 6\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-19",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[,]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: expected value at line 1 column 2\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-20",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":01}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: invalid number at line 1 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-21",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":\"\\x\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: invalid escape at line 1 column 8\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-22",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":\"\\ud800\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: unexpected end of hex escape at line 1 column 13\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-23",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":\"x\ty\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: control character (\\\\u0000-\\\\u001F) found while parsing a string at line 1 column 8\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-24",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1e999}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: number out of range at line 1 column 10\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-25",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\n\n  {\"a\":",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 3 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-26",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":-}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: invalid number at line 1 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-27",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":tx}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: expected ident at line 1 column 7\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-28",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{,}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: key must be a string at line 1 column 2\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-29",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1,}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: trailing comma at line 1 column 8\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-30",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1,]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: trailing comma at line 1 column 4\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-31",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "  ",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: EOF while parsing a value at line 1 column 2\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "bad-json-32",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"request body is not JSON: expected value at line 1 column 1\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "json-array-body",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/arrbody",
+    "headers": [],
+    "body": "[]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"topic must be an object\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "unknown-route-get",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/things",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"unknown Pub/Sub REST resource\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "unknown-route-get-escape",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/th&ings'x",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"unknown Pub/Sub REST resource\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "unknown-route-post",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/things",
+    "headers": [],
+    "body": "{}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"unknown Pub/Sub REST resource\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "too-deep",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/a/b/c",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"invalid topic resource path\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "name-control-char",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/a%01bc",
+    "headers": [],
+    "body": "{}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"name\":\"projects/demo-app/topics/a%01bc\"}"
+   },
+   {
+    "name": "name-nul",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/abc%00",
+    "headers": [],
+    "body": "{}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"name\":\"projects/demo-app/topics/abc%00\"}"
+   },
+   {
+    "name": "name-long",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"Invalid resource name given (name=projects/demo-app/topics/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "delete-sub",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "delete-sub-missing",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=full).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "delete-topic",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "delete-topic-missing",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=labelled).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "delete-topic-with-sub",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/topics/orders",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "get-sub-deleted-topic",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"ackDeadlineSeconds\":10,\"expirationPolicy\":{\"ttl\":\"2678400s\"},\"messageRetentionDuration\":\"604800s\",\"name\":\"projects/demo-app/subscriptions/orders-sub\",\"pushConfig\":{},\"state\":\"ACTIVE\",\"topic\":\"_deleted-topic_\"}"
+   },
+   {
+    "name": "list-topics-end",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/a%01bc\"},{\"name\":\"projects/demo-app/topics/abc%00\"},{\"labels\":{\"Upper\":\"x\"},\"name\":\"projects/demo-app/topics/badlabel\"},{\"messageRetentionDuration\":\"3600s\",\"name\":\"projects/demo-app/topics/kept\"}]}"
+   }
+  ]
+ },
+ {
+  "set": "main-strict",
+  "strict": true,
+  "token": null,
+  "cases": [
+   {
+    "name": "list-empty",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "create-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/orders",
+    "headers": [],
+    "body": "{}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/orders\"\n}\n"
+   },
+   {
+    "name": "create-topic-labels",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"labels\": {\"team\": \"a\", \"env\": \"dev\"}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/labelled\",\n  \"labels\": {\n    \"env\": \"dev\",\n    \"team\": \"a\"\n  }\n}\n"
+   },
+   {
+    "name": "create-topic-dup",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/orders",
+    "headers": [],
+    "body": "{}",
+    "status": 409,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 409,\n    \"message\": \"Resource already exists in the project (resource=orders).\",\n    \"status\": \"ALREADY_EXISTS\"\n  }\n}\n"
+   },
+   {
+    "name": "create-topic-bad-name",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/a",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid resource name given (name=projects/demo-app/topics/a). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "create-topic-goog",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/goog-x",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid resource name given (name=projects/demo-app/topics/goog-x). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "create-topic-unknown-field",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/unk1",
+    "headers": [],
+    "body": "{\"bogus\": 1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unknown name \\\"bogus\\\": Cannot find field.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"bogus\\\": Cannot find field.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "create-topic-twice-spelled",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/unk2",
+    "headers": [],
+    "body": "{\"kmsKeyName\": \"\", \"kms_key_name\": \"\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"topic names the same field twice: kmsKeyName and kms_key_name\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "create-topic-body-name-mismatch",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/unk3",
+    "headers": [],
+    "body": "{\"name\": \"projects/other/topics/u3\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/unk3\"\n}\n"
+   },
+   {
+    "name": "create-topic-retention",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/kept",
+    "headers": [],
+    "body": "{\"messageRetentionDuration\": \"3600s\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/kept\",\n  \"messageRetentionDuration\": \"3600s\"\n}\n"
+   },
+   {
+    "name": "create-topic-bad-label",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badlabel",
+    "headers": [],
+    "body": "{\"labels\": {\"Upper\": \"x\"}}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"You have passed an invalid argument to the service (argument=Invalid labels: Invalid field \\\"labels\\\"; key \\\"Upper\\\" does not conform to regular expression \\\"[\\\\p{Ll}\\\\p{Lo}][\\\\p{Ll}\\\\p{Lo}\\\\p{N}_-]{0,62}\\\"; first character \\\"U\\\" is not a non-uppercased letter (Unicode character class Ll or Lo)).\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "create-topic-labels-not-object",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/unk4",
+    "headers": [],
+    "body": "{\"labels\": []}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"labels must be an object\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "get-topic",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/labelled\",\n  \"labels\": {\n    \"env\": \"dev\",\n    \"team\": \"a\"\n  }\n}\n"
+   },
+   {
+    "name": "get-topic-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/missing",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=missing).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "list-topics",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"topics\": [\n    {\n      \"name\": \"projects/demo-app/topics/kept\",\n      \"messageRetentionDuration\": \"3600s\"\n    },\n    {\n      \"name\": \"projects/demo-app/topics/labelled\",\n      \"labels\": {\n        \"env\": \"dev\",\n        \"team\": \"a\"\n      }\n    },\n    {\n      \"name\": \"projects/demo-app/topics/orders\"\n    },\n    {\n      \"name\": \"projects/demo-app/topics/unk3\"\n    }\n  ]\n}\n"
+   },
+   {
+    "name": "list-topics-page",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?pageSize=1",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"topics\": [\n    {\n      \"name\": \"projects/demo-app/topics/kept\",\n      \"messageRetentionDuration\": \"3600s\"\n    }\n  ],\n  \"nextPageToken\": \"dtIVz2CCisseO1OWeCIbBH2TrA\"\n}\n"
+   },
+   {
+    "name": "list-topics-bad-size",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?pageSize=x",
+    "headers": [],
+    "body": "",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"pageSize must be an integer\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "list-topics-bad-token",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?pageToken=zzz",
+    "headers": [],
+    "body": "",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid page token given (token=zzz).\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "list-topics-other-project",
+    "method": "GET",
+    "path": "/v1/projects/demo-other/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "patch-topic-labels",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"topic\": {\"labels\": {\"team\": \"b\"}}, \"updateMask\": \"labels\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/labelled\",\n  \"labels\": {\n    \"team\": \"b\"\n  }\n}\n"
+   },
+   {
+    "name": "patch-topic-empty-mask",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"topic\": {}, \"updateMask\": \"\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid update_mask provided in the UpdateSubscriptionRequest: '' is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "patch-topic-unsupported",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"topic\": {}, \"updateMask\": \"messageRetentionDuration\"}",
+    "status": 501,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 501,\n    \"message\": \"UpdateTopic is not supported by the Pub/Sub emulator\",\n    \"status\": \"UNIMPLEMENTED\"\n  }\n}\n"
+   },
+   {
+    "name": "patch-topic-unknown-path",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "{\"topic\": {}, \"updateMask\": \"nope\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"unknown update_mask path nope\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "topic-method-not-allowed",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders",
+    "headers": [],
+    "body": "{}",
+    "status": 405,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 405,\n    \"message\": \"method is not supported for this Pub/Sub resource\",\n    \"status\": \"METHOD_NOT_ALLOWED\"\n  }\n}\n"
+   },
+   {
+    "name": "create-sub",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/subscriptions/orders-sub\",\n  \"topic\": \"projects/demo-app/topics/orders\",\n  \"pushConfig\": {},\n  \"ackDeadlineSeconds\": 10,\n  \"messageRetentionDuration\": \"604800s\",\n  \"expirationPolicy\": {\n    \"ttl\": \"2678400s\"\n  },\n  \"state\": \"ACTIVE\"\n}\n"
+   },
+   {
+    "name": "create-sub-dup",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\"}",
+    "status": 409,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 409,\n    \"message\": \"Resource already exists in the project (resource=orders-sub).\",\n    \"status\": \"ALREADY_EXISTS\"\n  }\n}\n"
+   },
+   {
+    "name": "create-sub-missing-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/sub2",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/missing\"}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=missing).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "create-sub-no-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/sub3",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"topic must be a non-empty string\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "create-sub-options",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"ackDeadlineSeconds\": 30, \"retainAckedMessages\": true, \"messageRetentionDuration\": \"3600s\", \"labels\": {\"k\": \"v\"}, \"enableMessageOrdering\": true, \"expirationPolicy\": {\"ttl\": \"86400s\"}, \"filter\": \"attributes.kind = \\\"a\\\"\", \"retryPolicy\": {\"minimumBackoff\": \"10s\", \"maximumBackoff\": \"600s\"}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/subscriptions/full\",\n  \"topic\": \"projects/demo-app/topics/orders\",\n  \"pushConfig\": {},\n  \"ackDeadlineSeconds\": 30,\n  \"retainAckedMessages\": true,\n  \"messageRetentionDuration\": \"3600s\",\n  \"labels\": {\n    \"k\": \"v\"\n  },\n  \"enableMessageOrdering\": true,\n  \"expirationPolicy\": {\n    \"ttl\": \"86400s\"\n  },\n  \"filter\": \"attributes.kind = \\\"a\\\"\",\n  \"retryPolicy\": {\n    \"minimumBackoff\": \"10s\",\n    \"maximumBackoff\": \"600s\"\n  },\n  \"state\": \"ACTIVE\"\n}\n"
+   },
+   {
+    "name": "create-sub-bad-filter",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/badf",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"filter\": \"attributes.kind =\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"expected a quoted string\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "create-sub-unsupported",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/bqsub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"bigqueryConfig\": {}}",
+    "status": 501,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 501,\n    \"message\": \"subscription.bigquery_config is not supported by the Pub/Sub emulator\",\n    \"status\": \"UNIMPLEMENTED\"\n  }\n}\n"
+   },
+   {
+    "name": "create-sub-unknown",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/unk",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"whatever\": 1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unknown name \\\"whatever\\\": Cannot find field.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"whatever\\\": Cannot find field.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "create-sub-ack-601",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/ack601",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"ackDeadlineSeconds\": 601}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid ack deadline given (ack_deadline=601). The ack deadline must be between 10 and 600 seconds.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "create-sub-ack-5",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/ack5",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"ackDeadlineSeconds\": 5}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid ack deadline given (ack_deadline=5). The ack deadline must be between 10 and 600 seconds.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "create-sub-cross-project-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-other/subscriptions/xsub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-other/subscriptions/xsub\",\n  \"topic\": \"projects/demo-app/topics/orders\",\n  \"pushConfig\": {},\n  \"ackDeadlineSeconds\": 10,\n  \"messageRetentionDuration\": \"604800s\",\n  \"expirationPolicy\": {\n    \"ttl\": \"2678400s\"\n  },\n  \"state\": \"ACTIVE\"\n}\n"
+   },
+   {
+    "name": "create-sub-dead-letter",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/dlsub",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"deadLetterPolicy\": {\"deadLetterTopic\": \"projects/demo-app/topics/kept\", \"maxDeliveryAttempts\": 5}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/subscriptions/dlsub\",\n  \"topic\": \"projects/demo-app/topics/orders\",\n  \"pushConfig\": {},\n  \"ackDeadlineSeconds\": 10,\n  \"messageRetentionDuration\": \"604800s\",\n  \"expirationPolicy\": {\n    \"ttl\": \"2678400s\"\n  },\n  \"deadLetterPolicy\": {\n    \"deadLetterTopic\": \"projects/demo-app/topics/kept\",\n    \"maxDeliveryAttempts\": 5\n  },\n  \"state\": \"ACTIVE\"\n}\n"
+   },
+   {
+    "name": "create-sub-push",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/subscriptions/pushed",
+    "headers": [],
+    "body": "{\"topic\": \"projects/demo-app/topics/kept\", \"pushConfig\": {\"pushEndpoint\": \"https://example.com/push\", \"attributes\": {\"a\": \"b\"}}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/subscriptions/pushed\",\n  \"topic\": \"projects/demo-app/topics/kept\",\n  \"pushConfig\": {\n    \"pushEndpoint\": \"https://example.com/push\",\n    \"attributes\": {\n      \"a\": \"b\",\n      \"x-goog-version\": \"v1\"\n    }\n  },\n  \"ackDeadlineSeconds\": 10,\n  \"messageRetentionDuration\": \"604800s\",\n  \"expirationPolicy\": {\n    \"ttl\": \"2678400s\"\n  },\n  \"state\": \"ACTIVE\"\n}\n"
+   },
+   {
+    "name": "get-sub",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/subscriptions/full\",\n  \"topic\": \"projects/demo-app/topics/orders\",\n  \"pushConfig\": {},\n  \"ackDeadlineSeconds\": 30,\n  \"retainAckedMessages\": true,\n  \"messageRetentionDuration\": \"3600s\",\n  \"labels\": {\n    \"k\": \"v\"\n  },\n  \"enableMessageOrdering\": true,\n  \"expirationPolicy\": {\n    \"ttl\": \"86400s\"\n  },\n  \"filter\": \"attributes.kind = \\\"a\\\"\",\n  \"retryPolicy\": {\n    \"minimumBackoff\": \"10s\",\n    \"maximumBackoff\": \"600s\"\n  },\n  \"state\": \"ACTIVE\"\n}\n"
+   },
+   {
+    "name": "get-sub-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions/nope",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=nope).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "list-subs",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"subscriptions\": [\n    {\n      \"name\": \"projects/demo-app/subscriptions/dlsub\",\n      \"topic\": \"projects/demo-app/topics/orders\",\n      \"pushConfig\": {},\n      \"ackDeadlineSeconds\": 10,\n      \"messageRetentionDuration\": \"604800s\",\n      \"expirationPolicy\": {\n        \"ttl\": \"2678400s\"\n      },\n      \"deadLetterPolicy\": {\n        \"deadLetterTopic\": \"projects/demo-app/topics/kept\",\n        \"maxDeliveryAttempts\": 5\n      },\n      \"state\": \"ACTIVE\"\n    },\n    {\n      \"name\": \"projects/demo-app/subscriptions/full\",\n      \"topic\": \"projects/demo-app/topics/orders\",\n      \"pushConfig\": {},\n      \"ackDeadlineSeconds\": 30,\n      \"retainAckedMessages\": true,\n      \"messageRetentionDuration\": \"3600s\",\n      \"labels\": {\n        \"k\": \"v\"\n      },\n      \"enableMessageOrdering\": true,\n      \"expirationPolicy\": {\n        \"ttl\": \"86400s\"\n      },\n      \"filter\": \"attributes.kind = \\\"a\\\"\",\n      \"retryPolicy\": {\n        \"minimumBackoff\": \"10s\",\n        \"maximumBackoff\": \"600s\"\n      },\n      \"state\": \"ACTIVE\"\n    },\n    {\n      \"name\": \"projects/demo-app/subscriptions/orders-sub\",\n      \"topic\": \"projects/demo-app/topics/orders\",\n      \"pushConfig\": {},\n      \"ackDeadlineSeconds\": 10,\n      \"messageRetentionDuration\": \"604800s\",\n      \"expirationPolicy\": {\n        \"ttl\": \"2678400s\"\n      },\n      \"state\": \"ACTIVE\"\n    },\n    {\n      \"name\": \"projects/demo-app/subscriptions/pushed\",\n      \"topic\": \"projects/demo-app/topics/kept\",\n      \"pushConfig\": {\n        \"pushEndpoint\": \"https://example.com/push\",\n        \"attributes\": {\n          \"a\": \"b\"\n        }\n      },\n      \"ackDeadlineSeconds\": 10,\n      \"messageRetentionDuration\": \"604800s\",\n      \"expirationPolicy\": {\n        \"ttl\": \"2678400s\"\n      },\n      \"state\": \"ACTIVE\"\n    }\n  ]\n}\n"
+   },
+   {
+    "name": "topic-subs",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/orders/subscriptions",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"subscriptions\": [\n    \"projects/demo-app/subscriptions/dlsub\",\n    \"projects/demo-app/subscriptions/full\",\n    \"projects/demo-app/subscriptions/orders-sub\",\n    \"projects/demo-other/subscriptions/xsub\"\n  ]\n}\n"
+   },
+   {
+    "name": "topic-subs-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/missing/subscriptions",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=missing).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "topic-snapshots",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/orders/snapshots",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "patch-sub",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "{\"subscription\": {\"ackDeadlineSeconds\": 60, \"labels\": {\"z\": \"y\"}}, \"updateMask\": \"ackDeadlineSeconds,labels\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/subscriptions/full\",\n  \"topic\": \"projects/demo-app/topics/orders\",\n  \"pushConfig\": {\n    \"attributes\": {\n      \"x-goog-version\": \"v1\"\n    }\n  },\n  \"ackDeadlineSeconds\": 60,\n  \"retainAckedMessages\": true,\n  \"messageRetentionDuration\": \"3600s\",\n  \"labels\": {\n    \"z\": \"y\"\n  },\n  \"enableMessageOrdering\": true,\n  \"expirationPolicy\": {\n    \"ttl\": \"86400s\"\n  },\n  \"filter\": \"attributes.kind = \\\"a\\\"\",\n  \"retryPolicy\": {\n    \"minimumBackoff\": \"10s\",\n    \"maximumBackoff\": \"600s\"\n  },\n  \"state\": \"ACTIVE\"\n}\n"
+   },
+   {
+    "name": "patch-sub-no-mask",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "{\"subscription\": {}, \"updateMask\": \"\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"The update_mask in the UpdateSubscriptionRequest must be set, and must contain a non-empty paths list.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "patch-sub-bad-path",
+    "method": "PATCH",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "{\"subscription\": {}, \"updateMask\": \"topic\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid update_mask provided in the UpdateSubscriptionRequest: the 'topic' field in the Subscription is not mutable.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "publish",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"aGVsbG8=\", \"attributes\": {\"kind\": \"a\"}}]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"messageIds\": [\n    \"22256180339887499\"\n  ]\n}\n"
+   },
+   {
+    "name": "publish-two",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"b25l\"}, {\"data\": \"dHdv\", \"attributes\": {\"kind\": \"b\"}}]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"messageIds\": [\n    \"22252360679774998\",\n    \"22258541019662497\"\n  ]\n}\n"
+   },
+   {
+    "name": "publish-ordered",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"eA==\", \"orderingKey\": \"k1\"}]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"messageIds\": [\n    \"22254721359549996\"\n  ]\n}\n"
+   },
+   {
+    "name": "publish-mixed-keys",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"eA==\", \"orderingKey\": \"k1\"}, {\"data\": \"eQ==\"}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"In a single publish request, all messages must have no ordering key or they must all have the same ordering key. [code=539b]\",\n    \"status\": \"FAILED_PRECONDITION\"\n  }\n}\n"
+   },
+   {
+    "name": "publish-bad-base64",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"!!\"}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"message data is not base64: Invalid symbol 33, offset 0.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "publish-bad-base64-pad",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"aGVsbG8\"}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"message data is not base64: Invalid padding\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "publish-empty",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": []}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"The value for message_count is too small. You passed 0 in the request, but the minimum value is 1.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "publish-empty-message",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"One or more messages in the publish request is empty. Each message must contain either non-empty data, or at least one attribute.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "publish-no-messages",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"publish requires a messages array\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "publish-missing-topic",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/missing:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"eA==\"}]}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=missing).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "publish-attr-nul",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:publish",
+    "headers": [],
+    "body": "{\"messages\": [{\"data\": \"eA==\", \"attributes\": {\"a\\u0000b\": \"c\"}}]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"attribute key \\\"a\\\\0b\\\" contains a NUL byte\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "pull",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 2, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"receivedMessages\": [\n    {\n      \"ackId\": \"PSzDAtxa40rKuv-fyAB8xZXIZa90dcgkfEcUaNN3c7c7R2Q9fZaWRqJ4V462_oQ3lNo0BzMiJX2qeIdDYZY8WHsVkUBJmSTxCkdYsmiuG3fV9Qqd1Mcnsrw4819z4RVF-3rbbp1kSNjihTDQ1m-ihVTh21KTlATran0gNsEEHS47EA4-6fcGY8pAuMGIXTn5FfM\",\n      \"message\": {\n        \"data\": \"aGVsbG8=\",\n        \"attributes\": {\n          \"kind\": \"a\"\n        },\n        \"messageId\": \"22256180339887499\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\"\n      }\n    },\n    {\n      \"ackId\": \"quWYvzRlqs9PKQLeFncqIQLDQ1X3yCeJtWgCJCdwCWlg1TsR5X-Zsh_PcjDvzlYofKFaTU-QRNmVqHCe9G9ZmjJrMa_ystY6j9Sl87bZTZNC_ixnV3rIH3UX5ROH5m-boOiEQgWNRyxfMhVuj19wmryatRjvJmVPVa3X61T9eOxybq7RUtz0qE_TRYBWKm8dgvg\",\n      \"message\": {\n        \"data\": \"b25l\",\n        \"messageId\": \"22252360679774998\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\"\n      }\n    }\n  ]\n}\n"
+   },
+   {
+    "name": "pull-zero",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 0, \"returnImmediately\": true}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"You have passed an invalid argument to the service (argument=max_messages).\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "pull-missing",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/nope:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 1, \"returnImmediately\": true}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=nope).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "pull-push-sub",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/pushed:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 1, \"returnImmediately\": true}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"This method is not supported for this subscription type.\",\n    \"status\": \"FAILED_PRECONDITION\"\n  }\n}\n"
+   },
+   {
+    "name": "ack",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:acknowledge",
+    "headers": [],
+    "body": "{\"ackIds\": [\"PSzDAtxa40rKuv-fyAB8xZXIZa90dcgkfEcUaNN3c7c7R2Q9fZaWRqJ4V462_oQ3lNo0BzMiJX2qeIdDYZY8WHsVkUBJmSTxCkdYsmiuG3fV9Qqd1Mcnsrw4819z4RVF-3rbbp1kSNjihTDQ1m-ihVTh21KTlATran0gNsEEHS47EA4-6fcGY8pAuMGIXTn5FfM\", \"quWYvzRlqs9PKQLeFncqIQLDQ1X3yCeJtWgCJCdwCWlg1TsR5X-Zsh_PcjDvzlYofKFaTU-QRNmVqHCe9G9ZmjJrMa_ystY6j9Sl87bZTZNC_ixnV3rIH3UX5ROH5m-boOiEQgWNRyxfMhVuj19wmryatRjvJmVPVa3X61T9eOxybq7RUtz0qE_TRYBWKm8dgvg\"]}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "ack-bad-id",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:acknowledge",
+    "headers": [],
+    "body": "{\"ackIds\": [\"not-an-ack-id\"]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"You have passed an invalid ack ID to the service (ack_id=not-an-ack-id).\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "ack-empty",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:acknowledge",
+    "headers": [],
+    "body": "{\"ackIds\": []}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"You have not specified an ack ID in the request.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "ack-not-array",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:acknowledge",
+    "headers": [],
+    "body": "{\"ackIds\": \"x\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"ackIds must be an array\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "pull-again",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 10, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"receivedMessages\": [\n    {\n      \"ackId\": \"LdeOROdusXb2Hi5Gq6ivuIWwLQ3HspmCh2bk-ZYR_RR2sSfdXhxbW-Tiugl3uZCtr1YB3TygqlSeDp8p1Yk4Ril9fXGd8Br5NuOJawsGyArFjUI_ZwB2FEcZA842h5vmtoyYjr7uhcWkH91XFyi2H29t7oicFovCXgs4XHUbGTBpeOIPPZ44a_bkaRjr9eqEBYs\",\n      \"message\": {\n        \"data\": \"dHdv\",\n        \"attributes\": {\n          \"kind\": \"b\"\n        },\n        \"messageId\": \"22258541019662497\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\"\n      }\n    },\n    {\n      \"ackId\": \"uJo-eb22V23t0k2Qfq_DHhCHtcpqGZZaykyKyRhKqwrGKnIBPwDt9tmCjKPOeqnB9SzBsGjSLCdGu2qoDiDdS8_MFpueRkkzLS_qvd4BpKxQutr4yqt5zAozbf643M34BhfNUt_yM2iZf-v9ruuPczUXLuXIZA2xhr7N3a6y_D2PyYnlPihroe0oCs4-8oYikLw\",\n      \"message\": {\n        \"data\": \"eA==\",\n        \"messageId\": \"22254721359549996\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\",\n        \"orderingKey\": \"k1\"\n      }\n    }\n  ]\n}\n"
+   },
+   {
+    "name": "modack",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:modifyAckDeadline",
+    "headers": [],
+    "body": "{\"ackIds\": [\"LdeOROdusXb2Hi5Gq6ivuIWwLQ3HspmCh2bk-ZYR_RR2sSfdXhxbW-Tiugl3uZCtr1YB3TygqlSeDp8p1Yk4Ril9fXGd8Br5NuOJawsGyArFjUI_ZwB2FEcZA842h5vmtoyYjr7uhcWkH91XFyi2H29t7oicFovCXgs4XHUbGTBpeOIPPZ44a_bkaRjr9eqEBYs\", \"uJo-eb22V23t0k2Qfq_DHhCHtcpqGZZaykyKyRhKqwrGKnIBPwDt9tmCjKPOeqnB9SzBsGjSLCdGu2qoDiDdS8_MFpueRkkzLS_qvd4BpKxQutr4yqt5zAozbf643M34BhfNUt_yM2iZf-v9ruuPczUXLuXIZA2xhr7N3a6y_D2PyYnlPihroe0oCs4-8oYikLw\"], \"ackDeadlineSeconds\": 0}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "modack-601",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:modifyAckDeadline",
+    "headers": [],
+    "body": "{\"ackIds\": [\"x\"], \"ackDeadlineSeconds\": 601}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"You have passed an invalid ack ID to the service (ack_id=x).\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "modack-missing-deadline",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:modifyAckDeadline",
+    "headers": [],
+    "body": "{\"ackIds\": [\"x\"]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"You have passed an invalid ack ID to the service (ack_id=x).\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "pull-after-nack",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 10, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"receivedMessages\": [\n    {\n      \"ackId\": \"-QH5I_jRwYMD_9O72kQy01Fb7vY8UUC5Uc8zfmHmOqcBHXRzUfK01IMM468qp0xysJjcbnEal-whMQOSshNNPFkDA0nrPi8TwwJ0lnrqVWERZoHEnOOvL5Gw1EnBcFxVwSDLILEAakrD8YTxSjZqwHCjMzvRrLZ64TSk5xKBbEoZBpw3S1ANgQMFlOWaGXfv0WA\",\n      \"message\": {\n        \"data\": \"dHdv\",\n        \"attributes\": {\n          \"kind\": \"b\"\n        },\n        \"messageId\": \"22258541019662497\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\"\n      }\n    },\n    {\n      \"ackId\": \"U8glMHi9QEzM_GG44sZFt_vE6ZI6IURXmJoNcKnr2q7djt8OTWKvFJC0xPnQnmxEML-sIN3v5KxNMU1yL0qn29jaAtUqBZ3GDAHGlUJoIgW7-YagmpOrwVjl6kcJfbxcHbNgXa2QcYrQSaOnsA9K9vCEQ3V9WcU6jTTqB4_Yhq2Y352rimu_VMwGJuaimwCLe_8\",\n      \"message\": {\n        \"data\": \"eA==\",\n        \"messageId\": \"22254721359549996\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\",\n        \"orderingKey\": \"k1\"\n      }\n    }\n  ]\n}\n"
+   },
+   {
+    "name": "seek-none",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"No target was specified in the SeekRequest. Must specify either a time or a snapshot.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "seek-both",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"time\":\"2026-01-02T03:04:05Z\",\"snapshot\":\"x\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid value (oneof), oneof field 'target' is already set. Cannot set 'snapshot'\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid value (oneof), oneof field 'target' is already set. Cannot set 'snapshot'\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "seek-both-rev",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"snapshot\":\"x\",\"time\":\"2026-01-02T03:04:05Z\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid value (oneof), oneof field 'target' is already set. Cannot set 'time'\\nInvalid JSON payload received. Unknown name \\\"subscription\\\": Root element must be a message.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid value (oneof), oneof field 'target' is already set. Cannot set 'time'\"\n          },\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"subscription\\\": Root element must be a message.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "seek-bad-time",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"time\": \"yesterday\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"seek time must be an RFC 3339 string\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "seek-time",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"time\": \"2026-01-02T03:04:05Z\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "pull-after-seek",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+    "headers": [],
+    "body": "{\"maxMessages\": 10, \"returnImmediately\": true}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"receivedMessages\": [\n    {\n      \"ackId\": \"Gbp5xwDE6JkZrYd7lVjSjrFuSl-9znl56g5YNjPkBNWBavakwFexqGcNDaqEhAZ4SFHfsnpG0Xg0wZCVCgT1sXAp427lTgFj2VAgVjX2tTzxUyVtHXyW7ypxvwGTcmInQVdJ9yClbzYn8Gr05BUgyohqMOfa8PDu9MQ34KqW1McwLHwQRSAj8RlXwCXVBZeyMVU\",\n      \"message\": {\n        \"data\": \"aGVsbG8=\",\n        \"attributes\": {\n          \"kind\": \"a\"\n        },\n        \"messageId\": \"22256180339887499\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\"\n      }\n    },\n    {\n      \"ackId\": \"afvyI02W5bExt88R0SSwrsE-fs9oR4C8q-75XxNOFycK6TfnEhbljoMaCygDIYXRBZnwvn5Im35mWwHKEgzpJX2N1kxbfxFb8UpoPHGK1xyBAxH9yPVvKmuRHmiz2HHVytSItPLkOxDD52x2Y7CjY8WiH-ve_rropl6mv7KeyFM9iEky-xEzyTFNiE-RefWSQQU\",\n      \"message\": {\n        \"data\": \"b25l\",\n        \"messageId\": \"22252360679774998\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\"\n      }\n    },\n    {\n      \"ackId\": \"rqrcdEfLSAeH7LlDoe77BgZTyCLNphUr-mAiMskF1QwkSypRyaNyC9RGTxJvl-7_DzdJNwuQ9qg7T124AOZY_tA2__S-WsU4RxEebgFAnLRGbqcQbRT6vTofxQVpk7P-5HaVAilRrJWUuyhMDwbITc8MpmKrJtc--0r6zaB0eYiQM2CKHjTnqocW_h3hs746hmg\",\n      \"message\": {\n        \"data\": \"dHdv\",\n        \"attributes\": {\n          \"kind\": \"b\"\n        },\n        \"messageId\": \"22258541019662497\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\"\n      }\n    },\n    {\n      \"ackId\": \"pJt7NKJxgpYWeVJurwaSHgxx4vSWusX4y3RmZmWy7KyDKALZYPoceZQIiUN_xVwi6rbUuqixUs2BhF6CGqAathpDafPKbkm91oT1Qw-o9axMTI3GNggqbgsLgVHFJIpeQxW9ioAIwufU9e4dH1R6kCqNO-8IB3NbQYH597oyO8BaRvaNagBrLxaDFTDvW9cijEo\",\n      \"message\": {\n        \"data\": \"eA==\",\n        \"messageId\": \"22254721359549996\",\n        \"publishTime\": \"2026-01-02T03:04:05Z\",\n        \"orderingKey\": \"k1\"\n      }\n    }\n  ]\n}\n"
+   },
+   {
+    "name": "snapshot-create",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/orders-sub\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/snapshots/snap\",\n  \"topic\": \"projects/demo-app/topics/orders\",\n  \"expireTime\": \"2026-01-09T03:04:05Z\"\n}\n"
+   },
+   {
+    "name": "snapshot-create-dup",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/orders-sub\"}",
+    "status": 409,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 409,\n    \"message\": \"Resource already exists in the project (resource=snap).\",\n    \"status\": \"ALREADY_EXISTS\"\n  }\n}\n"
+   },
+   {
+    "name": "snapshot-create-missing-sub",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap2",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/nope\"}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=nope).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "snapshot-create-topic-field",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap3",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/orders-sub\", \"topic\": \"x\"}",
+    "status": 501,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 501,\n    \"message\": \"snapshot.topic is not supported by the Pub/Sub emulator\",\n    \"status\": \"UNIMPLEMENTED\"\n  }\n}\n"
+   },
+   {
+    "name": "snapshot-create-unknown",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/snapshots/snap4",
+    "headers": [],
+    "body": "{\"subscription\": \"projects/demo-app/subscriptions/orders-sub\", \"zzz\": 1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"unknown snapshot field zzz\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "snapshot-get",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/snapshots/snap\",\n  \"topic\": \"projects/demo-app/topics/orders\",\n  \"expireTime\": \"2026-01-09T03:04:05Z\"\n}\n"
+   },
+   {
+    "name": "snapshot-get-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/snapshots/nope",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=nope).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "snapshot-list",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/snapshots",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"snapshots\": [\n    {\n      \"name\": \"projects/demo-app/snapshots/snap\",\n      \"topic\": \"projects/demo-app/topics/orders\",\n      \"expireTime\": \"2026-01-09T03:04:05Z\"\n    }\n  ]\n}\n"
+   },
+   {
+    "name": "seek-snapshot",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"snapshot\": \"projects/demo-app/snapshots/snap\"}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "seek-snapshot-missing",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:seek",
+    "headers": [],
+    "body": "{\"snapshot\": \"projects/demo-app/snapshots/nope\"}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=nope).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "snapshot-delete",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "snapshot-delete-again",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/snapshots/snap",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=snap).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "iam-get",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/orders:getIamPolicy",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"etag\": \"AAAB\"\n}\n"
+   },
+   {
+    "name": "iam-set",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:setIamPolicy",
+    "headers": [],
+    "body": "{\"policy\": {\"bindings\": [{\"role\": \"roles/pubsub.publisher\", \"members\": [\"user:a@example.com\"]}], \"etag\": \"ACAB\"}}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"resource policy etag does not match\",\n    \"status\": \"FAILED_PRECONDITION\"\n  }\n}\n"
+   },
+   {
+    "name": "iam-set-bad-etag",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/orders:setIamPolicy",
+    "headers": [],
+    "body": "{\"policy\": {\"etag\": \"zzz\"}}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"resource policy etag does not match\",\n    \"status\": \"FAILED_PRECONDITION\"\n  }\n}\n"
+   },
+   {
+    "name": "iam-get-sub",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:getIamPolicy?options.requestedPolicyVersion=3",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"etag\": \"AAAF\"\n}\n"
+   },
+   {
+    "name": "iam-get-missing",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/missing:getIamPolicy",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"resource projects/demo-app/topics/missing not found\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "modify-push",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub:modifyPushConfig",
+    "headers": [],
+    "body": "{\"pushConfig\": {}}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "bad-json",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing an object at line 1 column 1\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-trailing",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{} x",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: trailing characters at line 1 column 4\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x0",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"topic must be an object\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x1",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: recursion limit exceeded at line 1 column 128\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x2",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x3",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"\\udc00\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: lone leading surrogate in hex escape at line 1 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x4",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"\\ud800\\u0041\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: lone leading surrogate in hex escape at line 1 column 13\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x5",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"\\ud800x\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: unexpected end of hex escape at line 1 column 8\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x6",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "1e99999999999",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: number out of range at line 1 column 12\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x7",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "0e99999999999",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"topic must be an object\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x8",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "-",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 1\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x9",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "-a",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: invalid number at line 1 column 2\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x10",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": " 1 2",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: trailing characters at line 1 column 4\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x11",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: number out of range at line 1 column 401\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x12",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\n{\"a\":tx}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: expected ident at line 2 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x13",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1.5e3, \"b\":[true,false,null,-0.0,\"\\u00e9\\n\"]}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x14",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"\\u12G4\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: invalid escape at line 1 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x15",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":\"\\",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a string at line 1 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x16",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "1.e5",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: invalid number at line 1 column 3\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-x17",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1e+]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: invalid number at line 1 column 5\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-0",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\"",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing an object at line 1 column 4\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-1",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 5\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-2",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing an object at line 1 column 6\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-3",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1,",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-4",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a list at line 1 column 1\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-5",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a list at line 1 column 2\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-6",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1,",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 3\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-7",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[tru",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 4\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-8",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[true",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a list at line 1 column 5\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-9",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[true ",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a list at line 1 column 6\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-10",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\"abc",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a string at line 1 column 4\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-11",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "1.",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 2\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-12",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "1e",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 2\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-13",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "nul",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 3\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-14",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\" 1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: expected `:` at line 1 column 6\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-15",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{a:1}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: key must be a string at line 1 column 2\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-16",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1 \"b\":2}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: expected `,` or `}` at line 1 column 8\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-17",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1 2]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: expected `,` or `]` at line 1 column 4\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-18",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: expected value at line 1 column 6\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-19",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[,]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: expected value at line 1 column 2\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-20",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":01}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: invalid number at line 1 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-21",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":\"\\x\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: invalid escape at line 1 column 8\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-22",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":\"\\ud800\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: unexpected end of hex escape at line 1 column 13\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-23",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":\"x\ty\"}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: control character (\\\\u0000-\\\\u001F) found while parsing a string at line 1 column 8\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-24",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1e999}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: number out of range at line 1 column 10\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-25",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "\n\n  {\"a\":",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 3 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-26",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":-}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: invalid number at line 1 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-27",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":tx}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: expected ident at line 1 column 7\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-28",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{,}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: key must be a string at line 1 column 2\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-29",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "{\"a\":1,}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: trailing comma at line 1 column 8\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-30",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "[1,]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: trailing comma at line 1 column 4\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-31",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "  ",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: EOF while parsing a value at line 1 column 2\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "bad-json-32",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/badjson",
+    "headers": [],
+    "body": "}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"request body is not JSON: expected value at line 1 column 1\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "json-array-body",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/arrbody",
+    "headers": [],
+    "body": "[]",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"topic must be an object\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "unknown-route-get",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/things",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "text/html; charset=UTF-8",
+    "answer": "<!DOCTYPE html>\n<html lang=en>\n  <meta charset=utf-8>\n  <meta name=viewport content=\"initial-scale=1, minimum-scale=1, width=device-width\">\n  <title>Error 404 (Not Found)!!1</title>\n  <style>\n    *{margin:0;padding:0}html,code{font:15px/22px arial,sans-serif}html{background:#fff;color:#222;padding:15px}body{margin:7% auto 0;max-width:390px;min-height:180px;padding:30px 0 15px}* > body{background:url(//www.google.com/images/errors/robot.png) 100% 5px no-repeat;padding-right:205px}p{margin:11px 0 22px;overflow:hidden}ins{color:#777;text-decoration:none}a img{border:0}@media screen and (max-width:772px){body{background:none;margin-top:0;max-width:none;padding-right:0}}#logo{background:url(//www.google.com/images/branding/googlelogo/1x/googlelogo_color_150x54dp.png) no-repeat;margin-left:-5px}@media only screen and (min-resolution:192dpi){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat 0% 0%/100% 100%;-moz-border-image:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) 0}}@media only screen and (-webkit-min-device-pixel-ratio:2){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat;-webkit-background-size:100% 100%}}#logo{display:inline-block;height:54px;width:150px}\n  </style>\n  <a href=//www.google.com/><span id=logo aria-label=Google></span></a>\n  <p><b>404.</b> <ins>That\u2019s an error.</ins>\n  <p>The requested URL <code>/v1/projects/demo-app/things</code> was not found on this server.  <ins>That\u2019s all we know.</ins>\n"
+   },
+   {
+    "name": "unknown-route-get-escape",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/th&ings'x",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "text/html; charset=UTF-8",
+    "answer": "<!DOCTYPE html>\n<html lang=en>\n  <meta charset=utf-8>\n  <meta name=viewport content=\"initial-scale=1, minimum-scale=1, width=device-width\">\n  <title>Error 404 (Not Found)!!1</title>\n  <style>\n    *{margin:0;padding:0}html,code{font:15px/22px arial,sans-serif}html{background:#fff;color:#222;padding:15px}body{margin:7% auto 0;max-width:390px;min-height:180px;padding:30px 0 15px}* > body{background:url(//www.google.com/images/errors/robot.png) 100% 5px no-repeat;padding-right:205px}p{margin:11px 0 22px;overflow:hidden}ins{color:#777;text-decoration:none}a img{border:0}@media screen and (max-width:772px){body{background:none;margin-top:0;max-width:none;padding-right:0}}#logo{background:url(//www.google.com/images/branding/googlelogo/1x/googlelogo_color_150x54dp.png) no-repeat;margin-left:-5px}@media only screen and (min-resolution:192dpi){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat 0% 0%/100% 100%;-moz-border-image:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) 0}}@media only screen and (-webkit-min-device-pixel-ratio:2){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat;-webkit-background-size:100% 100%}}#logo{display:inline-block;height:54px;width:150px}\n  </style>\n  <a href=//www.google.com/><span id=logo aria-label=Google></span></a>\n  <p><b>404.</b> <ins>That\u2019s an error.</ins>\n  <p>The requested URL <code>/v1/projects/demo-app/th&amp;ings&#39;x</code> was not found on this server.  <ins>That\u2019s all we know.</ins>\n"
+   },
+   {
+    "name": "unknown-route-post",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/things",
+    "headers": [],
+    "body": "{}",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"unknown Pub/Sub REST resource\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "too-deep",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/a/b/c",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"invalid topic resource path\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "name-control-char",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/a%01bc",
+    "headers": [],
+    "body": "{}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/a%01bc\"\n}\n"
+   },
+   {
+    "name": "name-nul",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/abc%00",
+    "headers": [],
+    "body": "{}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/abc%00\"\n}\n"
+   },
+   {
+    "name": "name-long",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "headers": [],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid resource name given (name=projects/demo-app/topics/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+   },
+   {
+    "name": "delete-sub",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "delete-sub-missing",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/subscriptions/full",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=full).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "delete-topic",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "delete-topic-missing",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/topics/labelled",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=labelled).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n"
+   },
+   {
+    "name": "delete-topic-with-sub",
+    "method": "DELETE",
+    "path": "/v1/projects/demo-app/topics/orders",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "get-sub-deleted-topic",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/subscriptions/orders-sub",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"name\": \"projects/demo-app/subscriptions/orders-sub\",\n  \"topic\": \"_deleted-topic_\",\n  \"pushConfig\": {},\n  \"ackDeadlineSeconds\": 10,\n  \"messageRetentionDuration\": \"604800s\",\n  \"expirationPolicy\": {\n    \"ttl\": \"2678400s\"\n  },\n  \"state\": \"ACTIVE\"\n}\n"
+   },
+   {
+    "name": "list-topics-end",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"topics\": [\n    {\n      \"name\": \"projects/demo-app/topics/a%01bc\"\n    },\n    {\n      \"name\": \"projects/demo-app/topics/abc%00\"\n    },\n    {\n      \"name\": \"projects/demo-app/topics/kept\",\n      \"messageRetentionDuration\": \"3600s\"\n    },\n    {\n      \"name\": \"projects/demo-app/topics/unk3\"\n    }\n  ]\n}\n"
+   }
+  ]
+ },
+ {
+  "set": "auth-strict-token",
+  "strict": true,
+  "token": "s3cret-token",
+  "cases": [
+   {
+    "name": "none",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 403,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API.\",\n    \"status\": \"PERMISSION_DENIED\"\n  }\n}\n"
+   },
+   {
+    "name": "right",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "wrong",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "wrong-get-topic",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/xtopic",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\",\n        \"reason\": \"CREDENTIALS_MISSING\",\n        \"metadata\": {\n          \"method\": \"google.pubsub.v1.Publisher.GetTopic\",\n          \"service\": \"pubsub.googleapis.com\"\n        }\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "wrong-create-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/xtopic",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "{}",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\",\n        \"reason\": \"CREDENTIALS_MISSING\",\n        \"metadata\": {\n          \"method\": \"google.pubsub.v1.Publisher.CreateTopic\",\n          \"service\": \"pubsub.googleapis.com\"\n        }\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "wrong-publish",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/xtopic:publish",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "{}",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\",\n        \"reason\": \"CREDENTIALS_MISSING\",\n        \"metadata\": {\n          \"method\": \"google.pubsub.v1.Publisher.Publish\",\n          \"service\": \"pubsub.googleapis.com\"\n        }\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "wrong-scheme",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Basic s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "lowercase-bearer",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "two-headers",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ],
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "right-plus-api-key",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ],
+     [
+      "x-goog-api-key",
+      "k"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "api-key-only",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "x-goog-api-key",
+      "k"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "query-key",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?key=abc",
+    "headers": [],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "query-access-token",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?access_token=s3cret-token",
+    "headers": [],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "right-plus-query",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?access_token=x",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "prefix-token",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-toke"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "missing-on-unknown-route",
+    "method": "GET",
+    "path": "/v1/nothing",
+    "headers": [],
+    "body": "",
+    "status": 403,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API.\",\n    \"status\": \"PERMISSION_DENIED\"\n  }\n}\n"
+   }
+  ]
+ },
+ {
+  "set": "auth-emulator-token",
+  "strict": false,
+  "token": "s3cret-token",
+  "cases": [
+   {
+    "name": "none",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "right",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "wrong",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}"
+   },
+   {
+    "name": "wrong-get-topic",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/xtopic",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"Resource not found (resource=xtopic).\",\"status\":\"NOT_FOUND\"}}"
+   },
+   {
+    "name": "wrong-create-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/xtopic",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "{}",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"name\":\"projects/demo-app/topics/xtopic\"}"
+   },
+   {
+    "name": "wrong-publish",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/xtopic:publish",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "{}",
+    "status": 400,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":400,\"message\":\"publish requires a messages array\",\"status\":\"INVALID_ARGUMENT\"}}"
+   },
+   {
+    "name": "wrong-scheme",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Basic s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "lowercase-bearer",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "two-headers",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ],
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "right-plus-api-key",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ],
+     [
+      "x-goog-api-key",
+      "k"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "api-key-only",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "x-goog-api-key",
+      "k"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "query-key",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?key=abc",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "query-access-token",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?access_token=s3cret-token",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "right-plus-query",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?access_token=x",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "prefix-token",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-toke"
+     ]
+    ],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"topics\":[{\"name\":\"projects/demo-app/topics/xtopic\"}]}"
+   },
+   {
+    "name": "missing-on-unknown-route",
+    "method": "GET",
+    "path": "/v1/nothing",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\"error\":{\"code\":404,\"message\":\"invalid Pub/Sub REST resource path\",\"status\":\"NOT_FOUND\"}}"
+   }
+  ]
+ },
+ {
+  "set": "auth-strict",
+  "strict": true,
+  "token": null,
+  "cases": [
+   {
+    "name": "none",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [],
+    "body": "",
+    "status": 200,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{}\n"
+   },
+   {
+    "name": "right",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "wrong",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "wrong-get-topic",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics/xtopic",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\",\n        \"reason\": \"CREDENTIALS_MISSING\",\n        \"metadata\": {\n          \"method\": \"google.pubsub.v1.Publisher.GetTopic\",\n          \"service\": \"pubsub.googleapis.com\"\n        }\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "wrong-create-topic",
+    "method": "PUT",
+    "path": "/v1/projects/demo-app/topics/xtopic",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "{}",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\",\n        \"reason\": \"CREDENTIALS_MISSING\",\n        \"metadata\": {\n          \"method\": \"google.pubsub.v1.Publisher.CreateTopic\",\n          \"service\": \"pubsub.googleapis.com\"\n        }\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "wrong-publish",
+    "method": "POST",
+    "path": "/v1/projects/demo-app/topics/xtopic:publish",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer nope"
+     ]
+    ],
+    "body": "{}",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\",\n        \"reason\": \"CREDENTIALS_MISSING\",\n        \"metadata\": {\n          \"method\": \"google.pubsub.v1.Publisher.Publish\",\n          \"service\": \"pubsub.googleapis.com\"\n        }\n      }\n    ]\n  }\n}\n"
+   },
+   {
+    "name": "wrong-scheme",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Basic s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "lowercase-bearer",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "two-headers",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ],
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "right-plus-api-key",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ],
+     [
+      "x-goog-api-key",
+      "k"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "api-key-only",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "x-goog-api-key",
+      "k"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "query-key",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?key=abc",
+    "headers": [],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "query-access-token",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?access_token=s3cret-token",
+    "headers": [],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "right-plus-query",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics?access_token=x",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-token"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "prefix-token",
+    "method": "GET",
+    "path": "/v1/projects/demo-app/topics",
+    "headers": [
+     [
+      "Authorization",
+      "Bearer s3cret-toke"
+     ]
+    ],
+    "body": "",
+    "status": 401,
+    "type": "application/json; charset=UTF-8",
+    "answer": "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}\n"
+   },
+   {
+    "name": "missing-on-unknown-route",
+    "method": "GET",
+    "path": "/v1/nothing",
+    "headers": [],
+    "body": "",
+    "status": 404,
+    "type": "text/html; charset=UTF-8",
+    "answer": "<!DOCTYPE html>\n<html lang=en>\n  <meta charset=utf-8>\n  <meta name=viewport content=\"initial-scale=1, minimum-scale=1, width=device-width\">\n  <title>Error 404 (Not Found)!!1</title>\n  <style>\n    *{margin:0;padding:0}html,code{font:15px/22px arial,sans-serif}html{background:#fff;color:#222;padding:15px}body{margin:7% auto 0;max-width:390px;min-height:180px;padding:30px 0 15px}* > body{background:url(//www.google.com/images/errors/robot.png) 100% 5px no-repeat;padding-right:205px}p{margin:11px 0 22px;overflow:hidden}ins{color:#777;text-decoration:none}a img{border:0}@media screen and (max-width:772px){body{background:none;margin-top:0;max-width:none;padding-right:0}}#logo{background:url(//www.google.com/images/branding/googlelogo/1x/googlelogo_color_150x54dp.png) no-repeat;margin-left:-5px}@media only screen and (min-resolution:192dpi){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat 0% 0%/100% 100%;-moz-border-image:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) 0}}@media only screen and (-webkit-min-device-pixel-ratio:2){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat;-webkit-background-size:100% 100%}}#logo{display:inline-block;height:54px;width:150px}\n  </style>\n  <a href=//www.google.com/><span id=logo aria-label=Google></span></a>\n  <p><b>404.</b> <ins>That\u2019s an error.</ins>\n  <p>The requested URL <code>/v1/nothing</code> was not found on this server.  <ins>That\u2019s all we know.</ins>\n"
+   }
+  ]
+ }
+]

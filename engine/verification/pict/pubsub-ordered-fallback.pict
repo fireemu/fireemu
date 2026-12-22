@@ -1,0 +1,4 @@
+# pict-order: 3
+Ordering: On, Off
+Lease: Held, Delayed
+Allocation: Granted, Denied

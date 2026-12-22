@@ -1,0 +1,3 @@
+Diagnostics: Clean, Warning, Error, Malformed, Missing, InvalidEntry, Sentinel, NoSentinel
+Body: Verified, Admit, Assume, Magic, Dropped, Missing, WrongFunction
+Cache: Cold, Warm

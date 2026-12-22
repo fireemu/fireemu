@@ -1,0 +1,11 @@
+Version	Framing	Length	Coding	Size	Ext	Trailer	Eol
+one_one	none	na	na	na	na	na	crlf
+one_one	length	plain	na	na	na	na	crlf
+one_one	chunked	na	chunked	lower	none	none	crlf
+one_one	both	plain	chunked	lower	none	none	crlf
+one_one	chunked	na	gzip_chunked	lower	none	none	crlf
+one_zero	chunked	na	chunked	lower	none	none	crlf
+one_one	chunked	na	trailing_comma	lower	bws	one	crlf
+one_one	chunked	na	chunked	long_zeros	quoted	one	crlf
+one_one	length	dup_same	na	na	na	na	crlf
+one_one	chunked	na	chunked	lower	none	none	bare_lf

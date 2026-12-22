@@ -8,5 +8,5 @@ The Rust replay compares the next run, first five window runs, latest run, and e
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-functions/tests/fixtures/lean-functions-cron.corpus
+lake exe corpus > lean-functions-cron.corpus
 ```

@@ -6,7 +6,7 @@ The Lean theorems bound each position, preserve bitmap width, and prove that app
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-grpc/tests/fixtures/lean-firestore-watch-bloom.corpus
+lake exe corpus > lean-firestore-watch-bloom.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-adapter-grpc -E 'test(=bloom::tests::the_bloom_builder_matches_lean)' --profile pr`.

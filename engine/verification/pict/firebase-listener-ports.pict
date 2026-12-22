@@ -1,0 +1,6 @@
+Product: auth, firestore, functions
+Daemon: zero, fixed
+Firebase: absent, host, zero, fixed, busy
+Flag: absent, zero, fixed, repeat, alias
+Input: canonical, project
+IF [Flag] = "alias" THEN [Product] = "auth";

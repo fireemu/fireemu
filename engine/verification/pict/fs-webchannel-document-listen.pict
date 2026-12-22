@@ -1,0 +1,5 @@
+Initial: missing, existing
+Mutation: create, update, delete
+Poll: held, queued
+IF [Initial] = "missing" THEN [Mutation] = "create";
+IF [Initial] = "existing" THEN [Mutation] <> "create";

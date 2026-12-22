@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Dialect: firebase, gcs
+Size: empty, exact, above

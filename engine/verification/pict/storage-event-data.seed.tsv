@@ -1,0 +1,15 @@
+Profile	Upload	Disposition	Name	Versioning	Text
+strict	media	absent	plain	disabled	absent
+emulator	media	absent	path	disabled	absent
+strict	multipart	attachment	path	disabled	absent
+strict	multipart	empty	plain	disabled	absent
+emulator	resumable	absent	unicode	disabled	absent
+strict	split	absent	path	disabled	absent
+strict	multipart	x	unicode	enabled	absent
+strict	media	absent	path	enabled	absent
+strict	multipart	empty	plain	enabled	empty
+emulator	resumable	absent	path	disabled	mixed
+strict	split	x	unicode	disabled	filled
+strict	multipart	absent	plain	disabled	cache
+strict	multipart	absent	plain	disabled	encoding
+strict	multipart	absent	plain	disabled	language

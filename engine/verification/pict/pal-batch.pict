@@ -1,0 +1,9 @@
+Forms: Primary, Impl, Both, Missing
+Dependencies: Empty, One, Multiple
+Interface: None, First, All, ExceptLast
+Cache: Cold, Warm, Disabled
+Failure: Never, Dep, First, Middle, Last, Second, Silent, OnlyInterface
+IF [Forms] = "Missing" THEN [Failure] = "Never";
+IF [Failure] = "Dep" THEN [Dependencies] <> "Empty";
+IF [Failure] = "Second" THEN [Forms] = "Both";
+IF [Failure] IN {"Silent", "OnlyInterface"} THEN [Interface] IN {"None", "First"};

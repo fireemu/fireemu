@@ -1,0 +1,3 @@
+Endpoint: observations, nestedObservations, defaultSnapshots, namedSnapshots, defaultRestore, namedRestore
+Browser: origin, fetchSite, foreignOrigin, absent
+Credential: missing, wrong, valid

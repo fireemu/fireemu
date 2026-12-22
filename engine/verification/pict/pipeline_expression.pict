@@ -1,0 +1,4 @@
+Stage: select, where, sort, aggregate, distinct
+Rows: yes, no
+Profile: emulator, strict
+Transport: REST, GRPC

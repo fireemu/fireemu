@@ -1,0 +1,5 @@
+Profile	Clock	Cold
+strict	realtime	beta
+strict	frozen	beta
+emulator	realtime	beta
+emulator	frozen	beta

@@ -1,0 +1,13 @@
+Quiet	Phase	Source
+yes	full	rules
+yes	full	auth
+yes	full	functions
+yes	drained	rules
+yes	drained	auth
+yes	drained	functions
+no	full	rules
+no	full	auth
+no	full	functions
+no	drained	rules
+no	drained	auth
+no	drained	functions

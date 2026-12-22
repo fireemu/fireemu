@@ -1,0 +1,12 @@
+Transport	Profile	Initial	Field	Operator	Order
+webchannel	emulator	match	integer	name	implicit
+webchannel	strict	match	integer	name	ascending
+webchannel	strict	missing	string	number	implicit
+webchannel	emulator	different	nested	number	ascending
+grpc	emulator	match	integer	number	implicit
+grpc	strict	different	string	number	ascending
+grpc	strict	missing	nested	number	implicit
+webchannel	strict	match	nested	name	implicit
+webchannel	emulator	missing	integer	name	ascending
+webchannel	emulator	different	integer	name	implicit
+webchannel	emulator	match	string	name	ascending

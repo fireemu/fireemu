@@ -1,0 +1,6 @@
+# pict-order: 3
+Profile: emulator, strict
+Verb: copyTo, rewriteTo
+Destination: other, same
+Source: live, deleted
+Selector: omitted, old, latest, missing, empty, negative, overflow, plus, maximum, repeated, lastEmpty, tail, quoted, text

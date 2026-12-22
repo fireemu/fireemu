@@ -1,0 +1,6 @@
+Profile: emulator, strict
+Route: CreateDocument, PatchDocument, Commit, BatchWrite, BatchGet, BeginTransaction, Rollback, RunQuery, RunAggregationQuery, ListCollectionIds, PartitionQuery, ExecutePipeline, AdminCreateDb, AdminExport
+SyntaxCase: WhitespaceOnly, BareWord, TruncatedValue, TruncatedKey, TruncatedColon, MissingColon, MissingCommaObj, MissingCommaArr, UnexpectedInArr, ArrayOpenEof, ReservedKey, TrailingGarbage, ClosingQuote, IllegalHex, InvalidEscape, MissingLowSurr, InvalidLowSurr, LoneLowSurr, NonUtf8InString, OctalNumber, HexNumber, BadNumber, HugeDouble, DepthOver100, DepthOver128, ContextWindow20, LossyUtf8Context, LenientTrailingComma, LenientBareKey
+
+IF [Profile] = "emulator" AND [SyntaxCase] = "DepthOver100" THEN [Route] IN {"RunQuery", "RunAggregationQuery", "ListCollectionIds", "PartitionQuery", "ExecutePipeline", "AdminExport"};
+IF [SyntaxCase] IN {"LenientTrailingComma", "LenientBareKey"} THEN [Route] IN {"BatchWrite", "ListCollectionIds", "PartitionQuery", "BatchGet", "ExecutePipeline"};

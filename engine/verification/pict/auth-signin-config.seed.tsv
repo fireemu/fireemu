@@ -1,0 +1,6 @@
+Profile	Email	Anonymous	Phone
+emulator	unset	unset	unset
+strict	unset	unset	unset
+strict	disabled	disabled	disabled
+strict	passwordRequired	unset	testNumbers
+emulator	passwordRequired	disabled	testNumbers

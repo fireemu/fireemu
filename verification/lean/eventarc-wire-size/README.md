@@ -10,7 +10,7 @@ From this directory, regenerate the checked-in fixture with the pinned Lean tool
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-functions/tests/fixtures/lean-eventarc-wire-size.corpus
+lake exe corpus > ../../../tools/runner-fixtures/lean-eventarc-wire-size.corpus
 ```
 
 From the workspace root, replay the fixture without Lean.

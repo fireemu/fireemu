@@ -1,0 +1,13 @@
+Route	Session	Method	Query	Client
+history	default	GET	none	direct
+logs	default	GET	none	direct
+history	default	GET	added	page
+logs	default	GET	added	permitted
+status	default	GET	none	page
+history	named	GET	none	permitted
+logs	missing	GET	none	direct
+history	named	POST	added	page
+logs	named	POST	added	permitted
+trailing	default	GET	none	direct
+other	default	GET	none	direct
+nested	default	GET	none	page

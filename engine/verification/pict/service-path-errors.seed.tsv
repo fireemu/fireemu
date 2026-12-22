@@ -1,0 +1,11 @@
+Route	Path	Policy	Kind	Depth	Parent	Field	Scratch
+REST	Even	Plain	Scalar	Root	Map	Plain	Full
+REST	Empty	Detail	Array	Limit	Array	Escaped	Short
+REST	Odd	Oversize	Timestamp	Limit	Map	Quoted	Full
+RPC	Odd	Oversize	Bytes	Limit	Array	Escaped	Absent
+RPC	Even	Plain	Map	Last	Array	Escaped	Full
+REST	Even	Plain	Array	Last	Array	Plain	Full
+REST	Even	Plain	Array	Last	Map	Quoted	Short
+REST	Even	Plain	Map	Limit	Map	Quoted	Absent
+REST	Odd	Plain	Vector	Over	Array	Escaped	Full
+RPC	Empty	Detail	Null	Root	Map	Plain	Absent

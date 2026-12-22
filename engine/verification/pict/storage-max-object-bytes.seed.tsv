@@ -1,0 +1,9 @@
+Profile	Dialect	Size
+strict	firebase	above
+strict	gcs	above
+emulator	firebase	above
+emulator	gcs	above
+strict	firebase	empty
+strict	firebase	exact
+emulator	gcs	empty
+emulator	gcs	exact

@@ -10,7 +10,7 @@ The size theorem isolates the output whose consumed byte count matters. It provi
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-auth/tests/fixtures/lean-auth-custom-claims.corpus
+lake exe corpus > lean-auth-custom-claims.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-auth --test auth_custom_claims_lean_corpus`. Trace rows describe a public construction and mutation, presentation kind, both byte counts, size verdict, and selected entry. Literal rows encode exact JSON text as hexadecimal bytes.

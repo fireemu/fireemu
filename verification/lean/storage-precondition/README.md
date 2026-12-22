@@ -41,7 +41,7 @@ Run from this directory with the toolchain pinned in `lean-toolchain`.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-storage/tests/fixtures/lean-storage-precondition.corpus
+lake exe corpus > lean-storage-precondition.corpus
 ```
 
 The Rust integration test target is `storage_precondition_lean_corpus` in `fireemu-core-storage`.

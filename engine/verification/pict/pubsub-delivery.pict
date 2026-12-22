@@ -1,0 +1,14 @@
+# Pub/Sub PS-4: one message through one subscription's delivery state machine (native/pubsub/femu_ps_delivery.c;
+# reference: crates/fireemu-core-pubsub/src/subscription.rs:222-250, 776-1149). The first seven factors are the
+# subscription's settings and the clocks; Operation is what happens to the first lease. Every combination is valid.
+# test_ps_4_delivery_pict (test/test_ps_4.inc) runs each row: the operation, then nacks up to the dead-letter budget,
+# then the end of the retention window, and compares every step with what the settings imply (the backoff of each
+# attempt, the clock the lease is written in, whether the message is forwarded, whether it is dropped).
+Delivery: pull, push
+Retry: none, policy, zero
+PushMinimum: zero, three
+DeadLetter: none, five
+Ordering: off, on
+Retention: none, window
+Clocks: same, ahead
+Operation: ack, nack, expire, extend, stale_ack, foreign_ack

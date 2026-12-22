@@ -1,0 +1,5 @@
+Auth	Rule	Data	Filter	Size	Order	Cursor	Scope	Limit
+guest	read	absent	none	1	implicit	none	collection	all
+user	validate	number	NOT_IN	11	implicit	start	group	5
+anonymous	write	string	IN	31	asc	end	collection	1
+user	read	number	ARRAY_CONTAINS_ANY	30	desc	none	group	all

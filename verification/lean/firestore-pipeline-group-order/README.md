@@ -8,7 +8,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-firestore-pipeline-group-order.corpus
+lake exe corpus > lean-firestore-pipeline-group-order.corpus
 ```
 
 From the repository root:

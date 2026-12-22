@@ -1,0 +1,19 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+run_pict_storage_auth_extended
+test_m6_e2e_storage_and_auth_endpoints
+test_m6_r1_review_and_mutation_regressions
+test_m6_r3_review_regressions
+test_m6_r4_review_regressions
+test_storage_form_parse_and_policy
+test_storage_dedicated_ruleset
+test_storage_port_firebase_dialect
+test_storage_port_rules_and_identity
+test_m8_storage_port_id_tokens
+test_storage_port_json_api_dialect
+test_storage_gcs_media_content_type
+test_storage_port_live_listener
+test_storage_port_chunked_uploads
+test_storage_port_set_rules_body_cap
+test_storage_mpu_boundaries
+test_storage_mpu_lifecycle

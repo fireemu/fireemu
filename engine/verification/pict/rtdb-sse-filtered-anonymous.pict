@@ -1,0 +1,4 @@
+profile: strict, emulator
+permission: public, query
+trigger: put, delete, patch, outside, foreign, denied, rules, revoke, failSet, failPatch
+IF [trigger] IN {"rules", "revoke"} THEN [permission] = "query";

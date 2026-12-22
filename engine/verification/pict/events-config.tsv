@@ -1,0 +1,16 @@
+Profile	Delivery	MaxAttempts
+strict	omit	omit
+strict	exactly_once	zero
+strict	exactly_once	seven
+strict	exactly_once	huge
+strict	at_least_once	omit
+emulator	exactly_once	one
+emulator	at_least_once	seven
+emulator	at_least_once	huge
+strict	omit	one
+emulator	omit	seven
+emulator	at_least_once	one
+emulator	exactly_once	omit
+emulator	omit	zero
+strict	at_least_once	zero
+emulator	omit	huge

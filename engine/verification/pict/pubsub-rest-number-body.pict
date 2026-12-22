@@ -1,0 +1,4 @@
+Profile: Emulator, Strict
+Depth: Shallow, DefaultLimit, PastDefaultLimit, PubSubLimit, AbovePubSubLimit
+Number: NegativeZero, Zero, NegativeFractionZero, One, MaximumU64, Null
+Duplicate: Single, NegativeFirst, NegativeLast

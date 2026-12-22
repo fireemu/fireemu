@@ -1,0 +1,6 @@
+Action: set, advanceTo
+Anchor: startOfDay, endOfDay, startOfMonth, endOfMonth, startOfNextMonth, startOfYear, endOfYear
+Date: January, Leap, Gap, Fold, Epoch, December
+Zone: default, America/New_York, Asia/Tokyo
+Duration: none, P1M, -P1D, PT24H
+Rewind: yes, no

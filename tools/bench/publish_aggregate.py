@@ -140,6 +140,10 @@ def aggregate(
 
     loaded = [_validate_runner(p) for p in inputs]
     ref_manifest, ref_summary = loaded[0]
+    sizes = [manifest["binaryBytes"] for manifest, _ in loaded if "binaryBytes" in manifest]
+    if any(type(size) is not int or size <= 0 for size in sizes) or len(set(sizes)) > 1:
+        raise ValueError("invalid or inconsistent binaryBytes")
+    binary_bytes = sizes[0] if sizes else None
 
     for idx, (manifest, summary) in enumerate(loaded[1:], start=1):
         for key in ("binary_sha256", "jars", "profile", "tier"):
@@ -197,6 +201,7 @@ def aggregate(
         "fireemu": {
             "version": fireemu_version or ref_manifest.get("fireemu_version") or "",
             "commit": fireemu_commit or ref_manifest.get("commit") or "",
+            **({"binaryBytes": binary_bytes} if binary_bytes else {}),
             "binarySha256": ref_manifest.get("binary_sha256") or "",
             "profile": ref_manifest.get("profile") or "emulator",
             "defaultProfile": "strict",
@@ -216,6 +221,7 @@ def aggregate(
         },
         "headline": {
             "startupMs": headline["startup/sdk-usable-ms"],
+            **({"binarySizeMiB": binary_bytes / 2**20} if binary_bytes else {}),
             "idleMemoryMiB": headline["idle-empty/pss_bytes"],
             "peakMemoryMiB": headline["runtime/cgroup-memory-peak-through-prestop"],
             "throughput": throughput_summary,

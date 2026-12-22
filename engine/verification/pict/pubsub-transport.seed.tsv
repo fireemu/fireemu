@@ -1,0 +1,7 @@
+Operation	Previous	Last
+Create	OK	OK
+Create	Reject	OK
+Patch	RejectClose	OK
+PullBody	Close	Reject
+PullBody	OK	Disconnect
+Patch	OK	Malformed

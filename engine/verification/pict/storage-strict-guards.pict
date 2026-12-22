@@ -1,0 +1,7 @@
+# Storage JSON API object guards under the strict profile (reference storage.rs precondition_named, parse_guard_long,
+# Precondition::check; tests/storage.rs 3941, 4076, 4297, 4677). test_strict_storage_guard_matrix runs every row and
+# derives the expected status from the reference's rules.
+Method: Get, GetMedia, Patch, Put, Delete, Upload
+Guard: None, GenMatchHolds, GenMatchFails, GenNotMatchCurrent, GenNotMatchOther, MetaMatchHolds, MetaMatchFails, MetaNotMatchCurrent, NegativeMatch, NegativeNotMatch, NotLong, MutualPair, ZeroGenMatch
+Object: Present, Absent
+Profile: Emulator, Strict, StrictExact

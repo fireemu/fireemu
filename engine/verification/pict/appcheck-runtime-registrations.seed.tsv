@@ -1,0 +1,6 @@
+Header	Parent	Grouping	Enabled	Text	Profile
+bare	explicit	one	default	plain	strict
+bare	explicit	pair	off	plain	emulator
+escaped	late	interleaved	on	unicode	strict
+spaced	dotted	projects	default	quote	emulator
+quoted	implicit	pair	default	unicode	emulator

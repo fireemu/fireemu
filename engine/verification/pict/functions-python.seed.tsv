@@ -1,0 +1,10 @@
+Runtime	Package	Requirements
+auto	0	0
+auto	0	1
+auto	1	1
+python314	1	0
+nodejs20	0	1
+python39	1	1
+python315	1	1
+dart3	1	1
+nodejsx	1	1

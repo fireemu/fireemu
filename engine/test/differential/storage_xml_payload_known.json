@@ -1,0 +1,34 @@
+{
+  "canonical_reason": "On a portless retry followed by a payload failure, 33fe3b84d reports the initial Host with port. Native reports the verified Host.",
+  "port_retries": [
+    "binary/invalid/bare/lower",
+    "binary/upper/bare/lower",
+    "binary/wrong/bare/mixed",
+    "empty/blank/bare/mixed",
+    "empty/invalid/bare/lower",
+    "empty/streaming/bare/mixed",
+    "empty/upper/bare/lower",
+    "empty/wrong/bare/lower",
+    "text/blank/bare/lower",
+    "text/long/bare/mixed",
+    "text/short/bare/mixed",
+    "text/streaming/bare/mixed"
+  ],
+  "reason": "Rust rejects XML multipart queries before validating the body. Native implements multipart and checks the signed payload before accepting a part.",
+  "differences": {
+    "binary/part/bare/mixed": [
+      [
+        400,
+        "NotImplemented",
+        "A header or query you provided requested a function that is not implemented.",
+        404
+      ],
+      [
+        403,
+        "SignatureDoesNotMatch",
+        "Access denied.",
+        404
+      ]
+    ]
+  }
+}

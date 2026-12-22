@@ -8,7 +8,7 @@ Regenerate the fixture with the pinned Lean toolchain.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-functions/tests/fixtures/lean-eventarc-channel-lifecycle.corpus
+lake exe corpus > ../../../tools/runner-fixtures/lean-eventarc-channel-lifecycle.corpus
 ```
 
 Run the Rust replay from the workspace root.

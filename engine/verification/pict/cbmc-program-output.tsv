@@ -1,0 +1,7 @@
+Owner	Contender	Outcome
+Default	Default	Clean
+Default	Cached	ScannerFailure
+Cached	Default	Clean
+Cached	Cached	ScannerFailure
+Default	Cached	Clean
+Default	Default	ScannerFailure

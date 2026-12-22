@@ -18,7 +18,7 @@ Fireemu固有の設定は`firebase.json`に混ぜず`fireemu.toml`へ分け、`f
 <TabItem label="TOML">
 
 ```toml
-#:schema https://raw.githubusercontent.com/fireemu/fireemu/v0.64.0/spec/config/fireemu.schema.json
+#:schema https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0/spec/config/fireemu.schema.json
 # Configuration schema version: 1.
 schemaVersion = 1
 # Compatibility profile: "strict" or "emulator".
@@ -120,6 +120,24 @@ firebaseJson = "firebase.json"
 - `fireemu capabilities`は、設定が解決するプロファイルのケイパビリティマニフェストを表示します。
 - `fireemu up --plan`と`fireemu exec --plan -- <command>`は、ファイル、コマンドライン、環境から実行が解決するすべて(プロジェクト、サービス、ポート、ファイル、Functionsランタイム、継承された変数)を、実行を開始せずに表示します。[実行を計画する](../../reference/cli/#実行を計画する)を参照してください。
 
+**ローカル移行時の設定**
+
+ローカルテストで必要な緩和項目だけを`fireemu.toml`で有効にしてください。
+
+- `functions.passthroughEnv`（既定：`[]`）：`strict`で`["APP_MODE"]`のように指定したホスト環境変数を、dotenvファイルの読み込み前にFunctionsへ渡します。予約名と認証情報用の変数は拒否されます。
+- `functions.allowLocalhostOrigins`（既定：`false`）：`true`にすると、`strict`のNode Functions CORS許可リストで`localhost`・`127.0.0.1`・`[::1]`のHTTP/HTTPSオリジンを許可します。
+- `auth.allowCrossProjectIdTokens`（既定：`false`）：複数プロジェクトにまたがるテストでのみ有効にしてください。Firestore・Storage・Realtime DatabaseのSecurity Rulesで、IDトークンの`aud`がアクセス先プロジェクトと異なっていても、`aud`側のプロジェクトとして検証します。
+
+**不足しているFirestoreインデックスの記録**
+
+`strict`では、複合インデックスが不足しているクエリは`FAILED_PRECONDITION`で失敗し、`fireemu exec`終了時に拒否件数（重複を含む）が表示されます。不足分の定義をまとめて集めるには、記録モードで同じテストを再実行します。
+
+```sh
+fireemu exec --profile strict --write-missing-indexes -- npm test
+```
+
+記録モードでは該当クエリを通したうえで、不足分の定義を設定済みのインデックスファイル（未設定時は`firestore.indexes.json`）にマージします。特定のデータベース用ファイルへ書き出す場合は`--write-missing-indexes=path/to/indexes.json`を指定してください。差分を確認したらフラグを外して再実行し、通常の`strict`動作で通ることを確かめます。記録モードはFirebaseへデプロイしません。
+
 ## リファレンスファイルを生成する
 
 `fireemu init --reference`は、スキーマから生成されるコメント付きのリファレンスである`fireemu.reference.toml`も書き出します。既存の`fireemu.json`がある場合は、代わりに`fireemu.reference.jsonc`を書き出すため、リファレンスのキーは設定の形式に合います。Fireemuはこのファイルを読み込みません。
@@ -142,7 +160,7 @@ Fireemuは同梱のスキーマに対して検証し、注釈のURLを取得し�
 
 TOMLファイルは、JSONファイルと同じJSON Schema、検証、デフォルトを使います。
 
-- ファイルの先頭を`#:schema https://raw.githubusercontent.com/fireemu/fireemu/v0.64.0/spec/config/fireemu.schema.json`(`v0.64.0`は例です。実行しているバージョンのタグを使ってください)で始めると、TaploまたはEven Better TOMLでスキーマが選択されます。
+- ファイルの先頭を`#:schema https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0/spec/config/fireemu.schema.json`(`v1.0.0`は例です。実行しているバージョンのタグを使ってください)で始めると、TaploまたはEven Better TOMLでスキーマが選択されます。
 - タイムスタンプの値は引用符で囲んでください。スキーマにdatetime型がないため、TOMLのdatetimeはキー名とともに拒否されます。
 
 TOMLには`null`がありません。以下のnull許容の設定すべてで、そのキーを含むテーブルでキーを省略してください。null許容の配列要素では、その要素を省略します。存在自体に意味がある場合は、含むテーブルや配列は残してください。空の配列と空のテーブルは、既存の意味を保ちます。

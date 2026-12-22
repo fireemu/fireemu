@@ -13,9 +13,13 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools/compat-inventory'))
+from legacy_rust import is_legacy, read_bytes as read_legacy  # noqa: E402
+
 BOUND_SOURCES = (
     'tools/compat-broad/offline-closure/preparation.py',
     'tools/compat-broad/offline-closure/recovery_review.py',
@@ -48,9 +52,18 @@ def digest(value: Any) -> str:
 
 
 def source_binding(root: Path, names: tuple[str, ...]) -> dict[str, str]:
-    """Only fixed repo-relative regular inputs, without symlink traversal."""
+    """Only fixed repo-relative regular inputs, without symlink traversal.
+
+    A source of the archived Rust implementation is bound to its file at the archived commit.
+    """
     result = {}
     for name in names:
+        if is_legacy(name):
+            archived = read_legacy(name)
+            if archived is None:
+                raise FileNotFoundError(name)
+            result[name] = hashlib.sha256(archived).hexdigest()
+            continue
         path = root
         for part in Path(name).parts:
             if part in ('..', '.') or not part or Path(name).is_absolute():

@@ -1,0 +1,5 @@
+# Ownership of the origin-form the HTTP/1.1 parser builds for an absolute-form target with an empty path and a query
+# (test_http1_origin_ownership in test/test_main.c).
+Target: origin, absolute_path, absolute_query, absolute_empty_query
+Storage: none, short, enough
+After: as_parsed, copy_clobber, reparse_other
