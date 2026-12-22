@@ -1686,11 +1686,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
     CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
                                                                     "\"code\":\"123456\"},\"displayName\":\"Phone\",\"tenantId\":\"%s\"}",
                                                                     m_tok, session, m))));
+    const char *enrollment_refresh = sa2_member(&e, "refreshToken");
     const char *claims = sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims;
     CHECK(sac_owner_post(&e, sat_path(&e, kV1, m, "accounts:lookup"), "{\"localId\":[\"m1\"]}") == 200U);
     const char *phone_id = sa5_field(&e, "mfaEnrollmentId");
     CHECK(sa5_is_uuid4(phone_id) && strstr(claims, sa5_fmt(&e, "\"second_factor_identifier\":\"%s\"", phone_id)) != NULL);
     CHECK(sac_has(&e, "\"enrolledAt\":\"2023-11-14T23:20:00.123456Z\""));
+
+    CHECK(sa5_ok(&e, sa2_token(&e, sa2_refresh_body(&e, enrollment_refresh))));
+    const char *renewed = sa2_jwt(&e.arena, sa2_member(&e, "id_token")).claims;
+    CHECK(strstr(renewed, "\"sign_in_second_factor\":\"phone\"") != NULL);
+    CHECK(strstr(renewed, sa5_fmt(&e, "\"second_factor_identifier\":\"%s\"", phone_id)) != NULL);
 
     /* The pending answer keeps the display name; the phone finalize in tenant N is refused before its session. */
     CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));

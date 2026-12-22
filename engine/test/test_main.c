@@ -19674,7 +19674,7 @@ static FEMU_TEST_NOINLINE void test_m8_refresh_token_mac(void) {
                "{\"localId\":\"mac-user\",\"email\":\"mac@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") ==
         200U);
   CHECK(m6_json_extract_string_field((const char *)c.body.ptr, "refreshToken", rt, sizeof(rt)));
-  /* `rt.<b64url uid>.<epoch>.<b64url mac>` */
+  /* `rt.<b64url uid>.<epoch>.<session>~<b64url mac>` */
   CHECK(strncmp(rt, "rt.", 3U) == 0);
   char *uid_b64 = rt + 3;
   char *dot2 = strchr(uid_b64, '.');
@@ -19682,7 +19682,9 @@ static FEMU_TEST_NOINLINE void test_m8_refresh_token_mac(void) {
   char *epoch_text = dot2 + 1;
   char *dot3 = strchr(epoch_text, '.');
   CHECK(dot3 != NULL);
-  const char *mac_b64 = dot3 + 1;
+  const char *separator = strchr(dot3 + 1, '~');
+  CHECK(separator != NULL);
+  const char *mac_b64 = separator + 1;
   femu_slice_t uid;
   CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)uid_b64, (size_t)(dot2 - uid_b64)), &arena, &uid) ==
         FEMU_CRYPTO_OK);
@@ -19708,7 +19710,23 @@ static FEMU_TEST_NOINLINE void test_m8_refresh_token_mac(void) {
   femu_hmac_sha256(svc.jwt_secret, femu_slice_from_bytes(labeled, sizeof(kLabel) + 8U + uid.len), mac);
   femu_slice_t labeled_b64;
   CHECK(femu_base64url_encode(femu_slice_from_bytes(mac, 16U), &arena, &labeled_b64) == FEMU_CRYPTO_OK);
-  CHECK(femu_slice_eq(femu_slice_from_cstr(mac_b64), labeled_b64));
+  char legacy[512];
+  snprintf(legacy, sizeof legacy, "%.*s%.*s", (int)(dot3 + 1 - rt), rt, (int)labeled_b64.len, (const char *)labeled_b64.ptr);
+  CHECK(it_refresh(&c, legacy) == 200U);
+  femu_slice_t payload;
+  CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)dot3 + 1, (size_t)(separator - dot3 - 1)), &arena, &payload) == FEMU_CRYPTO_OK);
+  static const char session_label[] = "femu-refresh-session";
+  uint8_t input[512];
+  size_t prefix = sizeof session_label + 16U;
+  CHECK(payload.len <= sizeof input - prefix);
+  memcpy(input, session_label, sizeof session_label);
+  memcpy(input + sizeof session_label, mac, 16U);
+  memcpy(input + prefix, payload.ptr, payload.len);
+  femu_hmac_sha256(svc.jwt_secret, femu_slice_from_bytes(input, prefix + payload.len), mac);
+  femu_slice_t signed_tag;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(mac, 16U), &arena, &signed_tag) == FEMU_CRYPTO_OK);
+  CHECK(femu_slice_eq(femu_slice_from_cstr(mac_b64), signed_tag));
+  mac_b64 = legacy + (dot3 - rt) + 1;
   CHECK(it_refresh(&c, rt) == 200U);
 
   /* Altered tokens: a flipped MAC byte, a truncated MAC, another uid, the next epoch, a leading zero, zero padding to

@@ -62,7 +62,7 @@ typedef struct {
   const femu_json_val_t *attributes;
   const femu_json_val_t *claims;
   auth_second_factor_t second;
-} auth_oidc_refresh_session_t;
+} auth_refresh_session_t;
 
 typedef struct {
   femu_slice_t uid;
@@ -104,7 +104,7 @@ auth_oidc_outcome_t auth_oidc_refresh_deleted_tenant(const femu_services_t *svc,
 
 static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t original, auth_oidc_refresh_identity_t identity,
                                       femu_arena_t *arena, femu_slice_t *out_uid, auth_user_rec_t *out_user,
-                                      auth_oidc_refresh_session_t *session, int64_t *out_began, const char **out_err) {
+                                      auth_refresh_session_t *session, int64_t *out_began, const char **out_err) {
   femu_slice_t uid = identity.uid;
   uint8_t key_bytes[AUTH_OIDC_REFRESH_KEY_BYTES];
   femu_slice_t row;
@@ -136,7 +136,7 @@ static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t or
                                                 kind != NULL, kind != NULL && kind->kind == FEMU_JSON_STRING,
                                                 identifier != NULL, identifier != NULL && identifier->kind == FEMU_JSON_STRING);
   if (format == 0U) return true;
-  *session = (auth_oidc_refresh_session_t){.provider = provider->u.str_val, .attributes = attributes, .claims = claims};
+  *session = (auth_refresh_session_t){.provider = provider->u.str_val, .attributes = attributes, .claims = claims};
   if (format == 2U) session->second = (auth_second_factor_t){kind->u.str_val, identifier->u.str_val};
   *out_uid = uid;
   *out_began = identity.began;
@@ -160,12 +160,12 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
                                       femu_slice_t *out_uid,
                                       auth_user_rec_t *out_user,
                                       const femu_json_val_t **out_custom_session,
-                                      auth_oidc_refresh_session_t *out_oidc_session,
+                                      auth_refresh_session_t *out_refresh_session,
                                       int64_t *out_session_began,
                                       const char **out_err) {
   *out_err = "INVALID_REFRESH_TOKEN";
   *out_custom_session = NULL;
-  memset(out_oidc_session, 0, sizeof(*out_oidc_session));
+  memset(out_refresh_session, 0, sizeof(*out_refresh_session));
   femu_slice_t original = rtok;
   /* A tenant's token renews only in the tenant it names (`auth_tenant_enter` chose it from the prefix). */
   if (!auth_tenant_strip_refresh_prefix(rtok, arena, &rtok)) return true;
@@ -176,7 +176,7 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
     if (signed_refresh == AUTH_OIDC_OOM) return false;
     if (signed_refresh == AUTH_OIDC_REFUSED) return true;
     if (signed_refresh == AUTH_OIDC_VERIFIED) {
-      return auth_oidc_refresh_redeem(svc, original, identity, arena, out_uid, out_user, out_oidc_session,
+      return auth_oidc_refresh_redeem(svc, original, identity, arena, out_uid, out_user, out_refresh_session,
                                       out_session_began, out_err);
     }
   }
@@ -204,11 +204,27 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
   }
   femu_slice_t uid, mac_raw;
   bool decoded = femu_base64url_decode(parts[0], arena, &uid) == FEMU_CRYPTO_OK;
-  bool mac_decoded = decoded && femu_base64url_decode(parts[count - 1U], arena, &mac_raw) == FEMU_CRYPTO_OK;
+  femu_slice_t tag = parts[count - 1U], metadata = {0};
+  size_t split = femu_svc_find(tag.ptr, 0U, tag.len, (uint8_t)'~');
+  if (split < tag.len) {
+    if (has_session || femu_base64url_decode(femu_slice_from_bytes(tag.ptr, split), arena, &metadata) != FEMU_CRYPTO_OK ||
+        metadata.len < 2U || metadata.ptr[0] != 1U) return true;
+    tag = femu_slice_from_bytes(tag.ptr + split + 1U, tag.len - split - 1U);
+  }
+  bool mac_decoded = decoded && femu_base64url_decode(tag, arena, &mac_raw) == FEMU_CRYPTO_OK;
   if (!femu_auth_redemption_material(mac_decoded, mac_decoded ? mac_raw.len : 0U, 16U, decoded)) return true;
   uint8_t exp_mac[32];
   if (!auth_compute_scoped_refresh_mac(svc, auth_tenant_current(), auth_tenant_current_incarnation(), uid, epoch, strict ? &issued : NULL, arena, exp_mac)) return false;
-  if (has_session) {
+  if (metadata.len != 0U) {
+    if (!auth_compute_refresh_session_mac(svc, exp_mac, metadata, arena, exp_mac)) return false;
+    if (!femu_ct_slice_eq(mac_raw, femu_slice_from_bytes(exp_mac, 16U))) return true;
+    femu_json_val_t row;
+    if (femu_json_parse(femu_slice_from_bytes(metadata.ptr + 1U, metadata.len - 1U), arena, &row) != FEMU_JSON_OK) return true;
+    out_refresh_session->provider = auth_json_str_member(&row, "provider");
+    if (!out_refresh_session->provider.len) return true;
+    out_refresh_session->second.kind = auth_json_str_member(&row, "second_factor");
+    out_refresh_session->second.enrollment_id = auth_json_str_member(&row, "second_factor_identifier");
+  } else if (has_session) {
     femu_slice_t session;
     uint8_t exp_session_mac[32];
     if (femu_base64url_decode(parts[3], arena, &session) != FEMU_CRYPTO_OK) return true;
@@ -1406,9 +1422,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     femu_slice_t uid;
     auth_user_rec_t urec;
     const femu_json_val_t *custom_session = NULL;
-    auth_oidc_refresh_session_t oidc_session;
+    auth_refresh_session_t refresh_session;
     int64_t session_began = 0;
-    if (!auth_redeem_refresh_token(svc, default_project_id, rtok, strict, arena, &uid, &urec, &custom_session, &oidc_session,
+    if (!auth_redeem_refresh_token(svc, default_project_id, rtok, strict, arena, &uid, &urec, &custom_session, &refresh_session,
                                    &session_began, &refresh_err)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
@@ -1418,14 +1434,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     /* A custom-token session stays one, with its developer claims (`refresh`: the session's provider and claims). */
     femu_slice_t prov = custom_session != NULL ? femu_slice_from_cstr("custom") : auth_record_provider(&urec);
-    bool oidc_refresh = oidc_session.provider.ptr != NULL;
-    if (oidc_refresh) {
-      prov = oidc_session.provider;
-      custom_session = oidc_session.claims;
+    bool has_metadata = refresh_session.provider.ptr != NULL;
+    if (has_metadata) {
+      prov = refresh_session.provider;
+      custom_session = refresh_session.claims;
     }
-    femu_slice_t id_tok, new_rt;
-    if (!issue_user_tokens_ex(svc, default_project_id, &urec, custom_session, oidc_session.attributes, prov, oidc_refresh ? &oidc_session.second : NULL, true, false,
-                           strict ? &session_began : NULL, now, arena, &id_tok, oidc_refresh ? NULL : &new_rt)) {
+    femu_slice_t id_tok;
+    if (!issue_user_tokens_ex(svc, default_project_id, &urec, custom_session, refresh_session.attributes, prov, has_metadata ? &refresh_session.second : NULL, true, false,
+                           strict ? &session_began : NULL, now, arena, &id_tok, NULL)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     /* The issuance is recorded with the response (`finish_token_response`). */

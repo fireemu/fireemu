@@ -594,7 +594,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_refresh_tampering(void) {
     size_t last = parts.count - 1U;
     const char *mac = parts.part[last];
     size_t len = strlen(mac);
-    CHECK(len == 22U);
+    const char *separator = strchr(mac, '~');
+    CHECK((t == 2U) == (separator == NULL));
+    CHECK(strlen(separator ? separator + 1 : mac) == 22U);
     changed[n++] = sa4_with_part(&e, tokens[t], last, sa4_flip(&e, mac, 0U));
     changed[n++] = sa4_with_part(&e, tokens[t], last, sa4_flip(&e, mac, len - 2U));
     char *cut = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(mac));

@@ -446,6 +446,14 @@ static uint16_t a6_idp(sac_env_t *e, const char *tenant, const char *sub, const 
 static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email_idp(void) {
   sac_env_t e;
   sat_open(&e, SAC_EXACT);
+  CHECK(sa5_ok(&e, sac_client(&e, "signUp", "{\"email\":\"linked@example.com\",\"password\":\"Pass123456!\",\"returnSecureToken\":true}")));
+  const char *password_rt = sa2_member(&e, "refreshToken");
+  CHECK(sa5_ok(&e, a6_idp(&e, NULL, "linked", "linked@example.com", sa2_member(&e, "idToken"))));
+  CHECK(strstr(sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims, "\"sign_in_provider\":\"google.com\"") != NULL);
+  CHECK(sa5_ok(&e, sa2_token(&e, sa2_refresh_body(&e, sa2_member(&e, "refreshToken")))));
+  CHECK(strstr(sa2_jwt(&e.arena, sa2_member(&e, "id_token")).claims, "\"sign_in_provider\":\"google.com\"") != NULL);
+  CHECK(sa5_ok(&e, sa2_token(&e, sa2_refresh_body(&e, password_rt))));
+  CHECK(strstr(sa2_jwt(&e.arena, sa2_member(&e, "id_token")).claims, "\"sign_in_provider\":\"password\"") != NULL);
   const char *ta = sat_create(&e, kSa4Tenant);
   /* `gone@`: holders g-a and g-b; g-b, the lookup owner, is deleted, so g-a holds it without being the lookup's. */
   CHECK(sac_owner_post(&e, kA6Accounts, "{\"localId\":\"g-a\",\"email\":\"gone@example.com\",\"password\":\"password123\"}") == 200U);

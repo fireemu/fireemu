@@ -1612,6 +1612,21 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
     (void)femu_sbuf_put(&rb, b64_session_mac.ptr, b64_session_mac.len);
     return femu_sbuf_finish_arena(&rb, out_refresh_tok);
   }
+  /* Keep the original field count. The version byte separates this MAC input from legacy custom claims (JSON objects). */
+  if (sign_in_provider.len != 0U) {
+    static const femu_json_val_t empty = {.kind = FEMU_JSON_OBJECT};
+    femu_slice_t record, session, encoded;
+    femu_sbuf_t payload;
+    femu_sbuf_init(&payload, arena, 128U);
+    if (!auth_oidc_refresh_record(arena, sign_in_provider, &empty, NULL, second_factor, &record) ||
+        !femu_sbuf_put_byte(&payload, 1U) || !femu_sbuf_put(&payload, record.ptr, record.len) ||
+        !femu_sbuf_finish_arena(&payload, &session) ||
+        !auth_compute_refresh_session_mac(svc, mac, session, arena, mac) ||
+        femu_base64url_encode(session, arena, &encoded) != FEMU_CRYPTO_OK ||
+        femu_base64url_encode(femu_slice_from_bytes(mac, 16U), arena, &b64_mac) != FEMU_CRYPTO_OK) return false;
+    (void)femu_sbuf_put(&rb, encoded.ptr, encoded.len);
+    (void)femu_sbuf_put_byte(&rb, '~');
+  }
   (void)femu_sbuf_put(&rb, b64_mac.ptr, b64_mac.len);
   return femu_sbuf_finish_arena(&rb, out_refresh_tok);
 }
