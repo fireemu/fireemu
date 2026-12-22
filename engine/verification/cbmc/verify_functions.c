@@ -539,6 +539,7 @@ void proof_functions_task_lease_selected(void) {
   };
   uint32_t selected = nondet_u32();
   __CPROVER_assume(selected < 2U);
+  events[0].fifo_prev = events[0].fifo_next = 1U;
   femu_fn_outbox_t outbox = {.active_count = 2U, .active = events, .pending_count = 2U};
   femu_fn_event_record_t *leased = femu_fn_outbox_lease_selected(&outbox, 0U, femu_i128_zero(), 0U,
       proof_task_select_queue, &selected);

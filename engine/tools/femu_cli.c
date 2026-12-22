@@ -1785,11 +1785,20 @@ static void *diagnostic_forward(void *context) {
     ssize_t n = read(sink->input, bytes, sizeof(bytes));
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
-    struct pollfd target = {sink->output, POLLOUT, 0};
-    bool ready = poll(&target, 1, 0) > 0;
-    if (femu_forward_ready(ready, (target.revents & POLLOUT) != 0, (target.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0))
-      (void)write(sink->output, bytes, (size_t)n);
+    size_t sent = 0U;
+    while (sent < (size_t)n) {
+      struct pollfd target = {sink->output, POLLOUT, 0};
+      int ready = poll(&target, 1, 100);
+      if (!ready || (ready < 0 && errno == EINTR)) continue;
+      if (!femu_forward_ready(ready > 0, (target.revents & POLLOUT) != 0,
+                              (target.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)) goto done;
+      ssize_t written = write(sink->output, bytes + sent, (size_t)n - sent);
+      if (written < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+      if (written <= 0) goto done;
+      sent += (size_t)written;
+    }
   }
+done:
   close(sink->output);
   close(sink->input);
   return NULL;
@@ -1801,6 +1810,9 @@ static bool diagnostic_redirect(int fd, struct diagnostic_sink *sink) {
   if (!femu_capture_stream(S_ISFIFO(st.st_mode), S_ISSOCK(st.st_mode))) return true;
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
+  const int capacity = 262144;
+  (void)setsockopt(pair[0], SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity));
+  (void)setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
   sink->input = pair[0];
   sink->output = fcntl(fd, F_DUPFD_CLOEXEC, 3);
   pthread_t thread;
@@ -1900,7 +1912,7 @@ static int cmd_up(int argc, char **argv) {
       config_path = argv[++i];
     } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
       no_config_discovery = true;
-    } else if (strcmp(argv[i], "--owner-stdin") == 0 || strcmp(argv[i], "--require-control-token") == 0) {
+    } else if (!strncmp(argv[i], "--export-on-exit=", 17) || strcmp(argv[i], "--owner-stdin") == 0 || strcmp(argv[i], "--require-control-token") == 0) {
       continue;
     } else if (i + 1 < argc) {
       /* A required value may itself be named --only, for example the path after --ready-file. */
@@ -2022,6 +2034,9 @@ static int cmd_up(int argc, char **argv) {
       cfg.functions_runner_script = argv[++i];
     } else if (strcmp(argv[i], "--import") == 0 && i + 1 < argc && argv[i + 1][0] != '-') {
       import_dir = argv[++i];
+    } else if (!strncmp(argv[i], "--export-on-exit=", 17)) {
+      export_dir = argv[i] + 17;
+      export_to_import = false;
     } else if (strcmp(argv[i], "--export-on-exit") == 0) {
       int value_at = cli_value_position(i, argc, true, i + 1 < argc && argv[i + 1][0] == '-');
       export_to_import = value_at == i;
@@ -2538,11 +2553,6 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(owned);
     return declaration_status;
   }
-  if (!log_quiet) {
-    up_banner(&srv, &cfg, owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
-              !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
-    fflush(stdout);
-  }
 #ifndef _WIN32
   static struct diagnostic_sink sinks[2] = {{-1, -1}, {-1, -1}};
   if (!diagnostic_redirect(STDOUT_FILENO, &sinks[0]) || !diagnostic_redirect(STDERR_FILENO, &sinks[1])) {
@@ -2553,7 +2563,12 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 #endif
-  /* `exec` shares this stdout and starts its command when the file appears, so the file comes after the banner. */
+  if (!log_quiet) {
+    up_banner(&srv, &cfg, owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
+              !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
+    fflush(stdout);
+  }
+  /* Queue the banner before publishing readiness. A captured stream may still be draining. */
   int ready_error = cfg.ready_file != NULL && *cfg.ready_file ? femu_server_publish_ready(&srv, cfg.ready_file) : 0;
   if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);
   int rc = ready_error ? 1 : up_run_watched(&srv, &cfg, owned);
@@ -2694,6 +2709,7 @@ int main(int argc, char **argv) {
           free(args);
           return 2;
         }
+        if (!strcmp(name, "--export-on-exit")) break;
         args[count - 1] = name;
         args[count++] = value;
         break;

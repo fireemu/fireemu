@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 
+from firestore_webchannel_document import Subscription
 from functions_outbox_records import ROOT, PROJECT, wait_for
 from resources_session_scope import call
 
@@ -67,6 +68,7 @@ initializeApp();
 const db = getFirestore();
 exports.onItemWritten = onDocumentWritten('items/{id}', async event => {
   if (event.data.before.exists) return;
+  if (event.params.id === '0') fs.writeFileSync(__dirname + '/../endpoint', process.env.FIRESTORE_EMULATOR_HOST);
   while (!fs.existsSync(__dirname + '/../release')) await new Promise(r => setTimeout(r, 10));
   if (fs.existsSync(__dirname + '/../hard')) {
     if (event.params.id !== '0') return;
@@ -115,6 +117,22 @@ exports.onItemWritten = onDocumentWritten('items/{id}', async event => {
                         break
                     assert code == 429 and i >= 32 and time.monotonic() < deadline, (i, code, body)
                     if i == 32:
+                        if not hard and not (root / "release").exists():
+                            endpoint = root / "endpoint"
+                            wait_for(lambda: endpoint.exists() and endpoint.stat().st_size, "worker endpoint")
+                            database = f"projects/{PROJECT}/databases/(default)"
+                            for worker in (True, False):
+                                address = endpoint.read_text() if worker else info["environment"]["FIRESTORE_EMULATOR_HOST"]
+                                channel = Subscription(address, {"database": database}, database=database, rpc="Write")
+                                initial, = channel.poll()
+                                channel.forward({"streamToken": initial["streamToken"], "writes": [{"update": {
+                                    "name": database + "/documents/items/0",
+                                    "fields": {"worker": {"booleanValue": worker}}}}]})
+                                result, = channel.poll()
+                                if worker:
+                                    assert len(result["writeResults"]) == 1, result
+                                else:
+                                    assert result["error"]["status"] == "RESOURCE_EXHAUSTED", result
                         (root / "release").touch()
                         if hard:
                             rejected = root / "rejected"

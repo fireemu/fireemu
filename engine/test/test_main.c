@@ -13863,6 +13863,37 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
 
     femu_fn_outbox_t ob;
     femu_fn_outbox_init(&ob);
+    for (uint32_t i = 0U; i < 10000U; i++) {
+      CHECK(femu_fn_outbox_enqueue(&ob, &def, "pubsub", "e", "{}", 2U, NULL, 0U, 6000ULL * i, NULL));
+    }
+    clock_t start = clock();
+    for (uint32_t i = 1U; i <= 10000U; i++) {
+      const femu_fn_event_record_t *rec = femu_fn_outbox_lease_and_start_next(&ob, 60000000U, femu_i128_zero());
+      CHECK(rec != NULL && rec->seq_id == i);
+      CHECK(femu_fn_outbox_complete(&ob, i, true, NULL, 60000000U));
+    }
+    clock_t elapsed = clock() - start;
+    fprintf(stderr, "Outbox retirement (10000 records): %.2f ms\n", 1000.0 * elapsed / CLOCKS_PER_SEC);
+    CHECK(elapsed < CLOCKS_PER_SEC);
+    CHECK(ob.active_count == 0U && ob.active_bytes == 0U);
+    for (uint32_t i = 1U; i <= 6U; i++) {
+      CHECK(femu_fn_outbox_enqueue(&ob, &def, "pubsub", "e", "{}", 2U, NULL, 0U, 60000000U, NULL));
+    }
+    for (uint32_t i = 1U; i <= 3U; i++) {
+      const femu_fn_event_record_t *rec = femu_fn_outbox_lease_and_start_next(&ob, 60000000U, femu_i128_zero());
+      CHECK(rec != NULL && rec->seq_id == 10000U + i);
+    }
+    CHECK(femu_fn_outbox_complete(&ob, 10002U, true, NULL, 60000000U));
+    CHECK(femu_fn_outbox_enqueue(&ob, &def, "pubsub", "e", "{}", 2U, NULL, 0U, 60000000U, NULL));
+    femu_fn_outbox_on_worker_crash(&ob, "crash", 60000000U);
+    CHECK(ob.active_count == 4U);
+    for (uint32_t i = 4U; i <= 7U; i++) {
+      const femu_fn_event_record_t *rec = femu_fn_outbox_lease_and_start_next(&ob, 60000000U, femu_i128_zero());
+      CHECK(rec != NULL && rec->seq_id == 10000U + i);
+      CHECK(femu_fn_outbox_complete(&ob, rec->seq_id, true, NULL, 60000000U));
+    }
+    femu_fn_outbox_destroy(&ob);
+    femu_fn_outbox_init(&ob);
     for (uint32_t i = 0U; i < 1050U; i++) {
       uint64_t seq = 0ULL;
       CHECK(femu_fn_outbox_enqueue(&ob, &def, "pubsub", "e", "{}", 2U, NULL, 0U, 1000ULL + i, &seq));

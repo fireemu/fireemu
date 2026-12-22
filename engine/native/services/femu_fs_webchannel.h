@@ -94,6 +94,7 @@ typedef struct {
   femu_slice_t origin;        /* the one loopback `Origin`, or empty */
   femu_slice_t authorization; /* the `Authorization` header, or empty */
   const femu_http1_req_t *http; /* Original headers, borrowed during dispatch. */
+  bool worker_firestore;
 } femu_wc_request_t;
 
 typedef enum {

@@ -2582,12 +2582,12 @@ static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *rea
   uint64_t now_v_ms = rt_now_virtual_ms(rt);
   rt_abort_all_http_proxies(rt, true);
   uint64_t task_now_ms = rt_task_now_ms(rt);
-  uint32_t i = 0U;
+  uint32_t i = rt->outbox.active_head;
   while (i < rt->outbox.active_count) {
     femu_fn_event_record_t *record = &rt->outbox.active[i];
     uint32_t action = femu_fn_rt_interrupted(record->state, record->task_dispatch);
     if (action == 0U) {
-      i++;
+      i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
       continue;
     }
     uint64_t sequence = record->seq_id;
@@ -2597,7 +2597,14 @@ static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *rea
       (void)rt_complete_attempt(rt, record, false, reason, now_v_ms, 0U, false, false, NULL);
     }
     uint64_t current = i < rt->outbox.active_count ? rt->outbox.active[i].seq_id : 0U;
-    i = femu_fn_rt_completion_cursor(i, rt->outbox.active_count, sequence, current);
+    /* Completion can also admit new work, so reacquire the successor after a removal. */
+    if (current == sequence) {
+      i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
+    } else {
+      i = rt->outbox.active_head;
+      while (i < rt->outbox.active_count && rt->outbox.active[i].seq_id <= sequence)
+        i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
+    }
   }
   rt_stop_worker(rt);
   if (rt_is_stopping(rt)) {

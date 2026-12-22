@@ -452,6 +452,7 @@ typedef struct {
   size_t params_json_len;
   uint64_t retained_metadata_bytes; /* Charged until the delivery leaves the active queue. */
   char last_error[FEMU_FN_REC_ERR_CAP];
+  uint32_t fifo_prev, fifo_next;
 } femu_fn_event_record_t;
 
 typedef struct {
@@ -471,6 +472,8 @@ typedef struct {
 
   uint32_t max_records;
   uint64_t refusals[2];
+  /* Active slots are dense. Circular indices preserve admission order across swaps and reallocations. */
+  uint32_t active_head;
   uint32_t active_count;
   uint32_t active_cap;
   uint64_t active_bytes;
@@ -510,6 +513,9 @@ typedef struct {
   uint32_t recent_count;
   uint32_t loop_warnings_emitted;
 } femu_fn_outbox_t;
+
+#define FEMU_FN_FIFO_NEXT(box, slot) \
+  ((box)->active[slot].fifo_next == (box)->active_head ? UINT32_MAX : (box)->active[slot].fifo_next)
 
 uint64_t femu_fn_task_emulator_deadline_seconds(femu_slice_t text);
 uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds);

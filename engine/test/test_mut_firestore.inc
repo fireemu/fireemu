@@ -1921,6 +1921,16 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_list_in_transaction(void) {
   CHECK(mf_message_is(&e, "Invalid transaction."));
   CHECK(mf_req(&e, "GET", missing_doc, q, "") == 400U);
   CHECK(mf_message_is(&e, "Invalid transaction."));
+  femu_profile_kind_t saved_kind = e.svc.profile.kind;
+  e.svc.profile.kind = FEMU_PROFILE_STRICT;
+  for (unsigned i = 0; i < 100; ++i) {
+    char path[128];
+    snprintf(path, sizeof(path), "/v1/projects/p1/databases/unknown-%u/documents/lt/a", i);
+    CHECK(mf_req(&e, "GET", path, "", "") == 404U);
+    CHECK(e.svc.fs_noted_databases.entry_count == (i < 32U ? i + 1U : 32U));
+    CHECK(e.svc.fs_notes_suppressed == (i >= 32U));
+  }
+  e.svc.profile.kind = saved_kind;
   e.svc.profile.implicit_database_creation = implicit_creation;
   CHECK(mf_req(&e, "GET", FSC_DOCS "/lt", q, "") == 200U);
   CHECK(mf_has(&e, "/lt/a\""));

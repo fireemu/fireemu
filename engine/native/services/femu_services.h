@@ -262,6 +262,7 @@ typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 /* --- Storage Resumable Upload Session State (`/v0` `X-Goog-Upload-*` & GCS `Content-Range`) --- */
 
 #define FEMU_MAX_STORAGE_UPLOADS              4096U
+#define FEMU_FS_MAX_NOTED_DATABASES           32U
 #define FEMU_STORAGE_MAX_NOTED_BUCKETS        32U  /* Undeclared buckets noted once each, then one suppression line */
 #define FEMU_STORAGE_NOTED_BUCKET_CAP         224U /* A bucket name (at most 222 bytes) and its NUL */
 #define FEMU_MAX_STORAGE_OBJ_BYTES            (16ULL * 1024ULL * 1024ULL)
@@ -536,6 +537,7 @@ typedef struct {
    * exists; under the strict profile every other database answers NOT_FOUND until it is declared here. */
   bool auth_raw_token_noted;
   femu_cow_btree_t fs_noted_databases;
+  bool fs_notes_suppressed;
   size_t fs_declared_db_count;
   uint8_t fs_declared_db_len[FEMU_FS_MAX_DECLARED_DATABASES];
   size_t fs_declared_db_capacity;

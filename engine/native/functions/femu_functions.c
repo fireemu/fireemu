@@ -2440,6 +2440,7 @@ void femu_fn_outbox_destroy(femu_fn_outbox_t *ob) {
   }
   free(ob->active);
   ob->active = NULL;
+  ob->active_head = 0U;
   ob->active_count = 0U;
   ob->active_cap = 0U;
   ob->active_bytes = 0ULL;
@@ -2636,8 +2637,13 @@ bool femu_fn_outbox_stage_add(femu_fn_outbox_t *ob,
 void femu_fn_outbox_stage_commit(femu_fn_outbox_t *ob, femu_fn_outbox_tx_t *tx) {
   if (!ob || !tx) return;
   for (uint32_t i = 0U; i < tx->count; i++) {
-    femu_fn_event_record_t *rec = &ob->active[ob->active_count++];
+    uint32_t slot = ob->active_count++;
+    femu_fn_event_record_t *rec = &ob->active[slot];
     *rec = tx->items[i];
+    rec->fifo_next = ob->active_head;
+    rec->fifo_prev = slot ? ob->active[ob->active_head].fifo_prev : slot;
+    ob->active[rec->fifo_prev].fifo_next = slot;
+    ob->active[ob->active_head].fifo_prev = slot;
     rec->seq_id = ob->next_seq_id++;
     rec->epoch = ob->epoch;
     fn_format_invocation_id(rec->invocation_id, sizeof(rec->invocation_id), rec->epoch, rec->seq_id);
@@ -2732,12 +2738,19 @@ static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
   }
   fn_record_free_payloads(rec);
 
-  if (idx + 1U < ob->active_count) {
-    memmove(&ob->active[idx],
-            &ob->active[idx + 1U],
-            (size_t)(ob->active_count - idx - 1U) * sizeof(femu_fn_event_record_t));
+  /* Unlink first so even an adjacent last slot has its final links before it moves. */
+  ob->active[rec->fifo_prev].fifo_next = rec->fifo_next;
+  ob->active[rec->fifo_next].fifo_prev = rec->fifo_prev;
+  if (idx == ob->active_head) ob->active_head = rec->fifo_next;
+  uint32_t last = --ob->active_count;
+  if (idx != last) {
+    *rec = ob->active[last];
+    if (rec->fifo_prev == last) rec->fifo_prev = idx;
+    if (rec->fifo_next == last) rec->fifo_next = idx;
+    ob->active[rec->fifo_prev].fifo_next = idx;
+    ob->active[rec->fifo_next].fifo_prev = idx;
+    if (ob->active_head == last) ob->active_head = idx;
   }
-  ob->active_count--;
 }
 
 static bool fn_outbox_retire_expired_task(femu_fn_outbox_t *outbox, uint32_t index, uint64_t now_ms, uint64_t task_now_ms) {
@@ -2832,17 +2845,21 @@ femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
     uint64_t now_ms, femu_i128_t instant, uint64_t task_now_ms,
     femu_fn_dispatch_eligible_t eligible, void *context) {
   if (!ob || ob->pending_count == 0U) return NULL;
-  uint32_t i = 0U;
+  uint32_t i = ob->active_head;
   while (i < ob->active_count) {
+    uint32_t next = FEMU_FN_FIFO_NEXT(ob, i);
     femu_fn_event_record_t *rec = &ob->active[i];
     if (rec->state != FEMU_FN_EV_PENDING || femu_fn_event_waiting_for_schedule(rec, instant)) {
-      i++;
+      i = next;
       continue;
     }
-    if (fn_outbox_retire_expired_task(ob, i, now_ms, task_now_ms)) continue;
+    if (fn_outbox_retire_expired_task(ob, i, now_ms, task_now_ms)) {
+      if (next != ob->active_count) i = next;
+      continue;
+    }
 
     if (eligible && !eligible(rec, context)) {
-      i++;
+      i = next;
       continue;
     }
 
@@ -2856,7 +2873,7 @@ femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
                                          ob->epoch,
                                          &st,
                                          &att)) {
-      i++;
+      i = next;
       continue;
     }
     if (!FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_START,
@@ -2867,7 +2884,7 @@ femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
                                          ob->epoch,
                                          &st,
                                          &att)) {
-      i++;
+      i = next;
       continue;
     }
     fn_outbox_dec_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
@@ -2933,7 +2950,7 @@ bool femu_fn_outbox_complete(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, con
 bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, const char *err_msg,
                                 uint64_t now_ms, uint64_t task_now_ms, uint16_t task_status) {
   if (!ob) return false;
-  for (uint32_t i = 0U; i < ob->active_count; i++) {
+  for (uint32_t i = ob->active_head; i < ob->active_count; i = FEMU_FN_FIFO_NEXT(ob, i)) {
     femu_fn_event_record_t *rec = &ob->active[i];
     if (rec->seq_id != seq_id) continue;
 
@@ -2990,18 +3007,16 @@ void femu_fn_outbox_on_worker_crash(femu_fn_outbox_t *ob, const char *reason, ui
 
 void femu_fn_outbox_on_worker_crash_at(femu_fn_outbox_t *ob, const char *reason, uint64_t now_ms, uint64_t task_now_ms) {
   if (!ob) return;
-  uint32_t i = 0U;
+  uint32_t i = ob->active_head;
   while (i < ob->active_count) {
+    uint32_t next = FEMU_FN_FIFO_NEXT(ob, i);
     femu_fn_event_record_t *rec = &ob->active[i];
     if (femu_fn_event_on_worker((uint32_t)rec->state)) {
       uint64_t seq = rec->seq_id;
       (void)femu_fn_outbox_complete_at(ob, seq, false, reason ? reason : "worker crashed", now_ms, task_now_ms, 0U);
-      /* If `rec` retired to terminal history/dead-letter, `active[i]` is now the next record. */
-      if (i < ob->active_count && ob->active[i].seq_id != seq) {
-        continue;
-      }
+      if (next == ob->active_count) continue;
     }
-    i++;
+    i = next;
   }
 }
 
@@ -3012,16 +3027,20 @@ uint32_t femu_fn_outbox_promote_due_retries(femu_fn_outbox_t *ob, uint64_t now_m
 uint32_t femu_fn_outbox_promote_due_retries_at(femu_fn_outbox_t *ob, uint64_t now_ms, uint64_t task_now_ms) {
   if (!ob || ob->retry_waiting_count == 0U) return 0U;
   uint32_t promoted = 0U;
-  uint32_t i = 0U;
+  uint32_t i = ob->active_head;
   while (i < ob->active_count) {
+    uint32_t next = FEMU_FN_FIFO_NEXT(ob, i);
     femu_fn_event_record_t *rec = &ob->active[i];
     if (rec->state != FEMU_FN_EV_RETRY_WAITING) {
-      i++;
+      i = next;
       continue;
     }
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;
-    if (fn_outbox_retire_expired_task(ob, i, now_ms, task_now_ms)) continue;
+    if (fn_outbox_retire_expired_task(ob, i, now_ms, task_now_ms)) {
+      if (next != ob->active_count) i = next;
+      continue;
+    }
     if (FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_PROMOTE_DUE,
                                         rec->retry.max_attempts,
                                         femu_fn_event_clock(rec->task_dispatch, task_now_ms, now_ms),
@@ -3035,7 +3054,7 @@ uint32_t femu_fn_outbox_promote_due_retries_at(femu_fn_outbox_t *ob, uint64_t no
       fn_outbox_inc_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
       promoted++;
     }
-    i++;
+    i = next;
   }
   return promoted;
 }
@@ -3046,7 +3065,7 @@ void femu_fn_outbox_bump_epoch_and_clear(femu_fn_outbox_t *ob,
   if (!ob) return;
   ob->epoch++;
   while (ob->active_count > 0U) {
-    femu_fn_event_record_t *rec = &ob->active[0];
+    femu_fn_event_record_t *rec = &ob->active[ob->active_head];
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;
     (void)FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_EPOCH_RESET,
@@ -3060,7 +3079,7 @@ void femu_fn_outbox_bump_epoch_and_clear(femu_fn_outbox_t *ob,
     fn_outbox_dec_counter((uint32_t)rec->state, &ob->pending_count, &ob->leased_count, &ob->running_count, &ob->retry_waiting_count);
     rec->state = (femu_fn_event_state_t)st;
     rec->finished_ms = now_ms;
-    fn_outbox_retire_active_at(ob, 0U);
+    fn_outbox_retire_active_at(ob, ob->active_head);
   }
   ob->pending_count = 0U;
   ob->leased_count = 0U;

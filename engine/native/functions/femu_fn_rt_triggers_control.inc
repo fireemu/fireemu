@@ -1341,18 +1341,18 @@ static uint32_t rt_next_ready_task_queue(rt_dispatch_capacity_t *capacity, femu_
 
 static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_t now_v_ms) {
   if (rt->outbox.running_count == 0U) return;
-  uint32_t i = 0U;
+  uint32_t i = rt->outbox.active_head;
   while (i < rt->outbox.active_count) {
     femu_fn_event_record_t *rec = &rt->outbox.active[i];
     if (!femu_fn_rt_attempt_expired(rec->state, rec->watchdog_mono_ms, now_m_ms)) {
-      i++;
+      i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
       continue;
     }
     uint64_t sequence = rec->seq_id;
     bool task = rec->task_dispatch;
     if (!task) {
       if (rt->late_event_count >= RT_MAX_LATE_EVENTS) {
-        i++;
+        i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
         continue;
       }
       rt_late_event_t *late = &rt->late_events[rt->late_event_count++];
@@ -1367,7 +1367,14 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
         task && rt_strict(rt) ? 504U : 0U, false, true, NULL);
     if (!task && !settled) rt->late_event_count--;
     uint64_t current = i < rt->outbox.active_count ? rt->outbox.active[i].seq_id : 0U;
-    i = femu_fn_rt_completion_cursor(i, rt->outbox.active_count, sequence, current);
+    /* Completion can also admit new work, so reacquire the successor after a removal. */
+    if (current == sequence) {
+      i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
+    } else {
+      i = rt->outbox.active_head;
+      while (i < rt->outbox.active_count && rt->outbox.active[i].seq_id <= sequence)
+        i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
+    }
   }
 }
 
@@ -1416,7 +1423,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     femu_i128_t schedule_clock = rt_task_schedule_clock(rt, now_inst);
     femu_fn_event_record_t *rec = NULL;
     femu_fault_t fault = {0};
-    for (uint32_t i = 0; i < rt->outbox.active_count; i++) {
+    for (uint32_t i = rt->outbox.active_head; i < rt->outbox.active_count; i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
       femu_fn_event_record_t *held = &rt->outbox.active[i];
       if (!femu_fn_rt_fault_due(held->state, held->fault_due_ms, now_v_ms)) continue;
       rec = held;
@@ -1843,7 +1850,7 @@ static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool a
                                 task->task_queue_index, rt->task_definition_count) == 3U)
       occupied[task->task_queue_index]++;
   }
-  for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+  for (uint32_t i = rt->outbox.active_head; i < rt->outbox.active_count; i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
     const femu_fn_event_record_t *task = &rt->outbox.active[i];
     if (!task->task_dispatch) continue;
     uint32_t index = task->task_queue_index;
@@ -2183,6 +2190,7 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   }
   size_t total = rt->outbox.active_count + rt->active_http_count + rt->active_blocking_count + rt->late_event_count + rt->auth_pending_count;
   fn_db_printf(&out, "],\"roots\":{\"total\":%zu,\"truncated\":%s,\"items\":[", total, total > 64 ? "true" : "false");
+  uint32_t slot = rt->outbox.active_head;
   for (size_t i = 0; i < total && i < 64; i++) {
     const char *kind = "invocation";
     char id[FEMU_FN_REC_ID_CAP] = {0};
@@ -2191,7 +2199,8 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
     uint32_t section = femu_fn_rt_root_section(i, rt->outbox.active_count, rt->late_event_count, rt->auth_pending_count,
                                                rt->active_http_count, &index);
     if (section == 0U) {
-      const femu_fn_event_record_t *record = &rt->outbox.active[index];
+      const femu_fn_event_record_t *record = &rt->outbox.active[slot];
+      slot = FEMU_FN_FIFO_NEXT(&rt->outbox, slot);
       uint32_t form = femu_fn_rt_root_kind(record->state);
       if (form == 0U)
         snprintf(id, sizeof(id), "%" PRIu64 "-%u", record->seq_id, record->attempt);
@@ -3530,7 +3539,7 @@ static void rt_task_stats(femu_fn_runtime_t *rt, fn_dynbuf_t *result) {
 static bool rt_task_delete(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, femu_slice_t key, bool strict) {
   femu_fn_outbox_t *box = &rt->outbox;
   uint64_t now = rt_now_virtual_ms(rt), task_now = rt_task_now_ms(rt);
-  for (uint32_t i = 0U; i < box->active_count; i++) {
+  for (uint32_t i = box->active_head; i < box->active_count; i = FEMU_FN_FIFO_NEXT(box, i)) {
     femu_fn_event_record_t *rec = &box->active[i];
     if (!rt_task_record_named(rec, queue, key)) continue;
     if (femu_fn_outbox_cancel_pending_task(box, rec->seq_id, now, task_now, !strict)) return true;
@@ -3590,7 +3599,7 @@ static uint16_t rt_task_get(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, f
       rt->srv->project_id, queue->region, queue->name, id);
   if (count <= 0 || !femu_fn_rt_printed(count, sizeof(name))) return 404U;
 
-  for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+  for (uint32_t i = rt->outbox.active_head; i < rt->outbox.active_count; i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
     const femu_fn_event_record_t *record = &rt->outbox.active[i];
     if (!rt_task_record_named(record, queue, femu_slice_from_cstr(id))) continue;
     femu_json_val_t task;

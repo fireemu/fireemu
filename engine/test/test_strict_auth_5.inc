@@ -2823,7 +2823,12 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_pict(void) {
       const femu_json_val_t *uid = femu_json_object_get(totp, femu_slice_from_cstr("mfaEnrollmentId"));
       CHECK(uid && uid->kind == FEMU_JSON_STRING);
       const char *id = sa5_fmt(&e, "%.*s", (int)uid->u.str_val.len, uid->u.str_val.ptr);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_fmt(&e, "{\"localId\":\"display\",\"mfa\":{\"enrollments\":["
+          "{\"phoneInfo\":\"+16505550109\",\"mfaEnrollmentId\":\"mobile\",\"enrolledAt\":\"2020-01-02T03:04:05.123Z\"},"
+          "{\"totpInfo\":{},\"mfaEnrollmentId\":\"%s\",\"enrolledAt\":\"2021-02-03T04:05:06.456Z\"}]}}", id))));
       CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_fmt(&e, "{\"localId\":\"display\",\"mfa\":{\"enrollments\":[{\"totpInfo\":{},\"mfaEnrollmentId\":\"%s\"},{\"phoneInfo\":\"+16505550109\",\"mfaEnrollmentId\":\"mobile\"}]}}", id))));
+      CHECK(sa5_lookup_has(&e, "display", "\"mfaEnrollmentId\":\"mobile\",\"enrolledAt\":\"2020-01-02T03:04:05.123Z\""));
+      CHECK(sac_has(&e, "\"enrolledAt\":\"2021-02-03T04:05:06.456Z\",\"totpInfo\":{}"));
       const char *withdraw = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:withdraw";
       const char *removed = list ? "mobile" : id;
       const char *kept = list ? id : "mobile";

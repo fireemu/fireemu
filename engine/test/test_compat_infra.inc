@@ -1419,9 +1419,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_publish_ready(void) {
   CHECK(rmdir(dir) == 0);
 }
 
-/* `exec` writes to the stdout its daemon writes to, and starts the seed or the command once ready.json exists. The
- * daemon therefore publishes the file only after its whole banner: while a full pipe holds the banner back there is no
- * ready.json, and when the file appears the banner is already in the pipe. */
+/* A full inherited pipe must allow readiness. Once drained, it must receive the queued banner. */
 static FEMU_TEST_NOINLINE void test_compat_infra_ready_after_banner(void) {
   char dir[] = "/tmp/femu-ready-order-XXXXXX", ready[64];
   CHECK(mkdtemp(dir) != NULL);
@@ -1453,26 +1451,21 @@ static FEMU_TEST_NOINLINE void test_compat_infra_ready_after_banner(void) {
   close(po[1]);
   close(owner[0]);
   struct timespec tick = {0, 10000000L};
-  for (int i = 0; i < 150; i++) {
-    CHECK(access(ready, F_OK) != 0);
-    nanosleep(&tick, NULL);
-  }
+  for (int i = 0; i < 3000 && access(ready, F_OK) != 0; i++) nanosleep(&tick, NULL);
+  CHECK(access(ready, F_OK) == 0);
   size_t got = 0U;
-  bool published = false;
   for (int i = 0; i < 3000; i++) {
-    /* Look for the file first: everything printed before it was published is then in the pipe. */
-    published = access(ready, F_OK) == 0;
     ssize_t k;
     while ((k = read(po[0], fill, sizeof(fill))) > 0) {
       for (ssize_t j = 0; j < k; j++) {
         if (fill[j] != '#' && got < sizeof(out) - 1U) out[got++] = fill[j];
       }
     }
-    if (published) break;
+    out[got] = '\0';
+    if (strstr(out, "\n  clock mode: ")) break;
     nanosleep(&tick, NULL);
   }
-  out[got] = '\0';
-  CHECK(published && strstr(out, "fireemu up (v0.80.2)\n") == out && strstr(out, "\n  clock mode: ") != NULL);
+  CHECK(strstr(out, "fireemu up (v0.80.2)\n") == out && strstr(out, "\n  clock mode: ") != NULL);
   /* Read only the version prefix of the private locator. */
   char locator[80];
   snprintf(locator, sizeof(locator), "%s/hub-demo-banner.json", dir);

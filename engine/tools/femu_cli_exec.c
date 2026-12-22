@@ -198,6 +198,12 @@ static int parse(execution *x, int argc, char **argv) {
       if (separate) x->up[x->count++] = argv[i];
       continue;
     }
+    if (!strncmp(arg, "--export-on-exit=", 17)) {
+      export_import = false;
+      x->export_dir = arg + 17;
+      x->up[x->count++] = arg;
+      continue;
+    }
     if (!strcmp(arg, "--inspect-functions")) {
       const char *value = i + 1 < end && argv[i + 1][0] != '-' ? argv[i + 1] : NULL;
       uint16_t port;

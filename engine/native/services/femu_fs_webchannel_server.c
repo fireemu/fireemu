@@ -213,6 +213,7 @@ typedef struct {
   uint8_t *opening_token;
   size_t opening_token_len;
   size_t opening_token_count;
+  bool worker_firestore;
   bool app_bound;
   size_t app_id_len;
   uint8_t app_id[FEMU_APPCHECK_MAX_APP_ID_BYTES];
@@ -270,7 +271,8 @@ static bool wc_appcheck_admit(wc_server_state_t *st, femu_wc_session_t *s, femu_
   return false;
 }
 
-static bool wc_listen_open(wc_server_state_t *st, femu_wc_session_t *s, const femu_slice_t values[2], size_t count,
+static bool wc_listen_open(wc_server_state_t *st, femu_wc_session_t *s, bool worker_firestore,
+                           const femu_slice_t values[2], size_t count,
                            femu_i128_t now, femu_arena_t *arena, uint32_t *code, const char **message) {
   femu_appcheck_decision_t decision;
   femu_slice_t project = femu_wc_session_project(s);
@@ -282,6 +284,7 @@ static bool wc_listen_open(wc_server_state_t *st, femu_wc_session_t *s, const fe
     *message = "Out of memory";
     return false;
   }
+  listen->worker_firestore = worker_firestore;
   femu_wc_session_set_stream_state(s, listen);
   uint32_t binding = femu_wc_bind_app(decision.mode == FEMU_APPCHECK_MODE_ENFORCED, decision.has_identity,
                                       decision.has_identity ? decision.app_id.len : 0U, sizeof(listen->app_id));
@@ -325,7 +328,7 @@ static bool wc_listen_access(void *ctx, femu_wc_session_t *s, const femu_wc_requ
     return false;
   }
   wc_server_state_t *st = (wc_server_state_t *)ctx;
-  if (stage == FEMU_WC_ACCESS_OPEN) return wc_listen_open(st, s, values, count, wc_now(st), arena, code, message);
+  if (stage == FEMU_WC_ACCESS_OPEN) return wc_listen_open(st, s, req->worker_firestore, values, count, wc_now(st), arena, code, message);
   if (count == 0U) return true;
   femu_appcheck_decision_t decision;
   femu_slice_t project = femu_wc_session_project(s);
@@ -441,9 +444,14 @@ static bool wc_listen_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *
     size_t len = 0U;
     uint32_t status = FEMU_GRPC_RESOURCE_EXHAUSTED;
     const char *error = "Out of memory";
-    if (listen->write)
-      (void)femu_services_wc_write_step(&st->srv->services, listen->write, femu_wc_session_authorization(s),
+    if (listen->write) {
+      femu_services_t *svc = &st->srv->services;
+      bool previous_worker = svc->worker_firestore;
+      svc->worker_firestore = listen->worker_firestore;
+      (void)femu_services_wc_write_step(svc, listen->write, femu_wc_session_authorization(s),
                                        json, wc_now(st), &arena, &status, &error, &payload, &len, NULL);
+      svc->worker_firestore = previous_worker;
+    }
     if (status == FEMU_GRPC_OK)
       (void)femu_wc_session_push(hub, s, femu_slice_from_bytes(payload, len), now_ms);
     else
@@ -553,6 +561,7 @@ bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_htt
   }
   femu_wc_request_t r;
   r.http = req;
+  r.worker_firestore = c->worker_firestore;
   r.kind = listen ? FEMU_WC_LISTEN : FEMU_WC_WRITE;
   r.method = req->method;
   r.query = req->query_raw;

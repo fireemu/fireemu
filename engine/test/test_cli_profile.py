@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import time
 import sys
 import tempfile
 
@@ -23,6 +25,26 @@ if __name__ == "__main__":
                 flag = "--" + name
                 assert flag.encode() in check(cli, root, 2, command, flag + "=", *tail).stderr
             check(cli, root, 0, command, "--project=demo-test", "--only=auth", "--http-port=9099", "--plan", *tail)
+            dest = root / command
+            dest.mkdir()
+            args = [command, "--only=auth", "--http-port=0", "--hub-port=0", "--logging-port=0",
+                    "--export-on-exit=-archive", "--project=demo-test"]
+            if command == "exec":
+                check(cli, dest, 0, *args, *tail)
+            else:
+                with subprocess.Popen([cli, *args, "--owner-stdin", "--ready-file=ready.json"],
+                                      cwd=dest, stdin=subprocess.PIPE) as proc:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not (dest / "ready.json").exists():
+                            assert proc.poll() is None and time.monotonic() < deadline
+                            time.sleep(.02)
+                        proc.stdin.close()
+                        assert proc.wait(10) == 0
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            assert any((dest / "-archive").iterdir())
         plan = ["--plan", "--json", "--only", "auth", "--", "true"]
         for profile in ("strict", "emulator"):
             for flags in (["--profile", profile], ["--profile=" + profile]):

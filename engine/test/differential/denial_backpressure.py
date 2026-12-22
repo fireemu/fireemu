@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -65,7 +66,8 @@ def check(binary, quiet, root, cases):
                                   "functions": {"source": "."}, "appCheck": {"enabled": False}}))
     (root / "package.json").write_text('{"name":"probe","main":"index.cjs"}')
     (root / "index.cjs").write_text("""
-exports.probe = (req, res) => { console.log("probe-output"); console.error("probe-error"); res.end("ok"); };
+exports.probe = (req, res) => { if (req.url.includes("large")) console.log("BEGIN" + "z".repeat(65536) + "END");
+  console.log("probe-output"); console.error("probe-error"); res.end("ok"); };
 exports.probe.__endpoint = {platform:"gcfv2", httpsTrigger:{}};
 """)
     ready = root / "ready.json"
@@ -76,17 +78,16 @@ exports.probe.__endpoint = {platform:"gcfv2", httpsTrigger:{}};
     if quiet == "yes":
         args.extend(["--log-verbosity", "quiet"])
     pipes = [os.pipe(), os.pipe()]
-    for reader, _ in pipes:
+    for reader, writer in pipes:
         os.set_blocking(reader, False)
+        fill(reader, writer)
     proc = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=pipes[0][1], stderr=pipes[1][1])
     try:
         info = wait_ready(ready, proc, "diagnostics")
         env = info["environment"]
         for phase in ("full", "drained"):
             for reader, writer in pipes:
-                if phase == "full":
-                    fill(reader, writer)
-                else:
+                if phase == "drained":
                     drain(reader)
             for row in cases:
                 if row["Quiet"] != quiet or row["Phase"] != phase:
@@ -112,6 +113,23 @@ exports.probe.__endpoint = {platform:"gcfv2", httpsTrigger:{}};
                 if quiet == "no":
                     assert b"auth: " in out
                     assert b"probe-output" in err and b"probe-error" in err, err[:200]
+                    done = threading.Event()
+                    def collect():
+                        while not done.is_set():
+                            out.extend(drain(pipes[0][0]))
+                            err.extend(drain(pipes[1][0]))
+                            if b"END" in err:
+                                return
+                            done.wait(.002)
+                    reader_thread = threading.Thread(target=collect)
+                    reader_thread.start()
+                    try:
+                        assert request(urlsplit(info["functionsUrl"]).netloc, f"/{PROJECT}/us-central1/probe?large", 200) == b"ok"
+                        reader_thread.join(3)
+                        assert b"BEGIN" + b"z" * 65536 + b"END" in err, (len(err), err[-120:])
+                    finally:
+                        done.set()
+                        reader_thread.join()
             print(quiet, phase, "passed")
     except Exception:
         print(drain(pipes[1][0])[:500], file=sys.stderr)

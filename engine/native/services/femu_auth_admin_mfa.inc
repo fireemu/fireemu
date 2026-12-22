@@ -1597,9 +1597,10 @@ static bool auth_admin_batch_create(femu_services_t *svc,
 
 static size_t auth_totp_factor_count(const auth_user_rec_t *u);
 static bool auth_totp_last_step(const femu_json_val_t *factor, uint64_t *out);
+static const femu_json_val_t *auth_find_phone_factor(const auth_user_rec_t *u, femu_slice_t enrollment_id);
 static const femu_json_val_t *auth_find_totp_factor(const auth_user_rec_t *u, femu_slice_t enrollment_id);
 
-/* Replace the complete list. Only the server's stored TOTP secret and replay state may be retained. */
+/* Replace the complete list. Matching factors retain omitted enrollment times and server-side TOTP state. */
 static const char *auth_admin_phone_factors(const femu_services_t *svc,
                                             const femu_json_val_t *entries,
                                             bool account_disabled,
@@ -1659,11 +1660,16 @@ static const char *auth_admin_phone_factors(const femu_services_t *svc,
     if (existing && (!auth_opt_str(item, "mfaEnrollmentId", &ids[i]) ||
                      ids[i].len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || femu_auth_has_control(ids[i].ptr, ids[i].len)))
       return "INVALID_ARGUMENT : invalid mfaEnrollmentId";
+    if (existing && !auth_opt_str(item, "enrolledAt", &when)) return "INVALID_ARGUMENT : invalid enrolledAt";
+    if (existing && ids[i].len && !when.ptr) {
+      const femu_json_val_t *stored = auth_json_str_member(item, "phoneInfo").ptr
+          ? auth_find_phone_factor(existing, ids[i]) : auth_find_totp_factor(existing, ids[i]);
+      if (stored) when = auth_json_str_member(stored, "enrolledAt");
+    }
     if (!ids[i].len) ids[i] = auth_new_enrollment_id(svc, svc->next_oob_seq + (uint64_t)i, arena);
     if (!ids[i].ptr) return "";
     times[i] = auth_factor_time(production, now, true);
-    if (existing && (!auth_opt_str(item, "enrolledAt", &when) ||
-                     (when.len && femu_parse_rfc3339(when, &times[i], NULL) != FEMU_CLOCK_OK)))
+    if (when.len && femu_parse_rfc3339(when, &times[i], NULL) != FEMU_CLOCK_OK)
       return "INVALID_ARGUMENT : invalid enrolledAt";
   }
   if (auth_import_duplicate_factor_ids(ids, n)) return "INVALID_ARGUMENT : duplicate mfaEnrollmentId";
