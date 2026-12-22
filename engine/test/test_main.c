@@ -14825,9 +14825,11 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                "GET /v1/projects/demo-m7/databases/(default)/documents/order_summaries/ord-99 HTTP/1.1\r\n"
                "Host: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  /* Emulator profile sends the official emulator's constants for withAuthContext. */
+  (void)gold_uid_quoted;
   CHECK(rlen > 0U && strstr((const char *)resp, "\"keyboard\"") != NULL &&
-        strstr((const char *)resp, "\"api_key\"") != NULL &&
-        strstr((const char *)resp, gold_uid_quoted) != NULL);
+        strstr((const char *)resp, "\"unknown\"") != NULL &&
+        strstr((const char *)resp, "\"fake-auth-id@gmail.com\"") != NULL);
 
   n = snprintf(req, sizeof(req),
                "GET /v1/projects/demo-m7/databases/(default)/documents/storage_events/latest HTTP/1.1\r\n"
