@@ -1479,10 +1479,20 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
   }
   femu_slice_t owner = se_owner_project(c, NULL);
   /* An explicit bucket assignment takes precedence over the conventional default bucket name. */
-  bool inferred = signs && c->gate_bucket.len &&
+  bool inferred = (signs || svc->profile.auth_allow_cross_project_id_tokens) && c->gate_bucket.len &&
                   (!svc->storage_bucket_project || !svc->storage_bucket_project(svc->storage_bucket_project_ctx, c->gate_bucket)) &&
                   st_default_bucket_project(c->gate_bucket, &owner) && !femu_session_is_named(svc, owner);
   bool foreign = se_foreign_audience(&verified.claims, owner);
+  if (foreign && svc->profile.auth_allow_cross_project_id_tokens) {
+    const femu_json_val_t *aud = femu_json_object_get(&verified.claims, femu_slice_from_cstr("aud"));
+    if (!aud || aud->kind != FEMU_JSON_STRING || !aud->u.str_val.len) {
+      (void)se_prod_err(c, 403U, "Permission denied.");
+      return false;
+    }
+    owner = aud->u.str_val;
+    verified.cross_project = true;
+    foreign = false;
+  }
   if (c->strict && foreign) {
     (void)se_prod_err(c, 403U, "Permission denied.");
     return false;
@@ -1490,7 +1500,8 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
   /* Named sessions retain their own accounts. A signed token for an unregistered default bucket
    * uses the shared store only after the audience matches. Explicit assignments without a store
    * keep their existing refusal. */
-  bool has_store = (inferred && !foreign) || femu_slice_eq(owner, svc->project_id) || femu_session_is_named(svc, owner);
+  bool shared = signs && (verified.cross_project || (inferred && !foreign));
+  bool has_store = shared || femu_slice_eq(owner, svc->project_id) || femu_session_is_named(svc, owner);
   femu_services_t *scoped = (femu_services_t *)(uintptr_t)svc;
   femu_session_store_scope_t store;
   if (!femu_session_store_enter(scoped, owner, c->arena, &store)) {
@@ -1503,7 +1514,7 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
     return se_refuse_token(c, &verified);
   }
   if (has_store) {
-    femu_bearer_policy_t policy = {owner, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
+    femu_bearer_policy_t policy = {owner, femu_services_i128_to_ts(c->now).seconds, 0, c->strict || verified.cross_project};
     verdict = femu_bearer_check_claims(svc, &policy, c->arena, &verified);
     if (verdict == FEMU_BEARER_OK) verdict = femu_bearer_check_account(svc, c->arena, &verified);
   } else {
@@ -1513,7 +1524,7 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
   }
   femu_session_store_leave(scoped, &store);
   uint32_t source = femu_storage_claim_source(verdict == FEMU_BEARER_OK, signs, svc->profile.auth_allow_unsigned_id_tokens);
-  if (source == 1U || (source == 2U && femu_bearer_is_sdk_mock_token(tok, c->arena))) {
+  if (source == 1U || (source == 2U && !verified.cross_project && femu_bearer_is_sdk_mock_token(tok, c->arena))) {
     if (se_adopt_claims(c, &verified.claims)) return true;
     /* A mock token without a subject keeps the refusal of its verification (`mock_fallback`). */
     if (verdict == FEMU_BEARER_OK) verified.verdict = FEMU_BEARER_MALFORMED;
@@ -1567,7 +1578,7 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
    * over-long value is no token at all, in either profile, as before. */
   uint32_t path = femu_storage_token_path(femu_bearer_session_signs(c->svc), c->strict,
                                           c->svc->profile.auth_allow_unsigned_id_tokens, tok.len);
-  if (path == 0U) return se_resolve_verified_principal(c, tok, offset == 9U);
+  if (path == 0U || c->svc->profile.auth_allow_cross_project_id_tokens) return se_resolve_verified_principal(c, tok, offset == 9U);
   if (path == 1U && !se_route_mock_tenant(c, tok)) return false;
   femu_slice_t bearer = se_fmt(c, "Bearer %.*s", (int)(tok.len > 8192U ? 0U : tok.len), (const char *)tok.ptr);
   bool admin = false;

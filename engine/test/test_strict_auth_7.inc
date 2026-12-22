@@ -707,18 +707,18 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_store_view(void) {
     femu_session_store_scope_t store;
     CHECK(femu_session_store_enter(&a.x.e.svc, p, &a.x.e.arena, &store) && store.active);
     CHECK(femu_btree_debug_live_nodes() == nodes_before);
-    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("u1"), &a.x.e.arena) ==
+    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("u1"), NULL, &a.x.e.arena) ==
           FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
     /* The session changes under the verification: removed, reset, or restored to a snapshot taken before u1 left. */
     if (change == 0) CHECK(femu_session_scope_remove(&a.x.e.svc, a.reg, p) == 200U);
     if (change == 1) CHECK(femu_session_scope_reset(&a.x.e.svc, a.reg, p) == 200U);
     if (change == 2) CHECK(femu_session_scope_restore(&a.x.e.svc, a.reg, p, femu_slice_from_cstr("s"), NULL) == 200U);
     /* The verification still reads the store it took. */
-    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("m39"), &a.x.e.arena) ==
+    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("m39"), NULL, &a.x.e.arena) ==
           FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
     femu_session_store_leave(&a.x.e.svc, &store);
     /* The daemon's store is back: no account of the session is read through it. */
-    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("m39"), &a.x.e.arena) ==
+    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("m39"), NULL, &a.x.e.arena) ==
           FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
     a7_close(&a);
   }

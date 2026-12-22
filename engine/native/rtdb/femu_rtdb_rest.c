@@ -549,6 +549,7 @@ typedef struct {
   femu_rtdb_path_t path;
   femu_rtdb_output_t output;
   femu_rtdb_access_t access;
+  bool foreign_token;
   /* `auth` as the rules see it (`Access::auth`): a user's, an administrator's override, else NULL (null). */
   const femu_rtdb_json_t *auth;
   femu_rtdb_err_t patch_error;
@@ -820,12 +821,16 @@ bool femu_rtdb_claims_name_user(femu_slice_t claims_json, bool strict, femu_aren
 }
 
 /* `Credentials::user`: whether an `auth=` ID token presented to `ns` names a user, and the `auth` it gives. */
-static bool token_names_user(const rest_call_t *call, femu_slice_t token, const femu_rtdb_json_t **auth, bool *oom) {
+static bool token_names_user(rest_call_t *call, femu_slice_t token, const femu_rtdb_json_t **auth, bool *oom) {
   const femu_rtdb_rest_options_t *options = &call->db->options;
   femu_slice_t claims;
   femu_rtdb_token_result_t result = options->id_tokens != NULL
       ? options->id_tokens(options->id_tokens_ctx, token, call->ns, call->now_ms, call->arena, &claims)
       : femu_rtdb_jwt_claims_text(token, call->arena, &claims);
+  if (result == FEMU_RTDB_TOKEN_FOREIGN) {
+    call->foreign_token = true;
+    return false;
+  }
   int state = rest_token_result(result, call->arena->allocation_failed);
   if (state < 0) {
     *oom = true;
@@ -917,7 +922,14 @@ static bool request_access(rest_call_t *call, const femu_rtdb_params_t *params, 
                            femu_rtdb_refusal_t *refusal) {
   call->auth = NULL;
   bool oom;
+  call->foreign_token = false;
   if (access_from_rest(call, params, &call->access, &oom)) return true;
+  /* A namespace without Rules keeps the ordinary invalid-credential response. */
+  if (call->foreign_token && femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL)) {
+    refuse_read(refusal, streaming);
+    refusal->status = 403U;
+    return false;
+  }
   call->auth = NULL;
   /* Credential resource failures use the same response as other failed request allocations. */
   int route = rest_failure_route(oom, call->db->options.credentials_strict, data_read, streaming);

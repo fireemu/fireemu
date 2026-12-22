@@ -525,6 +525,7 @@ typedef struct {
   const femu_json_val_t *fs_text_indexes;
   /* Only the single-threaded server event loop may check and consume this one-time notice. */
   bool fs_lexical_note_pending;
+  bool fs_cross_project_noted;
 
   /* Storage's note under strict `undeclaredBuckets: "warn"` (reference `daemon.rs` note_undeclared_bucket): where a
    * note line goes (standard error when `NULL`), and the buckets already noted, each once (`NoticeLimit`: a count one

@@ -288,7 +288,7 @@ static const char *const k_functions_keys[] = {
     "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
 static const char *const k_auth_keys[] = {
     "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
-    "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "idpSigners", "idpAssertions", "providers", "totp", "mfa",
+    "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "allowCrossProjectIdTokens", "idpSigners", "idpAssertions", "providers", "totp", "mfa",
     "authorizedDomains", "multiTenant", "tenants", "tenantIdFormat", "secretMaterialization",
     "forwardInboundCredentials", "improvedEmailPrivacy", "logActionCodes", "passwordPolicy",
     "passwordPolicyOverrides", "signIn", "client", "configOverrides", "blockingFunctions", "quota",
@@ -2511,6 +2511,7 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root) {
                       .option = CFG_OPTION(FEMU_DEVDEF_AUTH_TENANT_ID_FORMAT)},
                      {.name = "allowUnsignedCustomTokens", .type = CFG_FLAG, .out = &p->auth_allow_unsigned_custom_tokens,
                       .option = CFG_OPTION(FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS)},
+                     CFG_BOOL("allowCrossProjectIdTokens", &p->auth_allow_cross_project_id_tokens),
                      {.name = "allowUnsignedIdTokens", .type = CFG_FLAG, .out = &p->auth_allow_unsigned_id_tokens,
                       .option = CFG_OPTION(FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS)},
                      {.name = "customTokenSigners", .type = CFG_VALUE, .want = FEMU_JSON_OBJECT, .out = &signers}) ||
@@ -2579,7 +2580,7 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
-                                       "customTokenSigners", "idpSigners", "idpAssertions", "providers", "signIn",
+                                       "allowCrossProjectIdTokens", "customTokenSigners", "idpSigners", "idpAssertions", "providers", "signIn",
                                        "client", "configOverrides", "passwordPolicy", "passwordPolicyOverrides",
                                        "totp", "quota", "quotaSimulation", "mfa", "authorizedDomains", "multiTenant",
                                        "tenants", "forwardInboundCredentials", "blockingFunctions", "logActionCodes"};

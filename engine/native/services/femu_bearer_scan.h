@@ -93,4 +93,10 @@ static inline uint32_t femu_bearer_account_verdict(uint32_t view)
   return 1U;
 }
 
+static inline bool femu_bearer_revoked(bool check, bool has_since, int64_t since, int64_t auth_time)
+  _ensures(return == (check && has_since && auth_time < since))
+{
+  return check && has_since && auth_time < since;
+}
+
 #endif

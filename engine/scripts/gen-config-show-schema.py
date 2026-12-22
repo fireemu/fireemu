@@ -33,6 +33,7 @@ rules.executionMode
 rules.source
 rules.denialLog
 auth.requireClientApiKey
+auth.allowCrossProjectIdTokens
 auth.customTokenSigners
 auth.providers.oidc
 auth.providers.saml

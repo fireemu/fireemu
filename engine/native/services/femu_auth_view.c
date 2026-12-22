@@ -1,4 +1,5 @@
 #include "femu_auth_view.h"
+#include "femu_bearer_scan.h"
 #include "femu_auth_stored_json.h"
 
 #include "femu_auth_internal.h"
@@ -64,6 +65,7 @@ static bool view_tenant_account(const femu_services_t *svc, femu_slice_t tenant,
 femu_auth_view_account_t femu_auth_view_account(const femu_services_t *svc,
                                                 femu_slice_t tenant,
                                                 femu_slice_t uid,
+                                                const int64_t *auth_time,
                                                 femu_arena_t *arena) {
   bool found = false, live = false, readable;
   auth_user_rec_t account;
@@ -76,8 +78,10 @@ femu_auth_view_account_t femu_auth_view_account(const femu_services_t *svc,
     live = femu_auth_view_tenant(svc, tenant, arena) == FEMU_AUTH_VIEW_TENANT_LIVE;
     readable = femu_auth_scope_read(live, uid.len) && view_tenant_account(svc, tenant, uid, arena, &found, &account);
   }
+  bool revoked = femu_bearer_revoked(auth_time != NULL, account.has_valid_since, account.valid_since_sec,
+                                     auth_time ? *auth_time : 0);
   return (femu_auth_view_account_t)femu_auth_view_account_verdict(given, live, uid.len == 0U, readable, found,
-                                                                  account.disabled);
+                                                                  account.disabled || revoked);
 }
 
 bool femu_auth_view_tenant_claim_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena) {

@@ -81,6 +81,7 @@ void femu_profile_set_production_exact(femu_profile_t *p, bool exact) {
   p->storage_cors_unlisted_none = exact;
   p->auth_allow_unsigned_custom_tokens = !exact;
   p->auth_allow_unsigned_id_tokens = !exact;
+  p->auth_allow_cross_project_id_tokens = false;
   p->auth_totp_reveal_codes = !exact;
   p->caller_times_clock = exact;
   p->auth_idp_assertions_signed = exact;

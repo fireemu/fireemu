@@ -32,6 +32,7 @@ typedef enum {
 femu_auth_view_account_t femu_auth_view_account(const femu_services_t *svc,
                                                 femu_slice_t tenant,
                                                 femu_slice_t uid,
+                                                const int64_t *auth_time,
                                                 femu_arena_t *arena);
 
 /* `femu_auth_token_tenant_admitted`: whether the claims' `firebase.tenant` may stand for Firestore (no claim, one that

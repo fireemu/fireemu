@@ -71,6 +71,7 @@
 {"auth.apiKeys", NULL, NULL, NULL, NULL},
 {"auth.allowUnsignedCustomTokens", NULL, NULL, NULL, NULL},
 {"auth.allowUnsignedIdTokens", NULL, NULL, NULL, NULL},
+{"auth.allowCrossProjectIdTokens", "Allow ID tokens whose aud names another project on Firestore, Storage and Realtime Database Security Rules surfaces, verifying signature, issuer-audience match, expiry and revocation against the token's own aud project instead of rejecting solely for audience mismatch. Defaults to false (production-exact). Can also be enabled via FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS=true.", "false", NULL, NULL},
 {"auth.customTokenSigners", "Service accounts whose signed custom tokens are accepted, each mapped to its public JWK set (the document Google publishes at https://www.googleapis.com/service_accounts/v1/jwk/<service account>). Signed custom tokens are accepted only when these keys verify an RS256 signature; a verifying token of another project's service account is refused with CREDENTIAL_MISMATCH, as production does. Unsigned emulator custom tokens are accepted by default in both profiles independently of these keys; set allowUnsignedCustomTokens to false to refuse them. Without configured keys, signed custom tokens are refused.", "null", NULL, NULL},
 {"auth.providers.oidc", "", "null", NULL, NULL},
 {"auth.providers.saml", "", "null", NULL, NULL},

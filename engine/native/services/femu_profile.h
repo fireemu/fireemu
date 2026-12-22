@@ -221,6 +221,7 @@ typedef struct {
   /* `set_production_exact`. */
   bool auth_allow_unsigned_custom_tokens;
   bool auth_allow_unsigned_id_tokens;
+  bool auth_allow_cross_project_id_tokens;
   bool auth_totp_reveal_codes;
   bool auth_totp_configured;
   uint32_t auth_totp_period_seconds;

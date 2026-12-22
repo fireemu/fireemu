@@ -799,7 +799,7 @@ bool femu_firebase_json_check_keys(const femu_json_val_t *root, const char *labe
     "appCheck", "events", "eventarc", "scheduler", "trace", "daemon"};
   static const char *const auth_keys[] = {
     "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
-    "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "idpSigners", "idpAssertions", "totp", "mfa",
+    "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "allowCrossProjectIdTokens", "idpSigners", "idpAssertions", "totp", "mfa",
     "authorizedDomains", "multiTenant", "tenants", "tenantIdFormat", "secretMaterialization",
     "forwardInboundCredentials", "improvedEmailPrivacy", "logActionCodes", "passwordPolicy",
     "passwordPolicyOverrides", "signIn", "client", "configOverrides", "blockingFunctions", "quota",

@@ -1536,7 +1536,7 @@ static bool check_firebase_keys(const femu_json_val_t *root, const char *path, c
                         "appCheck", "events", "eventarc", "scheduler", "trace", "daemon", "auth.enabled",
                         "auth.apiKeys", "auth.requireClientApiKey", "auth.projectIssuer", "auth.idTokenSigning",
                         "auth.customTokenSigners", "auth.allowUnsignedCustomTokens", "auth.allowUnsignedIdTokens",
-                        "auth.idpSigners", "auth.idpAssertions", "auth.totp", "auth.mfa", "auth.authorizedDomains",
+                        "auth.allowCrossProjectIdTokens", "auth.idpSigners", "auth.idpAssertions", "auth.totp", "auth.mfa", "auth.authorizedDomains",
                         "auth.multiTenant", "auth.tenants", "auth.tenantIdFormat", "auth.secretMaterialization",
                         "auth.forwardInboundCredentials", "auth.improvedEmailPrivacy", "auth.logActionCodes",
                         "auth.passwordPolicy", "auth.passwordPolicyOverrides", "auth.signIn", "auth.client",

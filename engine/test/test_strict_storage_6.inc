@@ -679,21 +679,21 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_auth_view(void) {
   const char *a = w1_tenant(&x, "s6-view");
   (void)s6_tenant_account(&x, a, "v@example.com");
   femu_slice_t ta = femu_slice_from_cstr(a), none = femu_slice_from_cstr("");
-  CHECK(femu_auth_view_account(svc, none, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
-  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
-  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u2"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
-  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
-  CHECK(femu_auth_view_account(svc, ta, none, arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
-  CHECK(femu_auth_view_account(svc, femu_slice_from_cstr("never-made-1"), femu_slice_from_cstr("u1"), arena) ==
+  CHECK(femu_auth_view_account(svc, none, femu_slice_from_cstr("u1"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u2"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  CHECK(femu_auth_view_account(svc, ta, none, NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  CHECK(femu_auth_view_account(svc, femu_slice_from_cstr("never-made-1"), femu_slice_from_cstr("u1"), NULL, arena) ==
         FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
   s6_tenant_update(&x, a, "accounts:update", "{\"localId\":\"u1\",\"disableUser\":true}");
-  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_DISABLED);
-  CHECK(femu_auth_view_account(svc, none, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_DISABLED);
+  CHECK(femu_auth_view_account(svc, none, femu_slice_from_cstr("u1"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
   /* Without memory: never an account. */
   for (size_t cap = 1U; cap <= 4096U; cap += 7U) {
     femu_arena_t small;
     CHECK(femu_arena_init_bounded(&small, cap, cap));
-    femu_auth_view_account_t got = femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), &small);
+    femu_auth_view_account_t got = femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), NULL, &small);
     CHECK(got == FEMU_AUTH_VIEW_ACCOUNT_DISABLED || got == FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE || got == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
     femu_auth_view_tenant_t t = femu_auth_view_tenant(svc, ta, &small);
     CHECK(t == FEMU_AUTH_VIEW_TENANT_LIVE || t == FEMU_AUTH_VIEW_TENANT_UNKNOWN);
@@ -704,13 +704,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_auth_view(void) {
   femu_slice_t stored;
   CHECK(femu_btree_get(&svc->auth_store, femu_slice_from_cstr(key), &stored));
   s6_store_put(&x, key, "[]");
-  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE);
   s6_store_put(&x, key, "{");
-  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE);
   /* Deleted: its keys are gone with it, and its name is a deleted tenant's. */
   w1_delete_tenant(&x, a);
   CHECK(femu_auth_view_tenant(svc, ta, arena) == FEMU_AUTH_VIEW_TENANT_DELETED);
-  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), NULL, arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
   w1_close(&x);
 }
 

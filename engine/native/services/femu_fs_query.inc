@@ -3932,7 +3932,7 @@ bool femu_rules_auth_from_claims(const femu_json_val_t *claims, femu_arena_t *ar
  * and judged for `audience` at `now` (`femu_bearer.h`; reference `jwt.rs` `decode_token` with the store's signer,
  * `validate_token_claims`): the strict profile reads the times as production does, the emulator profile only `exp`.
  * `*out_verdict` says why a token was refused. */
-static bool auth_session_token_caller(const femu_services_t *svc,
+static bool auth_session_token_caller(const femu_services_t *svc, bool firestore,
                                       femu_slice_t tok,
                                       femu_slice_t audience,
                                       femu_i128_t now,
@@ -3946,16 +3946,29 @@ static bool auth_session_token_caller(const femu_services_t *svc,
                                  svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED};
   femu_bearer_result_t scratch;
   femu_bearer_result_t *verified = out_signed_result != NULL ? out_signed_result : &scratch;
+  *out_verdict = femu_bearer_decode(svc, tok, arena, verified);
+  if (*out_verdict != FEMU_BEARER_OK) return false;
+  const femu_json_val_t *aud = femu_json_object_get(&verified->claims, femu_slice_from_cstr("aud"));
+  if (firestore && svc->profile.auth_allow_cross_project_id_tokens && aud && aud->kind == FEMU_JSON_STRING &&
+      aud->u.str_val.len && !femu_slice_eq(aud->u.str_val, audience)) {
+    verified->cross_project = true;
+    policy.project = aud->u.str_val;
+    policy.strict_times = true;
+    policy.expiry_leeway_secs = 0;
+  }
   /* The token is judged against the store of the project it is for (`store_for`): a named session's own. The store
    * is swapped in for the verification only and put back before returning. */
   femu_services_t *scoped = (femu_services_t *)(uintptr_t)svc;
   femu_session_store_scope_t store;
-  if (!femu_session_store_enter(scoped, audience, arena, &store)) {
+  if (!femu_session_store_enter(scoped, policy.project, arena, &store)) {
     if (out_store_unavailable != NULL) *out_store_unavailable = true;
     *out_verdict = FEMU_BEARER_MALFORMED;
     return false;
   }
-  *out_verdict = femu_bearer_verify(svc, tok, &policy, arena, verified);
+  *out_verdict = femu_bearer_check_claims(svc, &policy, arena, verified);
+  if (*out_verdict == FEMU_BEARER_OK && verified->cross_project) {
+    *out_verdict = femu_bearer_check_account(svc, arena, verified);
+  }
   femu_session_store_leave(scoped, &store);
   bool materialized = *out_verdict == FEMU_BEARER_OK && femu_rules_auth_from_claims(&verified->claims, arena, out_auth);
   *out_verdict = (femu_bearer_verdict_t)femu_fs_claim_result(*out_verdict, materialized);
@@ -3985,7 +3998,7 @@ static bool auth_extract_bearer_checked(const femu_services_t *svc,
   femu_slice_t tok = femu_slice_from_bytes(auth_header.ptr + 7U, auth_header.len - 7U);
   if (signs) {
     femu_bearer_verdict_t verdict;
-    return auth_session_token_caller(svc, tok, audience, now, expiry_leeway_secs, arena, out_auth, &verdict,
+    return auth_session_token_caller(svc, false, tok, audience, now, expiry_leeway_secs, arena, out_auth, &verdict,
                                      out_store_unavailable, NULL);
   }
   femu_jwt_verified_t jv;
@@ -4092,14 +4105,18 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
     *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsInvalidCredentials);
     return false;
   }
+  femu_bearer_result_t local;
+  if (!out_signed_result) out_signed_result = &local;
+  const femu_json_val_t *claims;
   if (femu_bearer_session_signs(svc)) {
     /* A signing session: only its own RS256 token, and no mock token (`mock_fallback`). Firestore honours a token
      * 30 s past `exp` (`FIRESTORE_EXPIRY_LEEWAY_SECONDS`); only an expired token is UNAUTHENTICATED. */
     femu_bearer_verdict_t verdict;
-    if (!auth_session_token_caller(svc, tok, project, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth, &verdict,
+    if (!auth_session_token_caller(svc, true, tok, project, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth, &verdict,
                                    NULL, out_signed_result)) {
+      claims = out_signed_result->decoded ? &out_signed_result->claims : NULL;
       if (verdict == FEMU_BEARER_EXPIRED) *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
-      return false;
+      goto refused;
     }
     svc->fs_err_detail = NULL;
     *out_err = FEMU_SVC_OK;
@@ -4110,9 +4127,22 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
       !femu_slice_eq(jv.alg, femu_slice_from_cstr("none")) || jv.payload.kind != FEMU_JSON_OBJECT) {
     return false;
   }
-  const femu_json_val_t *claims = &jv.payload;
+  claims = &jv.payload;
   const femu_json_val_t *jaud = femu_json_object_get(claims, femu_slice_from_cstr("aud"));
   const femu_json_val_t *jsub = femu_json_object_get(claims, femu_slice_from_cstr("sub"));
+  if (jaud && jaud->kind == FEMU_JSON_STRING && jaud->u.str_val.len && !femu_slice_eq(jaud->u.str_val, project)) {
+    if (!svc->profile.auth_allow_cross_project_id_tokens) goto refused;
+    if (!femu_slice_eq(jaud->u.str_val, svc->project_id) && !femu_session_is_named(svc, jaud->u.str_val)) return false;
+    femu_bearer_result_t foreign = {.claims = *claims, .decoded = true, .cross_project = true};
+    femu_bearer_policy_t policy = {jaud->u.str_val, femu_services_i128_to_ts(now).seconds, 0, true};
+    femu_session_store_scope_t store;
+    if (!femu_session_store_enter(svc, policy.project, arena, &store)) return false;
+    bool valid = femu_bearer_check_claims(svc, &policy, arena, &foreign) == FEMU_BEARER_OK &&
+                 femu_bearer_check_account(svc, arena, &foreign) == FEMU_BEARER_OK;
+    femu_session_store_leave(svc, &store);
+    if (!valid) return false;
+    goto accepted;
+  }
   bool aud_ok = project.len > 0U && jaud != NULL && jaud->kind == FEMU_JSON_STRING && femu_slice_eq(jaud->u.str_val, project);
   bool sub_ok = jsub != NULL && jsub->kind == FEMU_JSON_STRING;
 
@@ -4156,10 +4186,23 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
     }
   }
 
+accepted:
   if (!femu_rules_auth_from_claims(claims, arena, out_auth)) return false;
   svc->fs_err_detail = NULL;
   *out_err = FEMU_SVC_OK;
   return true;
+
+refused:
+  if (claims && !svc->fs_cross_project_noted && svc->profile.kind == FEMU_PROFILE_STRICT &&
+      !svc->profile.auth_allow_cross_project_id_tokens) {
+    const femu_json_val_t *aud = femu_json_object_get(claims, femu_slice_from_cstr("aud"));
+    if (aud && aud->kind == FEMU_JSON_STRING && aud->u.str_val.len && !femu_slice_eq(aud->u.str_val, project)) {
+      svc->fs_cross_project_noted = true;
+      fprintf(stderr, "note: Firestore rejected an ID token for another project. For multi-project worker tests, "
+                      "set auth.allowCrossProjectIdTokens = true or FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS=true.\n");
+    }
+  }
+  return false;
 }
 
 /* The caller of a Firestore request: the strict profile verifies the token (`fs_extract_bearer_verified`); the
@@ -4183,7 +4226,7 @@ static bool fs_extract_bearer(femu_services_t *svc,
     return true;
   }
   femu_slice_t audience = project.len > 0U ? project : svc->project_id;
-  if (route != 3U) {
+  if (route != 3U || svc->profile.auth_allow_cross_project_id_tokens) {
     bool ok = fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err,
                                          out_signed_result);
     if (!ok && route == 2U) {

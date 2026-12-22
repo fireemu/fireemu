@@ -224,7 +224,13 @@ femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu
   const femu_json_val_t *sub = bearer_string(&io->claims, "sub");
   if (sub == NULL) return bearer_refuse(&io->verdict, FEMU_BEARER_MALFORMED);
   femu_slice_t of_tenant = tenant != NULL ? tenant->u.str_val : femu_slice_from_bytes(NULL, 0U);
-  uint32_t verdict = femu_bearer_account_verdict((uint32_t)femu_auth_view_account(svc, of_tenant, sub->u.str_val, arena));
+  const int64_t *auth_time = NULL;
+  if (io->cross_project) {
+    const femu_json_val_t *time = femu_json_object_get(&io->claims, femu_slice_from_cstr("auth_time"));
+    if (!sub->u.str_val.len || !time || time->kind != FEMU_JSON_INT64) return bearer_refuse(&io->verdict, FEMU_BEARER_MALFORMED);
+    auth_time = &time->u.int64_val;
+  }
+  uint32_t verdict = femu_bearer_account_verdict((uint32_t)femu_auth_view_account(svc, of_tenant, sub->u.str_val, auth_time, arena));
   if (verdict != FEMU_BEARER_OK) return bearer_refuse(&io->verdict, (femu_bearer_verdict_t)verdict);
   return FEMU_BEARER_OK;
 }

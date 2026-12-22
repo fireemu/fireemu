@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "femu_version.h"
+#include "femu_bytes_decide.h"
 #include "femu_diagnostic.h"
 #include "femu_hosting_config.h"
 #include "femu_cli_help.h"
@@ -2145,6 +2146,20 @@ static int cmd_up(int argc, char **argv) {
   }
 
   femu_profile_t *profile = owned->has_config ? &owned->config.profile : &default_profile;
+  const char *cross = getenv("FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS");
+  if (cross && *cross) {
+    size_t len = strlen(cross);
+    if (!strcmp(cross, "1") || femu_bytes_ieq_lower((const uint8_t *)cross, len, (const uint8_t *)"true", 4U)) {
+      profile->auth_allow_cross_project_id_tokens = true;
+    } else if (!strcmp(cross, "0") || femu_bytes_ieq_lower((const uint8_t *)cross, len, (const uint8_t *)"false", 5U)) {
+      profile->auth_allow_cross_project_id_tokens = false;
+    } else {
+      fprintf(stderr, "error: FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS must be true, false, 1 or 0\n");
+      free(appcheck_config);
+      up_owned_free(owned);
+      return 1;
+    }
+  }
   if (inspect && femu_inspect_runner(cfg.functions_runner)) {
     free(appcheck_config);
     up_owned_free(owned);

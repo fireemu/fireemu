@@ -41,6 +41,7 @@ typedef struct {
 
 typedef struct {
   femu_bearer_verdict_t verdict;
+  bool cross_project; /* Check the issuing account at auth_time. */
   bool decoded;           /* the signature held and `claims` is the payload */
   femu_json_val_t claims; /* an object, in the arena */
   femu_slice_t actual;    /* the refused `alg`, `iss`, `aud` or tenant, for the surface's message (may be empty) */

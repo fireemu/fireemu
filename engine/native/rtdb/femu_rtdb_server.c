@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "femu_bearer.h"
+#include "femu_services_internal.h"
 #include "femu_session_scope.h"
 #include "femu_crypto.h"
 #include "femu_product_port.h"
@@ -205,8 +206,42 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   femu_i128_t now;
   if (!femu_i128_from_millis_checked(now_ms, &now)) return FEMU_RTDB_TOKEN_INVALID;
   femu_slice_t project = project_of_instance(server->srv, ns);
-  if (server->srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED ||
-      !server->srv->services.profile.auth_allow_unsigned_id_tokens) {
+  femu_services_t *svc = &server->srv->services;
+  bool signs = femu_bearer_session_signs(svc);
+  bool allow_cross = svc->profile.auth_allow_cross_project_id_tokens;
+  bool strict = svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED;
+  if (strict) {
+    if (verify_id_token_strict(server, token, project, now, arena)) return femu_rtdb_jwt_claims_text(token, arena, claims);
+    if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  }
+  if (allow_cross || strict) {
+    femu_bearer_result_t decoded;
+    femu_bearer_verdict_t verdict = signs ? femu_bearer_decode(svc, token, arena, &decoded)
+                                          : femu_bearer_decode_unsigned(token, arena, &decoded);
+    if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+    if (verdict != FEMU_BEARER_OK) return FEMU_RTDB_TOKEN_INVALID;
+    const femu_json_val_t *aud = femu_json_object_get(&decoded.claims, femu_slice_from_cstr("aud"));
+    if (!aud || aud->kind != FEMU_JSON_STRING || !aud->u.str_val.len) return FEMU_RTDB_TOKEN_INVALID;
+    if (!femu_slice_eq(aud->u.str_val, project)) {
+      /* Only a known issuer can distinguish a foreign caller from an invalid credential.
+       * A session signature can also bind an unregistered project to the shared store on opt-in. */
+      if ((!allow_cross || !signs) && !femu_slice_eq(aud->u.str_val, svc->project_id) &&
+          !femu_session_is_named(svc, aud->u.str_val)) return FEMU_RTDB_TOKEN_INVALID;
+      femu_session_store_scope_t store;
+      if (!femu_session_store_enter(svc, aud->u.str_val, arena, &store)) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+      decoded.cross_project = true;
+      femu_bearer_policy_t policy = {aud->u.str_val, femu_services_i128_to_ts(now).seconds, 0, true};
+      bool valid = femu_bearer_check_claims(svc, &policy, arena, &decoded) == FEMU_BEARER_OK &&
+                   femu_bearer_check_account(svc, arena, &decoded) == FEMU_BEARER_OK;
+      femu_session_store_leave(svc, &store);
+      if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+      if (!valid) return FEMU_RTDB_TOKEN_INVALID;
+      if (!allow_cross) return FEMU_RTDB_TOKEN_FOREIGN;
+      return femu_rtdb_jwt_claims_text(token, arena, claims);
+    }
+  }
+  if (strict) return FEMU_RTDB_TOKEN_INVALID;
+  if (!svc->profile.auth_allow_unsigned_id_tokens) {
     bool valid = verify_id_token_strict(server, token, project, now, arena);
     uint32_t result = port_token_result(arena->allocation_failed, valid, false, true);
     if (result != FEMU_RTDB_TOKEN_VALID) return (femu_rtdb_token_result_t)result;
