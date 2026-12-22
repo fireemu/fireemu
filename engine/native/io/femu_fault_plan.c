@@ -365,14 +365,11 @@ void femu_fault_report(const femu_fault_plan_t *p, femu_sbuf_t *b) {
 }
 
 static void failure(femu_fault_t *out, const char *code, bool numeric) {
-  static const char *const names[] = {"OK","CANCELLED","UNKNOWN","INVALID_ARGUMENT","DEADLINE_EXCEEDED",
-    "NOT_FOUND","ALREADY_EXISTS","PERMISSION_DENIED","RESOURCE_EXHAUSTED","FAILED_PRECONDITION","ABORTED",
-    "OUT_OF_RANGE","UNIMPLEMENTED","INTERNAL","UNAVAILABLE","DATA_LOSS","UNAUTHENTICATED"};
   static const uint16_t statuses[] = {200,499,500,400,504,404,409,403,429,400,409,400,501,500,503,500,401};
   unsigned g = 2;
-  for (unsigned i = 1; i < sizeof(names)/sizeof(*names); i++) if (!strcasecmp(names[i], code)) g = i;
+  for (unsigned i = 1; i < sizeof(femu_fault_codes)/sizeof(*femu_fault_codes); i++) if (!strcasecmp(femu_fault_codes[i], code)) g = i;
   out->grpc = g;
-  out->status = names[g];
+  out->status = femu_fault_codes[g];
   out->http = statuses[g];
   uint16_t http = numeric ? femu_fault_http_code((const uint8_t *)code, strlen(code)) : 0U;
   if (http != 0U) out->http = http;

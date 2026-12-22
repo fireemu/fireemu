@@ -1313,6 +1313,9 @@ static void si_control_diagnostics(femu_server_t *srv) {
   si_control(srv, "GET", "/v1/limits", "", "200 OK", "AUTH-LIMIT-CUSTOM-CLAIMS-BYTES");
   si_control(srv, "POST", "/v1/projects/demo-test/topics/jobs:publish", "{}", "404 Not Found", "no functions runtime");
   si_control(srv, "GET", plan, "", "200 OK", "\"plan\":null");
+  si_control(srv, "PUT", plan, "{\"rules\":[{\"match\":{\"operation\":\"firestore.read\"},\"action\":{\"type\":\"returnError\",\"code\":\"BOGUS\"}}]}", "400 Bad Request", "UNAVAILABLE");
+  si_control(srv, "PUT", plan, "{\"rules\":[{\"match\":{\"operation\":\"firestore.read\",\"path\":\"/x\"},\"action\":{\"type\":\"timeout\"}}]}", "400 Bad Request", "eventType");
+  si_control(srv, "PUT", plan, "{\"rules\":[{\"match\":{\"operation\":\"functions.deliver\"},\"action\":{\"type\":\"crashRunner\"}}]}", "400 Bad Request", "functions.invoke");
   FILE *cases = fopen("verification/pict/wave3fault.tsv", "r");
   char line[256], op[32], action[32];
   unsigned nth;
