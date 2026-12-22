@@ -440,7 +440,7 @@ static int load_configuration(execution *x) {
       fprintf(stderr, "error: %s\n", error);
       return 1;
     }
-    if (fb->has_edition) cfg->profile.firestore_enterprise = fb->enterprise;
+    if (fb->has_edition && !cfg->firestore_edition_explicit) cfg->profile.firestore_enterprise = fb->enterprise;
     if (x->plan && !x->quiet && *fb->hosting_reason)
       femu_hosting_print_note(firebase, fb->hosting_reason);
     x->firebase_path = absolute_path(firebase);

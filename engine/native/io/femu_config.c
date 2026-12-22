@@ -1090,6 +1090,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (edition != NULL && edition->kind != FEMU_JSON_STRING) {
     return cfg_fail(c, "firestore.edition must be a string (one of \"standard\", \"enterprise\"), found %s", kind_phrase(edition));
   }
+  if (edition != NULL) c->cfg->firestore_edition_explicit = true;
   if (!READ_SETTINGS(c, fs, at,
                      {.name = "edition", .type = CFG_SECOND, .words = {"standard", "enterprise", "enterprise"},
                       .quote_unknown = true, .out = &p->firestore_enterprise}) ||

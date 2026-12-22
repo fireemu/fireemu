@@ -3270,19 +3270,21 @@ int femu_fn_eventarc_dispatch(femu_fn_runtime_t *rt, const femu_ea_registry_t *r
       continue;
     }
     const char **fns = NULL;
+    const char **regions = NULL;
     size_t fcount = 0U;
     bool lim = false;
     if (!femu_ea_registry_match(reg, channel, ev->event_type, ev->event_type_len, ev->attrs, ev->attr_count,
-                                FEMU_EA_OUTBOX_MAX_RECORDS, &fns, &fcount, &lim)) {
+                                FEMU_EA_OUTBOX_MAX_RECORDS, &fns, &regions, &fcount, &lim)) {
       femu_fn_outbox_stage_abort(&tx);
       return lim ? 1 : 3;
     }
     size_t raw_len = ev->raw_data ? strlen(ev->raw_data) : 0U;
     for (size_t f = 0U; f < fcount; f++) {
-      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, fns[f], NULL);
+      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, fns[f], regions ? regions[f] : NULL);
       if (!def) continue;
       if (ev->event_json_len > FEMU_EA_IPC_MAX_EVENT_BYTES) {
         free(fns);
+        free(regions);
         femu_fn_outbox_stage_abort(&tx);
         return 2;
       }
@@ -3290,12 +3292,14 @@ int femu_fn_eventarc_dispatch(femu_fn_runtime_t *rt, const femu_ea_registry_t *r
       if (!femu_fn_rt_record_bytes(strlen(def->name), ev->event_type_len, strlen(channel), ev->event_json_len, raw_len, &rb) ||
           !femu_fn_rt_eventarc_reserve(rb, FEMU_EA_OUTBOX_MAX_RECORDS, FEMU_EA_OUTBOX_MAX_BYTES, &ea_records, &ea_bytes)) {
         free(fns);
+        free(regions);
         femu_fn_outbox_stage_abort(&tx);
         return 1;
       }
       if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "eventarc", channel,
                                     ev->event_json, ev->event_json_len, NULL, 0U, now)) {
         free(fns);
+        free(regions);
         femu_fn_outbox_stage_abort(&tx);
         return 1;
       }
@@ -3303,6 +3307,7 @@ int femu_fn_eventarc_dispatch(femu_fn_runtime_t *rt, const femu_ea_registry_t *r
       rt_causal_mark_staged(&tx, ev->event_type, at);
     }
     free(fns);
+    free(regions);
   }
   *delivered = tx.count;
   rt_commit_trigger_batch(rt, &tx);

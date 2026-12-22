@@ -100,6 +100,7 @@ typedef struct femu_ea_reg_entry {
   char *match_key;
   char *match_channel;
   char *function_name; /* nullable */
+  char function_region[64]; /* empty when unspecified */
   femu_ea_kv_t *filters;
   size_t filter_count;
   size_t retained_bytes;
@@ -141,7 +142,7 @@ bool femu_ea_registry_declared_channels_in(const femu_ea_registry_t *reg, const 
  * Returns false with *limit_exceeded=true if limit is exceeded. Caller frees *out_fns array (strings are borrowed). */
 bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, const char *event_type,
                             size_t event_type_len, const femu_ea_kv_t *attrs, size_t attr_count, size_t limit,
-                            const char ***out_fns, size_t *out_count, bool *limit_exceeded);
+                            const char ***out_fns, const char ***out_regions, size_t *out_count, bool *limit_exceeded);
 
 bool femu_ea_missing_type(const femu_json_val_t *event);
 bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_published_event_t *out,

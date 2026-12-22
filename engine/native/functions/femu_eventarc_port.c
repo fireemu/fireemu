@@ -164,6 +164,9 @@ void femu_eventarc_sync_manifest(femu_server_t *srv, const femu_fn_registry_t *m
       if (femu_ea_parse_trigger(srv->project_id, trig_name, (const uint8_t *)b.buf, b.len, &parsed, err, sizeof(err))) {
         if (!femu_ea_registry_register_parsed(&ctx->registry, srv->project_id, trig_name, &parsed, def->name, err, sizeof(err))) {
           femu_ea_parsed_trigger_free(&parsed);
+        } else if (ctx->registry.count > 0U && def->region[0]) {
+          snprintf(ctx->registry.entries[ctx->registry.count - 1U].function_region,
+                   sizeof(ctx->registry.entries[ctx->registry.count - 1U].function_region), "%s", def->region);
         }
       }
     }

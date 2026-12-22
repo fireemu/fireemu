@@ -106,6 +106,7 @@ typedef struct {
   char firestore_index_file[FEMU_CONFIG_MAX_PATH];
   char firestore_text_index_file[FEMU_CONFIG_MAX_PATH];
   bool firestore_billing_enabled;
+  bool firestore_edition_explicit;
   bool firestore_mongodb, has_text_index_file;
   const char *ineffective[5]; /* Static names of bind and the four accepted limit selectors. */
   size_t ineffective_count;

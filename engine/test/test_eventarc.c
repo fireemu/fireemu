@@ -158,7 +158,7 @@ static void test_routes_and_registry(void) {
       filter.val = i ? "b" : "a";
       const char **matches = NULL;
       size_t matched = 0U;
-      assert(femu_ea_registry_match(&registry, "google", "test", 4U, attrs, count, 1U, &matches, &matched, NULL));
+      assert(femu_ea_registry_match(&registry, "google", "test", 4U, attrs, count, 1U, &matches, NULL, &matched, NULL));
       assert(matched == (i == first_match ? 1U : 0U));
       if (matched) assert(matches && !strcmp(matches[0], "fn"));
       free(matches);
@@ -199,14 +199,14 @@ static void test_routes_and_registry(void) {
   size_t fcount = 0U;
   bool lim = false;
   assert(femu_ea_registry_match(&reg, "projects/demo-p/locations/us-central1/channels/ch1", "com.ex.ev", 9U,
-                                attrs, 1U, 10U, &fns, &fcount, &lim));
+                                attrs, 1U, 10U, &fns, NULL, &fcount, &lim));
   assert(fcount == 1U && strcmp(fns[0], "fn1") == 0);
   free(fns);
 
   /* Embedded NUL in event_type must not truncate and match "com.ex.ev". */
   const char nul_et[12] = "com.ex.ev\0x";
   assert(femu_ea_registry_match(&reg, "projects/demo-p/locations/us-central1/channels/ch1", nul_et, 11U,
-                                attrs, 1U, 10U, &fns, &fcount, &lim));
+                                attrs, 1U, 10U, &fns, NULL, &fcount, &lim));
   assert(fcount == 0U && fns == NULL);
 
   char *json = NULL;

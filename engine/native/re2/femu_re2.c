@@ -1758,7 +1758,6 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
     has_max = true;
     p->pos++;
   } else if (c == '{') {
-    p->pipeline.unobserved = true;
     uint64_t mn = 0ULL;
     size_t start1 = p->pos + 1U;
     size_t end1 = re2_digits_end(p->cps, p->len, start1);

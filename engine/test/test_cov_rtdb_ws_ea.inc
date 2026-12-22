@@ -679,7 +679,7 @@ static FEMU_TEST_NOINLINE void test_cov_eventarc_buf_routes_and_triggers(void) {
   size_t fcount = 0U;
   bool exceeded = false;
   CHECK(!femu_ea_registry_match(&reg, FEMU_EA_GOOGLE_CHANNEL, "com.ex.lim", 10U,
-                                NULL, 0U, 1U, &fns, &fcount, &exceeded));
+                                NULL, 0U, 1U, &fns, NULL, &fcount, &exceeded));
   CHECK(exceeded && fns == NULL && fcount == 0U);
   femu_ea_registry_destroy(&reg);
 

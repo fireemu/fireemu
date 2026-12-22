@@ -1118,7 +1118,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   rt_format_u128_decimal(now_el.hi, now_el.lo, false, (uint8_t *)el_dec);
 
   /* Includes the Python supervisor and App Check routes. */
-  char fixed_vars[40][512];
+  char fixed_vars[64][512];
   size_t n_fixed = 0U;
   snprintf(fixed_vars[n_fixed++], 512U, "FUNCTIONS_EMULATOR=true");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER=1");
@@ -1491,9 +1491,18 @@ static bool rt_resolve_blocking_def(const femu_fn_registry_t *reg,
   for (uint32_t i = 0U; i < reg->count; i++) {
     const femu_fn_def_t *d = &reg->defs[i];
     if (!femu_slice_eq(femu_slice_from_cstr(d->name), want_fn)) continue;
-    /* The configured region chooses among the regions one export is deployed to. */
-    if (!found || (want_region.len > 0U && femu_slice_eq(femu_slice_from_cstr(d->region), want_region))) found = d;
-    match_count = want_region.len > 0U ? 1U : match_count + 1U;
+    /* The configured region chooses among the regions one export is deployed to; omitting region picks the first. */
+    if (!found) {
+      found = d;
+      match_count = 1U;
+    } else if (want_region.len > 0U && femu_slice_eq(femu_slice_from_cstr(d->region), want_region)) {
+      found = d;
+      match_count = 1U;
+    } else if (want_region.len == 0U &&
+               (strcmp(found->entry_point, d->entry_point) != 0 || found->kind != d->kind ||
+                found->blocking_event != d->blocking_event)) {
+      match_count++;
+    }
   }
   int fn_shown = (int)femu_fn_rt_clip(want_fn.len, 120U);
   uint32_t choice = femu_fn_rt_blocking_choice(

@@ -1820,7 +1820,7 @@ static int inspect_command(int argc, char **argv, bool manifest) {
     selected.strict_keys = !o.show && !manifest;
     if (!femu_firebase_json_parse_selected(cfg.allow_non_loopback_hosts, &selected, fb_text, fb_label, base, fb, NULL, NULL, err, sizeof(err))) goto done;
     if (femu_json_parse(fb_text, &arena, &fb_root) != FEMU_JSON_OK || !check_firebase_keys(&fb_root, fb_label, hint)) goto done;
-    if (fb->has_edition) cfg.profile.firestore_enterprise = fb->enterprise;
+    if (fb->has_edition && !cfg.firestore_edition_explicit) cfg.profile.firestore_enterprise = fb->enterprise;
     if (*fb->hosting_reason) skip = fb->hosting_reason;
     if (skip && o.show) femu_hosting_print_note(fb_label, skip);
   }

@@ -714,13 +714,19 @@ static const femu_ea_kv_t *ea_kv_find(const femu_ea_kv_t *attrs, size_t n, const
 
 bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, const char *event_type,
                             size_t event_type_len, const femu_ea_kv_t *attrs, size_t attr_count, size_t limit,
-                            const char ***out_fns, size_t *out_count, bool *limit_exceeded) {
+                            const char ***out_fns, const char ***out_regions, size_t *out_count, bool *limit_exceeded) {
   *out_fns = NULL;
+  if (out_regions) *out_regions = NULL;
   *out_count = 0U;
   if (limit_exceeded) *limit_exceeded = false;
   if (reg->count == 0U) return true;
   const char **fns = malloc(reg->count * sizeof(*fns));
-  if (!fns) return false;
+  const char **regs = out_regions ? malloc(reg->count * sizeof(*regs)) : NULL;
+  if (!fns || (out_regions && !regs)) {
+    free(fns);
+    free(regs);
+    return false;
+  }
   size_t found = 0U;
   for (size_t i = 0U; i < reg->count; i++) {
     const femu_ea_reg_entry_t *e = &reg->entries[i];
@@ -742,16 +748,21 @@ bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, 
     if (!all_match) continue;
     if (!femu_ea_match_takes(found, limit)) {
       free(fns);
+      free(regs);
       if (limit_exceeded) *limit_exceeded = true;
       return false;
     }
-    fns[found++] = e->function_name;
+    fns[found] = e->function_name;
+    if (regs) regs[found] = e->function_region[0] ? e->function_region : NULL;
+    found++;
   }
   if (found == 0U) {
     free(fns);
+    free(regs);
     return true;
   }
   *out_fns = fns;
+  if (out_regions) *out_regions = regs;
   *out_count = found;
   return true;
 }

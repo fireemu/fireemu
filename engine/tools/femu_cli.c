@@ -2196,7 +2196,8 @@ static int cmd_up(int argc, char **argv) {
   femu_profile_t *profile = owned->has_config ? &owned->config.profile : &default_profile;
   if (!owned->has_config) memcpy(profile->functions_passthrough_env, owned->config.profile.functions_passthrough_env,
                                  sizeof profile->functions_passthrough_env);
-  if (owned->firebase_json.has_edition) profile->firestore_enterprise = owned->firebase_json.enterprise;
+  if (owned->firebase_json.has_edition && (!owned->has_config || !owned->config.firestore_edition_explicit))
+    profile->firestore_enterprise = owned->firebase_json.enterprise;
   const char *cross = getenv("FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS");
   if (cross && *cross) {
     size_t len = strlen(cross);

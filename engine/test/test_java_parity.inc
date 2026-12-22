@@ -398,7 +398,7 @@ static FEMU_TEST_NOINLINE void test_pipeline_regex_production(void) {
       {"\\101", "A", 501U, 200U, true},
       {"\\07", "\007", 501U, 200U, true},
       {"\\Qa.\\E", "a.", 501U, 200U, true},
-      {"a{2}", "aa", 501U, 200U, true},
+      {"a{2}", "aa", 200U, 200U, true},
       {"(?i)[a-c]", "B", 501U, 200U, true},
       {"(?i)[^a-c]", "B", 501U, 200U, false},
       {"(?i)[k]", "\342\204\252", 501U, 200U, false},
