@@ -1211,6 +1211,49 @@ function storageObjectInRecordedOrder(data) {
 /** Whether the daemon runs the strict profile (production's behaviour where the official emulator differs). */
 const strictProfile = () => process.env.FIREEMU_HTTP_PROFILE === "strict";
 
+// Use the raw Origin header. URL parsing would canonicalize alternate IP spellings and strip paths.
+function loopbackOrigin(origin) {
+  if (typeof origin !== "string") return false;
+  const match = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?$/i.exec(origin);
+  return !!match && (match[1] === undefined || Number(match[1]) <= 65535);
+}
+
+const allowLocalhostOrigins = process.env.FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS === "1";
+let warnedLoopbackCors = false;
+
+// Wrap only the SDK's `cors` middleware under `strict`, preserving `cors: false`, `cors: true`,
+// `cors: "*"`, and every non-loopback origin unchanged.
+function wrapCors(cors) {
+  return (options) => {
+    const original = cors(options);
+    const policy = options?.origin;
+    if (
+      !(
+        (typeof policy === "string" && policy && policy !== "*") ||
+        (Array.isArray(policy) && policy.length) ||
+        policy instanceof RegExp
+      )
+    ) {
+      return original;
+    }
+    return (req, res, next) => {
+      const origin = req.headers.origin;
+      if (!loopbackOrigin(origin)) return original(req, res, next);
+      if (allowLocalhostOrigins) return cors({ ...options, origin: true })(req, res, next);
+      const name = req.__femuFunctionName;
+      res.once("finish", () => {
+        const granted = res.getHeader("access-control-allow-origin");
+        if (warnedLoopbackCors || granted === "*" || granted === origin) return;
+        warnedLoopbackCors = true;
+        process.stderr.write(
+          `note: strict profile did not grant CORS to loopback origin '${origin}'${name ? ` on function '${name}'` : ""}. Set functions.allowLocalhostOrigins = true or FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS=true for development.\n`,
+        );
+      });
+      return original(req, res, next);
+    };
+  };
+}
+
 function v1Context(msg) {
   const event = msg.event;
   switch (msg.trigger) {
@@ -1446,6 +1489,7 @@ async function makeHttpServer(functions, manifest) {
       return;
     }
     // Guard nested callable wrappers for every non-callable entry, including task queues.
+    req.__femuFunctionName = spec.name;
     markNonCallableRequest(req, {
       strict: strictProfile(),
       nonCallableHttp: spec.trigger?.type !== "http" || spec.trigger.callable !== true,
@@ -1822,7 +1866,7 @@ async function main() {
   // Before any user code loads: the callable options are only observable as a callable is
   // declared (spec 13.4).
   startupTrace('callable instrumentation start');
-  const instrumentation = instrumentCallables(sourceDir);
+  const instrumentation = instrumentCallables(sourceDir, strictProfile() ? wrapCors : undefined);
   startupTrace('callable instrumentation complete');
   startupTrace('admin app check instrumentation start');
   adminAppCheck = await instrumentAdminAppCheck(sourceDir, adminChannel);

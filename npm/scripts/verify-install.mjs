@@ -182,6 +182,98 @@ step("the packaged launcher forwards signals and waits for native shutdown", () 
   });
 });
 
+const repoModules = resolve(dirname(fileURLToPath(import.meta.url)), "../../conformance/node_modules");
+if (existsSync(join(repoModules, "firebase-functions"))) {
+  step("packaged bundled runner enforces strict functions.allowLocalhostOrigins and refusal note", () => {
+    const fnProject = join(base, "cors-packaged");
+    const codebase = join(fnProject, "functions");
+    mkdirSync(codebase, { recursive: true });
+    symlinkSync(repoModules, join(codebase, "node_modules"), "dir");
+    writeFileSync(join(codebase, "package.json"), JSON.stringify({ main: "index.js" }));
+    writeFileSync(
+      join(codebase, "index.js"),
+      [
+        'const { onRequest } = require("firebase-functions/v2/https");',
+        'exports.probe = onRequest({ cors: ["https://prod.example", "https://admin.example"] }, (req, res) => res.end("ok"));',
+        'exports.closed = onRequest({ cors: false }, (req, res) => res.end("closed"));',
+        "",
+      ].join("\n"),
+    );
+    const probeScript = join(fnProject, "probe.mjs");
+    writeFileSync(
+      probeScript,
+      [
+        'import { readFileSync } from "node:fs";',
+        'const expectLocal = process.env.EXPECT_LOCAL === "1";',
+        'const ready = JSON.parse(readFileSync(process.env.READY_FILE, "utf8"));',
+        'const base = `${ready.functionsUrl.replace(/\\/$/, "")}/demo-cors/us-central1`;',
+        'const check = async (path, origin, want) => {',
+        '  const res = await fetch(`${base}/${path}`, { headers: { Origin: origin } });',
+        '  const got = res.headers.get("access-control-allow-origin");',
+        '  if (got !== want) throw new Error(`${path} ${origin}: expected ACAO=${want}, got ${got}`);',
+        '};',
+        'await check("probe", "http://localhost:3000", expectLocal ? "http://localhost:3000" : null);',
+        'await check("probe", "https://prod.example", "https://prod.example");',
+        'await check("probe", "https://evil.example.com", null);',
+        'await check("closed", "http://localhost:3000", null);',
+        "",
+      ].join("\n"),
+    );
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.FIREEMU_RUNNER_NODE;
+    delete cleanEnv.FIREEMU_RUNNER_SCRIPT;
+    delete cleanEnv.FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS;
+    for (const allow of [false, true]) {
+      const cfg = join(fnProject, allow ? "allow.toml" : "default.toml");
+      const readyPath = join(fnProject, allow ? "allow.ready.json" : "default.ready.json");
+      writeFileSync(
+        cfg,
+        `schemaVersion = 1\nprofile = "strict"\n[functions]\nsource = "functions"\n${allow ? "allowLocalhostOrigins = true\n" : ""}`,
+      );
+      const r = run(
+        process.execPath,
+        [
+          launcher,
+          "exec",
+          "--only",
+          "functions",
+          "--project",
+          "demo-cors",
+          "--config",
+          cfg,
+          "--ready-file",
+          readyPath,
+          "--http-port",
+          "0",
+          "--firestore-port",
+          "0",
+          "--functions-port",
+          "0",
+          "--tasks-port",
+          "0",
+          "--hub-port",
+          "0",
+          "--ui-port",
+          "0",
+          "--",
+          process.execPath,
+          probeScript,
+        ],
+        {
+          cwd: fnProject,
+          env: { ...cleanEnv, EXPECT_LOCAL: allow ? "1" : "0", READY_FILE: readyPath },
+          timeout: 60_000,
+        },
+      );
+      const combined = `${r.stdout}${r.stderr}`;
+      const noteCount = combined.split("note: strict profile did not grant CORS").length - 1;
+      if (noteCount !== (allow ? 0 : 1)) {
+        throw new Error(`allow=${allow}: expected ${allow ? 0 : 1} CORS refusal note(s), got ${noteCount}\n${combined}`);
+      }
+    }
+  });
+}
+
 step("the same installation works through a symlink to the project", () => {
   const link = join(base, "link");
   symlinkSync(project, link, "dir");

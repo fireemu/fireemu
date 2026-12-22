@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-23
+
+### Fixed
+
+- Cloud Functions (`strict` CORS): wire `functions.allowLocalhostOrigins` / `FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS` and the one-time `stderr` loopback CORS refusal hint into the shipped Node runner (`tools/runner-node/index.mjs`, covering both CommonJS and ESM `onRequest` and `onCall` handlers while preserving `cors: false`), and add end-to-end verification against the installed npm package in `npm/scripts/verify-install.mjs` and both Node runners in `engine/test/differential/functions_cors.py`.
+
 ## [1.0.0] - 2026-12-23
 
 First general-availability release of the single-binary C11 engine (replacing the 0.x Rust implementation, which remains archived on the `legacy/rust-v0` branch). Includes all additions and fixes from `1.0.0-rc.1` through `1.0.0-rc.9`, plus the changes below.
