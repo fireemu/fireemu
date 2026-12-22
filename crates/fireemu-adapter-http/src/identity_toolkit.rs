@@ -3887,7 +3887,10 @@ fn emulator_creates_named_tenant(
     }
     let (path, query) = (request.path, request.query);
     let reading = query_reads_tenant(state, resolution, path);
-    let project = request_project(state, reading, path, query)?;
+    let project = match route_project {
+        Some(id) => id.to_owned(),
+        None => request_project(state, reading, path, query)?,
+    };
     let selectors = query_selectors_reading(query, reading);
     // A request the daemon serves from another project's store than its own project (chosen by
     // the store selection itself, not by a copy of its rules) makes nothing here and is admitted
@@ -4367,7 +4370,20 @@ fn handle_with_policy_inner(
     };
     // Whether the caller identified itself with an API key; its validity is checked when the
     // store is selected.
-    let resolution = routes::resolve(method, path);
+    let mut resolution = routes::resolve(method, path);
+    let account_path;
+    let mut path_target = None;
+    if state.allow_routed_projects && matches!(resolution, routes::Resolution::NotFound) {
+        if let Some((project, action)) = path
+            .strip_prefix("/identitytoolkit.googleapis.com/v1/projects/")
+            .and_then(|rest| rest.split_once("/accounts:"))
+            .filter(|(p, _)| !p.is_empty() && !p.contains('/'))
+        {
+            account_path = format!("/identitytoolkit.googleapis.com/v1/accounts:{action}");
+            resolution = routes::resolve(method, &account_path);
+            path_target = Some(project);
+        }
+    }
     let selectors = query_selectors_reading(query, query_reads_tenant(state, resolution, path));
     let key = selectors.as_ref().ok().and_then(|(key, _)| key.as_deref());
     let api_key = key.is_some();
@@ -4385,6 +4401,35 @@ fn handle_with_policy_inner(
     }
     if let Err(response) = declared_api_key_check(state, key, path) {
         return response;
+    }
+    if state.allow_routed_projects && method == "POST" {
+        if let routes::Resolution::Matched {
+            route,
+            ref mut project,
+            ..
+        } = resolution
+        {
+            if route.class == routes::RouteClass::EndUser
+                && (path_target.is_some()
+                    || path.starts_with("/identitytoolkit.googleapis.com/v1/accounts:"))
+            {
+                let target = str_field(body, "targetProjectId")
+                    .filter(|id| !id.is_empty())
+                    .or(path_target);
+                if let Some(id) = target {
+                    if headers.authorization.as_deref() != Some(OWNER_CREDENTIAL) {
+                        return error(400,"INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.");
+                    }
+                    if let Err(response) = admin_request_guard(headers, method, api_key) {
+                        return response;
+                    }
+                    if fireemu_core_types::ids::ProjectId::try_new(id.to_owned()).is_err() {
+                        return error(400, "INVALID_PROJECT_ID");
+                    }
+                    *project = Some(id);
+                }
+            }
+        }
     }
     // Production's reading of the tenant a request names (strict profile).
     let routing = RoutingIdToken::default();
@@ -9787,7 +9832,10 @@ fn select_store(
         // Strict: on the project path an Admin lookup takes the body's tenantId as its scope
         // (selection#admin-lookup-a1-body-tenant), and a session cookie is minted in the
         // tenant of the ID token it is given (credentials#cookie-in-project).
-        let body_scoped = query_body_scope
+        let targeted = state.allow_routed_projects
+            && matches!(resolution, routes::Resolution::Matched {route,..} if route.class == routes::RouteClass::EndUser);
+        let body_scoped = targeted
+            || query_body_scope
             || (strict && handler == Some(routes::Handler::AdminLookup))
             || (!strict && handler.is_some_and(official_admin_account_handler));
         // The token is the third source of the target tenant after the path and the body
@@ -9813,6 +9861,24 @@ fn select_store(
                 return Err(error(404, "TENANT_NOT_FOUND"));
             };
             return Ok(store);
+        }
+        if targeted {
+            if let Some(store) = registry
+                .store_for(project)
+                .or_else(|| registry.routed_store_for(project))
+            {
+                return Ok(store);
+            }
+            let candidate = registry
+                .routed_candidate(project)
+                .ok_or_else(|| error(400, "INVALID_PROJECT_ID"))?;
+            return match registry.install_routed(project, Arc::new(Mutex::new(candidate))) {
+                RoutedStoreInstall::Installed(store) | RoutedStoreInstall::Existing(store) => {
+                    Ok(store)
+                }
+                RoutedStoreInstall::Capacity => Err(error(429, "RESOURCE_EXHAUSTED")),
+                _ => Err(error(400, "INVALID_PROJECT_ID")),
+            };
         }
         return Ok(registry
             .store_for(project)
@@ -16801,6 +16867,56 @@ mod tests {
                 response.body
             );
         }
+    }
+
+    #[test]
+    fn emulator_account_target_selects_issuer_and_store() {
+        let mut state = apple_alias_state(false);
+        state.allow_routed_projects = true;
+        let owner = RequestHeaders {
+            authorization: Some(OWNER_CREDENTIAL.into()),
+            ..Default::default()
+        };
+        let body = json!({"targetProjectId":"demo-other","email":"dog@example.com","password":"password123","returnSecureToken":true});
+        let post = |action: &str, headers: &RequestHeaders| {
+            handle_with(
+                &state,
+                "POST",
+                &format!("/identitytoolkit.googleapis.com/v1/accounts:{action}?key=fake"),
+                headers,
+                &body,
+            )
+        };
+        assert_eq!(post("signUp", &RequestHeaders::default()).status, 400);
+        for action in ["signUp", "signInWithPassword"] {
+            let result = post(action, &owner);
+            assert_eq!(result.status, 200, "{}", result.body);
+            let claims = parse_idp_claims(result.body["idToken"].as_str().unwrap()).unwrap();
+            assert_eq!(claims["aud"], "demo-other");
+            assert_eq!(claims["iss"], "https://securetoken.google.com/demo-other");
+        }
+        let mut credentials = body.clone();
+        credentials
+            .as_object_mut()
+            .unwrap()
+            .remove("targetProjectId");
+        let result = handle_with(&state,"POST","/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:signInWithPassword?key=fake",&owner,&credentials);
+        assert_eq!(result.status, 200, "{}", result.body);
+        assert_eq!(
+            parse_idp_claims(result.body["idToken"].as_str().unwrap()).unwrap()["aud"],
+            "demo-other"
+        );
+        assert_ne!(
+            handle_with(
+                &state,
+                "POST",
+                "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake",
+                &owner,
+                &credentials
+            )
+            .status,
+            200
+        );
     }
 
     fn apple_alias_state(strict: bool) -> AuthState {

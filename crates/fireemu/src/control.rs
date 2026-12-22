@@ -702,13 +702,16 @@ pub fn parse_indexes_with_notes(
     checks: IndexFileChecks,
 ) -> Result<(IndexSet, Vec<String>), String> {
     let json: Value = serde_json::from_str(text).map_err(|e| format!("{path}: {e}"))?;
+    let limit = fireemu_core_firestore::index::MAX_CONFIG_INDEX_ENTRIES;
     for key in ["indexes", "fieldOverrides"] {
         if json
             .get(key)
             .and_then(Value::as_array)
-            .is_some_and(|items| items.len() > 200)
+            .is_some_and(|items| items.len() > limit)
         {
-            return Err(format!("{path}: {key} exceeds the 200 configuration limit for the supported billing-disabled plan"));
+            return Err(format!(
+                "{path}: {key} exceeds the {limit} configuration limit"
+            ));
         }
     }
     let mut set = IndexSet::default();
@@ -754,7 +757,7 @@ pub fn parse_indexes_with_notes(
             .map(|field| parse_index_field(field, checks))
             .collect::<Result<Vec<_>, _>>()?;
         // A search index serves only search queries, so it never satisfies or changes an
-        // ordinary query's index requirement. The 200-entry cap above still counts it.
+        // ordinary query's index requirement. The configuration limit above still counts it.
         let Some(fields) = fields.into_iter().collect::<Option<Vec<_>>>() else {
             CollectionId::try_new(collection).map_err(|e| e.to_string())?;
             search_indexes += 1;
@@ -1184,19 +1187,25 @@ mod tests {
 
     #[test]
     fn index_configuration_limits_are_inclusive() {
-        let index =
-            json!({"collectionGroup":"tasks", "fields":[{"fieldPath":"a", "order":"ASCENDING"}]});
-        for count in [200, 201] {
-            let config = json!({"indexes": vec![index.clone(); count]});
-            assert_eq!(
-                parse_indexes("test", &config.to_string(), IndexFileChecks::Emulator).is_ok(),
-                count == 200
-            );
-            let config = json!({"fieldOverrides": vec![json!({"collectionGroup":"tasks", "fieldPath":"a", "indexes":[]}); count]});
-            assert_eq!(
-                parse_indexes("test", &config.to_string(), IndexFileChecks::Emulator).is_ok(),
-                count == 200
-            );
+        for checks in [IndexFileChecks::Emulator, IndexFileChecks::Deploy] {
+            for count in [200, 201, 210, 8_192, 8_193] {
+                let indexes = (0..count).map(|i| json!({"collectionGroup":format!("tasks{i}"), "fields":[{"fieldPath":"a","order":"ASCENDING"},{"fieldPath":"b","order":"DESCENDING"}]})).collect::<Vec<_>>();
+                assert_eq!(
+                    parse_indexes("test", &json!({"indexes":indexes}).to_string(), checks).is_ok(),
+                    count <= 8_192
+                );
+                let overrides =
+                    vec![json!({"collectionGroup":"tasks","fieldPath":"a","indexes":[]}); count];
+                assert_eq!(
+                    parse_indexes(
+                        "test",
+                        &json!({"fieldOverrides":overrides}).to_string(),
+                        checks
+                    )
+                    .is_ok(),
+                    count <= 8_192
+                );
+            }
         }
         for count in [100, 101] {
             let fields = (0..count)

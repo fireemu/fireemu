@@ -723,7 +723,7 @@ impl Firestore for GatewayService {
         if let Some(rules) = &self.rules {
             rules.require_owner(
                 &caller.principal,
-                crate::rules::database_id_of(&request.get_ref().database),
+                &request.get_ref().database,
                 "ExecutePipeline",
             )?;
         }
@@ -1181,7 +1181,7 @@ impl Firestore for GatewayService {
             if let Some(rules) = &self.rules {
                 rules.require_owner(
                     &caller.principal,
-                    crate::rules::database_id_of(&request.get_ref().parent),
+                    &request.get_ref().parent,
                     "PartitionQuery",
                 )?;
             }
@@ -1236,7 +1236,7 @@ impl Firestore for GatewayService {
                 // Collection enumeration has no rules equivalent: admin-only under rules.
                 rules.require_owner(
                     &caller.principal,
-                    crate::rules::database_id_of(&request.get_ref().parent),
+                    &request.get_ref().parent,
                     "ListCollectionIds",
                 )?;
             }
@@ -1265,7 +1265,7 @@ impl Firestore for GatewayService {
             if let Some(rules) = &self.rules {
                 rules.require_owner(
                     &caller.principal,
-                    crate::rules::database_id_of(&request.get_ref().database),
+                    &request.get_ref().database,
                     "BatchWrite",
                 )?;
             }

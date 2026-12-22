@@ -77,6 +77,7 @@ fn state(acceptance: TokenAcceptance, keys: Option<&[&str]>) -> StorageState {
         caller_times: fireemu_adapter_http::CallerTimes::default(),
         token_acceptance: acceptance,
         allow_unsigned_id_tokens: acceptance == TokenAcceptance::EmulatorMock,
+        allow_cross_project_id_tokens: false,
         control_token: Some("storage-test-control-token".to_owned()),
     };
     if let Some(files) = keys {

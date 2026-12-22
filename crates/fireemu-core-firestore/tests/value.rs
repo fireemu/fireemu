@@ -316,3 +316,60 @@ fn geopoint_order_treats_signed_zero_as_equal_on_both_axes() {
     }
     assert!(GeoPoint::new(-0.0, 1.0).unwrap() > GeoPoint::new(0.0, 0.0).unwrap());
 }
+
+#[test]
+fn reference_numeric_id_sentinels_order_before_string_segments() {
+    use fireemu_core_firestore::path::DocumentPath;
+    use fireemu_core_types::ids::{DatabaseId, ProjectId};
+
+    let prefix = "projects/p/databases/(default)/documents/items";
+    let ordered_ids = [
+        "__id-9223372036854775808__",
+        "__id-10__",
+        "__id-2__",
+        "__id0__",
+        "__id2__",
+        "__id10__",
+        "__id9223372036854775807__",
+        "0doc",
+        "9doc",
+        "Adoc",
+        "Zdoc",
+        "__id+1__",
+        "__id-0__",
+        "__id00__",
+        "__id9223372036854775808__",
+        "_doc",
+        "adoc",
+        "zdoc",
+    ];
+    let refs: Vec<Value> = ordered_ids
+        .iter()
+        .map(|id| Value::Reference(format!("{prefix}/{id}")))
+        .collect();
+    for (i, a) in refs.iter().enumerate() {
+        for (j, b) in refs.iter().enumerate() {
+            assert_eq!(
+                a.canonical_cmp(b),
+                i.cmp(&j),
+                "{} vs {}",
+                ordered_ids[i],
+                ordered_ids[j]
+            );
+        }
+    }
+
+    // Verify DocumentPath::cmp_reference agrees with Value::Reference ordering for the
+    // recursiveDelete lower-bound sentinel across digit, uppercase, underscore, and lowercase IDs.
+    let project = ProjectId::try_new("p").unwrap();
+    let database = DatabaseId::default_database();
+    let min_sentinel = format!("{prefix}/__id-9223372036854775808__");
+    for doc_id in ["0doc", "9doc", "Adoc", "Zdoc", "_doc", "adoc", "zdoc"] {
+        let path = DocumentPath::parse(&project, &database, &format!("items/{doc_id}")).unwrap();
+        assert_eq!(
+            path.cmp_reference(&min_sentinel),
+            Ordering::Greater,
+            "{doc_id} must sort after {min_sentinel}"
+        );
+    }
+}

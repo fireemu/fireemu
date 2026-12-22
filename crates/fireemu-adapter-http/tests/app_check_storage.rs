@@ -71,6 +71,7 @@ fn harness_with(mode: BaselineMode, server_requests: StorageServerRequests) -> H
         caller_times: fireemu_adapter_http::CallerTimes::default(),
         token_acceptance: fireemu_core_auth::jwt::TokenAcceptance::default(),
         allow_unsigned_id_tokens: false,
+        allow_cross_project_id_tokens: false,
         control_token: None,
     };
     Harness {

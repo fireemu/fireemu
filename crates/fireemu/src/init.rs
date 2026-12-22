@@ -225,6 +225,7 @@ fn reference_document(is_toml: bool) -> String {
                 // An opt-in for official-emulator parity; listing it as active would turn it into an
                 // explicit choice in every generated file.
                 | "auth.requireClientApiKey"
+                | "auth.allowCrossProjectIdTokens"
         );
         let no_effect = crate::config::NO_EFFECT_KEYS.contains(&path.as_str());
         let inherited = sections.last().expect("section").1;

@@ -1054,6 +1054,8 @@ pub struct RuntimeConfig {
     /// (`firestore.enforceLimits`; profile default). When it does not, each violation is
     /// reported as an `FS_LIMIT_OBSERVED:<id>` warning and the query runs.
     pub enforce_limits: bool,
+    /// Billing profile for plan-dependent Firestore limits.
+    pub firestore_plan: fireemu_core_limits::plan::FirestorePlanProfile,
     /// How a caller's ID token is verified on the Firestore, Storage and Realtime Database Rules surfaces
     /// (profile-derived; there is no key of its own).
     pub token_acceptance: TokenAcceptance,
@@ -1422,6 +1424,11 @@ pub struct RuntimeConfig {
     /// tokens are verified as before, and a session that signs its own tokens
     /// (`auth.idTokenSigning: session-rsa`) admits no unsigned token.
     pub auth_allow_unsigned_id_tokens: bool,
+    /// Allow ID tokens whose `aud` names another project on Firestore, Storage and Realtime
+    /// Database Security Rules surfaces (`auth.allowCrossProjectIdTokens`, default false).
+    /// Signature, issuer-audience match, expiry and revocation are still verified against the
+    /// token's own `aud` project.
+    pub auth_allow_cross_project_id_tokens: bool,
     /// OIDC issuers whose signed ID tokens the strict profile verifies, each with its public
     /// JWK set (`auth.idpSigners`, AUTH-FEDERATION owner decision O4). No key is fetched from
     /// an issuer; without an entry, strict refuses the issuer's sign-ins.
@@ -2051,6 +2058,7 @@ impl Default for RuntimeConfig {
             firestore_location: "nam5".to_owned(),
             firestore_missing_indexes: profile.missing_indexes(),
             enforce_limits: profile.enforce_limits(),
+            firestore_plan: fireemu_core_limits::plan::FirestorePlanProfile::default(),
             production_exact: false,
             development_defaults: Vec::new(),
             token_acceptance: profile.token_acceptance(),
@@ -2187,6 +2195,7 @@ impl Default for RuntimeConfig {
             auth_allow_unsigned_custom_tokens: true,
             auth_tenant_id_format: fireemu_adapter_http::identity_toolkit::TenantIdFormat::Readable,
             auth_allow_unsigned_id_tokens: true,
+            auth_allow_cross_project_id_tokens: false,
             auth_custom_token_signers: None,
             auth_idp_signers: None,
             auth_idp_assertions: IdpAssertionMode::Fixture,
@@ -2572,6 +2581,7 @@ pub const NOT_SECRET_CONFIG_KEYS: &[(&str, &str)] = &[
     ("storage.signedUrlKeys", "paths to public verification keys"),
     ("auth.allowUnsignedCustomTokens", "boolean switch"),
     ("auth.allowUnsignedIdTokens", "boolean switch"),
+    ("auth.allowCrossProjectIdTokens", "boolean switch"),
     ("auth.idTokenSigning", "signing mode name"),
     ("auth.forwardInboundCredentials", "boolean switch"),
     ("auth.requireClientApiKey", "boolean switch"),
@@ -2674,7 +2684,7 @@ impl RuntimeConfig {
             "limits.warningThresholds" | "limits.warningsAsErrors" => Some(json!([])),
             "limits.perLimitWarningThresholds" => Some(json!({})),
             "limits.quotaAccounting" => Some(json!("off")),
-            "limits.firestorePlan.billingEnabled" => Some(json!(false)),
+            "limits.firestorePlan.billingEnabled" => Some(json!(self.firestore_plan.billing_enabled)),
             "limits.firestorePlan.compositeIndexLimitOverride" | "limits.firestorePlan.singleFieldConfigLimitOverride" | "limits.firestorePlan.enterpriseIndexLimitOverride" => Some(Value::Null),
             "firestore.pipeline.unknownStagePolicy" => Some(json!("reject")),
             "firestore.pipeline.writeStagePolicy" => Some(json!("reject-unimplemented")),
@@ -2773,6 +2783,7 @@ impl RuntimeConfig {
             "auth.idTokenSigning" => Some(json!(match self.id_token_signing { fireemu_core_auth::jwt::SigningMode::UnsignedEmulator => "unsigned-emulator", fireemu_core_auth::jwt::SigningMode::SessionRsa => "session-rsa" })),
             "auth.apiKeys" => Some(json!(self.auth_api_keys)),
             "auth.requireClientApiKey" => Some(json!(self.auth_require_client_api_key)),
+            "auth.allowCrossProjectIdTokens" => Some(json!(self.auth_allow_cross_project_id_tokens)),
             "auth.customTokenSigners" => Some(json!(self.auth_custom_token_signers)),
             "auth.idpSigners" => Some(json!(self.auth_idp_signers)),
             "auth.authorizedDomains" => Some(json!(self.auth_authorized_domains)),
@@ -2895,7 +2906,7 @@ pub(crate) const FUNCTIONS_KEYS: [&str; 12] = [
 ];
 
 /// The keys of the `auth` section (spec/config/fireemu.schema.json).
-pub(crate) const AUTH_KEYS: [&str; 29] = [
+pub(crate) const AUTH_KEYS: [&str; 30] = [
     "enabled",
     "apiKeys",
     "requireClientApiKey",
@@ -2904,6 +2915,7 @@ pub(crate) const AUTH_KEYS: [&str; 29] = [
     "customTokenSigners",
     "allowUnsignedCustomTokens",
     "allowUnsignedIdTokens",
+    "allowCrossProjectIdTokens",
     "idpSigners",
     "idpAssertions",
     "providers",
@@ -3833,7 +3845,7 @@ impl RuntimeConfig {
         }
     }
 
-    fn parse_firestore_plan(limits: &Map<String, Value>) -> Result<(), ConfigError> {
+    fn parse_firestore_plan(&mut self, limits: &Map<String, Value>) -> Result<(), ConfigError> {
         let Some(value) = limits.get("firestorePlan") else {
             return Ok(());
         };
@@ -3848,14 +3860,9 @@ impl RuntimeConfig {
             }
         }
         if let Some(value) = plan.get("billingEnabled") {
-            let enabled = value.as_bool().ok_or_else(|| {
+            self.firestore_plan.billing_enabled = value.as_bool().ok_or_else(|| {
                 ConfigError("limits.firestorePlan.billingEnabled must be a boolean".to_owned())
             })?;
-            if enabled {
-                return Err(ConfigError(
-                    "limits.firestorePlan.billingEnabled is not implemented; use false".to_owned(),
-                ));
-            }
         }
         for key in FIRESTORE_PLAN_OVERRIDE_KEYS {
             let Some(value) = plan.get(key) else {
@@ -3922,7 +3929,7 @@ impl RuntimeConfig {
         Ok(())
     }
 
-    fn parse_limits(limits: &Value) -> Result<(), ConfigError> {
+    fn parse_limits(&mut self, limits: &Value) -> Result<(), ConfigError> {
         let limits = limits
             .as_object()
             .ok_or_else(|| ConfigError("limits must be an object".to_owned()))?;
@@ -3944,7 +3951,7 @@ impl RuntimeConfig {
         Self::parse_per_limit_warning_thresholds(limits)?;
         Self::parse_warnings_as_errors(limits)?;
         Self::parse_quota_accounting(limits)?;
-        Self::parse_firestore_plan(limits)
+        self.parse_firestore_plan(limits)
     }
 
     /// Applies the parts of a `firebase.json` the daemon can honour. Paths are relative to
@@ -6483,7 +6490,7 @@ impl RuntimeConfig {
             cfg.set_production_exact(exact);
         }
         if let Some(limits) = obj.get("limits") {
-            Self::parse_limits(limits)?;
+            cfg.parse_limits(limits)?;
         }
         if let Some(bind) = obj.get("bind").and_then(Value::as_str) {
             loopback_host(bind, "bind")?;
@@ -6910,6 +6917,11 @@ impl RuntimeConfig {
             if let Some(value) = auth.get("allowUnsignedIdTokens") {
                 cfg.auth_allow_unsigned_id_tokens = value.as_bool().ok_or_else(|| {
                     ConfigError("auth.allowUnsignedIdTokens must be a boolean".to_owned())
+                })?;
+            }
+            if let Some(value) = auth.get("allowCrossProjectIdTokens") {
+                cfg.auth_allow_cross_project_id_tokens = value.as_bool().ok_or_else(|| {
+                    ConfigError("auth.allowCrossProjectIdTokens must be a boolean".to_owned())
                 })?;
             }
             if let Some(signers) = auth.get("customTokenSigners") {
@@ -7476,6 +7488,7 @@ mod tests {
             ("auth.requireClientApiKey", json!(false), "default"),
             ("auth.allowUnsignedCustomTokens", json!(true), "default"),
             ("auth.allowUnsignedIdTokens", json!(true), "default"),
+            ("auth.allowCrossProjectIdTokens", json!(false), "default"),
             ("auth.customTokenSigners", json!(null), "unset"),
             ("auth.providers.oidc", json!(null), "unset"),
             ("auth.providers.saml", json!(null), "unset"),
@@ -8134,6 +8147,10 @@ mod tests {
                 (
                     "auth.allowUnsignedIdTokens",
                     json!(cfg.auth_allow_unsigned_id_tokens),
+                ),
+                (
+                    "auth.allowCrossProjectIdTokens",
+                    json!(cfg.auth_allow_cross_project_id_tokens),
                 ),
                 ("auth.totp.revealCodes", json!(cfg.auth_totp_reveal_codes)),
                 (
@@ -9918,6 +9935,30 @@ mod tests {
     }
 
     #[test]
+    fn billing_plan_is_reported_for_both_boolean_values() {
+        for enabled in [false, true] {
+            let input = json!({"schemaVersion": 1, "limits": {"firestorePlan": {"billingEnabled": enabled}}});
+            let cfg = RuntimeConfig::from_json(&input).unwrap();
+            let rows = cfg.config_show(&input);
+            let row = rows
+                .iter()
+                .find(|row| row["key"] == "limits.firestorePlan.billingEnabled")
+                .unwrap();
+            assert_eq!(row["value"], enabled);
+            assert_eq!(row["source"], "explicit");
+        }
+    }
+
+    #[test]
+    fn firebase_json_accepts_default_and_one_hundred_named_databases() {
+        let mut entries = vec![json!({"database": "(default)"})];
+        entries.extend((0..100).map(|i| json!({"database": format!("database-{i}")})));
+        let cfg = layered(&json!({"firestore": entries}));
+        assert_eq!(cfg.firestore_databases.len(), 101);
+        assert!(cfg.firestore_databases.contains_key("database-99"));
+    }
+
+    #[test]
     fn unsupported_limits_values_are_rejected_with_their_paths() {
         let cases = [
             (json!({"enforcement": "strict"}), "limits.enforcement"),
@@ -9940,10 +9981,6 @@ mod tests {
             (
                 json!({"quotaAccounting": "observe"}),
                 "limits.quotaAccounting",
-            ),
-            (
-                json!({"firestorePlan": {"billingEnabled": true}}),
-                "limits.firestorePlan.billingEnabled",
             ),
             (
                 json!({"firestorePlan": {"compositeIndexLimitOverride": 100}}),

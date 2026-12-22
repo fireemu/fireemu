@@ -163,6 +163,31 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 - On Windows, `emulators:export` fails closed in this release candidate. Use macOS or Linux to export emulator data.
 
+## [0.80.8] - 2026-12-22
+
+### Added
+
+- Add opt-in `auth.allowCrossProjectIdTokens` (`fireemu.toml`) and `FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS=true` (default `false`) to allow ID tokens whose `aud` names another project on Firestore, Cloud Storage, and Realtime Database Security Rules surfaces under `strict` while still verifying signature, issuer-audience consistency, expiry, and revocation against the token's own `aud` project.
+
+### Fixed
+
+- Firestore reference ordering: canonical `__id<i64>__` numeric ID sentinel segments now sort before all string document IDs in signed `i64` order (`cmp_reference`, `DocumentPath::cmp_reference`, `DocumentPath::cmp_resource_name`), fixing Admin SDK `recursiveDelete()` collection scans so documents starting with digits or uppercase letters are not skipped.
+
+## [0.80.7] - 2026-12-21
+
+### Fixed
+
+- Clear per-project `(default)` Firestore Security Rules overrides when `PUT /v1/rules` or `DELETE /v1/rules` updates or removes the default release, ensuring deleted releases refuse client requests with `PERMISSION_DENIED` under the `strict` profile.
+- Raise remaining Spark-tier hardcoded 200 limits to 8,192 for `firestore.indexes.json` `fieldOverrides`, Firestore Admin API `CreateIndex`, and Enterprise `textIndexes`, and accept `limits.firestorePlan.billingEnabled = true` in configuration.
+
+## [0.80.6] - 2026-12-21
+
+### Fixed
+
+- Raise the `firestore.indexes.json` composite index limit from 200 to 8,192 in both `emulator` and `strict` profiles so Blaze-plan projects with more than 200 composite indexes start cleanly.
+- Isolate Firestore Security Rules per `(project, database)` when loaded via `/emulator/v1/projects/{project}...:securityRules`, and align Auth ID token `aud`/`iss` with the targeted project store under the `emulator` profile.
+- Suppress dispatch of queued Functions background events while `disableBackgroundTriggers` is active and wake dispatch when re-enabled.
+
 ## [0.80.5] - 2026-12-17
 
 ### Fixed

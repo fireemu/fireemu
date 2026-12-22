@@ -898,7 +898,7 @@ fn delete_database(
             state.local.delete_database(project, database);
             // A database created again under the id starts without the rules set for this one.
             if let Some(rules) = &state.rules {
-                rules.forget_database_rules(database);
+                rules.forget_database_rules(&format!("projects/{project}/databases/{database}"));
             }
             admin.indexes().drop_database(project, database);
             admin.fields().forget(|p, d| p == project && d == database);

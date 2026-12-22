@@ -254,18 +254,70 @@ impl DocumentPath {
     }
 
     /// Orders two paths the way their resource names order as document references
-    /// (segment-wise byte order), without allocating either name.
+    /// (segment-wise, with canonical `__id<i64>__` numeric IDs before string segments),
+    /// without allocating either name.
     #[must_use]
     pub fn cmp_resource_name(&self, other: &Self) -> core::cmp::Ordering {
-        self.resource_name_segments()
-            .cmp(other.resource_name_segments())
+        cmp_reference_segments(
+            self.resource_name_segments(),
+            other.resource_name_segments(),
+        )
     }
 
     /// Orders this path against a reference value (`name`), without allocating this path's
     /// resource name.
     #[must_use]
     pub fn cmp_reference(&self, name: &str) -> core::cmp::Ordering {
-        self.resource_name_segments().cmp(name.split('/'))
+        cmp_reference_segments(self.resource_name_segments(), name.split('/'))
+    }
+}
+
+/// Parses a Firestore numeric document ID sentinel (`__id<i64>__`), requiring canonical
+/// base-10 formatting (no `+`, no `-0`, and no leading zeros except `"0"`).
+#[must_use]
+pub(crate) fn parse_numeric_id_segment(segment: &str) -> Option<i64> {
+    let bytes = segment.as_bytes();
+    if bytes.len() <= 6 || !bytes.starts_with(b"__id") || !bytes.ends_with(b"__") {
+        return None;
+    }
+    let digits = &segment[4..segment.len() - 2];
+    match digits.as_bytes() {
+        [b'0'] => Some(0),
+        [] | [b'+' | b'0', ..] | [b'-', b'0', ..] => None,
+        _ => digits.parse::<i64>().ok(),
+    }
+}
+
+/// Orders two Firestore reference path segments: canonical `__id<i64>__` numeric IDs sort
+/// before all string segments in signed `i64` order; string segments sort in byte order.
+#[must_use]
+pub(crate) fn cmp_reference_segment(a: &str, b: &str) -> core::cmp::Ordering {
+    match (parse_numeric_id_segment(a), parse_numeric_id_segment(b)) {
+        (Some(na), Some(nb)) => na.cmp(&nb),
+        (Some(_), None) => core::cmp::Ordering::Less,
+        (None, Some(_)) => core::cmp::Ordering::Greater,
+        (None, None) => a.as_bytes().cmp(b.as_bytes()),
+    }
+}
+
+/// Orders two iterators of Firestore reference path segments.
+#[must_use]
+pub(crate) fn cmp_reference_segments<'a>(
+    mut a: impl Iterator<Item = &'a str>,
+    mut b: impl Iterator<Item = &'a str>,
+) -> core::cmp::Ordering {
+    loop {
+        match (a.next(), b.next()) {
+            (Some(sa), Some(sb)) => {
+                let ord = cmp_reference_segment(sa, sb);
+                if ord != core::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return core::cmp::Ordering::Equal,
+            (None, Some(_)) => return core::cmp::Ordering::Less,
+            (Some(_), None) => return core::cmp::Ordering::Greater,
+        }
     }
 }
 

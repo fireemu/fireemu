@@ -434,6 +434,7 @@ fn state_with(rules: Option<&str>, token_acceptance: TokenAcceptance) -> Storage
         caller_times: fireemu_adapter_http::CallerTimes::default(),
         token_acceptance,
         allow_unsigned_id_tokens: token_acceptance == TokenAcceptance::EmulatorMock,
+        allow_cross_project_id_tokens: false,
         control_token: Some(CONTROL_TOKEN.to_owned()),
     }
 }

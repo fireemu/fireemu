@@ -380,8 +380,9 @@ fn cmp_int_double(i: i64, d: f64) -> Ordering {
 }
 
 fn cmp_reference(a: &str, b: &str) -> Ordering {
-    // References order by path segments; segment-wise byte order.
-    a.split('/').cmp(b.split('/'))
+    // References order by path segments: canonical `__id<i64>__` numeric IDs sort
+    // before all string segments in signed `i64` order; string segments sort in byte order.
+    crate::path::cmp_reference_segments(a.split('/'), b.split('/'))
 }
 
 fn cmp_slices(a: &[Value], b: &[Value]) -> Ordering {

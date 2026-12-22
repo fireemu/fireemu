@@ -55,6 +55,7 @@ fn state(profile: &str) -> StorageState {
         caller_times: fireemu_adapter_http::CallerTimes::default(),
         token_acceptance,
         allow_unsigned_id_tokens: false,
+        allow_cross_project_id_tokens: false,
         control_token: None,
     }
 }

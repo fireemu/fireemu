@@ -12,8 +12,8 @@ use fireemu_core_types::ids::CollectionId;
 
 /// Maximum indexed fields per text index (Enterprise limit placeholder; conformance item).
 pub const MAX_FIELDS_PER_INDEX: usize = 25;
-/// Maximum text indexes per database (Enterprise limit placeholder; conformance item).
-pub const MAX_TEXT_INDEXES: usize = 200;
+/// Maximum text indexes per database.
+pub const MAX_TEXT_INDEXES: usize = crate::index::MAX_CONFIG_INDEX_ENTRIES;
 
 /// Tokenization type (initial support: `TOKENIZED`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -825,6 +825,23 @@ mod generation_properties {
             ),
             state: TextIndexState::Creating,
         }
+    }
+
+    #[test]
+    fn text_index_capacity_is_inclusive() {
+        let mut catalog = TextIndexSet::default();
+        for i in 0..8_192 {
+            catalog
+                .add(TextIndexDefinition {
+                    id: format!("index-{i}"),
+                    ..definition()
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            catalog.add(definition()),
+            Err(TextIndexError::TooManyIndexes)
+        ));
     }
 
     proptest::proptest! {

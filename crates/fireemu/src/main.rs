@@ -2824,6 +2824,20 @@ fn parse_options(
     let origin = discover_project_config(&mut raw)?;
     let (mut cfg, project_root, sources) =
         load_project_config(&raw, &only).map_err(note_discovered(&origin))?;
+    if let Ok(raw_env) = std::env::var("FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS") {
+        let trimmed = raw_env.trim();
+        if !trimmed.is_empty() {
+            cfg.auth_allow_cross_project_id_tokens = match trimmed.to_ascii_lowercase().as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => {
+                    return Err(CliError::refused(format!(
+                        "FIREEMU_AUTH_ALLOW_CROSS_PROJECT_ID_TOKENS must be true/false/1/0, got {trimmed:?}"
+                    )));
+                }
+            };
+        }
+    }
     let config_origin = config_origin_line(&origin, &sources);
     let rc = if matches!(origin, ConfigOrigin::Discovered(_)) {
         discovered_firebaserc(&project_root).map_err(note_discovered(&origin))?
@@ -4372,6 +4386,7 @@ fn storage_state(
         caller_times: cfg.caller_times,
         token_acceptance: cfg.token_acceptance,
         allow_unsigned_id_tokens: cfg.auth_allow_unsigned_id_tokens,
+        allow_cross_project_id_tokens: cfg.auth_allow_cross_project_id_tokens,
         control_token: Some(control_token),
     });
     {

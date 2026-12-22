@@ -259,9 +259,7 @@ fn create_index(
         );
     }
     let operation = super::operations::reserve_id(state, project, database);
-    // The index file's indexes and the ones created here count together, checked where
-    // the index is inserted. The code and text are UNRECORDED: the limit is the
-    // documented 200 of a billing-disabled plan.
+    // Check the combined count at insertion so concurrent creates share the same capacity.
     match registry.create_within(
         project,
         database,
@@ -272,7 +270,7 @@ fn create_index(
     ) {
         Err(CreateRefusal::Full) => error(
             tonic::Code::ResourceExhausted,
-            "Maximum number of composite indexes for a database: 200",
+            &format!("Maximum number of composite indexes for a database: {MAX_COMPOSITE_INDEXES}"),
             None,
         ),
         Err(CreateRefusal::Exists(existing)) => error(
