@@ -655,6 +655,7 @@ public-rest-functions: public-rest-ready
 	run_pr functions_storage_endpoint.py python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_control_failure_counters.py python3 -B test/differential/functions_control_failure_counters.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_selected_hosts.py python3 -B test/differential/functions_selected_hosts.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_worker.py python3 -B test/differential/functions_worker.py build/femu_cli "$$repo/conformance/node_modules"; \
 	run_pr functions_isolation.py python3 -B test/differential/functions_isolation.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_isolation_status.py python3 -B test/differential/functions_isolation_status.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_isolation_manifest.py python3 -B test/differential/functions_isolation_manifest.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \

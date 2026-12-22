@@ -1,0 +1,7 @@
+Profile	File	Parent
+emulator	env	yes
+strict	secret.local	yes
+emulator	secret.local	no
+emulator	env.local	yes
+strict	env.local	no
+strict	env	no

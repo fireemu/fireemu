@@ -418,7 +418,7 @@ struct femu_fn_runtime {
   int32_t detached_pgids[FEMU_FN_MAX_FUNCTIONS * 2U];
   size_t detached_pgid_count;
   uint64_t next_blocking_req_id;
-  uint64_t blocking_ids[4];
+  uint64_t blocking_ids[64];
   bool shutting_down;
   bool startup_failed;
   char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
@@ -983,13 +983,13 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   rt->worker_pgid = -1;
 }
 
-static bool rt_daemon_route(const char *key) {
+static bool rt_daemon_route(const char *key, size_t key_len) {
+  if (femu_fn_rt_has_prefix((const uint8_t *)key, key_len, RT_LIT("CLOUDSDK_")) ||
+      femu_fn_rt_has_prefix((const uint8_t *)key, key_len, RT_LIT("FIREEMU_"))) return true;
   static const char *const k_daemon_routes[] = {
-      "FIREBASE_DEBUG_MODE", "FIREBASE_DEBUG_FEATURES",
-      "FIREBASE_LOGGING_EMULATOR_HOST", "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
-      "FIREEMU_AUTH_BLOCKING_JWKS", "FIREEMU_HTTP_PROFILE", "CLOUD_TASKS_EMULATOR_HOST", "FIREEMU_DATE_MODE",
+      "GOOGLE_APPLICATION_CREDENTIALS", "FUNCTIONS_EMULATOR", "FIREBASE_DEBUG_MODE", "FIREBASE_DEBUG_FEATURES",
+      "FIREBASE_LOGGING_EMULATOR_HOST", "CLOUD_TASKS_EMULATOR_HOST",
   };
-  size_t key_len = strlen(key);
   for (size_t i = 0; i < sizeof k_daemon_routes / sizeof *k_daemon_routes; ++i) {
     if (femu_fn_rt_bytes_eq((const uint8_t *)key, key_len, (const uint8_t *)k_daemon_routes[i],
                             strlen(k_daemon_routes[i]))) return true;
@@ -1056,8 +1056,16 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     return false;
   }
 
-  /* Build sanitized environment array (`env_clear` + strict allowlist + emulator vars + user `.env`). */
-  size_t max_envs = 80U + rt->user_env.count;
+  /* Reserve one slot per possible source entry, including the terminating null. */
+#ifdef _WIN32
+  char **parent = _environ;
+#else
+  extern char **environ;
+  char **parent = environ;
+#endif
+  size_t parent_count = 0U;
+  while (parent && parent[parent_count]) parent_count++;
+  size_t max_envs = 80U + rt->user_env.count + parent_count;
   char **envp = (char **)calloc(max_envs + 1U, sizeof(char *));
   if (!envp) {
     close(p_in[0]); close(p_in[1]);
@@ -1071,19 +1079,6 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
       "TZ", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
   };
-  for (size_t i = 0U; i < sizeof(k_host_allow) / sizeof(k_host_allow[0]); i++) {
-    if (rt->is_python && (!strcmp(k_host_allow[i], "PATH") || !strcmp(k_host_allow[i], "TZ"))) continue;
-    const char *v = getenv(k_host_allow[i]);
-    if (v) {
-      size_t need = strlen(k_host_allow[i]) + 1U + strlen(v) + 1U;
-      char *kv = (char *)malloc(need);
-      if (kv) {
-        snprintf(kv, need, "%s=%s", k_host_allow[i], v);
-        envp[ecnt++] = kv;
-      }
-    }
-  }
-
   if (rt->is_python) {
     const char *path = getenv("PATH");
     char *vars[6] = {0};
@@ -1108,34 +1103,6 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       rt->srv->worker_bound_firestore_port : rt->srv->bound_firestore_port;
   const uint16_t storage_port = femu_fn_worker_storage_port(
       rt->srv->services.storage_disabled, rt->srv->bound_storage_port, rt->srv->bound_firestore_port);
-
-  /* Build JSON object of `.secret.local` entries for `FIREEMU_LOCAL_SECRETS_JSON` */
-  fn_dynbuf_t sec_json;
-  fn_db_init(&sec_json, 128U);
-  fn_db_puts(&sec_json, "{");
-  bool first_sec = true;
-  /* These routes belong to this daemon, whether or not App Check is served: a value from the user's dotenv files
-   * never reaches the runner (reference `functions.rs` `is_app_check_route`). */
-  for (size_t i = 0U; !rt->is_python && i < rt->user_env.count; i++) {
-    const femu_fn_env_entry_t *e = &rt->user_env.entries[i];
-    if (rt_daemon_route(e->key)) continue;
-    if (e->is_secret) {
-      if (!first_sec) fn_db_puts(&sec_json, ",");
-      first_sec = false;
-      fn_db_put_json_str(&sec_json, e->key, strlen(e->key));
-      fn_db_puts(&sec_json, ":");
-      fn_db_put_json_str(&sec_json, e->value, strlen(e->value));
-    } else if (femu_fn_worker_keep_dotenv_host(strcmp(e->key, "FIRESTORE_EMULATOR_HOST") == 0, firestore_port,
-                                                strcmp(e->key, "STORAGE_EMULATOR_HOST") == 0, storage_port)) {
-      size_t need = strlen(e->key) + 1U + strlen(e->value) + 1U;
-      char *kv = (char *)malloc(need);
-      if (kv) {
-        snprintf(kv, need, "%s=%s", e->key, e->value);
-        envp[ecnt++] = kv;
-      }
-    }
-  }
-  fn_db_puts(&sec_json, "}");
 
   femu_i128_t mono = rt_mono_ns();
   femu_i128_t now_inst = femu_vclock_sample(&rt->srv->clock, mono);
@@ -1260,8 +1227,47 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   if (*rt->srv->logging_addr)
     snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_LOGGING_EMULATOR_HOST=%s", rt->srv->logging_addr);
   for (size_t i = 0U; i < n_fixed; i++) {
-    envp[ecnt++] = strdup(fixed_vars[i]);
+    char *entry = strdup(fixed_vars[i]);
+    if (!entry) goto env_failed;
+    envp[ecnt++] = entry;
   }
+
+  /* Build JSON object of `.secret.local` entries for `FIREEMU_LOCAL_SECRETS_JSON` */
+  fn_dynbuf_t sec_json;
+  fn_db_init(&sec_json, 128U);
+  fn_db_puts(&sec_json, "{");
+  bool first_sec = true;
+  /* These routes belong to this daemon, whether or not App Check is served: a value from the user's dotenv files
+   * never reaches the runner (reference `functions.rs` `is_app_check_route`). */
+  for (size_t i = 0U; !rt->is_python && i < rt->user_env.count; i++) {
+    const femu_fn_env_entry_t *e = &rt->user_env.entries[i];
+    size_t len = strlen(e->key);
+    if (rt_daemon_route(e->key, len)) continue;
+    bool fixed = false;
+    for (size_t j = 0; j < n_fixed; ++j) {
+      if (!strncmp(fixed_vars[j], e->key, len) && fixed_vars[j][len] == '=') {
+        fixed = true;
+        break;
+      }
+    }
+    if (fixed) continue;
+    if (e->is_secret) {
+      if (!first_sec) fn_db_puts(&sec_json, ",");
+      first_sec = false;
+      fn_db_put_json_str(&sec_json, e->key, strlen(e->key));
+      fn_db_puts(&sec_json, ":");
+      fn_db_put_json_str(&sec_json, e->value, strlen(e->value));
+    } else if (femu_fn_worker_keep_dotenv_host(strcmp(e->key, "FIRESTORE_EMULATOR_HOST") == 0, firestore_port,
+                                                strcmp(e->key, "STORAGE_EMULATOR_HOST") == 0, storage_port)) {
+      size_t need = strlen(e->key) + 1U + strlen(e->value) + 1U;
+      char *kv = (char *)malloc(need);
+      if (kv) {
+        snprintf(kv, need, "%s=%s", e->key, e->value);
+        envp[ecnt++] = kv;
+      }
+    }
+  }
+  fn_db_puts(&sec_json, "}");
   if (!first_sec && !sec_json.oom) {
     size_t slen = strlen("FIREEMU_LOCAL_SECRETS_JSON=") + sec_json.len + 1U;
     char *skv = (char *)malloc(slen);
@@ -1271,6 +1277,33 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     }
   }
   fn_db_free(&sec_json);
+  /* Only fill missing keys. Both execve and the secret overlay must see daemon values first. */
+  for (size_t i = 0; i < parent_count; ++i) {
+    const char *entry = parent[i];
+    const char *eq = strchr(entry, '=');
+    if (!eq || eq == entry) continue;
+    size_t len = (size_t)(eq - entry);
+    if (rt_strict(rt)) {
+      bool allowed = false;
+      for (size_t j = 0; j < sizeof(k_host_allow) / sizeof(k_host_allow[0]); ++j)
+        if (femu_fn_rt_bytes_eq((const uint8_t *)entry, len, (const uint8_t *)k_host_allow[j], strlen(k_host_allow[j])))
+          allowed = true;
+      if (!allowed) continue;
+    } else {
+      if (!femu_fn_env_validate_user_key(entry, len, NULL, 0U) ||
+          !femu_utf8_validate((const uint8_t *)(eq + 1), strlen(eq + 1))) continue;
+      const size_t suffix_len = sizeof("_EMULATOR_HOST") - 1U;
+      if (len >= suffix_len && !memcmp(eq - suffix_len, "_EMULATOR_HOST", suffix_len)) continue;
+    }
+    if (rt_daemon_route(entry, len)) continue;
+    bool present = false;
+    for (size_t j = 0; j < ecnt; ++j)
+      if (!strncmp(envp[j], entry, len + 1U)) { present = true; break; }
+    if (present) continue;
+    char *copy = strdup(entry);
+    if (!copy) goto env_failed;
+    envp[ecnt++] = copy;
+  }
   envp[ecnt] = NULL;
 
 #ifdef _WIN32
@@ -1282,12 +1315,13 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   pid_t pid = fork();
 #endif
   if (pid < 0) {
+  env_failed:
     for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
     free(envp);
     close(p_in[0]); close(p_in[1]);
     close(p_out[0]); close(p_out[1]);
     close(p_err[0]); close(p_err[1]);
-    if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "fork() failed");
+    if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "worker environment or spawn failed");
     return false;
   }
 
@@ -2007,10 +2041,9 @@ static void rt_append_environment(fn_dynbuf_t *frame, const femu_fn_env_t *env) 
     for (size_t i = 0; i < env->count; ++i) {
       const femu_fn_env_entry_t *e = &env->entries[i];
       size_t key_len = strlen(e->key);
-      if (e->is_secret != secret || rt_daemon_route(e->key) ||
-          femu_fn_rt_has_prefix((const uint8_t *)e->key, key_len, RT_LIT("FIREEMU_PYTHON_")) ||
-          femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("FIREEMU_CLOCK_JSON")) ||
-          femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("FIREEMU_LOCAL_SECRETS_JSON"))) continue;
+      if (e->is_secret != secret || rt_daemon_route(e->key, key_len) ||
+          femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("PYTHONPATH")) ||
+          femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("VIRTUAL_ENV"))) continue;
       if (!first) fn_db_puts(frame, ",");
       first = false;
       fn_db_put_json_str(frame, e->key, strlen(e->key));
