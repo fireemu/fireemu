@@ -745,7 +745,7 @@ static void rt_auth_admit_pending(femu_fn_runtime_t *rt) {
     const femu_fn_def_t *targets[FEMU_FN_MAX_FUNCTIONS];
     uint32_t count = 0U;
     for (uint32_t i = 0U; i < head->count; i++) {
-      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, head->targets[i]);
+      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, head->targets[i].name, head->targets[i].region);
       if (def != NULL) targets[count++] = def;
     }
     if (count != 0U) {
@@ -803,7 +803,7 @@ static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
   }
 
   uint64_t allocation;
-  bool room = femu_fn_rt_auth_storage(sizeof(rt_auth_pending_t), count, FEMU_FN_REC_NAME_CAP, user.len,
+  bool room = femu_fn_rt_auth_storage(sizeof(rt_auth_pending_t), count, sizeof(rt_auth_target_t), user.len,
                                       SIZE_MAX, &allocation);
   rt_auth_pending_t *held = room ? malloc((size_t)allocation) : NULL;
   if (held == NULL) {
@@ -815,7 +815,10 @@ static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
   held->kind = kind;
   held->count = count;
   held->user_len = user.len;
-  for (uint32_t i = 0U; i < count; i++) memcpy(held->targets[i], targets[i]->name, sizeof(held->targets[i]));
+  for (uint32_t i = 0U; i < count; i++) {
+    memcpy(held->targets[i].name, targets[i]->name, sizeof(held->targets[i].name));
+    memcpy(held->targets[i].region, targets[i]->region, sizeof(held->targets[i].region));
+  }
   memcpy(&held->targets[count], user.ptr, user.len);
   rt->auth_pending_staged = held;
   return true;
@@ -928,7 +931,8 @@ static bool rt_schedule_handler_busy(const femu_fn_runtime_t *rt, const femu_fn_
   if (running_only && rt->outbox.running_count == 0U && rt->late_event_count == 0U) return false;
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
     const femu_fn_event_record_t *record = &rt->outbox.active[i];
-    if (femu_fn_rt_counts_busy(running_only, record->state) && strcmp(record->function_name, def->name) == 0) {
+    if (femu_fn_rt_counts_busy(running_only, record->state) && strcmp(record->function_name, def->name) == 0 &&
+        strcmp(record->region, def->region) == 0) {
       return true;
     }
   }
@@ -968,7 +972,8 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
                                      int64_t now_ms_i64,
                                      uint64_t now_ms,
                                      bool forward_progress,
-                                     const char *completing) {
+                                     const char *completing,
+                                     const char *completing_region) {
   if (!rt || !rt->hello_received) return;
   femu_scheduler_config_t settings = rt->srv->scheduler;
   femu_scheduler_overlap_t overlap = rt_scheduler_overlap(rt);
@@ -1004,7 +1009,8 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
     if (def->kind != FEMU_FN_TRIG_SCHEDULE) continue;
     if (!femu_fn_rt_open_cursor(forward_progress, now_ms_i64, &def->has_last_scheduled, &def->last_scheduled_ms)) continue;
     bool in_flight = overlap == FEMU_SCHED_OVERLAP_SKIP_IN_FLIGHT &&
-                     ((completing != NULL && strcmp(completing, def->name) == 0) ||
+                     ((completing != NULL && strcmp(completing, def->name) == 0 &&
+                       strcmp(completing_region, def->region) == 0) ||
                       rt_schedule_handler_busy(rt, def, true));
     uint32_t step = femu_fn_rt_sweep_step(settings.catch_up, sweep, in_flight);
     if (step == 0U) {
@@ -1290,13 +1296,15 @@ static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *contex
   if (gate == 1U || gate == 2U) {
     /* Ordinary work competes only with late invocations of its owner. Parallel schedules also count live attempts. */
     const char *name = rec->function_name;
-    const femu_fn_def_t *def = gate == 2U && !rt->late_event_count ? NULL : femu_fn_registry_find(&rt->registry, name);
+    const femu_fn_def_t *def = gate == 2U && !rt->late_event_count ? NULL
+                                                                        : femu_fn_registry_find(&rt->registry, name, rec->region);
     uint32_t occupied = 0U;
     if (def != NULL) {
       if (gate == 1U) {
         for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
           const femu_fn_event_record_t *active = &rt->outbox.active[i];
-          occupied += active->state == FEMU_FN_EV_RUNNING && strcmp(active->function_name, name) == 0;
+          occupied += active->state == FEMU_FN_EV_RUNNING && strcmp(active->function_name, name) == 0 &&
+                      strcmp(active->region, rec->region) == 0;
         }
       }
       uint32_t index = (uint32_t)(def - rt->registry.defs);
@@ -1356,7 +1364,7 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
         continue;
       }
       rt_late_event_t *late = &rt->late_events[rt->late_event_count++];
-      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, rec->function_name);
+      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, rec->function_name, rec->region);
       late->function_index = def ? (uint32_t)(def - rt->registry.defs) : UINT32_MAX;
       late->sequence = rec->seq_id;
       late->attempt = rec->attempt;
@@ -1389,7 +1397,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   rt_auth_admit_pending(rt);
 
   /* 1. Fire due Cron/Groc schedules when following real time & promote due retries */
-  rt_advance_due_schedules(rt, now_ms_i64, now_v_ms, true, NULL);
+  rt_advance_due_schedules(rt, now_ms_i64, now_v_ms, true, NULL, NULL);
   (void)femu_fn_outbox_promote_due_retries_at(&rt->outbox, now_v_ms, rt_task_now_ms(rt));
 
   /* 2. Settle expired attempts without restarting the worker. */
@@ -1620,7 +1628,7 @@ bool femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progre
 
   /* 3. Enqueue due `Schedule` catch-up runs (`MAX_CATCH_UP_RUNS = 1000`, preserving cursor on capacity failure) */
   rt->catch_up_clock_sampled = false;
-  rt_advance_due_schedules(rt, now_ms_i64, now_ms, forward_progress, NULL);
+  rt_advance_due_schedules(rt, now_ms_i64, now_ms, forward_progress, NULL, NULL);
 
   femu_fn_runtime_tick(rt);
   return settled;
@@ -1928,7 +1936,7 @@ static void rt_ui_pending_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, c
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
     const femu_fn_event_record_t *rec = &rt->outbox.active[i];
     if (!femu_fn_rt_task_waiting(rec->task_dispatch, rec->state, rec->attempt) ||
-        strcmp(rec->function_name, def->name) != 0 || strcmp(rec->task_region, def->region) != 0) continue;
+        strcmp(rec->function_name, def->name) != 0 || strcmp(rec->region, def->region) != 0) continue;
     count++;
     size_t pos = listed;
     while (pos > 0U && rec->seq_id < waiting[pos - 1U]->seq_id) pos--;
@@ -1955,7 +1963,7 @@ static void rt_ui_pending_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, c
       fn_dynbuf_t name;
       fn_db_init(&name, 256U);
       fn_db_printf(&name, "projects/%s/locations/%s/queues/%s/tasks/%s",
-                   rt->srv->project_id, rec->task_region, rec->function_name, id);
+                   rt->srv->project_id, rec->region, rec->function_name, id);
       if (name.oom) out->oom = true;
       else rt_ui_string(out, "name", name.buf);
       fn_db_free(&name);
@@ -2347,7 +2355,7 @@ static uint64_t rt_task_name_hold_ms(const femu_fn_runtime_t *rt) {
 static bool rt_task_record_named(const femu_fn_event_record_t *record, const femu_fn_def_t *queue, femu_slice_t lookup) {
   if (!record->task_dispatch) return false;
   uint32_t identity = femu_fn_rt_task_identity(strcmp(record->function_name, queue->name) == 0,
-                                              strcmp(record->task_region, queue->region) == 0,
+                                              strcmp(record->region, queue->region) == 0,
                                               record->task_emulator_key.ptr != NULL, record->task_extended_id != NULL);
   if (identity == 0U) return false;
   if (identity == 1U) return femu_slice_eq(femu_fn_task_key_view(record->task_emulator_key), lookup);
@@ -2409,7 +2417,7 @@ static void rt_task_record_statistics(femu_fn_runtime_t *rt, const femu_fn_event
   if (stat == 0U) return;
   for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
     const femu_fn_def_t *queue = &rt->task_definitions[i];
-    if (strcmp(queue->name, record->function_name) != 0 || strcmp(queue->region, record->task_region) != 0) continue;
+    if (strcmp(queue->name, record->function_name) != 0 || strcmp(queue->region, record->region) != 0) continue;
     femu_u128_t now = rt_task_stats_now(rt);
     (void)femu_fn_task_stat_record(&rt->task_statistics[i].completed, now, RT_TASK_STATS_COMPLETED_NS);
     if (stat == 2U) {
@@ -2433,7 +2441,7 @@ static void rt_task_record_retired_name(void *context, const femu_fn_event_recor
   if (!emulator) {
     const char *id = record->task_extended_id != NULL ? record->task_extended_id : record->event_id;
     int length = snprintf(name, sizeof(name), "projects/%s/locations/%s/queues/%s/tasks/%s",
-                          rt->srv->project_id, record->task_region, record->function_name, id);
+                          rt->srv->project_id, record->region, record->function_name, id);
     if (length <= 0 || !femu_fn_rt_printed(length, sizeof(name))) goto unavailable;
     key = femu_slice_from_bytes((const uint8_t *)name, (size_t)length);
   }
@@ -3162,7 +3170,6 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     record->task_emulator_key = emulator_key;
     rt->outbox.active_bytes += extra;
     record->task_dispatch = true;
-    snprintf(record->task_region, sizeof(record->task_region), "%s", queue->region);
     size_t queue_index = (size_t)(queue - rt->task_definitions);
     record->task_queue_index = (uint32_t)queue_index;
     (void)femu_fn_task_stat_record(&rt->task_statistics[queue_index].added, rt_task_stats_now(rt), RT_TASK_STATS_ADDED_NS);
@@ -3272,7 +3279,7 @@ int femu_fn_eventarc_dispatch(femu_fn_runtime_t *rt, const femu_ea_registry_t *r
     }
     size_t raw_len = ev->raw_data ? strlen(ev->raw_data) : 0U;
     for (size_t f = 0U; f < fcount; f++) {
-      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, fns[f]);
+      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, fns[f], NULL);
       if (!def) continue;
       if (ev->event_json_len > FEMU_EA_IPC_MAX_EVENT_BYTES) {
         free(fns);
@@ -3512,7 +3519,7 @@ static void rt_task_stats(femu_fn_runtime_t *rt, fn_dynbuf_t *result) {
       for (uint32_t i = 0U; i < box->active_count; i++) {
         const femu_fn_event_record_t *rec = &box->active[i];
         if (!femu_fn_rt_task_waiting(rec->task_dispatch, rec->state, rec->attempt)) continue;
-        if (strcmp(rec->function_name, def->name) == 0 && strcmp(rec->task_region, def->region) == 0) pending++;
+        if (strcmp(rec->function_name, def->name) == 0 && strcmp(rec->region, def->region) == 0) pending++;
       }
       char key[320];
       int size = snprintf(key, sizeof(key), "queue:%s-%s-%s", rt->srv->project_id, def->region, def->name);

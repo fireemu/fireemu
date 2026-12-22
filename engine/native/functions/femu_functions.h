@@ -359,7 +359,9 @@ bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
                                                    int64_t anchor_now_ms,
                                                    char *err_buf,
                                                    size_t err_cap);
-const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name);
+/* An export deployed to several regions has one definition per region, alike but for the region. A null `region` finds
+ * the first of them. */
+const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name, const char *region);
 const femu_fn_def_t *femu_fn_registry_find_http(const femu_fn_registry_t *reg,
                                                 const char *region,
                                                 const char *name);
@@ -396,6 +398,7 @@ typedef struct {
   char invocation_id[FEMU_FN_REC_ID_CAP];
   char event_id[FEMU_FN_REC_ID_CAP];
   char function_name[FEMU_FN_REC_NAME_CAP];
+  char region[64]; /* With the name, the definition this delivery belongs to. */
   char entry_point[FEMU_FN_REC_NAME_CAP];
   char trigger_type[FEMU_FN_REC_TRIG_CAP]; /* "database", "firestore", "storage", "auth", "pubsub", "schedule" */
   uint8_t generation;
@@ -411,7 +414,6 @@ typedef struct {
   femu_i128_t causal_at;
   size_t eventarc_retained_bytes; /* Exact Rust-parity byte charge while active in the outbox. */
   bool task_dispatch;
-  char task_region[64];
   uint32_t task_queue_index;
   uint64_t watchdog_mono_ms;
   /* A delayed attempt keeps its original decision across plan replacement. */

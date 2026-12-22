@@ -2284,7 +2284,10 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
   if (!fn_read_ignored(reg, &root, &arena, err_buf, err_cap)) goto fail;
   for (uint32_t i = 0U; i < reg->count; i++) {
     for (uint32_t j = 0U; j < i; j++) {
-      if (strcmp(reg->defs[j].name, reg->defs[i].name) == 0) {
+      const femu_fn_def_t *a = &reg->defs[j], *b = &reg->defs[i];
+      /* One export may be deployed to several regions. Two different functions may not share a name. */
+      if (strcmp(a->name, b->name) == 0 &&
+          (strcmp(a->region, b->region) == 0 || a->kind != b->kind || strcmp(a->entry_point, b->entry_point) != 0)) {
         fn_set_err(err_buf, err_cap, "function %s declared twice", reg->defs[i].name);
         goto fail;
       }
@@ -2324,10 +2327,10 @@ bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
   return femu_fn_registry_load_worker(reg, true, false, false, NULL, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
 }
 
-const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name) {
+const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name, const char *region) {
   if (!reg || !name) return NULL;
   for (uint32_t i = 0U; i < reg->count; i++) {
-    if (strcmp(reg->defs[i].name, name) == 0) {
+    if (strcmp(reg->defs[i].name, name) == 0 && (region == NULL || strcmp(reg->defs[i].region, region) == 0)) {
       return &reg->defs[i];
     }
   }
@@ -2527,6 +2530,7 @@ static bool fn_outbox_init_staged_record(femu_fn_event_record_t *rec,
     fn_copy_cstr(rec->event_id, sizeof(rec->event_id), event_id, strlen(event_id));
   }
   fn_copy_cstr(rec->function_name, sizeof(rec->function_name), def->name, strlen(def->name));
+  fn_copy_cstr(rec->region, sizeof(rec->region), def->region, strlen(def->region));
   fn_copy_cstr(rec->entry_point, sizeof(rec->entry_point), def->entry_point, strlen(def->entry_point));
   fn_copy_cstr(rec->trigger_type, sizeof(rec->trigger_type), trigger_type, strlen(trigger_type));
   rec->generation = def->generation;

@@ -619,7 +619,8 @@ export async function supervise({
     const indices = Object.create(null);
     for (const [index, base] of bases.entries()) {
       for (const fn of base.manifest.functions) {
-        if (owners.has(fn.name)) throw new Error("Duplicate function name across codebases: " + fn.name);
+        // One export has an entry for each of its regions. Only another codebase may not reuse the name.
+        if (owners.has(fn.name) && owners.get(fn.name) !== base) throw new Error("Duplicate function name across codebases: " + fn.name);
         owners.set(fn.name, base);
         indices[fn.name] = index;
         functions.push(fn);

@@ -336,7 +336,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     femu_fn_registry_init(&reg);
     (void)femu_fn_registry_load_manifest_json(&reg, manifest, in.len, "demo-project.appspot.com", 1767225600000LL,
                                               err, sizeof(err));
-    (void)femu_fn_registry_find(&reg, "f");
+    (void)femu_fn_registry_find(&reg, "f", NULL);
     (void)femu_fn_registry_find_http(&reg, "us-central1", "f");
     femu_fn_registry_destroy(&reg);
     free(manifest);
