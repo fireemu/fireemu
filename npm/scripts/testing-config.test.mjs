@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { configKeys, normalizeInlineConfig } from '../fireemu/testing-config.mjs';
 import { snapshotInputs, prepareGeneration } from '../fireemu/testing-snapshot.mjs';
 
 const binaryPath = process.env.FIREEMU_TEST_BINARY;
@@ -181,4 +182,93 @@ test('snapshotInputs auto-discovers fireemu.toml/fireemu.json/firebase.json unle
       );
     }
   }
+});
+
+test('the classified config keys follow the published schema', async () => {
+  const schema = JSON.parse(await readFile(new URL('../../spec/config/fireemu.schema.json', import.meta.url), 'utf8'));
+  const shared = Object.keys(configKeys.sharedSections);
+  assert.deepEqual([...configKeys.fireemuSections, ...shared, '$schema', 'schemaVersion'].sort(), Object.keys(schema.properties).sort());
+  for (const name of shared) {
+    const { fireemu, likely = [], either = [] } = configKeys.sharedSections[name];
+    // The deprecated `firestore.rules` is never read by the daemon and counts as the firebase.json key.
+    const known = Object.keys(schema.properties[name].properties).filter(key => name !== 'firestore' || key !== 'rules');
+    assert.deepEqual([...fireemu, ...likely, ...either].sort(), known.sort(), name);
+  }
+});
+
+test('an inline fireemu config gets schemaVersion 1 without changing the caller object', () => {
+  const inputs = [
+    ...configKeys.fireemuSections.map(name => ({ [name]: {} })),
+    ...Object.entries(configKeys.sharedSections).flatMap(([name, { fireemu, likely = [] }]) => [...fireemu, ...likely].map(key => ({ [name]: { [key]: 'value' } }))),
+    { schemaVersion: undefined, profile: 'strict' },
+    { firestore: { missingIndexes: 'report' }, storage: { rules: 'storage.rules' }, functions: { source: 'functions' } },
+    { functions: { source: 'functions' }, firestore: { edition: 'enterprise' } },
+  ];
+  for (const input of inputs) {
+    const before = structuredClone(input);
+    const normalized = normalizeInlineConfig(input);
+    assert.deepEqual(normalized, { ...before, schemaVersion: 1 });
+    assert.notEqual(normalized, input);
+    assert.deepEqual(input, before);
+  }
+});
+
+test('versioned configs, paths, firebase.json content and undecided objects are passed on as they are', () => {
+  const inputs = [
+    'fireemu.toml',
+    { schemaVersion: 1, firestore: { missingIndexes: 'report' } },
+    // The daemon refuses an unknown version; it must not be replaced.
+    { schemaVersion: 2, profile: 'strict' },
+    { schemaVersion: null, profile: 'strict' },
+    null,
+    [{ profile: 'strict' }],
+    { firestore: 'missingIndexes', database: 'x' },
+    { firestore: { rules: 'firestore.rules', indexes: 'firestore.indexes.json' } },
+    { firestore: { rules: 'firestore.rules', location: 'nam5', edition: 'standard' } },
+    { firestore: [{ database: '(default)', rules: 'firestore.rules' }] },
+    { functions: [{ source: 'one', codebase: 'one' }] },
+    { functions: { source: 'functions', runtime: 'nodejs22' } },
+    { hosting: { public: 'public' }, emulators: { auth: { port: 9099 } } },
+    { database: { rules: 'database.rules.json' } },
+    { auth: { providers: {} }, storage: { rules: 'storage.rules' }, functions: { source: 'functions' } },
+    { firestore: null },
+    { unknown: 1 },
+    {},
+  ];
+  for (const input of inputs) assert.equal(normalizeInlineConfig(input), input, JSON.stringify(input));
+});
+
+test('an inline config that mixes both files names one key of each', () => {
+  for (const [input, fireemu, firebase] of [
+    // Reading this as a fireemu config would leave the Rules file unloaded.
+    [{ firestore: { missingIndexes: 'report', rules: 'firestore.rules' } }, 'firestore.missingIndexes', 'firestore.rules'],
+    [{ profile: 'strict', hosting: [{ public: 'public' }] }, 'profile', 'hosting'],
+    ...['emulators', 'extensions', 'dataconnect', 'apphosting', 'remoteconfig'].map(name => [{ [name]: {}, daemon: {} }, 'daemon', name]),
+    [{ profile: 'strict', auth: 'x', storage: 'y', functions: { runtime: 'nodejs22' } }, 'profile', 'functions.runtime'],
+  ]) {
+    assert.throws(() => normalizeInlineConfig(input), error => {
+      assert.equal(error.name, 'TypeError');
+      assert.ok(error.message.includes(`(${fireemu})`) && error.message.includes(`(${firebase})`), error.message);
+      assert.match(error.message, /firebaseJson option/);
+      return true;
+    });
+  }
+});
+
+test('snapshotInputs keeps the settings of an unversioned fireemu config, also beside firebaseJson', async t => {
+  const { root, cwd, world } = await fixture(t);
+  await writeFile(join(cwd, 'firebase.json'), '{"firestore":{"rules":"firestore.rules"}}');
+  await writeFile(join(cwd, 'firestore.rules'), 'rules');
+  const config = Object.freeze({ firestore: Object.freeze({ missingIndexes: 'report' }) });
+  const inline = await snapshotInputs({ cwd, config }, world);
+  assert.equal(inline.config.schemaVersion, 1);
+  assert.equal(inline.config.firebaseJson, undefined);
+  assert.deepEqual(inline.config.firestore, { missingIndexes: 'report' });
+  assert.deepEqual(config, { firestore: { missingIndexes: 'report' } });
+  const other = join(root, 'other');
+  await mkdir(other);
+  const beside = await snapshotInputs({ cwd, config, firebaseJson: 'firebase.json' }, other);
+  assert.deepEqual(beside.config.firestore, { missingIndexes: 'report' });
+  const firebase = JSON.parse(await readFile(beside.config.firebaseJson, 'utf8'));
+  assert.equal(await readFile(firebase.firestore.rules, 'utf8'), 'rules');
 });

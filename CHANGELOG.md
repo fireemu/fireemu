@@ -8,6 +8,19 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- `fireemu/testing`: `world.faults.set(rules)`, `world.faults.get()` and `world.faults.clear()`, with TypeScript types that accept only the operation and action pairs the daemon allows, and a [fault injection guide](docs/fault-injection.md) covering every operation, match key and action.
+- `fireemu/testing`: with `functionsSnapshotMode: 'copy'` (the default), `createTestWorld()` prints one `stderr` warning per process when copying the Functions sources and dependencies exceeds 5,000 files, 100 MiB or 2 seconds, and names the faster mode. The [test worlds guide](docs/test-worlds.md#choose-a-functions-snapshot-mode) compares the modes.
+
+### Changed
+
+- `fireemu/testing`: an inline `config` object that mixes fireemu settings with `firebase.json` keys is now rejected with a message naming one key of each. Previously some of those settings were silently ignored.
+
+### Fixed
+
+- `fireemu/testing`: `createTestWorld({ config: { firestore: { missingIndexes: 'report' } } })` and other inline fireemu configurations without `schemaVersion` no longer fail with `firebase.json: unknown key`; `schemaVersion: 1` is filled in without changing the caller's object. Inline `firebase.json` content is still accepted.
+
 ## [1.0.0-rc.8] - 2026-12-22
 
 ### Added

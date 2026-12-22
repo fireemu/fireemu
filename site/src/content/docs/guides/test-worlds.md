@@ -326,7 +326,7 @@ fireemu_world, fireemu = make_pytest_fixtures(
 
 | Wrapper | Default clock | Pin a custom instant | Follow real time |
 | --- | --- | --- | --- |
-| JavaScript (`fireemu/testing`) | Pinned at `2026-01-01T00:00:00Z` | `clockStart: '2026-03-01T08:31:00Z'` | `config: { schemaVersion: 1, daemon: { clock: 'realtime' } }` |
+| JavaScript (`fireemu/testing`) | Pinned at `2026-01-01T00:00:00Z` | `clockStart: '2026-03-01T08:31:00Z'` | `config: { daemon: { clock: 'realtime' } }` |
 | Python (`fireemu_testing`) | Pinned at `2026-01-01T00:00:00Z` | `clock_start="2026-03-01T08:31:00Z"` | `clock_start=None` |
 | Go (`sdks/go/fireemu`) | Pinned at `2026-01-01T00:00:00Z` | `ClockStart: "2026-03-01T08:31:00Z"` | `RealtimeClock: true` |
 
@@ -369,6 +369,21 @@ See [test worlds](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.
 
 Enable `hub: true` to export a test world and import its data into a fresh one; see [Export independent test worlds](../data/#export-independent-test-worlds).
 
+## Inject faults
+
+`world.faults` makes chosen Firestore, Storage and Functions operations fail, slow down or repeat, so a test can exercise retry and error handling:
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// Run the code under test, then check that the fault fired.
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+See the [fault injection guide](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md) for the operations, match keys and actions.
+
 ## Snapshot cost
 
 A world copies Functions sources, dependency links and `NODE_PATH` roots only when it loads Functions: `services` omitted (the default selection includes Functions when the configuration names a source or manifest), or listing `functions` or `functions:<codebase>`.
@@ -388,7 +403,7 @@ const { initial, generations } = world.snapshotStats;
 console.log(initial.functions, initial.files, initial.elapsedMs, generations.at(-1).method);
 ```
 
-Generation copies use copy-on-write where the platform supports it (macOS `cp -c` on APFS; reflinks on Linux file systems that allow them) and a plain copy otherwise; each generation owns its bytes either way. For large Functions dependency trees (`node_modules`, `venv`, `.venv`), pass `functionsSnapshotMode: 'symlink-deps'` to copy Functions source files while symlinking dependency directories instead of duplicating them; dependencies are then shared with your workspace and must remain installed while the world runs. See [what a snapshot copies](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#what-a-snapshot-copies-and-what-it-costs).
+Generation copies use copy-on-write where the platform supports it (macOS `cp -c` on APFS; reflinks on Linux file systems that allow them) and a plain copy otherwise; each generation owns its bytes either way. For large Functions dependency trees (`node_modules`, `venv`, `.venv`), pass `functionsSnapshotMode: 'symlink-deps'` to copy Functions source files while symlinking dependency directories instead of duplicating them; dependencies are then shared with your workspace and must remain installed while the world runs. `functionsSnapshotMode: 'in-place'` copies neither. The default `'copy'` mode prints one warning when the copy exceeds 5,000 files, 100 MiB or 2 seconds. See [Functions snapshot modes](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#choose-a-functions-snapshot-mode) for the trade-offs and [what a snapshot copies](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#what-a-snapshot-copies-and-what-it-costs).
 
 ## Snapshots and timeouts
 

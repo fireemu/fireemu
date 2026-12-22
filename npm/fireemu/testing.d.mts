@@ -7,7 +7,8 @@ export type { Environment } from './control.mjs';
 export type TestWorldService = 'auth' | 'firestore' | 'storage' | 'functions' | `functions:${string}` | 'pubsub' | 'database' | 'appcheck' | 'hosting';
 
 /**
- * How Functions source trees and dependencies are prepared for a TestWorld:
+ * How Functions source trees and dependencies are prepared for a TestWorld. In `'copy'` mode a copy of more
+ * than 5,000 files or 100 MiB, or one that takes longer than 2 seconds, prints one warning per process to stderr.
  * - `'copy'`: copy Functions source and Node dependencies into the world snapshot for filesystem isolation (default; Python `venv`/`.venv` directories are symlinked because Python virtual environments embed non-relocatable absolute interpreter paths).
  * - `'symlink-deps'`: copy Functions source files into the snapshot, but symlink `node_modules`, `.venv`, and `venv` directories to avoid duplicating large dependency trees.
  * - `'in-place'`: reference Functions source directories in place without copying.
@@ -39,6 +40,13 @@ export interface TestWorldOptions {
    * A path, extensible configuration object, or `false` to disable automatic discovery of
    * `fireemu.toml`, `fireemu.json`, or `firebase.json` in `cwd`. Backend validation remains
    * authoritative.
+   *
+   * An object holds either a fireemu configuration or firebase.json content. `schemaVersion: 1` is
+   * filled in when the object has a setting only fireemu knows, such as `profile` or
+   * `firestore.missingIndexes`. An object that also has a firebase.json key, such as
+   * `firestore.rules`, is rejected: name that file with `firebaseJson` instead. An object whose keys
+   * are all valid in both files, such as `{ storage: { rules } }`, is read as firebase.json content
+   * unless it has `schemaVersion: 1`.
    */
   readonly config?: string | false | Readonly<Record<string, unknown>>;
   readonly services?: readonly [TestWorldService, ...TestWorldService[]];
@@ -335,6 +343,141 @@ export interface TestWorldFirestore {
   readonly clearMissingIndexes: () => Promise<Readonly<Record<string, unknown>>>;
 }
 
+/** gRPC status names a `returnError` fault can return. The daemon ignores their case. */
+export type FaultStatusCode =
+  | 'CANCELLED' | 'UNKNOWN' | 'INVALID_ARGUMENT' | 'DEADLINE_EXCEEDED' | 'NOT_FOUND' | 'ALREADY_EXISTS'
+  | 'PERMISSION_DENIED' | 'RESOURCE_EXHAUSTED' | 'FAILED_PRECONDITION' | 'ABORTED' | 'OUT_OF_RANGE'
+  | 'UNIMPLEMENTED' | 'INTERNAL' | 'UNAVAILABLE' | 'DATA_LOSS' | 'UNAUTHENTICATED';
+
+export type FaultFirestoreOperation = 'firestore.commit' | 'firestore.read' | 'firestore.beginTransaction';
+export type FaultStorageOperation = 'storage.upload' | 'storage.read' | 'storage.delete' | 'storage.list' | 'storage.request';
+export type FaultOperation = FaultFirestoreOperation | FaultStorageOperation | 'functions.invoke' | 'functions.deliver';
+
+/** Fail the operation with a status, given as a string. */
+export interface FaultReturnError<Code extends string = FaultStatusCode> {
+  readonly type: 'returnError';
+  readonly code: Code;
+}
+/**
+ * Advance the virtual clock by `seconds` (an integer from 0 through 31,622,400) without waiting in real
+ * time. A background `functions.invoke` attempt is held instead until the virtual clock reaches the delay.
+ */
+export interface FaultDelay {
+  readonly type: 'delay';
+  readonly seconds: number;
+}
+/** Fail with `DEADLINE_EXCEEDED` (HTTP 504) at once; no time passes. */
+export interface FaultTimeout {
+  readonly type: 'timeout';
+}
+/** Close the connection without a response. */
+export interface FaultDropConnection {
+  readonly type: 'dropConnection';
+}
+/** Fail a write as a conflict: `ABORTED` from Firestore, HTTP 412 from Storage. */
+export interface FaultTransactionConflict {
+  readonly type: 'transactionConflict';
+}
+/** Fail the attempt and restart the Functions runner. */
+export interface FaultCrashRunner {
+  readonly type: 'crashRunner';
+}
+/** Fail a background attempt without retrying it. */
+export interface FaultDeadLetter {
+  readonly type: 'deadLetter';
+}
+/** Deliver an event `count` extra times, an integer from 1 through 100. */
+export interface FaultDuplicate {
+  readonly type: 'duplicate';
+  readonly count: number;
+}
+export type FaultAction =
+  | FaultReturnError<string>
+  | FaultDelay
+  | FaultTimeout
+  | FaultDropConnection
+  | FaultTransactionConflict
+  | FaultCrashRunner
+  | FaultDeadLetter
+  | FaultDuplicate;
+
+/** Which occurrences of an operation a rule applies to. */
+export interface FaultMatch<Operation extends FaultOperation = FaultOperation> {
+  readonly operation: Operation;
+  /** Only the nth occurrence, counted from 1 since the plan was installed; every occurrence when omitted. */
+  readonly nth?: number;
+}
+/** With `function`, `nth` counts the occurrences of that function. */
+export interface FaultFunctionsMatch<Operation extends 'functions.invoke' | 'functions.deliver'> extends FaultMatch<Operation> {
+  readonly function?: string;
+  /** Only events of this type. HTTP and callable invocations have no event type and never match. */
+  readonly eventType?: string;
+}
+
+type FaultCommonAction<Code extends string> = FaultReturnError<Code> | FaultDelay | FaultTimeout | FaultDropConnection;
+/** Storage and `functions.invoke` also take an HTTP status, as a string from `'400'` through `'599'`. */
+type FaultHttpCode = FaultStatusCode | `${number}`;
+
+/** One rule. The type accepts only the actions the daemon allows for the operation. */
+export type FaultRule =
+  | { readonly match: FaultMatch<'firestore.commit'>; readonly action: FaultCommonAction<FaultStatusCode> | FaultTransactionConflict }
+  | { readonly match: FaultMatch<'firestore.read' | 'firestore.beginTransaction'>; readonly action: FaultCommonAction<FaultStatusCode> }
+  | { readonly match: FaultMatch<'storage.upload'>; readonly action: FaultCommonAction<FaultHttpCode> | FaultTransactionConflict }
+  | { readonly match: FaultMatch<Exclude<FaultStorageOperation, 'storage.upload'>>; readonly action: FaultCommonAction<FaultHttpCode> }
+  | { readonly match: FaultFunctionsMatch<'functions.invoke'>; readonly action: FaultCommonAction<FaultHttpCode> | FaultCrashRunner | FaultDeadLetter }
+  | { readonly match: FaultFunctionsMatch<'functions.deliver'>; readonly action: FaultDuplicate };
+
+/** A fault that fired. */
+export interface FaultRecord {
+  readonly operation: FaultOperation;
+  /** Occurrence of the operation, counted from 1. */
+  readonly occurrence: number;
+  /** Occurrence of the operation for `function`, or `null` when no function was involved. */
+  readonly functionOccurrence: number | null;
+  readonly function: string | null;
+  /** The action as text, such as `returnError ABORTED`, `delay 30s` or `duplicate x2`. */
+  readonly action: string;
+}
+
+export interface FaultReport {
+  readonly session: string;
+  /** The installed plan with omitted match keys as `null`, or `null` when no plan is installed. */
+  readonly plan: {
+    readonly seed: number;
+    readonly rules: readonly {
+      readonly match: {
+        readonly operation: FaultOperation;
+        readonly nth: number | null;
+        readonly function: string | null;
+        readonly eventType: string | null;
+      };
+      readonly action: FaultAction;
+    }[];
+  } | null;
+  /** The newest 1,000 faults that fired, oldest first. */
+  readonly fired: readonly FaultRecord[];
+  /** Older records dropped from `fired`. */
+  readonly droppedFired: number;
+  /** Occurrences per operation, and per `operation|function`, since the plan was installed. */
+  readonly counters: Readonly<Record<string, number>>;
+}
+
+export interface FaultInstallResult {
+  readonly session: string;
+  readonly installed: boolean;
+  /** The number of installed rules. */
+  readonly rules: number;
+}
+
+export interface TestWorldFaults {
+  /** Replace the fault plan and restart its counters. Rejects, keeping the previous plan, when a rule is invalid. */
+  readonly set: (rules: readonly FaultRule[]) => Promise<FaultInstallResult>;
+  /** Read the installed plan, the faults that fired and the occurrence counters. */
+  readonly get: () => Promise<FaultReport>;
+  /** Remove the fault plan with its history and counters. */
+  readonly clear: () => Promise<void>;
+}
+
 /** Frozen world; generation-scoped getters and operations may reject or throw after disposal. */
 export interface TestWorld {
   readonly id: string;
@@ -354,6 +497,11 @@ export interface TestWorld {
   readonly snapshots: TestWorldSnapshots;
   readonly firestore: TestWorldFirestore;
   readonly functions: TestWorldFunctions;
+  /**
+   * Inject faults into this world's Firestore, Storage and Functions. `resetState()` and `restore()` bring
+   * back the plan their snapshot captured, and `reset()` starts without one.
+   */
+  readonly faults: TestWorldFaults;
   /** Read retained Functions runner log lines and structured log entries. */
   readonly logs: () => Promise<FunctionsLogsResponse>;
   /**
