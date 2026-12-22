@@ -50,29 +50,7 @@ void proof_order_key_bounds(void) {
     assert(cmp_mem == 0);
   }
 
-  /* 2. Reference segment escape bounds & `"a/b" < "a!"` order isomorphism on symbolic 0..4 byte slices */
-  uint8_t b1[4], b2[4];
-  size_t l1 = nondet_size();
-  size_t l2 = nondet_size();
-  __CPROVER_assume(l1 <= 4U && l2 <= 4U);
-  for (size_t i = 0U; i < 4U; i++) {
-    b1[i] = nondet_u8();
-    b2[i] = nondet_u8();
-  }
-  femu_slice_t s1 = femu_slice_from_bytes(b1, l1);
-  femu_slice_t s2 = femu_slice_from_bytes(b2, l2);
-  size_t m1 = 0U, m2 = 0U;
-  assert(measure_reference_segments_checked(s1, &m1) == FEMU_CODEC_OK);
-  assert(measure_reference_segments_checked(s2, &m2) == FEMU_CODEC_OK);
-  assert(m1 >= 4U && m1 <= l1 * 2U + 4U);
-  assert(m2 >= 4U && m2 <= l2 * 2U + 4U);
-
-  uint8_t out1[12], out2[12];
-  size_t w1 = emit_reference_segments(out1, sizeof(out1), s1);
-  size_t w2 = emit_reference_segments(out2, sizeof(out2), s2);
-  assert(w1 == m1 && w2 == m2);
-
-  /* 3. Pulse-extracted `FemuPbWire` tag + payload scanner bounds safety on symbolic 0..5 byte wire slices */
+  /* 2. Pulse-extracted `FemuPbWire` tag + payload scanner bounds safety on symbolic 0..5 byte wire slices */
   uint8_t wire[5];
   uint32_t wlen = (uint32_t)nondet_size();
   __CPROVER_assume(wlen <= 5U);
@@ -91,4 +69,34 @@ void proof_order_key_bounds(void) {
       assert(end_off >= next && end_off <= wlen);
     }
   }
+}
+
+void proof_order_key_references(void) {
+  /* A reference is written within its measure, and the measure within two bytes per input byte and the terminators, on
+   * symbolic 0..4 byte slices. */
+  uint8_t bytes[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  size_t len = nondet_size();
+  __CPROVER_assume(len <= 4U);
+  femu_slice_t s = femu_slice_from_bytes(bytes, len);
+  size_t measured = 0U;
+  uint8_t out[12];
+  assert(measure_reference_segments_checked(s, &measured) == FEMU_CODEC_OK);
+  assert(measured >= 4U && measured <= len * 2U + 4U);
+  assert(emit_reference_segments(out, sizeof(out), s) == measured);
+}
+
+/* A numeric ID `__id<digit>__`, alone or before another segment, is written within its measure as `00 01` and its
+ * number, and a near miss is a string segment. */
+void proof_order_key_numeric_id(void) {
+  uint8_t id[8] = {'_', '_', 'i', 'd', nondet_u8(), '_', '_', nondet_u8()};
+  size_t len = nondet_size();
+  __CPROVER_assume(len >= 7U && len <= 8U);
+  femu_slice_t s = femu_slice_from_bytes(id, len);
+  size_t measured = 0U;
+  uint8_t out[20];
+  assert(measure_reference_segments_checked(s, &measured) == FEMU_CODEC_OK && measured <= sizeof(out));
+  assert(emit_reference_segments(out, sizeof(out), s) == measured);
+  bool numeric = id[4] >= '0' && id[4] <= '9' && (len == 7U || id[7] == '/');
+  assert((out[0] == 0U && out[1] == 1U) == numeric);
+  if (numeric) assert(out[2] == 0x80U && out[9] == id[4] - '0' && measured == (len == 7U ? 12U : 14U));
 }

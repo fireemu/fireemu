@@ -8,6 +8,14 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Firestore: `recursiveDelete(collection)` of the Admin SDK no longer leaves documents whose IDs start with a digit or an uppercase letter. Numeric IDs (`__id<int64>__`) now sort before every other ID, in integer order.
+- Firestore (`strict`): accept the reference bounds that the Admin SDK's `recursiveDelete` puts in its query filters instead of answering `INVALID_ARGUMENT`.
+- Firestore Security Rules: prove a `list` rule from nested field paths, every value of `in` and `documentId() in`, `array-contains`, `array-contains-any`, `<`, `<=`, `>`, `>=`, `!=`, `not-in`, and an `OR` below an `AND` (each branch has to satisfy the rule). A field the query does not constrain still never satisfies a condition on its value, and `resource.get([...], default)` no longer answers the default for such a field.
+- Firestore: `beginTransaction` with `retryTransaction` releases the locks of the attempt it replaces, and refuses a token this database did not issue or one of a read-only transaction.
+- Firestore: `arrayUnion`, `arrayRemove`, `array-contains-any` and `in` on large arrays use memory in proportion to the two lists instead of their product.
+
 ## [1.0.0-rc.5] - 2026-12-22
 
 ### Added

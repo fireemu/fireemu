@@ -640,6 +640,14 @@ The Enterprise REST and gRPC executors apply offset and limit in stage order, wi
 
 CBMC checks map-entry wire slicing for symbolic inputs up to six bytes and concrete repeated and malformed entries. The integer formatting branch is checked for pointer, bounds and overflow safety across symbolic 64-bit inputs and allocation failure. Decimal text equivalence relies on libc and is exercised by public boundary comparisons.
 
+## Firestore list proofs, numeric IDs and retried transactions
+
+A `list` is allowed when its rule holds for every document the query can return. The filter is expanded into disjuncts one at a time, and each is judged on an abstract `resource.data` that holds what the disjunct says about each field path: one value, a range with exclusions, a list with a known member, or a map known in part. `femu_cel_abstract` and `femu_fs_query_proof` are proved with PAL: the first shows that an answer given for a range holds for every value of the range. `test_strict_firestore_7_list_soundness` runs random queries against 58 conditions and checks that each document a proven list returns can also be read with `get` under the same condition. `firestore-rules-list-proof.pict` covers the pairs of operator, condition, path, nesting and profile. `"key" in resource.data`, `keys()`, `size()` and `get(key, default)` answer from the constrained keys, as recorded in production, so they are left out of the soundness test. A disjunct with two different equalities on one field is refused.
+
+A reference segment `__id<int64>__` is encoded before every other segment and by its signed value. PAL proves the recognizer, and `proof_order_key_numeric_id` checks the encoding order with CBMC. The Rust implementation still compares these segments by bytes, so the two differ for documents next to a numeric ID.
+
+`FirestoreTxLocks.tla` models the retry of a live attempt. TLC checks that the abandoned attempt keeps no lock, and `FirestoreTxLocks.retry_keeps.cfg` has to violate that. `test_strict_firestore_7_array_memory` bounds the arena of an array transform with 28,000 elements and 10,000 operands to 64 MiB.
+
 ## Firestore R18 query compatibility
 
 Firestore's query proof represents a top-level `IS_NULL` filter as a concrete null in the abstract resource. Document selection still applies the original unary filter. The REST RunQuery refusal path consults an already signature-verified caller's claims only to choose the response envelope. Authorization has already refused the target project. The follow-up claims check uses the issuer project's read-only session scope and restores the original scope before forming the response.

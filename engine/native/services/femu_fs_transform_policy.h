@@ -6,15 +6,6 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* The first failure wins. Only allocation failures propagate via the separate OOM output. */
-static inline uint32_t femu_fs_encoding_result(uint32_t first, uint32_t second)
-  _ensures(return == (first == 0 && second == 0 ? 1 : (first != 0 ? first : second) == 1 ? 2 : 0))
-{
-  if (first != 0U) return first == 1U ? 2U : 0U;
-  if (second != 0U) return second == 1U ? 2U : 0U;
-  return 1U;
-}
-
 /* No work, allocate the result vector, or reject a batch over the transform limit. */
 static inline uint32_t femu_fs_transform_state(size_t count)
   _ensures(return == (count == 0 ? 0 : count > 500 ? 2 : 1))
@@ -34,6 +25,20 @@ static inline bool femu_fs_bounded_growth(size_t used, size_t amount, size_t lim
   if (used > limit || amount > limit - used) return false;
   *total = used + amount;
   return true;
+}
+
+/* An array transform over the base array: appending keeps every element, removing only those no operand equals. */
+static inline bool femu_fs_array_keeps(bool append, bool listed)
+  _ensures(return == (append || !listed))
+{
+  return append || !listed;
+}
+
+/* Of the operands equal to each other the first is appended, unless the base array has one already. */
+static inline bool femu_fs_array_appends(bool first_of_equals, bool present)
+  _ensures(return == (first_of_equals && !present))
+{
+  return first_of_equals && !present;
 }
 
 /* Array transforms add one level to the number of parent maps. */

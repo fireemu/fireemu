@@ -240,6 +240,7 @@ typedef struct {
   /* Terminated because its write commit was refused while read-only (strict): reads and commits on it then answer
    * INVALID_ARGUMENT, and a rollback OK (reference `store.rs` `TransactionState::CommitRefused`). */
   bool commit_refused;
+  bool read_only; /* Kept when the transaction ends: a retry must not name a read-only one. */
   bool expired; /* An idle timeout still permits rollback until the total deadline. */
   /* While a commit of this transaction waits for another's locks: the request that waits (a
    * server-chosen owner id, never `0`) and the writes it would make. */

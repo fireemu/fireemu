@@ -422,6 +422,89 @@ static FEMU_TEST_NOINLINE void test_order_key_tricky_boundaries(void) {
   femu_value_t r_abang = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = femu_slice_from_cstr("a!")};
   CHECK(compare_values_via_keys(&arena, &r_ab, &r_abang) < 0);
 
+  /* 4b. Numeric document IDs `__id<int64>__` come first, in the order of their numbers, in every segment and at the end
+   * of a reference; a spelling that is not canonical or does not fit is a string ID, so it never ties with the number. */
+  static const struct {
+    const char *text;
+    size_t len;
+  } k_refs[] = {
+#define REF(text) {text, sizeof(text) - 1U}
+      REF("c"),
+      REF("c/__id-9223372036854775808__"),
+      REF("c/__id-9223372036854775808__/s/a"),
+      REF("c/__id-9223372036854775807__"),
+      REF("c/__id-10__"),
+      REF("c/__id-2__"),
+      REF("c/__id-1__"),
+      REF("c/__id0__"),
+      REF("c/__id0__/s/__id7__"),
+      REF("c/__id0__/s/0"),
+      REF("c/__id1__"),
+      REF("c/__id2__"),
+      REF("c/__id10__"),
+      REF("c/__id9223372036854775807__"),
+      REF("c/"),
+      REF("c/\0"),
+      REF("c/0doc"),
+      REF("c/9doc"),
+      REF("c/Adoc"),
+      REF("c/Zdoc"),
+      REF("c/_"),
+      REF("c/__"),
+      REF("c/__id"),
+      REF("c/__id+1__"),
+      REF("c/__id-"),
+      REF("c/__id-01__"),
+      REF("c/__id-0__"),
+      REF("c/__id-9223372036854775809__"),
+      REF("c/__id-__"),
+      REF("c/__id00__"),
+      REF("c/__id01__"),
+      REF("c/__id1_"),
+      REF("c/__id1__x"),
+      REF("c/__id1a__"),
+      REF("c/__id9223372036854775808__"),
+      REF("c/__id99999999999999999999__"),
+      REF("c/__id__"),
+      REF("c/_doc"),
+      REF("c/adoc"),
+      REF("c/zdoc"),
+      REF("c/\xC3\xA9" "doc"),
+      REF("c\0"),
+      REF("c\0/__id-9223372036854775808__"),
+      REF("c\0/a"),
+      REF("c!/a"),
+#undef REF
+  };
+  for (size_t i = 0U; i < sizeof(k_refs) / sizeof(*k_refs); ++i) {
+    for (size_t j = i; j < sizeof(k_refs) / sizeof(*k_refs); ++j) {
+      femu_value_t x = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = {(const uint8_t *)k_refs[i].text, k_refs[i].len}};
+      femu_value_t y = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = {(const uint8_t *)k_refs[j].text, k_refs[j].len}};
+      /* Inside an array the end of the reference meets the next element. */
+      femu_value_t more = {.kind = FEMU_VAL_NULL};
+      femu_value_t xs[] = {x, more}, ys[] = {y};
+      femu_value_t ax = {.kind = FEMU_VAL_ARRAY, .u.array_val = {xs, 2U}}, ay = {.kind = FEMU_VAL_ARRAY, .u.array_val = {ys, 1U}};
+      int want = i == j ? 0 : -1;
+      if (compare_values_via_keys(&arena, &x, &y) != want || (i < j && compare_values_via_keys(&arena, &ax, &ay) >= 0)) {
+        fprintf(stderr, "reference order: %s | %s\n", k_refs[i].text, k_refs[j].text);
+        CHECK(false);
+      }
+    }
+  }
+
+  /* A reference of each length in a buffer of that length: nothing past its end is read (seen by the ASan build). */
+  for (size_t len = 1U; len <= 40U; ++len) {
+    for (int numeric = 0; numeric <= 1; ++numeric) {
+      uint8_t *text = (uint8_t *)malloc(len);
+      CHECK(text != NULL);
+      for (size_t i = 0U; i < len; ++i) text[i] = numeric ? (uint8_t)"__id1"[i < 5U ? i : 4U] : (uint8_t)'a';
+      femu_value_t whole = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = {text, len}};
+      femu_value_t start = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = {text, len - 1U}};
+      CHECK(compare_values_via_keys(&arena, &start, &whole) < 0);
+      free(text);
+    }
+  }
+
   /* 5. Vector dimension-first ordering: [9.0] < [0.0, 0.0] */
   double d_v1[] = {9.0};
   double d_v2[] = {0.0, 0.0};
@@ -31580,6 +31663,7 @@ static void check_regex_http(const char *condition, const char *fault, uint16_t 
 #include "test_mut_firestore.inc"
 #include "test_strict_firestore_5.inc"
 #include "test_strict_firestore_6.inc"
+#include "test_strict_firestore_7.inc"
 #include "test_mut_storage_appcheck.inc"
 #include "test_mut_core.inc"
 /* PubSub 1..6 and RTDB 1..4, 12, 12b are compiled in parallel TUs (`test_tu_pubsub.c`, `test_tu_rtdb.c`).
@@ -32240,6 +32324,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_STRICT_FIRESTORE_4(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_6(X) \
+  FEMU_TEST_SUITES_STRICT_FIRESTORE_7(X) \
   FEMU_TEST_SUITES_FS_WEBCHANNEL(X) \
   FEMU_TEST_SUITES_LARGE_RESPONSES(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE(X) \

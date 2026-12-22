@@ -230,6 +230,26 @@ static size_t emit_escaped_bytes(uint8_t *dst, size_t cap, femu_slice_t s) {
   return written <= cap ? written : 0U;
 }
 
+/* The first NUL or slash at or after `at`, or the end. */
+static size_t reference_run_end(femu_slice_t s, size_t at) {
+  while (s.len - at >= 16U) {
+    if (femu_simd_any_zero_or_slash16(s.ptr + at)) return at + femu_simd_first_zero_or_slash16(s.ptr + at);
+    at += 16U;
+  }
+  while (at < s.len && s.ptr[at] != 0U && s.ptr[at] != 0x2FU) at++;
+  return at;
+}
+
+/* Whether the segment at `at` is a numeric ID; `*end` is then where it ends and `*key` its order. */
+static bool reference_numeric_segment(femu_slice_t s, size_t at, size_t *end, uint64_t *key) {
+  if (s.len - at < 7U || s.ptr[at] != 0x5FU || s.ptr[at + 1U] != 0x5FU) return false;
+  *end = femu_ok_numeric_id_end(s.ptr, s.len, at);
+  return femu_ok_numeric_id(s.ptr + at, *end - at, key);
+}
+
+/* A reference is its segments and then `00 00`. A numeric ID is `00 01` and eight big-endian bytes; any other segment
+ * is its bytes, with NUL as `00 FF`, and then `00 02`. So the end sorts before a numeric ID, that before every string
+ * ID, and a segment before the longer ones it starts. */
 static femu_codec_err_t measure_reference_segments_checked(femu_slice_t s, size_t *out_len) {
   if (s.len > 0U && s.ptr == NULL) {
     return FEMU_CODEC_ERR_INVALID_INPUT;
@@ -238,72 +258,54 @@ static femu_codec_err_t measure_reference_segments_checked(femu_slice_t s, size_
   if ((uint64_t)s.len > budget) {
     return FEMU_CODEC_ERR_KEY_TOO_LARGE;
   }
-  size_t extra = 0U;
+  uint64_t total = 2ULL;
   size_t at = 0U;
-  while (s.len - at >= 16U) {
-    if (!femu_simd_any_zero_or_slash16(s.ptr + at)) {
-      at += 16U;
+  bool starts = true; /* `at` is the start of a segment, not a byte after a NUL within one. */
+  for (;;) {
+    size_t end = 0U;
+    uint64_t key = 0ULL;
+    if (starts && reference_numeric_segment(s, at, &end, &key)) {
+      total += 10ULL;
     } else {
-      uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
-      extra += 1U;
-      at += (size_t)hit + 1U;
+      end = reference_run_end(s, at);
+      total += (uint64_t)(end - at) + 2ULL;
     }
+    if (end == s.len) break;
+    starts = s.ptr[end] == 0x2FU;
+    at = end + 1U;
   }
-  while (at < s.len) {
-    uint8_t b = s.ptr[at++];
-    if (b == 0U || b == 0x2FU) {
-      extra += 1U;
-    }
-  }
-  uint64_t sum1 = 0ULL, sum2 = 0ULL;
-  if (!femu_checked_add_u64((uint64_t)s.len, (uint64_t)extra, budget, &sum1) ||
-      !femu_checked_add_u64(sum1, 4ULL, budget, &sum2)) {
-    return FEMU_CODEC_ERR_KEY_TOO_LARGE;
-  }
-  *out_len = (size_t)sum2;
+  if (total > budget) return FEMU_CODEC_ERR_KEY_TOO_LARGE;
+  *out_len = (size_t)total;
   return FEMU_CODEC_OK;
 }
 
 static size_t emit_reference_segments(uint8_t *dst, size_t cap, femu_slice_t s) {
   size_t written = 0U;
   size_t at = 0U;
-  while (s.len - at >= 16U) {
-    if (!femu_simd_any_zero_or_slash16(s.ptr + at)) {
-      memcpy(dst + written, s.ptr + at, 16U);
-      written += 16U;
-      at += 16U;
-    } else {
-      uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
-      if (hit > 0U) {
-        memcpy(dst + written, s.ptr + at, (size_t)hit);
-        written += (size_t)hit;
-      }
-      uint8_t sep = s.ptr[at + hit];
-      dst[written] = 0x00U;
-      dst[written + 1U] = sep == 0U ? 0xFFU : 0x01U;
-      written += 2U;
-      at += (size_t)hit + 1U;
-    }
-  }
-  while (at < s.len) {
-    uint8_t b = s.ptr[at++];
-    if (b == 0U) {
-      dst[written] = 0x00U;
-      dst[written + 1U] = 0xFFU;
-      written += 2U;
-    } else if (b == 0x2FU) {
+  bool starts = true;
+  for (;;) {
+    size_t end = 0U;
+    uint64_t key = 0ULL;
+    if (starts && reference_numeric_segment(s, at, &end, &key)) {
       dst[written] = 0x00U;
       dst[written + 1U] = 0x01U;
-      written += 2U;
+      femu_write_be64(dst, cap, written + 2U, key);
+      written += 10U;
     } else {
-      dst[written++] = b;
+      end = reference_run_end(s, at);
+      if (end > at) memcpy(dst + written, s.ptr + at, end - at);
+      written += end - at;
+      dst[written] = 0x00U;
+      dst[written + 1U] = end < s.len && s.ptr[end] == 0U ? 0xFFU : 0x02U;
+      written += 2U;
     }
+    if (end == s.len) break;
+    starts = s.ptr[end] == 0x2FU;
+    at = end + 1U;
   }
   dst[written] = 0x00U;
-  dst[written + 1U] = 0x01U;
-  dst[written + 2U] = 0x00U;
-  dst[written + 3U] = 0x00U;
-  written += 4U;
+  dst[written + 1U] = 0x00U;
+  written += 2U;
   return written <= cap ? written : 0U;
 }
 

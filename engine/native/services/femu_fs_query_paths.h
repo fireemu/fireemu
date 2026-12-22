@@ -95,6 +95,24 @@ static inline uint32_t femu_fs_query_timestamp_action(uint32_t kind, uint32_t de
   return 0U;
 }
 
+/* How much of a segment names something in a key a query compares with. The Admin SDK ends the range over one collection
+ * at `<collection>` NUL, the first key after every path below it, so one NUL there is not part of the collection ID. */
+static inline size_t femu_fs_query_key_bytes(_array const uint8_t *s, size_t n, bool collection)
+  _requires(n <= s._length)
+  _ensures(return == (collection && n > 0 && s[n - 1] == 0 ? n - 1 : n))
+{
+  if (collection && n > 0U && s[n - 1U] == 0U) return n - 1U;
+  return n;
+}
+
+/* Whether a segment with this fault (`femu_path_err_t`) can stand in such a key. The SDK also bounds the range with the
+ * first numeric document ID, `__id-9223372036854775808__`: reserved (7), and still a position in the order of keys. */
+static inline bool femu_fs_query_key_segment(uint32_t fault, bool collection, bool numeric)
+  _ensures(return == (fault == 0 || (fault == 7 && !collection && numeric)))
+{
+  return fault == 0U || (fault == 7U && !collection && numeric);
+}
+
 /* Reference filter errors, in order. A wrong type takes precedence over a foreign database and a malformed document. */
 static inline uint32_t femu_fs_query_reference_action(bool is_reference, bool same_database, bool production, bool parsed)
   _ensures(return == (!is_reference ? 1 : !same_database ? 2 : production && !parsed ? 3 : 0))

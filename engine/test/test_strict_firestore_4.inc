@@ -3028,12 +3028,9 @@ static const char *sf4_in(char *out, size_t cap, const char *field, const char *
   return out;
 }
 
-/* Reference adapter-grpc `rules.rs` `abstract_resource` (1965-1977): an `in` filter makes its field one of the
- * candidates (`RulesValue::OneOf`), and core-rules `eval.rs` (4859-4868, `unanimous`) decides a comparison with it only
- * when every candidate answers the same. So `owner in [uid]` (fs-rules `query/constraints#owner-in-own`) and `public in
- * [true]` (`#public-in`) are proven like the equality, as is a list repeating the one value; a list holding another
- * value, an empty one or a different value is not proven and the query is refused. A `__name__` `in` is not taken for
- * an exact document. Both profiles plan the proof the same way. */
+/* Reference core-firestore `query.rs` `dnf_of`: an `in` filter is one disjunct per value, each proven like the equality
+ * (`query/constraints#owner-in-own`, `#public-in`), and the query is allowed when every one of them is. A list holding a
+ * value the rule refuses is refused. Both profiles plan the proof the same way. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in(void) {
   for (int strict = 0; strict <= 1; strict++) {
     sf_ctx_t c;
@@ -3060,8 +3057,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in(void) {
     CHECK(sf4_query(&c, NULL, "qp", sf4_in(f, sizeof(f), "public", "{\"booleanValue\":true}")) == 200U);
     CHECK(sf4_query(&c, NULL, "qp", sf4_in(f, sizeof(f), "public", "{\"booleanValue\":false}")) == 403U);
     CHECK(sf4_query(&c, NULL, "qp", sf4_in(f, sizeof(f), "public", "{\"booleanValue\":true},{\"booleanValue\":false}")) == 403U);
-    /* Every candidate satisfying a different disjunct proves nothing: each comparison is undetermined. */
-    CHECK(sf4_query(&c, NULL, "qd", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"a\"},{\"stringValue\":\"b\"}")) == 403U);
+    /* Each value satisfies another side of the rule's `||`: every disjunct is proven on its own. */
+    CHECK(sf4_query(&c, NULL, "qd", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"a\"},{\"stringValue\":\"b\"}")) == 200U);
+    CHECK(sf4_query(&c, NULL, "qd", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"a\"},{\"stringValue\":\"b\"},{\"stringValue\":\"c\"}")) == 403U);
     CHECK(sf4_query(&c, NULL, "qd", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"a\"}")) == 200U);
     /* A query number cannot establish its Rules type, as with an equality. */
     CHECK(sf4_query(&c, NULL, "qn", sf4_in(f, sizeof(f), "n", "{\"integerValue\":\"1\"}")) == 403U);
@@ -3355,10 +3353,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_budget_then_true(vo
 }
 
 /* The pairwise table verification/pict/firestore-rules-query-in.tsv over the `in` proof: candidate list x rule x
- * caller x profile x companion filter. The expected answer follows the reference's unanimity (a comparison is decided
- * only when every candidate answers alike), with one recorded difference: `owner is string` over two different strings
- * is decided by the reference (every candidate is a string) but left unproven here, the refusing side. An empty `in` is
- * refused before the rules. */
+ * caller x profile x companion filter. Every candidate is a disjunct proven on its own (`query.rs` `dnf_of`), so the
+ * expected answer is the conjunction of theirs; a candidate that contradicts an equality on the same field is left
+ * unproven, the refusing side. An empty `in` is refused before the rules. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in_pairwise(void) {
   FILE *fp = fopen("verification/pict/firestore-rules-query-in.tsv", "r");
   CHECK(fp != NULL);
@@ -3387,9 +3384,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in_pairwise(v
                        : sf4_is(values, "Mixed")    ? "{\"stringValue\":\"alice\"},{\"stringValue\":\"bob\"}"
                        : sf4_is(values, "OtherOne") ? "{\"stringValue\":\"bob\"}"
                                                     : "";
-    const char *proven = sf4_is(values, "One") || sf4_is(values, "Repeat") ? "alice"
-                         : sf4_is(values, "OtherOne")                      ? "bob"
-                                                                           : NULL;
+    const char *candidates[2] = {sf4_is(values, "OtherOne") ? "bob" : "alice", sf4_is(values, "Mixed") ? "bob" : NULL};
     const char *bearer = sf4_is(caller, "Alice") ? sf_user(&c, "alice") : sf4_is(caller, "Bob") ? sf_user(&c, "bob") : NULL;
     const char *uid = sf4_is(caller, "Alice") ? "alice" : sf4_is(caller, "Bob") ? "bob" : NULL;
     char in[512], where[1200];
@@ -3402,11 +3397,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in_pairwise(v
                "\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"%s\"}}}]}}",
                in, sf4_is(extra, "SameEq") ? "owner" : "other", sf4_is(extra, "SameEq") ? "alice" : "z");
     }
-    bool allowed = false;
-    if (proven != NULL) {
-      if (sf4_is(rule, "EqUid")) allowed = uid != NULL && strcmp(uid, proven) == 0;
-      if (sf4_is(rule, "EqConst")) allowed = strcmp(proven, "alice") == 0;
-      if (sf4_is(rule, "Either") || sf4_is(rule, "IsString")) allowed = true;
+    bool allowed = true;
+    for (size_t i = 0U; i < 2U && candidates[i] != NULL; i++) {
+      bool alice = strcmp(candidates[i], "alice") == 0;
+      if (sf4_is(rule, "EqUid")) allowed = allowed && uid != NULL && strcmp(uid, candidates[i]) == 0;
+      if (sf4_is(rule, "EqConst")) allowed = allowed && alice;
+      if (sf4_is(extra, "SameEq")) allowed = allowed && alice;
     }
     uint16_t want = sf4_is(values, "Empty") ? 400U : allowed ? 200U : 403U;
     uint16_t got = sf4_query(&c, bearer, rule, where);

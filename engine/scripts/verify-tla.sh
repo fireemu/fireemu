@@ -255,6 +255,7 @@ schedule_tlc_violation FunctionsEventOwnerCapacity share OtherUsesSpare
 schedule_tlc_violation FirestoreTxLocks optimistic ReadLocksHonoured
 schedule_tlc_violation FirestoreTxLocks no_cancel WaitRecordsBelongToWaiters
 schedule_tlc_violation FirestoreTxLocks no_deadlock NoWaitCycle
+schedule_tlc_violation FirestoreTxLocks retry_keeps RetriedHoldsNothing
 schedule_tlc FsTtl "$TLC_WORKERS_LIGHT"
 schedule_tlc FsManagedFragments "$TLC_WORKERS_LIGHT"
 schedule_tlc FirestoreNoop "$TLC_WORKERS_LIGHT"

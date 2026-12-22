@@ -365,6 +365,8 @@ harness verification/cbmc/verify_arena.c proof_arena_lifecycle 0 "" "--object-bi
 harness verification/cbmc/verify_utf8_path.c proof_utf8_rfc3629_equiv 0 "" "--unwind 8"
 harness verification/cbmc/verify_utf8_path.c proof_firestore_id_safety 0 "" "--unwind 8"
 harness verification/cbmc/verify_order_key.c proof_order_key_bounds 0 "" "--unwind 12"
+harness verification/cbmc/verify_order_key.c proof_order_key_references 0 "" "--unwind 12"
+harness verification/cbmc/verify_order_key.c proof_order_key_numeric_id 0 "" "--unwind 12"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_task_base64 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_json_number_kind.c proof_json_number_kinds_with_options 0 "-DFEMU_SCALAR_SCANS" "--object-bits 12 --unwind 4 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_google_json.c proof_google_json_path 0 "" "--unwind 6 --drop-unused-functions --slice-formula"

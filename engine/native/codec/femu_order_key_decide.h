@@ -161,4 +161,90 @@ static inline uint64_t femu_i64_key(bool negative, uint64_t mag, uint32_t msb, _
   return 9223372036854775806ULL - number;
 }
 
+/* --- Numeric document IDs --- */
+
+/* The order of a reference puts the numeric IDs, written `__id<int64>__`, before every string ID and in the order of
+ * their numbers. `value` is the number of the digits in `i..e` (once it passes 2^63 it is kept). */
+_include_pulse(OrderNumericId,
+  module S = FStar.Seq
+  let rec value (s: S.seq FStar.UInt8.t) (i e: nat) (acc: int) : Tot int (decreases (if i < e then e - i else 0)) =
+    if acc > 9223372036854775808 || i >= e || i >= S.length s then acc
+    else value s (i + 1) e (acc * 10 + FStar.UInt8.v (S.index s i) - 48)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The segment starts with `__id`, ends with `__` and has a byte between them. */
+#define FEMU_OK_ID_FRAME(s, n) \
+  (n >= 7 && s[0] == 95 && s[1] == 95 && s[2] == 105 && s[3] == 100 && s[n - 2] == 95 && s[n - 1] == 95)
+#define FEMU_OK_ID_NEGATIVE(s, n) (n >= 7 && s[4] == 45)
+/* Where the digits start: after the `-` of a negative number. */
+#define FEMU_OK_ID_FIRST(s, n) (FEMU_OK_ID_NEGATIVE(s, n) ? 5 : 4)
+#define FEMU_OK_ID_VALUE(s, n) \
+  ((_specint)_inline_pulse(OrderNumericId.value (reveal val_s) (if SizeT.v $(n) >= 5 && Seq.length (reveal val_s) > 4 && UInt8.v (Seq.index (reveal val_s) 4) = 45 then 5 else 4) (if SizeT.v $(n) >= 2 then SizeT.v $(n) - 2 else 0) 0))
+
+/* Whether the path segment `s[0..n)` is a numeric ID in its one canonical spelling: `__id`, an int64 in decimal
+ * without `+`, leading zeros or `-0`, and `__`. `*key` is then the number plus 2^63, whose unsigned order is the order
+ * of the numbers. Any other spelling is a string ID, so two different segments never share a key. */
+static inline bool femu_ok_numeric_id(_array const uint8_t *s, size_t n, _out uint64_t *key)
+  _requires(n <= s._length)
+  _ensures(return == (FEMU_OK_ID_FRAME(s, n) && FEMU_OK_ID_FIRST(s, n) < n - 2 &&
+                      _forall(size_t j, (FEMU_OK_ID_FIRST(s, n) <= j && j < n - 2) ==> (s[j] >= 48 && s[j] <= 57)) &&
+                      (s[FEMU_OK_ID_FIRST(s, n)] == 48 ==> (n == 7)) &&
+                      FEMU_OK_ID_VALUE(s, n) <= (FEMU_OK_ID_NEGATIVE(s, n) ? 9223372036854775808ULL : 9223372036854775807ULL)))
+  _ensures(return ==> (_specint)*key == (FEMU_OK_ID_NEGATIVE(s, n) ? 9223372036854775808ULL - FEMU_OK_ID_VALUE(s, n)
+                                                                   : 9223372036854775808ULL + FEMU_OK_ID_VALUE(s, n)))
+  _ensures(!return ==> *key == 0)
+{
+  *key = 0U;
+  if (n < 7U) return false;
+  if (s[0] != 95U || s[1] != 95U || s[2] != 105U || s[3] != 100U || s[n - 2U] != 95U || s[n - 1U] != 95U) return false;
+  bool negative = s[4] == 45U;
+  size_t first = negative ? 5U : 4U;
+  size_t end = n - 2U;
+  if (first >= end) return false;
+  if (s[first] == 48U && n != 7U) return false;
+  uint64_t limit = negative ? 9223372036854775808ULL : 9223372036854775807ULL;
+  uint64_t acc = 0U;
+  size_t i = first;
+  while (i < end)
+    _invariant(n >= 7 && n <= s._length && end == n - 2 && first <= i && i <= end && first < end)
+    _invariant(first == FEMU_OK_ID_FIRST(s, n) && negative == FEMU_OK_ID_NEGATIVE(s, n))
+    _invariant(limit == (negative ? 9223372036854775808ULL : 9223372036854775807ULL) && acc <= limit && *key == 0)
+    _invariant(_forall(size_t j, (first <= j && j < i) ==> (s[j] >= 48 && s[j] <= 57)))
+    _invariant(FEMU_OK_ID_VALUE(s, n) ==
+               (_specint)_inline_pulse(OrderNumericId.value (reveal val_s) (SizeT.v $(i)) (SizeT.v $(end)) (UInt64.v $(acc))))
+    _decreases(end - i)
+  {
+    uint8_t c = s[i];
+    if (c < 48U || c > 57U) return false;
+    uint64_t d = (uint64_t)(c - 48U);
+    if (acc > (limit - d) / 10U) return false;
+    acc = acc * 10U + d;
+    i++;
+  }
+  *key = negative ? 9223372036854775808ULL - acc : 9223372036854775808ULL + acc;
+  return true;
+}
+
+/* The end of the path segment that starts at `at`: the next slash, or `n`. The search stops after 27 bytes, one more
+ * than the longest numeric ID, because only numeric IDs need the end. */
+static inline size_t femu_ok_numeric_id_end(_array const uint8_t *s, size_t n, size_t at)
+  _requires(n <= s._length && at <= n)
+  _ensures(at <= return && return <= n && return - at <= 27)
+  _ensures(_forall(size_t j, (at <= j && j < return) ==> s[j] != 47))
+  _ensures(return == n || return - at == 27 || s[return] == 47)
+{
+  size_t stop = n - at > 27U ? at + 27U : n;
+  size_t i = at;
+  while (i < stop)
+    _invariant(n <= s._length && at <= i && i <= stop && stop <= n)
+    _invariant(stop - at <= 27 && (stop == n || stop - at == 27))
+    _invariant(_forall(size_t j, (at <= j && j < i) ==> s[j] != 47))
+    _decreases(stop - i)
+  {
+    if (s[i] == 47U) return i;
+    i++;
+  }
+  return stop;
+}
+
 #endif
