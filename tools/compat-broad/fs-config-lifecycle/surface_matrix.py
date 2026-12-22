@@ -15,6 +15,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compat-inventory"))
+from legacy_rust import is_legacy, read_bytes  # noqa: E402
+
 CASE_ID = "FS-CONFIG-LIFECYCLE-01"
 SCHEMA = "fs-config-lifecycle-surface-classification-v1"
 DISCOVERY_PATH = "spec/compatibility/upstream/2026-09-09-retry/discovery.json"
@@ -188,16 +191,25 @@ def symbol_citation(path: str, lines: list[str], index: int) -> str:
     return f"{path}::{name}{suffix}"
 
 
+def _source(path: str) -> str | None:
+    """A cited file: the archived Rust implementation from its commit, any other from this checkout."""
+    if is_legacy(path):
+        content = read_bytes(path)
+        return None if content is None else content.decode("utf-8")
+    target = Path(__file__).resolve().parents[3] / path
+    return target.read_text(encoding="utf-8") if target.is_file() else None
+
+
 def citation_resolves(citation: str) -> bool:
-    """Whether a citation still points at something in this checkout.
+    """Whether a citation still points at something in this checkout or the Rust archive.
 
     `path::symbol` must name a declaration of that file today, with `#N` selecting the N-th
     occurrence. A bare path cites a whole file, which only data without items (a JSON
     fixture) may do.
     """
     path_text, separator, symbol = citation.partition("::")
-    path = repo_root() / path_text
-    if not path.is_file():
+    text = _source(path_text)
+    if text is None:
         return False
     if not separator:
         return path_text.endswith(".json")
@@ -205,7 +217,7 @@ def citation_resolves(citation: str) -> bool:
     occurrence = int(suffix) if suffix else 1
     if not name or occurrence < 1:
         return False
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = text.splitlines()
     return len(_occurrences(lines, name, path_text)) >= occurrence
 
 
@@ -217,8 +229,10 @@ def _at(path: str, anchor: str) -> str:
     anchor that no longer appears, or that appears more than once, fails the build instead of
     producing a citation for the wrong place.
     """
-    root = Path(__file__).resolve().parents[3]
-    lines = (root / path).read_text(encoding="utf-8").splitlines()
+    source = _source(path)
+    if source is None:
+        raise ValueError(f"{path}: no such file")
+    lines = source.splitlines()
     hits = [index for index, line in enumerate(lines) if anchor in line]
     if len(hits) != 1:
         raise ValueError(

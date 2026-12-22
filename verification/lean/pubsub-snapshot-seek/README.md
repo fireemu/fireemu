@@ -8,7 +8,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-snapshot-seek.corpus
+lake exe corpus > lean-pubsub-snapshot-seek.corpus
 ```
 
 From the repository root:

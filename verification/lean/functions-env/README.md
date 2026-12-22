@@ -6,5 +6,5 @@ The Rust corpus checks key messages, file names, accepted values and strict erro
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-functions/tests/fixtures/lean-functions-env.corpus
+lake exe corpus > lean-functions-env.corpus
 ```

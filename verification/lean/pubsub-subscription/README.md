@@ -6,7 +6,7 @@ The Lean laws cover acknowledgement and label error priority, the bounded ordere
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-subscription.corpus
+lake exe corpus > ../../../engine/test/data/pubsub/lean-pubsub-subscription.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-core-pubsub -E 'binary(pubsub_subscription_lean_corpus)'`.

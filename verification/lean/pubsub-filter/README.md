@@ -6,7 +6,7 @@ The 741 corpus rows evaluate typed expressions independently of the Rust syntax 
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-filter.corpus
+lake exe corpus > ../../../engine/test/data/pubsub/lean-pubsub-filter.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-core-pubsub -E 'binary(pubsub_filter_lean_corpus)'`.

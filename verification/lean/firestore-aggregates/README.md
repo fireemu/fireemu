@@ -12,7 +12,7 @@ From this directory with the pinned toolchain:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-firestore-aggregates.corpus
+lake exe corpus > lean-firestore-aggregates.corpus
 ```
 
 From the repository root:

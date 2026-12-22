@@ -27,7 +27,7 @@ Run these commands in this directory with the pinned toolchain installed.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-cursor-order.corpus
+lake exe corpus > lean-cursor-order.corpus
 ```
 
 `crates/fireemu-core-firestore/tests/cursor_order_lean_corpus.rs` drives the private comparison and admission functions through public versioned store queries, and checks returned cursors through the public builder. Its proptest varies field values, directions, explicit names, pivot documents and prefix lengths.

@@ -6,7 +6,7 @@ The guarded theorems prove insertion order and stability of previously observed 
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-export/tests/fixtures/lean-export-managed-schema.corpus
+lake exe corpus > lean-export-managed-schema.corpus
 ```
 
 From the repository root run `cargo nextest run -p fireemu-core-export --test export_managed_schema_lean_corpus`.

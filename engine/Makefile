@@ -171,6 +171,13 @@ LIB_SRCS += native/hosting/femu_hosting.c native/hosting/femu_hosting_config.c
 SAN_CFLAGS ?= -std=c11 -O1 -g -ffp-contract=off -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 # Sanitizer runtimes ship with the system clang on macOS; elsewhere use $(CC).
 SAN_CC ?= $(shell if [ -x /usr/bin/clang ]; then echo /usr/bin/clang; else echo $(CC); fi)
+# clang's UBSan checks 128-bit multiplications through __muloti4, which is in compiler-rt but not in the libgcc
+# that clang links by default on Linux.
+ifeq ($(shell uname -s),Linux)
+ifneq ($(findstring clang,$(notdir $(firstword $(SAN_CC)))),)
+SAN_LDLIBS += --rtlib=compiler-rt --unwindlib=libgcc
+endif
+endif
 FUZZ_SECONDS ?= 60
 
 all: build
@@ -450,7 +457,7 @@ $(SAN_OBJ_ROOT)/%.o: %.c
 
 build/test_main_asan: $(SAN_OBJS)
 	@mkdir -p build
-	$(SAN_CC) $(SAN_CFLAGS) $(SAN_OBJS) $(LDFLAGS) $(LDLIBS) -o build/test_main_asan
+	$(SAN_CC) $(SAN_CFLAGS) $(SAN_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/test_main_asan
 
 # The live Functions E2E suites spawn build/femu_cli and the Node worker, so the release CLI must exist too.
 test-asan:
@@ -499,7 +506,7 @@ $(FUZZ_OBJ_ROOT)/harness_%.o: test/fuzz/fuzz_targets.c
 
 build/fuzz/replay_%: $(FUZZ_LIB_OBJS) $(FUZZ_OBJ_ROOT)/harness_%.o
 	@mkdir -p build/fuzz
-	$(SAN_CC) $(SAN_CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+	$(SAN_CC) $(SAN_CFLAGS) $^ $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o $@
 
 fuzz-replay-bins: $(patsubst %,build/fuzz/replay_%,$(FUZZ_TARGETS))
 

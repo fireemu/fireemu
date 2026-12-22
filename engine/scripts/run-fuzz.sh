@@ -103,6 +103,10 @@ case "$mode" in
       exit 1
     fi
     echo "[fuzz] compiler: $fcc"
+    # On Linux the UBSan check of 128-bit multiplications needs compiler-rt (see SAN_LDLIBS in the Makefile).
+    if [ "$(uname -s)" = Linux ]; then
+      LDLIBS="$LDLIBS --rtlib=compiler-rt --unwindlib=libgcc"
+    fi
     failed=0
     for t in $TARGETS; do
       if [ -n "$only" ] && [ "$only" != "$t" ]; then continue; fi

@@ -163,7 +163,7 @@ The toolchain is pinned in `lean-toolchain`; `elan` downloads it on first use.
 
 ```sh
 lake build                 # checks every proof and the production rows, builds the generator
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-index-merge.corpus
+lake exe corpus > ../../../engine/test/data/firestore/lean-index-merge.corpus
 ```
 
 The Rust side is `crates/fireemu-core-firestore/tests/index_merge_lean_corpus.rs`: it replays

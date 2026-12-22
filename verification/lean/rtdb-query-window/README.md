@@ -10,7 +10,7 @@ The corpus crosses four orders, eight bounds and five limit shapes for 160 cases
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-database/tests/fixtures/lean-rtdb-query-window.corpus
+lake exe corpus > ../../../engine/test/data/rtdb/lean-rtdb-query-window.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-database --test rtdb_query_window_lean_corpus`.

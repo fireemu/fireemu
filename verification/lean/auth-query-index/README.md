@@ -8,7 +8,7 @@ The corpus exercises trusted artifact imports, exact phone selection across dupl
 
 ```sh
 lake build
-lake exe corpus | cmp - ../../../crates/fireemu-core-auth/tests/fixtures/lean-auth-query-index.corpus
+lake exe corpus | cmp - lean-auth-query-index.corpus
 ```
 
 From the repository root:

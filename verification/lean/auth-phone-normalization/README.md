@@ -6,7 +6,7 @@ The theorems establish that a successful normalization satisfies the raw validat
 
 ```sh
 lake build
-lake exe corpus | cmp - ../../../crates/fireemu-core-auth/tests/fixtures/lean-auth-phone-normalization.corpus
+lake exe corpus | cmp - lean-auth-phone-normalization.corpus
 ```
 
 From the repository root:

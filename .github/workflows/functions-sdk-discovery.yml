@@ -5,29 +5,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/functions-sdk-discovery.yml
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - crates/fireemu/Cargo.toml
-      - crates/fireemu/src/main.rs
-      - crates/fireemu/src/config.rs
-      - crates/fireemu/src/config_discovery.rs
-      - crates/fireemu/src/daemon.rs
-      - crates/fireemu/src/hub.rs
-      - crates/fireemu/src/functions*.rs
-      - crates/fireemu/src/functions/**
-      - crates/fireemu/tests/functions_isolation.rs
-      - crates/fireemu/tests/functions_discovery.rs
-      - crates/fireemu/tests/functions_codebases.rs
-      - crates/fireemu/tests/functions_environment.rs
-      - crates/fireemu/tests/functions_admin_app_check.rs
-      - crates/fireemu/tests/functions_runtime_selection.rs
-      - crates/fireemu/tests/functions_virtual_clock.rs
-      - crates/fireemu/tests/hub.rs
-      - crates/fireemu/tests/census/**
-      - crates/fireemu-adapter-functions/**
-      - crates/fireemu-adapter-http/src/identity_toolkit.rs
-      - crates/fireemu-core-functions/**
+      - engine/**
+      - scripts/build-engine.sh
       - tools/runner-node/**
       - tools/sdk-smoke/**
       - npm/fireemu/testing.mjs
@@ -38,29 +17,8 @@ on:
     branches: [main]
     paths:
       - .github/workflows/functions-sdk-discovery.yml
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - crates/fireemu/Cargo.toml
-      - crates/fireemu/src/main.rs
-      - crates/fireemu/src/config.rs
-      - crates/fireemu/src/config_discovery.rs
-      - crates/fireemu/src/daemon.rs
-      - crates/fireemu/src/hub.rs
-      - crates/fireemu/src/functions*.rs
-      - crates/fireemu/src/functions/**
-      - crates/fireemu/tests/functions_isolation.rs
-      - crates/fireemu/tests/functions_discovery.rs
-      - crates/fireemu/tests/functions_codebases.rs
-      - crates/fireemu/tests/functions_environment.rs
-      - crates/fireemu/tests/functions_admin_app_check.rs
-      - crates/fireemu/tests/functions_runtime_selection.rs
-      - crates/fireemu/tests/functions_virtual_clock.rs
-      - crates/fireemu/tests/hub.rs
-      - crates/fireemu/tests/census/**
-      - crates/fireemu-adapter-functions/**
-      - crates/fireemu-adapter-http/src/identity_toolkit.rs
-      - crates/fireemu-core-functions/**
+      - engine/**
+      - scripts/build-engine.sh
       - tools/runner-node/**
       - tools/sdk-smoke/**
       - npm/fireemu/testing.mjs
@@ -77,10 +35,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-
 jobs:
   real-sdk-discovery:
     runs-on: ubuntu-latest
@@ -89,9 +43,6 @@ jobs:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
       - uses: pnpm/action-setup@v4.3.0
         with:
           version: 10.32.1
@@ -100,54 +51,53 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: tools/sdk-smoke/package-lock.json
-      - uses: Swatinem/rust-cache@v2.9.2
-        with:
-          key: functions-sdk-discovery
       # The runner Node tests load the pinned real firebase-functions SDK from the conformance
       # install, as ci.yml's runner-node job provides it.
       - name: install the pinned real SDK for the runner tests
         run: pnpm -C conformance install --frozen-lockfile
       - name: install the real Functions SDK fixture
         run: npm ci --prefix tools/sdk-smoke --ignore-scripts
-      - name: verify Functions environment isolation
-        run: cargo test -p fireemu --test functions_isolation -- --include-ignored --test-threads=1
-      - name: run every real SDK discovery scenario
-        run: cargo test -p fireemu --test functions_discovery -- --ignored --test-threads=1
-      - name: run every real SDK multi-codebase scenario
-        run: cargo test -p fireemu --test functions_codebases -- --ignored --test-threads=1
-      - name: verify Functions environment, routing, secret isolation and reload
-        run: cargo test -p fireemu --test functions_environment -- --include-ignored
-      - name: verify Admin SDK App Check verification in HTTP functions
-        run: cargo test -p fireemu --test functions_admin_app_check -- --ignored --test-threads=1
-      - name: verify the Hub background-trigger switch with a loaded codebase
-        run: cargo test -p fireemu --test hub -- --ignored --test-threads=1
-      - name: verify Node runtime selection with the installed loader
-        run: cargo test -p fireemu --test functions_runtime_selection
-      - name: verify Functions virtual clock with the installed SDK
+      - name: verify SDK discovery, runner trust boundaries and log attribution
         env:
+          # The SDK inventory tests skip without the installs above; here they must fail instead.
           FIREEMU_REQUIRE_SDK: "1"
-        run: cargo test -p fireemu --test functions_virtual_clock -- --test-threads=1
-      - name: verify runner trust boundaries and log attribution
         run: node --test tools/runner-node/*.test.mjs
+      - name: build fireemu from this commit
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          scripts/build-engine.sh --out build/fireemu
+      # The checks of the engine's Functions runtime that judge the daemon alone: worker environment and
+      # secret isolation per profile, SDK start-up under every product set, passthrough and CORS settings.
+      - name: verify the Functions worker environment and the SDK runtime of the daemon
+        env:
+          FIREEMU_TEST_NODE_MODULES: ${{ github.workspace }}/conformance/node_modules
+        run: |
+          set -eu
+          for check in functions_worker functions_sdk_runtime functions_passthrough functions_cors; do
+            echo "::group::$check"
+            python3 -B "engine/test/differential/$check.py" build/fireemu conformance/node_modules
+            echo "::endgroup::"
+          done
       # The Functions smoke drives the real firebase-admin and firebase-functions SDKs through the
       # daemon: the three checks whose shapes differ by profile (custom event datacontenttype, task
       # queue name, withAuthContext principal) run once per profile. It sat outside every workflow
       # until 2026-11-12, and three of its checks had drifted from the recorded shapes unnoticed.
-      - name: build the fireemu binary for the Functions smoke
-        run: cargo build -p fireemu
       - name: Functions smoke expectations
         run: node --test tools/sdk-smoke/functions-expect.test.mjs
       - name: Functions smoke (strict profile)
+        id: smoke-strict
         working-directory: tools/sdk-smoke
         env:
           FIREEMU_SMOKE_PROFILE: strict
         run: >-
-          ../../target/debug/fireemu exec --config fireemu.smoke.json --project demo-app
+          ../../build/fireemu exec --config fireemu.smoke.json --project demo-app
           --functions functions-project --functions-port 5001 --hub-port 0 -- node functions.mjs
+      # A failure of the strict run must not hide the emulator run.
       - name: Functions smoke (emulator profile)
+        if: ${{ !cancelled() && steps.smoke-strict.conclusion != 'skipped' }}
         working-directory: tools/sdk-smoke
         env:
           FIREEMU_SMOKE_PROFILE: emulator
         run: >-
-          ../../target/debug/fireemu exec --config fireemu.smoke-emulator.json --project demo-app
+          ../../build/fireemu exec --config fireemu.smoke-emulator.json --project demo-app
           --functions functions-project --functions-port 5001 --hub-port 0 -- node functions.mjs

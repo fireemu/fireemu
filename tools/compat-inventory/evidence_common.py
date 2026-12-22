@@ -85,6 +85,11 @@ def save(path: Path, value: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
+#: What the daemon is built from: the C engine, or the archived Rust implementation in a tree that still has it.
+ENGINE_SOURCES = ("engine/Makefile", "engine/native", "engine/tools", "engine/scripts/gen-ui-bundle.py")
+RUST_SOURCES = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "crates")
+
+
 def runtime_inputs(root: Path) -> dict:
     names = (
         subprocess.check_output(
@@ -95,11 +100,8 @@ def runtime_inputs(root: Path) -> dict:
                 "--cached",
                 "--others",
                 "--exclude-standard",
-                "Cargo.toml",
-                "Cargo.lock",
-                "rust-toolchain.toml",
-                ".cargo",
-                "crates",
+                "--",
+                *(RUST_SOURCES if (root / "Cargo.toml").exists() else ENGINE_SOURCES),
             ],
             cwd=root,
         )
@@ -116,6 +118,9 @@ def runtime_inputs_at_commit(commit: str, root: Path = ROOT) -> dict:
         re.fullmatch(r"[0-9a-f]{40}", commit) is not None,
         "invalid runtime source commit",
     )
+    rust = not subprocess.run(
+        ["git", "cat-file", "-e", f"{commit}:Cargo.toml"], cwd=root, stderr=subprocess.DEVNULL, check=False
+    ).returncode
     try:
         names = (
             subprocess.check_output(
@@ -127,11 +132,7 @@ def runtime_inputs_at_commit(commit: str, root: Path = ROOT) -> dict:
                     "--name-only",
                     commit,
                     "--",
-                    "Cargo.toml",
-                    "Cargo.lock",
-                    "rust-toolchain.toml",
-                    ".cargo",
-                    "crates",
+                    *(RUST_SOURCES if rust else ENGINE_SOURCES),
                 ],
                 cwd=root,
             )

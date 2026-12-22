@@ -12,7 +12,7 @@ This contract covers isolated wire helpers. It does not model handshake negotiat
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-logging/tests/fixtures/lean-log-websocket-frame.corpus
+lake exe corpus > lean-log-websocket-frame.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-adapter-logging --test log_websocket_frame_lean_corpus`. Each frame row supplies a length, opcode, payload recipe, and expected header bytes. Text and close rows have explicit payload bytes. Mask rows supply a length, payload recipe, and exact key and result bytes. The replay opens no socket and does not invoke Lean.

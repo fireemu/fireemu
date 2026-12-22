@@ -662,7 +662,7 @@ def test_run_accepts_a_complete_failed_report_and_writes_the_manifest(
                 "command": BUILD_COMMAND,
                 "artifactSha256": artifact,
                 "exitCode": 0,
-                "inputs": {},
+                "inputs": {"engine/Makefile": "c" * 64},
             },
         ),
     )
@@ -787,7 +787,7 @@ def test_run_stops_when_a_report_is_incomplete(tmp_path, monkeypatch):
                 "command": BUILD_COMMAND,
                 "artifactSha256": artifact,
                 "exitCode": 0,
-                "inputs": {},
+                "inputs": {"engine/Makefile": "c" * 64},
             },
         ),
     )

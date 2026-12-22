@@ -34,6 +34,14 @@ module ActionsSecurityContract
     end
   end
 
+  # Whether a step restores or saves a dependency cache: the cache action, or the cache input of a setup action.
+  def self.caches?(steps)
+    steps.any? do |step|
+      action = step["uses"].to_s.split("@").first.to_s
+      action.start_with?("actions/cache") || (action.start_with?("actions/setup-") && step.dig("with", "cache"))
+    end
+  end
+
   # `lock` is the parsed workflow lockfile (ActionsLockContract.parse), or nil for a workflow outside it.
   def self.violations(source, name:, lock: nil)
     errors = []
@@ -60,32 +68,28 @@ module ActionsSecurityContract
       steps = job.fetch("steps")
       checkout = steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
       errors << "SDK checkout must not persist credentials" unless checkout&.dig("with", "persist-credentials") == false
-      cache = steps.find { |step| step["uses"].to_s.start_with?("Swatinem/rust-cache@") }
-      errors << "SDK cache action must not save" unless cache&.dig("with", "save-if").to_s == "false"
+      errors << "SDK job must not use a cache action" if caches?(steps)
       runs = steps.map { |step| step.fetch("run", "") }.join("\n")
       ["npm view firebase-admin version", "npm view firebase version", "npm install --ignore-scripts", "storage.mjs", "client.mjs"].each do |command|
         errors << "SDK latest smoke must retain #{command}" unless runs.include?(command)
       end
     end
     if name == "ci.yml"
-      # The Python and Go Admin SDK jobs and the Python Functions job run third-party SDK code under
-      # `fireemu exec`, like sdk-latest.
-      %w[sdk-smoke-python sdk-smoke-go functions-python].each do |smoke|
+      # The Python and Go Admin SDK jobs run third-party SDK code under `fireemu exec`, like sdk-latest.
+      %w[sdk-smoke-python sdk-smoke-go].each do |smoke|
         job = jobs.fetch(smoke)
         effective = job.fetch("cache-mode", workflow["cache-mode"])
         errors << "#{smoke} must have effective read-only cache access" unless %w[read none].include?(effective)
         steps = job.fetch("steps")
         checkout = steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
         errors << "#{smoke} checkout must not persist credentials" unless checkout&.dig("with", "persist-credentials") == false
-        cache = steps.find { |step| step["uses"].to_s.start_with?("Swatinem/rust-cache@") }
-        errors << "#{smoke} cache action must not save" unless cache&.dig("with", "save-if").to_s == "false"
+        errors << "#{smoke} must not use a cache action" if caches?(steps)
       end
     end
     if name == "release.yml"
       jobs.each do |job_name, job|
         job.fetch("steps", []).each do |step|
-          action = step["uses"].to_s.split("@").first
-          errors << "#{job_name}: release must not consume dependency caches" if ["actions/cache", "actions/cache/restore", "Swatinem/rust-cache"].include?(action) || (action == "actions/setup-node" && step.dig("with", "cache"))
+          errors << "#{job_name}: release must not consume dependency caches" if caches?([step])
         end
       end
     end

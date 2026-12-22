@@ -6,7 +6,7 @@ The Lean laws cover stale acknowledgement behavior, unchanged attempt counters o
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-ack-lease.corpus
+lake exe corpus > ../../../engine/test/data/pubsub/lean-pubsub-ack-lease.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-core-pubsub -E 'binary(pubsub_ack_lease_lean_corpus)'`.

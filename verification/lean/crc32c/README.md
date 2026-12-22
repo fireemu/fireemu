@@ -6,6 +6,6 @@ The corpus crosses byte count, unaligned starting offset, and update chunk width
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-types/tests/fixtures/lean-crc32c.corpus
+lake exe corpus > lean-crc32c.corpus
 cargo test -p fireemu-core-types --test crc32c_lean_corpus
 ```

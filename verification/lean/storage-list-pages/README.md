@@ -10,7 +10,7 @@ Theorems prove that splitting a finite stable stream at a positive page size los
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-storage/tests/fixtures/lean-storage-list-pages.corpus
+lake exe corpus > lean-storage-list-pages.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-core-storage --test storage_list_pages_lean_corpus`.

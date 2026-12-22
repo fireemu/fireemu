@@ -12,6 +12,6 @@ The corpus exhausts conjunction and disjunction with three operands drawn from t
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-rules/tests/fixtures/lean-rules-failure-algebra.corpus
+lake exe corpus > lean-rules-failure-algebra.corpus
 cargo test -p fireemu-core-rules --test rules_failure_algebra_lean_corpus
 ```

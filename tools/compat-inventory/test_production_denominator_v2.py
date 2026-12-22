@@ -1,9 +1,12 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
+import denominator_v2
+import legacy_rust
 import production_denominator_v2 as v2
 import production_denominator_v2_auth_time as overlay
 
@@ -357,3 +360,18 @@ def test_v2_generation_is_immutable_and_deterministic(tmp_path):
     first.write_text(first.read_text().replace('"schemaVersion": 2', '"schemaVersion": 9', 1))
     with pytest.raises(ValueError, match="immutable denominator version"):
         v2.generate(ROOT, mapping, first, report)
+
+
+def test_a_removed_rust_input_is_digested_at_its_bound_commit_and_nothing_else_is_accepted():
+    commit = legacy_rust.LEGACY_COMMIT
+    content = legacy_rust.read_bytes("crates/fireemu/src/main.rs")
+    assert not (ROOT / "crates").exists()
+    assert v2.git_blob_digest(ROOT, commit, "crates/fireemu/src/main.rs") == hashlib.sha256(content).hexdigest()
+    for bound, path, message in [
+        (commit, "crates/absent.rs", "repository path does not exist"),
+        (commit, "crates/../crates/fireemu/src/main.rs", "unsafe repository path"),
+        ("HEAD", "crates/fireemu/src/main.rs", "not a full commit SHA"),
+        ("4" * 40, "crates/fireemu/src/main.rs", "missing at bound commit"),
+    ]:
+        with pytest.raises(v2.ValidationError, match=message):
+            denominator_v2.git_blob_digest(ROOT, bound, path)

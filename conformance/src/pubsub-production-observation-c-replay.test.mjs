@@ -1157,26 +1157,22 @@ test("C entrypoint binds the 338 compiled inputs including resource IAM before w
       issued: put("issued.jsonl", ""),
     });
     const iam = "crates/fireemu-core-pubsub/src/iam.rs";
-    const candidates = originalExec("git", ["-C", root, "ls-files", "crates", "--", "*.rs"], {
-      encoding: "utf8",
-    })
+    const { LEGACY_COMMIT, readArchivedFiles } = await import("./legacy-rust.mjs");
+    const listing = ["-C", root, "ls-tree", "-r", "--name-only", LEGACY_COMMIT, "crates/"];
+    const candidates = originalExec("git", listing, { encoding: "utf8" })
       .trim()
       .split("\n")
       .filter((path) => path.startsWith("crates/") && path.endsWith(".rs") && path !== iam);
     const paths = [iam, ...candidates].slice(0, 338);
     assert.equal(paths.length, 338);
     assert.equal(paths[0], iam);
-    const inputBytes = paths.reduce(
-      (total, path) => total + readFileSync(join(root, path)).length,
-      0,
-    );
+    const archive = readArchivedFiles([iam, ...candidates]);
+    const inputBytes = paths.reduce((total, path) => total + archive.get(path).length, 0);
     assert.ok(
       inputBytes <= 20_000_000,
       `compiled-input fixture exceeds the byte bound: ${inputBytes}`,
     );
-    const files = Object.fromEntries(
-      paths.map((path) => [path, hash(readFileSync(join(root, path)))]),
-    );
+    const files = Object.fromEntries(paths.map((path) => [path, hash(archive.get(path))]));
     mkdirSync(join(directory, "release"));
     const binary = put("release/fireemu", "synthetic pinned binary, never executed");
     childProcess.execFileSync = (file, args, options) => {
@@ -1193,7 +1189,7 @@ test("C entrypoint binds the 338 compiled inputs including resource IAM before w
       if (variant === "missing-iam") {
         delete manifest.files[iam];
         const replacement = candidates.find((path) => !Object.hasOwn(manifest.files, path));
-        manifest.files[replacement] = hash(readFileSync(join(root, replacement)));
+        manifest.files[replacement] = hash(archive.get(replacement));
       }
       if (variant === "wrong-source-pin") manifest.sourceHead = "e".repeat(40);
       if (variant === "wrong-file-pin") manifest.files[iam] = "0".repeat(64);

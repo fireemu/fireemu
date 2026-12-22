@@ -10,7 +10,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-events/tests/fixtures/lean-event-transition.corpus
+lake exe corpus > lean-event-transition.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-events --test event_transition_lean_corpus`. The Rust replay uses the checked-in fixture alone.

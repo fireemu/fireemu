@@ -4,6 +4,6 @@ The reference consumes an in-memory stream of data frames, free trailers and tra
 
 ~~~sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-support/tests/fixtures/lean-adapter-bounded-body.corpus
+lake exe corpus > lean-adapter-bounded-body.corpus
 cargo test -p fireemu-adapter-support --test adapter_bounded_body_lean_corpus
 ~~~

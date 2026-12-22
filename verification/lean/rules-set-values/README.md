@@ -10,6 +10,6 @@ Each row identifies the two value families and the small or wide collection regi
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-rules/tests/fixtures/lean-rules-set-values.corpus
+lake exe corpus > lean-rules-set-values.corpus
 cargo test -p fireemu-core-rules --test rules_set_values_lean_corpus
 ```

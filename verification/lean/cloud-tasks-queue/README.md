@@ -6,7 +6,7 @@ The Rust replayer imports the scheduler and its direct dependency modules within
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-functions/tests/fixtures/lean-cloud-tasks-queue.corpus
+lake exe corpus > ../../../tools/runner-fixtures/lean-cloud-tasks-queue.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-adapter-functions --test cloud_tasks_queue_lean_corpus cloud_tasks_queue_matches_lean`. The trailing test filter selects the corpus replay while leaving out the imported unit tests.

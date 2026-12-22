@@ -2630,7 +2630,8 @@ static bool compile(reader_t *r, uint32_t root, const uint16_t *word, size_t n, 
       task_count = femu_rtdb_regex_push_compile_tasks(tasks, task_cap, task_count, task.node, leaves.items, leaves.count);
       continue;
     }
-    automaton_t *children = values + (value_count - task.count);
+    /* A leaf reached before the first value has no children, and C11 leaves NULL + 0 undefined. */
+    automaton_t *children = task.count == 0U ? values : values + (value_count - task.count);
     automaton_t value;
     memset(&value, 0, sizeof(value));
     bool minimized = false;
@@ -2645,7 +2646,8 @@ static bool compile(reader_t *r, uint32_t root, const uint16_t *word, size_t n, 
         ok = automaton_set_word(ctx, &value, &node.lo, 1U);
         break;
       case A_STRING:
-        ok = automaton_set_word(ctx, &value, r->pool + node.a, node.b);
+        /* The pool is NULL until a string enters it, so an empty string must not offset it. */
+        ok = automaton_set_word(ctx, &value, node.b == 0U ? NULL : r->pool + node.a, node.b);
         break;
       case A_RANGE:
         ok = automaton_set_range(ctx, &value, node.lo, node.hi);

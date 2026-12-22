@@ -6,7 +6,7 @@ The Lean laws cover complete character inspection, permitted alphabet membership
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-names.corpus
+lake exe corpus > ../../../engine/test/data/pubsub/lean-pubsub-names.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-core-pubsub -E 'binary(pubsub_names_lean_corpus)'`.

@@ -6,7 +6,7 @@ Each fixture starts from a prepared tenancy and attempts one registration before
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-session/tests/fixtures/lean-session-tenancy.corpus
+lake exe corpus > lean-session-tenancy.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-core-session --test session_tenancy_lean_corpus`.

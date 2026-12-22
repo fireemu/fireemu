@@ -6,7 +6,7 @@ The Lean laws cover the empty-message rule, size error priority, the bound on ad
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-publish.corpus
+lake exe corpus > ../../../engine/test/data/pubsub/lean-pubsub-publish.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-core-pubsub -E 'binary(pubsub_publish_lean_corpus)'`.
