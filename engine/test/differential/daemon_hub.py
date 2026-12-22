@@ -154,7 +154,7 @@ def exercise(binary, reference, mode, ui, origin, port):
                 host, number = item["host"], item["port"]
                 assert 0 < number <= 65535 and item == {"name": name, "host": host, "port": number, "pid": proc.pid,
                     "listen": [{"address": host, "family": "IPv6" if ":" in host else "IPv4", "port": number}]}
-            results = [private["version"], sorted((name, item["host"]) for name, item in entries.items())]
+            results = [sorted((name, item["host"]) for name, item in entries.items())]
             headers = {"local": {"Origin": "http://localhost:5000"}, "foreign": {"Origin": "https://example.org"},
                        "absent": {}}[origin]
             results.append(call("GET", "/missing", headers))

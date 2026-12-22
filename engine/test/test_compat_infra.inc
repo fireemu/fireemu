@@ -24,6 +24,7 @@
   X(test_compat_infra_vector_distance)          \
   X(test_compat_infra_publish_ready)            \
   X(test_compat_infra_cli)                      \
+  X(test_compat_infra_checkout_runner)          \
   X(test_compat_infra_auth_token_flags)
 
 /* The values `set_profile` and `set_production_exact` write (reference `config.rs` 264-369, 5030-5155). */
@@ -1465,11 +1466,11 @@ static FEMU_TEST_NOINLINE void test_compat_infra_ready_after_banner(void) {
     if (strstr(out, "\n  clock mode: ")) break;
     nanosleep(&tick, NULL);
   }
-  CHECK(strstr(out, "fireemu up (v0.80.2)\n") == out && strstr(out, "\n  clock mode: ") != NULL);
+  CHECK(strstr(out, "fireemu up (v" FEMU_VERSION ")\n") == out && strstr(out, "\n  clock mode: ") != NULL);
   /* Read only the version prefix of the private locator. */
   char locator[80];
   snprintf(locator, sizeof(locator), "%s/hub-demo-banner.json", dir);
-  static const char prefix[] = "{\"version\":\"0.80.2\",";
+  static const char prefix[] = "{\"version\":\"" FEMU_VERSION "\",";
   char observed[sizeof(prefix) - 1U];
   int fd = open(locator, O_RDONLY);
   CHECK(fd >= 0);
@@ -1483,6 +1484,48 @@ static FEMU_TEST_NOINLINE void test_compat_infra_ready_after_banner(void) {
   CHECK(access(ready, F_OK) != 0 && rmdir(dir) == 0);
 }
 
+static void ci_touch(const char *dir, const char *name) {
+  char path[256];
+  int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+  CHECK(n > 0 && (size_t)n < sizeof(path));
+  FILE *fp = fopen(path, "wb");
+  CHECK(fp != NULL && fclose(fp) == 0);
+}
+
+/* A binary built inside a checkout uses the checkout's Node runner. The checkout is recognized by engine/Makefile together
+ * with spec/config/fireemu.schema.json. Any other parent directory that holds the runner path is refused. */
+static FEMU_TEST_NOINLINE void test_compat_infra_checkout_runner(void) {
+  static const struct { bool cargo, makefile, schema, runner, found; } rows[] = {
+    {false, false, false, true, false}, {true, false, false, true, false}, {false, true, false, true, false},
+    {false, false, true, true, false}, {true, true, true, false, false}, {false, true, true, true, true},
+  };
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(*rows); i++) {
+    char dir[] = "/tmp/femu_ci_checkout_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char cmd[512];
+    int n = snprintf(cmd, sizeof(cmd),
+                     "mkdir -p '%s/engine/build' '%s/spec/config' '%s/tools/runner-node' && cp build/femu_cli '%s/engine/build/femu_cli'",
+                     dir, dir, dir, dir);
+    CHECK(n > 0 && (size_t)n < sizeof(cmd) && system(cmd) == 0);
+    if (rows[i].cargo) ci_touch(dir, "Cargo.toml");
+    if (rows[i].makefile) ci_touch(dir, "engine/Makefile");
+    if (rows[i].schema) ci_touch(dir, "spec/config/fireemu.schema.json");
+    if (rows[i].runner) ci_touch(dir, "tools/runner-node/index.mjs");
+    n = snprintf(cmd, sizeof(cmd),
+                 "cd '%s' && env -u FIREEMU_RUNNER_NODE -u FIREEMU_RUNNER_SCRIPT ./engine/build/femu_cli doctor 2>/dev/null", dir);
+    CHECK(n > 0 && (size_t)n < sizeof(cmd));
+    FILE *doctor = popen(cmd, "r");
+    CHECK(doctor != NULL);
+    static char out[8192];
+    out[fread(out, 1U, sizeof(out) - 1U, doctor)] = '\0';
+    CHECK(pclose(doctor) != -1);
+    CHECK((strstr(out, "/tools/runner-node/index.mjs (workspace source tree)\n") != NULL) == rows[i].found);
+    CHECK((strstr(out, "!! functions runner            not found\n") != NULL) == !rows[i].found);
+    n = snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    CHECK(n > 0 && (size_t)n < sizeof(cmd) && system(cmd) == 0);
+  }
+}
+
 /* `femu_cli --version` (`main.rs` 328-332) and `femu_cli up --config`: a configuration error stops the start with the
  * reference's `error: <file>: <message>`; a strict configuration starts the daemon under it and prints the banner
  * line exactly once. */
@@ -1494,10 +1537,10 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   static char out[8192], errout[8192];
   static const char *const k_version[] = {"femu_cli", "--version", NULL};
   CHECK(ci_run_cli(k_version, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "fireemu 0.80.2\n") == 0 && errout[0] == '\0');
+  CHECK(strcmp(out, "fireemu " FEMU_VERSION "\n") == 0 && errout[0] == '\0');
   static const char *const k_short[] = {"femu_cli", "-V", NULL};
   CHECK(ci_run_cli(k_short, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "fireemu 0.80.2\n") == 0);
+  CHECK(strcmp(out, "fireemu " FEMU_VERSION "\n") == 0);
   static const char *const k_extra[] = {"femu_cli", "--version", "x", NULL};
   CHECK(ci_run_cli(k_extra, out, sizeof(out), errout, sizeof(errout)) == 2);
   CHECK(out[0] == '\0' && strcmp(errout, "error: usage: fireemu --version\n") == 0);
@@ -1550,7 +1593,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", fp) >= 0 &&
         fclose(fp) == 0);
   CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strstr(out, "fireemu up (v0.80.2)\n  config:           ") == out);
+  CHECK(strstr(out, "fireemu up (v" FEMU_VERSION ")\n  config:           ") == out);
   CHECK(strstr(out, "  firestore rules:  enforced from ") && strstr(out, rules));
   char banner[256];
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
@@ -1568,7 +1611,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   const char *const failed_start[] = {"femu_cli", "up", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
                                       "--ready-file", "/dev/null/ready", "--owner-stdin", NULL};
   CHECK(ci_run_cli(failed_start, out, sizeof(out), errout, sizeof(errout)) == 1);
-  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.80.2)") == out);
+  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v" FEMU_VERSION ")") == out);
   const char *const failed_ready[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0",
                                       "--ready-file", "/dev/null/ready", "--", "echo", "child", NULL};
   CHECK(ci_run_cli(failed_ready, out, sizeof(out), errout, sizeof(errout)) == 1);

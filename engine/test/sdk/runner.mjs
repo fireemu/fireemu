@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   FIRESTORE_WEBCHANNEL_LISTEN_PAGE,
   FIRESTORE_WEBCHANNEL_WRITE_PAGE,
@@ -19,7 +20,7 @@ function parseArgs(argv) {
   let conformanceDir = process.env.FEMU_CONFORMANCE_DIR
     || (process.env.FEMU_REFERENCE_REPO
       ? path.join(process.env.FEMU_REFERENCE_REPO, 'conformance')
-      : '/Users/tk/work/firebase-emulator/conformance');
+      : fileURLToPath(new URL('../../../conformance', import.meta.url)));
   let only = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--conformance-dir' && argv[i + 1]) {

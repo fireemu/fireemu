@@ -310,7 +310,7 @@ export async function loadRepositoryData() {
 		.sort();
 	return {
 		contract: await readJson('spec/compatibility/contract.json'),
-		capabilities: await readJson('crates/fireemu/src/capabilities.json'),
+		capabilities: await readJson('spec/capabilities.json'),
 		closures: await Promise.all(names.map((name) => readJson(path.join(closureDir, name)))),
 	};
 }

@@ -191,10 +191,11 @@ The release workflow checks both profiles on the linux-x64 package it publishes,
 
 ## The capability manifest is a data file
 
-`crates/fireemu/src/capabilities.json` holds the manifest entries and
-`crates/fireemu/src/control.rs` embeds it with `include_str!`. The checker therefore reads
-exactly what `GET /v1/capabilities` publishes without linking or starting the binary, and the
-manifest cannot drift from the contract behind a compilation step.
+`spec/capabilities.json` holds the manifest entries. `engine/scripts/gen-config-assets.py`
+generates `engine/tools/femu_config_assets.inc` from it, and the engine compiles that file in, so
+`GET /v1/capabilities` publishes the entries of the data file. The Rust crates keep their own copy
+until they are removed: `crates/fireemu/src/control.rs` embeds it with `include_str!`, and
+`compat-check` reads that copy without linking or starting the binary.
 `crates/fireemu/tests/capabilities.rs` still reads the manifest from a running daemon, so a
 malformed file fails the test suite as well.
 

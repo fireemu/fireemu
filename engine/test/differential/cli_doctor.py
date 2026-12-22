@@ -88,6 +88,7 @@ def main(native, rust):
                 out = p.stdout
                 if out.startswith(b"ok fireemu "):
                     assert b"ok ui bundle                   bundled\n" in out, "doctor requires a reference built with ui/dist"
+                out = re.sub(rb"(?m)^(ok fireemu +)\S+", rb"\1<version>", out)
                 out = re.sub(rb"(process\.resident_set_bytes\s+process\s+)\d+", rb"\1<rss>", out)
                 return p.returncode, out, p.stderr
             expected = run(doctor)

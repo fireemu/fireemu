@@ -11,7 +11,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 COLLECTOR = ROOT.parent / "campaign-explain-reference-109a9b45"
-SAVED = Path("/Users/tk/work/firebase-emulator/docs.local/logs/2026-09-14")
+# Private logs live in the main checkout, which holds linked worktrees under .worktree/.
+MAIN = ROOT.parents[1] if ROOT.parent.name == ".worktree" else ROOT
+SAVED = MAIN / "docs.local/logs/2026-09-14"
 
 
 def sample():

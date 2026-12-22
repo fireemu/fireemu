@@ -20,7 +20,7 @@ export default defineConfig({
 	base,
 	trailingSlash: 'always',
 	vite: {
-		// The compatibility pages read spec/ and crates/ from the repository root.
+		// The compatibility pages read spec/ from the repository root.
 		server: { fs: { allow: [repoRoot] } },
 	},
 	integrations: [

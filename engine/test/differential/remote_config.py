@@ -3,6 +3,7 @@
 import csv
 import gzip
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,7 +15,6 @@ from urllib.request import Request, urlopen
 from ui_service_selection import wait_ready
 
 ROOT = Path(__file__).resolve().parents[2]
-REFERENCE = Path("/Users/tk/work/fireemu-fstar/docs.local/handoff/codex-takeover/ref-0793/reference/target/debug/fireemu")
 BASE = "/v1/projects/demo-remote/"
 ADMIN = "remoteConfig"
 FETCH = "namespaces/firebase:fetch"
@@ -132,7 +132,10 @@ def sample(binary, reference):
 
 
 if __name__ == "__main__":
-    expected = sample(Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else REFERENCE, True)
+    reference = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("FIREEMU_REFERENCE")
+    if not reference:
+        sys.exit("Pass the reference executable as the second argument, or set FIREEMU_REFERENCE")
+    expected = sample(Path(reference).resolve(), True)
     actual = sample(Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "build/femu_cli", False)
     assert len(expected) == len(actual), (len(expected), len(actual))
     for a, b in zip(expected, actual):
