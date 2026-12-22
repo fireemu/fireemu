@@ -58,7 +58,7 @@ On the Runtime page, under **Fault plan**:
 2. Choose **Fill plan**. It puts the plan in the JSON editor; it does not install it.
 3. Review or edit the JSON and choose **Install** to apply it to the selected session.
 
-A parseable plan also offers copyable `fireemu/testing` and control API snippets for installing the same plan from a test. **Clear** removes the installed plan.
+A parseable plan also offers copyable `fireemu/testing` and control API snippets for installing the same plan from a test. **Clear** removes the installed plan. The [fault injection guide](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md) lists the operations, match keys and actions.
 
 ## Database selection and query reproduction
 

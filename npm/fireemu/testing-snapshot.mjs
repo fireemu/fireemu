@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve, relative, sep, delimiter, isAbsolute 
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolveBinary, ensureExecutable } from './binary.mjs';
+import { normalizeInlineConfig } from './testing-config.mjs';
 
 const runFile = promisify(execFile);
 const copyFileAsync = promisify(fsCopyFile);
@@ -331,10 +332,10 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     progress.trees??=[];
     progress.activeTree=undefined;
   }
-  const withTreeProgress=async(kind,source,fn,{symlinkable=false}={})=>{
+  const withTreeProgress=async(kind,source,fn,{symlinkable=false,forFunctions=false}={})=>{
     if(!progress)return fn(undefined);
     const previous=progress.activeTree;
-    const treeStats={kind,source,files:0,bytes:0,symlinkable,startedAt:performance.now()};
+    const treeStats={kind,source,files:0,bytes:0,symlinkable,forFunctions,startedAt:performance.now()};
     progress.activeTree=treeStats;
     try{
       const result=await fn(treeStats);
@@ -415,7 +416,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     }
     return false;
   };
-  const captureTree=async(source,destination,excludes=[],{symlinkDeps=false,isFunctionsRoot=false,treeKind='dependency tree',symlinkable=false}={})=>{
+  const captureTree=async(source,destination,excludes=[],{symlinkDeps=false,isFunctionsRoot=false,treeKind='dependency tree',symlinkable=false,forFunctions=false}={})=>{
     try{
       const canonical=await checked(signal,()=>realpath(source));
       const pythonRoot=isFunctionsRoot&&!symlinkDeps&&await isPythonCodebaseRoot(canonical);
@@ -441,7 +442,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
         }
         if(info.isSymbolicLink())links.push([path,join(destination,relative(canonical,path))]);
         return true;
-      }}),{symlinkable});
+      }}),{symlinkable,forFunctions});
       for(const [sourceDep,targetDep] of externalDepLinks){
         const resolvedDep=await checked(signal,()=>realpath(sourceDep));
         const depStat=await checked(signal,()=>lstat(resolvedDep));
@@ -470,7 +471,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
             const destination=join(baseline,`linked-${sequence++}`,...(basename(context)==='node_modules'?['node_modules']:[]));
             const fromNodePath=treeKind==='NODE_PATH'||(treeKind==='linked dependency'&&!symlinkable);
             const insideDepDir=relative(canonical,sourceLink).split(sep).some(part=>SYMLINK_DEP_DIRS.has(part));
-            await captureTree(context,destination,linkedExcludes,{treeKind:'linked dependency',symlinkable:!fromNodePath&&(symlinkable||insideDepDir)});
+            await captureTree(context,destination,linkedExcludes,{treeKind:'linked dependency',symlinkable:!fromNodePath&&(symlinkable||insideDepDir),forFunctions});
             copied=join(destination,relative(context,target));
           }
           await checked(signal,()=>unlink(targetLink));
@@ -502,7 +503,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     const container=join(baseline,`functions-${sequence++}`);
     const depth=dependencies.at(-1)?.level??0;
     const destination=join(container,...Array(depth).fill('source'));
-    await captureTree(source,destination,[],{symlinkDeps,isFunctionsRoot:true,treeKind:'functions source'});
+    await captureTree(source,destination,[],{symlinkDeps,isFunctionsRoot:true,treeKind:'functions source',forFunctions:true});
     for(const {modules,level} of dependencies){
       let ancestor=destination;for(let count=0;count<level;count++)ancestor=dirname(ancestor);
       const target=join(ancestor,'node_modules'),canonical=await checked(signal,()=>realpath(modules));
@@ -513,7 +514,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
         await checked(signal,()=>symlink(process.platform==='win32'?graph.get(canonical):relative(ancestor,graph.get(canonical)),target,process.platform==='win32'?'junction':'dir'));
         relocationLinks.push(relative(baseline,target));
       }
-      else await captureTree(modules,target,[],{treeKind:'ancestor node_modules',symlinkable:!nodePathRoots.has(canonical)});
+      else await captureTree(modules,target,[],{treeKind:'ancestor node_modules',symlinkable:!nodePathRoots.has(canonical),forFunctions:true});
     }
     return destination;
   };
@@ -600,7 +601,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
   };
   let input;
   if(options.config===false)input={schemaVersion:1};
-  else if(options.config!==undefined)input=options.config;
+  else if(options.config!==undefined)input=normalizeInlineConfig(options.config);
   else if(options.firebaseJson!==undefined)input={schemaVersion:1};
   else input=(await discoverConfig(cwd))??{schemaVersion:1};
   let configBase=cwd;
