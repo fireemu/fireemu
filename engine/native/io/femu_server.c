@@ -5005,7 +5005,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       continue;
     }
     if (c->is_storage_port && srv->services.profile.kind == FEMU_PROFILE_STRICT && req.headers_complete &&
-        we != FEMU_WIRE_ERR_HOST_FORBIDDEN && req.target.len >= 16384U) {
+        we != FEMU_WIRE_ERR_HOST_FORBIDDEN && req.target.len > 16384U) {
       bool whole = we == FEMU_WIRE_OK;
       send_http1_slice(srv, c, 400U, "Bad Request", "text/plain; charset=utf-8", NULL, 0U,
                        femu_slice_from_cstr("Bad Request"), whole && req.keep_alive);
