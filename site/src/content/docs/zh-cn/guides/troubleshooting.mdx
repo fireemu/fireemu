@@ -77,7 +77,7 @@ FAILED_PRECONDITION : <n> quer(y|ies) of this project were served with a missing
 请求指定了 Fireemu 不响应的 `Host`，这是针对 DNS rebinding 的防护。响应为 HTTP 403，状态为 `PERMISSION_DENIED`：
 
 ```text
-fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer
+fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/guides/ci-and-containers/#host-names-the-emulators-answer
 ```
 
 如果你的某个客户端使用该名称（隧道、`/etc/hosts` 中的名称、Compose 服务名），请将其列出：

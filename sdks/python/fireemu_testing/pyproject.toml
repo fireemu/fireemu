@@ -29,8 +29,8 @@ dependencies = []
 pytest = ["pytest>=7"]
 
 [project.urls]
-Homepage = "https://fireemu.github.io/fireemu/"
-Documentation = "https://fireemu.github.io/fireemu/guides/test-worlds/"
+Homepage = "https://fireemu.github.io/"
+Documentation = "https://fireemu.github.io/guides/test-worlds/"
 Repository = "https://github.com/fireemu/fireemu"
 Issues = "https://github.com/fireemu/fireemu/issues"
 

@@ -1,6 +1,6 @@
 # Fireemu Dart & Flutter Test World SDK
 
-Lightweight, zero-dependency Dart & Flutter Test World wrapper (`dart:io` only) for [Fireemu](https://fireemu.github.io/fireemu/).
+Lightweight, zero-dependency Dart & Flutter Test World wrapper (`dart:io` only) for [Fireemu](https://fireemu.github.io/).
 
 ## Prerequisites
 

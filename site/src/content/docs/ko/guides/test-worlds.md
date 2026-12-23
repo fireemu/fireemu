@@ -257,7 +257,7 @@ Admin Auth처럼 환경에서 에뮬레이터 호스트를 읽는 클라이언�
 
 ## Python / Go
 
-참고 [Python and Go](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+참고 [Python and Go](https://fireemu.github.io/guides/test-worlds/#python-and-go).
 
 ## TypeScript
 

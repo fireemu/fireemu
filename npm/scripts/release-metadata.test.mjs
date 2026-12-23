@@ -11,7 +11,7 @@ import { PLATFORMS } from "../platforms/platforms.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const repositoryUrl = "https://github.com/fireemu/fireemu";
-const homepageUrl = "https://fireemu.github.io/fireemu/";
+const homepageUrl = "https://fireemu.github.io/";
 const retiredRepositoryPath = ["github.com", "reckona", "fireemu"].join("/");
 
 test("every public distribution reference names the canonical repository", () => {

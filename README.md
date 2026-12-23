@@ -19,7 +19,7 @@ What you get out of the box:
 - **Isolated test worlds**: run integration tests in parallel with `fireemu/testing`, each with its own ports, data, Security Rules, Functions, and clock.
 - **Fast native binary**: single native binary with no JVM required, installable via npm, Homebrew, Nix, or a standalone shell installer.
 
-**Documentation:** <https://fireemu.github.io/fireemu/>
+**Documentation:** <https://fireemu.github.io/>
 
 ## Quick start
 
@@ -41,10 +41,10 @@ Or install the standalone `fireemu` binary (bundled with the Emulator UI and Fun
 brew install fireemu/tap/fireemu
 
 # Verified shell installer (macOS / Linux; verifies SHA256SUMS)
-curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+curl -fsSL https://fireemu.github.io/install.sh | sh
 
 # Windows (PowerShell)
-irm https://fireemu.github.io/fireemu/install.ps1 | iex
+irm https://fireemu.github.io/install.ps1 | iex
 
 # Nix flakes
 nix profile install github:fireemu/fireemu
@@ -70,7 +70,7 @@ The Firebase CLI names `emulators:start` and `emulators:exec` also work as alias
 - Node.js Functions: `firebase-functions` v6 or v7
 - Python Functions: Python 3.10–3.14 in the codebase's own `venv` with `firebase-functions` (macOS or Linux)
 
-Guides: [Install and run](https://fireemu.github.io/fireemu/getting-started/install/), [Connect your app](https://fireemu.github.io/fireemu/getting-started/connect/), [Migrate from the Local Emulator Suite](https://fireemu.github.io/fireemu/getting-started/migrate/).
+Guides: [Install and run](https://fireemu.github.io/getting-started/install/), [Connect your app](https://fireemu.github.io/getting-started/connect/), [Migrate from the Local Emulator Suite](https://fireemu.github.io/getting-started/migrate/).
 
 ### Parallel tests with isolated worlds
 
@@ -90,25 +90,25 @@ await withTestWorld(
 
 Use `world.resetState()` to restore the startup state while keeping the daemon endpoints, `world.rebaseline()` to recapture the baseline after `beforeAll` setup (such as `@firebase/rules-unit-testing` rule uploads), or `world.checkpoint()` and `world.restore()` for named restore points. The package also provides suite and worker fixtures via `fireemu/vitest` and `fireemu/playwright`.
 
-See [Test worlds](https://fireemu.github.io/fireemu/guides/test-worlds/), [Time and scheduled functions](https://fireemu.github.io/fireemu/guides/time/), [docs/test-worlds.md](docs/test-worlds.md), and [Fault injection](docs/fault-injection.md) for testing retries and error handling.
+See [Test worlds](https://fireemu.github.io/guides/test-worlds/), [Time and scheduled functions](https://fireemu.github.io/guides/time/), [docs/test-worlds.md](docs/test-worlds.md), and [Fault injection](docs/fault-injection.md) for testing retries and error handling.
 
 ## Supported services
 
 | Product | What is supported | Docs |
 |---|---|---|
-| Cloud Firestore | Standard and Enterprise editions, composite index validation, Security Rules, subset of Enterprise Pipeline reads, local lexical text search | [Firestore](https://fireemu.github.io/fireemu/products/firestore/) |
-| Firebase Authentication | Sign-in methods, TOTP/SMS MFA, multi-tenancy, OIDC/SAML providers, blocking functions (external IdP round-trips are out of scope) | [Auth](https://fireemu.github.io/fireemu/products/auth/) |
-| Cloud Storage | Firebase and JSON APIs, Security Rules (opt-in V4 signed-URL signature verification under `strict`; V2 and POST policy signatures, IAM, `compose`, and notification configuration are out of scope) | [Storage](https://fireemu.github.io/fireemu/products/storage/) |
-| Cloud Functions | HTTP, callable, event, task-queue, blocking, and virtual-clock scheduled functions (Node.js); Python codebases serve HTTP, callable, Firestore, Pub/Sub, Storage, Eventarc, database, scheduled, task-queue, and blocking triggers in real time | [Functions](https://fireemu.github.io/fireemu/products/functions/) |
-| Cloud Pub/Sub & Eventarc | Topics, subscriptions, push/pull delivery, dead-letter topics, StreamingPull, and Eventarc custom events for Functions | [Pub/Sub & Eventarc](https://fireemu.github.io/fireemu/products/pubsub-eventarc/) |
-| Firebase Realtime Database | REST, realtime protocol, Security Rules, export/import; partial support, verified against production for the recorded cases only (no parity claim against the official emulator yet) | [Realtime Database](https://fireemu.github.io/fireemu/products/realtime-database/) |
-| Firebase Hosting | Hosting sites configured in `firebase.json`: static files, redirects, rewrites (including to functions of the same run), headers, clean URLs, localization (verified against production for recorded cases; no parity claim against the official emulator) | [Hosting](https://fireemu.github.io/fireemu/products/hosting/) |
+| Cloud Firestore | Standard and Enterprise editions, composite index validation, Security Rules, subset of Enterprise Pipeline reads, local lexical text search | [Firestore](https://fireemu.github.io/products/firestore/) |
+| Firebase Authentication | Sign-in methods, TOTP/SMS MFA, multi-tenancy, OIDC/SAML providers, blocking functions (external IdP round-trips are out of scope) | [Auth](https://fireemu.github.io/products/auth/) |
+| Cloud Storage | Firebase and JSON APIs, Security Rules (opt-in V4 signed-URL signature verification under `strict`; V2 and POST policy signatures, IAM, `compose`, and notification configuration are out of scope) | [Storage](https://fireemu.github.io/products/storage/) |
+| Cloud Functions | HTTP, callable, event, task-queue, blocking, and virtual-clock scheduled functions (Node.js); Python codebases serve HTTP, callable, Firestore, Pub/Sub, Storage, Eventarc, database, scheduled, task-queue, and blocking triggers in real time | [Functions](https://fireemu.github.io/products/functions/) |
+| Cloud Pub/Sub & Eventarc | Topics, subscriptions, push/pull delivery, dead-letter topics, StreamingPull, and Eventarc custom events for Functions | [Pub/Sub & Eventarc](https://fireemu.github.io/products/pubsub-eventarc/) |
+| Firebase Realtime Database | REST, realtime protocol, Security Rules, export/import; partial support, verified against production for the recorded cases only (no parity claim against the official emulator yet) | [Realtime Database](https://fireemu.github.io/products/realtime-database/) |
+| Firebase Hosting | Hosting sites configured in `firebase.json`: static files, redirects, rewrites (including to functions of the same run), headers, clean URLs, localization (verified against production for recorded cases; no parity claim against the official emulator) | [Hosting](https://fireemu.github.io/products/hosting/) |
 | Firebase Remote Config | Client and server template administration, recorded Web, Android, and Apple SDK fetch and real-time updates, and publish-triggered functions. SDK tests supply their own Firebase Installations responses. | [Remote Config](docs/remote-config.md) |
-| Firebase App Check | Local debug-token exchange and configurable enforcement for Authentication, Firestore, Storage, and callable functions (no real attestation providers or replay protection) | [App Check](https://fireemu.github.io/fireemu/products/app-check/) |
+| Firebase App Check | Local debug-token exchange and configurable enforcement for Authentication, Firestore, Storage, and callable functions (no real attestation providers or replay protection) | [App Check](https://fireemu.github.io/products/app-check/) |
 
-App Hosting and Data Connect are deferred, and Firebase Extensions is not planned. Fireemu also includes a local [Emulator UI](https://fireemu.github.io/fireemu/guides/ui/) for inspecting data, rules decisions, functions, and the virtual clock.
+App Hosting and Data Connect are deferred, and Firebase Extensions is not planned. Fireemu also includes a local [Emulator UI](https://fireemu.github.io/guides/ui/) for inspecting data, rules decisions, functions, and the virtual clock.
 
-For detailed API coverage, see [Limitations](https://fireemu.github.io/fireemu/compatibility/limitations/), `npx fireemu capabilities` ([capabilities.json](spec/capabilities.json)), and the [Functions export inventory](docs/functions-export-inventory.md).
+For detailed API coverage, see [Limitations](https://fireemu.github.io/compatibility/limitations/), `npx fireemu capabilities` ([capabilities.json](spec/capabilities.json)), and the [Functions export inventory](docs/functions-export-inventory.md).
 
 ## Compatibility and profiles
 
@@ -119,13 +119,13 @@ Fireemu ships with two compatibility profiles:
 | `strict` (default) | Follows production Firebase behavior and constraints as closely as possible within the supported scope. Recommended for day-to-day testing and when migrating from the official emulator. |
 | `emulator` | Tracks a pinned version of Google's official Local Emulator Suite (`firebase-tools` 15.28.2). Useful as a secondary target when checking alignment with the official emulator; you do not need it to migrate. |
 
-Some production setup adds friction to local tests, such as signing keys, signed mock tokens, or enabling MFA and multi-tenancy through Admin API calls. Both profiles keep sensible development defaults for these, each with its own config key. In `strict`, `productionExact = true` turns production behavior back on for all of them (the `emulator` profile rejects it), and explicit settings still take precedence. See [Profiles and productionExact](https://fireemu.github.io/fireemu/guides/profiles/).
+Some production setup adds friction to local tests, such as signing keys, signed mock tokens, or enabling MFA and multi-tenancy through Admin API calls. Both profiles keep sensible development defaults for these, each with its own config key. In `strict`, `productionExact = true` turns production behavior back on for all of them (the `emulator` profile rejects it), and explicit settings still take precedence. See [Profiles and productionExact](https://fireemu.github.io/guides/profiles/).
 
 ### Verification scope
 
 The [engine verification guide](engine/VERIFICATION.md) covers the formal verification layers: F* and Pulse for selected kernels, PAL for C contracts, PulseEquiv for equivalence, Z3 for SMT obligations, and TLA+ for concurrent behavior. The legacy Rust 0.x implementation is archived on the [legacy/rust-v0 branch](https://github.com/fireemu/fireemu/tree/legacy/rust-v0).
 
-Fireemu's behavior is checked against recordings taken from real Firebase projects for the recorded cases listed in the [compatibility tables](https://fireemu.github.io/fireemu/compatibility/) (some recordings and harnesses are kept outside the public tree and are excluded from automated release replay); [docs/compatibility-contract.md](docs/compatibility-contract.md) documents how the checks run.
+Fireemu's behavior is checked against recordings taken from real Firebase projects for the recorded cases listed in the [compatibility tables](https://fireemu.github.io/compatibility/) (some recordings and harnesses are kept outside the public tree and are excluded from automated release replay); [docs/compatibility-contract.md](docs/compatibility-contract.md) documents how the checks run.
 
 Local verification only covers the recorded scope. No local emulator reproduces real quota accounting, billing, IAM, organization policies, regional or network behavior, or backend rollouts, so test critical flows against a dedicated Firebase test project before relying solely on local runs in CI.
 
@@ -166,15 +166,15 @@ Useful config commands:
 
 More documentation:
 
-- [Configuration files](https://fireemu.github.io/fireemu/guides/configuration/) and [Configuration schema](https://fireemu.github.io/fireemu/reference/configuration/) ([JSON Schema](spec/config/fireemu.schema.json))
-- Guides: [Security Rules](https://fireemu.github.io/fireemu/guides/security-rules/), [Time and scheduled functions](https://fireemu.github.io/fireemu/guides/time/), [Export and import](https://fireemu.github.io/fireemu/guides/data/), [Emulator UI](https://fireemu.github.io/fireemu/guides/ui/), [CI and containers](https://fireemu.github.io/fireemu/guides/ci-and-containers/), [Troubleshooting](https://fireemu.github.io/fireemu/guides/troubleshooting/)
-- [CLI reference](https://fireemu.github.io/fireemu/reference/cli/)
+- [Configuration files](https://fireemu.github.io/guides/configuration/) and [Configuration schema](https://fireemu.github.io/reference/configuration/) ([JSON Schema](spec/config/fireemu.schema.json))
+- Guides: [Security Rules](https://fireemu.github.io/guides/security-rules/), [Time and scheduled functions](https://fireemu.github.io/guides/time/), [Export and import](https://fireemu.github.io/guides/data/), [Emulator UI](https://fireemu.github.io/guides/ui/), [CI and containers](https://fireemu.github.io/guides/ci-and-containers/), [Troubleshooting](https://fireemu.github.io/guides/troubleshooting/)
+- [CLI reference](https://fireemu.github.io/reference/cli/)
 
-By default, all listeners bind to localhost. Read [CI and containers](https://fireemu.github.io/fireemu/guides/ci-and-containers/) before exposing emulator ports on a network interface.
+By default, all listeners bind to localhost. Read [CI and containers](https://fireemu.github.io/guides/ci-and-containers/) before exposing emulator ports on a network interface.
 
 ## Performance
 
-The [cold-start benchmark](engine/README.md) measures daemon readiness, whereas SDK readiness also includes client setup and communication. In an earlier benchmark run on a GitHub Actions Linux runner (`emulator` profile, Firestore only, median of five paired trials), Fireemu was ready for the Firestore SDK in 140 ms and used 11 MiB of idle memory with an empty database (3,043 ms and 390 MiB for the official Firestore emulator in the same run). See [Performance](https://fireemu.github.io/fireemu/compatibility/performance/) for the method, the conditions and the full results.
+The [cold-start benchmark](engine/README.md) measures daemon readiness, whereas SDK readiness also includes client setup and communication. In an earlier benchmark run on a GitHub Actions Linux runner (`emulator` profile, Firestore only, median of five paired trials), Fireemu was ready for the Firestore SDK in 140 ms and used 11 MiB of idle memory with an empty database (3,043 ms and 390 MiB for the official Firestore emulator in the same run). See [Performance](https://fireemu.github.io/compatibility/performance/) for the method, the conditions and the full results.
 
 ## Reporting issues and contributing
 

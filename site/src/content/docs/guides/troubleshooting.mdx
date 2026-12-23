@@ -86,7 +86,7 @@ The list holds at most 1,000 entries. When more distinct indexes were missing, a
 A request named a `Host` that Fireemu does not answer, as a defence against DNS rebinding. The answer is HTTP 403 with status `PERMISSION_DENIED`:
 
 ```text
-fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer
+fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/guides/ci-and-containers/#host-names-the-emulators-answer
 ```
 
 If a client of yours uses that name (a tunnel, a name in `/etc/hosts`, a Compose service name), list it:

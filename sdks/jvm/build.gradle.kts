@@ -37,7 +37,7 @@ publishing {
             pom {
                 name.set("Fireemu Testing")
                 description.set("Zero-dependency Java/Kotlin Test World wrapper and JUnit 5 extension for Fireemu")
-                url.set("https://fireemu.github.io/fireemu/")
+                url.set("https://fireemu.github.io/")
                 licenses {
                     license {
                         name.set("Apache-2.0")

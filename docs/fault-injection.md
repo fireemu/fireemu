@@ -2,7 +2,7 @@
 
 A fault plan makes chosen Firestore, Storage and Functions operations fail, slow down or repeat, so a test can exercise retry and error handling. Rules fire on a counted occurrence, not at random: the same sequence of operations always hits the same faults. Fault injection is a local testing feature and has no counterpart in production Firebase.
 
-This page is the reference for the operations, match keys and actions. To build a plan interactively, use the recipes on the Runtime page of the [Emulator UI](https://fireemu.github.io/fireemu/guides/ui/#install-a-fault-plan).
+This page is the reference for the operations, match keys and actions. To build a plan interactively, use the recipes on the Runtime page of the [Emulator UI](https://fireemu.github.io/guides/ui/#install-a-fault-plan).
 
 ## Quick start
 

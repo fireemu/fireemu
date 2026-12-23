@@ -77,7 +77,7 @@ Die Liste fasst höchstens 1.000 Einträge. Fehlten mehr verschiedene Indizes, e
 Eine Anfrage nannte einen `Host`, auf den Fireemu nicht antwortet, als Schutz gegen DNS-Rebinding. Die Antwort ist HTTP 403 mit dem Status `PERMISSION_DENIED`:
 
 ```text
-fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer
+fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/guides/ci-and-containers/#host-names-the-emulators-answer
 ```
 
 Wenn einer Ihrer Clients diesen Namen verwendet (ein Tunnel, ein Name in `/etc/hosts`, ein Compose-Dienstname), tragen Sie ihn ein:

@@ -257,7 +257,7 @@ export const test = base.extend<{ db: Firestore }, { world: TestWorld }>({
 
 ## Python / Go
 
-参阅 [Python and Go](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+参阅 [Python and Go](https://fireemu.github.io/guides/test-worlds/#python-and-go).
 
 ## TypeScript
 

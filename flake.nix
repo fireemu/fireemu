@@ -136,7 +136,7 @@
 
             meta = with pkgs.lib; {
               description = "Single-binary local Firebase emulator targeting production Firebase behavior";
-              homepage = "https://fireemu.github.io/fireemu/";
+              homepage = "https://fireemu.github.io/";
               license = licenses.asl20;
               mainProgram = "fireemu";
               platforms = systems;

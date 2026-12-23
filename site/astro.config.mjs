@@ -9,9 +9,10 @@ import { locales } from './src/i18n/locales.mjs';
 import { translateSidebar } from './src/i18n/sidebar.mjs';
 
 // The deployment target is set by the Pages workflow. The defaults build for
-// https://fireemu.github.io/fireemu/, the project page of the repository.
+// https://fireemu.github.io/ (the root domain published by fireemu/fireemu.github.io).
 const site = process.env.FIREEMU_SITE_URL ?? 'https://fireemu.github.io';
-const base = process.env.FIREEMU_SITE_BASE ?? '/fireemu';
+const base = process.env.FIREEMU_SITE_BASE ?? '/';
+const basePrefix = base === '/' ? '' : base.replace(/\/+$/, '');
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -36,8 +37,8 @@ export default defineConfig({
 			defaultLocale: 'root',
 			locales,
 			head: [
-				{ tag: 'link', attrs: { rel: 'icon', href: `${base}/favicon.ico`, sizes: '48x48' } },
-				{ tag: 'link', attrs: { rel: 'apple-touch-icon', href: `${base}/apple-touch-icon.png` } },
+				{ tag: 'link', attrs: { rel: 'icon', href: `${basePrefix}/favicon.ico`, sizes: '48x48' } },
+				{ tag: 'link', attrs: { rel: 'apple-touch-icon', href: `${basePrefix}/apple-touch-icon.png` } },
 			],
 			editLink: { baseUrl: 'https://github.com/fireemu/fireemu/edit/main/site/' },
 			lastUpdated: false,

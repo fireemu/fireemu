@@ -9,7 +9,7 @@
     "firestore",
     "testing"
   ],
-  "homepage": "https://fireemu.github.io/fireemu/",
+  "homepage": "https://fireemu.github.io/",
   "bugs": "https://github.com/fireemu/fireemu/issues",
   "license": "Apache-2.0",
   "repository": {

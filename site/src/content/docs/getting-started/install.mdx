@@ -64,17 +64,17 @@ Install the standalone binary directly from GitHub Releases with automatic `SHA2
 
 ```sh
 # macOS / Linux
-curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+curl -fsSL https://fireemu.github.io/install.sh | sh
 
 # Pin a version and verify GitHub Build Provenance attestation (requires gh CLI)
 FIREEMU_VERSION=1.0.0 FIREEMU_VERIFY_ATTESTATION=1 \
-  sh -c "$(curl -fsSL https://fireemu.github.io/fireemu/install.sh)"
+  sh -c "$(curl -fsSL https://fireemu.github.io/install.sh)"
 ```
 
 On Windows (PowerShell):
 
 ```powershell
-irm https://fireemu.github.io/fireemu/install.ps1 | iex
+irm https://fireemu.github.io/install.ps1 | iex
 ```
 
 You can also pin and verify release archives declaratively with `mise` / `aqua` using the registry definition in [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml), or download archives and `SHA256SUMS` directly from [GitHub Releases](https://github.com/fireemu/fireemu/releases).

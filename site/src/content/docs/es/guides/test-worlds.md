@@ -257,7 +257,7 @@ Los clientes que leen el host de su emulador del entorno, como Admin Auth, no se
 
 ## Python / Go
 
-Consulta [Python and Go](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+Consulta [Python and Go](https://fireemu.github.io/guides/test-worlds/#python-and-go).
 
 ## TypeScript
 

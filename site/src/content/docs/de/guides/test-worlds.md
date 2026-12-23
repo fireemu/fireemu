@@ -257,7 +257,7 @@ Clients, die ihren Emulator-Host aus der Umgebung lesen, etwa Admin Auth, lassen
 
 ## Python / Go
 
-Siehe [Python and Go](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+Siehe [Python and Go](https://fireemu.github.io/guides/test-worlds/#python-and-go).
 
 ## TypeScript
 

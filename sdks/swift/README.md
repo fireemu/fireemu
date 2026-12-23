@@ -1,6 +1,6 @@
 # Fireemu Swift Test World SDK
 
-Lightweight, zero-dependency Swift Package (`Foundation` only) for launching isolated [Fireemu](https://fireemu.github.io/fireemu/) Test Worlds in macOS tests (including iOS Simulator test hosts) and server-side Swift.
+Lightweight, zero-dependency Swift Package (`Foundation` only) for launching isolated [Fireemu](https://fireemu.github.io/) Test Worlds in macOS tests (including iOS Simulator test hosts) and server-side Swift.
 
 ## Prerequisites
 

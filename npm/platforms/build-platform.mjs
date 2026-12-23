@@ -96,7 +96,7 @@ export function platformManifest(platform, version) {
     name: packageName(platform),
     version,
     description: `The fireemu daemon for ${platform.name}`,
-    homepage: "https://fireemu.github.io/fireemu/",
+    homepage: "https://fireemu.github.io/",
     repository: {
       type: "git",
       url: "git+https://github.com/fireemu/fireemu.git",
