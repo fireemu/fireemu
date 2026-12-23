@@ -24,6 +24,7 @@ public struct TestWorldOptions: Sendable {
     public var noConfigDiscovery: Bool
     public var importDir: String?
     public var clockStart: String?
+    public var profile: String?
     public var ui: Bool
     public var startupTimeoutSeconds: TimeInterval
     public var requestTimeoutSeconds: TimeInterval
@@ -39,6 +40,7 @@ public struct TestWorldOptions: Sendable {
         noConfigDiscovery: Bool = false,
         importDir: String? = nil,
         clockStart: String? = nil,
+        profile: String? = nil,
         ui: Bool = false,
         startupTimeoutSeconds: TimeInterval = 30,
         requestTimeoutSeconds: TimeInterval = 80,
@@ -53,6 +55,7 @@ public struct TestWorldOptions: Sendable {
         self.noConfigDiscovery = noConfigDiscovery
         self.importDir = importDir
         self.clockStart = clockStart
+        self.profile = profile
         self.ui = ui
         self.startupTimeoutSeconds = startupTimeoutSeconds
         self.requestTimeoutSeconds = requestTimeoutSeconds
@@ -96,7 +99,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 /// Isolated Fireemu daemon managed via `--ready-file` and `--owner-stdin`.
-public final class TestWorld {
+public final class TestWorld: @unchecked Sendable {
     private static let baselineSnapshot = "__fireemu_baseline__"
     private static let endpointEnvMap: [String: String] = [
         "firestore": "FIRESTORE_EMULATOR_HOST",
@@ -118,6 +121,7 @@ public final class TestWorld {
     public private(set) var uiUrl: String?
     public private(set) var hostingUrl: String?
 
+    private let stateLock = NSLock()
     private let tempDir: URL
     private let process: Process
     private let stdinPipe: Pipe
@@ -167,6 +171,7 @@ public final class TestWorld {
         if options.noConfigDiscovery { args.append("--no-config-discovery") }
         if let imp = options.importDir { args.append(contentsOf: ["--import", imp]) }
         if let cs = options.clockStart, !cs.isEmpty { args.append(contentsOf: ["--clock-start", cs]) }
+        if let profile = options.profile, !profile.isEmpty { args.append(contentsOf: ["--profile", profile]) }
         if options.services.contains("hosting") { args.append(contentsOf: ["--hosting-port", "0"]) }
         args.append(contentsOf: options.extraArgs)
 
@@ -312,8 +317,22 @@ public final class TestWorld {
         try await control(method: method, path: path, body: body, timeout: requestTimeout)
     }
 
+    private func isClosed() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return closed
+    }
+
+    private func nextCheckpointName() -> String {
+        stateLock.lock()
+        checkpointSeq += 1
+        let seq = checkpointSeq
+        stateLock.unlock()
+        return "cp-\(seq)-\(UUID().uuidString.prefix(8).lowercased())"
+    }
+
     private func control(method: String, path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> [String: Any] {
-        if closed { throw TestWorldError.disposed }
+        if isClosed() { throw TestWorldError.disposed }
         guard path.hasPrefix("/"), !path.hasPrefix("//") else {
             throw TestWorldError.invalidArgument("control path must start with '/': \(path)")
         }
@@ -346,8 +365,9 @@ public final class TestWorld {
     }
 
     public func resetState() async throws {
-        guard hasBaseline else {
-            throw TestWorldError.baselineUnavailable("startup baseline snapshot was not captured: \(String(describing: baselineError))")
+        let (baselineOk, err) = stateLock.withLock { (hasBaseline, baselineError) }
+        guard baselineOk else {
+            throw TestWorldError.baselineUnavailable("startup baseline snapshot was not captured: \(String(describing: err))")
         }
         let encoded = Self.baselineSnapshot.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? Self.baselineSnapshot
         _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots/\(encoded):restore", body: ["waitForFunctions": true])
@@ -355,8 +375,10 @@ public final class TestWorld {
 
     public func rebaseline() async throws {
         _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots", body: ["name": Self.baselineSnapshot])
-        hasBaseline = true
-        baselineError = nil
+        stateLock.withLock {
+            hasBaseline = true
+            baselineError = nil
+        }
     }
 
     public func checkpoint(name: String? = nil) async throws -> String {
@@ -364,8 +386,7 @@ public final class TestWorld {
         if let name, !name.isEmpty {
             resolved = name
         } else {
-            checkpointSeq += 1
-            resolved = "cp-\(checkpointSeq)-\(UUID().uuidString.prefix(8).lowercased())"
+            resolved = nextCheckpointName()
         }
         guard resolved != Self.baselineSnapshot else {
             throw TestWorldError.invalidArgument("checkpoint name is reserved")
@@ -434,9 +455,45 @@ public final class TestWorld {
         )
     }
 
+    /// Creates an isolated copy-on-write clone inside the same daemon via `POST /v1/worlds`.
+    public func clone(functions: String? = nil) async throws -> ClonedTestWorld {
+        var reqBody: [String: Any] = [:]
+        if let functions, !functions.isEmpty {
+            reqBody["functions"] = functions
+        }
+        let desc = try await control(method: "POST", path: "/v1/worlds", body: reqBody)
+        guard let id = desc["id"] as? String, !id.isEmpty,
+              let token = desc["controlToken"] as? String, !token.isEmpty,
+              let rawEndpoints = desc["endpoints"] as? [String: Any],
+              let controlHost = rawEndpoints["control"] as? String, !controlHost.isEmpty else {
+            throw TestWorldError.startupFailed("invalid clone descriptor returned by /v1/worlds")
+        }
+        let controlUrlStr = controlHost.contains("://") ? controlHost : "http://\(controlHost)"
+        guard let parsedControl = URL(string: controlUrlStr.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) else {
+            throw TestWorldError.startupFailed("invalid clone controlUrl: \(controlUrlStr)")
+        }
+        let env = (desc["environment"] as? [String: String]) ?? [:]
+        let parsedEndpoints = Self.decodeEndpoints(controlUrl: controlUrlStr, hostingUrl: nil, env: env)
+        return ClonedTestWorld(
+            id: id,
+            projectId: projectId,
+            endpoints: parsedEndpoints,
+            environment: env,
+            controlBaseURL: parsedControl,
+            controlToken: token,
+            requestTimeout: requestTimeout,
+            session: session,
+            parent: self
+        )
+    }
+
     public func dispose() {
-        if closed { return }
-        closed = true
+        let shouldClose: Bool = stateLock.withLock {
+            if closed { return false }
+            closed = true
+            return true
+        }
+        if !shouldClose { return }
         try? stdinPipe.fileHandleForWriting.close()
         if process.isRunning {
             process.terminate()
@@ -451,6 +508,88 @@ public final class TestWorld {
         }
         session.invalidateAndCancel()
         try? FileManager.default.removeItem(at: tempDir)
+    }
+}
+
+/// An isolated copy-on-write clone forked from a parent `TestWorld` via `POST /v1/worlds`.
+public final class ClonedTestWorld: @unchecked Sendable {
+    public let id: String
+    public let projectId: String
+    public let endpoints: [String: Endpoint]
+    public let environment: [String: String]
+
+    private let stateLock = NSLock()
+    private let controlBaseURL: URL
+    private let controlToken: String
+    private let requestTimeout: TimeInterval
+    private let session: URLSession
+    private let parent: TestWorld
+    private var closed = false
+
+    fileprivate init(
+        id: String,
+        projectId: String,
+        endpoints: [String: Endpoint],
+        environment: [String: String],
+        controlBaseURL: URL,
+        controlToken: String,
+        requestTimeout: TimeInterval,
+        session: URLSession,
+        parent: TestWorld
+    ) {
+        self.id = id
+        self.projectId = projectId
+        self.endpoints = endpoints
+        self.environment = environment
+        self.controlBaseURL = controlBaseURL
+        self.controlToken = controlToken
+        self.requestTimeout = requestTimeout
+        self.session = session
+        self.parent = parent
+    }
+
+    @discardableResult
+    public func control(method: String, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        let isDisposed = stateLock.withLock { closed }
+        if isDisposed { throw TestWorldError.disposed }
+        guard path.hasPrefix("/"), !path.hasPrefix("//") else {
+            throw TestWorldError.invalidArgument("control path must start with '/': \(path)")
+        }
+        guard let target = URL(string: path, relativeTo: controlBaseURL)?.absoluteURL,
+              target.scheme == controlBaseURL.scheme,
+              target.host == controlBaseURL.host,
+              target.port == controlBaseURL.port else {
+            throw TestWorldError.invalidArgument("control path resolves outside control origin: \(path)")
+        }
+        var req = URLRequest(url: target)
+        req.timeoutInterval = requestTimeout
+        req.httpMethod = method.uppercased()
+        req.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw TestWorldError.controlFailed(0, "non-HTTP response")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            throw TestWorldError.controlFailed(http.statusCode, text)
+        }
+        if data.isEmpty { return [:] }
+        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+    }
+
+    public func dispose() async throws {
+        let shouldClose: Bool = stateLock.withLock {
+            if closed { return false }
+            closed = true
+            return true
+        }
+        if !shouldClose { return }
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        _ = try await parent.control(method: "DELETE", path: "/v1/worlds/\(encoded)")
     }
 }
 
