@@ -16,6 +16,14 @@ static inline bool femu_fn_auth_tenant_delivers(bool filtered, bool scoped, bool
   return !filtered || (scoped && same);
 }
 
+/* Whether a trigger takes a created user by its origin. A first sign-in with a custom token fires no 2nd gen trigger. The
+ * 1st gen one takes every user. */
+static inline bool femu_fn_auth_origin_delivers(bool second_gen, bool from_custom_token)
+  _ensures(return == !(second_gen && from_custom_token))
+{
+  return !second_gen || !from_custom_token;
+}
+
 /* What the 2nd gen user record does with a member of the 1st gen one: 0 drop it, 1 copy it, 2 copy `metadata` with
  * `creationTime` renamed to `createTime`. An unset member is absent in 2nd gen, and null in 1st gen. */
 static inline uint32_t femu_fn_auth_v2_member(bool null, bool legacy, bool metadata)

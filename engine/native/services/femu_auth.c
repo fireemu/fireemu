@@ -1806,15 +1806,17 @@ static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
   return femu_sbuf_finish_arena(&b, out_json);
 }
 
+/* `from_custom_token` marks a user that `signInWithCustomToken` created, whom 2nd gen triggers do not see. */
 static bool auth_stage_user_event(femu_services_t *svc,
                                   uint8_t kind,
                                   const auth_user_rec_t *u,
+                                  bool from_custom_token,
                                   femu_i128_t now,
                                   femu_arena_t *arena) {
   if (svc->on_auth_stage_event == NULL || svc->auth_named_project_active) return true;
   femu_slice_t uev_json;
   if (!serialize_auth_event_user_record(u, false, false, false, now, arena, &uev_json)) return false;
-  bool accepted = svc->on_auth_stage_event(svc->trigger_ctx, kind, uev_json, now);
+  bool accepted = svc->on_auth_stage_event(svc->trigger_ctx, kind, uev_json, now, from_custom_token);
   uint32_t action = femu_auth_stage_outcome(accepted, svc->on_trigger_batch_abort != NULL);
   if (action == 2U) svc->on_trigger_batch_abort(svc->trigger_ctx);
   return action == 1U;
@@ -3423,7 +3425,7 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
     femu_btree_destroy(&staged);
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
-  if (is_new && !auth_stage_user_event(svc, 0U, &urec, now, arena)) {
+  if (is_new && !auth_stage_user_event(svc, 0U, &urec, true, now, arena)) {
     femu_btree_destroy(&staged);
     return femu_services_reply_svc_err(
         FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);

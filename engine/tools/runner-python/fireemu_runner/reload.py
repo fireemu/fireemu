@@ -22,6 +22,18 @@ from .framing import FrameWriter, ProtocolError, read_payload
 # `matchBase` and `dot`, so a pattern without a slash is matched against the last path segment.
 _GLOBSTAR = object()
 
+# A short pattern can name millions of paths (`{1..999999}`, or `{a,b}` repeated), so its expansion is bounded.
+_MAX_BRACE_EXPANSIONS = 256
+
+
+class _PatternError(ValueError):
+    """A glob the runner does not compile."""
+
+
+def _bounded(count):
+    if count > _MAX_BRACE_EXPANSIONS:
+        raise _PatternError(f"its braces expand to more than {_MAX_BRACE_EXPANSIONS} patterns")
+
 
 def _brace_end(text, start):
     """The index of the brace that closes `text[start]`, or -1."""
@@ -75,14 +87,17 @@ def _expand_braces(text):
         sequence = re.fullmatch(r"(-?\d{1,6})\.\.(-?\d{1,6})", body)
         if sequence:
             first, last = int(sequence[1]), int(sequence[2])
+            _bounded(abs(last - first) + 1)
             step = 1 if first <= last else -1
             parts = [str(number) for number in range(first, last + step, step)]
         elif len(parts) == 1:
-            inner = [f"{{{option}}}" for option in _expand_braces(body)]
-            return [text[:index] + option + rest for option in inner for rest in _expand_braces(text[end + 1 :])]
+            parts = [f"{{{option}}}" for option in _expand_braces(body)]
         else:
+            _bounded(len(parts))
             parts = [option for part in parts for option in _expand_braces(part)]
-        return [text[:index] + part + rest for part in parts for rest in _expand_braces(text[end + 1 :])]
+        rests = _expand_braces(text[end + 1 :])
+        _bounded(len(parts) * len(rests))
+        return [text[:index] + part + rest for part in parts for rest in rests]
     return [text]
 
 
@@ -142,18 +157,24 @@ def _segment_regex(segment):
 
 @functools.lru_cache(maxsize=1024)
 def _compile_glob(pattern):
-    """`(negated, alternatives)` of a glob, each alternative a list of segments. A comment has no alternative."""
+    """`(negated, alternatives)` of a glob, each alternative a list of segments. A comment has no alternative, and
+    neither has a glob that does not compile: it covers nothing, negated or not, and is reported once."""
     pattern = pattern.strip()
     if pattern.startswith("#"):
         return False, ()
     body = pattern.lstrip("!")
     negated = (len(pattern) - len(body)) % 2 == 1
     alternatives = []
-    for option in _expand_braces(body):
-        segments = re.split("/+", option)
-        alternatives.append(
-            [_GLOBSTAR if part == "**" else _segment_regex(part) if part else "" for part in segments]
-        )
+    try:
+        for option in _expand_braces(body):
+            segments = re.split("/+", option)
+            alternatives.append(
+                [_GLOBSTAR if part == "**" else _segment_regex(part) if part else "" for part in segments]
+            )
+    except (_PatternError, re.error, OverflowError, RecursionError) as exc:
+        print(f"[functions] functions.ignore: {ascii(pattern[:200])} is not a usable pattern and covers nothing: {exc}",
+              file=sys.stderr)
+        return False, ()
     return negated, tuple(alternatives)
 
 
@@ -201,8 +222,12 @@ def ignored(path, patterns, root=None):
     return False
 
 
-def capture(source, destination=None, patterns=()):
-    """Hash logical paths and contents, expanding aliases separately and rejecting cycles."""
+def capture(source, destination=None, patterns=(), match_root=None):
+    """Hash logical paths and contents, expanding aliases separately and rejecting cycles.
+
+    `patterns` are matched below `match_root`, the directory they were written for. It is `source` unless `source` is a
+    snapshot of it."""
+    match_root = (source if match_root is None else match_root).as_posix()
     digest = hashlib.sha256()
     entries = 0
     remaining = 256 * 1024 * 1024
@@ -216,7 +241,7 @@ def capture(source, destination=None, patterns=()):
             raise ValueError(f"{root}: source directory link creates a cycle")
         paths = []
         for path in root.iterdir():
-            if destination is None and ignored(path.relative_to(source).as_posix(), patterns, source.as_posix()):
+            if destination is None and ignored(path.relative_to(source).as_posix(), patterns, match_root):
                 continue
             entries += 1
             if entries > 100000:
@@ -559,7 +584,7 @@ def supervise(args):
                     environment["FIREEMU_LOCAL_SECRETS_JSON"] = json.dumps(settings["secrets"])
                     environment.update(FIREEMU_ORIGINAL_SOURCE=str(source), FIREEMU_SNAPSHOT_SOURCE=str(candidate.root),
                                        PYTHONPATH=str(candidate.root))
-                    snapshot_stamp, delay = capture(candidate.root, patterns=patterns)
+                    snapshot_stamp, delay = capture(candidate.root, patterns=patterns, match_root=source)
                     if active and snapshot_stamp != stamp:
                         raise ValueError("Python source changed during snapshot")
                     previous = snapshot_stamp

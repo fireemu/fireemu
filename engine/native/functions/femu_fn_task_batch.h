@@ -75,6 +75,17 @@ static inline bool femu_fn_task_request_id(_array const uint8_t *s, size_t len)
   return true;
 }
 
+/* The segment of `projects` in `projects/<p>/locations/<l>/operations/<id>`, counted from 1, or 0 when a path of
+ * `segments` cannot be one. The API version may come first. An operation has no custom method, and only a profile with
+ * batches has operations. */
+static inline uint32_t femu_fn_task_operation_path(uint64_t segments, bool versioned, bool custom, bool batches)
+  _ensures(return == ((!batches || custom) ? 0 : ((versioned && segments == 7) ? 2 : ((!versioned && segments == 6) ? 1 : 0))))
+{
+  if (!batches || custom) return 0U;
+  if (versioned) return segments == 7U ? 2U : 0U;
+  return segments == 6U ? 1U : 0U;
+}
+
 /* A batch holds between one and `limit` entries. */
 static inline bool femu_fn_task_batch_size(uint64_t count, uint64_t limit)
   _ensures(return == (count > 0 && count <= limit))

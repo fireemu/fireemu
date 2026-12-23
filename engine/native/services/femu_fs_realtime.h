@@ -5,13 +5,13 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* -2 rejects invalid input, -1 preserves absence for a masked update. */
-static inline int32_t femu_fs_realtime_input(bool present, bool enabled, bool disabled)
-  _ensures(return == (!present ? -1 : enabled == disabled ? -2 : enabled ? 1 : 0))
+/* A RealtimeUpdatesMode written as its number: 1 enabled, 0 disabled, -1 unspecified, -2 no such value. */
+static inline int32_t femu_fs_realtime_number(int64_t number)
+  _ensures(return == (number == 0 ? -1 : (number == 1 ? 1 : (number == 2 ? 0 : -2))))
 {
-  if (!present) return -1;
-  if (enabled == disabled) return -2;
-  return enabled ? 1 : 0;
+  if (number == 0) return -1;
+  if (number == 1) return 1;
+  return number == 2 ? 0 : -2;
 }
 
 /* A Standard Native database defaults to enabled. Datastore retains its disabled default. */

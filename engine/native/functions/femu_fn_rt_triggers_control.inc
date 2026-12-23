@@ -922,7 +922,7 @@ static void rt_auth_hold(femu_fn_runtime_t *rt, const femu_fn_def_t *const *targ
 }
 
 static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
-                                   femu_slice_t user, femu_i128_t at) {
+                                   femu_slice_t user, femu_i128_t at, bool from_custom_token) {
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
   if (!rt || !rt->outbox.background_triggers_enabled || user.len == 0U) return true;
 
@@ -934,6 +934,7 @@ static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     const femu_fn_def_t *def = &rt->registry.defs[i];
     if (def->kind != FEMU_FN_TRIG_AUTH || def->auth_event != change.kind ||
+        !femu_fn_auth_origin_delivers(def->auth_v2, from_custom_token) ||
         !femu_fn_auth_tenant_delivers(def->auth_tenant[0] != '\0', tenant.len != 0U,
                                       femu_slice_eq(tenant, femu_slice_from_cstr(def->auth_tenant)))) continue;
     targets[count++] = def;
@@ -1779,6 +1780,7 @@ static void rt_task_stats_clear(femu_fn_runtime_t *rt) {
 }
 
 static void rt_task_tombstones_clear(femu_fn_runtime_t *rt);
+static void rt_task_operations_clear(femu_fn_runtime_t *rt);
 static bool rt_provision_pubsub(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap);
 
 bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
@@ -1803,6 +1805,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
     rt->outbox.dead_lettered_events_total = 0U;
   }
   rt_task_tombstones_clear(rt);
+  rt_task_operations_clear(rt);
   rt_task_stats_clear(rt);
   rt_task_rates_reset(rt);
 
@@ -4040,8 +4043,56 @@ static uint16_t rt_task_batch_check(const femu_json_val_t *request, bool create,
   return 0U;
 }
 
+static void rt_task_operation_drop(femu_fn_runtime_t *rt) {
+  rt_task_operation_t *oldest = &rt->task_operations[rt->task_operation_head];
+  rt->task_operation_bytes -= oldest->length;
+  free(oldest->text);
+  *oldest = (rt_task_operation_t){0};
+  rt->task_operation_head = femu_fn_rt_ring_slot(rt->task_operation_head, 1U, RT_TASK_OPERATIONS);
+  rt->task_operation_count--;
+}
+
+static void rt_task_operations_clear(femu_fn_runtime_t *rt) {
+  while (rt->task_operation_count != 0U) rt_task_operation_drop(rt);
+}
+
+/* The JSON of the newest operation `id` below `scope`, a queue's name or the name of a location. */
+static bool rt_task_operation_find(const femu_fn_runtime_t *rt, femu_slice_t scope, bool queue, femu_slice_t id,
+                                   femu_slice_t *json) {
+  for (uint32_t i = rt->task_operation_count; i-- > 0U;) {
+    const rt_task_operation_t *kept = &rt->task_operations[femu_fn_rt_ring_slot(rt->task_operation_head, i, RT_TASK_OPERATIONS)];
+    const uint8_t *text = (const uint8_t *)kept->text;
+    if (!femu_fn_rt_bytes_eq(text, queue ? kept->queue : kept->location, scope.ptr, scope.len) ||
+        !femu_fn_rt_ascii_ieq(text + kept->queue, RT_TASK_OPERATION_ID, id.ptr, id.len)) continue;
+    size_t head = kept->queue + RT_TASK_OPERATION_ID;
+    *json = femu_slice_from_bytes(text + head, kept->length - head);
+    return true;
+  }
+  return false;
+}
+
+/* Keep an operation in place of the oldest ones. Its batch has run, so one that cannot be kept is still answered. */
+static void rt_task_operation_keep(femu_fn_runtime_t *rt, femu_slice_t queue, size_t location,
+                                   const char id[RT_TASK_OPERATION_ID + 1], femu_slice_t json) {
+  size_t head = queue.len + RT_TASK_OPERATION_ID;
+  uint64_t length;
+  char *text = femu_fn_rt_add_bytes(head, json.len, &length) ? malloc((size_t)length) : NULL;
+  if (text == NULL) return;
+  memcpy(text, queue.ptr, queue.len);
+  memcpy(text + queue.len, id, RT_TASK_OPERATION_ID);
+  memcpy(text + head, json.ptr, json.len);
+  while (rt->task_operation_count != 0U &&
+         femu_fn_rt_name_evicts(rt->task_operation_count, RT_TASK_OPERATIONS, length, rt->task_operation_bytes,
+                                RT_TASK_OPERATION_BYTES)) rt_task_operation_drop(rt);
+  uint32_t slot = femu_fn_rt_ring_slot(rt->task_operation_head, rt->task_operation_count, RT_TASK_OPERATIONS);
+  rt->task_operations[slot] = (rt_task_operation_t){text, location, queue.len, (size_t)length};
+  rt->task_operation_count++;
+  rt->task_operation_bytes += length;
+}
+
 /* Production answers `tasks:batchCreate` and `tasks:batchDelete` with a long-running operation. Nothing here outlives the
- * request, so the operation is already done. Entries succeed or fail on their own. */
+ * request, so the operation is already done. Entries succeed or fail on their own. A repeated `requestId` runs nothing and
+ * gets the first operation back. */
 static uint16_t rt_task_batch(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, const femu_json_val_t *request, bool create,
                               femu_arena_t *arena, fn_dynbuf_t *answer, const char **error) {
   char parent[512], uuid[37], started[FEMU_RFC3339_MAX_BYTES], ended[FEMU_RFC3339_MAX_BYTES];
@@ -4053,6 +4104,13 @@ static uint16_t rt_task_batch(femu_fn_runtime_t *rt, const femu_fn_def_t *queue,
   const femu_json_val_t *entries = NULL;
   uint16_t refused = rt_task_batch_check(request, create, parent, arena, queue, &entries, answer, error);
   if (refused != 0U) return refused;
+  const femu_json_val_t *id = rt_task_field(request, "requestId");
+  bool identified = id != NULL && id->kind == FEMU_JSON_STRING && id->u.str_val.len != 0U;
+  femu_slice_t before;
+  if (identified && rt_task_operation_find(rt, femu_slice_from_cstr(parent), true, id->u.str_val, &before)) {
+    fn_db_append(answer, (const char *)before.ptr, before.len);
+    return 200U;
+  }
 
   femu_i128_t now = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
   bool timed = femu_format_rfc3339(now, false, started, NULL) == FEMU_CLOCK_OK;
@@ -4096,13 +4154,10 @@ static uint16_t rt_task_batch(femu_fn_runtime_t *rt, const femu_fn_def_t *queue,
 
   now = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
   timed = timed && femu_format_rfc3339(now, false, ended, NULL) == FEMU_CLOCK_OK;
-  const femu_json_val_t *id = rt_task_field(request, "requestId");
   char seed[64];
   (void)snprintf(seed, sizeof(seed), "default-task-batch-%" PRIu64, ++rt->next_task_batch);
   femu_fn_event_id_uuid(seed, uuid);
-  if (id != NULL && id->kind == FEMU_JSON_STRING && id->u.str_val.len == sizeof(uuid) - 1U) {
-    memcpy(uuid, id->u.str_val.ptr, sizeof(uuid) - 1U);
-  }
+  if (identified) memcpy(uuid, id->u.str_val.ptr, sizeof(uuid) - 1U); /* femu_fn_task_request_id checked the length. */
   const char *kind = create ? "BatchCreateTasks" : "BatchDeleteTasks";
   uint32_t outcome = femu_fn_task_batch_outcome(count, failures);
   fn_db_printf(answer, "{\n  \"name\": \"projects/%s/locations/%s/operations/%s\",\n  \"metadata\": {\n"
@@ -4130,6 +4185,27 @@ static uint16_t rt_task_batch(femu_fn_runtime_t *rt, const femu_fn_def_t *queue,
   answer->oom |= tasks.oom || failed.oom;
   fn_db_free(&tasks);
   fn_db_free(&failed);
+  if (!answer->oom) {
+    size_t location = (size_t)length - strlen(queue->name) - (sizeof("/queues/") - 1U);
+    rt_task_operation_keep(rt, femu_slice_from_cstr(parent), location, uuid,
+                           femu_slice_from_bytes((const uint8_t *)answer->buf, answer->len));
+  }
+  return 200U;
+}
+
+/* `GET projects/<p>/locations/<l>/operations/<id>`, with `segments` from the project's name on. */
+static uint16_t rt_task_operation_get(const femu_fn_runtime_t *rt, const femu_slice_t *segments, fn_dynbuf_t *answer,
+                                      const char **error) {
+  char scope[512];
+  femu_slice_t json;
+  int length = snprintf(scope, sizeof(scope), "projects/%.*s/locations/%.*s", (int)segments[0].len,
+                        (const char *)segments[0].ptr, (int)segments[2].len, (const char *)segments[2].ptr);
+  if (!femu_fn_rt_printed(length, sizeof(scope)) ||
+      !rt_task_operation_find(rt, femu_slice_from_cstr(scope), false, segments[4], &json)) {
+    *error = "Requested entity was not found.";
+    return 404U;
+  }
+  fn_db_append(answer, (const char *)json.ptr, json.len);
   return 200U;
 }
 
@@ -4184,8 +4260,24 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
   uint32_t path_form = 0U;
   /* Only production serves the batches. The emulator profile knows no custom method. */
   bool batches = srv->fn_rt != NULL && rt_strict(srv->fn_rt);
-  if (femu_fn_rt_find_byte(req->path_raw.ptr, 0U, req->path_raw.len, '%') == req->path_raw.len &&
-      femu_rest_split_and_decode_path(req->path_raw, &arena, &path) == FEMU_WIRE_OK &&
+  bool routed = femu_fn_rt_find_byte(req->path_raw.ptr, 0U, req->path_raw.len, '%') == req->path_raw.len &&
+                femu_rest_split_and_decode_path(req->path_raw, &arena, &path) == FEMU_WIRE_OK;
+  uint32_t operation = !routed || path.segment_count == 0U ? 0U : femu_fn_task_operation_path(
+      path.segment_count, femu_fn_rt_bytes_eq(path.segments[0].ptr, path.segments[0].len, RT_LIT("v2")),
+      path.custom_method.len != 0U, batches);
+  const femu_slice_t *named = operation != 0U ? &path.segments[operation - 1U] : NULL;
+  if (named != NULL && femu_fn_rt_bytes_eq(named[0].ptr, named[0].len, RT_LIT("projects")) &&
+      femu_fn_rt_bytes_eq(named[2].ptr, named[2].len, RT_LIT("locations")) &&
+      femu_fn_rt_bytes_eq(named[4].ptr, named[4].len, RT_LIT("operations"))) {
+    production_response = femu_fn_rt_bytes_eq(req->method.ptr, req->method.len, RT_LIT("GET"));
+    if (production_response) {
+      status = rt_task_operation_get(srv->fn_rt, named + 1, &answer, &error);
+      reason = k_reasons[femu_fn_rt_status_index(status)];
+    } else {
+      status = 405U;
+      reason = error = "Method Not Allowed";
+    }
+  } else if (routed &&
       (path_form = femu_fn_rt_tasks_path(path.segment_count,
                                          femu_fn_task_method(path.custom_method.ptr, path.custom_method.len, batches))) != 0U &&
       femu_fn_rt_bytes_eq(path.segments[0].ptr, path.segments[0].len, RT_LIT("projects")) && femu_fn_rt_bytes_eq(path.segments[2].ptr, path.segments[2].len, RT_LIT("locations")) &&
@@ -5683,6 +5775,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   free(rt->task_statistics);
   free(rt->task_definitions);
   rt_task_tombstones_clear(rt);
+  rt_task_operations_clear(rt);
   rt_auth_pending_clear(rt);
   femu_fn_outbox_destroy(&rt->outbox);
   free(rt->pending_manifest);

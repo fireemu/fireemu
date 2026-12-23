@@ -257,17 +257,38 @@ def parse_downloadable_emulator_info(info: dict[str, Any]) -> dict[str, str]:
     return versions
 
 
+# What a release note says when a Java major is no longer enough, not when it names one.
+_JAVA = r"(?:Java|OpenJDK|JDK|JRE)"
+_JAVA_MAJOR = r"`?(\d{2})\b(?!\.\d)"
+_JAVA_REQUIREMENTS = [
+    re.compile(pattern, re.I)
+    for pattern in (
+        rf"\brequires?[ \t]+(?:at least[ \t]+|a minimum of[ \t]+)?{_JAVA}(?:[ \t]+(?:JRE|JDK|runtime|version))*[ \t]+{_JAVA_MAJOR}",
+        rf"\b{_JAVA}(?:[ \t]+version)?[ \t]+{_JAVA_MAJOR}`?(?:[ \t]+or[ \t]+\w+)?[ \t]+is[ \t]+(?:now[ \t]+)?required\b",
+        rf"\b{_JAVA}\b.{{0,80}}?\bprior[ \t]+to[ \t]+(?:version[ \t]+)?{_JAVA_MAJOR}",
+        rf"\b(?:removed|removes|dropped|drops|no longer)\b.{{0,80}}?\b{_JAVA}\b.{{0,40}}?\b(?:below|before|(?:older|earlier|lower)[ \t]+than)[ \t]+{_JAVA_MAJOR}",
+        rf"\bminimum\b.{{0,80}}?\b{_JAVA}\b.{{0,80}}?\b{_JAVA_MAJOR}",
+        rf"\b{_JAVA}(?:[ \t]+version)?[ \t]+{_JAVA_MAJOR}`?[ \t]+or[ \t]+(?:higher|later|newer|above)\b",
+    )
+]
+# A sentence that announces a later change, advises, adds a version or fixes a defect requires nothing.
+_NO_JAVA_REQUIREMENT = re.compile(
+    r"^\W*(?:deprecat|fix(?:e[sd])?\b|(?:please[ \t]+)?(?:upgrade|update)[ \t]+to\b)|\b(?:is|are|now)[ \t]+deprecated\b"
+    r"|\badd(?:s|ed)?[ \t]+support\b|\bwill\b|\brecommend", re.I)
+
+
 def java_requirement(releases: Sequence[dict[str, Any]]) -> int | None:
-    """Inspect complete stable release notes, including earlier releases in the fetched window."""
+    """The highest Java major that a complete stable release note makes mandatory, earlier releases of the window included."""
     majors = []
-    requirement = re.compile(r"\bJava[ \t]+(?:version[ \t]+|[^.!?\n]{0,80}?prior[ \t]+to[ \t]+)?`?(\d{1,3})\b", re.I)
     for release in releases:
         if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
             continue
         tag = release.get("tag_name")
         if not isinstance(tag, str) or not tag or "-" in tag:
             continue
-        majors.extend(int(m[1]) for m in requirement.finditer(str(release.get("body") or "")))
+        for sentence in re.split(r"[\r\n]+|(?<=[.!?])[ \t]+", str(release.get("body") or "")):
+            if not _NO_JAVA_REQUIREMENT.search(sentence):
+                majors.extend(int(match[1]) for pattern in _JAVA_REQUIREMENTS for match in pattern.finditer(sentence))
     return max(majors, default=None)
 
 

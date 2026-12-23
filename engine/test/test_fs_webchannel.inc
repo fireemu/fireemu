@@ -2597,6 +2597,62 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_document_public(void) {
     sf_close(&c);
   }
 
+  /* The field reads like the other enums of a database: a name, a number or nothing. */
+  {
+    static const struct {
+      const char *json;
+      unsigned set; /* 0 unspecified, 1 enabled, 2 disabled, 3 refused */
+    } values[] = {{"null", 0}, {"\"REALTIME_UPDATES_MODE_UNSPECIFIED\"", 0}, {"0", 0},
+                  {"\"REALTIME_UPDATES_MODE_ENABLED\"", 1}, {"1", 1}, {"1.0", 1}, {"\"REALTIME_UPDATES_MODE_DISABLED\"", 2}, {"2", 2},
+                  {"\"ENABLED\"", 3}, {"\"\"", 3}, {"3", 3}, {"-1", 3}, {"1.5", 3}, {"true", 3}, {"{}", 3}, {"[1]", 3}};
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i)
+    for (unsigned enterprise = 0; enterprise < 2; ++enterprise) {
+      sf_ctx_t c;
+      sf_open(&c, FEMU_PROFILE_STRICT);
+      femu_slice_t rb;
+      char body[512];
+      unsigned set = values[i].set, fallback = enterprise ? 2 : 1;
+      snprintf(body, sizeof(body), "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"databaseEdition\":\"%s\",\"realtimeUpdatesMode\":%s}",
+               enterprise ? "ENTERPRISE" : "STANDARD", values[i].json);
+      CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=live", "owner", body, &rb) == (set == 3 ? 400U : 200U));
+      if (set == 3) {
+        CHECK(fsc_has(rb, "Invalid value at 'database.realtime_updates_mode' (type.googleapis.com/google.firestore.admin.v1.Database.RealtimeUpdatesMode), "));
+        CHECK(fsc_has(rb, "\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":\"database.realtime_updates_mode\""));
+        CHECK(sf2_admin(&c, "GET", SF2_DBS "/live", NULL, "owner", NULL, &rb) == 404U);
+        snprintf(body, sizeof(body), "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\"%s}", enterprise ? ",\"databaseEdition\":\"ENTERPRISE\"" : "");
+        CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=live", "owner", body, &rb) == 200U);
+      }
+      CHECK(fsc_has(rb, modes[set == 0 || set == 3 ? fallback : set]));
+      /* Turn the mode over first, so a patch that sets it and one that leaves it show. */
+      for (unsigned before = 1; before < 3; ++before)
+      for (unsigned mask = 0; mask < 3; ++mask) {
+        snprintf(body, sizeof(body), "{%s}", modes[before]);
+        CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/live", masks[1], "owner", body, &rb) == 200U && fsc_has(rb, modes[before]));
+        snprintf(body, sizeof(body), "{\"realtimeUpdatesMode\":%s}", values[i].json);
+        CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/live", masks[mask], "owner", body, &rb) == (set == 3 ? 400U : 200U));
+        if (set == 3) CHECK(fsc_has(rb, "\"fieldViolations\":[{\"field\":\"database.realtime_updates_mode\""));
+        CHECK(sf2_admin(&c, "GET", SF2_DBS "/live", NULL, "owner", NULL, &rb) == 200U && fsc_has(rb, modes[set == 0 || set == 3 ? before : set]));
+      }
+      sf_close(&c);
+    }
+
+    /* The database's ID and the mask are read before the body, and the older fields before this one. */
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    femu_slice_t rb;
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=A", "owner", "{\"realtimeUpdatesMode\":\"NOPE\"}", &rb) == 400U);
+    CHECK(fsc_has(rb, "database_id should be") && !fsc_has(rb, "realtime"));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=live", "owner", "{\"type\":\"NOPE\",\"realtimeUpdatesMode\":\"NOPE\"}", &rb) == 400U);
+    CHECK(fsc_has(rb, "'database.type'") && !fsc_has(rb, "realtime"));
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=live", "owner", "{\"realtimeUpdatesMode\":\"NOPE\"}", &rb) == 400U);
+    CHECK(fsc_has(rb, "'database.realtime_updates_mode'") && !fsc_has(rb, "location_id"));
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/(default)", "updateMask=nope", "owner", "{\"realtimeUpdatesMode\":\"NOPE\"}", &rb) == 400U);
+    CHECK(fsc_has(rb, "Invalid updateMask") && !fsc_has(rb, "realtime"));
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/missing", NULL, "owner", "{\"realtimeUpdatesMode\":\"NOPE\"}", &rb) == 400U);
+    CHECK(fsc_has(rb, "'database.realtime_updates_mode'"));
+    sf_close(&c);
+  }
+
   /* A toggle leaves an open channel intact but blocks a second channel until re-enabled. */
   {
     static const char request[] = "count=1&ofs=0&req0___data__={\"database\":\"" FSWC_LISTEN_DB "\",\"addTarget\":{\"documents\":{\"documents\":[\"" FSWC_LISTEN_DOC "\"]},\"targetId\":2}}";

@@ -150,7 +150,14 @@ class TestParsers(unittest.TestCase):
 
     def test_java_release_requirement_diff(self):
         for note in ("Requires Java 25 for emulators.", "Dropped support for Java versions prior to 25.",
-                     "The Java runtime is no longer supported on versions prior to 25."):
+                     "The Java runtime is no longer supported on versions prior to 25.",
+                     # firebase-tools v16.0.0.
+                     "- [BREAKING] Removed support for running emulators with Java versions prior to 25.",
+                     "- Updated Firestore emulator to v1.23.0, which adds support for Datastore mode merge joins. The minimum "
+                     "required Java JRE version for the emulator is now 25.",
+                     "The emulators require Java `25`.", "Java 25 or higher is needed.",
+                     "Java version 25 is now required.", "Requires at least JDK 25.", "Dropped support for Java versions below 25.",
+                     "Removed support for Java versions prior to 25, which were deprecated in v15.39.0."):
             releases = [
                 {"tag_name": "v17.0.0-beta", "prerelease": True, "body": "Requires Java 30."},
                 {"tag_name": "v16.0.1", "body": "Minor fixes. Node versions prior to 28."},
@@ -162,6 +169,22 @@ class TestParsers(unittest.TestCase):
             self.assertTrue(self.contract_diff(self.baseline, releases, java=24))
             self.assertEqual(self.contract_diff(self.baseline, releases), [])
             self.assertEqual(self.contract_diff(self.baseline, releases, java=26), [])
+
+    def test_a_mention_of_java_is_no_requirement(self):
+        for note in (
+            # firebase-tools v15.39.0 and v15.38.0.
+            "- Deprecated Java versions below 25. Support will be dropped in Firebase CLI v16. Please upgrade to Java version 25 "
+            "or above to continue using the emulators.",
+            "- Updated the official Firebase CLI Docker image to `node:24-alpine` and OpenJDK 25 (`openjdk25-jre-headless`).",
+            "- Added defensive JVM flags when starting Java-based emulators on unpatched OpenJDK 17.0.6+ runtimes.",
+            "Deprecated Java versions prior to 25.", "Java versions prior to 25 are deprecated.",
+            "Java 25 or later will be required in v16.", "Please upgrade to Java 25 or later.", "We recommend Java 25 or later.",
+            "Added support for Java 25.", "Added support for Java 25 or later.", "Java 25 is supported.",
+            "Fixed a crash on Java 25 or later.", "Raised the minimum Java heap to 512 MB.", "Tested with Java version 25.",
+        ):
+            with self.subTest(note=note):
+                self.assertIsNone(collect.java_requirement([{"tag_name": "v15.39.0", "body": note}]))
+                self.assertEqual(self.contract_diff(self.baseline, [{"tag_name": "v15.39.0", "body": note}], java=21), [])
 
     def test_release_body_priority_and_truncation(self):
         for size in (3000, 3001, 4001, 8000, 8001):

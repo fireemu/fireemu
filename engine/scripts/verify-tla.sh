@@ -992,6 +992,9 @@ schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
 schedule_tlc FaultPlan "$TLC_WORKERS_LIGHT"
 schedule_tlc FirestoreRealtime "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRealtime stale Admission
+schedule_tlc TaskBatchRetry "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TaskBatchRetry rerun Once
+schedule_tlc_violation TaskBatchRetry lateKeep Once
 schedule_tlc NamedListen "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation NamedListen clear Isolation
 schedule_tlc_violation NamedListen stale Resumable

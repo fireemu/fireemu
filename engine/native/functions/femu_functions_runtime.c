@@ -300,6 +300,17 @@ typedef struct {
   uint64_t sequence;
 } rt_task_tombstone_t;
 
+/* The finished batch operations a repeated `requestId` or a read gets back, bounded in number and in bytes. */
+enum { RT_TASK_OPERATIONS = 64, RT_TASK_OPERATION_ID = 36 };
+#define RT_TASK_OPERATION_BYTES (64U * 1024U * 1024U)
+
+typedef struct {
+  char *text;      /* The queue's resource name, the operation's id and its JSON. */
+  size_t location; /* The queue's name up to its location. */
+  size_t queue;
+  size_t length;
+} rt_task_operation_t;
+
 #define RT_TASK_IMMEDIATE_LOOKUP_MS UINT64_C(3600000)
 
 typedef struct {
@@ -401,6 +412,10 @@ struct femu_fn_runtime {
   uint32_t task_next_queue;
   uint64_t next_task;
   uint64_t next_task_batch;
+  rt_task_operation_t task_operations[RT_TASK_OPERATIONS];
+  uint32_t task_operation_head;
+  uint32_t task_operation_count;
+  uint64_t task_operation_bytes;
   femu_cow_btree_t task_tombstone_index;
   rt_task_tombstone_t *task_tombstones;
   uint32_t task_tombstone_head;

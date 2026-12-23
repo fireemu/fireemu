@@ -17313,7 +17313,9 @@ typedef struct {
   uint32_t committed_batches;
 } r3_blocking_stub_t;
 
-static bool r3_auth_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now) {
+static bool r3_auth_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now,
+                                     bool from_custom_token) {
+  (void)from_custom_token;
   (void)user_record_json;
   (void)now;
   if (kind == 0U) ((r3_blocking_stub_t *)ctx)->staged_creates++;
@@ -17594,7 +17596,9 @@ typedef struct {
   char delete_json[1536];
 } ts_event_capture_t;
 
-static bool ts_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now) {
+static bool ts_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now,
+                                bool from_custom_token) {
+  (void)from_custom_token;
   (void)now;
   ts_event_capture_t *cap = (ts_event_capture_t *)ctx;
   char *dst = kind == 0U ? cap->create_json : cap->delete_json;
@@ -19901,10 +19905,13 @@ static const char *ct_unsigned(femu_arena_t *arena, const char *payload_json) {
 
 typedef struct {
   size_t creates;
+  size_t custom; /* The creations a custom token caused. */
   size_t blocking_calls;
 } ct_hooks_t;
 
-static bool ct_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now) {
+static bool ct_stage_event_stub(void *ctx, uint8_t kind, femu_slice_t user_record_json, femu_i128_t now,
+                                bool from_custom_token) {
+  if (from_custom_token) ((ct_hooks_t *)ctx)->custom++;
   (void)user_record_json;
   (void)now;
   if (kind == 0U) ((ct_hooks_t *)ctx)->creates++;
@@ -19936,7 +19943,7 @@ static FEMU_TEST_NOINLINE void test_m8_sign_in_with_custom_token(void) {
                         femu_slice_from_cstr("{\"email\":\"ct@example.com\",\"password\":\"pw123456\"}"),
                         xh, &xhc, &rbody) == 200U);
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "idToken", id_token, sizeof(id_token)));
-  CHECK(hooks.creates == 1U);
+  CHECK(hooks.creates == 1U && hooks.custom == 0U);
   static char id_token_req[4200];
   snprintf(id_token_req, sizeof(id_token_req), "{\"token\":\"%s\"}", id_token);
 

@@ -64,7 +64,8 @@ typedef uint8_t (*femu_svc_auth_blocking_policy_fn_t)(void *ctx, uint8_t blockin
 typedef bool (*femu_svc_auth_stage_event_fn_t)(void *ctx,
                                                uint8_t auth_event_kind,
                                                femu_slice_t user_record_json,
-                                               femu_i128_t now_ns);
+                                               femu_i128_t now_ns,
+                                               bool from_custom_token);
 typedef void (*femu_svc_trigger_batch_fn_t)(void *ctx);
 
 typedef struct {

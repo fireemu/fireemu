@@ -1,21 +1,27 @@
 """Unit tests of the bundled Python runner (tools/runner-python/fireemu_runner).
 
-    python3 -B test/test_python_runner.py
+    python3 -B test/test_python_runner.py        (from engine/, part of `make test`)
 
 The source supervision tests need only the standard library. The Auth trigger tests need `firebase-functions` 0.7.0 or later,
 the first release with `on_user_created` and `on_user_deleted`, and are skipped without it.
 """
 
+import contextlib
+import io
+import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import tracemalloc
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "runner-python"))
 os.environ.setdefault("GCLOUD_PROJECT", "demo-proj")
 
-from fireemu_runner import reload  # noqa: E402
+from fireemu_runner import framing, reload  # noqa: E402
 
 try:
     from firebase_functions import identity_fn, options
@@ -81,6 +87,125 @@ class Ignored(unittest.TestCase):
             self.assertEqual(reload.capture(root, patterns=patterns)[0], before)
             (root / "pkg" / "helper.py").write_text("x")
             self.assertNotEqual(reload.capture(root, patterns=patterns)[0], before)
+
+    def test_an_unusable_pattern_covers_nothing_and_is_reported_once(self):
+        # A reversed range is no regular expression, and an unclosed class is a literal bracket.
+        for pattern in ("[z-a]", "![z-a]", "a/[z-a]/*", "@([z-a]|b)"):
+            reload._compile_glob.cache_clear()
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.check(pattern, [], ["a", "z", "b", "a/b", "main.py"])
+            self.assertEqual(stderr.getvalue().count("\n"), 1, stderr.getvalue())
+            self.assertIn(repr(pattern), stderr.getvalue())
+        self.check("[]", ["[]"], ["a", "main.py"])
+        self.check("[ab", ["[ab"], ["a", "b"])
+        # The usable patterns beside it still count.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(reload.ignored("x.log", ["[z-a]", "*.log"], "/src/fn"))
+
+    def test_brace_expansion_is_bounded(self):
+        self.check("v{1..256}", ["v1", "v256"], ["v257"])
+        self.check("v{256..1}", ["v1", "v256"], ["v0"])
+        self.check("{a,b}" * 8, ["abababab"], ["ababababa"])
+        for pattern in ("v{1..257}", "v{257..1}", "!v{1..257}", "{1..999999}{1..999999}{1..999999}", "{a,b}" * 9,
+                        "{a,b}" * 4000, "{" + ",".join("x" * 257) + "}", "{{1..200},{1..200}}", "{" * 5000 + "}" * 5000):
+            reload._compile_glob.cache_clear()
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.check(pattern, [], ["v1", "11", "x", "ababababa", "main.py"])
+            self.assertIn("is not a usable pattern", stderr.getvalue())
+            self.assertLess(len(stderr.getvalue()), 512)
+
+    def test_a_wide_range_is_refused_before_it_is_written_out(self):
+        reload._compile_glob.cache_clear()
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(reload.ignored("v1", ["v{-999999..999999}"], "/src/fn"))
+        self.assertLess(tracemalloc.get_traced_memory()[1], 1 << 20)
+
+
+class Snapshots(unittest.TestCase):
+    """A snapshot of the source lies in another directory, and the patterns still name the source."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.source = Path(directory.name).resolve() / "fn"
+        (self.source / "out").mkdir(parents=True)
+        (self.source / "venv").mkdir()
+        (self.source / "main.py").write_text("one")
+        (self.source / "out" / "a.txt").write_text("x")
+        self.snapshot = self.source.parent / "snapshot"
+        # Every one of these reads differently against the snapshot's own path.
+        self.rooted = [f"{self.source}/out/**", "**/fn/out/**", "!**/fn/main.py", f"{self.source}/main.py"]
+
+    def test_the_source_and_its_snapshot_have_one_stamp(self):
+        self.snapshot.mkdir()
+        reload.capture(self.source, self.snapshot)
+        for patterns in [[], ["out/**"], *([pattern] for pattern in self.rooted)]:
+            with self.subTest(patterns=patterns):
+                expected = reload.capture(self.source, patterns=patterns)[0]
+                self.assertEqual(reload.capture(self.snapshot, patterns=patterns, match_root=self.source)[0], expected)
+        for pattern in self.rooted:
+            self.assertNotEqual(reload.capture(self.snapshot, patterns=[pattern])[0],
+                                reload.capture(self.source, patterns=[pattern])[0], pattern)
+
+    def test_an_edit_reloads_under_rooted_patterns(self):
+        """Run the supervisor with a worker that only says hello, and answer it as the daemon does."""
+        script = self.source.parent / "runner.py"
+        script.write_text(
+            "import json, os, sys\n"
+            f"sys.path.insert(0, {str(Path(reload.__file__).resolve().parents[1])!r})\n"
+            "from fireemu_runner import framing, reload\n"
+            "if 'FIREEMU_SNAPSHOT_SOURCE' not in os.environ:\n"
+            "    sys.exit(reload.supervise(sys.argv[1:]))\n"
+            "text = open(os.path.join(os.environ['FIREEMU_SNAPSHOT_SOURCE'], 'main.py')).read()\n"
+            "framing.FrameWriter(sys.stdout.buffer).write({'type': 'hello', 'manifest': {'functions': []}, 'httpPort': None, 'text': text})\n"
+            "sys.stdin.buffer.read()\n")
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("FIREEMU_")}
+        process = subprocess.Popen([sys.executable, "-B", str(script), "--source", str(self.source)], env=environment,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        watchdog = threading.Timer(60, process.kill)
+        watchdog.start()
+        errors = []
+        drain = threading.Thread(target=lambda: errors.append(process.stderr.read()))
+        drain.start()
+        try:
+            writer = framing.FrameWriter(process.stdin)
+
+            def expect(kind):
+                payload = framing.read_payload(process.stdout)
+                self.assertIsNotNone(payload, "the supervisor ended")
+                message = json.loads(payload)
+                self.assertEqual(message["type"], kind)
+                return message
+
+            def load(generation):
+                expect("python:refresh")
+                writer.write({"type": "python:environment", "ignore": [self.rooted[0], self.rooted[1], "[z-a]"],
+                              "variables": {}, "secrets": {}})
+                text = expect("hello")["text"]
+                writer.write({"type": "python:accept", "generation": generation})
+                self.assertTrue(expect("python:activated")["ok"])
+                return text
+
+            self.assertEqual(load(1), "one")
+            (self.source / "out" / "a.txt").write_text("a covered edit")
+            (self.source / "main.py").write_text("two")
+            self.assertEqual(load(2), "two")
+            writer.write({"type": "shutdown"})
+            self.assertEqual(process.wait(timeout=30), 0)
+        finally:
+            watchdog.cancel()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            drain.join()
+            process.stdin.close()
+            process.stdout.close()
+            process.stderr.close()
+        self.assertNotIn(b"changed during snapshot", errors[0])
 
 
 @unittest.skipUnless(AUTH_EVENTS, "needs firebase-functions 0.7.0")

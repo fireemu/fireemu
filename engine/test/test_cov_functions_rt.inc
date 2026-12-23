@@ -25,7 +25,7 @@
 /* --- Shared helpers (scoped with cov_fnrt_ prefix) --- */
 
 static char g_cov_fnrt_resp[262144];
-static char g_cov_fnrt_req[131072];
+static char g_cov_fnrt_req[4U << 20];
 
 static void cov_fnrt_write_file(const char *dir, const char *name, const char *text) {
   char path[1024];
@@ -189,6 +189,14 @@ static void cov_fnrt_task_batch_rules(void) {
   CHECK(femu_fn_task_batch_outcome(3U, 0U) == 0U && femu_fn_task_batch_outcome(3U, 1U) == 1U);
   CHECK(femu_fn_task_batch_outcome(3U, 2U) == 1U && femu_fn_task_batch_outcome(3U, 3U) == 2U);
 
+  for (uint32_t segments = 5U; segments <= 8U; segments++) {
+    for (uint32_t bits = 0U; bits < 8U; bits++) {
+      bool versioned = (bits & 1U) != 0U, custom = (bits & 2U) != 0U, served = (bits & 4U) != 0U;
+      uint32_t at = bits == 4U && segments == 6U ? 1U : (bits == 5U && segments == 7U ? 2U : 0U);
+      CHECK(femu_fn_task_operation_path(segments, versioned, custom, served) == at);
+    }
+  }
+
   uint32_t count = 0U;
   CHECK(femu_fn_task_retry_attempts(0, 3U, &count) && count == 3U);
   CHECK(femu_fn_task_retry_attempts(7, 3U, &count) && count == 7U);
@@ -225,6 +233,7 @@ static void cov_fnrt_auth_event_rules(void) {
     CHECK(femu_fn_auth_tenant_delivers(filtered, scoped, same) == (bits % 2U == 0U || bits == 7U));
     uint32_t member = femu_fn_auth_v2_member(filtered, scoped, same);
     CHECK(member == (bits == 0U ? 1U : (bits == 4U ? 2U : 0U)));
+    CHECK(femu_fn_auth_origin_delivers(filtered, scoped) == ((bits & 3U) != 3U));
   }
   uint64_t bytes = 1U;
   CHECK(!femu_fn_auth_batch_bytes(1U, 0U, 1U, 0U, 100U, &bytes) && bytes == 0U);
@@ -1578,6 +1587,23 @@ static void cov_fnrt_auth_v2_delivery(void) {
   if (seen != 8U) fprintf(stderr, "events:\n%s\n", events);
   CHECK(seen == 8U);
 
+  /* The first sign-in with a custom token creates a user. Only the 1st gen trigger fires, with or without a tenant. */
+  static const char *const custom[] = {"{\"token\":\"{\\\"uid\\\":\\\"custom-1\\\"}\",\"returnSecureToken\":true}",
+                                       "{\"token\":\"{\\\"uid\\\":\\\"custom-1\\\"}\",\"returnSecureToken\":true}",
+                                       "{\"token\":\"{\\\"uid\\\":\\\"custom-2\\\"}\",\"tenantId\":\"acme-1\",\"returnSecureToken\":true}"};
+  for (size_t i = 0U; i < 3U; i++) {
+    const char *body = cov_fnrt_call(&srv, srv.bound_http_port, "POST",
+                                     "/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo", kCovFnrtJson, custom[i], 200U);
+    CHECK(strstr(body, i == 1U ? "\"isNewUser\":false" : "\"isNewUser\":true") != NULL);
+  }
+  seen = cov_fnrt_events(&srv, dir, 10U, events, sizeof(events));
+  if (seen != 10U) fprintf(stderr, "events:\n%s\n", events);
+  CHECK(seen == 10U);
+  for (size_t i = 0U; i < 2U; i++) {
+    cov_fnrt_event(events, "legacy", 2U + i, line, sizeof(line));
+    CHECK(strstr(line, i == 0U ? "\"uid\":\"custom-1\"" : "\"uid\":\"custom-2\"") != NULL);
+  }
+
   /* The default project has no `tenantid`. The filtered handlers skipped its user. */
   cov_fnrt_event(events, "made", 0U, line, sizeof(line));
   CHECK(strstr(line, "\"specversion\":\"1.0\",\"id\":\"") != NULL);
@@ -1651,6 +1677,131 @@ static const char *cov_fnrt_tasks(femu_server_t *srv, const char *method, const 
   char target[512];
   snprintf(target, sizeof(target), "/" COV_FNRT_QUEUE "/tasks%s", suffix);
   return cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], method, target, kCovFnrtJson, body, status);
+}
+
+/* `GET` an operation under `prefix`, the queue's location in `project` and `location`. */
+static const char *cov_fnrt_operation(femu_server_t *srv, const char *method, const char *prefix, const char *location,
+                                      const char *id, uint16_t status) {
+  char target[512];
+  snprintf(target, sizeof(target), "%s/projects/demo-fnbt/locations/%s/operations/%s", prefix, location, id);
+  return cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], method, target, kCovFnrtJson, NULL, status);
+}
+
+/* The tasks waiting in both queues of the suite. */
+static unsigned cov_fnrt_waiting(femu_server_t *srv) {
+  static const char *const keys[] = {"\"queue:demo-fnbt-us-central1-taskQ\":", "\"queue:demo-fnbt-us-central1-other\":"};
+  const char *body = cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], "GET", "/queueStats", "", NULL, 200U);
+  unsigned total = 0U;
+  for (size_t i = 0U; i < 2U; i++) {
+    unsigned count;
+    const char *at = strstr(body, keys[i]);
+    at = at != NULL ? strstr(at, "\"numberOfTasks\":") : NULL;
+    CHECK(at != NULL && sscanf(at, "\"numberOfTasks\":%u", &count) == 1);
+    total += count;
+  }
+  return total;
+}
+
+/* A repeated `requestId` runs nothing and answers the first operation, which can also be read. */
+static void cov_fnrt_task_operations(femu_server_t *srv) {
+  static char first[16384], request[1024];
+  static const char id[] = "a1b2c3d4-0000-4000-8000-00000000000a", upper[] = "A1B2C3D4-0000-4000-8000-00000000000A";
+  static const char create[] = "{\"requestId\":\"%s\",\"requests\":[{\"task\":{\"httpRequest\":{\"body\":\"e30=\"},"
+                               "\"scheduleTime\":\"2026-01-02T00:00:00Z\"}},{\"task\":{\"httpRequest\":{\"body\":\"e30=\"},\"scheduleTime\":\"2026-01-02T00:00:00Z\"}}]}";
+  static const char queue2[] = "/projects/demo-fnbt/locations/us-central1/queues/other/tasks:batchCreate";
+  unsigned waiting = cov_fnrt_waiting(srv);
+
+  /* Tasks without a name would be made twice. */
+  snprintf(request, sizeof(request), create, id);
+  const char *body = cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U);
+  CHECK(strlen(body) < sizeof(first));
+  strcpy(first, body);
+  CHECK(strstr(first, "\"state\": \"SUCCEEDED\"") != NULL && strstr(first, id) != NULL);
+  CHECK(cov_fnrt_waiting(srv) == waiting + 2U);
+  CHECK(strcmp(cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U), first) == 0);
+  /* A UUID has no case. */
+  snprintf(request, sizeof(request), create, upper);
+  CHECK(strcmp(cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U), first) == 0);
+  CHECK(cov_fnrt_waiting(srv) == waiting + 2U);
+
+  /* The operation belongs to its queue. The other queue runs its own request, and one that is refused keeps nothing. */
+  body = cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], "POST", queue2, kCovFnrtJson, request, 200U);
+  CHECK(strcmp(body, first) != 0 && strstr(body, "/queues/other/tasks/") != NULL);
+  CHECK(cov_fnrt_waiting(srv) == waiting + 4U);
+  CHECK(strcmp(cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U), first) == 0);
+  static const char refused[] = "a1b2c3d4-0000-4000-8000-00000000000b";
+  snprintf(request, sizeof(request), "{\"requestId\":\"%s\",\"requests\":[{\"task\":{\"nope\":1}}]}", refused);
+  (void)cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 400U);
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", refused, 404U);
+
+  /* A deletion that is repeated still succeeds, though the task is gone. */
+  static const char gone[] = "a1b2c3d4-0000-4000-8000-00000000000c", again[] = "a1b2c3d4-0000-4000-8000-00000000000d";
+  (void)cov_fnrt_tasks(srv, "POST", "", "{\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/op1\",\"httpRequest\":{\"body\":\"e30=\"},\"scheduleTime\":\"2026-01-02T00:00:00Z\"}}", 200U);
+  snprintf(request, sizeof(request), "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/op1\"],\"requestId\":\"%s\"}", gone);
+  strcpy(first, cov_fnrt_tasks(srv, "POST", ":batchDelete", request, 200U));
+  CHECK(strstr(first, "\"state\": \"SUCCEEDED\"") != NULL);
+  CHECK(strcmp(cov_fnrt_tasks(srv, "POST", ":batchDelete", request, 200U), first) == 0);
+  snprintf(request, sizeof(request), "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/op1\"],\"requestId\":\"%s\"}", again);
+  CHECK(strstr(cov_fnrt_tasks(srv, "POST", ":batchDelete", request, 200U), "\"code\": 10,") != NULL);
+
+  /* Reads, with and without the API version. */
+  CHECK(strcmp(cov_fnrt_operation(srv, "GET", "", "us-central1", gone, 200U), first) == 0);
+  CHECK(strcmp(cov_fnrt_operation(srv, "GET", "/v2", "us-central1", gone, 200U), first) == 0);
+  (void)cov_fnrt_operation(srv, "GET", "/v3", "us-central1", gone, 404U);
+  (void)cov_fnrt_operation(srv, "POST", "/v2", "us-central1", gone, 405U);
+  body = cov_fnrt_operation(srv, "GET", "/v2", "us-east1", gone, 404U);
+  CHECK(strstr(body, "\"message\": \"Requested entity was not found.\"") != NULL && strstr(body, "\"status\": \"NOT_FOUND\"") != NULL);
+  (void)cov_fnrt_operation(srv, "GET", "/v2", "us-central", gone, 404U);
+  (void)cov_fnrt_operation(srv, "GET", "/v2", "us-central1", "a1b2c3d4-0000-4000-8000-00000000000", 404U);
+  (void)cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], "GET",
+                      "/v2/projects/other/locations/us-central1/operations/a1b2c3d4-0000-4000-8000-00000000000c", kCovFnrtJson, NULL, 404U);
+  /* An operation nothing came of is kept as well. The HTML escapes of a strict answer are applied once. */
+  static const char failed[] = "a1b2c3d4-0000-4000-8000-00000000000e";
+  snprintf(request, sizeof(request), "{\"requestId\":\"%s\",\"requests\":[{\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/a&<b>\",\"httpRequest\":{}}}]}", failed);
+  strcpy(first, cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U));
+  CHECK(strstr(first, "\"code\": 10,") != NULL && strstr(first, "a\\u0026\\u003cb\\u003e") != NULL);
+  CHECK(strcmp(cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U), first) == 0);
+  CHECK(strcmp(cov_fnrt_operation(srv, "GET", "/v2", "us-central1", failed, 200U), first) == 0);
+  /* A request without an ID gets a generated one, which is as good. */
+  strcpy(first, cov_fnrt_tasks(srv, "POST", ":batchDelete", "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/op1\"]}", 200U));
+  char generated[37];
+  CHECK(sscanf(first, "{\n  \"name\": \"projects/demo-fnbt/locations/us-central1/operations/%36[^\"]\"", generated) == 1);
+  CHECK(strcmp(cov_fnrt_operation(srv, "GET", "/v2", "us-central1", generated, 200U), first) == 0);
+  CHECK(strstr(cov_fnrt_tasks(srv, "POST", ":batchDelete", "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/op1\"],\"requestId\":\"\"}", 200U), generated) == NULL);
+
+  /* The 64 newest operations are kept. */
+  char counted[37];
+  for (uint32_t i = 0U; i < 65U; i++) {
+    snprintf(counted, sizeof(counted), "b1b2c3d4-0000-4000-8000-%012u", (unsigned)i);
+    snprintf(request, sizeof(request), "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/op1\"],\"requestId\":\"%s\"}", counted);
+    (void)cov_fnrt_tasks(srv, "POST", ":batchDelete", request, 200U);
+  }
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", gone, 404U);
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", "b1b2c3d4-0000-4000-8000-000000000000", 404U);
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", "b1b2c3d4-0000-4000-8000-000000000001", 200U);
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", "b1b2c3d4-0000-4000-8000-000000000064", 200U);
+}
+
+/* The kept operations stay within 64 MiB, and a session reset forgets them. */
+static void cov_fnrt_task_operation_budget(femu_server_t *srv) {
+  enum { LARGE = 3900000 };
+  char *request = malloc(LARGE + 1024U), id[37];
+  CHECK(request != NULL);
+  /* The operation quotes the refused task ID, so each one takes 3.9 MB. The 18th passes the budget. */
+  for (unsigned i = 0U; i < 18U; i++) {
+    snprintf(id, sizeof(id), "c1b2c3d4-0000-4000-8000-%012u", i);
+    size_t at = (size_t)snprintf(request, 1024U, "{\"requestId\":\"%s\",\"requests\":[{\"task\":{\"httpRequest\":{},\"name\":\"" COV_FNRT_QUEUE "/tasks/", id);
+    memset(request + at, 'a', LARGE);
+    strcpy(request + at + LARGE, "\"}}]}");
+    if (i == 17U) (void)cov_fnrt_operation(srv, "GET", "", "us-central1", "c1b2c3d4-0000-4000-8000-000000000000", 200U);
+    CHECK(strstr(cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U), id) != NULL);
+  }
+  free(request);
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", "c1b2c3d4-0000-4000-8000-000000000000", 404U);
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", "c1b2c3d4-0000-4000-8000-000000000001", 200U);
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", id, 200U);
+  CHECK(femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, true, true));
+  (void)cov_fnrt_operation(srv, "GET", "", "us-central1", id, 404U);
 }
 
 /* One task named `id` with `extra` members. A task scheduled for later is not dispatched. */
@@ -1743,7 +1894,10 @@ static void cov_fnrt_task_batches(femu_server_t *srv) {
   CHECK(tasks != NULL && tasks->kind == FEMU_JSON_ARRAY && tasks->u.array_val.count == 2U);
   femu_arena_destroy(&arena);
 
-  /* None of them succeeds a second time. */
+  /* None of them succeeds a second time, in a request of its own. */
+  char *own = strstr(request, "0123456789af");
+  CHECK(own != NULL);
+  memcpy(own, "0123456789ae", 12U);
   body = cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U);
   CHECK(strstr(body, "\"error\": {\n    \"code\": 10,\n    \"message\": \"None of the requests succeeded, refer to "
                      "BatchCreateTasksMetadata.failed_requests for individual error details\"\n  }\n}") != NULL);
@@ -1823,6 +1977,7 @@ static void cov_fnrt_strict_tasks(bool strict) {
       "  fn.__femuTrigger = { generation: 2, trigger: { type: 'tasks', retryConfig: { maxAttempts: 3, minBackoffSeconds: 10, maxBackoffSeconds: 20 } } };\n"
       "  return fn; };\n"
       "export const taskQ = queue();\n"
+      "export const other = queue();\n"
       "export const task_queue = queue();\n");
   static femu_profile_t profile;
   femu_profile_init(&profile);
@@ -1858,10 +2013,13 @@ static void cov_fnrt_strict_tasks(bool strict) {
   if (strict) {
     cov_fnrt_task_retry_config(&srv);
     cov_fnrt_task_batches(&srv);
+    cov_fnrt_task_operations(&srv);
+    cov_fnrt_task_operation_budget(&srv);
   } else {
     /* The emulator profile serves neither, as the official emulator does not. */
     (void)cov_fnrt_tasks(&srv, "POST", ":batchCreate", "{\"requests\":[]}", 404U);
     (void)cov_fnrt_tasks(&srv, "POST", ":batchDelete", "{\"names\":[]}", 404U);
+    (void)cov_fnrt_operation(&srv, "GET", "/v2", "us-central1", "a1b2c3d4-0000-4000-8000-00000000000a", 404U);
   }
   femu_server_destroy(&srv);
   cov_fnrt_rm_rf(dir);

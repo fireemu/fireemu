@@ -1643,6 +1643,27 @@ static const fsa_enum_t k_protection[] = {
 #define FSA_ENUM(c, key, field, type, values, out, refused) \
   fsa_parse_enum((c), (key), (field), (type), (values), sizeof(values) / sizeof((values)[0]), (out), (refused))
 
+/* `realtimeUpdatesMode` by its name or, as ProtoJSON also reads an enum, by its number. */
+static bool fsa_parse_realtime(fsa_ctx_t *c, int *out, bool *refused) {
+  static const fsa_enum_t modes[] = {{"REALTIME_UPDATES_MODE_UNSPECIFIED", -1},
+                                     {"REALTIME_UPDATES_MODE_ENABLED", FSA_REALTIME_ENABLED},
+                                     {"REALTIME_UPDATES_MODE_DISABLED", FSA_REALTIME_DISABLED}};
+  const femu_json_val_t *v = fsa_member(c, "realtimeUpdatesMode");
+  int32_t mode = -2;
+  if (v != NULL && v->kind == FEMU_JSON_INT64) mode = femu_fs_realtime_number(v->u.int64_val);
+  if (v != NULL && v->kind == FEMU_JSON_DOUBLE) { /* 1.0 and 1e0 are the integer 1. */
+    for (int64_t number = 0; number <= 2; number++) {
+      if (v->u.double_val == (double)number) mode = femu_fs_realtime_number(number);
+    }
+  }
+  if (mode != -2) {
+    *out = mode;
+    *refused = false;
+    return true;
+  }
+  return FSA_ENUM(c, "realtimeUpdatesMode", "database.realtime_updates_mode", "Database.RealtimeUpdatesMode", modes, out, refused);
+}
+
 static bool fsa_missing_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
   return fsa_errorf(&c->r, "NOT_FOUND", "Project '%.*s' or database '%.*s' does not exist.", (int)project.len,
                     (const char *)project.ptr, (int)database.len, (const char *)database.ptr);
@@ -1709,7 +1730,7 @@ static bool fsa_get_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t da
   return fsa_missing_database(c, project, database);
 }
 
-static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project, int32_t realtime) {
+static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
   femu_slice_t database = femu_slice_from_bytes(NULL, 0U);
   (void)femu_svc_get_qparam(&c->qp, "databaseId", &database);
   if (!femu_fs_database_id_creatable(database)) {
@@ -1740,6 +1761,8 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project, int32_t real
                 modes, &native_mode, &refused) || refused) return true;
   if (!FSA_ENUM(c, "mongodbCompatibleDataAccessMode", "database.mongodb_compatible_data_access_mode", "Database.DataAccessMode",
                 modes, &mongo_mode, &refused) || refused) return true;
+  int realtime;
+  if (!fsa_parse_realtime(c, &realtime, &refused) || refused) return true;
   const femu_json_val_t *loc = fsa_member(c, "locationId");
   bool location = loc != NULL && loc->kind == FEMU_JSON_STRING && loc->u.str_val.len > 0U;
   bool known = location && type >= 0 && fsa_location_exists(loc->u.str_val);
@@ -1840,7 +1863,7 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project, int32_t real
   return fsa_ok(c->r.status, &c->r.body->ptr, &c->r.body->len, op.ptr, op.len);
 }
 
-static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database, int32_t realtime) {
+static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
   femu_slice_t raw = femu_slice_from_bytes(NULL, 0U);
   (void)femu_svc_get_qparam(&c->qp, "updateMask", &raw);
   /* The paths named (all of them when the mask names none). */
@@ -1885,6 +1908,8 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
     return true;
   }
   if (!FSA_ENUM(c, "type", "database.type", "Database.DatabaseType", k_types, &type, &refused) || refused) return true;
+  int realtime;
+  if (!fsa_parse_realtime(c, &realtime, &refused) || refused) return true;
   fsa_db_t *d = fsa_get(c->svc, c->a, project, database);
   if (femu_fs_catalog_probe_documents(d != NULL, any_path, want_type, type)) {
     femu_slice_t key;
@@ -4019,20 +4044,12 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
     uint32_t call = femu_fs_admin_database_method(nseg, suffix, is_get, fsa_eq("POST", method),
                                                   fsa_eq("PATCH", method), fsa_eq("DELETE", method));
     if (call == 1U) return fsa_list_databases(&c, project);
-    int32_t realtime = -1;
-    if (call == 2U || call == 4U) {
-      const femu_json_val_t *mode = fsa_member(&c, "realtimeUpdatesMode");
-      bool string = mode != NULL && mode->kind == FEMU_JSON_STRING;
-      realtime = femu_fs_realtime_input(mode != NULL, string && fsa_eq("REALTIME_UPDATES_MODE_ENABLED", mode->u.str_val),
-                                       string && fsa_eq("REALTIME_UPDATES_MODE_DISABLED", mode->u.str_val));
-      if (realtime == -2) return fsa_error(&c.r, "INVALID_ARGUMENT", "Invalid realtimeUpdatesMode for database.");
-    }
-    if (call == 2U) return fsa_create_database(&c, project, realtime);
+    if (call == 2U) return fsa_create_database(&c, project);
     if (nseg == 2U) return fsa_not_found_text(c.r.status, &c.r.body->ptr, &c.r.body->len);
     femu_slice_t database = seg[2];
     if (database.len >= FSA_ID_MAX) return fsa_missing_database(&c, project, database);
     if (call == 3U) return fsa_get_database(&c, project, database);
-    if (call == 4U) return fsa_patch_database(&c, project, database, realtime);
+    if (call == 4U) return fsa_patch_database(&c, project, database);
     if (call == 5U) return fsa_delete_database(&c, project, database);
     if (call == 6U) return fsa_bulk_delete_documents(&c, project, database);
     if (call == 7U) return fsa_export_documents(&c, project, database);

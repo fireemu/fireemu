@@ -427,7 +427,12 @@ test-report-script:
 test-re2-tables:
 	python3 -B test/conformance/test_re2_tables.py
 
-test: test-fs-grpc-wire test-report-script test-re2-tables check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+# The Auth event tests skip without firebase-functions 0.7.0; the rest needs only the standard library.
+.PHONY: test-python-runner
+test-python-runner:
+	python3 -B test/test_python_runner.py
+
+test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
@@ -461,7 +466,8 @@ build/test_main_asan: $(SAN_OBJS)
 	$(SAN_CC) $(SAN_CFLAGS) $(SAN_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/test_main_asan
 
 # The live Functions E2E suites spawn build/femu_cli and the Node worker, so the release CLI must exist too.
-test-asan:
+# CI and the release run the suites through this target, so it takes the Python runner's tests along.
+test-asan: test-python-runner
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main_asan build/femu_cli
 	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan
 

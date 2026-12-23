@@ -1978,7 +1978,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (!auth_stage_user_event(svc, 0U, &urec, now, arena)) {
+    if (!auth_stage_user_event(svc, 0U, &urec, false, now, arena)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
@@ -3338,7 +3338,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (is_new_user && !auth_stage_user_event(svc, 0U, &target_u, now, arena)) {
+    if (is_new_user && !auth_stage_user_event(svc, 0U, &target_u, false, now, arena)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
@@ -4216,7 +4216,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (is_new && !auth_stage_user_event(svc, 0U, &urec, now, arena)) {
+    if (is_new && !auth_stage_user_event(svc, 0U, &urec, false, now, arena)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
@@ -4561,7 +4561,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (is_new && !auth_stage_user_event(svc, 0U, &urec, now, arena)) {
+    if (is_new && !auth_stage_user_event(svc, 0U, &urec, false, now, arena)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
@@ -5201,7 +5201,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (!auth_stage_user_event(svc, 1U, &urec, now, arena)) {
+    if (!auth_stage_user_event(svc, 1U, &urec, false, now, arena)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
