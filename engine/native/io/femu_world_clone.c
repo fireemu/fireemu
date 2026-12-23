@@ -329,7 +329,7 @@ static void put_storage_url(femu_sbuf_t *b, const femu_server_t *world) {
 /* The variables the ready file gives for a daemon, with this world's ports and secrets. */
 static void put_environment(femu_sbuf_t *b, const femu_server_t *world) {
   const char *project = world->project_id;
-  char text[320];
+  char text[512];
   (void)snprintf(text, sizeof(text), "\"environment\":{\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"", project, project);
   (void)femu_sbuf_puts(b, text);
   put_host(b, "FIRESTORE_EMULATOR_HOST", world->bound_firestore_port);
