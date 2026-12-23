@@ -44,6 +44,7 @@ jobs:
         run: |
           ruby scripts/actions-security-contract.rb
           ruby scripts/actions-security-contract.test.rb
+          python3 -m unittest discover -s tools/upstream-watch -p 'test_*.py'
       - name: install and run actionlint
         run: |
           curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"

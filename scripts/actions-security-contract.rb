@@ -93,6 +93,52 @@ module ActionsSecurityContract
         end
       end
     end
+    # No workflow other than upstream-watch.yml may reference the upstream-watch environment.
+    if name != "upstream-watch.yml"
+      jobs.each do |job_name, job|
+        next unless job.is_a?(Hash)
+        env_val = job["environment"]
+        env_name = env_val.is_a?(Hash) ? env_val["name"] : env_val
+        errors << "#{job_name}: only upstream-watch.yml may use environment upstream-watch" if env_name.to_s == "upstream-watch"
+      end
+    end
+    if name == "upstream-watch.yml"
+      triggers = workflow.key?("on") ? workflow["on"] : workflow[true]
+      allowed_triggers = %w[schedule workflow_dispatch]
+      unless triggers.is_a?(Hash) && !triggers.empty? && (triggers.keys - allowed_triggers).empty?
+        errors << "upstream-watch.yml must only trigger on schedule and workflow_dispatch"
+      end
+      top_perms = workflow["permissions"]
+      errors << "upstream-watch.yml must declare empty top-level permissions ({})" unless top_perms == {}
+      expected_jobs = {
+        "collect" => { "contents" => "read", "issues" => "read" },
+        "triage" => { "contents" => "read", "actions" => "read", "id-token" => "write" },
+        "open-issues" => { "contents" => "read", "issues" => "write" },
+      }
+      errors << "upstream-watch.yml jobs must be exactly #{expected_jobs.keys.join(', ')}" unless jobs.keys.sort == expected_jobs.keys.sort
+      expected_jobs.each do |job_name, want_perms|
+        job = jobs[job_name]
+        next unless job.is_a?(Hash)
+        cond = job["if"].to_s
+        unless cond.include?("github.repository == 'fireemu/fireemu'") && cond.include?("github.ref == 'refs/heads/main'")
+          errors << "#{job_name}: must guard on repository == 'fireemu/fireemu' and ref == 'refs/heads/main'"
+        end
+        errors << "#{job_name}: permissions must be #{want_perms}" unless job["permissions"] == want_perms
+        effective = job.fetch("cache-mode", workflow["cache-mode"])
+        errors << "#{job_name}: cache-mode must be none" unless effective == "none"
+        steps = job.fetch("steps", [])
+        checkout = steps.find { |step| step["uses"].to_s.start_with?("actions/checkout@") }
+        errors << "#{job_name}: checkout must set persist-credentials: false" unless checkout&.dig("with", "persist-credentials") == false
+        errors << "#{job_name}: must not use a cache action" if caches?(steps)
+        env_val = job["environment"]
+        env_name = env_val.is_a?(Hash) ? env_val["name"] : env_val
+        if job_name == "triage"
+          errors << "triage: must use environment: upstream-watch" unless env_name.to_s == "upstream-watch"
+        else
+          errors << "#{job_name}: must not use environment: upstream-watch" if env_name.to_s == "upstream-watch"
+        end
+      end
+    end
     errors
   rescue Psych::Exception, KeyError, TypeError, NoMethodError => error
     ["invalid workflow: #{error.message}"]

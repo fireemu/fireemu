@@ -135,4 +135,25 @@ class ActionsSecurityContractTest < Minitest::Test
     source = "jobs:\n  build:\n    steps:\n      - uses: actions/setup-node@#{PIN}\n        with:\n          cache: npm\n"
     assert errors(source, "release.yml").any? { |e| e.include?("must not consume") }
   end
+
+  def test_upstream_watch_security_contract_and_negative_mutations
+    uw_path = File.expand_path("../.github/workflows/upstream-watch.yml", __dir__)
+    uw = File.read(uw_path)
+    lock = ActionsLockContract.read(File.expand_path("..", __dir__))
+    # Validate negative mutations against the contract
+    {
+      "pull_request trigger" => uw.sub("schedule:", "pull_request:\n  schedule:"),
+      "missing repo guard" => uw.sub("github.repository == 'fireemu/fireemu'", "true"),
+      "triage issues write" => uw.sub("id-token: write", "id-token: write\n      issues: write"),
+      "open-issues id-token" => uw.sub("issues: write", "issues: write\n      id-token: write"),
+      "missing environment on triage" => uw.sub("    environment: upstream-watch\n", ""),
+      "persist-credentials true" => uw.sub("persist-credentials: false", "persist-credentials: true"),
+      "cache-mode write" => uw.sub("cache-mode: none", "cache-mode: write"),
+    }.each do |label, mutated|
+      refute_empty ActionsSecurityContract.violations(mutated, name: "upstream-watch.yml", lock: lock), "upstream-watch mutation should fail: #{label}"
+    end
+    # Another workflow must not reference environment: upstream-watch
+    steal = "jobs:\n  steal:\n    environment: upstream-watch\n    steps:\n      - uses: actions/checkout@#{PIN}\n"
+    assert errors(steal, "other.yml").any? { |e| e.include?("only upstream-watch.yml") }
+  end
 end
