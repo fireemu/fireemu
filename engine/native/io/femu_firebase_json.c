@@ -555,6 +555,12 @@ static bool fbj_function_entry(fbj_ctx_t *c, const femu_json_val_t *chosen, cons
     for (size_t j = 0; j < sizeof keys / sizeof *keys; ++j)
       if (femu_slice_eq(key, femu_slice_from_cstr(keys[j]))) known = true;
     if (!known) FBJ_UNKNOWN();
+    /* A deploy reads these three, so ignoring them in silence hides functions that never run locally. */
+    if (femu_slice_eq(key, femu_slice_from_cstr("kit")) || femu_slice_eq(key, femu_slice_from_cstr("instances")) ||
+        femu_slice_eq(key, femu_slice_from_cstr("sourcePackage"))) {
+      fbj_note(c, "warning: %s.%.*s is ignored: fireemu does not load function kits, so the functions "
+                  "they declare do not run locally", label, (int)key.len, (const char *)key.ptr);
+    }
   }
   const femu_json_val_t *cb = fbj_member(chosen, "codebase");
   if (cb && cb->kind != FEMU_JSON_STRING) return fbj_fail(c, "firebase.json: %s.codebase must be a string", label);

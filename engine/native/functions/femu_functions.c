@@ -15,6 +15,7 @@
 #include "femu_calendar_zone.h"
 #include "femu_functions_task_lookup.h"
 #include "femu_fn_schedule_limits.h"
+#include "femu_fn_runtime_policy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -2168,9 +2169,28 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
         def->auth_event = FEMU_FN_AUTH_CREATE;
       } else if (strcmp(ev_str, "google.firebase.auth.user.v1.deleted") == 0) {
         def->auth_event = FEMU_FN_AUTH_DELETE;
+      } else if (strcmp(ev_str, rt_auth_v2_event_type((uint32_t)FEMU_FN_AUTH_CREATE)) == 0) {
+        def->auth_event = FEMU_FN_AUTH_CREATE;
+        def->auth_v2 = true;
+      } else if (strcmp(ev_str, rt_auth_v2_event_type((uint32_t)FEMU_FN_AUTH_DELETE)) == 0) {
+        def->auth_event = FEMU_FN_AUTH_DELETE;
+        def->auth_v2 = true;
       } else {
         fn_set_err(err_buf, err_cap, "unsupported auth eventType %s", ev_str);
         goto fail;
+      }
+      const femu_json_val_t *tenant = fn_jget(trig, "tenantId");
+      if (tenant != NULL && tenant->kind != FEMU_JSON_NULL) {
+        if (!def->auth_v2) {
+          fn_set_err(err_buf, err_cap, "auth trigger %s: only 2nd gen triggers filter by tenantId", def->name);
+          goto fail;
+        }
+        if (tenant->kind != FEMU_JSON_STRING || tenant->u.str_val.len >= sizeof(def->auth_tenant)) {
+          fn_set_err(err_buf, err_cap, "auth trigger %s has an invalid tenantId", def->name);
+          goto fail;
+        }
+        fn_copy_cstr(def->auth_tenant, sizeof(def->auth_tenant), (const char *)tenant->u.str_val.ptr,
+                     tenant->u.str_val.len);
       }
     } else if (strcmp(ttype, "blockingAuth") == 0) {
       def->kind = FEMU_FN_TRIG_AUTH_BLOCKING;

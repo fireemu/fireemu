@@ -73,6 +73,13 @@ function boundUtf8(text, maxBytes) {
 }
 
 const TRUNCATION_MARKER = "... [truncated]";
+
+// The CloudEvent types of the 2nd gen `onUserCreated` and `onUserDeleted`.
+const AUTH_USER_V2_EVENTS = new Set([
+  "google.firebase.auth.user.v2.created",
+  "google.firebase.auth.user.v2.deleted",
+]);
+
 const STRUCTURED_SEVERITIES = new Set([
   "DEBUG",
   "INFO",
@@ -1301,6 +1308,14 @@ function describeFunction(name, entryPoint, fn) {
             topic,
           },
         };
+      }
+      if (et.channel === undefined && AUTH_USER_V2_EVENTS.has(evType)) {
+        // The SDK itself skips tenant users for `IS_NOT_TENANT` and declares no filter for it.
+        const tenantId = resolveVal(filters.tenantid);
+        return { ...base, retry, trigger: {
+          type: "auth", eventType: evType,
+          ...(typeof tenantId === "string" && tenantId !== "" ? { tenantId } : {}),
+        } };
       }
       if (et.channel === undefined && evType === "google.firebase.remoteconfig.remoteConfig.v1.updated") {
         return { ...base, retry, trigger: { type: "remoteConfig" } };
@@ -2677,6 +2692,7 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
         }
         await fn(msg.event);
         return;
+      case "auth":
       case "remoteConfig":
       case "pubsub": {
         await fn(msg.event);

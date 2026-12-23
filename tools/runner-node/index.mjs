@@ -624,6 +624,12 @@ function triggerFilters(value) {
   return Object.freeze(output);
 }
 
+// The CloudEvent types of the 2nd gen `onUserCreated` and `onUserDeleted`.
+const AUTH_USER_V2_EVENTS = new Set([
+  "google.firebase.auth.user.v2.created",
+  "google.firebase.auth.user.v2.deleted",
+]);
+
 const SCHEDULE_RETRY_FIELDS = new Set([
   "retryCount", "maxRetrySeconds", "minBackoffSeconds", "maxBackoffSeconds", "maxDoublings",
 ]);
@@ -1073,6 +1079,12 @@ function describe(name, fn, instrumentation) {
             bucket: triggerString(triggerRecord(et.eventFilters, "eventFilters").bucket, "eventFilters.bucket", { optional: true }),
           },
         };
+      }
+      if (AUTH_USER_V2_EVENTS.has(type) && et.channel === undefined) {
+        // The SDK itself skips tenant users for `IS_NOT_TENANT` and declares no filter for it.
+        const tenantId = triggerString(triggerRecord(et.eventFilters, "eventFilters").tenantid, "eventFilters.tenantid",
+          { optional: true, allowEmpty: true });
+        return { ...base, trigger: { type: "auth", eventType: type, ...(tenantId ? { tenantId } : {}) } };
       }
       if (type === "google.firebase.remoteconfig.remoteConfig.v1.updated" && et.channel === undefined) {
         return { ...base, trigger: { type: "remoteConfig" } };
@@ -1721,6 +1733,7 @@ async function invoke(functions, manifest, msg, httpPort) {
         case "storage":
           await fn({ ...msg.event, data: storageObjectInRecordedOrder(msg.event.data) });
           return;
+        case "auth":
         case "remoteConfig":
         case "pubsub":
           await fn(msg.event);
@@ -1739,8 +1752,6 @@ async function invoke(functions, manifest, msg, httpPort) {
           await fn(msg.event);
           return;
         }
-        case "auth":
-          throw new Error("Auth user events are delivered to v1 auth.user() handlers only");
         default:
           throw new Error(`unsupported trigger ${msg.trigger}`);
       }

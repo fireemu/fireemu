@@ -24,6 +24,7 @@ _STORAGE_EVENTS = frozenset(
     "google.cloud.storage.object.v1." + kind for kind in ("finalized", "deleted", "archived", "metadataUpdated")
 )
 _DATABASE_EVENTS = frozenset("google.firebase.database.ref.v1." + kind for kind in ("created", "updated", "deleted", "written"))
+_AUTH_EVENTS = frozenset("google.firebase.auth.user.v2." + kind for kind in ("created", "deleted"))
 _REMOTE_CONFIG_EVENT = "google.firebase.remoteconfig.remoteConfig.v1.updated"
 # Products the official emulator has a trigger service for and fireemu does not serve, matched on a substring of
 # the event type as the Node runner does (`DEFERRED_TRIGGER_PRODUCTS` in `tools/runner-node/index.mjs`).
@@ -204,6 +205,16 @@ def _eventarc_trigger(event_trigger: dict, event_type: str, channel: str) -> dic
     }
 
 
+def _auth_trigger(event_trigger: dict, event_type: str) -> dict:
+    """The trigger of `on_user_created` or `on_user_deleted`. The SDK itself skips tenant users for
+    `IS_NOT_TENANT` and declares no filter for it, so only a tenant ID reaches the manifest."""
+    tenant = _text(_mapping(event_trigger.get("eventFilters")), "tenantid", "eventFilters.tenantid", "auth")
+    trigger = {"type": "auth", "eventType": event_type}
+    if tenant:
+        trigger["tenantId"] = tenant
+    return trigger
+
+
 def _event_trigger(event_trigger: dict) -> dict:
     """The canonical trigger of an `eventTrigger`, or `Unserved` for an event type fireemu does not serve."""
     event_type = str(_resolved(event_trigger.get("eventType"), "eventType") or "")
@@ -217,6 +228,8 @@ def _event_trigger(event_trigger: dict) -> dict:
         return _database_trigger(event_trigger, event_type)
     # `onCustomEventPublished` is the only SDK trigger that names a channel.
     channel = _text(event_trigger, "channel", "eventTrigger.channel", "eventarc")
+    if event_type in _AUTH_EVENTS and channel is None:
+        return _auth_trigger(event_trigger, event_type)
     if event_type == _REMOTE_CONFIG_EVENT and channel is None:
         return {"type": "remoteConfig"}
     if channel is not None:

@@ -690,16 +690,16 @@ static inline size_t femu_fn_parent_cut(_array const uint8_t *s, size_t len)
   return 0U;
 }
 
-/* Whether `s[0..len)` names a supported Python runtime: `python310` to `python314`. */
+/* Whether `s[0..len)` names a supported Python runtime: `python310` to `python315`. */
 static inline bool femu_fn_python_runtime(_array const uint8_t *s, size_t len)
   _requires(len <= s._length)
   _ensures(return == (len == 9 && s[0] == 112 && s[1] == 121 && s[2] == 116 && s[3] == 104 && s[4] == 111 &&
-                      s[5] == 110 && s[6] == 51 && s[7] == 49 && s[8] >= 48 && s[8] <= 52))
+                      s[5] == 110 && s[6] == 51 && s[7] == 49 && s[8] >= 48 && s[8] <= 53))
 {
   if (len != 9U) return false;
   if (s[0] != 112U || s[1] != 121U || s[2] != 116U || s[3] != 104U) return false;
   if (s[4] != 111U || s[5] != 110U || s[6] != 51U || s[7] != 49U) return false;
-  return s[8] >= 48U && s[8] <= 52U;
+  return s[8] >= 48U && s[8] <= 53U;
 }
 
 /* Whether `s[0..len)` names a Node.js runtime: `nodejs` and at least one digit, digits only. */

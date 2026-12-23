@@ -162,6 +162,11 @@ def database_request(event: dict, raw_data: str | None = None) -> Delivery:
     return _json_delivery(event, raw_data)
 
 
+def auth_request(event: dict, raw_data: str | None = None) -> Delivery:
+    """The delivery of a 2nd gen Auth user event. Its `tenantid` is an attribute like any other, so it becomes `ce-tenantid`."""
+    return _json_delivery(event, raw_data)
+
+
 _RFC3339_FRACTION = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$"
 )
@@ -249,6 +254,12 @@ def eventarc_cloud_event(event: dict):
 def database_cloud_event(event: dict):
     """The `CloudEvent` for a Realtime Database event."""
     delivery = database_request(event)
+    return from_http(delivery.headers, delivery.event_body)
+
+
+def auth_cloud_event(event: dict):
+    """The `CloudEvent` for a 2nd gen Auth user event."""
+    delivery = auth_request(event)
     return from_http(delivery.headers, delivery.event_body)
 
 

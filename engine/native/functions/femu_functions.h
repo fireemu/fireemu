@@ -289,6 +289,8 @@ typedef struct {
 
   /* Auth / Blocking Auth trigger options */
   femu_fn_auth_event_t auth_event;
+  bool auth_v2;          /* A 2nd gen `onUserCreated` or `onUserDeleted`: it takes the v2 CloudEvent. */
+  char auth_tenant[129]; /* The `tenantid` filter, empty without one. */
   femu_fn_blocking_event_t blocking_event;
   bool blocking_id_token;
   bool blocking_access_token;

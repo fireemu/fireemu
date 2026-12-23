@@ -99,7 +99,7 @@ void test_functions_python(void) {
     static femu_firebase_json_t config;
     char json[256], diagnostic[512];
     snprintf(json, sizeof json, "{\"functions\":{\"source\":\"functions\",\"runtime\":\"%s\"}}", runtime);
-    bool supported = !strcmp(runtime, "nodejs20") || (!strncmp(runtime, "python31", 8) && runtime[8] <= '4');
+    bool supported = !strcmp(runtime, "nodejs20") || (!strncmp(runtime, "python31", 8) && runtime[8] <= '5');
     if (!automatic) {
       assert(femu_firebase_json_parse(femu_slice_from_cstr(json), "firebase.json", root, &config, NULL, NULL,
                                       diagnostic, sizeof diagnostic));
@@ -113,7 +113,9 @@ void test_functions_python(void) {
     ++count;
   }
   assert(count >= 5 && !fclose(table));
-  assert(!femu_functions_python(root, "python315"));
+  assert(femu_functions_python(root, "python315"));
+  assert(!femu_functions_python(root, "python309"));
+  assert(!femu_functions_python(root, "python316"));
   assert(!femu_functions_python(root, "python31/"));
   const char *hello[] = {
       "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6001,\"manifest\":{\"functions\":[]}}",

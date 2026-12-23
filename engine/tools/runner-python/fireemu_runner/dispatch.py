@@ -6,6 +6,7 @@ import threading
 from cloudevents.http import from_http
 
 from .events import (
+    auth_request,
     database_request,
     eventarc_request,
     firestore_request,
@@ -32,6 +33,7 @@ _CLOUD_EVENTS = {
     "eventarc": eventarc_request,
     "database": database_request,
     "remoteConfig": remote_config_request,
+    "auth": auth_request,
 }
 # A Gen2 scheduled function is an HTTP function: the SDK wrapper takes the scheduler's request.
 _TRIGGERS = frozenset((*_CLOUD_EVENTS, "schedule"))

@@ -7,7 +7,10 @@
 #include "femu_eventarc.h"
 #include "femu_eventarc_channels.h"
 #include "femu_eventarc_port.h"
+#include "femu_fn_auth_event.h"
+#include "femu_fn_runtime_policy.h"
 #include "femu_fn_runtime_rules.h"
+#include "femu_fn_task_batch.h"
 #include "femu_functions_control_test.h"
 #include "femu_functions_runtime.h"
 
@@ -151,6 +154,87 @@ static bool cov_fnrt_send_head_cb(femu_server_t *srv,
   g_cov_fnrt_head_state.last_status = status;
   if (!g_cov_fnrt_head_state.return_ok) return false;
   return femu_server_send_conn_raw(srv, c, head.ptr, head.len, false);
+}
+
+/* --- Task batches, per-task retry and the 2nd gen Auth event (femu_fn_task_batch.h, femu_fn_auth_event.h) --- */
+
+static void cov_fnrt_task_batch_rules(void) {
+  static const struct {
+    const char *text;
+    uint32_t served, unserved;
+  } methods[] = {{"", 0U, 0U}, {"batchCreate", 2U, 1U}, {"batchDelete", 3U, 1U}, {"batchCreatf", 1U, 1U}, {"catchDelete", 1U, 1U},
+                 {"batchCreat", 1U, 1U}, {"batchDeletes", 1U, 1U}, {"pause", 1U, 1U}};
+  for (size_t i = 0U; i < sizeof(methods) / sizeof(methods[0]); i++) {
+    const uint8_t *s = (const uint8_t *)methods[i].text;
+    CHECK(femu_fn_task_method(s, strlen(methods[i].text), true) == methods[i].served);
+    CHECK(femu_fn_task_method(s, strlen(methods[i].text), false) == methods[i].unserved);
+  }
+
+  static const char *const queues[] = {"taskQ", "a", "-", "Az09-"};
+  static const char *const others[] = {"", "task_q", "a.b", "a b", "q/", "q:", "q@", "q[", "q`", "q{", "\xc3\xa9"};
+  for (size_t i = 0U; i < 4U; i++) CHECK(femu_fn_task_queue_id((const uint8_t *)queues[i], strlen(queues[i])));
+  for (size_t i = 0U; i < 11U; i++) CHECK(!femu_fn_task_queue_id((const uint8_t *)others[i], strlen(others[i])));
+
+  static const char uuid[] = "0b0D4f7a-1c2d-4e3f-8a9b-0123456789aF";
+  char bad[sizeof(uuid)];
+  CHECK(femu_fn_task_request_id((const uint8_t *)uuid, 36U) && !femu_fn_task_request_id((const uint8_t *)uuid, 35U));
+  for (size_t i = 0U; i < 36U; i++) {
+    memcpy(bad, uuid, sizeof(uuid));
+    bad[i] = uuid[i] == '-' ? '0' : (i % 2U == 0U ? '-' : 'g');
+    CHECK(!femu_fn_task_request_id((const uint8_t *)bad, 36U));
+  }
+
+  CHECK(!femu_fn_task_batch_size(0U, 100U) && femu_fn_task_batch_size(1U, 100U));
+  CHECK(femu_fn_task_batch_size(100U, 100U) && !femu_fn_task_batch_size(101U, 100U));
+  CHECK(femu_fn_task_batch_outcome(3U, 0U) == 0U && femu_fn_task_batch_outcome(3U, 1U) == 1U);
+  CHECK(femu_fn_task_batch_outcome(3U, 2U) == 1U && femu_fn_task_batch_outcome(3U, 3U) == 2U);
+
+  uint32_t count = 0U;
+  CHECK(femu_fn_task_retry_attempts(0, 3U, &count) && count == 3U);
+  CHECK(femu_fn_task_retry_attempts(7, 3U, &count) && count == 7U);
+  CHECK(femu_fn_task_retry_attempts(-1, 3U, &count) && count == UINT32_MAX);
+  CHECK(!femu_fn_task_retry_attempts(-2, 3U, &count) && count == 3U);
+  CHECK(femu_fn_task_retry_attempts(INT32_MAX, 3U, &count) && count == INT32_MAX);
+  CHECK(!femu_fn_task_retry_attempts((int64_t)INT32_MAX + 1, 3U, &count) && count == 3U);
+  CHECK(femu_fn_task_retry_doublings(0, 16U, &count) && count == 16U);
+  CHECK(femu_fn_task_retry_doublings(2, 16U, &count) && count == 2U);
+  CHECK(!femu_fn_task_retry_doublings(-1, 16U, &count) && count == 16U);
+
+  uint64_t ms = 0U, low, high;
+  CHECK(femu_fn_task_retry_ms(false, -1, 9U, &ms) && ms == 9U);
+  CHECK(femu_fn_task_retry_ms(true, 0, 9U, &ms) && ms == 0U);
+  CHECK(femu_fn_task_retry_ms(true, 2, 9U, &ms) && ms == 2000U);
+  CHECK(!femu_fn_task_retry_ms(true, -1, 9U, &ms) && ms == 9U);
+  CHECK(femu_fn_task_retry_ms(true, INT64_C(315576000000), 9U, &ms) && !femu_fn_task_retry_ms(true, INT64_C(315576000001), 9U, &ms));
+  static const struct {
+    bool has_low, has_high, fits;
+    uint64_t low, high, low_after, high_after;
+  } bounds[] = {{true, true, true, 1U, 1U, 1U, 1U}, {true, true, false, 2U, 1U, 2U, 1U}, {true, false, true, 5U, 3U, 5U, 5U},
+                {false, true, true, 5U, 3U, 3U, 3U}, {false, false, true, 5U, 3U, 5U, 3U}, {true, false, true, 1U, 3U, 1U, 3U}};
+  for (size_t i = 0U; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
+    low = bounds[i].low;
+    high = bounds[i].high;
+    CHECK(femu_fn_task_retry_backoff(bounds[i].has_low, bounds[i].has_high, &low, &high) == bounds[i].fits);
+    CHECK(low == bounds[i].low_after && high == bounds[i].high_after);
+  }
+}
+
+static void cov_fnrt_auth_event_rules(void) {
+  for (uint32_t bits = 0U; bits < 8U; bits++) {
+    bool filtered = (bits & 1U) != 0U, scoped = (bits & 2U) != 0U, same = (bits & 4U) != 0U;
+    CHECK(femu_fn_auth_tenant_delivers(filtered, scoped, same) == (bits % 2U == 0U || bits == 7U));
+    uint32_t member = femu_fn_auth_v2_member(filtered, scoped, same);
+    CHECK(member == (bits == 0U ? 1U : (bits == 4U ? 2U : 0U)));
+  }
+  uint64_t bytes = 1U;
+  CHECK(!femu_fn_auth_batch_bytes(1U, 0U, 1U, 0U, 100U, &bytes) && bytes == 0U);
+  CHECK(femu_fn_auth_batch_bytes(10U, 2U, 7U, 0U, 20U, &bytes) && bytes == 20U);
+  CHECK(femu_fn_auth_batch_bytes(10U, 0U, 7U, 3U, 21U, &bytes) && bytes == 21U);
+  CHECK(femu_fn_auth_batch_bytes(10U, 2U, 7U, 3U, 41U, &bytes) && bytes == 41U);
+  CHECK(!femu_fn_auth_batch_bytes(10U, 2U, 7U, 3U, 40U, &bytes) && bytes == 0U);
+  CHECK(!femu_fn_auth_batch_bytes(UINT64_MAX, 2U, 1U, 1U, UINT64_MAX, &bytes) && bytes == 0U);
+  CHECK(strcmp(rt_auth_v2_event_type(0U), "google.firebase.auth.user.v2.created") == 0);
+  CHECK(strcmp(rt_auth_v2_event_type(1U), "google.firebase.auth.user.v2.deleted") == 0);
 }
 
 /* --- Suite 1: femu_fn_runtime_rules.h (bytes, HTTP framing, buffers, counters) --- */
@@ -676,11 +760,13 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_worker_and_dispatch(void) {
   CHECK(femu_fn_rt_name_conflict(1U, true) == 3U);
   CHECK(femu_fn_rt_name_conflict(2U, true) == 4U);
 
-  CHECK(femu_fn_rt_tasks_path(6U, true) == 1U);
-  CHECK(femu_fn_rt_tasks_path(7U, true) == 0U);
-  CHECK(femu_fn_rt_tasks_path(7U, false) == 2U);
-  CHECK(femu_fn_rt_tasks_path(8U, false) == 3U);
-  CHECK(femu_fn_rt_tasks_path(5U, false) == 0U);
+  /* Segments 5 to 9 by the method: none, another one, batchCreate, batchDelete. */
+  static const uint32_t forms[5][4] = {{0U, 0U, 0U, 0U}, {1U, 1U, 1U, 1U}, {2U, 0U, 4U, 5U}, {3U, 0U, 0U, 0U}, {0U, 0U, 0U, 0U}};
+  for (uint32_t segments = 5U; segments <= 9U; segments++) {
+    for (uint32_t method = 0U; method < 4U; method++) CHECK(femu_fn_rt_tasks_path(segments, method) == forms[segments - 5U][method]);
+  }
+  cov_fnrt_task_batch_rules();
+  cov_fnrt_auth_event_rules();
 
   CHECK(femu_fn_rt_tasks_media(true, true, true, true, true) == 0U);
   CHECK(femu_fn_rt_tasks_media(false, true, true, false, false) == 1U);
@@ -1383,6 +1469,404 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
   cov_fnrt_rm_rf(fn_dir);
 }
 
+/* --- 2nd gen Auth events, per-task retry and task batches through the bundled Node runner --- */
+
+static const char kCovFnrtJson[] = "Content-Type: application/json\r\n";
+
+/* The response body of one request, after checking its status. */
+static const char *cov_fnrt_call(femu_server_t *srv, uint16_t port, const char *method, const char *target,
+                                 const char *headers, const char *body, uint16_t status) {
+  cov_fnrt_http_exchange(srv, port, method, target, headers, body, g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+  if (cov_fnrt_status(g_cov_fnrt_resp) != status) fprintf(stderr, "%s %s: %s\n", method, target, g_cov_fnrt_resp);
+  CHECK(cov_fnrt_status(g_cov_fnrt_resp) == status);
+  return cov_fnrt_body(g_cov_fnrt_resp);
+}
+
+/* Wait until the handlers of `dir` wrote `lines` events, let a surplus one arrive, and read them. */
+static size_t cov_fnrt_events(femu_server_t *srv, const char *dir, size_t lines, char *out, size_t cap) {
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/events.jsonl", dir);
+  uint64_t deadline = femu_product_now_ms() + 20000U, settled = 0U;
+  size_t count = 0U;
+  while (femu_product_now_ms() < deadline) {
+    (void)femu_server_step(srv, 5);
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) continue;
+    size_t length = fread(out, 1U, cap - 1U, file);
+    fclose(file);
+    out[length] = '\0';
+    count = 0U;
+    for (size_t i = 0U; i < length; i++) count += out[i] == '\n';
+    if (count < lines) continue;
+    if (settled == 0U) settled = femu_product_now_ms() + 200U;
+    if (femu_product_now_ms() >= settled) break;
+  }
+  return count;
+}
+
+/* The line of `text` that `name` wrote as its `nth` event, cut out in place. */
+static char *cov_fnrt_event(char *text, const char *name, size_t nth, char *out, size_t cap) {
+  char mark[96];
+  snprintf(mark, sizeof(mark), "{\"handler\":\"%s\",", name);
+  char *at = strstr(text, mark);
+  while (at != NULL && nth-- > 0U) at = strstr(at + 1, mark);
+  CHECK(at != NULL);
+  size_t length = strcspn(at, "\n");
+  CHECK(length < cap);
+  memcpy(out, at, length);
+  out[length] = '\0';
+  return out;
+}
+
+static void cov_fnrt_auth_v2_delivery(void) {
+  char dir_tmpl[] = "/tmp/femu-cov-fnau-XXXXXX";
+  char *dir = mkdtemp(dir_tmpl);
+  CHECK(dir != NULL);
+  cov_fnrt_write_file(dir, "package.json", "{\"name\":\"cov-fnau\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
+  cov_fnrt_write_file(
+      dir, "index.mjs",
+      "import { appendFileSync } from 'node:fs';\n"
+      "const auth = (handler, generation, eventType, tenantId) => {\n"
+      "  const fn = async (event) => { await new Promise((done) => setTimeout(done, 500));\n"
+      "    appendFileSync(new URL('events.jsonl', import.meta.url), JSON.stringify({ handler, event }) + '\\n'); };\n"
+      "  fn.__femuTrigger = { generation, trigger: { type: 'auth', eventType: 'google.firebase.auth.user.' + eventType, ...(tenantId ? { tenantId } : {}) } };\n"
+      "  return fn;\n"
+      "};\n"
+      "export const legacy = auth('legacy', 1, 'v1.created');\n"
+      "export const made = auth('made', 2, 'v2.created');\n"
+      "export const madeAcme = auth('madeAcme', 2, 'v2.created', 'acme-1');\n"
+      "export const gone = auth('gone', 2, 'v2.deleted');\n"
+      "export const goneAcme = auth('goneAcme', 2, 'v2.deleted', 'acme-1');\n");
+
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fnau";
+  femu_auth_tenant_seed_t tenant = {.id = femu_slice_from_cstr("acme-1"),
+                                    .body_json = femu_slice_from_cstr("{\"displayName\":\"acme-1\",\"allowPasswordSignup\":true}")};
+  static femu_profile_t profile;
+  femu_profile_init(&profile);
+  profile.auth_tenant_seeds = &tenant;
+  profile.auth_tenant_seed_count = 1U;
+  cfg.profile = &profile;
+  cfg.functions_dir = dir;
+  /* Three records are the most one change needs. The handlers take a while, so the tenant's changes find no room and wait
+   * in the Auth backlog. */
+  cfg.functions_max_outbox_records = 3U;
+  CHECK(femu_server_init(&srv, &cfg));
+
+  char local_id[2][64];
+  static char payload[8192], token[4096];
+  static const char *const bodies[] = {
+      "{\"email\":\"plain@example.com\",\"password\":\"pw123456\",\"displayName\":\"P \\\"Q\\\"\",\"returnSecureToken\":true}",
+      "{\"email\":\"member@example.com\",\"password\":\"pw123456\",\"tenantId\":\"acme-1\",\"returnSecureToken\":true}"};
+  for (size_t i = 0U; i < 2U; i++) {
+    const char *body = cov_fnrt_call(&srv, srv.bound_http_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo",
+                                     kCovFnrtJson, bodies[i], 200U);
+    const char *id = strstr(body, "\"localId\":"), *issued = strstr(body, "\"idToken\":");
+    CHECK(id != NULL && sscanf(id, "\"localId\": \"%63[^\"]\"", local_id[i]) == 1);
+    CHECK(issued != NULL && sscanf(issued, "\"idToken\": \"%4095[^\"]\"", token) == 1);
+    snprintf(payload, sizeof(payload), "{\"idToken\":\"%s\"%s}", token, i == 1U ? ",\"tenantId\":\"acme-1\"" : "");
+    (void)cov_fnrt_call(&srv, srv.bound_http_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:delete?key=demo",
+                        kCovFnrtJson, payload, 200U);
+  }
+
+  static char events[65536];
+  char line[4096], want[256];
+  /* legacy twice, made twice, madeAcme once, gone twice and goneAcme once. */
+  size_t seen = cov_fnrt_events(&srv, dir, 8U, events, sizeof(events));
+  if (seen != 8U) fprintf(stderr, "events:\n%s\n", events);
+  CHECK(seen == 8U);
+
+  /* The default project has no `tenantid`. The filtered handlers skipped its user. */
+  cov_fnrt_event(events, "made", 0U, line, sizeof(line));
+  CHECK(strstr(line, "\"specversion\":\"1.0\",\"id\":\"") != NULL);
+  CHECK(strstr(line, "\"source\":\"//identitytoolkit.googleapis.com/projects/demo-fnau\",\"type\":\"google.firebase.auth.user.v2.created\"") != NULL);
+  snprintf(want, sizeof(want), "\"subject\":\"users/%s\",\"datacontenttype\":\"application/json\",\"data\":{\"value\":{", local_id[0]);
+  CHECK(strstr(line, want) != NULL);
+  snprintf(want, sizeof(want), "\"uid\":\"%s\"", local_id[0]);
+  CHECK(strstr(line, want) != NULL);
+  CHECK(strstr(line, "\"displayName\":\"P \\\"Q\\\"\"") != NULL);
+  CHECK(strstr(line, "\"metadata\":{\"createTime\":\"") != NULL && strstr(line, "creationTime") == NULL);
+  CHECK(strstr(line, "\"uid\":\"plain@example.com\"") != NULL && strstr(line, "\"providerId\":\"password\"") != NULL);
+  CHECK(strstr(line, "null") == NULL && strstr(line, "tenant") == NULL && strstr(line, "oldValue") == NULL);
+
+  cov_fnrt_event(events, "madeAcme", 0U, line, sizeof(line));
+  snprintf(want, sizeof(want), "\"subject\":\"users/%s\",\"tenantid\":\"acme-1\",", local_id[1]);
+  CHECK(strstr(line, want) != NULL && strstr(line, "\"data\":{\"value\":{") != NULL && strstr(line, "tenantId") == NULL);
+  cov_fnrt_event(events, "made", 1U, line, sizeof(line));
+  CHECK(strstr(line, want) != NULL);
+
+  cov_fnrt_event(events, "gone", 0U, line, sizeof(line));
+  CHECK(strstr(line, "\"type\":\"google.firebase.auth.user.v2.deleted\"") != NULL && strstr(line, "tenant") == NULL);
+  CHECK(strstr(line, "\"data\":{\"oldValue\":{") != NULL && strstr(line, local_id[0]) != NULL);
+  cov_fnrt_event(events, "goneAcme", 0U, line, sizeof(line));
+  CHECK(strstr(line, want) != NULL && strstr(line, "\"data\":{\"oldValue\":{") != NULL);
+
+  /* The 1st gen handler still gets the 1st gen record. */
+  cov_fnrt_event(events, "legacy", 1U, line, sizeof(line));
+  CHECK(strstr(line, "\"tokensValidAfterTime\":null") != NULL && strstr(line, "\"metadata\":{\"creationTime\":\"") != NULL);
+
+  femu_server_destroy(&srv);
+  cov_fnrt_rm_rf(dir);
+}
+
+static void cov_fnrt_auth_manifest(void) {
+  static const struct {
+    const char *trigger, *error;
+    bool v2;
+    femu_fn_auth_event_t event;
+    const char *tenant;
+  } rows[] = {
+      {"\"eventType\":\"google.firebase.auth.user.v2.created\"", NULL, true, FEMU_FN_AUTH_CREATE, ""},
+      {"\"eventType\":\"google.firebase.auth.user.v2.deleted\",\"tenantId\":\"acme-1\"", NULL, true, FEMU_FN_AUTH_DELETE, "acme-1"},
+      {"\"eventType\":\"google.firebase.auth.user.v2.created\",\"tenantId\":null", NULL, true, FEMU_FN_AUTH_CREATE, ""},
+      {"\"eventType\":\"google.firebase.auth.user.v1.deleted\"", NULL, false, FEMU_FN_AUTH_DELETE, ""},
+      {"\"eventType\":\"google.firebase.auth.user.v3.created\"", "unsupported auth eventType", false, FEMU_FN_AUTH_CREATE, ""},
+      {"\"eventType\":\"google.firebase.auth.user.v2.created\",\"tenantId\":7", "has an invalid tenantId", false, FEMU_FN_AUTH_CREATE, ""},
+      {"\"eventType\":\"google.firebase.auth.user.v1.created\",\"tenantId\":\"acme-1\"", "only 2nd gen triggers filter by tenantId",
+       false, FEMU_FN_AUTH_CREATE, ""},
+  };
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    char manifest[512], error[256] = "";
+    int length = snprintf(manifest, sizeof(manifest),
+                          "{\"functions\":[{\"name\":\"f\",\"generation\":2,\"trigger\":{\"type\":\"auth\",%s}}]}", rows[i].trigger);
+    femu_fn_registry_t reg;
+    femu_fn_registry_init(&reg);
+    bool loaded = femu_fn_registry_load_manifest_json(&reg, manifest, (size_t)length, "b", 0, error, sizeof(error));
+    CHECK(loaded == (rows[i].error == NULL));
+    if (loaded) {
+      CHECK(reg.count == 1U && reg.defs[0].kind == FEMU_FN_TRIG_AUTH && reg.defs[0].auth_v2 == rows[i].v2);
+      CHECK(reg.defs[0].auth_event == rows[i].event && strcmp(reg.defs[0].auth_tenant, rows[i].tenant) == 0);
+    } else {
+      CHECK(strstr(error, rows[i].error) != NULL);
+    }
+    femu_fn_registry_destroy(&reg);
+  }
+}
+
+#define COV_FNRT_QUEUE "projects/demo-fnbt/locations/us-central1/queues/taskQ"
+
+static const char *cov_fnrt_tasks(femu_server_t *srv, const char *method, const char *suffix, const char *body, uint16_t status) {
+  char target[512];
+  snprintf(target, sizeof(target), "/" COV_FNRT_QUEUE "/tasks%s", suffix);
+  return cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], method, target, kCovFnrtJson, body, status);
+}
+
+/* One task named `id` with `extra` members. A task scheduled for later is not dispatched. */
+static const char *cov_fnrt_task(char out[1024], const char *id, const char *extra) {
+  snprintf(out, 1024U, "{\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/%s\",\"httpRequest\":{\"body\":\"e30=\"}%s}}", id, extra);
+  return out;
+}
+
+static void cov_fnrt_task_retry_config(femu_server_t *srv) {
+  char task[1024];
+  /* The answer keeps the members the caller gave, in the order of the message, and so does a read. */
+  const char *body = cov_fnrt_tasks(srv, "POST", "", cov_fnrt_task(task, "echo", ",\"scheduleTime\":\"2026-01-20T00:00:00Z\",\"retryConfig\":"
+      "{\"maxDoublings\":\"2\",\"maxBackoff\":\"30.9s\",\"minBackoff\":\"5s\",\"maxRetryDuration\":\"0s\",\"maxAttempts\":7}"), 200U);
+  static const char kept[] = "\"view\": \"BASIC\",\n  \"retryConfig\": {\n    \"maxAttempts\": 7,\n    \"maxRetryDuration\": \"0s\",\n"
+                             "    \"minBackoff\": \"5s\",\n    \"maxBackoff\": \"30s\",\n    \"maxDoublings\": 2\n  }\n}";
+  CHECK(strstr(body, kept) != NULL);
+  CHECK(strstr(cov_fnrt_tasks(srv, "GET", "/echo", NULL, 200U), kept) != NULL);
+  body = cov_fnrt_tasks(srv, "POST", "", cov_fnrt_task(task, "bare", ",\"scheduleTime\":\"2026-01-20T00:00:00Z\",\"retryConfig\":{}"), 200U);
+  CHECK(strstr(body, "\"retryConfig\": {}\n}") != NULL);
+  body = cov_fnrt_tasks(srv, "POST", "", cov_fnrt_task(task, "none", ",\"scheduleTime\":\"2026-01-20T00:00:00Z\",\"retryConfig\":null"), 200U);
+  CHECK(strstr(body, "retryConfig") == NULL);
+
+  static const struct {
+    const char *config, *message;
+  } bad[] = {
+      {"7", "Invalid value at 'task.retry_config' (type.googleapis.com/google.cloud.tasks.v2.RetryConfig), 7"},
+      {"{\"attempts\":1}", "Unknown name \\\"attempts\\\" at 'task.retry_config': Cannot find field."},
+      {"{\"maxAttempts\":\"x\"}", "Invalid value at 'task.retry_config.max_attempts' (TYPE_INT32), \\\"x\\\""},
+      {"{\"maxAttempts\":1.5}", "Invalid value at 'task.retry_config.max_attempts' (TYPE_INT32), 1.5"},
+      {"{\"maxDoublings\":2147483648}", "Invalid value at 'task.retry_config.max_doublings' (TYPE_INT32), 2147483648"},
+      {"{\"minBackoff\":\"5\"}", "Field 'minBackoff', Illegal duration format; duration must end with 's'"},
+      {"{\"maxBackoff\":5}", "Field 'maxBackoff', Illegal duration format; duration must end with 's'"},
+      {"{\"maxAttempts\":-2}", "Task.retryConfig.maxAttempts must be greater than or equal to -1."},
+      {"{\"maxDoublings\":-1}", "Task.retryConfig.maxDoublings must not be negative."},
+      {"{\"maxRetryDuration\":\"-1s\"}", "The durations of Task.retryConfig must not be negative."},
+      {"{\"minBackoff\":\"9s\",\"maxBackoff\":\"8s\"}", "minBackoff must be less than or equal to"},
+  };
+  for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    char extra[256];
+    snprintf(extra, sizeof(extra), ",\"retryConfig\":%s", bad[i].config);
+    body = cov_fnrt_tasks(srv, "POST", "", cov_fnrt_task(task, "refused", extra), 400U);
+    if (strstr(body, bad[i].message) == NULL) fprintf(stderr, "row %zu: %s\n", i, body);
+    CHECK(strstr(body, bad[i].message) != NULL && strstr(body, "INVALID_ARGUMENT") != NULL);
+  }
+  (void)cov_fnrt_tasks(srv, "GET", "/refused", NULL, 404U);
+
+  /* The handler always fails. The queue gives three attempts, one task gives itself one and another two. */
+  (void)cov_fnrt_tasks(srv, "POST", "", cov_fnrt_task(task, "once", ",\"retryConfig\":{\"maxAttempts\":1}"), 200U);
+  (void)cov_fnrt_tasks(srv, "POST", "", cov_fnrt_task(task, "twice", ",\"retryConfig\":{\"maxAttempts\":2,\"minBackoff\":\"50s\",\"maxBackoff\":\"60s\"}"), 200U);
+  (void)cov_fnrt_tasks(srv, "POST", "", cov_fnrt_task(task, "queue", ""), 200U);
+  uint64_t deadline = femu_product_now_ms() + 20000U;
+  bool dispatched = false;
+  while (!dispatched && femu_product_now_ms() < deadline) {
+    dispatched = strstr(cov_fnrt_tasks(srv, "GET", "/queue", NULL, 200U), "\"responseCount\": 1") != NULL &&
+                 strstr(cov_fnrt_tasks(srv, "GET", "/twice", NULL, 200U), "\"responseCount\": 1") != NULL;
+  }
+  CHECK(dispatched);
+  (void)cov_fnrt_tasks(srv, "GET", "/once", NULL, 404U);
+  /* The clock is frozen, so the next attempt shows the backoff: the queue's 10 s, and the task's 50 s. */
+  CHECK(strstr(cov_fnrt_tasks(srv, "GET", "/queue", NULL, 200U), "\"scheduleTime\": \"2026-01-01T00:00:10.000000Z\"") != NULL);
+  CHECK(strstr(cov_fnrt_tasks(srv, "GET", "/twice", NULL, 200U), "\"scheduleTime\": \"2026-01-01T00:00:50.000000Z\"") != NULL);
+}
+
+static void cov_fnrt_task_batches(femu_server_t *srv) {
+  static const char later[] = "\"httpRequest\":{\"body\":\"e30=\"},\"scheduleTime\":\"2026-01-02T00:00:00Z\"";
+  static char request[131072];
+  size_t length = 0U;
+
+  /* Two new tasks, the second repeated: the repeated one fails alone. */
+  snprintf(request, sizeof(request),
+           "{\"requestId\":\"0b0d4f7a-1c2d-4e3f-8a9b-0123456789af\",\"requests\":["
+           "{\"parent\":\"" COV_FNRT_QUEUE "\",\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/b1\",%s,\"retryConfig\":{\"maxAttempts\":4}}},"
+           "{\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/b2\",%s},\"responseView\":\"FULL\"},"
+           "{\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/b2\",%s}},"
+           "{\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/b.3\",%s}}]}", later, later, later, later);
+  const char *body = cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U);
+  CHECK(strstr(body, "{\n  \"name\": \"projects/demo-fnbt/locations/us-central1/operations/0b0d4f7a-1c2d-4e3f-8a9b-0123456789af\",\n") == body);
+  CHECK(strstr(body, "\"@type\": \"type.googleapis.com/google.cloud.tasks.v2.BatchCreateTasksMetadata\"") != NULL);
+  CHECK(strstr(body, "\"state\": \"PARTIALLY_SUCCEEDED\",\n    \"failedRequests\": {\n      \"2\": {\n        \"code\": 6,\n"
+                     "        \"message\": \"Requested entity already exists\"\n      },\n      \"3\": {\n        \"code\": 3,\n"
+                     "        \"message\": \"Task ID \\\"b.3\\\" can contain only letters") != NULL);
+  CHECK(strstr(body, "\"done\": true,\n  \"response\": {\n    \"@type\": \"type.googleapis.com/google.cloud.tasks.v2.BatchCreateTasksResponse\",\n"
+                     "    \"tasks\": [\n      {\n        \"name\": \"" COV_FNRT_QUEUE "/tasks/b1\"") != NULL);
+  CHECK(strstr(body, "\"maxAttempts\": 4") != NULL && strstr(body, "\"view\": \"FULL\"") != NULL && strstr(body, "\"error\": {") == NULL);
+  femu_arena_t arena;
+  femu_json_val_t parsed;
+  CHECK(femu_arena_init(&arena, 4096U));
+  CHECK(femu_json_parse(femu_slice_from_cstr(body), &arena, &parsed) == FEMU_JSON_OK);
+  const femu_json_val_t *tasks = femu_json_object_get(femu_json_object_get(&parsed, femu_slice_from_cstr("response")), femu_slice_from_cstr("tasks"));
+  CHECK(tasks != NULL && tasks->kind == FEMU_JSON_ARRAY && tasks->u.array_val.count == 2U);
+  femu_arena_destroy(&arena);
+
+  /* None of them succeeds a second time. */
+  body = cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 200U);
+  CHECK(strstr(body, "\"error\": {\n    \"code\": 10,\n    \"message\": \"None of the requests succeeded, refer to "
+                     "BatchCreateTasksMetadata.failed_requests for individual error details\"\n  }\n}") != NULL);
+  CHECK(strstr(body, "\"response\"") == NULL && strstr(body, "\"3\": {") != NULL);
+
+  /* Whatever makes the request itself invalid creates nothing, even after valid entries. */
+  static const struct {
+    const char *entry, *message;
+  } bad[] = {
+      {"{\"task\":{\"httpRequest\":{},\"nope\":1}}", "Unknown name \\\"nope\\\" at 'requests[1].task': Cannot find field."},
+      {"{\"nope\":1}", "Unknown name \\\"nope\\\" at 'requests[1]': Cannot find field."},
+      {"{\"task\":{\"scheduleTime\":\"x\"}}", "Invalid value at 'requests[1].task.schedule_time'"},
+      {"{\"task\":{\"retryConfig\":{\"minBackoff\":\"x\"}}}", "Invalid value at 'requests[1].task.retry_config.min_backoff'"},
+      {"{\"parent\":\"projects/demo-fnbt/locations/us-central1/queues/other\",\"task\":{}}", "must be a task for the queue in the request."},
+      {"7", "must be a task for the queue in the request."},
+  };
+  for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    snprintf(request, sizeof(request), "{\"requests\":[{\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/never\",%s}},%s]}", later, bad[i].entry);
+    body = cov_fnrt_tasks(srv, "POST", ":batchCreate", request, 400U);
+    if (strstr(body, bad[i].message) == NULL) fprintf(stderr, "row %zu: %s\n", i, body);
+    CHECK(strstr(body, bad[i].message) != NULL);
+  }
+  (void)cov_fnrt_tasks(srv, "GET", "/never", NULL, 404U);
+  CHECK(strstr(cov_fnrt_tasks(srv, "POST", ":batchCreate", "{\"requests\":[{\"task\":{}}],\"requestId\":\"x\"}", 400U), "request_id must be a UUID.") != NULL);
+  CHECK(strstr(cov_fnrt_tasks(srv, "POST", ":batchCreate", "{\"names\":[]}", 400U), "Unknown name \\\"names\\\": Cannot find field.") != NULL);
+  CHECK(strstr(cov_fnrt_tasks(srv, "POST", ":batchCreate", "[]", 400U), "must be a JSON object") != NULL);
+
+  /* The bounds: 1 to 100 creations, 1 to 1000 deletions. */
+  static const size_t sizes[] = {0U, 100U, 101U};
+  for (size_t i = 0U; i < 3U; i++) {
+    length = (size_t)snprintf(request, sizeof(request), "{\"requests\":[");
+    for (size_t k = 0U; k < sizes[i]; k++) {
+      length += (size_t)snprintf(request + length, sizeof(request) - length, "%s{\"task\":{%s}}", k != 0U ? "," : "", later);
+    }
+    snprintf(request + length, sizeof(request) - length, "]}");
+    body = cov_fnrt_tasks(srv, "POST", ":batchCreate", request, sizes[i] == 100U ? 200U : 400U);
+    CHECK(strstr(body, sizes[i] == 100U ? "\"state\": \"SUCCEEDED\"\n  }" : "between 1 and 100 requests") != NULL);
+  }
+  static const size_t deletes[] = {0U, 1000U, 1001U};
+  for (size_t i = 0U; i < 3U; i++) {
+    length = (size_t)snprintf(request, sizeof(request), "{\"names\":[");
+    for (size_t k = 0U; k < deletes[i]; k++) {
+      length += (size_t)snprintf(request + length, sizeof(request) - length, "%s\"" COV_FNRT_QUEUE "/tasks/x%zu\"", k != 0U ? "," : "", k);
+    }
+    snprintf(request + length, sizeof(request) - length, "]}");
+    body = cov_fnrt_tasks(srv, "POST", ":batchDelete", request, deletes[i] == 1000U ? 200U : 400U);
+    CHECK(strstr(body, deletes[i] == 1000U ? "\"code\": 10," : "between 1 and 1000 names") != NULL);
+  }
+
+  /* A name of another queue refuses the whole deletion. */
+  (void)cov_fnrt_tasks(srv, "POST", ":batchDelete", "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/b1\",\"projects/demo-fnbt/locations/us-central1/queues/other/tasks/b1\"]}", 400U);
+  (void)cov_fnrt_tasks(srv, "GET", "/b1", NULL, 200U);
+  body = cov_fnrt_tasks(srv, "POST", ":batchDelete", "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/b1\",\"" COV_FNRT_QUEUE "/tasks/b1\"]}", 200U);
+  CHECK(strstr(body, "BatchDeleteTasksMetadata\"") != NULL);
+  CHECK(strstr(body, "\"failedRequests\": {\n      \"1\": {\n        \"code\": 5,\n        \"message\": \"Requested entity was not found.\"\n      }\n    }") != NULL);
+  CHECK(strstr(body, "\"response\": {\n    \"@type\": \"type.googleapis.com/google.protobuf.Empty\"\n  }\n}") != NULL);
+  (void)cov_fnrt_tasks(srv, "GET", "/b1", NULL, 404U);
+  body = cov_fnrt_tasks(srv, "POST", ":batchDelete", "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/b2\"]}", 200U);
+  CHECK(strstr(body, "\"state\": \"SUCCEEDED\"\n  }") != NULL && strstr(body, "failedRequests") == NULL);
+
+  /* Other methods, other verbs and an unknown queue. */
+  (void)cov_fnrt_tasks(srv, "POST", ":batchGet", "{}", 404U);
+  (void)cov_fnrt_tasks(srv, "GET", ":batchCreate", NULL, 405U);
+  body = cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], "POST",
+                       "/projects/demo-fnbt/locations/us-central1/queues/absent/tasks:batchDelete", kCovFnrtJson, "{\"names\":[\"a\"]}", 404U);
+  CHECK(strstr(body, "Queue does not exist.") != NULL);
+}
+
+static void cov_fnrt_strict_tasks(bool strict) {
+  char dir_tmpl[] = "/tmp/femu-cov-fnbt-XXXXXX";
+  char *dir = mkdtemp(dir_tmpl);
+  CHECK(dir != NULL);
+  cov_fnrt_write_file(dir, "package.json", "{\"name\":\"cov-fnbt\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
+  cov_fnrt_write_file(
+      dir, "index.mjs",
+      "const queue = () => { const fn = async (req, res) => { res.status(500).end(); };\n"
+      "  fn.__femuTrigger = { generation: 2, trigger: { type: 'tasks', retryConfig: { maxAttempts: 3, minBackoffSeconds: 10, maxBackoffSeconds: 20 } } };\n"
+      "  return fn; };\n"
+      "export const taskQ = queue();\n"
+      "export const task_queue = queue();\n");
+  static femu_profile_t profile;
+  femu_profile_init(&profile);
+  if (strict) femu_profile_set(&profile, FEMU_PROFILE_STRICT);
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fnbt";
+  cfg.profile = &profile;
+  cfg.functions_dir = dir;
+  cfg.functions_tasks_virtual = true;
+  cfg.pinned_clock = cfg.has_clock_start = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1767225600, 0U); /* 2026-01-01T00:00:00Z */
+  cfg.product_ports[FEMU_PRODUCT_TASKS] = (femu_server_product_port_t){
+      .enabled = true, .port = 0U, .ops = femu_product_ops(FEMU_PRODUCT_TASKS)};
+
+  /* Only the queue whose name Cloud Tasks refuses is named in the startup warning. */
+  char log_path[1024];
+  snprintf(log_path, sizeof(log_path), "%s/stderr.txt", dir);
+  fflush(stderr);
+  int saved = dup(STDERR_FILENO), log = open(log_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+  CHECK(saved >= 0 && log >= 0 && dup2(log, STDERR_FILENO) >= 0);
+  bool started = femu_server_init(&srv, &cfg);
+  fflush(stderr);
+  static char text[16384];
+  ssize_t length = pread(log, text, sizeof(text) - 1U, 0);
+  CHECK(dup2(saved, STDERR_FILENO) >= 0 && close(saved) == 0 && close(log) == 0);
+  text[length > 0 ? length : 0] = '\0';
+  CHECK(started);
+  const char *warning = strstr(text, "warning: functions: task queue function \"task_queue\" cannot be used as a Cloud Tasks queue ID");
+  CHECK(warning != NULL && strstr(warning + 1, "warning: functions: task queue") == NULL);
+
+  if (strict) {
+    cov_fnrt_task_retry_config(&srv);
+    cov_fnrt_task_batches(&srv);
+  } else {
+    /* The emulator profile serves neither, as the official emulator does not. */
+    (void)cov_fnrt_tasks(&srv, "POST", ":batchCreate", "{\"requests\":[]}", 404U);
+    (void)cov_fnrt_tasks(&srv, "POST", ":batchDelete", "{\"names\":[]}", 404U);
+  }
+  femu_server_destroy(&srv);
+  cov_fnrt_rm_rf(dir);
+}
+
 /* --- Suite 6: Loopback HTTP/1.1 & control plane under FEMU_PROFILE_STRICT --- */
 
 static FEMU_TEST_NOINLINE void test_cov_fn_rt_strict_loopback(void) {
@@ -1467,4 +1951,9 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_strict_loopback(void) {
 
   femu_server_destroy(&srv);
   cov_fnrt_rm_rf(fn_dir);
+
+  cov_fnrt_auth_manifest();
+  cov_fnrt_auth_v2_delivery();
+  cov_fnrt_strict_tasks(true);
+  cov_fnrt_strict_tasks(false);
 }

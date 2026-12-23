@@ -23,6 +23,7 @@ async function withRunner(source, body, env = {}, modules) {
   const closed = new Promise((resolve) => child.once("close", resolve));
   try {
     let diagnostics = "";
+    const results = new Map();
     const hello = await new Promise((resolve, reject) => {
       let buf = Buffer.alloc(0);
       child.stderr.on("data", (chunk) => { diagnostics += chunk; });
@@ -36,6 +37,7 @@ async function withRunner(source, body, env = {}, modules) {
           const message = JSON.parse(buf.subarray(nl + 1, end));
           buf = buf.subarray(end);
           if (message.type === "hello") resolve(message);
+          if (message.type === "result") results.get(message.invocationId)?.(message);
         }
       });
     });
@@ -47,7 +49,14 @@ async function withRunner(source, body, env = {}, modules) {
       });
       return { status: response.status, body: await response.text() };
     };
-    await body(hello.manifest, call, hello.httpPort, () => diagnostics);
+    // Deliver one background event as the daemon does.
+    const invoke = (name, trigger, event) => new Promise((resolve) => {
+      const invocationId = `inv-${results.size}`;
+      results.set(invocationId, resolve);
+      const frame = JSON.stringify({ type: "invoke", invocationId, function: name, entryPoint: name, trigger, event });
+      child.stdin.write(`${Buffer.byteLength(frame)}\n${frame}`);
+    });
+    await body(hello.manifest, call, hello.httpPort, () => diagnostics, invoke);
   } finally {
     child.stdin.end();
     const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
@@ -98,6 +107,40 @@ test("every declared region of an export is registered and served", async () => 
     }
     assert.equal((await call("us-east1", "single")).status, 404);
     assert.equal((await call("us-central1", "none")).status, 200);
+  });
+});
+
+test("2nd gen Auth user events keep their tenant filter and reach the handler as CloudEvents", async () => {
+  const created = "google.firebase.auth.user.v2.created";
+  const deleted = "google.firebase.auth.user.v2.deleted";
+  const source = `
+    // A rejected event is the way a handler hands its argument back.
+    const define = (name, eventTrigger) => { exports[name] = Object.assign(
+      async (event) => { throw new Error("got " + JSON.stringify(event)); },
+      { __endpoint: { platform: "gcfv2", region: ["us-central1"], eventTrigger } }); };
+    define("created", { eventType: "${created}", eventFilters: {}, retry: true, region: "global" });
+    define("deleted", { eventType: "${deleted}", eventFilters: { tenantid: "acme-1" }, retry: false, region: "global" });
+    define("param", { eventType: "${created}", eventFilters: { tenantid: { value: () => "acme-2" } }, retry: false });
+    define("empty", { eventType: "${created}", eventFilters: { tenantid: "" }, retry: false });
+    define("custom", { eventType: "${created}", channel: "locations/us-central1/channels/c", eventFilters: {} });
+  `;
+  await withRunner(source, async (manifest, _call, _port, _diagnostics, invoke) => {
+    const spec = (name) => manifest.functions.find((fn) => fn.name === name);
+    assert.deepEqual(spec("created").trigger, { type: "auth", eventType: created });
+    assert.equal(spec("created").retry, true);
+    assert.equal(spec("created").region, "us-central1");
+    assert.deepEqual(spec("deleted").trigger, { type: "auth", eventType: deleted, tenantId: "acme-1" });
+    assert.deepEqual(spec("param").trigger, { type: "auth", eventType: created, tenantId: "acme-2" });
+    assert.deepEqual(spec("empty").trigger, { type: "auth", eventType: created });
+    assert.equal(spec("custom").trigger.type, "eventarc");
+    assert.deepEqual(manifest.ignored ?? [], []);
+
+    const event = { specversion: "1.0", id: "e1", source: `//identitytoolkit.googleapis.com/projects/${PROJECT}`,
+      type: deleted, time: "2026-01-02T03:04:05.000Z", subject: "users/u1", tenantid: "acme-1",
+      data: { oldValue: { uid: "u1", metadata: { createTime: "2026-01-02T03:04:05Z" } } } };
+    const result = await invoke("deleted", "auth", event);
+    assert.equal(result.ok, false);
+    assert.deepEqual(JSON.parse(JSON.stringify(result).match(/got (\{.*?\}\}\}\})/)[1].replaceAll('\\"', '"')), event);
   });
 });
 

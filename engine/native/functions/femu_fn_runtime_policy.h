@@ -105,6 +105,15 @@ static inline const char *rt_auth_event_type(uint32_t kind)
   return "google.firebase.auth.user.v1.created";
 }
 
+/* The CloudEvent types 2nd gen `onUserCreated` and `onUserDeleted` functions name. */
+static inline const char *rt_auth_v2_event_type(uint32_t kind)
+  _ensures(kind == 1 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (103y :: 111y :: 111y :: 103y :: 108y :: 101y :: 46y :: 102y :: 105y :: 114y :: 101y :: 98y :: 97y :: 115y :: 101y :: 46y :: 97y :: 117y :: 116y :: 104y :: 46y :: 117y :: 115y :: 101y :: 114y :: 46y :: 118y :: 50y :: 46y :: 100y :: 101y :: 108y :: 101y :: 116y :: 101y :: 100y :: 0y :: []))))
+  _ensures(kind != 1 ==> return == ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (103y :: 111y :: 111y :: 103y :: 108y :: 101y :: 46y :: 102y :: 105y :: 114y :: 101y :: 98y :: 97y :: 115y :: 101y :: 46y :: 97y :: 117y :: 116y :: 104y :: 46y :: 117y :: 115y :: 101y :: 114y :: 46y :: 118y :: 50y :: 46y :: 99y :: 114y :: 101y :: 97y :: 116y :: 101y :: 100y :: 0y :: []))))
+{
+  if (kind == 1U) return "google.firebase.auth.user.v2.deleted";
+  return "google.firebase.auth.user.v2.created";
+}
+
 /* A complete head wins over the prefix limit. An incomplete head becomes malformed past 64 KiB. */
 static inline int32_t femu_fn_rt_head_prefix(uint64_t len, uint64_t end)
   _ensures(return == (end != 0 ? 1 : (len > 65536 ? -1 : 0)))

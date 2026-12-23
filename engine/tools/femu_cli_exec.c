@@ -1633,7 +1633,7 @@ static bool source_has(const char *source, const char *name) {
 static bool check_functions(const execution *run, function_plan *x) {
   const char *runtime = x->runtime;
   if (!femu_functions_runtime_supported(runtime)) {
-    fprintf(stderr, "error: unsupported runtime %s; expected nodejs<major> or python310 to python314\n", runtime);
+    fprintf(stderr, "error: unsupported runtime %s; expected nodejs<major> or python310 to python315\n", runtime);
     return false;
   }
   const char *original_source = x->function_source;

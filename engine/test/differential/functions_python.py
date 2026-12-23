@@ -29,7 +29,7 @@ def plan(binary, directory):
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
     source = root / "functions"
-    for runtime in ("python39", "python315", "dart3", "nodejsx", "python312"):
+    for runtime in ("python39", "python316", "dart3", "nodejsx", "python312"):
         (root / "firebase.json").write_text(json.dumps({"functions": {"source": "functions", "runtime": runtime}}))
         outcomes = []
         for binary in (REFERENCE, ROOT / "build/femu_cli"):

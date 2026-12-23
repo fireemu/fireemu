@@ -594,6 +594,18 @@ for (const form of ['endpoint', 'legacy']) {
   });
 }
 
+test('v2 Auth: the handler receives the CloudEvent as it is', { timeout: 10000 }, async t => {
+  const type = 'google.firebase.auth.user.v2.deleted';
+  const f = await start(t, [{ name: 'gone', __endpoint: { platform: 'gcfv2',
+    eventTrigger: { eventType: type, eventFilters: { tenantid: 'acme-1' }, retry: false } } }]);
+  const event = { specversion: '1.0', id: 'e1', type, time: '2026-01-02T03:04:05.000Z', subject: 'users/u1', tenantid: 'acme-1',
+    source: '//identitytoolkit.googleapis.com/projects/demo-app', data: { oldValue: { uid: 'u1', metadata: { createTime: '2026-01-02T03:04:05Z' } } } };
+  assert.equal((await f.invoke('gone', 'auth', event)).ok, true);
+  const [call] = await f.calls();
+  assert.deepEqual(call.data, event);
+  assert.equal(call.context, undefined);
+});
+
 test('v2 explicit database/document and bucket filters are not interpreted as v1 resource strings', { timeout: 10000 }, async t => {
   const document = 'documents/{doc}/databases/{id}';
   const f = await start(t, [

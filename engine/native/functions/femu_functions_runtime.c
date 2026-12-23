@@ -47,6 +47,8 @@
 #include "femu_fn_runtime_task_policy.h"
 #include "femu_fn_runtime_decimal.h"
 #include "femu_fn_runtime_delivery.h"
+#include "femu_fn_auth_event.h"
+#include "femu_fn_task_batch.h"
 #include "femu_fn_runtime_worker_policy.h"
 #include "femu_fn_runtime_schedule.h"
 #include "femu_svc_decimal.h"
@@ -348,6 +350,7 @@ typedef struct rt_auth_pending {
   femu_fn_auth_event_t kind;
   uint32_t count;
   size_t user_len;
+  size_t v2_len; /* The 2nd gen part follows the 1st gen user record, empty without a 2nd gen target. */
   rt_auth_target_t targets[];
 } rt_auth_pending_t;
 
@@ -397,6 +400,7 @@ struct femu_fn_runtime {
   uint32_t task_definition_count;
   uint32_t task_next_queue;
   uint64_t next_task;
+  uint64_t next_task_batch;
   femu_cow_btree_t task_tombstone_index;
   rt_task_tombstone_t *task_tombstones;
   uint32_t task_tombstone_head;
@@ -2356,6 +2360,14 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
             femu_fn_registry_destroy(&next_reg);
             femu_arena_destroy(&arena);
             return;
+          }
+          /* The plan and the worker it starts report the same functions, so only the first of them warns. */
+          for (uint32_t i = 0U; inspect && i < next_reg.count; i++) {
+            const char *name = next_reg.defs[i].name;
+            if (next_reg.defs[i].kind != FEMU_FN_TRIG_TASKS || femu_fn_task_queue_id((const uint8_t *)name, strlen(name)) ||
+                femu_fn_registry_find(&next_reg, name, NULL) != &next_reg.defs[i]) continue;
+            fprintf(stderr, "warning: functions: task queue function \"%s\" cannot be used as a Cloud Tasks queue ID, so a deploy "
+                            "fails. Rename it to use only letters, numbers and hyphens (in Python, use camelCase)\n", name);
           }
           rt_source_owners(rt, &root, &next_reg);
           if (planning) {

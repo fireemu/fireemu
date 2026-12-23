@@ -1492,15 +1492,19 @@ static inline uint32_t femu_fn_rt_name_conflict(uint32_t held, bool strict)
   return held == 1U ? 3U : 4U;
 }
 
-/* A path of the Tasks port by its segments: 1 a queue (a custom method may follow), 2 its tasks, 3 one task, 0 none
- * of them. */
-static inline uint32_t femu_fn_rt_tasks_path(uint64_t segments, bool custom_method)
-  _ensures(return == (segments == 6 ? 1 : (custom_method ? 0 : (segments == 7 ? 2 : (segments == 8 ? 3 : 0)))))
+/* A path of the Tasks port by its segments: 1 a queue (a custom method may follow), 2 its tasks, 3 one task, 4 the
+ * tasks of a queue with `:batchCreate`, 5 with `:batchDelete`, 0 none of them. `method` is 0 without a custom method,
+ * 2 for `batchCreate`, 3 for `batchDelete` and 1 for any other. */
+static inline uint32_t femu_fn_rt_tasks_path(uint64_t segments, uint32_t method)
+  _ensures(return == (segments == 6 ? 1 :
+                      (segments == 7 ? (method == 0 ? 2 : (method == 2 ? 4 : (method == 3 ? 5 : 0))) :
+                       ((segments == 8 && method == 0) ? 3 : 0))))
 {
   if (segments == 6U) return 1U;
-  if (custom_method) return 0U;
-  if (segments == 7U) return 2U;
-  return segments == 8U ? 3U : 0U;
+  if (segments == 7U && method == 0U) return 2U;
+  if (segments == 7U && method == 2U) return 4U;
+  if (segments == 7U && method == 3U) return 5U;
+  return segments == 8U && method == 0U ? 3U : 0U;
 }
 
 /* The media type of a Tasks answer: 0 HTML, 1 JSON as production writes it, 2 JSON as the emulator's DELETE does, 3

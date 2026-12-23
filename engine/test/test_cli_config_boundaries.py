@@ -184,6 +184,9 @@ def firebase_config(cli, root):
         path.write_text(prefix + comments[row["Comment"]] + json.dumps(config))
         plan = check(cli, project, 0, "up", "--plan")
         assert b"source: functions (default)" in plan.stdout and b"unknown key" not in plan.stderr
+        label = b"functions[0]" if row["Shape"] == "array" else b"functions"
+        for key in (b"kit", b"instances", b"sourcePackage"):
+            assert plan.stderr.count(b"warning: firebase.json: " + label + b"." + key + b" is ignored: ") == 1, plan.stderr
         assert b'firestore.edition = "enterprise"' in check(cli, project, 0, "config", "show").stdout
         check(cli, project, 0, "config", "lint")
     for edition, override in (("enterprise", "standard"), ("standard", "enterprise")):

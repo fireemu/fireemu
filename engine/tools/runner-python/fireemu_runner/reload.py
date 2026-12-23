@@ -1,10 +1,12 @@
 """Supervise immutable Python source generations while keeping the daemon's IPC descriptors."""
 
+import functools
 import hashlib
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import signal
 import stat
 import subprocess
@@ -16,13 +18,185 @@ import time
 from .framing import FrameWriter, ProtocolError, read_payload
 
 
-def ignored(path, patterns):
+# `functions.ignore` is read as firebase-tools reads it (`createIgnoreMatcher`): each entry is a minimatch glob with
+# `matchBase` and `dot`, so a pattern without a slash is matched against the last path segment.
+_GLOBSTAR = object()
+
+
+def _brace_end(text, start):
+    """The index of the brace that closes `text[start]`, or -1."""
+    depth = 0
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 1
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return -1
+
+
+def _brace_parts(text):
+    """The comma-separated alternatives of a brace body, split at its own level."""
+    parts, depth, begin, index = [], 0, 0, 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 1
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[begin:index])
+            begin = index + 1
+        index += 1
+    return [*parts, text[begin:]]
+
+
+def _expand_braces(text):
+    """`a{b,c}d` as `abd` and `acd`, and `{1..3}` as its numbers. A brace without alternatives stays literal."""
+    index = 0
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+            continue
+        end = _brace_end(text, index) if text[index] == "{" else -1
+        if end < 0:
+            index += 1
+            continue
+        body = text[index + 1 : end]
+        parts = _brace_parts(body)
+        sequence = re.fullmatch(r"(-?\d{1,6})\.\.(-?\d{1,6})", body)
+        if sequence:
+            first, last = int(sequence[1]), int(sequence[2])
+            step = 1 if first <= last else -1
+            parts = [str(number) for number in range(first, last + step, step)]
+        elif len(parts) == 1:
+            inner = [f"{{{option}}}" for option in _expand_braces(body)]
+            return [text[:index] + option + rest for option in inner for rest in _expand_braces(text[end + 1 :])]
+        else:
+            parts = [option for part in parts for option in _expand_braces(part)]
+        return [text[:index] + part + rest for part in parts for rest in _expand_braces(text[end + 1 :])]
+    return [text]
+
+
+def _segment_regex(segment):
+    """One path segment of a glob as a regular expression."""
+
+    def translate(text, tail):
+        output, index = "", 0
+        while index < len(text):
+            char = text[index]
+            index += 1
+            if char == "\\" and index < len(text):
+                output += re.escape(text[index])
+                index += 1
+            elif char in "?*+@!" and text[index : index + 1] == "(" and ")" in text[index:]:
+                depth, end = 0, index
+                while end < len(text):
+                    depth += {"(": 1, ")": -1}.get(text[end], 0)
+                    if depth == 0:
+                        break
+                    end += 1
+                if depth:
+                    output += re.escape(char)
+                    continue
+                options, begin, level = [], index + 1, 0
+                for at in range(index + 1, end + 1):
+                    level += {"(": 1, ")": -1}.get(text[at], 0)
+                    if at == end or (text[at] == "|" and level == 0):
+                        options.append(text[begin:at])
+                        begin = at + 1
+                group = "|".join(translate(option, "") for option in options)
+                if char == "!":
+                    rest = translate(text[end + 1 :], tail)
+                    return f"{output}(?:(?!(?:{group}){rest}{tail}\\Z)[^/]*?){rest}"
+                output += f"(?:{group}){'' if char == '@' else char}"
+                index = end + 1
+            elif char == "*":
+                output += "[^/]*?"
+            elif char == "?":
+                output += "[^/]"
+            elif char == "[":
+                negated = text[index : index + 1] in ("!", "^")
+                begin = index + negated
+                end = text.find("]", begin + 1)
+                if end < 0:
+                    output += re.escape(char)
+                    continue
+                body = text[begin:end].replace("\\", "\\\\").replace("[", "\\[").replace("^", "\\^")
+                output += f"[{'^' if negated else ''}{body}]"
+                index = end + 1
+            else:
+                output += re.escape(char)
+        return output
+
+    return re.compile(rf"(?!\.\.?\Z)(?=.){translate(segment, '')}\Z", re.DOTALL)
+
+
+@functools.lru_cache(maxsize=1024)
+def _compile_glob(pattern):
+    """`(negated, alternatives)` of a glob, each alternative a list of segments. A comment has no alternative."""
+    pattern = pattern.strip()
+    if pattern.startswith("#"):
+        return False, ()
+    body = pattern.lstrip("!")
+    negated = (len(pattern) - len(body)) % 2 == 1
+    alternatives = []
+    for option in _expand_braces(body):
+        segments = re.split("/+", option)
+        alternatives.append(
+            [_GLOBSTAR if part == "**" else _segment_regex(part) if part else "" for part in segments]
+        )
+    return negated, tuple(alternatives)
+
+
+def _segments_match(parts, segments):
+    # `reached` holds every count of path segments the glob so far can consume.
+    reached = {0}
+    for position, segment in enumerate(segments):
+        if segment is _GLOBSTAR:
+            # A trailing `**` stands for what is inside a directory, not for the directory.
+            least = 1 if position == len(segments) - 1 else 0
+            following = set()
+            for start in reached:
+                end = start
+                while end < len(parts) and parts[end] not in (".", ".."):
+                    end += 1
+                following.update(range(start + least, end + 1))
+            reached = following
+        else:
+            reached = {
+                start + 1
+                for start in reached
+                if start < len(parts) and (parts[start] == segment if segment == "" else segment.match(parts[start]))
+            }
+        if not reached:
+            return False
+    return len(parts) in reached
+
+
+def _glob_matches(path, compiled):
+    negated, alternatives = compiled
+    parts = re.split("/+", path)
+    base = [next((part for part in reversed(parts) if part), "")]
+    matched = any(_segments_match(base if len(segments) == 1 else parts, segments) for segments in alternatives)
+    return matched != negated
+
+
+def ignored(path, patterns, root=None):
+    """Whether an entry of `functions.ignore` covers `path`, a POSIX path relative to the source directory `root`."""
     for pattern in patterns:
-        pattern = pattern.removeprefix("./").removeprefix("**/")
-        if pattern.startswith("*"):
-            if path.endswith(pattern[1:]):
-                return True
-        elif path == pattern or path.startswith(pattern + "/"):
+        compiled = _compile_glob(pattern)
+        candidates = [path] if root is None else [path, f"{root}/{path}"]
+        results = [_glob_matches(candidate, compiled) for candidate in candidates]
+        if all(results) if compiled[0] else any(results):
             return True
     return False
 
@@ -42,7 +216,7 @@ def capture(source, destination=None, patterns=()):
             raise ValueError(f"{root}: source directory link creates a cycle")
         paths = []
         for path in root.iterdir():
-            if destination is None and ignored(path.relative_to(source).as_posix(), patterns):
+            if destination is None and ignored(path.relative_to(source).as_posix(), patterns, source.as_posix()):
                 continue
             entries += 1
             if entries > 100000:

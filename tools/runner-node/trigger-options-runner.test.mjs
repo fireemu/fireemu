@@ -195,6 +195,19 @@ test('v2 Eventarc: resolve own filter values, including empty and prototype-look
   assert.equal((await f.invoke('subject','eventarc')).ok,true);assert.deepEqual((await f.called()).seen.json,{});
 });
 
+test('v2 Auth: user events keep their tenant filter, a custom channel stays Eventarc',async t=>{
+  const created='google.firebase.auth.user.v2.created',deleted='google.firebase.auth.user.v2.deleted';
+  const f=await start(t,`
+    define('created','gcfv2',{eventTrigger:{eventType:'${created}',eventFilters:{},retry:true,region:'global'}});
+    define('deleted','gcfv2',{eventTrigger:{eventType:'${deleted}',eventFilters:{tenantid:param('tenant','acme-1')},retry:false,region:'global'}});
+    define('empty','gcfv2',{eventTrigger:{eventType:'${created}',eventFilters:{tenantid:''}}});
+    define('custom','gcfv2',{eventTrigger:{eventType:'${created}',channel:'locations/us-central1/channels/c',eventFilters:{}}});`);
+  assert.deepEqual(f.spec('created')?.trigger,{type:'auth',eventType:created});
+  assert.equal(f.spec('created').retry,true);
+  assert.deepEqual(f.spec('deleted')?.trigger,{type:'auth',eventType:deleted,tenantId:'acme-1'});
+  assert.deepEqual(f.spec('empty')?.trigger,{type:'auth',eventType:created});
+  assert.equal(f.spec('custom')?.trigger.type,'eventarc');
+});
 test('Firebase Alerts: parameterized filters retain the google sentinel channel',async t=>{
   const f=await start(t,`define('subject','gcfv2',{eventTrigger:{eventType:'google.firebase.firebasealerts.alerts.v1.published',eventFilters:{alerttype:param('type','billing'),appid:param('app','app-one')}}});`);
   assert.deepEqual(f.spec('subject')?.trigger,{type:'eventarc',eventType:'google.firebase.firebasealerts.alerts.v1.published',channel:'google',filters:{alerttype:'billing',appid:'app-one'}});
