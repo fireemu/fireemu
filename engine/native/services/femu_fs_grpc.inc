@@ -1,3 +1,5 @@
+#include "femu_fs_realtime.h"
+
 /* --- `h2c` gRPC Unary, Server-Streaming, & Bidirectional (`Listen` / `Write`) Dispatchers --- */
 
 _Static_assert(FEMU_SVC_OK == 0 && FEMU_SVC_ERR_OOM == 1 && FEMU_SVC_ERR_INVALID_ARGUMENT == 2 &&
@@ -5022,6 +5024,13 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
         *out_grpc_status = svc_err_to_grpc_code(svc, admit, out_grpc_msg);
         return true;
       }
+    }
+    /* Both transports bind once. Later changes affect new streams only. */
+    bool disabled = femu_fs_admin_database_state(svc, proj, db) == FEMU_FS_ADMIN_DB_REALTIME_DISABLED;
+    if (!femu_fs_realtime_admit(svc->profile.kind == FEMU_PROFILE_STRICT, svc->profile.production_exact, disabled)) {
+      *out_grpc_status = FEMU_GRPC_FAILED_PRECONDITION;
+      *out_grpc_msg = "Realtime updates are disabled for this database.";
+      return true;
     }
     size_t project_id_bytes = femu_fs_grpc_hint(proj.len, 1U, SIZE_MAX);
     ls->project_id = project_id_bytes ? (char *)malloc(project_id_bytes) : NULL;

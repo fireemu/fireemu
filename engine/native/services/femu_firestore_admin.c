@@ -17,6 +17,7 @@
 #include "femu_fs_admin_field_input.h"
 #include "femu_fs_admin_catalog_clock.h"
 #include "femu_fs_admin_catalog_decide.h"
+#include "femu_fs_realtime.h"
 #include "femu_fs_admin_catalog_names.h"
 #include "femu_fs_admin_indexes.h"
 #include "femu_fs_admin_operations.h"
@@ -77,6 +78,7 @@
 
 typedef enum { FSA_NATIVE = 0, FSA_DATASTORE = 1 } fsa_type_t;
 typedef enum { FSA_STANDARD = 0, FSA_ENTERPRISE = 1 } fsa_edition_t;
+typedef enum { FSA_REALTIME_DISABLED = 0, FSA_REALTIME_ENABLED = 1 } fsa_realtime_mode_t;
 typedef enum { FSA_PESSIMISTIC = 0, FSA_OPTIMISTIC = 1, FSA_OPTIMISTIC_EG = 2 } fsa_concurrency_t;
 
 _Static_assert(FSA_MAX_CONFIGURED_FILES == 101U, "Configuration slot bound");
@@ -84,6 +86,7 @@ _Static_assert(FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE == 64U && FEMU_FS_MAX_SWEEP_D
 _Static_assert(FEMU_JSON_NULL == 0 && FEMU_JSON_BOOL == 1 && FEMU_JSON_INT64 == 2 && FEMU_JSON_DOUBLE == 3 &&
                    FEMU_JSON_STRING == 4 && FEMU_JSON_UINT64 == 7, "Admin scalar JSON tags");
 _Static_assert(FSA_NATIVE == 0 && FSA_DATASTORE == 1 && FSA_STANDARD == 0 && FSA_ENTERPRISE == 1, "Database modes");
+_Static_assert(FSA_REALTIME_DISABLED == 0 && FSA_REALTIME_ENABLED == 1, "Realtime update modes");
 _Static_assert(FSA_PESSIMISTIC == 0 && FSA_OPTIMISTIC == 1 && FSA_OPTIMISTIC_EG == 2, "Concurrency modes");
 _Static_assert(FSA_MAX_DATABASES == 1024 && FEMU_FS_MAX_DECLARED_DATABASES == 100, "Database cursor bounds");
 _Static_assert(FEMU_FS_INDEX_MAX_FIELDS == 100 && FEMU_FS_MAX_COMPOSITE_INDEXES == FSA_MAX_INDEXES, "Index limits");
@@ -101,6 +104,7 @@ typedef struct {
   fsa_type_t type;
   fsa_edition_t edition;
   fsa_concurrency_t concurrency;
+  fsa_realtime_mode_t realtime_updates_mode;
   bool native_data_access;
   bool mongodb_data_access;
   bool delete_protection;
@@ -641,12 +645,12 @@ static bool fsa_database_json(femu_sbuf_t *b, const fsa_db_t *d, femu_i128_t now
   (void)femu_sbuf_puts(&r, fsa_edition_name(d->edition));
   (void)femu_sbuf_puts(&r, "\",\"freeTier\":");
   (void)femu_sbuf_puts(&r, d->free_tier && !deleted ? "true" : "false");
-  uint32_t access = femu_fs_catalog_access(d->type, d->edition, d->native_data_access);
-  (void)femu_sbuf_puts(&r, access == 1U ? ",\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_ENABLED\""
-                                  : ",\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_DISABLED\"");
-  if (access >= 2U) {
-    (void)femu_sbuf_puts(&r, access == 2U ? ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""
-                                          : ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\"");
+  (void)femu_sbuf_puts(&r, d->realtime_updates_mode == FSA_REALTIME_ENABLED
+                              ? ",\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_ENABLED\""
+                              : ",\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_DISABLED\"");
+  if (d->edition == FSA_ENTERPRISE) {
+    (void)femu_sbuf_puts(&r, d->native_data_access ? ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""
+                                                   : ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\"");
     (void)femu_sbuf_puts(&r, d->mongodb_data_access ? ",\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""
                                                     : ",\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\"");
   }
@@ -1031,6 +1035,7 @@ static fsa_db_t *fsa_get(femu_services_t *svc, femu_fs_admin_t *a, femu_slice_t 
   rec.update_time = a->created_at;
   memcpy(rec.location, "us-central1", sizeof("us-central1"));
   rec.native_data_access = true;
+  rec.realtime_updates_mode = FSA_REALTIME_ENABLED;
   rec.free_tier = femu_slice_eq(database, femu_slice_from_cstr("(default)"));
   return fsa_insert_db(a, &rec);
 }
@@ -1704,7 +1709,7 @@ static bool fsa_get_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t da
   return fsa_missing_database(c, project, database);
 }
 
-static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
+static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project, int32_t realtime) {
   femu_slice_t database = femu_slice_from_bytes(NULL, 0U);
   (void)femu_svc_get_qparam(&c->qp, "databaseId", &database);
   if (!femu_fs_database_id_creatable(database)) {
@@ -1814,8 +1819,10 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
   uint32_t selected;
   rec.concurrency = (fsa_concurrency_t)femu_fs_catalog_defaults(edition, concurrency, &selected);
   rec.edition = (fsa_edition_t)selected;
-  rec.native_data_access = native_mode < 0 ? rec.edition == FSA_STANDARD : native_mode == 1;
-  rec.mongodb_data_access = mongo_mode < 0 ? rec.edition == FSA_ENTERPRISE && !rec.native_data_access : mongo_mode == 1;
+  rec.native_data_access = femu_fs_catalog_access(rec.edition == FSA_STANDARD, native_mode);
+  /* Production (2026-12-24): Enterprise defaults MongoDB access to DISABLED when Firestore access is enabled and MongoDB is omitted; explicit dual-API enablement still enables both. */
+  rec.mongodb_data_access = femu_fs_catalog_access(rec.edition == FSA_ENTERPRISE && !rec.native_data_access, mongo_mode);
+  rec.realtime_updates_mode = (fsa_realtime_mode_t)femu_fs_realtime_create(realtime, rec.edition == FSA_ENTERPRISE, rec.type == FSA_DATASTORE);
   rec.delete_protection = protection == 1;
   rec.free_tier = femu_slice_eq(database, femu_slice_from_cstr("(default)"));
   fsa_db_t *d = fsa_insert_db(c->a, &rec);
@@ -1833,11 +1840,11 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
   return fsa_ok(c->r.status, &c->r.body->ptr, &c->r.body->len, op.ptr, op.len);
 }
 
-static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
+static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database, int32_t realtime) {
   femu_slice_t raw = femu_slice_from_bytes(NULL, 0U);
   (void)femu_svc_get_qparam(&c->qp, "updateMask", &raw);
   /* The paths named (all of them when the mask names none). */
-  bool any_path = false, want_protection = false, want_concurrency = false, want_type = false;
+  bool any_path = false, want_protection = false, want_concurrency = false, want_type = false, want_realtime = false;
   size_t i = 0U;
   while (i < raw.len) {
     size_t end;
@@ -1849,7 +1856,8 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
         fsa_eq("deleteProtectionState", p) || fsa_eq("delete_protection_state", p),
         fsa_eq("concurrencyMode", p) || fsa_eq("concurrency_mode", p), fsa_eq("type", p),
         fsa_eq("pointInTimeRecoveryEnablement", p) || fsa_eq("point_in_time_recovery_enablement", p),
-        fsa_eq("locationId", p) || fsa_eq("location_id", p), fsa_eq("databaseEdition", p) || fsa_eq("database_edition", p));
+        fsa_eq("locationId", p) || fsa_eq("location_id", p), fsa_eq("databaseEdition", p) || fsa_eq("database_edition", p),
+        fsa_eq("realtimeUpdatesMode", p) || fsa_eq("realtime_updates_mode", p));
     if (path == 4U) {
       return fsa_error(&c->r, "UNIMPLEMENTED",
                        "fireemu does not serve backups, backup schedules, restore, clone or point-in-time recovery "
@@ -1857,11 +1865,12 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
     }
     if (path == 5U) return fsa_error(&c->r, "INVALID_ARGUMENT", "Changing database location is not supported.");
     if (path == 6U) return fsa_error(&c->r, "INVALID_ARGUMENT", "Changing the edition of a database is not supported.");
-    if (path == 7U) return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid updateMask for database proto.");
+    if (path == 8U) return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid updateMask for database proto.");
     any_path = true;
     want_protection = want_protection || path == 1U;
     want_concurrency = want_concurrency || path == 2U;
     want_type = want_type || path == 3U;
+    want_realtime = want_realtime || path == 7U;
   }
   int concurrency = -1, protection = -1, type = -1;
   bool refused = false;
@@ -1890,6 +1899,7 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
   d->concurrency = (fsa_concurrency_t)femu_fs_catalog_patch(any_path, want_concurrency, concurrency, d->concurrency);
   d->delete_protection = femu_fs_catalog_patch(any_path, want_protection, protection, d->delete_protection) == 1;
   d->type = (fsa_type_t)femu_fs_catalog_patch(any_path, want_type, type, d->type);
+  d->realtime_updates_mode = (fsa_realtime_mode_t)femu_fs_catalog_patch(any_path, want_realtime, realtime, d->realtime_updates_mode);
   d->update_time = c->now;
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 1024U);
@@ -4009,12 +4019,20 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
     uint32_t call = femu_fs_admin_database_method(nseg, suffix, is_get, fsa_eq("POST", method),
                                                   fsa_eq("PATCH", method), fsa_eq("DELETE", method));
     if (call == 1U) return fsa_list_databases(&c, project);
-    if (call == 2U) return fsa_create_database(&c, project);
+    int32_t realtime = -1;
+    if (call == 2U || call == 4U) {
+      const femu_json_val_t *mode = fsa_member(&c, "realtimeUpdatesMode");
+      bool string = mode != NULL && mode->kind == FEMU_JSON_STRING;
+      realtime = femu_fs_realtime_input(mode != NULL, string && fsa_eq("REALTIME_UPDATES_MODE_ENABLED", mode->u.str_val),
+                                       string && fsa_eq("REALTIME_UPDATES_MODE_DISABLED", mode->u.str_val));
+      if (realtime == -2) return fsa_error(&c.r, "INVALID_ARGUMENT", "Invalid realtimeUpdatesMode for database.");
+    }
+    if (call == 2U) return fsa_create_database(&c, project, realtime);
     if (nseg == 2U) return fsa_not_found_text(c.r.status, &c.r.body->ptr, &c.r.body->len);
     femu_slice_t database = seg[2];
     if (database.len >= FSA_ID_MAX) return fsa_missing_database(&c, project, database);
     if (call == 3U) return fsa_get_database(&c, project, database);
-    if (call == 4U) return fsa_patch_database(&c, project, database);
+    if (call == 4U) return fsa_patch_database(&c, project, database, realtime);
     if (call == 5U) return fsa_delete_database(&c, project, database);
     if (call == 6U) return fsa_bulk_delete_documents(&c, project, database);
     if (call == 7U) return fsa_export_documents(&c, project, database);
@@ -4458,7 +4476,8 @@ size_t femu_fs_admin_configured_indexes(const femu_services_t *svc, femu_slice_t
 }
 
 _Static_assert(FEMU_FS_ADMIN_DB_UNKNOWN == 0 && FEMU_FS_ADMIN_DB_LIVE == 1 && FEMU_FS_ADMIN_DB_DELETED == 2 &&
-                   FEMU_FS_ADMIN_DB_DATASTORE == 3 && FEMU_FS_ADMIN_DB_NO_NATIVE_ACCESS == 4, "database states");
+                   FEMU_FS_ADMIN_DB_DATASTORE == 3 && FEMU_FS_ADMIN_DB_NO_NATIVE_ACCESS == 4 &&
+                   FEMU_FS_ADMIN_DB_REALTIME_DISABLED == 5, "database states");
 
 femu_fs_admin_db_state_t femu_fs_admin_database_state(const femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
   femu_fs_admin_t *a = svc->fs_admin;
@@ -4466,7 +4485,8 @@ femu_fs_admin_db_state_t femu_fs_admin_database_state(const femu_services_t *svc
   const fsa_db_t *d = fsa_live(a, project, database);
   bool live = d != NULL;
   return (femu_fs_admin_db_state_t)femu_fs_database_state(live, live && d->type == FSA_DATASTORE, live && d->native_data_access,
-                                                          !live && fsa_was_deleted(a, project, database));
+                                                          !live && fsa_was_deleted(a, project, database),
+                                                          live && d->realtime_updates_mode == FSA_REALTIME_DISABLED);
 }
 
 /* --- The data port's extra HTTP/1 route (`femu_server.h` "Extra Routes") --- */

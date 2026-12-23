@@ -2439,14 +2439,15 @@ static void fswc_document_http(femu_server_t *srv, const char *method, const cha
   CHECK(fswc_live_status(response) == 200U);
 }
 
+static const char fswc_document_rules[] = "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2'; service cloud.firestore { match /databases/{d}/documents { match /{p=**} { allow get: if true; } } }\"}]}}";
+
 static void fswc_listen_document_case(bool existing, bool deletion, bool held, bool strict) {
   static const char listen[] = "count=1&ofs=0&req0___data__={\"database\":\"" FSWC_LISTEN_DB "\",\"addTarget\":{\"documents\":{\"documents\":[\"" FSWC_LISTEN_DOC "\"]},\"targetId\":2}}";
-  static const char rules[] = "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2'; service cloud.firestore { match /databases/{d}/documents { match /{p=**} { allow get: if true; } } }\"}]}}";
   femu_profile_t profile;
   femu_server_t srv;
   fswc_server_open(&srv, &profile, strict);
   femu_vclock_init_frozen(&srv.clock, femu_i128_from_sec_nanos(1700000000LL, 123456789U), true);
-  fswc_document_http(&srv, "PUT", "/emulator/v1/projects/demo-wc:securityRules", rules);
+  fswc_document_http(&srv, "PUT", "/emulator/v1/projects/demo-wc:securityRules", fswc_document_rules);
   if (existing) fswc_document_http(&srv, "PATCH", "/v1/" FSWC_LISTEN_DOC, "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}");
 
   char response[16384], sid[40];
@@ -2525,6 +2526,110 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_document_public(void) {
   }
   fclose(table);
   CHECK(rows == 6U);
+
+  /* Exercise both stream constructors against the same Admin catalog, including all pairwise cases. */
+  static const char *const modes[] = {"", "\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_ENABLED\"",
+                                         "\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_DISABLED\""};
+  static const char *const masks[] = {NULL, "updateMask=realtimeUpdatesMode", "updateMask=realtime_updates_mode"};
+  for (unsigned profile = 0; profile < 3; ++profile)
+  for (unsigned enterprise = 0; enterprise < 2; ++enterprise)
+  for (unsigned mode = 0; mode < 3; ++mode)
+  for (unsigned operation = 0; operation < 3; ++operation) {
+    sf_ctx_t c;
+    sf_open(&c, profile ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    if (profile == 2) femu_profile_set_production_exact(&c.svc.profile, true);
+    femu_slice_t rb;
+    char body[512];
+    unsigned initial = operation ? 0 : mode;
+    unsigned expected = mode ? mode : (enterprise ? 2 : 1);
+    snprintf(body, sizeof(body), "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"databaseEdition\":\"%s\"%s%s%s}",
+             enterprise ? "ENTERPRISE" : "STANDARD", enterprise ? ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\"" : "",
+             initial ? "," : "", modes[initial]);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=live", "owner", body, &rb) == 200U);
+    CHECK(fsc_has(rb, modes[initial ? initial : (enterprise ? 2 : 1)]));
+    if (enterprise) {
+      CHECK(fsc_has(rb, "\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""));
+      CHECK(fsc_has(rb, "\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\""));
+    }
+    if (operation) {
+      snprintf(body, sizeof(body), "{%s}", modes[mode]);
+      CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/live", masks[operation], "owner", body, &rb) == 200U);
+      CHECK(fsc_has(rb, modes[expected]));
+    }
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/live", NULL, "owner", NULL, &rb) == 200U && fsc_has(rb, modes[expected]));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, NULL, "owner", NULL, &rb) == 200U && fsc_has(rb, modes[expected]));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)", NULL, "owner", NULL, &rb) == 200U && fsc_has(rb, modes[1]));
+    uint8_t req[512];
+    size_t rn = sf_listen_request_in(req, "projects/p1/databases/live", "projects/p1/databases/live/documents/c/a");
+    for (unsigned web = 0; web < 2; ++web) {
+      femu_grpc_listen_stream_t *ls = web ? femu_services_wc_listen_stream_create(&c.svc) : femu_services_listen_stream_create(&c.svc);
+      uint32_t code = 99U;
+      const char *message = NULL;
+      uint8_t *frames = NULL;
+      size_t length = 0U;
+      CHECK(ls && femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn),
+                                                   c.now, &c.arena, &code, &message, &frames, &length));
+      if (profile && expected == 2) {
+        CHECK(code == FEMU_GRPC_FAILED_PRECONDITION && length == 0U);
+        CHECK(message && strcmp(message, "Realtime updates are disabled for this database.") == 0);
+      } else {
+        CHECK(code == FEMU_GRPC_OK && length > 0U);
+      }
+      free(frames);
+      femu_services_listen_stream_destroy(ls);
+    }
+    sf_close(&c);
+  }
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    femu_slice_t rb;
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=dual", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"realtimeUpdatesMode\":\"INVALID\"}", &rb) == 400U);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=dual", "owner",
+                    "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"databaseEdition\":\"ENTERPRISE\","
+                    "\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\",\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\"}", &rb) == 200U);
+    CHECK(fsc_has(rb, "\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""));
+    CHECK(fsc_has(rb, "\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""));
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/dual", "updateMask=realtimeUpdatesMode", "owner", "{\"realtimeUpdatesMode\":42}", &rb) == 400U);
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/dual", "updateMask=concurrencyMode", "owner",
+                    "{\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_ENABLED\"}", &rb) == 200U && fsc_has(rb, modes[2]));
+    sf_close(&c);
+  }
+
+  /* A toggle leaves an open channel intact but blocks a second channel until re-enabled. */
+  {
+    static const char request[] = "count=1&ofs=0&req0___data__={\"database\":\"" FSWC_LISTEN_DB "\",\"addTarget\":{\"documents\":{\"documents\":[\"" FSWC_LISTEN_DOC "\"]},\"targetId\":2}}";
+    femu_server_t srv;
+    femu_profile_t profile;
+    fswc_server_open(&srv, &profile, true);
+    fswc_document_http(&srv, "PUT", "/emulator/v1/projects/demo-wc:securityRules", fswc_document_rules);
+    char active[40], fresh[40], response[16384];
+    fswc_document_open(&srv, request, active);
+    for (unsigned step = 0; step < 4; ++step) {
+      if (step == 1) {
+        fswc_document_http(&srv, "PATCH", "/v1/" FSWC_LISTEN_DB "?updateMask=realtimeUpdatesMode",
+                           "{\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_DISABLED\"}");
+        fswc_document_http(&srv, "PATCH", "/v1/" FSWC_LISTEN_DOC, "{\"fields\":{}}");
+      }
+      if (step == 3)
+        fswc_document_http(&srv, "PATCH", "/v1/" FSWC_LISTEN_DB "?updateMask=realtime_updates_mode",
+                           "{\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_ENABLED\"}");
+      if (step >= 2) fswc_document_open(&srv, request, fresh);
+      int fd = fswc_document_poll(&srv, step < 2 ? active : fresh, step == 1 ? 3U : 0U);
+      size_t got = 0U;
+      fswc_live_read(&srv, fd, response, sizeof(response), &got, 2000, true);
+      close(fd);
+      if (step == 2) {
+        CHECK(strstr(response, "FAILED_PRECONDITION") && strstr(response, "Realtime updates are disabled for this database."));
+        CHECK(!strstr(response, "targetChange"));
+      } else if (!strstr(response, step == 1 ? "documentChange" : "CURRENT")) {
+        fprintf(stderr, "Unexpected WebChannel response at step %u: %s\n", step, response);
+        CHECK(false);
+      }
+    }
+    femu_server_destroy(&srv);
+  }
 }
 
 static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_appcheck(void) {

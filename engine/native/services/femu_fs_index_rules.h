@@ -85,13 +85,14 @@ static inline bool femu_fs_array_equalities_ok(bool group, uint32_t name_mode, b
 }
 
 /* What the data API finds of a database (`femu_fs_admin_db_state_t`): 0 unknown, 1 live, 2 deleted, 3 in Datastore
- * mode, 4 without native access. */
-static inline uint32_t femu_fs_database_state(bool live, bool datastore, bool native_access, bool deleted)
-  _ensures(return == (live ? (datastore ? 3 : native_access ? 1 : 4) : deleted ? 2 : 0))
+ * mode, 4 without native access, 5 live with realtime updates disabled. */
+static inline uint32_t femu_fs_database_state(bool live, bool datastore, bool native_access, bool deleted, bool disabled)
+  _ensures(return == (live ? (datastore ? 3 : !native_access ? 4 : disabled ? 5 : 1) : deleted ? 2 : 0))
 {
   if (!live) return deleted ? 2U : 0U;
   if (datastore) return 3U;
-  return native_access ? 1U : 4U;
+  if (!native_access) return 4U;
+  return disabled ? 5U : 1U;
 }
 
 #define FEMU_FS_BE32(s, i) ((_specint)s[i] * 16777216 + (_specint)s[(i) + 1] * 65536 + (_specint)s[(i) + 2] * 256 + (_specint)s[(i) + 3])

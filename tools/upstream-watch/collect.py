@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -201,7 +202,7 @@ def parse_firebase_tools_releases(releases_json: list[dict[str, Any]]) -> list[d
                 "url": url,
                 "published_at": published,
                 "content_hash": sha256_hex(f"{tag}\n{body}"),
-                "body": body[:4000],
+                "body": release_body(body),
                 "deterministic_must_issue": bool(reasons),
                 "deterministic_reason": f"Matched breaking/runtime pattern(s): {', '.join(reasons)}" if reasons else "",
             }
@@ -211,29 +212,72 @@ def parse_firebase_tools_releases(releases_json: list[dict[str, Any]]) -> list[d
     return out
 
 
-def parse_downloadable_emulators_ts(ts_source: str) -> dict[str, str]:
-    """Extract emulator version strings from firebase-tools src/emulator/downloadableEmulators.ts."""
+def release_body(body: str) -> str:
+    """Keep important lines in the first 3,000 characters read by triage."""
+    if len(body) <= 3000:
+        return body
+
+    def priority(line: str) -> int:
+        if "[breaking]" in line.lower():
+            return 0
+        return 1 if "emulator" in line.lower() else 2
+
+    ordered = "\n".join(sorted(body.split("\n"), key=priority))
+    if len(body) <= 8000:
+        return ordered
+    marker = f"\n[TRUNCATED: original {len(body)} chars]"
+    return ordered[:8000 - len(marker)] + marker
+
+
+def parse_downloadable_emulator_info(info: dict[str, Any]) -> dict[str, str]:
+    """Read release artifacts, ignoring UI snapshots and retaining platform-specific versions."""
+    required = {"firestore", "database", "pubsub", "storage", "ui"}
     versions: dict[str, str] = {}
-    # Match blocks like: firestore: { version: "1.22.0", ... }
-    block_re = re.compile(
-        r"\b(firestore|database|pubsub|storage|ui|dataconnect)\s*:\s*\{([^{}]{0,600})\}",
-        flags=re.DOTALL,
-    )
-    ver_re = re.compile(r'version\s*:\s*["\']([0-9]+\.[0-9]+\.[0-9]+[^"\']*)["\']')
-    for m in block_re.finditer(ts_source):
-        emu = m.group(1)
-        vm = ver_re.search(m.group(2))
-        if vm and emu not in versions:
-            versions[emu] = vm.group(1)
+
+    def add(name: str, entry: Any) -> None:
+        version = entry.get("version") if isinstance(entry, dict) else None
+        if isinstance(version, str) and version.strip():
+            versions[name] = version.strip()
+
+    if isinstance(info, dict):
+        for name in required:
+            entry = info.get(name)
+            if name == "ui" and isinstance(entry, dict):
+                entry = entry.get("main", entry)
+            add(name, entry)
+        platforms = info.get("dataconnect")
+        if isinstance(platforms, dict):
+            for platform, entry in platforms.items():
+                add(f"dataconnect.{platform}", entry)
+    if not versions:
+        raise ValueError("downloadableEmulatorInfo.json: parsed 0 emulators")
+    missing = required.difference(versions)
+    if missing:
+        raise ValueError(f"downloadableEmulatorInfo.json: missing required versions for {', '.join(sorted(missing))}")
     return versions
+
+
+def java_requirement(releases: Sequence[dict[str, Any]]) -> int | None:
+    """Inspect complete stable release notes, including earlier releases in the fetched window."""
+    majors = []
+    requirement = re.compile(r"\bJava[ \t]+(?:version[ \t]+|[^.!?\n]{0,80}?prior[ \t]+to[ \t]+)?`?(\d{1,3})\b", re.I)
+    for release in releases:
+        if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+            continue
+        tag = release.get("tag_name")
+        if not isinstance(tag, str) or not tag or "-" in tag:
+            continue
+        majors.extend(int(m[1]) for m in requirement.finditer(str(release.get("body") or "")))
+    return max(majors, default=None)
 
 
 def collect_deterministic_contract_diff(
     repo_root: Path,
     latest_tag: str,
     github_token: str | None,
+    releases: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
-    """Deterministically compare upstream firebase-tools package.json & downloadableEmulators.ts
+    """Deterministically compare upstream firebase-tools package.json & downloadableEmulatorInfo.json
     against spec/compatibility/contract.json and workflow runtime versions."""
     contract_path = repo_root / "spec/compatibility/contract.json"
     if not contract_path.exists():
@@ -242,7 +286,7 @@ def collect_deterministic_contract_diff(
     baseline = contract.get("baseline") or {}
     local_bundled: dict[str, str] = {}
     for entry in baseline.get("bundledEmulators") or []:
-        emu = str(entry.get("emulator") or "").split(".")[0]
+        emu = str(entry.get("emulator") or "").removesuffix(".main")
         ver = str(entry.get("version") or "")
         if emu and ver and emu not in local_bundled:
             local_bundled[emu] = ver
@@ -256,9 +300,9 @@ def collect_deterministic_contract_diff(
     pkg = json.loads(pkg_raw.decode("utf-8"))
     upstream_node = str((pkg.get("engines") or {}).get("node") or "")
 
-    dl_url = f"https://raw.githubusercontent.com/firebase/firebase-tools/{latest_tag}/src/emulator/downloadableEmulators.ts"
+    dl_url = f"https://raw.githubusercontent.com/firebase/firebase-tools/{latest_tag}/src/emulator/downloadableEmulatorInfo.json"
     _, _, dl_raw, _ = http_request(dl_url, headers=headers, allowed_hosts=ALLOWED_PUBLIC_HOSTS, allow_redirects=False)
-    upstream_bundled = parse_downloadable_emulators_ts(dl_raw.decode("utf-8", errors="replace"))
+    upstream_bundled = parse_downloadable_emulator_info(json.loads(dl_raw))
 
     diffs: list[str] = []
     for emu, up_ver in sorted(upstream_bundled.items()):
@@ -271,6 +315,13 @@ def collect_deterministic_contract_diff(
     local_node_majors: list[int] = []
     if bench_wf.exists():
         text = bench_wf.read_text(encoding="utf-8")
+        local_java = [int(m) for m in re.findall(r"""^[ \t]*java-version:[ \t]*['"]?(\d+)""", text, re.M)]
+        required_java = java_requirement(releases)
+        if required_java and local_java and required_java > min(local_java):
+            diffs.append(
+                f"- `firebase-tools` release notes require Java {required_java}, "
+                f"while `benchmark-latest.yml` uses Java {min(local_java)}"
+            )
         for m in re.finditer(r"node-version:\s*['\"]?(\d+)", text):
             local_node_majors.append(int(m.group(1)))
     if upstream_node and local_node_majors:
@@ -426,10 +477,11 @@ def main() -> int:
             allowed_hosts=ALLOWED_PUBLIC_HOSTS,
             allow_redirects=False,
         )
-        rel_items = parse_firebase_tools_releases(json.loads(rel_raw.decode("utf-8")))
+        releases = json.loads(rel_raw)
+        rel_items = parse_firebase_tools_releases(releases)
         collected.extend(rel_items)
         latest_stable = next((r["stable_id"] for r in rel_items if "-" not in r["stable_id"]), rel_items[0]["stable_id"])
-        collected.extend(collect_deterministic_contract_diff(repo_root, latest_stable, github_token or None))
+        collected.extend(collect_deterministic_contract_diff(repo_root, latest_stable, github_token or None, releases))
     except Exception as exc:
         errors.append(f"firebase-tools: {exc}")
 

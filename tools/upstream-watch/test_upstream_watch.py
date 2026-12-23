@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -84,18 +85,101 @@ class TestParsers(unittest.TestCase):
         self.assertTrue(items[0]["deterministic_must_issue"])
         self.assertFalse(items[1]["deterministic_must_issue"])
 
-    def test_downloadable_emulators_ts_parser(self) -> None:
-        ts = """
-        const DownloadDetails = {
-          firestore: { version: "1.23.0", downloadPath: "..." },
-          database: { version: "4.11.2" },
-          pubsub: { version: "0.8.36" },
-        };
-        """
-        vers = collect.parse_downloadable_emulators_ts(ts)
-        self.assertEqual(vers["firestore"], "1.23.0")
-        self.assertEqual(vers["database"], "4.11.2")
-        self.assertEqual(vers["pubsub"], "0.8.36")
+    # Version-bearing fields from downloadableEmulatorInfo.json, including the non-release UI.
+    baseline = {
+        "database": {"version": "4.11.2", "expectedSize": 34495935},
+        "firestore": {"version": "1.22.0", "expectedSize": 136707194},
+        "pubsub": {"version": "0.8.35"},
+        "storage": {"version": "1.1.3"},
+        "ui": {"snapshot": {"version": "SNAPSHOT"}, "main": {"version": "1.15.0"}},
+        "dataconnect": {"darwin": {"version": "3.4.18"}, "linux": {"version": "3.4.18"}},
+    }
+    latest = {
+        **baseline,
+        "firestore": {"version": "1.23.0"},
+        "pubsub": {"version": "0.8.38"},
+        "ui": {"snapshot": {"version": "SNAPSHOT"}, "main": {"version": "1.15.1"}},
+        "dataconnect": {"darwin": {"version": "3.4.32"}, "linux": {"version": "3.4.32"}},
+    }
+
+    def contract_diff(self, info, notes=(), java=25, tag="v16.0.1"):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            contract = root / "spec/compatibility/contract.json"
+            contract.parent.mkdir(parents=True)
+            bundled = [
+                {"emulator": name, "version": version}
+                for name, version in (("firestore", "1.22.0"), ("database", "4.11.2"), ("pubsub", "0.8.35"),
+                                      ("storage", "1.1.3"), ("ui.main", "1.15.0"), ("dataconnect.linux", "3.4.18"))
+            ]
+            contract.write_text(json.dumps({"baseline": {"version": "15.28.2", "bundledEmulators": bundled}}), encoding="utf-8")
+            workflow = root / ".github/workflows/benchmark-latest.yml"
+            workflow.parent.mkdir(parents=True)
+            workflow.write_text(f"  # java-version: 11\n  java-version: '{java}'\n", encoding="utf-8")
+            prefix = f"https://raw.githubusercontent.com/firebase/firebase-tools/{tag}/"
+            files = {"package.json": {}, "src/emulator/downloadableEmulatorInfo.json": info}
+
+            def fetch(url, **kwargs):
+                self.assertTrue(url.startswith(prefix))
+                return 200, {}, json.dumps(files[url[len(prefix):]]).encode(), url
+
+            with patch.object(collect, "http_request", side_effect=fetch):
+                return collect.collect_deterministic_contract_diff(root, tag, None, notes)
+
+    def test_bundled_emulator_diff(self):
+        self.assertEqual(self.contract_diff(self.baseline, tag="v15.28.2"), [])
+        diff, = self.contract_diff(self.latest)
+        self.assertTrue(diff["deterministic_must_issue"])
+        for name, before, after in (("ui", "1.15.0", "1.15.1"), ("firestore", "1.22.0", "1.23.0"),
+                                    ("pubsub", "0.8.35", "0.8.38"), ("dataconnect.linux", "3.4.18", "3.4.32")):
+            self.assertIn(f"`{name}`: contract baseline `{before}` -> upstream `{after}`", diff["body"])
+        for unchanged in ("SNAPSHOT", "database", "storage"):
+            self.assertNotIn(unchanged, diff["body"])
+
+    def test_bundled_emulators_fail_closed(self):
+        for empty in ({}, [], None):
+            with self.subTest(empty=empty), self.assertRaisesRegex(ValueError, "0 emulators"):
+                self.contract_diff(empty)
+        for key in ("firestore", "database", "pubsub", "storage", "ui"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                self.contract_diff({k: v for k, v in self.latest.items() if k != key})
+        for key, bad in (("ui", {"snapshot": {"version": "SNAPSHOT"}}), ("firestore", {"version": "  "}),
+                         ("database", {"version": 42})):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                self.contract_diff({**self.latest, key: bad})
+
+    def test_java_release_requirement_diff(self):
+        for note in ("Requires Java 25 for emulators.", "Dropped support for Java versions prior to 25.",
+                     "The Java runtime is no longer supported on versions prior to 25."):
+            releases = [
+                {"tag_name": "v17.0.0-beta", "prerelease": True, "body": "Requires Java 30."},
+                {"tag_name": "v16.0.1", "body": "Minor fixes. Node versions prior to 28."},
+                {"tag_name": "v16.0.0", "body": "x" * 9000 + "\n" + note},
+            ]
+            diff, = self.contract_diff(self.baseline, releases, java=21)
+            self.assertIn("Java 25", diff["body"])
+            self.assertIn("uses Java 21", diff["body"])
+            self.assertTrue(self.contract_diff(self.baseline, releases, java=24))
+            self.assertEqual(self.contract_diff(self.baseline, releases), [])
+            self.assertEqual(self.contract_diff(self.baseline, releases, java=26), [])
+
+    def test_release_body_priority_and_truncation(self):
+        for size in (3000, 3001, 4001, 8000, 8001):
+            tail = "\nFirestore emulator changed\n[BREAKING] new minimum"
+            body = "a" * (size - len(tail)) + tail
+            item, = collect.parse_firebase_tools_releases([{"tag_name": "v16", "body": body}])
+            self.assertEqual(item["content_hash"], common.sha256_hex(f"v16\n{body}"))
+            if size == 3000:
+                self.assertEqual(item["body"], body)
+            else:
+                self.assertTrue(item["body"].startswith("[BREAKING] new minimum"))
+            self.assertIn("[BREAKING] new minimum", item["body"][:3000])
+            self.assertIn("Firestore emulator changed", item["body"][:3000])
+            if size <= 8000:
+                self.assertCountEqual(item["body"].splitlines(), body.splitlines())
+            else:
+                self.assertLessEqual(len(item["body"]), 8000)
+                self.assertTrue(item["body"].endswith(f"[TRUNCATED: original {size} chars]"))
 
 
 class TestStateAndCarryover(unittest.TestCase):

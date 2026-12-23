@@ -15,12 +15,12 @@ static inline bool femu_fs_project_restricted(bool strict, bool refuse_unknown, 
 
 /* Use the catalog's state codes. Existence checks count either incompatible mode as live. A deleted database hides a default or declared name, but does not otherwise make an unknown name special. */
 static inline uint32_t femu_fs_catalog_action(uint32_t state, bool check_mode, bool declared)
-  _ensures(return == (state == 1 ? 1 : state == 2 && declared ? 2 :
+  _ensures(return == (state == 1 || state == 5 ? 1 : state == 2 && declared ? 2 :
                       state == 3 || state == 4 ? (check_mode ? state : 1) : 0))
 {
   if (state == 3U || state == 4U) return check_mode ? state : 1U;
   if (state == 2U && declared) return 2U;
-  return state == 1U ? 1U : 0U;
+  return state == 1U || state == 5U ? 1U : 0U;
 }
 
 /* The data plane can open a database implicitly. Managed operations need evidence that it was already opened. */

@@ -7,8 +7,10 @@ Automated daily detection of upstream `firebase-tools` and Firebase/GCP producti
 `.github/workflows/upstream-watch.yml` enforces strict 3-job privilege separation:
 
 1. **`collect`** (`contents: read`, `issues: read`, `cache-mode: none`, no AI credentials)
-   - Fetches official `firebase/firebase-tools` releases, `package.json`, and `src/emulator/downloadableEmulators.ts`.
-   - Deterministically compares bundled emulator JAR versions and Node/Java requirements against `spec/compatibility/contract.json` and `.github/workflows/benchmark-latest.yml`.
+   - Fetches official `firebase/firebase-tools` releases, `package.json`, and `src/emulator/downloadableEmulatorInfo.json` at the latest stable tag. Collection fails if Firestore, Database, Pub/Sub, Storage, or the release UI lacks a version.
+   - Deterministically compares bundled artifact versions and Node/Java requirements against `spec/compatibility/contract.json` and `.github/workflows/benchmark-latest.yml`.
+   - Compares the highest Java major mentioned by stable releases in the last 10 GitHub releases (including “Java versions prior to 25”) with the lowest literal `java-version` in the benchmark workflow. This check reads full release bodies.
+   - Keeps up to 8,000 characters per CLI release, marking longer bodies with their original length. For bodies over 3,000 characters, `[BREAKING]` and emulator lines come first so triage sees them in its shorter excerpt.
    - Fetches Firebase Release Notes HTML, GCP Atom feeds (Firestore, Cloud Functions, Pub/Sub, Storage, Cloud Run, Eventarc, Datastore, Cloud Tasks, Cloud Scheduler), and the RTDB usage limits page.
    - Reads the persistent bot-authored state issue (`[upstream-watch] state (do not edit)`) to skip unchanged terminal items and carry over `pending`/`failed` items indefinitely.
 2. **`triage`** (`environment: upstream-watch`, `contents: read`, `actions: read`, `id-token: write`, `cache-mode: none`, no `issues: write`)

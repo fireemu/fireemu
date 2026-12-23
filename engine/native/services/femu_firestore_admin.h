@@ -269,6 +269,8 @@ typedef enum {
   FEMU_FS_ADMIN_DB_DATASTORE = 3,
   /* An Enterprise database created without Firestore (Native) data access. */
   FEMU_FS_ADMIN_DB_NO_NATIVE_ACCESS = 4,
+  /* Live for ordinary operations. Only new Listen streams check this setting. */
+  FEMU_FS_ADMIN_DB_REALTIME_DISABLED = 5,
 } femu_fs_admin_db_state_t;
 
 femu_fs_admin_db_state_t femu_fs_admin_database_state(const femu_services_t *svc, femu_slice_t project, femu_slice_t database);

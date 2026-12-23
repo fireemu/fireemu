@@ -165,12 +165,11 @@ static inline bool femu_fs_catalog_field_kind(uint32_t mode_a, uint32_t dim_a, u
 
 /* PAL group: femu_fs_catalog_db */
 
-/* Select the public access flags for the database edition. Enterprise exposes exactly one data API. */
-static inline uint32_t femu_fs_catalog_access(uint32_t type, uint32_t edition, bool native)
-  _ensures(return == (edition == 1 ? (native ? 2 : 3) : (type == 0 && edition == 0) ? 1 : 0))
+/* Native and MongoDB access each have an independent edition default. */
+static inline bool femu_fs_catalog_access(bool default_enabled, int32_t requested)
+  _ensures(return == (requested < 0 ? default_enabled : requested == 1))
 {
-  if (edition == 1U) return native ? 2U : 3U;
-  return type == 0U && edition == 0U ? 1U : 0U;
+  return requested < 0 ? default_enabled : requested == 1;
 }
 
 /* A malformed or repeated showDeleted is an error, including duplicate equal booleans. */
@@ -210,15 +209,16 @@ static inline uint32_t femu_fs_catalog_defaults(int32_t edition, int32_t concurr
 }
 
 /* The first unsupported mask path determines the response. */
-static inline uint32_t femu_fs_catalog_mask_path(bool protection, bool concurrency, bool type, bool recovery, bool location, bool edition)
-  _ensures(return == (protection ? 1 : concurrency ? 2 : type ? 3 : recovery ? 4 : location ? 5 : edition ? 6 : 7))
+static inline uint32_t femu_fs_catalog_mask_path(bool protection, bool concurrency, bool type, bool recovery, bool location, bool edition, bool realtime)
+  _ensures(return == (protection ? 1 : concurrency ? 2 : type ? 3 : recovery ? 4 : location ? 5 : edition ? 6 : realtime ? 7 : 8))
 {
   if (protection) return 1U;
   if (concurrency) return 2U;
   if (type) return 3U;
   if (recovery) return 4U;
   if (location) return 5U;
-  return edition ? 6U : 7U;
+  if (edition) return 6U;
+  return realtime ? 7U : 8U;
 }
 
 /* An empty mask means all fields. An unspecified value leaves the previous setting intact. */
