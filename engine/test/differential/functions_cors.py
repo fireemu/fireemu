@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert next(r["value"] for r in rows if r["key"] == "functions.allowLocalhostOrigins") is expected
         (root / "settings.json").write_text(json.dumps({"schemaVersion": 1, "profile": row["Profile"], "functions": options}))
         start_runner(cli, root, False)
-        assert "is not implemented by femu_cli" not in (root / "startup.log").read_text()
+        assert "is not implemented by fireemu" not in (root / "startup.log").read_text()
         assert (source / "flag").read_text() == str(int(expected and row["Profile"] == "strict")), row
 
 # Exercise the real SDK behind both the daemon proxy and the worker supervisor.
@@ -117,5 +117,5 @@ export const callProbe = onCall({cors: ["https://prod.example", "https://admin.e
                         except subprocess.TimeoutExpired:
                             child.kill()
                 messages = log.read_text()
-                assert "is not implemented by femu_cli" not in messages, messages
+                assert "is not implemented by fireemu" not in messages, messages
                 assert messages.count("note: strict profile did not grant CORS") == int(mode == "default"), (runner.name, mode, messages)

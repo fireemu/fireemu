@@ -167,6 +167,32 @@ static inline uint32_t femu_storage_json_phase(uint32_t state, bool probe, bool 
   return probe ? 308U : 0U;
 }
 
+/* An empty-body `bytes STAR/N` probe with an explicit total equal to the received byte count finalizes an active
+ * resumable upload (used by Go's resumable client when the payload size is an exact multiple of the chunk size). */
+static inline bool femu_storage_probe_finalizes(uint32_t state, bool has_range, bool probe, bool star_zero, bool has_total, uint64_t total, uint64_t received, size_t body_len)
+  _ensures(return == (state == 1 && has_range && body_len == 0 &&
+                      ((star_zero && received == 0) || (probe && has_total && total == received))))
+{
+  if (state != 1U || !has_range || body_len != 0U) return false;
+  if (star_zero) return received == 0ULL;
+  return probe && has_total && total == received;
+}
+
+/* `X-GUploader-No-308: yes` (ASCII case-insensitive after trimming spaces/tabs) asks the server to return 200 OK
+ * with `X-Http-Status-Code-Override: 308` instead of a bare 308 Resume Incomplete. */
+static inline bool femu_storage_no_308_value(_array const uint8_t *val, size_t len)
+  _requires(len <= val._length)
+  _ensures(return == (len == 3 &&
+                      (val[0] == 121 || val[0] == 89) &&
+                      (val[1] == 101 || val[1] == 69) &&
+                      (val[2] == 115 || val[2] == 83)))
+{
+  if (len != 3U) return false;
+  return (val[0] == 121U || val[0] == 89U) &&
+         (val[1] == 101U || val[1] == 69U) &&
+         (val[2] == 115U || val[2] == 83U);
+}
+
 /* A closed Content-Range must parse, have a nonnegative span and admit an exclusive end. */
 static inline bool femu_storage_bad_range(bool finite, uint32_t form, uint64_t start, uint64_t end)
   _ensures(return == (finite && (form == 0 || end < start || end == 18446744073709551615ULL)))

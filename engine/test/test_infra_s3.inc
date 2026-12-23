@@ -431,7 +431,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_config_refusals(void) {
                  &cfg, err, sizeof(err), notes));
   CHECK(cfg.profile.eventarc_authentication_production);
   CHECK(cfg.profile.hosting_cache_control_production);
-  CHECK(strcmp(notes, "trace.enabled is not implemented by femu_cli and is ignored\n") == 0);
+  CHECK(strcmp(notes, "trace.enabled is not implemented by fireemu and is ignored\n") == 0);
   femu_config_destroy(&cfg);
 }
 
@@ -505,7 +505,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
       "firebase.json", "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
   CHECK(fb.has_firestore_port && fb.firestore_port == 8080U);
   CHECK(fb.has_ui && fb.has_ui_enabled && fb.ui_enabled);
-  CHECK(strcmp(notes, "emulators.singleProjectMode in firebase.json is not read by femu_cli and is ignored\n") == 0);
+  CHECK(strcmp(notes, "emulators.singleProjectMode in firebase.json is not read by fireemu and is ignored\n") == 0);
   CHECK(fb.has_database && !fb.has_database_port);
 
   CHECK(femu_firebase_json_parse(
@@ -2193,7 +2193,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_edges(void) {
     n = (size_t)snprintf(want, sizeof(want), "emulators.");
     memset(want + n, 'k', len < 200U ? len : 200U);
     n += len < 200U ? len : 200U;
-    snprintf(want + n, sizeof(want) - n, " in firebase.json is not read by femu_cli and is ignored\n");
+    snprintf(want + n, sizeof(want) - n, " in firebase.json is not read by fireemu and is ignored\n");
     CHECK(strcmp(notes, want) == 0);
   }
 }

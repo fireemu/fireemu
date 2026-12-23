@@ -679,7 +679,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     if (remote) CHECK(strcmp(cfg.profile.remote_update_user[0], "test@example.org") == 0);
     if (limits) strcpy(want, "limits.catalog is accepted for forward compatibility and currently has no effect\n");
     else if (scheduler || eventarc || remote || hosting) want[0] = '\0';
-    else snprintf(want, sizeof(want), "%s.%s is not implemented by femu_cli and is ignored\n", k_sections[i], k_known[i]);
+    else snprintf(want, sizeof(want), "%s.%s is not implemented by fireemu and is ignored\n", k_sections[i], k_known[i]);
     if (strcmp(notes, want) != 0) fprintf(stderr, "section %s: %s", k_sections[i], notes);
     CHECK(strcmp(notes, want) == 0);
     femu_config_destroy(&cfg);
@@ -708,7 +708,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
                              "\"firebaseJson\":\"f\"}"),
         false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
     CHECK(strcmp(notes,
-                 "trace.enabled is not implemented by femu_cli and is ignored\n"
+                 "trace.enabled is not implemented by fireemu and is ignored\n"
                  "bind is accepted for forward compatibility and currently has no effect\n"
                  "limits.catalog is accepted for forward compatibility and currently has no effect\n") == 0);
     CHECK(strcmp(cfg.firebase_json, "f") == 0);
@@ -1598,7 +1598,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   char banner[256];
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
   CHECK(strstr(out, banner) != NULL && strstr(strstr(out, banner) + 1, "  profile: ") == NULL);
-  snprintf(want, sizeof(want), "note: %s: daemon.hubPort is not implemented by femu_cli and is ignored\n", strict_cfg);
+  snprintf(want, sizeof(want), "note: %s: daemon.hubPort is not implemented by fireemu and is ignored\n", strict_cfg);
   CHECK(strstr(errout, want) == NULL);
   /* Without a configuration the banner names the strict development profile. */
   const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--owner-stdin", NULL};

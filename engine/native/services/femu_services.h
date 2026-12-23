@@ -536,6 +536,7 @@ typedef struct {
   /* Only the single-threaded server event loop may check and consume this one-time notice. */
   bool fs_lexical_note_pending;
   bool fs_edition_note_pending; /* The next pipeline refused by the Standard edition explains firestore.edition. */
+  bool auth_privacy_note_pending; /* The next createAuthUri hidden by improvedEmailPrivacy explains FirebaseUI/setting. */
   bool fs_cross_project_noted;
 
   /* Storage's note under strict `undeclaredBuckets: "warn"` (reference `daemon.rs` note_undeclared_bucket): where a

@@ -548,7 +548,7 @@ static bool fbj_function_entry(fbj_ctx_t *c, const femu_json_val_t *chosen, cons
     if (femu_slice_eq(key, femu_slice_from_cstr("disallowLegacyRuntimeConfig"))) {
       if (chosen->u.object_val.members[i].value->kind != FEMU_JSON_BOOL)
         return fbj_fail(c, "firebase.json: %s.disallowLegacyRuntimeConfig must be a boolean", label);
-      fbj_note(c, "%s.disallowLegacyRuntimeConfig in firebase.json is not read by femu_cli and is ignored", label);
+      fbj_note(c, "%s.disallowLegacyRuntimeConfig in firebase.json is not read by fireemu and is ignored", label);
       continue;
     }
     bool known = false;
@@ -817,7 +817,7 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
       }
       c->out->has_ui = true;
     } else {
-      fbj_note(c, "emulators.%.*s in firebase.json is not read by femu_cli and is ignored",
+      fbj_note(c, "emulators.%.*s in firebase.json is not read by fireemu and is ignored",
                (int)(key.len > 200U ? 200U : key.len), (const char *)key.ptr);
     }
   }
@@ -1041,7 +1041,7 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
         ok = fbj_fail(&c, "firebase.json: unknown key %.*s", (int)(key.len > 200U ? 200U : key.len), (const char *)key.ptr);
         break;
       }
-      fbj_note(&c, "%.*s in firebase.json is not read by femu_cli and is ignored", (int)(key.len > 200U ? 200U : key.len),
+      fbj_note(&c, "%.*s in firebase.json is not read by fireemu and is ignored", (int)(key.len > 200U ? 200U : key.len),
                (const char *)key.ptr);
     }
   }

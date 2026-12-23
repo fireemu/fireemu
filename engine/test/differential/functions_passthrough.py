@@ -52,7 +52,7 @@ Path("env.json").write_text(json.dumps([os.getenv("MY_FLAG"), os.getenv("OTHER_F
         assert config_row(cli, root, key)["value"] == expected
         start_runner(cli, root, False)
         log = (root / "startup.log").read_text()
-        assert "is not implemented by femu_cli" not in log, log
+        assert "is not implemented by fireemu" not in log, log
         assert log.count("note: strict profile does not inherit") == int(not expected), log
         observed = json.loads((source / "env.json").read_text())
         assert observed == [value, "other" if "OTHER_FLAG" in expected else None, None, "secret" if case["File"] == "secret" else None], (case, observed)

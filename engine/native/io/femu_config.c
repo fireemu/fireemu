@@ -221,7 +221,7 @@ static bool cfg_fail_text(cfg_ctx_t *c, const char *prefix, femu_slice_t text, c
 } while (0)
 
 static void cfg_note_ignored(cfg_ctx_t *c, const char *section, femu_slice_t key) {
-  cfg_note(c, "%s%s%.*s is not implemented by femu_cli and is ignored", section, section[0] != '\0' ? "." : "",
+  cfg_note(c, "%s%s%.*s is not implemented by fireemu and is ignored", section, section[0] != '\0' ? "." : "",
            (int)key.len, (const char *)key.ptr);
 }
 

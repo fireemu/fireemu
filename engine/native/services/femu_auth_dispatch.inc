@@ -2456,6 +2456,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     /* Under improved email privacy the answer reveals nothing about the address (`create_auth_uri`). */
     if (auth_load_project_config(svc).improved_email_privacy) {
+      if (svc->auth_privacy_note_pending) {
+        svc->auth_privacy_note_pending = false;
+        fputs("hint: auth: createAuthUri omitted sign-in methods because auth.improvedEmailPrivacy = true (strict default); "
+              "FirebaseUI and fetchSignInMethodsForEmail require auth.improvedEmailPrivacy = false in fireemu.toml\n",
+              stderr);
+        fflush(stderr);
+      }
       femu_sbuf_t hidden;
       femu_sbuf_init(&hidden, arena, 128U);
       (void)femu_sbuf_puts(&hidden, "{\"kind\":\"identitytoolkit#CreateAuthUriResponse\",\"sessionId\":");

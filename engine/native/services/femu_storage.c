@@ -2425,8 +2425,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
 
     bool do_finalize = false;
     if (response == 5U) {
-      /* An active probe reports progress without appending bytes. */
-      do_finalize = false;
+      /* An active probe finalizes when `bytes STAR/N` matches the received byte count, otherwise reports progress. */
+      do_finalize = femu_storage_probe_finalizes(u->state, has_cr, cr_form == 1U, is_star_zero,
+                                                 has_tot, tot, (uint64_t)u->received, req->body.len);
     } else if (!has_cr || is_star_zero) {
       uint32_t whole = femu_storage_compat_whole(is_star_zero, u->received, req->body.len,
                                                 femu_storage_object_limit(&svc->profile),
@@ -2501,6 +2502,20 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         int rn = snprintf(rng, sizeof(rng), "bytes=0-%zu", last);
         push_extra_hdr(&out_extra_hdrs[*out_extra_hdr_count], out_extra_hdr_count, femu_slice_from_cstr("Range"),
                        femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)rng, femu_storage_format_length(rn, sizeof(rng)))));
+      }
+      femu_slice_t no308 = femu_slice_from_cstr("");
+      if (femu_http1_get_header(req, "x-guploader-no-308", &no308)) {
+        femu_slice_t trimmed = trim_ascii_ws(no308);
+        if (femu_storage_no_308_value(trimmed.ptr, trimmed.len)) {
+          push_extra_hdr(&out_extra_hdrs[*out_extra_hdr_count], out_extra_hdr_count,
+                         femu_slice_from_cstr("X-Http-Status-Code-Override"),
+                         femu_slice_from_cstr("308"));
+          *out_status = 200U;
+          *out_reason = "OK";
+          *out_content_type = NULL;
+          *out_body = femu_slice_from_bytes(NULL, 0U);
+          return true;
+        }
       }
       *out_status = 308U;
       *out_reason = "Resume Incomplete";

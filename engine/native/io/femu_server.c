@@ -2599,7 +2599,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
-  /* Legacy Identity Toolkit methods share the v1 account handlers. */
+  /* Legacy Identity Toolkit v3 methods share the v1 account handlers. */
   femu_http1_req_t legacy;
   if (rest_has_prefix(req->path_raw, "/www.googleapis.com/identitytoolkit/v3/relyingparty/")) {
     static const struct { const char *path; const char *target; } aliases[] = {
@@ -2607,14 +2607,33 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
         {"/www.googleapis.com/identitytoolkit/v3/relyingparty/verifyPassword", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"},
         {"/www.googleapis.com/identitytoolkit/v3/relyingparty/getAccountInfo", "/identitytoolkit.googleapis.com/v1/accounts:lookup"},
         {"/www.googleapis.com/identitytoolkit/v3/relyingparty/verifyCustomToken", "/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/resetPassword", "/identitytoolkit.googleapis.com/v1/accounts:resetPassword"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/emailLinkSignin", "/identitytoolkit.googleapis.com/v1/accounts:signInWithEmailLink"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/getOobConfirmationCode", "/identitytoolkit.googleapis.com/v1/accounts:sendOobCode"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/setAccountInfo", "/identitytoolkit.googleapis.com/v1/accounts:update"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/deleteAccount", "/identitytoolkit.googleapis.com/v1/accounts:delete"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/createAuthUri", "/identitytoolkit.googleapis.com/v1/accounts:createAuthUri"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/verifyAssertion", "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/sendVerificationCode", "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/verifyPhoneNumber", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPhoneNumber"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/downloadAccount", "/identitytoolkit.googleapis.com/v1/accounts:batchGet"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/uploadAccount", "/identitytoolkit.googleapis.com/v1/accounts:batchCreate"},
     };
+    bool matched = false;
     for (size_t i = 0U; i < sizeof(aliases) / sizeof(aliases[0]); ++i) {
       if (femu_slice_eq(req->path_raw, femu_slice_from_cstr(aliases[i].path))) {
         legacy = *req;
         legacy.path_raw = femu_slice_from_cstr(aliases[i].target);
         req = &legacy;
+        matched = true;
         break;
       }
+    }
+    if (!matched) {
+      send_http1_json(srv, c, 501U, "Not Implemented",
+                      "{\"error\":{\"code\":501,\"message\":\"Unsupported legacy identitytoolkit v3 relyingparty route\",\"status\":\"UNIMPLEMENTED\"}}",
+                      ka);
+      return;
     }
   }
   femu_rest_path_t rp;

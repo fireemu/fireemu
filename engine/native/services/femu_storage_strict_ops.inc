@@ -156,8 +156,8 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
   se_list_filter_t filter;
   memset(&filter, 0, sizeof(filter));
   filter.prefix = prefix;
-  filter.has_start = c->strict && se_list_param(q, "startOffset", &filter.start);
-  filter.has_end = c->strict && se_list_param(q, "endOffset", &filter.end);
+  filter.has_start = c->strict && se_list_param(q, "startOffset", &filter.start) && filter.start.len > 0U;
+  filter.has_end = c->strict && se_list_param(q, "endOffset", &filter.end) && filter.end.len > 0U;
   femu_st_glob_t glob;
   if (pattern.len > 0U) {
     if (!femu_st_glob_compile(pattern, c->arena, &glob)) return se_oom(c);
@@ -2117,6 +2117,14 @@ static bool se_gcs_incomplete(se_ctx_t *c, femu_storage_upload_t *u) {
       se_hdr_out(c, "x-range-md5", se_fmt(c, "%.*s", 32, (const char *)hex));
     }
   }
+  femu_slice_t no308;
+  if (se_hdr(c, "x-guploader-no-308", &no308)) {
+    femu_slice_t trimmed = trim_ascii_ws(no308);
+    if (femu_storage_no_308_value(trimmed.ptr, trimmed.len)) {
+      se_hdr_out(c, "x-http-status-code-override", femu_slice_from_cstr("308"));
+      return se_reply(c, 200U, SE_CT_PLAIN, femu_slice_from_bytes(NULL, 0U));
+    }
+  }
   return se_reply(c, 308U, SE_CT_PLAIN, femu_slice_from_bytes(NULL, 0U));
 }
 
@@ -2152,8 +2160,11 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     return se_gcs_err(c, 400U, text, "invalid");
   }
   /* A cancelled session answers 499 to a status query and to a chunk alike (recorded); only a finalized session has
-   * an object to report, and a chunk sent into any other ended session is the bare 400. */
-  bool status_check = has_range && (probe || star_zero);
+   * an object to report, and a chunk sent into any other ended session is the bare 400. An empty-body `bytes STAR/N`
+   * probe whose total matches `u->received` finalizes an active session (used by Go's resumable client). */
+  bool probe_finalize = femu_storage_probe_finalizes(u->state, has_range, probe, star_zero, has_total, total,
+                                                     (uint64_t)u->received, c->req->body.len);
+  bool status_check = has_range && (probe || star_zero) && !probe_finalize;
   uint32_t phase = femu_storage_json_phase(u->state, status_check, own_bucket);
   if (phase == 499U) return se_session_cancelled(c, u);
   if (phase == 400U || phase == 404U) return se_plain_status(c, (uint16_t)phase);
@@ -2168,7 +2179,9 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   if (phase == 308U) return se_gcs_incomplete(c, u);
   uint64_t width;
-  uint32_t span = femu_storage_chunk_span(ranged, start, end, c->req->body.len, has_total, total, &width);
+  uint32_t span = probe_finalize
+                      ? 0U
+                      : femu_storage_chunk_span(ranged, start, end, c->req->body.len, has_total, total, &width);
   if (span == 1U) {
     return se_gcs_err(c, 400U, se_fmt(c, "Content-Range spans %" PRIu64 " bytes but the body has %zu",
                                     width, c->req->body.len), "invalid");
@@ -2180,7 +2193,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     has_total = true;
     total = (uint64_t)c->req->body.len;
   }
-  if (start > (uint64_t)u->received) {
+  if (!probe_finalize && start > (uint64_t)u->received) {
     return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
   }
   femu_slice_t size_mismatch = femu_slice_from_cstr("upload size mismatch");
@@ -2196,7 +2209,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     u->has_declared_total = true;
     u->declared_total = total;
   }
-  bool finalize = femu_storage_end_upload(has_range, open_ended, has_total, end, total);
+  bool finalize = probe_finalize || femu_storage_end_upload(has_range, open_ended, has_total, end, total);
   /* Retries may cover retained bytes. Only the unseen suffix can affect the object or its digests. */
   size_t overlap = (size_t)femu_storage_replay_prefix((uint64_t)u->received, start, (uint64_t)c->req->body.len);
   femu_slice_t chunk = femu_slice_from_bytes(NULL, 0U);

@@ -1413,8 +1413,9 @@ static bool up_validate_database_rules(up_owned_t *o) {
     bool ok = text && femu_rtdb_db_load_rules(tmp, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
     if (!ok) {
       fputs("error: Failed to load initial Realtime Database rules:\n", stderr);
+      size_t trimmed = detail != NULL ? cli_trim_trailing_newlines((const uint8_t *)detail, len) : 0U;
       size_t precision;
-      uint32_t reason = cli_rule_diagnostic(detail != NULL, text != NULL, len, INT_MAX, &precision);
+      uint32_t reason = cli_rule_diagnostic(detail != NULL, text != NULL, trimmed, INT_MAX, &precision);
       const char *message = reason == CLI_RULE_DETAIL ? detail :
                             reason == CLI_RULE_LOAD_FAILURE ? "cannot load rules" : "cannot read rules file";
       femu_diagnostic_line("%s:%.*s", path, (int)precision, message);
@@ -1444,8 +1445,9 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
               femu_rtdb_server_load_startup_rules(database, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
     if (!ok) {
       fputs("error: Failed to load initial Realtime Database rules:\n", stderr);
+      size_t trimmed = detail != NULL ? cli_trim_trailing_newlines((const uint8_t *)detail, len) : 0U;
       size_t precision;
-      uint32_t reason = cli_rule_diagnostic(detail != NULL, text != NULL, len, INT_MAX, &precision);
+      uint32_t reason = cli_rule_diagnostic(detail != NULL, text != NULL, trimmed, INT_MAX, &precision);
       const char *message = reason == CLI_RULE_DETAIL ? detail :
                             reason == CLI_RULE_LOAD_FAILURE ? "cannot load rules" : "cannot read rules file";
       femu_diagnostic_line("%s:%.*s", path, (int)precision, message);
@@ -2609,6 +2611,7 @@ static int cmd_up(int argc, char **argv) {
   srv.services.fs_text_indexes = owned->text_indexes;
   srv.services.fs_lexical_note_pending = true;
   srv.services.fs_edition_note_pending = !log_quiet;
+  srv.services.auth_privacy_note_pending = !log_quiet;
   srv.functions_clock_note_pending = !log_quiet;
   srv.services.fs_sample_seed_set = cfg.has_functions_seed;
   srv.services.fs_sample_seed = cfg.functions_seed;

@@ -62,6 +62,24 @@ static inline bool cli_rule_span(bool owned, size_t count, size_t capacity, _out
 #define CLI_RULE_LOAD_FAILURE 1U
 #define CLI_RULE_DETAIL 2U
 
+/* Strip trailing CR/LF from a parser diagnostic so control-character escaping does not print literal \x0a. */
+static inline size_t cli_trim_trailing_newlines(_array const uint8_t *text, size_t len)
+  _requires(len <= text._length)
+  _ensures(return <= len)
+  _ensures(return > 0 ==> (text[return - 1] != 10 && text[return - 1] != 13))
+  _ensures(_forall(size_t i, (return <= i && i < len) ==> (text[i] == 10 || text[i] == 13)))
+{
+  size_t n = len;
+  while (n > 0U && (text[n - 1U] == 10U || text[n - 1U] == 13U))
+    _invariant(n <= len)
+    _invariant(_forall(size_t i, (n <= i && i < len) ==> (text[i] == 10 || text[i] == 13)))
+    _decreases(n)
+  {
+    n--;
+  }
+  return n;
+}
+
 /* A detailed parser diagnostic wins over the generic read or load message. Bound the printf precision before narrowing. */
 static inline uint32_t cli_rule_diagnostic(bool detail, bool loaded, size_t len, size_t limit, _out size_t *precision)
   _requires(limit >= 64)

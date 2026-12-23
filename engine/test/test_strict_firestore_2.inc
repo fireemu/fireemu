@@ -108,7 +108,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void
   /* Every other section is named once, in key order. */
   notes[0] = '\0';
   CHECK(sf2_parse("{\"storage\":{\"rules\":\"s\"},\"emulators\":{},\"hosting\":{},\"extensions\":{}}", "/w", &fb, notes, err, sizeof(err)));
-  CHECK(strcmp(notes, "extensions in firebase.json is not read by femu_cli and is ignored\n") == 0);
+  CHECK(strcmp(notes, "extensions in firebase.json is not read by fireemu and is ignored\n") == 0);
   CHECK(strcmp(fb.hosting_reason, "hosting.public must be a string") == 0 && !fb.has_hosting);
   CHECK(fb.storage_count == 1U && fb.storage[0].target[0] == '\0' && strcmp(fb.storage[0].rules, "/w/s") == 0);
 
@@ -1334,7 +1334,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_edges(void)
       notes[0] = '\0';
       snprintf(doc, sizeof(doc), "{\"%s\":1}", key);
       CHECK(sf2_parse(doc, "/w", &fb, notes, err, sizeof(err)));
-      snprintf(want, sizeof(want), "%.*s in firebase.json is not read by femu_cli and is ignored\n",
+      snprintf(want, sizeof(want), "%.*s in firebase.json is not read by fireemu and is ignored\n",
                (int)(len > 200U ? 200U : len), key);
       CHECK(strcmp(notes, want) == 0);
     }

@@ -2,6 +2,7 @@
 #include "femu_version.h"
 #include "femu_cli_init.h"
 #include "femu_cli_exec.h"
+#include "femu_firebase_json.h"
 #include "femu_firebase_json_decide.h"
 #include "femu_cli_init_rules.h"
 #include "femu_cli_ops_rules.h"
@@ -2129,11 +2130,28 @@ int femu_cli_init(int argc, char **argv) {
     }
     if (errno != ENOENT) { io_error("inspect", "fireemu.json"); goto done; }
     if (wizard(&o, &line, &answer)) goto done;
+    bool non_loopback_only = false;
     if (o.firebase) {
       source = join(cwd, o.firebase);
       if (!source) goto oom;
-      char *plan[] = {argv[0], "up", "--plan", "--firebase-json", source, NULL};
-      if (validate(source) || femu_cli_exec(5, plan, true)) goto done;
+      if (validate(source)) goto done;
+      femu_firebase_json_t fb_strict, fb_relaxed;
+      char fb_err[512] = {0};
+      bool strict_ok = femu_firebase_json_load_network(source, false, &fb_strict, NULL, NULL, fb_err, sizeof(fb_err));
+      if (strict_ok) {
+        free(fb_strict.databases);
+        char *plan[] = {argv[0], "up", "--plan", "--firebase-json", source, NULL};
+        if (femu_cli_exec(5, plan, true)) goto done;
+      } else {
+        char relaxed_err[512] = {0};
+        if (femu_firebase_json_load_network(source, true, &fb_relaxed, NULL, NULL, relaxed_err, sizeof(relaxed_err))) {
+          free(fb_relaxed.databases);
+          non_loopback_only = true;
+        } else {
+          char *plan[] = {argv[0], "up", "--plan", "--firebase-json", source, NULL};
+          if (femu_cli_exec(5, plan, true)) goto done;
+        }
+      }
       quoted = quoted_path(o.firebase);
       if (!quoted) goto oom;
     }
@@ -2145,12 +2163,22 @@ int femu_cli_init(int argc, char **argv) {
     snprintf(document, size, "#:schema " FEMU_INIT_SCHEMA_URL "\nschemaVersion = 1\nprofile = \"%s\"\n%s%s%sfirestore.apiMode = \"native\"\nfirestore.edition = \"standard\"\n",
              o.profile ? o.profile : "strict", quoted ? "firebaseJson = " : "", quoted ? quoted : "", quoted ? "\n" : "");
     if (publish(dest, document, o.force, quoted)) goto done;
-  }
-  if (o.reference) {
+    if (o.reference) {
+      if (publish(ref, json ? reference_jsonc : reference_toml, o.force, NULL)) goto done;
+      printf("created %s\n", ref);
+    }
+    printf("created %s\n", dest);
+    if (non_loopback_only) {
+      puts("note: firebase.json sets a non-loopback emulator host (such as 0.0.0.0); fireemu keeps loopback-only binding by default");
+      printf("next: set network.allowNonLoopbackHosts = true in %s (to expose emulators) or change emulators.*.host in %s to 127.0.0.1, then run fireemu up --plan\n",
+             json ? "fireemu.json" : "fireemu.toml", o.firebase);
+      rc = 0;
+      goto done;
+    }
+  } else if (o.reference) {
     if (publish(ref, json ? reference_jsonc : reference_toml, o.force, NULL)) goto done;
     printf("created %s\n", ref);
   }
-  if (!only) printf("created %s\n", dest);
   char *plan[] = {argv[0], "up", "--plan", NULL};
   if (femu_cli_exec(3, plan, true)) goto done;
   puts("ok configuration: up --plan passed");
