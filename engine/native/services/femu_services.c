@@ -4232,6 +4232,12 @@ static void fs_rules_log_denial(const femu_services_t *svc,
   fflush(stderr);
 }
 
+static inline femu_i128_t femu_fs_rules_request_time(const femu_services_t *svc, femu_i128_t now_ns) {
+  if (svc->profile.kind != FEMU_PROFILE_EMULATOR) return now_ns;
+  femu_timestamp_t ts = femu_services_i128_to_ts(now_ns);
+  return femu_i128_from_sec_nanos(ts.seconds, femu_fs_request_nanos((uint32_t)ts.nanos, true));
+}
+
 static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
                                                   const femu_doc_path_view_t *vw,
                                                   femu_cel_method_t method,
@@ -4297,13 +4303,7 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   ereq.method = method;
   ereq.path_segs = segs;
   ereq.path_seg_count = scnt;
-#define FEMU_FS_RULES_REQUEST_TIME(svc_ptr, now_ns)                                                          \
-  ((svc_ptr)->profile.kind == FEMU_PROFILE_EMULATOR                                                          \
-       ? femu_i128_from_sec_nanos(femu_services_i128_to_ts(now_ns).seconds,                                  \
-                                  femu_fs_request_nanos((uint32_t)femu_services_i128_to_ts(now_ns).nanos, true)) \
-       : (now_ns))
-
-  ereq.request_time = FEMU_FS_RULES_REQUEST_TIME(svc, now);
+  ereq.request_time = femu_fs_rules_request_time(svc, now);
   if (auth != NULL) ereq.auth = *auth;
   ereq.has_existing_resource = (resources & 1U) != 0U;
   ereq.existing_resource = ereq.has_existing_resource ? &ex_res : NULL;

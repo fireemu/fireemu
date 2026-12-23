@@ -1095,11 +1095,25 @@ static FEMU_TEST_NOINLINE void test_world_clone_max_worlds(void) {
   CHECK(femu_worlds_effective_max(FEMU_WORLDS_HARD_MAX) == FEMU_WORLDS_HARD_MAX);
   CHECK(femu_worlds_effective_max(FEMU_WORLDS_HARD_MAX + 500U) == FEMU_WORLDS_HARD_MAX);
 
-  /* Lower custom cap (2): third world returns 429 mentioning daemon.maxWorlds / FIREEMU_MAX_WORLDS. */
+  /* Minimum custom cap (1): exercises cap==1 turn_row guard, 429 on 2nd, delete and recreate. */
   femu_server_config_t cfg;
   s3_config(&cfg, false, false);
-  cfg.max_worlds = 2U;
+  cfg.max_worlds = 1U;
   femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  wc_world_t solo = wc_create(&srv, "{\"name\":\"solo\"}");
+  CHECK(femu_worlds_live(&srv) == 1U);
+  (void)femu_server_step(&srv, 0);
+  wc_ctl(&srv, &srv, "POST", "/v1/worlds", NULL, 429U, "daemon.maxWorlds");
+  wc_delete(&srv, &solo);
+  wc_world_t solo2 = wc_create(&srv, "{\"name\":\"solo2\"}");
+  CHECK(femu_worlds_live(&srv) == 1U);
+  wc_delete(&srv, &solo2);
+  femu_server_destroy(&srv);
+
+  /* Lower custom cap (2): third world returns 429 mentioning daemon.maxWorlds / FIREEMU_MAX_WORLDS. */
+  s3_config(&cfg, false, false);
+  cfg.max_worlds = 2U;
   CHECK(femu_server_init(&srv, &cfg));
   wc_world_t a = wc_create(&srv, "{\"name\":\"a\"}");
   wc_world_t b = wc_create(&srv, "{\"name\":\"b\"}");

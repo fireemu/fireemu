@@ -550,7 +550,7 @@ This export covers Auth users and password credentials, Firestore documents, Sto
 
 ## Cloning a seeded world via HTTP (`/v1/worlds`)
 
-Non-JavaScript test suites (Go, Python, Rust, etc.) can clone a seeded daemon directly through the control API using the daemon's `X-Fireemu-Control-Token` header:
+Non-JavaScript test suites (Go, Python, Rust, etc.) can clone a seeded daemon directly through the control API using the parent daemon's `Authorization: Bearer <controlToken>` header (each created clone returns its own `controlToken` for control calls against that clone):
 
 - `POST /v1/worlds` — creates a copy-on-write clone of the daemon's current state (Firestore, Auth, Storage, Realtime Database, Pub/Sub, and Security Rules) on fresh loopback ports and returns `{ id, endpoints, environment, controlToken }`. When the parent daemon runs Functions, pass `{ "functions": "none" }` to clone data without Functions; otherwise Functions-enabled parents reject cloning with HTTP 409.
 - `GET /v1/worlds` — lists active clone IDs on the daemon.
@@ -558,6 +558,6 @@ Non-JavaScript test suites (Go, Python, Rust, etc.) can clone a seeded daemon di
 
 Notes when driving `/v1/worlds` directly over HTTP:
 
-- The clone source is always the daemon itself (`parent` is not a request field; cloning a clone returns HTTP 409). One daemon holds up to 32 active clones by default (configurable from 1 to 1024 via `daemon.maxWorlds` in `fireemu.toml` or `FIREEMU_MAX_WORLDS`; HTTP 429 above the limit or near `RLIMIT_NOFILE`).
-- The JavaScript `fireemu/testing` helper automatically captures a baseline snapshot right after `POST /v1/worlds` so `clone.reset()` / `clone.resetState()` restores the clone to its creation state. Calling the raw `POST /v1/sessions/default:reset` endpoint on a clone clears the clone to empty state and drops its snapshots; for direct HTTP callers, either capture a named snapshot after creation or dispose and create a fresh clone per test.
+- The clone source is always the daemon itself (`parent` is not a request field; cloning a clone returns HTTP 409). One daemon holds up to 32 active clones by default (configurable from 1 to 1024 via `daemon.maxWorlds` in `fireemu.toml` or `FIREEMU_MAX_WORLDS`; HTTP 429 above the limit or near `RLIMIT_NOFILE`). Each active clone allocates its own connection pool (~3 MB at default `daemon.maxConnections` when Database and Pub/Sub are enabled), so size `daemon.maxWorlds` and `daemon.maxConnections` according to host RAM.
+- The JavaScript `fireemu/testing` helper automatically captures a baseline snapshot right after `POST /v1/worlds` so `clone.reset()` / `clone.resetState()` restores the clone to its creation state. Calling the raw `POST /v1/sessions/default/reset` endpoint on a clone clears the clone to empty state and drops its snapshots; for direct HTTP callers, either capture a named snapshot after creation or dispose and create a fresh clone per test.
 - Clones share the parent daemon's single event loop. For CPU-heavy queries running concurrently across many workers, start separate daemons (`createTestWorld()` / `withTestWorld()` or separate `fireemu up` processes) instead of sharing one daemon.

@@ -1,7 +1,7 @@
 """Anonymous credential fallback for Firebase Admin / Google Cloud clients inside fireemu runners.
 
-The daemon sets `GOOGLE_APPLICATION_CREDENTIALS` to a non-existent `no-credentials.json` inside
-an empty sandbox directory so no function can pick up ambient host credentials or talk to real
+The daemon sets `GOOGLE_APPLICATION_CREDENTIALS` to a non-existent or empty `{}` `no-credentials.json`
+sentinel inside an empty sandbox directory so no function can pick up ambient host credentials or talk to real
 Google APIs. Unlike the Node Admin SDK, Python's `firebase_admin.firestore.client()` calls
 `google.auth.default()` even when `FIRESTORE_EMULATOR_HOST` is set, raising
 `DefaultCredentialsError`.
@@ -29,10 +29,15 @@ _EMULATOR_HOST_VARS = (
 
 def _is_empty_sentinel_file(path: str) -> bool:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read(64).strip() in ("", "{}")
-    except OSError:
+        with open(path, "rb") as f:
+            raw = f.read(65)
+    except FileNotFoundError:
         return True
+    except OSError:
+        return False
+    if len(raw) > 64:
+        return False
+    return raw.strip() in (b"", b"{}")
 
 
 def _should_install(environ: Mapping[str, str]) -> bool:

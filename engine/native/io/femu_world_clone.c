@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#include <dirent.h>
 #include <sys/resource.h>
 #endif
 
@@ -90,7 +91,7 @@ void femu_worlds_turn_end(femu_server_t *root) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return;
   size_t start = set->next_turn;
-  set->next_turn = femu_world_turn_row(start, 1U, set->cap);
+  set->next_turn = set->cap > 1U ? femu_world_turn_row(start, 1U, set->cap) : 0U;
   for (size_t k = 0U; k < set->cap; k++) {
     size_t i = femu_world_turn_row(start, k, set->cap);
     world_row_t *row = &set->rows[i];
@@ -143,13 +144,32 @@ static uint64_t descriptor_limit(void) {
 #endif
 }
 
+#if !defined(_WIN32) && (defined(__linux__) || defined(__APPLE__))
+#if defined(__linux__)
+#define WORLD_FD_DIR "/proc/self/fd"
+#else
+#define WORLD_FD_DIR "/dev/fd"
+#endif
+static bool descriptors_open_dir(const char *path, uint64_t *out) {
+  DIR *dir = opendir(path);
+  if (dir == NULL) return false;
+  uint64_t open = 0U;
+  const struct dirent *ent;
+  while ((ent = readdir(dir)) != NULL) open += (uint64_t)(ent->d_name[0] != '.');
+  closedir(dir);
+  *out = open > 0U ? open - 1U : 0U; /* Exclude the descriptor opened by opendir itself. */
+  return true;
+}
+#endif
+
 static uint64_t descriptors_open(uint64_t limit) {
   uint64_t open = 0U;
 #ifndef _WIN32
-  int last = limit < WORLD_DESCRIPTOR_SCAN ? (int)limit : (int)WORLD_DESCRIPTOR_SCAN;
-  for (int fd = 0; fd < last; fd++) {
-    if (fcntl(fd, F_GETFD) != -1) open++;
-  }
+#ifdef WORLD_FD_DIR
+  if (descriptors_open_dir(WORLD_FD_DIR, &open)) return open;
+#endif
+  uint64_t cap = limit < WORLD_DESCRIPTOR_SCAN ? limit : WORLD_DESCRIPTOR_SCAN;
+  for (uint64_t fd = 0U; fd < cap; fd++) open += (uint64_t)(fcntl((int)fd, F_GETFD) != -1);
 #else
   (void)limit;
 #endif

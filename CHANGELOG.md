@@ -8,6 +8,22 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-23
+
+### Added
+
+- **Configurable cloned test worlds cap**: add `daemon.maxWorlds` (and `FIREEMU_MAX_WORLDS`, default `32`, configurable from `1` to `1024`) with dynamic world-set allocation and exact `/proc/self/fd` (`/dev/fd` on macOS) open-descriptor counting so machines can tune concurrent CoW clones to their workload and RAM.
+- **Release ASan+UBSan gate**: run `test-asan` in `.github/workflows/release.yml` as a required prerequisite of `publish`.
+- **Formal verification (C-with-PAL / F\*)**: add unbounded C-with-PAL proofs for `write_2digits`, `femu_bytes_cmp` / `femu_bytes_cmp_prefix` (against `FemuOrderSpec.lex_cmp`), B-tree leaf/internal search (`femu_btree_search.h`), arbitrary-length stable bottom-up merge sort (`femu_rtbdata_merge_sort.h` + `FemuMergeSortSpec.theorem_spec_sort`), full capacity-256 timer heap pop (`femu_timer_pop.h` + `FemuTimerHeap`), and `femu_worlds_effective_max`.
+
+### Fixed
+
+- **Python Functions runner**: accept an existing empty `{}` `no-credentials.json` sandbox sentinel (in addition to a missing file) when installing the anonymous credentials fallback, while rejecting padded real credentials, non-UTF-8 files, and directories.
+- **Firestore & CLI**: align `emulator`-profile Firestore Security Rules `request.time` millisecond truncation across all Firestore evaluation paths (while keeping Storage Rules nanosecond precision), and skip `firebase.json` Firestore database/rules/index declarations when the Firestore listener is disabled (`bound_firestore_port == 0`).
+- **Functions diagnostics**: warn on `stderr` at startup when v2 Realtime Database triggers target a non-`us-central1` region, emit a per-runtime one-time `stderr` hint naming `functions.maxGlobalConcurrency` when concurrency saturates, and report terminal event/task trigger failures to `stderr` with control-character sanitization.
+- **Sanitizer & compiler portability**: eliminate clang 18 UBSan `NULL + 0` pointer arithmetic in Storage header trimming (`trim_ascii_ws`) and Pub/Sub scope restore commit (`release_retired_items`), and resolve remaining `gcc -Werror` warnings in `test_main`.
+- **Documentation**: document single-event-loop contention (`world.clone()` vs `createTestWorld()`) and `daemon.maxWorlds` / `FIREEMU_MAX_WORLDS` across all 6 site locales, and document the HTTP `/v1/worlds` control API (`Authorization: Bearer <controlToken>`, `POST /v1/sessions/default/reset`) in `docs/test-worlds.md`.
+
 ## [1.0.2] - 2026-12-23
 
 ### Added

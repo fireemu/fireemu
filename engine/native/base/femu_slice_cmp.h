@@ -8,8 +8,9 @@
 #include "pal.h"
 
 /* Arbitrary-length unsigned byte lexicographical comparison matching `FemuOrderSpec.lex_cmp`.
- * Trust boundary: in normal C builds (`#ifndef C2PULSE`), `femu_bytes_cmp_prefix` delegates to
- * ISO C11 `memcmp` (7.24.4.1), assuming its sign matches unsigned byte-wise lexicographical order. */
+ * Proves the pure C-with-PAL reference implementation (`femu_bytes_cmp_prefix` / `femu_bytes_cmp`).
+ * The shipped `femu_slice_cmp` fast path in `femu_slice.h` uses ISO C11 `memcmp` (7.24.4.1) for the
+ * shared prefix under the assumption that its sign matches unsigned byte-wise lexicographical order. */
 _include_pulse(FemuSliceOrder,
   let ord_to_int (o: FemuOrderSpec.ord) : int =
     match o with

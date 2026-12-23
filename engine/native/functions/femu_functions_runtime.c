@@ -403,6 +403,7 @@ struct femu_fn_runtime {
   uint32_t task_tombstone_count;
   size_t task_tombstone_bytes;
   bool task_tombstone_failed;
+  bool warned_concurrency;
 
   /* Supervised Node.js worker child & non-blocking stdio pipes */
   pid_t worker_pid;
@@ -1873,9 +1874,16 @@ static bool rt_complete_attempt_inner(femu_fn_runtime_t *rt, bool sweep, femu_fn
   if ((plan & 2U) != 0U) {
     rt_ui_record_invocation(rt, &invocation, true, (plan & 4U) != 0U);
   }
-  if (!ok && terminal && completing[0] != '\0') {
-    fprintf(stderr, "error: function %s failed: %s\n", completing,
-            history_error ? history_error : (failure ? failure : "invocation failed"));
+  if (!ok && terminal && invocation.function[0] != '\0') {
+    const char *raw_msg = history_error ? history_error : (failure ? failure : "invocation failed");
+    char clean_msg[256];
+    size_t j = 0U;
+    for (size_t i = 0U; raw_msg[i] != '\0' && j + 1U < sizeof(clean_msg); i++) {
+      unsigned char ch = (unsigned char)raw_msg[i];
+      clean_msg[j++] = (ch < 0x20U || ch == 0x7FU) ? ' ' : (char)ch;
+    }
+    clean_msg[j] = '\0';
+    fprintf(stderr, "error: function %s failed: %s\n", invocation.function, clean_msg);
   }
   if ((plan & 8U) != 0U) {
     uint64_t delay = femu_fn_rt_delay_until(rec->next_due_ms, task_now);

@@ -268,7 +268,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
   ereq.method = method;
   ereq.path_segs = path_segs;
   ereq.path_seg_count = path_seg_count;
-  ereq.request_time = FEMU_FS_RULES_REQUEST_TIME(svc, now);
+  ereq.request_time = now;
   if (auth != NULL) ereq.auth = *auth;
   ereq.has_existing_resource = has_existing_res;
   ereq.existing_resource = existing_res;

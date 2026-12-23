@@ -72,6 +72,39 @@ class CredentialsFallbackTest(unittest.TestCase):
                     }
                 )
             )
+            # Leading whitespace > 64 bytes followed by real credentials must NOT be treated as sentinel.
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write(" " * 80 + '{"type": "service_account"}')
+            self.assertFalse(
+                credentials._should_install(
+                    {
+                        "GOOGLE_APPLICATION_CREDENTIALS": sentinel,
+                        "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+                    }
+                )
+            )
+            # Non-UTF-8 bytes must return False without raising UnicodeDecodeError.
+            with open(sentinel, "wb") as f:
+                f.write(b"\xff\xfe\x00\x01")
+            self.assertFalse(
+                credentials._should_install(
+                    {
+                        "GOOGLE_APPLICATION_CREDENTIALS": sentinel,
+                        "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+                    }
+                )
+            )
+            # Directory at sentinel path must return False.
+            os.remove(sentinel)
+            os.mkdir(sentinel)
+            self.assertFalse(
+                credentials._should_install(
+                    {
+                        "GOOGLE_APPLICATION_CREDENTIALS": sentinel,
+                        "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+                    }
+                )
+            )
 
     def test_install_patches_google_auth_default_to_return_anonymous_credentials(self):
         fake_auth = types.ModuleType("google.auth")
