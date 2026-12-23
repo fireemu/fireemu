@@ -159,4 +159,78 @@ void main() {
       }
     }
   });
+
+  test('profile option and clone() lifecycle', () async {
+    if (Platform.isWindows) return;
+
+    final calls = <String>[];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((req) async {
+      calls.add('${req.method} ${req.uri.path}');
+      await utf8.decoder.bind(req).join();
+      if (req.method == 'POST' && req.uri.path == '/v1/worlds') {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({
+            'id': 'clone-1',
+            'controlToken': 'clone-token',
+            'endpoints': {'control': '127.0.0.1:${server.port}'},
+            'environment': {'FIRESTORE_EMULATOR_HOST': '127.0.0.1:28083'},
+          }));
+      } else {
+        req.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write('{"ok":true}');
+      }
+      await req.response.close();
+    });
+
+    final tmpDir = await Directory.systemTemp.createTemp('fireemu-dart-clone-');
+    try {
+      final mockBin = File('${tmpDir.path}/fireemu');
+      final argsFile = File('${tmpDir.path}/args.txt');
+      final descJson = '{"schemaVersion":1,"pid":999999,"projectId":"demo-dart",'
+          '"controlUrl":"http://127.0.0.1:${server.port}",'
+          '"controlToken":"mock-token","environment":{}}';
+      await mockBin.writeAsString(
+        '#!/bin/sh\n'
+        'ready=""\n'
+        'printf \'%s\\n\' "\$@" > "${argsFile.path}"\n'
+        'while [ \$# -gt 0 ]; do\n'
+        '  if [ "\$1" = "--ready-file" ]; then ready="\$2"; shift 2; continue; fi\n'
+        '  shift\n'
+        'done\n'
+        'printf \'%s\' \'$descJson\' > "\$ready"\n'
+        'cat >/dev/null\n',
+      );
+      await Process.run('chmod', ['+x', mockBin.path]);
+
+      await withTestWorld(
+        (world) async {
+          final clone = await world.clone(functions: 'none');
+          expect(clone.cloneId, equals('clone-1'));
+          expect(clone.endpoints['firestore']?.port, equals(28083));
+          await clone.dispose();
+        },
+        options: TestWorldOptions(
+          binaryPath: mockBin.path,
+          services: const ['firestore'],
+          noConfigDiscovery: true,
+          profile: 'emulator',
+        ),
+      );
+
+      final passedArgs = await argsFile.readAsString();
+      expect(passedArgs, contains('--profile\nemulator'));
+      expect(calls, contains('POST /v1/worlds'));
+      expect(calls, contains('DELETE /v1/worlds/clone-1'));
+    } finally {
+      await server.close(force: true);
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    }
+  });
 }
