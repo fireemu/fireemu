@@ -328,8 +328,10 @@ static FEMU_TEST_NOINLINE void test_mut_auth_emulator_routes(void) {
   };
   for (size_t i = 0U; i < sizeof(kListed) / sizeof(kListed[0]); i++) {
     CHECK(mauth_req(m, false, "GET", kListed[i], "") == 200U);
-    CHECK(mauth_array_len(m, "verificationCodes") == 2U);
-    CHECK(mauth_has(m, "+15555550101") && mauth_has(m, "+15555550102"));
+    bool tenant = i == 2U;
+    CHECK(mauth_array_len(m, "verificationCodes") == (tenant ? 0U : 2U));
+    CHECK(mauth_has(m, "+15555550101") == !tenant);
+    CHECK(mauth_has(m, "+15555550102") == !tenant);
     CHECK(!mauth_has(m, "+15555550199"));
   }
   CHECK(mauth_req(m, false, "GET", "/emulator/v1/projects/p/oobCodes", "") == 200U);
@@ -356,7 +358,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_emulator_routes(void) {
   CHECK(mauth_has(m, "\"recordsCount\":\"1\""));
   CHECK(mauth_req(m, false, "DELETE", "/emulator/v1/projects/p/tenants/t/accounts", "") == 200U);
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{}") == 200U);
-  CHECK(mauth_has(m, "\"recordsCount\":\"0\""));
+  CHECK(mauth_has(m, "\"recordsCount\":\"1\""));
   mauth_close(m);
 }
 

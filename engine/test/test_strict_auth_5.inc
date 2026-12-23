@@ -478,7 +478,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_query_sorted(void) {
         "\"description\":\"Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), \\\"NOT_A_FIELD\\\"\"}]}]}}"));
     CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"sortBy\":7}"), "INVALID_ARGUMENT : invalid sortBy"));
     CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"order\":\"UP\"}"), "INVALID_ARGUMENT : invalid order"));
-    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"order\":1}"), "INVALID_ARGUMENT : invalid order"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"order\":1}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"order\":3}"), "INVALID_ARGUMENT : invalid order"));
     /* The count alone: of the matching accounts, and it takes no page. */
     CHECK(sa5_query(&e, "{\"returnUserInfo\":false}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"5\"}"));
     CHECK(sa5_query(&e, "{\"returnUserInfo\":false,\"expression\":[{\"userId\":\"q2\"}]}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"1\"}"));

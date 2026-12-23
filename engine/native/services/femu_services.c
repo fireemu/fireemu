@@ -107,6 +107,8 @@ femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now)
 #include <inttypes.h>
 #include <math.h>
 #include <stdatomic.h>
+#include "femu_fs_managed_values.h"
+#include "femu_fs_listen_policy.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4341,7 +4343,8 @@ static const char *fs_precond_message(femu_svc_err_t err, femu_slice_t doc_name,
 static const char *fs_doc_not_found_msg(femu_arena_t *arena, femu_slice_t doc_name);
 
 static femu_svc_err_t fs_rest_write_precond_refusal(femu_services_t *svc, femu_svc_err_t error, femu_slice_t doc_name,
-                                                   bool document_route, femu_arena_t *arena) {
+                                                   bool document_route, femu_timestamp_t stored, femu_timestamp_t required,
+                                                   femu_arena_t *arena) {
   const char *message;
   uint32_t kind = femu_fs_rest_precondition_kind(error == FEMU_SVC_ERR_ALREADY_EXISTS, error == FEMU_SVC_ERR_NOT_FOUND,
                                                  error == FEMU_SVC_ERR_FAILED_PRECONDITION, document_route);
@@ -4353,7 +4356,9 @@ static femu_svc_err_t fs_rest_write_precond_refusal(femu_services_t *svc, femu_s
       message = fs_doc_not_found_msg(arena, doc_name);
       break;
     case 3U:
-      message = fs_fmt(arena, "update time precondition failed for %.*s", (int)doc_name.len, (const char *)doc_name.ptr);
+      message = fs_fmt(arena, "the stored version (%" PRId64 ") does not match the required base version (%" PRId64 ")",
+                       femu_fs_listen_signed(femu_fs_entity_micros((uint64_t)stored.seconds, stored.nanos)),
+                       femu_fs_listen_signed(femu_fs_entity_micros((uint64_t)required.seconds, required.nanos)));
       break;
     default:
       return error;
@@ -4578,7 +4583,8 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
   femu_svc_err_t perr = femu_svc_precondition(condition, exists, cur.update_time);
   if (perr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
-    return rest_precondition ? fs_rest_write_precond_refusal(svc, perr, doc_name, true, arena) : perr;
+    return rest_precondition ? fs_rest_write_precond_refusal(svc, perr, doc_name, true,
+        exists ? cur.update_time : (femu_timestamp_t){0}, condition.update_time, arena) : perr;
   }
   /* A write that leaves the stored fields identical is not a change: the document keeps its update time,
    * only the commit clock advances (`store.rs` commit staging, `stored_fields_eq`). */
@@ -4658,7 +4664,8 @@ static femu_svc_err_t fs_delete_doc(femu_services_t *svc,
   femu_svc_err_t perr = femu_svc_precondition(precond ? *precond : (femu_fs_precond_t){0}, exists, cur.update_time);
   uint32_t phase = femu_svc_delete_phase(perr, rest_precondition, exists);
   if (phase == 1U) {
-    (void)fs_rest_write_precond_refusal(svc, perr, doc_name, true, arena);
+    (void)fs_rest_write_precond_refusal(svc, perr, doc_name, true, exists ? cur.update_time : (femu_timestamp_t){0},
+                                          precond ? precond->update_time : (femu_timestamp_t){0}, arena);
   }
   if (phase == 3U) {
     /* A delete is priced per route (reference `store.rs`, `delete_transaction_check`): this is DeleteDocument. */

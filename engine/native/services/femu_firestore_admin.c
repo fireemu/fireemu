@@ -1035,8 +1035,9 @@ static fsa_db_t *fsa_get(femu_services_t *svc, femu_fs_admin_t *a, femu_slice_t 
   rec.update_time = a->created_at;
   memcpy(rec.location, "us-central1", sizeof("us-central1"));
   rec.native_data_access = true;
-  rec.realtime_updates_mode = FSA_REALTIME_ENABLED;
   rec.free_tier = femu_slice_eq(database, femu_slice_from_cstr("(default)"));
+  rec.edition = rec.free_tier && svc->profile.firestore_enterprise ? FSA_ENTERPRISE : FSA_STANDARD;
+  rec.realtime_updates_mode = (fsa_realtime_mode_t)femu_fs_realtime_create(-1, rec.edition == FSA_ENTERPRISE, false);
   return fsa_insert_db(a, &rec);
 }
 
@@ -1726,7 +1727,11 @@ static bool fsa_list_databases(fsa_ctx_t *c, femu_slice_t project) {
 static bool fsa_get_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
   fsa_db_t *d = fsa_get(c->svc, c->a, project, database);
   if (d != NULL) return fsa_reply_database(c, d);
-  if (fsa_was_deleted(c->a, project, database)) return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
+  if (fsa_was_deleted(c->a, project, database)) {
+    if (c->svc->profile.kind == FEMU_PROFILE_STRICT && !femu_fs_default_database(database.ptr, database.len))
+      return fsa_missing_database(c, project, database);
+    return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
+  }
   return fsa_missing_database(c, project, database);
 }
 
@@ -1920,7 +1925,11 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
                             "document and try again.");
     }
   }
-  if (d == NULL) return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
+  if (d == NULL) {
+    if (c->svc->profile.kind == FEMU_PROFILE_STRICT && !femu_fs_default_database(database.ptr, database.len))
+      return fsa_missing_database(c, project, database);
+    return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
+  }
   d->concurrency = (fsa_concurrency_t)femu_fs_catalog_patch(any_path, want_concurrency, concurrency, d->concurrency);
   d->delete_protection = femu_fs_catalog_patch(any_path, want_protection, protection, d->delete_protection) == 1;
   fsa_type_t prev_type = d->type;
@@ -1984,7 +1993,11 @@ static bool fsa_delete_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t
   uint32_t issue = femu_fs_catalog_delete(d != NULL, has_etag, valid_etag, d != NULL && d->delete_protection);
   if (issue == 1U) return fsa_error(&c->r, "INTERNAL", "Internal error encountered.");
   if (issue == 2U) return fsa_error(&c->r, "ABORTED", "There are concurrent database changes, please try again.");
-  if (issue == 3U) return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
+  if (issue == 3U) {
+    if (c->svc->profile.kind == FEMU_PROFILE_STRICT && !femu_fs_default_database(database.ptr, database.len))
+      return fsa_missing_database(c, project, database);
+    return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
+  }
   if (issue == 4U) {
     return fsa_error(&c->r, "FAILED_PRECONDITION",
                      "Cannot delete the database because delete protection state is set to DELETE_PROTECTION_ENABLED.");

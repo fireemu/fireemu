@@ -4778,7 +4778,7 @@ static femu_svc_err_t eval_listen_target_view(femu_services_t *svc,
       }
     }
   } else {
-    if (femu_fs_listen_ordered_query(ls->webchannel, svc->profile.kind == FEMU_PROFILE_STRICT, t->sq.order_count)) {
+    if (femu_fs_listen_ordered_query(svc->profile.kind == FEMU_PROFILE_STRICT, t->sq.order_count)) {
       femu_svc_err_t gate = fs_partition_strict_order(svc, arena, &t->sq);
       if (gate != FEMU_SVC_OK) return gate;
       gate = fs_index_gate(svc, proj, db, &t->sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
@@ -5026,9 +5026,17 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       }
     }
     /* Both transports bind once. Later changes affect new streams only. */
-    bool disabled = femu_fs_admin_database_state(svc, proj, db) == FEMU_FS_ADMIN_DB_REALTIME_DISABLED;
+    femu_fs_admin_db_state_t state = femu_fs_admin_database_state(svc, proj, db);
+    bool disabled = state == FEMU_FS_ADMIN_DB_REALTIME_DISABLED ||
+                    (state == FEMU_FS_ADMIN_DB_UNKNOWN && svc->profile.firestore_enterprise && femu_fs_default_database(db.ptr, db.len));
     if (!femu_fs_realtime_admit(svc->profile.kind == FEMU_PROFILE_STRICT, svc->profile.production_exact, disabled)) {
       *out_grpc_status = FEMU_GRPC_FAILED_PRECONDITION;
+      static atomic_flag noted = ATOMIC_FLAG_INIT;
+      if (!atomic_flag_test_and_set(&noted)) {
+        fputs("note: firestore: Listen refused for database ", stderr);
+        fs_rules_fput_quoted(stderr, "", db, db.len);
+        fputs(" because realtimeUpdatesMode=DISABLED. Enable realtime updates to use Listen.\n", stderr);
+      }
       *out_grpc_msg = "Realtime updates are disabled for this database.";
       return true;
     }

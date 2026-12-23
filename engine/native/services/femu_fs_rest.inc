@@ -570,11 +570,11 @@ static const char *fs_rq_aggregation_query(const femu_json_val_t *v, femu_arena_
  * its parser reads the body (`rest/mod.rs` run_query, run_aggregation_query). */
 static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, bool strict, bool counts_checked, femu_arena_t *arena) {
   static const char *const kQueryKeys[] = {"structuredQuery", "transaction", "newTransaction",
-                                           "readTime", "explainOptions", "requestOptions"};
+                                           "readTime", "explainOptions", "requestOptions", "parent"};
   static const char *const kAggregationKeys[] = {"structuredAggregationQuery", "transaction", "newTransaction",
-                                                 "readTime", "explainOptions", "requestOptions"};
+                                                 "readTime", "explainOptions", "requestOptions", "parent"};
   const char *const *keys = aggregation ? kAggregationKeys : kQueryKeys;
-  bool allowed = body->kind == FEMU_JSON_OBJECT && fs_json_keys_within(body, keys, 6U);
+  bool allowed = body->kind == FEMU_JSON_OBJECT && fs_json_keys_within(body, keys, sizeof(kQueryKeys) / sizeof(*kQueryKeys));
   const femu_json_val_t *query = allowed ? fs_jget(body, keys[0]) : NULL;
   uint32_t action = femu_fs_query_body(body->kind, allowed, query != NULL, aggregation);
   if (action == FEMU_FS_Q_BAD_BODY) return kFsPayloadInvalid;
@@ -2284,6 +2284,34 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       return reply_svc_err(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
     }
 
+    /* SDKが本文にも指定したリソースは、デコード済みのURLと完全一致するときだけ受け取る。 */
+    static const char *const resource_keys[FEMU_FS_METHOD_PIPELINE + 1] = {
+        [FEMU_FS_METHOD_BATCH_GET] = "database", [FEMU_FS_METHOD_BATCH_WRITE] = "database",
+        [FEMU_FS_METHOD_QUERY] = "parent", [FEMU_FS_METHOD_AGGREGATE] = "parent",
+        [FEMU_FS_METHOD_LIST_IDS] = "parent", [FEMU_FS_METHOD_PARTITION] = "parent"};
+    const char *key = resource_keys[method];
+    const femu_json_val_t *resource = key ? fs_jget(&fs_body, key) : NULL;
+    if (resource != NULL) {
+      size_t end = method == FEMU_FS_METHOD_BATCH_GET || method == FEMU_FS_METHOD_BATCH_WRITE ? 5U : rp.segment_count;
+      svc_buf_t name;
+      sbuf_init(&name, arena, 128U);
+      for (size_t i = 1U;; i++) {
+        uint32_t step = femu_fs_tc_segment(i, end, FEMU_REST_MAX_SEGMENTS, false);
+        if (step == FEMU_FS_TC_END) break;
+        if (step == FEMU_FS_TC_NEXT) (void)sbuf_put_byte(&name, '/');
+        (void)sbuf_put(&name, rp.segments[i].ptr, rp.segments[i].len);
+      }
+      femu_slice_t full;
+      if (!sbuf_finish_arena(&name, &full))
+        return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      if (resource->kind != FEMU_JSON_STRING ||
+          !femu_fs_byte_key_matches(full.ptr, full.len, resource->u.str_val.ptr, resource->u.str_val.len)) {
+        fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsPayloadInvalid);
+        if (stream_read) return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+        return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
+    }
+
     /* 5.0. `:beginTransaction` & `:rollback` */
     if (method == FEMU_FS_METHOD_BEGIN &&
         rp.segment_count == 6U) {
@@ -2692,7 +2720,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (jbody.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
-      static const char *const kBatchGetKeys[] = {"documents", "mask", "transaction", "newTransaction", "readTime"};
+      static const char *const kBatchGetKeys[] = {"database", "documents", "mask", "transaction", "newTransaction", "readTime"};
       if (!fs_json_keys_within(&jbody, kBatchGetKeys, sizeof(kBatchGetKeys) / sizeof(kBatchGetKeys[0]))) {
         fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Payload isn't valid for request.");
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
@@ -2965,7 +2993,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                               &matched_tx,
                                               has_tx ? NULL : &precond_target, true);
       if (serr != FEMU_SVC_OK) {
-        if (precond_target.ptr) (void)fs_rest_write_precond_refusal(svc, serr, precond_target, false, arena);
+        if (precond_target.ptr) (void)fs_rest_write_precond_refusal(svc, serr, precond_target, false, (femu_timestamp_t){0}, (femu_timestamp_t){0}, arena);
         return reply_svc_err(svc, serr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
@@ -3078,7 +3106,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
             svc, doc_name, &fields, &auth, admin_bypass, now, arena, &created);
         if (cerr != FEMU_SVC_OK) {
           if (cerr == FEMU_SVC_ERR_ALREADY_EXISTS)
-            (void)fs_rest_write_precond_refusal(svc, cerr, doc_name, true, arena);
+            (void)fs_rest_write_precond_refusal(svc, cerr, doc_name, true, (femu_timestamp_t){0}, (femu_timestamp_t){0}, arena);
           return reply_svc_err(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
         }
         if (!femu_fs_doc_to_json(&created, NULL, arena, out_body)) {
