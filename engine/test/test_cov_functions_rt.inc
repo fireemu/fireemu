@@ -39,7 +39,8 @@ static void cov_fnrt_rm_rf(const char *dir) {
   char cmd[1152];
   int n = snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
   CHECK(n > 0 && (size_t)n < sizeof(cmd));
-  (void)system(cmd);
+  int rc = system(cmd);
+  (void)rc;
 }
 
 static size_t cov_fnrt_http_exchange(femu_server_t *srv,

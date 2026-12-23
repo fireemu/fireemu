@@ -50,7 +50,8 @@ static void fn100_fn_rm_rf(const char *dir) {
   char cmd[1152];
   int n = snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
   CHECK(n > 0 && (size_t)n < sizeof(cmd));
-  (void)system(cmd);
+  int rc = system(cmd);
+  (void)rc;
 }
 
 static size_t fn100_fn_http(femu_server_t *srv,

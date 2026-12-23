@@ -637,7 +637,7 @@ static FEMU_TEST_NOINLINE void test_cov_hub_ui_hub_export_and_locator(void) {
   /* Reject symlink locator. */
   char link_path[1024];
   snprintf(link_path, sizeof(link_path), "%s/hub-link.json", tmp);
-  (void)symlink("/etc/hosts", link_path);
+  CHECK(symlink("/etc/hosts", link_path) == 0);
   CHECK(femu_hub_live_suite("link") == 0);
 
   if (had_tmp) (void)setenv("TMPDIR", saved_tmp, 1);

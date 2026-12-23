@@ -403,7 +403,8 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream_admission(void) {
   for (unsigned i = 0U; i < 100U && femu_product_port_conn_count(&srv, FEMU_PRODUCT_DATABASE) != 0U; i++) {
     (void)femu_server_step(&srv, 1);
     uint8_t sink[16384];
-    (void)read(first, sink, sizeof(sink));
+    ssize_t drained = read(first, sink, sizeof(sink));
+    (void)drained;
   }
   CHECK(femu_product_port_conn_count(&srv, FEMU_PRODUCT_DATABASE) == 0U);
   CHECK(srv.product_retained_initial_bytes[FEMU_PRODUCT_DATABASE] == 0U);

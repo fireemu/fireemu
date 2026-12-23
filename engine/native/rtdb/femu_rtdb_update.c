@@ -2,6 +2,7 @@
  * so the request's memory bound covers an update of any number of entries. */
 
 #include "femu_rtbdata_merge.h"
+#include "femu_rtbdata_merge_sort.h"
 #include "femu_rtbdata_resolve.h"
 #include "femu_rtbdata_update.h"
 #include "femu_rtbdata_tree_values.h"
@@ -160,14 +161,15 @@ static bool gather(const gather_t *g, const size_t *idx, size_t lo, size_t hi, s
   if (groups_count == 0U) {
     return true;
   }
-  size_t workspace = rtbdata_merge_workspace(groups_count, SIZE_MAX / sizeof(size_t));
+  size_t workspace = rtbdata_merge_workspace(groups_count, SIZE_MAX / sizeof(uint64_t));
   if (workspace == 0U) return false;
   group_t *groups = (group_t *)femu_arena_calloc(g->arena, groups_count, sizeof(*groups));
-  size_t *by_first = (size_t *)femu_arena_calloc(g->arena, workspace, sizeof(*by_first));
+  uint64_t *firsts = (uint64_t *)femu_arena_calloc(g->arena, groups_count, sizeof(*firsts));
+  uint64_t *by_first = (uint64_t *)femu_arena_calloc(g->arena, workspace, sizeof(*by_first));
   femu_slice_t *names = (femu_slice_t *)femu_arena_calloc(g->arena, groups_count, sizeof(*names));
   size_t *order = (size_t *)femu_arena_calloc(g->arena, groups_count, sizeof(*order));
   node->children = (femu_rtdb_write_node_t *)femu_arena_calloc(g->arena, groups_count, sizeof(*node->children));
-  if (groups == NULL || by_first == NULL || names == NULL || order == NULL || node->children == NULL) {
+  if (groups == NULL || firsts == NULL || by_first == NULL || names == NULL || order == NULL || node->children == NULL) {
     return false;
   }
   size_t at = 0U;
@@ -181,20 +183,21 @@ static bool gather(const gather_t *g, const size_t *idx, size_t lo, size_t hi, s
     groups[at].lo = j;
     groups[at].hi = end;
     groups[at].first = first;
-    by_first[at] = at;
+    firsts[at] = first;
+    by_first[at] = (uint64_t)at;
     j = end;
   }
   /* The children in the order the gathering made them, then in the order of a map of their keys. */
-  merge_sort(by_first, by_first + groups_count, groups_count, SORT_GROUPS, groups);
+  rtbdata_merge_sort_keys(by_first, by_first + groups_count, firsts, groups_count, groups_count);
   for (size_t k = 0U; k < groups_count; k++) {
-    names[k] = g->keys[idx[groups[by_first[k]].lo]][depth];
+    names[k] = g->keys[idx[groups[(size_t)by_first[k]].lo]][depth];
   }
   if (!femu_rtdb_scala_order(names, groups_count, order)) {
     return false;
   }
   node->count = groups_count;
   for (size_t k = 0U; k < groups_count; k++) {
-    const group_t *group = &groups[by_first[order[k]]];
+    const group_t *group = &groups[(size_t)by_first[order[k]]];
     femu_rtdb_write_node_t *child = &node->children[k];
     if (!gather(g, idx, group->lo, group->hi, depth + 1U, child)) {
       return false;

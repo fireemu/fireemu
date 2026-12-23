@@ -12819,8 +12819,10 @@ static void og_h2_call(femu_server_t *srv, const char *path, const uint8_t *pb, 
       ssize_t w = write(fd, out + sent, op - sent);
       if (w > 0) sent += (size_t)w;
     }
-    ssize_t r = read(fd, in + got, sizeof(in) - got);
-    if (r > 0) got += (size_t)r;
+    if (got < sizeof(in)) {
+      ssize_t r = read(fd, in + got, sizeof(in) - got);
+      if (r > 0) got += (size_t)r;
+    }
     size_t pos = 0U;
     *hdr_len = 0U;
     *data_len = 0U;
@@ -31431,8 +31433,10 @@ static void oh_h2_exchange(femu_server_t *srv, const uint8_t *frames, size_t fra
       ssize_t w = write(fd, out + sent, op - sent);
       if (w > 0) sent += (size_t)w;
     }
-    ssize_t r = read(fd, in + got, sizeof(in) - got);
-    if (r > 0) got += (size_t)r;
+    if (got < sizeof(in)) {
+      ssize_t r = read(fd, in + got, sizeof(in) - got);
+      if (r > 0) got += (size_t)r;
+    }
   }
   close(fd);
   (void)femu_server_step(srv, 0);

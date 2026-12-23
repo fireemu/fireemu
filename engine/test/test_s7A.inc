@@ -732,7 +732,7 @@ static FEMU_TEST_NOINLINE void test_s7a_multipart_trailing_breaks(void) {
       size_t n = strlen(k_data[i]);
       size_t len = s7a_multipart("\r\n", "{\"name\": \"t.txt\"}", "text/plain", (const uint8_t *)k_data[i], n, "");
       S7A_STATUS(s7a_send_multipart(&s, S7A_FB "/o?name=t.txt&uploadType=multipart", true, len), 200U);
-      char size[16];
+      char size[32];
       snprintf(size, sizeof(size), "%zu", n);
       CHECK(s7a_is(&s, "size", size));
       CHECK(s5_req(&s, "GET", S7A_FB "/o/t.txt?alt=media", S5_NONE, "") == 200U);

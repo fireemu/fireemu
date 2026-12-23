@@ -5,6 +5,7 @@
    patch_rest.rs: hand-picked cases in three profiles and the rows of verification/pict/rtdb-patch.tsv). */
 
 #include "femu_rtdb_update.h"
+#include "femu_rtbdata_merge_sort.h"
 
 #define FEMU_TEST_SUITES_RTDB_6(X) \
   X(test_rtdb_6_reference_trace)    \
@@ -155,6 +156,43 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_write_order(void) {
     CHECK(seen);
   }
   CHECK(later_first);
+
+  /* Randomized differential check: proved `rtbdata_merge_sort_keys` matches an independent
+     stable insertion sort across lengths 0..64 with heavy key ties, and `femu_rtdb_write_tree`
+     (which calls `rtbdata_merge_sort_keys` for child-group ordering) preserves stability. */
+  {
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    for (size_t trial = 0U; trial < 128U; trial++) {
+      size_t n = trial < 16U ? trial : (size_t)((rng >> 16) % 65U);
+      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+      uint64_t keys[64], items[64], spare[64], ref[64];
+      uint64_t modulus = (trial % 4U) == 0U ? 2U : ((trial % 4U) == 1U ? 5U : 17U);
+      for (size_t k = 0U; k < n; k++) {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        keys[k] = (rng >> 32) % modulus;
+        items[k] = (uint64_t)k;
+        ref[k] = (uint64_t)k;
+      }
+      /* Independent stable insertion sort on `ref`. */
+      for (size_t a = 1U; a < n; a++) {
+        uint64_t cur = ref[a];
+        size_t b = a;
+        while (b > 0U && keys[ref[b - 1U]] > keys[cur]) {
+          ref[b] = ref[b - 1U];
+          b--;
+        }
+        ref[b] = cur;
+      }
+      rtbdata_merge_sort_keys(items, spare, keys, n, n);
+      for (size_t k = 0U; k < n; k++) {
+        CHECK(items[k] == ref[k]);
+        if (k + 1U < n) {
+          CHECK(keys[items[k]] <= keys[items[k + 1U]]);
+          if (keys[items[k]] == keys[items[k + 1U]]) CHECK(items[k] < items[k + 1U]);
+        }
+      }
+    }
+  }
   femu_arena_destroy(&arena);
 
   /* `femu_rtdb_json_resolve` refuses a placeholder with any sibling but `.priority`, wherever the sibling sorts. */

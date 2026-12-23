@@ -666,6 +666,8 @@ static inline void rtbdata_merge_pair_keys(_array const uint64_t *items,
       (FemuMergeSortSpec.spec_merge_loop (reveal val_items) (reveal val_spare) (reveal val_keys)
         (SizeT.v $(lo)) (SizeT.v $(lo)) (SizeT.v $(mid)) (SizeT.v $(mid)) (SizeT.v $(hi))) (SizeT.v $(p)))))
 {
+  (void)count;
+  (void)key_cap;
   size_t i = lo;
   size_t j = mid;
   size_t step = 0U;

@@ -124,7 +124,7 @@ static void cme_log_push(cme_buf_t *out, const uint8_t *payload, size_t len) {
     size_t take = femu_fs_journal_payload(room, rem);
     bool last = (take == rem);
     uint8_t kind = femu_fs_journal_kind(first, last);
-    cme_log_raw_rec(out, kind, payload + off, take);
+    cme_log_raw_rec(out, kind, take > 0U ? payload + off : NULL, take);
     off += take;
     first = false;
     if (last) break;
