@@ -1861,6 +1861,17 @@ static bool rt_complete_attempt_inner(femu_fn_runtime_t *rt, bool sweep, femu_fn
     snprintf(invocation.outcome, sizeof(invocation.outcome), "failed: %s", history_error ? history_error :
              failure ? failure : "invocation failed");
   }
+  char clean_msg[256] = "";
+  if (!ok) {
+    const char *raw_msg = (history_error && history_error[0] != '\0') ? history_error :
+                          (failure && failure[0] != '\0') ? failure : "invocation failed";
+    size_t j = 0U;
+    for (size_t i = 0U; raw_msg[i] != '\0' && j + 1U < sizeof(clean_msg); i++) {
+      unsigned char ch = (unsigned char)raw_msg[i];
+      clean_msg[j++] = (ch < 0x20U || ch == 0x7FU) ? ' ' : (char)ch;
+    }
+    clean_msg[j] = '\0';
+  }
   const uint32_t previous_count = rt->outbox.active_count;
   bool settled = femu_fn_outbox_complete_at(&rt->outbox, seq, ok, failure, now_ms, task_now, status);
   bool terminal = rt->outbox.active_count < previous_count;
@@ -1875,14 +1886,6 @@ static bool rt_complete_attempt_inner(femu_fn_runtime_t *rt, bool sweep, femu_fn
     rt_ui_record_invocation(rt, &invocation, true, (plan & 4U) != 0U);
   }
   if (!ok && terminal && invocation.function[0] != '\0') {
-    const char *raw_msg = history_error ? history_error : (failure ? failure : "invocation failed");
-    char clean_msg[256];
-    size_t j = 0U;
-    for (size_t i = 0U; raw_msg[i] != '\0' && j + 1U < sizeof(clean_msg); i++) {
-      unsigned char ch = (unsigned char)raw_msg[i];
-      clean_msg[j++] = (ch < 0x20U || ch == 0x7FU) ? ' ' : (char)ch;
-    }
-    clean_msg[j] = '\0';
     fprintf(stderr, "error: function %s failed: %s\n", invocation.function, clean_msg);
   }
   if ((plan & 8U) != 0U) {

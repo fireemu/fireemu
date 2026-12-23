@@ -46,7 +46,7 @@ def _should_install(environ: Mapping[str, str]) -> bool:
         return False
     if os.path.basename(creds) != "no-credentials.json":
         return False
-    if os.path.exists(creds) and not _is_empty_sentinel_file(creds):
+    if not _is_empty_sentinel_file(creds):
         return False
     return any(bool(environ.get(var)) for var in _EMULATOR_HOST_VARS)
 
