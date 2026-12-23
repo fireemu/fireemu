@@ -297,6 +297,18 @@ static void write_ndigits(_array uint8_t *dst, uint32_t v, size_t width)
   }
 }
 
+/* Writes the low two decimal digits of `v` into `dst[0..1]` as ASCII, leaving the rest of `dst` unchanged. */
+static void write_2digits(_array uint8_t *dst, uint32_t v)
+  _requires(dst._length >= 2)
+  _ensures(dst._length == _old(dst._length))
+  _ensures((_specint)dst[0] == 48 + (_specint)((v / 10U) % 10U))
+  _ensures((_specint)dst[1] == 48 + (_specint)(v % 10U))
+  _ensures(_forall(size_t k, 2 <= k && k < dst._length ==> dst[k] == _old(dst[k])))
+{
+  dst[0] = (uint8_t)(48U + (v / 10U) % 10U);
+  dst[1] = (uint8_t)(48U + (v % 10U));
+}
+
 int64_t femu_days_from_civil(int64_t year, uint32_t month, uint32_t day)
 {
   if (year < FEMU_CIVIL_MIN_YEAR) year = FEMU_CIVIL_MIN_YEAR;
@@ -701,11 +713,6 @@ femu_clock_err_t femu_format_control_instant(femu_i128_t instant, char out[FEMU_
   return n > 0 && (size_t)n < FEMU_RFC3339_MAX_BYTES ? FEMU_CLOCK_OK : result;
 }
 
-static void write_2digits(char *dst, uint32_t v) {
-  dst[0] = (char)('0' + (v / 10U) % 10U);
-  dst[1] = (char)('0' + (v % 10U));
-}
-
 femu_clock_err_t femu_format_rfc3339(femu_i128_t instant,
                                      bool protobuf_shortest_fraction,
                                      char out_buf[FEMU_RFC3339_MAX_BYTES],
@@ -754,15 +761,15 @@ femu_clock_err_t femu_format_rfc3339(femu_i128_t instant,
 
   write_ndigits((uint8_t *)out_buf, (uint32_t)year, 4U);
   out_buf[4] = '-';
-  write_2digits(out_buf + 5, month);
+  write_2digits((uint8_t *)out_buf + 5, month);
   out_buf[7] = '-';
-  write_2digits(out_buf + 8, day);
+  write_2digits((uint8_t *)out_buf + 8, day);
   out_buf[10] = 'T';
-  write_2digits(out_buf + 11, hour);
+  write_2digits((uint8_t *)out_buf + 11, hour);
   out_buf[13] = ':';
-  write_2digits(out_buf + 14, minute);
+  write_2digits((uint8_t *)out_buf + 14, minute);
   out_buf[16] = ':';
-  write_2digits(out_buf + 17, second);
+  write_2digits((uint8_t *)out_buf + 17, second);
 
   size_t pos = 19U;
   if (nanos != 0U) {

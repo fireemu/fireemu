@@ -604,7 +604,7 @@ verify_kernel "femu_server_decide_r8_2_lane" "native/io/femu_server_decide.h" sr
 verify_kernel "femu_server_decide_r8_1_lane" "native/io/femu_server_decide.h" srv_sessions_head srv_observations_tail srv_snapshots_at srv_restore_at
 verify_kernel "femu_product_port_decide_r8_2_lane" "native/io/femu_product_port_decide.h" femu_pp_name_plain femu_pp_header_ok
 verify_kernel "femu_product_port_decide_r8_1_lane" "native/io/femu_product_port_decide.h" femu_pp_or_default_u64 femu_pp_or_default_size femu_pp_max_body femu_pp_room femu_pp_chunk_plan
-verify_kernel "femu_clock_r8_1_lane" "native/io/femu_clock.c" expect_byte parse_digits_u32 write_ndigits u64_mul_u32 femu_timer_before
+verify_kernel "femu_clock_r8_1_lane" "native/io/femu_clock.c" expect_byte parse_digits_u32 write_ndigits write_2digits u64_mul_u32 femu_timer_before
 verify_kernel "femu_clock_r8_2_lane" "native/io/femu_clock.c" femu_i128_checked_add femu_i128_checked_sub femu_days_from_civil femu_civil_doy femu_civil_month_day
 verify_kernel "femu_clock_r8_3_lane" "native/io/femu_clock.c" femu_civil_parts femu_timer_queue_init femu_timer_queue_schedule femu_timer_queue_peek_deadline timer_smaller_child
 verify_kernel "femu_clock_r8_4_lane" "native/io/femu_clock.c" i64_scaled femu_i128_from_sec_nanos femu_i128_from_millis_checked vclock_narrow
