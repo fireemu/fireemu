@@ -2163,7 +2163,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
    * an object to report, and a chunk sent into any other ended session is the bare 400. An empty-body `bytes STAR/N`
    * probe whose total matches `u->received` finalizes an active session (used by Go's resumable client). */
   bool probe_finalize = femu_storage_probe_finalizes(u->state, has_range, probe, star_zero, has_total, total,
-                                                     (uint64_t)u->received, c->req->body.len);
+                                                     u->has_declared_total, (uint64_t)u->received, c->req->body.len);
   bool status_check = has_range && (probe || star_zero) && !probe_finalize;
   uint32_t phase = femu_storage_json_phase(u->state, status_check, own_bucket);
   if (phase == 499U) return se_session_cancelled(c, u);

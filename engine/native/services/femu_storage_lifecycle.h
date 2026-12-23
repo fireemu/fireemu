@@ -167,13 +167,15 @@ static inline uint32_t femu_storage_json_phase(uint32_t state, bool probe, bool 
   return probe ? 308U : 0U;
 }
 
-/* An empty-body `bytes STAR/N` probe with an explicit total equal to the received byte count finalizes an active
- * resumable upload (used by Go's resumable client when the payload size is an exact multiple of the chunk size). */
-static inline bool femu_storage_probe_finalizes(uint32_t state, bool has_range, bool probe, bool star_zero, bool has_total, uint64_t total, uint64_t received, size_t body_len)
-  _ensures(return == (state == 1 && has_range && body_len == 0 &&
+/* An empty-body `bytes STAR/N` frame with an explicit total equal to the received byte count finalizes an active
+ * resumable upload whose total was not yet declared (Go's resumable client sends `bytes S-E/STAR` chunks followed by
+ * `bytes STAR/N` when the payload is an exact multiple of the chunk size). When the total was already declared on an
+ * earlier chunk, `bytes STAR/N` remains a status probe. */
+static inline bool femu_storage_probe_finalizes(uint32_t state, bool has_range, bool probe, bool star_zero, bool has_total, uint64_t total, bool has_declared_total, uint64_t received, size_t body_len)
+  _ensures(return == (state == 1 && has_range && body_len == 0 && !has_declared_total &&
                       ((star_zero && received == 0) || (probe && has_total && total == received))))
 {
-  if (state != 1U || !has_range || body_len != 0U) return false;
+  if (state != 1U || !has_range || body_len != 0U || has_declared_total) return false;
   if (star_zero) return received == 0ULL;
   return probe && has_total && total == received;
 }

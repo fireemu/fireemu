@@ -22,11 +22,11 @@ static inline bool femu_fs_timestamp_seconds_ok(int64_t seconds)
   return seconds >= -62135596800LL && seconds <= 253402300799LL;
 }
 
-/* A string or bytes value holds at most 1,048,487 bytes. */
-static inline bool femu_fs_value_bytes_ok(size_t len)
-  _ensures(return == (len <= 1048487))
+/* A string or bytes value reserves 89 bytes of the edition’s document budget. */
+static inline bool femu_fs_value_bytes_ok(size_t len, bool enterprise)
+  _ensures(return == (len <= (enterprise ? 16777127 : 1048487)))
 {
-  return len <= 1048487U;
+  return len <= (enterprise ? 16777127U : 1048487U);
 }
 
 /* A value may sit at most 20 levels deep. */
@@ -45,12 +45,13 @@ static inline bool femu_fs_container_ok(uint32_t depth, bool array, bool inside_
   return depth < 20U;
 }
 
-/* A document's size is its name's, 32, and its fields'; it may be at most 1 MiB. */
-static inline bool femu_fs_document_fits(uint64_t name_size, uint64_t fields_size)
-  _ensures(return == ((_specint)name_size + 32 + (_specint)fields_size <= 1048576))
+/* A document's size is its name's, 32, and its fields'; it may be at most 1 MiB (Standard) or 16 MiB (Enterprise). */
+static inline bool femu_fs_document_fits(uint64_t name_size, uint64_t fields_size, bool enterprise)
+  _ensures(return == ((_specint)name_size + 32 + (_specint)fields_size <= (enterprise ? 16777216 : 1048576)))
 {
-  if (name_size > 1048544U) return false;
-  return fields_size <= 1048544U - name_size;
+  uint64_t budget = enterprise ? 16777184U : 1048544U;
+  if (name_size > budget) return false;
+  return fields_size <= budget - name_size;
 }
 
 /* What a reference or document name costs from `start` (the first byte after `/documents/`, or zero): one byte per

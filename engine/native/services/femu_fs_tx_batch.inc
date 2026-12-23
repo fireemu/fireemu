@@ -2272,7 +2272,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     uint32_t kind = femu_fs_stage_write_kind(target, op->kind, op->has_update_mask, rest, op->transform_count);
     if (kind == FEMU_WOP_NONE ||
         (kind == FEMU_WOP_UPDATE && (fs_fields_refused(svc, arena, op->doc_name, &op->update_fields, false) ||
-                                     !validate_fields_map_write(&op->update_fields)))) {
+                                     !validate_fields_map_write(&op->update_fields, svc->profile.firestore_enterprise)))) {
       femu_btree_destroy(out_final_tree);
       if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -2425,8 +2425,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         if (release) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
         return problem != NULL ? fs_record_error(svc, refusal, problem) : refusal;
       }
-      if (fs_fields_refused(svc, arena, op->doc_name, &merged, true) || !validate_fields_map_write(&merged) ||
-          !femu_fs_document_fits(femu_fs_document_name_size(op->doc_name), fs_value_size(&merged, 0U))) {
+      if (fs_fields_refused(svc, arena, op->doc_name, &merged, true) || !validate_fields_map_write(&merged, svc->profile.firestore_enterprise) ||
+          !femu_fs_document_fits(femu_fs_document_name_size(op->doc_name), fs_value_size(&merged, 0U), svc->profile.firestore_enterprise)) {
         femu_btree_destroy(out_final_tree);
         if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -2454,7 +2454,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         staged[i].after_doc.update_time = commit_ts;
         staged[i].update_time = commit_ts;
         staged[i].changed = true;
-        if (!save_stored_doc(out_final_tree, &staged[i].after_doc, arena)) {
+        if (!save_stored_doc(out_final_tree, &staged[i].after_doc, arena, svc->profile.firestore_enterprise)) {
           femu_btree_destroy(out_final_tree);
           return FEMU_SVC_ERR_OOM;
         }

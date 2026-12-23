@@ -356,7 +356,7 @@ verify_kernel "femu_ps_rest_unsigned" "native/pubsub/femu_ps_rest.c" femu_ps_res
 verify_kernel "femu_ps_clock_poll" "native/pubsub/femu_ps_clock_poll.h" femu_ps_clock_poll_due
 # 15e. femu_ps_dead_letter.{h,c}: the attempt limit, the fraction digits of the strict publish-time attribute, the project number check (3 kernels)
 verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
-  femu_ps_dead_letter_exhausted femu_ps_fraction_digits femu_ps_project_number_ok
+  femu_ps_dead_letter_exhausted femu_ps_fraction_digits femu_ps_project_number_ok femu_ps_forward_uses_bridge
 
 # 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (10 kernels)
 INC="$INC -Inative/rtdb"

@@ -13,7 +13,8 @@
 /* Fireemu protocol size bounds (`control.rs`, `serve.rs`) */
 #define FEMU_CONTROL_MAX_BODY_BYTES     (256U * 1024U)
 #define FEMU_AUTH_MAX_BODY_BYTES        (16U * 1024U * 1024U)
-#define FEMU_FIRESTORE_MAX_REQUEST_BYTES (11U * 1024U * 1024U) /* 11,534,336 B */
+#define FEMU_FIRESTORE_MAX_REQUEST_BYTES            (11U * 1024U * 1024U)
+#define FEMU_FIRESTORE_ENTERPRISE_MAX_REQUEST_BYTES (18U * 1024U * 1024U)
 #define FEMU_HTTP1_MAX_HEADER_BYTES     (32U * 1024U)
 #define FEMU_HTTP1_MAX_HEADERS          256U /* Header fields of one request, over HTTP/1.1 or HTTP/2 */
 #ifndef FEMU_REST_MAX_SEGMENTS

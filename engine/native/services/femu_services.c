@@ -3327,7 +3327,7 @@ static bool load_stored_doc(const femu_cow_btree_t *store,
 
 /* Stored-value rules of the reference (`store.rs` validate_value): no array directly inside an
  * array, timestamps within the representable years, strings and bytes within the value limit. */
-static bool validate_value_write_in(const femu_value_t *v, uint32_t depth, bool inside_array) {
+static bool validate_value_write_in(bool enterprise, const femu_value_t *v, uint32_t depth, bool inside_array) {
   uint32_t mode = femu_svc_write_mode(v != NULL, v ? v->kind : 0U, depth, inside_array);
   if (mode == 0U) return false;
   if (mode == 2U) {
@@ -3341,10 +3341,10 @@ static bool validate_value_write_in(const femu_value_t *v, uint32_t depth, bool 
     return false;
   }
   if (mode == 3U) return femu_fs_timestamp_seconds_ok(v->u.timestamp_val.seconds);
-  if (mode == 4U) return femu_fs_value_bytes_ok(v->u.slice_val.len);
+  if (mode == 4U) return femu_fs_value_bytes_ok(v->u.slice_val.len, enterprise);
   if (mode == 5U) {
     for (size_t i = 0U; i < v->u.array_val.count; i++) {
-      if (!validate_value_write_in(&v->u.array_val.items[i], depth + 1U, true)) return false;
+      if (!validate_value_write_in(enterprise, &v->u.array_val.items[i], depth + 1U, true)) return false;
     }
     return true;
   }
@@ -3353,7 +3353,7 @@ static bool validate_value_write_in(const femu_value_t *v, uint32_t depth, bool 
       if (femu_firestore_validate_field_name(v->u.map_val.entries[i].key, false) != FEMU_PATH_OK) {
         return false;
       }
-      if (!validate_value_write_in(v->u.map_val.entries[i].value, depth + 1U, false)) return false;
+      if (!validate_value_write_in(enterprise, v->u.map_val.entries[i].value, depth + 1U, false)) return false;
     }
     return true;
   }
@@ -3399,13 +3399,13 @@ static uint64_t fs_value_size(const femu_value_t *v, uint32_t depth) {
 uint64_t femu_fs_field_value_size(const femu_value_t *value) { return fs_value_size(value, 0U); }
 
 
-static bool validate_fields_map_write(const femu_value_t *fields_map) {
+static bool validate_fields_map_write(const femu_value_t *fields_map, bool enterprise) {
   if (!femu_svc_document_fields(fields_map != NULL, fields_map ? fields_map->kind : 0U)) return false;
   for (size_t i = 0U; i < fields_map->u.map_val.count; i++) {
     if (femu_firestore_validate_field_name(fields_map->u.map_val.entries[i].key, false) != FEMU_PATH_OK) {
       return false;
     }
-    if (!validate_value_write_in(fields_map->u.map_val.entries[i].value, 0U, false)) {
+    if (!validate_value_write_in(enterprise, fields_map->u.map_val.entries[i].value, 0U, false)) {
       return false;
     }
   }
@@ -3414,8 +3414,8 @@ static bool validate_fields_map_write(const femu_value_t *fields_map) {
 
 static bool save_stored_doc(femu_cow_btree_t *store,
                             const femu_fs_doc_t *doc,
-                            femu_arena_t *arena) {
-  if (!validate_fields_map_write(&doc->fields_map)) {
+                            femu_arena_t *arena, bool enterprise) {
+  if (!validate_fields_map_write(&doc->fields_map, enterprise)) {
     return false;
   }
   svc_buf_t b;
@@ -3832,20 +3832,20 @@ static const char *fs_invalid_nested_entity(femu_arena_t *arena, const fs_prop_p
 /* Production's text for the first fault of a value (reference `store.rs` `validate_value`, with
  * `field_value_too_long` and `invalid_nested_entity`), or NULL: a string or bytes payload over the value limit, an
  * empty or over-long map key, and a key over 1,494 bytes of a map an array holds. A map is read in key order. */
-static const char *fs_value_refusal(femu_arena_t *arena, const femu_value_t *v, bool production, bool inside_array, const fs_prop_path_t *path,
+static const char *fs_value_refusal(femu_arena_t *arena, bool enterprise, const femu_value_t *v, bool production, bool inside_array, const fs_prop_path_t *path,
                                     uint32_t depth) {
   size_t bytes = 0U;
   size_t slice_len = (v != NULL && (v->kind == FEMU_VAL_STRING || v->kind == FEMU_VAL_BYTES)) ? v->u.slice_val.len : 0U;
   if (!femu_tail_value_refusal_precheck(v != NULL, depth, FEMU_MAX_NESTING_DEPTH, v ? v->kind : 0U, slice_len, &bytes)) return NULL;
   _Static_assert(FEMU_FS_MAX_VALUE_BYTES == 1048487U && FEMU_MAX_FIELD_NAME_BYTES == 1500U && FEMU_FS_MAX_PATH_BYTES == 1500U,
                  "Stored value or path limits changed");
-  uint32_t fault = femu_svc_payload_fault(v->kind, bytes, path->parent != NULL, inside_array);
+  uint32_t fault = femu_svc_payload_fault(v->kind, femu_fs_value_bytes_ok(bytes, enterprise) ? 0U : bytes, path->parent != NULL, inside_array);
   if (fault == 3U) return "Nested arrays are not allowed";
   if (fault == 2U) return fs_invalid_nested_entity(arena, path);
   if (fault == 1U) {
     char name[2U * FEMU_MAX_FIELD_NAME_BYTES + 2U] = {0};
     size_t n = fs_prop_format(path, name, sizeof(name), true);
-    return fs_fmt(arena, "The value of property \"%.*s\" is longer than %u bytes.", (int)n, name, FEMU_FS_MAX_VALUE_BYTES);
+    return fs_fmt(arena, "The value of property \"%.*s\" is longer than %u bytes.", (int)n, name, enterprise ? FEMU_FS_MAX_DOCUMENT_BYTES_ENTERPRISE - 89U : FEMU_FS_MAX_VALUE_BYTES);
   }
   if (femu_tail_value_refusal_ts_range(v->kind, v->kind == FEMU_VAL_TIMESTAMP ? v->u.timestamp_val.seconds : 0,
                                        FEMU_FS_MIN_TIMESTAMP_SECS, FEMU_FS_MAX_TIMESTAMP_SECS))
@@ -3859,7 +3859,7 @@ static const char *fs_value_refusal(femu_arena_t *arena, const femu_value_t *v, 
   }
   if (kstep == 2U) {
     for (size_t i = 0U; i < v->u.array_val.count; i++) {
-      const char *text = fs_value_refusal(arena, &v->u.array_val.items[i], production, true, path, depth + 1U);
+      const char *text = fs_value_refusal(arena, enterprise, &v->u.array_val.items[i], production, true, path, depth + 1U);
       if (text != NULL) return text;
     }
     return NULL;
@@ -3878,7 +3878,7 @@ static const char *fs_value_refusal(femu_arena_t *arena, const femu_value_t *v, 
       text = "Property array contains an invalid nested entity.";
     } else {
       fs_prop_path_t child = {path, key, femu_tail_prop_child_bytes(path->bytes, key.len, SIZE_MAX), path->top};
-      text = fs_value_refusal(arena, v->u.map_val.entries[i].value, production, false, &child, depth + 1U);
+      text = fs_value_refusal(arena, enterprise, v->u.map_val.entries[i].value, production, false, &child, depth + 1U);
     }
     if (text != NULL) {
       first = text;
@@ -3940,14 +3940,14 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
     femu_slice_t key = fields->u.map_val.entries[i].key;
     if (text != NULL && !fs_key_before(key.ptr, key.len, text_key.ptr, text_key.len)) continue;
     fs_prop_path_t root = {NULL, key, key.len, key};
-    const char *found = fs_value_refusal(arena, fields->u.map_val.entries[i].value, production, false, &root, 0U);
+    const char *found = fs_value_refusal(arena, svc->profile.firestore_enterprise, fields->u.map_val.entries[i].value, production, false, &root, 0U);
     if (found != NULL) {
       text = found;
       text_key = key;
     }
   }
   uint32_t phase = femu_svc_limit_phase(production, whole_document, text != NULL);
-  if (phase == 2U && validate_fields_map_write(fields)) {
+  if (phase == 2U && validate_fields_map_write(fields, svc->profile.firestore_enterprise)) {
     uint64_t doc_limit = svc->profile.firestore_enterprise
         ? (uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES_ENTERPRISE
         : (uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES;
@@ -4274,8 +4274,8 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
   if (!femu_svc_document_fields(fields_map != NULL, fields_map ? fields_map->kind : 0U) ||
       fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK ||
       fs_fields_refused(svc, arena, doc_name, fields_map, true) ||
-      !validate_fields_map_write(fields_map) ||
-      !femu_fs_document_fits(femu_fs_document_name_size(doc_name), fs_value_size(fields_map, 0U))) {
+      !validate_fields_map_write(fields_map, svc->profile.firestore_enterprise) ||
+      !femu_fs_document_fits(femu_fs_document_name_size(doc_name), fs_value_size(fields_map, 0U), svc->profile.firestore_enterprise)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   uint64_t charge = 0U;
@@ -4301,7 +4301,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
   /* Stage post-write CoW view so `getAfter()` / `existsAfter()` sees `ndoc` */
   femu_cow_btree_t staged_tree;
   femu_btree_fork_view(svc->firestore_store, &staged_tree);
-  if (!exists && !save_stored_doc(&staged_tree, &ndoc, arena)) {
+  if (!exists && !save_stored_doc(&staged_tree, &ndoc, arena, svc->profile.firestore_enterprise)) {
     femu_btree_destroy(&staged_tree);
     return FEMU_SVC_ERR_OOM;
   }
@@ -4350,7 +4350,7 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
   if (!femu_svc_document_fields(fields_map != NULL, fields_map ? fields_map->kind : 0U) ||
       fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK ||
       fs_fields_refused(svc, arena, doc_name, fields_map, false) ||
-      !validate_fields_map_write(fields_map)) {
+      !validate_fields_map_write(fields_map, svc->profile.firestore_enterprise)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
 
@@ -4389,8 +4389,8 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
     merged = *fields_map;
   }
   if (!fs_cut_to_micros(&merged, arena)) return FEMU_SVC_ERR_OOM;
-  if (fs_fields_refused(svc, arena, doc_name, &merged, true) || !validate_fields_map_write(&merged) ||
-      !femu_fs_document_fits(femu_fs_document_name_size(doc_name), fs_value_size(&merged, 0U))) {
+  if (fs_fields_refused(svc, arena, doc_name, &merged, true) || !validate_fields_map_write(&merged, svc->profile.firestore_enterprise) ||
+      !femu_fs_document_fits(femu_fs_document_name_size(doc_name), fs_value_size(&merged, 0U), svc->profile.firestore_enterprise)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   uint64_t charge = 0U;
@@ -4414,7 +4414,7 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
 
   femu_cow_btree_t staged_tree;
   femu_btree_fork_view(svc->firestore_store, &staged_tree);
-  if (!save_stored_doc(&staged_tree, &ndoc, arena)) {
+  if (!save_stored_doc(&staged_tree, &ndoc, arena, svc->profile.firestore_enterprise)) {
     femu_btree_destroy(&staged_tree);
     return FEMU_SVC_ERR_OOM;
   }

@@ -3853,9 +3853,9 @@ static void queue_h2_rest_response(femu_server_t *srv,
 }
 
 /* The body limit of an HTTP/2 REST request: Auth has its own. */
-static size_t h2_rest_body_limit(const femu_http1_req_t *req) {
+static size_t h2_rest_body_limit(const femu_server_t *srv, const femu_http1_req_t *req) {
   bool auth = req != NULL && auth_service_at(req->path_raw.ptr, req->path_raw.len, 0U);
-  return srv_body_limit(false, auth, false, false, 0U);
+  return srv_body_limit(false, auth, false, false, 0U, srv != NULL && srv->services.profile.firestore_enterprise);
 }
 
 static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
@@ -3884,7 +3884,7 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
     size_t cn = with_cors_headers(cors, request_origin(st->rest_req));
     cors[cn].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
     cors[cn++].value = femu_slice_from_cstr(kDataPortExposedHeaders);
-    if (h2_rest_body_limit(st->rest_req) == FEMU_AUTH_MAX_BODY_BYTES) {
+    if (h2_rest_body_limit(srv, st->rest_req) == FEMU_AUTH_MAX_BODY_BYTES) {
       queue_h2_rest_response(srv, c, st, 413U, "application/json", cors, cn,
                              femu_slice_from_cstr("{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}"));
       return;
@@ -4749,7 +4749,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
       st->total_data_seen += (uint64_t)d_len;
       if (!st->data_overflow && !st->data_oom && d_len > 0U) {
         size_t stream_buf_lim = st->is_bidi ? (2U * FEMU_FIRESTORE_MAX_REQUEST_BYTES + 64U)
-                                            : (st->is_rest ? h2_rest_body_limit(st->rest_req)
+                                            : (st->is_rest ? h2_rest_body_limit(srv, st->rest_req)
                                                            : (FEMU_FIRESTORE_MAX_REQUEST_BYTES + 16U));
         if (d_len > stream_buf_lim || st->data_len > stream_buf_lim - d_len) {
           st->data_overflow = true;
@@ -4928,10 +4928,11 @@ static bool is_auth_http1_head(const uint8_t *buf, size_t len) {
 /* The body limit of the request whose head starts at `buf`. */
 static size_t http1_body_limit(const femu_server_t *srv, const femu_conn_t *c, const uint8_t *buf, size_t len, bool storage) {
   _Static_assert(FEMU_FN_MAX_REQUEST_BODY_BYTES == 33554432U && FEMU_AUTH_MAX_BODY_BYTES == 16777216U &&
-                     FEMU_CONTROL_MAX_BODY_BYTES == 262144U && FEMU_FIRESTORE_MAX_REQUEST_BYTES == 11534336U,
+                     FEMU_CONTROL_MAX_BODY_BYTES == 262144U && FEMU_FIRESTORE_MAX_REQUEST_BYTES == 11534336U &&
+                     FEMU_FIRESTORE_ENTERPRISE_MAX_REQUEST_BYTES == 18874368U,
                  "the limits srv_body_limit answers");
   return srv_body_limit(c->is_functions_port, !c->is_storage_port && !c->hosting_slot && is_auth_http1_head(buf, len),
-                        c->is_control, storage, storage_http_body_cap(srv));
+                        c->is_control, storage, storage_http_body_cap(srv), srv->services.profile.firestore_enterprise);
 }
 
 /* `PUT /internal/setRules`, with or without a query: the one route of the Storage port that replaces the ruleset. */
@@ -5090,11 +5091,17 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       continue;
     }
     if (we == FEMU_WIRE_OK && req.body_chunked) {
-      /* Decode in place: the decoded body is never longer than its framing, and nothing else points into it. */
-      uint8_t *head = c->rbuf + c->roff;
-      uint8_t *body_at = head + (size_t)(req.body.ptr - head);
-      size_t body_len = femu_http1_dechunk(req.body, body_at);
-      req.body = femu_slice_from_bytes(body_at, body_len);
+      /* Decode into scratch_arena rather than mutating c->rbuf in place, so a request deferred on a lock wait
+       * can be re-parsed intact by resume_deferred_requests. */
+      uint8_t *decoded = (uint8_t *)femu_arena_alloc(&srv->scratch_arena, req.body.len > 0U ? req.body.len : 1U);
+      if (decoded == NULL) {
+        send_http1_json(srv, c, 500U, "Internal Server Error",
+                        "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", false);
+        c->sent_100_continue = false;
+        break;
+      }
+      size_t body_len = femu_http1_dechunk(req.body, decoded);
+      req.body = femu_slice_from_bytes(decoded, body_len);
       req.body_chunked = false;
     }
     if (we == FEMU_WIRE_NEED_MORE) {

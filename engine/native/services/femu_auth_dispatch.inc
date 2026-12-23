@@ -2494,6 +2494,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       (void)femu_sbuf_puts(&pm, "\"password\"");
       pc++;
     }
+    if (reg && urec.email_link_signin) {
+      if (pc > 0U) (void)femu_sbuf_put_byte(&pm, ',');
+      (void)femu_sbuf_puts(&pm, "\"emailLink\"");
+      pc++;
+    }
     for (size_t i = 0U; reg && i < urec.provider_count; i++) {
       if (pc > 0U) (void)femu_sbuf_put_byte(&pm, ',');
       (void)femu_sbuf_put_json_str(&pm, urec.providers[i].provider_id);

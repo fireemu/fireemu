@@ -709,9 +709,10 @@ static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
       i++;
       continue;
     }
+    port->held[i] = port->held[--port->held_count];
     send_reply(srv, h->conn, &reply, h->keep_alive);
     femu_ps_rest_reply_free(&reply);
-    held_remove(port, i);
+    held_free(h);
   }
   grpc_pulls_tick(srv, port, now);
   bool due = femu_ps_clock_poll_due(port->delivery_stale, now, port->next_delivery_poll_ms);
@@ -729,8 +730,10 @@ static void ps_on_hold_expired(femu_server_t *srv, void *ctx, femu_conn_ref_t co
   ps_port_t *port = (ps_port_t *)ctx;
   for (size_t i = 0U; i < port->held_count; i++) {
     if (!same_conn(port->held[i]->conn, conn)) continue;
-    send_reply(srv, conn, &port->held[i]->last, port->held[i]->keep_alive);
-    held_remove(port, i);
+    held_pull_t *h = port->held[i];
+    port->held[i] = port->held[--port->held_count];
+    send_reply(srv, conn, &h->last, h->keep_alive);
+    held_free(h);
     return;
   }
 }

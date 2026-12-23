@@ -8,6 +8,24 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-23
+
+### Fixed
+
+- **Packaged Python & Node Functions runners (unification)**: ship `engine/tools/runner-python/` (including `reload.py` for `python:accept`) and `engine/tools/runner-node/` (`femu_runner.mjs`, multi-codebase, `functions.isolation = "function"`, `worker:recycle`, hot reload, and multi-region support) in npm platform packages and `flake.nix`, prefer `femu_runner.mjs` in `femu_functions_discovery.c`, and add a regression lint in `npm/scripts/release-metadata.test.mjs` preventing legacy top-level `tools/runner-*` drift.
+- **Pub/Sub**: fix double-free / `held_count` underflow when a held REST Pull replies over `Connection: close`, route dead-letter topic forwarding through the Functions publish bridge (preserving the original message on refusal), and re-provision Functions Pub/Sub topics after a default session reset.
+- **Storage**: ignore empty `endOffset=` / `startOffset=` query parameters in `strict` object listing (fixing Go SDK `bucket.Objects()` returning 0 items), honor `X-GUploader-No-308: yes` (`200 OK` + `X-Http-Status-Code-Override: 308`), and finalize active resumable uploads on `Content-Range: bytes */N` when `N` matches received bytes and no total was previously declared (both `strict` and `emulator`).
+- **Firestore & Security Rules**:
+  - Preserve bound `$(...)` path interpolation values as single segments and treat segments containing `/` or empty strings as non-existent documents before cache lookup, matching production Security Rules.
+  - Accept database-scoped global resume tokens on multi-target gRPC `Listen` streams without rejecting reconnected document targets under `strict`.
+  - Apply Firestore Enterprise 16 MiB document / 16 MiB − 89 B field value / 18 MiB API request limits consistently across all write paths and wire framing (`srv_body_limit`), keeping Standard edition at 1 MiB / 11 MiB.
+  - Honor `firestoreDataAccessMode` (and `mongodbCompatibleDataAccessMode`) on `databases.create`.
+- **Auth**: expand legacy Identity Toolkit v3 `relyingparty/*` aliases to 15 routes with an explicit `501` message for unsupported legacy routes, emit a one-time `stderr` hint when `accounts:createAuthUri` omits sign-in methods under `auth.improvedEmailPrivacy = true` (FirebaseUI guidance), include `"emailLink"` in `accounts:createAuthUri`, and allow `updateProjectConfig` partial updates for `mfa.providerConfigs` / `mfa.enabledProviders`.
+- **CLI, HTTP & Test Worlds**:
+  - Decode HTTP/1.1 `Transfer-Encoding: chunked` bodies into `scratch_arena` rather than mutating `c->rbuf` in place so deferred lock-wait requests replay cleanly.
+  - Allow `fireemu init` to create `fireemu.toml` with actionable loopback/non-loopback guidance when `firebase.json` configures `host: "0.0.0.0"`.
+  - Raise Functions worker startup wait from 15s to 60s, strip trailing CR/LF from Realtime Database rules load errors (eliminating literal `\x0a`), replace internal `femu_cli` wording with `fireemu` in user-facing config notes, fix Windows `world.run()` via `testing-process.mjs`, and bump `femu_version.h` to `1.0.2`.
+
 ## [1.0.1] - 2026-12-23
 
 ### Changed

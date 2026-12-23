@@ -1043,14 +1043,14 @@ static inline bool srv_prefix_at(_array const uint8_t *buf, size_t len, size_t a
  * Auth (one `accounts:batchCreate` carries 1000 users), 256 KiB for the control API, the Storage limit, and 11 MiB for
  * Firestore (FEMU_FN_MAX_REQUEST_BODY_BYTES, FEMU_AUTH_MAX_BODY_BYTES, FEMU_CONTROL_MAX_BODY_BYTES and
  * FEMU_FIRESTORE_MAX_REQUEST_BYTES, checked in femu_server.c). */
-static inline size_t srv_body_limit(bool functions, bool auth, bool control, bool storage, size_t storage_cap)
-  _ensures(return == (functions ? 33554432 : (auth ? 16777216 : (control ? 262144 : (storage ? storage_cap : 11534336)))))
+static inline size_t srv_body_limit(bool functions, bool auth, bool control, bool storage, size_t storage_cap, bool enterprise)
+  _ensures(return == (functions ? 33554432 : (auth ? 16777216 : (control ? 262144 : (storage ? storage_cap : (enterprise ? 18874368 : 11534336))))))
 {
   if (functions) return 33554432U;
   if (auth) return 16777216U;
   if (control) return 262144U;
   if (storage) return storage_cap;
-  return 11534336U;
+  return enterprise ? 18874368U : 11534336U;
 }
 
 /* Whether a request gets the front end's 400 for its target: the strict profile, on a listener for Google APIs, and a

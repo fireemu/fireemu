@@ -5565,10 +5565,12 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
           valid = wc_listen_token_matches(svc, resume_tok_sl, ls->wc_database_tag) ||
                   (!strict && wc_listen_token_matches(svc, resume_tok_sl, slot->target_tag8));
         } else if (resume_tok_sl.len == 16U) {
-          /* 再同期の要否を判定する前に、世代に依存しないターゲット識別子で照合する。 */
-          uint8_t expected[8];
+          /* Accept both database-scoped global tokens (multi-target gRPC Listen) and per-target tokens. */
+          uint8_t expected[8], db_expected[8];
           listen_bind_tag(version, slot->target_identity, expected);
-          valid = memcmp(resume_tok_sl.ptr + 8U, expected, sizeof(expected)) == 0;
+          listen_bind_tag(version, ls->wc_database_identity, db_expected);
+          valid = memcmp(resume_tok_sl.ptr + 8U, db_expected, sizeof(db_expected)) == 0 ||
+                  memcmp(resume_tok_sl.ptr + 8U, expected, sizeof(expected)) == 0;
         }
         uint32_t action = femu_wc_resume_action(valid, strict && has_resume_tok, version, snapshot_version);
         if (action == FEMU_WC_RESUME_REFUSE) {
@@ -5766,17 +5768,17 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
   femu_timestamp_t read_ts = femu_services_i128_to_ts(read_ns);
   uint8_t rtok_buf[16];
   femu_tx_pack_u64_be(rtok_buf, snapshot_version);
-  memset(rtok_buf + 8U, 0, 8U);
+  memcpy(rtok_buf + 8U, ls->wc_database_tag, 8U);
   uint32_t ids[FEMU_MAX_LISTEN_TARGETS] = {0};
   uint32_t slots[FEMU_MAX_LISTEN_TARGETS] = {0};
   size_t count = 0U;
   for (uint32_t i = 0U; i < ls->target_capacity; i++) {
     if (!ls->targets[i].active) continue;
     (void)femu_wc_insert_target(ids, slots, count, (uint32_t)ls->targets[i].target_id, i);
-    if (!ls->webchannel) {
-      for (size_t b = 0U; b < 8U; b++) rtok_buf[8U + b] ^= ls->targets[i].target_tag8[b];
-    }
     count++;
+  }
+  if (!ls->webchannel && count == 1U) {
+    memcpy(rtok_buf + 8U, ls->targets[slots[0]].target_tag8, 8U);
   }
   if (count && fs_grpc_fault(svc, femu_slice_from_cstr(ls->project_id), "firestore.read",
                              ls->webchannel, out_grpc_status, out_grpc_msg)) return true;

@@ -55,6 +55,13 @@ bool femu_ps_project_number_ok(_array const uint8_t *number, size_t len)
   return true;
 }
 
+static bool femu_ps_forward_uses_bridge(bool has_service, bool same_registry, bool has_hook)
+  _requires((same_registry || has_hook) ==> has_service)
+  _ensures(return == (same_registry && has_hook))
+{
+  return has_service && same_registry && has_hook;
+}
+
 #ifndef C2PULSE
 
 #include <stdio.h>
@@ -68,6 +75,10 @@ bool femu_ps_project_number_ok(_array const uint8_t *number, size_t len)
 #include "femu_ps_pb_delivery_rules.h"
 #include "femu_ps_registry_rules.h"
 #include "femu_ps_name.h"
+#include "femu_ps_service.h"
+
+/* The service scopes its bridge to synchronous forwarding. Standalone registries publish directly. */
+_Thread_local femu_ps_service_t *femu_ps_forward_service;
 
 static bool slice_eq(femu_slice_t a, femu_slice_t b) { return femu_ps_bytes_equal(a.ptr, a.len, b.ptr, b.len); }
 
@@ -349,7 +360,11 @@ bool femu_ps_commit_dead_letter(femu_ps_registry_t *reg, const femu_ps_forward_t
                                 femu_ps_error_t *err) {
   femu_ps_prepared_t *prepared = NULL;
   if (!femu_ps_prepare_dead_letter_publication(reg, forward, now_nanos, &prepared, err)) return false;
-  bool ok = femu_ps_commit_prepared(reg, prepared, now_nanos, NULL, err);
+  femu_ps_service_t *svc = femu_ps_forward_service;
+  bool ok = femu_ps_forward_uses_bridge(svc != NULL, svc != NULL && svc->reg == reg,
+                                        svc != NULL && svc->publish_prepared != NULL)
+      ? svc->publish_prepared(svc->bridge_ctx, reg, forward->dead_letter_topic, prepared, now_nanos, NULL, err)
+      : femu_ps_commit_prepared(reg, prepared, now_nanos, NULL, err);
   femu_ps_prepared_free(prepared);
   if (!ok) return false;
   /* The publication is visible: the source entry is acknowledged (`complete_dead_letter`, by message id). The

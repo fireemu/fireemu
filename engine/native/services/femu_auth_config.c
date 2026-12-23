@@ -2829,7 +2829,7 @@ static const char kSignInProviderFields[] =
     "signIn.phoneNumber.testPhoneNumbers\0" "authorizedDomains\0";
 
 static const char kModelledFields[] =
-    "mfa\0" "mfa.state\0" "signIn\0" "signIn.allowDuplicateEmails\0" "emailPrivacyConfig\0"
+    "mfa\0" "mfa.state\0" "mfa.providerConfigs\0" "mfa.enabledProviders\0" "signIn\0" "signIn.allowDuplicateEmails\0" "emailPrivacyConfig\0"
     "emailPrivacyConfig.enableImprovedEmailPrivacy\0" "client.permissions\0"
     "client.permissions.disabledUserSignup\0" "client.permissions.disabledUserDeletion\0" "passwordPolicyConfig\0"
     "passwordPolicyConfig.passwordPolicyEnforcementState\0" "passwordPolicyConfig.forceUpgradeOnSignin\0"
@@ -3442,6 +3442,19 @@ static bool cfg_admin_patch(femu_services_t *svc,
     if (!cfg_mfa_state_update(&current, body, strict, &mfa, &mfa_changed, &mfa_refusal)) {
       return cfg_reply_mfa_refusal(&mfa_refusal, arena, AUTH_OUT);
     }
+  }
+  bool update_sms = cfg_any_field(fields, count, "mfa.enabledProviders");
+  bool update_totp = cfg_any_field(fields, count, "mfa.providerConfigs");
+  if (target != FEMU_AUTHCFG_REPLACE_MFA && (update_sms || update_totp)) {
+    auth_mfa_config_t patch;
+    if (!cfg_mfa_from_json(cj_get(body, "mfa"), strict, &patch, &mfa_refusal)) return cfg_reply_mfa_refusal(&mfa_refusal, arena, AUTH_OUT);
+    if (update_sms) mfa.phone_sms = patch.phone_sms;
+    if (update_totp) {
+      mfa.has_totp = patch.has_totp;
+      mfa.totp_state = patch.totp_state;
+      mfa.adjacent_intervals = patch.adjacent_intervals;
+    }
+    mfa_changed = true;
   }
   /* The sign-in providers, the password policy, the quota and the stored members, from the current ones. */
   cfg_sign_in_t sign_in = cfg_sign_in_of(doc, arena);

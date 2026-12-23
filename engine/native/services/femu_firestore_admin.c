@@ -102,6 +102,7 @@ typedef struct {
   fsa_edition_t edition;
   fsa_concurrency_t concurrency;
   bool native_data_access;
+  bool mongodb_data_access;
   bool delete_protection;
   bool free_tier;
   /* A tombstone: `delete_time` is when. */
@@ -644,10 +645,10 @@ static bool fsa_database_json(femu_sbuf_t *b, const fsa_db_t *d, femu_i128_t now
   (void)femu_sbuf_puts(&r, access == 1U ? ",\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_ENABLED\""
                                   : ",\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_DISABLED\"");
   if (access >= 2U) {
-    (void)femu_sbuf_puts(&r, access == 2U ? ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\","
-                                                     "\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\""
-                                                   : ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\","
-                                                     "\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\"");
+    (void)femu_sbuf_puts(&r, access == 2U ? ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""
+                                          : ",\"firestoreDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\"");
+    (void)femu_sbuf_puts(&r, d->mongodb_data_access ? ",\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_ENABLED\""
+                                                    : ",\"mongodbCompatibleDataAccessMode\":\"DATA_ACCESS_MODE_DISABLED\"");
   }
   (void)femu_sbuf_puts(&r, ",\"enhancedTextSearchQueryMode\":\"ENHANCED_QUERY_MODE_ENABLED\"");
   femu_slice_t resource;
@@ -1650,6 +1651,13 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
       refused) {
     return true;
   }
+  static const fsa_enum_t modes[] = {
+      {"DATA_ACCESS_MODE_UNSPECIFIED", -1}, {"DATA_ACCESS_MODE_DISABLED", 0}, {"DATA_ACCESS_MODE_ENABLED", 1}};
+  int native_mode, mongo_mode;
+  if (!FSA_ENUM(c, "firestoreDataAccessMode", "database.firestore_data_access_mode", "Database.DataAccessMode",
+                modes, &native_mode, &refused) || refused) return true;
+  if (!FSA_ENUM(c, "mongodbCompatibleDataAccessMode", "database.mongodb_compatible_data_access_mode", "Database.DataAccessMode",
+                modes, &mongo_mode, &refused) || refused) return true;
   const femu_json_val_t *loc = fsa_member(c, "locationId");
   bool location = loc != NULL && loc->kind == FEMU_JSON_STRING && loc->u.str_val.len > 0U;
   bool known = location && type >= 0 && fsa_location_exists(loc->u.str_val);
@@ -1729,7 +1737,8 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
   uint32_t selected;
   rec.concurrency = (fsa_concurrency_t)femu_fs_catalog_defaults(edition, concurrency, &selected);
   rec.edition = (fsa_edition_t)selected;
-  rec.native_data_access = rec.edition == FSA_STANDARD;
+  rec.native_data_access = native_mode < 0 ? rec.edition == FSA_STANDARD : native_mode == 1;
+  rec.mongodb_data_access = mongo_mode < 0 ? rec.edition == FSA_ENTERPRISE && !rec.native_data_access : mongo_mode == 1;
   rec.delete_protection = protection == 1;
   rec.free_tier = femu_slice_eq(database, femu_slice_from_cstr("(default)"));
   fsa_db_t *d = fsa_insert_db(c->a, &rec);

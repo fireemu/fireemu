@@ -10,6 +10,8 @@
 #include "femu_ps_pb_resource.h"
 #include "generated/femu_ps_pb_schema.h"
 
+extern _Thread_local femu_ps_service_t *femu_ps_forward_service;
+
 bool femu_ps_service_init(femu_ps_service_t *svc, const femu_ps_settings_t *settings, femu_ps_reading_t start,
                           femu_ps_error_t *err) {
   memset(svc, 0, sizeof(*svc));
@@ -178,7 +180,11 @@ bool femu_ps_service_pull_admitted(femu_ps_service_t *svc, femu_slice_t subscrip
                                    const femu_ps_pull_request_t *request, femu_ps_reading_t at,
                                    femu_ps_pull_result_t *result, bool *report, femu_ps_error_t *err) {
   femu_ps_times_t times = femu_ps_service_times(svc, at);
-  if (!femu_ps_pull_forwarding(svc->reg, subscription, request, times, result, NULL, err)) return false;
+  femu_ps_service_t *previous = femu_ps_forward_service;
+  femu_ps_forward_service = svc;
+  bool pulled = femu_ps_pull_forwarding(svc->reg, subscription, request, times, result, NULL, err);
+  femu_ps_forward_service = previous;
+  if (!pulled) return false;
   femu_ps_subscription_config_t config;
   femu_ps_error_t ignored;
   femu_ps_error_init(&ignored);
@@ -238,7 +244,10 @@ bool femu_ps_service_seek_to_snapshot(femu_ps_service_t *svc, femu_slice_t subsc
 void femu_ps_service_retry_dead_letters(femu_ps_service_t *svc, femu_ps_reading_t at) {
   femu_ps_error_t ignored;
   femu_ps_error_init(&ignored);
+  femu_ps_service_t *previous = femu_ps_forward_service;
+  femu_ps_forward_service = svc;
   (void)femu_ps_retry_pending_dead_letters(svc->reg, at.logical, NULL, &ignored);
+  femu_ps_forward_service = previous;
   femu_ps_error_reset(&ignored);
 }
 

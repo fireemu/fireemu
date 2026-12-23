@@ -1851,8 +1851,8 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
         }
       }
     }
-    if (fs_fields_refused(svc, arena, doc_name, &mapped, true) || !validate_fields_map_write(&mapped) ||
-        !femu_fs_document_fits(femu_fs_document_name_size(doc_name), fs_value_size(&mapped, 0U))) {
+    if (fs_fields_refused(svc, arena, doc_name, &mapped, true) || !validate_fields_map_write(&mapped, svc->profile.firestore_enterprise) ||
+        !femu_fs_document_fits(femu_fs_document_name_size(doc_name), fs_value_size(&mapped, 0U), svc->profile.firestore_enterprise)) {
       femu_fs_managed_abort_delete(svc, out_staged);
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
@@ -1873,7 +1873,7 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
     ndoc.fields_map = mapped;
     ndoc.create_time = exists ? cur.create_time : ts;
     ndoc.update_time = ts;
-    if (!save_stored_doc(out_staged, &ndoc, arena)) {
+    if (!save_stored_doc(out_staged, &ndoc, arena, svc->profile.firestore_enterprise)) {
       femu_fs_managed_abort_delete(svc, out_staged);
       return FEMU_SVC_ERR_OOM;
     }

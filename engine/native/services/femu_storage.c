@@ -2427,7 +2427,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     if (response == 5U) {
       /* An active probe finalizes when `bytes STAR/N` matches the received byte count, otherwise reports progress. */
       do_finalize = femu_storage_probe_finalizes(u->state, has_cr, cr_form == 1U, is_star_zero,
-                                                 has_tot, tot, (uint64_t)u->received, req->body.len);
+                                                 has_tot, tot, u->has_declared_total, (uint64_t)u->received, req->body.len);
     } else if (!has_cr || is_star_zero) {
       uint32_t whole = femu_storage_compat_whole(is_star_zero, u->received, req->body.len,
                                                 femu_storage_object_limit(&svc->profile),

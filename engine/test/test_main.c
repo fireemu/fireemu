@@ -18994,7 +18994,6 @@ static FEMU_TEST_NOINLINE void test_m8_mfa_project_config(void) {
       {"updateMask=mfa", "{\"mfa\":{\"state\":\"ENABLED\",\"other\":1}}", "\"message\":\"INVALID_ARGUMENT\""},
       {"updateMask=mfa", "{\"mfa\":{\"state\":2}}", "\"message\":\"INVALID_ARGUMENT\""},
       {"updateMask=mfa", "{\"mfa\":[]}", "\"message\":\"INVALID_ARGUMENT\""},
-      {"updateMask=mfa.enabledProviders", "{\"mfa\":{\"enabledProviders\":[]}}", "\"message\":\"INVALID_ARGUMENT\""},
       {"updateMask=mfa..state", "{}", "\"message\":\"INVALID_ARGUMENT\""},
       {"updateMask=mfa&updateMask=mfa", "{\"mfa\":null}", "\"message\":\"INVALID_ARGUMENT\""},
       {"", "{\"mfa\":{\"state\":\"ENABLED\"},\"unknownMember\":1}",

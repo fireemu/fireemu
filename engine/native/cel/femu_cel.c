@@ -3181,6 +3181,13 @@ static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
   if (path_arg->kind != FEMU_CEL_VAL_PATH) {
     return make_soft_err();
   }
+  /* Reject unaddressable segments before canonicalization can alias a different document. */
+  if (path_arg->u.path_v.count != 0U && path_arg->u.path_v.segs == NULL) return make_soft_err();
+  for (size_t i = 0U; i < path_arg->u.path_v.count; i++) {
+    femu_slice_t segment = path_arg->u.path_v.segs[i];
+    if (segment.len == 0U || memchr(segment.ptr, '/', segment.len) != NULL)
+      return want_exists_bool ? make_bool_val(false) : (femu_cel_val_t){.kind = FEMU_CEL_VAL_NULL};
+  }
   /* Not a read: a path that is no document is refused before it is charged or cached (`eval.rs` `read_document`). */
   if (vm->req->non_document_access_fails && vm->req->service == FEMU_CEL_SERVICE_FIRESTORE) {
     const femu_slice_t *segs = path_arg->u.path_v.segs;
@@ -4978,20 +4985,12 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           } else {
             femu_cel_val_t sv = eval_global_builtin(vm, femu_slice_from_cstr("string"), &base[i], 1U);
             if (sv.kind == FEMU_CEL_VAL_HARD_ERR) return make_hard_err();
-            if (sv.kind != FEMU_CEL_VAL_STRING || sv.u.slice_v.len == 0U) {
+            if (sv.kind != FEMU_CEL_VAL_STRING || fcnt >= FEMU_CEL_MAX_PATH_SEGS) {
               soft = true;
               continue;
             }
-            /* Split embedded `/` in bound strings such as `$(path_str)` */
-            femu_slice_t s = sv.u.slice_v;
-            size_t p = (s.ptr[0] == '/') ? 1U : 0U;
-            while (p < s.len) {
-              size_t st = p;
-              while (p < s.len && s.ptr[p] != '/') p++;
-              if (p == st || fcnt >= FEMU_CEL_MAX_PATH_SEGS) { soft = true; break; }
-              flat_segs[fcnt++] = femu_slice_from_bytes(s.ptr + st, p - st);
-              if (p < s.len && s.ptr[p] == '/') p++;
-            }
+            /* A string binding contributes exactly one segment, even when empty. */
+            flat_segs[fcnt++] = sv.u.slice_v;
           }
         }
         vm->vsp -= cnt;

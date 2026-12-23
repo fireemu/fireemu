@@ -622,10 +622,8 @@ export async function createTestWorld(options={}){
     async run(command,args=[],runOptions={}){
       await queue.settled();check();
       const active=current;
-      const windows=process.platform==='win32';
-      const stdio=runOptions.stdio==='inherit'?['pipe','inherit','inherit']:['pipe','pipe','pipe'];
-      if(!windows)stdio.push('ipc');
-      const client=supervise(windows?binary.path:process.execPath,windows?['__test-world-command',command,...args]:[fileURLToPath(new URL('./testing-process.mjs',import.meta.url)),command,...args],{cwd:runOptions.cwd??options.cwd??process.cwd(),env:{...emptyEnvironment(process.env),...emptyEnvironment(runOptions.env??{}),...active.environment},stdio,commandOwner:!windows});
+      const stdio=runOptions.stdio==='inherit'?['pipe','inherit','inherit','ipc']:['pipe','pipe','pipe','ipc'];
+      const client=supervise(process.execPath,[fileURLToPath(new URL('./testing-process.mjs',import.meta.url)),command,...args],{cwd:runOptions.cwd??options.cwd??process.cwd(),env:{...emptyEnvironment(process.env),...emptyEnvironment(runOptions.env??{}),...active.environment},stdio,commandOwner:true});
       clients.add(client);
       const aborted=()=>{void stop(client).catch(()=>{});};
       runOptions.signal?.addEventListener('abort',aborted,{once:true});

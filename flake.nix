@@ -93,8 +93,8 @@
                 ./engine/native
                 ./engine/scripts/gen-ui-bundle.py
                 (pkgs.lib.fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h" || file.hasExt "inc") ./engine/tools)
-                ./tools/runner-node
-                ./tools/runner-python
+                ./engine/tools/runner-node
+                ./engine/tools/runner-python
               ];
             };
 
@@ -121,9 +121,9 @@
               runHook preInstall
               install -Dm755 engine/build/femu_cli $out/bin/fireemu
               mkdir -p $out/runner-node $out/runner-python
-              find tools/runner-node -maxdepth 1 -type f -name '*.mjs' ! -name '*.test.mjs' -exec cp {} $out/runner-node/ \;
-              cp tools/runner-python/runner.py $out/runner-python/
-              cp -r tools/runner-python/fireemu_runner $out/runner-python/
+              find engine/tools/runner-node -maxdepth 1 -type f -name '*.mjs' ! -name '*.test.mjs' -exec cp {} $out/runner-node/ \;
+              cp engine/tools/runner-python/runner.py $out/runner-python/
+              cp -r engine/tools/runner-python/fireemu_runner $out/runner-python/
               runHook postInstall
             '';
 
