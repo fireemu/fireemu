@@ -60,5 +60,5 @@ jobs:
           test -n "$version"
           test "$(./result/bin/fireemu --version)" = "fireemu $version"
           ./result/bin/fireemu doctor
-          test -f result/runner-node/index.mjs
+          test -f result/runner-node/femu_runner.mjs
           test -f result/runner-python/runner.py

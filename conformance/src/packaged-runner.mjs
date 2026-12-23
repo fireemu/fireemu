@@ -16,7 +16,12 @@ const isFile = (path) => {
 /** The runner scripts a package would ship beside `binary`, in the order the daemon tries them. */
 export function packagedRunnerCandidates(binary, realpath = realpathSync) {
   const dir = dirname(realpath(binary));
-  return [join(dir, "runner-node", "index.mjs"), join(dir, "..", "runner-node", "index.mjs")];
+  return [
+    join(dir, "runner-node", "femu_runner.mjs"),
+    join(dir, "..", "runner-node", "femu_runner.mjs"),
+    join(dir, "runner-node", "index.mjs"),
+    join(dir, "..", "runner-node", "index.mjs"),
+  ];
 }
 
 /** The packaged runner script beside `binary`, or undefined when the package ships none. */
