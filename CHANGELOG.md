@@ -12,10 +12,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Added
 
-- **2nd gen Auth triggers**: support `google.firebase.auth.user.v2.created` and `google.firebase.auth.user.v2.deleted` across the Node runner, Python runner, and C Functions daemon, delivering v2 CloudEvents with `data.value` / `data.oldValue`, `metadata.createTime`, `providerData[].uid`, and top-level `tenantid` attribute filtering.
+- **2nd gen Auth triggers**: support `google.firebase.auth.user.v2.created` and `google.firebase.auth.user.v2.deleted` across the Node runner, Python runner, and C Functions daemon, delivering v2 CloudEvents with `data.value` / `data.oldValue`, `metadata.createTime`, `providerData[].uid`, and top-level `tenantid` attribute filtering (suppressing v2 `onUserCreated` on first-time `signInWithCustomToken` to match production).
 - **Python 3.15 Functions runtime**: accept `python315` alongside `python310`–`python314` in `firebase.json` runtime validation (with updated C-with-PAL contract) and CLI diagnostics.
 - **Firestore `realtimeUpdatesMode`**: store and serve per-database `realtimeUpdatesMode` (`REALTIME_UPDATES_MODE_ENABLED` / `REALTIME_UPDATES_MODE_DISABLED`) across database Create, Get, List, and `updateMask` Patch (with C-with-PAL proofs and TLA+ verification), rejecting new gRPC/WebChannel `Listen` streams with `FAILED_PRECONDITION` when disabled under `strict` / `productionExact` profiles.
-- **Cloud Tasks per-task `retryConfig` and batch operations**: accept per-task `retryConfig` overrides over queue defaults and add `tasks:batchCreate` (1–100) and `tasks:batchDelete` (1–1000) under `strict` (with C-with-PAL contracts).
+- **Cloud Tasks per-task `retryConfig` and batch operations**: accept per-task `retryConfig` overrides over queue defaults and add `tasks:batchCreate` (1–100) and `tasks:batchDelete` (1–1000) under `strict` with `requestId` retry deduplication and `GET .../operations/<id>` lookup (with C-with-PAL contracts and `TaskBatchRetry` TLA+ verification).
 
 ### Fixed
 
