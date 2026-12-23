@@ -1347,6 +1347,9 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
   /* Production refuses an end user, signed in or not, a read-write transaction with its usual denial whatever the
    * rules say, and opens a read-only one (reference `rules.rs` `check_new_transaction`; the strict profile). */
   if (!femu_fs_tx_access(mode_read_only, admin_bypass, svc->profile.end_user_transactions)) {
+    static atomic_flag noted = ATOMIC_FLAG_INIT;
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && !atomic_flag_test_and_set(&noted))
+      fputs("note: firestore: strict refuses read-write beginTransaction for end users and unauthenticated clients even when rules allow writes. Use a read-only transaction or an Admin SDK.\n", stderr);
     return FEMU_SVC_ERR_PERMISSION_DENIED;
   }
   if (retry_tok.len > 0U) {
@@ -2121,8 +2124,13 @@ static const char *fs_precond_message(femu_svc_err_t err, femu_slice_t doc_name,
   return NULL;
 }
 
-static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t err, femu_slice_t doc_name,
-                                         femu_arena_t *arena, femu_slice_t *out_rest_precond_target) {
+static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t err, const fs_write_op_t *op,
+                                         const fs_staged_write_t *write, femu_arena_t *arena, femu_slice_t *out_rest_precond_target) {
+  femu_slice_t doc_name = op->doc_name;
+  if (femu_fs_precondition_text(err) == 3U) {
+    return fs_rest_write_precond_refusal(svc, err, doc_name, false,
+        write->had_existing ? write->before_doc.update_time : (femu_timestamp_t){0}, op->precond.update_time, arena);
+  }
   if (out_rest_precond_target) {
     *out_rest_precond_target = doc_name;
     return err;
@@ -2261,7 +2269,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   bool judged = !admin_bypass && (femu_services_firestore_ruleset(svc, proj, db) != NULL || fs_unruled_refuses(svc, proj, db));
   uint32_t rules = femu_fs_rules_order(admin_bypass, judged, svc->profile.kind == FEMU_PROFILE_STRICT);
   femu_svc_err_t held_precond = FEMU_SVC_OK;
-  femu_slice_t held_precond_doc = femu_slice_from_bytes(NULL, 0U);
+  size_t held_precond_index = 0U;
 
   for (size_t i = 0U; i < wcnt; i++) {
     const fs_write_op_t *op = &ops[i];
@@ -2294,7 +2302,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     uint32_t precondition = femu_fs_stage_precondition(perr, rules_first, held_precond != FEMU_SVC_OK);
     if (precondition == 1U) {
       held_precond = perr;
-      held_precond_doc = op->doc_name;
+      held_precond_index = i;
     } else if (precondition == 3U) {
       femu_btree_destroy(out_final_tree);
       if (tx != NULL) {
@@ -2302,7 +2310,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         tx->state = FEMU_TX_SLOT_TERMINATED;
         tx->commit_refused = svc->profile.kind == FEMU_PROFILE_STRICT;
       }
-      return fs_precond_refusal(svc, perr, op->doc_name, arena, out_rest_precond_target);
+      return fs_precond_refusal(svc, perr, op, &staged[i], arena, out_rest_precond_target);
     }
 
     uint32_t action = femu_fs_nonupdate_action(kind, op->transform_count, perr, staged[i].had_existing);
@@ -2551,7 +2559,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       tx->state = FEMU_TX_SLOT_TERMINATED;
       tx->commit_refused = svc->profile.kind == FEMU_PROFILE_STRICT;
     }
-    return fs_precond_refusal(svc, held_precond, held_precond_doc, arena, out_rest_precond_target);
+    return fs_precond_refusal(svc, held_precond, &ops[held_precond_index], &staged[held_precond_index],
+                              arena, out_rest_precond_target);
   }
 
   /* Another active read-write transaction's locks: the write waits or is refused, and changes
@@ -3910,7 +3919,12 @@ static bool fs_json_keys_within(const femu_json_val_t *obj, const char *const *a
       femu_slice_t name = femu_slice_from_cstr(allowed[k]);
       known = key.len == 0U ? name.len == 0U : name.len != 0U && femu_fs_qinput_name(key.ptr, key.len, name.ptr, name.len, false);
     }
-    if (!known) return false;
+    if (!known) {
+      fputs("note: firestore: unknown request field ", stderr);
+      fs_rules_fput_quoted(stderr, "", key, femu_svc_log_prefix(true, key.len));
+      fputc('\n', stderr);
+      return false;
+    }
   }
   return true;
 }
@@ -4025,8 +4039,8 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                                      const char **out_reason,
                                      const char **out_content_type,
                                      femu_slice_t *out_body) {
-  static const char *const kKeys[] = {"pageSize", "pageToken", "readTime", "requestOptions"};
-  static const char *const kProtoKeys[] = {"page_size", "page_token", "read_time", "request_options"};
+  static const char *const kKeys[] = {"pageSize", "pageToken", "readTime", "requestOptions", "parent"};
+  static const char *const kProtoKeys[] = {"page_size", "page_token", "read_time", "request_options", NULL};
   femu_json_val_t jbody = *parsed_body;
   if (jbody.kind != FEMU_JSON_OBJECT) {
     return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsPayloadInvalid,
@@ -4038,13 +4052,15 @@ static bool rest_list_collection_ids(femu_services_t *svc,
     return true;
   }
   femu_json_member_t normalized[sizeof(kKeys) / sizeof(kKeys[0])];
-  const femu_json_val_t *jparent = femu_json_object_get(&jbody, femu_slice_from_cstr("parent"));
-  size_t recognized = (size_t)(strict && jparent != NULL && jparent->kind == FEMU_JSON_NULL);
+  if (!strict && !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(*kKeys)))
+    return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsPayloadInvalid,
+                          out_status, out_reason, out_content_type, out_body);
+  size_t recognized = 0U;
   size_t field_count = 0U;
   for (size_t i = 0U; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
     femu_slice_t key = femu_slice_from_cstr(kKeys[i]);
     const femu_json_val_t *canonical = femu_json_object_get(&jbody, key);
-    const femu_json_val_t *proto = strict ? femu_json_object_get(&jbody, femu_slice_from_cstr(kProtoKeys[i])) : NULL;
+    const femu_json_val_t *proto = strict && kProtoKeys[i] ? femu_json_object_get(&jbody, femu_slice_from_cstr(kProtoKeys[i])) : NULL;
     recognized += femu_fs_listing_spellings(canonical != NULL, proto != NULL);
     /* The transcoder skips nulls and visits canonical keys before their proto aliases. */
     const femu_json_val_t *value = proto != NULL && proto->kind != FEMU_JSON_NULL ? proto : canonical;
@@ -4488,13 +4504,12 @@ static bool rest_partition_query(femu_services_t *svc,
                                  const char **out_content_type,
                                  femu_slice_t *out_body) {
   static const char *const kKeys[] = {"structuredQuery", "partitionCount", "pageToken",
-                                      "pageSize",        "readTime",       "requestOptions"};
+                                      "pageSize",        "readTime",       "requestOptions", "parent"};
   femu_json_val_t jbody = *parsed_body;
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   if (!strict && jbody.kind != FEMU_JSON_OBJECT) FS_PARTITION_REFUSE(kFsPayloadInvalid);
   if (strict && fs_reply_schema_refusal(&jbody, &kTcPartitionQuery, false, arena, out_status, out_reason, out_content_type, out_body)) return true;
-  if (strict ? fs_rest_member(&jbody, "parent", NULL, true) != NULL
-             : !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
+  if (!strict && !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
     FS_PARTITION_REFUSE(kFsPayloadInvalid);
   }
   if (fs_owner_only_refuses(svc, proj, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
@@ -4853,21 +4868,25 @@ static bool rest_batch_write(femu_services_t *svc,
                              const char **out_reason,
                              const char **out_content_type,
                              femu_slice_t *out_body) {
-  static const char *const kKeys[] = {"writes", "labels"};
+  static const char *const kKeys[] = {"writes", "labels", "database"};
   femu_json_val_t jbody = *parsed_body;
   if (jbody.kind != FEMU_JSON_OBJECT) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   femu_slice_t unknown = {0};
   for (size_t i = 0U; i < jbody.u.object_val.count; i++) {
     femu_slice_t key = jbody.u.object_val.members[i].key;
     bool known = femu_slice_eq(key, femu_slice_from_cstr(kKeys[0])) ||
-                 femu_slice_eq(key, femu_slice_from_cstr(kKeys[1]));
+                 femu_slice_eq(key, femu_slice_from_cstr(kKeys[1])) ||
+                 femu_slice_eq(key, femu_slice_from_cstr(kKeys[2]));
     int cmp = !known && unknown.ptr ? femu_slice_cmp(key, unknown) : 0;
     if (femu_fs_request_first_unknown(known, unknown.ptr != NULL, cmp)) unknown = key;
   }
   uint32_t issue = femu_fs_batch_unknown_kind(unknown.ptr != NULL, femu_slice_eq(unknown, femu_slice_from_cstr("transaction")));
   if (issue != 0U) {
     if (issue == 1U) {
-      fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Payload isn't valid for request.");
+      fputs("note: firestore: unknown request field ", stderr);
+      fs_rules_fput_quoted(stderr, "", unknown, femu_svc_log_prefix(true, unknown.len));
+      fputc('\n', stderr);
+      fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsPayloadInvalid);
       FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     }
     svc_buf_t message;

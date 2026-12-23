@@ -1980,8 +1980,8 @@ static bool auth_admin_query_strict(const femu_services_t *svc,
   auth_sort_field_t field = AUTH_SORT_LOCAL_ID;
   const femu_json_val_t *jsort = femu_json_object_get(jb, femu_slice_from_cstr("sortBy"));
   if (jsort != NULL && jsort->kind != FEMU_JSON_NULL) {
-    if (jsort->kind != FEMU_JSON_STRING) return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid sortBy", AUTH_OUT);
-    femu_slice_t name = jsort->u.str_val;
+    femu_slice_t name = auth_json_str_member(jb, "sortBy");
+    if (name.ptr == NULL) return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid sortBy", AUTH_OUT);
     _Static_assert(AUTH_SORT_LOCAL_ID == 0 && AUTH_SORT_NAME == 1 && AUTH_SORT_CREATED_AT == 2 &&
                    AUTH_SORT_LAST_LOGIN_AT == 3 && AUTH_SORT_EMAIL == 4, "The query decoder returns the sort field index");
     uint32_t sort = femu_auth_query_sort(femu_slice_eq(name, femu_slice_from_cstr("NAME")),
@@ -2006,11 +2006,12 @@ static bool auth_admin_query_strict(const femu_services_t *svc,
     field = (auth_sort_field_t)sort;
   }
   const femu_json_val_t *jorder = femu_json_object_get(jb, femu_slice_from_cstr("order"));
-  bool text = jorder != NULL && jorder->kind == FEMU_JSON_STRING;
+  femu_slice_t order = auth_json_str_member(jb, "order");
+  bool text = order.ptr != NULL;
   uint32_t direction = femu_auth_query_direction(auth_json_has_non_null(jorder), text,
-      text && femu_slice_eq(jorder->u.str_val, femu_slice_from_cstr("DESC")),
-      text && femu_slice_eq(jorder->u.str_val, femu_slice_from_cstr("ASC")),
-      text && femu_slice_eq(jorder->u.str_val, femu_slice_from_cstr("ORDER_UNSPECIFIED")));
+      text && femu_slice_eq(order, femu_slice_from_cstr("DESC")),
+      text && femu_slice_eq(order, femu_slice_from_cstr("ASC")),
+      text && femu_slice_eq(order, femu_slice_from_cstr("ORDER_UNSPECIFIED")));
   if (direction == 0U) return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid order", AUTH_OUT);
   bool desc = direction == 2U;
   const femu_json_val_t *jlimit = femu_json_object_get(jb, femu_slice_from_cstr("limit"));

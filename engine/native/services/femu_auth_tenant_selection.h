@@ -148,18 +148,31 @@ static inline uint8_t femu_tn_admin_target(bool strict, bool lookup, bool cookie
   return token ? FEMU_TN_USE_TOKEN : FEMU_TN_KEEP_PROJECT;
 }
 
-#define FEMU_TN_MISSING_DEFER 0U
+#define FEMU_TN_MISSING_CREATE 0U
 #define FEMU_TN_MISSING_NOT_FOUND 1U
 #define FEMU_TN_MISSING_EXPLAIN 2U
 
-/* The emulator may defer an unknown tenant to the project. A deleted tenant never falls back to the project. */
-static inline uint8_t femu_tn_missing(bool strict, uint8_t route, bool deleted)
-  _ensures(return == (strict ? (route == 2 ? 1 : 2) : (route == 1 || (route == 2 && deleted) ? 1 : (deleted ? 2 : 0))))
-  _ensures(deleted ==> return != 0)
+#define FEMU_TN_MISSING_BAD_TOKEN 3U
+#define FEMU_TN_MISSING_BAD_KEY 4U
+
+/* IDトークン、拒否されたAPIキー、削除・リセット済みのIDからは作成しない。 */
+static inline uint8_t femu_tn_missing(bool strict, uint8_t route, bool deleted, bool past, bool valid, bool owner,
+                                      bool credential, bool refused, bool token)
+  _ensures(return == (strict ? (route == 2 ? 1 : 2) :
+                      deleted ? (route == 1 || route == 2 ? 1 : 2) :
+                      refused ? 4 : token ? 3 :
+                      (!past && valid && (route == 2 || (credential && (route == 3 || route == 6)) ||
+                       (owner && (route == 1 || route == 4))) ? 0 : (route == 1 || route == 2 ? 1 : 2))))
+  _ensures(return == 0 ==> !strict && !deleted && !past && valid && !refused && !token && route != 5)
 {
   if (strict) return route == 2U ? FEMU_TN_MISSING_NOT_FOUND : FEMU_TN_MISSING_EXPLAIN;
-  if (route == 1U || (route == 2U && deleted)) return FEMU_TN_MISSING_NOT_FOUND;
-  return deleted ? FEMU_TN_MISSING_EXPLAIN : FEMU_TN_MISSING_DEFER;
+  if (!deleted) {
+    if (refused) return FEMU_TN_MISSING_BAD_KEY;
+    if (token) return FEMU_TN_MISSING_BAD_TOKEN;
+    if (!past && valid && (route == 2U || (credential && (route == 3U || route == 6U)) ||
+                           (owner && (route == 1U || route == 4U)))) return FEMU_TN_MISSING_CREATE;
+  }
+  return route == 1U || route == 2U ? FEMU_TN_MISSING_NOT_FOUND : FEMU_TN_MISSING_EXPLAIN;
 }
 
 #endif

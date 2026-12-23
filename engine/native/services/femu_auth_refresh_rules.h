@@ -73,11 +73,11 @@ static inline bool femu_auth_firebase_claim(bool provider, bool strict, bool ten
   return provider || strict || tenant || epoch;
 }
 
-/* Custom sign-ins expose the identities map even under the emulator profile. */
-static inline bool femu_auth_show_identities(bool strict, bool custom)
-  _ensures(return == (strict || custom))
+/* どちらのプロファイルでも匿名ユーザーを含めてidentitiesを発行する。 */
+static inline bool femu_auth_show_identities(bool strict, bool emulator)
+  _ensures(return == (strict || emulator))
 {
-  return strict || custom;
+  return strict || emulator;
 }
 
 /* Only a refreshable strict session carries the blocking hook's transient claims. */

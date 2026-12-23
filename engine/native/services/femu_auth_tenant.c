@@ -304,7 +304,7 @@ static bool tn_answer_text(const femu_services_t *svc, femu_slice_t project, fem
   femu_slice_t label = femu_slice_from_bytes(NULL, 0U);
   if (read) label = tn_concat3(arena, project, femu_slice_from_cstr("/tenants/"), id);
   if (!femu_tn_answer_ready(name.ptr != NULL, read, label.ptr != NULL)) return false;
-  return auth_config_tenant_answer(arena, doc, name, label, out);
+  return auth_config_tenant_answer(arena, doc, name, label, svc->profile.kind == FEMU_PROFILE_EMULATOR, out);
 }
 
 static size_t tn_saml_route_base(const femu_rest_path_t *rp) {
@@ -639,15 +639,24 @@ static bool tn_new_id(const femu_cow_btree_t *store, const femu_json_val_t *disp
   return false;
 }
 
+/* 自動作成ではIDを指定する。成功時には応答を作らず、元のリクエストの処理を続ける。 */
 static bool tn_create(femu_services_t *svc, const femu_http1_req_t *req, const femu_qparams_t *qp, femu_slice_t project, bool strict,
+                      femu_slice_t id,
                       femu_i128_t now, femu_arena_t *arena, uint16_t *out_status, const char **out_reason,
                       const char **out_content_type, femu_slice_t *out_body) {
   const femu_json_val_t *doc;
-  if (auth_config_tenant_write(NULL, req, qp, true, strict, now, arena, &doc, AUTH_OUT)) return true;
-  femu_slice_t id;
+  bool implicit = id.ptr != NULL;
   uint64_t seq;
-  if (!tn_new_id(&svc->auth_store, femu_json_object_get(doc, femu_slice_from_cstr("displayName")), arena, &id, &seq)) {
-    return auth_reply_oom(arena, AUTH_OUT);
+  if (implicit) {
+    seq = tn_stored_seq(&svc->auth_store);
+    doc = auth_config_parse_stored(arena, femu_slice_from_cstr(
+        "{\"allowPasswordSignup\":true,\"disableAuth\":false,\"enableEmailLinkSignin\":true,"
+        "\"enableAnonymousUser\":true,\"mfaConfig\":{\"state\":\"ENABLED\",\"enabledProviders\":[\"PHONE_SMS\"]}}"));
+    if (!doc || arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+  } else {
+    if (auth_config_tenant_write(NULL, req, qp, true, strict, now, arena, &doc, AUTH_OUT)) return true;
+    if (!tn_new_id(&svc->auth_store, femu_json_object_get(doc, femu_slice_from_cstr("displayName")), arena, &id, &seq))
+      return auth_reply_oom(arena, AUTH_OUT);
   }
   doc = auth_config_apply_tenant_overrides(svc, &svc->auth_store, project, id, doc, arena);
   if (doc == NULL) return auth_reply_oom(arena, AUTH_OUT);
@@ -662,6 +671,7 @@ static bool tn_create(femu_services_t *svc, const femu_http1_req_t *req, const f
     return auth_reply_oom(arena, AUTH_OUT);
   }
   femu_btree_adopt_fork(&svc->auth_store, &staged);
+  if (implicit) return false;
   femu_slice_t text;
   if (!tn_answer_text(svc, project, id, doc, false, arena, &text)) return auth_reply_oom(arena, AUTH_OUT);
   *out_body = text;
@@ -755,6 +765,22 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
   return true;
 }
 
+typedef enum {
+  TN_ROUTE_NONE,
+  TN_ROUTE_TENANT_PATH,   /* v1/projects/{p}/tenants/{t}/... (the administrator's) */
+  TN_ROUTE_EMULATOR_PATH, /* emulator/v1/projects/{p}/tenants/{t}/{leaf} */
+  TN_ROUTE_END_USER,      /* v1/accounts:*, v2/accounts/mfa*, the legacy relying party */
+  TN_ROUTE_PROJECT_ADMIN, /* v1/projects/{p}/accounts..., v1/projects/{p}:* */
+  TN_ROUTE_SECURE_TOKEN,  /* securetoken v1/token */
+  TN_ROUTE_CLIENT_CONFIG, /* v2/passwordPolicy, v2/recaptchaConfig */
+  TN_ROUTE_TENANT_IDP,    /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs}[/{id}] */
+  TN_ROUTE_SAML           /* [admin/]v2/projects/{p}[/tenants/{t}]/inboundSamlConfigs[/{id}] */
+} tn_route_t;
+
+_Static_assert(TN_ROUTE_NONE == 0 && TN_ROUTE_TENANT_PATH == 1 && TN_ROUTE_EMULATOR_PATH == 2 && TN_ROUTE_END_USER == 3 &&
+               TN_ROUTE_PROJECT_ADMIN == 4 && TN_ROUTE_SECURE_TOKEN == 5 && TN_ROUTE_CLIENT_CONFIG == 6 &&
+               TN_ROUTE_TENANT_IDP == 7 && TN_ROUTE_SAML == 8, "tenant route values");
+
 bool femu_auth_tenant_route(femu_services_t *svc,
                             const femu_http1_req_t *req,
                             const femu_rest_path_t *rp,
@@ -780,10 +806,18 @@ bool femu_auth_tenant_route(femu_services_t *svc,
     return auth_config_reply_v2(arena, 400U, "INVALID_PROJECT_ID", AUTH_OUT);
   }
   if (operation == FEMU_TN_LIST) return tn_list(svc, req->query_raw, project, strict, arena, AUTH_OUT);
-  if (operation == FEMU_TN_CREATE) return tn_create(svc, req, qp, project, strict, now, arena, AUTH_OUT);
+  if (operation == FEMU_TN_CREATE) return tn_create(svc, req, qp, project, strict, (femu_slice_t){0}, now, arena, AUTH_OUT);
   uint64_t inc = 0ULL;
   const femu_json_val_t *doc = NULL;
   bool found = tn_load(&svc->auth_store, tenant, arena, &inc, &doc);
+  bool valid = !found && operation != FEMU_TN_DELETE && femu_auth_tenant_id_ok(tenant.ptr, tenant.len);
+  if (valid && femu_tn_missing(strict, TN_ROUTE_TENANT_PATH, tn_has(&svc->auth_store, kGonePrefix, tenant),
+                               tn_past(&svc->auth_store, tenant), valid, admin_bypass, false, false, false) == FEMU_TN_MISSING_CREATE) {
+    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+    if (tn_create(svc, req, qp, project, strict, tenant, now, arena, AUTH_OUT)) return true;
+    found = tn_load(&svc->auth_store, tenant, arena, &inc, &doc);
+    if (!found) return auth_reply_oom(arena, AUTH_OUT);
+  }
   const femu_json_val_t *next = NULL;
   bool answered = operation == FEMU_TN_PATCH && auth_config_tenant_write(found ? doc : NULL, req, qp, false, strict, now, arena, &next, AUTH_OUT);
   uint8_t action = femu_tn_item_action(operation, found, answered);
@@ -811,22 +845,6 @@ bool femu_auth_tenant_route(femu_services_t *svc,
 }
 
 /* --- The Tenant a Request Is For --- */
-
-typedef enum {
-  TN_ROUTE_NONE,
-  TN_ROUTE_TENANT_PATH,   /* v1/projects/{p}/tenants/{t}/... (the administrator's) */
-  TN_ROUTE_EMULATOR_PATH, /* emulator/v1/projects/{p}/tenants/{t}/{leaf} */
-  TN_ROUTE_END_USER,      /* v1/accounts:*, v2/accounts/mfa*, the legacy relying party */
-  TN_ROUTE_PROJECT_ADMIN, /* v1/projects/{p}/accounts..., v1/projects/{p}:* */
-  TN_ROUTE_SECURE_TOKEN,  /* securetoken v1/token */
-  TN_ROUTE_CLIENT_CONFIG, /* v2/passwordPolicy, v2/recaptchaConfig */
-  TN_ROUTE_TENANT_IDP,    /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs}[/{id}] */
-  TN_ROUTE_SAML           /* [admin/]v2/projects/{p}[/tenants/{t}]/inboundSamlConfigs[/{id}] */
-} tn_route_t;
-
-_Static_assert(TN_ROUTE_NONE == 0 && TN_ROUTE_TENANT_PATH == 1 && TN_ROUTE_EMULATOR_PATH == 2 && TN_ROUTE_END_USER == 3 &&
-               TN_ROUTE_PROJECT_ADMIN == 4 && TN_ROUTE_SECURE_TOKEN == 5 && TN_ROUTE_CLIENT_CONFIG == 6 &&
-               TN_ROUTE_TENANT_IDP == 7 && TN_ROUTE_SAML == 8, "tenant route values");
 
 /* The route class and, for a tenant path, the tenant and the route without its `tenants/{t}` segments. */
 static tn_route_t tn_classify(const femu_rest_path_t *rp, femu_slice_t *out_tenant, femu_rest_path_t *out_rp) {
@@ -1246,6 +1264,8 @@ bool auth_tenant_enter(femu_services_t *svc,
                        const femu_qparams_t *qp,
                        femu_slice_t default_project_id,
                        bool admin_bypass,
+                       bool has_key,
+                       bool key_refused,
                        femu_i128_t now,
                        femu_arena_t *arena,
                        auth_tenant_scope_t *scope,
@@ -1253,7 +1273,6 @@ bool auth_tenant_enter(femu_services_t *svc,
                        const char **out_reason,
                        const char **out_content_type,
                        femu_slice_t *out_body) {
-  (void)now;
   memset(scope, 0, sizeof(*scope));
   g_tenant.active = false;
   if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
@@ -1284,8 +1303,15 @@ bool auth_tenant_enter(femu_services_t *svc,
     uint64_t inc;
     const femu_json_val_t *doc;
     if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, &doc)) {
-      if (!strict) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
-      return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
+      if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+      if (strict) return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
+      bool valid = femu_auth_tenant_id_ok(path_tenant.ptr, path_tenant.len);
+      uint8_t action = femu_tn_missing(strict, TN_ROUTE_TENANT_PATH, valid && tn_has(&svc->auth_store, kGonePrefix, path_tenant),
+                                      tn_past(&svc->auth_store, path_tenant), valid, admin_bypass, has_key, key_refused, false);
+      if (action == FEMU_TN_MISSING_BAD_KEY) return false;
+      if (action != FEMU_TN_MISSING_CREATE) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
+      if (tn_create(svc, req, qp, default_project_id, strict, path_tenant, now, arena, AUTH_OUT)) return true;
+      if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, &doc)) return auth_reply_oom(arena, AUTH_OUT);
     }
     if (!tn_install(svc, path_tenant, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
     return false;
@@ -1374,12 +1400,18 @@ bool auth_tenant_enter(femu_services_t *svc,
   uint64_t inc;
   const femu_json_val_t *doc;
   if (!tn_load(&svc->auth_store, target, arena, &inc, &doc)) {
-    uint64_t gone;
-    bool deleted = !strict && tn_gone(&svc->auth_store, target, arena, &gone);
-    uint8_t action = femu_tn_missing(strict, (uint8_t)route, deleted);
-    if (action == FEMU_TN_MISSING_DEFER) return false;
+    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+    bool valid = femu_auth_tenant_id_ok(target.ptr, target.len);
+    bool deleted = valid && tn_has(&svc->auth_store, kGonePrefix, target);
+    bool token = auth_json_has_non_null(femu_json_object_get(&body, femu_slice_from_cstr("idToken")));
+    uint8_t action = femu_tn_missing(strict, (uint8_t)route, deleted, tn_past(&svc->auth_store, target), valid, admin_bypass,
+                                    has_key || auth_header_present(req, "authorization"), key_refused, token);
+    if (action == FEMU_TN_MISSING_BAD_KEY) return false; /* 呼び出し元のAPIキー拒否へ */
+    if (action == FEMU_TN_MISSING_BAD_TOKEN) return auth_reply_invalid(arena, "INVALID_ID_TOKEN", AUTH_OUT);
     if (action == FEMU_TN_MISSING_NOT_FOUND) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
-    return tn_reply_missing(svc, target, route, strict, arena, AUTH_OUT);
+    if (action == FEMU_TN_MISSING_EXPLAIN) return tn_reply_missing(svc, target, route, strict, arena, AUTH_OUT);
+    if (tn_create(svc, req, qp, default_project_id, strict, target, now, arena, AUTH_OUT)) return true;
+    if (!tn_load(&svc->auth_store, target, arena, &inc, &doc)) return auth_reply_oom(arena, AUTH_OUT);
   }
   if (route == TN_ROUTE_END_USER || route == TN_ROUTE_SECURE_TOKEN) {
     bool secure_token = false;

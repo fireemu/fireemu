@@ -4023,6 +4023,7 @@ bool auth_config_tenant_answer(femu_arena_t *arena,
                                const femu_json_val_t *doc,
                                femu_slice_t name,
                                femu_slice_t hash_label,
+                               bool emulator,
                                femu_slice_t *out_text) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 512U);
@@ -4039,7 +4040,9 @@ bool auth_config_tenant_answer(femu_arena_t *arena,
   }
   for (size_t i = 0U; i < 3U; i++) {
     const char *key = femu_authcfg_tenant_switch(i);
-    if (cfg_doc_bool(doc, key)) cfg_put_member(&b, key, CFG_S("true"));
+    const femu_json_val_t *value = cj_get(doc, key);
+    if (value && value->kind == FEMU_JSON_BOOL && (value->u.bool_val || emulator))
+      cfg_put_member(&b, key, CFG_S(value->u.bool_val ? "true" : "false"));
   }
   bool ok = true;
   if (hash_label.ptr != NULL) {
@@ -4057,8 +4060,11 @@ bool auth_config_tenant_answer(femu_arena_t *arena,
     }
   }
   if (cfg_doc_bool(doc, "enableAnonymousUser")) cfg_put_member(&b, "enableAnonymousUser", CFG_S("true"));
+  else if (emulator && !cj_is_null(cj_get(doc, "enableAnonymousUser"))) cfg_put_member(&b, "enableAnonymousUser", CFG_S("false"));
+  if (emulator && !cj_is_null(cj_get(doc, "autodeleteAnonymousUsers")))
+    cfg_put_member(&b, "autodeleteAnonymousUsers", CFG_S(cfg_doc_bool(doc, "autodeleteAnonymousUsers") ? "true" : "false"));
   const femu_json_val_t *inheritance = cj_get(doc, "inheritance");
-  inheritance = cj_is_obj(inheritance) ? cj_without_false(arena, inheritance) : cj_obj(arena);
+  inheritance = cj_is_obj(inheritance) ? (emulator ? inheritance : cj_without_false(arena, inheritance)) : cj_obj(arena);
   const femu_json_val_t *sms = cj_get(doc, "smsRegionConfig");
   const struct {
     const char *name;
@@ -4085,7 +4091,7 @@ bool auth_config_tenant_answer(femu_arena_t *arena,
   }
   if (ok && show.client) {
     const femu_json_val_t *permissions = cj_get(cj_get(doc, "client"), "permissions");
-    permissions = cj_is_obj(permissions) ? cj_without_false(arena, permissions) : cj_obj(arena);
+    permissions = cj_is_obj(permissions) ? (emulator ? permissions : cj_without_false(arena, permissions)) : cj_obj(arena);
     femu_slice_t text = cj_text(arena, permissions);
     ok = text.ptr != NULL;
     if (ok) {
@@ -4463,7 +4469,7 @@ static bool cfg_client_recaptcha_config(const femu_services_t *svc,
                                         const char **out_content_type,
                                         femu_slice_t *out_body) {
   static const char kClientTypes[] =
-      "CLIENT_TYPE_UNSPECIFIED\0" "CLIENT_TYPE_WEB\0" "CLIENT_TYPE_ANDROID\0" "CLIENT_TYPE_IOS\0";
+      "CLIENT_TYPE_UNSPECIFIED\0" "CLIENT_TYPE_WEB\0" "CLIENT_TYPE_ANDROID\0" "CLIENT_TYPE_IOS\0" "0\0" "1\0" "2\0" "3\0";
   femu_slice_t client_type = {0}, version;
   bool has_type = qp != NULL && femu_svc_get_qparam(qp, "clientType", &client_type);
   bool known = has_type && FEMU_AUTH_NAMED(client_type, kClientTypes);

@@ -24,10 +24,11 @@ static inline uint32_t femu_fs_stored_case(bool left, bool right, uint32_t a, ui
 }
 
 static inline uint32_t femu_fs_precondition_text(uint32_t error)
-  _ensures(return == (error == 4 ? 1 : error == 3 ? 2 : 0))
+  _ensures(return == (error == 4 ? 1 : error == 3 ? 2 : error == 5 ? 3 : 0))
 {
   if (error == 4U) return 1U;
-  return error == 3U ? 2U : 0U;
+  if (error == 3U) return 2U;
+  return error == 5U ? 3U : 0U;
 }
 
 /* Continue, compare pinned reads, or refuse a read-only modification with or without termination. */

@@ -106,6 +106,19 @@ SignUp(i, u) ==
   /\ idtok' = idtok \cup {<<i, reg[i], u, epoch>>}
   /\ UNCHANGED <<reg, gone, seq, accepted, past, snap, epoch, acceptedId, revived, used, dup>>
 
+(* emulatorの未登録IDは同じ要求で作成し、そのテナントにだけ書き込む。削除済みIDとリセットで消えたIDの扱いは通常の作成と共通。 *)
+ImplicitCreate(i, u, client) ==
+  /\ seq <= MaxSeq
+  /\ CanCreate(i)
+  /\ reg' = [reg EXCEPT ![i] = seq]
+  /\ seq' = seq + 1
+  /\ used' = used \cup {seq}
+  /\ dup' = (dup \/ seq \in used)
+  /\ accounts' = accounts \cup {<<i, seq, u>>}
+  /\ refresh' = IF client THEN refresh \cup {<<i, seq, u>>} ELSE refresh
+  /\ idtok' = IF client THEN idtok \cup {<<i, seq, u, epoch>>} ELSE idtok
+  /\ UNCHANGED <<gone, accepted, past, snap, epoch, acceptedId, revived>>
+
 (* Admin create (allows specifying localId): issues no tokens. *)
 AdminCreate(i, u) ==
   /\ reg[i] # 0
@@ -187,6 +200,7 @@ ReplaceFails ==
 Next ==
   \/ \E i \in Ids : Create(i) \/ Delete(i)
   \/ \E i \in Ids, u \in Uids : SignUp(i, u) \/ AdminCreate(i, u)
+  \/ \E i \in Ids, u \in Uids, client \in BOOLEAN : ImplicitCreate(i, u, client)
   \/ \E i \in Ids, n \in Incs, u \in Uids : Refresh(i, n, u) \/ \E e \in Eps : UseIdToken(i, n, u, e)
   \/ Reset \/ Checkpoint \/ Restore \/ ReplaceFails
   (* Terminal state where all tenants are deleted or MaxSeq is exhausted stutters rather than deadlocks. *)

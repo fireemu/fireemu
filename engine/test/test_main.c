@@ -6669,7 +6669,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   femu_json_val_t ja;
   CHECK(body_a != NULL && femu_json_parse(femu_slice_from_cstr(body_a + 4), &arena, &ja) == FEMU_JSON_OK);
   femu_slice_t tok_a_sl = femu_json_object_get(&ja, femu_slice_from_cstr("idToken"))->u.str_val;
-  char tok_a_buf[512];
+  char tok_a_buf[1024];
   CHECK(tok_a_sl.len < sizeof(tok_a_buf));
   memcpy(tok_a_buf, tok_a_sl.ptr, tok_a_sl.len);
   tok_a_buf[tok_a_sl.len] = '\0';
@@ -6794,7 +6794,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   femu_json_val_t ju;
   CHECK(body_u != NULL && femu_json_parse(femu_slice_from_cstr(body_u + 4), &arena, &ju) == FEMU_JSON_OK);
   femu_slice_t tok_a2_sl = femu_json_object_get(&ju, femu_slice_from_cstr("idToken"))->u.str_val;
-  char tok_a2_buf[512];
+  char tok_a2_buf[1024];
   CHECK(tok_a2_sl.len < sizeof(tok_a2_buf));
   memcpy(tok_a2_buf, tok_a2_sl.ptr, tok_a2_sl.len);
   tok_a2_buf[tok_a2_sl.len] = '\0';
@@ -23039,7 +23039,7 @@ static FEMU_TEST_NOINLINE void test_fs_rest_write_preconditions(void) {
     CHECK(fsc_has(body, "Document \\\"projects/p1/databases/(default)/documents/docs/missing\\\" not found."));
     CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/docs/old", "currentDocument.updateTime=2000-01-01T00%3A00%3A00Z",
                   "owner", NULL, &body) == 400U);
-    CHECK(fsc_has(body, "update time precondition failed for projects/p1/databases/(default)/documents/docs/old"));
+    CHECK(fsc_has(body, "the stored version (1788004860000000) does not match the required base version (946684800000000)"));
     const char *atomic =
         "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/docs/new\",\"fields\":{}}},"
         "{\"verify\":\"projects/p1/databases/(default)/documents/docs/missing\",\"currentDocument\":{\"exists\":true}}]}";

@@ -680,6 +680,8 @@ bool auth_tenant_enter(femu_services_t *svc,
                        const femu_qparams_t *qp,
                        femu_slice_t default_project_id,
                        bool admin_bypass,
+                       bool has_key,
+                       bool key_refused,
                        femu_i128_t now,
                        femu_arena_t *arena,
                        auth_tenant_scope_t *scope,
@@ -789,6 +791,7 @@ bool auth_config_tenant_answer(femu_arena_t *arena,
                                const femu_json_val_t *doc,
                                femu_slice_t name,
                                femu_slice_t hash_label,
+                               bool emulator,
                                femu_slice_t *out_text);
 /* The stored document's text and back. */
 const femu_json_val_t *auth_config_parse_stored(femu_arena_t *arena, femu_slice_t text);

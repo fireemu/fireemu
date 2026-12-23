@@ -1080,19 +1080,18 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
                                      const char **out_reason,
                                      const char **out_content_type,
                                      femu_slice_t *out_body) {
-  /* A request for a tenant runs in that tenant's store (`femu_auth_tenant.c`). */
+  /* 未登録のAPIキーではテナントを作らない。削除済みテナントのエラーを先に返す順序は保つ。 */
+  const char *service = auth_api_service(rp);
+  femu_slice_t mp_key = {0};
+  bool key = service != NULL && auth_resolve_api_key(svc, req, qp, arena, &mp_key);
+  bool refused = key && femu_auth_api_key_refused(true, svc->profile.auth_api_key_count > 0U, auth_key_in_default_list(svc, mp_key),
+                                                 auth_project_api_key_registered(svc, mp_key), auth_project_has_named_sessions(svc),
+                                                 auth_project_path_has_project(rp));
   auth_tenant_scope_t scope;
-  if (auth_tenant_enter(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, &scope, AUTH_OUT)) return true;
-  {
-    const char *service = auth_api_service(rp);
-    femu_slice_t mp_key = femu_slice_from_bytes(NULL, 0U);
-    if (service != NULL && auth_resolve_api_key(svc, req, qp, arena, &mp_key) &&
-        femu_auth_api_key_refused(true, svc->profile.auth_api_key_count > 0U, auth_key_in_default_list(svc, mp_key),
-                                  auth_project_api_key_registered(svc, mp_key), auth_project_has_named_sessions(svc),
-                                  auth_project_path_has_project(rp))) {
-      if (scope.active && !auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);
-      return auth_reply_identity_text(arena, 400U, "Bad Request", auth_reply_invalid_api_key(strcmp(service, "identitytoolkit.googleapis.com") == 0), 640U, AUTH_OUT);
-    }
+  if (auth_tenant_enter(svc, req, rp, qp, default_project_id, admin_bypass, key, refused, now, arena, &scope, AUTH_OUT)) return true;
+  if (refused) {
+    if (scope.active && !auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);
+    return auth_reply_identity_text(arena, 400U, "Bad Request", auth_reply_invalid_api_key(strcmp(service, "identitytoolkit.googleapis.com") == 0), 640U, AUTH_OUT);
   }
   if (!scope.active) return auth_dispatch_routes(svc, location, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
   bool answered = auth_dispatch_routes(svc, location, req, &scope.rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
@@ -3373,11 +3372,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (want_link && !admin_bypass) {
       return auth_reply_invalid(arena, "INSUFFICIENT_PERMISSION", out_status, out_reason, out_content_type, out_body);
     }
-    const femu_json_val_t *jrt = femu_json_object_get(&jb, femu_slice_from_cstr("requestType"));
-    if (jrt == NULL || jrt->kind != FEMU_JSON_STRING) {
+    femu_slice_t rtype = auth_json_str_member(&jb, "requestType");
+    if (rtype.ptr == NULL) {
       return auth_reply_invalid(arena, "MISSING_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
     }
-    femu_slice_t rtype = jrt->u.str_val;
     if (svc->profile.kind == FEMU_PROFILE_STRICT && !rtype.len) return auth_reply_invalid(arena, "MISSING_REQ_TYPE", AUTH_OUT);
     /* The official emulator refuses a continue URL that is not absolute once the request type is read (`send_oob_code`
      * 13957); the strict profile checks it in production's words once the address is known (below). */
@@ -4849,10 +4847,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     const femu_json_val_t *jda = femu_json_object_get(&jb, femu_slice_from_cstr("deleteAttribute"));
     unsigned delete_mask = 0U;
     size_t delete_bad_index = 0U;
-    const char *delete_refusal = auth_delete_attributes(jda, &delete_mask, &delete_bad_index);
+    femu_slice_t delete_bad_name = {0};
+    const char *delete_refusal = auth_delete_attributes(jda, &delete_mask, &delete_bad_index, &delete_bad_name);
     if (delete_refusal != NULL && delete_refusal[0] == '\0') {
-      return auth_reply_delete_attribute_value(arena, delete_bad_index, jda->u.array_val.items[delete_bad_index].u.str_val,
-                                               AUTH_OUT);
+      return auth_reply_delete_attribute_value(arena, delete_bad_index, delete_bad_name, AUTH_OUT);
     }
     if (delete_refusal != NULL) return auth_reply_invalid(arena, delete_refusal, AUTH_OUT);
 

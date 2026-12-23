@@ -587,7 +587,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_lifecycle(
     CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=pointInTimeRecoveryEnablement", "owner", "{}", &rb) == 501U);
     CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/zzzz", "updateMask=deleteProtectionState", "owner",
                     "{\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"}", &rb) == 404U);
-    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Requested database was not found."));
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", strict ? "Project 'p1' or database 'zzzz' does not exist." : "Requested database was not found."));
     /* A type change needs an empty database. */
     CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=type", "owner", "{\"type\":\"DATASTORE_MODE\"}", &rb) == 400U);
     CHECK(sf2_is_error(rb, 400U, "FAILED_PRECONDITION",
@@ -631,9 +631,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_lifecycle(
     CHECK(sf2_admin(&c, "GET", short_op, NULL, "owner", NULL, &rb) == 200U);
     /* Gone: get, patch and delete again are NOT_FOUND; the documents are gone with it. */
     CHECK(sf2_admin(&c, "GET", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 404U);
-    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Requested database was not found."));
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", strict ? "Project 'p1' or database 'life' does not exist." : "Requested database was not found."));
     CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 404U);
-    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Requested database was not found."));
+    CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", strict ? "Project 'p1' or database 'life' does not exist." : "Requested database was not found."));
     const char *msg = NULL;
     CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/life/documents/c/a", &msg) == 5U);
     /* Listed under its uid with `showDeleted=true` only. */
@@ -1571,6 +1571,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_pict(void) {
       want_message = "Admin database inventory requires owner credentials";
     }
     bool ok = st == want;
+    if (want == 404U && want_message && strcmp(op, "opGet") != 0 && strcmp(row->profile, "strict") == 0) {
+      want_message = strcmp(row->target, "deleted") == 0 ? "Project 'p1' or database 'gone' does not exist."
+                                                         : "Project 'p1' or database 'nope' does not exist.";
+    }
     if (ok && want_message != NULL) {
       char needle[256];
       snprintf(needle, sizeof(needle), "\"message\":\"%s\"", want_message);

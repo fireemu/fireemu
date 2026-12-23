@@ -81,11 +81,11 @@ static inline bool femu_fs_listen_rebind(bool active, uint64_t saved, uint64_t g
   return active && saved != generation;
 }
 
-/* A WebChannel query with explicit ordering must pass the strict index gate. */
-static inline bool femu_fs_listen_ordered_query(bool web, bool strict, size_t order_count)
-  _ensures(return == (web && strict && order_count != 0))
+/* 明示的な並べ替えには両方のトランスポートで同じインデックス検査を適用する。 */
+static inline bool femu_fs_listen_ordered_query(bool strict, size_t order_count)
+  _ensures(return == (strict && order_count != 0))
 {
-  return web && strict && order_count != 0U;
+  return strict && order_count != 0U;
 }
 
 /* Missing-index errors on WebChannel queries follow admission, so ADD must precede REMOVE. */

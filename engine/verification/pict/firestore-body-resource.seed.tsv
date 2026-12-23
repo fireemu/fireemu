@@ -1,0 +1,4 @@
+Profile	Method	Body
+emulator	batchGet	match
+strict	runQuery	match
+strict	partitionQuery	null

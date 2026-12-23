@@ -17,13 +17,17 @@ static inline bool femu_auth_hash_text_imported(_array const uint8_t *s, size_t 
   return s[0] == 123U;
 }
 
-/* A stored number is read back only as `encode` writes it: an integer from 0 to `max`. */
-static inline bool femu_auth_imported_number_ok(bool is_int, int64_t value, uint64_t max)
-  _ensures(return == (is_int && value >= 0 && (_specint)value <= (_specint)max))
+/* JSON整数を範囲内の番号に変換する。OobReqTypeの下限は1、他の列挙型と保存値は0。 */
+static inline bool femu_auth_imported_number_ok(bool is_int, int64_t value, uint64_t min, uint64_t max, _out uint64_t *code)
+  _ensures(return == (is_int && (_specint)min <= (_specint)value && (_specint)value <= (_specint)max))
+  _ensures(return ==> ((_specint)*code == (_specint)value && min <= *code && *code <= max))
+  _ensures(!return ==> *code == 0)
 {
-  if (!is_int) return false;
-  if (value < 0) return false;
-  return (uint64_t)value <= max;
+  *code = 0U;
+  if (!is_int || value < 0) return false;
+  if ((uint64_t)value < min || (uint64_t)value > max) return false;
+  *code = (uint64_t)value;
+  return true;
 }
 
 #define FEMU_AUTH_IMPORTED_STEP_NO_MATCH 0U

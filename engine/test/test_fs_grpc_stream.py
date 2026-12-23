@@ -25,7 +25,7 @@ def check(lib):
     ack = bind("write_ack", U32, SIZE, SIZE, SIZE)
     resume = bind("listen_resume", U32, BOOL, BOOL, BOOL, BOOL)
     marker = bind("listen_marker", U32, BOOL, BOOL, BOOL, BOOL, BOOL)
-    departure = bind("listen_departure", U32, BOOL, BOOL, SIZE)
+    departure = bind("listen_departure", U32, BOOL, BOOL, BOOL, SIZE)
     request = bind("wc_request", U32, BOOL, U32, BOOL, BOOL)
     documents = bind("wc_documents", U32, BOOL, SIZE, BOOL, SIZE, BOOL)
     payload = bind("wc_payload", BOOL, U32, U8, SIZE, SIZE)
@@ -59,13 +59,15 @@ def check(lib):
             time = row["ResumeTime"] == "1"
             readable = row["Readable"] == "1"
             paths = int(row["Projected"])
-            expected = 1 if web else 2 if docs and token else 3 if token else 4 if time else 0
+            expected = 4 if time and not token else 1 if web else 2 if docs and token else 3 if token else 0
             expect("resume", resume(web, docs, bool(token), time), expected)
             for skip in (False, True):
                 changed = (web or docs) and skip
                 existence = not web and not docs and bool(token or time)
                 expect("marker", marker(web, docs, skip, bool(token), time), 1 if changed else 2 if existence else 0)
-            expect("departure", departure(readable, docs, paths), 1 if not readable else 2 if not docs and paths else 3)
+            for select in (False, True):
+                expected = 1 if not readable else 2 if not docs and (select or paths) else 3
+                expect("departure", departure(readable, docs, select, paths), expected)
 
             add = row["Target"] in ("add", "both")
             remove = row["Target"] in ("remove", "both")

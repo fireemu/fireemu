@@ -337,8 +337,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_session_rsa(void) {
         CHECK(!e.svc.auth_session_key_ready);
       }
       /* The claims production writes. */
-      CHECK((strstr(t.claims, "\"identities\":{\"email\":[\"rich@example.com\"]}") != NULL) == strict);
-      CHECK((strstr(t.claims, "\"name\":\"Rich User\"") != NULL) == strict);
+      CHECK(strstr(t.claims, "\"identities\":{\"email\":[\"rich@example.com\"]}") != NULL);
+      CHECK(strstr(t.claims, "\"name\":\"Rich User\"") != NULL);
       CHECK(strstr(t.claims, "\"provider_id\"") == NULL);
       CHECK(strstr(t.claims, "\"sign_in_provider\":\"password\"") != NULL);
       /* The token is taken by Identity Toolkit. */
@@ -372,7 +372,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_session_rsa(void) {
       CHECK(sac_client(&e, "signUp", "{\"returnSecureToken\":true}") == 200U);
       sa2_jwt_t anon = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
       CHECK((strstr(anon.claims, "\"provider_id\":\"anonymous\"") != NULL) == strict);
-      CHECK((strstr(anon.claims, "\"identities\":{}") != NULL) == strict);
+      CHECK(strstr(anon.claims, "\"identities\":{}") != NULL);
       sac_close(&e);
     }
   }

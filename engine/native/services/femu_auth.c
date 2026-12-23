@@ -44,6 +44,7 @@
 #include "femu_auth_session_age.h"
 #include "femu_auth_lookup_budget.h"
 #include "femu_auth_outbound_uri.h"
+#include "femu_auth_import_scan.h"
 #include "femu_auth_update_values.h"
 #include "femu_auth_widget_escape.h"
 #include "femu_auth_widget_query.h"
@@ -818,6 +819,20 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u, fem
 
 femu_slice_t auth_json_str_member(const femu_json_val_t *obj, const char *name) {
   const femu_json_val_t *v = obj != NULL && obj->kind == FEMU_JSON_OBJECT ? femu_json_object_get(obj, femu_slice_from_cstr(name)) : NULL;
+  /* 送信前のプロジェクト設定とテナント設定の検査でも同じ列挙名を使う。 */
+  if (v != NULL && v->kind == FEMU_JSON_INT64) {
+    static const char *const oob[] = {NULL, "PASSWORD_RESET", "OLD_EMAIL_AGREE", "NEW_EMAIL_ACCEPT", "VERIFY_EMAIL",
+                                      "RECOVER_EMAIL", "EMAIL_SIGNIN", "VERIFY_AND_CHANGE_EMAIL", "REVERT_SECOND_FACTOR_ADDITION"};
+    static const char *const sort[] = {"SORT_BY_FIELD_UNSPECIFIED", "USER_ID", "NAME", "CREATED_AT", "LAST_LOGIN_AT", "USER_EMAIL"};
+    static const char *const order[] = {"ORDER_UNSPECIFIED", "ASC", "DESC"};
+    uint64_t code;
+    if (!strcmp(name, "requestType") && femu_auth_imported_number_ok(true, v->u.int64_val, 1U, sizeof(oob) / sizeof(*oob) - 1U, &code))
+      return femu_slice_from_cstr(oob[code]);
+    if (!strcmp(name, "sortBy") && femu_auth_imported_number_ok(true, v->u.int64_val, 0U, sizeof(sort) / sizeof(*sort) - 1U, &code))
+      return femu_slice_from_cstr(sort[code]);
+    if (!strcmp(name, "order") && femu_auth_imported_number_ok(true, v->u.int64_val, 0U, sizeof(order) / sizeof(*order) - 1U, &code))
+      return femu_slice_from_cstr(order[code]);
+  }
   return (v != NULL && v->kind == FEMU_JSON_STRING) ? v->u.str_val : femu_slice_from_bytes(NULL, 0U);
 }
 
@@ -1181,7 +1196,7 @@ static bool auth_compute_scoped_refresh_mac(const femu_services_t *svc, femu_sli
   return true;
 }
 
-static void auth_put_strict_profile_claims(femu_sbuf_t *pb, const auth_user_rec_t *u, femu_slice_t sign_in_provider) {
+static void auth_put_strict_profile_claims(femu_sbuf_t *pb, const auth_user_rec_t *u, femu_slice_t sign_in_provider, bool strict) {
   if (u->display_name.len > 0U) {
     (void)femu_sbuf_puts(pb, ",\"name\":");
     (void)femu_sbuf_put_json_str(pb, u->display_name);
@@ -1190,7 +1205,7 @@ static void auth_put_strict_profile_claims(femu_sbuf_t *pb, const auth_user_rec_
     (void)femu_sbuf_puts(pb, ",\"picture\":");
     (void)femu_sbuf_put_json_str(pb, u->photo_url);
   }
-  if (femu_auth_text_is(sign_in_provider.ptr, sign_in_provider.len, (const uint8_t *)"anonymous", 9U)) (void)femu_sbuf_puts(pb, ",\"provider_id\":\"anonymous\"");
+  if (strict && femu_auth_text_is(sign_in_provider.ptr, sign_in_provider.len, (const uint8_t *)"anonymous", 9U)) (void)femu_sbuf_puts(pb, ",\"provider_id\":\"anonymous\"");
 }
 
 /* The server always writes these ID-token claims before merging caller-provided fields. */
@@ -1502,19 +1517,20 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&pb, u->phone_number);
   }
   bool strict = force_full_claims || svc->profile.kind == FEMU_PROFILE_STRICT;
-  if (strict) auth_put_strict_profile_claims(&pb, u, sign_in_provider);
+  auth_put_strict_profile_claims(&pb, u, sign_in_provider, strict);
   femu_slice_t tenant = auth_tenant_current();
   /* A named session's tokens carry its lifecycle epoch first in `firebase` (claims.rs `write_firebase` 408-413). */
   char session_epoch[FEMU_SESSION_EPOCH_HEX + 1U];
   bool has_epoch = femu_session_epoch(svc, project_id, tenant, true, session_epoch);
-  if (femu_auth_firebase_claim(sign_in_provider.len > 0U, strict, tenant.len > 0U, has_epoch)) {
+  bool identities = femu_auth_show_identities(strict, svc->profile.kind == FEMU_PROFILE_EMULATOR);
+  if (femu_auth_firebase_claim(sign_in_provider.len > 0U, identities, tenant.len > 0U, has_epoch)) {
     (void)femu_sbuf_puts(&pb, ",\"firebase\":{");
     if (has_epoch) {
       (void)femu_sbuf_puts(&pb, "\"fireemu_session_epoch\":\"");
       (void)femu_sbuf_puts(&pb, session_epoch);
       (void)femu_sbuf_puts(&pb, "\",");
     }
-    if (femu_auth_show_identities(strict, femu_slice_eq(sign_in_provider, femu_slice_from_cstr("custom")))) {
+    if (identities) {
       auth_put_identities_claim(&pb, u);
       (void)femu_sbuf_put_byte(&pb, ',');
       if (sign_in_attributes != NULL && sign_in_attributes->u.object_val.count > 0U) {
@@ -1551,8 +1567,8 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
     for (size_t i = 0U; i < u->custom_claims->u.object_val.count; i++) {
       femu_slice_t ck = u->custom_claims->u.object_val.members[i].key;
       if (FEMU_AUTH_NAMED(ck, kAuthStandardClaims) ||
-          (strict && auth_strict_claim_taken(u->display_name.len > 0U, u->photo_url.len > 0U,
-                                             femu_slice_eq(sign_in_provider, femu_slice_from_cstr("anonymous")), ck.ptr, ck.len))) {
+          auth_strict_claim_taken(u->display_name.len > 0U, u->photo_url.len > 0U,
+                                  strict && femu_slice_eq(sign_in_provider, femu_slice_from_cstr("anonymous")), ck.ptr, ck.len)) {
         continue;
       }
       if (session_claims_opt != NULL && session_claims_opt->kind == FEMU_JSON_OBJECT &&
@@ -1574,8 +1590,8 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
     for (size_t i = 0U; i < session_claims_opt->u.object_val.count; i++) {
       femu_slice_t ck = session_claims_opt->u.object_val.members[i].key;
       if (FEMU_AUTH_NAMED(ck, kAuthStandardClaims) ||
-          (strict && auth_strict_claim_taken(u->display_name.len > 0U, u->photo_url.len > 0U,
-                                             femu_slice_eq(sign_in_provider, femu_slice_from_cstr("anonymous")), ck.ptr, ck.len))) {
+          auth_strict_claim_taken(u->display_name.len > 0U, u->photo_url.len > 0U,
+                                  strict && femu_slice_eq(sign_in_provider, femu_slice_from_cstr("anonymous")), ck.ptr, ck.len)) {
         continue;
       }
       femu_slice_t cv_json;
@@ -4055,13 +4071,20 @@ enum {
 /* Reads `deleteAttribute` (absent: nothing). Returns NULL with `*out_mask` set, or the refusal: a message
  * (`string_list`: not a list, or an entry not a string), or "" for a value that names no attribute, the
  * entry's index in `*out_bad_index`. */
-static const char *auth_delete_attributes(const femu_json_val_t *jda, unsigned *out_mask, size_t *out_bad_index) {
+static const char *auth_delete_attributes(const femu_json_val_t *jda, unsigned *out_mask, size_t *out_bad_index,
+                                          femu_slice_t *out_bad_name) {
   *out_mask = 0U;
   *out_bad_index = 0U;
   if (jda == NULL) return NULL;
   if (jda->kind != FEMU_JSON_ARRAY) return "INVALID_ARGUMENT : deleteAttribute must be an array";
+  static const char *const names[] = {"USER_ATTRIBUTE_NAME_UNSPECIFIED", "EMAIL", "DISPLAY_NAME", "PROVIDER",
+                                      "PHOTO_URL", "PASSWORD", "RAW_USER_INFO"};
   for (size_t i = 0U; i < jda->u.array_val.count; i++) {
-    if (jda->u.array_val.items[i].kind != FEMU_JSON_STRING) {
+    const femu_json_val_t *v = &jda->u.array_val.items[i];
+    bool integer = v->kind == FEMU_JSON_INT64;
+    uint64_t code;
+    if (v->kind != FEMU_JSON_STRING &&
+        !femu_auth_imported_number_ok(integer, integer ? v->u.int64_val : 0, 0U, sizeof(names) / sizeof(*names) - 1U, &code)) {
       return "INVALID_ARGUMENT : deleteAttribute entries must be strings";
     }
   }
@@ -4074,7 +4097,8 @@ static const char *auth_delete_attributes(const femu_json_val_t *jda, unsigned *
       {"EMAIL", AUTH_DELETE_EMAIL},
   };
   for (size_t i = 0U; i < jda->u.array_val.count; i++) {
-    femu_slice_t name = jda->u.array_val.items[i].u.str_val;
+    const femu_json_val_t *v = &jda->u.array_val.items[i];
+    femu_slice_t name = v->kind == FEMU_JSON_STRING ? v->u.str_val : femu_slice_from_cstr(names[v->u.int64_val]);
     bool known = false;
     for (size_t k = 0U; !known && k < sizeof(kAttributes) / sizeof(kAttributes[0]); k++) {
       femu_slice_t label = femu_slice_from_cstr(kAttributes[k].name);
@@ -4085,6 +4109,7 @@ static const char *auth_delete_attributes(const femu_json_val_t *jda, unsigned *
     }
     if (!known) {
       *out_bad_index = i;
+      *out_bad_name = name;
       return "";
     }
   }

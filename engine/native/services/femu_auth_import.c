@@ -111,8 +111,7 @@ static int imp_decode(femu_slice_t stored,
   for (size_t i = 0U; i < 15U; i++) {
     const femu_json_val_t *v = femu_json_object_get(&doc, femu_slice_from_cstr(kNumbers[i].name));
     bool is_int = v != NULL && v->kind == FEMU_JSON_INT64;
-    if (!femu_auth_imported_number_ok(is_int, is_int ? v->u.int64_val : 0, kNumbers[i].max)) return 0;
-    n[i] = (uint64_t)v->u.int64_val;
+    if (!femu_auth_imported_number_ok(is_int, is_int ? v->u.int64_val : 0, 0U, kNumbers[i].max, &n[i])) return 0;
   }
   if (n[0] == 0ULL) return 0;
   memset(spec, 0, sizeof(*spec));
