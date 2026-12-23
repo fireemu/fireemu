@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { codeThemes } from './src/data/code-themes.mjs';
 import { codeBreaks } from './src/data/code-breaks.mjs';
 import { localeFragments } from './src/data/locale-fragments.mjs';
+import { canonicalOrigin } from './src/data/canonical-origin.mjs';
 import { locales } from './src/i18n/locales.mjs';
 import { translateSidebar } from './src/i18n/sidebar.mjs';
 
@@ -148,5 +149,7 @@ export default defineConfig({
 		codeBreaks(),
 		// Links into translated pages use the translated heading ids (src/data/locale-fragments.mjs).
 		localeFragments(base),
+		// Legacy subpath builds (/fireemu) point canonical/hreflang/og:url to the root domain.
+		canonicalOrigin(site, base),
 	],
 });
