@@ -8,6 +8,21 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-24
+
+### Added
+
+- **2nd gen Auth triggers**: support `google.firebase.auth.user.v2.created` and `google.firebase.auth.user.v2.deleted` across the Node runner, Python runner, and C Functions daemon, delivering v2 CloudEvents with `data.value` / `data.oldValue`, `metadata.createTime`, `providerData[].uid`, and top-level `tenantid` attribute filtering.
+- **Python 3.15 Functions runtime**: accept `python315` alongside `python310`–`python314` in `firebase.json` runtime validation (with updated C-with-PAL contract) and CLI diagnostics.
+- **Firestore `realtimeUpdatesMode`**: store and serve per-database `realtimeUpdatesMode` (`REALTIME_UPDATES_MODE_ENABLED` / `REALTIME_UPDATES_MODE_DISABLED`) across database Create, Get, List, and `updateMask` Patch (with C-with-PAL proofs and TLA+ verification), rejecting new gRPC/WebChannel `Listen` streams with `FAILED_PRECONDITION` when disabled under `strict` / `productionExact` profiles.
+- **Cloud Tasks per-task `retryConfig` and batch operations**: accept per-task `retryConfig` overrides over queue defaults and add `tasks:batchCreate` (1–100) and `tasks:batchDelete` (1–1000) under `strict` (with C-with-PAL contracts).
+
+### Fixed
+
+- **Functions diagnostics & reload**: warn on `stderr` when `firebase.json` declares unsupported Function kits keys (`kit`, `instances`, `sourcePackage`) or task queue function names outside Cloud Tasks queue ID rules (`[A-Za-z0-9-]+`), and align Python runner `functions.ignore` glob matching (`reload.py`) with `firebase-tools` minimatch behavior including patterns containing `/`.
+- **Firestore Enterprise dual API**: allow explicit simultaneous enablement of `firestoreDataAccessMode` and `mongodbCompatibleDataAccessMode` on Enterprise database creation while preserving production's default (`mongodbCompatibleDataAccessMode=DISABLED` when omitted alongside `firestoreDataAccessMode=ENABLED`, recorded in `spec/compatibility/observations/2026-12-24-firestore-realtime-and-enterprise-dual-api.json`).
+- **Engine & test portability**: wire the PAL-proved `rtbdata_merge_sort_keys` directly into production RTDB multi-path update group sorting (`femu_rtdb_update.c`), eliminate the remaining clang 18 UBSan `NULL + 0` in `test_cov_managed_export.inc`, and fix remaining `gcc -Werror` warnings in `test_main`.
+
 ## [1.0.3] - 2026-12-23
 
 ### Added
@@ -2233,7 +2248,12 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.5...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/fireemu/fireemu/compare/v1.0.3...v1.0.4
+[1.0.3]: https://github.com/fireemu/fireemu/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/fireemu/fireemu/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/fireemu/fireemu/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/fireemu/fireemu/compare/v0.80.5...v1.0.0
 [0.80.5]: https://github.com/fireemu/fireemu/compare/v0.80.4...v0.80.5
 [0.80.4]: https://github.com/fireemu/fireemu/compare/v0.80.3...v0.80.4
 [0.80.3]: https://github.com/fireemu/fireemu/compare/v0.80.2...v0.80.3

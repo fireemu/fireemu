@@ -8,7 +8,7 @@ import Facts from '../../../../components/Facts.astro';
 Fireemu führt Python-Codebasen neben Node.js-Codebasen aus. Diese Seite behandelt, was für Python spezifisch ist. Die Seite [Cloud Functions](../functions/) beschreibt den Node.js-Runner; die Abschnitte dort, die auch für Python-Codebasen gelten, etwa [App Check in Callables](../functions/#app-check-in-callables), weisen darauf hin.
 
 <Facts items={[
-  { label: 'Laufzeiten', value: 'python310 bis python314' },
+  { label: 'Laufzeiten', value: 'python310 bis python315' },
   { label: 'Getestetes SDK', value: 'firebase-functions 0.6.0' },
   { label: 'Plattformen', value: 'Linux und macOS' },
   { label: 'Verifikation gegen die Produktion', value: 'Aufgezeichnete Fälle in sechs Event-Familien', href: 'compatibility/#verifikation-gegen-die-produktion' },
@@ -25,7 +25,7 @@ Fireemu führt Python-Codebasen neben Node.js-Codebasen aus. Diese Seite behande
 
 Eine Codebasis ist Python, wenn eine dieser Bedingungen zutrifft (in der Reihenfolge, die die Firebase CLI verwendet):
 
-- ihr `runtime` in `firebase.json` ist `python310`, `python311`, `python312`, `python313` oder `python314`;
+- ihr `runtime` in `firebase.json` ist `python310`, `python311`, `python312`, `python313`, `python314` oder `python315`;
 - sie deklariert kein `runtime`, hat keine `package.json` und hat eine `requirements.txt`.
 
 Fireemu führt sie mit dem Interpreter der eigenen virtuellen Umgebung der Codebasis aus, immer `<source>/venv/bin/python`. Es erstellt die Umgebung nie und installiert keine Pakete:

@@ -8,7 +8,7 @@ import Facts from '../../../../components/Facts.astro';
 Fireemu 在 Node.js 代码库旁运行 Python 代码库。本页介绍 Python 特有的内容。[Cloud Functions](../functions/) 页面描述 Node.js 运行器；其中同样适用于 Python 代码库的部分（例如 [可调用函数中的 App Check](../functions/#app-check-in-callables)）会注明这一点。
 
 <Facts items={[
-  { label: '运行时', value: 'python310 至 python314' },
+  { label: '运行时', value: 'python310 至 python315' },
   { label: '已测试的 SDK', value: 'firebase-functions 0.6.0' },
   { label: '平台', value: 'Linux 和 macOS' },
   { label: '生产环境验证', value: '六个事件系列中的已记录用例', href: 'compatibility/#production-verification' },
@@ -25,7 +25,7 @@ Fireemu 在 Node.js 代码库旁运行 Python 代码库。本页介绍 Python �
 
 满足以下任一条件的代码库是 Python 代码库（与 Firebase CLI 使用的顺序相同）：
 
-- 其在 `firebase.json` 中的 `runtime` 为 `python310`、`python311`、`python312`、`python313` 或 `python314`；
+- 其在 `firebase.json` 中的 `runtime` 为 `python310`、`python311`、`python312`、`python313`、`python314` 或 `python315`；
 - 它未声明 `runtime`，没有 `package.json`，并且有 `requirements.txt`。
 
 Fireemu 使用代码库自身虚拟环境的解释器运行它，始终为 `<source>/venv/bin/python`。它从不创建该环境，也不安装包：

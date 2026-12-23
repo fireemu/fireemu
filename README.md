@@ -68,7 +68,7 @@ The Firebase CLI names `emulators:start` and `emulators:exec` also work as alias
 - Node.js 20+
 - macOS 13+ (Apple silicon, Intel), Linux (x86-64, arm64), or Windows 10+ (x86-64)
 - Node.js Functions: `firebase-functions` v6 or v7
-- Python Functions: Python 3.10–3.14 in the codebase's own `venv` with `firebase-functions` (macOS or Linux)
+- Python Functions: Python 3.10–3.15 in the codebase's own `venv` with `firebase-functions` (macOS or Linux)
 
 Guides: [Install and run](https://fireemu.github.io/getting-started/install/), [Connect your app](https://fireemu.github.io/getting-started/connect/), [Migrate from the Local Emulator Suite](https://fireemu.github.io/getting-started/migrate/).
 

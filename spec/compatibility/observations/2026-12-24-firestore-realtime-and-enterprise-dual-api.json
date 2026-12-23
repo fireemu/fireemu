@@ -1,0 +1,43 @@
+{
+  "observedAt": "2026-12-23T15:30:48Z",
+  "cases": {
+    "standard_realtime_disabled": {
+      "create_status": 200,
+      "get_status": 200,
+      "get_fields": {
+        "databaseEdition": "STANDARD",
+        "realtimeUpdatesMode": "REALTIME_UPDATES_MODE_DISABLED",
+        "firestoreDataAccessMode": null,
+        "mongodbCompatibleDataAccessMode": null
+      },
+      "webchannel_listen_status": 200,
+      "webchannel_listen_body": "51\n[[0,[\"c\",\"vilUSR14Ska6Sh0iWBLmVg\",\"\",8,15,30000]]]\n",
+      "patch_realtime_status": 200,
+      "patch_realtime_done": {
+        "name": "projects/<PROJECT_ID>/databases/obs-rt-dis-261224/operations/T5BziGYDxZzYTwF0SYMLtBAyBhAUGg",
+        "metadata": {
+          "@type": "type.googleapis.com/google.firestore.admin.v1.UpdateDatabaseMetadata",
+          "startTime": "2026-12-23T15:30:53.459656Z",
+          "state": "PROCESSING"
+        }
+      }
+    },
+    "enterprise_dual_api": {
+      "create_status": 200,
+      "create_error": null,
+      "get_status": 200,
+      "get_fields": {
+        "databaseEdition": "ENTERPRISE",
+        "realtimeUpdatesMode": "REALTIME_UPDATES_MODE_DISABLED",
+        "firestoreDataAccessMode": "DATA_ACCESS_MODE_ENABLED",
+        "mongodbCompatibleDataAccessMode": "DATA_ACCESS_MODE_DISABLED"
+      },
+      "patch_mongodb_mode_status": 200,
+      "patch_mongodb_mode_result": {
+        "code": 404,
+        "message": "The operation was not found.",
+        "status": "NOT_FOUND"
+      }
+    }
+  }
+}
