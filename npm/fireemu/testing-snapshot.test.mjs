@@ -1,0 +1,73 @@
+// The world tests start the engine that FIREEMU_BINARY_PATH names, or the one built in engine/build.
+import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
+import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {snapshotInputs} from './testing-snapshot.mjs';
+
+const root=fileURLToPath(new URL('../../',import.meta.url));
+const binary=process.env.FIREEMU_BINARY_PATH??join(root,'engine/build/femu_cli');
+
+async function project(t,firebase,directories=['functions']){
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'fireemu-snapshot-')));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  await writeFile(join(dir,'firebase.json'),JSON.stringify(firebase));
+  for(const name of directories){
+    await mkdir(join(dir,name),{recursive:true});
+    await writeFile(join(dir,name,'package.json'),'{"main":"index.js"}');
+    await writeFile(join(dir,name,'index.js'),`const probe=(req,res)=>res.end(${JSON.stringify(name)});probe.__femuTrigger={generation:2,trigger:{type:'http'}};exports.probe=probe;`);
+  }
+  return dir;
+}
+
+async function snapshot(t,cwd,options={}){
+  const work=await realpath(await mkdtemp(join(tmpdir(),'fireemu-world-')));
+  t.after(()=>rm(work,{recursive:true,force:true}));
+  await snapshotInputs({cwd,env:{},services:['functions'],...options},work);
+  const config=JSON.parse(await readFile(join(work,'baseline','fireemu.json'),'utf8'));
+  return JSON.parse(await readFile(config.firebaseJson,'utf8'));
+}
+
+for(const [label,options] of [['discovered',{}],['named by firebaseJson',{firebaseJson:'firebase.json'}],['named by config',{config:'firebase.json'}]]){
+  test(`a Functions declaration without a source takes the functions directory: ${label}`,async t=>{
+    const dir=await project(t,{functions:{}});
+    const {functions}=await snapshot(t,dir,options);
+    assert.notEqual(functions.source,join(dir,'functions'));
+    assert.match(await readFile(join(functions.source,'index.js'),'utf8'),/"functions"/);
+  });
+}
+
+test('each codebase keeps its own source and only an absent one is replaced',async t=>{
+  const dir=await project(t,{functions:[{codebase:'default'},{codebase:'second',source:'other'}]},['functions','other']);
+  const {functions}=await snapshot(t,dir);
+  assert.match(await readFile(join(functions[0].source,'index.js'),'utf8'),/"functions"/);
+  assert.match(await readFile(join(functions[1].source,'index.js'),'utf8'),/"other"/);
+});
+
+test('an invalid source is left for the daemon to refuse',async t=>{
+  const dir=await project(t,{functions:{source:''}});
+  assert.equal((await snapshot(t,dir)).functions.source,'');
+});
+
+test('Functions are not copied when the world does not start them',async t=>{
+  const dir=await project(t,{functions:{},firestore:{}},[]);
+  assert.equal((await snapshot(t,dir,{services:['firestore']})).functions,undefined);
+});
+
+test('createTestWorld serves the functions of `"functions": {}`',{timeout:60000,skip:existsSync(binary)?false:`no engine at ${binary}`},async t=>{
+  process.env.FIREEMU_BINARY_PATH=binary;
+  const {createTestWorld}=await import('./testing.mjs');
+  const dir=await project(t,{functions:{}});
+  const world=await createTestWorld({cwd:dir,services:['functions'],projectId:'demo-snapshot',
+    env:{PATH:process.env.PATH,HOME:process.env.HOME,FIREEMU_RUNNER_NODE:join(root,'engine/tools/runner-node/femu_runner.mjs')}});
+  try{
+    const reply=await fetch(`http://${world.environment.FIREEMU_FUNCTIONS_HOST}/demo-snapshot/us-central1/probe`);
+    assert.equal(reply.status,200);
+    assert.equal(await reply.text(),'functions');
+  }finally{
+    await world.dispose();
+  }
+});

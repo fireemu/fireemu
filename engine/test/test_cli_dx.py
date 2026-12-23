@@ -1,5 +1,6 @@
 """Check the hints the CLI prints when a project is set up in a way that surprises its user."""
 
+import base64
 import contextlib
 import csv
 import json
@@ -222,6 +223,205 @@ class Hints(unittest.TestCase):
                 self.assertFalse(service["start"])
                 self.assertIsNone(document["functions"][0]["language"])
                 self.assertIn("unsupported runtime", document["functions"][0]["error"])
+
+    def marked_source(self, base=None):
+        """A Functions source that needs no package and leaves a mark when its code is loaded."""
+        source = (base or self.root) / "functions"
+        source.mkdir()
+        mark = self.root / "loaded"
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (source / "index.js").write_text(f"require('fs').writeFileSync({json.dumps(str(mark))}, '');\n"
+                                         "const fn = (req, res) => res.end(); fn.__trigger = {httpsTrigger: {}}; exports.probe = fn;\n")
+        return mark
+
+    def exec_only(self, *args, code=0):
+        return self.cli("exec", *args, "--project", "demo-dx", "--ui-port", "0", "--hub-port", "0", "--logging-port", "0",
+                        "--", "true", code=code)
+
+    def test_untrusted_firebase_json_runs_no_code(self):
+        mark = self.marked_source()
+        path = self.root / "firebase.json"
+        path.write_text('{"functions": {}}')
+        settings = self.root / "fireemu.json"
+        only = ("--only", "functions")
+        # The same tree loads the function once it is trusted.
+        self.exec_only(*only)
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        for file_mode, dir_mode, canonical in ((0o666, 0o700, False), (0o666, 0o700, True), (0o600, 0o777, False),
+                                               (0o600, 0o777, True), (0o666, 0o777, False), (0o666, 0o777, True)):
+            with self.subTest(file=oct(file_mode), dir=oct(dir_mode), canonical=canonical):
+                if canonical:
+                    settings.write_text('{"schemaVersion": 1}')
+                path.chmod(file_mode)
+                self.root.chmod(dir_mode)
+                try:
+                    stopped = self.exec_only(*only)
+                    self.assertIn("config discovery skipped", stopped.stderr)
+                    self.assertIn("firebase.json", stopped.stderr)
+                    plan = self.cli("exec", *only, "--project", "demo-dx", "--plan", "--json", "--", "true")
+                    self.assertEqual(json.loads(plan.stdout)["functions"], [])
+                    with self.up(*only, "--project", "demo-dx") as run:
+                        pass
+                    self.assertIn("config discovery skipped", run["stderr"])
+                    self.assertFalse(mark.exists())
+                    # The option names the file, so the user has judged it.
+                    self.exec_only(*only, "--firebase-json", "firebase.json")
+                    self.assertTrue(mark.exists())
+                    mark.unlink()
+                finally:
+                    self.root.chmod(0o700)
+                    path.chmod(0o600)
+                    settings.unlink(missing_ok=True)
+
+    def test_trusted_firebase_json_beside_a_configuration(self):
+        mark = self.marked_source()
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        (self.root / "fireemu.json").write_text('{"schemaVersion": 1}')
+        self.exec_only("--only", "functions")
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        with self.up("--only", "functions", "--project", "demo-dx"):
+            self.assertTrue(mark.exists())
+
+    def test_worker_startup_failure_names_its_cause(self):
+        source = self.root / "functions"
+        source.mkdir()
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        # Expected texts, the exit status and whether an installation helps.
+        cases = {
+            "const x = ;": (["SyntaxError", "index.js:1"], 1, False),
+            "throw new Error('boom at load')": (["boom at load"], 1, False),
+            "require('not-installed-package')": (["Cannot find module 'not-installed-package'"], 1, True),
+            "require('./not-written')": (["Cannot find module './not-written'"], 1, False),
+            "process.exit(3)": ([], 3, False),
+        }
+        runners = Path(__file__).resolve().parents[2]
+        for runner in ("tools/runner-node/index.mjs", "engine/tools/runner-node/femu_runner.mjs"):
+            self.env["FIREEMU_RUNNER_NODE"] = str(runners / runner)
+            for code, (texts, status, install) in cases.items():
+                with self.subTest(runner=runner, code=code):
+                    (source / "index.js").write_text(code)
+                    stderr = self.exec_only("--only", "functions", code=1).stderr
+                    if status == 3 and "femu_runner" in runner:
+                        # Its supervisor reports the function's process and ends with a status of its own.
+                        status, texts = 1, ["Functions worker exited"]
+                    self.assertIn(f"worker exited with status {status} before sending hello", stderr)
+                    for text in texts:
+                        self.assertIn(text, stderr)
+                    self.assertEqual("hint: run npm install in " in stderr, install, stderr)
+                    if install:
+                        self.assertRegex(stderr, r"hint: run npm install in .*functions\n")
+
+    def test_credentials_sandbox(self):
+        """The Admin SDK of a function finds placeholders, never the credentials of the host."""
+        source = self.root / "functions"
+        source.mkdir()
+        seen = self.root / "seen.json"
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (source / "index.js").write_text(
+            "const fs = require('fs'); const path = process.env.GOOGLE_APPLICATION_CREDENTIALS;\n"
+            f"fs.writeFileSync({json.dumps(str(seen))}, JSON.stringify({{path, text: fs.readFileSync(path, 'utf8'),"
+            " gcloud: process.env.CLOUDSDK_CONFIG, entries: fs.readdirSync(process.env.CLOUDSDK_CONFIG)}));\n")
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        host = self.root / "host-credentials.json"
+        host.write_text('{"type": "service_account", "private_key": "host-secret"}')
+        home = self.root / "gcloud"
+        home.mkdir()
+        (home / "application_default_credentials.json").write_text('{"refresh_token": "host-secret"}')
+        self.env.update(GOOGLE_APPLICATION_CREDENTIALS=str(host), CLOUDSDK_CONFIG=str(home))
+        self.exec_only("--only", "functions,firestore")
+        run = json.loads(seen.read_text())
+        self.assertEqual(json.loads(run["text"]), {"type": "authorized_user", "client_id": "fireemu-emulator",
+                                                   "client_secret": "fireemu-emulator", "refresh_token": "fireemu-emulator"})
+        self.assertNotEqual(run["path"], str(host))
+        self.assertNotEqual(run["gcloud"], str(home))
+        self.assertEqual(run["entries"], [])
+        self.assertNotIn("host-secret", seen.read_text())
+
+    def test_config_option_takes_firebase_json(self):
+        mark = self.marked_source()
+        deployment = '{\n  // The emulators of this project.\n  "functions": {}, "emulators": {"functions": {"port": 0}}\n}'
+        named, other = self.root / "firebase.json", self.root / "deploy.json"
+        for path in (named, other):
+            path.write_text(deployment)
+            with self.subTest(path=path.name):
+                self.exec_only("--no-config-discovery", "--config", path.name, "--only", "functions")
+                self.assertTrue(mark.exists())
+                mark.unlink()
+                with self.up("--config", path.name, "--only", "functions", "--project", "demo-dx"):
+                    self.assertTrue(mark.exists())
+                mark.unlink()
+                plan = self.cli("up", "--config", path.name, "--plan", "--json", "--project", "demo-dx")
+                self.assertEqual(len(json.loads(plan.stdout)["functions"]), 1)
+                path.unlink()
+        # A fireemu configuration stays one whatever its name, and one without its version is still refused.
+        named = self.root / "work" / "firebase.json"
+        named.parent.mkdir()
+        named.write_text('{"schemaVersion": 1, "profile": "emulator"}')
+        plan = self.cli("exec", "--config", "work/firebase.json", "--plan", "--json", "--", "true")
+        self.assertEqual(json.loads(plan.stdout)["profile"], "emulator")
+        other.write_text('{"profile": "emulator", "functions": {"source": "functions"}}')
+        self.assertIn("schemaVersion must be 1", self.exec_only("--config", "deploy.json", code=1).stderr)
+        self.assertFalse(mark.exists())
+
+    def test_task_with_a_production_url_runs_here(self):
+        source = self.root / "functions"
+        source.mkdir()
+        mark = self.root / "ran"
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (source / "index.js").write_text(
+            f"const work = (req, res) => {{ require('fs').writeFileSync({json.dumps(str(mark))}, JSON.stringify(req.body)); res.end(); }};\n"
+            "work.__femuTrigger = {generation: 2, trigger: {type: 'tasks'}}; exports.work = work;\n")
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[1] / "tools/runner-node/femu_runner.mjs")
+        body = base64.b64encode(b'{"data": {"n": 1}}').decode()
+        for profile in ("strict", "emulator"):
+            with self.subTest(profile=profile), self.up("--only", "functions", "--project", "demo-dx", "--profile", profile,
+                                                        name=profile) as run:
+                queue = f"http://{run['environment']['CLOUD_TASKS_EMULATOR_HOST']}/v2/projects/demo-dx/locations/us-central1/queues/work/tasks"
+
+                def create(url):
+                    return call("POST", queue, json.dumps({"task": {"httpRequest": {
+                        "url": url, "headers": {"Content-Type": "application/json"}, "body": body}}}))
+                status, refusal = create("https://us-central1-demo-other.cloudfunctions.net/work")
+                self.assertEqual((status, json.loads(refusal)["error"]["status"]), (400, "INVALID_ARGUMENT"))
+                self.assertEqual(create("https://us-central1-demo-dx.cloudfunctions.net/work")[0], 200)
+                deadline = time.monotonic() + 15
+                while not mark.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                time.sleep(.05)
+                self.assertEqual(json.loads(mark.read_text()), {"data": {"n": 1}})
+                mark.unlink()
+
+    def test_missing_packages(self):
+        source = self.root / "work" / "functions"
+        source.mkdir(parents=True)
+        (self.root / "firebase.json").write_text('{"functions": {"source": "work/functions"}}')
+        (source / "index.js").write_text("")
+        package = source / "package.json"
+        warning = 'warning: the Functions codebase "default" has no node_modules; run npm install in '
+        commands = (("up", "--plan"), ("up", "--plan", "--json"), ("exec", "--plan", "--", "true"), ("doctor",))
+
+        def warned():
+            found = [subprocess.run([CLI, *command], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=30).stderr.count(warning) for command in commands]
+            self.assertEqual(len(set(found)), 1, found)
+            return found[0]
+
+        package.write_text('{"dependencies": {"firebase-functions": "*"}}')
+        self.assertEqual(warned(), 1)
+        for ready in (source / "node_modules", self.root / "work" / "node_modules", self.root / "node_modules"):
+            ready.mkdir()
+            self.assertEqual(warned(), 0, ready)
+            ready.rmdir()
+        (self.root / "work" / ".pnp.cjs").write_text("")
+        self.assertEqual(warned(), 0)
+        (self.root / "work" / ".pnp.cjs").unlink()
+        for text in ("{}", '{"dependencies": {}}', "not json"):
+            package.write_text(text)
+            self.assertEqual(warned(), 0, text)
 
     def test_unknown_command(self):
         cases = {"start": "up", "serve": "up", "emulators": "up", "run": "exec", "test": "exec", "export": "emulators:export",

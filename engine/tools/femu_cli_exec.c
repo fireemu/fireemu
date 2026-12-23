@@ -5,6 +5,7 @@
 #include "femu_hosting_config.h"
 #include "femu_cli_exec.h"
 #include "femu_cli_boundary_rules.h"
+#include "femu_cli_discovery.h"
 #include "femu_cli_exec_service_rules.h"
 #include "femu_cli_exec_plan_rules.h"
 #include "femu_cli_exec_run_rules.h"
@@ -27,6 +28,7 @@
 #include "femu_config_show.h"
 #include "femu_firebase_json.h"
 #include "femu_profile.h"
+#include "femu_regular_file.h"
 #include "femu_diagnostic.h"
 #include "femu_ps_error.h"
 #include "femu_cli_ops_json.h"
@@ -77,6 +79,7 @@ typedef struct {
   femu_python_env_t python;
   bool is_python;
   char *function_error;
+  bool uninstalled; /* package.json declares dependencies and no node_modules can hold them. */
   bool unsupported; /* No bundled runner loads this codebase; function_error says why. */
   femu_runner_location_t runner;
   femu_node_location_t node;
@@ -315,6 +318,12 @@ static int parse(execution *x, int argc, char **argv) {
       x->up[x->count++] = value;
     }
   }
+  if (x->config && !x->firebase && femu_config_is_firebase(x->config)) {
+    for (int i = 0; i + 1 < x->count; i++)
+      if (!strcmp(x->up[i], "--config") && x->up[i + 1] == x->config) x->up[i] = "--firebase-json";
+    x->firebase = x->config;
+    x->config = NULL;
+  }
   uint32_t options = femu_exec_options(export_import, x->import_dir != NULL, x->json, x->plan, x->attach, x->up_mode,
                                         x->command != NULL, x->script != NULL);
   if (options == FEMU_EXEC_NEED_IMPORT)
@@ -507,8 +516,7 @@ static bool resolve(execution *x) {
     char message[512];
     const femu_fn_codebase_t *bases = NULL;
     if (femu_exec_search_functions(x->functions != NULL, *cfg->functions_source != 0, x->firebase_path != NULL, x->no_discovery) &&
-        !access("firebase.json", F_OK) && !femu_firebase_json_load_selected("firebase.json", false, &(femu_hosting_config_t){.given = true},
-                                          x->fb, NULL, NULL, message, sizeof message)) {
+        !femu_load_local_firebase(x->fb, message, sizeof message)) {
       fprintf(stderr, "error: %s\n", message);
       return false;
     }
@@ -1630,6 +1638,43 @@ static bool source_has(const char *source, const char *name) {
   return found;
 }
 
+/* Whether package.json in `dir` declares dependencies. */
+static bool declares_packages(const char *dir) {
+  char path[PATH_MAX + 16];
+  struct stat st;
+  snprintf(path, sizeof path, "%s/package.json", dir);
+  FILE *fp = femu_open_regular(path, &st);
+  if (!fp) return false;
+  bool declared = false;
+  uint8_t *data = malloc(FEMU_FIREBASE_JSON_MAX_BYTES);
+  femu_arena_t arena;
+  if (data && femu_arena_init(&arena, 65536U)) {
+    femu_json_val_t root;
+    size_t n = femu_read_regular(data, FEMU_FIREBASE_JSON_MAX_BYTES, fp);
+    const femu_json_val_t *packages = NULL;
+    if (femu_json_parse(femu_slice_from_bytes(data, n), &arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT)
+      packages = femu_json_object_get(&root, femu_slice_from_cstr("dependencies"));
+    declared = packages && packages->kind == FEMU_JSON_OBJECT && packages->u.object_val.count != 0U;
+    femu_arena_destroy(&arena);
+  }
+  free(data);
+  fclose(fp);
+  return declared;
+}
+
+/* Whether a Node source declares dependencies that Node cannot find: neither the source nor a parent, as in a workspace that
+ * hoists its packages, has node_modules or a Yarn Plug'n'Play file. */
+static bool packages_missing(const char *source) {
+  char dir[PATH_MAX];
+  if (!realpath(source, dir) || !declares_packages(dir)) return false;
+  for (;;) {
+    if (source_has(dir, "node_modules") || source_has(dir, ".pnp.cjs")) return false;
+    size_t len = strlen(dir), slash = cli_parent_slash(dir, len);
+    if (slash == len) return true;
+    dir[slash ? slash : 1U] = '\0';
+  }
+}
+
 static bool check_functions(const execution *run, function_plan *x) {
   const char *runtime = x->runtime;
   if (!femu_functions_runtime_supported(runtime)) {
@@ -1671,6 +1716,7 @@ static bool check_functions(const execution *run, function_plan *x) {
     x->runner.source = "python";
     return true;
   }
+  x->uninstalled = packages_missing(x->function_source);
   femu_find_runner(&x->runner);
   if (!x->runner.source) return asprintf(&x->function_error, "the Functions codebase \"%s\": femu_runner.mjs not found", x->name) >= 0;
   else if (!femu_find_worker_node(&x->node)) return asprintf(&x->function_error, "the Functions codebase \"%s\": no usable Node.js found", x->name) >= 0;
@@ -1731,6 +1777,9 @@ static int execute(execution *x, bool validate_only) {
     }
     fflush(stdout);
     free(cwd);
+    for (size_t i = 0; i < x->plan_count; ++i)
+      if (x->plans[i].uninstalled)
+        femu_diagnostic_line("warning: the Functions codebase \"%s\" has no node_modules; run npm install in %s", x->plans[i].name, x->plans[i].function_source);
     if (x->hosting_error) fprintf(stderr, "error: %s\n", x->hosting_error);
     for (size_t i = 0; i < x->plan_count; ++i)
       if (x->plans[i].function_error) fprintf(stderr, "error: %s\n", x->plans[i].function_error);

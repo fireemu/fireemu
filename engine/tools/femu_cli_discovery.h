@@ -86,4 +86,12 @@ static inline uint32_t cli_discovery_problem(bool working_dir, bool trusted_owne
   return CLI_PATH_ACCEPT;
 }
 
+/* Whether the file given as `--config` is a firebase.json. `schemaVersion` marks a fireemu configuration whatever its
+ * name. Without it, the name or a section that only firebase.json starts from decides. */
+static inline bool cli_config_is_firebase(bool named, bool versioned, bool section)
+  _ensures(return == (!versioned && (named || section)))
+{
+  return !versioned && (named || section);
+}
+
 #endif

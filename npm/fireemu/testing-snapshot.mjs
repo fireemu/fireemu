@@ -563,7 +563,12 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     }
     if(withFunctions){
       const codebases=Array.isArray(value.functions)?value.functions:[value.functions];
-      for(const codebase of codebases)if(codebase?.source)codebase.source=await copySource(codebase.source,base);
+      for(const codebase of codebases){
+        if(!codebase||typeof codebase!=='object')continue;
+        // Like the CLI, a declaration without a source names the `functions` directory.
+        const source=codebase.source===undefined?'functions':codebase.source;
+        if(source)codebase.source=await copySource(source,base);
+      }
     }else delete value.functions;
     for(const emulator of Object.values(value.emulators??{}))if(emulator&&typeof emulator==='object'){emulator.host='127.0.0.1';emulator.port=0;}
     const path=join(baseline,'firebase.json');

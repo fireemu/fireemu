@@ -54,8 +54,17 @@ if __name__ == "__main__":
             assert b"--profile" in check(cli, root, 2, "exec", *flags, "--", "true").stderr
         fb = root / "firebase.json"
         for section in ("emulators", "firestore", "functions", "database", "hosting", "storage", "auth", "dataconnect", "extensions"):
-            fb.write_text(json.dumps({section: {}}))
-            assert b"--firebase-json instead" in check(cli, root, 1, "exec", "--config", fb, *plan).stderr, section
+            # `--config` accepts a firebase.json under any name. With a key of a fireemu configuration it is none.
+            for file in (fb, root / "deploy.json"):
+                file.write_text(json.dumps({section: {}}))
+                # A storage section needs its rules.
+                expected = 1 if section == "storage" else 0
+                plans = [check(cli, root, expected, "exec", option, file, *plan) for option in ("--config", "--firebase-json")]
+                assert (plans[0].stdout, plans[0].stderr) == (plans[1].stdout, plans[1].stderr), section
+                assert expected or json.loads(plans[0].stdout)["configuration"]["firebaseJson"] == str(file), section
+            file.write_text(json.dumps({section: {}, "profile": "strict"}))
+            error = check(cli, root, 1, "exec", "--config", file, *plan).stderr
+            assert b"--firebase-json instead" in error, (section, error)
         for value in (True, False, "false"):
             fb.write_text(json.dumps({"functions": [{"source": "functions", "disallowLegacyRuntimeConfig": value}]}))
             result = check(cli, root, 1 if isinstance(value, str) else 0, "exec", "--firebase-json", fb, *plan)
@@ -66,10 +75,10 @@ if __name__ == "__main__":
                             "--hub-port", "0", "--logging-port", "0", "--", "true")
                 assert b"disallowLegacyRuntimeConfig" in run.stderr and b"ignored" in run.stderr
         fb.write_text('{"functions":{"source":"functions","gen":true}}')
-        assert b"unknown key" in check(cli, root, 1, "exec", "--firebase-json", fb, *plan).stderr
+        assert b"unknown key functions.gen ignored" in check(cli, root, 0, "exec", "--firebase-json", fb, *plan).stderr
         fb.write_text('{"emulators":{},"hosting":{"source":"."}}')
-        assert b"--firebase-json instead" in check(cli, root, 1, "exec", "--config", fb, *plan).stderr
-        assert b"Web Frameworks hosting" in check(cli, root, 0, "exec", "--firebase-json", fb, "--plan", "--", "true").stderr
+        for option in ("--config", "--firebase-json"):
+            assert b"Web Frameworks hosting" in check(cli, root, 0, "exec", option, fb, "--plan", "--", "true").stderr
         fb.write_text('{"functions":{"source":"functions"}}')
         error = check(cli, root, 1, "exec", "--firebase-json", fb, "--", "true").stderr
         assert b"--only" in error and b"ready.json" not in error

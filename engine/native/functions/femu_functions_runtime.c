@@ -48,7 +48,9 @@
 #include "femu_fn_runtime_decimal.h"
 #include "femu_fn_runtime_delivery.h"
 #include "femu_fn_auth_event.h"
+#include "femu_fn_startup_text.h"
 #include "femu_fn_task_batch.h"
+#include "femu_fn_task_url.h"
 #include "femu_fn_runtime_worker_policy.h"
 #include "femu_fn_runtime_schedule.h"
 #include "femu_svc_decimal.h"
@@ -447,6 +449,8 @@ struct femu_fn_runtime {
   bool shutting_down;
   bool startup_failed;
   char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
+  /* The first error the worker logged over its frames before `hello`. */
+  char startup_log[FEMU_FN_STARTUP_ERROR_CAP / 2U];
 
   /* Worker IPC write queue (`stdin_fd`) */
   uint8_t *ipc_wbuf;
@@ -942,6 +946,7 @@ static void rt_adopt_worker_logs(femu_fn_runtime_t *rt) {
 
 static void rt_stop_worker(femu_fn_runtime_t *rt) {
   femu_worker_logs_destroy(&rt->starting_worker_logs);
+  rt->startup_log[0] = '\0';
   if (rt->stdin_fd >= 0) {
     femu_event_loop_del(&rt->srv->loop, rt->stdin_fd);
     femu_fd_close_safe(&rt->stdin_fd);
@@ -2525,6 +2530,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     const char *mptr = (jmsg && jmsg->kind == FEMU_JSON_STRING) ? (const char *)jmsg->u.str_val.ptr : "";
     size_t mlen = (jmsg && jmsg->kind == FEMU_JSON_STRING) ? jmsg->u.str_val.len : 0U;
     femu_fn_outbox_append_log(&rt->outbox, rt_now_virtual_ms(rt), sev, fn_name, inv_id, mptr, mlen);
+    if (!rt->hello_received && !rt->startup_log[0] && !strcasecmp(sev, "error"))
+      snprintf(rt->startup_log, sizeof rt->startup_log, "%.*s", (int)femu_fn_rt_clip(mlen, sizeof rt->startup_log - 1U), mptr);
     const femu_json_val_t *level = femu_json_object_get(&root, femu_slice_from_cstr("displayLevel"));
     const femu_json_val_t *fields = femu_json_object_get(&root, femu_slice_from_cstr("fields"));
     femu_slice_t fields_json = femu_slice_from_cstr("{}");
@@ -2750,6 +2757,46 @@ static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *rea
 
 static void rt_on_stderr_readable(femu_fn_runtime_t *rt);
 
+/* Add one line to the startup error, as far as it fits. */
+static void rt_startup_note(femu_fn_runtime_t *rt, const char *text, size_t len) {
+  size_t used = strlen(rt->startup_err);
+  size_t copy = femu_fn_rt_startup_err_copy_len(used, sizeof(rt->startup_err), len);
+  if (copy == 0U) return;
+  if (used > 0U) rt->startup_err[used++] = '\n';
+  memcpy(rt->startup_err + used, text, copy);
+  rt->startup_err[used + copy] = '\0';
+}
+
+/* Say how the worker ended before `hello`, then what to do about it, what it logged and its stderr. */
+static void rt_startup_exit(femu_fn_runtime_t *rt) {
+  /* The pipe closes a moment before the process can be reaped. rt_stop_worker tolerates a reaped worker. */
+  int status = 0;
+  pid_t reaped = 0;
+  if (femu_fn_rt_pid_live(rt->worker_pid)) {
+    uint64_t deadline = rt_mono_ms() + 200ULL;
+    while ((reaped = waitpid(rt->worker_pid, &status, WNOHANG)) == 0 && rt_mono_ms() < deadline) {
+      struct timespec pause = {0, 1000000L};
+      nanosleep(&pause, NULL);
+    }
+  }
+  char printed[FEMU_FN_STARTUP_ERROR_CAP], ending[96] = "worker exited before sending hello";
+  if (reaped > 0 && WIFEXITED(status)) snprintf(ending, sizeof ending, "worker exited with status %d before sending hello", WEXITSTATUS(status));
+  if (reaped > 0 && WIFSIGNALED(status)) snprintf(ending, sizeof ending, "worker was ended by signal %d before sending hello", WTERMSIG(status));
+  memcpy(printed, rt->startup_err, sizeof printed);
+  rt->startup_err[0] = '\0';
+  rt_startup_note(rt, ending, strlen(ending));
+  if (!rt->is_python && (femu_fn_uninstalled_package((const uint8_t *)rt->startup_log, strlen(rt->startup_log)) ||
+                         femu_fn_uninstalled_package((const uint8_t *)printed, strlen(printed)))) {
+    char hint[PATH_MAX + 32];
+    const char *source = !rt->supervise_sources ? rt->functions_dir :
+                         rt->source_count == 1U ? rt->sources[0].path : "the Functions source directory";
+    int length = snprintf(hint, sizeof hint, "hint: run npm install in %s", source);
+    rt_startup_note(rt, hint, femu_fn_rt_printed_len(length, sizeof hint));
+  }
+  rt_startup_note(rt, rt->startup_log, strlen(rt->startup_log));
+  rt_startup_note(rt, printed, strlen(printed));
+}
+
 static void rt_on_stdout_readable(femu_fn_runtime_t *rt) {
   uint8_t buf[16384];
   for (int iter = 0; iter < 16 && rt->stdout_fd >= 0; iter++) {
@@ -2766,9 +2813,7 @@ static void rt_on_stdout_readable(femu_fn_runtime_t *rt) {
       if (!rt->hello_received) {
         if (rt->stderr_fd >= 0) rt_on_stderr_readable(rt);
         rt->startup_failed = true;
-        if (rt->startup_err[0] == '\0') {
-          snprintf(rt->startup_err, sizeof(rt->startup_err), "worker exited before sending hello");
-        }
+        rt_startup_exit(rt);
         rt_stop_worker(rt);
       } else {
         rt_recover_after_worker_death(rt, "worker exited unexpectedly");
@@ -2853,15 +2898,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
     if (got == 4U) {
       rt_publish_stderr(rt, NULL, 0);
       if (rt->stderr_len > 0U) {
-        if (!rt->hello_received) {
-          size_t used = strlen(rt->startup_err);
-          size_t copy = femu_fn_rt_startup_err_copy_len(used, sizeof(rt->startup_err), rt->stderr_len);
-          if (copy > 0U) {
-            if (used > 0U) rt->startup_err[used++] = '\n';
-            memcpy(rt->startup_err + used, rt->stderr_line, copy);
-            rt->startup_err[used + copy] = '\0';
-          }
-        }
+        if (!rt->hello_received) rt_startup_note(rt, rt->stderr_line, rt->stderr_len);
         femu_fn_outbox_append_log(
             &rt->outbox, rt_now_virtual_ms(rt), "STDERR", "", "", rt->stderr_line, rt->stderr_len);
         rt->stderr_len = 0U;
@@ -2876,15 +2913,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       uint32_t kept = femu_fn_rt_stderr_byte((uint8_t)c, rt->stderr_len, sizeof(rt->stderr_line));
       if (kept == 0U) {
         if (rt->stderr_len > 0U) {
-          if (!rt->hello_received) {
-            size_t used = strlen(rt->startup_err);
-            size_t copy = femu_fn_rt_startup_err_copy_len(used, sizeof(rt->startup_err), rt->stderr_len);
-            if (copy > 0U) {
-              if (used > 0U) rt->startup_err[used++] = '\n';
-              memcpy(rt->startup_err + used, rt->stderr_line, copy);
-              rt->startup_err[used + copy] = '\0';
-            }
-          }
+          if (!rt->hello_received) rt_startup_note(rt, rt->stderr_line, rt->stderr_len);
           static const char prefix[] = "note: strict profile did not grant CORS to loopback origin ";
           if (!rt->cors_note_shown && rt_strict(rt) && !rt->srv->services.profile.functions_allow_localhost_origins &&
               rt->stderr_len >= sizeof prefix - 1U && !memcmp(rt->stderr_line, prefix, sizeof prefix - 1U)) {
