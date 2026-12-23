@@ -74,6 +74,32 @@ El cliente `fireemu/control` también funciona en comandos `fireemu exec` y comp
 - Los mundos que deben coexistir dentro de una prueba se crean con `Promise.allSettled` y se liberan en `finally`.
 - `Promise.all([createTestWorld(), ...])` seguido de `try/finally` pierde los mundos que ya iniciaron cuando falla una creación (consulta la [guía de mundos de prueba](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds)).
 
+## Clonar un mundo con datos
+
+Carga los datos en un mundo una sola vez y da a cada prueba una copia. `world.clone()` devuelve otro mundo con su propio `id`, sus puertos, su reloj y sus credenciales, que parte de los datos actuales del mundo original. Los cambios en un clon nunca llegan al mundo original ni a otro clon.
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- Un clon se ejecuta dentro del daemon del mundo original y comparte con él los datos sin cambios, así que no hace falta otro arranque ni volver a cargar datos.
+- Parte de los datos de Firestore, Auth, Storage, Realtime Database y Pub/Sub y de las Security Rules del original. Hosting, la UI, el Hub y los puntos de control con nombre no se copian.
+- Un clon no puede ejecutar Functions. Si el mundo original las ejecuta, pasa `{ functions: 'none' }` para clonar los datos sin ellas.
+- `clone.dispose()` cierra el clon y `withClonedWorld` lo llama por ti, también cuando el callback lanza una excepción. Al liberar el mundo original o llamar a su `reset()` también se liberan sus clones.
+- `clone.reset()` y `clone.resetState()` devuelven el clon al estado con el que se creó, en los mismos puertos.
+- Un daemon admite hasta 32 clones, y un clon no se puede clonar (HTTP 409).
+
 ## Probar un sitio de Hosting
 
 Selecciona `hosting` para servir los sitios de `firebase.json` en puertos asignados a tu mundo. Si el sitio reescribe solicitudes a funciones, incluye `functions` y los servicios que usan esas funciones.

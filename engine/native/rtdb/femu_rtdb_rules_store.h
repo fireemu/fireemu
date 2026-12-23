@@ -52,6 +52,10 @@ typedef enum {
 femu_rtdb_rules_set_t femu_rtdb_rules_store_set(femu_rtdb_rules_store_t *store, femu_slice_t ns, const uint8_t *body,
                                                 size_t len, char **detail, size_t *detail_len);
 
+/* The number of namespaces with rules, and the name and the text the `index`-th was loaded from. */
+size_t femu_rtdb_rules_store_count(const femu_rtdb_rules_store_t *store);
+femu_slice_t femu_rtdb_rules_store_at(const femu_rtdb_rules_store_t *store, size_t index, femu_slice_t *text);
+
 /* Removes any rules loaded for `ns`. */
 void femu_rtdb_rules_store_remove(femu_rtdb_rules_store_t *store, femu_slice_t ns);
 

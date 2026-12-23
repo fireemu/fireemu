@@ -10,6 +10,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [1.0.2] - 2026-12-23
 
+### Added
+
+- **Test world cloning**: `world.clone()` and `withClonedWorld()` in `fireemu/testing` copy a seeded world inside its daemon, with separate ports, credentials and virtual clock for each clone and copy-on-write Firestore, Auth, Storage, Realtime Database and Pub/Sub data. The control API behind them is `POST /v1/worlds`, `GET /v1/worlds`, and `GET` / `DELETE /v1/worlds/{id}`. Clones do not run Functions: pass `functions: "none"` when the parent does.
+
 ### Fixed
 
 - **Packaged Python & Node Functions runners (unification)**: ship `engine/tools/runner-python/` (including `reload.py` for `python:accept`) and `engine/tools/runner-node/` (`femu_runner.mjs`, multi-codebase, `functions.isolation = "function"`, `worker:recycle`, hot reload, and multi-region support) in npm platform packages and `flake.nix`, prefer `femu_runner.mjs` in `femu_functions_discovery.c`, and add a regression lint in `npm/scripts/release-metadata.test.mjs` preventing legacy top-level `tools/runner-*` drift.

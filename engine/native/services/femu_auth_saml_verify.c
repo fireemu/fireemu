@@ -2,7 +2,6 @@
 #include "femu_auth_saml_xml.h"
 #include "femu_auth_saml_verify_rules.h"
 #include "femu_crypto.h"
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,17 +23,22 @@ typedef struct {
   char id[34];
 } saml_entry;
 
-static saml_entry requests[10000];
-static atomic_flag request_lock = ATOMIC_FLAG_INIT;
+#define SAML_REQUESTS 10000U
+/* The requests one service sent and awaits the answers to: made at the first request, freed with the service. A test
+ * world has a table of its own, so it never correlates an answer with a request of another world. */
+struct femu_saml_requests {
+  saml_entry entries[SAML_REQUESTS];
+};
 
-/* 呼び出し元のバッファにコピーし、ロックの外に表のポインタを持ち出さない。 */
-static void saml_session(const uint8_t *scope, uint64_t generation, femu_slice_t session,
+void femu_saml_requests_free(struct femu_saml_requests *table) { free(table); }
+
+/* The found identifier is copied into the caller's buffer, so no pointer into the table leaves this function. */
+static void saml_session(struct femu_saml_requests *table, const uint8_t *scope, uint64_t generation, femu_slice_t session,
                          int64_t now, const uint8_t *insert, char *result) {
-  if (session.len != 32U) return;
-  while (atomic_flag_test_and_set_explicit(&request_lock, memory_order_acquire)) {}
-  saml_entry *slot = requests;
-  for (size_t i = 0; i < sizeof requests / sizeof *requests; ++i) {
-    saml_entry *r = requests + i;
+  if (session.len != 32U || table == NULL) return;
+  saml_entry *slot = table->entries;
+  for (size_t i = 0; i < SAML_REQUESTS; ++i) {
+    saml_entry *r = table->entries + i;
     if (!saml_live(r->expiry, now, r->id[0] != 0)) {
       if (insert) {
         r->id[0] = 0;
@@ -57,13 +61,13 @@ static void saml_session(const uint8_t *scope, uint64_t generation, femu_slice_t
     slot->id[0] = '_';
     memcpy(slot->id + 1, insert, 32);
   }
-  atomic_flag_clear_explicit(&request_lock, memory_order_release);
 }
 
-bool femu_saml_remember(const uint8_t scope[32], uint64_t generation, femu_slice_t session,
+bool femu_saml_remember(struct femu_saml_requests **table, const uint8_t scope[32], uint64_t generation, femu_slice_t session,
                         femu_slice_t request, int64_t now) {
   if (session.len != 32U || request.len != 32U) return false;
-  saml_session(scope, generation, session, now, request.ptr, NULL);
+  if (*table == NULL && (*table = calloc(1U, sizeof(**table))) == NULL) return false;
+  saml_session(*table, scope, generation, session, now, request.ptr, NULL);
   return true;
 }
 
@@ -177,7 +181,7 @@ static saml_result saml_select(saml_context *ctx, sx *root, sx **selected) {
   }
 }
 
-size_t femu_saml_verify(const uint8_t scope[32], uint64_t generation, femu_slice_t session,
+size_t femu_saml_verify(struct femu_saml_requests *table, const uint8_t scope[32], uint64_t generation, femu_slice_t session,
                         const femu_json_val_t *config, femu_slice_t payload, int64_t seconds,
                         uint32_t nanos, uint8_t *output, size_t capacity) {
   femu_arena_t arena;
@@ -208,7 +212,7 @@ size_t femu_saml_verify(const uint8_t scope[32], uint64_t generation, femu_slice
   status = saml_select(&ctx, root, &selected);
   if (status == VALID) {
     char request[34] = {0};
-    saml_session(scope, generation, session, seconds, NULL, request);
+    saml_session(table, scope, generation, session, seconds, NULL, request);
     const char *url = saml_string(&arena, sp, "callbackUri");
     const char *issuer = saml_string(&arena, idp, "idpEntityId");
     const char *entity = saml_string(&arena, sp, "spEntityId");

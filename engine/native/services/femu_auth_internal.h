@@ -300,6 +300,9 @@ void femu_oidc_used_forget_namespace(femu_oidc_used_t *u, const uint8_t ns[32]);
 void femu_oidc_used_forget_daemon(femu_oidc_used_t *u);
 size_t femu_oidc_used_count(const femu_oidc_used_t *u);
 void femu_oidc_used_destroy(femu_oidc_used_t *u);
+/* The SAML requests a service awaits answers to (femu_auth_saml_verify.c). Accepts NULL. */
+struct femu_saml_requests;
+void femu_saml_requests_free(struct femu_saml_requests *table);
 typedef enum { FEMU_OIDC_PENDING_REMEMBERED = 0, FEMU_OIDC_PENDING_FULL, FEMU_OIDC_PENDING_OOM } femu_oidc_pending_t;
 /* Remembers `request` under a new opaque handle for 300 seconds (`remember_idp_sign_in`); FULL past the bounds
  * (256 handles or 1 MiB a namespace, 64 KiB an entry) or without randomness. */

@@ -61,15 +61,33 @@ static const char kDataEnd[] = "tn0";
 
 static const char kMismatchIdToken[] = "TENANT_ID_MISMATCH : Specified tenant ID mismatches with the ID token.";
 
-static struct {
+typedef struct {
   bool active;
   bool saml_tenant_from_query;
   uint8_t id[FEMU_AUTH_TENANT_ID_MAX];
   size_t id_len;
   uint64_t incarnation;
-} g_tenant;
+} tn_current_t;
 
+static tn_current_t g_tenant;
 static auth_tenant_scope_t *g_active_tenant_scope;
+
+/* The running tenant is file state, so a turn of another world must neither see the one a paused request runs in nor
+ * leave its own behind. */
+_Static_assert(sizeof(tn_current_t) <= sizeof(((femu_auth_tenant_context_t *)0)->current),
+               "a saved context holds the running tenant");
+
+void femu_auth_tenant_suspend(femu_auth_tenant_context_t *saved) {
+  memcpy(saved->current, &g_tenant, sizeof(g_tenant));
+  saved->scope = g_active_tenant_scope;
+  memset(&g_tenant, 0, sizeof(g_tenant));
+  g_active_tenant_scope = NULL;
+}
+
+void femu_auth_tenant_resume(const femu_auth_tenant_context_t *saved) {
+  memcpy(&g_tenant, saved->current, sizeof(g_tenant));
+  g_active_tenant_scope = (auth_tenant_scope_t *)saved->scope;
+}
 
 femu_slice_t auth_tenant_current(void) {
   uint64_t incarnation;

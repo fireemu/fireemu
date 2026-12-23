@@ -774,11 +774,14 @@ static femu_fs_ttl_catalog_t *fsa_ttl_copy(const femu_fs_ttl_catalog_t *from) {
   return to;
 }
 
+/* Whether a capture of `project` takes a row of `row`'s project. An absent project (a test world's copy) takes all. */
+static bool fsa_captures(const char *row, femu_slice_t project) { return project.ptr == NULL || fsa_eq(row, project); }
+
 /* The field overrides of `project`, in the order they are in. */
 static bool fsa_capture_overrides(femu_fs_admin_t *copy, const femu_fs_admin_t *live, femu_slice_t project) {
   fsa_override_t **field = &copy->fields;
   for (const fsa_override_t *p = live->fields; p; p = p->next) {
-    if (!fsa_eq(p->project, project)) continue;
+    if (!fsa_captures(p->project, project)) continue;
     if ((*field = fsa_override_copy(p)) == NULL) return false;
     field = &(*field)->next;
   }
@@ -789,7 +792,7 @@ static bool fsa_capture_overrides(femu_fs_admin_t *copy, const femu_fs_admin_t *
 static bool fsa_capture_ttl(femu_fs_admin_t *copy, const femu_fs_admin_t *live, femu_slice_t project) {
   femu_fs_ttl_catalog_t **ttl = &copy->ttl;
   for (const femu_fs_ttl_catalog_t *p = live->ttl; p; p = p->next) {
-    if (!fsa_eq(p->project, project)) continue;
+    if (!fsa_captures(p->project, project)) continue;
     if ((*ttl = fsa_ttl_copy(p)) == NULL) return false;
     ttl = &(*ttl)->next;
   }
@@ -814,7 +817,7 @@ static bool fsa_capture_row(fsa_rows_t from, const char *row, char *copy) {
 static bool fsa_capture_rows(fsa_rows_t from, femu_slice_t project, void **to, size_t *count, size_t *cap) {
   for (size_t i = 0U; i < from.count; i++) {
     const char *row = (const char *)from.rows + i * from.size;
-    if (!fsa_eq(row, project)) continue;
+    if (!fsa_captures(row, project)) continue;
     if (!fsa_grow(to, cap, *count, from.size, from.most) ||
         !fsa_capture_row(from, row, (char *)*to + *count * from.size)) return false;
     (*count)++;
@@ -842,6 +845,80 @@ femu_fs_admin_t *femu_fs_admin_capture(const femu_fs_admin_t *live, femu_slice_t
             fsa_capture_overrides(copy, live, project) && fsa_capture_ttl(copy, live, project);
 #undef ROWS
   if (ok) return copy;
+  femu_fs_admin_destroy(copy);
+  return NULL;
+}
+
+static bool fsa_configured_defs_copy(const fsa_configured_t *from, fsa_configured_t *to) {
+  to->defs = calloc(from->count ? from->count : 1U, sizeof(*to->defs));
+  while (to->defs && to->count < from->count) {
+    if (!fsa_def_copy(&from->defs[to->count], &to->defs[to->count])) return false;
+    to->count++;
+  }
+  return to->defs != NULL;
+}
+
+static bool fsa_configured_overrides_copy(const fsa_configured_t *from, fsa_configured_t *to) {
+  to->overrides = calloc(from->override_count ? from->override_count : 1U, sizeof(*to->overrides));
+  while (to->overrides && to->override_count < from->override_count) {
+    const femu_fs_field_override_t *src = &from->overrides[to->override_count];
+    femu_fs_field_override_t *dst = &to->overrides[to->override_count++]; /* counted first, so a half-made row is freed */
+    size_t bytes = femu_fs_batch_bytes(src->mode_count, sizeof(*src->modes), SIZE_MAX);
+    femu_fs_sf_mode_t *modes = bytes ? malloc(bytes) : NULL;
+    dst->modes = modes;
+    dst->mode_count = src->mode_count;
+    dst->collection_group = strdup(src->collection_group);
+    dst->field = strdup(src->field);
+    if (!dst->collection_group || !dst->field || (src->mode_count && !modes)) return false;
+    if (modes) memcpy(modes, src->modes, bytes);
+  }
+  return to->overrides != NULL;
+}
+
+/* One index file's rows. Its TTL policies stand inline, so they are copied through a separate catalog. */
+static bool fsa_configured_copy(const fsa_configured_t *from, fsa_configured_t *to) {
+  memcpy(to->database, from->database, sizeof(to->database));
+  femu_fs_ttl_catalog_t *ttl = fsa_ttl_copy(&from->shared_ttl);
+  if (!ttl) return false;
+  to->shared_ttl = *ttl; /* The strings move with the row. */
+  free(ttl);
+  return fsa_configured_defs_copy(from, to) && fsa_configured_overrides_copy(from, to);
+}
+
+static bool fsa_configured_rows_copy(const femu_fs_admin_t *live, femu_fs_admin_t *copy) {
+  size_t capacity = live->configured_count ? live->configured_count : 1U;
+  copy->configured = calloc(capacity, sizeof(*copy->configured));
+  if (copy->configured == NULL) return false;
+  copy->configured_capacity = capacity;
+  bool ok = true;
+  while (ok && copy->configured_count < live->configured_count) {
+    size_t at = copy->configured_count++; /* counted first, so a half-made row is freed with the others */
+    ok = fsa_configured_copy(&live->configured[at], &copy->configured[at]);
+  }
+  return ok;
+}
+
+static bool fsa_bucket_owners_copy(const femu_fs_admin_t *live, femu_fs_admin_t *copy) {
+  size_t owners = live->bucket_owner_count;
+  if (owners == 0U) return true;
+  copy->bucket_owners = calloc(owners, sizeof(*copy->bucket_owners));
+  if (copy->bucket_owners == NULL) return false;
+  memcpy(copy->bucket_owners, live->bucket_owners, owners * sizeof(*copy->bucket_owners));
+  copy->bucket_owner_count = copy->bucket_owner_cap = owners;
+  return true;
+}
+
+femu_fs_admin_t *femu_fs_admin_clone(const femu_fs_admin_t *live) {
+  femu_fs_admin_t *copy = femu_fs_admin_capture(live, femu_slice_from_bytes(NULL, 0U));
+  if (copy == NULL || live == NULL) return copy;
+  copy->cooldown_seconds = live->cooldown_seconds;
+  copy->started = live->started;
+  copy->created_at = live->created_at;
+  copy->uid_seed = live->uid_seed;
+  copy->index_seed = live->index_seed;
+  copy->op_ordinal = live->op_ordinal;
+  copy->delete_seq = live->delete_seq;
+  if (fsa_configured_rows_copy(live, copy) && fsa_bucket_owners_copy(live, copy)) return copy;
   femu_fs_admin_destroy(copy);
   return NULL;
 }

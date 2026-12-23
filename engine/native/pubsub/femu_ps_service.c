@@ -12,6 +12,12 @@
 
 extern _Thread_local femu_ps_service_t *femu_ps_forward_service;
 
+femu_ps_service_t *femu_ps_forward_swap(femu_ps_service_t *next) {
+  femu_ps_service_t *previous = femu_ps_forward_service;
+  femu_ps_forward_service = next;
+  return previous;
+}
+
 bool femu_ps_service_init(femu_ps_service_t *svc, const femu_ps_settings_t *settings, femu_ps_reading_t start,
                           femu_ps_error_t *err) {
   memset(svc, 0, sizeof(*svc));

@@ -320,6 +320,13 @@ uint64_t femu_ps_scope_snapshot_retained_bytes(const femu_ps_scope_snapshot_t *c
   _ensures(return == capture->retained_bytes);
 void femu_ps_scope_snapshot_free(femu_ps_scope_snapshot_t *capture);
 
+/* A deep copy of every project's resources with the counters that name and date them, for a test world
+ * (`femu_world_clone.h`). It shares nothing with `reg`, and holds no project numbers: the caller sets its own. Without
+ * `keep_function_subscriptions` the subscriptions the Functions runtime owns stay behind, as a world without Functions
+ * would never drain them. NULL: out of memory. */
+femu_ps_registry_t *femu_ps_registry_clone(const femu_ps_registry_t *reg, bool keep_function_subscriptions,
+                                           femu_ps_error_t *err);
+
 typedef struct femu_ps_scope_restore femu_ps_scope_restore_t;
 
 /* Stages a reusable capture from this registry for the current scope. The caller serializes all access to the registry through commit or free. */

@@ -290,14 +290,16 @@ uint64_t femu_rtdb_snapshot_bytes(const femu_rtdb_snapshot_t *snap) {
 }
 
 femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, const femu_slice_t *ns) {
-  femu_rtdb_snapshot_t *snap = (femu_rtdb_snapshot_t *)calloc(1U, sizeof(*snap));
-  if (snap == NULL || db == NULL) return snap;
+  femu_rtdb_snapshot_t *snap = (femu_rtdb_snapshot_t *)rest_malloc(sizeof(*snap));
+  if (snap == NULL) return NULL;
+  memset(snap, 0, sizeof(*snap));
+  if (db == NULL) return snap;
   bool found = false;
   bool single = ns != NULL && !db->options.owns_namespace;
   size_t start = single ? namespace_slot(db, *ns, &found) : 0U;
   size_t count = rest_snapshot_count(single, found, db->namespace_count);
   if (count == 0U) return snap;
-  snap->entries = (rtdb_snap_entry_t *)calloc(count, sizeof(*snap->entries));
+  snap->entries = step_ok() ? (rtdb_snap_entry_t *)calloc(count, sizeof(*snap->entries)) : NULL;
   if (snap->entries == NULL) {
     free(snap);
     return NULL;
@@ -307,7 +309,7 @@ femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, co
     if (db->options.owns_namespace && !db->options.owns_namespace(db->options.scope_ctx, ns,
           femu_slice_from_bytes(src->name, src->name_len))) continue;
     rtdb_snap_entry_t *entry = &snap->entries[snap->count];
-    entry->name = (uint8_t *)malloc(src->name_len > 0U ? src->name_len : 1U);
+    entry->name = (uint8_t *)rest_malloc(src->name_len);
     if (entry->name == NULL) {
       femu_rtdb_snapshot_destroy(snap);
       return NULL;
@@ -322,13 +324,29 @@ femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, co
   return snap;
 }
 
+/* Whether a snapshot of the scope `ns` (NULL: everything) covers the namespace `name`. */
+static bool in_scope(const femu_rtdb_db_t *db, const femu_slice_t *ns, femu_slice_t name) {
+  if (db->options.owns_namespace != NULL) return db->options.owns_namespace(db->options.scope_ctx, ns, name);
+  return ns == NULL || femu_slice_eq(name, *ns);
+}
+
+bool femu_rtdb_db_snapshot_reserve(femu_rtdb_db_t *db, const femu_rtdb_snapshot_t *snap, const femu_slice_t *ns) {
+  if (db == NULL || snap == NULL) return true;
+  for (size_t j = 0U; j < snap->count; j++) {
+    femu_slice_t name = femu_slice_from_bytes(snap->entries[j].name, snap->entries[j].name_len);
+    if (in_scope(db, ns, name) && namespace_tree(db, name) == NULL) return false;
+  }
+  return true;
+}
+
 bool femu_rtdb_db_snapshot_restore(femu_rtdb_db_t *db, const femu_rtdb_snapshot_t *snap, const femu_slice_t *ns) {
   if (db == NULL) return true;
+  /* Every allocation happens before the first tree changes. */
+  if (!femu_rtdb_db_snapshot_reserve(db, snap, ns)) return false;
   size_t count = snap ? snap->count : 0U;
   for (size_t i = db->namespace_count; i > 0U; i--) {
     femu_slice_t name = femu_rtdb_db_namespace_at(db, i - 1U);
-    if (db->options.owns_namespace ? !db->options.owns_namespace(db->options.scope_ctx, ns, name)
-                                  : ns && !femu_slice_eq(name, *ns)) continue;
+    if (!in_scope(db, ns, name)) continue;
     bool keep = false;
     for (size_t j = 0U; j < count; j++) {
       if (femu_rtdb_bytes_is(name.ptr, name.len, snap->entries[j].name, snap->entries[j].name_len)) {
@@ -340,8 +358,7 @@ bool femu_rtdb_db_snapshot_restore(femu_rtdb_db_t *db, const femu_rtdb_snapshot_
   }
   for (size_t j = 0U; j < count; j++) {
     femu_slice_t name = femu_slice_from_bytes(snap->entries[j].name, snap->entries[j].name_len);
-    if (db->options.owns_namespace ? !db->options.owns_namespace(db->options.scope_ctx, ns, name)
-                                  : ns && !femu_slice_eq(name, *ns)) continue;
+    if (!in_scope(db, ns, name)) continue;
     femu_rtdb_tree_t *dst = namespace_tree(db, name);
     if (dst == NULL) return false;
     femu_rtdb_tree_t fork;
@@ -430,6 +447,45 @@ bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_
   index->spec_len = spec.len;
   index->path = *path;
   db->index_count++;
+  return true;
+}
+
+static bool clone_rules(femu_rtdb_db_t *dst, const femu_rtdb_db_t *src) {
+  for (size_t i = 0U; i < femu_rtdb_rules_store_count(src->loaded); i++) {
+    femu_slice_t text;
+    femu_slice_t ns = femu_rtdb_rules_store_at(src->loaded, i, &text);
+    char *detail = NULL;
+    size_t detail_len = 0U;
+    bool loaded = step_ok() && femu_rtdb_rules_store_set(dst->loaded, ns, text.ptr, text.len, &detail, &detail_len) ==
+                                   FEMU_RTDB_RULES_SET_OK;
+    free(detail);
+    if (!loaded) return false;
+  }
+  return true;
+}
+
+static bool clone_indexes(femu_rtdb_db_t *dst, const femu_rtdb_db_t *src) {
+  for (size_t i = 0U; i < src->index_count; i++) {
+    const rest_index_t *index = &src->indexes[i];
+    if (!femu_rtdb_db_declare_index(dst, femu_slice_from_bytes(index->ns, index->ns_len), &index->path,
+                                    femu_slice_from_bytes(index->spec, index->spec_len))) return false;
+  }
+  return true;
+}
+
+bool femu_rtdb_db_clone_into(femu_rtdb_db_t *dst, const femu_rtdb_db_t *src) {
+  /* The rules come first: a namespace whose rules cannot be made again must not be served, let alone filled. */
+  if (!clone_rules(dst, src) || !clone_indexes(dst, src)) return false;
+  for (size_t i = 0U; i < src->namespace_count; i++) {
+    const rest_namespace_t *from = src->namespaces[i];
+    femu_rtdb_tree_t *tree = namespace_tree(dst, femu_slice_from_bytes(from->name, from->name_len));
+    if (tree == NULL) return false;
+    femu_rtdb_tree_t fork;
+    femu_rtdb_tree_save_scope(&from->tree, &fork); /* The nodes are shared until either side writes. */
+    femu_rtdb_tree_restore_scope(tree, &fork);
+  }
+  dst->push_ids = src->push_ids;
+  dst->last_now_ms = src->last_now_ms;
   return true;
 }
 

@@ -74,6 +74,32 @@ await withTestWorld(
 - 1つのテスト内で共存させる必要があるワールドは、`Promise.allSettled`で作成し、`finally`で破棄します。
 - `Promise.all([createTestWorld(), ...])`の後に`try/finally`を置くと、1つの作成が失敗したとき、すでに起動していたワールドがリークします([テストワールドのガイド](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds)を参照)。
 
+## データを投入したワールドを複製する
+
+1つのワールドにデータを投入し、テストごとにその複製を使えます。`world.clone()`は、独自の`id`、ポート、クロック、認証情報を持ち、親の現在のデータから始まる別のワールドを返します。複製での変更は、親にも他の複製にも影響しません。
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- 複製は親のデーモンの中で動き、変更のないデータを親と共有するため、起動やデータ投入をやり直す必要はありません。
+- 親のFirestore、Auth、Storage、Realtime Database、Pub/SubのデータとSecurity Rulesを引き継ぎます。Hosting、UI、Hub、名前付きチェックポイントは複製されません。
+- 複製ではFunctionsを実行できません。親がFunctionsを実行している場合は、`{ functions: 'none' }`を渡すと、Functionsを除いてデータを複製します。
+- `clone.dispose()`は複製を閉じます。`withClonedWorld`は、コールバックが例外を投げた場合も含め、自動的に破棄します。親を破棄したり、親の`reset()`を呼び出したりすると、その複製も破棄されます。
+- `clone.reset()`と`clone.resetState()`は、ポートを変えずに複製を作成時の状態へ戻します。
+- 1つのデーモンが持てる複製は32個までです。複製をさらに複製することはできません(HTTP 409)。
+
 ## Hostingサイトをテストする
 
 `services`に`hosting`を指定すると、`firebase.json`のサイトをワールド固有のポートで配信します。Functionsへの書き換えを使う場合は、`functions`と、その関数が使うサービスも指定してください。

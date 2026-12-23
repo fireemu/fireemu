@@ -96,6 +96,10 @@ void femu_fs_admin_reset(femu_fs_admin_t *a, bool (*includes)(void *, femu_slice
  * owners of managed-export buckets are no part of it: they guard other projects. */
 femu_fs_admin_t *femu_fs_admin_capture(const femu_fs_admin_t *live, femu_slice_t project);
 
+/* The whole catalog for a test world (`femu_world_clone.h`): every project's rows, the configured index files, the
+ * bucket owners and the counters that make ids. NULL: out of memory. */
+femu_fs_admin_t *femu_fs_admin_clone(const femu_fs_admin_t *live);
+
 /* The memory a captured catalog holds, for the snapshot byte budget. */
 uint64_t femu_fs_admin_captured_bytes(const femu_fs_admin_t *captured);
 

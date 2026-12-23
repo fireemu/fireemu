@@ -1,6 +1,6 @@
 // A test world owns a daemon, private input snapshots and generation-scoped clients.
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -156,106 +156,86 @@ function anySignal(...signals){
   return controller.signal;
 }
 
-/** Create an independent emulator world; no method changes the parent's environment. */
-export async function createTestWorld(options={}){
-  options={...options,nodePathExcludes:Array.isArray(options.nodePathExcludes)?[...options.nodePathExcludes]:options.nodePathExcludes,config:typeof options.config==='object'?structuredClone(options.config):options.config,services:options.services?[...options.services]:undefined,env:{...(options.env??{...process.env,NODE_PATH:''})},clock:options.clock?{...options.clock}:undefined};
-  if(options.hub!==undefined&&typeof options.hub!=='boolean')throw TypeError('hub must be a boolean');
-  if(options.ui!==undefined&&typeof options.ui!=='boolean')throw TypeError('ui must be a boolean');
-  const binary=resolveBinary(options.binaryPath?resolve(options.binaryPath):undefined);
-  if(!binary)throw Error('fireemu could not start a test world: install the platform package or supply binaryPath');
-  const timeout=options.startupTimeoutMs??60_000;
-  if(!Number.isSafeInteger(timeout)||timeout<=0)throw TypeError('startupTimeoutMs must be a positive integer');
-  const snapshotTimeout=options.snapshotTimeoutMs??60_000;
-  if(!Number.isSafeInteger(snapshotTimeout)||snapshotTimeout<=0||snapshotTimeout>2147483647)throw TypeError('snapshotTimeoutMs must be a positive integer no greater than 2147483647');
-  let services=options.services;
-  if(services&&(!Array.isArray(services)||!services.length||services.some(name=>typeof name!=='string'||! /^(auth|firestore|storage|functions(?::[A-Za-z0-9_-]+)?|pubsub|database|appcheck|hosting)$/.test(name))))throw TypeError('services must name supported test-world services');
-  const id=randomUUID();
-  const directory=await mkdtemp(join(resolve(options.tempRoot??tmpdir()),'fireemu-world-'));
-  let snapshot,current,closing=false,disposed=false,generation=0,checkpointSeq=0;
-  const BASELINE_SNAPSHOT='__fireemu_baseline__';
-  const queue=createWorldQueue();
-  const snapshotLog={initial:undefined,generations:[]};
-  let initialSnapshotTrees=[];
-  const clients=new Set();
-  const retiring=new Set();
-  const check=()=>{if(closing||disposed)throw Error('test world is disposed');if(!current?.descriptor||current.process.result())throw Error('test world generation is unavailable');};
-  const retire=async()=>{
-    if(current)retiring.add(current);
-    current=undefined;
-    const clientResults=await Promise.allSettled([...clients].map(async client=>{await stop(client);clients.delete(client);}));
-    const daemonResults=await Promise.allSettled([...retiring].map(async active=>{
-      await stop(active.process,options.shutdownTimeoutMs??5000);
-      if(!clients.size){await removeSnapshotTree(active.directory);retiring.delete(active);}
-    }));
-    const failures=[...clientResults,...daemonResults].filter(result=>result.status==='rejected').map(result=>result.reason);
-    if(failures.length)throw new AggregateError(failures,'test world retirement failed; cleanup can be retried');
+const BASELINE_SNAPSHOT='__fireemu_baseline__';
+
+// What the operations of one world share. A daemon world and a clone differ only in how they restart and release it.
+const createCore=fields=>({services:undefined,config:undefined,current:undefined,generation:0,closing:false,disposed:false,queue:createWorldQueue(),clients:new Set(),clones:new Set(),snapshotLog:{initial:undefined,generations:[]},restart:undefined,release:undefined,...fields});
+const check=core=>{if(core.closing||core.disposed)throw Error('test world is disposed');if(!core.current?.descriptor||core.current.process.result())throw Error('test world generation is unavailable');};
+const stopClients=clients=>Promise.allSettled([...clients].map(async client=>{await stop(client);clients.delete(client);}));
+const idleSignal=body=>AbortSignal.timeout(waitRequestTimeoutMs(body));
+const requestFor=async(active,method,path,body,signal)=>{
+  try{return await active.control.request(method,path,body,{signal});}
+  catch(error){
+    if(error.code==='FIREEMU_CONTROL_HTTP')error.message=`test world ${error.message}`;
+    throw error;
+  }
+};
+async function captureBaseline(active,timeout=5000){
+  active.hasBaseline=false;
+  active.baselineError=undefined;
+  try{
+    await requestFor(active,'POST','/v1/sessions/default/snapshots',{name:BASELINE_SNAPSHOT},AbortSignal.timeout(Math.min(5000,timeout)));
+    active.hasBaseline=true;
+  }catch(error){
+    active.baselineError=error;
+  }
+}
+
+// A clone is a world inside its parent's daemon: its own ports, clock, secrets and copy-on-write data, but no process.
+// The parent's ordered lane admits it, so disposing or restarting the parent finds every clone made before.
+const cloneWorld=(parent,cloneOptions)=>parent.queue.ordered(async()=>{
+  check(parent);
+  const source=parent.current;
+  const descriptor=await requestFor(source,'POST','/v1/worlds',{...cloneOptions});
+  const id=descriptor.id;
+  const directory=join(source.directory,'clones',id);
+  const core=createCore({id,directory,options:parent.options,services:parent.services.filter(name=>!functionsSelected([name])),config:parent.config,generation:parent.generation});
+  core.snapshotLog=parent.snapshotLog;
+  let world;
+  const stopCommands=async()=>{
+    const failures=(await stopClients(core.clients)).filter(result=>result.status==='rejected').map(result=>result.reason);
+    if(failures.length)throw new AggregateError(failures,'test world clone commands did not stop; cleanup can be retried');
   };
-  const idleSignal=body=>AbortSignal.timeout(waitRequestTimeoutMs(body));
-  const requestFor=async(active,method,path,body,signal)=>{
-    try{return await active.control.request(method,path,body,{signal});}
-    catch(error){
-      if(error.code==='FIREEMU_CONTROL_HTTP')error.message=`test world ${error.message}`;
-      throw error;
-    }
+  core.restart=async restoreBaseline=>{await stopCommands();await restoreBaseline();};
+  core.release=async()=>{
+    await stopCommands();
+    // A daemon that is stopping, or has stopped, takes its clones with it.
+    if(parent.current===source&&!source.process.result())await requestFor(source,'DELETE',`/v1/worlds/${encodeURIComponent(id)}`);
+    await removeSnapshotTree(directory);
+    parent.clones.delete(world);
   };
-  const recordGeneration=(number,stats)=>{
-    const entry=Object.freeze({generation:number,...stats});
-    snapshotLog.generations.push(entry);
-    logSnapshotStats(`generation ${number}`,entry);
-  };
-  const start=async(prepared,generationDirectory)=>{
-    options.signal?.throwIfAborted();
-    const next=generation+1;
-    const readyFile=join(generationDirectory,'ready.json');
-    const args=['up'];
-    if(prepared.hostingRootsPath)args.push('--test-world-hosting-roots',prepared.hostingRootsPath);
-    args.push('--config',prepared.configPath,'--project',snapshot.config.daemon.authProject,'--only',services.join(','),'--ready-file',readyFile,'--owner-stdin','--log-verbosity','quiet');
-    for(const name of ['firestore','http','storage','functions','eventarc','tasks','pubsub','database','logging'])args.push(`--${name}-port`,'0');
-    if(services.includes('hosting'))args.push('--hosting-port','0');
-    args.push('--hub-port',options.hub?'auto':'0');
-    args.push('--ui-port',options.ui?'auto':'0');
-    if(prepared.seed)args.push('--import',prepared.seed);
-    const temporary=join(generationDirectory,'tmp');
-    const environment={...emptyEnvironment(options.env??process.env),NODE_PATH:prepared.nodePath,TMPDIR:temporary,TEMP:temporary,TMP:temporary,FIREEMU_TEST_WORLD_ID:id,FIREEMU_TEST_WORLD_GENERATION:String(next)};
-    ensureExecutable(binary.path);
-    const daemon=supervise(binary.path,args,{cwd:prepared.cwd,env:environment,stdio:['pipe','pipe','pipe']});
-    const active={process:daemon,directory:generationDirectory};current=active;
-    const deadline=Date.now()+timeout;
-    try{
-      while(Date.now()<deadline){
-        options.signal?.throwIfAborted();
-        if(daemon.result())throw Error(`fireemu could not start test world: ${daemon.result().error?.message??daemon.errorOutput()??'daemon exited'}`);
-        try{
-          const descriptor=JSON.parse(await readFile(readyFile,'utf8'));
-          if(descriptor.schemaVersion!==1||descriptor.pid!==daemon.child.pid||descriptor.projectId!==snapshot.config.daemon.authProject)throw Error('invalid test-world readiness descriptor');
-          active.descriptor=descriptor;
-          active.control=createControlClient({origin:descriptor.controlUrl,token:descriptor.controlToken,requestTimeoutMs:options.requestTimeoutMs});
-          await requestFor(active,'GET','/health/ready',undefined,AbortSignal.timeout(Math.min(1000,timeout)));
-          if(daemon.result())throw Error('daemon exited during test-world readiness');
-          active.endpoints=endpoints(descriptor,active.control);
-          active.hostingSites=Object.freeze((descriptor.hostingSites??[]).map(site=>Object.freeze(site)));
-          active.environment=Object.freeze({...descriptor.environment,NODE_PATH:prepared.nodePath,TMPDIR:temporary,TEMP:temporary,TMP:temporary,FIREEMU_TEST_WORLD_ID:id,FIREEMU_TEST_WORLD_GENERATION:String(next)});
-          active.hasBaseline=false;
-          active.baselineError=undefined;
-          try{
-            await requestFor(active,'POST','/v1/sessions/default/snapshots',{name:BASELINE_SNAPSHOT},AbortSignal.timeout(Math.min(5000,timeout)));
-            active.hasBaseline=true;
-          }catch(err){
-            active.baselineError=err;
-          }
-          generation=next;
-          return;
-        }catch(error){if(error.code!=='ENOENT'&&!(error instanceof SyntaxError)&&error.name!=='TimeoutError'&&error.name!=='TypeError')throw error;}
-        await delay(10);
-      }
-      throw Error('fireemu test-world startup timed out');
-    }catch(error){await retire();throw error;}
-  };
+  try{
+    const temporary=join(directory,'tmp');
+    await mkdir(temporary,{recursive:true,mode:0o700});
+    const controlUrl=`http://${descriptor.endpoints.control}`;
+    const control=createControlClient({origin:controlUrl,token:descriptor.controlToken,requestTimeoutMs:parent.options.requestTimeoutMs});
+    const active={
+      process:source.process,directory,descriptor:{...descriptor,controlUrl},control,
+      endpoints:endpoints({controlUrl,environment:descriptor.environment},control),
+      hostingSites:Object.freeze([]),
+      environment:Object.freeze({...descriptor.environment,NODE_PATH:source.environment.NODE_PATH,TMPDIR:temporary,TEMP:temporary,TMP:temporary,FIREEMU_TEST_WORLD_ID:id,FIREEMU_TEST_WORLD_GENERATION:String(core.generation)}),
+    };
+    // Snapshots are not copied: this one makes resetState() return the clone to the state it was made with.
+    await captureBaseline(active);
+    core.current=active;
+    world=assembleWorld(core);
+    parent.clones.add(world);
+    return world;
+  }catch(error){
+    try{await core.release();}catch(cleanupError){retainCleanupError(error,cleanupError);}
+    throw error;
+  }
+});
+
+/** Build the frozen public object over `core`; its `current` generation must be ready. */
+function assembleWorld(core){
+  const {options,directory,queue,clients}=core;
+  let checkpointSeq=0;
   // awaitIdle blocks until work finishes, which can need a clock move issued after it: it must not hold the ordered lane.
   const waitsForIdle=(method,path)=>String(method).toUpperCase()==='POST'&&typeof path==='string'&&/:awaitIdle(?:\?.*)?$/.test(path);
   const control=(method,path,body)=>waitsForIdle(method,path)
-    ?queue.waiting(async signal=>{check();return requestFor(current,method,path,body,anySignal(idleSignal(body),signal));})
-    :queue.ordered(async()=>{check();return requestFor(current,method,path,body);});
+    ?queue.waiting(async signal=>{check(core);return requestFor(core.current,method,path,body,anySignal(idleSignal(body),signal));})
+    :queue.ordered(async()=>{check(core);return requestFor(core.current,method,path,body);});
   const awaitIdle=async(settings={})=>{
     const {scope='all',timeoutSeconds=30}=settings;
     if(scope!=='all'&&scope!=='runnable')throw TypeError('scope must be all or runnable');
@@ -278,17 +258,17 @@ export async function createTestWorld(options={}){
   };
   const advanceAndSettle=async(duration,settings={})=>{
     // Due timers exist only where Functions runs with virtual timers; elsewhere the daemon refuses runDue.
-    const {scope='runnable',timeoutSeconds=20,timeZone,allowBackwards,failOnFunctionError=false,runTimers=functionsSelected(services)&&snapshot.config.functions?.clock?.timers==='virtual'}=settings;
+    const {scope='runnable',timeoutSeconds=20,timeZone,allowBackwards,failOnFunctionError=false,runTimers=functionsSelected(core.services)&&core.config.functions?.clock?.timers==='virtual'}=settings;
     if(scope!=='all'&&scope!=='runnable')throw TypeError('scope must be all or runnable');
     if(typeof timeoutSeconds!=='number'||!Number.isFinite(timeoutSeconds)||timeoutSeconds<0||timeoutSeconds>600)throw TypeError('timeoutSeconds must be a number from 0 through 600');
     if(typeof runTimers!=='boolean')throw TypeError('runTimers must be a boolean');
     if(typeof failOnFunctionError!=='boolean')throw TypeError('failOnFunctionError must be a boolean');
     // The wait is admitted right behind the move, so it sees the move and never delays later clock calls.
     const moved=queue.ordered(async()=>{
-      check();
-      const active=current;
+      check(core);
+      const active=core.current;
       let beforeFailures=null;
-      if(failOnFunctionError&&functionsSelected(services)){
+      if(failOnFunctionError&&functionsSelected(core.services)){
         const beforeStatus=await requestFor(active,'GET','/v1/sessions/default/functions');
         beforeFailures=failureCounts(beforeStatus);
       }
@@ -319,24 +299,27 @@ export async function createTestWorld(options={}){
     return resolved;
   };
   const restoreSnapshot=name=>requestFor(
-    current,'POST',`/v1/sessions/default/snapshots/${encodeURIComponent(name)}:restore`,{waitForFunctions:true},
+    core.current,'POST',`/v1/sessions/default/snapshots/${encodeURIComponent(name)}:restore`,{waitForFunctions:true},
     AbortSignal.timeout(options.requestTimeoutMs??80_000),
   );
-  const resetState=()=>queue.exclusive(async()=>{
-    check();
-    if(!current.hasBaseline){
-      throw Error(`test world cannot reset state: startup baseline snapshot was not captured${current.baselineError?.message?` (${current.baselineError.message})`:''}`,{cause:current.baselineError});
+  const restoreBaseline=async()=>{
+    if(!core.current.hasBaseline){
+      throw Error(`test world cannot reset state: startup baseline snapshot was not captured${core.current.baselineError?.message?` (${core.current.baselineError.message})`:''}`,{cause:core.current.baselineError});
     }
     await restoreSnapshot(BASELINE_SNAPSHOT);
+  };
+  const resetState=()=>queue.exclusive(async()=>{
+    check(core);
+    await restoreBaseline();
     return world;
   },Error('test world call cancelled: the world state was reset'));
   const rebaseline=(opts={})=>queue.exclusive(async()=>{
-    check();
+    check(core);
     // Control API replaces an existing snapshot atomically only after capture succeeds, so a 409
     // or budget failure preserves the previous baseline intact.
-    await requestFor(current,'POST','/v1/sessions/default/snapshots',checkpointBody(BASELINE_SNAPSHOT,opts));
-    current.hasBaseline=true;
-    current.baselineError=undefined;
+    await requestFor(core.current,'POST','/v1/sessions/default/snapshots',checkpointBody(BASELINE_SNAPSHOT,opts));
+    core.current.hasBaseline=true;
+    core.current.baselineError=undefined;
     return world;
   },Error('test world call cancelled: the world baseline was recaptured'));
   const normalizeOrigin=value=>typeof value==='string'?value.replace(/\/+$/,''):undefined;
@@ -356,7 +339,7 @@ export async function createTestWorld(options={}){
   const restore=name=>{
     const resolved=assertUserSnapshotName(name);
     return queue.exclusive(async()=>{
-      check();
+      check(core);
       await restoreSnapshot(resolved);
       return world;
     },Error('test world call cancelled: the world state was restored'));
@@ -368,8 +351,8 @@ export async function createTestWorld(options={}){
   const ownedEnvTargets=new Set();
   let lastAppliedEnv={};
   const injectEnv=(target=process.env)=>{
-    check();
-    const env=current.environment;
+    check(core);
+    const env=core.current.environment;
     lastAppliedEnv=env;
     const keys=new Set([...emulatorVariables,...Object.keys(env)]);
     for(const skip of nonInjectableEnv)keys.delete(skip);
@@ -388,7 +371,7 @@ export async function createTestWorld(options={}){
         }
       }
     }
-    const entry={world,getEnv:()=>current?.environment??lastAppliedEnv};
+    const entry={world,getEnv:()=>core.current?.environment??lastAppliedEnv};
     stack.entries.push(entry);
     ownedEnvTargets.add(target);
     applyEnvInjection(target,env);
@@ -440,7 +423,7 @@ export async function createTestWorld(options={}){
     let rounds=0;
     if(typeof failOnFunctionError!=='boolean')throw TypeError('failOnFunctionError must be a boolean');
     const failures=async()=>failureCounts(await control('GET','/v1/sessions/default/functions'));
-    const before=failOnFunctionError&&functionsSelected(services)?await failures():null;
+    const before=failOnFunctionError&&functionsSelected(core.services)?await failures():null;
     const finish=async idle=>{
       if(before)checkFailures(before,await failures(),'clock.drain');
       return {rounds,advancedMs,idle};
@@ -532,18 +515,18 @@ export async function createTestWorld(options={}){
     throw Error(`clock.drain exceeded maxRounds (${maxRounds}) while work remained outstanding`);
   };
   const world={
-    get generation(){return generation;},
-    get uiUrl(){check();return current.descriptor.uiUrl??undefined;},
-    get hostingUrl(){check();return normalizeOrigin(current.descriptor.hostingUrl);},
-    get hostingSites(){check();return Object.freeze(current.hostingSites.map(entry=>Object.freeze({site:entry.site,url:normalizeOrigin(entry.url)})));},
-    get endpoints(){check();return current.endpoints;},
-    get environment(){check();return current.environment;},
+    get generation(){return core.generation;},
+    get uiUrl(){check(core);return core.current.descriptor.uiUrl??undefined;},
+    get hostingUrl(){check(core);return normalizeOrigin(core.current.descriptor.hostingUrl);},
+    get hostingSites(){check(core);return Object.freeze(core.current.hostingSites.map(entry=>Object.freeze({site:entry.site,url:normalizeOrigin(entry.url)})));},
+    get endpoints(){check(core);return core.current.endpoints;},
+    get environment(){check(core);return core.current.environment;},
     get sdkConfig(){
-      check();
-      const projectId=snapshot.config.daemon.authProject;
-      const apiKeys=snapshot.config.auth?.apiKeys;
+      check(core);
+      const projectId=core.config.daemon.authProject;
+      const apiKeys=core.config.auth?.apiKeys;
       const apiKey=Array.isArray(apiKeys)&&typeof apiKeys[0]==='string'&&apiKeys[0].length>0?apiKeys[0]:'fake-api-key';
-      const defaultBucket=snapshot.config.storage?.defaultBucket;
+      const defaultBucket=core.config.storage?.defaultBucket;
       const storageBucket=defaultBucket==='firebasestorage.app'?`${projectId}.firebasestorage.app`:`${projectId}.appspot.com`;
       return Object.freeze({projectId,apiKey,storageBucket});
     },
@@ -593,35 +576,29 @@ export async function createTestWorld(options={}){
     deleteCheckpoint,
     resetState,
     rebaseline,
-    get snapshotStats(){return Object.freeze({initial:snapshotLog.initial,generations:Object.freeze([...snapshotLog.generations])});},
+    get snapshotStats(){return Object.freeze({initial:core.snapshotLog.initial,generations:Object.freeze([...core.snapshotLog.generations])});},
     reset:(resetOptions={})=>{
       const mode=resetOptions?.mode??'restart';
       if(mode==='state')return resetState();
       if(mode!=='restart')throw TypeError('reset mode must be "restart" or "state"');
       return queue.exclusive(async()=>{
-        check();
-        await retire();
-        const next=generation+1,generationDirectory=join(directory,`generation-${next}`),budget=snapshotBudget(options,snapshotTimeout);
-        const progress={phase:`generation ${next} preparation`,generation:next,startedAt:Date.now(),timeoutMs:snapshotTimeout,functionsSnapshotMode:options.functionsSnapshotMode??'copy',withFunctions:!snapshot.functionsSkipped,functionsConfigured:snapshot.functionsConfigured,trees:initialSnapshotTrees};
-        let prepared;
-        try{prepared=await prepareGeneration(snapshot,generationDirectory,budget.signal,progress);budget.check();recordGeneration(next,prepared.stats);}
-        catch(error){const failure=snapshotFailure(error,budget.signal,progress);if(prepared)try{await removeSnapshotTree(generationDirectory);}catch(cleanupError){retainCleanupError(failure,cleanupError);}throw failure;}
-        finally{budget.close();}
-        await start(prepared,generationDirectory);
-        lastAppliedEnv=current.environment;
+        check(core);
+        await core.restart(restoreBaseline);
+        lastAppliedEnv=core.current.environment;
         for(const target of ownedEnvTargets){
           const stack=globalEnvInjectionStacks.get(target);
           if(stack&&stack.entries.length>0&&stack.entries[stack.entries.length-1].world===world){
-            applyEnvInjection(target,current.environment);
+            applyEnvInjection(target,core.current.environment);
           }
         }
         return world;
       },Error('test world call cancelled: the world was reset'));
     },
-    dispose:()=>{closing=true;return queue.exclusive(async()=>{if(disposed)return;await retire();await removeSnapshotTree(directory);disposed=true;},Error('test world call cancelled: the world was disposed'));},
+    clone:cloneOptions=>cloneWorld(core,cloneOptions),
+    dispose:()=>{core.closing=true;return queue.exclusive(async()=>{if(core.disposed)return;await core.release();core.disposed=true;},Error('test world call cancelled: the world was disposed'));},
     async run(command,args=[],runOptions={}){
-      await queue.settled();check();
-      const active=current;
+      await queue.settled();check(core);
+      const active=core.current;
       const stdio=runOptions.stdio==='inherit'?['pipe','inherit','inherit','ipc']:['pipe','pipe','pipe','ipc'];
       const client=supervise(process.execPath,[fileURLToPath(new URL('./testing-process.mjs',import.meta.url)),command,...args],{cwd:runOptions.cwd??options.cwd??process.cwd(),env:{...emptyEnvironment(process.env),...emptyEnvironment(runOptions.env??{}),...active.environment},stdio,commandOwner:true});
       clients.add(client);
@@ -630,7 +607,7 @@ export async function createTestWorld(options={}){
       if(runOptions.signal?.aborted)aborted();
       try{
         const result=await client.exited;
-        if(current!==active||closing)throw Error('test world command was retired with its generation');
+        if(core.current!==active||core.closing)throw Error('test world command was retired with its generation');
         runOptions.signal?.throwIfAborted();
         if(result.error)throw result.error;
         if(result.code!==0){
@@ -649,11 +626,103 @@ export async function createTestWorld(options={}){
       }finally{clients.delete(client);runOptions.signal?.removeEventListener('abort',aborted);}
     },
   };
-  Object.defineProperty(world,'id',{value:id,enumerable:true});
-  Object.defineProperty(world,'projectId',{get:()=>snapshot?.config.daemon.authProject,enumerable:true});
+  Object.defineProperty(world,'id',{value:core.id,enumerable:true});
+  Object.defineProperty(world,'projectId',{value:core.config.daemon.authProject,enumerable:true});
   if(typeof Symbol.asyncDispose==='symbol'){
     Object.defineProperty(world,Symbol.asyncDispose,{value:()=>world.dispose(),enumerable:false});
   }
+  return Object.freeze(world);
+}
+
+/** Create an independent emulator world; no method changes the parent's environment. */
+export async function createTestWorld(options={}){
+  options={...options,nodePathExcludes:Array.isArray(options.nodePathExcludes)?[...options.nodePathExcludes]:options.nodePathExcludes,config:typeof options.config==='object'?structuredClone(options.config):options.config,services:options.services?[...options.services]:undefined,env:{...(options.env??{...process.env,NODE_PATH:''})},clock:options.clock?{...options.clock}:undefined};
+  if(options.hub!==undefined&&typeof options.hub!=='boolean')throw TypeError('hub must be a boolean');
+  if(options.ui!==undefined&&typeof options.ui!=='boolean')throw TypeError('ui must be a boolean');
+  const binary=resolveBinary(options.binaryPath?resolve(options.binaryPath):undefined);
+  if(!binary)throw Error('fireemu could not start a test world: install the platform package or supply binaryPath');
+  const timeout=options.startupTimeoutMs??60_000;
+  if(!Number.isSafeInteger(timeout)||timeout<=0)throw TypeError('startupTimeoutMs must be a positive integer');
+  const snapshotTimeout=options.snapshotTimeoutMs??60_000;
+  if(!Number.isSafeInteger(snapshotTimeout)||snapshotTimeout<=0||snapshotTimeout>2147483647)throw TypeError('snapshotTimeoutMs must be a positive integer no greater than 2147483647');
+  let services=options.services;
+  if(services&&(!Array.isArray(services)||!services.length||services.some(name=>typeof name!=='string'||! /^(auth|firestore|storage|functions(?::[A-Za-z0-9_-]+)?|pubsub|database|appcheck|hosting)$/.test(name))))throw TypeError('services must name supported test-world services');
+  const id=randomUUID();
+  const directory=await mkdtemp(join(resolve(options.tempRoot??tmpdir()),'fireemu-world-'));
+  let snapshot;
+  const core=createCore({id,directory,options});
+  const {clients,clones,snapshotLog}=core;
+  let initialSnapshotTrees=[];
+  const retiring=new Set();
+  const retire=async()=>{
+    if(core.current)retiring.add(core.current);
+    core.current=undefined;
+    // The clones run inside this daemon, so they end with it: only their commands and files are left to clean up.
+    const [cloneResults,clientResults]=await Promise.all([Promise.allSettled([...clones].map(clone=>clone.dispose())),stopClients(clients)]);
+    const daemonResults=await Promise.allSettled([...retiring].map(async active=>{
+      await stop(active.process,options.shutdownTimeoutMs??5000);
+      if(!clients.size&&!clones.size){await removeSnapshotTree(active.directory);retiring.delete(active);}
+    }));
+    const failures=[...cloneResults,...clientResults,...daemonResults].filter(result=>result.status==='rejected').map(result=>result.reason);
+    if(failures.length)throw new AggregateError(failures,'test world retirement failed; cleanup can be retried');
+  };
+  const recordGeneration=(number,stats)=>{
+    const entry=Object.freeze({generation:number,...stats});
+    snapshotLog.generations.push(entry);
+    logSnapshotStats(`generation ${number}`,entry);
+  };
+  const start=async(prepared,generationDirectory)=>{
+    options.signal?.throwIfAborted();
+    const next=core.generation+1;
+    const readyFile=join(generationDirectory,'ready.json');
+    const args=['up'];
+    if(prepared.hostingRootsPath)args.push('--test-world-hosting-roots',prepared.hostingRootsPath);
+    args.push('--config',prepared.configPath,'--project',snapshot.config.daemon.authProject,'--only',services.join(','),'--ready-file',readyFile,'--owner-stdin','--log-verbosity','quiet');
+    for(const name of ['firestore','http','storage','functions','eventarc','tasks','pubsub','database','logging'])args.push(`--${name}-port`,'0');
+    if(services.includes('hosting'))args.push('--hosting-port','0');
+    args.push('--hub-port',options.hub?'auto':'0');
+    args.push('--ui-port',options.ui?'auto':'0');
+    if(prepared.seed)args.push('--import',prepared.seed);
+    const temporary=join(generationDirectory,'tmp');
+    const environment={...emptyEnvironment(options.env??process.env),NODE_PATH:prepared.nodePath,TMPDIR:temporary,TEMP:temporary,TMP:temporary,FIREEMU_TEST_WORLD_ID:id,FIREEMU_TEST_WORLD_GENERATION:String(next)};
+    ensureExecutable(binary.path);
+    const daemon=supervise(binary.path,args,{cwd:prepared.cwd,env:environment,stdio:['pipe','pipe','pipe']});
+    const active={process:daemon,directory:generationDirectory};core.current=active;
+    const deadline=Date.now()+timeout;
+    try{
+      while(Date.now()<deadline){
+        options.signal?.throwIfAborted();
+        if(daemon.result())throw Error(`fireemu could not start test world: ${daemon.result().error?.message??daemon.errorOutput()??'daemon exited'}`);
+        try{
+          const descriptor=JSON.parse(await readFile(readyFile,'utf8'));
+          if(descriptor.schemaVersion!==1||descriptor.pid!==daemon.child.pid||descriptor.projectId!==snapshot.config.daemon.authProject)throw Error('invalid test-world readiness descriptor');
+          active.descriptor=descriptor;
+          active.control=createControlClient({origin:descriptor.controlUrl,token:descriptor.controlToken,requestTimeoutMs:options.requestTimeoutMs});
+          await requestFor(active,'GET','/health/ready',undefined,AbortSignal.timeout(Math.min(1000,timeout)));
+          if(daemon.result())throw Error('daemon exited during test-world readiness');
+          active.endpoints=endpoints(descriptor,active.control);
+          active.hostingSites=Object.freeze((descriptor.hostingSites??[]).map(site=>Object.freeze(site)));
+          active.environment=Object.freeze({...descriptor.environment,NODE_PATH:prepared.nodePath,TMPDIR:temporary,TEMP:temporary,TMP:temporary,FIREEMU_TEST_WORLD_ID:id,FIREEMU_TEST_WORLD_GENERATION:String(next)});
+          await captureBaseline(active,timeout);
+          core.generation=next;
+          return;
+        }catch(error){if(error.code!=='ENOENT'&&!(error instanceof SyntaxError)&&error.name!=='TimeoutError'&&error.name!=='TypeError')throw error;}
+        await delay(10);
+      }
+      throw Error('fireemu test-world startup timed out');
+    }catch(error){await retire();throw error;}
+  };
+  core.restart=async()=>{
+    await retire();
+    const next=core.generation+1,generationDirectory=join(directory,`generation-${next}`),budget=snapshotBudget(options,snapshotTimeout);
+    const progress={phase:`generation ${next} preparation`,generation:next,startedAt:Date.now(),timeoutMs:snapshotTimeout,functionsSnapshotMode:options.functionsSnapshotMode??'copy',withFunctions:!snapshot.functionsSkipped,functionsConfigured:snapshot.functionsConfigured,trees:initialSnapshotTrees};
+    let prepared;
+    try{prepared=await prepareGeneration(snapshot,generationDirectory,budget.signal,progress);budget.check();recordGeneration(next,prepared.stats);}
+    catch(error){const failure=snapshotFailure(error,budget.signal,progress);if(prepared)try{await removeSnapshotTree(generationDirectory);}catch(cleanupError){retainCleanupError(failure,cleanupError);}throw failure;}
+    finally{budget.close();}
+    await start(prepared,generationDirectory);
+  };
+  core.release=async()=>{await retire();await removeSnapshotTree(directory);};
   const budget=snapshotBudget(options,snapshotTimeout),generationDirectory=join(directory,'generation-1');
   const progress={phase:'initial input snapshot',startedAt:Date.now(),timeoutMs:snapshotTimeout,functionsSnapshotMode:options.functionsSnapshotMode??'copy',trees:[]};
   try{
@@ -663,6 +732,8 @@ export async function createTestWorld(options={}){
     logSnapshotStats('initial',snapshotLog.initial);
     warnFunctionsCopy(progress.functionsSnapshotMode,initialSnapshotTrees);
     services??=['auth','firestore','storage',...(snapshot.functionsConfigured?['functions']:[])];
+    core.services=services;
+    core.config=snapshot.config;
     progress.initial={...snapshot.stats,trees:initialSnapshotTrees};
     progress.phase='generation 1 preparation';
     progress.generation=1;
@@ -672,7 +743,7 @@ export async function createTestWorld(options={}){
     recordGeneration(1,prepared.stats);
     budget.close();
     await start(prepared,generationDirectory);
-    return Object.freeze(world);
+    return assembleWorld(core);
   }catch(error){
     const failure=snapshotFailure(error,budget.signal,progress);
     budget.close();
@@ -685,5 +756,13 @@ export async function createTestWorld(options={}){
 /** Always join disposal, including when the test callback rejects. */
 export async function withTestWorld(options,callback){
   const world=await createTestWorld(options);
+  try{return await callback(world);}finally{await world.dispose();}
+}
+
+/** Clone `parent` for one callback and always dispose the clone, including when the callback rejects. */
+export async function withClonedWorld(parent,options,callback){
+  if(typeof options==='function'&&callback===undefined)[options,callback]=[undefined,options];
+  if(typeof callback!=='function')throw TypeError('withClonedWorld takes a parent world, optional clone options and a callback');
+  const world=await parent.clone(options);
   try{return await callback(world);}finally{await world.dispose();}
 }

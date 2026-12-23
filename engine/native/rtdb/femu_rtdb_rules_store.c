@@ -103,6 +103,14 @@ const femu_rtdb_rules_t *femu_rtdb_rules_store_get(const femu_rtdb_rules_store_t
   return at->rules;
 }
 
+size_t femu_rtdb_rules_store_count(const femu_rtdb_rules_store_t *store) { return store->count; }
+
+femu_slice_t femu_rtdb_rules_store_at(const femu_rtdb_rules_store_t *store, size_t index, femu_slice_t *text) {
+  const loaded_t *item = &store->items[index];
+  *text = femu_slice_from_bytes(item->text, item->text_len);
+  return femu_slice_from_bytes(item->ns, item->ns_len);
+}
+
 void femu_rtdb_rules_store_remove(femu_rtdb_rules_store_t *store, femu_slice_t ns) {
   loaded_t *at = store != NULL ? find(store, ns) : NULL;
   if (at == NULL) return;

@@ -359,6 +359,15 @@ typedef struct {
 } femu_conn_t;
 
 typedef struct femu_server {
+  /* Test worlds (`femu_world_clone.h`). `worlds` is made by the first clone and belongs to the root daemon;
+   * `world_parent` is set in a world and names its root; `world_config` is what a world of this server starts from, and
+   * owns only `world_appcheck_json`. `turn_depth` counts this server's own reactor turns on the stack. */
+  struct femu_world_set *worlds;
+  struct femu_server *world_parent;
+  femu_server_config_t world_config;
+  char *world_appcheck_json;
+  unsigned world_appcheck_targets;
+  uint32_t turn_depth;
   femu_event_loop_t loop;
   bool fault_clock_changed;
   int control_listen_fd;
@@ -400,7 +409,8 @@ typedef struct femu_server {
   char control_token[65];
   /* The per-run Storage capability (reference `daemon.rs` `storage_admin_capability`): 32 hex digits drawn from the
    * operating system at startup, installed in App Check, wiped at shutdown. It is written to exactly one place, the
-   * ready file's `STORAGE_EMULATOR_HOST`, and only while `storage_capability_published`. Never log or answer it. */
+   * ready file's `STORAGE_EMULATOR_HOST` (for a test world, which has no ready file, the same variable in the answer to its
+   * creation), and only while `storage_capability_published`. Never log it or answer it anywhere else. */
   char storage_capability[33];
   bool storage_capability_published;
 
@@ -520,9 +530,24 @@ int femu_server_listen_upward(femu_server_t *srv, const char *emulator, const ch
 /* Run one non-blocking reactor turn (`timeout_ms`: `0` = non-blocking, `>0` = bounded wait).
  * Returns `false` when shutdown has been requested (e.g., `--owner-stdin` EOF) or fatal error. */
 bool femu_server_step(femu_server_t *srv, int timeout_ms);
+/* The Realtime Database port's context (NULL: the port is off). */
+void *femu_server_rtdb_ctx(const femu_server_t *srv);
 
 /* Run reactor loop until `srv->stop_requested` becomes true */
 int femu_server_run(femu_server_t *srv);
+
+/* --- For test worlds (`femu_world_clone.c`) --- */
+
+/* Makes `child` (any memory) a copy of the running `parent` behind listeners of its own on free ports of 127.0.0.1. It
+ * touches no signal handler, standard input, ready file, Hub, UI, log or function of the process. `false`: nothing is
+ * left behind, neither memory nor a descriptor; `*rules_ready` says whether the rules had been copied by then. */
+bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool *rules_ready);
+/* The two halves of a reactor turn: what is due before waiting, with the wait it allows, and the wait with everything it
+ * brings. `false`: the server stops. */
+bool femu_server_turn_begin(femu_server_t *srv, int *timeout_ms);
+bool femu_server_turn_end(femu_server_t *srv, int timeout_ms);
+/* Closes the server's listeners and connections and keeps its state. */
+void femu_server_close_endpoints(femu_server_t *srv);
 
 /* Internal server helpers shared with `femu_functions_runtime.c` */
 bool femu_server_send_conn_raw(femu_server_t *srv,

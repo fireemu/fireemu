@@ -488,6 +488,11 @@ typedef struct {
   femu_fs_timeline_t *snap_fs_timelines[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t jwt_secret_buf[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
+  /* The key of the stored password digests, derived from the first `jwt_secret`. A test world inherits it, so accounts
+   * of its parent sign in with their passwords, while its `jwt_secret` is drawn anew: a Firebase CLI account export
+   * discloses this key as the hash's salt, and it must not be one that signs a token anywhere. */
+  uint8_t password_secret_buf[32];
+  femu_slice_t password_secret;
   /* Only daemon dispatch consults session fault plans. A lock retry belongs to the original operation. */
   struct femu_server *fault_server;
   bool fault_retry;
@@ -507,6 +512,8 @@ typedef struct {
   bool storage_disabled; /* The CLI selection excludes Storage on the shared listener too. */
   /* A successful global replacement detaches the borrowed target bindings, including on unload. */
   const femu_storage_targets_t *storage_targets;
+  /* A test world's own compiled target rulesets, which `storage_targets` borrows; NULL when the CLI owns them. */
+  femu_storage_targets_t *storage_targets_owned;
   femu_cel_ruleset_t *storage_rules;
   char *storage_rules_source;
   size_t storage_rules_source_len;
@@ -585,9 +592,33 @@ typedef struct {
   /* The nonce-bearing OIDC credentials strict sign-ins used (`femu_auth_oidc.c`): created on first use, freed by
    * `femu_services_destroy`; the daemon's project forgets its own at a reset and a restore. */
   struct femu_oidc_used *oidc_used;
+  /* The SAML requests awaiting their answers (`femu_auth_saml_verify.c`): created on first use, freed by
+   * `femu_services_destroy`, never shared with another service. */
+  struct femu_saml_requests *saml_requests;
   struct auth_oidc_request *oidc_request; /* The stack of Auth requests currently dispatched by this service. */
   uint64_t oidc_daemon_generation;
+
+  /* The `host:port` a test world's action links name (`GET .../oobCodes`), NUL-terminated: a link made before the
+   * clone names the parent's port. Empty on an ordinary server, whose links are answered as they were made. */
+  char auth_link_host[64];
 } femu_services_t;
+
+/* Makes `child`, freshly initialized over the empty tree `store`, a copy of `parent` for a test world
+ * (`femu_world_clone.h`). Every tree is shared copy-on-write and no node is copied; rulesets are compiled again, so
+ * their coverage counters and traces stay apart; `child` keeps its own signing secret and gets only the parent's
+ * password key. Transactions, listeners, uploads, snapshots, quota counts, pending SAML and OIDC exchanges and trigger
+ * observers are not inherited. The caller sets every pointer back to a server. `false`: out of memory or a ruleset
+ * could not be compiled again, and `child` must be destroyed rather than served. */
+bool femu_services_fork(femu_services_t *child, const femu_services_t *parent, femu_slice_t project_id);
+
+/* The Auth tenant a request is running in. Test worlds share the reactor thread: the server that gives another world a
+ * turn, possibly while one of its own requests waits, suspends the context before the turn and resumes it after. */
+typedef struct {
+  uint64_t current[24];
+  void *scope;
+} femu_auth_tenant_context_t;
+void femu_auth_tenant_suspend(femu_auth_tenant_context_t *saved);
+void femu_auth_tenant_resume(const femu_auth_tenant_context_t *saved);
 
 size_t femu_services_active_listeners(const femu_services_t *svc, femu_slice_t project);
 

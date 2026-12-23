@@ -74,6 +74,32 @@ Der Client `fireemu/control` funktioniert auch in `fireemu exec`-Befehlen und te
 - Welten, die innerhalb eines Tests nebeneinander bestehen müssen, werden mit `Promise.allSettled` erstellt und in `finally` freigegeben.
 - `Promise.all([createTestWorld(), ...])` gefolgt von `try/finally` lässt die Welten, die gestartet wurden, auslaufen (leaken), wenn eine Erstellung fehlschlägt (siehe die [Anleitung zu Testwelten](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds)).
 
+## Eine vorbereitete Welt klonen
+
+Befüllen Sie eine Welt einmal mit Daten und geben Sie jedem Test eine Kopie davon. `world.clone()` liefert eine weitere Welt mit eigener `id`, eigenen Ports, eigener Uhr und eigenen Zugangsdaten, die mit den aktuellen Daten der Ausgangswelt beginnt. Änderungen in einem Klon erreichen weder die Ausgangswelt noch andere Klone.
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- Ein Klon läuft im Daemon der Ausgangswelt und teilt unveränderte Daten mit ihr. Ein zweiter Start oder erneutes Befüllen entfällt.
+- Er übernimmt die Daten von Firestore, Auth, Storage, Realtime Database und Pub/Sub sowie die Security Rules. Hosting, die UI, der Hub und benannte Checkpoints werden nicht kopiert.
+- Ein Klon kann keine Functions ausführen. Wenn die Ausgangswelt Functions ausführt, übergeben Sie `{ functions: 'none' }`, um die Daten ohne sie zu klonen.
+- `clone.dispose()` schließt den Klon. `withClonedWorld` übernimmt das für Sie, auch wenn der Callback einen Fehler wirft. Wird die Ausgangswelt freigegeben oder ihr `reset()` aufgerufen, werden auch ihre Klone freigegeben.
+- `clone.reset()` und `clone.resetState()` versetzen den Klon auf denselben Ports in den Zustand bei seiner Erstellung zurück.
+- Ein Daemon hält bis zu 32 Klone, und ein Klon lässt sich nicht erneut klonen (HTTP 409).
+
 ## Eine Hosting-Website testen
 
 Wählen Sie `hosting`, um die Websites aus `firebase.json` über Ports Ihrer Testwelt bereitzustellen. Wenn Hosting Anfragen an Functions umschreibt, wählen Sie auch `functions` und die von diesen Funktionen verwendeten Dienste aus.

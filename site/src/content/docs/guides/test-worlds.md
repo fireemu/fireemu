@@ -87,6 +87,32 @@ The `fireemu/control` client also works in `fireemu exec` commands and shares UR
 - Worlds that must coexist inside one test are created with `Promise.allSettled` and disposed in `finally`.
 - `Promise.all([createTestWorld(), ...])` followed by `try/finally` leaks the worlds that started when one creation fails (see the [test worlds guide](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds)).
 
+## Clone a seeded world
+
+Seed one world, then give each test a copy of it. `world.clone()` returns another world with its own `id`, ports, clock and credentials that starts from the parent's current data. Changes in a clone never reach the parent or another clone.
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- A clone runs inside the parent's daemon and shares unchanged data with it, so it needs no second startup or seeding.
+- It starts with the parent's Firestore, Auth, Storage, Realtime Database and Pub/Sub data and its Security Rules. Hosting, the UI, the Hub and named checkpoints are not copied.
+- A clone cannot run Functions. When the parent runs them, pass `{ functions: 'none' }` to clone the data without them.
+- `clone.dispose()` closes the clone, and `withClonedWorld` calls it for you, also when the callback throws. Disposing the parent or calling `reset()` on it disposes its clones too.
+- `clone.reset()` and `clone.resetState()` return the clone to the state it was made with, on the same ports.
+- One daemon holds up to 32 clones, and a clone cannot be cloned (HTTP 409).
+
 ## Test a Hosting site
 
 Select `hosting` to serve the sites in `firebase.json` on ports assigned to your world. Include `functions` for Functions rewrites and select the services that those functions use.

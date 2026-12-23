@@ -1,0 +1,10 @@
+Firestore	Auth	Storage	StoragePort	Database	PubSub	AppCheck	ControlAuth
+on	on	on	shared	off	off	off	open
+on	on	on	own	on	on	on	required
+off	off	off	shared	off	off	off	open
+off	on	off	shared	off	off	off	open
+off	off	off	shared	on	on	off	open
+off	on	on	own	off	off	off	open
+off	off	off	shared	off	on	on	required
+on	off	off	own	on	off	off	required
+on	off	on	own	on	off	on	open

@@ -17,6 +17,10 @@ extern const femu_product_ops_t femu_ps_product_ops;
 
 /* Borrows the service of a running server for the current request (NULL when the port is closed). */
 femu_ps_service_t *femu_ps_port_service(femu_server_t *srv);
+/* Gives the Pub/Sub port of a new test world a deep copy of the parent's resources, messages and delivery clock, without
+ * the subscriptions the Functions runtime owns. True as well when neither server has the port. `false`: out of memory,
+ * or only one of the two has it. */
+bool femu_ps_port_clone(femu_server_t *parent, femu_server_t *child);
 /* Commit a named project reset, or all projects outside named sessions when `project` is NULL. */
 void femu_ps_port_reset_scope(femu_server_t *srv, const femu_slice_t *project);
 /* Apply a committed shared-clock change before any observer can enqueue another one. */

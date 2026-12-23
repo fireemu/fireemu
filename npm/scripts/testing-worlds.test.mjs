@@ -9,7 +9,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import test from 'node:test';
-import { createTestWorld, withTestWorld } from '../fireemu/testing.mjs';
+import { createTestWorld, withClonedWorld, withTestWorld } from '../fireemu/testing.mjs';
 import { cloneSupport, copySupport } from '../fireemu/testing-snapshot.mjs';
 
 const binary = process.env.FIREEMU_TEST_BINARY;
@@ -1515,5 +1515,219 @@ test('world.run retains structured code, signal, stdout and stderr on nonzero ex
         return true;
       },
     );
+  });
+});
+
+const cloneAccount = { email: 'seeded@example.com', password: 'seeded-password', returnSecureToken: true };
+const documentUrl = (world, path) => `${world.endpoints.firestore.url}/v1/projects/${world.projectId}/databases/(default)/documents/${path}`;
+async function writeValue(world, path, value) {
+  const response = await fetch(documentUrl(world, path), {
+    method: 'PATCH', headers: { 'content-type': 'application/json', authorization: 'Bearer owner' }, body: JSON.stringify({ fields: { value: { stringValue: value } } }),
+  });
+  assert.equal(response.status, 200, await response.text());
+}
+async function readValue(world, path) {
+  const response = await fetch(documentUrl(world, path), { headers: { authorization: 'Bearer owner' } });
+  if (response.status === 404) return undefined;
+  assert.equal(response.status, 200);
+  return (await response.json()).fields.value.stringValue;
+}
+async function authCall(world, action, body) {
+  const response = await fetch(`${world.endpoints.auth.url}/identitytoolkit.googleapis.com/v1/accounts:${action}?key=test`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  return { status: response.status, body: await response.json() };
+}
+// Resolves once the command runs, so that a later stop reaches a live process.
+async function endlessCommand(world) {
+  const started = join(world.directory, 'tmp', 'started');
+  await rm(started, { force: true });
+  const command = world.run(process.execPath, ['-e', "require('node:fs').writeFileSync(process.env.TMPDIR+'/started',String(process.pid));setInterval(()=>{},1000)"]);
+  const stopped = assert.rejects(command, /test world command/);
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const pid = Number(await readFile(started, 'utf8').catch(() => ''));
+    if (pid > 0) return { pid, stopped };
+    assert.ok(Date.now() < deadline, 'the command did not start');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+const liveClones = async world => (await world.control('GET', '/v1/worlds')).worlds.map(entry => entry.id);
+
+test('parallel clones of a seeded world isolate data, accounts and clocks from the parent and each other', native, async () => {
+  const parentEnvironment = { ...process.env };
+  await withTestWorld(options, async world => {
+    await writeValue(world, 'items/shared', 'seed');
+    const seeded = await authCall(world, 'signUp', cloneAccount);
+    assert.equal(seeded.status, 200, JSON.stringify(seeded.body));
+    const start = await world.clock.now();
+
+    const [a, b] = await Promise.all([world.clone(), world.clone({ name: 'second' })]);
+    const all = [world, a, b];
+    assert.equal(new Set(all.map(entry => entry.id)).size, 3);
+    assert.deepEqual((await liveClones(world)).sort(), [a.id, b.id].sort());
+    assert.equal((await world.control('GET', `/v1/worlds/${b.id}`)).name, 'second');
+    for (const key of ['control', 'firestore', 'auth']) assert.equal(new Set(all.map(entry => entry.endpoints[key].port)).size, 3, key);
+    assert.equal(new Set(all.map(entry => entry.environment.FIREEMU_CONTROL_TOKEN)).size, 3);
+    for (const clone of [a, b]) {
+      assert.ok(Object.isFrozen(clone));
+      assert.deepEqual(Object.keys(clone).sort(), Object.keys(world).sort());
+      assert.equal(clone.projectId, world.projectId);
+      assert.deepEqual(clone.sdkConfig, world.sdkConfig);
+      assert.equal(clone.environment.FIRESTORE_EMULATOR_HOST, `127.0.0.1:${clone.endpoints.firestore.port}`);
+      assert.equal(clone.endpoints.storage, undefined);
+      assert.equal(clone.hostingUrl, undefined);
+      assert.deepEqual(clone.hostingSites, []);
+      assert.equal(clone.uiUrl, undefined);
+      assert.equal(await readValue(clone, 'items/shared'), 'seed');
+      assert.deepEqual(await clone.clock.now(), start);
+    }
+
+    await Promise.all([
+      writeValue(a, 'items/shared', 'from a'), writeValue(b, 'items/shared', 'from b'),
+      a.clock.advance({ seconds: 3600 }), b.clock.advance({ seconds: 60 }),
+    ]);
+    await writeValue(a, 'items/only-a', 'a');
+    assert.deepEqual(await Promise.all(all.map(entry => readValue(entry, 'items/shared'))), ['seed', 'from a', 'from b']);
+    assert.deepEqual(await Promise.all(all.map(entry => readValue(entry, 'items/only-a'))), [undefined, 'a', undefined]);
+    assert.deepEqual((await Promise.all(all.map(entry => entry.clock.now()))).map(instant => instant - start), [0, 3_600_000, 60_000]);
+    await writeValue(world, 'items/shared', 'parent moved on');
+    assert.deepEqual(await Promise.all([a, b].map(entry => readValue(entry, 'items/shared'))), ['from a', 'from b']);
+
+    for (const clone of [a, b]) {
+      const login = await authCall(clone, 'signInWithPassword', cloneAccount);
+      assert.equal(login.status, 200, JSON.stringify(login.body));
+      assert.equal(login.body.localId, seeded.body.localId);
+      assert.notEqual((await authCall(clone, 'signInWithPassword', { ...cloneAccount, password: 'wrong-password' })).status, 200);
+    }
+    const added = { ...cloneAccount, email: 'only-a@example.com' };
+    assert.equal((await authCall(a, 'signUp', added)).status, 200);
+    assert.deepEqual(await Promise.all(all.map(async entry => (await authCall(entry, 'signInWithPassword', added)).status)), [400, 200, 400]);
+
+    await a.faults.set([{ match: { operation: 'firestore.commit' }, action: { type: 'returnError', code: 'ABORTED' } }]);
+    await assert.rejects(writeValue(a, 'items/shared', 'refused'));
+    await writeValue(b, 'items/shared', 'accepted');
+    await a.faults.clear();
+    assert.equal((await a.clock.advanceAndSettle({ seconds: 1 }, { failOnFunctionError: true })).idle.idle, true);
+
+    const probe = 'console.log(JSON.stringify([process.env.FIRESTORE_EMULATOR_HOST,process.env.FIREEMU_TEST_WORLD_ID,process.env.TMPDIR]))';
+    assert.deepEqual(JSON.parse((await a.run(process.execPath, ['-e', probe])).stdout), [a.environment.FIRESTORE_EMULATOR_HOST, a.id, join(a.directory, 'tmp')]);
+
+    const oldEndpoint = a.endpoints.firestore.url;
+    await a.dispose();
+    await a.dispose();
+    assert.deepEqual(await liveClones(world), [b.id]);
+    await assert.rejects(stat(a.directory), { code: 'ENOENT' });
+    await assert.rejects(fetch(oldEndpoint));
+    assert.throws(() => a.endpoints, /disposed/);
+    await assert.rejects(a.clock.now(), /disposed/);
+    assert.equal(await readValue(b, 'items/shared'), 'accepted');
+    assert.equal(await readValue(world, 'items/shared'), 'parent moved on');
+  });
+  assert.deepEqual({ ...process.env }, parentEnvironment);
+});
+
+test('a clone rewinds to the state it was made with and stops its commands on reset', native, async () => {
+  await withTestWorld(options, async world => {
+    await writeValue(world, 'items/shared', 'seed');
+    const clone = await world.clone();
+    await writeValue(world, 'items/shared', 'later');
+    const start = await clone.clock.now();
+    const port = clone.endpoints.firestore.port;
+    for (const rewind of [() => clone.resetState(), () => clone.reset({ mode: 'state' }), () => clone.reset()]) {
+      await writeValue(clone, 'items/shared', 'changed');
+      await clone.clock.advance({ seconds: 5 });
+      assert.equal(await rewind(), clone);
+      assert.equal(await readValue(clone, 'items/shared'), 'seed');
+      assert.deepEqual(await clone.clock.now(), start);
+      assert.equal(clone.endpoints.firestore.port, port);
+    }
+    assert.deepEqual((await clone.snapshots.list()).snapshots, []);
+    const command = await endlessCommand(clone);
+    await clone.reset();
+    await command.stopped;
+    assert.throws(() => process.kill(command.pid, 0), { code: 'ESRCH' });
+    assert.equal(await readValue(world, 'items/shared'), 'later');
+  });
+});
+
+test('withClonedWorld disposes the clone after a return and after a thrown error', native, async () => {
+  await withTestWorld(options, async world => {
+    const seen = [];
+    const visit = async clone => { seen.push(clone); assert.deepEqual(await liveClones(world), [clone.id]); return clone.id; };
+    assert.equal(await withClonedWorld(world, visit), seen[0].id);
+    assert.deepEqual(await liveClones(world), []);
+    await withClonedWorld(world, { name: 'labelled' }, async clone => {
+      assert.equal((await world.control('GET', `/v1/worlds/${clone.id}`)).name, 'labelled');
+    });
+    await assert.rejects(withClonedWorld(world, async clone => { await visit(clone); throw Error('callback failed'); }), /callback failed/);
+    await assert.rejects(withClonedWorld(world, clone => { seen.push(clone); throw Error('synchronous failure'); }), /synchronous failure/);
+    assert.deepEqual(await liveClones(world), []);
+    for (const clone of seen) assert.throws(() => clone.endpoints, /disposed/);
+    await assert.rejects(withClonedWorld(world, { name: 'no callback' }), /takes a parent world/);
+    assert.deepEqual(await liveClones(world), []);
+  });
+});
+
+test('clone refuses a clone, invalid options and a disposed world, leaving nothing behind', native, async () => {
+  const world = await createTestWorld(options);
+  try {
+    const clone = await world.clone();
+    await assert.rejects(clone.clone(), error => error.code === 'FIREEMU_CONTROL_HTTP' && error.status === 409 && /itself a world/.test(error.message));
+    for (const invalid of [{ label: 'x' }, { functions: 'all' }, { name: '' }]) await assert.rejects(world.clone(invalid), { status: 400 });
+    assert.deepEqual(await liveClones(world), [clone.id]);
+    assert.equal(await readValue(clone, 'items/none'), undefined);
+  } finally { await world.dispose(); }
+  await assert.rejects(world.clone(), /disposed/);
+});
+
+test('disposing or restarting the parent disposes its clones, including one still being made', native, async t => {
+  const world = await createTestWorld(options);
+  const realFetch = globalThis.fetch;
+  t.after(async () => { globalThis.fetch = realFetch; await world.dispose(); });
+  const before = await world.clone();
+  const command = await endlessCommand(before);
+  const firstGeneration = join(world.directory, 'generation-1');
+  await stat(firstGeneration);
+  await world.reset();
+  await command.stopped;
+  assert.throws(() => process.kill(command.pid, 0), { code: 'ESRCH' });
+  assert.throws(() => before.endpoints, /disposed/);
+  await before.dispose();
+  await assert.rejects(stat(firstGeneration), { code: 'ENOENT' });
+  assert.deepEqual(await liveClones(world), []);
+
+  const finished = await world.clone();
+  const { directory } = world;
+  let disposing;
+  globalThis.fetch = async (url, init) => {
+    const response = await realFetch(url, init);
+    if (init?.method === 'POST' && new URL(url).pathname === '/v1/worlds') disposing = world.dispose();
+    return response;
+  };
+  const making = await world.clone();
+  await disposing;
+  for (const clone of [finished, making]) {
+    assert.throws(() => clone.endpoints, /disposed/);
+    await clone.dispose();
+  }
+  await assert.rejects(stat(directory), { code: 'ENOENT' });
+});
+
+test('a world that runs Functions is cloned only without them', native, async t => {
+  const source = await mkdtemp(join(tmpdir(), 'fireemu-clone-functions-'));
+  t.after(() => rm(source, { recursive: true, force: true }));
+  await writeFile(join(source, 'package.json'), JSON.stringify({ main: 'index.cjs' }));
+  await installFixtureExpress(source);
+  await writeFile(join(source, 'index.cjs'), "const api=(req,res)=>res.end('ok');api.__endpoint={platform:'gcfv2',httpsTrigger:{}};module.exports={api};");
+  await withTestWorld({ ...options, functionsSource: source, services: ['auth', 'firestore', 'functions'], clock: { timers: 'virtual' } }, async world => {
+    await writeValue(world, 'items/shared', 'seed');
+    await assert.rejects(world.clone(), error => error.status === 409 && /"functions":"none"/.test(error.message));
+    await withClonedWorld(world, { functions: 'none' }, async clone => {
+      assert.equal(await readValue(clone, 'items/shared'), 'seed');
+      assert.equal(clone.endpoints.functions, undefined);
+      assert.equal((await clone.clock.advanceAndSettle({ seconds: 1 })).timers, undefined);
+    });
+    assert.equal(await (await fetch(`${world.endpoints.functions.url}/${world.projectId}/us-central1/api`)).text(), 'ok');
   });
 });

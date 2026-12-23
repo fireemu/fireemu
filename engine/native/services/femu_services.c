@@ -58,6 +58,9 @@ femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now)
 #include "femu_svc_grouped.h"
 #include "femu_svc_request.h"
 #include "femu_svc_stage.h"
+#include "femu_storage_config_encoding.h"
+#include "femu_auth_internal.h"
+#include "femu_world_clone_rules.h"
 #include "femu_svc_identity.h"
 #include "femu_svc_payload.h"
 #include "femu_svc_frame.h"
@@ -758,6 +761,8 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   svc->next_tx_id = 1ULL;
   svc->next_write_stream_seq = 1ULL;
   svc->jwt_secret = femu_slice_from_bytes(svc->jwt_secret_buf, sizeof(svc->jwt_secret_buf));
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_cstr("fireemu password digests"), svc->password_secret_buf);
+  svc->password_secret = femu_slice_from_bytes(svc->password_secret_buf, sizeof(svc->password_secret_buf));
   femu_profile_init(&svc->profile);
   return true;
 }
@@ -1008,6 +1013,134 @@ fail:
 
 static void detach_listeners(femu_services_t *svc);
 
+/* --- A copy for a test world --- */
+
+static void storage_targets_free(femu_storage_targets_t *targets) {
+  if (targets == NULL) return;
+  for (size_t i = 0U; i < FEMU_STORAGE_RULE_TARGETS; i++) femu_cel_destroy(targets->rules[i]);
+  free(targets);
+}
+
+/* The CLI owns the compiled target rulesets, so a world compiles its own from the source each of them keeps. */
+static bool fork_storage_targets(femu_services_t *child, const femu_storage_targets_t *from) {
+  if (from == NULL) return true;
+  femu_storage_targets_t *to = calloc(1U, sizeof(*to));
+  if (to == NULL) return false;
+  child->storage_targets_owned = to;
+  to->count = from->count;
+  memcpy(to->bindings, from->bindings, sizeof(to->bindings));
+  bool strict = child->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
+  for (size_t i = 0U; i < FEMU_STORAGE_RULE_TARGETS; i++) {
+    if (from->rules[i] == NULL) continue;
+    const femu_cel_coverage_t *coverage = femu_cel_coverage(from->rules[i], FEMU_CEL_SERVICE_STORAGE);
+    femu_slice_t source = coverage != NULL ? coverage->storage_source : femu_slice_from_bytes(NULL, 0U);
+    if (source.ptr == NULL || femu_cel_compile_lone(source, strict, &to->rules[i], NULL, NULL) != FEMU_CEL_OK) return false;
+  }
+  child->storage_targets = to;
+  return true;
+}
+
+/* Every ruleset is compiled again: the counters and traces of a compiled one belong to the world it judges for. */
+static bool fork_rules(femu_services_t *child, const femu_services_t *parent) {
+  const femu_slice_t firestore = femu_slice_from_bytes((const uint8_t *)parent->active_rules_source, parent->active_rules_source_len);
+  const femu_slice_t storage = femu_slice_from_bytes((const uint8_t *)parent->storage_rules_source, parent->storage_rules_source_len);
+  if (fs_compile_ruleset(child, firestore, &child->active_rules, &child->active_rules_source, NULL, NULL, NULL) != FEMU_CEL_OK) return false;
+  child->active_rules_source_len = firestore.len;
+  if (fs_compile_ruleset(child, storage, &child->storage_rules, &child->storage_rules_source, NULL, NULL, NULL) != FEMU_CEL_OK) return false;
+  child->storage_rules_source_len = storage.len;
+  /* A loaded ruleset without a kept source could only be left out, which would serve the world without it. */
+  if (femu_world_part(parent->active_rules != NULL, child->active_rules != NULL) == FEMU_WORLD_PART_MISSING ||
+      femu_world_part(parent->storage_rules != NULL, child->storage_rules != NULL) == FEMU_WORLD_PART_MISSING) return false;
+  for (size_t i = 0U; i < parent->fs_db_ruleset_count; i++) {
+    const femu_fs_database_ruleset_t *from = &parent->fs_db_rulesets[i];
+    femu_cel_ruleset_t *rules = NULL;
+    char *source = NULL;
+    if (fs_compile_ruleset(child, femu_slice_from_bytes((const uint8_t *)from->source, from->source_len), &rules, &source,
+                           NULL, NULL, NULL) != FEMU_CEL_OK) return false;
+    if (femu_world_part(from->rules != NULL, rules != NULL) == FEMU_WORLD_PART_MISSING ||
+        !fs_db_ruleset_store(child, femu_slice_from_bytes((const uint8_t *)from->project, from->project_len),
+                             femu_slice_from_bytes((const uint8_t *)from->database, from->database_len), from->declared,
+                             rules, source, from->source_len)) {
+      femu_cel_destroy(rules);
+      free(source);
+      return false;
+    }
+    child->fs_db_rulesets[child->fs_db_ruleset_count - 1U].generation = from->generation;
+  }
+  child->rules_disabled = parent->rules_disabled;
+  child->rules_generation = parent->rules_generation;
+  child->rules_interval = parent->rules_interval;
+  return fork_storage_targets(child, parent->storage_targets);
+}
+
+/* The counters and the settings that are plain values. Each one is named: a field missing here starts as in a new
+ * server, and none can carry a pointer into the parent by accident. */
+static void fork_scalars(femu_services_t *child, const femu_services_t *parent) {
+  child->next_uid_seq = parent->next_uid_seq;
+  child->next_oob_seq = parent->next_oob_seq;
+  child->next_token_version = parent->next_token_version;
+  child->next_storage_gen = parent->next_storage_gen;
+  child->next_upload_seq = parent->next_upload_seq;
+  child->db_incarnation = parent->db_incarnation;
+  child->stream_epoch = parent->stream_epoch;
+  child->mutation_seq = parent->mutation_seq;
+  child->next_tx_id = parent->next_tx_id;
+  child->next_write_stream_seq = parent->next_write_stream_seq;
+  child->oidc_daemon_generation = parent->oidc_daemon_generation;
+  child->history_versions = parent->history_versions;
+  child->history_bytes = parent->history_bytes;
+  child->has_fs_created_ns = parent->has_fs_created_ns;
+  child->fs_created_ns = parent->fs_created_ns;
+  child->has_grpc_fs_created_ns = parent->has_grpc_fs_created_ns;
+  child->grpc_fs_created_ns = parent->grpc_fs_created_ns;
+  child->auth_seed_clock_ns = parent->auth_seed_clock_ns;
+  child->max_active_tx = parent->max_active_tx;
+  child->storage_disabled = parent->storage_disabled;
+  child->fs_sample_seed = parent->fs_sample_seed;
+  child->fs_sample_seed_set = parent->fs_sample_seed_set;
+  child->fs_sample_requests = parent->fs_sample_requests;
+  child->fs_expression_requests = parent->fs_expression_requests;
+  child->auth_log_action_codes_active = parent->auth_log_action_codes_active;
+  child->rules_denial_log_active = parent->rules_denial_log_active;
+  /* The parent has printed its one-time notices, or still will. */
+  child->auth_raw_token_noted = true;
+  child->fs_cross_project_noted = true;
+  child->fs_notes_suppressed = parent->fs_notes_suppressed;
+  child->storage_noted_count = parent->storage_noted_count;
+  memcpy(child->storage_noted, parent->storage_noted, sizeof(child->storage_noted));
+}
+
+bool femu_services_fork(femu_services_t *child, const femu_services_t *parent, femu_slice_t project_id) {
+  fork_scalars(child, parent);
+  child->project_id = project_id;
+  child->profile = parent->profile; /* Its slices are startup definitions that outlive every world. */
+  child->profile.auth_sessions = NULL;
+  child->storage_settings = parent->storage_settings;
+  child->fs_text_indexes = parent->fs_text_indexes;
+  memcpy(child->password_secret_buf, parent->password_secret_buf, sizeof(child->password_secret_buf));
+
+  if (!fork_rules(child, parent)) return false;
+  for (size_t i = 0U; i < parent->fs_declared_db_count; i++) {
+    if (!femu_services_declare_database(child, femu_slice_from_bytes((const uint8_t *)parent->fs_declared_db[i],
+                                                                    parent->fs_declared_db_len[i]))) return false;
+  }
+  femu_fs_timeline_t *timelines = NULL;
+  if (!femu_fs_timeline_clone_list(parent->fs_timelines, &timelines)) return false;
+  femu_fs_timeline_replace(child, NULL, timelines);
+  child->fs_admin = parent->fs_admin != NULL ? femu_fs_admin_clone(parent->fs_admin) : NULL;
+  if (femu_world_part(parent->fs_admin != NULL, child->fs_admin != NULL) == FEMU_WORLD_PART_MISSING) return false;
+
+  femu_btree_destroy(child->firestore_store);
+  femu_btree_destroy(&child->auth_store);
+  femu_btree_destroy(&child->storage_store);
+  femu_btree_destroy(&child->fs_noted_databases);
+  femu_btree_fork_view(parent->firestore_store, child->firestore_store);
+  femu_btree_fork_view(&parent->auth_store, &child->auth_store);
+  femu_btree_fork_view(&parent->storage_store, &child->storage_store);
+  femu_btree_fork_view(&parent->fs_noted_databases, &child->fs_noted_databases);
+  return true;
+}
+
 size_t femu_services_clear_missing(femu_services_t *svc, const char *project) {
   size_t count = 0U;
   femu_missing_report_t **link = &svc->missing_reports;
@@ -1060,6 +1193,10 @@ void femu_services_destroy(femu_services_t *svc) {
   svc->fs_admin = NULL;
   femu_oidc_used_destroy(svc->oidc_used);
   svc->oidc_used = NULL;
+  femu_saml_requests_free(svc->saml_requests);
+  svc->saml_requests = NULL;
+  storage_targets_free(svc->storage_targets_owned);
+  svc->storage_targets_owned = NULL;
   free(svc->auth_quota_buckets);
   svc->auth_quota_buckets = NULL;
   svc->auth_quota_bucket_count = 0U;
@@ -1069,6 +1206,8 @@ void femu_services_destroy(femu_services_t *svc) {
   femu_rsa2048_wipe(&svc->auth_session_key);
   svc->auth_session_key_ready = false;
   memset(svc->auth_session_kid, 0, sizeof(svc->auth_session_kid));
+  sc_wipe(svc->jwt_secret_buf, sizeof(svc->jwt_secret_buf));
+  sc_wipe(svc->password_secret_buf, sizeof(svc->password_secret_buf));
 }
 
 static int find_svc_snap_slot(const femu_services_t *svc, femu_slice_t name) {

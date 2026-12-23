@@ -66,6 +66,7 @@ IO_SRCS += native/io/femu_product_port.c
 IO_SRCS += native/io/femu_product_registry.c
 IO_SRCS += native/io/femu_control_sessions.c native/io/femu_fault_plan.c
 IO_SRCS += native/io/femu_firebase_json.c
+IO_SRCS += native/io/femu_world_clone.c
 SERVICES_SRCS += native/services/femu_profile.c native/services/femu_logging_emulator.c
 SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c

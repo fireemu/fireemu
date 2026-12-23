@@ -478,6 +478,13 @@ export interface TestWorldFaults {
   readonly clear: () => Promise<void>;
 }
 
+export interface CloneWorldOptions {
+  /** A label of 1 to 128 bytes for `GET /v1/worlds`; the clone's `id` when omitted. */
+  readonly name?: string;
+  /** Required when the parent runs Functions: a clone holds the data and Security Rules but never runs Functions. */
+  readonly functions?: 'none';
+}
+
 /** Frozen world; generation-scoped getters and operations may reject or throw after disposal. */
 export interface TestWorld {
   readonly id: string;
@@ -527,10 +534,22 @@ export interface TestWorld {
   readonly snapshotStats: TestWorldSnapshotStats;
   readonly control: (method: string, path: string, body?: unknown) => Promise<unknown>;
   readonly run: (command: string, args?: readonly string[], options?: RunOptions) => Promise<RunResult>;
+  /** On a clone, `'restart'` stops its commands and rewinds it to the state it was made with, on the same ports. */
   readonly reset: (options?: ResetOptions) => Promise<TestWorld>;
+  /**
+   * Make a copy-on-write copy of this world inside its daemon, with its own `id`, ports, clock and credentials.
+   * It starts from the current Firestore, Auth, Storage, Realtime Database, Pub/Sub and Security Rules state, and
+   * neither side sees the other's later changes. Functions, Hosting, the UI, the Hub and named checkpoints are not
+   * copied. `dispose()` or a restarting `reset()` of this world also disposes its clones. Rejects with HTTP 409 when
+   * called on a clone, or when this world runs Functions and `functions: 'none'` is missing.
+   */
+  readonly clone: (options?: CloneWorldOptions) => Promise<TestWorld>;
   readonly dispose: () => Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }
 
 export function createTestWorld(options?: TestWorldOptions): Promise<TestWorld>;
 export function withTestWorld<T>(options: TestWorldOptions, callback: (world: TestWorld) => T): Promise<Awaited<T>>;
+/** Clone `parent` for the callback, then dispose the clone, also when the callback throws. */
+export function withClonedWorld<T>(parent: TestWorld, callback: (world: TestWorld) => T): Promise<Awaited<T>>;
+export function withClonedWorld<T>(parent: TestWorld, options: CloneWorldOptions | undefined, callback: (world: TestWorld) => T): Promise<Awaited<T>>;

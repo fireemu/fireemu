@@ -15,6 +15,7 @@
 #include "femu_ps_stream.h"
 #include "femu_session_scope.h"
 #include "femu_wire.h"
+#include "femu_world_clone_rules.h"
 
 /* `pull_unary` (lib.rs:1101): the cadence and the bound of a waiting strict unary Pull. */
 #define PULL_POLL_MS 25U
@@ -146,6 +147,27 @@ static ps_port_t *ps_running_port(femu_server_t *srv) {
 femu_ps_service_t *femu_ps_port_service(femu_server_t *srv) {
   ps_port_t *port = ps_running_port(srv);
   return port != NULL ? &port->svc : NULL;
+}
+
+bool femu_ps_port_clone(femu_server_t *parent, femu_server_t *child) {
+  ps_port_t *from = ps_running_port(parent);
+  ps_port_t *to = ps_running_port(child);
+  uint32_t part = femu_world_part(from != NULL, to != NULL);
+  if (part != FEMU_WORLD_PART_SHARED) return part == FEMU_WORLD_PART_NONE;
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  femu_ps_registry_t *copy = femu_ps_registry_clone(from->svc.reg, false, &err);
+  femu_ps_error_reset(&err);
+  if (copy == NULL) return false;
+  /* The child's port already made its own table of project numbers from the same settings. */
+  femu_ps_broker_t *fresh = femu_ps_registry_broker(to->svc.reg);
+  femu_ps_registry_broker(copy)->project_numbers = fresh->project_numbers;
+  fresh->project_numbers = NULL;
+  femu_ps_registry_free(to->svc.reg);
+  to->svc.reg = copy;
+  to->svc.delivery = from->svc.delivery;
+  to->delivery_stale = true;
+  return true;
 }
 
 void femu_ps_port_reset_scope(femu_server_t *srv, const femu_slice_t *project) {

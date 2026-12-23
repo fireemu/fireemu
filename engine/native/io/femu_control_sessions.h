@@ -27,6 +27,10 @@
 
 void femu_sessions_clear_plan(femu_session_registry_t *reg, femu_slice_t name);
 
+/* A copy of the registry for a test world: every session with its project, buckets, API keys, fault plan, serial and a
+ * copy-on-write view of its Auth store, but none of its snapshots. NULL: out of memory. */
+femu_session_registry_t *femu_sessions_clone(const femu_session_registry_t *reg);
+
 /* Diagnostic for an unknown name in session-scoped control routes. */
 bool femu_control_session_not_found(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session);
 

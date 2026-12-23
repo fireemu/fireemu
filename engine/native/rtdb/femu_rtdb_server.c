@@ -26,6 +26,7 @@
 #include "femu_rtdb_server_profile.h"
 #include "femu_rtdb_server_stream.h"
 #include "femu_rtdb_server_dispatch.h"
+#include "femu_world_clone_rules.h"
 
 _Static_assert(FEMU_RTDB_TOKEN_VALID == 0 && FEMU_RTDB_TOKEN_INVALID == 1 && FEMU_RTDB_TOKEN_RESOURCE_FAILURE == 2,
                "Server token outcomes must follow the service adapter");
@@ -142,8 +143,22 @@ bool femu_rtdb_server_inherit_rules(void *ctx, femu_slice_t project) {
                                     femu_slice_from_bytes(server->startup_rules, server->startup_rules_len));
 }
 
+bool femu_rtdb_server_clone_into(void *dst, const void *src) {
+  rtdb_server_t *to = dst;
+  const rtdb_server_t *from = src;
+  uint32_t part = femu_world_part(from != NULL, to != NULL);
+  if (part != FEMU_WORLD_PART_SHARED) return part == FEMU_WORLD_PART_NONE;
+  if (from->startup_rules != NULL &&
+      !keep_startup_rules(to, femu_slice_from_bytes(from->startup_rules, from->startup_rules_len))) return false;
+  return femu_rtdb_db_clone_into(to->db, from->db);
+}
+
 femu_rtdb_snapshot_t *femu_rtdb_server_snapshot_capture(void *ctx, const femu_slice_t *project) {
   return femu_rtdb_db_snapshot_capture(femu_rtdb_server_db(ctx), project);
+}
+
+bool femu_rtdb_server_snapshot_reserve(void *ctx, const femu_rtdb_snapshot_t *snap, const femu_slice_t *project) {
+  return femu_rtdb_db_snapshot_reserve(femu_rtdb_server_db(ctx), snap, project);
 }
 
 bool femu_rtdb_server_snapshot_restore(void *ctx, const femu_rtdb_snapshot_t *snap, const femu_slice_t *project) {

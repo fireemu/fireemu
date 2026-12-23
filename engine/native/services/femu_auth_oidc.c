@@ -22,8 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern bool femu_saml_remember(const uint8_t scope[32], uint64_t generation, femu_slice_t session, femu_slice_t request, int64_t now);
-extern size_t femu_saml_verify(const uint8_t scope[32], uint64_t generation, femu_slice_t session, const femu_json_val_t *config,
+extern bool femu_saml_remember(struct femu_saml_requests **table, const uint8_t scope[32], uint64_t generation, femu_slice_t session, femu_slice_t request, int64_t now);
+extern size_t femu_saml_verify(struct femu_saml_requests *table, const uint8_t scope[32], uint64_t generation, femu_slice_t session, const femu_json_val_t *config,
                                femu_slice_t payload, int64_t seconds, uint32_t nanos, uint8_t *output, size_t capacity);
 
 /* The claims an ID token carries of its own; every other one goes to the raw user info. */
@@ -643,7 +643,7 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
       const size_t capacity = 1024U * 1024U;
       uint8_t *result = femu_arena_alloc(arena, capacity);
       if (!result) return AUTH_OIDC_OOM;
-      size_t len = femu_saml_verify(out->namespace_digest, daemon ? svc->oidc_daemon_generation : 0U, session,
+      size_t len = femu_saml_verify(svc->saml_requests, out->namespace_digest, daemon ? svc->oidc_daemon_generation : 0U, session,
                                     &doc, payload, at.seconds, at.nanos, result, capacity);
       if (!len || len > capacity || femu_json_parse(femu_slice_from_bytes(result, len), arena, &out->claims) != FEMU_JSON_OK)
         return AUTH_OIDC_OOM;
@@ -1011,7 +1011,7 @@ auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, femu_i128_t 
     bool daemon;
     femu_slice_t project = svc->auth_active_project.len ? svc->auth_active_project : svc->project_id;
     oidc_namespace(svc, project, auth_tenant_current(), auth_tenant_current_incarnation(), scope, &daemon);
-    if (!femu_saml_remember(scope, daemon ? svc->oidc_daemon_generation : 0U, session_id,
+    if (!femu_saml_remember(&svc->saml_requests, scope, daemon ? svc->oidc_daemon_generation : 0U, session_id,
                             femu_slice_from_bytes((const uint8_t *)nonce, 32U), femu_services_i128_to_ts(now).seconds))
       return AUTH_OIDC_OOM;
   } else {

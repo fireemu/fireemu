@@ -32087,6 +32087,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_base_scale.inc"
 #include "test_rc9_stability.inc"
 #include "test_gfe_front_end.inc"
+#include "test_world_clone.inc"
 /* Coverage suites other than auth_providers are compiled in `test_tu_cov.c`. */
 #include "test_cov_auth_providers.inc"
 
@@ -32622,6 +32623,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_S7D(X) \
   FEMU_TEST_SUITES_AUTH_BODY_SCOPE(X) \
   FEMU_TEST_SUITES_GFE_FRONT_END(X) \
+  FEMU_TEST_SUITES_WORLD_CLONE(X) \
   FEMU_TEST_SUITES_UI_1(X) \
   FEMU_TEST_SUITES_RTDB_13(X) \
   FEMU_TEST_SUITES_RTDB_SCALE(X) \

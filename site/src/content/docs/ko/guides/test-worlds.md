@@ -74,6 +74,32 @@ await withTestWorld(
 - 하나의 테스트 안에서 함께 존재해야 하는 월드는 `Promise.allSettled`로 만들고 `finally`에서 dispose합니다.
 - `Promise.all([createTestWorld(), ...])` 뒤에 `try/finally`를 두면, 하나의 생성이 실패할 때 이미 시작된 월드가 누수됩니다([테스트 월드 가이드](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds) 참조).
 
+## 데이터를 채운 월드 복제
+
+한 월드에 데이터를 한 번 채운 뒤 테스트마다 그 복제본을 사용할 수 있습니다. `world.clone()`은 자체 `id`, 포트, 시계, 자격 증명을 가지고 부모의 현재 데이터에서 시작하는 또 다른 월드를 반환합니다. 복제본의 변경은 부모나 다른 복제본에 영향을 주지 않습니다.
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- 복제본은 부모의 데몬 안에서 실행되고 변경되지 않은 데이터를 부모와 공유하므로, 다시 시작하거나 데이터를 다시 채울 필요가 없습니다.
+- 부모의 Firestore, Auth, Storage, Realtime Database, Pub/Sub 데이터와 Security Rules를 이어받습니다. Hosting, UI, Hub, 이름 있는 체크포인트는 복제되지 않습니다.
+- 복제본은 Functions를 실행할 수 없습니다. 부모가 Functions를 실행 중이면 `{ functions: 'none' }`을 전달해 Functions 없이 데이터만 복제하십시오.
+- `clone.dispose()`는 복제본을 닫습니다. `withClonedWorld`는 콜백이 예외를 던질 때도 자동으로 dispose합니다. 부모를 dispose하거나 부모의 `reset()`을 호출하면 복제본도 dispose됩니다.
+- `clone.reset()`과 `clone.resetState()`는 같은 포트에서 복제본을 생성 당시 상태로 되돌립니다.
+- 데몬 하나는 복제본을 최대 32개까지 유지하며, 복제본을 다시 복제할 수는 없습니다(HTTP 409).
+
 ## Hosting 사이트 테스트
 
 `hosting`을 선택하면 `firebase.json`에 지정된 사이트를 월드에 할당된 포트로 제공할 수 있습니다. Functions로 요청을 재작성하는 경우 `functions`와 해당 함수에서 사용하는 서비스도 선택하세요.

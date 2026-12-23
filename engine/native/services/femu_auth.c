@@ -89,6 +89,8 @@
 #include <math.h>
 #include <time.h>
 
+#include "femu_world_clone_rules.h"
+
 /* --- Auth Store Key Builders (Collision-Free Namespace Prefixes) --- */
 
 femu_slice_t auth_uid_key(femu_arena_t *arena, femu_slice_t uid) {
@@ -232,9 +234,49 @@ bool auth_reply_invalid(femu_arena_t *arena,
                                    out_body);
 }
 
+/* An action link as `GET .../oobCodes` answers it. In a test world a link made before the clone names the parent's Auth
+ * endpoint: it is answered with the world's own, both as it stands and percent-encoded inside a mobile app's link. The
+ * stored link does not change, so a clone writes nothing. */
+static femu_slice_t auth_world_link(const femu_services_t *svc, femu_slice_t link, femu_arena_t *arena) {
+  if (svc->auth_link_host[0] == '\0') return link;
+  static const char kPlain[] = "http://";
+  static const char kWrapped[] = "/__/auth/links?link=http%3A%2F%2F";
+  size_t at = sizeof(kPlain) - 1U;
+  bool wrapped = false;
+  if (!femu_svc_prefix(link.ptr, link.len, (const uint8_t *)kPlain, at)) {
+    const size_t mark = sizeof(kWrapped) - 1U;
+    at = 0U;
+    for (size_t i = 0U; i + mark <= link.len && !wrapped; i++) {
+      wrapped = memcmp(link.ptr + i, kWrapped, mark) == 0;
+      if (wrapped) at = i + mark;
+    }
+    if (!wrapped) return link;
+  }
+  femu_slice_t rest = femu_slice_from_bytes(link.ptr + at, link.len - at);
+  size_t end;
+  if (wrapped) {
+    /* The host's own escapes (`%3A`, `%5B`) come before the first encoded slash, which begins the path. */
+    end = 0U;
+    while (end + 3U <= rest.len && memcmp(rest.ptr + end, "%2F", 3U) != 0) end++;
+    if (end + 3U > rest.len) return link;
+  } else if (!femu_world_link_host(rest.ptr, rest.len, 0U, '/', &end)) {
+    return link;
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, link.len + 64U);
+  (void)femu_sbuf_put(&b, link.ptr, at);
+  for (const char *h = svc->auth_link_host; *h != '\0'; h++) {
+    if (wrapped && *h == ':') (void)femu_sbuf_puts(&b, "%3A");
+    else (void)femu_sbuf_put_byte(&b, (uint8_t)*h);
+  }
+  (void)femu_sbuf_put(&b, rest.ptr + end, rest.len - end);
+  femu_slice_t out;
+  return femu_sbuf_finish_arena(&b, &out) ? out : femu_slice_from_cstr("");
+}
+
 static void auth_hash_password_hex(const femu_services_t *svc, femu_slice_t pw, char out_hex[65]) {
   uint8_t mac[32];
-  femu_hmac_sha256(svc->jwt_secret, pw, mac);
+  femu_hmac_sha256(svc->password_secret, pw, mac);
   femu_appcheck_hex(mac, sizeof(mac), (uint8_t *)out_hex, 65U);
 }
 
@@ -707,7 +749,7 @@ static void auth_put_password_hash(femu_sbuf_t *b, const auth_user_rec_t *u) {
 }
 
 /* The hash material of a strict download (`admin_batch_get`: `passwordHash`, `salt`, `version` 0). The reference
- * sends its stored digest and salt. The digest stored here is HMAC(session secret, password), the same for one
+ * sends its stored digest and salt. The digest stored here is HMAC(password secret, password), the same for one
  * password on every account, so what is sent is a keyed digest of it and of the account's ID under a label of its
  * own, and a salt derived the same way: the shape production answers, and nothing a password could be tested
  * against. Returns `false` when out of memory. */
@@ -725,10 +767,10 @@ static bool auth_download_hash_material(const femu_services_t *svc, auth_user_re
   if (u->uid.len > 0U) memcpy(msg + sizeof(kHashLabel), u->uid.ptr, u->uid.len);
   msg[sizeof(kHashLabel) + u->uid.len] = 0U;
   memcpy(msg + sizeof(kHashLabel) + u->uid.len + 1U, u->password_hash.ptr, u->password_hash.len);
-  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, cap), mac);
+  femu_hmac_sha256(svc->password_secret, femu_slice_from_bytes(msg, cap), mac);
   if (femu_base64_std_encode(femu_slice_from_bytes(mac, 32U), arena, &u->download_hash) != FEMU_CRYPTO_OK) return false;
   memcpy(msg, kSaltLabel, sizeof(kSaltLabel));
-  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kSaltLabel) + u->uid.len), mac);
+  femu_hmac_sha256(svc->password_secret, femu_slice_from_bytes(msg, sizeof(kSaltLabel) + u->uid.len), mac);
   return femu_base64_std_encode(femu_slice_from_bytes(mac, 16U), arena, &u->download_salt) == FEMU_CRYPTO_OK;
 }
 

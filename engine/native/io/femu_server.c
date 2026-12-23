@@ -199,6 +199,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_json.h"
 #include "femu_calendar_duration.h"
 #include "femu_control_sessions.h"
+#include "femu_world_clone.h"
 #include "femu_fault_plan.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_port.h"
@@ -216,6 +217,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #define TAG_LISTEN_FUNCTIONS ((void *)(uintptr_t)4U)
 #define TAG_WORKER_FIRESTORE ((void *)(uintptr_t)6U)
 #define TAG_LISTEN_STORAGE   ((void *)(uintptr_t)5U)
+/* 7 is FEMU_WORLD_LOOP_TAG: a test world's own event loop, watched by the root's (femu_world_clone.h). */
 /* Product port `i` listens under tag `TAG_LISTEN_PRODUCT_BASE + i`. */
 #define TAG_LISTEN_PRODUCT_BASE 16U
 #define TAG_IS_LISTEN_PRODUCT(ud) \
@@ -905,6 +907,13 @@ static int find_store_snap_slot(const femu_cow_btree_t *tree, femu_slice_t name)
   return -1;
 }
 
+void *femu_server_rtdb_ctx(const femu_server_t *srv) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i] != NULL) return srv->product_ctx[i];
+  }
+  return NULL;
+}
+
 static void clear_fault_snapshots(femu_server_t *srv) {
   for (size_t i = 0; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     femu_fault_destroy(srv->fault_snapshots[i]);
@@ -1490,6 +1499,8 @@ static const femu_server_http1_route_fn_t k_control_http1_routes[] = {
     femu_rules_report_control_route, /* femu_rules_report.c */
 
     femu_control_sessions_route, /* femu_control_sessions.c */
+
+    femu_worlds_control_route, /* femu_world_clone.c */
 
     NULL,
 };
@@ -2077,10 +2088,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     femu_ps_error_init(&err);
     femu_ps_scope_snapshot_t *ps = pub ? femu_ps_registry_capture_scope(pub->reg, femu_session_default_owns, &srv->services, &err) : NULL;
     femu_ps_error_reset(&err);
-    void *db = NULL;
-    for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
-      if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i]) db = srv->product_ctx[i];
-    }
+    void *db = femu_server_rtdb_ctx(srv);
     femu_rtdb_snapshot_t *database = db ? femu_rtdb_server_snapshot_capture(db, NULL) : NULL;
     if ((pub && !ps) || (db && !database) ||
         !femu_fault_clone(femu_fault_lookup(srv->sessions, femu_slice_from_cstr(srv->project_id)), &faults) ||
@@ -2159,7 +2167,10 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       femu_ps_scope_restore_t *ps = pub && srv->ps_snapshots[cidx] ?
           femu_ps_registry_prepare_scope_restore(pub->reg, srv->ps_snapshots[cidx], femu_session_default_owns, &srv->services, &err) : NULL;
       femu_ps_error_reset(&err);
-      if ((srv->ps_snapshots[cidx] && !ps) || !fs_staged || !femu_fault_clone(srv->fault_snapshots[cidx], &faults) || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
+      /* The Realtime Database allocates here, so its commit below cannot fail after the other products changed. */
+      void *database = femu_server_rtdb_ctx(srv);
+      bool rtdb_ready = femu_rtdb_server_snapshot_reserve(database, srv->rtdb_snapshots[cidx], NULL);
+      if ((srv->ps_snapshots[cidx] && !ps) || !rtdb_ready || !fs_staged || !femu_fault_clone(srv->fault_snapshots[cidx], &faults) || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
           femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
         femu_fault_destroy(faults);
         femu_ps_scope_restore_free(ps);
@@ -2178,14 +2189,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       rc_stream_abort_all(srv);
       (void)femu_btree_restore(&srv->store, sname);
       femu_btree_adopt_fork(&srv->store, &fs_next);
-      if (srv->rtdb_snapshots[cidx] != NULL) {
-        for (size_t p = 0U; p < FEMU_SERVER_MAX_PRODUCT_PORTS; p++) {
-          if (srv->product_ops[p] == &femu_rtdb_product_ops && srv->product_ctx[p] != NULL) {
-            (void)femu_rtdb_server_snapshot_restore(srv->product_ctx[p], srv->rtdb_snapshots[cidx], NULL);
-            break;
-          }
-        }
-      }
+      bool rtdb_restored = srv->rtdb_snapshots[cidx] == NULL ||
+                           femu_rtdb_server_snapshot_restore(database, srv->rtdb_snapshots[cidx], NULL);
       bool wait_for_fn = true;
       if (req->body.len > 0U) {
         femu_json_val_t jrb;
@@ -2203,6 +2208,11 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       femu_ps_port_clock_changed(srv);
       femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
       (void)femu_timer_queue_run_due(&srv->timers, now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
+      if (!rtdb_restored) {
+        send_http1_json(srv, c, 500U, "Internal Server Error",
+                        "{\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"Realtime Database restore failed\"}}", ka);
+        return;
+      }
       if (srv->fn_rt != NULL &&
           !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, false, wait_for_fn)) {
         send_http1_json(
@@ -5960,11 +5970,73 @@ static bool server_blocking_key(femu_server_t *srv, uint64_t seed) {
   return srv_formatted_fits((int32_t)len, sizeof srv->blocking_jwks);
 }
 
+/* --- The parts of a start that the daemon and a test world share --- */
+
+/* An all-zero server names no descriptor: 0 is standard input. */
+static void server_clear(femu_server_t *srv) {
+  memset(srv, 0, sizeof(*srv));
+  srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
+  srv->loop.backend_fd = -1;
+  srv->control_listen_fd = -1;
+  srv->worker_firestore_listen_fd = -1;
+  srv->firestore_listen_fd = -1;
+  srv->functions_listen_fd = -1;
+  srv->storage_listen_fd = -1;
+  srv->logging_listen_fd = -1;
+  srv->owner_stdin_fd = -1;
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) srv->product_listen_fd[i] = -1;
+  for (size_t i = 0U; i < FEMU_SERVER_LISTEN_TAGS; i++) srv->companion_listen_fd[i] = -1;
+}
+
+/* The arenas, the connection pool and empty stores under secrets of their own. */
+static bool server_open_stores(femu_server_t *srv, const femu_server_config_t *cfg) {
+  if (!femu_arena_init(&srv->scratch_arena, 65536U) || !femu_arena_init(&srv->product_reply_arena, 2048U) ||
+      !init_conn_pool(srv, cfg)) return false;
+  femu_btree_init(&srv->store);
+  femu_timer_queue_init(&srv->timers);
+  return femu_services_init(&srv->services, &srv->store);
+}
+
+/* What a test world of this server starts from: no option of the process itself (its signals, standard input, ready
+ * file, Hub, UI, log), of Functions and the products that only serve them, or of Hosting, and no fixed port or host. */
+static bool server_keep_world_config(femu_server_t *srv, const femu_server_config_t *cfg) {
+  femu_server_config_t *keep = &srv->world_config;
+  keep->auth_disabled = cfg->auth_disabled;
+  keep->firestore_disabled = cfg->firestore_disabled;
+  keep->storage_disabled = cfg->storage_disabled;
+  keep->storage_port_enabled = cfg->storage_port_enabled;
+  keep->storage_settings = cfg->storage_settings;
+  static const char loopback[] = "127.0.0.1";
+  memcpy(keep->hosts.firestore, loopback, sizeof(loopback));
+  memcpy(keep->hosts.auth, loopback, sizeof(loopback));
+  memcpy(keep->hosts.storage, loopback, sizeof(loopback));
+  memcpy(keep->hosts.database, loopback, sizeof(loopback));
+  memcpy(keep->hosts.pubsub, loopback, sizeof(loopback));
+  keep->max_conns = cfg->max_conns;
+  keep->max_active_tx = cfg->max_active_tx;
+  keep->h2_max_concurrent_streams = cfg->h2_max_concurrent_streams;
+  static const size_t kept_ports[] = {FEMU_PRODUCT_DATABASE, FEMU_PRODUCT_PUBSUB};
+  for (size_t i = 0U; i < sizeof(kept_ports) / sizeof(kept_ports[0]); i++) {
+    femu_server_product_port_t *pp = &keep->product_ports[kept_ports[i]];
+    *pp = cfg->product_ports[kept_ports[i]];
+    pp->port = 0U;
+    pp->best_effort = false;
+  }
+  if (cfg->appcheck_targets != NULL) {
+    srv->world_appcheck_targets = *cfg->appcheck_targets;
+    keep->appcheck_targets = &srv->world_appcheck_targets;
+  }
+  if (cfg->appcheck_config_json == NULL) return true;
+  srv->world_appcheck_json = strdup(cfg->appcheck_config_json);
+  keep->appcheck_config_json = srv->world_appcheck_json;
+  return srv->world_appcheck_json != NULL;
+}
+
 bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_config_t *cfg,
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
                                        bool (*restore)(femu_server_t *, void *), void *context) {
   if (srv == NULL || cfg == NULL) return false;
-  memset(srv, 0, sizeof(*srv));
+  server_clear(srv);
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
@@ -5981,18 +6053,6 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   (void)sigaction(SIGHUP, &sa_term, NULL);
   (void)sigaction(SIGQUIT, &sa_term, NULL);
 #endif
-  srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
-  srv->loop.backend_fd = -1;
-  srv->control_listen_fd = -1;
-  srv->worker_firestore_listen_fd = -1;
-  srv->firestore_listen_fd = -1;
-  srv->functions_listen_fd = -1;
-  srv->storage_listen_fd = -1;
-  srv->logging_listen_fd = -1;
-  srv->owner_stdin_fd = -1;
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) srv->product_listen_fd[i] = -1;
-  for (size_t i = 0U; i < FEMU_SERVER_LISTEN_TAGS; i++) srv->companion_listen_fd[i] = -1;
-
   const char *proj = (cfg->project_id != NULL && cfg->project_id[0] != '\0') ? cfg->project_id
                                                                              : "demo-fireemu";
   size_t plen = strlen(proj);
@@ -6028,20 +6088,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   } else if (!fill_random_token_hex(srv->control_token)) {
     return false;
   }
-  if (!femu_arena_init(&srv->scratch_arena, 65536U)) {
-    return false;
-  }
-  if (!femu_arena_init(&srv->product_reply_arena, 2048U)) {
-    femu_server_destroy(srv);
-    return false;
-  }
-  if (!init_conn_pool(srv, cfg)) {
-    femu_server_destroy(srv);
-    return false;
-  }
-  femu_btree_init(&srv->store);
-  femu_timer_queue_init(&srv->timers);
-  if (!femu_services_init(&srv->services, &srv->store)) {
+  if (!server_open_stores(srv, cfg) || !server_keep_world_config(srv, cfg)) {
     femu_server_destroy(srv);
     return false;
   }
@@ -6461,6 +6508,17 @@ static void release_product_port(femu_server_t *srv, size_t i) {
   srv->bound_product_port[i] = 0U;
 }
 
+void femu_server_close_endpoints(femu_server_t *srv) {
+  for (size_t i = 0U; i < srv->max_conns; i++) conn_close(srv, &srv->conns[i]);
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) release_watched_fd(srv, &srv->product_listen_fd[i], true);
+  release_companions(srv);
+  release_watched_fd(srv, &srv->control_listen_fd, true);
+  release_watched_fd(srv, &srv->worker_firestore_listen_fd, true);
+  release_watched_fd(srv, &srv->firestore_listen_fd, true);
+  release_watched_fd(srv, &srv->functions_listen_fd, true);
+  release_watched_fd(srv, &srv->storage_listen_fd, true);
+}
+
 static void release_fn_runtime(femu_server_t *srv) {
   if (srv->fn_rt == NULL) return;
   femu_fn_runtime_destroy(srv->fn_rt);
@@ -6469,6 +6527,9 @@ static void release_fn_runtime(femu_server_t *srv) {
 
 void femu_server_destroy(femu_server_t *srv) {
   if (srv == NULL) return;
+  femu_worlds_destroy(srv); /* before anything a world borrows from this server */
+  free(srv->world_appcheck_json);
+  srv->world_appcheck_json = NULL;
   drop_pending_ready(srv);
   femu_rc_destroy(srv);
   femu_ready_file_withdraw(&srv->ready_file);
@@ -6504,11 +6565,68 @@ void femu_server_destroy(femu_server_t *srv) {
   femu_appcheck_destroy(srv->services.appcheck);
   srv->services.appcheck = NULL;
   wipe_bytes(srv->storage_capability, sizeof(srv->storage_capability));
+  wipe_bytes(srv->control_token, sizeof(srv->control_token));
   srv->storage_capability_published = false;
   femu_services_destroy(&srv->services);
   femu_btree_destroy(&srv->store);
   femu_arena_destroy(&srv->product_reply_arena);
   femu_arena_destroy(&srv->scratch_arena);
+}
+
+bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool *rules_ready) {
+  *rules_ready = false;
+  server_clear(child);
+  child->world_parent = parent;
+  const femu_server_config_t *cfg = &parent->world_config;
+  child->world_config = *cfg;
+  child->bind_hosts = cfg->hosts;
+  memcpy(child->project_id, parent->project_id, sizeof(child->project_id));
+  child->require_control_auth = parent->require_control_auth;
+  child->non_loopback_control_auth = parent->non_loopback_control_auth;
+  child->sessions_allow_non_demo_projects = parent->sessions_allow_non_demo_projects;
+  child->browser_token_warned = parent->browser_token_warned;
+  child->tx_contention_wait_ms = parent->tx_contention_wait_ms;
+  child->firestore_index_file = parent->firestore_index_file;
+  child->clock_start_pinned = parent->clock_start_pinned;
+  child->auth_disabled = parent->auth_disabled;
+  child->remote_generation = parent->remote_generation;
+
+  bool ok = fill_random_token_hex(child->control_token) && server_open_stores(child, cfg) &&
+            femu_services_fork(&child->services, &parent->services, femu_slice_from_cstr(child->project_id));
+  if (ok) {
+    child->services.storage_bucket_project = server_bucket_project;
+    child->services.storage_bucket_project_ctx = child;
+    child->services.fault_server = child;
+    /* Instants are the parent's at this reading; from here on each clock moves alone. */
+    child->clock = parent->clock;
+    child->baseline_clock = parent->baseline_clock;
+    child->timers = parent->timers;
+    child->ttl_sweep_interval_seconds = parent->ttl_sweep_interval_seconds;
+    child->ttl_sweep_initialized = parent->ttl_sweep_initialized;
+    child->next_ttl_sweep_ns = parent->next_ttl_sweep_ns;
+    child->last_ttl_clock_ns = parent->last_ttl_clock_ns;
+    child->sessions = parent->sessions != NULL ? femu_sessions_clone(parent->sessions) : NULL;
+    child->services.profile.auth_sessions = child->sessions;
+    ok = femu_world_part(parent->sessions != NULL, child->sessions != NULL) != FEMU_WORLD_PART_MISSING;
+  }
+  ok = ok && femu_rc_copy(child->remote_config, parent->remote_config) &&
+       femu_host_policy_clone(&child->host_policy, &parent->host_policy) && init_appcheck(child, cfg);
+  uint16_t configured[6U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {0};
+  ok = ok && femu_event_loop_init(&child->loop) &&
+       open_listeners(child, cfg, configured, sizeof(configured) / sizeof(configured[0])) &&
+       init_product_ports(child, cfg, false);
+  /* The listeners queue connections in the kernel by now, and nothing accepts one before the world is published. */
+  *rules_ready = ok && femu_rtdb_server_clone_into(femu_server_rtdb_ctx(child), femu_server_rtdb_ctx(parent));
+  ok = *rules_ready && femu_ps_port_clone(parent, child);
+  if (!ok) {
+    femu_server_destroy(child);
+    return false;
+  }
+  if (!child->auth_disabled) {
+    (void)snprintf(child->services.auth_link_host, sizeof(child->services.auth_link_host), "127.0.0.1:%u",
+                   (unsigned)child->bound_http_port);
+  }
+  return true;
 }
 
 static bool is_valid_conn_udata(const femu_server_t *srv, const void *ud) {
@@ -6533,9 +6651,11 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   bool nested = srv->nested_pump;
   srv->nested_pump = true;
   bool resumed_webchannel = femu_fs_webchannel_resume_pending(srv);
+  /* A request of this server that waits must not hold up the worlds beside it. */
+  int wait_ms = femu_worlds_turn_begin(srv, resumed_webchannel ? 0 : timeout_ms);
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
   int n = srv->stop_requested ? 0
-          : femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, resumed_webchannel ? 0 : timeout_ms);
+          : femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, wait_ms);
   if (g_femu_sig_stop != 0) {
     srv->stop_requested = true;
   }
@@ -6547,6 +6667,7 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
     uint64_t tag;
     bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
     void *ud = (void *)(uintptr_t)tag;
+    if (ud == FEMU_WORLD_LOOP_TAG) continue; /* It ended the wait; every world gets its turn after this batch. */
     if (ud == TAG_WORKER_FIRESTORE) {
       if (!srv->admission_closed_for_startup)
         accept_all(srv, srv->worker_firestore_listen_fd, false, false, false, 0U, 0U);
@@ -6595,6 +6716,7 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   /* Retry lock waiters and expire write tokens while the outer dispatch is still paused. */
   srv->next_write_token_deadline_ms = 0U;
   resume_deferred_requests(srv);
+  femu_worlds_turn_end(srv);
   srv->nested_pump = nested;
   femu_arena_destroy(&srv->scratch_arena);
   srv->scratch_arena = saved_arena;
@@ -6638,11 +6760,12 @@ static void resume_deferred_requests(femu_server_t *srv) {
   }
 }
 
-bool femu_server_step(femu_server_t *srv, int timeout_ms) {
-  if (srv == NULL) {
-    return false;
-  }
-  if (g_femu_sig_stop != 0) {
+/* A signal stops the daemon, which then destroys its worlds: a world does not read it. */
+static bool stop_signalled(const femu_server_t *srv) { return srv->world_parent == NULL && g_femu_sig_stop != 0; }
+
+bool femu_server_turn_begin(femu_server_t *srv, int *timeout) {
+  int timeout_ms = *timeout;
+  if (stop_signalled(srv)) {
     srv->stop_requested = true;
   }
   if (srv->stop_requested) {
@@ -6695,10 +6818,14 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
       if (eff_timeout < 0 || remaining < eff_timeout) eff_timeout = remaining;
     }
   }
-  eff_timeout = femu_fs_webchannel_poll_timeout(srv, eff_timeout);
+  *timeout = femu_fs_webchannel_poll_timeout(srv, eff_timeout);
+  return true;
+}
+
+bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
-  int n = femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, eff_timeout);
-  if (g_femu_sig_stop != 0) {
+  int n = femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
+  if (stop_signalled(srv)) {
     srv->stop_requested = true;
     return false;
   }
@@ -6711,6 +6838,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
     uint64_t tag;
     bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
     void *ud = (void *)(uintptr_t)tag;
+    if (ud == FEMU_WORLD_LOOP_TAG) continue; /* It ended the wait; every world gets its turn after this batch. */
     if (ud == TAG_WORKER_FIRESTORE) {
       if (!srv->admission_closed_for_startup)
         accept_all(srv, srv->worker_firestore_listen_fd, false, false, false, 0U, 0U);
@@ -6786,6 +6914,20 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   (void)femu_timer_queue_run_due(
       &srv->timers, now_post, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
   return !srv->stop_requested;
+}
+
+bool femu_server_step(femu_server_t *srv, int timeout_ms) {
+  if (srv == NULL) return false;
+  srv->turn_depth++;
+  bool running = femu_server_turn_begin(srv, &timeout_ms);
+  if (running) {
+    timeout_ms = femu_worlds_turn_begin(srv, timeout_ms);
+    running = femu_server_turn_end(srv, timeout_ms);
+    if (running) femu_worlds_turn_end(srv);
+  }
+  srv->turn_depth--;
+  femu_worlds_reap(srv); /* Nothing of this turn, its event batch included, can reach a freed world. */
+  return running;
 }
 
 int femu_server_run(femu_server_t *srv) {

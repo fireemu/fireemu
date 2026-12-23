@@ -137,6 +137,40 @@ femu_session_registry_t *femu_sessions_create(const char *default_project, bool 
   return reg;
 }
 
+static bool copy_strings(char *const *items, size_t count, char ***out, size_t *out_count) {
+  if (count == 0U) return true;
+  *out = (char **)calloc(count, sizeof(**out));
+  while (*out != NULL && *out_count < count) {
+    if (((*out)[*out_count] = strdup(items[*out_count])) == NULL) return false;
+    (*out_count)++;
+  }
+  return *out != NULL;
+}
+
+femu_session_registry_t *femu_sessions_clone(const femu_session_registry_t *reg) {
+  femu_session_registry_t *copy = (femu_session_registry_t *)calloc(1U, sizeof(*copy));
+  if (copy == NULL) return NULL;
+  memcpy(copy->default_project, reg->default_project, sizeof(copy->default_project));
+  copy->require_demo_prefix = reg->require_demo_prefix;
+  copy->last_serial = reg->last_serial;
+  while (copy->count < reg->count) {
+    const session_t *from = &reg->rows[copy->count];
+    session_t *to = &copy->rows[copy->count++]; /* counted first, so a half-made row is released with the others */
+    memcpy(to->name, from->name, sizeof(to->name));
+    memcpy(to->project, from->project, sizeof(to->project));
+    to->serial = from->serial;
+    to->restored_serial = from->restored_serial;
+    femu_btree_fork_view(&from->auth, &to->auth);
+    if (!femu_fault_clone(from->fault_plan, &to->fault_plan) ||
+        !copy_strings(from->buckets, from->bucket_count, &to->buckets, &to->bucket_count) ||
+        !copy_strings(from->api_keys, from->api_key_count, &to->api_keys, &to->api_key_count)) {
+      femu_sessions_destroy(copy);
+      return NULL;
+    }
+  }
+  return copy;
+}
+
 void femu_sessions_destroy(femu_session_registry_t *reg) {
   if (reg == NULL) return;
   for (size_t i = 0U; i < reg->count; i++) session_release(&reg->rows[i]);
@@ -1302,20 +1336,34 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
   size_t retained = 0U;
   uint64_t projected = 0U;
   femu_ps_service_t *pubsub = femu_ps_port_service(srv);
+  /* The Realtime Database's part goes first: a capture that cannot hold it is refused before a snapshot is stored. */
+  void *database = femu_server_rtdb_ctx(srv);
+  const char *project_str = femu_sessions_project(reg, session);
+  femu_rtdb_snapshot_t *rsnap = NULL;
+  if (database != NULL && project_str != NULL) {
+    femu_slice_t project = femu_slice_from_cstr(project_str);
+    rsnap = femu_rtdb_server_snapshot_capture(database, &project);
+    if (rsnap == NULL) return route_error(srv, reply, 500U, "INTERNAL : capturing the Realtime Database failed");
+  }
   femu_ps_error_t ps_error;
   femu_ps_error_init(&ps_error);
   uint16_t st = femu_session_scope_capture_with_pubsub(&srv->services, reg, session, name->u.str_val, clock,
                                                        pubsub != NULL ? pubsub->reg : NULL, &ps_error, &replaced,
                                                        &retained, &projected);
   if (ps_error.code != FEMU_PS_OK || ps_error.out_of_memory) {
+    femu_rtdb_snapshot_destroy(rsnap);
     bool replied = reply_snapshot_pubsub_error(srv, reply, &ps_error, false);
     femu_ps_error_reset(&ps_error);
     return replied;
   }
-  if (projected != 0U) return reply_snapshot_byte_budget(srv, reply, session, projected);
+  if (projected != 0U) {
+    femu_rtdb_snapshot_destroy(rsnap);
+    return reply_snapshot_byte_budget(srv, reply, session, projected);
+  }
   const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
   uint32_t reply_status = st;
   uint8_t outcome = femu_ctl_snapshot_outcome(st, true, snaps != NULL, &reply_status);
+  if (outcome != 0U) femu_rtdb_snapshot_destroy(rsnap);
   if (outcome == 2U) return reply_snapshot_budget(srv, reply, session, snaps != NULL ? snaps->count : 0U);
   if (outcome != 0U) return route_error(srv, reply, (uint16_t)reply_status, st == 400U ? kSnapshotNameRequired : "INTERNAL");
   uint64_t bytes = 0U;
@@ -1329,22 +1377,12 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
       break;
     }
   }
-  if (captured_snap != NULL) {
-    const char *project_str = femu_sessions_project(reg, session);
-    if (project_str != NULL) {
-      femu_slice_t proj = femu_slice_from_cstr(project_str);
-      for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
-        if (srv->product_ops[i] == &femu_rtdb_product_ops && srv->product_ctx[i] != NULL) {
-          femu_rtdb_snapshot_t *rsnap = femu_rtdb_server_snapshot_capture(srv->product_ctx[i], &proj);
-          if (rsnap != NULL) {
-            femu_session_snap_attach_rtdb(captured_snap, rsnap, femu_rtdb_snapshot_bytes(rsnap));
-          }
-          break;
-        }
-      }
-    }
-    bytes = femu_session_snap_bytes(captured_snap);
+  if (captured_snap == NULL) {
+    femu_rtdb_snapshot_destroy(rsnap);
+    return route_error(srv, reply, 500U, "INTERNAL");
   }
+  if (rsnap != NULL) femu_session_snap_attach_rtdb(captured_snap, rsnap, femu_rtdb_snapshot_bytes(rsnap));
+  bytes = femu_session_snap_bytes(captured_snap);
   char text[640U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
   (void)snprintf(text, sizeof(text),
                  "{\"byteLimit\":%llu,\"bytes\":%llu,\"clock\":\"%s\",\"limit\":%u,\"name\":\"%.*s\",\"parts\":%s,\"replaced\":%s,"
@@ -1360,6 +1398,18 @@ static bool reply_snapshot_restore(femu_server_t *srv, femu_server_route_reply_t
                                    femu_slice_t session, femu_slice_t name) {
   const char *clock = NULL;
   if (!femu_session_snap_name_ok(name)) return reply_no_snapshot(srv, reply, name);
+  /* The Realtime Database allocates before the other products change, so its commit below cannot fail. */
+  void *database = femu_server_rtdb_ctx(srv);
+  const char *project_str = femu_sessions_project(reg, session);
+  femu_slice_t project = femu_slice_from_cstr(project_str != NULL ? project_str : "");
+  const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
+  femu_rtdb_snapshot_t *rsnap = NULL;
+  for (size_t i = 0U; database != NULL && project_str != NULL && snaps != NULL && i < snaps->count; i++) {
+    if (femu_slice_eq(femu_session_snap_name(snaps->items[i]), name)) rsnap = femu_session_snap_rtdb(snaps->items[i]);
+  }
+  if (rsnap != NULL && !femu_rtdb_server_snapshot_reserve(database, rsnap, &project)) {
+    return route_error(srv, reply, 500U, "INTERNAL : restoring the Realtime Database failed; nothing was restored");
+  }
   femu_ps_service_t *pubsub = femu_ps_port_service(srv);
   femu_ps_error_t ps_error;
   femu_ps_error_init(&ps_error);
@@ -1376,26 +1426,8 @@ static bool reply_snapshot_restore(femu_server_t *srv, femu_server_route_reply_t
   if (outcome != 0U) return route_error(srv, reply, (uint16_t)reply_status, "INTERNAL");
   reply->notify_listeners = true;
   if (pubsub != NULL) femu_ps_port_invalidate_delivery(srv);
-  const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
-  if (snaps != NULL) {
-    const char *project_str = femu_sessions_project(reg, session);
-    if (project_str != NULL) {
-      femu_slice_t proj = femu_slice_from_cstr(project_str);
-      for (size_t i = 0U; i < snaps->count; i++) {
-        if (femu_slice_eq(femu_session_snap_name(snaps->items[i]), name)) {
-          femu_rtdb_snapshot_t *rsnap = femu_session_snap_rtdb(snaps->items[i]);
-          if (rsnap != NULL) {
-            for (size_t p = 0U; p < FEMU_SERVER_MAX_PRODUCT_PORTS; p++) {
-              if (srv->product_ops[p] == &femu_rtdb_product_ops && srv->product_ctx[p] != NULL) {
-                (void)femu_rtdb_server_snapshot_restore(srv->product_ctx[p], rsnap, &proj);
-                break;
-              }
-            }
-          }
-          break;
-        }
-      }
-    }
+  if (rsnap != NULL && !femu_rtdb_server_snapshot_restore(database, rsnap, &project)) {
+    return route_error(srv, reply, 500U, "INTERNAL : restoring the Realtime Database failed");
   }
   char text[256U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
   (void)snprintf(text, sizeof(text), "{\"clock\":\"%s\",\"name\":\"%.*s\",\"restored\":true,\"session\":\"%.*s\"}", clock,

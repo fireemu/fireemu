@@ -74,6 +74,32 @@ await withTestWorld(
 - 必须在一个测试中共存的世界，用 `Promise.allSettled` 创建，并在 `finally` 中释放。
 - `Promise.all([createTestWorld(), ...])` 后接 `try/finally`，会在某次创建失败时泄漏已启动的世界（见[测试世界指南](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds)）。
 
+## 克隆已填充数据的世界
+
+只需为一个世界填充一次数据，然后让每个测试使用它的副本。`world.clone()` 返回另一个世界，它有自己的 `id`、端口、时钟和凭据，并从父世界的当前数据开始。克隆中的更改不会影响父世界或其他克隆。
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- 克隆在父世界的守护进程中运行，并与其共享未更改的数据，因此无需再次启动或填充数据。
+- 它继承父世界的 Firestore、Auth、Storage、Realtime Database 和 Pub/Sub 数据以及 Security Rules。Hosting、UI、Hub 和命名检查点不会被复制。
+- 克隆不能运行 Functions。如果父世界正在运行 Functions，请传入 `{ functions: 'none' }`，只克隆数据。
+- `clone.dispose()` 关闭克隆。`withClonedWorld` 会替你释放它，回调抛出异常时也是如此。释放父世界或调用其 `reset()` 时，它的克隆也会被释放。
+- `clone.reset()` 和 `clone.resetState()` 会让克隆在相同端口上恢复到创建时的状态。
+- 一个守护进程最多可容纳 32 个克隆，且克隆不能再被克隆（HTTP 409）。
+
 ## 测试 Hosting 网站
 
 选择 `hosting` 后，`firebase.json` 中的网站会通过分配给测试世界的端口提供服务。如果网站将请求重写到 Cloud Functions，请同时选择 `functions` 以及这些函数使用的服务。

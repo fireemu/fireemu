@@ -1017,6 +1017,12 @@ schedule_tlc_violation BlockingAuthReentrantPump no_resume NoDeadlock
 schedule_tlc_violation BlockingAuthReentrantPump unbounded_depth BoundedDepth
 schedule_tlc FunctionWait "$TLC_WORKERS_LIGHT"
 schedule_tlc Re2Iteration "$TLC_WORKERS_LIGHT"
+schedule_tlc WorldCloneLifecycle "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorldCloneLifecycle early_free MemoryHeldWhileReachable
+schedule_tlc_violation WorldCloneLifecycle no_generation HandleNamesItsWorld
+schedule_tlc_violation WorldCloneLifecycle publish_before_rules PublishedIsReady
+schedule_tlc_violation WorldCloneLifecycle write_shared Isolation
+schedule_tlc_violation WorldCloneLifecycle leak_on_failure CountsMatchHolders
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then

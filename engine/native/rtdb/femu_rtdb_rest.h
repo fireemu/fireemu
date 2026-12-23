@@ -358,10 +358,19 @@ bool femu_rtdb_server_inherit_rules(void *server, femu_slice_t project);
  * Restoring a NULL snapshot clears the selected trees without removing rules or indexes. */
 typedef struct femu_rtdb_snapshot femu_rtdb_snapshot_t;
 femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, const femu_slice_t *ns);
+/* Does everything of a restore that can fail: after `true`, restoring `snap` over the same scope succeeds. `false`: out
+ * of memory, and no stored value changed. */
+bool femu_rtdb_db_snapshot_reserve(femu_rtdb_db_t *db, const femu_rtdb_snapshot_t *snap, const femu_slice_t *ns);
 bool femu_rtdb_db_snapshot_restore(femu_rtdb_db_t *db, const femu_rtdb_snapshot_t *snap, const femu_slice_t *ns);
+/* Gives the new database `dst` the rules, indexes, trees and push-id generator of `src` (a test world,
+ * `femu_world_clone.h`). No tree node is copied. `false`: rules could not be compiled again or memory ran out, and
+ * `dst` must be destroyed rather than served. */
+bool femu_rtdb_db_clone_into(femu_rtdb_db_t *dst, const femu_rtdb_db_t *src);
+bool femu_rtdb_server_clone_into(void *dst, const void *src);
 void femu_rtdb_snapshot_destroy(femu_rtdb_snapshot_t *snap);
 uint64_t femu_rtdb_snapshot_bytes(const femu_rtdb_snapshot_t *snap);
 femu_rtdb_snapshot_t *femu_rtdb_server_snapshot_capture(void *server, const femu_slice_t *project);
+bool femu_rtdb_server_snapshot_reserve(void *server, const femu_rtdb_snapshot_t *snap, const femu_slice_t *project);
 bool femu_rtdb_server_snapshot_restore(void *server, const femu_rtdb_snapshot_t *snap, const femu_slice_t *project);
 
 /* What is not served yet (`femu_rtdb_rest_pending`). */

@@ -1364,7 +1364,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     for (int fd = 3; fd < max_fd; fd++) {
       (void)close(fd);
     }
-    (void)chdir(rt->functions_dir);
+    if (chdir(rt->functions_dir) != 0) _exit(126);
 
     execve(executable, argv_exec, envp);
     _exit(127);

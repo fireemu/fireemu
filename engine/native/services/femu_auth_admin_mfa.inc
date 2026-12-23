@@ -1385,7 +1385,7 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
         if (hex_ok) {
           femu_slice_t b64_mac = {0}, b64_key = {0};
           if (femu_base64_std_encode(femu_slice_from_bytes(raw_mac, 32U), arena, &b64_mac) != FEMU_CRYPTO_OK ||
-              femu_base64_std_encode(svc->jwt_secret, arena, &b64_key) != FEMU_CRYPTO_OK) {
+              femu_base64_std_encode(svc->password_secret, arena, &b64_key) != FEMU_CRYPTO_OK) {
             femu_sbuf_free(&output);
             return "out of memory";
           }

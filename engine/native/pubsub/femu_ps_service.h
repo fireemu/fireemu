@@ -62,6 +62,9 @@ typedef struct {
 bool femu_ps_service_init(femu_ps_service_t *svc, const femu_ps_settings_t *settings, femu_ps_reading_t start,
                           femu_ps_error_t *err);
 void femu_ps_service_destroy(femu_ps_service_t *svc);
+/* Replaces the service synchronous forwarding publishes through and returns the one before. The turn of a test world runs
+ * without the one of a paused forward of another world. */
+femu_ps_service_t *femu_ps_forward_swap(femu_ps_service_t *next);
 
 /* `delivery_reading`: both instants for one reading (readings must come in the order they were taken). */
 femu_ps_times_t femu_ps_service_times(femu_ps_service_t *svc, femu_ps_reading_t reading)

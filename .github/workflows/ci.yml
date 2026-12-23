@@ -65,6 +65,18 @@ jobs:
           make -C engine -j"$(nproc)" build/test_main build/femu_cli
           FEMU_SUITES_JOBS="$(nproc)" sh engine/scripts/run-suites.sh "$PWD/engine/build/test_main"
 
+  test-asan:
+    name: C engine suites (ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run the C engine suites under ASan + UBSan
+        run: |
+          FEMU_SUITES_JOBS="$(nproc)" make -C engine -j"$(nproc)" test-asan
+
   # One release build of the daemon, with the Emulator UI embedded, for every job below that runs it.
   # Those jobs take the binary of this commit from the artifact instead of compiling it again.
   build-daemon:

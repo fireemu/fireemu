@@ -2340,6 +2340,33 @@ femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_
   return capture_scope(reg, owns, ctx, true, err);
 }
 
+static bool owns_every_project(void *ctx, femu_slice_t project) {
+  (void)ctx;
+  (void)project;
+  return true;
+}
+
+femu_ps_registry_t *femu_ps_registry_clone(const femu_ps_registry_t *reg, bool keep_function_subscriptions,
+                                           femu_ps_error_t *err) {
+  femu_ps_scope_snapshot_t *image = capture_scope(reg, owns_every_project, NULL, false, err);
+  if (image == NULL) return NULL;
+  femu_ps_registry_t *copy = image->registry;
+  free(image); /* The image held only the registry, which the caller now owns. */
+  copy->topic_counter = reg->topic_counter;
+  copy->sub_generation = reg->sub_generation;
+  copy->policy_incarnation = reg->policy_incarnation;
+  copy->snapshot_counter = reg->snapshot_counter;
+  copy->broker = reg->broker;
+  copy->broker.project_numbers = NULL; /* The table is owned by the live registry. */
+  for (size_t i = copy->subs.count; !keep_function_subscriptions && i > 0U; i--) {
+    sub_entry_t *sub = copy->subs.items[i - 1U];
+    if (!sub->function_owned) continue;
+    vec_remove(&copy->subs, i - 1U);
+    sub_free(sub);
+  }
+  return copy;
+}
+
 #if defined(FEMU_TEST_ALLOC_COUNTERS)
 femu_ps_registry_t *femu_ps_scope_snapshot_debug_registry(femu_ps_scope_snapshot_t *capture) {
   return capture->registry;

@@ -11,7 +11,7 @@ import { prepareLauncher } from './prepare-launcher.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const compiler = process.env.FIREEMU_TYPESCRIPT_PATH ?? join(root, 'ui/node_modules/.bin/tsc');
 const consumer = `
-import { createTestWorld, withTestWorld, type FaultRule, type TestWorld, type TestWorldHostingSite, type TestWorldOptions } from 'fireemu/testing';
+import { createTestWorld, withClonedWorld, withTestWorld, type CloneWorldOptions, type FaultRule, type TestWorld, type TestWorldHostingSite, type TestWorldOptions } from 'fireemu/testing';
 import { createControlClient } from 'fireemu/control';
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Check<T extends true> = T;
@@ -60,6 +60,18 @@ const sync = withTestWorld({}, w => w.projectId);
 const asyncValue = withTestWorld({}, async w => ({ generation: w.generation }));
 type Sync = Check<Equal<typeof sync, Promise<string>>>;
 type Async = Check<Equal<typeof asyncValue, Promise<{ generation: number }>>>;
+const cloneOptions: CloneWorldOptions = { name: 'trial', functions: 'none' };
+const cloned: TestWorld = await world.clone();
+await world.clone(cloneOptions);
+type Cloned = Check<Equal<ReturnType<typeof withClonedWorld<number>>, Promise<number>>>;
+const clonedId: string = await withClonedWorld(world, w => w.id);
+const clonedGeneration: number = await withClonedWorld(world, { functions: 'none' }, async w => w.generation);
+// @ts-expect-error a clone cannot run Functions
+world.clone({ functions: 'all' });
+// @ts-expect-error unknown clone option
+world.clone({ label: 'trial' });
+// @ts-expect-error withClonedWorld requires a callback
+withClonedWorld(world, { functions: 'none' });
 const result = await world.run('node', ['--version'] as const, { cwd: '/', env, stdio: 'pipe', signal: new AbortController().signal });
 const code: number | null = result.code;
 const signal: string | null = result.signal;
@@ -285,7 +297,7 @@ test('packed public subpaths type-check in isolated strict NodeNext and Bundler 
       try { run(resolve(compiler), ['-p', join(directory, 'tsconfig.json')], { cwd: directory }); }
       catch (error) { throw new Error(`${moduleResolution} consumer failed:\n${error.stdout?.toString()}${error.stderr?.toString()}`, { cause: error }); }
     }
-    run(process.execPath, ['--input-type=module', '-e', "import {createTestWorld,withTestWorld} from 'fireemu/testing'; import {createControlClient} from 'fireemu/control'; if (![createTestWorld,withTestWorld,createControlClient].every(f => typeof f === 'function')) throw Error('public ESM import failed');"], { cwd: directory });
+    run(process.execPath, ['--input-type=module', '-e', "import {createTestWorld,withClonedWorld,withTestWorld} from 'fireemu/testing'; import {createControlClient} from 'fireemu/control'; if (![createTestWorld,withClonedWorld,withTestWorld,createControlClient].every(f => typeof f === 'function')) throw Error('public ESM import failed');"], { cwd: directory });
   } finally {
     if (artifactDirectory) {
       mkdirSync(artifactDirectory, { recursive: true });

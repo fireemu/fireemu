@@ -1300,7 +1300,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         (void)femu_sbuf_puts(&rb, ",\"oobCode\":");
         (void)femu_sbuf_put_json_str(&rb, sc.keys[i]);
         (void)femu_sbuf_puts(&rb, ",\"oobLink\":");
-        (void)femu_sbuf_put_json_str(&rb, (jlk != NULL && jlk->kind == FEMU_JSON_STRING) ? jlk->u.str_val : femu_slice_from_cstr(""));
+        (void)femu_sbuf_put_json_str(&rb, auth_world_link(svc, (jlk != NULL && jlk->kind == FEMU_JSON_STRING) ? jlk->u.str_val : femu_slice_from_cstr(""), arena));
         (void)femu_sbuf_puts(&rb, ",\"requestType\":");
         (void)femu_sbuf_put_json_str(&rb, (jrt != NULL && jrt->kind == FEMU_JSON_STRING) ? jrt->u.str_val : femu_slice_from_cstr(""));
         (void)femu_sbuf_put_byte(&rb, '}');
